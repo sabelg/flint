@@ -1,7 +1,7 @@
 // Read-only browser acceptance against a Ready flight via the forwarded socket.
 const { chromium } = require('playwright');
 const assert = require('node:assert/strict');
-const base = 'http://127.0.0.1:8765';
+const base = process.env.STUDIO || 'http://127.0.0.1:8766';
 const [key, out] = process.argv.slice(2);
 (async () => {
   const browser = await chromium.launch({executablePath:process.env.CHROME || '/usr/bin/google-chrome',
@@ -20,11 +20,12 @@ const [key, out] = process.argv.slice(2);
       await page.screenshot({path:out+'/desktop.png'});
       console.log('Studio connected, completed flight available');
     }
-    await page.goto(base+'/review/'+key);
+    await page.goto(base+'/review/'+key+'#contours');
     await page.locator('#mapTools').waitFor({timeout:15000});
     await page.selectOption('#mapMode','atlas');
     await page.selectOption('#mapInterval','1');
-    await page.waitForTimeout(900);
+    await page.locator('#progress').waitFor({state:'hidden'});
+    assert.ok(await page.locator('#tags span').count());
     assert.match(await page.locator('output').innerText(),/index contours/);
     await page.screenshot({path:out+'/contours.png'});
     await page.check('#poses');
@@ -35,19 +36,20 @@ const [key, out] = process.argv.slice(2);
       await page.selectOption('#mapMode',mode);
       await page.waitForTimeout(100);
     }
-    await page.click('summary');
     await page.keyboard.down('Shift');
     for(const x of [712,732,750]) await page.mouse.click(x,450);
     await page.keyboard.up('Shift');
     await page.locator('#profile').waitFor({timeout:5000});
     assert.match(await page.locator('#range').innerText(), /missing samples/);
+    await page.locator('#chart').hover();
+    await page.waitForFunction(()=>document.getElementById('cursor').textContent.includes('m along'),null,{timeout:4000});
     const ready=page.waitForEvent('download',{timeout:5000});
     await page.click('#save');
     const csv=await ready;
     await csv.saveAs(out+'/profile.csv');
     await page.screenshot({path:out+'/profile.png'});
     await page.click('#clear');
-    await page.click('summary');
+    await page.click('#movement summary');
     await page.selectOption('#travel','walk');
     await page.click('#walk');
     const entered = await page.getAttribute('#walk','aria-pressed');

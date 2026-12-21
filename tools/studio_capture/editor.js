@@ -1293,7 +1293,7 @@ function inspectTerrain(suffix) {
   $("tourTitle").textContent =
     projects[project][0] +
     " · " +
-    (suffix ? "Terrain contours" : "Ground review");
+    (suffix ? "Survey" : "Ground review");
   $("tourView").src = "/review/" + project + suffix;
   $("tour").showModal();
 }

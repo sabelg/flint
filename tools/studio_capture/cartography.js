@@ -1,261 +1,388 @@
-// Reused from the private platform at 6ca069f.
+// Extend the private platform's contour records and photographic materials.
 import * as T from "three";
+import { LineSegments2 } from "three/addons/lines/LineSegments2.js";
+import { LineSegmentsGeometry } from "three/addons/lines/LineSegmentsGeometry.js";
+import { LineMaterial } from "three/addons/lines/LineMaterial.js";
+import {
+  $,
+  binary,
+  degrees,
+  downloads,
+  evidence,
+  loadGrid,
+  url,
+} from "./survey.js";
+import { installMeasures } from "./measure.js";
 
-export async function installCartography({
-  meta,
-  asset,
-  model,
-  scene,
-  camera,
-  orbit,
-  canvas,
-  draw,
-}) {
-  const panel = document.getElementById("mapTools");
-  panel.hidden = false;
-  const select = panel.querySelector("#mapMode"),
-    step = panel.querySelector("#mapInterval");
-  const legend = panel.querySelector("output"),
-    info = panel.querySelector("#mapCoord");
-  const north = document.querySelector("#north"),
-    scale = document.querySelector("#mapScale");
-  const mesh = model.getObjectByProperty("isMesh", true),
-    geometry = mesh.geometry;
-  if (!geometry.getAttribute("normal")) geometry.computeVertexNormals();
-  const native = mesh.material,
-    xyz = geometry.getAttribute("position"),
-    normals = geometry.getAttribute("normal");
-  const shaded = new T.MeshBasicMaterial({
-    vertexColors: true,
-    side: T.DoubleSide,
-  });
-  const points = new T.BufferGeometry();
-  points.setAttribute("position", xyz);
-  const dots = new T.Points(
-    points,
-    new T.PointsMaterial({ size: 0.8, vertexColors: true }),
-  );
-  const lines = new T.Group();
-  scene.add(lines, dots);
-  dots.visible = false;
-  const colors = new T.Float32BufferAttribute(
-    new Float32Array(xyz.count * 3),
-    3,
-  );
-  const palette = ["#3c6255", "#91a974", "#e7d9a0", "#bd8958", "#f4ebdb"].map(
-    (c) => new T.Color(c),
-  );
-  const slope = ["#e7ecca", "#9dbc73", "#e1bf6d", "#c1774b", "#884b54"].map(
-    (c) => new T.Color(c),
-  );
-  const col = new T.Color(),
-    sun = new T.Vector3(-0.55, 0.8, -0.4).normalize(),
-    v = new T.Vector3();
-  const supported = [0.25, 0.5, 1, 2, 5, 10, 20, 50, 100].filter(
-    (i) =>
-      i >= meta.interval &&
-      Math.abs(i / meta.interval - Math.round(i / meta.interval)) < 1e-6,
-  );
-  for (const i of supported) step.add(new Option(i + " m", i));
-  step.value = String(supported.includes(2) ? 2 : supported[0]);
-  const indexMaterial = new T.LineBasicMaterial({ color: 0x66462e }),
-    minorMaterial = new T.LineBasicMaterial({ color: 0x988568 });
-  let recordsPromise,
-    version = 0;
-  function records() {
-    return (recordsPromise ||= asset("contours.isolines")
-      .then((r) => r.arrayBuffer())
-      .then((buf) => {
-        const a = new Float32Array(buf),
-          records = [];
-        for (let i = 0; i < a.length; ) {
-          const h = a[i++],
-            n = a[i++];
-          if (!Number.isInteger(n) || n < 2 || i + 2 * n > a.length)
-            throw Error("Invalid contour");
-          records.push({ h, xy: a.subarray(i, i + 2 * n) });
-          i += 2 * n;
+const terrain = ["#204e81", "#47a6a2", "#cfdb97", "#d88c51", "#a94349"];
+const grade = ["#d2eee1", "#84c699", "#f0d470", "#e28546", "#993e61"];
+const compassColors = [
+  "#53636d",
+  "#f5af4e",
+  "#f27165",
+  "#bf688d",
+  "#856aed",
+  "#63a9fe",
+  "#35b8c2",
+  "#8ed58a",
+  "#dbe071",
+];
+const hydro = ["flow", "accum"];
+
+function paint(g, mesh, native, shaded, dots) {
+  const mode = $("mapMode").value,
+    overlay = $("overlay").value;
+  const photo = ["ortho", "atlas"].includes(mode);
+  dots.visible = mode === "points";
+  mesh.visible = !dots.visible;
+  mesh.material = photo ? native : shaded;
+  native.vertexColors = Boolean(overlay);
+  native.needsUpdate = true;
+  const {
+    geo,
+    range: [, low, , high],
+    slope,
+    z,
+    flags,
+    accum,
+    direction,
+    counts,
+  } = g;
+  const slopeMap = ["slope", "percent"].includes(mode);
+  const ramp = mode === "flow" ? compassColors : slopeMap ? grade : terrain;
+  const palette = ramp.map((c) => new T.Color(c)),
+    col = new T.Color();
+  const legend = $("legend");
+  legend.hidden = photo || ["topo", "relief"].includes(mode);
+  legend.style.background = "linear-gradient(90deg," + ramp.join(",") + ")";
+  const desc = {
+    atlas: "Orthophoto",
+    ortho: "Orthophoto",
+    topo: "Shaded contours",
+    relief: "Light from northwest",
+    slope: "0° · 5° · 10° · 15° · ≥20°",
+    percent: "0% · 10% · 20% · 30% · ≥40%",
+    flow: "Flat · E · SE · S · SW · W · NW · N · NE",
+    accum: "Upstream area · log scale · 0 to ≥100 m²",
+  };
+  document.querySelector("output").textContent =
+    desc[mode] ||
+    "Elevation · ≤" + low.toFixed(2) + " to ≥" + high.toFixed(2) + " m";
+  $("support").textContent =
+    {
+      coverage:
+        "Magenta below 3 views · amber below 8 · green 8+. Plane footprints only. Occlusion unknown.",
+      flags:
+        "Red edge or spike · magenta sparse support or few views · amber surface gap. Heuristic only.",
+      gap: "Amber where DSM and DTM differ by >0.75 m. May include structures, vegetation or noise.",
+      unstable:
+        "Pink where direction changes after smoothing. " +
+        g.flagCounts[5].toLocaleString() +
+        " of " +
+        g.flowCells.toLocaleString() +
+        " cells.",
+    }[overlay] ||
+    (hydro.includes(mode)
+      ? "Dark gaps excluded. D8 follows steepest descent and stops at pits. " +
+        ((100 * g.flagCounts[5]) / g.flowCells).toFixed(0) +
+        "% sensitive to smoothing. Exploratory only."
+      : "");
+  if (!photo || overlay) {
+    const colors =
+      geo.attributes.color ||
+      new T.BufferAttribute(new Float32Array(z.length * 3), 3);
+    const v = new T.Vector3(),
+      sun = new T.Vector3(-0.55, 0.8, -0.4).normalize(),
+      tint = new T.Color();
+    for (let i = 0; i < z.length; i++) {
+      if (!Number.isFinite(z[i])) continue;
+      const flag = flags[i];
+      if (photo) col.set(0xffffff);
+      else if (mode === "flow")
+        col.copy(palette[direction[i]] || tint.set(0x192128));
+      else if (mode === "topo" || mode === "relief") {
+        v.fromBufferAttribute(geo.attributes.normal, i);
+        col
+          .set(mode === "topo" ? 0xe8e2ca : 0xd8dcd4)
+          .multiplyScalar(0.38 + 0.62 * Math.max(0, v.dot(sun)));
+      } else {
+        const t =
+          mode === "slope"
+            ? degrees(slope[i]) / 20
+            : mode === "percent"
+              ? slope[i] / 40
+              : mode === "accum"
+                ? Math.log1p(accum[i]) / Math.log(101)
+                : (z[i] - low) / (high - low || 1);
+        if (!Number.isFinite(t)) col.set(0x192128);
+        else {
+          const u = T.MathUtils.clamp(t, 0, 1) * 4,
+            j = Math.min(3, Math.floor(u));
+          col.copy(palette[j]).lerp(palette[j + 1], u - j);
         }
-        return records;
-      })
-      .catch((err) => {
-        recordsPromise = null;
-        throw err;
-      }));
+      }
+      let mark = 0;
+      if (overlay === "coverage")
+        mark = counts[i] < 3 ? 0xff20ad : counts[i] < 8 ? 0xffb733 : 0x5feb94;
+      if (overlay === "gap" && flag & 8) mark = 0xffad18;
+      if (overlay === "unstable" && flag & 32) mark = 0xff3289;
+      if (overlay === "flags")
+        mark =
+          flag & 3 ? 0xff3226 : flag & 20 ? 0xff19bf : flag & 8 ? 0xffb419 : 0;
+      if (mark) col.lerp(tint.set(mark), photo ? 0.96 : 0.82);
+      colors.setXYZ(i, col.r, col.g, col.b);
+    }
+    geo.setAttribute("color", colors);
+    g.samples.setAttribute("color", colors);
+    colors.needsUpdate = true;
   }
-  async function change() {
-    const id = ++version,
-      mode = select.value,
-      interval = Number(step.value);
-    const contours = mode === "topo" || mode === "atlas";
-    const photo = mode === "ortho" || mode === "atlas";
-    step.hidden = !contours;
+}
+
+function contours(array, step, base) {
+  const groups = [[], []],
+    labels = [];
+  for (let i = 0; i < array.length; ) {
+    const h = array[i++],
+      n = array[i++];
+    if (!Number.isInteger(n) || n < 2 || i + 2 * n > array.length)
+      throw Error("Invalid contour record");
+    const xy = array.subarray(i, i + 2 * n);
+    i += 2 * n;
+    const major = Math.round(h / step) % 5 === 0,
+      dest = groups[+major],
+      y = h - base + 0.025;
+    for (let j = 2; j < xy.length; j += 2)
+      dest.push(xy[j - 2], y, xy[j - 1], xy[j], y, xy[j + 1]);
+    if (n >= 22) {
+      const k = 2 * Math.floor(n / 2);
+      labels.push({
+        h: +h.toFixed(3),
+        p: new T.Vector3(xy[k], y, xy[k + 1]),
+        n,
+        major,
+      });
+    }
+  }
+  labels.sort((a, b) => b.major - a.major || b.n - a.n);
+  return { groups, labels };
+}
+export async function installCartography(context) {
+  const { meta, active, mesh, scene, camera, orbit, canvas, draw, exit } =
+    context;
+  const model = $("model"),
+    select = $("mapMode"),
+    step = $("mapInterval"),
+    overlay = $("overlay"),
+    lines = new T.Group();
+  const native = mesh.material,
+    shaded = new T.MeshBasicMaterial({
+      vertexColors: true,
+      side: T.DoubleSide,
+    });
+  const dots = new T.Points(
+    new T.BufferGeometry(),
+    new T.PointsMaterial({
+      size: 2,
+      sizeAttenuation: false,
+      vertexColors: true,
+    }),
+  );
+  scene.add(lines, dots);
+  const measures = installMeasures(context);
+  let grid,
+    version = 0,
+    labels = [],
+    current = "",
+    custom = 0.1;
+  for (const i of [0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 20, 50, 100])
+    step.add(new Option(i + " m", i));
+  step.add(new Option("Custom…", "custom"));
+  step.value = String(
+    meta.interval <= 0.25 ? 0.25 : meta.interval <= 1 ? 5 : meta.interval,
+  );
+  if (!step.value) step.value = "5";
+  const interval = () =>
+    step.value === "custom" ? custom : Number(step.value);
+  downloads(interval);
+  function compass() {
+    const cam = camera(),
+      d = cam.position.clone().sub(orbit.target),
+      w = canvas.clientWidth,
+      h = canvas.clientHeight;
+    $("north").style.transform = "rotate(" + Math.atan2(d.x, d.z) + "rad)";
+    const mpp =
+      (cam.isOrthographicCamera
+        ? (cam.top - cam.bottom) / cam.zoom
+        : 2 *
+          d.length() *
+          Math.tan(T.MathUtils.degToRad(cam.getEffectiveFOV() / 2))) /
+      Math.max(1, h);
+    const unit = 10 ** Math.floor(Math.log10(Math.max(0.001, 110 * mpp)));
+    const length = +(
+      unit * ((110 * mpp) / unit >= 5 ? 5 : (110 * mpp) / unit >= 2 ? 2 : 1)
+    ).toPrecision(4);
+    $("mapScale").style.width = length / mpp + "px";
+    $("mapScale").textContent =
+      (cam.isOrthographicCamera ? "" : "≈ ") + length + " m";
+    $("tags").replaceChildren();
+    if (!lines.visible || !$("labels").checked || !orbit.enabled) return;
+    const seen = new Map(),
+      placed = [],
+      p = new T.Vector3();
+    for (const l of labels) {
+      if ((seen.get(l.h) || 0) >= 2) continue;
+      p.copy(l.p).project(cam);
+      const x = ((1 + p.x) * w) / 2,
+        y = ((1 - p.y) * h) / 2;
+      if (
+        Math.abs(p.z) > 1 ||
+        x < 44 ||
+        x > w - 44 ||
+        y < 17 ||
+        y > h - 34 ||
+        placed.some(([a, b]) => Math.abs(x - a) < 106 && Math.abs(y - b) < 56)
+      )
+        continue;
+      const tag = document.createElement("span");
+      tag.textContent = l.h + " m";
+      tag.style.left = x + "px";
+      tag.style.top = y + "px";
+      if (l.major) tag.style.color = "#ffc057";
+      $("tags").append(tag);
+      seen.set(l.h, (seen.get(l.h) || 0) + 1);
+      placed.push([x, y]);
+      if (placed.length === 16) break;
+    }
+  }
+  function dispose() {
     for (const line of [...lines.children]) {
       lines.remove(line);
       line.geometry.dispose();
-      if (line.isSprite) {
-        line.material.map.dispose();
-        line.material.dispose();
-      }
+      line.material.dispose();
     }
-    dots.visible = mode === "points";
-    mesh.visible = !dots.visible;
-    mesh.material = photo ? native : shaded;
-    legend.textContent =
-      mode === "atlas"
-        ? "Orthophoto · index contours every " + 5 * interval + " m"
-        : mode === "ortho"
-          ? "Orthophoto on " + meta.surface
-          : mode === "slope"
-            ? "Slope · green 0° · ochre 20° · red ≥40°"
-            : mode === "topo"
-              ? "Index contours every " + 5 * interval + " m"
-              : mode === "points"
-                ? "Grid samples from " + meta.surface
-                : mode === "relief"
-                  ? "Light from northwest"
-                  : "Elevation · " +
-                    meta.range.map((x) => x.toFixed(1)).join(" – ") +
-                    " m";
-    if (!photo) {
-      for (let i = 0; i < xyz.count; i++) {
-        v.fromBufferAttribute(normals, i).normalize();
-        const shade = 0.6 + 0.4 * Math.max(0, v.dot(sun));
-        const t =
-          mode === "slope"
-            ? (Math.acos(T.MathUtils.clamp(v.y, -1, 1)) * 180) / Math.PI / 40
-            : (xyz.getY(i) + meta.origin[2] - meta.range[0]) /
-              (meta.range[1] - meta.range[0] || 1);
-        const ramp = mode === "slope" ? slope : palette,
-          u = T.MathUtils.clamp(t, 0, 1) * 4,
-          j = Math.min(3, Math.floor(u));
-        if (mode === "topo" || mode === "relief")
-          col.set(mode === "topo" ? 0xe8e2ca : 0xc2c5bd);
-        else col.copy(ramp[j]).lerp(ramp[j + 1], u - j);
-        col.multiplyScalar(shade);
-        colors.setXYZ(i, col.r, col.g, col.b);
-      }
-      geometry.setAttribute("color", colors);
-      points.setAttribute("color", colors);
-      colors.needsUpdate = true;
-    }
+    labels = [];
+    current = "";
+  }
+  async function refresh() {
+    const id = ++version,
+      spacing = interval(),
+      path = url(grid.mode, "lines", spacing);
+    const enabled = $("lines").checked;
+    $("lineNote").textContent = enabled
+      ? "Index every " + +(spacing * 5).toFixed(3) + " m · gold over cyan"
+      : "";
+    document.querySelector("output").textContent =
+      document
+        .querySelector("output")
+        .textContent.split(" · index contours")[0] +
+      (enabled ? " · index contours" : "");
+    $("alert").hidden = !enabled || spacing >= 0.25;
+    $("alert").textContent =
+      "Fine interval · Noise may exceed " + spacing + " m";
+    $("progress").hidden = true;
+    lines.visible = enabled && current === path;
     draw();
-    if (!contours) return;
-    indexMaterial.color.setHex(photo ? 0xfce4a0 : 0x66462e);
-    minorMaterial.color.setHex(photo ? 0xc6ad77 : 0x988568);
-    const source = await records();
-    if (id !== version) return;
-    const groups = [[], []],
-      labels = new Map();
-    for (const { h, xy } of source) {
-      if (Math.abs(h / interval - Math.round(h / interval)) > 0.001) continue;
-      const major = Math.round(h / interval) % 5 === 0,
-        dest = groups[Number(major)];
-      for (let i = 2; i < xy.length; i += 2)
-        dest.push(
-          xy[i - 2] + meta.line_offset[0],
-          h - meta.origin[2] + 0.12,
-          xy[i - 1] + meta.line_offset[1],
-          xy[i] + meta.line_offset[0],
-          h - meta.origin[2] + 0.12,
-          xy[i + 1] + meta.line_offset[1],
+    if (!enabled || current === path) return;
+    dispose();
+    $("progress").hidden = false;
+    $("progress").textContent = "Tracing " + spacing + " m contours…";
+    try {
+      const a = new Float32Array(await binary(path));
+      if (id !== version) return;
+      const data = contours(a, spacing, meta.origin[2]);
+      labels = data.labels;
+      data.groups.forEach((arr, i) => {
+        if (!arr.length) return;
+        const geom = new LineSegmentsGeometry().setPositions(
+          new Float32Array(arr),
         );
-      if (
-        major &&
-        xy.length > 120 &&
-        (!labels.has(h) || labels.get(h).length < xy.length)
-      )
-        labels.set(h, xy);
+        for (const dark of [true, false]) {
+          const mat = new LineMaterial({
+            color: dark ? 0x081920 : i ? 0xffbb3b : 0xaefbff,
+            linewidth: (i ? 2.2 : 1.2) + (dark ? 1.55 : 0),
+            transparent: true,
+            opacity: dark ? 0.73 : 0.94,
+            depthWrite: false,
+          });
+          const line = new LineSegments2(geom, mat);
+          line.renderOrder = 1 + 2 * i + Number(!dark);
+          lines.add(line);
+        }
+      });
+      if (!a.length)
+        $("lineNote").textContent = "No crossings. Reduce the interval.";
+      lines.visible = true;
+      current = path;
+      draw();
+    } catch (e) {
+      if (id === version) $("lineNote").textContent = e.message;
+    } finally {
+      if (id === version) $("progress").hidden = true;
     }
-    groups.forEach((arr, i) => {
-      const g = new T.BufferGeometry();
-      g.setAttribute("position", new T.Float32BufferAttribute(arr, 3));
-      lines.add(new T.LineSegments(g, i ? indexMaterial : minorMaterial));
-    });
-    for (const [h, xy] of labels) {
-      const c = document.createElement("canvas");
-      c.width = 128;
-      c.height = 40;
-      const ctx = c.getContext("2d");
-      ctx.fillStyle = "#f7f0d8";
-      ctx.fillRect(0, 0, 128, 40);
-      ctx.font = "bold 24px sans-serif";
-      ctx.fillStyle = "#50442e";
-      ctx.textAlign = "center";
-      ctx.fillText(h + " m", 64, 29);
-      const tex = new T.CanvasTexture(c);
-      tex.colorSpace = T.SRGBColorSpace;
-      const s = new T.Sprite(
-          new T.SpriteMaterial({ map: tex, depthWrite: false }),
-        ),
-        i = 2 * Math.floor(xy.length / 4);
-      s.scale.set(16, 5, 1);
-      s.position.set(
-        xy[i] + meta.line_offset[0],
-        h - meta.origin[2] + 1,
-        xy[i + 1] + meta.line_offset[1],
-      );
-      lines.add(s);
+  }
+  function update() {
+    paint(grid, mesh, native, shaded, dots);
+    refresh();
+  }
+  async function source() {
+    exit();
+    version++;
+    $("progress").hidden = false;
+    $("progress").textContent = "Reading elevation and coverage…";
+    $("mapTools").inert = true;
+    try {
+      const g = await loadGrid(model.value, meta.origin);
+      measures.setGrid(g);
+      dots.geometry.dispose();
+      mesh.geometry.dispose();
+      grid = g;
+      dots.geometry = g.samples;
+      mesh.geometry = g.geo;
+      const ground = Boolean(g.flowCells);
+      for (const opt of select.options)
+        opt.disabled = !ground && hydro.includes(opt.value);
+      for (const opt of overlay.options)
+        opt.disabled =
+          (!ground && opt.value === "unstable") ||
+          (!g.footprints && opt.value === "coverage") ||
+          (!g.reference && opt.value === "gap");
+      if (select.selectedOptions[0].disabled) select.value = "height";
+      if (overlay.selectedOptions[0].disabled) overlay.value = "";
+      $("travel").disabled = !ground;
+      if (!ground) $("travel").value = "fly";
+      evidence(g, active, meta);
+      $("mapTools").hidden = false;
+      update();
+    } catch (e) {
+      if (!grid) throw e;
+      model.value = grid.mode;
+      $("progress").textContent = e.message;
+    } finally {
+      $("mapTools").inert = false;
     }
-    draw();
   }
-  function refresh() {
-    change().catch((err) => (legend.textContent = err.message));
-  }
-  select.onchange = step.onchange = refresh;
-  const ray = new T.Raycaster();
-  canvas.addEventListener("pointerup", (e) => {
-    const box = canvas.getBoundingClientRect();
-    ray.setFromCamera(
-      {
-        x: (2 * (e.clientX - box.left)) / box.width - 1,
-        y: 1 - (2 * (e.clientY - box.top)) / box.height,
-      },
-      camera,
-    );
-    const hit = ray.intersectObject(mesh)[0];
-    if (hit) {
-      const p = hit.point;
-      info.textContent =
-        (meta.origin[0] + p.x).toFixed(1) +
-        " E · " +
-        (meta.origin[1] - p.z).toFixed(1) +
-        " N · " +
-        (meta.origin[2] + p.y).toFixed(1) +
-        " m";
-    }
-  });
-  function compass() {
-    const d = camera.position.clone().sub(orbit.target);
-    north.style.transform = "rotate(" + -Math.atan2(d.x, d.z) + "rad)";
-    const metersPerPixel =
-      (2 *
-        d.length() *
-        Math.tan(T.MathUtils.degToRad(camera.getEffectiveFOV() / 2))) /
-      Math.max(1, canvas.clientHeight);
-    const length =
-      10 ** Math.floor(Math.log10(Math.max(0.01, 90 * metersPerPixel)));
-    scale.style.width = length / metersPerPixel + "px";
-    scale.textContent = length + " m";
-  }
-  orbit.addEventListener("change", compass);
-  new ResizeObserver(compass).observe(canvas);
-  panel.querySelector("#mapDatum").textContent =
-    meta.crs + " · " + meta.vertical;
-  compass();
-  refresh();
-  return {
-    setMode(value) {
-      if ([...select.options].some((o) => o.value === value)) {
-        select.value = value;
-        refresh();
-      }
-    },
-    setInterval(value) {
-      if (supported.includes(value)) {
-        step.value = String(value);
-        refresh();
-      }
-    },
+  model.querySelector("[value=dsm]").disabled = !active.products.dsm;
+  model.onchange = source;
+  select.onchange = () => {
+    $("lines").checked = ["topo", "atlas"].includes(select.value);
+    update();
   };
+  overlay.onchange = update;
+  step.onchange = () => {
+    $("custom").hidden = step.value !== "custom";
+    if ($("custom").hidden) {
+      $("lines").checked = true;
+      refresh();
+    } else $("custom").requestSubmit();
+  };
+  $("custom").onsubmit = (e) => {
+    e.preventDefault();
+    custom = Number($("customStep").value);
+    $("lines").checked = true;
+    refresh();
+  };
+  $("lines").onchange = refresh;
+  $("labels").onchange = draw;
+  await source();
+  return { compass };
 }

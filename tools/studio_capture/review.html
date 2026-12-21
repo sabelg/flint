@@ -1,47 +1,192 @@
 <!doctype html>
-<html lang="en"><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Flint Studio · Ground review</title>
-<style>
-*{box-sizing:border-box}body{margin:0;background:#151c21;color:#edf5f5;font:14px/1.45 system-ui,sans-serif}
-#view{display:block;width:100vw;height:100dvh;outline:none}
-aside,footer{position:absolute;background:#151c21ef;border:1px solid #516061;border-radius:12px;padding:16px}
-aside{top:16px;left:16px;width:min(316px,88vw);max-height:82dvh;overflow:auto}
-h1{font:25px Georgia;margin:4px 0 16px}header{letter-spacing:2px;color:#a0d7cc;font-size:11px}
-button,select,input{border-radius:6px;border:1px solid #435656;background:#263036;color:inherit;padding:7px;font:inherit;cursor:pointer}
-button:hover,button[aria-pressed=true]{background:#c2efdd;color:#193029}
-label{display:flex;justify-content:space-between;align-items:center;margin:10px 0}
-input{width:85px}small,output,#mapDatum{display:block;color:#b9c9ca;margin-top:8px}
-#mapCoord,#metrics{font-variant-numeric:tabular-nums;color:#bce8d9;margin-top:8px}
-footer{bottom:14px;right:14px;display:flex;align-items:center;gap:18px;font-size:12px}
-#mapScale{text-align:center;border-bottom:2px solid #90d1bd}#north{display:block}
-#status{max-width:56vw}summary{cursor:pointer;margin-top:12px}
-</style>
-<canvas id="view" tabindex="0" aria-label="Interactive estimated terrain"></canvas>
-<aside><header>FLINT STUDIO / CAPTURE</header><h1>Ground review</h1>
-<button id="walk" aria-pressed="false">Explore</button>
-<select id="travel" aria-label="Movement"><option value="fly">Free flight</option><option value="walk">Ground follow</option></select>
-<button id="home">Frame</button>
-<button id="fullscreen">Fullscreen</button>
-<a id="switch" style="color:#bce8d9" hidden></a>
-<small id="coverage"></small>
-<label>Speed <input id="speed" type="number" min=".3" max="12" step=".5" value="2"></label>
-<label>Eye height <input id="eye" type="number" min="1" max="2.5" step=".1" value="1.7"></label>
-<section id="mapTools" hidden>
-<label>Surface <select id="mapMode"><option value="ortho">Orthophoto</option><option value="atlas">Photo + contours</option><option value="topo">Contour map</option><option value="height">Elevation</option><option value="slope">Slope</option><option value="relief">Shaded relief</option><option value="points">Mesh samples</option></select></label>
-<label>Contour interval <select id="mapInterval"></select></label>
-<label id="poseControl" style="display:none">Camera positions <input id="poses" type="checkbox"></label>
-<small id="poseCount"></small>
-<output></output><div id="mapCoord"></div><div id="mapDatum"></div>
-<details><summary>Measure estimated ground</summary>
-<p>Shift-click vertices in boundary order. The area closes the polygon. Use a simple, non-crossing outline.</p>
-<button id="clear">Clear marks</button><div id="metrics"></div>
-<div id="profile" hidden><small>Estimated elevation along last segment</small>
-<canvas id="chart" width="500" height="155" style="width:100%"></canvas>
-<small id="range"></small><button id="save">Export profile CSV</button></div></details>
-</section>
-<small id="note">This mesh is estimated ground. Missing surfaces, trees and obstacle heights are not collision geometry. Browser inspection uses WebGL2.</small>
-</aside>
-<footer><span id="status">Loading terrain…</span><span id="north">N ↑</span><span id="mapScale"></span></footer>
-<script type="importmap">{"imports":{"three":"/three/build/three.module.js","three/addons/":"/three/examples/jsm/"}}</script>
-<script type="module" src="/review-js/review.js"></script></html>
+<html lang="en">
+  <meta charset="utf-8" /><meta
+    name="viewport"
+    content="width=device-width,initial-scale=1"
+  />
+  <link rel="icon" href="data:," /><link
+    rel="stylesheet"
+    href="/review-js/survey.css"
+  />
+  <title>Flint Studio · Survey</title>
+  <body>
+    <header>
+      <button id="panel" aria-label="Toggle survey tools">☰</button
+      ><b>FLINT <i>/</i> Survey</b>
+      <h1>Terrain</h1>
+      <span class="badge">Estimated</span>
+      <select id="projection" aria-label="View">
+        <option>Orthographic</option>
+        <option>Aerial</option>
+        <option>Perspective</option>
+        <option>Orbit 3D</option>
+      </select>
+      <button id="home">Frame</button
+      ><button id="fullscreen">Fullscreen</button>
+    </header>
+    <main>
+      <aside>
+        <section id="mapTools" hidden>
+          <label
+            >Elevation source<select id="model">
+              <option value="dtm">DTM · Ground</option>
+              <option value="smooth">DTM · Smoothed</option>
+              <option value="dsm">DSM · Surface</option>
+            </select></label
+          >
+          <label
+            >Map<select id="mapMode">
+              <option value="atlas">Photo + contours</option>
+              <option value="ortho">Orthophoto</option>
+              <option value="topo">Contour map</option>
+              <option value="height">Elevation</option>
+              <option value="slope">Slope · degrees</option>
+              <option value="percent">Slope · percent</option>
+              <option value="relief">Shaded relief</option>
+              <option value="points">Mesh samples</option>
+              <option value="flow">Flow direction</option>
+              <option value="accum">Contributing area</option>
+            </select></label
+          >
+          <label
+            >Contour interval<select
+              id="mapInterval"
+              aria-label="Contour interval"
+            ></select
+          ></label>
+          <form id="custom" hidden>
+            <input
+              aria-label="Custom interval in meters"
+              id="customStep"
+              step=".001"
+              min=".01"
+              max="1000"
+              required
+              type="number"
+              value=".1"
+            />
+            m <button>Apply</button>
+          </form>
+          <div class="row">
+            <label><input id="lines" type="checkbox" checked />Contours</label
+            ><label><input id="labels" type="checkbox" checked />Labels</label>
+          </div>
+          <div id="legend" hidden></div>
+          <output></output><small id="lineNote"></small>
+          <label
+            >Overlay<select id="overlay">
+              <option value="">Off</option>
+              <option value="coverage">Photo coverage</option>
+              <option value="flags">Confidence flags</option>
+              <option value="gap">Surface gaps</option>
+              <option value="unstable">Flow sensitivity</option>
+            </select></label
+          >
+          <small id="support"></small>
+          <label id="poseControl" hidden
+            ><input id="poses" type="checkbox" />Camera positions</label
+          ><small id="poseCount"></small>
+          <div id="mapCoord">Click the map for coordinates and elevation.</div>
+          <details id="measuring" open>
+            <summary>Measure &amp; section</summary>
+            <div class="row">
+              <select id="tool" aria-label="Measurement">
+                <option value="inspect">Inspect</option>
+                <option value="line">Distance</option>
+                <option value="section">Cross-section</option>
+                <option value="area">Area</option>
+                <option value="volume">Cut / fill</option>
+                <option value="trace">Trace flow</option>
+              </select>
+              <button id="undo" title="Remove last vertex">Undo</button
+              ><button id="clear">Clear</button>
+            </div>
+            <small id="tip">Shift-click to mark a path.</small>
+            <label id="plane" hidden
+              >Level (m)<input id="reference" type="number" step=".01"
+            /></label>
+            <div id="metrics" aria-live="polite"></div>
+            <div id="profile" hidden>
+              <small>Elevation along marked line</small
+              ><canvas id="chart" aria-label="Elevation profile"></canvas
+              ><small id="range"></small>
+              <div id="cursor"></div>
+              <button id="save">Profile CSV</button>
+            </div>
+          </details>
+          <details id="dataInfo">
+            <summary>Evidence &amp; accuracy</summary>
+            <div id="mapDatum"></div>
+            <small id="coverage"></small><small id="accuracy"></small
+            ><a id="coverageMap" hidden target="_blank" rel="noopener"
+              >Open capture map ↗</a
+            >
+          </details>
+          <details id="downloads">
+            <summary>Export</summary>
+            <select aria-label="Export format" id="format"></select
+            ><button id="download">Download</button
+            ><small id="exportNote"></small>
+          </details>
+        </section>
+        <details id="movement">
+          <summary>Explore terrain</summary>
+          <button id="walk" aria-pressed="false">Explore</button>
+          <select id="travel" aria-label="Movement">
+            <option value="fly">Free flight</option>
+            <option value="walk">Ground follow</option>
+          </select>
+          <label
+            >Speed
+            <input
+              id="speed"
+              type="number"
+              min=".3"
+              max="12"
+              step=".5"
+              value="2"
+          /></label>
+          <label
+            >Eye height
+            <input
+              id="eye"
+              type="number"
+              min="1"
+              max="2.5"
+              step=".1"
+              value="1.7"
+          /></label>
+          <a id="switch" hidden></a>
+        </details>
+        <small id="note"
+          >Estimated elevations · No independent accuracy checks. Generated
+          scenery is excluded.</small
+        >
+      </aside>
+      <div id="viewport">
+        <canvas
+          id="view"
+          tabindex="0"
+          aria-label="Interactive survey terrain"
+        ></canvas>
+        <div id="tags"></div>
+        <button id="north" title="North up">↑ N</button>
+        <div id="mapScale"></div>
+        <div id="progress">Loading terrain…</div>
+        <div id="alert" hidden></div>
+      </div>
+    </main>
+    <footer>
+      <span id="status">Opening survey…</span><span id="grid"></span>
+    </footer>
+    <script type="importmap">
+      {
+        "imports": {
+          "three": "/three/build/three.module.js",
+          "three/addons/": "/three/examples/jsm/"
+        }
+      }
+    </script>
+    <script type="module" src="/review-js/review.js"></script>
+  </body>
+</html>
