@@ -305,6 +305,9 @@ def test_transfer_colors_facing() raises:
 def test_device_attention() raises:
     # Packed Q/K/V with distinct offsets, two heads, and a final partial key tile.
     var gpu = TrellisGpu()
+    var empty = gpu.empty(0, 80)
+    var normalized = gpu.group_norm(empty, 8, 1e-6, -1, -1)
+    assert_equal(normalized.count(), 0)
     var q = Tensor.zeros([3, 161])
     var kv = Tensor.zeros([69, 322])
     for i in range(len(q.f)):

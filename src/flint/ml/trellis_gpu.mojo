@@ -573,8 +573,10 @@ struct TrellisGpu(Movable):
         mut self, x: Rows, groups: Int, eps: Float32, gain: Int, bias: Int, act: Int = ACT_NONE
     ) raises -> Rows:
         """GroupNorm over all rows (float32 statistics, fp16 output) and an optional activation."""
-        if x.cols % groups != 0:
-            raise Error("GroupNorm channels must divide into groups")
+        if groups <= 0 or x.cols % groups != 0:
+            raise Error("GroupNorm needs a positive group count that divides the channel count")
+        if x.count() == 0:
+            return self.empty(x.rows, x.cols)
         var part = self.empty(groups * _GN_CHUNKS, 2)
         var stats = self.empty(groups, 2)
         self.ctx.enqueue_function[_group_partials](
