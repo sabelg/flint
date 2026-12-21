@@ -152,6 +152,72 @@ def process(folder, log):
     )
     if (folder / "cancel").exists():
         raise Cancelled()
+    layers = folder / "layers"
+    layers.mkdir(exist_ok=True)
+    if (work / "odm_dem/dsm.tif").is_file() and (
+        work / "odm_georeferencing/coords.txt"
+    ).is_file():
+        try:
+            run(
+                "Preparing registered point layers",
+                [
+                    str(RUNTIME.parent / "flint-platform-env/bin/python"),
+                    str(HERE / "capture_layers.py"),
+                    str(work),
+                    str(layers),
+                ],
+                False,
+            )
+            if (layers / "frame.json").exists():
+                run(
+                    "Preserving the surface model",
+                    base
+                    + [
+                        "-v",
+                        f"{work}:/flight:ro",
+                        "-v",
+                        f"{layers}:/layers",
+                        "--entrypoint",
+                        "python3",
+                        image,
+                        "/scripts/terrain_export.py",
+                        profile,
+                        "--surface",
+                    ],
+                )
+                obj = work / "odm_texturing/odm_textured_model_geo.obj"
+                if obj.is_file() and not (layers / "surface.glb").exists():
+                    run(
+                        "Reading full-scene textures",
+                        base
+                        + [
+                            "-v",
+                            f"{work}:/flight:ro",
+                            "-v",
+                            f"{layers}:/layers",
+                            "--entrypoint",
+                            "python3",
+                            image,
+                            "-c",
+                            "from modules.gltf import obj2glb; obj2glb('/flight/odm_texturing/odm_textured_model_geo.obj', '/layers/source.glb', draco_compression=False)",
+                        ],
+                    )
+                    run(
+                        "Indexing supported 3D surfaces",
+                        [
+                            str(RUNTIME.parent / "flint-platform-env/bin/python"),
+                            str(HERE / "support_mesh.py"),
+                            str(layers / "source.glb"),
+                            str(layers / "dense.bin"),
+                            str(layers / "surface.glb"),
+                            "0.32",
+                        ],
+                        False,
+                    )
+        except RuntimeError as error:
+            print("Optional layer unavailable:", error, file=log, flush=True)
+    if (folder / "cancel").exists():
+        raise Cancelled()
     asset = PROJECT / "assets" / (folder.name + ".glb")
     asset.parent.mkdir(exist_ok=True, parents=True)
     staging = asset.with_suffix(".partial")

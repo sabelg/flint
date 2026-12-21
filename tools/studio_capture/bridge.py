@@ -163,6 +163,13 @@ def lookup(request):
 
 PRODUCTS = {
     "glb": "Estimated ground GLB",
+    "frame": "Calibrated views",
+    "sparse": "Sparse points",
+    "dense": "Dense point samples",
+    "canopy": "DSM mesh",
+    "appearance": "Gaussian layer",
+    "coverageMap": "Flight coverage",
+    "volume": "Dense mesh",
     "splats": "Gaussian study · experimental PLY",
     "surface": "Textured 3D surface GLB",
     "dtm": "Ground TIFF",
@@ -181,7 +188,15 @@ def outputs(folder):
     key = folder.name
     work = folder / "work" if (folder / "work").is_dir() else folder
     layers = work if (work / "map.json").exists() else scenes.parent / key
+    overlay = folder / "layers"
     paths = {
+        "frame": overlay / "frame.json",
+        "sparse": overlay / "sparse.bin",
+        "dense": overlay / "dense.bin",
+        "canopy": overlay / "dsm.glb",
+        "appearance": overlay / "appearance.splat",
+        "coverageMap": overlay / "coverage.svg",
+        "volume": overlay / "surface.glb",
         "thumbnail": folder / "preview.png",
         "glb": project / "assets" / (key + ".glb"),
         "splats": work / "experimental.ply",
@@ -198,6 +213,38 @@ def outputs(folder):
         "contours": layers / "contours.geojson",
     }
     return paths
+
+
+# A milestone can be published atomically before the orthophoto is ready.
+# Never serve the mutable reconstruction work directory through this route.
+INSPECTION = {
+    "frame": "frame.json",
+    "volume": "surface.glb",
+    "dense": "dense.bin",
+    "sparse": "sparse.bin",
+    "appearance": "appearance.splat",
+}
+
+
+def inspection(folder):
+    root = folder / "inspection"
+    if root.is_symlink() or not root.is_dir():
+        return {}
+    files = {k: root / name for k, name in INSPECTION.items()}
+    safe = {
+        k: p
+        for k, p in files.items()
+        if p.is_file() and not p.is_symlink() and p.stat().st_size > 0
+    }
+    return safe if "volume" in safe and "frame" in safe else {}
+
+
+@routes.get("/inspection/{key}/{kind}")
+async def preview_mesh(request):
+    path = inspection(lookup(request)).get(request.match_info["kind"])
+    if path is None:
+        raise web.HTTPNotFound()
+    return web.FileResponse(path, headers={"Cache-Control": "private, no-cache"})
 
 
 def quality(paths):
@@ -278,6 +325,12 @@ async def flights(request):
                     "odm_dem": "Terrain generation",
                     "odm_orthophoto": "Orthomosaic",
                 }.get(marks[-1].decode(), stage)
+        if (
+            status == "Processing"
+            and (folder / "work/opensfm/undistorted/openmvs/depthmaps").is_dir()
+            and not (folder / "work/odm_filterpoints/point_cloud.ply").exists()
+        ):
+            stage = "Dense reconstruction"
         products = {
             k: title
             for k, title in PRODUCTS.items()
@@ -301,6 +354,9 @@ async def flights(request):
                 ),
                 "importing": folder in imports,
                 "products": products,
+                "inspection": list(inspection(folder))
+                if "volume" not in products
+                else [],
                 "state": status,
                 "quality": quality(files) if status == "Ready" else "",
                 "count": len(names),
@@ -352,6 +408,9 @@ async def add_media(request):
     if not source or source.is_symlink() or not source.is_dir():
         raise web.HTTPBadRequest(text="Select a folder in the private inbox.")
     imports.add(folder)
+    if parent:
+        # A continued capture publishes a sibling version under the original project.
+        (folder / "group").write_text(label(prior, "group", parent))
     task = asyncio.create_task(asyncio.to_thread(import_folder, source, folder))
     task.add_done_callback(lambda _: imports.discard(folder))
     try:
@@ -474,6 +533,30 @@ async def review(request):
     return web.FileResponse(here / "review.html")
 
 
+@routes.get("/original/{key}/{name}")
+async def original(request):
+    folder = lookup(request)
+    name = request.match_info["name"]
+    media = folder / "images"
+    photo = media / name
+    if (
+        (state(folder) != "Ready" and not inspection(folder))
+        or not supported(name)
+        or photo.suffix.lower() not in images
+        or media.is_symlink()
+        or photo.is_symlink()
+        or not photo.is_file()
+    ):
+        raise web.HTTPNotFound()
+    return web.FileResponse(
+        photo,
+        headers={
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
 @routes.get("/file/{key}/{kind}")
 async def result(request):
     folder = lookup(request)
@@ -496,7 +579,9 @@ async def result(request):
         file,
         headers={
             "Cache-Control": "private, no-cache",
-            "Content-Disposition": ("inline" if kind == "thumbnail" else "attachment")
+            "Content-Disposition": (
+                "inline" if kind in ("thumbnail", "coverageMap") else "attachment"
+            )
             + '; filename="'
             + file.name
             + '"',

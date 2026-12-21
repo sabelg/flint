@@ -2,11 +2,12 @@ import * as T from "three";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import { HDRLoader } from "three/addons/loaders/HDRLoader.js";
 import { GLTFExporter } from "three/addons/exporters/GLTFExporter.js";
-import { configureOrbit, installWalk } from "/review-js/navigation.js";
+import { configureOrbit, installWalk } from "/review-js/navigation.js?v=4";
 import { restoreVertexTints } from "./native-landscape.js";
 import { yokohama } from "./yokohama.js";
 import { villa } from "./villa.js";
-import { editing } from "./scene.js";
+import { editing } from "./scene.js?v=4";
+import { inspectLayers, layerMatrix } from "./volume.js?v=4";
 import { capture } from "./capture.js?startup=2";
 
 const $ = (id) => document.getElementById(id);
@@ -52,6 +53,154 @@ let camera = perspective,
   envTurn = 0;
 const orbit = configureOrbit(camera, canvas);
 const V = T.Vector3;
+let volume,
+  region,
+  inspectionOnly = false,
+  locked = false;
+function lockSource(value) {
+  locked = value;
+  editor.editing(!value);
+  document.body.classList.toggle("exploring", value);
+  for (const target of document.querySelectorAll(
+    "#tree,#properties,#undo,#redo,#motion,#save,#publish,#export,#tools [data-mode],#coords,#snap,#camera",
+  )) {
+    target.inert = value;
+  }
+  orbit.maxPolarAngle = value ? Math.PI * 0.493 : Math.PI;
+  orbit.minDistance = value ? 1.2 : 0;
+  orbit.maxDistance = value ? extent * 2.5 : Infinity;
+  orbit.maxTargetRadius = value ? extent * 0.48 : Infinity;
+  if (value) orbit.cursor.copy(region.getCenter(new V()));
+}
+function explore() {
+  if (!volume) return;
+  setCamera("Perspective");
+  lockSource(true);
+  $("interaction").value = "Explore";
+}
+function cameraPanel(flight) {
+  const places = $("places");
+  places.hidden = true;
+  places.replaceChildren(new Option("Inspect a location", ""));
+  $("cameraPanel").hidden = !flight?.products.frame;
+  $("original").hidden = true;
+  $("shot").replaceChildren(new Option("Choose a camera", ""));
+  if (!flight?.products.frame) return;
+  const id = flight.key;
+  fetch((flight.partial ? "/inspection/" : "/file/") + id + "/frame")
+    .then((r) => r.json())
+    .then(({ views, bookmarks = [] }) => {
+      if (project !== id) return;
+      places.hidden = !bookmarks.length;
+      bookmarks.forEach((v, i) => places.add(new Option(v.title, String(i))));
+      places.onchange = () => {
+        if (!places.value) return aerial();
+        exitFly();
+        explore();
+        $("shot").value = "";
+        $("original").hidden = true;
+        const spot = bookmarks[Number(places.value)];
+        camera.fov = 48;
+        camera.zoom = 1;
+        camera.position.fromArray(spot.eye);
+        orbit.target.fromArray(spot.target);
+        camera.updateProjectionMatrix();
+        orbit.update();
+        draw();
+        say("Inspection view · areas hidden from the cameras may be missing");
+      };
+      views.forEach((v, i) => $("shot").add(new Option(v.name, String(i))));
+      $("shot").onchange = () => {
+        if (!$("shot").value) {
+          aerial();
+          return;
+        }
+        exitFly();
+        explore();
+        places.value = "";
+        const view = views[Number($("shot").value)];
+        const [x, y, z] = view.position;
+        const R = view.rotation;
+        const basis = new T.Matrix4().set(
+          R[0][0],
+          -R[0][1],
+          -R[0][2],
+          0,
+          R[2][0],
+          -R[2][1],
+          -R[2][2],
+          0,
+          -R[1][0],
+          R[1][1],
+          R[1][2],
+          0,
+          0,
+          0,
+          0,
+          1,
+        );
+        camera.position.set(x, z, -y);
+        camera.quaternion.setFromRotationMatrix(basis);
+        camera.zoom = 1;
+        camera.fov = 2 * T.MathUtils.radToDeg(Math.atan(view.h / (2 * view.f)));
+        camera.updateProjectionMatrix();
+        orbit.target
+          .copy(camera.position)
+          .addScaledVector(camera.getWorldDirection(new V()), Math.max(1, z));
+        const link = $("original");
+        link.hidden = !flight.names.includes(view.name);
+        link.href = "/original/" + id + "/" + encodeURIComponent(view.name);
+        draw();
+        say(
+          "Registered viewpoint · vertical field of view matched · lens distortion excluded",
+        );
+      };
+    })
+    .catch(() => say("Registered cameras unavailable · retry the project"));
+}
+function chooseMode(mode) {
+  if (inspectionOnly && !["Fly", "Explore"].includes(mode)) return;
+  if (!volume) return;
+  exitFly();
+  if (mode === "Edit") {
+    volume.select("ground");
+    lockSource(false);
+    $("interaction").value = "Edit";
+    say("Editing ground · save changes as a separate version");
+    return;
+  }
+  explore();
+  if (mode === "Walk") $("walkGround").click();
+  if (mode === "Fly") $("fly").click();
+  if (mode === "Survey") $("contours").click();
+}
+$("interaction").onchange = (e) => chooseMode(e.target.value);
+$("layer").onchange = (e) => {
+  exitFly();
+  explore();
+  if (editor.rows().length && e.target.value !== "ground") {
+    e.target.value = "ground";
+    return say(
+      "Save this edited version and reopen the original to inspect registered layers.",
+    );
+  }
+  volume.select(e.target.value);
+};
+$("footprint").onclick = () => {
+  $("tourTitle").textContent = projects[project][0] + " · Capture coverage";
+  $("tourView").src = "/file/" + project + "/coverageMap";
+  $("tour").showModal();
+};
+orbit.addEventListener("change", () => {
+  if (!locked || !orbit.enabled || !region || !camera.isPerspectiveCamera)
+    return;
+  const old = orbit.target.clone();
+  orbit.target.clamp(region.min, region.max);
+  camera.position.add(orbit.target.clone().sub(old));
+  const minimum = region.min.y + 0.5;
+  if (camera.position.y < minimum) camera.position.y = minimum;
+});
+
 const lightMaps = new Map();
 const projects = {
   villa: ["Nature Villa", "Architecture", "Daylight"],
@@ -75,6 +224,7 @@ function draw() {
   queued = true;
   requestAnimationFrame(() => {
     queued = false;
+    volume?.beforeDraw(camera, canvas);
     renderer.render(stage, camera);
     $("stats").textContent =
       canvas.width +
@@ -214,6 +364,10 @@ function recall(s) {
   resize();
 }
 function frame(all = false, dir = null) {
+  if (locked) {
+    aerial();
+    return;
+  }
   if (!model) return;
   const box = editor.bounds(
     all || !editor.selection.length ? [model] : editor.selection,
@@ -253,6 +407,10 @@ $("camera").onchange = () => {
 };
 let walking = false;
 function aerial() {
+  $("places").value = "";
+  $("shot").value = "";
+  $("original").hidden = true;
+  perspective.fov = 48;
   exitFly();
   setCamera("Perspective");
   editor.select(null);
@@ -279,6 +437,7 @@ $("walkGround").onclick = () => {
     return;
   }
   exitFly();
+  explore();
   walking = true;
   setCamera("Perspective");
   editor.select(null);
@@ -289,6 +448,8 @@ new MutationObserver(() => {
   $("walkGround").ariaPressed = String(active && walking);
   $("walkGround").textContent = active && walking ? "Exit walk" : "Walk";
   if (!active) walking = false;
+  if (volume && locked)
+    $("interaction").value = active ? (walking ? "Walk" : "Fly") : "Explore";
 }).observe($("fly"), { attributes: true, attributeFilter: ["aria-pressed"] });
 const exitFly = installWalk({
   camera: perspective,
@@ -298,13 +459,21 @@ const exitFly = installWalk({
   status: $("status"),
   size: () => extent,
   grounded: () => walking,
+  obstacle: () => (walking && !editor.rows().length ? volume?.obstacle : null),
+  limit: (p) =>
+    !locked ||
+    walking ||
+    (region.getCenter(new V()).distanceTo(p) < extent * 2.5 &&
+      p.y > region.min.y + 0.35),
   speed: () => (walking ? 2 : extent * 0.32),
-  model: () => model,
+  model: () =>
+    walking && volume && !editor.rows().length ? volume.floor : model,
   draw,
 });
 $("fly").addEventListener(
   "click",
   () => {
+    explore();
     setCamera("Perspective");
     editor.select(null);
   },
@@ -324,6 +493,15 @@ function dispose(root) {
 }
 async function openProject(id, version) {
   const info = projects[id];
+  const current = registry.get(id);
+  const partial = !!current?.inspection?.length;
+  const flight = partial
+    ? {
+        ...current,
+        partial: true,
+        products: Object.fromEntries(current.inspection.map((k) => [k, true])),
+      }
+    : current;
   if (!info) throw Error("Source is unavailable");
   const token = ++turn;
   ++envTurn;
@@ -333,11 +511,14 @@ async function openProject(id, version) {
   $("loading").hidden = false;
   $("loading").textContent = "Loading " + info[0] + "…";
   say("Opening " + info[0] + "…");
-  const timer = setTimeout(() => {
-    if (token !== turn) return;
-    ++turn;
-    loadFailure("Timed out. Check the SSH connection.");
-  }, 45000);
+  const timer = setTimeout(
+    () => {
+      if (token !== turn) return;
+      ++turn;
+      loadFailure("Timed out. Check the SSH connection.");
+    },
+    partial ? 150000 : 45000,
+  );
   function loadFailure(reason) {
     const box = document.createElement("div"),
       retry = document.createElement("button");
@@ -357,7 +538,9 @@ async function openProject(id, version) {
           $("loading").textContent = "Yokohama · " + n + " / " + total;
       });
     else {
-      const url = info[3] || "/library/" + id + ".glb";
+      const url = partial
+        ? "/inspection/" + id + "/volume"
+        : info[3] || "/library/" + id + ".glb";
       const manager = new T.LoadingManager();
       manager.setURLModifier((path) => {
         if (
@@ -376,21 +559,37 @@ async function openProject(id, version) {
         })
       ).scene;
     }
+    if (partial) {
+      const response = await fetch("/inspection/" + id + "/frame");
+      root.applyMatrix4(layerMatrix((await response.json()).offset));
+    }
     if (token !== turn) {
       dispose(root);
       return;
     }
+    volume?.release();
+    volume = null;
+    lockSource(false);
     if (model) {
       stage.remove(model);
       dispose(model);
     }
     model = root;
     project = id;
+    inspectionOnly = partial;
+    for (const option of $("interaction").options)
+      option.disabled = partial && !["Explore", "Fly"].includes(option.value);
+    $("walkGround").hidden = partial;
+    cameraPanel(flight);
     model.traverse((o) => {
       if (o.isMesh) {
         if (info[3] && o.material?.map) {
           // The ortho already contains captured illumination.
           const original = o.material;
+          original.map.anisotropy = Math.min(
+            renderer.capabilities.getMaxAnisotropy(),
+            8,
+          );
           o.material = new T.MeshBasicMaterial({
             map: original.map,
             side: T.DoubleSide,
@@ -474,7 +673,10 @@ async function openProject(id, version) {
       perspective.position.copy(point);
       orbit.update();
     }
-    if (info[3]) aerial();
+    if (info[3]) {
+      region = box.clone();
+      aerial();
+    }
     keys = version?.keys || [];
     keyCount();
     if (version) {
@@ -501,16 +703,48 @@ async function openProject(id, version) {
       stage.environment = null;
       stage.background = new T.Color(0x19262e);
       updateVersions();
+
+      if (flight) {
+        $("footprint").hidden = !flight.products.coverageMap;
+        volume = inspectLayers({
+          flight,
+          ground: model,
+          scene: stage,
+          renderer,
+          draw,
+          dispose,
+          say,
+          onChange: (title) => {
+            $("label").textContent = info[0] + " / " + title;
+          },
+        });
+        if (!version) {
+          explore();
+          const wanted = new URLSearchParams(location.search).get("layer");
+          const selected = [...$("layer").options].some(
+            (o) => o.value === wanted,
+          )
+            ? wanted
+            : flight.products.volume
+              ? "volume"
+              : flight.products.canopy
+                ? "canopy"
+                : "ground";
+          // The ground remains available even when another representation cannot load.
+          volume.select(selected);
+        } else $("interaction").value = "Edit";
+      }
       renderScene();
     } else await lighting();
     if (token !== turn) return;
-    say(
-      version
-        ? "Version reopened"
-        : info[3]
-          ? "Estimated ground · Drag to orbit · Scroll to zoom · Walk or Fly with WASD"
-          : "Editable source · save changes as a version",
-    );
+    if (!volume || version)
+      say(
+        version
+          ? "Version reopened"
+          : info[3]
+            ? "Estimated ground · Drag to orbit · Scroll to zoom · Walk or Fly with WASD"
+            : "Editable source · save changes as a version",
+      );
     $("loading").hidden = true;
   } catch (e) {
     if (token === turn) {
@@ -819,7 +1053,11 @@ function addFlight(f) {
   const b = entry(
     f.key,
     title,
-    f.profile === "Legacy" ? "Terrain" : f.profile + " · Terrain",
+    f.products.volume
+      ? "3D capture"
+      : f.profile === "Legacy"
+        ? "Terrain"
+        : f.profile + " · Terrain",
     () => openProject(f.key),
   );
   if (f.thumbnail)
@@ -846,25 +1084,36 @@ function inspectTerrain(suffix) {
 $("contours").onclick = () => inspectTerrain("#contours");
 function updateVersions() {
   const active = registry.get(project);
-  if (!active || !active.products.glb) return;
+  if (!active || (!active.products.glb && !active.inspection?.length)) return;
   $("terrainBar").hidden = false;
-  $("contours").hidden = !active.products.contours;
+  $("contours").hidden = inspectionOnly || !active.products.contours;
+  $("jobNote").textContent = "";
   const select = $("variants"),
     options = [];
   for (const f of registry.values()) {
     if (f.group !== active.group) continue;
+    if (f.profile === "Ultra") {
+      const progress = f.last.match(/\d+(?:\.\d+)?%/);
+      $("jobNote").textContent =
+        "Ultra · " +
+        (f.state === "Processing"
+          ? f.stage + (progress ? " · " + progress[0] : "")
+          : f.state === "Failed"
+            ? f.last
+            : f.state);
+    }
     const ready = f.state === "Ready" && f.products.glb;
     const opt = new Option(
       (f.profile === "Legacy" ? "Terrain" : f.profile) +
-        (ready ? "" : " · " + f.state),
+        (f.inspection?.length ? " · 3D view" : ready ? "" : " · " + f.state),
       f.key,
     );
-    opt.disabled = !ready;
+    opt.disabled = !ready && !f.inspection?.length;
     if (f.key === f.group) options.unshift(opt);
     else options.push(opt);
-    if (f.products.splats)
+    if (f.products.splats && !f.products.appearance)
       options.push(new Option("Gaussian study · PLY ↓", "splats:" + f.key));
-    if (f.products.surface)
+    if (f.products.surface && !f.products.volume && !f.inspection?.length)
       options.push(new Option("Textured surface", "surface:" + f.key));
   }
   const signature = options.map((o) => o.value + o.text).join();
@@ -901,6 +1150,10 @@ document.addEventListener("keydown", (e) => {
     return;
   }
   if ($("fly").ariaPressed === "true") return;
+  if (locked) {
+    if (k === "f") aerial();
+    return;
+  }
   if (ctrl && ["s", "z", "d", "y"].includes(k)) {
     e.preventDefault();
     $(

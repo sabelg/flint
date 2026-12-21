@@ -6,6 +6,7 @@ const deg = T.MathUtils.radToDeg,
   rad = T.MathUtils.degToRad;
 
 export function editing(scene, camera, orbit, canvas, draw) {
+  let editable = true;
   const pivot = new T.Group(),
     tool = new TransformControls(camera, canvas);
   const outline = new T.Box3Helper(new T.Box3(), 0x94f5ca);
@@ -192,6 +193,7 @@ export function editing(scene, camera, orbit, canvas, draw) {
     tool.attach(pivot);
   }
   function select(o, extend = false) {
+    if (!editable && o) return;
     if (!o) selected = [];
     else if (!extend) selected = [o];
     else if (selected.includes(o)) selected = selected.filter((i) => i !== o);
@@ -449,6 +451,7 @@ export function editing(scene, camera, orbit, canvas, draw) {
   );
   canvas.addEventListener("pointerup", (e) => {
     if (
+      !editable ||
       !root ||
       !down ||
       dragged ||
@@ -484,6 +487,14 @@ export function editing(scene, camera, orbit, canvas, draw) {
   });
   $("menu").onclick = () => $("menu").close();
   return {
+    editing(value) {
+      editable = value;
+      tool.enabled = value;
+      if (!value) {
+        select(null);
+        $("menu").close();
+      }
+    },
     initialize,
     mode,
     restore,
