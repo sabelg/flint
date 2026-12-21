@@ -1,7 +1,7 @@
 // Consume the original Flint Mojo/WASM geometry and texture ABI used by Nature Villa.
 import * as T from "three";
 
-export async function villa() {
+async function materials() {
   const r = await fetch("/library/villa.wasm");
   const {
     instance: { exports: w },
@@ -13,7 +13,7 @@ export async function villa() {
   if (end > w.memory.buffer.byteLength)
     w.memory.grow(Math.ceil((end - w.memory.buffer.byteLength) / 65536));
   w.flint_nv_init(state);
-  const group = new T.Group();
+
   const maps = new Map();
   function texture(i) {
     if (maps.has(i)) return maps.get(i);
@@ -40,6 +40,15 @@ export async function villa() {
     maps.set(i, t);
     return t;
   }
+  return { w, state, texture };
+}
+export async function vegetationMaps() {
+  const { texture } = await materials();
+  return { leaf: texture(15), bark: texture(19), normal: texture(20) };
+}
+export async function villa() {
+  const { w, state, texture } = await materials();
+  const group = new T.Group();
   const names = [
     "Brick",
     "Stucco",

@@ -18,6 +18,7 @@ def install(routes, scenes):
     base = HERE.parents[1]
     files = {
         "villa.wasm": base / "examples/nature_villa/nature_villa.wasm",
+        "walk.js": base / "tools/sketch_walk.js",
         "math.js": base / "tools/sketch_wasm_math.js",
     }
     for name in [
@@ -72,6 +73,8 @@ def install(routes, scenes):
             "scene.js",
             "capture.js",
             "volume.js",
+            "journey.js",
+            "completion.js",
             "splats.js",
             "yokohama.js",
             "native-landscape.js",

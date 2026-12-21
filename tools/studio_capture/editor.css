@@ -569,3 +569,180 @@ button svg {
 #interaction {
   font-weight: 600;
 }
+
+body.roam header,
+body.roam footer,
+body.roam aside,
+body.roam #tools,
+body.roam #terrainBar,
+body.roam:not(.drawer) #shelf,
+body.roam #cameraPanel {
+  display: none !important;
+}
+body.roam main {
+  display: flex;
+  flex-direction: column;
+}
+body.roam #stage {
+  flex: 1;
+}
+body.roam.drawer #shelf {
+  height: var(--bh);
+  display: flex;
+  flex-direction: column;
+  visibility: visible;
+}
+body.roam #view {
+  isolation: isolate;
+}
+body.roam #canvas {
+  cursor: default;
+}
+#world {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  font-size: 13px;
+  z-index: 2;
+}
+.hud,
+#worldOptions,
+#radar,
+#stick {
+  pointer-events: auto;
+  position: absolute;
+}
+.hud,
+#worldOptions,
+#cue,
+#generatedTag {
+  background: #111e24ed;
+  border: 1px solid #ffffff25;
+  box-shadow: 0 3px 12px #0002;
+  border-radius: 10px;
+}
+.hud {
+  display: flex;
+  flex-wrap: wrap;
+  max-width: calc(100% - 24px);
+  left: 12px;
+  top: 12px;
+  padding: 4px;
+  gap: 2px;
+}
+.hud select,
+.hud button {
+  font: inherit;
+  height: 32px;
+  color: #f3f8fa;
+  border: none;
+  background: #1d2a31;
+  padding: 0 10px;
+  border-radius: 6px;
+}
+.hud button:hover,
+.hud select:hover {
+  background: #33454d;
+}
+.hud #flow {
+  color: #93f5cf;
+}
+.hud #worldProjects {
+  font-weight: 600;
+  background: none;
+}
+#worldOptions {
+  right: 12px;
+  top: 64px;
+  width: min(290px, 92vw);
+  max-height: calc(100% - 90px);
+  overflow: auto;
+  padding: 15px;
+}
+#worldOptions label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin: 8px 0;
+}
+#worldOptions select {
+  width: 100%;
+  margin: 3px 0;
+}
+#worldOptions input[type="number"] {
+  width: 88px;
+}
+#worldOptions small {
+  color: #b6cace;
+  display: block;
+  margin-top: 10px;
+}
+#cue,
+#generatedTag {
+  position: absolute;
+  bottom: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 7px 11px;
+  text-align: center;
+}
+#cue:empty,
+body[data-travel=""] #mouseKey {
+  display: none;
+}
+#generatedTag {
+  bottom: 54px;
+  color: #ffdc9b;
+}
+#radar {
+  left: 12px;
+  top: 80px;
+  max-height: 66vh;
+  border-radius: 9px;
+}
+#stick {
+  display: none;
+  left: 24px;
+  bottom: 60px;
+  width: 110px;
+  height: 110px;
+  border: 2px solid #fffa;
+  border-radius: 50%;
+  touch-action: none;
+  background: radial-gradient(#fff6 18%, #1116 20%);
+}
+@media (pointer: coarse) {
+  body:not([data-travel=""]) #stick {
+    display: block;
+  }
+  #mouseKey {
+    display: none;
+  }
+}
+@media (max-width: 860px) {
+  .hud {
+    top: 5px;
+    left: 5px;
+    max-width: calc(100% - 10px);
+  }
+  .hud select,
+  .hud button {
+    font-size: 12px;
+    padding: 0 6px;
+    height: 28px;
+  }
+  #worldOptions {
+    top: 108px;
+    max-height: calc(100% - 118px);
+  }
+  #cue {
+    bottom: 36px;
+    font-size: 12px;
+  }
+  #generatedTag {
+    bottom: 105px;
+  }
+}
+body.roam #loading {
+  z-index: 4;
+}

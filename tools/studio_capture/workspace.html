@@ -10,6 +10,7 @@
     href="data:,"
   />
   <script src="/library/math.js"></script>
+  <script src="/library/walk.js?v=1"></script>
   <script type="importmap">
     {
       "imports": {
@@ -137,8 +138,119 @@
         </div>
         <div id="view">
           <canvas id="canvas" tabindex="0" aria-label="Scene viewport"></canvas>
+          <div id="world" hidden>
+            <nav class="hud">
+              <button id="worldProjects" title="Projects">
+                Flint / Projects
+              </button>
+              <select id="flow" aria-label="Workflow">
+                <option>Explore</option>
+                <option>Capture</option>
+                <option>Edit</option>
+                <option>Survey</option>
+              </select>
+              <select id="displayMode" aria-label="Visualization">
+                <option>Reality</option>
+                <option>Immersive</option>
+                <option>Survey</option>
+              </select>
+              <select id="travel" aria-label="Movement">
+                <option>Walk</option>
+                <option>Fly</option>
+                <option>Orbit</option>
+              </select>
+              <select id="landmark" aria-label="Go to"></select>
+              <button id="mapKey" title="Navigation map (M)">Map</button
+              ><button id="homeKey" title="Reset (R)">Reset</button
+              ><button id="mouseKey">Lock mouse</button>
+              <button id="moreKey" aria-expanded="false">Options</button>
+            </nav>
+            <section id="worldOptions" hidden>
+              <div id="sourceTools"></div>
+              <label
+                >Speed (m/s)<input
+                  id="pace"
+                  type="number"
+                  min=".4"
+                  max="10"
+                  step=".1"
+                  value="2.47"
+              /></label>
+              <label
+                >Look sensitivity<input
+                  id="sensitivity"
+                  type="range"
+                  min=".25"
+                  max="2.5"
+                  step=".05"
+                  value="1"
+              /></label>
+              <label
+                >Field of view<input
+                  id="fieldAngle"
+                  type="range"
+                  min="40"
+                  max="95"
+                  value="68"
+              /></label>
+              <div id="additions" hidden>
+                <strong>Generated · local variant</strong>
+                <label
+                  >Show additions<input type="checkbox" id="generated" checked
+                /></label>
+                <select
+                  id="component"
+                  aria-label="Generated component"
+                ></select>
+                <label
+                  >Visible<input type="checkbox" id="included" checked
+                /></label>
+                <label
+                  >East offset (m)<input
+                    type="number"
+                    id="east"
+                    min="-20"
+                    max="20"
+                    value="0"
+                    step=".1"
+                /></label>
+                <label
+                  >North offset (m)<input
+                    type="number"
+                    id="north"
+                    min="-20"
+                    max="20"
+                    value="0"
+                    step=".1"
+                /></label>
+                <label
+                  >Size<input
+                    id="factor"
+                    type="range"
+                    min=".5"
+                    max="1.6"
+                    step=".02"
+                    value="1"
+                /></label>
+                <button id="restoreItem">Restore item</button
+                ><small id="provenance"></small>
+              </div>
+              <small
+                >WASD move · Shift sprint · Space jump · F walk / fly · Q/E down
+                / up · M map · R reset · Esc release</small
+              >
+            </section>
+            <canvas id="radar" width="260" height="400" hidden></canvas>
+            <div id="stick"></div>
+            <div id="cue" role="status"></div>
+            <div id="generatedTag" hidden>
+              Generated additions on · excluded from Survey
+            </div>
+          </div>
+
           <div id="terrainBar" hidden>
-            <select id="variants" aria-label="Reconstruction version"></select>
+            <button id="enterWorld">Explore</button
+            ><select id="variants" aria-label="Reconstruction version"></select>
             <select id="layer" aria-label="Capture layer"></select>
             <select id="interaction" aria-label="Interaction mode">
               <option>Explore</option>
