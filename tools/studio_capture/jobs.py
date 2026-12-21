@@ -4,6 +4,7 @@ import fcntl
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -37,40 +38,62 @@ def state(folder):
         lease = lock(folder / OWNER)
         if lease:
             lease.close()
-            return "Interrupted"
+            marker = folder / "starting"
+            if not marker.exists() or time.time() - marker.stat().st_mtime > 10:
+                return "Interrupted"
     return status
 
 
-def start(folder):
-    gate = lock(folder.parent / ".flint-processor")
-    if not gate:
-        raise ValueError("Another flight is running.")
-    with gate:
-        lease = lock(folder / OWNER)
-        if not lease:
-            raise ValueError("This flight is running.")
-        with lease:
-            if state_before_lock(folder) not in (
-                "Uploading",
-                "Failed",
-                "Cancelled",
-                "Processing",
-            ):
-                raise ValueError("This flight is already published.")
-            (folder / "cancel").unlink(missing_ok=True)
-            publish(folder / "state", "Processing")
-            try:
+def start(folder, profile="Balanced"):
+    lease = lock(folder / OWNER)
+    if not lease:
+        raise ValueError("This flight is running.")
+    with lease:
+        status = state_before_lock(folder)
+        if status not in ("Uploading", "Failed", "Cancelled", "Processing"):
+            raise ValueError("This flight is already published.")
+        if status == "Uploading":
+            publish(folder / "profile", profile)
+        (folder / "cancel").unlink(missing_ok=True)
+        publish(folder / "stage", "Queued")
+        (folder / "started").touch()
+        command = [sys.executable, str(HERE / "worker.py"), str(folder)]
+        managed = os.getenv("FLINT_MANAGED_JOBS") == "1"
+        if managed:
+            (folder / "starting").touch()
+        publish(folder / "state", "Processing")
+        try:
+            if managed:
+                # The user manager owns the process even after the SSH scope exits.
+                subprocess.run(
+                    [
+                        "systemd-run",
+                        "--user",
+                        "--quiet",
+                        "--collect",
+                        "--service-type=exec",
+                        "--setenv=FLINT_PROJECT=" + str(PROJECT),
+                        "--setenv=FLINT_REMOTE=" + str(RUNTIME),
+                        "--setenv=PYTHONDONTWRITEBYTECODE=1",
+                        *command,
+                        "--managed",
+                    ],
+                    check=True,
+                    timeout=8,
+                )
+            else:
                 subprocess.Popen(
-                    [sys.executable, str(HERE / "worker.py"), str(folder)],
-                    pass_fds=(lease.fileno(), gate.fileno()),
+                    command,
+                    pass_fds=(lease.fileno(),),
                     start_new_session=True,
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                 )
-            except OSError:
-                publish(folder / "state", "Failed")
-                raise
+        except (OSError, subprocess.SubprocessError) as error:
+            (folder / "starting").unlink(missing_ok=True)
+            publish(folder / "state", "Failed")
+            raise ValueError("Could not launch the background processor.") from error
 
 
 def state_before_lock(folder):

@@ -343,6 +343,23 @@ nav {
 #reality button.primary {
   background: var(--mint);
 }
+#reality.dragging {
+  outline: 2px dashed var(--mint);
+  outline-offset: -4px;
+}
+#transferOptions {
+  color: #adbdc4;
+}
+#transferOptions details {
+  margin: 4px 0;
+}
+#concurrency {
+  width: 55px;
+}
+#reality select,
+#projectName {
+  max-width: min(100%, 300px);
+}
 #flight {
   max-width: 100%;
 }
@@ -480,4 +497,36 @@ button svg {
 }
 #tour::backdrop {
   background: #101316df;
+}
+
+#terrainBar {
+  position: absolute;
+  left: 10px;
+  top: 10px;
+  display: flex;
+  max-width: calc(100% - 20px);
+  flex-wrap: wrap;
+  gap: 4px;
+  background: #151b20ec;
+  border: 1px solid #48545d;
+  border-radius: 6px;
+  padding: 4px;
+}
+#terrainBar select {
+  max-width: min(100%, 215px);
+}
+#loading {
+  background: #161e24;
+  pointer-events: auto;
+  text-align: center;
+  padding: 20px;
+  z-index: 2;
+}
+#loading button {
+  color: var(--mint);
+  margin: 10px;
+}
+#library button[data-pinned] {
+  min-width: 172px;
+  background-size: cover;
 }

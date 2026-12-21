@@ -7,7 +7,7 @@ import { restoreVertexTints } from "./native-landscape.js";
 import { yokohama } from "./yokohama.js";
 import { villa } from "./villa.js";
 import { editing } from "./scene.js";
-import { capture } from "./capture.js";
+import { capture } from "./capture.js?startup=2";
 
 const $ = (id) => document.getElementById(id);
 const canvas = $("canvas"),
@@ -251,6 +251,45 @@ $("camera").onchange = () => {
   if (dir) frame(true, new V(...dir));
   else orbit.update();
 };
+let walking = false;
+function aerial() {
+  exitFly();
+  setCamera("Perspective");
+  editor.select(null);
+  const box = new T.Box3().setFromObject(model);
+  const span = box.getSize(new V());
+  const d = span.z > span.x ? new V(1, 3, 0.17) : new V(0.17, 3, 1);
+  const width = Math.max(span.x, span.z),
+    depth = Math.min(span.x, span.z);
+  const distance =
+    (Math.max(width / perspective.aspect, depth + width * 0.18) * 0.61) /
+    Math.tan(T.MathUtils.degToRad(perspective.fov / 2));
+  box.getCenter(orbit.target);
+  camera.position
+    .copy(orbit.target)
+    .addScaledVector(d.normalize(), distance + span.y * 0.5);
+  camera.zoom = 1;
+  orbit.update();
+  resize();
+}
+$("aerial").onclick = aerial;
+$("walkGround").onclick = () => {
+  if (walking && $("fly").ariaPressed === "true") {
+    exitFly();
+    return;
+  }
+  exitFly();
+  walking = true;
+  setCamera("Perspective");
+  editor.select(null);
+  $("fly").onclick();
+};
+new MutationObserver(() => {
+  const active = $("fly").ariaPressed === "true";
+  $("walkGround").ariaPressed = String(active && walking);
+  $("walkGround").textContent = active && walking ? "Exit walk" : "Walk";
+  if (!active) walking = false;
+}).observe($("fly"), { attributes: true, attributeFilter: ["aria-pressed"] });
 const exitFly = installWalk({
   camera: perspective,
   orbit,
@@ -258,6 +297,8 @@ const exitFly = installWalk({
   button: $("fly"),
   status: $("status"),
   size: () => extent,
+  grounded: () => walking,
+  speed: () => (walking ? 2 : extent * 0.32),
   model: () => model,
   draw,
 });
@@ -285,10 +326,28 @@ async function openProject(id, version) {
   const info = projects[id];
   if (!info) throw Error("Source is unavailable");
   const token = ++turn;
+  ++envTurn;
+  $("terrainBar").hidden = true;
   exitFly();
   playing = 0;
   $("loading").hidden = false;
   $("loading").textContent = "Loading " + info[0] + "…";
+  say("Opening " + info[0] + "…");
+  const timer = setTimeout(() => {
+    if (token !== turn) return;
+    ++turn;
+    loadFailure("Timed out. Check the SSH connection.");
+  }, 45000);
+  function loadFailure(reason) {
+    const box = document.createElement("div"),
+      retry = document.createElement("button");
+    box.textContent = "Could not open " + info[0] + " · " + reason;
+    retry.textContent = "Retry";
+    retry.onclick = () => openProject(id, version);
+    box.append(retry);
+    $("loading").replaceChildren(box);
+    say("Retry or choose another project");
+  }
   try {
     let root;
     if (id === "villa") root = await villa();
@@ -329,6 +388,17 @@ async function openProject(id, version) {
     project = id;
     model.traverse((o) => {
       if (o.isMesh) {
+        if (info[3] && o.material?.map) {
+          // The ortho already contains captured illumination.
+          const original = o.material;
+          o.material = new T.MeshBasicMaterial({
+            map: original.map,
+            side: T.DoubleSide,
+            toneMapped: false,
+          });
+          original.dispose();
+          return;
+        }
         o.castShadow =
           !o.material?.transparent && !(o.material?.transmission > 0.5);
         o.receiveShadow = true;
@@ -404,6 +474,7 @@ async function openProject(id, version) {
       perspective.position.copy(point);
       orbit.update();
     }
+    if (info[3]) aerial();
     keys = version?.keys || [];
     keyCount();
     if (version) {
@@ -419,23 +490,34 @@ async function openProject(id, version) {
     $("label").textContent = info[0] + "  /  " + info[1];
     document
       .querySelectorAll("[data-asset]")
-      .forEach((b) => b.classList.toggle("active", b.dataset.asset === id));
+      .forEach((b) =>
+        b.classList.toggle(
+          "active",
+          b.dataset.asset === (registry.get(id)?.group || id),
+        ),
+      );
     quality();
-    await lighting();
+    if (info[3]) {
+      stage.environment = null;
+      stage.background = new T.Color(0x19262e);
+      updateVersions();
+      renderScene();
+    } else await lighting();
+    if (token !== turn) return;
     say(
       version
         ? "Version reopened"
         : info[3]
-          ? "Estimated ground · original preserved"
+          ? "Estimated ground · Drag to orbit · Scroll to zoom · Walk or Fly with WASD"
           : "Editable source · save changes as a version",
     );
     $("loading").hidden = true;
   } catch (e) {
     if (token === turn) {
-      $("loading").textContent = e.message;
-      say("Could not open " + info[0]);
-      console.error(e);
+      loadFailure(e.message);
     }
+  } finally {
+    clearTimeout(timer);
   }
 }
 function keyCount() {
@@ -704,6 +786,7 @@ function entry(id, title, sub, action) {
       ".jpg)";
   b.onclick = action;
   $("library").append(b);
+  return b;
 }
 for (const [id, info] of Object.entries(projects))
   entry(id, ...info.slice(0, 2), () => openProject(id));
@@ -721,16 +804,90 @@ $("closeTour").onclick = () => $("tour").close();
 $("tour").onclose = () => {
   $("tourView").src = "about:blank";
 };
+let registry = new Map(),
+  startup;
 function addFlight(f) {
   if (projects[f.key]) return;
+  const title = f.title && f.title !== f.key ? f.title : f.key.slice(7, 22);
   projects[f.key] = [
-    f.key.slice(7, 22),
+    title,
     "Estimated DTM",
     "Daylight",
     "/file/" + f.key + "/glb",
   ];
-  entry(f.key, projects[f.key][0], "Terrain", () => openProject(f.key));
+  if (f.group && f.group !== f.key) return;
+  const b = entry(
+    f.key,
+    title,
+    f.profile === "Legacy" ? "Terrain" : f.profile + " · Terrain",
+    () => openProject(f.key),
+  );
+  if (f.thumbnail)
+    b.style.backgroundImage =
+      "linear-gradient(transparent,#111a20e6),url(/file/" +
+      f.key +
+      "/thumbnail)";
+  if (f.startup) {
+    startup = f.key;
+    b.dataset.pinned = "";
+    $("library").prepend(b);
+    $("library").scrollLeft = 0;
+  }
 }
+function inspectTerrain(suffix) {
+  exitFly();
+  $("tourTitle").textContent =
+    projects[project][0] +
+    " · " +
+    (suffix ? "Terrain contours" : "Ground review");
+  $("tourView").src = "/review/" + project + suffix;
+  $("tour").showModal();
+}
+$("contours").onclick = () => inspectTerrain("#contours");
+function updateVersions() {
+  const active = registry.get(project);
+  if (!active || !active.products.glb) return;
+  $("terrainBar").hidden = false;
+  $("contours").hidden = !active.products.contours;
+  const select = $("variants"),
+    options = [];
+  for (const f of registry.values()) {
+    if (f.group !== active.group) continue;
+    const ready = f.state === "Ready" && f.products.glb;
+    const opt = new Option(
+      (f.profile === "Legacy" ? "Terrain" : f.profile) +
+        (ready ? "" : " · " + f.state),
+      f.key,
+    );
+    opt.disabled = !ready;
+    if (f.key === f.group) options.unshift(opt);
+    else options.push(opt);
+    if (f.products.splats)
+      options.push(new Option("Gaussian study · PLY ↓", "splats:" + f.key));
+    if (f.products.surface)
+      options.push(new Option("Textured surface", "surface:" + f.key));
+  }
+  const signature = options.map((o) => o.value + o.text).join();
+  if (select.dataset.signature !== signature) {
+    select.replaceChildren(...options);
+    select.dataset.signature = signature;
+  }
+  select.value = project;
+}
+$("variants").onchange = (e) => {
+  const value = e.target.value;
+  e.target.value = project;
+  if (value.startsWith("splats:")) {
+    const a = document.createElement("a");
+    a.href = "/file/" + value.split(":")[1] + "/splats";
+    a.download = "experimental.ply";
+    a.click();
+  } else if (value.startsWith("surface:")) {
+    $("tourTitle").textContent = "Textured surface";
+    $("tourView").src = "/review/" + value.split(":")[1] + "?surface";
+    $("tour").showModal();
+  } else openProject(value);
+};
 document.addEventListener("keydown", (e) => {
   if (e.target.matches("input,select,textarea")) return;
   const ctrl = e.metaKey || e.ctrlKey,
@@ -772,5 +929,17 @@ if (innerWidth < 740) desk.classList.add("no-right");
 panel("library");
 resize();
 versions();
-capture(addFlight, openProject);
-openProject("villa");
+capture(addFlight, openProject, (flights) => {
+  registry = new Map(flights.map((f) => [f.key, f]));
+  if (!turn) {
+    const requested = new URLSearchParams(location.search).get("project");
+    openProject(
+      Object.hasOwn(projects, requested) ? requested : startup || "villa",
+    );
+  } else if ($("loading").hidden) updateVersions();
+}).catch((e) => {
+  if (!turn)
+    $("loading").textContent =
+      "Project library unavailable. Check SSH and reload. " + e.message;
+  say("Could not refresh projects. Check the connection and reload.");
+});

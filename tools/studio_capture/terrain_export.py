@@ -3,6 +3,7 @@
 import io
 import json
 import struct
+import sys
 
 import numpy as np
 from osgeo import gdal
@@ -18,8 +19,9 @@ def dims(ds, limit):
     return [max(2, round(s * factor)) for s in (ds.RasterXSize, ds.RasterYSize)]
 
 
-w, h = dims(dem, 321)
-tw, th = dims(rgb, 4096)
+profile = sys.argv[1] if len(sys.argv) > 1 else "Legacy"
+w, h = dims(dem, {"Balanced": 513, "Ultra": 769}.get(profile, 321))
+tw, th = dims(rgb, 8192 if profile == "Ultra" else 4096)
 elev = dem.GetRasterBand(1)
 heights = elev.ReadAsArray(buf_xsize=w, buf_ysize=h, resample_alg=gdal.GRIORA_Average)
 valid = np.isfinite(heights) & (heights != elev.GetNoDataValue())

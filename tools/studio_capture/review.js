@@ -13,6 +13,28 @@ async function asset(kind) {
 
 async function review() {
   const meta = await (await asset('map')).json();
+  const jobs = await (await fetch('/flights')).json();
+  const active = jobs.find(f=>f.key===location.pathname.split('/').pop());
+  const surface = new URLSearchParams(location.search).has('surface');
+  if(active?.title && active.title !== active.key){
+    document.querySelector('h1').textContent = active.title;
+    document.title = active.title + ' · Flint Studio';
+  }
+  $('coverage').textContent = active?.coverage || '';
+  if(active?.products.surface){
+    $('switch').hidden=false;
+    $('switch').href=location.pathname+(surface ? '' : '?surface');
+    $('switch').textContent=surface?'Inspect estimated terrain':'Inspect textured surface';
+  }
+  $('fullscreen').onclick=async()=>{
+    try {
+      if(document.fullscreenElement) await document.exitFullscreen();
+      else await document.documentElement.requestFullscreen();
+    } catch(e) { $('status').textContent=e.message; }
+  };
+  document.addEventListener('fullscreenchange',()=>{
+    $('fullscreen').textContent=document.fullscreenElement?'Exit fullscreen':'Fullscreen';
+  });
   const canvas = $('view');
   const scene = new T.Scene(), camera = new T.PerspectiveCamera(52, 1, .05, 5000);
   const renderer = new T.WebGLRenderer({ canvas, antialias: true });
@@ -24,14 +46,30 @@ async function review() {
     if (!url.startsWith('blob:')) throw Error('Only embedded textures are supported');
     return url;
   });
-  const file = await new GLTFLoader(manager).parseAsync(await (await asset('glb')).arrayBuffer(), '');
+  const loader = new GLTFLoader(manager);
+  if(surface){
+    const { DRACOLoader } = await import('three/addons/loaders/DRACOLoader.js');
+    loader.setDRACOLoader(new DRACOLoader().setDecoderPath('/three/examples/jsm/libs/draco/gltf/'));
+  }
+  const file = await loader.parseAsync(await (await asset(surface?'surface':'glb')).arrayBuffer(), '');
   const model = file.scene;
   scene.add(model);
+  if(surface){
+    // ODX exports local Z-up geometry. Inspect separately from DTM measurements.
+    model.rotation.x = -Math.PI/2;
+    model.position.sub(new T.Box3().setFromObject(model).getCenter(new T.Vector3()));
+    $('travel').disabled = true;
+    $('eye').disabled = true;
+    $('note').textContent = 'Reconstructed surface · Free flight only. Return to estimated terrain for ground follow and measurements.';
+  }
   const mesh = model.getObjectByProperty('isMesh', true);
-  const map = mesh.material.map;
-  map.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
-  // Orthophoto colors already include lighting. Preserve them in the inspection pass.
-  mesh.material = new T.MeshBasicMaterial({map,side:T.DoubleSide});
+  model.traverse(part=>{
+    if(!part.isMesh) return;
+    const map=part.material.map;
+    if(map) map.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+    // Photographic colors already include lighting.
+    part.material = new T.MeshBasicMaterial({map,side:T.DoubleSide});
+  });
   const box = new T.Box3().setFromObject(model);
   const center = box.getCenter(new T.Vector3());
   const extent = box.getSize(new T.Vector3()).length();
@@ -59,14 +97,14 @@ async function review() {
   };
   $('home').click();
   $('status').textContent = 'Drag to orbit · Right drag to pan · Scroll to zoom';
+  if (surface) return;
   if (!meta.metric) {
     $('note').textContent = 'Local frame. Absolute position, height and scale unavailable. Speeds use local units.';
     return;
   }
-  await installCartography({meta,asset:()=>asset('lines'),model,scene,camera,orbit,canvas,draw});
+  const controls = await installCartography({meta,asset:()=>asset('lines'),model,scene,camera,orbit,canvas,draw});
+  if(location.hash==="#contours") { controls.setInterval(1); controls.setMode("atlas"); }
   // ODX reports projected camera centers in the same metric frame as the terrain.
-  const jobs = await (await fetch('/flights')).json();
-  const active = jobs.find(f=>f.key===location.pathname.split('/').pop());
   const shots = active?.products.shots ? await fetch(target+'shots') : null;
   if (shots?.ok) {
     const [east,north,base] = meta.origin;
