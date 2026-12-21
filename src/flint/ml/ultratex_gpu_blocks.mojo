@@ -4,7 +4,6 @@ from max.gpu.host import DeviceBuffer, DeviceContext
 from max.gpu.primitives.warp import shuffle_down, shuffle_xor
 from max.gpu.sync import barrier
 from std.memory import unsafe_stack_allocation
-from std.sys._assembly import inlined_assembly
 from std.ffi import external_call
 from std.math import exp, fma, sqrt
 from flint.ml.tensor import Tensor
@@ -50,11 +49,12 @@ def _norm(
     var moments = SIMD[DType.float32, 4](0)
     for first in range(tid * 4, Int(width), 512):
         comptime for j in range(4):
-            var v = Float32(x.unsafe_load(base + first + j))
-            var d = v - moments[0]
-            moments[2] += 1
-            moments[0] = fma(d, 1 / moments[2], moments[0])
-            moments[1] = fma(d, v - moments[0], moments[1])
+            if first + j < Int(width):
+                var v = Float32(x.unsafe_load(base + first + j))
+                var d = v - moments[0]
+                moments[2] += 1
+                moments[0] = fma(d, 1 / moments[2], moments[0])
+                moments[1] = fma(d, v - moments[0], moments[1])
     comptime for b in range(5):
         var other = SIMD[DType.float32, 4](0)
         comptime for j in range(3):
@@ -75,12 +75,7 @@ def _norm(
         barrier()
     var mean = warp_stats.unsafe_load(0)
     var variance = warp_stats.unsafe_load(1) / Float32(width)
-    var inv = inlined_assembly[
-        "rsqrt.approx.ftz.f32 $0, $1;",
-        Float32,
-        constraints="=f,f",
-        has_side_effect=False,
-    ](variance + 1e-6)
+    var inv = 1 / sqrt(variance + Float32(1e-6))
     for c in range(tid, Int(width), 128):
         var norm = BFloat16((Float32(x.unsafe_load(base + c)) - mean) * inv)
         var scale = BFloat16(

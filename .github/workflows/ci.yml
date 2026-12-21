@@ -567,7 +567,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [spark, studio, subsystems, jit, platform, package]
+        suite: [spark, studio, subsystems, jit, platform, package, ml]
     env:
       FLINT_NO_BUILD_STAMP_MOJO: "1"
     runs-on: macos-15
@@ -621,6 +621,22 @@ jobs:
           pixi run mojo build --target-accelerator apple-m1 examples/minimal_spark/main.mojo -I src -I tests -O1 --fp-mode contract=off --Werror -o build/flint-spark-macos
           FLINT_HEADLESS=1 ./build/flint-spark-macos --headless-smoke --out build/flint_spark_macos_smoke.png
           test -s build/flint_spark_macos_smoke.png
+      - name: Compile model regressions for Apple Metal
+        if: matrix.suite == 'ml'
+        run: |
+          for model in trellis_text pixal3d ultratex; do
+            pixi run mojo build --target-accelerator apple-m1 "tests/test_flint_v5_${model}.mojo" -I src -I tests -O3 --fp-mode contract=off --Werror -o "build/test_${model}_metal"
+          done
+      - name: Run model regressions on an available Metal device
+        if: matrix.suite == 'ml'
+        run: |
+          device=$(swift -e 'import Metal; print(MTLCreateSystemDefaultDevice() != nil)')
+          if [[ "$device" == true ]]; then
+            export FLINT_ML_GPU=1 FLINT_ULTRATEX_GPU=1
+            for model in trellis_text pixal3d ultratex; do "build/test_${model}_metal"; done
+          else
+            echo 'Metal compile checks passed. This runner exposes no Metal device for inference.' >> "$GITHUB_STEP_SUMMARY"
+          fi
       - name: Build and launch Studio headless
         if: matrix.suite == 'studio'
         run: |

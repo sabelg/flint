@@ -1,7 +1,7 @@
 """Consolidated Gen-3D GPU Kernel & `DeviceActHandle` Extension Module (`flint.ml.gen3d_gpu`).
 
 Unifies device-resident sparse submanifold 3D convolution, variable-length segmented
-multi-head attention, FP16/BF16 Tensor-Core dense projections, LoRA adapter merge, and
+multi-head attention, tiled FP16/BF16 dense projections, LoRA adapter merge, and
 device-resident `DeviceActHandle` CFG + Euler diffusion updates atop `Gen3dGpuRuntime`
 so `TrellisGpu`, `UltraTexGpu`, Direct3D-V3, and TripoSG share a single GPU kernel set
 with zero duplicate kernel boilerplate and deterministic CPU fallbacks.
@@ -11,10 +11,8 @@ from std.collections import List
 from std.ffi import external_call
 from std.math import exp, max, min, sqrt
 from std.memory import stack_allocation, unsafe_stack_allocation
-from std.sys import is_nvidia_gpu
 from std.utils import StaticTuple
 from max.gpu import barrier, block_idx, global_idx, thread_idx
-from max.gpu.compute.mma import ld_matrix, mma
 from max.gpu.host import DeviceBuffer, DeviceContext
 from max.gpu.memory import AddressSpace
 from flint.ml.gen3d_gpu_runtime import (
@@ -34,8 +32,6 @@ comptime _G3D_SEG_KEYS: Int = 32
 comptime _G3D_EW: Int = 256
 comptime _G3D_BM: Int = 64
 comptime _G3D_BN: Int = 64
-comptime _G3D_BK: Int = 32
-comptime _G3D_LDS: Int = _G3D_BK + 8
 
 
 @always_inline
@@ -194,66 +190,54 @@ def _g3d_sparse_subm_conv3d_f32_kernel(
     dst.unsafe_offset(idx).unsafe_store(_g3d_half(acc) if half_round != 0 else acc)
 
 
+def _projection_tile[input_type: DType, output_type: DType](
+    x: Pointer[Scalar[input_type], MutAnyOrigin],
+    weights: Pointer[Scalar[input_type], MutAnyOrigin],
+    dest: Pointer[Scalar[output_type], MutAnyOrigin],
+    rows: Int, inputs: Int, outputs: Int, first_row: Int, first_col: Int,
+):
+    """Compute a 64 x 64 output tile with 128 threads, without subgroup instructions."""
+    var xs = unsafe_stack_allocation[512, Float32, address_space=.SHARED]()
+    var ws = unsafe_stack_allocation[512, Float32, address_space=.SHARED]()
+    var tid = Int(thread_idx.x)
+    var sums = StaticTuple[SIMD[DType.float32, 4], 8](fill=0)
+    for k in range(0, inputs, 8):
+        comptime for chunk in range(4):
+            var slot = tid + 128 * chunk
+            var axis = slot // 8
+            var inner = k + slot % 8
+            var a = Float32(0)
+            var b = Float32(0)
+            if inner < inputs:
+                if first_row + axis < rows:
+                    a = Float32(x.unsafe_load((first_row + axis) * inputs + inner))
+                if first_col + axis < outputs:
+                    b = Float32(weights.unsafe_load((first_col + axis) * inputs + inner))
+            xs.unsafe_store(slot, a)
+            ws.unsafe_store((slot % 8) * 64 + axis, b)
+        barrier()
+        comptime for inner in range(8):
+            var w = ws.unsafe_load[width=4](inner * 64 + (tid % 16) * 4)
+            comptime for j in range(8):
+                sums[j] += w * xs.unsafe_load((tid // 16 + 8 * j) * 8 + inner)
+        barrier()
+    comptime for j in range(8):
+        var row = first_row + tid // 16 + 8 * j
+        if row < rows:
+            comptime for lane in range(4):
+                var col = first_col + (tid % 16) * 4 + lane
+                if col < outputs:
+                    dest.unsafe_store(row * outputs + col, sums[j][lane].cast[output_type]())
+
+
 def _g3d_dense_mma_f16_kernel(
     x: G3D_HP, w: G3D_HP, y: FP, rows: Int32, ci: Int32, co: Int32, col_blocks: Int32
 ):
-    """FP16 Tensor-Core `y = x @ w^T` (`64x64` output tile per 4-warp block, `32`-channel shared staging)."""
-    var As = stack_allocation[_G3D_BM * _G3D_LDS, Float16, address_space=AddressSpace.SHARED]()
-    var Bs = stack_allocation[_G3D_BN * _G3D_LDS, Float16, address_space=AddressSpace.SHARED]()
-    var t = Int(thread_idx.x)
-    var lane = t % 32
-    var warp = t // 32
-    var group = lane // 4
-    var pair = (lane % 4) * 2
-    var r0 = (Int(block_idx.x) // Int(col_blocks)) * _G3D_BM
-    var c0 = (Int(block_idx.x) % Int(col_blocks)) * _G3D_BN
-    var wm = (warp // 2) * 32
-    var wn = (warp % 2) * 32
-    var acc = StaticTuple[SIMD[DType.float32, 4], 8](fill=0)
-    var k0 = 0
-    while k0 < Int(ci):
-        comptime for part in range(2):
-            var v = t + 128 * part
-            var r = v // 4
-            var k = (v % 4) * 8
-            var av = SIMD[DType.float16, 8](0)
-            var bv = SIMD[DType.float16, 8](0)
-            if r0 + r < Int(rows) and k0 + k < Int(ci):
-                av = x.unsafe_load[width=8, alignment=16]((r0 + r) * Int(ci) + k0 + k)
-            if c0 + r < Int(co) and k0 + k < Int(ci):
-                bv = w.unsafe_load[width=8, alignment=16]((c0 + r) * Int(ci) + k0 + k)
-            comptime for j in range(8):
-                As[unsafe_offset=r * _G3D_LDS + k + j] = av[j]
-                Bs[unsafe_offset=r * _G3D_LDS + k + j] = bv[j]
-        barrier()
-        comptime for kk in range(0, _G3D_BK, 16):
-            if k0 + kk < Int(ci):
-                var a = StaticTuple[SIMD[DType.float16, 8], 2](fill=0)
-                comptime for mt in range(2):
-                    comptime for j in range(8):
-                        a[mt][j] = As[
-                            unsafe_offset=(wm + mt * 16 + group + 8 * ((j // 2) % 2)) * _G3D_LDS
-                            + kk + pair + j % 2 + 8 * (j // 4)
-                        ]
-                comptime for nt in range(4):
-                    var b = SIMD[DType.float16, 4](0)
-                    comptime for j in range(4):
-                        b[j] = Bs[
-                            unsafe_offset=(wn + nt * 8 + group) * _G3D_LDS
-                            + kk + pair + j % 2 + 8 * (j // 2)
-                        ]
-                    comptime for mt in range(2):
-                        var prev = acc[mt * 4 + nt]
-                        mma(acc[mt * 4 + nt], a[mt], b, prev)
-        barrier()
-        k0 += _G3D_BK
-    comptime for mt in range(2):
-        comptime for nt in range(4):
-            comptime for j in range(4):
-                var r = r0 + wm + mt * 16 + group + 8 * (j // 2)
-                var c = c0 + wn + nt * 8 + pair + j % 2
-                if r < Int(rows) and c < Int(co):
-                    y.unsafe_store(r * Int(co) + c, acc[mt * 4 + nt][j])
+    var tile = Int(block_idx.x)
+    _projection_tile[DType.float16, DType.float32](
+        x, w, y, Int(rows), Int(ci), Int(co),
+        (tile // Int(col_blocks)) * 64, (tile % Int(col_blocks)) * 64,
+    )
 
 
 def _g3d_euler_cfg_step_f32_kernel(
@@ -310,59 +294,10 @@ def _project_tiled[
     inner: Int32,
     num_cols: Int32,
 ):
-    """Shared 64x64 tiled BF16 Tensor-Core projection (`ld_matrix` + `mma`) for UltraTex / DiT blocks."""
-    var tid = Int(thread_idx.x)
-    var lane = tid % 32
-    var group = lane // 4
-    var pair = lane % 4 * 2
-    var k = Int(inner)
-    var n = Int(num_cols)
-    var base_row = Int(block_idx.y) * 64
-    var base_col = Int(block_idx.x) * 64
-    var wr = (tid // 64) * 32
-    var wc = ((tid // 32) % 2) * 32
-    var sm = unsafe_stack_allocation[128 * 40, BFloat16, address_space=.SHARED]()
-    var sums = StaticTuple[SIMD[DType.float32, 4], 8](fill=0)
-    for first in range(0, k, 32):
-        comptime for chunk in range(2):
-            var r = tid // 4 + 32 * chunk
-            var off = tid % 4 * 8
-            var v = SIMD[DType.bfloat16, 8](0)
-            if base_row + r < Int(num_rows):
-                v = a.unsafe_load[width=8]((base_row + r) * k + first + off)
-            sm.unsafe_store(r * 40 + off, v)
-            var weight = SIMD[DType.bfloat16, 8](0)
-            if base_col + r < n:
-                weight = w.unsafe_load[width=8]((base_col + r) * k + first + off)
-            sm.unsafe_store((64 + r) * 40 + off, weight)
-        barrier()
-        comptime for part in range(2):
-            var bs = StaticTuple[SIMD[DType.bfloat16, 4], 4](fill=0)
-            comptime for target in range(4):
-                var wp = (
-                    (64 + wc + 8 * target + lane % 8) * 40
-                    + 16 * part
-                    + 8 * ((lane // 8) % 2)
-                )
-                bs[target] = ld_matrix[4](sm.unsafe_offset(wp))
-            comptime for m in range(2):
-                var ap = (
-                    (wr + m * 16 + lane % 16) * 40
-                    + 16 * part
-                    + 8 * (lane // 16)
-                )
-                var af = ld_matrix[8](sm.unsafe_offset(ap))
-                comptime for target in range(4):
-                    var prev = sums[m * 4 + target]
-                    mma(sums[m * 4 + target], af, bs[target], prev)
-        barrier()
-    comptime for m in range(2):
-        comptime for target in range(4):
-            comptime for j in range(4):
-                var r = base_row + wr + 16 * m + group + 8 * (j // 2)
-                var c = base_col + wc + target * 8 + pair + j % 2
-                if r < Int(num_rows) and c < n:
-                    result.unsafe_store(r * n + c, sums[m * 4 + target][j].cast[dtype]())
+    _projection_tile[DType.bfloat16, dtype](
+        a, w, result, Int(num_rows), Int(inner), Int(num_cols),
+        Int(block_idx.y) * 64, Int(block_idx.x) * 64,
+    )
 
 
 def _g3d_adapter_merge_bf16_kernel(
@@ -373,50 +308,16 @@ def _g3d_adapter_merge_bf16_kernel(
     cols: Int32,
     rank: Int32,
 ):
-    """TF32 Tensor-Core LoRA adapter merge `weight += BF16(up @ down)` in-place on device."""
-    var thread = Int(global_idx.x)
-    var lane = thread % 32
-    var warp = thread // 32
-    var tiles = (Int(cols) + 7) // 8
-    var row = (warp // tiles) * 16
-    var col = (warp % tiles) * 8
-    if row >= Int(rows):
+    """Merge TF32-rounded factors, rounding the delta to BF16 before adding the base."""
+    var i = Int(global_idx.x)
+    if i >= Int(rows) * Int(cols):
         return
-    var group = lane // 4
-    var sub = lane % 4
-    var acc = SIMD[DType.float32, 4](0)
-    comptime if is_nvidia_gpu():
-        for first in range(0, Int(rank), 8):
-            var a = SIMD[DType.float32, 4](0)
-            var b = SIMD[DType.float32, 2](0)
-            comptime for j in range(4):
-                var r = row + group + 8 * (j % 2)
-                var k = first + sub + 4 * (j // 2)
-                if r < Int(rows) and k < Int(rank):
-                    a[j] = up.unsafe_load(r * Int(rank) + k)
-            comptime for j in range(2):
-                var k = first + sub + 4 * j
-                if col + group < Int(cols) and k < Int(rank):
-                    b[j] = down.unsafe_load(k * Int(cols) + col + group)
-            var prev = acc
-            mma(acc, a, b, prev)
-        comptime for j in range(4):
-            var r = row + group + 8 * (j // 2)
-            var c = col + 2 * sub + j % 2
-            if r < Int(rows) and c < Int(cols):
-                var i = r * Int(cols) + c
-                var delta = BFloat16(acc[j])
-                weight.unsafe_store(i, BFloat16(Float32(weight.unsafe_load(i)) + Float32(delta)))
-    else:
-        for j in range(lane, 128, 32):
-            var r = row + j // 8
-            var c = col + j % 8
-            if r < Int(rows) and c < Int(cols):
-                var s = Float32(0.0)
-                for k in range(Int(rank)):
-                    s += up.unsafe_load(r * Int(rank) + k) * down.unsafe_load(k * Int(cols) + c)
-                var i = r * Int(cols) + c
-                weight.unsafe_store(i, BFloat16(Float32(weight.unsafe_load(i)) + Float32(BFloat16(s))))
+    var row = i // Int(cols)
+    var col = i % Int(cols)
+    var delta = Float32(0)
+    for k in range(Int(rank)):
+        delta += up.unsafe_load(row * Int(rank) + k) * down.unsafe_load(k * Int(cols) + col)
+    weight.unsafe_store(i, BFloat16(Float32(weight.unsafe_load(i)) + Float32(BFloat16(delta))))
 
 
 # ---------------------------------------------------------------------------

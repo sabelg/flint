@@ -1,22 +1,13 @@
-"""FP32 VAE convolutions and dense bottleneck attention on NVIDIA tensor cores."""
+"""FP32 VAE convolutions and dense bottleneck attention on a MAX accelerator."""
 from std.ffi import external_call
 from std.math import exp, sqrt
-from std.memory import bitcast
-from std.utils import StaticTuple
 from max.gpu import block_idx, block_dim, global_idx, thread_idx
 from max.gpu.sync import barrier
 from std.memory import unsafe_stack_allocation
-from max.gpu.compute.mma import mma
 from max.gpu.host import DeviceBuffer, DeviceContext
 from max.gpu.primitives.warp import shuffle_xor
 from flint.ml.tensor import Tensor
 from flint.ml.safetensors import SafeTensorWeights
-
-
-@always_inline
-def _tf32(x: Float32) -> Float32:
-    var u = bitcast[DType.uint32](x)
-    return bitcast[DType.float32]((u + 4095 + ((u >> 13) & 1)) & 0xFFFFE000)
 
 
 def _multiply[
@@ -35,78 +26,33 @@ def _multiply[
     stride: Int32,
     start: Int32,
 ):
-    var th = Int(global_idx.x)
-    var lane = th % 32
-    var group = lane // 4
-    var sub = lane % 4
-    var cols = (Int(n) + 31) // 32
-    var row = 16 * (th // 32 // cols)
-    var col = 32 * (th // 32 % cols)
-    if row >= Int(m):
+    var i = Int(global_idx.x)
+    if i >= Int(m) * Int(n):
         return
-    var sums = StaticTuple[SIMD[DType.float32, 4], 4](fill=0)
-    var padded = (Int(channels) + 7) // 8 * 8 if convolution else Int(channels)
-    var corrections = StaticTuple[SIMD[DType.float32, 4], 4](fill=0)
+    var row = i // Int(n)
+    var col = i % Int(n)
+    var ci = Int(channels)
+    var padded = (ci + 7) // 8 * 8 if convolution else ci
+    var sum = Float32(0)
     for tap in range(Int(kernel) * Int(kernel)):
-        var offsets = SIMD[DType.int64, 2](-1)
-        comptime for h in range(2):
-            var r = row + group + h * 8
-            if r < Int(m):
-                comptime if convolution:
-                    var pad = Int(kernel) // 2 if stride == 1 else 0
-                    var out_w = Int(width) // Int(stride)
-                    var y = r // out_w * Int(stride) + tap // Int(kernel) - pad
-                    var x = r % out_w * Int(stride) + tap % Int(kernel) - pad
-                    comptime if reflect:
-                        y = min(abs(y), 2 * Int(height) - 2 - y)
-                        x = min(abs(x), 2 * Int(width) - 2 - x)
-                    if y >= 0 and x >= 0 and y < Int(height) and x < Int(width):
-                        offsets[h] = Int64((y * Int(width) + x) * Int(channels))
-                else:
-                    offsets[h] = Int64((Int(start) + r) * Int(channels))
-        for first in range(0, padded, 8):
-            var af = SIMD[DType.float32, 4](0)
-            var residual_a = SIMD[DType.float32, 4](0)
-            comptime for j in range(4):
-                var t = first + sub + 4 * (j // 2)
-                if offsets[j % 2] >= 0 and t < Int(channels):
-                    var value = a.unsafe_load(Int(offsets[j % 2]) + t)
-                    af[j] = _tf32(value)
-                    residual_a[j] = _tf32(value - af[j])
-            comptime for tile in range(4):
-                var ccol = col + 8 * tile + group
-                var bf = SIMD[DType.float32, 2](0)
-                var residual_b = SIMD[DType.float32, 2](0)
-                if ccol < Int(n):
-                    comptime for j in range(2):
-                        var t = first + sub + 4 * j
-                        if t < Int(channels):
-                            var value: Float32
-                            comptime if transpose_b:
-                                value = b.unsafe_load(
-                                    (ccol * Int(kernel) * Int(kernel) + tap)
-                                    * padded
-                                    + t
-                                )
-                            else:
-                                value = b.unsafe_load(t * Int(n) + ccol)
-                            bf[j] = _tf32(value)
-                            residual_b[j] = _tf32(value - bf[j])
-                var prev = sums[tile]
-                mma(sums[tile], af, bf, prev)
-                var corr = corrections[tile]
-                mma(corrections[tile], residual_a, bf, corr)
-                corr = corrections[tile]
-                mma(corrections[tile], af, residual_b, corr)
-    comptime for tile in range(4):
-        comptime for j in range(4):
-            var r = row + group + 8 * (j // 2)
-            var column = col + 8 * tile + 2 * sub + j % 2
-            if r < Int(m) and column < Int(n):
-                var v = sums[tile][j] + corrections[tile][j]
-                comptime if convolution:
-                    v += bias.unsafe_load(column)
-                c.unsafe_store(r * Int(n) + column, v)
+        var src = Int(start) + row
+        comptime if convolution:
+            var pad = Int(kernel) // 2 if stride == 1 else 0
+            var out_w = Int(width) // Int(stride)
+            var y = row // out_w * Int(stride) + tap // Int(kernel) - pad
+            var x = row % out_w * Int(stride) + tap % Int(kernel) - pad
+            comptime if reflect:
+                y = min(abs(y), 2 * Int(height) - 2 - y)
+                x = min(abs(x), 2 * Int(width) - 2 - x)
+            if y < 0 or x < 0 or y >= Int(height) or x >= Int(width):
+                continue
+            src = y * Int(width) + x
+        for k in range(ci):
+            var weight = ((col * Int(kernel) * Int(kernel) + tap) * padded + k) if transpose_b else (k * Int(n) + col)
+            sum += a.unsafe_load(src * ci + k) * b.unsafe_load(weight)
+    comptime if convolution:
+        sum += bias.unsafe_load(col)
+    c.unsafe_store(i, sum)
 
 
 def _softmax(
@@ -138,7 +84,7 @@ def _softmax(
 
 def _group_partials(
     x: Pointer[Float32, MutAnyOrigin],
-    partials: Pointer[Float64, MutAnyOrigin],
+    partials: Pointer[Float32, MutAnyOrigin],
     pixels: Int32,
     channels: Int32,
     pieces: Int32,
@@ -147,65 +93,63 @@ def _group_partials(
     var piece = Int(block_idx.x)
     var group = Int(block_idx.y)
     var span = Int(channels) // 32
-    var total = Float64(0)
-    var square = Float64(0)
+    # Center before squaring to retain small variations around a large offset.
+    var first = piece * 512
+    var origin = x.unsafe_load((first // span) * Int(channels) + group * span + first % span)
+    var count = Float32(min(512, Int(pixels) * span - first))
+    var total = Float32(0)
+    var square = Float32(0)
     for j in range(4):
         var i = piece * 512 + tid + 128 * j
         if i < Int(pixels) * span:
-            var v = Float64(
+            var v = Float32(
                 x.unsafe_load(
                     (i // span) * Int(channels) + group * span + i % span
                 )
             )
+            v -= origin
             total += v
             square += v * v
     comptime for b in range(5):
         total += shuffle_xor(total, UInt32(1 << b))
         square += shuffle_xor(square, UInt32(1 << b))
-    var sums = unsafe_stack_allocation[8, Float64, address_space=.SHARED]()
+    var sums = unsafe_stack_allocation[8, Float32, address_space=.SHARED]()
     if tid % 32 == 0:
         sums.unsafe_store(tid // 32, total)
         sums.unsafe_store(4 + tid // 32, square)
     barrier()
     if tid == 0:
         var off = (group * Int(pieces) + piece) * 2
-        partials.unsafe_store(
-            off,
-            sums.unsafe_load(0)
-            + sums.unsafe_load(1)
-            + sums.unsafe_load(2)
-            + sums.unsafe_load(3),
-        )
-        partials.unsafe_store(
-            off + 1,
-            sums.unsafe_load(4)
-            + sums.unsafe_load(5)
-            + sums.unsafe_load(6)
-            + sums.unsafe_load(7),
-        )
+        var delta = sums.unsafe_load(0) + sums.unsafe_load(1) + sums.unsafe_load(2) + sums.unsafe_load(3)
+        var sq = sums.unsafe_load(4) + sums.unsafe_load(5) + sums.unsafe_load(6) + sums.unsafe_load(7)
+        partials.unsafe_store(off, origin + delta / count)
+        partials.unsafe_store(off + 1, max(Float32(0), sq - delta * (delta / count)))
 
 
 def _group_scales(
-    partials: Pointer[Float64, MutAnyOrigin],
+    partials: Pointer[Float32, MutAnyOrigin],
     stats: Pointer[Float32, MutAnyOrigin],
     pieces: Int32,
     elements: Int64,
 ):
     var tid = Int(thread_idx.x)
     var group = Int(block_idx.x)
-    var total = Float64(0)
-    var square = Float64(0)
+    var total = Float32(0)
+    var square = Float32(0)
+    var origin = partials.unsafe_load(group * Int(pieces) * 2)
     for j in range(tid, Int(pieces), 32):
         var i = (group * Int(pieces) + j) * 2
-        total += partials.unsafe_load(i)
-        square += partials.unsafe_load(i + 1)
+        var count = Float32(min(512, Int(elements) - j * 512))
+        var delta = partials.unsafe_load(i) - origin
+        total += count * delta
+        square += partials.unsafe_load(i + 1) + count * delta * delta
     comptime for b in range(5):
         total += shuffle_xor(total, UInt32(1 << b))
         square += shuffle_xor(square, UInt32(1 << b))
     if tid == 0:
-        var mean = total / Float64(elements)
-        var variance = max(Float64(0), square / Float64(elements) - mean * mean)
-        stats.unsafe_store(group, Float32(mean))
+        var mean = total / Float32(elements)
+        var variance = max(Float32(0), square / Float32(elements) - mean * mean)
+        stats.unsafe_store(group, origin + mean)
         stats.unsafe_store(group + 32, Float32(1 / sqrt(variance + 1e-6)))
 
 
@@ -284,7 +228,6 @@ struct UltraTexVaeGpu(Movable):
         var rows = (h // stride) * (width // stride)
         var src = self._upload(x)
         var dst = self.ctx.enqueue_create_buffer[DType.float32](rows * co)
-        var tiles = ((rows + 15) // 16) * ((co + 31) // 32)
         self.ctx.enqueue_function[_multiply[True, True, reflect]](
             src.unsafe_ptr(),
             self.kernels[id].unsafe_ptr(),
@@ -298,7 +241,7 @@ struct UltraTexVaeGpu(Movable):
             Int32(k),
             Int32(stride),
             Int32(0),
-            grid_dim=(tiles + 3) // 4,
+            grid_dim=(rows * co + 127) // 128,
             block_dim=128,
         )
         var result = Tensor.zeros([h // stride, width // stride, co])
@@ -315,7 +258,7 @@ struct UltraTexVaeGpu(Movable):
         var src = self._upload(x)
         var gain = self._upload(w.tensor(key + ".weight", [channels]))
         var bias = self._upload(w.tensor(key + ".bias", [channels]))
-        var partials = self.ctx.enqueue_create_buffer[DType.float64](
+        var partials = self.ctx.enqueue_create_buffer[DType.float32](
             2 * 32 * pieces
         )
         var stats = self.ctx.enqueue_create_buffer[DType.float32](64)
@@ -361,7 +304,6 @@ struct UltraTexVaeGpu(Movable):
         var unused_bias = self.ctx.enqueue_create_buffer[DType.float32](1)
         for first in range(0, n, tile):
             var m = min(tile, n - first)
-            var tiles = ((m + 15) // 16) * ((n + 31) // 32)
             self.ctx.enqueue_function[_multiply[False, True]](
                 dq.unsafe_ptr(),
                 dk.unsafe_ptr(),
@@ -375,7 +317,7 @@ struct UltraTexVaeGpu(Movable):
                 Int32(1),
                 Int32(1),
                 Int32(first),
-                grid_dim=(tiles + 3) // 4,
+                grid_dim=(m * n + 127) // 128,
                 block_dim=128,
             )
             self.ctx.enqueue_function[_softmax](
@@ -398,7 +340,7 @@ struct UltraTexVaeGpu(Movable):
                 Int32(1),
                 Int32(1),
                 Int32(0),
-                grid_dim=(((m + 15) // 16) * 16 + 3) // 4,
+                grid_dim=(m * 512 + 127) // 128,
                 block_dim=128,
             )
         var result = Tensor.zeros(q.shape.copy())

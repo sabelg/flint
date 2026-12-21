@@ -1,7 +1,9 @@
 """Regression cases for the Pixal3D camera, cascade, shape head and material packing."""
 from std.testing import assert_equal, assert_true
 from flint.ml.pixal3d import PixalCamera, project_patch_features
-from flint.ml.pixal3d_decoder import cascade_coords, denormalize_slat
+from flint.platform.os import env_now
+from max.gpu.host import DeviceContext
+from flint.ml.pixal3d_decoder import _sparse_product, cascade_coords, denormalize_slat
 from flint.ml.pixal3d_mesh import pixal_surface
 from flint.ml.hi3d_noise import TorchNoiseStream, hi3d_noise
 from flint.ml.tensor import DT_I32, Tensor
@@ -9,7 +11,46 @@ from flint.ml.trellis2_flow import sample_pixal_slat
 from test_trellis2 import FixtureVelocity
 
 
+def test_device_products() raises:
+    var ctx = DeviceContext()
+    comptime rows = 19
+    comptime ci = 7
+    comptime co = 11
+    for taps in [1, 27]:
+        var x = ctx.enqueue_create_buffer[DType.float16](rows * ci)
+        var w = ctx.enqueue_create_buffer[DType.float16](co * taps * ci)
+        var nbr = ctx.enqueue_create_buffer[DType.int32](rows * taps)
+        var y = ctx.enqueue_create_buffer[DType.float32](rows * co)
+        with x.map_to_host() as host:
+            for i in range(rows * ci):
+                host[i] = Float16(i % 13 - 6)
+        with w.map_to_host() as host:
+            for i in range(co * taps * ci):
+                host[i] = Float16(i % 17 - 8)
+        with nbr.map_to_host() as host:
+            for i in range(rows * taps):
+                host[i] = Int32(-1 if i % 3 == 0 else i % rows)
+        ctx.enqueue_function[_sparse_product](
+            x.unsafe_ptr(), w.unsafe_ptr(), nbr.unsafe_ptr(), y.unsafe_ptr(),
+            Int32(rows), Int32(ci), Int32(co), Int32(taps),
+            grid_dim=(rows * co + 127) // 128, block_dim=128,
+        )
+        with y.map_to_host() as host:
+            for i in range(rows * co):
+                var expected = 0
+                for tap in range(taps):
+                    var j = (i // co) * taps + tap
+                    if taps > 1 and j % 3 == 0:
+                        continue
+                    var row = i // co if taps == 1 else j % rows
+                    for k in range(ci):
+                        expected += ((row * ci + k) % 13 - 6) * ((((i % co) * taps + tap) * ci + k) % 17 - 8)
+                assert_equal(host[i], Float32(expected))
+
+
 def main() raises:
+    if env_now("FLINT_ML_GPU") == "1":
+        test_device_products()
     # Two channels on a 2x2 patch grid; large prefix values expose accidental CLS sampling.
     var tokens = Tensor.floats(
         [1, 9, 2],

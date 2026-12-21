@@ -387,11 +387,10 @@ struct UltraTexDiT(Movable):
                 for i in range(len(up_t.f)):
                     var bits = bitcast[DType.uint32](up_t.f[i])
                     hu[i] = bitcast[DType.float32]((bits + 4095 + ((bits >> 13) & 1)) & 0xFFFFE000)
-            var warps = ((co + 15) // 16) * ((k + 7) // 8)
             device.enqueue_function[_g3d_adapter_merge_bf16_kernel](
                 down.unsafe_ptr(), up.unsafe_ptr(), buf.unsafe_ptr(),
                 Int32(co), Int32(k), Int32(self.rank),
-                grid_dim=(warps + 3) // 4, block_dim=128,
+                grid_dim=(co * k + 127) // 128, block_dim=128,
             )
             var id = len(self.adapt_weights)
             self.adapt_weights.append(buf^)
@@ -444,7 +443,6 @@ struct UltraTexDiT(Movable):
             self.bf16
             and d == 128
             and self.rt.has_gpu()
-            and self._ctx().target.is_nvidia_gpu()
         ):
             return gpu_sparse_attention(self._ctx(), qkv, self.heads, keep)
         # Parallelize independent heads. Bound simultaneous Q/K/V scratch at
@@ -497,7 +495,7 @@ struct UltraTexDiT(Movable):
         var device = self._ctx()
         var w_addr = Int(self.adapt_weights[id].unsafe_ptr()) if adapt else Int(self.base_weights[id].unsafe_ptr())
         var dst = DeviceRows.empty(device, x.rows, co)
-        if x.rows >= 32 and co % 32 == 0 and x.cols % 32 == 0 and device.target.is_nvidia_gpu():
+        if x.rows >= 32 and co % 32 == 0 and x.cols % 32 == 0:
             device.enqueue_function[_project_tiled[DType.bfloat16]](
                 x.buf.unsafe_ptr(),
                 Pointer[BFloat16, MutAnyOrigin](unsafe_from_address=w_addr),
@@ -576,7 +574,6 @@ struct UltraTexDiT(Movable):
             self.bf16
             and d == 128
             and self.rt.has_gpu()
-            and self._ctx().target.is_nvidia_gpu()
             and self.context_width % 32 == 0
         )
 

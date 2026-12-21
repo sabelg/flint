@@ -7,11 +7,11 @@
 | Metric | Count |
 | --- | ---: |
 | Subpackages (`src/flint/*`) | 31 |
-| Mojo Modules (`.mojo`) | 840 |
-| Documented Modules | 838 / 840 (99.8%) |
+| Mojo Modules (`.mojo`) | 841 |
+| Documented Modules | 839 / 841 (99.8%) |
 | Public `struct` Types | 2585 |
 | Public `trait` Interfaces | 28 |
-| Public Top-Level `def` Functions | 5789 |
+| Public Top-Level `def` Functions | 5790 |
 | Public Struct/Trait Methods | 11919 |
 | Public `comptime` Constants | 8856 |
 
@@ -32,7 +32,7 @@
 | [`flint.gameplay`](#package-flintgameplay) | 5 | 100.0% | 25 | 0 | 14 | 31 | Commercial Action-RPG Gameplay Kit (`flint.gameplay`). |
 | [`flint.input`](#package-flintinput) | 5 | 100.0% | 19 | 0 | 14 | 56 | `flint.input` — Pure-Mojo Linux Evdev Gamepad Hub & Context-Stacked Declarative `InputMap`. |
 | [`flint.lab`](#package-flintlab) | 2 | 100.0% | 2 | 0 | 4 | 0 | Flint Engine Subsystem Lab & Microbenchmark Harness (`flint.lab`). |
-| [`flint.ml`](#package-flintml) | 164 | 100.0% | 311 | 3 | 731 | 715 | Flint Engine ML Subpackage (`flint.ml`). Import concrete submodules directly (e.g. `flint.ml.onnx`, `flint.... |
+| [`flint.ml`](#package-flintml) | 165 | 100.0% | 311 | 3 | 732 | 715 | Flint Engine ML Subpackage (`flint.ml`). Import concrete submodules directly (e.g. `flint.ml.onnx`, `flint.... |
 | [`flint.narrative`](#package-flintnarrative) | 2 | 100.0% | 9 | 0 | 8 | 4 | Flint v5 Data-Driven Narrative, Quest & Inventory Kit (`flint.narrative`). |
 | [`flint.nav`](#package-flintnav) | 6 | 100.0% | 34 | 0 | 5 | 50 | Flint v5 Navigation & Crowd Steering Package (`flint.nav`). |
 | [`flint.net`](#package-flintnet) | 23 | 100.0% | 131 | 5 | 125 | 389 | Flint v5 Networking, Deterministic GGPO Rollback & Snapshot Replication (`flint.net`). |
@@ -1208,7 +1208,7 @@ Engine Lab Benchmark & Determinism Verification Suite (`flint.lab.bench_suite`).
 
 Flint Engine ML Subpackage (`flint.ml`). Import concrete submodules directly (e.g. `flint.ml.onnx`, `flint.ml.rgbmocap`, `flint.ml.llm.npc`).
 
-**Stats:** 164 modules (100.0% documented), 311 structs, 3 traits, 731 functions, 715 comptimes.
+**Stats:** 165 modules (100.0% documented), 311 structs, 3 traits, 732 functions, 715 comptimes.
 
 ### `flint.ml` ([`src/flint/ml/__init__.mojo`](../src/flint/ml/__init__.mojo))
 Flint Engine ML Subpackage (`flint.ml`). Import concrete submodules directly (e.g. `flint.ml.onnx`, `flint.ml.rgbmocap`, `flint.ml.llm.npc`).
@@ -1221,6 +1221,10 @@ Select spatial detail and material color limits on withheld observed patches.
 SOMA-77 Video-Mocap to FlintGym v2 AMP Style Bridge (`flint.ml.amp_soma_bridge`).
 - **Structs (1):** `AmpSomaBridge` (5m)
 - **Functions (5):** `extract_v2_amp_transitions_from_take`, `extract_v1_amp_transitions_from_take`, `extract_v2_amp_transitions_from_clip`, `extract_v2_amp_3dof_transitions_from_take`, `extract_v2_amp_3dof_transitions_from_clip`
+
+### `flint.ml.attention_tile` ([`src/flint/ml/attention_tile.mojo`](../src/flint/ml/attention_tile.mojo))
+Portable MAX workgroup attention for TRELLIS and UltraTex/Pixal3D.
+- **Functions (1):** `attention_tile`
 
 ### `flint.ml.audio2face` ([`src/flint/ml/audio2face.mojo`](../src/flint/ml/audio2face.mojo))
 NVIDIA Audio2Face-3D in pure Mojo (`flint.ml.audio2face`): speech -> ARKit-52 blend shapes.
@@ -1976,7 +1980,7 @@ Resident BF16 denoiser projections on a MAX device, delegated onto `Gen3dGpuRunt
 - **Comptimes (3):** `ACT_NONE`, `ACT_GELU`, `ACT_SILU`
 
 ### `flint.ml.ultratex_gpu_attention` ([`src/flint/ml/ultratex_gpu_attention.mojo`](../src/flint/ml/ultratex_gpu_attention.mojo))
-CUDA tensor-core implementation of UltraTex's 128-by-64 sparse attention.
+MAX workgroup implementation of UltraTex's 128-by-64 sparse attention.
 - **Functions (2):** `gpu_sparse_buffer`, `gpu_sparse_attention`
 
 ### `flint.ml.ultratex_gpu_blocks` ([`src/flint/ml/ultratex_gpu_blocks.mojo`](../src/flint/ml/ultratex_gpu_blocks.mojo))
@@ -1985,7 +1989,7 @@ BF16 device activations for the released Klein transformer blocks.
 - **Functions (1):** `device_floats`
 
 ### `flint.ml.ultratex_gpu_vae` ([`src/flint/ml/ultratex_gpu_vae.mojo`](../src/flint/ml/ultratex_gpu_vae.mojo))
-FP32 VAE convolutions and dense bottleneck attention on NVIDIA tensor cores.
+FP32 VAE convolutions and dense bottleneck attention on a MAX accelerator.
 - **Structs (1):** `UltraTexVaeGpu` (3m)
 
 ### `flint.ml.ultratex_mesh` ([`src/flint/ml/ultratex_mesh.mojo`](../src/flint/ml/ultratex_mesh.mojo))
