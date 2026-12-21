@@ -249,7 +249,7 @@ def _fill_mat_desc(mat: StageMaterial, mut desc: GuestMaterialDesc):
 def _str_span(s: String) -> Tuple[Pointer[UInt8, ImmAnyOrigin], Int]:
     var b = s.as_bytes()
     var p = Pointer[UInt8, ImmAnyOrigin](
-        unsafe_from_address=Int(b.unsafe_ptr()) if len(b) > 0 else 0
+        unsafe_from_address=Int(b.unsafe_ptr())
     )
     return (p, len(b))
 
@@ -921,7 +921,7 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
             return -1
         var nb = name.as_bytes()
         var f_ptr = Pointer[Float32, ImmAnyOrigin](unsafe_from_address=Int(flat.unsafe_ptr()))
-        var n_ptr = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=Int(nb.unsafe_ptr()) if len(nb) > 0 else 0)
+        var n_ptr = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=Int(nb.unsafe_ptr()))
         var h = self._bridge()[unsafe_offset=0].add_gaussian_splats(
             self._host_ctx,
             f_ptr,
@@ -1325,7 +1325,7 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         if self._valid():
             _ = self._bridge()[].image_effect_desc(
                 self._host_ctx,
-                Pointer[GuestImageEffectDesc, ImmAnyOrigin](unsafe_from_address=0),
+                None,
             )
 
     def set_camera_spline(
@@ -1353,7 +1353,7 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
                 )
             )
         var nb = path.name.as_bytes()
-        var name_ptr = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=Int(nb.unsafe_ptr()) if len(nb) > 0 else 0)
+        var name_ptr = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=Int(nb.unsafe_ptr()))
         var kf_ptr = Pointer[GuestDroneKeyframe, ImmAnyOrigin](unsafe_from_address=Int(kfs.unsafe_ptr()))
         var ok = self._bridge()[].set_camera_spline(
             self._host_ctx,
@@ -1372,9 +1372,9 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         if self._valid():
             _ = self._bridge()[].set_camera_spline(
                 self._host_ctx,
-                Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=0),
+                None,
                 0,
-                Pointer[GuestDroneKeyframe, ImmAnyOrigin](unsafe_from_address=0),
+                None,
                 0,
                 Float32(0.0),
                 Int32(0),
@@ -1482,7 +1482,7 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
             flat.append(UInt8(0))
         var sp = _str_span(name)
         var opt_ptr = Pointer[UInt8, ImmAnyOrigin](
-            unsafe_from_address=Int(flat.unsafe_ptr()) if len(flat) > 0 else 0
+            unsafe_from_address=Int(flat.unsafe_ptr())
         )
         var h = self._bridge()[unsafe_offset=0].tweak_choice(self._host_ctx, sp[0], sp[1], opt_ptr, len(flat), default)
         keep(name)
@@ -1910,10 +1910,10 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
             return False
         var sp = _str_span(name)
         var spv_ptr = Pointer[UInt32, ImmAnyOrigin](
-            unsafe_from_address=Int(spv_words.unsafe_ptr()) if len(spv_words) > 0 else 0
+            unsafe_from_address=Int(spv_words.unsafe_ptr())
         )
         var rt_ptr = Pointer[UInt32, ImmAnyOrigin](
-            unsafe_from_address=Int(spv_rt_words.unsafe_ptr()) if len(spv_rt_words) > 0 else 0
+            unsafe_from_address=Int(spv_rt_words.unsafe_ptr())
         )
         var ok = self._bridge()[unsafe_offset=0].v6_ext.hotswap_surface_shader_spirv(
             self._host_ctx, sp[0], sp[1], shader_id, spv_ptr, len(spv_words), rt_ptr, len(spv_rt_words)
@@ -1952,19 +1952,23 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         if not self._valid():
             return 0
         var p0 = Pointer[UInt32, ImmAnyOrigin](
-            unsafe_from_address=Int(lod0_words.unsafe_ptr()) if len(lod0_words) > 0 else 0
+            unsafe_from_address=Int(lod0_words.unsafe_ptr())
         )
         var p1 = Pointer[UInt32, ImmAnyOrigin](
-            unsafe_from_address=Int(lod1_words.unsafe_ptr()) if len(lod1_words) > 0 else 0
+            unsafe_from_address=Int(lod1_words.unsafe_ptr())
         )
-        var pw = Pointer[UInt32, ImmAnyOrigin](
-            unsafe_from_address=Int(wind_words.unsafe_ptr()) if len(wind_words) > 0 else 0
-        )
+        var pw = Optional[Pointer[UInt32, ImmAnyOrigin]](None)
+        # The host reads the first nine words whenever a wind record is present.
+        if len(wind_words) >= 9:
+            pw = Pointer[UInt32, ImmAnyOrigin](unsafe_from_address=Int(wind_words.unsafe_ptr()))
         var pt = Pointer[UInt32, ImmAnyOrigin](
-            unsafe_from_address=Int(trample_words.unsafe_ptr()) if len(trample_words) > 0 else 0
+            unsafe_from_address=Int(trample_words.unsafe_ptr())
         )
+        # Each blade occupies eight words on the wire.
+        var n0 = min(max(lod0_count, 0), len(lod0_words) // 8)
+        var n1 = min(max(lod1_count, 0), len(lod1_words) // 8)
         var uploaded = self._bridge()[unsafe_offset=0].v6_ext.set_foliage_field(
-            self._host_ctx, p0, lod0_count, p1, lod1_count, pw, pt, len(trample_words)
+            self._host_ctx, p0, n0, p1, n1, pw, pt, len(trample_words)
         )
         keep(lod0_words)
         keep(lod1_words)
@@ -1979,11 +1983,12 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
     ):
         if not self._valid():
             return
-        var pw = Pointer[UInt32, ImmAnyOrigin](
-            unsafe_from_address=Int(wind_words.unsafe_ptr()) if len(wind_words) > 0 else 0
-        )
+        var pw = Optional[Pointer[UInt32, ImmAnyOrigin]](None)
+        # The host reads the first nine words whenever a wind record is present.
+        if len(wind_words) >= 9:
+            pw = Pointer[UInt32, ImmAnyOrigin](unsafe_from_address=Int(wind_words.unsafe_ptr()))
         var pt = Pointer[UInt32, ImmAnyOrigin](
-            unsafe_from_address=Int(trample_words.unsafe_ptr()) if len(trample_words) > 0 else 0
+            unsafe_from_address=Int(trample_words.unsafe_ptr())
         )
         self._bridge()[unsafe_offset=0].v6_ext.update_foliage_tramples(
             self._host_ctx, pw, pt, len(trample_words)
@@ -2020,7 +2025,7 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
             rt.append(UInt32(parent))
         var p_ptr = Pointer[UInt32, ImmAnyOrigin](unsafe_from_address=Int(payload_words.unsafe_ptr()))
         var rt_ptr = Pointer[UInt32, ImmAnyOrigin](
-            unsafe_from_address=Int(rt.unsafe_ptr()) if len(rt) > 0 else 0
+            unsafe_from_address=Int(rt.unsafe_ptr())
         )
         var ok = (
             self._bridge()[unsafe_offset=0].v6_ext.hotswap_surface_shader_spirv(
@@ -2085,7 +2090,7 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         _fill_mat_desc(mat, mdesc)
         var sp = _str_span(name)
         var splat_ptr = Pointer[UInt32, ImmAnyOrigin](
-            unsafe_from_address=Int(splat_weights_u24.unsafe_ptr()) if len(splat_weights_u24) > 0 else 0
+            unsafe_from_address=Int(splat_weights_u24.unsafe_ptr())
         )
         var h = self._bridge()[unsafe_offset=0].v6_ext.add_splat_mesh(
             self._host_ctx,
@@ -2299,13 +2304,13 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
             return -1
         var t_ptr = Pointer[Mat4, ImmAnyOrigin](unsafe_from_address=Int(transforms.unsafe_ptr()))
         var alb_ptr = Pointer[UInt32, ImmAnyOrigin](
-            unsafe_from_address=Int(albedo_px.unsafe_ptr()) if len(albedo_px) > 0 else 0
+            unsafe_from_address=Int(albedo_px.unsafe_ptr())
         )
         var nrm_ptr = Pointer[UInt32, ImmAnyOrigin](
-            unsafe_from_address=Int(normal_px.unsafe_ptr()) if len(normal_px) > 0 else 0
+            unsafe_from_address=Int(normal_px.unsafe_ptr())
         )
         var dep_ptr = Pointer[UInt32, ImmAnyOrigin](
-            unsafe_from_address=Int(depth_px.unsafe_ptr()) if len(depth_px) > 0 else 0
+            unsafe_from_address=Int(depth_px.unsafe_ptr())
         )
         var h = self._bridge()[unsafe_offset=0].v6_ext.submit_impostor_visbuffer(
             self._host_ctx,

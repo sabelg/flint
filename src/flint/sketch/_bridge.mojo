@@ -445,13 +445,13 @@ struct SketchHostBridgeV6Ext(Copyable, ImplicitlyCopyable, Movable):
         Int,
         Pointer[UInt32, ImmAnyOrigin],
         Int,
-        Pointer[UInt32, ImmAnyOrigin],
+        Optional[Pointer[UInt32, ImmAnyOrigin]],
         Pointer[UInt32, ImmAnyOrigin],
         Int,
     ) thin abi("C") -> Int
     var update_foliage_tramples: def(
         Int,
-        Pointer[UInt32, ImmAnyOrigin],
+        Optional[Pointer[UInt32, ImmAnyOrigin]],
         Pointer[UInt32, ImmAnyOrigin],
         Int,
     ) thin abi("C") -> None
@@ -682,12 +682,12 @@ struct SketchHostBridge(Copyable, ImplicitlyCopyable, Movable):
     var objects: SketchObjectsBridge
     var camera_feed: def(Int, Int, Vec3, Vec3, Float32, Float32, Int, Int) thin abi("C") -> Int
     var image_effect: def(Int, Int, Int) thin abi("C") -> Int32
-    var image_effect_desc: def(Int, Pointer[GuestImageEffectDesc, ImmAnyOrigin]) thin abi("C") -> Int32
+    var image_effect_desc: def(Int, Optional[Pointer[GuestImageEffectDesc, ImmAnyOrigin]]) thin abi("C") -> Int32
     var set_camera_spline: def(
         Int,
-        Pointer[UInt8, ImmAnyOrigin],
+        Optional[Pointer[UInt8, ImmAnyOrigin]],
         Int,
-        Pointer[GuestDroneKeyframe, ImmAnyOrigin],
+        Optional[Pointer[GuestDroneKeyframe, ImmAnyOrigin]],
         Int,
         Float32,
         Int32,
