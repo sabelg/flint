@@ -31,6 +31,7 @@ sys.path.insert(0, str(RUNTIME / "lib"))
 from aiohttp import WSMsgType, web
 
 from library import install
+from survey_routes import install_survey
 
 os.umask(0o077)
 root, project = ROOT, PROJECT
@@ -594,13 +595,21 @@ async def result(request):
 @routes.get("/review-js/{name}")
 async def script(request):
     name = request.match_info["name"]
-    if name not in ("navigation.js", "cartography.js", "review.js"):
+    if name not in (
+        "navigation.js",
+        "cartography.js",
+        "review.js",
+        "survey.js",
+        "survey.css",
+        "measure.js",
+    ):
         raise web.HTTPNotFound()
     return web.FileResponse(here / name)
 
 
 app = web.Application(middlewares=[guard], client_max_size=CHUNK + 1)
 install(routes, scenes)
+install_survey(routes, lookup, outputs)
 app.add_routes(routes)
 app.on_shutdown.append(cleanup)
 for sub in ["core", "vendor"]:
