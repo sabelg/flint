@@ -323,17 +323,13 @@ struct PerceptionSystem(Copyable, Movable):
         var near2_8 = _PERC_F8(near_r2)
         var cos8 = _PERC_F8(cos_half)
         var eps8 = _PERC_F8(1.0e-10)
-        var px_ptr = self._soa_x.unsafe_ptr()
-        var py_ptr = self._soa_y.unsafe_ptr()
-        var pz_ptr = self._soa_z.unsafe_ptr()
-        var pa_ptr = self._soa_active.unsafe_ptr()
 
         var g = 0
         while g < n_stim:
-            var dx = px_ptr.unsafe_load[width=_PERC_LANES](g) - ex8
-            var dy = py_ptr.unsafe_load[width=_PERC_LANES](g) - ey8
-            var dz = pz_ptr.unsafe_load[width=_PERC_LANES](g) - ez8
-            var act = pa_ptr.unsafe_load[width=_PERC_LANES](g)
+            var dx = self._soa_x.unsafe_ptr().unsafe_load[width=_PERC_LANES](g) - ex8
+            var dy = self._soa_y.unsafe_ptr().unsafe_load[width=_PERC_LANES](g) - ey8
+            var dz = self._soa_z.unsafe_ptr().unsafe_load[width=_PERC_LANES](g) - ez8
+            var act = self._soa_active.unsafe_ptr().unsafe_load[width=_PERC_LANES](g)
             var d2 = dx * dx + dy * dy + dz * dz
             var dist8 = sqrt(max(d2, eps8))
             var dot8 = dx * fx8 + dy * fy8 + dz * fz8

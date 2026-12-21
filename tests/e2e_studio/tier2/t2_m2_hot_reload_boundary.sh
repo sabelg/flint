@@ -208,23 +208,23 @@ def main() raises:
     # 1. ABI v99 & ABI v1 mismatch rejection
     if host.load_or_reload("${so_v99}", w, r) or host.is_loaded():
         raise Error("guest_v99.so was not rejected")
-    if host.last_error.byte_length() == 0 or host.last_error.find("mismatch") < 0:
+    if host.last_error.byte_length() == 0 or host.last_error.find("mismatch").or_else(-1) < 0:
         raise Error("guest_v99.so error did not report ABI mismatch: " + host.last_error)
 
     if host.load_or_reload("${so_v1}", w, r) or host.is_loaded():
         raise Error("guest_v1.so was not rejected")
-    if host.last_error.byte_length() == 0 or host.last_error.find("mismatch") < 0:
+    if host.last_error.byte_length() == 0 or host.last_error.find("mismatch").or_else(-1) < 0:
         raise Error("guest_v1.so error did not report ABI mismatch: " + host.last_error)
 
     # 2. Missing required entrypoints (no on_step / no api_version)
     if host.load_or_reload("${so_no_step}", w, r) or host.is_loaded():
         raise Error("guest_no_step.so was not rejected")
-    if host.last_error.byte_length() == 0 or host.last_error.find("missing required plugin entrypoints") < 0:
+    if host.last_error.byte_length() == 0 or host.last_error.find("missing required plugin entrypoints").or_else(-1) < 0:
         raise Error("guest_no_step.so error did not report missing entrypoints: " + host.last_error)
 
     if host.load_or_reload("${so_no_ver}", w, r) or host.is_loaded():
         raise Error("guest_no_ver.so was not rejected")
-    if host.last_error.byte_length() == 0 or host.last_error.find("missing required plugin entrypoints") < 0:
+    if host.last_error.byte_length() == 0 or host.last_error.find("missing required plugin entrypoints").or_else(-1) < 0:
         raise Error("guest_no_ver.so error did not report missing entrypoints: " + host.last_error)
 
     # 3. FlintPluginApiV2 magic & struct_size corruption checks

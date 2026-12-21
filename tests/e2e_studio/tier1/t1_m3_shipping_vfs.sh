@@ -271,17 +271,17 @@ def main() raises:
     if not p_ov:
         raise Error("override.json not loaded")
     var s_ov = _as_str(p_ov.value()[unsafe_offset=0].bytes)
-    if s_ov.find('"flpk"') < 0 or s_ov.find('"loose"') >= 0:
+    if s_ov.find('"flpk"').or_else(-1) < 0 or s_ov.find('"loose"').or_else(-1) >= 0:
         raise Error("expected .flpk priority over loose FS, got: " + s_ov)
 
     var h_pk = srv.load_raw("data/pack_only.json")
     var p_pk = srv.raws.get_ptr(h_pk)
-    if not p_pk or _as_str(p_pk.value()[unsafe_offset=0].bytes).find('"pack_only"') < 0:
+    if not p_pk or _as_str(p_pk.value()[unsafe_offset=0].bytes).find('"pack_only"').or_else(-1) < 0:
         raise Error("pack_only.json mismatch")
 
     var h_ls = srv.load_raw("data/loose_only.json")
     var p_ls = srv.raws.get_ptr(h_ls)
-    if not p_ls or _as_str(p_ls.value()[unsafe_offset=0].bytes).find('"loose_only"') < 0:
+    if not p_ls or _as_str(p_ls.value()[unsafe_offset=0].bytes).find('"loose_only"').or_else(-1) < 0:
         raise Error("loose_only.json fallback failed")
 
     var h_miss = srv.load_raw("data/does_not_exist.json")

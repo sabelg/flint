@@ -1,6 +1,6 @@
 # Flint Engine Architecture
 
-A map of `src/flint/` (~830k LOC of Pure Mojo 1.2 across 31 subpackages): what each package does,
+A map of `src/flint/` (~830k LOC of Pure Mojo 1.3 across 31 subpackages): what each package does,
 its key types, and how a frame flows through `EngineApp`. Written from the code; where a module
 docstring claims more than the code does, this document follows the code.
 
@@ -155,7 +155,7 @@ registration order, and systems that declare no component or resource access def
 
 ## 5. Parallel lifetime safety (`run_parallel_ctx`)
 
-Mojo 1.2 destroys a local after its last use. A job context passed to workers as a raw address
+Mojo 1.3 destroys a local after its last use. A job context passed to workers as a raw address
 can therefore be destroyed while workers still read it. `flint.core.ecs.run_parallel_ctx` takes the
 context by `mut` reference and touches it again after the barrier:
 

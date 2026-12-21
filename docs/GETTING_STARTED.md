@@ -9,8 +9,8 @@ From a fresh checkout (or Linux SDK tarball) to a running 3D sketch, a Flint Stu
   (`Win32Window` + WASAPI + Vulkan 1.3) as well as WSL2 release bundles. Mobile targets ship via
   `flint publish` / `flint_pkg.py` (Android APK & iOS IPA), and browser `<flint-stage>` WebGL2/WebGPU/WASM
   bundles run everywhere with zero install.
-- **[Pixi](https://pixi.sh)**, which installs Mojo `>=1.2,<1.3` and `max-core` (used by `flint.ml`
-  for GPU kernels). A `mojo` 1.2 on `PATH`, or `MOJO=/path/to/mojo`, also works.
+- **[Pixi](https://pixi.sh)**, which installs Mojo `>=1.3,<1.4` and MAX `>=26.8,<26.9` (`max-core`, used by `flint.ml`
+  for GPU kernels). A `mojo` 1.3 on `PATH`, or `MOJO=/path/to/mojo`, also works.
 - **Optional:** a Wayland/X11/DRM-KMS display on Linux (or Cocoa/MoltenVK on macOS, Win32 on Windows),
   a Vulkan 1.3 driver for the GPU renderer, and PulseAudio/PipeWire/ALSA/CoreAudio/WASAPI for sound.
   Without a display or GPU, Flint runs headless and renders with the CPU `SimdCanvas` (render tier 0).
@@ -25,9 +25,9 @@ From a fresh checkout (or Linux SDK tarball) to a running 3D sketch, a Flint Stu
 
 ```bash
 git clone <flint-repo> ~/flint && cd ~/flint
-pixi install                              # creates .pixi/envs/default with Mojo 1.2
+pixi install --locked                     # creates .pixi/envs/default with Mojo 1.3
 bash tools/install.sh --from-checkout .   # installs ~/.local/bin/flint (or --from-release v5.0.0)
-flint doctor --fix                        # checks Mojo 1.2, Vulkan ICD, inotify, chrpath, ACP agents + fix commands
+flint doctor --fix                        # checks Mojo 1.3, Vulkan ICD, inotify, chrpath, ACP agents + fix commands
 flint play                                # build + run examples/minimal_spark (build/flint-spark)
 flint shot                                # headless PNG -> build/shots/flint_spark.png
 ```
@@ -95,7 +95,7 @@ bash ~/flint/tools/flint.sh new ../my-game
 | `src/gameplay.mojo` | Hot-reloadable C-ABI gameplay plugin template (`tools/flint.sh gameplay-so` -> `build/gameplay.so`). |
 | `assets/main.flscn` | JSON scene: ground, cube, camera, point light, environment. |
 | `tools/run.sh` | Standalone build-and-run script (finds Flint via `FLINT_ROOT`, `../flint` or `~/flint`). |
-| `pixi.toml` | Mojo 1.2 dependency and a `play` task that runs `tools/run.sh`. |
+| `pixi.toml` | Mojo 1.3 dependency and a `play` task that runs `tools/run.sh`. |
 | `README.md`, `.gitignore` | Quick-start notes; ignores `build/`, `dist/`, `.pixi/`, `*.flpk`, `*.png`. |
 
 ### `flint.toml` keys
@@ -203,7 +203,7 @@ build inside WSL. Engine examples can be bundled with `--target spark|world|stud
 
 | Symptom | Fix |
 | :--- | :--- |
-| `Mojo 1.2 compiler not found` | Run `pixi install` in the Flint checkout, or export `MOJO=/path/to/mojo`. |
+| `Mojo 1.3 compiler not found` | Run `pixi install` in the Flint checkout, or export `MOJO=/path/to/mojo`. |
 | `flint_version mismatch` / `commit mismatch` | The project pins a different engine. Update the pin or check out the pinned commit. |
 | `No flint.toml found` | `run`, `gameplay-so` and project `build`/`package` must be started from the game directory. |
 | Black window or CPU-only rendering | `bash tools/flint.sh doctor`; without a Vulkan ICD the renderer falls back to tier 0. |

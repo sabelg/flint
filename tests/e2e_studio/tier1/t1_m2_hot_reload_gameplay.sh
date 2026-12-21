@@ -136,7 +136,7 @@ def _guest_src(rate: String) -> String:
     s += "def flint_plugin_on_load(api_ptr: Int, _world_ptr: Int, res_ptr: Int, is_reload: Int32) abi(\"C\") -> Int32:\n"
     s += "    if api_ptr == 0:\n"
     s += "        return -2\n"
-    s += "    var api = Pointer[FlintPluginApiV2, ImmutAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]\n"
+    s += "    var api = Pointer[FlintPluginApiV2, ImmAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]\n"
     s += "    if not api.is_valid():\n"
     s += "        return -2\n"
     s += "    var schema = PodComponentSchema(\"HostSwapEnergy\", 4, 4)\n"
@@ -156,7 +156,7 @@ def _guest_src(rate: String) -> String:
     s += "def flint_plugin_on_step(api_ptr: Int, _world_ptr: Int, res_ptr: Int, _dt: Float32) abi(\"C\") -> Int32:\n"
     s += "    if api_ptr == 0:\n"
     s += "        return -2\n"
-    s += "    var api = Pointer[FlintPluginApiV2, ImmutAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]\n"
+    s += "    var api = Pointer[FlintPluginApiV2, ImmAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]\n"
     s += "    if not api.is_valid():\n"
     s += "        return -2\n"
     s += "    var rptr = api.get_resource_ptr(res_ptr, COUNTER_RES_ID)\n"
@@ -202,7 +202,7 @@ def main() raises:
     if host.last_reload_ms >= 300.0 or host.step(world, resources, Float32(0.5)) != 10:
         raise Error("v1 timing or step mismatch")
     var rptr1 = resources.get_raw_ptr(UInt64(0xE4E2670000000011))
-    if rptr1 == 0 or Pointer[Int64, ImmutAnyOrigin](unsafe_from_address=rptr1)[unsafe_offset=0] != 15:
+    if rptr1 == 0 or Pointer[Int64, ImmAnyOrigin](unsafe_from_address=rptr1)[unsafe_offset=0] != 15:
         raise Error("v1 guest resource state mismatch (expected 15)")
 
     if not host.load_or_reload(so2, world, resources):
@@ -212,7 +212,7 @@ def main() raises:
     if host.step(world, resources, Float32(0.5)) != 100:
         raise Error("v2 step behavior not updated")
     var rptr2 = resources.get_raw_ptr(UInt64(0xE4E2670000000011))
-    if rptr2 == 0 or Pointer[Int64, ImmutAnyOrigin](unsafe_from_address=rptr2)[unsafe_offset=0] != 115:
+    if rptr2 == 0 or Pointer[Int64, ImmAnyOrigin](unsafe_from_address=rptr2)[unsafe_offset=0] != 115:
         raise Error("v2 reload did not preserve resource counter + apply +100 step delta (expected 115)")
     if not host.unload(world, resources):
         raise Error("unload failed")
@@ -307,7 +307,7 @@ def _run_pie_hr(project_root: String, so_v1: String, so_v2: String) raises:
     _ = studio.step_pie_frame(Float32(1.0 / 60.0))
     _ = studio.step_pie_frame(Float32(1.0 / 60.0))
     var r_v1 = studio.app.resources.get_raw_ptr(UInt64(0xE4E26700000000A1))
-    if r_v1 == 0 or Pointer[Int64, ImmutAnyOrigin](unsafe_from_address=r_v1)[unsafe_offset=0] != 12:
+    if r_v1 == 0 or Pointer[Int64, ImmAnyOrigin](unsafe_from_address=r_v1)[unsafe_offset=0] != 12:
         raise Error("v1 Studio PIE step behavior did not run (expected counter 12)")
 
     # Swap to v2 on the SAME FlintStudioState while PIE stays active
@@ -318,7 +318,7 @@ def _run_pie_hr(project_root: String, so_v1: String, so_v2: String) raises:
     _ = studio.step_pie_frame(Float32(1.0 / 60.0))
     _ = studio.step_pie_frame(Float32(1.0 / 60.0))
     var r_v2 = studio.app.resources.get_raw_ptr(UInt64(0xE4E26700000000A1))
-    if r_v2 == 0 or Pointer[Int64, ImmutAnyOrigin](unsafe_from_address=r_v2)[unsafe_offset=0] != 212:
+    if r_v2 == 0 or Pointer[Int64, ImmAnyOrigin](unsafe_from_address=r_v2)[unsafe_offset=0] != 212:
         raise Error("v2 Studio PIE reload did not preserve state & apply +100 step delta (expected 212)")
 
     if not studio.pie_stop() or not studio.is_alive_id(eid):
@@ -427,7 +427,7 @@ def flint_plugin_api_version() abi("C") -> UInt32:
 def flint_plugin_on_load(api_ptr: Int, _world_ptr: Int, res_ptr: Int, is_reload: Int32) abi("C") -> Int32:
     if api_ptr == 0:
         return -2
-    var api = Pointer[FlintPluginApiV2, ImmutAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]
+    var api = Pointer[FlintPluginApiV2, ImmAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]
     if not api.is_valid():
         return -2
     if is_reload == 0:
@@ -444,7 +444,7 @@ def flint_plugin_on_load(api_ptr: Int, _world_ptr: Int, res_ptr: Int, is_reload:
 def flint_plugin_on_step(api_ptr: Int, _world_ptr: Int, res_ptr: Int, _dt: Float32) abi("C") -> Int32:
     if api_ptr == 0:
         return -2
-    var api = Pointer[FlintPluginApiV2, ImmutAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]
+    var api = Pointer[FlintPluginApiV2, ImmAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]
     if not api.is_valid():
         return -2
     var rptr = api.get_resource_ptr(res_ptr, PIE_CTR_ID)
@@ -472,7 +472,7 @@ def flint_plugin_api_version() abi("C") -> UInt32:
 def flint_plugin_on_load(api_ptr: Int, _world_ptr: Int, res_ptr: Int, is_reload: Int32) abi("C") -> Int32:
     if api_ptr == 0:
         return -2
-    var api = Pointer[FlintPluginApiV2, ImmutAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]
+    var api = Pointer[FlintPluginApiV2, ImmAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]
     if not api.is_valid():
         return -2
     if is_reload == 0:
@@ -489,7 +489,7 @@ def flint_plugin_on_load(api_ptr: Int, _world_ptr: Int, res_ptr: Int, is_reload:
 def flint_plugin_on_step(api_ptr: Int, _world_ptr: Int, res_ptr: Int, _dt: Float32) abi("C") -> Int32:
     if api_ptr == 0:
         return -2
-    var api = Pointer[FlintPluginApiV2, ImmutAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]
+    var api = Pointer[FlintPluginApiV2, ImmAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]
     if not api.is_valid():
         return -2
     var rptr = api.get_resource_ptr(res_ptr, PIE_CTR_ID)
@@ -819,7 +819,7 @@ def main() raises:
     if len(slots) != 1 or slots[0] != "slot_1":
         raise Error("SaveSlotStore.list_slots mismatch")
     var loaded_payload = store.load_slot("slot_1")
-    if loaded_payload.find("420") < 0 or not store.delete_slot("slot_1"):
+    if loaded_payload.find("420").or_else(-1) < 0 or not store.delete_slot("slot_1"):
         raise Error("SaveSlotStore load/delete failed")
 
     # 4. Timers & Tweens

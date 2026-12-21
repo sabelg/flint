@@ -1,7 +1,7 @@
 # ECS Guide
 
 How to model game state with `flint.ecs` and run it with `flint.app.EngineApp`. Every snippet is
-copied or trimmed from a file in this repository (cited above each block) and uses Mojo 1.2 syntax.
+copied or trimmed from a file in this repository (cited above each block) and uses Mojo 1.3 syntax.
 
 There are two ECS layers in the tree:
 
@@ -92,7 +92,7 @@ def _integrate_local_vel_kernel(
     vel: Pointer[CompVel, MutAnyOrigin],
     ft_addr: Int,
 ):
-    var dt = Pointer[FixedTime, ImmutAnyOrigin](unsafe_from_address=ft_addr)[unsafe_offset=0].dt
+    var dt = Pointer[FixedTime, ImmAnyOrigin](unsafe_from_address=ft_addr)[unsafe_offset=0].dt
     lt[unsafe_offset=0].translation.x += vel[unsafe_offset=0].vx * dt
 
 # inside a system:
@@ -106,7 +106,7 @@ world_ptr[unsafe_offset=0].par_for_each2[LocalTransform, CompVel](
 Optional arguments: `without_mask=`, `read_only=True` (does not mark rows changed),
 `changed_since=tick` (skips chunks and 8-row groups untouched since `tick`).
 
-**Context lifetime.** The context is passed as a raw address, and Mojo 1.2 destroys locals after
+**Context lifetime.** The context is passed as a raw address, and Mojo 1.3 destroys locals after
 their last use, so keep the context alive past the call. The test does it with a one-element list:
 
 ```mojo
