@@ -21,6 +21,8 @@ export function installWalk({
   status,
   size,
   model,
+  obstacle = () => null,
+  limit = () => true,
   draw,
   speed = () => size() * 0.32,
   grounded = () => false,
@@ -47,10 +49,11 @@ export function installWalk({
     "arrowdown",
   ]);
   // Probe the displayed triangles. A missing hit means unknown ground.
-  const probe = new Raycaster(), down = new Vector3(0, -1, 0);
+  const probe = new Raycaster(),
+    down = new Vector3(0, -1, 0);
   const candidate = new Vector3();
   function ground(p) {
-    probe.set(candidate.copy(p).setY(size()*2), down);
+    probe.set(candidate.copy(p).setY(size() * 2), down);
     const hit = probe.intersectObject(model(), true)[0];
     if (!hit || Math.abs(hit.face.normal.y) < 0.707) return null;
     return hit.point.y;
@@ -84,7 +87,29 @@ export function installWalk({
         const hit = ray.intersectObject(root, true)[0];
         if (hit) move = Math.max(0, hit.distance - gap);
       }
+      const barrier = obstacle();
+      if (barrier && grounded()) {
+        // Use reconstructed faces only. The DTM remains the foot-height reference.
+        for (const ratio of [0.35, 0.9]) {
+          ray.set(
+            candidate
+              .copy(camera.position)
+              .addScaledVector(down, eye() * ratio),
+            delta,
+          );
+          ray.far = move + 0.23;
+          if (ray.intersectObject(barrier, true).length) {
+            move = 0;
+            break;
+          }
+        }
+      }
       const to = camera.position.clone().addScaledVector(delta, move);
+      if (!limit(to)) {
+        keys.clear();
+        status.textContent = "Capture boundary · use Aerial to reset";
+        return;
+      }
       if (grounded()) {
         const y = ground(to);
         if (y === null || Math.abs(y + eye() - camera.position.y) > 0.42) {
@@ -121,12 +146,18 @@ export function installWalk({
         if (y === null) {
           active = false;
           orbit.enabled = true;
-          status.textContent = "Pan the orbit center onto continuous terrain first.";
+          button.setAttribute("aria-pressed", "false");
+          status.textContent =
+            "Pan the orbit center onto continuous terrain first.";
           return;
         }
+        // Build any obstacle index before the first movement step.
+        obstacle();
         camera.getWorldDirection(forward);
         camera.position.copy(target).setY(y + eye());
-        camera.lookAt(candidate.copy(camera.position).add(forward.setY(-0.12).normalize()));
+        camera.lookAt(
+          candidate.copy(camera.position).add(forward.setY(-0.12).normalize()),
+        );
         reach = eye() * 2;
       }
       canvas.tabIndex = 0;

@@ -10,7 +10,8 @@ from osgeo import gdal
 from PIL import Image
 
 gdal.UseExceptions()
-dem = gdal.Open("/flight/odm_dem/dtm.tif")
+surface = "--surface" in sys.argv
+dem = gdal.Open("/flight/odm_dem/" + ("dsm.tif" if surface else "dtm.tif"))
 rgb = gdal.Open("/flight/odm_orthophoto/odm_orthophoto.tif")
 
 
@@ -21,9 +22,16 @@ def dims(ds, limit):
 
 profile = sys.argv[1] if len(sys.argv) > 1 else "Legacy"
 w, h = dims(dem, {"Balanced": 513, "Ultra": 769}.get(profile, 321))
+if surface:
+    # Retain native samples for small rasters. Do not average away canopy peaks.
+    w, h = dims(dem, 1536)
 tw, th = dims(rgb, 8192 if profile == "Ultra" else 4096)
 elev = dem.GetRasterBand(1)
-heights = elev.ReadAsArray(buf_xsize=w, buf_ysize=h, resample_alg=gdal.GRIORA_Average)
+heights = elev.ReadAsArray(
+    buf_xsize=w,
+    buf_ysize=h,
+    resample_alg=gdal.GRIORA_NearestNeighbour if surface else gdal.GRIORA_Average,
+)
 valid = np.isfinite(heights) & (heights != elev.GetNoDataValue())
 r, c = np.mgrid[:h, :w]
 x, dx, _, y, _, dy = dem.GetGeoTransform()
@@ -49,6 +57,12 @@ valid &= (
 if valid.sum() < 3:
     raise ValueError("Insufficient ground coverage")
 origin = [float(np.median(var[valid])) for var in (east, north, heights)]
+if surface:
+    with open("/flight/map.json") as metadata:
+        reference = json.load(metadata)
+    if not reference["metric"] or relative:
+        raise ValueError("A shared projected frame is required for the DSM")
+    origin = reference["origin"]
 verts = (
     np.stack((east - origin[0], heights - origin[2], origin[1] - north), axis=-1)
     .astype("<f4")
@@ -60,6 +74,10 @@ faces = np.vstack(
     (np.stack([idx, idx + w, idx + 1], 1), np.stack([idx + 1, idx + w, idx + w + 1], 1))
 )
 faces = faces[valid.ravel()[faces].all(axis=1)]
+if surface:
+    # Do not stretch the overhead photograph over cliff-like discontinuities.
+    edges = np.ptp(verts[faces, 1], axis=1)
+    faces = faces[edges <= max(0.75, 6 * abs(dx) * dem.RasterXSize / w)]
 if not len(faces):
     raise ValueError("No continuous ground samples")
 used, indices = np.unique(faces.ravel(), return_inverse=True)
@@ -112,7 +130,7 @@ doc = {
     },
     "scene": 0,
     "scenes": [{"nodes": [0]}],
-    "nodes": [{"mesh": 0, "name": "Ground"}],
+    "nodes": [{"mesh": 0, "name": "Surface" if surface else "Ground"}],
     "meshes": [
         {
             "primitives": [
@@ -142,7 +160,7 @@ doc = {
 }
 s = json.dumps(doc).encode()
 s += b" " * (-len(s) % 4)
-with open("/flight/terrain.glb", "wb") as out:
+with open("/layers/dsm.glb" if surface else "/flight/terrain.glb", "wb") as out:
     out.write(
         struct.pack("<4sIII4s", b"glTF", 2, 28 + len(s) + len(blob), len(s), b"JSON")
     )

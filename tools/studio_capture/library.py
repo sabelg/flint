@@ -7,6 +7,7 @@ import secrets
 import struct
 
 from aiohttp import web
+
 from jobs import HERE, PROJECT
 
 
@@ -70,6 +71,8 @@ def install(routes, scenes):
             "villa.js",
             "scene.js",
             "capture.js",
+            "volume.js",
+            "splats.js",
             "yokohama.js",
             "native-landscape.js",
         ):

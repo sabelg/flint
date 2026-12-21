@@ -530,3 +530,42 @@ button svg {
   min-width: 172px;
   background-size: cover;
 }
+
+.exploring [data-mode],
+.exploring #coords,
+.exploring #snap,
+.exploring #save,
+.exploring #publish,
+.exploring #export,
+.exploring #motion,
+.exploring #camera {
+  display: none;
+}
+.exploring [inert] {
+  opacity: 0.55;
+}
+#terrainBar select {
+  max-width: 152px;
+}
+#terrainBar button {
+  padding: 4px 7px;
+}
+#terrainBar #interaction {
+  color: var(--mint);
+}
+
+#cameraPanel select {
+  width: 100%;
+  margin: 8px 0;
+}
+#original {
+  color: var(--mint);
+}
+#jobNote {
+  display: block;
+  color: #bacacf;
+  margin-top: 6px;
+}
+#interaction {
+  font-weight: 600;
+}

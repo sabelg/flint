@@ -109,7 +109,10 @@ export async function capture(addFlight, openProject, updateRegistry) {
     const prior = flights;
     flights = await res.json();
     const ready = flights.filter((f) => f.state === "Ready" && f.products.glb);
-    if (addFlight) ready.forEach(addFlight);
+    if (addFlight)
+      flights
+        .filter((f) => ready.includes(f) || f.inspection?.length)
+        .forEach(addFlight);
     updateRegistry?.(flights);
     const done = ready.find((f) =>
       prior.some((p) => p.key === f.key && p.state === "Processing"),
