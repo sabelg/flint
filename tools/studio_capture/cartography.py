@@ -27,6 +27,32 @@ def metadata(path):
         return json.loads(src.read(n))["asset"]["extras"]
 
 
+def surface_grid(dem):
+    factor = min(1, 1536 / max(dem.shape))
+    shape = tuple(max(2, round(dim * factor)) for dim in dem.shape)
+    z = (
+        dem.read(1, out_shape=shape, masked=True, resampling=Resampling.average)
+        .astype("float64")
+        .filled(np.nan)
+    )
+    matrix = dem.transform * dem.transform.scale(
+        dem.width / shape[1], dem.height / shape[0]
+    )
+    return z, matrix
+
+
+def isolines(z, matrix, interval):
+    valid = np.isfinite(z)
+    lo, hi = float(np.nanmin(z)), float(np.nanmax(z))
+    for n in range(math.ceil(lo / interval), math.floor(hi / interval) + 1):
+        level = n * interval
+        for line in find_contours(z, level, mask=valid):
+            if len(line) < 2:
+                continue
+            x, y = matrix * (line[:, 1] + 0.5, line[:, 0] + 0.5)
+            yield level, x, y
+
+
 def products(project, out):
     out.mkdir(parents=True, exist_ok=True)
     data = metadata(project / "terrain.glb")
@@ -59,16 +85,8 @@ def products(project, out):
         if not metric:
             (out / "map.json").write_text(json.dumps(description))
             return
-        factor = min(1, 1536 / max(dem.shape))
-        shape = tuple(max(2, round(dim * factor)) for dim in dem.shape)
-        z = (
-            dem.read(1, out_shape=shape, masked=True, resampling=Resampling.average)
-            .astype("float64")
-            .filled(np.nan)
-        )
-        matrix = dem.transform * dem.transform.scale(
-            dem.width / shape[1], dem.height / shape[0]
-        )
+        z, matrix = surface_grid(dem)
+        shape = z.shape
         lo, hi = float(np.nanmin(z)), float(np.nanmax(z))
         if not math.isfinite(lo + hi):
             raise ValueError("No finite elevation data")
@@ -87,31 +105,25 @@ def products(project, out):
         # Adapted from tools/platform/pipelines.py at 6ca069f. The exported GLB
         # uses a median origin, not the geometric center of the raster.
         features = []
-        valid = np.isfinite(z)
         with (out / "contours.isolines").open("wb") as stream:
-            for n in range(math.ceil(lo / interval), math.floor(hi / interval) + 1):
-                level = n * interval
-                for line in find_contours(z, level, mask=valid):
-                    if len(line) < 2:
-                        continue
-                    x, y = matrix * (line[:, 1] + 0.5, line[:, 0] + 0.5)
-                    xy = np.column_stack((x - origin[0], origin[1] - y)).astype("<f4")
-                    stream.write(struct.pack("<ff", level, len(xy)))
-                    stream.write(xy.tobytes())
-                    lon, lat = transform(dem.crs, "EPSG:4326", x, y)
-                    features.append(
-                        {
-                            "type": "Feature",
-                            "properties": {
-                                "elevation_m": level,
-                                "source": "estimated DTM",
-                            },
-                            "geometry": {
-                                "type": "LineString",
-                                "coordinates": list(zip(lon, lat)),
-                            },
-                        }
-                    )
+            for level, x, y in isolines(z, matrix, interval):
+                xy = np.column_stack((x - origin[0], origin[1] - y)).astype("<f4")
+                stream.write(struct.pack("<ff", level, len(xy)))
+                stream.write(xy.tobytes())
+                lon, lat = transform(dem.crs, "EPSG:4326", x, y)
+                features.append(
+                    {
+                        "type": "Feature",
+                        "properties": {
+                            "elevation_m": level,
+                            "source": "estimated DTM",
+                        },
+                        "geometry": {
+                            "type": "LineString",
+                            "coordinates": list(zip(lon, lat)),
+                        },
+                    }
+                )
         description["contours"] = len(features)
         (out / "contours.geojson").write_text(
             json.dumps(
