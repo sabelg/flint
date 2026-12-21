@@ -590,6 +590,8 @@ from flint.input.input_map import (
 )
 from flint.input.plugin import InputPlugin, InputStateResource
 from flint.net import NetTransport, UdpSocket
+from flint.net.socket_udp import DARWIN_F_SETFL, DARWIN_O_NONBLOCK
+from flint.net.ws_transport import _ws_darwin_fcntl
 from flint.platform.logind import (
     LOGIND_EVENT_PAUSE_DEVICE,
     LOGIND_EVENT_RESUME_DEVICE,
@@ -2873,7 +2875,7 @@ def _test_nonblocking_socketpair(mut fds: List[Int32]) raises:
         assert_equal(external_call["socketpair", Int32](Int32(1), Int32(1), Int32(0), Int(fds.unsafe_ptr())), Int32(0))
         for i in range(2):
             # Darwin applies O_NONBLOCK via fcntl after socketpair.
-            assert_equal(external_call["fcntl", Int32, num_fixed_args=2](fds[i], Int32(4), Int32(4)), Int32(0))
+            assert_equal(_ws_darwin_fcntl(fds[i], DARWIN_F_SETFL, Int(DARWIN_O_NONBLOCK)), Int32(0))
     else:
         assert_equal(external_call["socketpair", Int32](Int32(1), Int32(1 | 0x800), Int32(0), Int(fds.unsafe_ptr())), Int32(0))
 
