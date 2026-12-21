@@ -13,6 +13,7 @@ Rebased onto the unified Engine v5 spine:
 """
 from std.math import cos, max, min, pi, sin
 from std.sys import argv
+from std.sys.info import CompilationTarget
 from flint.app import (
     AppConfig,
     EngineApp,
@@ -491,12 +492,7 @@ def _sys_spark_present_or_shot(
         var win_opt = resources.get_ptr_mut[WindowStateResource]()
         if win_opt:
             ref win_res = win_opt.value()[unsafe_offset=0]
-            if len(win_res.windows) > 0:
-                win_res.windows[0].present(
-                    renderer.cpu_canvas.pixels,
-                    renderer.width,
-                    renderer.height,
-                )
+            win_res.present_pixels(renderer.cpu_canvas.pixels, renderer.width, renderer.height)
 
 
 def _setup_spark_input(mut app: EngineApp):
@@ -736,7 +732,8 @@ def main() raises:
     var no_display = (
         env_flag("FLINT_HEADLESS")
         or (
-            env_value("FLINT_BACKEND").byte_length() == 0
+            CompilationTarget.is_linux()
+            and env_value("FLINT_BACKEND").byte_length() == 0
             and env_value("WAYLAND_DISPLAY").byte_length() == 0
             and env_value("DISPLAY").byte_length() == 0
             and not on_virtual_console()
@@ -782,7 +779,7 @@ def main() raises:
     if win_opt:
         win_open = win_opt.value()[unsafe_offset=0].is_open()
     if not win_open:
-        print("[Flint] No Wayland display found. Run with '--shots' for headless PNG output.")
+        print("[Flint] Could not open a window. Run with '--shots' for headless PNG output.")
         app.shutdown()
         return
 

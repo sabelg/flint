@@ -4,6 +4,7 @@ No libwayland, XKB, EGL, OpenGL, or native compatibility shim is used. The one
 exception is FLINT_PRESENT=swapchain, where the Vulkan driver needs libwayland objects
 for this window: see platform/wayland_bridge.mojo. All this code runs the same then.
 """
+from std.sys.info import CompilationTarget
 from std.ffi import external_call
 from std.math import isfinite
 from std.memory import stack_allocation
@@ -41,7 +42,7 @@ from flint.platform.text_input_v3 import (
 )
 from flint.platform.kms import KmsWindow, on_virtual_console, fit_rect
 from flint.platform.vulkan import VulkanGpu, SwapchainHandle
-from flint.platform.os import env_value, env_flag, close_fd, get_time, last_errno, EINTR
+from flint.platform.os import libc_errno, env_value, env_flag, close_fd, get_time, last_errno, EINTR
 
 # Held in the pending key and button queues: everything held is released here.
 comptime RELEASE_HELD: Int = -1
@@ -998,8 +999,7 @@ struct WaylandWindow(WindowBackend):
         if count != len(data):
             var error_number = 0
             if count < 0:
-                var errno_pointer = external_call["__errno_location", Pointer[Int32, origin=MutAnyOrigin]]()
-                error_number = Int(errno_pointer[unsafe_offset=0])
+                error_number = Int(libc_errno())
             self.last_error = "sendmsg returned " + String(count) + " errno " + String(error_number) + " for " + String(len(data)) + " bytes"
             self.close_requested = True
             return False
@@ -1177,10 +1177,13 @@ struct WaylandWindow(WindowBackend):
         if self.fd < 0 or offer_id == 0 or mime.byte_length() == 0:
             return ""
         var pipe_fds = List[Int32](length=2, fill=-1)
-        if external_call["pipe2", Int32](pipe_fds.unsafe_ptr(), Int32(0x80800)) != 0:  # O_NONBLOCK | O_CLOEXEC
-            if external_call["pipe", Int32](pipe_fds.unsafe_ptr()) != 0:
-                return ""
-            _ = external_call["fcntl", Int32](pipe_fds[0], Int32(4), Int32(0x800))
+        comptime if CompilationTarget.is_linux():
+            if external_call["pipe2", Int32](pipe_fds.unsafe_ptr(), Int32(0x80800)) != 0:  # O_NONBLOCK | O_CLOEXEC
+                if external_call["pipe", Int32](pipe_fds.unsafe_ptr()) != 0:
+                    return ""
+                _ = external_call["fcntl", Int32](pipe_fds[0], Int32(4), Int32(0x800))
+        else:
+            return ""
         var read_fd = Int(pipe_fds[0])
         var write_fd = Int(pipe_fds[1])
 
@@ -2283,8 +2286,12 @@ struct WaylandWindow(WindowBackend):
 
     def create_shared(mut self, width: Int, height: Int) -> Bool:
         self.destroy_shared()
-        var name = "flint-framebuffer"
-        self.shared_fd = Int(external_call["memfd_create", Int32](name.as_c_string_span(), UInt32(1)))
+        comptime if CompilationTarget.is_linux():
+            var name = "flint-framebuffer"
+            self.shared_fd = Int(external_call["memfd_create", Int32](name.as_c_string_span(), UInt32(1)))
+        else:
+            self.last_error = "Wayland shared buffers require Linux"
+            return False
         if self.shared_fd < 0:
             self.last_error = "memfd_create failed"
             return False

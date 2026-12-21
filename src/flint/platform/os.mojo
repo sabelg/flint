@@ -2839,11 +2839,24 @@ def read_at(path: String, offset: Int, count: Int) -> List[UInt8]:
         return data^
 
 
+def libc_errno() -> Int32:
+    """Read the calling thread's C errno immediately, using the target libc ABI."""
+    comptime if CompilationTarget.is_macos():
+        return external_call["__error", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0]
+    elif is_defined["__ANDROID__"]() or is_defined["FLINT_TARGET_ANDROID"]():
+        return external_call["__errno", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0]
+    elif CompilationTarget.is_linux():
+        return external_call["__errno_location", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0]
+    else:
+        return external_call["_errno", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0]
+
+
 def last_errno() -> Int32:
     """This thread's errno across Linux glibc, Android Bionic, macOS/iOS Darwin, and Windows UCRT."""
     comptime if CompilationTarget.is_macos():
-        return external_call["__error", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0]
+        return libc_errno()
     elif CompilationTarget.is_linux():
+        var saved_errno = libc_errno()
         var abi = current_os_abi_layout()
         if abi.errno_symbol_id == ERRNO_SYM_BIONIC:
             var libc = dl_open("libc.so")
@@ -2858,9 +2871,9 @@ def last_errno() -> Int32:
                 else:
                     _ = dl_close(libc)
             return Int32(0)
-        return external_call["__errno_location", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0]
+        return saved_errno
     else:
-        var err = external_call["_errno", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0]
+        var err = libc_errno()
         if err != Int32(0):
             return err
         return Int32(external_call["GetLastError", UInt32]())

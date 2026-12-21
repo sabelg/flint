@@ -11,7 +11,7 @@ from std.sys.defines import is_defined
 from std.sys.info import CompilationTarget
 from flint.core.math import Vec3
 from flint.platform.dynlib import dl_close, dl_open, dl_sym
-from flint.platform.os import read_bytes, close_fd, env_value
+from flint.platform.os import libc_errno, read_bytes, close_fd, env_value
 from flint.platform.pulse import PulseClient, PulseCaptureClient
 from flint.platform.dsp import (
     StereoReverbFDN,
@@ -413,7 +413,7 @@ def _alsa_write_raw_frames(fd: Int, buf_ptr: Int, frames: Int, mut xruns: Int) -
     var written = Int(transfer[0])
     if rc == 0 and written > 0:
         return min(frames, written)
-    var err = Int(external_call["__errno_location", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0])
+    var err = Int(libc_errno())
     if err == 11 or err == 4:  # EAGAIN / EINTR
         return 0
     if err == 32:  # EPIPE underrun -> prepare and retry
@@ -424,7 +424,7 @@ def _alsa_write_raw_frames(fd: Int, buf_ptr: Int, frames: Int, mut xruns: Int) -
         xruns += 1
         var resume_rc = external_call["ioctl", Int32](Int32(fd), SNDRV_PCM_IOCTL_RESUME, Pointer(to=transfer))
         if resume_rc != 0:
-            var resume_err = Int(external_call["__errno_location", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0])
+            var resume_err = Int(libc_errno())
             if resume_err != 11 and resume_err != 4:
                 _ = external_call["ioctl", Int32](Int32(fd), SNDRV_PCM_IOCTL_PREPARE, Pointer(to=transfer))
         return 0
@@ -915,8 +915,7 @@ struct NativeAudio(Movable):
                     self.listener_pos = Vec3(cmd.pos_x, cmd.pos_y, cmd.pos_z)
 
     def errno(self) -> Int:
-        var pointer = external_call["__errno_location", Pointer[Int32, origin=MutAnyOrigin]]()
-        return Int(pointer[unsafe_offset=0])
+        return Int(libc_errno())
 
     def configure_device(mut self) -> Bool:
         # Try S16_LE first; fall back to S32_LE if rejected by modern HDA/USB DAC hardware.
@@ -1693,7 +1692,7 @@ def alsa_read_interleaved(fd: Int, pcm_ptr: Int, frames: Int, mut xruns: Int) ->
     var nread = Int(transfer[0])
     if rc == 0 and nread > 0:
         return min(frames, nread)
-    var err = Int(external_call["__errno_location", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0])
+    var err = Int(libc_errno())
     if err == 11 or err == 4:  # EAGAIN / EINTR
         return 0
     if err == 32:  # EPIPE overrun

@@ -61,6 +61,7 @@ from flint.net.crypto import sha256
 from flint.net.kex import ed25519_sign, ed25519_verify
 from flint.platform.dynlib import dl_open, dl_sym, dl_close, dl_error, RTLD_NOW, RTLD_LOCAL
 from flint.platform.os import (
+    libc_errno,
     close_fd,
     env_now,
     file_size,
@@ -376,8 +377,7 @@ def _mkdir_dir_if_missing(path: String, mode: Int32) -> Bool:
     var rc = external_call["mkdirat", Int32](Int32(-100), owned.as_c_string_span(), mode)
     if rc == 0:
         return True
-    var err_ptr = external_call["__errno_location", Pointer[Int32, origin=MutAnyOrigin]]()
-    return Int(err_ptr[unsafe_offset=0]) == 17  # EEXIST
+    return Int(libc_errno()) == 17  # EEXIST
 
 
 def _ensure_private_dir(path: String, my_uid: UInt32) -> Bool:

@@ -5,6 +5,7 @@ Eliminates legacy `/dev/input/js*` uncalibrated trigger bugs by reading exact ke
 DualSense (`0..255`) unpressed triggers always read `0.0`, while opening event nodes
 `O_RDWR | O_NONBLOCK` to upload 48-byte `ff_effect` rumble envelopes via `EVIOCSFF`.
 """
+from std.sys.info import CompilationTarget
 from std.collections import List
 from std.ffi import external_call
 from std.math import abs, isfinite, sqrt
@@ -784,17 +785,18 @@ struct EvdevHub(Movable):
             _ = self.enable_hotplug()
 
     def enable_hotplug(mut self) -> Bool:
-        if self.inotify_fd >= 0:
-            return True
-        self.inotify_fd = external_call["inotify_init1", Int32](IN_NONBLOCK_CLOEXEC)
-        if self.inotify_fd >= 0:
-            var dir_path = String("/dev/input")
-            self.watch_wd = external_call["inotify_add_watch", Int32](
-                self.inotify_fd,
-                dir_path.as_c_string_span(),
-                IN_CREATE | IN_DELETE | IN_ATTRIB,
-            )
-            return True
+        comptime if CompilationTarget.is_linux():
+            if self.inotify_fd >= 0:
+                return True
+            self.inotify_fd = external_call["inotify_init1", Int32](IN_NONBLOCK_CLOEXEC)
+            if self.inotify_fd >= 0:
+                var dir_path = String("/dev/input")
+                self.watch_wd = external_call["inotify_add_watch", Int32](
+                    self.inotify_fd,
+                    dir_path.as_c_string_span(),
+                    IN_CREATE | IN_DELETE | IN_ATTRIB,
+                )
+                return True
         return False
 
     def __moveinit__(out self, deinit existing: Self):
