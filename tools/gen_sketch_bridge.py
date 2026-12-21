@@ -400,56 +400,56 @@ struct GuestTurntableConfig(Copyable, ImplicitlyCopyable, Movable):
 struct SketchHostBridgeV6Ext(Copyable, ImplicitlyCopyable, Movable):
     \"\"\"Auto-generated v6/v7 C-ABI vtable extension closing Stage3D <-> guest parity gaps.\"\"\"
 
-    var set_hdri: def(Int, Pointer[UInt8, ImmutAnyOrigin], Int, Float32, Float32, Int32) thin abi("C") -> Int32
+    var set_hdri: def(Int, Pointer[UInt8, ImmAnyOrigin], Int, Float32, Float32, Int32) thin abi("C") -> Int32
     var set_clouds: def(Int, Float32, Vec3, Float32) thin abi("C") -> Int32
     var set_path_tracer: def(Int, Int32, Int, Int, Float32, Float32, Float32) thin abi("C") -> Int32
-    var add_3dtiles_tileset: def(Int, Pointer[UInt8, ImmutAnyOrigin], Int, Float32, Int) thin abi("C") -> Int
-    var add_virtual_mesh: def(Int, Pointer[UInt8, ImmutAnyOrigin], Int, Int, Float32) thin abi("C") -> Int
+    var add_3dtiles_tileset: def(Int, Pointer[UInt8, ImmAnyOrigin], Int, Float32, Int) thin abi("C") -> Int
+    var add_virtual_mesh: def(Int, Pointer[UInt8, ImmAnyOrigin], Int, Int, Float32) thin abi("C") -> Int
     var streaming_stats: def(Int, Pointer[GuestStreamingStats, MutAnyOrigin]) thin abi("C") -> None
     var streaming_loaded_mesh_ids: def(Int, Pointer[Int, MutAnyOrigin], Int) thin abi("C") -> Int
     var resident_cluster_ids: def(Int, Int, Pointer[Int, MutAnyOrigin], Int) thin abi("C") -> Int
     var resident_tile_uris: def(Int, Int, Pointer[UInt8, MutAnyOrigin], Int) thin abi("C") -> Int
     var clear: def(Int) thin abi("C") -> None
     var set_cdl_grade: def(Int, Vec3, Vec3, Vec3, Int32) thin abi("C") -> None
-    var set_lut3d_preset: def(Int, Pointer[UInt8, ImmutAnyOrigin], Int, Float32) thin abi("C") -> Int
+    var set_lut3d_preset: def(Int, Pointer[UInt8, ImmAnyOrigin], Int, Float32) thin abi("C") -> Int
     var clear_lut3d: def(Int) thin abi("C") -> None
-    var export_flscn: def(Int, Pointer[UInt8, ImmutAnyOrigin], Int) thin abi("C") -> Int32
+    var export_flscn: def(Int, Pointer[UInt8, ImmAnyOrigin], Int) thin abi("C") -> Int32
     var export_web_tweaks_json: def(Int, Pointer[UInt8, MutAnyOrigin], Int) thin abi("C") -> Int
     var enable_audio: def(Int, Int32, Int, Int) thin abi("C") -> Int32
-    var play_cycles: def(Int, Pointer[UInt8, ImmutAnyOrigin], Int, Float32, Int) thin abi("C") -> Int
+    var play_cycles: def(Int, Pointer[UInt8, ImmAnyOrigin], Int, Float32, Int) thin abi("C") -> Int
     var set_room_convolution: def(Int, Float32, Float32, Float32) thin abi("C") -> Int32
     var hotswap_surface_shader_spirv: def(
         Int,
-        Pointer[UInt8, ImmutAnyOrigin],
+        Pointer[UInt8, ImmAnyOrigin],
         Int,
         Int,
-        Pointer[UInt32, ImmutAnyOrigin],
+        Pointer[UInt32, ImmAnyOrigin],
         Int,
-        Pointer[UInt32, ImmutAnyOrigin],
+        Pointer[UInt32, ImmAnyOrigin],
         Int,
     ) thin abi("C") -> Int32
-    var set_surface_shader_params_by_id: def(Int, Int, Pointer[Float32, ImmutAnyOrigin]) thin abi("C") -> Int32
+    var set_surface_shader_params_by_id: def(Int, Int, Pointer[Float32, ImmAnyOrigin]) thin abi("C") -> Int32
     var set_foliage_field: def(
         Int,
-        Pointer[UInt32, ImmutAnyOrigin],
+        Pointer[UInt32, ImmAnyOrigin],
         Int,
-        Pointer[UInt32, ImmutAnyOrigin],
+        Pointer[UInt32, ImmAnyOrigin],
         Int,
-        Pointer[UInt32, ImmutAnyOrigin],
-        Pointer[UInt32, ImmutAnyOrigin],
+        Pointer[UInt32, ImmAnyOrigin],
+        Pointer[UInt32, ImmAnyOrigin],
         Int,
     ) thin abi("C") -> Int
     var update_foliage_tramples: def(
         Int,
-        Pointer[UInt32, ImmutAnyOrigin],
-        Pointer[UInt32, ImmutAnyOrigin],
+        Pointer[UInt32, ImmAnyOrigin],
+        Pointer[UInt32, ImmAnyOrigin],
         Int,
     ) thin abi("C") -> None
     var clear_foliage_field: def(Int) thin abi("C") -> None
     var add_splat_mesh: def(
         Int,
         Pointer[GuestMeshSpan, MutAnyOrigin],
-        Pointer[UInt32, ImmutAnyOrigin],
+        Pointer[UInt32, ImmAnyOrigin],
         Int,
         Pointer[GuestMaterialDesc, MutAnyOrigin],
         Vec3,
@@ -457,68 +457,68 @@ struct SketchHostBridgeV6Ext(Copyable, ImplicitlyCopyable, Movable):
         Vec3,
         Int,
         Int32,
-        Pointer[UInt8, ImmutAnyOrigin],
+        Pointer[UInt8, ImmAnyOrigin],
         Int,
     ) thin abi("C") -> Int
     var set_stylized_lookdev: def(
         Int,
-        Pointer[GuestStylizedLookdevDesc, ImmutAnyOrigin],
-        Pointer[UInt8, ImmutAnyOrigin],
+        Pointer[GuestStylizedLookdevDesc, ImmAnyOrigin],
+        Pointer[UInt8, ImmAnyOrigin],
         Int,
     ) thin abi("C") -> None
     var capture_turntable_gif: def(
         Int,
-        Pointer[UInt8, ImmutAnyOrigin],
+        Pointer[UInt8, ImmAnyOrigin],
         Int,
-        Pointer[GuestTurntableConfig, ImmutAnyOrigin],
-        Pointer[UInt8, ImmutAnyOrigin],
+        Pointer[GuestTurntableConfig, ImmAnyOrigin],
+        Pointer[UInt8, ImmAnyOrigin],
         Int,
     ) thin abi("C") -> Int32
     var add_tearable_cloth: def(
         Int,
-        Pointer[UInt8, ImmutAnyOrigin],
+        Pointer[UInt8, ImmAnyOrigin],
         Int,
         Pointer[GuestMaterialDesc, MutAnyOrigin],
         Int,
         Int32,
-        Pointer[UInt8, ImmutAnyOrigin],
+        Pointer[UInt8, ImmAnyOrigin],
         Int,
     ) thin abi("C") -> Int
     var update_tearable_cloth: def(
         Int,
         Int,
-        Pointer[UInt8, ImmutAnyOrigin],
+        Pointer[UInt8, ImmAnyOrigin],
         Int,
     ) thin abi("C") -> Int32
     var add_tearable_rope: def(
         Int,
-        Pointer[UInt8, ImmutAnyOrigin],
+        Pointer[UInt8, ImmAnyOrigin],
         Int,
         Pointer[GuestMaterialDesc, MutAnyOrigin],
         Int,
         Int,
         Int32,
-        Pointer[UInt8, ImmutAnyOrigin],
+        Pointer[UInt8, ImmAnyOrigin],
         Int,
     ) thin abi("C") -> Int
     var update_tearable_rope: def(
         Int,
         Int,
-        Pointer[UInt8, ImmutAnyOrigin],
+        Pointer[UInt8, ImmAnyOrigin],
         Int,
         Int,
     ) thin abi("C") -> Int32
     var submit_impostor_visbuffer: def(
         Int,
-        Pointer[Mat4, ImmutAnyOrigin],
+        Pointer[Mat4, ImmAnyOrigin],
         Int,
         Float32,
         Int,
-        Pointer[UInt32, ImmutAnyOrigin],
+        Pointer[UInt32, ImmAnyOrigin],
         Int,
-        Pointer[UInt32, ImmutAnyOrigin],
+        Pointer[UInt32, ImmAnyOrigin],
         Int,
-        Pointer[UInt32, ImmutAnyOrigin],
+        Pointer[UInt32, ImmAnyOrigin],
         Int,
         Int,
         Vec3,
@@ -778,10 +778,10 @@ def render_guest_block() -> str:
         if not self._valid():
             return False
         var sp = _str_span(name)
-        var spv_ptr = Pointer[UInt32, ImmutAnyOrigin](
+        var spv_ptr = Pointer[UInt32, ImmAnyOrigin](
             unsafe_from_address=Int(spv_words.unsafe_ptr()) if len(spv_words) > 0 else 0
         )
-        var rt_ptr = Pointer[UInt32, ImmutAnyOrigin](
+        var rt_ptr = Pointer[UInt32, ImmAnyOrigin](
             unsafe_from_address=Int(spv_rt_words.unsafe_ptr()) if len(spv_rt_words) > 0 else 0
         )
         var ok = self._bridge()[unsafe_offset=0].v6_ext.hotswap_surface_shader_spirv(
@@ -801,7 +801,7 @@ def render_guest_block() -> str:
         var ok = self._bridge()[unsafe_offset=0].v6_ext.set_surface_shader_params_by_id(
             self._host_ctx,
             shader_id,
-            Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(raw.unsafe_ptr())),
+            Pointer[Float32, ImmAnyOrigin](unsafe_from_address=Int(raw.unsafe_ptr())),
         ) != 0
         keep(raw)
         return ok
@@ -820,16 +820,16 @@ def render_guest_block() -> str:
     ) -> Int:
         if not self._valid():
             return 0
-        var p0 = Pointer[UInt32, ImmutAnyOrigin](
+        var p0 = Pointer[UInt32, ImmAnyOrigin](
             unsafe_from_address=Int(lod0_words.unsafe_ptr()) if len(lod0_words) > 0 else 0
         )
-        var p1 = Pointer[UInt32, ImmutAnyOrigin](
+        var p1 = Pointer[UInt32, ImmAnyOrigin](
             unsafe_from_address=Int(lod1_words.unsafe_ptr()) if len(lod1_words) > 0 else 0
         )
-        var pw = Pointer[UInt32, ImmutAnyOrigin](
+        var pw = Pointer[UInt32, ImmAnyOrigin](
             unsafe_from_address=Int(wind_words.unsafe_ptr()) if len(wind_words) > 0 else 0
         )
-        var pt = Pointer[UInt32, ImmutAnyOrigin](
+        var pt = Pointer[UInt32, ImmAnyOrigin](
             unsafe_from_address=Int(trample_words.unsafe_ptr()) if len(trample_words) > 0 else 0
         )
         var uploaded = self._bridge()[unsafe_offset=0].v6_ext.set_foliage_field(
@@ -848,10 +848,10 @@ def render_guest_block() -> str:
     ):
         if not self._valid():
             return
-        var pw = Pointer[UInt32, ImmutAnyOrigin](
+        var pw = Pointer[UInt32, ImmAnyOrigin](
             unsafe_from_address=Int(wind_words.unsafe_ptr()) if len(wind_words) > 0 else 0
         )
-        var pt = Pointer[UInt32, ImmutAnyOrigin](
+        var pt = Pointer[UInt32, ImmAnyOrigin](
             unsafe_from_address=Int(trample_words.unsafe_ptr()) if len(trample_words) > 0 else 0
         )
         self._bridge()[unsafe_offset=0].v6_ext.update_foliage_tramples(
@@ -887,8 +887,8 @@ def render_guest_block() -> str:
         var rt = List[UInt32](capacity=1)
         if parent >= 0:
             rt.append(UInt32(parent))
-        var p_ptr = Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=Int(payload_words.unsafe_ptr()))
-        var rt_ptr = Pointer[UInt32, ImmutAnyOrigin](
+        var p_ptr = Pointer[UInt32, ImmAnyOrigin](unsafe_from_address=Int(payload_words.unsafe_ptr()))
+        var rt_ptr = Pointer[UInt32, ImmAnyOrigin](
             unsafe_from_address=Int(rt.unsafe_ptr()) if len(rt) > 0 else 0
         )
         var ok = (
@@ -953,7 +953,7 @@ def render_guest_block() -> str:
         var mdesc = GuestMaterialDesc()
         _fill_mat_desc(mat, mdesc)
         var sp = _str_span(name)
-        var splat_ptr = Pointer[UInt32, ImmutAnyOrigin](
+        var splat_ptr = Pointer[UInt32, ImmAnyOrigin](
             unsafe_from_address=Int(splat_weights_u24.unsafe_ptr()) if len(splat_weights_u24) > 0 else 0
         )
         var h = self._bridge()[unsafe_offset=0].v6_ext.add_splat_mesh(
@@ -985,7 +985,7 @@ def render_guest_block() -> str:
         var sp = _str_span(lut_preset)
         self._bridge()[unsafe_offset=0].v6_ext.set_stylized_lookdev(
             self._host_ctx,
-            Pointer[GuestStylizedLookdevDesc, ImmutAnyOrigin](unsafe_from_address=Int(Pointer(to=d_local))),
+            Pointer[GuestStylizedLookdevDesc, ImmAnyOrigin](unsafe_from_address=Int(Pointer(to=d_local))),
             sp[0],
             sp[1],
         )
@@ -1008,7 +1008,7 @@ def render_guest_block() -> str:
                 self._host_ctx,
                 gsp[0],
                 gsp[1],
-                Pointer[GuestTurntableConfig, ImmutAnyOrigin](unsafe_from_address=Int(Pointer(to=cfg_local))),
+                Pointer[GuestTurntableConfig, ImmAnyOrigin](unsafe_from_address=Int(Pointer(to=cfg_local))),
                 osp[0],
                 osp[1],
             )
@@ -1070,7 +1070,7 @@ def render_guest_block() -> str:
         var mdesc = GuestMaterialDesc()
         _fill_mat_desc(mat, mdesc)
         var sp = _str_span(name)
-        var bptr = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=Int(data.unsafe_ptr()))
+        var bptr = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=Int(data.unsafe_ptr()))
         var h = self._bridge()[unsafe_offset=0].v6_ext.add_tearable_cloth(
             self._host_ctx,
             bptr,
@@ -1090,7 +1090,7 @@ def render_guest_block() -> str:
     def _v6_update_cloth_bytes(mut self, handle: Int, data: List[UInt8]) -> Bool:
         if not self._valid() or len(data) == 0:
             return False
-        var bptr = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=Int(data.unsafe_ptr()))
+        var bptr = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=Int(data.unsafe_ptr()))
         var ok = (
             self._bridge()[unsafe_offset=0].v6_ext.update_tearable_cloth(
                 self._host_ctx,
@@ -1117,7 +1117,7 @@ def render_guest_block() -> str:
         var mdesc = GuestMaterialDesc()
         _fill_mat_desc(mat, mdesc)
         var sp = _str_span(name)
-        var bptr = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=Int(data.unsafe_ptr()))
+        var bptr = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=Int(data.unsafe_ptr()))
         var h = self._bridge()[unsafe_offset=0].v6_ext.add_tearable_rope(
             self._host_ctx,
             bptr,
@@ -1138,7 +1138,7 @@ def render_guest_block() -> str:
     def _v6_update_rope_bytes(mut self, handle: Int, data: List[UInt8], sides: Int = 6) -> Bool:
         if not self._valid() or len(data) == 0:
             return False
-        var bptr = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=Int(data.unsafe_ptr()))
+        var bptr = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=Int(data.unsafe_ptr()))
         var ok = (
             self._bridge()[unsafe_offset=0].v6_ext.update_tearable_rope(
                 self._host_ctx,
@@ -1166,14 +1166,14 @@ def render_guest_block() -> str:
     ) -> Int:
         if not self._valid() or len(transforms) == 0:
             return -1
-        var t_ptr = Pointer[Mat4, ImmutAnyOrigin](unsafe_from_address=Int(transforms.unsafe_ptr()))
-        var alb_ptr = Pointer[UInt32, ImmutAnyOrigin](
+        var t_ptr = Pointer[Mat4, ImmAnyOrigin](unsafe_from_address=Int(transforms.unsafe_ptr()))
+        var alb_ptr = Pointer[UInt32, ImmAnyOrigin](
             unsafe_from_address=Int(albedo_px.unsafe_ptr()) if len(albedo_px) > 0 else 0
         )
-        var nrm_ptr = Pointer[UInt32, ImmutAnyOrigin](
+        var nrm_ptr = Pointer[UInt32, ImmAnyOrigin](
             unsafe_from_address=Int(normal_px.unsafe_ptr()) if len(normal_px) > 0 else 0
         )
-        var dep_ptr = Pointer[UInt32, ImmutAnyOrigin](
+        var dep_ptr = Pointer[UInt32, ImmAnyOrigin](
             unsafe_from_address=Int(depth_px.unsafe_ptr()) if len(depth_px) > 0 else 0
         )
         var h = self._bridge()[unsafe_offset=0].v6_ext.submit_impostor_visbuffer(
@@ -1204,7 +1204,7 @@ def render_host_block() -> str:
     return f"""{BEGIN_MARKER}
 def _c_v6_set_hdri(
     host_ctx: Int,
-    path_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    path_ptr: Pointer[UInt8, ImmAnyOrigin],
     path_len: Int,
     rotation_deg: Float32,
     intensity: Float32,
@@ -1245,7 +1245,7 @@ def _c_v6_set_path_tracer(
 
 def _c_v6_add_3dtiles_tileset(
     host_ctx: Int,
-    path_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    path_ptr: Pointer[UInt8, ImmAnyOrigin],
     path_len: Int,
     sse_threshold_px: Float32,
     max_resident_tiles: Int,
@@ -1258,7 +1258,7 @@ def _c_v6_add_3dtiles_tileset(
 
 def _c_v6_add_virtual_mesh(
     host_ctx: Int,
-    path_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    path_ptr: Pointer[UInt8, ImmAnyOrigin],
     path_len: Int,
     budget_bytes: Int,
     error_threshold_px: Float32,
@@ -1325,7 +1325,7 @@ def _c_v6_set_cdl_grade(
 
 
 def _c_v6_set_lut3d_preset(
-    host_ctx: Int, name_ptr: Pointer[UInt8, ImmutAnyOrigin], name_len: Int, intensity: Float32
+    host_ctx: Int, name_ptr: Pointer[UInt8, ImmAnyOrigin], name_len: Int, intensity: Float32
 ) abi("C") -> Int:
     var name = _read_c_str(name_ptr, name_len)
     return _ctx_ptr(host_ctx)[unsafe_offset=0].stage.set_lut3d_preset(name, intensity=intensity)
@@ -1336,7 +1336,7 @@ def _c_v6_clear_lut3d(host_ctx: Int) abi("C") -> None:
 
 
 def _c_v6_export_flscn(
-    host_ctx: Int, path_ptr: Pointer[UInt8, ImmutAnyOrigin], path_len: Int
+    host_ctx: Int, path_ptr: Pointer[UInt8, ImmAnyOrigin], path_len: Int
 ) abi("C") -> Int32:
     var p = _read_c_str(path_ptr, path_len)
     try:
@@ -1368,7 +1368,7 @@ def _c_v6_enable_audio(
 
 def _c_v6_play_cycles(
     host_ctx: Int,
-    code_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    code_ptr: Pointer[UInt8, ImmAnyOrigin],
     code_len: Int,
     gain: Float32,
     bus_id: Int,
@@ -1387,12 +1387,12 @@ def _c_v6_set_room_convolution(
 
 def _c_v6_hotswap_surface_shader_spirv(
     host_ctx: Int,
-    name_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    name_ptr: Pointer[UInt8, ImmAnyOrigin],
     name_len: Int,
     shader_id: Int,
-    spv_ptr: Pointer[UInt32, ImmutAnyOrigin],
+    spv_ptr: Pointer[UInt32, ImmAnyOrigin],
     spv_len: Int,
-    rt_ptr: Pointer[UInt32, ImmutAnyOrigin],
+    rt_ptr: Pointer[UInt32, ImmAnyOrigin],
     rt_len: Int,
 ) abi("C") -> Int32:
     var name = _read_c_str(name_ptr, name_len)
@@ -1410,7 +1410,7 @@ def _c_v6_hotswap_surface_shader_spirv(
 
 
 def _c_v6_set_surface_shader_params_by_id(
-    host_ctx: Int, shader_id: Int, params_ptr: Pointer[Float32, ImmutAnyOrigin]
+    host_ctx: Int, shader_id: Int, params_ptr: Pointer[Float32, ImmAnyOrigin]
 ) abi("C") -> Int32:
     if Int(params_ptr) == 0:
         return Int32(0)
@@ -1423,8 +1423,8 @@ def _c_v6_set_surface_shader_params_by_id(
 
 
 def _unpack_foliage_wind_and_tramples(
-    wind_ptr: Pointer[UInt32, ImmutAnyOrigin],
-    trample_ptr: Pointer[UInt32, ImmutAnyOrigin],
+    wind_ptr: Pointer[UInt32, ImmAnyOrigin],
+    trample_ptr: Pointer[UInt32, ImmAnyOrigin],
     trample_word_len: Int,
 ) -> FoliageFieldSystem:
     var sys = FoliageFieldSystem()
@@ -1461,12 +1461,12 @@ def _unpack_foliage_wind_and_tramples(
 
 def _c_v6_set_foliage_field(
     host_ctx: Int,
-    lod0_ptr: Pointer[UInt32, ImmutAnyOrigin],
+    lod0_ptr: Pointer[UInt32, ImmAnyOrigin],
     lod0_count: Int,
-    lod1_ptr: Pointer[UInt32, ImmutAnyOrigin],
+    lod1_ptr: Pointer[UInt32, ImmAnyOrigin],
     lod1_count: Int,
-    wind_ptr: Pointer[UInt32, ImmutAnyOrigin],
-    trample_ptr: Pointer[UInt32, ImmutAnyOrigin],
+    wind_ptr: Pointer[UInt32, ImmAnyOrigin],
+    trample_ptr: Pointer[UInt32, ImmAnyOrigin],
     trample_word_len: Int,
 ) abi("C") -> Int:
     if host_ctx == 0:
@@ -1491,8 +1491,8 @@ def _c_v6_set_foliage_field(
 
 def _c_v6_update_foliage_tramples(
     host_ctx: Int,
-    wind_ptr: Pointer[UInt32, ImmutAnyOrigin],
-    trample_ptr: Pointer[UInt32, ImmutAnyOrigin],
+    wind_ptr: Pointer[UInt32, ImmAnyOrigin],
+    trample_ptr: Pointer[UInt32, ImmAnyOrigin],
     trample_word_len: Int,
 ) abi("C") -> None:
     if host_ctx == 0:
@@ -1526,7 +1526,7 @@ def _c_v6_resident_tile_uris(
 def _c_v6_add_splat_mesh(
     host_ctx: Int,
     mesh_span_ptr: Pointer[GuestMeshSpan, MutAnyOrigin],
-    splat_ptr: Pointer[UInt32, ImmutAnyOrigin],
+    splat_ptr: Pointer[UInt32, ImmAnyOrigin],
     splat_len: Int,
     mat_desc_ptr: Pointer[GuestMaterialDesc, MutAnyOrigin],
     pos: Vec3,
@@ -1534,7 +1534,7 @@ def _c_v6_add_splat_mesh(
     scale: Vec3,
     parent: Int,
     cast_shadows: Int32,
-    name_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    name_ptr: Pointer[UInt8, ImmAnyOrigin],
     name_len: Int,
 ) abi("C") -> Int:
     if host_ctx == 0:
@@ -1561,8 +1561,8 @@ def _c_v6_add_splat_mesh(
 
 def _c_v6_set_stylized_lookdev(
     host_ctx: Int,
-    desc_ptr: Pointer[GuestStylizedLookdevDesc, ImmutAnyOrigin],
-    lut_preset_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    desc_ptr: Pointer[GuestStylizedLookdevDesc, ImmAnyOrigin],
+    lut_preset_ptr: Pointer[UInt8, ImmAnyOrigin],
     lut_preset_len: Int,
 ) abi("C") -> None:
     if host_ctx == 0 or Int(desc_ptr) == 0:
@@ -1593,10 +1593,10 @@ def _c_v6_set_stylized_lookdev(
 
 def _c_v6_capture_turntable_gif(
     host_ctx: Int,
-    gif_path_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    gif_path_ptr: Pointer[UInt8, ImmAnyOrigin],
     gif_path_len: Int,
-    cfg_ptr: Pointer[GuestTurntableConfig, ImmutAnyOrigin],
-    out_dir_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    cfg_ptr: Pointer[GuestTurntableConfig, ImmAnyOrigin],
+    out_dir_ptr: Pointer[UInt8, ImmAnyOrigin],
     out_dir_len: Int,
 ) abi("C") -> Int32:
     if host_ctx == 0 or Int(cfg_ptr) == 0:
@@ -1625,12 +1625,12 @@ def _c_v6_capture_turntable_gif(
 
 def _c_v6_add_tearable_cloth(
     host_ctx: Int,
-    blob_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    blob_ptr: Pointer[UInt8, ImmAnyOrigin],
     blob_len: Int,
     mat_desc_ptr: Pointer[GuestMaterialDesc, MutAnyOrigin],
     parent: Int,
     cast_shadows: Int32,
-    name_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    name_ptr: Pointer[UInt8, ImmAnyOrigin],
     name_len: Int,
 ) abi("C") -> Int:
     if host_ctx == 0 or Int(blob_ptr) == 0 or blob_len <= 0:
@@ -1653,7 +1653,7 @@ def _c_v6_add_tearable_cloth(
 def _c_v6_update_tearable_cloth(
     host_ctx: Int,
     handle: Int,
-    blob_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    blob_ptr: Pointer[UInt8, ImmAnyOrigin],
     blob_len: Int,
 ) abi("C") -> Int32:
     if host_ctx == 0 or Int(blob_ptr) == 0 or blob_len <= 0:
@@ -1671,13 +1671,13 @@ def _c_v6_update_tearable_cloth(
 
 def _c_v6_add_tearable_rope(
     host_ctx: Int,
-    blob_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    blob_ptr: Pointer[UInt8, ImmAnyOrigin],
     blob_len: Int,
     mat_desc_ptr: Pointer[GuestMaterialDesc, MutAnyOrigin],
     sides: Int,
     parent: Int,
     cast_shadows: Int32,
-    name_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    name_ptr: Pointer[UInt8, ImmAnyOrigin],
     name_len: Int,
 ) abi("C") -> Int:
     if host_ctx == 0 or Int(blob_ptr) == 0 or blob_len <= 0:
@@ -1700,7 +1700,7 @@ def _c_v6_add_tearable_rope(
 def _c_v6_update_tearable_rope(
     host_ctx: Int,
     handle: Int,
-    blob_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    blob_ptr: Pointer[UInt8, ImmAnyOrigin],
     blob_len: Int,
     sides: Int,
 ) abi("C") -> Int32:
@@ -1719,15 +1719,15 @@ def _c_v6_update_tearable_rope(
 
 def _c_v6_submit_impostor_visbuffer(
     host_ctx: Int,
-    transforms_ptr: Pointer[Mat4, ImmutAnyOrigin],
+    transforms_ptr: Pointer[Mat4, ImmAnyOrigin],
     transforms_len: Int,
     radius: Float32,
     grid_n: Int,
-    albedo_ptr: Pointer[UInt32, ImmutAnyOrigin],
+    albedo_ptr: Pointer[UInt32, ImmAnyOrigin],
     albedo_len: Int,
-    normal_ptr: Pointer[UInt32, ImmutAnyOrigin],
+    normal_ptr: Pointer[UInt32, ImmAnyOrigin],
     normal_len: Int,
-    depth_ptr: Pointer[UInt32, ImmutAnyOrigin],
+    depth_ptr: Pointer[UInt32, ImmAnyOrigin],
     depth_len: Int,
     atlas_dim: Int,
     center: Vec3,

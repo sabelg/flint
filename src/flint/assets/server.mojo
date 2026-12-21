@@ -541,11 +541,11 @@ struct TypedAssetStorage[T: AssetPayload](Movable):
         var s = self.valid_slot(handle)
         return s >= 0 and Bool(self.payloads[s])
 
-    def get_ptr(self, handle: Handle[Self.T]) -> Optional[Pointer[Self.T, ImmutAnyOrigin]]:
+    def get_ptr(self, handle: Handle[Self.T]) -> Optional[Pointer[Self.T, ImmAnyOrigin]]:
         var s = self.valid_slot(handle)
         if s < 0 or not self.payloads[s]:
             return None
-        return Pointer[Self.T, ImmutAnyOrigin](
+        return Pointer[Self.T, ImmAnyOrigin](
             unsafe_from_address=Int(Pointer(to=self.payloads[s].unsafe_value()))
         )
 
@@ -559,7 +559,7 @@ struct TypedAssetStorage[T: AssetPayload](Movable):
             unsafe_from_address=Int(Pointer(to=self.payloads[s].unsafe_value()))
         )
 
-    def borrow(self, handle: Handle[Self.T]) raises -> Pointer[Self.T, ImmutAnyOrigin]:
+    def borrow(self, handle: Handle[Self.T]) raises -> Pointer[Self.T, ImmAnyOrigin]:
         var ptr = self.get_ptr(handle)
         if not ptr:
             raise Error("AssetPayload handle is invalid, stale, or unloaded")
@@ -729,13 +729,13 @@ def _async_box_alloc[T: Movable & Deinitable](var val: T) -> Int:
         _ = val^
         return 0
     var p = Pointer[T, MutAnyOrigin](unsafe_from_address=ptr)
-    __get_address_as_uninit_lvalue(p._mlir_value) = val^
+    p.unsafe_write(val^)
     return ptr
 
 
 def _async_box_take[T: Movable & Deinitable](ptr: Int) -> T:
     var p = Pointer[T, MutAnyOrigin](unsafe_from_address=ptr)
-    var val = __get_address_as_owned_value(p._mlir_value)
+    var val = p.unsafe_take_pointee()
     external_call["free", NoneType](ptr)
     return val^
 

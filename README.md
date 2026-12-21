@@ -1,6 +1,6 @@
 # Flint Engine v5 / v6
 
-**Flint** (`flint`) is a standalone, **zero-C-dependency**, pure **Mojo 1.2** 2D & 3D game engine, AI-native Studio, and Creative 3D authoring platform (~830k LOC across 31 subpackages under `src/flint/`).
+**Flint** (`flint`) is a standalone, **zero-C-dependency**, pure **Mojo 1.3** 2D & 3D game engine, AI-native Studio, and Creative 3D authoring platform (~830k LOC across 31 subpackages under `src/flint/`).
 
 Every subsystem — from native **Linux (Wayland/X11/DRM-KMS)**, **macOS (Cocoa/CoreAudio/MoltenVK)**, **Windows (Win32/WASAPI)**, **iOS**, **Android APK**, and **Web (WebGL2/WebGPU + freestanding `wasm32`)** platform backends, `futex` work-stealing job graphs, generational hybrid archetype/sparse-set ECS (`flint.ecs`), TrueType/OpenType SDF font baking, glTF 2.0 / OpenUSD PBR & skeletal animation, XPBD/TGS physics solvers, Recast-style NavMesh & ORCA crowds, **Pure-Mojo ARM64 & x86_64 W^X WebAssembly 2.0 JIT mod sandboxing (`flint.wasm_jit`)**, and LDR/HDR-FLIP perceptual image diffing, all the way down to **Vulkan 1.3 dynamic rendering with hand-emitted SPIR-V shaders (`flint.render`)**, **pure-Mojo WGSL / GLSL ES 3.00 transpilation**, and **MAX GPU neural-graphics & physical-AI kernels (`flint.ml`)** — is written in 100% pure Mojo.
 
@@ -15,7 +15,7 @@ Install the global `flint` command from this checkout (or a GitHub Release SDK t
 ```bash
 pixi install
 bash tools/install.sh --from-checkout .   # installs ~/.local/bin/flint
-flint doctor --fix                        # checks Mojo 1.2, Vulkan ICD, inotify, chrpath & ACP agents
+flint doctor --fix                        # checks Mojo 1.3, Vulkan ICD, inotify, chrpath & ACP agents
 
 flint new ../my-demo --template sketch    # templates: sketch | web-interactive | studio-game | multiplayer-sandbox | plugin-kit | mod-wasm
 cd ../my-demo
@@ -39,7 +39,7 @@ flint publish web --project .             # builds hosted HTML, OG card, <flint-
   - SDF CSG with QEF Dual Contouring (`sdf.mojo`), slope/altitude/moisture `biome_scatter.mojo`, procedural AO/cavity/wetness `weathering.mojo`, 500K indirect GPU foliage (`aaa_foliage_field.mojo`), SubD/ArchKit/loft-bevel/rigged crowds, glTF 2.0 `.glb` reader/writer, `.flmat`, and mmap `.flpk` v3 VFS.
 - **Native Mojo + MAX GPU Superpowers (`flint.ml`, `flint.anim`)**:
   - Pure-Mojo ONNX runtime + MAX `max.gpu` kernels, Vulkan ↔ MAX GPU external memory/timeline interop (`vk_interop.mojo`), Online Neural Radiance Cache (`neural_nrc.mojo`), differentiable photo-to-PBR material fitting (`diff_material.mojo`), `FlintGym` batched RL environments (`flintgym.mojo`), MotionBricks SOMA neural inbetweening (`neural_motion.mojo`), GEM-X, RGBMocap, **Hi3D** ([examples/hi3d/README.md](examples/hi3d/README.md)), and **UltraTex** ([examples/ultratex/README.md](examples/ultratex/README.md)).
-- **Pure Mojo 1.2, Zero Wrapper Libraries & Standalone Gate**:
+- **Pure Mojo 1.3, Zero Wrapper Libraries & Standalone Gate**:
   - Zero C/C++ wrapper libraries (no GLFW, SDL, OpenGL, shaderc, miniaudio, freetype, ENet, or Box2D/Jolt), strict `-O3 --fp-mode contract=off --Werror` gate (`flint gate`), and `0` downstream game imports in `src/flint/`.
 
 ---
@@ -51,7 +51,7 @@ flint publish web --project .             # builds hosted HTML, OG card, <flint-
 - **macOS (`arm64`, Apple Silicon)**: Native `CocoaWindow`, CoreAudio `MacOsAudioUnitSink`, MoltenVK Vulkan 1.3, and native ARM64 W^X Wasm JIT.
 - **Windows (`x86_64`)**: Native `Win32Window`, WASAPI audio, Vulkan 1.3, plus WSL2 Linux bundle fallback.
 - **Mobile & Web**: Android APK packaging (`aapt2` binary AXML + `zipalign` + `apksigner`), iOS IPA / Metal surface bridge, and zero-npm WebGL2 / WebGPU + `wasm32` publishing.
-- **[Pixi](https://pixi.sh)** (installs Mojo `>=1.2.0,<1.3` automatically) or `mojo` 1.2 on `PATH`.
+- **[Pixi](https://pixi.sh)** (installs Mojo `>=1.3.0,<1.4` automatically) or `mojo` 1.3 on `PATH`.
 
 ### Model a part from text
 

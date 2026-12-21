@@ -1118,7 +1118,7 @@ struct StudioTheme(Copyable, Movable):
             if line.startswith("[") and line.endswith("]"):
                 section = _ascii_lower(String(line[byte=1 : line.byte_length() - 1].strip()))
                 continue
-            var eq = line.find("=")
+            var eq = line.find("=").or_else(-1)
             if eq < 0:
                 problems.append("line " + String(line_no) + ": expected key = value")
                 continue
@@ -1171,7 +1171,7 @@ struct StudioTheme(Copyable, Movable):
                 continue
             if line.startswith("["):
                 break
-            var eq = line.find("=")
+            var eq = line.find("=").or_else(-1)
             if eq > 0:
                 var key = _ascii_lower(String(line[byte=0:eq].strip()))
                 if key == "base":

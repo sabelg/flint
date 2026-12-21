@@ -145,7 +145,7 @@ def _win32_proc(slot: Int) -> Int:
         var tbl = _WIN32_OS_PROCS_GLOBAL.get_or_create_ptr()[unsafe_offset=0]
         if tbl == 0:
             return 0
-        return Pointer[Int, origin=ImmutAnyOrigin](unsafe_from_address=tbl)[unsafe_offset=slot]
+        return Pointer[Int, origin=ImmAnyOrigin](unsafe_from_address=tbl)[unsafe_offset=slot]
     except:
         return 0
 
@@ -871,7 +871,7 @@ def remove_file(path: String) -> Bool:
 
 
 def fsync_path(path: String, directory: Bool) -> Bool:
-    """fsync(2) on a file or (O_DIRECTORY) a directory, so its entries are on disk."""
+    """`fsync`(2) on a file or (O_DIRECTORY) a directory, so its entries are on disk."""
     comptime if _IS_WINDOWS:
         if directory:
             return True  # NTFS MoveFileExW(MOVEFILE_WRITE_THROUGH) commits directory metadata atomically
@@ -1002,12 +1002,12 @@ def file_mode(path: String) -> Int:
         var mode: UInt32
         comptime if CompilationTarget.is_macos():
             mode = UInt32(
-                Pointer[UInt16, ImmutAnyOrigin](
+                Pointer[UInt16, ImmAnyOrigin](
                     unsafe_from_address=Int(buf.unsafe_ptr()) + abi.stat_mode_offset
                 )[unsafe_offset=0]
             )
         else:
-            mode = Pointer[UInt32, ImmutAnyOrigin](
+            mode = Pointer[UInt32, ImmAnyOrigin](
                 unsafe_from_address=Int(buf.unsafe_ptr()) + abi.stat_mode_offset
             )[unsafe_offset=0]
         _ = len(buf)
@@ -1094,7 +1094,7 @@ def _write_synced_fd(fd: Int, mut data: List[UInt8], fault: Int, sync: Bool) -> 
 
 
 def durable_rename(source: String, destination: String, sync: Bool = True) -> Bool:
-    """rename(2), then fsync the directory: the rename is only durable once
+    """`rename`(2), then fsync the directory: the rename is only durable once
     the directory is. Source and destination share a directory."""
     if not rename_file(source, destination):
         _ = remove_file(source)
@@ -1347,9 +1347,9 @@ def _win32_spawn_process_w(
         if ok == Int32(0):
             _ = len(pi)
             return (False, UInt64(0), UInt64(0), UInt32(0))
-        var h_proc = Pointer[UInt64, ImmutAnyOrigin](unsafe_from_address=Int(pi.unsafe_ptr()))[unsafe_offset=0]
-        var h_thr = Pointer[UInt64, ImmutAnyOrigin](unsafe_from_address=Int(pi.unsafe_ptr()) + 8)[unsafe_offset=0]
-        var pid = Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=Int(pi.unsafe_ptr()) + 16)[unsafe_offset=0]
+        var h_proc = Pointer[UInt64, ImmAnyOrigin](unsafe_from_address=Int(pi.unsafe_ptr()))[unsafe_offset=0]
+        var h_thr = Pointer[UInt64, ImmAnyOrigin](unsafe_from_address=Int(pi.unsafe_ptr()) + 8)[unsafe_offset=0]
+        var pid = Pointer[UInt32, ImmAnyOrigin](unsafe_from_address=Int(pi.unsafe_ptr()) + 16)[unsafe_offset=0]
         _ = len(pi)
         return (True, h_proc, h_thr, pid)
     else:
@@ -2244,19 +2244,19 @@ def _fstat_regular_size(fd: Int) -> Int:
         var mode: UInt32
         comptime if CompilationTarget.is_macos():
             mode = UInt32(
-                Pointer[UInt16, ImmutAnyOrigin](
+                Pointer[UInt16, ImmAnyOrigin](
                     unsafe_from_address=Int(buf.unsafe_ptr()) + abi.stat_mode_offset
                 )[unsafe_offset=0]
             )
         else:
-            mode = Pointer[UInt32, ImmutAnyOrigin](
+            mode = Pointer[UInt32, ImmAnyOrigin](
                 unsafe_from_address=Int(buf.unsafe_ptr()) + abi.stat_mode_offset
             )[unsafe_offset=0]
         if (mode & S_IFMT) != S_IFREG:
             _ = len(buf)
             return -1
         var size = Int(
-            Pointer[Int64, origin=ImmutAnyOrigin](
+            Pointer[Int64, origin=ImmAnyOrigin](
                 unsafe_from_address=Int(buf.unsafe_ptr()) + abi.stat_size_offset
             )[unsafe_offset=0]
         )
@@ -2297,18 +2297,18 @@ def _stat_read_mode(buf: List[UInt8], abi: TargetOsAbiLayout) -> UInt32:
     """Reads `st_mode` from a `stat`/`lstat` buffer using `abi.stat_mode_offset` and target width."""
     comptime if CompilationTarget.is_macos():
         return UInt32(
-            Pointer[UInt16, ImmutAnyOrigin](
+            Pointer[UInt16, ImmAnyOrigin](
                 unsafe_from_address=Int(buf.unsafe_ptr()) + abi.stat_mode_offset
             )[unsafe_offset=0]
         )
     elif _IS_WINDOWS:
         return UInt32(
-            Pointer[UInt16, ImmutAnyOrigin](
+            Pointer[UInt16, ImmAnyOrigin](
                 unsafe_from_address=Int(buf.unsafe_ptr()) + abi.stat_mode_offset
             )[unsafe_offset=0]
         )
     else:
-        return Pointer[UInt32, ImmutAnyOrigin](
+        return Pointer[UInt32, ImmAnyOrigin](
             unsafe_from_address=Int(buf.unsafe_ptr()) + abi.stat_mode_offset
         )[unsafe_offset=0]
 
@@ -2665,9 +2665,9 @@ def file_stamp(path: String) -> Tuple[Int, Int]:
         if external_call["stat", Int32](owned.as_c_string_span(), buffer.unsafe_ptr()) != 0:
             return (-1, 0)
         var base = Int(buffer.unsafe_ptr())
-        var size = Int(Pointer[Int64, origin=ImmutAnyOrigin](unsafe_from_address=base + abi.stat_size_offset)[unsafe_offset=0])
-        var mtime_sec = Int(Pointer[Int64, origin=ImmutAnyOrigin](unsafe_from_address=base + abi.stat_mtime_sec_offset)[unsafe_offset=0])
-        var mtime_nsec = Int(Pointer[Int64, origin=ImmutAnyOrigin](unsafe_from_address=base + abi.stat_mtime_nsec_offset)[unsafe_offset=0]) if abi.stat_mtime_nsec_offset > 0 else 0
+        var size = Int(Pointer[Int64, origin=ImmAnyOrigin](unsafe_from_address=base + abi.stat_size_offset)[unsafe_offset=0])
+        var mtime_sec = Int(Pointer[Int64, origin=ImmAnyOrigin](unsafe_from_address=base + abi.stat_mtime_sec_offset)[unsafe_offset=0])
+        var mtime_nsec = Int(Pointer[Int64, origin=ImmAnyOrigin](unsafe_from_address=base + abi.stat_mtime_nsec_offset)[unsafe_offset=0]) if abi.stat_mtime_nsec_offset > 0 else 0
         var mtime = mtime_sec * 1000000000 + mtime_nsec
         _ = buffer^
         return (size, mtime)
@@ -2762,13 +2762,6 @@ struct OsDirStream(Movable):
         self.valid = valid
         self.entries = entries^
         self.cursor = 0
-
-    def __moveinit__(out self, deinit existing: Self):
-        self.valid = existing.valid
-        self.entries = existing.entries^
-        self.cursor = existing.cursor
-        existing.valid = False
-        existing.cursor = 0
 
     def is_open(self) -> Bool:
         return self.valid
@@ -3268,11 +3261,11 @@ def os_wait_on_address(addr: Int, compare_val: UInt32, timeout_ms: Int = -1) -> 
         return rc == 0
     else:
         # macOS/iOS fallback: check value and yield briefly if still equal.
-        var cur = Pointer[UInt32, origin=ImmutAnyOrigin](unsafe_from_address=addr)[unsafe_offset=0]
+        var cur = Pointer[UInt32, origin=ImmAnyOrigin](unsafe_from_address=addr)[unsafe_offset=0]
         if cur != compare_val:
             return True
         os_sleep_ms(1 if timeout_ms < 0 else min(1, timeout_ms))
-        return Pointer[UInt32, origin=ImmutAnyOrigin](unsafe_from_address=addr)[unsafe_offset=0] != compare_val
+        return Pointer[UInt32, origin=ImmAnyOrigin](unsafe_from_address=addr)[unsafe_offset=0] != compare_val
 
 
 def os_wake_address_single(addr: Int) -> Bool:
@@ -3703,24 +3696,6 @@ struct LockstepPeer(Movable):
         self.local_hashes = List[UInt64]()
         self.remote_frames = List[LockstepFrame]()
 
-    def __moveinit__(out self, deinit existing: Self):
-        self.fd = existing.fd
-        self.local_port = existing.local_port
-        self.peer_ip_a = existing.peer_ip_a
-        self.peer_ip_b = existing.peer_ip_b
-        self.peer_ip_c = existing.peer_ip_c
-        self.peer_ip_d = existing.peer_ip_d
-        self.peer_port = existing.peer_port
-        self.packets_sent = existing.packets_sent
-        self.packets_received = existing.packets_received
-        self.desync_detected = existing.desync_detected
-        self.desync_tick = existing.desync_tick
-        self.local_ticks = existing.local_ticks^
-        self.local_hashes = existing.local_hashes^
-        self.remote_frames = existing.remote_frames^
-        existing.fd = -1
-        existing.local_port = 0
-
     def __deinit__(deinit self):
         self.close()
 
@@ -3886,20 +3861,6 @@ struct LinuxGamepad(Movable):
         self.buttons = List[Bool](length=GAMEPAD_MAX_BUTTONS, fill=False)
         self.prev_buttons = List[Bool](length=GAMEPAD_MAX_BUTTONS, fill=False)
         self.events_processed = 0
-
-    def __moveinit__(out self, deinit existing: Self):
-        self.fd = existing.fd
-        self.device_index = existing.device_index
-        self.connected = existing.connected
-        self.deadzone = existing.deadzone
-        self.curve_power = existing.curve_power
-        self.axes = existing.axes^
-        self.buttons = existing.buttons^
-        self.prev_buttons = existing.prev_buttons^
-        self.events_processed = existing.events_processed
-        existing.fd = -1
-        existing.device_index = -1
-        existing.connected = False
 
     def __deinit__(deinit self):
         self.close()
@@ -4080,24 +4041,6 @@ struct RollbackPeer(Movable):
         self.rollback_from_tick = -1
         self.desync_detected = False
         self.desync_tick = -1
-
-    def __moveinit__(out self, deinit existing: Self):
-        self.fd = existing.fd
-        self.local_port = existing.local_port
-        self.local_slot = existing.local_slot
-        self.player_count = existing.player_count
-        self.endpoints = existing.endpoints^
-        self.history = existing.history^
-        self.last_confirmed_input = existing.last_confirmed_input^
-        self.snapshots = existing.snapshots^
-        self.packets_sent = existing.packets_sent
-        self.packets_received = existing.packets_received
-        self.rollbacks_triggered = existing.rollbacks_triggered
-        self.rollback_from_tick = existing.rollback_from_tick
-        self.desync_detected = existing.desync_detected
-        self.desync_tick = existing.desync_tick
-        existing.fd = -1
-        existing.local_port = 0
 
     def __deinit__(deinit self):
         self.close()

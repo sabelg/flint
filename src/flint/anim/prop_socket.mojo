@@ -63,7 +63,7 @@ def prop_bone_category(kind: String) -> Int:
 def _norm(name: String) -> String:
     """Lower case, Mixamo prefix dropped, separators removed: "mixamorig:Left_Hand" -> "lefthand"."""
     var n = name.lower()
-    var colon = n.find(":")
+    var colon = n.find(":").or_else(-1)
     if colon >= 0:
         var tail = String(n[byte=colon + 1:])
         n = tail^
@@ -78,7 +78,7 @@ def _norm(name: String) -> String:
 def bone_side(name: String) -> Int:
     """-1 left, 1 right, 0 unknown, from the usual naming conventions."""
     var n = name.lower()
-    var colon = n.find(":")
+    var colon = n.find(":").or_else(-1)
     if colon >= 0:
         var tail = String(n[byte=colon + 1:])
         n = tail^
@@ -131,13 +131,13 @@ def bind_global(mut model: NativeModel, node: Int) -> Mat4:
     model.ensure_parents()
     var m = Mat4()
     var cur = node
-    var guard = 0
-    while cur >= 0 and guard < 1024:
+    var iteration_guard = 0
+    while cur >= 0 and iteration_guard < 1024:
         ref nd = model.nodes[cur]
         var local = nd.matrix.copy() if nd.has_matrix else trs(nd.base_translation, nd.base_rotation, nd.base_scale)
         m = local.multiply(m)
         cur = model.parents[cur]
-        guard += 1
+        iteration_guard += 1
     return m^
 
 

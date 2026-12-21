@@ -130,7 +130,7 @@ struct RvqCodebook(Movable):
         return RvqCodebook(sh[0], sh[1], sh[2], load_f32(st, name))
 
     def decode(self, codes: List[Int], out_addr: Int):
-        """out[dim] = sum_l table[l, codes[l]] over the given levels (codes are 0..size-1)."""
+        """`out`[dim] = sum_l table[l, codes[l]] over the given levels (codes are 0..size-1)."""
         var o = fp(out_addr)
         for d in range(self.dim):
             o.unsafe_offset(d).unsafe_store(0)
@@ -225,7 +225,7 @@ struct _ColCtx(Movable):
 
 
 def _col_worker(ctx_addr: Int, job: Int):
-    var c = Pointer[_ColCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)
+    var c = Pointer[_ColCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)
     var r0 = job * c[].rows_per_job
     var r1 = min(c[].rows, r0 + c[].rows_per_job)
     var tab = Pointer[Int, MutAnyOrigin](unsafe_from_address=c[].src)
@@ -518,7 +518,7 @@ struct InverseStft(Movable):
         self.tail.zero()
 
     def step(mut self, mut pool: JobPool, spec: Int, t: Int, out_addr: Int):
-        """spec: [t, channels, 2 * bins] (re block, im block). out: [t * hop, channels]."""
+        """`spec`: [t, channels, 2 * bins] (re block, im block). out: [t * hop, channels]."""
         var rows = t * self.channels
         self.frames.resize(rows * self.frame)
         matmul_2d(pool, spec, self.basis.addr, self.frames.addr, 0, rows, 2 * self.bins, self.frame, False)

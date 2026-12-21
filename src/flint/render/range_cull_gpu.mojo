@@ -42,9 +42,9 @@ def _cull_ranges[
     var bit = UInt32(1) << lane
     var camera = cameras.unsafe_offset((view + start) * (24 + draws))
     var dst = output.unsafe_offset(view * (1 + 5 * n))
-    var hits = stack_allocation[warps, UInt32, address_space=AddressSpace.SHARED]()
-    var stops = stack_allocation[warps, UInt32, address_space=AddressSpace.SHARED]()
-    var counts = stack_allocation[warps, UInt32, address_space=AddressSpace.SHARED]()
+    var hits = stack_allocation[warps, UInt32, address_space=AddressSpace.shared]()
+    var stops = stack_allocation[warps, UInt32, address_space=AddressSpace.shared]()
+    var counts = stack_allocation[warps, UInt32, address_space=AddressSpace.shared]()
     var total: UInt32 = 0
     for tile in range(0, n, RANGE_TILE):
         var i = tile + t
@@ -114,7 +114,7 @@ struct GpuRangeCull(Movable):
     Vulkan consumers before reusing or destroying a shared output buffer.
     """
 
-    var ctx: DeviceContext
+    var ctx: DeviceContext[]
     var table: DeviceBuffer[DType.uint32]
     var cameras: DeviceBuffer[DType.uint32]
     var n: Int
@@ -123,7 +123,7 @@ struct GpuRangeCull(Movable):
     var ready: Int
     var stream: Int
 
-    def __init__(out self, ctx: DeviceContext, scene: RangeTable, capacity: Int) raises:
+    def __init__(out self, ctx: DeviceContext[], scene: RangeTable, capacity: Int) raises:
         if ctx.api() != "cuda":
             raise Error("Range compaction requires 32-lane CUDA warps")
         var n = scene.n

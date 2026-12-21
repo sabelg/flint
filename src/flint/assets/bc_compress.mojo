@@ -661,7 +661,7 @@ def _encode_bc7_mode6_fast_tile_at(
     by: Int,
 ) -> _BitPacker128:
     """Zero-allocation SIMD8 Mode-6-only BC7 block encoder for live runtime texture upload (>44 dB PSNR)."""
-    var src_p = Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=src_addr)
+    var src_p = Pointer[UInt32, ImmAnyOrigin](unsafe_from_address=src_addr)
     var px_lo: SIMD[DType.uint32, 8]
     var px_hi: SIMD[DType.uint32, 8]
     var bx4 = bx * 4
@@ -862,7 +862,7 @@ def _encode_bc7_tile_at(
 ) -> _BitPacker128:
     if not multi_mode:
         return _encode_bc7_mode6_fast_tile_at(src_addr, width, height, bx, by)
-    var src_p = Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=src_addr)
+    var src_p = Pointer[UInt32, ImmAnyOrigin](unsafe_from_address=src_addr)
     var tr = Array[Int, 16](fill=0)
     var tg = Array[Int, 16](fill=0)
     var tb = Array[Int, 16](fill=0)
@@ -942,7 +942,7 @@ struct _Bc7ParallelCtx(Movable):
 
 
 def _bc7_parallel_worker(ctx_addr: Int, job_idx: Int):
-    var ctx = Pointer[_Bc7ParallelCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)
+    var ctx = Pointer[_Bc7ParallelCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)
     var y0 = job_idx * ctx[].rows_per_job
     var y1 = min(ctx[].bh, y0 + ctx[].rows_per_job)
     for by in range(y0, y1):

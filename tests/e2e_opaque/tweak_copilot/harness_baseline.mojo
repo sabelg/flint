@@ -72,7 +72,7 @@ def _parse_args() -> Tuple[String, String]:
 def _should_run(id: String, flt: String) -> Bool:
     if flt.byte_length() == 0:
         return True
-    return id.find(flt) >= 0
+    return id.find(flt).or_else(-1) >= 0
 
 
 def _joined(lines: List[String]) -> String:
@@ -221,8 +221,8 @@ def base_agent_launch_resolution_and_preamble() raises:
         assert_equal(c_none.source, AGENT_SOURCE_NONE)
 
         var pre = session_preamble(ROLE_GAMEPLAY_CODER, "/tmp/demo")
-        assert_true(pre.find("Gameplay Coder") >= 0)
-        assert_true(pre.find("TweakPanel") >= 0)
+        assert_true(pre.find("Gameplay Coder").or_else(-1) >= 0)
+        assert_true(pre.find("TweakPanel").or_else(-1) >= 0)
     finally:
         _ = remove_file(toml_path)
         _ = remove_file(fake_bin)
@@ -265,7 +265,7 @@ def base_agent_runtime_headless_prompt_steer_and_queue() raises:
     assert_equal(rt.submit_prompt(bus, aid, ROLE_SCENE_BUILDER, "Build wall", toasts, 0.5), 1)
     _ = rt.acp.take_outbound_log()
     rt.steer_cancel(bus, aid, 0.6)
-    assert_true(_joined(rt.acp.take_outbound_log()).find("session/cancel") >= 0)
+    assert_true(_joined(rt.acp.take_outbound_log()).find("session/cancel").or_else(-1) >= 0)
     assert_equal(rt.swallow_done, 1)
 
 

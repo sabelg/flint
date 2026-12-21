@@ -1130,7 +1130,7 @@ def _draw_project_assets(mut studio: FlintStudioState, panel: RectF) -> Bool:
     var query = FlintStudioState._ascii_lower(String(studio.asset_browser_state.search_query.strip()))
     var match_count = 0
     for i in range(len(studio.asset_browser_entries)):
-        if (not query) or FlintStudioState._ascii_lower(studio.asset_browser_entries[i]).find(query) >= 0:
+        if (not query) or FlintStudioState._ascii_lower(studio.asset_browser_entries[i]).find(query).or_else(-1) >= 0:
             match_count += 1
 
     if match_count == 0:
@@ -1149,7 +1149,7 @@ def _draw_project_assets(mut studio: FlintStudioState, panel: RectF) -> Bool:
         var entry_w = max(Float32(24), width - 16)
         for i in range(len(studio.asset_browser_entries)):
             var path = studio.asset_browser_entries[i]
-            if query and FlintStudioState._ascii_lower(path).find(query) < 0:
+            if query and FlintStudioState._ascii_lower(path).find(query).or_else(-1) < 0:
                 continue
             var clicked = ui.button("ab_item_" + String(i), "", entry_w, 26)
             var r = ui.last_item_rect
@@ -1157,7 +1157,7 @@ def _draw_project_assets(mut studio: FlintStudioState, panel: RectF) -> Bool:
                 var accent = asset_filter_accent(classify_asset_filter(path), theme)
                 ui.draw_list.add_accent_bar(r.x + Float32(2.0), r.y + Float32(4.0), Float32(2.5), max(Float32(4.0), r.h - Float32(8.0)), accent, True)
                 draw_studio_icon(ui.draw_list, icon_for_path(path, False), r.x + Float32(10.0), r.center_y() - Float32(7.0), Float32(14.0), accent, Float32(1.4))
-                var dot_idx = path.rfind(".")
+                var dot_idx = path.rfind(".").or_else(-1)
                 var ext_w = Float32(0.0)
                 if dot_idx >= 0 and dot_idx + 1 < path.byte_length() and r.w >= Float32(140.0):
                     var ext_s = String(path[byte=dot_idx + 1 :])
@@ -1916,7 +1916,7 @@ def emit_studio_ui_draw_list(
 
     # 0. Slim 32px Unified Studio Header Bar (`0..STUDIO_HEADER_BAR_H`)
     var scene_title = studio.scene_file_path
-    var last_sl = scene_title.rfind("/")
+    var last_sl = scene_title.rfind("/").or_else(-1)
     if last_sl >= 0 and last_sl + 1 < scene_title.byte_length():
         var sub_title = String(scene_title[byte=last_sl + 1 :])
         scene_title = sub_title^
@@ -4193,7 +4193,7 @@ def emit_studio_ui_draw_list(
             if bind_combat_clicked or (not tstate.bound_combat_preset and studio.project_root.byte_length() > 0):
                 for ei in range(len(studio.asset_browser_entries)):
                     var ent_p = studio.asset_browser_entries[ei]
-                    if ent_p.endswith(".json") and (ent_p.find("combat") >= 0 or ent_p.find("timing") >= 0):
+                    if ent_p.endswith(".json") and (ent_p.find("combat").or_else(-1) >= 0 or ent_p.find("timing").or_else(-1) >= 0):
                         var full_p = ent_p if ent_p.startswith("/") else (studio.project_root + "/" + ent_p)
                         try:
                             var ct = CombatTiming(full_p)
@@ -4209,7 +4209,7 @@ def emit_studio_ui_draw_list(
             if bind_motion_clicked or (not tstate.bound_motion_preset and studio.project_root.byte_length() > 0):
                 for ei in range(len(studio.asset_browser_entries)):
                     var ent_p = studio.asset_browser_entries[ei]
-                    if ent_p.endswith(".json") and (ent_p.find("motion") >= 0 or ent_p.find("move") >= 0 or ent_p.find("climb") >= 0):
+                    if ent_p.endswith(".json") and (ent_p.find("motion").or_else(-1) >= 0 or ent_p.find("move").or_else(-1) >= 0 or ent_p.find("climb").or_else(-1) >= 0):
                         var full_p = ent_p if ent_p.startswith("/") else (studio.project_root + "/" + ent_p)
                         try:
                             var mseq = MotionSequence(full_p)
@@ -4419,7 +4419,8 @@ def emit_studio_ui_draw_list(
             elif ad_act.kind == AUDIO_ACT_SAVE_FLMIX:
                 var save_p = ad_act.file_path if ad_act.file_path.byte_length() > 0 else ad_state.flmix_path
                 if studio.project_root.byte_length() > 0 and not save_p.startswith("/"):
-                    save_p = studio.project_root + "/" + save_p
+                    var updated_save_p = studio.project_root + "/" + save_p
+                    save_p = updated_save_p^
                     _ = make_dirs(studio.project_root + "/build")
                 if ad_state.save_flmix(save_p):
                     _ = ad_state.scan_flmix_presets(studio.project_root)
@@ -4427,7 +4428,8 @@ def emit_studio_ui_draw_list(
             elif ad_act.kind == AUDIO_ACT_LOAD_FLMIX:
                 var load_p = ad_act.file_path if ad_act.file_path.byte_length() > 0 else ad_state.flmix_path
                 if studio.project_root.byte_length() > 0 and not load_p.startswith("/"):
-                    load_p = studio.project_root + "/" + load_p
+                    var updated_load_p = studio.project_root + "/" + load_p
+                    load_p = updated_load_p^
                 _ = ad_state.load_flmix(load_p)
                 ad_toast = ad_state.last_io_message
             elif ad_act.kind == AUDIO_ACT_RECALL_SNAPSHOT:
@@ -4467,14 +4469,16 @@ def emit_studio_ui_draw_list(
             elif fk_act.kind == FLOOK_ACT_SAVE_FILE:
                 var save_p = fk_act.file_path
                 if studio.project_root.byte_length() > 0 and not save_p.startswith("/"):
-                    save_p = studio.project_root + "/" + save_p
+                    var updated_save_p = studio.project_root + "/" + save_p
+                    save_p = updated_save_p^
                 _ = make_dirs(studio.project_root + "/build")
                 _ = fk_state.save_to_file(save_p)
                 fk_toast = fk_state.last_io_message
             elif fk_act.kind == FLOOK_ACT_LOAD_FILE:
                 var load_p = fk_act.file_path
                 if studio.project_root.byte_length() > 0 and not load_p.startswith("/"):
-                    load_p = studio.project_root + "/" + load_p
+                    var updated_load_p = studio.project_root + "/" + load_p
+                    load_p = updated_load_p^
                 if fk_state.load_from_file(load_p):
                     fk_apply = True
                 fk_toast = fk_state.last_io_message
@@ -4604,15 +4608,15 @@ def emit_studio_ui_draw_list(
                     if mat_m:
                         ref mc = mat_m.value()[unsafe_offset=0]
                         mc.enabled = True
-                        if low_p.find("rough") >= 0:
+                        if low_p.find("rough").or_else(-1) >= 0:
                             mc.roughness = max(Float32(0.04), min(Float32(1.0), tweaked_param_val))
-                        elif low_p.find("metal") >= 0:
+                        elif low_p.find("metal").or_else(-1) >= 0:
                             mc.metallic = max(Float32(0.0), min(Float32(1.0), tweaked_param_val))
-                        elif low_p.find("clearcoat") >= 0:
+                        elif low_p.find("clearcoat").or_else(-1) >= 0:
                             mc.clearcoat = max(Float32(0.0), min(Float32(1.0), tweaked_param_val))
-                        elif low_p.find("opac") >= 0:
+                        elif low_p.find("opac").or_else(-1) >= 0:
                             mc.opacity = max(Float32(0.0), min(Float32(1.0), tweaked_param_val))
-                        elif low_p.find("color") >= 0 or low_p.find("tint") >= 0:
+                        elif low_p.find("color").or_else(-1) >= 0 or low_p.find("tint").or_else(-1) >= 0:
                             var c = max(Float32(0.0), min(Float32(1.0), tweaked_param_val))
                             mc.base_color = Vec3(c, c, c)
                         studio.mark_dirty(True)
@@ -4632,7 +4636,8 @@ def emit_studio_ui_draw_list(
             var abs_ej = eject_path
             if studio.project_root.byte_length() > 0 and not abs_ej.startswith("/"):
                 _ = make_dirs(studio.project_root + "/build")
-                abs_ej = studio.project_root + "/" + abs_ej
+                var updated_abs_ej = studio.project_root + "/" + abs_ej
+                abs_ej = updated_abs_ej^
             var ej_bytes = List[UInt8](capacity=eject_src.byte_length())
             for b in eject_src.as_bytes():
                 ej_bytes.append(b)
@@ -4661,7 +4666,8 @@ def emit_studio_ui_draw_list(
                 var exp_p = fg_act.export_path
                 if studio.project_root.byte_length() > 0 and not exp_p.startswith("/"):
                     _ = make_dirs(studio.project_root + "/build")
-                    exp_p = studio.project_root + "/" + exp_p
+                    var updated_exp_p = studio.project_root + "/" + exp_p
+                    exp_p = updated_exp_p^
                 try:
                     var nb = fg_state.export_policy_safetensors(exp_p)
                     fg_toast = "Exported FlintGym policy (" + String(nb) + " B .safetensors)"

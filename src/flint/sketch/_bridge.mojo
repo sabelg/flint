@@ -181,18 +181,18 @@ struct GuestDroneKeyframe(Copyable, ImplicitlyCopyable, Movable):
 
 comptime SketchBeginStageFn = def(
     Int,
-    Pointer[UInt8, ImmutAnyOrigin],
+    Pointer[UInt8, ImmAnyOrigin],
     Int,
     Int,
     Int,
-    Pointer[UInt8, ImmutAnyOrigin],
+    Pointer[UInt8, ImmAnyOrigin],
     Int,
     Int32,
     Int32,
 ) thin abi("C") -> Int32
 comptime SketchFinishRunFn = def(Int) thin abi("C") -> None
-comptime SketchCaptureShotFn = def(Int, Pointer[UInt8, ImmutAnyOrigin], Int) thin abi("C") -> Int32
-comptime SketchSetMoodFn = def(Int, Pointer[UInt8, ImmutAnyOrigin], Int) thin abi("C") -> None
+comptime SketchCaptureShotFn = def(Int, Pointer[UInt8, ImmAnyOrigin], Int) thin abi("C") -> Int32
+comptime SketchSetMoodFn = def(Int, Pointer[UInt8, ImmAnyOrigin], Int) thin abi("C") -> None
 comptime SketchGetMoodFn = def(Int, Pointer[UInt8, MutAnyOrigin], Int) thin abi("C") -> Int
 comptime SketchGetIntFn = def(Int) thin abi("C") -> Int
 comptime SketchGetI32Fn = def(Int) thin abi("C") -> Int32
@@ -202,7 +202,7 @@ comptime SketchGetF32Fn = def(Int) thin abi("C") -> Float32
 
 comptime SketchGroupFn = def(
     Int,
-    Pointer[UInt8, ImmutAnyOrigin],
+    Pointer[UInt8, ImmAnyOrigin],
     Int,
     Float32,
     Float32,
@@ -256,16 +256,16 @@ comptime SketchEntityOfFn = def(Int, Int) thin abi("C") -> UInt64
 comptime SketchRegisterMatFn = def(Int, Pointer[GuestMaterialDesc, MutAnyOrigin]) thin abi("C") -> Int
 comptime SketchHotswapShaderFn = def(
     Int,
-    Pointer[UInt8, ImmutAnyOrigin],
+    Pointer[UInt8, ImmAnyOrigin],
     Int,
     Int,
-    Pointer[UInt32, ImmutAnyOrigin],
+    Pointer[UInt32, ImmAnyOrigin],
     Int,
-    Pointer[UInt32, ImmutAnyOrigin],
+    Pointer[UInt32, ImmAnyOrigin],
     Int,
 ) thin abi("C") -> Int32
 comptime SketchUploadTexFn = def(
-    Int, Pointer[UInt32, ImmutAnyOrigin], Int, Int, Int, Int, Int32, Int32
+    Int, Pointer[UInt32, ImmAnyOrigin], Int, Int, Int, Int, Int32, Int32
 ) thin abi("C") -> Int
 
 comptime SketchSunFn = def(Int, Float32, Float32, Float32, Float32, Float32, Float32) thin abi("C") -> None
@@ -278,28 +278,28 @@ comptime SketchWaterPlaneFn = def(
     Int, Float32, Float32, Float32, Float32, Float32, Float32, Float32, Float32, Float32, Float32
 ) thin abi("C") -> None
 comptime SketchParticlesFn = def(
-    Int, Pointer[UInt8, ImmutAnyOrigin], Int, Float32, Float32, Float32, Float32, Float32
+    Int, Pointer[UInt8, ImmAnyOrigin], Int, Float32, Float32, Float32, Float32, Float32
 ) thin abi("C") -> Int
 comptime SketchFrameAllFn = def(Int, Float32) thin abi("C") -> None
 comptime SketchSetCameraFn = def(Int, Float32, Float32, Float32, Float32, Float32, Float32, Float32) thin abi("C") -> None
 comptime SketchGetVec3OutFn = def(Int, Pointer[Float32, MutAnyOrigin]) thin abi("C") -> None
 
 comptime SketchTweakNumberFn = def(
-    Int, Pointer[UInt8, ImmutAnyOrigin], Int, Float32, Float32, Float32, Float32
+    Int, Pointer[UInt8, ImmAnyOrigin], Int, Float32, Float32, Float32, Float32
 ) thin abi("C") -> Int
-comptime SketchTweakIntFn = def(Int, Pointer[UInt8, ImmutAnyOrigin], Int, Int, Int, Int) thin abi("C") -> Int
-comptime SketchTweakToggleFn = def(Int, Pointer[UInt8, ImmutAnyOrigin], Int, Int32) thin abi("C") -> Int
+comptime SketchTweakIntFn = def(Int, Pointer[UInt8, ImmAnyOrigin], Int, Int, Int, Int) thin abi("C") -> Int
+comptime SketchTweakToggleFn = def(Int, Pointer[UInt8, ImmAnyOrigin], Int, Int32) thin abi("C") -> Int
 comptime SketchTweakChoiceFn = def(
-    Int, Pointer[UInt8, ImmutAnyOrigin], Int, Pointer[UInt8, ImmutAnyOrigin], Int, Int
+    Int, Pointer[UInt8, ImmAnyOrigin], Int, Pointer[UInt8, ImmAnyOrigin], Int, Int
 ) thin abi("C") -> Int
-comptime SketchTweakStrIntFn = def(Int, Pointer[UInt8, ImmutAnyOrigin], Int) thin abi("C") -> Int
-comptime SketchTweakStrF32Fn = def(Int, Pointer[UInt8, ImmutAnyOrigin], Int) thin abi("C") -> Float32
-comptime SketchTweakStrI32Fn = def(Int, Pointer[UInt8, ImmutAnyOrigin], Int) thin abi("C") -> Int32
+comptime SketchTweakStrIntFn = def(Int, Pointer[UInt8, ImmAnyOrigin], Int) thin abi("C") -> Int
+comptime SketchTweakStrF32Fn = def(Int, Pointer[UInt8, ImmAnyOrigin], Int) thin abi("C") -> Float32
+comptime SketchTweakStrI32Fn = def(Int, Pointer[UInt8, ImmAnyOrigin], Int) thin abi("C") -> Int32
 comptime SketchTweakOptionFn = def(
-    Int, Pointer[UInt8, ImmutAnyOrigin], Int, Pointer[UInt8, MutAnyOrigin], Int
+    Int, Pointer[UInt8, ImmAnyOrigin], Int, Pointer[UInt8, MutAnyOrigin], Int
 ) thin abi("C") -> Int
-comptime SketchTweakPressFn = def(Int, Pointer[UInt8, ImmutAnyOrigin], Int) thin abi("C") -> None
-comptime SketchTweakSetFn = def(Int, Pointer[UInt8, ImmutAnyOrigin], Int, Float32) thin abi("C") -> Int32
+comptime SketchTweakPressFn = def(Int, Pointer[UInt8, ImmAnyOrigin], Int) thin abi("C") -> None
+comptime SketchTweakSetFn = def(Int, Pointer[UInt8, ImmAnyOrigin], Int, Float32) thin abi("C") -> Int32
 
 
 from flint.core.math import Vec3
@@ -410,56 +410,56 @@ struct GuestTurntableConfig(Copyable, ImplicitlyCopyable, Movable):
 struct SketchHostBridgeV6Ext(Copyable, ImplicitlyCopyable, Movable):
     """Auto-generated v6/v7 C-ABI vtable extension closing Stage3D <-> guest parity gaps."""
 
-    var set_hdri: def(Int, Pointer[UInt8, ImmutAnyOrigin], Int, Float32, Float32, Int32) thin abi("C") -> Int32
+    var set_hdri: def(Int, Pointer[UInt8, ImmAnyOrigin], Int, Float32, Float32, Int32) thin abi("C") -> Int32
     var set_clouds: def(Int, Float32, Vec3, Float32) thin abi("C") -> Int32
     var set_path_tracer: def(Int, Int32, Int, Int, Float32, Float32, Float32) thin abi("C") -> Int32
-    var add_3dtiles_tileset: def(Int, Pointer[UInt8, ImmutAnyOrigin], Int, Float32, Int) thin abi("C") -> Int
-    var add_virtual_mesh: def(Int, Pointer[UInt8, ImmutAnyOrigin], Int, Int, Float32) thin abi("C") -> Int
+    var add_3dtiles_tileset: def(Int, Pointer[UInt8, ImmAnyOrigin], Int, Float32, Int) thin abi("C") -> Int
+    var add_virtual_mesh: def(Int, Pointer[UInt8, ImmAnyOrigin], Int, Int, Float32) thin abi("C") -> Int
     var streaming_stats: def(Int, Pointer[GuestStreamingStats, MutAnyOrigin]) thin abi("C") -> None
     var streaming_loaded_mesh_ids: def(Int, Pointer[Int, MutAnyOrigin], Int) thin abi("C") -> Int
     var resident_cluster_ids: def(Int, Int, Pointer[Int, MutAnyOrigin], Int) thin abi("C") -> Int
     var resident_tile_uris: def(Int, Int, Pointer[UInt8, MutAnyOrigin], Int) thin abi("C") -> Int
     var clear: def(Int) thin abi("C") -> None
     var set_cdl_grade: def(Int, Vec3, Vec3, Vec3, Int32) thin abi("C") -> None
-    var set_lut3d_preset: def(Int, Pointer[UInt8, ImmutAnyOrigin], Int, Float32) thin abi("C") -> Int
+    var set_lut3d_preset: def(Int, Pointer[UInt8, ImmAnyOrigin], Int, Float32) thin abi("C") -> Int
     var clear_lut3d: def(Int) thin abi("C") -> None
-    var export_flscn: def(Int, Pointer[UInt8, ImmutAnyOrigin], Int) thin abi("C") -> Int32
+    var export_flscn: def(Int, Pointer[UInt8, ImmAnyOrigin], Int) thin abi("C") -> Int32
     var export_web_tweaks_json: def(Int, Pointer[UInt8, MutAnyOrigin], Int) thin abi("C") -> Int
     var enable_audio: def(Int, Int32, Int, Int) thin abi("C") -> Int32
-    var play_cycles: def(Int, Pointer[UInt8, ImmutAnyOrigin], Int, Float32, Int) thin abi("C") -> Int
+    var play_cycles: def(Int, Pointer[UInt8, ImmAnyOrigin], Int, Float32, Int) thin abi("C") -> Int
     var set_room_convolution: def(Int, Float32, Float32, Float32) thin abi("C") -> Int32
     var hotswap_surface_shader_spirv: def(
         Int,
-        Pointer[UInt8, ImmutAnyOrigin],
+        Pointer[UInt8, ImmAnyOrigin],
         Int,
         Int,
-        Pointer[UInt32, ImmutAnyOrigin],
+        Pointer[UInt32, ImmAnyOrigin],
         Int,
-        Pointer[UInt32, ImmutAnyOrigin],
+        Pointer[UInt32, ImmAnyOrigin],
         Int,
     ) thin abi("C") -> Int32
-    var set_surface_shader_params_by_id: def(Int, Int, Pointer[Float32, ImmutAnyOrigin]) thin abi("C") -> Int32
+    var set_surface_shader_params_by_id: def(Int, Int, Pointer[Float32, ImmAnyOrigin]) thin abi("C") -> Int32
     var set_foliage_field: def(
         Int,
-        Pointer[UInt32, ImmutAnyOrigin],
+        Pointer[UInt32, ImmAnyOrigin],
         Int,
-        Pointer[UInt32, ImmutAnyOrigin],
+        Pointer[UInt32, ImmAnyOrigin],
         Int,
-        Pointer[UInt32, ImmutAnyOrigin],
-        Pointer[UInt32, ImmutAnyOrigin],
+        Pointer[UInt32, ImmAnyOrigin],
+        Pointer[UInt32, ImmAnyOrigin],
         Int,
     ) thin abi("C") -> Int
     var update_foliage_tramples: def(
         Int,
-        Pointer[UInt32, ImmutAnyOrigin],
-        Pointer[UInt32, ImmutAnyOrigin],
+        Pointer[UInt32, ImmAnyOrigin],
+        Pointer[UInt32, ImmAnyOrigin],
         Int,
     ) thin abi("C") -> None
     var clear_foliage_field: def(Int) thin abi("C") -> None
     var add_splat_mesh: def(
         Int,
         Pointer[GuestMeshSpan, MutAnyOrigin],
-        Pointer[UInt32, ImmutAnyOrigin],
+        Pointer[UInt32, ImmAnyOrigin],
         Int,
         Pointer[GuestMaterialDesc, MutAnyOrigin],
         Vec3,
@@ -467,68 +467,68 @@ struct SketchHostBridgeV6Ext(Copyable, ImplicitlyCopyable, Movable):
         Vec3,
         Int,
         Int32,
-        Pointer[UInt8, ImmutAnyOrigin],
+        Pointer[UInt8, ImmAnyOrigin],
         Int,
     ) thin abi("C") -> Int
     var set_stylized_lookdev: def(
         Int,
-        Pointer[GuestStylizedLookdevDesc, ImmutAnyOrigin],
-        Pointer[UInt8, ImmutAnyOrigin],
+        Pointer[GuestStylizedLookdevDesc, ImmAnyOrigin],
+        Pointer[UInt8, ImmAnyOrigin],
         Int,
     ) thin abi("C") -> None
     var capture_turntable_gif: def(
         Int,
-        Pointer[UInt8, ImmutAnyOrigin],
+        Pointer[UInt8, ImmAnyOrigin],
         Int,
-        Pointer[GuestTurntableConfig, ImmutAnyOrigin],
-        Pointer[UInt8, ImmutAnyOrigin],
+        Pointer[GuestTurntableConfig, ImmAnyOrigin],
+        Pointer[UInt8, ImmAnyOrigin],
         Int,
     ) thin abi("C") -> Int32
     var add_tearable_cloth: def(
         Int,
-        Pointer[UInt8, ImmutAnyOrigin],
+        Pointer[UInt8, ImmAnyOrigin],
         Int,
         Pointer[GuestMaterialDesc, MutAnyOrigin],
         Int,
         Int32,
-        Pointer[UInt8, ImmutAnyOrigin],
+        Pointer[UInt8, ImmAnyOrigin],
         Int,
     ) thin abi("C") -> Int
     var update_tearable_cloth: def(
         Int,
         Int,
-        Pointer[UInt8, ImmutAnyOrigin],
+        Pointer[UInt8, ImmAnyOrigin],
         Int,
     ) thin abi("C") -> Int32
     var add_tearable_rope: def(
         Int,
-        Pointer[UInt8, ImmutAnyOrigin],
+        Pointer[UInt8, ImmAnyOrigin],
         Int,
         Pointer[GuestMaterialDesc, MutAnyOrigin],
         Int,
         Int,
         Int32,
-        Pointer[UInt8, ImmutAnyOrigin],
+        Pointer[UInt8, ImmAnyOrigin],
         Int,
     ) thin abi("C") -> Int
     var update_tearable_rope: def(
         Int,
         Int,
-        Pointer[UInt8, ImmutAnyOrigin],
+        Pointer[UInt8, ImmAnyOrigin],
         Int,
         Int,
     ) thin abi("C") -> Int32
     var submit_impostor_visbuffer: def(
         Int,
-        Pointer[Mat4, ImmutAnyOrigin],
+        Pointer[Mat4, ImmAnyOrigin],
         Int,
         Float32,
         Int,
-        Pointer[UInt32, ImmutAnyOrigin],
+        Pointer[UInt32, ImmAnyOrigin],
         Int,
-        Pointer[UInt32, ImmutAnyOrigin],
+        Pointer[UInt32, ImmAnyOrigin],
         Int,
-        Pointer[UInt32, ImmutAnyOrigin],
+        Pointer[UInt32, ImmAnyOrigin],
         Int,
         Int,
         Vec3,
@@ -619,12 +619,12 @@ struct SketchHostBridge(Copyable, ImplicitlyCopyable, Movable):
     var set_rot: SketchSetVec3Fn
     var set_scale: SketchSetVec3Fn
     var entity_of: SketchEntityOfFn
-    var load_model: def(Int, Pointer[UInt8, ImmutAnyOrigin], Int, Int) thin abi("C") -> Int
-    var model_node: def(Int, Int, Pointer[UInt8, ImmutAnyOrigin], Int) thin abi("C") -> Int
-    var play_clip: def(Int, Int, Pointer[UInt8, ImmutAnyOrigin], Int, Int32) thin abi("C") -> Int32
+    var load_model: def(Int, Pointer[UInt8, ImmAnyOrigin], Int, Int) thin abi("C") -> Int
+    var model_node: def(Int, Int, Pointer[UInt8, ImmAnyOrigin], Int) thin abi("C") -> Int
+    var play_clip: def(Int, Int, Pointer[UInt8, ImmAnyOrigin], Int, Int32) thin abi("C") -> Int32
     var clip_playing: def(Int, Int, Int32) thin abi("C") -> Int32
     var clip_time: def(Int, Int) thin abi("C") -> Float32
-    var load_texture: def(Int, Pointer[UInt8, ImmutAnyOrigin], Int, Pointer[UInt8, ImmutAnyOrigin], Int) thin abi("C") -> Int
+    var load_texture: def(Int, Pointer[UInt8, ImmAnyOrigin], Int, Pointer[UInt8, ImmAnyOrigin], Int) thin abi("C") -> Int
     var update_material: def(Int, Pointer[GuestMaterialDesc, MutAnyOrigin]) thin abi("C") -> Int32
     var set_material: def(Int, Int, Pointer[GuestMaterialDesc, MutAnyOrigin]) thin abi("C") -> Int32
     var register_material: SketchRegisterMatFn
@@ -670,24 +670,24 @@ struct SketchHostBridge(Copyable, ImplicitlyCopyable, Movable):
     var tweak_changed: SketchTweakStrI32Fn
     var tweak_load: SketchGetIntFn
     var tweak_save: SketchGetI32Fn
-    var state_get_i64: def(Int, Pointer[UInt8, ImmutAnyOrigin], Int, Int64) thin abi("C") -> Int64
-    var state_set_i64: def(Int, Pointer[UInt8, ImmutAnyOrigin], Int, Int64) thin abi("C") -> None
+    var state_get_i64: def(Int, Pointer[UInt8, ImmAnyOrigin], Int, Int64) thin abi("C") -> Int64
+    var state_set_i64: def(Int, Pointer[UInt8, ImmAnyOrigin], Int, Int64) thin abi("C") -> None
     var state_get_bytes: def(Int, Pointer[UInt8, MutAnyOrigin], Int) thin abi("C") -> Int
-    var state_set_bytes: def(Int, Pointer[UInt8, ImmutAnyOrigin], Int) thin abi("C") -> None
+    var state_set_bytes: def(Int, Pointer[UInt8, ImmAnyOrigin], Int) thin abi("C") -> None
     var stroke: def(Int, Int, Int, Int, Float32, Float32, Int, Int) thin abi("C") -> Int
     var instances: def(Int, Int, Int, Int, Int, Int, Int, Int, Int32) thin abi("C") -> Int
-    var crossfade_clip: def(Int, Int, Pointer[UInt8, ImmutAnyOrigin], Int, Float32, Int32) thin abi("C") -> Int32
+    var crossfade_clip: def(Int, Int, Pointer[UInt8, ImmAnyOrigin], Int, Float32, Int32) thin abi("C") -> Int32
     var seek_clip: def(Int, Int, Float32) thin abi("C") -> Int32
     var set_clip_rate: def(Int, Int, Float32) thin abi("C") -> Int32
     var objects: SketchObjectsBridge
     var camera_feed: def(Int, Int, Vec3, Vec3, Float32, Float32, Int, Int) thin abi("C") -> Int
     var image_effect: def(Int, Int, Int) thin abi("C") -> Int32
-    var image_effect_desc: def(Int, Pointer[GuestImageEffectDesc, ImmutAnyOrigin]) thin abi("C") -> Int32
+    var image_effect_desc: def(Int, Pointer[GuestImageEffectDesc, ImmAnyOrigin]) thin abi("C") -> Int32
     var set_camera_spline: def(
         Int,
-        Pointer[UInt8, ImmutAnyOrigin],
+        Pointer[UInt8, ImmAnyOrigin],
         Int,
-        Pointer[GuestDroneKeyframe, ImmutAnyOrigin],
+        Pointer[GuestDroneKeyframe, ImmAnyOrigin],
         Int,
         Float32,
         Int32,
@@ -695,22 +695,22 @@ struct SketchHostBridge(Copyable, ImplicitlyCopyable, Movable):
     var shader_parameters: def(Int, Int, Vec3, Vec3, Int) thin abi("C") -> Int32
     var paint: def(Int, Int32, Int, Int, Int, Int, Int, Int, Int, Int) thin abi("C") -> Int
 
-    var set_environment_map: def(Int, Pointer[UInt8, ImmutAnyOrigin], Int) thin abi("C") -> Int32
+    var set_environment_map: def(Int, Pointer[UInt8, ImmAnyOrigin], Int) thin abi("C") -> Int32
     var load_splats: def(
         Int,
-        Pointer[UInt8, ImmutAnyOrigin],
+        Pointer[UInt8, ImmAnyOrigin],
         Int,
         Int,
         Vec3,
         Vec3,
         Vec3,
         Int,
-        Pointer[UInt8, ImmutAnyOrigin],
+        Pointer[UInt8, ImmAnyOrigin],
         Int,
     ) thin abi("C") -> Int
     var add_gaussian_splats: def(
         Int,
-        Pointer[Float32, ImmutAnyOrigin],
+        Pointer[Float32, ImmAnyOrigin],
         Int,
         Int,
         Int,
@@ -718,7 +718,7 @@ struct SketchHostBridge(Copyable, ImplicitlyCopyable, Movable):
         Vec3,
         Vec3,
         Int,
-        Pointer[UInt8, ImmutAnyOrigin],
+        Pointer[UInt8, ImmAnyOrigin],
         Int,
     ) thin abi("C") -> Int
     var v6_ext: SketchHostBridgeV6Ext

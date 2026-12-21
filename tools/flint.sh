@@ -9,7 +9,7 @@ MOJO_BIN=""
 FLINT_FORCE_BUILD="${FLINT_FORCE_BUILD:-0}"
 FLINT_BUILD_JOBS="${FLINT_BUILD_JOBS:-1}"
 
-# Resolve Mojo 1.2 toolchain in current shell (never inside $(...) so exports persist)
+# Resolve Mojo 1.3 toolchain in current shell (never inside $(...) so exports persist)
 resolve_mojo() {
     if [[ -n "${MOJO:-}" && -x "${MOJO}" ]]; then
         MOJO_BIN="${MOJO}"
@@ -40,7 +40,7 @@ resolve_mojo() {
         MOJO_BIN="$(command -v mojo)"
         return
     fi
-    echo "[Flint] ERROR: Mojo 1.2 compiler not found. Run 'pixi install' or set MOJO=/path/to/mojo." >&2
+    echo "[Flint] ERROR: Mojo 1.3 compiler not found. Run 'pixi install' or set MOJO=/path/to/mojo." >&2
     exit 1
 }
 
@@ -193,7 +193,7 @@ validate_project_flint_version() {
 }
 
 _flint_has_mojopkgs() {
-    # Mojo 1.2 can only import precompiled packages directly from an import
+    # Mojo 1.3 can only import precompiled packages directly from an import
     # root. A nested flint/core.mojoc cannot satisfy an import of flint.core.
     local pkgs="${ROOT}/build/pkgs"
     [[ ! -f "$pkgs/flint/__init__.mojo" ]] || return 1
@@ -337,9 +337,9 @@ _compute_flint_build_stamp() {
     fi
     local mojo_ver="${MOJO_VER_CACHED:-}"
     if [[ -z "$mojo_ver" && -n "${MOJO_BIN:-}" ]]; then
-        mojo_ver="$("$MOJO_BIN" --version 2>/dev/null | awk '{print $2}' || echo "1.2.0")"
+        mojo_ver="$("$MOJO_BIN" --version 2>/dev/null | awk '{print $2}' || echo "1.3.0")"
     fi
-    [[ -z "$mojo_ver" ]] && mojo_ver="1.2.0"
+    [[ -z "$mojo_ver" ]] && mojo_ver="1.3.0"
     printf '%s mojo %s' "$commit" "$mojo_ver"
 }
 
@@ -1058,7 +1058,7 @@ write_build_stamp() {
         fi
     fi
     local mojo_ver
-    mojo_ver="$("$mojo_bin" --version 2>/dev/null | awk '{print $2}' || echo "1.2.0")"
+    mojo_ver="$("$mojo_bin" --version 2>/dev/null | awk '{print $2}' || echo "1.3.0")"
     if [[ "$dirty" == "True" ]]; then
         export FLINT_BUILD_STAMP="${commit}+dirty mojo ${mojo_ver}"
     else
@@ -2242,17 +2242,17 @@ cmd_doctor() {
         return $?
     fi
     echo "============================================================"
-    echo " FLINT ENGINE ENVIRONMENT DOCTOR (Pure Mojo 1.2)"
+    echo " FLINT ENGINE ENVIRONMENT DOCTOR (Pure Mojo 1.3)"
     echo "============================================================"
 
-    # 1. Mojo 1.2 Compiler
+    # 1. Mojo 1.3 Compiler
     resolve_mojo
     local mojo_ver
     mojo_ver="$("$MOJO_BIN" --version 2>/dev/null || echo "unknown")"
-    if [[ "$mojo_ver" == *"1.2"* ]]; then
-        echo "  [OK]   Mojo 1.2 toolchain : ${MOJO_BIN} (${mojo_ver})"
+    if [[ "$mojo_ver" == *"1.3"* ]]; then
+        echo "  [OK]   Mojo 1.3 toolchain : ${MOJO_BIN} (${mojo_ver})"
     else
-        echo "  [WARN] Mojo toolchain     : ${MOJO_BIN} (${mojo_ver} — expected 1.2.x)"
+        echo "  [WARN] Mojo toolchain     : ${MOJO_BIN} (${mojo_ver} — expected 1.3.x)"
     fi
 
     # 2. Vulkan Loader & ICDs
@@ -3610,7 +3610,7 @@ WSL_README
         git_commit="$(git rev-parse --short HEAD)"
     fi
     local mojo_ver
-    mojo_ver="$("$MOJO_BIN" --version 2>/dev/null | awk '{print $2}' || echo "1.2.0")"
+    mojo_ver="$("$MOJO_BIN" --version 2>/dev/null | awk '{print $2}' || echo "1.3.0")"
     local bin_sha="unknown"
     local sha_target="${out_dir}/bin/${proj_name}"
     [[ -f "${out_dir}/bin/${proj_name}.exe" ]] && sha_target="${out_dir}/bin/${proj_name}.exe"
@@ -4137,8 +4137,8 @@ def flint_engine_math_quat_mul(a_ptr: Int, b_ptr: Int, out_ptr: Int) abi("C") ->
     """Multiplies two `[x, y, z, w]` `Float32` quaternions and writes `[x, y, z, w]` to `out_ptr`."""
     if a_ptr == 0 or b_ptr == 0 or out_ptr == 0:
         return Int32(0)
-    var a = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=a_ptr)
-    var b = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=b_ptr)
+    var a = Pointer[Float32, ImmAnyOrigin](unsafe_from_address=a_ptr)
+    var b = Pointer[Float32, ImmAnyOrigin](unsafe_from_address=b_ptr)
     var out = Pointer[Float32, MutAnyOrigin](unsafe_from_address=out_ptr)
     var qa = Quat(a[unsafe_offset=0], a[unsafe_offset=1], a[unsafe_offset=2], a[unsafe_offset=3])
     var qb = Quat(b[unsafe_offset=0], b[unsafe_offset=1], b[unsafe_offset=2], b[unsafe_offset=3])
@@ -4155,7 +4155,7 @@ def flint_engine_log_info(msg_ptr: Int, msg_len: Int32) abi("C") -> Int32:
     """Logs a UTF-8 message slice of length `msg_len` (or NUL-terminated if `msg_len < 0`) via `flint.core.log`."""
     if msg_ptr == 0:
         return Int32(0)
-    var src = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=msg_ptr)
+    var src = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=msg_ptr)
     var n = Int(msg_len)
     if n < 0:
         n = 0
@@ -5151,7 +5151,7 @@ case "$subcmd" in
             python3 "${ROOT}/tools/flint_cli.py" help --format flint-sh
             exit $?
         fi
-        echo "Flint Engine v5 CLI (Pure Mojo 1.2)"
+        echo "Flint Engine v5 CLI (Pure Mojo 1.3)"
         echo "Usage: bash tools/flint.sh <command>"
         ;;
     *)
@@ -5159,7 +5159,7 @@ case "$subcmd" in
         if command -v python3 >/dev/null 2>&1 && [[ -f "${ROOT}/tools/flint_cli.py" ]]; then
             python3 "${ROOT}/tools/flint_cli.py" help --format flint-sh >&2
         else
-            echo "Flint Engine v5 CLI (Pure Mojo 1.2)" >&2
+            echo "Flint Engine v5 CLI (Pure Mojo 1.3)" >&2
             echo "Usage: bash tools/flint.sh <command>" >&2
         fi
         exit 2

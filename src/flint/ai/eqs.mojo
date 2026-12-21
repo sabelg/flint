@@ -780,8 +780,8 @@ struct EnvQueryManager(Copyable, Movable):
         var hid = self.submit(query, nav)
         if hid < 0:
             return EqsResult()
-        var guard = 0
-        while self.status(hid) == EQS_STATUS_RUNNING and guard < 4096:
+        var iteration_guard = 0
+        while self.status(hid) == EQS_STATUS_RUNNING and iteration_guard < 4096:
             _ = self.step_budgeted(nav, world, True)
-            guard += 1
+            iteration_guard += 1
         return self.take_result(hid)

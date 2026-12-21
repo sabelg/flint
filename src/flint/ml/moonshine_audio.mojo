@@ -167,7 +167,7 @@ comptime PI64: Float64 = 3.141592653589793
 
 
 struct Resampler(Movable):
-    """y[n] = sum_k x[k] h(n M / L - k): one precomputed filter phase per output fraction."""
+    """`y`[n] = sum_k x[k] h(n M / L - k): one precomputed filter phase per output fraction."""
     var fin: Int
     var fout: Int
     var up: Int        # L

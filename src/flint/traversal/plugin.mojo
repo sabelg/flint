@@ -113,7 +113,7 @@ struct TraversalIntent(SerializableComponent):
 
 
 def _traversal_bin_write[C: SerializableComponent](comp_addr: Int, writer_addr: Int):
-    ref comp = Pointer[C, ImmutAnyOrigin](unsafe_from_address=comp_addr)[unsafe_offset=0]
+    ref comp = Pointer[C, ImmAnyOrigin](unsafe_from_address=comp_addr)[unsafe_offset=0]
     ref out = Pointer[BlobWriter, MutAnyOrigin](unsafe_from_address=writer_addr)[unsafe_offset=0]
     out.begin(C.SCHEMA_FOURCC, C.SCHEMA_VERSION)
     comp.write_bin(out)
@@ -127,7 +127,7 @@ def _traversal_bin_read[C: SerializableComponent](comp_addr: Int, reader_addr: I
         var val = C.read_bin(reader, ver)
         reader.leave()
         var dst = Pointer[C, MutAnyOrigin](unsafe_from_address=comp_addr)
-        __get_address_as_uninit_lvalue(dst._mlir_value) = val^
+        dst.unsafe_write(val^)
         return True
     except:
         return False
@@ -370,8 +370,9 @@ def _sys_traversal_fixed(
         e: Entity,
         ps_ptr: Pointer[ParkourSolver, MutAnyOrigin],
         kc_ptr: Pointer[CharacterControllerComponent, MutAnyOrigin],
-    ) capturing:
-        ref w_cur = world_ptr[unsafe_offset=0]
+    ) {ref}:
+        var st_opt = resources.get_ptr_mut[TraversalStateResource]()
+        ref w_cur = world
         ref ps = ps_ptr[unsafe_offset=0]
         ref kc = kc_ptr[unsafe_offset=0]
 
@@ -450,7 +451,7 @@ def _sys_traversal_fixed(
                 else:
                     st_opt.value()[unsafe_offset=0].maneuvers_completed += 1
 
-    _ = world.for_each2[ParkourSolver, CharacterControllerComponent, _visit_traversal]()
+    _ = world.for_each2[ParkourSolver, CharacterControllerComponent](_visit_traversal)
 
 
 def _sys_traversal_post_fixed(
@@ -468,14 +469,14 @@ def _sys_traversal_post_fixed(
         _e: Entity,
         ps_ptr: Pointer[ParkourSolver, MutAnyOrigin],
         kc_ptr: Pointer[CharacterControllerComponent, MutAnyOrigin],
-    ) capturing:
+    ) {ref}:
         ref ps = ps_ptr[unsafe_offset=0]
         ref kc = kc_ptr[unsafe_offset=0]
         if (not ps.active) and ps.defer_override_clear:
             kc.parkour_override = False
             ps.defer_override_clear = False
 
-    _ = world.for_each2[ParkourSolver, CharacterControllerComponent, _visit_clear]()
+    _ = world.for_each2[ParkourSolver, CharacterControllerComponent](_visit_clear)
 
 
 def _has_traversal_system(app: EngineApp, stage: Int, name: StaticString) -> Bool:

@@ -110,13 +110,13 @@ struct MlpEval(Copyable, Movable):
         for i in range(nn.layer_count()):
             self.layers.append(List[Float32](length=nn.cols[i], fill=0))
 
-    def output(self) -> ref [self.layers] List[Float32]:
+    def output(self) -> ref [self.layers[0]] List[Float32]:
         return self.layers[len(self.layers) - 1]
 
 
 def _linear_ptr(
     po: Pointer[Float32, MutAnyOrigin],
-    px: Pointer[Float32, ImmutAnyOrigin],
+    px: Pointer[Float32, ImmAnyOrigin],
     x_len: Int,
     w: List[Float32],
     b: List[Float32],
@@ -152,7 +152,7 @@ def mlp_evaluate(mut ev: MlpEval, nn: MlpNet):
     var nl = nn.layer_count()
     for k in range(nl):
         var x_len = len(ev.layers[k])
-        var px = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(ev.layers[k].unsafe_ptr()))
+        var px = Pointer[Float32, ImmAnyOrigin](unsafe_from_address=Int(ev.layers[k].unsafe_ptr()))
         var po = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(ev.layers[k + 1].unsafe_ptr()))
         _linear_ptr(po, px, x_len, nn.weights[k], nn.biases[k], nn.cols[k])
         if k != nl - 1:

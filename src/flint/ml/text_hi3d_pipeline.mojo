@@ -22,8 +22,8 @@ from flint.assets.image import NativeImage
 
 
 def _bounds(p: List[Float32]) -> Tuple[Vec3, Vec3]:
-    var lo = Vec3(Float32.MAX, Float32.MAX, Float32.MAX)
-    var hi = Vec3(-Float32.MAX, -Float32.MAX, -Float32.MAX)
+    var lo = Vec3(Float32.max, Float32.max, Float32.max)
+    var hi = Vec3(-Float32.max, -Float32.max, -Float32.max)
     for i in range(0, len(p), 3):
         lo = Vec3(min(lo.x, p[i]), min(lo.y, p[i + 1]), min(lo.z, p[i + 2]))
         hi = Vec3(max(hi.x, p[i]), max(hi.y, p[i + 1]), max(hi.z, p[i + 2]))
@@ -175,9 +175,9 @@ def transfer_colors(mut target: NativeMesh, source: NativeMesh) raises:
         var cy = Int((p.y - b[0].y) / cell)
         var cz = Int((p.z - b[0].z) / cell)
         var best = -1
-        var best_d = Float32.MAX
+        var best_d = Float32.max
         var any_best = -1
-        var any_d = Float32.MAX
+        var any_d = Float32.max
         var tn = target_n[v]
         var ring = 0
         # Widen the search until a hit, then one more ring so the nearest is certain.

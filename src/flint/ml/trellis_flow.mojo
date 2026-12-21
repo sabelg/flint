@@ -404,7 +404,7 @@ struct TrellisLatentFlow(Movable, TrellisVelocity):
 
 
 def trellis_time(step: Int, steps: Int) -> Float64:
-    """linspace(1, 0, steps + 1) rescaled with rescale_t = 3."""
+    """`linspace`(1, 0, steps + 1) rescaled with rescale_t = 3."""
     var t = Float64(steps - step) / Float64(steps)
     return 3 * t / (1 + 2 * t)
 
@@ -526,7 +526,7 @@ def sample_trellis_flow[M: TrellisVelocity](
 
 
 struct TorchCpuRandom(Movable):
-    """torch.manual_seed / torch.randn on the CPU generator (MT19937, float32 Box-Muller)."""
+    """`torch.manual_seed` / torch.randn on the CPU generator (MT19937, float32 Box-Muller)."""
 
     var state: List[UInt32]
     var index: Int

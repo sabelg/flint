@@ -42,7 +42,7 @@ struct _PwCtx(Movable):
 
 
 def _pw_worker(ctx_addr: Int, job: Int):
-    var c = Pointer[_PwCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)
+    var c = Pointer[_PwCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)
     var e0 = job * _CH
     var e1 = min(c[].n, e0 + _CH)
     var px = fptr_at(c[].x)
@@ -180,7 +180,7 @@ struct _RsCtx(Movable):
 
 def _rs_worker(ctx_addr: Int, job: Int):
     """One output plane (n, c)."""
-    var c = Pointer[_RsCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)
+    var c = Pointer[_RsCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)
     var H = c[].h
     var W = c[].w
     var OH = c[].oh
@@ -274,7 +274,7 @@ struct _PadCtx(Movable):
 
 
 def _pad_worker(ctx_addr: Int, job: Int):
-    var c = Pointer[_PadCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)
+    var c = Pointer[_PadCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)
     var px = fptr_at(c[].x + job * c[].h * c[].w * 4)
     var po = fptr_at(c[].o + job * c[].oh * c[].ow * 4)
     for y in range(c[].oh):

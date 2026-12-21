@@ -513,8 +513,8 @@ struct _PerceptionParallelShared(Copyable, ImplicitlyCopyable, Movable):
 def _run_perception_parallel_job(context: Int, job_idx: Int):
     ref sh = Pointer[_PerceptionParallelShared, MutAnyOrigin](unsafe_from_address=context)[unsafe_offset=0]
     ref sys = Pointer[PerceptionSystem, MutAnyOrigin](unsafe_from_address=sh.sys_addr)[unsafe_offset=0]
-    ref world = Pointer[PhysicsWorld, ImmutAnyOrigin](unsafe_from_address=sh.world_addr)[unsafe_offset=0]
-    ref active = Pointer[List[Int], ImmutAnyOrigin](unsafe_from_address=sh.active_addr)[unsafe_offset=0]
+    ref world = Pointer[PhysicsWorld, ImmAnyOrigin](unsafe_from_address=sh.world_addr)[unsafe_offset=0]
+    ref active = Pointer[List[Int], ImmAnyOrigin](unsafe_from_address=sh.active_addr)[unsafe_offset=0]
     ref job_events = Pointer[List[List[PerceptionEvent]], MutAnyOrigin](unsafe_from_address=sh.events_addr)[unsafe_offset=0]
     comptime _PERC_PER_JOB: Int = 4
     var first = job_idx * _PERC_PER_JOB

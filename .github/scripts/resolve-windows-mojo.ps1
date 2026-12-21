@@ -5,13 +5,13 @@ $PSNativeCommandUseErrorActionPreference = $false
 function Test-MojoCompiler([string] $Path) {
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
     $version = & $Path --version 2>&1
-    return ($LASTEXITCODE -eq 0 -and ($version -match '^Mojo 1\.2(?:\.|\s|$)'))
+    return ($LASTEXITCODE -eq 0 -and ($version -match '^Mojo 1\.3(?:\.|\s|$)'))
 }
 
 $compiler = $null
 if ($env:FLINT_MOJO_BIN) {
     if (-not (Test-MojoCompiler $env:FLINT_MOJO_BIN)) {
-        throw 'FLINT_MOJO_BIN must point to the Modular Mojo 1.2 compiler.'
+        throw 'FLINT_MOJO_BIN must point to the Modular Mojo 1.3 compiler.'
     }
     $compiler = (Resolve-Path -LiteralPath $env:FLINT_MOJO_BIN).Path
 } else {
@@ -30,7 +30,7 @@ if ($env:FLINT_MOJO_BIN) {
                 break
             }
         }
-        if (-not $compiler) { throw 'The Windows Pixi environment lacks the Mojo 1.2 compiler.' }
+        if (-not $compiler) { throw 'The Windows Pixi environment lacks the Mojo 1.3 compiler.' }
     }
 }
 

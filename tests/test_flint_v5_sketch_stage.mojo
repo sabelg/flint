@@ -1331,9 +1331,9 @@ def test_wave2c_tweak_ergonomics_and_typed_user_state() raises:
 
     # 3. Export web tweaks JSON and Studio .flscn snapshot directly from Stage3D
     var tw_json = stage.export_web_tweaks_json()
-    assert_true(tw_json.find('"sun.azimuth"') >= 0)
-    assert_true(tw_json.find('"kind": "color"') >= 0)
-    assert_true(tw_json.find('"kind": "vec3"') >= 0)
+    assert_true(tw_json.find('"sun.azimuth"').or_else(-1) >= 0)
+    assert_true(tw_json.find('"kind": "color"').or_else(-1) >= 0)
+    assert_true(tw_json.find('"kind": "vec3"').or_else(-1) >= 0)
     var pid = Int(external_call["getpid", Int32]())
     var flscn_out = "build/test_sketch_stage_export_" + String(pid) + ".flscn"
     assert_true(stage.export_flscn(flscn_out))

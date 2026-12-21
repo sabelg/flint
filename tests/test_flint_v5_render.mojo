@@ -1630,10 +1630,10 @@ def test_gpu_ui_polygons():
     two.append(4)
     _ = gpu.ui_draw_list.add_polygon(ring, two, 0xFFFFFFFF)
     # Two overlapping half-transparent squares as ONE polygon: the overlap blends once.
-    var union = List[Float32]()
+    var union_count = List[Float32]()
     for v in [Float32(48.5), 8, 72, 8, 72, 32, 48.5, 32, 60, 20, 84, 20, 84, 44, 60, 44]:
-        union.append(v)
-    _ = gpu.ui_draw_list.add_polygon(union, two, 0x80FFFFFF)
+        union_count.append(v)
+    _ = gpu.ui_draw_list.add_polygon(union_count, two, 0x80FFFFFF)
     _assert(gpu.render_frame(capture_readback=True), "polygon frame rendered")
     var px = gpu.readback_pixels()
     _assert(_unpack_argb(px[8 * W + 8])[0] > 250, "ring body is filled")

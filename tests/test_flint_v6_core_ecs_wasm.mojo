@@ -602,19 +602,19 @@ def test_pillar1_cached_ecs_and_schedule_replace() raises:
 
     # First sequential for_each_chunk: builds cache via inverted index
     var sum_seq = Float64(0.0)
-    def accum_chunk(view: ChunkView) capturing:
+    def accum_chunk(view: ChunkView) {ref}:
         var pa = view.col_ptr_const[CompA](0)
         for r in range(view.len()):
             sum_seq += Float64(pa[unsafe_offset=r].v)
 
-    var visited1 = world.for_each_chunk[accum_chunk](qs)
+    var visited1 = world.for_each_chunk(accum_chunk, qs)
     assert_equal(visited1, 160)
     assert_equal(qs.cache_rebuilds, 1)
     assert_equal(qs.cache_hits, 0)
     assert_equal(Int(sum_seq), 160 * 159 // 2)
 
     # Second call: O(1) cache hit without rebuild!
-    var visited2 = world.for_each_chunk[accum_chunk](qs)
+    var visited2 = world.for_each_chunk(accum_chunk, qs)
     assert_equal(visited2, 160)
     assert_equal(qs.cache_rebuilds, 1)
     assert_equal(qs.cache_hits, 1)
@@ -741,7 +741,7 @@ struct _TlsWorkerCtx(Movable):
 
 
 def _tls_worker_body(ctx_addr: Int, chunk: Int):
-    ref ctx = Pointer[_TlsWorkerCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    ref ctx = Pointer[_TlsWorkerCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
     var slot = tls_get_worker_slot(ctx.pool_addr)
     var buf = tls_scratch_alloc(2048, 64)
     if buf != 0:
@@ -752,13 +752,13 @@ def _tls_worker_body(ctx_addr: Int, chunk: Int):
 
 def _dep_prereq_body(ctx_addr: Int, _chunk: Int):
     Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0].store[
-        ordering=Ordering.RELEASE
+        ordering=Ordering.release
     ](Int64(1))
 
 
 def _dep_child_body(ctx_addr: Int, _chunk: Int):
     var words = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=ctx_addr)
-    var prereq_done = words[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()
+    var prereq_done = words[unsafe_offset=0].load[ordering=Ordering.acquire]()
     if prereq_done == 1:
         _ = words[unsafe_offset=1].fetch_add(Int64(1))
 
@@ -766,7 +766,7 @@ def _dep_child_body(ctx_addr: Int, _chunk: Int):
 def _slow_futex_job(ctx_addr: Int, _chunk: Int):
     _ = external_call["usleep", Int32](UInt32(6000))  # 6 ms -> forces waiter to futex-park
     Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0].store[
-        ordering=Ordering.RELEASE
+        ordering=Ordering.release
     ](Int64(42))
 
 
@@ -781,7 +781,7 @@ def _wait_for_pool_park(ctx_addr: Int, _chunk: Int):
     ref probe = Pointer[_ParkProbe, MutAnyOrigin](unsafe_from_address=ctx_addr)[]
     ref pool = Pointer[JobPool, MutAnyOrigin](unsafe_from_address=probe.pool_addr)[]
     var started = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=probe.started_addr)
-    started[].store[ordering=Ordering.RELEASE](1)
+    started[].store[ordering=Ordering.release](1)
     var deadline = get_time() + 5.0
     while pool.wait_parks() == probe.parks_before and get_time() < deadline:
         _ = external_call["usleep", Int32](UInt32(100))
@@ -803,7 +803,7 @@ def test_pillar2_slab_tls_and_futex_jobpool() raises:
     assert_true(slab.mapped_pages() >= 8)
     for i in range(len(ptrs)):
         assert_equal(
-            Pointer[Int64, ImmutAnyOrigin](unsafe_from_address=ptrs[i])[unsafe_offset=0],
+            Pointer[Int64, ImmAnyOrigin](unsafe_from_address=ptrs[i])[unsafe_offset=0],
             Int64(0x12340000 + i),
         )
         assert_true(slab.free(ptrs[i]))
@@ -885,7 +885,7 @@ def test_pillar2_slab_tls_and_futex_jobpool() raises:
     var j3 = pool.create(_wait_for_pool_park, Int(Pointer(to=probe)), chunks=1)
     pool.submit(j3)
     var deadline = get_time() + 5.0
-    while started[].load[ordering=Ordering.ACQUIRE]() == 0 and get_time() < deadline:
+    while started[].load[ordering=Ordering.acquire]() == 0 and get_time() < deadline:
         _ = external_call["usleep", Int32](UInt32(100))
     pool.wait(j3)
     assert_equal(futex_flags[2], 1)
@@ -1694,8 +1694,8 @@ struct R2TargetLink(SerializableComponent, Copyable, Movable):
 def _r2_link_write_bin_slots(
     world_addr: Int, entity: Entity, ent_to_slot_addr: Int, blob_out_addr: Int
 ) -> Bool:
-    ref world = Pointer[World, ImmutAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
-    ref ent_to_slot = Pointer[List[Int], ImmutAnyOrigin](unsafe_from_address=ent_to_slot_addr)[unsafe_offset=0]
+    ref world = Pointer[World, ImmAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
+    ref ent_to_slot = Pointer[List[Int], ImmAnyOrigin](unsafe_from_address=ent_to_slot_addr)[unsafe_offset=0]
     ref out = Pointer[BlobWriter, MutAnyOrigin](unsafe_from_address=blob_out_addr)[unsafe_offset=0]
     var ptr_opt = world.get_ptr[R2TargetLink](entity)
     if not ptr_opt:
@@ -1714,8 +1714,8 @@ def _r2_link_write_bin_slots(
 def _r2_link_write_json_slots(
     world_addr: Int, entity: Entity, ent_to_slot_addr: Int, str_out_addr: Int
 ) -> Bool:
-    ref world = Pointer[World, ImmutAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
-    ref ent_to_slot = Pointer[List[Int], ImmutAnyOrigin](unsafe_from_address=ent_to_slot_addr)[unsafe_offset=0]
+    ref world = Pointer[World, ImmAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
+    ref ent_to_slot = Pointer[List[Int], ImmAnyOrigin](unsafe_from_address=ent_to_slot_addr)[unsafe_offset=0]
     ref s_out = Pointer[String, MutAnyOrigin](unsafe_from_address=str_out_addr)[unsafe_offset=0]
     var ptr_opt = world.get_ptr[R2TargetLink](entity)
     if not ptr_opt:
@@ -1730,7 +1730,7 @@ def _r2_link_write_json_slots(
 
 def _r2_link_resolve_slots(world_addr: Int, entity: Entity, spawned_addr: Int):
     ref world = Pointer[World, MutAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
-    ref spawned = Pointer[List[Entity], ImmutAnyOrigin](unsafe_from_address=spawned_addr)[unsafe_offset=0]
+    ref spawned = Pointer[List[Entity], ImmAnyOrigin](unsafe_from_address=spawned_addr)[unsafe_offset=0]
     var tl_opt = world.get_ptr_mut[R2TargetLink](entity)
     if not tl_opt:
         return
@@ -1794,14 +1794,14 @@ def _r2_barrier_scratch_job(ctx: Int, i: Int):
     _ = i
     var seen_zero = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=ctx)
     if tls_scratch_used() == 0:
-        _ = seen_zero[unsafe_offset=0].fetch_add[ordering=Ordering.RELAXED](1)
+        _ = seen_zero[unsafe_offset=0].fetch_add[ordering=Ordering.relaxed](1)
     var p = tls_scratch_alloc(128, 16)
     if p != 0:
         Pointer[UInt8, MutAnyOrigin](unsafe_from_address=p)[unsafe_offset=0] = UInt8(0x5A)
 
 
 def _r2_overflow_profiler_job(ctx_addr: Int, i: Int):
-    var prof_addr = Pointer[Int, ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    var prof_addr = Pointer[Int, ImmAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
     var prof = Profiler(prof_addr)
     var t0 = prof.now()
     var acc = i * 3 + 1
@@ -2029,9 +2029,9 @@ def test_pillar7_r2_core_ecs_scene_profiler_wasm_hardening() raises:
     run_parallel_ctx(q_pool, 8, zero_counter, _r2_barrier_scratch_job)
     _ = q_pool.barrier_reset_scratch()
     assert_equal(q_pool.scratch_epoch(), Int64(1))
-    zero_counter.store[ordering=Ordering.SEQUENTIAL](0)
+    zero_counter.store[ordering=Ordering.sequential](0)
     run_parallel_ctx(q_pool, 8, zero_counter, _r2_barrier_scratch_job)
-    assert_true(zero_counter.load[ordering=Ordering.SEQUENTIAL]() >= 1)
+    assert_true(zero_counter.load[ordering=Ordering.sequential]() >= 1)
     assert_true(tls_scratch_resets() > resets_before)
     q_pool.stop()
 
@@ -2039,7 +2039,7 @@ def test_pillar7_r2_core_ecs_scene_profiler_wasm_hardening() raises:
     var ov_tl = ProfileTimeline()
     assert_true(ov_tl.start("", overlay=False, async_flush=False))
     # Saturate active ring counter so fresh workers land on OVERFLOW_RING_SLOT simultaneously
-    ov_tl.handle.word(ACTIVE_RINGS_WORD)[unsafe_offset=0].store[ordering=Ordering.SEQUENTIAL](
+    ov_tl.handle.word(ACTIVE_RINGS_WORD)[unsafe_offset=0].store[ordering=Ordering.sequential](
         Int64(MAX_RING_SLOTS)
     )
     var ov_pool = JobPool()
@@ -3215,9 +3215,9 @@ def test_pillar11_v10_parametric_detmath_dwarf_profiler_clock_sandbox() raises:
     app_p.shutdown()
     var trace_bytes = read_bytes(prof_path)
     var trace_txt = String(unsafe_from_utf8=trace_bytes)
-    assert_true(trace_txt.find('"ph":"C"') >= 0)
-    assert_true(trace_txt.find("RSS_MB") >= 0)
-    assert_true(trace_txt.find("FrameTime_us") >= 0)
+    assert_true(trace_txt.find('"ph":"C"').or_else(-1) >= 0)
+    assert_true(trace_txt.find("RSS_MB").or_else(-1) >= 0)
+    assert_true(trace_txt.find("FrameTime_us").or_else(-1) >= 0)
     _ = remove_file(prof_path)
 
     # 4. ModSandboxVm.require_pod_schema == True by default (blocks unschematized ECS reads)
@@ -3286,8 +3286,8 @@ struct _V11cHeapWorkerCtx(Copyable, ImplicitlyCopyable, Movable):
 
 
 def _v11c_heap_mt_worker(ctx_addr: Int, idx: Int):
-    ref c = Pointer[_V11cHeapWorkerCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
-    ref heap = Pointer[FlintHeap, ImmutAnyOrigin](unsafe_from_address=c.heap_ptr)[unsafe_offset=0]
+    ref c = Pointer[_V11cHeapWorkerCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    ref heap = Pointer[FlintHeap, ImmAnyOrigin](unsafe_from_address=c.heap_ptr)[unsafe_offset=0]
     var p1 = heap.alloc(256 + (idx & 7) * 64, MEM_MESH)
     var p2 = heap.alloc(300 * 1024, MEM_MESH)
     var ok = (
@@ -3322,15 +3322,15 @@ def test_pillar12_v11c_ecs_heap_schema_crash_modhost() raises:
     req_ab.append(ta); req_ab.append(tb)
     var ex_c = ComponentBitSet().with_bit(tc)
     var sum1 = Float64(0.0)
-    def _accum_ab(view: ChunkView) capturing:
+    def _accum_ab(view: ChunkView) {ref}:
         var pa = view.col_ptr_const[CompA](0)
         for r in range(view.len()):
             sum1 += Float64(pa[unsafe_offset=r].v)
-    var vis1 = for_each_cached_chunk[_accum_ab](w, req_ab, ex_c)
+    var vis1 = for_each_cached_chunk(w, _accum_ab, req_ab, ex_c)
     assert_equal(vis1, 10)  # even i in [0..39] with i%4 != 0 -> 10 entities
     assert_equal(w.query_cache.miss_count(), 1)
     assert_equal(w.query_cache.hit_count(), 0)
-    var vis2 = for_each_cached_chunk[_accum_ab](w, req_ab, ex_c)
+    var vis2 = for_each_cached_chunk(w, _accum_ab, req_ab, ex_c)
     assert_equal(vis2, 10)
     assert_equal(w.query_cache.hit_count(), 1)
     assert_true(sum1 > 100.0)
@@ -3430,8 +3430,8 @@ def test_pillar12_v11c_ecs_heap_schema_crash_modhost() raises:
         crash_raw.append(b)
     assert_true(write_file_durable(log_path, crash_raw, sync=False))
     var sym_out = symbolize_crash_log_file(log_path, elf_path)
-    assert_true(sym_out.find("v11c_crash_fn+0x14") >= 0)
-    assert_true(sym_out.find("at src/demo.mojo:123") >= 0)
+    assert_true(sym_out.find("v11c_crash_fn+0x14").or_else(-1) >= 0)
+    assert_true(sym_out.find("at src/demo.mojo:123").or_else(-1) >= 0)
     _ = remove_file(elf_path)
     _ = remove_file(log_path)
 
@@ -3482,27 +3482,27 @@ def test_pillar13_v12c_ecs_foreach_flintheap_schema_hotreload_runtime() raises:
             _ = w.insert[CompC](e, CompC(Float32(3.0)))
 
     var sum1 = Float64(0.0)
-    def _fe1(e: Entity, pa: Pointer[CompA, MutAnyOrigin]) capturing:
+    def _fe1(e: Entity, pa: Pointer[CompA, MutAnyOrigin]) {ref}:
         pa[unsafe_offset=0].v += Float32(1.0)
         sum1 += Float64(pa[unsafe_offset=0].v)
-    var n1 = w.for_each1[CompA, _fe1]()
+    var n1 = w.for_each1[CompA](_fe1)
     assert_equal(n1, 30)
     assert_equal(w.query_cache.miss_count(), 1)
     assert_equal(w.query_cache.hit_count(), 0)
     # Second call hits cached fixed-array QueryCache with zero misses added
-    var n1_hit = for_each1[CompA, _fe1](w)
+    var n1_hit = for_each1[CompA](w, _fe1)
     assert_equal(n1_hit, 30)
     assert_equal(w.query_cache.hit_count(), 1)
     assert_true(sum1 > 900.0)
 
     var sum2 = Float64(0.0)
-    def _fe2(e: Entity, pa: Pointer[CompA, MutAnyOrigin], pb: Pointer[CompB, MutAnyOrigin]) capturing:
+    def _fe2(e: Entity, pa: Pointer[CompA, MutAnyOrigin], pb: Pointer[CompB, MutAnyOrigin]) {ref}:
         sum2 += Float64(pa[unsafe_offset=0].v * pb[unsafe_offset=0].v)
     var ex_c = ComponentBitSet().with_bit(tc)
-    var n2 = w.for_each2[CompA, CompB, _fe2](without_mask=ex_c)
+    var n2 = w.for_each2[CompA, CompB](_fe2, without_mask=ex_c)
     # Even i in 0..29 (15 ents) excluding i%6==0 (5 ents) => 10 ents
     assert_equal(n2, 10)
-    var n2_hit = for_each2[CompA, CompB, _fe2](w, without_mask=ex_c)
+    var n2_hit = for_each2[CompA, CompB](w, _fe2, without_mask=ex_c)
     assert_equal(n2_hit, 10)
     assert_true(sum2 > 100.0)
 
@@ -3512,13 +3512,13 @@ def test_pillar13_v12c_ecs_foreach_flintheap_schema_hotreload_runtime() raises:
         pa: Pointer[CompA, MutAnyOrigin],
         pb: Pointer[CompB, MutAnyOrigin],
         pc: Pointer[CompC, MutAnyOrigin],
-    ) capturing:
+    ) {ref}:
         pc[unsafe_offset=0].v += Float32(1.0)
         sum3 += Float64(pa[unsafe_offset=0].v + pb[unsafe_offset=0].v + pc[unsafe_offset=0].v)
-    var n3 = w.for_each3[CompA, CompB, CompC, _fe3]()
+    var n3 = w.for_each3[CompA, CompB, CompC](_fe3)
     # i % 6 == 0 in 0..29 => 5 ents
     assert_equal(n3, 5)
-    var n3_hit = for_each3[CompA, CompB, CompC, _fe3](w)
+    var n3_hit = for_each3[CompA, CompB, CompC](w, _fe3)
     assert_equal(n3_hit, 5)
     assert_true(sum3 > 50.0)
     _ = ta; _ = tb
@@ -3638,13 +3638,13 @@ def test_pillar13_v12c_ecs_foreach_flintheap_schema_hotreload_runtime() raises:
     var w_hr = World()
     var r_hr = Resources()
     assert_false(hr_host.load_or_reload(fake_so, w_hr, r_hr))
-    assert_true(hr_host.last_error.find("trusted_roots") >= 0)
+    assert_true(hr_host.last_error.find("trusted_roots").or_else(-1) >= 0)
 
     # Missing `.sig` rejected fail-closed by HotReloadHost
     _ = remove_file(fake_sig)
     hr_host.set_trust_policy(pol_ok)
     assert_false(hr_host.load_or_reload(fake_so, w_hr, r_hr))
-    assert_true(hr_host.last_error.find("signature") >= 0 or hr_host.last_error.find(".sig") >= 0)
+    assert_true(hr_host.last_error.find("signature").or_else(-1) >= 0 or hr_host.last_error.find(".sig").or_else(-1) >= 0)
     _ = remove_file(fake_so)
     _ = remove_file(tampered_so)
 
@@ -4114,14 +4114,14 @@ def test_pillar15_v14b_stamps_hoisted_ecs_lockfree_heap_cvar_writeback_mobile() 
             _ = w.insert[R2SparseTag](e, R2SparseTag(Int32(i + 1)))
 
     var sum1 = Float32(0.0)
-    def _fe1(_e: Entity, p: Pointer[CompA, MutAnyOrigin]) capturing:
+    def _fe1(_e: Entity, p: Pointer[CompA, MutAnyOrigin]) {ref}:
         sum1 += p[unsafe_offset=0].v
-    assert_equal(w.for_each1[CompA, _fe1](read_only=True), 16)
+    assert_equal(w.for_each1[CompA](_fe1, read_only=True), 16)
     assert_true(abs(sum1 - Float32(120.0)) < Float32(1e-3))
 
-    def _fe2(_e: Entity, p: Pointer[CompA, MutAnyOrigin], v: Pointer[CompB, MutAnyOrigin]) capturing:
+    def _fe2(_e: Entity, p: Pointer[CompA, MutAnyOrigin], v: Pointer[CompB, MutAnyOrigin]) {ref}:
         p[unsafe_offset=0].v += v[unsafe_offset=0].v
-    assert_equal(w.for_each2[CompA, CompB, _fe2](), 16)
+    assert_equal(w.for_each2[CompA, CompB](_fe2), 16)
 
     var sum3 = Float32(0.0)
     def _fe3(
@@ -4129,18 +4129,18 @@ def test_pillar15_v14b_stamps_hoisted_ecs_lockfree_heap_cvar_writeback_mobile() 
         p: Pointer[CompA, MutAnyOrigin],
         v: Pointer[CompB, MutAnyOrigin],
         m: Pointer[CompC, MutAnyOrigin],
-    ) capturing:
+    ) {ref}:
         sum3 += p[unsafe_offset=0].v + v[unsafe_offset=0].v + m[unsafe_offset=0].v
-    assert_equal(w.for_each3[CompA, CompB, CompC, _fe3](read_only=True), 16)
+    assert_equal(w.for_each3[CompA, CompB, CompC](_fe3, read_only=True), 16)
     # sum(i+1 for i in 0..15) = 136, plus 16*(1 + 10) = 176 -> 312
     assert_true(abs(sum3 - Float32(312.0)) < Float32(1e-3))
 
     # Sparse fallback path in for_each2 still works cleanly
     var sparse_sum = 0
-    def _fe_sparse(_e: Entity, p: Pointer[CompA, MutAnyOrigin], st: Pointer[R2SparseTag, MutAnyOrigin]) capturing:
+    def _fe_sparse(_e: Entity, p: Pointer[CompA, MutAnyOrigin], st: Pointer[R2SparseTag, MutAnyOrigin]) {ref}:
         _ = p[unsafe_offset=0].v
         sparse_sum += Int(st[unsafe_offset=0].flag)
-    assert_equal(w.for_each2[CompA, R2SparseTag, _fe_sparse](read_only=True), 8)
+    assert_equal(w.for_each2[CompA, R2SparseTag](_fe_sparse, read_only=True), 8)
     assert_equal(sparse_sum, 1 + 3 + 5 + 7 + 9 + 11 + 13 + 15)
 
     # 3. (#020) Lock-free atomic Tier-1 tag & live_bytes accounting in FlintHeap
@@ -4639,7 +4639,7 @@ def test_pillar16_v15b_recursive_tlv_world_scene_cvar_trust_win32_macos_kits() r
     assert_true(write_file_durable(fake_so, fake_so_bytes))
     var hr_default = HotReloadHost()  # even a default unconfigured host must inherit release policy from resources!
     assert_false(hr_default.load_or_reload(fake_so, set_app.world, set_app.resources))
-    assert_true(hr_default.last_error.find("trust policy") >= 0 or hr_default.last_error.find("trusted_roots") >= 0)
+    assert_true(hr_default.last_error.find("trust policy").or_else(-1) >= 0 or hr_default.last_error.find("trusted_roots").or_else(-1) >= 0)
     var hr_game = create_game_hot_reload_host(set_app)
     assert_true(hr_game.trust_policy.requires_sig_check())
     _ = remove_file(fake_so)
@@ -5412,8 +5412,8 @@ def test_pillar19_v18b_console_concommands_utf8_settings_inputmap_hotreload() ra
     im_src.add_context(look_ctx^)
     im_src.push_context("camera")
     var im_json = im_src.save_json()
-    assert_true(im_json.find('"invert_x": true') >= 0)
-    assert_true(im_json.find('"invert_y": true') >= 0)
+    assert_true(im_json.find('"invert_x": true').or_else(-1) >= 0)
+    assert_true(im_json.find('"invert_y": true').or_else(-1) >= 0)
     var im_dst = InputMap()
     assert_true(im_dst.load_json(im_json))
     assert_equal(len(im_dst.contexts), 1)

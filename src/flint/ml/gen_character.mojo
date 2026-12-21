@@ -261,7 +261,7 @@ def _dry_offset(name: String) -> Vec3:
         return Vec3(side * 0.12, 0.0, 0.0)
     if name.endswith("Hand"):
         return Vec3(side * 0.25, 0.0, 0.0)
-    if name.find("Hand") >= 0:
+    if name.find("Hand").or_else(-1) >= 0:
         return Vec3(side * 0.03, 0.0, 0.0)
     if name.endswith("UpLeg"):
         return Vec3(side * 0.1, -0.05, 0.0)

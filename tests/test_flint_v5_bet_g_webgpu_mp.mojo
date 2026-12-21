@@ -163,7 +163,7 @@ def test_wasm_world_runtime_6dof_vehicle_and_determinism() raises:
     # Zero-copy transform slab validation
     var slab_ptr = flint_world_sync_transforms_ptr(p1)
     assert_true(slab_ptr != 0)
-    var slab = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=slab_ptr)
+    var slab = Pointer[Float32, ImmAnyOrigin](unsafe_from_address=slab_ptr)
     # Entity 0 (box) should have tumbled and translated on +X and landed near ground
     assert_equal(Int(slab[unsafe_offset=0]), 100)
     assert_true(slab[unsafe_offset=2] > Float32(0.1))  # moved +X
@@ -319,8 +319,8 @@ def test_rfc6455_ws_transport_and_web_bridge_gateway() raises:
     assert_equal(hs.sec_key, "dGhlIHNhbXBsZSBub25jZQ==")
     var resp = ws_build_handshake_response(hs.sec_key)
     var resp_str = String(unsafe_from_utf8=resp)
-    assert_true(resp_str.find("101 Switching Protocols") >= 0)
-    assert_true(resp_str.find("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") >= 0)
+    assert_true(resp_str.find("101 Switching Protocols").or_else(-1) >= 0)
+    assert_true(resp_str.find("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=").or_else(-1) >= 0)
 
     # 3. Masked 7-bit and 16-bit RFC 6455 frame encode/decode round-trip
     var payload_big = List[UInt8](capacity=300)
@@ -396,7 +396,7 @@ def test_rfc6455_ws_transport_and_web_bridge_gateway() raises:
     assert_equal(b2_f.status, WS_DECODE_OK)
     assert_equal(b2_f.opcode, WS_OP_TEXT)
     var b2_txt = String(unsafe_from_utf8=b2_f.payload)
-    assert_true(b2_txt.find('"type":"offer"') >= 0)
+    assert_true(b2_txt.find('"type":"offer"').or_else(-1) >= 0)
 
     # Native UDP sends snapshot back -> Browser 1 receives binary WS frame
     var reply_hdr = RelayForwardHeader(

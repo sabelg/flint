@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Transitive Mojo 1.2 import-graph freshness cache & CI impact planner (`tools/flint_import_graph.py`).
+"""Transitive Mojo 1.3 import-graph freshness cache & CI impact planner (`tools/flint_import_graph.py`).
 
 Replaces coarse `find src/` timestamp invalidation in `tools/flint.sh` with exact transitive
 `.mojo` dependency resolution, and powers `flint ci-plan` for <15-minute PR CI.

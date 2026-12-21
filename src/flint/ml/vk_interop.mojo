@@ -536,7 +536,7 @@ struct SharedGpuBuffer(Movable):
     var stream_handle: Int
     var driver: ExternalGpuDriver
     var has_max_ctx: Bool
-    var max_ctx: Optional[DeviceContext]
+    var max_ctx: Optional[DeviceContext[]]
     var max_dev_buf: Optional[DeviceBuffer[DType.float32]]
     var max_host_buf: Optional[HostBuffer[DType.float32]]
     var max_dev_bytes: Optional[DeviceBuffer[DType.uint8]]
@@ -578,7 +578,7 @@ struct SharedGpuBuffer(Movable):
         num_floats: Int,
         try_zero_copy: Bool = True,
         try_max_gpu: Bool = True,
-        shared_ctx: Optional[DeviceContext] = None,
+        shared_ctx: Optional[DeviceContext[]] = None,
         require_zero_copy: Bool = False,
     ) raises -> SharedGpuBuffer:
         """Allocate a Vulkan shared SSBO and bind it to MAX GPU via `OPAQUE_FD` zero-copy."""
@@ -698,7 +698,7 @@ struct SharedGpuBuffer(Movable):
     def from_staging(
         num_floats: Int,
         try_max_gpu: Bool = True,
-        shared_ctx: Optional[DeviceContext] = None,
+        shared_ctx: Optional[DeviceContext[]] = None,
     ) raises -> SharedGpuBuffer:
         """Create a standalone verified pinned-staging interop buffer (works without Vulkan)."""
         if num_floats <= 0:
@@ -818,7 +818,7 @@ struct SharedGpuBuffer(Movable):
         dtype: Int,
         try_zero_copy: Bool = True,
         try_max_gpu: Bool = True,
-        shared_ctx: Optional[DeviceContext] = None,
+        shared_ctx: Optional[DeviceContext[]] = None,
         require_zero_copy: Bool = False,
     ) raises -> SharedGpuBuffer:
         """Allocate a typed (`DT_F16`/`DT_BF16`/`DT_F32`/`DT_U32`/`DT_I32`/`DT_I8`) Vulkan<->MAX VRAM buffer."""
@@ -850,7 +850,7 @@ struct SharedGpuBuffer(Movable):
         num_elements: Int,
         dtype: Int,
         try_max_gpu: Bool = True,
-        shared_ctx: Optional[DeviceContext] = None,
+        shared_ctx: Optional[DeviceContext[]] = None,
     ) raises -> SharedGpuBuffer:
         """Allocate a byte-typed (`UInt8`-backed) dtype-tagged (`DT_F16`/`DT_BF16`/`DT_F32`/`DT_U32`/`DT_I8`) buffer."""
         if num_elements <= 0:
@@ -1087,7 +1087,7 @@ struct SharedGpuTimeline(Movable):
     var ext_sem_handle: Int
     var exported_fd: Int
     var default_stream: Int
-    var max_ctx: Optional[DeviceContext]
+    var max_ctx: Optional[DeviceContext[]]
     var driver: ExternalGpuDriver
     var wait_count: Int
     var signal_count: Int
@@ -1112,7 +1112,7 @@ struct SharedGpuTimeline(Movable):
     def from_vulkan(
         mut vk: VulkanGpu,
         initial_value: UInt64 = 0,
-        shared_ctx: Optional[DeviceContext] = None,
+        shared_ctx: Optional[DeviceContext[]] = None,
         require_gpu_native: Bool = False,
     ) raises -> SharedGpuTimeline:
         """Create a cross-API exportable timeline semaphore bridge backed by Vulkan + CUDA/HIP."""

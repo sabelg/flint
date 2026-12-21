@@ -392,9 +392,9 @@ comptime NRC_TC_THREADS: Int = 128
 @always_inline
 def _tc_fused_hidden_layer(
     tid: Int,
-    sm_in: Pointer[BFloat16, MutUntrackedOrigin, address_space=AddressSpace.SHARED],
-    sm_out: Pointer[BFloat16, MutUntrackedOrigin, address_space=AddressSpace.SHARED],
-    sm_w: Pointer[BFloat16, MutUntrackedOrigin, address_space=AddressSpace.SHARED],
+    sm_in: Pointer[BFloat16, MutUntrackedOrigin, address_space=AddressSpace.shared],
+    sm_out: Pointer[BFloat16, MutUntrackedOrigin, address_space=AddressSpace.shared],
+    sm_w: Pointer[BFloat16, MutUntrackedOrigin, address_space=AddressSpace.shared],
     mlp_params: FP,
     w_off: Int,
     b_off: Int,
@@ -458,7 +458,7 @@ def _encode_hash_grid_levels_bf16(
     growth: Float32,
     start_lvl: Int,
     end_lvl: Int,
-    sm_dst: Pointer[BFloat16, MutUntrackedOrigin, address_space=AddressSpace.SHARED],
+    sm_dst: Pointer[BFloat16, MutUntrackedOrigin, address_space=AddressSpace.shared],
     dst_row: Int,
 ):
     """Trilinear hash-grid lookup for levels `[start_lvl, end_lvl)` directly into BF16 shared memory."""
@@ -526,9 +526,9 @@ def _nrc_tc_infer_gpu_kernel(
     var block_row = Int(block_idx.x) * NRC_TC_TILE_ROWS
     var nq = Int(num_queries)
 
-    var sm_a = unsafe_stack_allocation[NRC_TC_TILE_ROWS * 64, BFloat16, address_space=AddressSpace.SHARED]()
-    var sm_b = unsafe_stack_allocation[NRC_TC_TILE_ROWS * 64, BFloat16, address_space=AddressSpace.SHARED]()
-    var sm_w = unsafe_stack_allocation[64 * 64, BFloat16, address_space=AddressSpace.SHARED]()
+    var sm_a = unsafe_stack_allocation[NRC_TC_TILE_ROWS * 64, BFloat16, address_space=AddressSpace.shared]()
+    var sm_b = unsafe_stack_allocation[NRC_TC_TILE_ROWS * 64, BFloat16, address_space=AddressSpace.shared]()
+    var sm_w = unsafe_stack_allocation[64 * 64, BFloat16, address_space=AddressSpace.shared]()
 
     # Stage 0: All 128 threads cooperatively encode 64 queries into `sm_a`:
     #   Warps 0..1 (half == 0): hash levels 0..6 (56 lookups) + 32-dim SH9/roughness aux encoding.
@@ -870,7 +870,7 @@ struct NeuralRadianceCache(Movable):
     var stamp_counter: Int
 
     # Persistent shared MAX GPU DeviceContext & resident buffers (no per-call DeviceContext creation)
-    var gpu_ctx: Optional[DeviceContext]
+    var gpu_ctx: Optional[DeviceContext[]]
     var gpu_stream: Int
     var d_hash: Optional[DeviceBuffer[DType.float32]]
     var d_hash_ema: Optional[DeviceBuffer[DType.float32]]
@@ -1001,7 +1001,7 @@ struct NeuralRadianceCache(Movable):
 
         self._init_weights(seed)
 
-    def attach_gpu_context(mut self, ctx: DeviceContext):
+    def attach_gpu_context(mut self, ctx: DeviceContext[]):
         """Attach a shared persistent MAX GPU `DeviceContext` (reused across all GPU inference/train calls)."""
         self.gpu_ctx = ctx
         self.gpu_stream = max_stream_handle(ctx)
@@ -1375,11 +1375,12 @@ struct NeuralRadianceCache(Movable):
             sync=False,
             use_tensor_cores=use_tensor_cores,
         )
-        ctx.enqueue_copy(
+        ref result_ctx = self.gpu_ctx.value()
+        result_ctx.enqueue_copy(
             self.h_out.value().create_sub_buffer[DType.float32](0, n * 3),
             self.d_out.value().create_sub_buffer[DType.float32](0, n * 3),
         )
-        ctx.synchronize()
+        result_ctx.synchronize()
 
         ref h_out = self.h_out.value()
         var out = List[Vec3](capacity=n)

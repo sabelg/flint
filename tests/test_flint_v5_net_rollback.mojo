@@ -180,7 +180,7 @@ struct ChaosArenaWorld(RollbackWorld):
         mut self, inputs_addr: Int, peer_count: Int, tick: Int
     ):
         comptime DT: Float32 = Float32(1.0 / 60.0)
-        var ins = Pointer[TestCmdInput, ImmutAnyOrigin](
+        var ins = Pointer[TestCmdInput, ImmAnyOrigin](
             unsafe_from_address=inputs_addr
         )
         var np = min(peer_count, len(self.pos))
@@ -1493,7 +1493,7 @@ struct _PredStepper(PredictionStepper):
     ):
         _ = input_seq
         _ = tick
-        var cmd = Pointer[PhysicsRollbackInput, ImmutAnyOrigin](
+        var cmd = Pointer[PhysicsRollbackInput, ImmAnyOrigin](
             unsafe_from_address=input_ptr
         )[unsafe_offset=0]
         state.vel = Vec3(

@@ -115,7 +115,7 @@ def test_resolve_order() raises:
     _ = remove_file(root + "/proj/flint.toml")
     c = resolve_agent(root + "/proj", "", "/nonexistent")
     assert_equal(c.source, AGENT_SOURCE_NONE)
-    assert_true(c.describe().find("claude-agent-acp") >= 0)
+    assert_true(c.describe().find("claude-agent-acp").or_else(-1) >= 0)
 
 
 def test_prompt_waits_for_the_agent_then_carries_the_brief() raises:
@@ -139,7 +139,7 @@ def test_prompt_waits_for_the_agent_then_carries_the_brief() raises:
     assert_equal(rt.submit_prompt(bus, aid, ROLE_GAMEPLAY_CODER, "Add a jump", toasts, 0.1), 0)
     assert_equal(rt.pending_prompt, "Add a jump")
     rt.poll_runtime(bus, drawer, toasts, 0.2, Float32(0.016))
-    assert_true(_joined(rt.acp_pool[0].client.take_outbound_log()).find("session/prompt") < 0)
+    assert_true(_joined(rt.acp_pool[0].client.take_outbound_log()).find("session/prompt").or_else(-1) < 0)
 
     rt.acp_pool[0].client.feed_text('{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\n')
     rt.poll_runtime(bus, drawer, toasts, 0.3, Float32(0.016))
@@ -148,10 +148,10 @@ def test_prompt_waits_for_the_agent_then_carries_the_brief() raises:
     assert_equal(rt.acp_pool[0].client.state, ACP_READY)
     rt.poll_runtime(bus, drawer, toasts, 0.5, Float32(0.016))
     var sent = _joined(rt.acp_pool[0].client.take_outbound_log())
-    assert_true(sent.find("session/prompt") >= 0, sent)
-    assert_true(sent.find("Add a jump") >= 0, sent)
-    assert_true(sent.find("Gameplay Coder") >= 0, "the first prompt carries the role brief: " + sent)
-    assert_true(sent.find("TweakPanel") >= 0, sent)
+    assert_true(sent.find("session/prompt").or_else(-1) >= 0, sent)
+    assert_true(sent.find("Add a jump").or_else(-1) >= 0, sent)
+    assert_true(sent.find("Gameplay Coder").or_else(-1) >= 0, "the first prompt carries the role brief: " + sent)
+    assert_true(sent.find("TweakPanel").or_else(-1) >= 0, sent)
     assert_equal(rt.pending_prompt, "")
 
     # The turn ends; the next prompt in the same session goes straight out, without the brief.
@@ -161,8 +161,8 @@ def test_prompt_waits_for_the_agent_then_carries_the_brief() raises:
     _ = bus.begin_turn(aid, "Make it higher", List[UInt8](), 0, 0.7)
     assert_equal(rt.submit_prompt(bus, aid, ROLE_GAMEPLAY_CODER, "Make it higher", toasts, 0.7), 1)
     sent = _joined(rt.acp_pool[0].client.take_outbound_log())
-    assert_true(sent.find("Make it higher") >= 0, sent)
-    assert_true(sent.find("Gameplay Coder") < 0, sent)
+    assert_true(sent.find("Make it higher").or_else(-1) >= 0, sent)
+    assert_true(sent.find("Gameplay Coder").or_else(-1) < 0, sent)
 
     # While a turn runs, another prompt is turned away rather than lost.
     _ = bus.begin_turn(aid, "Also add fog", List[UInt8](), 0, 0.8)
@@ -197,16 +197,16 @@ def test_failed_start_ends_the_turn() raises:
     assert_equal(rt.pending_prompt, "")
     var said = False
     for i in range(len(toasts.items)):
-        if toasts.items[i].title.find("Ghost") >= 0:
+        if toasts.items[i].title.find("Ghost").or_else(-1) >= 0:
             said = True
     assert_true(said, "a failed start is reported")
 
 
 def test_preamble_names_the_tools() raises:
     var p = session_preamble(ROLE_SCENE_BUILDER, "/games/sunspire")
-    assert_true(p.find("/games/sunspire") >= 0)
-    assert_true(p.find("render.capture_viewport") >= 0)
-    assert_true(p.find("Scene Builder") >= 0)
+    assert_true(p.find("/games/sunspire").or_else(-1) >= 0)
+    assert_true(p.find("render.capture_viewport").or_else(-1) >= 0)
+    assert_true(p.find("Scene Builder").or_else(-1) >= 0)
 
 
 def _ready_runtime(mut rt: StudioAgentRuntime, mut bus: AgentTelemetryBus, mut drawer: CodeDrawer, mut toasts: ToastManager) raises:
@@ -235,7 +235,7 @@ def test_steer_redirects_a_running_turn() raises:
 
     # Steer: the turn is cancelled and closed; the new prompt waits for the agent to wind down.
     rt.steer_cancel(bus, aid, 0.4)
-    assert_true(_joined(rt.acp_pool[0].client.take_outbound_log()).find("session/cancel") >= 0)
+    assert_true(_joined(rt.acp_pool[0].client.take_outbound_log()).find("session/cancel").or_else(-1) >= 0)
     _ = bus.begin_turn(aid, "Make it a tower", List[UInt8](), 0, 0.4)
     assert_equal(rt.submit_prompt(bus, aid, ROLE_SCENE_BUILDER, "Make it a tower", toasts, 0.4, queue_if_busy=True), 0)
     assert_equal(rt.pending_prompt, "Make it a tower")
@@ -248,7 +248,7 @@ def test_steer_redirects_a_running_turn() raises:
     assert_equal(rt.swallow_done, 0)
     assert_equal(rt.pending_prompt, "")
     var sent = _joined(rt.acp_pool[0].client.take_outbound_log())
-    assert_true(sent.find("Make it a tower") >= 0, sent)
+    assert_true(sent.find("Make it a tower").or_else(-1) >= 0, sent)
     var si = bus.find_session_index(aid)
     assert_true(bus.sessions[si].is_busy(), "the steered turn stays open")
 
@@ -299,7 +299,7 @@ def test_cancel_while_connecting_clears_pending_prompt() raises:
     rt.acp_pool[0].client.feed_text('{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-conn-cancel"}}\n')
     rt.poll_runtime(bus, drawer, toasts, 0.4, Float32(0.016))
     rt.poll_runtime(bus, drawer, toasts, 0.5, Float32(0.016))
-    assert_true(_joined(rt.acp_pool[0].client.take_outbound_log()).find("session/prompt") < 0)
+    assert_true(_joined(rt.acp_pool[0].client.take_outbound_log()).find("session/prompt").or_else(-1) < 0)
 
 
 def test_cancel_clears_followups_and_swallows_stale_done() raises:
@@ -318,7 +318,7 @@ def test_cancel_clears_followups_and_swallows_stale_done() raises:
     assert_equal(rt.followup_count(), 2)
 
     rt.cancel_active_turn(bus, aid, 0.4)
-    assert_true(_joined(rt.acp_pool[0].client.take_outbound_log()).find("session/cancel") >= 0)
+    assert_true(_joined(rt.acp_pool[0].client.take_outbound_log()).find("session/cancel").or_else(-1) >= 0)
     assert_equal(rt.swallow_done, 1)
     assert_equal(rt.followup_count(), 0)
     assert_equal(rt.take_ready_followup(bus)[2], "")
@@ -330,7 +330,7 @@ def test_cancel_clears_followups_and_swallows_stale_done() raises:
     rt.poll_runtime(bus, drawer, toasts, 0.5, Float32(0.016))
     assert_equal(rt.swallow_done, 0)
     assert_equal(rt.take_ready_followup(bus)[2], "")
-    assert_true(_joined(rt.acp_pool[0].client.take_outbound_log()).find("Followup") < 0)
+    assert_true(_joined(rt.acp_pool[0].client.take_outbound_log()).find("Followup").or_else(-1) < 0)
 
 
 def test_cancel_then_immediate_reprompt_while_busy() raises:
@@ -360,7 +360,7 @@ def test_cancel_then_immediate_reprompt_while_busy() raises:
     assert_equal(rt.swallow_done, 0)
     assert_equal(rt.pending_prompt, "")
     var sent = _joined(rt.acp_pool[0].client.take_outbound_log())
-    assert_true(sent.find("Fresh") >= 0, sent)
+    assert_true(sent.find("Fresh").or_else(-1) >= 0, sent)
     var si = bus.find_session_index(aid)
     assert_true(bus.sessions[si].is_busy(), "fresh turn stays busy after stale cancel")
 
@@ -514,7 +514,7 @@ def test_steer_then_cancel_then_fresh_turn_closes_cleanly() raises:
     # Steer while id=3 is active -> swallow_done becomes 1, Steer1 waits in pending_prompt.
     rt.steer_cancel(bus, aid, 0.4)
     assert_equal(rt.swallow_done, 1)
-    assert_true(_joined(rt.acp_pool[0].client.take_outbound_log()).find("session/cancel") >= 0)
+    assert_true(_joined(rt.acp_pool[0].client.take_outbound_log()).find("session/cancel").or_else(-1) >= 0)
     _ = bus.begin_turn(aid, "Steer 1", List[UInt8](), 0, 0.4)
     assert_equal(rt.submit_prompt(bus, aid, ROLE_SCENE_BUILDER, "Steer 1", toasts, 0.4, queue_if_busy=True), 0)
     assert_equal(rt.pending_prompt, "Steer 1")
@@ -524,7 +524,7 @@ def test_steer_then_cancel_then_fresh_turn_closes_cleanly() raises:
     assert_equal(rt.swallow_done, 1)
     assert_equal(rt.pending_prompt, "")
     assert_false(bus.sessions[si].is_busy())
-    assert_true(_joined(rt.acp_pool[0].client.take_outbound_log()).find("session/cancel") < 0)
+    assert_true(_joined(rt.acp_pool[0].client.take_outbound_log()).find("session/cancel").or_else(-1) < 0)
 
     # Cancelled response for id=3 arrives -> swallow_done drops to 0.
     rt.acp_pool[0].client.feed_text('{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}\n')
@@ -567,7 +567,7 @@ def test_repeated_steer_and_cancel_reprompt_cancel_keep_swallow_done_at_one() ra
 
     rt.steer_cancel(bus, aid, 0.45)
     assert_equal(rt.swallow_done, 1)
-    assert_true(_joined(rt.acp_pool[0].client.take_outbound_log()).find("session/cancel") < 0)
+    assert_true(_joined(rt.acp_pool[0].client.take_outbound_log()).find("session/cancel").or_else(-1) < 0)
     _ = bus.begin_turn(aid, "Steer B", List[UInt8](), 0, 0.45)
     assert_equal(rt.submit_prompt(bus, aid, ROLE_SCENE_BUILDER, "Steer B", toasts, 0.45, queue_if_busy=True), 0)
     assert_equal(rt.pending_prompt, "Steer B")
@@ -577,7 +577,7 @@ def test_repeated_steer_and_cancel_reprompt_cancel_keep_swallow_done_at_one() ra
     rt.poll_runtime(bus, drawer, toasts, 0.6, Float32(0.016))
     assert_equal(rt.swallow_done, 0)
     assert_equal(rt.pending_prompt, "")
-    assert_true(_joined(rt.acp_pool[0].client.take_outbound_log()).find("Steer B") >= 0)
+    assert_true(_joined(rt.acp_pool[0].client.take_outbound_log()).find("Steer B").or_else(-1) >= 0)
     assert_true(bus.sessions[si].is_busy())
 
     rt.acp_pool[0].client.feed_text('{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}\n')
@@ -643,7 +643,7 @@ def test_cancel_wildcard_zero_cancels_acp_demo_queues_and_all_busy_sessions() ra
     _ = rt.acp_pool[0].client.take_outbound_log()
 
     rt.cancel_active_turn(bus, UInt32(0), 0.5)
-    assert_true(_joined(rt.acp_pool[0].client.take_outbound_log()).find("session/cancel") >= 0)
+    assert_true(_joined(rt.acp_pool[0].client.take_outbound_log()).find("session/cancel").or_else(-1) >= 0)
     assert_equal(rt.swallow_done, 1)
     assert_equal(rt.pending_prompt, "")
     assert_equal(rt.followup_count(), 0)
@@ -683,7 +683,7 @@ def test_busy_rejected_submit_preserves_acp_agent_id_and_pending_prompt() raises
 
     # Because acp_agent_id stayed aid1, cancelling aid1 cancels ACP cleanly.
     rt.cancel_active_turn(bus, aid1, 0.4)
-    assert_true(_joined(rt.acp_pool[0].client.take_outbound_log()).find("session/cancel") >= 0)
+    assert_true(_joined(rt.acp_pool[0].client.take_outbound_log()).find("session/cancel").or_else(-1) >= 0)
     assert_equal(rt.swallow_done, 1)
 
     # First non-steering reprompt while swallow_done > 0 fills pending_prompt; second returns -1 without overwriting.

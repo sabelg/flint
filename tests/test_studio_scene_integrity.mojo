@@ -61,7 +61,7 @@ def _bytes(s: String) -> List[UInt8]:
 
 def _console_has(studio: FlintStudioState, needle: String) -> Bool:
     for i in range(len(studio.console_log)):
-        if studio.console_log[i].find(needle) >= 0:
+        if studio.console_log[i].find(needle).or_else(-1) >= 0:
             return True
     return False
 
@@ -262,7 +262,7 @@ def test_autosave_is_keyed_by_full_path() raises:
     b.scene_file_path = d + "/b/level.flscnb"
     assert_true(a.autosave_path() != b.autosave_path(), "same basename, different scenes, different autosaves")
     assert_true(a.autosave_path().endswith(".autosave.flscnb"))
-    assert_true(a.autosave_path().find("/level-") >= 0)
+    assert_true(a.autosave_path().find("/level-").or_else(-1) >= 0)
 
     _ = a.spawn_entity("Saved")
     assert_true(a.save_scene_file())
@@ -565,7 +565,7 @@ def test_pre_v3_meta_still_loads() raises:
 
     # A pre-v3 .flscn (no "visible" key in the meta object) loads the same way.
     var text = studio.scene.save_flscn_string(studio.app.world, studio.registry)
-    assert_true(text.find('"enabled": false, "visible": true}') >= 0, "the meta object ends with its Visible key")
+    assert_true(text.find('"enabled": false, "visible": true}').or_else(-1) >= 0, "the meta object ends with its Visible key")
     var stripped = text.replace(', "visible": true}', "}").replace(', "visible": false}', "}")
     var oldj = FlintStudioState()
     _ = oldj.scene.load_flscn_bytes(oldj.app.world, oldj.registry, _bytes(stripped), clear_existing=True)

@@ -185,32 +185,6 @@ struct GpuBuffer(Movable):
         self.vram = False
         self.state_ptr = 0
 
-    def __moveinit__(out self, deinit existing: Self):
-        self.handle = existing.handle
-        self.size = existing.size
-        self.gpu_address = existing.gpu_address
-        self.cpu_address = existing.cpu_address
-        self.vk_buffer = existing.vk_buffer
-        self.vk_memory = existing.vk_memory
-        self.vk_memory_offset = existing.vk_memory_offset
-        self.vk_suballoc_block = existing.vk_suballoc_block
-        self.vk_suballoc_meta = existing.vk_suballoc_meta
-        self.tag = existing.tag
-        self.vram = existing.vram
-        self.state_ptr = existing.state_ptr
-        existing.handle = 0
-        existing.size = 0
-        existing.gpu_address = 0
-        existing.cpu_address = 0
-        existing.vk_buffer = 0
-        existing.vk_memory = 0
-        existing.vk_memory_offset = 0
-        existing.vk_suballoc_block = -1
-        existing.vk_suballoc_meta = 0xFFFFFFFF
-        existing.tag = -1
-        existing.vram = False
-        existing.state_ptr = 0
-
     def __deinit__(deinit self):
         if self.state_ptr == 0:
             return
@@ -294,33 +268,6 @@ struct AmdGpu(Movable):
         self.recoveries = 0
         self.minor = -1
         self.ctrl_ptr = 0
-
-    def __moveinit__(out self, deinit existing: Self):
-        self.fd = existing.fd
-        self.context = existing.context
-        self.device_id = existing.device_id
-        self.family = existing.family
-        self.shader_engines = existing.shader_engines
-        self.clock_khz = existing.clock_khz
-        self.active_compute_units = existing.active_compute_units
-        self.va_start = existing.va_start
-        self.va_end = existing.va_end
-        self.va_base = existing.va_base
-        self.next_va = existing.next_va
-        self.va_allocator = existing.va_allocator^
-        self.ib_start_alignment = existing.ib_start_alignment
-        self.ib_size_alignment = existing.ib_size_alignment
-        self.compute_rings = existing.compute_rings
-        self.error = existing.error^
-        self.timed_out = existing.timed_out
-        self.lost = existing.lost
-        self.recoveries = existing.recoveries
-        self.minor = existing.minor
-        self.ctrl_ptr = existing.ctrl_ptr
-        existing.fd = -1
-        existing.context = 0
-        existing.minor = -1
-        existing.ctrl_ptr = 0
 
     def __deinit__(deinit self):
         if self.ctrl_ptr != 0:

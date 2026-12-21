@@ -312,12 +312,12 @@ def test_shader_param_block_tweak_panel_and_json() raises:
 
     # Serialize metadata JSON for Studio/MCP/web
     var js = pb.to_metadata_json()
-    assert_true(js.find('"used_floats":16') >= 0)
-    assert_true(js.find('"max_floats":16') >= 0)
-    assert_true(js.find('"name":"wave.speed"') >= 0)
-    assert_true(js.find('"kind":"float"') >= 0)
-    assert_true(js.find('"kind":"color"') >= 0)
-    assert_true(js.find('"kind":"vec3"') >= 0)
+    assert_true(js.find('"used_floats":16').or_else(-1) >= 0)
+    assert_true(js.find('"max_floats":16').or_else(-1) >= 0)
+    assert_true(js.find('"name":"wave.speed"').or_else(-1) >= 0)
+    assert_true(js.find('"kind":"float"').or_else(-1) >= 0)
+    assert_true(js.find('"kind":"color"').or_else(-1) >= 0)
+    assert_true(js.find('"kind":"vec3"').or_else(-1) >= 0)
 
     # Reset defaults restores initial values cleanly
     pb.reset_defaults()
@@ -352,10 +352,10 @@ def test_ssa_ir_and_wgsl_glsl_es300_transpilation() raises:
     assert_true(ir.has_op(IR_OP_LOOP_BEGIN), "IR must contain structured loop_begin")
 
     var ir_dump = ir.dump_text()
-    assert_true(ir_dump.find("shader_ir v2_full_transpile") >= 0)
-    assert_true(ir_dump.find("sample_grad") >= 0)
-    assert_true(ir_dump.find("param_f32") >= 0)
-    assert_true(ir_dump.find("out base_color.x") >= 0)
+    assert_true(ir_dump.find("shader_ir v2_full_transpile").or_else(-1) >= 0)
+    assert_true(ir_dump.find("sample_grad").or_else(-1) >= 0)
+    assert_true(ir_dump.find("param_f32").or_else(-1) >= 0)
+    assert_true(ir_dump.find("out base_color.x").or_else(-1) >= 0)
 
     # Emit WGSL & GLSL ES 3.00 from SSA IR and verify structural validity
     var wgsl = emit_wgsl(ir)
@@ -366,22 +366,22 @@ def test_ssa_ir_and_wgsl_glsl_es300_transpilation() raises:
     assert_true(v_glsl.valid, "emitted GLSL ES 3.00 must validate cleanly: " + v_glsl.error)
 
     # Check key language features in full WGSL output
-    assert_true(wgsl.find("textureSampleGrad(flint_albedo_tex, flint_sampler,") >= 0)
-    assert_true(wgsl.find("textureSampleLevel(flint_albedo_tex, flint_sampler,") >= 0)
-    assert_true(wgsl.find("flint_params.data[0u].x") >= 0)
-    assert_true(wgsl.find("inverseSqrt(") >= 0)
-    assert_true(wgsl.find("loop {") >= 0)
-    assert_true(wgsl.find("if (") >= 0)
-    assert_true(wgsl.find("} else {") >= 0)
+    assert_true(wgsl.find("textureSampleGrad(flint_albedo_tex, flint_sampler,").or_else(-1) >= 0)
+    assert_true(wgsl.find("textureSampleLevel(flint_albedo_tex, flint_sampler,").or_else(-1) >= 0)
+    assert_true(wgsl.find("flint_params.data[0u].x").or_else(-1) >= 0)
+    assert_true(wgsl.find("inverseSqrt(").or_else(-1) >= 0)
+    assert_true(wgsl.find("loop {").or_else(-1) >= 0)
+    assert_true(wgsl.find("if (").or_else(-1) >= 0)
+    assert_true(wgsl.find("} else {").or_else(-1) >= 0)
 
     # Check key language features in full GLSL ES 3.00 output
     assert_true(glsl.startswith("#version 300 es\n"))
-    assert_true(glsl.find("textureGrad(u_flint_albedo_tex,") >= 0)
-    assert_true(glsl.find("textureLod(u_flint_albedo_tex,") >= 0)
-    assert_true(glsl.find("u_flint_params[0].x") >= 0)
-    assert_true(glsl.find("inversesqrt(") >= 0)
-    assert_true(glsl.find("while (true) {") >= 0)
-    assert_true(glsl.find("fma(") < 0, "GLSL ES 3.00 must never emit ES 3.20 fma()")
+    assert_true(glsl.find("textureGrad(u_flint_albedo_tex,").or_else(-1) >= 0)
+    assert_true(glsl.find("textureLod(u_flint_albedo_tex,").or_else(-1) >= 0)
+    assert_true(glsl.find("u_flint_params[0].x").or_else(-1) >= 0)
+    assert_true(glsl.find("inversesqrt(").or_else(-1) >= 0)
+    assert_true(glsl.find("while (true) {").or_else(-1) >= 0)
+    assert_true(glsl.find("fma(").or_else(-1) < 0, "GLSL ES 3.00 must never emit ES 3.20 fma()")
 
     # Determinism check: identical shaders produce byte-identical WGSL & GLSL ES 3.00
     assert_equal(wgsl, sh_full.compile_wgsl())
@@ -395,22 +395,22 @@ def test_ssa_ir_and_wgsl_glsl_es300_transpilation() raises:
     assert_true(validate_wgsl_source(min_wgsl).valid)
     assert_true(validate_glsl_es300_source(min_glsl).valid)
     assert_true(validate_glsl_es300_source(min_glsl_splice, require_version_header=False).valid)
-    assert_true(min_glsl_splice.find("#version 300 es") < 0)
+    assert_true(min_glsl_splice.find("#version 300 es").or_else(-1) < 0)
 
     # Verify exact golden parameter header & uniform mappings
-    assert_true(min_wgsl.find("// Flint Engine v5 ShaderDsl v2 -> WGSL (shader: golden_min)\n") >= 0)
-    assert_true(min_wgsl.find("// param[0] gain (float)\n// param[1] tint (color)\n") >= 0)
-    assert_true(min_wgsl.find("flint_params.data[0u].x; // gain\n") >= 0)
-    assert_true(min_wgsl.find("flint_params.data[0u].y; // tint.r\n") >= 0)
-    assert_true(min_wgsl.find("flint_params.data[0u].z; // tint.g\n") >= 0)
-    assert_true(min_wgsl.find("flint_params.data[0u].w; // tint.b\n") >= 0)
+    assert_true(min_wgsl.find("// Flint Engine v5 ShaderDsl v2 -> WGSL (shader: golden_min)\n").or_else(-1) >= 0)
+    assert_true(min_wgsl.find("// param[0] gain (float)\n// param[1] tint (color)\n").or_else(-1) >= 0)
+    assert_true(min_wgsl.find("flint_params.data[0u].x; // gain\n").or_else(-1) >= 0)
+    assert_true(min_wgsl.find("flint_params.data[0u].y; // tint.r\n").or_else(-1) >= 0)
+    assert_true(min_wgsl.find("flint_params.data[0u].z; // tint.g\n").or_else(-1) >= 0)
+    assert_true(min_wgsl.find("flint_params.data[0u].w; // tint.b\n").or_else(-1) >= 0)
     # Verify WGSL select(false_val, true_val, cond) vs GLSL (cond ? true_val : false_val)
-    assert_true(min_wgsl.find(" = select(") >= 0)
-    assert_true(min_glsl.find(" ? ") >= 0 and min_glsl.find(" : ") >= 0)
-    assert_true(min_glsl.find("u_flint_params[0].x; // gain\n") >= 0)
-    assert_true(min_glsl.find("u_flint_params[0].y; // tint.r\n") >= 0)
-    assert_true(min_glsl.find("u_flint_params[0].z; // tint.g\n") >= 0)
-    assert_true(min_glsl.find("u_flint_params[0].w; // tint.b\n") >= 0)
+    assert_true(min_wgsl.find(" = select(").or_else(-1) >= 0)
+    assert_true(min_glsl.find(" ? ").or_else(-1) >= 0 and min_glsl.find(" : ").or_else(-1) >= 0)
+    assert_true(min_glsl.find("u_flint_params[0].x; // gain\n").or_else(-1) >= 0)
+    assert_true(min_glsl.find("u_flint_params[0].y; // tint.r\n").or_else(-1) >= 0)
+    assert_true(min_glsl.find("u_flint_params[0].z; // tint.g\n").or_else(-1) >= 0)
+    assert_true(min_glsl.find("u_flint_params[0].w; // tint.b\n").or_else(-1) >= 0)
 
 
 # ============================================================================
@@ -578,8 +578,8 @@ def test_ir_first_validation_stage_dispatch_and_wpo_slicing() raises:
 
     var wpo_wgsl = sh.compile_wpo_wgsl()
     var wpo_glsl = sh.compile_wpo_glsl_es300()
-    assert_true(wpo_wgsl.find("fn flint_eval_wpo") >= 0)
-    assert_true(wpo_glsl.find("vec3 flint_eval_wpo") >= 0)
+    assert_true(wpo_wgsl.find("fn flint_eval_wpo").or_else(-1) >= 0)
+    assert_true(wpo_glsl.find("vec3 flint_eval_wpo").or_else(-1) >= 0)
     assert_true(validate_wgsl_source(wpo_wgsl).valid, "WPO WGSL must validate")
     assert_true(validate_glsl_es300_source(wpo_glsl).valid, "WPO GLSL ES 3.00 must validate")
 
@@ -601,9 +601,9 @@ def test_ir_first_validation_stage_dispatch_and_wpo_slicing() raises:
     var spv_c = lower_ir_to_spirv(cg)
     assert_true(validate_spirv_module(spv_c).valid, "lowered i32/vec compute SPIR-V must validate")
     var wgsl_c = emit_wgsl(cg)
-    assert_true(wgsl_c.find("@compute") >= 0 and wgsl_c.find("cross(") >= 0 and wgsl_c.find("dot(") >= 0)
+    assert_true(wgsl_c.find("@compute").or_else(-1) >= 0 and wgsl_c.find("cross(").or_else(-1) >= 0 and wgsl_c.find("dot(").or_else(-1) >= 0)
     var glsl_c = emit_glsl_es300(cg)
-    assert_true(glsl_c.find("cross(") >= 0 and glsl_c.find("dot(") >= 0)
+    assert_true(glsl_c.find("cross(").or_else(-1) >= 0 and glsl_c.find("dot(").or_else(-1) >= 0)
 
     # 3. Verify vertex stage_kind dispatch across WGSL & GLSL ES 3.00
     var bv = ShaderIrBuilder("ir_v2_vert_stage", stage_kind=IR_STAGE_VERTEX)
@@ -611,8 +611,8 @@ def test_ir_first_validation_stage_dispatch_and_wpo_slicing() raises:
     var v_out = bv.vec3(c1, c1, c1)
     _ = bv.extract(v_out, UInt32(0))
     var vg = bv.build(optimize=False)
-    assert_true(emit_wgsl(vg).find("fn flint_eval_wpo") >= 0)
-    assert_true(emit_glsl_es300(vg).find("vec3 flint_eval_wpo") >= 0)
+    assert_true(emit_wgsl(vg).find("fn flint_eval_wpo").or_else(-1) >= 0)
+    assert_true(emit_glsl_es300(vg).find("vec3 flint_eval_wpo").or_else(-1) >= 0)
 
     # 4. Verify negative pre-emission validation rejects undeclared SSA operands & unmatched control flow
     var bad = ShaderIrBuilder("ir_bad_ssa", stage_kind=IR_STAGE_FRAGMENT)
@@ -687,8 +687,8 @@ def test_v7_direct_shader_ir_v2_spine() raises:
     var glsl = sh.compile_glsl_es300()
     assert_true(validate_wgsl_source(wgsl).valid, "direct IR WGSL must validate: " + validate_wgsl_source(wgsl).error)
     assert_true(validate_glsl_es300_source(glsl).valid, "direct IR GLSL must validate: " + validate_glsl_es300_source(glsl).error)
-    assert_true(wgsl.find("mat4x4<f32>(") >= 0)
-    assert_true(glsl.find("mat4(") >= 0)
+    assert_true(wgsl.find("mat4x4<f32>(").or_else(-1) >= 0)
+    assert_true(glsl.find("mat4(").or_else(-1) >= 0)
 
     # 2. Verify mem2reg + dominator-scoped CSE pass stats
     var mb = ShaderIrBuilder("v7_mem2reg_cse", stage_kind=IR_STAGE_COMPUTE, workgroup_x=64, workgroup_y=1, workgroup_z=1)
@@ -757,8 +757,8 @@ def test_v7_direct_shader_ir_v2_spine() raises:
     assert_true(validate_spirv_module(lower_ir_to_spirv(ig)).valid, "storage-image + mat4 SPIR-V must validate")
     var img_wgsl = emit_wgsl(ig)
     var img_glsl = emit_glsl_es300(ig)
-    assert_true(img_wgsl.find("textureLoad(") >= 0 and img_wgsl.find("textureStore(") >= 0)
-    assert_true(img_glsl.find("imageLoad(") >= 0 and img_glsl.find("imageStore(") >= 0)
+    assert_true(img_wgsl.find("textureLoad(").or_else(-1) >= 0 and img_wgsl.find("textureStore(").or_else(-1) >= 0)
+    assert_true(img_glsl.find("imageLoad(").or_else(-1) >= 0 and img_glsl.find("imageStore(").or_else(-1) >= 0)
 
     # 4. Verify standalone Stage I/O (`stage_input` / `stage_output`) in WGSL & GLSL ES 3.00
     var sb = ShaderIrBuilder("v7_stage_io_frag", stage_kind=IR_STAGE_FRAGMENT)
@@ -768,8 +768,8 @@ def test_v7_direct_shader_ir_v2_spine() raises:
     assert_true(validate_ir(sg).valid, "stage I/O fragment IR must validate")
     var st_wgsl = emit_wgsl(sg)
     var st_glsl = emit_glsl_es300(sg)
-    assert_true(st_wgsl.find("@location(0)") >= 0 and st_wgsl.find("@fragment") >= 0)
-    assert_true(st_glsl.find("in vec4 in_color;") >= 0 and st_glsl.find("layout(location = 0) out vec4 out_color;") >= 0)
+    assert_true(st_wgsl.find("@location(0)").or_else(-1) >= 0 and st_wgsl.find("@fragment").or_else(-1) >= 0)
+    assert_true(st_glsl.find("in vec4 in_color;").or_else(-1) >= 0 and st_glsl.find("layout(location = 0) out vec4 out_color;").or_else(-1) >= 0)
     assert_true(validate_wgsl_source(st_wgsl).valid)
     assert_true(validate_glsl_es300_source(st_glsl).valid)
 
@@ -911,8 +911,8 @@ def test_v15_wpo_vis_vs_forward_transpile_and_ray_query() raises:
 
     var wgsl = sh.compile_wpo_wgsl()
     var glsl = sh.compile_wpo_glsl_es300()
-    assert_true(wgsl.find("inp.instance_param") >= 0 and wgsl.find("inp.vertex_ao") >= 0, "v15: WGSL WPO emits live inp.instance_param & inp.vertex_ao")
-    assert_true(glsl.find("inp.instance_param") >= 0 and glsl.find("inp.vertex_ao") >= 0, "v15: GLSL WPO emits live inp.instance_param & inp.vertex_ao")
+    assert_true(wgsl.find("inp.instance_param").or_else(-1) >= 0 and wgsl.find("inp.vertex_ao").or_else(-1) >= 0, "v15: WGSL WPO emits live inp.instance_param & inp.vertex_ao")
+    assert_true(glsl.find("inp.instance_param").or_else(-1) >= 0 and glsl.find("inp.vertex_ao").or_else(-1) >= 0, "v15: GLSL WPO emits live inp.instance_param & inp.vertex_ao")
     assert_true(validate_wgsl_source(wgsl).valid, "v15: WGSL WPO with instance_param validates")
     assert_true(validate_glsl_es300_source(glsl).valid, "v15: GLSL WPO with instance_param validates")
 

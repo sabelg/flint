@@ -356,7 +356,7 @@ class TestFlintV6PublishAndTemplates(unittest.TestCase):
         doc = subprocess.run(["bash", str(TOOLS / "flint.sh"), "doctor"], cwd=str(ROOT), capture_output=True, text=True, check=False)
         self.assertEqual(doc.returncode, 0, doc.stderr)
         self.assertIn("FLINT ENGINE ENVIRONMENT DOCTOR", doc.stdout)
-        self.assertIn("[OK]   Mojo 1.2 toolchain", doc.stdout)
+        self.assertIn("[OK]   Mojo 1.3 toolchain", doc.stdout)
 
     def test_flint_fuzz_cli_dry_run_and_qualify_flip_pair(self):
         proc = subprocess.run(
@@ -2608,7 +2608,7 @@ class TestFlintV20BFailClosedPackagingMultiFileKitsAndFuzzSeeds(unittest.TestCas
             self.assertIn("from flint.platform.ios_window import run_ios_application_main", ipa_shim_txt)
             self.assertIn("from main import main as _flint_user_main", ipa_shim_txt)
 
-            # Compile both auto-generated shims with real Mojo 1.2 --Werror
+            # Compile both auto-generated shims with real Mojo 1.3 --Werror
             mojo_bin, mojo_env = flint_cli._resolve_mojo_env(ROOT)
             if mojo_bin:
                 host_so = base / "libstd_android.so"

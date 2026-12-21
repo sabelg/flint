@@ -72,7 +72,7 @@ def vk_fault_address_type_name(addr_type: UInt32) -> String:
 def _read_c_string_fixed(ptr: Int, max_len: Int) -> String:
     if ptr == 0 or max_len <= 0:
         return String("")
-    var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=ptr)
+    var p = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=ptr)
     var out = List[UInt8](capacity=min(max_len, 64))
     for i in range(max_len):
         var b = p[unsafe_offset=i]
@@ -293,17 +293,17 @@ struct VkRobustState(Copyable, Movable):
             var n_addr = min(addr_count, 64)
             for i in range(n_addr):
                 var base = addr_ptr + i * DEVICE_FAULT_ADDRESS_INFO_BYTES
-                var atype = Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=base)[unsafe_offset=0]
-                var raddr = Pointer[UInt64, ImmutAnyOrigin](unsafe_from_address=base + 8)[unsafe_offset=0]
-                var aprec = Pointer[UInt64, ImmutAnyOrigin](unsafe_from_address=base + 16)[unsafe_offset=0]
+                var atype = Pointer[UInt32, ImmAnyOrigin](unsafe_from_address=base)[unsafe_offset=0]
+                var raddr = Pointer[UInt64, ImmAnyOrigin](unsafe_from_address=base + 8)[unsafe_offset=0]
+                var aprec = Pointer[UInt64, ImmAnyOrigin](unsafe_from_address=base + 16)[unsafe_offset=0]
                 rep.address_infos.append(VkDeviceFaultAddress(atype, raddr, aprec))
         if vendor_ptr != 0 and vendor_count > 0:
             var n_ven = min(vendor_count, 64)
             for i in range(n_ven):
                 var base = vendor_ptr + i * DEVICE_FAULT_VENDOR_INFO_BYTES
                 var vdesc = _read_c_string_fixed(base, 256)
-                var vcode = Pointer[UInt64, ImmutAnyOrigin](unsafe_from_address=base + 256)[unsafe_offset=0]
-                var vdata = Pointer[UInt64, ImmutAnyOrigin](unsafe_from_address=base + 264)[unsafe_offset=0]
+                var vcode = Pointer[UInt64, ImmAnyOrigin](unsafe_from_address=base + 256)[unsafe_offset=0]
+                var vdata = Pointer[UInt64, ImmAnyOrigin](unsafe_from_address=base + 264)[unsafe_offset=0]
                 rep.vendor_infos.append(VkDeviceFaultVendorInfo(vdesc, vcode, vdata))
         for i in range(len(self.breadcrumbs)):
             rep.breadcrumbs.append(self.breadcrumbs[i].copy())

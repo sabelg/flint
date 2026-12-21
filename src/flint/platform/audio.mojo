@@ -205,7 +205,7 @@ def _alsa_set_fd_format(fd: Int, pcm_format: Int):
     if tbl == 0:
         return
     Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=tbl + fd * 4)[unsafe_offset=0].store[
-        ordering=Ordering.RELEASE
+        ordering=Ordering.release
     ](Int32(pcm_format))
 
 
@@ -216,7 +216,7 @@ def _alsa_clear_fd_format(fd: Int):
     if tbl == 0:
         return
     Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=tbl + fd * 4)[unsafe_offset=0].store[
-        ordering=Ordering.RELEASE
+        ordering=Ordering.release
     ](Int32(0))
 
 
@@ -229,7 +229,7 @@ def alsa_fd_format(fd: Int) -> Int:
         return SNDRV_PCM_FORMAT_S16_LE
     var v = Int(
         Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=tbl + fd * 4)[unsafe_offset=0].load[
-            ordering=Ordering.ACQUIRE
+            ordering=Ordering.acquire
         ]()
     )
     return v if v != 0 else SNDRV_PCM_FORMAT_S16_LE
@@ -814,54 +814,6 @@ struct NativeAudio(Movable):
         self.events_dropped = 0
         self.voices_stolen = 0
         self.bank_limited = 0
-
-    def __moveinit__(out self, deinit existing: Self):
-        self.clips = existing.clips^
-        self.voices = existing.voices^
-        self.music = existing.music^
-        self.music_loaded = existing.music_loaded
-        self.music_position = existing.music_position
-        self.music_pitch = existing.music_pitch
-        self.music_volume = existing.music_volume
-        self.music_pitch_follow = existing.music_pitch_follow
-        self.fd = existing.fd
-        self.ready = existing.ready
-        self.output_rate = existing.output_rate
-        self.period_frames = existing.period_frames
-        self.buffer_frames = existing.buffer_frames
-        self.alsa_format = existing.alsa_format
-        self.pending = existing.pending^
-        self.alsa_s32_buf = existing.alsa_s32_buf^
-        self.pulse = existing.pulse^
-        self.frames_submitted = existing.frames_submitted
-        self.xruns = existing.xruns
-        self.last_error = existing.last_error^
-        self.next_order = existing.next_order
-        self.events_accepted = existing.events_accepted
-        self.events_dropped = existing.events_dropped
-        self.voices_stolen = existing.voices_stolen
-        self.bank_limited = existing.bank_limited
-        self.bus_volume = existing.bus_volume^
-        self.mono = existing.mono
-        self.output_name = existing.output_name^
-        self.drone_clip = existing.drone_clip
-        self.drone_level = existing.drone_level
-        self.drone_gain = existing.drone_gain
-        self.drone_phase = existing.drone_phase
-        self.drone_low = existing.drone_low
-        self.drone_low_r = existing.drone_low_r
-        self.reverb = existing.reverb^
-        self.reverb_enabled = existing.reverb_enabled
-        self.speech_duck = existing.speech_duck
-        self.hrtf_enabled = existing.hrtf_enabled
-        self.vacuum_mix = existing.vacuum_mix
-        self.queue = existing.queue^
-        self.listener_pos = existing.listener_pos
-        self.mix_buf = existing.mix_buf^
-        self.rev_send_buf = existing.rev_send_buf^
-        existing.fd = -1
-        existing.ready = False
-        existing.alsa_format = SNDRV_PCM_FORMAT_S16_LE
 
     def __deinit__(deinit self):
         self.close()
@@ -1918,30 +1870,6 @@ struct AAudioStreamBuilder(Movable):
         self.fn_delete_builder = 0
         self.last_error = ""
 
-    def __moveinit__(out self, deinit existing: Self):
-        self.lib = existing.lib
-        self.builder_ptr = existing.builder_ptr
-        self.direction = existing.direction
-        self.sample_rate = existing.sample_rate
-        self.channel_count = existing.channel_count
-        self.pcm_format = existing.pcm_format
-        self.sharing_mode = existing.sharing_mode
-        self.performance_mode = existing.performance_mode
-        self.frames_per_burst = existing.frames_per_burst
-        self.fn_create_builder = existing.fn_create_builder
-        self.fn_set_direction = existing.fn_set_direction
-        self.fn_set_sample_rate = existing.fn_set_sample_rate
-        self.fn_set_channel_count = existing.fn_set_channel_count
-        self.fn_set_format = existing.fn_set_format
-        self.fn_set_sharing_mode = existing.fn_set_sharing_mode
-        self.fn_set_perf_mode = existing.fn_set_perf_mode
-        self.fn_set_frames_cb = existing.fn_set_frames_cb
-        self.fn_open_stream = existing.fn_open_stream
-        self.fn_delete_builder = existing.fn_delete_builder
-        self.last_error = existing.last_error^
-        existing.lib = 0
-        existing.builder_ptr = 0
-
     def __deinit__(deinit self):
         self.destroy()
 
@@ -2095,32 +2023,6 @@ struct AAudioBackend(Movable):
         self.fn_get_xruns = 0
         self.fn_get_state = 0
         self.last_error = ""
-
-    def __moveinit__(out self, deinit existing: Self):
-        self.lib = existing.lib
-        self.stream_ptr = existing.stream_ptr
-        self.sample_rate = existing.sample_rate
-        self.channels = existing.channels
-        self.pcm_format = existing.pcm_format
-        self.frames_per_burst = existing.frames_per_burst
-        self.paused = existing.paused
-        self.active_flag = existing.active_flag
-        self.frames_written = existing.frames_written
-        self.fn_request_start = existing.fn_request_start
-        self.fn_request_pause = existing.fn_request_pause
-        self.fn_request_flush = existing.fn_request_flush
-        self.fn_request_stop = existing.fn_request_stop
-        self.fn_close = existing.fn_close
-        self.fn_write = existing.fn_write
-        self.fn_get_sample_rate = existing.fn_get_sample_rate
-        self.fn_get_channels = existing.fn_get_channels
-        self.fn_get_burst = existing.fn_get_burst
-        self.fn_get_xruns = existing.fn_get_xruns
-        self.fn_get_state = existing.fn_get_state
-        self.last_error = existing.last_error^
-        existing.lib = 0
-        existing.stream_ptr = 0
-        existing.active_flag = False
 
     def __deinit__(deinit self):
         self.close()

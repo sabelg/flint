@@ -97,8 +97,8 @@ def test_t1_surface_shader_wpo_transpile() raises:
     var v_glsl = validate_glsl_es300_source(glsl, require_version_header=True)
     assert_true(v_glsl.valid)
 
-    assert_true(wgsl.find("world_pos_offset") >= 0 or wgsl.find("wpo") >= 0 or wgsl.find("sin(") >= 0)
-    assert_true(glsl.find("world_pos_offset") >= 0 or glsl.find("wpo") >= 0 or glsl.find("sin(") >= 0)
+    assert_true(wgsl.find("world_pos_offset").or_else(-1) >= 0 or wgsl.find("wpo").or_else(-1) >= 0 or wgsl.find("sin(").or_else(-1) >= 0)
+    assert_true(glsl.find("world_pos_offset").or_else(-1) >= 0 or glsl.find("wpo").or_else(-1) >= 0 or glsl.find("sin(").or_else(-1) >= 0)
     print("[r4] t1_surface_wpo ok wgsl_len=", wgsl.byte_length(), "glsl_len=", glsl.byte_length())
 
 
@@ -113,15 +113,15 @@ def test_t1_image_effect_transpile() raises:
     assert_true(_check_balanced(glsl))
 
     # Language-exclusivity invariants
-    assert_true(wgsl.find("#version") < 0)
-    assert_true(wgsl.find("inversesqrt(") < 0)
-    assert_true(wgsl.find("textureGrad(") < 0)
+    assert_true(wgsl.find("#version").or_else(-1) < 0)
+    assert_true(wgsl.find("inversesqrt(").or_else(-1) < 0)
+    assert_true(wgsl.find("textureGrad(").or_else(-1) < 0)
 
     assert_true(glsl.startswith("#version 300 es"))
-    assert_true(glsl.find("vec3<f32>") < 0)
-    assert_true(glsl.find("var<uniform>") < 0)
-    assert_true(glsl.find("inverseSqrt(") < 0)
-    assert_true(glsl.find("fma(") < 0)
+    assert_true(glsl.find("vec3<f32>").or_else(-1) < 0)
+    assert_true(glsl.find("var<uniform>").or_else(-1) < 0)
+    assert_true(glsl.find("inverseSqrt(").or_else(-1) < 0)
+    assert_true(glsl.find("fma(").or_else(-1) < 0)
     print("[r4] t1_image_effect ok wgsl_len=", wgsl.byte_length(), "glsl_len=", glsl.byte_length())
 
 

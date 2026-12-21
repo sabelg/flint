@@ -321,7 +321,7 @@ struct BpeTokenizer(Movable):
                 b = doc.text(doc.at(m, 1))
             else:
                 var s = doc.text(m)
-                var sp = s.find(" ")
+                var sp = s.find(" ").or_else(-1)
                 if sp < 0:
                     continue
                 a = String(s[byte=0:sp])
@@ -366,7 +366,7 @@ struct BpeTokenizer(Movable):
             syms.append(self.byte_id[Int(data[i])])
         while len(syms) > 1:
             var best = -1
-            var best_rank = Int.MAX
+            var best_rank = Int.max
             var best_id = 0
             for i in range(len(syms) - 1):
                 var m = self.merges.get((syms[i] << _PAIR_SHIFT) | syms[i + 1])

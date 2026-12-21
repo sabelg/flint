@@ -1769,7 +1769,8 @@ def _flmix_fmt_f32(v: Float32) -> String:
     var frac = scaled % 10000
     var fs = String(frac)
     while fs.byte_length() < 4:
-        fs = "0" + fs
+        var updated_fs = "0" + fs
+        fs = updated_fs^
     return ("-" if neg else "") + String(scaled // 10000) + "." + fs
 
 
@@ -2013,7 +2014,7 @@ struct AudioMixPreset(Copyable, Movable):
 def _simd4_mix_add_scaled_ptr(dst_addr: Int, src_addr: Int, n_floats: Int, scale: Float32):
     """SIMD4 vectorized `dst[i] += src[i] * scale` over disjoint bus buffers (zero aliasing)."""
     var dst = Pointer[Float32, MutAnyOrigin](unsafe_from_address=dst_addr)
-    var src = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=src_addr)
+    var src = Pointer[Float32, ImmAnyOrigin](unsafe_from_address=src_addr)
     var v_scale = SIMD[DType.float32, 4](scale)
     var i = 0
     var n_vec = n_floats & ~3
@@ -2766,7 +2767,7 @@ def _heap_box_alloc[
     var nbytes = max(64, size_of[T]())
     var raw = audio_heap_calloc(nbytes)
     var p = Pointer[T, MutAnyOrigin](unsafe_from_address=raw)
-    __get_address_as_uninit_lvalue(p._mlir_value) = val^
+    p.unsafe_write(val^)
     return p
 
 
@@ -2774,7 +2775,7 @@ def _heap_box_take_nofree[T: Movable & Deinitable](
     p: Pointer[T, MutAnyOrigin]
 ) -> T:
     """Moves `T` out of a heap box WITHOUT calling `free()`; caller must retire `Int(p)` to main thread."""
-    var owned = __get_address_as_owned_value(p._mlir_value)
+    var owned = p.unsafe_take_pointee()
     return owned^
 
 
@@ -2782,13 +2783,13 @@ def _heap_box_put[T: Movable & Deinitable](
     p: Pointer[T, MutAnyOrigin], var val: T
 ):
     """Places a retired `T` into an already-emptied heap box for main-thread destruction + `free()`."""
-    __get_address_as_uninit_lvalue(p._mlir_value) = val^
+    p.unsafe_write(val^)
 
 
 def _heap_box_free[T: Movable & Deinitable](p: Pointer[T, MutAnyOrigin]):
     var addr = Int(p)
     if addr != 0:
-        var owned = __get_address_as_owned_value(p._mlir_value)
+        var owned = p.unsafe_take_pointee()
         _ = owned^
         audio_heap_free(addr)
 
@@ -4976,14 +4977,14 @@ struct AudioRtEngine(Movable):
             var paused = False
             var exempt = False
             var cur = b
-            var guard = 0
-            while cur >= 0 and cur < n and guard < 32:
+            var iteration_guard = 0
+            while cur >= 0 and cur < n and iteration_guard < 32:
                 if self.buses[cur].paused:
                     paused = True
                 if self.buses[cur].pause_exempt:
                     exempt = True
                 cur = self.buses[cur].parent_bus
-                guard += 1
+                iteration_guard += 1
             self.bus_pause_eff[b] = paused or (self.global_paused and not exempt)
 
     @always_inline

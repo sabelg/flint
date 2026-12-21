@@ -599,7 +599,7 @@ def test_f39_mcp_query_ping(mut ctx: TestContext) raises:
     var pool = JobPool()
     var mcp = create_mock_mcp_server("/tmp")
     var resp = mcp.handle_jsonrpc("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":{}}", studio, assets, pool)
-    ctx.assert_true(resp.find("\"result\"") >= 0, "McpServerV2 ping returns JSON-RPC result")
+    ctx.assert_true(resp.find("\"result\"").or_else(-1) >= 0, "McpServerV2 ping returns JSON-RPC result")
     assets.close(); studio.shutdown(); pool.stop()
 
 
@@ -638,8 +638,8 @@ def test_f39_mcp_command_execution(mut ctx: TestContext) raises:
         jb.append(b)
     var doc = parse_json(jb)
     ctx.assert_true(doc.valid, "McpServerV2 physics.step_deterministic returns valid JSON")
-    ctx.assert_true(resp.find("\\\"ticks_advanced\\\":3") >= 0 or resp.find("\"ticks_advanced\":3") >= 0, "advanced exactly 3 deterministic ticks")
-    ctx.assert_true(resp.find("\"isError\":false") >= 0, "MCP tool call succeeded without error")
+    ctx.assert_true(resp.find("\\\"ticks_advanced\\\":3").or_else(-1) >= 0 or resp.find("\"ticks_advanced\":3").or_else(-1) >= 0, "advanced exactly 3 deterministic ticks")
+    ctx.assert_true(resp.find("\"isError\":false").or_else(-1) >= 0, "MCP tool call succeeded without error")
     ctx.assert_equal(studio.sim_tick, 3, "FlintStudioState.sim_tick advanced to 3")
     assets.close(); studio.shutdown(); pool.stop()
 

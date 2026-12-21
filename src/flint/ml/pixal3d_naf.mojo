@@ -99,7 +99,7 @@ def _sample_pixel(queries: Tensor, keys: Tensor, tokens: Tensor, pixel: Int, mut
     var start_x = min(max(pixel % target // step - 4, 0), patches - 9)
     for h in range(4):
         var scores = StaticTuple[Float32, 81](fill=0)
-        var peak = -Float32.MAX
+        var peak = -Float32.max
         var q = pixel * 256 + h * 64
         for tap in range(81):
             var index = (start_y + tap // 9) * patches + start_x + tap % 9

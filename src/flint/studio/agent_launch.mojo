@@ -256,7 +256,7 @@ def find_on_path(name: String, path_env: String) -> String:
     """The full path of the executable `name` on a `PATH`-style list, or ""."""
     if name.byte_length() == 0:
         return String()
-    if name.find("/") >= 0:
+    if name.find("/").or_else(-1) >= 0:
         return name if is_executable(name) else String()
     for part in path_env.split(":"):
         var dir = String(part)
@@ -302,7 +302,7 @@ def agent_command_from_toml(text: String) -> String:
             continue
         if not in_agent:
             continue
-        var eq = line.find("=")
+        var eq = line.find("=").or_else(-1)
         if eq <= 0:
             continue
         var key = String(String(line[byte=0:eq]).strip())
@@ -312,14 +312,14 @@ def agent_command_from_toml(text: String) -> String:
         # A comment after a quoted value.
         var t = String(value.strip())
         if t.startswith('"'):
-            var close = t.find('"', 1)
+            var close = t.find('"', 1).or_else(-1)
             if close > 0:
                 return String(t[byte=1:close])
         elif t.startswith("'"):
-            var close = t.find("'", 1)
+            var close = t.find("'", 1).or_else(-1)
             if close > 0:
                 return String(t[byte=1:close])
-        var hash = t.find("#")
+        var hash = t.find("#").or_else(-1)
         if hash >= 0:
             t = String(String(t[byte=0:hash]).strip())
         return _unquote(t)
@@ -329,7 +329,7 @@ def agent_command_from_toml(text: String) -> String:
 def _label_for(command: String) -> String:
     var agents = known_agents()
     var exe = String(String(command.strip()).split(" ")[0])
-    var slash = exe.rfind("/")
+    var slash = exe.rfind("/").or_else(-1)
     if slash >= 0:
         var tail = String(exe[byte = slash + 1 :])
         exe = tail^

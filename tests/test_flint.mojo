@@ -114,10 +114,10 @@ struct DetJobCtx(Copyable, ImplicitlyCopyable, Movable):
 
 
 def det_worker(ctx_addr: Int, chunk: Int):
-    var ctx = Pointer[DetJobCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    var ctx = Pointer[DetJobCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
     var start = chunk * 64
     var end = min(ctx.count, start + 64)
-    var inp = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=ctx.in_addr)
+    var inp = Pointer[Float32, ImmAnyOrigin](unsafe_from_address=ctx.in_addr)
     var outp = Pointer[Float32, MutAnyOrigin](unsafe_from_address=ctx.out_addr)
     for i in range(start, end):
         var v = inp[unsafe_offset=i]

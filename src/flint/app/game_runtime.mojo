@@ -712,9 +712,9 @@ def _consume_lifecycle_transition(
     lc: LifecycleEvent,
     mut st: GamePresentStateResource,
     mut renderer: ScalableRenderer,
-    audio_opt: Optional[Pointer[AudioServer, ImmutAnyOrigin]],
+    audio_opt: Optional[Pointer[AudioServer, ImmAnyOrigin]],
 ):
-    """Backward-compatible overload for callers passing `Optional[Pointer[AudioServer, ImmutAnyOrigin]]`."""
+    """Backward-compatible overload for callers passing `Optional[Pointer[AudioServer, ImmAnyOrigin]]`."""
     var mut_opt = Optional[Pointer[AudioServer, MutAnyOrigin]](None)
     if audio_opt:
         mut_opt = Pointer[AudioServer, MutAnyOrigin](unsafe_from_address=Int(audio_opt.value()))

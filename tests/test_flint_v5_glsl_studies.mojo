@@ -88,8 +88,8 @@ def test_wind_deform_and_geometry_check_suite() raises:
     # 3. GLSL ES 3.00 & WGSL emitters
     var glsl = emit_wind_glsl_es300()
     var wgsl = emit_wind_wgsl()
-    assert_true(glsl.find("windDeformNormal") >= 0 and glsl.find("windRestPoint") >= 0)
-    assert_true(wgsl.find("fn windDeformNormal") >= 0 and wgsl.find("fn windRestPoint") >= 0)
+    assert_true(glsl.find("windDeformNormal").or_else(-1) >= 0 and glsl.find("windRestPoint").or_else(-1) >= 0)
+    assert_true(wgsl.find("fn windDeformNormal").or_else(-1) >= 0 and wgsl.find("fn windRestPoint").or_else(-1) >= 0)
 
 
 def test_sdf_sculpt_operators_and_dual_contouring() raises:

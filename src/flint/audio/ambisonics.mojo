@@ -195,7 +195,7 @@ struct FoaRotator(Copyable, ImplicitlyCopyable, Movable):
         In Ambisonic axes `(X=front, Y=left, Z=up)`:
           - yaw rotates around Z (X, Y)
           - pitch rotates around Y (X, Z)
-          - roll rotates around X (Y, Z)
+          - roll rotates around X (Y, Z).
         """
         var y = _fin_f32(yaw_rad, 0.0)
         var p = _fin_f32(pitch_rad, 0.0)
@@ -1215,7 +1215,7 @@ def encode_sofa_hdf5_bytes(
     out.append(UInt8(8))  # sizeof_size
     out.append(UInt8(0))  # flags
     _sofa_put_u64_le(out, UInt64(0))  # base_addr
-    _sofa_put_u64_le(out, UInt64.MAX)  # superblock ext undef
+    _sofa_put_u64_le(out, UInt64.max)  # superblock ext undef
     var eof_patch_off = len(out)
     _sofa_put_u64_le(out, UInt64(0))  # eof_addr placeholder
     _sofa_put_u64_le(out, UInt64(48))  # root group OHDR at offset 48

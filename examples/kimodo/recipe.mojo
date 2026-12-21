@@ -212,7 +212,7 @@ def draw_pair(mut canvas: SimdCanvas, a: MbClip, b: MbClip, f: Int):
 
 
 def partner_path(path: String) -> String:
-    var i = path.rfind(".")
+    var i = path.rfind(".").or_else(-1)
     return String(path[byte=0:i]) + ".partner" + String(path[byte=i:])
 
 

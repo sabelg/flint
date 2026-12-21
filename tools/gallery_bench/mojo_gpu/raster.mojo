@@ -143,7 +143,7 @@ def verify_instances(plain: U, result: U, plan: GpuDrawPlan, path: Int) raises:
 
 
 def render_scene(
-    ctx: Optional[DeviceContext],
+    ctx: Optional[DeviceContext[]],
     mut vk: VulkanGpu,
     mut tl: SharedGpuTimeline,
     mut depth: VulkanImage,
@@ -419,7 +419,7 @@ def render_scene(
 
 def main() raises:
     var args = argv()
-    var ctx: Optional[DeviceContext] = None
+    var ctx: Optional[DeviceContext[]] = None
     var policy = getenv("FLINT_INSTANCE_COMPARE")
     var driven = policy == "1" or policy == "auto"
     var bindings = 3 if driven else 2

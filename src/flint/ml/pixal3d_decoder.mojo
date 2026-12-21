@@ -55,7 +55,7 @@ def _neighbors(grid: SparseGrid) -> List[Int32]:
 
 
 def _product(
-    ctx: DeviceContext,
+    ctx: DeviceContext[],
     weights: SafeTensorWeights,
     key: String,
     x: Tensor,

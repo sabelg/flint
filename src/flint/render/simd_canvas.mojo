@@ -35,7 +35,7 @@ def shade_rgb(col: UInt32, factor: Float32) -> UInt32:
 
 @always_inline
 def _simd8_load_u32(addr: Int, offset: Int) -> SIMD[DType.uint32, 8]:
-    return Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=addr + offset * 4).unsafe_load[width=8, alignment=4]()
+    return Pointer[UInt32, ImmAnyOrigin](unsafe_from_address=addr + offset * 4).unsafe_load[width=8, alignment=4]()
 
 
 @always_inline
@@ -45,7 +45,7 @@ def _simd8_store_u32(addr: Int, offset: Int, val: SIMD[DType.uint32, 8]):
 
 @always_inline
 def _simd8_load_f32(addr: Int, offset: Int) -> SIMD[DType.float32, 8]:
-    return Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=addr + offset * 4).unsafe_load[width=8, alignment=4]()
+    return Pointer[Float32, ImmAnyOrigin](unsafe_from_address=addr + offset * 4).unsafe_load[width=8, alignment=4]()
 
 
 @always_inline
@@ -412,7 +412,7 @@ struct SimdCanvas(Movable):
                     _simd8_store_f32(dp_addr, fb_idx, write_mask.select(dep_vec, cur_dep))
                 sx += 8
             while sx < x1:
-                var c = Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=sprite_addr + (sp_row + sx) * 4)[unsafe_offset=0]
+                var c = Pointer[UInt32, ImmAnyOrigin](unsafe_from_address=sprite_addr + (sp_row + sx) * 4)[unsafe_offset=0]
                 if c != 0:
                     var fi = fb_row + sx
                     if sp_depth >= self.depth[fi]:

@@ -229,9 +229,9 @@ def main() raises:
         cur_json = scn_m.save_flscn_string(wm, reg)
 
     var json_multi_ok = (
-        cur_json.find("UnknownAlpha") >= 0
-        and cur_json.find("UnknownBeta") >= 0
-        and cur_json.find("nested") >= 0
+        cur_json.find("UnknownAlpha").or_else(-1) >= 0
+        and cur_json.find("UnknownBeta").or_else(-1) >= 0
+        and cur_json.find("nested").or_else(-1) >= 0
     )
 
     # Binary 3-cycle lossless roundtrip with 0-byte and non-empty unknown blobs
@@ -349,7 +349,7 @@ def main() raises:
         validate_rig_bindings(bad_rig)
     except e:
         var msg = String(e)
-        diag_err = msg.find("NonExistentBone_XYZ") >= 0 or msg.find("GhostBone_ABC") >= 0 or msg.byte_length() > 0
+        diag_err = msg.find("NonExistentBone_XYZ").or_else(-1) >= 0 or msg.find("GhostBone_ABC").or_else(-1) >= 0 or msg.byte_length() > 0
 
     _ = runner.check("t2_m1_flrig_missing_bone_name_explicit_diagnostic", diag_err, "missing bone name in .flrig was not flagged")
 

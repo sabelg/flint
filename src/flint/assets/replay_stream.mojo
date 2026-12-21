@@ -248,9 +248,9 @@ struct FlintReplayStream(Movable):
         var raw_ts = _catmull_rom_scalar(k0.time_scale, k1.time_scale, k2.time_scale, k3.time_scale, u)
         var out_ts = max(Float32(0.05), min(Float32(4.0), raw_ts if isfinite(raw_ts) else Float32(1.0)))
         var tick_i = k1.tick
-        if fractional_tick > Float32(Int.MIN) and fractional_tick < Float32(Int.MAX):
+        if fractional_tick > Float32(Int.min) and fractional_tick < Float32(Int.max):
             tick_i = max(k1.tick, min(k2.tick, Int(fractional_tick)))
-        elif fractional_tick >= Float32(Int.MAX):
+        elif fractional_tick >= Float32(Int.max):
             tick_i = k2.tick
         return (True, CameraPathKnot(tick_i, out_eye, out_tgt, out_fov, out_ap, out_ts))
 

@@ -30,7 +30,7 @@ struct InstanceBatch(Copyable, Movable):
         self.matrices = matrices.copy()
         self.materials = materials.copy() if materials else List[Int](length=len(matrices), fill=-1)
         self.previous_world = List[Mat4](length=len(matrices), fill=Mat4())
-        self.last_frame = UInt64.MAX
+        self.last_frame = UInt64.max
 
     def update(mut self, first: Int, matrices: List[Mat4], materials: List[Int]) -> Bool:
         if first < 0 or first > len(self.matrices) - len(matrices):
@@ -53,7 +53,7 @@ struct InstanceBatch(Copyable, Movable):
         return (lower, upper)
 
     def extract(mut self, mut dst: RenderWorld, root: UInt64, parent: Mat4, mesh: Int, default_material: Int, shadows: Bool):
-        var has_previous = self.last_frame != UInt64.MAX and self.last_frame + 1 == dst.frame_number
+        var has_previous = self.last_frame != UInt64.max and self.last_frame + 1 == dst.frame_number
         self.last_frame = dst.frame_number
         dst.instances.append(RenderInstancePacket(
             root, mesh, parent, parent, default_material, cast_shadows=shadows,

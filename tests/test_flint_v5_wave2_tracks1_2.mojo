@@ -106,14 +106,14 @@ def test_hot_reload_live_pod_migration_table_and_sparse() raises:
 
     var out1 = world.get_raw_ptr(e1, tid)
     assert_true(out1 != 0)
-    assert_equal(Pointer[Int32, ImmutAnyOrigin](unsafe_from_address=out1)[unsafe_offset=0], Int32(420))
-    assert_true(abs(Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=out1 + 4)[unsafe_offset=0]) < Float32(1e-6))
-    assert_true(abs(Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=out1 + 8)[unsafe_offset=0] - Float32(87.5)) < Float32(1e-5))
+    assert_equal(Pointer[Int32, ImmAnyOrigin](unsafe_from_address=out1)[unsafe_offset=0], Int32(420))
+    assert_true(abs(Pointer[Float32, ImmAnyOrigin](unsafe_from_address=out1 + 4)[unsafe_offset=0]) < Float32(1e-6))
+    assert_true(abs(Pointer[Float32, ImmAnyOrigin](unsafe_from_address=out1 + 8)[unsafe_offset=0] - Float32(87.5)) < Float32(1e-5))
 
     var out2 = world.get_raw_ptr(e2, tid)
     assert_true(out2 != 0)
-    assert_equal(Pointer[Int32, ImmutAnyOrigin](unsafe_from_address=out2)[unsafe_offset=0], Int32(99))
-    assert_true(abs(Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=out2 + 8)[unsafe_offset=0] - Float32(12.25)) < Float32(1e-5))
+    assert_equal(Pointer[Int32, ImmAnyOrigin](unsafe_from_address=out2)[unsafe_offset=0], Int32(99))
+    assert_true(abs(Pointer[Float32, ImmAnyOrigin](unsafe_from_address=out2 + 8)[unsafe_offset=0] - Float32(12.25)) < Float32(1e-5))
 
     # 2. SPARSE storage migration
     var sv1 = PodComponentSchema("StatusTag", 8, 4, STORAGE_SPARSE)
@@ -137,9 +137,9 @@ def test_hot_reload_live_pod_migration_table_and_sparse() raises:
     assert_equal(reg.migration_count, 2)
     var sout = world.get_raw_ptr(e1, stid)
     assert_true(sout != 0)
-    assert_equal(Pointer[Int32, ImmutAnyOrigin](unsafe_from_address=sout)[unsafe_offset=0], Int32(7))
-    assert_true(abs(Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=sout + 4)[unsafe_offset=0] - Float32(3.5)) < Float32(1e-5))
-    assert_true(abs(Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=sout + 8)[unsafe_offset=0]) < Float32(1e-6))
+    assert_equal(Pointer[Int32, ImmAnyOrigin](unsafe_from_address=sout)[unsafe_offset=0], Int32(7))
+    assert_true(abs(Pointer[Float32, ImmAnyOrigin](unsafe_from_address=sout + 4)[unsafe_offset=0] - Float32(3.5)) < Float32(1e-5))
+    assert_true(abs(Pointer[Float32, ImmAnyOrigin](unsafe_from_address=sout + 8)[unsafe_offset=0]) < Float32(1e-6))
     print("[PASS] test_hot_reload_live_pod_migration_table_and_sparse")
 
 

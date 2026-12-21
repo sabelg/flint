@@ -99,7 +99,7 @@ struct _DwCtx(Movable):
 
 
 def _dw_worker(ctx_addr: Int, job: Int):
-    var c = Pointer[_DwCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)
+    var c = Pointer[_DwCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)
     ref g = c[].g
     var row_jobs = (g.ho + c[].rows - 1) // c[].rows
     var plane = job // row_jobs              # (batch, out channel)
@@ -192,7 +192,7 @@ struct _ColCtx(Movable):
 
 def _col_worker(ctx_addr: Int, job: Int):
     """Row `job` of the im2col block: tap (ci, ky, kx) over the block's output pixels."""
-    var c = Pointer[_ColCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)
+    var c = Pointer[_ColCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)
     ref g = c[].g
     var taps = g.kh * g.kw
     var ci = job // taps
@@ -227,7 +227,7 @@ struct _BiasCtx(Movable):
 
 
 def _bias_worker(ctx_addr: Int, job: Int):
-    var c = Pointer[_BiasCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)
+    var c = Pointer[_BiasCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)
     var bv = fptr_at(c[].b).unsafe_offset(job % c[].cout).unsafe_load[alignment=1]()
     var po = fptr_at(c[].o + job * c[].plane * 4)
     var bb = _V(bv)
@@ -326,7 +326,7 @@ struct _TCtx(Movable):
 
 def _transpose_worker(ctx_addr: Int, job: Int):
     """dst [cols, rows] = src [rows, cols]^T for a band of source rows."""
-    var c = Pointer[_TCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)
+    var c = Pointer[_TCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)
     var r0 = job * c[].per
     var r1 = min(c[].rows, r0 + c[].per)
     var ps = fptr_at(c[].src)

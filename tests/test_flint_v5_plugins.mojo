@@ -2730,7 +2730,7 @@ def test_m3a_nav_plugin_lifecycle_and_overlay() raises:
     var has_nav_sys = False
     ref fixed_sys = app.schedule.stages[STAGE_FIXED_UPDATE].systems
     for i in range(len(fixed_sys)):
-        if String(fixed_sys[i].name).find("nav") >= 0:
+        if String(fixed_sys[i].name).find("nav").or_else(-1) >= 0:
             has_nav_sys = True
             break
     assert_true(has_nav_sys)

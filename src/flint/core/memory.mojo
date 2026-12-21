@@ -194,7 +194,7 @@ def memory_base() -> Int:
     var v = Int(
         Pointer[Atomic[Int64], origin=MutAnyOrigin](unsafe_from_address=ctrl)[
             unsafe_offset=0
-        ].load[ordering=Ordering.ACQUIRE]()
+        ].load[ordering=Ordering.acquire]()
     )
     return v if v > 1 else 0
 
@@ -224,7 +224,7 @@ def memory_ready() -> Bool:
     var base = memory_base()
     if base == 0:
         return False
-    var magic = Int(_mem_word_at(base, W_MAGIC)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
+    var magic = Int(_mem_word_at(base, W_MAGIC)[unsafe_offset=0].load[ordering=Ordering.acquire]())
     return magic == MEMORY_MAGIC or magic == 0
 
 
@@ -236,28 +236,28 @@ def memory_install() -> Bool:
     var active_ptr = Pointer[Atomic[Int64], origin=MutAnyOrigin](unsafe_from_address=ctrl)
     var backing_ptr = Pointer[Atomic[Int64], origin=MutAnyOrigin](unsafe_from_address=ctrl + 8)
     while True:
-        var cur = Int(active_ptr[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
+        var cur = Int(active_ptr[unsafe_offset=0].load[ordering=Ordering.acquire]())
         if cur > 1:
-            var magic = Int(_mem_word_at(cur, W_MAGIC)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
+            var magic = Int(_mem_word_at(cur, W_MAGIC)[unsafe_offset=0].load[ordering=Ordering.acquire]())
             return magic == MEMORY_MAGIC or magic == 0
         if cur == 1:
             continue
         var expected = Int64(0)
         if active_ptr[unsafe_offset=0].compare_exchange[
-            failure_ordering=Ordering.RELAXED, success_ordering=Ordering.SEQUENTIAL
+            failure_ordering=Ordering.relaxed, success_ordering=Ordering.sequential
         ](expected, Int64(1)):
-            var blk = Int(backing_ptr[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
+            var blk = Int(backing_ptr[unsafe_offset=0].load[ordering=Ordering.acquire]())
             if blk == 0:
                 blk = external_call["aligned_alloc", Int](Int(64), Int(MEMORY_BYTES))
                 if blk == 0:
-                    active_ptr[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int64(0))
+                    active_ptr[unsafe_offset=0].store[ordering=Ordering.release](Int64(0))
                     return False
-                backing_ptr[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int64(blk))
+                backing_ptr[unsafe_offset=0].store[ordering=Ordering.release](Int64(blk))
             var p = Pointer[Int64, origin=MutAnyOrigin](unsafe_from_address=blk)
             for i in range(MEMORY_BYTES // 8):
                 p[unsafe_offset=i] = 0
-            _mem_word_at(blk, W_MAGIC)[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int64(MEMORY_MAGIC))
-            active_ptr[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int64(blk))
+            _mem_word_at(blk, W_MAGIC)[unsafe_offset=0].store[ordering=Ordering.release](Int64(MEMORY_MAGIC))
+            active_ptr[unsafe_offset=0].store[ordering=Ordering.release](Int64(blk))
             return True
 
 
@@ -269,21 +269,21 @@ def memory_shutdown():
         return
     var active_ptr = Pointer[Atomic[Int64], origin=MutAnyOrigin](unsafe_from_address=ctrl)
     while True:
-        var cur = active_ptr[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()
+        var cur = active_ptr[unsafe_offset=0].load[ordering=Ordering.acquire]()
         if cur == 0:
             return
         if cur == 1:
             continue
         var expected = cur
         if active_ptr[unsafe_offset=0].compare_exchange[
-            failure_ordering=Ordering.RELAXED, success_ordering=Ordering.SEQUENTIAL
+            failure_ordering=Ordering.relaxed, success_ordering=Ordering.sequential
         ](expected, Int64(0)):
             return
 
 
 @always_inline
 def _raise_peak_at(base_addr: Int, offset: Int, value: Int):
-    """peak = max(peak, value), from any thread."""
+    """`peak` = max(peak, value), from any thread."""
     var w = Pointer[Atomic[Int64], origin=MutAnyOrigin](unsafe_from_address=base_addr + offset)
     while True:
         var peak = w[unsafe_offset=0].load()
@@ -295,7 +295,7 @@ def _raise_peak_at(base_addr: Int, offset: Int, value: Int):
 
 @always_inline
 def raise_peak(offset: Int, value: Int):
-    """peak = max(peak, value), from any thread."""
+    """`peak` = max(peak, value), from any thread."""
     var base_addr = memory_base()
     if base_addr != 0:
         _raise_peak_at(base_addr, offset, value)
@@ -826,7 +826,7 @@ def _init_slab_live_table() -> Int:
     var mem = _mmap_anon(_OS_PAGE_BYTES)
     if mem != 0:
         Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=mem)[unsafe_offset=0].store[
-            ordering=Ordering.RELEASE
+            ordering=Ordering.release
         ](Int64(1))
     return mem
 
@@ -852,7 +852,7 @@ def _slab_register_alloc_id() -> Int64:
         aid = 1
     var slot = Int(aid & Int64(_SLAB_LIVE_TABLE_SLOTS - 1))
     Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=base + (1 + slot) * 8)[unsafe_offset=0].store[
-        ordering=Ordering.RELEASE
+        ordering=Ordering.release
     ](aid)
     return aid
 
@@ -868,7 +868,7 @@ def _slab_unregister_alloc_id(aid: Int64):
     var expected = aid
     _ = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=base + (1 + slot) * 8)[
         unsafe_offset=0
-    ].compare_exchange[failure_ordering=Ordering.RELAXED, success_ordering=Ordering.RELEASE](expected, Int64(0))
+    ].compare_exchange[failure_ordering=Ordering.relaxed, success_ordering=Ordering.release](expected, Int64(0))
 
 
 @always_inline
@@ -882,7 +882,7 @@ def _slab_alloc_id_is_live(aid: Int64) -> Bool:
     return (
         Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=base + (1 + slot) * 8)[
             unsafe_offset=0
-        ].load[ordering=Ordering.ACQUIRE]()
+        ].load[ordering=Ordering.acquire]()
         == aid
     )
 
@@ -968,7 +968,7 @@ def _spin_lock_word(word_ptr: Pointer[Atomic[Int64], MutAnyOrigin]):
     while True:
         var expected = Int64(0)
         if word_ptr[unsafe_offset=0].compare_exchange[
-            failure_ordering=Ordering.RELAXED, success_ordering=Ordering.ACQUIRE
+            failure_ordering=Ordering.relaxed, success_ordering=Ordering.acquire
         ](expected, Int64(1)):
             return
         os_yield_thread()
@@ -976,7 +976,7 @@ def _spin_lock_word(word_ptr: Pointer[Atomic[Int64], MutAnyOrigin]):
 
 @always_inline
 def _spin_unlock_word(word_ptr: Pointer[Atomic[Int64], MutAnyOrigin]):
-    word_ptr[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int64(0))
+    word_ptr[unsafe_offset=0].store[ordering=Ordering.release](Int64(0))
 
 
 struct SlabAllocatorView(Copyable, Movable):
@@ -1014,18 +1014,18 @@ struct SlabAllocatorView(Copyable, Movable):
         var page = _mmap_anon(page_bytes)
         if page == 0:
             return False
-        var tag = Int(self._meta_word(_SLAB_META_TAG)[unsafe_offset=0].load[ordering=Ordering.RELAXED]())
+        var tag = Int(self._meta_word(_SLAB_META_TAG)[unsafe_offset=0].load[ordering=Ordering.relaxed]())
         mem_add(tag, page_bytes, 1)
 
         var mlock = self._meta_word(_SLAB_META_LOCK)
         _spin_lock_word(mlock)
-        var old_page_head = self._meta_word(_SLAB_META_PAGE_HEAD)[unsafe_offset=0].load[ordering=Ordering.RELAXED]()
+        var old_page_head = self._meta_word(_SLAB_META_PAGE_HEAD)[unsafe_offset=0].load[ordering=Ordering.relaxed]()
         var phdr = Pointer[Int64, MutAnyOrigin](unsafe_from_address=page)
         phdr[unsafe_offset=0] = old_page_head
         phdr[unsafe_offset=1] = Int64(page_bytes)
         phdr[unsafe_offset=2] = Int64(cls)
         phdr[unsafe_offset=3] = 0
-        self._meta_word(_SLAB_META_PAGE_HEAD)[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int64(page))
+        self._meta_word(_SLAB_META_PAGE_HEAD)[unsafe_offset=0].store[ordering=Ordering.release](Int64(page))
         _ = self._meta_word(_SLAB_META_PAGE_COUNT)[unsafe_offset=0].fetch_add(1)
         _ = self._meta_word(_SLAB_META_MAPPED_BYTES)[unsafe_offset=0].fetch_add(Int64(page_bytes))
         _spin_unlock_word(mlock)
@@ -1037,7 +1037,7 @@ struct SlabAllocatorView(Copyable, Movable):
         if count <= 0:
             return False
 
-        var head = Int(self._class_word(cls, _SLAB_CL_HEAD)[unsafe_offset=0].load[ordering=Ordering.RELAXED]())
+        var head = Int(self._class_word(cls, _SLAB_CL_HEAD)[unsafe_offset=0].load[ordering=Ordering.relaxed]())
         var base = page + _SLAB_PAGE_HDR_BYTES
         for i in range(count - 1, -1, -1):
             var slot_addr = base + i * stride
@@ -1047,7 +1047,7 @@ struct SlabAllocatorView(Copyable, Movable):
             var user_ptr = slot_addr + _SLAB_SLOT_HDR_BYTES
             Pointer[Int64, MutAnyOrigin](unsafe_from_address=user_ptr)[unsafe_offset=0] = Int64(head)
             head = user_ptr
-        self._class_word(cls, _SLAB_CL_HEAD)[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int64(head))
+        self._class_word(cls, _SLAB_CL_HEAD)[unsafe_offset=0].store[ordering=Ordering.release](Int64(head))
         _ = self._class_word(cls, _SLAB_CL_PAGES)[unsafe_offset=0].fetch_add(1)
         _ = self._class_word(cls, _SLAB_CL_FREE)[unsafe_offset=0].fetch_add(Int64(count))
         return True
@@ -1057,9 +1057,9 @@ struct SlabAllocatorView(Copyable, Movable):
             return
         var lck = self._class_word(cls, _SLAB_CL_LOCK)
         _spin_lock_word(lck)
-        var head = self._class_word(cls, _SLAB_CL_HEAD)[unsafe_offset=0].load[ordering=Ordering.RELAXED]()
+        var head = self._class_word(cls, _SLAB_CL_HEAD)[unsafe_offset=0].load[ordering=Ordering.relaxed]()
         Pointer[Int64, MutAnyOrigin](unsafe_from_address=chain_tail)[unsafe_offset=0] = head
-        self._class_word(cls, _SLAB_CL_HEAD)[unsafe_offset=0].store[ordering=Ordering.RELAXED](Int64(chain_head))
+        self._class_word(cls, _SLAB_CL_HEAD)[unsafe_offset=0].store[ordering=Ordering.relaxed](Int64(chain_head))
         _ = self._class_word(cls, _SLAB_CL_FREE)[unsafe_offset=0].fetch_add(Int64(count))
         _spin_unlock_word(lck)
         _ = self._stat_word(_SLAB_STAT_TCACHE_FLUSHES)[unsafe_offset=0].fetch_add(1)
@@ -1077,13 +1077,13 @@ struct SlabAllocatorView(Copyable, Movable):
             var shdr = Pointer[UInt64, MutAnyOrigin](unsafe_from_address=raw)
             shdr[unsafe_offset=0] = _SLAB_MAGIC_LARGE
             shdr[unsafe_offset=1] = UInt64(total)
-            var tag = Int(self._meta_word(_SLAB_META_TAG)[unsafe_offset=0].load[ordering=Ordering.RELAXED]())
+            var tag = Int(self._meta_word(_SLAB_META_TAG)[unsafe_offset=0].load[ordering=Ordering.relaxed]())
             mem_add(tag, total, 1)
             _ = self._meta_word(_SLAB_META_LARGE_BYTES)[unsafe_offset=0].fetch_add(Int64(total))
             _ = self._meta_word(_SLAB_META_LARGE_COUNT)[unsafe_offset=0].fetch_add(1)
             return raw + _SLAB_SLOT_HDR_BYTES
 
-        var aid = self._meta_word(_SLAB_META_ALLOC_ID)[unsafe_offset=0].load[ordering=Ordering.RELAXED]()
+        var aid = self._meta_word(_SLAB_META_ALLOC_ID)[unsafe_offset=0].load[ordering=Ordering.relaxed]()
         var rec = _get_or_create_worker_tls_record()
         if rec != 0 and aid > 0:
             var cached_ptr = _tls_tcache_try_pop(rec, self.ctrl_addr, aid, cls)
@@ -1100,12 +1100,12 @@ struct SlabAllocatorView(Copyable, Movable):
         # TCache miss: lock class once and pop a batch into this thread's TLS magazine.
         var lck = self._class_word(cls, _SLAB_CL_LOCK)
         _spin_lock_word(lck)
-        var head = Int(self._class_word(cls, _SLAB_CL_HEAD)[unsafe_offset=0].load[ordering=Ordering.RELAXED]())
+        var head = Int(self._class_word(cls, _SLAB_CL_HEAD)[unsafe_offset=0].load[ordering=Ordering.relaxed]())
         if head == 0:
             if not self._refill_class_locked(cls):
                 _spin_unlock_word(lck)
                 return 0
-            head = Int(self._class_word(cls, _SLAB_CL_HEAD)[unsafe_offset=0].load[ordering=Ordering.RELAXED]())
+            head = Int(self._class_word(cls, _SLAB_CL_HEAD)[unsafe_offset=0].load[ordering=Ordering.relaxed]())
         var result = head
         var nxt = Int(Pointer[Int64, MutAnyOrigin](unsafe_from_address=result)[unsafe_offset=0])
         var popped = 1
@@ -1124,7 +1124,7 @@ struct SlabAllocatorView(Copyable, Movable):
                 stash_head = item
                 stash_cnt += 1
                 popped += 1
-        self._class_word(cls, _SLAB_CL_HEAD)[unsafe_offset=0].store[ordering=Ordering.RELAXED](Int64(nxt))
+        self._class_word(cls, _SLAB_CL_HEAD)[unsafe_offset=0].store[ordering=Ordering.relaxed](Int64(nxt))
         var shdr = Pointer[UInt64, MutAnyOrigin](unsafe_from_address=result - _SLAB_SLOT_HDR_BYTES)
         shdr[unsafe_offset=0] = _SLAB_MAGIC_LIVE | UInt64(cls)
         _ = self._class_word(cls, _SLAB_CL_LIVE)[unsafe_offset=0].fetch_add(1)
@@ -1144,7 +1144,7 @@ struct SlabAllocatorView(Copyable, Movable):
         acquisition (#020). Returns the number of slots moved into TLS."""
         if self.ctrl_addr == 0 or cls < 0 or cls >= SLAB_TOTAL_CLASS_COUNT:
             return 0
-        var aid = self._meta_word(_SLAB_META_ALLOC_ID)[unsafe_offset=0].load[ordering=Ordering.RELAXED]()
+        var aid = self._meta_word(_SLAB_META_ALLOC_ID)[unsafe_offset=0].load[ordering=Ordering.relaxed]()
         var rec = _get_or_create_worker_tls_record()
         if rec == 0 or aid <= 0:
             return 0
@@ -1160,12 +1160,12 @@ struct SlabAllocatorView(Copyable, Movable):
 
         var lck = self._class_word(cls, _SLAB_CL_LOCK)
         _spin_lock_word(lck)
-        var head = Int(self._class_word(cls, _SLAB_CL_HEAD)[unsafe_offset=0].load[ordering=Ordering.RELAXED]())
+        var head = Int(self._class_word(cls, _SLAB_CL_HEAD)[unsafe_offset=0].load[ordering=Ordering.relaxed]())
         if head == 0:
             if not self._refill_class_locked(cls):
                 _spin_unlock_word(lck)
                 return 0
-            head = Int(self._class_word(cls, _SLAB_CL_HEAD)[unsafe_offset=0].load[ordering=Ordering.RELAXED]())
+            head = Int(self._class_word(cls, _SLAB_CL_HEAD)[unsafe_offset=0].load[ordering=Ordering.relaxed]())
         var stash_head = 0
         var stash_cnt = 0
         var cur = head
@@ -1175,7 +1175,7 @@ struct SlabAllocatorView(Copyable, Movable):
             Pointer[Int64, MutAnyOrigin](unsafe_from_address=item)[unsafe_offset=0] = Int64(stash_head)
             stash_head = item
             stash_cnt += 1
-        self._class_word(cls, _SLAB_CL_HEAD)[unsafe_offset=0].store[ordering=Ordering.RELAXED](Int64(cur))
+        self._class_word(cls, _SLAB_CL_HEAD)[unsafe_offset=0].store[ordering=Ordering.relaxed](Int64(cur))
         if stash_cnt > 0:
             _ = self._class_word(cls, _SLAB_CL_FREE)[unsafe_offset=0].fetch_sub(Int64(stash_cnt))
         _spin_unlock_word(lck)
@@ -1201,7 +1201,7 @@ struct SlabAllocatorView(Copyable, Movable):
                 got += 1
             return got
 
-        var aid = self._meta_word(_SLAB_META_ALLOC_ID)[unsafe_offset=0].load[ordering=Ordering.RELAXED]()
+        var aid = self._meta_word(_SLAB_META_ALLOC_ID)[unsafe_offset=0].load[ordering=Ordering.relaxed]()
         var rec = _get_or_create_worker_tls_record()
         if rec == 0 or aid <= 0:
             var got = 0
@@ -1263,7 +1263,7 @@ struct SlabAllocatorView(Copyable, Movable):
         if tag_word_val == _SLAB_MAGIC_LARGE:
             var total = Int(shdr[unsafe_offset=1])
             shdr[unsafe_offset=0] = 0
-            var tag = Int(self._meta_word(_SLAB_META_TAG)[unsafe_offset=0].load[ordering=Ordering.RELAXED]())
+            var tag = Int(self._meta_word(_SLAB_META_TAG)[unsafe_offset=0].load[ordering=Ordering.relaxed]())
             mem_add(tag, -total, -1)
             _ = self._meta_word(_SLAB_META_LARGE_BYTES)[unsafe_offset=0].fetch_sub(Int64(total))
             _ = self._meta_word(_SLAB_META_LARGE_COUNT)[unsafe_offset=0].fetch_sub(1)
@@ -1280,12 +1280,12 @@ struct SlabAllocatorView(Copyable, Movable):
         var expected = Int64(tag_word_val)
         var freed_tag = Int64(_SLAB_MAGIC_FREE | UInt64(cls))
         if not tag_atom[unsafe_offset=0].compare_exchange[
-            failure_ordering=Ordering.RELAXED, success_ordering=Ordering.SEQUENTIAL
+            failure_ordering=Ordering.relaxed, success_ordering=Ordering.sequential
         ](expected, freed_tag):
             return False
         _ = self._class_word(cls, _SLAB_CL_LIVE)[unsafe_offset=0].fetch_sub(1)
 
-        var aid = self._meta_word(_SLAB_META_ALLOC_ID)[unsafe_offset=0].load[ordering=Ordering.RELAXED]()
+        var aid = self._meta_word(_SLAB_META_ALLOC_ID)[unsafe_offset=0].load[ordering=Ordering.relaxed]()
         var rec = _get_or_create_worker_tls_record()
         var tslot = _tls_tcache_bind_slot(rec, self.ctrl_addr, aid) if (rec != 0 and aid > 0) else -1
         if tslot >= 0:
@@ -1303,9 +1303,9 @@ struct SlabAllocatorView(Copyable, Movable):
 
         var lck = self._class_word(cls, _SLAB_CL_LOCK)
         _spin_lock_word(lck)
-        var head = self._class_word(cls, _SLAB_CL_HEAD)[unsafe_offset=0].load[ordering=Ordering.RELAXED]()
+        var head = self._class_word(cls, _SLAB_CL_HEAD)[unsafe_offset=0].load[ordering=Ordering.relaxed]()
         Pointer[Int64, MutAnyOrigin](unsafe_from_address=ptr)[unsafe_offset=0] = head
-        self._class_word(cls, _SLAB_CL_HEAD)[unsafe_offset=0].store[ordering=Ordering.RELAXED](Int64(ptr))
+        self._class_word(cls, _SLAB_CL_HEAD)[unsafe_offset=0].store[ordering=Ordering.relaxed](Int64(ptr))
         _ = self._class_word(cls, _SLAB_CL_FREE)[unsafe_offset=0].fetch_add(1)
         _spin_unlock_word(lck)
         return True
@@ -1324,8 +1324,8 @@ struct SlabPageAllocator(Movable):
         self.ctrl_addr = ctrl
         if ctrl != 0:
             var aid = _slab_register_alloc_id()
-            self._meta_word(_SLAB_META_TAG)[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int64(tag))
-            self._meta_word(_SLAB_META_ALLOC_ID)[unsafe_offset=0].store[ordering=Ordering.RELEASE](aid)
+            self._meta_word(_SLAB_META_TAG)[unsafe_offset=0].store[ordering=Ordering.release](Int64(tag))
+            self._meta_word(_SLAB_META_ALLOC_ID)[unsafe_offset=0].store[ordering=Ordering.release](aid)
 
     def __init__(out self, *, deinit move: Self):
         self.ctrl_addr = move.ctrl_addr
@@ -1361,11 +1361,11 @@ struct SlabPageAllocator(Movable):
         var ctrl = self.ctrl_addr
         if ctrl == 0:
             return
-        var aid = self._meta_word(_SLAB_META_ALLOC_ID)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()
+        var aid = self._meta_word(_SLAB_META_ALLOC_ID)[unsafe_offset=0].load[ordering=Ordering.acquire]()
         _slab_unregister_alloc_id(aid)
         _tls_tcache_discard_for_alloc_id(aid)
-        var tag = Int(self._meta_word(_SLAB_META_TAG)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
-        var page = Int(self._meta_word(_SLAB_META_PAGE_HEAD)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
+        var tag = Int(self._meta_word(_SLAB_META_TAG)[unsafe_offset=0].load[ordering=Ordering.acquire]())
+        var page = Int(self._meta_word(_SLAB_META_PAGE_HEAD)[unsafe_offset=0].load[ordering=Ordering.acquire]())
         while page != 0:
             var hdr = Pointer[Int64, MutAnyOrigin](unsafe_from_address=page)
             var nxt = Int(hdr[unsafe_offset=0])
@@ -1393,9 +1393,9 @@ struct SlabPageAllocator(Movable):
     def live_allocations(self) -> Int:
         if self.ctrl_addr == 0:
             return 0
-        var total = Int(self._meta_word(_SLAB_META_LARGE_COUNT)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
+        var total = Int(self._meta_word(_SLAB_META_LARGE_COUNT)[unsafe_offset=0].load[ordering=Ordering.acquire]())
         for c in range(SLAB_TOTAL_CLASS_COUNT):
-            total += Int(self._class_word(c, _SLAB_CL_LIVE)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
+            total += Int(self._class_word(c, _SLAB_CL_LIVE)[unsafe_offset=0].load[ordering=Ordering.acquire]())
         return total
 
     def total_allocations(self) -> Int:
@@ -1403,28 +1403,28 @@ struct SlabPageAllocator(Movable):
             return 0
         var total = 0
         for c in range(SLAB_TOTAL_CLASS_COUNT):
-            total += Int(self._class_word(c, _SLAB_CL_TOTAL)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
+            total += Int(self._class_word(c, _SLAB_CL_TOTAL)[unsafe_offset=0].load[ordering=Ordering.acquire]())
         return total
 
     def mapped_pages(self) -> Int:
         if self.ctrl_addr == 0:
             return 0
-        return Int(self._meta_word(_SLAB_META_PAGE_COUNT)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
+        return Int(self._meta_word(_SLAB_META_PAGE_COUNT)[unsafe_offset=0].load[ordering=Ordering.acquire]())
 
     def mapped_bytes(self) -> Int:
         if self.ctrl_addr == 0:
             return 0
-        return Int(self._meta_word(_SLAB_META_MAPPED_BYTES)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
+        return Int(self._meta_word(_SLAB_META_MAPPED_BYTES)[unsafe_offset=0].load[ordering=Ordering.acquire]())
 
     def tcache_hits(self) -> Int:
         if self.ctrl_addr == 0:
             return 0
-        return Int(self._stat_word(_SLAB_STAT_TCACHE_HITS)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
+        return Int(self._stat_word(_SLAB_STAT_TCACHE_HITS)[unsafe_offset=0].load[ordering=Ordering.acquire]())
 
     def tcache_refills(self) -> Int:
         if self.ctrl_addr == 0:
             return 0
-        return Int(self._stat_word(_SLAB_STAT_TCACHE_REFILLS)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
+        return Int(self._stat_word(_SLAB_STAT_TCACHE_REFILLS)[unsafe_offset=0].load[ordering=Ordering.acquire]())
 
     def refill_tls_class(self, bytes: Int, max_batch: Int = 0) -> Int:
         var cls = _slab_class_for(bytes)
@@ -1438,7 +1438,7 @@ struct SlabPageAllocator(Movable):
     def medium_allocations(self) -> Int:
         if self.ctrl_addr == 0:
             return 0
-        return Int(self._stat_word(_SLAB_STAT_MED_ALLOCS)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
+        return Int(self._stat_word(_SLAB_STAT_MED_ALLOCS)[unsafe_offset=0].load[ordering=Ordering.acquire]())
 
 
 # ---------------------------------------------------------------------------
@@ -1885,7 +1885,7 @@ def _get_or_create_worker_tls_record() -> Int:
     words[unsafe_offset=3] = -1   # profiler_ring_slot
     words[unsafe_offset=4] = 0    # scratch_epoch
     var arena_ptr = Pointer[ScratchArena, MutAnyOrigin](unsafe_from_address=rec + _TLS_REC_ARENA_OFF)
-    __get_address_as_uninit_lvalue(arena_ptr._mlir_value) = ScratchArena(SCRATCH_DEFAULT_BYTES, MEM_FRAME)
+    arena_ptr.unsafe_write(ScratchArena(SCRATCH_DEFAULT_BYTES, MEM_FRAME))
     _os_tls_set(key, rec)
     return rec
 
@@ -1984,7 +1984,7 @@ def tls_scratch_save() -> Tuple[Int, Int, Int]:
     ]
     var cur = arena.cur_blk
     var cur_used = (
-        Int(Pointer[Int64, ImmutAnyOrigin](unsafe_from_address=cur)[unsafe_offset=2])
+        Int(Pointer[Int64, ImmAnyOrigin](unsafe_from_address=cur)[unsafe_offset=2])
         if cur != 0
         else _SCRATCH_BLK_HDR_BYTES
     )
@@ -2206,8 +2206,8 @@ struct _FlintHeapState(Movable):
         for tag in range(MEM_TAGS):
             if self.lock_addr != 0:
                 var t1_off = _FH_T1_TAG_BASE + tag * _FH_T1_TAG_STRIDE
-                var t1_live = Int(_fh_atomic_word(self.lock_addr, t1_off + _FH_T1_LIVE_OFF)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
-                var t1_cnt = Int(_fh_atomic_word(self.lock_addr, t1_off + _FH_T1_COUNT_OFF)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
+                var t1_live = Int(_fh_atomic_word(self.lock_addr, t1_off + _FH_T1_LIVE_OFF)[unsafe_offset=0].load[ordering=Ordering.acquire]())
+                var t1_cnt = Int(_fh_atomic_word(self.lock_addr, t1_off + _FH_T1_COUNT_OFF)[unsafe_offset=0].load[ordering=Ordering.acquire]())
                 if t1_live > 0 or t1_cnt > 0:
                     mem_add(tag, -max(0, t1_live), -max(0, t1_cnt))
             if self.tier2_tag_live[tag] > 0 or self.tier2_tag_count[tag] > 0:
@@ -2281,55 +2281,55 @@ struct FlintHeap(Movable):
     def live_bytes(self) -> Int:
         if self._lock_addr == 0:
             return 0
-        return max(0, Int(_fh_atomic_word(self._lock_addr, _FH_LIVE_BYTES_OFF)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()))
+        return max(0, Int(_fh_atomic_word(self._lock_addr, _FH_LIVE_BYTES_OFF)[unsafe_offset=0].load[ordering=Ordering.acquire]()))
 
     def peak_bytes(self) -> Int:
         if self._lock_addr == 0:
             return 0
-        return max(0, Int(_fh_atomic_word(self._lock_addr, _FH_PEAK_BYTES_OFF)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()))
+        return max(0, Int(_fh_atomic_word(self._lock_addr, _FH_PEAK_BYTES_OFF)[unsafe_offset=0].load[ordering=Ordering.acquire]()))
 
     def slab_allocs(self) -> Int:
         if self._lock_addr == 0:
             return 0
-        return Int(_fh_atomic_word(self._lock_addr, _FH_SLAB_ALLOCS_OFF)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
+        return Int(_fh_atomic_word(self._lock_addr, _FH_SLAB_ALLOCS_OFF)[unsafe_offset=0].load[ordering=Ordering.acquire]())
 
     def offset_allocs(self) -> Int:
         if self._lock_addr == 0:
             return 0
-        return Int(_fh_atomic_word(self._lock_addr, _FH_OFFSET_ALLOCS_OFF)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
+        return Int(_fh_atomic_word(self._lock_addr, _FH_OFFSET_ALLOCS_OFF)[unsafe_offset=0].load[ordering=Ordering.acquire]())
 
     def large_allocs(self) -> Int:
         if self._lock_addr == 0:
             return 0
-        return Int(_fh_atomic_word(self._lock_addr, _FH_LARGE_ALLOCS_OFF)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
+        return Int(_fh_atomic_word(self._lock_addr, _FH_LARGE_ALLOCS_OFF)[unsafe_offset=0].load[ordering=Ordering.acquire]())
 
     def tier1_live_bytes(self, tag: Int) -> Int:
         """Lock-free live Tier-1 (`SlabPageAllocator`) bytes currently allocated under `tag` (#020)."""
         if self._lock_addr == 0 or tag < 0 or tag >= MEM_TAGS:
             return 0
         var off = _FH_T1_TAG_BASE + tag * _FH_T1_TAG_STRIDE + _FH_T1_LIVE_OFF
-        return max(0, Int(_fh_atomic_word(self._lock_addr, off)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()))
+        return max(0, Int(_fh_atomic_word(self._lock_addr, off)[unsafe_offset=0].load[ordering=Ordering.acquire]()))
 
     def tier1_peak_bytes(self, tag: Int) -> Int:
         """Lock-free peak Tier-1 (`SlabPageAllocator`) bytes observed under `tag` (#020)."""
         if self._lock_addr == 0 or tag < 0 or tag >= MEM_TAGS:
             return 0
         var off = _FH_T1_TAG_BASE + tag * _FH_T1_TAG_STRIDE + _FH_T1_PEAK_OFF
-        return max(0, Int(_fh_atomic_word(self._lock_addr, off)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()))
+        return max(0, Int(_fh_atomic_word(self._lock_addr, off)[unsafe_offset=0].load[ordering=Ordering.acquire]()))
 
     def tier1_allocs(self, tag: Int) -> Int:
         """Lock-free cumulative Tier-1 (`SlabPageAllocator`) allocation count under `tag` (#020)."""
         if self._lock_addr == 0 or tag < 0 or tag >= MEM_TAGS:
             return 0
         var off = _FH_T1_TAG_BASE + tag * _FH_T1_TAG_STRIDE + _FH_T1_ALLOCS_OFF
-        return Int(_fh_atomic_word(self._lock_addr, off)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
+        return Int(_fh_atomic_word(self._lock_addr, off)[unsafe_offset=0].load[ordering=Ordering.acquire]())
 
     def tier1_live_count(self, tag: Int) -> Int:
         """Lock-free live Tier-1 (`SlabPageAllocator`) allocation count under `tag` (#020)."""
         if self._lock_addr == 0 or tag < 0 or tag >= MEM_TAGS:
             return 0
         var off = _FH_T1_TAG_BASE + tag * _FH_T1_TAG_STRIDE + _FH_T1_COUNT_OFF
-        return max(0, Int(_fh_atomic_word(self._lock_addr, off)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()))
+        return max(0, Int(_fh_atomic_word(self._lock_addr, off)[unsafe_offset=0].load[ordering=Ordering.acquire]()))
 
     def tag_live_bytes(self, tag: Int) -> Int:
         """Live bytes allocated under `tag` across ALL 3 tiers (Tier-1 Slab + Tier-2 Offset + Tier-3 Large) (#020)."""
@@ -2550,7 +2550,7 @@ struct FlintHeap(Movable):
         """Identifies the tier of `ptr` directly from its 16-byte inline header (zero hash lookup)."""
         if ptr <= _FLINT_HEAP_HDR_BYTES:
             return FLINT_HEAP_TIER_NONE
-        var hdr0 = Pointer[UInt64, ImmutAnyOrigin](unsafe_from_address=ptr - _FLINT_HEAP_HDR_BYTES)[unsafe_offset=0]
+        var hdr0 = Pointer[UInt64, ImmAnyOrigin](unsafe_from_address=ptr - _FLINT_HEAP_HDR_BYTES)[unsafe_offset=0]
         if (hdr0 & _SLAB_MAGIC_MASK) == _SLAB_MAGIC_LIVE:
             return FLINT_HEAP_TIER_SLAB
         if (hdr0 & _FLINT_HEAP_HDR_MASK) == _FLINT_HEAP_HDR_MAGIC:
@@ -2681,7 +2681,7 @@ def _init_global_flint_heap() -> Int:
     if mem == 0:
         return 0
     var p = Pointer[FlintHeap, MutAnyOrigin](unsafe_from_address=mem)
-    __get_address_as_uninit_lvalue(p._mlir_value) = FlintHeap(MEM_ASSETS)
+    p.unsafe_write(FlintHeap(MEM_ASSETS))
     return mem
 
 

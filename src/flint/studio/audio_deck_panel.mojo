@@ -437,7 +437,7 @@ struct AudioDeckStepGridCache(Copyable, Movable, Resource):
             if ln.byte_length() == 0 or ln.startswith("--"):
                 continue
             if ti < n_tracks:
-                var hash_pos = ln.find("#")
+                var hash_pos = ln.find("#").or_else(-1)
                 if hash_pos >= 0:
                     out[ti] = String(ln[byte=hash_pos:])
                 ti += 1
@@ -718,7 +718,7 @@ def _ad_resolve_flmix_path(name_or_path: String) -> String:
     var trimmed = String(name_or_path.strip())
     if trimmed.byte_length() == 0:
         return String("build/studio_mix.flmix")
-    var has_sep = trimmed.find("/") >= 0 or trimmed.find("\\") >= 0
+    var has_sep = trimmed.find("/").or_else(-1) >= 0 or trimmed.find("\\").or_else(-1) >= 0
     var low = _ad_ascii_lower(trimmed)
     if has_sep:
         return trimmed if low.endswith(".flmix") else (trimmed + ".flmix")

@@ -211,8 +211,8 @@ def _resolve_packaged_flpk_name(manifest_path: String) -> String:
             if (
                 val == "."
                 or val == ".."
-                or val.find("/") >= 0
-                or val.find("..") >= 0
+                or val.find("/").or_else(-1) >= 0
+                or val.find("..").or_else(-1) >= 0
                 or _has_forbidden_path_bytes(val)
             ):
                 return String("")
@@ -244,7 +244,7 @@ def _is_protected_segment(seg: String) -> Bool:
 
 def _abs_path_has_hidden_segment(abs_path: String) -> Bool:
     """True when an absolute path walks through any hidden directory or names a hidden file."""
-    return abs_path.find("/.") >= 0
+    return abs_path.find("/.").or_else(-1) >= 0
 
 
 def _split_and_reject_dotdot(raw_path: String) raises -> List[String]:
@@ -410,7 +410,7 @@ def sanitize_output_path(workspace_root: String, user_path: String) raises -> St
 def _ensure_private_dir_0700(dir_path: String, expected_uid: UInt32) -> Bool:
     if dir_path.byte_length() == 0 or _has_forbidden_path_bytes(dir_path) or not dir_path.startswith("/"):
         return False
-    if dir_path.find("..") >= 0:
+    if dir_path.find("..").or_else(-1) >= 0:
         return False
     var pdir = parent_directory(dir_path)
     if pdir.byte_length() > 0 and pdir != "/" and pdir != ".":
@@ -585,8 +585,8 @@ def send_all_bounded(
         return False
     if length == 0:
         return True
-    var ptr = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=addr)
-    var sp = Span[UInt8, ImmutAnyOrigin](unsafe_ptr=ptr, length=length)
+    var ptr = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=addr)
+    var sp = Span[UInt8, ImmAnyOrigin](unsafe_ptr=ptr, length=length)
     return send_span_bounded(fd, sp, timeout_ms=timeout_ms, is_socket=is_socket)
 
 
@@ -1702,8 +1702,8 @@ def mcp_consume_once_grant(
     var i = len(once_allow_tools) - 1
     while i >= 0:
         var g = once_allow_tools[i]
-        var sep_t = g.find("\x1e")
-        var sep_a = g.find("\x1f")
+        var sep_t = g.find("\x1e").or_else(-1)
+        var sep_a = g.find("\x1f").or_else(-1)
         if sep_t < 0 or sep_a < sep_t:
             _ = once_allow_tools.pop(i)  # malformed
             i -= 1
@@ -2724,7 +2724,7 @@ struct McpHttpRequest(Copyable, Movable):
         self.body = String()
 
     def wants_sse(self) -> Bool:
-        return self.accept.find("text/event-stream") >= 0
+        return self.accept.find("text/event-stream").or_else(-1) >= 0
 
 
 def _ascii_lower_str(s: String) -> String:
@@ -2811,7 +2811,7 @@ def parse_mcp_http_request(raw: List[UInt8]) -> McpHttpRequest:
         var line = String(lines[li])
         if _has_crlf_or_nul(line):
             return req^
-        var colon = line.find(":")
+        var colon = line.find(":").or_else(-1)
         if colon <= 0:
             return req^
         var k_raw = String(line[byte=0:colon])
@@ -2944,7 +2944,7 @@ def mcp_paginate_tools_list_json(
     var n = len(b)
     # Locate start of the tools array '['
     var arr_start = -1
-    var key_pos = full_tools_json.find('"tools"')
+    var key_pos = full_tools_json.find('"tools"').or_else(-1)
     if key_pos >= 0:
         var p = key_pos + 7
         while p < n and b[p] != 91:  # '['

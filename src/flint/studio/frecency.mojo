@@ -168,11 +168,11 @@ struct FrecencyStore(Copyable, Movable):
             if line.byte_length() > 0 and line.as_bytes()[line.byte_length() - 1] == 13:
                 var trimmed_cr = String(line[byte=0 : line.byte_length() - 1])
                 line = trimmed_cr^
-            var sp1 = line.find(" ")
+            var sp1 = line.find(" ").or_else(-1)
             if sp1 <= 0:
                 continue
             var rest = String(line[byte=sp1 + 1:])
-            var sp2 = rest.find(" ")
+            var sp2 = rest.find(" ").or_else(-1)
             if sp2 <= 0 or sp2 + 1 >= rest.byte_length():
                 continue
             var p_cnt = _parse_nonneg_int(String(line[byte=0:sp1]))

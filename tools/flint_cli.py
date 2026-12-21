@@ -114,7 +114,7 @@ def _parse_tiers(raw_tier: str) -> Tuple[str, List[int]]:
 
 
 def _resolve_mojo_env(root: Path = ROOT) -> Tuple[str, Dict[str, str]]:
-    """Resolves Mojo 1.2 binary (`FLINT_MOJO_BIN` / `MOJO` / pixi / `PATH`, supporting `mojo.exe` & `mojo`)
+    """Resolves Mojo 1.3 binary (`FLINT_MOJO_BIN` / `MOJO` / pixi / `PATH`, supporting `mojo.exe` & `mojo`)
     and returns `(mojo_bin, env_dict)`."""
     env = os.environ.copy()
     is_win = sys.platform.startswith("win")
@@ -194,14 +194,14 @@ def _resolve_mojo_env(root: Path = ROOT) -> Tuple[str, Dict[str, str]]:
         return (which_mojo, env)
 
     raise FileNotFoundError(
-        "Mojo 1.2 compiler not found. Run 'pixi install' or set MOJO=/path/to/mojo."
+        "Mojo 1.3 compiler not found. Run 'pixi install' or set MOJO=/path/to/mojo."
     )
 
 
 def _has_mojopkg_cache(root: Path = ROOT) -> bool:
     pkgs = root / "build" / "pkgs"
     # Match flint.sh. A source namespace marker shadows even a valid root
-    # package, and Mojo 1.2 cannot load a nested precompiled flint.<layer>.
+    # package, and Mojo 1.3 cannot load a nested precompiled flint.<layer>.
     if (pkgs / "flint" / "__init__.mojo").is_file():
         return False
     return any(p.is_file() and p.stat().st_size > 0 for p in (pkgs / "flint.mojoc", pkgs / "flint.mojopkg"))
@@ -1161,8 +1161,8 @@ COMMAND_REGISTRY: Tuple[Dict[str, str], ...] = (
     {"name": "pkg", "handler": "native", "category": "Project & Workflow", "usage": "pkg <add|remove|install|list|verify|search|init>", "summary": "Manage pure-Mojo Flint Kits & transitive dependencies"},
     {"name": "mod", "handler": "native", "category": "Project & Workflow", "usage": "mod <new|inspect|sign|verify> [args]", "summary": "Scaffold, inspect, sign & verify sandboxed Wasm 2.0 .flmod mods"},
     {"name": "publish", "handler": "native", "category": "Project & Workflow", "usage": "publish <web|pwa|steamdeck|appimage|flatpak|itch|windows|macos|server>", "summary": "Package and stage cross-platform release bundles"},
-    {"name": "doctor", "handler": "native", "category": "Toolchain & CI", "usage": "doctor [--json] [--fix]", "summary": "Check Mojo 1.2, Vulkan ICD, Wayland/X11/KMS, Audio, disk & cache health"},
-    {"name": "doc", "handler": "native", "category": "Toolchain & CI", "usage": "doc [--out docs/API_REFERENCE.md] [--json] [--check-coverage]", "summary": "Generate searchable Pure-Mojo 1.2 API reference docs & verify docstring coverage"},
+    {"name": "doctor", "handler": "native", "category": "Toolchain & CI", "usage": "doctor [--json] [--fix]", "summary": "Check Mojo 1.3, Vulkan ICD, Wayland/X11/KMS, Audio, disk & cache health"},
+    {"name": "doc", "handler": "native", "category": "Toolchain & CI", "usage": "doc [--out docs/API_REFERENCE.md] [--json] [--check-coverage]", "summary": "Generate searchable Pure-Mojo 1.3 API reference docs & verify docstring coverage"},
     {"name": "ci-plan", "handler": "native", "category": "Toolchain & CI", "usage": "ci-plan [--base <ref>] [--changed <file>] [--json]", "summary": "Compute transitive import-graph impact plan for <15m PR CI"},
     {"name": "fuzz", "handler": "native", "category": "Toolchain & CI", "usage": "fuzz [--iters N] [--target all|flpk|b3dm|webp|mp4|dxf|net|exr|glb|usd|wasm]", "summary": "Run deterministic pure-Mojo binary decoder & Wasm JIT fuzzer"},
     {"name": "cache-prune", "handler": "native", "category": "Toolchain & CI", "usage": "cache-prune [--max-gb N] [--dry-run]", "summary": "LRU-prune .mojo_cache and crash dumps"},
@@ -1244,7 +1244,7 @@ def render_unified_help(fmt: str = "cli") -> str:
         )
     lines: List[str] = []
     if fmt == "flint-sh":
-        lines.append(f"Flint Engine v{FLINT_CLI_VERSION} CLI (Pure Mojo 1.2 — Unified COMMAND_REGISTRY)")
+        lines.append(f"Flint Engine v{FLINT_CLI_VERSION} CLI (Pure Mojo 1.3 — Unified COMMAND_REGISTRY)")
         lines.append("Usage: bash tools/flint.sh <command> [options]")
     else:
         lines.append(f"Flint Engine v{FLINT_CLI_VERSION} Global CLI (Unified COMMAND_REGISTRY)")
@@ -2204,11 +2204,13 @@ def _common_project_files(app_name: str, template: str) -> Dict[str, str]:
         "[workspace]\n"
         f'name = "{app_name}"\n'
         'version = "0.1.0"\n'
-        'description = "Pure-Mojo 1.2 standalone project powered by Flint Engine v5"\n'
+        'description = "Pure-Mojo 1.3 standalone project powered by Flint Engine v5"\n'
         'channels = ["https://conda.modular.com/max", "conda-forge"]\n'
         'platforms = ["linux-64", "linux-aarch64", "osx-arm64", "win-64"]\n\n'
-        "[dependencies]\n"
-        'mojo = ">=1.2.0,<1.3"\n\n'
+        "# Windows uses the native Mojo SDK on PATH.\n"
+        "[target.unix.dependencies]\n"
+        'mojo = ">=1.3.0,<1.4"\n'
+        'max-core = ">=26.8,<26.9"\n\n'
         + tasks_block
     )
     gitignore = (
@@ -2511,7 +2513,7 @@ def _template_files(
                 "    _ = is_reload\n"
                 "    if api_ptr == 0 or world_ptr == 0:\n"
                 "        return Int32(-1)\n"
-                "    ref api = Pointer[FlintPluginApiV2, ImmutAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]\n"
+                "    ref api = Pointer[FlintPluginApiV2, ImmAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]\n"
                 "    if not api.is_valid():\n"
                 "        return Int32(-2)\n"
                 "    return Int32(0)\n\n\n"
@@ -2528,7 +2530,7 @@ def _template_files(
             ),
             "README.md": (
                 f"# {pkg_name}\n\n"
-                "Standalone Pure-Mojo 1.2 game project powered by **Flint Engine v5** (`studio-game` template).\n\n"
+                "Standalone Pure-Mojo 1.3 game project powered by **Flint Engine v5** (`studio-game` template).\n\n"
                 "## Quick Start\n"
                 "- Interactive run: `flint run` (or `FLINT_ROOT=/path/to/flint bash tools/run.sh`)\n"
                 "- Headless smoke test: `FLINT_ROOT=/path/to/flint bash tools/run.sh --headless-smoke`\n"
@@ -6489,11 +6491,11 @@ def _cmd_cache_prune(argv: Sequence[str]) -> int:
 
 
 def run_doctor(root: Path = ROOT, include_fixes: bool = False) -> Dict[str, Any]:
-    """Probes Mojo 1.2, Vulkan ICD, inotify, chrpath, display/audio, and ACP agents."""
+    """Probes Mojo 1.3, Vulkan ICD, inotify, chrpath, display/audio, and ACP agents."""
     distro = _detect_linux_distro()
     checks: Dict[str, Dict[str, Any]] = {}
 
-    # 1. Mojo 1.2
+    # 1. Mojo 1.3
     try:
         mojo_bin, _env = _resolve_mojo_env(root)
         checks["mojo"] = {"ok": True, "detail": mojo_bin}
@@ -6661,9 +6663,9 @@ def _cmd_doctor(argv: Sequence[str]) -> int:
     print("============================================================")
     mojo_info = report["checks"].get("mojo", {})
     if mojo_info.get("ok"):
-        print(f"  [OK]   Mojo 1.2 toolchain: {mojo_info.get('detail', '')}")
+        print(f"  [OK]   Mojo 1.3 toolchain: {mojo_info.get('detail', '')}")
     else:
-        print(f"  [WARN] Mojo 1.2 toolchain: {mojo_info.get('detail', 'missing')}")
+        print(f"  [WARN] Mojo 1.3 toolchain: {mojo_info.get('detail', 'missing')}")
     for name, info in report["checks"].items():
         if name == "mojo":
             continue
@@ -6716,7 +6718,7 @@ def _cmd_ci_plan(argv: Sequence[str]) -> int:
 
 
 def _cmd_fuzz(argv: Sequence[str]) -> int:
-    """Builds and runs the Pure-Mojo 1.2 deterministic decoder fuzzer (`tools/fuzz_tool.mojo`)."""
+    """Builds and runs the Pure-Mojo 1.3 deterministic decoder fuzzer (`tools/fuzz_tool.mojo`)."""
     p = argparse.ArgumentParser(
         prog="flint fuzz",
         description="Run the Pure-Mojo deterministic corpus/mutation fuzzer across binary & network decoders.",

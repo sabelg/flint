@@ -150,8 +150,8 @@ def triangulate_ccw_polygon_2d(pts: List[Vec2]) -> List[Int]:
     for i in range(n):
         avail.append(i)
 
-    var guard = 0
-    while len(avail) > 3 and guard < n * n + 8:
+    var iteration_guard = 0
+    while len(avail) > 3 and iteration_guard < n * n + 8:
         var m = len(avail)
         var clipped = False
         for pass_idx in range(2):
@@ -190,7 +190,7 @@ def triangulate_ccw_polygon_2d(pts: List[Vec2]) -> List[Int]:
                 break
         if not clipped:
             break
-        guard += 1
+        iteration_guard += 1
 
     if len(avail) == 3:
         out.append(avail[0])

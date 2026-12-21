@@ -448,7 +448,8 @@ def sota_fmt(x: Float64, digits: Int = 3) -> String:
     var v = Int(abs(x) * Float64(scale) + 0.5)
     var frac = String(v % scale)
     while frac.byte_length() < digits:
-        frac = "0" + frac
+        var updated_frac = "0" + frac
+        frac = updated_frac^
     var s = String(v // scale)
     if digits > 0:
         s += "." + frac

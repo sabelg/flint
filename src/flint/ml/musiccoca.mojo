@@ -142,7 +142,7 @@ struct SpmUnigram(Movable):
 
     @staticmethod
     def normalize(text: String) -> String:
-        """nmt_nfkc whitespace rules: trim, collapse runs, dummy prefix, ' ' -> U+2581."""
+        """`nmt_nfkc` whitespace rules: trim, collapse runs, dummy prefix, ' ' -> U+2581."""
         var sep: List[UInt8] = [0xE2, 0x96, 0x81]
         var out = sep.copy()
         var pending = False

@@ -105,7 +105,7 @@ def test_t4_asset_pipeline_full_ingestion(mut ctx: TestContext) raises:
             assets,
             pool,
         )
-        ctx.assert_true(spawn_resp.find("\"isError\":false") >= 0, "McpServerV2 spawns studio entity")
+        ctx.assert_true(spawn_resp.find("\"isError\":false").or_else(-1) >= 0, "McpServerV2 spawns studio entity")
 
         # 5. Multi-frame progressive mip streaming + PIE + studio render loop
         for f in range(6):

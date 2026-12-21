@@ -96,7 +96,7 @@ comptime SURFACE_VERSION: Int = 4
 
 
 def raw(address: Int) -> Pointer[UInt8, origin=MutAnyOrigin]:
-    """external_call fixes a symbol's signature program-wide, and the rest of the
+    """`external_call` fixes a symbol's signature program-wide, and the rest of the
     engine passes these as pointers."""
     return Pointer[UInt8, origin=MutAnyOrigin](unsafe_from_address=address)
 
@@ -283,7 +283,7 @@ def _lib_event_has_fd(iface: Int, opcode: Int) -> Bool:
 def _wire_name_eq(addr: Int, name_len: Int, target: String) -> Bool:
     if name_len != target.byte_length():
         return False
-    var ptr = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=addr)
+    var ptr = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=addr)
     var tbytes = target.as_bytes()
     for i in range(name_len):
         if ptr[unsafe_offset=i] != tbytes[i]:
@@ -349,7 +349,7 @@ def _track_outgoing_request(state: Int, msg: Int, obj: Int, op: Int, size: Int):
 
 
 def receive_some(fd: Int, buffer: Int, capacity: Int, fds: Int, mut fd_count: Int, scratch: Int) -> Int:
-    """recvmsg without waiting using pre-allocated `scratch`. Passed descriptors join the end of `fds`."""
+    """`recvmsg` without waiting using pre-allocated `scratch`. Passed descriptors join the end of `fds`."""
     var iov = scratch
     var message = iov + 16
     var control = message + 56
@@ -374,7 +374,7 @@ def receive_some(fd: Int, buffer: Int, capacity: Int, fds: Int, mut fd_count: In
 
 
 def send_some(fd: Int, buffer: Int, size: Int, fds: Int, fd_count: Int, scratch: Int) -> Bool:
-    """sendmsg all of `size` using pre-allocated `scratch`, with the descriptors on its first byte."""
+    """`sendmsg` all of `size` using pre-allocated `scratch`, with the descriptors on its first byte."""
     var iov = scratch
     var message = iov + 16
     var control = message + 56
@@ -600,7 +600,7 @@ def take_incoming(state: Int) -> Bool:
 
 
 def take_outgoing(state: Int):
-    """libwayland to the compositor: every whole request, in order, descriptors with it."""
+    """`libwayland` to the compositor: every whole request, in order, descriptors with it."""
     var buffer = word(state, WORD_OUT)
     var fds = word(state, WORD_OUT_FDS)
     var io_scratch = word(state, WORD_IO_SCRATCH)
@@ -697,40 +697,6 @@ struct WaylandBridge(Movable):
         self.tracked_proxies = List[Int]()
         self.tracked_proxy_ids = List[Int]()
         self.destroyed_proxy_count = 0
-
-    def __moveinit__(out self, deinit existing: Self):
-        self.state = existing.state
-        self.library = existing.library
-        self.display = existing.display
-        self.surface_proxy = existing.surface_proxy
-        self.compositor_proxy = existing.compositor_proxy
-        self.fn_flush = existing.fn_flush
-        self.fn_proxy_create = existing.fn_proxy_create
-        self.fn_proxy_id = existing.fn_proxy_id
-        self.fn_constructor = existing.fn_constructor
-        self.fn_disconnect = existing.fn_disconnect
-        self.fn_proxy_destroy = existing.fn_proxy_destroy
-        self.callback_interface = existing.callback_interface
-        self.compositor_interface = existing.compositor_interface
-        self.surface_interface = existing.surface_interface
-        self.error = existing.error^
-        self.tracked_proxies = existing.tracked_proxies^
-        self.tracked_proxy_ids = existing.tracked_proxy_ids^
-        self.destroyed_proxy_count = existing.destroyed_proxy_count
-        existing.state = 0
-        existing.library = 0
-        existing.display = 0
-        existing.surface_proxy = 0
-        existing.compositor_proxy = 0
-        existing.fn_flush = 0
-        existing.fn_proxy_create = 0
-        existing.fn_proxy_id = 0
-        existing.fn_constructor = 0
-        existing.fn_disconnect = 0
-        existing.fn_proxy_destroy = 0
-        existing.callback_interface = 0
-        existing.compositor_interface = 0
-        existing.surface_interface = 0
 
     def __deinit__(deinit self):
         self.stop()
@@ -953,7 +919,7 @@ struct WaylandBridge(Movable):
         return id
 
     def create_surface(mut self) -> Int:
-        """wl_compositor.create_surface through libwayland, so the driver has a real proxy."""
+        """`wl_compositor.create_surface` through libwayland, so the driver has a real proxy."""
         var arguments = external_call["calloc", Int](Int(2), Int(8))
         self.surface_proxy = self.construct(self.compositor_proxy, 0, arguments, self.surface_interface, SURFACE_VERSION)
         external_call["free", NoneType](arguments)

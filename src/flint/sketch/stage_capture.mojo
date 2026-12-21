@@ -263,7 +263,8 @@ def compute_turntable_eye(cfg: TurntableConfig, frame_index: Int) -> Vec3:
 def _format_frame_index(idx: Int) -> String:
     var s = String(idx)
     while s.byte_length() < 4:
-        s = "0" + s
+        var updated_s = "0" + s
+        s = updated_s^
     return s^
 
 

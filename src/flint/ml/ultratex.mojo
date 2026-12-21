@@ -706,8 +706,8 @@ def ultratex_noise(
         if threads == 0:
             threads = 132 * 2048
             if ctx.target.is_nvidia_gpu():
-                var sms = ctx.get_attribute(DeviceAttribute.MULTIPROCESSOR_COUNT)
-                var resident = ctx.get_attribute(DeviceAttribute.MAX_THREADS_PER_MULTIPROCESSOR)
+                var sms = ctx.device().get_attribute(DeviceAttribute.MULTIPROCESSOR_COUNT)
+                var resident = ctx.device().get_attribute(DeviceAttribute.MAX_THREADS_PER_MULTIPROCESSOR)
                 threads = sms * (resident // 256) * 256
         threads = min(threads, ((count + 255) // 256) * 256)
         var buf = ctx.enqueue_create_buffer[DType.float32](count)

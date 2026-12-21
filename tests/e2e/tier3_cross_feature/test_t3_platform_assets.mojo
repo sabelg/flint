@@ -214,9 +214,9 @@ def test_t3_mcp_build_stamp_query(mut ctx: TestContext) raises:
     pool.stop()
 
     ctx.assert_true(build_commit().byte_length() > 0, "engine build commit embedded")
-    ctx.assert_true(init_resp.find("2024-11-05") >= 0, "McpServerV2 initialize returns MCP 2024-11-05")
-    ctx.assert_true(spawn_resp.find("\"isError\":false") >= 0 and live_cnt == 1, "McpServerV2 spawns live entity in FlintStudioState")
-    ctx.assert_true(step_resp.find("\"isError\":false") >= 0 and sim_tick == 4, "McpServerV2 steps FlintStudioState 4 deterministic ticks")
+    ctx.assert_true(init_resp.find("2024-11-05").or_else(-1) >= 0, "McpServerV2 initialize returns MCP 2024-11-05")
+    ctx.assert_true(spawn_resp.find("\"isError\":false").or_else(-1) >= 0 and live_cnt == 1, "McpServerV2 spawns live entity in FlintStudioState")
+    ctx.assert_true(step_resp.find("\"isError\":false").or_else(-1) >= 0 and sim_tick == 4, "McpServerV2 steps FlintStudioState 4 deterministic ticks")
 
 
 # 5. ConsoleVars (CVAR_DEBUG_DRAW) gating DebugLineBatch -> ScalableRenderer pixels

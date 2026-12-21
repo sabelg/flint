@@ -167,7 +167,7 @@ def _read_vec3_json(doc: JsonDocument, node: Int, fallback: Vec3 = Vec3()) -> Ve
 # ---------------------------------------------------------------------------
 
 def _render_bin_write[C: SerializableComponent](comp_addr: Int, writer_addr: Int):
-    ref comp = Pointer[C, ImmutAnyOrigin](unsafe_from_address=comp_addr)[unsafe_offset=0]
+    ref comp = Pointer[C, ImmAnyOrigin](unsafe_from_address=comp_addr)[unsafe_offset=0]
     ref out = Pointer[BlobWriter, MutAnyOrigin](unsafe_from_address=writer_addr)[unsafe_offset=0]
     out.begin(C.SCHEMA_FOURCC, C.SCHEMA_VERSION)
     comp.write_bin(out)
@@ -181,7 +181,7 @@ def _render_bin_read[C: SerializableComponent](comp_addr: Int, reader_addr: Int)
         var val = C.read_bin(reader, ver)
         reader.leave()
         var dst = Pointer[C, MutAnyOrigin](unsafe_from_address=comp_addr)
-        __get_address_as_uninit_lvalue(dst._mlir_value) = val^
+        dst.unsafe_write(val^)
         return True
     except:
         return False
@@ -189,7 +189,7 @@ def _render_bin_read[C: SerializableComponent](comp_addr: Int, reader_addr: Int)
 
 def _register_non_trivial_render[C: SerializableComponent](mut world: World):
     var tid = world.register_component[C]()
-    comptime is_triv = C.__copy_ctor_is_trivial and C.__move_ctor_is_trivial and C.__del__is_trivial
+    comptime is_triv = C.__unsafe_is_trivially_copyable and C.__unsafe_is_trivially_movable and C.__unsafe_is_trivially_deinitable
     if not is_triv and tid >= 0 and not world.components[tid].has_custom_bin:
         world.set_component_binary_hooks(
             tid, _render_bin_write[C], _render_bin_read[C]
@@ -1473,14 +1473,14 @@ struct _SkinVulkanExactChunkCtx(Copyable, Movable):
 def _skin_vulkan_exact_chunk_worker(ctx_addr: Int, chunk_idx: Int):
     """Parallel CPU skinning chunk worker for `_skin_and_upload_vulkan_exact` (#046).
     Deforms disjoint vertex ranges bit-identically into `vertex_words`, `prev_pos_words`, and CPU mirror."""
-    ref ctx = Pointer[_SkinVulkanExactChunkCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    ref ctx = Pointer[_SkinVulkanExactChunkCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
     var v_start = chunk_idx * ctx.chunk_size
     if v_start >= ctx.vc:
         return
     var v_end = min(ctx.vc, v_start + ctx.chunk_size)
-    ref bind_mesh = Pointer[NativeMesh, ImmutAnyOrigin](unsafe_from_address=ctx.bind_mesh_addr)[unsafe_offset=0]
-    ref cur_morphs = Pointer[List[Float32], ImmutAnyOrigin](unsafe_from_address=ctx.cur_morphs_addr)[unsafe_offset=0]
-    ref prev_morphs_eff = Pointer[List[Float32], ImmutAnyOrigin](
+    ref bind_mesh = Pointer[NativeMesh, ImmAnyOrigin](unsafe_from_address=ctx.bind_mesh_addr)[unsafe_offset=0]
+    ref cur_morphs = Pointer[List[Float32], ImmAnyOrigin](unsafe_from_address=ctx.cur_morphs_addr)[unsafe_offset=0]
+    ref prev_morphs_eff = Pointer[List[Float32], ImmAnyOrigin](
         unsafe_from_address=ctx.prev_morphs_addr if ctx.use_prev_m else ctx.cur_morphs_addr
     )[unsafe_offset=0]
     var vtx_words = Pointer[UInt32, MutAnyOrigin](unsafe_from_address=ctx.vtx_words_addr)
@@ -2134,7 +2134,7 @@ def extract_scene_meshes(
             for si in range(len(sk_qs._chunk_scratch)):
                 ref view = sk_qs._chunk_scratch[si]
                 var n = view.len()
-                var ents_p = Pointer[Entity, ImmutAnyOrigin](unsafe_from_address=view.entities_ptr)
+                var ents_p = Pointer[Entity, ImmAnyOrigin](unsafe_from_address=view.entities_ptr)
                 var sk_is_sparse = view.is_sparse_col(0)
                 var sk_base = view.col_ptrs[0]
                 var sk_stride = view.col_strides[0]
@@ -2170,7 +2170,7 @@ def extract_scene_meshes(
         for si in range(len(m_qs._chunk_scratch)):
             ref view = m_qs._chunk_scratch[si]
             var n = view.len()
-            var ents_p = Pointer[Entity, ImmutAnyOrigin](unsafe_from_address=view.entities_ptr)
+            var ents_p = Pointer[Entity, ImmAnyOrigin](unsafe_from_address=view.entities_ptr)
             var mc_is_sparse = view.is_sparse_col(0)
             var gt_is_sparse = view.is_sparse_col(1)
             var mc_base = view.col_ptrs[0]
@@ -2260,7 +2260,7 @@ def _sys_render_extract_and_draw(
             e: Entity,
             cam_ptr: Pointer[CameraComponent, MutAnyOrigin],
             gt_ptr: Pointer[GlobalTransform, MutAnyOrigin],
-        ) capturing:
+        ) {ref}:
             if cam_found:
                 return
             ref cam = cam_ptr[unsafe_offset=0]
@@ -2279,7 +2279,7 @@ def _sys_render_extract_and_draw(
             )
             cam_found = True
 
-        _ = world.for_each2[CameraComponent, GlobalTransform, _visit_cam](read_only=True)
+        _ = world.for_each2[CameraComponent, GlobalTransform](_visit_cam, read_only=True)
 
     var pool_opt: Optional[Pointer[JobPool, MutAnyOrigin]] = (
         Optional[Pointer[JobPool, MutAnyOrigin]](_pool_ptr) if Int(_pool_ptr) != 0 else None
@@ -2291,7 +2291,7 @@ def _sys_render_extract_and_draw(
         e: Entity,
         vc_ptr: Pointer[VatCrowdComponent, MutAnyOrigin],
         gt_ptr: Pointer[GlobalTransform, MutAnyOrigin],
-    ) capturing:
+    ) {ref}:
         ref vc = vc_ptr[unsafe_offset=0]
         if not vc.visible:
             return
@@ -2307,14 +2307,14 @@ def _sys_render_extract_and_draw(
             vc.material_id,
         )
 
-    _ = world.for_each2[VatCrowdComponent, GlobalTransform, _visit_vat](read_only=True)
+    _ = world.for_each2[VatCrowdComponent, GlobalTransform](_visit_vat, read_only=True)
 
     # 3b. Extract GaussianSplatComponents (zero-alloc `for_each2`)
     def _visit_gs(
         e: Entity,
         gs_ptr: Pointer[GaussianSplatComponent, MutAnyOrigin],
         gt_ptr: Pointer[GlobalTransform, MutAnyOrigin],
-    ) capturing:
+    ) {ref}:
         ref gs = gs_ptr[unsafe_offset=0]
         if not gs.visible or gs.cloud_id < 0:
             return
@@ -2324,12 +2324,12 @@ def _sys_render_extract_and_draw(
             GaussianSplatPacket(e.to_bits(), gs.cloud_id, gt.matrix.copy(), gs.max_sh_degree)
         )
 
-    _ = world.for_each2[GaussianSplatComponent, GlobalTransform, _visit_gs](read_only=True)
+    _ = world.for_each2[GaussianSplatComponent, GlobalTransform](_visit_gs, read_only=True)
 
     # 4. Extract PointLightComponents, SpotLightComponents & EnvironmentComponent (zero-alloc `for_each1/2`)
     var env_found = False
 
-    def _visit_env(_e: Entity, ec_ptr: Pointer[EnvironmentComponent, MutAnyOrigin]) capturing:
+    def _visit_env(_e: Entity, ec_ptr: Pointer[EnvironmentComponent, MutAnyOrigin]) {ref}:
         if env_found:
             return
         ref ec = ec_ptr[unsafe_offset=0]
@@ -2348,13 +2348,13 @@ def _sys_render_extract_and_draw(
             render_world.camera.exposure = max(Float32(0.01), ec.exposure)
         env_found = True
 
-    _ = world.for_each1[EnvironmentComponent, _visit_env](read_only=True)
+    _ = world.for_each1[EnvironmentComponent](_visit_env, read_only=True)
 
     def _visit_point_light(
         e: Entity,
         lc_ptr: Pointer[PointLightComponent, MutAnyOrigin],
         gt_ptr: Pointer[GlobalTransform, MutAnyOrigin],
-    ) capturing:
+    ) {ref}:
         ref lc = lc_ptr[unsafe_offset=0]
         if not lc.enabled:
             return
@@ -2364,13 +2364,13 @@ def _sys_render_extract_and_draw(
             AaaClusterLight.point(gt.translation, lc.radiance, lc.radius)
         )
 
-    _ = world.for_each2[PointLightComponent, GlobalTransform, _visit_point_light](read_only=True)
+    _ = world.for_each2[PointLightComponent, GlobalTransform](_visit_point_light, read_only=True)
 
     def _visit_spot_light(
         e: Entity,
         sc_ptr: Pointer[SpotLightComponent, MutAnyOrigin],
         gt_ptr: Pointer[GlobalTransform, MutAnyOrigin],
-    ) capturing:
+    ) {ref}:
         ref sc = sc_ptr[unsafe_offset=0]
         if not sc.enabled:
             return
@@ -2391,7 +2391,7 @@ def _sys_render_extract_and_draw(
             )
         )
 
-    _ = world.for_each2[SpotLightComponent, GlobalTransform, _visit_spot_light](read_only=True)
+    _ = world.for_each2[SpotLightComponent, GlobalTransform](_visit_spot_light, read_only=True)
 
     for li in range(len(state.extra_lights)):
         render_world.cluster_lights.append(state.extra_lights[li].copy())

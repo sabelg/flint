@@ -579,13 +579,13 @@ def recommend_pbr_materials(query: String, top_k: Int = 5) -> List[String]:
             ref tok = tokens[t_i]
             if tok.byte_length() < 2:
                 continue
-            if id_l.find(tok) >= 0:
+            if id_l.find(tok).or_else(-1) >= 0:
                 s += Float32(5.0)
-            if cat_l.find(tok) >= 0:
+            if cat_l.find(tok).or_else(-1) >= 0:
                 s += Float32(3.0)
-            if best_l.find(tok) >= 0:
+            if best_l.find(tok).or_else(-1) >= 0:
                 s += Float32(4.0)
-            if avoid_l.find(tok) >= 0:
+            if avoid_l.find(tok).or_else(-1) >= 0:
                 s -= Float32(4.0)
         scores[i] = s
 
@@ -797,7 +797,7 @@ struct _PbrNormalBakeCtx(Copyable, ImplicitlyCopyable, Movable):
 
 
 def _pbr_sobel_normal_row_worker(ctx_addr: Int, y: Int):
-    ref ctx = Pointer[_PbrNormalBakeCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)[]
+    ref ctx = Pointer[_PbrNormalBakeCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)[]
     var w = ctx.w
     var h = ctx.h
     var slope_scale = ctx.slope_scale
@@ -876,7 +876,7 @@ struct _PbrHbaoBakeCtx(Copyable, ImplicitlyCopyable, Movable):
 
 
 def _pbr_hbao_micro_row_worker(ctx_addr: Int, y: Int):
-    ref ctx = Pointer[_PbrHbaoBakeCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)[]
+    ref ctx = Pointer[_PbrHbaoBakeCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)[]
     var w = ctx.w
     var h = ctx.h
     var r_steps = ctx.r_steps

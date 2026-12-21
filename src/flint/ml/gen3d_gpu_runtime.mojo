@@ -67,7 +67,7 @@ def _g3d_layer_norm_kernel(
     act_mode: Int32,
 ):
     """Row LayerNorm over `[rows, cols]` with optional affine `(gain, bias)` and fused activation."""
-    var sh = stack_allocation[_G3D_LN_THREADS, Float32, address_space=AddressSpace.SHARED]()
+    var sh = stack_allocation[_G3D_LN_THREADS, Float32, address_space=AddressSpace.shared]()
     var tid = Int(thread_idx.x)
     var cols = Int(cols_i)
     var base = Int(block_idx.x) * cols
@@ -128,7 +128,7 @@ def _g3d_adaln_zero_kernel(
     When `mod_row_stride_i == 0`, broadcasts a single modulation row across all tokens.
     When `mod_row_stride_i > 0`, reads per-row modulation at `row * mod_row_stride_i`.
     """
-    var sh = stack_allocation[_G3D_LN_THREADS, Float32, address_space=AddressSpace.SHARED]()
+    var sh = stack_allocation[_G3D_LN_THREADS, Float32, address_space=AddressSpace.shared]()
     var tid = Int(thread_idx.x)
     var row = Int(block_idx.x)
     var cols = Int(cols_i)
@@ -425,8 +425,8 @@ def _g3d_cross_attn_flash_kernel[
     row_blocks: Int32,
 ):
     """Shared-memory tiled FlashAttention-2 cross-attention (`Ks`/`Vs` staged in SRAM, `head_dim <= DP`, #084)."""
-    var Ks = stack_allocation[_G3D_FA_KEYS * DP, Float32, address_space=AddressSpace.SHARED]()
-    var Vs = stack_allocation[_G3D_FA_KEYS * DP, Float32, address_space=AddressSpace.SHARED]()
+    var Ks = stack_allocation[_G3D_FA_KEYS * DP, Float32, address_space=AddressSpace.shared]()
+    var Vs = stack_allocation[_G3D_FA_KEYS * DP, Float32, address_space=AddressSpace.shared]()
     var t = Int(thread_idx.x)
     var blk = Int(block_idx.x)
     var rb = blk % Int(row_blocks)
@@ -924,8 +924,8 @@ def _g3d_group_norm_hwc_stats_kernel(
     var span = c // groups
     var c0 = g * span
     var count = n_pix * span
-    var sh_sum = stack_allocation[_G3D_LN_THREADS, Float32, address_space=AddressSpace.SHARED]()
-    var sh_sq = stack_allocation[_G3D_LN_THREADS, Float32, address_space=AddressSpace.SHARED]()
+    var sh_sum = stack_allocation[_G3D_LN_THREADS, Float32, address_space=AddressSpace.shared]()
+    var sh_sq = stack_allocation[_G3D_LN_THREADS, Float32, address_space=AddressSpace.shared]()
 
     var acc = Float32(0.0)
     var acc_sq = Float32(0.0)
@@ -1094,7 +1094,7 @@ struct Gen3dGpuRuntime(Movable):
         return Bool(self.gpu)
 
     @staticmethod
-    def from_context(ctx: DeviceContext, use_tensor_cores: Bool = False) raises -> Gen3dGpuRuntime:
+    def from_context(ctx: DeviceContext[], use_tensor_cores: Bool = False) raises -> Gen3dGpuRuntime:
         """Create a `Gen3dGpuRuntime` bound to an existing MAX `DeviceContext` (zero extra context creation)."""
         var rt = Gen3dGpuRuntime(use_gpu=False, use_tensor_cores=use_tensor_cores)
         rt.gpu = GpuMatmul.from_context(ctx)
@@ -1225,11 +1225,11 @@ struct Gen3dGpuRuntime(Movable):
         h.host = List[Float32](length=max(0, n), fill=Float32(0.0))
         if n > 0 and src_addr != 0:
             if dtype == DT_F16:
-                var p16 = Pointer[Float16, ImmutAnyOrigin](unsafe_from_address=src_addr)
+                var p16 = Pointer[Float16, ImmAnyOrigin](unsafe_from_address=src_addr)
                 for i in range(n):
                     h.host[i] = Float32(p16.unsafe_offset(i).unsafe_load())
             elif dtype == DT_BF16:
-                var pb16 = Pointer[BFloat16, ImmutAnyOrigin](unsafe_from_address=src_addr)
+                var pb16 = Pointer[BFloat16, ImmAnyOrigin](unsafe_from_address=src_addr)
                 for i in range(n):
                     h.host[i] = Float32(pb16.unsafe_offset(i).unsafe_load())
             else:
@@ -1247,11 +1247,11 @@ struct Gen3dGpuRuntime(Movable):
                     self.gpu.value().download_bytes(act.slot, Int(raw.unsafe_ptr()), n * 2)
                     var raddr = Int(raw.unsafe_ptr())
                     if act.dtype == DT_F16:
-                        var p16 = Pointer[Float16, ImmutAnyOrigin](unsafe_from_address=raddr)
+                        var p16 = Pointer[Float16, ImmAnyOrigin](unsafe_from_address=raddr)
                         for i in range(n):
                             out[i] = Float32(p16.unsafe_offset(i).unsafe_load())
                     else:
-                        var pb16 = Pointer[BFloat16, ImmutAnyOrigin](unsafe_from_address=raddr)
+                        var pb16 = Pointer[BFloat16, ImmAnyOrigin](unsafe_from_address=raddr)
                         for i in range(n):
                             out[i] = Float32(pb16.unsafe_offset(i).unsafe_load())
                     _ = len(raw)
@@ -2214,7 +2214,7 @@ struct Gen3dGpuRuntime(Movable):
         """Allocate a Vulkan<->MAX typed (`DT_F16`/`DT_BF16`/`DT_F32`/`DT_U32`/`DT_I32`) buffer via
         `SharedGpuBuffer.from_vulkan_typed` sharing this runtime's persistent MAX `DeviceContext`,
         and bind it into `GpuMatmul`'s external slot table (`#083`)."""
-        var shared_ctx = Optional[DeviceContext](self.gpu.value().ctx) if self.gpu else None
+        var shared_ctx = Optional[DeviceContext[]](self.gpu.value().ctx) if self.gpu else None
         var buf = SharedGpuBuffer.from_vulkan_typed(
             vk,
             num_elements,

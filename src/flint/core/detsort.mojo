@@ -253,7 +253,7 @@ struct MinHeap[
 
 @always_inline
 def mix64(value: UInt64) -> UInt64:
-    """splitmix64's finaliser: a fixed, well-mixed 64-bit hash of a word."""
+    """`splitmix64`'s finaliser: a fixed, well-mixed 64-bit hash of a word."""
     var z = value + 0x9E3779B97F4A7C15
     z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
     z = (z ^ (z >> 27)) * 0x94D049BB133111EB

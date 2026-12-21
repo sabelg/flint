@@ -494,7 +494,7 @@ struct MotionDatabase(Copyable, Movable):
             return (-1, Float32(1.0e30))
         var q_norm = Array[Float32, MM_DIM](fill=0.0)
         self._normalize_query(query, q_norm)
-        var q_ptr = rebind[Pointer[Float32, ImmutAnyOrigin]](Pointer(to=q_norm[0]))
+        var q_ptr = rebind[Pointer[Float32, ImmAnyOrigin]](Pointer(to=q_norm[0]))
         var cont_idx = self.continuation_frame(cur_clip, cur_time, exclude_window)
         return self.mm_db.search_unified_ptr(
             q_ptr,
@@ -565,7 +565,7 @@ struct MotionDatabase(Copyable, Movable):
             return 0
         var q_norm = Array[Float32, MM_DIM](fill=0.0)
         self._normalize_query(query, q_norm)
-        var q_ptr = rebind[Pointer[Float32, ImmutAnyOrigin]](Pointer(to=q_norm[0]))
+        var q_ptr = rebind[Pointer[Float32, ImmAnyOrigin]](Pointer(to=q_norm[0]))
         return self.mm_db.count_pruned_lr_chunks_ptr(q_ptr, MM_DIM, query.stance_tag, self.stance_mismatch_cost)
 
     def find_best_match(self, query: MotionFeature) -> Tuple[Int, Float32, Float32]:
@@ -578,7 +578,7 @@ struct MotionDatabase(Copyable, Movable):
         if self.is_finalized and self.mm_db.nframes == n:
             var q_norm = Array[Float32, MM_DIM](fill=0.0)
             self._normalize_query(query, q_norm)
-            var q_ptr = rebind[Pointer[Float32, ImmutAnyOrigin]](Pointer(to=q_norm[0]))
+            var q_ptr = rebind[Pointer[Float32, ImmAnyOrigin]](Pointer(to=q_norm[0]))
             var res = self.mm_db.search_unified_ptr(
                 q_ptr,
                 MM_DIM,
@@ -667,7 +667,7 @@ struct MotionDatabase(Copyable, Movable):
         if self.is_finalized and self.mm_db.nframes == n:
             var q_norm = Array[Float32, MM_DIM](fill=0.0)
             self._normalize_query(query, q_norm)
-            var q_ptr = rebind[Pointer[Float32, ImmutAnyOrigin]](Pointer(to=q_norm[0]))
+            var q_ptr = rebind[Pointer[Float32, ImmAnyOrigin]](Pointer(to=q_norm[0]))
             var res = self.mm_db.search_unified_ptr(
                 q_ptr,
                 MM_DIM,
@@ -1013,7 +1013,7 @@ struct MotionMatchingComponent(Component, Copyable, Movable):
         var inp = self._build_mm_input(self.lmm_controllers[0], self.desired_vel_world)
         var stride_vel = self.desired_vel_world
         if self.clamp_to_kcc and kcc_addr != 0:
-            ref kcc = Pointer[CharacterController, ImmutAnyOrigin](unsafe_from_address=kcc_addr)[unsafe_offset=0]
+            ref kcc = Pointer[CharacterController, ImmAnyOrigin](unsafe_from_address=kcc_addr)[unsafe_offset=0]
             var kcc_h = Vec3(kcc.velocity.x, Float32(0.0), kcc.velocity.z)
             if kcc_h.length_squared() > Float32(1.0e-4):
                 stride_vel = kcc_h

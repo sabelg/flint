@@ -790,7 +790,7 @@ def test_f12_mcp_socket_nonblock_flag(mut ctx: TestContext) raises:
         jb.append(b)
     var doc = parse_json(jb)
     ctx.assert_true(doc.valid, "McpServerV2 initialize returns valid JSON")
-    ctx.assert_true(resp.find("2024-11-05") >= 0, "McpServerV2 returns MCP protocolVersion")
+    ctx.assert_true(resp.find("2024-11-05").or_else(-1) >= 0, "McpServerV2 returns MCP protocolVersion")
     assets.close()
     studio.shutdown()
     pool.stop()
@@ -831,14 +831,14 @@ def test_f12_mcp_query_format(mut ctx: TestContext) raises:
     var pool = JobPool()
     var mcp = create_mock_mcp_server("/tmp")
     var list_resp = mcp.handle_jsonrpc("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}", studio, assets, pool)
-    ctx.assert_true(list_resp.find("ecs.spawn_entity") >= 0, "tools/list advertises ecs.spawn_entity")
+    ctx.assert_true(list_resp.find("ecs.spawn_entity").or_else(-1) >= 0, "tools/list advertises ecs.spawn_entity")
     var call_resp = mcp.handle_jsonrpc(
         "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"ecs.spawn_entity\",\"arguments\":{\"name\":\"M1Box\"}}}",
         studio,
         assets,
         pool,
     )
-    ctx.assert_true(call_resp.find("\"result\"") >= 0, "tools/call ecs.spawn_entity returns JSON-RPC result")
+    ctx.assert_true(call_resp.find("\"result\"").or_else(-1) >= 0, "tools/call ecs.spawn_entity returns JSON-RPC result")
     ctx.assert_equal(studio.live_entity_count(), 1, "MCP ecs.spawn_entity mutated FlintStudioState ECS world")
     assets.close()
     studio.shutdown()

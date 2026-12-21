@@ -871,7 +871,7 @@ def _app_guard_lock(addr: Int):
     var p = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=addr + 0)
     while True:
         var expected = Int64(0)
-        if p[unsafe_offset=0].compare_exchange[success_ordering=Ordering.ACQUIRE, failure_ordering=Ordering.RELAXED](expected, Int64(1)):
+        if p[unsafe_offset=0].compare_exchange[success_ordering=Ordering.acquire, failure_ordering=Ordering.relaxed](expected, Int64(1)):
             return
 
 
@@ -879,7 +879,7 @@ def _app_guard_lock(addr: Int):
 def _app_guard_unlock(addr: Int):
     if addr == 0:
         return
-    Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=addr + 0)[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int64(0))
+    Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=addr + 0)[unsafe_offset=0].store[ordering=Ordering.release](Int64(0))
 
 
 struct EngineAppEnvAdapter(AgentEnv, Copyable, Movable):

@@ -271,7 +271,7 @@ struct _Leaf(Movable):
 
     def scan(mut self, ir: LeafIR, i: Int, s: Search) raises:
         self.checked = -1
-        var guard = sign_guard(s.op, s.lhs, s.rhs, s.bits, s.compare, s.left, s.right)
+        var iteration_guard = sign_guard(s.op, s.lhs, s.rhs, s.bits, s.compare, s.left, s.right)
         var occupied = UInt32(0)
         for k in range(len(ir.kinds)):
             if ir.kinds[k] == WASM_VT_F64 and (ir.live[i] >> UInt64(k)) & 1:
@@ -290,18 +290,18 @@ struct _Leaf(Movable):
         self.e.mov_imm32(11, UInt32(s.first_byte))
         self.e.add_x(11, _BASE, 11)
         var broadcasts = UInt32(0)
-        if self.paired and guard.valid:
-            if len(guard.invariant):
+        if self.paired and iteration_guard.valid:
+            if len(iteration_guard.invariant):
                 # FMIN propagates NaN. GE also rejects unordered inputs.
-                var r = UInt32(self.regs[Int(s.bits[guard.invariant[0]])])
-                for j in range(1, len(guard.invariant)):
-                    var next = UInt32(self.regs[Int(s.bits[guard.invariant[j]])])
+                var r = UInt32(self.regs[Int(s.bits[iteration_guard.invariant[0]])])
+                for j in range(1, len(iteration_guard.invariant)):
+                    var next = UInt32(self.regs[Int(s.bits[iteration_guard.invariant[j]])])
                     var tmp = _first(_FP & ~occupied)
                     self.e.fp_bin(0x1E205800, True, tmp, r, next)
                     r = tmp
                 self.e.emit(UInt32(0x1E602008) | (r << 5))  # fcmp Dn, #0.0
                 self.e.cset_w(12, 10)
-            broadcasts = emit_broadcasts(self.e, s.op, s.lhs, s.rhs, s.bits, self.regs, guard)
+            broadcasts = emit_broadcasts(self.e, s.op, s.lhs, s.rhs, s.bits, self.regs, iteration_guard)
         var reuse = List[Int]()
         var fast_success = -1
         if (
@@ -309,8 +309,8 @@ struct _Leaf(Movable):
             and reserve
             and s.invert
             and not tail
-            and guard.valid
-            and len(guard.varying) == 1
+            and iteration_guard.valid
+            and len(iteration_guard.varying) == 1
             and 4 <= s.count <= 8
             and len(s.op) >= 16
         ):
@@ -323,7 +323,7 @@ struct _Leaf(Movable):
                 self.regs,
                 occupied,
                 s.stride,
-                guard,
+                iteration_guard,
                 broadcasts,
                 s.count // lanes,
                 reuse,
@@ -346,7 +346,7 @@ struct _Leaf(Movable):
             occupied,
             s.stride,
             self.paired,
-            guard,
+            iteration_guard,
             broadcasts,
             reuse,
         )
@@ -377,7 +377,7 @@ struct _Leaf(Movable):
                 occupied,
                 s.stride,
                 False,
-                guard,
+                iteration_guard,
             )
             tail_exit = self.e.cbnz_x(13) if s.invert else self.e.cbz_x(13)
         # The sentinel executes the untaken header branch and the explicit
