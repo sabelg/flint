@@ -30,6 +30,7 @@ v4 Upgrades:
 from std.math import sqrt, abs, min, max
 from std.atomic import Atomic
 from std.ffi import external_call
+from std.sys.info import CompilationTarget
 from std.utils import StaticTuple
 from flint.core.math import Vec3, Quat
 from flint.core.detmath import set_sim_float_mode
@@ -1217,10 +1218,11 @@ def lead(run: SolverRun):
 
 def help(run: SolverRun):
     """A helping task: runs the blocks of each stage the leader publishes."""
-    if not (run.has_substep_hook and run.substep_hook_blocks > 1):
-        var cpu = Int(external_call["sched_getcpu", Int32]())
-        if cpu >= 0 and cpu < len(run.cpus) and not run.cpus[cpu]:
-            return
+    comptime if CompilationTarget.is_linux():
+        if not (run.has_substep_hook and run.substep_hook_blocks > 1):
+            var cpu = Int(external_call["sched_getcpu", Int32]())
+            if cpu >= 0 and cpu < len(run.cpus) and not run.cpus[cpu]:
+                return
     var seen = Int64(0)
     var spins = 0
     while True:
