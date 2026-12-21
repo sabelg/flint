@@ -6497,9 +6497,16 @@ def run_doctor(root: Path = ROOT, include_fixes: bool = False) -> Dict[str, Any]
 
     # 1. Mojo 1.3
     try:
-        mojo_bin, _env = _resolve_mojo_env(root)
-        checks["mojo"] = {"ok": True, "detail": mojo_bin}
-    except FileNotFoundError as exc:
+        mojo_bin, mojo_env = _resolve_mojo_env(root)
+        probe = subprocess.run(
+            [mojo_bin, "--version"], env=mojo_env, capture_output=True, text=True, timeout=10
+        )
+        version = (probe.stdout or probe.stderr).strip()
+        checks["mojo"] = {
+            "ok": probe.returncode == 0 and re.match(r"^Mojo 1\.3(?:\.|\s|$)", version) is not None,
+            "detail": f"{mojo_bin} ({version or 'unknown version'})",
+        }
+    except (OSError, subprocess.TimeoutExpired) as exc:
         checks["mojo"] = {"ok": False, "detail": str(exc)}
 
     # 2. Vulkan ICD

@@ -702,28 +702,7 @@ jobs:
       - name: Resolve Mojo 1.3 toolchain via native Windows SDK or Pixi win-64
         id: mojo
         shell: pwsh
-        run: |
-          # pixi.toml pins linux-64 / linux-aarch64 / osx-arm64 until Modular publishes win-64 packages.
-          # Use preinstalled native Mojo SDK (`FLINT_MOJO_BIN` or `mojo` on PATH) when present, or run
-          # `pixi install` only when `pixi.toml` explicitly enables `win-64` in `platforms = [...]`.
-          $mojoBin = $env:FLINT_MOJO_BIN
-          if (-not $mojoBin -and (Get-Command mojo -ErrorAction SilentlyContinue)) {
-            $mojoBin = (Get-Command mojo).Source
-          }
-          $pixiHasWin64 = Select-String -Path pixi.toml -Pattern '^\s*platforms\s*=.*win-64' -Quiet
-          if (-not $mojoBin -and $pixiHasWin64) {
-            pixi install
-            $mojoBin = (pixi run where.exe mojo 2>$null | Select-Object -First 1)
-          }
-          if ($mojoBin) {
-            Write-Host "[Windows Smoke] Using native Mojo SDK: $mojoBin"
-            "FLINT_MOJO_BIN=$mojoBin" | Out-File -FilePath $env:GITHUB_ENV -Append
-            "mojo_bin=$mojoBin" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-            "has_native_mojo=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          } else {
-            Write-Host "[Windows Smoke] Native win-64 Mojo toolchain not present (pixi.toml omits win-64 and FLINT_MOJO_BIN/mojo unavailable); running Windows Python/CLI/packaging verification."
-            "has_native_mojo=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          }
+        run: ./.github/scripts/resolve-windows-mojo.ps1
 
       - name: Verify CLI, bridge parity, templates, packaging & import graph on Windows
         shell: pwsh
@@ -1068,25 +1047,7 @@ jobs:
       - name: Resolve Mojo 1.3 toolchain via native Windows SDK or Pixi win-64
         id: mojo
         shell: pwsh
-        run: |
-          $mojoBin = $env:FLINT_MOJO_BIN
-          if (-not $mojoBin -and (Get-Command mojo -ErrorAction SilentlyContinue)) {
-            $mojoBin = (Get-Command mojo).Source
-          }
-          $pixiHasWin64 = Select-String -Path pixi.toml -Pattern '^\s*platforms\s*=.*win-64' -Quiet
-          if (-not $mojoBin -and $pixiHasWin64) {
-            pixi install
-            $mojoBin = (pixi run where.exe mojo 2>$null | Select-Object -First 1)
-          }
-          if ($mojoBin) {
-            Write-Host "[windows-x64-verify] Using native Mojo SDK: $mojoBin"
-            "FLINT_MOJO_BIN=$mojoBin" | Out-File -FilePath $env:GITHUB_ENV -Append
-            "mojo_bin=$mojoBin" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-            "has_native_mojo=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          } else {
-            Write-Host "[windows-x64-verify] Native win-64 Mojo toolchain not present; mobile scaffold & Win64 ABI static checks completed."
-            "has_native_mojo=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          }
+        run: ./.github/scripts/resolve-windows-mojo.ps1
 
       - name: Compile & run Win64 Wasm JIT suite (`jit_compile_x86_64_win64`) under --Werror
         if: steps.mojo.outputs.has_native_mojo == 'true'

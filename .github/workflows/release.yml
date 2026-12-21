@@ -327,18 +327,7 @@ jobs:
       - name: Resolve native Windows Mojo SDK (or pixi win-64 when available)
         id: mojo
         shell: pwsh
-        run: |
-          $mojoBin = $env:FLINT_MOJO_BIN
-          if (-not $mojoBin -and (Get-Command mojo -ErrorAction SilentlyContinue)) {
-            $mojoBin = (Get-Command mojo).Source
-          }
-          if ($mojoBin) {
-            "mojo_bin=$mojoBin" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-            "has_native_mojo=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          } else {
-            Write-Host "[Windows Release] Native win-64 Mojo binary not preinstalled; packaging pure-Mojo SDK + Python CLI + launcher."
-            "has_native_mojo=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          }
+        run: ./.github/scripts/resolve-windows-mojo.ps1
 
       - name: Build Windows binaries when native Mojo SDK is present
         if: steps.mojo.outputs.has_native_mojo == 'true'
