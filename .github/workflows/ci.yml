@@ -669,6 +669,7 @@ jobs:
           from flint.platform.ios_window import IosWindow
           from flint.platform.vulkan import VulkanGpu
           from flint.render.swapchain_surface import SwapchainSurface, SURFACE_COCOA_METAL, SURFACE_IOS
+          from test_flint_v5_platform_lifecycle import test_quit_signal_flag
           def main() raises:
               var pool = JobPool()
               if not pool.start(2):
@@ -717,6 +718,7 @@ jobs:
               if len(ca_devs) > 0 and ca_devs[0].device_id != 0:
                   if not ca_opened or not ca_buf_configured:
                       raise Error("[macOS Live Smoke] ERROR: CoreAudio MacOsAudioUnitSink open or buffer_frame_size_configured failed")
+              test_quit_signal_flag()
           EOF
           pixi run mojo build --target-accelerator apple-m1 build/macos_platform_compile_smoke.mojo -I src -I tests -O1 --fp-mode contract=off --Werror -o build/macos_platform_compile_smoke
           ./build/macos_platform_compile_smoke

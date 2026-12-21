@@ -561,16 +561,17 @@ def set_signal_action(signal: Int32, action: Int, previous: Int = 0) -> Int32:
         _ = previous
         return Int32(0)
     else:
-        return external_call["sigaction", Int32](
-            signal, Pointer[UInt8, MutAnyOrigin](unsafe_from_address=action),
-            Pointer[UInt8, MutAnyOrigin](unsafe_from_address=previous),
-        )
+        # POSIX accepts NULL for either address. Keep the two machine words
+        # nullable at the FFI boundary, including query-only calls.
+        return external_call["sigaction", Int32](signal, action, previous)
 
 
 comptime QuitSignalHandler = def(Int32) abi("C") thin -> None
-comptime _SA_RESTART: Int = 0x10000000
-comptime _SA_RESETHAND: Int = 0x80000000
-comptime _SIGACTION_WORDS: Int = 19  # glibc struct sigaction: 152 bytes; sa_flags at byte 136
+# libc's 64-bit sigaction layout: Darwin uses a 32-bit mask, glibc a 128-byte mask.
+comptime _SIGACTION_WORDS: Int = 2 if CompilationTarget.is_macos() else 19
+comptime _SIGACTION_FLAGS_OFFSET: Int = 12 if CompilationTarget.is_macos() else 136
+comptime _SA_RESTART: UInt32 = 0x0002 if CompilationTarget.is_macos() else 0x10000000
+comptime _SA_RESETHAND: UInt32 = 0x0004 if CompilationTarget.is_macos() else 0x80000000
 
 
 def _quit_signal_handler(signal: Int32) abi("C"):
@@ -608,7 +609,8 @@ def install_quit_signal_handlers() -> Bool:
     else:
         var action = List[Int](length=_SIGACTION_WORDS, fill=0)
         Pointer[QuitSignalHandler, origin=MutAnyOrigin](unsafe_from_address=Int(action.unsafe_ptr()))[unsafe_offset=0] = _quit_signal_handler
-        action[17] = _SA_RESTART | _SA_RESETHAND
+        var flags = action.unsafe_ptr().unsafe_bitcast[UInt32]()
+        flags[unsafe_offset=_SIGACTION_FLAGS_OFFSET // 4] = _SA_RESTART | _SA_RESETHAND
         var ok = True
         var signals = _quit_signals()
         for sig in signals:
