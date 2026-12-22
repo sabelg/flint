@@ -365,7 +365,8 @@ jobs:
   tools-web-cli:
     name: Tools, WebGPU & CLI Publish (Python + JS lint)
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    # The CLI suite also compiles and smoke-tests native game templates.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
@@ -571,7 +572,7 @@ jobs:
     env:
       FLINT_NO_BUILD_STAMP_MOJO: "1"
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: ${{ (matrix.suite == 'studio' || matrix.suite == 'subsystems') && 90 || 30 }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
