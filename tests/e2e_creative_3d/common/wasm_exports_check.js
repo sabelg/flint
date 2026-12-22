@@ -10,7 +10,7 @@ const pick=x=>{const uv=view().projectPoint(x,0.25,0);return uv && view().pickAt
 async function startTiles() {
   view().setView([0,0.25,6],[0,0.25,0]);
   window.tiles=flintTerrain.streamTileset("/tileset.json");
-  await Promise.race([waitFor(()=>pick(-1)==="west"),tiles.done.then(()=>{throw Error("Held tile returned early");})]);
+  await Promise.race([waitFor(()=>pick(-2)==="west"),tiles.done.then(()=>{throw Error("Held tile returned early");})]);
   const initial=view().getCameraState().yaw;
   const begin=performance.now();let frames=0;
   while(performance.now()-begin<2000) {
@@ -18,17 +18,17 @@ async function startTiles() {
     await frame();frames++;
   }
   expect(frames>=2 && view().getCameraState().yaw!==initial,"Camera stalled");
-  expect(pick(-1)==="west" && pick(1)!=="east","Unexpected picks during stalled response");
+  expect(pick(-2)==="west" && pick(2)!=="east","Unexpected picks during stalled response");
   return {frames};
 }
 async function finishTiles() {
-  await tiles.done; await waitFor(()=>pick(1)==="east");
-  expect(pick(-1)==="west","Lost resident tile");
+  await tiles.done; await waitFor(()=>pick(2)==="east");
+  expect(pick(-2)==="west","Lost resident tile");
   tiles.close();
 }
 async function offlineTiles() {
   window.tiles=flintTerrain.streamTileset("/tileset.json");
-  await tiles.done; await waitFor(()=>pick(1)==="east" && pick(-1)==="west");tiles.close();
+  await tiles.done; await waitFor(()=>pick(2)==="east" && pick(-2)==="west");tiles.close();
 }
 
 async function terrainChecks(directAvailable) {
