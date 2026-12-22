@@ -256,35 +256,42 @@ struct VOut {
     baseCol *= 0.86 + 0.20 * ring;
     roughness = 0.44 + 0.08 * g;
   } else if (mid == 6) {
-    // 6: Woven Linen / Bouclé Upholstery
-    let wx = 0.5 + 0.5 * sin(uv.x * 130.0);
-    let wy = 0.5 + 0.5 * sin(uv.y * 130.0);
-    let weave = 0.94 + 0.08 * (wx * wy) + 0.04 * (fbm2(uv * 16.0) - 0.5);
-    baseCol *= weave;
-    roughness = 0.90;
+    // 6: glsl-studies Woven Linen / Bouclé Upholstery + Charlie Grazing Fabric Sheen
+    let wx = 0.5 + 0.5 * sin(uv.x * 145.0);
+    let wy = 0.5 + 0.5 * sin(uv.y * 145.0);
+    let weave = 0.90 + 0.12 * (wx * wy) + 0.05 * (fbm2(uv * 18.0) - 0.5);
+    let grazingSheen = pow(1.0 - max(dot(N, V), 0.0), 3.0) * 0.14;
+    baseCol = baseCol * weave + vec3<f32>(grazingSheen);
+    roughness = 0.88;
   } else if (mid == 7) {
-    // 7: Architectural Glazing (Schlick Fresnel sky reflection)
-    let fresnel = 0.06 + 0.94 * pow(1.0 - max(dot(N, V), 0.0), 4.0);
+    // 7: glsl-studies Low-E Thin-Film Architectural Glazing (Airy spectral tint + Fresnel reflection)
+    let ndvG = max(dot(N, V), 0.0);
+    let fresnel = 0.05 + 0.95 * pow(1.0 - ndvG, 4.0);
+    let phase = (2.1 + 1.4 * ndvG) * 3.2;
+    let thinFilm = vec3<f32>(0.5 + 0.5 * cos(phase), 0.5 + 0.5 * cos(phase + 2.09), 0.5 + 0.5 * cos(phase + 4.18));
     let skyRefl = select(
       mix(vec3<f32>(0.55, 0.72, 0.86), vec3<f32>(0.92, 0.96, 1.0), clamp(reflect(-V, N).y * 0.5 + 0.5, 0.0, 1.0)),
       evalMorningSky(reflect(-V, N)),
       U.envParams.x > 0.5
     );
-    baseCol = mix(baseCol, skyRefl, fresnel * 0.78);
-    roughness = 0.06;
-    alpha = mix(0.42, 0.92, fresnel);
+    baseCol = mix(baseCol, skyRefl + thinFilm * 0.07, fresnel * 0.82);
+    roughness = 0.05;
+    alpha = mix(0.38, 0.94, fresnel);
   } else if (mid == 8) {
-    // 8: Polished Quartz / Porcelain
-    let vein = smoothstep(0.46, 0.54, fbm2(uv * 3.5 + vec2<f32>(fbm2(uv * 2.0))));
-    baseCol *= mix(0.93, 1.02, vein);
-    roughness = 0.14;
+    // 8: glsl-studies Honed Travertine & Song Celadon Porcelain (veining + micro-crackle glaze!)
+    let vein = smoothstep(0.44, 0.56, fbm2(uv * 3.8 + vec2<f32>(fbm2(uv * 2.2))));
+    let crack = abs(fract(fbm2(uv * 9.0) * 4.0) - 0.5);
+    let craze = smoothstep(0.0, 0.035, crack);
+    baseCol *= mix(0.92, 1.03, vein) * mix(0.90, 1.0, craze);
+    roughness = mix(0.38, 0.12, craze);
   } else if (mid == 9) {
-    // 9: Dappled Forest & Autumn Birch Foliage
+    // 9: glsl-studies Subsurface Leaf Venation & Dappled Forest Foliage
     let leaf = fbm2(i.wpos.xz * 4.5 + vec2<f32>(i.wpos.y * 3.2));
-    let fine = vnoise2(i.wpos.xz * 18.0 + vec2<f32>(i.wpos.y * 14.0));
-    baseCol *= 0.76 + 0.34 * leaf + 0.12 * (fine - 0.5);
-    roughness = 0.74;
-    bumpN = normalize(N + vec3<f32>((fine - 0.5) * 0.25, (leaf - 0.5) * 0.2, (fine - 0.5) * 0.25));
+    let fine = vnoise2(i.wpos.xz * 22.0 + vec2<f32>(i.wpos.y * 18.0));
+    let vein = smoothstep(0.42, 0.52, abs(sin(i.wpos.x * 16.0 + leaf * 5.0) * cos(i.wpos.z * 16.0)));
+    baseCol *= (0.74 + 0.34 * leaf + 0.12 * (fine - 0.5)) * mix(1.08, 0.94, vein);
+    roughness = 0.68;
+    bumpN = normalize(N + vec3<f32>((fine - 0.5) * 0.28, (leaf - 0.5) * 0.22, (fine - 0.5) * 0.28));
   } else if (mid == 10) {
     // 10: Brushed Metal / Cast Iron / PV Grid
     let cellX = smoothstep(0.0, 0.05, fract(uv.x * 3.0)) * smoothstep(0.0, 0.05, 1.0 - fract(uv.x * 3.0));
@@ -324,9 +331,20 @@ struct VOut {
     // 15: Warm 2700K Emissive Interior Architectural Lamp / Hearth Glow
     emissive = vec3<f32>(1.65, 1.15, 0.55);
     roughness = 0.20;
+  } else if (mid == 16) {
+    // 16: glsl-studies Silver Birch Bark (papery white bark + dark horizontal lenticel bands!)
+    let peel = fbm2(vec2<f32>(i.wpos.x * 4.0 + i.wpos.z * 4.0, i.wpos.y * 14.0));
+    let lent = smoothstep(0.72, 0.84, vnoise2(vec2<f32>(i.wpos.x * 3.5 + i.wpos.z * 3.5, i.wpos.y * 28.0)));
+    baseCol = mix(baseCol * (0.90 + 0.14 * peel), vec3<f32>(0.18, 0.16, 0.15), lent * 0.85);
+    roughness = mix(0.72, 0.92, lent);
   } else {
     roughness = 0.52;
   }
+
+  // Toksvig Specular AA: widen roughness smoothly based on micro-normal perturbation & grazing distance
+  let microVar = length(bumpN - N);
+  let camDistAA = length(i.wpos - U.camPos.xyz);
+  roughness = clamp(sqrt(roughness * roughness + microVar * microVar * 0.35 + camDistAA * 0.0018), 0.05, 0.98);
 
   let ndl = max(dot(bumpN, L), 0.0);
   let fillDir = normalize(vec3<f32>(-L.x, 0.55, -L.z));

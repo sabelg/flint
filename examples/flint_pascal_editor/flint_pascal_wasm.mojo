@@ -735,9 +735,9 @@ def fp_rebuild_mesh(ptr: Int) abi("C") -> Int32:
             _add_oriented_box(s[], x + sx * Float32(0.14), y + sy * Float32(0.36), z - sz * Float32(0.08), yaw + Float32(0.55), sx * Float32(0.72), sy * Float32(0.56), sz * Float32(0.70), col[0] * 1.06, col[1] * 1.08, col[2] * 1.02, Float32(1.0), False)
             _add_oriented_box(s[], x - sx * Float32(0.22), y + sy * Float32(0.06), z + sz * Float32(0.18), yaw + Float32(1.15), sx * Float32(0.55), sy * Float32(0.48), sz * Float32(0.58), col[0] * 0.92, col[1] * 0.96, col[2] * 0.90, Float32(1.0), False)
         elif kind == K_BIRCH:
-            # Tall slender silver-bark birch trunk + layered autumn-gold / olive misty foliage
-            if mode == MODE_PBR and not sel and not clash: s[].cur_mat_id = 0.0
-            _add_oriented_box(s[], x, y, z, yaw, Float32(0.18), sy * Float32(0.72), Float32(0.18), Float32(0.84), Float32(0.83), Float32(0.79), Float32(1.0), False)
+            # Tall slender silver-bark birch trunk (mat 16 = true lenticel birch bark!) + layered autumn-gold foliage
+            if mode == MODE_PBR and not sel and not clash: s[].cur_mat_id = 16.0
+            _add_oriented_box(s[], x, y, z, yaw, Float32(0.18), sy * Float32(0.72), Float32(0.18), Float32(0.86), Float32(0.85), Float32(0.81), Float32(1.0), False)
             if mode == MODE_PBR and not sel and not clash: s[].cur_mat_id = 9.0
             var r0 = max(sx, sz)
             _add_oriented_box(s[], x + Float32(0.25), y + sy * Float32(0.50), z - Float32(0.18), yaw + Float32(0.25), r0 * Float32(0.95), sy * Float32(0.25), r0 * Float32(0.92), col[0], col[1], col[2], Float32(1.0), False)
