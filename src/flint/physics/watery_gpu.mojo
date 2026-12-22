@@ -12,7 +12,8 @@ Unifies WateryJS-class browser optics with native NVIDIA/AMD MAX 26.8 GPU comput
 """
 
 from std.collections import List
-from std.math import abs, atan2, cos, exp, floor, max, min, sin, sqrt
+from std.math import abs, exp, floor, max, min, sqrt
+from flint.core.detmath import det_atan2, det_cos, det_sin
 from max.gpu import global_idx
 from max.gpu.host import DeviceBuffer, DeviceContext, HostBuffer
 from flint.ml.gpu import try_create_max_context
@@ -95,8 +96,8 @@ def _watery_swe_step_kernel(
         # Rankine vortex funnel depression + spiral foam arms
         var r = sqrt(ux * ux + uz * uz) + Float32(0.03)
         var target_funnel = -Float32(1.65) * exp(-r * r * Float32(7.5))
-        var ang = atan2(uz, ux)
-        var spiral = sin(ang * Float32(3.0) + r * Float32(14.0) - time_s * Float32(4.5))
+        var ang = det_atan2(uz, ux)
+        var spiral = det_sin(ang * Float32(3.0) + r * Float32(14.0) - time_s * Float32(4.5))
         hn = hn * Float32(0.86) + (target_funnel + Float32(0.05) * spiral * exp(-r * Float32(2.4))) * Float32(0.14)
         if r > Float32(0.06) and r < Float32(0.55) and spiral > Float32(0.55):
             extra_foam = Float32(0.06) * (Float32(1.0) - r)
@@ -105,7 +106,7 @@ def _watery_swe_step_kernel(
         var r1 = (ux + Float32(0.25)) * (ux + Float32(0.25)) + (uz + Float32(0.10)) * (uz + Float32(0.10))
         var r2 = (ux - Float32(0.28)) * (ux - Float32(0.28)) + (uz - Float32(0.22)) * (uz - Float32(0.22))
         if r1 < Float32(0.025) or r2 < Float32(0.022):
-            hn += Float32(0.025) * sin(time_s * Float32(9.0) + ux * Float32(18.0))
+            hn += Float32(0.025) * det_sin(time_s * Float32(9.0) + ux * Float32(18.0))
             extra_foam = Float32(0.09)
 
     # Clamp for unconditional numerical stability
@@ -184,8 +185,8 @@ def _watery_optics_kernel(
 
     # Dual-phase interference caustics attenuated gently with optical depth
     var p = Float32(tid) * Float32(0.17)
-    var c1 = sin(p + time_s * Float32(2.3)) * cos(p * Float32(1.37) - time_s * Float32(1.9))
-    var c2 = sin(p * Float32(0.61) - time_s * Float32(1.5)) * sin(p * Float32(2.11) + time_s * Float32(2.7))
+    var c1 = det_sin(p + time_s * Float32(2.3)) * det_cos(p * Float32(1.37) - time_s * Float32(1.9))
+    var c2 = det_sin(p * Float32(0.61) - time_s * Float32(1.5)) * det_sin(p * Float32(2.11) + time_s * Float32(2.7))
     var raw = max(Float32(0.0), Float32(0.5) + Float32(0.5) * (c1 + c2) * Float32(0.5))
     var caust = raw * raw * raw * exp(-Float32(0.18) * d)
     caustic_out.unsafe_offset(tid).unsafe_store(caust)
@@ -358,8 +359,8 @@ struct WaterySim(Movable):
                 if self.scene == SCENE_WHIRLPOOL:
                     var r = sqrt(ux * ux + uz * uz) + Float32(0.03)
                     var target_funnel = -Float32(1.65) * exp(-r * r * Float32(7.5))
-                    var ang = atan2(uz, ux)
-                    var spiral = sin(ang * Float32(3.0) + r * Float32(14.0) - self.time_s * Float32(4.5))
+                    var ang = det_atan2(uz, ux)
+                    var spiral = det_sin(ang * Float32(3.0) + r * Float32(14.0) - self.time_s * Float32(4.5))
                     hn = hn * Float32(0.86) + (target_funnel + Float32(0.05) * spiral * exp(-r * Float32(2.4))) * Float32(0.14)
                     if r > Float32(0.06) and r < Float32(0.55) and spiral > Float32(0.55):
                         extra_foam = Float32(0.06) * (Float32(1.0) - r)
@@ -367,7 +368,7 @@ struct WaterySim(Movable):
                     var r1 = (ux + Float32(0.25)) * (ux + Float32(0.25)) + (uz + Float32(0.10)) * (uz + Float32(0.10))
                     var r2 = (ux - Float32(0.28)) * (ux - Float32(0.28)) + (uz - Float32(0.22)) * (uz - Float32(0.22))
                     if r1 < Float32(0.025) or r2 < Float32(0.022):
-                        hn += Float32(0.025) * sin(self.time_s * Float32(9.0) + ux * Float32(18.0))
+                        hn += Float32(0.025) * det_sin(self.time_s * Float32(9.0) + ux * Float32(18.0))
                         extra_foam = Float32(0.09)
                 hn = max(Float32(-2.5), min(Float32(2.5), hn))
                 self.h_next[tid] = hn
@@ -517,8 +518,8 @@ def eval_watery_optics_gpu(
         var t_s = max(Float32(0.0), min(Float32(1.0), (cv - SNELL_CRITICAL_COS + Float32(0.03)) / Float32(0.06)))
         snell[i] = t_s * t_s * (Float32(3.0) - Float32(2.0) * t_s)
         var p = Float32(i) * Float32(0.17)
-        var c1 = sin(p + time_s * Float32(2.3)) * cos(p * Float32(1.37) - time_s * Float32(1.9))
-        var c2 = sin(p * Float32(0.61) - time_s * Float32(1.5)) * sin(p * Float32(2.11) + time_s * Float32(2.7))
+        var c1 = det_sin(p + time_s * Float32(2.3)) * det_cos(p * Float32(1.37) - time_s * Float32(1.9))
+        var c2 = det_sin(p * Float32(0.61) - time_s * Float32(1.5)) * det_sin(p * Float32(2.11) + time_s * Float32(2.7))
         var raw = max(Float32(0.0), Float32(0.5) + Float32(0.5) * (c1 + c2) * Float32(0.5))
         caust[i] = raw * raw * raw * exp(-Float32(0.18) * d)
     return (caust^, trans^, snell^)
