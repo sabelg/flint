@@ -717,6 +717,9 @@ from flint.render.aaa_pathtrace import (
     AAA_GLOBALS_PT_SHUTTER_SEC_WORD,
     AAA_GLOBALS_PT_SPP_WORD,
     AAA_PT_ACCUM_WORDS,
+    AAA_PT_FLAG_REUSE,
+    AAA_PT_FLAG_REUSE_HISTORY,
+    PT_RESERVOIR_WORDS,
     AAA_PT_FLAG_ACTIVE,
     AAA_PT_FLAG_ADAPTIVE_SEM,
     AAA_PT_FLAG_CAM_SHUTTER_INTERP,
@@ -2740,6 +2743,13 @@ struct FlintAaaVulkanRenderer(Movable):
     var rg_compile_count: Int
     var layout_pathtrace_guides: Int
     var layout_pathtrace_aov: Int  # mean albedo + normal per pixel, for `render/oidn.mojo`
+    var pt_reuse: Bool  # live path tracing borrows paths from nearby pixels and the last frame (ReSTIR)
+    var pt_reuse_frames: Int  # plain accumulation takes over once the view has been still this long
+    var pt_reuse_live: Bool  # this frame resamples
+    var pt_reuse_ready: Bool  # the last resampled frame left valid reservoirs
+    var pt_reuse_turn: Int
+    var pt_scene_hash: UInt64  # everything in `pt_accum_state_hash` except the camera
+    var layout_pathtrace_reservoirs: Int
     var pt_restarts: Int  # reseeds the noise whenever live accumulation starts over
     var flvm_page_pool_buf: GpuBuffer
     var flvm_residency_buf: GpuBuffer
@@ -3647,6 +3657,13 @@ struct FlintAaaVulkanRenderer(Movable):
         self.rg_compile_count = 0
         self.layout_pathtrace_guides = 0
         self.layout_pathtrace_aov = 0
+        self.pt_reuse = True
+        self.pt_reuse_frames = 16
+        self.pt_reuse_live = False
+        self.pt_reuse_ready = False
+        self.pt_reuse_turn = 0
+        self.pt_scene_hash = UInt64(0)
+        self.layout_pathtrace_reservoirs = 0
         self.pt_restarts = 0
         self.flvm_page_pool_buf = GpuBuffer()
         self.flvm_residency_buf = GpuBuffer()
@@ -7776,6 +7793,12 @@ struct FlintAaaVulkanRenderer(Movable):
         if ctx.pt_reset and not self.pt_freeze_accum_reset:
             self.pt_restarts += 1
         self.push_scratch[10] = UInt32(0) if self.pt_freeze_accum_reset else UInt32(self.pt_restarts)
+        if self.pt_reuse_live:
+            var half = self.output_w * self.output_h * PT_RESERVOIR_WORDS
+            self.push_scratch[11] = UInt32(self.layout_pathtrace_reservoirs + half * (self.pt_reuse_turn & 1))
+            self.push_scratch[12] = UInt32(self.layout_pathtrace_reservoirs + half * ((self.pt_reuse_turn + 1) & 1))
+            self.pt_reuse_turn += 1
+            self.pt_reuse_ready = True
         self.vk.dispatch_aaa(
             cmd_slot,
             self.pipe_pathtrace,
@@ -15000,6 +15023,12 @@ struct FlintAaaVulkanRenderer(Movable):
                 self.layout_pathtrace_guides = hi.reserve("pathtrace_guides", max_pix * 6)
                 self.layout_pathtrace_aov = hi.reserve("pathtrace_aov", max_pix * 6)
                 self.layout_pt_env_alias = hi.reserve("pt_env_alias_64x32", PT_ENV_ALIAS_WORDS)
+                var reservoirs = 0
+                if self.pt_reuse and not self.pt_freeze_accum_reset:
+                    reservoirs = hi.reserve("pathtrace_reservoirs", max_pix * PT_RESERVOIR_WORDS * 2)
+                if reservoirs != self.layout_pathtrace_reservoirs:
+                    self.pt_reuse_ready = False
+                self.layout_pathtrace_reservoirs = reservoirs
             else:
                 self.layout_pathtrace_accum = 0
                 self.layout_pathtrace_guides = 0
@@ -15084,6 +15113,8 @@ struct FlintAaaVulkanRenderer(Movable):
             flags |= UInt64(1) << UInt64(8)
         if include_pt or self.enable_path_tracer:
             flags |= UInt64(1) << UInt64(9)
+            if self.pt_reuse and not self.pt_freeze_accum_reset:
+                flags |= UInt64(1) << UInt64(13)
         if self.sdf_gi_vol_enabled and len(self.sdf_gi_vol_words) > 0:
             flags |= UInt64(1) << UInt64(10)
         if self.image_effects:
@@ -17689,7 +17720,8 @@ struct FlintAaaVulkanRenderer(Movable):
         cl_hash: UInt64,
         tan_x: Float32,
         tan_y: Float32,
-    ) -> UInt64:
+    ) -> Tuple[UInt64, UInt64]:
+        """`(scene and camera, scene alone)`."""
         var h = UInt64(0x50545F5354415445)
         h = Self._pt_mix_u64(h, UInt64(self.output_w))
         h = Self._pt_mix_u64(h, UInt64(self.output_h))
@@ -17699,16 +17731,6 @@ struct FlintAaaVulkanRenderer(Movable):
         h = Self._pt_mix_u64(h, UInt64(len(self.materials)))
         h = Self._pt_mix_u64(h, UInt64(self.pt_material_epoch))
 
-        h = Self._pt_mix_vec3(h, self.cam_pos)
-        h = Self._pt_mix_vec3(h, self.cam_fwd)
-        h = Self._pt_mix_vec3(h, self.cam_right)
-        h = Self._pt_mix_vec3(h, self.cam_up)
-        h = Self._pt_mix_f32(h, self.fov_y_deg)
-        h = Self._pt_mix_f32(h, self.ortho_height)
-        h = Self._pt_mix_f32(h, self.near_z)
-        h = Self._pt_mix_f32(h, self.far_z)
-        h = Self._pt_mix_f32(h, tan_x)
-        h = Self._pt_mix_f32(h, tan_y)
 
         h = Self._pt_mix_vec3(h, self.sun_dir)
         h = Self._pt_mix_vec3(h, self.sun_radiance)
@@ -17733,7 +17755,6 @@ struct FlintAaaVulkanRenderer(Movable):
         h = Self._pt_mix_f32(h, self.pt_aperture_fstop)
         h = Self._pt_mix_f32(h, self.pt_focus_distance_m)
         h = Self._pt_mix_f32(h, self.pt_shutter_seconds)
-        h = Self._pt_mix_u64(h, UInt64(self.pt_samples_per_pixel))
 
         var check_inst = min(n_inst, len(self.frame_instances))
         for i in range(check_inst):
@@ -17755,7 +17776,19 @@ struct FlintAaaVulkanRenderer(Movable):
             h = Self._pt_mix_f32(h, glass.ior)
             h = Self._pt_mix_f32(h, glass.density)
             h = Self._pt_mix_f32(h, glass.dispersion)
-        return h
+        var scene = h
+        h = Self._pt_mix_vec3(h, self.cam_pos)
+        h = Self._pt_mix_vec3(h, self.cam_fwd)
+        h = Self._pt_mix_vec3(h, self.cam_right)
+        h = Self._pt_mix_vec3(h, self.cam_up)
+        h = Self._pt_mix_f32(h, self.fov_y_deg)
+        h = Self._pt_mix_f32(h, self.ortho_height)
+        h = Self._pt_mix_f32(h, self.near_z)
+        h = Self._pt_mix_f32(h, self.far_z)
+        h = Self._pt_mix_f32(h, tan_x)
+        h = Self._pt_mix_f32(h, tan_y)
+        h = Self._pt_mix_u64(h, UInt64(self.pt_samples_per_pixel))
+        return (h, scene)
 
     def render_frame(mut self, capture_readback: Bool = False, force_readback: Bool = False) -> Bool:
         if not self.active:
@@ -18520,7 +18553,12 @@ struct FlintAaaVulkanRenderer(Movable):
         var pt_lens_radius_m = Float32(0.0)
         var pt_shutter_frac = Float32(0.0)
         if run_pathtrace:
-            var pt_state_h = self._compute_pt_state_hash(n_inst, n_cl_lights, cl_hash, tan_x, tan_y)
+            var pt_hashes = self._compute_pt_state_hash(n_inst, n_cl_lights, cl_hash, tan_x, tan_y)
+            var pt_state_h = pt_hashes[0]
+            var gap = self.pt_sample_index > self.pt_reuse_frames
+            if gap and pt_hashes[1] != self.pt_scene_hash:
+                self.pt_reuse_ready = False  # reservoirs from before a long still stretch describe an older scene
+            self.pt_scene_hash = pt_hashes[1]
             if not self.pt_freeze_accum_reset:
                 if self.pt_frames_executed == 0 or pt_state_h != self.pt_accum_state_hash:
                     self.pt_sample_index = 0
@@ -18530,6 +18568,18 @@ struct FlintAaaVulkanRenderer(Movable):
                 pt_reset = self.pt_sample_index == 0
             pt_sample_idx = max(0, self.pt_sample_index)
             pt_flags |= AAA_PT_FLAG_ACTIVE
+            self.pt_reuse_live = (
+                self.pt_reuse
+                and not self.pt_freeze_accum_reset
+                and self.layout_pathtrace_reservoirs > 0
+                and self.vk.has_ray_query
+                and n_inst > 0
+                and pt_sample_idx < self.pt_reuse_frames
+            )
+            if self.pt_reuse_live:
+                pt_flags |= AAA_PT_FLAG_REUSE
+                if self.pt_reuse_ready:
+                    pt_flags |= AAA_PT_FLAG_REUSE_HISTORY
             if n_inst > 0:
                 pt_flags |= AAA_PT_FLAG_HAS_TLAS
             if (
@@ -21372,6 +21422,9 @@ struct FlintAaaVulkanRenderer(Movable):
         self.pt_shutter_seconds = other.pt_shutter_seconds
         self.pt_sample_index = 0
         self.pt_total_samples = other.pt_total_samples
+        self.pt_reuse = other.pt_reuse
+        self.pt_reuse_frames = other.pt_reuse_frames
+        self.pt_reuse_ready = False
         self.pt_freeze_accum_reset = False
         self.pt_accum_state_hash = UInt64(0)
         self.pt_has_prev_cam = False
