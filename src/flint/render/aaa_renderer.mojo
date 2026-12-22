@@ -13514,7 +13514,7 @@ struct FlintAaaVulkanRenderer(Movable):
             hdr_rgb_flat.append(px_v.y * safe_int)
             hdr_rgb_flat.append(px_v.z * safe_int)
         self.pt_env_alias_words = build_hdri_env_alias_table_from_hdr(
-            hdr_rgb_flat, hdr_img.width, hdr_img.height
+            hdr_rgb_flat, hdr_img.width, hdr_img.height, safe_rot
         )
         self.pt_env_alias_dirty = True
         self.upload_ibl_environment(ibl, clear_sky_anchors=show_background)

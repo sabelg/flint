@@ -11,6 +11,7 @@ Each check compares two renders that physics says are equal, so no reference ima
   area_factor   a finite light directly above a matte floor against its closed-form view factor
   lit_slab      the clear slab again, with an area light above it
   furnace       a solid glass ball vanishes in a uniform sky
+  sun_patch     a sky with one small bright patch: sampling the sky alone agrees with the full estimate, at low noise
 """
 from std.collections import List
 from std.math import abs, atan, max, min, sqrt
@@ -142,6 +143,11 @@ struct Report(Movable):
         )
 
 
+    def bound(mut self, name: String, got: Float32, most: Float32):
+        self.failed += 0 if got <= most else 1
+        print("ok  " if got <= most else "FAIL", name, " got", got, " at most", most)
+
+
 def sky(mut gpu: FlintAaaVulkanRenderer, level: Float32) raises:
     assert_true(gpu.set_hdri_environment(uniform_sky(Vec3(level, level, level)), show_background=True))
 
@@ -180,6 +186,28 @@ def checks(mut gpu: FlintAaaVulkanRenderer, mut r: Report) raises:
     var f = Setup(Vec3(0, 1.0, -4.0), Vec3(0, 1.0, 0), 20.0)
     f.meshes = [lens]
     r.check("furnace", center(render(gpu, f, 256, 12), 20), Vec3(1, 1, 1), 0.02)
+
+    # A small sun in the panorama, rotated by 70 degrees.
+    var patch = uniform_sky(Vec3(0.1, 0.1, 0.1))
+    patch.width = 512
+    patch.height = 256
+    patch.pixels = List[Vec3](length=512 * 256, fill=Vec3(0.1, 0.1, 0.1))
+    for y in range(60, 64):
+        for x in range(140, 144):
+            patch.pixels[y * 512 + x] = Vec3(4000, 4000, 4000)
+    assert_true(gpu.set_hdri_environment(patch, rotation_deg=70.0, show_background=True))
+    s.meshes = [floor_mesh]
+    var direct = render(gpu, s, 64, 1)
+    var full = center(render(gpu, s, 2048, 6), 24)
+    r.check("sun_patch", center(direct, 24), full, 0.04)
+    assert_true(full.x > 0.8, "The small sun is missing")
+    var spread: Float32 = 0
+    for y in range(H // 2 - 24, H // 2 + 24):
+        for x in range(W // 2 - 24, W // 2 + 24):
+            var d = direct[y * W + x].y - full.y
+            spread += d * d
+    var noise = sqrt(spread / Float32(48 * 48)) / full.y
+    r.bound("sun_patch noise at 64 samples", noise, 0.5)
 
     # The same radiance from a light instead of the sky.
     sky(gpu, 0.0)

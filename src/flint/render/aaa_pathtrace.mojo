@@ -17,7 +17,7 @@ Implements a `ShaderDsl` + `SPV_KHR_ray_query` compute pipeline (`aaa_pathtrace_
      resolved into `BIND_AAA_HDR_OUT` (`pix * 8`) for Bloom, Auto-Exposure, Display Tonemap & Readback.
 """
 from std.collections import List
-from std.math import acos, cos, max, min, sin, sqrt
+from std.math import acos, cos, floor, max, min, sin, sqrt
 from std.memory import bitcast
 from flint.core.math import Vec3
 from flint.render.spirv import AaaSpirvModule, MODEL_GL_COMPUTE
@@ -228,27 +228,52 @@ def build_hdri_env_alias_table_from_sh9(
     return build_hdri_env_alias_table(weights)
 
 
-def build_hdri_env_alias_table_from_hdr(hdr_rgb: List[Float32], img_w: Int, img_h: Int) -> List[UInt32]:
-    """Precomputes a 64x32 equal-solid-angle HDRI Vose Alias Table directly from an equirectangular HDR image."""
-    var weights = List[Float32](capacity=PT_ENV_ALIAS_CELLS)
+def build_hdri_env_alias_table_from_hdr(
+    hdr_rgb: List[Float32], img_w: Int, img_h: Int, rotation_deg: Float32 = 0.0
+) -> List[UInt32]:
+    """Precomputes the 64x32 equal-solid-angle alias table of an equirectangular HDR image. A cell weighs the
+    mean luminance of every texel inside it, so a sun smaller than a cell still counts. Bilinear lookup spreads a
+    texel into its neighbors, so they count at least half as much. Directions follow
+    `emit_sample_hdri_equirect_spv`: `u = phi / 2 pi + 0.5 - rotation / 360`."""
+    var sums = List[Float64](length=PT_ENV_ALIAS_CELLS, fill=0)
+    var areas = List[Float64](length=PT_ENV_ALIAS_CELLS, fill=0)
     if img_w <= 0 or img_h <= 0 or len(hdr_rgb) < img_w * img_h * 3:
-        return build_hdri_env_alias_table(weights)
+        return build_hdri_env_alias_table(List[Float32]())
+    var turn = rotation_deg / Float32(360.0)
+
+    @always_inline
+    def luminance(x: Int, y: Int) {imm} -> Float32:
+        var idx = (y * img_w + x) * 3
+        return (
+            Float32(0.2126) * max(Float32(0.0), hdr_rgb[idx])
+            + Float32(0.7152) * max(Float32(0.0), hdr_rgb[idx + 1])
+            + Float32(0.0722) * max(Float32(0.0), hdr_rgb[idx + 2])
+        )
+
+    for y in range(img_h):
+        var theta = (Float32(y) + Float32(0.5)) / Float32(img_h) * Float32(3.14159265)
+        var row = min(PT_ENV_ALIAS_H - 1, Int((cos(theta) + Float32(1.0)) * Float32(0.5) * Float32(PT_ENV_ALIAS_H)))
+        var ring = Float64(sin(theta))
+        for x in range(img_w):
+            var f = (Float32(x) + Float32(0.5)) / Float32(img_w) - Float32(0.5) + turn
+            var col = min(PT_ENV_ALIAS_W - 1, Int((f - floor(f)) * Float32(PT_ENV_ALIAS_W)))
+            var cell = row * PT_ENV_ALIAS_W + col
+            var beside = max(luminance((x + 1) % img_w, y), luminance((x + img_w - 1) % img_w, y))
+            beside = max(beside, max(luminance(x, max(0, y - 1)), luminance(x, min(img_h - 1, y + 1))))
+            sums[cell] += Float64(max(luminance(x, y), beside * Float32(0.5))) * ring
+            areas[cell] += ring
+    var weights = List[Float32](capacity=PT_ENV_ALIAS_CELLS)
     for r in range(PT_ENV_ALIAS_H):
         var cos_t = Float32(-1.0) + (Float32(r) + Float32(0.5)) * (Float32(2.0) / Float32(PT_ENV_ALIAS_H))
-        # Exact equirectangular zenith mapping `v = acos(cos_t) / pi`
-        var v_eq = acos(max(Float32(-1.0), min(Float32(1.0), cos_t))) * Float32(0.3183098861837907)
-        var sy = max(0, min(img_h - 1, Int(v_eq * Float32(img_h))))
+        var sy = max(0, min(img_h - 1, Int(acos(cos_t) * Float32(0.3183098861837907) * Float32(img_h))))
         for c in range(PT_ENV_ALIAS_W):
-            var u_eq = (Float32(c) + Float32(0.5)) / Float32(PT_ENV_ALIAS_W)
-            var sx = max(0, min(img_w - 1, Int(u_eq * Float32(img_w))))
-            var idx = (sy * img_w + sx) * 3
-            var lum = max(
-                Float32(1.0e-3),
-                Float32(0.2126) * max(Float32(0.0), hdr_rgb[idx])
-                + Float32(0.7152) * max(Float32(0.0), hdr_rgb[idx + 1])
-                + Float32(0.0722) * max(Float32(0.0), hdr_rgb[idx + 2]),
-            )
-            weights.append(lum)
+            var cell = r * PT_ENV_ALIAS_W + c
+            if areas[cell] > 0:
+                weights.append(max(Float32(1.0e-3), Float32(sums[cell] / areas[cell])))
+                continue
+            # Images coarser than the table: take the texel under the cell center.
+            var u = (Float32(c) + Float32(0.5)) / Float32(PT_ENV_ALIAS_W) + Float32(0.5) - turn
+            weights.append(max(Float32(1.0e-3), luminance(max(0, min(img_w - 1, Int((u - floor(u)) * Float32(img_w)))), sy)))
     return build_hdri_env_alias_table(weights)
 
 
@@ -954,7 +979,10 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True) -> List[UInt32]:
     var sr_c = _pt_sanitize_nonneg(s, sky_col[0])
     var sg_c = _pt_sanitize_nonneg(s, sky_col[1])
     var sb_c = _pt_sanitize_nonneg(s, sky_col[2])
-    s.begin_if(s.logical_and(s.ine(seg, s.uint(0)), s.fgt(firefly_clamp, s.float(0.0))))
+    # Only light that scattered and then crossed glass is capped: nothing samples it directly, and an uncapped sun
+    # there needs thousands of samples. Every other path has a low-noise partner in sky sampling.
+    var through_glass = s.logical_and(s.ine(b_cur, s.uint(0)), s.ine(s.load_u(prev_was_delta), s.uint(0)))
+    s.begin_if(s.logical_and(through_glass, s.fgt(firefly_clamp, s.float(0.0))))
     s.store(miss_r, s.nmin(sr_c, firefly_clamp))
     s.store(miss_g, s.nmin(sg_c, firefly_clamp))
     s.store(miss_b, s.nmin(sb_c, firefly_clamp))
@@ -1383,10 +1411,26 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True) -> List[UInt32]:
         s.end_if()
     var v_e = s.load_f(vis_e)
     s.begin_if(s.fgt(v_e, s.float(0.001)))
+    # The same radiance a scattered ray would collect in this direction, or the two estimates disagree.
     var env_nee = s.sample_cube_lod(env_cube, s.vec3(l_env[0], l_env[1], l_env[2]), s.float(0.0))
-    var er_n = _pt_sanitize_nonneg(s, s.fmul(s.extract_f(env_nee, 0), ibl_int))
-    var eg_n = _pt_sanitize_nonneg(s, s.fmul(s.extract_f(env_nee, 1), ibl_int))
-    var eb_n = _pt_sanitize_nonneg(s, s.fmul(s.extract_f(env_nee, 2), ibl_int))
+    var sky_n = emit_sota_sky_and_clouds_for_ray_spv(
+        s,
+        b_globals,
+        b_hist,
+        env_cube,
+        bindless_arr,
+        hx, hy, hz,
+        l_env[0], l_env[1], l_env[2],
+        fh,
+        s.fmul(s.extract_f(env_nee, 0), ibl_int),
+        s.fmul(s.extract_f(env_nee, 1), ibl_int),
+        s.fmul(s.extract_f(env_nee, 2), ibl_int),
+        s.float(0.0),
+        cloud_steps=8,
+    )
+    var er_n = _pt_sanitize_nonneg(s, sky_n[0])
+    var eg_n = _pt_sanitize_nonneg(s, sky_n[1])
+    var eb_n = _pt_sanitize_nonneg(s, sky_n[2])
     var bsdf_e = emit_bsdf_eval_spv(
         s, nx, ny, nz, vx, vy, vz, l_env[0], l_env[1], l_env[2],
         alb_r, alb_g, alb_b, f0_r, f0_g, f0_b, f90,
