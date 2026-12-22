@@ -1,29 +1,30 @@
-// Flint Pascal Scan-to-BIM Editor — Photorealistic WebGPU PBR + 2048px Sun Shadow Map + 4x MSAA + Procedural Architectural Textures (Zero Three.js)
+// Flint Pascal — Photorealistic WebGPU PBR + 2K PCF Sun Shadows + 4x MSAA + Procedural Architectural Textures + Misty Forest Lake (Zero Three.js)
 
 const WGSL_SHADER = /* wgsl */ `
 struct Uniforms {
   vp: mat4x4<f32>,
   lightVP: mat4x4<f32>,
-  camPos: vec4<f32>,
-  sunDir: vec4<f32>,   // xyz = normalized sun dir, w = sun intensity
-  sunCol: vec4<f32>,   // rgb = warm/cool sun tint, w = isLightTheme (1=studio, 0=dark)
-  params: vec4<f32>,   // x=pointSize, y=scanOpacity, z=edgeOpacity, w=time
+  invVp: mat4x4<f32>,
+  camPos: vec4<f32>,     // xyz = cam, w = timeSec
+  sunDir: vec4<f32>,     // xyz = normalized sun dir, w = sun intensity
+  sunCol: vec4<f32>,     // rgb = warm/cool sun tint, w = isLightTheme (1=studio, 0=dark)
+  envParams: vec4<f32>,  // x = hasLake (0/1), y = mistDensity, z = edgeOpacity, w = scanOpacity
 };
 @group(0) @binding(0) var<uniform> U: Uniforms;
 @group(0) @binding(1) var shadowMap: texture_depth_2d;
 @group(0) @binding(2) var shadowSampler: sampler_comparison;
 
-// ---- Fast deterministic 2D & 3D procedural value noise + FBM (zero external textures) ----
+// ---- Fast deterministic 2D procedural value noise + FBM (strict WGSL types) ----
 fn hash21(p: vec2<f32>) -> f32 {
   var q = fract(p * vec2<f32>(123.34, 456.21));
-  q += dot(q, q + 45.32);
+  q += vec2<f32>(dot(q, q + vec2<f32>(45.32)));
   return fract(q.x * q.y);
 }
 
 fn vnoise2(p: vec2<f32>) -> f32 {
   let i = floor(p);
   let f = fract(p);
-  let u = f * f * (3.0 - 2.0 * f);
+  let u = f * f * (vec2<f32>(3.0) - 2.0 * f);
   let a = hash21(i);
   let b = hash21(i + vec2<f32>(1.0, 0.0));
   let c = hash21(i + vec2<f32>(0.0, 1.0));
@@ -43,11 +44,10 @@ fn fbm2(p: vec2<f32>) -> f32 {
   return v;
 }
 
-// ---- 9-tap soft PCF Directional Sun Shadow Map lookup (uniform control flow!) ----
+// ---- 9-tap soft PCF Directional Sun Shadow Map lookup (uniform control flow) ----
 fn sampleShadowPCF(wpos: vec3<f32>, N: vec3<f32>) -> f32 {
   let L = normalize(U.sunDir.xyz);
   let ndl = max(dot(N, L), 0.0);
-  // Normal offset bias eliminates shadow acne on oblique walls and floors
   let biasedPos = wpos + N * mix(0.045, 0.015, ndl) + L * 0.015;
   let lclip = U.lightVP * vec4<f32>(biasedPos, 1.0);
   let ndc = lclip.xyz / max(lclip.w, 1e-5);
@@ -70,7 +70,6 @@ fn sampleShadowPCF(wpos: vec3<f32>, N: vec3<f32>) -> f32 {
   return mix(1.0, acc / 9.0, inBounds);
 }
 
-// ---- Cook-Torrance GGX Specular + ACES Filmic Tone Mapping ----
 fn ggxSpec(N: vec3<f32>, V: vec3<f32>, L: vec3<f32>, roughness: f32, F0: vec3<f32>) -> vec3<f32> {
   let H = normalize(V + L);
   let ndh = max(dot(N, H), 0.0);
@@ -88,20 +87,55 @@ fn ggxSpec(N: vec3<f32>, V: vec3<f32>, L: vec3<f32>, roughness: f32, F0: vec3<f3
 }
 
 fn acesFilmic(x: vec3<f32>) -> vec3<f32> {
-  let a = 2.51;
-  let b = 0.03;
-  let c = 2.43;
-  let d = 0.59;
-  let e = 0.14;
-  return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
+  return clamp((x * (2.51 * x + vec3<f32>(0.03))) / (x * (2.43 * x + vec3<f32>(0.59)) + vec3<f32>(0.14)), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
-// ---- Shadow Depth-Only Pass ----
+fn evalMorningSky(dir: vec3<f32>) -> vec3<f32> {
+  let d = normalize(dir);
+  let h = pow(clamp(d.y, 0.0, 1.0), 0.52);
+  let hor = vec3<f32>(0.84, 0.87, 0.89);
+  let zen = vec3<f32>(0.52, 0.64, 0.76);
+  var sky = mix(hor, zen, h);
+  let L = normalize(U.sunDir.xyz);
+  let sunD = max(dot(d, L), 0.0);
+  sky += U.sunCol.rgb * (pow(sunD, 90.0) * 1.45 + pow(sunD, 10.0) * 0.28);
+  // Soft distant misty forest tree line silhouette along horizon!
+  if (d.y > -0.02 && d.y < 0.14) {
+    let ang = atan2(d.z, d.x);
+    let treeH = 0.045 + 0.045 * fbm2(vec2<f32>(ang * 14.0, 3.2)) + 0.02 * vnoise2(vec2<f32>(ang * 42.0, 1.7));
+    let sil = smoothstep(treeH + 0.012, treeH - 0.008, d.y);
+    let forestCol = mix(vec3<f32>(0.36, 0.42, 0.44), hor, 0.52);
+    sky = mix(sky, forestCol, sil * 0.72);
+  }
+  return sky;
+}
+
+// ---- Pass 0: Atmospheric Morning Sky Dome (active in Lakeside Villa / Cinema mode) ----
+struct SkyOut {
+  @builtin(position) pos: vec4<f32>,
+  @location(0) ndc: vec2<f32>,
+};
+
+@vertex fn vs_sky(@builtin(vertex_index) vid: u32) -> SkyOut {
+  var pts = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+  var o: SkyOut;
+  o.pos = vec4<f32>(pts[vid], 0.9999, 1.0);
+  o.ndc = pts[vid];
+  return o;
+}
+
+@fragment fn fs_sky(i: SkyOut) -> @location(0) vec4<f32> {
+  let farP = U.invVp * vec4<f32>(i.ndc, 1.0, 1.0);
+  let dir = normalize(farP.xyz / farP.w - U.camPos.xyz);
+  return vec4<f32>(acesFilmic(evalMorningSky(dir)), 1.0);
+}
+
+// ---- Pass 1: Shadow Depth-Only Pass ----
 @vertex fn vs_shadow(@location(0) pos: vec3<f32>) -> @builtin(position) vec4<f32> {
   return U.lightVP * vec4<f32>(pos, 1.0);
 }
 
-// ---- Main Architectural PBR Mesh Pass ----
+// ---- Pass 2: Main Architectural PBR Mesh Pass ----
 struct VIn {
   @location(0) pos: vec3<f32>,
   @location(1) norm: vec3<f32>,
@@ -129,7 +163,6 @@ struct VOut {
 @fragment fn fs_mesh(i: VOut) -> @location(0) vec4<f32> {
   var N = normalize(i.norm);
   let V = normalize(U.camPos.xyz - i.wpos);
-  // Flip normal for double-sided faces so interiors always light accurately
   if (dot(N, V) < 0.0) { N = -N; }
   let L = normalize(U.sunDir.xyz);
   let isLight = U.sunCol.w > 0.5;
@@ -141,8 +174,8 @@ struct VOut {
   var metallic = 0.0;
   var alpha = i.col.a;
   var bumpN = N;
+  var emissive = vec3<f32>(0.0);
 
-  // Choose clean triplanar UV coordinates by dominant normal axis
   let an = abs(N);
   var uv = i.wpos.xz;
   if (an.x > an.y && an.x > an.z) {
@@ -151,13 +184,11 @@ struct VOut {
     uv = i.wpos.xy;
   }
 
-  // ---- World-Space Procedural Architectural PBR Material Synthesizer ----
   if (mid == 0) {
-    // 0: Warm Architectural Plaster / Stucco Walls + Clean Cutaway Top Cap
+    // 0: Warm Architectural Plaster / Birch Bark
     let grain = fbm2(uv * 11.0);
     let fine = vnoise2(uv * 42.0);
     if (N.y > 0.85 && i.wpos.y > 2.2) {
-      // Darker architectural poché cutaway wall top cap (reads cleanly in 3D!)
       baseCol = mix(baseCol * 0.62, vec3<f32>(0.42, 0.44, 0.47), 0.45);
       roughness = 0.86;
     } else {
@@ -168,7 +199,7 @@ struct VOut {
       bumpN = normalize(N + vec3<f32>(bx, 0.0, bz));
     }
   } else if (mid == 1) {
-    // 1: Oak Hardwood Parquet Planks (1.15m x 0.16m staggered courses + wood grain fibers!)
+    // 1: Oak Hardwood Parquet Planks
     let puv = i.wpos.xz;
     let row = floor(puv.y / 0.16);
     let rowOff = hash21(vec2<f32>(row, 17.3)) * 1.15;
@@ -176,7 +207,6 @@ struct VOut {
     let fx = fract((puv.x + rowOff) / 1.15);
     let fy = fract(puv.y / 0.16);
     let plankSeed = hash21(vec2<f32>(colIdx, row));
-    // Realistic wood grain streaks along plank length
     let fiber = fbm2(vec2<f32>(puv.x * 2.4 + plankSeed * 10.0, puv.y * 36.0));
     let rings = 0.5 + 0.5 * sin(puv.y * 55.0 + fiber * 6.5 + plankSeed * 12.0);
     let seamX = smoothstep(0.0, 0.014, fx) * smoothstep(0.0, 0.014, 1.0 - fx);
@@ -187,7 +217,7 @@ struct VOut {
     roughness = mix(0.68, 0.36 + 0.12 * fiber, seam);
     bumpN = normalize(N + vec3<f32>((rings - 0.5) * 0.06, 0.0, (1.0 - seam) * 0.16));
   } else if (mid == 2) {
-    // 2: Ceramic Bathroom / Utility Tile (0.40m x 0.40m + recessed grout + glaze sheen!)
+    // 2: Ceramic Tile + Grout
     let tuv = i.wpos.xz / 0.40;
     let cell = floor(tuv);
     let f = fract(tuv);
@@ -200,7 +230,7 @@ struct VOut {
     baseCol = mix(vec3<f32>(0.56, 0.59, 0.62), tileCol, tileMask);
     roughness = mix(0.88, 0.20, tileMask);
   } else if (mid == 3) {
-    // 3: Architectural Concrete Plinth / Terrace (mineral aggregate + subtle joints)
+    // 3: Architectural Concrete Plinth
     let agg = fbm2(uv * 8.5);
     let spk = vnoise2(uv * 48.0);
     let jointX = smoothstep(0.0, 0.015, fract(uv.x * 0.5)) * smoothstep(0.0, 0.015, 1.0 - fract(uv.x * 0.5));
@@ -208,7 +238,7 @@ struct VOut {
     baseCol *= (0.86 + 0.18 * agg + 0.06 * (spk - 0.5)) * mix(0.84, 1.0, jointX * jointY);
     roughness = 0.80 - 0.10 * agg;
   } else if (mid == 4) {
-    // 4: Terracotta Overlapping Roof Shingles (curved barrel courses + sun weathering)
+    // 4: Terracotta / Dark Architectural Roof
     let course = floor(i.wpos.z * 3.8);
     let colT = floor(i.wpos.x * 4.2 + fract(course * 0.5));
     let fy = fract(i.wpos.z * 3.8);
@@ -220,39 +250,43 @@ struct VOut {
     roughness = 0.64;
     bumpN = normalize(N + vec3<f32>(cos(fx * 3.14159) * 0.18, 0.0, (1.0 - overlap) * 0.20));
   } else if (mid == 5) {
-    // 5: Warm Solid Oak Timber (doors, dining table, bed frame, cabinets, stair)
+    // 5: Warm Solid Oak / Cedar Timber
     let g = fbm2(vec2<f32>(uv.x * 3.5, uv.y * 22.0));
     let ring = 0.5 + 0.5 * sin(uv.y * 38.0 + g * 5.0);
     baseCol *= 0.86 + 0.20 * ring;
     roughness = 0.44 + 0.08 * g;
   } else if (mid == 6) {
-    // 6: Woven Linen / Bouclé Upholstery Fabric (beds, duvet, pillows, sofa!)
+    // 6: Woven Linen / Bouclé Upholstery
     let wx = 0.5 + 0.5 * sin(uv.x * 130.0);
     let wy = 0.5 + 0.5 * sin(uv.y * 130.0);
     let weave = 0.94 + 0.08 * (wx * wy) + 0.04 * (fbm2(uv * 16.0) - 0.5);
     baseCol *= weave;
     roughness = 0.90;
   } else if (mid == 7) {
-    // 7: Architectural Glazing (Schlick Fresnel sky reflection + subtle green-blue tint)
+    // 7: Architectural Glazing (Schlick Fresnel sky reflection)
     let fresnel = 0.06 + 0.94 * pow(1.0 - max(dot(N, V), 0.0), 4.0);
-    let skyRefl = mix(vec3<f32>(0.55, 0.72, 0.86), vec3<f32>(0.92, 0.96, 1.0), clamp(reflect(-V, N).y * 0.5 + 0.5, 0.0, 1.0));
+    let skyRefl = select(
+      mix(vec3<f32>(0.55, 0.72, 0.86), vec3<f32>(0.92, 0.96, 1.0), clamp(reflect(-V, N).y * 0.5 + 0.5, 0.0, 1.0)),
+      evalMorningSky(reflect(-V, N)),
+      U.envParams.x > 0.5
+    );
     baseCol = mix(baseCol, skyRefl, fresnel * 0.78);
     roughness = 0.06;
-    alpha = mix(0.46, 0.92, fresnel);
+    alpha = mix(0.42, 0.92, fresnel);
   } else if (mid == 8) {
-    // 8: Polished Quartz Countertop / Ceramic Bathtub (subtle stone veining + glossy sheen)
+    // 8: Polished Quartz / Porcelain
     let vein = smoothstep(0.46, 0.54, fbm2(uv * 3.5 + vec2<f32>(fbm2(uv * 2.0))));
     baseCol *= mix(0.93, 1.02, vein);
     roughness = 0.14;
   } else if (mid == 9) {
-    // 9: Stylized Architectural Tree Foliage (dappled leaf clusters + subsurface warmth)
-    let leaf = fbm2(i.wpos.xz * 4.5 + i.wpos.y * 3.2);
-    let fine = vnoise2(i.wpos.xz * 18.0 + i.wpos.y * 14.0);
-    baseCol *= 0.80 + 0.30 * leaf + 0.10 * (fine - 0.5);
+    // 9: Dappled Forest & Autumn Birch Foliage
+    let leaf = fbm2(i.wpos.xz * 4.5 + vec2<f32>(i.wpos.y * 3.2));
+    let fine = vnoise2(i.wpos.xz * 18.0 + vec2<f32>(i.wpos.y * 14.0));
+    baseCol *= 0.76 + 0.34 * leaf + 0.12 * (fine - 0.5);
     roughness = 0.74;
     bumpN = normalize(N + vec3<f32>((fine - 0.5) * 0.25, (leaf - 0.5) * 0.2, (fine - 0.5) * 0.25));
   } else if (mid == 10) {
-    // 10: Brushed Metal / Cast Iron Stove / PV Solar Array Grid
+    // 10: Brushed Metal / Cast Iron / PV Grid
     let cellX = smoothstep(0.0, 0.05, fract(uv.x * 3.0)) * smoothstep(0.0, 0.05, 1.0 - fract(uv.x * 3.0));
     let cellY = smoothstep(0.0, 0.05, fract(uv.y * 3.0)) * smoothstep(0.0, 0.05, 1.0 - fract(uv.y * 3.0));
     let brushed = 0.92 + 0.12 * vnoise2(vec2<f32>(uv.x * 60.0, uv.y * 6.0));
@@ -260,16 +294,40 @@ struct VOut {
     metallic = 0.68;
     roughness = 0.28;
   } else if (mid == 11) {
-    // 11: Forest-Green Louvered Window Shutters & Standing-Seam Entry Canopy
+    // 11: Louvered Shutters & Standing-Seam Canopy
     let slat = 0.84 + 0.22 * smoothstep(0.15, 0.85, fract(i.wpos.y * 16.0 + i.wpos.x * 5.0));
     baseCol *= slat;
     roughness = 0.48;
+  } else if (mid == 13) {
+    // 13: Weathered Damp Cedar Lakeside Boardwalk Deck (glossy morning dew + plank gaps!)
+    let duv = i.wpos.xz;
+    let board = floor(duv.x / 0.18);
+    let fx = fract(duv.x / 0.18);
+    let seed = hash21(vec2<f32>(board, 9.1));
+    let grain = fbm2(vec2<f32>(duv.x * 26.0, duv.y * 2.2 + seed * 8.0));
+    let gap = smoothstep(0.0, 0.08, fx) * smoothstep(0.0, 0.08, 1.0 - fx);
+    let damp = fbm2(duv * 0.55);
+    let weathered = mix(vec3<f32>(0.76, 0.72, 0.68), vec3<f32>(1.04, 0.96, 0.86), seed);
+    baseCol = baseCol * weathered * (0.82 + 0.28 * grain) * mix(0.32, 1.0, gap);
+    roughness = mix(0.75, mix(0.24, 0.52, damp), gap);
+    bumpN = normalize(N + vec3<f32>((1.0 - gap) * 0.22, 0.0, (grain - 0.5) * 0.08));
+  } else if (mid == 14) {
+    // 14: Mossy Wet Lakeside Shoreline Granite Boulders
+    let rock = fbm2(i.wpos.xz * 2.8 + vec2<f32>(i.wpos.y * 3.1));
+    let wet = smoothstep(0.30, -0.25, i.wpos.y);
+    let moss = smoothstep(0.35, 0.78, N.y + rock * 0.2) * (1.0 - wet * 0.75);
+    baseCol = mix(vec3<f32>(0.34, 0.36, 0.35), vec3<f32>(0.24, 0.36, 0.17), moss) * (0.72 + 0.42 * rock);
+    baseCol *= mix(1.0, 0.48, wet);
+    roughness = mix(0.84, 0.22, wet);
+    bumpN = normalize(N + vec3<f32>((rock - 0.5) * 0.28, 0.0, (rock - 0.5) * 0.28));
+  } else if (mid == 15) {
+    // 15: Warm 2700K Emissive Interior Architectural Lamp / Hearth Glow
+    emissive = vec3<f32>(1.65, 1.15, 0.55);
+    roughness = 0.20;
   } else {
-    // 12: Clean Provenance / Clash / Selection studio finish
     roughness = 0.52;
   }
 
-  // ---- Physically Based Architectural Lighting (Sun + 9-Tap PCF Shadow + Sky GI + Bounce) ----
   let ndl = max(dot(bumpN, L), 0.0);
   let fillDir = normalize(vec3<f32>(-L.x, 0.55, -L.z));
   let fillNdl = max(dot(bumpN, fillDir), 0.0);
@@ -282,30 +340,33 @@ struct VOut {
     isLight
   );
   let bounce = select(0.16, 0.26, isLight) * fillNdl * vec3<f32>(0.96, 0.92, 0.86);
-
-  // Subtle architectural contact AO near floor plane & interior corners
   let floorAo = clamp(0.82 + 0.18 * clamp((i.wpos.y + 0.05) * 1.1, 0.0, 1.0), 0.82, 1.0);
+
   let F0 = mix(vec3<f32>(0.04), baseCol, metallic);
   let kD = (vec3<f32>(1.0) - F0) * (1.0 - metallic);
   let diffuse = kD * baseCol * (sunRadiance * 0.92 + (skyCol * 0.52 + bounce) * floorAo);
   let spec = ggxSpec(bumpN, V, L, roughness, F0) * U.sunCol.rgb * U.sunDir.w * ndl * shadow;
-  // Soft sky IBL sheen on glossy/satin materials (oak floor, tiles, quartz, glazing, metal)
   let fresnelEnv = F0 + (max(vec3<f32>(1.0 - roughness), F0) - F0) * pow(1.0 - max(dot(bumpN, V), 0.0), 4.0);
   let envSpec = fresnelEnv * skyCol * (1.0 - roughness) * 0.35;
 
-  // Subsurface warm scattering on foliage when backlit by the sun
   var sss = vec3<f32>(0.0);
   if (mid == 9) {
     let back = pow(max(dot(V, -L), 0.0), 3.0);
     sss = baseCol * U.sunCol.rgb * (0.14 + 0.35 * back) * (0.4 + 0.6 * shadow);
   }
 
-  let hdr = diffuse + spec + envSpec + sss;
-  let ldr = acesFilmic(hdr * select(1.02, 1.12, isLight));
+  var hdr = diffuse + spec + envSpec + sss + emissive;
+  // Atmospheric morning forest mist in Lakeside Villa mode
+  if (U.envParams.y > 0.01) {
+    let dCam = length(i.wpos - U.camPos.xyz);
+    let mist = 1.0 - exp(-dCam * U.envParams.y);
+    hdr = mix(hdr, vec3<f32>(0.80, 0.84, 0.86), mist * 0.82);
+  }
+  let ldr = acesFilmic(hdr * select(1.02, 1.10, isLight));
   return vec4<f32>(ldr, alpha);
 }
 
-// ---- Architectural Shadow-Receiving Ground Courtyard Plane ----
+// ---- Pass 3: Architectural Shadow-Receiving Ground / Forest Shore Plane ----
 struct GOut {
   @builtin(position) clip: vec4<f32>,
   @location(0) wpos: vec3<f32>,
@@ -320,30 +381,102 @@ struct GOut {
 
 @fragment fn fs_ground(i: GOut) -> @location(0) vec4<f32> {
   let isLight = U.sunCol.w > 0.5;
+  let hasLake = U.envParams.x > 0.5;
   let shadow = sampleShadowPCF(i.wpos, vec3<f32>(0.0, 1.0, 0.0));
   let dist = length(i.wpos.xz);
-  // Subtle organic courtyard/grass micro-texture + architectural 1m drafting grid
   let n = fbm2(i.wpos.xz * 0.45);
+  let fine = vnoise2(i.wpos.xz * 3.2);
+
+  var col = vec3<f32>(0.85);
+  if (hasLake) {
+    // Organic forest floor: mossy grass & dark pine needles sloping gently toward the lake!
+    let moss = mix(vec3<f32>(0.24, 0.31, 0.19), vec3<f32>(0.36, 0.38, 0.24), n) * (0.82 + 0.30 * fine);
+    let shoreWet = smoothstep(3.8, 2.0, i.wpos.z);
+    col = mix(moss * 0.52, moss, shoreWet);
+    let shadowTint = vec3<f32>(0.50, 0.54, 0.58);
+    col *= mix(shadowTint, vec3<f32>(1.0), shadow);
+    let dCam = length(i.wpos - U.camPos.xyz);
+    let mist = 1.0 - exp(-dCam * U.envParams.y);
+    col = mix(col, vec3<f32>(0.80, 0.84, 0.86), mist * 0.85);
+    return vec4<f32>(acesFilmic(col), 1.0);
+  }
+
   let gx = abs(fract(i.wpos.x + 0.5) - 0.5);
   let gz = abs(fract(i.wpos.z + 0.5) - 0.5);
   let grid = 1.0 - smoothstep(0.0, 0.022, min(gx, gz));
-
-  var col = select(
+  col = select(
     vec3<f32>(0.075, 0.092, 0.125),
     mix(vec3<f32>(0.855, 0.865, 0.852), vec3<f32>(0.825, 0.842, 0.822), n),
     isLight
   );
-  // Subtle grid lines fading cleanly with distance
   let gridFade = smoothstep(26.0, 6.0, dist);
   col = mix(col, select(vec3<f32>(0.18, 0.25, 0.38), vec3<f32>(0.73, 0.75, 0.78), isLight), grid * gridFade * select(0.45, 0.35, isLight));
-  // Real soft directional shadow cast by the entire house, canopy & trees onto the ground!
   let shadowTint = select(vec3<f32>(0.42, 0.45, 0.52), vec3<f32>(0.64, 0.67, 0.73), isLight);
   col *= mix(shadowTint, vec3<f32>(1.0), shadow);
-  // Seamless atmospheric horizon fade
   let fogCol = select(vec3<f32>(0.062, 0.075, 0.102), vec3<f32>(0.905, 0.912, 0.922), isLight);
   let fog = smoothstep(18.0, 44.0, dist);
   col = mix(col, fogCol, fog);
   return vec4<f32>(col, 1.0);
+}
+
+// ---- Pass 4: WebGPU Misty Forest Lake (Capillary Ripples + Fresnel Sky/Forest Reflections + Beer-Lambert Teal) ----
+@vertex fn vs_lake(@location(0) pos: vec3<f32>) -> GOut {
+  var o: GOut;
+  o.clip = U.vp * vec4<f32>(pos, 1.0);
+  o.wpos = pos;
+  return o;
+}
+
+@fragment fn fs_lake(i: GOut) -> @location(0) vec4<f32> {
+  let t = U.camPos.w;
+  let L = normalize(U.sunDir.xyz);
+  let V = normalize(U.camPos.xyz - i.wpos);
+  let shadow = sampleShadowPCF(i.wpos, vec3<f32>(0.0, 1.0, 0.0));
+
+  // Fine organic lakeside wind capillary ripples (like a calm misty forest lake!)
+  let r1 = fbm2(i.wpos.xz * 1.85 + vec2<f32>(t * 0.22, -t * 0.15));
+  let r2 = fbm2(i.wpos.xz * 4.40 - vec2<f32>(t * 0.30, t * 0.24));
+  let r3 = sin(i.wpos.z * 9.0 - t * 2.2 + r1 * 4.0) * 0.5 + 0.5;
+  let N = normalize(vec3<f32>(
+    (r1 - 0.5) * 0.16 + (r2 - 0.5) * 0.08,
+    1.0,
+    (r2 - 0.5) * 0.18 + (r3 - 0.5) * 0.09
+  ));
+
+  let ndv = clamp(dot(N, V), 0.0, 1.0);
+  let fresnel = 0.020 + 0.980 * pow(1.0 - ndv, 4.5);
+
+  // Curved organic shoreline depth (shallows near z ~ 2.4m & west cove -> deep emerald-teal open lake!)
+  let shoreCurve = 2.6 + 1.35 * sin(i.wpos.x * 0.26 + 0.4) + 0.55 * cos(i.wpos.x * 0.65);
+  let shoreDist = max(0.0, i.wpos.z - shoreCurve);
+  let depthM = shoreDist * 0.48 + 0.15;
+
+  // Beer-Lambert crystal-teal lake absorption
+  let bedStone = mix(vec3<f32>(0.26, 0.28, 0.24), vec3<f32>(0.12, 0.22, 0.24), r1);
+  let deepTeal = vec3<f32>(0.04, 0.20, 0.26);
+  let trans = exp(-vec3<f32>(0.42, 0.16, 0.11) * depthM);
+  var refr = mix(deepTeal, bedStone, trans) * mix(0.65, 1.0, shadow);
+
+  // Sky + reflected distant forest + warm villa deck light glow
+  let reflDir = reflect(-V, N);
+  var refl = evalMorningSky(vec3<f32>(reflDir.x, max(0.01, reflDir.y), reflDir.z));
+  // Subtle dark pine reflection tint near shoreline
+  let treeRefl = smoothstep(7.5, 0.5, shoreDist);
+  refl = mix(refl, vec3<f32>(0.14, 0.22, 0.24), treeRefl * 0.42);
+  let H = normalize(L + V);
+  let glint = U.sunCol.rgb * pow(max(dot(N, H), 0.0), 260.0) * 2.2 * shadow;
+
+  var col = mix(refr, refl, fresnel) + glint;
+  // Soft shore contact ripple lace
+  let shoreFoam = smoothstep(0.55, 0.02, shoreDist) * (0.35 + 0.65 * r2) * 0.35;
+  col = mix(col, vec3<f32>(0.88, 0.93, 0.95), shoreFoam);
+
+  // Seamless atmospheric morning mist over the far lake horizon
+  let dCam = length(i.wpos - U.camPos.xyz);
+  let mist = 1.0 - exp(-dCam * U.envParams.y);
+  col = mix(col, vec3<f32>(0.80, 0.84, 0.86), mist * 0.85);
+  let alpha = smoothstep(-0.08, 0.38, i.wpos.z - shoreCurve);
+  return vec4<f32>(acesFilmic(col), clamp(alpha, 0.0, 0.99));
 }
 
 // ---- Lines, CAD Edges & Measured Scan Point Cloud ----
@@ -376,8 +509,8 @@ struct LineOut {
   o.clip = p;
   let isLight = U.sunCol.w > 0.5;
   o.col = select(
-    vec4<f32>(0.07, 0.09, 0.13, U.params.z),
-    vec4<f32>(0.24, 0.26, 0.30, U.params.z * 0.42),
+    vec4<f32>(0.07, 0.09, 0.13, U.envParams.z),
+    vec4<f32>(0.24, 0.26, 0.30, U.envParams.z * 0.42),
     isLight
   );
   return o;
@@ -391,7 +524,7 @@ struct PtOut {
 @vertex fn vs_point(@location(0) pos: vec3<f32>, @location(1) col: vec4<f32>) -> PtOut {
   var o: PtOut;
   o.clip = U.vp * vec4<f32>(pos, 1.0);
-  o.col = vec4<f32>(col.rgb, col.a * U.params.y);
+  o.col = vec4<f32>(col.rgb, col.a * U.envParams.w);
   return o;
 }
 
@@ -493,7 +626,9 @@ export class FlintPascalRenderer {
       mode: "persp", // "persp" | "iso" | "plan"
     };
     this.theme = "studio"; // "studio" | "dark"
-    this.sunHour = 14.5;   // 7.5 (Morning) .. 13.0 (Noon) .. 17.5 (Golden Hour)
+    this.sunHour = 14.5;
+    this.hasLake = false;
+    this.mistDensity = 0.0;
     this.showScan = false;
     this.showEdges = true;
     this.scanOpacity = 0.85;
@@ -503,7 +638,7 @@ export class FlintPascalRenderer {
     this.scanPtCount = 0;
     this.previewLineVerts = 0;
     this.vp = new Float32Array(16);
-    this.invVp = null;
+    this.invVp = new Float32Array(16);
     this.frameMs = 0;
     this.sampleCount = 4;
   }
@@ -514,11 +649,14 @@ export class FlintPascalRenderer {
         const adapter = await navigator.gpu.requestAdapter();
         if (adapter) {
           this.device = await adapter.requestDevice();
+          this.device.addEventListener("uncapturederror", (e) => {
+            console.error("[FlintPascal WebGPU Error]", e.error ? e.error.message : e);
+          });
           this.context = this.canvas.getContext("webgpu");
           this.format = navigator.gpu.getPreferredCanvasFormat();
-          this.context.configure({ device: this.device, format: this.format, alphaMode: "premultiplied" });
-          this._buildPipelines();
-          this._buildGroundAndAxis();
+          this.context.configure({ device: this.device, format: this.format, alphaMode: "opaque" });
+          await this._buildPipelines();
+          this._buildGroundAndLake();
           this.backend = "WebGPU PBR · 4×MSAA · 2K Shadows";
           return true;
         }
@@ -531,26 +669,26 @@ export class FlintPascalRenderer {
     return false;
   }
 
-  _buildPipelines() {
+  async _buildPipelines() {
     const dev = this.device;
     const mod = dev.createShaderModule({ code: WGSL_SHADER });
-    // 2x mat4x4 (128B) + 4x vec4 (64B) = 192B uniform buffer
-    this.uniformBuf = dev.createBuffer({ size: 192, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    if (mod.getCompilationInfo) {
+      const info = await mod.getCompilationInfo();
+      for (const m of info.messages) {
+        if (m.type === "error") console.error(`[WGSL line ${m.lineNum}:${m.linePos}] ${m.message}`);
+      }
+    }
+    // 3x mat4x4 (192B) + 4x vec4 (64B) = 256B uniform buffer
+    this.uniformBuf = dev.createBuffer({ size: 256, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
 
-    // 2048x2048 Directional Sun Shadow Map
     this.shadowTex = dev.createTexture({
       size: [2048, 2048],
       format: "depth32float",
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
     });
     this.shadowView = this.shadowTex.createView();
-    this.shadowSampler = dev.createSampler({
-      compare: "less",
-      magFilter: "linear",
-      minFilter: "linear",
-    });
+    this.shadowSampler = dev.createSampler({ compare: "less", magFilter: "linear", minFilter: "linear" });
 
-    // Shadow pass bind group (only uniform buffer)
     const shadowBgl = dev.createBindGroupLayout({
       entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: "uniform" } }],
     });
@@ -559,7 +697,6 @@ export class FlintPascalRenderer {
       entries: [{ binding: 0, resource: { buffer: this.uniformBuf } }],
     });
 
-    // Main pass bind group (uniform + shadow depth texture + comparison sampler)
     const mainBgl = dev.createBindGroupLayout({
       entries: [
         { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } },
@@ -579,22 +716,11 @@ export class FlintPascalRenderer {
     const shadowLayout = dev.createPipelineLayout({ bindGroupLayouts: [shadowBgl] });
     const mainLayout = dev.createPipelineLayout({ bindGroupLayouts: [mainBgl] });
 
-    // 1. Directional Sun Shadow Pipeline (sampleCount=1, depth32float)
     this.shadowPipe = dev.createRenderPipeline({
       layout: shadowLayout,
-      vertex: {
-        module: mod,
-        entryPoint: "vs_shadow",
-        buffers: [{ arrayStride: 12, attributes: [{ shaderLocation: 0, offset: 0, format: "float32x3" }] }],
-      },
+      vertex: { module: mod, entryPoint: "vs_shadow", buffers: [{ arrayStride: 12, attributes: [{ shaderLocation: 0, offset: 0, format: "float32x3" }] }] },
       primitive: { topology: "triangle-list", cullMode: "none" },
-      depthStencil: {
-        format: "depth32float",
-        depthWriteEnabled: true,
-        depthCompare: "less",
-        depthBias: 2,
-        depthBiasSlopeScale: 2.0,
-      },
+      depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "less", depthBias: 2, depthBiasSlopeScale: 2.0 },
     });
 
     const blend = {
@@ -603,21 +729,33 @@ export class FlintPascalRenderer {
     };
     const msaa = { count: this.sampleCount };
 
-    // 2. Shadow-Receiving Courtyard Ground Pipeline (4x MSAA)
+    this.skyPipe = dev.createRenderPipeline({
+      layout: mainLayout,
+      vertex: { module: mod, entryPoint: "vs_sky" },
+      fragment: { module: mod, entryPoint: "fs_sky", targets: [{ format: this.format }] },
+      primitive: { topology: "triangle-list" },
+      depthStencil: { format: "depth24plus", depthWriteEnabled: false, depthCompare: "less-equal" },
+      multisample: msaa,
+    });
+
     this.groundPipe = dev.createRenderPipeline({
       layout: mainLayout,
-      vertex: {
-        module: mod,
-        entryPoint: "vs_ground",
-        buffers: [{ arrayStride: 12, attributes: [{ shaderLocation: 0, offset: 0, format: "float32x3" }] }],
-      },
+      vertex: { module: mod, entryPoint: "vs_ground", buffers: [{ arrayStride: 12, attributes: [{ shaderLocation: 0, offset: 0, format: "float32x3" }] }] },
       fragment: { module: mod, entryPoint: "fs_ground", targets: [{ format: this.format }] },
       primitive: { topology: "triangle-list", cullMode: "none" },
       depthStencil: { format: "depth24plus", depthWriteEnabled: true, depthCompare: "less" },
       multisample: msaa,
     });
 
-    // 3. Procedural Architectural PBR Mesh Pipeline (4x MSAA)
+    this.lakePipe = dev.createRenderPipeline({
+      layout: mainLayout,
+      vertex: { module: mod, entryPoint: "vs_lake", buffers: [{ arrayStride: 12, attributes: [{ shaderLocation: 0, offset: 0, format: "float32x3" }] }] },
+      fragment: { module: mod, entryPoint: "fs_lake", targets: [{ format: this.format, blend }] },
+      primitive: { topology: "triangle-list", cullMode: "none" },
+      depthStencil: { format: "depth24plus", depthWriteEnabled: true, depthCompare: "less" },
+      multisample: msaa,
+    });
+
     this.meshPipe = dev.createRenderPipeline({
       layout: mainLayout,
       vertex: {
@@ -636,19 +774,12 @@ export class FlintPascalRenderer {
       multisample: msaa,
     });
 
-    // 4. Preview Lines / Axis Pipeline (4x MSAA)
     this.linePipe = dev.createRenderPipeline({
       layout: mainLayout,
       vertex: {
         module: mod,
         entryPoint: "vs_line",
-        buffers: [{
-          arrayStride: 28,
-          attributes: [
-            { shaderLocation: 0, offset: 0, format: "float32x3" },
-            { shaderLocation: 1, offset: 12, format: "float32x4" },
-          ],
-        }],
+        buffers: [{ arrayStride: 28, attributes: [{ shaderLocation: 0, offset: 0, format: "float32x3" }, { shaderLocation: 1, offset: 12, format: "float32x4" }] }],
       },
       fragment: { module: mod, entryPoint: "fs_line", targets: [{ format: this.format, blend }] },
       primitive: { topology: "line-list" },
@@ -656,21 +787,15 @@ export class FlintPascalRenderer {
       multisample: msaa,
     });
 
-    // 5. Subtle Architectural CAD Edges Pipeline (4x MSAA)
     this.edgePipe = dev.createRenderPipeline({
       layout: mainLayout,
-      vertex: {
-        module: mod,
-        entryPoint: "vs_edge",
-        buffers: [{ arrayStride: 12, attributes: [{ shaderLocation: 0, offset: 0, format: "float32x3" }] }],
-      },
+      vertex: { module: mod, entryPoint: "vs_edge", buffers: [{ arrayStride: 12, attributes: [{ shaderLocation: 0, offset: 0, format: "float32x3" }] }] },
       fragment: { module: mod, entryPoint: "fs_line", targets: [{ format: this.format, blend }] },
       primitive: { topology: "line-list" },
       depthStencil: { format: "depth24plus", depthWriteEnabled: false, depthCompare: "less-equal" },
       multisample: msaa,
     });
 
-    // 6. Measured Scan Point Cloud Pipeline (4x MSAA)
     this.pointPipe = dev.createRenderPipeline({
       layout: mainLayout,
       vertex: {
@@ -687,7 +812,6 @@ export class FlintPascalRenderer {
       multisample: msaa,
     });
 
-    // Reusable GPU geometry buffers
     this.posBuf = dev.createBuffer({ size: 65536 * 12, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
     this.normBuf = dev.createBuffer({ size: 65536 * 12, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
     this.rgbaBuf = dev.createBuffer({ size: 65536 * 16, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
@@ -699,14 +823,22 @@ export class FlintPascalRenderer {
     this.previewBuf = dev.createBuffer({ size: 256 * 28, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
   }
 
-  _buildGroundAndAxis() {
-    const E = 52.0, y = -0.224;
+  _buildGroundAndLake() {
+    const E = 58.0, y = -0.226;
     const groundVerts = new Float32Array([
       -E, y, -E,   E, y, -E,   E, y,  E,
       -E, y, -E,   E, y,  E,  -E, y,  E,
     ]);
     this.groundBuf = this.device.createBuffer({ size: groundVerts.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
     this.device.queue.writeBuffer(this.groundBuf, 0, groundVerts);
+
+    const ly = -0.18;
+    const lakeVerts = new Float32Array([
+      -E, ly,  0.5,   E, ly,  0.5,   E, ly,  E,
+      -E, ly,  0.5,   E, ly,  E,    -E, ly,  E,
+    ]);
+    this.lakeBuf = this.device.createBuffer({ size: lakeVerts.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+    this.device.queue.writeBuffer(this.lakeBuf, 0, lakeVerts);
   }
 
   uploadMesh(pos, norm, rgba, matIds, indices, edgePos, vertCount, idxCount, edgeVertCount) {
@@ -743,9 +875,7 @@ export class FlintPascalRenderer {
       p1[0], 0.04, p1[1], ...c, p1[0], h, p1[1], ...c,
     ];
     this.previewLineVerts = segs.length / 7;
-    if (this.device) {
-      this.device.queue.writeBuffer(this.previewBuf, 0, new Float32Array(segs));
-    }
+    if (this.device) this.device.queue.writeBuffer(this.previewBuf, 0, new Float32Array(segs));
   }
 
   getEyePosition() {
@@ -800,14 +930,12 @@ export class FlintPascalRenderer {
   }
 
   _computeSun() {
-    // Map sunHour in [7.5 .. 17.5] to realistic sun azimuth & elevation
     const t = Math.max(0, Math.min(1, (this.sunHour - 7.5) / 10.0));
-    const az = -1.15 + t * 2.30; // East -> South -> West
-    const el = 0.34 + 0.62 * Math.sin(t * Math.PI); // 20° -> 55° -> 20°
+    const az = -1.15 + t * 2.30;
+    const el = 0.28 + 0.64 * Math.sin(t * Math.PI);
     const sx = Math.cos(el) * Math.sin(az);
     const sy = Math.sin(el);
     const sz = Math.cos(el) * Math.cos(az);
-    // Golden warmth at low elevation, crisp studio daylight at noon
     const golden = 1.0 - Math.sin(t * Math.PI);
     const sunRgb = [1.08, 1.02 - golden * 0.14, 0.94 - golden * 0.26];
     const intensity = 1.15 - golden * 0.12;
@@ -840,10 +968,10 @@ export class FlintPascalRenderer {
     const view = mat4LookAt(eye, this.camera.target, up);
     const proj =
       this.camera.mode === "persp"
-        ? mat4Perspective((42 * Math.PI) / 180, aspect, 0.1, 200)
-        : mat4Ortho(this.camera.dist * 0.55 * aspect, this.camera.dist * 0.55, 0.1, 200);
+        ? mat4Perspective((44 * Math.PI) / 180, aspect, 0.1, 220)
+        : mat4Ortho(this.camera.dist * 0.55 * aspect, this.camera.dist * 0.55, 0.1, 220);
     this.vp = mat4Mul(proj, view);
-    this.invVp = mat4Invert(this.vp);
+    this.invVp = mat4Invert(this.vp) || new Float32Array(16);
 
     if (!this.device) {
       this._render2D(w, h);
@@ -861,24 +989,25 @@ export class FlintPascalRenderer {
     }
 
     const sun = this._computeSun();
-    const sunEye = [sun.dir[0] * 24, sun.dir[1] * 24, sun.dir[2] * 24];
+    const sunEye = [sun.dir[0] * 26, sun.dir[1] * 26, sun.dir[2] * 26];
     const lightView = mat4LookAt(sunEye, [0, 0.5, 0], [0, 1, 0]);
-    const lightProj = mat4Ortho(13.5, 13.5, 1.0, 56.0);
+    const lightProj = mat4Ortho(15.5, 15.5, 1.0, 62.0);
     const lightVP = mat4Mul(lightProj, lightView);
 
     const isLight = this.theme === "studio";
-    const u = new Float32Array(48);
+    const u = new Float32Array(64);
     u.set(this.vp, 0);
     u.set(lightVP, 16);
-    u.set([eye[0], eye[1], eye[2], 1], 32);
-    u.set([sun.dir[0], sun.dir[1], sun.dir[2], sun.intensity], 36);
-    u.set([sun.rgb[0], sun.rgb[1], sun.rgb[2], isLight ? 1.0 : 0.0], 40);
-    u.set([2.5, this.scanOpacity, this.edgeOpacity, performance.now() * 0.001], 44);
+    u.set(this.invVp, 32);
+    u.set([eye[0], eye[1], eye[2], performance.now() * 0.001], 48);
+    u.set([sun.dir[0], sun.dir[1], sun.dir[2], sun.intensity], 52);
+    u.set([sun.rgb[0], sun.rgb[1], sun.rgb[2], isLight ? 1.0 : 0.0], 56);
+    u.set([this.hasLake ? 1.0 : 0.0, this.mistDensity, this.edgeOpacity, this.scanOpacity], 60);
     this.device.queue.writeBuffer(this.uniformBuf, 0, u);
 
     const enc = this.device.createCommandEncoder();
 
-    // ---- Pass 1: 2048x2048 Directional Sun Shadow Map ----
+    // Pass 1: 2048x2048 Directional Sun Shadow Map
     const sPass = enc.beginRenderPass({
       colorAttachments: [],
       depthStencilAttachment: {
@@ -897,7 +1026,7 @@ export class FlintPascalRenderer {
     }
     sPass.end();
 
-    // ---- Pass 2: 4x MSAA Architectural PBR + Soft Shadows ----
+    // Pass 2: 4x MSAA Architectural PBR + Misty Lake + Shadows
     const pass = enc.beginRenderPass({
       colorAttachments: [{
         view: this.msaaColorTex.createView(),
@@ -916,7 +1045,14 @@ export class FlintPascalRenderer {
       },
     });
 
-    // 1. Shadow-Receiving Architectural Ground Courtyard
+    // 0. Morning Mist Sky Dome (when Lakeside Villa active)
+    if (this.hasLake) {
+      pass.setPipeline(this.skyPipe);
+      pass.setBindGroup(0, this.mainBindGroup);
+      pass.draw(3);
+    }
+
+    // 1. Shadow-Receiving Courtyard / Forest Shore Ground
     pass.setPipeline(this.groundPipe);
     pass.setBindGroup(0, this.mainBindGroup);
     pass.setVertexBuffer(0, this.groundBuf);
@@ -934,7 +1070,15 @@ export class FlintPascalRenderer {
       pass.drawIndexed(this.idxCount);
     }
 
-    // 3. Subtle Architectural CAD Edges
+    // 3. Misty Rippling Forest Lake (when Lakeside Villa active)
+    if (this.hasLake) {
+      pass.setPipeline(this.lakePipe);
+      pass.setBindGroup(0, this.mainBindGroup);
+      pass.setVertexBuffer(0, this.lakeBuf);
+      pass.draw(6);
+    }
+
+    // 4. Subtle Architectural CAD Edges
     if (this.showEdges && this.edgeVertCount > 0) {
       pass.setPipeline(this.edgePipe);
       pass.setBindGroup(0, this.mainBindGroup);
@@ -942,7 +1086,7 @@ export class FlintPascalRenderer {
       pass.draw(this.edgeVertCount);
     }
 
-    // 4. Measured Scan Point Cloud
+    // 5. Measured Scan Point Cloud
     if (this.showScan && this.scanPtCount > 0) {
       pass.setPipeline(this.pointPipe);
       pass.setBindGroup(0, this.mainBindGroup);
@@ -951,7 +1095,7 @@ export class FlintPascalRenderer {
       pass.draw(this.scanPtCount);
     }
 
-    // 5. Interactive Wall Draw Preview
+    // 6. Interactive Wall Draw Preview
     if (this.previewLineVerts > 0) {
       pass.setPipeline(this.linePipe);
       pass.setBindGroup(0, this.mainBindGroup);

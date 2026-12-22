@@ -2,6 +2,7 @@
 // Powered by 100% Pure Mojo 1.3 Freestanding WASM (22.6 KiB) + WebGPU + Live MCP JSON-RPC 2.0
 import { FlintPascalRenderer } from "./webgpu_renderer.js";
 import { FlintPlan2DRenderer } from "./plan2d_renderer.js";
+import { ProceduralNatureAudio } from "./nature_audio.js";
 
 const NODE_STRIDE = 16;
 const KIND_META = {
@@ -34,6 +35,10 @@ const KIND_META = {
   tree: { id: 47, sx: 1.9, sy: 3.8, sz: 1.9, mat: "foliage" },
   canopy: { id: 48, sx: 2.1, sy: 0.65, sz: 1.15, mat: "standing_seam_green" },
   stove: { id: 49, sx: 0.65, sy: 1.15, sz: 0.65, mat: "cast_iron_green" },
+  deck: { id: 50, sx: 8.0, sy: 0.18, sz: 3.4, mat: "weathered_cedar" },
+  boulder: { id: 51, sx: 1.6, sy: 0.9, sz: 1.4, mat: "mossy_granite" },
+  birch: { id: 52, sx: 2.8, sy: 6.2, sz: 2.8, mat: "silver_birch" },
+  lamp: { id: 53, sx: 0.45, sy: 0.25, sz: 0.45, mat: "warm_led_2700k" },
 };
 const ID_TO_KIND = Object.fromEntries(Object.entries(KIND_META).map(([k, v]) => [v.id, k]));
 const PROV_TO_ID = { measured: 0, inferred: 1, unknown: 2, proposed: 3 };
@@ -174,6 +179,10 @@ class FlintPascalApp {
     this.ransacRmseMm = 0;
     this.scanXyzCache = null;
     this.scanCountCache = 0;
+    this.cinemaMode = false;
+    this.autoOrbit = false;
+    this.keysDown = new Set();
+    this.audio = new ProceduralNatureAudio();
   }
 
   async boot() {
@@ -218,7 +227,7 @@ class FlintPascalApp {
       cosh: Math.cosh, coshf: Math.cosh,
       tanh: Math.tanh, tanhf: Math.tanh,
     };
-    const resp = await fetch("./flint_pascal.wasm?v=4");
+    const resp = await fetch("./flint_pascal.wasm?v=5");
     const bytes = await resp.arrayBuffer();
     const { instance } = await WebAssembly.instantiate(bytes, { env });
     this.wasm = instance.exports;
@@ -244,15 +253,164 @@ class FlintPascalApp {
     document.getElementById("preset-select").value = name;
     if (name === "cozy_house") {
       this._seedCozyHouseScene();
+    } else if (name === "lakeside_villa") {
+      this._seedLakesideVillaScene();
     } else {
       this._seedScanToBimHallScene();
+    }
+  }
+
+  _seedLakesideVillaScene() {
+    this.auth.reset("Lakeside Timber Villa");
+    this.showRoof = true;
+    this.renderer.hasLake = true;
+    this.renderer.mistDensity = 0.020;
+    this.renderer.sunHour = 9.4;
+    this.renderer.showScan = false;
+    this.renderer.showEdges = false;
+    this.plan2d.hasLake = true;
+    document.getElementById("slider-sun").value = "9.4";
+    document.getElementById("val-sun").textContent = "09:24";
+    this.renderer.camera = { yaw: 0.46, pitch: 0.22, dist: 14.5, target: [-0.8, 1.4, 0.5], mode: "persp" };
+    this._syncToggleButtons();
+
+    const scanPts = this.wasm.fp_generate_demo_scan(this.statePtr);
+    const sXyz = this._f32(this.wasm.fp_scan_xyz_ptr(this.statePtr), scanPts * 3);
+    const sCol = this._f32(this.wasm.fp_scan_rgba_ptr(this.statePtr), scanPts * 4);
+    this.scanXyzCache = new Float32Array(sXyz);
+    this.scanCountCache = scanPts;
+    this.renderer.uploadScan(sXyz, sCol, scanPts);
+
+    const add = (spec) => this.auth.createNode(spec, "human", "preset_lakeside_villa");
+
+    // 1. Weathered Cedar Lakeside Boardwalk Deck overhanging the rippling misty lake + Concrete Plinth
+    add({ kind: "slab", name: "Villa Foundation", x: 0.2, y: -0.22, z: -2.2, sx: 11.4, sy: 0.22, sz: 7.4, provenance: "measured" });
+    add({ kind: "deck", name: "Lakeside Cedar Boardwalk", x: 1.6, y: -0.14, z: 3.1, sx: 9.6, sy: 0.18, sz: 3.8, provenance: "proposed" });
+    add({ kind: "deck", name: "East Pier Lounge", x: 5.4, y: -0.14, z: 5.8, sx: 3.4, sy: 0.18, sz: 4.8, provenance: "proposed" });
+
+    // 2. Interior Oak & Spa Stone Floor Finishes
+    add({ kind: "floor_wood", name: "Great Room Oak", x: 2.2, y: 0.0, z: -2.2, sx: 6.4, sy: 0.04, sz: 6.8, provenance: "proposed" });
+    add({ kind: "floor_wood", name: "Master Lake Suite Oak", x: -3.2, y: 0.0, z: -1.1, sx: 4.2, sy: 0.04, sz: 4.6, provenance: "proposed" });
+    add({ kind: "floor_tile", name: "Spa Bath Stone", x: -3.2, y: 0.0, z: -4.4, sx: 4.2, sy: 0.04, sz: 2.2, provenance: "proposed" });
+
+    // 3. Modern Glass-and-Timber Villa Walls (with wide panoramic lakefront windows!)
+    const h = 3.05, th = 0.22;
+    const wNorth = add({ kind: "wall", name: "Forest North Wall", x: 0.2, y: 0, z: -5.7, yaw: 0, sx: 11.0, sy: h, sz: th, provenance: "measured" });
+    const wSouth = add({ kind: "wall", name: "Lakefront Glass Facade", x: 0.2, y: 0, z: 1.3, yaw: 0, sx: 11.0, sy: h, sz: th, provenance: "measured" });
+    const wWest  = add({ kind: "wall", name: "West Birch Wall", x: -5.2, y: 0, z: -2.2, yaw: Math.PI * 0.5, sx: 7.2, sy: h, sz: th, provenance: "measured" });
+    const wEast  = add({ kind: "wall", name: "East Cedar Wall", x: 5.6, y: 0, z: -2.2, yaw: Math.PI * 0.5, sx: 7.2, sy: h, sz: th, provenance: "measured" });
+    const pMid   = add({ kind: "wall", name: "Suite Divider Wall", x: -1.0, y: 0, z: -2.2, yaw: Math.PI * 0.5, sx: 6.8, sy: h, sz: 0.16, provenance: "inferred" });
+    const pSpa   = add({ kind: "wall", name: "Spa Bath Partition", x: -3.1, y: 0, z: -3.3, yaw: 0, sx: 4.2, sy: h, sz: 0.16, provenance: "inferred" });
+
+    // Panoramic Lakefront Glazing & Sliding Deck Doors
+    add({ kind: "window", name: "Panoramic Lake Window L", host_id: wSouth.id, x: -3.1, y: 0.25, z: 1.3, yaw: 0, sx: 3.1, sy: 2.45, sz: th, provenance: "proposed" });
+    add({ kind: "window", name: "Panoramic Lake Window R", host_id: wSouth.id, x: 1.2, y: 0.25, z: 1.3, yaw: 0, sx: 3.4, sy: 2.45, sz: th, provenance: "proposed" });
+    add({ kind: "door",   name: "Cedar Deck Slider", host_id: wSouth.id, x: 4.1, y: 0, z: 1.3, yaw: 0, sx: 1.7, sy: 2.55, sz: th, provenance: "proposed" });
+    add({ kind: "window", name: "East Cove Window", host_id: wEast.id, x: 5.6, y: 0.45, z: -1.4, yaw: Math.PI * 0.5, sx: 2.6, sy: 2.15, sz: th, provenance: "proposed" });
+    add({ kind: "window", name: "Forest North Window", host_id: wNorth.id, x: 2.2, y: 0.75, z: -5.7, yaw: 0, sx: 2.8, sy: 1.65, sz: th, provenance: "proposed" });
+    add({ kind: "door",   name: "Suite Door", host_id: pMid.id, x: -1.0, y: 0, z: -1.8, yaw: Math.PI * 0.5, sx: 0.95, sy: 2.2, sz: 0.18, provenance: "proposed" });
+    add({ kind: "door",   name: "Spa Door", host_id: pSpa.id, x: -2.0, y: 0, z: -3.3, yaw: 0, sx: 0.90, sy: 2.2, sz: 0.18, provenance: "proposed" });
+
+    // 4. Furnished Interior + Warm Glowing 2700K Pendant Lamps + Outdoor Bistro Set on Cedar Deck
+    add({ kind: "sofa", name: "Lakeside Lounge Sofa", x: 1.6, y: 0.04, z: -0.6, yaw: 0, sx: 2.9, sy: 0.82, sz: 1.0, provenance: "proposed" });
+    add({ kind: "table", name: "Oak Coffee Table", x: 1.6, y: 0.04, z: -2.0, yaw: 0, sx: 1.3, sy: 0.44, sz: 0.75, provenance: "proposed" });
+    add({ kind: "counter", name: "Cedar Kitchen Island", x: 3.4, y: 0.04, z: -3.9, yaw: 0, sx: 3.2, sy: 0.92, sz: 0.95, provenance: "proposed" });
+    add({ kind: "table", name: "Lakeview Dining Table", x: 4.1, y: 0.04, z: -1.4, yaw: Math.PI * 0.5, sx: 2.2, sy: 0.76, sz: 1.0, provenance: "proposed" });
+    add({ kind: "stove", name: "Nordic Hearth Stove", x: 0.0, y: 0.04, z: -4.8, yaw: 0, sx: 0.7, sy: 1.2, sz: 0.7, provenance: "proposed" });
+    add({ kind: "bed", name: "Lakeview King Bed", x: -3.3, y: 0.04, z: -1.2, yaw: 0, sx: 2.2, sy: 0.65, sz: 1.9, provenance: "proposed" });
+    add({ kind: "bath", name: "Spa Soaking Tub", x: -3.5, y: 0.04, z: -4.5, yaw: 0, sx: 1.8, sy: 0.58, sz: 0.9, provenance: "proposed" });
+    add({ kind: "table", name: "Deck Bistro Table", x: 5.2, y: 0.04, z: 4.6, yaw: 0.2, sx: 1.05, sy: 0.74, sz: 1.05, provenance: "proposed" });
+    // Warm golden interior architectural lamps glowing through the lakefront glass!
+    add({ kind: "lamp", name: "Great Room Pendant 1", x: 1.6, y: 2.45, z: -1.2, sx: 0.45, sy: 0.25, sz: 0.45, provenance: "proposed" });
+    add({ kind: "lamp", name: "Kitchen Island Pendant", x: 3.4, y: 2.45, z: -3.9, sx: 0.55, sy: 0.22, sz: 0.35, provenance: "proposed" });
+    add({ kind: "lamp", name: "Suite Warm Lamp", x: -3.2, y: 2.40, z: -1.2, sx: 0.42, sy: 0.24, sz: 0.42, provenance: "proposed" });
+
+    // 5. Overhanging Cantilevered Roof + Timber Deck Columns
+    add({ kind: "roof", name: "Modern Gable Villa Roof", x: 0.2, y: 3.05, z: -1.7, yaw: 0, sx: 12.6, sy: 1.65, sz: 9.6, level_id: 2, provenance: "proposed" });
+    add({ kind: "column", name: "Deck Post West", x: -2.8, y: 0.0, z: 3.6, sx: 0.22, sy: 3.05, sz: 0.22, provenance: "proposed" });
+    add({ kind: "column", name: "Deck Post East", x: 5.8, y: 0.0, z: 3.6, sx: 0.22, sy: 3.05, sz: 0.22, provenance: "proposed" });
+
+    // 6. Mossy Shoreline Boulders hugging the curved lake edge!
+    add({ kind: "boulder", name: "Shore Boulder W1", x: -5.8, y: -0.22, z: 3.5, yaw: 0.4, sx: 2.3, sy: 1.15, sz: 1.8, provenance: "measured" });
+    add({ kind: "boulder", name: "Shore Boulder W2", x: -3.6, y: -0.22, z: 4.5, yaw: 1.2, sx: 1.8, sy: 0.85, sz: 1.5, provenance: "measured" });
+    add({ kind: "boulder", name: "Shore Boulder W3", x: -8.2, y: -0.22, z: 3.8, yaw: 2.1, sx: 2.8, sy: 1.35, sz: 2.2, provenance: "measured" });
+    add({ kind: "boulder", name: "Shore Boulder C1", x: 0.2,  y: -0.22, z: 5.0, yaw: 0.8, sx: 1.5, sy: 0.72, sz: 1.3, provenance: "measured" });
+    add({ kind: "boulder", name: "Shore Boulder E1", x: 8.6,  y: -0.22, z: 3.2, yaw: 1.7, sx: 2.4, sy: 1.15, sz: 1.9, provenance: "measured" });
+
+    // 7. Layered Birch & Pine Forest framing the misty cove (matching the lakeside woodland mood!)
+    add({ kind: "birch", name: "Lakeside Silver Birch 1", x: -7.4, y: -0.22, z: 1.4, yaw: 0.3, sx: 3.0, sy: 6.8, sz: 3.0, provenance: "measured" });
+    add({ kind: "birch", name: "Lakeside Silver Birch 2", x: -10.2, y: -0.22, z: 3.2, yaw: 1.1, sx: 3.4, sy: 7.4, sz: 3.4, provenance: "measured" });
+    add({ kind: "tree",  name: "Cove Spruce West",        x: -8.8, y: -0.22, z: -1.8, yaw: 0.7, sx: 3.2, sy: 6.4, sz: 3.2, provenance: "measured" });
+    add({ kind: "birch", name: "Forest Birch North",      x: -4.6, y: -0.22, z: -8.2, yaw: 2.0, sx: 3.2, sy: 7.0, sz: 3.2, provenance: "measured" });
+    add({ kind: "tree",  name: "Forest Pine North",       x: 1.8,  y: -0.22, z: -8.8, yaw: 0.5, sx: 3.4, sy: 7.2, sz: 3.4, provenance: "measured" });
+    add({ kind: "birch", name: "Deck Edge Birch East",    x: 7.8,  y: -0.22, z: 1.8, yaw: 1.5, sx: 2.8, sy: 6.6, sz: 2.8, provenance: "measured" });
+    add({ kind: "tree",  name: "Shoreline Pine East",     x: 9.6,  y: -0.22, z: -1.2, yaw: 0.9, sx: 3.2, sy: 6.5, sz: 3.2, provenance: "measured" });
+
+    this.auth.rooms = [
+      { name: "Lakeside Great Room", area_m2: 42.5, x: 2.2, z: -1.8, color: "#34d399" },
+      { name: "Master Lake Suite",   area_m2: 19.2, x: -3.2, z: -1.1, color: "#60a5fa" },
+      { name: "Spa Bath",            area_m2: 9.4,  x: -3.2, z: -4.4, color: "#38bdf8" },
+      { name: "Cedar Lake Deck",     area_m2: 36.5, x: 1.6, z: 3.1, color: "#f59e0b" },
+    ];
+
+    this.syncToWasmAndRender();
+    this.plan2d.fitBounds(this.auth.activeNodes());
+    this._logMcp("System", `Loaded Lakeside Timber Villa (${this.auth.activeNodes().length} nodes · Misty WebGPU Lake · 2K PCF Shadows)`);
+  }
+
+  enterCinemaMode(ensureLakeside = true) {
+    if (ensureLakeside && this.preset !== "lakeside_villa") {
+      this.loadPreset("lakeside_villa");
+    }
+    this.cinemaMode = true;
+    this.showRoof = true;
+    this.showRooms = false;
+    this.renderer.showEdges = false;
+    this.renderer.showScan = false;
+    this._syncToggleButtons();
+    document.body.classList.add("cinema-mode");
+    this.setCinemaView("deck");
+    this.syncToWasmAndRender();
+  }
+
+  exitCinemaMode() {
+    this.cinemaMode = false;
+    this.autoOrbit = false;
+    this.showRooms = true;
+    document.body.classList.remove("cinema-mode");
+    document.getElementById("btn-auto-orbit").classList.remove("active");
+    this.syncToWasmAndRender();
+    setTimeout(() => this.plan2d.fitBounds(this.auth.activeNodes()), 30);
+  }
+
+  setCinemaView(viewName) {
+    document.querySelectorAll("#btn-cam-deck,#btn-cam-hero,#btn-cam-aerial").forEach((b) => b.classList.remove("active"));
+    if (viewName === "deck") {
+      // Eye-level standing on the weathered cedar boardwalk looking across the misty lake, boulders & birches!
+      this.renderer.camera = { yaw: 1.02, pitch: 0.07, dist: 9.2, target: [-2.6, 1.05, 1.8], mode: "persp" };
+      document.getElementById("btn-cam-deck").classList.add("active");
+    } else if (viewName === "hero") {
+      // Lakefront Hero 3/4 view across the rippling water toward the glowing glass villa & birch forest
+      this.renderer.camera = { yaw: 0.34, pitch: 0.14, dist: 15.8, target: [0.2, 1.35, 0.2], mode: "persp" };
+      document.getElementById("btn-cam-hero").classList.add("active");
+    } else {
+      // Aerial Villa overview
+      this.renderer.camera = { yaw: 0.42, pitch: 0.56, dist: 21.0, target: [0.2, 0.8, 0.4], mode: "persp" };
+      document.getElementById("btn-cam-aerial").classList.add("active");
     }
   }
 
   _seedCozyHouseScene() {
     this.auth.reset("2025 German Cozy House");
     this.showRoof = false;
+    this.renderer.hasLake = false;
+    this.renderer.mistDensity = 0.0;
+    this.renderer.sunHour = 14.5;
+    this.renderer.showEdges = true;
     this.renderer.showScan = false;
+    this.plan2d.hasLake = false;
+    document.getElementById("slider-sun").value = "14.5";
+    document.getElementById("val-sun").textContent = "14:30";
     this.renderer.camera = { yaw: 0.08, pitch: 0.72, dist: 16.5, target: [0, 0.7, 0.2], mode: "persp" };
     this._syncToggleButtons();
 
@@ -353,7 +511,11 @@ class FlintPascalApp {
   _seedScanToBimHallScene() {
     this.auth.reset("Flint Scan-to-BIM Hall (RANSAC)");
     this.showRoof = false;
+    this.renderer.hasLake = false;
+    this.renderer.mistDensity = 0.0;
+    this.renderer.showEdges = true;
     this.renderer.showScan = true;
+    this.plan2d.hasLake = false;
     this.renderer.camera = { yaw: 0.56, pitch: 0.58, dist: 16.5, target: [0, 1.2, 0], mode: "persp" };
     this._syncToggleButtons();
 
@@ -771,6 +933,31 @@ class FlintPascalApp {
     // --- Header & Panel Controls ---
     document.getElementById("preset-select").addEventListener("change", (e) => this.loadPreset(e.target.value));
 
+    const toggleNatureAudio = () => {
+      const on = this.audio.toggle();
+      document.getElementById("btn-audio").classList.toggle("active", on);
+      document.getElementById("btn-cinema-audio").classList.toggle("active", on);
+      document.getElementById("btn-audio").textContent = on ? "Audio: ON" : "Nature Audio";
+      document.getElementById("btn-cinema-audio").textContent = on ? "Audio: ON" : "Nature Audio";
+    };
+    document.getElementById("btn-audio").addEventListener("click", toggleNatureAudio);
+    document.getElementById("btn-cinema-audio").addEventListener("click", toggleNatureAudio);
+    document.getElementById("btn-cinema").addEventListener("click", () => this.enterCinemaMode(true));
+    document.getElementById("btn-exit-cinema").addEventListener("click", () => this.exitCinemaMode());
+    document.getElementById("btn-cam-deck").addEventListener("click", () => this.setCinemaView("deck"));
+    document.getElementById("btn-cam-hero").addEventListener("click", () => this.setCinemaView("hero"));
+    document.getElementById("btn-cam-aerial").addEventListener("click", () => this.setCinemaView("aerial"));
+    document.getElementById("btn-auto-orbit").addEventListener("click", (e) => {
+      this.autoOrbit = !this.autoOrbit;
+      e.currentTarget.classList.toggle("active", this.autoOrbit);
+    });
+    window.addEventListener("keydown", (e) => {
+      if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA")) return;
+      this.keysDown.add(e.key.toLowerCase());
+      if (e.key === "Escape" && this.cinemaMode) this.exitCinemaMode();
+    });
+    window.addEventListener("keyup", (e) => this.keysDown.delete(e.key.toLowerCase()));
+
     document.querySelectorAll("#layout-switch button").forEach((btn) => {
       btn.addEventListener("click", () => {
         this.layout = btn.dataset.layout;
@@ -1048,11 +1235,33 @@ class FlintPascalApp {
   }
 
   _renderLoop() {
-    if (this.layout !== "2d") {
+    // Smooth WASD / Arrow walkthrough + gentle Cinema auto-orbit
+    if (this.autoOrbit) {
+      this.renderer.camera.yaw += 0.0022;
+    }
+    if (this.keysDown.size > 0) {
+      const spd = 0.14;
+      const y = this.renderer.camera.yaw;
+      const fx = -Math.sin(y), fz = -Math.cos(y);
+      const rx = Math.cos(y),  rz = -Math.sin(y);
+      if (this.keysDown.has("w") || this.keysDown.has("arrowup")) {
+        this.renderer.camera.target[0] += fx * spd; this.renderer.camera.target[2] += fz * spd;
+      }
+      if (this.keysDown.has("s") || this.keysDown.has("arrowdown")) {
+        this.renderer.camera.target[0] -= fx * spd; this.renderer.camera.target[2] -= fz * spd;
+      }
+      if (this.keysDown.has("d") || this.keysDown.has("arrowright")) {
+        this.renderer.camera.target[0] += rx * spd; this.renderer.camera.target[2] += rz * spd;
+      }
+      if (this.keysDown.has("a") || this.keysDown.has("arrowleft")) {
+        this.renderer.camera.target[0] -= rx * spd; this.renderer.camera.target[2] -= rz * spd;
+      }
+    }
+    if (this.cinemaMode || this.layout !== "2d") {
       this.renderer.render();
       this._update3DRoomLabels();
     }
-    if (this.layout !== "3d") {
+    if (!this.cinemaMode && this.layout !== "3d") {
       this.plan2d.render(
         this.auth.nodes,
         this.showRooms ? this.auth.rooms : [],

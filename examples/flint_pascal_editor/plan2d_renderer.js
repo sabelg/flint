@@ -109,10 +109,20 @@ export class FlintPlan2DRenderer {
       ctx.restore();
     };
 
-    // 2. Foundation Slab & Floor Finish Zones
+    // 2. Optional Lakeside Water Backdrop + Foundation Slab & Floor Finish Zones
+    if (this.hasLake) {
+      const [, ly] = this.worldToScreen(0, 2.7);
+      ctx.fillStyle = isLight ? "rgba(14,116,144,0.16)" : "rgba(14,165,233,0.16)";
+      ctx.fillRect(0, ly, cw, Math.max(0, ch - ly));
+      ctx.strokeStyle = isLight ? "rgba(14,116,144,0.45)" : "rgba(56,189,248,0.45)";
+      ctx.lineWidth = 1.4;
+      ctx.beginPath(); ctx.moveTo(0, ly); ctx.lineTo(cw, ly); ctx.stroke();
+    }
     for (const n of active) {
       if (n.kind === "slab") {
         drawRect(n, isLight ? "#e2e8f0" : "#1e293b", isLight ? "#94a3b8" : "#334155", 1);
+      } else if (n.kind === "deck") {
+        drawRect(n, isLight ? "#e5d5c0" : "#44382c", isLight ? "#a68b6c" : "#78624c", 1.2);
       }
     }
     for (const n of active) {
@@ -193,15 +203,26 @@ export class FlintPlan2DRenderer {
       } else if (n.kind === "duct_segment" || n.kind === "pipe_segment") {
         const c = n.kind === "duct_segment" ? "rgba(56,189,248,0.55)" : "rgba(249,115,22,0.65)";
         drawRect(n, c, isSel ? "#eab308" : c, 1.5);
-      } else if (n.kind === "tree") {
+      } else if (n.kind === "tree" || n.kind === "birch") {
         const [sx, sy] = this.worldToScreen(n.x, n.z);
         const r = Math.max(n.sx, n.sz) * 0.48 * this.scale;
         ctx.beginPath(); ctx.arc(sx, sy, r, 0, Math.PI * 2);
-        ctx.fillStyle = isLight ? "rgba(74,138,72,0.22)" : "rgba(52,211,153,0.18)";
+        const isBirch = n.kind === "birch";
+        ctx.fillStyle = isBirch
+          ? (isLight ? "rgba(217,158,42,0.24)" : "rgba(245,158,11,0.20)")
+          : (isLight ? "rgba(74,138,72,0.22)" : "rgba(52,211,153,0.18)");
         ctx.fill();
-        ctx.strokeStyle = isLight ? "rgba(52,110,50,0.55)" : "rgba(52,211,153,0.5)";
+        ctx.strokeStyle = isBirch
+          ? (isLight ? "rgba(180,120,25,0.58)" : "rgba(251,191,36,0.55)")
+          : (isLight ? "rgba(52,110,50,0.55)" : "rgba(52,211,153,0.5)");
         ctx.lineWidth = 1.2; ctx.stroke();
-        ctx.beginPath(); ctx.arc(sx, sy, 2.5, 0, Math.PI * 2); ctx.fillStyle = "#5c4033"; ctx.fill();
+        ctx.beginPath(); ctx.arc(sx, sy, 2.5, 0, Math.PI * 2); ctx.fillStyle = isBirch ? "#d4d4d8" : "#5c4033"; ctx.fill();
+      } else if (n.kind === "boulder") {
+        const [sx, sy] = this.worldToScreen(n.x, n.z);
+        const rx = n.sx * 0.48 * this.scale, ry = n.sz * 0.48 * this.scale;
+        ctx.beginPath(); ctx.ellipse(sx, sy, rx, ry, n.yaw, 0, Math.PI * 2);
+        ctx.fillStyle = isLight ? "#94a3b8" : "#475569"; ctx.fill();
+        ctx.strokeStyle = isLight ? "#475569" : "#94a3b8"; ctx.lineWidth = 1; ctx.stroke();
       } else if (n.kind === "stove") {
         drawRect(n, "#334155", "#0f172a", 1.2);
       } else if (n.kind === "canopy") {

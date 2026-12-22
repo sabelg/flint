@@ -57,6 +57,24 @@
   .workspace { display: grid; grid-template-columns: 224px 1fr 296px; height: 100%; min-height: 0; }
   .workspace.panel-collapsed { grid-template-columns: 224px 1fr 0px; }
   .workspace.panel-collapsed aside.right { display: none; }
+  body.cinema-mode .shell { grid-template-rows: 1fr; }
+  body.cinema-mode header { display: none; }
+  body.cinema-mode .workspace { grid-template-columns: 1fr; }
+  body.cinema-mode aside { display: none; }
+  body.cinema-mode .pane-2d { display: none; }
+  body.cinema-mode .split-stage { grid-template-columns: 1fr; }
+  body.cinema-mode .pane-3d .hud-top, body.cinema-mode .pane-3d .hud-bottom { display: none; }
+
+  #cinema-bar {
+    display: none; position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); z-index: 40;
+    background: rgba(12, 18, 28, 0.78); backdrop-filter: blur(14px); color: #f8fafc;
+    border: 1px solid rgba(255,255,255,0.18); border-radius: 14px; padding: 8px 12px;
+    align-items: center; gap: 7px; box-shadow: 0 12px 36px rgba(0,0,0,0.45); white-space: nowrap;
+  }
+  body.cinema-mode #cinema-bar { display: flex; }
+  #cinema-bar button { background: rgba(255,255,255,0.08); color: #f8fafc; border-color: rgba(255,255,255,0.18); }
+  #cinema-bar button.active { background: #0284c7; border-color: #38bdf8; color: #fff; }
+  #cinema-bar .chint { font-size: 11px; color: #cbd5e1; margin-left: 4px; }
 
   aside {
     background: var(--panel); border-right: 1px solid var(--border); display: flex; flex-direction: column;
@@ -176,6 +194,7 @@
       <span>Flint Pascal</span>
       <select id="preset-select" class="preset-sel" title="Switch architectural scene preset">
         <option value="cozy_house" selected>2025 German Cozy House</option>
+        <option value="lakeside_villa">Lakeside Timber Villa (Water + Mist)</option>
         <option value="scan_hall">Scan-to-BIM Hall (RANSAC + MEP)</option>
       </select>
     </div>
@@ -187,8 +206,10 @@
     </div>
 
     <div class="top-group">
-      <button id="btn-ransac" class="primary">Run RANSAC</button>
-      <button id="btn-resolve-clash">Auto-Resolve</button>
+      <button id="btn-cinema" class="primary" title="Full-bleed eye-level client walkthrough presentation">Client Cinema</button>
+      <button id="btn-audio" title="Toggle procedural local nature audio (lake water, breeze, birds)">Nature Audio</button>
+      <button id="btn-ransac">RANSAC</button>
+      <button id="btn-resolve-clash">Resolve</button>
       <button id="btn-undo">Undo</button>
       <button id="btn-redo">Redo</button>
       <button id="btn-theme" title="Toggle Daylight Studio / Dark CAD theme">Studio Light</button>
@@ -313,6 +334,16 @@
       </div>
     </aside>
   </div>
+</div>
+<div id="cinema-bar">
+  <button id="btn-exit-cinema">Exit Cinema</button>
+  <span style="color:rgba(255,255,255,0.25)">|</span>
+  <button id="btn-cam-deck" class="active">Deck Walkthrough</button>
+  <button id="btn-cam-hero">Lakefront Hero</button>
+  <button id="btn-cam-aerial">Aerial Villa</button>
+  <button id="btn-auto-orbit">Auto-Orbit</button>
+  <button id="btn-cinema-audio">Nature Audio</button>
+  <span class="chint">WASD: Walk · Drag: Look</span>
 </div>
 <script type="module" src="./app.js"></script>
 </body>
