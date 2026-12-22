@@ -111,6 +111,16 @@ const LIVE_APPS = [
     desc: "Browser gltfpack & Meshlet Inspector: Tipsify cache/fetch/overdraw optimizers, LOD simplifier, live virtual-camera normal-cone culling, .OBJ/.GLB drop-in, and KHR_quantization/MeshOpt codecs.",
     skill: "flint-3d-modeling",
   },
+  {
+    name: "Flint Earcut",
+    url: "https://flint-earcut.netlify.app",
+    tag: "2D→3D Triangulation",
+    wasm: "21.6 KiB",
+    bundle: "61.6 KiB",
+    gpu: "dev 3.45e-16 · 1,024 Footprints · 0 err",
+    desc: "Z-order Morton-indexed Mapbox Earcut with Eberly multi-hole bridging, live click-to-punch holes, GeoJSON import, ear-clip step scrubber, and 3D WebGPU extrusion.",
+    skill: "flint-visualize",
+  },
 ];
 
 const SKILLS = [
@@ -141,6 +151,7 @@ const BENCHMARKS = [
   { sys: "Flint REST3D", kernel: "rest3d_gpu.mojo (Parallel Batch CEM)", metric: "5,120 GPU scene evals", parity: "0.0 m pen · 0.0 m gap/drift", wasm: "21.0 KiB", url: "https://flint-rest3d.netlify.app" },
   { sys: "Flint Humanoit", kernel: "humanoit_gpu.mojo (Morph + Hair + Garment)", metric: "24,576 hair nodes + auto-refit", parity: "0.0 m morph · 0 hair/cloth clips", wasm: "13.9 KiB", url: "https://flint-humanoit.netlify.app" },
   { sys: "Flint MeshOpt", kernel: "meshopt_gpu.mojo (Quant + Morton + Cone Cull)", metric: "ACMR 3.0→0.76 · 4.02× codec", parity: "0 cull/Morton mismatch · bit-exact", wasm: "28.8 KiB", url: "https://flint-meshopt.netlify.app" },
+  { sys: "Flint Earcut", kernel: "earcut_gpu.mojo (Z-Order + Holes + 3D Extrude)", metric: "1,024 footprints · 22,528 tris", parity: "dev 3.45e-16 · 0 mismatch/inv", wasm: "21.6 KiB", url: "https://flint-earcut.netlify.app" },
 ];
 
 class FlintSkillsHub {
