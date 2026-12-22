@@ -378,6 +378,12 @@ jobs:
 
       - *headless-linux-compiler
 
+      - name: Install Linux CLI packaging and symbolization tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends chrpath llvm
+          echo "LLVM_SYMBOLIZER_PATH=$(command -v llvm-symbolizer)" >> "$GITHUB_ENV"
+
       - name: Run WebGPU, Publish, Bridge Parity, API Docs & CLI Python suites
         run: |
           python3 tools/gen_sketch_bridge.py --check

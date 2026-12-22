@@ -7,13 +7,13 @@
 | Metric | Count |
 | --- | ---: |
 | Subpackages (`src/flint/*`) | 33 |
-| Mojo Modules (`.mojo`) | 858 |
-| Documented Modules | 856 / 858 (99.8%) |
-| Public `struct` Types | 2636 |
+| Mojo Modules (`.mojo`) | 862 |
+| Documented Modules | 860 / 862 (99.8%) |
+| Public `struct` Types | 2639 |
 | Public `trait` Interfaces | 28 |
-| Public Top-Level `def` Functions | 5854 |
+| Public Top-Level `def` Functions | 5865 |
 | Public Struct/Trait Methods | 12057 |
-| Public `comptime` Constants | 9073 |
+| Public `comptime` Constants | 9084 |
 
 ## Subpackage Index
 
@@ -33,12 +33,12 @@
 | [`flint.gameplay`](#package-flintgameplay) | 5 | 100.0% | 25 | 0 | 14 | 31 | Commercial Action-RPG Gameplay Kit (`flint.gameplay`). |
 | [`flint.input`](#package-flintinput) | 5 | 100.0% | 19 | 0 | 14 | 56 | `flint.input` — Pure-Mojo Linux Evdev Gamepad Hub & Context-Stacked Declarative `InputMap`. |
 | [`flint.lab`](#package-flintlab) | 2 | 100.0% | 2 | 0 | 4 | 0 | Flint Engine Subsystem Lab & Microbenchmark Harness (`flint.lab`). |
-| [`flint.ml`](#package-flintml) | 173 | 100.0% | 347 | 3 | 769 | 857 | Flint Engine ML Subpackage (`flint.ml`). Import concrete submodules directly (e.g. `flint.ml.onnx`, `flint.... |
+| [`flint.ml`](#package-flintml) | 175 | 100.0% | 348 | 3 | 775 | 865 | Flint Engine ML Subpackage (`flint.ml`). Import concrete submodules directly (e.g. `flint.ml.onnx`, `flint.... |
 | [`flint.narrative`](#package-flintnarrative) | 2 | 100.0% | 9 | 0 | 8 | 4 | Flint v5 Data-Driven Narrative, Quest & Inventory Kit (`flint.narrative`). |
 | [`flint.nav`](#package-flintnav) | 6 | 100.0% | 34 | 0 | 5 | 50 | Flint v5 Navigation & Crowd Steering Package (`flint.nav`). |
 | [`flint.net`](#package-flintnet) | 23 | 100.0% | 131 | 5 | 125 | 389 | Flint v5 Networking, Deterministic GGPO Rollback & Snapshot Replication (`flint.net`). |
-| [`flint.physics`](#package-flintphysics) | 33 | 100.0% | 162 | 0 | 199 | 273 | 6-DOF Aerospace, Variable-Geometry Mecha Flight & SIMD8 ZEM-APN Missile Swarm (`aero6dof.mojo`, v4). |
-| [`flint.platform`](#package-flintplatform) | 26 | 100.0% | 126 | 2 | 454 | 1423 | Radeon shader assembler and compute command builder. |
+| [`flint.physics`](#package-flintphysics) | 34 | 100.0% | 164 | 0 | 203 | 276 | 6-DOF Aerospace, Variable-Geometry Mecha Flight & SIMD8 ZEM-APN Missile Swarm (`aero6dof.mojo`, v4). |
+| [`flint.platform`](#package-flintplatform) | 27 | 100.0% | 126 | 2 | 455 | 1423 | Radeon shader assembler and compute command builder. |
 | [`flint.procedural`](#package-flintprocedural) | 64 | 100.0% | 172 | 1 | 438 | 205 | Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.proced... |
 | [`flint.render`](#package-flintrender) | 134 | 100.0% | 356 | 3 | 1299 | 1877 | Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`). |
 | [`flint.scene`](#package-flintscene) | 5 | 100.0% | 35 | 1 | 18 | 21 | `flint.scene` — Flint v5 Transform Hierarchy, Nested Prefabs & `.flscn`/`.flscnb` Scene Graph. |
@@ -1242,7 +1242,7 @@ Engine Lab Benchmark & Determinism Verification Suite (`flint.lab.bench_suite`).
 
 Flint Engine ML Subpackage (`flint.ml`). Import concrete submodules directly (e.g. `flint.ml.onnx`, `flint.ml.rgbmocap`, `flint.ml.llm.npc`).
 
-**Stats:** 173 modules (100.0% documented), 347 structs, 3 traits, 769 functions, 857 comptimes.
+**Stats:** 175 modules (100.0% documented), 348 structs, 3 traits, 775 functions, 865 comptimes.
 
 ### `flint.ml` ([`src/flint/ml/__init__.mojo`](../src/flint/ml/__init__.mojo))
 Flint Engine ML Subpackage (`flint.ml`). Import concrete submodules directly (e.g. `flint.ml.onnx`, `flint.ml.rgbmocap`, `flint.ml.llm.npc`).
@@ -1495,7 +1495,7 @@ Google GNM Head parametric 3D model & CVAE Semantic Samplers (`flint.ml.gnm_shap
 ### `flint.ml.gpu` ([`src/flint/ml/gpu.mojo`](../src/flint/ml/gpu.mojo))
 MAX GPU backend for the ONNX interpreter.
 - **Structs (1):** `GpuMatmul` (74m)
-- **Functions (10):** `max_stream_handle`, `try_create_max_context`, `gpu_binary_supported`, `gpu_unary_supported`, `launch_tc_matmul_dev`, `launch_zero_f32_dev`, `launch_reduce_sum_dev`, `launch_reduce_bias_dev`, `launch_tc_grad_w_dev`, `dtype_byte_size`
+- **Functions (9):** `max_stream_handle`, `gpu_binary_supported`, `gpu_unary_supported`, `launch_tc_matmul_dev`, `launch_zero_f32_dev`, `launch_reduce_sum_dev`, `launch_reduce_bias_dev`, `launch_tc_grad_w_dev`, `dtype_byte_size`
 - **Comptimes (46):** `BLOCK`, `ROWS`, `SLICE_K`, `TBM`, `TBN`, `TBK`, `TT`, `V8G`, `AT_ROWS`, `AT_KEYS`, `AW_THREADS`, `AW_ROWS`, `AW_MAXD`, `AW_PER`, `FP`, `EW_BLOCK`, `LN_THREADS`, `GB_ADD`, `GB_SUB`, `GB_MUL`, `GB_DIV`, `GB_MAX`, `GB_MIN`, `GU_SQRT`, `GU_RELU`, `GU_ABS`, `GU_NEG`, `GU_ERF`, `GU_EXP`, `GU_TANH`, `GU_SIGMOID`, `GU_RECIP`, `GU_BF16`, `DA_THREADS`, `DA_HD`, `DA_MAXT`, `TC_ACT_NONE`, `TC_ACT_RELU`, `TC_ACT_TANH`, `TC_ACT_GELU`, `TC_ACT_SILU`, `REDUCE_BLOCK`, `REDUCE_WARPS`, `SHARED_IMG_FILTER_BILATERAL_DENOISE`, `SHARED_IMG_FILTER_ACES_TONEMAP`, `SHARED_IMG_FILTER_SHARPEN`
 
 ### `flint.ml.hi3d` ([`src/flint/ml/hi3d.mojo`](../src/flint/ml/hi3d.mojo))
@@ -1554,6 +1554,11 @@ Surface support for Hi3D's 512 pass. Mojo port, see licenses/hi3d.
 ### `flint.ml.image_cutout` ([`src/flint/ml/image_cutout.mojo`](../src/flint/ml/image_cutout.mojo))
 Cut a subject out of a plain near-white background into an RGBA image.
 - **Functions (1):** `white_background_cutout`
+
+### `flint.ml.iris360_gpu` ([`src/flint/ml/iris360_gpu.mojo`](../src/flint/ml/iris360_gpu.mojo))
+Flint Iris-360 — Native Pure-Mojo 1.3 & MAX 26.8 GPU 360° Panorama Engine (`flint.ml.iris360_gpu`).
+- **Functions (3):** `compose_iris360_prompt`, `run_iris360_int8_linear_gpu`, `run_iris360_spherical_pipeline_gpu`
+- **Comptimes (4):** `FP`, `I8P`, `IRIS_GPU_BLK`, `PI_F`
 
 ### `flint.ml.jax_random` ([`src/flint/ml/jax_random.mojo`](../src/flint/ml/jax_random.mojo))
 Bit-exact `jax.random` (threefry2x32, partitionable mode) for JAX ports (`flint.ml.jax_random`).
@@ -1887,6 +1892,12 @@ Commercial-safe, backend-agnostic RGBMocap pipeline in pure Mojo (`flint.ml.rgbm
 Read and write named float16, bfloat16, int8, uint8 and float32 weights from a SafeTensors archive.
 - **Structs (3):** `SafeEntry`, `SafeTensors` (6m), `SafeTensorWeights` (6m)
 - **Functions (1):** `write_safetensors`
+
+### `flint.ml.sam3d_gpu` ([`src/flint/ml/sam3d_gpu.mojo`](../src/flint/ml/sam3d_gpu.mojo))
+Flint SAM-3D — Native Pure-Mojo 1.3 & MAX 26.8 GPU SAM 3D Body & Objects Engine (`flint.ml.sam3d_gpu`).
+- **Structs (1):** `Sam3dGgufHeader`
+- **Functions (4):** `parse_gguf_header`, `run_sam3d_dinov3_gpu`, `run_sam3d_mhr_lbs_gpu`, `run_sam3d_flexicubes_gpu`
+- **Comptimes (4):** `FP`, `IP`, `SAM3D_GPU_BLK`, `GGUF_MAGIC_U32`
 
 ### `flint.ml.selective_fill` ([`src/flint/ml/selective_fill.mojo`](../src/flint/ml/selective_fill.mojo))
 Choose a material estimator by predicting contiguous visible sides.
@@ -2319,7 +2330,7 @@ Pure-Mojo RFC 6455 WebSocket Transport & Browser-to-Native Crossplay Gateway (`f
 
 6-DOF Aerospace, Variable-Geometry Mecha Flight & SIMD8 ZEM-APN Missile Swarm (`aero6dof.mojo`, v4).
 
-**Stats:** 33 modules (100.0% documented), 162 structs, 0 traits, 199 functions, 273 comptimes.
+**Stats:** 34 modules (100.0% documented), 164 structs, 0 traits, 203 functions, 276 comptimes.
 
 ### `flint.physics.aero6dof` ([`src/flint/physics/aero6dof.mojo`](../src/flint/physics/aero6dof.mojo))
 6-DOF Aerospace, Variable-Geometry Mecha Flight & SIMD8 ZEM-APN Missile Swarm (`aero6dof.mojo`, v4).
@@ -2361,6 +2372,12 @@ Kinematic Character Controller (`KCC`, `flint.physics.character`, v5).
 - **Structs (2):** `CharacterControllerConfig`, `CharacterController` (6m)
 - **Functions (2):** `resolve_kcc_pair`, `resolve_kcc_pair`
 - **Comptimes (3):** `KCC_DEG_TO_RAD`, `KCC_BLOB_TAG`, `KCC_BLOB_VERSION`
+
+### `flint.physics.cloth_gpu` ([`src/flint/physics/cloth_gpu.mojo`](../src/flint/physics/cloth_gpu.mojo))
+Flint ThreadFit GPU — Native Pure-Mojo 1.3 & MAX 26.8 GPU Cloth Solver (`flint.physics.cloth_gpu`).
+- **Structs (2):** `FabricPreset`, `LocalSleepParityReport`
+- **Functions (4):** `get_fabric_preset`, `build_grid_csr`, `verify_local_sleep_parity_gpu`, `solve_ordered_layers_gpu`
+- **Comptimes (3):** `FP`, `IP`, `CLOTH_GPU_BLK`
 
 ### `flint.physics.defaults` ([`src/flint/physics/defaults.mojo`](../src/flint/physics/defaults.mojo))
 Default 3D physics solver and force-volume tuning parameters for Flint.
@@ -2511,7 +2528,7 @@ Tearable XPBD Cloth & Grapple Ropes (`flint.physics.xpbd_tear`, v5).
 
 Radeon shader assembler and compute command builder.
 
-**Stats:** 26 modules (100.0% documented), 126 structs, 2 traits, 454 functions, 1423 comptimes.
+**Stats:** 27 modules (100.0% documented), 126 structs, 2 traits, 455 functions, 1423 comptimes.
 
 ### `flint.platform.amd_isa` ([`src/flint/platform/amd_isa.mojo`](../src/flint/platform/amd_isa.mojo))
 Radeon shader assembler and compute command builder.
@@ -2595,6 +2612,10 @@ Pure-Mojo macOS Cocoa / AppKit / CAMetalLayer window & Vulkan WSI backend (`flin
 - **Structs (7):** `CocoaRange`, `CocoaSize`, `CocoaRect`, `CocoaPoint`, `AppleGamepadSnapshot`, `AppleGameControllerHub` (10m), `CocoaWindow` (41m)
 - **Functions (19):** `macos_ime_required_selectors`, `macos_cursor_shape_selector`, `macos_utf8_to_utf16_len`, `macos_utf16_offset_to_scalar`, `macos_utf16_range_to_scalar`, `macos_utf8_truncate_len`, `macos_ime_state_has_marked`, `macos_ime_state_marked_range`, `macos_ime_state_selected_range`, `macos_ime_state_first_rect`, `macos_ime_state_write_marked`, `macos_ime_state_write_insert`, `macos_ime_state_write_unmark`, `cocoa_pack_rect`, `cocoa_unpack_rect`, `cocoa_flip_y`, `cocoa_keycode_to_flint_key`, `infer_gamepad_vendor_id`, `apply_apple_gamepad_snapshot`
 - **Comptimes (50):** `NS_EVENT_LEFT_MOUSE_DOWN`, `NS_EVENT_LEFT_MOUSE_UP`, `NS_EVENT_RIGHT_MOUSE_DOWN`, `NS_EVENT_RIGHT_MOUSE_UP`, `NS_EVENT_MOUSE_MOVED`, `NS_EVENT_LEFT_MOUSE_DRAGGED`, `NS_EVENT_RIGHT_MOUSE_DRAGGED`, `NS_EVENT_KEY_DOWN`, `NS_EVENT_KEY_UP`, `NS_EVENT_FLAGS_CHANGED`, `NS_EVENT_SCROLL_WHEEL`, `NS_EVENT_OTHER_MOUSE_DOWN`, `NS_EVENT_OTHER_MOUSE_UP`, `NS_EVENT_OTHER_MOUSE_DRAGGED`, `NS_MOD_CAPS_LOCK`, `NS_MOD_SHIFT`, `NS_MOD_CONTROL`, `NS_MOD_OPTION`, `NS_MOD_COMMAND`, `NX_DEVICELCTLKEYMASK`, `NX_DEVICELSHIFTKEYMASK`, `NX_DEVICERSHIFTKEYMASK`, `NX_DEVICELCMDKEYMASK`, `NX_DEVICERCMDKEYMASK`, `NX_DEVICELALTKEYMASK`, `NX_DEVICERALTKEYMASK`, `NX_DEVICERCTLKEYMASK`, `NS_DRAG_OPERATION_COPY`, `NS_WINDOW_STYLE_TITLED`, `NS_WINDOW_STYLE_CLOSABLE`, `NS_WINDOW_STYLE_MINIATURIZABLE`, `NS_WINDOW_STYLE_RESIZABLE`, `NS_WINDOW_STYLE_DEFAULT`, `NS_BACKING_STORE_BUFFERED`, `COCOA_RECT_BYTES`, `COCOA_POINT_BYTES`, `COCOA_SIZE_BYTES`, `CG_BITMAP_ARGB32_LE`, `MACOS_DELEGATE_NONE`, `MACOS_DELEGATE_WILL_CLOSE`, `MACOS_DELEGATE_DID_RESIZE`, `MACOS_DELEGATE_DID_BECOME_KEY`, `MACOS_DELEGATE_DID_RESIGN_KEY`, `MACOS_DELEGATE_DID_MINIATURIZE`, `MACOS_DELEGATE_DID_DEMINIATURIZE`, `MACOS_DELEGATE_CHANGE_BACKING`, `NS_NOT_FOUND`, `VENDOR_ID_MICROSOFT`, `VENDOR_ID_APPLE`, `MacOsWindow`
+
+### `flint.platform.max_context` ([`src/flint/platform/max_context.mojo`](../src/flint/platform/max_context.mojo))
+Shared MAX device discovery for optional engine acceleration.
+- **Functions (1):** `try_create_max_context`
 
 ### `flint.platform.os` ([`src/flint/platform/os.mojo`](../src/flint/platform/os.mojo))
 Cross-platform native operating-system services and target ABI layouts for Flint Engine.

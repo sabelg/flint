@@ -9,7 +9,7 @@ from std.collections import List
 from std.math import abs, cos, exp, floor, max, min, sin, sqrt
 from max.gpu import global_idx
 from max.gpu.host import DeviceBuffer, DeviceContext, HostBuffer
-from flint.ml.gpu import try_create_max_context
+from flint.platform.max_context import try_create_max_context
 
 comptime MP = Pointer[Float32, MutAnyOrigin]
 comptime MICRO_GPU_BLK: Int = 256

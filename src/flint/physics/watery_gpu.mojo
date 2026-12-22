@@ -16,7 +16,7 @@ from std.math import abs, exp, floor, max, min, sqrt
 from flint.core.detmath import det_atan2, det_cos, det_sin
 from max.gpu import global_idx
 from max.gpu.host import DeviceBuffer, DeviceContext, HostBuffer
-from flint.ml.gpu import try_create_max_context
+from flint.platform.max_context import try_create_max_context
 
 comptime WP = Pointer[Float32, MutAnyOrigin]
 comptime WATERY_GPU_BLK: Int = 256
