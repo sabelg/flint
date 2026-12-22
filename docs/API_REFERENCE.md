@@ -7,13 +7,13 @@
 | Metric | Count |
 | --- | ---: |
 | Subpackages (`src/flint/*`) | 33 |
-| Mojo Modules (`.mojo`) | 868 |
-| Documented Modules | 866 / 868 (99.8%) |
-| Public `struct` Types | 2648 |
+| Mojo Modules (`.mojo`) | 870 |
+| Documented Modules | 868 / 870 (99.8%) |
+| Public `struct` Types | 2651 |
 | Public `trait` Interfaces | 28 |
-| Public Top-Level `def` Functions | 5892 |
+| Public Top-Level `def` Functions | 5897 |
 | Public Struct/Trait Methods | 12057 |
-| Public `comptime` Constants | 9103 |
+| Public `comptime` Constants | 9108 |
 
 ## Subpackage Index
 
@@ -33,7 +33,7 @@
 | [`flint.gameplay`](#package-flintgameplay) | 5 | 100.0% | 25 | 0 | 14 | 31 | Commercial Action-RPG Gameplay Kit (`flint.gameplay`). |
 | [`flint.input`](#package-flintinput) | 5 | 100.0% | 19 | 0 | 14 | 56 | `flint.input` — Pure-Mojo Linux Evdev Gamepad Hub & Context-Stacked Declarative `InputMap`. |
 | [`flint.lab`](#package-flintlab) | 2 | 100.0% | 2 | 0 | 4 | 0 | Flint Engine Subsystem Lab & Microbenchmark Harness (`flint.lab`). |
-| [`flint.ml`](#package-flintml) | 175 | 100.0% | 348 | 3 | 775 | 865 | Flint Engine ML Subpackage (`flint.ml`). Import concrete submodules directly (e.g. `flint.ml.onnx`, `flint.... |
+| [`flint.ml`](#package-flintml) | 176 | 100.0% | 349 | 3 | 776 | 867 | Flint Engine ML Subpackage (`flint.ml`). Import concrete submodules directly (e.g. `flint.ml.onnx`, `flint.... |
 | [`flint.narrative`](#package-flintnarrative) | 2 | 100.0% | 9 | 0 | 8 | 4 | Flint v5 Data-Driven Narrative, Quest & Inventory Kit (`flint.narrative`). |
 | [`flint.nav`](#package-flintnav) | 6 | 100.0% | 34 | 0 | 5 | 50 | Flint v5 Navigation & Crowd Steering Package (`flint.nav`). |
 | [`flint.net`](#package-flintnet) | 23 | 100.0% | 131 | 5 | 125 | 389 | Flint v5 Networking, Deterministic GGPO Rollback & Snapshot Replication (`flint.net`). |
@@ -48,7 +48,7 @@
 | [`flint.traversal`](#package-flinttraversal) | 3 | 100.0% | 7 | 0 | 2 | 5 | Parkour Traversal Subsystem (`flint.traversal`). |
 | [`flint.ui`](#package-flintui) | 15 | 100.0% | 62 | 0 | 92 | 326 | Flint Engine UI Subpackage (`flint.ui`). Import concrete submodules directly (e.g. `flint.ui.context`, `fli... |
 | [`flint.vfx`](#package-flintvfx) | 6 | 100.0% | 17 | 0 | 28 | 64 | Flint Engine v5 Executable VFX Effect-Tree Subsystem (`flint.vfx`). |
-| [`flint.vision`](#package-flintvision) | 2 | 100.0% | 3 | 0 | 5 | 3 | Flint Vision — Pure-Mojo 1.3 & MAX 26.8 GPU Photogrammetry / Structure-from-Motion (`flint.vision`). |
+| [`flint.vision`](#package-flintvision) | 3 | 100.0% | 5 | 0 | 9 | 6 | Flint Vision — Pure-Mojo 1.3 & MAX 26.8 GPU Photogrammetry / Structure-from-Motion (`flint.vision`). |
 | [`flint.wasm`](#package-flintwasm) | 4 | 100.0% | 7 | 0 | 79 | 49 | Freestanding Zero-Allocation Pure-Mojo WASM World Runtime (`flint.wasm`). |
 | [`flint.wasm_abi`](#package-flintwasmabi) | 2 | 100.0% | 2 | 0 | 3 | 14 | Linear-memory layout and collision queries shared by physics and terrain generation. |
 | [`flint.wasm_jit`](#package-flintwasmjit) | 17 | 100.0% | 23 | 0 | 34 | 66 | Flint Pure-Mojo 1.2 Native ARM64 + x86_64 WebAssembly 2.0 W^X JIT Backend (`flint.wasm_jit`). |
@@ -1259,7 +1259,7 @@ Engine Lab Benchmark & Determinism Verification Suite (`flint.lab.bench_suite`).
 
 Flint Engine ML Subpackage (`flint.ml`). Import concrete submodules directly (e.g. `flint.ml.onnx`, `flint.ml.rgbmocap`, `flint.ml.llm.npc`).
 
-**Stats:** 175 modules (100.0% documented), 348 structs, 3 traits, 775 functions, 865 comptimes.
+**Stats:** 176 modules (100.0% documented), 349 structs, 3 traits, 776 functions, 867 comptimes.
 
 ### `flint.ml` ([`src/flint/ml/__init__.mojo`](../src/flint/ml/__init__.mojo))
 Flint Engine ML Subpackage (`flint.ml`). Import concrete submodules directly (e.g. `flint.ml.onnx`, `flint.ml.rgbmocap`, `flint.ml.llm.npc`).
@@ -1454,6 +1454,12 @@ FlintGym: Single-Source Batched Soft-Step v4 Physics + PPO/AMP Trainer (`flint.m
 - **Structs (17):** `BatchedColliderSpec` (4m), `GpuFeatherstoneBatchedWorld` (16m), `BatchedRigidWorld` (5m), `RolloutBuffer` (1m), `NeuralPolicyComponent` (15m), `NeuralPolicyPlugin` (1m), `GymTrainMetrics`, `PpoAmpTrainer` (4m), `BatchedArticulatedWorld` (10m), `GpuPpoAmpTrainer` (4m), `GpuBatchedPhysicsWorld` (8m), `GymAgentEnvBridge` (1m), `LeaguePolicy` (3m), `VecMultiAgentBatch`, `VecMultiAgentEnv` (7m), `VecPolicyTrainer` (4m), `LeaguePolicyBridge` (4m)
 - **Functions (6):** `gym_fs_aba_scratch_stride`, `register_neural_policy_component`, `register_neural_policy_codec`, `register_flintgym_components`, `update_neural_policies`, `generate_synthetic_amp_reference`
 - **Comptimes (23):** `GYM_NUM_JOINTS`, `GYM_OBS_DIM`, `GYM_ACT_DIM`, `GYM_DEFAULT_HIDDEN`, `GYM_V2_NUM_LIMBS`, `GYM_V2_ACT_DIM`, `GYM_V2_OBS_DIM`, `GYM_V2_3DOF_OBS_DIM`, `GYM_V2_HIDDEN`, `GYM_V2_AAA_INSTANCE_WORDS`, `BATCH_COL_PLANE`, `BATCH_COL_SPHERE`, `BATCH_COL_BOX`, `BATCH_COL_HEIGHTFIELD`, `BATCH_COL_STRIDE`, `BATCH_MB_LIMBS`, `BATCH_MB_OBS_DIM`, `GYM_FS_MAX_LINKS`, `GYM_FS_MAX_DOFS`, `GYM_FS_ABA_SCRATCH_PER_LINK`, `GYM_FS_JOINT_REVOLUTE`, `GYM_FS_JOINT_BALL_3DOF`, `UnifiedGpuRlWorld`
+
+### `flint.ml.flito_gpu` ([`src/flint/ml/flito_gpu.mojo`](../src/flint/ml/flito_gpu.mojo))
+Flint FLiTo GPU — Native Pure-Mojo 1.3 & MAX 26.8 GPU 1-Step Image-to-3D (`flint.ml.flito_gpu`).
+- **Structs (1):** `FlitoGpuSummary`
+- **Functions (1):** `run_flito_gpu_suite`
+- **Comptimes (2):** `FP`, `FL_GPU_BLK`
 
 ### `flint.ml.flux2_t2i` ([`src/flint/ml/flux2_t2i.mojo`](../src/flint/ml/flux2_t2i.mojo))
 FLUX.2 klein base text-to-image in Mojo: Qwen3-8B states, the base denoiser with
@@ -4678,15 +4684,21 @@ Flint v5 ECS VFX Plugin, Character Socket Anchoring & Runtime Playback (`flint.v
 
 Flint Vision — Pure-Mojo 1.3 & MAX 26.8 GPU Photogrammetry / Structure-from-Motion (`flint.vision`).
 
-**Stats:** 2 modules (100.0% documented), 3 structs, 0 traits, 5 functions, 3 comptimes.
+**Stats:** 3 modules (100.0% documented), 5 structs, 0 traits, 9 functions, 6 comptimes.
 
 ### `flint.vision` ([`src/flint/vision/__init__.mojo`](../src/flint/vision/__init__.mojo))
 Flint Vision — Pure-Mojo 1.3 & MAX 26.8 GPU Photogrammetry / Structure-from-Motion (`flint.vision`).
 
+### `flint.vision.scene_anything_gpu` ([`src/flint/vision/scene_anything_gpu.mojo`](../src/flint/vision/scene_anything_gpu.mojo))
+Flint Scene-Anything GPU — Native Pure-Mojo 1.3 & MAX 26.8 GPU Measure-First 3D Reconstruction (`flint.vision.scene_anything_gpu`).
+- **Structs (1):** `SceneAnythingGpuSummary`
+- **Functions (1):** `run_scene_anything_gpu_suite`
+- **Comptimes (3):** `FP`, `IP`, `SA_GPU_BLK`
+
 ### `flint.vision.sfm_gpu` ([`src/flint/vision/sfm_gpu.mojo`](../src/flint/vision/sfm_gpu.mojo))
 Flint SfM — Native Pure-Mojo 1.3 & MAX 26.8 GPU Photogrammetry / Structure-from-Motion (`flint.vision.sfm_gpu`).
-- **Structs (3):** `SfmCamera`, `SfmObservation`, `BaReport`
-- **Functions (5):** `compute_reprojection_rmse`, `run_bundle_adjustment`, `match_descriptors_gpu`, `triangulate_rays_gpu`, `run_patchmatch_mvs_gpu`
+- **Structs (4):** `SfmCamera`, `SfmObservation`, `BaReport`, `Sim3GeorefResult`
+- **Functions (8):** `compute_reprojection_rmse`, `run_bundle_adjustment`, `match_descriptors_gpu`, `triangulate_rays_gpu`, `run_patchmatch_mvs_gpu`, `solve_sim3_gcp_alignment`, `transform_points_sim3_gpu`, `bake_mesh_texture_gpu`
 - **Comptimes (3):** `SP`, `IP`, `SFM_GPU_BLK`
 
 <a id="package-flintwasm"></a>
