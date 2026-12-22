@@ -420,6 +420,30 @@ function flintMeshBounds(mesh) {
  * - `triOrder`: Uint32Array(triCount) mapping reordered leaf slot -> original triangle index
  * - `triVerts`: Float32Array(triCount * 9) | null packed [ax,ay,az, bx,by,bz, cx,cy,cz] in triOrder
  */
+// Spatially ordered meshes can keep neighboring triangles together for an entire
+// leaf. Only use a group if its box is compact relative to its largest triangle.
+function _flintCompactLeafBounds(bounds, triCount, groupSize) {
+  if (triCount < 2048 || groupSize < 2 || groupSize > 8 || triCount % groupSize !== 0) return null;
+  const grouped = new Float32Array(triCount / groupSize * 6);
+  for (let group = 0; group < grouped.length / 6; group++) {
+    let x0 = Infinity, y0 = Infinity, z0 = Infinity;
+    let x1 = -Infinity, y1 = -Infinity, z1 = -Infinity, largest = 0;
+    for (let j = 0; j < groupSize; j++) {
+      const t = (group * groupSize + j) * 6;
+      const ax = bounds[t], ay = bounds[t + 1], az = bounds[t + 2];
+      const bx = bounds[t + 3], by = bounds[t + 4], bz = bounds[t + 5];
+      x0 = Math.min(x0, ax); y0 = Math.min(y0, ay); z0 = Math.min(z0, az);
+      x1 = Math.max(x1, bx); y1 = Math.max(y1, by); z1 = Math.max(z1, bz);
+      largest = Math.max(largest, (bx - ax) + (by - ay) + (bz - az));
+    }
+    if ((x1 - x0) + (y1 - y0) + (z1 - z0) > 4 * largest) return null;
+    const i = group * 6;
+    grouped[i] = x0; grouped[i + 1] = y0; grouped[i + 2] = z0;
+    grouped[i + 3] = x1; grouped[i + 4] = y1; grouped[i + 5] = z1;
+  }
+  return grouped;
+}
+
 function buildMeshBvh(positions, indices, options) {
   const opts = options || {};
   const packTriangles = opts.packTriangles !== false;
@@ -476,6 +500,11 @@ function buildMeshBvh(positions, indices, options) {
     _flintBuildBox[3], _flintBuildBox[4], _flintBuildBox[5]
   );
 
+  const grouped = strategy === "auto" ? _flintCompactLeafBounds(triBounds, triCount, maxLeafSize) : null;
+  const buildBounds = grouped || triBounds;
+  const groupSize = grouped ? maxLeafSize : 1;
+  const itemCount = triCount / groupSize;
+
   let nodeCount = 1;
   let leafCount = 0;
   let maxDepth = 0;
@@ -483,7 +512,7 @@ function buildMeshBvh(positions, indices, options) {
   let bsp = 1;
   _flintBuildNode[0] = 0;
   _flintBuildStart[0] = 0;
-  _flintBuildEnd[0] = triCount;
+  _flintBuildEnd[0] = itemCount;
   _flintBuildDepth[0] = 0;
 
   while (bsp > 0) {
@@ -495,10 +524,10 @@ function buildMeshBvh(positions, indices, options) {
     const count = end - start;
     if (depth > maxDepth) maxDepth = depth;
 
-    if (count <= maxLeafSize || depth >= maxDepthLimit) {
+    if (count * groupSize <= maxLeafSize || depth >= maxDepthLimit) {
       const m2 = nodeIdx << 1;
-      outMeta[m2] = start;
-      outMeta[m2 + 1] = -count;
+      outMeta[m2] = start * groupSize;
+      outMeta[m2 + 1] = -count * groupSize;
       leafCount++;
       continue;
     }
@@ -514,16 +543,16 @@ function buildMeshBvh(positions, indices, options) {
 
     let pivot = start;
     if (extent > 0) {
-      const split2 = count >= sahThreshold
-        ? _flintSahSplit2(triOrder, triBounds, start, end, axis, aMin * 2, extent * 2)
+      const split2 = count * groupSize >= sahThreshold
+        ? _flintSahSplit2(triOrder, buildBounds, start, end, axis, aMin * 2, extent * 2)
         : (aMin + aMax);
-      pivot = _flintPartitionRange(triOrder, triBounds, start, end, axis, split2, _flintChildBoxes);
+      pivot = _flintPartitionRange(triOrder, buildBounds, start, end, axis, split2, _flintChildBoxes);
     }
 
     if (pivot === start || pivot === end) {
       pivot = (start + end) >>> 1;
-      _flintComputeRangeBox(triOrder, triBounds, start, pivot, _flintChildBoxes, 0);
-      _flintComputeRangeBox(triOrder, triBounds, pivot, end, _flintChildBoxes, 6);
+      _flintComputeRangeBox(triOrder, buildBounds, start, pivot, _flintChildBoxes, 0);
+      _flintComputeRangeBox(triOrder, buildBounds, pivot, end, _flintChildBoxes, 6);
     }
 
     if (nodeCount + 2 > nodeCap) {
@@ -580,6 +609,13 @@ function buildMeshBvh(positions, indices, options) {
   const bounds = outBounds.slice(0, nodeCount * 6);
   const meta = outMeta.slice(0, nodeCount * 2);
 
+  if (grouped) {
+    // Expand in reverse so each group ID is read before its slot is overwritten.
+    for (let i = itemCount - 1; i >= 0; i--) {
+      const first = triOrder[i] * groupSize;
+      for (let j = 0; j < groupSize; j++) triOrder[i * groupSize + j] = first + j;
+    }
+  }
   let triVerts = null;
   if (packTriangles) {
     triVerts = new Float32Array(triCount * 9);
