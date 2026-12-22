@@ -1,0 +1,145 @@
+{
+  "version": 1,
+  "camera": {
+    "eye": [124, 161, 208],
+    "target": [0, 18, 0],
+    "fov": 32
+  },
+  "materials": {
+    "shell": {"preset": "lacquer", "rough": 0.27},
+    "brass": {"preset": "polishedBrass", "rough": 0.26},
+    "face": {"preset": "polishedBrass", "rough": 0.32},
+    "black": {"preset": "rubber"},
+    "ivory": {
+      "color": [0.97, 0.84, 0.63],
+      "metal": 0.08,
+      "rough": 0.35
+    }
+  },
+  "parts": {
+    "foot": {
+      "shape": "box",
+      "size": [100, 3, 100],
+      "corner": 12,
+      "bevel": 1,
+      "pos": [0, 1.5, 0],
+      "material": "black"
+    },
+    "trim": {
+      "shape": "box",
+      "size": [105, 2, 105],
+      "corner": 14,
+      "bevel": 0.6,
+      "pos": [0, 4, 0],
+      "material": "brass"
+    },
+    "body": {
+      "shape": "box",
+      "size": [106, 17, 106],
+      "corner": 15,
+      "bevel": 3,
+      "sides": 16,
+      "pos": [0, 13.5, 0],
+      "material": "shell"
+    },
+    "screw": {
+      "shape": "cylinder",
+      "radius": 2.75,
+      "sides": 32,
+      "height": 1.4,
+      "bevel": 0.45,
+      "pos": [42, 22.7, 42],
+      "material": "brass",
+      "repeat": {"count": 4, "spin": [0, 90, 0]}
+    },
+    "slot": {
+      "shape": "box",
+      "size": [3.75, 0.1, 0.76],
+      "rot": [0, 59, 0],
+      "pos": [42, 23.45, 42],
+      "material": "black",
+      "repeat": {"count": 4, "spin": [0, 90, 0]}
+    },
+    "scale": {
+      "rot": [0, 45, 0]
+    },
+    "tick": {
+      "parent": "scale",
+      "shape": "box",
+      "size": [0.93, 0.15, 3.1],
+      "pos": [0, 22.075, 42],
+      "material": "ivory",
+      "repeat": {"count": 31, "spin": [0, 9, 0]}
+    },
+    "index": {
+      "parent": "scale",
+      "shape": "box",
+      "size": [1.5, 0.15, 3.6],
+      "pos": [0, 22.075, 45.35],
+      "material": "ivory",
+      "repeat": {"count": 7, "spin": [0, 45, 0]}
+    },
+    "collar": {
+      "shape": "cylinder",
+      "radius": 35,
+      "height": 2,
+      "bevel": 0.8,
+      "sides": 128,
+      "pos": [0, 23, 0],
+      "material": "black"
+    },
+    "rotor": {
+      "pos": [0, 24, 0],
+      "rot": [0, 108, 0]
+    },
+    "grip": {
+      "parent": "rotor",
+      "shape": "cylinder",
+      "radius": 33,
+      "height": 20,
+      "bevel": 1.3,
+      "sides": 128,
+      "pos": [0, 10, 0],
+      "material": "brass"
+    },
+    "flute": {
+      "parent": "rotor",
+      "shape": "cylinder",
+      "radius": 0.68,
+      "height": 16,
+      "bevel": 0.29,
+      "sides": 10,
+      "pos": [0, 10, 32.89],
+      "material": "brass",
+      "repeat": {"count": 120, "spin": [0, 3, 0]}
+    },
+    "face": {
+      "parent": "rotor",
+      "shape": "cylinder",
+      "radius": 30.7,
+      "height": 1.4,
+      "bevel": 0.48,
+      "sides": 128,
+      "pos": [0, 20.7, 0],
+      "material": "face"
+    },
+    "pointer": {
+      "parent": "rotor",
+      "shape": "box",
+      "size": [1.85, 0.16, 10.5],
+      "corner": 0.65,
+      "pos": [0, 21.48, 21.5],
+      "material": "black"
+    },
+    "rim": {
+      "parent": "rotor",
+      "shape": "torus",
+      "radius": 28.4,
+      "tube": 0.35,
+      "sides": 128,
+      "steps": 8,
+      "pos": [0, 21.28, 0],
+      "material": "brass"
+    }
+  }
+}

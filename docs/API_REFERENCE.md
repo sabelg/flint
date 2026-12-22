@@ -6,14 +6,14 @@
 
 | Metric | Count |
 | --- | ---: |
-| Subpackages (`src/flint/*`) | 31 |
-| Mojo Modules (`.mojo`) | 841 |
-| Documented Modules | 839 / 841 (99.8%) |
-| Public `struct` Types | 2585 |
+| Subpackages (`src/flint/*`) | 32 |
+| Mojo Modules (`.mojo`) | 865 |
+| Documented Modules | 863 / 865 (99.8%) |
+| Public `struct` Types | 2618 |
 | Public `trait` Interfaces | 28 |
-| Public Top-Level `def` Functions | 5790 |
-| Public Struct/Trait Methods | 11916 |
-| Public `comptime` Constants | 8856 |
+| Public Top-Level `def` Functions | 5946 |
+| Public Struct/Trait Methods | 11976 |
+| Public `comptime` Constants | 8884 |
 
 ## Subpackage Index
 
@@ -24,7 +24,7 @@
 | [`flint.app`](#package-flintapp) | 8 | 100.0% | 56 | 2 | 43 | 157 | `flint.app` — Flint v5 EngineApp, Conflict-DAG Schedule, Resources & `<300 ms` Hot-Reload Host. |
 | [`flint.assets`](#package-flintassets) | 46 | 97.8% | 150 | 1 | 388 | 288 | Flint v5 Assets Package (`flint.assets`). |
 | [`flint.audio`](#package-flintaudio) | 26 | 100.0% | 151 | 1 | 158 | 540 | `flint.audio` — Flint v5 Real-Time AudioServer, QOA Codec, Disk Streaming, Sound-Design |
-| [`flint.camera`](#package-flintcamera) | 6 | 100.0% | 14 | 0 | 7 | 22 | Flint v5 Camera Rig Package (`flint.camera`). |
+| [`flint.camera`](#package-flintcamera) | 8 | 100.0% | 17 | 0 | 8 | 34 | Flint v5 Camera Rig Package (`flint.camera`). |
 | [`flint.core`](#package-flintcore) | 29 | 100.0% | 84 | 2 | 414 | 617 | The safety anchor: one fixed-address mapping the log, the crash handler and |
 | [`flint.cycles`](#package-flintcycles) | 4 | 100.0% | 24 | 0 | 33 | 177 | `flint.cycles` — a pure-Mojo live-coding pattern engine in the TidalCycles style. |
 | [`flint.devtools`](#package-flintdevtools) | 15 | 100.0% | 40 | 1 | 87 | 179 | Pure-Mojo 1.2 Agent Client Protocol (ACP v1) client & JSON-RPC 2.0 session runner (`flint.devtools.acp_clie... |
@@ -38,6 +38,7 @@
 | [`flint.net`](#package-flintnet) | 23 | 100.0% | 131 | 5 | 125 | 389 | Flint v5 Networking, Deterministic GGPO Rollback & Snapshot Replication (`flint.net`). |
 | [`flint.physics`](#package-flintphysics) | 32 | 100.0% | 160 | 0 | 198 | 261 | 6-DOF Aerospace, Variable-Geometry Mecha Flight & SIMD8 ZEM-APN Missile Swarm (`aero6dof.mojo`, v4). |
 | [`flint.platform`](#package-flintplatform) | 26 | 100.0% | 126 | 2 | 454 | 1423 | Radeon shader assembler and compute command builder. |
+| [`flint.prisma`](#package-flintprisma) | 22 | 100.0% | 30 | 0 | 155 | 16 | Bounded triangle BVH with pre-order skip indices shared by CPU and MAX. |
 | [`flint.procedural`](#package-flintprocedural) | 63 | 100.0% | 171 | 1 | 435 | 201 | Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.proced... |
 | [`flint.render`](#package-flintrender) | 134 | 100.0% | 356 | 3 | 1299 | 1877 | Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`). |
 | [`flint.scene`](#package-flintscene) | 5 | 100.0% | 35 | 1 | 18 | 21 | `flint.scene` — Flint v5 Transform Hierarchy, Nested Prefabs & `.flscn`/`.flscnb` Scene Graph. |
@@ -799,10 +800,15 @@ Freestanding Zero-Allocation Pure-Mojo WASM `AudioWorklet` Render Kernel (`flint
 
 Flint v5 Camera Rig Package (`flint.camera`).
 
-**Stats:** 6 modules (100.0% documented), 14 structs, 0 traits, 7 functions, 22 comptimes.
+**Stats:** 8 modules (100.0% documented), 17 structs, 0 traits, 8 functions, 34 comptimes.
 
 ### `flint.camera` ([`src/flint/camera/__init__.mojo`](../src/flint/camera/__init__.mojo))
 Flint v5 Camera Rig Package (`flint.camera`).
+
+### `flint.camera.guided_tour` ([`src/flint/camera/guided_tour.mojo`](../src/flint/camera/guided_tour.mojo))
+Deterministic, allocation-free guided camera controller for native and wasm32 hosts.
+- **Structs (1):** `TourCursor` (2m)
+- **Comptimes (12):** `TOUR_STRIDE`, `TOUR_LIMIT`, `TOUR_SEEK`, `TOUR_SCRUB`, `TOUR_STEP`, `TOUR_TICK`, `TOUR_DOWN`, `TOUR_MOVE`, `TOUR_UP`, `TOUR_PLAY`, `TOUR_PAUSE`, `TourPtr`
 
 ### `flint.camera.physical` ([`src/flint/camera/physical.mojo`](../src/flint/camera/physical.mojo))
 Physical camera model for `flint.camera` (sota:D).
@@ -824,6 +830,11 @@ Cinemachine-Style Camera Rig (`flint.camera.rig`, v5).
 Cinematic Catmull-Rom FPV Drone Spline Sequencer & Camera-Velocity Motion Blur (`flint.camera.spline_sequencer`).
 - **Structs (3):** `DroneKeyframe`, `DroneCameraState`, `DroneSplinePath` (1m)
 - **Functions (3):** `evaluate_drone_spline`, `build_waterfront_flyover_path`, `apply_velocity_motion_blur`
+
+### `flint.camera.tour_path` ([`src/flint/camera/tour_path.mojo`](../src/flint/camera/tour_path.mojo))
+Named, timed camera stops with validated travel intervals and a portable packed representation.
+- **Structs (2):** `TourPose`, `TourPath` (8m)
+- **Functions (1):** `load_tour`
 
 ### `flint.camera.vcam` ([`src/flint/camera/vcam.mojo`](../src/flint/camera/vcam.mojo))
 Virtual Cameras, Priority Blending, Lock-On Framing & Event-Driven Shake (`flint.camera.vcam`, v5).
@@ -2583,6 +2594,124 @@ Pure-Mojo XKB (`xkb_keymap` text v1) & X11 keysym-to-UTF-8 translator (`flint.pl
 - **Structs (3):** `XkbKeyTypeDef` (2m), `XkbComposeState` (4m), `XkbKeymap` (10m)
 - **Functions (6):** `x11_keysym_to_codepoint`, `xkb_keysym_name_to_codepoint`, `xkb_dead_keysym_id`, `xkb_dead_spacing_char`, `xkb_compose_dead`, `xkb_compose_multi`
 - **Comptimes (32):** `MAX_EVDEV_KEYS`, `MAX_XKB_GROUPS`, `MAX_XKB_LEVELS`, `XKB_MOD_SHIFT`, `XKB_MOD_LOCK`, `XKB_MOD_CONTROL`, `XKB_MOD_MOD1`, `XKB_MOD_MOD2`, `XKB_MOD_MOD3`, `XKB_MOD_MOD4`, `XKB_MOD_MOD5`, `XKB_TYPE_ONE_LEVEL`, `XKB_TYPE_TWO_LEVEL`, `XKB_TYPE_ALPHABETIC`, `XKB_TYPE_FOUR_LEVEL`, `XKB_TYPE_FOUR_LEVEL_ALPHABETIC`, `XKB_TYPE_FOUR_LEVEL_SEMIALPHABETIC`, `XKB_TYPE_KEYPAD`, `XKB_TYPE_FOUR_LEVEL_PLUS_LOCK`, `XKB_PARSED_TYPE_BASE`, `XKB_DEAD_NONE`, `XKB_DEAD_GRAVE`, `XKB_DEAD_ACUTE`, `XKB_DEAD_CIRCUMFLEX`, `XKB_DEAD_TILDE`, `XKB_DEAD_DIAERESIS`, `XKB_DEAD_RING`, `XKB_DEAD_CEDILLA`, `XKB_DEAD_CARON`, `XKB_DEAD_MACRON`, `XKB_DEAD_DOUBLEACUTE`, `XKB_MULTI_KEY`
+
+<a id="package-flintprisma"></a>
+## Package: `flint.prisma`
+
+Bounded triangle BVH with pre-order skip indices shared by CPU and MAX.
+
+**Stats:** 22 modules (100.0% documented), 30 structs, 0 traits, 155 functions, 16 comptimes.
+
+### `flint.prisma.accel` ([`src/flint/prisma/accel.mojo`](../src/flint/prisma/accel.mojo))
+Bounded triangle BVH with pre-order skip indices shared by CPU and MAX.
+- **Structs (4):** `Triangle` (1m), `Branch`, `Bucket`, `Tree` (3m)
+- **Functions (5):** `axis`, `area`, `put3`, `add_light`, `pack_scene`
+- **Comptimes (5):** `LIGHT`, `MATERIAL`, `HEADER`, `NODE`, `TRI`
+
+### `flint.prisma.boolean` ([`src/flint/prisma/boolean.mojo`](../src/flint/prisma/boolean.mojo))
+Prisma CSG using Flint's planar predicates, splitters and topology repair.
+- **Structs (1):** `Work`
+- **Functions (3):** `partition`, `clip`, `combine_solids`
+
+### `flint.prisma.comparison` ([`src/flint/prisma/comparison.mojo`](../src/flint/prisma/comparison.mojo))
+Prisma's display-space photo comparison for linear EXRs and exported PNGs.
+- **Functions (4):** `comparison_image`, `crop_edge`, `metrics`, `compare_files`
+
+### `flint.prisma.controls` ([`src/flint/prisma/controls.mojo`](../src/flint/prisma/controls.mojo))
+Prisma viewer/camera.mjs gesture math in normalized, top-left-origin coordinates.
+- **Structs (2):** `Contact`, `Controls` (4m)
+- **Functions (1):** `camera_basis`
+
+### `flint.prisma.exchange` ([`src/flint/prisma/exchange.mojo`](../src/flint/prisma/exchange.mojo))
+Scene inspection, native Flint model conversion, OBJ and editable binary glTF.
+- **Functions (14):** `xyz`, `lower`, `upper`, `inspect_scene`, `export_obj`, `append3`, `native_model`, `compact`, `digest`, `glb_json`, `recover`, `word`, `share_slots`, `export_glb`
+
+### `flint.prisma.files` ([`src/flint/prisma/files.mojo`](../src/flint/prisma/files.mojo))
+Linux Studio output. Publish only complete files and never replace an existing name.
+- **Functions (1):** `save_new`
+
+### `flint.prisma.geometry` ([`src/flint/prisma/geometry.mojo`](../src/flint/prisma/geometry.mojo))
+Prisma geometry.hpp port. Authoring distances are in mm, Y is up.
+- **Structs (1):** `Solid` (9m)
+- **Functions (16):** `require`, `unit`, `perp`, `mul`, `radial`, `turn`, `check_profile`, `lathe`, `cylinder`, `sphere`, `torus`, `extrude`, `box`, `sweep`, `edge`, `drilled_plate`
+- **Comptimes (1):** `PI`
+
+### `flint.prisma.lab` ([`src/flint/prisma/lab.mojo`](../src/flint/prisma/lab.mojo))
+Prisma Lab 01. Position-based fluid constraints and orthographic sphere depth.
+- **Structs (4):** `Sphere`, `Neighbor`, `Stats`, `Fluid` (5m)
+- **Functions (4):** `bound`, `sphere_depth`, `tank`, `clamp_tank`
+
+### `flint.prisma.lab_models` ([`src/flint/prisma/lab_models.mojo`](../src/flint/prisma/lab_models.mojo))
+Lab 01 scene.mjs surfaces. Convert each study unit to 250 mm.
+- **Structs (1):** `Patch` (2m)
+- **Functions (2):** `coins`, `ruby`
+
+### `flint.prisma.models` ([`src/flint/prisma/models.mojo`](../src/flint/prisma/models.mojo))
+Procedural subjects from Prisma's Knot, Atelier and Berry POP examples.
+- **Structs (2):** `Section`, `Pit`
+- **Functions (11):** `curve`, `trefoil`, `shell`, `atelier`, `fluted`, `patch`, `normals`, `ruby`, `frame`, `strawberry`, `raspberry`
+
+### `flint.prisma.nectar` ([`src/flint/prisma/nectar.mojo`](../src/flint/prisma/nectar.mojo))
+Néctar botanical generator and Lab particle sources. Model units to mm at export.
+- **Structs (1):** `Cell` (4m)
+- **Functions (14):** `random`, `rx`, `rz`, `unit64`, `random64`, `rx64`, `rz64`, `pose`, `signed_power`, `recipe`, `surface`, `down`, `nectar`, `flow`
+- **Comptimes (1):** `DPI`
+
+### `flint.prisma.optics` ([`src/flint/prisma/optics.mojo`](../src/flint/prisma/optics.mojo))
+Unpolarized dielectric interfaces and Beer-Lambert attenuation.
+- **Structs (1):** `Split`
+- **Functions (2):** `dielectric`, `transmit`
+
+### `flint.prisma.particles` ([`src/flint/prisma/particles.mojo`](../src/flint/prisma/particles.mojo))
+Lab 01 water.cpp and lab.cpp. Orthographic splats and directional depth maps.
+- **Structs (1):** `Sun` (3m)
+- **Functions (2):** `mist`, `impact`
+- **Comptimes (2):** `RES`, `SPAN`
+
+### `flint.prisma.portrait` ([`src/flint/prisma/portrait.mojo`](../src/flint/prisma/portrait.mojo))
+Prisma Portrait. Front projection, monotone profiles and image-guided fibers.
+- **Structs (4):** `Reference` (5m), `Section`, `Root`, `Profile` (4m)
+- **Functions (14):** `chart`, `spline`, `bell`, `gauss`, `relief`, `ribbon`, `head_rows`, `neck_rows`, `ear_rows`, `bust`, `border`, `flow`, `between`, `groom`
+
+### `flint.prisma.render` ([`src/flint/prisma/render.mojo`](../src/flint/prisma/render.mojo))
+Native CPU and MAX dispatch. Only the display path applies the guide filter.
+- **Functions (6):** `render`, `average`, `denoise`, `channel`, `develop`, `display`
+
+### `flint.prisma.scene` ([`src/flint/prisma/scene.mojo`](../src/flint/prisma/scene.mojo))
+Prisma Studio v1 documents, material slots, local meshes, arrays and pose sampling.
+- **Structs (4):** `Ink`, `Key`, `Part`, `Scene` (2m)
+- **Functions (18):** `document`, `fields`, `ident`, `num`, `opt`, `count`, `flag`, `vec`, `vector`, `rotation`, `ink`, `to_brep`, `operand`, `combine`, `flatten`, `shape`, `sample`, `mesh_key`
+- **Comptimes (2):** `PRESETS`, `BSP_SCALE`
+
+### `flint.prisma.studio` ([`src/flint/prisma/studio.mojo`](../src/flint/prisma/studio.mojo))
+Prisma Studio transactions, source edits and structural comparison.
+- **Structs (1):** `Studio` (2m)
+- **Functions (3):** `parse`, `replace_value`, `diff`
+
+### `flint.prisma.textures` ([`src/flint/prisma/textures.mojo`](../src/flint/prisma/textures.mojo))
+Prisma Studio RGB8 maps, analytic cubic noise and atmospheric plume.
+- **Functions (10):** `read_int`, `load_map`, `texel`, `hash32`, `corner`, `mix`, `field`, `noise`, `ease`, `vapor`
+- **Comptimes (1):** `FP`
+
+### `flint.prisma.tour` ([`src/flint/prisma/tour.mojo`](../src/flint/prisma/tour.mojo))
+Studio poses and gallery routes for general-purpose Flint camera tours.
+- **Functions (2):** `studio_tour`, `position_camera`
+
+### `flint.prisma.trace` ([`src/flint/prisma/trace.mojo`](../src/flint/prisma/trace.mojo))
+Shared CPU/MAX path tracer for Prisma Studio. Scene coordinates in mm.
+- **Structs (2):** `Hit` (1m), `Finish` (3m)
+- **Functions (17):** `xyz`, `store3`, `rand`, `sat`, `inv`, `sweep_hit`, `trace`, `env_direction`, `bell`, `atelier`, `sky`, `luma`, `power`, `fresnel`, `finish`, `radiance`, `pixel`
+- **Comptimes (3):** `FP`, `EPS`, `FAR`
+
+### `flint.prisma.viewer` ([`src/flint/prisma/viewer.mojo`](../src/flint/prisma/viewer.mojo))
+Prisma viewer/camera.mjs controls on Flint's native window and MAX film.
+- **Structs (1):** `Orbit` (2m)
+- **Functions (1):** `view`
+- **Comptimes (1):** `ScreenPtr`
+
+### `flint.prisma.web` ([`src/flint/prisma/web.mojo`](../src/flint/prisma/web.mojo))
+Pack a single-file WebGPU viewer from the same scene buffer consumed by MAX.
+- **Functions (5):** `source`, `scene_config`, `viewer_page`, `web_page`, `gallery_page`
 
 <a id="package-flintprocedural"></a>
 ## Package: `flint.procedural`

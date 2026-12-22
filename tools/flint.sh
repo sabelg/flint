@@ -5103,6 +5103,29 @@ case "$subcmd" in
     gameplay-so) cmd_gameplay_so "$@" ;;
     engine-so) cmd_engine_so "$@" ;;
     character-course) cmd_character_course "$@" ;;
+    prisma)
+        resolve_mojo
+        prisma_web=0
+        case "${1:-}" in
+            web|gallery) prisma_web=1 ;;
+            preview|render)
+                previous=
+                for arg in "$@"; do
+                    if [[ "$arg" == "--webgpu" || ( "$previous" == "--backend" && "$arg" == "webgpu" ) ]]; then
+                        prisma_web=1
+                    fi
+                    previous=$arg
+                done
+                ;;
+        esac
+        if [[ "$prisma_web" == 1 ]]; then
+            FLINT_MOJO_BIN="$MOJO_BIN" python3 "$ROOT/examples/prisma/build_wasm.py" >&2
+        fi
+        write_build_stamp "$MOJO_BIN"
+        compile_mojo "${ROOT}/examples/prisma/main.mojo" "${ROOT}/build/flint-prisma" "-O3" >&2
+        cd "$CALLER_PWD"
+        exec "${ROOT}/build/flint-prisma" "$@"
+        ;;
     model)
         resolve_mojo
         write_build_stamp "$MOJO_BIN"

@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "camera": {"eye":[0,40,4900],"target":[0,40,205],"fov":16.1},
+  "materials": {
+    "skin":{"color":[0.23,0.105,0.06],"metal":0,"rough":0.58},
+    "hair":{"color":[0.047,0.014,0.008],"metal":0,"rough":0.34,"anisotropy":0.65}
+  },
+  "parts": {
+    "bust":{"shape":"portrait","material":"skin"},
+    "locks":{"shape":"fibers","steps":2200,"material":"hair"}
+  }
+}

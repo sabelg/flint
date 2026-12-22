@@ -1,0 +1,9 @@
+{
+  "orthographic_mm":1330,"bounces":4,"denoise":true,"floor_radius":0,"gain":0.13,
+  "textures":{"skin":{"pattern":"portrait","color":"examples/prisma/mira.ppm","plane":"xy","scale_mm":1254}},
+  "lights":[
+    {"pos":[-700,850,1600],"target":[0,0,200],"size":[1450,1500],"radiance":[4.7,4.65,4.6]},
+    {"pos":[890,300,1450],"target":[0,0,200],"size":[1000,1250],"radiance":[2.4,2.55,2.7]},
+    {"pos":[-500,900,-800],"target":[0,0,0],"size":[600,1100],"radiance":[2.7,2.1,1.7]}
+  ]
+}

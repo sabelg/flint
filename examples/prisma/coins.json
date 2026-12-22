@@ -1,0 +1,9 @@
+{
+  "version":1,
+  "camera":{"eye":[0,300,2000],"target":[0,300,0],"fov":16},
+  "materials":{"glass":{"color":[0.994,0.996,0.999],"metal":0,"rough":0,"ior":1.52}},
+  "parts":{"three_discs":{"shape":"coins","material":"glass","motion":[
+    {"time":0,"pos":[0,300,0],"rot":[0,0,0]},
+    {"time":1,"pos":[0,300,0],"rot":[0,31.51268,0]}
+  ]}}
+}
