@@ -98,7 +98,7 @@ with chrome(sys.argv[2]) as api:
     assert api.resource_urls == {page}, api.resource_urls
     # Use a three-row GPU limit to exercise compaction and capacity at a boundary.
     assert api.evaluate("""(() => {
-      const { imports: l } = createFlintLights(new Float32Array(16), 3);
+      const { imports: l } = window.FlintWebRuntime.createFlintLights(new Float32Array(16), 3);
       const a = [0, 0, 2, 1, 0, 0, 6, 8];
       const i = l.flint_add_point_light(...a), j = l.flint_add_point_light(...a);
       if (i !== 1 || j !== 2 || l.flint_add_point_light(...a) !== -1) return false;

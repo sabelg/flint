@@ -1,0 +1,14 @@
+Flint gallery material sounds
+
+wood.wav, gravel.wav, stone.wav
+Source files wood02.ogg, gravel.ogg and stone01.ogg from “Different steps on wood, stone, leaves, gravel and mud”. TinyWorlds edited recordings from pdsounds.org for Minetest and released the collection under CC0.
+https://opengameart.org/content/different-steps-on-wood-stone-leaves-gravel-and-mud
+https://creativecommons.org/publicdomain/zero/1.0/
+
+water.wav
+Source file splash1_0.wav from “Water Splash and sand footsteps”, recorded by Peludo with a bucket of water and a webcam microphone. Released under CC0.
+https://opengameart.org/content/water-splash-and-sand-footsteps
+https://rnan.itch.io/
+https://creativecommons.org/publicdomain/zero/1.0/
+
+Flint trimmed silence, mixed to mono, resampled to 22,050 Hz, normalized, and faded clip edges for interactive playback.

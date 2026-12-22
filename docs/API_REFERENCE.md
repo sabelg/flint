@@ -7,12 +7,12 @@
 | Metric | Count |
 | --- | ---: |
 | Subpackages (`src/flint/*`) | 32 |
-| Mojo Modules (`.mojo`) | 853 |
-| Documented Modules | 851 / 853 (99.8%) |
-| Public `struct` Types | 2629 |
+| Mojo Modules (`.mojo`) | 854 |
+| Documented Modules | 852 / 854 (99.8%) |
+| Public `struct` Types | 2630 |
 | Public `trait` Interfaces | 28 |
-| Public Top-Level `def` Functions | 5839 |
-| Public Struct/Trait Methods | 12040 |
+| Public Top-Level `def` Functions | 5845 |
+| Public Struct/Trait Methods | 12050 |
 | Public `comptime` Constants | 9054 |
 
 ## Subpackage Index
@@ -24,7 +24,7 @@
 | [`flint.app`](#package-flintapp) | 8 | 100.0% | 56 | 2 | 43 | 157 | `flint.app` — Flint v5 EngineApp, Conflict-DAG Schedule, Resources & `<300 ms` Hot-Reload Host. |
 | [`flint.assets`](#package-flintassets) | 46 | 97.8% | 150 | 1 | 388 | 288 | Flint v5 Assets Package (`flint.assets`). |
 | [`flint.audio`](#package-flintaudio) | 26 | 100.0% | 151 | 1 | 158 | 540 | `flint.audio` — Flint v5 Real-Time AudioServer, QOA Codec, Disk Streaming, Sound-Design |
-| [`flint.bim`](#package-flintbim) | 4 | 100.0% | 8 | 0 | 12 | 56 | Flint Scan-to-BIM & Local-First BIM MCP Subsystem (`flint.bim`). |
+| [`flint.bim`](#package-flintbim) | 5 | 100.0% | 9 | 0 | 18 | 56 | Flint Scan-to-BIM & Local-First BIM MCP Subsystem (`flint.bim`). |
 | [`flint.camera`](#package-flintcamera) | 6 | 100.0% | 14 | 0 | 7 | 22 | Flint v5 Camera Rig Package (`flint.camera`). |
 | [`flint.core`](#package-flintcore) | 29 | 100.0% | 84 | 2 | 414 | 617 | The safety anchor: one fixed-address mapping the log, the crash handler and |
 | [`flint.cycles`](#package-flintcycles) | 4 | 100.0% | 24 | 0 | 33 | 177 | `flint.cycles` — a pure-Mojo live-coding pattern engine in the TidalCycles style. |
@@ -800,14 +800,19 @@ Freestanding Zero-Allocation Pure-Mojo WASM `AudioWorklet` Render Kernel (`flint
 
 Flint Scan-to-BIM & Local-First BIM MCP Subsystem (`flint.bim`).
 
-**Stats:** 4 modules (100.0% documented), 8 structs, 0 traits, 12 functions, 56 comptimes.
+**Stats:** 5 modules (100.0% documented), 9 structs, 0 traits, 18 functions, 56 comptimes.
 
 ### `flint.bim` ([`src/flint/bim/__init__.mojo`](../src/flint/bim/__init__.mojo))
 Flint Scan-to-BIM & Local-First BIM MCP Subsystem (`flint.bim`).
 
+### `flint.bim.geom_builder` ([`src/flint/bim/geom_builder.mojo`](../src/flint/bim/geom_builder.mojo))
+True Parametric Architectural Geometry, Boolean Wall Cutouts & GLB/STL/OBJ/IFC4X3 Exporters (`flint.bim.geom_builder`).
+- **Structs (1):** `BimMeshData` (9m)
+- **Functions (5):** `build_bim_scene_mesh`, `export_bim_stl`, `export_bim_glb`, `export_bim_obj_detailed`, `export_ifc4_step_geom`
+
 ### `flint.bim.graph` ([`src/flint/bim/graph.mojo`](../src/flint/bim/graph.mojo))
 Living Semantic Building Graph, Honest Provenance & Reversible Scene Authority (`flint.bim.graph`).
-- **Structs (5):** `BimAabb` (2m), `BimNode` (2m), `ScanCloudLayer` (1m), `BimTransaction`, `BimSceneAuthority` (14m)
+- **Structs (5):** `BimAabb` (2m), `BimNode` (2m), `ScanCloudLayer` (1m), `BimTransaction`, `BimSceneAuthority` (15m)
 - **Functions (6):** `provenance_name`, `provenance_from_name`, `node_kind_name`, `node_kind_from_name`, `is_mep_kind`, `is_structural_kind`
 - **Comptimes (51):** `PROVENANCE_MEASURED`, `PROVENANCE_INFERRED`, `PROVENANCE_UNKNOWN`, `PROVENANCE_PROPOSED`, `TX_CREATE`, `TX_UPDATE`, `TX_DELETE`, `NODE_SITE`, `NODE_BUILDING`, `NODE_LEVEL`, `NODE_ZONE`, `NODE_WALL`, `NODE_SLAB`, `NODE_CEILING`, `NODE_ROOF`, `NODE_ROOF_SEGMENT`, `NODE_DORMER`, `NODE_SKYLIGHT`, `NODE_COLUMN`, `NODE_BEAM`, `NODE_STRUCTURAL_GRID`, `NODE_STAIR`, `NODE_STAIR_SEGMENT`, `NODE_ELEVATOR`, `NODE_DOOR`, `NODE_WINDOW`, `NODE_FLOOR_OPENING`, `NODE_CABINET`, `NODE_SHELF`, `NODE_HVAC_EQUIPMENT`, `NODE_DUCT_SEGMENT`, `NODE_DUCT_FITTING`, `NODE_DUCT_TERMINAL`, `NODE_PIPE_SEGMENT`, `NODE_PIPE_FITTING`, `NODE_PIPE_TRAP`, `NODE_LINESET`, `NODE_SOLAR_PANEL`, `NODE_GUTTER`, `NODE_DOWNSPOUT`, `NODE_CHIMNEY`, `NODE_FENCE`, `NODE_TREE`, `NODE_HEDGE`, `NODE_LAWN`, `NODE_ROBOT`, `NODE_SCAN`, `NODE_GUIDE`, `NODE_MEASUREMENT`, `NODE_CONSTRUCTION_DIMENSION`, `NODE_KIND_COUNT`
 
@@ -819,7 +824,7 @@ Local-First Pure-Mojo Flint BIM MCP Server (`flint.bim.mcp_server`).
 ### `flint.bim.scan_to_bim` ([`src/flint/bim/scan_to_bim.mojo`](../src/flint/bim/scan_to_bim.mojo))
 MapAnything Scan-to-BIM Extraction, AECO Validator & IFC4.3 / OBJ Exporters (`flint.bim.scan_to_bim`).
 - **Structs (2):** `BimDiagnostic` (2m), `ScanExtractionReport`
-- **Functions (6):** `ingest_point_cloud_scan`, `ingest_map_anything_scan`, `extract_building_from_scan`, `validate_bim_graph`, `export_ifc4_step`, `export_bim_obj`
+- **Functions (7):** `ingest_point_cloud_scan`, `ingest_map_anything_scan`, `extract_building_from_scan`, `extract_building_ransac`, `validate_bim_graph`, `export_ifc4_step`, `export_bim_obj`
 - **Comptimes (3):** `DIAG_INFO`, `DIAG_WARNING`, `DIAG_ERROR`
 
 <a id="package-flintcamera"></a>
