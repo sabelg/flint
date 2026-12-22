@@ -87,3 +87,7 @@ Model weights are obtained separately. The Klein Base 9B checkpoint is subject t
 ## SmartImposter
 
 `src/flint/render/octa_impostor.mojo`, `src/flint/procedural/fluvial_erosion.mojo`, and `src/flint/procedural/forest_succession.mojo` are 100% pure-Mojo clean-room adaptations of algorithms from [SamG-Coder/SmartImposter](https://github.com/SamG-Coder/SmartImposter) (MIT License): hemi-octahedral parallax impostor baking (albedo+AO, normal+spread, depth+coverage) with finite-shell ray-marching and coherent stochastic LOD dissolve, Braun & Willett (2013) / Cordonnier et al. (2016) priority-flood tectonic uplift & implicit stream-power fluvial erosion with Chaikin river extraction, and 8-biome seed-dispersal forest succession. No Rust, C++, or NVIDIA NGX/DLSS SDK dependencies are bundled.
+
+## Google GNM (Generative aNthropometric Model)
+
+`src/flint/ml/gnm_math.mojo`, `src/flint/ml/gnm_gpu.mojo`, `src/flint/ml/gnm_shape.mojo`, `src/flint/ml/gnm_openxr.mojo`, and `src/flint/ml/gnm_predict.mojo` are 100% pure-Mojo 1.2 + MAX GPU clean-room implementations of the **GNM Ecosystem** (`GNM Head` v3.0/v4.0, `DeformationRig` helper twist joints, UDIM tiles 1001–1007, CVAE semantic samplers, `OpenXR-68` conversion + `EyeLookConverter`, and `GNM Prediction` GLR/GMR/PnP/First-Order Fitter) inspired by [google/GNM](https://github.com/google/GNM), licensed under the **Apache License, Version 2.0** (commercial use permitted). Flint bundles no external GNM checkpoints; users supply `.npz` / `.onnx` model files externally and tests use synthetic anatomical head meshes.
