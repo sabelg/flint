@@ -8775,7 +8775,11 @@ struct FlintAaaVulkanRenderer(Movable):
         var new_cap = max(max(65536, old_size * 2), needed_bytes)
         if binding == BIND_AAA_HISTORY:
             new_cap = needed_bytes
-        new_cap = (new_cap + 65535) & ~65535
+        # A shader sees sizes as 32 bits: a buffer of exactly 4 GB would read as empty, and everything in it as zero.
+        var most = (1 << 32) - 65536
+        if needed_bytes > most:
+            return False
+        new_cap = min(most, (new_cap + 65535) & ~65535)
         var new_buf = self.vk.create_buffer_device_local(new_cap, usage=BUFFER_USAGE | extra_usage, bda=bda)
         if new_buf.vk_buffer == 0:
             return False
