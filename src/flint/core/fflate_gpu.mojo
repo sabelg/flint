@@ -16,7 +16,7 @@ from std.collections import List
 from std.math import abs, log2, max, min
 from max.gpu import global_idx
 from max.gpu.host import DeviceBuffer, DeviceContext, HostBuffer
-from flint.ml.gpu import try_create_max_context
+from flint.platform.max_context import try_create_max_context
 
 comptime UP = Pointer[UInt8, MutAnyOrigin]
 comptime IP = Pointer[Int32, MutAnyOrigin]
