@@ -3,6 +3,7 @@ from flint.platform.os import env_now
 from std.ffi import external_call
 from std.math import cos, exp, fma, isfinite, log, sin, sqrt
 from max.gpu.host import DeviceAttribute, DeviceContext
+from flint.platform.max_context import open_max_context
 from max.gpu import global_idx
 from flint.assets.image import NativeImage
 from flint.ml.gen3d_gpu_runtime import DeviceActHandle, Gen3dGpuRuntime
@@ -701,7 +702,7 @@ def ultratex_noise(
     var threads = launch_threads
     var result = Tensor.zeros([n, 128])
     if env_now("FLINT_ULTRATEX_GPU") == "1":
-        var ctx = DeviceContext()
+        var ctx = open_max_context()
         if threads == 0:
             threads = 132 * 2048
             if ctx.target.is_nvidia_gpu():

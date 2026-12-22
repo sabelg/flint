@@ -321,7 +321,7 @@ def test_2_live_vulkan_bet_f_pixel_pipeline(mut max_ctx: DeviceContext[]) raises
     assert_true(Bool(ren.nrc_queries_buf) and ren.nrc_queries_buf.value().is_zero_copy())
     assert_true(Bool(ren.nrc_train_buf) and ren.nrc_train_buf.value().is_zero_copy())
     assert_true(Bool(ren.nrc_radiance_buf) and ren.nrc_radiance_buf.value().is_zero_copy())
-    assert_true(Bool(ren.nrc_timeline) and ren.nrc_timeline.value().is_gpu_native())
+    assert_true(Bool(ren.nrc_timeline) and ren.nrc_timeline.value().is_synchronized())
     assert_true(nrc_stats[0] > 15.0 and nrc_stats[1] > (w * h) // 2)
     assert_true(nrc_diff > 0.25)
     ren.enable_restir_gi = False

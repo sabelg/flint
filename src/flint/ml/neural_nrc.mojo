@@ -23,6 +23,7 @@ from std.utils import StaticTuple
 from max.gpu import barrier, block_idx, global_idx, thread_idx
 from max.gpu.compute.mma import mma
 from max.gpu.host import DeviceBuffer, DeviceContext, HostBuffer
+from flint.platform.max_context import open_max_context
 from max.gpu.memory import AddressSpace
 from flint.core.math import Vec3
 from flint.ml.gpu import (
@@ -1166,7 +1167,7 @@ struct NeuralRadianceCache(Movable):
 
     def _ensure_gpu_weights(mut self, use_ema: Bool) raises:
         if not self.gpu_ctx:
-            var ctx = DeviceContext()
+            var ctx = open_max_context()
             self.gpu_stream = max_stream_handle(ctx)
             self.gpu_ctx = ctx^
         ref ctx = self.gpu_ctx.value()

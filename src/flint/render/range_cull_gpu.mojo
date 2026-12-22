@@ -7,14 +7,17 @@ table with firstInstance. Output is a count followed by tightly packed
 VkDrawIndexedIndirectCommand records per view. The tail is undefined. Never
 submit it with a fixed-count fallback. This pass does not select LOD or sort.
 
-One CUDA block per view. Work in source order in tiles of 1024 ranges. Compact
+One thread block per view. Work in source order in tiles of 1024 ranges. Compact
 runs without atomics, merging only contiguous indices within the same draw,
-page and tile. Each warp shares two bit masks with the rest of its block.
+page and tile. Each group of 32 threads shares two bit masks with the rest of
+its block: a warp reduction builds them on NVIDIA, group memory on every other
+GPU, whose subgroups may be 16, 32 or 64 threads wide.
 """
 
 from std.bit import count_trailing_zeros, pop_count
 from std.math import isfinite
 from std.memory import bitcast, stack_allocation
+from std.sys import is_nvidia_gpu
 from max.gpu import barrier, block_idx, thread_idx
 from max.gpu.host import DeviceBuffer, DeviceContext
 from max.gpu.memory import AddressSpace
@@ -26,6 +29,27 @@ from flint.render.range_cull import RANGE_TILE, RangeTable, range_mask
 from flint.ml.gpu import max_stream_handle
 
 comptime _U = Pointer[UInt32, MutAnyOrigin]
+
+
+@always_inline
+def _ballot[threads: Int](flag: Bool, t: Int) -> UInt32:
+    """One bit per thread of the caller's group of 32, for every thread in it.
+
+    Every thread in the block must call it.
+    """
+    comptime if is_nvidia_gpu():
+        return warp_sum(UInt32(flag) << UInt32(t & 31))
+    else:
+        var flags = stack_allocation[threads, UInt32, address_space=AddressSpace.shared]()
+        flags[unsafe_offset=t] = UInt32(flag)
+        barrier()
+        var mask = UInt32(0)
+        var base = t & ~31
+        for i in range(32):
+            mask |= flags[unsafe_offset=base + i] << UInt32(i)
+        # The next call reuses the flags.
+        barrier()
+        return mask
 
 
 def _cull_ranges[
@@ -58,21 +82,20 @@ def _cull_ranges[
                 active = Bool(
                     range_mask[1](table.unsafe_bitcast[Float32](), n, i, camera.unsafe_bitcast[Float32]())
                 )
-        # Disjoint bits make the reduction a ballot. All lanes participate,
-        # including padding lanes in the final partial tile.
-        var mask = warp_sum(bit if active else UInt32(0))
+        # All lanes participate, including the padding in the final partial tile.
+        var mask = _ballot[threads](active, t)
         if lane == 0:
             hits[unsafe_offset=w] = mask
         barrier()
         var carry = UInt32(0) if w == 0 else hits[unsafe_offset=w - 1] >> 31
         var head = active and (boundary or (((mask << 1) | carry) & bit) == 0)
-        var heads = warp_sum(bit if head else UInt32(0))
+        var heads = _ballot[threads](head, t)
         if lane == 0:
             stops[unsafe_offset=w] = ~mask | heads
             counts[unsafe_offset=w] = UInt32(pop_count(heads))
         barrier()
         var slot = total + UInt32(pop_count(heads & (bit - 1)))
-        comptime if warps == 32:
+        comptime if warps == 32 and is_nvidia_gpu():
             var warp_count = counts[unsafe_offset=Int(lane)]
             slot += warp_sum(warp_count if Int(lane) < w else UInt32(0))
             total += warp_sum(warp_count)
@@ -124,8 +147,6 @@ struct GpuRangeCull(Movable):
     var stream: Int
 
     def __init__(out self, ctx: DeviceContext[], scene: RangeTable, capacity: Int) raises:
-        if ctx.api() != "cuda":
-            raise Error("Range compaction requires 32-lane CUDA warps")
         var n = scene.n
         var draws = scene.draws
         ref columns = scene.columns

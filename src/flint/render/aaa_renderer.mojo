@@ -881,8 +881,9 @@ from flint.render.aaa_render_graph import (
     RgResourceAccess,
 )
 from max.gpu.host import DeviceContext
+from flint.platform.max_context import open_max_context
 from flint.ml.gpu import GpuMatmul, SHARED_IMG_FILTER_BILATERAL_DENOISE
-from flint.ml.tensor import DT_F16
+from flint.ml.tensor import DT_F16, DT_F32
 from flint.ml.neural_nrc import NeuralRadianceCache
 from flint.ml.vk_interop import SharedGpuBuffer, SharedGpuImage, SharedGpuTimeline
 from flint.render.aaa_pass_staging import (
@@ -1911,6 +1912,33 @@ def _shared_ml_hdr_xfer_shader() -> List[UInt32]:
     return s.finish()
 
 
+def _shared_ml_hdr_xfer_linear_shader() -> List[UInt32]:
+    """`_shared_ml_hdr_xfer_shader` for GPUs whose MAX kernels cannot read a Vulkan image: the
+    pixels travel through two shared RGBA32F buffers (4 f32/px). Same push words; binding 1 is
+    written for direction `0`, binding 2 read for direction `1`."""
+    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS)
+    var b_hdr = s.buffer(0)
+    var b_src = s.buffer(1)
+    var b_dst = s.buffer(2)
+    var px = s.invocation_axis(0)
+    var py = s.invocation_axis(1)
+    var w_u = s.push_word(0)
+    var h_u = s.push_word(1)
+    var dir_u = s.push_word(2)
+    s.return_if(s.logical_or(s.uge(px, w_u), s.uge(py, h_u)))
+    var pix = s.iadd(s.imul(py, w_u), px)
+    var hb = s.imul(pix, s.uint(8))
+    var lb = s.imul(pix, s.uint(4))
+    s.begin_if(s.ieq(dir_u, s.uint(0)))
+    for k in range(4):
+        s.store_float(b_src, s.iadd(lb, s.uint(UInt32(k))), s.load_float(b_hdr, s.iadd(hb, s.uint(UInt32(k)))))
+    s.begin_else()
+    for k in range(3):
+        s.store_float(b_hdr, s.iadd(hb, s.uint(UInt32(k))), s.load_float(b_dst, s.iadd(lb, s.uint(UInt32(k)))))
+    s.end_if()
+    return s.finish()
+
+
 def _rg_cb_shared_ml_upload(
     ctx_addr: Int, pass_id: Int, cmd_slot: Int, batch_idx: Int, mut rec: CommandRecorder
 ) -> Bool:
@@ -2329,6 +2357,7 @@ struct FlintAaaVulkanRenderer(Movable):
     var nrc_train_buf: Optional[SharedGpuBuffer]
     var nrc_radiance_buf: Optional[SharedGpuBuffer]
     var nrc_timeline: Optional[SharedGpuTimeline]
+    var nrc_unshareable: Bool  # MAX's GPU cannot share memory with this Vulkan device
     var nrc_cache: Optional[NeuralRadianceCache]
     var nrc_allocated_pix: Int
     var ext_instances_vk_buffer: Int
@@ -2788,6 +2817,11 @@ struct FlintAaaVulkanRenderer(Movable):
     var shared_ml_dst_img: VulkanImage
     var shared_ml_src_gpu: Optional[SharedGpuImage]
     var shared_ml_dst_gpu: Optional[SharedGpuImage]
+    # RGBA32F buffers in place of the image pair, where MAX cannot address a Vulkan image.
+    var shared_ml_src_buf: Optional[SharedGpuBuffer]
+    var shared_ml_dst_buf: Optional[SharedGpuBuffer]
+    var shared_ml_buf_w: Int
+    var shared_ml_buf_h: Int
     var shared_ml_timeline: Optional[SharedGpuTimeline]
     var shared_ml_max_ctx: Optional[GpuMatmul]
     var shared_ml_src_slot: Int
@@ -3392,6 +3426,7 @@ struct FlintAaaVulkanRenderer(Movable):
         self.nrc_train_buf = None
         self.nrc_radiance_buf = None
         self.nrc_timeline = None
+        self.nrc_unshareable = False
         self.nrc_cache = None
         self.nrc_allocated_pix = 0
         self.ext_instances_vk_buffer = 0
@@ -3717,6 +3752,10 @@ struct FlintAaaVulkanRenderer(Movable):
         self.shared_ml_dst_img = VulkanImage()
         self.shared_ml_src_gpu = None
         self.shared_ml_dst_gpu = None
+        self.shared_ml_src_buf = None
+        self.shared_ml_dst_buf = None
+        self.shared_ml_buf_w = 0
+        self.shared_ml_buf_h = 0
         self.shared_ml_timeline = None
         self.shared_ml_max_ctx = None
         self.shared_ml_src_slot = 0
@@ -7468,13 +7507,12 @@ struct FlintAaaVulkanRenderer(Movable):
             not ctx.want_ml_post_live
             or self.pipe_shared_ml_xfer == 0
             or self.shared_ml_desc_set == 0
-            or self.shared_ml_src_img.image == 0
-            or self.shared_ml_dst_img.image == 0
+            or (not self.shared_ml_src_buf and (self.shared_ml_src_img.image == 0 or self.shared_ml_dst_img.image == 0))
         ):
             return True
         var ml_w = ctx.ml_post_w if ctx.ml_post_w > 0 else self.output_w
         var ml_h = ctx.ml_post_h if ctx.ml_post_h > 0 else self.output_h
-        if not self.shared_ml_img_initialized:
+        if not self.shared_ml_img_initialized and not self.shared_ml_src_buf:
             self.vk.transition_image(
                 cmd_slot,
                 self.shared_ml_src_img,
@@ -7535,7 +7573,7 @@ struct FlintAaaVulkanRenderer(Movable):
             and ctx.ml_vk_done_val > 0
             and ctx.ml_max_done_val > ctx.ml_vk_done_val
             and self.shared_ml_timeline
-            and self.shared_ml_timeline.value().is_gpu_native()
+            and self.shared_ml_timeline.value().is_synchronized()
             and self.shared_ml_max_ctx
             and self.shared_ml_src_slot != 0
             and self.shared_ml_dst_slot != 0
@@ -7571,7 +7609,7 @@ struct FlintAaaVulkanRenderer(Movable):
             not ctx.ml_post_ran
             or self.pipe_shared_ml_xfer == 0
             or self.shared_ml_desc_set == 0
-            or self.shared_ml_dst_img.image == 0
+            or (not self.shared_ml_dst_buf and self.shared_ml_dst_img.image == 0)
         ):
             return True
         var ml_w = ctx.ml_post_w if ctx.ml_post_w > 0 else self.output_w
@@ -15686,9 +15724,11 @@ struct FlintAaaVulkanRenderer(Movable):
                 return False
 
         if need_max_nrc:
+            if self.nrc_unshareable:
+                return False
             try:
                 if not self.nrc_max_ctx:
-                    var ctx = DeviceContext()
+                    var ctx = open_max_context()
                     ctx.synchronize()
                     self.nrc_max_ctx = ctx
                 var ctx_ref = self.nrc_max_ctx.value()
@@ -15705,10 +15745,11 @@ struct FlintAaaVulkanRenderer(Movable):
                     var rad_buf = SharedGpuBuffer.from_vulkan(
                         self.vk, max_pix * 3, shared_ctx=ctx_ref
                     )
-                    if not q_buf.has_vk_buffer or not tr_buf.has_vk_buffer or not rad_buf.has_vk_buffer:
+                    if not q_buf.is_zero_copy() or not tr_buf.is_zero_copy() or not rad_buf.is_zero_copy():
                         q_buf.destroy_vulkan(self.vk)
                         tr_buf.destroy_vulkan(self.vk)
                         rad_buf.destroy_vulkan(self.vk)
+                        self.nrc_unshareable = True
                         return False
                     self.nrc_queries_buf = q_buf^
                     self.nrc_train_buf = tr_buf^
@@ -15716,7 +15757,8 @@ struct FlintAaaVulkanRenderer(Movable):
                     self.nrc_allocated_pix = max_pix
                 if not self.nrc_timeline:
                     var tl = SharedGpuTimeline.from_vulkan(self.vk, initial_value=0, shared_ctx=ctx_ref)
-                    if tl.vk_semaphore == 0:
+                    if not tl.is_synchronized():
+                        tl.destroy_vulkan(self.vk)
                         return False
                     self.nrc_timeline = tl^
                 if not self.nrc_cache:
@@ -18858,8 +18900,11 @@ struct FlintAaaVulkanRenderer(Movable):
         _ = self._ensure_history_layout_current(max_pix_frame, need_bet_f_hist, run_pathtrace)
         if want_restir_gi_live or want_neural_nrc_live:
             if not self._ensure_restir_gi_nrc_resources(max_pix_frame, want_neural_nrc_live):
-                want_restir_gi_live = False
+                # Without a GPU that shares memory with Vulkan only the neural part is lost.
                 want_neural_nrc_live = False
+                want_restir_gi_live = want_restir_gi_live and self._ensure_restir_gi_nrc_resources(
+                    max_pix_frame, False
+                )
         if want_restir_di_live:
             self._ensure_restir_di_pipelines()
             if self.pipe_restir_di_init == 0:
@@ -20371,7 +20416,7 @@ struct FlintAaaVulkanRenderer(Movable):
                     is_ml_post_batch
                     and ctx.want_ml_post_live
                     and self.shared_ml_timeline
-                    and self.shared_ml_timeline.value().is_gpu_native()
+                    and self.shared_ml_timeline.value().is_synchronized()
                     and self.shared_ml_max_ctx
                     and self.shared_ml_src_slot != 0
                     and self.shared_ml_dst_slot != 0
@@ -22524,6 +22569,15 @@ struct FlintAaaVulkanRenderer(Movable):
         self.shared_ml_dst_slot = 0
         self.shared_ml_src_gpu = None
         self.shared_ml_dst_gpu = None
+        if self.shared_ml_src_buf:
+            self._wait_all_in_flight()
+            self.shared_ml_src_buf.value().destroy_vulkan(self.vk)
+            self.shared_ml_src_buf = None
+        if self.shared_ml_dst_buf:
+            self.shared_ml_dst_buf.value().destroy_vulkan(self.vk)
+            self.shared_ml_dst_buf = None
+        self.shared_ml_buf_w = 0
+        self.shared_ml_buf_h = 0
         if self.shared_ml_timeline:
             self.shared_ml_timeline.value().destroy_vulkan(self.vk)
             self.shared_ml_timeline = None
@@ -22551,13 +22605,22 @@ struct FlintAaaVulkanRenderer(Movable):
             return False
         var w = width if width > 0 else max(1, self.output_w)
         var h = height if height > 0 else max(1, self.output_h)
+        var have_buffers = (
+            Bool(self.shared_ml_src_buf)
+            and Bool(self.shared_ml_dst_buf)
+            and self.shared_ml_buf_w == w
+            and self.shared_ml_buf_h == h
+        )
+        var have_images = (
+            self.shared_ml_src_img.image != 0
+            and self.shared_ml_dst_img.image != 0
+            and self.shared_ml_src_img.width == w
+            and self.shared_ml_src_img.height == h
+            and Bool(self.shared_ml_src_gpu)
+            and Bool(self.shared_ml_dst_gpu)
+        )
         var need_alloc = (
-            self.shared_ml_src_img.image == 0
-            or self.shared_ml_dst_img.image == 0
-            or self.shared_ml_src_img.width != w
-            or self.shared_ml_src_img.height != h
-            or not self.shared_ml_src_gpu
-            or not self.shared_ml_dst_gpu
+            not (have_buffers or have_images)
             or not self.shared_ml_max_ctx
             or not self.shared_ml_timeline
             or self.shared_ml_src_slot == 0
@@ -22569,6 +22632,12 @@ struct FlintAaaVulkanRenderer(Movable):
             try:
                 var mctx = GpuMatmul()
                 mctx.ctx.synchronize()
+                if mctx.ctx.api() != "cuda":
+                    if not self._alloc_shared_ml_buffers(mctx, w, h):
+                        self._destroy_shared_ml_images()
+                        return False
+                    self.shared_ml_max_ctx = mctx^
+                    return self._ensure_shared_ml_pipeline(True)
                 var usage = IMAGE_USAGE_SAMPLED | IMAGE_USAGE_STORAGE | IMAGE_USAGE_TRANSFER_SRC | IMAGE_USAGE_TRANSFER_TARGET
                 self.shared_ml_src_img = self.vk.create_image_exportable_opaque_fd(
                     w, h, FORMAT_R16G16B16A16_SFLOAT, usage
@@ -22594,7 +22663,7 @@ struct FlintAaaVulkanRenderer(Movable):
                     self._destroy_shared_ml_images()
                     return False
                 var tl = SharedGpuTimeline.from_vulkan(self.vk, initial_value=0, shared_ctx=mctx.ctx)
-                if not tl.is_gpu_native() or tl.vk_semaphore == 0:
+                if not tl.is_synchronized():
                     tl.destroy_vulkan(self.vk)
                     self._destroy_shared_ml_images()
                     return False
@@ -22626,16 +22695,45 @@ struct FlintAaaVulkanRenderer(Movable):
             if self.shared_ml_src_slot == 0 or self.shared_ml_dst_slot == 0:
                 self._destroy_shared_ml_images()
                 return False
+        return self._ensure_shared_ml_pipeline(need_alloc)
 
-        # 2. Lazily allocate tiny 3-binding Vulkan transfer pipeline (`buf_hdr_out <-> shared_ml_{src,dst}_img`)
+    def _alloc_shared_ml_buffers(mut self, mut mctx: GpuMatmul, w: Int, h: Int) raises -> Bool:
+        """Two zero-copy RGBA32F buffers bound as filter slots, plus their timeline. For every GPU
+        that is not NVIDIA: MAX kernels there have no access to a Vulkan image's own layout."""
+        var ctx = mctx.ctx
+        var floats = w * h * 4
+        self.shared_ml_src_buf = SharedGpuBuffer.from_vulkan(self.vk, floats, shared_ctx=ctx)
+        self.shared_ml_dst_buf = SharedGpuBuffer.from_vulkan(self.vk, floats, shared_ctx=ctx)
+        ref src = self.shared_ml_src_buf.value()
+        ref dst = self.shared_ml_dst_buf.value()
+        if not src.is_zero_copy() or not dst.is_zero_copy():
+            return False
+        var tl = SharedGpuTimeline.from_vulkan(self.vk, initial_value=0, shared_ctx=ctx)
+        if not tl.is_synchronized():
+            tl.destroy_vulkan(self.vk)
+            return False
+        self.shared_ml_timeline = tl^
+        self.shared_ml_src_slot = mctx.alloc_external_image_slot(0, 0, 0, w, h, DT_F32)
+        mctx.bind_external(self.shared_ml_src_slot, src.max_device_ptr(), floats)
+        self.shared_ml_dst_slot = mctx.alloc_external_image_slot(0, 0, 0, w, h, DT_F32)
+        mctx.bind_external(self.shared_ml_dst_slot, dst.max_device_ptr(), floats)
+        self.shared_ml_buf_w = w
+        self.shared_ml_buf_h = h
+        return True
+
+    def _ensure_shared_ml_pipeline(mut self, need_alloc: Bool) -> Bool:
+        """The 3-binding Vulkan transfer pipeline between `buf_hdr_out` and the shared pair."""
+        var linear = Bool(self.shared_ml_src_buf)
+        var n_buf = 3 if linear else 1
+        var n_img = 0 if linear else 2
         if self.shared_ml_pipe_layout == 0:
-            var ml_ly = self.vk.create_aaa_layouts(1, 0, 0, False, AAA_PUSH_BYTES, storage_image_count=2)
+            var ml_ly = self.vk.create_aaa_layouts(n_buf, 0, 0, False, AAA_PUSH_BYTES, storage_image_count=n_img)
             self.shared_ml_dsl = ml_ly[0]
             self.shared_ml_pipe_layout = ml_ly[1]
             if self.shared_ml_dsl == 0 or self.shared_ml_pipe_layout == 0:
                 return False
             var ml_ps = self.vk.allocate_aaa_descriptor_sets(
-                self.shared_ml_dsl, 1, 1, 0, 0, False, storage_image_count=2
+                self.shared_ml_dsl, 1, n_buf, 0, 0, False, storage_image_count=n_img
             )
             self.shared_ml_desc_pool = ml_ps[0]
             if len(ml_ps[1]) == 0:
@@ -22644,18 +22742,23 @@ struct FlintAaaVulkanRenderer(Movable):
             self.shared_ml_bound_hdr_vk_buf = 0
         if self.pipe_shared_ml_xfer == 0:
             self.pipe_shared_ml_xfer = self.vk.create_aaa_compute_pipeline(
-                self.shared_ml_pipe_layout, _shared_ml_hdr_xfer_shader()
+                self.shared_ml_pipe_layout,
+                _shared_ml_hdr_xfer_linear_shader() if linear else _shared_ml_hdr_xfer_shader(),
             )
             if self.pipe_shared_ml_xfer == 0:
                 return False
         if self.shared_ml_desc_set != 0 and (need_alloc or self.shared_ml_bound_hdr_vk_buf != self.buf_hdr_out.vk_buffer):
             self.vk.write_descriptor(self.shared_ml_desc_set, 0, self.buf_hdr_out)
-            self.vk.write_aaa_storage_image(self.shared_ml_desc_set, 1, self.shared_ml_src_img.view, LAYOUT_GENERAL)
-            self.vk.write_aaa_storage_image(self.shared_ml_desc_set, 2, self.shared_ml_dst_img.view, LAYOUT_GENERAL)
+            if linear:
+                self.vk.write_descriptor(self.shared_ml_desc_set, 1, self.shared_ml_src_buf.value().vk_buffer)
+                self.vk.write_descriptor(self.shared_ml_desc_set, 2, self.shared_ml_dst_buf.value().vk_buffer)
+            else:
+                self.vk.write_aaa_storage_image(self.shared_ml_desc_set, 1, self.shared_ml_src_img.view, LAYOUT_GENERAL)
+                self.vk.write_aaa_storage_image(self.shared_ml_desc_set, 2, self.shared_ml_dst_img.view, LAYOUT_GENERAL)
             self.shared_ml_bound_hdr_vk_buf = self.buf_hdr_out.vk_buffer
         return (
             Bool(self.shared_ml_timeline)
-            and self.shared_ml_timeline.value().is_gpu_native()
+            and self.shared_ml_timeline.value().is_synchronized()
             and Bool(self.shared_ml_max_ctx)
             and self.shared_ml_src_slot != 0
             and self.shared_ml_dst_slot != 0
