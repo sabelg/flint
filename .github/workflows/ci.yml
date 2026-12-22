@@ -791,12 +791,34 @@ jobs:
           rm -rf /tmp/flint-macos-studio-game /tmp/flint-macos-studio-pub
           python3 tools/flint_cli.py new /tmp/flint-macos-studio-game --template studio-game --json
           mkdir -p /tmp/flint-macos-studio-game/build/macos
-          pixi run mojo build --target-accelerator apple-m1 /tmp/flint-macos-studio-game/src/main.mojo \
+          # Pin a fresh test key in the host before building its loadable plugin.
+          seed_file=$(mktemp "$RUNNER_TEMP/flint-plugin-seed.XXXXXX")
+          trap 'rm -f "$seed_file"' EXIT
+          pubkey=$(PYTHONPATH=tools python3 - "$seed_file" <<'PYKEY'
+          import secrets, sys
+          from pathlib import Path
+          from flint_cli import _ed25519_public_key
+          seed = secrets.token_bytes(32)
+          Path(sys.argv[1]).write_bytes(seed)
+          print(_ed25519_public_key(seed).hex())
+          PYKEY
+          )
+          pixi run mojo build -D "FLINT_EMBEDDED_PLUGIN_PUBKEY=$pubkey" --target-accelerator apple-m1 /tmp/flint-macos-studio-game/src/main.mojo \
             -I src -I /tmp/flint-macos-studio-game/src -I /tmp/flint-macos-studio-game/.flint/packages \
             -O1 --fp-mode contract=off --Werror -o /tmp/flint-macos-studio-game/build/macos/flint-macos-studio-game
           python3 tools/flint_cli.py publish macos --project /tmp/flint-macos-studio-game --out /tmp/flint-macos-studio-pub --json
           APP_BIN="$(find /tmp/flint-macos-studio-pub -path '*.app/Contents/MacOS/*' -type f | head -n 1)"
           test -x "$APP_BIN"
+          # Sign the staged bytes after the publisher has rewritten Mach-O load paths.
+          PYTHONPATH=tools python3 - "$seed_file" "$(dirname "$APP_BIN")/../Frameworks/gameplay.dylib" <<'PYSIGN'
+          import hashlib, sys
+          from pathlib import Path
+          from flint_cli import _ed25519_sign
+          plugin = Path(sys.argv[2])
+          digest = hashlib.sha256(plugin.read_bytes()).digest()
+          signature = _ed25519_sign(Path(sys.argv[1]).read_bytes(), digest)
+          Path(str(plugin) + ".sig").write_text("ed25519:" + signature.hex() + "\n")
+          PYSIGN
           (cd /tmp && FLINT_HEADLESS=1 "$APP_BIN" --headless-smoke)
 
       - name: Upload macOS smoke artifacts

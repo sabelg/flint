@@ -769,12 +769,21 @@ class TestFlintV6PublishAndTemplates(unittest.TestCase):
             sg_res = subprocess.run(
                 [sys.executable, str(TOOLS / "flint_cli.py"), "run", "--fast", "--project", str(studio_proj), "--", "--headless-smoke"],
                 cwd=str(ROOT),
-                env=mp_env,
+                env=dict(mp_env, XDG_STATE_HOME=str(base / "studio-state")),
                 capture_output=True,
                 text=True,
                 check=False,
             )
-            self.assertEqual(sg_res.returncode, 0, f"studio-game compile+smoke failed:\n{sg_res.stdout}\n{sg_res.stderr}")
+            if sg_res.returncode:
+                diagnostics = sg_res.stdout + "\n" + sg_res.stderr
+                for report in (base / "studio-state").glob("*/crashes/*/crash.txt"):
+                    trace = subprocess.run(
+                        [sys.executable, str(TOOLS / "flint_cli.py"), "crash", "symbolize",
+                         str(report), "--binary", str(studio_proj / "build/smoke-studio-game")],
+                        capture_output=True, text=True, check=False,
+                    )
+                    diagnostics += "\n" + trace.stdout + trace.stderr
+                self.fail(f"studio-game compile+smoke failed ({sg_res.returncode}):\n{diagnostics}")
 
     def test_v10_unified_multi_os_shipping_incremental_engine_so_and_ci_parity(self):
         # 1. `engine-so` registered in COMMAND_REGISTRY & delegated to tools/flint.sh
