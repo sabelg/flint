@@ -12,8 +12,8 @@
 | Public `struct` Types | 2690 |
 | Public `trait` Interfaces | 28 |
 | Public Top-Level `def` Functions | 6060 |
-| Public Struct/Trait Methods | 12128 |
-| Public `comptime` Constants | 9162 |
+| Public Struct/Trait Methods | 12129 |
+| Public `comptime` Constants | 9163 |
 
 ## Subpackage Index
 
@@ -41,7 +41,7 @@
 | [`flint.platform`](#package-flintplatform) | 27 | 100.0% | 126 | 2 | 456 | 1423 | Radeon shader assembler and compute command builder. |
 | [`flint.prisma`](#package-flintprisma) | 23 | 100.0% | 31 | 0 | 157 | 18 | Bounded triangle BVH with pre-order skip indices shared by CPU and MAX. |
 | [`flint.procedural`](#package-flintprocedural) | 65 | 100.0% | 174 | 1 | 441 | 208 | Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.proced... |
-| [`flint.render`](#package-flintrender) | 136 | 100.0% | 359 | 3 | 1302 | 1899 | Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`). |
+| [`flint.render`](#package-flintrender) | 136 | 100.0% | 359 | 3 | 1302 | 1900 | Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`). |
 | [`flint.scene`](#package-flintscene) | 5 | 100.0% | 35 | 1 | 18 | 21 | `flint.scene` — Flint v5 Transform Hierarchy, Nested Prefabs & `.flscn`/`.flscnb` Scene Graph. |
 | [`flint.sketch`](#package-flintsketch) | 38 | 100.0% | 43 | 1 | 153 | 63 | `flint.sketch` — High-Level Creative 3D Scene & Sketch API (`Stage3D`, `StageMaterial`, `scatter`, `mat_*`). |
 | [`flint.studio`](#package-flintstudio) | 91 | 98.9% | 237 | 2 | 545 | 740 | Flint v5 Visual Editor (`Flint Studio`): $O(1)$ Async 40-Bit VisBuffer Picking, Analytical 3D Gizmos, |
@@ -3209,7 +3209,7 @@ Cached Deterministic Non-Destructive World-Recipe PCG DAG (`flint.procedural.wor
 
 Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`).
 
-**Stats:** 136 modules (100.0% documented), 359 structs, 3 traits, 1302 functions, 1899 comptimes.
+**Stats:** 136 modules (100.0% documented), 359 structs, 3 traits, 1302 functions, 1900 comptimes.
 
 ### `flint.render.aaa_2dgs` ([`src/flint/render/aaa_2dgs.mojo`](../src/flint/render/aaa_2dgs.mojo))
 Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`).
@@ -3341,7 +3341,7 @@ Modular VSM, Terrain Clipmap & Indirect Draw-Command Packing Passes (`aaa_pass_v
 Milestone M3.3: Pure-Mojo Offline Multi-Bounce Monte Carlo Path Tracer (`aaa_pathtrace.mojo`).
 - **Structs (2):** `PtSampler`, `PtReservoir`
 - **Functions (5):** `build_hdri_env_alias_table`, `build_hdri_env_alias_table_from_sh9`, `build_hdri_env_alias_table_from_hdr`, `sample_hdri_env_alias_cpu`, `aaa_pathtrace_shader`
-- **Comptimes (51):** `AAA_GLOBALS_PT_FLAGS_WORD`, `AAA_GLOBALS_PT_SAMPLE_IDX_WORD`, `AAA_GLOBALS_PT_SPP_WORD`, `AAA_GLOBALS_PT_MAX_BOUNCES_WORD`, `AAA_GLOBALS_PT_ACCUM_OFF_WORD`, `AAA_GLOBALS_PT_HIST_OUT_OFF_WORD`, `AAA_GLOBALS_PT_OUTPUT_W_WORD`, `AAA_GLOBALS_PT_OUTPUT_H_WORD`, `AAA_GLOBALS_PT_APERTURE_FSTOP_WORD`, `AAA_GLOBALS_PT_FOCUS_DIST_WORD`, `AAA_GLOBALS_PT_LENS_RADIUS_WORD`, `AAA_GLOBALS_PT_FOCAL_LEN_M_WORD`, `AAA_GLOBALS_PT_SHUTTER_SEC_WORD`, `AAA_GLOBALS_PT_SHUTTER_FRAC_WORD`, `AAA_GLOBALS_PT_FRAME_WORD`, `AAA_GLOBALS_PT_N_INSTANCES_WORD`, `AAA_GLOBALS_PT_N_MATERIALS_WORD`, `AAA_GLOBALS_PT_N_LIGHTS_WORD`, `AAA_GLOBALS_PT_FIREFLY_CLAMP_WORD`, `AAA_GLOBALS_PT_ADAPTIVE_TOL_WORD`, `AAA_GLOBALS_PT_ENV_ALIAS_OFF_WORD`, `AAA_GLOBALS_PT_PREV_CAM_WORD`, `AAA_PT_FLAG_ACTIVE`, `AAA_PT_FLAG_HAS_TLAS`, `AAA_PT_FLAG_DOF_ENABLED`, `AAA_PT_FLAG_CAM_SHUTTER_INTERP`, `AAA_PT_FLAG_ORTHO`, `AAA_PT_FLAG_RESET_ACCUM`, `AAA_PT_FLAG_ADAPTIVE_SEM`, `AAA_PT_FLAG_DEMOD_ALBEDO`, `AAA_PT_FLAG_REUSE`, `AAA_PT_FLAG_REUSE_HISTORY`, `PT_RESERVOIR_WORDS`, `PT_REUSE_NEIGHBOURS`, `PT_REUSE_CAP`, `AAA_PT_FLAG_CAUSTICS`, `AAA_PT_FLAG_METAL_CAUSTICS`, `PT_CACHE_SLOTS`, `PT_CACHE_WORDS`, `PT_CACHE_READY`, `PT_CACHE_CAP`, `PT_EXTRA_MATERIALS`, `PT_SPLAT_SCALE`, `PT_EXTRA_WORDS`, `AAA_PT_ACCUM_WORDS`, `PT_ENV_ALIAS_W`, `PT_ENV_ALIAS_H`, `PT_ENV_ALIAS_CELLS`, `PT_ENV_ALIAS_WORDS`, `PT_SLOTS`, `OP_BIT_REVERSE`
+- **Comptimes (52):** `AAA_GLOBALS_PT_FLAGS_WORD`, `AAA_GLOBALS_PT_SAMPLE_IDX_WORD`, `AAA_GLOBALS_PT_SPP_WORD`, `AAA_GLOBALS_PT_MAX_BOUNCES_WORD`, `AAA_GLOBALS_PT_ACCUM_OFF_WORD`, `AAA_GLOBALS_PT_HIST_OUT_OFF_WORD`, `AAA_GLOBALS_PT_OUTPUT_W_WORD`, `AAA_GLOBALS_PT_OUTPUT_H_WORD`, `AAA_GLOBALS_PT_APERTURE_FSTOP_WORD`, `AAA_GLOBALS_PT_FOCUS_DIST_WORD`, `AAA_GLOBALS_PT_LENS_RADIUS_WORD`, `AAA_GLOBALS_PT_FOCAL_LEN_M_WORD`, `AAA_GLOBALS_PT_SHUTTER_SEC_WORD`, `AAA_GLOBALS_PT_SHUTTER_FRAC_WORD`, `AAA_GLOBALS_PT_FRAME_WORD`, `AAA_GLOBALS_PT_N_INSTANCES_WORD`, `AAA_GLOBALS_PT_N_MATERIALS_WORD`, `AAA_GLOBALS_PT_N_LIGHTS_WORD`, `AAA_GLOBALS_PT_FIREFLY_CLAMP_WORD`, `AAA_GLOBALS_PT_ADAPTIVE_TOL_WORD`, `AAA_GLOBALS_PT_ENV_ALIAS_OFF_WORD`, `AAA_GLOBALS_PT_PREV_CAM_WORD`, `AAA_PT_FLAG_ACTIVE`, `AAA_PT_FLAG_HAS_TLAS`, `AAA_PT_FLAG_DOF_ENABLED`, `AAA_PT_FLAG_CAM_SHUTTER_INTERP`, `AAA_PT_FLAG_ORTHO`, `AAA_PT_FLAG_RESET_ACCUM`, `AAA_PT_FLAG_ADAPTIVE_SEM`, `AAA_PT_FLAG_DEMOD_ALBEDO`, `AAA_PT_FLAG_REUSE`, `AAA_PT_FLAG_REUSE_HISTORY`, `PT_RESERVOIR_WORDS`, `PT_REUSE_NEIGHBOURS`, `PT_REUSE_CAP`, `AAA_PT_FLAG_CAUSTICS`, `AAA_PT_FLAG_METAL_CAUSTICS`, `PT_CACHE_SLOTS`, `PT_CACHE_WORDS`, `PT_CACHE_READY`, `PT_CACHE_CAP`, `PT_EXTRA_MATERIALS`, `PT_SPLAT_SCALE`, `PT_EXTRA_WORDS`, `AAA_PT_ACCUM_WORDS`, `PT_ENV_ALIAS_W`, `PT_ENV_ALIAS_H`, `PT_ENV_ALIAS_CELLS`, `PT_ENV_ALIAS_WORDS`, `PT_SLOTS`, `OP_BIT_REVERSE`, `PT_DEPTH_HALF`
 
 ### `flint.render.aaa_pathtrace_photons` ([`src/flint/render/aaa_pathtrace_photons.mojo`](../src/flint/render/aaa_pathtrace_photons.mojo))
 Caustics for the path tracer: sunlight focused by glass and polished metal (`flint.render.aaa_pathtrace_photons`).
@@ -3374,7 +3374,7 @@ Milestone 4 (`V15`): Declarative `VK_KHR_synchronization2` `AaaRenderGraph`,
 
 ### `flint.render.aaa_renderer` ([`src/flint/render/aaa_renderer.mojo`](../src/flint/render/aaa_renderer.mojo))
 Unified Vulkan 1.3/1.4 Hardware AAA Renderer (`FlintAaaVulkanRenderer`, `aaa_renderer.mojo`).
-- **Structs (1):** `FlintAaaVulkanRenderer` (174m)
+- **Structs (1):** `FlintAaaVulkanRenderer` (175m)
 - **Functions (2):** `aaa_sdf_chunk_offset_patch_shader`, `aaa_sdf_unpack_verts_to_48b_shader`
 - **Comptimes (2):** `AAA_DISPLAY_SCRGB_FP16`, `SdfZeroReadbackSlot`
 

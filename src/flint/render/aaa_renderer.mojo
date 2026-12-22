@@ -8351,7 +8351,7 @@ struct FlintAaaVulkanRenderer(Movable):
         into `frame_instances` (`mesh_id = -1`, skipped by meshlet/RT passes) and returns the base
         instance index (`first_instance`) for `submit_impostor_visbuffer`."""
         var first_idx = len(self.frame_instances)
-        var cap_rem = max(0, self.max_instances - first_idx)
+        var cap_rem = max(0, Int(AAA_MAX_PACKED_INSTANCES) - first_idx)
         var n_add = min(len(transforms), cap_rem)
         for i in range(n_add):
             var m = transforms[i].copy()
@@ -8578,13 +8578,27 @@ struct FlintAaaVulkanRenderer(Movable):
         self.rg_alt_valid = False
         self.rg_alt_sig = UInt64(0)
 
+        # A graph built while path tracing uses none of these images and plans no memory for them, yet they are still
+        # cleared once: the heap must hold whatever is bound into it.
+        var img_bytes = max(4096, self.render_graph.aliased_img_peak_bytes)
+        for pair in [
+            (self.rg_res_vis, vis_req.size), (self.rg_res_depth, dep_req.size),
+            (self.rg_res_tsr4_cur, tsr4_cur_req.size), (self.rg_res_tsr4_meta, tsr4_meta_req.size),
+        ]:
+            img_bytes = max(img_bytes, self.render_graph.resources[pair[0]].aliased_offset_bytes + pair[1])
+        var buf_bytes = max(4096, self.render_graph.aliased_buf_peak_bytes)
+        for pair in [
+            (self.rg_res_indirect_p2, p2_req.size), (self.rg_res_candidates, cand_req.size), (self.rg_res_hdr, hdr_req.size),
+        ]:
+            buf_bytes = max(buf_bytes, self.render_graph.resources[pair[0]].aliased_offset_bytes + pair[1])
+
         self.aliased_img_heap = self.vk.create_aliased_heap(
-            max(4096, self.render_graph.aliased_img_peak_bytes),
+            img_bytes,
             self.render_graph.image_memory_type_bits,
             local=True,
         )
         self.aliased_buf_heap = self.vk.create_aliased_heap(
-            max(4096, self.render_graph.aliased_buf_peak_bytes),
+            buf_bytes,
             self.render_graph.buffer_memory_type_bits,
             local=True,
         )
@@ -15141,7 +15155,7 @@ struct FlintAaaVulkanRenderer(Movable):
             if include_pt or self.enable_path_tracer:
                 self.layout_pathtrace_accum = hi.reserve("pathtrace_accum_welford", max_pix * AAA_PT_ACCUM_WORDS)
                 self.layout_pathtrace_guides = hi.reserve("pathtrace_guides", max_pix * 6)
-                self.layout_pathtrace_aov = hi.reserve("pathtrace_aov", max_pix * 6)
+                self.layout_pathtrace_aov = hi.reserve("pathtrace_aov", max_pix * 7)
                 self.layout_pt_env_alias = hi.reserve("pt_env_alias_64x32", PT_ENV_ALIAS_WORDS)
                 self.layout_pathtrace_extras = hi.reserve("pathtrace_material_extras", PT_EXTRA_MATERIALS * PT_EXTRA_WORDS)
                 self.layout_pathtrace_splats = hi.reserve("pathtrace_photon_splats", max_pix * 3) if self.pt_caustics else 0
@@ -17663,7 +17677,7 @@ struct FlintAaaVulkanRenderer(Movable):
             and mesh_id < len(self.geom.meshes)
             and self.geom.meshes[mesh_id].lod_count > 0  # 0 = removed (`remove_mesh`)
         )
-        if len(self.frame_instances) < self.max_instances and (flvm_page_slot >= 0 or valid_mesh):
+        if len(self.frame_instances) < Int(AAA_MAX_PACKED_INSTANCES) and (flvm_page_slot >= 0 or valid_mesh):
             var inst = AaaDrawInstance(mesh_id, world_mat, prev_world_mat, material_override, uniform_scale, has_prev)
             inst.flvm_page_slot = flvm_page_slot
             var is_neutral = (
@@ -17681,7 +17695,7 @@ struct FlintAaaVulkanRenderer(Movable):
         var mesh = members[start].mesh_id
         if mesh < 0 or mesh >= len(self.geom.meshes) or self.geom.meshes[mesh].lod_count == 0:
             return
-        var end = start + min(count, self.max_instances - len(self.frame_instances))
+        var end = start + min(count, Int(AAA_MAX_PACKED_INSTANCES) - len(self.frame_instances))
         for i in range(start, end):
             self.frame_instances.append(members[i].copy())
             self.frame_instance_params.append(Float32(0.0))
@@ -21090,6 +21104,14 @@ struct FlintAaaVulkanRenderer(Movable):
         if self.layout_pathtrace_aov <= 0 or self.pt_frames_executed == 0:
             return List[Float32]()
         return self.readback_history_floats(self.layout_pathtrace_aov, self.output_w * self.output_h * 6)
+
+    def readback_path_depth(mut self) -> List[Float32]:
+        """Mean distance `d / (d + 300)` in metres from the eye to the first surface of every path-traced pixel; the
+        sky reads as the far plane. Empty before the first sample."""
+        if self.layout_pathtrace_aov <= 0 or self.pt_frames_executed == 0:
+            return List[Float32]()
+        var n = self.output_w * self.output_h
+        return self.readback_history_floats(self.layout_pathtrace_aov + n * 6, n)
 
     def readback_resolved_hdr(mut self) -> List[Vec3]:
         """Reads back linear HDR `(R, G, B)` resolved by `FlintTSR v4` / path tracer before display OETF."""

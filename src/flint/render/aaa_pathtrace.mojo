@@ -412,6 +412,7 @@ struct PtSampler(Copyable, Movable):
 
 comptime PT_SLOTS: Int = 24  # decisions per path segment
 comptime OP_BIT_REVERSE: UInt32 = 204
+comptime PT_DEPTH_HALF: Float32 = 300.0  # metres at which the stored distance is one half
 
 
 def _pt_owen_bits(mut s: AaaSpirvModule, x_in: UInt32, seed: UInt32) -> UInt32:
@@ -1747,6 +1748,7 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True, special: Bool = True, re
     var g_sh_rgh = s.fvar(s.float(0.5))
     var g_sssr = s.fvar(s.float(0.0)); var g_sssg = s.fvar(s.float(0.0)); var g_sssb = s.fvar(s.float(0.0))
     var g_unlit = s.uvar(s.uint(0))
+    var g_two = s.uvar(s.uint(0))
     var g_tx = s.fvar(s.float(0.0)); var g_ty = s.fvar(s.float(0.0)); var g_tz = s.fvar(s.float(0.0))
 
     if enable_ray_query:
@@ -1785,6 +1787,7 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True, special: Bool = True, re
         s.store(g_sh_rgh, gh.sheen_rough)
         s.store(g_sssr, gh.sss_r); s.store(g_sssg, gh.sss_g); s.store(g_sssb, gh.sss_b)
         s.store(g_unlit, gh.is_unlit)
+        s.store(g_two, gh.is_two_sided)
         s.store(g_tx, gh.tan_x); s.store(g_ty, gh.tan_y); s.store(g_tz, gh.tan_z)
         s.end_if()
 
@@ -2063,6 +2066,24 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True, special: Bool = True, re
     var vx = s.fneg(cur_dx)
     var vy = s.fneg(cur_dy)
     var vz = s.fneg(cur_dz)
+    # A two-sided material with subsurface is a thin sheet: a leaf, a petal, paper. That share of the light it
+    # scatters leaves on the far side, a little more saturated for having crossed it. One side is picked at random,
+    # so everything below sees an ordinary surface and no energy is added.
+    var thin = s.logical_and(s.ine(s.load_u(g_two), s.uint(0)), s.fgt(s.load_f(g_sssg), s.float(0.001)))
+    var cross = s.logical_and(thin, s.flt(_pt_rand2(s, rnd, 11)[0], s.load_f(g_sssg)))
+    var v_n = s.fmul(s.float(-2.0), emit_vec3_dot(s, nx, ny, nz, vx, vy, vz))
+    vx = s.select_f(cross, s.fma(nx, v_n, vx), vx)
+    vy = s.select_f(cross, s.fma(ny, v_n, vy), vy)
+    vz = s.select_f(cross, s.fma(nz, v_n, vz), vz)
+    nx = s.select_f(cross, s.fneg(nx), nx); ny = s.select_f(cross, s.fneg(ny), ny); nz = s.select_f(cross, s.fneg(nz), nz)
+    gnx = s.select_f(cross, s.fneg(gnx), gnx); gny = s.select_f(cross, s.fneg(gny), gny); gnz = s.select_f(cross, s.fneg(gnz), gnz)
+    var alb_top = s.nmax(s.float(1.0e-4), s.nmax(alb_r, s.nmax(alb_g, alb_b)))
+    alb_r = s.select_f(cross, s.fmul(alb_r, s.fsqrt(s.fdiv(alb_r, alb_top))), alb_r)
+    alb_g = s.select_f(cross, s.fmul(alb_g, s.fsqrt(s.fdiv(alb_g, alb_top))), alb_g)
+    alb_b = s.select_f(cross, s.fmul(alb_b, s.fsqrt(s.fdiv(alb_b, alb_top))), alb_b)
+    s.store(g_sssr, s.select_f(thin, s.float(0.0), s.load_f(g_sssr)))
+    s.store(g_sssg, s.select_f(thin, s.float(0.0), s.load_f(g_sssg)))
+    s.store(g_sssb, s.select_f(thin, s.float(0.0), s.load_f(g_sssb)))
     var ndotv = s.nmax(s.float(1.0e-4), emit_vec3_dot(s, nx, ny, nz, vx, vy, vz))
     var frame = List[UInt32]()
     if special:
@@ -2592,6 +2613,11 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True, special: Bool = True, re
         var a_new = s.load_f(aov[k])
         var a_old = s.select_f(s.fgt(fin_cnt, s.float(1.5)), s.load_float(b_hist, a_at), a_new)
         s.store_float(b_hist, a_at, s.fma(s.fsub(a_new, a_old), inv_cnt, a_old))
+    # After the guides: how far the first surface is, as d / (d + PT_DEPTH_HALF) so that the mean stays bounded
+    var z_at = s.iadd(aov_off, s.iadd(s.imul(s.imul(w_u, h_u), s.uint(6)), pix))
+    var z_new = s.fdiv(s.load_f(prim_t), s.fadd(s.load_f(prim_t), s.float(PT_DEPTH_HALF)))
+    var z_old = s.select_f(s.fgt(fin_cnt, s.float(1.5)), s.load_float(b_hist, z_at), z_new)
+    s.store_float(b_hist, z_at, s.fma(s.fsub(z_new, z_old), inv_cnt, z_old))
     s.end_if()
     var res_r = s.fmul(fin_sum_r, inv_cnt)
     var res_g = s.fmul(fin_sum_g, inv_cnt)

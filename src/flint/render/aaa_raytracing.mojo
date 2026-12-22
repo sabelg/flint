@@ -483,7 +483,7 @@ struct BvhLifecycleManager(Movable):
     var mesh_build_scratch_bytes: List[Int]
     var mesh_update_scratch_bytes: List[Int]
 
-    def __init__(out self, query_cap: Int = 256, proxy_lod_distance_m: Float32 = 45.0, sah_rebuild_interval: Int = 32):
+    def __init__(out self, query_cap: Int = 4096, proxy_lod_distance_m: Float32 = 45.0, sah_rebuild_interval: Int = 32):
         self.query_pool = 0
         self.query_cap = max(8, query_cap)
         self.next_query = 0
@@ -526,6 +526,11 @@ struct BvhLifecycleManager(Movable):
         if blas.handle == 0 or not self.ensure_query_pool(vk):
             return False
         var qi = self.next_query % self.query_cap
+        # A slot still waiting to be read keeps its answer: overwriting it would copy that mesh into a buffer sized
+        # for this one. The new BLAS then simply stays uncompacted.
+        for k in range(len(self.pending_compactions)):
+            if self.pending_compactions[k].query_index == qi:
+                return False
         self.next_query += 1
         vk.cmd_write_as_compacted_size(frame, blas, self.query_pool, qi)
         self.pending_compactions.append(_PendingBlasCompaction(mesh_id, qi, submit_fence))
