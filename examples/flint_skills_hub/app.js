@@ -141,6 +141,16 @@ const LIVE_APPS = [
     desc: "AI-agent-driven 4-domain multi-physics studio uniting Voronoi fracture wall shattering, PBF dam-break liquid, XPBD cloth drops, natural-language agent commands, and deterministic 120-frame baking.",
     skill: "flint-cloth-water-sim",
   },
+  {
+    name: "Flint FLiTo",
+    url: "https://flint-flito.netlify.app",
+    tag: "1-Step Image-to-3D",
+    wasm: "24.2 KiB",
+    bundle: "69.1 KiB",
+    gpu: "2,048×16 Flow 0.0 err · 8,192 3DGS · 32³ SDF",
+    desc: "Apple FLiTo-inspired 1-step & 4-step Surface Light Field Image-to-3D studio with dual WebGPU decoders (Split A/B View-Dependent 3D Gaussians | Watertight SDF PBR Mesh), photo upload, and GLB/PLY export.",
+    skill: "flint-3d-modeling",
+  },
 ];
 
 const SKILLS = [
@@ -174,6 +184,7 @@ const BENCHMARKS = [
   { sys: "Flint Earcut", kernel: "earcut_gpu.mojo (Z-Order + Holes + 3D Extrude)", metric: "1,024 footprints · 22,528 tris", parity: "dev 3.45e-16 · 0 mismatch/inv", wasm: "21.6 KiB", url: "https://flint-earcut.netlify.app" },
   { sys: "Flint Fflate", kernel: "fflate_gpu.mojo (DEFLATE/ZLIB/GZIP/PKZIP + GPU)", metric: "14.89× deflate · 64×4 KiB GPU", parity: "0 CRC/Adler mismatch · bit-exact", wasm: "22.8 KiB", url: "https://flint-fflate.netlify.app" },
   { sys: "Flint Physika", kernel: "physika_gpu.mojo (Rigid + Fracture + Cloth + PBF)", metric: "3,840 elements · 30f GPU bake", parity: "0 pen/esc/mis · fluid err 0.0 m", wasm: "34.7 KiB", url: "https://flint-physika.netlify.app" },
+  { sys: "Flint FLiTo", kernel: "flito_gpu.mojo (1/4-Step Flow + 3DGS + 32³ SDF)", metric: "2,048 tokens → 8,192 3DGS + 32³ SDF", parity: "1/4-step 0.0 err · op_ok 1.0", wasm: "24.2 KiB", url: "https://flint-flito.netlify.app" },
 ];
 
 class FlintSkillsHub {
