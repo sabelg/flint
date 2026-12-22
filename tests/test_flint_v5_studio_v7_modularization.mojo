@@ -504,7 +504,7 @@ def test_authenticated_multi_agent_hmac_loop() raises:
     var payload = '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ecs.query_entities","arguments":{}}}'
     var env = sign_mcp_envelope(signer, payload)
     # Extract sig from env and reorder keys: payload first, then sig, then seq
-    var sig_pos = env.find('"sig":"')
+    var sig_pos = env.find('"sig":"').or_else(-1)
     assert_true(sig_pos >= 0)
     var sig_hex = String(env[byte = sig_pos + 7 : sig_pos + 7 + 64])
     var reordered = '{"payload":' + payload + ',"sig":"' + sig_hex + '","seq":1}'

@@ -295,7 +295,8 @@ def test_role_maps() raises:
     # Mixamo with a namespace other than `mixamorig:`, SOMA, and a skeleton too small to name
     var mx = styled(STYLE_MIXAMO, False)
     for j in range(mx.count()):
-        mx.names[j] = "mixamorig7:" + mx.names[j]
+        var prefixed = "mixamorig7:" + mx.names[j]
+        mx.names[j] = prefixed^
     assert_equal(detect_humanoid_roles(mx).mapped(), ROLE_COUNT, "namespaced Mixamo")
     var soma: List[String] = ["Hips", "Spine1", "Spine2", "Chest", "Neck1", "Head", "LeftLeg", "LeftShin", "RightLeg",
                               "RightShin", "LeftForeArm"]

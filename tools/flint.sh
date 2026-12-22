@@ -351,8 +351,7 @@ _build_flint_elf_note_obj() {
     [[ "$(uname -s 2>/dev/null || echo Linux)" == "Linux" ]] || return 1
     [[ "${FLINT_EMBED_ELF_NOTE:-1}" != "0" ]] || return 1
     command -v as >/dev/null 2>&1 || return 1
-    local stamp
-    stamp="$(_compute_flint_build_stamp)"
+    local stamp="$2"
     local desc_len=$(( ${#stamp} + 1 ))
     local asm_file="${out_obj}.s"
     cat > "$asm_file" <<EOF
@@ -379,8 +378,7 @@ _build_flint_pe_stamp_obj() {
     local out_obj="$1"
     [[ "${FLINT_EMBED_ELF_NOTE:-1}" != "0" ]] || return 1
     command -v as >/dev/null 2>&1 || return 1
-    local stamp
-    stamp="$(_compute_flint_build_stamp)"
+    local stamp="$2"
     local asm_file="${out_obj}.s"
     cat > "$asm_file" <<EOF
 .section .flntstmp,"dr"
@@ -516,17 +514,24 @@ compile_mojo() {
     fi
     local host_uname
     host_uname="$(uname -s 2>/dev/null || echo Linux)"
+    # The Studio project loader enforces the linked revision. Record the
+    # pre-build value even if HEAD moves during a long compiler run.
+    local build_stamp linked_stamp=""
+    build_stamp="$(_compute_flint_build_stamp)"
     local note_obj="${stage_dir}/flint_stamp_note.o"
     if [[ "$host_uname" == "Linux" ]]; then
-        if _build_flint_elf_note_obj "$note_obj"; then
+        if _build_flint_elf_note_obj "$note_obj" "$build_stamp"; then
+            linked_stamp="$build_stamp"
             linker_args+=("-Xlinker" "$note_obj")
         fi
     elif [[ "$host_uname" == "Darwin" && "${FLINT_EMBED_ELF_NOTE:-1}" != "0" ]]; then
         local macho_stamp_file="${stage_dir}/flint_stamp.bin"
-        printf '%s\0' "$(_compute_flint_build_stamp)" > "$macho_stamp_file"
+        printf '%s\0' "$build_stamp" > "$macho_stamp_file"
+        linked_stamp="$build_stamp"
         linker_args+=("-Xlinker" "-sectcreate" "-Xlinker" "__DATA" "-Xlinker" "__flint_stamp" "-Xlinker" "$macho_stamp_file")
     elif [[ "$host_uname" == MINGW* || "$host_uname" == MSYS* || "$host_uname" == CYGWIN* ]]; then
-        if _build_flint_pe_stamp_obj "$note_obj"; then
+        if _build_flint_pe_stamp_obj "$note_obj" "$build_stamp"; then
+            linked_stamp="$build_stamp"
             linker_args+=("-Xlinker" "$note_obj")
         fi
     fi
@@ -584,6 +589,10 @@ compile_mojo() {
             wm_args+=("-I" "${ROOT}/tests")
         elif [[ -n "$extra_inc" && -d "$extra_inc" ]]; then
             wm_args+=("-I" "$extra_inc")
+        fi
+        if [[ -n "$linked_stamp" && ( "$src" == examples/studio/main.mojo || "$src" == "${ROOT}/examples/studio/main.mojo" ) ]]; then
+            local studio_commit="${linked_stamp%% *}"
+            wm_args+=("--linked-commit" "${studio_commit%+dirty}")
         fi
         local wm_extra
         for wm_extra in "${pre_incs[@]}" "${post_incs[@]}"; do

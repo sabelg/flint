@@ -1463,9 +1463,6 @@ struct HrirBinauralDecoder(Copyable, Movable):
         self.fft_block_size = HRIR_TAPS
         self.sh_conv_l = List[PartitionedConvolver](capacity=HOA_CHANNELS)
         self.sh_conv_r = List[PartitionedConvolver](capacity=HOA_CHANNELS)
-        for _ in range(HOA_CHANNELS):
-            self.sh_conv_l.append(PartitionedConvolver(block_size=HRIR_TAPS))
-            self.sh_conv_r.append(PartitionedConvolver(block_size=HRIR_TAPS))
         self.fft_in_buf = List[Float32](length=HRIR_TAPS, fill=Float32(0.0))
         self.fft_out_l = List[Float32](length=HRIR_TAPS, fill=Float32(0.0))
         self.fft_out_r = List[Float32](length=HRIR_TAPS, fill=Float32(0.0))
@@ -1481,6 +1478,9 @@ struct HrirBinauralDecoder(Copyable, Movable):
         self.scratch_hl = List[Float32](length=HRIR_TAPS, fill=Float32(0.0))
         self.scratch_hr = List[Float32](length=HRIR_TAPS, fill=Float32(0.0))
 
+        for _ in range(HOA_CHANNELS):
+            self.sh_conv_l.append(PartitionedConvolver(block_size=HRIR_TAPS))
+            self.sh_conv_r.append(PartitionedConvolver(block_size=HRIR_TAPS))
         # Populate built-in KEMAR/SOFA spherical HRIR bank
         var tmp_l = List[Float32](length=HRIR_TAPS, fill=Float32(0.0))
         var tmp_r = List[Float32](length=HRIR_TAPS, fill=Float32(0.0))

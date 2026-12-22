@@ -429,7 +429,8 @@ def test_tools(ws: String) raises:
 
     # retarget
     var rt = call(mcp, studio, assets, pool, "anim.retarget_clip", '{"rig_glb":"rig.glb","clip":"walk.bvh","name":"walk","root_motion":"keep","output_glb":"rig_walk.glb"}')
-    check(ok(rt) and field(rt, "frames") == 24.0, "retarget 24 frames, duration " + String(field(rt, "duration")) + ", feet " + String(rt[byte = rt.find('"feet"') : min(rt.byte_length(), rt.find('"feet"') + 90)]))
+    var feet_at = rt.find('"feet"').or_else(0)
+    check(ok(rt) and field(rt, "frames") == 24.0, "retarget 24 frames, duration " + String(field(rt, "duration")) + ", feet " + String(rt[byte = feet_at : min(rt.byte_length(), feet_at + 90)]))
     var rt2 = call(mcp, studio, assets, pool, "anim.retarget_clip", '{"rig_glb":"rig_walk.glb","clip":"walk.bvh","name":"walk_in_place","root_motion":"in_place"}')
     check(ok(rt2) and field(rt2, "animations") == 2.0, "in-place clip added next to the first")
     var wk = rig_load(ws + "/rig_walk.glb")

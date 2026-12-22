@@ -698,7 +698,7 @@ def test_r5_adversarial_bounds_and_y4m_mp4_errors() raises:
         assert_equal(ref_cv.height, dim)
         var ref_px = rasterize_frame_argb(ref_cv)
         assert_equal(len(ref_px), dim * dim)
-        var f0_marker = y4m_s.find("FRAME\n")
+        var f0_marker = y4m_s.find("FRAME\n").or_else(-1)
         assert_true(f0_marker > 0, tag + " missing FRAME header in Y4M")
         var y_off = f0_marker + 6
         assert_true(y_off + dim * dim <= len(y4m_b))
@@ -1429,8 +1429,8 @@ def test_v18f_multi_slice_mp4_stream_writer_and_html_escape() raises:
         html.find("<title>&lt;script&gt;alert(&quot;xss&quot;)&amp;&#39;1&#39;&lt;/script&gt;").or_else(-1) >= 0,
         "export_video_preview_html must HTML-escape preset title string",
     )
-    assert_equal(html.find("<title><script>"), -1, "raw unescaped <script> must never appear in <title>")
-    assert_equal(html.find("</script>ok"), -1, "literal </script> inside SVG JSON must be escaped as <\\/script>")
+    assert_equal(html.find("<title><script>").or_else(-1), -1, "raw unescaped <script> must never appear in <title>")
+    assert_equal(html.find("</script>ok").or_else(-1), -1, "literal </script> inside SVG JSON must be escaped as <\\/script>")
 
 
 def test_v19g_video_preview_html_keyboard_beats_mp4_toggle() raises:
@@ -1470,8 +1470,8 @@ def test_v19g_video_preview_html_keyboard_beats_mp4_toggle() raises:
         Float32(120.0),
         mp4_path='a"onerror="alert(1)</script>.mp4',
     )
-    assert_equal(evil_html.find('onerror="alert(1)'), -1, "#105: unescaped mp4_path attribute break")
-    assert_equal(evil_html.find("</script>.mp4"), -1, "#105: unescaped </script> inside mp4_path JS")
+    assert_equal(evil_html.find('onerror="alert(1)').or_else(-1), -1, "#105: unescaped mp4_path attribute break")
+    assert_equal(evil_html.find("</script>.mp4").or_else(-1), -1, "#105: unescaped </script> inside mp4_path JS")
 
     # End-to-end render_programmatic_video wires relative mp4_path into preview_html_out
     var mp4_p = String("/tmp/flint_v19g_vid_toggle.mp4")

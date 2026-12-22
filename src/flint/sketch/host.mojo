@@ -481,13 +481,14 @@ def _c_instances(
     if ctx == 0 or count < 0 or (count > 0 and matrices_addr == 0 and (slots_addr == 0 or mesh_addr != 0)):
         return -1
     var matrices = List[Mat4](capacity=count)
-    var slots = List[Int]()
-    var ptr = Pointer[Mat4, ImmAnyOrigin](unsafe_from_address=matrices_addr)
-    var material_ptr = Pointer[Int, ImmAnyOrigin](unsafe_from_address=slots_addr)
-    for i in range(count):
-        if matrices_addr != 0:
+    var slots = List[Int](capacity=count if slots_addr != 0 else 0)
+    if matrices_addr != 0:
+        var ptr = Pointer[Mat4, ImmAnyOrigin](unsafe_from_address=matrices_addr)
+        for i in range(count):
             matrices.append(ptr[unsafe_offset=i].copy())
-        if slots_addr != 0:
+    if slots_addr != 0:
+        var material_ptr = Pointer[Int, ImmAnyOrigin](unsafe_from_address=slots_addr)
+        for i in range(count):
             slots.append(material_ptr[unsafe_offset=i])
     ref stage = _ctx_ptr(ctx)[].stage
     if matrices_addr == 0 and mesh_addr == 0:

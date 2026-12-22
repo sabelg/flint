@@ -1991,29 +1991,14 @@ struct GpuSdfVolume(Movable):
         bmax: Vec3,
         voxel_size: Float32 = Float32(0.08),
     ) raises:
-        self.ctx = ctx
-        self.voxel_size = max(Float32(0.01), voxel_size)
-        self.bmin = bmin
-        self.brick_table = Dict[Int64, Int]()
-        self.brick_coords_host = List[Int]()
-        self.brick_origins_host = List[Float32]()
-        self.brick_neighbors_host = List[Int32]()
-        self.dirty_bricks = List[Int]()
-        self._dirty_ring_slot = 0
-        self._dc_ring_slot = 0
-        self._origins_ring_slot = 0
-        self._neighbors_ring_slot = 0
-        self.dirty_buf_allocs = 0
-        self.pinned_neighbor_uploads = 0
-        self.d2d_capacity_copies = 0
-        self.host_sync_count = 0
-        self.total_strokes = 0
-        self.total_dirty_updates = 0
-        self.dynamic_bricks_allocated = 0
-        self.has_initial_dc = False
-        self._last_vert_ptr = 0
+        # Discover the sparse bricks in locals before constructing the GPU resource owner.
+        var spacing = max(Float32(0.01), voxel_size)
+        var brick_table = Dict[Int64, Int]()
+        var brick_coords_host = List[Int]()
+        var brick_origins_host = List[Float32]()
+        var dirty_bricks = List[Int]()
 
-        var brick_span = self.voxel_size * Float32(SDF_BRICK_DIM)
+        var brick_span = spacing * Float32(SDF_BRICK_DIM)
         var nx = max(1, Int(floor((bmax.x - bmin.x) / brick_span - Float32(1.0e-4))) + 1)
         var ny = max(1, Int(floor((bmax.y - bmin.y) / brick_span - Float32(1.0e-4))) + 1)
         var nz = max(1, Int(floor((bmax.z - bmin.z) / brick_span - Float32(1.0e-4))) + 1)
@@ -2031,25 +2016,47 @@ struct GpuSdfVolume(Movable):
                     var oz = bmin.z + Float32(bz) * brick_span
                     var cen = Vec3(ox + brick_span * Float32(0.5), oy + brick_span * Float32(0.5), oz + brick_span * Float32(0.5))
                     if abs(graph._eval_node_dist(root_idx, cen, 0)) <= band:
-                        var slot = len(self.brick_origins_host) // 3
-                        self.brick_table[_pack_brick_coord(bx, by, bz)] = slot
-                        self.brick_coords_host.append(bx)
-                        self.brick_coords_host.append(by)
-                        self.brick_coords_host.append(bz)
-                        self.brick_origins_host.append(ox)
-                        self.brick_origins_host.append(oy)
-                        self.brick_origins_host.append(oz)
-                        self.dirty_bricks.append(slot)
+                        var slot = len(brick_origins_host) // 3
+                        brick_table[_pack_brick_coord(bx, by, bz)] = slot
+                        brick_coords_host.append(bx)
+                        brick_coords_host.append(by)
+                        brick_coords_host.append(bz)
+                        brick_origins_host.append(ox)
+                        brick_origins_host.append(oy)
+                        brick_origins_host.append(oz)
+                        dirty_bricks.append(slot)
 
-        if len(self.brick_origins_host) == 0:
-            self.brick_table[_pack_brick_coord(0, 0, 0)] = 0
-            self.brick_coords_host.append(0)
-            self.brick_coords_host.append(0)
-            self.brick_coords_host.append(0)
-            self.brick_origins_host.append(bmin.x)
-            self.brick_origins_host.append(bmin.y)
-            self.brick_origins_host.append(bmin.z)
-            self.dirty_bricks.append(0)
+        if len(brick_origins_host) == 0:
+            brick_table[_pack_brick_coord(0, 0, 0)] = 0
+            brick_coords_host.append(0)
+            brick_coords_host.append(0)
+            brick_coords_host.append(0)
+            brick_origins_host.append(bmin.x)
+            brick_origins_host.append(bmin.y)
+            brick_origins_host.append(bmin.z)
+            dirty_bricks.append(0)
+
+        self.ctx = ctx
+        self.voxel_size = spacing
+        self.bmin = bmin
+        self.brick_table = brick_table^
+        self.brick_coords_host = brick_coords_host^
+        self.brick_origins_host = brick_origins_host^
+        self.brick_neighbors_host = List[Int32]()
+        self.dirty_bricks = dirty_bricks^
+        self._dirty_ring_slot = 0
+        self._dc_ring_slot = 0
+        self._origins_ring_slot = 0
+        self._neighbors_ring_slot = 0
+        self.dirty_buf_allocs = 0
+        self.pinned_neighbor_uploads = 0
+        self.d2d_capacity_copies = 0
+        self.host_sync_count = 0
+        self.total_strokes = 0
+        self.total_dirty_updates = 0
+        self.dynamic_bricks_allocated = 0
+        self.has_initial_dc = False
+        self._last_vert_ptr = 0
 
         self.brick_count = len(self.brick_origins_host) // 3
         self.brick_capacity = max(self.brick_count + 8, self.brick_count * 2)

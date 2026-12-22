@@ -1577,8 +1577,9 @@ struct NeuralRadianceCache(Movable):
             self.h_train_samples.value().create_sub_buffer[DType.float32](0, n * NRC_TRAIN_SAMPLE_STRIDE),
         )
         self.train_device_buffers_tc_gpu(_dptr(self.d_train_samples.value()), n, lr=lr, sync=False)
-        ctx.enqueue_copy(self.h_loss_scalar.value(), self.d_loss_scalar.value())
-        ctx.synchronize()
+        ref result_ctx = self.gpu_ctx.value()
+        result_ctx.enqueue_copy(self.h_loss_scalar.value(), self.d_loss_scalar.value())
+        result_ctx.synchronize()
         return self.h_loss_scalar.value()[0]
 
     def sync_gpu_weights_to_host(mut self) raises:

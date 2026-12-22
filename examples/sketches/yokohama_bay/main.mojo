@@ -333,7 +333,8 @@ def main():
             if offline_dir.byte_length() > 0:
                 var pad = String(fi)
                 while pad.byte_length() < 4:
-                    pad = "0" + pad
+                    var prefixed = "0" + pad
+                    pad = prefixed^
                 _ = stage.capture_shot(offline_dir + "/frame_" + pad + ".png")
             if y4m_path.byte_length() > 0:
                 var cap = stage.capture_pixels(Float32(1.0) / Float32(fps_safe))

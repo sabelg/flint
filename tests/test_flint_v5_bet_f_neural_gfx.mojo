@@ -452,7 +452,7 @@ def test_flintgym_v2_4096_and_soma_amp_bridge(mut vk: VulkanGpu, shared_ctx: Dev
     assert_equal(world.total_env_steps, num_envs * horizon * 3)
     assert_equal(world.gpu_step_dispatches, horizon * 3)
     assert_equal(trainer.host_roundtrips_during_train, 0)
-    assert_true(isfinite(m1.mean_task_reward) and isfinite(m3.mean_task_reward))
+    assert_true(isfinite(m1.mean_task_reward) and isfinite(m2.mean_task_reward) and isfinite(m3.mean_task_reward))
     assert_true(isfinite(m3.mean_amp_reward) and m3.mean_amp_reward >= Float32(0.0))
     assert_true(isfinite(m3.policy_loss) and isfinite(m3.value_loss) and isfinite(m3.disc_loss))
 

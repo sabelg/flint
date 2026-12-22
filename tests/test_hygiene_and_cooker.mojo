@@ -242,8 +242,8 @@ def test_f01_hygiene_env_and_paths(tmp_root: String, repo_root: String) raises:
     for i in range(CVAR_COUNT):
         var e = cvar_entry(i)
         assert_true(e.name.byte_length() > 0)
-        assert_equal(e.help.find("Maroon"), -1)
-        assert_equal(e.help.find("SD_LOG"), -1)
+        assert_equal(e.help.find("Maroon").or_else(-1), -1)
+        assert_equal(e.help.find("SD_LOG").or_else(-1), -1)
 
     var prev_home = _env_present("HOME")
     var prev_xdg_state = _env_present("XDG_STATE_HOME")
@@ -265,7 +265,7 @@ def test_f01_hygiene_env_and_paths(tmp_root: String, repo_root: String) raises:
 
         var st_home = state_directory()
         assert_equal(st_home, tmp_root + "/home/.local/state/flint")
-        assert_equal(st_home.find("sharddepth"), -1)
+        assert_equal(st_home.find("sharddepth").or_else(-1), -1)
         assert_equal(player_save_directory(), tmp_root + "/home/.local/share/flint")
 
         _setenv("XDG_STATE_HOME", tmp_root + "/xdg_state")
@@ -396,10 +396,10 @@ def test_f03_flint_new_crash_handler_and_logs(tmp_root: String, repo_root: Strin
     assert_true(main_src.find("start_log(cfg.app_name)").or_else(-1) >= 0)
     assert_true(main_src.find("enable_crash_handler=True").or_else(-1) >= 0)
     assert_true(main_src.find("flush_log()").or_else(-1) >= 0)
-    assert_equal(main_src.find("sharddepth"), -1)
-    assert_equal(main_src.find("SD_"), -1)
-    assert_equal(main_src.find("Maroon"), -1)
-    assert_equal(main_src.find("deepsong"), -1)
+    assert_equal(main_src.find("sharddepth").or_else(-1), -1)
+    assert_equal(main_src.find("SD_").or_else(-1), -1)
+    assert_equal(main_src.find("Maroon").or_else(-1), -1)
+    assert_equal(main_src.find("deepsong").or_else(-1), -1)
 
     var game_xdg = tmp_root + "/game_xdg_state"
     var smoke_out = tmp_root + "/f03_smoke.out"
@@ -472,14 +472,14 @@ def test_f03_flint_new_crash_handler_and_logs(tmp_root: String, repo_root: Strin
     assert_true(rc_crash != 0)
     var crash_stderr = _read_text(crash_out_path)
     assert_true(crash_stderr.find("FLINT_CRASH ").or_else(-1) >= 0)
-    assert_equal(crash_stderr.find("SHARDDEPTH_CRASH"), -1)
+    assert_equal(crash_stderr.find("SHARDDEPTH_CRASH").or_else(-1), -1)
 
     var crashes_dir = crash_xdg + "/crash_probe_app/crashes"
     var crash_entries = list_directory(crashes_dir)
     assert_true(len(crash_entries) >= 1)
     var report_txt = _read_text(crashes_dir + "/" + crash_entries[0] + "/crash.txt")
     assert_true(report_txt.startswith("Flint crash report"))
-    assert_equal(report_txt.find("Sharddepth crash report"), -1)
+    assert_equal(report_txt.find("Sharddepth crash report").or_else(-1), -1)
 
 
 def test_f04_f05_cook_workspace_extensions_cache_and_package(tmp_root: String, repo_root: String) raises:
@@ -1214,7 +1214,7 @@ def test_f16_build_stamp_freshness_invalidation(tmp_root: String, repo_root: Str
         + " build spark"
     )
     assert_equal(_run_sh(build_cmd_dirty, b3_out), 0)
-    assert_equal(_read_text(b3_out).find("Up-to-date"), -1)
+    assert_equal(_read_text(b3_out).find("Up-to-date").or_else(-1), -1)
     assert_true(file_size(stamp_path) < 0)
 
     var r3_out = tmp_root + "/f16_r3.out"
@@ -1251,7 +1251,7 @@ def test_f16_build_stamp_freshness_invalidation(tmp_root: String, repo_root: Str
 
     var b4_out = tmp_root + "/f16_b4.out"
     assert_equal(_run_sh(build_cmd, b4_out), 0)
-    assert_equal(_read_text(b4_out).find("Up-to-date"), -1)
+    assert_equal(_read_text(b4_out).find("Up-to-date").or_else(-1), -1)
     assert_equal(String(_read_text(opt_path).strip()), opt_orig)
     assert_true(file_size(stamp_path) < 0)
 
@@ -1305,7 +1305,7 @@ def test_v16b_fuzz_seeds_qualify_sha256_and_no_legacy_stamp(tmp_root: String, re
     # 2. tools/qualify_graphics.sh uses _resolve_module_parts (never nonexistent _resolve_module)
     var q_src = _read_text(repo_root + "/tools/qualify_graphics.sh")
     assert_true(q_src.find("_resolve_module_parts").or_else(-1) >= 0)
-    assert_equal(q_src.find("resolver._resolve_module("), -1)
+    assert_equal(q_src.find("resolver._resolve_module(").or_else(-1), -1)
 
     # Verify _compute_flip_source_sha256 runs cleanly without hitting the exception fallback
     var sha_out = tmp_root + "/v16b_qualify_sha.out"
@@ -1319,21 +1319,21 @@ def test_v16b_fuzz_seeds_qualify_sha256_and_no_legacy_stamp(tmp_root: String, re
     )
     assert_equal(sha_rc, 0)
     var sha_txt = String(_read_text(sha_out).strip())
-    assert_equal(sha_txt.find("fallback"), -1)
+    assert_equal(sha_txt.find("fallback").or_else(-1), -1)
     assert_equal(sha_txt.byte_length(), 64)
 
     # 3. E2E runners & E2E suites no longer reference deleted legacy build_stamp.mojo (#027)
     var c3d_src = _read_text(repo_root + "/tests/e2e_creative_3d/run_all.sh")
     var st_src = _read_text(repo_root + "/tests/e2e_studio/run_studio_e2e.sh")
-    assert_equal(c3d_src.find("build_stamp.mojo"), -1)
-    assert_equal(st_src.find("build_stamp.mojo"), -1)
+    assert_equal(c3d_src.find("build_stamp.mojo").or_else(-1), -1)
+    assert_equal(st_src.find("build_stamp.mojo").or_else(-1), -1)
     for e2e_path in [
         String("/tests/e2e/tier1_coverage/test_t1_m5_compat_gate.mojo"),
         String("/tests/e2e/tier2_boundary/test_t2_m5_compat_gate.mojo"),
         String("/tests/e2e/tier3_cross_feature/test_t3_platform_assets.mojo"),
     ]:
         var esrc = _read_text(repo_root + e2e_path)
-        assert_equal(esrc.find("from flint.core.build_stamp"), -1)
+        assert_equal(esrc.find("from flint.core.build_stamp").or_else(-1), -1)
         assert_true(esrc.find("from flint.core.build_info import").or_else(-1) >= 0)
 
 

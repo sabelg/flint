@@ -301,6 +301,13 @@ struct StreamConv2D(Movable):
             self.plf = (kf - 1) // 2
             self.hist = kt - 1
         self.phases = List[_Phase]()
+        self.max_t = 0
+        self.gemm_ns = 0
+        self.col_ns = 0
+        self.inbuf = FBuf()
+        self.col = FBuf()
+        self.gout = FBuf()
+        self.out = FBuf()
         var nph_t = st if transposed else 1
         var nph_f = sf if transposed else 1
         for pt in range(nph_t):
@@ -325,13 +332,6 @@ struct StreamConv2D(Movable):
                         for o in range(cout):
                             ph.wt.set(o * kk + r, ph.w.at(r * cout + o))
                 self.phases.append(ph^)
-        self.max_t = 0
-        self.gemm_ns = 0
-        self.col_ns = 0
-        self.inbuf = FBuf()
-        self.col = FBuf()
-        self.gout = FBuf()
-        self.out = FBuf()
 
     def reset(mut self):
         if self.inbuf.addr != 0:
@@ -489,6 +489,9 @@ struct InverseStft(Movable):
         self.hop = hop
         self.bins = bins
         self.channels = channels
+        self.tail = FBuf(channels * (frame - hop))
+        self.spec = FBuf()
+        self.frames = FBuf()
         var fw = hann_periodic(frame)
         var overlaps = (frame + hop - 1) // hop
         var denom = List[Float64](length=hop, fill=0.0)
@@ -510,9 +513,6 @@ struct InverseStft(Movable):
                     self.basis.set((bins + k) * frame + n, 0.0)
                 else:
                     self.basis.set((bins + k) * frame + n, Float32(-s * sin(ang)))
-        self.tail = FBuf(channels * (frame - hop))
-        self.spec = FBuf()
-        self.frames = FBuf()
 
     def reset(mut self):
         self.tail.zero()

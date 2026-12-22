@@ -190,7 +190,6 @@ def _ew_worker(ctx_addr: Int, job: Int):
     var i0 = job * EW_CHUNK
     var i1 = min(c[].n, i0 + EW_CHUNK)
     var pa = fptr_at(c[].a)
-    var pb = fptr_at(c[].b)
     var po = fptr_at(c[].o)
     var op = c[].op
     if op == EW_ACT:
@@ -202,6 +201,7 @@ def _ew_worker(ctx_addr: Int, job: Int):
             po.unsafe_offset(i).unsafe_store(_act_s(pa.unsafe_offset(i).unsafe_load(), c[].mode))
             i += 1
     elif op == EW_ADD:
+        var pb = fptr_at(c[].b)
         var al = c[].alpha
         var i = i0
         while i + 8 <= i1:
@@ -215,6 +215,7 @@ def _ew_worker(ctx_addr: Int, job: Int):
         for i in range(i0, i1):
             po.unsafe_offset(i).unsafe_store(pa.unsafe_offset(i).unsafe_load() * c[].alpha)
     elif op == EW_BCAST:
+        var pb = fptr_at(c[].b)
         var C = c[].c
         for i in range(i0, i1):
             var bi = i // c[].per

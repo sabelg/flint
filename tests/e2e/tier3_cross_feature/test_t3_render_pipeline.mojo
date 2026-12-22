@@ -539,21 +539,81 @@ def run_all(mut ctx: TestContext) raises:
     ctx.start_suite("T3_CrossFeature_RenderPipeline")
     var ren = ScalableRenderer(tier=RENDER_TIER_2_AAA_VISBUFFER_RT, width=160, height=120)
 
-    try: test_t3_meshlet_cache_interaction(ctx, ren.gpu_slot[0]); ctx.record_pass("test_t3_meshlet_cache_interaction") except e: ctx.record_fail("test_t3_meshlet_cache_interaction", String(e))
-    try: test_t3_material_clustered_light_interaction(ctx, ren); ctx.record_pass("test_t3_material_clustered_light_interaction") except e: ctx.record_fail("test_t3_material_clustered_light_interaction", String(e))
-    try: test_t3_vsm_hiz_interaction(ctx, ren.gpu_slot[0]); ctx.record_pass("test_t3_vsm_hiz_interaction") except e: ctx.record_fail("test_t3_vsm_hiz_interaction", String(e))
-    try: test_t3_rendergraph_aliasing_compilation(ctx, ren.gpu_slot[0]); ctx.record_pass("test_t3_rendergraph_aliasing_compilation") except e: ctx.record_fail("test_t3_rendergraph_aliasing_compilation", String(e))
-    try: test_t3_svgf_normal_blend_filtering(ctx, ren.gpu_slot[0]); ctx.record_pass("test_t3_svgf_normal_blend_filtering") except e: ctx.record_fail("test_t3_svgf_normal_blend_filtering", String(e))
-    try: test_t3_spirv_clustered_binning_kernel(ctx, ren.gpu_slot[0]); ctx.record_pass("test_t3_spirv_clustered_binning_kernel") except e: ctx.record_fail("test_t3_spirv_clustered_binning_kernel", String(e))
-    try: test_t3_qem_simplification_lod_error(ctx, ren); ctx.record_pass("test_t3_qem_simplification_lod_error") except e: ctx.record_fail("test_t3_qem_simplification_lod_error", String(e))
-    try: test_t3_widget_canvas_clipping_interaction(ctx, ren); ctx.record_pass("test_t3_widget_canvas_clipping_interaction") except e: ctx.record_fail("test_t3_widget_canvas_clipping_interaction", String(e))
-    try: test_t3_multi_light_radiance_accumulation(ctx, ren); ctx.record_pass("test_t3_multi_light_radiance_accumulation") except e: ctx.record_fail("test_t3_multi_light_radiance_accumulation", String(e))
-    try: test_t3_streamer_budget_feedback_loop(ctx, ren.gpu_slot[0]); ctx.record_pass("test_t3_streamer_budget_feedback_loop") except e: ctx.record_fail("test_t3_streamer_budget_feedback_loop", String(e))
-    try: test_t3_reverse_z_depth_bounds(ctx, ren); ctx.record_pass("test_t3_reverse_z_depth_bounds") except e: ctx.record_fail("test_t3_reverse_z_depth_bounds", String(e))
-    try: test_t3_normal_orm_roughness_derivation(ctx, ren); ctx.record_pass("test_t3_normal_orm_roughness_derivation") except e: ctx.record_fail("test_t3_normal_orm_roughness_derivation", String(e))
-    try: test_t3_drs_aspect_preservation(ctx, ren); ctx.record_pass("test_t3_drs_aspect_preservation") except e: ctx.record_fail("test_t3_drs_aspect_preservation", String(e))
-    try: test_t3_spirv_barrier_coherence(ctx, ren.gpu_slot[0]); ctx.record_pass("test_t3_spirv_barrier_coherence") except e: ctx.record_fail("test_t3_spirv_barrier_coherence", String(e))
-    try: test_t3_ui_tile_binned_scissor(ctx, ren); ctx.record_pass("test_t3_ui_tile_binned_scissor") except e: ctx.record_fail("test_t3_ui_tile_binned_scissor", String(e))
+    try:
+        test_t3_meshlet_cache_interaction(ctx, ren.gpu_slot[0])
+        ctx.record_pass("test_t3_meshlet_cache_interaction")
+    except e:
+        ctx.record_fail("test_t3_meshlet_cache_interaction", String(e))
+    try:
+        test_t3_material_clustered_light_interaction(ctx, ren)
+        ctx.record_pass("test_t3_material_clustered_light_interaction")
+    except e:
+        ctx.record_fail("test_t3_material_clustered_light_interaction", String(e))
+    try:
+        test_t3_vsm_hiz_interaction(ctx, ren.gpu_slot[0])
+        ctx.record_pass("test_t3_vsm_hiz_interaction")
+    except e:
+        ctx.record_fail("test_t3_vsm_hiz_interaction", String(e))
+    try:
+        test_t3_rendergraph_aliasing_compilation(ctx, ren.gpu_slot[0])
+        ctx.record_pass("test_t3_rendergraph_aliasing_compilation")
+    except e:
+        ctx.record_fail("test_t3_rendergraph_aliasing_compilation", String(e))
+    try:
+        test_t3_svgf_normal_blend_filtering(ctx, ren.gpu_slot[0])
+        ctx.record_pass("test_t3_svgf_normal_blend_filtering")
+    except e:
+        ctx.record_fail("test_t3_svgf_normal_blend_filtering", String(e))
+    try:
+        test_t3_spirv_clustered_binning_kernel(ctx, ren.gpu_slot[0])
+        ctx.record_pass("test_t3_spirv_clustered_binning_kernel")
+    except e:
+        ctx.record_fail("test_t3_spirv_clustered_binning_kernel", String(e))
+    try:
+        test_t3_qem_simplification_lod_error(ctx, ren)
+        ctx.record_pass("test_t3_qem_simplification_lod_error")
+    except e:
+        ctx.record_fail("test_t3_qem_simplification_lod_error", String(e))
+    try:
+        test_t3_widget_canvas_clipping_interaction(ctx, ren)
+        ctx.record_pass("test_t3_widget_canvas_clipping_interaction")
+    except e:
+        ctx.record_fail("test_t3_widget_canvas_clipping_interaction", String(e))
+    try:
+        test_t3_multi_light_radiance_accumulation(ctx, ren)
+        ctx.record_pass("test_t3_multi_light_radiance_accumulation")
+    except e:
+        ctx.record_fail("test_t3_multi_light_radiance_accumulation", String(e))
+    try:
+        test_t3_streamer_budget_feedback_loop(ctx, ren.gpu_slot[0])
+        ctx.record_pass("test_t3_streamer_budget_feedback_loop")
+    except e:
+        ctx.record_fail("test_t3_streamer_budget_feedback_loop", String(e))
+    try:
+        test_t3_reverse_z_depth_bounds(ctx, ren)
+        ctx.record_pass("test_t3_reverse_z_depth_bounds")
+    except e:
+        ctx.record_fail("test_t3_reverse_z_depth_bounds", String(e))
+    try:
+        test_t3_normal_orm_roughness_derivation(ctx, ren)
+        ctx.record_pass("test_t3_normal_orm_roughness_derivation")
+    except e:
+        ctx.record_fail("test_t3_normal_orm_roughness_derivation", String(e))
+    try:
+        test_t3_drs_aspect_preservation(ctx, ren)
+        ctx.record_pass("test_t3_drs_aspect_preservation")
+    except e:
+        ctx.record_fail("test_t3_drs_aspect_preservation", String(e))
+    try:
+        test_t3_spirv_barrier_coherence(ctx, ren.gpu_slot[0])
+        ctx.record_pass("test_t3_spirv_barrier_coherence")
+    except e:
+        ctx.record_fail("test_t3_spirv_barrier_coherence", String(e))
+    try:
+        test_t3_ui_tile_binned_scissor(ctx, ren)
+        ctx.record_pass("test_t3_ui_tile_binned_scissor")
+    except e:
+        ctx.record_fail("test_t3_ui_tile_binned_scissor", String(e))
 
     ren.shutdown()
 

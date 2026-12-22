@@ -433,29 +433,29 @@ def test_js_multiline_template() raises:
     var spans = hl.highlight_lines(src, LANG_JS)
     var l1 = src[1]
     assert_equal(_kind_at(spans[1], 0), TOK_STRING)                       # "still" stays string
-    assert_equal(_kind_at(spans[1], l1.find("${")), TOK_SYMBOL)
-    assert_equal(_kind_at(spans[1], l1.find("user")), TOK_TEXT)           # code, not string
-    assert_equal(_kind_at(spans[1], l1.find("f(")), TOK_DEF)
-    assert_equal(_kind_at(spans[1], l1.find("1")), TOK_NUMBER)
-    assert_equal(_kind_at(spans[1], l1.find("})}") + 2), TOK_SYMBOL)      # closing `}` of ${}
-    assert_equal(_kind_at(spans[1], l1.find("text")), TOK_STRING)         # back in the template
+    assert_equal(_kind_at(spans[1], l1.find("${").or_else(-1)), TOK_SYMBOL)
+    assert_equal(_kind_at(spans[1], l1.find("user").or_else(-1)), TOK_TEXT)           # code, not string
+    assert_equal(_kind_at(spans[1], l1.find("f(").or_else(-1)), TOK_DEF)
+    assert_equal(_kind_at(spans[1], l1.find("1").or_else(-1)), TOK_NUMBER)
+    assert_equal(_kind_at(spans[1], l1.find("})}").or_else(-1) + 2), TOK_SYMBOL)      # closing `}` of ${}
+    assert_equal(_kind_at(spans[1], l1.find("text").or_else(-1)), TOK_STRING)         # back in the template
     assert_equal(_kind_at(spans[1], l1.byte_length() - 1), TOK_STRING)    # stray `}` is text
     assert_equal(_kind_at(spans[2], 0), TOK_STRING)
     assert_equal(_kind_at(spans[2], 3), TOK_STRING)                       # the closing backtick
-    assert_equal(_kind_at(spans[2], src[2].find("42")), TOK_NUMBER)
-    assert_equal(_kind_at(spans[2], src[2].find("//")), TOK_COMMENT)
+    assert_equal(_kind_at(spans[2], src[2].find("42").or_else(-1)), TOK_NUMBER)
+    assert_equal(_kind_at(spans[2], src[2].find("//").or_else(-1)), TOK_COMMENT)
     assert_equal(_kind_at(spans[3], 0), TOK_KEYWORD)
-    assert_equal(_kind_at(spans[3], src[3].find("inner")), TOK_STRING)
+    assert_equal(_kind_at(spans[3], src[3].find("inner").or_else(-1)), TOK_STRING)
     var l4 = src[4]
     assert_equal(_kind_at(spans[4], 0), TOK_SYMBOL)                       # inner `${`
     assert_equal(_kind_at(spans[4], 2), TOK_TEXT)                         # x
     assert_equal(_kind_at(spans[4], 4), TOK_STRING)                       # inner closing backtick
-    assert_equal(_kind_at(spans[4], l4.find("} b")), TOK_SYMBOL)          # outer ${} closes
-    assert_equal(_kind_at(spans[4], l4.find(" b") + 1), TOK_STRING)
+    assert_equal(_kind_at(spans[4], l4.find("} b").or_else(-1)), TOK_SYMBOL)          # outer ${} closes
+    assert_equal(_kind_at(spans[4], l4.find(" b").or_else(-1) + 1), TOK_STRING)
     assert_equal(_kind_at(spans[4], l4.byte_length() - 1), TOK_SYMBOL)   # `;` back in code
     assert_equal(_kind_at(spans[5], 0), TOK_KEYWORD)
     assert_equal(_kind_at(spans[6], 1), TOK_COMMENT)                      # backtick in a comment
-    assert_equal(_kind_at(spans[6], src[6].find("var")), TOK_KEYWORD)
+    assert_equal(_kind_at(spans[6], src[6].find("var").or_else(-1)), TOK_KEYWORD)
 
     # Line states (the drawer's incremental path) agree with the highlighter's.
     var st = STATE_NORMAL
@@ -478,9 +478,9 @@ def test_js_multiline_template() raises:
     var bs = hl.highlight_lines(b, LANG_JS)
     var s1 = next_line_state(b[0], STATE_NORMAL, LANG_JS)
     assert_equal(js_template_frames(s1)[1], 1)
-    assert_equal(_kind_at(bs[1], b[1].find("tail")), TOK_STRING)
-    assert_equal(_kind_at(bs[1], b[1].find("a:")), TOK_TEXT)
-    assert_equal(_kind_at(bs[2], b[2].find("1")), TOK_NUMBER)
+    assert_equal(_kind_at(bs[1], b[1].find("tail").or_else(-1)), TOK_STRING)
+    assert_equal(_kind_at(bs[1], b[1].find("a:").or_else(-1)), TOK_TEXT)
+    assert_equal(_kind_at(bs[2], b[2].find("1").or_else(-1)), TOK_NUMBER)
     assert_equal(next_line_state(b[2], next_line_state(b[1], s1, LANG_JS), LANG_JS), STATE_NORMAL)
     # A Markdown ```js fence carries the template state inside its packed state.
     var md = List[String]()

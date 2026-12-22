@@ -244,14 +244,14 @@ def test_demo_take_bvh_and_native_animation(tmp_root: String) raises:
     assert_true(bvh_txt.find("Frame Time:").or_else(-1) >= 0)
 
     # Count non-empty numeric frame rows after "Frame Time:"
-    var ft_pos = bvh_txt.find("Frame Time:")
-    var nl_pos = bvh_txt.find("\n", ft_pos)
+    var ft_pos = bvh_txt.find("Frame Time:").or_else(-1)
+    var nl_pos = bvh_txt.find("\n", ft_pos).or_else(-1)
     assert_true(nl_pos > ft_pos)
     var motion_lines = 0
     var cur = nl_pos + 1
     var nbytes = bvh_txt.byte_length()
     while cur < nbytes:
-        var next_nl = bvh_txt.find("\n", cur)
+        var next_nl = bvh_txt.find("\n", cur).or_else(-1)
         if next_nl < 0:
             next_nl = nbytes
         if next_nl > cur + 10:

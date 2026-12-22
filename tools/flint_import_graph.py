@@ -316,6 +316,19 @@ def _normalize_dep_key(dep: Path, root: Path = ROOT) -> str:
         return rp.as_posix()
 
 
+def _studio_revision(root: Path) -> str:
+    # Studio compares its linked build stamp with the project's engine pin.
+    # An identical import closure on another commit cannot satisfy that check.
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--short", "HEAD"],
+            capture_output=True, text=True, check=False,
+        )
+    except OSError:
+        return "dev"
+    return proc.stdout.strip() if proc.returncode == 0 else "dev"
+
+
 def write_hash_manifest(
     entry: Path,
     out_bin: Path,
@@ -323,6 +336,7 @@ def write_hash_manifest(
     *,
     exclude_build_stamp: bool = True,
     root: Path = ROOT,
+    linked_commit: Optional[str] = None,
 ) -> Path:
     """Writes a content SHA-256 manifest (`<out_bin>.deps.sha256`) for `entry` and its transitive deps."""
     resolver = ImportGraphResolver(include_dirs, exclude_build_stamp=exclude_build_stamp)
@@ -338,6 +352,8 @@ def write_hash_manifest(
         "exclude_build_stamp": exclude_build_stamp,
         "files": entries,
     }
+    if payload["entry"] == "examples/studio/main.mojo" and linked_commit:
+        payload["studio_commit"] = linked_commit
     manifest = _hash_manifest_path(out_bin)
     manifest.write_text(json.dumps(payload, sort_keys=True, indent=2) + "\n", encoding="utf-8")
     return manifest
@@ -374,6 +390,7 @@ def check_binary_fresh(
         except OSError:
             pass
 
+    studio = _normalize_dep_key(entry, root) == "examples/studio/main.mojo"
     hash_manifest = _hash_manifest_path(out_bin)
     if hash_manifest.is_file():
         try:
@@ -382,6 +399,8 @@ def check_binary_fresh(
         except (OSError, ValueError):
             saved_files = None
         if isinstance(saved_files, dict):
+            if studio and saved.get("studio_commit") != _studio_revision(root):
+                return False, deps, entry.resolve()
             current_keys: Set[str] = set()
             for dep in deps:
                 key = _normalize_dep_key(dep, root)
@@ -396,6 +415,9 @@ def check_binary_fresh(
                 return False, deps, entry.resolve()
             return True, deps, None
 
+    if studio:
+        # No verified Studio provenance in a missing or invalid manifest.
+        return False, deps, entry.resolve()
     out_mtime = out_bin.stat().st_mtime_ns
     for dep in deps:
         try:
@@ -810,6 +832,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_wm.add_argument("--out", required=True, type=Path)
     p_wm.add_argument("-I", "--include", action="append", default=[], type=Path)
     p_wm.add_argument("--exclude-build-stamp", action="store_true")
+    p_wm.add_argument("--linked-commit", help="Studio revision captured before compilation")
 
     p_impact = sub.add_parser("impact", help="Compute minimal impacted CI test/build plan.")
     p_impact.add_argument("--base", default="HEAD~1")
@@ -866,6 +889,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 args.out,
                 incs,
                 exclude_build_stamp=args.exclude_build_stamp,
+                linked_commit=args.linked_commit,
             )
             print(str(mpath))
             return 0

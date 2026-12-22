@@ -539,7 +539,7 @@ def test_v13g_activation_and_deletion() raises:
 
     # #105: tools/list includes title on studio.build_explainer_and_qa + preset title override works
     var list_j = mcp.handle_jsonrpc('{"jsonrpc":"2.0","id":10,"method":"tools/list","params":{}}', studio, assets, pool)
-    var exp_pos = list_j.find("studio.build_explainer_and_qa")
+    var exp_pos = list_j.find("studio.build_explainer_and_qa").or_else(-1)
     assert_true(exp_pos >= 0)
     assert_true(list_j.find('\\"title\\"', exp_pos).or_else(-1) >= 0 or list_j.find('"title"', exp_pos).or_else(-1) >= 0, "explainer schema must advertise title")
 

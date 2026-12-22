@@ -565,7 +565,7 @@ def test_live_mcp_v2_studio2_endpoints() raises:
     var dp = _mcp_call(mcp, studio, assets, pool, 7, "director.plan", '{"workflow":"brief_to_playable","goal":"Harbor demo","trust_workspace":true}')
     assert_true(dp.find('"ok":true').or_else(-1) >= 0 and dp.find('"Layout"').or_else(-1) >= 0, dp)
     var db = _mcp_call(mcp, studio, assets, pool, 8, "director.step", '{"stage_id":0,"action":"begin"}')
-    assert_true(db.find('"ok":true') >= 0 and db.find('"checkpoint_tx_id"') >= 0, db)
+    assert_true(db.find('"ok":true').or_else(-1) >= 0 and db.find('"checkpoint_tx_id"').or_else(-1) >= 0, db)
     var dc = _mcp_call(mcp, studio, assets, pool, 9, "director.step", '{"stage_id":3,"action":"check_tool","tool_name":"ecs.spawn_entity"}')
     assert_true(dc.find('"allowed":false').or_else(-1) >= 0, dc)
 

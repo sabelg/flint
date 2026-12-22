@@ -390,11 +390,11 @@ def _build_http_reply_for_req(
     if req_str.find("GET /tileset.json").or_else(-1) >= 0:
         payload = tileset_json_bytes.copy()
         ctype = String("application/json")
-    var rpos = req_str.find("Range: bytes=")
+    var rpos = req_str.find("Range: bytes=").or_else(-1)
     if rpos >= 0:
-        var rline_end = req_str.find("\r\n", rpos)
+        var rline_end = req_str.find("\r\n", rpos).or_else(-1)
         var rspec = String(req_str[byte=rpos + 13 : rline_end if rline_end >= 0 else req_str.byte_length()])
-        var dash = rspec.find("-")
+        var dash = rspec.find("-").or_else(-1)
         var s_lo = 0
         var s_hi = len(payload) - 1
         if dash > 0:

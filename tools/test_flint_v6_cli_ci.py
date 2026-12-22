@@ -28,6 +28,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -138,6 +139,36 @@ class TestFlintV6ImportGraphAndCiPlan(unittest.TestCase):
             fresh5, _, trigger5 = flint_import_graph.check_binary_fresh(entry, out_bin, [src], root=base)
             self.assertFalse(fresh5, "SHA-256 manifest MUST detect content change even with older mtime")
             self.assertEqual(trigger5, dep_b.resolve())
+
+    def test_studio_cache_requires_matching_linked_revision(self):
+        with tempfile.TemporaryDirectory(prefix="flint-studio-pin-") as tmp:
+            root = Path(tmp)
+            entry = root / "examples" / "studio" / "main.mojo"
+            entry.parent.mkdir(parents=True)
+            entry.write_text("def main(): pass\n", encoding="utf-8")
+            binary = root / "flint-studio"
+            binary.write_bytes(b"fixture")
+            includes = [entry.parent]
+
+            def fresh():
+                return flint_import_graph.check_binary_fresh(entry, binary, includes, root=root)[0]
+
+            with mock.patch.object(flint_import_graph, "_studio_revision", return_value="abc12345"):
+                self.assertFalse(fresh(), "a recent mtime does not verify a Studio pin")
+                flint_import_graph.write_hash_manifest(entry, binary, includes, root=root)
+                self.assertFalse(fresh(), "rewriting a manifest cannot establish the linked revision")
+                flint_import_graph.write_hash_manifest(
+                    entry, binary, includes, root=root, linked_commit="f00f00f0"
+                )
+                self.assertFalse(fresh(), "unchanged sources from a different revision")
+                manifest = flint_import_graph.write_hash_manifest(
+                    entry, binary, includes, root=root, linked_commit="abc12345"
+                )
+                self.assertTrue(fresh())
+                saved = json.loads(manifest.read_text(encoding="utf-8"))
+                del saved["studio_commit"]
+                manifest.write_text(json.dumps(saved), encoding="utf-8")
+                self.assertFalse(fresh(), "legacy manifest without a Studio pin")
 
     def test_ci_plan_narrow_impact_and_budget(self):
         plan = flint_import_graph.compute_ci_plan(
