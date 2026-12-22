@@ -1217,6 +1217,7 @@ COMMAND_REGISTRY: Tuple[Dict[str, str], ...] = (
     {"name": "cycles", "handler": "flint.sh", "category": "Interactive & Studio", "usage": "cycles <live|render|query> ...", "summary": "Pure-Mojo TidalCycles-style live pattern synth"},
     {"name": "shot", "handler": "flint.sh", "category": "Interactive & Studio", "usage": "shot", "summary": "Render deterministic headless PNG to build/shots/flint_spark.png"},
     {"name": "character-course", "handler": "flint.sh", "category": "Interactive & Studio", "usage": "character-course [--capture|--frames|--recovery-bench]", "summary": "Play, capture or benchmark the character course"},
+    {"name": "prisma", "handler": "flint.sh", "category": "Creative & Procedural Tools", "usage": "prisma <inspect|live|set|diff|preview|render|export|import|validate|benchmark|suite|compare|cycles|view|web|gallery|animate|lab> ...", "summary": "Author Prisma Studio scenes and render on MAX, CPU or WebGPU"},
     {"name": "model", "handler": "flint.sh", "category": "Interactive & Studio", "usage": "model <RECIPE>", "summary": "Inspect and export a parametric model recipe"},
     {"name": "fern", "handler": "flint.sh", "category": "Interactive & Studio", "usage": "fern <IMAGE> <PREFIX>", "summary": "Bake an upright frond into near, medium and far GLBs"},
     {"name": "first-art-edit", "handler": "flint.sh", "category": "Interactive & Studio", "usage": "first-art-edit", "summary": "Repaint the miniature car starter sketch"},
