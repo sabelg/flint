@@ -169,14 +169,20 @@ if [[ "$pr_fast" -eq 1 ]]; then
             _flip_cand="${ROOT}/build/shots/pr_fast_spark.png"
             mkdir -p "${ROOT}/build/shots"
             stamp "Rendering real Lavapipe candidate frame -> ${_flip_cand#${ROOT}/}"
+            _spark_env=(env -u WAYLAND_DISPLAY -u DISPLAY VK_ICD_FILENAMES="$_flip_lvp" VK_DRIVER_FILES="$_flip_lvp" FLINT_HEADLESS=1)
+            _spark_cmd=("${ROOT}/build/flint-spark" --shots --profiler-sample-us 91 205 --out "$_flip_cand")
             if bash "${ROOT}/tools/flint.sh" build spark > "$LOG_DIR/flip_render_build.log" 2>&1 \
-                && env -u WAYLAND_DISPLAY -u DISPLAY VK_ICD_FILENAMES="$_flip_lvp" VK_DRIVER_FILES="$_flip_lvp" FLINT_HEADLESS=1 \
-                    "${ROOT}/build/flint-spark" --shots --profiler-sample-us 91 205 --out "$_flip_cand" > "$LOG_DIR/flip_render.log" 2>&1 \
+                && "${_spark_env[@]}" "${_spark_cmd[@]}" > "$LOG_DIR/flip_render.log" 2>&1 \
                 && [[ -f "$_flip_cand" ]]; then
                 export FLINT_PR_FLIP_CANDIDATE="$_flip_cand"
             else
                 if [[ "${FLINT_STRICT_GOLDEN:-0}" == "1" ]]; then
                     cat "$LOG_DIR/flip_render_build.log" "$LOG_DIR/flip_render.log" 2>/dev/null || true
+                    if [[ -x "${_spark_cmd[0]}" && -f "$LOG_DIR/flip_render.log" ]] && command -v gdb >/dev/null; then
+                        "${_spark_env[@]}" gdb -nx -batch -ex run -ex 'bt 20' --args "${_spark_cmd[@]}" \
+                            > "$LOG_DIR/flip_backtrace.log" 2>&1 || true
+                        tail -n 25 "$LOG_DIR/flip_backtrace.log"
+                    fi
                     stamp "FAIL: Lavapipe candidate render failed with FLINT_STRICT_GOLDEN=1 (refusing WARN+SKIP downgrade)"
                     exit 1
                 fi

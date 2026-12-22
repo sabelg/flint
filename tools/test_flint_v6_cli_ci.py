@@ -261,6 +261,22 @@ class TestFlintV6PublishAndTemplates(unittest.TestCase):
                 self.assertTrue(rep["ok"])
                 self.assertFalse(rep["manifest"]["binary_staged"])
 
+    def test_macos_publish_compiles_game_and_gameplay_for_metal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            proj = base / "demo-game"
+            flint_cli.scaffold_project(proj, template="studio-game", sdk_root=ROOT)
+            with mock.patch.object(sys, "platform", "darwin"), mock.patch.object(
+                flint_cli.platform, "machine", return_value="arm64"
+            ):
+                result = flint_cli.publish_project(
+                    "macos", project_dir=proj, out_dir=base / "out", dry_run=True, root=ROOT
+                )
+            builds = [cmd for cmd in result["commands"] if cmd[1:2] == ["build"]]
+            self.assertEqual(len(builds), 2)
+            for cmd in builds:
+                self.assertEqual(cmd[cmd.index("--target-accelerator") + 1], "apple-m1")
+
     def test_publish_native_linux_routes_through_flint_sh_package(self):
         with tempfile.TemporaryDirectory(prefix="flint-pub-route-") as tmp:
             base = Path(tmp)

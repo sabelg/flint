@@ -5,6 +5,7 @@ Speaks the binary X11R6 protocol directly to `/tmp/.X11-unix/X<N>` using standar
 GLX, or C/C++ wrapper libraries are linked.
 """
 from std.ffi import external_call
+from std.sys.info import CompilationTarget
 from flint.platform.input import InputState, layout_shortcut_code
 from flint.platform.traits import WindowBackend
 from flint.platform.evdev import EvdevHub
@@ -13,6 +14,10 @@ from flint.platform.vulkan import VulkanGpu, SwapchainHandle
 from flint.platform.xkb import x11_keysym_to_codepoint
 from flint.core.utf8 import encode_codepoint
 from flint.platform.os import libc_errno, env_value, env_now, env_flag, read_bytes, close_fd, get_time
+
+comptime _MSG_NOSIGNAL: Int32 = 0x80000 if CompilationTarget.is_macos() else 0x4000
+comptime _MSG_DONTWAIT: Int32 = 0x80 if CompilationTarget.is_macos() else 0x40
+comptime _EAGAIN: Int = 35 if CompilationTarget.is_macos() else 11
 
 comptime X11_RELEASE_HELD: Int = -1
 comptime X11_ATOM_RESOURCE_MANAGER: Int = 23  # predefined XA_RESOURCE_MANAGER
@@ -744,7 +749,7 @@ struct X11Window(WindowBackend):
                     Int32(self.fd),
                     ptr,
                     Int64(length - offset),
-                    Int32(0x4000),  # MSG_NOSIGNAL
+                    _MSG_NOSIGNAL,
                 )
             )
             if count > 0:
@@ -754,7 +759,7 @@ struct X11Window(WindowBackend):
                 var err = Int(libc_errno())
                 if err == 4:  # EINTR
                     continue
-                if err == 11:  # EAGAIN / EWOULDBLOCK
+                if err == _EAGAIN:
                     _ = self.wait_io(4, 50)
                     continue
             self.close_requested = True
@@ -819,7 +824,7 @@ struct X11Window(WindowBackend):
                 continue
             if n < 0:
                 var err = Int(libc_errno())
-                if err == 4 or err == 11:
+                if err == 4 or err == _EAGAIN:
                     continue
             if n == 0:
                 self.close_requested = True
@@ -1353,7 +1358,7 @@ struct X11Window(WindowBackend):
                     Int32(self.fd),
                     buffer.unsafe_ptr(),
                     Int64(len(buffer)),
-                    Int32(64),  # MSG_DONTWAIT
+                    _MSG_DONTWAIT,
                 )
             )
             if count > 0:
