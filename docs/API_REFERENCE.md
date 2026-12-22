@@ -33,7 +33,7 @@
 | [`flint.gameplay`](#package-flintgameplay) | 5 | 100.0% | 25 | 0 | 14 | 31 | Commercial Action-RPG Gameplay Kit (`flint.gameplay`). |
 | [`flint.input`](#package-flintinput) | 5 | 100.0% | 19 | 0 | 14 | 56 | `flint.input` — Pure-Mojo Linux Evdev Gamepad Hub & Context-Stacked Declarative `InputMap`. |
 | [`flint.lab`](#package-flintlab) | 2 | 100.0% | 2 | 0 | 4 | 0 | Flint Engine Subsystem Lab & Microbenchmark Harness (`flint.lab`). |
-| [`flint.ml`](#package-flintml) | 174 | 100.0% | 349 | 3 | 770 | 858 | Flint Engine ML Subpackage (`flint.ml`). Import concrete submodules directly (e.g. `flint.ml.onnx`, `flint.... |
+| [`flint.ml`](#package-flintml) | 173 | 100.0% | 347 | 3 | 769 | 857 | Flint Engine ML Subpackage (`flint.ml`). Import concrete submodules directly (e.g. `flint.ml.onnx`, `flint.... |
 | [`flint.narrative`](#package-flintnarrative) | 2 | 100.0% | 9 | 0 | 8 | 4 | Flint v5 Data-Driven Narrative, Quest & Inventory Kit (`flint.narrative`). |
 | [`flint.nav`](#package-flintnav) | 6 | 100.0% | 34 | 0 | 5 | 50 | Flint v5 Navigation & Crowd Steering Package (`flint.nav`). |
 | [`flint.net`](#package-flintnet) | 23 | 100.0% | 131 | 5 | 125 | 389 | Flint v5 Networking, Deterministic GGPO Rollback & Snapshot Replication (`flint.net`). |
@@ -43,7 +43,7 @@
 | [`flint.procedural`](#package-flintprocedural) | 63 | 100.0% | 171 | 1 | 435 | 201 | Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.proced... |
 | [`flint.render`](#package-flintrender) | 136 | 100.0% | 359 | 3 | 1302 | 1899 | Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`). |
 | [`flint.scene`](#package-flintscene) | 5 | 100.0% | 35 | 1 | 18 | 21 | `flint.scene` — Flint v5 Transform Hierarchy, Nested Prefabs & `.flscn`/`.flscnb` Scene Graph. |
-| [`flint.sketch`](#package-flintsketch) | 37 | 100.0% | 41 | 1 | 152 | 62 | `flint.sketch` — High-Level Creative 3D Scene & Sketch API (`Stage3D`, `StageMaterial`, `scatter`, `mat_*`). |
+| [`flint.sketch`](#package-flintsketch) | 38 | 100.0% | 43 | 1 | 153 | 63 | `flint.sketch` — High-Level Creative 3D Scene & Sketch API (`Stage3D`, `StageMaterial`, `scatter`, `mat_*`). |
 | [`flint.studio`](#package-flintstudio) | 91 | 98.9% | 237 | 2 | 545 | 740 | Flint v5 Visual Editor (`Flint Studio`): $O(1)$ Async 40-Bit VisBuffer Picking, Analytical 3D Gizmos, |
 | [`flint.text`](#package-flinttext) | 8 | 100.0% | 30 | 0 | 87 | 145 | Unicode Bidirectional Algorithm (UAX #9) & Arabic Contextual Joining (`flint.text.bidi`). |
 | [`flint.traversal`](#package-flinttraversal) | 3 | 100.0% | 7 | 0 | 2 | 5 | Parkour Traversal Subsystem (`flint.traversal`). |
@@ -1252,7 +1252,7 @@ Engine Lab Benchmark & Determinism Verification Suite (`flint.lab.bench_suite`).
 
 Flint Engine ML Subpackage (`flint.ml`). Import concrete submodules directly (e.g. `flint.ml.onnx`, `flint.ml.rgbmocap`, `flint.ml.llm.npc`).
 
-**Stats:** 174 modules (100.0% documented), 349 structs, 3 traits, 770 functions, 858 comptimes.
+**Stats:** 173 modules (100.0% documented), 347 structs, 3 traits, 769 functions, 857 comptimes.
 
 ### `flint.ml` ([`src/flint/ml/__init__.mojo`](../src/flint/ml/__init__.mojo))
 Flint Engine ML Subpackage (`flint.ml`). Import concrete submodules directly (e.g. `flint.ml.onnx`, `flint.ml.rgbmocap`, `flint.ml.llm.npc`).
@@ -1501,12 +1501,6 @@ Google GNM Prediction & First-Order Fitter on Mojo MAX (`flint.ml.gnm_predict`).
 Google GNM Head parametric 3D model & CVAE Semantic Samplers (`flint.ml.gnm_shape`).
 - **Structs (5):** `GnmHeadModel` (17m), `MlpLayer`, `CvaeMlpDecoder` (3m), `ExpressionSampler` (4m), `IdentitySampler` (4m)
 - **Comptimes (35):** `GNM_LICENSE`, `GNM_COMMERCIAL_SAFE`, `GNM_VERSION_V3`, `GNM_VERSION_V4`, `GNM_VARIANT_HEAD`, `GNM_VARIANT_OPENXR_HEAD`, `GENDER_FEMALE`, `GENDER_MALE`, `NUM_GENDERS`, `ETHNICITY_MIDDLE_EASTERN`, `ETHNICITY_ASIAN`, `ETHNICITY_WHITE`, `ETHNICITY_BLACK`, `NUM_ETHNICITIES`, `EXPR_SURPRISE`, `EXPR_DISGUST`, `EXPR_SUCK`, `EXPR_COMPRESS_FACE`, `EXPR_STRETCH_FACE`, `EXPR_HAPPY`, `EXPR_SQUINT`, `EXPR_PLATYSMA`, `EXPR_BLOW`, `EXPR_FUNNELER`, `EXPR_SMILE_WIDE`, `EXPR_CORNERS_DOWN`, `EXPR_PUCKER`, `EXPR_WINK_LEFT`, `EXPR_WINK_RIGHT`, `EXPR_MOUTH_LEFT`, `EXPR_MOUTH_RIGHT`, `EXPR_LIPS_ROLL_IN`, `EXPR_SNARL`, `EXPR_TONGUE_CENTER`, `NUM_SEMANTIC_EXPRESSIONS`
-
-### `flint.ml.gnm_stage` ([`src/flint/ml/gnm_stage.mojo`](../src/flint/ml/gnm_stage.mojo))
-GNM heads in a Flint scene.
-- **Structs (2):** `GnmLook` (1m), `GnmStageHead` (1m)
-- **Functions (1):** `gnm_part_meshes`
-- **Comptimes (1):** `TILES`
 
 ### `flint.ml.gpu` ([`src/flint/ml/gpu.mojo`](../src/flint/ml/gpu.mojo))
 MAX GPU backend for the ONNX interpreter.
@@ -3917,7 +3911,7 @@ Stream authored .flscn/.flscnb cells from an AssetServer into a live ECS world.
 
 `flint.sketch` — High-Level Creative 3D Scene & Sketch API (`Stage3D`, `StageMaterial`, `scatter`, `mat_*`).
 
-**Stats:** 37 modules (100.0% documented), 41 structs, 1 traits, 152 functions, 62 comptimes.
+**Stats:** 38 modules (100.0% documented), 43 structs, 1 traits, 153 functions, 63 comptimes.
 
 ### `flint.sketch` ([`src/flint/sketch/__init__.mojo`](../src/flint/sketch/__init__.mojo))
 `flint.sketch` — High-Level Creative 3D Scene & Sketch API (`Stage3D`, `StageMaterial`, `scatter`, `mat_*`).
@@ -3998,6 +3992,12 @@ A named sketch can keep several camera views and switch between them.
 ### `flint.sketch.geometry` ([`src/flint/sketch/geometry.mojo`](../src/flint/sketch/geometry.mojo))
 World-space polylines and point clouds for a lit, depth-tested sketch scene.
 - **Functions (2):** `line_geometry`, `point_geometry`
+
+### `flint.sketch.gnm_stage` ([`src/flint/sketch/gnm_stage.mojo`](../src/flint/sketch/gnm_stage.mojo))
+GNM heads in a Flint scene.
+- **Structs (2):** `GnmLook` (1m), `GnmStageHead` (1m)
+- **Functions (1):** `gnm_part_meshes`
+- **Comptimes (1):** `TILES`
 
 ### `flint.sketch.guest` ([`src/flint/sketch/guest.mojo`](../src/flint/sketch/guest.mojo))
 Lightweight C-ABI Guest Proxy for Sub-Second Hot-Reloadable Sketches (`flint.sketch.guest`).

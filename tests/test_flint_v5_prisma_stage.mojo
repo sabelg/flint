@@ -16,7 +16,7 @@ from flint.assets.image import write_png
 from flint.core.json import JsonDocument
 from flint.core.math import Vec3
 from flint.ml.gnm_shape import EXPR_SURPRISE, ExpressionSampler, GnmHeadModel
-from flint.ml.gnm_stage import GnmLook, GnmStageHead, gnm_part_meshes
+from flint.sketch.gnm_stage import GnmLook, GnmStageHead, gnm_part_meshes
 from flint.platform.os import env_flag, read_bytes
 from flint.prisma.accel import pack_scene
 from flint.prisma.render import average, channel, render
