@@ -694,6 +694,7 @@ from flint.render.aaa_post_tsr import (
     tsr_v4_mip_bias,
 )
 from flint.audio.server import AudioReactiveTelemetry
+from flint.render.aaa_pathtrace_photons import aaa_pathtrace_photon_shader
 from flint.render.aaa_pathtrace import (
     AAA_GLOBALS_PT_ACCUM_OFF_WORD,
     AAA_GLOBALS_PT_ADAPTIVE_TOL_WORD,
@@ -717,6 +718,10 @@ from flint.render.aaa_pathtrace import (
     AAA_GLOBALS_PT_SHUTTER_SEC_WORD,
     AAA_GLOBALS_PT_SPP_WORD,
     AAA_PT_ACCUM_WORDS,
+    AAA_PT_FLAG_CAUSTICS,
+    AAA_PT_FLAG_METAL_CAUSTICS,
+    PT_EXTRA_MATERIALS,
+    PT_EXTRA_WORDS,
     AAA_PT_FLAG_REUSE,
     AAA_PT_FLAG_REUSE_HISTORY,
     PT_RESERVOIR_WORDS,
@@ -2750,6 +2755,16 @@ struct FlintAaaVulkanRenderer(Movable):
     var pt_reuse_turn: Int
     var pt_scene_hash: UInt64  # everything in `pt_accum_state_hash` except the camera
     var layout_pathtrace_reservoirs: Int
+    var pt_caustics: Bool  # photons focus the sun through glass and off polished metal
+    var pt_photon_dim: Int  # photons per sample = this squared
+    var pt_caustics_live: Bool
+    var pt_casters: Tuple[Vec3, Float32]  # sphere around everything that bends sunlight
+    var pt_metal_casters: Bool  # false when a polished object was too large, so camera paths keep all of them
+    var pt_extra_words: List[UInt32]  # brushing and scattering per material id, empty when no material uses them
+    var layout_pathtrace_extras: Int
+    var layout_pathtrace_splats: Int
+    var pipe_pathtrace_photons: Int
+    var pipes_pathtrace: List[Int]  # by feature: 1 = special materials, 2 = path reuse; `pipe_pathtrace` is the one in use
     var pt_restarts: Int  # reseeds the noise whenever live accumulation starts over
     var flvm_page_pool_buf: GpuBuffer
     var flvm_residency_buf: GpuBuffer
@@ -3664,6 +3679,16 @@ struct FlintAaaVulkanRenderer(Movable):
         self.pt_reuse_turn = 0
         self.pt_scene_hash = UInt64(0)
         self.layout_pathtrace_reservoirs = 0
+        self.pt_caustics = True
+        self.pt_photon_dim = 1024
+        self.pt_caustics_live = False
+        self.pt_casters = (Vec3(), Float32(0.0))
+        self.pt_metal_casters = False
+        self.pt_extra_words = List[UInt32]()
+        self.layout_pathtrace_extras = 0
+        self.layout_pathtrace_splats = 0
+        self.pipe_pathtrace_photons = 0
+        self.pipes_pathtrace = List[Int](length=4, fill=0)
         self.pt_restarts = 0
         self.flvm_page_pool_buf = GpuBuffer()
         self.flvm_residency_buf = GpuBuffer()
@@ -7768,6 +7793,43 @@ struct FlintAaaVulkanRenderer(Movable):
                     Int(ACCESS_SHADER_READ),
                 )
                 self.pt_env_alias_dirty = False
+        var extras_on = len(self.pt_extra_words) > 0 and self.layout_pathtrace_extras > 0
+        if extras_on:
+            var n_bytes = len(self.pt_extra_words) * 4
+            var sl_ex = self.staging_ring.stage_bytes(self.vk, ctx.cur_slot, Int(self.pt_extra_words.unsafe_ptr()), n_bytes)
+            if sl_ex.size > 0:
+                self.staging_ring.record_copy(self.vk, cmd_slot, ctx.cur_slot, sl_ex, self.buf_history, self.layout_pathtrace_extras * 4)
+                self.vk.memory_barrier2(
+                    cmd_slot, PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ)
+                )
+        if ctx.pt_reset and not self.pt_freeze_accum_reset:
+            self.pt_restarts += 1
+        var restart = UInt32(0) if self.pt_freeze_accum_reset else UInt32(self.pt_restarts)
+        if self.pt_caustics_live:
+            self.vk.fill_buffer(cmd_slot, self.buf_history, self.layout_pathtrace_splats * 4, self.output_w * self.output_h * 12, 0)
+            self.vk.memory_barrier2(
+                cmd_slot, PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE)
+            )
+            zero_push_scratch(self.push_scratch)
+            self.push_scratch[0] = UInt32(self.output_w)
+            self.push_scratch[1] = UInt32(self.output_h)
+            self.push_scratch[2] = UInt32(ctx.pt_sample_idx)
+            self.push_scratch[3] = UInt32(max(8, self.pt_photon_dim))
+            self.push_scratch[4] = UInt32(self.layout_pathtrace_splats)
+            self.push_scratch[5] = UInt32(self.layout_pathtrace_extras) if extras_on else UInt32(0)
+            self.push_scratch[6] = restart
+            self.push_scratch[7] = bitcast[DType.uint32](self.pt_casters[0].x)
+            self.push_scratch[8] = bitcast[DType.uint32](self.pt_casters[0].y)
+            self.push_scratch[9] = bitcast[DType.uint32](self.pt_casters[0].z)
+            self.push_scratch[10] = bitcast[DType.uint32](self.pt_casters[1])
+            self.push_scratch[11] = UInt32(1) if self.pt_metal_casters else UInt32(0)
+            var groups = (max(8, self.pt_photon_dim) + 7) // 8
+            self.vk.dispatch_aaa(
+                cmd_slot, self.pipe_pathtrace_photons, self.pipe_layout, self.desc_set, self.push_scratch, groups, groups
+            )
+            self.vk.memory_barrier2(
+                cmd_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE)
+            )
         # Keep `sota_ml` temporal history alive across smooth `ctx.pt_reset` camera moves so live `pt_mode == 2`
         # 1-spp temporal reprojection runs cleanly (#011); only reset on explicit hard `camera_cut`.
         if ctx.camera_cut:
@@ -7790,9 +7852,9 @@ struct FlintAaaVulkanRenderer(Movable):
         self.push_scratch[7] = eff_pt_flags
         self.push_scratch[8] = UInt32(self.layout_pathtrace_guides)
         self.push_scratch[9] = UInt32(self.layout_pathtrace_aov)
-        if ctx.pt_reset and not self.pt_freeze_accum_reset:
-            self.pt_restarts += 1
-        self.push_scratch[10] = UInt32(0) if self.pt_freeze_accum_reset else UInt32(self.pt_restarts)
+        self.push_scratch[10] = restart
+        self.push_scratch[13] = UInt32(self.layout_pathtrace_extras) if extras_on else UInt32(0)
+        self.push_scratch[14] = UInt32(self.layout_pathtrace_splats) if self.pt_caustics_live else UInt32(0)
         if self.pt_reuse_live:
             var half = self.output_w * self.output_h * PT_RESERVOIR_WORDS
             self.push_scratch[11] = UInt32(self.layout_pathtrace_reservoirs + half * (self.pt_reuse_turn & 1))
@@ -15023,6 +15085,8 @@ struct FlintAaaVulkanRenderer(Movable):
                 self.layout_pathtrace_guides = hi.reserve("pathtrace_guides", max_pix * 6)
                 self.layout_pathtrace_aov = hi.reserve("pathtrace_aov", max_pix * 6)
                 self.layout_pt_env_alias = hi.reserve("pt_env_alias_64x32", PT_ENV_ALIAS_WORDS)
+                self.layout_pathtrace_extras = hi.reserve("pathtrace_material_extras", PT_EXTRA_MATERIALS * PT_EXTRA_WORDS)
+                self.layout_pathtrace_splats = hi.reserve("pathtrace_photon_splats", max_pix * 3) if self.pt_caustics else 0
                 var reservoirs = 0
                 if self.pt_reuse and not self.pt_freeze_accum_reset:
                     reservoirs = hi.reserve("pathtrace_reservoirs", max_pix * PT_RESERVOIR_WORDS * 2)
@@ -15115,6 +15179,8 @@ struct FlintAaaVulkanRenderer(Movable):
             flags |= UInt64(1) << UInt64(9)
             if self.pt_reuse and not self.pt_freeze_accum_reset:
                 flags |= UInt64(1) << UInt64(13)
+            if self.pt_caustics:
+                flags |= UInt64(1) << UInt64(14)
         if self.sdf_gi_vol_enabled and len(self.sdf_gi_vol_words) > 0:
             flags |= UInt64(1) << UInt64(10)
         if self.image_effects:
@@ -15474,10 +15540,17 @@ struct FlintAaaVulkanRenderer(Movable):
         """Lazily compiles `pipe_pathtrace` and ensures `buf_history` accommodates `pathtrace_accum_rgba32f`."""
         if not self.active or self.vk.device == 0:
             return False
-        if self.pipe_pathtrace == 0:
-            self.pipe_pathtrace = self.vk.create_aaa_compute_pipeline(
-                self.pipe_layout, aaa_pathtrace_shader(self.vk.has_ray_query)
+        self._gather_pathtrace_extras()
+        var special = len(self.pt_extra_words) > 0
+        for g in self.glass_materials:
+            special = special or g.roughness > Float32(0.05)
+        var resample = self.pt_reuse and not self.pt_freeze_accum_reset
+        var kind = (1 if special else 0) + (2 if resample else 0)
+        if self.pipes_pathtrace[kind] == 0:
+            self.pipes_pathtrace[kind] = self.vk.create_aaa_compute_pipeline(
+                self.pipe_layout, aaa_pathtrace_shader(self.vk.has_ray_query, special, resample)
             )
+        self.pipe_pathtrace = self.pipes_pathtrace[kind]
         if self.pipe_pathtrace == 0:
             return False
         var need_bet_f = (
@@ -17713,6 +17786,82 @@ struct FlintAaaVulkanRenderer(Movable):
         out = FlintAaaVulkanRenderer._pt_mix_f32(out, v.z)
         return out
 
+    def _ensure_photon_pipeline(mut self) -> Bool:
+        if self.pipe_pathtrace_photons == 0:
+            self.pipe_pathtrace_photons = self.vk.create_aaa_compute_pipeline(self.pipe_layout, aaa_pathtrace_photon_shader())
+        return self.pipe_pathtrace_photons != 0
+
+    def _gather_pathtrace_extras(mut self):
+        """Side table of the path tracer: anisotropy and angle, scatter and forwardness, by material id."""
+        self.pt_extra_words.clear()
+        var used = False
+        for m in self.materials:
+            used = used or m.anisotropy > Float32(0.0)
+        for g in self.glass_materials:
+            used = used or g.scatter > Float32(0.0)
+        if not used:
+            return
+        self.pt_extra_words.resize(PT_EXTRA_MATERIALS * PT_EXTRA_WORDS, UInt32(0))
+        for i in range(min(PT_EXTRA_MATERIALS, len(self.materials))):
+            self.pt_extra_words[i * PT_EXTRA_WORDS] = bitcast[DType.uint32](self.materials[i].anisotropy)
+            self.pt_extra_words[i * PT_EXTRA_WORDS + 1] = bitcast[DType.uint32](self.materials[i].anisotropy_angle)
+        for g in self.glass_materials:
+            if 0 <= g.material_id < PT_EXTRA_MATERIALS:
+                self.pt_extra_words[g.material_id * PT_EXTRA_WORDS + 2] = bitcast[DType.uint32](g.scatter)
+                self.pt_extra_words[g.material_id * PT_EXTRA_WORDS + 3] = bitcast[DType.uint32](g.scatter_forward)
+
+    def _gather_caustic_casters(mut self, n_inst: Int):
+        """Sphere around the glass and the polished metal of this frame. Polished metal is dropped when one piece is
+        over 20 m across, and everything when the sphere is over 100 m: the photons would be spread too thin."""
+        self.pt_casters = (Vec3(), Float32(0.0))
+        self.pt_metal_casters = False
+        if not self.pt_caustics:
+            return
+        var shiny_ids = List[Bool](length=len(self.materials), fill=False)
+        var glass_ids = List[Bool](length=len(self.materials), fill=False)
+        var any = len(self.glass_materials) > 0
+        for g in self.glass_materials:
+            if 0 <= g.material_id < len(glass_ids):
+                glass_ids[g.material_id] = True
+        for i in range(len(self.materials)):
+            shiny_ids[i] = not glass_ids[i] and self.materials[i].metallic > Float32(0.5) and self.materials[i].roughness < Float32(0.25)
+            any = any or shiny_ids[i]
+        if not any:
+            return
+        for metal in [True, False]:  # try with metal, then glass alone
+            var lo = Vec3(1.0e30, 1.0e30, 1.0e30)
+            var hi = Vec3(-1.0e30, -1.0e30, -1.0e30)
+            var found = False
+            var fits = True
+            for i in range(min(n_inst, len(self.frame_instances))):
+                ref di = self.frame_instances[i]
+                if di.mesh_id < 0 or di.mesh_id >= len(self.geom.meshes):
+                    continue
+                ref me = self.geom.meshes[di.mesh_id]
+                var mat = di.material_override if di.material_override >= 0 else me.material_id
+                if mat < 0 or mat >= len(self.materials) or not (glass_ids[mat] or (metal and shiny_ids[mat])):
+                    continue
+                ref w = di.world_mat.values
+                var c = me.bounds_center
+                var p = Vec3(
+                    w[0] * c.x + w[4] * c.y + w[8] * c.z + w[12],
+                    w[1] * c.x + w[5] * c.y + w[9] * c.z + w[13],
+                    w[2] * c.x + w[6] * c.y + w[10] * c.z + w[14],
+                )
+                var grow = max(Vec3(w[0], w[1], w[2]).length(), max(Vec3(w[4], w[5], w[6]).length(), Vec3(w[8], w[9], w[10]).length()))
+                var r = me.bounds_radius * grow
+                fits = fits and (glass_ids[mat] or r <= Float32(10.0))
+                found = True
+                lo = Vec3(min(lo.x, p.x - r), min(lo.y, p.y - r), min(lo.z, p.z - r))
+                hi = Vec3(max(hi.x, p.x + r), max(hi.y, p.y + r), max(hi.z, p.z + r))
+            if not found:
+                return
+            var radius = (hi - lo).length() * Float32(0.5)
+            if fits and radius <= Float32(50.0):
+                self.pt_casters = ((lo + hi) * Float32(0.5), radius)
+                self.pt_metal_casters = metal
+                return
+
     def _compute_pt_state_hash(
         self,
         n_inst: Int,
@@ -17771,11 +17920,16 @@ struct FlintAaaVulkanRenderer(Movable):
             h = Self._pt_mix_vec3(h, mat.emissive)
             h = Self._pt_mix_f32(h, mat.opacity)
             h = Self._pt_mix_f32(h, mat.alpha_cutoff)
+            h = Self._pt_mix_f32(h, mat.anisotropy)
+            h = Self._pt_mix_f32(h, mat.anisotropy_angle)
         for glass in self.glass_materials:
             h = Self._pt_mix_vec3(h, glass.tint)
             h = Self._pt_mix_f32(h, glass.ior)
             h = Self._pt_mix_f32(h, glass.density)
             h = Self._pt_mix_f32(h, glass.dispersion)
+            h = Self._pt_mix_f32(h, glass.scatter)
+            h = Self._pt_mix_f32(h, glass.scatter_forward)
+            h = Self._pt_mix_f32(h, glass.roughness)
         var scene = h
         h = Self._pt_mix_vec3(h, self.cam_pos)
         h = Self._pt_mix_vec3(h, self.cam_fwd)
@@ -18553,6 +18707,7 @@ struct FlintAaaVulkanRenderer(Movable):
         var pt_lens_radius_m = Float32(0.0)
         var pt_shutter_frac = Float32(0.0)
         if run_pathtrace:
+            self._gather_caustic_casters(n_inst)
             var pt_hashes = self._compute_pt_state_hash(n_inst, n_cl_lights, cl_hash, tan_x, tan_y)
             var pt_state_h = pt_hashes[0]
             var gap = self.pt_sample_index > self.pt_reuse_frames
@@ -18580,6 +18735,18 @@ struct FlintAaaVulkanRenderer(Movable):
                 pt_flags |= AAA_PT_FLAG_REUSE
                 if self.pt_reuse_ready:
                     pt_flags |= AAA_PT_FLAG_REUSE_HISTORY
+            self.pt_caustics_live = (
+                self.pt_caustics
+                and self.layout_pathtrace_splats > 0
+                and self.pt_casters[1] > Float32(0.0)
+                and self.ortho_height <= Float32(0.0)
+                and self.sun_radiance.x + self.sun_radiance.y + self.sun_radiance.z > Float32(1.0e-4)
+                and self._ensure_photon_pipeline()
+            )
+            if self.pt_caustics_live:
+                pt_flags |= AAA_PT_FLAG_CAUSTICS
+                if self.pt_metal_casters:
+                    pt_flags |= AAA_PT_FLAG_METAL_CAUSTICS
             if n_inst > 0:
                 pt_flags |= AAA_PT_FLAG_HAS_TLAS
             if (
@@ -21424,6 +21591,8 @@ struct FlintAaaVulkanRenderer(Movable):
         self.pt_total_samples = other.pt_total_samples
         self.pt_reuse = other.pt_reuse
         self.pt_reuse_frames = other.pt_reuse_frames
+        self.pt_caustics = other.pt_caustics
+        self.pt_photon_dim = other.pt_photon_dim
         self.pt_reuse_ready = False
         self.pt_freeze_accum_reset = False
         self.pt_accum_state_hash = UInt64(0)
@@ -22891,9 +23060,14 @@ struct FlintAaaVulkanRenderer(Movable):
         if self.pipe_glass_refract != 0:
             self.vk.destroy_pipeline(self.pipe_glass_refract)
             self.pipe_glass_refract = 0
-        if self.pipe_pathtrace != 0:
-            self.vk.destroy_pipeline(self.pipe_pathtrace)
-            self.pipe_pathtrace = 0
+        for i in range(len(self.pipes_pathtrace)):
+            if self.pipes_pathtrace[i] != 0:
+                self.vk.destroy_pipeline(self.pipes_pathtrace[i])
+                self.pipes_pathtrace[i] = 0
+        self.pipe_pathtrace = 0
+        if self.pipe_pathtrace_photons != 0:
+            self.vk.destroy_pipeline(self.pipe_pathtrace_photons)
+            self.pipe_pathtrace_photons = 0
         if self.pipe_impostor_visbuffer != 0:
             self.vk.destroy_pipeline(self.pipe_impostor_visbuffer)
             self.pipe_impostor_visbuffer = 0

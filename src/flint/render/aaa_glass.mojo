@@ -89,7 +89,11 @@ struct AaaGlassParams(Copyable, Movable):
     - `density`: absorption scale per metre of path (0 = only the surface tints, once)
     - `roughness`: surface roughness (frosted glass blurs reflections and the sky seen through it).
     - `dispersion`: index at 460 nm minus index at 650 nm (0 = none, 0.012 crown, 0.03 dense flint,
-      0.04 diamond). Only the path tracer splits colors."""
+      0.04 diamond). Only the path tracer splits colors.
+    - `scatter`: scattering events per metre inside the body (0 = clear, 20 milky, 300 wax or skin, in the
+      scale of the object). Path tracer only; `tint` and `density` color the light on the way.
+    - `scatter_forward`: -0.95..0.95, where scattered light goes (0 = everywhere, 0.8 = mostly onward).
+    From `roughness` 0.05 up the path tracer also blurs what is seen through the surface."""
 
     var material_id: Int
     var ior: Float32
@@ -98,6 +102,8 @@ struct AaaGlassParams(Copyable, Movable):
     var density: Float32
     var roughness: Float32
     var dispersion: Float32
+    var scatter: Float32
+    var scatter_forward: Float32
 
     def __init__(
         out self,
@@ -108,6 +114,8 @@ struct AaaGlassParams(Copyable, Movable):
         density: Float32 = 1.0,
         roughness: Float32 = 0.04,
         dispersion: Float32 = 0.0,
+        scatter: Float32 = 0.0,
+        scatter_forward: Float32 = 0.0,
     ):
         self.material_id = material_id
         var safe_ior = ior if isfinite(ior) else Float32(1.5)
@@ -126,6 +134,8 @@ struct AaaGlassParams(Copyable, Movable):
         self.opacity = max(Float32(0.0), min(Float32(1.0), safe_op))
         self.density = max(Float32(0.0), safe_den)
         self.roughness = max(Float32(0.02), min(Float32(1.0), safe_rgh))
+        self.scatter = max(Float32(0.0), min(Float32(1.0e5), scatter)) if isfinite(scatter) else Float32(0.0)
+        self.scatter_forward = max(Float32(-0.95), min(Float32(0.95), scatter_forward)) if isfinite(scatter_forward) else Float32(0.0)
         self.dispersion = max(Float32(0.0), min(AAA_GLASS_MAX_DISPERSION, dispersion)) if isfinite(dispersion) else Float32(0.0)
 
     def surface_material(self, var mat: AaaMaterial) -> AaaMaterial:

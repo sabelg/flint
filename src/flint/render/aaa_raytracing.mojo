@@ -1748,6 +1748,9 @@ struct RtGbufferHit(Copyable, Movable):
     var is_unlit: UInt32
     var is_two_sided: UInt32
     var ao: UInt32
+    var tan_x: UInt32  # world direction in which texture u grows, not normalized, 0 without texture coordinates
+    var tan_y: UInt32
+    var tan_z: UInt32
 
 
 def emit_rt_trace_and_unpack_gbuffer_hit(
@@ -1808,6 +1811,7 @@ def emit_rt_trace_and_unpack_gbuffer_hit(
     var out_unlit = s.uvar(s.uint(0))
     var out_ts = s.uvar(s.uint(0))
     var out_ao = s.fvar(s.float(1.0))
+    var out_tx = s.fvar(s.float(0.0)); var out_ty = s.fvar(s.float(0.0)); var out_tz = s.fvar(s.float(0.0))
 
     var hit_kind = s.ray_query_committed_type(rq)
     s.begin_if(s.ine(hit_kind, s.uint(0)))
@@ -1874,6 +1878,20 @@ def emit_rt_trace_and_unpack_gbuffer_hit(
     var u2 = s.load_float(b_verts, s.iadd(v2_off, s.uint(9))); var v2 = s.load_float(b_verts, s.iadd(v2_off, s.uint(10)))
     var hit_u = s.fma(u0, b0, s.fma(u1, b1, s.fmul(u2, b2)))
     var hit_v = s.fma(v0, b0, s.fma(v1, b1, s.fmul(v2, b2)))
+
+    var tdv1 = s.fsub(v1, v0); var tdv2 = s.fsub(v2, v0)
+    var tdet = s.fsub(s.fmul(s.fsub(u1, u0), tdv2), s.fmul(s.fsub(u2, u0), tdv1))
+    var tsign = s.select_f(s.flt(tdet, s.float(0.0)), s.float(-1.0), s.float(1.0))
+    var wt = emit_mat4_mul_dir(
+        s, b_instances, inst_base,
+        s.fmul(tsign, s.fsub(s.fmul(e1x, tdv2), s.fmul(e2x, tdv1))),
+        s.fmul(tsign, s.fsub(s.fmul(e1y, tdv2), s.fmul(e2y, tdv1))),
+        s.fmul(tsign, s.fsub(s.fmul(e1z, tdv2), s.fmul(e2z, tdv1))),
+    )
+    var has_t = s.fgt(s.fabs(tdet), s.float(1.0e-12))
+    s.store(out_tx, s.select_f(has_t, wt[0], s.float(0.0)))
+    s.store(out_ty, s.select_f(has_t, wt[1], s.float(0.0)))
+    s.store(out_tz, s.select_f(has_t, wt[2], s.float(0.0)))
 
     var world_e = s.nmax(s.float(0.04), s.fmul(uscale, s.fsqrt(s.nmax(s.float(1e-8), emit_vec3_dot(s, e1x, e1y, e1z, e1x, e1y, e1z)))))
     var du_e = s.fsub(u1, u0); var dv_e = s.fsub(v1, v0)
@@ -2050,4 +2068,5 @@ def emit_rt_trace_and_unpack_gbuffer_hit(
         s.load_u(out_unlit),
         s.load_u(out_ts),
         s.load_f(out_ao),
+        s.load_f(out_tx), s.load_f(out_ty), s.load_f(out_tz),
     )

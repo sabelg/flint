@@ -64,6 +64,7 @@ def _has_detail(b: FP, k: Int) -> Bool:
         or b[unsafe_offset=k + 13] > 0
         or b[unsafe_offset=k + 15] > 0
         or b[unsafe_offset=k + 17] > 0
+        or b[unsafe_offset=k + 8] > 0
     )
 
 
@@ -149,6 +150,9 @@ def _material(b: FP, k: Int, plane: Int, span: Float32, wrap: Bool, unit: Float3
         mat.asset.base_color = color
         mat.asset.metallic = b[unsafe_offset=k + 3]
         mat.asset.roughness = max(Float32(0.04), b[unsafe_offset=k + 4] * sqrt(1 - 0.55 * coat))
+    # Prisma brushes along the part's y axis, or x on faces that look along y. In the maps that is v on the xy plane.
+    mat.asset.anisotropy = b[unsafe_offset=k + 8]
+    mat.asset.anisotropy_angle = PI / 2 if plane == 0 else Float32(0)
     mat.asset.clearcoat = coat
     mat.asset.clearcoat_roughness = 0.1
     return mat^

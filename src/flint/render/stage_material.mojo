@@ -247,6 +247,8 @@ struct StageMaterial(Copyable, Movable):
         opacity: Float32 = 0.08,
         density: Float32 = 0.6,
         dispersion: Float32 = 0.0,
+        scatter: Float32 = 0.0,
+        scatter_forward: Float32 = 0.0,
     ) -> StageMaterial:
         var out = StageMaterial()
         out.kind = STAGE_MAT_GLASS
@@ -258,6 +260,8 @@ struct StageMaterial(Copyable, Movable):
             density=density,
             roughness=roughness,
             dispersion=dispersion,
+            scatter=scatter,
+            scatter_forward=scatter_forward,
         )
         out.asset = MaterialAsset(base_color=out.glass_params.tint, roughness=out.glass_params.roughness, metallic=0.0)
         out.asset.opacity = max(Float32(0.25), min(Float32(1.0), out.glass_params.opacity))
