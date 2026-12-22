@@ -22,10 +22,11 @@ from std.collections import Dict, List
 from std.ffi import external_call
 from std.math import sin, cos, tan, sqrt, exp, log10, floor, abs, atan2, isnan, isinf, isfinite
 from std.memory import bitcast
-from std.sys import size_of
+from std.os import abort
+from std.sys import align_of, size_of
 from std.sys.info import CompilationTarget
 from flint.core.math import Vec3
-from flint.core.memory import MEM_AUDIO, MemCharge
+from flint.core.memory import MEM_AUDIO, MemCharge, flint_heap_alloc_aligned, flint_heap_free_aligned
 from flint.app.engine_app import Resource
 from flint.core.json import parse_json
 from flint.core.json_write import json_quote
@@ -2717,7 +2718,7 @@ comptime _RECONNECT_REQUESTED: Int64 = 1
 comptime _RECONNECT_READY: Int64 = 2
 
 
-comptime _RETIRE_RAW_PTR: UInt32 = 1
+comptime _RETIRE_EMPTY_BOX: UInt32 = 1
 comptime _RETIRE_BOX_CLIP: UInt32 = 2
 comptime _RETIRE_BOX_BUS: UInt32 = 3
 comptime _RETIRE_BOX_STEM: UInt32 = 4
@@ -2765,7 +2766,9 @@ def _heap_box_alloc[
     T: Movable & Deinitable
 ](var val: T) -> Pointer[T, MutAnyOrigin]:
     var nbytes = max(64, size_of[T]())
-    var raw = audio_heap_calloc(nbytes)
+    var raw = flint_heap_alloc_aligned(nbytes, align_of[T](), MEM_AUDIO)
+    if raw == 0:
+        abort("Unable to allocate an audio heap box")
     var p = Pointer[T, MutAnyOrigin](unsafe_from_address=raw)
     p.unsafe_write(val^)
     return p
@@ -2791,7 +2794,7 @@ def _heap_box_free[T: Movable & Deinitable](p: Pointer[T, MutAnyOrigin]):
     if addr != 0:
         var owned = p.unsafe_take_pointee()
         _ = owned^
-        audio_heap_free(addr)
+        _ = flint_heap_free_aligned(addr)
 
 
 @always_inline
@@ -3718,8 +3721,8 @@ struct AudioRtEngine(Movable):
         var ptr_addr = _unpack_ptr_from_cmd(rcmd)
         if ptr_addr == 0:
             return
-        if rcmd.kind == _RETIRE_RAW_PTR:
-            audio_heap_free(ptr_addr)
+        if rcmd.kind == _RETIRE_EMPTY_BOX:
+            _ = flint_heap_free_aligned(ptr_addr)
         elif rcmd.kind == _RETIRE_BOX_CLIP:
             _heap_box_free[AudioAssetSlot](
                 Pointer[AudioAssetSlot, MutAnyOrigin](
@@ -3892,7 +3895,7 @@ struct AudioRtEngine(Movable):
                         _heap_box_put[AudioAssetSlot](p, slot^)
                         self._retire_ptr(_RETIRE_BOX_CLIP, ptr_addr)
                     else:
-                        self._retire_ptr(_RETIRE_RAW_PTR, ptr_addr)
+                        self._retire_ptr(_RETIRE_EMPTY_BOX, ptr_addr)
             elif k == CMD_ADD_BUS:
                 var ptr_addr = _unpack_ptr_from_cmd(cmd)
                 if ptr_addr != 0:
@@ -3907,7 +3910,7 @@ struct AudioRtEngine(Movable):
                         continue
                     if bid == len(self.buses):
                         self.buses.append(new_bus^)
-                        self._retire_ptr(_RETIRE_RAW_PTR, ptr_addr)
+                        self._retire_ptr(_RETIRE_EMPTY_BOX, ptr_addr)
                     else:
                         swap(self.buses[bid], new_bus)
                         _heap_box_put[AudioBus](p, new_bus^)
@@ -3991,7 +3994,7 @@ struct AudioRtEngine(Movable):
                         continue
                     if sid == len(self.cycles_stem):
                         self.cycles_stem.append(node^)
-                        self._retire_ptr(_RETIRE_RAW_PTR, ptr_addr)
+                        self._retire_ptr(_RETIRE_EMPTY_BOX, ptr_addr)
                     else:
                         swap(self.cycles_stem[sid], node)
                         _heap_box_put[CyclesStemNode](p, node^)
@@ -4173,7 +4176,7 @@ struct AudioRtEngine(Movable):
                     while len(self.rt_atten) <= pid:
                         self.rt_atten.append(AttenuationPreset())
                     self.rt_atten[pid] = preset^
-                    self._retire_ptr(_RETIRE_RAW_PTR, ptr_addr)
+                    self._retire_ptr(_RETIRE_EMPTY_BOX, ptr_addr)
             elif k == ACMD_SET_EMITTER_ATTEN:
                 var s = Int(cmd.slot)
                 if (
@@ -4561,7 +4564,7 @@ struct AudioRtEngine(Movable):
                         if slot_i < 0:
                             if len(self.buses[b].effect_slots) < MAX_BUS_FX_SLOTS:
                                 self.buses[b].effect_slots.append(fx^)
-                                self._retire_ptr(_RETIRE_RAW_PTR, ptr_addr)
+                                self._retire_ptr(_RETIRE_EMPTY_BOX, ptr_addr)
                                 continue
                         elif slot_i < len(self.buses[b].effect_slots):
                             swap(self.buses[b].effect_slots[slot_i], fx)

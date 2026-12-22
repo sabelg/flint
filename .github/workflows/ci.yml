@@ -56,7 +56,6 @@ jobs:
         uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: |
-            build/pkgs
             build/v5
             build/studio-tests
             build/flint-studio
@@ -92,6 +91,26 @@ jobs:
 
       - name: Install lavapipe (software Vulkan) & chrpath
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1 chrpath binutils
+
+      - name: Restore compiled Mojo layers
+        id: fast-layers
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: build/pkgs
+          key: flint-fast-layers-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pixi.lock', 'src/flint/**/*.mojo', 'tools/flint.sh', 'tools/flint_import_graph.py', '.github/scripts/headless-linux/mojo') }}
+          restore-keys: |
+            flint-fast-layers-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Build and verify missing Mojo layers
+        if: steps.fast-layers.outputs.cache-hit != 'true'
+        run: bash tools/flint.sh pkg-cache --strict && bash tools/flint.sh pkg-cache --verify --strict
+
+      - name: Save verified layers before native smoke tests
+        if: steps.fast-layers.outputs.cache-hit != 'true'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: build/pkgs
+          key: ${{ steps.fast-layers.outputs.cache-primary-key }}
 
       - name: Run <15m PR Fast Gate (ci-plan, bridge parity, fuzz, FLIP, impacted tests)
         run: |
@@ -578,7 +597,7 @@ jobs:
     env:
       FLINT_NO_BUILD_STAMP_MOJO: "1"
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: ${{ (matrix.suite == 'studio' || matrix.suite == 'subsystems' || matrix.suite == 'package') && 90 || 30 }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
