@@ -91,6 +91,16 @@ const LIVE_APPS = [
     desc: "Scene-Tree CEM physical stabilization + A/B live gravity drop test proving 117 cm raw collapse vs 0.00 cm stabilized equilibrium (8/8 STABLE), plus URDF & GLB export.",
     skill: "flint-scene-stability",
   },
+  {
+    name: "Flint Humanoit",
+    url: "https://flint-humanoit.netlify.app",
+    tag: "Characters & Groom",
+    wasm: "13.9 KiB",
+    bundle: "63.7 KiB",
+    gpu: "24,576 Hair Nodes · 0.0 m morph · 0 clips",
+    desc: "4-in-1 parametric character studio with live eye-tracking, 128-strand hair grooming & dual-tone streaks, live 2D sewing patterns auto-refitting 3D pleated garments, and GLB/OBJ/CSV export.",
+    skill: "flint-3d-modeling",
+  },
 ];
 
 const SKILLS = [
@@ -119,6 +129,7 @@ const BENCHMARKS = [
   { sys: "Flint SAM-3D", kernel: "sam3d_gpu.mojo (DINOv3 + MHR + FlexiCubes)", metric: "4096×24 LBS + 32³ SDF", parity: "MHR 0.0 m · IoU 1.000", wasm: "37.3 KiB", url: "https://flint-sam3d.netlify.app" },
   { sys: "Flint Iris-360", kernel: "iris360_gpu.mojo (Int8 + Spherical + Cube)", metric: "4.0× Int8 vs F32", parity: "rel_L2 0.00025 · 0.0 seam", wasm: "12.9 KiB", url: "https://flint-iris360.netlify.app" },
   { sys: "Flint REST3D", kernel: "rest3d_gpu.mojo (Parallel Batch CEM)", metric: "5,120 GPU scene evals", parity: "0.0 m pen · 0.0 m gap/drift", wasm: "21.0 KiB", url: "https://flint-rest3d.netlify.app" },
+  { sys: "Flint Humanoit", kernel: "humanoit_gpu.mojo (Morph + Hair + Garment)", metric: "24,576 hair nodes + auto-refit", parity: "0.0 m morph · 0 hair/cloth clips", wasm: "13.9 KiB", url: "https://flint-humanoit.netlify.app" },
 ];
 
 class FlintSkillsHub {
