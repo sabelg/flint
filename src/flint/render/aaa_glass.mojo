@@ -78,6 +78,7 @@ comptime AAA_INSTANCE_GLASS_BIT: UInt32 = 0x00040000  # instance word 39, bit 18
 comptime AAA_GLOBALS_GLASS_COUNT_WORD: Int = 258
 comptime AAA_GLOBALS_GLASS_TABLE_WORD: Int = 264  # AAA_MAX_GLASS_MATERIALS entries of AAA_GLASS_ENTRY_WORDS
 comptime AAA_GLASS_ENTRY_WORDS: Int = 8
+comptime AAA_GLASS_MAX_DISPERSION: Float32 = 0.25  # entry word 0 = material id | dispersion_q16 << 16
 
 
 struct AaaGlassParams(Copyable, Movable):
@@ -86,7 +87,9 @@ struct AaaGlassParams(Copyable, Movable):
     - `tint`: color the light keeps after crossing `1 / density` metres of the body (1, 1, 1 = clear)
     - `opacity`: 0 = fully transmissive .. 1 = an opaque body of color `tint`
     - `density`: absorption scale per metre of path (0 = only the surface tints, once)
-    - `roughness`: surface roughness (frosted glass blurs reflections and the sky seen through it)."""
+    - `roughness`: surface roughness (frosted glass blurs reflections and the sky seen through it).
+    - `dispersion`: index at 460 nm minus index at 650 nm (0 = none, 0.012 crown, 0.03 dense flint,
+      0.04 diamond). Only the path tracer splits colors."""
 
     var material_id: Int
     var ior: Float32
@@ -94,6 +97,7 @@ struct AaaGlassParams(Copyable, Movable):
     var opacity: Float32
     var density: Float32
     var roughness: Float32
+    var dispersion: Float32
 
     def __init__(
         out self,
@@ -103,6 +107,7 @@ struct AaaGlassParams(Copyable, Movable):
         opacity: Float32 = 0.0,
         density: Float32 = 1.0,
         roughness: Float32 = 0.04,
+        dispersion: Float32 = 0.0,
     ):
         self.material_id = material_id
         var safe_ior = ior if isfinite(ior) else Float32(1.5)
@@ -121,6 +126,7 @@ struct AaaGlassParams(Copyable, Movable):
         self.opacity = max(Float32(0.0), min(Float32(1.0), safe_op))
         self.density = max(Float32(0.0), safe_den)
         self.roughness = max(Float32(0.02), min(Float32(1.0), safe_rgh))
+        self.dispersion = max(Float32(0.0), min(AAA_GLASS_MAX_DISPERSION, dispersion)) if isfinite(dispersion) else Float32(0.0)
 
     def surface_material(self, var mat: AaaMaterial) -> AaaMaterial:
         """Apply the dielectric interface while preserving painted surface detail and emission."""
@@ -132,7 +138,8 @@ struct AaaGlassParams(Copyable, Movable):
         return mat^
 
     def append_words(self, mut out: List[UInt32]):
-        out.append(UInt32(self.material_id & 0xFFFF))
+        var spread = Int(self.dispersion / AAA_GLASS_MAX_DISPERSION * Float32(65535.0) + Float32(0.5))
+        out.append(UInt32(self.material_id & 0xFFFF) | (UInt32(spread) << 16))
         out.append(bitcast[DType.uint32](self.ior))
         out.append(bitcast[DType.uint32](self.tint.x))
         out.append(bitcast[DType.uint32](self.tint.y))
@@ -260,7 +267,7 @@ def aaa_glass_refract_shader() -> List[UInt32]:
     var gi = s.load_u(gi_v)
     s.break_if(s.uge(gi, n_glass))
     var e_off = s.iadd(s.uint(UInt32(AAA_GLOBALS_GLASS_TABLE_WORD)), s.imul(gi, s.uint(UInt32(AAA_GLASS_ENTRY_WORDS))))
-    s.begin_if(s.ieq(s.load_word(b_globals, e_off), mat_id))
+    s.begin_if(s.ieq(s.bit_and(s.load_word(b_globals, e_off), s.uint(0xFFFF)), mat_id))
     s.store(entry, e_off)
     s.end_if()
     s.store(gi_v, s.iadd(gi, s.uint(1)))
@@ -641,7 +648,7 @@ def aaa_glass_hzb_ssr_refract_shader() -> List[UInt32]:
     var gi = s.load_u(gi_v)
     s.break_if(s.uge(gi, n_glass))
     var e_off = s.iadd(s.uint(UInt32(AAA_GLOBALS_GLASS_TABLE_WORD)), s.imul(gi, s.uint(UInt32(AAA_GLASS_ENTRY_WORDS))))
-    s.begin_if(s.ieq(s.load_word(b_globals, e_off), mat_id))
+    s.begin_if(s.ieq(s.bit_and(s.load_word(b_globals, e_off), s.uint(0xFFFF)), mat_id))
     s.store(ior_v, s.nmax(s.float(1.01), s.load_float(b_globals, s.iadd(e_off, s.uint(1)))))
     s.store(tint_r_v, s.nclamp(s.load_float(b_globals, s.iadd(e_off, s.uint(2))), s.float(0.05), s.float(1.0)))
     s.store(tint_g_v, s.nclamp(s.load_float(b_globals, s.iadd(e_off, s.uint(3))), s.float(0.05), s.float(1.0)))

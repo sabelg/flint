@@ -25,6 +25,7 @@ from flint.render.shader_dsl import ShaderDsl
 from flint.render.aaa_visbuffer import (
     AAA_BACKGROUND_WORD,
     AAA_CAMERA_FAR_WORD,
+    AAA_INSTANCE_WORDS,
     AAA_ORTHO_HEIGHT_WORD,
     AAA_PUSH_WORDS,
     BIND_AAA_BINDLESS_TEX,
@@ -57,12 +58,15 @@ from flint.render.aaa_clustered_lights import (
 )
 from flint.render.aaa_glass import (
     AAA_GLASS_ENTRY_WORDS,
+    AAA_GLASS_MAX_DISPERSION,
     AAA_GLOBALS_GLASS_COUNT_WORD,
     AAA_GLOBALS_GLASS_TABLE_WORD,
     AAA_INSTANCE_GLASS_BIT,
     AAA_MAX_GLASS_MATERIALS,
 )
 from flint.render.aaa_raytracing import (
+    AAA_RT_MASK_GLASS,
+    RAY_FLAG_OPAQUE_KHR,
     emit_rt_shadow_query,
     emit_rt_trace_and_unpack_gbuffer_hit,
 )
@@ -369,6 +373,141 @@ def _pt_mis_power2(mut s: AaaSpirvModule, pdf_a: UInt32, pdf_b: UInt32) -> UInt3
     return s.fdiv(a2, s.nmax(s.float(1.0e-12), s.fadd(a2, b2)))
 
 
+def _pt_light_window(
+    mut s: AaaSpirvModule, d2: UInt32, radius: UInt32
+) -> UInt32:
+    """Range falloff of an area light by squared distance to its center (same curve as the LTC path)."""
+    var q = s.fdiv(d2, s.nmax(s.float(0.01), s.fmul(radius, radius)))
+    var t = s.nclamp(s.fsub(s.float(1.0), s.fmul(q, q)), s.float(0.0), s.float(1.0))
+    return s.fmul(t, t)
+
+
+def _pt_add_area_light_hits(
+    mut s: AaaSpirvModule,
+    b_clusters: UInt32,
+    n_lights: UInt32,
+    o: Tuple[UInt32, UInt32, UInt32],
+    d: Tuple[UInt32, UInt32, UInt32],
+    t_hit: UInt32,
+    prev_was_delta: UInt32,
+    prev_pdf: UInt32,
+) -> Tuple[UInt32, UInt32, UInt32]:
+    """Radiance of every rectangle light the segment crosses before `t_hit`. Lights do not occlude, here
+    or in light sampling. After a scattering bounce each one carries the power-heuristic complement of
+    the area-sampling weight, after glass it carries weight 1."""
+    var out_r = s.fvar(s.float(0.0))
+    var out_g = s.fvar(s.float(0.0))
+    var out_b = s.fvar(s.float(0.0))
+    var fn_l = s.float_from_uint(s.umax(n_lights, s.uint(1)))
+    var i_v = s.uvar(s.uint(0))
+    s.begin_loop()
+    var i = s.load_u(i_v)
+    s.break_if(s.uge(i, n_lights))
+    var w = s.iadd(s.uint(UInt32(AAA_CLUSTER_LIGHTS_BASE)), s.imul(i, s.uint(UInt32(AAA_CLUSTER_LIGHT_WORDS))))
+    var kind = s.bit_and(s.load_word(b_clusters, s.iadd(w, s.uint(7))), s.uint(0xFF))
+    s.begin_if(s.ieq(kind, s.uint(AAA_LIGHT_LTC_RECT)))
+    var f = List[UInt32]()
+    for k in range(16):
+        f.append(s.load_float(b_clusters, s.iadd(w, s.uint(UInt32(k)))))
+    var c = (s.fsub(f[0], o[0]), s.fsub(f[1], o[1]), s.fsub(f[2], o[2]))
+    var m = emit_vec3_cross(s, f[8], f[9], f[10], f[12], f[13], f[14])
+    var m_len = s.fsqrt(s.nmax(s.float(1.0e-12), emit_vec3_dot(s, m[0], m[1], m[2], m[0], m[1], m[2])))
+    var dn = emit_vec3_dot(s, d[0], d[1], d[2], m[0], m[1], m[2])
+    var faces = s.logical_or(s.fgt(f[11], s.float(0.5)), s.flt(dn, s.float(0.0)))
+    var crosses = s.fgt(s.fabs(dn), s.fmul(m_len, s.float(1.0e-6)))
+    s.begin_if(s.logical_and(faces, crosses))
+    var t = s.fdiv(emit_vec3_dot(s, c[0], c[1], c[2], m[0], m[1], m[2]), dn)
+    var q = (
+        s.fsub(s.fmul(d[0], t), c[0]),
+        s.fsub(s.fmul(d[1], t), c[1]),
+        s.fsub(s.fmul(d[2], t), c[2]),
+    )
+    var in_u = s.fle(
+        s.fabs(emit_vec3_dot(s, q[0], q[1], q[2], f[8], f[9], f[10])),
+        emit_vec3_dot(s, f[8], f[9], f[10], f[8], f[9], f[10]),
+    )
+    var in_v = s.fle(
+        s.fabs(emit_vec3_dot(s, q[0], q[1], q[2], f[12], f[13], f[14])),
+        emit_vec3_dot(s, f[12], f[13], f[14], f[12], f[13], f[14]),
+    )
+    var in_t = s.logical_and(s.fgt(t, s.float(0.001)), s.flt(t, t_hit))
+    s.begin_if(s.logical_and(in_t, s.logical_and(in_u, in_v)))
+    # Solid-angle density of picking this light uniformly and a point on its 4|u x v| surface.
+    var pdf = s.fdiv(s.fmul(t, t), s.nmax(s.float(1.0e-12), s.fmul(s.fmul(s.float(4.0), s.fabs(dn)), fn_l)))
+    var mis = s.select_f(s.ine(prev_was_delta, s.uint(0)), s.float(1.0), _pt_mis_power2(s, prev_pdf, pdf))
+    var g = s.fmul(mis, _pt_light_window(s, emit_vec3_dot(s, c[0], c[1], c[2], c[0], c[1], c[2]), f[3]))
+    s.store(out_r, s.fma(f[4], g, s.load_f(out_r)))
+    s.store(out_g, s.fma(f[5], g, s.load_f(out_g)))
+    s.store(out_b, s.fma(f[6], g, s.load_f(out_b)))
+    s.end_if()
+    s.end_if()
+    s.end_if()
+    s.store(i_v, s.iadd(i, s.uint(1)))
+    s.end_loop()
+    return (s.load_f(out_r), s.load_f(out_g), s.load_f(out_b))
+
+
+def _pt_glass_transmittance(
+    mut s: AaaSpirvModule,
+    tlas_var: UInt32,
+    b_instances: UInt32,
+    b_globals: UInt32,
+    p: Tuple[UInt32, UInt32, UInt32],
+    n: Tuple[UInt32, UInt32, UInt32],
+    l: Tuple[UInt32, UInt32, UInt32],
+    t_max: UInt32,
+) -> Tuple[UInt32, UInt32, UInt32]:
+    """Tint and normal-incidence Fresnel loss of the glass on a straight line to the sun, a point, a spot or a
+    tube. A bent path can never reach those lights, so they shine straight through as in the raster renderer.
+    Each surface keeps `sqrt(tint) * (1 - F0)`. Eight surfaces are followed."""
+    var tr = s.fvar(s.float(1.0))
+    var tg = s.fvar(s.float(1.0))
+    var tb = s.fvar(s.float(1.0))
+    var t0 = s.fvar(s.float(0.002))
+    var ro = s.vec3(
+        s.fma(n[0], s.float(0.004), p[0]), s.fma(n[1], s.float(0.004), p[1]), s.fma(n[2], s.float(0.004), p[2])
+    )
+    var rd = s.vec3(l[0], l[1], l[2])
+    var n_glass = s.umin(
+        s.load_word(b_globals, s.uint(UInt32(AAA_GLOBALS_GLASS_COUNT_WORD))), s.uint(UInt32(AAA_MAX_GLASS_MATERIALS))
+    )
+    var k_v = s.uvar(s.uint(0))
+    s.begin_if(s.ine(n_glass, s.uint(0)))
+    s.begin_loop()
+    s.break_if(s.uge(s.load_u(k_v), s.uint(8)))
+    var rq = s.ray_query_var()
+    s.ray_query_init(rq, tlas_var, s.uint(RAY_FLAG_OPAQUE_KHR), s.uint(AAA_RT_MASK_GLASS), ro, s.load_f(t0), rd, t_max)
+    s.begin_loop()
+    s.break_if(s.logical_not(s.ray_query_proceed(rq)))
+    s.end_loop()
+    s.break_if(s.ieq(s.ray_query_committed_type(rq), s.uint(0)))
+    var inst = s.ray_query_committed_instance_id(rq)
+    var mat_id = s.bit_and(
+        s.load_word(b_instances, s.iadd(s.imul(inst, s.uint(UInt32(AAA_INSTANCE_WORDS))), s.uint(39))), s.uint(0xFFFF)
+    )
+    var gi_v = s.uvar(s.uint(0))
+    s.store(gi_v, s.uint(0))
+    s.begin_loop()
+    var gi = s.load_u(gi_v)
+    s.break_if(s.uge(gi, n_glass))
+    var e = s.iadd(s.uint(UInt32(AAA_GLOBALS_GLASS_TABLE_WORD)), s.imul(gi, s.uint(UInt32(AAA_GLASS_ENTRY_WORDS))))
+    s.begin_if(s.ieq(s.bit_and(s.load_word(b_globals, e), s.uint(0xFFFF)), mat_id))
+    var ior = s.load_float(b_globals, s.iadd(e, s.uint(1)))
+    var r0 = s.fdiv(s.fsub(ior, s.float(1.0)), s.fadd(ior, s.float(1.0)))
+    var keep = s.fsub(s.float(1.0), s.fmul(r0, r0))
+    s.store(tr, s.fmul(s.load_f(tr), s.fmul(keep, s.fsqrt(s.load_float(b_globals, s.iadd(e, s.uint(2)))))))
+    s.store(tg, s.fmul(s.load_f(tg), s.fmul(keep, s.fsqrt(s.load_float(b_globals, s.iadd(e, s.uint(3)))))))
+    s.store(tb, s.fmul(s.load_f(tb), s.fmul(keep, s.fsqrt(s.load_float(b_globals, s.iadd(e, s.uint(4)))))))
+    s.end_if()
+    s.store(gi_v, s.iadd(gi, s.uint(1)))
+    s.end_loop()
+    s.store(t0, s.fadd(s.ray_query_committed_t(rq), s.float(0.0005)))
+    s.store(k_v, s.iadd(s.load_u(k_v), s.uint(1)))
+    s.end_loop()
+    s.end_if()
+    return (s.load_f(tr), s.load_f(tg), s.load_f(tb))
+
+
 def _pt_build_ortho_basis(
     mut s: AaaSpirvModule,
     dx: UInt32,
@@ -429,7 +568,8 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True) -> List[UInt32]:
     var guide_off = s.push_word(8)
     s.return_if(s.logical_or(s.uge(px, w_u), s.uge(py, h_u)))
 
-    # Adaptive Welford SEM early-out gate: skip ray loops when `sample_var / fin_cnt < tol^2` (for `n >= 8`)
+    # Optional early stop (`pt_adaptive_sem_tol > 0`): skip a pixel once its standard error falls below `tol`
+    # times its mean, after 64 samples and with a small floor for black pixels. Biased where light is rare.
     var pix = s.iadd(s.imul(py, w_u), px)
     var acc_base = s.iadd(accum_off, s.imul(pix, s.uint(UInt32(AAA_PT_ACCUM_WORDS))))
     var adaptive_on = s.logical_and(
@@ -442,12 +582,12 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True) -> List[UInt32]:
     var conv_var_v = s.fvar(s.float(0.0))
     s.begin_if(s.logical_and(adaptive_on, s.fgt(adaptive_tol, s.float(0.0))))
     var chk_n = _pt_sanitize_nonneg(s, s.load_float(b_hist, s.iadd(acc_base, s.uint(3))), Float32(1.0e12))
-    s.begin_if(s.fge(chk_n, s.float(8.0)))
+    s.begin_if(s.fge(chk_n, s.float(64.0)))
     var chk_m2 = _pt_sanitize_nonneg(s, s.load_float(b_hist, s.iadd(acc_base, s.uint(4))), Float32(1.0e24))
     var chk_ml = _pt_sanitize_nonneg(s, s.load_float(b_hist, s.iadd(acc_base, s.uint(5))), Float32(1.0e20))
     var chk_var = s.fdiv(chk_m2, s.fsub(chk_n, s.float(1.0)))
     var chk_sem2 = s.fdiv(chk_var, chk_n)
-    var tol2 = s.fmul(s.fmul(adaptive_tol, adaptive_tol), s.nmax(s.float(1.0), s.fmul(chk_ml, chk_ml)))
+    var tol2 = s.fmul(s.fmul(adaptive_tol, adaptive_tol), s.nmax(s.float(1.0e-4), s.fmul(chk_ml, chk_ml)))
     s.begin_if(s.flt(chk_sem2, tol2))
     s.store(sem_converged, s.uint(1))
     s.store(conv_var_v, chk_var)
@@ -699,10 +839,16 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True) -> List[UInt32]:
     var has_tlas = s.ine(s.bit_and(pt_flags, s.uint(UInt32(AAA_PT_FLAG_HAS_TLAS))), s.uint(0))
     var n_lights = s.load_word(b_clusters, s.uint(0))
 
+    # `bounce` counts scattering events against the budget. Glass interfaces only count as segments, so a
+    # path does not go black inside a goblet. `band` is the wavelength carried after a dispersive surface.
     var bounce = s.uvar(s.uint(0))
+    var segment = s.uvar(s.uint(0))
+    var band = s.uvar(s.uint(3))
     s.begin_loop()
     var b_cur = s.load_u(bounce)
-    s.break_if(s.uge(b_cur, max_bounces))
+    var seg = s.load_u(segment)
+    s.break_if(s.logical_or(s.uge(b_cur, max_bounces), s.uge(seg, s.iadd(max_bounces, s.uint(24)))))
+    var last_bounce = s.uge(s.iadd(b_cur, s.uint(1)), max_bounces)
 
     var cur_ox = s.load_f(ro_x); var cur_oy = s.load_f(ro_y); var cur_oz = s.load_f(ro_z)
     var cur_dx = s.load_f(rd_x); var cur_dy = s.load_f(rd_y); var cur_dz = s.load_f(rd_z)
@@ -763,10 +909,22 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True) -> List[UInt32]:
         s.store(g_unlit, gh.is_unlit)
         s.end_if()
 
+    # Rectangle lights crossed on the way to the hit (or to the sky)
+    s.begin_if(s.logical_and(s.ine(seg, s.uint(0)), s.ine(n_lights, s.uint(0))))
+    var seg_end = s.select_f(s.ieq(s.load_u(hit_flag), s.uint(0)), s.float(1.0e30), s.load_f(g_t))
+    var on_path = _pt_add_area_light_hits(
+        s, b_clusters, n_lights, (cur_ox, cur_oy, cur_oz), (cur_dx, cur_dy, cur_dz), seg_end,
+        s.load_u(prev_was_delta), s.load_f(prev_bsdf_pdf),
+    )
+    s.store(rad_r, s.fma(s.load_f(tp_r), on_path[0], s.load_f(rad_r)))
+    s.store(rad_g, s.fma(s.load_f(tp_g), on_path[1], s.load_f(rad_g)))
+    s.store(rad_b, s.fma(s.load_f(tp_b), on_path[2], s.load_f(rad_b)))
+    s.end_if()
+
     # Miss Branch -> Solid background (primary) or HDRI / Bruneton Sky + 3D Nubis Clouds
     s.begin_if(s.ieq(s.load_u(hit_flag), s.uint(0)))
     var bg_word = s.load_float(b_globals, s.uint(UInt32(AAA_BACKGROUND_WORD)))
-    var use_solid_bg = s.logical_and(s.ieq(b_cur, s.uint(0)), s.flt(bg_word, s.float(0.0)))
+    var use_solid_bg = s.logical_and(s.ieq(seg, s.uint(0)), s.flt(bg_word, s.float(0.0)))
     var miss_r = s.fvar(s.float(0.0))
     var miss_g = s.fvar(s.float(0.0))
     var miss_b = s.fvar(s.float(0.0))
@@ -796,7 +954,7 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True) -> List[UInt32]:
     var sr_c = _pt_sanitize_nonneg(s, sky_col[0])
     var sg_c = _pt_sanitize_nonneg(s, sky_col[1])
     var sb_c = _pt_sanitize_nonneg(s, sky_col[2])
-    s.begin_if(s.logical_and(s.ine(b_cur, s.uint(0)), s.fgt(firefly_clamp, s.float(0.0))))
+    s.begin_if(s.logical_and(s.ine(seg, s.uint(0)), s.fgt(firefly_clamp, s.float(0.0))))
     s.store(miss_r, s.nmin(sr_c, firefly_clamp))
     s.store(miss_g, s.nmin(sg_c, firefly_clamp))
     s.store(miss_b, s.nmin(sb_c, firefly_clamp))
@@ -809,7 +967,7 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True) -> List[UInt32]:
 
     # Power-heuristic Veach MIS against precomputed 64x32 HDRI Vose Alias Table on non-delta indirect bounces
     var miss_mis = s.fvar(s.float(1.0))
-    s.begin_if(s.logical_and(s.ine(b_cur, s.uint(0)), s.logical_and(s.ieq(s.load_u(prev_was_delta), s.uint(0)), s.fgt(ibl_int, s.float(1.0e-4)))))
+    s.begin_if(s.logical_and(s.ine(seg, s.uint(0)), s.logical_and(s.ieq(s.load_u(prev_was_delta), s.uint(0)), s.fgt(ibl_int, s.float(1.0e-4)))))
     var pdf_env = _pt_env_alias_pdf(s, b_hist, env_alias_off, cur_dx, cur_dy, cur_dz)
     s.store(miss_mis, _pt_mis_power2(s, s.load_f(prev_bsdf_pdf), pdf_env))
     s.end_if()
@@ -830,7 +988,7 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True) -> List[UInt32]:
     var metal = s.load_f(g_metal)
     var em_r = s.load_f(g_er); var em_g = s.load_f(g_eg); var em_b = s.load_f(g_eb)
 
-    s.begin_if(s.ieq(b_cur, s.uint(0)))
+    s.begin_if(s.ieq(seg, s.uint(0)))
     s.store(prim_t, h_t)
     s.store(prim_hit, s.uint(1))
     s.store(prim_hx, hx)
@@ -888,7 +1046,7 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True) -> List[UInt32]:
     var gi = s.load_u(gi_v)
     s.break_if(s.uge(gi, n_glass))
     var e_off = s.iadd(s.uint(UInt32(AAA_GLOBALS_GLASS_TABLE_WORD)), s.imul(gi, s.uint(UInt32(AAA_GLASS_ENTRY_WORDS))))
-    s.begin_if(s.ieq(s.load_word(b_globals, e_off), mat_id))
+    s.begin_if(s.ieq(s.bit_and(s.load_word(b_globals, e_off), s.uint(0xFFFF)), mat_id))
     s.store(g_entry, e_off)
     s.break_if(s.ieq(s.uint(1), s.uint(1)))
     s.end_if()
@@ -898,7 +1056,25 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True) -> List[UInt32]:
     var e_base = s.load_u(g_entry)
     s.begin_if(s.ine(e_base, s.uint(0xFFFFFFFF)))
     s.store(handled_glass, s.uint(1))
-    var ior = s.nmax(s.float(1.0), s.load_float(b_globals, s.iadd(e_base, s.uint(1))))
+    var ior_mid = s.load_float(b_globals, s.iadd(e_base, s.uint(1)))
+    var spread = s.fmul(
+        s.float_from_uint(s.shr(s.load_word(b_globals, e_base), s.uint(16))), s.float(AAA_GLASS_MAX_DISPERSION / 65535.0)
+    )
+    # The first dispersive surface commits the path to one of three wavelengths at three times the weight.
+    # Consecutive samples of a pixel take turns, so every multiple of three samples is balanced.
+    s.begin_if(s.logical_and(s.fgt(spread, s.float(0.0)), s.ieq(s.load_u(band), s.uint(3))))
+    var pick = s.umod(s.iadd(s.iadd(px, s.imul(py, s.uint(2))), sample_idx), s.uint(3))
+    s.store(band, pick)
+    s.store(tp_r, s.fmul(s.load_f(tp_r), s.select_f(s.ieq(pick, s.uint(0)), s.float(3.0), s.float(0.0))))
+    s.store(tp_g, s.fmul(s.load_f(tp_g), s.select_f(s.ieq(pick, s.uint(1)), s.float(3.0), s.float(0.0))))
+    s.store(tp_b, s.fmul(s.load_f(tp_b), s.select_f(s.ieq(pick, s.uint(2)), s.float(3.0), s.float(0.0))))
+    s.end_if()
+    # Cauchy index at 650, 532 and 460 nm around the authored mid-spectrum value.
+    var shift = s.select_f(
+        s.ieq(s.load_u(band), s.uint(0)), s.float(-0.494),
+        s.select_f(s.ieq(s.load_u(band), s.uint(2)), s.float(0.506), s.float(0.0)),
+    )
+    var ior = s.nmax(s.float(1.0), s.fma(spread, shift, ior_mid))
     var tint_r = s.load_float(b_globals, s.iadd(e_base, s.uint(2)))
     var tint_g = s.load_float(b_globals, s.iadd(e_base, s.uint(3)))
     var tint_b = s.load_float(b_globals, s.iadd(e_base, s.uint(4)))
@@ -920,15 +1096,14 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True) -> List[UInt32]:
 
     var eta = s.select_f(entering, s.fdiv(s.float(1.0), ior), ior)
     var cos_i = s.nclamp(s.fneg(emit_vec3_dot(s, cur_dx, cur_dy, cur_dz, nx, ny, nz)), s.float(0.0), s.float(1.0))
-    var r0_d = s.fdiv(s.fsub(ior, s.float(1.0)), s.fadd(ior, s.float(1.0)))
-    var f0_d = s.fmul(r0_d, r0_d)
-    var om_d = s.fsub(s.float(1.0), cos_i)
-    var om2_d = s.fmul(om_d, om_d)
-    var fres_d = s.fma(s.fsub(s.float(1.0), f0_d), s.fmul(s.fmul(om2_d, om2_d), om_d), f0_d)
-
     var sin2_t = s.fmul(s.fmul(eta, eta), s.nmax(s.float(0.0), s.fsub(s.float(1.0), s.fmul(cos_i, cos_i))))
     var k_snell = s.fsub(s.float(1.0), sin2_t)
     var is_tir = s.flt(k_snell, s.float(0.0))
+    # Unpolarized Fresnel reflectance, exact on both sides of the surface (`flint.prisma.optics.dielectric`).
+    var cos_t = s.fsqrt(s.nmax(s.float(0.0), k_snell))
+    var rs_d = s.fdiv(s.fsub(s.fmul(eta, cos_i), cos_t), s.nmax(s.float(1.0e-7), s.fadd(s.fmul(eta, cos_i), cos_t)))
+    var rp_d = s.fdiv(s.fsub(s.fmul(eta, cos_t), cos_i), s.nmax(s.float(1.0e-7), s.fadd(s.fmul(eta, cos_t), cos_i)))
+    var fres_d = s.nmin(s.float(1.0), s.fmul(s.float(0.5), s.fma(rs_d, rs_d, s.fmul(rp_d, rp_d))))
     var u_fres = _pt_rand_f01(s, rng)
     var do_refl = s.logical_or(is_tir, s.flt(u_fres, fres_d))
 
@@ -1019,6 +1194,9 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True) -> List[UInt32]:
         s.end_if()
     var v_sun = s.load_f(vis_sun)
     s.begin_if(s.fgt(v_sun, s.float(0.001)))
+    var sun_tr = (s.float(1.0), s.float(1.0), s.float(1.0))
+    if enable_ray_query:
+        sun_tr = _pt_glass_transmittance(s, tlas_var, b_instances, b_globals, (hx, hy, hz), (gnx, gny, gnz), l_sun, s.float(10000.0))
     var bsdf_s = emit_bsdf_eval_spv(
         s, nx, ny, nz, vx, vy, vz, l_sun[0], l_sun[1], l_sun[2],
         alb_r, alb_g, alb_b, f0_r, f0_g, f0_b, f90,
@@ -1028,16 +1206,10 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True) -> List[UInt32]:
         s.load_f(g_sssr), s.load_f(g_sssg), s.load_f(g_sssb),
         lut_a, lut_b,
     )
-    var h_sun = emit_vec3_normalize(s, s.fadd(vx, l_sun[0]), s.fadd(vy, l_sun[1]), s.fadd(vz, l_sun[2]))
-    var ndoth_s = s.nmax(s.float(0.0), emit_vec3_dot(s, nx, ny, nz, h_sun[0], h_sun[1], h_sun[2]))
-    var pdf_bsdf_sun = emit_bsdf_pdf_spv(s, ndotl_s, ndotv, ndoth_s, rough, p_spec, s.load_f(g_cc), s.load_f(g_ccr))
-    var omega_sun = s.nmax(s.float(1.0e-5), s.fmul(s.float(3.14159265), s.fmul(s_rad_cone, s_rad_cone)))
-    var pdf_sun = s.fdiv(s.float(1.0), omega_sun)
-    var mis_sun = s.select_f(s.fgt(s_rad_cone, s.float(0.001)), _pt_mis_power2(s, pdf_sun, pdf_bsdf_sun), s.float(1.0))
-    var w_sun = s.fmul(v_sun, mis_sun)
-    s.store(rad_r, s.fma(s.fmul(s.load_f(tp_r), w_sun), s.fmul(bsdf_s[0], sun_r), s.load_f(rad_r)))
-    s.store(rad_g, s.fma(s.fmul(s.load_f(tp_g), w_sun), s.fmul(bsdf_s[1], sun_g), s.load_f(rad_g)))
-    s.store(rad_b, s.fma(s.fmul(s.load_f(tp_b), w_sun), s.fmul(bsdf_s[2], sun_b), s.load_f(rad_b)))
+    # Full weight: scattered rays that miss do not collect the sun's irradiance, so nothing complements a MIS share.
+    s.store(rad_r, s.fma(s.fmul(s.load_f(tp_r), s.fmul(v_sun, sun_tr[0])), s.fmul(bsdf_s[0], sun_r), s.load_f(rad_r)))
+    s.store(rad_g, s.fma(s.fmul(s.load_f(tp_g), s.fmul(v_sun, sun_tr[1])), s.fmul(bsdf_s[1], sun_g), s.load_f(rad_g)))
+    s.store(rad_b, s.fma(s.fmul(s.load_f(tp_b), s.fmul(v_sun, sun_tr[2])), s.fmul(bsdf_s[2], sun_b), s.load_f(rad_b)))
     s.end_if()
     s.end_if()
 
@@ -1095,6 +1267,7 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True) -> List[UInt32]:
     var l_vy = s.load_float(b_clusters, s.iadd(l_off, s.uint(13)))
     var l_vz = s.load_float(b_clusters, s.iadd(l_off, s.uint(14)))
     var is_area_l = s.uge(l_kind, s.uint(UInt32(AAA_LIGHT_LTC_RECT)))
+    var is_rect_l = s.ieq(l_kind, s.uint(UInt32(AAA_LIGHT_LTC_RECT)))
     var spx = s.fvar(lpx); var spy = s.fvar(lpy); var spz = s.fvar(lpz)
     var area_l = s.fvar(s.float(0.01))
     s.begin_if(is_area_l)
@@ -1116,7 +1289,7 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True) -> List[UInt32]:
     var inv_dl = s.fdiv(s.float(1.0), d_l)
     var ldx = s.fmul(rel_x, inv_dl); var ldy = s.fmul(rel_y, inv_dl); var ldz = s.fmul(rel_z, inv_dl)
     var ndotl_l = emit_vec3_dot(s, nx, ny, nz, ldx, ldy, ldz)
-    var try_light = s.logical_or(s.fgt(ndotl_l, s.float(0.0)), is_area_l)
+    var try_light = s.logical_or(s.fgt(ndotl_l, s.float(0.0)), s.logical_and(is_area_l, s.logical_not(is_rect_l)))
     s.begin_if(try_light)
     var vis_l = s.fvar(s.float(1.0))
     if enable_ray_query:
@@ -1130,20 +1303,59 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True) -> List[UInt32]:
         s.store(vis_l, lvis)
         s.end_if()
     var v_l = s.load_f(vis_l)
-    s.begin_if(s.fgt(v_l, s.float(0.001)))
+    s.begin_if(s.logical_and(is_rect_l, s.fgt(v_l, s.float(0.001))))
+    # Rectangle: evaluate the material toward the sampled point and share the estimate with scattered rays
+    # that cross the light. Glass blocks this ray, since the scattered path also carries the light it bends.
+    var clear_l = s.fvar(s.float(1.0))
+    if enable_ray_query:
+        var gvis = emit_rt_shadow_query(
+            s, tlas_var, hx, hy, hz, gnx, gny, gnz,
+            ldx, ldy, ldz, s.nmax(s.float(0.01), s.fsub(d_l, s.float(0.02))), cull_mask=AAA_RT_MASK_GLASS,
+        )
+        s.store(clear_l, gvis)
+    var lm = emit_vec3_cross(s, l_ux, l_uy, l_uz, l_vx, l_vy, l_vz)
+    var l_dn = s.fneg(emit_vec3_dot(s, ldx, ldy, ldz, lm[0], lm[1], lm[2]))
+    var two_sided = s.fgt(s.load_float(b_clusters, s.iadd(l_off, s.uint(11))), s.float(0.5))
+    var l_area = s.fmul(s.float(4.0), s.select_f(two_sided, s.fabs(l_dn), s.nmax(s.float(0.0), l_dn)))
+    s.begin_if(s.logical_and(s.fgt(l_area, s.float(0.0)), s.fgt(s.load_f(clear_l), s.float(0.0))))
+    var bsdf_l = emit_bsdf_eval_spv(
+        s, nx, ny, nz, vx, vy, vz, ldx, ldy, ldz,
+        alb_r, alb_g, alb_b, f0_r, f0_g, f0_b, f90,
+        rough, metal,
+        s.load_f(g_cc), s.load_f(g_ccr),
+        s.load_f(g_shr), s.load_f(g_shg), s.load_f(g_shb), s.load_f(g_sh_rgh),
+        s.load_f(g_sssr), s.load_f(g_sssg), s.load_f(g_sssb),
+        lut_a, lut_b,
+    )
+    var h_rl = emit_vec3_normalize(s, s.fadd(vx, ldx), s.fadd(vy, ldy), s.fadd(vz, ldz))
+    var ndoth_rl = s.nmax(s.float(0.0), emit_vec3_dot(s, nx, ny, nz, h_rl[0], h_rl[1], h_rl[2]))
+    var pdf_scatter = emit_bsdf_pdf_spv(s, ndotl_l, ndotv, ndoth_rl, rough, p_spec, s.load_f(g_cc), s.load_f(g_ccr))
+    var pdf_point = s.fdiv(d2_l, s.nmax(s.float(1.0e-12), s.fmul(l_area, fn_lights)))
+    var mis_rl = s.select_f(last_bounce, s.float(1.0), _pt_mis_power2(s, pdf_point, pdf_scatter))
+    var cdx = s.fsub(lpx, hx); var cdy = s.fsub(lpy, hy); var cdz = s.fsub(lpz, hz)
+    var l_win = _pt_light_window(s, emit_vec3_dot(s, cdx, cdy, cdz, cdx, cdy, cdz), s.load_float(b_clusters, s.iadd(l_off, s.uint(3))))
+    var w_rl = s.fmul(s.fmul(s.fmul(s.load_f(clear_l), v_l), s.fmul(mis_rl, ris_w)), s.fmul(l_win, s.fdiv(l_area, d2_l)))
+    s.store(rad_r, s.fma(s.fmul(s.load_f(tp_r), w_rl), s.fmul(bsdf_l[0], s.load_float(b_clusters, s.iadd(l_off, s.uint(4)))), s.load_f(rad_r)))
+    s.store(rad_g, s.fma(s.fmul(s.load_f(tp_g), w_rl), s.fmul(bsdf_l[1], s.load_float(b_clusters, s.iadd(l_off, s.uint(5)))), s.load_f(rad_g)))
+    s.store(rad_b, s.fma(s.fmul(s.load_f(tp_b), w_rl), s.fmul(bsdf_l[2], s.load_float(b_clusters, s.iadd(l_off, s.uint(6)))), s.load_f(rad_b)))
+    s.end_if()
+    s.end_if()
+    s.begin_if(s.logical_and(s.logical_not(is_rect_l), s.fgt(v_l, s.float(0.001))))
+    var l_tr = (s.float(1.0), s.float(1.0), s.float(1.0))
+    if enable_ray_query:
+        l_tr = _pt_glass_transmittance(
+            s, tlas_var, b_instances, b_globals, (hx, hy, hz), (gnx, gny, gnz), (ldx, ldy, ldz),
+            s.nmax(s.float(0.01), s.fsub(d_l, s.float(0.02))),
+        )
     var l_col = emit_eval_single_cluster_light(
         s, b_clusters, ltc_lut, li, hx, hy, hz, nx, ny, nz, vx, vy, vz, ndotv,
         alb_r, alb_g, alb_b, f0_r, f0_g, f0_b, f90, lut_a, lut_b, rough, metal,
     )
-    var h_loc = emit_vec3_normalize(s, s.fadd(vx, ldx), s.fadd(vy, ldy), s.fadd(vz, ldz))
-    var ndoth_l = s.nmax(s.float(0.0), emit_vec3_dot(s, nx, ny, nz, h_loc[0], h_loc[1], h_loc[2]))
-    var pdf_bsdf_l = emit_bsdf_pdf_spv(s, s.nmax(s.float(0.0), ndotl_l), ndotv, ndoth_l, rough, p_spec, s.load_f(g_cc), s.load_f(g_ccr))
-    var pdf_area = s.fdiv(d2_l, s.nmax(s.float(1.0e-4), s.fmul(ris_w, s.load_f(area_l))))
-    var mis_l = s.select_f(is_area_l, _pt_mis_power2(s, pdf_area, pdf_bsdf_l), s.float(1.0))
-    var w_l = s.fmul(s.fmul(v_l, mis_l), ris_w)
-    s.store(rad_r, s.fma(s.fmul(s.load_f(tp_r), w_l), l_col[0], s.load_f(rad_r)))
-    s.store(rad_g, s.fma(s.fmul(s.load_f(tp_g), w_l), l_col[1], s.load_f(rad_g)))
-    s.store(rad_b, s.fma(s.fmul(s.load_f(tp_b), w_l), l_col[2], s.load_f(rad_b)))
+    # Points, spots and tubes have no surface a scattered ray can hit, so light sampling keeps full weight.
+    var w_l = s.fmul(v_l, ris_w)
+    s.store(rad_r, s.fma(s.fmul(s.load_f(tp_r), s.fmul(w_l, l_tr[0])), l_col[0], s.load_f(rad_r)))
+    s.store(rad_g, s.fma(s.fmul(s.load_f(tp_g), s.fmul(w_l, l_tr[1])), l_col[1], s.load_f(rad_g)))
+    s.store(rad_b, s.fma(s.fmul(s.load_f(tp_b), s.fmul(w_l, l_tr[2])), l_col[2], s.load_f(rad_b)))
     s.end_if()
     s.end_if()
     s.end_if()
@@ -1165,6 +1377,7 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True) -> List[UInt32]:
             s, tlas_var, hx, hy, hz, gnx, gny, gnz,
             l_env[0], l_env[1], l_env[2], s.float(10000.0),
             b_verts=b_verts, b_indices=b_indices, b_instances=b_instances, b_materials=b_materials, bindless_arr=bindless_arr,
+            cull_mask=0xFF,
         )
         s.store(vis_e, evis)
         s.end_if()
@@ -1187,7 +1400,7 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True) -> List[UInt32]:
     var ndoth_e = s.nmax(s.float(0.0), emit_vec3_dot(s, nx, ny, nz, h_env[0], h_env[1], h_env[2]))
     var pdf_bsdf_e = emit_bsdf_pdf_spv(s, ndotl_e, ndotv, ndoth_e, rough, p_spec, s.load_f(g_cc), s.load_f(g_ccr))
     var pdf_nee_e = l_env[3]
-    var mis_e = _pt_mis_power2(s, pdf_nee_e, pdf_bsdf_e)
+    var mis_e = s.select_f(last_bounce, s.float(1.0), _pt_mis_power2(s, pdf_nee_e, pdf_bsdf_e))
     var w_e = s.fdiv(s.fmul(v_e, mis_e), pdf_nee_e)
     s.store(rad_r, s.fma(s.fmul(s.load_f(tp_r), w_e), s.fmul(bsdf_e[0], er_n), s.load_f(rad_r)))
     s.store(rad_g, s.fma(s.fmul(s.load_f(tp_g), w_e), s.fmul(bsdf_e[1], eg_n), s.load_f(rad_g)))
@@ -1197,7 +1410,7 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True) -> List[UInt32]:
     s.end_if()
 
     # Stop if no remaining bounces
-    s.break_if(s.uge(s.iadd(b_cur, s.uint(1)), max_bounces))
+    s.break_if(last_bounce)
 
     # Unified 3-Lobe Indirect BSDF Importance Sampling (Clearcoat GGX-VNDF + Base Specular GGX-VNDF + Cosine Diffuse)
     # Matches exact mixture probabilities in `emit_bsdf_pdf_spv`: `w_cc = clamp(cc_w, 0, 1) * 0.25`.
@@ -1266,7 +1479,8 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True) -> List[UInt32]:
     s.end_if()
     s.end_if()  # end opaque PBR branch (`handled_glass == 0`)
 
-    s.store(bounce, s.iadd(b_cur, s.uint(1)))
+    s.store(bounce, s.iadd(b_cur, s.select_u(s.ieq(s.load_u(handled_glass), s.uint(0)), s.uint(1), s.uint(0))))
+    s.store(segment, s.iadd(seg, s.uint(1)))
     s.end_loop()
 
     # Progressive accumulation + exact online Welford `M2` luminance variance in `BIND_AAA_HISTORY` (`AAA_PT_ACCUM_WORDS = 6`)

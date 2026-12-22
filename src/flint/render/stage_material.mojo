@@ -246,6 +246,7 @@ struct StageMaterial(Copyable, Movable):
         ior: Float32 = 1.5,
         opacity: Float32 = 0.08,
         density: Float32 = 0.6,
+        dispersion: Float32 = 0.0,
     ) -> StageMaterial:
         var out = StageMaterial()
         out.kind = STAGE_MAT_GLASS
@@ -256,6 +257,7 @@ struct StageMaterial(Copyable, Movable):
             opacity=opacity,
             density=density,
             roughness=roughness,
+            dispersion=dispersion,
         )
         out.asset = MaterialAsset(base_color=out.glass_params.tint, roughness=out.glass_params.roughness, metallic=0.0)
         out.asset.opacity = max(Float32(0.25), min(Float32(1.0), out.glass_params.opacity))
@@ -496,6 +498,7 @@ def stage_material_signature(mat: StageMaterial) -> UInt64:
         w.f32(mat.glass_params.opacity)
         w.f32(mat.glass_params.density)
         w.f32(mat.glass_params.roughness)
+        w.f32(mat.glass_params.dispersion)
     elif mat.kind == STAGE_MAT_CEL:
         w.vec3(mat.cel_params.sss_shadow_tint)
         w.integer(mat.cel_params.sss_tex)

@@ -3682,7 +3682,9 @@ struct FlintAaaVulkanRenderer(Movable):
         self.cached_req_depth = VkMemReq()
         self.cached_req_tsr4_cur = VkMemReq()
         self.cached_req_tsr4_meta = VkMemReq()
-        self.pt_adaptive_sem_tol = Float32(0.015)
+        # Relative standard error at which a pixel may stop early. Off: the requested samples are always taken,
+        # because a pixel whose first samples all miss a small light looks converged while it is only dark.
+        self.pt_adaptive_sem_tol = Float32(0.0)
         self.layout_pt_env_alias = 0
         self.pt_env_alias_words = List[UInt32]()
         self.pt_env_alias_dirty = False
@@ -17737,6 +17739,11 @@ struct FlintAaaVulkanRenderer(Movable):
             h = Self._pt_mix_vec3(h, mat.emissive)
             h = Self._pt_mix_f32(h, mat.opacity)
             h = Self._pt_mix_f32(h, mat.alpha_cutoff)
+        for glass in self.glass_materials:
+            h = Self._pt_mix_vec3(h, glass.tint)
+            h = Self._pt_mix_f32(h, glass.ior)
+            h = Self._pt_mix_f32(h, glass.density)
+            h = Self._pt_mix_f32(h, glass.dispersion)
         return h
 
     def render_frame(mut self, capture_readback: Bool = False, force_readback: Bool = False) -> Bool:

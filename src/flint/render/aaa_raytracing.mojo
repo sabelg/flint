@@ -942,9 +942,12 @@ def emit_rt_shadow_query(
     b_instances: UInt32 = 0,
     b_materials: UInt32 = 0,
     bindless_arr: Tuple[UInt32, UInt32] = (0, 0),
+    cull_mask: UInt32 = AAA_RT_MASK_OPAQUE,
 ) -> UInt32:
     """Traces an inline `SPV_KHR_ray_query` shadow occlusion ray (`1.0` = unoccluded, `0.0` = occluded).
-    Supports candidate alpha-cutout confirmation when bindless buffers are supplied!"""
+    Supports candidate alpha-cutout confirmation when bindless buffers are supplied!
+    The default `cull_mask` lets glass through. Pass `0xFF` when another estimator carries the light
+    that crosses glass."""
     var rq = s.ray_query_var()
     var bias = s.float(0.004)
     var ro = s.vec3(s.fma(nx, bias, ox), s.fma(ny, bias, oy), s.fma(nz, bias, oz))
@@ -954,7 +957,7 @@ def emit_rt_shadow_query(
         rq,
         tlas_var,
         s.uint(rflags),
-        s.uint(AAA_RT_MASK_OPAQUE),
+        s.uint(cull_mask),
         ro,
         s.float(0.002),
         rd,
