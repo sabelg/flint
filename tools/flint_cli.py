@@ -1176,7 +1176,7 @@ COMMAND_REGISTRY: Tuple[Dict[str, str], ...] = (
     {"name": "visualize", "handler": "native", "category": "Creative & Procedural Tools", "usage": "visualize <presets|route|qa|export-html>", "summary": "3D CAD cutaways, QA gate & offline HTML5 explainers"},
     {"name": "cad", "handler": "native", "category": "Creative & Procedural Tools", "usage": "cad <presets|measure|validate|boolean|export-step>", "summary": "Exact B-Rep solids, planar BSP CSG & STEP AP214 export"},
     {"name": "dxf", "handler": "native", "category": "Creative & Procedural Tools", "usage": "dxf <inspect|export|diff|extrude|viewer|ortho>", "summary": "ASCII DXF inspect/diff, B-Rep extrude, orthographic projection & CAD HTML viewer"},
-    {"name": "unrender", "handler": "native", "category": "Creative & Procedural Tools", "usage": "unrender <camera|residuals|walk-clearance|fit|certify> [options]", "summary": "Inverse-rendering camera VP solver, residuals, walk-clearance, PBR fit & asset certification"},
+    {"name": "unrender", "handler": "native", "category": "Creative & Procedural Tools", "usage": "unrender <camera|multiview|reconstruct|residuals|walk-clearance|fit|certify> [options]", "summary": "Inverse-rendering camera VP solver, residuals, walk-clearance, PBR fit & asset certification"},
     {"name": "rig", "handler": "native", "category": "Creative & Procedural Tools", "usage": "rig <spec|eval|inertia|contact-sheet>", "summary": "Rig-Pipe DSL, SDLS/FABRIK IK, inertia & contact sheet"},
     {"name": "game", "handler": "native", "category": "Creative & Procedural Tools", "usage": "game <list|verify|arena>", "summary": "Dual Human/RL AgentEnv verifier & AI Practice Arena"},
     {"name": "meshqa", "handler": "native", "category": "Creative & Procedural Tools", "usage": "meshqa <analyze|repair|prompts|scale|auth-test>", "summary": "Mesh QA/repair, expert 3D prompts, scale & MCP auth"},
@@ -5812,9 +5812,22 @@ def _cmd_dxf(argv: Sequence[str]) -> int:
 
 
 def _cmd_unrender(argv: Sequence[str]) -> int:
-    """Pure-Mojo inverse-rendering CLI (`flint unrender <camera|residuals|walk-clearance|fit|certify>`) backed by `tools/unrender_tool.mojo`."""
+    """Pure-Mojo inverse-rendering CLI (`flint unrender <camera|multiview|reconstruct|residuals|walk-clearance|fit|certify>`) backed by `tools/unrender_tool.mojo`."""
+    if argv and argv[0] == "reconstruct":
+        if __package__:
+            from . import reconstruct
+        else:
+            import reconstruct
+        return reconstruct.run(argv[1:], ROOT, _resolve_mojo_env, _compile_mojo_incremental, _newest_mojo_mtime)
+    if argv and argv[0] == "multiview":
+        if __package__:
+            from . import unrender_views
+        else:
+            import unrender_views
+        return unrender_views.run(argv[1:], ROOT, _resolve_mojo_env, _compile_mojo_incremental, _newest_mojo_mtime)
     p = argparse.ArgumentParser(
         prog="flint unrender",
+        epilog="Use flint unrender multiview --help for landmark surveys or flint unrender reconstruct --help for dense surface capture.",
         description="Inverse-rendering camera VP solver, spatial residuals, walk-clearance audit, closed-loop PBR fit & asset certification.",
     )
     p.add_argument(

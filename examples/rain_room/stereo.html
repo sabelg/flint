@@ -1,0 +1,79 @@
+<style>
+#soundDock{position:fixed;left:max(var(--edge),env(safe-area-inset-left));top:calc(max(27px,env(safe-area-inset-top)) + 58px);width:min(310px,calc(100vw - 2 * var(--edge)));border:var(--line);border-radius:17px;color:#fff7e8;background:#171b1af0;backdrop-filter:blur(22px);box-shadow:0 10px 38px #06090532}
+#soundDock [hidden],#soundDock[hidden],body:has(#menu:not([hidden])) #soundDock,body:has(#pcOptions:not([hidden])) #soundDock{display:none}
+#transport{display:flex;align-items:center;gap:1px;padding:7px 8px 7px 9px}
+#mixOpen{display:flex;align-items:center;gap:9px;flex:1;text-align:left;min-width:0}
+#pressing{display:block;width:30px;height:30px;flex-shrink:0;border-radius:50%;border:1px solid #ffffff28;background:radial-gradient(circle,#131916 0 5%,var(--wax,#db9657) 6% 32%,transparent 34%),repeating-radial-gradient(circle,#242423 0 1px,#0e1011 1px 2px);position:relative}
+#pressing:after{content:"";position:absolute;top:10px;left:16px;width:3px;height:3px;border-radius:50%;background:#fff4da}
+#now{display:block;min-width:0;padding-right:4px}
+#now small{display:flex;align-items:center;gap:5px;color:#efcc95;font-size:10px}
+#now small svg{width:11px;height:11px}
+#trackTitle{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;margin:3px 0 1px}
+#transport .key{display:grid;place-items:center;width:31px;height:34px;border-radius:50%}
+#transport .key svg{width:17px;height:17px}
+#transport #spin{color:#2c2118;background:#f5d6a3;width:34px}
+#transport .key:hover,#mixer button:hover{color:#ffc477}
+#transport #spin:hover{background:#ffebc8}
+#mixer{padding:0 14px 12px;border-top:var(--line);max-height:calc(100dvh - 221px);overflow:auto}
+#mixer label{font-size:12px;display:flex;align-items:center;justify-content:space-between;gap:8px;padding-top:13px}
+#mixer input{width:48%;margin:0;accent-color:#f4cb8e;cursor:pointer}
+#mixActions{display:flex;justify-content:space-between;padding-top:15px;gap:10px}
+#mixActions button{font-size:12px;color:#f2d2a5}
+#soundHint{position:fixed;bottom:104px;left:50%;transform:translateX(-50%);font-size:13px;border:var(--line);background:#131818df;border-radius:30px;padding:9px 16px;pointer-events:none;text-align:center;max-width:80vw;width:max-content;color:#fff0d8}
+#soundHint:empty,body:has(#menu:not([hidden])) #soundHint,body:has(#pcOptions:not([hidden])) #soundHint{display:none}
+#spin[aria-pressed=true] .playIcon,#spin[aria-pressed=false] .pauseIcon{display:none}
+#view.device{cursor:pointer}
+@media(pointer:coarse),(max-width:760px){
+ #soundDock{top:calc(max(19px,env(safe-area-inset-top)) + 49px)}
+ #soundHint{top:calc(max(19px,env(safe-area-inset-top)) + 52px);bottom:auto;font-size:12px}
+ #soundDock:not([hidden]) ~ #soundHint{top:calc(max(19px,env(safe-area-inset-top)) + 110px)}
+ #soundDock:has(#mixer:not([hidden])) ~ #soundHint{display:none}
+}
+@media(max-height:500px){#soundDock{width:min(292px,45vw)}#soundHint{display:none}#mixer{max-height:calc(100dvh - 158px)}body:has(#mixer:not([hidden])) #pad{visibility:hidden}}
+#windowRow{display:flex;align-items:center;justify-content:space-between;font-size:12px;margin-top:11px;padding-top:10px;border-top:var(--line)}
+#mixWindow{padding:5px 0 5px 12px;color:#ffdba0}
+#stormRow{display:flex;align-items:center;gap:12px;margin-top:12px;padding:11px 0 1px;border-top:var(--line)}
+#stormRow label{padding:0;justify-content:flex-start;flex:1;cursor:pointer}
+#stormRow input{width:16px;height:16px}
+#strikeNow{color:#ffdba0;display:flex;gap:4px;align-items:center;font-size:12px;min-height:26px}
+#strikeNow svg{width:15px;height:17px}
+#strikeNow:hover{color:#fff}
+#windowSwitch{position:fixed;bottom:calc(103px + env(safe-area-inset-bottom));right:max(var(--edge),env(safe-area-inset-right));display:flex;align-items:center;gap:10px;min-height:44px;padding:0 16px;border:var(--line);border-radius:24px;background:#131c1cd9;backdrop-filter:blur(14px);color:#ffebca;font-size:13px}
+#windowSwitch:hover{background:#313633e8}
+#windowSwitch[hidden],body:has(#menu:not([hidden]),#pcOptions:not([hidden]),#mixer:not([hidden])) #windowSwitch{display:none}
+#windowSwitch.open .shut,#windowSwitch:not(.open) .apart{display:none}
+@media(pointer:coarse),(max-width:760px){
+ #windowSwitch{bottom:calc(158px + env(safe-area-inset-bottom))}
+ #windowSwitch kbd{display:none}
+}
+@media(max-height:500px) and (min-width:540px){#windowSwitch{bottom:calc(86px + env(safe-area-inset-bottom))}}
+</style>
+<button id="windowSwitch" class="hud" title="Open window · O" aria-keyshortcuts="o" hidden>
+  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3h18v17H3zm-2 18h22"/><path class="shut" d="M12 3v17M9 10v3m6-3v3"/><path class="apart" d="M7 3v17M17 3v17"/></svg>
+  <span id="windowAction">Open window</span><kbd aria-hidden="true">O</kbd>
+</button>
+<div id="soundDock" class="hud" hidden>
+  <div id="transport">
+    <button id="mixOpen" aria-label="Sound mixer" aria-controls="mixer" aria-expanded="false" title="Sound mixer">
+      <span id="pressing"></span>
+      <span id="now"><small><span id="sourceLabel">Room sound</span><svg viewBox="0 0 16 16"><path d="m3 6 5 5 5-5"/></svg></small><span id="trackTitle"></span></span>
+    </button>
+    <button class="key" id="previousSide" title="Previous record" aria-label="Previous record"><svg viewBox="0 0 24 24"><path d="M5 5v14m14-13-10 6 10 6z"/></svg></button>
+    <button class="key" id="spin" aria-label="Play record" title="Play record · E" aria-pressed="false"><svg viewBox="0 0 24 24"><path class="playIcon" fill="currentColor" d="M7 4v16l12-8z"/><path class="pauseIcon" stroke-width="4" d="M8 5v14m8-14v14"/></svg></button>
+    <button class="key" id="nextSide" title="Next record · N" aria-label="Next record"><svg viewBox="0 0 24 24"><path d="M19 5v14M5 6l10 6-10 6z"/></svg></button>
+  </div>
+  <div id="mixer" hidden>
+    <label>Rain<input id="rainLevel" type="range" min="0" max="100" value="78"></label>
+    <label title="Wind comes through the open window">Wind<input id="windLevel" type="range" min="0" max="100" value="62"></label>
+    <label>Thunder<input id="thunderLevel" type="range" min="0" max="100" value="49"></label>
+    <label>Wall clock<input id="clockLevel" type="range" min="0" max="100" value="55"></label>
+    <label>Stereo<input id="musicLevel" type="range" min="0" max="100" value="72"></label>
+    <div id="windowRow"><span id="windowState">Window closed</span><button id="mixWindow">Open window</button></div>
+    <div id="stormRow">
+      <label><input type="checkbox" id="lightning">Thunderstorm</label>
+      <button id="strikeNow" title="Trigger lightning and thunder · B"><svg viewBox="0 0 24 24"><path d="M14 2 4 14h7l-1 8 10-13h-7z"/></svg>Strike now</button>
+    </div>
+    <div id="mixActions"><button id="onlyRain">Rain only</button><button id="tickSwitch">Mute clock</button><button id="mixDone">Done</button></div>
+  </div>
+</div>
+<div id="soundHint" class="hud" role="status"></div>

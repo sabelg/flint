@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Jiuzhai · Bamboo raft</title>
+<style>
+:root{color-scheme:dark;font-family:"DM Sans",system-ui,sans-serif;background:#101a18;color:#f3edde}*{box-sizing:border-box}body{margin:0}main{min-height:100svh;display:flex;flex-direction:column;justify-content:center}header,footer{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px clamp(14px,3vw,50px);flex-wrap:wrap}header{align-items:baseline}h1{font:normal clamp(20px,2.5vw,38px)/1.12 "Baskervville",Georgia,serif;margin:0}button,a{color:inherit;font:inherit}button{border:1px solid #647770;background:#23352f;padding:9px 13px;min-height:42px;border-radius:5px;cursor:pointer}button[aria-pressed=true],button:hover{background:#d4e1cb;color:#15281e}button:focus-visible,a:focus-visible,canvas:focus-visible{outline:3px solid #dfb77e;outline-offset:2px}button:disabled{opacity:.45;cursor:wait}nav,.actions{display:flex;flex-wrap:wrap;gap:5px;align-items:center}figure{margin:0;position:relative;width:100%;height:min(72svh,42.02vw);background:#182421}canvas{width:100%;height:100%;display:block;touch-action:none;cursor:grab}canvas:active{cursor:grabbing}#notice{position:absolute;inset:0;align-content:center;margin:0;text-align:center;background:#16201ed9}#notice[hidden]{display:none}small{color:#bac9c2}a{text-underline-offset:3px}.actions button{background:transparent}.actions button:hover{color:white;background:#34493e}footer div{display:flex;gap:12px;align-items:center}footer small{font-size:13px}footer a{font-size:14px}#source{color:#c7d4cb}button{font-size:14px}@media(max-width:650px){main{justify-content:flex-start}header{padding-block:20px 12px}figure{height:min(58svh,110vw)}footer{gap:14px}header nav{width:100%}footer small{width:100%}.actions{flex-wrap:wrap}}@media(max-height:550px) and (min-aspect-ratio:1.3){header,footer{padding-block:4px}button{min-height:34px;padding:4px 9px}figure{height:calc(100svh - 89px)}}
+</style>
+<main><header><h1>Jiuzhai · Bamboo raft</h1><nav aria-label="Camera views"></nav></header>
+<figure><canvas tabindex="0" aria-label="3D lake reconstruction. Drag to shift the camera. Use the wheel or pinch to zoom. Arrow keys move the camera."></canvas><p id="notice" role="status">Opening the lake…</p></figure>
+<footer><div class="actions"><button id="play" aria-pressed="false">Drift</button><button id="home">Match camera</button><button id="shelter" aria-pressed="false" hidden>Rain cover</button><a id="model" download>Save this GLB</a></div><small>Drag to look · Scroll or pinch to zoom · <a id="source" href="https://x.com/YFeng2022/status/2129555894660899090">Original footage</a></small></footer></main>
+<script id="catalog" type="application/json">__CATALOG__</script>
+<!--PACKED-->
+<script>
+'use strict';
+const shots=JSON.parse(document.querySelector('#catalog').textContent), canvas=document.querySelector('canvas');
+const notice=document.querySelector('#notice'), nav=document.querySelector('nav'), play=document.querySelector('#play');
+const gl=canvas.getContext('webgl2',{alpha:false,antialias:false,preserveDrawingBuffer:true});
+let yaw=-.72,pitch=.52,covered=false;
+let active=null, current=-1, request=0, drift=false, start=0, dx=0,dy=0,zoom=1,queued=false, downloadUrl='';
+const clamp=(n,a,b)=>Math.max(a,Math.min(n,b));
+function problem(e){notice.hidden=false;notice.textContent='The scene could not open. '+e.message}
+function compile(type,source){
+ const shader=gl.createShader(type); gl.shaderSource(shader,source);gl.compileShader(shader);
+ if(!gl.getShaderParameter(shader,gl.COMPILE_STATUS))throw Error(gl.getShaderInfoLog(shader));return shader
+}
+let prog,uniform={};
+function setup(){
+ if(!gl)throw Error('This browser needs WebGL 2.');
+ const vs=compile(gl.VERTEX_SHADER,`#version 300 es
+ layout(location=0) in vec3 pos;layout(location=1) in vec2 texcoord;layout(location=2) in vec3 normal;layout(location=3) in vec4 vertexColor;
+ uniform mat3 rotation;uniform vec3 translation;uniform vec2 shift;uniform vec2 focal;
+ uniform float pivot;uniform vec2 clipZ;uniform float isModel;out vec2 uv;out vec3 N;out vec3 P;out vec3 tint;
+ void main(){
+ N=normal;P=pos;tint=vertexColor.rgb;vec3 p=rotation*(pos-vec3(0.,.64*isModel,0.))+translation;float d=-p.z;
+ p.xy-=shift*(1.-d/pivot);
+ gl_Position=vec4(p.xy*focal,clipZ.x*d-clipZ.y,d);uv=texcoord;}`);
+ const fs=compile(gl.FRAGMENT_SHADER,`#version 300 es
+ precision highp float;uniform sampler2D plate;uniform float time;uniform float water;uniform float storm;
+ float noiseAt(vec2 p){return fract(sin(dot(p,vec2(53.315,73.172)))*3149.197);}
+ float rainRipple(vec2 p){
+   vec2 cell=floor(p);float seed=noiseAt(cell);vec2 delta=fract(p)-(.2+.6*vec2(seed,noiseAt(cell+17.)));
+   float life=fract(time*(.72+.46*seed)+noiseAt(cell+3.));
+   float edge=length(delta)-.3*life;
+   float slope=sin(94.*edge)*exp(-35.*abs(edge));
+   return slope*smoothstep(.02,.13,life)*(1.-smoothstep(.5,.94,life));
+ }
+ uniform float isModel;in vec2 uv;in vec3 N;in vec3 P;in vec3 tint;out vec4 outputColor;void main(){vec2 sampleUV=uv;
+ vec2 lake=P.xz;
+ float visibility=1.-smoothstep(.012,.12,max(fwidth(lake.x),fwidth(lake.y)));
+ float caustic=0.,rings=0.;
+ if(water>.5){
+   vec2 wave=vec2(sin(dot(lake,vec2(5.7,8.9))+1.5*time),sin(dot(lake,vec2(-8.1,4.5))-1.12*time));
+   rings=rainRipple(lake*4.)+.55*rainRipple(lake*6.8+vec2(7.,19.));
+   sampleUV+=visibility*vec2(.00047,.00073)*(mix(wave,vec2(rings),storm));
+   vec2 q=lake*6.2+wave*.53;
+   caustic=pow(max(0.,1.-.92*abs(sin(q.x+sin(q.y+.43*time))+sin(.93*q.y-.51*time))),12.);
+ }
+ vec3 color=texture(plate,sampleUV).rgb;
+ color+=water*visibility*mix(vec3(.064,.073,.044)*(caustic-.10),vec3(.095,.128,.132)*(rings+.34*abs(rings)),storm);
+ if(isModel>.5){
+ vec3 n=normalize(N);float sun=max(dot(n,normalize(vec3(-.52,.85,-.34))),0.);
+ float sky=.72+.19*n.y;float contact=1.-.16*exp(-5.*max(0.,P.y));
+ color=color*tint*(vec3(.89,.97,1.00)*sky+vec3(.54,.47,.39)*sun)*contact;
+ }
+ outputColor=vec4(color,1.);}`);
+ prog=gl.createProgram();gl.attachShader(prog,vs);gl.attachShader(prog,fs);gl.linkProgram(prog);
+ if(!gl.getProgramParameter(prog,gl.LINK_STATUS))throw Error(gl.getProgramInfoLog(prog));
+ gl.useProgram(prog);for(const k of ['rotation','translation','shift','focal','pivot','clipZ','plate','time','water','storm','isModel'])uniform[k]=gl.getUniformLocation(prog,k);
+ gl.vertexAttrib4f(3,1,1,1,1);gl.enable(gl.DEPTH_TEST);gl.clearColor(.08,.13,.115,1);gl.uniform1i(uniform.plate,0);
+}
+async function getData(id){
+ const embedded=document.getElementById('glb-'+id);
+ if(!embedded){const r=await fetch(id+'.glb');if(!r.ok)throw Error(r.statusText);return r.arrayBuffer()}
+ const raw=Uint8Array.from(atob(embedded.textContent.trim()),c=>c.charCodeAt(0));
+ return new Response(new Blob([raw]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer()
+}
+async function loadScene(shot){
+ const raw=await getData(shot.id), hdr=new DataView(raw);
+ const length=hdr.getUint32(12,true), doc=JSON.parse(new TextDecoder().decode(new Uint8Array(raw,20,length))), bin=28+length;
+ function bytes(view){return new Uint8Array(raw,bin+(view.byteOffset||0),view.byteLength)}
+ const source=bytes(doc.bufferViews[doc.images[0].bufferView]);
+ const bitmap=await createImageBitmap(new Blob([source],{type:doc.images[0].mimeType}),{colorSpaceConversion:'none'});
+ const tex=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,tex);
+ gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
+ gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+ for(const axis of [gl.TEXTURE_WRAP_S,gl.TEXTURE_WRAP_T])gl.texParameteri(gl.TEXTURE_2D,axis,gl.CLAMP_TO_EDGE);
+ gl.texImage2D(gl.TEXTURE_2D,0,gl.RGB,gl.RGB,gl.UNSIGNED_BYTE,bitmap);bitmap.close();
+ const buffers=new Map();
+ function buffer(index,target){
+   if(!buffers.has(index)){const buf=gl.createBuffer();gl.bindBuffer(target,buf);
+   gl.bufferData(target,bytes(doc.bufferViews[index]),gl.STATIC_DRAW);buffers.set(index,buf)}
+   return buffers.get(index)
+ }
+ const groups=doc.meshes.map(mesh=>{
+   const p=mesh.primitives[0], vao=gl.createVertexArray();gl.bindVertexArray(vao);
+   for(const [loc,idx,n] of [[0,p.attributes.POSITION,3],[1,p.attributes.TEXCOORD_0,2],[2,p.attributes.NORMAL,3],[3,p.attributes.COLOR_0,4]]){
+     if(idx===undefined)continue;
+     const a=doc.accessors[idx];gl.bindBuffer(gl.ARRAY_BUFFER,buffer(a.bufferView,gl.ARRAY_BUFFER));gl.enableVertexAttribArray(loc);
+     gl.vertexAttribPointer(loc,n,a.componentType,!!a.normalized,doc.bufferViews[a.bufferView].byteStride||0,a.byteOffset||0)
+   }
+   const ia=doc.accessors[p.indices];gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,buffer(ia.bufferView,gl.ELEMENT_ARRAY_BUFFER));
+   return {vao,shelter:mesh.name==='Deployed reed rain mat',count:ia.count,type:ia.componentType,offset:ia.byteOffset||0,water:mesh.name==='Lake water'}
+ });
+ gl.bindVertexArray(null);
+ return {raw,tex,groups,clear(){for(const g of groups)gl.deleteVertexArray(g.vao);for(const b of buffers.values())gl.deleteBuffer(b);gl.deleteTexture(tex)}}
+}
+function reset(){dx=0;dy=0;zoom=1;yaw=-.72;pitch=.52;drift=false;play.setAttribute('aria-pressed','false');schedule()}
+async function select(index){
+ const token=++request;reset();const shot=shots[index];
+ document.querySelector('#shelter').hidden=shot.id!=='craft';
+ play.textContent=shot.id==='craft'?'Turntable':'Drift';
+ document.querySelector('#home').textContent=shot.id==='craft'?'Reset orbit':'Match camera';
+ for(const [i,b] of Array.from(nav.children).entries())b.setAttribute('aria-pressed',String(i===index));
+ notice.hidden=false;notice.textContent='Opening '+shot.title.toLowerCase()+'…';
+ let scene;try{scene=await loadScene(shot)}catch(e){if(token===request)problem(e);return}
+ if(token!==request){scene.clear();return}
+ active?.clear();active=scene;current=index;if(downloadUrl)URL.revokeObjectURL(downloadUrl);
+ downloadUrl=URL.createObjectURL(new Blob([active.raw],{type:'model/gltf-binary'}));
+ const link=document.querySelector('#model');link.href=downloadUrl;link.download='jiuzhai-'+shot.id+'.glb';
+ notice.hidden=true;schedule()
+}
+function schedule(){if(!queued){queued=true;requestAnimationFrame(render)}}
+function trackedPose(shot,t){
+ const track=shot.track;
+ if(!drift)return {r:[0,0,0],p:[0,0,0]};
+ if(track.length<6)return {r:[.003*Math.sin(t*.65),.005*Math.sin(t*.48),0],p:[.009*Math.sin(t*.48),.005*Math.sin(t*.65),0]};
+ const duration=track.at(-1).t;
+ // Reverse along the captured path for a continuous loop without a camera jump.
+ const at=duration*(1-Math.cos(t*Math.PI/duration))*.5;
+ let i=1;while(i<track.length-1&&track[i].t<at)i++;
+ const a=track[i-1],b=track[i],f=(at-a.t)/(b.t-a.t);
+ const mix=key=>a[key].map((x,j)=>x+(b[key][j]-x)*f);
+ return {r:mix('r'),p:mix('p')}
+}
+function cvRotation(r){
+ const angle=Math.hypot(...r),den=angle||1,x=r[0]/den,y=-r[1]/den,z=-r[2]/den,c=Math.cos(angle),s=Math.sin(angle),u=1-c;
+ return [c+x*x*u,y*x*u+z*s,z*x*u-y*s,x*y*u-z*s,c+y*y*u,z*y*u+x*s,x*z*u+y*s,y*z*u-x*s,c+z*z*u]
+}
+function render(now){
+ queued=false;if(!active||current<0)return;
+ const b=canvas.getBoundingClientRect(),pixel=Math.min(2,window.devicePixelRatio||1);
+ const w=Math.max(1,Math.round(b.width*pixel)),h=Math.max(1,Math.round(b.height*pixel));
+ if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h}
+ const shot=shots[current],t=drift?(now-start)/1000:0,pose=trackedPose(shot,t);
+ const hf=1/Math.tan(shot.fov/2),aspect=w/h;
+ const vertical=hf*Math.min(1,aspect/shot.aspect)*zoom;
+ // Preserve the recorded framing on tall displays. The matte is outside the source sensor.
+ const isModel=shot.id==='craft';
+ const vh=isModel?h:Math.min(h,Math.round(w/shot.aspect*zoom)),vw=isModel?w:Math.min(w,Math.round(h*shot.aspect*zoom));
+ gl.viewport(0,0,w,h);gl.disable(gl.SCISSOR_TEST);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+ gl.enable(gl.SCISSOR_TEST);gl.scissor(Math.floor((w-vw)/2),Math.floor((h-vh)/2),vw,vh);
+ gl.uniform1f(uniform.isModel,isModel?1:0);
+ if(isModel){
+ const y=yaw+(drift?t*.20:0),a=Math.cos(y),b=Math.sin(y),c=Math.cos(pitch),s=Math.sin(pitch);
+ gl.uniformMatrix3fv(uniform.rotation,false,[a,-b*s,b*c,0,c,s,-b,-a*s,a*c]);
+ let distance=0;
+ for(const x of [-.76,.76])for(const h of [0,1.65])for(const z of [-2.9,2.8]){
+   const y0=h-.64,depth=b*c*x+s*y0+a*c*z;
+   const sx=a*x-b*z,sy=-b*s*x+c*y0-a*s*z;
+   distance=Math.max(distance,depth+1.12*Math.max(Math.abs(sx)*vertical/(aspect*zoom),Math.abs(sy)*vertical/zoom));
+ }
+ gl.uniform3f(uniform.translation,0,0,-distance);
+ }else{
+ gl.uniformMatrix3fv(uniform.rotation,false,cvRotation(pose.r));gl.uniform3f(uniform.translation,pose.p[0],-pose.p[1],-pose.p[2]);
+ }
+ gl.uniform2f(uniform.shift,dx*shot.pivot,dy*shot.pivot);gl.uniform2f(uniform.focal,vertical/aspect,vertical);
+ const near=.01,far=Math.max(300,shot.depthLimit*2);gl.uniform2f(uniform.clipZ,(far+near)/(far-near),2*near*far/(far-near));
+ gl.uniform1f(uniform.storm,drift&&shot.id==='rain'?1:0);gl.uniform1f(uniform.pivot,shot.pivot);gl.uniform1f(uniform.time,t);gl.bindTexture(gl.TEXTURE_2D,active.tex);
+ for(const g of active.groups){if(g.shelter&&!covered)continue;gl.bindVertexArray(g.vao);gl.uniform1f(uniform.water,drift&&g.water?1:0);gl.drawElements(gl.TRIANGLES,g.count,g.type,g.offset)}
+ canvas.dataset.shot=shot.id;canvas.dataset.orbit=String(yaw);canvas.dataset.shift=String(dx);canvas.dataset.zoom=String(zoom);canvas.dataset.frames=String(1+Number(canvas.dataset.frames||0));if(drift)schedule()
+}
+const points=new Map();let spread=0;
+function pinch(){const p=Array.from(points.values());return p.length<2?0:Math.hypot(p[0][0]-p[1][0],p[0][1]-p[1][1])}
+canvas.onpointerdown=e=>{canvas.setPointerCapture(e.pointerId);points.set(e.pointerId,[e.clientX,e.clientY]);spread=pinch()};
+canvas.onpointermove=e=>{const p=points.get(e.pointerId);if(!p)return;points.set(e.pointerId,[e.clientX,e.clientY]);
+ if(points.size===2){const distance=pinch();if(spread>1)zoom=clamp(zoom*distance/spread,1,2.8);spread=distance}
+ else if(shots[current]?.id==='craft'){yaw-=(e.clientX-p[0])*.009;pitch=clamp(pitch+(e.clientY-p[1])*.008,-1.53,1.53)}
+ else{dx=clamp(dx-(e.clientX-p[0])*.00031,-.075,.075);dy=clamp(dy+(e.clientY-p[1])*.00031,-.045,.045)}schedule()};
+canvas.onlostpointercapture=canvas.onpointerup=canvas.onpointercancel=e=>{points.delete(e.pointerId);spread=pinch()};
+canvas.onwheel=e=>{e.preventDefault();zoom=clamp(zoom*Math.exp(-e.deltaY*.001),1,2.8);schedule()};
+canvas.onkeydown=e=>{if(!['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Home'].includes(e.key))return;e.preventDefault();
+ if(e.key==='Home')reset();
+ if(shots[current]?.id==='craft'){if(e.key==='ArrowLeft')yaw-=.12;if(e.key==='ArrowRight')yaw+=.12;if(e.key==='ArrowUp')pitch=clamp(pitch+.09,-1.53,1.53);if(e.key==='ArrowDown')pitch=clamp(pitch-.09,-1.53,1.53);schedule();return}
+ if(e.key==='ArrowLeft')dx=clamp(dx-.008,-.075,.075);if(e.key==='ArrowRight')dx=clamp(dx+.008,-.075,.075);
+ if(e.key==='ArrowUp')dy=clamp(dy+.006,-.045,.045);if(e.key==='ArrowDown')dy=clamp(dy-.006,-.045,.045);schedule()};
+play.onclick=()=>{drift=!drift;start=performance.now();play.setAttribute('aria-pressed',String(drift));schedule()};
+document.querySelector('#shelter').onclick=e=>{covered=!covered;e.currentTarget.setAttribute('aria-pressed',String(covered));schedule()};
+document.querySelector('#home').onclick=reset;new ResizeObserver(schedule).observe(canvas);
+try{setup();shots.forEach((s,i)=>{const b=document.createElement('button');b.textContent=s.title;b.onclick=()=>select(i).catch(problem);nav.append(b)});select(0).catch(problem)}catch(e){problem(e)}
+</script></html>

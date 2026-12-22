@@ -7,13 +7,13 @@
 | Metric | Count |
 | --- | ---: |
 | Subpackages (`src/flint/*`) | 32 |
-| Mojo Modules (`.mojo`) | 865 |
-| Documented Modules | 863 / 865 (99.8%) |
-| Public `struct` Types | 2618 |
+| Mojo Modules (`.mojo`) | 874 |
+| Documented Modules | 872 / 874 (99.8%) |
+| Public `struct` Types | 2628 |
 | Public `trait` Interfaces | 28 |
-| Public Top-Level `def` Functions | 5946 |
-| Public Struct/Trait Methods | 11976 |
-| Public `comptime` Constants | 8884 |
+| Public Top-Level `def` Functions | 5980 |
+| Public Struct/Trait Methods | 11990 |
+| Public `comptime` Constants | 8887 |
 
 ## Subpackage Index
 
@@ -39,8 +39,8 @@
 | [`flint.physics`](#package-flintphysics) | 32 | 100.0% | 160 | 0 | 198 | 261 | 6-DOF Aerospace, Variable-Geometry Mecha Flight & SIMD8 ZEM-APN Missile Swarm (`aero6dof.mojo`, v4). |
 | [`flint.platform`](#package-flintplatform) | 26 | 100.0% | 126 | 2 | 454 | 1423 | Radeon shader assembler and compute command builder. |
 | [`flint.prisma`](#package-flintprisma) | 22 | 100.0% | 30 | 0 | 155 | 16 | Bounded triangle BVH with pre-order skip indices shared by CPU and MAX. |
-| [`flint.procedural`](#package-flintprocedural) | 63 | 100.0% | 171 | 1 | 435 | 201 | Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.proced... |
-| [`flint.render`](#package-flintrender) | 134 | 100.0% | 356 | 3 | 1299 | 1877 | Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`). |
+| [`flint.procedural`](#package-flintprocedural) | 63 | 100.0% | 171 | 1 | 436 | 201 | Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.proced... |
+| [`flint.render`](#package-flintrender) | 142 | 100.0% | 366 | 3 | 1328 | 1880 | Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`). |
 | [`flint.scene`](#package-flintscene) | 5 | 100.0% | 35 | 1 | 18 | 21 | `flint.scene` — Flint v5 Transform Hierarchy, Nested Prefabs & `.flscn`/`.flscnb` Scene Graph. |
 | [`flint.sketch`](#package-flintsketch) | 37 | 100.0% | 41 | 1 | 152 | 62 | `flint.sketch` — High-Level Creative 3D Scene & Sketch API (`Stage3D`, `StageMaterial`, `scatter`, `mat_*`). |
 | [`flint.studio`](#package-flintstudio) | 91 | 98.9% | 237 | 2 | 545 | 740 | Flint v5 Visual Editor (`Flint Studio`): $O(1)$ Async 40-Bit VisBuffer Picking, Analytical 3D Gizmos, |
@@ -48,7 +48,7 @@
 | [`flint.traversal`](#package-flinttraversal) | 3 | 100.0% | 7 | 0 | 2 | 5 | Parkour Traversal Subsystem (`flint.traversal`). |
 | [`flint.ui`](#package-flintui) | 15 | 100.0% | 62 | 0 | 92 | 326 | Flint Engine UI Subpackage (`flint.ui`). Import concrete submodules directly (e.g. `flint.ui.context`, `fli... |
 | [`flint.vfx`](#package-flintvfx) | 6 | 100.0% | 17 | 0 | 28 | 64 | Flint Engine v5 Executable VFX Effect-Tree Subsystem (`flint.vfx`). |
-| [`flint.wasm`](#package-flintwasm) | 4 | 100.0% | 7 | 0 | 79 | 49 | Freestanding Zero-Allocation Pure-Mojo WASM World Runtime (`flint.wasm`). |
+| [`flint.wasm`](#package-flintwasm) | 5 | 100.0% | 7 | 0 | 83 | 49 | Freestanding Zero-Allocation Pure-Mojo WASM World Runtime (`flint.wasm`). |
 | [`flint.wasm_abi`](#package-flintwasmabi) | 2 | 100.0% | 2 | 0 | 3 | 14 | Linear-memory layout and collision queries shared by physics and terrain generation. |
 | [`flint.wasm_jit`](#package-flintwasmjit) | 17 | 100.0% | 23 | 0 | 34 | 66 | Flint Pure-Mojo 1.2 Native ARM64 + x86_64 WebAssembly 2.0 W^X JIT Backend (`flint.wasm_jit`). |
 
@@ -2718,7 +2718,7 @@ Pack a single-file WebGPU viewer from the same scene buffer consumed by MAX.
 
 Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.procedural`).
 
-**Stats:** 63 modules (100.0% documented), 171 structs, 1 traits, 435 functions, 201 comptimes.
+**Stats:** 63 modules (100.0% documented), 171 structs, 1 traits, 436 functions, 201 comptimes.
 
 ### `flint.procedural` ([`src/flint/procedural/__init__.mojo`](../src/flint/procedural/__init__.mojo))
 Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.procedural`).
@@ -2850,7 +2850,7 @@ Chamfered Extrusions, Lathed 5-Spoke Wheel/Brake Assemblies & RMF Spline Lofts (
 ### `flint.procedural.loop_bundle` ([`src/flint/procedural/loop_bundle.mojo`](../src/flint/procedural/loop_bundle.mojo))
 Clean-Room Iterative Multi-View Pose & Structure Refiner with Adaptive Stopping (`flint.procedural.loop_bundle`).
 - **Structs (5):** `LoopObservation`, `PoseGraphEdge`, `LoopRefineConfig` (1m), `LoopIterTelemetry`, `LoopRefineReport`
-- **Functions (5):** `project_point_pinhole`, `compute_reprojection_rmse`, `coarse_pose_graph_average`, `refine_sfm_adaptive`, `build_synthetic_orbit_sfm_bench`
+- **Functions (6):** `colmap_observations`, `project_point_pinhole`, `compute_reprojection_rmse`, `coarse_pose_graph_average`, `refine_sfm_adaptive`, `build_synthetic_orbit_sfm_bench`
 
 ### `flint.procedural.mesh_benchmark` ([`src/flint/procedural/mesh_benchmark.mojo`](../src/flint/procedural/mesh_benchmark.mojo))
 3D Shape & Appearance Reference Benchmark Scorer (`flint.procedural.mesh_benchmark`).
@@ -3051,7 +3051,7 @@ Cached Deterministic Non-Destructive World-Recipe PCG DAG (`flint.procedural.wor
 
 Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`).
 
-**Stats:** 134 modules (100.0% documented), 356 structs, 3 traits, 1299 functions, 1877 comptimes.
+**Stats:** 142 modules (100.0% documented), 366 structs, 3 traits, 1328 functions, 1880 comptimes.
 
 ### `flint.render.aaa_2dgs` ([`src/flint/render/aaa_2dgs.mojo`](../src/flint/render/aaa_2dgs.mojo))
 Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`).
@@ -3298,6 +3298,11 @@ Occluder dithering (package 3.2): what stands between the camera and
 - **Functions (2):** `bayer4`, `dither_view`
 - **Comptimes (3):** `DITHER_LEVELS`, `DITHER_OFF_OFFSET`, `DITHER_OFF_INVERSE_Z`
 
+### `flint.render.draw_ranges` ([`src/flint/render/draw_ranges.mojo`](../src/flint/render/draw_ranges.mojo))
+Ordered indexed-instance batching. Freestanding for both native and wasm32.
+- **Functions (1):** `merge_draw_ranges`
+- **Comptimes (1):** `DrawInts`
+
 ### `flint.render.fern_patch` ([`src/flint/render/fern_patch.mojo`](../src/flint/render/fern_patch.mojo))
 GPU wind and screen-size LOD for instances of one reference fern.
 - **Structs (1):** `FernPatch` (2m)
@@ -3314,11 +3319,20 @@ Signed-distance-field fonts for the HUD and menus.
 - **Functions (3):** `read_i32`, `decode_utf8`, `bitmap_glyph`
 - **Comptimes (6):** `DSF_MAGIC`, `GLYPH_TABLE`, `FALLBACK_CODEPOINT`, `DYNAMIC_ROWS`, `COLOR_ATLAS_ROWS`, `MAX_COLR_LAYERS`
 
+### `flint.render.frame_delivery` ([`src/flint/render/frame_delivery.mojo`](../src/flint/render/frame_delivery.mojo))
+Freestanding visibility and stable instance packing for native and Wasm hosts.
+- **Functions (7):** `bound_max`, `covered_axis`, `plane_hides`, `hidden_by_rects`, `compact_instances`, `view_ranges`, `visibility_ahead`
+- **Comptimes (2):** `FP`, `IP`
+
 ### `flint.render.fx_atlas` ([`src/flint/render/fx_atlas.mojo`](../src/flint/render/fx_atlas.mojo))
 The effects library's textures (package 2.13), made here from hashed
 - **Structs (1):** `FxTextures`
 - **Functions (7):** `argb`, `clamp01`, `smooth`, `segment_distance`, `look`, `fx_texture_size`, `fx_texture`
 - **Comptimes (16):** `TEX_VIGNETTE`, `TEX_DROPLET`, `TEX_RIBBON`, `TEX_LEAF`, `TEX_FLAME`, `TEX_SHOCK_RING`, `TEX_ANAMORPHIC`, `TEX_CUMULUS`, `TEX_FIREBALL`, `TEX_VORONOI_BEAM`, `TEX_HEX_SHIELD`, `TEX_VAPOR_CONE`, `TEX_LIGHTNING`, `FX_TEXTURES`, `FX_TEXTURE_SIZE`, `VIGNETTE_SIZE`
+
+### `flint.render.gaussian_layer` ([`src/flint/render/gaussian_layer.mojo`](../src/flint/render/gaussian_layer.mojo))
+Compact, oriented surface Gaussians for mesh residuals and moving details.
+- **Structs (1):** `GaussianLayer` (2m)
 
 ### `flint.render.gpu_layout` ([`src/flint/render/gpu_layout.mojo`](../src/flint/render/gpu_layout.mojo))
 The memory both GPU backends agree on: one frame description, two sets of shaders.
@@ -3374,11 +3388,25 @@ Flint v5 Material Graph, 128-Byte Bindless `MaterialAsset`, OBB Decals, Terrain 
 Headless orthographic model review from the transforms and materials in a GLB.
 - **Functions (3):** `render_model_contact_sheet`, `render_model_material_preview`, `render_part_views`
 
+### `flint.render.multiview_fit` ([`src/flint/render/multiview_fit.mojo`](../src/flint/render/multiview_fit.mojo))
+Sparse metric reconstruction from calibrated images with named pixel tracks.
+- **Structs (2):** `PixelMatch`, `LandmarkFit`
+- **Functions (2):** `fit_reference_camera`, `triangulate_landmark`
+
 ### `flint.render.multiview_probes` ([`src/flint/render/multiview_probes.mojo`](../src/flint/render/multiview_probes.mojo))
 Multi-View / XR Cameras & Parallax-Corrected Local Reflection Probes (`flint.render.multiview_probes`).
 - **Structs (5):** `RenderView`, `MultiViewRigResource` (2m), `ReflectionProbeComponent` (2m), `ProbeBlendSample`, `ReflectionProbeGrid` (2m)
 - **Functions (1):** `compute_xr_off_axis_proj`
 - **Comptimes (4):** `VIEW_MODE_MONO`, `VIEW_MODE_STEREO_XR`, `VIEW_MODE_SPLIT_2P`, `VIEW_MODE_SPLIT_4P`
+
+### `flint.render.multiview_project` ([`src/flint/render/multiview_project.mojo`](../src/flint/render/multiview_project.mojo))
+Named reference cameras, pixel tracks and independent check views.
+- **Structs (1):** `Survey` (4m)
+- **Functions (1):** `read_survey`
+
+### `flint.render.multiview_surface` ([`src/flint/render/multiview_surface.mojo`](../src/flint/render/multiview_surface.mojo))
+Turn an ordered four-corner track into a view-rectified, textured NativeMesh.
+- **Functions (2):** `select_surface_view`, `add_survey_panel`
 
 ### `flint.render.nbv_planner` ([`src/flint/render/nbv_planner.mojo`](../src/flint/render/nbv_planner.mojo))
 Next-Best-View (NBV) Adaptive Camera Planner & Asset Certificate (`flint.render.nbv_planner`).
@@ -3445,6 +3473,11 @@ Flint v5 Unified Render World, RH `-Z` / Reverse-Z Projection, GPU 3D DebugLineB
 - **Structs (16):** `GpuDebugVertex`, `DebugLineBatch` (10m), `RenderCameraPacket` (2m), `RenderInstancePacket`, `VatCrowdInstancePacket`, `TerrainClipmapPacket`, `GaussianSplatPacket`, `CpuGaussianSplatCloud`, `ShallowWaterGpuPacket`, `WindMirrorGpuPacket`, `RenderWorld` (5m), `DoubleBufferedRenderWorld` (3m), `RenderExtractor` (5m), `RegisteredImageEffect`, `ScalableRenderer` (79m), `RenderPhysicsSyncPlugin` (1m)
 - **Functions (5):** `make_rh_look_at`, `make_rh_reverse_z_infinite_perspective`, `make_rh_reverse_z_perspective`, `project_rh_world_to_screen`, `material_asset_from_native_mesh`
 - **Comptimes (5):** `DEG_TO_RAD_F32`, `RENDER_TIER_0_HEADLESS_SIMD`, `RENDER_TIER_1_VISBUFFER_VSM_RASTER`, `RENDER_TIER_1_FORWARD_CLUSTERED`, `RENDER_TIER_2_AAA_VISBUFFER_RT`
+
+### `flint.render.room_pages` ([`src/flint/render/room_pages.mojo`](../src/flint/render/room_pages.mojo))
+Spatial ownership for authoring editable rooms and separating fully enclosed detail.
+- **Structs (2):** `RoomCell` (1m), `DetailIndex` (4m)
+- **Functions (3):** `owner_of`, `classify_volume`, `shielded_from_window`
 
 ### `flint.render.sdf_gi_volume` ([`src/flint/render/sdf_gi_volume.mojo`](../src/flint/render/sdf_gi_volume.mojo))
 Baked FP16 3D SDF Volume, Short-Range Cone AO/GI & 1-SPP REBLUR-Lite Denoiser (`flint.render.sdf_gi_volume`).
@@ -3744,6 +3777,11 @@ Leaf Stage Material & Texture Upload Target Contracts (`flint.render.stage_mater
 High-Altitude Sunset Cumulus Cloudscape & Twilight Waterfront City Renderer (`flint.render.sunset_clouds`).
 - **Structs (1):** `SunsetSkyConfig` (1m)
 - **Functions (4):** `eval_sunset_sky_and_clouds`, `export_sunset_clouds_glsl`, `render_twilight_city_frame`, `render_twilight_city_flyover`
+
+### `flint.render.surface_capture` ([`src/flint/render/surface_capture.mojo`](../src/flint/render/surface_capture.mojo))
+Metric patch reconstruction. Local (u,v) run right/down, relief points at the observer.
+- **Structs (4):** `PatchCamera` (2m), `Plate` (1m), `SurfaceSample`, `SurfaceRegion`
+- **Functions (13):** `least_squares`, `calibrate_patch`, `luminance`, `normalize_plates`, `depth_uncertainty`, `fuse_texel`, `reconstruct_patch`, `extract_regions`, `segment_dark_regions`, `make_surface`, `vertical_repeats`, `photometric_fit`, `recover_lighting`
 
 ### `flint.render.surface_shader` ([`src/flint/render/surface_shader.mojo`](../src/flint/render/surface_shader.mojo))
 High-Level Inline `SurfaceShader` v2 API (`surface_shader.mojo`).
@@ -4661,7 +4699,7 @@ Flint v5 ECS VFX Plugin, Character Socket Anchoring & Runtime Playback (`flint.v
 
 Freestanding Zero-Allocation Pure-Mojo WASM World Runtime (`flint.wasm`).
 
-**Stats:** 4 modules (100.0% documented), 7 structs, 0 traits, 79 functions, 49 comptimes.
+**Stats:** 5 modules (100.0% documented), 7 structs, 0 traits, 83 functions, 49 comptimes.
 
 ### `flint.wasm` ([`src/flint/wasm/__init__.mojo`](../src/flint/wasm/__init__.mojo))
 Freestanding Zero-Allocation Pure-Mojo WASM World Runtime (`flint.wasm`).
@@ -4671,6 +4709,10 @@ Freestanding Pure-Mojo `wasm32` Shared Linear-Memory Arena Allocator (`flint.was
 - **Structs (2):** `WasmArenaBlock`, `WasmSharedArena` (5m)
 - **Functions (5):** `flint_arena_size`, `flint_arena_init`, `flint_arena_alloc`, `flint_arena_free`, `flint_arena_used_bytes`
 - **Comptimes (3):** `WASM_ARENA_MAX_BLOCKS`, `WASM_ARENA_ALIGN`, `WASM_ARENA_MAGIC`
+
+### `flint.wasm.frame_delivery` ([`src/flint/wasm/frame_delivery.mojo`](../src/flint/wasm/frame_delivery.mojo))
+Web host ABI for the engine's stable, visibility-aware instance stream.
+- **Functions (4):** `flint_pack_instances`, `flint_view_ranges`, `flint_motion_ranges`, `flint_visibility_ahead`
 
 ### `flint.wasm.pcg_runtime` ([`src/flint/wasm/pcg_runtime.mojo`](../src/flint/wasm/pcg_runtime.mojo))
 Freestanding Zero-Allocation Pure-Mojo WASM Procedural `#remix=` World Runtime (`flint.wasm.pcg_runtime`).

@@ -1,0 +1,386 @@
+<link id="harbor-icon" rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='5' fill='%231d2833'/%3E%3Cpath d='M5 22c5 2 17 2 22 0l-2-5H7l-2 5zm9-6V7l9 6h-9z' fill='%23e6be82'/%3E%3C/svg%3E">
+<style>
+body{margin:0;background:#6b7986;color:#f8edd8;font-family:"Work Sans",system-ui,sans-serif}
+body>h1,body>footer{display:none}body>canvas{position:fixed;inset:0;width:100vw;height:100dvh;max-width:none;max-height:none;display:block;touch-action:none}
+#harbor{position:fixed;inset:0;pointer-events:none;background:linear-gradient(180deg,#141d2655,transparent 22%,transparent 75%,#121a2260)}
+#harbor *{box-sizing:border-box}#harbor button,#harbor select,#harbor a{pointer-events:auto}
+#harbor header{position:absolute;left:max(24px,env(safe-area-inset-left));top:max(18px,env(safe-area-inset-top));max-width:min(34rem,calc(100vw - 48px));color:#fff4dc;text-shadow:0 1px 6px #121b24,0 2px 16px #121b24;transition:opacity .35s}
+#harbor header a{font-size:12px;color:inherit;text-decoration:none;border-bottom:1px solid #e4cfa8}
+#harbor h2{margin:5px 0 3px;font:normal clamp(28px,3.8vw,54px)/1.02 "Instrument Serif",Georgia,serif;letter-spacing:-.035em}
+#harbor #district-caption{margin:0;font-size:13.5px;line-height:1.38;color:#efe3c9;opacity:.94}
+#harbor nav{position:absolute;left:50%;bottom:max(18px,env(safe-area-inset-bottom));transform:translateX(-50%);display:flex;flex-wrap:wrap;justify-content:center;align-items:center;gap:6px;padding:6px;max-width:calc(100vw - 24px);border:1px solid #c9b08a90;background:#1a232ced;border-radius:8px;box-shadow:0 4px 25px #10182055}
+#harbor select,#harbor button{font:500 13.5px/1.2 "Work Sans",system-ui,sans-serif;color:#fff2d6;background:#2e3a46;border:1px solid #8fa0b04a;border-radius:4px;cursor:pointer;min-height:40px;padding:0 12px;white-space:nowrap}
+#harbor select{min-width:170px}#harbor button[aria-pressed=true]{background:#e2bf85;color:#1a232b;font-weight:600}
+#harbor :focus-visible{outline:2px solid #ffe192;outline-offset:3px}
+#harbor #controls-hint{position:absolute;left:50%;bottom:max(72px,calc(env(safe-area-inset-bottom) + 56px));transform:translateX(-50%);font-size:12.5px;padding:4px 11px;border-radius:5px;background:#161f28cc;color:#f2e6ce;white-space:nowrap;transition:opacity .3s}
+#harbor #controls-hint[hidden]{display:none}
+#harbor #status{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);background:#1c252eed;border-radius:5px;padding:9px 14px}
+#harbor #status[hidden]{display:none}
+@media(max-width:640px){#harbor header{left:14px;top:max(12px,env(safe-area-inset-top))}#harbor #district-caption{font-size:12px}#harbor nav{bottom:max(10px,env(safe-area-inset-bottom));gap:4px;padding:5px}#harbor select,#harbor button{font-size:12.5px;min-height:36px;padding:0 9px}#harbor #controls-hint{display:none}}
+</style>
+<section id="harbor" aria-label="Harbor Keep First-Person Town Tour">
+<header>
+  <a href="./">Flint Art Gallery</a>
+  <h2 id="place-title">Harbor Keep</h2>
+  <p id="district-caption">First-person tour through all 7 districts of the medieval coastal port town.</p>
+</header>
+<span id="status" role="status">Opening Harbor Keep…</span>
+<div id="controls-hint" hidden>WASD / Arrows to walk · Drag mouse to look around · Shift to jog</div>
+<nav aria-label="Town Tour Controls">
+  <button type="button" id="btn-walk-tour" aria-pressed="true">First-Person Tour</button>
+  <button type="button" id="btn-free-fps" aria-pressed="false">Walk Free (WASD)</button>
+  <button type="button" id="btn-aerial" aria-pressed="false">9s Aerial Film</button>
+  <select id="district-jump" aria-label="Jump to District">
+    <option value="0">1. Timber Pier &amp; Crane</option>
+    <option value="1">2. Quay &amp; Fishmarket</option>
+    <option value="2">3. Shipwright’s Boatyard</option>
+    <option value="3">4. Market Square &amp; Smithy</option>
+    <option value="4">5. Stepped Grande Rue &amp; Chapel</option>
+    <option value="5">6. Gatehouse &amp; Castle Bailey</option>
+    <option value="6">7. Castle Battlement Walk</option>
+  </select>
+</nav>
+</section>
+<script>
+document.head.append(document.getElementById('harbor-icon'));
+document.title='Harbor Keep · First-Person Medieval Town Tour';
+
+window.flintPresentation={
+ preferredBackend:'webgl2',retainFrame:true,maxPixelRatio:1.5,
+ atmosphere:{color:[.81,.87,.93],density:.0028},
+ mount({canvas,setView,control,resume}) {
+   const titleEl=document.getElementById('place-title');
+   const capEl=document.getElementById('district-caption');
+   const hintEl=document.getElementById('controls-hint');
+   const btnTour=document.getElementById('btn-walk-tour');
+   const btnFree=document.getElementById('btn-free-fps');
+   const btnAerial=document.getElementById('btn-aerial');
+   const selDistrict=document.getElementById('district-jump');
+   const statusEl=document.getElementById('status');
+
+   canvas.setAttribute('aria-label','Walkable medieval harbor town in 3D. Use WASD to walk and drag to look around.');
+
+   // 7 Districts metadata & instant eye-level spawn poses [x, y_floor, z, yaw_rad, pitch_rad]
+   const districts=[
+     {name:'Timber Pier & Harbor Crane', cap:'Stroll the weathered timber jetty beside coiled hemp ropes, Viking longboats and the Hanseatic treadwheel crane.', shadow:1, spawn:[-6.0,1.68,14.3, 0.42,-0.04]},
+     {name:'Seafront Quay & Fishmarket', cap:'Wide cobblestone harbor apron lined with canvas fishmarket stalls, cargo crates, barrels and warm eave lanterns.', shadow:2, spawn:[8.6,1.65,17.2, 3.05,-0.02]},
+     {name:'Shipwright’s Slipway & Yard', cap:'Half-planked clinker Viking hull skeleton on timber stocks beside seasoned oak beams and a glowing caulking brazier.', shadow:3, spawn:[2.8,1.55,-11.4, -1.95,-0.08]},
+     {name:'Market Square & Guildhall', cap:'Civic heart of Harbor Keep: timber-roofed town well, arcaded Cloth Guildhall, Salt Anchor Tavern and open Blacksmith’s Forge.', shadow:4, spawn:[21.2,4.20,14.8, 1.50,-0.02]},
+     {name:'Stepped Grande Rue & Chapel', cap:'Overhanging half-timbered lanes and lantern arches climbing past St. Jude’s Cliffside Chapel toward the citadel.', shadow:5, spawn:[21.2,6.40,-4.5, 3.25,0.06]},
+     {name:'Barbican Gatehouse & Bailey', cap:'Pass beneath the raised iron portcullis and twin drum towers into the cobbled Castle Bailey, barracks and archery yard.', shadow:6, spawn:[15.5,17.6,-45.2, 3.14,0.02]},
+     {name:'Castle Battlement Walk', cap:'Chemin de ronde parapet 24 meters above the sea — sweeping panorama over 40 smoking roofs, moored longboats and misty bay.', shadow:7, spawn:[5.6,24.35,-54.6, 0.02,-0.28]}
+   ];
+
+   // 26-Waypoint Continuous First-Person Walking Tour (eye = floor + 1.68m) across ALL 7 Districts!
+   // Each waypoint: [x, y_floor, z, lookX, lookY, lookZ, districtIndex]
+   const tourPts=[
+     [-9.5, 1.68, 12.8,   1.0,  3.2, 16.0, 0],  // Start near outer end of foreground wooden pier
+     [-3.2, 1.68, 15.6,   6.5,  5.0, 16.2, 0],  // Pass coiled hemp ropes & look up at harbor treadwheel crane
+     [ 3.8, 1.68, 18.4,   8.5,  3.6, 15.0, 0],  // Step off pier onto cobblestone quay
+     [ 8.2, 1.65, 18.8,   8.5,  3.2,  8.0, 1],  // Seafront market lane & crimson banner
+     [ 8.2, 1.65, 11.2,   6.5,  3.0, -4.0, 1],  // Past market stalls & stacked cargo crates
+     [ 6.6, 1.65,  1.5,   2.0,  2.6,-12.0, 1],  // Past moored Viking longboats & billowing ochre sail
+     [ 4.2, 1.65, -8.5,  -1.2,  2.5,-14.0, 2],  // Enter Shipwright's Boatyard on mid-harbor stone wharf
+     [ 2.5, 1.55,-11.5,  -2.2,  2.4,-14.2, 2],  // Admire half-built Viking hull skeleton & glowing brazier
+     [ 6.2, 1.65, -3.0,   9.5,  3.4, 10.0, 1],  // Loop back along sunlit quay toward Market Staircase
+     [ 9.6, 1.65, 11.0,  14.5,  3.8, 15.0, 1],  // Approach wide stone stairs to Market Square
+     [13.0, 2.05, 15.0,  23.8,  5.8, 15.0, 3],  // Climb Market Staircase
+     [18.2, 4.20, 15.0,  24.5,  5.8, 15.0, 3],  // Arrive in Market Square — Town Well & Cloth Guildhall ahead!
+     [22.0, 4.20, 18.5,  24.8,  6.2, 23.6, 3],  // Stroll past Salt Anchor Tavern & outdoor tables
+     [26.8, 4.20, 16.0,  31.5,  7.4, 15.2, 3],  // Admire arcaded Cloth Guildhall & bell cupola
+     [25.6, 4.20, 10.5,  28.6,  5.4,  7.2, 3],  // Pause beside glowing Blacksmith's Forge & anvil!
+     [22.5, 4.20,  5.2,  21.0,  7.8, -6.0, 4],  // Enter Stepped Grande Rue heading north uphill
+     [21.1, 6.65, -5.5,  19.0, 10.2,-18.0, 4],  // Climb beneath overhanging half-timbered gables & hanging lanterns
+     [19.1, 9.25,-17.5,  13.2, 11.4,-22.5, 4],  // Approach St. Jude's Cliffside Chapel terrace
+     [15.4, 9.45,-21.8,  -8.0,  6.0,-14.0, 4],  // Quick breathtaking sea overlook from Chapel terrace!
+     [16.6,11.35,-28.5,  22.0, 15.8,-38.0, 5],  // Top of Grande Rue -> start Cliffside Switchback Stair
+     [22.2,14.60,-38.0,  15.5, 19.6,-48.6, 5],  // Switchback landing -> turn straight toward Twin-Tower Gatehouse!
+     [15.5,17.60,-46.4,  15.5, 19.8,-56.0, 5],  // Walk straight beneath raised iron portcullis & glowing torches!
+     [15.5,17.60,-56.5,  24.0, 20.5,-62.0, 5],  // Inside Castle Inner Bailey Courtyard (barracks & well)
+     [24.5,17.60,-56.2,  16.5, 25.4,-56.2, 6],  // Climb interior Stone Rampart Staircase!
+     [16.2,24.35,-55.2,   8.0, 12.0,  2.0, 6],  // Step onto Castle Chemin de Ronde Battlement Walk!
+     [ 7.5,24.35,-54.6,   6.0,  7.5, 14.0, 6]   // Grand 24m panoramic climax looking over entire harbor town & sea!
+   ];
+
+   // Analytical Multi-Surface Walkable Ground Height Solver for Free WASD Exploration!
+   function groundY(x, z, curY) {
+     // 1. Castle Battlement Walk (Y = 24.35) & Interior Rampart Staircase (X = 16.5..26.5, Z = -57.6..-54.0)
+     if (curY > 19.8 && z < -53.2 && z > -57.8 && x > -5.5 && x < 42.0) return 24.35;
+     if (z < -54.8 && z > -57.6 && x >= 16.2 && x <= 26.8 && curY > 16.2) {
+       const t = Math.max(0, Math.min(1, (26.5 - x) / 10.0));
+       return 17.6 + t * 6.75;
+     }
+     // 2. Castle Inner Bailey Courtyard & Gatehouse passage (Y = 17.6)
+     if (z < -46.2 && z > -67.5 && x > -4.5 && x < 42.0) return 17.6;
+     // 3. Cliffside Switchback Staircase (Grande Rue Y=11.6 -> Landing Y=14.6 -> Gatehouse Y=17.6)
+     if (z <= -37.5 && z >= -47.2 && x >= 13.0 && x <= 25.5) {
+       const t = Math.max(0, Math.min(1, (-38.2 - z) / 8.6));
+       return 14.6 + t * 3.0;
+     }
+     if (z <= -29.0 && z >= -38.5 && x >= 13.5 && x <= 25.5) {
+       const t = Math.max(0, Math.min(1, (-29.5 - z) / 8.5));
+       return 11.6 + t * 3.0;
+     }
+     // 4. St. Jude's Cliffside Chapel Terrace (Y = 9.4)
+     if (z <= -17.0 && z >= -28.0 && x >= 8.2 && x <= 17.5) return 9.4;
+     // 5. Stepped Grande Rue climbing north from Market Square (Z = 5.2 -> -29.5, Y = 4.2 -> 11.6)
+     if (z <= 5.5 && z >= -29.8 && x >= 13.5 && x <= 26.5) {
+       const t = Math.max(0, Math.min(1, (5.2 - z) / 34.7));
+       return 4.2 + t * 7.4;
+     }
+     // 6. Market Square Terrace Plaza (Y = 4.20)
+     if (x >= 17.4 && x <= 34.8 && z >= 4.5 && z <= 25.8) return 4.2;
+     // 7. Wide Stone Staircase connecting Quay (X=12.2, Y=1.65) -> Market Square (X=17.6, Y=4.20)
+     if (x >= 12.0 && x <= 17.6 && z >= 12.4 && z <= 17.6) {
+       const t = Math.max(0, Math.min(1, (x - 12.2) / 5.4));
+       return 1.65 + t * 2.55;
+     }
+     // 8. Hero Diagonal Foreground Wooden Pier (from (6.2, 19.8) -> (-14.2, 10.6))
+     {
+       const dx = -20.4, dz = -9.2, len2 = dx*dx + dz*dz;
+       const t = ((x - 6.2)*dx + (z - 19.8)*dz) / len2;
+       if (t >= -0.05 && t <= 1.03) {
+         const px = 6.2 + t*dx, pz = 19.8 + t*dz;
+         if (Math.hypot(x - px, z - pz) < 2.2) return 1.68;
+       }
+     }
+     // 9. Mid-Harbor Stone Cargo Wharf & Shipwright's Yard
+     if (x >= -6.0 && x <= 5.5 && z >= -17.8 && z <= -9.8) return 1.55;
+     // 10. Seafront Cobblestone Quay & Fishmarket
+     if (x >= 4.2 && x <= 16.5 && z >= -18.0 && z <= 29.0) return 1.65;
+     // Fallback smoothly clamped to walkable elevation
+     return curY;
+   }
+
+   function canWalk(x, z, curY) {
+     // Stay within walkable town bounds (never plunge into deep sea!)
+     if (z < -66.5 || z > 28.5 || x < -14.2 || x > 38.0) return false;
+     // On foreground pier
+     const dx = -20.4, dz = -9.2, len2 = dx*dx + dz*dz;
+     const t = ((x - 6.2)*dx + (z - 19.8)*dz) / len2;
+     if (t >= -0.05 && t <= 1.01) {
+       const px = 6.2 + t*dx, pz = 19.8 + t*dz;
+       if (Math.hypot(x - px, z - pz) < 1.85) return true;
+     }
+     // On shipwright stone wharf
+     if (x >= -5.6 && x <= 5.5 && z >= -17.4 && z <= -10.0) return true;
+     // On castle battlements / bailey
+     if (z < -46.2 && z > -66.5 && x > -4.2 && x < 40.0) return true;
+     // On cliff switchback / chapel / Grande Rue / Market Square / Quay
+     if (x >= 4.8 && x <= 34.2 && z >= -46.8 && z <= 26.0) return true;
+     return false;
+   }
+
+   const motion=matchMedia('(prefers-reduced-motion: reduce)');
+   let mode='tour'; // 'tour' | 'free' | 'aerial'
+   let activeDistrict=0, lastShadow=-1;
+   let tourStart=-1, aerialStart=-1, lastNow=0, untilNextFrame=true, lastDraw=0;
+
+   // Free FPS player state
+   const fps={x:-6.0, y:1.68, z:14.3, yaw:0.42, pitch:-0.04, bob:0};
+   const keys=new Set();
+   let dragging=false, lastX=0, lastY=0;
+
+   function setDistrictHUD(idx) {
+     const d=districts[idx];
+     if(!d) return;
+     activeDistrict=idx;
+     selDistrict.selectedIndex=idx;
+     titleEl.textContent=d.name;
+     capEl.textContent=d.cap;
+     if(lastShadow!==d.shadow){lastShadow=d.shadow;control(1,d.shadow);}
+   }
+
+   function setMode(next) {
+     mode=next;
+     btnTour.setAttribute('aria-pressed', String(next==='tour'));
+     btnFree.setAttribute('aria-pressed', String(next==='free'));
+     btnAerial.setAttribute('aria-pressed', String(next==='aerial'));
+     hintEl.hidden=(next!=='free');
+     if(next==='tour'){
+       tourStart=-1;
+       setDistrictHUD(0);
+       resume();
+     } else if(next==='free'){
+       const d=districts[activeDistrict];
+       fps.x=d.spawn[0]; fps.y=d.spawn[1]; fps.z=d.spawn[2];
+       fps.yaw=d.spawn[3]; fps.pitch=d.spawn[4];
+       setDistrictHUD(activeDistrict);
+       applyFpsCamera();
+       resume();
+     } else {
+       aerialStart=-1;
+       titleEl.textContent='Harbor Keep';
+       capEl.textContent='9-second aerial fly-through from the sculpted coastal stone archway across the harbor & cliffside fortress.';
+       lastShadow=0; control(1,0);
+       resume();
+     }
+     untilNextFrame=true;
+   }
+
+   function jumpToDistrict(idx) {
+     activeDistrict=idx;
+     const d=districts[idx];
+     fps.x=d.spawn[0]; fps.y=d.spawn[1]; fps.z=d.spawn[2];
+     fps.yaw=d.spawn[3]; fps.pitch=d.spawn[4];
+     setDistrictHUD(idx);
+     if(mode!=='free') setMode('free');
+     else { applyFpsCamera(); untilNextFrame=true; }
+   }
+
+   function applyFpsCamera() {
+     canvas.style.filter='brightness(1.06) contrast(1.06) saturate(1.02)';
+     const eyeY = fps.y + 1.68 + Math.sin(fps.bob) * 0.045;
+     const cp = Math.cos(fps.pitch);
+     const fx = Math.sin(fps.yaw) * cp;
+     const fy = Math.sin(fps.pitch);
+     const fz = Math.cos(fps.yaw) * cp;
+     setView([fps.x, eyeY, fps.z], [fps.x + fx, eyeY + fy, fps.z + fz], {minDistance:0.1, maxDistance:240});
+   }
+
+   function evalTour(now) {
+     if(tourStart<0) tourStart=now;
+     const totalMs = 78000; // Relaxed 78-second eye-level walking tour of all 7 districts!
+     const u = ((now - tourStart) % totalMs) / totalMs;
+     const segs = tourPts.length - 1;
+     const f = u * segs;
+     const i = Math.min(segs - 1, Math.floor(f));
+     const t = f - i;
+     const s = t*t*(3 - 2*t);
+     const a = tourPts[i], b = tourPts[i+1];
+     const x = a[0] + (b[0]-a[0])*s;
+     const y = a[1] + (b[1]-a[1])*s;
+     const z = a[2] + (b[2]-a[2])*s;
+     const lx = a[3] + (b[3]-a[3])*s;
+     const ly = a[4] + (b[4]-a[4])*s;
+     const lz = a[5] + (b[5]-a[5])*s;
+     const dIdx = a[6];
+     if(dIdx !== activeDistrict) setDistrictHUD(dIdx);
+     const bob = motion.matches ? 0 : Math.sin((now - tourStart) * 0.0085) * 0.042;
+     canvas.style.filter='brightness(1.06) contrast(1.06) saturate(1.02)';
+     setView([x, y + 1.68 + bob, z], [lx, ly, lz], {minDistance:0.1, maxDistance:240});
+   }
+
+   function evalAerial(now) {
+     if(aerialStart<0) aerialStart=now;
+     const t = motion.matches ? 0 : ((now - aerialStart) % 9000) / 9000;
+     const a=[0.8,16.2,42.0], b=[-0.15,14.05,30.0], ta=[0.8,4.6,-17.5], tb=[0.15,4.15,-21.0];
+     const eye=a.map((v,i)=>v+(b[i]-v)*t);
+     const aim=ta.map((v,i)=>v+(tb[i]-v)*t);
+     canvas.style.filter='brightness(1.06) contrast(1.075) saturate(.98)';
+     setView(eye, aim, {minDistance:2.5, maxDistance:240});
+   }
+
+   // Keyboard & Mouse-Look Listeners for Free First-Person Mode
+   window.addEventListener('keydown', e => {
+     const k = e.key.toLowerCase();
+     if(['w','a','s','d','arrowup','arrowdown','arrowleft','arrowright','q','e','shift'].includes(k)) {
+       keys.add(k);
+       if(mode !== 'free' && ['w','a','s','d','arrowup','arrowdown'].includes(k)) {
+         setMode('free');
+       }
+     }
+   });
+   window.addEventListener('keyup', e => keys.delete(e.key.toLowerCase()));
+   window.addEventListener('blur', () => { keys.clear(); dragging=false; });
+
+   canvas.addEventListener('pointerdown', e => {
+     if(mode === 'tour') {
+       // Grabbing canvas during tour smoothly hands over free first-person look right from current spot!
+       dragging=true; lastX=e.clientX; lastY=e.clientY;
+       setMode('free');
+       return;
+     }
+     if(mode === 'free') {
+       dragging=true; lastX=e.clientX; lastY=e.clientY;
+       try { canvas.setPointerCapture(e.pointerId); } catch {}
+     }
+   });
+   canvas.addEventListener('pointermove', e => {
+     if(!dragging || mode !== 'free') return;
+     const dx = e.clientX - lastX, dy = e.clientY - lastY;
+     lastX = e.clientX; lastY = e.clientY;
+     fps.yaw -= dx * 0.0045;
+     fps.pitch = Math.max(-0.85, Math.min(0.85, fps.pitch - dy * 0.0038));
+     applyFpsCamera();
+     untilNextFrame=true;
+   });
+   canvas.addEventListener('pointerup', () => { dragging=false; });
+
+   btnTour.onclick = () => setMode('tour');
+   btnFree.onclick = () => setMode('free');
+   btnAerial.onclick = () => setMode('aerial');
+   selDistrict.onchange = () => jumpToDistrict(selDistrict.selectedIndex);
+
+   // Start WASM harbor swell + gulls
+   control(0, motion.matches ? 0 : 1);
+   setMode('tour');
+
+   return {
+     get orbitPrimary() { return mode === 'aerial'; },
+     needsRender: () => mode==='tour' || mode==='aerial' || keys.size>0 || dragging || untilNextFrame || (!motion.matches && performance.now()-lastDraw>42),
+     update(now) {
+       statusEl.hidden=true;
+       const dt = lastNow ? Math.min(0.05, Math.max(0.001, (now - lastNow) / 1000)) : 0.016;
+       lastNow = now;
+       untilNextFrame = false;
+       lastDraw = now;
+
+       if(mode === 'tour') {
+         evalTour(now);
+         return {shadowChanged:false};
+       }
+       if(mode === 'aerial') {
+         evalAerial(now);
+         return {shadowChanged:false};
+       }
+
+       // Free First-Person Movement (WASD / Arrows + Q/E turn + Shift jog)
+       const turnSpd = 1.85;
+       if(keys.has('q') || keys.has('arrowleft')) fps.yaw += turnSpd * dt;
+       if(keys.has('e') || keys.has('arrowright')) fps.yaw -= turnSpd * dt;
+       let fwd = 0, strafe = 0;
+       if(keys.has('w') || keys.has('arrowup')) fwd += 1;
+       if(keys.has('s') || keys.has('arrowdown')) fwd -= 1;
+       if(keys.has('a')) strafe += 1;
+       if(keys.has('d')) strafe -= 1;
+
+       if(fwd !== 0 || strafe !== 0) {
+         const len = Math.hypot(fwd, strafe);
+         fwd /= len; strafe /= len;
+         const spd = keys.has('shift') ? 8.2 : 4.4;
+         const sx = Math.sin(fps.yaw), cz = Math.cos(fps.yaw);
+         const nx = fps.x + (sx * fwd + cz * strafe) * spd * dt;
+         const nz = fps.z + (cz * fwd - sx * strafe) * spd * dt;
+         if(canWalk(nx, nz, fps.y)) {
+           fps.x = nx; fps.z = nz;
+           const ty = groundY(fps.x, fps.z, fps.y);
+           fps.y += (ty - fps.y) * Math.min(1, dt * 12.0);
+           fps.bob += dt * (keys.has('shift') ? 13.0 : 9.2);
+         } else if(canWalk(nx, fps.z, fps.y)) {
+           fps.x = nx;
+           fps.y += (groundY(fps.x, fps.z, fps.y) - fps.y) * Math.min(1, dt * 12.0);
+           fps.bob += dt * 8.0;
+         } else if(canWalk(fps.x, nz, fps.y)) {
+           fps.z = nz;
+           fps.y += (groundY(fps.x, fps.z, fps.y) - fps.y) * Math.min(1, dt * 12.0);
+           fps.bob += dt * 8.0;
+         }
+         // Auto-update active district plaque as you walk into new neighborhoods!
+         let d = activeDistrict;
+         if(fps.y > 21.0) d = 6;
+         else if(fps.z < -44.0) d = 5;
+         else if(fps.z < -2.0 && fps.x > 10.5) d = 4;
+         else if(fps.x > 16.5 && fps.z > 4.0) d = 3;
+         else if(fps.z < -9.0 && fps.x < 6.0) d = 2;
+         else if(fps.x < 5.0) d = 0;
+         else d = 1;
+         if(d !== activeDistrict) setDistrictHUD(d);
+         applyFpsCamera();
+       }
+       return {shadowChanged:false};
+     }
+   };
+ }
+};
+</script>

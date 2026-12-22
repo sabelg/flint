@@ -450,7 +450,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>,
 //      and writes mip3 (EXACTLY 4 rgba16float storage textures = 100% Core WebGPU 1.0!).
 //   2. `bloomSpdUp` (mip3 -> mip2Up at w/8, mip2Up -> mip1Up at w/4): 4-tap bilinear tent + base mip load.
 //   Mip0 + mip1Up*0.85 are fused directly inside `fs_post` / `fs_post_fast` (`BLOOM_FUSED_MIP1 = true`).
-function buildBloomSpdDownWGSL(useF16 = false, useSubgroups = false) {
+function buildBloomSpdDownWGSL(useF16 = false, useSubgroups = false, wide = false) {
+  wide = wide && useSubgroups;
   const enableHeader = `${useF16 ? "enable f16;\n" : ""}${useSubgroups ? "enable subgroups;\n" : ""}`;
   const halfAliases = useF16
     ? "alias half = f16;\nalias half2 = vec2<f16>;\nalias half3 = vec3<f16>;\nalias half4 = vec4<f16>;\n"
@@ -469,7 +470,7 @@ struct BloomSpdDownParams {
 @group(0) @binding(6) var mip3_out: texture_storage_2d<rgba16float, write>;
 
 ${useSubgroups ? "" : "var<workgroup> spd_m1: array<half3, 256>;"}
-var<workgroup> spd_m2: array<half3, 64>;
+${wide ? "" : "var<workgroup> spd_m2: array<half3, 64>;"}
 var<workgroup> spd_m3: array<half3, 16>;
 var<workgroup> spd_m4: array<half3, 4>;
 
@@ -538,6 +539,16 @@ fn bloomSpdDown(
     if (p2.x < dim2.x && p2.y < dim2.y) {
       textureStore(mip2_out, vec2<i32>(p2), vec4<f32>(vec3<f32>(v2), 1.0));
     }
+${wide ? `
+  }
+  // One Morton block fits in a subgroup. Leaders have the same four
+  // mip-2 operands in the same addition order as the shared-memory path.
+  let a3 = v2 + subgroupShuffleXor(v2, 4u);
+  let v3 = (a3 + subgroupShuffleXor(a3, 8u)) * half(0.25 * 0.75);
+  if ((lane & 15u) == 0u) {
+    spd_m3[lane >> 4u] = v3;
+  }
+  workgroupBarrier();` : `
     spd_m2[qid] = v2;
   }
   workgroupBarrier();
@@ -549,7 +560,7 @@ fn bloomSpdDown(
   if (lane < 64u && (lane & 3u) == 0u) {
     spd_m3[lane >> 2u] = v3;
   }
-  workgroupBarrier();
+  workgroupBarrier();`}
 
   // Mip 4 (2x2 per WG) in LDS
   let s3 = spd_m3[min(lane, 15u)];
@@ -2788,8 +2799,8 @@ ${texFetchBlock}
 /**
  * Probes WebGPU Tier-1 availability while respecting `?flintBackend=webgpu|webgl2`.
  */
-async function probeWebGPUBackend({ preferredBackend = "auto", profile = false } = {}) {
-  const pref = String(preferredBackend || "auto").toLowerCase();
+async function probeWebGPUBackend({ preferredBackend = "webgpu", profile = false } = {}) {
+  const pref = String(preferredBackend || "webgpu").toLowerCase();
   if (pref === "webgl2") {
     return { supported: false, reason: "forced-webgl2", adapter: null, device: null, features: [] };
   }
@@ -2869,11 +2880,488 @@ function unpackWasmTransformSlab(slabF32, count, outMatricesF32) {
 }
 
 /**
+ * Join GPU pass intervals to host notifications without mixing clock origins.
+ * Each sequence number describes one sample (a frame or a batch). Missing
+ * samples invalidate occupancy, but the change in delivery delay is still
+ * meaningful. Keep GPU timestamps as integers until after subtraction.
+ */
+function createFlintGpuTimeline() {
+  let previous = null;
+  return function observe(sequence, beginNs, endNs, activeMs, notifiedMs) {
+    if (!Number.isSafeInteger(sequence) || !Number.isFinite(notifiedMs) ||
+        typeof beginNs !== "bigint" || typeof endNs !== "bigint" ||
+        beginNs <= 0n || endNs <= beginNs || !Number.isFinite(activeMs) || activeMs < 0 ||
+        (previous && (sequence <= previous.sequence || notifiedMs < previous.notifiedMs))) return null;
+    const spanMs = Number(endNs - beginNs) / 1e6;
+    const valid = previous && beginNs >= previous.endNs;
+    const adjacent = valid && sequence === previous.sequence + 1;
+    const gpuIntervalMs = valid ? Number(endNs - previous.endNs) / 1e6 : null;
+    const notificationIntervalMs = valid ? notifiedMs - previous.notifiedMs : null;
+    const result = {
+      sequence, spanMs, activeMs, gpuIntervalMs, notificationIntervalMs,
+      deliveryDeltaMs: valid ? notificationIntervalMs - gpuIntervalMs : null,
+      gapMs: adjacent ? Number(beginNs - previous.endNs) / 1e6 : null,
+      busyFraction: adjacent ? Math.min(1, activeMs / gpuIntervalMs) : null,
+    };
+    previous = { sequence, endNs, notifiedMs };
+    return result;
+  };
+}
+
+/**
+ * A GPUCanvasContext-compatible render target. The single offscreen texture
+ * never acquires a swapchain image. Latest mode rotates one texture per
+ * completion group, plus the newest ready image waiting for a display tick.
+ * The queue orders the presentation copy before any reuse of its source.
+ */
+function createFlintPresentationContext(canvas, {
+  mode = "latest", clock = globalThis, onPresent = null, maxPending = 3,
+} = {}) {
+  if (mode !== "offscreen" && mode !== "latest") throw new TypeError("Invalid presentation mode");
+  if (!Number.isSafeInteger(maxPending) || maxPending < 1 || maxPending > 64)
+    throw new RangeError("Invalid presentation depth");
+  const live = mode === "latest";
+  const surface = live ? canvas.getContext("webgpu") : null;
+  if (live && !surface) throw new Error("WebGPU display unavailable");
+  const slots = [];
+  let config, current, ready, tick, fault, disposed = false, generation = 0, serial = 0;
+  let newest = 0, width = 0, height = 0, waiter = null;
+  const direct = new Set();
+  let stats;
+  function resetStats() {
+    stats = { mode, rendered: 0, presented: 0, lastIndex: -1, fallbacks: 0,
+      peakTextures: slots.length, backpressure: 0 };
+  }
+  resetStats();
+  function getStats() {
+    return { ...stats, superseded: live ? stats.rendered - stats.presented : 0 };
+  }
+  function check() {
+    if (disposed) throw new Error("Presentation context disposed");
+    if (fault) throw fault;
+  }
+  function wake() { waiter?.(); waiter = null; }
+  function cancelTick() {
+    if (tick != null) clock.cancelAnimationFrame?.(tick);
+    tick = null;
+  }
+  function retire() {
+    generation++;
+    cancelTick();
+    for (const slot of slots) slot.texture.destroy();
+    slots.length = 0;
+    ready = current = null;
+    wake();
+  }
+  function configure(desc) {
+    check();
+    if (config) retire();
+    if (live) surface.configure({ ...desc, usage:
+      (desc.usage ?? GPUTextureUsage.RENDER_ATTACHMENT) | GPUTextureUsage.COPY_DST });
+    config = { ...desc };
+    width = canvas.width;
+    height = canvas.height;
+  }
+  function resize() {
+    if (width !== canvas.width || height !== canvas.height) {
+      retire();
+      width = canvas.width;
+      height = canvas.height;
+    }
+  }
+  function getCurrentTexture() {
+    check();
+    if (!config) throw new Error("Presentation context is unconfigured");
+    resize();
+    if (!current) {
+      current = slots.find(s => !s.busy && s !== ready);
+      if (!current) {
+        if (slots.length >= maxPending + 1) throw new Error("Presentation queue full");
+        const texture = config.device.createTexture({
+          label: "Flint offscreen frame", size: [Math.max(width, 1), Math.max(height, 1)],
+          format: config.format, viewFormats: config.viewFormats || [],
+          usage: (config.usage ?? GPUTextureUsage.RENDER_ATTACHMENT) | GPUTextureUsage.COPY_SRC,
+        });
+        current = { texture, busy: false };
+        slots.push(current);
+        stats.peakTextures = Math.max(stats.peakTextures, slots.length);
+      }
+    }
+    return current.texture;
+  }
+  function present() {
+    tick = null;
+    try {
+      if (disposed || !ready) return;
+      resize();
+      if (!ready) return;
+      const slot = ready;
+      const device = config.device;
+      const encoder = device.createCommandEncoder({ label: "Flint presentation" });
+      encoder.copyTextureToTexture({ texture: slot.texture },
+        { texture: surface.getCurrentTexture() }, [slot.texture.width, slot.texture.height]);
+      device.queue.submit([encoder.finish()]);
+      ready = null;
+      stats.presented++;
+      stats.lastIndex = slot.index;
+      onPresent?.(slot.index, clock.performance.now());
+    } catch (error) {
+      fault = error;
+    } finally { wake(); }
+  }
+  // Seal immediately before the scheduler registers its existing queue fence.
+  function seal(index, count = 1) {
+    check();
+    if (!current) return null;
+    stats.rendered += count;
+    if (!live) { current = null; return null; }
+    const ticket = { slot: current, generation, serial: ++serial, index };
+    current.busy = true;
+    current = null;
+    return ticket;
+  }
+  function complete(ticket) {
+    if (!ticket || disposed || ticket.generation !== generation) return;
+    ticket.slot.busy = false;
+    if (ticket.serial <= newest) return;
+    newest = ticket.serial;
+    ready = ticket.slot;
+    ready.index = ticket.index;
+    if (tick == null && clock.requestAnimationFrame) tick = clock.requestAnimationFrame(present);
+    else if (!clock.requestAnimationFrame) present();
+  }
+  function hasSlot() {
+    return !live || current != null || slots.length < maxPending + 1 ||
+      slots.some(slot => !slot.busy && slot !== ready);
+  }
+  function canSubmit() {
+    check();
+    if (!live || (direct.size < maxPending && hasSlot())) return true;
+    stats.backpressure++;
+    return false;
+  }
+  function submitted() {
+    const ticket = seal(stats.rendered);
+    if (!ticket) return;
+    const done = config.device.queue.onSubmittedWorkDone().then(() => complete(ticket))
+      .catch(error => { fault = error; }).finally(() => direct.delete(done));
+    direct.add(done);
+  }
+  // Bulk producers must include the last display copy in their drain. A
+  // background document may suspend animation callbacks indefinitely.
+  async function flush() {
+    if (direct.size) await Promise.all(direct);
+    check();
+    if (!live) return;
+    if (ready) {
+      await new Promise(resolve => {
+        const timeout = clock.setTimeout(() => {
+          cancelTick();
+          stats.fallbacks++;
+          present();
+        }, 150);
+        waiter = () => { clock.clearTimeout(timeout); resolve(); };
+      });
+    }
+    check();
+    if (stats.presented) await config.device.queue.onSubmittedWorkDone();
+  }
+  function unconfigure() {
+    retire();
+    surface?.unconfigure?.();
+    config = null;
+  }
+  return { canvas, mode, maxPending, configure, unconfigure, getCurrentTexture,
+    seal, complete, canSubmit, submitted, flush, getStats, hasSlot,
+    beginRun() {
+      check();
+      if (direct.size || ready || waiter) throw new Error("Flush pending presentation before bulk rendering");
+      resetStats();
+    },
+    discard() { retire(); },
+    dispose() { if (!disposed) { disposed = true; unconfigure(); } },
+  };
+}
+
+/**
+ * A display loop and a bounded, offline producer share one queue. The display
+ * loop never waits for the GPU. Offline producers submit synchronously and
+ * retire groups in FIFO order, including a partial last group.
+ */
+function createFlintFrameScheduler(queue, clock = globalThis, readGpuTiming = null, presentation = null) {
+  let loop = null, running = false, disposed = false;
+
+  function checkIdle() {
+    if (disposed) throw new Error("Frame scheduler disposed");
+    if (loop || running) throw new Error("Frame scheduler already active");
+  }
+
+  function startFrameLoop(draw) {
+    checkIdle();
+    if (typeof draw !== "function") throw new TypeError("Expected a frame callback");
+    let handle;
+    function stop() {
+      if (loop !== stop) return;
+      loop = null;
+      clock.cancelAnimationFrame(handle);
+    }
+    function tick(now) {
+      if (loop !== stop) return;
+      try {
+        if (draw(now) === false) stop();
+        if (loop === stop) handle = clock.requestAnimationFrame(tick);
+      } catch (error) {
+        stop();
+        throw error;
+      }
+    }
+    handle = clock.requestAnimationFrame(tick);
+    loop = stop;
+    return stop;
+  }
+
+  let scheduling = null, endpoint = null;
+  // Capture the association synchronously. GPU mapping and queue completion
+  // can then resolve in either order, even after another run has started.
+  function captureEndpoint() {
+    const batch = endpoint;
+    if (!batch) return null;
+    batch.tracked = true;
+    return (begin, end, activeMs) => {
+      if (disposed) return;
+      batch.gpu = { begin, end, activeMs };
+      if (batch.completedAt !== undefined) batch.join();
+    };
+  }
+  const getSchedulingStats = () => scheduling && { ...scheduling };
+
+  async function runFrames(count, draw, {
+    framesPerBatch = 2, maxBatchesInFlight = Math.min(3, presentation?.maxPending ?? 3),
+    minBatchesInFlight = Math.min(2, maxBatchesInFlight),
+    adaptive = true, pacing = true, targetLatencyMs = 1000 / 60,
+    contentionControl = adaptive && presentation?.mode === "latest",
+    gpuActiveMs = null, onComplete = null, signal = null,
+  } = {}) {
+    checkIdle();
+    if (!Number.isSafeInteger(count) || count < 0) throw new RangeError("Invalid frame count");
+    if (typeof draw !== "function" || (onComplete !== null && typeof onComplete !== "function"))
+      throw new TypeError("Expected frame callbacks");
+    if (!Number.isInteger(framesPerBatch) || framesPerBatch < 1 || framesPerBatch > 256 ||
+        !Number.isInteger(maxBatchesInFlight) || maxBatchesInFlight < 1 || maxBatchesInFlight > 64 ||
+        !Number.isInteger(minBatchesInFlight) || minBatchesInFlight < 1 || minBatchesInFlight > maxBatchesInFlight)
+      throw new RangeError("Expected 1..256 frames per batch and 1..64 ordered batch limits");
+    if (!Number.isFinite(targetLatencyMs) || targetLatencyMs <= 0 ||
+        (gpuActiveMs !== null && !(Number.isFinite(gpuActiveMs) && gpuActiveMs > 0)))
+      throw new RangeError("Expected positive finite millisecond timings");
+
+    if (presentation?.mode === "latest" && maxBatchesInFlight > presentation.maxPending)
+      throw new RangeError("Batch limit exceeds presentation depth");
+    const pending = [];
+    const observe = createFlintGpuTimeline();
+    let limit = maxBatchesInFlight, stagger = false, headroom = 0;
+    let batches = 0, peakBatches = 0, failed = false, failure;
+    let misses = 0, cooldown = 0;
+    let samples = 0, late = 0, burst = 0, sumMs = 0, active = 0, profiled = 0;
+    let previousTime = null, windowStart = null, gpu = readGpuTiming?.();
+    const status = {
+      limit, minimumUsed: limit, reductions: 0, increases: 0, pacedBatches: 0,
+      midpointFences: 0, completions: 0, completionMs: null, busyFraction: null,
+      gpuActiveMs, targetLatencyMs, adaptive, pacing, gpuCompletion: null,
+      contentionControl, contentionReductions: 0, serviceMs: null,
+    };
+    scheduling = status;
+    function check() {
+      if (failed) throw failure;
+      if (disposed) throw new Error("Frame scheduler disposed");
+      if (signal?.aborted) throw signal.reason ?? new Error("Frame run aborted");
+    }
+    function fail(error) {
+      if (!failed) { failed = true; failure = error; }
+    }
+
+    // Update only at retirement, in submission order. One unusually late
+    // callback must not shrink the queue. Use an eight-group observation
+    // window and leave headroom before expanding again.
+    function feedback(batch) {
+      const { completedAt, delay, size } = batch;
+      const latest = readGpuTiming?.();
+      if (latest && latest !== gpu && latest.activeMs > 0) {
+        gpu = latest;
+        gpuActiveMs = gpuActiveMs == null ? latest.activeMs : 0.75 * gpuActiveMs + 0.25 * latest.activeMs;
+        status.gpuActiveMs = gpuActiveMs;
+      }
+      if (previousTime === null) {
+        windowStart = previousTime = completedAt;
+        return;
+      }
+      // A callback can be coalesced with a neighbour or arrive out of order.
+      const now = Math.max(previousTime, completedAt);
+      const service = now - previousTime;
+      status.serviceMs = service;
+      if (service < delay / (2 * limit)) burst++;
+      // Two consecutive late completions with a service interruption are
+      // direct evidence of backlog, even when the warmup GPU estimate was
+      // small. A single burst or a missed display tick is insufficient.
+      if (adaptive && contentionControl) {
+        if (cooldown) cooldown--;
+        const expected = gpuActiveMs == null ? targetLatencyMs / limit : gpuActiveMs * size;
+        if (delay <= targetLatencyMs) misses = 0;
+        else if (service > expected + targetLatencyMs / 8) misses++;
+        else if (misses) misses++;
+        if (misses >= 2 && !cooldown && limit > minBatchesInFlight) {
+          status.limit = --limit;
+          status.minimumUsed = Math.min(status.minimumUsed, limit);
+          status.reductions++;
+          status.contentionReductions++;
+          cooldown = 8;
+          headroom = misses = 0;
+          stagger = false;
+        }
+      }
+      previousTime = now;
+      if (delay > targetLatencyMs) late++;
+      sumMs += delay;
+      if (gpuActiveMs !== null) {
+        active += gpuActiveMs * size;
+        profiled++;
+      }
+      if (++samples < 8) return;
+      // Fraction of the observed service interval occupied by this stream's
+      // timestamped passes. This is not device-wide utilization.
+      const busy = profiled === samples && now > windowStart ? Math.min(1, active / (now - windowStart)) : null;
+      status.busyFraction = busy;
+      const mean = sumMs / samples;
+      const pressure = late >= 2 || (late > 0 && mean > targetLatencyMs * 0.9);
+      const starved = busy === null ? burst >= 3 : busy < 0.50;
+      // A single easy window after shrinking is often just the old work
+      // draining. Project the cost of the next slot for two full windows.
+      const projected = mean * (limit + 1) / limit;
+      headroom = late === 0 && projected < targetLatencyMs * 0.85 ? headroom + 1 : 0;
+      if (adaptive && !cooldown && limit > minBatchesInFlight && pressure && !starved) {
+        limit--;
+        status.reductions++;
+        status.minimumUsed = Math.min(status.minimumUsed, limit);
+      } else if (adaptive && limit < maxBatchesInFlight && !cooldown && headroom >= 2) {
+        limit++;
+        status.increases++;
+        headroom = 0;
+      }
+      status.limit = limit;
+      // A midpoint fence releases part of a group early. Keep the normal
+      // completion endpoint, and never insert a sleep or an extra submit.
+      stagger = pacing && !cooldown && framesPerBatch > 1 && limit > 1 && !pressure &&
+        (starved || (stagger && busy !== null && busy < 0.65));
+      windowStart = now;
+      samples = late = burst = sumMs = active = profiled = 0;
+    }
+
+    presentation?.beginRun();
+    running = true;
+    try {
+      for (let first = 0; first < count; first += framesPerBatch) {
+        check();
+        let split = 0;
+        // A reduced limit may require retiring more than one batch. While
+        // refilling a split slot the old batch stays in the FIFO until its
+        // final fence resolves. Never admit more frames than it released.
+        while (pending.length >= limit) {
+          const oldest = pending[0];
+          if (pending.length === limit && stagger && oldest.midpoint && count - first > oldest.half) {
+            await oldest.midpoint;
+            check();
+            // A partial refill may need both the oldest slot and a
+            // previously completed frame which has not been displayed.
+            if (!presentation || presentation.hasSlot()) {
+              split = oldest.half;
+              status.pacedBatches++;
+              break;
+            }
+          }
+          await oldest.done;
+          check();
+          pending.shift();
+          feedback(oldest);
+        }
+        const size = Math.min(framesPerBatch, count - first);
+        const batch = { size, half: Math.floor(size / 2), midpoint: null };
+        for (let j = 0; j < size; j++) {
+          if (split && j === split) {
+            await pending[0].done;
+            check();
+            feedback(pending.shift());
+            split = 0;
+          }
+          check();
+          if (j + 1 === size) endpoint = batch;
+          const result = draw(first + j);
+          endpoint = null;
+          if (typeof result?.then === "function") {
+            await result;
+            throw new TypeError("runFrames requires synchronous submission");
+          }
+          if (stagger && j + 1 === batch.half && first + size < count) {
+            batch.midpoint = queue.onSubmittedWorkDone().catch(fail);
+            status.midpointFences++;
+          }
+        }
+        const sequence = batches;
+        if (batch.tracked) batch.join = () => {
+          const { begin, end, activeMs } = batch.gpu;
+          const timing = observe(sequence, begin, end, activeMs, batch.completedAt);
+          if (timing) {
+            const { gpuIntervalMs, notificationIntervalMs, deliveryDeltaMs } = timing;
+            status.gpuCompletion = Object.freeze({ sequence, gpuIntervalMs, notificationIntervalMs, deliveryDeltaMs });
+          }
+        };
+        const ticket = presentation?.seal(first + size - 1, size);
+        const start = clock.performance.now();
+        const completion = queue.onSubmittedWorkDone().then(() => {
+          batch.completedAt = clock.performance.now();
+          batch.delay = batch.completedAt - start;
+          presentation?.complete(ticket);
+          if (batch.gpu) batch.join();
+          status.completions++;
+          status.completionMs = batch.delay;
+          if (onComplete && !disposed) onComplete(first, size, batch.delay, batch.completedAt);
+        }).catch(fail);
+        batch.done = batch.midpoint ? Promise.all([batch.midpoint, completion]) : completion;
+        pending.push(batch);
+        batches++;
+        peakBatches = Math.max(peakBatches, pending.length);
+      }
+      await Promise.all(pending.map(batch => batch.done));
+      check();
+      if (presentation) {
+        await presentation.flush();
+        check();
+        status.presentation = presentation.getStats();
+      }
+      return { frames: count, batches, peakBatches };
+    } catch (error) {
+      endpoint = null;
+      presentation?.discard();
+      // A draw may throw after submitting a partial group.
+      await Promise.allSettled([...pending.map(batch => batch.done),
+        Promise.resolve().then(() => queue.onSubmittedWorkDone())]);
+      throw error;
+    } finally {
+      running = false;
+    }
+  }
+
+  return {
+    startFrameLoop, runFrames, getSchedulingStats, captureEndpoint,
+    get running() { return running; },
+    dispose() { disposed = true; loop?.(); },
+  };
+}
+
+/**
  * Creates a real pixel-rendering Forward+ WebGPU Tier-1 renderer bound directly to the live
  * visible `canvas`, or returns `null` so `sketch_web.html` falls back cleanly to WebGL2 Tier-0.
  */
 async function createFlintWebGPURenderer(canvas, options = {}) {
-  const probe = await probeWebGPUBackend({ preferredBackend: options.preferredBackend || "auto", profile: options.profile });
+  const probe = await probeWebGPUBackend({ preferredBackend: options.preferredBackend || "webgpu", profile: options.profile });
   if (!probe.supported || !probe.device) {
     return null;
   }
@@ -2890,6 +3378,8 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
   const useRg11b10 = hasRg11b10 && options.hdrFormat !== "rgba16float" && !fxNeedsAlpha;
   const hdrFormat = useRg11b10 ? "rg11b10ufloat" : "rgba16float";
   const useSpdBloom = options.spdBloom !== false && options.graphicsBloom !== true;
+  const wideBloom = useSpdBloom && hasSubgroups && options.wideBloom !== false &&
+    (probe.adapter?.info?.subgroupMinSize ?? 0) >= 16;
   const useGraphicsBloom = !useSpdBloom && useRg11b10 && options.graphicsBloom !== false;
   const bloomModeLabel = useSpdBloom ? "compute-spd" : (useGraphicsBloom ? "graphics-rg11b10" : "compute-f16");
   const preferredSrgbFormat = preferredFormat.endsWith("-srgb") ? preferredFormat : `${preferredFormat}-srgb`;
@@ -3008,7 +3498,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     hdrFormat,
     f16Enabled: hasF16,
     subgroupsEnabled: hasSubgroups,
-    bloomMode: bloomModeLabel,
+    bloomMode: bloomModeLabel, wideBloom,
     customPipelines: 0,
     specializedPipelineCount: 0,
     bloomMips: 5,
@@ -3025,13 +3515,14 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     textureSubRectUploads: 0,
     textureSubRectBytes: 0,
     triangles: 0,
-    framesRendered: 0,
+    framesRendered: 0, lightCount: 0,
     uploadRequests: 0, uploadRequestedBytes: 0, uploadBytes: 0, uploadSkips: 0, uploadPartial: 0,
     historyCopies: 0, historySwaps: 0, bloomPasses: 0, bloomDispatches: 0,
     sortPasses: 0, sortDispatches: 0, fastDraws: 0, clusterSkips: 0,
     shadowCulled: 0, reflectionCulled: 0, reflectionSkips: 0,
     drawRecordHits: 0, drawRecordUpdates: 0, drawUploadSpans: 0,
     tiledBloomDispatches: 0, viewBatches: 0, batchedViews: 0,
+    profileSamples: 0, profileDrops: 0, profileErrors: 0, captureFrames: 0, captureRetries: 0,
     frameSubmissions: 0, stagedBytes: 0, meshletBytes: 0,
     bufferGrows: 0,
     megabufferActive: false,
@@ -3126,6 +3617,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     size: 64,
     usage: BUF_UNIFORM | BUF_COPY_DST,
   });
+  let bloomParamsKey = null;
   const bloomParamsBuffer = device.createBuffer({
     size: 10 * matAlign,
     usage: BUF_UNIFORM | BUF_COPY_DST,
@@ -3233,6 +3725,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
           if(page?.used)device.queue.writeBuffer(page.buffer,0,page.data,0,page.used);
         }
         device.queue.submit([batch.encoder.finish()]);
+        if (presentation && !scheduler.running) presentation.submitted();
         stats.frameSubmissions++;
         stats.viewBatches++;
         stats.batchedViews+=batch.count;
@@ -3279,6 +3772,8 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     }catch(error){
       endViews(false);
       // No later view may rely on a copy from a discarded command buffer.
+      bloomParamsKey = null;
+      presentation?.discard();
       uploadSlots.clear();shadowValid=false;meshletPass?.resetRanges();
       drawRecords.length=0;historyInMain=false;
       throw error;
@@ -3748,7 +4243,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     });
     if (useSpdBloom) {
       const [spdDownMod, spdUpMod] = await Promise.all([
-        _createValidatedShaderModule({ code: buildBloomSpdDownWGSL(hasF16, hasSubgroups) }, "flint-bloom-spd-down"),
+        _createValidatedShaderModule({ code: buildBloomSpdDownWGSL(hasF16, hasSubgroups, wideBloom) }, "flint-bloom-spd-down"),
         _createValidatedShaderModule({ code: buildBloomSpdUpWGSL(hasF16) }, "flint-bloom-spd-up"),
       ]);
       [bloomSpdDownPipeline, bloomSpdUpPipeline] = await Promise.all([
@@ -5640,9 +6135,91 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     ? device.createQuerySet({type:"timestamp",count:profileCapacity}) : null;
   const profileBuffer = profileQueries && device.createBuffer({size:8*profileCapacity,
     usage:GPUBufferUsage.QUERY_RESOLVE|GPUBufferUsage.COPY_SRC});
-  const profileRead = profileQueries && device.createBuffer({size:8*profileCapacity,
-    usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
-  let profilePending = false;
+  const observeGpuFrame = createFlintGpuTimeline();
+  // The display context is acquired only after the pipelines compile.
+  let presentation = null, scheduler;
+  // Only staging buffers are mapped. The ordered GPU copies can share one
+  // resolve buffer and one query set, even with several outstanding maps.
+  function readbackPool(label) {
+    const slots = [];
+    return {
+      acquire(size) {
+        let slot = slots.find(s => !s.busy && s.size >= size) || slots.find(s => !s.busy);
+        if (!slot) {
+          if (slots.length === 3) return null;
+          slot = { size: 0, busy: false };
+          slots.push(slot);
+        }
+        if (slot.size < size) {
+          const buffer = device.createBuffer({ label, size, usage: BUF_COPY_DST | BUF_MAP_READ });
+          slot.buffer?.destroy();
+          slot.size = size;
+          slot.buffer = buffer;
+        }
+        return slot;
+      },
+      async read(slot, size, decode) {
+        slot.busy = true;
+        let mapped = false;
+        try {
+          await slot.buffer.mapAsync(GPUMapMode.READ, 0, size);
+          mapped = true;
+          if (disposed || stats.deviceLost) throw new Error("WebGPU renderer unavailable");
+          return decode(slot.buffer.getMappedRange(0, size));
+        } finally {
+          if (mapped && !disposed) slot.buffer.unmap();
+          slot.busy = false;
+        }
+      },
+      destroy() {
+        for (const slot of slots) slot.buffer.destroy();
+        slots.length = 0;
+      },
+    };
+  }
+  const timestamps = readbackPool("Flint timestamps");
+  const captures = readbackPool("Flint RGBA capture");
+
+  // A null result means backpressure: no frame was submitted. Retry on a
+  // later tick. The resolved pixels are owned by the caller after unmapping.
+  function captureFrame(frame) {
+    const texture = frame?.outputTexture;
+    if (disposed || stats.deviceLost || viewBatch) throw new Error("Cannot capture in this renderer state");
+    const required = TEX_RENDER | TEX_COPY_SRC;
+    if (!texture || texture.format !== preferredFormat || !/^(bgra|rgba)8unorm(-srgb)?$/.test(texture.format) ||
+        (texture.usage & required) !== required || texture.sampleCount !== 1 ||
+        texture.dimension !== "2d" || texture.depthOrArrayLayers !== 1)
+      throw new TypeError("Expected a single-sample 2D COPY_SRC render target in the canvas format");
+    const { width, height } = texture;
+    if ((frame.width ?? width) !== width || (frame.height ?? height) !== height)
+      throw new RangeError("Capture dimensions must match the output texture");
+    const stride = width * 4, bytesPerRow = Math.ceil(stride / 256) * 256;
+    const size = bytesPerRow * height;
+    if (size > device.limits?.maxBufferSize) throw new RangeError("Capture exceeds maxBufferSize");
+    const slot = captures.acquire(size);
+    if (!slot) { stats.captureRetries++; return null; }
+    if (!encodeFrame({ ...frame, width, height }, { buffer: slot.buffer, bytesPerRow }))
+      throw new Error("Capture rendering failed");
+    stats.captureFrames++;
+    return captures.read(slot, size, range => {
+      const src = new Uint8Array(range);
+      const rgba = new Uint8ClampedArray(stride * height);
+      for (let y = 0; y < height; y++)
+        rgba.set(src.subarray(y * bytesPerRow, y * bytesPerRow + stride), y * stride);
+      if (preferredFormat.startsWith("bgra")) {
+        for (let i = 0; i < rgba.length; i += 4) {
+          const b = rgba[i]; rgba[i] = rgba[i + 2]; rgba[i + 2] = b;
+        }
+      }
+      return rgba;
+    });
+  }
+
+  // Keep capture destinations private. Array callbacks may pass an index
+  // and an array after the public view argument.
+  function renderFrame(view) {
+    return encodeFrame(view, null);
+  }
 
   /**
    * Executes the real WebGPU Tier-1 frame graph onto the live visible canvas swapchain:
@@ -5654,7 +6231,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
    *  2. 5-mip HDR `FLINT_WEBGPU_BLOOM_WGSL` downsample + upsample combine compute chain
    *  3. Full-screen AgX + 32^3 3D LUT + Kuwahara/ink/hatch post pass -> live swapchain present
    */
-  function renderFrame({
+  function encodeFrame({
     outputTexture = null,
     width: w = width,
     height: h = height,
@@ -5673,10 +6250,11 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     geometry = [],
     lightRows = null,
     lookdevState = null,
-  } = {}) {
+  } = {}, capture = null) {
     if (disposed || stats.deviceLost || !ctx || typeof device.createCommandEncoder !== "function") {
       return null;
     }
+    if (!outputTexture && presentation && !scheduler.running && !presentation.canSubmit()) return null;
     const cpuStart = options.profile && performance.now();
     const frameDt = lastFrameTime === null ? (1.0 / 60.0) : Math.max(0.0, Math.min(0.1, time - lastFrameTime));
     lastFrameTime = time;
@@ -5686,12 +6264,15 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     height = fh;
     ensureRenderTargets(fw, fh);
     const rawEncoder = viewBatch?.encoder || device.createCommandEncoder();
-    const profileFrame = !viewBatch && profileQueries && !profilePending ? { names: [], skipped: 0 } : null;
+    const profileSlot = !viewBatch && profileQueries && timestamps.acquire(8 * profileCapacity);
+    if (!viewBatch && profileQueries && !profileSlot) stats.profileDrops++;
+    const profileFrame = profileSlot ? { names: [], skipped: 0 } : null;
     const encoder = profileFrame ? profileEncoder(rawEncoder, profileFrame) : rawEncoder;
 
     // 1. Upload lights (up to 128 punctual lights; pre-pack (pos, r_sq) and (color*intensity, inv_r) on CPU!)
     const srcLights = lightRows || frame?.lights || [];
     const lightCount = Math.min(maxLights, Math.floor(srcLights.length / 16));
+    stats.lightCount = lightCount;
     let sceneHasSpotShadows = false;
     if (lightCount > 0) {
       for (let li = 0; li < lightCount; li++) {
@@ -7463,36 +8044,40 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
           const w1 = Math.max(1, fw >> 2), h1 = Math.max(1, fh >> 2);
           const w2 = Math.max(1, fw >> 3), h2 = Math.max(1, fh >> 3);
           const w3 = Math.max(1, fw >> 4), h3 = Math.max(1, fh >> 4);
-          // Slice 0: bloomSpdDown params
-          bloomAllScratch[0] = bThreshold;
-          bloomAllScratch[1] = bKnee;
-          bloomAllScratch[2] = 1.0 / Math.max(0.001, 4.0 * bKnee);
-          bloomAllScratch[3] = 1.0;
-          bloomAllScratch[4] = 1.0 / fw;
-          bloomAllScratch[5] = 1.0 / fh;
-          bloomAllScratch[6] = 0.0;
-          bloomAllScratch[7] = 0.0;
-          // Slice 1: bloomUp2 (mip3 -> mip2Up)
-          const b1 = wordsPerBloomSlice;
-          bloomAllScratch[b1 + 0] = 1.0 / w2;
-          bloomAllScratch[b1 + 1] = 1.0 / h2;
-          bloomAllScratch[b1 + 2] = 0.5 / w3;
-          bloomAllScratch[b1 + 3] = 0.5 / h3;
-          bloomAllScratch[b1 + 4] = 0.85;
-          bloomAllScratch[b1 + 5] = 0.0;
-          bloomAllScratch[b1 + 6] = 0.0;
-          bloomAllScratch[b1 + 7] = 0.0;
-          // Slice 2: bloomUp1 (mip2Up -> mip1Up)
-          const b2 = 2 * wordsPerBloomSlice;
-          bloomAllScratch[b2 + 0] = 1.0 / w1;
-          bloomAllScratch[b2 + 1] = 1.0 / h1;
-          bloomAllScratch[b2 + 2] = 0.5 / w2;
-          bloomAllScratch[b2 + 3] = 0.5 / h2;
-          bloomAllScratch[b2 + 4] = 0.85;
-          bloomAllScratch[b2 + 5] = 0.0;
-          bloomAllScratch[b2 + 6] = 0.0;
-          bloomAllScratch[b2 + 7] = 0.0;
-          uploadWords(bloomParamsBuffer, 0, bloomAllScratch, 3 * wordsPerBloomSlice);
+          if (!bloomParamsKey || bloomParamsKey.w !== fw || bloomParamsKey.h !== fh ||
+              bloomParamsKey.threshold !== bThreshold || options.dirtyUploads === false) {
+            // Slice 0: bloomSpdDown params
+            bloomAllScratch[0] = bThreshold;
+            bloomAllScratch[1] = bKnee;
+            bloomAllScratch[2] = 1.0 / Math.max(0.001, 4.0 * bKnee);
+            bloomAllScratch[3] = 1.0;
+            bloomAllScratch[4] = 1.0 / fw;
+            bloomAllScratch[5] = 1.0 / fh;
+            bloomAllScratch[6] = 0.0;
+            bloomAllScratch[7] = 0.0;
+            // Slice 1: bloomUp2 (mip3 -> mip2Up)
+            const b1 = wordsPerBloomSlice;
+            bloomAllScratch[b1 + 0] = 1.0 / w2;
+            bloomAllScratch[b1 + 1] = 1.0 / h2;
+            bloomAllScratch[b1 + 2] = 0.5 / w3;
+            bloomAllScratch[b1 + 3] = 0.5 / h3;
+            bloomAllScratch[b1 + 4] = 0.85;
+            bloomAllScratch[b1 + 5] = 0.0;
+            bloomAllScratch[b1 + 6] = 0.0;
+            bloomAllScratch[b1 + 7] = 0.0;
+            // Slice 2: bloomUp1 (mip2Up -> mip1Up)
+            const b2 = 2 * wordsPerBloomSlice;
+            bloomAllScratch[b2 + 0] = 1.0 / w1;
+            bloomAllScratch[b2 + 1] = 1.0 / h1;
+            bloomAllScratch[b2 + 2] = 0.5 / w2;
+            bloomAllScratch[b2 + 3] = 0.5 / h2;
+            bloomAllScratch[b2 + 4] = 0.85;
+            bloomAllScratch[b2 + 5] = 0.0;
+            bloomAllScratch[b2 + 6] = 0.0;
+            bloomAllScratch[b2 + 7] = 0.0;
+            uploadWords(bloomParamsBuffer, 0, bloomAllScratch, 3 * wordsPerBloomSlice);
+            bloomParamsKey = { w: fw, h: fh, threshold: bThreshold };
+          }
 
           const bPass = encoder.beginComputePass({ label: "bloom" });
           bPass.setPipeline(bloomSpdDownPipeline);
@@ -7669,24 +8254,30 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       }
     }
 
+    if (capture) rawEncoder.copyTextureToBuffer({ texture: outputTexture }, capture, [fw, fh, 1]);
     if (profileFrame && profileFrame.names.length > 0) {
       const queryCount = profileFrame.names.length * 2;
       rawEncoder.resolveQuerySet(profileQueries, 0, queryCount, profileBuffer, 0);
-      rawEncoder.copyBufferToBuffer(profileBuffer, 0, profileRead, 0, 8 * queryCount);
+      rawEncoder.copyBufferToBuffer(profileBuffer, 0, profileSlot.buffer, 0, 8 * queryCount);
     }
     if (!viewBatch) {
       device.queue.submit?.([encoder.finish()]);
+      if (!outputTexture && presentation && !scheduler.running) presentation.submitted();
       stats.frameSubmissions++;
     }
     shadowValid = Boolean(hasShadow && options.shadowCache !== false && stats.shadowRenders);
     if (options.profile) stats.cpuSubmitMs = performance.now() - cpuStart;
     if (profileFrame && profileFrame.names.length > 0) {
-      profilePending = true;
       const frameNum = stats.framesRendered + 1, submitMs = stats.cpuSubmitMs;
-      profileRead.mapAsync(GPUMapMode.READ).then(() => {
-        const times = new BigUint64Array(profileRead.getMappedRange());
+      const submittedAt = performance.now();
+      const endpoint = scheduler.captureEndpoint();
+      timestamps.read(profileSlot, 16 * profileFrame.names.length, range => {
+        const notifiedAt = performance.now();
+        stats.profileSamples++;
+        if (!endpoint && frameNum <= stats.profiledFrame) return;
+        const times = new BigUint64Array(range);
         const passes = Object.create(null);
-        let invalid = 0;
+        let invalid = 0, activeMs = 0;
         let minBegin = null;
         let maxEnd = null;
         for (let i = 0; i < profileFrame.names.length; i++) {
@@ -7696,17 +8287,28 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
           if (elapsed < 0) { invalid++; continue; }
           if (minBegin === null || b < minBegin) minBegin = b;
           if (maxEnd === null || e > maxEnd) maxEnd = e;
+          activeMs += elapsed / 1e6;
           const name = profileFrame.names[i];
           passes[name] = (passes[name] || 0) + elapsed / 1e6;
         }
+        if (!invalid && !profileFrame.skipped) endpoint?.(minBegin, maxEnd, activeMs);
+        if (frameNum <= stats.profiledFrame) return;
+        const timing = !invalid && !profileFrame.skipped &&
+          observeGpuFrame(frameNum, minBegin, maxEnd, activeMs, notifiedAt);
+        stats.gpuTiming = timing ? Object.freeze(timing) : null;
+        stats.profileReadbackMs = notifiedAt - submittedAt;
         stats.gpuPassMs = Object.freeze(passes);
         stats.gpuPassCount = profileFrame.names.length;
         stats.gpuPassesSkipped = profileFrame.skipped + invalid;
         stats.gpuFrameMs = (minBegin !== null && maxEnd !== null) ? Number(maxEnd - minBegin) / 1e6 : 0;
         stats.profiledFrame = frameNum;
         stats.profiledSubmitMs = submitMs;
-        profileRead.unmap();
-      }).catch((err) => { if (!disposed) console.warn("[Flint WebGPU] GPU timestamp readback failed:", err); }).finally(() => { profilePending = false; });
+      }).catch(err => {
+        if (!disposed) {
+          stats.profileErrors++;
+          console.warn("[Flint WebGPU] GPU timestamp readback failed:", err);
+        }
+      });
     }
     stats.drawCalls = drawCalls;
     stats.triangles = triangles;
@@ -7723,7 +8325,14 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
 
   // Only bind the WebGPU swapchain context once ALL pipelines have compiled cleanly,
   // preserving the canvas for seamless WebGL2 fallback on any WebGPU error.
-  ctx = canvas?.getContext?.("webgpu") || null;
+  if (options.presentation && options.presentation !== "direct") {
+    presentation = createFlintPresentationContext(canvas, {
+      mode: options.presentation, onPresent: options.onPresent,
+      maxPending: options.maxPresentationBatches ?? 3,
+    });
+  }
+  scheduler = createFlintFrameScheduler(device.queue, globalThis, () => stats.gpuTiming, presentation);
+  ctx = presentation || canvas?.getContext?.("webgpu") || null;
   if (!ctx) {
     return null;
   }
@@ -8113,7 +8722,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       srgbHardwarePost: srgbViewSupported,
       f16Enabled: hasF16,
       subgroupsEnabled: hasSubgroups,
-      bloomMode: bloomModeLabel,
+      bloomMode: bloomModeLabel, wideBloom,
       hdrBloom: Boolean((bloomSpdDownPipeline && bloomSpdUpPipeline) || bloomPipeline || (bloomDownPipeline && bloomUpPipeline)),
       clusteredLighting: Boolean(clusterPipeline),
       maxLights,
@@ -8165,8 +8774,13 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     hasGpuSplatSort,
     setAudioTelemetry,
     setCustomShaderParams,
+    presentation,
     renderViews,
     renderFrame,
+    captureFrame,
+    runFrames: scheduler.runFrames,
+    getSchedulingStats: scheduler.getSchedulingStats,
+    startFrameLoop: scheduler.startFrameLoop,
     setLut3D(cubeTextOrLut) {
       const lut = typeof cubeTextOrLut === "string" ? parseCubeLut3D(cubeTextOrLut) : cubeTextOrLut;
       if (lut && lut.data && lut.size >= 2) {
@@ -8212,13 +8826,16 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     dispose() {
       if (disposed) return;
       disposed = true;
+      scheduler.dispose();
+      presentation?.dispose();
       uploadSlots.clear();drawRecords.length=0;
       for(const page of stagingPages)page.buffer.destroy();
       stagingPages.length=0;
       mainBundles.clear();shadowBundles.clear();prefixBundles.clear();prepassBundles.clear();shadowMeshes.length=shadowCounts.length=0;
       _destroyAutoMega();
       meshletPass?.destroy();
-      profileQueries?.destroy(); profileBuffer?.destroy(); profileRead?.destroy();
+      profileQueries?.destroy(); profileBuffer?.destroy();
+      timestamps.destroy(); captures.destroy();
       frameBuffer.destroy();
       frameReflBuffer.destroy();
       waterUniformBuffer.destroy();
@@ -8320,6 +8937,9 @@ if (typeof module !== "undefined" && module.exports) {
     buildIdentityLut3D,
     unpackWasmTransformSlab,
     probeWebGPUBackend,
+    createFlintGpuTimeline,
+    createFlintFrameScheduler,
+    createFlintPresentationContext,
     createFlintWebGPURenderer,
   };
 }

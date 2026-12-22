@@ -1,0 +1,141 @@
+{
+  "space": "market",
+  "stall": "herbarium",
+  "origin": "Authored Flint reference render. Object outlines were marked on the 800 \u00d7 560 image. Base contacts were calibrated from the staging camera and rounded to pixels.",
+  "camera": {
+    "eye": [
+      5.5,
+      2.27,
+      0.05
+    ],
+    "target": [
+      5.2,
+      1.53,
+      -3.65
+    ]
+  },
+  "minimumBoxIoU": 0.85,
+  "image": "source.webp",
+  "cleanPlate": "clean.webp",
+  "objects": [
+    {
+      "id": "herbarium-stock",
+      "asset": "canister",
+      "support": "herbarium/counter",
+      "boundsPx": [
+        311,
+        295,
+        392,
+        407
+      ],
+      "contactPx": [
+        353,
+        394
+      ],
+      "materials": [
+        "painted steel",
+        "brass",
+        "paper"
+      ],
+      "observed": "Front label, round lid and front rim",
+      "inferred": "Back of label and base underside",
+      "position": [
+        5.468513,
+        1.03,
+        -3.254579
+      ],
+      "dimensionsMetres": [
+        0.38999998569488525,
+        0.4950000047683716,
+        0.38999998569488525
+      ],
+      "predictedBoundsPx": [
+        312,
+        296,
+        392,
+        406
+      ],
+      "boxIoU": 0.97002
+    },
+    {
+      "id": "lantern-2",
+      "asset": "lantern",
+      "support": "herbarium/shelf",
+      "boundsPx": [
+        468,
+        88,
+        522,
+        186
+      ],
+      "contactPx": [
+        494,
+        183
+      ],
+      "materials": [
+        "brass",
+        "amber glass",
+        "iron"
+      ],
+      "observed": "Handle, cap, front rails and globe",
+      "inferred": "Occluded cage rails and back of globe",
+      "position": [
+        4.495452,
+        2.0,
+        -4.557775
+      ],
+      "dimensionsMetres": [
+        0.3400000035762787,
+        0.6029311418533325,
+        0.3400000035762787
+      ],
+      "predictedBoundsPx": [
+        469,
+        90,
+        520,
+        184
+      ],
+      "boxIoU": 0.9059
+    },
+    {
+      "id": "crate-2",
+      "asset": "crate",
+      "support": "herbarium/counter",
+      "boundsPx": [
+        522,
+        314,
+        643,
+        396
+      ],
+      "contactPx": [
+        578,
+        381
+      ],
+      "materials": [
+        "walnut"
+      ],
+      "observed": "Slats, top rim and interior",
+      "inferred": "Floor-facing base and rear face",
+      "position": [
+        4.280028,
+        1.03,
+        -3.351469
+      ],
+      "dimensionsMetres": [
+        0.49000000953674316,
+        0.3149999976158142,
+        0.39800000190734863
+      ],
+      "predictedBoundsPx": [
+        523,
+        314,
+        642,
+        395
+      ],
+      "boxIoU": 0.97148
+    }
+  ],
+  "viewport": [
+    800,
+    560
+  ]
+}

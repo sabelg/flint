@@ -1,0 +1,84 @@
+<link id="port-icon" rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='5' fill='%23292531'/%3E%3Cpath d='M5 12l6 5 5-10 5 10 6-5-3 13H8z' fill='%23e5bf83'/%3E%3C/svg%3E">
+<style>
+body{margin:0;background:#494451;color:#f8e4c4;font-family:"Work Sans",system-ui,sans-serif}
+body>h1,body>footer{display:none}body>canvas{position:fixed;inset:0;width:100vw;height:100dvh;max-width:none;max-height:none;display:block;touch-action:none}
+#port{position:fixed;inset:0;pointer-events:none;background:linear-gradient(180deg,#221d313b,transparent 19%,transparent 76%,#211b2940)}
+#port *{box-sizing:border-box}#port button,#port select,#port a{pointer-events:auto}
+#port header{position:absolute;left:max(25px,env(safe-area-inset-left));top:max(18px,env(safe-area-inset-top));color:#fff2d6;text-shadow:0 1px 5px #292337,0 2px 15px #292337}
+#port header a{font-size:12px;color:inherit;text-decoration:none;border-bottom:1px solid #e4cab0}#port h2{margin:5px 0 0;font:normal clamp(32px,4.4vw,66px)/1 "Instrument Serif",Georgia,serif;letter-spacing:-.042em}
+#port nav{position:absolute;left:50%;bottom:max(20px,env(safe-area-inset-bottom));transform:translateX(-50%);display:flex;align-items:center;gap:8px;padding:6px;border:1px solid #bca27d90;background:#292531ed;border-radius:7px;box-shadow:0 4px 25px #241d333d}
+#port select,#port button{font:500 14px/1.2 "Work Sans",system-ui,sans-serif;color:#fff0d1;background:#423944;border:1px solid #8d79694a;border-radius:3px;cursor:pointer;min-height:42px;padding:0 13px}
+#port select{min-width:145px}#port button[aria-pressed=true]{background:#ddbd89;color:#29232e}#port :focus-visible{outline:2px solid #ffe192;outline-offset:3px}
+#port #status{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);background:#292531ed;border-radius:5px;padding:9px 14px}
+#port #status[hidden]{display:none}
+@media(max-width:580px){#port header{left:16px;top:max(14px,env(safe-area-inset-top))}#port nav{bottom:max(12px,env(safe-area-inset-bottom));gap:5px}#port select{min-width:132px}}
+#port[data-touring=true] header{opacity:0}#port[data-touring=true] header:focus-within{opacity:1}
+#port header{transition:opacity .35s}
+@media(prefers-reduced-motion:reduce){#port header{transition:none}}
+</style>
+<section id="port" aria-label="Crown of Salt">
+<header><a href="./">Flint Art Gallery</a><h2>Crown of Salt</h2></header>
+<span id="status" role="status">Opening the port…</span>
+<nav aria-label="Explore the port"><select id="district" aria-label="Viewpoint"><option>City skyline</option><option>Salt causeway</option><option>Cloth market</option><option>Palace steps</option><option>Eastern wharf</option><option>Salt pans</option></select><button type="button" id="tour" aria-pressed="false">Play tour</button></nav>
+</section>
+<script>
+document.head.append(document.getElementById('port-icon'));
+document.title='Crown of Salt · Flint Art Gallery';
+window.flintPresentation={
+ preferredBackend:'webgl2',retainFrame:true,maxPixelRatio:1.45,
+ atmosphere:{color:[.67,.71,.76],density:.00072},
+ mount({canvas,setView,control,resume}) {
+   const select=document.getElementById('district'),tour=document.getElementById('tour');
+   canvas.setAttribute('aria-label','Salt port in 3D. Drag to orbit and pinch or scroll to zoom.');
+   const shots=[
+     [[83.65,33,118.66],[66.65,35,111.66],[6.05,10.7,-8.2],1.113],
+     [[-2.42,6.45,113],[-1.32,6.8,98],[-0.7,6.7,45.9],1.127],
+     [[3,6.12,49.53],[2.2,6.24,43.53],[-1.53,6.13,30.85],1.093],
+     [[1.97,11.05,7.91],[-1.93,12.35,1.71],[-1.01,15.31,-37.57],1.048],
+     [[41.75,2.79,85.45],[37.25,3.24,83.65],[33.53,5.41,50.3],1.016],
+     [[107.74,12.54,139.2],[98.74,14.14,134.2],[44.6,5.69,53.53],1.061]
+   ];
+   let index=0,playing=false,started=0,untilNextFrame=true,lastDraw=0;
+   const motion=matchMedia('(prefers-reduced-motion: reduce)');
+   function motionSetting(){control(0,motion.matches?0:1);if(!motion.matches)resume();untilNextFrame=true}
+   motion.addEventListener('change',motionSetting);
+   motionSetting();
+   function view(t=0){
+     const [a,b,target,gain]=shots[index];
+     canvas.style.filter="brightness("+gain+") contrast(1.035) saturate(.96)";
+     const narrow=canvas.clientWidth/Math.max(1,canvas.clientHeight)<.85;
+     const scale=narrow&&index===0?1.33:1;
+     const eye=a.map((v,i)=>target[i]+(v+(b[i]-v)*t-target[i])*scale);
+     const arc=Math.sin(t*Math.PI)*Math.min(1.35,Math.hypot(b[0]-a[0],b[2]-a[2])*.07);
+     eye[0]+=arc;eye[1]+=.24*arc;
+     const aim=target.map((v,i)=>v+(b[i]-a[i])*t*.13);
+     setView(eye,aim,{minDistance:1.8,maxDistance:395});
+   }
+   function play(enabled){
+     playing=enabled;tour.textContent=enabled?'Stop tour':'Play tour';
+     tour.setAttribute('aria-pressed',String(enabled));
+     document.getElementById('port').dataset.touring=String(enabled);
+     if(enabled){started=performance.now();view()}
+     untilNextFrame=true;
+   }
+   select.addEventListener('change',()=>{play(false);index=select.selectedIndex;control(1,index);view()});
+   tour.addEventListener('click',()=>play(!playing));
+   canvas.addEventListener('pointerdown',()=>{if(playing)play(false)});
+   canvas.addEventListener('wheel',()=>{if(playing)play(false)},{passive:true});
+   window.addEventListener('keydown',e=>{if(e.key==='Escape'&&playing)play(false)});
+   window.addEventListener('resize',()=>{if(!playing){view();untilNextFrame=true}});
+   view();
+   return {orbitPrimary:true,needsRender:()=>playing||untilNextFrame||(!motion.matches&&performance.now()-lastDraw>95),update(now){
+     document.getElementById('status').hidden=true;
+     untilNextFrame=false;lastDraw=now;
+     if(!playing)return {shadowChanged:false};
+     const duration=6500,elapsed=Math.max(0,now-started);
+     const steps=Math.floor(elapsed/duration);
+     if(steps){index=(index+steps)%shots.length;select.selectedIndex=index;control(1,index);started+=duration*steps}
+     const t=(elapsed%duration)/duration;
+     view(motion.matches?0:t*t*(3-2*t));
+     return {shadowChanged:false};
+   }};
+ }
+};
+</script>

@@ -144,6 +144,7 @@ from flint.procedural.floorplan import (
 )
 from flint.procedural.loop_bundle import (
     LoopRefineConfig,
+    colmap_observations,
     build_synthetic_orbit_sfm_bench,
     coarse_pose_graph_average,
     compute_reprojection_rmse,
@@ -1701,6 +1702,7 @@ def dispatch_mcp_assets_tool(
         var stop_it = 0
         var converged = True
         var src_kind = String("demo_orbit")
+        var track_observations = 0
 
         if raw_tum.byte_length() > 0:
             var st: String
@@ -1739,8 +1741,12 @@ def dispatch_mcp_assets_tool(
                     )
                 sfm_scene.cameras = parse_colmap_cameras_bin(cbin)
                 var bin_imgs = parse_colmap_images_bin(ibin)
+                if len(sfm_scene.cameras)==0 or len(bin_imgs)==0:
+                    return (True, True, '{"ok":false,"error":"unsupported camera or incomplete binary COLMAP model"}')
                 sfm_scene.poses.clear()
                 for bi in range(len(bin_imgs)):
+                    if sfm_scene.find_camera_idx(bin_imgs[bi].pose.camera_id)<0:
+                        return (True, True, '{"ok":false,"error":"missing camera in COLMAP model"}')
                     sfm_scene.poses.append(bin_imgs[bi].pose.copy())
                 var pbin = read_bytes(sc + "/points3D.bin")
                 if len(pbin) > 0:
@@ -1748,6 +1754,33 @@ def dispatch_mcp_assets_tool(
                     sfm_scene.points.clear()
                     for pi in range(len(bin_pts)):
                         sfm_scene.points.append(bin_pts[pi].point)
+                    if len(bin_pts)==0 and (len(pbin)!=8 or pbin[0]!=0):
+                        return (True, True, '{"ok":false,"error":"incomplete points3D.bin"}')
+                    try:
+                        var observed=colmap_observations(bin_imgs, bin_pts)
+                        track_observations=len(observed)
+                        if track_observations>0:
+                            var rectified=True
+                            for lens in sfm_scene.cameras:
+                                rectified=rectified and lens.k1==0 and lens.k2==0 and lens.p1==0 and lens.p2==0
+                            if not rectified and do_refine:
+                                return (True, True, '{"ok":false,"error":"undistort COLMAP inputs before pinhole refinement"}')
+                            if rectified:
+                                rmse_before=compute_reprojection_rmse(sfm_scene,observed)
+                                rmse_after=rmse_before
+                                if do_refine:
+                                    var candidate=sfm_scene.copy()
+                                    var fit=refine_sfm_adaptive(candidate,observed,LoopRefineConfig.default_cfg())
+                                    var error_after=compute_reprojection_rmse(candidate,observed)
+                                    if error_after<=rmse_before:
+                                        sfm_scene=candidate^
+                                        rmse_after=error_after
+                                        converged=fit.converged
+                                    else:
+                                        converged=False
+                                    stop_it=fit.stop_iter
+                    except e:
+                        return (True, True, '{"ok":false,"error":' + json_quote(String(e)) + "}")
                 src_kind = "colmap_bin:" + raw_colmap
         else:
             var bench = build_synthetic_orbit_sfm_bench(8, 36, Float32(0.08), Float32(0.06))
@@ -1824,6 +1857,7 @@ def dispatch_mcp_assets_tool(
             + ',"cameras":' + String(len(sfm_scene.cameras))
             + ',"poses":' + String(interp_count)
             + ',"points":' + String(len(sfm_scene.points))
+            + ',"track_observations":' + String(track_observations)
             + ',"rmse_before_px":' + String(Float64(rmse_before))
             + ',"rmse_after_px":' + String(Float64(rmse_after))
             + ',"stop_iter":' + String(stop_it)

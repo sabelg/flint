@@ -1,0 +1,10 @@
+{
+  "format": "flseq", "version": 2, "name": "Alder Pass descent", "fps": 24, "duration_sec": 9,
+  "tracks": [{
+    "id": 1, "kind": 0, "name": "Trail camera", "muted": false,
+    "keyframes": [
+      {"t": 0, "v": [2.25, 7.45, 15.5, 1.2, 4.8, -34], "fov": 49, "interp": 1, "label": "Trailhead"},
+      {"t": 9, "v": [-4.9, 6.45, 11.4, 1.2, 4.8, -34], "fov": 49, "interp": 1, "label": "Village overlook"}
+    ]
+  }]
+}

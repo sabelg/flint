@@ -1,0 +1,125 @@
+{
+  "source_image_sha256": "72785412200dcb9f5c6bc4eaa3018172293f67836627708e6bce78150109af15",
+  "scale_anchor_m": {
+    "plush_height": 0.32
+  },
+  "props": {
+    "chair": {
+      "near_triangles": 34066,
+      "far_triangles": 24500,
+      "prepared": {
+        "triangles": 34066,
+        "open_edges": 0,
+        "nonmanifold_edges": 0,
+        "zero_area": 0
+      },
+      "lod_view_mean_absolute_rgb_error": {
+        "front": 0.00059,
+        "side": 0.00061
+      },
+      "lod_distance": {
+        "ok": true,
+        "divisions": 1,
+        "source_mean": 0.00036627827459823683,
+        "target_mean": 0.0005165794652768641,
+        "sampled_hausdorff": 0.009180311113595963
+      },
+      "pivot_support_gap_m": {
+        "near": 0.0,
+        "far": 0.0
+      }
+    },
+    "plush": {
+      "near_triangles": 39588,
+      "far_triangles": 18210,
+      "prepared": {
+        "triangles": 39588,
+        "open_edges": 0,
+        "nonmanifold_edges": 0,
+        "zero_area": 0
+      },
+      "lod_view_mean_absolute_rgb_error": {
+        "front": 0.00142,
+        "side": 0.00113
+      },
+      "lod_distance": {
+        "ok": true,
+        "divisions": 1,
+        "source_mean": 0.0001643788324185216,
+        "target_mean": 0.00022755246453833944,
+        "sampled_hausdorff": 0.0028563097584992647
+      },
+      "pivot_support_gap_m": {
+        "near": -4.37e-06,
+        "far": 2.111e-05
+      },
+      "source_photo_silhouette_iou": 0.88225
+    },
+    "table": {
+      "near_triangles": 10736,
+      "far_triangles": 4938,
+      "prepared": {
+        "triangles": 10736,
+        "open_edges": 0,
+        "nonmanifold_edges": 0,
+        "zero_area": 0
+      },
+      "lod_view_mean_absolute_rgb_error": {
+        "front": 0.00098,
+        "side": 0.00125
+      },
+      "lod_distance": {
+        "ok": true,
+        "divisions": 1,
+        "source_mean": 0.00018272953123837931,
+        "target_mean": 0.0002761184098746071,
+        "sampled_hausdorff": 0.012289930135011673
+      },
+      "pivot_support_gap_m": {
+        "near": 0.0,
+        "far": 0.00022
+      }
+    },
+    "plant": {
+      "near_triangles": 46294,
+      "far_triangles": 34500,
+      "prepared": {
+        "triangles": 46294,
+        "open_edges": 0,
+        "nonmanifold_edges": 0,
+        "zero_area": 0
+      },
+      "lod_view_mean_absolute_rgb_error": {
+        "front": 0.00038,
+        "side": 0.00061
+      },
+      "lod_distance": {
+        "ok": true,
+        "divisions": 1,
+        "source_mean": 9.78110415744295e-05,
+        "target_mean": 0.00013725438898447355,
+        "sampled_hausdorff": 0.0024355698842555285
+      },
+      "pivot_support_gap_m": {
+        "near": -5e-06,
+        "far": -1.5e-05
+      }
+    }
+  },
+  "near_triangles_total": 130684,
+  "far_triangles_total": 82148,
+  "scene_checks": {
+    "movement_and_collision": "passed",
+    "near_far_switch_all_props": "passed",
+    "camera_captures": [
+      "room",
+      "chair",
+      "table"
+    ],
+    "capture_size_px": [
+      1100,
+      740
+    ],
+    "window_smoke_frames": 5
+  }
+}
