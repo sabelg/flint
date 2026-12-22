@@ -7,13 +7,13 @@
 | Metric | Count |
 | --- | ---: |
 | Subpackages (`src/flint/*`) | 31 |
-| Mojo Modules (`.mojo`) | 841 |
-| Documented Modules | 839 / 841 (99.8%) |
-| Public `struct` Types | 2585 |
+| Mojo Modules (`.mojo`) | 846 |
+| Documented Modules | 844 / 846 (99.8%) |
+| Public `struct` Types | 2610 |
 | Public `trait` Interfaces | 28 |
-| Public Top-Level `def` Functions | 5790 |
-| Public Struct/Trait Methods | 11916 |
-| Public `comptime` Constants | 8856 |
+| Public Top-Level `def` Functions | 5813 |
+| Public Struct/Trait Methods | 11987 |
+| Public `comptime` Constants | 8988 |
 
 ## Subpackage Index
 
@@ -32,7 +32,7 @@
 | [`flint.gameplay`](#package-flintgameplay) | 5 | 100.0% | 25 | 0 | 14 | 31 | Commercial Action-RPG Gameplay Kit (`flint.gameplay`). |
 | [`flint.input`](#package-flintinput) | 5 | 100.0% | 19 | 0 | 14 | 56 | `flint.input` — Pure-Mojo Linux Evdev Gamepad Hub & Context-Stacked Declarative `InputMap`. |
 | [`flint.lab`](#package-flintlab) | 2 | 100.0% | 2 | 0 | 4 | 0 | Flint Engine Subsystem Lab & Microbenchmark Harness (`flint.lab`). |
-| [`flint.ml`](#package-flintml) | 165 | 100.0% | 311 | 3 | 732 | 715 | Flint Engine ML Subpackage (`flint.ml`). Import concrete submodules directly (e.g. `flint.ml.onnx`, `flint.... |
+| [`flint.ml`](#package-flintml) | 170 | 100.0% | 336 | 3 | 755 | 847 | Flint Engine ML Subpackage (`flint.ml`). Import concrete submodules directly (e.g. `flint.ml.onnx`, `flint.... |
 | [`flint.narrative`](#package-flintnarrative) | 2 | 100.0% | 9 | 0 | 8 | 4 | Flint v5 Data-Driven Narrative, Quest & Inventory Kit (`flint.narrative`). |
 | [`flint.nav`](#package-flintnav) | 6 | 100.0% | 34 | 0 | 5 | 50 | Flint v5 Navigation & Crowd Steering Package (`flint.nav`). |
 | [`flint.net`](#package-flintnet) | 23 | 100.0% | 131 | 5 | 125 | 389 | Flint v5 Networking, Deterministic GGPO Rollback & Snapshot Replication (`flint.net`). |
@@ -1208,7 +1208,7 @@ Engine Lab Benchmark & Determinism Verification Suite (`flint.lab.bench_suite`).
 
 Flint Engine ML Subpackage (`flint.ml`). Import concrete submodules directly (e.g. `flint.ml.onnx`, `flint.ml.rgbmocap`, `flint.ml.llm.npc`).
 
-**Stats:** 165 modules (100.0% documented), 311 structs, 3 traits, 732 functions, 715 comptimes.
+**Stats:** 170 modules (100.0% documented), 336 structs, 3 traits, 755 functions, 847 comptimes.
 
 ### `flint.ml` ([`src/flint/ml/__init__.mojo`](../src/flint/ml/__init__.mojo))
 Flint Engine ML Subpackage (`flint.ml`). Import concrete submodules directly (e.g. `flint.ml.onnx`, `flint.ml.rgbmocap`, `flint.ml.llm.npc`).
@@ -1428,6 +1428,35 @@ Text to animated character (`flint.ml.gen_character`): a prompt in, a textured, 
 - **Structs (3):** `GenCharacterRequest`, `GenCharacterResult`, `GenCharacterRun` (4m)
 - **Functions (11):** `gen_stage_name`, `gen_character_validate`, `gen_character_plan`, `gen_character_stage_path`, `gen_character_final_path`, `gen_character_stage_preview_path`, `gen_character_preview_path`, `write_contact_sheet`, `render_character_preview`, `gen_character_result_json`, `generate_character`
 - **Comptimes (5):** `GEN_STAGE_MESH`, `GEN_STAGE_TEXTURE`, `GEN_STAGE_RIG`, `GEN_STAGE_CLIP`, `GEN_STAGE_COUNT`
+
+### `flint.ml.gnm_gpu` ([`src/flint/ml/gnm_gpu.mojo`](../src/flint/ml/gnm_gpu.mojo))
+Native MAX GPU (`max.gpu`) backend for Google GNM (`flint.ml.gnm_gpu`).
+- **Structs (1):** `GnmGpuBackend` (6m)
+- **Functions (2):** `pack_skin_matrices_12`, `max_gpu_available`
+- **Comptimes (3):** `FP`, `IP`, `GNM_GPU_BLK`
+
+### `flint.ml.gnm_math` ([`src/flint/ml/gnm_math.mojo`](../src/flint/ml/gnm_math.mojo))
+Core kinematics, deformation rig, UDIM, landmarks & RLS math for Google GNM (`flint.ml.gnm_math`).
+- **Structs (4):** `Mat3` (4m), `Mat4` (4m), `DeformationRig` (4m), `LandmarkConfig` (1m)
+- **Functions (13):** `axis_angle_to_rotmat`, `rotmat_to_axis_angle`, `rotmat_to_extrinsic_xyz_euler`, `axis_angle_to_quat`, `extract_bone_x_twist_angle`, `convert_rotations_frame`, `joint_transforms_world`, `apply_lbs_cpu`, `compute_vertex_normals_cpu`, `udim_tile_offset`, `offset_face_uvs_into_udim`, `solve_cholesky_spd`, `solve_regularized_least_squares`
+- **Comptimes (14):** `GNM_EPSILON`, `NO_TWIST_DRIVER`, `SMALL_HALF_ANGLE_SQ`, `ROT_FRAME_WORLD_ALIGNED`, `ROT_FRAME_BONE_ALIGNED`, `UDIM_FIRST_TILE`, `UDIM_TILES_PER_ROW`, `UDIM_SKIN`, `UDIM_LEFT_EYE_INTERIOR`, `UDIM_LEFT_EYE_EXTERIOR`, `UDIM_RIGHT_EYE_INTERIOR`, `UDIM_RIGHT_EYE_EXTERIOR`, `UDIM_TEETH_AND_GUMS`, `UDIM_TONGUE`
+
+### `flint.ml.gnm_openxr` ([`src/flint/ml/gnm_openxr.mojo`](../src/flint/ml/gnm_openxr.mojo))
+GNM <-> OpenXR-68 <-> Flint ARKit-52 / Audio2Face conversion (`flint.ml.gnm_openxr`).
+- **Structs (3):** `EyeLookConverter` (1m), `OpenXRPostprocessor` (2m), `OpenXRConversion` (5m)
+- **Functions (3):** `openxr_blendshape_names`, `openxr68_to_arkit52`, `arkit52_to_openxr68`
+- **Comptimes (70):** `OPENXR_COUNT`, `ARKIT_COUNT`, `XR_BROW_LOWERER_L`, `XR_BROW_LOWERER_R`, `XR_CHEEK_PUFF_L`, `XR_CHEEK_PUFF_R`, `XR_CHEEK_RAISER_L`, `XR_CHEEK_RAISER_R`, `XR_CHEEK_SUCK_L`, `XR_CHEEK_SUCK_R`, `XR_CHIN_RAISER_B`, `XR_CHIN_RAISER_T`, `XR_DIMPLER_L`, `XR_DIMPLER_R`, `XR_EYES_CLOSED_L`, `XR_EYES_CLOSED_R`, `XR_EYES_LOOK_DOWN_L`, `XR_EYES_LOOK_DOWN_R`, `XR_EYES_LOOK_LEFT_L`, `XR_EYES_LOOK_LEFT_R`, `XR_EYES_LOOK_RIGHT_L`, `XR_EYES_LOOK_RIGHT_R`, `XR_EYES_LOOK_UP_L`, `XR_EYES_LOOK_UP_R`, `XR_INNER_BROW_RAISER_L`, `XR_INNER_BROW_RAISER_R`, `XR_JAW_DROP`, `XR_JAW_SIDEWAYS_LEFT`, `XR_JAW_SIDEWAYS_RIGHT`, `XR_JAW_THRUST`, `XR_LID_TIGHTENER_L`, `XR_LID_TIGHTENER_R`, `XR_LIP_CORNER_DEPRESSOR_L`, `XR_LIP_CORNER_DEPRESSOR_R`, `XR_LIP_CORNER_PULLER_L`, `XR_LIP_CORNER_PULLER_R`, `XR_LIP_FUNNELER_LB`, `XR_LIP_FUNNELER_LT`, `XR_LIP_FUNNELER_RB`, `XR_LIP_FUNNELER_RT`, `XR_LIP_PRESSOR_L`, `XR_LIP_PRESSOR_R`, `XR_LIP_PUCKER_L`, `XR_LIP_PUCKER_R`, `XR_LIP_STRETCHER_L`, `XR_LIP_STRETCHER_R`, `XR_LIP_SUCK_LB`, `XR_LIP_SUCK_LT`, `XR_LIP_SUCK_RB`, `XR_LIP_SUCK_RT`, `XR_LIP_TIGHTENER_L`, `XR_LIP_TIGHTENER_R`, `XR_LIPS_TOWARD`, `XR_LOWER_LIP_DEPRESSOR_L`, `XR_LOWER_LIP_DEPRESSOR_R`, `XR_MOUTH_LEFT`, `XR_MOUTH_RIGHT`, `XR_NOSE_WRINKLER_L`, `XR_NOSE_WRINKLER_R`, `XR_OUTER_BROW_RAISER_L`, `XR_OUTER_BROW_RAISER_R`, `XR_UPPER_LID_RAISER_L`, `XR_UPPER_LID_RAISER_R`, `XR_UPPER_LIP_RAISER_L`, `XR_UPPER_LIP_RAISER_R`, `XR_TONGUE_OUT`, `XR_TONGUE_LEFT`, `XR_TONGUE_RIGHT`, `XR_TONGUE_UP`, `XR_TONGUE_DOWN`
+
+### `flint.ml.gnm_predict` ([`src/flint/ml/gnm_predict.mojo`](../src/flint/ml/gnm_predict.mojo))
+Google GNM Prediction & First-Order Fitter on Mojo MAX (`flint.ml.gnm_predict`).
+- **Structs (12):** `FaceRoi` (3m), `Dense2DLandmarks` (2m), `UncertaintyRoiTracker` (1m), `GnmCamera` (4m), `GnmLandmarkPredictor` (2m), `GmrOutput`, `GnmMeshRegressor` (2m), `FitterConfig`, `FitResult`, `FirstOrderFitter` (1m), `GnmPipelineFrameResult`, `GnmPipeline` (1m)
+- **Functions (5):** `solve_pnp_gauss_newton`, `eyeball_collision_loss`, `sticky_lips_loss`, `parameter_prior_loss`, `temporal_smoothness_loss`
+- **Comptimes (10):** `GLR_PRESET_VIT_LARGE`, `GLR_PRESET_EDGE_XXS`, `GMR_PRESET_VIT_LARGE`, `ROBUST_L2`, `ROBUST_HUBER`, `ROBUST_GEMAN_MCCLURE`, `ROBUST_CAUCHY`, `EYEBALL_CONTACT_OFFSET`, `EYEBALL_SKIN_OFFSET`, `EYEBALL_THICKNESS_OFFSET`
+
+### `flint.ml.gnm_shape` ([`src/flint/ml/gnm_shape.mojo`](../src/flint/ml/gnm_shape.mojo))
+Google GNM Head parametric 3D model & CVAE Semantic Samplers (`flint.ml.gnm_shape`).
+- **Structs (5):** `GnmHeadModel` (17m), `MlpLayer`, `CvaeMlpDecoder` (3m), `ExpressionSampler` (4m), `IdentitySampler` (4m)
+- **Comptimes (35):** `GNM_LICENSE`, `GNM_COMMERCIAL_SAFE`, `GNM_VERSION_V3`, `GNM_VERSION_V4`, `GNM_VARIANT_HEAD`, `GNM_VARIANT_OPENXR_HEAD`, `GENDER_FEMALE`, `GENDER_MALE`, `NUM_GENDERS`, `ETHNICITY_MIDDLE_EASTERN`, `ETHNICITY_ASIAN`, `ETHNICITY_WHITE`, `ETHNICITY_BLACK`, `NUM_ETHNICITIES`, `EXPR_SURPRISE`, `EXPR_DISGUST`, `EXPR_SUCK`, `EXPR_COMPRESS_FACE`, `EXPR_STRETCH_FACE`, `EXPR_HAPPY`, `EXPR_SQUINT`, `EXPR_PLATYSMA`, `EXPR_BLOW`, `EXPR_FUNNELER`, `EXPR_SMILE_WIDE`, `EXPR_CORNERS_DOWN`, `EXPR_PUCKER`, `EXPR_WINK_LEFT`, `EXPR_WINK_RIGHT`, `EXPR_MOUTH_LEFT`, `EXPR_MOUTH_RIGHT`, `EXPR_LIPS_ROLL_IN`, `EXPR_SNARL`, `EXPR_TONGUE_CENTER`, `NUM_SEMANTIC_EXPRESSIONS`
 
 ### `flint.ml.gpu` ([`src/flint/ml/gpu.mojo`](../src/flint/ml/gpu.mojo))
 MAX GPU backend for the ONNX interpreter.
