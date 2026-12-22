@@ -19,6 +19,7 @@ EXPORTS = (
     "fp_pos_ptr",
     "fp_norm_ptr",
     "fp_rgba_ptr",
+    "fp_mat_ptr",
     "fp_idx_ptr",
     "fp_edge_ptr",
     "fp_scan_xyz_ptr",

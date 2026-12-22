@@ -1,24 +1,119 @@
-// Flint Pascal Scan-to-BIM Editor — Pure WebGPU Architectural & Point-Cloud Renderer (Zero Three.js)
+// Flint Pascal Scan-to-BIM Editor — Photorealistic WebGPU PBR + 2048px Sun Shadow Map + 4x MSAA + Procedural Architectural Textures (Zero Three.js)
 
-const WGSL_MESH = /* wgsl */ `
+const WGSL_SHADER = /* wgsl */ `
 struct Uniforms {
   vp: mat4x4<f32>,
+  lightVP: mat4x4<f32>,
   camPos: vec4<f32>,
-  sunDir: vec4<f32>,
-  params: vec4<f32>, // x=pointSize, y=scanOpacity, z=edgeOpacity, w=time
+  sunDir: vec4<f32>,   // xyz = normalized sun dir, w = sun intensity
+  sunCol: vec4<f32>,   // rgb = warm/cool sun tint, w = isLightTheme (1=studio, 0=dark)
+  params: vec4<f32>,   // x=pointSize, y=scanOpacity, z=edgeOpacity, w=time
 };
 @group(0) @binding(0) var<uniform> U: Uniforms;
+@group(0) @binding(1) var shadowMap: texture_depth_2d;
+@group(0) @binding(2) var shadowSampler: sampler_comparison;
 
+// ---- Fast deterministic 2D & 3D procedural value noise + FBM (zero external textures) ----
+fn hash21(p: vec2<f32>) -> f32 {
+  var q = fract(p * vec2<f32>(123.34, 456.21));
+  q += dot(q, q + 45.32);
+  return fract(q.x * q.y);
+}
+
+fn vnoise2(p: vec2<f32>) -> f32 {
+  let i = floor(p);
+  let f = fract(p);
+  let u = f * f * (3.0 - 2.0 * f);
+  let a = hash21(i);
+  let b = hash21(i + vec2<f32>(1.0, 0.0));
+  let c = hash21(i + vec2<f32>(0.0, 1.0));
+  let d = hash21(i + vec2<f32>(1.0, 1.0));
+  return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+fn fbm2(p: vec2<f32>) -> f32 {
+  var v = 0.0;
+  var a = 0.5;
+  var q = p;
+  for (var k = 0; k < 3; k++) {
+    v += a * vnoise2(q);
+    q = q * 2.03 + vec2<f32>(13.7, 7.3);
+    a *= 0.5;
+  }
+  return v;
+}
+
+// ---- 9-tap soft PCF Directional Sun Shadow Map lookup (uniform control flow!) ----
+fn sampleShadowPCF(wpos: vec3<f32>, N: vec3<f32>) -> f32 {
+  let L = normalize(U.sunDir.xyz);
+  let ndl = max(dot(N, L), 0.0);
+  // Normal offset bias eliminates shadow acne on oblique walls and floors
+  let biasedPos = wpos + N * mix(0.045, 0.015, ndl) + L * 0.015;
+  let lclip = U.lightVP * vec4<f32>(biasedPos, 1.0);
+  let ndc = lclip.xyz / max(lclip.w, 1e-5);
+  let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+  let depth = ndc.z - 0.0012;
+  let texel = 1.65 / 2048.0;
+
+  var acc = 0.0;
+  acc += textureSampleCompare(shadowMap, shadowSampler, uv + vec2<f32>(-texel, -texel), depth);
+  acc += textureSampleCompare(shadowMap, shadowSampler, uv + vec2<f32>(0.0,    -texel), depth);
+  acc += textureSampleCompare(shadowMap, shadowSampler, uv + vec2<f32>( texel, -texel), depth);
+  acc += textureSampleCompare(shadowMap, shadowSampler, uv + vec2<f32>(-texel,  0.0  ), depth);
+  acc += textureSampleCompare(shadowMap, shadowSampler, uv,                             depth);
+  acc += textureSampleCompare(shadowMap, shadowSampler, uv + vec2<f32>( texel,  0.0  ), depth);
+  acc += textureSampleCompare(shadowMap, shadowSampler, uv + vec2<f32>(-texel,  texel), depth);
+  acc += textureSampleCompare(shadowMap, shadowSampler, uv + vec2<f32>(0.0,     texel), depth);
+  acc += textureSampleCompare(shadowMap, shadowSampler, uv + vec2<f32>( texel,  texel), depth);
+
+  let inBounds = step(0.002, uv.x) * step(uv.x, 0.998) * step(0.002, uv.y) * step(uv.y, 0.998) * step(0.0, depth) * step(depth, 1.0);
+  return mix(1.0, acc / 9.0, inBounds);
+}
+
+// ---- Cook-Torrance GGX Specular + ACES Filmic Tone Mapping ----
+fn ggxSpec(N: vec3<f32>, V: vec3<f32>, L: vec3<f32>, roughness: f32, F0: vec3<f32>) -> vec3<f32> {
+  let H = normalize(V + L);
+  let ndh = max(dot(N, H), 0.0);
+  let ndv = max(dot(N, V), 0.001);
+  let ndl = max(dot(N, L), 0.001);
+  let hdv = max(dot(H, V), 0.0);
+  let a = roughness * roughness;
+  let a2 = max(a * a, 0.002);
+  let denom = ndh * ndh * (a2 - 1.0) + 1.0;
+  let D = a2 / (3.14159265 * denom * denom);
+  let k = (roughness + 1.0) * (roughness + 1.0) / 8.0;
+  let G = (ndv / (ndv * (1.0 - k) + k)) * (ndl / (ndl * (1.0 - k) + k));
+  let F = F0 + (vec3<f32>(1.0) - F0) * pow(1.0 - hdv, 5.0);
+  return (D * G * F) / (4.0 * ndv * ndl + 0.001);
+}
+
+fn acesFilmic(x: vec3<f32>) -> vec3<f32> {
+  let a = 2.51;
+  let b = 0.03;
+  let c = 2.43;
+  let d = 0.59;
+  let e = 0.14;
+  return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+// ---- Shadow Depth-Only Pass ----
+@vertex fn vs_shadow(@location(0) pos: vec3<f32>) -> @builtin(position) vec4<f32> {
+  return U.lightVP * vec4<f32>(pos, 1.0);
+}
+
+// ---- Main Architectural PBR Mesh Pass ----
 struct VIn {
   @location(0) pos: vec3<f32>,
   @location(1) norm: vec3<f32>,
   @location(2) col: vec4<f32>,
+  @location(3) matId: f32,
 };
 struct VOut {
   @builtin(position) clip: vec4<f32>,
   @location(0) wpos: vec3<f32>,
   @location(1) norm: vec3<f32>,
   @location(2) col: vec4<f32>,
+  @location(3) matId: f32,
 };
 
 @vertex fn vs_mesh(v: VIn) -> VOut {
@@ -27,41 +122,231 @@ struct VOut {
   o.wpos = v.pos;
   o.norm = v.norm;
   o.col = v.col;
+  o.matId = v.matId;
   return o;
 }
 
 @fragment fn fs_mesh(i: VOut) -> @location(0) vec4<f32> {
-  let N = normalize(i.norm);
-  let L = normalize(U.sunDir.xyz);
+  var N = normalize(i.norm);
   let V = normalize(U.camPos.xyz - i.wpos);
-  let isLight = U.params.w > 0.5;
-  let ndl = max(dot(N, L), 0.0);
-  let backFill = max(dot(N, normalize(vec3<f32>(-0.6, 0.5, -0.5))), 0.0);
-  let hemi = 0.5 + 0.5 * N.y;
-  let sky = select(
-    mix(vec3<f32>(0.24, 0.27, 0.33), vec3<f32>(0.64, 0.76, 0.92), hemi),
-    mix(vec3<f32>(0.66, 0.64, 0.61), vec3<f32>(0.96, 0.98, 1.02), hemi),
-    isLight
-  );
-  let sun = select(
-    vec3<f32>(1.05, 0.98, 0.88) * (0.28 + 0.72 * abs(dot(N, L))),
-    vec3<f32>(1.06, 1.01, 0.92) * (0.38 + 0.62 * ndl) + vec3<f32>(0.22, 0.24, 0.28) * backFill,
-    isLight
-  );
-  let H = normalize(L + V);
-  let spec = pow(max(abs(dot(N, H)), 0.0), 38.0) * select(0.06, 0.40, i.col.a < 0.9);
-  // Architectural contact AO near floor and subtle corner darkening
-  let heightAo = clamp(0.84 + 0.16 * clamp((i.wpos.y + 0.08) * 0.75, 0.0, 1.0), 0.84, 1.0);
-  var rgb = i.col.rgb * select(sun * 0.76 + sky * 0.44, sun * 0.56 + sky * 0.56, isLight) * heightAo + vec3<f32>(spec);
-  if (isLight) {
-    // Gentle studio filmic curve preserving warm whites and oak tones
-    rgb = rgb / (rgb + vec3<f32>(0.42)) * 1.38;
-  } else {
-    rgb = rgb / (rgb + vec3<f32>(0.28)) * 1.18;
+  // Flip normal for double-sided faces so interiors always light accurately
+  if (dot(N, V) < 0.0) { N = -N; }
+  let L = normalize(U.sunDir.xyz);
+  let isLight = U.sunCol.w > 0.5;
+  let shadow = sampleShadowPCF(i.wpos, N);
+
+  let mid = i32(round(i.matId));
+  var baseCol = i.col.rgb;
+  var roughness = 0.72;
+  var metallic = 0.0;
+  var alpha = i.col.a;
+  var bumpN = N;
+
+  // Choose clean triplanar UV coordinates by dominant normal axis
+  let an = abs(N);
+  var uv = i.wpos.xz;
+  if (an.x > an.y && an.x > an.z) {
+    uv = i.wpos.zy;
+  } else if (an.z > an.y && an.z > an.x) {
+    uv = i.wpos.xy;
   }
-  return vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), i.col.a);
+
+  // ---- World-Space Procedural Architectural PBR Material Synthesizer ----
+  if (mid == 0) {
+    // 0: Warm Architectural Plaster / Stucco Walls + Clean Cutaway Top Cap
+    let grain = fbm2(uv * 11.0);
+    let fine = vnoise2(uv * 42.0);
+    if (N.y > 0.85 && i.wpos.y > 2.2) {
+      // Darker architectural poché cutaway wall top cap (reads cleanly in 3D!)
+      baseCol = mix(baseCol * 0.62, vec3<f32>(0.42, 0.44, 0.47), 0.45);
+      roughness = 0.86;
+    } else {
+      baseCol *= 0.94 + 0.09 * grain + 0.03 * (fine - 0.5);
+      roughness = 0.88 - 0.06 * grain;
+      let bx = (vnoise2((uv + vec2<f32>(0.02, 0.0)) * 34.0) - fine) * 0.14;
+      let bz = (vnoise2((uv + vec2<f32>(0.0, 0.02)) * 34.0) - fine) * 0.14;
+      bumpN = normalize(N + vec3<f32>(bx, 0.0, bz));
+    }
+  } else if (mid == 1) {
+    // 1: Oak Hardwood Parquet Planks (1.15m x 0.16m staggered courses + wood grain fibers!)
+    let puv = i.wpos.xz;
+    let row = floor(puv.y / 0.16);
+    let rowOff = hash21(vec2<f32>(row, 17.3)) * 1.15;
+    let colIdx = floor((puv.x + rowOff) / 1.15);
+    let fx = fract((puv.x + rowOff) / 1.15);
+    let fy = fract(puv.y / 0.16);
+    let plankSeed = hash21(vec2<f32>(colIdx, row));
+    // Realistic wood grain streaks along plank length
+    let fiber = fbm2(vec2<f32>(puv.x * 2.4 + plankSeed * 10.0, puv.y * 36.0));
+    let rings = 0.5 + 0.5 * sin(puv.y * 55.0 + fiber * 6.5 + plankSeed * 12.0);
+    let seamX = smoothstep(0.0, 0.014, fx) * smoothstep(0.0, 0.014, 1.0 - fx);
+    let seamY = smoothstep(0.0, 0.055, fy) * smoothstep(0.0, 0.055, 1.0 - fy);
+    let seam = seamX * seamY;
+    let warmTone = mix(vec3<f32>(0.90, 0.84, 0.76), vec3<f32>(1.08, 1.02, 0.94), plankSeed);
+    baseCol = baseCol * warmTone * (0.88 + 0.16 * rings) * mix(0.68, 1.0, seam);
+    roughness = mix(0.68, 0.36 + 0.12 * fiber, seam);
+    bumpN = normalize(N + vec3<f32>((rings - 0.5) * 0.06, 0.0, (1.0 - seam) * 0.16));
+  } else if (mid == 2) {
+    // 2: Ceramic Bathroom / Utility Tile (0.40m x 0.40m + recessed grout + glaze sheen!)
+    let tuv = i.wpos.xz / 0.40;
+    let cell = floor(tuv);
+    let f = fract(tuv);
+    let gx = smoothstep(0.0, 0.045, f.x) * smoothstep(0.0, 0.045, 1.0 - f.x);
+    let gy = smoothstep(0.0, 0.045, f.y) * smoothstep(0.0, 0.045, 1.0 - f.y);
+    let tileMask = gx * gy;
+    let tint = 0.95 + 0.08 * hash21(cell);
+    let marble = fbm2(i.wpos.xz * 4.5);
+    let tileCol = baseCol * tint * (0.94 + 0.10 * marble);
+    baseCol = mix(vec3<f32>(0.56, 0.59, 0.62), tileCol, tileMask);
+    roughness = mix(0.88, 0.20, tileMask);
+  } else if (mid == 3) {
+    // 3: Architectural Concrete Plinth / Terrace (mineral aggregate + subtle joints)
+    let agg = fbm2(uv * 8.5);
+    let spk = vnoise2(uv * 48.0);
+    let jointX = smoothstep(0.0, 0.015, fract(uv.x * 0.5)) * smoothstep(0.0, 0.015, 1.0 - fract(uv.x * 0.5));
+    let jointY = smoothstep(0.0, 0.015, fract(uv.y * 0.5)) * smoothstep(0.0, 0.015, 1.0 - fract(uv.y * 0.5));
+    baseCol *= (0.86 + 0.18 * agg + 0.06 * (spk - 0.5)) * mix(0.84, 1.0, jointX * jointY);
+    roughness = 0.80 - 0.10 * agg;
+  } else if (mid == 4) {
+    // 4: Terracotta Overlapping Roof Shingles (curved barrel courses + sun weathering)
+    let course = floor(i.wpos.z * 3.8);
+    let colT = floor(i.wpos.x * 4.2 + fract(course * 0.5));
+    let fy = fract(i.wpos.z * 3.8);
+    let fx = fract(i.wpos.x * 4.2);
+    let barrel = 0.86 + 0.18 * sin(fx * 3.14159);
+    let overlap = smoothstep(0.0, 0.14, fy);
+    let tone = 0.88 + 0.22 * hash21(vec2<f32>(colT, course));
+    baseCol *= barrel * tone * mix(0.68, 1.0, overlap);
+    roughness = 0.64;
+    bumpN = normalize(N + vec3<f32>(cos(fx * 3.14159) * 0.18, 0.0, (1.0 - overlap) * 0.20));
+  } else if (mid == 5) {
+    // 5: Warm Solid Oak Timber (doors, dining table, bed frame, cabinets, stair)
+    let g = fbm2(vec2<f32>(uv.x * 3.5, uv.y * 22.0));
+    let ring = 0.5 + 0.5 * sin(uv.y * 38.0 + g * 5.0);
+    baseCol *= 0.86 + 0.20 * ring;
+    roughness = 0.44 + 0.08 * g;
+  } else if (mid == 6) {
+    // 6: Woven Linen / Bouclé Upholstery Fabric (beds, duvet, pillows, sofa!)
+    let wx = 0.5 + 0.5 * sin(uv.x * 130.0);
+    let wy = 0.5 + 0.5 * sin(uv.y * 130.0);
+    let weave = 0.94 + 0.08 * (wx * wy) + 0.04 * (fbm2(uv * 16.0) - 0.5);
+    baseCol *= weave;
+    roughness = 0.90;
+  } else if (mid == 7) {
+    // 7: Architectural Glazing (Schlick Fresnel sky reflection + subtle green-blue tint)
+    let fresnel = 0.06 + 0.94 * pow(1.0 - max(dot(N, V), 0.0), 4.0);
+    let skyRefl = mix(vec3<f32>(0.55, 0.72, 0.86), vec3<f32>(0.92, 0.96, 1.0), clamp(reflect(-V, N).y * 0.5 + 0.5, 0.0, 1.0));
+    baseCol = mix(baseCol, skyRefl, fresnel * 0.78);
+    roughness = 0.06;
+    alpha = mix(0.46, 0.92, fresnel);
+  } else if (mid == 8) {
+    // 8: Polished Quartz Countertop / Ceramic Bathtub (subtle stone veining + glossy sheen)
+    let vein = smoothstep(0.46, 0.54, fbm2(uv * 3.5 + vec2<f32>(fbm2(uv * 2.0))));
+    baseCol *= mix(0.93, 1.02, vein);
+    roughness = 0.14;
+  } else if (mid == 9) {
+    // 9: Stylized Architectural Tree Foliage (dappled leaf clusters + subsurface warmth)
+    let leaf = fbm2(i.wpos.xz * 4.5 + i.wpos.y * 3.2);
+    let fine = vnoise2(i.wpos.xz * 18.0 + i.wpos.y * 14.0);
+    baseCol *= 0.80 + 0.30 * leaf + 0.10 * (fine - 0.5);
+    roughness = 0.74;
+    bumpN = normalize(N + vec3<f32>((fine - 0.5) * 0.25, (leaf - 0.5) * 0.2, (fine - 0.5) * 0.25));
+  } else if (mid == 10) {
+    // 10: Brushed Metal / Cast Iron Stove / PV Solar Array Grid
+    let cellX = smoothstep(0.0, 0.05, fract(uv.x * 3.0)) * smoothstep(0.0, 0.05, 1.0 - fract(uv.x * 3.0));
+    let cellY = smoothstep(0.0, 0.05, fract(uv.y * 3.0)) * smoothstep(0.0, 0.05, 1.0 - fract(uv.y * 3.0));
+    let brushed = 0.92 + 0.12 * vnoise2(vec2<f32>(uv.x * 60.0, uv.y * 6.0));
+    baseCol *= brushed * mix(0.75, 1.0, cellX * cellY);
+    metallic = 0.68;
+    roughness = 0.28;
+  } else if (mid == 11) {
+    // 11: Forest-Green Louvered Window Shutters & Standing-Seam Entry Canopy
+    let slat = 0.84 + 0.22 * smoothstep(0.15, 0.85, fract(i.wpos.y * 16.0 + i.wpos.x * 5.0));
+    baseCol *= slat;
+    roughness = 0.48;
+  } else {
+    // 12: Clean Provenance / Clash / Selection studio finish
+    roughness = 0.52;
+  }
+
+  // ---- Physically Based Architectural Lighting (Sun + 9-Tap PCF Shadow + Sky GI + Bounce) ----
+  let ndl = max(dot(bumpN, L), 0.0);
+  let fillDir = normalize(vec3<f32>(-L.x, 0.55, -L.z));
+  let fillNdl = max(dot(bumpN, fillDir), 0.0);
+  let hemi = 0.5 + 0.5 * bumpN.y;
+
+  let sunRadiance = U.sunCol.rgb * U.sunDir.w * ndl * shadow;
+  let skyCol = select(
+    mix(vec3<f32>(0.18, 0.21, 0.28), vec3<f32>(0.52, 0.65, 0.84), hemi),
+    mix(vec3<f32>(0.68, 0.64, 0.58), vec3<f32>(0.90, 0.95, 1.02), hemi),
+    isLight
+  );
+  let bounce = select(0.16, 0.26, isLight) * fillNdl * vec3<f32>(0.96, 0.92, 0.86);
+
+  // Subtle architectural contact AO near floor plane & interior corners
+  let floorAo = clamp(0.82 + 0.18 * clamp((i.wpos.y + 0.05) * 1.1, 0.0, 1.0), 0.82, 1.0);
+  let F0 = mix(vec3<f32>(0.04), baseCol, metallic);
+  let kD = (vec3<f32>(1.0) - F0) * (1.0 - metallic);
+  let diffuse = kD * baseCol * (sunRadiance * 0.92 + (skyCol * 0.52 + bounce) * floorAo);
+  let spec = ggxSpec(bumpN, V, L, roughness, F0) * U.sunCol.rgb * U.sunDir.w * ndl * shadow;
+  // Soft sky IBL sheen on glossy/satin materials (oak floor, tiles, quartz, glazing, metal)
+  let fresnelEnv = F0 + (max(vec3<f32>(1.0 - roughness), F0) - F0) * pow(1.0 - max(dot(bumpN, V), 0.0), 4.0);
+  let envSpec = fresnelEnv * skyCol * (1.0 - roughness) * 0.35;
+
+  // Subsurface warm scattering on foliage when backlit by the sun
+  var sss = vec3<f32>(0.0);
+  if (mid == 9) {
+    let back = pow(max(dot(V, -L), 0.0), 3.0);
+    sss = baseCol * U.sunCol.rgb * (0.14 + 0.35 * back) * (0.4 + 0.6 * shadow);
+  }
+
+  let hdr = diffuse + spec + envSpec + sss;
+  let ldr = acesFilmic(hdr * select(1.02, 1.12, isLight));
+  return vec4<f32>(ldr, alpha);
 }
 
+// ---- Architectural Shadow-Receiving Ground Courtyard Plane ----
+struct GOut {
+  @builtin(position) clip: vec4<f32>,
+  @location(0) wpos: vec3<f32>,
+};
+
+@vertex fn vs_ground(@location(0) pos: vec3<f32>) -> GOut {
+  var o: GOut;
+  o.clip = U.vp * vec4<f32>(pos, 1.0);
+  o.wpos = pos;
+  return o;
+}
+
+@fragment fn fs_ground(i: GOut) -> @location(0) vec4<f32> {
+  let isLight = U.sunCol.w > 0.5;
+  let shadow = sampleShadowPCF(i.wpos, vec3<f32>(0.0, 1.0, 0.0));
+  let dist = length(i.wpos.xz);
+  // Subtle organic courtyard/grass micro-texture + architectural 1m drafting grid
+  let n = fbm2(i.wpos.xz * 0.45);
+  let gx = abs(fract(i.wpos.x + 0.5) - 0.5);
+  let gz = abs(fract(i.wpos.z + 0.5) - 0.5);
+  let grid = 1.0 - smoothstep(0.0, 0.022, min(gx, gz));
+
+  var col = select(
+    vec3<f32>(0.075, 0.092, 0.125),
+    mix(vec3<f32>(0.855, 0.865, 0.852), vec3<f32>(0.825, 0.842, 0.822), n),
+    isLight
+  );
+  // Subtle grid lines fading cleanly with distance
+  let gridFade = smoothstep(26.0, 6.0, dist);
+  col = mix(col, select(vec3<f32>(0.18, 0.25, 0.38), vec3<f32>(0.73, 0.75, 0.78), isLight), grid * gridFade * select(0.45, 0.35, isLight));
+  // Real soft directional shadow cast by the entire house, canopy & trees onto the ground!
+  let shadowTint = select(vec3<f32>(0.42, 0.45, 0.52), vec3<f32>(0.64, 0.67, 0.73), isLight);
+  col *= mix(shadowTint, vec3<f32>(1.0), shadow);
+  // Seamless atmospheric horizon fade
+  let fogCol = select(vec3<f32>(0.062, 0.075, 0.102), vec3<f32>(0.905, 0.912, 0.922), isLight);
+  let fog = smoothstep(18.0, 44.0, dist);
+  col = mix(col, fogCol, fog);
+  return vec4<f32>(col, 1.0);
+}
+
+// ---- Lines, CAD Edges & Measured Scan Point Cloud ----
 struct LineIn {
   @location(0) pos: vec3<f32>,
   @location(1) col: vec4<f32>,
@@ -74,7 +359,7 @@ struct LineOut {
 @vertex fn vs_line(v: LineIn) -> LineOut {
   var o: LineOut;
   var p = U.vp * vec4<f32>(v.pos, 1.0);
-  p.z -= 0.00018 * p.w;
+  p.z -= 0.0002 * p.w;
   o.clip = p;
   o.col = v.col;
   return o;
@@ -87,12 +372,12 @@ struct LineOut {
 @vertex fn vs_edge(@location(0) pos: vec3<f32>) -> LineOut {
   var o: LineOut;
   var p = U.vp * vec4<f32>(pos, 1.0);
-  p.z -= 0.00025 * p.w;
+  p.z -= 0.0003 * p.w;
   o.clip = p;
-  let isLight = U.params.w > 0.5;
+  let isLight = U.sunCol.w > 0.5;
   o.col = select(
     vec4<f32>(0.07, 0.09, 0.13, U.params.z),
-    vec4<f32>(0.22, 0.24, 0.28, U.params.z * 0.55),
+    vec4<f32>(0.24, 0.26, 0.30, U.params.z * 0.42),
     isLight
   );
   return o;
@@ -201,13 +486,14 @@ export class FlintPascalRenderer {
     this.canvas = canvas;
     this.backend = "none";
     this.camera = {
-      yaw: 0.42,
-      pitch: 0.68,
-      dist: 17.5,
-      target: [0, 0.8, 0.2],
+      yaw: 0.14,
+      pitch: 0.72,
+      dist: 16.5,
+      target: [0, 0.7, 0.2],
       mode: "persp", // "persp" | "iso" | "plan"
     };
-    this.theme = "studio"; // "studio" (daylight Pascal look) | "dark" (CAD X-Ray)
+    this.theme = "studio"; // "studio" | "dark"
+    this.sunHour = 14.5;   // 7.5 (Morning) .. 13.0 (Noon) .. 17.5 (Golden Hour)
     this.showScan = false;
     this.showEdges = true;
     this.scanOpacity = 0.85;
@@ -219,6 +505,7 @@ export class FlintPascalRenderer {
     this.vp = new Float32Array(16);
     this.invVp = null;
     this.frameMs = 0;
+    this.sampleCount = 4;
   }
 
   async init() {
@@ -231,8 +518,8 @@ export class FlintPascalRenderer {
           this.format = navigator.gpu.getPreferredCanvasFormat();
           this.context.configure({ device: this.device, format: this.format, alphaMode: "premultiplied" });
           this._buildPipelines();
-          this._buildGridBuffer();
-          this.backend = "WebGPU";
+          this._buildGroundAndAxis();
+          this.backend = "WebGPU PBR · 4×MSAA · 2K Shadows";
           return true;
         }
       } catch (e) {
@@ -246,21 +533,93 @@ export class FlintPascalRenderer {
 
   _buildPipelines() {
     const dev = this.device;
-    const mod = dev.createShaderModule({ code: WGSL_MESH });
-    this.uniformBuf = dev.createBuffer({ size: 128, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-    const bgl = dev.createBindGroupLayout({
-      entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } }],
+    const mod = dev.createShaderModule({ code: WGSL_SHADER });
+    // 2x mat4x4 (128B) + 4x vec4 (64B) = 192B uniform buffer
+    this.uniformBuf = dev.createBuffer({ size: 192, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+
+    // 2048x2048 Directional Sun Shadow Map
+    this.shadowTex = dev.createTexture({
+      size: [2048, 2048],
+      format: "depth32float",
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
     });
-    this.bindGroup = dev.createBindGroup({ layout: bgl, entries: [{ binding: 0, resource: { buffer: this.uniformBuf } }] });
-    const layout = dev.createPipelineLayout({ bindGroupLayouts: [bgl] });
+    this.shadowView = this.shadowTex.createView();
+    this.shadowSampler = dev.createSampler({
+      compare: "less",
+      magFilter: "linear",
+      minFilter: "linear",
+    });
+
+    // Shadow pass bind group (only uniform buffer)
+    const shadowBgl = dev.createBindGroupLayout({
+      entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: "uniform" } }],
+    });
+    this.shadowBindGroup = dev.createBindGroup({
+      layout: shadowBgl,
+      entries: [{ binding: 0, resource: { buffer: this.uniformBuf } }],
+    });
+
+    // Main pass bind group (uniform + shadow depth texture + comparison sampler)
+    const mainBgl = dev.createBindGroupLayout({
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } },
+        { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "depth" } },
+        { binding: 2, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "comparison" } },
+      ],
+    });
+    this.mainBindGroup = dev.createBindGroup({
+      layout: mainBgl,
+      entries: [
+        { binding: 0, resource: { buffer: this.uniformBuf } },
+        { binding: 1, resource: this.shadowView },
+        { binding: 2, resource: this.shadowSampler },
+      ],
+    });
+
+    const shadowLayout = dev.createPipelineLayout({ bindGroupLayouts: [shadowBgl] });
+    const mainLayout = dev.createPipelineLayout({ bindGroupLayouts: [mainBgl] });
+
+    // 1. Directional Sun Shadow Pipeline (sampleCount=1, depth32float)
+    this.shadowPipe = dev.createRenderPipeline({
+      layout: shadowLayout,
+      vertex: {
+        module: mod,
+        entryPoint: "vs_shadow",
+        buffers: [{ arrayStride: 12, attributes: [{ shaderLocation: 0, offset: 0, format: "float32x3" }] }],
+      },
+      primitive: { topology: "triangle-list", cullMode: "none" },
+      depthStencil: {
+        format: "depth32float",
+        depthWriteEnabled: true,
+        depthCompare: "less",
+        depthBias: 2,
+        depthBiasSlopeScale: 2.0,
+      },
+    });
 
     const blend = {
       color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha", operation: "add" },
       alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
     };
+    const msaa = { count: this.sampleCount };
 
+    // 2. Shadow-Receiving Courtyard Ground Pipeline (4x MSAA)
+    this.groundPipe = dev.createRenderPipeline({
+      layout: mainLayout,
+      vertex: {
+        module: mod,
+        entryPoint: "vs_ground",
+        buffers: [{ arrayStride: 12, attributes: [{ shaderLocation: 0, offset: 0, format: "float32x3" }] }],
+      },
+      fragment: { module: mod, entryPoint: "fs_ground", targets: [{ format: this.format }] },
+      primitive: { topology: "triangle-list", cullMode: "none" },
+      depthStencil: { format: "depth24plus", depthWriteEnabled: true, depthCompare: "less" },
+      multisample: msaa,
+    });
+
+    // 3. Procedural Architectural PBR Mesh Pipeline (4x MSAA)
     this.meshPipe = dev.createRenderPipeline({
-      layout,
+      layout: mainLayout,
       vertex: {
         module: mod,
         entryPoint: "vs_mesh",
@@ -268,32 +627,38 @@ export class FlintPascalRenderer {
           { arrayStride: 12, attributes: [{ shaderLocation: 0, offset: 0, format: "float32x3" }] },
           { arrayStride: 12, attributes: [{ shaderLocation: 1, offset: 0, format: "float32x3" }] },
           { arrayStride: 16, attributes: [{ shaderLocation: 2, offset: 0, format: "float32x4" }] },
+          { arrayStride: 4,  attributes: [{ shaderLocation: 3, offset: 0, format: "float32" }] },
         ],
       },
       fragment: { module: mod, entryPoint: "fs_mesh", targets: [{ format: this.format, blend }] },
       primitive: { topology: "triangle-list", cullMode: "none" },
       depthStencil: { format: "depth24plus", depthWriteEnabled: true, depthCompare: "less" },
+      multisample: msaa,
     });
 
+    // 4. Preview Lines / Axis Pipeline (4x MSAA)
     this.linePipe = dev.createRenderPipeline({
-      layout,
+      layout: mainLayout,
       vertex: {
         module: mod,
         entryPoint: "vs_line",
-        buffers: [
-          { arrayStride: 28, attributes: [
+        buffers: [{
+          arrayStride: 28,
+          attributes: [
             { shaderLocation: 0, offset: 0, format: "float32x3" },
             { shaderLocation: 1, offset: 12, format: "float32x4" },
-          ]},
-        ],
+          ],
+        }],
       },
       fragment: { module: mod, entryPoint: "fs_line", targets: [{ format: this.format, blend }] },
       primitive: { topology: "line-list" },
       depthStencil: { format: "depth24plus", depthWriteEnabled: false, depthCompare: "less-equal" },
+      multisample: msaa,
     });
 
+    // 5. Subtle Architectural CAD Edges Pipeline (4x MSAA)
     this.edgePipe = dev.createRenderPipeline({
-      layout,
+      layout: mainLayout,
       vertex: {
         module: mod,
         entryPoint: "vs_edge",
@@ -302,10 +667,12 @@ export class FlintPascalRenderer {
       fragment: { module: mod, entryPoint: "fs_line", targets: [{ format: this.format, blend }] },
       primitive: { topology: "line-list" },
       depthStencil: { format: "depth24plus", depthWriteEnabled: false, depthCompare: "less-equal" },
+      multisample: msaa,
     });
 
+    // 6. Measured Scan Point Cloud Pipeline (4x MSAA)
     this.pointPipe = dev.createRenderPipeline({
-      layout,
+      layout: mainLayout,
       vertex: {
         module: mod,
         entryPoint: "vs_point",
@@ -317,12 +684,14 @@ export class FlintPascalRenderer {
       fragment: { module: mod, entryPoint: "fs_point", targets: [{ format: this.format, blend }] },
       primitive: { topology: "point-list" },
       depthStencil: { format: "depth24plus", depthWriteEnabled: false, depthCompare: "less-equal" },
+      multisample: msaa,
     });
 
-    // Allocate generous reusable GPU buffers
+    // Reusable GPU geometry buffers
     this.posBuf = dev.createBuffer({ size: 65536 * 12, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
     this.normBuf = dev.createBuffer({ size: 65536 * 12, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
     this.rgbaBuf = dev.createBuffer({ size: 65536 * 16, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+    this.matBuf = dev.createBuffer({ size: 65536 * 4, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
     this.idxBuf = dev.createBuffer({ size: 131072 * 4, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST });
     this.edgeBuf = dev.createBuffer({ size: 65536 * 12, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
     this.scanPosBuf = dev.createBuffer({ size: 16384 * 12, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
@@ -330,38 +699,26 @@ export class FlintPascalRenderer {
     this.previewBuf = dev.createBuffer({ size: 256 * 28, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
   }
 
-  _buildGridBuffer() {
-    const verts = [];
-    const extent = 16;
-    const push = (x0, y0, z0, x1, y1, z1, r, g, b, a) => {
-      verts.push(x0, y0, z0, r, g, b, a, x1, y1, z1, r, g, b, a);
-    };
-    for (let i = -extent; i <= extent; i++) {
-      const major = i % 5 === 0;
-      const a = major ? 0.35 : 0.14;
-      const c = major ? 0.45 : 0.34;
-      push(i, -0.002, -extent, i, -0.002, extent, c, c + 0.04, c + 0.10, a);
-      push(-extent, -0.002, i, extent, -0.002, i, c, c + 0.04, c + 0.10, a);
-    }
-    // World axis gizmo (X=red, Y=green, Z=blue)
-    push(0, 0.004, 0, 2.5, 0.004, 0, 0.95, 0.28, 0.32, 0.95);
-    push(0, 0.004, 0, 0, 2.5, 0, 0.25, 0.90, 0.48, 0.95);
-    push(0, 0.004, 0, 0, 0.004, 2.5, 0.28, 0.62, 0.98, 0.95);
-    const data = new Float32Array(verts);
-    this.gridVertCount = verts.length / 7;
-    this.gridBuf = this.device.createBuffer({ size: data.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
-    this.device.queue.writeBuffer(this.gridBuf, 0, data);
+  _buildGroundAndAxis() {
+    const E = 52.0, y = -0.224;
+    const groundVerts = new Float32Array([
+      -E, y, -E,   E, y, -E,   E, y,  E,
+      -E, y, -E,   E, y,  E,  -E, y,  E,
+    ]);
+    this.groundBuf = this.device.createBuffer({ size: groundVerts.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+    this.device.queue.writeBuffer(this.groundBuf, 0, groundVerts);
   }
 
-  uploadMesh(pos, norm, rgba, indices, edgePos, vertCount, idxCount, edgeVertCount) {
+  uploadMesh(pos, norm, rgba, matIds, indices, edgePos, vertCount, idxCount, edgeVertCount) {
     this.idxCount = idxCount;
     this.edgeVertCount = edgeVertCount;
     this._cpuMesh = { pos, rgba, indices, idxCount };
-    if (this.backend !== "WebGPU") return;
+    if (this.backend === "Canvas2D" || !this.device) return;
     if (vertCount > 0) {
       this.device.queue.writeBuffer(this.posBuf, 0, pos.subarray(0, vertCount * 3));
       this.device.queue.writeBuffer(this.normBuf, 0, norm.subarray(0, vertCount * 3));
       this.device.queue.writeBuffer(this.rgbaBuf, 0, rgba.subarray(0, vertCount * 4));
+      this.device.queue.writeBuffer(this.matBuf, 0, matIds.subarray(0, vertCount));
     }
     if (idxCount > 0) this.device.queue.writeBuffer(this.idxBuf, 0, indices.subarray(0, idxCount));
     if (edgeVertCount > 0) this.device.queue.writeBuffer(this.edgeBuf, 0, edgePos.subarray(0, edgeVertCount * 3));
@@ -370,23 +727,23 @@ export class FlintPascalRenderer {
   uploadScan(scanXyz, scanRgba, count) {
     this.scanPtCount = count;
     this._cpuScan = { scanXyz, scanRgba, count };
-    if (this.backend !== "WebGPU" || count <= 0) return;
+    if (!this.device || count <= 0) return;
     this.device.queue.writeBuffer(this.scanPosBuf, 0, scanXyz.subarray(0, count * 3));
     this.device.queue.writeBuffer(this.scanColBuf, 0, scanRgba.subarray(0, count * 4));
   }
 
   setPreviewWall(p0, p1) {
     if (!p0 || !p1) { this.previewLineVerts = 0; return; }
-    const h = 3.0;
-    const c = [0.22, 0.95, 0.65, 1.0];
+    const h = 2.75;
+    const c = [0.06, 0.78, 0.52, 1.0];
     const segs = [
-      p0[0], 0.02, p0[1], ...c, p1[0], 0.02, p1[1], ...c,
+      p0[0], 0.04, p0[1], ...c, p1[0], 0.04, p1[1], ...c,
       p0[0], h, p0[1], ...c, p1[0], h, p1[1], ...c,
-      p0[0], 0.02, p0[1], ...c, p0[0], h, p0[1], ...c,
-      p1[0], 0.02, p1[1], ...c, p1[0], h, p1[1], ...c,
+      p0[0], 0.04, p0[1], ...c, p0[0], h, p0[1], ...c,
+      p1[0], 0.04, p1[1], ...c, p1[0], h, p1[1], ...c,
     ];
     this.previewLineVerts = segs.length / 7;
-    if (this.backend === "WebGPU") {
+    if (this.device) {
       this.device.queue.writeBuffer(this.previewBuf, 0, new Float32Array(segs));
     }
   }
@@ -442,6 +799,21 @@ export class FlintPascalRenderer {
     return [pNear[0] + t * (pFar[0] - pNear[0]), pNear[2] + t * (pFar[2] - pNear[2])];
   }
 
+  _computeSun() {
+    // Map sunHour in [7.5 .. 17.5] to realistic sun azimuth & elevation
+    const t = Math.max(0, Math.min(1, (this.sunHour - 7.5) / 10.0));
+    const az = -1.15 + t * 2.30; // East -> South -> West
+    const el = 0.34 + 0.62 * Math.sin(t * Math.PI); // 20° -> 55° -> 20°
+    const sx = Math.cos(el) * Math.sin(az);
+    const sy = Math.sin(el);
+    const sz = Math.cos(el) * Math.cos(az);
+    // Golden warmth at low elevation, crisp studio daylight at noon
+    const golden = 1.0 - Math.sin(t * Math.PI);
+    const sunRgb = [1.08, 1.02 - golden * 0.14, 0.94 - golden * 0.26];
+    const intensity = 1.15 - golden * 0.12;
+    return { dir: [sx, sy, sz], rgb: sunRgb, intensity };
+  }
+
   render() {
     const t0 = performance.now();
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -450,9 +822,15 @@ export class FlintPascalRenderer {
     if (this.canvas.width !== w || this.canvas.height !== h) {
       this.canvas.width = w;
       this.canvas.height = h;
-      if (this.backend === "WebGPU") {
+      if (this.device) {
+        if (this.msaaColorTex) this.msaaColorTex.destroy();
         if (this.depthTex) this.depthTex.destroy();
-        this.depthTex = this.device.createTexture({ size: [w, h], format: "depth24plus", usage: GPUTextureUsage.RENDER_ATTACHMENT });
+        this.msaaColorTex = this.device.createTexture({
+          size: [w, h], sampleCount: this.sampleCount, format: this.format, usage: GPUTextureUsage.RENDER_ATTACHMENT,
+        });
+        this.depthTex = this.device.createTexture({
+          size: [w, h], sampleCount: this.sampleCount, format: "depth24plus", usage: GPUTextureUsage.RENDER_ATTACHMENT,
+        });
       }
     }
 
@@ -462,67 +840,104 @@ export class FlintPascalRenderer {
     const view = mat4LookAt(eye, this.camera.target, up);
     const proj =
       this.camera.mode === "persp"
-        ? mat4Perspective((44 * Math.PI) / 180, aspect, 0.1, 200)
+        ? mat4Perspective((42 * Math.PI) / 180, aspect, 0.1, 200)
         : mat4Ortho(this.camera.dist * 0.55 * aspect, this.camera.dist * 0.55, 0.1, 200);
     this.vp = mat4Mul(proj, view);
     this.invVp = mat4Invert(this.vp);
 
-    if (this.backend !== "WebGPU") {
+    if (!this.device) {
       this._render2D(w, h);
       this.frameMs = performance.now() - t0;
       return;
     }
 
-    if (!this.depthTex) {
-      this.depthTex = this.device.createTexture({ size: [w, h], format: "depth24plus", usage: GPUTextureUsage.RENDER_ATTACHMENT });
+    if (!this.msaaColorTex || !this.depthTex) {
+      this.msaaColorTex = this.device.createTexture({
+        size: [w, h], sampleCount: this.sampleCount, format: this.format, usage: GPUTextureUsage.RENDER_ATTACHMENT,
+      });
+      this.depthTex = this.device.createTexture({
+        size: [w, h], sampleCount: this.sampleCount, format: "depth24plus", usage: GPUTextureUsage.RENDER_ATTACHMENT,
+      });
     }
+
+    const sun = this._computeSun();
+    const sunEye = [sun.dir[0] * 24, sun.dir[1] * 24, sun.dir[2] * 24];
+    const lightView = mat4LookAt(sunEye, [0, 0.5, 0], [0, 1, 0]);
+    const lightProj = mat4Ortho(13.5, 13.5, 1.0, 56.0);
+    const lightVP = mat4Mul(lightProj, lightView);
+
     const isLight = this.theme === "studio";
-    const u = new Float32Array(32);
+    const u = new Float32Array(48);
     u.set(this.vp, 0);
-    u.set([eye[0], eye[1], eye[2], 1], 16);
-    u.set([0.52, 0.86, 0.44, 0], 20);
-    u.set([2.5, this.scanOpacity, this.edgeOpacity, isLight ? 1.0 : 0.0], 24);
+    u.set(lightVP, 16);
+    u.set([eye[0], eye[1], eye[2], 1], 32);
+    u.set([sun.dir[0], sun.dir[1], sun.dir[2], sun.intensity], 36);
+    u.set([sun.rgb[0], sun.rgb[1], sun.rgb[2], isLight ? 1.0 : 0.0], 40);
+    u.set([2.5, this.scanOpacity, this.edgeOpacity, performance.now() * 0.001], 44);
     this.device.queue.writeBuffer(this.uniformBuf, 0, u);
 
     const enc = this.device.createCommandEncoder();
-    const pass = enc.beginRenderPass({
-      colorAttachments: [{
-        view: this.context.getCurrentTexture().createView(),
-        clearValue: isLight
-          ? { r: 0.905, g: 0.912, b: 0.922, a: 1.0 }
-          : { r: 0.062, g: 0.075, b: 0.102, a: 1.0 },
-        loadOp: "clear",
-        storeOp: "store",
-      }],
+
+    // ---- Pass 1: 2048x2048 Directional Sun Shadow Map ----
+    const sPass = enc.beginRenderPass({
+      colorAttachments: [],
       depthStencilAttachment: {
-        view: this.depthTex.createView(),
+        view: this.shadowView,
         depthClearValue: 1.0,
         depthLoadOp: "clear",
         depthStoreOp: "store",
       },
     });
+    if (this.idxCount > 0) {
+      sPass.setPipeline(this.shadowPipe);
+      sPass.setBindGroup(0, this.shadowBindGroup);
+      sPass.setVertexBuffer(0, this.posBuf);
+      sPass.setIndexBuffer(this.idxBuf, "uint32");
+      sPass.drawIndexed(this.idxCount);
+    }
+    sPass.end();
 
-    // 1. Ground Grid
-    pass.setPipeline(this.linePipe);
-    pass.setBindGroup(0, this.bindGroup);
-    pass.setVertexBuffer(0, this.gridBuf);
-    pass.draw(this.gridVertCount);
+    // ---- Pass 2: 4x MSAA Architectural PBR + Soft Shadows ----
+    const pass = enc.beginRenderPass({
+      colorAttachments: [{
+        view: this.msaaColorTex.createView(),
+        resolveTarget: this.context.getCurrentTexture().createView(),
+        clearValue: isLight
+          ? { r: 0.905, g: 0.912, b: 0.922, a: 1.0 }
+          : { r: 0.062, g: 0.075, b: 0.102, a: 1.0 },
+        loadOp: "clear",
+        storeOp: "discard",
+      }],
+      depthStencilAttachment: {
+        view: this.depthTex.createView(),
+        depthClearValue: 1.0,
+        depthLoadOp: "clear",
+        depthStoreOp: "discard",
+      },
+    });
 
-    // 2. Architectural Mesh
+    // 1. Shadow-Receiving Architectural Ground Courtyard
+    pass.setPipeline(this.groundPipe);
+    pass.setBindGroup(0, this.mainBindGroup);
+    pass.setVertexBuffer(0, this.groundBuf);
+    pass.draw(6);
+
+    // 2. Textured Architectural PBR Mesh
     if (this.idxCount > 0) {
       pass.setPipeline(this.meshPipe);
-      pass.setBindGroup(0, this.bindGroup);
+      pass.setBindGroup(0, this.mainBindGroup);
       pass.setVertexBuffer(0, this.posBuf);
       pass.setVertexBuffer(1, this.normBuf);
       pass.setVertexBuffer(2, this.rgbaBuf);
+      pass.setVertexBuffer(3, this.matBuf);
       pass.setIndexBuffer(this.idxBuf, "uint32");
       pass.drawIndexed(this.idxCount);
     }
 
-    // 3. CAD Edges
+    // 3. Subtle Architectural CAD Edges
     if (this.showEdges && this.edgeVertCount > 0) {
       pass.setPipeline(this.edgePipe);
-      pass.setBindGroup(0, this.bindGroup);
+      pass.setBindGroup(0, this.mainBindGroup);
       pass.setVertexBuffer(0, this.edgeBuf);
       pass.draw(this.edgeVertCount);
     }
@@ -530,7 +945,7 @@ export class FlintPascalRenderer {
     // 4. Measured Scan Point Cloud
     if (this.showScan && this.scanPtCount > 0) {
       pass.setPipeline(this.pointPipe);
-      pass.setBindGroup(0, this.bindGroup);
+      pass.setBindGroup(0, this.mainBindGroup);
       pass.setVertexBuffer(0, this.scanPosBuf);
       pass.setVertexBuffer(1, this.scanColBuf);
       pass.draw(this.scanPtCount);
@@ -539,7 +954,7 @@ export class FlintPascalRenderer {
     // 5. Interactive Wall Draw Preview
     if (this.previewLineVerts > 0) {
       pass.setPipeline(this.linePipe);
-      pass.setBindGroup(0, this.bindGroup);
+      pass.setBindGroup(0, this.mainBindGroup);
       pass.setVertexBuffer(0, this.previewBuf);
       pass.draw(this.previewLineVerts);
     }
@@ -551,38 +966,34 @@ export class FlintPascalRenderer {
 
   _render2D(w, h) {
     const ctx = this.ctx2d;
-    ctx.fillStyle = "#10131a";
+    ctx.fillStyle = this.theme === "studio" ? "#eceef1" : "#10141c";
     ctx.fillRect(0, 0, w, h);
-    const project = (x, y, z) => {
+    if (!this._cpuMesh) return;
+    const { pos, rgba, indices, idxCount } = this._cpuMesh;
+    const proj = (x, y, z) => {
       const m = this.vp;
       const cx = m[0]*x + m[4]*y + m[8]*z + m[12];
       const cy = m[1]*x + m[5]*y + m[9]*z + m[13];
       const cw = m[3]*x + m[7]*y + m[11]*z + m[15];
-      if (cw <= 0.01) return null;
-      return [(cx / cw * 0.5 + 0.5) * w, (0.5 - cy / cw * 0.5) * h];
+      if (cw <= 0.05) return null;
+      return [(cx / cw * 0.5 + 0.5) * w, (0.5 - cy / cw * 0.5) * h, cw];
     };
-    if (this.showScan && this._cpuScan) {
-      ctx.fillStyle = "rgba(45,220,248,0.6)";
-      const s = this._cpuScan.scanXyz;
-      for (let i = 0; i < this._cpuScan.count; i += 2) {
-        const p = project(s[i*3], s[i*3+1], s[i*3+2]);
-        if (p) ctx.fillRect(p[0], p[1], 2, 2);
-      }
+    const tris = [];
+    for (let t = 0; t < idxCount; t += 3) {
+      const i0 = indices[t], i1 = indices[t+1], i2 = indices[t+2];
+      const p0 = proj(pos[i0*3], pos[i0*3+1], pos[i0*3+2]);
+      const p1 = proj(pos[i1*3], pos[i1*3+1], pos[i1*3+2]);
+      const p2 = proj(pos[i2*3], pos[i2*3+1], pos[i2*3+2]);
+      if (!p0 || !p1 || !p2) continue;
+      tris.push({ p0, p1, p2, z: (p0[2]+p1[2]+p2[2])/3, r: rgba[i0*4]*255, g: rgba[i0*4+1]*255, b: rgba[i0*4+2]*255, a: rgba[i0*4+3] });
     }
-    if (this._cpuMesh) {
-      const { pos, rgba, indices, idxCount } = this._cpuMesh;
-      ctx.strokeStyle = "rgba(255,255,255,0.22)";
-      for (let i = 0; i < idxCount; i += 3) {
-        const a = indices[i], b = indices[i+1], c = indices[i+2];
-        const p0 = project(pos[a*3], pos[a*3+1], pos[a*3+2]);
-        const p1 = project(pos[b*3], pos[b*3+1], pos[b*3+2]);
-        const p2 = project(pos[c*3], pos[c*3+1], pos[c*3+2]);
-        if (!p0 || !p1 || !p2) continue;
-        ctx.fillStyle = `rgba(${rgba[a*4]*255|0},${rgba[a*4+1]*255|0},${rgba[a*4+2]*255|0},0.65)`;
-        ctx.beginPath();
-        ctx.moveTo(p0[0], p0[1]); ctx.lineTo(p1[0], p1[1]); ctx.lineTo(p2[0], p2[1]);
-        ctx.closePath(); ctx.fill(); ctx.stroke();
-      }
+    tris.sort((a, b) => b.z - a.z);
+    for (const tr of tris) {
+      ctx.beginPath();
+      ctx.moveTo(tr.p0[0], tr.p0[1]); ctx.lineTo(tr.p1[0], tr.p1[1]); ctx.lineTo(tr.p2[0], tr.p2[1]);
+      ctx.closePath();
+      ctx.fillStyle = `rgba(${tr.r|0},${tr.g|0},${tr.b|0},${tr.a})`;
+      ctx.fill();
     }
   }
 }

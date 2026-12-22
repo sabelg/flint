@@ -218,7 +218,7 @@ class FlintPascalApp {
       cosh: Math.cosh, coshf: Math.cosh,
       tanh: Math.tanh, tanhf: Math.tanh,
     };
-    const resp = await fetch("./flint_pascal.wasm?v=3");
+    const resp = await fetch("./flint_pascal.wasm?v=4");
     const bytes = await resp.arrayBuffer();
     const { instance } = await WebAssembly.instantiate(bytes, { env });
     this.wasm = instance.exports;
@@ -455,6 +455,7 @@ class FlintPascalApp {
       this._f32(this.wasm.fp_pos_ptr(this.statePtr), vertCount * 3),
       this._f32(this.wasm.fp_norm_ptr(this.statePtr), vertCount * 3),
       this._f32(this.wasm.fp_rgba_ptr(this.statePtr), vertCount * 4),
+      this._f32(this.wasm.fp_mat_ptr(this.statePtr), vertCount),
       this._u32(this.wasm.fp_idx_ptr(this.statePtr), idxCount),
       this._f32(this.wasm.fp_edge_ptr(this.statePtr), edgeCount * 3),
       vertCount, idxCount, edgeCount,
@@ -845,6 +846,13 @@ class FlintPascalApp {
     document.getElementById("btn-edges-toggle").addEventListener("click", () => {
       this.renderer.showEdges = !this.renderer.showEdges;
       this._syncToggleButtons();
+    });
+    document.getElementById("slider-sun").addEventListener("input", (e) => {
+      const hr = Number(e.target.value);
+      this.renderer.sunHour = hr;
+      const hh = Math.floor(hr);
+      const mm = Math.round((hr - hh) * 60);
+      document.getElementById("val-sun").textContent = `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}`;
     });
     document.getElementById("slider-section").addEventListener("input", (e) => {
       this.sectionCutY = Number(e.target.value);

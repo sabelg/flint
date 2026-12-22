@@ -87,11 +87,13 @@ struct PascalWasmState:
     var ransac_mean_rmse_mm: Float32
     var render_mode: Int32
     var section_cut_y: Float32
+    var cur_mat_id: Float32
 
     var nodes: Array[Float32, MAX_NODES * NODE_STRIDE]
     var pos: Array[Float32, MAX_VERTS * 3]
     var norm: Array[Float32, MAX_VERTS * 3]
     var rgba: Array[Float32, MAX_VERTS * 4]
+    var mat_id: Array[Float32, MAX_VERTS]
     var indices: Array[UInt32, MAX_INDICES]
     var edge_pos: Array[Float32, MAX_EDGE_VERTS * 3]
 
@@ -175,6 +177,7 @@ def _add_tri(
         s.rgba[(vc + k) * 4 + 1] = cg
         s.rgba[(vc + k) * 4 + 2] = cb
         s.rgba[(vc + k) * 4 + 3] = ca
+        s.mat_id[vc + k] = s.cur_mat_id
     s.indices[ic + 0] = UInt32(vc + 0)
     s.indices[ic + 1] = UInt32(vc + 1)
     s.indices[ic + 2] = UInt32(vc + 2)
@@ -270,6 +273,24 @@ def _node_rgba(
     return (0.78, 0.78, 0.80, 1.0)
 
 
+def _default_mat_id(kind: Int, sel: Bool, clash: Bool, mode: Int) -> Float32:
+    if sel or clash or mode != MODE_PBR:
+        return 12.0  # Clean studio highlight / Provenance / Clash override
+    if kind == K_WALL or kind == K_CEILING: return 0.0        # Warm architectural stucco/plaster
+    if kind == K_FLOOR_WOOD: return 1.0                       # Oak hardwood parquet planks
+    if kind == K_FLOOR_TILE: return 2.0                       # Ceramic 0.40m grid tile + grout
+    if kind == K_SLAB or kind == K_COLUMN or kind == K_BEAM: return 3.0  # Architectural concrete
+    if kind == K_ROOF: return 4.0                             # Terracotta overlapping roof tiles
+    if kind == K_DOOR or kind == K_STAIR or kind == K_TABLE: return 5.0  # Solid warm oak timber
+    if kind == K_BED or kind == K_SOFA: return 6.0            # Woven linen / boucle fabric
+    if kind == K_WINDOW or kind == K_SKYLIGHT: return 7.0     # Schlick Fresnel glazing
+    if kind == K_COUNTER or kind == K_BATH: return 8.0        # Porcelain / quartz marble
+    if kind == K_TREE: return 9.0                             # Dappled subsurface foliage
+    if kind == K_SOLAR or kind == K_DUCT or kind == K_PIPE or kind == K_HVAC or kind == K_STOVE or kind == K_ROBOT: return 10.0  # Brushed metal / PV grid
+    if kind == K_CANOPY: return 11.0                          # Standing-seam green canopy / shutters
+    return 0.0
+
+
 @export("fp_state_size")
 def fp_state_size() abi("C") -> Int32:
     return Int32(size_of[PascalWasmState]())
@@ -289,6 +310,7 @@ def fp_init(ptr: Int) abi("C"):
     s[].ransac_mean_rmse_mm = 0.0
     s[].render_mode = Int32(MODE_PBR)
     s[].section_cut_y = Float32(100.0)
+    s[].cur_mat_id = Float32(0.0)
     s[].out_node_count = 0
 
 
@@ -310,6 +332,11 @@ def fp_norm_ptr(ptr: Int) abi("C") -> Int:
 @export("fp_rgba_ptr")
 def fp_rgba_ptr(ptr: Int) abi("C") -> Int:
     return Int(Pointer(to=_st(ptr)[].rgba[0]))
+
+
+@export("fp_mat_ptr")
+def fp_mat_ptr(ptr: Int) abi("C") -> Int:
+    return Int(Pointer(to=_st(ptr)[].mat_id[0]))
 
 
 @export("fp_idx_ptr")
@@ -497,6 +524,7 @@ def fp_rebuild_mesh(ptr: Int) abi("C") -> Int32:
         var sel = s[].nodes[bi + 12] > 0.5
         var clash = s[].nodes[bi + 13] > 0.5
         var col = _node_rgba(kind, prov, sel, clash, mode)
+        s[].cur_mat_id = _default_mat_id(kind, sel, clash, mode)
 
         if kind == K_WALL:
             # Collect up to 8 hosted openings on this wall for true boolean wall cutouts!
@@ -598,10 +626,13 @@ def fp_rebuild_mesh(ptr: Int) abi("C") -> Int32:
             _add_oriented_box(s[], x, y, z, yaw, sx * Float32(0.94), sy * Float32(0.98), Float32(0.055), col[0], col[1], col[2], col[3])
         elif kind == K_WINDOW:
             # Glazed pane + subtle window frame + dark-green exterior shutter accents
+            s[].cur_mat_id = 7.0 if (mode == MODE_PBR and not sel and not clash) else 12.0
             _add_oriented_box(s[], x, y, z, yaw, sx * Float32(0.94), sy * Float32(0.94), Float32(0.04), col[0], col[1], col[2], col[3])
             var wc = cos(yaw); var wsn = sin(yaw)
+            s[].cur_mat_id = 0.0 if (mode == MODE_PBR and not sel and not clash) else 12.0
             _add_oriented_box(s[], x, y, z, yaw, sx * Float32(1.02), Float32(0.06), Float32(0.24), Float32(0.92), Float32(0.91), Float32(0.88), Float32(1.0), False)
             if mode == MODE_PBR and sx >= Float32(1.0):
+                s[].cur_mat_id = 11.0
                 var sh_u = Float32(0.5) * sx + Float32(0.20)
                 var sh_v = Float32(0.14)
                 _add_oriented_box(s[], x - sh_u * wc - sh_v * wsn, y + Float32(0.04), z - sh_u * wsn + sh_v * wc, yaw, Float32(0.32), sy * Float32(0.94), Float32(0.045), Float32(0.17), Float32(0.35), Float32(0.25), Float32(1.0), False)
@@ -611,10 +642,12 @@ def fp_rebuild_mesh(ptr: Int) abi("C") -> Int32:
         elif kind == K_BED:
             var c = cos(yaw); var sn = sin(yaw)
             # Oak bed frame + crisp mattress + headboard + twin pillows + duvet
+            if mode == MODE_PBR and not sel and not clash: s[].cur_mat_id = 5.0
             _add_oriented_box(s[], x, y, z, yaw, sx, Float32(0.24), sz, Float32(0.66), Float32(0.49), Float32(0.32), Float32(1.0), False)
-            _add_oriented_box(s[], x, y + Float32(0.24), z, yaw, sx * Float32(0.94), Float32(0.22), sz * Float32(0.94), col[0], col[1], col[2], col[3], False)
             var hb_u = Float32(-0.46) * sx
             _add_oriented_box(s[], x + hb_u * c, y, z + hb_u * sn, yaw, Float32(0.10), Float32(0.95), sz, Float32(0.58), Float32(0.42), Float32(0.26), Float32(1.0), False)
+            if mode == MODE_PBR and not sel and not clash: s[].cur_mat_id = 6.0
+            _add_oriented_box(s[], x, y + Float32(0.24), z, yaw, sx * Float32(0.94), Float32(0.22), sz * Float32(0.94), col[0], col[1], col[2], col[3], False)
             var duv_u = Float32(0.14) * sx
             _add_oriented_box(s[], x + duv_u * c, y + Float32(0.44), z + duv_u * sn, yaw, sx * Float32(0.62), Float32(0.10), sz * Float32(0.92), Float32(0.84), Float32(0.77), Float32(0.66), Float32(1.0), False)
             var pil_u = Float32(-0.30) * sx; var pil_v = Float32(0.22) * sz
@@ -638,14 +671,20 @@ def fp_rebuild_mesh(ptr: Int) abi("C") -> Int32:
                     var lu = Float32(sxi) * lx; var lv = Float32(szi) * lz
                     _add_oriented_box(s[], x + lu * c - lv * sn, y, z + lu * sn + lv * c, yaw, Float32(0.07), th - Float32(0.07), Float32(0.07), col[0] * 0.78, col[1] * 0.78, col[2] * 0.78, col[3], False)
         elif kind == K_COUNTER:
+            if mode == MODE_PBR and not sel and not clash: s[].cur_mat_id = 5.0
             _add_oriented_box(s[], x, y, z, yaw, sx, max(sy - Float32(0.06), Float32(0.75)), sz, Float32(0.86), Float32(0.84), Float32(0.80), Float32(1.0), False)
+            if mode == MODE_PBR and not sel and not clash: s[].cur_mat_id = 8.0
             _add_oriented_box(s[], x, y + max(sy - Float32(0.06), Float32(0.75)), z, yaw, sx * Float32(1.02), Float32(0.06), sz * Float32(1.03), Float32(0.95), Float32(0.95), Float32(0.93), Float32(1.0), False)
         elif kind == K_BATH:
+            if mode == MODE_PBR and not sel and not clash: s[].cur_mat_id = 8.0
             _add_oriented_box(s[], x, y, z, yaw, sx, Float32(0.56), sz, col[0], col[1], col[2], col[3], False)
+            if mode == MODE_PBR and not sel and not clash: s[].cur_mat_id = 7.0
             _add_oriented_box(s[], x, y + Float32(0.50), z, yaw, sx * Float32(0.82), Float32(0.08), sz * Float32(0.76), Float32(0.68), Float32(0.86), Float32(0.94), Float32(0.85), False)
         elif kind == K_TREE:
             # Architectural timber trunk + 3 stacked organic foliage crowns
+            if mode == MODE_PBR and not sel and not clash: s[].cur_mat_id = 5.0
             _add_oriented_box(s[], x, y, z, yaw, Float32(0.24), sy * Float32(0.45), Float32(0.24), Float32(0.44), Float32(0.31), Float32(0.20), Float32(1.0), False)
+            if mode == MODE_PBR and not sel and not clash: s[].cur_mat_id = 9.0
             var r0 = max(sx, sz)
             _add_oriented_box(s[], x, y + sy * Float32(0.38), z, yaw, r0, sy * Float32(0.28), r0, col[0], col[1], col[2], Float32(1.0), False)
             _add_oriented_box(s[], x, y + sy * Float32(0.60), z, yaw + Float32(0.45), r0 * Float32(0.78), sy * Float32(0.26), r0 * Float32(0.78), col[0] * 1.12, col[1] * 1.12, col[2] * 1.05, Float32(1.0), False)

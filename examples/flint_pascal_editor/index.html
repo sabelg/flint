@@ -277,8 +277,12 @@
             <button id="btn-roof-toggle" class="btn-sm">Roof</button>
             <button id="btn-scan-toggle" class="btn-sm">Scan</button>
             <button id="btn-edges-toggle" class="btn-sm active">Edges</button>
+            <label style="display:flex;align-items:center;gap:4px;font-size:10.5px;color:var(--muted)" title="Directional Sun Time-of-Day (Live 2K Shadows)">
+              ☀ <input id="slider-sun" type="range" min="7.5" max="17.5" step="0.25" value="14.5" style="width:62px" />
+              <span id="val-sun">14:30</span>
+            </label>
             <label style="display:flex;align-items:center;gap:4px;font-size:10.5px;color:var(--muted)">
-              Cut <input id="slider-section" type="range" min="0.8" max="8.0" step="0.1" value="8.0" />
+              Cut <input id="slider-section" type="range" min="0.8" max="8.0" step="0.1" value="8.0" style="width:58px" />
               <span id="val-section">OFF</span>
             </label>
           </div>
