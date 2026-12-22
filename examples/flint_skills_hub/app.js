@@ -121,6 +121,16 @@ const LIVE_APPS = [
     desc: "Z-order Morton-indexed Mapbox Earcut with Eberly multi-hole bridging, live click-to-punch holes, GeoJSON import, ear-clip step scrubber, and 3D WebGPU extrusion.",
     skill: "flint-visualize",
   },
+  {
+    name: "Flint Fflate",
+    url: "https://flint-fflate.netlify.app",
+    tag: "DEFLATE / GZIP / ZIP",
+    wasm: "22.8 KiB",
+    bundle: "49.2 KiB",
+    gpu: "14.89× Deflate · 64-Chunk CRC/Entropy · 0 err",
+    desc: "Pure-Mojo 1.3 RFC-1951 DEFLATE, RFC-1950 ZLIB, RFC-1952 GZIP, and standard PKZIP multi-file archive builder with LZ77 match-map, 256-bin entropy histogram, and bit-exact roundtrip verification.",
+    skill: "flint-webgpu-deploy",
+  },
 ];
 
 const SKILLS = [
@@ -152,6 +162,7 @@ const BENCHMARKS = [
   { sys: "Flint Humanoit", kernel: "humanoit_gpu.mojo (Morph + Hair + Garment)", metric: "24,576 hair nodes + auto-refit", parity: "0.0 m morph · 0 hair/cloth clips", wasm: "13.9 KiB", url: "https://flint-humanoit.netlify.app" },
   { sys: "Flint MeshOpt", kernel: "meshopt_gpu.mojo (Quant + Morton + Cone Cull)", metric: "ACMR 3.0→0.76 · 4.02× codec", parity: "0 cull/Morton mismatch · bit-exact", wasm: "28.8 KiB", url: "https://flint-meshopt.netlify.app" },
   { sys: "Flint Earcut", kernel: "earcut_gpu.mojo (Z-Order + Holes + 3D Extrude)", metric: "1,024 footprints · 22,528 tris", parity: "dev 3.45e-16 · 0 mismatch/inv", wasm: "21.6 KiB", url: "https://flint-earcut.netlify.app" },
+  { sys: "Flint Fflate", kernel: "fflate_gpu.mojo (DEFLATE/ZLIB/GZIP/PKZIP + GPU)", metric: "14.89× deflate · 64×4 KiB GPU", parity: "0 CRC/Adler mismatch · bit-exact", wasm: "22.8 KiB", url: "https://flint-fflate.netlify.app" },
 ];
 
 class FlintSkillsHub {

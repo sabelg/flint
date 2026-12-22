@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Flint Fflate — Pure-Mojo 1.3 WASM DEFLATE / ZLIB / GZIP / PKZIP Studio</title>
+  <style>
+    :root {
+      --bg: #070b14;
+      --panel: #0e1626;
+      --panel-2: #152136;
+      --border: #233550;
+      --text: #eef3fc;
+      --muted: #8fa4c2;
+      --accent: #38bdf8;
+      --emerald: #34d399;
+      --rose: #fb7185;
+      --gold: #fbbf24;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%; height: 100%;
+      background: var(--bg); color: var(--text);
+      font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-size: 12.5px; overflow: hidden;
+    }
+    .shell { display: grid; grid-template-rows: 50px 1fr 28px; width: 100vw; height: 100vh; }
+    header {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 0 16px; gap: 10px;
+      background: linear-gradient(180deg, #121d31 0%, #0d1524 100%);
+      border-bottom: 1px solid var(--border);
+    }
+    .brand { display: flex; align-items: center; gap: 9px; font-weight: 700; font-size: 14px; white-space: nowrap; }
+    .dot {
+      width: 9px; height: 9px; border-radius: 50%;
+      background: linear-gradient(135deg, var(--emerald), var(--accent));
+      box-shadow: 0 0 10px rgba(52, 211, 153, 0.8);
+    }
+    .pill {
+      font-size: 10px; font-weight: 600; padding: 2px 8px; border-radius: 999px;
+      background: rgba(52, 211, 153, 0.14); color: var(--emerald);
+      border: 1px solid rgba(52, 211, 153, 0.34);
+    }
+    .row { display: flex; align-items: center; gap: 6px; }
+    button {
+      font: inherit; font-size: 11.5px; white-space: nowrap;
+      color: var(--text); background: var(--panel-2);
+      border: 1px solid var(--border); border-radius: 7px;
+      padding: 5px 10px; cursor: pointer;
+      transition: background 0.14s ease, border-color 0.14s ease;
+    }
+    button:hover { background: #1c2c47; border-color: #3d5c86; }
+    button.active { background: rgba(56, 189, 248, 0.20); border-color: var(--accent); color: #f0f9ff; font-weight: 600; }
+    .btn-primary { background: linear-gradient(135deg, #0284c7, #0ea5e9); border-color: #38bdf8; color: #fff; font-weight: 600; }
+    .btn-emerald { background: linear-gradient(135deg, #059669, #10b981); border-color: #34d399; color: #fff; font-weight: 600; }
+    .mini-btn { padding: 2px 7px; font-size: 10.5px; }
+
+    .workspace { display: grid; grid-template-columns: 368px 1fr; min-height: 0; }
+    aside {
+      background: var(--panel); border-right: 1px solid var(--border);
+      padding: 12px 13px; overflow-y: auto;
+      display: flex; flex-direction: column; gap: 10px;
+    }
+    main {
+      padding: 14px 16px 36px; overflow-y: auto;
+      display: flex; flex-direction: column; gap: 12px; min-width: 0;
+    }
+    .card {
+      background: #0b1220; border: 1px solid var(--border);
+      border-radius: 9px; padding: 10px 12px;
+      display: flex; flex-direction: column; gap: 8px;
+    }
+    .card-title { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em; color: var(--accent); }
+    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+    .grid-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 6px; }
+    .slider-grp { display: flex; flex-direction: column; gap: 4px; }
+    .slider-hdr { display: flex; justify-content: space-between; font-size: 11.5px; color: var(--muted); }
+    .slider-hdr strong { color: var(--text); font-variant-numeric: tabular-nums; }
+    input[type="range"] { width: 100%; accent-color: var(--accent); }
+
+    .metric-row {
+      display: flex; justify-content: space-between; align-items: center;
+      font-size: 11.5px; padding: 3px 0; border-bottom: 1px solid rgba(35, 53, 80, 0.55);
+    }
+    .metric-row:last-child { border-bottom: none; }
+    .metric-row span { color: var(--muted); }
+    .metric-row strong { font-variant-numeric: tabular-nums; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
+
+    .bar-track { height: 7px; border-radius: 999px; background: #172338; overflow: hidden; }
+    .bar-fill { height: 100%; width: 15%; background: linear-gradient(90deg, var(--emerald), var(--accent)); border-radius: 999px; transition: width 0.2s ease; }
+
+    canvas { width: 100%; display: block; border-radius: 7px; border: 1px solid #1d304b; }
+    #cv-matchmap { height: 148px; }
+    #cv-hist { height: 170px; }
+
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    th, td { padding: 7px 10px; text-align: left; border-bottom: 1px solid rgba(35, 53, 80, 0.65); }
+    th { background: #101a2c; font-size: 10px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); }
+
+    footer {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 0 205px 0 14px;
+      background: #090f1a; border-top: 1px solid var(--border);
+      font-size: 11px; color: var(--muted); gap: 12px;
+      white-space: nowrap; overflow: hidden;
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <header>
+      <div class="brand">
+        <span class="dot"></span>
+        <span>Flint Fflate</span>
+        <span class="pill">Mojo WASM 22.8 KiB · RFC 1951 / 1950 / 1952 / PKZIP</span>
+      </div>
+
+      <div class="row">
+        <button class="active" data-fmt="2">GZIP (.gz)</button>
+        <button data-fmt="1">ZLIB (.zlib)</button>
+        <button data-fmt="0">Raw DEFLATE</button>
+      </div>
+
+      <div class="row">
+        <input id="file-drop" type="file" style="display:none" />
+        <button id="btn-upload" class="btn-primary">Upload / Drop Any File</button>
+      </div>
+    </header>
+
+    <div class="workspace">
+      <aside>
+        <div class="card">
+          <div class="card-title">Benchmark Payloads (100% Client-Side)</div>
+          <div class="grid-2">
+            <button class="active" data-preset="0">GLTF Scene JSON</button>
+            <button data-preset="1">Mojo GPU Source</button>
+            <button data-preset="2">SVG Blueprint</button>
+            <button data-preset="3">Telemetry Logs</button>
+          </div>
+          <button data-preset="4">High-Entropy Binary (32 KiB Noise)</button>
+        </div>
+
+        <div class="card">
+          <div class="card-title">DEFLATE Compression Level (LZ77 Chain)</div>
+          <div class="slider-grp">
+            <div class="slider-hdr"><span>Level</span><strong id="lbl-level">6 (Balanced)</strong></div>
+            <input id="sl-level" type="range" min="0" max="9" step="1" value="6" />
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">Live Compression, Entropy &amp; Integrity</div>
+          <div class="metric-row"><span>Active File</span><strong class="mono" id="m-file">—</strong></div>
+          <div class="metric-row"><span>Raw Input</span><strong id="m-raw">—</strong></div>
+          <div class="metric-row"><span>Compressed Out</span><strong style="color:var(--accent)" id="m-comp">—</strong></div>
+          <div class="metric-row"><span>Compression Ratio</span><strong style="color:var(--gold)" id="m-ratio">—</strong></div>
+          <div class="bar-track"><div class="bar-fill" id="ratio-bar"></div></div>
+          <div class="metric-row"><span>Entropy → Achieved</span><strong id="m-ent">—</strong></div>
+          <div class="metric-row"><span>IEEE CRC-32</span><strong class="mono" id="m-crc">—</strong></div>
+          <div class="metric-row"><span>RFC-1950 Adler-32</span><strong class="mono" id="m-adler">—</strong></div>
+          <div class="metric-row"><span>LZ77 Matches</span><strong id="m-lz">—</strong></div>
+          <div class="metric-row"><span>WASM Throughput</span><strong id="m-speed">—</strong></div>
+          <div class="metric-row"><span>Inflate Roundtrip</span><strong style="color:var(--emerald)" id="m-rt">—</strong></div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">Export / Archive Actions</div>
+          <div class="grid-2">
+            <button id="btn-dl-comp" class="btn-primary">Download Compressed</button>
+            <button id="btn-add-zip">Add to ZIP Bundle</button>
+          </div>
+        </div>
+      </aside>
+
+      <main>
+        <div class="card">
+          <canvas id="cv-matchmap"></canvas>
+        </div>
+        <div class="card">
+          <canvas id="cv-hist"></canvas>
+        </div>
+        <div class="card" style="flex:1;">
+          <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;">
+            <div>
+              <div class="card-title">Standard PKZIP Multi-File Archive Builder (Pure-Mojo WASM)</div>
+              <div id="zip-summary" style="font-size:11.5px;color:var(--muted);margin-top:2px;">—</div>
+            </div>
+            <button id="btn-dl-zip" class="btn-emerald">Build &amp; Download .ZIP Archive</button>
+          </div>
+          <table>
+            <thead>
+              <tr>
+                <th>Archive Entry</th>
+                <th>Raw Size</th>
+                <th>Deflated</th>
+                <th>Saved</th>
+                <th>IEEE CRC-32</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody id="zip-tbody"></tbody>
+          </table>
+        </div>
+      </main>
+    </div>
+
+    <footer>
+      <span id="status-msg">Initializing Pure-Mojo 1.3 WASM Fflate...</span>
+      <span>100% Pure-Mojo 1.3 WASM (22.8 KiB · 1 Import) · Zero External JS</span>
+    </footer>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
