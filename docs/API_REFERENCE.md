@@ -6,14 +6,14 @@
 
 | Metric | Count |
 | --- | ---: |
-| Subpackages (`src/flint/*`) | 32 |
-| Mojo Modules (`.mojo`) | 854 |
-| Documented Modules | 852 / 854 (99.8%) |
-| Public `struct` Types | 2630 |
+| Subpackages (`src/flint/*`) | 33 |
+| Mojo Modules (`.mojo`) | 858 |
+| Documented Modules | 856 / 858 (99.8%) |
+| Public `struct` Types | 2636 |
 | Public `trait` Interfaces | 28 |
-| Public Top-Level `def` Functions | 5845 |
-| Public Struct/Trait Methods | 12050 |
-| Public `comptime` Constants | 9054 |
+| Public Top-Level `def` Functions | 5854 |
+| Public Struct/Trait Methods | 12057 |
+| Public `comptime` Constants | 9073 |
 
 ## Subpackage Index
 
@@ -37,9 +37,9 @@
 | [`flint.narrative`](#package-flintnarrative) | 2 | 100.0% | 9 | 0 | 8 | 4 | Flint v5 Data-Driven Narrative, Quest & Inventory Kit (`flint.narrative`). |
 | [`flint.nav`](#package-flintnav) | 6 | 100.0% | 34 | 0 | 5 | 50 | Flint v5 Navigation & Crowd Steering Package (`flint.nav`). |
 | [`flint.net`](#package-flintnet) | 23 | 100.0% | 131 | 5 | 125 | 389 | Flint v5 Networking, Deterministic GGPO Rollback & Snapshot Replication (`flint.net`). |
-| [`flint.physics`](#package-flintphysics) | 32 | 100.0% | 160 | 0 | 198 | 261 | 6-DOF Aerospace, Variable-Geometry Mecha Flight & SIMD8 ZEM-APN Missile Swarm (`aero6dof.mojo`, v4). |
+| [`flint.physics`](#package-flintphysics) | 33 | 100.0% | 162 | 0 | 199 | 273 | 6-DOF Aerospace, Variable-Geometry Mecha Flight & SIMD8 ZEM-APN Missile Swarm (`aero6dof.mojo`, v4). |
 | [`flint.platform`](#package-flintplatform) | 26 | 100.0% | 126 | 2 | 454 | 1423 | Radeon shader assembler and compute command builder. |
-| [`flint.procedural`](#package-flintprocedural) | 63 | 100.0% | 171 | 1 | 435 | 201 | Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.proced... |
+| [`flint.procedural`](#package-flintprocedural) | 64 | 100.0% | 172 | 1 | 438 | 205 | Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.proced... |
 | [`flint.render`](#package-flintrender) | 134 | 100.0% | 356 | 3 | 1299 | 1877 | Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`). |
 | [`flint.scene`](#package-flintscene) | 5 | 100.0% | 35 | 1 | 18 | 21 | `flint.scene` — Flint v5 Transform Hierarchy, Nested Prefabs & `.flscn`/`.flscnb` Scene Graph. |
 | [`flint.sketch`](#package-flintsketch) | 37 | 100.0% | 41 | 1 | 152 | 62 | `flint.sketch` — High-Level Creative 3D Scene & Sketch API (`Stage3D`, `StageMaterial`, `scatter`, `mat_*`). |
@@ -48,6 +48,7 @@
 | [`flint.traversal`](#package-flinttraversal) | 3 | 100.0% | 7 | 0 | 2 | 5 | Parkour Traversal Subsystem (`flint.traversal`). |
 | [`flint.ui`](#package-flintui) | 15 | 100.0% | 62 | 0 | 92 | 326 | Flint Engine UI Subpackage (`flint.ui`). Import concrete submodules directly (e.g. `flint.ui.context`, `fli... |
 | [`flint.vfx`](#package-flintvfx) | 6 | 100.0% | 17 | 0 | 28 | 64 | Flint Engine v5 Executable VFX Effect-Tree Subsystem (`flint.vfx`). |
+| [`flint.vision`](#package-flintvision) | 2 | 100.0% | 3 | 0 | 5 | 3 | Flint Vision — Pure-Mojo 1.3 & MAX 26.8 GPU Photogrammetry / Structure-from-Motion (`flint.vision`). |
 | [`flint.wasm`](#package-flintwasm) | 4 | 100.0% | 7 | 0 | 79 | 49 | Freestanding Zero-Allocation Pure-Mojo WASM World Runtime (`flint.wasm`). |
 | [`flint.wasm_abi`](#package-flintwasmabi) | 2 | 100.0% | 2 | 0 | 3 | 14 | Linear-memory layout and collision queries shared by physics and terrain generation. |
 | [`flint.wasm_jit`](#package-flintwasmjit) | 17 | 100.0% | 23 | 0 | 34 | 66 | Flint Pure-Mojo 1.2 Native ARM64 + x86_64 WebAssembly 2.0 W^X JIT Backend (`flint.wasm_jit`). |
@@ -2318,7 +2319,7 @@ Pure-Mojo RFC 6455 WebSocket Transport & Browser-to-Native Crossplay Gateway (`f
 
 6-DOF Aerospace, Variable-Geometry Mecha Flight & SIMD8 ZEM-APN Missile Swarm (`aero6dof.mojo`, v4).
 
-**Stats:** 32 modules (100.0% documented), 160 structs, 0 traits, 198 functions, 261 comptimes.
+**Stats:** 33 modules (100.0% documented), 162 structs, 0 traits, 199 functions, 273 comptimes.
 
 ### `flint.physics.aero6dof` ([`src/flint/physics/aero6dof.mojo`](../src/flint/physics/aero6dof.mojo))
 6-DOF Aerospace, Variable-Geometry Mecha Flight & SIMD8 ZEM-APN Missile Swarm (`aero6dof.mojo`, v4).
@@ -2470,6 +2471,12 @@ Water physics (v4): 8-wave Golden-Angle Beaufort spectrum matching `aaa_water.mo
 - **Structs (2):** `BuoyancyWrench`, `ShallowWaterGrid` (7m)
 - **Functions (8):** `floats`, `submerged_fraction`, `buoyant_acceleration`, `eval_beaufort_wave`, `eval_sphere_buoyancy_drag`, `eval_box_buoyancy_drag`, `eval_polyhedron_buoyancy_drag`, `eval_polyhedron_buoyancy_shallow_water`
 - **Comptimes (6):** `NO_WATER`, `WATER_DENSITY`, `WATER_DRAG`, `RHO_SEAWATER_SI`, `RHO_FRESHWATER_SI`, `MAX_BEAUFORT_WAVE_AMP`
+
+### `flint.physics.watery_gpu` ([`src/flint/physics/watery_gpu.mojo`](../src/flint/physics/watery_gpu.mojo))
+Flint Watery — Native Pure-Mojo 1.3 & MAX 26.8 GPU Real-Time Water Simulation (`flint.physics.watery_gpu`).
+- **Structs (2):** `FloatingIceBody`, `WaterySim` (7m)
+- **Functions (1):** `eval_watery_optics_gpu`
+- **Comptimes (12):** `WP`, `WATERY_GPU_BLK`, `SCENE_GLACIER`, `SCENE_WHIRLPOOL`, `SCENE_CORAL`, `SCENE_STREAM`, `SCENE_SPEEDBOAT`, `SCENE_POLAR`, `QUALITY_ULTRA`, `QUALITY_BALANCED`, `QUALITY_MOBILE`, `SNELL_CRITICAL_COS`
 
 ### `flint.physics.wind` ([`src/flint/physics/wind.mojo`](../src/flint/physics/wind.mojo))
 The wind evaluator, in fixed point (package 2.12).
@@ -2666,7 +2673,7 @@ Pure-Mojo XKB (`xkb_keymap` text v1) & X11 keysym-to-UTF-8 translator (`flint.pl
 
 Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.procedural`).
 
-**Stats:** 63 modules (100.0% documented), 171 structs, 1 traits, 435 functions, 201 comptimes.
+**Stats:** 64 modules (100.0% documented), 172 structs, 1 traits, 438 functions, 205 comptimes.
 
 ### `flint.procedural` ([`src/flint/procedural/__init__.mojo`](../src/flint/procedural/__init__.mojo))
 Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.procedural`).
@@ -2815,6 +2822,12 @@ Pure-Mojo Mesh Topology Quality Analyzer, 3D-Print Checker & Auto-Repair.
 Physically-Grounded Exact-Periodic Microstructure PBR Synthesizers (`flint.procedural.micro_materials`).
 - **Structs (1):** `ThinFilmParams` (1m)
 - **Functions (7):** `thinfilm_params_for_material`, `thinfilm_interference_rgb`, `eval_view_dependent_thinfilm`, `micro_material_ids`, `is_micro_material_id`, `get_extended_pbr_catalog`, `synthesize_micro_material`
+
+### `flint.procedural.micro_materials_gpu` ([`src/flint/procedural/micro_materials_gpu.mojo`](../src/flint/procedural/micro_materials_gpu.mojo))
+Flint Procedural Micro-Materials — 24-Material Catalog & Native MAX 26.8 GPU PBR Baker (`flint.procedural.micro_materials_gpu`).
+- **Structs (1):** `MicroMaterialInfo`
+- **Functions (3):** `list_micro_materials_24`, `bake_micro_material_cpu`, `bake_micro_material_gpu`
+- **Comptimes (4):** `MP`, `MICRO_GPU_BLK`, `MICRO_MAT_COUNT`, `TAU`
 
 ### `flint.procedural.model_assembly` ([`src/flint/procedural/model_assembly.mojo`](../src/flint/procedural/model_assembly.mojo))
 Named, bounded Flint geometry definitions and instanced assemblies.
@@ -4603,6 +4616,22 @@ Flint v5 ECS VFX Plugin, Character Socket Anchoring & Runtime Playback (`flint.v
 ### `flint.vfx.recombine` ([`src/flint/vfx/recombine.mojo`](../src/flint/vfx/recombine.mojo))
 10 Seed `.flvfx` Presets & Structural Recombination Engine (`flint.vfx.recombine`).
 - **Functions (3):** `vfx_preset_names`, `vfx_preset_by_name`, `recombine_effect_trees`
+
+<a id="package-flintvision"></a>
+## Package: `flint.vision`
+
+Flint Vision — Pure-Mojo 1.3 & MAX 26.8 GPU Photogrammetry / Structure-from-Motion (`flint.vision`).
+
+**Stats:** 2 modules (100.0% documented), 3 structs, 0 traits, 5 functions, 3 comptimes.
+
+### `flint.vision` ([`src/flint/vision/__init__.mojo`](../src/flint/vision/__init__.mojo))
+Flint Vision — Pure-Mojo 1.3 & MAX 26.8 GPU Photogrammetry / Structure-from-Motion (`flint.vision`).
+
+### `flint.vision.sfm_gpu` ([`src/flint/vision/sfm_gpu.mojo`](../src/flint/vision/sfm_gpu.mojo))
+Flint SfM — Native Pure-Mojo 1.3 & MAX 26.8 GPU Photogrammetry / Structure-from-Motion (`flint.vision.sfm_gpu`).
+- **Structs (3):** `SfmCamera`, `SfmObservation`, `BaReport`
+- **Functions (5):** `compute_reprojection_rmse`, `run_bundle_adjustment`, `match_descriptors_gpu`, `triangulate_rays_gpu`, `run_patchmatch_mvs_gpu`
+- **Comptimes (3):** `SP`, `IP`, `SFM_GPU_BLK`
 
 <a id="package-flintwasm"></a>
 ## Package: `flint.wasm`
