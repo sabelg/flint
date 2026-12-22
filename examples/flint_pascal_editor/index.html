@@ -1,93 +1,170 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="studio">
 <head>
 <meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Flint Pascal — Scan-to-BIM WebGPU &amp; Mojo WASM Editor</title>
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Flint Pascal — 2D/3D Split Architectural &amp; Scan-to-BIM Editor (WebGPU + Mojo WASM)</title>
 <style>
-  :root {
-    --bg: #0c0f16; --panel: #131823; --panel2: #192030; --border: #263044;
-    --text: #e6edf7; --muted: #8b9bb6; --accent: #38bdf8;
+  :root[data-theme="studio"] {
+    --bg: #f1f3f6; --panel: #ffffff; --panel2: #f4f6f9; --border: #dde2ea;
+    --text: #0f172a; --muted: #64748b; --accent: #0284c7; --accent-soft: rgba(2,132,199,0.12);
+    --measured: #0891b2; --inferred: #d97706; --proposed: #059669; --danger: #e11d48;
+    --hud-bg: rgba(255,255,255,0.92); --hud-shadow: 0 4px 16px rgba(15,23,42,0.10);
+    --stage-bg: #e7e9ec;
+  }
+  :root[data-theme="dark"] {
+    --bg: #0b0e14; --panel: #121722; --panel2: #181f2e; --border: #253047;
+    --text: #e6edf7; --muted: #8a9bb5; --accent: #38bdf8; --accent-soft: rgba(56,189,248,0.16);
     --measured: #22d3ee; --inferred: #f59e0b; --proposed: #34d399; --danger: #f43f5e;
+    --hud-bg: rgba(15,20,31,0.88); --hud-shadow: 0 4px 16px rgba(0,0,0,0.45);
+    --stage-bg: #0d111a;
   }
-  * { box-sizing: border-box; margin: 0; padding: 0; }
-  html, body { height: 100%; background: var(--bg); color: var(--text); font: 12.5px/1.4 Inter, system-ui, -apple-system, sans-serif; overflow: hidden; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font: 12.5px/1.4 Inter, system-ui, -apple-system, sans-serif; overflow: hidden; }
   .shell { display: grid; grid-template-rows: 46px 1fr; height: 100vh; }
+
   header {
-    display: flex; align-items: center; justify-content: space-between; gap: 12px;
-    padding: 0 14px; background: var(--panel); border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; padding: 0 12px; gap: 8px;
+    background: var(--panel); border-bottom: 1px solid var(--border); z-index: 20;
   }
-  .brand { display: flex; align-items: center; gap: 9px; font-weight: 700; letter-spacing: -0.01em; font-size: 13.5px; }
-  .brand-pill { font-size: 10.5px; padding: 2px 7px; border-radius: 99px; background: rgba(56,189,248,0.16); color: var(--accent); border: 1px solid rgba(56,189,248,0.35); }
-  .top-group { display: flex; align-items: center; gap: 6px; }
+  .brand { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 13.5px; letter-spacing: -0.01em; white-space: nowrap; }
+  .brand-mark {
+    width: 24px; height: 24px; border-radius: 7px; background: linear-gradient(135deg, #0ea5e9, #10b981);
+    color: #fff; display: grid; place-items: center; font-size: 13px; font-weight: 800;
+  }
+  select.preset-sel {
+    background: var(--panel2); color: var(--text); border: 1px solid var(--border); border-radius: 7px;
+    padding: 4px 8px; font: 600 12px/1.2 inherit; cursor: pointer;
+  }
+  .seg-group {
+    display: inline-flex; background: var(--panel2); border: 1px solid var(--border); border-radius: 8px; padding: 2px; gap: 2px;
+  }
+  .seg-group button { border: none; background: transparent; padding: 4px 10px; border-radius: 6px; font-weight: 600; font-size: 11.5px; }
+  .seg-group button.active { background: var(--panel); color: var(--accent); box-shadow: 0 1px 3px rgba(0,0,0,0.10); }
+  .top-group { display: flex; align-items: center; gap: 5px; flex-wrap: nowrap; }
+
   button {
-    background: var(--panel2); color: var(--text); border: 1px solid var(--border);
-    border-radius: 6px; padding: 5px 9px; font: inherit; cursor: pointer; transition: 0.12s;
+    background: var(--panel2); color: var(--text); border: 1px solid var(--border); border-radius: 6px;
+    padding: 5px 9px; font: 500 11.5px/1.2 inherit; cursor: pointer; transition: 0.12s; white-space: nowrap;
   }
-  button:hover { border-color: #46587b; background: #20293d; }
-  button.active, button.primary { background: rgba(56,189,248,0.18); border-color: var(--accent); color: #e0f2fe; }
-  button.danger { border-color: rgba(244,63,94,0.45); color: #fda4af; }
-  .btn-sm { padding: 4px 8px; font-size: 11.5px; }
+  button:hover { border-color: var(--accent); }
+  button.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); font-weight: 600; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  button.primary:hover { filter: brightness(1.08); }
+  button.danger { background: rgba(244,63,94,0.14); border-color: var(--danger); color: var(--danger); }
+  .btn-sm { padding: 3px 7px; font-size: 11px; }
 
-  .workspace { display: grid; grid-template-columns: 248px 1fr 312px; height: 100%; overflow: hidden; }
-  aside { background: var(--panel); border-right: 1px solid var(--border); display: flex; flex-direction: column; overflow: hidden; }
+  .workspace { display: grid; grid-template-columns: 224px 1fr 296px; height: 100%; min-height: 0; }
+  .workspace.panel-collapsed { grid-template-columns: 224px 1fr 0px; }
+  .workspace.panel-collapsed aside.right { display: none; }
+
+  aside {
+    background: var(--panel); border-right: 1px solid var(--border); display: flex; flex-direction: column;
+    overflow: hidden; min-height: 0;
+  }
   aside.right { border-right: none; border-left: 1px solid var(--border); }
-  .sec { padding: 10px 11px; border-bottom: 1px solid var(--border); }
-  .sec-title { font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); margin-bottom: 7px; display: flex; justify-content: space-between; align-items: center; }
-  .tool-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; }
-  .tool-grid button { font-size: 11px; padding: 5px 4px; text-align: center; }
-  .prov-bar { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; }
-  .prov-chip { background: var(--panel2); border: 1px solid var(--border); border-radius: 6px; padding: 5px 6px; text-align: center; }
-  .prov-chip strong { display: block; font-size: 14px; }
-  .prov-chip span { font-size: 10px; color: var(--muted); text-transform: uppercase; }
-  .dot { width: 8px; height: 8px; border-radius: 50%; flex: 0 0 8px; }
-  .prov-measured { background: var(--measured); color: #042f2e; }
-  .prov-inferred { background: var(--inferred); color: #451a03; }
-  .prov-proposed { background: var(--proposed); color: #052e16; }
-  .prov-unknown { background: #a855f7; color: #fff; }
-  .node-list { flex: 1; overflow-y: auto; padding: 6px; }
-  .node-row { display: flex; align-items: center; gap: 7px; padding: 5px 7px; border-radius: 5px; cursor: pointer; }
-  .node-row:hover { background: var(--panel2); }
-  .node-row.sel { background: rgba(56,189,248,0.16); outline: 1px solid rgba(56,189,248,0.45); }
-  .n-name { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .n-kind { font-size: 10px; color: var(--muted); }
-
-  .stage { position: relative; background: #0d111a; overflow: hidden; }
-  canvas { width: 100%; height: 100%; display: block; }
-  .hud-top {
-    position: absolute; top: 8px; left: 8px; right: 8px; display: flex; flex-wrap: wrap; gap: 6px; justify-content: space-between; pointer-events: none;
+  .sec { padding: 9px 10px; border-bottom: 1px solid var(--border); }
+  .sec-title {
+    font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted);
+    margin-bottom: 6px; display: flex; justify-content: space-between; align-items: center;
   }
-  .hud-pill {
-    pointer-events: auto; background: rgba(15, 20, 31, 0.84); backdrop-filter: blur(8px);
-    border: 1px solid var(--border); border-radius: 8px; padding: 4px 7px; display: flex; align-items: center; gap: 5px; font-size: 11px; white-space: nowrap;
+  .tool-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; }
+  .tool-grid button { padding: 5px 4px; font-size: 10.8px; text-align: center; }
+
+  .prov-bar { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; }
+  .prov-chip { background: var(--panel2); border: 1px solid var(--border); border-radius: 6px; padding: 4px 5px; text-align: center; }
+  .prov-chip strong { display: block; font-size: 13px; }
+  .prov-chip span { font-size: 9.5px; color: var(--muted); text-transform: uppercase; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; flex: 0 0 8px; }
+  .prov-measured { background: var(--measured); color: #fff; }
+  .prov-inferred { background: var(--inferred); color: #fff; }
+  .prov-proposed { background: var(--proposed); color: #fff; }
+  .prov-unknown { background: #a855f7; color: #fff; }
+
+  .node-list { flex: 1; overflow-y: auto; padding: 5px; }
+  .node-row { display: flex; align-items: center; gap: 6px; padding: 4px 6px; border-radius: 5px; cursor: pointer; font-size: 11.5px; }
+  .node-row:hover { background: var(--panel2); }
+  .node-row.sel { background: var(--accent-soft); outline: 1px solid var(--accent); }
+  .n-name { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .n-kind { font-size: 9.5px; color: var(--muted); }
+
+  /* Synchronized 2D | 3D | Split Stage */
+  .split-stage { display: grid; grid-template-columns: 1fr 1fr; height: 100%; min-height: 0; background: var(--stage-bg); }
+  .split-stage.view-2d { grid-template-columns: 1fr; }
+  .split-stage.view-2d .pane-3d { display: none; }
+  .split-stage.view-3d { grid-template-columns: 1fr; }
+  .split-stage.view-3d .pane-2d { display: none; }
+
+  .pane { position: relative; overflow: hidden; min-width: 0; min-height: 0; }
+  .pane-2d { border-right: 1px solid var(--border); }
+  canvas { width: 100%; height: 100%; display: block; }
+
+  .hud-top {
+    position: absolute; top: 8px; left: 8px; right: 8px; display: flex; flex-wrap: wrap; gap: 6px;
+    justify-content: space-between; pointer-events: none; z-index: 6;
   }
   .hud-bottom {
-    position: absolute; bottom: 10px; left: 10px; right: 10px; display: flex; justify-content: space-between; align-items: center; pointer-events: none;
+    position: absolute; bottom: 8px; left: 8px; right: 8px; display: flex; flex-wrap: wrap; gap: 6px;
+    justify-content: space-between; align-items: center; pointer-events: none; z-index: 6;
   }
-  .hud-bottom .hud-pill { font-size: 11px; color: var(--muted); }
-  input[type="range"] { accent-color: var(--accent); width: 92px; }
+  .hud-pill {
+    pointer-events: auto; background: var(--hud-bg); backdrop-filter: blur(10px);
+    border: 1px solid var(--border); border-radius: 8px; padding: 4px 7px;
+    display: flex; align-items: center; gap: 5px; font-size: 11px; white-space: nowrap;
+    box-shadow: var(--hud-shadow);
+  }
+  .hud-bottom .hud-pill { font-size: 10.8px; color: var(--muted); }
 
-  .insp-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 7px; }
-  .badge { font-size: 10px; font-weight: 700; text-transform: uppercase; padding: 2px 6px; border-radius: 99px; }
-  .insp-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; margin-bottom: 7px; }
-  .insp-grid label { font-size: 10.5px; color: var(--muted); display: flex; flex-direction: column; gap: 2px; }
-  .insp-grid input { background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 4px; padding: 3px 5px; width: 100%; font: inherit; }
-  .insp-meta { font-size: 10.5px; color: var(--muted); margin-bottom: 7px; }
+  /* Floating Pascal-Style Level Stack Card */
+  .level-card {
+    position: absolute; top: 48px; left: 10px; z-index: 6; pointer-events: auto;
+    background: var(--hud-bg); backdrop-filter: blur(10px); border: 1px solid var(--border);
+    border-radius: 9px; padding: 6px; width: 164px; box-shadow: var(--hud-shadow);
+    display: flex; flex-direction: column; gap: 3px;
+  }
+  .lvl-row {
+    display: flex; align-items: center; justify-content: space-between; padding: 4px 7px;
+    border-radius: 6px; font-size: 11px; cursor: pointer; border: 1px solid transparent;
+  }
+  .lvl-row:hover { background: var(--panel2); }
+  .lvl-row.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); font-weight: 600; }
+  .lvl-elev { font-size: 10px; color: var(--muted); }
+
+  /* Projected 3D Room Area Pills */
+  #labels-3d { position: absolute; inset: 0; pointer-events: none; overflow: hidden; z-index: 4; }
+  .room-pill-3d {
+    position: absolute; transform: translate(-50%, -50%);
+    background: rgba(24, 28, 36, 0.86); color: #f8fafc; border-radius: 5px;
+    padding: 3px 8px; font: 600 10.5px/1.2 Inter, system-ui, sans-serif;
+    display: flex; align-items: center; gap: 5px; white-space: nowrap;
+    box-shadow: 0 2px 8px rgba(0,0,0,0.22);
+  }
+  .room-pill-3d .rdot { width: 6px; height: 6px; border-radius: 50%; flex: 0 0 6px; }
+  .room-pill-3d .rarea { color: #cbd5e1; font-weight: 500; margin-left: 2px; }
+
+  input[type="range"] { accent-color: var(--accent); width: 76px; }
+
+  .insp-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; gap: 6px; }
+  .badge { font-size: 9.5px; font-weight: 700; text-transform: uppercase; padding: 2px 6px; border-radius: 99px; }
+  .insp-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; margin-bottom: 6px; }
+  .insp-grid label { font-size: 10px; color: var(--muted); display: flex; flex-direction: column; gap: 2px; }
+  .insp-grid input { background: var(--panel2); color: var(--text); border: 1px solid var(--border); border-radius: 4px; padding: 3px 5px; width: 100%; font: inherit; }
+  .insp-meta { font-size: 10px; color: var(--muted); margin-bottom: 6px; }
   .insp-actions { display: flex; gap: 5px; flex-wrap: wrap; }
-  .muted { color: var(--muted); font-size: 11.5px; }
+  .muted { color: var(--muted); font-size: 11px; }
 
-  .diag-ok { color: var(--proposed); font-size: 11.5px; padding: 5px 7px; background: rgba(52,211,153,0.1); border-radius: 6px; }
-  .diag-row { font-size: 11px; padding: 5px 7px; border-radius: 5px; margin-bottom: 4px; }
-  .diag-error { background: rgba(244,63,94,0.14); border: 1px solid rgba(244,63,94,0.4); color: #fecdd3; }
-  .diag-warn { background: rgba(245,158,11,0.14); border: 1px solid rgba(245,158,11,0.4); color: #fde68a; }
+  .diag-ok { color: var(--proposed); font-size: 11px; padding: 5px 7px; background: rgba(16,185,129,0.12); border-radius: 6px; font-weight: 600; }
+  .diag-row { font-size: 10.5px; padding: 5px 7px; border-radius: 5px; margin-bottom: 4px; }
+  .diag-error { background: rgba(244,63,94,0.12); border: 1px solid rgba(244,63,94,0.38); color: var(--danger); }
+  .diag-warn { background: rgba(245,158,11,0.12); border: 1px solid rgba(245,158,11,0.38); color: var(--inferred); }
 
-  .mcp-box { display: flex; flex-direction: column; gap: 6px; flex: 1; min-height: 0; padding: 10px 11px; }
+  .mcp-box { display: flex; flex-direction: column; gap: 5px; flex: 1; min-height: 0; padding: 9px 10px; }
   textarea#mcp-input {
-    width: 100%; height: 64px; resize: none; background: var(--bg); color: #bae6fd;
-    border: 1px solid var(--border); border-radius: 6px; padding: 6px; font: 11px/1.35 ui-monospace, monospace;
+    width: 100%; height: 56px; resize: none; background: var(--panel2); color: var(--text);
+    border: 1px solid var(--border); border-radius: 6px; padding: 5px; font: 10.8px/1.35 ui-monospace, monospace;
   }
-  .mcp-log { flex: 1; overflow-y: auto; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 6px; font: 10.5px/1.4 ui-monospace, monospace; }
-  .log-line { margin-bottom: 5px; word-break: break-word; color: #cbd5e1; }
+  .mcp-log { flex: 1; overflow-y: auto; background: var(--panel2); border: 1px solid var(--border); border-radius: 6px; padding: 6px; font: 10.5px/1.4 ui-monospace, monospace; }
+  .log-line { margin-bottom: 4px; word-break: break-word; }
   .log-tag { color: var(--accent); font-weight: 700; }
 </style>
 </head>
@@ -95,39 +172,53 @@
 <div class="shell">
   <header>
     <div class="brand">
+      <div class="brand-mark">F</div>
       <span>Flint Pascal</span>
-      <span class="brand-pill">Scan-to-BIM · Mojo WASM · WebGPU · MCP</span>
+      <select id="preset-select" class="preset-sel" title="Switch architectural scene preset">
+        <option value="cozy_house" selected>2025 German Cozy House</option>
+        <option value="scan_hall">Scan-to-BIM Hall (RANSAC + MEP)</option>
+      </select>
     </div>
+
+    <div class="seg-group" id="layout-switch">
+      <button data-layout="2d">2D</button>
+      <button data-layout="3d">3D</button>
+      <button data-layout="split" class="active">Split</button>
+    </div>
+
     <div class="top-group">
-      <button id="btn-ransac" class="primary">Run RANSAC Scan-to-BIM</button>
-      <button id="btn-resolve-clash">Auto-Resolve Clashes</button>
+      <button id="btn-ransac" class="primary">Run RANSAC</button>
+      <button id="btn-resolve-clash">Auto-Resolve</button>
       <button id="btn-undo">Undo</button>
       <button id="btn-redo">Redo</button>
-    </div>
-    <div class="top-group">
-      <button id="btn-export-glb">Export GLB</button>
-      <button id="btn-export-ifc">Export IFC4.3</button>
-      <button id="btn-export-json">Graph JSON</button>
+      <button id="btn-theme" title="Toggle Daylight Studio / Dark CAD theme">Studio Light</button>
+      <button id="btn-export-glb">GLB</button>
+      <button id="btn-export-ifc">IFC4.3</button>
+      <button id="btn-export-json">JSON</button>
+      <button id="btn-toggle-panel" class="active" title="Show/hide Inspector & MCP panel">MCP</button>
     </div>
   </header>
 
-  <div class="workspace">
+  <div id="workspace" class="workspace">
     <aside>
       <div class="sec">
-        <div class="sec-title"><span>Authoring Tools</span></div>
+        <div class="sec-title"><span>Authoring Tools</span><span id="active-tool-lbl">Select</span></div>
         <div class="tool-grid">
           <button data-tool="select" class="active">Select</button>
           <button data-tool="wall">Draw Wall</button>
           <button data-tool="door">Cut Door</button>
           <button data-tool="window">Cut Win</button>
-          <button data-tool="column">Column</button>
-          <button data-tool="roof">Roof</button>
+          <button data-tool="bed">Bed</button>
+          <button data-tool="sofa">Sofa</button>
+          <button data-tool="table">Table</button>
+          <button data-tool="counter">Counter</button>
+          <button data-tool="bath">Bath</button>
+          <button data-tool="tree">Tree</button>
           <button data-tool="stair">Stair</button>
+          <button data-tool="column">Column</button>
           <button data-tool="duct_segment">HVAC</button>
           <button data-tool="pipe_segment">Pipe</button>
           <button data-tool="solar_panel">Solar</button>
-          <button data-tool="skylight">Skylight</button>
-          <button data-tool="robot">Robot</button>
         </div>
       </div>
 
@@ -141,36 +232,62 @@
       </div>
 
       <div class="sec" style="border-bottom:none;padding-bottom:4px;">
-        <div class="sec-title"><span>Semantic Building Graph</span></div>
+        <div class="sec-title"><span>Semantic Building Graph</span><span id="node-count-lbl">0</span></div>
       </div>
       <div id="node-list" class="node-list"></div>
     </aside>
 
-    <main class="stage">
-      <canvas id="viewport"></canvas>
-      <div class="hud-top">
-        <div class="hud-pill">
-          <button data-cam="persp" class="btn-sm active">3D Persp</button>
-          <button data-cam="iso" class="btn-sm">Iso</button>
-          <button data-cam="plan" class="btn-sm">2D Plan</button>
-          <span style="color:var(--border)">|</span>
-          <button data-mode="0" class="btn-sm active">PBR</button>
-          <button data-mode="1" class="btn-sm">Provenance</button>
-          <button data-mode="2" class="btn-sm">Clash X-Ray</button>
+    <main id="split-stage" class="split-stage">
+      <!-- Synchronized 2D Architectural Blueprint Pane -->
+      <section class="pane pane-2d">
+        <canvas id="viewport2d"></canvas>
+        <div class="hud-top">
+          <div class="hud-pill">
+            <strong>2D Blueprint</strong>
+            <span style="color:var(--border)">|</span>
+            <button id="btn-2d-fit" class="btn-sm">Fit</button>
+            <button id="btn-rooms-toggle" class="btn-sm active">Room m²</button>
+          </div>
         </div>
-        <div class="hud-pill">
-          <button id="btn-scan-toggle" class="btn-sm active">Scan Cloud</button>
-          <button id="btn-edges-toggle" class="btn-sm active">CAD Edges</button>
-          <label style="display:flex;align-items:center;gap:5px;font-size:11px;color:var(--muted)">
-            Cut <input id="slider-section" type="range" min="0.8" max="8.0" step="0.1" value="8.0" />
-            <span id="val-section">OFF</span>
-          </label>
+        <div class="level-card">
+          <div style="font-size:9.5px;font-weight:700;text-transform:uppercase;color:var(--muted);padding:2px 6px;">Building Levels</div>
+          <div id="lvl-roof" class="lvl-row"><span>Roof (Gable + PV)</span><span class="lvl-elev" id="lvl-roof-state">OFF</span></div>
+          <div id="lvl-ground" class="lvl-row active"><span>Ground Floor</span><span class="lvl-elev">0.00 m</span></div>
+          <div id="lvl-found" class="lvl-row"><span>Foundation Plinth</span><span class="lvl-elev">-0.20 m</span></div>
         </div>
-      </div>
-      <div class="hud-bottom">
-        <div class="hud-pill" id="stat-backend">Initializing WebGPU + Mojo WASM...</div>
-        <div class="hud-pill" id="stat-geom">Drag: Orbit · Shift/Right-Drag: Pan · Wheel: Zoom · Draw Wall: Drag on floor</div>
-      </div>
+        <div class="hud-bottom">
+          <div class="hud-pill" id="stat-2d">2D Plan · Scroll: Zoom · Drag: Pan · Click/Draw syncs live to 3D</div>
+        </div>
+      </section>
+
+      <!-- Synchronized 3D WebGPU Daylight Cutaway Pane -->
+      <section class="pane pane-3d">
+        <canvas id="viewport"></canvas>
+        <div id="labels-3d"></div>
+        <div class="hud-top">
+          <div class="hud-pill">
+            <button data-cam="persp" class="btn-sm active">3D</button>
+            <button data-cam="iso" class="btn-sm">Iso</button>
+            <span style="color:var(--border)">|</span>
+            <button data-mode="0" class="btn-sm active">Studio PBR</button>
+            <button data-mode="1" class="btn-sm">Provenance</button>
+            <button data-mode="2" class="btn-sm">Clash</button>
+          </div>
+          <div class="hud-pill">
+            <button id="btn-roof-toggle" class="btn-sm">Roof</button>
+            <button id="btn-scan-toggle" class="btn-sm">Scan</button>
+            <button id="btn-edges-toggle" class="btn-sm active">Edges</button>
+            <label style="display:flex;align-items:center;gap:4px;font-size:10.5px;color:var(--muted)">
+              Cut <input id="slider-section" type="range" min="0.8" max="8.0" step="0.1" value="8.0" />
+              <span id="val-section">OFF</span>
+            </label>
+          </div>
+        </div>
+        <div class="hud-bottom">
+          <div class="hud-pill" id="stat-backend">Initializing WebGPU + Mojo WASM...</div>
+          <div class="hud-pill" id="stat-geom">Drag: Orbit · Shift/Right-Drag: Pan · Wheel: Zoom</div>
+        </div>
+      </section>
     </main>
 
     <aside class="right">

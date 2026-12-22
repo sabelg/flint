@@ -15,7 +15,7 @@ def main() -> None:
 
     out = Path(args.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
-    for fname in ("index.html", "app.js", "webgpu_renderer.js", "flint_pascal.wasm"):
+    for fname in ("index.html", "app.js", "webgpu_renderer.js", "plan2d_renderer.js", "flint_pascal.wasm"):
         src_file = SRC / fname
         if not src_file.is_file():
             raise FileNotFoundError(f"Missing {src_file}")

@@ -34,18 +34,31 @@ struct VOut {
   let N = normalize(i.norm);
   let L = normalize(U.sunDir.xyz);
   let V = normalize(U.camPos.xyz - i.wpos);
-  let ndl = abs(dot(N, L));
+  let isLight = U.params.w > 0.5;
+  let ndl = max(dot(N, L), 0.0);
+  let backFill = max(dot(N, normalize(vec3<f32>(-0.6, 0.5, -0.5))), 0.0);
   let hemi = 0.5 + 0.5 * N.y;
-  let sky = mix(vec3<f32>(0.24, 0.27, 0.33), vec3<f32>(0.64, 0.76, 0.92), hemi);
-  let sun = vec3<f32>(1.05, 0.98, 0.88) * (0.28 + 0.72 * ndl);
+  let sky = select(
+    mix(vec3<f32>(0.24, 0.27, 0.33), vec3<f32>(0.64, 0.76, 0.92), hemi),
+    mix(vec3<f32>(0.66, 0.64, 0.61), vec3<f32>(0.96, 0.98, 1.02), hemi),
+    isLight
+  );
+  let sun = select(
+    vec3<f32>(1.05, 0.98, 0.88) * (0.28 + 0.72 * abs(dot(N, L))),
+    vec3<f32>(1.06, 1.01, 0.92) * (0.38 + 0.62 * ndl) + vec3<f32>(0.22, 0.24, 0.28) * backFill,
+    isLight
+  );
   let H = normalize(L + V);
-  let spec = pow(max(abs(dot(N, H)), 0.0), 42.0) * select(0.10, 0.45, i.col.a < 0.9);
-  var rgb = i.col.rgb * (sun * 0.76 + sky * 0.44) + vec3<f32>(spec);
-  // Subtle height AO near floor
-  let ao = clamp(0.84 + 0.16 * clamp(i.wpos.y * 0.6, 0.0, 1.0), 0.84, 1.0);
-  rgb *= ao;
-  // ACES-like gentle curve
-  rgb = rgb / (rgb + vec3<f32>(0.28)) * 1.18;
+  let spec = pow(max(abs(dot(N, H)), 0.0), 38.0) * select(0.06, 0.40, i.col.a < 0.9);
+  // Architectural contact AO near floor and subtle corner darkening
+  let heightAo = clamp(0.84 + 0.16 * clamp((i.wpos.y + 0.08) * 0.75, 0.0, 1.0), 0.84, 1.0);
+  var rgb = i.col.rgb * select(sun * 0.76 + sky * 0.44, sun * 0.56 + sky * 0.56, isLight) * heightAo + vec3<f32>(spec);
+  if (isLight) {
+    // Gentle studio filmic curve preserving warm whites and oak tones
+    rgb = rgb / (rgb + vec3<f32>(0.42)) * 1.38;
+  } else {
+    rgb = rgb / (rgb + vec3<f32>(0.28)) * 1.18;
+  }
   return vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), i.col.a);
 }
 
@@ -76,7 +89,12 @@ struct LineOut {
   var p = U.vp * vec4<f32>(pos, 1.0);
   p.z -= 0.00025 * p.w;
   o.clip = p;
-  o.col = vec4<f32>(0.07, 0.09, 0.13, U.params.z);
+  let isLight = U.params.w > 0.5;
+  o.col = select(
+    vec4<f32>(0.07, 0.09, 0.13, U.params.z),
+    vec4<f32>(0.22, 0.24, 0.28, U.params.z * 0.55),
+    isLight
+  );
   return o;
 }
 
@@ -183,16 +201,17 @@ export class FlintPascalRenderer {
     this.canvas = canvas;
     this.backend = "none";
     this.camera = {
-      yaw: 0.68,
-      pitch: 0.52,
-      dist: 16.5,
-      target: [0, 1.4, 0],
+      yaw: 0.42,
+      pitch: 0.68,
+      dist: 17.5,
+      target: [0, 0.8, 0.2],
       mode: "persp", // "persp" | "iso" | "plan"
     };
-    this.showScan = true;
+    this.theme = "studio"; // "studio" (daylight Pascal look) | "dark" (CAD X-Ray)
+    this.showScan = false;
     this.showEdges = true;
     this.scanOpacity = 0.85;
-    this.edgeOpacity = 0.55;
+    this.edgeOpacity = 0.45;
     this.idxCount = 0;
     this.edgeVertCount = 0;
     this.scanPtCount = 0;
@@ -385,6 +404,22 @@ export class FlintPascalRenderer {
     ];
   }
 
+  projectWorldToScreen(wx, wy, wz) {
+    const m = this.vp;
+    const cx = m[0]*wx + m[4]*wy + m[8]*wz + m[12];
+    const cy = m[1]*wx + m[5]*wy + m[9]*wz + m[13];
+    const cz = m[2]*wx + m[6]*wy + m[10]*wz + m[14];
+    const cw = m[3]*wx + m[7]*wy + m[11]*wz + m[15];
+    if (cw <= 0.05) return null;
+    const nx = cx / cw, ny = cy / cw;
+    const rect = this.canvas.getBoundingClientRect();
+    return {
+      x: (nx * 0.5 + 0.5) * rect.width,
+      y: (0.5 - ny * 0.5) * rect.height,
+      visible: nx >= -1.05 && nx <= 1.05 && ny >= -1.05 && ny <= 1.05 && cz >= -cw,
+    };
+  }
+
   screenToGroundPlane(clientX, clientY, planeY = 0) {
     if (!this.invVp) return null;
     const rect = this.canvas.getBoundingClientRect();
@@ -441,18 +476,21 @@ export class FlintPascalRenderer {
     if (!this.depthTex) {
       this.depthTex = this.device.createTexture({ size: [w, h], format: "depth24plus", usage: GPUTextureUsage.RENDER_ATTACHMENT });
     }
+    const isLight = this.theme === "studio";
     const u = new Float32Array(32);
     u.set(this.vp, 0);
     u.set([eye[0], eye[1], eye[2], 1], 16);
-    u.set([0.55, 0.82, 0.42, 0], 20);
-    u.set([2.5, this.scanOpacity, this.edgeOpacity, performance.now() * 0.001], 24);
+    u.set([0.52, 0.86, 0.44, 0], 20);
+    u.set([2.5, this.scanOpacity, this.edgeOpacity, isLight ? 1.0 : 0.0], 24);
     this.device.queue.writeBuffer(this.uniformBuf, 0, u);
 
     const enc = this.device.createCommandEncoder();
     const pass = enc.beginRenderPass({
       colorAttachments: [{
         view: this.context.getCurrentTexture().createView(),
-        clearValue: { r: 0.062, g: 0.075, b: 0.102, a: 1.0 },
+        clearValue: isLight
+          ? { r: 0.905, g: 0.912, b: 0.922, a: 1.0 }
+          : { r: 0.062, g: 0.075, b: 0.102, a: 1.0 },
         loadOp: "clear",
         storeOp: "store",
       }],
