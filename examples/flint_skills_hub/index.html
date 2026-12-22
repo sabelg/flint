@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Flint Skills &amp; WebGPU Showcase Hub — 15 Local Agent Skills · 9 Pure-Mojo Apps</title>
+  <style>
+    :root {
+      --bg: #070b12;
+      --panel: #0e1624;
+      --panel-2: #141f32;
+      --border: #23344e;
+      --text: #edf2fb;
+      --muted: #8fa3bf;
+      --accent: #38bdf8;
+      --emerald: #34d399;
+      --gold: #fbbf24;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%; height: 100%;
+      background: var(--bg); color: var(--text);
+      font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-size: 13px; overflow: hidden;
+    }
+    .hidden { display: none !important; }
+    .shell {
+      display: grid;
+      grid-template-rows: 54px 1fr 28px;
+      width: 100vw; height: 100vh;
+    }
+    header {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 0 18px; gap: 12px;
+      background: linear-gradient(180deg, #121c2e 0%, #0d1522 100%);
+      border-bottom: 1px solid var(--border);
+    }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 14.5px; white-space: nowrap; }
+    .brand-dot {
+      width: 10px; height: 10px; border-radius: 50%;
+      background: linear-gradient(135deg, var(--accent), var(--emerald), var(--gold));
+      box-shadow: 0 0 12px rgba(56, 189, 248, 0.75);
+    }
+    .pill-tag {
+      font-size: 10px; font-weight: 600; padding: 2px 8px; border-radius: 999px;
+      background: rgba(52, 211, 153, 0.14); color: var(--emerald);
+      border: 1px solid rgba(52, 211, 153, 0.36);
+    }
+    .row { display: flex; align-items: center; gap: 7px; }
+    button, .launch-btn, .ghost-link {
+      font: inherit; font-size: 12px; white-space: nowrap; text-decoration: none;
+      color: var(--text); background: var(--panel-2);
+      border: 1px solid var(--border); border-radius: 7px;
+      padding: 6px 11px; cursor: pointer; display: inline-flex; align-items: center; justify-content: center;
+      transition: background 0.14s ease, border-color 0.14s ease;
+    }
+    button:hover, .ghost-link:hover { border-color: #3e5b82; background: #1b2b44; }
+    button.active {
+      background: rgba(56, 189, 248, 0.18);
+      border-color: var(--accent); color: #eef9ff; font-weight: 600;
+    }
+    .launch-btn, .primary-btn {
+      background: linear-gradient(135deg, #0284c7, #0ea5e9);
+      border-color: #38bdf8; color: #fff; font-weight: 600;
+    }
+    .launch-btn:hover, .primary-btn:hover { filter: brightness(1.08); }
+
+    main { overflow-y: auto; padding: 22px 26px 48px; }
+    .tab-panel { display: none; max-width: 1340px; margin: 0 auto; }
+    .tab-panel.active { display: block; }
+
+    .hero {
+      display: flex; align-items: flex-end; justify-content: space-between;
+      flex-wrap: wrap; gap: 14px; margin-bottom: 18px;
+      padding-bottom: 14px; border-bottom: 1px solid rgba(35, 52, 78, 0.7);
+    }
+    .hero h1 { font-size: 22px; letter-spacing: -0.02em; }
+    .hero p { color: var(--muted); margin-top: 4px; font-size: 13px; }
+    .kpi-row { display: flex; gap: 10px; }
+    .kpi {
+      background: var(--panel); border: 1px solid var(--border);
+      border-radius: 9px; padding: 8px 14px; text-align: center;
+    }
+    .kpi strong { display: block; font-size: 16px; color: var(--accent); }
+    .kpi span { font-size: 10.5px; color: var(--muted); }
+
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
+      gap: 14px;
+    }
+    .card {
+      background: var(--panel); border: 1px solid var(--border);
+      border-radius: 11px; padding: 14px 15px;
+      display: flex; flex-direction: column; gap: 8px;
+      transition: border-color 0.15s ease, transform 0.15s ease;
+    }
+    .card:hover { border-color: #3a5680; transform: translateY(-1px); }
+    .card-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .cat-pill {
+      font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em;
+      padding: 2px 8px; border-radius: 999px;
+      background: rgba(56, 189, 248, 0.14); color: var(--accent);
+      border: 1px solid rgba(56, 189, 248, 0.30);
+    }
+    .wasm-pill {
+      font-size: 10.5px; font-weight: 600; color: var(--gold);
+      background: rgba(251, 191, 36, 0.12); padding: 2px 7px; border-radius: 999px;
+      border: 1px solid rgba(251, 191, 36, 0.30);
+    }
+    .free-pill {
+      font-size: 10.5px; font-weight: 700; color: var(--emerald);
+      background: rgba(52, 211, 153, 0.14); padding: 2px 7px; border-radius: 999px;
+      border: 1px solid rgba(52, 211, 153, 0.32);
+    }
+    .card h3 { font-size: 15px; font-weight: 700; }
+    .card p { font-size: 12.5px; color: var(--muted); line-height: 1.45; flex: 1; }
+    .meta-line { font-size: 11.5px; color: var(--muted); display: flex; justify-content: space-between; gap: 8px; }
+    .meta-line strong { color: var(--text); font-weight: 600; }
+    .mod-path {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px; color: #9ec5eb;
+      background: #09101b; border: 1px solid #1d2d44;
+      padding: 5px 8px; border-radius: 6px;
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .card-actions { display: flex; gap: 8px; margin-top: 4px; }
+    .card-actions .launch-btn, .card-actions .primary-btn { flex: 1; }
+
+    .filter-bar {
+      display: flex; align-items: center; justify-content: space-between;
+      flex-wrap: wrap; gap: 10px; margin-bottom: 14px;
+    }
+    .cat-bar { display: flex; flex-wrap: wrap; gap: 6px; }
+    #skill-search {
+      width: 260px; background: var(--panel); color: var(--text);
+      border: 1px solid var(--border); border-radius: 8px;
+      padding: 6px 11px; font: inherit;
+    }
+
+    .bench-wrap {
+      background: var(--panel); border: 1px solid var(--border);
+      border-radius: 11px; overflow: hidden;
+    }
+    table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+    th, td { padding: 11px 14px; text-align: left; border-bottom: 1px solid rgba(35, 52, 78, 0.7); }
+    th { background: #121c2e; font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; color: #b9cde6; }
+    .tbl-link { color: var(--accent); text-decoration: none; font-weight: 600; }
+    .tbl-link:hover { text-decoration: underline; }
+
+    /* Modal */
+    .modal {
+      position: fixed; inset: 0; background: rgba(4, 8, 15, 0.78);
+      backdrop-filter: blur(6px); display: none;
+      align-items: center; justify-content: center; z-index: 50; padding: 20px;
+    }
+    .modal.open { display: flex; }
+    .modal-box {
+      width: min(620px, 100%); background: var(--panel);
+      border: 1px solid #355078; border-radius: 14px;
+      padding: 20px 22px; display: flex; flex-direction: column; gap: 12px;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+    }
+    .prompt-box {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px; line-height: 1.5; color: #d6e9ff;
+      background: #080e18; border: 1px solid var(--border);
+      border-radius: 8px; padding: 11px 12px;
+    }
+
+    footer {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 0 205px 0 18px;
+      background: #090e17; border-top: 1px solid var(--border);
+      font-size: 11px; color: var(--muted); gap: 12px;
+      white-space: nowrap; overflow: hidden;
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <header>
+      <div class="brand">
+        <span class="brand-dot"></span>
+        <span>Flint Skills &amp; WebGPU Hub</span>
+        <span class="pill-tag">15 Local Skills · $0 Cloud Credits</span>
+      </div>
+
+      <div class="row">
+        <button class="active" data-tab="apps">Live WebGPU Apps (9)</button>
+        <button data-tab="skills">Agent Skills Catalog (15)</button>
+        <button data-tab="bench">GB10 GPU Benchmarks</button>
+      </div>
+
+      <div class="row">
+        <button id="btn-copy-install">Copy Validate Command</button>
+      </div>
+    </header>
+
+    <main>
+      <section class="tab-panel active" id="panel-apps">
+        <div class="hero">
+          <div>
+            <h1>Pure-Mojo 1.3 WASM + WebGPU Live Studio Suite</h1>
+            <p>Zero Three.js · Zero React/Vue · Zero Server Uploads — every engine compiled directly from Mojo 1.3 to WASM32 SIMD128 &amp; paired with MAX 26.8 GPU kernels.</p>
+          </div>
+          <div class="kpi-row">
+            <div class="kpi"><strong>9</strong><span>Live WebGPU Apps</span></div>
+            <div class="kpi"><strong style="color:var(--emerald)">15</strong><span>Validated Skills</span></div>
+            <div class="kpi"><strong style="color:var(--gold)">$0</strong><span>Cloud API Cost</span></div>
+          </div>
+        </div>
+        <div class="grid-3" id="apps-grid"></div>
+      </section>
+
+      <section class="tab-panel" id="panel-skills">
+        <div class="hero">
+          <div>
+            <h1>Flint Engine v5 Local Agent Skills Marketplace</h1>
+            <p id="skills-count-lbl">Showing 15 validated local skills in .agents/skills/ &amp; .claude-plugin/marketplace.json</p>
+          </div>
+          <input id="skill-search" type="search" placeholder="Search skills, GPU kernels, tools..." />
+        </div>
+        <div class="filter-bar">
+          <div class="cat-bar" id="cat-bar"></div>
+        </div>
+        <div class="grid-3" id="skills-grid"></div>
+      </section>
+
+      <section class="tab-panel" id="panel-bench">
+        <div class="hero">
+          <div>
+            <h1>Verified NVIDIA GB10 MAX 26.8 GPU &amp; WASM Footprint Benchmarks</h1>
+            <p>All native kernels compiled with strict <code>-O3 --fp-mode contract=off --Werror</code> and verified against exact CPU references.</p>
+          </div>
+        </div>
+        <div class="bench-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Subsystem</th>
+                <th>MAX 26.8 GPU Module</th>
+                <th>Measured Performance / Scale</th>
+                <th>Accuracy / Parity</th>
+                <th>Browser WASM</th>
+                <th>Live Studio</th>
+              </tr>
+            </thead>
+            <tbody id="bench-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <span>Flint Engine v5 · 100% Pure Mojo 1.3 + MAX 26.8 GPU · Branch upgrade/v37-max26.8</span>
+      <span>.claude-plugin/marketplace.json · Zero External JS Frameworks</span>
+    </footer>
+  </div>
+
+  <div class="modal" id="skill-modal">
+    <div class="modal-box">
+      <div class="card-top">
+        <span class="cat-pill" id="m-cat">—</span>
+        <button id="m-close">Close ✕</button>
+      </div>
+      <h2 id="m-name" style="font-size:18px;">—</h2>
+      <p id="m-desc" style="color:var(--muted);line-height:1.45;"></p>
+      <div class="meta-line"><span>Skill File:</span> <strong class="mono" id="m-path">—</strong></div>
+      <div class="meta-line"><span>Key Engine Modules:</span> <strong class="mono" id="m-mods">—</strong></div>
+      <div style="font-size:10.5px;text-transform:uppercase;letter-spacing:0.08em;color:var(--muted);margin-top:4px;">Ready-to-Paste Agent Prompt</div>
+      <div class="prompt-box" id="m-prompt"></div>
+      <div class="row" style="justify-content:space-between;margin-top:4px;">
+        <span id="m-copy-status" style="font-size:11.5px;color:var(--emerald);"></span>
+        <div class="row">
+          <a class="ghost-link hidden" id="m-demo-link" target="_blank" rel="noopener noreferrer">Open Live Demo ↗</a>
+          <button class="primary-btn" id="m-copy-prompt">Copy Agent Prompt</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
