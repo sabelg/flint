@@ -3755,6 +3755,11 @@ def _stage_native_release_payload(
 
     if target_os in ("windows", "macos"):
         app_title = title or slug
+        # Set a baseline Metal target on Apple Silicon builders without a visible GPU.
+        accelerator_args = (
+            ["--target-accelerator", "apple-m1"]
+            if target_os == "macos" and platform.machine().lower() in ("arm64", "aarch64") else []
+        )
         if target_os == "windows":
             cands = (
                 proj / "build" / bin_name,
@@ -3787,6 +3792,7 @@ def _stage_native_release_payload(
             build_cmd = [
                 mojo_bin,
                 "build",
+                *accelerator_args,
                 str(resolved_entry),
                 "-I",
                 str(root / "src"),
@@ -3869,6 +3875,7 @@ def _stage_native_release_payload(
                 gp_cmd = [
                     mojo_bin_gp,
                     "build",
+                    *accelerator_args,
                     "--emit",
                     "shared-lib",
                     str(gp_src),
