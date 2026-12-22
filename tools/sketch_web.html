@@ -120,6 +120,7 @@
         background: #1e2a2f; border: 1px solid #445358;
       }
       .flint-tweak-body { padding: 6px 10px 10px; display: flex; flex-direction: column; gap: 6px; }
+      .flint-tweak-panel.collapsed { width: auto; }
       .flint-tweak-panel.collapsed .flint-tweak-body { display: none; }
       .flint-tweak-group { border: 1px solid #263136; border-radius: 7px; padding: 4px 8px 6px; }
       .flint-tweak-group summary {
@@ -2897,7 +2898,7 @@ void main() {
         let frameRequest, lastDrawTime = 0, lastCaptureTime = -Infinity;
         let suspended = false, snapshotPending = false;
         scene.bind(document, runtime?.control);
-        function mountDeclarativeTweaks(payload) {
+        function mountDeclarativeTweaks(payload, initiallyCollapsed) {
           const controls = Array.isArray(payload?.controls) ? payload.controls : [];
           const values = new Map();
           const updaters = new Map();
@@ -2961,11 +2962,13 @@ void main() {
             resetBtn.textContent = "Reset";
             const toggleBtn = document.createElement("button");
             toggleBtn.type = "button";
-            toggleBtn.textContent = "Hide";
-            toggleBtn.onclick = () => {
-              const collapsed = panel.classList.toggle("collapsed");
+            const setCollapsed = (collapsed) => {
+              panel.classList.toggle("collapsed", collapsed);
+              toggleBtn.setAttribute("aria-expanded", String(!collapsed));
               toggleBtn.textContent = collapsed ? "Show" : "Hide";
             };
+            setCollapsed(initiallyCollapsed);
+            toggleBtn.onclick = () => setCollapsed(!panel.classList.contains("collapsed"));
             btns.append(resetBtn, toggleBtn);
             header.append(title, btns);
             const body = document.createElement("div");
@@ -3121,11 +3124,10 @@ void main() {
         if (tweaksParam === "hidden") {
           if (presentation && typeof presentation === "object") presentation.disableAutoTweaks = true;
         }
-        mountDeclarativeTweaks(tweaksParam === "hidden" ? { version: 1, controls: [] } : flintTweaksPayload);
-        if (tweaksParam === "collapsed") {
-          const panelEl = document.querySelector(".flint-tweak-panel");
-          if (panelEl) panelEl.classList.add("collapsed");
-        }
+        mountDeclarativeTweaks(
+          tweaksParam === "hidden" ? { version: 1, controls: [] } : flintTweaksPayload,
+          tweaksParam === "" || tweaksParam === "collapsed",
+        );
         if (controlsParam === "none") {
           const footerEl = document.querySelector("footer");
           if (footerEl) footerEl.style.display = "none";
@@ -4381,6 +4383,9 @@ void main() {
           state.ensureSize = function ensureFboSize(tw, th) {
             if (!state.ready) return false;
             if (tw === state.width && th === state.height && state.hdrFbo) return true;
+            // Allocate targets on the material unit rebound by the next draw.
+            // The active unit may still hold the shadow depth map.
+            gl.activeTexture(gl.TEXTURE0);
             function buildAll(useFloat) {
               destroyTargets();
               state.width = tw; state.height = th;

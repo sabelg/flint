@@ -7,20 +7,20 @@
 | Metric | Count |
 | --- | ---: |
 | Subpackages (`src/flint/*`) | 33 |
-| Mojo Modules (`.mojo`) | 863 |
-| Documented Modules | 861 / 863 (99.8%) |
+| Mojo Modules (`.mojo`) | 864 |
+| Documented Modules | 862 / 864 (99.8%) |
 | Public `struct` Types | 2641 |
 | Public `trait` Interfaces | 28 |
-| Public Top-Level `def` Functions | 5867 |
+| Public Top-Level `def` Functions | 5868 |
 | Public Struct/Trait Methods | 12057 |
-| Public `comptime` Constants | 9087 |
+| Public `comptime` Constants | 9090 |
 
 ## Subpackage Index
 
 | Subpackage | Modules | Doc % | Structs | Traits | Functions | Comptimes | Summary |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | [`flint.ai`](#package-flintai) | 11 | 100.0% | 56 | 2 | 19 | 80 | Flint v5 Gameplay AI Package (`flint.ai`). |
-| [`flint.anim`](#package-flintanim) | 43 | 100.0% | 189 | 0 | 302 | 268 | The animation runtime (package 3.3 / v4): runs an `AnimGraphDef` on a model. |
+| [`flint.anim`](#package-flintanim) | 44 | 100.0% | 189 | 0 | 303 | 271 | The animation runtime (package 3.3 / v4): runs an `AnimGraphDef` on a model. |
 | [`flint.app`](#package-flintapp) | 8 | 100.0% | 56 | 2 | 43 | 157 | `flint.app` — Flint v5 EngineApp, Conflict-DAG Schedule, Resources & `<300 ms` Hot-Reload Host. |
 | [`flint.assets`](#package-flintassets) | 46 | 97.8% | 150 | 1 | 388 | 288 | Flint v5 Assets Package (`flint.assets`). |
 | [`flint.audio`](#package-flintaudio) | 26 | 100.0% | 151 | 1 | 158 | 540 | `flint.audio` — Flint v5 Real-Time AudioServer, QOA Codec, Disk Streaming, Sound-Design |
@@ -120,7 +120,7 @@ Reusable Behaviour-Tree Leaf Task Library (`flint.ai.tasks`, v8 unified re-expor
 
 The animation runtime (package 3.3 / v4): runs an `AnimGraphDef` on a model.
 
-**Stats:** 43 modules (100.0% documented), 189 structs, 0 traits, 302 functions, 268 comptimes.
+**Stats:** 44 modules (100.0% documented), 189 structs, 0 traits, 303 functions, 271 comptimes.
 
 ### `flint.anim.animator` ([`src/flint/anim/animator.mojo`](../src/flint/anim/animator.mojo))
 The animation runtime (package 3.3 / v4): runs an `AnimGraphDef` on a model.
@@ -199,6 +199,11 @@ Helper joints (package 3.4 / v4): bones the engine poses itself, after IK.
 - **Structs (2):** `HelperJoint`, `HelperJoints` (5m)
 - **Functions (3):** `twist_part`, `swing_twist_decompose`, `helper_rotation`
 - **Comptimes (1):** `HELPER_PROXIMAL_TWIST`
+
+### `flint.anim.humanoit_gpu` ([`src/flint/anim/humanoit_gpu.mojo`](../src/flint/anim/humanoit_gpu.mojo))
+Flint Humanoit GPU — Native Pure-Mojo 1.3 & MAX 26.8 GPU Character, Hair & Garment Engine (`flint.anim.humanoit_gpu`).
+- **Functions (1):** `run_humanoit_gpu_suite`
+- **Comptimes (3):** `FP`, `IP`, `HUM_GPU_BLK`
 
 ### `flint.anim.inertialize` ([`src/flint/anim/inertialize.mojo`](../src/flint/anim/inertialize.mojo))
 Bollo (2018) Quintic Inertialization & Holden Exact SO(3) Springs (`flint.anim.inertialize`).

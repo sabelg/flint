@@ -7,7 +7,7 @@
   gl.texSubImage2D = (...args) => { uploads.push(args.slice(2, 6)); subImage(...args); };
   gl.generateMipmap = (...args) => { mips++; return mipmap(...args); };
   const textures = [white], draws = [{ maps: [0, 0, 0, 0] }];
-  const store = createFlintTextures(gl, textures, [{w:1,h:1,rgba:Uint8Array.of(255,255,255,255)}],
+  const store = window.FlintWebRuntime.createFlintTextures(gl, textures, [{w:1,h:1,rgba:Uint8Array.of(255,255,255,255)}],
     draws, {draw: i => draws[i]});
   const api = store.imports, memory = new WebAssembly.Memory({initial: 1});
   store.setMemory(memory);

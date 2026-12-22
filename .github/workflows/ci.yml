@@ -265,7 +265,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     env:
-      FLINT_STUDIO_E2E_JOBS: "4"
+      FLINT_STUDIO_E2E_JOBS: "1"
       FLINT_USE_MOJOPKG: "1"
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -308,7 +308,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
 
       - name: Run Studio e2e tier 1
-        run: bash tools/flint.sh test e2e-studio --tier 1 --opt -O1 --jobs 4
+        run: bash tools/flint.sh test e2e-studio --tier 1 --opt -O1 --jobs 1
 
       - name: Run Studio e2e tiers 2-4
         run: bash tools/flint.sh test e2e-studio --extended
@@ -319,7 +319,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
-      FLINT_CREATIVE_E2E_JOBS: "4"
+      FLINT_CREATIVE_E2E_JOBS: "1"
       FLINT_USE_MOJOPKG: "1"
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -360,7 +360,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
 
       - name: Run Creative 3D e2e tier 1
-        run: bash tools/flint.sh test e2e-creative-3d --tier 1 --opt -O1 --jobs 4
+        run: bash tools/flint.sh test e2e-creative-3d --tier 1 --opt -O1 --jobs 1
 
       - name: Run Model Workshop & Render Sequence tool tests (Lavapipe Vulkan)
         run: |
