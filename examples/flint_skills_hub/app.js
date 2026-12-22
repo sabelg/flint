@@ -101,6 +101,16 @@ const LIVE_APPS = [
     desc: "4-in-1 parametric character studio with live eye-tracking, 128-strand hair grooming & dual-tone streaks, live 2D sewing patterns auto-refitting 3D pleated garments, and GLB/OBJ/CSV export.",
     skill: "flint-3d-modeling",
   },
+  {
+    name: "Flint MeshOpt",
+    url: "https://flint-meshopt.netlify.app",
+    tag: "Meshlets & Codecs",
+    wasm: "28.8 KiB",
+    bundle: "70.1 KiB",
+    gpu: "ACMR 3.0→0.76 · 4.02× Codec · 0 mismatch",
+    desc: "Browser gltfpack & Meshlet Inspector: Tipsify cache/fetch/overdraw optimizers, LOD simplifier, live virtual-camera normal-cone culling, .OBJ/.GLB drop-in, and KHR_quantization/MeshOpt codecs.",
+    skill: "flint-3d-modeling",
+  },
 ];
 
 const SKILLS = [
@@ -130,6 +140,7 @@ const BENCHMARKS = [
   { sys: "Flint Iris-360", kernel: "iris360_gpu.mojo (Int8 + Spherical + Cube)", metric: "4.0× Int8 vs F32", parity: "rel_L2 0.00025 · 0.0 seam", wasm: "12.9 KiB", url: "https://flint-iris360.netlify.app" },
   { sys: "Flint REST3D", kernel: "rest3d_gpu.mojo (Parallel Batch CEM)", metric: "5,120 GPU scene evals", parity: "0.0 m pen · 0.0 m gap/drift", wasm: "21.0 KiB", url: "https://flint-rest3d.netlify.app" },
   { sys: "Flint Humanoit", kernel: "humanoit_gpu.mojo (Morph + Hair + Garment)", metric: "24,576 hair nodes + auto-refit", parity: "0.0 m morph · 0 hair/cloth clips", wasm: "13.9 KiB", url: "https://flint-humanoit.netlify.app" },
+  { sys: "Flint MeshOpt", kernel: "meshopt_gpu.mojo (Quant + Morton + Cone Cull)", metric: "ACMR 3.0→0.76 · 4.02× codec", parity: "0 cull/Morton mismatch · bit-exact", wasm: "28.8 KiB", url: "https://flint-meshopt.netlify.app" },
 ];
 
 class FlintSkillsHub {
