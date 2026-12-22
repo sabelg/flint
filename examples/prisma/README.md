@@ -86,6 +86,17 @@ For live playback, keep the route and cursor between frames. Send `TOUR_PLAY` on
 
 A path needs 2–128 uniquely named stops. Each stop specifies arrival time `at` in seconds, optional `hold`, `eye` and `target` XYZ arrays in the scene's Y-up coordinates, and vertical `fov` in degrees. Start at zero, allow travel time after each hold and omit the last hold. In Studio the distances are millimeters. You can also build a route with `TourPath.add`. Position, target and projection scale ease along each straight segment. The loader rejects vertical sightline crossings. Place intermediate stops around walls and obstacles because the camera does no collision detection.
 
+## Render with Flint
+
+`flint.prisma.stage_scene.add_studio` opens a Studio model in a `Stage3D`, with its lights, sky, floor, camera and finishes. Flint's Vulkan path tracer then renders it with hardware ray tracing, and the parts are ordinary meshes for the real-time renderer too. Wood, brushed metal, glaze and the other patterns become 512² maps.
+
+```bash
+pixi run mojo build -I src -O3 --fp-mode contract=off examples/prisma/flint_render.mojo -o build/flint-studio-photo
+build/flint-studio-photo examples/prisma/takes/studio.json examples/prisma/takes/studio-photo.json build/shot.png 1024 512
+```
+
+A last argument sets glass dispersion, for example 0.02. The two renderers differ on purpose in three places. Prisma's area lights hide the sky behind them, its rough metals lose energy, and Flint ignores anisotropy. `tests/test_flint_v5_prisma_stage.mojo` compares them where they should agree.
+
 ## Edit and exchange
 
 ```bash
@@ -206,6 +217,6 @@ node examples/prisma/verify_browser.mjs build/prisma-shots/coffee.html build/pri
 
 ## Source and boundaries
 
-Adapted directly with permission from [Mdx2025/prisma-render at f7a9171](https://github.com/Mdx2025/prisma-render/tree/f7a91712204d5c6326826a230018a159b6e488cd). The source snapshot has no verified project-wide license. No public redistribution grant is inferred. The included [Brown Photostudio 02](https://polyhaven.com/a/brown_photostudio_02) by Sergej Majboroda is [CC0](https://polyhaven.com/license). Its 1K RGBE SHA-256 is `469abc5e6035b6c450bae8adbb448f8d1fa7c51d9e384e501516c28352c91b58`. The three takes and dial texture derive from the upstream Espresso preparation script. The synthetic Mira reference is the unpacked upstream portrait chart.
+Adapted from [Mdx2025/prisma-render](https://github.com/Mdx2025/prisma-render), Copyright 2026 MDX, under [Apache-2.0](../../licenses/prisma-LICENSE.txt) with its [NOTICE](../../licenses/prisma-NOTICE.txt). The port was written against [f7a9171](https://github.com/Mdx2025/prisma-render/tree/f7a91712204d5c6326826a230018a159b6e488cd). The author licensed the project at [11b85d9](https://github.com/Mdx2025/prisma-render/tree/11b85d98d3), which leaves every source file the port used unchanged. The included [Brown Photostudio 02](https://polyhaven.com/a/brown_photostudio_02) by Sergej Majboroda is [CC0](https://polyhaven.com/license). Its 1K RGBE SHA-256 is `469abc5e6035b6c450bae8adbb448f8d1fa7c51d9e384e501516c28352c91b58`. The three takes and dial texture derive from the upstream Espresso preparation script. The synthetic Mira reference is the unpacked upstream portrait chart.
 
 Flint supplies its own path tracer, window, mesh operations, encoders and acceleration structures. Its shaders, sampling, camera framing and light rigs can produce different pixels from Prisma. The Néctar recipe generates 136,956 fruit triangles, 26,390 style triangles and 147,513 fine hairs. The native Studio workflows and the WebGPU exporter share input files. The browser opens a baked pose. Editing a recipe or exporting a different animation time requires the native tool. The upstream WebGL viewer, Node/Dawn command-line runtime, historical result archives and pre-rendered films are not distributed with Flint. This integration leaves the renderer selection of other Flint projects unchanged.

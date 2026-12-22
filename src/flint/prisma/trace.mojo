@@ -623,9 +623,10 @@ def pixel(b: FP, dst: FP, i: Int, w: Int, start: Int, stop: Int):
             v = radiance(b, origin, d, rng, -1)
         if b[unsafe_offset=44] > 0:
             v = vapor(b, origin, d, trace(b, origin, d, FAR, False).dist, v)
-        v = Vec3(min(Float32(10), v.x), min(Float32(10), v.y), min(Float32(10), v.z))
+        var cap = b[unsafe_offset=49]
+        v = Vec3(min(cap, v.x), min(cap, v.y), min(cap, v.z))
         total = total + v
-        var lum = min(Float32(10), luma(v))
+        var lum = min(cap, luma(v))
         moment += lum * lum
     store3(dst, j, total)
     dst[unsafe_offset=j + 3] = moment

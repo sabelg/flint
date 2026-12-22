@@ -7726,10 +7726,11 @@ struct FlintAaaVulkanRenderer(Movable):
             sota_atmo_record_cloud_volumes(self.sota_atmo, self.vk, cmd_slot, self.pipe_layout, self.desc_set)
             if not self.sota_atmo.clouds.weather_ready:
                 return False
-        # Upload precomputed 64x32 HDRI Vose Alias Table to `buf_history[layout_pt_env_alias * 4]`
+        # Upload precomputed 64x32 HDRI Vose Alias Table to `buf_history[layout_pt_env_alias * 4]` with every
+        # sample. The history buffer can be rebuilt after the first frame of a capture, and an all-zero table silently
+        # turns sky sampling off for the rest of it. 16 KB per sample costs nothing next to the rays.
         if (
-            self.pt_env_alias_dirty
-            and self.layout_pt_env_alias > 0
+            self.layout_pt_env_alias > 0
             and len(self.pt_env_alias_words) >= PT_ENV_ALIAS_WORDS
             and self.buf_history.size >= (self.layout_pt_env_alias + PT_ENV_ALIAS_WORDS) * 4
         ):
