@@ -90,10 +90,12 @@ struct AaaGlassParams(Copyable, Movable):
     - `roughness`: surface roughness (frosted glass blurs reflections and the sky seen through it).
     - `dispersion`: index at 460 nm minus index at 650 nm (0 = none, 0.012 crown, 0.03 dense flint,
       0.04 diamond). Only the path tracer splits colors.
-    - `scatter`: scattering events per metre inside the body (0 = clear, 20 milky, 300 wax or skin, in the
-      scale of the object). Path tracer only; `tint` and `density` color the light on the way.
+    - `scatter`: scattering events per metre inside the body (0 = clear). Path tracer only; `tint` and
+      `density` color the light on the way. A body looks milky from about 5 events across. Above 30 the light
+      runs out of path steps and the body turns too dark, so scale this with the size of the object.
     - `scatter_forward`: -0.95..0.95, where scattered light goes (0 = everywhere, 0.8 = mostly onward).
-    From `roughness` 0.05 up the path tracer also blurs what is seen through the surface."""
+    From `roughness` 0.05 up the path tracer also blurs what is seen through the surface. Very rough glass loses
+    light (1% at 0.3, 18% at 0.6)."""
 
     var material_id: Int
     var ior: Float32

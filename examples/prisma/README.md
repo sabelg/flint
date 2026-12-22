@@ -95,7 +95,9 @@ pixi run mojo build -I src -O3 --fp-mode contract=off examples/prisma/flint_rend
 build/flint-studio-photo examples/prisma/takes/studio.json examples/prisma/takes/studio-photo.json build/shot.png 1024 512
 ```
 
-A last argument sets glass dispersion, for example 0.02. The two renderers differ on purpose in three places. Prisma's area lights hide the sky behind them, its rough metals lose energy, and Flint ignores anisotropy. `tests/test_flint_v5_prisma_stage.mojo` compares them where they should agree.
+The photo is cleaned with [Intel Open Image Denoise](https://www.openimagedenoise.org) 2.x when its library is found in `$FLINT_OIDN_DIR/lib`, in `build/oidn/lib` or on the system. Unpack a release from its download page into `build/oidn`. Without it the photo is the plain average of the samples. Add a dispersion and `raw` to the command, for example `0 raw`, to skip the denoiser.
+
+A last argument sets glass dispersion, for example 0.02. The two renderers differ on purpose in two places. Prisma's area lights hide the sky behind them, and its rough metals lose energy. `tests/test_flint_v5_prisma_stage.mojo` compares them where they should agree.
 
 ## Edit and exchange
 

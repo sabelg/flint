@@ -93,6 +93,7 @@ comptime AAA_GLOBALS_PT_LENS_RADIUS_WORD: Int = 236
 comptime AAA_GLOBALS_PT_FOCAL_LEN_M_WORD: Int = 237
 comptime AAA_GLOBALS_PT_SHUTTER_SEC_WORD: Int = 238
 comptime AAA_GLOBALS_PT_SHUTTER_FRAC_WORD: Int = 239
+comptime AAA_GLOBALS_PT_FRAME_WORD: Int = 233  # frames path traced so far (the height is Push[1])
 comptime AAA_GLOBALS_PT_N_INSTANCES_WORD: Int = 240
 comptime AAA_GLOBALS_PT_N_MATERIALS_WORD: Int = 241
 comptime AAA_GLOBALS_PT_N_LIGHTS_WORD: Int = 242
@@ -118,6 +119,10 @@ comptime PT_REUSE_NEIGHBOURS: Int = 3  # one reprojected pixel and two around it
 comptime PT_REUSE_CAP: Float32 = 20.0  # frames of history a reservoir may stand for
 comptime AAA_PT_FLAG_CAUSTICS: UInt32 = 1024  # photons carry the sun through glass (`aaa_pathtrace_photons.mojo`)
 comptime AAA_PT_FLAG_METAL_CAUSTICS: UInt32 = 2048  # photons also own the sun reflected by polished metal
+comptime PT_CACHE_SLOTS: Int = 1 << 19
+comptime PT_CACHE_WORDS: Int = 6  # key, mean radiance over albedo (rgb), samples, last frame used
+comptime PT_CACHE_READY: Float32 = 32.0  # samples a cell needs before paths may end in it
+comptime PT_CACHE_CAP: Float32 = 512.0  # after this many the mean follows changes instead of settling
 comptime PT_EXTRA_MATERIALS: Int = 1024  # material ids covered by the side table of the path tracer
 comptime PT_SPLAT_SCALE: Float32 = 1024.0
 comptime PT_EXTRA_WORDS: Int = 4  # anisotropy, angle, scatter per metre, forwardness
@@ -538,6 +543,39 @@ def _pt_connect(
     return (l[0], l[1], l[2], s.select_f(sky, s.float(1.0e4), s.fsqrt(d2)), s.select_f(sky, s.float(1.0), s.fdiv(c, d2)))
 
 
+def _pt_unblocked(
+    mut s: AaaSpirvModule,
+    tlas_var: UInt32,
+    b_verts: UInt32,
+    b_indices: UInt32,
+    b_instances: UInt32,
+    b_materials: UInt32,
+    bindless_arr: Tuple[UInt32, UInt32],
+    x: Tuple[UInt32, UInt32, UInt32],
+    n: Tuple[UInt32, UInt32, UInt32],
+    y: Tuple[UInt32, UInt32, UInt32],
+    yn: Tuple[UInt32, UInt32, UInt32],
+    kind: UInt32,
+) -> UInt32:
+    """1 when nothing stands between `x` and `y`. The ray runs between points lifted off both surfaces. Aiming from
+    the lifted start along `y - x` would end below a surface facing `x` and call shallow connections blocked, which
+    made a ceiling over a shelf up to 14% too bright."""
+    var up = s.float(0.004)  # what `emit_rt_shadow_query` adds to its origin
+    var o = (s.fma(n[0], up, x[0]), s.fma(n[1], up, x[1]), s.fma(n[2], up, x[2]))
+    var e = (s.fma(yn[0], up, y[0]), s.fma(yn[1], up, y[1]), s.fma(yn[2], up, y[2]))
+    var sky = s.ieq(kind, s.uint(2))
+    var dx = s.select_f(sky, y[0], s.fsub(e[0], o[0]))
+    var dy = s.select_f(sky, y[1], s.fsub(e[1], o[1]))
+    var dz = s.select_f(sky, y[2], s.fsub(e[2], o[2]))
+    var d2 = s.nmax(s.float(1.0e-10), emit_vec3_dot(s, dx, dy, dz, dx, dy, dz))
+    var inv = s.inverse_sqrt(d2)
+    var far = s.select_f(sky, s.float(1.0e4), s.nmax(s.float(0.0021), s.fsqrt(d2)))
+    return emit_rt_shadow_query(
+        s, tlas_var, x[0], x[1], x[2], n[0], n[1], n[2], s.fmul(dx, inv), s.fmul(dy, inv), s.fmul(dz, inv), far,
+        b_verts=b_verts, b_indices=b_indices, b_instances=b_instances, b_materials=b_materials, bindless_arr=bindless_arr, cull_mask=0xFF,
+    )
+
+
 def _pt_simple_target(
     mut s: AaaSpirvModule,
     n: Tuple[UInt32, UInt32, UInt32],
@@ -655,9 +693,10 @@ def _pt_add_area_light_hits(
     s.begin_if(from_x1)
     var le = (s.fmul(f[4], win), s.fmul(f[5], win), s.fmul(f[6], win))
     var side = s.fdiv(s.select_f(s.flt(dn, s.float(0.0)), s.float(1.0), s.float(-1.0)), m_len)
+    var at = (s.fma(d[0], t, o[0]), s.fma(d[1], t, o[1]), s.fma(d[2], t, o[2]))
+    var at_n = (s.fmul(m[0], side), s.fmul(m[1], side), s.fmul(m[2], side))
     _pt_offer(
-        s, res, (s.fma(d[0], t, o[0]), s.fma(d[1], t, o[1]), s.fma(d[2], t, o[2])),
-        (s.fmul(m[0], side), s.fmul(m[1], side), s.fmul(m[2], side)), le, s.uint(1),
+        s, res, at, at_n, le, s.uint(1),
         s.fmul(mis, _pt_luma(s, s.fmul(x1_f[0], le[0]), s.fmul(x1_f[1], le[1]), s.fmul(x1_f[2], le[2]))),
     )
     s.begin_else()
@@ -1024,6 +1063,64 @@ def _pt_glass_interface(
     return glass_rough
 
 
+def _pt_cache_find(
+    mut s: AaaSpirvModule,
+    b_hist: UInt32,
+    off: UInt32,
+    p: Tuple[UInt32, UInt32, UInt32],
+    n: Tuple[UInt32, UInt32, UInt32],
+    cam: Tuple[UInt32, UInt32, UInt32],
+    frame: UInt32,
+    rng: UInt32,
+    claim: Bool,
+) -> UInt32:
+    """Word offset of the cache cell around `p`, or 0. Cells are cubes of 1 to 2% of the distance to the camera, one
+    for each main direction of the normal, kept in a hash table with four probes (after spatial hashing, Binder et
+    al. 2018). The position is jittered by half a cell, which hides the borders. `claim` takes a free or stale slot."""
+    var dx = s.fsub(p[0], cam[0]); var dy = s.fsub(p[1], cam[1]); var dz = s.fsub(p[2], cam[2])
+    var dist = s.fsqrt(s.fadd(emit_vec3_dot(s, dx, dy, dz, dx, dy, dz), s.float(1.0e-6)))
+    var level = s.nclamp(s.ffloor(s.log2(s.fmul(dist, s.float(0.02)))), s.float(-8.0), s.float(8.0))
+    var inv = s.exp2(s.fneg(level))
+    var r0 = emit_pcg_hash_f01(s, rng)
+    var r1 = emit_pcg_hash_f01(s, r0[0])
+    var r2 = emit_pcg_hash_f01(s, r1[0])
+
+    def cell(mut s: AaaSpirvModule, x: UInt32, inv: UInt32, r: UInt32) -> UInt32:
+        return s.uint_from_float(s.ffloor(s.fadd(s.fma(x, inv, s.float(1048576.0)), s.fsub(r, s.float(0.5)))))
+
+    var a = cell(s, p[0], inv, r0[1])
+    var b = cell(s, p[1], inv, r1[1])
+    var c = cell(s, p[2], inv, r2[1])
+    var ax = s.fabs(n[0]); var ay = s.fabs(n[1]); var az = s.fabs(n[2])
+    var is_x = s.logical_and(s.fge(ax, ay), s.fge(ax, az))
+    var is_y = s.logical_and(s.logical_not(is_x), s.fge(ay, az))
+    var side = s.select_u(is_x, s.uint(0), s.select_u(is_y, s.uint(2), s.uint(4)))
+    var main = s.select_f(is_x, n[0], s.select_f(is_y, n[1], n[2]))
+    side = s.bit_or(s.bit_or(side, s.select_u(s.flt(main, s.float(0.0)), s.uint(1), s.uint(0))), s.shl(s.uint_from_float(s.fadd(level, s.float(8.0))), s.uint(3)))
+    var h = emit_pcg_hash_f01(s, a)[0]
+    h = emit_pcg_hash_f01(s, s.bit_xor(s.imul(h, s.uint(0x9E3779B9)), b))[0]
+    h = emit_pcg_hash_f01(s, s.bit_xor(s.imul(h, s.uint(0x9E3779B9)), c))[0]
+    h = emit_pcg_hash_f01(s, s.bit_xor(s.imul(h, s.uint(0x9E3779B9)), side))[0]
+    var key = s.bit_or(emit_pcg_hash_f01(s, s.bit_xor(h, s.uint(0x7F4A7C15)))[0], s.uint(1))
+    var found = s.uvar(s.uint(0))
+    for probe in range(4):
+        var at = s.iadd(off, s.imul(s.bit_and(s.iadd(h, s.uint(UInt32(probe))), s.uint(UInt32(PT_CACHE_SLOTS - 1))), s.uint(UInt32(PT_CACHE_WORDS))))
+        s.begin_if(s.ieq(s.load_u(found), s.uint(0)))
+        var k = s.load_word(b_hist, at)
+        s.begin_if(s.ieq(k, key))
+        s.store(found, at)
+        s.end_if()
+        if claim:
+            var stale = s.ult(s.uint(120), s.isub(frame, s.load_word(b_hist, s.iadd(at, s.uint(5)))))
+            s.begin_if(s.logical_and(s.ine(k, key), s.logical_or(s.ieq(k, s.uint(0)), stale)))
+            s.store_word(b_hist, at, key)
+            s.store_float(b_hist, s.iadd(at, s.uint(4)), s.float(0.0))
+            s.store(found, at)
+            s.end_if()
+        s.end_if()
+    return s.load_u(found)
+
+
 def _pt_reuse_paths(
     mut s: AaaSpirvModule,
     tlas_var: UInt32,
@@ -1054,8 +1151,8 @@ def _pt_reuse_paths(
     """Merges this pixel's new path with reservoirs of the previous frame and shades the survivor.
 
     Each old reservoir gets the pairwise weight of generalized resampled importance sampling, with a shadow ray in
-    both directions, so the result keeps the brightness of plain path tracing while only the camera moves. Changing
-    lights or moving objects lag behind by up to `PT_REUSE_CAP` frames."""
+    both directions, so the result keeps the brightness of plain path tracing while the camera moves. The renderer
+    drops the old reservoirs when anything else changes."""
     s.begin_if(reuse)
     var cur = s.iadd(s.push_word(11), s.imul(pix, s.uint(UInt32(PT_RESERVOIR_WORDS))))
     s.store_word(b_hist, s.iadd(cur, s.uint(8)), s.uint(0))
@@ -1073,9 +1170,10 @@ def _pt_reuse_paths(
     # The path beyond x1 joins the lights sampled at x1
     s.begin_if(s.ieq(state, s.uint(2)))
     var suffix = (s.load_f(rad[0]), s.load_f(rad[1]), s.load_f(rad[2]))
+    var x2 = (s.load_f(x2p[0]), s.load_f(x2p[1]), s.load_f(x2p[2]))
+    var x2n = (s.load_f(x2p[3]), s.load_f(x2p[4]), s.load_f(x2p[5]))
     _pt_offer(
-        s, res, (s.load_f(x2p[0]), s.load_f(x2p[1]), s.load_f(x2p[2])), (s.load_f(x2p[3]), s.load_f(x2p[4]), s.load_f(x2p[5])),
-        suffix, s.uint(1),
+        s, res, x2, x2n, suffix, s.uint(1),
         _pt_luma(s, s.fmul(s.load_f(x1_f[0]), suffix[0]), s.fmul(s.load_f(x1_f[1]), suffix[1]), s.fmul(s.load_f(x1_f[2]), suffix[2])),
     )
     s.end_if()
@@ -1178,9 +1276,8 @@ def _pt_reuse_paths(
         var ab = _pt_simple_target(s, qn, qv, (qa[0], qa[1], qa[2]), qa[3], qr, (cb[0], cb[1], cb[2]), cb[4], lo0)
         var seen_b = s.fvar(s.float(0.0))
         s.begin_if(s.fgt(ab, s.float(0.0)))
-        s.store(seen_b, emit_rt_shadow_query(
-            s, tlas_var, qp[0], qp[1], qp[2], qn[0], qn[1], qn[2], cb[0], cb[1], cb[2], s.nmax(s.float(0.004), s.fsub(cb[3], s.float(0.012))),
-            b_verts=b_verts, b_indices=b_indices, b_instances=b_instances, b_materials=b_materials, bindless_arr=bindless_arr, cull_mask=0xFF,
+        s.store(seen_b, _pt_unblocked(
+            s, tlas_var, b_verts, b_indices, b_instances, b_materials, bindless_arr, qp, qn, y0, yn0, kind0
         ))
         s.end_if()
         var theirs = s.fmul(old_c, s.fmul(ab, s.load_f(seen_b)))
@@ -1197,10 +1294,8 @@ def _pt_reuse_paths(
         var ek = shade(s, n, v, m, gn, ck_c, lok)
         var tk = _pt_luma(s, ek[0], ek[1], ek[2])
         s.begin_if(s.fgt(tk, s.float(1.0e-12)))
-        var seen = emit_rt_shadow_query(
-            s, tlas_var, p[0], p[1], p[2], gn[0], gn[1], gn[2], ck_c[0], ck_c[1], ck_c[2],
-            s.nmax(s.float(0.004), s.fsub(ck_c[3], s.float(0.012))),
-            b_verts=b_verts, b_indices=b_indices, b_instances=b_instances, b_materials=b_materials, bindless_arr=bindless_arr, cull_mask=0xFF,
+        var seen = _pt_unblocked(
+            s, tlas_var, b_verts, b_indices, b_instances, b_materials, bindless_arr, p, n, yk, ynk, kindk
         )
         s.begin_if(s.fgt(seen, s.float(0.5)))
         var ck_q = _pt_connect(s, qp, yk, ynk, kindk)
@@ -1265,13 +1360,14 @@ def _pt_reuse_paths(
     s.end_if()
 
 
-def aaa_pathtrace_shader(enable_ray_query: Bool = True, special: Bool = True, resample: Bool = True) -> List[UInt32]:
+def aaa_pathtrace_shader(enable_ray_query: Bool = True, special: Bool = True, resample: Bool = True, cached: Bool = False) -> List[UInt32]:
     """Multi-bounce Monte Carlo path tracer (`group = 8 x 8` at native `output_w x output_h`).
     Push[0]=out_w, Push[1]=out_h, Push[2]=sample_idx, Push[3]=max_bounces,
     Push[4]=accum_word_off, Push[5]=hist_out_off, Push[6]=reset_accum (0|1), Push[7]=pt_flags,
     Push[8]=denoise_guides_off, Push[9]=mean albedo + normal off (0 = off), Push[10]=restart number, Push[11]=reservoirs of this frame, Push[12]=of the last one,
     Push[13]=side table of materials (0 = none), Push[14]=photon splats (0 = none).
-    `special` compiles brushed metal, frosted glass and scattering, `resample` the path reuse. Scenes without them run
+    `special` compiles brushed metal, frosted glass and scattering, `resample` the path reuse, `cached` the radiance
+    cache (Push[15]=its offset): paths end at the third rough surface with light remembered from earlier frames. Scenes without them run
     about a third faster with a smaller shader."""
     var dsl = ShaderDsl(
         MODEL_GL_COMPUTE,
@@ -1619,6 +1715,11 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True, special: Bool = True, re
     var segment = s.uvar(s.uint(0))
     var band = s.uvar(s.uint(3))
     var chain = s.uvar(s.uint(0))
+    var frame_no = s.load_word(b_globals, s.uint(UInt32(AAA_GLOBALS_PT_FRAME_WORD)))
+    var learn = List[UInt32]()  # cache: 1 when set, then position, normal, throughput with albedo, radiance so far
+    learn.append(s.uvar(s.uint(0)))
+    for _ in range(12):
+        learn.append(s.fvar(s.float(0.0)))
     s.begin_loop()
     var b_cur = s.load_u(bounce)
     var seg = s.load_u(segment)
@@ -1845,6 +1946,42 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True, special: Bool = True, re
     s.store(rad_r, s.fma(s.load_f(tp_r), em_r, s.load_f(rad_r)))
     s.store(rad_g, s.fma(s.load_f(tp_g), em_g, s.load_f(rad_g)))
     s.store(rad_b, s.fma(s.load_f(tp_b), em_b, s.load_f(rad_b)))
+
+    var wide_lobe = s.logical_and(s.flt(metal, s.float(0.5)), s.fge(rough, s.float(0.25)))
+    if cached:
+        var cam_c = (s.load_float(b_globals, s.uint(32)), s.load_float(b_globals, s.uint(33)), s.load_float(b_globals, s.uint(34)))
+        var plain_c = s.logical_and(
+            wide_lobe, s.logical_not(s.logical_or(aov_glass, s.logical_or(s.ine(s.load_u(g_unlit), s.uint(0)), s.fgt(s.load_f(g_cc), s.float(0.05)))))
+        )
+        var c_seed = s.bit_xor(seed_b, s.imul(s.iadd(s.imul(sample_idx, s.uint(64)), seg), s.uint(0x9E3779B9)))
+        var c_at = s.uvar(s.uint(0))
+        s.store(c_at, s.uint(0))
+        # Third rough surface: use the cell if it has seen enough light
+        s.begin_if(s.logical_and(plain_c, s.uge(b_cur, s.uint(2))))
+        s.store(c_at, _pt_cache_find(s, b_hist, s.push_word(15), (hx, hy, hz), (nx, ny, nz), cam_c, frame_no, c_seed, False))
+        s.end_if()
+        var c_ok = s.uvar(s.uint(0))
+        s.store(c_ok, s.uint(0))
+        s.begin_if(s.ine(s.load_u(c_at), s.uint(0)))
+        var c_b = s.load_u(c_at)
+        s.begin_if(s.fge(s.load_float(b_hist, s.iadd(c_b, s.uint(4))), s.float(PT_CACHE_READY)))
+        s.store(c_ok, s.uint(1))
+        s.store(rad_r, s.fma(s.fmul(s.load_f(tp_r), alb_r), s.load_float(b_hist, s.iadd(c_b, s.uint(1))), s.load_f(rad_r)))
+        s.store(rad_g, s.fma(s.fmul(s.load_f(tp_g), alb_g), s.load_float(b_hist, s.iadd(c_b, s.uint(2))), s.load_f(rad_g)))
+        s.store(rad_b, s.fma(s.fmul(s.load_f(tp_b), alb_b), s.load_float(b_hist, s.iadd(c_b, s.uint(3))), s.load_f(rad_b)))
+        s.end_if()
+        s.end_if()
+        s.break_if(s.ine(s.load_u(c_ok), s.uint(0)))
+        # Second rough surface: remember what this path brings back to it
+        s.begin_if(s.logical_and(plain_c, s.logical_and(s.ieq(b_cur, s.uint(1)), s.ieq(s.load_u(learn[0]), s.uint(0)))))
+        s.store(learn[0], s.uint(1))
+        var l_vals = [
+            hx, hy, hz, nx, ny, nz, s.fmul(s.load_f(tp_r), alb_r), s.fmul(s.load_f(tp_g), alb_g), s.fmul(s.load_f(tp_b), alb_b),
+            s.load_f(rad_r), s.load_f(rad_g), s.load_f(rad_b),
+        ]
+        for k in range(12):
+            s.store(learn[1 + k], l_vals[k])
+        s.end_if()
 
     # Unlit materials terminate cleanly with albedo
     s.begin_if(s.ine(s.load_u(g_unlit), s.uint(0)))
@@ -2363,6 +2500,29 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True, special: Bool = True, re
     s.store(bounce, s.iadd(b_cur, s.select_u(s.ieq(s.load_u(handled_glass), s.uint(0)), s.uint(1), s.uint(0))))
     s.store(segment, s.iadd(seg, s.uint(1)))
     s.end_loop()
+
+    if cached:
+        s.begin_if(s.ine(s.load_u(learn[0]), s.uint(0)))
+        var cam_l = (s.load_float(b_globals, s.uint(32)), s.load_float(b_globals, s.uint(33)), s.load_float(b_globals, s.uint(34)))
+        var at_l = _pt_cache_find(
+            s, b_hist, s.push_word(15), (s.load_f(learn[1]), s.load_f(learn[2]), s.load_f(learn[3])),
+            (s.load_f(learn[4]), s.load_f(learn[5]), s.load_f(learn[6])), cam_l, frame_no,
+            s.bit_xor(seed_b, s.imul(sample_idx, s.uint(0x6C078965))), True,
+        )
+        s.begin_if(s.ine(at_l, s.uint(0)))
+        # Invocations may race here; a lost update only drops a sample
+        var had = s.nmin(s.load_float(b_hist, s.iadd(at_l, s.uint(4))), s.float(PT_CACHE_CAP))
+        var step_l = s.fdiv(s.float(1.0), s.fadd(had, s.float(1.0)))
+        var totals = [s.load_f(rad_r), s.load_f(rad_g), s.load_f(rad_b)]
+        for k in range(3):
+            var t_l = s.load_f(learn[7 + k])
+            var got = _pt_sanitize_nonneg(s, s.fdiv(s.fsub(totals[k], s.load_f(learn[10 + k])), s.nmax(s.float(1.0e-6), t_l)), Float32(1.0e6))
+            var old = s.select_f(s.fgt(had, s.float(0.5)), s.load_float(b_hist, s.iadd(at_l, s.uint(UInt32(1 + k)))), s.float(0.0))
+            s.store_float(b_hist, s.iadd(at_l, s.uint(UInt32(1 + k))), s.fma(s.fsub(got, old), step_l, old))
+        s.store_float(b_hist, s.iadd(at_l, s.uint(4)), s.fadd(had, s.float(1.0)))
+        s.store_word(b_hist, s.iadd(at_l, s.uint(5)), frame_no)
+        s.end_if()
+        s.end_if()
 
     if enable_ray_query and resample:
         _pt_reuse_paths(

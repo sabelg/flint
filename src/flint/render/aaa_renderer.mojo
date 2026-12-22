@@ -718,7 +718,10 @@ from flint.render.aaa_pathtrace import (
     AAA_GLOBALS_PT_SHUTTER_SEC_WORD,
     AAA_GLOBALS_PT_SPP_WORD,
     AAA_PT_ACCUM_WORDS,
+    AAA_GLOBALS_PT_FRAME_WORD,
     AAA_PT_FLAG_CAUSTICS,
+    PT_CACHE_SLOTS,
+    PT_CACHE_WORDS,
     AAA_PT_FLAG_METAL_CAUSTICS,
     PT_EXTRA_MATERIALS,
     PT_EXTRA_WORDS,
@@ -2755,6 +2758,11 @@ struct FlintAaaVulkanRenderer(Movable):
     var pt_reuse_turn: Int
     var pt_scene_hash: UInt64  # everything in `pt_accum_state_hash` except the camera
     var layout_pathtrace_reservoirs: Int
+    var pt_cache: Bool  # live path tracing ends long paths in remembered light (small bias, photos never use it)
+    var pt_cache_live: Bool
+    var pt_cache_scene: UInt64
+    var pt_cache_clear: Bool
+    var layout_pathtrace_cache: Int
     var pt_caustics: Bool  # photons focus the sun through glass and off polished metal
     var pt_photon_dim: Int  # photons per sample = this squared
     var pt_caustics_live: Bool
@@ -2764,7 +2772,7 @@ struct FlintAaaVulkanRenderer(Movable):
     var layout_pathtrace_extras: Int
     var layout_pathtrace_splats: Int
     var pipe_pathtrace_photons: Int
-    var pipes_pathtrace: List[Int]  # by feature: 1 = special materials, 2 = path reuse; `pipe_pathtrace` is the one in use
+    var pipes_pathtrace: List[Int]  # by feature: 1 = special materials, 2 = path reuse, 4 = cache; `pipe_pathtrace` is the one in use
     var pt_restarts: Int  # reseeds the noise whenever live accumulation starts over
     var flvm_page_pool_buf: GpuBuffer
     var flvm_residency_buf: GpuBuffer
@@ -3679,6 +3687,11 @@ struct FlintAaaVulkanRenderer(Movable):
         self.pt_reuse_turn = 0
         self.pt_scene_hash = UInt64(0)
         self.layout_pathtrace_reservoirs = 0
+        self.pt_cache = True
+        self.pt_cache_live = False
+        self.pt_cache_scene = UInt64(0)
+        self.pt_cache_clear = True
+        self.layout_pathtrace_cache = 0
         self.pt_caustics = True
         self.pt_photon_dim = 1024
         self.pt_caustics_live = False
@@ -3688,7 +3701,7 @@ struct FlintAaaVulkanRenderer(Movable):
         self.layout_pathtrace_extras = 0
         self.layout_pathtrace_splats = 0
         self.pipe_pathtrace_photons = 0
-        self.pipes_pathtrace = List[Int](length=4, fill=0)
+        self.pipes_pathtrace = List[Int](length=8, fill=0)
         self.pt_restarts = 0
         self.flvm_page_pool_buf = GpuBuffer()
         self.flvm_residency_buf = GpuBuffer()
@@ -7830,6 +7843,12 @@ struct FlintAaaVulkanRenderer(Movable):
             self.vk.memory_barrier2(
                 cmd_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE)
             )
+        if self.pt_cache_live and self.pt_cache_clear and self.layout_pathtrace_cache > 0:
+            self.vk.fill_buffer(cmd_slot, self.buf_history, self.layout_pathtrace_cache * 4, PT_CACHE_SLOTS * PT_CACHE_WORDS * 4, 0)
+            self.vk.memory_barrier2(
+                cmd_slot, PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE)
+            )
+            self.pt_cache_clear = False
         # Keep `sota_ml` temporal history alive across smooth `ctx.pt_reset` camera moves so live `pt_mode == 2`
         # 1-spp temporal reprojection runs cleanly (#011); only reset on explicit hard `camera_cut`.
         if ctx.camera_cut:
@@ -7853,6 +7872,7 @@ struct FlintAaaVulkanRenderer(Movable):
         self.push_scratch[8] = UInt32(self.layout_pathtrace_guides)
         self.push_scratch[9] = UInt32(self.layout_pathtrace_aov)
         self.push_scratch[10] = restart
+        self.push_scratch[15] = UInt32(self.layout_pathtrace_cache)
         self.push_scratch[13] = UInt32(self.layout_pathtrace_extras) if extras_on else UInt32(0)
         self.push_scratch[14] = UInt32(self.layout_pathtrace_splats) if self.pt_caustics_live else UInt32(0)
         if self.pt_reuse_live:
@@ -15087,6 +15107,12 @@ struct FlintAaaVulkanRenderer(Movable):
                 self.layout_pt_env_alias = hi.reserve("pt_env_alias_64x32", PT_ENV_ALIAS_WORDS)
                 self.layout_pathtrace_extras = hi.reserve("pathtrace_material_extras", PT_EXTRA_MATERIALS * PT_EXTRA_WORDS)
                 self.layout_pathtrace_splats = hi.reserve("pathtrace_photon_splats", max_pix * 3) if self.pt_caustics else 0
+                var cells = 0
+                if self.pt_cache and not self.pt_freeze_accum_reset:
+                    cells = hi.reserve("pathtrace_radiance_cache", PT_CACHE_SLOTS * PT_CACHE_WORDS)
+                if cells != self.layout_pathtrace_cache:
+                    self.pt_cache_clear = True
+                self.layout_pathtrace_cache = cells
                 var reservoirs = 0
                 if self.pt_reuse and not self.pt_freeze_accum_reset:
                     reservoirs = hi.reserve("pathtrace_reservoirs", max_pix * PT_RESERVOIR_WORDS * 2)
@@ -15181,6 +15207,8 @@ struct FlintAaaVulkanRenderer(Movable):
                 flags |= UInt64(1) << UInt64(13)
             if self.pt_caustics:
                 flags |= UInt64(1) << UInt64(14)
+            if self.pt_cache and not self.pt_freeze_accum_reset:
+                flags |= UInt64(1) << UInt64(15)
         if self.sdf_gi_vol_enabled and len(self.sdf_gi_vol_words) > 0:
             flags |= UInt64(1) << UInt64(10)
         if self.image_effects:
@@ -15545,10 +15573,11 @@ struct FlintAaaVulkanRenderer(Movable):
         for g in self.glass_materials:
             special = special or g.roughness > Float32(0.05)
         var resample = self.pt_reuse and not self.pt_freeze_accum_reset
-        var kind = (1 if special else 0) + (2 if resample else 0)
+        self.pt_cache_live = self.pt_cache and not self.pt_freeze_accum_reset and self.pt_max_bounces > 2
+        var kind = (1 if special else 0) + (2 if resample else 0) + (4 if self.pt_cache_live else 0)
         if self.pipes_pathtrace[kind] == 0:
             self.pipes_pathtrace[kind] = self.vk.create_aaa_compute_pipeline(
-                self.pipe_layout, aaa_pathtrace_shader(self.vk.has_ray_query, special, resample)
+                self.pipe_layout, aaa_pathtrace_shader(self.vk.has_ray_query, special, resample, self.pt_cache_live)
             )
         self.pipe_pathtrace = self.pipes_pathtrace[kind]
         if self.pipe_pathtrace == 0:
@@ -17880,12 +17909,10 @@ struct FlintAaaVulkanRenderer(Movable):
         h = Self._pt_mix_u64(h, UInt64(len(self.materials)))
         h = Self._pt_mix_u64(h, UInt64(self.pt_material_epoch))
 
-
         h = Self._pt_mix_vec3(h, self.sun_dir)
         h = Self._pt_mix_vec3(h, self.sun_radiance)
         h = Self._pt_mix_f32(h, self.sun_angular_radius)
         h = Self._pt_mix_f32(h, self.ibl_intensity)
-        h = Self._pt_mix_f32(h, self.exposure)
         h = Self._pt_mix_vec3(h, self.solid_background)
         h = Self._pt_mix_u64(h, UInt64(1) if self.hdri_active else UInt64(0))
         h = Self._pt_mix_u64(h, UInt64(1) if self.hdri_show_background else UInt64(0))
@@ -17893,7 +17920,6 @@ struct FlintAaaVulkanRenderer(Movable):
         h = Self._pt_mix_f32(h, self.hdri_rotation_deg)
 
         h = Self._pt_mix_f32(h, self.cloud_coverage)
-        h = Self._pt_mix_vec3(h, self.cloud_wind_offset)
         h = Self._pt_mix_f32(h, self.cloud_altitude_km)
         h = Self._pt_mix_f32(h, self.cloud_thickness_km)
         h = Self._pt_mix_f32(h, self.star_intensity)
@@ -17931,6 +17957,8 @@ struct FlintAaaVulkanRenderer(Movable):
             h = Self._pt_mix_f32(h, glass.scatter_forward)
             h = Self._pt_mix_f32(h, glass.roughness)
         var scene = h
+        h = Self._pt_mix_f32(h, self.exposure)
+        h = Self._pt_mix_vec3(h, self.cloud_wind_offset)  # drifts too slowly to make stored paths wrong
         h = Self._pt_mix_vec3(h, self.cam_pos)
         h = Self._pt_mix_vec3(h, self.cam_fwd)
         h = Self._pt_mix_vec3(h, self.cam_right)
@@ -18710,10 +18738,12 @@ struct FlintAaaVulkanRenderer(Movable):
             self._gather_caustic_casters(n_inst)
             var pt_hashes = self._compute_pt_state_hash(n_inst, n_cl_lights, cl_hash, tan_x, tan_y)
             var pt_state_h = pt_hashes[0]
-            var gap = self.pt_sample_index > self.pt_reuse_frames
-            if gap and pt_hashes[1] != self.pt_scene_hash:
-                self.pt_reuse_ready = False  # reservoirs from before a long still stretch describe an older scene
+            if pt_hashes[1] != self.pt_scene_hash:
+                self.pt_reuse_ready = False  # stored paths carry the old light: only the camera may move
             self.pt_scene_hash = pt_hashes[1]
+            if self.pt_cache_live and pt_hashes[1] != self.pt_cache_scene:
+                self.pt_cache_scene = pt_hashes[1]
+                self.pt_cache_clear = True
             if not self.pt_freeze_accum_reset:
                 if self.pt_frames_executed == 0 or pt_state_h != self.pt_accum_state_hash:
                     self.pt_sample_index = 0
@@ -19342,7 +19372,7 @@ struct FlintAaaVulkanRenderer(Movable):
             put32(g_addr + AAA_GLOBALS_PT_ACCUM_OFF_WORD * 4, UInt32(pt_accum_off))
             put32(g_addr + AAA_GLOBALS_PT_HIST_OUT_OFF_WORD * 4, UInt32(pt_hist_out_off))
             put32(g_addr + AAA_GLOBALS_PT_OUTPUT_W_WORD * 4, UInt32(self.output_w))
-            put32(g_addr + AAA_GLOBALS_PT_OUTPUT_H_WORD * 4, UInt32(self.output_h))
+            put32(g_addr + AAA_GLOBALS_PT_FRAME_WORD * 4, UInt32(self.pt_frames_executed + 1000))
             put_float(g_addr + AAA_GLOBALS_PT_APERTURE_FSTOP_WORD * 4, self.pt_aperture_fstop)
             put_float(g_addr + AAA_GLOBALS_PT_FOCUS_DIST_WORD * 4, self.pt_focus_distance_m)
             put_float(g_addr + AAA_GLOBALS_PT_LENS_RADIUS_WORD * 4, pt_lens_radius_m)
@@ -21592,6 +21622,7 @@ struct FlintAaaVulkanRenderer(Movable):
         self.pt_reuse = other.pt_reuse
         self.pt_reuse_frames = other.pt_reuse_frames
         self.pt_caustics = other.pt_caustics
+        self.pt_cache = other.pt_cache
         self.pt_photon_dim = other.pt_photon_dim
         self.pt_reuse_ready = False
         self.pt_freeze_accum_reset = False

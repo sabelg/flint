@@ -7,13 +7,13 @@
 | Metric | Count |
 | --- | ---: |
 | Subpackages (`src/flint/*`) | 32 |
-| Mojo Modules (`.mojo`) | 872 |
-| Documented Modules | 870 / 872 (99.8%) |
-| Public `struct` Types | 2646 |
+| Mojo Modules (`.mojo`) | 874 |
+| Documented Modules | 872 / 874 (99.8%) |
+| Public `struct` Types | 2649 |
 | Public `trait` Interfaces | 28 |
-| Public Top-Level `def` Functions | 5972 |
-| Public Struct/Trait Methods | 12051 |
-| Public `comptime` Constants | 9020 |
+| Public Top-Level `def` Functions | 5975 |
+| Public Struct/Trait Methods | 12055 |
+| Public `comptime` Constants | 9041 |
 
 ## Subpackage Index
 
@@ -40,7 +40,7 @@
 | [`flint.platform`](#package-flintplatform) | 26 | 100.0% | 126 | 2 | 454 | 1423 | Radeon shader assembler and compute command builder. |
 | [`flint.prisma`](#package-flintprisma) | 23 | 100.0% | 31 | 0 | 157 | 18 | Bounded triangle BVH with pre-order skip indices shared by CPU and MAX. |
 | [`flint.procedural`](#package-flintprocedural) | 63 | 100.0% | 171 | 1 | 435 | 201 | Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.proced... |
-| [`flint.render`](#package-flintrender) | 134 | 100.0% | 356 | 3 | 1299 | 1878 | Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`). |
+| [`flint.render`](#package-flintrender) | 136 | 100.0% | 359 | 3 | 1302 | 1899 | Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`). |
 | [`flint.scene`](#package-flintscene) | 5 | 100.0% | 35 | 1 | 18 | 21 | `flint.scene` — Flint v5 Transform Hierarchy, Nested Prefabs & `.flscn`/`.flscnb` Scene Graph. |
 | [`flint.sketch`](#package-flintsketch) | 37 | 100.0% | 41 | 1 | 152 | 62 | `flint.sketch` — High-Level Creative 3D Scene & Sketch API (`Stage3D`, `StageMaterial`, `scatter`, `mat_*`). |
 | [`flint.studio`](#package-flintstudio) | 91 | 98.9% | 237 | 2 | 545 | 740 | Flint v5 Visual Editor (`Flint Studio`): $O(1)$ Async 40-Bit VisBuffer Picking, Analytical 3D Gizmos, |
@@ -3092,7 +3092,7 @@ Cached Deterministic Non-Destructive World-Recipe PCG DAG (`flint.procedural.wor
 
 Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`).
 
-**Stats:** 134 modules (100.0% documented), 356 structs, 3 traits, 1299 functions, 1878 comptimes.
+**Stats:** 136 modules (100.0% documented), 359 structs, 3 traits, 1302 functions, 1899 comptimes.
 
 ### `flint.render.aaa_2dgs` ([`src/flint/render/aaa_2dgs.mojo`](../src/flint/render/aaa_2dgs.mojo))
 Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`).
@@ -3109,7 +3109,7 @@ Native 3D Gaussian Splatting (`flint.render.aaa_3dgs`) for Vulkan & CPU.
 ### `flint.render.aaa_bsdf` ([`src/flint/render/aaa_bsdf.mojo`](../src/flint/render/aaa_bsdf.mojo))
 Milestone 2 (`V13`): Enterprise glTF 2.0 / Disney Multi-Lobe BSDF (`aaa_bsdf.mojo`).
 - **Structs (1):** `AaaMaterial` (2m)
-- **Functions (13):** `decode_material_tex_ids_cpu`, `emit_decode_material_tex_ids`, `reoriented_normal_blend_cpu`, `eval_thin_film_iridescence_cpu`, `emit_rnm_blend`, `emit_iridescence_f0`, `emit_bsdf_eval_ggx_smith_spv`, `emit_bsdf_pdf_spv`, `emit_bsdf_sample_spv`, `emit_bsdf_eval_spv`, `emit_direct_multilobe_bsdf`, `eval_kaplanyan_specular_aa_cpu`, `emit_kaplanyan_specular_aa`
+- **Functions (14):** `decode_material_tex_ids_cpu`, `emit_decode_material_tex_ids`, `reoriented_normal_blend_cpu`, `eval_thin_film_iridescence_cpu`, `emit_rnm_blend`, `emit_iridescence_f0`, `emit_bsdf_eval_ggx_smith_spv`, `emit_ggx_stretched`, `emit_bsdf_pdf_spv`, `emit_bsdf_sample_spv`, `emit_bsdf_eval_spv`, `emit_direct_multilobe_bsdf`, `eval_kaplanyan_specular_aa_cpu`, `emit_kaplanyan_specular_aa`
 - **Comptimes (6):** `AAA_MATERIAL_WORDS`, `AAA_MAT_TEX_NONE_U16`, `AAA_MAT_MAX_TEX_ID`, `AAA_MAT_DET_NONE`, `AAA_MAT_INTERIOR_PARALLAX`, `AAA_MAT_SSS_BIT`
 
 ### `flint.render.aaa_caustics_rt` ([`src/flint/render/aaa_caustics_rt.mojo`](../src/flint/render/aaa_caustics_rt.mojo))
@@ -3222,8 +3222,14 @@ Modular VSM, Terrain Clipmap & Indirect Draw-Command Packing Passes (`aaa_pass_v
 
 ### `flint.render.aaa_pathtrace` ([`src/flint/render/aaa_pathtrace.mojo`](../src/flint/render/aaa_pathtrace.mojo))
 Milestone M3.3: Pure-Mojo Offline Multi-Bounce Monte Carlo Path Tracer (`aaa_pathtrace.mojo`).
+- **Structs (2):** `PtSampler`, `PtReservoir`
 - **Functions (5):** `build_hdri_env_alias_table`, `build_hdri_env_alias_table_from_sh9`, `build_hdri_env_alias_table_from_hdr`, `sample_hdri_env_alias_cpu`, `aaa_pathtrace_shader`
-- **Comptimes (34):** `AAA_GLOBALS_PT_FLAGS_WORD`, `AAA_GLOBALS_PT_SAMPLE_IDX_WORD`, `AAA_GLOBALS_PT_SPP_WORD`, `AAA_GLOBALS_PT_MAX_BOUNCES_WORD`, `AAA_GLOBALS_PT_ACCUM_OFF_WORD`, `AAA_GLOBALS_PT_HIST_OUT_OFF_WORD`, `AAA_GLOBALS_PT_OUTPUT_W_WORD`, `AAA_GLOBALS_PT_OUTPUT_H_WORD`, `AAA_GLOBALS_PT_APERTURE_FSTOP_WORD`, `AAA_GLOBALS_PT_FOCUS_DIST_WORD`, `AAA_GLOBALS_PT_LENS_RADIUS_WORD`, `AAA_GLOBALS_PT_FOCAL_LEN_M_WORD`, `AAA_GLOBALS_PT_SHUTTER_SEC_WORD`, `AAA_GLOBALS_PT_SHUTTER_FRAC_WORD`, `AAA_GLOBALS_PT_N_INSTANCES_WORD`, `AAA_GLOBALS_PT_N_MATERIALS_WORD`, `AAA_GLOBALS_PT_N_LIGHTS_WORD`, `AAA_GLOBALS_PT_FIREFLY_CLAMP_WORD`, `AAA_GLOBALS_PT_ADAPTIVE_TOL_WORD`, `AAA_GLOBALS_PT_ENV_ALIAS_OFF_WORD`, `AAA_GLOBALS_PT_PREV_CAM_WORD`, `AAA_PT_FLAG_ACTIVE`, `AAA_PT_FLAG_HAS_TLAS`, `AAA_PT_FLAG_DOF_ENABLED`, `AAA_PT_FLAG_CAM_SHUTTER_INTERP`, `AAA_PT_FLAG_ORTHO`, `AAA_PT_FLAG_RESET_ACCUM`, `AAA_PT_FLAG_ADAPTIVE_SEM`, `AAA_PT_FLAG_DEMOD_ALBEDO`, `AAA_PT_ACCUM_WORDS`, `PT_ENV_ALIAS_W`, `PT_ENV_ALIAS_H`, `PT_ENV_ALIAS_CELLS`, `PT_ENV_ALIAS_WORDS`
+- **Comptimes (51):** `AAA_GLOBALS_PT_FLAGS_WORD`, `AAA_GLOBALS_PT_SAMPLE_IDX_WORD`, `AAA_GLOBALS_PT_SPP_WORD`, `AAA_GLOBALS_PT_MAX_BOUNCES_WORD`, `AAA_GLOBALS_PT_ACCUM_OFF_WORD`, `AAA_GLOBALS_PT_HIST_OUT_OFF_WORD`, `AAA_GLOBALS_PT_OUTPUT_W_WORD`, `AAA_GLOBALS_PT_OUTPUT_H_WORD`, `AAA_GLOBALS_PT_APERTURE_FSTOP_WORD`, `AAA_GLOBALS_PT_FOCUS_DIST_WORD`, `AAA_GLOBALS_PT_LENS_RADIUS_WORD`, `AAA_GLOBALS_PT_FOCAL_LEN_M_WORD`, `AAA_GLOBALS_PT_SHUTTER_SEC_WORD`, `AAA_GLOBALS_PT_SHUTTER_FRAC_WORD`, `AAA_GLOBALS_PT_FRAME_WORD`, `AAA_GLOBALS_PT_N_INSTANCES_WORD`, `AAA_GLOBALS_PT_N_MATERIALS_WORD`, `AAA_GLOBALS_PT_N_LIGHTS_WORD`, `AAA_GLOBALS_PT_FIREFLY_CLAMP_WORD`, `AAA_GLOBALS_PT_ADAPTIVE_TOL_WORD`, `AAA_GLOBALS_PT_ENV_ALIAS_OFF_WORD`, `AAA_GLOBALS_PT_PREV_CAM_WORD`, `AAA_PT_FLAG_ACTIVE`, `AAA_PT_FLAG_HAS_TLAS`, `AAA_PT_FLAG_DOF_ENABLED`, `AAA_PT_FLAG_CAM_SHUTTER_INTERP`, `AAA_PT_FLAG_ORTHO`, `AAA_PT_FLAG_RESET_ACCUM`, `AAA_PT_FLAG_ADAPTIVE_SEM`, `AAA_PT_FLAG_DEMOD_ALBEDO`, `AAA_PT_FLAG_REUSE`, `AAA_PT_FLAG_REUSE_HISTORY`, `PT_RESERVOIR_WORDS`, `PT_REUSE_NEIGHBOURS`, `PT_REUSE_CAP`, `AAA_PT_FLAG_CAUSTICS`, `AAA_PT_FLAG_METAL_CAUSTICS`, `PT_CACHE_SLOTS`, `PT_CACHE_WORDS`, `PT_CACHE_READY`, `PT_CACHE_CAP`, `PT_EXTRA_MATERIALS`, `PT_SPLAT_SCALE`, `PT_EXTRA_WORDS`, `AAA_PT_ACCUM_WORDS`, `PT_ENV_ALIAS_W`, `PT_ENV_ALIAS_H`, `PT_ENV_ALIAS_CELLS`, `PT_ENV_ALIAS_WORDS`, `PT_SLOTS`, `OP_BIT_REVERSE`
+
+### `flint.render.aaa_pathtrace_photons` ([`src/flint/render/aaa_pathtrace_photons.mojo`](../src/flint/render/aaa_pathtrace_photons.mojo))
+Caustics for the path tracer: sunlight focused by glass and polished metal (`flint.render.aaa_pathtrace_photons`).
+- **Functions (1):** `aaa_pathtrace_photon_shader`
+- **Comptimes (1):** `PT_PHOTON_STEPS`
 
 ### `flint.render.aaa_post_tsr` ([`src/flint/render/aaa_post_tsr.mojo`](../src/flint/render/aaa_post_tsr.mojo))
 Milestone 4 (`V15`) & Phase 4 (`V19`):
@@ -3251,7 +3257,7 @@ Milestone 4 (`V15`): Declarative `VK_KHR_synchronization2` `AaaRenderGraph`,
 
 ### `flint.render.aaa_renderer` ([`src/flint/render/aaa_renderer.mojo`](../src/flint/render/aaa_renderer.mojo))
 Unified Vulkan 1.3/1.4 Hardware AAA Renderer (`FlintAaaVulkanRenderer`, `aaa_renderer.mojo`).
-- **Structs (1):** `FlintAaaVulkanRenderer` (172m)
+- **Structs (1):** `FlintAaaVulkanRenderer` (174m)
 - **Functions (2):** `aaa_sdf_chunk_offset_patch_shader`, `aaa_sdf_unpack_verts_to_48b_shader`
 - **Comptimes (2):** `AAA_DISPLAY_SCRGB_FP16`, `SdfZeroReadbackSlot`
 
@@ -3436,6 +3442,12 @@ GPU occupancy mip-chain memory layout for Flint's compute rasterizer.
 Hemi-Octahedral Parallax Impostor Baker, Finite-Shell Ray-Marcher & Stochastic LOD Dissolve (`flint.render.octa_impostor`).
 - **Structs (3):** `HemiOctBlend`, `OctaImpostorAtlas`, `ImpostorHit`
 - **Functions (13):** `dir_to_hemi_oct`, `hemi_oct_to_dir`, `hemi_oct_tri_weights`, `bake_octa_impostor_atlas`, `raymarch_octa_impostor`, `stochastic_lod_select`, `export_impostor_atlas_pngs`, `impostor_visbuffer_vertex_shader`, `impostor_visbuffer_fragment_shader`, `impostor_vsm_shadow_vertex_shader`, `impostor_vsm_shadow_fragment_shader`, `impostor_resolve_normal_ao_shader`, `impostor_visbuffer_resolve_shader`
+
+### `flint.render.oidn` ([`src/flint/render/oidn.mojo`](../src/flint/render/oidn.mojo))
+Intel Open Image Denoise for finished path-traced pictures (`flint.render.oidn`).
+- **Structs (1):** `Oidn` (2m)
+- **Functions (1):** `denoised_photo`
+- **Comptimes (3):** `OIDN_DEVICE_DEFAULT`, `OIDN_DEVICE_CPU`, `OIDN_FORMAT_FLOAT3`
 
 ### `flint.render.particle_atlas` ([`src/flint/render/particle_atlas.mojo`](../src/flint/render/particle_atlas.mojo))
 The particles' flipbook atlas (package 2.7): ATLAS_FRAMES frames of
