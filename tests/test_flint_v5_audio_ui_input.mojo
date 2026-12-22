@@ -3031,7 +3031,7 @@ def test_f24_x11_desktop_parity() raises:
     x_wire.process_events()
     assert_equal(x_wire.keymap[0], 122)  # refreshed via GetKeyboardMapping!
     var req_buf = List[UInt8](length=64, fill=0)
-    var n_gkm = Int(external_call["recv", Int64](xsv[1], req_buf.unsafe_ptr(), Int64(64), Int32(64)))
+    var n_gkm = Int(external_call["recv", Int64](xsv[1], req_buf.unsafe_ptr(), Int64(len(req_buf)), Int32(0)))
     assert_true(n_gkm >= 8)
     assert_equal(Int(req_buf[0]), 101)  # GetKeyboardMapping opcode
 
@@ -3039,7 +3039,7 @@ def test_f24_x11_desktop_parity() raises:
     var px = List[UInt32](length=4, fill=UInt32(0x00112233))
     x_wire.present(px, 4, 1)
     var put_buf = List[UInt8](length=64, fill=0)
-    var n_put = Int(external_call["recv", Int64](xsv[1], put_buf.unsafe_ptr(), Int64(64), Int32(64)))
+    var n_put = Int(external_call["recv", Int64](xsv[1], put_buf.unsafe_ptr(), Int64(len(put_buf)), Int32(0)))
     assert_equal(n_put, 24 + 16)
     assert_equal(Int(put_buf[0]), 72)  # PutImage
     assert_equal(x11_get32(put_buf, 24), Int(0xFF112233))

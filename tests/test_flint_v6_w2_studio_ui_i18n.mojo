@@ -14,6 +14,7 @@ Tests all 5 pillars in 100% Pure Mojo 1.2 under `-O3 --fp-mode contract=off --We
 from std.collections import Dict, List
 from std.ffi import external_call
 from std.math import abs
+from std.sys.info import CompilationTarget
 from std.testing import assert_equal, assert_false, assert_true
 from std.time import monotonic
 from flint.ai.behavior_tree import BehaviorTree, Blackboard, BtExecutionState
@@ -1489,7 +1490,8 @@ def test_pillar7_pod4_platform_ui_text_input() raises:
     assert_true(a11y.remove_node(11))
     assert_equal(a11y.node_count(), 1)
     assert_false(win32_uia_raise_announcement("Hello"))
-    assert_false(macos_nsaccessibility_post_announcement("Hello"))
+    assert_false(macos_nsaccessibility_post_announcement(""))
+    assert_equal(macos_nsaccessibility_post_announcement("Hello"), CompilationTarget.is_macos())
 
     # 4. LRU SDF Atlas Eviction (`render/font.mojo`)
     var lru_font = SdfFont()
