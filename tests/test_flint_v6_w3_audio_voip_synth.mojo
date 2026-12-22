@@ -23,7 +23,7 @@ Tests all 4 pillars in 100% Pure Mojo 1.2 under `-I src -I tests -O3 --fp-mode c
 """
 from std.collections import Array, List
 from std.math import abs, cos, isfinite, sin, sqrt
-from std.sys import size_of
+from std.sys import align_of, size_of
 from std.testing import assert_equal, assert_false, assert_true
 
 from flint.anim.facial import VoiceMorphStream
@@ -144,6 +144,7 @@ from flint.audio.server import (
     AUDIO_FAR_REF_SAMPLE_RATE,
     AudioCmd,
     AudioMixPreset,
+    AudioRtEngine,
     AudioServer,
     BUS_AMBIENCE,
     BUS_MASTER,
@@ -383,6 +384,7 @@ def test_pillar1_mixgraph_clock_telemetry_and_vorbis() raises:
     assert_equal(size_of[AudioCmd](), 64)
 
     var srv = AudioServer(48000, 256)
+    assert_equal(srv.rt_core_addr % align_of[AudioRtEngine](), 0)
 
     # 1a. Lock-free MixGraph swap with DspEffectSlot racks + pre/post sends + equal-power MixSnapshot
     var graph = MixGraph.create_default()

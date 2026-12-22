@@ -1,0 +1,255 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Flint MeshOpt — Pure-Mojo 1.3 WASM + WebGPU Mesh Optimizer &amp; Meshlet Inspector</title>
+  <style>
+    :root {
+      --bg: #070b14;
+      --panel: #0e1626;
+      --panel-2: #152136;
+      --border: #233550;
+      --text: #eef3fc;
+      --muted: #8fa4c2;
+      --accent: #38bdf8;
+      --emerald: #34d399;
+      --rose: #fb7185;
+      --gold: #fbbf24;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%; height: 100%;
+      background: var(--bg); color: var(--text);
+      font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-size: 12.5px; overflow: hidden;
+    }
+    .shell {
+      display: grid;
+      grid-template-rows: 50px 1fr 28px;
+      width: 100vw; height: 100vh;
+    }
+    header {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 0 16px; gap: 10px;
+      background: linear-gradient(180deg, #121d31 0%, #0d1524 100%);
+      border-bottom: 1px solid var(--border);
+    }
+    .brand { display: flex; align-items: center; gap: 9px; font-weight: 700; font-size: 14px; white-space: nowrap; }
+    .dot {
+      width: 9px; height: 9px; border-radius: 50%;
+      background: linear-gradient(135deg, var(--accent), var(--emerald));
+      box-shadow: 0 0 10px rgba(56, 189, 248, 0.8);
+    }
+    .pill {
+      font-size: 10px; font-weight: 600; padding: 2px 8px; border-radius: 999px;
+      background: rgba(56, 189, 248, 0.14); color: var(--accent);
+      border: 1px solid rgba(56, 189, 248, 0.34);
+    }
+    .row { display: flex; align-items: center; gap: 6px; }
+    button {
+      font: inherit; font-size: 11.5px; white-space: nowrap;
+      color: var(--text); background: var(--panel-2);
+      border: 1px solid var(--border); border-radius: 7px;
+      padding: 5px 10px; cursor: pointer;
+      transition: background 0.14s ease, border-color 0.14s ease;
+    }
+    button:hover { background: #1c2c47; border-color: #3d5c86; }
+    button.active {
+      background: rgba(56, 189, 248, 0.20);
+      border-color: var(--accent); color: #f0f9ff; font-weight: 600;
+    }
+    .btn-primary {
+      background: linear-gradient(135deg, #0284c7, #0ea5e9);
+      border-color: #38bdf8; color: #fff; font-weight: 600;
+    }
+
+    .workspace {
+      display: grid;
+      grid-template-columns: 332px 1fr;
+      min-height: 0;
+    }
+    aside {
+      background: var(--panel);
+      border-right: 1px solid var(--border);
+      padding: 12px 13px;
+      overflow-y: auto;
+      display: flex; flex-direction: column; gap: 11px;
+    }
+    .card {
+      background: #0b1220;
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 10px 11px;
+      display: flex; flex-direction: column; gap: 8px;
+    }
+    .card-title {
+      font-size: 10px; font-weight: 700; text-transform: uppercase;
+      letter-spacing: 0.08em; color: var(--accent);
+    }
+    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+    .grid-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 5px; }
+    .chk-row {
+      display: flex; align-items: center; justify-content: space-between;
+      font-size: 12px; color: var(--text); cursor: pointer;
+    }
+    .chk-row input { accent-color: var(--accent); width: 14px; height: 14px; }
+    .slider-grp { display: flex; flex-direction: column; gap: 4px; }
+    .slider-hdr { display: flex; justify-content: space-between; font-size: 11.5px; color: var(--muted); }
+    .slider-hdr strong { color: var(--text); font-variant-numeric: tabular-nums; }
+    input[type="range"] { width: 100%; accent-color: var(--accent); }
+
+    .metric-row {
+      display: flex; justify-content: space-between; align-items: center;
+      font-size: 11.5px; padding: 3px 0;
+      border-bottom: 1px solid rgba(35, 53, 80, 0.55);
+    }
+    .metric-row:last-child { border-bottom: none; }
+    .metric-row span { color: var(--muted); }
+    .metric-row strong { font-variant-numeric: tabular-nums; color: var(--text); }
+    .m-good { color: var(--emerald) !important; }
+    .m-gold { color: var(--gold) !important; }
+
+    .bar-track {
+      height: 7px; border-radius: 999px;
+      background: #172338; overflow: hidden; margin-top: 2px;
+    }
+    .bar-fill {
+      height: 100%; width: 25%;
+      background: linear-gradient(90deg, var(--emerald), var(--accent));
+      border-radius: 999px; transition: width 0.2s ease;
+    }
+
+    .stage { position: relative; min-width: 0; min-height: 0; overflow: hidden; }
+    #viewport { width: 100%; height: 100%; display: block; cursor: grab; }
+    #viewport:active { cursor: grabbing; }
+    #viewport.drop-hover { outline: 3px dashed var(--accent); outline-offset: -8px; }
+
+    .hud-bottom {
+      position: absolute; left: 14px; bottom: 12px;
+      max-width: calc(100% - 220px);
+      display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+      background: rgba(9, 15, 27, 0.86);
+      border: 1px solid rgba(56, 189, 248, 0.28);
+      backdrop-filter: blur(8px);
+      border-radius: 9px; padding: 6px 12px;
+      font-size: 11.5px; pointer-events: none;
+    }
+    .hud-sep { color: var(--border); }
+
+    footer {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 0 205px 0 14px;
+      background: #090f1a; border-top: 1px solid var(--border);
+      font-size: 11px; color: var(--muted); gap: 12px;
+      white-space: nowrap; overflow: hidden;
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <header>
+      <div class="brand">
+        <span class="dot"></span>
+        <span>Flint MeshOpt</span>
+        <span class="pill">Mojo WASM 28.8 KiB · WebGPU</span>
+      </div>
+
+      <div class="row">
+        <button data-viz="0">Lit PBR</button>
+        <button class="active" data-viz="1">Meshlet Clusters</button>
+        <button data-viz="2">Cone Culling</button>
+        <button data-viz="3">Fetch Heatmap</button>
+        <button data-viz="4">Overdraw</button>
+      </div>
+
+      <div class="row">
+        <input id="file-mesh" type="file" accept=".obj,.glb" style="display:none" />
+        <button id="btn-upload" class="btn-primary">Upload .OBJ / .GLB</button>
+      </div>
+    </header>
+
+    <div class="workspace">
+      <aside>
+        <div class="card">
+          <div class="card-title">Benchmark Meshes (Scrambled Baseline)</div>
+          <div class="grid-2">
+            <button class="active" data-preset="0">Torus Knot</button>
+            <button data-preset="1">Sculpted Bust</button>
+            <button data-preset="2">Helical Gear</button>
+            <button data-preset="3">Geodesic Dome</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">MeshOptimizer Pipeline Stages</div>
+          <label class="chk-row"><span>Vertex Cache Optimize (Tipsify)</span><input id="chk-cache" type="checkbox" checked /></label>
+          <label class="chk-row"><span>Vertex Fetch Remap (Sequential)</span><input id="chk-fetch" type="checkbox" checked /></label>
+          <label class="chk-row"><span>Overdraw Front-to-Back Sort</span><input id="chk-overdraw" type="checkbox" checked /></label>
+
+          <div class="slider-grp">
+            <div class="slider-hdr"><span>LOD Simplification Target</span><strong id="lbl-lod">100%</strong></div>
+            <input id="sl-lod" type="range" min="15" max="100" step="5" value="100" />
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">Normal-Cone Culling &amp; Viewport</div>
+          <div class="slider-grp">
+            <div class="slider-hdr"><span>Virtual Observer Camera Yaw</span><strong id="lbl-vcam">37°</strong></div>
+            <input id="sl-vcam" type="range" min="0" max="360" step="2" value="37" />
+          </div>
+          <div class="grid-2">
+            <label class="chk-row"><span>Sweep Camera</span><input id="chk-sweep" type="checkbox" /></label>
+            <label class="chk-row"><span>Hide Culled</span><input id="chk-hide-culled" type="checkbox" /></label>
+            <label class="chk-row"><span>Wireframe</span><input id="chk-wire" type="checkbox" /></label>
+            <label class="chk-row"><span>Turntable</span><input id="chk-turn" type="checkbox" /></label>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">Live GPU Cache, Culling &amp; Codec Telemetry</div>
+          <div class="metric-row"><span>ACMR (Raw → Opt)</span><strong class="m-good" id="m-acmr">—</strong></div>
+          <div class="metric-row"><span>ATVR (Raw → Opt)</span><strong class="m-good" id="m-atvr">—</strong></div>
+          <div class="metric-row"><span>VRAM Overfetch</span><strong class="m-good" id="m-fetch">—</strong></div>
+          <div class="metric-row"><span>Overdraw Factor</span><strong id="m-overdraw">—</strong></div>
+          <div class="metric-row"><span>Meshlets (≤64t)</span><strong style="color:var(--accent)" id="m-meshlets">—</strong></div>
+          <div class="metric-row"><span>Raw F32 + U32</span><strong id="m-raw-kb">—</strong></div>
+          <div class="metric-row"><span>KHR_quantization</span><strong id="m-quant-kb">—</strong></div>
+          <div class="metric-row"><span>MeshOpt Codec</span><strong class="m-gold" id="m-codec-kb">—</strong></div>
+          <div class="bar-track"><div class="bar-fill" id="codec-bar-fill"></div></div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">Export Optimized Asset</div>
+          <div class="grid-3">
+            <button id="btn-exp-glb" class="btn-primary">GLB 2.0</button>
+            <button id="btn-exp-obj">OBJ</button>
+            <button id="btn-exp-json">Metrics</button>
+          </div>
+        </div>
+      </aside>
+
+      <div class="stage">
+        <canvas id="viewport"></canvas>
+        <div class="hud-bottom">
+          <strong style="color:var(--accent)" id="hud-mode">Torus Knot · Meshlet Clusters</strong>
+          <span class="hud-sep">|</span>
+          <span id="hud-geo">—</span>
+          <span class="hud-sep">|</span>
+          <span style="color:var(--emerald)" id="hud-ml">—</span>
+          <span class="hud-sep">|</span>
+          <span id="hud-fps">60 FPS</span>
+        </div>
+      </div>
+    </div>
+
+    <footer>
+      <span id="status-msg">Initializing Pure-Mojo 1.3 WASM + WebGPU...</span>
+      <span>100% Pure-Mojo 1.3 WASM (28.8 KiB) · WebGPU 4× MSAA · Zero Three.js</span>
+    </footer>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

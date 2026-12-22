@@ -24,6 +24,7 @@ from max._driver.max_license.device_context_dispatch.device_context import use_l
 from max.gpu.host._legacy._nvidia_cuda import CUDA
 from max.gpu.host._legacy._amdgpu_hip import HIP
 from std.memory import bitcast, stack_allocation
+from flint.platform.max_context import try_create_max_context as try_create_max_context
 from flint.ml.tensor import fptr_at, bf16_round, DT_F16, DT_BF16, DT_I8, DT_F32
 
 
@@ -46,13 +47,6 @@ def max_stream_handle(ctx: DeviceContext[]) -> Int:
         pass
     return 0
 
-
-def try_create_max_context() -> Optional[DeviceContext[]]:
-    """Attempt to initialize a persistent MAX GPU `DeviceContext` (returns `None` when no GPU is present)."""
-    try:
-        return DeviceContext()
-    except:
-        return None
 
 comptime BLOCK: Int = 128
 comptime ROWS: Int = 8

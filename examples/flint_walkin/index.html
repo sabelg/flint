@@ -1,0 +1,215 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Flint Walk-In — Pure-Mojo WASM + WebGPU Scroll-Driven 3D Venues</title>
+  <style>
+    :root {
+      --bg: #080b12;
+      --glass: rgba(11, 16, 26, 0.78);
+      --border: rgba(251, 191, 36, 0.28);
+      --text: #f3f5fa;
+      --muted: #a6b4ca;
+      --gold: #fbbf24;
+      --emerald: #34d399;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%; height: 100%; overflow: hidden;
+      background: var(--bg); color: var(--text);
+      font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-size: 13px;
+    }
+    #stage-3d {
+      position: fixed; inset: 0;
+      width: 100vw; height: 100vh; display: block;
+    }
+
+    header {
+      position: fixed; top: 0; left: 0; right: 0; height: 54px;
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 0 18px; gap: 12px;
+      background: linear-gradient(180deg, rgba(8,11,18,0.88) 0%, rgba(8,11,18,0.42) 100%);
+      border-bottom: 1px solid rgba(255,255,255,0.08);
+      backdrop-filter: blur(10px);
+      z-index: 10;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 14px; white-space: nowrap; }
+    .brand-dot {
+      width: 10px; height: 10px; border-radius: 50%;
+      background: linear-gradient(135deg, #fbbf24, #f97316);
+      box-shadow: 0 0 12px rgba(251, 191, 36, 0.8);
+    }
+    .pill-tag {
+      font-size: 10px; font-weight: 600; padding: 2px 8px; border-radius: 999px;
+      background: rgba(251, 191, 36, 0.14); color: var(--gold);
+      border: 1px solid rgba(251, 191, 36, 0.36);
+    }
+    .row { display: flex; align-items: center; gap: 7px; }
+    button {
+      font: inherit; font-size: 12px; white-space: nowrap;
+      color: var(--text); background: rgba(18, 25, 38, 0.78);
+      border: 1px solid rgba(255,255,255,0.14); border-radius: 999px;
+      padding: 6px 13px; cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    button:hover { border-color: rgba(251, 191, 36, 0.6); background: rgba(28, 38, 56, 0.90); }
+    button.active {
+      background: rgba(251, 191, 36, 0.20);
+      border-color: var(--gold); color: #fff8df; font-weight: 600;
+    }
+    button.gold-cta {
+      background: linear-gradient(135deg, #d97706, #f59e0b);
+      border-color: #fde68a; color: #0a0e16; font-weight: 700;
+      padding: 9px 18px; font-size: 13px;
+    }
+
+    /* Editorial Story Card (Left) */
+    .story-card {
+      position: fixed; left: 24px; top: 82px; width: 348px;
+      padding: 20px 22px; border-radius: 14px;
+      background: var(--glass);
+      border: 1px solid var(--border);
+      backdrop-filter: blur(14px);
+      z-index: 10;
+      box-shadow: 0 18px 48px rgba(0, 0, 0, 0.45);
+    }
+    .venue-kicker {
+      font-size: 10px; font-weight: 700; letter-spacing: 0.16em;
+      color: var(--gold); text-transform: uppercase;
+    }
+    .stop-tag {
+      display: inline-block; margin-top: 8px;
+      font-size: 11px; font-weight: 600; color: #fde68a;
+      background: rgba(251, 191, 36, 0.12);
+      padding: 3px 9px; border-radius: 999px;
+      border: 1px solid rgba(251, 191, 36, 0.30);
+    }
+    .story-card h1 {
+      margin-top: 10px; font-size: 24px; line-height: 1.15;
+      letter-spacing: -0.02em; font-weight: 700;
+    }
+    .story-card p {
+      margin-top: 9px; font-size: 13px; line-height: 1.5; color: var(--muted);
+    }
+    #cta-wrap {
+      margin-top: 14px; opacity: 0.45; transform: translateY(4px);
+      transition: opacity 0.25s ease, transform 0.25s ease;
+    }
+    #cta-wrap.show { opacity: 1; transform: translateY(0); }
+    #cta-toast {
+      margin-top: 8px; font-size: 11.5px; color: var(--emerald); min-height: 16px;
+    }
+
+    /* Right Live Room Switches & Floorplan Minimap */
+    .right-dock {
+      position: fixed; right: 20px; top: 82px; width: 204px;
+      display: flex; flex-direction: column; gap: 10px;
+      z-index: 10;
+    }
+    .dock-card {
+      padding: 12px; border-radius: 12px;
+      background: var(--glass); border: 1px solid rgba(255,255,255,0.12);
+      backdrop-filter: blur(12px);
+    }
+    .sec-title {
+      font-size: 10px; font-weight: 700; letter-spacing: 0.1em;
+      text-transform: uppercase; color: var(--muted); margin-bottom: 8px;
+    }
+    .switch-row {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 5px 0; font-size: 12px; cursor: pointer;
+    }
+    .switch-row input { accent-color: var(--gold); width: 15px; height: 15px; cursor: pointer; }
+    #minimap-canvas {
+      width: 100%; height: 106px; border-radius: 8px;
+      border: 1px solid rgba(251, 191, 36, 0.25); display: block;
+    }
+
+    /* Bottom Scroll Scrub Bar & Stop Pills (Cleared Left of Netlify Badge) */
+    .bottom-dock {
+      position: fixed; left: 24px; bottom: 18px;
+      width: min(760px, calc(100vw - 245px));
+      padding: 10px 14px; border-radius: 12px;
+      background: var(--glass); border: 1px solid rgba(255,255,255,0.12);
+      backdrop-filter: blur(12px);
+      display: flex; flex-direction: column; gap: 8px;
+      z-index: 10;
+    }
+    .scrub-row { display: flex; align-items: center; gap: 10px; }
+    .scrub-row input[type="range"] { flex: 1; accent-color: var(--gold); cursor: pointer; }
+    .stop-pills { display: flex; flex-wrap: wrap; gap: 6px; }
+    .stop-pills button { padding: 4px 10px; font-size: 11px; }
+    .hud-line {
+      display: flex; align-items: center; justify-content: space-between;
+      font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums;
+    }
+    .hud-hi { color: var(--gold); font-weight: 600; }
+  </style>
+</head>
+<body>
+  <canvas id="stage-3d"></canvas>
+
+  <header>
+    <div class="brand">
+      <span class="brand-dot"></span>
+      <span>Flint Walk-In</span>
+      <span class="pill-tag">Mojo WASM 20.6 KiB · WebGPU</span>
+    </div>
+
+    <div class="row">
+      <button class="active" data-venue="0">Barbershop Walk-In</button>
+      <button data-venue="1">Parisian Bakery Tour</button>
+      <button data-venue="2">Alpine Tower Ride</button>
+    </div>
+
+    <div class="row">
+      <button id="btn-autowalk">Auto Walk</button>
+    </div>
+  </header>
+
+  <section class="story-card">
+    <div class="venue-kicker" id="venue-brand">KINGS &amp; CO.</div>
+    <div class="stop-tag" id="stop-tag">01 · Night Street</div>
+    <h1 id="stop-title">Step in from the rain</h1>
+    <p id="stop-body">Scroll down to walk into the venue.</p>
+    <div id="cta-wrap">
+      <button class="gold-cta" id="cta-btn" style="width:100%;">Book a Precision Cut</button>
+      <div id="cta-toast"></div>
+    </div>
+  </section>
+
+  <aside class="right-dock">
+    <div class="dock-card">
+      <div class="sec-title">Live 3D Room Switches</div>
+      <label class="switch-row">
+        <span id="lbl-sw-a">Pendant Globes</span>
+        <input type="checkbox" id="sw-lights" checked />
+      </label>
+      <label class="switch-row">
+        <span id="lbl-sw-b">Storefront Glow</span>
+        <input type="checkbox" id="sw-ovens" checked />
+      </label>
+    </div>
+    <div class="dock-card">
+      <div class="sec-title">Live Floorplan Minimap</div>
+      <canvas id="minimap-canvas" width="180" height="106"></canvas>
+    </div>
+  </aside>
+
+  <section class="bottom-dock">
+    <div class="stop-pills" id="stop-pills"></div>
+    <div class="scrub-row">
+      <span style="font-size:11px;color:var(--muted);white-space:nowrap;">Scroll / Scrub</span>
+      <input type="range" id="scrub-slider" min="0" max="1000" step="1" value="0" />
+    </div>
+    <div class="hud-line">
+      <span><span class="hud-hi" id="hud-venue">—</span> · <span id="hud-progress">—</span></span>
+      <span><span id="hud-geom">—</span> · <span id="hud-fps">60 FPS</span> · Zero MP4 Video</span>
+    </div>
+  </section>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

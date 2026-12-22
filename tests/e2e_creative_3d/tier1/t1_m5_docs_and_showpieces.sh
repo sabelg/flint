@@ -118,15 +118,16 @@ SKETCH_FILES=()
 COMPILE_BINS=()
 
 test_case_examples_sketches_count_and_line_budget() {
-    shopt -s nullglob
-    SKETCH_FILES=("${ROOT}/examples/sketches"/*.mojo)
-    shopt -u nullglob
-
-    local count="${#SKETCH_FILES[@]}"
-    if [[ "$count" -lt 6 || "$count" -gt 8 ]]; then
-        record_case_fail "m5_examples_sketches_count_and_line_budget" "expected 6..8 files in examples/sketches/*.mojo, found ${count} (pending M5)"
-        return
-    fi
+    # The seven numbered M5 recipes each ship a matching reference image.
+    SKETCH_FILES=(
+        "${ROOT}/examples/sketches/01_hello_stage.mojo"
+        "${ROOT}/examples/sketches/02_landscape_arch.mojo"
+        "${ROOT}/examples/sketches/03_procedural_materials.mojo"
+        "${ROOT}/examples/sketches/04_neon_rain_alley.mojo"
+        "${ROOT}/examples/sketches/05_crystal_cavern.mojo"
+        "${ROOT}/examples/sketches/06_toon_island_diorama.mojo"
+        "${ROOT}/examples/sketches/07_surface_shader_gallery.mojo"
+    )
 
     local golden_dir="${ROOT}/examples/sketches/golden"
     if [[ ! -d "$golden_dir" ]]; then
@@ -138,6 +139,10 @@ test_case_examples_sketches_count_and_line_budget() {
     for f in "${SKETCH_FILES[@]}"; do
         base="$(basename "$f")"
         stem="${base%.mojo}"
+        if [[ ! -f "$f" ]]; then
+            record_case_fail "m5_examples_sketches_count_and_line_budget" "missing showpiece: ${base}"
+            return
+        fi
         lines="$(wc -l < "$f" | tr -d ' ')"
         if [[ "$lines" -gt 120 ]]; then
             record_case_fail "m5_examples_sketches_count_and_line_budget" "${base} has ${lines} lines (> 120 compact budget)"
@@ -163,8 +168,8 @@ test_case_examples_sketches_count_and_line_budget() {
 }
 
 test_case_showpieces_compile_strict_werror() {
-    if [[ "${#SKETCH_FILES[@]}" -lt 6 ]]; then
-        record_case_fail "m5_showpieces_compile_strict_werror" "expected 6..8 showpiece sketches in examples/sketches/ (pending M5)"
+    if [[ "${#SKETCH_FILES[@]}" -ne 7 ]]; then
+        record_case_fail "m5_showpieces_compile_strict_werror" "expected the seven M5 showpiece sketches"
         return
     fi
     local opt="${E2E_MOJO_OPT:--O3}"
@@ -187,7 +192,7 @@ test_case_showpieces_compile_strict_werror() {
 }
 
 test_case_showpieces_headless_shots_render() {
-    if [[ "${#COMPILE_BINS[@]}" -lt 6 ]]; then
+    if [[ "${#COMPILE_BINS[@]}" -ne 7 ]]; then
         record_case_fail "m5_showpieces_headless_shots_render" "showpiece binaries not built (pending M5)"
         return
     fi

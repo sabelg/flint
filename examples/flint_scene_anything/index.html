@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Flint Scene-Anything — Pure-Mojo 1.3 WASM + WebGPU True-Scale Video-to-3D Studio</title>
+  <style>
+    :root {
+      --bg: #070b14;
+      --panel: #0e1626;
+      --panel-2: #152136;
+      --border: #233550;
+      --text: #eef3fc;
+      --muted: #8fa4c2;
+      --accent: #38bdf8;
+      --emerald: #34d399;
+      --gold: #fbbf24;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%; height: 100%;
+      background: var(--bg); color: var(--text);
+      font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-size: 12.5px; overflow: hidden;
+    }
+    .shell { display: grid; grid-template-rows: 50px 1fr 28px; width: 100vw; height: 100vh; }
+    header {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 0 16px; gap: 10px;
+      background: linear-gradient(180deg, #121d31 0%, #0d1524 100%);
+      border-bottom: 1px solid var(--border);
+    }
+    .brand { display: flex; align-items: center; gap: 9px; font-weight: 700; font-size: 14px; white-space: nowrap; }
+    .dot {
+      width: 9px; height: 9px; border-radius: 50%;
+      background: linear-gradient(135deg, var(--emerald), var(--gold));
+      box-shadow: 0 0 10px rgba(52, 211, 153, 0.8);
+    }
+    .pill {
+      font-size: 10px; font-weight: 600; padding: 2px 8px; border-radius: 999px;
+      background: rgba(52, 211, 153, 0.14); color: var(--emerald);
+      border: 1px solid rgba(52, 211, 153, 0.34);
+    }
+    .row { display: flex; align-items: center; gap: 6px; }
+    button {
+      font: inherit; font-size: 11.5px; white-space: nowrap;
+      color: var(--text); background: var(--panel-2);
+      border: 1px solid var(--border); border-radius: 7px;
+      padding: 5px 10px; cursor: pointer;
+      transition: background 0.14s ease, border-color 0.14s ease;
+    }
+    button:hover { background: #1c2c47; border-color: #3d5c86; }
+    button.active { background: rgba(56, 189, 248, 0.20); border-color: var(--accent); color: #f0f9ff; font-weight: 600; }
+    .btn-primary { background: linear-gradient(135deg, #0284c7, #0ea5e9); border-color: #38bdf8; color: #fff; font-weight: 600; }
+
+    .workspace { display: grid; grid-template-columns: 356px 1fr; min-height: 0; }
+    aside {
+      background: var(--panel); border-right: 1px solid var(--border);
+      padding: 10px 11px; overflow-y: auto;
+      display: flex; flex-direction: column; gap: 9px;
+    }
+    .card {
+      background: #0b1220; border: 1px solid var(--border);
+      border-radius: 9px; padding: 9px 10px;
+      display: flex; flex-direction: column; gap: 6px;
+    }
+    .card-title { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em; color: var(--accent); }
+    #ref-frame { width: 100%; height: 142px; display: block; border-radius: 7px; border: 1px solid #1e324d; }
+    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; }
+    .grid-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 5px; }
+    .chk-row { display: flex; align-items: center; justify-content: space-between; font-size: 11.5px; cursor: pointer; }
+    .chk-row input { accent-color: var(--accent); width: 13px; height: 13px; }
+    .slider-grp { display: flex; flex-direction: column; gap: 3px; }
+    .slider-hdr { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); }
+    .slider-hdr strong { color: var(--text); font-variant-numeric: tabular-nums; }
+    input[type="range"] { width: 100%; accent-color: var(--accent); }
+
+    #outliner { max-height: 158px; overflow-y: auto; display: flex; flex-direction: column; gap: 3px; }
+    .out-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 6px;
+      padding: 4px 7px; border-radius: 6px; cursor: pointer;
+      background: #0e1729; border: 1px solid transparent; font-size: 11px;
+    }
+    .out-row:hover { border-color: #2f496e; }
+    .out-row.sel { background: rgba(251, 191, 36, 0.14); border-color: var(--gold); }
+    .out-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .out-dim { font-family: ui-monospace, monospace; font-size: 10px; color: var(--muted); }
+    .prov-pill { font-size: 9.5px; font-weight: 700; padding: 1px 6px; border-radius: 999px; }
+    .p-meas { background: rgba(52, 211, 153, 0.18); color: var(--emerald); border: 1px solid rgba(52, 211, 153, 0.40); }
+    .p-est { background: rgba(251, 191, 36, 0.18); color: var(--gold); border: 1px solid rgba(251, 191, 36, 0.40); }
+
+    .stage { position: relative; min-width: 0; min-height: 0; overflow: hidden; }
+    #viewport { width: 100%; height: 100%; display: block; cursor: grab; }
+    #viewport:active { cursor: grabbing; }
+
+    .hud-bottom {
+      position: absolute; left: 14px; bottom: 12px;
+      max-width: calc(100% - 220px);
+      display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+      background: rgba(9, 15, 27, 0.86);
+      border: 1px solid rgba(52, 211, 153, 0.30);
+      backdrop-filter: blur(8px);
+      border-radius: 9px; padding: 6px 12px;
+      font-size: 11.5px; pointer-events: none;
+    }
+
+    footer {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 0 205px 0 14px;
+      background: #090f1a; border-top: 1px solid var(--border);
+      font-size: 11px; color: var(--muted); gap: 12px;
+      white-space: nowrap; overflow: hidden;
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <header>
+      <div class="brand">
+        <span class="dot"></span>
+        <span>Flint Scene-Anything</span>
+        <span class="pill">Mojo WASM 24.9 KiB · Measure-First True-Scale 3D</span>
+      </div>
+
+      <div class="row">
+        <button class="active" data-viz="0">Matched Lighting</button>
+        <button data-viz="1">Provenance Audit</button>
+        <button data-viz="2">Metric Clay</button>
+      </div>
+
+      <div class="row">
+        <input id="file-media" type="file" accept="video/*,image/*" style="display:none" />
+        <button id="btn-upload" class="btn-primary">Upload Video / Photo</button>
+      </div>
+    </header>
+
+    <div class="workspace">
+      <aside>
+        <div class="card">
+          <div class="card-title">Reference Footage &amp; Tracked Scale Anchors</div>
+          <canvas id="ref-frame" width="320" height="142"></canvas>
+          <div class="grid-3">
+            <button class="active" data-scene="0">Sunlit Cafe</button>
+            <button data-scene="1">Tiled Kitchen</button>
+            <button data-scene="2">Studio Loft</button>
+          </div>
+          <div class="slider-grp">
+            <div class="slider-hdr"><span>Solved Phone Camera Path</span><strong id="lbl-cam">Frame 8 / 24</strong></div>
+            <input id="sl-cam" type="range" min="0" max="24" step="1" value="8" />
+          </div>
+          <div class="grid-2">
+            <label class="chk-row"><span>Ride Solved Cam</span><input id="chk-ride" type="checkbox" /></label>
+            <label class="chk-row"><span>Play Path</span><input id="chk-play" type="checkbox" /></label>
+            <label class="chk-row"><span>Tape &amp; Frustum</span><input id="chk-guides" type="checkbox" checked /></label>
+            <label class="chk-row"><span>Wireframe</span><input id="chk-wire" type="checkbox" /></label>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">Editable Scene Outliner (M = Measured · E = Estimated)</div>
+          <div id="outliner"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">Selected Object Inspector &amp; Live Transform</div>
+          <div style="display:flex;justify-content:space-between;font-size:11.5px;">
+            <strong id="sel-name">—</strong>
+            <strong id="sel-prov" style="color:var(--emerald)">MEASURED</strong>
+          </div>
+          <div style="font-size:11px;color:var(--muted);">True Scale W×H×D: <strong id="sel-dims" style="color:var(--text)">—</strong></div>
+          <div class="grid-2">
+            <div class="slider-grp">
+              <div class="slider-hdr"><span>Move X</span><strong id="lbl-obj-x">0 cm</strong></div>
+              <input id="sl-obj-x" type="range" min="-2.6" max="2.6" step="0.05" value="0.55" />
+            </div>
+            <div class="slider-grp">
+              <div class="slider-hdr"><span>Move Z</span><strong id="lbl-obj-z">0 cm</strong></div>
+              <input id="sl-obj-z" type="range" min="-2.0" max="2.0" step="0.05" value="-1.05" />
+            </div>
+          </div>
+          <div class="grid-2">
+            <button id="btn-scale-up">Scale +10%</button>
+            <button id="btn-scale-dn">Scale -10%</button>
+          </div>
+          <div class="grid-2">
+            <div class="slider-grp">
+              <div class="slider-hdr"><span>Sun Angle</span><strong id="lbl-sun">35°</strong></div>
+              <input id="sl-sun" type="range" min="-180" max="180" step="5" value="35" />
+            </div>
+            <div class="slider-grp">
+              <div class="slider-hdr"><span>Exposure EV</span><strong id="lbl-ev">1.15×</strong></div>
+              <input id="sl-ev" type="range" min="0.60" max="1.80" step="0.05" value="1.15" />
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">Export Editable True-Scale Scene</div>
+          <div class="grid-3">
+            <button id="btn-exp-glb" class="btn-primary">GLB 2.0</button>
+            <button id="btn-exp-obj">OBJ</button>
+            <button id="btn-exp-json">Manifest</button>
+          </div>
+        </div>
+      </aside>
+
+      <div class="stage">
+        <canvas id="viewport"></canvas>
+        <div class="hud-bottom">
+          <strong style="color:var(--emerald)" id="hud-scene">Sunlit Cafe Interior</strong>
+          <span style="color:var(--border)">|</span>
+          <span id="hud-prov">—</span>
+          <span style="color:var(--border)">|</span>
+          <span style="color:var(--accent)" id="hud-fps">60 FPS</span>
+        </div>
+      </div>
+    </div>
+
+    <footer>
+      <span id="status-msg">Initializing Pure-Mojo 1.3 WASM + WebGPU...</span>
+      <span>100% Pure-Mojo 1.3 WASM (24.9 KiB) · WebGPU 4× MSAA · Zero Blender/Three.js</span>
+    </footer>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

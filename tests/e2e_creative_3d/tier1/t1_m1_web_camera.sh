@@ -61,12 +61,9 @@ with chrome(sys.argv[2]) as api:
     api.call("Emulation.setDeviceMetricsOverride", width=640, height=360, deviceScaleFactor=1, mobile=False)
     api.call("Emulation.setEmulatedMedia", features=[{"name": "prefers-reduced-motion", "value": "no-preference"}])
 
-    def camera_forward():
-        return api.evaluate("""(() => {
-            const gl = document.querySelector('canvas').getContext('webgl2');
-            const program = gl.getParameter(gl.CURRENT_PROGRAM);
-            return Array.from(gl.getUniform(program, gl.getUniformLocation(program, 'forward')));
-        })()""")
+    def camera_angles():
+        view = api.evaluate("window.flintViewer.getCameraState()")
+        return view["yaw"], view["pitch"]
 
     def marker_at(x, y):
         api.call("Input.dispatchMouseEvent", type="mouseMoved", x=x, y=y)
@@ -91,22 +88,22 @@ with chrome(sys.argv[2]) as api:
             time.sleep(.05)
         marker_at(200, 190)
         marker_at(453, 241)
-        initial = camera_forward()
+        initial = camera_angles()
         api.call("Input.dispatchMouseEvent", type="mousePressed", x=453, y=241, button="right", buttons=2, clickCount=1)
         api.call("Input.dispatchMouseEvent", type="mouseMoved", x=270, y=250, button="right", buttons=2)
         deadline = time.monotonic() + 5
-        while sum(abs(a-b) for a,b in zip(initial, camera_forward())) < .2:
+        while sum(abs(a-b) for a,b in zip(initial, camera_angles())) < .2:
             assert time.monotonic() < deadline, "right drag did not orbit the rendered camera"
             time.sleep(.05)
         api.call("Input.dispatchMouseEvent", type="mouseReleased", x=270, y=250, button="right", buttons=0, clickCount=1)
-        orbited = camera_forward()
+        orbited = camera_angles()
         api.call("Input.dispatchMouseEvent", type="mouseWheel", x=270, y=250, deltaX=0, deltaY=-350)
         marker_at(453, 241)
         api.call("Input.dispatchMouseEvent", type="mousePressed", x=453, y=241, button="left", buttons=1, clickCount=1)
         api.call("Input.dispatchMouseEvent", type="mouseMoved", x=190, y=170, button="left", buttons=1)
         api.call("Input.dispatchMouseEvent", type="mouseReleased", x=190, y=170, button="left", buttons=0, clickCount=1)
         marker_at(190, 170)
-        assert camera_forward() == orbited, "primary pointer input continued a completed orbit"
+        assert camera_angles() == orbited, "primary pointer input continued a completed orbit"
 PY
     record_case_pass perspective_pointer_ray_after_orbit_and_zoom
     record_case_pass orthographic_pointer_ray_after_orbit_and_zoom

@@ -4731,8 +4731,10 @@ cmd_sketch() {
     local art_dir stem
     art_dir="$(dirname "$art_abs")"
     stem="$(basename "$art_abs" .mojo)"
-    mkdir -p "${ROOT}/build/sketch"
-    local so_path="${ROOT}/build/sketch/${stem}_$$.so"
+    # The sketch host runs in the caller's project and loads guests from its build directory.
+    local guest_dir="${CALLER_PWD}/build/sketch"
+    mkdir -p "$guest_dir"
+    local so_path="${guest_dir}/${stem}_$$.so"
     local wrap_dir
     wrap_dir="$(mktemp -d "${TMPDIR:-/tmp}/flint-sketch-wrap.XXXXXX")"
     local wrap_src="${wrap_dir}/${stem}_guest.mojo"

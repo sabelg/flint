@@ -41,6 +41,20 @@ comptime K_PIPE: Int = 26
 comptime K_SOLAR: Int = 30
 comptime K_ROBOT: Int = 38
 comptime K_SCAN: Int = 39
+comptime K_FLOOR_WOOD: Int = 40
+comptime K_FLOOR_TILE: Int = 41
+comptime K_BED: Int = 42
+comptime K_SOFA: Int = 43
+comptime K_TABLE: Int = 44
+comptime K_COUNTER: Int = 45
+comptime K_BATH: Int = 46
+comptime K_TREE: Int = 47
+comptime K_CANOPY: Int = 48
+comptime K_STOVE: Int = 49
+comptime K_DECK: Int = 50
+comptime K_BOULDER: Int = 51
+comptime K_BIRCH: Int = 52
+comptime K_LAMP: Int = 53
 
 # Provenance tiers
 comptime P_MEASURED: Int = 0
@@ -77,11 +91,13 @@ struct PascalWasmState:
     var ransac_mean_rmse_mm: Float32
     var render_mode: Int32
     var section_cut_y: Float32
+    var cur_mat_id: Float32
 
     var nodes: Array[Float32, MAX_NODES * NODE_STRIDE]
     var pos: Array[Float32, MAX_VERTS * 3]
     var norm: Array[Float32, MAX_VERTS * 3]
     var rgba: Array[Float32, MAX_VERTS * 4]
+    var mat_id: Array[Float32, MAX_VERTS]
     var indices: Array[UInt32, MAX_INDICES]
     var edge_pos: Array[Float32, MAX_EDGE_VERTS * 3]
 
@@ -165,6 +181,7 @@ def _add_tri(
         s.rgba[(vc + k) * 4 + 1] = cg
         s.rgba[(vc + k) * 4 + 2] = cb
         s.rgba[(vc + k) * 4 + 3] = ca
+        s.mat_id[vc + k] = s.cur_mat_id
     s.indices[ic + 0] = UInt32(vc + 0)
     s.indices[ic + 1] = UInt32(vc + 1)
     s.indices[ic + 2] = UInt32(vc + 2)
@@ -235,19 +252,54 @@ def _node_rgba(
     if mode == MODE_CLASH:
         return (0.45, 0.48, 0.54, 0.72)
 
-    if kind == K_WALL: return (0.86, 0.82, 0.76, 1.0)
-    if kind == K_SLAB: return (0.64, 0.66, 0.69, 1.0)
-    if kind == K_CEILING: return (0.92, 0.92, 0.91, 0.88)
-    if kind == K_ROOF: return (0.60, 0.30, 0.24, 1.0)
-    if kind == K_COLUMN or kind == K_BEAM: return (0.50, 0.55, 0.62, 1.0)
-    if kind == K_DOOR: return (0.56, 0.36, 0.20, 1.0)
-    if kind == K_WINDOW or kind == K_SKYLIGHT: return (0.42, 0.78, 0.96, 0.65)
-    if kind == K_STAIR: return (0.76, 0.62, 0.46, 1.0)
+    if kind == K_WALL: return (0.94, 0.92, 0.87, 1.0)
+    if kind == K_SLAB: return (0.82, 0.82, 0.80, 1.0)
+    if kind == K_CEILING: return (0.95, 0.95, 0.93, 0.90)
+    if kind == K_ROOF: return (0.58, 0.30, 0.24, 1.0)
+    if kind == K_COLUMN or kind == K_BEAM: return (0.56, 0.60, 0.65, 1.0)
+    if kind == K_DOOR: return (0.64, 0.45, 0.28, 1.0)
+    if kind == K_WINDOW or kind == K_SKYLIGHT: return (0.54, 0.80, 0.95, 0.68)
+    if kind == K_STAIR: return (0.80, 0.66, 0.48, 1.0)
     if kind == K_DUCT or kind == K_HVAC: return (0.28, 0.68, 0.90, 1.0)
     if kind == K_PIPE: return (0.88, 0.44, 0.26, 1.0)
-    if kind == K_SOLAR: return (0.10, 0.22, 0.44, 1.0)
+    if kind == K_SOLAR: return (0.12, 0.25, 0.48, 1.0)
     if kind == K_ROBOT: return (0.96, 0.78, 0.16, 1.0)
-    return (0.76, 0.76, 0.78, 1.0)
+    if kind == K_FLOOR_WOOD: return (0.84, 0.72, 0.54, 1.0)
+    if kind == K_FLOOR_TILE: return (0.83, 0.86, 0.89, 1.0)
+    if kind == K_BED: return (0.93, 0.91, 0.86, 1.0)
+    if kind == K_SOFA: return (0.76, 0.69, 0.58, 1.0)
+    if kind == K_TABLE: return (0.72, 0.54, 0.36, 1.0)
+    if kind == K_COUNTER: return (0.90, 0.90, 0.88, 1.0)
+    if kind == K_BATH: return (0.96, 0.97, 0.98, 1.0)
+    if kind == K_TREE: return (0.26, 0.46, 0.24, 1.0)
+    if kind == K_CANOPY: return (0.18, 0.35, 0.26, 1.0)
+    if kind == K_STOVE: return (0.20, 0.26, 0.24, 1.0)
+    if kind == K_DECK: return (0.56, 0.45, 0.35, 1.0)
+    if kind == K_BOULDER: return (0.36, 0.37, 0.35, 1.0)
+    if kind == K_BIRCH: return (0.64, 0.50, 0.22, 1.0)
+    if kind == K_LAMP: return (1.0, 0.82, 0.48, 1.0)
+    return (0.78, 0.78, 0.80, 1.0)
+
+
+def _default_mat_id(kind: Int, sel: Bool, clash: Bool, mode: Int) -> Float32:
+    if sel or clash or mode != MODE_PBR:
+        return 12.0  # Clean studio highlight / Provenance / Clash override
+    if kind == K_WALL or kind == K_CEILING: return 0.0        # Warm architectural stucco/plaster
+    if kind == K_FLOOR_WOOD: return 1.0                       # Oak hardwood parquet planks
+    if kind == K_FLOOR_TILE: return 2.0                       # Ceramic 0.40m grid tile + grout
+    if kind == K_SLAB or kind == K_COLUMN or kind == K_BEAM: return 3.0  # Architectural concrete
+    if kind == K_ROOF: return 4.0                             # Terracotta overlapping roof tiles
+    if kind == K_DOOR or kind == K_STAIR or kind == K_TABLE: return 5.0  # Solid warm oak timber
+    if kind == K_BED or kind == K_SOFA: return 6.0            # Woven linen / boucle fabric
+    if kind == K_WINDOW or kind == K_SKYLIGHT: return 7.0     # Schlick Fresnel glazing
+    if kind == K_COUNTER or kind == K_BATH: return 8.0        # Porcelain / quartz marble
+    if kind == K_TREE: return 9.0                             # Dappled subsurface foliage
+    if kind == K_SOLAR or kind == K_DUCT or kind == K_PIPE or kind == K_HVAC or kind == K_STOVE or kind == K_ROBOT: return 10.0  # Brushed metal / PV grid
+    if kind == K_CANOPY: return 11.0                          # Standing-seam green canopy / shutters
+    if kind == K_DECK: return 13.0                            # Weathered cedar lakeside boardwalk deck
+    if kind == K_BOULDER: return 14.0                         # Mossy wet shoreline granite boulder
+    if kind == K_LAMP: return 15.0                            # Warm emissive interior pendant glow
+    return 0.0
 
 
 @export("fp_state_size")
@@ -269,6 +321,7 @@ def fp_init(ptr: Int) abi("C"):
     s[].ransac_mean_rmse_mm = 0.0
     s[].render_mode = Int32(MODE_PBR)
     s[].section_cut_y = Float32(100.0)
+    s[].cur_mat_id = Float32(0.0)
     s[].out_node_count = 0
 
 
@@ -290,6 +343,11 @@ def fp_norm_ptr(ptr: Int) abi("C") -> Int:
 @export("fp_rgba_ptr")
 def fp_rgba_ptr(ptr: Int) abi("C") -> Int:
     return Int(Pointer(to=_st(ptr)[].rgba[0]))
+
+
+@export("fp_mat_ptr")
+def fp_mat_ptr(ptr: Int) abi("C") -> Int:
+    return Int(Pointer(to=_st(ptr)[].mat_id[0]))
 
 
 @export("fp_idx_ptr")
@@ -477,6 +535,7 @@ def fp_rebuild_mesh(ptr: Int) abi("C") -> Int32:
         var sel = s[].nodes[bi + 12] > 0.5
         var clash = s[].nodes[bi + 13] > 0.5
         var col = _node_rgba(kind, prov, sel, clash, mode)
+        s[].cur_mat_id = _default_mat_id(kind, sel, clash, mode)
 
         if kind == K_WALL:
             # Collect up to 8 hosted openings on this wall for true boolean wall cutouts!
@@ -577,7 +636,116 @@ def fp_rebuild_mesh(ptr: Int) abi("C") -> Int32:
         elif kind == K_DOOR:
             _add_oriented_box(s[], x, y, z, yaw, sx * Float32(0.94), sy * Float32(0.98), Float32(0.055), col[0], col[1], col[2], col[3])
         elif kind == K_WINDOW:
-            _add_oriented_box(s[], x, y, z, yaw, sx * Float32(0.96), sy * Float32(0.96), Float32(0.035), col[0], col[1], col[2], col[3])
+            # Glazed pane + subtle window frame + dark-green exterior shutter accents
+            s[].cur_mat_id = 7.0 if (mode == MODE_PBR and not sel and not clash) else 12.0
+            _add_oriented_box(s[], x, y, z, yaw, sx * Float32(0.94), sy * Float32(0.94), Float32(0.04), col[0], col[1], col[2], col[3])
+            var wc = cos(yaw); var wsn = sin(yaw)
+            s[].cur_mat_id = 0.0 if (mode == MODE_PBR and not sel and not clash) else 12.0
+            _add_oriented_box(s[], x, y, z, yaw, sx * Float32(1.02), Float32(0.06), Float32(0.24), Float32(0.92), Float32(0.91), Float32(0.88), Float32(1.0), False)
+            if mode == MODE_PBR and sx >= Float32(1.0):
+                s[].cur_mat_id = 11.0
+                var sh_u = Float32(0.5) * sx + Float32(0.20)
+                var sh_v = Float32(0.14)
+                _add_oriented_box(s[], x - sh_u * wc - sh_v * wsn, y + Float32(0.04), z - sh_u * wsn + sh_v * wc, yaw, Float32(0.32), sy * Float32(0.94), Float32(0.045), Float32(0.17), Float32(0.35), Float32(0.25), Float32(1.0), False)
+                _add_oriented_box(s[], x + sh_u * wc - sh_v * wsn, y + Float32(0.04), z + sh_u * wsn + sh_v * wc, yaw, Float32(0.32), sy * Float32(0.94), Float32(0.045), Float32(0.17), Float32(0.35), Float32(0.25), Float32(1.0), False)
+        elif kind == K_FLOOR_WOOD or kind == K_FLOOR_TILE:
+            _add_oriented_box(s[], x, y, z, yaw, sx, max(sy, Float32(0.03)), sz, col[0], col[1], col[2], col[3], False)
+        elif kind == K_BED:
+            var c = cos(yaw); var sn = sin(yaw)
+            # Oak bed frame + crisp mattress + headboard + twin pillows + duvet
+            if mode == MODE_PBR and not sel and not clash: s[].cur_mat_id = 5.0
+            _add_oriented_box(s[], x, y, z, yaw, sx, Float32(0.24), sz, Float32(0.66), Float32(0.49), Float32(0.32), Float32(1.0), False)
+            var hb_u = Float32(-0.46) * sx
+            _add_oriented_box(s[], x + hb_u * c, y, z + hb_u * sn, yaw, Float32(0.10), Float32(0.95), sz, Float32(0.58), Float32(0.42), Float32(0.26), Float32(1.0), False)
+            if mode == MODE_PBR and not sel and not clash: s[].cur_mat_id = 6.0
+            _add_oriented_box(s[], x, y + Float32(0.24), z, yaw, sx * Float32(0.94), Float32(0.22), sz * Float32(0.94), col[0], col[1], col[2], col[3], False)
+            var duv_u = Float32(0.14) * sx
+            _add_oriented_box(s[], x + duv_u * c, y + Float32(0.44), z + duv_u * sn, yaw, sx * Float32(0.62), Float32(0.10), sz * Float32(0.92), Float32(0.84), Float32(0.77), Float32(0.66), Float32(1.0), False)
+            var pil_u = Float32(-0.30) * sx; var pil_v = Float32(0.22) * sz
+            _add_oriented_box(s[], x + pil_u * c - pil_v * sn, y + Float32(0.46), z + pil_u * sn + pil_v * c, yaw, Float32(0.38), Float32(0.12), sz * Float32(0.36), Float32(0.97), Float32(0.96), Float32(0.94), Float32(1.0), False)
+            _add_oriented_box(s[], x + pil_u * c + pil_v * sn, y + Float32(0.46), z + pil_u * sn - pil_v * c, yaw, Float32(0.38), Float32(0.12), sz * Float32(0.36), Float32(0.97), Float32(0.96), Float32(0.94), Float32(1.0), False)
+        elif kind == K_SOFA:
+            var c = cos(yaw); var sn = sin(yaw)
+            _add_oriented_box(s[], x, y, z, yaw, sx, Float32(0.40), sz, col[0], col[1], col[2], col[3], False)
+            var bk_v = Float32(-0.38) * sz
+            _add_oriented_box(s[], x - bk_v * sn, y + Float32(0.38), z + bk_v * c, yaw, sx, Float32(0.44), sz * Float32(0.24), col[0] * 0.90, col[1] * 0.90, col[2] * 0.90, col[3], False)
+            var arm_u = Float32(0.45) * sx
+            _add_oriented_box(s[], x - arm_u * c, y + Float32(0.34), z - arm_u * sn, yaw, sx * Float32(0.11), Float32(0.28), sz, col[0] * 0.88, col[1] * 0.88, col[2] * 0.88, col[3], False)
+            _add_oriented_box(s[], x + arm_u * c, y + Float32(0.34), z + arm_u * sn, yaw, sx * Float32(0.11), Float32(0.28), sz, col[0] * 0.88, col[1] * 0.88, col[2] * 0.88, col[3], False)
+        elif kind == K_TABLE:
+            var c = cos(yaw); var sn = sin(yaw)
+            var th = max(sy, Float32(0.74))
+            _add_oriented_box(s[], x, y + th - Float32(0.07), z, yaw, sx, Float32(0.07), sz, col[0], col[1], col[2], col[3], False)
+            var lx = Float32(0.42) * sx; var lz = Float32(0.40) * sz
+            for sxi in range(-1, 2, 2):
+                for szi in range(-1, 2, 2):
+                    var lu = Float32(sxi) * lx; var lv = Float32(szi) * lz
+                    _add_oriented_box(s[], x + lu * c - lv * sn, y, z + lu * sn + lv * c, yaw, Float32(0.07), th - Float32(0.07), Float32(0.07), col[0] * 0.78, col[1] * 0.78, col[2] * 0.78, col[3], False)
+        elif kind == K_COUNTER:
+            if mode == MODE_PBR and not sel and not clash: s[].cur_mat_id = 5.0
+            _add_oriented_box(s[], x, y, z, yaw, sx, max(sy - Float32(0.06), Float32(0.75)), sz, Float32(0.86), Float32(0.84), Float32(0.80), Float32(1.0), False)
+            if mode == MODE_PBR and not sel and not clash: s[].cur_mat_id = 8.0
+            _add_oriented_box(s[], x, y + max(sy - Float32(0.06), Float32(0.75)), z, yaw, sx * Float32(1.02), Float32(0.06), sz * Float32(1.03), Float32(0.95), Float32(0.95), Float32(0.93), Float32(1.0), False)
+        elif kind == K_BATH:
+            if mode == MODE_PBR and not sel and not clash: s[].cur_mat_id = 8.0
+            _add_oriented_box(s[], x, y, z, yaw, sx, Float32(0.56), sz, col[0], col[1], col[2], col[3], False)
+            if mode == MODE_PBR and not sel and not clash: s[].cur_mat_id = 7.0
+            _add_oriented_box(s[], x, y + Float32(0.50), z, yaw, sx * Float32(0.82), Float32(0.08), sz * Float32(0.76), Float32(0.68), Float32(0.86), Float32(0.94), Float32(0.85), False)
+        elif kind == K_TREE:
+            # Architectural timber trunk + 3 stacked organic foliage crowns
+            if mode == MODE_PBR and not sel and not clash: s[].cur_mat_id = 5.0
+            _add_oriented_box(s[], x, y, z, yaw, Float32(0.24), sy * Float32(0.45), Float32(0.24), Float32(0.44), Float32(0.31), Float32(0.20), Float32(1.0), False)
+            if mode == MODE_PBR and not sel and not clash: s[].cur_mat_id = 9.0
+            var r0 = max(sx, sz)
+            _add_oriented_box(s[], x, y + sy * Float32(0.38), z, yaw, r0, sy * Float32(0.28), r0, col[0], col[1], col[2], Float32(1.0), False)
+            _add_oriented_box(s[], x, y + sy * Float32(0.60), z, yaw + Float32(0.45), r0 * Float32(0.78), sy * Float32(0.26), r0 * Float32(0.78), col[0] * 1.12, col[1] * 1.12, col[2] * 1.05, Float32(1.0), False)
+            _add_oriented_box(s[], x, y + sy * Float32(0.80), z, yaw + Float32(0.90), r0 * Float32(0.46), sy * Float32(0.22), r0 * Float32(0.46), col[0] * 1.22, col[1] * 1.22, col[2] * 1.10, Float32(1.0), False)
+        elif kind == K_CANOPY:
+            var c = cos(yaw); var sn = sin(yaw)
+            var hx = Float32(0.5) * sx; var hz = Float32(0.5) * sz
+            var ry = y + max(sy, Float32(0.55))
+            var x0 = x + (-hx) * c - (-hz) * sn; var z0 = z + (-hx) * sn + (-hz) * c
+            var x1 = x + (hx) * c - (-hz) * sn;  var z1 = z + (hx) * sn + (-hz) * c
+            var x2 = x + (hx) * c - (hz) * sn;   var z2 = z + (hx) * sn + (hz) * c
+            var x3 = x + (-hx) * c - (hz) * sn;  var z3 = z + (-hx) * sn + (hz) * c
+            var rx0 = x + (-hx) * c; var rz0 = z + (-hx) * sn
+            var rx1 = x + (hx) * c;  var rz1 = z + (hx) * sn
+            _add_quad(s[], x0, y, z0, x1, y, z1, rx1, ry, rz1, rx0, ry, rz0, col[0], col[1], col[2], col[3])
+            _add_quad(s[], x2, y, z2, x3, y, z3, rx0, ry, rz0, rx1, ry, rz1, col[0] * 0.90, col[1] * 0.90, col[2] * 0.90, col[3])
+            _add_tri(s[], x3, y, z3, x0, y, z0, rx0, ry, rz0, col[0] * 0.85, col[1] * 0.85, col[2] * 0.85, col[3])
+            _add_tri(s[], x1, y, z1, x2, y, z2, rx1, ry, rz1, col[0] * 0.85, col[1] * 0.85, col[2] * 0.85, col[3])
+        elif kind == K_STOVE:
+            _add_oriented_box(s[], x, y, z, yaw, sx, Float32(1.15), sz, col[0], col[1], col[2], col[3], False)
+            _add_oriented_box(s[], x, y + Float32(1.15), z, yaw, Float32(0.18), Float32(1.55), Float32(0.18), Float32(0.16), Float32(0.18), Float32(0.20), Float32(1.0), False)
+        elif kind == K_DECK:
+            # Weathered cedar lakeside deck + supporting timber pilings extending into water
+            if mode == MODE_PBR and not sel and not clash: s[].cur_mat_id = 13.0
+            _add_oriented_box(s[], x, y, z, yaw, sx, max(sy, Float32(0.16)), sz, col[0], col[1], col[2], col[3], False)
+            if mode == MODE_PBR and not sel and not clash: s[].cur_mat_id = 5.0
+            var c = cos(yaw); var sn = sin(yaw)
+            var px = Float32(0.42) * sx; var pz = Float32(0.42) * sz
+            for sxi in range(-1, 2, 2):
+                for szi in range(-1, 2, 2):
+                    var lu = Float32(sxi) * px; var lv = Float32(szi) * pz
+                    _add_oriented_box(s[], x + lu * c - lv * sn, y - Float32(0.75), z + lu * sn + lv * c, yaw, Float32(0.16), Float32(0.76), Float32(0.16), Float32(0.32), Float32(0.25), Float32(0.19), Float32(1.0), False)
+        elif kind == K_BOULDER:
+            # Stacked faceted mossy shoreline boulder cluster
+            if mode == MODE_PBR and not sel and not clash: s[].cur_mat_id = 14.0
+            _add_oriented_box(s[], x, y, z, yaw, sx, sy * Float32(0.68), sz, col[0], col[1], col[2], Float32(1.0), False)
+            _add_oriented_box(s[], x + sx * Float32(0.14), y + sy * Float32(0.36), z - sz * Float32(0.08), yaw + Float32(0.55), sx * Float32(0.72), sy * Float32(0.56), sz * Float32(0.70), col[0] * 1.06, col[1] * 1.08, col[2] * 1.02, Float32(1.0), False)
+            _add_oriented_box(s[], x - sx * Float32(0.22), y + sy * Float32(0.06), z + sz * Float32(0.18), yaw + Float32(1.15), sx * Float32(0.55), sy * Float32(0.48), sz * Float32(0.58), col[0] * 0.92, col[1] * 0.96, col[2] * 0.90, Float32(1.0), False)
+        elif kind == K_BIRCH:
+            # Tall slender silver-bark birch trunk (mat 16 = true lenticel birch bark!) + layered autumn-gold foliage
+            if mode == MODE_PBR and not sel and not clash: s[].cur_mat_id = 16.0
+            _add_oriented_box(s[], x, y, z, yaw, Float32(0.18), sy * Float32(0.72), Float32(0.18), Float32(0.86), Float32(0.85), Float32(0.81), Float32(1.0), False)
+            if mode == MODE_PBR and not sel and not clash: s[].cur_mat_id = 9.0
+            var r0 = max(sx, sz)
+            _add_oriented_box(s[], x + Float32(0.25), y + sy * Float32(0.50), z - Float32(0.18), yaw + Float32(0.25), r0 * Float32(0.95), sy * Float32(0.25), r0 * Float32(0.92), col[0], col[1], col[2], Float32(1.0), False)
+            _add_oriented_box(s[], x - Float32(0.22), y + sy * Float32(0.68), z + Float32(0.16), yaw + Float32(0.75), r0 * Float32(0.82), sy * Float32(0.24), r0 * Float32(0.80), col[0] * 1.12, col[1] * 1.08, col[2] * 0.95, Float32(1.0), False)
+            _add_oriented_box(s[], x, y + sy * Float32(0.84), z, yaw + Float32(1.25), r0 * Float32(0.55), sy * Float32(0.20), r0 * Float32(0.55), col[0] * 1.22, col[1] * 1.14, col[2] * 1.02, Float32(1.0), False)
+        elif kind == K_LAMP:
+            if mode == MODE_PBR and not sel and not clash: s[].cur_mat_id = 15.0
+            _add_oriented_box(s[], x, y, z, yaw, sx, sy, sz, col[0], col[1], col[2], Float32(1.0), False)
         else:
             _add_oriented_box(s[], x, y, z, yaw, sx, sy, sz, col[0], col[1], col[2], col[3])
 
