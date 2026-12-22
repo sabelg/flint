@@ -415,6 +415,35 @@ assert.ok(upwardBackfaceCulled >= 50, `Expected upward back-face culling to reje
   assert.equal(smallRef.triIndex, 0);
   assert.equal(smallRef.t, 5);
 
+  // An ordered strip with a partial last leaf exercises both levels of the heap.
+  const stripCount = 2051;
+  const strip = new Float32Array(stripCount * 9);
+  for (let i = 0; i < stripCount; i++) {
+    strip.set([i, 0, 0, i, 0, 1, i + 1, 0, 0], i * 9);
+  }
+  for (const packTriangles of [false, true]) {
+    const tree = buildMeshBvh(strip, null, { packTriangles });
+    assert.equal(tree.leafCount, Math.ceil(stripCount / 8));
+    assert.equal(tree.maxDepth, Math.ceil(Math.log2(tree.leafCount)));
+    for (let i = 0; i < stripCount; i++) {
+      const hit = pickMeshBvh(tree, i + 0.25, 2, 0.25, 0, -1, 0);
+      assert.equal(hit?.triIndex, i);
+    }
+  }
+
+  // Interleaved source triangles have overlapping subtrees and need spatial partitioning.
+  const interleaved = new Float32Array(strip.length);
+  for (let i = 0; i < stripCount; i++) {
+    const source = ((i * 1025) % stripCount) * 9;
+    interleaved.set(strip.subarray(source, source + 9), i * 9);
+  }
+  const spatial = buildMeshBvh(interleaved, null);
+  assert.ok(spatial.triOrder.some((tri, i) => tri !== i));
+  for (let i = 0; i < stripCount; i += 127) {
+    const x = interleaved[i * 9] + 0.25;
+    assert.equal(pickMeshBvh(spatial, x, 2, 0.25, 0, -1, 0)?.triIndex, i);
+  }
+
   // 4d. Empty / invalid / degenerate meshes & NaN / zero rays
   const emptyBvh = buildMeshBvh(new Float32Array(0), null);
   assert.equal(emptyBvh.nodeCount, 0);
@@ -615,7 +644,9 @@ for (let retry = 0; retry < 2 && sample.wallMs >= coldLimitMs; retry++) {
   sample = JSON.parse(execFileSync(process.execPath, [fileURLToPath(import.meta.url), "--cold-build-sample"], { encoding: "utf8" }));
   console.log(`  Fresh cold build: ${sample.wallMs.toFixed(2)} ms`);
 }
-assert.ok(sample.wallMs < coldLimitMs, `Cold BVH build took ${sample.wallMs.toFixed(2)} ms (limit ${coldLimitMs} ms)`);
+assert.ok(sample.wallMs < coldLimitMs,
+  `Cold BVH build took ${sample.wallMs.toFixed(2)} ms (limit ${coldLimitMs} ms, ` +
+  `run queue ${sample.waitMs === null ? "unavailable" : sample.waitMs.toFixed(2) + " ms"})`);
 assert.ok(medianBuildMs < 100, `Warm BVH build took ${medianBuildMs.toFixed(2)} ms (limit 100 ms)`);
 assert.ok(bvhMedianMs < 0.02, `BVH median query ${bvhMedianMs.toFixed(4)} ms exceeded 0.02 ms`);
 assert.ok(autoMedianMs < 0.02, `Auto-cached pickMesh median query ${autoMedianMs.toFixed(4)} ms exceeded 0.02 ms`);

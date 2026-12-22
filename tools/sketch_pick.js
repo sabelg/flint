@@ -444,6 +444,65 @@ function _flintCompactLeafBounds(bounds, triCount, groupSize) {
   return grouped;
 }
 
+// A balanced tree over contiguous triangles needs no sorting when the mesh is
+// already spatially ordered. Reject it if neighboring subtrees overlap heavily.
+function _flintOrderedTree(positions, indices, triCount, leafSize, depthLimit, packTriangles, fingerprint) {
+  const leafCount = Math.ceil(triCount / leafSize);
+  const maxDepth = Math.ceil(Math.log2(leafCount));
+  if (maxDepth > depthLimit) return null;
+  const nodeCount = 2 * leafCount - 1;
+  const bounds = new Float32Array(nodeCount * 6);
+  const meta = new Int32Array(nodeCount * 2);
+  // The leftmost leaf in a complete binary heap lies on its deepest level.
+  let node = 2 ** maxDepth - 1;
+  for (let start = 0; start < triCount; start += leafSize) {
+    const end = Math.min(start + leafSize, triCount);
+    let x0 = Infinity, y0 = Infinity, z0 = Infinity;
+    let x1 = -Infinity, y1 = -Infinity, z1 = -Infinity;
+    for (let i = 3 * start; i < 3 * end; i++) {
+      const v = (indices ? indices[i] : i) * 3;
+      const x = positions[v], y = positions[v + 1], z = positions[v + 2];
+      x0 = Math.min(x0, x); y0 = Math.min(y0, y); z0 = Math.min(z0, z);
+      x1 = Math.max(x1, x); y1 = Math.max(y1, y); z1 = Math.max(z1, z);
+    }
+    if (!Number.isFinite(x0 + y0 + z0 + x1 + y1 + z1)) return null;
+    meta[node * 2] = start;
+    meta[node * 2 + 1] = start - end;
+    _flintWritePaddedBounds(bounds, node * 6, x0, y0, z0, x1, y1, z1);
+    if (++node === nodeCount) node = leafCount - 1;
+  }
+  let overlapping = 0;
+  for (let parent = leafCount - 2; parent >= 0; parent--) {
+    const left = 2 * parent + 1, right = left + 1;
+    meta[2 * parent] = left;
+    meta[2 * parent + 1] = right;
+    let separated = false;
+    for (let axis = 0; axis < 3; axis++) {
+      const a = left * 6 + axis, b = right * 6 + axis, p = parent * 6 + axis;
+      const lo = Math.min(bounds[a], bounds[b]);
+      const hi = Math.max(bounds[a + 3], bounds[b + 3]);
+      bounds[p] = lo;
+      bounds[p + 3] = hi;
+      const overlap = Math.min(bounds[a + 3], bounds[b + 3]) - Math.max(bounds[a], bounds[b]);
+      const narrower = Math.min(bounds[a + 3] - bounds[a], bounds[b + 3] - bounds[b]);
+      if (overlap <= 0.2 * narrower) separated = true;
+    }
+    if (!separated && (++overlapping > leafCount / 4 || parent === 0)) return null;
+  }
+  const triOrder = new Uint32Array(triCount);
+  for (let t = 0; t < triCount; t++) triOrder[t] = t;
+  const triVerts = packTriangles ? new Float32Array(triCount * 9) : null;
+  if (triVerts) {
+    if (indices) _flintPackTriVertsIndexed(positions, indices, triOrder, triCount, triVerts);
+    else _flintPackTriVertsNonIndexed(positions, triOrder, triCount, triVerts);
+  }
+  return {
+    bounds, meta, triOrder, triVerts, nodeCount, triCount, maxDepth, leafCount,
+    positions, indices, posLen: positions.length, idxLen: indices ? indices.length : 0,
+    fingerprint,
+  };
+}
+
 function buildMeshBvh(positions, indices, options) {
   const opts = options || {};
   const packTriangles = opts.packTriangles !== false;
@@ -481,6 +540,10 @@ function buildMeshBvh(positions, indices, options) {
     };
   }
 
+  if (strategy === "auto" && triCount >= 2048) {
+    const ordered = _flintOrderedTree(positions, idxRef, triCount, maxLeafSize, maxDepthLimit, packTriangles, fp);
+    if (ordered) return ordered;
+  }
   _flintEnsureScratch(triCount, maxLeafSize);
   const triBounds = _flintTriBoundsScratch;
   let outBounds = _flintNodeBoundsScratch;

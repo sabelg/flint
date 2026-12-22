@@ -26,9 +26,9 @@ permissions:
 
 jobs:
   pr-fast-gate:
-    name: PR Fast Honest Gate (<15m, ci-plan + fuzz + FLIP + parity)
+    name: PR verification (ci-plan, fuzz, FLIP and impacted suites)
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 360
     env:
       FLINT_CI_JOBS: "4"
       FLINT_USE_MOJOPKG: "1"
@@ -53,6 +53,7 @@ jobs:
             pixi-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Cache incremental Flint build artifacts & .mojoc layers
+        id: native-build
         uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: |
@@ -71,7 +72,7 @@ jobs:
             build/*.opt
             build/graphics-qualification/flint-flip-check
             build/graphics-qualification/flint-flip-check.sha256
-          key: flint-v7-cache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pixi.lock', 'src/flint/**/*.mojo', 'tools/qualify_graphics.sh', 'tools/fuzz_tool.mojo', 'tools/gate_verify.mojo') }}
+          key: flint-v7-cache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pixi.lock', 'src/flint/**/*.mojo', 'tools/qualify_graphics.sh', 'tools/fuzz_tool.mojo', 'tools/gate_verify.mojo', 'examples/**/*.mojo', 'tests/**/*.mojo', 'tools/flint.sh', 'tools/flint_cli.py', '.github/scripts/headless-linux/mojo') }}
           restore-keys: |
             flint-v7-cache-${{ runner.os }}-${{ runner.arch }}-
 
@@ -112,13 +113,48 @@ jobs:
           path: build/pkgs
           key: ${{ steps.fast-layers.outputs.cache-primary-key }}
 
-      - name: Run <15m PR Fast Gate (ci-plan, bridge parity, fuzz, FLIP, impacted tests)
+      - name: Restore the native Spark renderer
+        id: spark-cache
+        if: steps.native-build.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: &spark-cache-paths |
+            build/flint-spark
+            build/flint-spark.opt
+            build/flint-spark.deps.sha256
+          key: flint-spark-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pixi.lock', 'src/flint/**/*.mojo', 'examples/minimal_spark/**/*.mojo', 'tools/flint.sh', 'tools/flint_import_graph.py', '.github/scripts/headless-linux/mojo') }}
+
+      - name: Build Spark before rendering the candidate
+        run: bash tools/flint.sh build spark
+
+      - name: Save the compiled renderer before running the suites
+        if: steps.native-build.outputs.cache-hit != 'true' && steps.spark-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: *spark-cache-paths
+          key: ${{ steps.spark-cache.outputs.cache-primary-key }}
+
+      - name: Run PR verification for the planned build
+        env:
+          NATIVE_CACHE_HIT: ${{ steps.native-build.outputs.cache-hit }}
         run: |
-          BASE_REF="HEAD~1"
-          if [ -n "${GITHUB_BASE_REF:-}" ] && git rev-parse --verify "origin/${GITHUB_BASE_REF}" >/dev/null 2>&1; then
-            BASE_REF="origin/${GITHUB_BASE_REF}"
+          base="HEAD~1"
+          if [[ -n "${GITHUB_BASE_REF:-}" ]]; then
+            base="origin/$GITHUB_BASE_REF"
           fi
-          bash tools/ci.sh --pr-fast --base "$BASE_REF"
+          plan=$(python3 tools/flint_cli.py ci-plan --base "$base" --json)
+          if jq -e '.full_rebuild or (.within_15m_budget == false)' <<< "$plan" >/dev/null; then
+            mode="full build"
+            minutes=330
+          elif [[ "$NATIVE_CACHE_HIT" == true ]]; then
+            mode="incremental build"
+            minutes=15
+          else
+            mode="cold incremental build"
+            minutes=90
+          fi
+          echo "Verifying $mode against $base (limit ${minutes}m)"
+          timeout --kill-after=30s "${minutes}m" bash tools/ci.sh --pr-fast --base "$base"
 
       - name: Upload PR-fast CI logs
         if: always()
@@ -755,12 +791,34 @@ jobs:
           rm -rf /tmp/flint-macos-studio-game /tmp/flint-macos-studio-pub
           python3 tools/flint_cli.py new /tmp/flint-macos-studio-game --template studio-game --json
           mkdir -p /tmp/flint-macos-studio-game/build/macos
-          pixi run mojo build --target-accelerator apple-m1 /tmp/flint-macos-studio-game/src/main.mojo \
+          # Pin a fresh test key in the host before building its loadable plugin.
+          seed_file=$(mktemp "$RUNNER_TEMP/flint-plugin-seed.XXXXXX")
+          trap 'rm -f "$seed_file"' EXIT
+          pubkey=$(PYTHONPATH=tools python3 - "$seed_file" <<'PYKEY'
+          import secrets, sys
+          from pathlib import Path
+          from flint_cli import _ed25519_public_key
+          seed = secrets.token_bytes(32)
+          Path(sys.argv[1]).write_bytes(seed)
+          print(_ed25519_public_key(seed).hex())
+          PYKEY
+          )
+          pixi run mojo build -D "FLINT_EMBEDDED_PLUGIN_PUBKEY=$pubkey" --target-accelerator apple-m1 /tmp/flint-macos-studio-game/src/main.mojo \
             -I src -I /tmp/flint-macos-studio-game/src -I /tmp/flint-macos-studio-game/.flint/packages \
             -O1 --fp-mode contract=off --Werror -o /tmp/flint-macos-studio-game/build/macos/flint-macos-studio-game
           python3 tools/flint_cli.py publish macos --project /tmp/flint-macos-studio-game --out /tmp/flint-macos-studio-pub --json
           APP_BIN="$(find /tmp/flint-macos-studio-pub -path '*.app/Contents/MacOS/*' -type f | head -n 1)"
           test -x "$APP_BIN"
+          # Sign the staged bytes after the publisher has rewritten Mach-O load paths.
+          PYTHONPATH=tools python3 - "$seed_file" "$(dirname "$APP_BIN")/../Frameworks/gameplay.dylib" <<'PYSIGN'
+          import hashlib, sys
+          from pathlib import Path
+          from flint_cli import _ed25519_sign
+          plugin = Path(sys.argv[2])
+          digest = hashlib.sha256(plugin.read_bytes()).digest()
+          signature = _ed25519_sign(Path(sys.argv[1]).read_bytes(), digest)
+          Path(str(plugin) + ".sig").write_text("ed25519:" + signature.hex() + "\n")
+          PYSIGN
           (cd /tmp && FLINT_HEADLESS=1 "$APP_BIN" --headless-smoke)
 
       - name: Upload macOS smoke artifacts
