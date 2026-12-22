@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<link rel="icon" href="data:,"><title>Flint Studio · Reality capture</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+*{box-sizing:border-box}body{margin:0;background:#13161a;color:#edf0f2;font:14px/1.5 system-ui,sans-serif;display:flex;flex-direction:column;height:100dvh}
+header{display:flex;gap:16px;align-items:center;padding:10px 18px;border-bottom:1px solid #353a40;background:#1b1f25;flex-wrap:wrap}
+header strong{font-size:17px}small,aside p{color:#acb5c0}small{margin-right:auto;font-size:13px}a{color:#93d8c5;text-decoration:none}a:hover{text-decoration:underline}
+button,select{padding:8px 12px;color:inherit;border:1px solid #454e57;background:#252b32;border-radius:6px;font:inherit;cursor:pointer}
+button:hover{border-color:#a3c7bd}button:disabled{opacity:.45;cursor:default}
+main{flex:auto;display:flex;min-height:0}
+#screen{flex:1;min-width:0;overflow:hidden}aside{width:min(325px,92vw);overflow-y:auto;background:#1b1f25;border-left:1px solid #353a40;padding:21px}
+h1{font:500 27px Georgia,serif;margin:0}aside button,select{width:100%;margin-top:10px}
+p{margin:9px 0 18px}#status:before{content:'●';color:#8ac4b2;margin-right:7px}
+#choose,#toggle{background:#b5edd9;color:#15332a;border-color:transparent;font-weight:600}
+#msg{color:#efce9f;overflow-wrap:anywhere}#detail{overflow-wrap:anywhere}
+progress{width:100%;accent-color:#9ae3c8}hr{border:0;border-top:1px solid #373d44;margin:23px 0}
+#links a{display:inline-block;margin:0 12px 8px 0}kbd{background:#30373e;padding:1px 6px;border-radius:4px}
+@media(max-width:700px){main{flex-direction:column}aside{width:100%;max-height:55vh}}
+
+#links a[href^="/review/"]{display:block;color:#152920;background:#a9e2ce;padding:10px 14px;border-radius:6px;margin:14px 0}
+#links p{font-size:13px;overflow-wrap:anywhere}
+button[hidden]{display:none}
+</style>
+<header><strong>Flint Studio</strong><small id="status">Starting display…</small>
+<a href="/reference/villa" target="_blank" rel="noopener">Nature Villa ↗</a>
+<a href="/reference/aspen?fixed&day" target="_blank" rel="noopener">Aspen Square ↗</a>
+<a href="/example"  target="_blank" rel="noopener">Farm ↗</a>
+<button id="full">Full screen</button><button id="toggle">Hide uploads</button></header>
+<main><div id="screen"></div>
+<aside id="side">
+<h1>Reality capture</h1>
+<p>Add original MP4 or MOV segments, photos and same-name SRT or GPX tracks. Optional files include camera.json and gcp_list.txt. Reselect files to resume.</p>
+<input id="files" type="file" hidden multiple accept=".jpg,.jpeg,.png,.tif,.tiff,.mp4,.mov,.srt,.gpx,.txt,.json">
+<select id="flight" aria-label="Flight"></select>
+<button id="choose">Upload photos or video</button>
+<p id="msg" role="status"></p>
+<progress id="progress" hidden></progress>
+<div id="detail"></div>
+<details id="saved" hidden><summary>Uploaded files</summary><div id="names" style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:130px;overflow:auto"></div></details>
+<button id="build" disabled>Build terrain</button>
+<button id="cancel" hidden>Cancel job</button>
+<div id="links"></div>
+<hr>
+<strong>Open the result</strong>
+<p>When the flight is ready, click the <b>↻</b> refresh icon in Studio’s Assets panel. Click the flight’s GLB once to place it, then press <kbd>F</kbd> to frame it. Scroll out for a wider view.</p>
+<p>ODX processes files on this workstation. Flights without GPS use approximate local coordinates. Ground heights are estimates. Check the model against known distances and elevations before measuring.</p>
+</aside></main>
+<script type="module">
+import RFB from '/core/rfb.js';
+const $=id=>document.getElementById(id);
+let rfb = new RFB($('screen'),'ws://'+location.host+'/live');
+rfb.scaleViewport=true;
+rfb.background='#101317';
+rfb.addEventListener('connect',()=>$('status').textContent='Connected');
+rfb.addEventListener('disconnect',()=>$('status').textContent='Disconnected · Check SSH and reload');
+$('full').onclick=()=>document.fullscreenElement?document.exitFullscreen():$('screen').requestFullscreen();
+$('toggle').onclick=()=>{$('side').hidden=!$('side').hidden;$('toggle').textContent=$('side').hidden?'Uploads':'Hide uploads'};
+let busy=false, flights=[], first=true;
+const select=$('flight'), choose=$('choose'), build=$('build'), input=$('files'), msg=$('msg');
+function render(){
+  let f=flights.find(x=>x.key===select.value);
+  select.disabled=busy;
+  choose.disabled=busy||!!f&&f.state!=='Uploading';
+  const retry=f&&['Interrupted','Failed','Cancelled'].includes(f.state);
+  build.disabled=busy||!f||!f.count||f.pending||(!retry&&f.state!=='Uploading');
+  build.textContent=retry?'Resume processing':'Build terrain';
+  $('cancel').hidden=f?.state!=='Processing';
+  $('detail').textContent=f?f.count+' files  ·  '+(f.state==='Uploading'?'Awaiting build':f.state):'Select files from your Mac to start a new flight.';
+  $('saved').hidden=!f||!f.count;
+  $('names').textContent=f?f.names.join('\n'):'';
+  $('links').replaceChildren();
+  if(!f)return;
+  if(f.pending)$('detail').textContent+=' · Incomplete upload';
+  if(f.state!=='Uploading'){
+    let p=document.createElement('p');
+    p.textContent=f.state==='Ready'?'In Assets • '+f.key+'.glb':[f.stage,f.last].filter(Boolean).join(' · ')||'Preparing inputs…';
+    $('links').append(p);
+    if(f.quality){
+      const note=document.createElement('p');
+      note.textContent=f.quality;
+      $('links').append(note);
+    }
+    const link=(url,title)=>{
+      const a=document.createElement('a');a.href=url;a.textContent=title;
+      a.target='_blank';a.rel='noopener';$('links').append(a);
+    };
+    if(f.state==='Ready'&&f.layers)link('/review/'+f.key,'Explore terrain and contours ↗');
+    for(const [k,title] of Object.entries(f.products))link('/file/'+f.key+'/'+k,title);
+  }
+}
+async function refresh(key=select.value){
+  const res=await fetch('/flights');if(!res.ok)throw Error('Check the SSH connection and reload.');
+  flights=await res.json();
+  if(first&&flights.length&&['Uploading','Processing'].includes(flights[0].state))key=flights[0].key;first=false;
+  if(!select.options.length||[...select.options].map(o=>o.value).join()!==['',...flights.map(f=>f.key)].join()){
+    select.replaceChildren(new Option('New flight',''),...flights.map(f=>new Option(f.key,f.key)));
+  }
+  select.value=key;render();
+}
+select.onchange=()=>{msg.textContent='';render()};
+async function post(path){
+  let res=await fetch(path,{method:'POST',headers:{'X-Flight':'1'}}),text=await res.text();
+  if(!res.ok)throw Error(text);return text;
+}
+async function upload(key,file,progress){
+  const chunk=8*1024*1024;
+  if(!file.size)throw Error('Empty input file');
+  for(let offset=0;offset<file.size;offset+=chunk){
+    const bytes=await file.slice(offset,offset+chunk).arrayBuffer();
+    const hash=await crypto.subtle.digest('SHA-256',bytes);
+    const digest=Array.from(new Uint8Array(hash),n=>n.toString(16).padStart(2,'0')).join('');
+    const query=new URLSearchParams({name:file.name,total:file.size,offset,digest});
+    async function send(body){
+      const response=await fetch('/upload/'+key+'?'+query,{method:'POST',headers:{'X-Flight':'1'},body});
+      if(!response.ok)throw Error(file.name+' · '+await response.text());
+      return response.status;
+    }
+    if(await send()===202)await send(bytes);
+    progress(offset+bytes.byteLength);
+  }
+}
+$('cancel').onclick=async()=>{
+  try{msg.textContent=await post('/cancel/'+select.value)}
+  catch(e){msg.textContent=e.message}
+};
+choose.onclick=()=>input.click();
+input.onchange=async()=>{
+  const list=[...input.files];if(!list.length)return;
+  let key=select.value, done=0,bar=$('progress');
+  busy=true;render();bar.hidden=false;bar.value=0;bar.max=list.reduce((s,f)=>s+f.size,0);
+  try{
+    if(!key)key=await post('/new');
+    for(let [i,file] of list.entries()){
+      msg.textContent=(i+1)+' of '+list.length+' · '+file.name;
+      await upload(key,file,n=>bar.value=done+n);done+=file.size;
+    }
+    msg.textContent='Upload complete. Add more files or start the build.';
+  }catch(e){msg.textContent=e.message}
+  finally{busy=false;bar.hidden=true;input.value='';await refresh(key)}
+};
+build.onclick=async()=>{
+  busy=true;render();msg.textContent='';
+  try{await post('/build/'+select.value)}catch(e){msg.textContent=e.message}
+  finally{busy=false;await refresh()}
+};
+await refresh();
+setInterval(()=>{if(!busy&&flights.some(x=>x.state==='Processing'))refresh().catch(e=>msg.textContent=e.message)},3500);
+</script></html>
