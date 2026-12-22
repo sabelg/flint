@@ -1,0 +1,185 @@
+name: Direct wasm32 SDK
+on:
+  workflow_dispatch:
+    inputs:
+      package_run:
+        description: 'Optional run ID from this branch to retest existing SDK and scene artifacts'
+        type: string
+        required: false
+      verify_host:
+        description: 'Host to retest when using an existing package run'
+        type: choice
+        default: all
+        options: [all, linux-x86_64, linux-arm64, macos-arm64]
+  push:
+    branches: [main, tweak-panel, 'codex/wasm32-sdk-*']
+    paths: &sources
+      - '.github/workflows/wasm32-*.yml'
+      - 'tools/*wasm*'
+      - 'tools/sketch_state.*'
+      - 'tools/sketch_web*'
+      - 'tools/sketch_runtime.js'
+      - 'tools/flint.sh'
+      - 'tools/flint_cli.py'
+      - 'docs/research/mojo-wasm/**'
+      - 'examples/sketches/learn/plate_gate/**'
+      - 'src/flint/sketch/**'
+      - 'tests/e2e_creative_3d/common/web_runtime_check.py'
+      - 'pixi.lock'
+  pull_request:
+    paths: *sources
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  check-producer:
+    if: ${{ inputs.package_run != '' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+      - name: Check the producer used the same branch and SDK inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRODUCER: ${{ inputs.package_run }}
+        run: |
+          [[ "$PRODUCER" =~ ^[0-9]+$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$PRODUCER" > "$RUNNER_TEMP/producer.json"
+          sha=$(jq -er --arg repo "$GITHUB_REPOSITORY" --arg branch "$GITHUB_REF_NAME" '
+            select(.head_repository.full_name == $repo and .head_branch == $branch
+              and .path == ".github/workflows/wasm32-sdk.yml" and (.event == "push" or .event == "workflow_dispatch"))
+            | .head_sha' "$RUNNER_TEMP/producer.json")
+          git diff --exit-code "$sha" HEAD -- tools/setup_wasm32.py tools/wasm32_sdk.py \
+            docs/research/mojo-wasm/upstream-wasm32.patch docs/research/mojo-wasm/direct_probe.mojo
+
+  scene:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: prefix-dev/setup-pixi@ba3bb36eb2066252b2363392b7739741bb777659
+        with:
+          run-install: false
+      - run: pixi install --locked
+      - name: Capture Plate and Gate using the headless sketch host
+        run: |
+          # The sketch host includes GPU kernels. Select their compile target on
+          # this GPU-less VM; the initial scene capture itself runs on the CPU.
+          export MOJO_PREFIX="$PWD/.pixi/envs/default"
+          export MODULAR_HOME="$MOJO_PREFIX/share/max" LD_LIBRARY_PATH="$MOJO_PREFIX/lib"
+          export MOJO="$RUNNER_TEMP/scene-mojo"
+          cat > "$MOJO" <<'SH'
+          #!/bin/sh
+          if [ "$1" = build ]; then
+            shift
+            exec "$MOJO_PREFIX/bin/mojo" build --target-accelerator sm_80 "$@"
+          fi
+          exec "$MOJO_PREFIX/bin/mojo" "$@"
+          SH
+          chmod +x "$MOJO"
+          bash tools/flint.sh sketch examples/sketches/learn/plate_gate/main.mojo --web-preview --out build/plate-gate.html
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: plate-gate-scene
+          path: build/plate-gate.html
+          if-no-files-found: error
+
+  package:
+    if: ${{ inputs.package_run == '' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [linux-x86_64, linux-arm64, macos-arm64]
+    runs-on: &native-runner ${{ fromJSON('{"linux-x86_64":"ubuntu-24.04","linux-arm64":"ubuntu-24.04-arm","macos-arm64":"macos-15"}')[matrix.host] }}
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - run: python3 tools/wasm32_sdk.py package
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: sdk-${{ matrix.host }}
+          path: build/wasm32-packages/*-${{ matrix.host }}.tar.gz*
+          compression-level: 0
+          if-no-files-found: error
+
+  verify:
+    needs: [package, scene, check-producer]
+    if: ${{ !cancelled() && needs.scene.result == 'success' && (inputs.package_run == '' || needs.check-producer.result == 'success') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        host: ${{ fromJSON(inputs.package_run && inputs.verify_host && inputs.verify_host != 'all' && format('["{0}"]', inputs.verify_host) || '["linux-x86_64","linux-arm64","macos-arm64"]') }}
+    runs-on: *native-runner
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.package_run || github.run_id }}
+          name: sdk-${{ matrix.host }}
+          path: packages
+      - name: Install and compile a probe before installing the reference toolchain
+        run: python3 tools/wasm32_sdk.py install packages/*-${{ matrix.host }}.tar.gz --prefix "$RUNNER_TEMP/Flint SDK"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
+          name: plate-gate-scene
+          path: captured
+      - uses: prefix-dev/setup-pixi@ba3bb36eb2066252b2363392b7739741bb777659
+        with:
+          run-install: false
+      - run: pixi install --locked
+      - name: Install the Linux software OpenGL driver and virtual display
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y xvfb xauth mesa-utils libgl1-mesa-dri libglx-mesa0 libegl-mesa0
+      - id: chrome
+        if: runner.os == 'Linux'
+        uses: browser-actions/setup-chrome@48ad923757ca74d66703209fe939badbdf80f2f4
+        with:
+          chrome-version: stable
+          install-dependencies: true
+      - id: firefox
+        if: runner.os == 'Linux'
+        uses: browser-actions/setup-firefox@0bc507ddf224827e3b1af68e014d5e42ab93e795
+      - if: runner.os == 'Linux'
+        uses: browser-actions/setup-geckodriver@78df1e66d20b8af6da82099a570868d171e5ad18
+        with:
+          geckodriver-version: '0.37.1'
+          token: ${{ github.token }}
+      - name: Compile both callbacks and compare input, storage and WebGL2 frames
+        env:
+          FLINT_BROWSER: ${{ steps.chrome.outputs.chrome-path }}
+          FLINT_FIREFOX: ${{ steps.firefox.outputs.firefox-path }}
+        run: |
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            export FLINT_BROWSER="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+            export FLINT_FIREFOX="/Applications/Firefox.app/Contents/MacOS/firefox"
+            "$FLINT_BROWSER" --version
+            "$FLINT_FIREFOX" --version
+            geckodriver --version
+          fi
+          export FLINT_WASM32_MOJO="$RUNNER_TEMP/Flint SDK/bin/mojo"
+          pixi exec --spec 'llvm-tools=20.1.8' -- bash -ec '
+            export FLINT_WASM_LLC="$(command -v llc)" FLINT_WASM_OPT="$(command -v opt)"
+            test -x "$FLINT_WASM_LLC"
+            display=()
+            if [[ "$RUNNER_OS" == Linux ]]; then
+              export LIBGL_ALWAYS_SOFTWARE=1 FLINT_FIREFOX_SOFTWARE_GL=1 GDK_BACKEND=x11
+              display=(xvfb-run -a -s "-screen 0 1280x1024x24 +extension GLX")
+              "${display[@]}" glxinfo -B
+            fi
+            "${display[@]}" python3 docs/research/mojo-wasm/verify_callback.py build/compare --scene-page captured/plate-gate.html'
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: browser-parity-${{ matrix.host }}
+          path: build/compare/parity.json
+          if-no-files-found: error

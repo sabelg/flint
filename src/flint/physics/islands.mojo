@@ -454,12 +454,14 @@ struct ConstraintGraph(Copyable, Movable):
     var colours: List[Int]
     var overflow: Int   # diagnostics: pairs in the overflow colour this tick
     var used: Int       # diagnostics: colours with a pair this tick
+    var _body_bits: List[UInt32]
 
     def __init__(out self):
         self.keys = List[Int]()
         self.colours = List[Int]()
         self.overflow = 0
         self.used = 0
+        self._body_bits = List[UInt32]()
 
     def clear(mut self):
         self.keys.clear()
@@ -493,7 +495,8 @@ struct ConstraintGraph(Copyable, Movable):
         same result."""
         var count = len(keys)
         var result = List[Int](length=count, fill=-1)
-        var body_bits = List[UInt32](length=rows, fill=0)
+        self._body_bits.clear()
+        self._body_bits.resize(rows, UInt32(0))
         # 1. Pairs kept from last tick claim their colour, if it is still free.
         for k in range(count):
             var colour = self.previous(keys[k])
@@ -502,13 +505,13 @@ struct ConstraintGraph(Copyable, Movable):
             var bit = UInt32(1) << UInt32(colour)
             var a = rows_a[k]
             var b = rows_b[k]
-            if (a >= 0 and (body_bits[a] & bit) != 0) or (b >= 0 and (body_bits[b] & bit) != 0):
+            if (a >= 0 and (self._body_bits[a] & bit) != 0) or (b >= 0 and (self._body_bits[b] & bit) != 0):
                 continue
             result[k] = colour
             if a >= 0:
-                body_bits[a] |= bit
+                self._body_bits[a] |= bit
             if b >= 0:
-                body_bits[b] |= bit
+                self._body_bits[b] |= bit
         # 2. The rest take the first free colour: pairs of two moving bodies
         # from colour 0 up, pairs with one moving body from the last down.
         var overflow = 0
@@ -519,9 +522,9 @@ struct ConstraintGraph(Copyable, Movable):
             var b = rows_b[k]
             var taken = UInt32(0)
             if a >= 0:
-                taken |= body_bits[a]
+                taken |= self._body_bits[a]
             if b >= 0:
-                taken |= body_bits[b]
+                taken |= self._body_bits[b]
             var colour = -1
             if a >= 0 and b >= 0:
                 for c in range(GRAPH_COLOURS):
@@ -542,11 +545,15 @@ struct ConstraintGraph(Copyable, Movable):
             result[k] = colour
             var bit = UInt32(1) << UInt32(colour)
             if a >= 0:
-                body_bits[a] |= bit
+                self._body_bits[a] |= bit
             if b >= 0:
-                body_bits[b] |= bit
-        self.keys = keys.copy()
-        self.colours = result.copy()
+                self._body_bits[b] |= bit
+        self.keys.clear()
+        for k in range(count):
+            self.keys.append(keys[k])
+        self.colours.clear()
+        for k in range(count):
+            self.colours.append(result[k])
         self.overflow = overflow
         var seen = UInt32(0)
         for colour in result:
@@ -575,3 +582,335 @@ struct ConstraintGraph(Copyable, Movable):
             self.colours.append(input.integer())
         if input.failed:
             raise Error("corrupted colour blob")
+
+    def assign_joint_colors_into(
+        mut self,
+        rows_a: List[Int],
+        rows_b: List[Int],
+        num_bodies: Int,
+        mut colors_out: List[Int],
+    ) -> Int:
+        """Zero-alloc graph-coloring of Joint or SixDofMotorJoint constraints into `GRAPH_COLOURS`
+        conflict-free batches (reusing `self._body_bits` and `colors_out` across ticks, #037)."""
+        var count = len(rows_a)
+        colors_out.clear()
+        colors_out.resize(count, OVERFLOW_COLOUR)
+        if count == 0:
+            return 0
+        self._body_bits.clear()
+        self._body_bits.resize(max(1, num_bodies), UInt32(0))
+        var seen = UInt32(0)
+        for k in range(count):
+            var a = rows_a[k]
+            var b = rows_b[k]
+            var dyn_a = a >= 0 and a < num_bodies
+            var dyn_b = b >= 0 and b < num_bodies
+            var taken = UInt32(0)
+            if dyn_a:
+                taken |= self._body_bits[a]
+            if dyn_b:
+                taken |= self._body_bits[b]
+            var chosen = -1
+            if dyn_a and dyn_b:
+                for c in range(GRAPH_COLOURS):
+                    if (taken & (UInt32(1) << UInt32(c))) == 0:
+                        chosen = c
+                        break
+            else:
+                var c = GRAPH_COLOURS - 1
+                while c >= 0:
+                    if (taken & (UInt32(1) << UInt32(c))) == 0:
+                        chosen = c
+                        break
+                    c -= 1
+            if chosen < 0:
+                colors_out[k] = OVERFLOW_COLOUR
+            else:
+                colors_out[k] = chosen
+                var bit = UInt32(1) << UInt32(chosen)
+                seen |= bit
+                if dyn_a:
+                    self._body_bits[a] |= bit
+                if dyn_b:
+                    self._body_bits[b] |= bit
+        var used = 0
+        for c in range(GRAPH_COLOURS):
+            if (seen & (UInt32(1) << UInt32(c))) != 0:
+                used += 1
+        return used
+
+    def assign_joint_colors(
+        mut self,
+        rows_a: List[Int],
+        rows_b: List[Int],
+        num_bodies: Int,
+    ) -> Tuple[List[Int], Int]:
+        """Graph-colors Joint or SixDofMotorJoint constraints into `GRAPH_COLOURS`
+        conflict-free batches (reusing `self._body_bits` scratch, #037)."""
+        var colors = List[Int]()
+        var used = self.assign_joint_colors_into(rows_a, rows_b, num_bodies, colors)
+        return (colors^, used)
+
+
+@fieldwise_init
+struct CcdToiEvent(Copyable, ImplicitlyCopyable, Movable):
+    """Time-of-impact CCD event stored in a per-island TOI min-heap."""
+    var toi: Float32
+    var mover_slot: Int
+    var obstacle_slot: Int
+    var point_x: Float32
+    var point_y: Float32
+    var point_z: Float32
+    var normal_x: Float32
+    var normal_y: Float32
+    var normal_z: Float32
+    var target_dx: Float32
+    var target_dy: Float32
+    var target_dz: Float32
+    var angular: Bool
+
+    @always_inline
+    def precedes(self, other: Self) -> Bool:
+        if self.toi != other.toi:
+            return self.toi < other.toi
+        if self.mover_slot != other.mover_slot:
+            return self.mover_slot < other.mover_slot
+        return self.obstacle_slot < other.obstacle_slot
+
+
+struct SolverIslandSlice(Copyable, Movable):
+    """A single disjoint connected component of dynamic solver bodies, contact manifolds,
+    standard joints, SixDofMotorJoints, and TOI-sorted CCD events that can run lock-free."""
+    var bodies: List[Int]
+    var manifolds: List[Int]
+    var joint_rows: List[Int]
+    var s6_entries: List[Int]
+    var ccd_toi_events: List[CcdToiEvent]
+
+    def __init__(out self):
+        self.bodies = List[Int]()
+        self.manifolds = List[Int]()
+        self.joint_rows = List[Int]()
+        self.s6_entries = List[Int]()
+        self.ccd_toi_events = List[CcdToiEvent]()
+
+    def clear(mut self):
+        """Clears slice entries while preserving internal list capacities for reuse (#037)."""
+        self.bodies.clear()
+        self.manifolds.clear()
+        self.joint_rows.clear()
+        self.s6_entries.clear()
+        self.ccd_toi_events.clear()
+
+    def push_ccd_event(mut self, ev: CcdToiEvent):
+        """Inserts `ev` into this island's binary min-heap ordered by earliest `(toi, mover, obstacle)`."""
+        var idx = len(self.ccd_toi_events)
+        self.ccd_toi_events.append(ev)
+        while idx > 0:
+            var parent = (idx - 1) >> 1
+            if self.ccd_toi_events[idx].precedes(self.ccd_toi_events[parent]):
+                var tmp = self.ccd_toi_events[parent]
+                self.ccd_toi_events[parent] = self.ccd_toi_events[idx]
+                self.ccd_toi_events[idx] = tmp
+                idx = parent
+            else:
+                break
+
+    def pop_min_ccd_event(mut self) -> CcdToiEvent:
+        """Pops and returns the earliest TOI CCD event from this island's min-heap."""
+        var n = len(self.ccd_toi_events)
+        var top = self.ccd_toi_events[0]
+        var last = self.ccd_toi_events.pop()
+        n -= 1
+        if n > 0:
+            self.ccd_toi_events[0] = last
+            var idx = 0
+            while True:
+                var left = (idx << 1) + 1
+                var right = left + 1
+                var smallest = idx
+                if left < n and self.ccd_toi_events[left].precedes(self.ccd_toi_events[smallest]):
+                    smallest = left
+                if right < n and self.ccd_toi_events[right].precedes(self.ccd_toi_events[smallest]):
+                    smallest = right
+                if smallest == idx:
+                    break
+                var tmp = self.ccd_toi_events[idx]
+                self.ccd_toi_events[idx] = self.ccd_toi_events[smallest]
+                self.ccd_toi_events[smallest] = tmp
+                idx = smallest
+        return top
+
+
+struct SolverIslandPartition(Copyable, Movable):
+    """Disjoint island partition built over active solver bodies, constraints, and TOI CCD events.
+    Persists pooled `SolverIslandSlice`s and union-find scratch across ticks for zero-alloc reuse (#037)."""
+    var islands: List[SolverIslandSlice]
+    var body_to_island: List[Int]
+    var _island_pool: List[SolverIslandSlice]
+    var _uf_parent: List[Int]
+    var _uf_rank: List[Int]
+    var _root_to_island: List[Int]
+
+    def __init__(out self):
+        self.islands = List[SolverIslandSlice]()
+        self.body_to_island = List[Int]()
+        self._island_pool = List[SolverIslandSlice]()
+        self._uf_parent = List[Int]()
+        self._uf_rank = List[Int]()
+        self._root_to_island = List[Int]()
+
+    def reset_for_reuse(mut self, num_bodies: Int):
+        """Recycles active island slices into `_island_pool` and resets `body_to_island` without reallocating (#037)."""
+        while len(self.islands) > 0:
+            var sl = self.islands.pop()
+            sl.clear()
+            self._island_pool.append(sl^)
+        self.body_to_island.clear()
+        self.body_to_island.resize(num_bodies, -1)
+
+    def push_ccd_event(mut self, ev: CcdToiEvent):
+        """Routes a CCD TOI event into the owning body's island min-heap."""
+        var isl = -1
+        if ev.mover_slot >= 0 and ev.mover_slot < len(self.body_to_island):
+            isl = self.body_to_island[ev.mover_slot]
+        if isl < 0 and ev.obstacle_slot >= 0 and ev.obstacle_slot < len(self.body_to_island):
+            isl = self.body_to_island[ev.obstacle_slot]
+        if isl >= 0 and isl < len(self.islands):
+            self.islands[isl].push_ccd_event(ev)
+
+
+def _uf_find(mut parent: List[Int], x_in: Int) -> Int:
+    var x = x_in
+    while parent[x] != x:
+        parent[x] = parent[parent[x]]
+        x = parent[x]
+    return x
+
+
+def _uf_union(mut parent: List[Int], mut rank: List[Int], a: Int, b: Int):
+    var ra = _uf_find(parent, a)
+    var rb = _uf_find(parent, b)
+    if ra == rb:
+        return
+    if rank[ra] < rank[rb]:
+        parent[ra] = rb
+    elif rank[ra] > rank[rb]:
+        parent[rb] = ra
+    else:
+        parent[rb] = ra
+        rank[ra] += 1
+
+
+def partition_solver_islands_into(
+    mut out: SolverIslandPartition,
+    num_bodies: Int,
+    body_moves: List[Bool],
+    contact_a: List[Int],
+    contact_b: List[Int],
+    joint_a: List[Int],
+    joint_b: List[Int],
+    s6_a: List[Int],
+    s6_b: List[Int],
+):
+    """Zero-alloc in-place island partitioning reusing `out`'s pooled slices & union-find buffers (#037)."""
+    var nb = max(0, num_bodies)
+    out.reset_for_reuse(nb)
+    if nb == 0:
+        return
+
+    out._uf_parent.clear()
+    out._uf_parent.resize(nb, 0)
+    out._uf_rank.clear()
+    out._uf_rank.resize(nb, 0)
+    out._root_to_island.clear()
+    out._root_to_island.resize(nb, -1)
+    for i in range(nb):
+        out._uf_parent[i] = i
+
+    for k in range(len(contact_a)):
+        var a = contact_a[k]
+        var b = contact_b[k]
+        if a >= 0 and a < nb and b >= 0 and b < nb:
+            if body_moves[a] and body_moves[b]:
+                _uf_union(out._uf_parent, out._uf_rank, a, b)
+
+    for k in range(len(joint_a)):
+        var a = joint_a[k]
+        var b = joint_b[k]
+        if a >= 0 and a < nb and b >= 0 and b < nb:
+            if body_moves[a] and body_moves[b]:
+                _uf_union(out._uf_parent, out._uf_rank, a, b)
+
+    for k in range(len(s6_a)):
+        var a = s6_a[k]
+        var b = s6_b[k]
+        if a >= 0 and a < nb and b >= 0 and b < nb:
+            if body_moves[a] and body_moves[b]:
+                _uf_union(out._uf_parent, out._uf_rank, a, b)
+
+    for i in range(nb):
+        if not body_moves[i]:
+            continue
+        var r = _uf_find(out._uf_parent, i)
+        var isl = out._root_to_island[r]
+        if isl < 0:
+            isl = len(out.islands)
+            out._root_to_island[r] = isl
+            if len(out._island_pool) > 0:
+                out.islands.append(out._island_pool.pop())
+            else:
+                out.islands.append(SolverIslandSlice())
+        out.body_to_island[i] = isl
+        out.islands[isl].bodies.append(i)
+
+    for k in range(len(contact_a)):
+        var a = contact_a[k]
+        var b = contact_b[k]
+        var isl = -1
+        if a >= 0 and a < nb and out.body_to_island[a] >= 0:
+            isl = out.body_to_island[a]
+        elif b >= 0 and b < nb and out.body_to_island[b] >= 0:
+            isl = out.body_to_island[b]
+        if isl >= 0:
+            out.islands[isl].manifolds.append(k)
+
+    for k in range(len(joint_a)):
+        var a = joint_a[k]
+        var b = joint_b[k]
+        var isl = -1
+        if a >= 0 and a < nb and out.body_to_island[a] >= 0:
+            isl = out.body_to_island[a]
+        elif b >= 0 and b < nb and out.body_to_island[b] >= 0:
+            isl = out.body_to_island[b]
+        if isl >= 0:
+            out.islands[isl].joint_rows.append(k)
+
+    for k in range(len(s6_a)):
+        var a = s6_a[k]
+        var b = s6_b[k]
+        var isl = -1
+        if a >= 0 and a < nb and out.body_to_island[a] >= 0:
+            isl = out.body_to_island[a]
+        elif b >= 0 and b < nb and out.body_to_island[b] >= 0:
+            isl = out.body_to_island[b]
+        if isl >= 0:
+            out.islands[isl].s6_entries.append(k)
+
+
+def partition_solver_islands(
+    num_bodies: Int,
+    body_moves: List[Bool],
+    contact_a: List[Int],
+    contact_b: List[Int],
+    joint_a: List[Int],
+    joint_b: List[Int],
+    s6_a: List[Int],
+    s6_b: List[Int],
+) -> SolverIslandPartition:
+    """Partitions active dynamic bodies and all contacts/joints/6-DOF joints into
+    independent islands via union-find. Every constraint touches bodies in at most one
+    island, so islands can run all physics substeps lock-free in parallel."""
+    var out = SolverIslandPartition()
+    partition_solver_islands_into(out, num_bodies, body_moves, contact_a, contact_b, joint_a, joint_b, s6_a, s6_b)
+    return out^

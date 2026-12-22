@@ -8,27 +8,38 @@ Implements:
    - Exact standing-wall `walkable_radius` cell-AABB clearance erosion + 8-neighbor open-ledge
      Chamfer distance erosion (`base_area` vs live `area`).
    - Spatial `(tx, tz)` `NavTile` partitioning with cached per-tile span lists, unlimited `Int32`
-     region IDs, greedy maximal coplanar convex rectangle decomposition, and incremental swap-pop
-     polygon & border-portal splicing for `< 0.25 ms` dynamic `NavObstacle` carving on large maps.
+     region IDs, and incremental swap-pop polygon & border-portal splicing for `< 0.25 ms` dynamic
+     `NavObstacle` carving on large maps.
+   - `NAV_POLY_CONTOUR` (default): per-tile Recast monotone regions (split by area) -> contour
+     tracing -> `max_simplification_error` / `max_edge_len` simplification -> ear clipping -> convex
+     merge up to `max_verts_per_poly`; `NAV_POLY_RECT`: legacy greedy coplanar rectangles (also the
+     per-region fallback when a contour fails to triangulate).
+   - Area ids per span/poly, `mark_area(NavConvexVolume)`, `area_flags`, and `NavQueryFilter`
+     (per-area costs, include/exclude flags, excluded areas) honoured by A* and nearest-poly queries.
 2. `OffMeshLink`s (`OFFMESH_JUMP`, `OFFMESH_DROP`, `OFFMESH_CLIMB`) integrated into A* search.
-3. Deterministic `MinHeap` binary-heap A* (`O(E log V)`) with portal-projected entry anchors +
+3. Deterministic binary-heap A* (`O(E log V)`), time-sliceable via `NavPathQuery`
+   (`begin_path_query` / `update_path_query(max_iters)` / `finish_path_query`), with portal-projected entry anchors +
    Mikko Mononen's Simple Stupid Funnel Algorithm (SSFA) + exact `NavPoly` portal-graph line-of-sight
    string-pulling producing taut Euclidean shortest paths.
 """
-from std.collections import List
+from std.collections import Dict, List
 from std.math import sqrt, abs, min, max, floor, isfinite
 from flint.core.math import Vec3, Quat
-from flint.core.detmath import det_cos
+from flint.core.detmath import det_cos, det_sin, PI
 from flint.core.detsort import MinHeap
 from flint.core.serial import float32_bits, BlobWriter, BlobReader, fourcc
 from flint.physics.narrowphase import get_box_axes
 from flint.physics.shapes_v5 import (
+    COMPOUND_CHILD_SPHERE,
+    COMPOUND_CHILD_CAPSULE,
     COMPOUND_CHILD_BOX,
     COMPOUND_CHILD_CONVEX,
 )
 from flint.physics.world import (
     PhysicsWorld,
     BODY_MOTION_DYNAMIC,
+    BODY_SHAPE_SPHERE,
+    BODY_SHAPE_CAPSULE,
     BODY_SHAPE_BOX,
     BODY_SHAPE_CONVEX_HULL,
     BODY_SHAPE_MESH_BVH8,
@@ -38,7 +49,12 @@ from flint.physics.world import (
 
 comptime NAV_DEG_TO_RAD: Float32 = 0.01745329252
 comptime NAVMESH_BLOB_TAG: UInt32 = fourcc("NAVM")
-comptime NAVMESH_BLOB_VERSION: Int = 1
+comptime NAVMESH_BLOB_VERSION: Int = 2
+# Maximum single-mesh rasterization grid resolution per horizontal axis (`w`, `d`) and `UInt16` vertical span range.
+# Worlds whose extent exceeds `NAV_MAX_GRID_DIM` cells at the requested `cell_size` (e.g. >256 m at 0.25 m)
+# automatically scale up `cell_size` (and `cell_height` for extreme vertical relief) so full perimeter geometry is preserved.
+comptime NAV_MAX_GRID_DIM: Int = 1024
+comptime NAV_MAX_HEIGHT_VOXELS: Int = 65500
 
 comptime OFFMESH_JUMP: UInt8 = 0
 comptime OFFMESH_DROP: UInt8 = 1
@@ -46,6 +62,23 @@ comptime OFFMESH_CLIMB: UInt8 = 2
 
 comptime OBSTACLE_BOX: UInt8 = 0
 comptime OBSTACLE_CYLINDER: UInt8 = 1
+
+# Polygon build modes (`NavMeshConfig.poly_mode`)
+comptime NAV_POLY_RECT: Int = 0  # legacy greedy voxel rectangles
+comptime NAV_POLY_CONTOUR: Int = 1  # Recast monotone regions -> traced contours -> simplified convex polys
+
+# Area ids (`CompactSpan.area`, `NavPoly.area`): 0 = unwalkable, 1 = default ground, 2..63 = user areas
+comptime NAV_AREA_NULL: UInt8 = 0
+comptime NAV_AREA_WALKABLE: UInt8 = 1
+comptime NAV_MAX_AREAS: Int = 64
+comptime NAV_FLAG_WALK: UInt16 = 1
+comptime NAV_FLAG_ALL: UInt16 = 0xFFFF
+
+# Sliced path query status
+comptime NAV_QUERY_IDLE: Int = 0
+comptime NAV_QUERY_IN_PROGRESS: Int = 1
+comptime NAV_QUERY_SUCCESS: Int = 2
+comptime NAV_QUERY_FAILED: Int = 3
 
 
 @always_inline
@@ -193,6 +226,7 @@ struct NavMeshConfig(Copyable, ImplicitlyCopyable, Movable):
     var min_region_cells: Int
     var tile_size: Int
     var max_verts_per_poly: Int
+    var poly_mode: Int
 
     def __init__(out self):
         self.cell_size = 0.25
@@ -206,6 +240,7 @@ struct NavMeshConfig(Copyable, ImplicitlyCopyable, Movable):
         self.min_region_cells = 3
         self.tile_size = 16
         self.max_verts_per_poly = 6
+        self.poly_mode = NAV_POLY_CONTOUR
 
 
 @fieldwise_init
@@ -301,6 +336,29 @@ struct NavObstacle(Copyable, ImplicitlyCopyable, Movable):
     def cylinder(id: Int, pos: Vec3, radius: Float32, half_height: Float32) -> Self:
         return Self(id, OBSTACLE_CYLINDER, pos, Quat(), Vec3(radius, half_height, radius), radius, half_height, True)
 
+    def world_aabb(self, pad: Float32 = 0.0) -> Tuple[Vec3, Vec3]:
+        var r = max(self.radius, self.half_extents.length()) + pad
+        var hy = max(self.half_height, self.half_extents.y) + pad
+        return (
+            Vec3(self.pos.x - r, self.pos.y - hy, self.pos.z - r),
+            Vec3(self.pos.x + r, self.pos.y + hy, self.pos.z + r),
+        )
+
+    def overlaps_point(self, p: Vec3, pad: Float32 = 0.0) -> Bool:
+        if not self.active:
+            return False
+        if self.shape == OBSTACLE_CYLINDER:
+            var dx = p.x - self.pos.x
+            var dz = p.z - self.pos.z
+            var r = self.radius + pad
+            return (dx * dx + dz * dz) <= r * r and abs(p.y - self.pos.y) <= self.half_height + pad
+        var local_p = self.rot.normalized().conjugate().rotate(p - self.pos)
+        return (
+            abs(local_p.x) <= self.half_extents.x + pad
+            and abs(local_p.y) <= self.half_extents.y + pad
+            and abs(local_p.z) <= self.half_extents.z + pad
+        )
+
 
 @fieldwise_init
 struct OffMeshLink(Copyable, ImplicitlyCopyable, Movable):
@@ -347,6 +405,8 @@ struct NavPoly(Copyable, Movable):
     var portal_right: List[Vec3]
     var area_cost: Float32
     var region_id: Int32
+    var area: UInt8
+    var base_area: UInt8
 
     def __init__(out self):
         self.verts = List[Vec3]()
@@ -358,6 +418,8 @@ struct NavPoly(Copyable, Movable):
         self.portal_right = List[Vec3]()
         self.area_cost = 1.0
         self.region_id = 0
+        self.area = NAV_AREA_WALKABLE
+        self.base_area = NAV_AREA_WALKABLE
 
     def sample_y(self, x: Float32, z: Float32) -> Float32:
         if abs(self.plane_n.y) > Float32(1.0e-4):
@@ -431,6 +493,8 @@ struct NavPath(Copyable, Movable):
     var poly_corridor: List[Int]
     var used_off_mesh_links: List[Int]
     var total_length: Float32
+    var link_waypoint_idx: List[Int]  # waypoint index where each used off-mesh link starts (link spans wp[i] -> wp[i+1])
+    var link_kinds: List[UInt8]
 
     def __init__(out self):
         self.found = False
@@ -438,6 +502,8 @@ struct NavPath(Copyable, Movable):
         self.poly_corridor = List[Int]()
         self.used_off_mesh_links = List[Int]()
         self.total_length = 0.0
+        self.link_waypoint_idx = List[Int]()
+        self.link_kinds = List[UInt8]()
 
 
 def _append_box_tris(
@@ -464,6 +530,124 @@ def _append_box_tris(
         var i0 = quads[q][0]; var i1 = quads[q][1]; var i2 = quads[q][2]; var i3 = quads[q][3]
         out_a.append(wv[i0]); out_b.append(wv[i1]); out_c.append(wv[i2])
         out_a.append(wv[i0]); out_b.append(wv[i2]); out_c.append(wv[i3])
+
+
+def _append_sphere_tris(
+    pos: Vec3, rot: Quat, radius: Float32,
+    mut out_a: List[Vec3], mut out_b: List[Vec3], mut out_c: List[Vec3],
+):
+    var r = max(Float32(0.01), radius) if isfinite(radius) else Float32(0.5)
+    comptime SLICES: Int = 12
+    comptime STACKS: Int = 6
+    var ring_cos = List[Float32](capacity=SLICES)
+    var ring_sin = List[Float32](capacity=SLICES)
+    var two_pi = Float32(2.0) * PI
+    for k in range(SLICES):
+        var theta = two_pi * Float32(k) / Float32(SLICES)
+        ring_cos.append(det_cos(theta))
+        ring_sin.append(det_sin(theta))
+
+    var bot = pos + rot.rotate(Vec3(Float32(0.0), -r, Float32(0.0)))
+    var top = pos + rot.rotate(Vec3(Float32(0.0), r, Float32(0.0)))
+
+    var prev_ring = List[Vec3](capacity=SLICES)
+    var cur_ring = List[Vec3](capacity=SLICES)
+    var half_pi = PI * Float32(0.5)
+    for s in range(1, STACKS):
+        var phi = -half_pi + PI * Float32(s) / Float32(STACKS)
+        var y = r * det_sin(phi)
+        var rr = r * det_cos(phi)
+        cur_ring.clear()
+        for k in range(SLICES):
+            cur_ring.append(pos + rot.rotate(Vec3(rr * ring_cos[k], y, rr * ring_sin[k])))
+        if s == 1:
+            for k in range(SLICES):
+                var kn = (k + 1) % SLICES
+                out_a.append(bot)
+                out_b.append(cur_ring[k])
+                out_c.append(cur_ring[kn])
+        else:
+            for k in range(SLICES):
+                var kn = (k + 1) % SLICES
+                out_a.append(prev_ring[k])
+                out_b.append(cur_ring[k])
+                out_c.append(cur_ring[kn])
+                out_a.append(prev_ring[k])
+                out_b.append(cur_ring[kn])
+                out_c.append(prev_ring[kn])
+        prev_ring = cur_ring.copy()
+
+    for k in range(SLICES):
+        var kn = (k + 1) % SLICES
+        out_a.append(top)
+        out_b.append(prev_ring[kn])
+        out_c.append(prev_ring[k])
+
+
+def _append_capsule_tris(
+    pos: Vec3, rot: Quat, radius: Float32, half_height: Float32,
+    mut out_a: List[Vec3], mut out_b: List[Vec3], mut out_c: List[Vec3],
+):
+    var r = max(Float32(0.01), radius) if isfinite(radius) else Float32(0.5)
+    var hh = max(Float32(0.0), half_height) if isfinite(half_height) else Float32(0.5)
+    if hh <= Float32(1.0e-5):
+        _append_sphere_tris(pos, rot, r, out_a, out_b, out_c)
+        return
+    comptime SLICES: Int = 12
+    comptime HEMI_STACKS: Int = 3
+    var ring_cos = List[Float32](capacity=SLICES)
+    var ring_sin = List[Float32](capacity=SLICES)
+    var two_pi = Float32(2.0) * PI
+    for k in range(SLICES):
+        var theta = two_pi * Float32(k) / Float32(SLICES)
+        ring_cos.append(det_cos(theta))
+        ring_sin.append(det_sin(theta))
+
+    var half_pi = PI * Float32(0.5)
+    var ring_ys = List[Float32](capacity=HEMI_STACKS * 2)
+    var ring_rs = List[Float32](capacity=HEMI_STACKS * 2)
+    for s in range(1, HEMI_STACKS + 1):
+        var phi = -half_pi + half_pi * Float32(s) / Float32(HEMI_STACKS)
+        ring_ys.append(-hh + r * det_sin(phi))
+        ring_rs.append(r * det_cos(phi))
+    for s in range(0, HEMI_STACKS):
+        var phi = half_pi * Float32(s) / Float32(HEMI_STACKS)
+        ring_ys.append(hh + r * det_sin(phi))
+        ring_rs.append(r * det_cos(phi))
+
+    var bot = pos + rot.rotate(Vec3(Float32(0.0), -(hh + r), Float32(0.0)))
+    var top = pos + rot.rotate(Vec3(Float32(0.0), hh + r, Float32(0.0)))
+
+    var prev_ring = List[Vec3](capacity=SLICES)
+    var cur_ring = List[Vec3](capacity=SLICES)
+    for ri in range(len(ring_ys)):
+        var y = ring_ys[ri]
+        var rr = ring_rs[ri]
+        cur_ring.clear()
+        for k in range(SLICES):
+            cur_ring.append(pos + rot.rotate(Vec3(rr * ring_cos[k], y, rr * ring_sin[k])))
+        if ri == 0:
+            for k in range(SLICES):
+                var kn = (k + 1) % SLICES
+                out_a.append(bot)
+                out_b.append(cur_ring[k])
+                out_c.append(cur_ring[kn])
+        else:
+            for k in range(SLICES):
+                var kn = (k + 1) % SLICES
+                out_a.append(prev_ring[k])
+                out_b.append(cur_ring[k])
+                out_c.append(cur_ring[kn])
+                out_a.append(prev_ring[k])
+                out_b.append(cur_ring[kn])
+                out_c.append(prev_ring[kn])
+        prev_ring = cur_ring.copy()
+
+    for k in range(SLICES):
+        var kn = (k + 1) % SLICES
+        out_a.append(top)
+        out_b.append(prev_ring[kn])
+        out_c.append(prev_ring[k])
 
 
 def _clip_poly_axis_xz(poly: List[Vec3], axis_is_z: Bool, bound: Float32, keep_ge: Bool) -> List[Vec3]:
@@ -558,6 +742,469 @@ def _portal_best_crossing_xz(p_from: Vec3, p_goal: Vec3, l_pt: Vec3, r_pt: Vec3)
     return l_pt + (r_pt - l_pt) * max(Float32(0.02), min(Float32(0.98), u_proj))
 
 
+# =========================================================================
+# Areas, Query Filters & Convex Area Volumes
+# =========================================================================
+
+struct NavConvexVolume(Copyable, Movable):
+    """Convex XZ prism (`verts` in any winding, `[hmin, hmax]` world Y band) that stamps `area`
+    onto every walkable span whose cell centre lies inside it (Recast `rcMarkConvexPolyArea`)."""
+    var verts: List[Vec3]
+    var hmin: Float32
+    var hmax: Float32
+    var area: UInt8
+
+    def __init__(out self, verts: List[Vec3], hmin: Float32, hmax: Float32, area: UInt8):
+        self.verts = verts.copy()
+        self.hmin = hmin
+        self.hmax = hmax
+        self.area = area
+
+    @staticmethod
+    def box(lo: Vec3, hi: Vec3, area: UInt8) -> NavConvexVolume:
+        var v = List[Vec3]()
+        v.append(Vec3(lo.x, lo.y, lo.z))
+        v.append(Vec3(hi.x, lo.y, lo.z))
+        v.append(Vec3(hi.x, lo.y, hi.z))
+        v.append(Vec3(lo.x, lo.y, hi.z))
+        return NavConvexVolume(v, lo.y, hi.y, area)
+
+    def world_aabb(self) -> Tuple[Vec3, Vec3]:
+        if len(self.verts) == 0:
+            return (Vec3(), Vec3())
+        var minx = self.verts[0].x
+        var maxx = self.verts[0].x
+        var minz = self.verts[0].z
+        var maxz = self.verts[0].z
+        for i in range(1, len(self.verts)):
+            minx = min(minx, self.verts[i].x)
+            maxx = max(maxx, self.verts[i].x)
+            minz = min(minz, self.verts[i].z)
+            maxz = max(maxz, self.verts[i].z)
+        return (Vec3(minx, self.hmin, minz), Vec3(maxx, self.hmax, maxz))
+
+    def contains_point(self, p: Vec3) -> Bool:
+        return p.y >= self.hmin and p.y <= self.hmax and self.contains_xz(p.x, p.z)
+
+    def contains_xz(self, x: Float32, z: Float32) -> Bool:
+        var n = len(self.verts)
+        if n < 3:
+            return False
+        var pos_cnt = 0
+        var neg_cnt = 0
+        for i in range(n):
+            var a = self.verts[i]
+            var b = self.verts[(i + 1) % n]
+            var c = (b.x - a.x) * (z - a.z) - (b.z - a.z) * (x - a.x)
+            if c > Float32(0.0):
+                pos_cnt += 1
+            elif c < Float32(0.0):
+                neg_cnt += 1
+        return pos_cnt == 0 or neg_cnt == 0
+
+
+struct NavQueryFilter(Copyable, ImplicitlyCopyable, Movable):
+    """Detour-style query filter: per-area traversal cost multipliers, poly-flag include/exclude masks
+    (flags come from `NavMesh.area_flags[area]`), and an explicit excluded-area bitmask."""
+    var area_cost: SIMD[DType.float32, 64]
+    var include_flags: UInt16
+    var exclude_flags: UInt16
+    var excluded_areas: UInt64
+
+    def __init__(out self):
+        self.area_cost = SIMD[DType.float32, 64](1.0)
+        self.include_flags = NAV_FLAG_ALL
+        self.exclude_flags = 0
+        self.excluded_areas = 0
+
+    def set_area_cost(mut self, area: Int, cost: Float32):
+        if area >= 0 and area < NAV_MAX_AREAS and isfinite(cost):
+            self.area_cost[area] = max(Float32(0.01), cost)
+
+    def exclude_area(mut self, area: Int, excluded: Bool = True):
+        if area < 0 or area >= NAV_MAX_AREAS:
+            return
+        var bit = UInt64(1) << UInt64(area)
+        if excluded:
+            self.excluded_areas |= bit
+        else:
+            self.excluded_areas &= ~bit
+
+    @always_inline
+    def cost(self, area: UInt8) -> Float32:
+        return self.area_cost[Int(area) & 63]
+
+    @always_inline
+    def passes(self, area: UInt8, flags: UInt16) -> Bool:
+        if (self.excluded_areas >> UInt64(Int(area) & 63)) & 1 != 0:
+            return False
+        return (flags & self.include_flags) != 0 and (flags & self.exclude_flags) == 0
+
+    def is_uniform(self) -> Bool:
+        """True when every area costs 1 and nothing is excluded (corridor-free LOS smoothing is then exact)."""
+        if self.excluded_areas != 0 or self.exclude_flags != 0 or self.include_flags != NAV_FLAG_ALL:
+            return False
+        for a in range(NAV_MAX_AREAS):
+            if self.area_cost[a] != Float32(1.0):
+                return False
+        return True
+
+
+@fieldwise_init
+struct _NavAStarNode(Copyable, ImplicitlyCopyable, Movable):
+    """Sparse per-visited-polygon A* scratch entry (O(visited) memory instead of O(N_polys))."""
+    var poly_id: Int
+    var g_score: Float32
+    var f_score: Float32
+    var entry_pt: Vec3
+    var came_from: Int
+    var came_link: Int
+    var closed: Bool
+
+
+struct NavPathQuery(Copyable, Movable):
+    """Time-sliced A* query state (`NavMesh.begin_path_query` / `update_path_query` / `finish_path_query`).
+    Uses sparse O(visited) scratch storage and per-tile carved-epoch checks so carving unrelated
+    tiles never aborts in-flight queries."""
+    var status: Int
+    var filter: NavQueryFilter
+    var start_poly: Int
+    var goal_poly: Int
+    var start_snapped: Vec3
+    var goal_snapped: Vec3
+    var nodes: List[_NavAStarNode]
+    var poly_to_node: Dict[Int, Int]
+    var touched_tiles: Dict[Int, Bool]
+    var heap: MinHeap[Int, Int]
+    var epoch: Int
+    var topology_epoch: Int
+    var iterations: Int
+    var slices: Int
+
+    def __init__(out self):
+        self.status = NAV_QUERY_IDLE
+        self.filter = NavQueryFilter()
+        self.start_poly = -1
+        self.goal_poly = -1
+        self.start_snapped = Vec3()
+        self.goal_snapped = Vec3()
+        self.nodes = List[_NavAStarNode]()
+        self.poly_to_node = Dict[Int, Int]()
+        self.touched_tiles = Dict[Int, Bool]()
+        self.heap = MinHeap[Int, Int]()
+        self.epoch = -1
+        self.topology_epoch = -1
+        self.iterations = 0
+        self.slices = 0
+
+    @always_inline
+    def _get_or_add_node(mut self, poly_id: Int) -> Int:
+        var hit = self.poly_to_node.get(poly_id)
+        if hit:
+            return hit.value()
+        var idx = len(self.nodes)
+        self.nodes.append(
+            _NavAStarNode(poly_id, Float32(1.0e30), Float32(1.0e30), Vec3(), -1, -1, False)
+        )
+        self.poly_to_node[poly_id] = idx
+        return idx
+
+    @always_inline
+    def visited_node_count(self) -> Int:
+        """Number of sparse A* nodes allocated (O(visited) instead of O(N_polys))."""
+        return len(self.nodes)
+
+    @always_inline
+    def in_progress(self) -> Bool:
+        return self.status == NAV_QUERY_IN_PROGRESS
+
+    @always_inline
+    def done(self) -> Bool:
+        return self.status == NAV_QUERY_SUCCESS or self.status == NAV_QUERY_FAILED
+
+
+# =========================================================================
+# Recast contour helpers (integer cell-corner coordinates, exact predicates)
+# =========================================================================
+
+comptime _NAV_EDGE_SAME: Int = 1 << 40
+
+
+@always_inline
+def _nav_cross_i(ax: Int, az: Int, bx: Int, bz: Int, cx: Int, cz: Int) -> Int:
+    return (bx - ax) * (cz - az) - (bz - az) * (cx - ax)
+
+
+def _nav_seg_dist2_i(px: Int, pz: Int, ax: Int, az: Int, bx: Int, bz: Int) -> Float32:
+    return _pt_seg_dist2_xz(Float32(px), Float32(pz), Float32(ax), Float32(az), Float32(bx), Float32(bz))
+
+
+def _nav_simplify_contour(
+    rx: List[Int], rz: List[Int], rcode: List[Int], max_err_cells: Float32, max_edge_cells: Float32
+) -> List[Int]:
+    """Recast `simplifyContour`: keeps every vertex where the neighbour code changes (region portals,
+    tile-border sides), Douglas-Peucker refines every run to `max_err_cells` (in canonical
+    lexicographic order, so shared portal chains stay identical on both sides and area borders keep
+    their shape), then splits wall edges longer than `max_edge_cells`. Returns raw-contour indices."""
+    var n = len(rx)
+    var simp = List[Int]()
+    if n < 3:
+        return simp^
+    for i in range(n):
+        if rcode[i] != rcode[(i + 1) % n]:
+            simp.append(i)
+    if len(simp) == 0:
+        var ll = 0
+        var ur = 0
+        for i in range(1, n):
+            if rx[i] < rx[ll] or (rx[i] == rx[ll] and rz[i] < rz[ll]):
+                ll = i
+            if rx[i] > rx[ur] or (rx[i] == rx[ur] and rz[i] > rz[ur]):
+                ur = i
+        if ll == ur:
+            return simp^
+        simp.append(min(ll, ur))
+        simp.append(max(ll, ur))
+
+    var err2 = max_err_cells * max_err_cells
+    var i = 0
+    var guard = 0
+    while i < len(simp) and guard < n * 4 + 16:
+        guard += 1
+        var ii = (i + 1) % len(simp)
+        var a = simp[i]
+        var b = simp[ii]
+        var maxd = Float32(0.0)
+        var maxi = -1
+        # Lexicographic traversal order so both regions sharing a portal chain refine it identically
+        var ax = rx[a]
+        var az = rz[a]
+        var bx = rx[b]
+        var bz = rz[b]
+        var ci: Int
+        var endi: Int
+        var cinc: Int
+        if bx > ax or (bx == ax and bz > az):
+            cinc = 1
+            ci = (a + 1) % n
+            endi = b
+        else:
+            cinc = n - 1
+            ci = (b + n - 1) % n
+            endi = a
+            var tx = ax
+            ax = bx
+            bx = tx
+            var tz = az
+            az = bz
+            bz = tz
+        while ci != endi:
+            var d = _nav_seg_dist2_i(rx[ci], rz[ci], ax, az, bx, bz)
+            if d > maxd:
+                maxd = d
+                maxi = ci
+            ci = (ci + cinc) % n
+        if maxi >= 0 and maxd > err2:
+            simp.insert(i + 1, maxi)
+        else:
+            i += 1
+
+    if max_edge_cells > Float32(0.0):
+        var me2 = max_edge_cells * max_edge_cells
+        i = 0
+        guard = 0
+        while i < len(simp) and guard < n * 4 + 16:
+            guard += 1
+            var ii = (i + 1) % len(simp)
+            var a = simp[i]
+            var b = simp[ii]
+            if rcode[(a + 1) % n] == 0:
+                var dx = Float32(rx[b] - rx[a])
+                var dz = Float32(rz[b] - rz[a])
+                var cnt = (b - a + n) % n
+                if dx * dx + dz * dz > me2 and cnt > 1:
+                    simp.insert(i + 1, (a + cnt // 2) % n)
+                    continue
+            i += 1
+    return simp^
+
+
+def _nav_remove_degenerate(mut px: List[Int], mut pz: List[Int], mut py: List[Int]):
+    """Drops duplicate and collinear (incl. zero-area spike) vertices of a closed polygon."""
+    var changed = True
+    while changed and len(px) >= 3:
+        changed = False
+        var n = len(px)
+        for i in range(n):
+            var a = (i + n - 1) % n
+            var c = (i + 1) % n
+            var dup = px[i] == px[c] and pz[i] == pz[c]
+            if dup or _nav_cross_i(px[a], pz[a], px[i], pz[i], px[c], pz[c]) == 0:
+                _ = px.pop(i)
+                _ = pz.pop(i)
+                _ = py.pop(i)
+                changed = True
+                break
+
+
+def _nav_triangulate(px: List[Int], pz: List[Int]) -> List[Int]:
+    """Ear-clipping (shortest-diagonal ear first) of a simple CCW polygon; empty list on failure."""
+    var tris = List[Int]()
+    var n = len(px)
+    if n < 3:
+        return tris^
+    var idx = List[Int](capacity=n)
+    for i in range(n):
+        idx.append(i)
+    var guard = 0
+    while len(idx) > 3 and guard < n * n + 8:
+        guard += 1
+        var m = len(idx)
+        # Drop vertices that became collinear after earlier ear removals
+        var removed = False
+        for k in range(m):
+            var a = idx[(k + m - 1) % m]
+            var b = idx[k]
+            var c = idx[(k + 1) % m]
+            if _nav_cross_i(px[a], pz[a], px[b], pz[b], px[c], pz[c]) == 0:
+                _ = idx.pop(k)
+                removed = True
+                break
+        if removed:
+            continue
+        var best = -1
+        var best_len = Int(1) << 60
+        for k in range(m):
+            var a = idx[(k + m - 1) % m]
+            var b = idx[k]
+            var c = idx[(k + 1) % m]
+            if _nav_cross_i(px[a], pz[a], px[b], pz[b], px[c], pz[c]) <= 0:
+                continue
+            var ok = True
+            for t in range(m):
+                var v = idx[t]
+                if v == a or v == b or v == c:
+                    continue
+                if (px[v] == px[a] and pz[v] == pz[a]) or (px[v] == px[b] and pz[v] == pz[b]) or (px[v] == px[c] and pz[v] == pz[c]):
+                    continue
+                if (
+                    _nav_cross_i(px[a], pz[a], px[b], pz[b], px[v], pz[v]) >= 0
+                    and _nav_cross_i(px[b], pz[b], px[c], pz[c], px[v], pz[v]) >= 0
+                    and _nav_cross_i(px[c], pz[c], px[a], pz[a], px[v], pz[v]) >= 0
+                ):
+                    ok = False
+                    break
+            if ok:
+                var dx = px[c] - px[a]
+                var dz = pz[c] - pz[a]
+                var dl = dx * dx + dz * dz
+                if dl < best_len:
+                    best_len = dl
+                    best = k
+        if best < 0:
+            return List[Int]()
+        var mm = len(idx)
+        tris.append(idx[(best + mm - 1) % mm])
+        tris.append(idx[best])
+        tris.append(idx[(best + 1) % mm])
+        _ = idx.pop(best)
+    if len(idx) == 3:
+        if _nav_cross_i(px[idx[0]], pz[idx[0]], px[idx[1]], pz[idx[1]], px[idx[2]], pz[idx[2]]) > 0:
+            tris.append(idx[0])
+            tris.append(idx[1])
+            tris.append(idx[2])
+    elif len(idx) > 3:
+        return List[Int]()
+    return tris^
+
+
+def _nav_merge_value(px: List[Int], pz: List[Int], pa: List[Int], pb: List[Int], nvp: Int) -> Tuple[Int, Int, Int]:
+    """Recast `getPolyMergeValue`: squared shared-edge length if `pa ∪ pb` stays convex with `<= nvp` verts."""
+    var na = len(pa)
+    var nb = len(pb)
+    if na + nb - 2 > nvp:
+        return (-1, -1, -1)
+    var ea = -1
+    var eb = -1
+    for i in range(na):
+        var u = pa[i]
+        var w = pa[(i + 1) % na]
+        for j in range(nb):
+            if pb[j] == w and pb[(j + 1) % nb] == u:
+                ea = i
+                eb = j
+                break
+        if ea >= 0:
+            break
+    if ea < 0:
+        return (-1, -1, -1)
+    var u = pa[ea]
+    var w = pa[(ea + 1) % na]
+    var a_prev = pa[(ea + na - 1) % na]
+    var b_next = pb[(eb + 2) % nb]
+    if _nav_cross_i(px[a_prev], pz[a_prev], px[u], pz[u], px[b_next], pz[b_next]) <= 0:
+        return (-1, -1, -1)
+    var b_prev = pb[(eb + nb - 1) % nb]
+    var a_next = pa[(ea + 2) % na]
+    if _nav_cross_i(px[b_prev], pz[b_prev], px[w], pz[w], px[a_next], pz[a_next]) <= 0:
+        return (-1, -1, -1)
+    var dx = px[w] - px[u]
+    var dz = pz[w] - pz[u]
+    return (dx * dx + dz * dz, ea, eb)
+
+
+def _nav_merge_polys(px: List[Int], pz: List[Int], tris: List[Int], nvp: Int) -> List[List[Int]]:
+    """Greedy longest-shared-edge convex merge of triangles into polygons of at most `nvp` vertices."""
+    var polys = List[List[Int]]()
+    var nt = len(tris) // 3
+    for t in range(nt):
+        var p = List[Int]()
+        p.append(tris[t * 3 + 0])
+        p.append(tris[t * 3 + 1])
+        p.append(tris[t * 3 + 2])
+        polys.append(p^)
+    if nvp <= 3:
+        return polys^
+    var guard = 0
+    while len(polys) > 1 and guard < nt + 4:
+        guard += 1
+        var best_v = 0
+        var bi = -1
+        var bj = -1
+        var bea = -1
+        var beb = -1
+        for i in range(len(polys)):
+            for j in range(i + 1, len(polys)):
+                var r = _nav_merge_value(px, pz, polys[i], polys[j], nvp)
+                if r[0] > best_v:
+                    best_v = r[0]
+                    bi = i
+                    bj = j
+                    bea = r[1]
+                    beb = r[2]
+        if bi < 0:
+            break
+        var merged = List[Int]()
+        var na = len(polys[bi])
+        var nb = len(polys[bj])
+        for k in range(na):
+            merged.append(polys[bi][(bea + 1 + k) % na])
+        for k in range(nb - 2):
+            merged.append(polys[bj][(beb + 2 + k) % nb])
+        polys[bi] = merged^
+        var last = len(polys) - 1
+        if bj != last:
+            polys[bj] = polys[last].copy()
+        _ = polys.pop()
+    return polys^
+
+
+@always_inline
+def _pack_sparse_tile_key(tx: Int, tz: Int) -> Int64:
+    """Packs signed 32-bit `(tx, tz)` tile coordinates into a collision-free 64-bit hash key."""
+    return (Int64(tx) << Int64(32)) | (Int64(tz) & Int64(0xFFFFFFFF))
+
+
 struct NavMesh(Copyable, Movable):
     var cfg: NavMeshConfig
     var chf: CompactHeightfield
@@ -565,11 +1212,21 @@ struct NavMesh(Copyable, Movable):
     var tiles_z: Int
     var tile_size: Int
     var tiles: List[NavTile]
+    var tile_epochs: List[Int]
+    var sparse_tile_mode: Bool
+    var sparse_tile_world_size: Float32
+    var sparse_tile_map: Dict[Int64, Int]
     var polys: List[NavPoly]
     var poly_owner_tile: List[Int]
     var next_region_id: Int32
     var obstacles: List[NavObstacle]
     var off_mesh_links: List[OffMeshLink]
+    var off_mesh_id_to_slot: Dict[Int, Int]
+    var off_mesh_by_poly: Dict[Int, List[Int]]
+    var area_flags: SIMD[DType.uint16, 64]
+    var area_volumes: List[NavConvexVolume]
+    var epoch: Int  # bumped on every (re)build / carve / area mark
+    var topology_epoch: Int  # bumped only on full rebuilds / link-table structural mutations
 
     def __init__(out self, cfg: NavMeshConfig = NavMeshConfig()):
         self.cfg = cfg
@@ -578,11 +1235,74 @@ struct NavMesh(Copyable, Movable):
         self.tiles_z = 0
         self.tile_size = max(8, cfg.tile_size)
         self.tiles = List[NavTile]()
+        self.tile_epochs = List[Int]()
+        self.sparse_tile_mode = False
+        self.sparse_tile_world_size = Float32(0.0)
+        self.sparse_tile_map = Dict[Int64, Int]()
         self.polys = List[NavPoly]()
         self.poly_owner_tile = List[Int]()
         self.next_region_id = 1
         self.obstacles = List[NavObstacle]()
         self.off_mesh_links = List[OffMeshLink]()
+        self.off_mesh_id_to_slot = Dict[Int, Int]()
+        self.off_mesh_by_poly = Dict[Int, List[Int]]()
+        self.area_flags = SIMD[DType.uint16, 64](NAV_FLAG_WALK)
+        self.area_flags[0] = 0
+        self.area_volumes = List[NavConvexVolume]()
+        self.epoch = 0
+        self.topology_epoch = 0
+
+    def clear_sparse_tiles(mut self, tile_world_size: Float32 = Float32(0.0)):
+        """Resets sparse `(tx, tz)` spatial hash indexing for streamed open-world tiles."""
+        self.tiles.clear()
+        self.tile_epochs.clear()
+        self.sparse_tile_map.clear()
+        self.tiles_x = 0
+        self.tiles_z = 0
+        self.sparse_tile_mode = tile_world_size > Float32(1.0e-5)
+        self.sparse_tile_world_size = max(Float32(0.0), tile_world_size)
+
+    def set_sparse_tile(mut self, tx: Int, tz: Int, poly_ids: List[Int]):
+        """Inserts or replaces a single `(tx, tz)` tile entry in the O(1) sparse hash table,
+        snapshotting each polygon's pre-carve `base_area`."""
+        for k in range(len(poly_ids)):
+            var pid = poly_ids[k]
+            if pid >= 0 and pid < len(self.polys):
+                if self.polys[pid].area != NAV_AREA_NULL and self.polys[pid].base_area == NAV_AREA_WALKABLE:
+                    self.polys[pid].base_area = self.polys[pid].area
+        var key = _pack_sparse_tile_key(tx, tz)
+        var existing = self.sparse_tile_map.get(key)
+        var slot: Int
+        if existing and existing.value() >= 0 and existing.value() < len(self.tiles):
+            slot = existing.value()
+            self.tiles[slot].tx = tx
+            self.tiles[slot].tz = tz
+            self.tiles[slot].poly_ids = poly_ids.copy()
+        else:
+            var t = NavTile(tx, tz, 0, 0, 0, 0)
+            t.poly_ids = poly_ids.copy()
+            slot = len(self.tiles)
+            self.tiles.append(t^)
+            self.sparse_tile_map[key] = slot
+        self.epoch += 1
+        if len(self.tile_epochs) < len(self.tiles):
+            self.tile_epochs.resize(len(self.tiles), 0)
+        self.tile_epochs[slot] = self.epoch
+        if len(self.poly_owner_tile) < len(self.polys):
+            self.poly_owner_tile.resize(len(self.polys), -1)
+        for k in range(len(poly_ids)):
+            var pid = poly_ids[k]
+            if pid >= 0 and pid < len(self.poly_owner_tile):
+                self.poly_owner_tile[pid] = slot
+
+    def find_sparse_tile(self, tx: Int, tz: Int) -> Int:
+        var opt = self.sparse_tile_map.get(_pack_sparse_tile_key(tx, tz))
+        if opt:
+            return opt.value()
+        return -1
+
+    def sparse_tile_count(self) -> Int:
+        return len(self.sparse_tile_map)
 
     def poly_count(self) -> Int:
         return len(self.polys)
@@ -603,6 +1323,10 @@ struct NavMesh(Copyable, Movable):
                 continue
             if b.shape == BODY_SHAPE_BOX:
                 _append_box_tris(b.pos, b.rot, b.half_extents, tri_a, tri_b, tri_c)
+            elif b.shape == BODY_SHAPE_SPHERE:
+                _append_sphere_tris(b.pos, b.rot, b.radius, tri_a, tri_b, tri_c)
+            elif b.shape == BODY_SHAPE_CAPSULE:
+                _append_capsule_tris(b.pos, b.rot, b.radius, b.half_height, tri_a, tri_b, tri_c)
             elif b.shape == BODY_SHAPE_CONVEX_HULL and b.shape_index >= 0 and b.shape_index < len(world.hulls):
                 ref h = world.hulls[b.shape_index]
                 if len(h.indices) >= 12:
@@ -638,6 +1362,10 @@ struct NavMesh(Copyable, Movable):
                     var wp_wr = ch.world_pose(b.pos, b.rot)
                     if ch.shape == COMPOUND_CHILD_BOX:
                         _append_box_tris(wp_wr[0], wp_wr[1], ch.half_extents, tri_a, tri_b, tri_c)
+                    elif ch.shape == COMPOUND_CHILD_SPHERE:
+                        _append_sphere_tris(wp_wr[0], wp_wr[1], ch.radius, tri_a, tri_b, tri_c)
+                    elif ch.shape == COMPOUND_CHILD_CAPSULE:
+                        _append_capsule_tris(wp_wr[0], wp_wr[1], ch.radius, ch.half_height, tri_a, tri_b, tri_c)
                     elif ch.shape == COMPOUND_CHILD_CONVEX and len(ch.hull.indices) >= 12:
                         var nt = len(ch.hull.indices) // 3
                         for t in range(nt):
@@ -685,10 +1413,48 @@ struct NavMesh(Copyable, Movable):
         var ch = max(Float32(0.02), cfg.cell_height) if isfinite(cfg.cell_height) else Float32(0.10)
         var cs64 = Float64(cs)
         var ch64 = Float64(ch)
-        var span_x64 = (Float64(raw_max.x) - Float64(raw_min.x)) + cs64 * 2.0
-        var span_z64 = (Float64(raw_max.z) - Float64(raw_min.z)) + cs64 * 2.0
-        var w = _nav_safe_floor_clamped(span_x64 / cs64 + 1.0, 2, 1024)
-        var d = _nav_safe_floor_clamped(span_z64 / cs64 + 1.0, 2, 1024)
+        var raw_ext_x = Float64(raw_max.x) - Float64(raw_min.x)
+        var raw_ext_y = Float64(raw_max.y) - Float64(raw_min.y)
+        var raw_ext_z = Float64(raw_max.z) - Float64(raw_min.z)
+        var span_x64 = raw_ext_x + cs64 * 2.0
+        var span_z64 = raw_ext_z + cs64 * 2.0
+        # Automatically adapt cell_size when the world exceeds NAV_MAX_GRID_DIM cells on either axis
+        # so large worlds (>256 m at 0.25 m) never silently truncate perimeter geometry.
+        var max_grid_cells = Float64(NAV_MAX_GRID_DIM)
+        if (span_x64 / cs64 + 1.0) > max_grid_cells or (span_z64 / cs64 + 1.0) > max_grid_cells:
+            var max_ext_xz = max(raw_ext_x, raw_ext_z)
+            # Reserve 4 cells for the 2-cell border padding and floor rounding margin.
+            var adapted_cs64 = max_ext_xz / Float64(NAV_MAX_GRID_DIM - 4)
+            var adapted_cs = Float32(adapted_cs64)
+            if not isfinite(adapted_cs) or adapted_cs <= Float32(0.0):
+                return nav^
+            if Float64(adapted_cs) < adapted_cs64:
+                adapted_cs = Float32(adapted_cs64 * 1.000001)
+            if not isfinite(adapted_cs):
+                return nav^
+            cs = max(cs, adapted_cs)
+            cs64 = Float64(cs)
+            span_x64 = raw_ext_x + cs64 * 2.0
+            span_z64 = raw_ext_z + cs64 * 2.0
+
+        # Guard vertical UInt16 voxel spans against extreme relief (>~6.5 km at 0.10 m).
+        if raw_ext_y > Float64(NAV_MAX_HEIGHT_VOXELS - 4) * ch64:
+            var adapted_ch64 = raw_ext_y / Float64(NAV_MAX_HEIGHT_VOXELS - 4)
+            var adapted_ch = Float32(adapted_ch64)
+            if not isfinite(adapted_ch) or adapted_ch <= Float32(0.0):
+                return nav^
+            if Float64(adapted_ch) < adapted_ch64:
+                adapted_ch = Float32(adapted_ch64 * 1.000001)
+            if not isfinite(adapted_ch):
+                return nav^
+            ch = max(ch, adapted_ch)
+            ch64 = Float64(ch)
+
+        nav.cfg.cell_size = cs
+        nav.cfg.cell_height = ch
+
+        var w = _nav_safe_floor_clamped(span_x64 / cs64 + 1.0, 2, NAV_MAX_GRID_DIM)
+        var d = _nav_safe_floor_clamped(span_z64 / cs64 + 1.0, 2, NAV_MAX_GRID_DIM)
         var mid_x = Float64(raw_min.x) * 0.5 + Float64(raw_max.x) * 0.5
         var mid_z = Float64(raw_min.z) * 0.5 + Float64(raw_max.z) * 0.5
         var bmin = Vec3(
@@ -1003,13 +1769,17 @@ struct NavMesh(Copyable, Movable):
         self.tile_size = max(8, self.cfg.tile_size)
         self.tiles_x = (self.chf.width + self.tile_size - 1) // self.tile_size
         self.tiles_z = (self.chf.depth + self.tile_size - 1) // self.tile_size
+        self.epoch += 1
+        self.topology_epoch += 1
         self.tiles.clear()
+        self.tile_epochs.clear()
         self.polys.clear()
         self.poly_owner_tile.clear()
         self.next_region_id = 1
 
         var total_tiles = self.tiles_x * self.tiles_z
         self.tiles.reserve(total_tiles)
+        self.tile_epochs = List[Int](length=total_tiles, fill=self.epoch)
         for tz in range(self.tiles_z):
             var z0 = tz * self.tile_size
             var z1 = min(self.chf.depth, z0 + self.tile_size)
@@ -1204,6 +1974,17 @@ struct NavMesh(Copyable, Movable):
                 if self.chf.spans[s].reg == Int32(-2):
                     self.chf.spans[s].reg = Int32(-1)
 
+        if self.cfg.poly_mode == NAV_POLY_CONTOUR:
+            self._mesh_tile_contours(tid, out)
+        self._mesh_tile_rects(tid, out)
+        return out^
+
+    def _mesh_tile_rects(mut self, tid: Int, mut out: List[NavPoly]):
+        """Legacy greedy maximal coplanar rectangle decomposition of every remaining `reg == -1` span
+        (same-area only). Also the fallback for contour regions that fail to triangulate."""
+        var x1 = self.tiles[tid].x1
+        var z1 = self.tiles[tid].z1
+        var n_ts = len(self.tiles[tid].span_indices)
         var cs = self.chf.cell_size
         var ch = self.chf.cell_height
         var orig = self.chf.origin
@@ -1217,6 +1998,7 @@ struct NavMesh(Copyable, Movable):
 
             var reg_id = self.next_region_id
             self.next_region_id += 1
+            var seed_area = self.chf.spans[s00].area
 
             var sx0 = Int(self.chf.spans[s00].x)
             var sz0 = Int(self.chf.spans[s00].z)
@@ -1229,7 +2011,7 @@ struct NavMesh(Copyable, Movable):
                 var nb_x = self.chf.spans[last_s].get_neighbor(2)
                 if nb_x < 0 or Int(self.chf.spans[nb_x].x) >= x1 or self.chf.spans[nb_x].reg != Int32(-1):
                     break
-                if self.chf.spans[nb_x].get_neighbor(0) != last_s:
+                if self.chf.spans[nb_x].get_neighbor(0) != last_s or self.chf.spans[nb_x].area != seed_area:
                     break
                 var rc = len(cur_row)
                 if rc >= 2:
@@ -1256,7 +2038,7 @@ struct NavMesh(Copyable, Movable):
                     if nb_z < 0 or Int(self.chf.spans[nb_z].z) >= z1 or self.chf.spans[nb_z].reg != Int32(-1):
                         row_ok = False
                         break
-                    if self.chf.spans[nb_z].get_neighbor(3) != cur_s:
+                    if self.chf.spans[nb_z].get_neighbor(3) != cur_s or self.chf.spans[nb_z].area != seed_area:
                         row_ok = False
                         break
                     if ri > 0:
@@ -1311,9 +2093,454 @@ struct NavMesh(Copyable, Movable):
             var pnl = pn.length()
             np.plane_n = pn * (Float32(1.0) / pnl) if pnl > Float32(1.0e-7) else Vec3(0, 1, 0)
             np.plane_d = np.plane_n.dot(np.center)
+            np.area = seed_area
+            np.base_area = seed_area
             out.append(np^)
 
+    # =========================================================================
+    # Recast region -> contour -> simplified convex polygon build path
+    # =========================================================================
+
+    def _contour_code(self, s: Int, dir: Int, reg: Int32, x0: Int, x1: Int, z0: Int, z1: Int) -> Int:
+        """Neighbour code of span `s` edge `dir`: `_NAV_EDGE_SAME` (interior), region id (portal to a
+        sibling region in this tile), `-1 - dir` (walkable across the tile border), or 0 (wall)."""
+        var nb = self.chf.spans[s].get_neighbor(dir)
+        if nb < 0:
+            return 0
+        var nx = Int(self.chf.spans[nb].x)
+        var nz = Int(self.chf.spans[nb].z)
+        if nx < x0 or nx >= x1 or nz < z0 or nz >= z1:
+            return (-1 - dir) if self.chf.spans[nb].area > 0 else 0
+        var r = self.chf.spans[nb].reg
+        if r == reg:
+            return _NAV_EDGE_SAME
+        if r > 0:
+            return Int(r)
+        return 0
+
+    def _make_contour_poly(
+        self,
+        px: List[Int],
+        pz: List[Int],
+        py: List[Int],
+        idxs: List[Int],
+        reg: Int32,
+        area: UInt8,
+    ) -> NavPoly:
+        var cs = self.chf.cell_size
+        var ch = self.chf.cell_height
+        var orig = self.chf.origin
+        var np = NavPoly()
+        np.region_id = reg
+        np.area = area
+        np.base_area = area
+        var csum = Vec3()
+        for k in range(len(idxs)):
+            var v = idxs[k]
+            var wv = Vec3(
+                orig.x + Float32(px[v]) * cs,
+                orig.y + Float32(max(0, py[v] - 1)) * ch,
+                orig.z + Float32(pz[v]) * cs,
+            )
+            np.verts.append(wv)
+            csum = csum + wv
+        var nv = len(np.verts)
+        np.center = csum * (Float32(1.0) / Float32(max(1, nv)))
+        var nrm = Vec3()
+        for k in range(nv):
+            var a = np.verts[k]
+            var b = np.verts[(k + 1) % nv]
+            nrm.x += (a.y - b.y) * (a.z + b.z)
+            nrm.y += (a.z - b.z) * (a.x + b.x)
+            nrm.z += (a.x - b.x) * (a.y + b.y)
+        if nrm.y < Float32(0.0):
+            nrm = -nrm
+        var nl = nrm.length()
+        np.plane_n = nrm * (Float32(1.0) / nl) if nl > Float32(1.0e-7) else Vec3(0, 1, 0)
+        np.plane_d = np.plane_n.dot(np.center)
+        return np^
+
+    def _mesh_tile_contours(mut self, tid: Int, mut out: List[NavPoly]):
+        """Recast monotone partition of unassigned (`reg == -1`) tile spans, contour tracing,
+        `max_simplification_error` / `max_edge_len` simplification, ear clipping and convex merge up
+        to `max_verts_per_poly`. Regions that fail to triangulate are reset to `-1` (rect fallback)."""
+        var x0 = self.tiles[tid].x0
+        var x1 = self.tiles[tid].x1
+        var z0 = self.tiles[tid].z0
+        var z1 = self.tiles[tid].z1
+        var w = self.chf.width
+        var first_reg = Int(self.next_region_id)
+
+        # 1. Monotone row-sweep partition (hole-free regions)
+        var prev_count = List[Int]()
+        var sw_nei = List[Int]()
+        var sw_ns = List[Int]()
+        var sw_rid = List[Int]()
+        var row_spans = List[Int]()
+        for iz in range(z0, z1):
+            sw_nei.clear()
+            sw_ns.clear()
+            sw_rid.clear()
+            row_spans.clear()
+            for k in range(len(prev_count)):
+                prev_count[k] = 0
+            for ix in range(x0, x1):
+                var c = iz * w + ix
+                var f = Int(self.chf.col_first[c])
+                var cnt = Int(self.chf.col_count[c])
+                for s in range(f, f + cnt):
+                    if self.chf.spans[s].reg != Int32(-1):
+                        continue
+                    var area = self.chf.spans[s].area
+                    var previd = -1
+                    var ax = self.chf.spans[s].get_neighbor(0)
+                    if ax >= 0 and Int(self.chf.spans[ax].x) >= x0 and self.chf.spans[ax].area == area:
+                        var ar = Int(self.chf.spans[ax].reg)
+                        if ar <= -10:
+                            previd = -(ar + 10)
+                    if previd < 0:
+                        previd = len(sw_nei)
+                        sw_nei.append(0)
+                        sw_ns.append(0)
+                        sw_rid.append(0)
+                    var az = self.chf.spans[s].get_neighbor(3)
+                    if az >= 0 and Int(self.chf.spans[az].z) >= z0 and self.chf.spans[az].area == area:
+                        var nr = Int(self.chf.spans[az].reg)
+                        if nr >= first_reg:
+                            if sw_nei[previd] == 0 or sw_nei[previd] == nr:
+                                sw_nei[previd] = nr
+                                sw_ns[previd] += 1
+                                var pk = nr - first_reg
+                                while len(prev_count) <= pk:
+                                    prev_count.append(0)
+                                prev_count[pk] += 1
+                            else:
+                                sw_nei[previd] = -1
+                    self.chf.spans[s].reg = Int32(-(previd + 10))
+                    row_spans.append(s)
+            for k in range(len(sw_nei)):
+                var nei = sw_nei[k]
+                if nei > 0 and nei - first_reg < len(prev_count) and prev_count[nei - first_reg] == sw_ns[k]:
+                    sw_rid[k] = nei
+                else:
+                    sw_rid[k] = Int(self.next_region_id)
+                    self.next_region_id += 1
+            for k in range(len(row_spans)):
+                var s = row_spans[k]
+                var tmp = -(Int(self.chf.spans[s].reg) + 10)
+                self.chf.spans[s].reg = Int32(sw_rid[tmp])
+
+        var n_regions = Int(self.next_region_id) - first_reg
+        if n_regions <= 0:
+            return
+        var reg_start = List[Int](length=n_regions, fill=-1)
+        var reg_count = List[Int](length=n_regions, fill=0)
+        var n_ts = len(self.tiles[tid].span_indices)
+        for k in range(n_ts):
+            var s = Int(self.tiles[tid].span_indices[k])
+            var r = Int(self.chf.spans[s].reg)
+            if r >= first_reg and r - first_reg < n_regions:
+                var ri = r - first_reg
+                if reg_start[ri] < 0:
+                    reg_start[ri] = s
+                reg_count[ri] += 1
+
+        var cs = self.chf.cell_size
+        var max_err_cells = max(Float32(0.0), self.cfg.max_simplification_error) / max(Float32(1.0e-5), cs)
+        var max_edge_cells = max(Float32(0.0), self.cfg.max_edge_len) / max(Float32(1.0e-5), cs)
+        var nvp = max(3, min(12, self.cfg.max_verts_per_poly))
+
+        var rx = List[Int]()
+        var rz = List[Int]()
+        var ry = List[Int]()
+        var rcode = List[Int]()
+        for ri in range(n_regions):
+            var start = reg_start[ri]
+            if start < 0:
+                continue
+            var reg = Int32(first_reg + ri)
+            var area = self.chf.spans[start].area
+            var sdir = -1
+            for d in range(4):
+                if self._contour_code(start, d, reg, x0, x1, z0, z1) != _NAV_EDGE_SAME:
+                    sdir = d
+                    break
+            var ok = sdir >= 0
+            rx.clear()
+            rz.clear()
+            ry.clear()
+            rcode.clear()
+            if ok:
+                # 2. Walk the region outline (Recast `walkContour`, region kept on the right / CW)
+                var cur = start
+                var dir = sdir
+                var guard = 0
+                var max_guard = reg_count[ri] * 8 + 16
+                var closed_loop = False
+                while guard < max_guard:
+                    guard += 1
+                    var code = self._contour_code(cur, dir, reg, x0, x1, z0, z1)
+                    if code != _NAV_EDGE_SAME:
+                        var cpx = Int(self.chf.spans[cur].x)
+                        var cpz = Int(self.chf.spans[cur].z)
+                        if dir == 0:
+                            cpz += 1
+                        elif dir == 1:
+                            cpx += 1
+                            cpz += 1
+                        elif dir == 2:
+                            cpx += 1
+                        rx.append(cpx)
+                        rz.append(cpz)
+                        ry.append(Int(self.chf.spans[cur].y))
+                        rcode.append(code)
+                        dir = (dir + 1) & 3
+                    else:
+                        cur = self.chf.spans[cur].get_neighbor(dir)
+                        dir = (dir + 3) & 3
+                    if cur == start and dir == sdir:
+                        closed_loop = True
+                        break
+                ok = closed_loop and len(rx) >= 4
+
+            var tris = List[Int]()
+            var px = List[Int]()
+            var pz = List[Int]()
+            var py = List[Int]()
+            if ok:
+                # 3. Simplify, reverse to CCW (+shoelace, matching legacy rect winding), clean, triangulate
+                var simp = _nav_simplify_contour(rx, rz, rcode, max_err_cells, max_edge_cells)
+                var ns = len(simp)
+                for k in range(ns):
+                    var v = simp[ns - 1 - k]
+                    px.append(rx[v])
+                    pz.append(rz[v])
+                    py.append(ry[v])
+                _nav_remove_degenerate(px, pz, py)
+                ok = len(px) >= 3
+                if ok:
+                    tris = _nav_triangulate(px, pz)
+                    ok = len(tris) >= 3
+
+            if not ok:
+                for k in range(n_ts):
+                    var s = Int(self.tiles[tid].span_indices[k])
+                    if self.chf.spans[s].reg == reg:
+                        self.chf.spans[s].reg = Int32(-1)
+                continue
+
+            # 4. Convex merge up to `max_verts_per_poly`
+            var cpolys = _nav_merge_polys(px, pz, tris, nvp)
+            for pi in range(len(cpolys)):
+                out.append(self._make_contour_poly(px, pz, py, cpolys[pi], reg, area))
+
+    # =========================================================================
+    # Area marking, area flags & multi-radius helpers
+    # =========================================================================
+
+    def set_area_flags(mut self, area: Int, flags: UInt16):
+        if area >= 0 and area < NAV_MAX_AREAS:
+            self.area_flags[area] = flags
+            self.epoch += 1
+            if len(self.tile_epochs) < len(self.tiles):
+                self.tile_epochs.resize(len(self.tiles), 0)
+            for slot in range(len(self.tile_epochs)):
+                self.tile_epochs[slot] = self.epoch
+
+    def poly_flags(self, pid: Int) -> UInt16:
+        if pid < 0 or pid >= len(self.polys):
+            return 0
+        return self.area_flags[Int(self.polys[pid].area) & 63]
+
+    def poly_passes(self, pid: Int, filter: NavQueryFilter) -> Bool:
+        if pid < 0 or pid >= len(self.polys):
+            return False
+        var a = self.polys[pid].area
+        return filter.passes(a, self.area_flags[Int(a) & 63])
+
+    def _apply_volume_to_spans(mut self, vol: NavConvexVolume) -> Tuple[Int, Int, Int, Int]:
+        """Stamps `vol.area` onto walkable spans' `base_area`; returns touched cell bounds `(ix0, ix1, iz0, iz1)`."""
+        var nv = len(vol.verts)
+        if nv < 3 or self.chf.width == 0 or self.chf.depth == 0:
+            return (0, -1, 0, -1)
+        var minx = vol.verts[0].x
+        var maxx = vol.verts[0].x
+        var minz = vol.verts[0].z
+        var maxz = vol.verts[0].z
+        for i in range(1, nv):
+            minx = min(minx, vol.verts[i].x)
+            maxx = max(maxx, vol.verts[i].x)
+            minz = min(minz, vol.verts[i].z)
+            maxz = max(maxz, vol.verts[i].z)
+        var cs = self.chf.cell_size
+        var ch = self.chf.cell_height
+        var orig = self.chf.origin
+        var inv_cs64 = 1.0 / Float64(max(Float32(1.0e-5), cs))
+        var ix0 = max(0, _nav_safe_floor_clamped((Float64(minx) - Float64(orig.x)) * inv_cs64, -1, self.chf.width))
+        var ix1 = min(self.chf.width - 1, _nav_safe_floor_clamped((Float64(maxx) - Float64(orig.x)) * inv_cs64, -1, self.chf.width))
+        var iz0 = max(0, _nav_safe_floor_clamped((Float64(minz) - Float64(orig.z)) * inv_cs64, -1, self.chf.depth))
+        var iz1 = min(self.chf.depth - 1, _nav_safe_floor_clamped((Float64(maxz) - Float64(orig.z)) * inv_cs64, -1, self.chf.depth))
+        if ix0 > ix1 or iz0 > iz1:
+            return (0, -1, 0, -1)
+        for iz in range(iz0, iz1 + 1):
+            var wz = orig.z + (Float32(iz) + Float32(0.5)) * cs
+            for ix in range(ix0, ix1 + 1):
+                var wx = orig.x + (Float32(ix) + Float32(0.5)) * cs
+                if not vol.contains_xz(wx, wz):
+                    continue
+                var c = iz * self.chf.width + ix
+                var f = Int(self.chf.col_first[c])
+                var cnt = Int(self.chf.col_count[c])
+                for s in range(f, f + cnt):
+                    if self.chf.spans[s].base_area == 0:
+                        continue
+                    var sy = orig.y + Float32(max(0, Int(self.chf.spans[s].y) - 1)) * ch
+                    if sy >= vol.hmin and sy <= vol.hmax:
+                        self.chf.spans[s].base_area = vol.area
+                        self.chf.spans[s].area = vol.area
+        return (ix0, ix1, iz0, iz1)
+
+    def _sparse_slots_for_aabb(self, lo: Vec3, hi: Vec3) -> List[Int]:
+        """Returns existing sparse tile slots overlapping world XZ AABB `[lo, hi]`."""
+        var out = List[Int]()
+        if not self.sparse_tile_mode or len(self.sparse_tile_map) == 0 or self.sparse_tile_world_size <= Float32(1.0e-5):
+            return out^
+        var inv_tw64 = 1.0 / Float64(self.sparse_tile_world_size)
+        var tx0 = Int(floor(Float64(lo.x) * inv_tw64))
+        var tx1 = Int(floor(Float64(hi.x) * inv_tw64))
+        var tz0 = Int(floor(Float64(lo.z) * inv_tw64))
+        var tz1 = Int(floor(Float64(hi.z) * inv_tw64))
+        for tz in range(tz0, tz1 + 1):
+            for tx in range(tx0, tx1 + 1):
+                var slot = self.find_sparse_tile(tx, tz)
+                if slot >= 0 and slot < len(self.tiles):
+                    out.append(slot)
         return out^
+
+    def _carve_sparse_poly_area(self, pid: Int) -> UInt8:
+        """Evaluates voxel-level `base_area`-preserving effective polygon area from baked
+        `NavPoly.base_area`, `area_volumes`, and active `obstacles` in sparse tile mode."""
+        ref p = self.polys[pid]
+        var eff_area = p.base_area if p.base_area != NAV_AREA_NULL else NAV_AREA_WALKABLE
+        for vi in range(len(self.area_volumes)):
+            ref vol = self.area_volumes[vi]
+            if vol.contains_point(p.center):
+                eff_area = vol.area
+        if len(self.obstacles) == 0:
+            return eff_area
+        var pad = max(Float32(0.0), self.cfg.walkable_radius * Float32(0.5))
+        var cs = max(Float32(0.15), self.cfg.cell_size)
+        var nv = len(p.verts)
+        var min_x = p.center.x
+        var max_x = p.center.x
+        var min_z = p.center.z
+        var max_z = p.center.z
+        for vi in range(nv):
+            min_x = min(min_x, p.verts[vi].x)
+            max_x = max(max_x, p.verts[vi].x)
+            min_z = min(min_z, p.verts[vi].z)
+            max_z = max(max_z, p.verts[vi].z)
+        for oi in range(len(self.obstacles)):
+            ref obs = self.obstacles[oi]
+            if not obs.active:
+                continue
+            var oab = obs.world_aabb(pad)
+            if oab[1].x < min_x or oab[0].x > max_x or oab[1].z < min_z or oab[0].z > max_z:
+                continue
+            if obs.overlaps_point(p.center, pad):
+                return NAV_AREA_NULL
+            # Voxel-level sub-cell test across polygon interior at `cfg.cell_size` resolution
+            var nx = max(1, min(16, Int(floor(Float64((max_x - min_x) / cs))) + 1))
+            var nz = max(1, min(16, Int(floor(Float64((max_z - min_z) / cs))) + 1))
+            var dx = (max_x - min_x) / Float32(nx)
+            var dz = (max_z - min_z) / Float32(nz)
+            var total_vox = 0
+            var blocked_vox = 0
+            for iz in range(nz):
+                var vz = min_z + (Float32(iz) + Float32(0.5)) * dz
+                for ix in range(nx):
+                    var vx = min_x + (Float32(ix) + Float32(0.5)) * dx
+                    var vpt = Vec3(vx, p.sample_y(vx, vz), vz)
+                    if p.contains_xz(vpt, Float32(1.0e-3)):
+                        total_vox += 1
+                        if obs.overlaps_point(vpt, pad):
+                            blocked_vox += 1
+            if total_vox > 0 and blocked_vox * 2 >= total_vox:
+                return NAV_AREA_NULL
+            var inside_verts = 0
+            for vi in range(nv):
+                if obs.overlaps_point(p.verts[vi], Float32(0.0)):
+                    inside_verts += 1
+            if nv > 0 and inside_verts * 2 >= nv:
+                return NAV_AREA_NULL
+        return eff_area
+
+    def _carve_sparse_slots(mut self, slots: List[Int]) -> Int:
+        """Applies voxel-level `base_area`-preserving carving of `area_volumes` and active
+        `obstacles` ONLY to tiles in `slots` (O(delta) sparse lookup)."""
+        var touched = 0
+        var has_chf = self.chf.width > 0 and len(self.chf.spans) > 0
+        for si in range(len(slots)):
+            var slot = slots[si]
+            if slot < 0 or slot >= len(self.tiles):
+                continue
+            if has_chf and len(self.tiles[slot].span_indices) > 0:
+                self._carve_tile_spans(slot)
+            var n_p = len(self.tiles[slot].poly_ids)
+            for k in range(n_p):
+                var pid = self.tiles[slot].poly_ids[k]
+                if pid < 0 or pid >= len(self.polys):
+                    continue
+                var new_area = self._carve_sparse_poly_area(pid)
+                if self.polys[pid].area != new_area:
+                    self.polys[pid].area = new_area
+                    touched += 1
+        if len(slots) > 0:
+            self.epoch += 1
+            if len(self.tile_epochs) < len(self.tiles):
+                self.tile_epochs.resize(len(self.tiles), 0)
+            for si in range(len(slots)):
+                var slot = slots[si]
+                if slot >= 0 and slot < len(self.tile_epochs):
+                    self.tile_epochs[slot] = self.epoch
+        return touched
+
+    def carve_sparse_all(mut self) -> Int:
+        """Re-applies all active `area_volumes` and `obstacles` across all loaded sparse tiles."""
+        if not self.sparse_tile_mode:
+            return 0
+        var slots = List[Int](capacity=len(self.tiles))
+        for s in range(len(self.tiles)):
+            slots.append(s)
+        return self._carve_sparse_slots(slots)
+
+    def mark_area(mut self, var vol: NavConvexVolume) -> Int:
+        """Marks a convex area volume (Recast `rcMarkConvexPolyArea`) and incrementally updates
+        ONLY the touched tiles (both voxel CHF mode and `sparse_tile_mode`). Returns the volume index."""
+        var ab = vol.world_aabb()
+        var b = self._apply_volume_to_spans(vol)
+        var idx = len(self.area_volumes)
+        self.area_volumes.append(vol^)
+        if self.sparse_tile_mode:
+            var slots = self._sparse_slots_for_aabb(ab[0], ab[1])
+            _ = self._carve_sparse_slots(slots)
+            return idx
+        if b[0] > b[1] or len(self.tiles) == 0:
+            return idx
+        var mask = List[Bool](length=len(self.tiles), fill=False)
+        var ts = max(1, self.tile_size)
+        for tz in range(b[2] // ts, min(self.tiles_z - 1, b[3] // ts) + 1):
+            for tx in range(b[0] // ts, min(self.tiles_x - 1, b[1] // ts) + 1):
+                mask[tz * self.tiles_x + tx] = True
+        self._rebuild_dirty_tiles(mask)
+        return idx
+
+    def polys_with_area(self, area: UInt8) -> Int:
+        var n = 0
+        for i in range(len(self.polys)):
+            if self.polys[i].area == area:
+                n += 1
+        return n
 
     def _remove_neighbor_ref(mut self, pid: Int, target_nb: Int):
         ref p = self.polys[pid]
@@ -1438,6 +2665,13 @@ struct NavMesh(Copyable, Movable):
                 dirty_tids.append(tid)
         if len(dirty_tids) == 0:
             return
+        self.epoch += 1
+        if len(self.tile_epochs) < len(self.tiles):
+            self.tile_epochs.resize(len(self.tiles), 0)
+        for di in range(len(dirty_tids)):
+            var tid = dirty_tids[di]
+            if tid >= 0 and tid < len(self.tile_epochs):
+                self.tile_epochs[tid] = self.epoch
 
         # 1. Sever all outgoing/incoming neighbor portal links on dirty tiles' existing polygons
         for di in range(len(dirty_tids)):
@@ -1505,6 +2739,9 @@ struct NavMesh(Copyable, Movable):
                             break
                     self.polys[hole] = moved_poly^
                     self.poly_owner_tile[hole] = moved_owner
+                    if moved_owner >= 0 and moved_owner < len(self.tile_epochs):
+                        self.tile_epochs[moved_owner] = self.epoch
+                    self.topology_epoch += 1
 
         # 3. Re-link portals inside dirty tiles and across their 4 tile borders
         for di in range(len(dirty_tids)):
@@ -1536,6 +2773,12 @@ struct NavMesh(Copyable, Movable):
     def add_obstacle(mut self, obs: NavObstacle) -> Int:
         var idx = len(self.obstacles)
         self.obstacles.append(obs)
+        if self.sparse_tile_mode:
+            if obs.active:
+                var ab = obs.world_aabb(self.cfg.walkable_radius)
+                var slots = self._sparse_slots_for_aabb(ab[0], ab[1])
+                _ = self._carve_sparse_slots(slots)
+            return idx
         if len(self.tiles) > 0 and obs.active:
             var mask = List[Bool](length=len(self.tiles), fill=False)
             self._mark_obs_tiles(obs, mask)
@@ -1543,6 +2786,27 @@ struct NavMesh(Copyable, Movable):
         return idx
 
     def update_obstacle(mut self, obs: NavObstacle):
+        if self.sparse_tile_mode:
+            var slots = List[Int]()
+            var found = False
+            for i in range(len(self.obstacles)):
+                if self.obstacles[i].id == obs.id:
+                    var old_ab = self.obstacles[i].world_aabb(self.cfg.walkable_radius)
+                    for s in self._sparse_slots_for_aabb(old_ab[0], old_ab[1]):
+                        slots.append(s)
+                    self.obstacles[i] = obs
+                    var new_ab = obs.world_aabb(self.cfg.walkable_radius)
+                    for s in self._sparse_slots_for_aabb(new_ab[0], new_ab[1]):
+                        slots.append(s)
+                    found = True
+            if not found:
+                self.obstacles.append(obs)
+                if obs.active:
+                    var ab = obs.world_aabb(self.cfg.walkable_radius)
+                    for s in self._sparse_slots_for_aabb(ab[0], ab[1]):
+                        slots.append(s)
+            _ = self._carve_sparse_slots(slots)
+            return
         var mask = List[Bool](length=len(self.tiles), fill=False)
         var found = False
         for i in range(len(self.obstacles)):
@@ -1561,6 +2825,16 @@ struct NavMesh(Copyable, Movable):
             self._rebuild_dirty_tiles(mask)
 
     def set_obstacle_active(mut self, obs_id: Int, active: Bool):
+        if self.sparse_tile_mode:
+            var slots = List[Int]()
+            for i in range(len(self.obstacles)):
+                if self.obstacles[i].id == obs_id and self.obstacles[i].active != active:
+                    self.obstacles[i].active = active
+                    var ab = self.obstacles[i].world_aabb(self.cfg.walkable_radius)
+                    for s in self._sparse_slots_for_aabb(ab[0], ab[1]):
+                        slots.append(s)
+            _ = self._carve_sparse_slots(slots)
+            return
         var mask = List[Bool](length=len(self.tiles), fill=False)
         for i in range(len(self.obstacles)):
             if self.obstacles[i].id == obs_id:
@@ -1572,6 +2846,19 @@ struct NavMesh(Copyable, Movable):
             self._rebuild_dirty_tiles(mask)
 
     def remove_obstacle(mut self, obs_id: Int):
+        if self.sparse_tile_mode:
+            var slots = List[Int]()
+            var kept = List[NavObstacle](capacity=len(self.obstacles))
+            for i in range(len(self.obstacles)):
+                if self.obstacles[i].id == obs_id:
+                    var ab = self.obstacles[i].world_aabb(self.cfg.walkable_radius)
+                    for s in self._sparse_slots_for_aabb(ab[0], ab[1]):
+                        slots.append(s)
+                else:
+                    kept.append(self.obstacles[i])
+            self.obstacles = kept^
+            _ = self._carve_sparse_slots(slots)
+            return
         var mask = List[Bool](length=len(self.tiles), fill=False)
         var kept = List[NavObstacle](capacity=len(self.obstacles))
         for i in range(len(self.obstacles)):
@@ -1585,7 +2872,10 @@ struct NavMesh(Copyable, Movable):
             self._rebuild_dirty_tiles(mask)
 
     def carve_obstacles(mut self):
-        """Re-carves all tiles touched by obstacles (or all tiles if resetting)."""
+        """Re-carves all tiles touched by obstacles (both voxel CHF and `sparse_tile_mode`)."""
+        if self.sparse_tile_mode:
+            _ = self.carve_sparse_all()
+            return
         if len(self.tiles) == 0:
             return
         var mask = List[Bool](length=len(self.tiles), fill=True)
@@ -1596,13 +2886,128 @@ struct NavMesh(Copyable, Movable):
     # =========================================================================
 
     def find_nearest_poly(self, p: Vec3, max_search_dist: Float32 = 10.0) -> Tuple[Int, Vec3]:
+        return self._nearest_poly_impl(p, max_search_dist, NavQueryFilter(), False)
+
+    def find_nearest_poly_filtered(self, p: Vec3, filter: NavQueryFilter, max_search_dist: Float32 = 10.0) -> Tuple[Int, Vec3]:
+        """Nearest polygon accepted by `filter` (include/exclude flags, excluded areas)."""
+        return self._nearest_poly_impl(p, max_search_dist, filter, not filter.is_uniform())
+
+    def _nearest_poly_impl(self, p: Vec3, max_search_dist: Float32, filter: NavQueryFilter, use_filter: Bool) -> Tuple[Int, Vec3]:
         if not _nav_vec3_isfinite(p) or not isfinite(max_search_dist) or max_search_dist < Float32(0.0):
             return (-1, p)
         var best_idx = -1
         var best_pt = p
         var best_d2 = max_search_dist * max_search_dist
 
-        if len(self.tiles) > 0 and self.tiles_x > 0 and self.tiles_z > 0 and self.tile_size > 0:
+        if self.sparse_tile_mode and len(self.sparse_tile_map) > 0 and self.sparse_tile_world_size > Float32(1.0e-5):
+            var tile_w = self.sparse_tile_world_size
+            var inv_tw64 = 1.0 / Float64(tile_w)
+            var tx0 = Int(floor((Float64(p.x) - Float64(max_search_dist)) * inv_tw64))
+            var tx1 = Int(floor((Float64(p.x) + Float64(max_search_dist)) * inv_tw64))
+            var tz0 = Int(floor((Float64(p.z) - Float64(max_search_dist)) * inv_tw64))
+            var tz1 = Int(floor((Float64(p.z) + Float64(max_search_dist)) * inv_tw64))
+            var ctx = Int(floor(Float64(p.x) * inv_tw64))
+            var ctz = Int(floor(Float64(p.z) * inv_tw64))
+
+            # Tighten `best_d2` using the tile directly under `p` first (O(1) hash lookup)
+            var c_slot = self.find_sparse_tile(ctx, ctz)
+            if c_slot >= 0 and c_slot < len(self.tiles):
+                ref c_pids = self.tiles[c_slot].poly_ids
+                for k in range(len(c_pids)):
+                    var pid = c_pids[k]
+                    if pid < 0 or pid >= len(self.polys):
+                        continue
+                    if self.polys[pid].area == NAV_AREA_NULL:
+                        continue
+                    if use_filter and not self.poly_passes(pid, filter):
+                        continue
+                    var cp = self.polys[pid].closest_point_xz(p)
+                    var d2 = (cp - p).length_squared()
+                    if d2 < best_d2 or (d2 == best_d2 and (best_idx < 0 or pid < best_idx)):
+                        best_d2 = d2
+                        best_idx = pid
+                        best_pt = cp
+
+            var span_x = max(1, tx1 - tx0 + 1)
+            var span_z = max(1, tz1 - tz0 + 1)
+            if span_x <= 32 and span_z <= 32 and span_x * span_z <= len(self.tiles) * 2 + 8:
+                for tz in range(tz0, tz1 + 1):
+                    var tile_z0 = Float32(tz) * tile_w
+                    var tile_z1 = tile_z0 + tile_w
+                    var dz = Float32(0.0)
+                    if p.z < tile_z0:
+                        dz = tile_z0 - p.z
+                    elif p.z > tile_z1:
+                        dz = p.z - tile_z1
+                    var dz2 = dz * dz
+                    if dz2 > best_d2:
+                        continue
+                    for tx in range(tx0, tx1 + 1):
+                        if tx == ctx and tz == ctz:
+                            continue
+                        var slot = self.find_sparse_tile(tx, tz)
+                        if slot < 0 or slot >= len(self.tiles):
+                            continue
+                        var tile_x0 = Float32(tx) * tile_w
+                        var tile_x1 = tile_x0 + tile_w
+                        var dx = Float32(0.0)
+                        if p.x < tile_x0:
+                            dx = tile_x0 - p.x
+                        elif p.x > tile_x1:
+                            dx = p.x - tile_x1
+                        if dx * dx + dz2 > best_d2:
+                            continue
+                        ref pids = self.tiles[slot].poly_ids
+                        for k in range(len(pids)):
+                            var pid = pids[k]
+                            if pid < 0 or pid >= len(self.polys):
+                                continue
+                            if use_filter and not self.poly_passes(pid, filter):
+                                continue
+                            var cp = self.polys[pid].closest_point_xz(p)
+                            var d2 = (cp - p).length_squared()
+                            if d2 < best_d2 or (d2 == best_d2 and (best_idx < 0 or pid < best_idx)):
+                                best_d2 = d2
+                                best_idx = pid
+                                best_pt = cp
+            else:
+                for si in range(len(self.tiles)):
+                    if si == c_slot:
+                        continue
+                    var tx = self.tiles[si].tx
+                    var tz = self.tiles[si].tz
+                    var tile_x0 = Float32(tx) * tile_w
+                    var tile_x1 = tile_x0 + tile_w
+                    var tile_z0 = Float32(tz) * tile_w
+                    var tile_z1 = tile_z0 + tile_w
+                    var dx = Float32(0.0)
+                    if p.x < tile_x0:
+                        dx = tile_x0 - p.x
+                    elif p.x > tile_x1:
+                        dx = p.x - tile_x1
+                    var dz = Float32(0.0)
+                    if p.z < tile_z0:
+                        dz = tile_z0 - p.z
+                    elif p.z > tile_z1:
+                        dz = p.z - tile_z1
+                    if dx * dx + dz * dz > best_d2:
+                        continue
+                    ref pids = self.tiles[si].poly_ids
+                    for k in range(len(pids)):
+                        var pid = pids[k]
+                        if pid < 0 or pid >= len(self.polys):
+                            continue
+                        if use_filter and not self.poly_passes(pid, filter):
+                            continue
+                        var cp = self.polys[pid].closest_point_xz(p)
+                        var d2 = (cp - p).length_squared()
+                        if d2 < best_d2 or (d2 == best_d2 and (best_idx < 0 or pid < best_idx)):
+                            best_d2 = d2
+                            best_idx = pid
+                            best_pt = cp
+            return (best_idx, best_pt)
+
+        if (not self.sparse_tile_mode) and len(self.tiles) > 0 and self.tiles_x > 0 and self.tiles_z > 0 and self.tile_size > 0 and len(self.tiles) >= self.tiles_x * self.tiles_z:
             var tile_w = Float32(self.tile_size) * self.chf.cell_size
             var inv_tw64 = 1.0 / Float64(max(Float32(1.0e-5), tile_w))
             var orig = self.chf.origin
@@ -1619,6 +3024,8 @@ struct NavMesh(Copyable, Movable):
             ref c_pids = self.tiles[ctz * self.tiles_x + ctx].poly_ids
             for k in range(len(c_pids)):
                 var pid = c_pids[k]
+                if use_filter and not self.poly_passes(pid, filter):
+                    continue
                 var cp = self.polys[pid].closest_point_xz(p)
                 var d2 = (cp - p).length_squared()
                 if d2 < best_d2 or (d2 == best_d2 and (best_idx < 0 or pid < best_idx)):
@@ -1652,6 +3059,8 @@ struct NavMesh(Copyable, Movable):
                     ref pids = self.tiles[tz * self.tiles_x + tx].poly_ids
                     for k in range(len(pids)):
                         var pid = pids[k]
+                        if use_filter and not self.poly_passes(pid, filter):
+                            continue
                         var cp = self.polys[pid].closest_point_xz(p)
                         var d2 = (cp - p).length_squared()
                         if d2 < best_d2 or (d2 == best_d2 and (best_idx < 0 or pid < best_idx)):
@@ -1661,6 +3070,8 @@ struct NavMesh(Copyable, Movable):
             return (best_idx, best_pt)
 
         for i in range(len(self.polys)):
+            if use_filter and not self.poly_passes(i, filter):
+                continue
             var cp = self.polys[i].closest_point_xz(p)
             var d2 = (cp - p).length_squared()
             if d2 < best_d2:
@@ -1669,26 +3080,194 @@ struct NavMesh(Copyable, Movable):
                 best_pt = cp
         return (best_idx, best_pt)
 
+    def _rebuild_off_mesh_id_index(mut self):
+        """Rebuilds both `off_mesh_id_to_slot` and `off_mesh_by_poly` O(1) source-polygon adjacency."""
+        self.off_mesh_id_to_slot.clear()
+        self.off_mesh_by_poly.clear()
+        for i in range(len(self.off_mesh_links)):
+            ref lnk = self.off_mesh_links[i]
+            self.off_mesh_id_to_slot[lnk.id] = i
+            if lnk.start_poly >= 0:
+                var cur = self.off_mesh_by_poly.get(lnk.start_poly)
+                if cur:
+                    var lst = cur.value().copy()
+                    lst.append(i)
+                    self.off_mesh_by_poly[lnk.start_poly] = lst^
+                else:
+                    var lst = List[Int](capacity=2)
+                    lst.append(i)
+                    self.off_mesh_by_poly[lnk.start_poly] = lst^
+            if lnk.bidirectional and lnk.end_poly >= 0 and lnk.end_poly != lnk.start_poly:
+                var cur_e = self.off_mesh_by_poly.get(lnk.end_poly)
+                if cur_e:
+                    var lst_e = cur_e.value().copy()
+                    lst_e.append(i)
+                    self.off_mesh_by_poly[lnk.end_poly] = lst_e^
+                else:
+                    var lst_e = List[Int](capacity=2)
+                    lst_e.append(i)
+                    self.off_mesh_by_poly[lnk.end_poly] = lst_e^
+
     def _rebind_off_mesh_links(mut self):
         for i in range(len(self.off_mesh_links)):
             var s = self.find_nearest_poly(self.off_mesh_links[i].start_pos, max(Float32(2.0), self.off_mesh_links[i].radius * Float32(3.0)))
             var e = self.find_nearest_poly(self.off_mesh_links[i].end_pos, max(Float32(2.0), self.off_mesh_links[i].radius * Float32(3.0)))
             self.off_mesh_links[i].start_poly = s[0]
             self.off_mesh_links[i].end_poly = e[0]
+        self._rebuild_off_mesh_id_index()
+
+    def find_off_mesh_link_by_id(self, link_id: Int) -> Int:
+        """O(1) stable ID lookup returning the current slot in `off_mesh_links` or `-1` (`#087`)."""
+        var hit = self.off_mesh_id_to_slot.get(link_id)
+        if hit:
+            var slot = hit.value()
+            if slot >= 0 and slot < len(self.off_mesh_links) and self.off_mesh_links[slot].id == link_id:
+                return slot
+        for i in range(len(self.off_mesh_links)):
+            if self.off_mesh_links[i].id == link_id:
+                return i
+        return -1
+
+    def upsert_off_mesh_link(mut self, var link: OffMeshLink) -> Int:
+        """Stable ID-keyed insert-or-update so streaming tiles never duplicate `OffMeshLink`s (`#087`)."""
+        var existing = self.find_off_mesh_link_by_id(link.id)
+        var rad_search = max(Float32(2.0), link.radius * Float32(3.0))
+        link.start_poly = self.find_nearest_poly(link.start_pos, rad_search)[0]
+        link.end_poly = self.find_nearest_poly(link.end_pos, rad_search)[0]
+        if existing >= 0:
+            self.off_mesh_links[existing] = link^
+            self._rebuild_off_mesh_id_index()
+            self.epoch += 1
+            self.topology_epoch += 1
+            return existing
+        var idx = len(self.off_mesh_links)
+        self.off_mesh_links.append(link^)
+        self._rebuild_off_mesh_id_index()
+        self.epoch += 1
+        self.topology_epoch += 1
+        return idx
+
+    def remove_off_mesh_link_by_id(mut self, link_id: Int) -> Bool:
+        """O(1) stable ID-keyed swap-removal keeping `off_mesh_links` dense with zero dangling links (`#087`)."""
+        var slot = self.find_off_mesh_link_by_id(link_id)
+        if slot < 0:
+            return False
+        var last = len(self.off_mesh_links) - 1
+        if slot != last:
+            var moved = self.off_mesh_links[last]
+            self.off_mesh_links[slot] = moved
+        _ = self.off_mesh_links.pop()
+        self._rebuild_off_mesh_id_index()
+        self.epoch += 1
+        self.topology_epoch += 1
+        return True
+
+    def update_off_mesh_link_by_id(mut self, link: OffMeshLink) -> Bool:
+        """Stable ID-keyed in-place update of an existing `OffMeshLink` (`#087`)."""
+        var slot = self.find_off_mesh_link_by_id(link.id)
+        if slot < 0:
+            return False
+        return self.update_off_mesh_link(slot, link)
+
+    def set_off_mesh_link_enabled_by_id(mut self, link_id: Int, enabled: Bool) -> Bool:
+        """Stable ID-keyed enable/disable toggle (`#087`)."""
+        var slot = self.find_off_mesh_link_by_id(link_id)
+        if slot < 0:
+            return False
+        return self.set_off_mesh_link_enabled(slot, enabled)
 
     def add_off_mesh_link(mut self, var link: OffMeshLink) -> Int:
         var s = self.find_nearest_poly(link.start_pos, max(Float32(2.0), link.radius * Float32(3.0)))
         var e = self.find_nearest_poly(link.end_pos, max(Float32(2.0), link.radius * Float32(3.0)))
         link.start_poly = s[0]
         link.end_poly = e[0]
+        var existing = self.find_off_mesh_link_by_id(link.id) if link.id != 0 else -1
+        if existing >= 0:
+            self.off_mesh_links[existing] = link^
+            self._rebuild_off_mesh_id_index()
+            self.epoch += 1
+            self.topology_epoch += 1
+            return existing
         var idx = len(self.off_mesh_links)
         self.off_mesh_links.append(link^)
+        self._rebuild_off_mesh_id_index()
+        self.epoch += 1
+        self.topology_epoch += 1
         return idx
+
+    def update_off_mesh_link(mut self, slot: Int, link: OffMeshLink) -> Bool:
+        """Updates an existing `OffMeshLink` slot (resolving by stable `link.id` if shifted) and rebinds endpoints."""
+        var target_slot = slot
+        if target_slot < 0 or target_slot >= len(self.off_mesh_links) or self.off_mesh_links[target_slot].id != link.id:
+            var by_id = self.find_off_mesh_link_by_id(link.id)
+            if by_id >= 0:
+                target_slot = by_id
+            elif target_slot < 0 or target_slot >= len(self.off_mesh_links):
+                return False
+        ref cur = self.off_mesh_links[target_slot]
+        var moved = (
+            (cur.start_pos - link.start_pos).length_squared() > Float32(1.0e-5)
+            or (cur.end_pos - link.end_pos).length_squared() > Float32(1.0e-5)
+            or abs(cur.radius - link.radius) > Float32(1.0e-4)
+        )
+        var changed = (
+            moved
+            or cur.kind != link.kind
+            or cur.bidirectional != link.bidirectional
+            or abs(cur.cost_scale - link.cost_scale) > Float32(1.0e-4)
+            or cur.enabled != link.enabled
+        )
+        if not changed:
+            return False
+        var updated = link
+        if moved or cur.start_poly < 0 or cur.end_poly < 0:
+            var rad_search = max(Float32(2.0), updated.radius * Float32(3.0))
+            updated.start_poly = self.find_nearest_poly(updated.start_pos, rad_search)[0]
+            updated.end_poly = self.find_nearest_poly(updated.end_pos, rad_search)[0]
+        else:
+            updated.start_poly = cur.start_poly
+            updated.end_poly = cur.end_poly
+        self.off_mesh_links[target_slot] = updated
+        self._rebuild_off_mesh_id_index()
+        self.epoch += 1
+        self.topology_epoch += 1
+        return True
+
+    def set_off_mesh_link_enabled(mut self, slot: Int, enabled: Bool) -> Bool:
+        if slot < 0 or slot >= len(self.off_mesh_links):
+            return False
+        if self.off_mesh_links[slot].enabled == enabled:
+            return False
+        self.off_mesh_links[slot].enabled = enabled
+        self.epoch += 1
+        self.topology_epoch += 1
+        return True
 
     def _find_poly_containing_probe(self, p: Vec3, ref_y: Float32, max_dy: Float32) -> Int:
         if not _nav_vec3_isfinite(p) or not isfinite(ref_y) or not isfinite(max_dy):
             return -1
-        if len(self.tiles) > 0 and self.tiles_x > 0 and self.tiles_z > 0 and self.tile_size > 0:
+        if self.sparse_tile_mode and len(self.sparse_tile_map) > 0 and self.sparse_tile_world_size > Float32(1.0e-5):
+            var tile_w = self.sparse_tile_world_size
+            var inv_tw64 = 1.0 / Float64(tile_w)
+            var pad = 2.0e-3
+            var tx0 = Int(floor((Float64(p.x) - pad) * inv_tw64))
+            var tx1 = Int(floor((Float64(p.x) + pad) * inv_tw64))
+            var tz0 = Int(floor((Float64(p.z) - pad) * inv_tw64))
+            var tz1 = Int(floor((Float64(p.z) + pad) * inv_tw64))
+            for tz in range(tz0, tz1 + 1):
+                for tx in range(tx0, tx1 + 1):
+                    var slot = self.find_sparse_tile(tx, tz)
+                    if slot < 0 or slot >= len(self.tiles):
+                        continue
+                    ref pids = self.tiles[slot].poly_ids
+                    for k in range(len(pids)):
+                        var pid = pids[k]
+                        if pid >= 0 and pid < len(self.polys) and self.polys[pid].contains_xz(p, Float32(1.5e-3)):
+                            if abs(self.polys[pid].sample_y(p.x, p.z) - ref_y) <= max_dy:
+                                return pid
+            return -1
+
+        if (not self.sparse_tile_mode) and len(self.tiles) > 0 and self.tiles_x > 0 and self.tiles_z > 0 and self.tile_size > 0 and len(self.tiles) >= self.tiles_x * self.tiles_z:
             var tile_w = Float32(self.tile_size) * self.chf.cell_size
             var inv_tw64 = 1.0 / Float64(max(Float32(1.0e-5), tile_w))
             var orig = self.chf.origin
@@ -1913,21 +3492,197 @@ struct NavMesh(Copyable, Movable):
     def find_path(self, start: Vec3, goal: Vec3, max_search_dist: Float32 = 10.0) -> NavPath:
         """Deterministic Binary-Heap A* (`O(E log V)`) over convex `NavPoly`s + `OffMeshLink`s,
         followed by SSFA funnel string-pulling and exact `NavPoly` visibility smoothing."""
-        var res = NavPath()
+        return self.find_path_filtered(start, goal, NavQueryFilter(), max_search_dist)
+
+    def find_path_filtered(
+        self, start: Vec3, goal: Vec3, filter: NavQueryFilter, max_search_dist: Float32 = 10.0
+    ) -> NavPath:
+        """Synchronous A* honouring `filter` area costs / include-exclude flags (runs one unbounded slice)."""
+        var q = self.begin_path_query(start, goal, filter, max_search_dist)
+        _ = self.update_path_query(q, Int(1) << 40)
+        return self.finish_path_query(q)
+
+    def _record_query_tile(self, mut q: NavPathQuery, poly_id: Int):
+        if poly_id >= 0 and poly_id < len(self.poly_owner_tile):
+            var tid = self.poly_owner_tile[poly_id]
+            if tid >= 0:
+                q.touched_tiles[tid] = True
+
+    def _query_invalidated(self, q: NavPathQuery) -> Bool:
+        """Checks whether a full topology rebuild or a carve overlapping `q.touched_tiles` invalidated `q`.
+        Unaffected queries whose touched tiles were NOT carved continue without aborting."""
+        if q.topology_epoch != self.topology_epoch:
+            return True
+        if q.start_poly < 0 or q.start_poly >= len(self.polys) or q.goal_poly < 0 or q.goal_poly >= len(self.polys):
+            return True
+        if q.epoch == self.epoch:
+            return False
+        if len(self.tile_epochs) == 0 or len(q.touched_tiles) == 0:
+            return True
+        for kv in q.touched_tiles.items():
+            var tid = kv.key
+            if tid < 0 or tid >= len(self.tile_epochs) or self.tile_epochs[tid] > q.epoch:
+                return True
+        return False
+
+    def begin_path_query(
+        self, start: Vec3, goal: Vec3, filter: NavQueryFilter, max_search_dist: Float32 = 10.0
+    ) -> NavPathQuery:
+        """Starts a sparse O(visited) time-sliced A* query; advance with `update_path_query`, then `finish_path_query`."""
+        var q = NavPathQuery()
+        q.filter = filter
+        q.epoch = self.epoch
+        q.topology_epoch = self.topology_epoch
         var n_polys = len(self.polys)
         if n_polys == 0:
+            q.status = NAV_QUERY_FAILED
+            return q^
+        var sp = self.find_nearest_poly_filtered(start, filter, max_search_dist)
+        var gp = self.find_nearest_poly_filtered(goal, filter, max_search_dist)
+        q.start_poly = sp[0]
+        q.goal_poly = gp[0]
+        q.start_snapped = sp[1]
+        q.goal_snapped = gp[1]
+        if q.start_poly < 0 or q.goal_poly < 0:
+            q.status = NAV_QUERY_FAILED
+            return q^
+        self._record_query_tile(q, q.start_poly)
+        self._record_query_tile(q, q.goal_poly)
+        if q.start_poly == q.goal_poly:
+            q.status = NAV_QUERY_SUCCESS
+            return q^
+        var s_ni = q._get_or_add_node(q.start_poly)
+        q.nodes[s_ni].g_score = Float32(0.0)
+        q.nodes[s_ni].entry_pt = q.start_snapped
+        q.nodes[s_ni].f_score = (q.goal_snapped - q.start_snapped).length()
+        q.heap.push(Self._heap_key_f32_node(q.nodes[s_ni].f_score, q.start_poly), q.start_poly)
+        q.status = NAV_QUERY_IN_PROGRESS
+        return q^
+
+    def update_path_query(self, mut q: NavPathQuery, max_iters: Int) -> Int:
+        """Expands at most `max_iters` polygons using sparse O(visited) scratch & O(1) off-mesh link index."""
+        if q.status != NAV_QUERY_IN_PROGRESS:
+            return q.status
+        if self._query_invalidated(q):
+            q.status = NAV_QUERY_FAILED
+            return q.status
+        var n_polys = len(self.polys)
+        q.slices += 1
+        var goal_poly = q.goal_poly
+        var goal_snapped = q.goal_snapped
+        var it = 0
+        while len(q.heap) > 0 and it < max(1, max_iters):
+            var best_u = q.heap.pop().value
+            var u_opt = q.poly_to_node.get(best_u)
+            if not u_opt or best_u < 0 or best_u >= n_polys:
+                continue
+            var u_ni = u_opt.value()
+            if q.nodes[u_ni].closed:
+                continue
+            it += 1
+            q.iterations += 1
+            q.nodes[u_ni].closed = True
+            self._record_query_tile(q, best_u)
+            if best_u == goal_poly:
+                q.status = NAV_QUERY_SUCCESS
+                return q.status
+
+            var u_anchor = q.nodes[u_ni].entry_pt
+            var g_u = q.nodes[u_ni].g_score
+
+            # 1. Standard portal neighbors with portal-projected Euclidean entry point
+            ref u_poly = self.polys[best_u]
+            for ni in range(len(u_poly.neighbors)):
+                var v = u_poly.neighbors[ni]
+                if v < 0 or v >= n_polys:
+                    continue
+                var v_existing = q.poly_to_node.get(v)
+                if v_existing and q.nodes[v_existing.value()].closed:
+                    continue
+                var v_area = self.polys[v].area
+                if not q.filter.passes(v_area, self.area_flags[Int(v_area) & 63]):
+                    continue
+                var cost_mul = self.polys[v].area_cost * q.filter.cost(v_area)
+                var p_cross = _portal_best_crossing_xz(
+                    u_anchor, goal_snapped, u_poly.portal_left[ni], u_poly.portal_right[ni]
+                )
+                var step_cost = (p_cross - u_anchor).length() * cost_mul
+                if v == goal_poly:
+                    step_cost += (goal_snapped - p_cross).length() * cost_mul
+                var cand_g = g_u + step_cost
+                var v_ni = v_existing.value() if v_existing else q._get_or_add_node(v)
+                if cand_g < q.nodes[v_ni].g_score:
+                    self._record_query_tile(q, v)
+                    q.nodes[v_ni].g_score = cand_g
+                    q.nodes[v_ni].entry_pt = p_cross
+                    var h_v = Float32(0.0) if v == goal_poly else (goal_snapped - p_cross).length()
+                    q.nodes[v_ni].f_score = cand_g + h_v
+                    q.nodes[v_ni].came_from = best_u
+                    q.nodes[v_ni].came_link = -1
+                    q.heap.push(Self._heap_key_f32_node(q.nodes[v_ni].f_score, v), v)
+
+            # 2. Off-Mesh Links via O(1) source-polygon index (no O(L) linear scan!)
+            var link_list_opt = self.off_mesh_by_poly.get(best_u)
+            if link_list_opt:
+                ref poly_links = link_list_opt.value()
+                for k_li in range(len(poly_links)):
+                    var li = poly_links[k_li]
+                    if li < 0 or li >= len(self.off_mesh_links):
+                        continue
+                    ref lnk = self.off_mesh_links[li]
+                    if not lnk.enabled or lnk.start_poly < 0 or lnk.end_poly < 0:
+                        continue
+                    var v_lnk = -1
+                    var p_enter = Vec3()
+                    var p_exit = Vec3()
+                    if lnk.start_poly == best_u:
+                        v_lnk = lnk.end_poly
+                        p_enter = lnk.start_pos
+                        p_exit = lnk.end_pos
+                    elif lnk.bidirectional and lnk.end_poly == best_u:
+                        v_lnk = lnk.start_poly
+                        p_enter = lnk.end_pos
+                        p_exit = lnk.start_pos
+                    if v_lnk < 0 or v_lnk >= n_polys:
+                        continue
+                    var vl_existing = q.poly_to_node.get(v_lnk)
+                    if vl_existing and q.nodes[vl_existing.value()].closed:
+                        continue
+                    var l_area = self.polys[v_lnk].area
+                    if not q.filter.passes(l_area, self.area_flags[Int(l_area) & 63]):
+                        continue
+                    var l_mul = self.polys[v_lnk].area_cost * q.filter.cost(l_area)
+                    var lnk_cost = (p_enter - u_anchor).length() + (p_exit - p_enter).length() * lnk.cost_scale
+                    if v_lnk == goal_poly:
+                        lnk_cost += (goal_snapped - p_exit).length() * l_mul
+                    var cand_g = g_u + lnk_cost
+                    var vl_ni = vl_existing.value() if vl_existing else q._get_or_add_node(v_lnk)
+                    if cand_g < q.nodes[vl_ni].g_score:
+                        self._record_query_tile(q, v_lnk)
+                        q.nodes[vl_ni].g_score = cand_g
+                        q.nodes[vl_ni].entry_pt = p_exit
+                        var h_lnk = Float32(0.0) if v_lnk == goal_poly else (goal_snapped - p_exit).length()
+                        q.nodes[vl_ni].f_score = cand_g + h_lnk
+                        q.nodes[vl_ni].came_from = best_u
+                        q.nodes[vl_ni].came_link = li
+                        q.heap.push(Self._heap_key_f32_node(q.nodes[vl_ni].f_score, v_lnk), v_lnk)
+
+        if len(q.heap) == 0:
+            q.status = NAV_QUERY_FAILED
+        return q.status
+
+    def finish_path_query(self, q: NavPathQuery) -> NavPath:
+        """Builds the corridor + SSFA string-pulled `NavPath` of a successful query (empty otherwise).
+        LOS smoothing beyond the corridor is only applied for uniform filters (costs/exclusions respected)."""
+        var res = NavPath()
+        if q.status != NAV_QUERY_SUCCESS or q.start_poly < 0 or q.goal_poly < 0:
             return res^
-
-        var sp = self.find_nearest_poly(start, max_search_dist)
-        var gp = self.find_nearest_poly(goal, max_search_dist)
-        var start_poly = sp[0]
-        var goal_poly = gp[0]
-        if start_poly < 0 or goal_poly < 0:
+        if self._query_invalidated(q):
             return res^
-
-        var start_snapped = sp[1]
-        var goal_snapped = gp[1]
-
+        var start_poly = q.start_poly
+        var goal_poly = q.goal_poly
+        var start_snapped = q.start_snapped
+        var goal_snapped = q.goal_snapped
         if start_poly == goal_poly:
             res.found = True
             res.poly_corridor.append(start_poly)
@@ -1937,96 +3692,22 @@ struct NavMesh(Copyable, Movable):
             res.total_length = (goal_snapped - start_snapped).length()
             return res^
 
-        var g_score = List[Float32](length=n_polys, fill=Float32(1.0e30))
-        var f_score = List[Float32](length=n_polys, fill=Float32(1.0e30))
-        var entry_pt = List[Vec3](length=n_polys, fill=Vec3())
-        var came_from = List[Int](length=n_polys, fill=-1)
-        var came_link = List[Int](length=n_polys, fill=-1)
-        var closed = List[Bool](length=n_polys, fill=False)
-
-        var open_heap = MinHeap()
-        g_score[start_poly] = Float32(0.0)
-        entry_pt[start_poly] = start_snapped
-        f_score[start_poly] = (goal_snapped - start_snapped).length()
-        open_heap.push(Self._heap_key_f32_node(f_score[start_poly], start_poly), start_poly)
-
-        var reached = False
-        while len(open_heap) > 0:
-            var best_u = open_heap.pop().value
-            if closed[best_u]:
-                continue
-            closed[best_u] = True
-
-            if best_u == goal_poly:
-                reached = True
-                break
-
-            var u_anchor = entry_pt[best_u]
-
-            # 1. Standard portal neighbors with portal-projected Euclidean entry point
-            ref u_poly = self.polys[best_u]
-            for ni in range(len(u_poly.neighbors)):
-                var v = u_poly.neighbors[ni]
-                if closed[v]:
-                    continue
-                var p_cross = _portal_best_crossing_xz(
-                    u_anchor, goal_snapped, u_poly.portal_left[ni], u_poly.portal_right[ni]
-                )
-                var step_cost = (p_cross - u_anchor).length() * self.polys[v].area_cost
-                if v == goal_poly:
-                    step_cost += (goal_snapped - p_cross).length() * self.polys[v].area_cost
-                var cand_g = g_score[best_u] + step_cost
-                if cand_g < g_score[v]:
-                    g_score[v] = cand_g
-                    entry_pt[v] = p_cross
-                    var h_v = Float32(0.0) if v == goal_poly else (goal_snapped - p_cross).length()
-                    f_score[v] = cand_g + h_v
-                    came_from[v] = best_u
-                    came_link[v] = -1
-                    open_heap.push(Self._heap_key_f32_node(f_score[v], v), v)
-
-            # 2. Off-Mesh Links
-            for li in range(len(self.off_mesh_links)):
-                ref lnk = self.off_mesh_links[li]
-                if not lnk.enabled or lnk.start_poly < 0 or lnk.end_poly < 0:
-                    continue
-                var v_lnk = -1
-                var p_enter = Vec3()
-                var p_exit = Vec3()
-                if lnk.start_poly == best_u:
-                    v_lnk = lnk.end_poly
-                    p_enter = lnk.start_pos
-                    p_exit = lnk.end_pos
-                elif lnk.bidirectional and lnk.end_poly == best_u:
-                    v_lnk = lnk.start_poly
-                    p_enter = lnk.end_pos
-                    p_exit = lnk.start_pos
-                if v_lnk >= 0 and not closed[v_lnk]:
-                    var lnk_cost = (p_enter - u_anchor).length() + (p_exit - p_enter).length() * lnk.cost_scale
-                    if v_lnk == goal_poly:
-                        lnk_cost += (goal_snapped - p_exit).length() * self.polys[v_lnk].area_cost
-                    var cand_g = g_score[best_u] + lnk_cost
-                    if cand_g < g_score[v_lnk]:
-                        g_score[v_lnk] = cand_g
-                        entry_pt[v_lnk] = p_exit
-                        var h_lnk = Float32(0.0) if v_lnk == goal_poly else (goal_snapped - p_exit).length()
-                        f_score[v_lnk] = cand_g + h_lnk
-                        came_from[v_lnk] = best_u
-                        came_link[v_lnk] = li
-                        open_heap.push(Self._heap_key_f32_node(f_score[v_lnk], v_lnk), v_lnk)
-
-        if not reached:
-            return res^
-
+        var smooth = q.filter.is_uniform()
         var rev_corridor = List[Int]()
         var rev_links = List[Int]()
         var cur = goal_poly
-        while cur >= 0:
+        var guard = 0
+        while cur >= 0 and guard <= len(self.polys):
+            guard += 1
+            var c_opt = q.poly_to_node.get(cur)
+            if not c_opt:
+                break
+            ref cn = q.nodes[c_opt.value()]
             rev_corridor.append(cur)
-            rev_links.append(came_link[cur])
+            rev_links.append(cn.came_link)
             if cur == start_poly:
                 break
-            cur = came_from[cur]
+            cur = cn.came_from
 
         var clen = len(rev_corridor)
         var step_links = List[Int](capacity=clen)
@@ -2050,10 +3731,16 @@ struct NavMesh(Copyable, Movable):
                 var p_exit = lnk.end_pos if lnk.start_poly == u else lnk.start_pos
                 var seg_wps = List[Vec3]()
                 Self._run_ssfa(seg_start, p_enter, seg_lefts, seg_rights, seg_wps)
-                var smooth_seg = self._smooth_chain_los(seg_wps)
+                var smooth_seg: List[Vec3]
+                if smooth:
+                    smooth_seg = self._smooth_chain_los(seg_wps)
+                else:
+                    smooth_seg = seg_wps^
                 for si in range(len(smooth_seg)):
                     if len(res.waypoints) == 0 or (res.waypoints[len(res.waypoints) - 1] - smooth_seg[si]).length_squared() > Float32(1.0e-6):
                         res.waypoints.append(smooth_seg[si])
+                res.link_waypoint_idx.append(len(res.waypoints) - 1)
+                res.link_kinds.append(lnk.kind)
                 res.waypoints.append(p_exit)
                 res.used_off_mesh_links.append(lnk.id)
                 seg_start = p_exit
@@ -2068,7 +3755,11 @@ struct NavMesh(Copyable, Movable):
 
         var final_wps = List[Vec3]()
         Self._run_ssfa(seg_start, goal_snapped, seg_lefts, seg_rights, final_wps)
-        var smooth_final = self._smooth_chain_los(final_wps)
+        var smooth_final: List[Vec3]
+        if smooth:
+            smooth_final = self._smooth_chain_los(final_wps)
+        else:
+            smooth_final = final_wps^
         for si in range(len(smooth_final)):
             if len(res.waypoints) == 0 or (res.waypoints[len(res.waypoints) - 1] - smooth_final[si]).length_squared() > Float32(1.0e-6):
                 res.waypoints.append(smooth_final[si])
@@ -2199,12 +3890,27 @@ struct NavMesh(Copyable, Movable):
             w.integer(lnk.start_poly)
             w.integer(lnk.end_poly)
 
+        # 7. v2: poly build mode, per-poly areas, area flags & convex area volumes
+        w.integer(self.cfg.poly_mode)
+        for pi in range(len(self.polys)):
+            w.u8(self.polys[pi].area)
+        for a in range(NAV_MAX_AREAS):
+            w.integer(Int(self.area_flags[a]))
+        w.integer(len(self.area_volumes))
+        for vi in range(len(self.area_volumes)):
+            ref vol = self.area_volumes[vi]
+            w.integer(len(vol.verts))
+            for k in range(len(vol.verts)):
+                w.vec3(vol.verts[k])
+            w.f32(vol.hmin)
+            w.f32(vol.hmax)
+            w.u8(vol.area)
+
         w.end()
 
     def deserialize(mut self, mut r: BlobReader) raises:
         """Restores a `NavMesh` from a `'NAVM'` binary blob."""
         var ver = r.enter(NAVMESH_BLOB_TAG, NAVMESH_BLOB_VERSION)
-        _ = ver
 
         # 1. Config
         self.cfg = NavMeshConfig()
@@ -2394,5 +4100,174 @@ struct NavMesh(Copyable, Movable):
             ):
                 raise Error("navmesh blob: off_mesh_link poly index out of bounds")
             self.off_mesh_links.append(OffMeshLink(lid, sp, ep, lrad, lkind, lbi, lcs, lenb, lstart, lend))
+        self._rebuild_off_mesh_id_index()
+
+        # 7. v2 extension (v1 blobs keep legacy rect mode + default areas)
+        self.area_flags = SIMD[DType.uint16, 64](NAV_FLAG_WALK)
+        self.area_flags[0] = 0
+        self.area_volumes = List[NavConvexVolume]()
+        if ver >= 2:
+            self.cfg.poly_mode = r.integer()
+            for pi in range(n_polys):
+                var a_des = r.u8()
+                self.polys[pi].area = a_des
+                self.polys[pi].base_area = a_des if a_des != NAV_AREA_NULL else NAV_AREA_WALKABLE
+            for a in range(NAV_MAX_AREAS):
+                self.area_flags[a] = UInt16(r.integer() & 0xFFFF)
+            var n_vol = r.integer()
+            if r.failed or n_vol < 0 or n_vol > (1 << 16):
+                raise Error("navmesh blob: invalid area volume count")
+            for _ in range(n_vol):
+                var nvv = r.integer()
+                if r.failed or nvv < 0 or nvv > 256:
+                    raise Error("navmesh blob: invalid area volume vertex count")
+                var vv = List[Vec3](capacity=nvv)
+                for _ in range(nvv):
+                    vv.append(r.vec3())
+                var hmn = r.f32()
+                var hmx = r.f32()
+                var va = r.u8()
+                self.area_volumes.append(NavConvexVolume(vv, hmn, hmx, va))
+            if r.failed:
+                raise Error("navmesh blob: truncated v2 extension")
+        else:
+            self.cfg.poly_mode = NAV_POLY_RECT
+        self.epoch += 1
+        self.topology_epoch += 1
+        self.tile_epochs = List[Int](length=len(self.tiles), fill=self.epoch)
+        self._rebuild_off_mesh_id_index()
 
         r.leave()
+
+    def _edge_has_portal(self, poly_idx: Int, a: Vec3, b: Vec3, tol2: Float32 = 0.04) -> Bool:
+        """Returns True if polygon edge `(a, b)` matches an active portal neighbor edge."""
+        ref p = self.polys[poly_idx]
+        var mid_x = (a.x + b.x) * Float32(0.5)
+        var mid_z = (a.z + b.z) * Float32(0.5)
+        for ni in range(len(p.neighbors)):
+            if p.neighbors[ni] < 0 or ni >= len(p.portal_left) or ni >= len(p.portal_right):
+                continue
+            var pl = p.portal_left[ni]
+            var pr = p.portal_right[ni]
+            var pmx = (pl.x + pr.x) * Float32(0.5)
+            var pmz = (pl.z + pr.z) * Float32(0.5)
+            var dx = mid_x - pmx
+            var dz = mid_z - pmz
+            if dx * dx + dz * dz <= tol2:
+                return True
+            # Also check collinear overlap along edge segment
+            var abx = b.x - a.x
+            var abz = b.z - a.z
+            var l2 = abx * abx + abz * abz
+            if l2 > Float32(1.0e-8):
+                var t = max(Float32(0.0), min(Float32(1.0), ((pmx - a.x) * abx + (pmz - a.z) * abz) / l2))
+                var cx = a.x + abx * t
+                var cz = a.z + abz * t
+                if (pmx - cx) * (pmx - cx) + (pmz - cz) * (pmz - cz) <= tol2:
+                    return True
+        return False
+
+    def extract_boundary_edges(
+        self,
+        center_poly: Int,
+        max_hops: Int = 1,
+    ) -> List[Tuple[Vec3, Vec3]]:
+        """Extracts non-portal boundary (cliff/wall) edges of `center_poly` and its
+        `max_hops`-ring neighbor polygons so ORCA can proactively avoid cliffs."""
+        var out = List[Tuple[Vec3, Vec3]]()
+        var n_polys = len(self.polys)
+        if center_poly < 0 or center_poly >= n_polys:
+            return out^
+        var visited = List[Int]()
+        visited.append(center_poly)
+        var frontier_start = 0
+        for _ in range(max(0, min(3, max_hops))):
+            var frontier_end = len(visited)
+            for fi in range(frontier_start, frontier_end):
+                var pi = visited[fi]
+                ref p = self.polys[pi]
+                for ni in range(len(p.neighbors)):
+                    var nb = p.neighbors[ni]
+                    if nb < 0 or nb >= n_polys:
+                        continue
+                    var seen = False
+                    for vk in range(len(visited)):
+                        if visited[vk] == nb:
+                            seen = True
+                            break
+                    if not seen:
+                        visited.append(nb)
+            frontier_start = frontier_end
+
+        for vi in range(len(visited)):
+            var pi = visited[vi]
+            ref p = self.polys[pi]
+            var nv = len(p.verts)
+            for ei in range(nv):
+                var a = p.verts[ei]
+                var b = p.verts[(ei + 1) % nv]
+                if not self._edge_has_portal(pi, a, b):
+                    out.append((a, b))
+        return out^
+
+    def move_along_surface(
+        self,
+        start_poly_in: Int,
+        start_pos: Vec3,
+        target_pos: Vec3,
+        max_steps: Int = 8,
+    ) -> Tuple[Int, Vec3]:
+        """Walks from `(start_poly_in, start_pos)` toward `target_pos` across walkable
+        `NavMesh` portals and strictly clamps `(x, z)` inside valid polygon boundaries
+        (preventing ORCA/SOR depenetration from ever pushing agents off cliffs or into voids)."""
+        var n_polys = len(self.polys)
+        if n_polys == 0:
+            return (-1, target_pos)
+        var cur = start_poly_in
+        if cur < 0 or cur >= n_polys or len(self.polys[cur].verts) < 3:
+            var near = self.find_nearest_poly(start_pos, Float32(4.0))
+            cur = near[0]
+            if cur < 0:
+                return (-1, start_pos)
+
+        # Fast path: target already inside current polygon
+        if self.polys[cur].contains_xz(target_pos, Float32(1.0e-4)):
+            return (cur, Vec3(target_pos.x, self.polys[cur].sample_y(target_pos.x, target_pos.z), target_pos.z))
+
+        # Bounded BFS over connected walkable neighbors (Detour-style moveAlongSurface):
+        # never gets trapped at shared corners/T-junctions while strictly preventing cliff/gap jumps.
+        var max_vis = max(8, min(32, max_steps * 4))
+        var visited = List[Int](capacity=max_vis)
+        visited.append(cur)
+        var head = 0
+        var best_poly = cur
+        var best_pt = self.polys[cur].closest_point_xz(target_pos)
+        var best_d2 = (target_pos.x - best_pt.x) * (target_pos.x - best_pt.x) + (target_pos.z - best_pt.z) * (target_pos.z - best_pt.z)
+
+        while head < len(visited):
+            var u = visited[head]
+            head += 1
+            ref pu = self.polys[u]
+            for ni in range(len(pu.neighbors)):
+                var nb = pu.neighbors[ni]
+                if nb < 0 or nb >= n_polys or len(self.polys[nb].verts) < 3:
+                    continue
+                var seen = False
+                for vk in range(len(visited)):
+                    if visited[vk] == nb:
+                        seen = True
+                        break
+                if seen:
+                    continue
+                if self.polys[nb].contains_xz(target_pos, Float32(1.0e-4)):
+                    return (nb, Vec3(target_pos.x, self.polys[nb].sample_y(target_pos.x, target_pos.z), target_pos.z))
+                var ncp = self.polys[nb].closest_point_xz(target_pos)
+                var nd2 = (target_pos.x - ncp.x) * (target_pos.x - ncp.x) + (target_pos.z - ncp.z) * (target_pos.z - ncp.z)
+                if nd2 + Float32(1.0e-6) < best_d2:
+                    best_d2 = nd2
+                    best_poly = nb
+                    best_pt = ncp
+                if len(visited) < max_vis:
+                    visited.append(nb)
+
+        return (best_poly, best_pt)

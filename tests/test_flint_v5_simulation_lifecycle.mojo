@@ -2,13 +2,14 @@
 from std.testing import assert_equal, assert_true
 from flint.app import AppConfig, EngineApp
 from flint.core.math import Vec3
-from flint.core.serial import BLOB_HEADER_BYTES, BlobReader, BlobWriter, fnv64
+from flint.core.serial import BlobReader, BlobWriter, fnv64
 from flint.nav.plugin import NavAgentComponent, NavMeshComponent, NavPlugin, NavPluginStateResource
 from flint.physics.bvh import Bvh8MeshCollider
 from flint.physics.plugin import ColliderComponent, PhysicsPlugin, RigidBodyComponent
 from flint.physics.shapes_v5 import HeightfieldCollider
 from flint.physics.vehicle import VehicleChassis
-from flint.physics.world import PhysicsWorld, WORLD_BLOB_TAG
+from flint.physics.world import PhysicsWorld
+from flint.platform.os import read_bytes
 from flint.scene import GlobalTransform, LocalTransform, TransformPlugin
 
 
@@ -65,13 +66,8 @@ def check_geometry_restore() raises:
     assert_true(hit.hit)
     assert_equal(hit.point.y, Float32(2))
 
-    # Historical v3 writes the dynamic payload immediately after the 12-byte blob header.
-    var legacy = BlobWriter()
-    legacy.begin(WORLD_BLOB_TAG, 3)
-    for i in range(BLOB_HEADER_BYTES + 24, len(writer.data)):
-        legacy.u8(writer.data[i])
-    legacy.end()
-    var old_reader = BlobReader(legacy.data.copy())
+    # The v3 writer at c72c926 serialized the same scene and one simulation step.
+    var old_reader = BlobReader(read_bytes("tests/fixtures/physics/geometry-v3.phyw"))
     restored.deserialize(old_reader)
     assert_equal(snapshot_hash(restored), snapshot_hash(source))
 
@@ -137,7 +133,8 @@ def check_nav_lifecycle() raises:
         _ = app.world.insert[NavAgentComponent](replacement, NavAgentComponent())
         app.step_one_frame(dt)
         assert_equal(state.crowd.count, 1)
-        assert_equal(len(state.bridge.agents), 1)
+        assert_equal(len(state.bridge.followers), 1)
+        assert_equal(len(state.bridge.agent_ids), 1)
         assert_equal(len(state.entity_to_bridge), 1)
         _ = app.world.despawn(replacement)
     app.step_one_frame(dt)

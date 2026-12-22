@@ -16,6 +16,22 @@ SOMA `Hips` joint, in the model's space: Y up, metres.
 """
 
 from std.math import sqrt, atan2, sin, cos, floor, isfinite, isnan
+from flint.anim.mocap_types import (
+    MbClip,
+    MbQuat,
+    MbSkeleton,
+    MbVec3,
+    MbXform,
+    _cross,
+    _lerp3,
+    _mb_quat_finite,
+    blend_xform,
+    quat_axis_angle,
+    quat_from_basis,
+    quat_slerp,
+    soma_joint_names,
+    world_pose,
+)
 from flint.ml.onnx import OnnxModel
 from flint.ml.tensor import Tensor, DT_F32, DT_I32
 from flint.platform.os import read_bytes
@@ -29,289 +45,6 @@ comptime MB_BOUNDARY_FRAMES: Int = 3
 comptime MB_MAX_FRAMES: Int = MB_MAX_TOKENS * MB_POSES_PER_TOKEN - 2 * MB_BOUNDARY_FRAMES
 comptime MB_FOOT_CONTACTS: Int = 4
 comptime MB_POSE_VALUES: Int = 267
-
-
-def soma_joint_names() -> List[String]:
-    """The 30 joints of the SOMA model, in model order."""
-    return [
-        "Hips", "Spine1", "Spine2", "Chest", "Neck1", "Neck2", "Head", "Jaw", "LeftEye", "RightEye",
-        "LeftShoulder", "LeftArm", "LeftForeArm", "LeftHand", "LeftHandThumbEnd", "LeftHandMiddleEnd",
-        "RightShoulder", "RightArm", "RightForeArm", "RightHand", "RightHandThumbEnd", "RightHandMiddleEnd",
-        "LeftLeg", "LeftShin", "LeftFoot", "LeftToeBase", "RightLeg", "RightShin", "RightFoot", "RightToeBase",
-    ]
-
-
-# ------------------------------------------------------------------------------------- math
-# Warp-compatible float32 quaternion/transform math, so results match the reference runtime.
-
-@fieldwise_init
-struct MbVec3(Copyable, ImplicitlyCopyable, Movable):
-    var x: Float32
-    var y: Float32
-    var z: Float32
-
-    def __add__(self, o: Self) -> Self:
-        return Self(self.x + o.x, self.y + o.y, self.z + o.z)
-
-    def __sub__(self, o: Self) -> Self:
-        return Self(self.x - o.x, self.y - o.y, self.z - o.z)
-
-    def __mul__(self, s: Float32) -> Self:
-        return Self(self.x * s, self.y * s, self.z * s)
-
-    def length(self) -> Float32:
-        return sqrt(self.x * self.x + self.y * self.y + self.z * self.z)
-
-    def normalized(self) -> Self:
-        var l = self.length()
-        if l > 0:
-            return self * (1.0 / l)
-        return Self(0, 0, 0)
-
-
-def _cross(a: MbVec3, b: MbVec3) -> MbVec3:
-    return MbVec3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
-
-
-def _lerp3(a: MbVec3, b: MbVec3, t: Float32) -> MbVec3:
-    if not isfinite(t):
-        return a
-    return a + (b - a) * t
-
-
-@fieldwise_init
-struct MbQuat(Copyable, ImplicitlyCopyable, Movable):
-    var x: Float32
-    var y: Float32
-    var z: Float32
-    var w: Float32
-
-    @staticmethod
-    def identity() -> Self:
-        return Self(0, 0, 0, 1)
-
-    def __mul__(self, o: Self) -> Self:
-        return Self(
-            self.w * o.x + self.x * o.w + self.y * o.z - self.z * o.y,
-            self.w * o.y - self.x * o.z + self.y * o.w + self.z * o.x,
-            self.w * o.z + self.x * o.y - self.y * o.x + self.z * o.w,
-            self.w * o.w - self.x * o.x - self.y * o.y - self.z * o.z,
-        )
-
-    def inverse(self) -> Self:
-        return Self(-self.x, -self.y, -self.z, self.w)
-
-    def normalized(self) -> Self:
-        var l = sqrt(self.x * self.x + self.y * self.y + self.z * self.z + self.w * self.w)
-        if l > 0:
-            var s = 1.0 / l
-            return Self(self.x * s, self.y * s, self.z * s, self.w * s)
-        return Self(0, 0, 0, 0)
-
-    def rotate(self, v: MbVec3) -> MbVec3:
-        var u = MbVec3(self.x, self.y, self.z)
-        var c = _cross(u, v)
-        return v * (2.0 * self.w * self.w - 1.0) + c * (2.0 * self.w) + u * (2.0 * (u.x * v.x + u.y * v.y + u.z * v.z))
-
-    def rotate_inv(self, v: MbVec3) -> MbVec3:
-        return self.inverse().rotate(v)
-
-
-def quat_axis_angle(axis: MbVec3, angle: Float32) -> MbQuat:
-    var s = sin(angle * 0.5)
-    var n = axis.normalized()
-    return MbQuat(n.x * s, n.y * s, n.z * s, cos(angle * 0.5))
-
-
-def _mb_quat_finite(q: MbQuat) -> Bool:
-    return isfinite(q.x) and isfinite(q.y) and isfinite(q.z) and isfinite(q.w)
-
-
-def quat_slerp(q0: MbQuat, q1: MbQuat, t: Float32) -> MbQuat:
-    """Warp's quat_slerp: q0 * exp(t * log(q0^-1 q1)), the short way round."""
-    var sq0 = q0.normalized() if _mb_quat_finite(q0) else MbQuat.identity()
-    if sq0.x == 0 and sq0.y == 0 and sq0.z == 0 and sq0.w == 0:
-        sq0 = MbQuat.identity()
-    var sq1 = q1.normalized() if _mb_quat_finite(q1) else sq0
-    if sq1.x == 0 and sq1.y == 0 and sq1.z == 0 and sq1.w == 0:
-        sq1 = sq0
-    if not isfinite(t):
-        return sq0
-    var d = sq0.inverse() * sq1
-    var v = MbVec3(d.x, d.y, d.z)
-    var axis = v.normalized()
-    if d.w < 0:
-        axis = axis * -1.0
-    var angle = 2.0 * atan2(v.length(), abs(d.w))
-    var res = (sq0 * quat_axis_angle(axis, t * angle)).normalized()
-    if not _mb_quat_finite(res) or (res.x == 0 and res.y == 0 and res.z == 0 and res.w == 0):
-        return sq0
-    return res
-
-
-def quat_from_basis(x: MbVec3, y: MbVec3, z: MbVec3) -> MbQuat:
-    """Warp's quat_from_matrix for the matrix with columns x, y, z."""
-    var m00 = x.x
-    var m10 = x.y
-    var m20 = x.z
-    var m01 = y.x
-    var m11 = y.y
-    var m21 = y.z
-    var m02 = z.x
-    var m12 = z.y
-    var m22 = z.z
-    var tr = m00 + m11 + m22
-    var qx: Float32
-    var qy: Float32
-    var qz: Float32
-    var qw: Float32
-    if tr >= 0:
-        var h = sqrt(tr + 1.0)
-        qw = 0.5 * h
-        h = 0.5 / h
-        qx = (m21 - m12) * h
-        qy = (m02 - m20) * h
-        qz = (m10 - m01) * h
-    else:
-        var md = 0
-        if m11 > m00:
-            md = 1
-        if m22 > (m11 if md == 1 else m00):
-            md = 2
-        if md == 0:
-            var h = sqrt((m00 - (m11 + m22)) + 1.0)
-            qx = 0.5 * h
-            h = 0.5 / h
-            qy = (m01 + m10) * h
-            qz = (m20 + m02) * h
-            qw = (m21 - m12) * h
-        elif md == 1:
-            var h = sqrt((m11 - (m22 + m00)) + 1.0)
-            qy = 0.5 * h
-            h = 0.5 / h
-            qz = (m12 + m21) * h
-            qx = (m01 + m10) * h
-            qw = (m02 - m20) * h
-        else:
-            var h = sqrt((m22 - (m00 + m11)) + 1.0)
-            qz = 0.5 * h
-            h = 0.5 / h
-            qx = (m20 + m02) * h
-            qy = (m12 + m21) * h
-            qw = (m10 - m01) * h
-    return MbQuat(qx, qy, qz, qw).normalized()
-
-
-@fieldwise_init
-struct MbXform(Copyable, ImplicitlyCopyable, Movable):
-    """A rigid transform: rotate by q, then translate by p."""
-    var p: MbVec3
-    var q: MbQuat
-
-    @staticmethod
-    def identity() -> Self:
-        return Self(MbVec3(0, 0, 0), MbQuat.identity())
-
-    def __mul__(self, o: Self) -> Self:
-        return Self(self.p + self.q.rotate(o.p), self.q * o.q)
-
-    def inverse(self) -> Self:
-        var qi = self.q.inverse()
-        return Self(qi.rotate(self.p) * -1.0, qi)
-
-
-def blend_xform(a: MbXform, b: MbXform, t: Float32) -> MbXform:
-    return MbXform(_lerp3(a.p, b.p, t), quat_slerp(a.q, b.q, t))
-
-
-# --------------------------------------------------------------------------------- skeleton
-
-struct MbSkeleton(Copyable, Movable):
-    var names: List[String]
-    var parents: List[Int]
-    var reference: List[MbXform]
-
-    def __init__(out self):
-        self.names = List[String]()
-        self.parents = List[Int]()
-        self.reference = List[MbXform]()
-
-    def num_joints(self) -> Int:
-        return len(self.names)
-
-    def joint_index(self, name: String) -> Int:
-        for k in range(len(self.names)):
-            if self.names[k] == name:
-                return k
-        return -1
-
-
-def world_pose(skel: MbSkeleton, local: List[MbXform], root: MbXform) -> List[MbXform]:
-    """World transforms of one pose (parents precede their children)."""
-    var out = List[MbXform](capacity=len(local))
-    for j in range(len(local)):
-        var p = skel.parents[j] if j < len(skel.parents) else -1
-        var parent_xf = root if (p < 0 or p >= len(out)) else out[p]
-        out.append(parent_xf * local[j])
-    return out^
-
-
-struct MbClip(Copyable, Movable):
-    """An animation clip: local transforms per frame, at `sample_rate` Hz."""
-    var skeleton: MbSkeleton
-    var sample_rate: Float32
-    var frames: List[List[MbXform]]
-
-    def __init__(out self):
-        self.skeleton = MbSkeleton()
-        self.sample_rate = 30
-        self.frames = List[List[MbXform]]()
-
-    def num_frames(self) -> Int:
-        return len(self.frames)
-
-    def duration(self) -> Float32:
-        if len(self.frames) <= 1 or not isfinite(self.sample_rate) or self.sample_rate <= 0.0:
-            return Float32(0)
-        return Float32(len(self.frames) - 1) / self.sample_rate
-
-    def sample(self, time: Float32, root_offset: MbXform = MbXform.identity()) -> List[MbXform]:
-        """The pose at `time` (clamped), blending the two nearest frames; root moved by root_offset."""
-        var nj = self.skeleton.num_joints()
-        if len(self.frames) == 0:
-            var ref_out = List[MbXform](capacity=nj)
-            for j in range(nj):
-                var x = self.skeleton.reference[j] if j < len(self.skeleton.reference) else MbXform.identity()
-                if j == 0:
-                    x = root_offset * x
-                ref_out.append(x)
-            return ref_out^
-        var last = len(self.frames) - 1
-        var sr = self.sample_rate if (isfinite(self.sample_rate) and self.sample_rate > 0.0) else Float32(0.0)
-        var fr: Float32 = 0.0
-        if not isnan(time) and time > Float32(0.0):
-            if not isfinite(time):
-                fr = Float32(last)
-            else:
-                fr = time * sr
-                if not isfinite(fr) or fr >= Float32(last):
-                    fr = Float32(last)
-        var f = min(max(Int(floor(fr)), 0), last)
-        var blend: Float32 = 0
-        if f < last:
-            blend = min(max(fr - Float32(f), Float32(0)), Float32(1))
-        var g = min(f + 1, last)
-        var n_f = len(self.frames[f])
-        var n_g = len(self.frames[g])
-        var out = List[MbXform](capacity=nj)
-        for j in range(nj):
-            var xf = self.frames[f][j] if j < n_f else (self.skeleton.reference[j] if j < len(self.skeleton.reference) else MbXform.identity())
-            var xg = self.frames[g][j] if j < n_g else (self.skeleton.reference[j] if j < len(self.skeleton.reference) else MbXform.identity())
-            var x = blend_xform(xf, xg, blend)
-            if j == 0:
-                x = root_offset * x
-            out.append(x)
-        return out^
 
 
 def _euler_quat(angles: List[Float32], order: List[Int]) -> MbQuat:
@@ -500,6 +233,10 @@ def _fold_root(clip: MbClip) -> MbClip:
             else:
                 pose.append(clip.frames[f][j])
         out.frames.append(pose^)
+    out.left_foot_contacts = clip.left_foot_contacts.copy()
+    out.right_foot_contacts = clip.right_foot_contacts.copy()
+    out.left_hand_contacts = clip.left_hand_contacts.copy()
+    out.right_hand_contacts = clip.right_hand_contacts.copy()
     return out^
 
 
@@ -517,6 +254,10 @@ def retarget_clip(clip: MbClip, skel: MbSkeleton) -> MbClip:
         for j in range(skel.num_joints()):
             pose.append(clip.frames[f][src[j]] if src[j] >= 0 else skel.reference[j])
         out.frames.append(pose^)
+    out.left_foot_contacts = clip.left_foot_contacts.copy()
+    out.right_foot_contacts = clip.right_foot_contacts.copy()
+    out.left_hand_contacts = clip.left_hand_contacts.copy()
+    out.right_hand_contacts = clip.right_hand_contacts.copy()
     return out^
 
 
@@ -579,6 +320,32 @@ struct MbMotion(Copyable, Movable):
 
     def num_frames(self) -> Int:
         return len(self.poses)
+
+    def to_mb_clip(
+        self,
+        skel: MbSkeleton,
+        sample_rate: Float32 = MB_SAMPLE_RATE,
+        contact_threshold: Float32 = Float32(0.5),
+    ) -> MbClip:
+        """Convert generated motion + foot-contact curves into a `MbClip` preserving contact flags."""
+        var clip = MbClip()
+        clip.skeleton = skel.copy()
+        clip.sample_rate = sample_rate
+        var nf = len(self.poses)
+        clip.left_foot_contacts = List[Bool](capacity=nf)
+        clip.right_foot_contacts = List[Bool](capacity=nf)
+        clip.left_hand_contacts = List[Bool](length=nf, fill=False)
+        clip.right_hand_contacts = List[Bool](length=nf, fill=False)
+        for f in range(nf):
+            clip.frames.append(self.poses[f].copy())
+            if f < len(self.contacts):
+                var c = self.contacts[f]
+                clip.left_foot_contacts.append(c[0] >= contact_threshold or c[1] >= contact_threshold)
+                clip.right_foot_contacts.append(c[2] >= contact_threshold or c[3] >= contact_threshold)
+            else:
+                clip.left_foot_contacts.append(False)
+                clip.right_foot_contacts.append(False)
+        return clip^
 
 
 struct MotionBricks(Movable):

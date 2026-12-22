@@ -17,12 +17,15 @@ from flint.assets.cooker_v2 import cook_workspace
 from flint.assets.flpk_v3 import (
     ASSET_KIND_MESH,
     ASSET_KIND_RAW,
+    SUB_ID_MODEL_SOURCE,
+    SUB_ID_SOURCE_GLB,
     TEX_FMT_BC5_UNORM,
     AssetMeta,
     AssetUuid,
     FlpkV3MappedArchive,
     write_flmeta,
 )
+from flint.assets.glb_native import parse_native_glb
 from flint.assets.glb_writer import encode_native_glb
 from flint.assets.image import write_png
 from flint.assets.mesh_builder import MeshBuilder
@@ -32,11 +35,16 @@ from flint.audio import encode_qoa
 from flint.core.anchor import anchor_shutdown
 from flint.core.build_info import (
     FLINT_ENGINE_VERSION,
+    build_commit,
+    build_stamp,
     check_flint_version_pin,
     flint_version_pin,
+    pack_elf_note_flint_stamp,
+    parse_elf_note_flint_stamp,
     parse_flint_version_from_toml_bytes,
+    parse_macho_flint_stamp,
+    parse_pe_flint_stamp,
 )
-from flint.core.build_stamp import BUILD_COMMIT
 from flint.core.cvars import CVAR_COUNT, cvar_entry
 from flint.core.jobs import JobPool
 from flint.core.log import LOG_CORE, flush_log, log_info, log_path, start_log, state_directory
@@ -128,11 +136,30 @@ def _run_sh(cmd: String, out_path: String) -> Int:
         return -1
 
 
+def _cwd() -> String:
+    var buf = List[UInt8](length=4096, fill=0)
+    var got = external_call["getcwd", Int](buf.unsafe_ptr(), 4096)
+    if got == 0:
+        return String()
+    var n = 0
+    while n < len(buf) and buf[n] != 0:
+        n += 1
+    var sl = List[UInt8](capacity=n)
+    for i in range(n):
+        sl.append(buf[i])
+    return String(unsafe_from_utf8=sl)
+
+
 def _repo_root() -> String:
-    if file_size("/home/user/flint/tools/flint.sh") > 0:
-        return "/home/user/flint"
-    if file_size("tools/flint.sh") > 0:
-        return "."
+    # The checkout under test: FLINT_ROOT when set, else the working directory
+    # (tools/flint.sh runs tests from the repo root). Never a fixed path, or a
+    # worktree run would scaffold against a different checkout's commit.
+    var env = _env_present("FLINT_ROOT")
+    if env[0] and file_size(env[1] + "/tools/flint.sh") > 0:
+        return env[1]
+    var cwd = _cwd()
+    if cwd.byte_length() > 0 and file_size(cwd + "/tools/flint.sh") > 0:
+        return cwd
     return "/home/user/flint"
 
 
@@ -191,9 +218,13 @@ def _make_minimal_wav_16bit(sample_rate: Int = 22050, num_samples: Int = 64) -> 
 def test_f01_hygiene_env_and_paths(tmp_root: String, repo_root: String) raises:
     print("  [1/6] F01: Zero game leaks, FLINT_* env vars, and project-named log paths...")
     var grep_out = tmp_root + "/f01_grep.out"
+    # Match the legacy environment prefix at an identifier boundary so
+    # legitimate USD asset constants such as USD_MAX_FILE_BYTES stay valid.
+    var leaks = "Maroon|maroon|deepsong|Deepsong|sharddepth|Sharddepth|SHARDDEPTH|(^|[^[:alnum:]_])SD_[A-Z0-9_]+"
+    assert_equal(_run_sh("echo 'getenv(SD_LOG)' | grep -E " + _sh_quote(leaks), grep_out), 0)
+    assert_equal(_run_sh("echo 'USD_MAX_FILE_BYTES' | grep -E " + _sh_quote(leaks), grep_out), 1)
     var rc = _run_sh(
-        "grep -rnE 'Maroon|maroon|deepsong|Deepsong|sharddepth|Sharddepth|SHARDDEPTH|SD_[A-Z0-9_]+' "
-        + _sh_quote(repo_root + "/src/flint/"),
+        "grep -rnE " + _sh_quote(leaks) + " " + _sh_quote(repo_root + "/src/flint/"),
         grep_out,
     )
     assert_equal(rc, 1)
@@ -357,6 +388,8 @@ def test_f03_flint_new_crash_handler_and_logs(tmp_root: String, repo_root: Strin
         "bash " + _sh_quote(repo_root + "/tools/flint.sh") + " new " + _sh_quote(proj),
         new_out,
     )
+    if rc_new != 0:
+        print("  [F03] flint.sh new rc=" + String(rc_new) + " output:\n" + _read_text(new_out))
     assert_equal(rc_new, 0)
 
     var main_src = _read_text(proj + "/src/main.mojo")
@@ -382,6 +415,9 @@ def test_f03_flint_new_crash_handler_and_logs(tmp_root: String, repo_root: Strin
         + " --headless-smoke",
         smoke_out,
     )
+    if rc_smoke != 0:
+        # Show what the scaffolded game printed.
+        print("  [F03] headless smoke rc=" + String(rc_smoke) + " output:\n" + _read_text(smoke_out))
     assert_equal(rc_smoke, 0)
 
     var expected_log = game_xdg + "/hygiene_sample_game/logs/hygiene_sample_game.log"
@@ -746,7 +782,8 @@ def test_f26b_flint_version_pin_and_toml(tmp_root: String, repo_root: String) ra
     assert_false(check_flint_version_pin("99.0.0+deadbeef")[0])
     assert_false(check_flint_version_pin("6.0.0")[0])
     assert_false(check_flint_version_pin("not-a-version")[0])
-    if String(BUILD_COMMIT) != "dev":
+    assert_true(build_stamp().byte_length() > 0)
+    if build_commit() != "dev":
         assert_false(check_flint_version_pin("5.0.0+deadbeef")[0])
 
     var sample_toml = String(
@@ -959,6 +996,347 @@ def test_t5_hot_reload_texture_role_and_zero_byte_loose_parity(
     srv_bad.close()
 
 
+def _put_u16_le_hyg(mut buf: List[UInt8], off: Int, v: UInt16):
+    buf[off] = UInt8(v & 0xFF)
+    buf[off + 1] = UInt8((v >> 8) & 0xFF)
+
+
+def _put_u32_le_hyg(mut buf: List[UInt8], off: Int, v: UInt32):
+    buf[off] = UInt8(v & 0xFF)
+    buf[off + 1] = UInt8((v >> 8) & 0xFF)
+    buf[off + 2] = UInt8((v >> 16) & 0xFF)
+    buf[off + 3] = UInt8((v >> 24) & 0xFF)
+
+
+def _put_u64_le_hyg(mut buf: List[UInt8], off: Int, v: UInt64):
+    for i in range(8):
+        buf[off + i] = UInt8((v >> UInt64(i * 8)) & 0xFF)
+
+
+def _put_ascii_hyg(mut buf: List[UInt8], off: Int, text: String):
+    var b = text.as_bytes()
+    for i in range(len(b)):
+        buf[off + i] = b[i]
+
+
+def _make_synthetic_macho_stamp(stamp: String) -> List[UInt8]:
+    var sb = stamp.as_bytes()
+    var payload_len = len(sb) + 1
+    var total = 184 + payload_len
+    var buf = List[UInt8](length=total, fill=0)
+    _put_u32_le_hyg(buf, 0, UInt32(0xFEEDFACF))  # MH_MAGIC_64
+    _put_u32_le_hyg(buf, 16, UInt32(1))          # ncmds
+    _put_u32_le_hyg(buf, 20, UInt32(152))        # sizeofcmds = 72 + 80
+    _put_u32_le_hyg(buf, 32, UInt32(0x19))       # LC_SEGMENT_64
+    _put_u32_le_hyg(buf, 36, UInt32(152))        # cmdsize
+    _put_ascii_hyg(buf, 40, "__DATA")
+    _put_u32_le_hyg(buf, 96, UInt32(1))          # nsects
+    _put_ascii_hyg(buf, 104, "__flint_stamp")
+    _put_ascii_hyg(buf, 120, "__DATA")
+    _put_u64_le_hyg(buf, 144, UInt64(payload_len))
+    _put_u32_le_hyg(buf, 152, UInt32(184))
+    _put_ascii_hyg(buf, 184, stamp)
+    return buf^
+
+
+def _make_synthetic_pe_stamp(stamp: String) -> List[UInt8]:
+    var sb = stamp.as_bytes()
+    var payload_len = len(sb) + 1
+    var total = 128 + payload_len
+    var buf = List[UInt8](length=total, fill=0)
+    buf[0] = 77  # 'M'
+    buf[1] = 90  # 'Z'
+    _put_u32_le_hyg(buf, 60, UInt32(64))         # e_lfanew -> PE header
+    buf[64] = 80  # 'P'
+    buf[65] = 69  # 'E'
+    _put_u16_le_hyg(buf, 70, UInt16(1))          # NumberOfSections
+    _put_u16_le_hyg(buf, 84, UInt16(0))          # SizeOfOptionalHeader
+    _put_ascii_hyg(buf, 88, ".flntstm")          # 8-byte COFF section name
+    _put_u32_le_hyg(buf, 104, UInt32(payload_len))  # SizeOfRawData
+    _put_u32_le_hyg(buf, 108, UInt32(128))          # PointerToRawData
+    _put_ascii_hyg(buf, 128, stamp)
+    return buf^
+
+
+def test_f16_build_stamp_freshness_invalidation(tmp_root: String, repo_root: String) raises:
+    print("  [7] F16: zero-build_stamp.mojo ELF/Mach-O/PE post-link stamp & .opt freshness in tools/flint.sh...")
+
+    # 1. Direct ELF, Mach-O, and PE post-link stamp roundtrip verification (#027)
+    var sample_stamp = String("deadbeef+dirty mojo 1.2.0")
+    var elf_note = pack_elf_note_flint_stamp(sample_stamp)
+    assert_equal(parse_elf_note_flint_stamp(elf_note), sample_stamp)
+    var macho_img = _make_synthetic_macho_stamp(sample_stamp)
+    assert_equal(parse_macho_flint_stamp(macho_img), sample_stamp)
+    var pe_img = _make_synthetic_pe_stamp(sample_stamp)
+    assert_equal(parse_pe_flint_stamp(pe_img), sample_stamp)
+    assert_true(build_stamp().byte_length() > 0)
+    assert_true(build_commit().byte_length() > 0)
+
+    # 2. Live tools/flint.sh build with FLINT_NO_BUILD_STAMP_MOJO=1: zero build_stamp.mojo,
+    #    post-link ELF .note.flint.stamp read via flint.core.build_info.build_stamp()/build_commit().
+    var fake_repo = tmp_root + "/f16_repo"
+    assert_true(make_dirs(fake_repo + "/tools"))
+    assert_true(make_dirs(fake_repo + "/src/flint/core"))
+    assert_true(make_dirs(fake_repo + "/src/flint/platform"))
+    assert_true(make_dirs(fake_repo + "/examples/minimal_spark"))
+    assert_true(make_dirs(fake_repo + "/tests"))
+
+    var flint_sh_src = _read_text(repo_root + "/tools/flint.sh")
+    assert_true(flint_sh_src.byte_length() > 0)
+    assert_true(_write_text(fake_repo + "/tools/flint.sh", flint_sh_src))
+    var build_info_src = _read_text(repo_root + "/src/flint/core/build_info.mojo")
+    assert_true(build_info_src.byte_length() > 0)
+    assert_true(_write_text(fake_repo + "/src/flint/__init__.mojo", '"""flint stub"""\n'))
+    assert_true(_write_text(fake_repo + "/src/flint/core/__init__.mojo", '"""core stub"""\n'))
+    assert_true(_write_text(fake_repo + "/src/flint/core/build_info.mojo", build_info_src))
+    assert_true(_write_text(fake_repo + "/src/flint/platform/__init__.mojo", '"""platform stub"""\n'))
+    assert_true(
+        _write_text(
+            fake_repo + "/src/flint/platform/os.mojo",
+            '"""Minimal os stub for F16 post-link stamp test."""\n'
+            "def env_value(key: String) -> String:\n"
+            "    _ = key\n"
+            "    return String()\n",
+        )
+    )
+    assert_true(_write_text(fake_repo + "/.gitignore", "build/\nsrc/flint/core/build_stamp.mojo\n"))
+    assert_true(
+        _write_text(
+            fake_repo + "/examples/minimal_spark/main.mojo",
+            "from flint.core.build_info import build_commit, build_stamp\n"
+            "def main():\n"
+            '    print(build_commit() + "|" + build_stamp())\n',
+        )
+    )
+
+    var env_mojo_prefix = _env_present("MOJO_PREFIX")
+    var mojo_prefix = env_mojo_prefix[1] if (
+        env_mojo_prefix[0] and env_mojo_prefix[1].byte_length() > 0
+    ) else (repo_root + "/.pixi/envs/default")
+    var env_mojo = _env_present("MOJO")
+    var mojo_bin = env_mojo[1] if (
+        env_mojo[0] and env_mojo[1].byte_length() > 0
+    ) else (mojo_prefix + "/bin/mojo")
+    var env_mod = _env_present("MODULAR_HOME")
+    var modular_home = env_mod[1] if (
+        env_mod[0] and env_mod[1].byte_length() > 0
+    ) else (mojo_prefix + "/share/max")
+    var env_ld = _env_present("LD_LIBRARY_PATH")
+    var ld_lib = env_ld[1] if (
+        env_ld[0] and env_ld[1].byte_length() > 0
+    ) else (mojo_prefix + "/lib")
+
+    var env_cmd = (
+        "env -u FLINT_BUILD_STAMP MOJO="
+        + _sh_quote(mojo_bin)
+        + " MOJO_PREFIX="
+        + _sh_quote(mojo_prefix)
+        + " MODULAR_HOME="
+        + _sh_quote(modular_home)
+        + " LD_LIBRARY_PATH="
+        + _sh_quote(ld_lib)
+        + " FLINT_NO_BUILD_STAMP_MOJO=1 FLINT_AUTO_PKG_CACHE=0 FLINT_USE_MOJOPKG=0 FLINT_FORCE_BUILD=0 "
+    )
+    var build_cmd = env_cmd + "bash " + _sh_quote(fake_repo + "/tools/flint.sh") + " build spark"
+
+    # Initial git commit (sha1)
+    var git_init_out = tmp_root + "/f16_git_init.out"
+    var rc_init = _run_sh(
+        "git -C "
+        + _sh_quote(fake_repo)
+        + " init -q && git -C "
+        + _sh_quote(fake_repo)
+        + " config user.email test@flint.local && git -C "
+        + _sh_quote(fake_repo)
+        + " config user.name test && git -C "
+        + _sh_quote(fake_repo)
+        + " add .gitignore tools/flint.sh src/ examples/minimal_spark/main.mojo && git -C "
+        + _sh_quote(fake_repo)
+        + " commit -q -m c1 && git -C "
+        + _sh_quote(fake_repo)
+        + " rev-parse --short HEAD",
+        git_init_out,
+    )
+    assert_equal(rc_init, 0)
+    var sha1 = String(_read_text(git_init_out).strip())
+    assert_true(sha1.byte_length() >= 4)
+
+    var stamp_path = fake_repo + "/src/flint/core/build_stamp.mojo"
+    var bin_path = fake_repo + "/build/flint-spark"
+    var opt_path = bin_path + ".opt"
+
+    # Case 1: Initial clean build -> ZERO build_stamp.mojo, ELF note carries "<sha1> mojo <ver>"
+    var b1_out = tmp_root + "/f16_b1.out"
+    var rc_b1 = _run_sh(build_cmd, b1_out)
+    if rc_b1 != 0:
+        print("  [F16 Case 1] build output:\n" + _read_text(b1_out))
+    assert_equal(rc_b1, 0)
+    assert_true(file_size(stamp_path) < 0, "FLINT_NO_BUILD_STAMP_MOJO=1 must not create build_stamp.mojo")
+
+    var r1_out = tmp_root + "/f16_r1.out"
+    assert_equal(_run_sh("env -u FLINT_BUILD_STAMP " + _sh_quote(bin_path), r1_out), 0)
+    var r1_txt = String(_read_text(r1_out).strip())
+    assert_true(r1_txt.startswith(sha1 + "|" + sha1 + " mojo "), "unexpected ELF stamp output: " + r1_txt)
+
+    # Case 2: Second build with no changes -> Up-to-date and preserves binary mtime
+    var m1_bin_out = tmp_root + "/f16_m1_bin.out"
+    assert_equal(_run_sh("stat -c '%y' " + _sh_quote(bin_path), m1_bin_out), 0)
+    var m1_bin = String(_read_text(m1_bin_out).strip())
+
+    var b2_out = tmp_root + "/f16_b2.out"
+    assert_equal(_run_sh(build_cmd, b2_out), 0)
+    assert_true(_read_text(b2_out).find("[Flint] Up-to-date: build/flint-spark") >= 0)
+
+    var m2_bin_out = tmp_root + "/f16_m2_bin.out"
+    assert_equal(_run_sh("stat -c '%y' " + _sh_quote(bin_path), m2_bin_out), 0)
+    assert_equal(String(_read_text(m2_bin_out).strip()), m1_bin)
+
+    # Case 3a: Dirty-tree change (untracked file, .mojo untouched) -> dev build stays Up-to-date (no cache thrash)
+    assert_true(_write_text(fake_repo + "/notes.txt", "dirty\n"))
+    var b3a_out = tmp_root + "/f16_b3a.out"
+    assert_equal(_run_sh(build_cmd, b3a_out), 0)
+    assert_true(_read_text(b3a_out).find("[Flint] Up-to-date: build/flint-spark") >= 0)
+
+    # Case 3b: Forced release/dirty stamp (FLINT_STAMP_DIRTY=1 FLINT_FORCE_BUILD=1) -> embeds "<sha1>+dirty"
+    var b3_out = tmp_root + "/f16_b3.out"
+    var build_cmd_dirty = (
+        "env -u FLINT_BUILD_STAMP MOJO="
+        + _sh_quote(mojo_bin)
+        + " MOJO_PREFIX="
+        + _sh_quote(mojo_prefix)
+        + " MODULAR_HOME="
+        + _sh_quote(modular_home)
+        + " LD_LIBRARY_PATH="
+        + _sh_quote(ld_lib)
+        + " FLINT_NO_BUILD_STAMP_MOJO=1 FLINT_AUTO_PKG_CACHE=0 FLINT_USE_MOJOPKG=0"
+        + " FLINT_STAMP_DIRTY=1 FLINT_FORCE_BUILD=1 bash "
+        + _sh_quote(fake_repo + "/tools/flint.sh")
+        + " build spark"
+    )
+    assert_equal(_run_sh(build_cmd_dirty, b3_out), 0)
+    assert_equal(_read_text(b3_out).find("Up-to-date"), -1)
+    assert_true(file_size(stamp_path) < 0)
+
+    var r3_out = tmp_root + "/f16_r3.out"
+    assert_equal(_run_sh("env -u FLINT_BUILD_STAMP " + _sh_quote(bin_path), r3_out), 0)
+    var r3_txt = String(_read_text(r3_out).strip())
+    assert_true(
+        r3_txt.startswith(sha1 + "+dirty|" + sha1 + "+dirty mojo "),
+        "unexpected dirty ELF stamp output: " + r3_txt,
+    )
+
+    # Case 4: Commit change (sha1 -> sha2) + .opt sidecar mutation invalidates and embeds sha2
+    var c2_out = tmp_root + "/f16_c2.out"
+    assert_equal(
+        _run_sh(
+            "git -C "
+            + _sh_quote(fake_repo)
+            + " add notes.txt && git -C "
+            + _sh_quote(fake_repo)
+            + " commit -q -m c2 && git -C "
+            + _sh_quote(fake_repo)
+            + " rev-parse --short HEAD",
+            c2_out,
+        ),
+        0,
+    )
+    var sha2 = String(_read_text(c2_out).strip())
+    assert_true(sha2.byte_length() >= 4 and sha2 != sha1)
+
+    var opt_orig = String(_read_text(opt_path).strip())
+    assert_true(opt_orig.byte_length() > 0)
+    assert_true(_write_text(opt_path, opt_orig + "|mutated=1\n"))
+    var touch4_out = tmp_root + "/f16_touch4.out"
+    assert_equal(_run_sh("touch -d '+5 seconds' " + _sh_quote(bin_path), touch4_out), 0)
+
+    var b4_out = tmp_root + "/f16_b4.out"
+    assert_equal(_run_sh(build_cmd, b4_out), 0)
+    assert_equal(_read_text(b4_out).find("Up-to-date"), -1)
+    assert_equal(String(_read_text(opt_path).strip()), opt_orig)
+    assert_true(file_size(stamp_path) < 0)
+
+    var r4_out = tmp_root + "/f16_r4.out"
+    assert_equal(_run_sh("env -u FLINT_BUILD_STAMP " + _sh_quote(bin_path), r4_out), 0)
+    var r4_txt = String(_read_text(r4_out).strip())
+    assert_true(r4_txt.startswith(sha2 + "|" + sha2 + " mojo "), "unexpected sha2 ELF stamp output: " + r4_txt)
+
+
+def test_model_recipe_cook(tmp: String) raises:
+    var project = tmp + "/model-project"
+    assert_true(make_dirs(project))
+    var source = String("assembly 1\npart post\n  lathe 12 0 0 1 0 1 1 0 1\nend\nplace a post\nplace b post parent a at 0 2 0\n")
+    assert_true(_write_text(project + "/rig.flmodel", source))
+    var pool = JobPool()
+    assert_true(pool.start(2))
+    var path = tmp + "/model.flpk"
+    var first = cook_workspace(project, path, pool, cache_dir=tmp + "/model-cache")
+    assert_true(first.ok)
+    assert_equal(first.cooked_count, 1)
+    var pack = FlpkV3MappedArchive.open(path)
+    var edit = pack.read_by_path("rig.flmodel", SUB_ID_MODEL_SOURCE, verify_crc=True)
+    assert_true(edit[0])
+    assert_equal(String(from_utf8=edit[1].copy()), source)
+    var exchange = pack.read_by_path("rig.flmodel", SUB_ID_SOURCE_GLB, verify_crc=True)
+    assert_true(exchange[0])
+    var model = parse_native_glb(exchange[1])
+    assert_equal(len(model.meshes), 1)
+    assert_equal(len(model.nodes), 2)
+    assert_equal(model.nodes[1].translation.y, Float32(2))
+    var warm = cook_workspace(project, path, pool, cache_dir=tmp + "/model-cache")
+    assert_true(warm.ok)
+    assert_equal(warm.cooked_count, 0)
+    pool.stop()
+
+
+def test_v16b_fuzz_seeds_qualify_sha256_and_no_legacy_stamp(tmp_root: String, repo_root: String) raises:
+    print("  [v16-B] Committed fuzz seeds, qualify_graphics.sh SHA-256 & zero legacy build_stamp.mojo in E2E scripts...")
+    # 1. All 6 committed fuzz seeds exist under tests/fuzz_seeds/ and have non-empty magic headers
+    var seed_names = List[String]()
+    seed_names.append("seed.flpk")
+    seed_names.append("seed.b3dm")
+    seed_names.append("seed.webp")
+    seed_names.append("seed.mp4")
+    seed_names.append("seed.dxf")
+    seed_names.append("seed.net")
+    for i in range(len(seed_names)):
+        var sp = repo_root + "/tests/fuzz_seeds/" + seed_names[i]
+        assert_true(file_size(sp) >= 16, "missing or empty fuzz seed: " + sp)
+
+    # 2. tools/qualify_graphics.sh uses _resolve_module_parts (never nonexistent _resolve_module)
+    var q_src = _read_text(repo_root + "/tools/qualify_graphics.sh")
+    assert_true(q_src.find("_resolve_module_parts") >= 0)
+    assert_equal(q_src.find("resolver._resolve_module("), -1)
+
+    # Verify _compute_flip_source_sha256 runs cleanly without hitting the exception fallback
+    var sha_out = tmp_root + "/v16b_qualify_sha.out"
+    var sha_rc = _run_sh(
+        "bash -c 'ROOT="
+        + _sh_quote(repo_root)
+        + "; eval \"$(awk \"/^_compute_flip_source_sha256\\(\\)/,/^}/\" "
+        + _sh_quote(repo_root + "/tools/qualify_graphics.sh")
+        + ")\"; _compute_flip_source_sha256'",
+        sha_out,
+    )
+    assert_equal(sha_rc, 0)
+    var sha_txt = String(_read_text(sha_out).strip())
+    assert_equal(sha_txt.find("fallback"), -1)
+    assert_equal(sha_txt.byte_length(), 64)
+
+    # 3. E2E runners & E2E suites no longer reference deleted legacy build_stamp.mojo (#027)
+    var c3d_src = _read_text(repo_root + "/tests/e2e_creative_3d/run_all.sh")
+    var st_src = _read_text(repo_root + "/tests/e2e_studio/run_studio_e2e.sh")
+    assert_equal(c3d_src.find("build_stamp.mojo"), -1)
+    assert_equal(st_src.find("build_stamp.mojo"), -1)
+    for e2e_path in [
+        String("/tests/e2e/tier1_coverage/test_t1_m5_compat_gate.mojo"),
+        String("/tests/e2e/tier2_boundary/test_t2_m5_compat_gate.mojo"),
+        String("/tests/e2e/tier3_cross_feature/test_t3_platform_assets.mojo"),
+    ]:
+        var esrc = _read_text(repo_root + e2e_path)
+        assert_equal(esrc.find("from flint.core.build_stamp"), -1)
+        assert_true(esrc.find("from flint.core.build_info import") >= 0)
+
+
 def main() raises:
     var pid = Int(external_call["getpid", Int32]())
     var tmp_root = "/tmp/flint-hygiene-cooker-" + String(pid)
@@ -966,6 +1344,7 @@ def main() raises:
     var repo_root = _repo_root()
     try:
         print("=== Flint M1 Hygiene & Cooker Test Suite ===")
+        test_model_recipe_cook(tmp_root)
         test_f01_hygiene_env_and_paths(tmp_root, repo_root)
         test_f02_extended_zero_leak_gate(tmp_root, repo_root)
         test_f03_flint_new_crash_handler_and_logs(tmp_root, repo_root)
@@ -973,6 +1352,8 @@ def main() raises:
         test_f26b_flint_version_pin_and_toml(tmp_root, repo_root)
         test_f26c_asset_server_flpk_assets_prefix_alias(tmp_root, repo_root)
         test_t5_hot_reload_texture_role_and_zero_byte_loose_parity(tmp_root, repo_root)
+        test_f16_build_stamp_freshness_invalidation(tmp_root, repo_root)
+        test_v16b_fuzz_seeds_qualify_sha256_and_no_legacy_stamp(tmp_root, repo_root)
         print("[PASS] All M1 Hygiene & Cooker tests passed.")
     finally:
         _rm_rf_tmp(tmp_root)

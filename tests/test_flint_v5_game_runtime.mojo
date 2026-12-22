@@ -10,8 +10,7 @@
 from std.ffi import external_call
 from std.testing import assert_equal, assert_true
 
-from flint.app import GameFlow
-from flint.app.flow import SaveSlotStore
+from flint.app.flow import GameFlow, SaveSlotStore
 from flint.app.game_runtime import register_builtin_primitives
 from flint.app.settings import GameSettings, QUALITY_LOW
 from flint.assets.asset_ref import AssetUuid

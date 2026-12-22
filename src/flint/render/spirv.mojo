@@ -60,9 +60,12 @@ comptime OP_CONVERT_F_TO_U: UInt32 = 109
 comptime OP_CONVERT_F_TO_S: UInt32 = 110
 comptime OP_CONVERT_S_TO_F: UInt32 = 111
 comptime OP_CONVERT_U_TO_F: UInt32 = 112
+comptime OP_U_CONVERT: UInt32 = 113
+comptime OP_F_CONVERT: UInt32 = 115
 comptime OP_BITCAST: UInt32 = 124
 comptime OP_CONTROL_BARRIER: UInt32 = 224
 comptime OP_MEMORY_BARRIER: UInt32 = 225
+comptime OP_ATOMIC_COMPARE_EXCHANGE: UInt32 = 230
 comptime OP_ATOMIC_I_ADD: UInt32 = 234
 comptime OP_ATOMIC_U_MAX: UInt32 = 239
 comptime OP_I_ADD: UInt32 = 128
@@ -185,6 +188,9 @@ struct SpirvModule(Movable):
     var type_bool: UInt32
     var type_uint: UInt32
     var type_float: UInt32
+    var type_float16: UInt32
+    var type_uint16: UInt32
+    var const_true: UInt32
     var type_uvec3: UInt32
     var type_function: UInt32
     var pointer_buffer_uint: UInt32
@@ -215,6 +221,9 @@ struct SpirvModule(Movable):
         self.type_bool = 0
         self.type_uint = 0
         self.type_float = 0
+        self.type_float16 = 0
+        self.type_uint16 = 0
+        self.const_true = 0
         self.type_uvec3 = 0
         self.type_function = 0
         self.pointer_buffer_uint = 0
@@ -392,6 +401,30 @@ struct SpirvModule(Movable):
         var relaxed = self.uint(0)
         var id = self.fresh()
         emit(self.code, OP_ATOMIC_U_MAX, self.type_uint, id, pointer, device_scope, relaxed, value)
+        return id
+
+    def atomic_compare_exchange_word(
+        mut self, buffer: UInt32, index: UInt32, value: UInt32, comparator: UInt32
+    ) -> UInt32:
+        """Atomic compare-and-exchange on a UInt32 word at device scope with relaxed semantics; returns previous value."""
+        var pointer = self.fresh()
+        var zero = self.uint(0)
+        emit(self.code, OP_ACCESS_CHAIN, self.pointer_buffer_uint, pointer, buffer, zero, index)
+        var device_scope = self.uint(1)
+        var relaxed = self.uint(0)
+        var id = self.fresh()
+        emit(
+            self.code,
+            OP_ATOMIC_COMPARE_EXCHANGE,
+            self.type_uint,
+            id,
+            pointer,
+            device_scope,
+            relaxed,
+            relaxed,
+            value,
+            comparator,
+        )
         return id
 
     def push_word(mut self, index: Int) -> UInt32:
@@ -770,7 +803,7 @@ comptime OP_TYPE_RAY_QUERY_KHR: UInt32 = 4472
 comptime OP_RAY_QUERY_INITIALIZE_KHR: UInt32 = 4473
 comptime OP_RAY_QUERY_TERMINATE_KHR: UInt32 = 4474
 comptime OP_RAY_QUERY_PROCEED_KHR: UInt32 = 4477
-comptime OP_RAY_QUERY_CONFIRM_INTERSECTION_KHR: UInt32 = 4478
+comptime OP_RAY_QUERY_CONFIRM_INTERSECTION_KHR: UInt32 = 4476
 comptime OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR: UInt32 = 4479
 comptime OP_RAY_QUERY_GET_INTERSECTION_T_KHR: UInt32 = 6018
 comptime OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_CUSTOM_INDEX_KHR: UInt32 = 6019
@@ -801,6 +834,8 @@ comptime STORAGE_UNIFORM_CONSTANT: UInt32 = 0
 comptime STORAGE_OUTPUT: UInt32 = 3
 
 comptime DECORATION_FLAT: UInt32 = 14
+comptime DECORATION_NON_WRITABLE: UInt32 = 24
+comptime DECORATION_COHERENT: UInt32 = 23
 comptime DECORATION_LOCATION: UInt32 = 30
 comptime DECORATION_NON_UNIFORM: UInt32 = 5300
 
@@ -809,6 +844,9 @@ comptime BUILT_IN_FRAG_COORD: UInt32 = 15
 comptime BUILT_IN_VERTEX_INDEX: UInt32 = 42
 comptime BUILT_IN_INSTANCE_INDEX: UInt32 = 43
 
+comptime CAPABILITY_FLOAT16: UInt32 = 9
+comptime CAPABILITY_INT16: UInt32 = 22
+comptime CAPABILITY_STORAGE_BUFFER_16BIT_ACCESS: UInt32 = 4433
 comptime CAPABILITY_IMAGE_QUERY: UInt32 = 50
 comptime CAPABILITY_SHADER_NON_UNIFORM: UInt32 = 5301
 comptime CAPABILITY_SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING: UInt32 = 5307
@@ -818,15 +856,17 @@ comptime CAPABILITY_STORAGE_IMAGE_READ_WITHOUT_FORMAT: UInt32 = 55
 comptime CAPABILITY_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT: UInt32 = 56
 comptime CAPABILITY_GROUP_NON_UNIFORM_ARITHMETIC: UInt32 = 63
 comptime CAPABILITY_GROUP_NON_UNIFORM_BALLOT: UInt32 = 64
-comptime CAPABILITY_GEOMETRY: UInt32 = 6
+comptime CAPABILITY_GEOMETRY: UInt32 = 2
 
 comptime STORAGE_WORKGROUP: UInt32 = 4
 
 comptime OP_GROUP_NON_UNIFORM_ELECT: UInt32 = 333
+comptime OP_GROUP_NON_UNIFORM_BROADCAST_FIRST: UInt32 = 338
 comptime OP_GROUP_NON_UNIFORM_BALLOT: UInt32 = 339
-comptime OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT: UInt32 = 344
+comptime OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT: UInt32 = 342
 comptime OP_GROUP_NON_UNIFORM_I_ADD: UInt32 = 349
 comptime OP_GROUP_NON_UNIFORM_F_ADD: UInt32 = 350
+comptime OP_GROUP_NON_UNIFORM_BITWISE_OR: UInt32 = 360
 
 comptime GROUP_OP_REDUCE: UInt32 = 0
 comptime GROUP_OP_INCLUSIVE_SCAN: UInt32 = 1
@@ -867,6 +907,9 @@ struct AaaSpirvModule(Movable):
     var type_bool: UInt32
     var type_uint: UInt32
     var type_float: UInt32
+    var type_float16: UInt32
+    var type_uint16: UInt32
+    var const_true: UInt32
     var type_vec2: UInt32
     var type_vec3: UInt32
     var type_vec4: UInt32
@@ -905,6 +948,7 @@ struct AaaSpirvModule(Movable):
     var group_width: UInt32
     var group_height: UInt32
     var early_depth: Bool
+    var sota_mat_layered: Bool
 
     def __init__(
         out self,
@@ -918,6 +962,9 @@ struct AaaSpirvModule(Movable):
         enable_subgroups: Bool = False,
         enable_storage_image_formats: Bool = False,
         enable_storage_image_without_format: Bool = False,
+        enable_float16: Bool = False,
+        enable_int16: Bool = False,
+        enable_16bit_storage: Bool = False,
     ):
         self.bound = 1
         self.exec_model = exec_model
@@ -938,6 +985,12 @@ struct AaaSpirvModule(Movable):
         if enable_storage_image_without_format:
             self.capabilities.append(CAPABILITY_STORAGE_IMAGE_READ_WITHOUT_FORMAT)
             self.capabilities.append(CAPABILITY_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT)
+        if enable_float16:
+            self.capabilities.append(CAPABILITY_FLOAT16)
+        if enable_int16:
+            self.capabilities.append(CAPABILITY_INT16)
+        if enable_16bit_storage:
+            self.capabilities.append(CAPABILITY_STORAGE_BUFFER_16BIT_ACCESS)
         self.interface_vars = List[UInt32]()
         self.decorations = List[UInt32]()
         self.globals = List[UInt32]()
@@ -950,6 +1003,9 @@ struct AaaSpirvModule(Movable):
         self.type_bool = 0
         self.type_uint = 0
         self.type_float = 0
+        self.type_float16 = 0
+        self.type_uint16 = 0
+        self.const_true = 0
         self.type_vec2 = 0
         self.type_vec3 = 0
         self.type_vec4 = 0
@@ -988,6 +1044,7 @@ struct AaaSpirvModule(Movable):
         self.group_width = UInt32(group_width)
         self.group_height = UInt32(group_height)
         self.early_depth = early_depth
+        self.sota_mat_layered = False
         self._declare_core_types(push_words, enable_ray_query)
         var first = self.fresh()
         emit(self.code, OP_LABEL, first)
@@ -1041,8 +1098,6 @@ struct AaaSpirvModule(Movable):
         # Hardware 2D Storage Images (Rgba16f, R11fG11fB10f, and Unknown formatless, Sampled=2)
         self.type_storage_image_rgba16f = self.fresh()
         emit(self.globals, OP_TYPE_IMAGE, self.type_storage_image_rgba16f, self.type_float, DIM_2D, 0, 0, 0, 2, IMAGE_FORMAT_RGBA16F)
-        self.type_storage_image_r11g11b10f = self.fresh()
-        emit(self.globals, OP_TYPE_IMAGE, self.type_storage_image_r11g11b10f, self.type_float, DIM_2D, 0, 0, 0, 2, IMAGE_FORMAT_R11F_G11F_B10F)
         self.type_storage_image_unknown = self.fresh()
         emit(self.globals, OP_TYPE_IMAGE, self.type_storage_image_unknown, self.type_float, DIM_2D, 0, 0, 0, 2, IMAGE_FORMAT_UNKNOWN)
 
@@ -1247,12 +1302,20 @@ struct AaaSpirvModule(Movable):
         self.interface_vars.append(var_id)
         return (ptr_t, var_id)
 
-    def buffer(mut self, binding: Int, set: Int = 0) -> UInt32:
+    def buffer(mut self, binding: Int, set: Int = 0, readonly: Bool = False) -> UInt32:
         var id = self.fresh()
         emit(self.globals, OP_VARIABLE, self.buffer_pointer, id, STORAGE_BUFFER)
         emit(self.decorations, OP_DECORATE, id, DECORATION_DESCRIPTOR_SET, UInt32(set))
         emit(self.decorations, OP_DECORATE, id, DECORATION_BINDING, UInt32(binding))
+        if readonly or self.exec_model == MODEL_VERTEX:
+            emit(self.decorations, OP_DECORATE, id, DECORATION_NON_WRITABLE)
         self.interface_vars.append(id)
+        return id
+
+    def buffer_coherent(mut self, binding: Int, set: Int = 0) -> UInt32:
+        """Declares a `Coherent` storage buffer for cross-workgroup visibility (e.g. AMD SPD Hi-Z)."""
+        var id = self.buffer(binding, set)
+        emit(self.decorations, OP_DECORATE, id, DECORATION_COHERENT)
         return id
 
     def sampled_image_2d(mut self, binding: Int, set: Int = 0, is_uint: Bool = False, is_cube: Bool = False) -> Tuple[UInt32, UInt32]:
@@ -1509,6 +1572,30 @@ struct AaaSpirvModule(Movable):
         emit(self.code, OP_ACCESS_CHAIN, self.pointer_buffer_uint, pointer, buffer, zero, index)
         var id = self.fresh()
         emit(self.code, OP_ATOMIC_U_MAX, self.type_uint, id, pointer, self.uint(1), self.uint(0), value)
+        return id
+
+    def atomic_compare_exchange_word(
+        mut self, buffer: UInt32, index: UInt32, value: UInt32, comparator: UInt32
+    ) -> UInt32:
+        """Core Vulkan 1.3 SPIR-V `OpAtomicCompareExchange` on SSBO `UInt32` word (Device scope, Relaxed)."""
+        var pointer = self.fresh()
+        var zero = self.uint(0)
+        emit(self.code, OP_ACCESS_CHAIN, self.pointer_buffer_uint, pointer, buffer, zero, index)
+        var id = self.fresh()
+        var dev_scope = self.uint(1)
+        var relaxed = self.uint(0)
+        emit(
+            self.code,
+            OP_ATOMIC_COMPARE_EXCHANGE,
+            self.type_uint,
+            id,
+            pointer,
+            dev_scope,
+            relaxed,
+            relaxed,
+            value,
+            comparator,
+        )
         return id
 
     def push_word(mut self, index: Int) -> UInt32:
@@ -1883,6 +1970,27 @@ struct AaaSpirvModule(Movable):
         emit(self.code, OP_KILL)
         self.label(carry_on)
 
+    def write_clip_distances(mut self, values: List[UInt32]):
+        """Declares `float gl_ClipDistance[len(values)]` and stores `values` into it."""
+        var n = len(values)
+        if n == 0:
+            return
+        self.capabilities.append(UInt32(32))  # Capability ClipDistance
+        var arr_t = self.fresh()
+        emit(self.globals, OP_TYPE_ARRAY, arr_t, self.type_float, self.uint(UInt32(n)))
+        var ptr_arr = self.fresh()
+        emit(self.globals, OP_TYPE_POINTER, ptr_arr, STORAGE_OUTPUT, arr_t)
+        var var_id = self.fresh()
+        emit(self.globals, OP_VARIABLE, ptr_arr, var_id, STORAGE_OUTPUT)
+        emit(self.decorations, OP_DECORATE, var_id, DECORATION_BUILT_IN, UInt32(3))
+        self.interface_vars.append(var_id)
+        var ptr_f = self.fresh()
+        emit(self.globals, OP_TYPE_POINTER, ptr_f, STORAGE_OUTPUT, self.type_float)
+        for i in range(n):
+            var elem = self.fresh()
+            emit(self.code, OP_ACCESS_CHAIN, ptr_f, elem, var_id, self.uint(UInt32(i)))
+            emit(self.code, OP_STORE, elem, values[i])
+
     def primitive_id(mut self) -> UInt32:
         """Loads the BuiltIn PrimitiveId (gl_PrimitiveID) for fragment stage primitive indexing."""
         if self.primitive_id_var == 0:
@@ -1897,6 +2005,7 @@ struct AaaSpirvModule(Movable):
             emit(self.globals, OP_TYPE_POINTER, ptr_in_uint, STORAGE_INPUT, self.type_uint)
             emit(self.globals, OP_VARIABLE, ptr_in_uint, self.primitive_id_var, STORAGE_INPUT)
             emit(self.decorations, OP_DECORATE, self.primitive_id_var, DECORATION_BUILT_IN, BUILT_IN_PRIMITIVE_ID)
+            emit(self.decorations, OP_DECORATE, self.primitive_id_var, DECORATION_FLAT)
             self.interface_vars.append(self.primitive_id_var)
         var id = self.fresh()
         emit(self.code, OP_LOAD, self.type_uint, id, self.primitive_id_var)
@@ -1984,28 +2093,118 @@ struct AaaSpirvModule(Movable):
         emit(self.code, OP_MEMORY_BARRIER, s_mem, sem)
 
     def workgroup_barrier(mut self):
-        self.control_barrier(2, 2, 776)
+        # 0x108 = AcquireRelease (0x8) | WorkgroupMemory (0x100); CrossWorkgroupMemory (0x200) is invalid in Vulkan Shader modules.
+        self.control_barrier(2, 2, 264)
+
+    # Float16 / Int16 & 16-bit Storage Helpers
+    def _ensure_capability(mut self, cap: UInt32):
+        for c in self.capabilities:
+            if c == cap:
+                return
+        self.capabilities.append(cap)
+
+    def ensure_float16(mut self) -> UInt32:
+        """Lazily enables `CAPABILITY_FLOAT16` and emits `OpTypeFloat(16)` returning its type ID."""
+        self._ensure_capability(CAPABILITY_FLOAT16)
+        if self.type_float16 == 0:
+            self.type_float16 = self.fresh()
+            emit(self.globals, OP_TYPE_FLOAT, self.type_float16, 16)
+        return self.type_float16
+
+    def ensure_uint16(mut self) -> UInt32:
+        """Lazily enables `CAPABILITY_INT16` and emits `OpTypeInt(16, 0)` returning its type ID."""
+        self._ensure_capability(CAPABILITY_INT16)
+        if self.type_uint16 == 0:
+            self.type_uint16 = self.fresh()
+            emit(self.globals, OP_TYPE_INT, self.type_uint16, 16, 0)
+        return self.type_uint16
+
+    def ensure_16bit_storage(mut self):
+        """Lazily enables `CAPABILITY_STORAGE_BUFFER_16BIT_ACCESS`."""
+        self._ensure_capability(CAPABILITY_STORAGE_BUFFER_16BIT_ACCESS)
+
+    def fconvert(mut self, target_type: UInt32, value: UInt32) -> UInt32:
+        """Emits `OpFConvert` (`115`) converting between floating-point widths (e.g. `f32 <-> f16`)."""
+        var res = self.fresh()
+        emit(self.code, OP_F_CONVERT, target_type, res, value)
+        return res
+
+    def f32_to_f16(mut self, value: UInt32) -> UInt32:
+        var t16 = self.ensure_float16()
+        return self.fconvert(t16, value)
+
+    def f16_to_f32(mut self, value: UInt32) -> UInt32:
+        return self.fconvert(self.type_float, value)
+
+    def f16_add(mut self, a: UInt32, b: UInt32) -> UInt32:
+        var t16 = self.ensure_float16()
+        var res = self.fresh()
+        emit(self.code, OP_F_ADD, t16, res, a, b)
+        return res
+
+    def f16_mul(mut self, a: UInt32, b: UInt32) -> UInt32:
+        var t16 = self.ensure_float16()
+        var res = self.fresh()
+        emit(self.code, OP_F_MUL, t16, res, a, b)
+        return res
+
+    def bool_true(mut self) -> UInt32:
+        if self.const_true == 0:
+            self.const_true = self.fresh()
+            emit(self.globals, OP_CONSTANT_TRUE, self.type_bool, self.const_true)
+        return self.const_true
 
     # Subgroups
     def subgroup_elect(mut self) -> UInt32:
+        self._ensure_capability(CAPABILITY_GROUP_NON_UNIFORM_BALLOT)
         var res = self.fresh()
         var s_subgroup = self.uint(3)
         emit(self.code, OP_GROUP_NON_UNIFORM_ELECT, self.type_bool, res, s_subgroup)
         return res
 
     def subgroup_ballot(mut self, predicate: UInt32) -> UInt32:
+        self._ensure_capability(CAPABILITY_GROUP_NON_UNIFORM_BALLOT)
         var res = self.fresh()
         var s_subgroup = self.uint(3)
         emit(self.code, OP_GROUP_NON_UNIFORM_BALLOT, self.type_uvec4, res, s_subgroup, predicate)
         return res
 
+    def subgroup_ballot_bit_count(mut self, ballot: UInt32, group_op: UInt32 = GROUP_OP_REDUCE) -> UInt32:
+        """Emits `OpGroupNonUniformBallotBitCount` (`342`) with `Reduce` (`0`) or `ExclusiveScan` (`2`)."""
+        self._ensure_capability(CAPABILITY_GROUP_NON_UNIFORM_BALLOT)
+        var res = self.fresh()
+        var s_subgroup = self.uint(3)
+        emit(self.code, OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT, self.type_uint, res, s_subgroup, group_op, ballot)
+        return res
+
+    def subgroup_ballot_exclusive_bit_count(mut self, ballot: UInt32) -> UInt32:
+        return self.subgroup_ballot_bit_count(ballot, GROUP_OP_EXCLUSIVE_SCAN)
+
+    def subgroup_broadcast_first(mut self, value: UInt32) -> UInt32:
+        """Emits `OpGroupNonUniformBroadcastFirst` (`338`) broadcasting from the lowest active lane."""
+        self._ensure_capability(CAPABILITY_GROUP_NON_UNIFORM_BALLOT)
+        var res = self.fresh()
+        var s_subgroup = self.uint(3)
+        emit(self.code, OP_GROUP_NON_UNIFORM_BROADCAST_FIRST, self.type_uint, res, s_subgroup, value)
+        return res
+
+    def subgroup_bitwise_or(mut self, value: UInt32, group_op: UInt32 = GROUP_OP_REDUCE) -> UInt32:
+        """Emits `OpGroupNonUniformBitwiseOr` (`360`) across active invocations in the subgroup."""
+        self._ensure_capability(CAPABILITY_GROUP_NON_UNIFORM_ARITHMETIC)
+        var res = self.fresh()
+        var s_subgroup = self.uint(3)
+        emit(self.code, OP_GROUP_NON_UNIFORM_BITWISE_OR, self.type_uint, res, s_subgroup, group_op, value)
+        return res
+
     def subgroup_fadd(mut self, value: UInt32, group_op: UInt32 = GROUP_OP_REDUCE) -> UInt32:
+        self._ensure_capability(CAPABILITY_GROUP_NON_UNIFORM_ARITHMETIC)
         var res = self.fresh()
         var s_subgroup = self.uint(3)
         emit(self.code, OP_GROUP_NON_UNIFORM_F_ADD, self.type_float, res, s_subgroup, group_op, value)
         return res
 
     def subgroup_iadd(mut self, value: UInt32, group_op: UInt32 = GROUP_OP_REDUCE) -> UInt32:
+        self._ensure_capability(CAPABILITY_GROUP_NON_UNIFORM_ARITHMETIC)
         var res = self.fresh()
         var s_subgroup = self.uint(3)
         emit(self.code, OP_GROUP_NON_UNIFORM_I_ADD, self.type_uint, res, s_subgroup, group_op, value)
@@ -2015,6 +2214,12 @@ struct AaaSpirvModule(Movable):
     def storage_image_2d(mut self, binding: Int, set: Int = 0, format: UInt32 = IMAGE_FORMAT_RGBA16F) -> Tuple[UInt32, UInt32]:
         var img_t = self.type_storage_image_rgba16f
         if format == IMAGE_FORMAT_R11F_G11F_B10F:
+            # Even an unused extended OpTypeImage requires this capability.
+            if self.type_storage_image_r11g11b10f == 0:
+                if CAPABILITY_STORAGE_IMAGE_EXTENDED_FORMATS not in self.capabilities:
+                    self.capabilities.append(CAPABILITY_STORAGE_IMAGE_EXTENDED_FORMATS)
+                self.type_storage_image_r11g11b10f = self.fresh()
+                emit(self.globals, OP_TYPE_IMAGE, self.type_storage_image_r11g11b10f, self.type_float, DIM_2D, 0, 0, 0, 2, IMAGE_FORMAT_R11F_G11F_B10F)
             img_t = self.type_storage_image_r11g11b10f
         elif format == IMAGE_FORMAT_UNKNOWN:
             img_t = self.type_storage_image_unknown

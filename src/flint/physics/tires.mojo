@@ -17,10 +17,16 @@ from flint.core.detmath import det_sin, det_cos, det_atan
 
 @fieldwise_init
 struct PacejkaParams(Copyable, ImplicitlyCopyable, Movable):
-    var B: Float32                # Stiffness factor
-    var C: Float32                # Shape factor (~1.3 - 1.65)
-    var D: Float32                # Peak friction coefficient (~1.0 - 1.25)
-    var E: Float32                # Curvature factor (~ -0.5 - 0.2)
+    var B: Float32                # Longitudinal stiffness factor (Bx)
+    var C: Float32                # Longitudinal shape factor (Cx ~1.3 - 1.65)
+    var D: Float32                # Longitudinal peak friction coefficient (Dx ~1.0 - 1.25)
+    var E: Float32                # Longitudinal curvature factor (Ex ~ -0.5 - 0.2)
+    var By: Float32               # Lateral stiffness factor (defaults to B * 0.85)
+    var Cy: Float32               # Lateral shape factor (~1.30)
+    var Dy: Float32               # Lateral peak friction coefficient (~1.08)
+    var Ey: Float32               # Lateral curvature factor (~ -0.50)
+    var camber_stiffness: Float32 # Camber thrust factor (lateral N/rad per unit Fz, ~0.08)
+    var rolling_resistance: Float32 # Rolling resistance coefficient C_rr (~0.014)
     var load_sensitivity: Float32 # Friction drop under high normal load
     var nominal_load: Float32     # Reference normal load in Newtons (~4000 N)
     var brush_stiffness: Float32  # Low-speed brush stiffness (N/m)
@@ -35,6 +41,12 @@ struct PacejkaParams(Copyable, ImplicitlyCopyable, Movable):
         self.C = 1.65
         self.D = 1.15
         self.E = -0.35
+        self.By = 8.5
+        self.Cy = 1.35
+        self.Dy = 1.08
+        self.Ey = -0.50
+        self.camber_stiffness = 0.08
+        self.rolling_resistance = 0.014
         self.load_sensitivity = 0.00004
         self.nominal_load = 4000.0
         self.brush_stiffness = 85000.0
@@ -59,6 +71,12 @@ struct PacejkaParams(Copyable, ImplicitlyCopyable, Movable):
         self.C = C
         self.D = D
         self.E = E
+        self.By = B * Float32(0.85)
+        self.Cy = max(Float32(1.1), C * Float32(0.85))
+        self.Dy = D * Float32(0.94)
+        self.Ey = E
+        self.camber_stiffness = 0.08
+        self.rolling_resistance = 0.014
         self.load_sensitivity = load_sensitivity
         self.nominal_load = nominal_load
         self.brush_stiffness = brush_stiffness
@@ -76,16 +94,24 @@ struct PacejkaTire(Copyable, ImplicitlyCopyable, Movable):
         self.params = params
 
     @always_inline
-    def _peak_force(self, fz: Float32) -> Float32:
+    def _peak_force_axis(self, fz: Float32, d_peak: Float32) -> Float32:
         var delta_fz = max(Float32(0.0), fz - self.params.nominal_load)
-        var mu = max(Float32(0.2), self.params.D * (Float32(1.0) - self.params.load_sensitivity * delta_fz))
+        var mu = max(Float32(0.2), d_peak * (Float32(1.0) - self.params.load_sensitivity * delta_fz))
         return mu * fz
 
     @always_inline
+    def _peak_force(self, fz: Float32) -> Float32:
+        return self._peak_force_axis(fz, max(self.params.D, self.params.Dy))
+
+    @always_inline
+    def _pure_magic_axis(self, peak_force: Float32, slip: Float32, b: Float32, c: Float32, e: Float32) -> Float32:
+        var bs = b * slip
+        var phi = bs - e * (bs - det_atan(bs))
+        return peak_force * det_sin(c * det_atan(phi))
+
+    @always_inline
     def _pure_magic(self, peak_force: Float32, slip: Float32) -> Float32:
-        var bs = self.params.B * slip
-        var phi = bs - self.params.E * (bs - det_atan(bs))
-        return peak_force * det_sin(self.params.C * det_atan(phi))
+        return self._pure_magic_axis(peak_force, slip, self.params.B, self.params.C, self.params.E)
 
     def calc_forces(
         self,
@@ -93,19 +119,23 @@ struct PacejkaTire(Copyable, ImplicitlyCopyable, Movable):
         slip_angle: Float32,
         normal_load: Float32,
         speed: Float32,
+        camber_rad: Float32 = Float32(0.0),
     ) -> Tuple[Float32, Float32, Float32]:
-        """Calculates `(Fx, Fy, Mz)` using the C1-smooth normalized combined-slip friction ellipse:
-        `sigma* = (kappa / kappa_p, tan(alpha) / alpha_p)`,
-        `Fx = (sigma_x* / sigma*) * Fx0(sigma* * kappa_p)`,
-        `Fy = (sigma_y* / sigma*) * Fy0(sigma* * alpha_p)`."""
-        _ = speed
+        """Calculates `(Fx, Fy, Mz)` using anisotropic longitudinal/lateral Pacejka curves,
+        C1-smooth combined-slip friction ellipse, camber thrust, and speed-dependent rolling resistance."""
         if not isfinite(normal_load) or normal_load <= Float32(1.0):
             return (Float32(0.0), Float32(0.0), Float32(0.0))
         var fz = min(Float32(1.0e12), normal_load)
         var safe_sr = max(Float32(-1.0e4), min(Float32(1.0e4), slip_ratio)) if isfinite(slip_ratio) else Float32(0.0)
         var safe_sa = slip_angle if isfinite(slip_angle) else Float32(0.0)
+        var safe_spd = speed if isfinite(speed) else Float32(0.0)
+        var safe_camber = max(Float32(-0.5), min(Float32(0.5), camber_rad)) if isfinite(camber_rad) else Float32(0.0)
 
-        var peak_force = self._peak_force(fz)
+        var peak_x = self._peak_force_axis(fz, self.params.D)
+        var peak_y = self._peak_force_axis(fz, self.params.Dy if self.params.Dy > Float32(0.0) else self.params.D)
+        var by = self.params.By if self.params.By > Float32(0.0) else self.params.B
+        var cy = self.params.Cy if self.params.Cy > Float32(0.0) else self.params.C
+        var ey = self.params.Ey
         var clamped_alpha = max(Float32(-1.53), min(Float32(1.53), safe_sa))
         var tan_alpha = det_sin(clamped_alpha) / max(Float32(1.0e-5), det_cos(clamped_alpha))
 
@@ -118,17 +148,25 @@ struct PacejkaTire(Copyable, ImplicitlyCopyable, Movable):
         var fx: Float32
         var fy: Float32
         if sigma64 > 1.0e-6 and isfinite(sigma64):
-            var inv_sigma = Float32(1.0 / sigma64)
             var sigma_clamped = Float32(min(1.0e6, sigma64))
-            var fx0 = self._pure_magic(peak_force, sigma_clamped * kp)
-            var fy0 = self._pure_magic(peak_force, sigma_clamped * ap)
+            var fx0 = self._pure_magic_axis(peak_x, sigma_clamped * kp, self.params.B, self.params.C, self.params.E)
+            var fy0 = self._pure_magic_axis(peak_y, sigma_clamped * ap, by, cy, ey)
             fx = Float32(sx64 / sigma64) * fx0
             fy = Float32(sy64 / sigma64) * fy0
-            _ = inv_sigma
         else:
-            var lin_k = peak_force * self.params.B * self.params.C
-            fx = lin_k * safe_sr
-            fy = lin_k * tan_alpha
+            fx = (peak_x * self.params.B * self.params.C) * safe_sr
+            fy = (peak_y * by * cy) * tan_alpha
+
+        # Camber thrust (proportional to sin(gamma) * Fz)
+        if abs(safe_camber) > Float32(1.0e-5) and self.params.camber_stiffness > Float32(0.0):
+            fy += self.params.camber_stiffness * det_sin(safe_camber) * fz
+
+        # Rolling resistance opposes longitudinal rolling velocity (smoothly ramped near zero speed)
+        if abs(safe_spd) > Float32(0.05) and self.params.rolling_resistance > Float32(0.0):
+            var rr_sign = Float32(1.0) if safe_spd > Float32(0.0) else Float32(-1.0)
+            var rr_ramp = min(Float32(1.0), abs(safe_spd) / Float32(1.0))
+            var v_kmh_factor = Float32(1.0) + Float32(0.00015) * min(Float32(10000.0), safe_spd * safe_spd)
+            fx -= rr_sign * rr_ramp * self.params.rolling_resistance * v_kmh_factor * fz
 
         var cos_trail = det_cos(Float32(1.4) * det_atan(Float32(7.5) * clamped_alpha))
         var trail = self.params.pneumatic_trail_0 * max(Float32(0.0), cos_trail)
@@ -146,9 +184,11 @@ struct PacejkaTire(Copyable, ImplicitlyCopyable, Movable):
         dt: Float32,
         mut bristle_x: Float32,
         mut bristle_y: Float32,
+        camber_rad: Float32 = 0.0,
     ) -> Tuple[Float32, Float32, Float32]:
         """Updates semi-implicit elastoplastic tire bristle deflection `(bristle_x, bristle_y)`
-        and evaluates combined-slip `(Fx, Fy, Mz)` with zero-creep hill-hold stability."""
+        and evaluates combined-slip `(Fx, Fy, Mz)` with camber thrust and anisotropic `(peak_x, peak_y)`
+        hill-hold ellipse stability."""
         if not isfinite(bristle_x):
             bristle_x = Float32(0.0)
         if not isfinite(bristle_y):
@@ -196,12 +236,12 @@ struct PacejkaTire(Copyable, ImplicitlyCopyable, Movable):
 
         var kappa_eff = bx / lx
         var alpha_eff = det_atan(by / ly)
-        var forces = self.calc_forces(kappa_eff, alpha_eff, fz, v_long)
+        var forces = self.calc_forces(kappa_eff, alpha_eff, fz, v_long, camber_rad)
         var fx = forces[0]
         var fy = forces[1]
         var mz = forces[2]
 
-        # Critical bristle structural damping near standstill for dead-zero hill-hold
+        # Critical bristle structural damping near standstill with anisotropic (peak_x, peak_y) hill-hold ellipse
         var spd2d64 = sqrt(Float64(v_long) * Float64(v_long) + Float64(v_lat) * Float64(v_lat))
         if spd2d64 < 1.5:
             var damp_w = 1.0 - spd2d64 / 1.5
@@ -209,10 +249,13 @@ struct PacejkaTire(Copyable, ImplicitlyCopyable, Movable):
             var c_visc = 3200.0 * load_scale * damp_w
             var fx64 = Float64(fx) + c_visc * v_sx64
             var fy64 = Float64(fy) + c_visc * v_sy64
-            var peak = Float64(self._peak_force(fz))
-            var mag = sqrt(fx64 * fx64 + fy64 * fy64)
-            if mag > peak and mag > 0.0:
-                var clamp_s = peak / mag
+            var peak_x = max(1.0e-6, Float64(self._peak_force_axis(fz, self.params.D)))
+            var peak_y = max(1.0e-6, Float64(self._peak_force_axis(fz, self.params.Dy if self.params.Dy > Float32(0.0) else self.params.D)))
+            var nx = fx64 / peak_x
+            var ny = fy64 / peak_y
+            var ell = sqrt(nx * nx + ny * ny)
+            if ell > 1.0:
+                var clamp_s = 1.0 / ell
                 fx64 *= clamp_s
                 fy64 *= clamp_s
             fx = Float32(fx64) if isfinite(fx64) else Float32(0.0)

@@ -21,7 +21,8 @@ struct _Particle(Copyable, Movable):
             return
         var t = self.age / self.lifetime
         ref e = self.effect
-        var r = max(Float32(0.5), (e.size + (e.end_size - e.size)*t) * camera.focal_px * projection[2])
+        var pixels_per_unit = Float32(camera.screen_h) / camera.ortho_height if camera.ortho_height > 0 else camera.focal_px * projection[2]
+        var r = max(Float32(0.5), (e.size + (e.end_size - e.size)*t) * pixels_per_unit)
         var x = projection[0]
         var y = projection[1]
         if not isfinite(x) or not isfinite(y) or not isfinite(r) or x+r < 0 or y+r < 0 or x-r >= Float32(canvas.width) or y-r >= Float32(canvas.height):

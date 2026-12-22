@@ -2,7 +2,18 @@
 from std.collections import List
 from std.time import monotonic
 from flint.core.math import Vec3
-from flint.platform.os import remove_file
+from flint.platform.os import is_directory, list_directory, remove_file
+
+
+def engine_source_files(directory: String) -> List[String]:
+    var files = List[String]()
+    for entry in list_directory(directory):
+        var path = directory + "/" + entry
+        if is_directory(path):
+            files.extend(engine_source_files(path))
+        else:
+            files.append(path^)
+    return files^
 
 
 struct TestContext:

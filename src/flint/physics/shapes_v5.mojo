@@ -19,16 +19,21 @@ from flint.physics.solver_bodies import Sym3, SolverBodies, rotate_vec
 from flint.physics.narrowphase import (
     ContactPoint,
     ContactManifold,
+    NarrowphaseScratch,
     ConvexHull,
+    SupportShape,
     reduce_manifold_candidates,
     collide_sphere_sphere,
     collide_sphere_capsule,
     collide_sphere_box,
     collide_capsule_box,
-    collide_convex_convex,
+    collide_convex_triangle,
+    collide_convex_triangle_cached,
     get_box_axes,
     closest_points_segments,
 )
+from flint.anim.inertialize import quat_from_scaled_angle_axis
+from flint.physics.rca_ccd import rotating_sweep_local_aabb, swept_support_rca
 from flint.physics.bvh import (
     MeshTriangle,
     RayHit,
@@ -1167,6 +1172,50 @@ struct HeightfieldCollider(Copyable, Movable):
 
         return hit^
 
+    def _query_aabb_cells(self, q_lo: Vec3, q_hi: Vec3, mut out_cells: List[Int]):
+        """Zero-alloc hierarchical cell-index query appending packed `cz * (nx - 1) + cx` into `out_cells`."""
+        if self.nx < 2 or self.nz < 2:
+            return
+        if not (
+            isfinite(q_lo.x) and isfinite(q_lo.y) and isfinite(q_lo.z)
+            and isfinite(q_hi.x) and isfinite(q_hi.y) and isfinite(q_hi.z)
+        ):
+            return
+        if q_hi.y < self.min_y - Float32(1.0e-4) or q_lo.y > self.max_y + Float32(1.0e-4):
+            return
+        var cells_x = self.nx - 1
+        var cells_z = self.nz - 1
+        var cs64 = Float64(self.cell_size)
+        var fx0 = (Float64(q_lo.x) - Float64(self.origin.x)) / cs64
+        var fx1 = (Float64(q_hi.x) - Float64(self.origin.x)) / cs64
+        var fz0 = (Float64(q_lo.z) - Float64(self.origin.z)) / cs64
+        var fz1 = (Float64(q_hi.z) - Float64(self.origin.z)) / cs64
+        var ix0 = max(0, Int(floor(max(-1.0e9, min(1.0e9, fx0)))))
+        var ix1 = min(cells_x - 1, Int(floor(max(-1.0e9, min(1.0e9, fx1)))))
+        var iz0 = max(0, Int(floor(max(-1.0e9, min(1.0e9, fz0)))))
+        var iz1 = min(cells_z - 1, Int(floor(max(-1.0e9, min(1.0e9, fz1)))))
+        if ix0 > ix1 or iz0 > iz1:
+            return
+
+        var b2_x0 = ix0 >> 3
+        var b2_x1 = ix1 >> 3
+        var b2_z0 = iz0 >> 3
+        var b2_z1 = iz1 >> 3
+        for bz in range(b2_z0, b2_z1 + 1):
+            for bx in range(b2_x0, b2_x1 + 1):
+                var chk = self._chunk_bounds_y(2, bx, bz)
+                if q_hi.y < chk[0] - Float32(1.0e-4) or q_lo.y > chk[1] + Float32(1.0e-4):
+                    continue
+                var sub_z0 = max(iz0, bz * 8)
+                var sub_z1 = min(iz1, bz * 8 + 7)
+                var sub_x0 = max(ix0, bx * 8)
+                var sub_x1 = min(ix1, bx * 8 + 7)
+                for cz in range(sub_z0, sub_z1 + 1):
+                    for cx in range(sub_x0, sub_x1 + 1):
+                        var cb = self._cell_bounds_y(cx, cz)
+                        if q_hi.y >= cb[0] - Float32(1.0e-4) and q_lo.y <= cb[1] + Float32(1.0e-4):
+                            out_cells.append(cz * cells_x + cx)
+
     def _query_aabb_triangles(self, q_lo: Vec3, q_hi: Vec3, mut out_tris: List[MeshTriangle], mut out_ids: List[Int]):
         if self.nx < 2 or self.nz < 2:
             return
@@ -1296,117 +1345,319 @@ struct HeightfieldCollider(Copyable, Movable):
 
         return out^
 
-    def collide_sphere(self, s_pos: Vec3, s_radius: Float32) -> ContactManifold:
+    def collide_sphere_into(
+        self, s_pos: Vec3, s_radius: Float32, mut scratch: NarrowphaseScratch
+    ) -> ContactManifold:
+        """Zero-alloc discrete sphere vs heightfield collision manifold reusing `scratch`."""
         var m = ContactManifold()
+        if self.nx < 2 or self.nz < 2:
+            return m^
         var rv = Vec3(s_radius, s_radius, s_radius)
-        var tris = List[MeshTriangle]()
-        var tids = List[Int]()
-        self._query_aabb_triangles(s_pos - rv, s_pos + rv, tris, tids)
-        var cands = List[ContactPoint]()
-        for i in range(len(tris)):
-            var cp = tris[i].closest_point(s_pos)
-            var diff = s_pos - cp[0]
-            var d2 = diff.length_squared()
-            if d2 <= s_radius * s_radius:
-                var d = sqrt(d2)
-                var depth = s_radius - d
-                var n = cp[1]
-                if d > Float32(1.0e-5) and (tris[i].active_edges == EDGE_ACTIVE_ALL):
-                    n = diff * (Float32(1.0) / d)
-                if n.y < Float32(0.0):
-                    n = -n
-                cands.append(ContactPoint(cp[0], n, depth, UInt32(tids[i])))
-        reduce_manifold_candidates(m, cands)
+        scratch.cand_tris.clear()
+        self._query_aabb_cells(s_pos - rv, s_pos + rv, scratch.cand_tris)
+        if len(scratch.cand_tris) == 0:
+            return m^
+        scratch.cands.clear()
+        var cells_x = self.nx - 1
+        var r2 = s_radius * s_radius
+        for ci in range(len(scratch.cand_tris)):
+            var cell_id = scratch.cand_tris[ci]
+            var cx = cell_id % cells_x
+            var cz = cell_id // cells_x
+            var tris = self.cell_triangles(cx, cz)
+            var base_id = cell_id * 2
+            for tk in range(2):
+                var tri = tris[0] if tk == 0 else tris[1]
+                var cp = tri.closest_point(s_pos)
+                var diff = s_pos - cp[0]
+                var d2 = diff.length_squared()
+                if d2 <= r2:
+                    var d = sqrt(d2)
+                    var depth = s_radius - d
+                    var n = cp[1]
+                    if d > Float32(1.0e-5) and (tri.active_edges == EDGE_ACTIVE_ALL):
+                        n = diff * (Float32(1.0) / d)
+                    if n.y < Float32(0.0):
+                        n = -n
+                    scratch.cands.append(ContactPoint(cp[0], n, depth, UInt32(base_id + tk)))
+        reduce_manifold_candidates(m, scratch.cands)
         return m^
 
-    def collide_capsule(self, cap_a: Vec3, cap_b: Vec3, cap_radius: Float32) -> ContactManifold:
+    def collide_sphere(self, s_pos: Vec3, s_radius: Float32) -> ContactManifold:
+        var scratch = NarrowphaseScratch()
+        return self.collide_sphere_into(s_pos, s_radius, scratch)
+
+    def collide_capsule_into(
+        self, cap_a: Vec3, cap_b: Vec3, cap_radius: Float32, mut scratch: NarrowphaseScratch
+    ) -> ContactManifold:
+        """Zero-alloc discrete capsule vs heightfield collision manifold reusing `scratch`."""
         var m = ContactManifold()
+        if self.nx < 2 or self.nz < 2:
+            return m^
         var rv = Vec3(cap_radius, cap_radius, cap_radius)
         var q_lo = Vec3(min(cap_a.x, cap_b.x), min(cap_a.y, cap_b.y), min(cap_a.z, cap_b.z)) - rv
         var q_hi = Vec3(max(cap_a.x, cap_b.x), max(cap_a.y, cap_b.y), max(cap_a.z, cap_b.z)) + rv
-        var tris = List[MeshTriangle]()
-        var tids = List[Int]()
-        self._query_aabb_triangles(q_lo, q_hi, tris, tids)
-        var cands = List[ContactPoint]()
+        scratch.cand_tris.clear()
+        self._query_aabb_cells(q_lo, q_hi, scratch.cand_tris)
+        if len(scratch.cand_tris) == 0:
+            return m^
+        scratch.cands.clear()
+        var cells_x = self.nx - 1
         var seg = cap_b - cap_a
         var seg2 = seg.length_squared()
-        for i in range(len(tris)):
-            ref tri = tris[i]
-            # Test endpoints + closest points to triangle edges
-            var best_d2 = Float32(1.0e30)
-            var best_cp = tri.v0
-            var best_n = tri.normal
+        var samples: Array[Float32, 3] = [Float32(0.0), Float32(0.5), Float32(1.0)]
+        var r2 = cap_radius * cap_radius
+        for ci in range(len(scratch.cand_tris)):
+            var cell_id = scratch.cand_tris[ci]
+            var cx = cell_id % cells_x
+            var cz = cell_id // cells_x
+            var tris = self.cell_triangles(cx, cz)
+            var base_id = cell_id * 2
+            for tk in range(2):
+                var tri = tris[0] if tk == 0 else tris[1]
+                var best_d2 = Float32(1.0e30)
+                var best_cp = tri.v0
+                var best_n = tri.normal
 
-            var samples = [Float32(0.0), Float32(0.5), Float32(1.0)]
-            if seg2 > Float32(1.0e-8):
-                var e0 = closest_points_segments(cap_a, cap_b, tri.v0, tri.v1)
-                var e1 = closest_points_segments(cap_a, cap_b, tri.v1, tri.v2)
-                var e2 = closest_points_segments(cap_a, cap_b, tri.v2, tri.v0)
-                var t_extra = [
-                    max(Float32(0.0), min(Float32(1.0), (e0[0] - cap_a).dot(seg) / seg2)),
-                    max(Float32(0.0), min(Float32(1.0), (e1[0] - cap_a).dot(seg) / seg2)),
-                    max(Float32(0.0), min(Float32(1.0), (e2[0] - cap_a).dot(seg) / seg2)),
-                ]
+                if seg2 > Float32(1.0e-8):
+                    var e0 = closest_points_segments(cap_a, cap_b, tri.v0, tri.v1)
+                    var e1 = closest_points_segments(cap_a, cap_b, tri.v1, tri.v2)
+                    var e2 = closest_points_segments(cap_a, cap_b, tri.v2, tri.v0)
+                    var t_extra: Array[Float32, 3] = [
+                        max(Float32(0.0), min(Float32(1.0), (e0[0] - cap_a).dot(seg) / seg2)),
+                        max(Float32(0.0), min(Float32(1.0), (e1[0] - cap_a).dot(seg) / seg2)),
+                        max(Float32(0.0), min(Float32(1.0), (e2[0] - cap_a).dot(seg) / seg2)),
+                    ]
+                    for k in range(3):
+                        var p_s = cap_a + seg * t_extra[k]
+                        var cp = tri.closest_point(p_s)
+                        var d2 = (p_s - cp[0]).length_squared()
+                        if d2 < best_d2:
+                            best_d2 = d2; best_cp = cp[0]; best_n = cp[1]
                 for k in range(3):
-                    var p_s = cap_a + seg * t_extra[k]
+                    var p_s = cap_a + seg * samples[k]
                     var cp = tri.closest_point(p_s)
                     var d2 = (p_s - cp[0]).length_squared()
                     if d2 < best_d2:
                         best_d2 = d2; best_cp = cp[0]; best_n = cp[1]
-            for k in range(3):
-                var p_s = cap_a + seg * samples[k]
-                var cp = tri.closest_point(p_s)
-                var d2 = (p_s - cp[0]).length_squared()
-                if d2 < best_d2:
-                    best_d2 = d2; best_cp = cp[0]; best_n = cp[1]
 
-            if best_d2 <= cap_radius * cap_radius:
-                var d = sqrt(best_d2)
-                var n = best_n
-                if n.y < Float32(0.0):
-                    n = -n
-                cands.append(ContactPoint(best_cp, n, cap_radius - d, UInt32(tids[i])))
-        reduce_manifold_candidates(m, cands)
+                if best_d2 <= r2:
+                    var d = sqrt(best_d2)
+                    var n = best_n
+                    if n.y < Float32(0.0):
+                        n = -n
+                    scratch.cands.append(ContactPoint(best_cp, n, cap_radius - d, UInt32(base_id + tk)))
+        reduce_manifold_candidates(m, scratch.cands)
         return m^
 
-    def collide_box(self, b_pos: Vec3, b_rot: Quat, b_half: Vec3) -> ContactManifold:
+    def collide_capsule(self, cap_a: Vec3, cap_b: Vec3, cap_radius: Float32) -> ContactManifold:
+        var scratch = NarrowphaseScratch()
+        return self.collide_capsule_into(cap_a, cap_b, cap_radius, scratch)
+
+    def collide_box_into(
+        self, b_pos: Vec3, b_rot: Quat, b_half: Vec3, mut scratch: NarrowphaseScratch
+    ) -> ContactManifold:
+        """Zero-alloc direct local SAT + clipping for oriented box vs heightfield triangles reusing `scratch`."""
         var m = ContactManifold()
+        if self.nx < 2 or self.nz < 2:
+            return m^
         var axes = get_box_axes(b_rot)
         var wx = abs(axes[0].x) * b_half.x + abs(axes[1].x) * b_half.y + abs(axes[2].x) * b_half.z
         var wy = abs(axes[0].y) * b_half.x + abs(axes[1].y) * b_half.y + abs(axes[2].y) * b_half.z
         var wz = abs(axes[0].z) * b_half.x + abs(axes[1].z) * b_half.y + abs(axes[2].z) * b_half.z
         var ext = Vec3(wx, wy, wz)
-        var tris = List[MeshTriangle]()
-        var tids = List[Int]()
-        self._query_aabb_triangles(b_pos - ext, b_pos + ext, tris, tids)
-        if len(tris) == 0:
+        scratch.cand_tris.clear()
+        self._query_aabb_cells(b_pos - ext, b_pos + ext, scratch.cand_tris)
+        if len(scratch.cand_tris) == 0:
             return m^
 
-        var box_verts = List[Vec3](capacity=8)
-        for sx in [-1, 1]:
-            for sy in [-1, 1]:
-                for sz in [-1, 1]:
-                    box_verts.append(Vec3(Float32(sx) * b_half.x, Float32(sy) * b_half.y, Float32(sz) * b_half.z))
-        var box_hull = ConvexHull(box_verts)
-        var cands = List[ContactPoint]()
-
-        for i in range(len(tris)):
-            ref tri = tris[i]
-            var tv = List[Vec3](capacity=3)
-            tv.append(tri.v0); tv.append(tri.v1); tv.append(tri.v2)
-            var thull = ConvexHull(tv)
-            var tm = collide_convex_convex(box_hull, b_pos, b_rot, thull, Vec3(), Quat())
-            if tm.has_collision:
-                for pi in range(tm.count):
-                    var cp = tm.get_point(pi)
-                    var n_out = -cp.normal
-                    if abs(n_out.dot(tri.normal)) > Float32(0.45):
-                        n_out = tri.normal
-                    elif n_out.y < Float32(0.0):
-                        n_out = -n_out
-                    cands.append(ContactPoint(cp.point, n_out, cp.depth, UInt32(tids[i] * 8 + pi)))
-        reduce_manifold_candidates(m, cands)
+        var inv_q = b_rot.conjugate()
+        scratch.cands.clear()
+        var cells_x = self.nx - 1
+        for ci in range(len(scratch.cand_tris)):
+            var cell_id = scratch.cand_tris[ci]
+            var cx = cell_id % cells_x
+            var cz = cell_id // cells_x
+            var tris = self.cell_triangles(cx, cz)
+            var base_id = cell_id * 2
+            for tk in range(2):
+                var tri = tris[0] if tk == 0 else tris[1]
+                var lv0 = inv_q.rotate(tri.v0 - b_pos)
+                var lv1 = inv_q.rotate(tri.v1 - b_pos)
+                var lv2 = inv_q.rotate(tri.v2 - b_pos)
+                var ln = inv_q.rotate(tri.normal)
+                Bvh8MeshCollider._collide_local_box_tri(
+                    b_half, lv0, lv1, lv2, ln, tri.active_edges, b_pos, b_rot, base_id + tk, scratch.cands
+                )
+        reduce_manifold_candidates(m, scratch.cands)
         return m^
+
+    def collide_box(self, b_pos: Vec3, b_rot: Quat, b_half: Vec3) -> ContactManifold:
+        """Zero-hull-allocation direct local SAT + clipping for oriented box vs heightfield triangles."""
+        var scratch = NarrowphaseScratch()
+        return self.collide_box_into(b_pos, b_rot, b_half, scratch)
+
+    def collide_convex_into(
+        self,
+        hull: ConvexHull,
+        h_pos: Vec3,
+        h_rot: Quat,
+        mut scratch: NarrowphaseScratch,
+        speculative_dist: Float32 = 0.0,
+    ) -> ContactManifold:
+        """Zero-alloc direct discrete + speculative ConvexHull vs heightfield reusing `scratch`
+        and persisting `scratch.hint_a` across all candidate triangles."""
+        var m = ContactManifold()
+        if len(hull.vertices) == 0 or self.nx < 2 or self.nz < 2:
+            return m^
+        var spec = max(Float32(0.0), speculative_dist)
+        var wmin = Vec3(1.0e30, 1.0e30, 1.0e30)
+        var wmax = Vec3(-1.0e30, -1.0e30, -1.0e30)
+        for i in range(len(hull.vertices)):
+            var wp = h_pos + h_rot.rotate(hull.vertices[i])
+            if wp.x < wmin.x: wmin.x = wp.x
+            if wp.y < wmin.y: wmin.y = wp.y
+            if wp.z < wmin.z: wmin.z = wp.z
+            if wp.x > wmax.x: wmax.x = wp.x
+            if wp.y > wmax.y: wmax.y = wp.y
+            if wp.z > wmax.z: wmax.z = wp.z
+        var pad = Vec3(spec, spec, spec)
+        scratch.cand_tris.clear()
+        self._query_aabb_cells(wmin - pad, wmax + pad, scratch.cand_tris)
+        if len(scratch.cand_tris) == 0:
+            return m^
+        scratch.cands.clear()
+        var cells_x = self.nx - 1
+        var hint_a = scratch.hint_a
+        for ci in range(len(scratch.cand_tris)):
+            var cell_id = scratch.cand_tris[ci]
+            var cx = cell_id % cells_x
+            var cz = cell_id // cells_x
+            var tris = self.cell_triangles(cx, cz)
+            var base_id = cell_id * 2
+            for tk in range(2):
+                var tri = tris[0] if tk == 0 else tris[1]
+                var hint_b = 0
+                var tm = collide_convex_triangle_cached(
+                    hull, h_pos, h_rot, tri.v0, tri.v1, tri.v2, hint_a, hint_b, 0, -1, spec
+                )
+                if tm.has_collision:
+                    var tid = base_id + tk
+                    for pi in range(tm.count):
+                        var cp = tm.get_point(pi)
+                        var n_out = -cp.normal
+                        if abs(n_out.dot(tri.normal)) > Float32(0.45):
+                            n_out = tri.normal
+                        elif n_out.y < Float32(0.0):
+                            n_out = -n_out
+                        scratch.cands.append(ContactPoint(cp.point, n_out, cp.depth, UInt32(tid * 8 + pi)))
+        scratch.hint_a = hint_a
+        reduce_manifold_candidates(m, scratch.cands)
+        return m^
+
+    def collide_convex(
+        self, hull: ConvexHull, h_pos: Vec3, h_rot: Quat, speculative_dist: Float32 = 0.0
+    ) -> ContactManifold:
+        """Direct discrete + speculative ConvexHull vs heightfield collision manifold."""
+        var scratch = NarrowphaseScratch()
+        return self.collide_convex_into(hull, h_pos, h_rot, scratch, speculative_dist)
+
+    def sweep_support(
+        self,
+        shape: SupportShape,
+        pos0: Vec3,
+        rot0: Quat,
+        vel: Vec3,
+        ang_vel: Vec3,
+        mut scratch: NarrowphaseScratch,
+        dt: Float32 = Float32(1.0),
+        max_t: Float32 = Float32(1.0),
+        hf_pos0: Vec3 = Vec3(),
+        hf_rot0: Quat = Quat(),
+        hf_vel: Vec3 = Vec3(),
+        hf_ang_vel: Vec3 = Vec3(),
+    ) -> SweepHit:
+        """Zero-alloc continuous rotating + translating RCA sweep of any `SupportShape`
+        against this heightfield's leaf triangle proxies (including full rotational-arc
+        obstacle motion `hf_ang_vel`) reusing `scratch.cand_tris`."""
+        var best = SweepHit()
+        best.toi = max_t
+        if not shape.is_valid() or dt <= Float32(0.0) or self.nx < 2 or self.nz < 2:
+            return best
+        var clamped_t = max(Float32(0.0), min(Float32(1.0), max_t))
+        var duration = dt * clamped_t
+        var q_b0 = hf_rot0.normalized()
+        var wb_len = hf_ang_vel.length()
+        var local_bb = rotating_sweep_local_aabb(
+            shape, pos0, vel, hf_pos0, q_b0, hf_vel, hf_ang_vel, duration
+        )
+        scratch.cand_tris.clear()
+        self._query_aabb_cells(local_bb[0], local_bb[1], scratch.cand_tris)
+        if len(scratch.cand_tris) == 0:
+            return best
+        var has_rot = ang_vel.length_squared() > Float32(1.0e-6) or wb_len > Float32(1.0e-3)
+        var rca_iters = 160 if has_rot else 32
+        var cells_x = self.nx - 1
+        for ci in range(len(scratch.cand_tris)):
+            var cell_id = scratch.cand_tris[ci]
+            var cx = cell_id % cells_x
+            var cz = cell_id // cells_x
+            var tris = self.cell_triangles(cx, cz)
+            var base_id = cell_id * 2
+            for tk in range(2):
+                var tri = tris[0] if tk == 0 else tris[1]
+                var tri_shape = SupportShape.triangle(tri.v0, tri.v1, tri.v2)
+                var rca = swept_support_rca(
+                    shape, pos0, rot0, vel, ang_vel,
+                    tri_shape, hf_pos0, q_b0, hf_vel, hf_ang_vel,
+                    dt, Float32(2.0e-4), rca_iters, best.toi,
+                )
+                if rca.hit and rca.toi < best.toi:
+                    best.hit = True
+                    best.toi = rca.toi
+                    best.point = rca.point
+                    var qb_hit = (
+                        (quat_from_scaled_angle_axis(hf_ang_vel * (rca.toi * dt)) * q_b0).normalized()
+                        if wb_len > Float32(1.0e-6)
+                        else q_b0
+                    )
+                    var w_tri_n = qb_hit.rotate(tri.normal).normalized()
+                    var n_out = rca.normal
+                    var nd = n_out.dot(w_tri_n)
+                    if nd > Float32(0.45):
+                        n_out = w_tri_n
+                    elif wb_len > Float32(1.0e-6):
+                        if nd < Float32(-0.45):
+                            n_out = -w_tri_n
+                    else:
+                        if abs(nd) > Float32(0.45):
+                            n_out = w_tri_n
+                        elif n_out.dot(qb_hit.rotate(Vec3(0.0, 1.0, 0.0))) < Float32(0.0):
+                            n_out = -n_out
+                    best.normal = n_out
+                    best.triangle_index = base_id + tk
+        return best
+
+    def sweep_support(
+        self,
+        shape: SupportShape,
+        pos0: Vec3,
+        rot0: Quat,
+        vel: Vec3,
+        ang_vel: Vec3,
+        dt: Float32 = Float32(1.0),
+        max_t: Float32 = Float32(1.0),
+        hf_pos0: Vec3 = Vec3(),
+        hf_rot0: Quat = Quat(),
+        hf_vel: Vec3 = Vec3(),
+        hf_ang_vel: Vec3 = Vec3(),
+    ) -> SweepHit:
+        """Continuous rotating + translating RCA sweep of any `SupportShape` against this heightfield."""
+        var scratch = NarrowphaseScratch()
+        return self.sweep_support(
+            shape, pos0, rot0, vel, ang_vel, scratch, dt, max_t,
+            hf_pos0, hf_rot0, hf_vel, hf_ang_vel,
+        )
 
 
 # =========================================================================

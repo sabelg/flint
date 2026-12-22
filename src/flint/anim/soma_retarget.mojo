@@ -1,25 +1,27 @@
-"""Bake a SOMA30 take onto a Y-up, unit-scale Mixamo humanoid skin."""
-from std.math import isfinite
-from flint.assets.model import NativeAnimation, NativeChannel, NativeModel
-from flint.core.ik import shortest_arc_quat
-from flint.core.math import Quat, Vec3
-from flint.ml.gemx import (
-    soma78_joint_names,
-    soma78_parents,
-    soma78_t_pose_orient,
-)
-from flint.ml.motionbricks import (
+"""Retarget SOMA-30/SOMA-77 clips onto arbitrary humanoid skins (FK + Unified IK delegation).
+
+Supports:
+  - `retarget_soma(...)`: Backwards-compatible proportion-aware FK retargeting (SOMA-30 & SOMA-77).
+  - `retarget_soma_unified(...)`: Single production contact-preserving IK retargeting entry point
+    delegating to `flint.anim.retarget_ik.retarget_mb_clip_ik` (non-unit rig scales & matrix nodes,
+    30-bone finger chains, SOMA rest-pose orientation, and pre-IK `MbClip` contact flags).
+"""
+from std.collections import Dict, List
+from std.math import isfinite, min
+from flint.anim.mocap_types import (
     MbClip,
     MbQuat,
-    MbSkeleton,
     MbVec3,
     MbXform,
     quat_from_basis,
+    validate_take,
     world_pose,
 )
-
-
-from flint.ml.take_edit import validate_take
+from flint.anim.retarget import RetargetResult
+from flint.anim.retarget_ik import retarget_mb_clip_ik, soma_rest_local
+from flint.assets.model import NativeAnimation, NativeChannel, NativeModel
+from flint.core.ik import shortest_arc_quat
+from flint.core.math import Quat, Vec3
 
 
 def _validate_soma77_take(clip: MbClip) raises:
@@ -45,50 +47,6 @@ def _validate_soma77_take(clip: MbClip) raises:
                 raise Error("Take contains a non-finite transform")
 
 
-def _soma_rest_local(skeleton: MbSkeleton) -> List[MbXform]:
-    """Return local transforms for the source T-pose.
-
-    SOMA-30 BVH skeletons store world-aligned T-pose offsets where identity
-    local rotations form the T-pose. SOMA-77 skeletons (`soma77_skeleton()` or
-    MotionBricks/GEM-X BVH files) store bone offsets in each parent's T-pose-
-    oriented local frame (where Spine1 points along +X rather than +Y), so the
-    true T-pose applies `orient[parent]^-1 * orient[joint]` per joint.
-    """
-    var nj = skeleton.num_joints()
-    var spine1 = skeleton.joint_index("Spine1")
-    if (
-        nj == 77
-        and spine1 >= 0
-        and abs(skeleton.reference[spine1].p.x)
-        > abs(skeleton.reference[spine1].p.y)
-    ):
-        var names = soma78_joint_names()
-        var parents = soma78_parents()
-        var oq = soma78_t_pose_orient()
-        var orient = List[MbQuat](capacity=78)
-        for j in range(78):
-            orient.append(
-                MbQuat(
-                    oq[4 * j], oq[4 * j + 1], oq[4 * j + 2], oq[4 * j + 3]
-                ).normalized()
-            )
-        var rest = List[MbXform](capacity=nj)
-        for j in range(nj):
-            var x = skeleton.reference[j]
-            var s = -1
-            for k in range(1, 78):
-                if names[k] == skeleton.names[j]:
-                    s = k
-                    break
-            if s == 1:
-                x.q = orient[1]
-            elif s >= 2:
-                x.q = (orient[parents[s]].inverse() * orient[s]).normalized()
-            rest.append(x)
-        return rest^
-    return skeleton.reference.copy()
-
-
 def _vec(v: MbVec3) -> Vec3:
     return Vec3(v.x, v.y, v.z)
 
@@ -112,6 +70,20 @@ def _basis(across: Vec3, up: Vec3) raises -> Quat:
     )
 
 
+def _try_bone(model: NativeModel, name: String) -> Int:
+    var matched = -1
+    for skin in model.skins:
+        for j in skin.joints:
+            if j < 0 or j >= len(model.nodes):
+                continue
+            var parts = model.nodes[j].name.split(":")
+            if parts[len(parts) - 1] == name:
+                if matched >= 0 and matched != j:
+                    return -2  # ambiguous
+                matched = j
+    return matched
+
+
 def _bone(model: NativeModel, name: String) raises -> Int:
     var matched = -1
     for skin in model.skins:
@@ -126,6 +98,50 @@ def _bone(model: NativeModel, name: String) raises -> Int:
     if matched < 0:
         raise Error("Missing Mixamo skin bone " + name)
     return matched
+
+
+def _candidate_bone_names(
+    soma_name: String, aliases: Dict[String, String]
+) -> List[String]:
+    """Return ordered candidate target bone names across Mixamo, SOMA, VRM, and UE naming."""
+    var cands = List[String]()
+    if soma_name in aliases:
+        try:
+            cands.append(aliases[soma_name])
+        except:
+            pass
+    if soma_name == "Hips":
+        cands.extend([String("Hips"), String("pelvis"), String("hips")])
+    elif soma_name == "Spine1":
+        cands.extend([String("Spine"), String("Spine1"), String("spine_01"), String("spine")])
+    elif soma_name == "Spine2":
+        cands.extend([String("Spine1"), String("Spine2"), String("spine_02"), String("chest")])
+    elif soma_name == "Chest":
+        cands.extend([String("Spine2"), String("Chest"), String("spine_03"), String("upperChest")])
+    elif soma_name == "Neck1":
+        cands.extend([String("Neck"), String("Neck1"), String("neck_01"), String("neck")])
+    elif soma_name == "Head":
+        cands.extend([String("Head"), String("head")])
+    elif soma_name.endswith("Shin"):
+        cands.append(soma_name.replace("Shin", "Leg"))
+        cands.append(soma_name)
+    elif soma_name.endswith("Leg"):
+        cands.append(soma_name.replace("Leg", "UpLeg"))
+        cands.append(soma_name)
+    else:
+        cands.append(soma_name)
+    return cands^
+
+
+def _try_mapped_bone(
+    model: NativeModel, soma_name: String, aliases: Dict[String, String]
+) -> Int:
+    var cands = _candidate_bone_names(soma_name, aliases)
+    for ci in range(len(cands)):
+        var idx = _try_bone(model, cands[ci])
+        if idx >= 0:
+            return idx
+    return -1
 
 
 def mapped_bone(
@@ -146,6 +162,12 @@ def mapped_bone(
         target = soma_name.replace("Shin", "Leg")
     elif soma_name.endswith("Leg"):
         target = soma_name.replace("Leg", "UpLeg")
+    var idx = _try_bone(model, target)
+    if idx >= 0:
+        return idx
+    var alt = _try_mapped_bone(model, soma_name, aliases)
+    if alt >= 0:
+        return alt
     return _bone(model, target)
 
 
@@ -203,7 +225,7 @@ def retarget_soma(
             raise Error("Duplicate destination bone for " + src_names[k])
         dst.append(bone)
         map_index[dst[k]] = k
-    var rest_local = _soma_rest_local(clip.skeleton)
+    var rest_local = soma_rest_local(clip.skeleton)
     var sr = world_pose(
         clip.skeleton, rest_local, MbXform.identity()
     )
@@ -314,3 +336,14 @@ def retarget_soma(
         anim.channels[len(src)].times.append(t)
         anim.channels[len(src)].values.extend([pos.x, pos.y, pos.z])
     return anim^
+
+
+
+def retarget_soma_unified(
+    clip: MbClip,
+    model: NativeModel,
+    map_fingers: Bool = True,
+    preserve_contacts: Bool = True,
+) -> RetargetResult:
+    """Unified SOMA/MbClip retargeting entry point delegating to `flint.anim.retarget_ik.retarget_mb_clip_ik`."""
+    return retarget_mb_clip_ik(clip, model, map_fingers, preserve_contacts)

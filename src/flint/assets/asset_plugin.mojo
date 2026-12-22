@@ -3,8 +3,23 @@ from std.collections import Dict, List
 from std.math import isfinite, max, min
 from flint.anim.flanim_ecs import load_flanim_bytes
 from flint.anim.sync import ClipInfo
-from flint.anim.flrig import FrigRigDef, load_flrig_bytes, validate_rig_bindings
-from flint.anim.plugin import AnimAssetCache, AnimatorComponent, RigComponent, SkeletonComponent
+from flint.anim.flrig import (
+    FrigRigDef,
+    apply_flrig_v2_to_model_and_ik,
+    load_flrig_bytes,
+    resolve_flrig_socket_node,
+    validate_rig_bindings,
+)
+from flint.anim.jacobian_ik import FullBodyIkSolver
+from flint.anim.plugin import (
+    AnimAssetCache,
+    AnimatorComponent,
+    BoneSocketComponent,
+    FullBodyIkComponent,
+    RigComponent,
+    SkeletonComponent,
+)
+from flint.anim.procedural import FootPlantSolver
 from flint.anim.pose import SkeletonInstance
 from flint.app.engine_app import (
     EngineApp,
@@ -12,6 +27,7 @@ from flint.app.engine_app import (
     Resource,
     Resources,
     STAGE_PRE_UPDATE,
+    STAGE_SHUTDOWN,
     STAGE_STARTUP,
 )
 from flint.assets.asset_ref import AssetRef, normalize_asset_rel_path
@@ -24,6 +40,8 @@ from flint.assets.flmat import (
 )
 from flint.assets.flpk_v3 import SUB_ID_ANIMATED_GLB, decode_cooked_rig_slab
 from flint.assets.glb_native import parse_native_glb
+from flint.assets.glb_writer import encode_native_glb
+from flint.procedural.model_assembly import model_from_recipe_bytes
 from flint.assets.model import NativeMesh, NativeModel
 from flint.assets.server import AssetServer
 from flint.audio.plugin import AudioEmitterComponent
@@ -330,6 +348,17 @@ struct SceneAssetResolver(Resource, Movable):
             return (prev_id.value() if prev_id else -1, False, FlmatAsset())
 
     @staticmethod
+    def _loose_glb_bytes(path: String) -> List[UInt8]:
+        var raw = read_bytes(path)
+        if path.endswith(".flmodel"):
+            try:
+                var model = model_from_recipe_bytes(raw)
+                return encode_native_glb(model)
+            except:
+                return List[UInt8]()
+        return raw^
+
+    @staticmethod
     def _read_glb_bytes_for_ref(server: AssetServer, aref: AssetRef) -> List[UInt8]:
         var norm = normalize_asset_rel_path(aref.rel_path)
         var slot = server.meshes.find_slot_by_uuid(aref.uuid) if not aref.uuid.is_nil() else -1
@@ -344,7 +373,7 @@ struct SceneAssetResolver(Resource, Movable):
         if norm[0] and norm[1].byte_length() > 0:
             var full = server._resolve_loose_disk_path(norm[1])
             if full.byte_length() > 0:
-                var raw = read_bytes(full)
+                var raw = Self._loose_glb_bytes(full)
                 if len(raw) > 0:
                     return raw^
         if not aref.uuid.is_nil():
@@ -352,7 +381,7 @@ struct SceneAssetResolver(Resource, Movable):
             if s >= 0 and s < len(server.meshes.rel_paths):
                 var full = server._resolve_loose_disk_path(server.meshes.rel_paths[s])
                 if full.byte_length() > 0:
-                    var raw = read_bytes(full)
+                    var raw = Self._loose_glb_bytes(full)
                     if len(raw) > 0:
                         return raw^
         if norm[0] and norm[1].byte_length() > 0:
@@ -651,8 +680,78 @@ struct SceneAssetResolver(Resource, Movable):
                             try:
                                 var rig_def = _parse_rig_bytes(bptr.value()[].bytes)
                                 validate_rig_bindings(rig_def)
+                                var rid = _hash_str_u64(rkey)
                                 r_ptr.value()[].joint_count = len(rig_def.joints)
+                                r_ptr.value()[].rig_id = rid
+                                r_ptr.value()[].constraints = rig_def.constraints.copy()
+                                r_ptr.value()[].sockets = rig_def.sockets.copy()
                                 r_ptr.value()[].bound = True
+                                # Apply .flrig v2 IBMs, DOF cone limits, IK chains, constraints & sockets live
+                                var tmp_model = NativeModel()
+                                var tmp_fbik = FullBodyIkSolver()
+                                var tmp_fp = FootPlantSolver()
+                                var ik_ptr = world.get_ptr_mut[FullBodyIkComponent](e)
+                                var an_ptr = world.get_ptr_mut[AnimatorComponent](e)
+                                var sk_ptr_r = world.get_ptr[SkeletonComponent](e)
+                                var m_idx = -1
+                                if anim_cache_opt:
+                                    var mid = UInt64(0)
+                                    if sk_ptr_r and sk_ptr_r.value()[].model_id != 0:
+                                        mid = sk_ptr_r.value()[].model_id
+                                    if mid != 0:
+                                        m_idx = anim_cache_opt.value()[].find_model(mid)
+                                    anim_cache_opt.value()[].register_rig(rid, rig_def.copy())
+                                if m_idx >= 0 and anim_cache_opt:
+                                    if ik_ptr and an_ptr:
+                                        _ = apply_flrig_v2_to_model_and_ik(
+                                            rig_def,
+                                            anim_cache_opt.value()[].models[m_idx],
+                                            ik_ptr.value()[].solver,
+                                            an_ptr.value()[].foot_plant,
+                                        )
+                                    elif ik_ptr:
+                                        _ = apply_flrig_v2_to_model_and_ik(
+                                            rig_def, anim_cache_opt.value()[].models[m_idx], ik_ptr.value()[].solver, tmp_fp
+                                        )
+                                    elif an_ptr:
+                                        _ = apply_flrig_v2_to_model_and_ik(
+                                            rig_def, anim_cache_opt.value()[].models[m_idx], tmp_fbik, an_ptr.value()[].foot_plant
+                                        )
+                                    else:
+                                        _ = apply_flrig_v2_to_model_and_ik(
+                                            rig_def, anim_cache_opt.value()[].models[m_idx], tmp_fbik, tmp_fp
+                                        )
+                                else:
+                                    if ik_ptr and an_ptr:
+                                        _ = apply_flrig_v2_to_model_and_ik(
+                                            rig_def, tmp_model, ik_ptr.value()[].solver, an_ptr.value()[].foot_plant
+                                        )
+                                    elif ik_ptr:
+                                        _ = apply_flrig_v2_to_model_and_ik(
+                                            rig_def, tmp_model, ik_ptr.value()[].solver, tmp_fp
+                                        )
+                                    elif an_ptr:
+                                        _ = apply_flrig_v2_to_model_and_ik(
+                                            rig_def, tmp_model, tmp_fbik, an_ptr.value()[].foot_plant
+                                        )
+                                if len(rig_def.sockets) > 0:
+                                    var sock_ents = world.query_entities(world.bit_for[BoneSocketComponent]())
+                                    for si in range(len(rig_def.sockets)):
+                                        ref sdef = rig_def.sockets[si]
+                                        var bnode = (
+                                            resolve_flrig_socket_node(rig_def, sdef, anim_cache_opt.value()[].models[m_idx])
+                                            if (m_idx >= 0 and anim_cache_opt)
+                                            else resolve_flrig_socket_node(rig_def, sdef, tmp_model)
+                                        )
+                                        for sei in range(len(sock_ents)):
+                                            var bs_ptr = world.get_ptr_mut[BoneSocketComponent](sock_ents[sei])
+                                            if bs_ptr and bs_ptr.value()[].skeleton_entity == e and bs_ptr.value()[].attachment.name == sdef.name:
+                                                if bnode >= 0:
+                                                    bs_ptr.value()[].attachment.bone_node = bnode
+                                                bs_ptr.value()[].attachment.local_pos = sdef.translation
+                                                bs_ptr.value()[].attachment.local_rot = sdef.rotation
+                                                bs_ptr.value()[].attachment.local_scale = sdef.scale
+                                r_ptr.value()[].v2_applied = (m_idx >= 0) or (Bool(ik_ptr) or Bool(an_ptr))
                                 if prev_ep and prev_ep.value() != cur_ep:
                                     reloaded_rig_keys[rkey] = True
                                 self.rig_comp_epochs[rkey] = cur_ep
@@ -793,21 +892,39 @@ def _sys_asset_tick_and_resolve(
     cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
     ctx: Int,
 ):
-    _ = pool_ptr
     _ = cmds_ptr
     _ = ctx
     var srv_opt = res_ptr[].get_ptr_mut[AssetServer]()
     if not srv_opt:
         return
+    ref srv = srv_opt.value()[]
+    if srv.async_pool_addr == 0 and pool_ptr[].allocated():
+        srv.attach_job_pool(pool_ptr[])
     var rend_opt = res_ptr[].get_ptr_mut[ScalableRenderer]()
     if rend_opt and rend_opt.value()[].uses_vulkan():
         ref gpu = rend_opt.value()[].gpu_slot[0]
-        if srv_opt.value()[].renderer_ptr == 0 or srv_opt.value()[].renderer_generation != gpu.device_generation():
-            srv_opt.value()[].attach_renderer_residency_bridge(gpu)
-    _ = srv_opt.value()[].tick()
+        if srv.renderer_ptr == 0 or srv.renderer_generation != gpu.device_generation():
+            srv.attach_renderer_residency_bridge(gpu)
+    _ = srv.tick()
     var res_opt = res_ptr[].get_ptr_mut[SceneAssetResolver]()
     if res_opt:
-        res_opt.value()[].resolve_world(world_ptr[], srv_opt.value()[], res_ptr[])
+        res_opt.value()[].resolve_world(world_ptr[], srv, res_ptr[])
+
+
+def _sys_asset_shutdown_drain(
+    _world_ptr: Pointer[World, MutAnyOrigin],
+    res_ptr: Pointer[Resources, MutAnyOrigin],
+    pool_ptr: Pointer[JobPool, MutAnyOrigin],
+    _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
+    _ctx: Int,
+):
+    var srv_opt = res_ptr[].get_ptr_mut[AssetServer]()
+    if not srv_opt:
+        return
+    ref srv = srv_opt.value()[]
+    if srv.async_pool_addr != 0 and pool_ptr[].allocated():
+        _ = srv.flush_async_loads(pool_ptr[])
+    srv.detach_job_pool()
 
 
 struct AssetPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
@@ -848,3 +965,4 @@ struct AssetPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
             app.resources.insert(SceneAssetResolver())
         _ = app.add_system(STAGE_STARTUP, "asset_tick_resolve_startup", _sys_asset_tick_and_resolve)
         _ = app.add_system(STAGE_PRE_UPDATE, "asset_tick_resolve_pre", _sys_asset_tick_and_resolve)
+        _ = app.add_system(STAGE_SHUTDOWN, "asset_shutdown_drain", _sys_asset_shutdown_drain)

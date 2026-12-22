@@ -1,0 +1,86 @@
+--- a/bazel/public-patches/llvm.MODULE.bazel
++++ b/bazel/public-patches/llvm.MODULE.bazel
+@@ -55,6 +55,7 @@
+         "AMDGPU",
+         "Hexagon",
+         "NVPTX",
++        "WebAssembly",
+     ],
+     optional_targets = [
+         # Linked only by its explicit users (the OpenCL hardware plugin),
+--- a/Mojo/lib/Target/Host/HostTraits.h
++++ b/Mojo/lib/Target/Host/HostTraits.h
+@@ -28,7 +28,7 @@
+     // Covers the CPU targets the shipped build carries an LLVM backend for
+     // (see BACKENDS in bazel/public-patches/llvm_project.bzl)
+     return triple.isX86() || triple.isAArch64() || triple.isARM() ||
+-           triple.isRISCV();
++           triple.isRISCV() || triple.getArch() == llvm::Triple::wasm32;
+   }
+   llvm::StringRef getAsmExtension() const override { return ".s"; }
+   llvm::StringRef getLLVMExtension() const override { return ".ll"; }
+--- a/Mojo/stdlib/std/os/os.mojo
++++ b/Mojo/stdlib/std/os/os.mojo
+@@ -318,7 +318,9 @@
+ 
+     # Apple GPU has no print path at all (see `_abort_report`), so its body
+     # folds to nothing.
+-    comptime if not is_apple_gpu():
++    comptime if not is_apple_gpu() and not CompilationTarget.is_triple[
++        "wasm32-unknown-unknown"
++    ]():
+         _abort_report[prefix=prefix](loc, message)
+     abort()
+ 
+--- a/Mojo/stdlib/std/builtin/debug_assert.mojo
++++ b/Mojo/stdlib/std/builtin/debug_assert.mojo
+@@ -19,7 +19,7 @@
+ from std.format._utils import _FixedWriteBuffer
+ from std.io.io import _printf
+ from std.os import abort
+-from std.sys import is_gpu
++from std.sys import CompilationTarget, is_gpu
+ from std.sys._build import is_debug_build
+ from std.sys.intrinsics import assume
+ from std.sys.defines import get_defined_string
+@@ -99,7 +99,13 @@
+ def _debug_assert_fail[*Ts: Writable](*messages: *Ts, location: SourceLocation):
+     """Reports a failed assertion, formatting the message if there is one."""
+ 
+-    comptime if messages.__len__() == 0:
++    comptime if (
++        CompilationTarget.is_triple["wasm32-unknown-unknown"]()
++        and ASSERT_MODE != "warn"
++    ):
++        # Trap before formatting, which can pull in allocation and file I/O.
++        abort()
++    elif messages.__len__() == 0:
+         _debug_assert_msg(
+             _no_message.ptr(), _no_message.byte_length() + 1, location
+         )
+@@ -549,7 +555,12 @@
+     # X: return` does not elide unconditional post-return code, so the
+     # fallback must live in `else:` to be comptime-elided when a plugin
+     # owns emission.
+-    comptime if CurrentPlugin._handles_debug_assert:
++    comptime if (
++        CompilationTarget.is_triple["wasm32-unknown-unknown"]()
++        and ASSERT_MODE != "warn"
++    ):
++        abort()
++    elif CurrentPlugin._handles_debug_assert:
+         CurrentPlugin.debug_assert_emit_fn(message, length, loc)
+         comptime if ASSERT_MODE != "warn":
+             abort()
+--- a/Support/lib/MArchTarget/MArchTargetMinimal.cpp
++++ b/Support/lib/MArchTarget/MArchTargetMinimal.cpp
+@@ -79,7 +79,8 @@
+   // AARCH64 CPU features are not parsed by `CreateTargetInfo`. We have to query
+   // them and add them here manually.
+   if (std::optional<llvm::AArch64::CpuInfo> cpuInfo =
+-          llvm::AArch64::parseCpu(cpu)) {
++          llvm::AArch64::parseCpu(cpu);
++      llvm::Triple(opts->Triple).isAArch64() && cpuInfo) {
+     std::vector<std::string> updatedFeaturesVec;
+     auto exts = cpuInfo->DefaultExtensions;
+     std::vector<StringRef> cpuFeats;

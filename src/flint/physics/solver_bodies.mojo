@@ -22,21 +22,21 @@ comptime I8 = SIMD[DType.int32, LANES]
 
 
 @fieldwise_init
-struct V8(Copyable, ImplicitlyCopyable, Movable):
-    """Eight 3-vectors, one per lane."""
-    var x: F8
-    var y: F8
-    var z: F8
+struct WideVec3[width: Int = LANES](Copyable, ImplicitlyCopyable, Movable):
+    """Packed 3-vectors, one per lane."""
+    var x: SIMD[DType.float32, Self.width]
+    var y: SIMD[DType.float32, Self.width]
+    var z: SIMD[DType.float32, Self.width]
 
     @staticmethod
     @always_inline
     def zero() -> Self:
-        return Self(F8(0), F8(0), F8(0))
+        return Self(SIMD[DType.float32, Self.width](0), SIMD[DType.float32, Self.width](0), SIMD[DType.float32, Self.width](0))
 
     @staticmethod
     @always_inline
     def splat(v: Vec3) -> Self:
-        return Self(F8(v.x), F8(v.y), F8(v.z))
+        return Self(SIMD[DType.float32, Self.width](v.x), SIMD[DType.float32, Self.width](v.y), SIMD[DType.float32, Self.width](v.z))
 
     @always_inline
     def __add__(self, o: Self) -> Self:
@@ -47,11 +47,11 @@ struct V8(Copyable, ImplicitlyCopyable, Movable):
         return Self(self.x - o.x, self.y - o.y, self.z - o.z)
 
     @always_inline
-    def scale(self, s: F8) -> Self:
+    def scale(self, s: SIMD[DType.float32, Self.width]) -> Self:
         return Self(self.x * s, self.y * s, self.z * s)
 
     @always_inline
-    def dot(self, o: Self) -> F8:
+    def dot(self, o: Self) -> SIMD[DType.float32, Self.width]:
         return self.x * o.x + self.y * o.y + self.z * o.z
 
     @always_inline
@@ -60,51 +60,55 @@ struct V8(Copyable, ImplicitlyCopyable, Movable):
 
 
 @fieldwise_init
-struct S8(Copyable, ImplicitlyCopyable, Movable):
-    """Eight symmetric 3x3 matrices (world inverse inertia tensors)."""
-    var xx: F8
-    var yy: F8
-    var zz: F8
-    var xy: F8
-    var xz: F8
-    var yz: F8
+struct WideSym3[width: Int = LANES](Copyable, ImplicitlyCopyable, Movable):
+    """Packed symmetric 3x3 matrices (world inverse inertia tensors)."""
+    var xx: SIMD[DType.float32, Self.width]
+    var yy: SIMD[DType.float32, Self.width]
+    var zz: SIMD[DType.float32, Self.width]
+    var xy: SIMD[DType.float32, Self.width]
+    var xz: SIMD[DType.float32, Self.width]
+    var yz: SIMD[DType.float32, Self.width]
 
     @always_inline
-    def apply(self, v: V8) -> V8:
-        return V8(
+    def apply(self, v: WideVec3[Self.width]) -> WideVec3[Self.width]:
+        return WideVec3[Self.width](
             self.xx * v.x + self.xy * v.y + self.xz * v.z,
             self.xy * v.x + self.yy * v.y + self.yz * v.z,
             self.xz * v.x + self.yz * v.y + self.zz * v.z,
         )
 
 
-@always_inline
-def ld(values: List[Float32], at: Int) -> F8:
-    return values.unsafe_ptr().unsafe_load[width=LANES](at)
+comptime V8 = WideVec3[LANES]
+comptime S8 = WideSym3[LANES]
 
 
 @always_inline
-def st(mut values: List[Float32], at: Int, value: F8):
+def ld[width: Int = LANES](values: List[Float32], at: Int) -> SIMD[DType.float32, width]:
+    return values.unsafe_ptr().unsafe_load[width=width](at)
+
+
+@always_inline
+def st[width: Int = LANES](mut values: List[Float32], at: Int, value: SIMD[DType.float32, width]):
     values.unsafe_ptr().unsafe_offset(at).unsafe_store(value)
 
 
 @always_inline
-def ld_i(values: List[Int32], at: Int) -> I8:
-    return values.unsafe_ptr().unsafe_load[width=LANES](at)
+def ld_i[width: Int = LANES](values: List[Int32], at: Int) -> SIMD[DType.int32, width]:
+    return values.unsafe_ptr().unsafe_load[width=width](at)
 
 
 @always_inline
-def gather(values: List[Float32], index: I8) -> F8:
-    var out = F8(0)
-    comptime for lane in range(LANES):
+def gather[width: Int = LANES](values: List[Float32], index: SIMD[DType.int32, width]) -> SIMD[DType.float32, width]:
+    var out = SIMD[DType.float32, width](0)
+    comptime for lane in range(width):
         out[lane] = values[Int(index[lane])]
     return out
 
 
 @always_inline
-def scatter(mut values: List[Float32], index: I8, value: F8, limit: Int):
+def scatter[width: Int = LANES](mut values: List[Float32], index: SIMD[DType.int32, width], value: SIMD[DType.float32, width], limit: Int):
     """Writes the lanes whose index is a moving body (below `limit`)."""
-    comptime for lane in range(LANES):
+    comptime for lane in range(width):
         var at = Int(index[lane])
         if at < limit:
             values[at] = value[lane]
@@ -216,6 +220,24 @@ def _quat_rotate_v8(qx: F8, qy: F8, qz: F8, qw: F8, v: V8) -> V8:
     return v + t.scale(qw) + u.cross(t)
 
 
+@always_inline
+def _reset_col_f32(mut col: List[Float32], length: Int, fill: Float32):
+    """All float columns include a full sentinel batch and are LANES-aligned in length."""
+    if len(col) != length:
+        col.clear()
+        col.resize(length, fill)
+        return
+    for i in range(0, length, LANES):
+        st(col, i, F8(fill))
+
+
+@always_inline
+def _reset_col_int(mut col: List[Int], length: Int, fill: Int):
+    """Clears and resizes `col` in-place without freeing/reallocating heap capacity (#037)."""
+    col.clear()
+    col.resize(length, fill)
+
+
 struct SolverBodies(Movable):
     var count: Int         # moving bodies
     var padded: Int        # count rounded up to LANES
@@ -322,57 +344,58 @@ struct SolverBodies(Movable):
 
     def reset(mut self, count: Int):
         """Room for `count` bodies, every column zero (padding and the zero
-        body included; orientation and delta-quaternion columns hold identity)."""
+        body included; orientation and delta-quaternion columns hold identity).
+        Reuses existing column heap allocations in-place across ticks (#037)."""
         self.count = count
         self.padded = ((count + LANES - 1) // LANES) * LANES
         self.static_index = self.padded
         var length = self.padded + LANES
-        self.row = List[Int](length=count, fill=-1)
-        self.vx = List[Float32](length=length, fill=0)
-        self.vy = List[Float32](length=length, fill=0)
-        self.vz = List[Float32](length=length, fill=0)
-        self.wx = List[Float32](length=length, fill=0)
-        self.wy = List[Float32](length=length, fill=0)
-        self.wz = List[Float32](length=length, fill=0)
-        self.dpx = List[Float32](length=length, fill=0)
-        self.dpy = List[Float32](length=length, fill=0)
-        self.dpz = List[Float32](length=length, fill=0)
-        self.dqx = List[Float32](length=length, fill=0)
-        self.dqy = List[Float32](length=length, fill=0)
-        self.dqz = List[Float32](length=length, fill=0)
-        self.dqw = List[Float32](length=length, fill=1)
-        self.px = List[Float32](length=length, fill=0)
-        self.py = List[Float32](length=length, fill=0)
-        self.pz = List[Float32](length=length, fill=0)
-        self.qx = List[Float32](length=length, fill=0)
-        self.qy = List[Float32](length=length, fill=0)
-        self.qz = List[Float32](length=length, fill=0)
-        self.qw = List[Float32](length=length, fill=1)
-        self.inv_mass = List[Float32](length=length, fill=0)
-        self.ixx = List[Float32](length=length, fill=0)
-        self.iyy = List[Float32](length=length, fill=0)
-        self.izz = List[Float32](length=length, fill=0)
-        self.ixy = List[Float32](length=length, fill=0)
-        self.ixz = List[Float32](length=length, fill=0)
-        self.iyz = List[Float32](length=length, fill=0)
-        self.ib_x = List[Float32](length=length, fill=0)
-        self.ib_y = List[Float32](length=length, fill=0)
-        self.ib_z = List[Float32](length=length, fill=0)
-        self.lin_damp = List[Float32](length=length, fill=0)
-        self.ang_damp = List[Float32](length=length, fill=0)
-        self.gravity = List[Float32](length=length, fill=0)
-        self.ax = List[Float32](length=length, fill=0)
-        self.ay = List[Float32](length=length, fill=0)
-        self.az = List[Float32](length=length, fill=0)
-        self.aax = List[Float32](length=length, fill=0)
-        self.aay = List[Float32](length=length, fill=0)
-        self.aaz = List[Float32](length=length, fill=0)
-        self.tvx = List[Float32](length=length, fill=0)
-        self.tvy = List[Float32](length=length, fill=0)
-        self.tvz = List[Float32](length=length, fill=0)
-        self.rate = List[Float32](length=length, fill=0)
-        self.arate = List[Float32](length=length, fill=0)
-        self.field = List[Float32](length=length, fill=0)
+        _reset_col_int(self.row, count, -1)
+        _reset_col_f32(self.vx, length, 0)
+        _reset_col_f32(self.vy, length, 0)
+        _reset_col_f32(self.vz, length, 0)
+        _reset_col_f32(self.wx, length, 0)
+        _reset_col_f32(self.wy, length, 0)
+        _reset_col_f32(self.wz, length, 0)
+        _reset_col_f32(self.dpx, length, 0)
+        _reset_col_f32(self.dpy, length, 0)
+        _reset_col_f32(self.dpz, length, 0)
+        _reset_col_f32(self.dqx, length, 0)
+        _reset_col_f32(self.dqy, length, 0)
+        _reset_col_f32(self.dqz, length, 0)
+        _reset_col_f32(self.dqw, length, 1)
+        _reset_col_f32(self.px, length, 0)
+        _reset_col_f32(self.py, length, 0)
+        _reset_col_f32(self.pz, length, 0)
+        _reset_col_f32(self.qx, length, 0)
+        _reset_col_f32(self.qy, length, 0)
+        _reset_col_f32(self.qz, length, 0)
+        _reset_col_f32(self.qw, length, 1)
+        _reset_col_f32(self.inv_mass, length, 0)
+        _reset_col_f32(self.ixx, length, 0)
+        _reset_col_f32(self.iyy, length, 0)
+        _reset_col_f32(self.izz, length, 0)
+        _reset_col_f32(self.ixy, length, 0)
+        _reset_col_f32(self.ixz, length, 0)
+        _reset_col_f32(self.iyz, length, 0)
+        _reset_col_f32(self.ib_x, length, 0)
+        _reset_col_f32(self.ib_y, length, 0)
+        _reset_col_f32(self.ib_z, length, 0)
+        _reset_col_f32(self.lin_damp, length, 0)
+        _reset_col_f32(self.ang_damp, length, 0)
+        _reset_col_f32(self.gravity, length, 0)
+        _reset_col_f32(self.ax, length, 0)
+        _reset_col_f32(self.ay, length, 0)
+        _reset_col_f32(self.az, length, 0)
+        _reset_col_f32(self.aax, length, 0)
+        _reset_col_f32(self.aay, length, 0)
+        _reset_col_f32(self.aaz, length, 0)
+        _reset_col_f32(self.tvx, length, 0)
+        _reset_col_f32(self.tvy, length, 0)
+        _reset_col_f32(self.tvz, length, 0)
+        _reset_col_f32(self.rate, length, 0)
+        _reset_col_f32(self.arate, length, 0)
+        _reset_col_f32(self.field, length, 0)
 
     def set_body_inertia(mut self, i: Int, moments: Vec3):
         """Sets principal body-frame inertia moments `(Ix, Iy, Iz)` and updates world inverse inertia."""
@@ -534,11 +557,13 @@ struct SolverBodies(Movable):
         var speed2 = v.dot(v)
         var limit = F8(max_speed)
         var fast = speed2.gt(limit * limit)
-        v = v.scale(fast.select(limit / sqrt(max(speed2, F8(1.0e-12))), F8(1)))
+        if fast.reduce_or():
+            v = v.scale(fast.select(limit / sqrt(max(speed2, F8(1.0e-12))), F8(1)))
         var spin2 = w.dot(w)
         var turn = F8(max_turn / h)
         var spinning = spin2.gt(turn * turn)
-        w = w.scale(spinning.select(turn / sqrt(max(spin2, F8(1.0e-12))), F8(1)))
+        if spinning.reduce_or():
+            w = w.scale(spinning.select(turn / sqrt(max(spin2, F8(1.0e-12))), F8(1)))
         st(self.vx, at, v.x)
         st(self.vy, at, v.y)
         st(self.vz, at, v.z)
@@ -620,3 +645,158 @@ struct SolverBodies(Movable):
             st(self.ixy, at, has_ib.select(ex.x * ex.y * inv_x + ey.x * ey.y * inv_y + ez.x * ez.y * inv_z, ld(self.ixy, at)))
             st(self.ixz, at, has_ib.select(ex.x * ex.z * inv_x + ey.x * ey.z * inv_y + ez.x * ez.z * inv_z, ld(self.ixz, at)))
             st(self.iyz, at, has_ib.select(ex.y * ex.z * inv_x + ey.y * ey.z * inv_y + ez.y * ez.z * inv_z, ld(self.iyz, at)))
+
+    def integrate_velocity_single(mut self, i: Int, h: Float32, max_speed: Float32, max_turn: Float32):
+        """Race-free single-body velocity integration for lock-free island-parallel workers."""
+        if i < 0 or i >= self.count or self.inv_mass[i] <= Float32(0.0):
+            return
+        var vx = self.vx[i]
+        var vy = self.vy[i] - self.gravity[i] * h
+        var vz = self.vz[i]
+        var wx = self.wx[i]
+        var wy = self.wy[i]
+        var wz = self.wz[i]
+        if self.field[i] > Float32(0.0):
+            var keep = max(Float32(0.0), Float32(1.0) - self.rate[i] * h)
+            var fvx = vx + self.ax[i] * h
+            var fvy = vy + self.ay[i] * h
+            var fvz = vz + self.az[i] * h
+            vx = self.tvx[i] + (fvx - self.tvx[i]) * keep
+            vy = self.tvy[i] + (fvy - self.tvy[i]) * keep
+            vz = self.tvz[i] + (fvz - self.tvz[i]) * keep
+            var akeep = max(Float32(0.0), Float32(1.0) - self.arate[i] * h)
+            wx = (wx + self.aax[i] * h) * akeep
+            wy = (wy + self.aay[i] * h) * akeep
+            wz = (wz + self.aaz[i] * h) * akeep
+        var ldamp = max(Float32(0.0), Float32(1.0) - self.lin_damp[i] * h)
+        var adamp = max(Float32(0.0), Float32(1.0) - self.ang_damp[i] * h)
+        vx *= ldamp
+        vy *= ldamp
+        vz *= ldamp
+        wx *= adamp
+        wy *= adamp
+        wz *= adamp
+        # 1-step implicit Newton-Raphson gyroscopic torque in body frame
+        var ibx = self.ib_x[i]
+        var iby = self.ib_y[i]
+        var ibz = self.ib_z[i]
+        if ibx > Float32(0.0) and iby > Float32(0.0) and ibz > Float32(0.0) and (wx * wx + wy * wy + wz * wz) > Float32(1.0e-10):
+            var q = Quat(self.qx[i], self.qy[i], self.qz[i], self.qw[i])
+            var qinv = Quat(-q.x, -q.y, -q.z, q.w)
+            var wb = rotate_vec(qinv, Vec3(wx, wy, wz))
+            var fx = h * (ibz - iby) * wb.y * wb.z
+            var fy = h * (ibx - ibz) * wb.z * wb.x
+            var fz = h * (iby - ibx) * wb.x * wb.y
+            var j00 = ibx
+            var j01 = h * (ibz - iby) * wb.z
+            var j02 = h * (ibz - iby) * wb.y
+            var j10 = h * (ibx - ibz) * wb.z
+            var j11 = iby
+            var j12 = h * (ibx - ibz) * wb.x
+            var j20 = h * (iby - ibx) * wb.y
+            var j21 = h * (iby - ibx) * wb.x
+            var j22 = ibz
+            var c00 = j11 * j22 - j12 * j21
+            var c01 = j12 * j20 - j10 * j22
+            var c02 = j10 * j21 - j11 * j20
+            var det = j00 * c00 + j01 * c01 + j02 * c02
+            if det > Float32(1.0e-18):
+                var inv_det = Float32(1.0) / det
+                var c10 = j02 * j21 - j01 * j22
+                var c11 = j00 * j22 - j02 * j20
+                var c12 = j01 * j20 - j00 * j21
+                var c20 = j01 * j12 - j02 * j11
+                var c21 = j02 * j10 - j00 * j12
+                var c22 = j00 * j11 - j01 * j10
+                var wb_next = Vec3(
+                    wb.x - (c00 * fx + c10 * fy + c20 * fz) * inv_det,
+                    wb.y - (c01 * fx + c11 * fy + c21 * fz) * inv_det,
+                    wb.z - (c02 * fx + c12 * fy + c22 * fz) * inv_det,
+                )
+                var wg = rotate_vec(q, wb_next)
+                wx = wg.x
+                wy = wg.y
+                wz = wg.z
+        var sp2 = vx * vx + vy * vy + vz * vz
+        if sp2 > max_speed * max_speed:
+            var sc = max_speed / sqrt(max(sp2, Float32(1.0e-12)))
+            vx *= sc
+            vy *= sc
+            vz *= sc
+        var turn = max_turn / h
+        var w2 = wx * wx + wy * wy + wz * wz
+        if w2 > turn * turn:
+            var sc = turn / sqrt(max(w2, Float32(1.0e-12)))
+            wx *= sc
+            wy *= sc
+            wz *= sc
+        self.vx[i] = vx
+        self.vy[i] = vy
+        self.vz[i] = vz
+        self.wx[i] = wx
+        self.wy[i] = wy
+        self.wz[i] = wz
+
+    def integrate_position_single(mut self, i: Int, h: Float32, pos_scale: Float32 = Float32(1.0)):
+        """Race-free single-body position, delta-quat, and world-inertia integration for island-parallel workers."""
+        if i < 0 or i >= self.count or self.inv_mass[i] <= Float32(0.0):
+            return
+        var hs = h * max(Float32(0.0), min(Float32(1.0), pos_scale))
+        self.dpx[i] += self.vx[i] * hs
+        self.dpy[i] += self.vy[i] * hs
+        self.dpz[i] += self.vz[i] * hs
+        var sx = self.wx[i] * hs * Float32(0.5)
+        var sy = self.wy[i] * hs * Float32(0.5)
+        var sz = self.wz[i] * hs * Float32(0.5)
+        var dx = self.dqx[i]
+        var dy = self.dqy[i]
+        var dz = self.dqz[i]
+        var dw = self.dqw[i]
+        var ndx = dx + (sx * dw + sy * dz - sz * dy)
+        var ndy = dy + (-sx * dz + sy * dw + sz * dx)
+        var ndz = dz + (sx * dy - sy * dx + sz * dw)
+        var ndw = dw + (-sx * dx - sy * dy - sz * dz)
+        var dsize = sqrt(ndx * ndx + ndy * ndy + ndz * ndz + ndw * ndw)
+        if dsize > Float32(1.0e-6):
+            var inv_d = Float32(1.0) / dsize
+            self.dqx[i] = ndx * inv_d
+            self.dqy[i] = ndy * inv_d
+            self.dqz[i] = ndz * inv_d
+            self.dqw[i] = ndw * inv_d
+        else:
+            self.dqx[i] = Float32(0.0)
+            self.dqy[i] = Float32(0.0)
+            self.dqz[i] = Float32(0.0)
+            self.dqw[i] = Float32(1.0)
+        var qx = self.qx[i]
+        var qy = self.qy[i]
+        var qz = self.qz[i]
+        var qw = self.qw[i]
+        var nqx = qx + (sx * qw + sy * qz - sz * qy)
+        var nqy = qy + (-sx * qz + sy * qw + sz * qx)
+        var nqz = qz + (sx * qy - sy * qx + sz * qw)
+        var nqw = qw + (-sx * qx - sy * qy - sz * qz)
+        var qsize = sqrt(nqx * nqx + nqy * nqy + nqz * nqz + nqw * nqw)
+        if qsize > Float32(1.0e-6):
+            var inv_q = Float32(1.0) / qsize
+            self.qx[i] = nqx * inv_q
+            self.qy[i] = nqy * inv_q
+            self.qz[i] = nqz * inv_q
+            self.qw[i] = nqw * inv_q
+        else:
+            self.qx[i] = Float32(0.0)
+            self.qy[i] = Float32(0.0)
+            self.qz[i] = Float32(0.0)
+            self.qw[i] = Float32(1.0)
+        var ibx = self.ib_x[i]
+        var iby = self.ib_y[i]
+        var ibz = self.ib_z[i]
+        if ibx > Float32(0.0) and iby > Float32(0.0) and ibz > Float32(0.0):
+            var inv_local = Vec3(Float32(1.0) / ibx, Float32(1.0) / iby, Float32(1.0) / ibz)
+            var wi = world_inverse_inertia(Quat(self.qx[i], self.qy[i], self.qz[i], self.qw[i]), inv_local)
+            self.ixx[i] = wi.xx
+            self.iyy[i] = wi.yy
+            self.izz[i] = wi.zz
+            self.ixy[i] = wi.xy
+            self.ixz[i] = wi.xz
+            self.iyz[i] = wi.yz

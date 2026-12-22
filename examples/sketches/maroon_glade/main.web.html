@@ -1,0 +1,689 @@
+<style>
+body{background:#a4c8c0;color:#fff6dc;font-family:system-ui,sans-serif}body>h1,body>footer{display:none}body>canvas{position:fixed;inset:0;width:100%;height:100%;touch-action:none}#error:not(:empty){z-index:5;background:#24392f;padding:.6rem}
+#glade{pointer-events:none;position:fixed;inset:0;--ink:#182d29;--cream:#faf1d5}
+#glade header{position:absolute;top:max(16px,env(safe-area-inset-top));left:clamp(15px,3vw,38px);color:var(--cream);padding:10px 16px 12px;background:#1d342ee8;border-left:3px solid #e8bc70;border-radius:3px}
+#glade header a{pointer-events:auto;color:#f0d596;font:600 13px/1.3 system-ui}#glade h2{font:normal clamp(26px,3.7vw,43px)/1.05 Georgia,serif;letter-spacing:-.04em;margin:4px 0 0}
+#glade .guide{position:absolute;bottom:max(18px,env(safe-area-inset-bottom));left:50%;transform:translateX(-50%);background:#1d342ee8;color:var(--cream);padding:8px 14px;border-radius:5px;font-size:14px;white-space:nowrap}
+#glade button{pointer-events:auto;background:#18372ee3;color:var(--cream);border:1px solid #f6dfaba6;border-radius:30px;font:600 16px system-ui;touch-action:none}
+#glade .pause{position:absolute;top:max(18px,env(safe-area-inset-top));right:16px;padding:8px 16px}
+#glade .stick,#glade .jump{display:none;bottom:max(21px,env(safe-area-inset-bottom));position:absolute}
+#glade .stick{left:20px;width:100px;height:100px;box-sizing:border-box;border-radius:50%;background:#15312ba3;border:2px solid #ffefbcad;pointer-events:auto;touch-action:none;align-items:center;justify-content:center}#glade .stick i{background:#f5dfabe6;border-radius:50%;width:38px;height:38px}
+#glade .jump{right:20px;width:76px;height:76px;border-radius:50%}
+@media(pointer:coarse){#glade .stick,#glade .jump{display:flex;align-items:center;justify-content:center}#glade .guide{display:none}}
+#glade .guide{bottom:max(12px,env(safe-area-inset-bottom));font-size:13px}
+#glade .actions{position:absolute;right:max(16px,env(safe-area-inset-right));bottom:max(52px,env(safe-area-inset-bottom));display:flex;align-items:flex-end;flex-direction:column;gap:7px}
+#glade .row{display:flex;gap:7px}#glade .row button{min-width:72px;min-height:46px;padding:0 13px}
+#glade .row button:disabled{background:#283930ad;color:#d5d2bf;border-color:#b9b9a585}
+#glade button:focus-visible{outline:3px solid #ffda78;outline-offset:2px}
+#glade .hint{margin:0;background:#1d342ee8;color:var(--cream);border-radius:4px;padding:4px 9px;font:500 13px/1.4 system-ui}
+#glade .reset{right:16px;top:max(64px,calc(env(safe-area-inset-top) + 50px));position:absolute;padding:8px 13px;font-size:13px}
+@media(pointer:coarse){#glade .actions{bottom:max(20px,env(safe-area-inset-bottom))}#glade .jump{display:inline-flex;position:static;width:auto;height:auto}}
+@media(max-width:355px){#glade .row{gap:4px}#glade .row button{min-width:52px;padding:0 8px;font-size:14px}#glade .stick{width:84px;height:84px;left:10px}}
+#glade .models{display:flex;gap:6px;align-items:center;margin-top:8px;flex-wrap:wrap;max-width:min(52vw,310px)}
+#glade .models button,#glade .models select{pointer-events:auto;padding:6px 10px;font-size:13px}
+#glade .models select{max-width:105px}#glade .model-status{max-width:min(52vw,310px);font-size:12px;overflow-wrap:anywhere}
+#glade .physics{pointer-events:auto;max-width:min(55vw,270px);margin-top:6px;font-size:14px}
+#glade .physics summary{cursor:pointer;color:#ffdfa4}
+#glade .physics label{display:flex;align-items:center;justify-content:space-between;gap:6px;margin:5px 0}
+#glade .physics select,#glade .physics input{box-sizing:border-box;width:7em;max-width:55%;min-height:32px}
+#glade .physics button{padding:5px 10px;font-size:14px}
+</style>
+<section id="glade" aria-label="Maroon’s Glade"><header><a href="./">Flint Art Gallery</a><h2>Maroon’s Glade</h2><div class="models"><button class="add" disabled>Add GLB</button><button class="library" type="button">Asset shelf</button><input class="file" type="file" accept=".glb,model/gltf-binary" hidden><select aria-label="Animation clip" hidden></select><button class="remove" hidden>Remove</button></div><p class="objective" aria-live="polite">Find a way across the stream.</p><div class="quest-tools"><button class="remix">Remix quest</button><button class="sound" aria-pressed="true">Sound on</button></div><div class="model-status" role="status"></div><details class="physics" hidden><summary>Object physics</summary>
+<label>Behavior <select class="preset"><option value="0">Crate</option><option value="1">Rolling ball</option><option value="2">Breakable rock</option></select></label>
+<label>Size (m) <input class="size" type="number" min="0.05" max="5" step="any" value="1"></label>
+<label>Mass (kg) <input class="mass" type="number" min="0.25" max="20" step="0.25" value="2"></label>
+<button class="store" type="button">Save to asset shelf</button><button class="retain" type="button">Keep in scene</button><button class="stack" type="button">Stack a copy</button><button class="recover" type="button" hidden>Restore object</button><div class="preset-status" role="status"></div></details><details class="physics scene-list" hidden><summary>Placed objects</summary><select class="scene-items" aria-label="Placed object"></select><label><input type="checkbox" class="move-tool"> Drag in scene to place · twist to rotate</label><button class="turn-slot">Turn 15°</button><button class="undo-slot">Undo placement</button><button class="edit-slot">Use object</button><button class="delete-slot">Remove placed object</button></details></header>
+<button class="pause" disabled>Loading…</button><button class="reset" hidden>Reset rocks</button>
+<div class="prop-focus" hidden aria-hidden="true"><span></span><i></i><i></i></div>
+<div class="guide">WASD or arrows · Space to jump · E to lift or throw · F to smash · R to reset rocks</div>
+<div class="stick" aria-label="Move Maroon"><i></i></div><div class="actions"><p class="hint" role="status">Walk up to a rock</p><div class="row"><button class="jump" aria-label="Jump">Jump</button><button class="use" disabled>Lift</button><button class="smash" disabled>Smash</button></div></div></section>
+<style>
+#glade .prop-focus {position:absolute;inset:0;pointer-events:none}
+#glade .prop-focus span,#glade .prop-focus i{position:absolute}
+#glade .prop-focus span{max-width:min(13em,43vw);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;transform:translate(-50%,-100%);color:#fff7db;background:#21392ee8;border:1px solid #efdba6;border-radius:3px;padding:2px 7px;font:600 13px/1.4 system-ui}
+#glade .prop-focus i{width:10px;height:10px;border-radius:100%;border:2px solid #ffedab;box-shadow:0 0 0 1px #243527;background:#223a2a66;transform:translate(-50%,-50%)}
+#glade .objective{font:500 14px/1.35 system-ui;margin:7px 0 0;max-width:min(52vw,300px);color:#ffe4a8}
+#glade .quest-tools{display:flex;gap:6px;align-items:center;margin-top:7px}
+#glade .quest-tools button{font-size:13px;padding:5px 10px}
+#quest-editor{border:1px solid #a8a98a;border-radius:12px;background:#1c312d;color:#fff4d6;width:min(330px,82vw);font:16px/1.4 system-ui;padding:20px;max-height:80dvh}
+#quest-editor::backdrop{background:#0f2424b8}
+#quest-editor h3{font:28px Georgia,serif;margin:0 0 6px}
+#quest-editor label,#quest-editor button{display:block;margin:12px 0 4px}
+#quest-editor select,#quest-editor button{background:#f6ebca;color:#18302c;border:0;border-radius:6px;padding:10px;font:inherit}
+#quest-editor button{display:inline-block;cursor:pointer}
+#quest-editor input{width:100%;font-size:14px}
+#quest-editor output{display:block;font-size:14px}
+@media(max-height:550px){#glade header{top:4px;padding:4px 8px}#glade h2{font-size:20px}#glade .objective,#glade .quest-tools{margin-top:3px}}
+</style>
+<dialog id="quest-editor" aria-labelledby="quest-title"><h3 id="quest-title">Remix Bell Crossing</h3>
+<p>Choose a counterweight and move the bell. Your version is saved on this device.</p>
+<label for="quest-weight">Counterweight</label><select id="quest-weight"><option value="trail">Sample trail rocks</option><option value="model">My GLB model</option></select>
+<input id="quest-file" aria-label="Choose a counterweight GLB" type="file" accept=".glb,model/gltf-binary" hidden>
+<div class="weight-actions"><button type="button" class="choose-shelf">Use shelf asset</button> <button type="button" class="scan-rock">Scan an object</button></div><label for="quest-bell">Bell location</label><select id="quest-bell"><option value="center">At the end of the bridge</option><option value="left">By the west bank</option><option value="right">In the east clearing</option></select>
+<output class="quest-message" aria-live="polite"></output><details class="creator-trial" hidden><summary>Time my first puzzle</summary><label><input type="checkbox" class="time-trial" style="width:auto"> Record time on this device</label><small>Scan time is measured separately. Ringing the bell records a solve. Confirm when you send a link.</small><button type="button" class="sent" hidden>I sent my link</button><output class="trial-result"></output></details><button type="button" class="save">Save and play</button> <button class="share" type="button">Create share link</button><input class="share-url" aria-label="Playable quest link" readonly hidden><small>Shared models are accessible to anyone with the link for 30 days.</small><p><button class="save-game" type="button">Save adventure</button> <button class="load-game" type="button">Continue adventure</button></p> <button type="button" class="close">Close</button></dialog>
+<dialog id="quest-scanner" style="width:min(740px,96vw);height:90dvh;padding:0;background:#152a26;border:0"><button type="button" style="font:16px system-ui;padding:8px">Back to puzzle</button><iframe title="Scan a puzzle counterweight" allow="camera" style="width:100%;height:calc(100% - 44px);border:0"></iframe></dialog>
+<style>#quest-editor [hidden]{display:none}#quest-editor p{margin:.5em 0}#quest-editor .weight-actions button{margin:6px 0;padding:6px 8px;font-size:14px}#quest-editor .creator-trial{margin:10px 0}#quest-editor .trial-result{overflow-wrap:anywhere}</style>
+<script type="application/json" id="flint-audio-bank">{
+  "wood":"../../art_gallery/deepsong-assets/footsteps/wood.wav",
+  "stone":"../../art_gallery/deepsong-assets/footsteps/stone.wav",
+  "water":"../../art_gallery/deepsong-assets/footsteps/water.wav",
+  "gravel":"../../art_gallery/deepsong-assets/footsteps/gravel.wav"
+}</script>
+<script>
+function createBellCrossing({ui,control,read,resume,canvas,importFile,removeModel,getModelFile,activeSettings,applySettings,sceneFiles,loadSceneFiles,bodyWords,putBody,saveObjects,restoreObjects,requireCounterweight,getRequired}){
+  const editor=document.querySelector('#quest-editor'),weight=editor.querySelector('#quest-weight'),file=editor.querySelector('#quest-file'),bell=editor.querySelector('#quest-bell'),answer=editor.querySelector('.quest-message'),save=editor.querySelector('.save');
+  const objective=ui.querySelector('.objective'),edit=ui.querySelector('.remix'),sound=ui.querySelector('.sound');
+  const sites={center:[0,15],left:[-3.6,16],right:[3.8,17.5]};
+  let saved=null,active='center',silent=false,previous=-1,nextBell=0,lastImpact=0;
+  const brokenRocks=new Array(6).fill(false);
+  let brokenCount=0;
+  function localRemix(mode,value,key='my-remix'){
+    return new Promise((resolve,reject)=>{
+      const open=indexedDB.open('flint-bell-crossing',1);
+      open.onupgradeneeded=()=>open.result.createObjectStore('quests');
+      open.onerror=()=>reject(open.error);
+      open.onsuccess=()=>{
+        const db=open.result,tx=db.transaction('quests',mode),st=tx.objectStore('quests');
+        const req=mode==='readonly'?st.get(key):st.put(value,key);
+        tx.oncomplete=()=>{db.close();resolve(req.result)};
+        tx.onabort=()=>{db.close();reject(tx.error)};
+      };
+    });
+  }
+  const creator=new URL(location.href).searchParams.has('make');
+  const share=editor.querySelector('.share'),link=editor.querySelector('.share-url');
+  let selectedFile=null,selectedSettings=null,timer=null,shareRevision=0;
+  function invalidateLink(){shareRevision++;link.hidden=true;link.value=''}
+  function chosenFile(){return weight.value==='model'?(file.files[0]||selectedFile||getModelFile()||saved?.file):null}
+  function chosenSettings(chosen){
+    if(!chosen)return null;
+    if(chosen===selectedFile)return selectedSettings;
+    if(chosen===getModelFile())return activeSettings();
+    if(chosen===saved?.file)return saved.settings;
+    return null;
+  }
+  function selectWeight(f,settings){
+    invalidateLink();file.value='';selectedFile=f;selectedSettings=settings;weight.value='model';file.hidden=false;answer.textContent=f.name;
+  }
+  file.onchange=()=>{invalidateLink();if(file.files.length){selectedFile=null;selectedSettings=null;timer?.mode('import')}answer.textContent=chosenFile()?.name||''};
+  bell.onchange=()=>{invalidateLink();answer.textContent=chosenFile()?.name||''};
+  editor.addEventListener('close',invalidateLink);
+  if(creator){
+    document.querySelector('#quest-title').textContent='Make a bridge puzzle';
+    document.querySelector('#quest-title + p').textContent='Place the bell, then play. Maroon can lift a trail rock onto the timber plate to lower the bridge.';
+    edit.textContent='Edit or share puzzle';editor.querySelector('.creator-trial').hidden=false;
+  }
+  const toolsReady=import('./scan/puzzle-tools.mjs').then(m=>{timer=m.setupPuzzleTools(editor,selectWeight,creator)}).catch(()=>{
+    editor.querySelector('.weight-actions').hidden=editor.querySelector('.creator-trial').hidden=true;
+  });
+  function fill(){
+    selectedFile=null;selectedSettings=null;
+    const current=getModelFile()||saved?.file;file.value='';weight.value=current?'model':'trail';bell.value=saved?.bell||'center';
+    file.hidden=weight.value!=='model';answer.textContent=current?.name||'';
+  }
+  async function show(){await toolsReady;fill();if(!editor.open)editor.showModal()}
+  let loading=null;
+  function start(){return loading??=ready()}
+  edit.onclick=async()=>{await start();if(!editor.open)await show()};
+  editor.querySelector('.close').onclick=()=>editor.close();
+  weight.onchange=()=>{invalidateLink();file.hidden=weight.value!=='model';timer?.mode(file.hidden?'sample':'import');answer.textContent=chosenFile()?.name||''};
+  async function apply(recipe){
+    if(recipe.file){if(!await importFile(recipe.file))throw Error('This model could not be opened. Choose another GLB.')}
+    else removeModel();
+    if(recipe.file)applySettings(recipe.settings);
+    await loadSceneFiles(recipe.props);
+    active=Object.hasOwn(sites,recipe.bell)?recipe.bell:'center';
+    requireCounterweight(recipe.file?activeSettings().id:null);control(16,sites[active][0]);control(17,sites[active][1]);control(18,1);
+    resume();
+  }
+  save.onclick=async()=>{
+    const chosen=chosenFile();
+    if(weight.value==='model'&&!chosen){answer.textContent='Choose a GLB file for the counterweight.';return}
+    save.disabled=true;answer.textContent='Opening your crossing…';
+    try{
+      const recipe={file:chosen,bell:bell.value,settings:chosenSettings(chosen),props:sceneFiles()};
+      await apply(recipe);if(chosen)recipe.settings=activeSettings();selectedFile=null;selectedSettings=null;timer?.mark('launched');
+      try{await localRemix('readwrite',recipe)}
+      catch{editor.close();ui.querySelector('.model-status').textContent='Playing for this visit. Device storage is unavailable.';return}
+      saved=recipe;
+      const url=new URL(location.href);url.searchParams.set('quest','mine');url.searchParams.delete('remix');url.searchParams.delete('shared');url.hash='';if(location.protocol!=='file:')history.replaceState(null,'',url);
+      editor.close();canvas.focus();
+    }catch(err){answer.textContent=err.message}
+    finally{save.disabled=false}
+  };
+  async function ready(){
+    const url=new URL(location.href);
+    try{saved=await localRemix('readonly')||null}catch{}
+    if(url.searchParams.has('shared')){
+      try{const {fetchQuest}=await import('./scan/quest-link.mjs');const recipe=await fetchQuest(url);await apply(recipe);saved=recipe}
+      catch(err){await show();answer.textContent=err.message}
+    }else if(creator&&!url.searchParams.has('quest')){saved=null;await show()}
+    else if(url.searchParams.has('remix'))await show();
+    else if(url.searchParams.get('quest')==='mine'&&!url.hash&&saved){
+      try{await apply(saved)}catch(err){await show();answer.textContent=err.message}
+    }
+  }
+  share.onclick=async()=>{
+    const chosen=chosenFile();
+    if(weight.value==='model'&&!chosen){answer.textContent='Choose a counterweight GLB.';return}
+    const revision=shareRevision;share.disabled=true;link.hidden=true;answer.textContent='Preparing share link…';
+    try{
+      const {publishQuest}=await import('./scan/quest-link.mjs');
+      const url=await publishQuest({file:chosen,bell:bell.value,settings:chosenSettings(chosen),props:sceneFiles()});
+      if(revision!==shareRevision || !editor.open)return;
+      link.value=url;link.hidden=false;link.select();timer?.mark('link');
+      try{await navigator.clipboard.writeText(url);if(revision===shareRevision)answer.textContent='Playable link copied.'}
+      catch{if(revision===shareRevision)answer.textContent='Copy the selected playable link.'}
+    }catch(err){if(revision===shareRevision)answer.textContent=err.message}finally{share.disabled=false}
+  };
+  const checkpointSlots=[0,1,2,3,4,23,24,30,31,...Array.from({length:192},(_,i)=>54+i),252];
+  editor.querySelector('.save-game').onclick=async()=>{
+    try{
+      const game={recipe:{bell:active,file:getModelFile(),settings:activeSettings(),props:sceneFiles()},required:getRequired(),modelOnly:read(246),state:checkpointSlots.map(read),bodies:[0,28,29].map(bodyWords),objects:saveObjects()};
+      await localRemix('readwrite',game,'adventure');
+      answer.textContent='Saved this playthrough on your device.';
+    }catch(err){answer.textContent='Could not save the adventure: '+err.message}
+  };
+  editor.querySelector('.load-game').onclick=async()=>{
+    try{
+      const game=await localRemix('readonly',null,'adventure');if(!game){answer.textContent='Save an adventure first.';return}
+      await apply(game.recipe);
+      await new Promise(resolve=>{function wait(){if(read(255)>0)requestAnimationFrame(wait);else resolve()}requestAnimationFrame(wait)});
+      requireCounterweight(game.required||(game.modelOnly?activeSettings().id:null));checkpointSlots.forEach((k,i)=>control(2000+k,game.state[i]));[0,28,29].forEach((slot,i)=>putBody(slot,game.bodies[i]));await restoreObjects(game.objects);
+      editor.close();canvas.focus();
+    }catch(err){answer.textContent=err.message}
+  };
+  const audio=createFlintSpatialAudio(),tones=audio.tones;
+  let stride=0,oldX,oldZ;
+  document.addEventListener('pointerdown',audio.wake);document.addEventListener('keydown',audio.wake);
+  sound.onclick=()=>{silent=!silent;sound.textContent=silent?'Sound off':'Sound on';sound.setAttribute('aria-pressed',String(!silent));audio.mute(silent)};
+  function groundSurface(x,z){
+    if((z>7.95&&z<12.05&&Math.abs(x)<1)||(z>=14&&Math.abs(x-6.4)<1.36))return 'wood';
+    if(z>7.55&&z<12.50)return 'water';
+    if(Math.abs(z-12.9)<.85&&x<1&&x>-7.5)return 'stone';
+    return 'gravel';
+  }
+  function update(now,x,z,held,action){
+    const stage=read(252),[bx,bz]=sites[active],atPad=Math.hypot(x+2,z-7)<1.8&&read(1)<1.1,atBell=Math.hypot(x-bx,z-bz)<1.8&&read(1)<1.1;
+    const suitable=held&&(!read(246)||(read(246)===1&&read(311)>0));
+    let goal=stage===2?'The bell rings across the valley.':stage===1?'Cross the bridge and ring the bell.':stage>0?'The counterweight is lowering the bridge.':'Find a way across the stream.';
+    if(stage===0&&atPad)goal=suitable?'Set the weight on the timber plate.':read(246)?'Bring your model to the timber plate.':'The empty plate is linked to the bridge.';
+    const mill=read(353),atLever=Math.abs(x+6.4)<1.7&&Math.abs(z-14.5)<1.45&&read(1)<1;
+    if(stage===2)goal=mill>=2?'The mill sluice is open.':mill>0?'Follow the ball to the sluice.':'Follow the pale stones upstream to the mill.';
+    if(atLever&&mill===0){action.disabled=false;action.label='Release ball';action.hint='Mill race latch';goal='Release the brass ball onto the ramp.'}
+    ui.dataset.mill=mill>=2?'open':mill>0?'moving':'latched';
+    if(objective.textContent!==goal)objective.textContent=goal;
+    if((suitable&&stage===0&&atPad)||(stage===1&&atBell)){
+      action.disabled=false;action.label=held&&stage===0?'Set weight':'Ring bell';
+      action.hint=stage===0?'Winch within reach':'Bell rope within reach';
+    }
+    if(previous===1 && stage===2)timer?.mark('solved');
+    ui.dataset.quest=stage===2?'complete':stage===1?'open':stage>0?'lowering':'closed';
+    const moved=oldX===undefined?0:Math.hypot(x-oldX,z-oldZ);oldX=x;oldZ=z;
+    if(moved<1&&(read(5)===1||read(5)===6))stride+=moved;
+    if(stride>.9){stride=0;audio.surface(groundSurface(x,z),x,z,.62)}
+    if(audio.running){
+      if(stage===2&&previous!==2){tones(bx,bz,[[440,.38],[884,.12],[1189,.07]],3.3);nextBell=now+10000}
+      else if(now>=nextBell&&stage!==2){tones(bx,bz,[[440,.11],[884,.045]],1.8);nextBell=now+7200}
+      const impact=read(313);
+      const mass=read(309),speed=impact/Math.max(.25,mass);
+      if(speed>.95&&now-lastImpact>200){
+        const x=read(300),z=read(302),gain=Math.min(.85,.16+speed*.075);
+        const name=getModelFile()?.name||'',kind=read(314);
+        const voice=groundSurface(x,z)==='water'?'water':kind===2?'stone':/lantern|lamp|metal|brass/i.test(name)?'metal':kind===1?'ball':'wood';
+        if(voice==='metal')tones(x,z,[[826,gain*.5],[1711,gain*.22],[2720,gain*.09]],.31);
+        else if(voice==='ball')tones(x,z,[[127,gain*.72],[296,gain*.15]],.12);
+        else audio.surface(voice,x,z,gain);
+        if(mass>=4)tones(x,z,[[99/Math.sqrt(mass/4),gain*.7]],.19);
+        ui.dataset.impactVoice=voice;lastImpact=now;
+      }
+    }
+    if(read(27)!==brokenCount){
+      brokenCount=read(27);
+      for(let i=0;i<brokenRocks.length;i++){
+        const offset=330+i*3,broken=read(offset+2)===3;
+        if(broken&&!brokenRocks[i])audio.surface('stone',read(offset),read(offset+1),.95);
+        brokenRocks[i]=broken;
+      }
+    }
+    previous=stage;
+  }
+  return {ready:start,update};
+}
+</script>
+<script>
+window.flintPresentation={detailLevels:[{prefix:'Glade tree ',distance:24},{name:'Crossing bell',distance:20}],maxPixelRatio:1.35,mount({canvas,control,read,setView,resume,scene,project,rayAt}){
+  if(new URLSearchParams(location.search).has("flintReleaseRoute")){
+    canvas.flintRoutePlayer={
+      position:()=>[read(0),read(2)], move:(x,z)=>{control(0,x);control(1,z)},
+      bridge:()=>read(252), mill:()=>read(353)
+    };
+  }
+  const ui=document.querySelector("#glade"),stick=ui.querySelector(".stick"),jump=ui.querySelector(".jump"),pause=ui.querySelector(".pause");
+  const use=ui.querySelector(".use"),smash=ui.querySelector(".smash"),reset=ui.querySelector(".reset"),hint=ui.querySelector(".hint");
+  for(const [button,action] of [[use,3],[smash,4],[reset,5]]){
+    button.onclick=()=>{resume();if(action===3||action===4)activateNearby();control(action,1);canvas.focus({preventScroll:true})};
+  }
+  // Queue quick taps even when both key events land between two rendered frames.
+  const landmark=document.createElement('button');
+  landmark.className='landmark';landmark.textContent='View bell tower';landmark.hidden=true;
+  landmark.setAttribute('aria-pressed','false');ui.querySelector('.quest-tools').append(landmark);
+  let landmarkFrom=null;
+  function showLandmark(on){
+    landmarkFrom=on?[read(0),read(2)]:null;
+    landmark.setAttribute('aria-pressed',String(on));
+    landmark.textContent=on?'Back to Maroon':'View bell tower';
+  }
+  landmark.onclick=()=>{showLandmark(!landmarkFrom);canvas.focus({preventScroll:true})};
+  addEventListener('keydown',e=>{if(e.code==='KeyV'&&!e.repeat&&!landmark.hidden&&document.activeElement===canvas)showLandmark(true)});
+  addEventListener('keyup',e=>{if(e.code==='KeyV'&&landmarkFrom)showLandmark(false)});
+  const shortcuts={Space:2,KeyE:3,KeyF:4,KeyR:5};
+  addEventListener("keydown",e=>{
+    if(!e.repeat && shortcuts[e.code] && (document.activeElement===canvas || document.activeElement===document.body)){
+      if(e.code==="KeyE"||e.code==="KeyF")activateNearby();
+      control(shortcuts[e.code],1);
+      control(shortcuts[e.code],0);
+    }
+  });
+  const add=ui.querySelector(".add"), fileInput=ui.querySelector(".file"), remove=ui.querySelector(".remove");
+  const clip=ui.querySelector('.models select'), status=ui.querySelector(".model-status");
+  const physics=ui.querySelector(".physics"),preset=physics.querySelector(".preset"),size=physics.querySelector(".size"),mass=physics.querySelector(".mass");
+  const stack=physics.querySelector(".stack"),recover=physics.querySelector(".recover"),presetStatus=physics.querySelector(".preset-status");
+  let model=null, request=0, modelFile=null, presetKey=null, baseModel=null, stacking=false, stackRequest=0;
+  let activeId=null,requiredId=null;
+  function newId(){return globalThis.crypto.randomUUID?.()||Array.from(crypto.getRandomValues(new Uint32Array(4)),v=>v.toString(16)).join('-')}
+  function requireCounterweight(id){requiredId=id;control(15,id?(id===activeId?1:2):0)}
+  const shelf=new Map(), items=ui.querySelector('.scene-items'), retain=ui.querySelector('.retain'), moveTool=ui.querySelector('.move-tool');
+  const word=(slot,i)=>1000+slot*16+i;
+  const bodyWords=slot=>Array.from({length:16},(_,i)=>read(word(slot,i)));
+  function putBody(slot,words){words.forEach((v,i)=>control(word(slot,i),v))}
+  function refreshShelf(){
+    const old=items.value;items.replaceChildren(new Option('Choose a placed object',''));
+    for(const [slot,e] of shelf)items.add(new Option(e.file.name,String(slot)));
+    if(shelf.has(Number(old)))items.value=old;
+    ui.querySelector('.scene-list').hidden=!shelf.size;
+  }
+  function activeSettings(){return {id:activeId,kind:Number(preset.value),metres:size.valueAsNumber,kg:mass.valueAsNumber}}
+  function safeSettings(s={}){
+    const num=(v,min,max,fallback)=>Number.isFinite(v)?Math.min(max,Math.max(min,v)):fallback;
+    return {id:typeof s?.id==='string'&&s.id.length<=64?s.id:newId(),kind:[0,1,2].includes(s?.kind)?s.kind:0,metres:num(s?.metres,.05,5,1),kg:num(s?.kg,.25,20,2),
+      x:num(s?.x,-17,17,0),y:num(s?.y,0,16,.6),z:num(s?.z,-3,22,0),yaw:num(s?.yaw,-360,360,0)};
+  }
+  function applySettings(s){
+    if(!s)return;
+    const v=safeSettings(s);activeId=v.id;requireCounterweight(requiredId);preset.value=v.kind;mass.value=v.kg;size.value=v.metres;updateSettings(false);
+  }
+  function deleteSlot(slot){
+    const e=shelf.get(slot);if(!e)return;
+    e.mesh.remove();shelf.delete(slot);control(word(slot,1),-14);refreshShelf();
+  }
+  function freeSlot(){for(let i=6;i<14;i++)if(!shelf.has(i))return i;throw Error('This scene holds eight placed objects.')}
+  function shelfEntry(slot,mesh,file,settings,words,key=null){
+    const s=safeSettings(settings);
+    mesh.setScale(s.metres);mesh.setPosition(...words.slice(0,3));mesh.setOrientation(0,Math.sin(s.yaw*Math.PI/360),0,Math.cos(s.yaw*Math.PI/360));
+    shelf.set(slot,{mesh,file,key,settings:s,spin:0,last:null});words[11]=0;putBody(slot,words);refreshShelf();items.value=slot;
+  }
+  function park(){
+    if(!model||read(311))throw Error('Set the object down first.');
+    const slot=freeSlot(),mesh=model;model=null;
+    shelfEntry(slot,mesh,modelFile,activeSettings(),bodyWords(0),presetKey);remove.onclick();return slot;
+  }
+  retain.onclick=()=>{try{park();status.textContent='Object kept in the scene.'}catch(e){status.textContent=e.message}};
+  function selectPlaced(slot){
+    const e=shelf.get(slot);if(!e||read(311))return;
+    const words=bodyWords(slot),old=model?{mesh:model,file:modelFile,settings:activeSettings(),key:presetKey,words:bodyWords(0)}:null;
+    ++request;clearBase();shelf.delete(slot);control(word(slot,1),-14);
+    model=e.mesh;modelFile=e.file;presetKey=e.key||null;
+    if(old)shelfEntry(slot,old.mesh,old.file,old.settings,old.words,old.key);
+    control(6,1);applySettings(e.settings);putBody(0,words);
+    clip.replaceChildren(...model.clips.map(name=>new Option(name,name)));clip.hidden=model.clips.length<2;
+    scene.group('Trail parcel').visible=false;physics.hidden=false;remove.hidden=false;status.textContent=modelFile.name;
+    refreshShelf();resume();
+  }
+  ui.querySelector('.edit-slot').onclick=()=>selectPlaced(Number(items.value));
+  let reachableSlot=null;
+  function nearestPlaced(){
+    const slot=read(14);
+    return shelf.has(slot)?slot:null;
+  }
+  function activateNearby(){
+    if(use.textContent!=='Lift'||use.disabled)return;
+    const slot=nearestPlaced();
+    if(slot!==null)selectPlaced(slot);
+  }
+  ui.querySelector('.delete-slot').onclick=()=>deleteSlot(Number(items.value));
+  let undo=null,drag=null,twist=null;
+  function placing(){return moveTool.checked&&shelf.has(Number(items.value))}
+  function placeAt(event){
+    const r=canvas.getBoundingClientRect(),u=(event.clientX-r.left)/r.width,v=(event.clientY-r.top)/r.height;
+    const ray=rayAt(u,v);
+    if(!ray||ray[4]>=-.015)return;
+    const distance=-ray[1]/ray[4],px=ray[0]+distance*ray[3],pz=ray[2]+distance*ray[5];
+    const slot=Number(items.value),p=bodyWords(slot);p[0]=Math.max(-17,Math.min(17,px));p[2]=Math.max(-3,Math.min(22,pz));p[1]=p[14]===1?Math.max(...p.slice(3,6)):p[4];p[6]=p[7]=p[8]=0;putBody(slot,p);
+  }
+  function turn(slot,degrees){const e=shelf.get(slot);if(!e)return;e.settings.yaw=(degrees+540)%360-180;e.mesh.setOrientation(0,Math.sin(e.settings.yaw*Math.PI/360),0,Math.cos(e.settings.yaw*Math.PI/360))}
+  function remember(slot){if(shelf.has(slot))undo={slot,entry:shelf.get(slot),pose:bodyWords(slot),yaw:shelf.get(slot).settings.yaw}}
+  ui.querySelector('.turn-slot').onclick=()=>{const slot=Number(items.value);if(!shelf.has(slot))return;remember(slot);turn(slot,shelf.get(slot).settings.yaw+15)};
+  ui.querySelector('.undo-slot').onclick=()=>{if(undo&&shelf.get(undo.slot)===undo.entry){putBody(undo.slot,undo.pose);turn(undo.slot,undo.yaw)}undo=null};
+  canvas.addEventListener('pointerdown',e=>{
+    if(!placing())return;
+    e.stopImmediatePropagation();canvas.setPointerCapture(e.pointerId);
+    if(!drag){remember(Number(items.value));drag={id:e.pointerId,x:e.clientX,y:e.clientY};placeAt(e)}
+    else if(!twist){twist={id:e.pointerId,angle:Math.atan2(e.clientY-drag.y,e.clientX-drag.x),yaw:shelf.get(Number(items.value)).settings.yaw}}
+  },true);
+  canvas.addEventListener('pointermove',e=>{
+    if(!placing()||!drag)return;
+    if(e.pointerId===drag.id){drag.x=e.clientX;drag.y=e.clientY;if(!twist)placeAt(e)}
+    else if(e.pointerId===twist?.id){turn(Number(items.value),twist.yaw+(Math.atan2(e.clientY-drag.y,e.clientX-drag.x)-twist.angle)*180/Math.PI)}
+  },true);
+  canvas.addEventListener('lostpointercapture',e=>{if(e.pointerId===drag?.id){drag=null;twist=null}else if(e.pointerId===twist?.id)twist=null});
+  function sceneFiles(){
+    return Array.from(shelf,([slot,e])=>({file:e.file,settings:{...e.settings,x:read(word(slot,0)),y:read(word(slot,1)),z:read(word(slot,2))}}));
+  }
+  async function loadSceneFiles(entries){
+    const pending=[];
+    try{
+      for(const e of entries||[]){
+        if(pending.length>=8)throw Error('Too many scene objects.');
+        const settings=safeSettings(e.settings),mesh=await window.flintViewer.loadModel(e.file,{fitSize:1});
+        pending.push({file:e.file,settings,mesh});
+      }
+    }catch(err){for(const e of pending)e.mesh.remove();throw err}
+    for(const slot of [...shelf.keys()])deleteSlot(slot);
+    for(const {file,mesh,settings:s} of pending){
+      const half=mesh.size.map(v=>Math.max(.025,v*s.metres/2));
+      shelfEntry(freeSlot(),mesh,file,s,[s.x,Math.max(half[1],s.y),s.z,...half,0,0,0,s.kg,.16,0,-1,0,s.kind,0]);
+    }
+  }
+  function saveObjects(){return {shelf:[...shelf.keys()].map(bodyWords),base:baseModel?bodyWords(1):null}}
+  async function restoreObjects(snapshot){
+    if(!snapshot)return;
+    Array.from(shelf.keys()).forEach((slot,i)=>{if(snapshot.shelf[i])putBody(slot,snapshot.shelf[i])});
+    if(snapshot.base&&modelFile){
+      const copy=await window.flintViewer.loadModel(modelFile,{fitSize:1});
+      copy.setScale(size.valueAsNumber);copy.setPosition(...snapshot.base.slice(0,3));clearBase();baseModel=copy;putBody(1,snapshot.base);
+    }
+  }
+  function updateShelf(){
+    for(const [slot,e] of shelf){
+      const x=read(word(slot,0)),y=read(word(slot,1)),z=read(word(slot,2));
+      e.mesh.setPosition(x,y,z);scene.group(e.mesh.name).visible=!read(word(slot,15));
+      if(e.settings.kind===1&&e.last){const dx=x-e.last[0],dz=z-e.last[1],dist=Math.hypot(dx,dz);
+        if(dist>.0001&&dist<1){e.spin+=dist/Math.max(.05,e.settings.metres*.5);const sn=Math.sin(e.spin/2);e.mesh.setOrientation(dz/dist*sn,0,-dx/dist*sn,Math.cos(e.spin/2))}}
+      e.last=[x,z];
+    }
+  }
+
+  let spin=[0,0,0,1],rollOrigin=null;
+  function clearBase(){
+    ++stackRequest;stacking=false;baseModel?.remove();baseModel=null;control(13,0);
+  }
+  function updateSettings(save){
+    const kind=Number(preset.value), metres=size.valueAsNumber, kg=mass.valueAsNumber;
+    if(!model || !size.checkValidity() || !mass.checkValidity() || !Number.isFinite(metres) || !Number.isFinite(kg))return;
+    model.setScale(metres);
+    control(word(22,15),model.grip?1:0);
+    if(model.grip)model.grip.forEach((v,i)=>control(word(22,i),v*metres));
+    model.size.forEach((v,i)=>control(7+i,v*metres/2));control(10,kind);control(11,kg);
+    spin=[0,0,0,1];rollOrigin=null;model.setOrientation(...spin);
+    stack.hidden=kind!==0;
+    if(save){
+      try{
+        if(!presetKey)throw Error();
+        localStorage.setItem(presetKey,JSON.stringify({kind,metres,kg}));
+        presetStatus.textContent="Saved on this device.";
+      }catch{presetStatus.textContent="Settings apply for this session."}
+    }
+  }
+  for(const field of [preset,size,mass])field.onchange=()=>updateSettings(true);
+  async function settingsKey(bytes){
+    if(!globalThis.crypto?.subtle)return null;
+    const hash=new Uint8Array(await crypto.subtle.digest("SHA-256",bytes));
+    return "flint-prop-v1/"+Array.from(hash,v=>v.toString(16).padStart(2,"0")).join("");
+  }
+  function restoreSettings(key){
+    let settings;
+    try{settings=key && JSON.parse(localStorage.getItem(key))}catch{}
+    preset.value=String([0,1,2].includes(settings?.kind)?settings.kind:0);
+    const captured=model.scannerAsset?Math.max(...model.sourceSize):1;
+    size.value=String(settings?.metres>=.05 && settings.metres<=5?settings.metres:Math.min(5,Math.max(.05,captured)));
+    mass.value=String(settings?.kg>=.25 && settings.kg<=20?settings.kg:2);
+    if(!size.checkValidity())size.value="1";
+    if(!mass.checkValidity())mass.value="2";
+    presetStatus.textContent="";
+    updateSettings(false);
+  }
+  function settled(){return read(312)>=0 && Math.hypot(read(306),read(307),read(308))<.15}
+  stack.onclick=async()=>{
+    if(baseModel||stacking||!modelFile||Number(preset.value)!==0||!settled())return;
+    const token=++stackRequest;
+    stacking=true;stack.disabled=true;
+    let copy;
+    try{
+      copy=await window.flintViewer.loadModel(modelFile,{fitSize:1});
+      if(token!==stackRequest || read(311) || read(315) || read(314)!==0){copy.remove();return}
+      if(!settled()){copy.remove();presetStatus.textContent="Let the crate settle first.";return}
+      copy.setScale(size.valueAsNumber);copy.setPosition(read(300),read(301),read(302));
+      baseModel?.remove();baseModel=copy;control(12,1);
+      presetStatus.textContent="A fixed base supports the movable copy.";
+    }catch(error){copy?.remove();presetStatus.textContent=error.message}
+    finally{if(token===stackRequest)stacking=false}
+  };
+  recover.onclick=()=>{
+    if(!model)return;
+    clearBase();control(6,1);updateSettings(false);scene.group(model.name).visible=true;
+    presetStatus.textContent="Restored beside Maroon.";resume();
+  };
+  function updateImportedModel(){
+    if(!model)return;
+    const broken=read(315)>0,held=read(311)>0,kind=read(314),x=read(300),y=read(301),z=read(302);
+    const visibility=scene.group(model.name);
+    if(visibility.visible===broken)visibility.visible=!broken;
+    recover.hidden=!broken;
+    if(broken){
+      if(!recover.dataset.shattered){presetStatus.textContent="Rock shattered.";recover.dataset.shattered="yes"}
+      rollOrigin=null;return;
+    }
+    delete recover.dataset.shattered;
+    stack.disabled=Boolean(baseModel)||stacking||held||!settled();
+    if(held&&model.grip)model.setOrientation(0,0,0,1);
+    model.setPosition(x,y,z);
+    const radius=Math.max(read(303),read(304),read(305));
+    if(kind===1 && !held && y<=radius+.08){
+      if(rollOrigin){
+        const dx=x-rollOrigin[0],dz=z-rollOrigin[1],travel=Math.hypot(dx,dz);
+        if(travel>.00001 && travel<1){
+          const half=travel/(2*radius),sn=Math.sin(half)/travel,ax=dz*sn,az=-dx*sn,c=Math.cos(half);
+          const [a,b,d,w]=spin;
+          spin=[c*a+ax*w-az*b,c*b+az*a-ax*d,c*d+az*w+ax*b,c*w-ax*a-az*d];
+          const norm=Math.hypot(...spin);spin=spin.map(v=>v/norm);
+          model.setOrientation(...spin);
+        }
+      }
+      rollOrigin=[x,z];
+    }else rollOrigin=null;
+  }
+  async function ready(){
+    add.disabled=false;
+    const id=new URLSearchParams(location.hash.slice(1)).get("asset");
+    if(!id)return;
+    const initialRequest=request;
+    try{
+      const {consumeGladeModel}=await import("./scan/scan-transfer.mjs");
+      const file=await consumeGladeModel(id);
+      if(request!==initialRequest)return;
+      if(!file){
+        status.textContent="This model is no longer saved here. Choose Add GLB or reopen it from the scanner.";
+        return;
+      }
+      history.replaceState(history.state,"",location.pathname+location.search);
+      await importFile(file);
+    }catch{
+      if(request===initialRequest)status.textContent="Could not open the saved model. Choose Add GLB to load your file.";
+    }
+  }
+  const crossing=createBellCrossing({ui,control,read,resume,canvas,importFile,getModelFile:()=>modelFile,activeSettings,applySettings,sceneFiles,loadSceneFiles,bodyWords,putBody,saveObjects,restoreObjects,requireCounterweight,getRequired:()=>requiredId,removeModel:()=>remove.onclick()});
+  function mounted(){ready();crossing.ready();if(new URLSearchParams(location.search).has('playtest'))import('./scan/glade-playtest.mjs').then(m=>m.startPlaytest(ui,read)).catch(()=>{status.textContent='Playtest recorder unavailable.'})}
+  if(window.flintViewer)queueMicrotask(mounted);else window.addEventListener("flint-ready",mounted,{once:true});
+  add.onclick=()=>fileInput.click();
+  ui.querySelector('.library').onclick=async()=>{
+    try{const {chooseAsset}=await import('./scan/asset-shelf.mjs'),asset=await chooseAsset();
+      if(asset && await importFile(asset.file))applySettings({kind:asset.entry.kind,metres:Math.max(...model.sourceSize),kg:2});
+    }catch(error){status.textContent=error.message}
+  };
+  ui.querySelector('.store').onclick=async()=>{
+    if(!modelFile)return;
+    try{const {saveAsset}=await import('./scan/asset-shelf.mjs');const asset=await saveAsset(modelFile,Number(preset.value));status.textContent=asset.name+' saved to asset shelf.'}
+    catch(error){status.textContent=error.message}
+  };
+  async function importFile(file){
+    if(!file)return false;
+    const id=++request;
+    status.textContent="Opening "+file.name+"…";
+    let next;
+    try{
+      if(file.size>128*1024*1024)throw Error("Choose a GLB file smaller than 128 MiB");
+      const bytes=await file.arrayBuffer();
+      const key=await settingsKey(bytes).catch(()=>null);
+      if(id!==request)return false;
+      next=await window.flintViewer.loadModel(bytes,{fitSize:1,progressiveTextures:bytes.byteLength>=1048576});
+      if(id!==request){next.remove();return false}
+      next.detailReady?.catch(()=>{if(model===next)status.textContent='Playing with preview textures. Reopen the model to retry full detail.'});
+      if(next.clips.length)next.play(next.clips[0]);
+      model?.remove();model=next;
+      clearBase();modelFile=file;activeId=newId();requireCounterweight(requiredId);presetKey=key;control(6,1);restoreSettings(key);physics.hidden=false;recover.hidden=true;
+      scene.group("Trail parcel").visible=false;
+      clip.replaceChildren(...model.clips.map(name=>new Option(name,name)));
+      clip.hidden=model.clips.length<2;remove.hidden=false;status.textContent=file.name;
+      resume();canvas.focus({preventScroll:true});return true;
+    }catch(error){
+      if(next && next!==model)next.remove();
+      if(id===request)status.textContent=error.message;return false;
+    }
+  }
+  clip.onchange=()=>model?.play(clip.value);
+  fileInput.onchange=()=>{importFile(fileInput.files[0]);fileInput.value=""};
+  window.addEventListener("dragover",event=>{if(event.dataTransfer.types.includes("Files"))event.preventDefault()});
+  window.addEventListener("drop",event=>{
+    if(!event.dataTransfer.files.length)return;
+    event.preventDefault();importFile(event.dataTransfer.files[0]);
+  });
+  remove.onclick=()=>{
+    ++request;clearBase();modelFile=null;activeId=null;requireCounterweight(requiredId);presetKey=null;physics.hidden=true;physics.open=false;model?.remove();model=null;control(word(22,15),0);control(6,0);scene.group("Trail parcel").visible=true;
+    clip.hidden=remove.hidden=true;clip.replaceChildren();status.textContent="";canvas.focus({preventScroll:true});
+  };
+  const focus=ui.querySelector('.prop-focus'),caption=focus.querySelector('span'),contacts=focus.querySelectorAll('i');
+  function showFocus(slot){
+    const rock=read(26),prop=read(29)>0;
+    if(!project||use.disabled||use.textContent!=='Lift'||(!prop&&slot===null&&rock<0)){
+      focus.hidden=true;
+      return;
+    }
+    let name,center,grip,span,height;
+    if(slot!==null||prop){
+      const entry=shelf.get(slot),base=entry?word(slot,0):300;
+      const isBall=read(base+14)===1;
+      const half=[read(base+3),read(base+4),read(base+5)];
+      height=isBall?Math.max(...half):half[1];
+      const width=isBall?height:half[0];
+      span=width<.30?.12:width>=.55?.57:.32;
+      name=entry?.file.name||modelFile?.name||'Trail parcel';
+      center=[read(base),read(base+1),read(base+2)];
+      const mesh=entry?.mesh||model;
+      grip=mesh?.grip?.map(v=>v*(entry?.settings.metres||size.valueAsNumber))||[0,-height,0];
+    }else{
+      const r=.42+(rock%3)*.045;
+      name='Trail stone '+(rock+1);
+      center=[read(330+rock*3),0,read(331+rock*3)];
+      height=r*1.48;grip=[0,0,0];span=.32;
+    }
+    const angle=read(4)*Math.PI/180;
+    function pin(el,point){
+      const uv=project(...point);
+      if(!uv||uv.some(n=>n<0||n>1))return false;
+      if(el===caption)el.style.transform='translate('+(uv[0]>.75?'-100%':uv[0]<.25?'0':'-50%')+',-100%)';
+      el.style.left=(uv[0]*100)+'%';
+      el.style.top=(uv[1]*100)+'%';
+      return true;
+    }
+    if(caption.textContent!==name)caption.textContent=name;
+    const visible=pin(caption,[center[0],center[1]+height+.12,center[2]]);
+    for(let i=0;i<2;i++){
+      const side=i===0?-span:span;
+      contacts[i].hidden=!pin(contacts[i],[center[0]+grip[0]+side*Math.cos(angle),center[1]+grip[1]+.025,center[2]+grip[2]-side*Math.sin(angle)]);
+    }
+    focus.hidden=!visible;
+  }
+  const playback=document.querySelector("#play");
+  let finger=null;
+  function clear(){finger=null;control(0,0);control(1,0);control(2,0);stick.firstElementChild.style.transform=""}
+  function steer(e){
+    const box=stick.getBoundingClientRect(),x=(e.clientX-box.left-box.width/2)/42,y=(e.clientY-box.top-box.height/2)/42;
+    const length=Math.max(1,Math.hypot(x,y));control(0,x/length);control(1,-y/length);
+    stick.firstElementChild.style.transform="translate("+x/length*28+"px,"+y/length*28+"px)";
+  }
+  stick.onpointerdown=e=>{if(finger!==null)return;resume();finger=e.pointerId;stick.setPointerCapture(finger);steer(e)};
+  stick.onpointermove=e=>{if(e.pointerId===finger)steer(e)};
+  stick.onlostpointercapture=clear;
+  jump.onpointerdown=e=>{resume();jump.setPointerCapture(e.pointerId);control(2,1)};
+  jump.onlostpointercapture=()=>control(2,0);
+  jump.onclick=e=>{if(e.detail===0){resume();control(2,1);control(2,0)}};
+  pause.onclick=()=>{clear();playback.click();pause.textContent=playback.textContent;canvas.focus({preventScroll:true})};
+  pause.disabled=false;pause.textContent=playback.textContent;
+  addEventListener("blur",clear);
+  document.addEventListener("visibilitychange",()=>{if(document.hidden)clear()});
+  canvas.focus({preventScroll:true});
+  let lastShadow=-100,lastViewTime=0;
+  const treeOpacity=new Float32Array(50).fill(1);
+  return {update(now){
+    const x=read(0),z=read(2);
+    const fade=Math.min(1,(now-lastViewTime)/95);lastViewTime=now;
+    {
+      for(let group=0;group<4;group++){
+        const mask=read(248+group);
+        for(let i=group*16;i<Math.min(treeOpacity.length,(group+1)*16);i++){
+          const target=mask & (1<<(i%16)) ? .09 : 1;
+          if(Math.abs(treeOpacity[i]-target)<.0001)continue;
+          const next=treeOpacity[i]+(target-treeOpacity[i])*fade;
+          treeOpacity[i]=Math.abs(target-next)<.006?target:next;
+          scene.group("Glade tree "+i).opacity=treeOpacity[i];
+        }
+      }
+    }
+    const rise=read(1)*.62;
+    landmark.hidden=z<12;
+    if(landmarkFrom&&(landmark.hidden||Math.hypot(x-landmarkFrom[0],z-landmarkFrom[1])>.08))showLandmark(false);
+    if(landmarkFrom){
+      const bx=read(253),bz=15+read(254);
+      setView([bx+(x<bx?-2.7:2.7),3.15,bz+8.6],[bx,2.73,bz]);
+    }
+    else{
+      const offset=Math.max(0,1-Math.max(0,z)/8);
+      const portrait=Math.max(0,Math.min(1,(1-canvas.clientWidth/canvas.clientHeight)*2.5));
+      setView([x-(2.8-portrait)*offset,2.20+rise+(.45+.45*portrait)*offset,z-6.5-(1.20+3.9*portrait)*offset],
+              [x-(1.6-.72*portrait)*offset,1.28+rise+.23*offset,z+.5]);
+    }
+    updateImportedModel();updateShelf();
+    const carriedProp=read(311)>0,prop=read(29)>0,held=read(25)>=0||carriedProp,near=read(26)>=0||prop,broken=read(27),flying=read(28);
+    ui.dataset.pose=["idle","walk","jump","carry","throw","smash","carry-walk","pivot"][read(5)]||"idle";
+    ui.dataset.broken=broken;ui.dataset.flying=flying;
+    const lifting=carriedProp&&read(23)===3&&read(24)>0;
+    const label=lifting?"Lifting…":held?"Throw":"Lift",message=lifting?"Raising "+(modelFile?.name||"trail parcel"):held?"Aim by walking, then throw":prop?(modelFile?.name||"Trail parcel")+" within reach":near?"Trail stone "+(read(26)+1)+" within reach":model && read(315)?"Rock shattered · restore in Object physics":broken===6?"Trail cleared":flying?"Rock in flight":"Walk up to a rock";
+    const action={label,hint:message,disabled:(!held&&!near)||read(24)>0};
+    const canBreakProp=model && read(314)===2 && !read(315) && prop;
+    smash.disabled=(prop?!canBreakProp:(read(25)<0 && read(26)<0))||read(24)>0;
+    reset.hidden=!(read(25)>=0||broken||flying);
+    reachableSlot=nearestPlaced();
+    if(reachableSlot!==null&&read(24)<=0){action.disabled=false;action.hint=shelf.get(reachableSlot).file.name+' within reach';smash.disabled=shelf.get(reachableSlot).settings.kind!==2}
+    crossing.update(now,x,z,held,action);
+    if(use.textContent!==action.label)use.textContent=action.label;
+    if(use.disabled!==action.disabled)use.disabled=action.disabled;
+    if(hint.textContent!==action.hint)hint.textContent=action.hint;
+    showFocus(reachableSlot);
+    ui.dataset.ready=read(7)?"yes":"no";pause.textContent=playback.textContent;
+    const shadowChanged=now-lastShadow>=40;
+    if(shadowChanged)lastShadow=now;
+    return {shadowChanged};
+  }};
+}};
+</script>

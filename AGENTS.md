@@ -8,13 +8,20 @@
 - **Engine Subsystems (`src/flint/`)**:
   - `core`: Deterministic math (`detmath`), stable sorting/heaps (`detsort`), generational SIMD ECS (`ecs`), scene graph & prefabs, `JobPool`, LZ4, and versioned `BlobWriter`/`BlobReader` serialization.
   - `platform` & `input`: Native Wayland, X11, DRM/KMS, Vulkan 1.3 loader, Linux `evdev` gamepads with force-feedback rumble, and declarative `InputMap`.
-  - `render`: Scalable 2-tier Vulkan renderer (`VisBuffer` + hardware RT + SVGF/ReBLUR + TSR + VSM cascades), SPIR-V `OpSpecConstant` material graph, VAT crowd baking, and GPU SDF UI.
+  - `render` & `vfx`: Scalable 2-tier Vulkan renderer (`VisBuffer` + hardware RT + SVGF/ReBLUR + TSR + VSM cascades), SPIR-V `OpSpecConstant` material graph, VAT crowd baking, GPU SDF UI, and `vfx` (executable `.flvfx` Effect Trees, semantic `asset_bank`, deterministic compiler/verifier, recombination & ECS `VfxPlugin`).
   - `physics` & `nav`: XPBD/TGS rigid bodies, `VehicleChassis`, `CharacterController`, Quickhull/V-HACD convex decomposition, heightfields, Recast `NavMesh`, and SIMD8 ORCA crowds.
-  - `anim`, `ai` & `camera`: `.flanim` state machines, bone sockets, `RagdollStateMachine`, foot-plant IK, `BehaviorTree`, `UtilityAiScorer`, and spring-arm `CameraRig`.
+  - `anim`, `ai` & `camera`: `.flanim` state machines, bone sockets, `RagdollStateMachine`, foot-plant IK, `BehaviorTree`, `UtilityAiScorer`, dual Human/RL `AgentEnv` (`arena`/`game_verify`), and spring-arm `CameraRig`.
   - `audio` & `cycles`: Pure-Mojo QOA 5:1 codec, BVH8 raycast acoustics/Sabine RT60, multithreaded `AudioServer` with Woodworth HRTF & BS.1770 LUFS limiter, and `cycles` live pattern synth.
-  - `assets`, `procedural`, `ui`, `studio` & `devtools`: Incremental `AssetServer`, `.flpk` mmap VFS, SubD/ArchKit procedural kits, Flexbox `DockSpace`, `Flint Studio` visual editor, and MCP v2 server.
-  - `ml`: Pure-Mojo ONNX loader/interpreter (mmapped zero-copy weights, SIMD + `JobPool` CPU kernels) with MAX `max.gpu` matrix products on the GPU, the MotionBricks SOMA motion-inbetweening runtime (`flint.ml.motionbricks`), GEM-X monocular video to SOMA motion (`flint.ml.gemx`), and the commercial-safe RGBMocap pipeline (`flint.ml.rgbmocap`; models and clips stay outside the repo, see `licenses/`).
-  - `net` & `lab`: Dual-stack IPv6/IPv4-mapped non-blocking `UdpSocket`, `BitWriter`/`BitReader` (32-bit Smallest-Three `Quat`), deterministic `VirtualNetSim`, reliable-ordered `NetChannel` (`1180 B` MTU fragmentation), 4-peer GGPO `RollbackSession`, AOI `SnapshotReplicator`, and `EngineBenchSuite` (`flint.lab`).
+  - `procedural`: SubD/ArchKit/SDF kits, `procedural.brep` (exact B-Rep solids, planar BSP CSG & STEP AP214 export), `procedural.dxf` (ASCII DXF parse/export/diff & B-Rep extrusion), `procedural.pbr_atlas` (50-material exact-periodic PBR atlas, weathering & blending), `procedural.mesh_quality` (topology QA, 3D-print checks & auto-repair), and `procedural.mesh_benchmark` (`CD`/`F@0.01`/`F@0.05`/`NC` shape scorer).
+  - `ui`: Flexbox `DockSpace`, `ui.motion_kit` (spring-animated GPU SDF widgets), and `ui.liquid_glass` (Snell/Fresnel refracting liquid-glass controls).
+  - `assets`, `studio` & `devtools`: Incremental `AssetServer`, `.flpk` mmap VFS, `Flint Studio` visual editor, MCP v2 server with `devtools.mcp_auth` (HMAC-SHA256 signed local envelopes & monotonic anti-replay guard), in-game `TweakPanel` (F6: sliders/toggles/choices/buttons saved to `tweaks.cfg` with A/B compare), and Studio's Agents panel (starts an ACP agent via `FLINT_AGENT`, `[agent] command` in `flint.toml`, or `claude-agent-acp`/`gemini --experimental-acp`/`codex-acp` on `PATH`; see `flint.studio.agent_launch`).
+  - `ml`: Pure-Mojo ONNX loader/interpreter (mmapped zero-copy weights, SIMD + `JobPool` CPU kernels) with MAX `max.gpu` matrix products, MotionBricks SOMA (`flint.ml.motionbricks`), GEM-X (`flint.ml.gemx`), and commercial-safe RGBMocap (`flint.ml.rgbmocap`; models/clips stay outside the repo, see `licenses/`).
+  - `net` & `lab`: Dual-stack IPv6/IPv4-mapped `UdpSocket`, `BitWriter`/`BitReader` (32-bit Smallest-Three `Quat`), `VirtualNetSim`, `NetChannel` (`1180 B` MTU), 4-peer GGPO `RollbackSession`, AOI `SnapshotReplicator`, and `EngineBenchSuite` (`flint.lab`).
+- **Agent Skills (`.agents/skills/`)**:
+  - `flint-3d-modeling`: 3-phase verified 3D asset workflow (blockout, `part_mating`, retopo/UV/PBR bake).
+  - `flint-unrender`: S0–S5 photo/video-to-code inverse-rendering workflow (`Stage3D`, `unrender_fit`, `qa_score`).
+  - `flint-visualize`: 3D mechanical CAD cutaways & Braun/Rams 2D tactile explainers (`flint visualize`).
+  - `flint-game-anything`: Dual Human + RL `AgentEnv` verification & AI Practice Arena (`flint game`).
 
 ## 2. Mojo 1.2 Syntax & Lifetime Rules
 - Use `def` for all functions/methods (`fn` was removed); place `raises` before `->`.
@@ -25,17 +32,35 @@
 - **ASAP Destructor & Parallel Job Safety**: Dispatch `JobPool` work via `flint.core.ecs.run_parallel_ctx`, call `.keep_alive()` on `SimdColumn`s passed by raw `base_addr()`, and prefer `hash_list(bytes)` over `block_hash(address_of(bytes), ...)` on last-use `List[UInt8]` values.
 
 ## 3. Common Commands
+Install the global `flint` CLI with `bash tools/install.sh` (or run `python3 tools/flint_cli.py <cmd>` directly without installing).
+
 ```bash
+# Toolchain, Core Engine & Testing
 pixi install                                         # Install Mojo 1.2 toolchain on a new machine
 bash tools/flint.sh doctor                           # Check Mojo 1.2, Vulkan ICD, Wayland/X11/KMS, Audio, evdev & inotify
 bash tools/flint.sh lab <physics|anim|render|audio_ui|net|all> [--fast]  # Compile & run <2s subsystem labs (-O1 with --fast)
 bash tools/flint.sh studio [--headless-smoke|--mcp-stdio]                # Build & launch Flint Studio visual editor / MCP v2 host
 bash tools/flint.sh gate                             # Standalone zero-leak + --Werror build + unit/e2e/v5 tests + headless PNG
-bash tools/flint.sh test [unit|e2e|v5]               # Run standalone unit, E2E, or v5 subsystem verification suites
+bash tools/flint.sh test [unit|e2e|v5|studio]        # Run standalone unit, E2E, v5 subsystem, or Studio regression suites
+bash tools/flint.sh test e2e-studio --extended       # Studio e2e tiers 2-4 (the gate runs tier 1; CI e2e-studio job runs these)
 bash tools/flint.sh play                             # Run interactive minimal_spark 2D+3D showcase
 bash tools/flint.sh preview <spark|world|studio|dir> # Live preview: rebuild on .mojo save and hot-swap window
 bash tools/flint.sh kms [--probe]                    # Bare-display DRM/KMS demo from a text console (no X11/Wayland)
 bash tools/flint.sh kms3d                            # GPU 3D on the bare display (Vulkan swapchain via VK_KHR_display)
 bash tools/flint.sh sync /path/to/Deepsong           # Harvest latest game-agnostic pure-Mojo libraries
 bash tools/flint.sh new ../my-game                   # Scaffold a standalone game repo with flint.toml, pixi.toml & tools/run.sh
+
+# Global `flint` CLI Subcommands (fallback: `python3 tools/flint_cli.py <cmd>`)
+flint vfx <presets|export|validate|recombine|eval|bench>            # Executable `.flvfx` Effect Trees & VFX-Bench QA
+flint studies <list|bake|qa|wind-check|export-glsl>                 # Microstructure PBR, SDF sculpt QA & wind Jacobian
+flint visualize <presets|route|qa|export-html>                      # 3D CAD cutaways, QA gate & offline HTML5 explainers
+flint cad <presets|measure|validate|boolean|export-step>            # Exact B-Rep solids, planar BSP CSG & STEP AP214 export
+flint dxf <inspect|export|diff|extrude|viewer>                      # ASCII DXF inspect/diff, B-Rep extrude & CAD HTML viewer
+flint rig <spec|eval|inertia|contact-sheet>                         # Rig-Pipe DSL, SDLS/FABRIK IK, inertia & 8-frame sheet
+flint game <list|verify|arena>                                      # Dual Human/RL `AgentEnv` verifier & AI Practice Arena
+flint meshqa <analyze|repair|prompts|scale|auth-test>               # Mesh QA/repair, expert 3D prompts, scale & MCP auth
+flint pbr <list|search|recommend|synth|blend|verify|export-llms>    # 50-material exact-periodic PBR atlas & verifier
+flint bench3d <score|cond-demo|dedup-check>                         # 3D shape benchmark (`CD`/`F@0.01`/`F@0.05`/`NC`) & dedup
+flint video <presets|render>                                        # Programmatic video renderer (`.gif`/`.y4m`/`.wav`/`.svg`/`.html`)
+flint clean [--all] [--dry-run]                                     # Remove `build/.flint-link-*`, stale binaries & `.opt` sidecars
 ```

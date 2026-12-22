@@ -50,6 +50,455 @@ comptime FORM_INIT: Int = 1
 comptime FORM_MEDI: Int = 2
 comptime FORM_FINA: Int = 3
 
+# UAX #29 Grapheme Cluster Break classes (4 bits: 0..15)
+comptime GCB_OTHER: Int = 0
+comptime GCB_CR: Int = 1
+comptime GCB_LF: Int = 2
+comptime GCB_CONTROL: Int = 3
+comptime GCB_EXTEND: Int = 4
+comptime GCB_ZWJ: Int = 5
+comptime GCB_RI: Int = 6
+comptime GCB_PREPEND: Int = 7
+comptime GCB_SPACING_MARK: Int = 8
+comptime GCB_L: Int = 9
+comptime GCB_V: Int = 10
+comptime GCB_T: Int = 11
+comptime GCB_LV: Int = 12
+comptime GCB_LVT: Int = 13
+
+# UAX #14 Line Break classes (5 bits: 0..31)
+comptime LB_AL: Int = 0   # Alphabetic
+comptime LB_BK: Int = 1   # Mandatory break
+comptime LB_CR: Int = 2   # Carriage return
+comptime LB_LF: Int = 3   # Line feed
+comptime LB_CM: Int = 4   # Combining mark
+comptime LB_GL: Int = 5   # Glue (NBSP, WJ)
+comptime LB_SP: Int = 6   # Space
+comptime LB_BA: Int = 7   # Break after (hyphen/dash/en-dash/em-dash)
+comptime LB_OP: Int = 8   # Open punctuation
+comptime LB_CL: Int = 9   # Close punctuation
+comptime LB_EX: Int = 10  # Exclamation / interrogation
+comptime LB_ID: Int = 11  # Ideographic (CJK)
+comptime LB_NS: Int = 12  # Nonstarter (CJK kinsoku)
+comptime LB_ZW: Int = 13  # Zero-width space
+comptime LB_ZWJ: Int = 14 # Zero-width joiner
+comptime LB_RI: Int = 15  # Regional indicator
+comptime LB_EB: Int = 16  # Emoji base
+comptime LB_EM: Int = 17  # Emoji modifier
+comptime LB_NU: Int = 18  # Numeric
+
+# UAX #24 Compact Script IDs (5 bits: 0..31)
+comptime SCRIPT_COMMON: Int = 0
+comptime SCRIPT_INHERITED: Int = 1
+comptime SCRIPT_LATN: Int = 2
+comptime SCRIPT_GREK: Int = 3
+comptime SCRIPT_CYRL: Int = 4
+comptime SCRIPT_HEBR: Int = 5
+comptime SCRIPT_ARAB: Int = 6
+comptime SCRIPT_DEVA: Int = 7
+comptime SCRIPT_BENG: Int = 8
+comptime SCRIPT_TAML: Int = 9
+comptime SCRIPT_THAI: Int = 10
+comptime SCRIPT_KHMR: Int = 11
+comptime SCRIPT_MYMR: Int = 12
+comptime SCRIPT_KANA: Int = 13
+comptime SCRIPT_HANG: Int = 14
+comptime SCRIPT_HANI: Int = 15
+
+# Bitpacked UInt32 Unicode property layout:
+#   bits  0.. 4 (5): UAX #9 BiDi class
+#   bits  5.. 8 (4): UAX #29 GCB class
+#   bits  9..13 (5): UAX #14 Line Break class
+#   bits 14..18 (5): UAX #24 Script ID
+#   bits 19..21 (3): Arabic Joining Type
+#   bit  22     (1): Extended_Pictographic
+#   bit  23     (1): Indic Virama / Halant / Coeng (InCB=Linker)
+comptime _PROP_BIDI_MASK: UInt32 = 0x1F
+comptime _PROP_GCB_SHIFT: UInt32 = 5
+comptime _PROP_GCB_MASK: UInt32 = 0x0F
+comptime _PROP_LB_SHIFT: UInt32 = 9
+comptime _PROP_LB_MASK: UInt32 = 0x1F
+comptime _PROP_SCRIPT_SHIFT: UInt32 = 14
+comptime _PROP_SCRIPT_MASK: UInt32 = 0x1F
+comptime _PROP_JOIN_SHIFT: UInt32 = 19
+comptime _PROP_JOIN_MASK: UInt32 = 0x07
+comptime _PROP_EXT_PICT_BIT: UInt32 = 1 << 22
+comptime _PROP_VIRAMA_BIT: UInt32 = 1 << 23
+
+
+@always_inline
+def _pack_unicode_prop(
+    bidi: Int,
+    gcb: Int,
+    lb: Int,
+    script: Int,
+    join: Int,
+    ext_pict: Bool,
+    virama: Bool,
+) -> UInt32:
+    var w = UInt32(bidi & 0x1F)
+    w |= UInt32(gcb & 0x0F) << _PROP_GCB_SHIFT
+    w |= UInt32(lb & 0x1F) << _PROP_LB_SHIFT
+    w |= UInt32(script & 0x1F) << _PROP_SCRIPT_SHIFT
+    w |= UInt32(join & 0x07) << _PROP_JOIN_SHIFT
+    if ext_pict:
+        w |= _PROP_EXT_PICT_BIT
+    if virama:
+        w |= _PROP_VIRAMA_BIT
+    return w
+
+
+@always_inline
+def is_indic_virama(code: Int) -> Bool:
+    """Returns True for Indic Halant/Virama/Coeng/Asat conjunct linkers."""
+    return (
+        code == 0x094D      # Devanagari Virama
+        or code == 0x09CD   # Bengali Virama
+        or code == 0x0A4D   # Gurmukhi Virama
+        or code == 0x0ACD   # Gujarati Virama
+        or code == 0x0B4D   # Oriya Virama
+        or code == 0x0BCD   # Tamil Virama
+        or code == 0x0C4D   # Telugu Virama
+        or code == 0x0CCD   # Kannada Virama
+        or code == 0x0D4D   # Malayalam Virama
+        or code == 0x1039   # Myanmar Virama
+        or code == 0x17D2   # Khmer Coeng
+    )
+
+
+@always_inline
+def is_indic_consonant(code: Int) -> Bool:
+    """Returns True for Indic/SEA consonant bases participating in Virama conjuncts."""
+    return (
+        (code >= 0x0915 and code <= 0x0939) or (code >= 0x0958 and code <= 0x095F)  # Devanagari
+        or (code >= 0x0995 and code <= 0x09B9) or (code >= 0x09DC and code <= 0x09DF)  # Bengali
+        or (code >= 0x0B95 and code <= 0x0BB9)  # Tamil
+        or (code >= 0x1000 and code <= 0x1021)  # Myanmar
+        or (code >= 0x1780 and code <= 0x17A2)  # Khmer
+    )
+
+
+@always_inline
+def is_extended_pictographic(code: Int) -> Bool:
+    """Compact Unicode Extended_Pictographic predicate (emoji bases for UAX #29 GB11)."""
+    if code == 0x00A9 or code == 0x00AE or code == 0x203C or code == 0x2049 or code == 0x2122 or code == 0x2139:
+        return True
+    if (code >= 0x2194 and code <= 0x2199) or (code >= 0x21A9 and code <= 0x21AA):
+        return True
+    if (code >= 0x231A and code <= 0x231B) or code == 0x2328 or code == 0x23CF or (code >= 0x23E9 and code <= 0x23F3) or (code >= 0x23F8 and code <= 0x23FA):
+        return True
+    if code == 0x24C2 or (code >= 0x25AA and code <= 0x25AB) or code == 0x25B6 or code == 0x25C0 or (code >= 0x25FB and code <= 0x25FE):
+        return True
+    if (code >= 0x2600 and code <= 0x27BF) or (code >= 0x2934 and code <= 0x2935) or (code >= 0x2B05 and code <= 0x2B07) or (code >= 0x2B1B and code <= 0x2B1C) or code == 0x2B50 or code == 0x2B55:
+        return True
+    if code == 0x3030 or code == 0x303D or code == 0x3297 or code == 0x3299:
+        return True
+    if code >= 0x1F000 and code <= 0x1FAFF:
+        return True
+    return False
+
+
+def _compute_gcb(code: Int) -> Int:
+    if code == 0x0D:
+        return GCB_CR
+    if code == 0x0A:
+        return GCB_LF
+    if code == 0x200D:
+        return GCB_ZWJ
+    if code >= 0x1F1E6 and code <= 0x1F1FF:
+        return GCB_RI
+    if (code >= 0x0000 and code <= 0x001F) or (code >= 0x007F and code <= 0x009F) or code == 0x00AD or code == 0x200B or code == 0x2028 or code == 0x2029 or code == 0x2060 or (code >= 0x2066 and code <= 0x2069) or code == 0xFEFF:
+        return GCB_CONTROL
+    if code == 0x200C or (code >= 0x1F3FB and code <= 0x1F3FF):  # ZWNJ + Emoji skin-tone modifiers
+        return GCB_EXTEND
+    if _is_nsm(code) or is_indic_virama(code):
+        return GCB_EXTEND
+    # Combining marks & variation selectors across BMP + Plane 14 tags
+    if (
+        (code >= 0x0900 and code <= 0x0902) or code == 0x093A or code == 0x093C
+        or (code >= 0x0941 and code <= 0x0948) or (code >= 0x0951 and code <= 0x0957)
+        or (code >= 0x0962 and code <= 0x0963)
+        or (code >= 0x0981 and code <= 0x0983) or code == 0x09BC
+        or (code >= 0x09C1 and code <= 0x09C4) or code == 0x09D7
+        or code == 0x0B82 or code == 0x0BC0 or code == 0x0BD7
+        or code == 0x0E31 or (code >= 0x0E34 and code <= 0x0E3A) or (code >= 0x0E47 and code <= 0x0E4E)
+        or (code >= 0x102D and code <= 0x1030) or (code >= 0x1032 and code <= 0x1037) or code == 0x103A
+        or (code >= 0x17B7 and code <= 0x17BD) or code == 0x17C6 or (code >= 0x17C9 and code <= 0x17D3) or code == 0x17DD
+        or (code >= 0x1AB0 and code <= 0x1AFF) or (code >= 0x1DC0 and code <= 0x1DFF)
+        or (code >= 0xE0100 and code <= 0xE01EF) or (code >= 0xE0020 and code <= 0xE007F)
+    ):
+        return GCB_EXTEND
+    # Indic / SEA SpacingMark (dependent vowel signs that stay glued to base consonant)
+    if (
+        code == 0x0903 or (code >= 0x093B and code <= 0x0940 and code != 0x093C)
+        or (code >= 0x0949 and code <= 0x094C) or (code >= 0x094E and code <= 0x094F)
+        or (code >= 0x09BE and code <= 0x09C0) or (code >= 0x09C7 and code <= 0x09CC)
+        or (code >= 0x0BBE and code <= 0x0BBF) or (code >= 0x0BC1 and code <= 0x0BCC)
+        or code == 0x102B or code == 0x102C or code == 0x1031 or (code >= 0x103B and code <= 0x103E)
+        or code == 0x17B6 or (code >= 0x17BE and code <= 0x17C5) or code == 0x17C7 or code == 0x17C8
+    ):
+        return GCB_SPACING_MARK
+    # Prepend characters (Arabic signs, etc.)
+    if (code >= 0x0600 and code <= 0x0605) or code == 0x06DD or code == 0x070F:
+        return GCB_PREPEND
+    # Hangul Jamo & Syllables
+    if (code >= 0x1100 and code <= 0x115F) or (code >= 0xA960 and code <= 0xA97C):
+        return GCB_L
+    if (code >= 0x1160 and code <= 0x11A7) or (code >= 0xD7B0 and code <= 0xD7C6):
+        return GCB_V
+    if (code >= 0x11A8 and code <= 0x11FF) or (code >= 0xD7CB and code <= 0xD7FB):
+        return GCB_T
+    if code >= 0xAC00 and code <= 0xD7A3:
+        if (code - 0xAC00) % 28 == 0:
+            return GCB_LV
+        return GCB_LVT
+    return GCB_OTHER
+
+
+def _compute_lb(code: Int, gcb: Int) -> Int:
+    if code == 0x0A:
+        return LB_LF
+    if code == 0x0D:
+        return LB_CR
+    if code == 0x0B or code == 0x0C or code == 0x85 or code == 0x2028 or code == 0x2029:
+        return LB_BK
+    if code == 0x200B:
+        return LB_ZW
+    if code == 0x200D:
+        return LB_ZWJ
+    if code == 0xA0 or code == 0x2060 or code == 0x202F or code == 0xFEFF:
+        return LB_GL
+    if code == 0x20 or code == 0x09 or code == 0x3000:
+        return LB_SP
+    if gcb == GCB_EXTEND or gcb == GCB_SPACING_MARK:
+        return LB_CM
+    if gcb == GCB_RI:
+        return LB_RI
+    if code >= 0x1F3FB and code <= 0x1F3FF:
+        return LB_EM
+    if code == 0x2D or code == 0x2010 or code == 0x2013 or code == 0x2014:
+        return LB_BA
+    if code == 0x21 or code == 0x3F or code == 0xFF01 or code == 0xFF1F:
+        return LB_EX
+    if (
+        code == 0x28 or code == 0x5B or code == 0x7B or code == 0xAB or code == 0xBF
+        or code == 0xA1 or code == 0x2018 or code == 0x201C or code == 0x3008 or code == 0x300A
+        or code == 0x300C or code == 0x300E or code == 0x3010 or code == 0x3014 or code == 0x3016
+        or code == 0x3018 or code == 0x301A or code == 0xFF08 or code == 0xFF3B or code == 0xFF5B
+        or code == 0xFF62
+    ):
+        return LB_OP
+    if (
+        code == 0x2E or code == 0x2C or code == 0x3B or code == 0x3A or code == 0x29
+        or code == 0x5D or code == 0x7D or code == 0xBB or code == 0x2026 or code == 0x2019
+        or code == 0x201D or code == 0x060C or code == 0x061B or code == 0x061F
+        or code == 0x3001 or code == 0x3002 or code == 0x3009 or code == 0x300B
+        or code == 0x300D or code == 0x300F or code == 0x3011 or code == 0x3015
+        or code == 0x3017 or code == 0x3019 or code == 0x301B or code == 0xFF09
+        or code == 0xFF0C or code == 0xFF0E or code == 0xFF1A or code == 0xFF1B
+        or code == 0xFF3D or code == 0xFF5D or code == 0xFF61 or code == 0xFF63 or code == 0xFF64
+    ):
+        return LB_CL
+    if code == 0x30FB or code == 0x30FC:
+        return LB_NS
+    if (code >= 0x30 and code <= 0x39) or (code >= 0x0660 and code <= 0x0669) or (code >= 0x06F0 and code <= 0x06F9):
+        return LB_NU
+    if (
+        (code >= 0x1100 and code <= 0x11FF)
+        or (code >= 0x2E80 and code <= 0x2FDF)
+        or (code >= 0x3040 and code <= 0x31FF)
+        or (code >= 0x3400 and code <= 0x9FFF)
+        or (code >= 0xAC00 and code <= 0xD7AF)
+        or (code >= 0xF900 and code <= 0xFAFF)
+        or (code >= 0xFF65 and code <= 0xFF9F)
+        or (code >= 0x20000 and code <= 0x2FA1F)
+    ):
+        return LB_ID
+    if is_extended_pictographic(code):
+        return LB_EB
+    return LB_AL
+
+
+def _compute_script_id(code: Int) -> Int:
+    if (code >= 0x0600 and code <= 0x06FF) or (code >= 0x0750 and code <= 0x077F) or (code >= 0x08A0 and code <= 0x08FF) or (code >= 0xFB50 and code <= 0xFDFF) or (code >= 0xFE70 and code <= 0xFEFF):
+        return SCRIPT_ARAB
+    if (code >= 0x0590 and code <= 0x05FF) or (code >= 0xFB1D and code <= 0xFB4F):
+        return SCRIPT_HEBR
+    if (code >= 0x0900 and code <= 0x097F) or (code >= 0xA8E0 and code <= 0xA8FF):
+        return SCRIPT_DEVA
+    if code >= 0x0980 and code <= 0x09FF:
+        return SCRIPT_BENG
+    if code >= 0x0B80 and code <= 0x0BFF:
+        return SCRIPT_TAML
+    if code >= 0x0E00 and code <= 0x0E7F:
+        return SCRIPT_THAI
+    if (code >= 0x1780 and code <= 0x17FF) or (code >= 0x19E0 and code <= 0x19FF):
+        return SCRIPT_KHMR
+    if (code >= 0x1000 and code <= 0x109F) or (code >= 0xAA60 and code <= 0xAA7F):
+        return SCRIPT_MYMR
+    if (code >= 0x3040 and code <= 0x30FF) or (code >= 0x31F0 and code <= 0x31FF):
+        return SCRIPT_KANA
+    if (code >= 0xAC00 and code <= 0xD7AF) or (code >= 0x1100 and code <= 0x11FF):
+        return SCRIPT_HANG
+    if (code >= 0x4E00 and code <= 0x9FFF) or (code >= 0x3400 and code <= 0x4DBF) or (code >= 0xF900 and code <= 0xFAFF):
+        return SCRIPT_HANI
+    if code >= 0x0400 and code <= 0x052F:
+        return SCRIPT_CYRL
+    if (code >= 0x0370 and code <= 0x03FF) or (code >= 0x1F00 and code <= 0x1FFF):
+        return SCRIPT_GREK
+    if (code >= 0x0041 and code <= 0x024F) or (code >= 0x1E00 and code <= 0x1EFF):
+        return SCRIPT_LATN
+    if _is_nsm(code) or (code >= 0x200C and code <= 0x200D):
+        return SCRIPT_INHERITED
+    return SCRIPT_COMMON
+
+
+# Compact 2-stage bitpacked LUT for fast ASCII + Latin-1 + Arabic/Hebrew/Combining blocks (0..0x06FF)
+comptime _UNI_FAST_PAGES: Int = 7   # 7 * 256 = 1792 codepoints (0x0000..0x06FF: ASCII, Latin, Greek, Cyrillic, Hebrew, Arabic)
+comptime _UNI_FAST_LIMIT: Int = _UNI_FAST_PAGES * 256
+
+
+def _build_fast_prop_table() -> Array[UInt32, _UNI_FAST_LIMIT]:
+    var tbl = Array[UInt32, _UNI_FAST_LIMIT](fill=UInt32(0))
+    for cp in range(_UNI_FAST_LIMIT):
+        var bc = _bidi_class_uncached(cp)
+        var gcb = _compute_gcb(cp)
+        var lb = _compute_lb(cp, gcb)
+        var sc = _compute_script_id(cp)
+        var jt = _arabic_joining_type_uncached(cp)
+        tbl[cp] = _pack_unicode_prop(bc, gcb, lb, sc, jt, is_extended_pictographic(cp), is_indic_virama(cp))
+    return tbl^
+
+
+comptime _UNI_FAST_TABLE: Array[UInt32, _UNI_FAST_LIMIT] = _build_fast_prop_table()
+
+
+def unicode_prop_word(code: Int) -> UInt32:
+    """Returns the bitpacked UAX #9/#14/#24/#29 + Arabic joining property word for `code`."""
+    if code >= 0 and code < _UNI_FAST_LIMIT:
+        var fast = materialize[_UNI_FAST_TABLE]()
+        return fast[code]
+    var bc = _bidi_class_uncached(code)
+    var gcb = _compute_gcb(code)
+    var lb = _compute_lb(code, gcb)
+    var sc = _compute_script_id(code)
+    var jt = _arabic_joining_type_uncached(code)
+    return _pack_unicode_prop(bc, gcb, lb, sc, jt, is_extended_pictographic(code), is_indic_virama(code))
+
+
+@always_inline
+def grapheme_break_class(code: Int) -> Int:
+    """Returns UAX #29 `GCB_*` class from the bitpacked Unicode table."""
+    return Int((unicode_prop_word(code) >> _PROP_GCB_SHIFT) & _PROP_GCB_MASK)
+
+
+@always_inline
+def line_break_class(code: Int) -> Int:
+    """Returns UAX #14 `LB_*` class from the bitpacked Unicode table."""
+    return Int((unicode_prop_word(code) >> _PROP_LB_SHIFT) & _PROP_LB_MASK)
+
+
+@always_inline
+def unicode_script_id(code: Int) -> Int:
+    """Returns UAX #24 `SCRIPT_*` ID from the bitpacked Unicode table."""
+    return Int((unicode_prop_word(code) >> _PROP_SCRIPT_SHIFT) & _PROP_SCRIPT_MASK)
+
+
+def is_grapheme_boundary(codes: List[Int], index: Int) -> Bool:
+    """Full UAX #29 extended grapheme cluster boundary check at `index` (`0 <= index <= len(codes)`).
+    Never splits CRLF, combining marks, variation selectors, Hangul Jamo syllables, Regional Indicator
+    flag pairs, Extended_Pictographic ZWJ emoji sequences (GB11), or Indic Virama conjuncts (GB9c)."""
+    var n = len(codes)
+    if index <= 0 or index >= n:
+        return True
+    var c_prev = codes[index - 1]
+    var c_cur = codes[index]
+    var p_prev = unicode_prop_word(c_prev)
+    var p_cur = unicode_prop_word(c_cur)
+    var g_prev = Int((p_prev >> _PROP_GCB_SHIFT) & _PROP_GCB_MASK)
+    var g_cur = Int((p_cur >> _PROP_GCB_SHIFT) & _PROP_GCB_MASK)
+
+    # GB3: CR x LF
+    if g_prev == GCB_CR and g_cur == GCB_LF:
+        return False
+    # GB4 / GB5: (Control|CR|LF) ÷ / ÷ (Control|CR|LF)
+    if g_prev == GCB_CONTROL or g_prev == GCB_CR or g_prev == GCB_LF:
+        return True
+    if g_cur == GCB_CONTROL or g_cur == GCB_CR or g_cur == GCB_LF:
+        return True
+    # GB6..GB8: Hangul syllable sequences
+    if g_prev == GCB_L and (g_cur == GCB_L or g_cur == GCB_V or g_cur == GCB_LV or g_cur == GCB_LVT):
+        return False
+    if (g_prev == GCB_LV or g_prev == GCB_V) and (g_cur == GCB_V or g_cur == GCB_T):
+        return False
+    if (g_prev == GCB_LVT or g_prev == GCB_T) and g_cur == GCB_T:
+        return False
+    # GB9: x (Extend | ZWJ)
+    if g_cur == GCB_EXTEND or g_cur == GCB_ZWJ:
+        return False
+    # GB9a: x SpacingMark
+    if g_cur == GCB_SPACING_MARK:
+        return False
+    # GB9b: Prepend x
+    if g_prev == GCB_PREPEND:
+        return False
+    # GB9c: Indic conjunct clusters (Consonant + Extend* + Virama + Extend* x Consonant)
+    if is_indic_consonant(c_cur):
+        var k = index - 1
+        var saw_virama = False
+        while k >= 0:
+            var ck = codes[k]
+            if is_indic_virama(ck):
+                saw_virama = True
+                k -= 1
+                continue
+            var gk = grapheme_break_class(ck)
+            if gk == GCB_EXTEND or gk == GCB_ZWJ:
+                k -= 1
+                continue
+            if saw_virama and is_indic_consonant(ck):
+                return False
+            break
+    # GB11: Extended_Pictographic Extend* ZWJ x Extended_Pictographic
+    if g_prev == GCB_ZWJ and (p_cur & _PROP_EXT_PICT_BIT) != 0:
+        var k = index - 2
+        while k >= 0 and grapheme_break_class(codes[k]) == GCB_EXTEND:
+            k -= 1
+        if k >= 0 and (unicode_prop_word(codes[k]) & _PROP_EXT_PICT_BIT) != 0:
+            return False
+    # GB12 / GB13: sot (RI RI)* RI x RI
+    if g_prev == GCB_RI and g_cur == GCB_RI:
+        var ri_run = 0
+        var k = index - 1
+        while k >= 0 and grapheme_break_class(codes[k]) == GCB_RI:
+            ri_run += 1
+            k -= 1
+        if (ri_run & 1) == 1:
+            return False
+    return True
+
+
+def next_grapheme_boundary(codes: List[Int], index: Int) -> Int:
+    """Advances `index` to the next UAX #29 grapheme cluster boundary."""
+    var n = len(codes)
+    if index >= n:
+        return n
+    var pos = max(0, index) + 1
+    while pos < n and not is_grapheme_boundary(codes, pos):
+        pos += 1
+    return pos
+
+
+def prev_grapheme_boundary(codes: List[Int], index: Int) -> Int:
+    """Moves `index` backward to the previous UAX #29 grapheme cluster boundary."""
+    var n = len(codes)
+    if index <= 0:
+        return 0
+    var pos = min(n, index) - 1
+    while pos > 0 and not is_grapheme_boundary(codes, pos):
+        pos -= 1
+    return pos
+
 
 @fieldwise_init
 struct BidiRun(Copyable, ImplicitlyCopyable, Movable):
@@ -89,6 +538,10 @@ def _is_nsm(code: Int) -> Bool:
 
 
 def bidi_class(code: Int) -> Int:
+    return Int(unicode_prop_word(code) & _PROP_BIDI_MASK)
+
+
+def _bidi_class_uncached(code: Int) -> Int:
     if code == 0x202A: return BIDI_LRE
     if code == 0x202B: return BIDI_RLE
     if code == 0x202C: return BIDI_PDF
@@ -668,6 +1121,10 @@ def reorder_line(resolved: BidiResolved, line_start: Int, line_end: Int) -> List
 
 
 def arabic_joining_type(code: Int) -> Int:
+    return Int((unicode_prop_word(code) >> _PROP_JOIN_SHIFT) & _PROP_JOIN_MASK)
+
+
+def _arabic_joining_type_uncached(code: Int) -> Int:
     if code == 0x0640 or code == 0x200D:
         return ARABIC_JOIN_C
     if code == 0x200C or code == 0x0621:

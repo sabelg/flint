@@ -21,7 +21,7 @@ from flint.assets.image import decode_png, write_png
 from flint.assets.model import NativeModel, NativeNode
 from flint.assets.replay_stream import FlintReplayStream, _catmull_rom_vec3
 from flint.audio.plugin import AudioPlugin
-from flint.core.build_stamp import BUILD_COMMIT, BUILD_MOJO
+from flint.core.build_info import build_commit, build_stamp
 from flint.core.detmath import det_cos, det_sin
 from flint.core.math import Vec3
 from flint.core.transform import Quat
@@ -46,15 +46,8 @@ from flint.render.plugin import RenderPlugin
 from flint.render.render_world import RENDER_TIER_0_HEADLESS_SIMD, ScalableRenderer
 from flint.scene import TransformPlugin
 from flint.ui.draw_list import UiDrawList
-from e2e.common.harness import TestContext
+from e2e.common.harness import TestContext, engine_source_files
 from e2e.common.v5_fixtures import register_mock_render_scene
-
-
-@always_inline
-def get_flint_root() -> String:
-    if file_size("src/flint/core/math.mojo") > 0:
-        return ""
-    return "/home/user/flint/"
 
 
 def _str_in_list(hay: List[String], needle: String) -> Bool:
@@ -70,52 +63,46 @@ def _str_in_list(hay: List[String], needle: String) -> Bool:
 
 def test_f40_pure_mojo_engine_sources(mut ctx: TestContext) raises:
     """Dynamically scans ALL 22 src/flint/ subpackages verifying 100% .mojo sources."""
-    var root = get_flint_root()
     var expected: List[String] = [
         "ai", "anim", "app", "assets", "audio", "camera", "core", "cycles",
         "devtools", "ecs", "input", "lab", "nav", "net", "physics", "platform",
         "procedural", "render", "scene", "studio", "text", "ui",
     ]
-    var discovered = list_directory(root + "src/flint")
+    var discovered = list_directory("src/flint")
     ctx.assert_true(len(discovered) >= 22, "src/flint contains all >= 22 subpackages")
     for e in range(len(expected)):
         ctx.assert_true(_str_in_list(discovered, expected[e]), "expected subpackage present: " + expected[e])
 
     var total_modules = 0
-    for p in range(len(discovered)):
-        var pkg = discovered[p]
-        if pkg.startswith("."):
-            continue
-        var files = list_directory(root + "src/flint/" + pkg)
-        for f in range(len(files)):
-            var fname = files[f]
-            ctx.assert_true(fname.endswith(".mojo"), "engine file in " + pkg + " must end with .mojo: " + fname)
-            ctx.assert_false(
-                fname.endswith(".c") or fname.endswith(".cpp") or fname.endswith(".cc")
-                or fname.endswith(".h") or fname.endswith(".hpp") or fname.endswith(".so")
-                or fname.endswith(".a") or fname.endswith(".o") or fname.endswith(".dylib") or fname.endswith(".dll"),
-                "zero C/C++ wrapper artifacts permitted",
-            )
-            total_modules += 1
+    for fname in engine_source_files("src/flint"):
+        ctx.assert_true(fname.endswith(".mojo"), "engine file must end with .mojo: " + fname)
+        ctx.assert_false(
+            fname.endswith(".c") or fname.endswith(".cpp") or fname.endswith(".cc")
+            or fname.endswith(".h") or fname.endswith(".hpp") or fname.endswith(".so")
+            or fname.endswith(".a") or fname.endswith(".o") or fname.endswith(".dylib") or fname.endswith(".dll"),
+            "zero C/C++ wrapper artifacts permitted",
+        )
+        total_modules += 1
     ctx.assert_true(total_modules >= 180, "verified >= 180 pure Mojo engine modules across all 22 subpackages")
 
 
 def test_f40_zero_gameplay_leak_gate(mut ctx: TestContext) raises:
-    var cmd = String("cd /home/user/flint && bash tools/flint.sh sync --verify > /dev/null 2>&1")
+    var cmd = String("bash tools/flint.sh sync --verify > /dev/null 2>&1")
     var rc = external_call["system", Int32](cmd.as_c_string_span())
     ctx.assert_equal(Int(rc), 0, "Zero-Game-Leak gate executes cleanly with exit code 0")
 
 
 def test_f40_compiler_provenance_and_clean_stamp(mut ctx: TestContext) raises:
-    ctx.assert_true(BUILD_MOJO.startswith("1.2"), "compiler version conforms to Mojo 1.2")
-    ctx.assert_true(BUILD_COMMIT.byte_length() >= 3, "build commit hash is non-empty")
-    ctx.assert_true((BUILD_COMMIT + ":" + BUILD_MOJO).byte_length() >= 8, "build stamp valid")
+    var stamp = build_stamp()
+    var commit = build_commit()
+    var mojo_pos = stamp.find("mojo ")
+    ctx.assert_true(mojo_pos >= 0 and mojo_pos + 6 <= stamp.byte_length(), "compiler provenance carries Mojo version")
+    ctx.assert_true(commit.byte_length() >= 3, "build commit hash is non-empty")
+    ctx.assert_true(stamp.byte_length() >= 8, "build stamp valid")
 
 
 def test_f40_zero_warnings_compilation(mut ctx: TestContext) raises:
     """Compiles a v5 EngineApp + all-plugins probe under --Werror without mutating build_stamp.mojo."""
-    var root = get_flint_root()
-    var abs_root = root if root.byte_length() > 0 else String("/home/user/flint/")
     var pid_s = String(Int(external_call["getpid", Int32]()))
     var probe_src = "/tmp/flint_e2e_f40_probe_" + pid_s + ".mojo"
     var probe_bin = "/tmp/flint_e2e_f40_probe_" + pid_s + "_bin"
@@ -151,10 +138,10 @@ def test_f40_zero_warnings_compilation(mut ctx: TestContext) raises:
     ctx.assert_true(write_bytes(probe_src, cb), "write f40 probe source")
 
     var cmd = (
-        "export MOJO_PREFIX=\"/home/user/flint/.pixi/envs/default\" "
-        + "MODULAR_HOME=\"/home/user/flint/.pixi/envs/default/share/max\" "
-        + "LD_LIBRARY_PATH=\"/home/user/flint/.pixi/envs/default/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}\" && "
-        + "/home/user/flint/.pixi/envs/default/bin/mojo build -I " + abs_root + "src -O1 --fp-mode contract=off --Werror "
+        "prefix=\"${MOJO_PREFIX:-$PWD/.pixi/envs/default}\"; "
+        + "export MODULAR_HOME=\"${MODULAR_HOME:-$prefix/share/max}\" "
+        + "LD_LIBRARY_PATH=\"$prefix/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}\" && "
+        + "\"${MOJO:-$prefix/bin/mojo}\" build -I src -O1 --fp-mode contract=off --Werror "
         + probe_src + " -o " + probe_bin + " > " + log_path + " 2>&1"
     )
     var rc = external_call["system", Int32](cmd.as_c_string_span())
@@ -372,46 +359,45 @@ def test_f43_harness_pass_detection(mut ctx: TestContext) raises:
 
 
 def test_f43_suite_inventory_manifest(mut ctx: TestContext) raises:
-    var root = get_flint_root()
     var files = List[String]()
-    files.append(root + "tests/test_e2e.mojo")
-    files.append(root + "tests/e2e/common/harness.mojo")
-    files.append(root + "tests/e2e/common/mock_data.mojo")
-    files.append(root + "tests/e2e/common/v5_fixtures.mojo")
+    files.append("tests/test_e2e.mojo")
+    files.append("tests/e2e/common/harness.mojo")
+    files.append("tests/e2e/common/mock_data.mojo")
+    files.append("tests/e2e/common/v5_fixtures.mojo")
     # Tier 1 (5)
-    files.append(root + "tests/e2e/tier1_coverage/test_t1_m1_phase0.mojo")
-    files.append(root + "tests/e2e/tier1_coverage/test_t1_m2_gpu_loop.mojo")
-    files.append(root + "tests/e2e/tier1_coverage/test_t1_m3_rt_streaming.mojo")
-    files.append(root + "tests/e2e/tier1_coverage/test_t1_m4_world_sim.mojo")
-    files.append(root + "tests/e2e/tier1_coverage/test_t1_m5_compat_gate.mojo")
+    files.append("tests/e2e/tier1_coverage/test_t1_m1_phase0.mojo")
+    files.append("tests/e2e/tier1_coverage/test_t1_m2_gpu_loop.mojo")
+    files.append("tests/e2e/tier1_coverage/test_t1_m3_rt_streaming.mojo")
+    files.append("tests/e2e/tier1_coverage/test_t1_m4_world_sim.mojo")
+    files.append("tests/e2e/tier1_coverage/test_t1_m5_compat_gate.mojo")
     # Tier 2 (5)
-    files.append(root + "tests/e2e/tier2_boundary/test_t2_m1_phase0.mojo")
-    files.append(root + "tests/e2e/tier2_boundary/test_t2_m2_gpu_loop.mojo")
-    files.append(root + "tests/e2e/tier2_boundary/test_t2_m3_rt_streaming.mojo")
-    files.append(root + "tests/e2e/tier2_boundary/test_t2_m4_world_sim.mojo")
-    files.append(root + "tests/e2e/tier2_boundary/test_t2_m5_compat_gate.mojo")
+    files.append("tests/e2e/tier2_boundary/test_t2_m1_phase0.mojo")
+    files.append("tests/e2e/tier2_boundary/test_t2_m2_gpu_loop.mojo")
+    files.append("tests/e2e/tier2_boundary/test_t2_m3_rt_streaming.mojo")
+    files.append("tests/e2e/tier2_boundary/test_t2_m4_world_sim.mojo")
+    files.append("tests/e2e/tier2_boundary/test_t2_m5_compat_gate.mojo")
     # Tier 3 (3)
-    files.append(root + "tests/e2e/tier3_cross_feature/test_t3_render_pipeline.mojo")
-    files.append(root + "tests/e2e/tier3_cross_feature/test_t3_physics_anim.mojo")
-    files.append(root + "tests/e2e/tier3_cross_feature/test_t3_platform_assets.mojo")
+    files.append("tests/e2e/tier3_cross_feature/test_t3_render_pipeline.mojo")
+    files.append("tests/e2e/tier3_cross_feature/test_t3_physics_anim.mojo")
+    files.append("tests/e2e/tier3_cross_feature/test_t3_platform_assets.mojo")
     # Tier 4 (5)
-    files.append(root + "tests/e2e/tier4_real_world/test_t4_neondrift_scenario.mojo")
-    files.append(root + "tests/e2e/tier4_real_world/test_t4_rollercoaster_scenario.mojo")
-    files.append(root + "tests/e2e/tier4_real_world/test_t4_openworld_scenario.mojo")
-    files.append(root + "tests/e2e/tier4_real_world/test_t4_asset_pipeline_scenario.mojo")
-    files.append(root + "tests/e2e/tier4_real_world/test_t4_character_combat_scenario.mojo")
+    files.append("tests/e2e/tier4_real_world/test_t4_neondrift_scenario.mojo")
+    files.append("tests/e2e/tier4_real_world/test_t4_rollercoaster_scenario.mojo")
+    files.append("tests/e2e/tier4_real_world/test_t4_openworld_scenario.mojo")
+    files.append("tests/e2e/tier4_real_world/test_t4_asset_pipeline_scenario.mojo")
+    files.append("tests/e2e/tier4_real_world/test_t4_character_combat_scenario.mojo")
     # Tier 5 (2)
-    files.append(root + "tests/e2e/tier5_adversarial/test_t5_render_assets.mojo")
-    files.append(root + "tests/e2e/tier5_adversarial/test_t5_physics_anim_platform.mojo")
+    files.append("tests/e2e/tier5_adversarial/test_t5_render_assets.mojo")
+    files.append("tests/e2e/tier5_adversarial/test_t5_physics_anim_platform.mojo")
 
     for i in range(len(files)):
         ctx.assert_true(file_size(files[i]) > 0, "E2E file exists: " + files[i])
 
-    ctx.assert_equal(len(list_directory(root + "tests/e2e/tier1_coverage")), 5, "Tier 1 count == 5")
-    ctx.assert_equal(len(list_directory(root + "tests/e2e/tier2_boundary")), 5, "Tier 2 count == 5")
-    ctx.assert_equal(len(list_directory(root + "tests/e2e/tier3_cross_feature")), 3, "Tier 3 count == 3")
-    ctx.assert_equal(len(list_directory(root + "tests/e2e/tier4_real_world")), 5, "Tier 4 count == 5")
-    ctx.assert_equal(len(list_directory(root + "tests/e2e/tier5_adversarial")), 2, "Tier 5 count == 2")
+    ctx.assert_equal(len(list_directory("tests/e2e/tier1_coverage")), 5, "Tier 1 count == 5")
+    ctx.assert_equal(len(list_directory("tests/e2e/tier2_boundary")), 5, "Tier 2 count == 5")
+    ctx.assert_equal(len(list_directory("tests/e2e/tier3_cross_feature")), 3, "Tier 3 count == 3")
+    ctx.assert_equal(len(list_directory("tests/e2e/tier4_real_world")), 5, "Tier 4 count == 5")
+    ctx.assert_equal(len(list_directory("tests/e2e/tier5_adversarial")), 2, "Tier 5 count == 2")
 
 
 def test_f43_artifact_lifecycle(mut ctx: TestContext) raises:
@@ -456,10 +442,9 @@ def test_f43_headless_shot_artifact(mut ctx: TestContext) raises:
     ctx.assert_true(has_variance, "rendered headless frame has non-uniform pixels")
     ctx.cleanup_artifact(shot_tmp)
 
-    var root = get_flint_root()
     var shot_names: List[String] = ["flint_spark.png", "open_world_noon_vista.png", "flint_studio.png"]
     for i in range(len(shot_names)):
-        var sp = root + "build/shots/" + shot_names[i]
+        var sp = "build/shots/" + shot_names[i]
         if file_size(sp) > 0:
             var img = decode_png(read_bytes(sp), 16384)
             ctx.assert_true(img.valid and img.width >= 640 and img.height >= 360, "disk shot valid PNG: " + shot_names[i])

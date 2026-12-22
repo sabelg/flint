@@ -1,0 +1,189 @@
+<style>
+body{margin:0;background:#97c7df;color:#fff;font:16px/1.35 "Work Sans",system-ui,sans-serif}body>h1,body>footer{display:none}body>canvas{background:linear-gradient(#78b9e3 0%,#c2e3ef 48%,#e3efea 68%)!important;position:fixed;inset:0;width:100%;height:100%;touch-action:none}#error:not(:empty){position:fixed;z-index:8;background:#311;padding:1rem}
+#crossing{position:fixed;inset:0;pointer-events:none;--ink:#182c36;--panel:#102633e8;--paper:#fff3d6;user-select:none}#crossing button,#crossing select,#crossing details,#crossing a{pointer-events:auto}#crossing button,#crossing select{font:inherit;color:#fff;background:var(--panel);border:1px solid #abc4c37d;border-radius:8px;cursor:pointer;touch-action:manipulation;min-height:40px;padding:5px 11px}#crossing button:focus-visible,#crossing a:focus-visible{outline:3px solid #ffd589}
+#crossing header{position:absolute;left:max(17px,env(safe-area-inset-left));top:max(15px,env(safe-area-inset-top));text-shadow:0 2px 5px #173142,0 0 15px #142a37}#crossing h2{font:800 clamp(29px,4.4vw,52px)/.98 "Work Sans",system-ui;letter-spacing:-.06em;margin:3px 0}#crossing header p{font-size:14px;margin:5px 0;color:#fff9dd;font-weight:650}#crossing header a{font-size:13px;color:white}
+#crossing .menu{position:absolute;right:max(14px,env(safe-area-inset-right));top:max(15px,env(safe-area-inset-top));display:flex;gap:5px}#crossing details{background:var(--panel);border-radius:8px;padding:9px 13px}#crossing summary{cursor:pointer;font-weight:650}#crossing details[open]{max-width:min(340px,74vw)}#crossing details p{margin:8px 0}#crossing details a{color:#fce2ac}
+#crossing .reticle{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);height:6px;width:6px;background:#fff;border:1px solid #1d383f;border-radius:100%;box-shadow:0 0 4px #19343d}
+#crossing .target{position:absolute;top:calc(50% + 13px);left:50%;transform:translateX(-50%);font:600 14px system-ui;text-shadow:0 1px 3px #132831,0 0 5px #132831}
+#crossing .dock{position:absolute;bottom:max(14px,env(safe-area-inset-bottom));left:50%;transform:translateX(-50%);display:grid;justify-items:center;gap:6px;width:max-content;max-width:97vw}
+#crossing .slots,#crossing .actions{display:flex;gap:5px;justify-content:center}#crossing .slot{position:relative;width:52px;height:49px;padding:3px;background:#1e303ce8}#crossing .slot[aria-pressed=true]{border:2px solid #ffd785;box-shadow:0 0 0 2px #243f48}#crossing .slot img{width:32px;height:32px;image-rendering:pixelated}#crossing .slot small{position:absolute;right:4px;bottom:0;text-shadow:0 1px 2px #111;font-size:13px}#crossing .actions button{font-size:14px;font-weight:650}#crossing .actions kbd{color:#efcc82;font:600 12px system-ui;padding-left:4px}
+#crossing .objective,#crossing .notice{background:#132a36df;border-radius:6px;padding:5px 10px;font-size:14px;text-align:center;max-width:min(90vw,550px)}#crossing .notice:empty{display:none}
+#crossing .stick{display:none;position:absolute;left:12px;bottom:max(14px,env(safe-area-inset-bottom));width:88px;height:88px;border:2px solid #d4e3e5ad;border-radius:100%;background:#17334388;touch-action:none;pointer-events:auto;align-items:center;justify-content:center}#crossing .stick i{width:32px;height:32px;background:#e5e9dccc;border-radius:50%}#crossing .jump{display:none;position:absolute;right:12px;bottom:max(22px,env(safe-area-inset-bottom))}
+@media(pointer:coarse){#crossing .stick{display:flex}#crossing .jump{display:block}#crossing .actions kbd{display:none}#crossing .dock{bottom:max(111px,env(safe-area-inset-bottom))}}
+@media(max-width:480px){#crossing .actions button{padding:5px 8px}}
+@media(max-height:510px) and (pointer:coarse){#crossing .dock{bottom:5px;gap:3px}#crossing header h2{font-size:25px}#crossing .slot{height:37px;width:44px}#crossing .slot img{width:26px;height:26px}#crossing .actions button{min-height:32px}}
+</style>
+<main id="crossing">
+<header><a href="./">Flint Art Gallery</a><h2>Biomes</h2><p>River crossing</p></header>
+<div class="menu"><details><summary>Field guide</summary><p>Walk with WASD. Drag the landscape or use the arrow keys to look. Press Space to jump.</p><p>On touchscreens, use the left stick to walk and drag the view to aim. The dot marks the block you’ll interact with.</p><p>Collect three oak logs. Aim at level ground with three clear spaces toward the south and assemble a Workbench. Select another log and aim at the Workbench to craft four lumber.</p><p>For wheat, gather wild Switch Grass until you find a seed. Use Farm on grass or dirt to till it, then on sunlit soil to plant. Wheat takes two hours of sunlight. Harvesting early returns the seed.</p><button id="share-world">Start a shared crossing</button> <button id="copy-room" hidden>Copy invitation</button><p id="room-state"></p><a href="https://github.com/ill-inc/biomes-game">Original Biomes by Global Illumination</a> · <a href="biomes-license.txt">MIT license</a></details></div>
+<div class="reticle"></div><output class="target"></output>
+<div class="dock"><output class="notice" aria-live="polite"></output><div class="objective"></div><div class="slots" role="group" aria-label="Hotbar"></div><div class="actions"><button data-act="1">Mine <kbd>E</kbd></button><button data-act="2">Place <kbd>F</kbd></button><button data-act="3">Workbench <kbd>B</kbd></button><button data-act="4">Craft <kbd>C</kbd></button><button data-act="5">Farm <kbd>G</kbd></button></div></div>
+<div class="stick" aria-label="Walk"><i></i></div><button class="jump">Jump</button>
+</main>
+<script>
+window.flintPresentation={maxPixelRatio:1.45,atmosphere:{color:[.70,.84,.89],density:.009},mount({canvas,read,control,setView,resume}){
+  const ui=document.querySelector('#crossing'), q=s=>ui.querySelector(s), details=q('details');
+  const notice=q('.notice'), slots=q('.slots'), objective=q('.objective'), target=q('.target');
+  const names={"1":"Grass","2":"Dirt","3":"Oak log","4":"Stone","5":"Cobblestone","6":"Bedrock","7":"Quartzite","8":"Basalt","9":"Limestone","10":"Pumpkin","11":"Gold ore","12":"Birch log","13":"Granite","14":"Rubber log","15":"Basalt brick","16":"Birch lumber","17":"Clay","18":"Clay brick","19":"Coal ore","20":"Cobblestone brick","21":"Diamond","22":"Wood crate","23":"Diamond ore","24":"Gold","25":"Silver ore","26":"Granite brick","27":"Limestone brick","28":"Neptunium","29":"Stone brick","30":"Neptunium ore","31":"Oak lumber","32":"Quartzite brick","33":"Silver","34":"Rubber lumber","35":"Hay","36":"Gravel","37":"Snow","38":"Cotton fabric","39":"Mushroom leather","40":"Moss","41":"Basalt carved","42":"Basalt polished","43":"Basalt shingles","44":"Clay carved","45":"Clay polished","46":"Clay shingles","47":"Cobblestone carved","48":"Cobblestone polished","49":"Cobblestone shingles","50":"Granite carved","51":"Granite polished","52":"Granite shingles","53":"Limestone carved","54":"Limestone polished","55":"Limestone shingles","56":"Quartzite carved","57":"Quartzite polished","58":"Quartzite shingles","59":"Stone carved","60":"Stone polished","61":"Stone shingles","62":"Ice","63":"Thatch","64":"Led","65":"Emberstone","66":"Sunstone","67":"Moonstone","68":"Copper","69":"Template","70":"Birch reinforced","71":"Birch stripped","72":"Oak reinforced","73":"Oak stripped","74":"Rubber reinforced","75":"Rubber stripped","76":"Asphalt","77":"Soil","78":"Sakura log","79":"Lava","80":"Sand","81":"Muckwad","82":"Splintered muck","83":"Sakura lumber","84":"Palm log","129":"Oak leaf","130":"Birch leaf","131":"Rubber leaf","132":"Switch grass","133":"Azalea flower","134":"Bell flower","135":"Dandelion flower","136":"Daylily flower","137":"Lilac flower","138":"Rose flower","139":"Cotton bush","140":"Hemp bush","141":"Red mushroom","142":"Spider web","143":"Simple flare","144":"Fescue grass","145":"Moss grass","146":"Wheat bush","147":"Bamboo bush","148":"Ivy vine","149":"Boxwood shrub","150":"Sapling","151":"Tangle weed","152":"Mucky brambles","153":"Carrot bush","154":"Raspberry bush","155":"Sakura leaf","156":"Error web","157":"Coffee bush","158":"Golden mushroom","159":"Birch sapling","160":"Oak sapling","161":"Potato","162":"Not pumpkin","163":"Purple mushroom","164":"Rubber sapling","165":"Sakura sapling","166":"Vines bush","167":"Fly trap","168":"Eye plant","169":"Spiky plant","170":"Algae","171":"Coral","172":"Sea anemone","173":"Ultraviolet","174":"Blue mushroom","175":"Fire flower","176":"Marigold flower","177":"Morningglory flower","178":"Peony flower","179":"Sun flower","180":"Corn","181":"Onion","182":"Cactus","183":"Grapes","184":"Strawberry bush","185":"Tomato","186":"Radish","187":"Sweet corn","188":"Cabbage","189":"Turnip","190":"Golden turnip","191":"Simple glass"};
+  Object.assign(names,{203:'Wheat seedling',204:'Young wheat',205:'Growing wheat',206:'Wheat',207:'Wilted wheat',220:'Wheat seed',221:'Harvested wheat'});
+  const label=b=>b>=200&&b<=202?'Workbench':(names[b]||'Terrain');
+  const icon=b=>'biomes-items.png';
+  let selected=-1,hotbarKey='',ready=false,saveTimer=0,hintUntil=0,edits=new Map(),lastPose='';
+  let garden=null,plots={},nextGrowth=0;
+  import('./biomes-garden.mjs').then(m=>{garden=m}).catch(()=>say('Farming tools could not load.'));
+  const cellAt=i=>read(10000+i)%256;
+  function writeCell(i,b){control(10000+i,256+b);edits.set(i,256+b)}
+  function grow(now){if(!garden||roomId)return;if(garden.gardenTick(plots,cellAt,writeCell,now))saveSoon()}
+  const soloKey='flint.biomes.crossing.v1';
+  const roomId=location.hash.match(/^#room=([0-9a-f-]{36})$/)?.[1]||'';
+  let online=false,pending=false,serial=0,roomVersion=-1,lastSync=-Infinity,playerToken,stopped=false;
+  const slotIds=[3,4,1,31], materials=new Set(slotIds);
+  function say(text){notice.textContent=text;hintUntil=performance.now()+3500}
+  function pose(){return [0,1,2,3,4].map(read)}
+  function bag(){return Object.fromEntries([...materials].map(b=>[b,read(1000+b)]).filter(([,n])=>n>0))}
+  function remember(){
+    if(roomId||!ready)return;
+    try{localStorage.setItem(soloKey,JSON.stringify({v:1,edits:[...edits],bag:bag(),plots,pose:pose(),selected:read(7)}))}
+    catch{say('Your browser could not save this crossing.')}
+  }
+  function saveSoon(){clearTimeout(saveTimer);saveTimer=setTimeout(remember,300)}
+  function setBag(values){
+    for(const b of new Set([...materials,...Object.keys(values).map(Number)])){
+      if(Number.isInteger(b)&&b>0&&(b<=192||b===220||b===221)){materials.add(b);control(1000+b,values[b]||0)}
+    }
+  }
+  function restore(){
+    if(roomId)return;
+    try{
+      const s=JSON.parse(localStorage.getItem(soloKey)||'null');
+      if(!s||s.v!==1||!Array.isArray(s.edits)||s.edits.length>read(20)||!Array.isArray(s.pose)||s.pose.length!==5||!s.pose.every(Number.isFinite))return;
+      if(s.edits.some(pair=>!Array.isArray(pair)||pair.length!==2||!Number.isInteger(pair[0])||pair[0]<0||pair[0]>=read(20)||!Number.isInteger(pair[1])||pair[1]<0||pair[1]>463))return;
+      if(!s.bag||Object.entries(s.bag).some(([b,n])=>!Number.isInteger(+b)||+b<1||(+b>=200&&+b!==220&&+b!==221)||!Number.isSafeInteger(n)||n<0))return;
+      for(const [i,v] of s.edits){edits.set(i,v);control(10000+i,v)}
+      if(s.plots && Object.entries(s.plots).every(([i,p])=>Number.isInteger(+i)&&+i>=0&&+i<read(20)&&p&&['at','grown','wetUntil'].every(k=>Number.isFinite(p[k])&&p[k]>=0)))plots=s.plots;
+      setBag(s.bag);control(6,s.selected);
+      s.pose.slice(0,3).forEach((v,i)=>control(30+i,v));control(3,s.pose[3]);control(4,s.pose[4]);control(33,1);
+    }catch{say('Opened a fresh crossing.')}
+  }
+  function refreshSlots(){
+    const b=read(7);materials.add(b);
+    const ids=[...new Set([...slotIds,b,...[...materials].filter(id=>read(1000+id)>0)])];
+    const key=ids.map(id=>id+'/'+read(1000+id)).join(',')+';'+b;
+    if(key===hotbarKey)return;
+    hotbarKey=key;slots.replaceChildren();
+    function choose(id){if(id>=220){say(label(id)+" × "+read(1000+id));return}control(6,id);canvas.focus({preventScroll:true});refreshSlots();saveSoon()}
+    for(const id of ids.slice(0,5)){
+      const button=document.createElement('button');button.className='slot';
+      button.title=label(id);button.setAttribute('aria-label',label(id)+' × '+read(1000+id));button.setAttribute('aria-pressed',String(id===b));
+      const art=document.createElement('span');art.style.cssText='display:inline-block;width:32px;height:32px;image-rendering:pixelated;background-image:url('+icon(id)+');background-size:512px 448px;background-position:'+(-(id%16)*32)+'px '+(-Math.floor(id/16)*32)+'px';
+      const count=document.createElement('small');count.textContent=read(1000+id);
+      button.append(art,count);button.onclick=()=>choose(id);slots.append(button);
+    }
+    if(ids.length>5){const pick=document.createElement('select');pick.setAttribute('aria-label','Backpack');pick.add(new Option('Bag',''));ids.forEach(id=>pick.add(new Option(label(id)+' × '+read(1000+id),id)));pick.onchange=()=>choose(+pick.value);slots.append(pick)}
+    selected=b;
+  }
+  const messages=['Aim at a nearby block or select an item you have collected.','', 'Collect three oak logs for the Workbench.','Aim at three level, empty spaces running south.','Aim at the Workbench to craft lumber.','A Workbench is already standing. Mine it to move it.','Select an oak, birch, rubber or sakura log.'];
+  function action(id){
+    if(!ready||stopped)return;
+    resume();canvas.focus({preventScroll:true});
+    const sel=read(7),at=read(id===2||id===3?9:8);
+    if(roomId){
+      if(!online){say('Connecting to the shared crossing…');return}
+      if(waitingOp||sendingOp){say('Finishing the previous action…');return}
+      waitingOp={seq:serial+1,cell:at,kind:id,material:sel,expected:at<0?0:read(10000+at)%256};sync();return;
+    }
+    const before=at<0?0:cellAt(at);
+    if(id===5||(id===1&&(before===132||(before>=203&&before<=207)))){
+      if(!garden||at<0){say('Aim at a nearby plant or soil.');return}
+      try{const items=bag(),now=Date.now();grow(now);const message=garden.tend(plots,at,cellAt,writeCell,items,now);setBag(items);say(message);saveSoon();refreshSlots()}catch(e){say(e.message)}
+      return;
+    }
+    if(id===1&&garden?.protectedSoil(plots,at)){say('Harvest the wheat before digging its soil.');return}
+    grow(Date.now());control(5,id);grow(Date.now());
+    const result=read(15),cell=read(11);
+    for(let j=0;j<read(12);j++){
+      const i=cell+j*read(21);edits.set(i,read(10000+i));
+    }
+    if(result===1)say(id===4?'Crafted four '+label(read(7)).toLowerCase()+'.':id===3?'Workbench assembled.':id===1?'Collected '+label(read(7)).toLowerCase()+'.':'Placed '+label(sel).toLowerCase()+'.');
+    else say(messages[result]||messages[0]);
+    refreshSlots();saveSoon();
+  }
+  ui.querySelectorAll('[data-act]').forEach(b=>b.onclick=()=>action(+b.dataset.act));
+  document.addEventListener('keydown',e=>{
+    if(details.open||e.repeat||e.altKey||e.ctrlKey||e.metaKey)return;
+    const id={KeyE:1,KeyF:2,KeyB:3,KeyC:4,KeyG:5}[e.code];
+    if(id){e.preventDefault();action(id)}
+    if(/^Digit[1-5]$/.test(e.code))slots.children[Number(e.code.at(-1))-1]?.click();
+  });
+  let finger=null,lastX=0,lastY=0,moved=0;
+  canvas.addEventListener('pointerdown',e=>{
+    if(finger!==null||!ready)return;
+    details.open=false;resume();canvas.focus({preventScroll:true});finger=e.pointerId;lastX=e.clientX;lastY=e.clientY;moved=0;canvas.setPointerCapture(finger);
+  });
+  canvas.addEventListener('pointermove',e=>{
+    if(e.pointerId!==finger)return;
+    const dx=e.clientX-lastX,dy=e.clientY-lastY;moved+=Math.abs(dx)+Math.abs(dy);
+    control(3,read(3)+dx*.005);control(4,read(4)-dy*.005);lastX=e.clientX;lastY=e.clientY;
+  });
+  canvas.addEventListener('pointerup',e=>{if(e.pointerId===finger&&moved<5&&e.pointerType==='mouse')action(e.button===2?2:1);finger=null});
+  canvas.addEventListener('lostpointercapture',()=>finger=null);
+  canvas.oncontextmenu=e=>e.preventDefault();
+  const stick=q('.stick');let stickId=null;
+  function steer(e){const r=stick.getBoundingClientRect(),x=(e.clientX-r.left-r.width/2)/(r.width*.38),z=(r.top+r.height/2-e.clientY)/(r.height*.38),n=Math.max(1,Math.hypot(x,z));control(0,x/n);control(1,z/n);stick.firstElementChild.style.transform='translate('+x/n*24+'px,'+(-z/n*24)+'px)'}
+  function release(){stickId=null;finger=null;control(0,0);control(1,0);stick.firstElementChild.style.transform=''}
+  stick.onpointerdown=e=>{if(stickId!==null)return;stickId=e.pointerId;stick.setPointerCapture(stickId);resume();steer(e)};
+  stick.onpointermove=e=>{if(e.pointerId===stickId)steer(e)};stick.onlostpointercapture=release;
+  q('.jump').onclick=()=>{resume();control(2,1)};
+  window.addEventListener('pagehide',remember);window.addEventListener('blur',release);
+  document.addEventListener('visibilitychange',()=>{if(document.hidden){release();remember()}});
+  function applyRoom(data){
+    if(data.version===undefined)return;
+    if(data.version!==roomVersion){for(const [key,value] of Object.entries(data.edits)){const i=Number(key);if(edits.get(i)!==value){edits.set(i,value);control(10000+i,value)}}roomVersion=data.version}
+    plots=data.plots||{};setBag(data.bag);serial=data.last;
+    for(let i=0;i<4;i++)control(50+i,-1);
+    for(const p of data.players){const [x,y,z,yaw]=p.pose;control(300+p.slot*4,x);control(301+p.slot*4,y);control(302+p.slot*4,z);control(303+p.slot*4,yaw);control(50+p.slot,1)}
+    q('#room-state').textContent=(1+data.players.length)+' of 4 players here';
+    refreshSlots();
+  }
+  function identity(key){const name='flint.biomes.player.'+key;let id=localStorage.getItem(name);if(!id){id=crypto.randomUUID();localStorage.setItem(name,id)}return id}
+  async function send(path,body){const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});return [r,await r.json()]}
+  let waitingOp=null,sendingOp=null;
+  async function sync(){
+    if(pending||stopped)return;pending=true;
+    const op=waitingOp;sendingOp=op;waitingOp=null;
+    try{
+      playerToken??=identity(roomId);
+      const [r,data]=await send('/api/biomes/'+roomId,{player:playerToken,pose:pose(),op});
+      if(r.status===410||(r.status===409&&data.version===undefined&&data.error?.includes('four players')))stopped=true;
+      if(r.ok&&op){if(op.kind===1&&!data.message)control(6,op.expected>=200?3:op.expected);if(op.kind===4)control(6,({3:31,12:16,14:34,78:83})[op.material]);say(data.message||['','Block collected.','Block placed.','Workbench assembled.','Crafted four lumber.'][op.kind])}
+      sendingOp=null;applyRoom(data);
+      if(!r.ok)throw Error(data.error||'Could not reach this crossing.');
+      online=true;
+    }catch(e){if(sendingOp)waitingOp=sendingOp;sendingOp=null;say(e.message);q('#room-state').textContent=e.message}
+    finally{pending=false;lastSync=performance.now()}
+  }
+  q('#share-world').onclick=async()=>{
+    const b=q('#share-world');b.disabled=true;
+    try{const player=crypto.randomUUID();const [r,data]=await send('/api/biomes',{player,pose:[17.5,15.01,29.5,1.82,-.08]});if(!r.ok)throw Error(data.error);localStorage.setItem('flint.biomes.player.'+data.id,player);remember();const url=new URL(location.href);url.hash='room='+data.id;location.assign(url);location.reload()}
+    catch(e){say(e.message);b.disabled=false}
+  };
+  q('#copy-room').onclick=async()=>{try{await navigator.clipboard.writeText(location.href);say('Invitation copied.')}catch{q('#room-state').textContent=location.href}};
+  if(roomId){q('#copy-room').hidden=false;q('#share-world').hidden=true}
+  return {update(now){
+    if(!read(6))return;
+    if(!ready){ready=true;restore();canvas.focus({preventScroll:true});ui.dataset.ready='yes'}
+    const [x,y,z,a,b]=pose(),eye=[x,y+1.52,z];setView(eye,[x+Math.sin(a)*Math.cos(b),eye[1]+Math.sin(b),z+Math.cos(a)*Math.cos(b)]);
+    if(!roomId&&now>=nextGrowth){grow(Date.now());nextGrowth=now+10000}
+    const aimed=read(8);let text=aimed<0?'':label(read(10000+aimed)%256);if(plots[aimed]){const p=plots[aimed],left=Math.ceil((7200000-p.grown)/60000);text+=left>0?(p.sun?' · '+left+' min':' · needs sun'):' · ready'}
+    if(target.textContent!==text)target.textContent=text;
+    refreshSlots();
+    const planks=[31,16,34,83].reduce((total,id)=>total+read(1000+id),0);
+    const goal=read(19)<0?'Build a Workbench · Oak logs '+Math.min(3,read(1003))+' / 3':(planks?'Workbench ready · '+planks+' lumber in your pack':'Workbench ready · Craft lumber from a log');
+    if(objective.textContent!==goal)objective.textContent=goal;
+    if(now>hintUntil&&notice.textContent)notice.textContent='';
+    if(roomId&&!document.hidden&&now-lastSync>(waitingOp?160:1400))sync();
+    const current=[x,y,z,a,b].map(v=>v.toFixed(2)).join('/');
+    if(current!==lastPose){lastPose=current;saveSoon()}
+  }};
+}};
+</script>

@@ -440,12 +440,12 @@ def test_t3_p4_ragdoll_flanim_physics_world() raises:
 
     rsm.apply_hit_impulse(skel, place, biped, 1, Vec3(15.0, 0.0, 0.0), Vec3(0.0, 1.3, 0.0), go_limp_threshold=100.0, dt=dt)
     assert_equal(rsm.state, RAGDOLL_SM_ACTIVE_PD)
-    rsm.update(pw, skel, place, biped, rest_pose, dt)
+    rsm.update_world(pw, skel, place, biped, rest_pose, dt)
 
     rsm.apply_hit_impulse(skel, place, biped, 1, Vec3(0.0, 15.0, -160.0), Vec3(0.0, 1.35, 0.0), go_limp_threshold=100.0, dt=dt)
     var saw_getup = False
     for _ in range(180):
-        rsm.update(pw, skel, place, biped, rest_pose, dt)
+        rsm.update_world(pw, skel, place, biped, rest_pose, dt)
         if rsm.state == RAGDOLL_SM_GETUP_SUPINE or rsm.state == RAGDOLL_SM_GETUP_PRONE:
             saw_getup = True
         if saw_getup and rsm.state == RAGDOLL_SM_ANIMATED:
@@ -782,7 +782,7 @@ def test_t3_p9_studio_state_mcp_v2_live_sync(tmp_root: String) raises:
     try:
         var h0 = studio.state_hash()
         _ = mcp.handle_jsonrpc(
-            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}',
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}',
             studio,
             assets,
             pool,

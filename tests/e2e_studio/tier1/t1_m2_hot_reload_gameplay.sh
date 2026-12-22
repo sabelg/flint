@@ -218,7 +218,7 @@ def main() raises:
         raise Error("unload failed")
 MOJO
 
-    if ! "$MOJO_BIN" build -I "${ROOT}/src" -O3 --fp-mode contract=off --Werror "$probe_src" -o "$probe_bin" >"$probe_log" 2>&1; then
+    if ! "$MOJO_BIN" build -I "${ROOT}/src" "${E2E_MOJO_OPT:--O3}" --fp-mode contract=off --Werror "$probe_src" -o "$probe_bin" >"$probe_log" 2>&1; then
         fail_test "t1_m2_f22_hot_reload_host_v2_swap_preserves_state" "M5 FlintPluginApiV2/PodComponentSchema contract pending"
         return
     fi
@@ -267,10 +267,10 @@ from flint.studio import (
 from flint.ui.context import UI_KEY_DELETE
 from flint.ui.draw_list import UiDrawList
 
-def _run_pie_hr(so_v1: String, so_v2: String) raises:
+def _run_pie_hr(project_root: String, so_v1: String, so_v2: String) raises:
     if Int(FLINT_PLUGIN_API_VERSION) != 2:
         raise Error("FLINT_PLUGIN_API_VERSION must be 2")
-    var studio = FlintStudioState(headless=True, render_tier=RENDER_TIER_0_HEADLESS_SIMD, width=160, height=120)
+    var studio = FlintStudioState(headless=True, render_tier=RENDER_TIER_0_HEADLESS_SIMD, width=160, height=120, project_root=project_root)
     var eid = studio.spawn_entity("ReflectionTarget")
     if not studio.is_alive_id(eid):
         raise Error("spawn_entity failed")
@@ -303,7 +303,7 @@ def _run_pie_hr(so_v1: String, so_v2: String) raises:
     if not studio.pie_play() or studio.pie.mode != PIE_PLAYING:
         raise Error("pie_play failed")
     if not studio.load_gameplay_plugin(so_v1):
-        raise Error("Studio PIE load v1 .so failed")
+        raise Error("Studio PIE load v1 .so failed: " + studio.hot_reload_host.last_error)
     _ = studio.step_pie_frame(Float32(1.0 / 60.0))
     _ = studio.step_pie_frame(Float32(1.0 / 60.0))
     var r_v1 = studio.app.resources.get_raw_ptr(UInt64(0xE4E26700000000A1))
@@ -312,7 +312,7 @@ def _run_pie_hr(so_v1: String, so_v2: String) raises:
 
     # Swap to v2 on the SAME FlintStudioState while PIE stays active
     if not studio.reload_gameplay_plugin(so_v2):
-        raise Error("Studio PIE hot-reload v2 .so failed")
+        raise Error("Studio PIE hot-reload v2 .so failed: " + studio.hot_reload_host.last_error)
     if studio.pie.mode != PIE_PLAYING or not studio.is_alive_id(eid):
         raise Error("Studio PIE exited or entity lost on hot-reload")
     _ = studio.step_pie_frame(Float32(1.0 / 60.0))
@@ -384,16 +384,16 @@ def main() raises:
         raise Error("usage: studio_probes <pie_hr|input_map> ...")
     var mode = String(args[1])
     if mode == "pie_hr":
-        if len(args) < 4:
-            raise Error("usage: studio_probes pie_hr <so_v1> <so_v2>")
-        _run_pie_hr(String(args[2]), String(args[3]))
+        if len(args) < 5:
+            raise Error("usage: studio_probes pie_hr <project_root> <so_v1> <so_v2>")
+        _run_pie_hr(String(args[2]), String(args[3]), String(args[4]))
     elif mode == "input_map":
         _run_input_map()
     else:
         raise Error("unknown studio_probes mode: " + mode)
 MOJO
 
-    if "$MOJO_BIN" build -I "${ROOT}/src" -O3 --fp-mode contract=off --Werror "$probe_src" -o "$STUDIO_PROBES_BIN" >"$STUDIO_PROBES_LOG" 2>&1; then
+    if "$MOJO_BIN" build -I "${ROOT}/src" "${E2E_MOJO_OPT:--O3}" --fp-mode contract=off --Werror "$probe_src" -o "$STUDIO_PROBES_BIN" >"$STUDIO_PROBES_LOG" 2>&1; then
         STUDIO_PROBES_STATE=1
         return 0
     fi
@@ -407,8 +407,10 @@ MOJO
 test_f22_studio_pie_hot_reload_without_restart() {
     local guest_v1="${TMPD}/pie_hr_v1.mojo"
     local guest_v2="${TMPD}/pie_hr_v2.mojo"
-    local so_v1="${TMPD}/pie_hr_v1.so"
-    local so_v2="${TMPD}/pie_hr_v2.so"
+    # Use the same project-scoped plugin directory as Studio.
+    mkdir -p "${TMPD}/plugins"
+    local so_v1="${TMPD}/plugins/pie_hr_v1.so"
+    local so_v2="${TMPD}/plugins/pie_hr_v2.so"
     local probe_log="${TMPD}/studio_pie_hr_probe.compile.log"
 
     cat >"$guest_v1" <<'MOJO'
@@ -515,7 +517,7 @@ MOJO
     fi
 
     local run_out="" run_rc=0
-    run_out="$(FLINT_STATE_DIR="${TMPD}/flint_state" XDG_STATE_HOME="${TMPD}/xdg_state" "$STUDIO_PROBES_BIN" pie_hr "$so_v1" "$so_v2" 2>&1)" || run_rc=$?
+    run_out="$(FLINT_STATE_DIR="${TMPD}/flint_state" XDG_STATE_HOME="${TMPD}/xdg_state" "$STUDIO_PROBES_BIN" pie_hr "$TMPD" "$so_v1" "$so_v2" 2>&1)" || run_rc=$?
     if [[ "$run_rc" -ne 0 ]]; then
         fail_test "t1_m2_f22_studio_pie_hot_reload_without_restart" "probe failed (rc=$run_rc): ${run_out}"
         return
@@ -604,7 +606,7 @@ def main() raises:
         )
 MOJO
 
-    if ! "$MOJO_BIN" build -I "${ROOT}/src" -O3 --fp-mode contract=off --Werror "$probe_src" -o "$probe_bin" >"$probe_log" 2>&1; then
+    if ! "$MOJO_BIN" build -I "${ROOT}/src" "${E2E_MOJO_OPT:--O3}" --fp-mode contract=off --Werror "$probe_src" -o "$probe_bin" >"$probe_log" 2>&1; then
         fail_test "t1_m2_f24_entity_from_body_and_on_enter_exit" "M5 entity_from_body / OnEnter / OnExit contract pending"
         return
     fi
@@ -712,7 +714,7 @@ def main() raises:
         raise Error("reloaded BehaviorTreeComponent reactive abort failed")
 MOJO
 
-    if ! "$MOJO_BIN" build -I "${ROOT}/src" -O3 --fp-mode contract=off --Werror "$probe_src" -o "$probe_bin" >"$probe_log" 2>&1; then
+    if ! "$MOJO_BIN" build -I "${ROOT}/src" "${E2E_MOJO_OPT:--O3}" --fp-mode contract=off --Werror "$probe_src" -o "$probe_bin" >"$probe_log" 2>&1; then
         fail_test "t1_m2_f25_bt_component_json_roundtrip" "M5 BehaviorTreeComponent / BT JSON roundtrip contract pending"
         return
     fi
@@ -758,15 +760,8 @@ test_f25_game_flow_fsm_scene_save_timers_tweens() {
 
     cat >"$probe_src" <<MOJO
 from std.math import abs
-from flint.app import (
-    AppConfig,
-    EngineApp,
-    GameFlow,
-    GameStateMachine,
-    GameTimer,
-    SaveSlotStore,
-    Tween,
-)
+from flint.app import AppConfig, EngineApp
+from flint.app.flow import GameFlow, GameStateMachine, GameTimer, SaveSlotStore, Tween
 from flint.scene import ComponentRegistry, Scene
 from flint.scene.transform_hierarchy import LocalTransform, TransformPlugin
 from flint.core.math import Vec3
@@ -847,8 +842,8 @@ def main() raises:
         raise Error("Tween interpolation/clamping failed")
 MOJO
 
-    if ! "$MOJO_BIN" build -I "${ROOT}/src" -O3 --fp-mode contract=off --Werror "$probe_src" -o "$probe_bin" >"$probe_log" 2>&1; then
-        fail_test "t1_m2_f25_game_flow_fsm_scene_save_timers_tweens" "M5 GameFlow FSM/scene/save/timer/tween contract pending"
+    if ! "$MOJO_BIN" build -I "${ROOT}/src" "${E2E_MOJO_OPT:--O3}" --fp-mode contract=off --Werror "$probe_src" -o "$probe_bin" >"$probe_log" 2>&1; then
+        fail_test "t1_m2_f25_game_flow_fsm_scene_save_timers_tweens" "GameFlow probe compilation failed: $(tail -n 12 "$probe_log")"
         return
     fi
 

@@ -23,7 +23,7 @@ def check_score(db: MotionDatabase, candidate: MotionMatchCandidate, query: Moti
         var lane = candidate.index % MM_LANES
         var group_offset = candidate.index // MM_LANES * MM_DIM * MM_LANES
         for d in range(MM_DIM):
-            var diff = q[d] - db.soa_features[group_offset + d * MM_LANES + lane]
+            var diff = q[d] - db.mm_db.soa_features[group_offset + d * MM_LANES + lane]
             expected += diff * diff
         if query.stance_tag >= 0 and f.stance_tag != query.stance_tag:
             expected += db.stance_mismatch_cost

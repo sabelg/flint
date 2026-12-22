@@ -1,0 +1,1390 @@
+"""Milestone M3.3: Pure-Mojo Offline Multi-Bounce Monte Carlo Path Tracer (`aaa_pathtrace.mojo`).
+
+Implements a `ShaderDsl` + `SPV_KHR_ray_query` compute pipeline (`aaa_pathtrace_shader`) supporting:
+  1. Stratified/PCG sub-pixel anti-aliasing + physical thin-lens aperture DOF
+     (`aperture_fstop`, `focus_distance_m`, Shirley-Chiu concentric disk sampling).
+  2. Optional camera shutter temporal interpolation across `[t, t + shutter_seconds]`
+     plus multi-subframe TLAS + camera stepping via `StageCaptureContextResource`.
+  3. Multi-bounce Monte Carlo path tracing (`max_bounces` in `1..16`):
+     - Hardware RT closest-hit with alpha-masked candidate confirmation (`emit_rt_trace_and_unpack_gbuffer_hit`).
+     - NEE direct sun light (area sun disc jitter + `emit_rt_shadow_query` + `emit_direct_multilobe_bsdf`).
+     - NEE local/clustered & LTC area lights (`emit_eval_single_cluster_light` + shadow ray).
+     - Exact dielectric glass Fresnel / Snell refraction / Beer-Lambert absorption (`AAA_INSTANCE_GLASS_BIT`).
+     - GGX-VNDF specular (`emit_heitz_bounded_vndf_dir`) vs cosine-weighted diffuse (`emit_cosine_hemisphere_dir`)
+       importance sampling + Russian roulette (`bounce >= 2`).
+     - Seamless sky/HDRI/3D Nubis volumetric clouds miss evaluation (`emit_eval_sky_and_clouds_for_ray_spv`).
+  4. Progressive `RGBA32F` accumulation in `BIND_AAA_HISTORY` (`1 / sample_idx` arithmetic mean)
+     resolved into `BIND_AAA_HDR_OUT` (`pix * 8`) for Bloom, Auto-Exposure, Display Tonemap & Readback.
+"""
+from std.collections import List
+from std.math import acos, cos, max, min, sin, sqrt
+from std.memory import bitcast
+from flint.core.math import Vec3
+from flint.render.spirv import AaaSpirvModule, MODEL_GL_COMPUTE
+from flint.render.shader_dsl import ShaderDsl
+from flint.render.aaa_visbuffer import (
+    AAA_BACKGROUND_WORD,
+    AAA_CAMERA_FAR_WORD,
+    AAA_ORTHO_HEIGHT_WORD,
+    AAA_PUSH_WORDS,
+    BIND_AAA_BINDLESS_TEX,
+    BIND_AAA_BRDF_LUT,
+    BIND_AAA_CLUSTERS,
+    BIND_AAA_ENV_CUBE,
+    BIND_AAA_GLOBALS,
+    BIND_AAA_HDR_OUT,
+    BIND_AAA_HISTORY,
+    BIND_AAA_INDICES,
+    BIND_AAA_INSTANCES,
+    BIND_AAA_LTC_LUT,
+    BIND_AAA_MATERIALS,
+    BIND_AAA_POST_SCRATCH,
+    BIND_AAA_TLAS,
+    BIND_AAA_VERTICES,
+    AAA_MAX_BINDLESS,
+    emit_background_color,
+    emit_mat4_mul_point,
+    emit_vec3_cross,
+    emit_vec3_dot,
+    emit_vec3_normalize,
+)
+from flint.render.aaa_bsdf import emit_bsdf_eval_ggx_smith_spv, emit_bsdf_eval_spv, emit_bsdf_pdf_spv, emit_bsdf_sample_spv
+from flint.render.aaa_clustered_lights import (
+    AAA_CLUSTER_LIGHTS_BASE,
+    AAA_CLUSTER_LIGHT_WORDS,
+    AAA_LIGHT_LTC_RECT,
+    emit_eval_single_cluster_light,
+)
+from flint.render.aaa_glass import (
+    AAA_GLASS_ENTRY_WORDS,
+    AAA_GLOBALS_GLASS_COUNT_WORD,
+    AAA_GLOBALS_GLASS_TABLE_WORD,
+    AAA_INSTANCE_GLASS_BIT,
+    AAA_MAX_GLASS_MATERIALS,
+)
+from flint.render.aaa_raytracing import (
+    emit_rt_shadow_query,
+    emit_rt_trace_and_unpack_gbuffer_hit,
+)
+from flint.render.aaa_sky_atmosphere import (
+    emit_oct_encode_normal_spv,
+)
+from flint.render.sota_atmo_clouds import emit_sota_sky_and_clouds_for_ray_spv
+from flint.render.aaa_visbuffer_shade import emit_pcg_hash_f01
+
+# Verified-free `BIND_AAA_GLOBALS` slots (`[226..255]` and `[520..599]`)
+comptime AAA_GLOBALS_PT_FLAGS_WORD: Int = 226
+comptime AAA_GLOBALS_PT_SAMPLE_IDX_WORD: Int = 227
+comptime AAA_GLOBALS_PT_SPP_WORD: Int = 228
+comptime AAA_GLOBALS_PT_MAX_BOUNCES_WORD: Int = 229
+comptime AAA_GLOBALS_PT_ACCUM_OFF_WORD: Int = 230
+comptime AAA_GLOBALS_PT_HIST_OUT_OFF_WORD: Int = 231
+comptime AAA_GLOBALS_PT_OUTPUT_W_WORD: Int = 232
+comptime AAA_GLOBALS_PT_OUTPUT_H_WORD: Int = 233
+comptime AAA_GLOBALS_PT_APERTURE_FSTOP_WORD: Int = 234
+comptime AAA_GLOBALS_PT_FOCUS_DIST_WORD: Int = 235
+comptime AAA_GLOBALS_PT_LENS_RADIUS_WORD: Int = 236
+comptime AAA_GLOBALS_PT_FOCAL_LEN_M_WORD: Int = 237
+comptime AAA_GLOBALS_PT_SHUTTER_SEC_WORD: Int = 238
+comptime AAA_GLOBALS_PT_SHUTTER_FRAC_WORD: Int = 239
+comptime AAA_GLOBALS_PT_N_INSTANCES_WORD: Int = 240
+comptime AAA_GLOBALS_PT_N_MATERIALS_WORD: Int = 241
+comptime AAA_GLOBALS_PT_N_LIGHTS_WORD: Int = 242
+comptime AAA_GLOBALS_PT_FIREFLY_CLAMP_WORD: Int = 243
+comptime AAA_GLOBALS_PT_ADAPTIVE_TOL_WORD: Int = 244
+comptime AAA_GLOBALS_PT_ENV_ALIAS_OFF_WORD: Int = 245
+
+# Block B: `[520..535]` shutter-start camera basis (`prev_cam_pos, prev_near_z, prev_fwd, prev_tan_x, prev_right, prev_tan_y, prev_up, prev_fov_y`)
+comptime AAA_GLOBALS_PT_PREV_CAM_WORD: Int = 520
+
+comptime AAA_PT_FLAG_ACTIVE: UInt32 = 1
+comptime AAA_PT_FLAG_HAS_TLAS: UInt32 = 2
+comptime AAA_PT_FLAG_DOF_ENABLED: UInt32 = 4
+comptime AAA_PT_FLAG_CAM_SHUTTER_INTERP: UInt32 = 8
+comptime AAA_PT_FLAG_ORTHO: UInt32 = 16
+comptime AAA_PT_FLAG_RESET_ACCUM: UInt32 = 32
+comptime AAA_PT_FLAG_ADAPTIVE_SEM: UInt32 = 64
+comptime AAA_PT_FLAG_DEMOD_ALBEDO: UInt32 = 128
+comptime AAA_PT_ACCUM_WORDS: Int = 6  # [sum_r, sum_g, sum_b, cnt_f, welford_m2, mean_luma]
+
+# Precomputed 64x32 equal-solid-angle HDRI Vose Alias Table (`cos_theta in [-1, 1]` x `phi in [0, 2*pi]`)
+comptime PT_ENV_ALIAS_W: Int = 64
+comptime PT_ENV_ALIAS_H: Int = 32
+comptime PT_ENV_ALIAS_CELLS: Int = PT_ENV_ALIAS_W * PT_ENV_ALIAS_H  # 2048 cells
+comptime PT_ENV_ALIAS_WORDS: Int = PT_ENV_ALIAS_CELLS * 2  # 2 u32/cell: [alias_u16 | prob_q16<<16, pdf_f32]
+
+
+def build_hdri_env_alias_table(cell_weights: List[Float32]) -> List[UInt32]:
+    """Builds a 64x32 (`2048`-cell) Vose Alias Table for O(1) HDRI importance sampling.
+    Each cell covers equal solid angle `4*pi / 2048`, so `pdf_i = (2048 / (4*pi)) * (w_i / sum_w)`.
+    Packed layout (`PT_ENV_ALIAS_WORDS = 4096` u32 words):
+      - `word[i*2 + 0] = (alias_idx & 0xFFFF) | (prob_q16 << 16)`
+      - `word[i*2 + 1] = bitcast[u32](pdf_i)`
+    """
+    var n = PT_ENV_ALIAS_CELLS
+    var w = List[Float32](length=n, fill=Float32(1.0e-3))
+    var tot = Float32(0.0)
+    for i in range(n):
+        var v = cell_weights[i] if i < len(cell_weights) else Float32(1.0e-3)
+        var clamped = max(Float32(1.0e-4), v)
+        w[i] = clamped
+        tot += clamped
+    if tot <= Float32(1.0e-8):
+        tot = Float32(n)
+
+    var scaled = List[Float32](capacity=n)
+    var small = List[Int](capacity=n)
+    var large = List[Int](capacity=n)
+    var inv_tot = Float32(1.0) / tot
+    var fn_f = Float32(n)
+    for i in range(n):
+        var s_i = w[i] * inv_tot * fn_f
+        scaled.append(s_i)
+        if s_i < Float32(1.0):
+            small.append(i)
+        else:
+            large.append(i)
+
+    var prob = List[Float32](length=n, fill=Float32(1.0))
+    var alias = List[Int](length=n, fill=0)
+    for i in range(n):
+        alias[i] = i
+
+    while len(small) > 0 and len(large) > 0:
+        var l = small.pop()
+        var g = large.pop()
+        prob[l] = max(Float32(0.0), min(Float32(1.0), scaled[l]))
+        alias[l] = g
+        scaled[g] = (scaled[g] + scaled[l]) - Float32(1.0)
+        if scaled[g] < Float32(1.0):
+            small.append(g)
+        else:
+            large.append(g)
+    while len(large) > 0:
+        var g = large.pop()
+        prob[g] = Float32(1.0)
+        alias[g] = g
+    while len(small) > 0:
+        var l = small.pop()
+        prob[l] = Float32(1.0)
+        alias[l] = l
+
+    # Solid angle per equal-area `(cos_theta, phi)` cell = `4*pi / 2048` -> inv = `2048 / (4*pi)`
+    var inv_cell_omega = Float32(n) / Float32(12.566370614)
+    var out = List[UInt32](capacity=n * 2)
+    for i in range(n):
+        var pq = max(0, min(65535, Int(prob[i] * Float32(65535.0) + Float32(0.5))))
+        var packed = UInt32(alias[i] & 0xFFFF) | (UInt32(pq) << UInt32(16))
+        var pdf_i = max(Float32(1.0e-5), (w[i] * inv_tot) * inv_cell_omega)
+        out.append(packed)
+        out.append(bitcast[DType.uint32](pdf_i))
+    return out^
+
+
+def build_hdri_env_alias_table_from_sh9(
+    sh9: List[Vec3],
+    sun_dir: Vec3 = Vec3(0.0, 1.0, 0.0),
+    sun_radiance: Vec3 = Vec3(0.0, 0.0, 0.0),
+) -> List[UInt32]:
+    """Precomputes a 64x32 HDRI Vose Alias Table by evaluating spherical-harmonic environment + optional sun luminance."""
+    var weights = List[Float32](capacity=PT_ENV_ALIAS_CELLS)
+    var has_sh = len(sh9) >= 9
+    var sun_lum = Float32(0.2126) * max(Float32(0.0), sun_radiance.x) + Float32(0.7152) * max(Float32(0.0), sun_radiance.y) + Float32(0.0722) * max(Float32(0.0), sun_radiance.z)
+    var sd = sun_dir.normalized() if sun_lum > Float32(1e-4) else Vec3(0.0, 1.0, 0.0)
+    for r in range(PT_ENV_ALIAS_H):
+        var cos_t = Float32(-1.0) + (Float32(r) + Float32(0.5)) * (Float32(2.0) / Float32(PT_ENV_ALIAS_H))
+        var sin_t = sqrt(max(Float32(0.0), Float32(1.0) - cos_t * cos_t))
+        for c in range(PT_ENV_ALIAS_W):
+            var phi = (Float32(c) + Float32(0.5)) * (Float32(6.28318531) / Float32(PT_ENV_ALIAS_W))
+            var dx = sin_t * cos(phi)
+            var dy = cos_t
+            var dz = sin_t * sin(phi)
+            var lum = Float32(1.0)
+            if has_sh:
+                var y0 = Float32(0.282095)
+                var y1 = Float32(0.488603) * dy
+                var y2 = Float32(0.488603) * dz
+                var y3 = Float32(0.488603) * dx
+                var y4 = Float32(1.092548) * dx * dy
+                var y5 = Float32(1.092548) * dy * dz
+                var y6 = Float32(0.315392) * (Float32(3.0) * dz * dz - Float32(1.0))
+                var y7 = Float32(1.092548) * dx * dz
+                var y8 = Float32(0.546274) * (dx * dx - dy * dy)
+                var col = (
+                    sh9[0] * y0 + sh9[1] * y1 + sh9[2] * y2 + sh9[3] * y3
+                    + sh9[4] * y4 + sh9[5] * y5 + sh9[6] * y6 + sh9[7] * y7 + sh9[8] * y8
+                )
+                lum = max(Float32(1.0e-3), Float32(0.2126) * max(Float32(0.0), col.x) + Float32(0.7152) * max(Float32(0.0), col.y) + Float32(0.0722) * max(Float32(0.0), col.z))
+            if sun_lum > Float32(1e-4):
+                var d_sun = max(Float32(0.0), dx * sd.x + dy * sd.y + dz * sd.z)
+                var d2 = d_sun * d_sun
+                var d8 = d2 * d2 * d2 * d2
+                lum += sun_lum * d8 * d8 * Float32(0.5)
+            weights.append(lum)
+    return build_hdri_env_alias_table(weights)
+
+
+def build_hdri_env_alias_table_from_hdr(hdr_rgb: List[Float32], img_w: Int, img_h: Int) -> List[UInt32]:
+    """Precomputes a 64x32 equal-solid-angle HDRI Vose Alias Table directly from an equirectangular HDR image."""
+    var weights = List[Float32](capacity=PT_ENV_ALIAS_CELLS)
+    if img_w <= 0 or img_h <= 0 or len(hdr_rgb) < img_w * img_h * 3:
+        return build_hdri_env_alias_table(weights)
+    for r in range(PT_ENV_ALIAS_H):
+        var cos_t = Float32(-1.0) + (Float32(r) + Float32(0.5)) * (Float32(2.0) / Float32(PT_ENV_ALIAS_H))
+        # Exact equirectangular zenith mapping `v = acos(cos_t) / pi`
+        var v_eq = acos(max(Float32(-1.0), min(Float32(1.0), cos_t))) * Float32(0.3183098861837907)
+        var sy = max(0, min(img_h - 1, Int(v_eq * Float32(img_h))))
+        for c in range(PT_ENV_ALIAS_W):
+            var u_eq = (Float32(c) + Float32(0.5)) / Float32(PT_ENV_ALIAS_W)
+            var sx = max(0, min(img_w - 1, Int(u_eq * Float32(img_w))))
+            var idx = (sy * img_w + sx) * 3
+            var lum = max(
+                Float32(1.0e-3),
+                Float32(0.2126) * max(Float32(0.0), hdr_rgb[idx])
+                + Float32(0.7152) * max(Float32(0.0), hdr_rgb[idx + 1])
+                + Float32(0.0722) * max(Float32(0.0), hdr_rgb[idx + 2]),
+            )
+            weights.append(lum)
+    return build_hdri_env_alias_table(weights)
+
+
+def sample_hdri_env_alias_cpu(
+    alias_words: List[UInt32], u0: Float32, u1: Float32, u2: Float32
+) -> Tuple[Vec3, Float32]:
+    """CPU twin of `_pt_env_alias_sample`: O(1) Vose alias draw returning `(dir, solid_angle_pdf)`."""
+    if len(alias_words) < PT_ENV_ALIAS_WORDS:
+        var cos_t = Float32(-1.0) + Float32(2.0) * u0
+        var sin_t = sqrt(max(Float32(0.0), Float32(1.0) - cos_t * cos_t))
+        var phi = u1 * Float32(6.28318531)
+        return (Vec3(sin_t * cos(phi), cos_t, sin_t * sin(phi)), Float32(0.07957747))
+    var scaled = max(Float32(0.0), min(Float32(PT_ENV_ALIAS_CELLS - 1), u0 * Float32(PT_ENV_ALIAS_CELLS)))
+    var idx = Int(scaled)
+    var frac = scaled - Float32(idx)
+    var packed = alias_words[idx * 2]
+    var alias_i = Int(packed & UInt32(0xFFFF))
+    var prob_f = Float32(Int((packed >> UInt32(16)) & UInt32(0xFFFF))) * Float32(1.0 / 65535.0)
+    var sel = idx if frac < prob_f else alias_i
+    var row = sel // PT_ENV_ALIAS_W
+    var col = sel % PT_ENV_ALIAS_W
+    var cos_t = Float32(-1.0) + (Float32(row) + u1) * (Float32(2.0) / Float32(PT_ENV_ALIAS_H))
+    var sin_t = sqrt(max(Float32(0.0), Float32(1.0) - cos_t * cos_t))
+    var phi = (Float32(col) + u2) * (Float32(6.28318531) / Float32(PT_ENV_ALIAS_W))
+    var pdf_i = bitcast[DType.float32](alias_words[sel * 2 + 1])
+    return (Vec3(sin_t * cos(phi), cos_t, sin_t * sin(phi)), max(Float32(1.0e-5), pdf_i))
+
+
+def _pt_env_alias_sample(
+    mut s: AaaSpirvModule,
+    b_hist: UInt32,
+    alias_off: UInt32,
+    u0: UInt32,
+    u1: UInt32,
+    u2: UInt32,
+) -> Tuple[UInt32, UInt32, UInt32, UInt32]:
+    """O(1) GPU 64x32 HDRI Vose Alias Table lookup from `BIND_AAA_HISTORY[alias_off..]`.
+    Returns `(dx, dy, dz, pdf_solid_angle)` with uniform-sphere fallback if `alias_off == 0`."""
+    var has_tbl = s.ine(alias_off, s.uint(0))
+    var out_dx = s.fvar(s.float(0.0))
+    var out_dy = s.fvar(s.float(1.0))
+    var out_dz = s.fvar(s.float(0.0))
+    var out_pdf = s.fvar(s.float(0.07957747))  # 1 / (4*pi)
+
+    s.begin_if(has_tbl)
+    var f_idx = s.fmul(u0, s.float(Float32(PT_ENV_ALIAS_CELLS)))
+    var idx = s.umin(s.uint(UInt32(PT_ENV_ALIAS_CELLS - 1)), s.saturate_uint(f_idx))
+    var frac = s.fsub(f_idx, s.float_from_uint(idx))
+    var entry_addr = s.iadd(alias_off, s.imul(idx, s.uint(2)))
+    var packed = s.load_word(b_hist, entry_addr)
+    var alias_i = s.bit_and(packed, s.uint(0xFFFF))
+    var prob_f = s.fmul(s.float_from_uint(s.shr(packed, s.uint(16))), s.float(1.0 / 65535.0))
+    var sel = s.select_u(s.flt(frac, prob_f), idx, alias_i)
+    var row = s.udiv(sel, s.uint(UInt32(PT_ENV_ALIAS_W)))
+    var col = s.umod(sel, s.uint(UInt32(PT_ENV_ALIAS_W)))
+    var cos_t = s.nclamp(
+        s.fma(s.fadd(s.float_from_uint(row), u1), s.float(2.0 / Float32(PT_ENV_ALIAS_H)), s.float(-1.0)),
+        s.float(-0.9999),
+        s.float(0.9999),
+    )
+    var sin_t = s.fsqrt(s.nmax(s.float(0.0), s.fsub(s.float(1.0), s.fmul(cos_t, cos_t))))
+    var phi = s.fmul(s.fadd(s.float_from_uint(col), u2), s.float(6.28318531 / Float32(PT_ENV_ALIAS_W)))
+    var pdf_i = s.nmax(s.float(1.0e-5), s.load_float(b_hist, s.iadd(alias_off, s.iadd(s.imul(sel, s.uint(2)), s.uint(1)))))
+    s.store(out_dx, s.fmul(sin_t, s.fcos(phi)))
+    s.store(out_dy, cos_t)
+    s.store(out_dz, s.fmul(sin_t, s.fsin(phi)))
+    s.store(out_pdf, pdf_i)
+    s.begin_else()
+    var cos_u = s.nclamp(s.fma(u0, s.float(2.0), s.float(-1.0)), s.float(-0.9999), s.float(0.9999))
+    var sin_u = s.fsqrt(s.nmax(s.float(0.0), s.fsub(s.float(1.0), s.fmul(cos_u, cos_u))))
+    var phi_u = s.fmul(u1, s.float(6.28318531))
+    s.store(out_dx, s.fmul(sin_u, s.fcos(phi_u)))
+    s.store(out_dy, cos_u)
+    s.store(out_dz, s.fmul(sin_u, s.fsin(phi_u)))
+    s.store(out_pdf, s.float(0.07957747))
+    s.end_if()
+    return (s.load_f(out_dx), s.load_f(out_dy), s.load_f(out_dz), s.load_f(out_pdf))
+
+
+def _pt_env_alias_pdf(
+    mut s: AaaSpirvModule,
+    b_hist: UInt32,
+    alias_off: UInt32,
+    dx: UInt32,
+    dy: UInt32,
+    dz: UInt32,
+) -> UInt32:
+    """O(1) exact solid-angle PDF matching `_pt_env_alias_sample` for miss-ray Veach MIS."""
+    var out_pdf = s.fvar(s.float(0.07957747))
+    s.begin_if(s.ine(alias_off, s.uint(0)))
+    var r_f = s.fmul(s.nclamp(s.fma(dy, s.float(0.5), s.float(0.5)), s.float(0.0), s.float(0.9999)), s.float(Float32(PT_ENV_ALIAS_H)))
+    var row = s.umin(s.uint(UInt32(PT_ENV_ALIAS_H - 1)), s.saturate_uint(r_f))
+    var phi_raw = s.fatan2(dz, dx)
+    var phi = s.select_f(s.flt(phi_raw, s.float(0.0)), s.fadd(phi_raw, s.float(6.28318531)), phi_raw)
+    var c_f = s.fmul(s.nclamp(s.fmul(phi, s.float(0.15915494)), s.float(0.0), s.float(0.9999)), s.float(Float32(PT_ENV_ALIAS_W)))
+    var col = s.umin(s.uint(UInt32(PT_ENV_ALIAS_W - 1)), s.saturate_uint(c_f))
+    var sel = s.iadd(s.imul(row, s.uint(UInt32(PT_ENV_ALIAS_W))), col)
+    var pdf_i = s.nmax(s.float(1.0e-5), s.load_float(b_hist, s.iadd(alias_off, s.iadd(s.imul(sel, s.uint(2)), s.uint(1)))))
+    s.store(out_pdf, pdf_i)
+    s.end_if()
+    return s.load_f(out_pdf)
+
+
+@always_inline
+def _pt_rand_f01(mut s: AaaSpirvModule, rng_var: UInt32) -> UInt32:
+    var res = emit_pcg_hash_f01(s, s.load_u(rng_var))
+    s.store(rng_var, res[0])
+    return res[1]
+
+
+@always_inline
+def _pt_sanitize_nonneg(mut s: AaaSpirvModule, val: UInt32, max_v: Float32 = 1.0e20) -> UInt32:
+    var ok = s.logical_and(s.fge(val, s.float(0.0)), s.flt(val, s.float(max_v)))
+    return s.select_f(ok, val, s.float(0.0))
+
+
+@always_inline
+def _pt_mis_power2(mut s: AaaSpirvModule, pdf_a: UInt32, pdf_b: UInt32) -> UInt32:
+    """Veach power heuristic (`beta = 2`): `pdf_a^2 / (pdf_a^2 + pdf_b^2)`."""
+    var a2 = s.fmul(pdf_a, pdf_a)
+    var b2 = s.fmul(pdf_b, pdf_b)
+    return s.fdiv(a2, s.nmax(s.float(1.0e-12), s.fadd(a2, b2)))
+
+
+def _pt_build_ortho_basis(
+    mut s: AaaSpirvModule,
+    dx: UInt32,
+    dy: UInt32,
+    dz: UInt32,
+) -> Tuple[UInt32, UInt32, UInt32, UInt32, UInt32, UInt32]:
+    var up_is_y = s.flt(s.fabs(dy), s.float(0.92))
+    var hx = s.select_f(up_is_y, s.float(0.0), s.float(1.0))
+    var hy = s.select_f(up_is_y, s.float(1.0), s.float(0.0))
+    var t_raw = emit_vec3_cross(s, hx, hy, s.float(0.0), dx, dy, dz)
+    var tang = emit_vec3_normalize(s, t_raw[0], t_raw[1], t_raw[2])
+    var bitan = emit_vec3_cross(s, dx, dy, dz, tang[0], tang[1], tang[2])
+    return (tang[0], tang[1], tang[2], bitan[0], bitan[1], bitan[2])
+
+
+def aaa_pathtrace_shader(enable_ray_query: Bool = True) -> List[UInt32]:
+    """Multi-bounce Monte Carlo path tracer (`group = 8 x 8` at native `output_w x output_h`).
+    Push[0]=out_w, Push[1]=out_h, Push[2]=sample_idx, Push[3]=max_bounces,
+    Push[4]=accum_word_off, Push[5]=hist_out_off, Push[6]=reset_accum (0|1), Push[7]=pt_flags."""
+    var dsl = ShaderDsl(
+        MODEL_GL_COMPUTE,
+        group_width=8,
+        group_height=8,
+        push_words=AAA_PUSH_WORDS,
+        enable_bindless=True,
+        enable_ray_query=enable_ray_query,
+         ir_only=False,
+    )
+    ref s = dsl.raw_module()[]
+
+    var b_verts = s.buffer(BIND_AAA_VERTICES)
+    var b_indices = s.buffer(BIND_AAA_INDICES)
+    var b_instances = s.buffer(BIND_AAA_INSTANCES)
+    var b_materials = s.buffer(BIND_AAA_MATERIALS)
+    var b_globals = s.buffer(BIND_AAA_GLOBALS)
+    var b_hdr = s.buffer(BIND_AAA_HDR_OUT)
+    var b_hist = s.buffer(BIND_AAA_HISTORY)
+    var b_clusters = s.buffer(BIND_AAA_CLUSTERS)
+    var b_post = s.buffer(BIND_AAA_POST_SCRATCH)
+    var env_cube = s.sampled_image_2d(BIND_AAA_ENV_CUBE, is_cube=True)
+    var brdf_lut = s.sampled_image_2d(BIND_AAA_BRDF_LUT)
+    var ltc_lut = s.sampled_image_2d(BIND_AAA_LTC_LUT)
+    var bindless_arr = s.bindless_sampled_array_2d(BIND_AAA_BINDLESS_TEX, AAA_MAX_BINDLESS)
+    var tlas_var: UInt32 = 0
+    if enable_ray_query:
+        tlas_var = s.acceleration_structure(BIND_AAA_TLAS)
+
+    var px = s.invocation_axis(0)
+    var py = s.invocation_axis(1)
+    var w_u = s.push_word(0)
+    var h_u = s.push_word(1)
+    var sample_idx = s.push_word(2)
+    var max_bounces = s.umin(s.umax(s.push_word(3), s.uint(1)), s.uint(16))
+    var accum_off = s.push_word(4)
+    var hist_out_off = s.push_word(5)
+    var reset_accum = s.ine(s.push_word(6), s.uint(0))
+    var pt_flags = s.push_word(7)
+    var guide_off = s.push_word(8)
+    s.return_if(s.logical_or(s.uge(px, w_u), s.uge(py, h_u)))
+
+    # Adaptive Welford SEM early-out gate: skip ray loops when `sample_var / fin_cnt < tol^2` (for `n >= 8`)
+    var pix = s.iadd(s.imul(py, w_u), px)
+    var acc_base = s.iadd(accum_off, s.imul(pix, s.uint(UInt32(AAA_PT_ACCUM_WORDS))))
+    var adaptive_on = s.logical_and(
+        s.logical_not(reset_accum),
+        s.ine(s.bit_and(pt_flags, s.uint(UInt32(AAA_PT_FLAG_ADAPTIVE_SEM))), s.uint(0)),
+    )
+    var adaptive_tol = s.load_float(b_globals, s.uint(UInt32(AAA_GLOBALS_PT_ADAPTIVE_TOL_WORD)))
+    var env_alias_off = s.load_word(b_globals, s.uint(UInt32(AAA_GLOBALS_PT_ENV_ALIAS_OFF_WORD)))
+    var sem_converged = s.uvar(s.uint(0))
+    var conv_var_v = s.fvar(s.float(0.0))
+    s.begin_if(s.logical_and(adaptive_on, s.fgt(adaptive_tol, s.float(0.0))))
+    var chk_n = _pt_sanitize_nonneg(s, s.load_float(b_hist, s.iadd(acc_base, s.uint(3))), Float32(1.0e12))
+    s.begin_if(s.fge(chk_n, s.float(8.0)))
+    var chk_m2 = _pt_sanitize_nonneg(s, s.load_float(b_hist, s.iadd(acc_base, s.uint(4))), Float32(1.0e24))
+    var chk_ml = _pt_sanitize_nonneg(s, s.load_float(b_hist, s.iadd(acc_base, s.uint(5))), Float32(1.0e20))
+    var chk_var = s.fdiv(chk_m2, s.fsub(chk_n, s.float(1.0)))
+    var chk_sem2 = s.fdiv(chk_var, chk_n)
+    var tol2 = s.fmul(s.fmul(adaptive_tol, adaptive_tol), s.nmax(s.float(1.0), s.fmul(chk_ml, chk_ml)))
+    s.begin_if(s.flt(chk_sem2, tol2))
+    s.store(sem_converged, s.uint(1))
+    s.store(conv_var_v, chk_var)
+    s.end_if()
+    s.end_if()
+    s.end_if()
+    var demod_albedo = s.ine(s.bit_and(pt_flags, s.uint(UInt32(AAA_PT_FLAG_DEMOD_ALBEDO))), s.uint(0))
+    s.begin_if(s.ine(s.load_u(sem_converged), s.uint(0)))
+    # Resolve accumulated `fin_sum / fin_cnt` from `BIND_AAA_HISTORY` back into `BIND_AAA_HDR_OUT`
+    # so in-place `SotaMlDenoiser` (`PT_DENOISE`) always receives raw converged radiance, never re-filtering prior output!
+    # When `AAA_PT_FLAG_DEMOD_ALBEDO` is set, restore crisp term + albedo from `b_post[1024 + pix * 8]` and demodulate cleanly.
+    var c_sum_r = _pt_sanitize_nonneg(s, s.load_float(b_hist, acc_base), Float32(1.0e24))
+    var c_sum_g = _pt_sanitize_nonneg(s, s.load_float(b_hist, s.iadd(acc_base, s.uint(1))), Float32(1.0e24))
+    var c_sum_b = _pt_sanitize_nonneg(s, s.load_float(b_hist, s.iadd(acc_base, s.uint(2))), Float32(1.0e24))
+    var c_cnt = s.nmax(s.float(1.0), _pt_sanitize_nonneg(s, s.load_float(b_hist, s.iadd(acc_base, s.uint(3))), Float32(1.0e12)))
+    var c_inv = s.fdiv(s.float(1.0), c_cnt)
+    var c_res_r = s.fmul(c_sum_r, c_inv)
+    var c_res_g = s.fmul(c_sum_g, c_inv)
+    var c_res_b = s.fmul(c_sum_b, c_inv)
+    # Read persistent crisp + albedo guides from dedicated `b_hist[guide_off + pix * 6]` (never clobbered by Bloom/post-FX!)
+    var c_crisp_r_v = s.fvar(s.float(0.0)); var c_crisp_g_v = s.fvar(s.float(0.0)); var c_crisp_b_v = s.fvar(s.float(0.0))
+    var c_alb_r_v = s.fvar(s.float(1.0)); var c_alb_g_v = s.fvar(s.float(1.0)); var c_alb_b_v = s.fvar(s.float(1.0))
+    var c_post_b = s.iadd(s.uint(1024), s.imul(pix, s.uint(8)))
+    s.begin_if(s.ine(guide_off, s.uint(0)))
+    var c_gb = s.iadd(guide_off, s.imul(pix, s.uint(6)))
+    s.store(c_crisp_r_v, s.load_float(b_hist, c_gb))
+    s.store(c_crisp_g_v, s.load_float(b_hist, s.iadd(c_gb, s.uint(1))))
+    s.store(c_crisp_b_v, s.load_float(b_hist, s.iadd(c_gb, s.uint(2))))
+    s.store(c_alb_r_v, s.nmax(s.float(0.03), s.load_float(b_hist, s.iadd(c_gb, s.uint(3)))))
+    s.store(c_alb_g_v, s.nmax(s.float(0.03), s.load_float(b_hist, s.iadd(c_gb, s.uint(4)))))
+    s.store(c_alb_b_v, s.nmax(s.float(0.03), s.load_float(b_hist, s.iadd(c_gb, s.uint(5)))))
+    # Re-populate `b_post[1024 + pix * 8]` for this frame's `SotaMlDenoiser` pass
+    s.store_float(b_post, c_post_b, s.load_f(c_crisp_r_v))
+    s.store_float(b_post, s.iadd(c_post_b, s.uint(1)), s.load_f(c_crisp_g_v))
+    s.store_float(b_post, s.iadd(c_post_b, s.uint(2)), s.load_f(c_crisp_b_v))
+    s.store_float(b_post, s.iadd(c_post_b, s.uint(3)), s.load_f(c_alb_r_v))
+    s.store_float(b_post, s.iadd(c_post_b, s.uint(4)), s.load_f(c_alb_g_v))
+    s.store_float(b_post, s.iadd(c_post_b, s.uint(5)), s.load_f(c_alb_b_v))
+    s.store_float(b_post, s.iadd(c_post_b, s.uint(6)), s.float(0.0))
+    s.store_float(b_post, s.iadd(c_post_b, s.uint(7)), s.float(0.0))
+    s.begin_else()
+    s.store(c_crisp_r_v, s.load_float(b_post, c_post_b))
+    s.store(c_crisp_g_v, s.load_float(b_post, s.iadd(c_post_b, s.uint(1))))
+    s.store(c_crisp_b_v, s.load_float(b_post, s.iadd(c_post_b, s.uint(2))))
+    s.store(c_alb_r_v, s.nmax(s.float(0.03), s.load_float(b_post, s.iadd(c_post_b, s.uint(3)))))
+    s.store(c_alb_g_v, s.nmax(s.float(0.03), s.load_float(b_post, s.iadd(c_post_b, s.uint(4)))))
+    s.store(c_alb_b_v, s.nmax(s.float(0.03), s.load_float(b_post, s.iadd(c_post_b, s.uint(5)))))
+    s.end_if()
+    var c_out_r = s.select_f(demod_albedo, s.fdiv(s.nmax(s.float(0.0), s.fsub(c_res_r, s.load_f(c_crisp_r_v))), s.load_f(c_alb_r_v)), c_res_r)
+    var c_out_g = s.select_f(demod_albedo, s.fdiv(s.nmax(s.float(0.0), s.fsub(c_res_g, s.load_f(c_crisp_g_v))), s.load_f(c_alb_g_v)), c_res_g)
+    var c_out_b = s.select_f(demod_albedo, s.fdiv(s.nmax(s.float(0.0), s.fsub(c_res_b, s.load_f(c_crisp_b_v))), s.load_f(c_alb_b_v)), c_res_b)
+    var c_hdr_b = s.imul(pix, s.uint(8))
+    s.store_float(b_hdr, c_hdr_b, c_out_r)
+    s.store_float(b_hdr, s.iadd(c_hdr_b, s.uint(1)), c_out_g)
+    s.store_float(b_hdr, s.iadd(c_hdr_b, s.uint(2)), c_out_b)
+    s.store_float(b_hdr, s.iadd(c_hdr_b, s.uint(4)), s.load_f(conv_var_v))
+    var c_hout = s.iadd(hist_out_off, s.imul(pix, s.uint(4)))
+    s.store_float(b_hist, c_hout, c_res_r)
+    s.store_float(b_hist, s.iadd(c_hout, s.uint(1)), c_res_g)
+    s.store_float(b_hist, s.iadd(c_hout, s.uint(2)), c_res_b)
+    s.end_if()
+    s.return_if(s.ine(s.load_u(sem_converged), s.uint(0)))
+
+    var fw = s.float_from_uint(w_u)
+    var fh = s.float_from_uint(h_u)
+
+    # Independent pixel + sample PRNG initialization (2 warm-up hashes to avoid pixel correlation)
+    var s0 = s.bit_xor(
+        s.iadd(s.imul(px, s.uint(1973)), s.imul(py, s.uint(9277))),
+        s.iadd(s.imul(sample_idx, s.uint(26699)), s.uint(0x9E3779B9)),
+    )
+    var rng = s.uvar(s.bit_or(s0, s.uint(1)))
+    _ = _pt_rand_f01(s, rng)
+    _ = _pt_rand_f01(s, rng)
+
+    # Load current camera basis (`b_globals[32..46]`)
+    var cpos_x = s.fvar(s.load_float(b_globals, s.uint(32)))
+    var cpos_y = s.fvar(s.load_float(b_globals, s.uint(33)))
+    var cpos_z = s.fvar(s.load_float(b_globals, s.uint(34)))
+    var cfwd_x = s.fvar(s.load_float(b_globals, s.uint(36)))
+    var cfwd_y = s.fvar(s.load_float(b_globals, s.uint(37)))
+    var cfwd_z = s.fvar(s.load_float(b_globals, s.uint(38)))
+    var tan_x_v = s.fvar(s.load_float(b_globals, s.uint(39)))
+    var crgt_x = s.fvar(s.load_float(b_globals, s.uint(40)))
+    var crgt_y = s.fvar(s.load_float(b_globals, s.uint(41)))
+    var crgt_z = s.fvar(s.load_float(b_globals, s.uint(42)))
+    var tan_y_v = s.fvar(s.load_float(b_globals, s.uint(43)))
+    var cup_x = s.fvar(s.load_float(b_globals, s.uint(44)))
+    var cup_y = s.fvar(s.load_float(b_globals, s.uint(45)))
+    var cup_z = s.fvar(s.load_float(b_globals, s.uint(46)))
+
+    # Optional single-frame camera shutter interpolation (`prev_cam` `[520..535]` -> `cur_cam`)
+    var shutter_interp = s.ine(s.bit_and(pt_flags, s.uint(UInt32(AAA_PT_FLAG_CAM_SHUTTER_INTERP))), s.uint(0))
+    var shutter_frac = s.load_float(b_globals, s.uint(UInt32(AAA_GLOBALS_PT_SHUTTER_FRAC_WORD)))
+    s.begin_if(s.logical_and(shutter_interp, s.fgt(shutter_frac, s.float(1.0e-5))))
+    var u_sh = _pt_rand_f01(s, rng)
+    var tau = s.nclamp(s.fsub(s.float(1.0), s.fmul(u_sh, shutter_frac)), s.float(0.0), s.float(1.0))
+    var pbase = UInt32(AAA_GLOBALS_PT_PREV_CAM_WORD)
+    var px0 = s.load_float(b_globals, s.uint(pbase + 0))
+    var py0 = s.load_float(b_globals, s.uint(pbase + 1))
+    var pz0 = s.load_float(b_globals, s.uint(pbase + 2))
+    var fx0 = s.load_float(b_globals, s.uint(pbase + 4))
+    var fy0 = s.load_float(b_globals, s.uint(pbase + 5))
+    var fz0 = s.load_float(b_globals, s.uint(pbase + 6))
+    var tx0 = s.load_float(b_globals, s.uint(pbase + 7))
+    var rx0 = s.load_float(b_globals, s.uint(pbase + 8))
+    var ry0 = s.load_float(b_globals, s.uint(pbase + 9))
+    var rz0 = s.load_float(b_globals, s.uint(pbase + 10))
+    var ty0 = s.load_float(b_globals, s.uint(pbase + 11))
+    var ux0 = s.load_float(b_globals, s.uint(pbase + 12))
+    var uy0 = s.load_float(b_globals, s.uint(pbase + 13))
+    var uz0 = s.load_float(b_globals, s.uint(pbase + 14))
+    s.store(cpos_x, s.fma(s.fsub(s.load_f(cpos_x), px0), tau, px0))
+    s.store(cpos_y, s.fma(s.fsub(s.load_f(cpos_y), py0), tau, py0))
+    s.store(cpos_z, s.fma(s.fsub(s.load_f(cpos_z), pz0), tau, pz0))
+    var f_i = emit_vec3_normalize(
+        s,
+        s.fma(s.fsub(s.load_f(cfwd_x), fx0), tau, fx0),
+        s.fma(s.fsub(s.load_f(cfwd_y), fy0), tau, fy0),
+        s.fma(s.fsub(s.load_f(cfwd_z), fz0), tau, fz0),
+    )
+    var r_i = emit_vec3_normalize(
+        s,
+        s.fma(s.fsub(s.load_f(crgt_x), rx0), tau, rx0),
+        s.fma(s.fsub(s.load_f(crgt_y), ry0), tau, ry0),
+        s.fma(s.fsub(s.load_f(crgt_z), rz0), tau, rz0),
+    )
+    var u_i = emit_vec3_normalize(
+        s,
+        s.fma(s.fsub(s.load_f(cup_x), ux0), tau, ux0),
+        s.fma(s.fsub(s.load_f(cup_y), uy0), tau, uy0),
+        s.fma(s.fsub(s.load_f(cup_z), uz0), tau, uz0),
+    )
+    s.store(cfwd_x, f_i[0]); s.store(cfwd_y, f_i[1]); s.store(cfwd_z, f_i[2])
+    s.store(crgt_x, r_i[0]); s.store(crgt_y, r_i[1]); s.store(crgt_z, r_i[2])
+    s.store(cup_x, u_i[0]); s.store(cup_y, u_i[1]); s.store(cup_z, u_i[2])
+    s.store(tan_x_v, s.fma(s.fsub(s.load_f(tan_x_v), tx0), tau, tx0))
+    s.store(tan_y_v, s.fma(s.fsub(s.load_f(tan_y_v), ty0), tau, ty0))
+    s.end_if()
+
+    var cam_px = s.load_f(cpos_x); var cam_py = s.load_f(cpos_y); var cam_pz = s.load_f(cpos_z)
+    var fwd_x = s.load_f(cfwd_x); var fwd_y = s.load_f(cfwd_y); var fwd_z = s.load_f(cfwd_z)
+    var rgt_x = s.load_f(crgt_x); var rgt_y = s.load_f(crgt_y); var rgt_z = s.load_f(crgt_z)
+    var up_x = s.load_f(cup_x); var up_y = s.load_f(cup_y); var up_z = s.load_f(cup_z)
+    var tan_x = s.load_f(tan_x_v); var tan_y = s.load_f(tan_y_v)
+
+    # Sub-pixel stratified/PCG jitter (Y-sign matches `emit_pixel_camera_ray` in `aaa_rt_shadow.mojo`)
+    var jx = _pt_rand_f01(s, rng)
+    var jy = _pt_rand_f01(s, rng)
+    var fx_p = s.fadd(s.float_from_uint(px), jx)
+    var fy_p = s.fadd(s.float_from_uint(py), jy)
+    var ndc_x = s.fsub(s.fmul(s.fdiv(fx_p, fw), s.float(2.0)), s.float(1.0))
+    var ndc_y = s.fsub(s.float(1.0), s.fmul(s.fdiv(fy_p, fh), s.float(2.0)))
+
+    var ortho_h = s.load_float(b_globals, s.uint(UInt32(AAA_ORTHO_HEIGHT_WORD)))
+    var is_ortho = s.fgt(ortho_h, s.float(0.0))
+    var x_off = s.fmul(ndc_x, tan_x)
+    var y_off = s.fmul(ndc_y, tan_y)
+    var d_pin = emit_vec3_normalize(
+        s,
+        s.fma(rgt_x, x_off, s.fma(up_x, y_off, fwd_x)),
+        s.fma(rgt_y, x_off, s.fma(up_y, y_off, fwd_y)),
+        s.fma(rgt_z, x_off, s.fma(up_z, y_off, fwd_z)),
+    )
+
+    var ro_x = s.fvar(s.select_f(is_ortho, s.fma(rgt_x, x_off, s.fma(up_x, y_off, cam_px)), cam_px))
+    var ro_y = s.fvar(s.select_f(is_ortho, s.fma(rgt_y, x_off, s.fma(up_y, y_off, cam_py)), cam_py))
+    var ro_z = s.fvar(s.select_f(is_ortho, s.fma(rgt_z, x_off, s.fma(up_z, y_off, cam_pz)), cam_pz))
+    var rd_x = s.fvar(s.select_f(is_ortho, fwd_x, d_pin[0]))
+    var rd_y = s.fvar(s.select_f(is_ortho, fwd_y, d_pin[1]))
+    var rd_z = s.fvar(s.select_f(is_ortho, fwd_z, d_pin[2]))
+
+    # Physical thin-lens aperture sampling (Shirley-Chiu concentric unit disk)
+    var lens_r = s.load_float(b_globals, s.uint(UInt32(AAA_GLOBALS_PT_LENS_RADIUS_WORD)))
+    var focus_d = s.load_float(b_globals, s.uint(UInt32(AAA_GLOBALS_PT_FOCUS_DIST_WORD)))
+    var dof_on = s.logical_and(
+        s.logical_not(is_ortho),
+        s.logical_and(s.fgt(lens_r, s.float(1.0e-6)), s.fgt(focus_d, s.float(0.05))),
+    )
+    s.begin_if(dof_on)
+    var u_dk0 = _pt_rand_f01(s, rng)
+    var u_dk1 = _pt_rand_f01(s, rng)
+    var sx_d = s.fma(u_dk0, s.float(2.0), s.float(-1.0))
+    var sy_d = s.fma(u_dk1, s.float(2.0), s.float(-1.0))
+    var ax_d = s.fabs(sx_d)
+    var ay_d = s.fabs(sy_d)
+    var tiny_d = s.logical_and(s.flt(ax_d, s.float(1.0e-6)), s.flt(ay_d, s.float(1.0e-6)))
+    var x_dom = s.fgt(ax_d, ay_d)
+    var safe_sx = s.select_f(s.flt(ax_d, s.float(1.0e-6)), s.float(1.0), sx_d)
+    var safe_sy = s.select_f(s.flt(ay_d, s.float(1.0e-6)), s.float(1.0), sy_d)
+    var r_dk = s.select_f(tiny_d, s.float(0.0), s.select_f(x_dom, sx_d, sy_d))
+    var th_x = s.fmul(s.float(0.78539816), s.fdiv(sy_d, safe_sx))
+    var th_y = s.fsub(s.float(1.57079633), s.fmul(s.float(0.78539816), s.fdiv(sx_d, safe_sy)))
+    var th_dk = s.select_f(x_dom, th_x, th_y)
+    var disk_x = s.fmul(s.fmul(r_dk, s.fcos(th_dk)), lens_r)
+    var disk_y = s.fmul(s.fmul(r_dk, s.fsin(th_dk)), lens_r)
+
+    var cos_foc = s.nmax(s.float(1.0e-4), emit_vec3_dot(s, d_pin[0], d_pin[1], d_pin[2], fwd_x, fwd_y, fwd_z))
+    var t_focus = s.fdiv(focus_d, cos_foc)
+    var pf_x = s.fma(d_pin[0], t_focus, cam_px)
+    var pf_y = s.fma(d_pin[1], t_focus, cam_py)
+    var pf_z = s.fma(d_pin[2], t_focus, cam_pz)
+
+    var ap_x = s.fma(rgt_x, disk_x, s.fma(up_x, disk_y, cam_px))
+    var ap_y = s.fma(rgt_y, disk_x, s.fma(up_y, disk_y, cam_py))
+    var ap_z = s.fma(rgt_z, disk_x, s.fma(up_z, disk_y, cam_pz))
+    var rd_dof = emit_vec3_normalize(s, s.fsub(pf_x, ap_x), s.fsub(pf_y, ap_y), s.fsub(pf_z, ap_z))
+    s.store(ro_x, ap_x); s.store(ro_y, ap_y); s.store(ro_z, ap_z)
+    s.store(rd_x, rd_dof[0]); s.store(rd_y, rd_dof[1]); s.store(rd_z, rd_dof[2])
+    s.end_if()
+
+    # Path state
+    var far_z = s.nmax(s.float(1.0), s.load_float(b_globals, s.uint(UInt32(AAA_CAMERA_FAR_WORD))))
+    var tp_r = s.fvar(s.float(1.0))
+    var tp_g = s.fvar(s.float(1.0))
+    var tp_b = s.fvar(s.float(1.0))
+    var rad_r = s.fvar(s.float(0.0))
+    var rad_g = s.fvar(s.float(0.0))
+    var rad_b = s.fvar(s.float(0.0))
+    var prim_t = s.fvar(far_z)
+    var prim_hit = s.uvar(s.uint(0))
+    var prim_hx = s.fvar(s.float(0.0))
+    var prim_hy = s.fvar(s.float(0.0))
+    var prim_hz = s.fvar(s.float(0.0))
+    var prim_nx = s.fvar(s.float(0.0))
+    var prim_ny = s.fvar(s.float(1.0))
+    var prim_nz = s.fvar(s.float(0.0))
+    var prim_alb_r = s.fvar(s.float(1.0))
+    var prim_alb_g = s.fvar(s.float(1.0))
+    var prim_alb_b = s.fvar(s.float(1.0))
+    var prim_crisp_r = s.fvar(s.float(0.0))
+    var prim_crisp_g = s.fvar(s.float(0.0))
+    var prim_crisp_b = s.fvar(s.float(0.0))
+    var prim_rough = s.fvar(s.float(0.5))
+    var cam_dist = s.fvar(s.float(0.0))
+    var ray_rough_a = s.fvar(s.float(0.0))
+    var prev_bsdf_pdf = s.fvar(s.float(1.0))
+    var prev_was_delta = s.uvar(s.uint(1))
+
+    var sun_x = s.load_float(b_globals, s.uint(48))
+    var sun_y = s.load_float(b_globals, s.uint(49))
+    var sun_z = s.load_float(b_globals, s.uint(50))
+    var sun_ang_r = s.load_float(b_globals, s.uint(51))
+    var sun_r = s.load_float(b_globals, s.uint(52))
+    var sun_g = s.load_float(b_globals, s.uint(53))
+    var sun_b = s.load_float(b_globals, s.uint(54))
+    var ibl_int = s.load_float(b_globals, s.uint(55))
+    var firefly_clamp = s.load_float(b_globals, s.uint(UInt32(AAA_GLOBALS_PT_FIREFLY_CLAMP_WORD)))
+    var has_tlas = s.ine(s.bit_and(pt_flags, s.uint(UInt32(AAA_PT_FLAG_HAS_TLAS))), s.uint(0))
+    var n_lights = s.load_word(b_clusters, s.uint(0))
+
+    var bounce = s.uvar(s.uint(0))
+    s.begin_loop()
+    var b_cur = s.load_u(bounce)
+    s.break_if(s.uge(b_cur, max_bounces))
+
+    var cur_ox = s.load_f(ro_x); var cur_oy = s.load_f(ro_y); var cur_oz = s.load_f(ro_z)
+    var cur_dx = s.load_f(rd_x); var cur_dy = s.load_f(rd_y); var cur_dz = s.load_f(rd_z)
+
+    var hit_flag = s.uvar(s.uint(0))
+    var g_t = s.fvar(far_z)
+    var g_px = s.fvar(s.float(0.0)); var g_py = s.fvar(s.float(0.0)); var g_pz = s.fvar(s.float(0.0))
+    var g_nx = s.fvar(s.float(0.0)); var g_ny = s.fvar(s.float(1.0)); var g_nz = s.fvar(s.float(0.0))
+    var g_gnx = s.fvar(s.float(0.0)); var g_gny = s.fvar(s.float(1.0)); var g_gnz = s.fvar(s.float(0.0))
+    var g_ff = s.uvar(s.uint(1))
+    var g_w39 = s.uvar(s.uint(0))
+    var g_mat = s.uvar(s.uint(0))
+    var g_ar = s.fvar(s.float(0.0)); var g_ag = s.fvar(s.float(0.0)); var g_ab = s.fvar(s.float(0.0))
+    var g_rough = s.fvar(s.float(0.5))
+    var g_metal = s.fvar(s.float(0.0))
+    var g_er = s.fvar(s.float(0.0)); var g_eg = s.fvar(s.float(0.0)); var g_eb = s.fvar(s.float(0.0))
+    var g_cc = s.fvar(s.float(0.0)); var g_ccr = s.fvar(s.float(0.08))
+    var g_shr = s.fvar(s.float(0.0)); var g_shg = s.fvar(s.float(0.0)); var g_shb = s.fvar(s.float(0.0))
+    var g_sh_rgh = s.fvar(s.float(0.5))
+    var g_sssr = s.fvar(s.float(0.0)); var g_sssg = s.fvar(s.float(0.0)); var g_sssb = s.fvar(s.float(0.0))
+    var g_unlit = s.uvar(s.uint(0))
+
+    if enable_ray_query:
+        s.begin_if(has_tlas)
+        var gh = emit_rt_trace_and_unpack_gbuffer_hit(
+            s,
+            tlas_var,
+            b_verts,
+            b_indices,
+            b_instances,
+            b_materials,
+            b_globals,
+            bindless_arr,
+            cur_ox, cur_oy, cur_oz,
+            cur_dx, cur_dy, cur_dz,
+            s.float(0.001),
+            s.float(10000.0),
+            s.load_f(cam_dist),
+            s.load_f(ray_rough_a),
+            cull_mask=UInt32(0xFF),
+        )
+        s.store(hit_flag, gh.hit)
+        s.store(g_t, gh.t_hit)
+        s.store(g_px, gh.px); s.store(g_py, gh.py); s.store(g_pz, gh.pz)
+        s.store(g_nx, gh.nx); s.store(g_ny, gh.ny); s.store(g_nz, gh.nz)
+        s.store(g_gnx, gh.gnx); s.store(g_gny, gh.gny); s.store(g_gnz, gh.gnz)
+        s.store(g_ff, gh.front_face)
+        s.store(g_w39, gh.inst_w39)
+        s.store(g_mat, gh.mat_id)
+        s.store(g_ar, gh.alb_r); s.store(g_ag, gh.alb_g); s.store(g_ab, gh.alb_b)
+        s.store(g_rough, gh.rough)
+        s.store(g_metal, gh.metal)
+        s.store(g_er, gh.em_r); s.store(g_eg, gh.em_g); s.store(g_eb, gh.em_b)
+        s.store(g_cc, gh.clearcoat); s.store(g_ccr, gh.clearcoat_rough)
+        s.store(g_shr, gh.sheen_r); s.store(g_shg, gh.sheen_g); s.store(g_shb, gh.sheen_b)
+        s.store(g_sh_rgh, gh.sheen_rough)
+        s.store(g_sssr, gh.sss_r); s.store(g_sssg, gh.sss_g); s.store(g_sssb, gh.sss_b)
+        s.store(g_unlit, gh.is_unlit)
+        s.end_if()
+
+    # Miss Branch -> Solid background (primary) or HDRI / Bruneton Sky + 3D Nubis Clouds
+    s.begin_if(s.ieq(s.load_u(hit_flag), s.uint(0)))
+    var bg_word = s.load_float(b_globals, s.uint(UInt32(AAA_BACKGROUND_WORD)))
+    var use_solid_bg = s.logical_and(s.ieq(b_cur, s.uint(0)), s.flt(bg_word, s.float(0.0)))
+    var miss_r = s.fvar(s.float(0.0))
+    var miss_g = s.fvar(s.float(0.0))
+    var miss_b = s.fvar(s.float(0.0))
+    s.begin_if(use_solid_bg)
+    var sb_col = emit_background_color(s, b_globals, (s.float(0.0), s.float(0.0), s.float(0.0)))
+    s.store(miss_r, sb_col[0])
+    s.store(miss_g, sb_col[1])
+    s.store(miss_b, sb_col[2])
+    s.begin_else()
+    var env_s = s.sample_cube_lod(env_cube, s.vec3(cur_dx, cur_dy, cur_dz), s.float(0.0))
+    var pref_r = s.fmul(s.extract_f(env_s, 0), ibl_int)
+    var pref_g = s.fmul(s.extract_f(env_s, 1), ibl_int)
+    var pref_b = s.fmul(s.extract_f(env_s, 2), ibl_int)
+    var sky_col = emit_sota_sky_and_clouds_for_ray_spv(
+        s,
+        b_globals,
+        b_hist,
+        env_cube,
+        bindless_arr,
+        cur_ox, cur_oy, cur_oz,
+        cur_dx, cur_dy, cur_dz,
+        fh,
+        pref_r, pref_g, pref_b,
+        s.float(0.0),
+        cloud_steps=8,
+    )
+    var sr_c = _pt_sanitize_nonneg(s, sky_col[0])
+    var sg_c = _pt_sanitize_nonneg(s, sky_col[1])
+    var sb_c = _pt_sanitize_nonneg(s, sky_col[2])
+    s.begin_if(s.logical_and(s.ine(b_cur, s.uint(0)), s.fgt(firefly_clamp, s.float(0.0))))
+    s.store(miss_r, s.nmin(sr_c, firefly_clamp))
+    s.store(miss_g, s.nmin(sg_c, firefly_clamp))
+    s.store(miss_b, s.nmin(sb_c, firefly_clamp))
+    s.begin_else()
+    s.store(miss_r, sr_c)
+    s.store(miss_g, sg_c)
+    s.store(miss_b, sb_c)
+    s.end_if()
+    s.end_if()
+
+    # Power-heuristic Veach MIS against precomputed 64x32 HDRI Vose Alias Table on non-delta indirect bounces
+    var miss_mis = s.fvar(s.float(1.0))
+    s.begin_if(s.logical_and(s.ine(b_cur, s.uint(0)), s.logical_and(s.ieq(s.load_u(prev_was_delta), s.uint(0)), s.fgt(ibl_int, s.float(1.0e-4)))))
+    var pdf_env = _pt_env_alias_pdf(s, b_hist, env_alias_off, cur_dx, cur_dy, cur_dz)
+    s.store(miss_mis, _pt_mis_power2(s, s.load_f(prev_bsdf_pdf), pdf_env))
+    s.end_if()
+    var mw_f = s.load_f(miss_mis)
+    s.store(rad_r, s.fma(s.fmul(s.load_f(tp_r), mw_f), s.load_f(miss_r), s.load_f(rad_r)))
+    s.store(rad_g, s.fma(s.fmul(s.load_f(tp_g), mw_f), s.load_f(miss_g), s.load_f(rad_g)))
+    s.store(rad_b, s.fma(s.fmul(s.load_f(tp_b), mw_f), s.load_f(miss_b), s.load_f(rad_b)))
+    s.break_if(s.ieq(s.uint(1), s.uint(1)))
+    s.end_if()
+
+    # Hit Branch
+    var h_t = s.load_f(g_t)
+    var hx = s.load_f(g_px); var hy = s.load_f(g_py); var hz = s.load_f(g_pz)
+    var nx = s.load_f(g_nx); var ny = s.load_f(g_ny); var nz = s.load_f(g_nz)
+    var gnx = s.load_f(g_gnx); var gny = s.load_f(g_gny); var gnz = s.load_f(g_gnz)
+    var alb_r = s.load_f(g_ar); var alb_g = s.load_f(g_ag); var alb_b = s.load_f(g_ab)
+    var rough = s.load_f(g_rough)
+    var metal = s.load_f(g_metal)
+    var em_r = s.load_f(g_er); var em_g = s.load_f(g_eg); var em_b = s.load_f(g_eb)
+
+    s.begin_if(s.ieq(b_cur, s.uint(0)))
+    s.store(prim_t, h_t)
+    s.store(prim_hit, s.uint(1))
+    s.store(prim_hx, hx)
+    s.store(prim_hy, hy)
+    s.store(prim_hz, hz)
+    s.store(prim_nx, nx)
+    s.store(prim_ny, ny)
+    s.store(prim_nz, nz)
+    var is_prim_glass = s.ine(s.bit_and(s.load_u(g_w39), s.uint(AAA_INSTANCE_GLASS_BIT)), s.uint(0))
+    var is_prim_unlit = s.ine(s.load_u(g_unlit), s.uint(0))
+    var is_prim_mirror = s.logical_and(s.fgt(metal, s.float(0.85)), s.flt(rough, s.float(0.12)))
+    var skip_demod = s.logical_or(s.logical_or(is_prim_glass, is_prim_unlit), is_prim_mirror)
+    # Split diffuse + specular demodulation weight (`(1 - metal) * alb + F0`, #013):
+    # prevents metallic/glossy specular radiance from blowing up when divided by near-zero diffuse albedo!
+    var p_one_m_met = s.fsub(s.float(1.0), metal)
+    var p_f0_r = s.fma(s.fsub(alb_r, s.float(0.04)), metal, s.float(0.04))
+    var p_f0_g = s.fma(s.fsub(alb_g, s.float(0.04)), metal, s.float(0.04))
+    var p_f0_b = s.fma(s.fsub(alb_b, s.float(0.04)), metal, s.float(0.04))
+    var dem_r = s.nmax(s.float(0.03), s.fma(p_one_m_met, alb_r, p_f0_r))
+    var dem_g = s.nmax(s.float(0.03), s.fma(p_one_m_met, alb_g, p_f0_g))
+    var dem_b = s.nmax(s.float(0.03), s.fma(p_one_m_met, alb_b, p_f0_b))
+    s.store(prim_alb_r, s.select_f(skip_demod, s.float(1.0), dem_r))
+    s.store(prim_alb_g, s.select_f(skip_demod, s.float(1.0), dem_g))
+    s.store(prim_alb_b, s.select_f(skip_demod, s.float(1.0), dem_b))
+    # Preserve crisp primary emission & unlit surfaces outside the spatial denoiser filter
+    s.store(prim_crisp_r, s.select_f(is_prim_unlit, s.fadd(em_r, alb_r), em_r))
+    s.store(prim_crisp_g, s.select_f(is_prim_unlit, s.fadd(em_g, alb_g), em_g))
+    s.store(prim_crisp_b, s.select_f(is_prim_unlit, s.fadd(em_b, alb_b), em_b))
+    s.store(prim_rough, s.nclamp(rough, s.float(0.02), s.float(1.0)))
+    s.end_if()
+    s.store(cam_dist, s.fadd(s.load_f(cam_dist), h_t))
+
+    # Emissive contribution
+    s.store(rad_r, s.fma(s.load_f(tp_r), em_r, s.load_f(rad_r)))
+    s.store(rad_g, s.fma(s.load_f(tp_g), em_g, s.load_f(rad_g)))
+    s.store(rad_b, s.fma(s.load_f(tp_b), em_b, s.load_f(rad_b)))
+
+    # Unlit materials terminate cleanly with albedo
+    s.begin_if(s.ine(s.load_u(g_unlit), s.uint(0)))
+    s.store(rad_r, s.fma(s.load_f(tp_r), alb_r, s.load_f(rad_r)))
+    s.store(rad_g, s.fma(s.load_f(tp_g), alb_g, s.load_f(rad_g)))
+    s.store(rad_b, s.fma(s.load_f(tp_b), alb_b, s.load_f(rad_b)))
+    s.break_if(s.ieq(s.uint(1), s.uint(1)))
+    s.end_if()
+
+    # Check Glass / Dielectric Material (`AAA_INSTANCE_GLASS_BIT`)
+    var is_glass = s.ine(s.bit_and(s.load_u(g_w39), s.uint(AAA_INSTANCE_GLASS_BIT)), s.uint(0))
+    var handled_glass = s.uvar(s.uint(0))
+    s.begin_if(is_glass)
+    var mat_id = s.load_u(g_mat)
+    var n_glass = s.umin(s.load_word(b_globals, s.uint(UInt32(AAA_GLOBALS_GLASS_COUNT_WORD))), s.uint(UInt32(AAA_MAX_GLASS_MATERIALS)))
+    var g_entry = s.uvar(s.uint(0xFFFFFFFF))
+    var gi_v = s.uvar(s.uint(0))
+    s.begin_loop()
+    var gi = s.load_u(gi_v)
+    s.break_if(s.uge(gi, n_glass))
+    var e_off = s.iadd(s.uint(UInt32(AAA_GLOBALS_GLASS_TABLE_WORD)), s.imul(gi, s.uint(UInt32(AAA_GLASS_ENTRY_WORDS))))
+    s.begin_if(s.ieq(s.load_word(b_globals, e_off), mat_id))
+    s.store(g_entry, e_off)
+    s.break_if(s.ieq(s.uint(1), s.uint(1)))
+    s.end_if()
+    s.store(gi_v, s.iadd(gi, s.uint(1)))
+    s.end_loop()
+
+    var e_base = s.load_u(g_entry)
+    s.begin_if(s.ine(e_base, s.uint(0xFFFFFFFF)))
+    s.store(handled_glass, s.uint(1))
+    var ior = s.nmax(s.float(1.0), s.load_float(b_globals, s.iadd(e_base, s.uint(1))))
+    var tint_r = s.load_float(b_globals, s.iadd(e_base, s.uint(2)))
+    var tint_g = s.load_float(b_globals, s.iadd(e_base, s.uint(3)))
+    var tint_b = s.load_float(b_globals, s.iadd(e_base, s.uint(4)))
+    var density = s.load_float(b_globals, s.iadd(e_base, s.uint(6)))
+    var glass_rough = s.load_float(b_globals, s.iadd(e_base, s.uint(7)))
+
+    var entering = s.ine(s.load_u(g_ff), s.uint(0))
+    # Beer-Lambert volumetric absorption on exit segments (or surface tint on thin zero-density sheets)
+    s.begin_if(s.logical_not(entering))
+    var thick = s.fmul(h_t, density)
+    var thin_sh = s.fle(thick, s.float(1.0e-5))
+    var tr_r = s.select_f(thin_sh, tint_r, s.exp2(s.fmul(s.log2(s.nmax(tint_r, s.float(1.0e-3))), thick)))
+    var tr_g = s.select_f(thin_sh, tint_g, s.exp2(s.fmul(s.log2(s.nmax(tint_g, s.float(1.0e-3))), thick)))
+    var tr_b = s.select_f(thin_sh, tint_b, s.exp2(s.fmul(s.log2(s.nmax(tint_b, s.float(1.0e-3))), thick)))
+    s.store(tp_r, s.fmul(s.load_f(tp_r), tr_r))
+    s.store(tp_g, s.fmul(s.load_f(tp_g), tr_g))
+    s.store(tp_b, s.fmul(s.load_f(tp_b), tr_b))
+    s.end_if()
+
+    var eta = s.select_f(entering, s.fdiv(s.float(1.0), ior), ior)
+    var cos_i = s.nclamp(s.fneg(emit_vec3_dot(s, cur_dx, cur_dy, cur_dz, nx, ny, nz)), s.float(0.0), s.float(1.0))
+    var r0_d = s.fdiv(s.fsub(ior, s.float(1.0)), s.fadd(ior, s.float(1.0)))
+    var f0_d = s.fmul(r0_d, r0_d)
+    var om_d = s.fsub(s.float(1.0), cos_i)
+    var om2_d = s.fmul(om_d, om_d)
+    var fres_d = s.fma(s.fsub(s.float(1.0), f0_d), s.fmul(s.fmul(om2_d, om2_d), om_d), f0_d)
+
+    var sin2_t = s.fmul(s.fmul(eta, eta), s.nmax(s.float(0.0), s.fsub(s.float(1.0), s.fmul(cos_i, cos_i))))
+    var k_snell = s.fsub(s.float(1.0), sin2_t)
+    var is_tir = s.flt(k_snell, s.float(0.0))
+    var u_fres = _pt_rand_f01(s, rng)
+    var do_refl = s.logical_or(is_tir, s.flt(u_fres, fres_d))
+
+    var eps_g = s.float(0.002)
+    s.begin_if(do_refl)
+    var two_ci = s.fmul(s.float(2.0), cos_i)
+    var rr_d = emit_vec3_normalize(
+        s,
+        s.fma(nx, two_ci, cur_dx),
+        s.fma(ny, two_ci, cur_dy),
+        s.fma(nz, two_ci, cur_dz),
+    )
+    s.store(ro_x, s.fma(gnx, eps_g, hx))
+    s.store(ro_y, s.fma(gny, eps_g, hy))
+    s.store(ro_z, s.fma(gnz, eps_g, hz))
+    s.store(rd_x, rr_d[0]); s.store(rd_y, rr_d[1]); s.store(rd_z, rr_d[2])
+    s.begin_else()
+    var sq_k = s.fsqrt(s.nmax(s.float(0.0), k_snell))
+    var n_scale = s.fsub(s.fmul(eta, cos_i), sq_k)
+    var rt_d = emit_vec3_normalize(
+        s,
+        s.fma(cur_dx, eta, s.fmul(nx, n_scale)),
+        s.fma(cur_dy, eta, s.fmul(ny, n_scale)),
+        s.fma(cur_dz, eta, s.fmul(nz, n_scale)),
+    )
+    s.store(ro_x, s.fsub(hx, s.fmul(gnx, eps_g)))
+    s.store(ro_y, s.fsub(hy, s.fmul(gny, eps_g)))
+    s.store(ro_z, s.fsub(hz, s.fmul(gnz, eps_g)))
+    s.store(rd_x, rt_d[0]); s.store(rd_y, rt_d[1]); s.store(rd_z, rt_d[2])
+    s.end_if()
+    s.store(ray_rough_a, s.nmax(s.load_f(ray_rough_a), s.fmul(glass_rough, glass_rough)))
+    s.store(prev_was_delta, s.uint(1))
+    s.end_if()
+    s.end_if()
+
+    s.begin_if(s.ieq(s.load_u(handled_glass), s.uint(0)))
+
+    # Standard Opaque/Multi-Lobe PBR Hit
+    var vx = s.fneg(cur_dx)
+    var vy = s.fneg(cur_dy)
+    var vz = s.fneg(cur_dz)
+    var ndotv = s.nmax(s.float(1.0e-4), emit_vec3_dot(s, nx, ny, nz, vx, vy, vz))
+    var one_m_met = s.fsub(s.float(1.0), metal)
+    var f0_r = s.fma(s.float(0.04), one_m_met, s.fmul(alb_r, metal))
+    var f0_g = s.fma(s.float(0.04), one_m_met, s.fmul(alb_g, metal))
+    var f0_b = s.fma(s.float(0.04), one_m_met, s.fmul(alb_b, metal))
+    var f90 = s.float(1.0)
+    var lut_s = s.sample_2d_lod(brdf_lut, s.vec2(s.nclamp(ndotv, s.float(0.01), s.float(0.99)), s.nclamp(rough, s.float(0.01), s.float(0.99))), s.float(0.0))
+    var lut_a = s.extract_f(lut_s, 0)
+    var lut_b = s.extract_f(lut_s, 1)
+
+    # Precompute lobe selection probability `p_spec` once for consistent MIS PDF across NEE & indirect bounce
+    var om_nv_m = s.fsub(s.float(1.0), ndotv)
+    var om_nv2_m = s.fmul(om_nv_m, om_nv_m)
+    var om_nv5_m = s.fmul(s.fmul(om_nv2_m, om_nv2_m), om_nv_m)
+    var fv_r_m = s.fma(s.fsub(s.float(1.0), f0_r), om_nv5_m, f0_r)
+    var fv_g_m = s.fma(s.fsub(s.float(1.0), f0_g), om_nv5_m, f0_g)
+    var fv_b_m = s.fma(s.fsub(s.float(1.0), f0_b), om_nv5_m, f0_b)
+    var lum_spec_m = s.fma(s.float(0.2126), fv_r_m, s.fma(s.float(0.7152), fv_g_m, s.fmul(s.float(0.0722), fv_b_m)))
+    var lum_diff_m = s.fmul(one_m_met, s.fma(s.float(0.2126), alb_r, s.fma(s.float(0.7152), alb_g, s.fmul(s.float(0.0722), alb_b))))
+    var p_spec = s.nclamp(s.fdiv(lum_spec_m, s.nmax(s.float(1.0e-4), s.fadd(lum_spec_m, lum_diff_m))), s.float(0.08), s.float(0.92))
+
+    # NEE 1: Direct Sun Light (area cone jitter + shadow ray + multi-lobe BSDF + Veach MIS)
+    var u_s0 = _pt_rand_f01(s, rng)
+    var u_s1 = _pt_rand_f01(s, rng)
+    var s_rad_cone = s.nclamp(sun_ang_r, s.float(0.0), s.float(0.20))
+    var r_cone = s.fmul(s_rad_cone, s.fsqrt(u_s0))
+    var phi_cone = s.fmul(u_s1, s.float(6.283185307))
+    var sun_basis = _pt_build_ortho_basis(s, sun_x, sun_y, sun_z)
+    var l_sun = emit_vec3_normalize(
+        s,
+        s.fma(sun_basis[0], s.fmul(r_cone, s.fcos(phi_cone)), s.fma(sun_basis[3], s.fmul(r_cone, s.fsin(phi_cone)), sun_x)),
+        s.fma(sun_basis[1], s.fmul(r_cone, s.fcos(phi_cone)), s.fma(sun_basis[4], s.fmul(r_cone, s.fsin(phi_cone)), sun_y)),
+        s.fma(sun_basis[2], s.fmul(r_cone, s.fcos(phi_cone)), s.fma(sun_basis[5], s.fmul(r_cone, s.fsin(phi_cone)), sun_z)),
+    )
+    var ndotl_s = emit_vec3_dot(s, nx, ny, nz, l_sun[0], l_sun[1], l_sun[2])
+    var sun_e = s.fadd(sun_r, s.fadd(sun_g, sun_b))
+    s.begin_if(s.logical_and(s.fgt(ndotl_s, s.float(0.0005)), s.fgt(sun_e, s.float(1.0e-5))))
+    var vis_sun = s.fvar(s.float(1.0))
+    if enable_ray_query:
+        s.begin_if(has_tlas)
+        var svis = emit_rt_shadow_query(
+            s, tlas_var, hx, hy, hz, gnx, gny, gnz,
+            l_sun[0], l_sun[1], l_sun[2], s.float(10000.0),
+            b_verts=b_verts, b_indices=b_indices, b_instances=b_instances, b_materials=b_materials, bindless_arr=bindless_arr,
+        )
+        s.store(vis_sun, svis)
+        s.end_if()
+    var v_sun = s.load_f(vis_sun)
+    s.begin_if(s.fgt(v_sun, s.float(0.001)))
+    var bsdf_s = emit_bsdf_eval_spv(
+        s, nx, ny, nz, vx, vy, vz, l_sun[0], l_sun[1], l_sun[2],
+        alb_r, alb_g, alb_b, f0_r, f0_g, f0_b, f90,
+        rough, metal,
+        s.load_f(g_cc), s.load_f(g_ccr),
+        s.load_f(g_shr), s.load_f(g_shg), s.load_f(g_shb), s.load_f(g_sh_rgh),
+        s.load_f(g_sssr), s.load_f(g_sssg), s.load_f(g_sssb),
+        lut_a, lut_b,
+    )
+    var h_sun = emit_vec3_normalize(s, s.fadd(vx, l_sun[0]), s.fadd(vy, l_sun[1]), s.fadd(vz, l_sun[2]))
+    var ndoth_s = s.nmax(s.float(0.0), emit_vec3_dot(s, nx, ny, nz, h_sun[0], h_sun[1], h_sun[2]))
+    var pdf_bsdf_sun = emit_bsdf_pdf_spv(s, ndotl_s, ndotv, ndoth_s, rough, p_spec, s.load_f(g_cc), s.load_f(g_ccr))
+    var omega_sun = s.nmax(s.float(1.0e-5), s.fmul(s.float(3.14159265), s.fmul(s_rad_cone, s_rad_cone)))
+    var pdf_sun = s.fdiv(s.float(1.0), omega_sun)
+    var mis_sun = s.select_f(s.fgt(s_rad_cone, s.float(0.001)), _pt_mis_power2(s, pdf_sun, pdf_bsdf_sun), s.float(1.0))
+    var w_sun = s.fmul(v_sun, mis_sun)
+    s.store(rad_r, s.fma(s.fmul(s.load_f(tp_r), w_sun), s.fmul(bsdf_s[0], sun_r), s.load_f(rad_r)))
+    s.store(rad_g, s.fma(s.fmul(s.load_f(tp_g), w_sun), s.fmul(bsdf_s[1], sun_g), s.load_f(rad_g)))
+    s.store(rad_b, s.fma(s.fmul(s.load_f(tp_b), w_sun), s.fmul(bsdf_s[2], sun_b), s.load_f(rad_b)))
+    s.end_if()
+    s.end_if()
+
+    # NEE 2: 4-Candidate RIS Local / Clustered & LTC Area Lights + Surface-Point Sampling + Veach MIS
+    s.begin_if(s.ine(n_lights, s.uint(0)))
+    var fn_lights = s.float_from_uint(n_lights)
+    var ris_li = s.uvar(s.uint(0))
+    var ris_phat = s.fvar(s.float(0.0))
+    var ris_wsum = s.fvar(s.float(0.0))
+    for _ in range(4):
+        var u_cand = _pt_rand_f01(s, rng)
+        var u_pick = _pt_rand_f01(s, rng)
+        var ci = s.umin(s.isub(n_lights, s.uint(1)), s.saturate_uint(s.fmul(u_cand, fn_lights)))
+        var c_off = s.iadd(s.uint(UInt32(AAA_CLUSTER_LIGHTS_BASE)), s.imul(ci, s.uint(UInt32(AAA_CLUSTER_LIGHT_WORDS))))
+        var c_dx = s.fsub(s.load_float(b_clusters, c_off), hx)
+        var c_dy = s.fsub(s.load_float(b_clusters, s.iadd(c_off, s.uint(1))), hy)
+        var c_dz = s.fsub(s.load_float(b_clusters, s.iadd(c_off, s.uint(2))), hz)
+        var c_rad = s.nmax(s.float(0.05), s.load_float(b_clusters, s.iadd(c_off, s.uint(3))))
+        var c_luma = s.fma(
+            s.load_float(b_clusters, s.iadd(c_off, s.uint(4))), s.float(0.2126),
+            s.fma(
+                s.load_float(b_clusters, s.iadd(c_off, s.uint(5))), s.float(0.7152),
+                s.fmul(s.load_float(b_clusters, s.iadd(c_off, s.uint(6))), s.float(0.0722)),
+            ),
+        )
+        var c_kind = s.bit_and(s.load_word(b_clusters, s.iadd(c_off, s.uint(7))), s.uint(0xFF))
+        var c_d2 = s.nmax(s.float(1.0e-5), emit_vec3_dot(s, c_dx, c_dy, c_dz, c_dx, c_dy, c_dz))
+        var c_invd = s.inverse_sqrt(c_d2)
+        var c_ndl = s.nmax(s.float(0.0), s.fmul(emit_vec3_dot(s, nx, ny, nz, c_dx, c_dy, c_dz), c_invd))
+        var c_ndl_eff = s.select_f(s.uge(c_kind, s.uint(UInt32(AAA_LIGHT_LTC_RECT))), s.nmax(s.float(0.15), c_ndl), c_ndl)
+        var c_win = s.nclamp(s.fsub(s.float(1.0), s.fdiv(c_d2, s.fmul(c_rad, c_rad))), s.float(0.0), s.float(1.0))
+        var c_att = s.fdiv(s.fmul(c_win, c_win), s.fadd(c_d2, s.float(0.25)))
+        var c_phat = s.nmax(s.float(1.0e-5), s.fmul(s.fmul(c_luma, c_att), c_ndl_eff))
+        var c_w = s.fmul(c_phat, fn_lights)
+        var new_ws = s.fadd(s.load_f(ris_wsum), c_w)
+        s.store(ris_wsum, new_ws)
+        s.begin_if(s.flt(s.fmul(u_pick, new_ws), c_w))
+        s.store(ris_li, ci)
+        s.store(ris_phat, c_phat)
+        s.end_if()
+
+    var li = s.load_u(ris_li)
+    var sel_phat = s.load_f(ris_phat)
+    var ris_w = s.select_f(s.fgt(sel_phat, s.float(1.0e-7)), s.fdiv(s.load_f(ris_wsum), s.fmul(s.float(4.0), sel_phat)), s.float(0.0))
+    s.begin_if(s.fgt(ris_w, s.float(0.0)))
+    var l_off = s.iadd(s.uint(UInt32(AAA_CLUSTER_LIGHTS_BASE)), s.imul(li, s.uint(UInt32(AAA_CLUSTER_LIGHT_WORDS))))
+    var lpx = s.load_float(b_clusters, l_off)
+    var lpy = s.load_float(b_clusters, s.iadd(l_off, s.uint(1)))
+    var lpz = s.load_float(b_clusters, s.iadd(l_off, s.uint(2)))
+    var l_kind = s.bit_and(s.load_word(b_clusters, s.iadd(l_off, s.uint(7))), s.uint(0xFF))
+    var l_ux = s.load_float(b_clusters, s.iadd(l_off, s.uint(8)))
+    var l_uy = s.load_float(b_clusters, s.iadd(l_off, s.uint(9)))
+    var l_uz = s.load_float(b_clusters, s.iadd(l_off, s.uint(10)))
+    var l_vx = s.load_float(b_clusters, s.iadd(l_off, s.uint(12)))
+    var l_vy = s.load_float(b_clusters, s.iadd(l_off, s.uint(13)))
+    var l_vz = s.load_float(b_clusters, s.iadd(l_off, s.uint(14)))
+    var is_area_l = s.uge(l_kind, s.uint(UInt32(AAA_LIGHT_LTC_RECT)))
+    var spx = s.fvar(lpx); var spy = s.fvar(lpy); var spz = s.fvar(lpz)
+    var area_l = s.fvar(s.float(0.01))
+    s.begin_if(is_area_l)
+    # Stratified random point on rectangular / tube area emitter surface for soft penumbra shadows
+    var su = s.fma(_pt_rand_f01(s, rng), s.float(2.0), s.float(-1.0))
+    var sv = s.fma(_pt_rand_f01(s, rng), s.float(2.0), s.float(-1.0))
+    s.store(spx, s.fma(l_ux, su, s.fma(l_vx, sv, lpx)))
+    s.store(spy, s.fma(l_uy, su, s.fma(l_vy, sv, lpy)))
+    s.store(spz, s.fma(l_uz, su, s.fma(l_vz, sv, lpz)))
+    var ulen = s.fsqrt(s.nmax(s.float(1.0e-6), emit_vec3_dot(s, l_ux, l_uy, l_uz, l_ux, l_uy, l_uz)))
+    var vlen = s.fsqrt(s.nmax(s.float(1.0e-6), emit_vec3_dot(s, l_vx, l_vy, l_vz, l_vx, l_vy, l_vz)))
+    s.store(area_l, s.nmax(s.float(1.0e-4), s.fmul(s.float(4.0), s.fmul(ulen, vlen))))
+    s.end_if()
+    var rel_x = s.fsub(s.load_f(spx), hx)
+    var rel_y = s.fsub(s.load_f(spy), hy)
+    var rel_z = s.fsub(s.load_f(spz), hz)
+    var d2_l = s.nmax(s.float(1.0e-6), emit_vec3_dot(s, rel_x, rel_y, rel_z, rel_x, rel_y, rel_z))
+    var d_l = s.fsqrt(d2_l)
+    var inv_dl = s.fdiv(s.float(1.0), d_l)
+    var ldx = s.fmul(rel_x, inv_dl); var ldy = s.fmul(rel_y, inv_dl); var ldz = s.fmul(rel_z, inv_dl)
+    var ndotl_l = emit_vec3_dot(s, nx, ny, nz, ldx, ldy, ldz)
+    var try_light = s.logical_or(s.fgt(ndotl_l, s.float(0.0)), is_area_l)
+    s.begin_if(try_light)
+    var vis_l = s.fvar(s.float(1.0))
+    if enable_ray_query:
+        s.begin_if(has_tlas)
+        var t_lmax = s.nmax(s.float(0.01), s.fsub(d_l, s.float(0.02)))
+        var lvis = emit_rt_shadow_query(
+            s, tlas_var, hx, hy, hz, gnx, gny, gnz,
+            ldx, ldy, ldz, t_lmax,
+            b_verts=b_verts, b_indices=b_indices, b_instances=b_instances, b_materials=b_materials, bindless_arr=bindless_arr,
+        )
+        s.store(vis_l, lvis)
+        s.end_if()
+    var v_l = s.load_f(vis_l)
+    s.begin_if(s.fgt(v_l, s.float(0.001)))
+    var l_col = emit_eval_single_cluster_light(
+        s, b_clusters, ltc_lut, li, hx, hy, hz, nx, ny, nz, vx, vy, vz, ndotv,
+        alb_r, alb_g, alb_b, f0_r, f0_g, f0_b, f90, lut_a, lut_b, rough, metal,
+    )
+    var h_loc = emit_vec3_normalize(s, s.fadd(vx, ldx), s.fadd(vy, ldy), s.fadd(vz, ldz))
+    var ndoth_l = s.nmax(s.float(0.0), emit_vec3_dot(s, nx, ny, nz, h_loc[0], h_loc[1], h_loc[2]))
+    var pdf_bsdf_l = emit_bsdf_pdf_spv(s, s.nmax(s.float(0.0), ndotl_l), ndotv, ndoth_l, rough, p_spec, s.load_f(g_cc), s.load_f(g_ccr))
+    var pdf_area = s.fdiv(d2_l, s.nmax(s.float(1.0e-4), s.fmul(ris_w, s.load_f(area_l))))
+    var mis_l = s.select_f(is_area_l, _pt_mis_power2(s, pdf_area, pdf_bsdf_l), s.float(1.0))
+    var w_l = s.fmul(s.fmul(v_l, mis_l), ris_w)
+    s.store(rad_r, s.fma(s.fmul(s.load_f(tp_r), w_l), l_col[0], s.load_f(rad_r)))
+    s.store(rad_g, s.fma(s.fmul(s.load_f(tp_g), w_l), l_col[1], s.load_f(rad_g)))
+    s.store(rad_b, s.fma(s.fmul(s.load_f(tp_b), w_l), l_col[2], s.load_f(rad_b)))
+    s.end_if()
+    s.end_if()
+    s.end_if()
+    s.end_if()
+
+    # NEE 3: Precomputed 64x32 HDRI Vose Alias Table Importance Sampling with Exact Matching Veach MIS PDF
+    s.begin_if(s.fgt(ibl_int, s.float(1.0e-4)))
+    var u_e0 = _pt_rand_f01(s, rng)
+    var u_e1 = _pt_rand_f01(s, rng)
+    var u_e2 = _pt_rand_f01(s, rng)
+    var l_env = _pt_env_alias_sample(s, b_hist, env_alias_off, u_e0, u_e1, u_e2)
+    var ndotl_e = s.nmax(s.float(0.0), emit_vec3_dot(s, nx, ny, nz, l_env[0], l_env[1], l_env[2]))
+    var ngdotl_e = emit_vec3_dot(s, gnx, gny, gnz, l_env[0], l_env[1], l_env[2])
+    s.begin_if(s.logical_and(s.fgt(ndotl_e, s.float(0.005)), s.fgt(ngdotl_e, s.float(0.005))))
+    var vis_e = s.fvar(s.float(1.0))
+    if enable_ray_query:
+        s.begin_if(has_tlas)
+        var evis = emit_rt_shadow_query(
+            s, tlas_var, hx, hy, hz, gnx, gny, gnz,
+            l_env[0], l_env[1], l_env[2], s.float(10000.0),
+            b_verts=b_verts, b_indices=b_indices, b_instances=b_instances, b_materials=b_materials, bindless_arr=bindless_arr,
+        )
+        s.store(vis_e, evis)
+        s.end_if()
+    var v_e = s.load_f(vis_e)
+    s.begin_if(s.fgt(v_e, s.float(0.001)))
+    var env_nee = s.sample_cube_lod(env_cube, s.vec3(l_env[0], l_env[1], l_env[2]), s.float(0.0))
+    var er_n = _pt_sanitize_nonneg(s, s.fmul(s.extract_f(env_nee, 0), ibl_int))
+    var eg_n = _pt_sanitize_nonneg(s, s.fmul(s.extract_f(env_nee, 1), ibl_int))
+    var eb_n = _pt_sanitize_nonneg(s, s.fmul(s.extract_f(env_nee, 2), ibl_int))
+    var bsdf_e = emit_bsdf_eval_spv(
+        s, nx, ny, nz, vx, vy, vz, l_env[0], l_env[1], l_env[2],
+        alb_r, alb_g, alb_b, f0_r, f0_g, f0_b, f90,
+        rough, metal,
+        s.load_f(g_cc), s.load_f(g_ccr),
+        s.load_f(g_shr), s.load_f(g_shg), s.load_f(g_shb), s.load_f(g_sh_rgh),
+        s.load_f(g_sssr), s.load_f(g_sssg), s.load_f(g_sssb),
+        lut_a, lut_b,
+    )
+    var h_env = emit_vec3_normalize(s, s.fadd(vx, l_env[0]), s.fadd(vy, l_env[1]), s.fadd(vz, l_env[2]))
+    var ndoth_e = s.nmax(s.float(0.0), emit_vec3_dot(s, nx, ny, nz, h_env[0], h_env[1], h_env[2]))
+    var pdf_bsdf_e = emit_bsdf_pdf_spv(s, ndotl_e, ndotv, ndoth_e, rough, p_spec, s.load_f(g_cc), s.load_f(g_ccr))
+    var pdf_nee_e = l_env[3]
+    var mis_e = _pt_mis_power2(s, pdf_nee_e, pdf_bsdf_e)
+    var w_e = s.fdiv(s.fmul(v_e, mis_e), pdf_nee_e)
+    s.store(rad_r, s.fma(s.fmul(s.load_f(tp_r), w_e), s.fmul(bsdf_e[0], er_n), s.load_f(rad_r)))
+    s.store(rad_g, s.fma(s.fmul(s.load_f(tp_g), w_e), s.fmul(bsdf_e[1], eg_n), s.load_f(rad_g)))
+    s.store(rad_b, s.fma(s.fmul(s.load_f(tp_b), w_e), s.fmul(bsdf_e[2], eb_n), s.load_f(rad_b)))
+    s.end_if()
+    s.end_if()
+    s.end_if()
+
+    # Stop if no remaining bounces
+    s.break_if(s.uge(s.iadd(b_cur, s.uint(1)), max_bounces))
+
+    # Unified 3-Lobe Indirect BSDF Importance Sampling (Clearcoat GGX-VNDF + Base Specular GGX-VNDF + Cosine Diffuse)
+    # Matches exact mixture probabilities in `emit_bsdf_pdf_spv`: `w_cc = clamp(cc_w, 0, 1) * 0.25`.
+    var cc_w = s.nclamp(s.load_f(g_cc), s.float(0.0), s.float(1.0))
+    var cc_r = s.nclamp(s.load_f(g_ccr), s.float(0.03), s.float(1.0))
+    var w_cc = s.fmul(cc_w, s.float(0.25))
+
+    var u_lobe = _pt_rand_f01(s, rng)
+    var u_b1 = _pt_rand_f01(s, rng)
+    var u_b2 = _pt_rand_f01(s, rng)
+    var pick_cc = s.flt(u_lobe, w_cc)
+    var u_base = s.nclamp(
+        s.fdiv(s.fsub(u_lobe, w_cc), s.nmax(s.float(1.0e-5), s.fsub(s.float(1.0), w_cc))),
+        s.float(0.0),
+        s.float(0.999999),
+    )
+    var eff_smp_r = s.select_f(pick_cc, cc_r, rough)
+    var eff_smp_ps = s.select_f(pick_cc, s.float(1.0), p_spec)
+    var eff_smp_u = s.select_f(pick_cc, s.float(0.0), u_base)
+    var smp = emit_bsdf_sample_spv(s, nx, ny, nz, vx, vy, vz, eff_smp_r, eff_smp_ps, eff_smp_u, u_b1, u_b2)
+    var lx_b = smp[0]
+    var ly_b = smp[1]
+    var lz_b = smp[2]
+    var sample_spec = s.logical_or(pick_cc, smp[4])
+    var ndotl_b = emit_vec3_dot(s, nx, ny, nz, lx_b, ly_b, lz_b)
+    var ngdotl_b = emit_vec3_dot(s, gnx, gny, gnz, lx_b, ly_b, lz_b)
+    s.break_if(s.logical_or(s.fle(ndotl_b, s.float(0.0001)), s.fle(ngdotl_b, s.float(0.0001))))
+
+    var bsdf_ind = emit_bsdf_eval_spv(
+        s, nx, ny, nz, vx, vy, vz, lx_b, ly_b, lz_b,
+        alb_r, alb_g, alb_b, f0_r, f0_g, f0_b, f90,
+        rough, metal,
+        cc_w, cc_r,
+        s.load_f(g_shr), s.load_f(g_shg), s.load_f(g_shb), s.load_f(g_sh_rgh),
+        s.load_f(g_sssr), s.load_f(g_sssg), s.load_f(g_sssb),
+        lut_a, lut_b,
+    )
+    var h_b = emit_vec3_normalize(s, s.fadd(vx, lx_b), s.fadd(vy, ly_b), s.fadd(vz, lz_b))
+    var ndoth_b = s.nmax(s.float(0.0), emit_vec3_dot(s, nx, ny, nz, h_b[0], h_b[1], h_b[2]))
+    var pdf_b = emit_bsdf_pdf_spv(s, ndotl_b, ndotv, ndoth_b, rough, p_spec, cc_w, cc_r)
+    var inv_pdf_b = s.fdiv(s.float(1.0), s.nmax(s.float(1.0e-5), pdf_b))
+    s.store(tp_r, s.fmul(s.load_f(tp_r), s.fmul(bsdf_ind[0], inv_pdf_b)))
+    s.store(tp_g, s.fmul(s.load_f(tp_g), s.fmul(bsdf_ind[1], inv_pdf_b)))
+    s.store(tp_b, s.fmul(s.load_f(tp_b), s.fmul(bsdf_ind[2], inv_pdf_b)))
+    s.store(rd_x, lx_b); s.store(rd_y, ly_b); s.store(rd_z, lz_b)
+    var alpha_b = s.nmax(s.float(0.002), s.fmul(eff_smp_r, eff_smp_r))
+    s.store(ray_rough_a, s.select_f(sample_spec, s.nmax(s.load_f(ray_rough_a), alpha_b), s.float(0.5)))
+    s.store(prev_bsdf_pdf, pdf_b)
+    s.store(prev_was_delta, s.uint(0))
+
+    var eps_b = s.float(0.002)
+    s.store(ro_x, s.fma(gnx, eps_b, hx))
+    s.store(ro_y, s.fma(gny, eps_b, hy))
+    s.store(ro_z, s.fma(gnz, eps_b, hz))
+
+    # Russian Roulette starting at bounce >= 2
+    s.begin_if(s.uge(b_cur, s.uint(2)))
+    var max_tp = s.nmax(s.load_f(tp_r), s.nmax(s.load_f(tp_g), s.load_f(tp_b)))
+    var p_rr = s.nclamp(max_tp, s.float(0.05), s.float(0.95))
+    var u_rr = _pt_rand_f01(s, rng)
+    s.break_if(s.fgt(u_rr, p_rr))
+    var inv_rr = s.fdiv(s.float(1.0), p_rr)
+    s.store(tp_r, s.fmul(s.load_f(tp_r), inv_rr))
+    s.store(tp_g, s.fmul(s.load_f(tp_g), inv_rr))
+    s.store(tp_b, s.fmul(s.load_f(tp_b), inv_rr))
+    s.end_if()
+    s.end_if()  # end opaque PBR branch (`handled_glass == 0`)
+
+    s.store(bounce, s.iadd(b_cur, s.uint(1)))
+    s.end_loop()
+
+    # Progressive accumulation + exact online Welford `M2` luminance variance in `BIND_AAA_HISTORY` (`AAA_PT_ACCUM_WORDS = 6`)
+    var sample_r = _pt_sanitize_nonneg(s, s.load_f(rad_r))
+    var sample_g = _pt_sanitize_nonneg(s, s.load_f(rad_g))
+    var sample_b = _pt_sanitize_nonneg(s, s.load_f(rad_b))
+    var samp_luma = s.fma(sample_r, s.float(0.2126), s.fma(sample_g, s.float(0.7152), s.fmul(sample_b, s.float(0.0722))))
+
+    var sum_r = s.fvar(sample_r)
+    var sum_g = s.fvar(sample_g)
+    var sum_b = s.fvar(sample_b)
+    var cnt_f = s.fvar(s.float(1.0))
+    var m2_v = s.fvar(s.float(0.0))
+    var ml_v = s.fvar(samp_luma)
+
+    s.begin_if(s.logical_not(reset_accum))
+    var pr_r = _pt_sanitize_nonneg(s, s.load_float(b_hist, acc_base), Float32(1.0e24))
+    var pr_g = _pt_sanitize_nonneg(s, s.load_float(b_hist, s.iadd(acc_base, s.uint(1))), Float32(1.0e24))
+    var pr_b = _pt_sanitize_nonneg(s, s.load_float(b_hist, s.iadd(acc_base, s.uint(2))), Float32(1.0e24))
+    var pr_n = _pt_sanitize_nonneg(s, s.load_float(b_hist, s.iadd(acc_base, s.uint(3))), Float32(1.0e12))
+    var pr_m2 = _pt_sanitize_nonneg(s, s.load_float(b_hist, s.iadd(acc_base, s.uint(4))), Float32(1.0e24))
+    var pr_ml = _pt_sanitize_nonneg(s, s.load_float(b_hist, s.iadd(acc_base, s.uint(5))), Float32(1.0e20))
+    var new_n = s.fadd(pr_n, s.float(1.0))
+    var delta1 = s.fsub(samp_luma, pr_ml)
+    var new_ml = s.fadd(pr_ml, s.fdiv(delta1, s.nmax(s.float(1.0), new_n)))
+    var delta2 = s.fsub(samp_luma, new_ml)
+    var new_m2 = s.fma(delta1, delta2, pr_m2)
+    s.store(sum_r, s.fadd(pr_r, sample_r))
+    s.store(sum_g, s.fadd(pr_g, sample_g))
+    s.store(sum_b, s.fadd(pr_b, sample_b))
+    s.store(cnt_f, new_n)
+    s.store(m2_v, s.nmax(s.float(0.0), new_m2))
+    s.store(ml_v, new_ml)
+    s.end_if()
+
+    var fin_sum_r = s.load_f(sum_r)
+    var fin_sum_g = s.load_f(sum_g)
+    var fin_sum_b = s.load_f(sum_b)
+    var fin_cnt = s.nmax(s.float(1.0), s.load_f(cnt_f))
+    var fin_m2 = s.load_f(m2_v)
+    var fin_ml = s.load_f(ml_v)
+    s.store_float(b_hist, acc_base, fin_sum_r)
+    s.store_float(b_hist, s.iadd(acc_base, s.uint(1)), fin_sum_g)
+    s.store_float(b_hist, s.iadd(acc_base, s.uint(2)), fin_sum_b)
+    s.store_float(b_hist, s.iadd(acc_base, s.uint(3)), fin_cnt)
+    s.store_float(b_hist, s.iadd(acc_base, s.uint(4)), fin_m2)
+    s.store_float(b_hist, s.iadd(acc_base, s.uint(5)), fin_ml)
+
+    var inv_cnt = s.fdiv(s.float(1.0), fin_cnt)
+    var res_r = s.fmul(fin_sum_r, inv_cnt)
+    var res_g = s.fmul(fin_sum_g, inv_cnt)
+    var res_b = s.fmul(fin_sum_b, inv_cnt)
+    var res_z = s.load_f(prim_t)
+
+    # Write resolved (or albedo-demodulated when `AAA_PT_FLAG_DEMOD_ALBEDO` is set) HDR + Guide AOVs
+    # to `BIND_AAA_HDR_OUT` AND crisp + primary-hit albedo guides to `BIND_AAA_POST_SCRATCH[1024 + pix * 8]` for `SotaMlDenoiser`!
+    var p_alb_r = s.nmax(s.float(0.03), s.load_f(prim_alb_r))
+    var p_alb_g = s.nmax(s.float(0.03), s.load_f(prim_alb_g))
+    var p_alb_b = s.nmax(s.float(0.03), s.load_f(prim_alb_b))
+    var p_crisp_r = s.load_f(prim_crisp_r)
+    var p_crisp_g = s.load_f(prim_crisp_g)
+    var p_crisp_b = s.load_f(prim_crisp_b)
+    var out_hdr_r = s.select_f(demod_albedo, s.fdiv(s.nmax(s.float(0.0), s.fsub(res_r, p_crisp_r)), p_alb_r), res_r)
+    var out_hdr_g = s.select_f(demod_albedo, s.fdiv(s.nmax(s.float(0.0), s.fsub(res_g, p_crisp_g)), p_alb_g), res_g)
+    var out_hdr_b = s.select_f(demod_albedo, s.fdiv(s.nmax(s.float(0.0), s.fsub(res_b, p_crisp_b)), p_alb_b), res_b)
+
+    var hdr_base = s.imul(pix, s.uint(8))
+    var oct_n = emit_oct_encode_normal_spv(s, s.load_f(prim_nx), s.load_f(prim_ny), s.load_f(prim_nz))
+    var sample_var = s.select_f(
+        s.fgt(fin_cnt, s.float(1.5)),
+        s.fdiv(fin_m2, s.fsub(fin_cnt, s.float(1.0))),
+        s.float(0.0),
+    )
+    s.store_float(b_hdr, hdr_base, out_hdr_r)
+    s.store_float(b_hdr, s.iadd(hdr_base, s.uint(1)), out_hdr_g)
+    s.store_float(b_hdr, s.iadd(hdr_base, s.uint(2)), out_hdr_b)
+    s.store_float(b_hdr, s.iadd(hdr_base, s.uint(3)), res_z)
+    s.store_float(b_hdr, s.iadd(hdr_base, s.uint(4)), sample_var)
+    s.store_float(b_hdr, s.iadd(hdr_base, s.uint(5)), s.load_f(prim_rough))
+    s.store_float(b_hdr, s.iadd(hdr_base, s.uint(6)), oct_n[0])
+    s.store_float(b_hdr, s.iadd(hdr_base, s.uint(7)), oct_n[1])
+
+    # Demodulated crisp + albedo guide record at `SOTA_ML_POST_BASE = 1024` for live `sota_ml_denoise`
+    # AND persistent copy in `b_hist[guide_off + pix * 6]` so `sem_converged` frames never read clobbered post scratch!
+    # Project primary hit through `prev_view_proj` (`b_globals[16..31]`) for exact screen-space motion vectors (#013)!
+    var cur_u_mv = s.fdiv(s.fadd(s.float_from_uint(px), s.float(0.5)), fw)
+    var cur_v_mv = s.fdiv(s.fadd(s.float_from_uint(py), s.float(0.5)), fh)
+    var pclip = emit_mat4_mul_point(s, b_globals, s.uint(16), s.load_f(prim_hx), s.load_f(prim_hy), s.load_f(prim_hz))
+    var valid_mv = s.logical_and(s.ine(s.load_u(prim_hit), s.uint(0)), s.fgt(pclip[3], s.float(1.0e-4)))
+    var inv_pw = s.fdiv(s.float(1.0), s.nmax(s.float(1.0e-4), pclip[3]))
+    var prev_u_mv = s.fma(s.fmul(pclip[0], inv_pw), s.float(0.5), s.float(0.5))
+    var prev_v_mv = s.fma(s.fmul(pclip[1], inv_pw), s.float(-0.5), s.float(0.5))
+    var pt_mv_u = s.select_f(valid_mv, s.fsub(cur_u_mv, prev_u_mv), s.float(0.0))
+    var pt_mv_v = s.select_f(valid_mv, s.fsub(cur_v_mv, prev_v_mv), s.float(0.0))
+    var g_post_base = s.iadd(s.uint(1024), s.imul(pix, s.uint(8)))
+    s.store_float(b_post, g_post_base, p_crisp_r)
+    s.store_float(b_post, s.iadd(g_post_base, s.uint(1)), p_crisp_g)
+    s.store_float(b_post, s.iadd(g_post_base, s.uint(2)), p_crisp_b)
+    s.store_float(b_post, s.iadd(g_post_base, s.uint(3)), p_alb_r)
+    s.store_float(b_post, s.iadd(g_post_base, s.uint(4)), p_alb_g)
+    s.store_float(b_post, s.iadd(g_post_base, s.uint(5)), p_alb_b)
+    s.store_float(b_post, s.iadd(g_post_base, s.uint(6)), pt_mv_u)
+    s.store_float(b_post, s.iadd(g_post_base, s.uint(7)), pt_mv_v)
+    s.begin_if(s.ine(guide_off, s.uint(0)))
+    var p_gb = s.iadd(guide_off, s.imul(pix, s.uint(6)))
+    s.store_float(b_hist, p_gb, p_crisp_r)
+    s.store_float(b_hist, s.iadd(p_gb, s.uint(1)), p_crisp_g)
+    s.store_float(b_hist, s.iadd(p_gb, s.uint(2)), p_crisp_b)
+    s.store_float(b_hist, s.iadd(p_gb, s.uint(3)), p_alb_r)
+    s.store_float(b_hist, s.iadd(p_gb, s.uint(4)), p_alb_g)
+    s.store_float(b_hist, s.iadd(p_gb, s.uint(5)), p_alb_b)
+    s.end_if()
+
+    # Mirror resolved linear HDR to `BIND_AAA_HISTORY[hist_out_off + pix * 4]` for `readback_resolved_hdr()`
+    var h_out = s.iadd(hist_out_off, s.imul(pix, s.uint(4)))
+    s.store_float(b_hist, h_out, res_r)
+    s.store_float(b_hist, s.iadd(h_out, s.uint(1)), res_g)
+    s.store_float(b_hist, s.iadd(h_out, s.uint(2)), res_b)
+    s.store_float(b_hist, s.iadd(h_out, s.uint(3)), res_z)
+
+    return s.finish()

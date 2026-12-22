@@ -1,0 +1,8 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Belfry renderer comparison · Flint</title>
+<style>
+*{box-sizing:border-box}body{background:#102622;color:#f5efde;font:16px/1.5 system-ui;margin:0}main{max-width:48rem;margin:auto;padding:1.2rem}h1{font:2.4rem Georgia,serif;margin:.6em 0 .2em}a{color:#f5cf84}button{background:#f1d28e;color:#172923;border:0;padding:.7rem 1rem;font:inherit;border-radius:.4rem;cursor:pointer}iframe{width:100%;height:48dvh;min-height:180px;border:0;background:#172b25}p{margin:.5rem 0 1rem}table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:.4rem;border-bottom:1px solid #698176}figure{margin:1em 0}img{max-width:100%;height:auto}.captures{display:grid;grid-template-columns:1fr 1fr;gap:.6rem}#save{margin-top:1rem}
+</style><main><a href="../">Flint Art Gallery</a><h1>Belfry renderer comparison</h1>
+<p>Orbit the same Blender belfry in Flint and Three.js. Keep this page visible for six runs. Both use the same viewport, camera path, sun direction and 90-frame route at one render pixel per CSS pixel.</p>
+<button id="run">Run comparison</button><p role="status" id="status"></p><div id="screen"></div><div id="results"></div><div class="captures"></div><button id="save" hidden>Save results</button>
+</main><script type="module" src="./compare.mjs"></script></html>

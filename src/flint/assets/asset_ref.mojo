@@ -1,7 +1,7 @@
 """Project-relative `AssetRef` with UUID + path normalization and binary/JSON codecs."""
 from flint.assets.flpk_v3 import ASSET_KIND_RAW, AssetUuid
-from flint.assets.json import JsonDocument
-from flint.assets.json_write import json_quote
+from flint.core.json import JsonDocument
+from flint.core.json_write import json_quote
 from flint.core.serial import BlobReader, BlobWriter
 
 

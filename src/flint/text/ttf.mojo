@@ -29,6 +29,20 @@ from flint.platform.os import read_bytes
 
 
 comptime TAG_OTTO: Int = 0x4F54544F
+comptime TAG_TTCF: Int = 0x74746366
+
+
+def ttc_face_count(data: List[UInt8]) -> Int:
+    """Returns the number of font faces in a TrueType Collection (`.ttc` `ttcf`) buffer, or `0` if not a `.ttc`."""
+    if len(data) < 12:
+        return 0
+    var tag = (Int(data[0]) << 24) | (Int(data[1]) << 16) | (Int(data[2]) << 8) | Int(data[3])
+    if tag != TAG_TTCF:
+        return 0
+    var num_fonts = (Int(data[8]) << 24) | (Int(data[9]) << 16) | (Int(data[10]) << 8) | Int(data[11])
+    if num_fonts <= 0 or 12 + num_fonts * 4 > len(data):
+        return 0
+    return num_fonts
 comptime MAX_COMPONENT_DEPTH: Int = 8
 comptime MAX_OUTLINE_CALLS: Int = 4096
 comptime MAX_OUTLINE_POINTS: Int = 65536
@@ -44,13 +58,33 @@ comptime FEAT_RLIG: UInt32 = 1 << 6
 comptime FEAT_LIGA: UInt32 = 1 << 7
 comptime FEAT_CLIG: UInt32 = 1 << 8
 comptime FEAT_CALT: UInt32 = 1 << 9
+comptime FEAT_NUKT: UInt32 = 1 << 10
+comptime FEAT_AKHN: UInt32 = 1 << 11
+comptime FEAT_RPHF: UInt32 = 1 << 12
+comptime FEAT_RKRF: UInt32 = 1 << 13
+comptime FEAT_PREF: UInt32 = 1 << 14
+comptime FEAT_BLWF: UInt32 = 1 << 15
+comptime FEAT_ABVF: UInt32 = 1 << 16
+comptime FEAT_HALF: UInt32 = 1 << 17
+comptime FEAT_PSTF: UInt32 = 1 << 18
+comptime FEAT_VATU: UInt32 = 1 << 19
+comptime FEAT_CJCT: UInt32 = 1 << 20
+comptime FEAT_PRES: UInt32 = 1 << 21
+comptime FEAT_ABVS: UInt32 = 1 << 22
+comptime FEAT_BLWS: UInt32 = 1 << 23
+comptime FEAT_PSTS: UInt32 = 1 << 24
+comptime FEAT_HALN: UInt32 = 1 << 25
 comptime FEAT_DEFAULT: UInt32 = FEAT_LOCL | FEAT_CCMP | FEAT_RLIG | FEAT_LIGA | FEAT_CLIG | FEAT_CALT
+comptime FEAT_INDIC_PRESENTATION: UInt32 = (
+    FEAT_NUKT | FEAT_AKHN | FEAT_RKRF | FEAT_CJCT | FEAT_VATU | FEAT_PRES | FEAT_ABVS | FEAT_BLWS | FEAT_PSTS | FEAT_HALN
+)
 
 # GDEF GlyphClassDef values & LookupFlag bits
 comptime GDEF_CLASS_BASE: Int = 1
 comptime GDEF_CLASS_LIGATURE: Int = 2
 comptime GDEF_CLASS_MARK: Int = 3
 comptime GDEF_CLASS_COMPONENT: Int = 4
+comptime LOOKUP_FLAG_RIGHT_TO_LEFT: Int = 0x0001
 comptime LOOKUP_FLAG_IGNORE_BASE: Int = 0x0002
 comptime LOOKUP_FLAG_IGNORE_LIGATURES: Int = 0x0004
 comptime LOOKUP_FLAG_IGNORE_MARKS: Int = 0x0008
@@ -195,6 +229,166 @@ struct VariationAxis(Copyable, ImplicitlyCopyable, Movable):
         self.maximum = maximum
 
 
+comptime MAX_COLR_LAYERS: Int = 256
+
+
+@fieldwise_init
+struct ColorGlyphLayer(Copyable, ImplicitlyCopyable, Movable):
+    """One paint layer decoded from OpenType `COLR` v0 + `CPAL` color emoji tables."""
+    var glyph_id: Int
+    var palette_index: Int
+    var r: UInt8
+    var g: UInt8
+    var b: UInt8
+    var a: UInt8
+    var use_foreground: Bool
+
+    def __init__(out self):
+        self.glyph_id = 0
+        self.palette_index = 0xFFFF
+        self.r = 255
+        self.g = 255
+        self.b = 255
+        self.a = 255
+        self.use_foreground = True
+
+
+@always_inline
+def _ttf_u16_at(data: List[UInt8], off: Int) -> Int:
+    if off < 0 or off + 2 > len(data):
+        return 0
+    return (Int(data[off]) << 8) | Int(data[off + 1])
+
+
+@always_inline
+def _ttf_u32_at(data: List[UInt8], off: Int) -> Int:
+    if off < 0 or off + 4 > len(data):
+        return 0
+    return (
+        (Int(data[off]) << 24)
+        | (Int(data[off + 1]) << 16)
+        | (Int(data[off + 2]) << 8)
+        | Int(data[off + 3])
+    )
+
+
+def cpal_lookup_rgba(
+    cpal_data: List[UInt8],
+    cpal_off: Int,
+    cpal_len: Int,
+    entry_index: Int,
+    palette_index: Int = 0,
+) -> Tuple[UInt8, UInt8, UInt8, UInt8]:
+    """Resolves a `(palette_index, entry_index)` color record from an OpenType `CPAL` table (BGRA -> RGBA)."""
+    if cpal_off < 0 or cpal_len < 14 or cpal_off + cpal_len > len(cpal_data):
+        return (UInt8(255), UInt8(255), UInt8(255), UInt8(255))
+    var version = _ttf_u16_at(cpal_data, cpal_off)
+    if version != 0 and version != 1:
+        return (UInt8(255), UInt8(255), UInt8(255), UInt8(255))
+    var num_entries = _ttf_u16_at(cpal_data, cpal_off + 2)
+    var num_palettes = _ttf_u16_at(cpal_data, cpal_off + 4)
+    var num_records = _ttf_u16_at(cpal_data, cpal_off + 6)
+    var records_rel_u = UInt64(_ttf_u32_at(cpal_data, cpal_off + 8)) & UInt64(0xFFFFFFFF)
+    var cpal_len_u = UInt64(cpal_len)
+    if num_entries <= 0 or num_palettes <= 0 or entry_index < 0 or entry_index >= num_entries:
+        return (UInt8(255), UInt8(255), UInt8(255), UInt8(255))
+    var min_records_rel = UInt64(12) + UInt64(num_palettes) * UInt64(2)
+    if records_rel_u < min_records_rel or records_rel_u > cpal_len_u:
+        return (UInt8(255), UInt8(255), UInt8(255), UInt8(255))
+    var pal = max(0, min(num_palettes - 1, palette_index))
+    var idx_rel_u = UInt64(12) + UInt64(pal) * UInt64(2)
+    if idx_rel_u + UInt64(2) > cpal_len_u:
+        return (UInt8(255), UInt8(255), UInt8(255), UInt8(255))
+    var first_rec = _ttf_u16_at(cpal_data, cpal_off + Int(idx_rel_u))
+    var rec_idx = first_rec + entry_index
+    if rec_idx < 0 or rec_idx >= num_records:
+        return (UInt8(255), UInt8(255), UInt8(255), UInt8(255))
+    var rec_bytes_u = UInt64(rec_idx) * UInt64(4)
+    if rec_bytes_u + UInt64(4) > cpal_len_u - records_rel_u:
+        return (UInt8(255), UInt8(255), UInt8(255), UInt8(255))
+    var rec_off = cpal_off + Int(records_rel_u + rec_bytes_u)
+    # OpenType CPAL ColorRecord byte order is BGRA
+    var b = cpal_data[rec_off]
+    var g = cpal_data[rec_off + 1]
+    var r = cpal_data[rec_off + 2]
+    var a = cpal_data[rec_off + 3]
+    return (r, g, b, a)
+
+
+def colr_find_base_glyph_record(
+    data: List[UInt8], colr_off: Int, colr_len: Int, glyph_id: Int
+) -> Tuple[Bool, Int, Int]:
+    """Binary-searches `COLR` v0 `BaseGlyphRecord`s for `glyph_id`. Returns `(found, first_layer, num_layers)`."""
+    if glyph_id < 0 or colr_off < 0 or colr_len < 14 or colr_off + colr_len > len(data):
+        return (False, 0, 0)
+    var version = _ttf_u16_at(data, colr_off)
+    if version != 0:
+        return (False, 0, 0)
+    var num_base = _ttf_u16_at(data, colr_off + 2)
+    var base_rel_u = UInt64(_ttf_u32_at(data, colr_off + 4)) & UInt64(0xFFFFFFFF)
+    var colr_len_u = UInt64(colr_len)
+    if num_base <= 0 or base_rel_u < UInt64(14) or base_rel_u > colr_len_u:
+        return (False, 0, 0)
+    if UInt64(num_base) * UInt64(6) > colr_len_u - base_rel_u:
+        return (False, 0, 0)
+    var base_rel = Int(base_rel_u)
+    var lo = 0
+    var hi = num_base - 1
+    while lo <= hi:
+        var mid = (lo + hi) >> 1
+        var rec = colr_off + base_rel + mid * 6
+        var gid = _ttf_u16_at(data, rec)
+        if gid == glyph_id:
+            return (True, _ttf_u16_at(data, rec + 2), _ttf_u16_at(data, rec + 4))
+        elif gid < glyph_id:
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return (False, 0, 0)
+
+
+def parse_colr_cpal_layers(
+    colr_data: List[UInt8],
+    cpal_data: List[UInt8],
+    glyph_id: Int,
+    palette_index: Int = 0,
+    colr_off: Int = 0,
+    colr_len: Int = -1,
+    cpal_off: Int = 0,
+    cpal_len: Int = -1,
+) -> List[ColorGlyphLayer]:
+    """Decodes `COLR` v0 layers for `glyph_id` and resolves their RGBA colors via `CPAL`."""
+    var out = List[ColorGlyphLayer]()
+    var clen = len(colr_data) - colr_off if colr_len < 0 else colr_len
+    var plen = len(cpal_data) - cpal_off if cpal_len < 0 else cpal_len
+    var rec = colr_find_base_glyph_record(colr_data, colr_off, clen, glyph_id)
+    if not rec[0] or rec[2] <= 0:
+        return out^
+    var layer_rel_u = UInt64(_ttf_u32_at(colr_data, colr_off + 8)) & UInt64(0xFFFFFFFF)
+    var clen_u = UInt64(clen)
+    var num_layers_total = _ttf_u16_at(colr_data, colr_off + 12)
+    var first = rec[1]
+    var count = rec[2]
+    if first < 0 or first + count > num_layers_total:
+        return out^
+    if layer_rel_u < UInt64(14) or layer_rel_u > clen_u:
+        return out^
+    if UInt64(first + count) * UInt64(4) > clen_u - layer_rel_u:
+        return out^
+    var emit_count = min(count, MAX_COLR_LAYERS)
+    var layer_rel = Int(layer_rel_u)
+    for i in range(emit_count):
+        var l_off = colr_off + layer_rel + (first + i) * 4
+        var lgid = _ttf_u16_at(colr_data, l_off)
+        var p_entry = _ttf_u16_at(colr_data, l_off + 2)
+        if p_entry == 0xFFFF:
+            out.append(ColorGlyphLayer(lgid, p_entry, 255, 255, 255, 255, True))
+        else:
+            var rgba = cpal_lookup_rgba(cpal_data, cpal_off, plen, p_entry, palette_index)
+            out.append(ColorGlyphLayer(lgid, p_entry, rgba[0], rgba[1], rgba[2], rgba[3], False))
+    return out^
+
+
 struct TrueTypeFont(Copyable, Movable):
     var data: List[UInt8]
     var valid: Bool
@@ -214,7 +408,12 @@ struct TrueTypeFont(Copyable, Movable):
     var cmap_format: Int
     var axes: List[VariationAxis]
     var coords: List[Float32]        # normalized, after avar, rounded to F2Dot14
-    var kern_lookups: List[Int]      # GPOS lookup offsets (absolute) of the kern feature
+    var kern_lookups: List[Int]      # GPOS lookup offsets (absolute) of the kern/dist features
+    var mark_lookups: List[Int]      # GPOS lookup offsets (absolute) of the mark/abvm/blwm features
+    var mkmk_lookups: List[Int]      # GPOS lookup offsets (absolute) of the mkmk feature
+    var single_pos_lookups: List[Int] # GPOS LookupType 1 SinglePos offsets
+    var ttc_face_index: Int
+    var ttc_num_faces: Int
     # CFF / OTF (OTTO) state
     var is_cff: Bool
     var cff_base: Int
@@ -229,9 +428,13 @@ struct TrueTypeFont(Copyable, Movable):
     var cff_charset_off: Int
     var cff_units_per_em: Int
     var has_hmtx: Bool
-    # GDEF / GSUB cached table offsets
+    # GDEF / GSUB / COLR / CPAL cached table offsets
     var gdef_offset: Int
     var gsub_offset: Int
+    var colr_offset: Int
+    var colr_length: Int
+    var cpal_offset: Int
+    var cpal_length: Int
 
     def __init__(out self):
         self.data = List[UInt8]()
@@ -253,6 +456,11 @@ struct TrueTypeFont(Copyable, Movable):
         self.axes = List[VariationAxis]()
         self.coords = List[Float32]()
         self.kern_lookups = List[Int]()
+        self.mark_lookups = List[Int]()
+        self.mkmk_lookups = List[Int]()
+        self.single_pos_lookups = List[Int]()
+        self.ttc_face_index = 0
+        self.ttc_num_faces = 1
         self.is_cff = False
         self.cff_base = -1
         self.cff_end = -1
@@ -268,6 +476,10 @@ struct TrueTypeFont(Copyable, Movable):
         self.has_hmtx = False
         self.gdef_offset = -1
         self.gsub_offset = -1
+        self.colr_offset = -1
+        self.colr_length = 0
+        self.cpal_offset = -1
+        self.cpal_length = 0
 
     # ---- bytes ----
 
@@ -310,10 +522,14 @@ struct TrueTypeFont(Copyable, Movable):
 
     # ---- loading ----
 
-    def load(mut self, path: String) -> Bool:
-        return self.load_bytes(read_bytes(path))
+    def load(mut self, path: String, face_index: Int = 0) -> Bool:
+        return self.load_bytes(read_bytes(path), face_index=face_index)
 
-    def load_bytes(mut self, var data: List[UInt8]) -> Bool:
+    def load_ttc_face(mut self, var data: List[UInt8], face_index: Int = 0) -> Bool:
+        """Loads face `face_index` from a TrueType Collection (`.ttc` `ttcf`) byte buffer."""
+        return self.load_bytes(data^, face_index=face_index)
+
+    def load_bytes(mut self, var data: List[UInt8], face_index: Int = 0) -> Bool:
         self.data = data^
         self.valid = False
         self.tables = Dict[Int, Int]()
@@ -321,6 +537,11 @@ struct TrueTypeFont(Copyable, Movable):
         self.cmap_offset = -1
         self.cmap_format = 0
         self.kern_lookups = List[Int]()
+        self.mark_lookups = List[Int]()
+        self.mkmk_lookups = List[Int]()
+        self.single_pos_lookups = List[Int]()
+        self.ttc_face_index = 0
+        self.ttc_num_faces = 1
         self.is_cff = False
         self.cff_base = -1
         self.cff_end = -1
@@ -336,20 +557,40 @@ struct TrueTypeFont(Copyable, Movable):
         self.has_hmtx = False
         self.gdef_offset = -1
         self.gsub_offset = -1
+        self.colr_offset = -1
+        self.colr_length = 0
+        self.cpal_offset = -1
+        self.cpal_length = 0
         if len(self.data) < 12:
             self.error = "not a font file (too short)"
             return False
-        var version = self.u32(0)
+        var sfnt_offset = 0
+        var header_tag = self.u32(0)
+        if header_tag == TAG_TTCF:
+            var num_fonts = self.u32(8)
+            if num_fonts <= 0 or 12 + num_fonts * 4 > len(self.data):
+                self.error = "invalid TrueType Collection (.ttc) header"
+                return False
+            if face_index < 0 or face_index >= num_fonts:
+                self.error = "ttc face_index out of range"
+                return False
+            self.ttc_num_faces = num_fonts
+            self.ttc_face_index = face_index
+            sfnt_offset = self.u32(12 + face_index * 4)
+            if sfnt_offset < 0 or sfnt_offset + 12 > len(self.data):
+                self.error = "ttc face offset out of range"
+                return False
+        var version = self.u32(sfnt_offset)
         if version != TAG_OTTO and version != 0x00010000 and version != tag_value("true"):
             self.error = "not a TrueType/OpenType font (version " + String(version) + ")"
             return False
         self.is_cff = (version == TAG_OTTO)
-        var count = self.u16(4)
-        if 12 + count * 16 > len(self.data):
+        var count = self.u16(sfnt_offset + 4)
+        if sfnt_offset + 12 + count * 16 > len(self.data):
             self.error = "table directory runs past the end of the file"
             return False
         for index in range(count):
-            var record = 12 + index * 16
+            var record = sfnt_offset + 12 + index * 16
             var offset = self.u32(record + 8)
             var length = self.u32(record + 12)
             if offset < 0 or length < 0 or offset > len(self.data) or length > len(self.data) - offset:
@@ -435,10 +676,45 @@ struct TrueTypeFont(Copyable, Movable):
                 return False
         self.gdef_offset = self.table("GDEF")
         self.gsub_offset = self.table("GSUB")
+        self.colr_offset = self.table("COLR")
+        self.colr_length = self.table_length("COLR")
+        self.cpal_offset = self.table("CPAL")
+        self.cpal_length = self.table_length("CPAL")
         self.read_axes()
-        self.find_kern_lookups()
+        self._populate_default_gpos_caches()
         self.valid = True
         return True
+
+    def has_colr_table(self) -> Bool:
+        """True when both `COLR` and `CPAL` color emoji tables are present in this font."""
+        return self.colr_offset >= 0 and self.colr_length >= 14 and self.cpal_offset >= 0 and self.cpal_length >= 14
+
+    def cpal_palette_count(self) -> Int:
+        """Returns the number of color palettes declared in the `CPAL` table."""
+        if self.cpal_offset < 0 or self.cpal_length < 14:
+            return 0
+        return self.u16(self.cpal_offset + 4)
+
+    def has_color_glyph(self, glyph_id: Int) -> Bool:
+        """Returns True if `glyph_id` has a `COLR` v0 multi-layer color glyph definition."""
+        if not self.has_colr_table():
+            return False
+        return colr_find_base_glyph_record(self.data, self.colr_offset, self.colr_length, glyph_id)[0]
+
+    def lookup_colr_layers(self, glyph_id: Int, palette_index: Int = 0) -> List[ColorGlyphLayer]:
+        """Returns ordered `COLR` v0 + `CPAL` color layers for `glyph_id` (bottom-to-top paint order)."""
+        if not self.has_colr_table():
+            return List[ColorGlyphLayer]()
+        return parse_colr_cpal_layers(
+            self.data,
+            self.data,
+            glyph_id,
+            palette_index,
+            self.colr_offset,
+            self.colr_length,
+            self.cpal_offset,
+            self.cpal_length,
+        )
 
     def pick_cmap(mut self) -> Bool:
         var cmap = self.table("cmap")
@@ -1966,44 +2242,47 @@ struct TrueTypeFont(Copyable, Movable):
                 xs[p] += tx[p] * scalar
                 ys[p] += ty[p] * scalar
 
-    # ---- kerning ----
+    # ---- kerning & default GPOS cache (populated via canonical `find_gpos_lookups`) ----
 
-    def find_kern_lookups(mut self):
+    def _populate_default_gpos_caches(mut self):
+        """Populates `kern_lookups`, `single_pos_lookups`, `mark_lookups`, and `mkmk_lookups`
+        from the single canonical `find_gpos_lookups` walker (zero duplicate table parsing)."""
         self.kern_lookups = List[Int]()
-        var gpos = self.table("GPOS")
-        var gpos_len = self.table_length("GPOS")
-        if gpos < 0 or gpos_len < 10 or gpos + gpos_len > len(self.data):
-            return
-        var gpos_end = gpos + gpos_len
-        var features = gpos + self.u16(gpos + 6)
-        var lookups = gpos + self.u16(gpos + 8)
-        if features + 2 > gpos_end or lookups + 2 > gpos_end:
-            return
-        var feature_count = min(self.u16(features), (gpos_end - features - 2) // 6)
-        var wanted = List[Int]()
-        var wanted_set = Dict[Int, Bool]()
-        for index in range(feature_count):
-            var record = features + 2 + index * 6
-            if self.u32(record) != tag_value("kern"):
-                continue
-            var feature = features + self.u16(record + 4)
-            if feature + 4 > gpos_end:
-                continue
-            var count = min(self.u16(feature + 2), (gpos_end - feature - 4) // 2)
-            for k in range(count):
-                var lookup = self.u16(feature + 4 + k * 2)
-                if lookup not in wanted_set:
-                    wanted_set[lookup] = True
-                    wanted.append(lookup)
-        sort_ints(wanted)
-        var lookup_count = min(self.u16(lookups), (gpos_end - lookups - 2) // 2)
-        var seen_offsets = Dict[Int, Bool]()
-        for lookup in wanted:
-            if lookup < lookup_count:
-                var l_off = lookups + self.u16(lookups + 2 + lookup * 2)
-                if l_off >= gpos and l_off + 6 <= gpos_end and l_off not in seen_offsets:
-                    seen_offsets[l_off] = True
+        self.mark_lookups = List[Int]()
+        self.mkmk_lookups = List[Int]()
+        self.single_pos_lookups = List[Int]()
+        var entries = self.find_gpos_lookups("DFLT", "")
+        if len(entries) == 0:
+            entries = self.find_gpos_lookups("latn", "")
+        var tag_kern = tag_value("kern")
+        var tag_dist = tag_value("dist")
+        var tag_mark = tag_value("mark")
+        var tag_abvm = tag_value("abvm")
+        var tag_blwm = tag_value("blwm")
+        var tag_mkmk = tag_value("mkmk")
+        var seen_kern = Dict[Int, Bool]()
+        var seen_single = Dict[Int, Bool]()
+        var seen_mark = Dict[Int, Bool]()
+        var seen_mkmk = Dict[Int, Bool]()
+        for e in entries:
+            var l_off = e[0]
+            var ftag = e[1]
+            var kind = self.u16(l_off)
+            if ftag == tag_kern or ftag == tag_dist:
+                if kind == 1 and l_off not in seen_single:
+                    seen_single[l_off] = True
+                    self.single_pos_lookups.append(l_off)
+                if l_off not in seen_kern:
+                    seen_kern[l_off] = True
                     self.kern_lookups.append(l_off)
+            elif ftag == tag_mark or ftag == tag_abvm or ftag == tag_blwm:
+                if l_off not in seen_mark:
+                    seen_mark[l_off] = True
+                    self.mark_lookups.append(l_off)
+            elif ftag == tag_mkmk:
+                if l_off not in seen_mkmk:
+                    seen_mkmk[l_off] = True
+                    self.mkmk_lookups.append(l_off)
 
     def coverage_index(self, coverage: Int, glyph: Int) -> Int:
         var format = self.u16(coverage)
@@ -2241,6 +2520,266 @@ struct TrueTypeFont(Copyable, Movable):
             return total
         return self.old_kern(left, right)
 
+    def _read_anchor(self, anchor_off: Int, gpos: Int, gpos_end: Int) -> Tuple[Bool, Float32, Float32]:
+        if anchor_off < gpos or anchor_off + 6 > gpos_end:
+            return (False, Float32(0.0), Float32(0.0))
+        var fmt = self.u16(anchor_off)
+        if fmt < 1 or fmt > 3:
+            return (False, Float32(0.0), Float32(0.0))
+        var x = Float32(self.i16(anchor_off + 2))
+        var y = Float32(self.i16(anchor_off + 4))
+        if fmt == 3 and anchor_off + 10 <= gpos_end:
+            var x_dev_rel = self.u16(anchor_off + 6)
+            var y_dev_rel = self.u16(anchor_off + 8)
+            if x_dev_rel != 0:
+                var xd = anchor_off + x_dev_rel
+                if xd >= gpos and xd + 6 <= gpos_end and self.u16(xd + 4) == 0x8000:
+                    x += self.item_delta(self.u16(xd), self.u16(xd + 2))
+            if y_dev_rel != 0:
+                var yd = anchor_off + y_dev_rel
+                if yd >= gpos and yd + 6 <= gpos_end and self.u16(yd + 4) == 0x8000:
+                    y += self.item_delta(self.u16(yd), self.u16(yd + 2))
+        return (True, x, y)
+
+    def mark_base_offset(self, base_gid: Int, mark_gid: Int) -> Tuple[Bool, Float32, Float32]:
+        """Evaluates OpenType GPOS Mark-to-Base (`LookupType 4`, Format 1) anchor offset `(dx, dy)` in font units."""
+        if len(self.mark_lookups) == 0:
+            return (False, Float32(0.0), Float32(0.0))
+        var gpos = self.table("GPOS")
+        var gpos_len = self.table_length("GPOS")
+        if gpos < 0 or gpos_len < 10 or gpos + gpos_len > len(self.data):
+            return (False, Float32(0.0), Float32(0.0))
+        var gpos_end = min(len(self.data), gpos + gpos_len)
+        var budget = 16384
+        for lookup in self.mark_lookups:
+            if budget <= 0 or lookup < gpos or lookup + 6 > gpos_end:
+                continue
+            budget -= 1
+            var kind = self.u16(lookup)
+            var count = min(self.u16(lookup + 4), (gpos_end - lookup - 6) // 2)
+            for index in range(count):
+                if budget <= 0:
+                    break
+                budget -= 1
+                var subtable = lookup + self.u16(lookup + 6 + index * 2)
+                if subtable < gpos or subtable + 12 > gpos_end:
+                    continue
+                var sub_kind = kind
+                if kind == 9:
+                    if subtable + 8 > gpos_end or self.u16(subtable) != 1:
+                        continue
+                    sub_kind = self.u16(subtable + 2)
+                    subtable = subtable + self.u32(subtable + 4)
+                    if subtable < gpos or subtable + 12 > gpos_end:
+                        continue
+                if sub_kind != 4 or self.u16(subtable) != 1:
+                    continue
+                var mark_cov = subtable + self.u16(subtable + 2)
+                var base_cov = subtable + self.u16(subtable + 4)
+                var class_count = self.u16(subtable + 6)
+                var mark_arr = subtable + self.u16(subtable + 8)
+                var base_arr = subtable + self.u16(subtable + 10)
+                if class_count == 0 or mark_cov >= gpos_end or base_cov >= gpos_end or mark_arr + 2 > gpos_end or base_arr + 2 > gpos_end:
+                    continue
+                var mark_idx = self.coverage_index(mark_cov, mark_gid)
+                if mark_idx < 0:
+                    continue
+                var base_idx = self.coverage_index(base_cov, base_gid)
+                if base_idx < 0:
+                    continue
+                var mark_count = self.u16(mark_arr)
+                var base_count = self.u16(base_arr)
+                if mark_idx >= mark_count or base_idx >= base_count:
+                    continue
+                var mrec = mark_arr + 2 + mark_idx * 4
+                if mrec + 4 > gpos_end:
+                    continue
+                var mark_class = self.u16(mrec)
+                var mark_anchor_rel = self.u16(mrec + 2)
+                if mark_class >= class_count or mark_anchor_rel == 0:
+                    continue
+                var brec = base_arr + 2 + (base_idx * class_count + mark_class) * 2
+                if brec + 2 > gpos_end:
+                    continue
+                var base_anchor_rel = self.u16(brec)
+                if base_anchor_rel == 0:
+                    continue
+                var ma = self._read_anchor(mark_arr + mark_anchor_rel, gpos, gpos_end)
+                var ba = self._read_anchor(base_arr + base_anchor_rel, gpos, gpos_end)
+                if ma[0] and ba[0]:
+                    return (True, ba[1] - ma[1], ba[2] - ma[2])
+        return (False, Float32(0.0), Float32(0.0))
+
+    def _read_value_record_xy_adv(
+        self,
+        record: Int,
+        value_format: Int,
+        subtable_off: Int = 0,
+        gpos_end: Int = 0,
+    ) -> Tuple[Float32, Float32, Float32]:
+        """Reads `(x_placement, y_placement, x_advance)` from a GPOS ValueRecord,
+        applying variable-font `GDEF` `ItemVariationStore` `item_delta` when Device/VariationIndex
+        offsets (`0x10`, `0x20`, `0x40`) carry `deltaFormat == 0x8000`."""
+        var at = record
+        var xp = Float32(0.0)
+        var yp = Float32(0.0)
+        var xa = Float32(0.0)
+        if (value_format & 1) != 0:
+            xp = Float32(self.i16(at))
+            at += 2
+        if (value_format & 2) != 0:
+            yp = Float32(self.i16(at))
+            at += 2
+        if (value_format & 4) != 0:
+            xa = Float32(self.i16(at))
+            at += 2
+        if (value_format & 8) != 0:
+            at += 2  # yAdvance
+        var end_lim = gpos_end if gpos_end > 0 else len(self.data)
+        if (value_format & 16) != 0:
+            var dev_rel = self.u16(at)
+            at += 2
+            if subtable_off > 0 and dev_rel != 0:
+                var dt = subtable_off + dev_rel
+                if dt + 6 <= end_lim and self.u16(dt + 4) == 0x8000:
+                    xp += self.item_delta(self.u16(dt), self.u16(dt + 2))
+        if (value_format & 32) != 0:
+            var dev_rel = self.u16(at)
+            at += 2
+            if subtable_off > 0 and dev_rel != 0:
+                var dt = subtable_off + dev_rel
+                if dt + 6 <= end_lim and self.u16(dt + 4) == 0x8000:
+                    yp += self.item_delta(self.u16(dt), self.u16(dt + 2))
+        if (value_format & 64) != 0:
+            var dev_rel = self.u16(at)
+            at += 2
+            if subtable_off > 0 and dev_rel != 0:
+                var dt = subtable_off + dev_rel
+                if dt + 6 <= end_lim and self.u16(dt + 4) == 0x8000:
+                    xa += self.item_delta(self.u16(dt), self.u16(dt + 2))
+        return (xp, yp, xa)
+
+    def single_pos_offset(self, gid: Int) -> Tuple[Bool, Float32, Float32, Float32]:
+        """Evaluates OpenType GPOS SinglePos (`LookupType 1`, Formats 1 & 2): `(hit, x_off, y_off, x_adv)`."""
+        if len(self.single_pos_lookups) == 0:
+            return (False, Float32(0.0), Float32(0.0), Float32(0.0))
+        var gpos = self.table("GPOS")
+        var gpos_len = self.table_length("GPOS")
+        if gpos < 0 or gpos_len < 10 or gpos + gpos_len > len(self.data):
+            return (False, Float32(0.0), Float32(0.0), Float32(0.0))
+        var gpos_end = min(len(self.data), gpos + gpos_len)
+        var found = False
+        var tx = Float32(0.0)
+        var ty = Float32(0.0)
+        var ta = Float32(0.0)
+        for lookup in self.single_pos_lookups:
+            if lookup < gpos or lookup + 6 > gpos_end:
+                continue
+            var kind = self.u16(lookup)
+            var count = min(self.u16(lookup + 4), (gpos_end - lookup - 6) // 2)
+            for index in range(count):
+                var subtable = lookup + self.u16(lookup + 6 + index * 2)
+                if subtable < gpos or subtable + 6 > gpos_end:
+                    continue
+                var sub_kind = kind
+                if kind == 9:
+                    if subtable + 8 > gpos_end or self.u16(subtable) != 1:
+                        continue
+                    sub_kind = self.u16(subtable + 2)
+                    subtable = subtable + self.u32(subtable + 4)
+                    if subtable < gpos or subtable + 6 > gpos_end:
+                        continue
+                if sub_kind != 1:
+                    continue
+                var fmt = self.u16(subtable)
+                var cov = subtable + self.u16(subtable + 2)
+                var vfmt = self.u16(subtable + 4)
+                var cov_idx = self.coverage_index(cov, gid)
+                if cov_idx < 0:
+                    continue
+                if fmt == 1:
+                    var v = self._read_value_record_xy_adv(subtable + 6, vfmt)
+                    tx += v[0]; ty += v[1]; ta += v[2]
+                    found = True
+                    break
+                elif fmt == 2 and subtable + 8 <= gpos_end:
+                    var vcnt = self.u16(subtable + 6)
+                    if cov_idx < vcnt:
+                        var rec_bits = 0
+                        for b in range(8):
+                            if (vfmt & (1 << b)) != 0:
+                                rec_bits += 1
+                        var rec_sz = rec_bits * 2
+                        var v = self._read_value_record_xy_adv(subtable + 8 + cov_idx * rec_sz, vfmt)
+                        tx += v[0]; ty += v[1]; ta += v[2]
+                        found = True
+                        break
+        return (found, tx, ty, ta)
+
+    def mark_mark_offset(self, base_mark_gid: Int, mark_gid: Int) -> Tuple[Bool, Float32, Float32]:
+        """Evaluates OpenType GPOS Mark-to-Mark (`LookupType 6`, Format 1) anchor offset `(dx, dy)`."""
+        if len(self.mkmk_lookups) == 0:
+            return (False, Float32(0.0), Float32(0.0))
+        var gpos = self.table("GPOS")
+        var gpos_len = self.table_length("GPOS")
+        if gpos < 0 or gpos_len < 10 or gpos + gpos_len > len(self.data):
+            return (False, Float32(0.0), Float32(0.0))
+        var gpos_end = min(len(self.data), gpos + gpos_len)
+        for lookup in self.mkmk_lookups:
+            if lookup < gpos or lookup + 6 > gpos_end:
+                continue
+            var kind = self.u16(lookup)
+            var count = min(self.u16(lookup + 4), (gpos_end - lookup - 6) // 2)
+            for index in range(count):
+                var subtable = lookup + self.u16(lookup + 6 + index * 2)
+                if subtable < gpos or subtable + 12 > gpos_end:
+                    continue
+                var sub_kind = kind
+                if kind == 9:
+                    if subtable + 8 > gpos_end or self.u16(subtable) != 1:
+                        continue
+                    sub_kind = self.u16(subtable + 2)
+                    subtable = subtable + self.u32(subtable + 4)
+                    if subtable < gpos or subtable + 12 > gpos_end:
+                        continue
+                if sub_kind != 6 or self.u16(subtable) != 1:
+                    continue
+                var mark1_cov = subtable + self.u16(subtable + 2)
+                var mark2_cov = subtable + self.u16(subtable + 4)
+                var class_count = self.u16(subtable + 6)
+                var mark1_arr = subtable + self.u16(subtable + 8)
+                var mark2_arr = subtable + self.u16(subtable + 10)
+                if class_count == 0 or mark1_cov >= gpos_end or mark2_cov >= gpos_end or mark1_arr + 2 > gpos_end or mark2_arr + 2 > gpos_end:
+                    continue
+                var m1_idx = self.coverage_index(mark1_cov, mark_gid)
+                if m1_idx < 0:
+                    continue
+                var m2_idx = self.coverage_index(mark2_cov, base_mark_gid)
+                if m2_idx < 0:
+                    continue
+                var m1_cnt = self.u16(mark1_arr)
+                var m2_cnt = self.u16(mark2_arr)
+                if m1_idx >= m1_cnt or m2_idx >= m2_cnt:
+                    continue
+                var mrec = mark1_arr + 2 + m1_idx * 4
+                if mrec + 4 > gpos_end:
+                    continue
+                var mclass = self.u16(mrec)
+                var m1_anchor_rel = self.u16(mrec + 2)
+                if mclass >= class_count or m1_anchor_rel == 0:
+                    continue
+                var m2rec = mark2_arr + 2 + (m2_idx * class_count + mclass) * 2
+                if m2rec + 2 > gpos_end:
+                    continue
+                var m2_anchor_rel = self.u16(m2rec)
+                if m2_anchor_rel == 0:
+                    continue
+                var ma1 = self._read_anchor(mark1_arr + m1_anchor_rel, gpos, gpos_end)
+                var ma2 = self._read_anchor(mark2_arr + m2_anchor_rel, gpos, gpos_end)
+                if ma1[0] and ma2[0]:
+                    return (True, ma2[1] - ma1[1], ma2[2] - ma1[2])
+        return (False, Float32(0.0), Float32(0.0))
+
     def old_kern(self, left: Int, right: Int) -> Float32:
         var kern = self.table("kern")
         var kern_len = self.table_length("kern")
@@ -2355,19 +2894,846 @@ struct TrueTypeFont(Copyable, Movable):
             return FEAT_CLIG
         if tag_val == tag_value("calt"):
             return FEAT_CALT
+        if tag_val == tag_value("nukt"):
+            return FEAT_NUKT
+        if tag_val == tag_value("akhn"):
+            return FEAT_AKHN
+        if tag_val == tag_value("rphf"):
+            return FEAT_RPHF
+        if tag_val == tag_value("rkrf"):
+            return FEAT_RKRF
+        if tag_val == tag_value("pref"):
+            return FEAT_PREF
+        if tag_val == tag_value("blwf"):
+            return FEAT_BLWF
+        if tag_val == tag_value("abvf"):
+            return FEAT_ABVF
+        if tag_val == tag_value("half"):
+            return FEAT_HALF
+        if tag_val == tag_value("pstf"):
+            return FEAT_PSTF
+        if tag_val == tag_value("vatu"):
+            return FEAT_VATU
+        if tag_val == tag_value("cjct"):
+            return FEAT_CJCT
+        if tag_val == tag_value("pres"):
+            return FEAT_PRES
+        if tag_val == tag_value("abvs"):
+            return FEAT_ABVS
+        if tag_val == tag_value("blws"):
+            return FEAT_BLWS
+        if tag_val == tag_value("psts"):
+            return FEAT_PSTS
+        if tag_val == tag_value("haln"):
+            return FEAT_HALN
         return 0
 
-    def _find_gsub_script(self, script_list: Int, wanted_tag: Int) -> Int:
-        var gsub_len = self.table_length("GSUB")
-        var gsub_end = self.gsub_offset + gsub_len
-        if script_list < 0 or script_list + 2 > gsub_end:
+    def _find_table_script(self, table_end: Int, script_list: Int, wanted_tag: Int) -> Int:
+        if script_list < 0 or script_list + 2 > table_end:
             return -1
-        var count = min(self.u16(script_list), (gsub_end - script_list - 2) // 6)
+        var count = min(self.u16(script_list), (table_end - script_list - 2) // 6)
         for i in range(count):
             var rec = script_list + 2 + i * 6
             if self.u32(rec) == wanted_tag:
                 return script_list + self.u16(rec + 4)
         return -1
+
+    def _resolve_script_offset(self, table_end: Int, script_list: Int, script_tag: String) -> Int:
+        """Resolves OpenType ScriptList entry with Indic/SEA v2->v1 tag fallback and DFLT/latn fallback."""
+        var v2_tag = String("")
+        if script_tag == "deva":
+            v2_tag = "dev2"
+        elif script_tag == "beng":
+            v2_tag = "bng2"
+        elif script_tag == "taml":
+            v2_tag = "tml2"
+        elif script_tag == "mymr":
+            v2_tag = "mym2"
+        var off = -1
+        if v2_tag.byte_length() == 4:
+            off = self._find_table_script(table_end, script_list, tag_value(v2_tag))
+        if off < 0:
+            off = self._find_table_script(table_end, script_list, tag_value(script_tag))
+        if off < 0:
+            off = self._find_table_script(table_end, script_list, tag_value("DFLT"))
+        if off < 0 and (script_tag == "latn" or script_tag == "DFLT"):
+            off = self._find_table_script(table_end, script_list, tag_value("latn"))
+        return off
+
+    def _find_gsub_script(self, script_list: Int, wanted_tag: Int) -> Int:
+        var gsub_len = self.table_length("GSUB")
+        var gsub_end = self.gsub_offset + gsub_len
+        return self._find_table_script(gsub_end, script_list, wanted_tag)
+
+    def find_gpos_lookups(self, script_tag: String, lang_tag: String = "") -> List[Tuple[Int, Int]]:
+        """Resolves GPOS `(lookup_offset, feature_tag)` entries scoped by `ScriptList` and `LangSys`."""
+        var out = List[Tuple[Int, Int]]()
+        var gpos = self.table("GPOS")
+        var gpos_len = self.table_length("GPOS")
+        if gpos < 0 or gpos_len < 10 or gpos + gpos_len > len(self.data):
+            return out^
+        var gpos_end = gpos + gpos_len
+        var script_list = gpos + self.u16(gpos + 4)
+        var feature_list = gpos + self.u16(gpos + 6)
+        var lookup_list = gpos + self.u16(gpos + 8)
+        if script_list + 2 > gpos_end or feature_list + 2 > gpos_end or lookup_list + 2 > gpos_end:
+            return out^
+        var feat_count = min(self.u16(feature_list), (gpos_end - feature_list - 2) // 6)
+        var lookup_count = min(self.u16(lookup_list), (gpos_end - lookup_list - 2) // 2)
+        var f_indices = List[Int]()
+        var script_off = self._resolve_script_offset(gpos_end, script_list, script_tag)
+        if script_off >= 0 and script_off + 4 <= gpos_end:
+            var lang_off = -1
+            var lang_count = min(self.u16(script_off + 2), (gpos_end - script_off - 4) // 6)
+            if lang_tag.byte_length() == 4:
+                var want_lang = tag_value(lang_tag)
+                for i in range(lang_count):
+                    var lrec = script_off + 4 + i * 6
+                    if self.u32(lrec) == want_lang:
+                        lang_off = script_off + self.u16(lrec + 4)
+                        break
+            if lang_off < 0:
+                var def_off = self.u16(script_off)
+                if def_off != 0:
+                    lang_off = script_off + def_off
+                elif lang_count > 0:
+                    lang_off = script_off + self.u16(script_off + 4 + 4)
+            if lang_off >= 0 and lang_off + 6 <= gpos_end:
+                var req_idx = self.u16(lang_off + 2)
+                if req_idx != 0xFFFF and req_idx < feat_count:
+                    f_indices.append(req_idx)
+                var lang_fc = min(self.u16(lang_off + 4), (gpos_end - lang_off - 6) // 2)
+                for i in range(lang_fc):
+                    var fi = self.u16(lang_off + 6 + i * 2)
+                    if fi < feat_count:
+                        f_indices.append(fi)
+        elif self.u16(script_list) == 0:
+            # Minimal GPOS tables with an empty ScriptList still expose FeatureList records directly.
+            for fi in range(feat_count):
+                f_indices.append(fi)
+        if len(f_indices) == 0:
+            return out^
+        var seen = Dict[Int, Int]()
+        var lookup_ids = List[Int]()
+        for fi in f_indices:
+            var frec = feature_list + 2 + fi * 6
+            var ftag = self.u32(frec)
+            var ftab = feature_list + self.u16(frec + 4)
+            if ftab + 4 > gpos_end:
+                continue
+            var lcnt = min(self.u16(ftab + 2), (gpos_end - ftab - 4) // 2)
+            for k in range(lcnt):
+                var li = self.u16(ftab + 4 + k * 2)
+                if li < lookup_count and li not in seen:
+                    seen[li] = ftag
+                    lookup_ids.append(li)
+        sort_ints(lookup_ids)
+        for li in lookup_ids:
+            var l_off = lookup_list + self.u16(lookup_list + 2 + li * 2)
+            if l_off >= gpos and l_off + 6 <= gpos_end:
+                var ft_opt = seen.get(li)
+                out.append((l_off, ft_opt.value() if ft_opt else 0))
+        return out^
+
+    def _value_record_byte_size(self, value_format: Int) -> Int:
+        var cnt = 0
+        for b in range(8):
+            if (value_format & (1 << b)) != 0:
+                cnt += 1
+        return cnt * 2
+
+    def _gpos_next_non_ignored(
+        self, gids: List[Int], start_idx: Int, lookup_flag: Int, mfs: Int
+    ) -> Int:
+        var j = start_idx
+        while j < len(gids):
+            if not self.should_ignore_glyph(gids[j], lookup_flag, mfs):
+                return j
+            j += 1
+        return -1
+
+    def _gpos_prev_non_ignored(
+        self, gids: List[Int], start_idx: Int, lookup_flag: Int, mfs: Int
+    ) -> Int:
+        var j = start_idx
+        while j >= 0:
+            if not self.should_ignore_glyph(gids[j], lookup_flag, mfs):
+                return j
+            j -= 1
+        return -1
+
+    def _apply_gpos_lookup_at(
+        self,
+        lookup: Int,
+        gpos: Int,
+        gpos_end: Int,
+        lookup_list: Int,
+        lookup_count: Int,
+        gids: List[Int],
+        mut x_adv: List[Float32],
+        mut x_off: List[Float32],
+        mut y_off: List[Float32],
+        pos_start: Int,
+        pos_end: Int,
+        depth: Int,
+        rtl: Bool = False,
+    ):
+        if depth > 4 or lookup < gpos or lookup + 6 > gpos_end:
+            return
+        var kind = self.u16(lookup)
+        var lookup_flag = self.u16(lookup + 2)
+        var is_rtl_marks = rtl or ((lookup_flag & LOOKUP_FLAG_RIGHT_TO_LEFT) != 0)
+        var count = min(self.u16(lookup + 4), (gpos_end - lookup - 6) // 2)
+        var mfs = -1
+        if (lookup_flag & LOOKUP_FLAG_USE_MARK_FILTERING_SET) != 0:
+            var mfs_off = lookup + 6 + count * 2
+            if mfs_off + 2 <= gpos_end:
+                mfs = self.u16(mfs_off)
+        var n = len(gids)
+        var lo = max(0, pos_start)
+        var hi = min(n, pos_end)
+        for i in range(lo, hi):
+            var gid = gids[i]
+            if self.should_ignore_glyph(gid, lookup_flag, mfs):
+                continue
+            for si in range(count):
+                var sub = lookup + self.u16(lookup + 6 + si * 2)
+                if sub < gpos or sub + 6 > gpos_end:
+                    continue
+                var sub_kind = kind
+                if kind == 9:
+                    if sub + 8 > gpos_end or self.u16(sub) != 1:
+                        continue
+                    sub_kind = self.u16(sub + 2)
+                    sub = sub + self.u32(sub + 4)
+                    if sub < gpos or sub + 6 > gpos_end:
+                        continue
+
+                if sub_kind == 1:
+                    # SinglePos (Formats 1 & 2)
+                    var fmt = self.u16(sub)
+                    var cov = sub + self.u16(sub + 2)
+                    var vfmt = self.u16(sub + 4)
+                    var cidx = self.coverage_index(cov, gid)
+                    if cidx < 0:
+                        continue
+                    if fmt == 1:
+                        var v = self._read_value_record_xy_adv(sub + 6, vfmt, sub, gpos_end)
+                        x_off[i] += v[0]
+                        y_off[i] += v[1]
+                        x_adv[i] += v[2]
+                        break
+                    elif fmt == 2 and sub + 8 <= gpos_end:
+                        var vcnt = self.u16(sub + 6)
+                        if cidx < vcnt:
+                            var rsz = self._value_record_byte_size(vfmt)
+                            var rec_off = sub + 8 + cidx * rsz
+                            if rec_off + rsz <= gpos_end:
+                                var v = self._read_value_record_xy_adv(rec_off, vfmt, sub, gpos_end)
+                                x_off[i] += v[0]
+                                y_off[i] += v[1]
+                                x_adv[i] += v[2]
+                                break
+
+                elif sub_kind == 2:
+                    # PairPos (Formats 1 & 2) with GDEF mark-skipping
+                    var j = self._gpos_next_non_ignored(gids, i + 1, lookup_flag, mfs)
+                    if j < 0:
+                        continue
+                    var right = gids[j]
+                    var fmt = self.u16(sub)
+                    var cov = sub + self.u16(sub + 2)
+                    var cidx = self.coverage_index(cov, gid)
+                    if cidx < 0 or sub + 10 > gpos_end:
+                        continue
+                    var vf1 = self.u16(sub + 4)
+                    var vf2 = self.u16(sub + 6)
+                    var sz1 = self._value_record_byte_size(vf1)
+                    var sz2 = self._value_record_byte_size(vf2)
+                    var hit = False
+                    if fmt == 1:
+                        var psc = self.u16(sub + 8)
+                        if cidx < psc and sub + 10 + cidx * 2 + 2 <= gpos_end:
+                            var pset = sub + self.u16(sub + 10 + cidx * 2)
+                            if pset >= gpos and pset + 2 <= gpos_end:
+                                var pvc = self.u16(pset)
+                                var stride = 2 + sz1 + sz2
+                                for pi in range(pvc):
+                                    var rec = pset + 2 + pi * stride
+                                    if rec + stride > gpos_end:
+                                        break
+                                    if self.u16(rec) == right:
+                                        if sz1 > 0:
+                                            var v1 = self._read_value_record_xy_adv(rec + 2, vf1, sub, gpos_end)
+                                            x_off[i] += v1[0]; y_off[i] += v1[1]; x_adv[i] += v1[2]
+                                        if sz2 > 0:
+                                            var v2 = self._read_value_record_xy_adv(rec + 2 + sz1, vf2, sub, gpos_end)
+                                            x_off[j] += v2[0]; y_off[j] += v2[1]; x_adv[j] += v2[2]
+                                        hit = True
+                                        break
+                    elif fmt == 2 and sub + 16 <= gpos_end:
+                        var cdef1 = sub + self.u16(sub + 8)
+                        var cdef2 = sub + self.u16(sub + 10)
+                        var cc1 = self.u16(sub + 12)
+                        var cc2 = self.u16(sub + 14)
+                        var cl1 = self.class_of(cdef1, gid)
+                        var cl2 = self.class_of(cdef2, right)
+                        if cl1 < cc1 and cl2 < cc2:
+                            var rec = sub + 16 + (cl1 * cc2 + cl2) * (sz1 + sz2)
+                            if rec + sz1 + sz2 <= gpos_end:
+                                if sz1 > 0:
+                                    var v1 = self._read_value_record_xy_adv(rec, vf1, sub, gpos_end)
+                                    x_off[i] += v1[0]; y_off[i] += v1[1]; x_adv[i] += v1[2]
+                                if sz2 > 0:
+                                    var v2 = self._read_value_record_xy_adv(rec + sz1, vf2, sub, gpos_end)
+                                    x_off[j] += v2[0]; y_off[j] += v2[1]; x_adv[j] += v2[2]
+                                hit = True
+                    if hit:
+                        break
+
+                elif sub_kind == 3:
+                    # CursivePos (LookupType 3, Format 1): honor LOOKUP_FLAG_RIGHT_TO_LEFT (0x0001)
+                    if self.u16(sub) != 1 or sub + 6 > gpos_end:
+                        continue
+                    var j = self._gpos_next_non_ignored(gids, i + 1, lookup_flag, mfs)
+                    if j < 0:
+                        continue
+                    var cov = sub + self.u16(sub + 2)
+                    var ecnt = self.u16(sub + 4)
+                    var idx_i = self.coverage_index(cov, gid)
+                    var idx_j = self.coverage_index(cov, gids[j])
+                    if idx_i < 0 or idx_j < 0 or idx_i >= ecnt or idx_j >= ecnt:
+                        continue
+                    var rec_i = sub + 6 + idx_i * 4
+                    var rec_j = sub + 6 + idx_j * 4
+                    if rec_i + 4 > gpos_end or rec_j + 4 > gpos_end:
+                        continue
+                    var exit_rel = self.u16(rec_i + 2)
+                    var entry_rel = self.u16(rec_j)
+                    if exit_rel == 0 or entry_rel == 0:
+                        continue
+                    var ex = self._read_anchor(sub + exit_rel, gpos, gpos_end)
+                    var en = self._read_anchor(sub + entry_rel, gpos, gpos_end)
+                    if ex[0] and en[0]:
+                        if (lookup_flag & LOOKUP_FLAG_RIGHT_TO_LEFT) != 0:
+                            # RTL cursive attachment: glyph i's exit aligns to glyph j's entry
+                            y_off[i] += (y_off[j] + en[2]) - ex[2]
+                            x_adv[i] = x_adv[i] - ex[1]
+                            x_adv[j] = en[1]
+                        else:
+                            # LTR cursive attachment: glyph j's entry aligns to glyph i's exit
+                            y_off[j] += (y_off[i] + ex[2]) - en[2]
+                            x_adv[i] = ex[1] - en[1]
+                        break
+
+                elif sub_kind == 4:
+                    # MarkBasePos (LookupType 4, Format 1): v11-E `#098` RTL visual-order compensation
+                    if self.u16(sub) != 1 or sub + 12 > gpos_end:
+                        continue
+                    var mark_cov = sub + self.u16(sub + 2)
+                    var base_cov = sub + self.u16(sub + 4)
+                    var cc = self.u16(sub + 6)
+                    var mark_arr = sub + self.u16(sub + 8)
+                    var base_arr = sub + self.u16(sub + 10)
+                    var midx = self.coverage_index(mark_cov, gid)
+                    if midx < 0 or cc == 0 or mark_arr + 2 > gpos_end or base_arr + 2 > gpos_end:
+                        continue
+                    # Find preceding base glyph (skip intervening marks and LookupFlag-ignored glyphs)
+                    var bi = i - 1
+                    var sum_adv = Float32(0.0)
+                    while bi >= 0:
+                        var cls_b = self.gdef_glyph_class(gids[bi])
+                        if cls_b == GDEF_CLASS_MARK or self.should_ignore_glyph(gids[bi], lookup_flag, mfs):
+                            sum_adv += x_adv[bi]
+                            bi -= 1
+                            continue
+                        break
+                    if bi < 0:
+                        continue
+                    var bidx = self.coverage_index(base_cov, gids[bi])
+                    if bidx < 0:
+                        continue
+                    if midx >= self.u16(mark_arr) or bidx >= self.u16(base_arr):
+                        continue
+                    var mrec = mark_arr + 2 + midx * 4
+                    if mrec + 4 > gpos_end:
+                        continue
+                    var mcls = self.u16(mrec)
+                    var ma_rel = self.u16(mrec + 2)
+                    if mcls >= cc or ma_rel == 0:
+                        continue
+                    var brec = base_arr + 2 + (bidx * cc + mcls) * 2
+                    if brec + 2 > gpos_end:
+                        continue
+                    var ba_rel = self.u16(brec)
+                    if ba_rel == 0:
+                        continue
+                    var ma = self._read_anchor(mark_arr + ma_rel, gpos, gpos_end)
+                    var ba = self._read_anchor(base_arr + ba_rel, gpos, gpos_end)
+                    if ma[0] and ba[0]:
+                        if is_rtl_marks:
+                            # Visual RTL reversal places mark before base: strip LTR `-x_adv[bi]` shift
+                            x_off[i] = x_off[bi] + (ba[1] - ma[1]) + sum_adv
+                        else:
+                            x_off[i] = x_off[bi] + (ba[1] - ma[1]) - x_adv[bi] - sum_adv
+                        y_off[i] = y_off[bi] + (ba[2] - ma[2])
+                        x_adv[i] = Float32(0.0)
+                        break
+
+                elif sub_kind == 5:
+                    # MarkLigPos (LookupType 5, Format 1): v11-E `#098` RTL visual-order compensation
+                    if self.u16(sub) != 1 or sub + 12 > gpos_end:
+                        continue
+                    var mark_cov = sub + self.u16(sub + 2)
+                    var lig_cov = sub + self.u16(sub + 4)
+                    var cc = self.u16(sub + 6)
+                    var mark_arr = sub + self.u16(sub + 8)
+                    var lig_arr = sub + self.u16(sub + 10)
+                    var midx = self.coverage_index(mark_cov, gid)
+                    if midx < 0 or cc == 0 or mark_arr + 2 > gpos_end or lig_arr + 2 > gpos_end:
+                        continue
+                    var li = i - 1
+                    var mark_seq = 0
+                    var sum_adv = Float32(0.0)
+                    while li >= 0:
+                        var cls_l = self.gdef_glyph_class(gids[li])
+                        if cls_l == GDEF_CLASS_MARK:
+                            sum_adv += x_adv[li]
+                            mark_seq += 1
+                            li -= 1
+                            continue
+                        if self.should_ignore_glyph(gids[li], lookup_flag, mfs):
+                            sum_adv += x_adv[li]
+                            li -= 1
+                            continue
+                        break
+                    if li < 0:
+                        continue
+                    var lidx = self.coverage_index(lig_cov, gids[li])
+                    if lidx < 0 or midx >= self.u16(mark_arr) or lidx >= self.u16(lig_arr):
+                        continue
+                    var mrec = mark_arr + 2 + midx * 4
+                    var lat_rel_off = lig_arr + 2 + lidx * 2
+                    if mrec + 4 > gpos_end or lat_rel_off + 2 > gpos_end:
+                        continue
+                    var mcls = self.u16(mrec)
+                    var ma_rel = self.u16(mrec + 2)
+                    var lat = lig_arr + self.u16(lat_rel_off)
+                    if mcls >= cc or ma_rel == 0 or lat < gpos or lat + 2 > gpos_end:
+                        continue
+                    var comp_cnt = self.u16(lat)
+                    if comp_cnt == 0:
+                        continue
+                    var comp_idx = min(mark_seq, comp_cnt - 1)
+                    var crec = lat + 2 + (comp_idx * cc + mcls) * 2
+                    if crec + 2 > gpos_end:
+                        continue
+                    var la_rel = self.u16(crec)
+                    if la_rel == 0:
+                        continue
+                    var ma = self._read_anchor(mark_arr + ma_rel, gpos, gpos_end)
+                    var la = self._read_anchor(lat + la_rel, gpos, gpos_end)
+                    if ma[0] and la[0]:
+                        if is_rtl_marks:
+                            # Visual RTL reversal places mark before ligature: strip LTR `-x_adv[li]` shift
+                            x_off[i] = x_off[li] + (la[1] - ma[1]) + sum_adv
+                        else:
+                            x_off[i] = x_off[li] + (la[1] - ma[1]) - x_adv[li] - sum_adv
+                        y_off[i] = y_off[li] + (la[2] - ma[2])
+                        x_adv[i] = Float32(0.0)
+                        break
+
+                elif sub_kind == 6:
+                    # MarkMarkPos (LookupType 6, Format 1): v11-E `#098` RTL visual-order compensation
+                    if self.u16(sub) != 1 or sub + 12 > gpos_end:
+                        continue
+                    var m1_cov = sub + self.u16(sub + 2)
+                    var m2_cov = sub + self.u16(sub + 4)
+                    var cc = self.u16(sub + 6)
+                    var m1_arr = sub + self.u16(sub + 8)
+                    var m2_arr = sub + self.u16(sub + 10)
+                    var m1i = self.coverage_index(m1_cov, gid)
+                    if m1i < 0 or cc == 0 or m1_arr + 2 > gpos_end or m2_arr + 2 > gpos_end:
+                        continue
+                    var prev_m = self._gpos_prev_non_ignored(gids, i - 1, lookup_flag, mfs)
+                    if prev_m < 0:
+                        continue
+                    var m2i = self.coverage_index(m2_cov, gids[prev_m])
+                    if m2i < 0 or m1i >= self.u16(m1_arr) or m2i >= self.u16(m2_arr):
+                        continue
+                    var mrec = m1_arr + 2 + m1i * 4
+                    if mrec + 4 > gpos_end:
+                        continue
+                    var mcls = self.u16(mrec)
+                    var ma1_rel = self.u16(mrec + 2)
+                    if mcls >= cc or ma1_rel == 0:
+                        continue
+                    var m2rec = m2_arr + 2 + (m2i * cc + mcls) * 2
+                    if m2rec + 2 > gpos_end:
+                        continue
+                    var ma2_rel = self.u16(m2rec)
+                    if ma2_rel == 0:
+                        continue
+                    var ma1 = self._read_anchor(m1_arr + ma1_rel, gpos, gpos_end)
+                    var ma2 = self._read_anchor(m2_arr + ma2_rel, gpos, gpos_end)
+                    if ma1[0] and ma2[0]:
+                        var sum_adv_mm = Float32(0.0)
+                        for k_mm in range(prev_m + 1, i):
+                            sum_adv_mm += x_adv[k_mm]
+                        if is_rtl_marks:
+                            # Visual RTL reversal places mark `i` before `prev_m`: strip LTR `-x_adv[prev_m]` shift
+                            x_off[i] = x_off[prev_m] + (ma2[1] - ma1[1]) + sum_adv_mm
+                        else:
+                            x_off[i] = x_off[prev_m] + (ma2[1] - ma1[1]) - x_adv[prev_m] - sum_adv_mm
+                        y_off[i] = y_off[prev_m] + (ma2[2] - ma1[2])
+                        x_adv[i] = Float32(0.0)
+                        break
+
+                elif sub_kind == 7:
+                    # ContextPos (LookupType 7, Formats 1, 2 & 3)
+                    var fmt = self.u16(sub)
+                    if (fmt == 1 or fmt == 2) and sub + 6 <= gpos_end:
+                        var cov = sub + self.u16(sub + 2)
+                        var cidx = self.coverage_index(cov, gid)
+                        if cidx >= 0:
+                            var class_def = 0
+                            var set_cnt: Int
+                            var set_arr: Int
+                            var set_idx = cidx
+                            if fmt == 1:
+                                set_cnt = self.u16(sub + 4)
+                                set_arr = sub + 6
+                            else:
+                                if sub + 8 > gpos_end:
+                                    continue
+                                class_def = sub + self.u16(sub + 4)
+                                set_cnt = self.u16(sub + 6)
+                                set_arr = sub + 8
+                                set_idx = self.class_of(class_def, gid)
+                            if set_idx >= 0 and set_idx < set_cnt and set_arr + set_idx * 2 + 2 <= gpos_end:
+                                var rset_rel = self.u16(set_arr + set_idx * 2)
+                                if rset_rel != 0:
+                                    var rset = sub + rset_rel
+                                    if rset >= gpos and rset + 2 <= gpos_end:
+                                        var rcnt = self.u16(rset)
+                                        var matched_rule = False
+                                        for ri in range(rcnt):
+                                            if rset + 2 + ri * 2 + 2 > gpos_end:
+                                                break
+                                            var rule = rset + self.u16(rset + 2 + ri * 2)
+                                            if rule < gpos or rule + 4 > gpos_end:
+                                                continue
+                                            var gcnt = self.u16(rule)
+                                            var pcnt = self.u16(rule + 2)
+                                            if gcnt < 1 or rule + 4 + (gcnt - 1) * 2 + pcnt * 4 > gpos_end:
+                                                continue
+                                            var matched_pos = List[Int](capacity=gcnt)
+                                            matched_pos.append(i)
+                                            var cur_idx = i
+                                            var ok = True
+                                            for k in range(1, gcnt):
+                                                cur_idx = self._gpos_next_non_ignored(gids, cur_idx + 1, lookup_flag, mfs)
+                                                if cur_idx < 0 or cur_idx >= n:
+                                                    ok = False
+                                                    break
+                                                var want = self.u16(rule + 4 + (k - 1) * 2)
+                                                var got = gids[cur_idx] if fmt == 1 else self.class_of(class_def, gids[cur_idx])
+                                                if got != want:
+                                                    ok = False
+                                                    break
+                                                matched_pos.append(cur_idx)
+                                            if ok:
+                                                var rec_base = rule + 4 + (gcnt - 1) * 2
+                                                for pi in range(pcnt):
+                                                    var seq_idx = self.u16(rec_base + pi * 4)
+                                                    var l_idx = self.u16(rec_base + pi * 4 + 2)
+                                                    if seq_idx < len(matched_pos) and l_idx < lookup_count:
+                                                        var target_pos = matched_pos[seq_idx]
+                                                        var nested = lookup_list + self.u16(lookup_list + 2 + l_idx * 2)
+                                                        self._apply_gpos_lookup_at(
+                                                            nested, gpos, gpos_end, lookup_list, lookup_count,
+                                                            gids, x_adv, x_off, y_off, target_pos, target_pos + 1, depth + 1, rtl,
+                                                        )
+                                                matched_rule = True
+                                                break
+                                        if matched_rule:
+                                            break
+                    elif fmt == 3 and sub + 6 <= gpos_end:
+                        var gcnt = self.u16(sub + 2)
+                        var pcnt = self.u16(sub + 4)
+                        if gcnt > 0 and sub + 6 + gcnt * 2 + pcnt * 4 <= gpos_end:
+                            var matched_pos = List[Int](capacity=gcnt)
+                            var cur_idx = i
+                            var ok = True
+                            for k in range(gcnt):
+                                if cur_idx < 0 or cur_idx >= n:
+                                    ok = False
+                                    break
+                                var cov_k = sub + self.u16(sub + 6 + k * 2)
+                                if self.coverage_index(cov_k, gids[cur_idx]) < 0:
+                                    ok = False
+                                    break
+                                matched_pos.append(cur_idx)
+                                if k + 1 < gcnt:
+                                    cur_idx = self._gpos_next_non_ignored(gids, cur_idx + 1, lookup_flag, mfs)
+                            if ok:
+                                var rec_base = sub + 6 + gcnt * 2
+                                for pi in range(pcnt):
+                                    var seq_idx = self.u16(rec_base + pi * 4)
+                                    var l_idx = self.u16(rec_base + pi * 4 + 2)
+                                    if seq_idx < len(matched_pos) and l_idx < lookup_count:
+                                        var target_pos = matched_pos[seq_idx]
+                                        var nested = lookup_list + self.u16(lookup_list + 2 + l_idx * 2)
+                                        self._apply_gpos_lookup_at(
+                                            nested,
+                                            gpos,
+                                            gpos_end,
+                                            lookup_list,
+                                            lookup_count,
+                                            gids,
+                                            x_adv,
+                                            x_off,
+                                            y_off,
+                                            target_pos,
+                                            target_pos + 1,
+                                            depth + 1,
+                                            rtl,
+                                        )
+                                break
+
+                elif sub_kind == 8:
+                    # ChainContextPos (LookupType 8, Formats 1, 2 & 3)
+                    var fmt = self.u16(sub)
+                    if (fmt == 1 or fmt == 2) and sub + 6 <= gpos_end:
+                        var cov = sub + self.u16(sub + 2)
+                        var cidx = self.coverage_index(cov, gid)
+                        if cidx >= 0:
+                            var bt_cdef = 0
+                            var in_cdef = 0
+                            var la_cdef = 0
+                            var set_cnt: Int
+                            var set_arr: Int
+                            var set_idx = cidx
+                            if fmt == 1:
+                                set_cnt = self.u16(sub + 4)
+                                set_arr = sub + 6
+                            else:
+                                if sub + 12 > gpos_end:
+                                    continue
+                                bt_cdef = sub + self.u16(sub + 4)
+                                in_cdef = sub + self.u16(sub + 6)
+                                la_cdef = sub + self.u16(sub + 8)
+                                set_cnt = self.u16(sub + 10)
+                                set_arr = sub + 12
+                                set_idx = self.class_of(in_cdef, gid)
+                            if set_idx >= 0 and set_idx < set_cnt and set_arr + set_idx * 2 + 2 <= gpos_end:
+                                var rset_rel = self.u16(set_arr + set_idx * 2)
+                                if rset_rel != 0:
+                                    var rset = sub + rset_rel
+                                    if rset >= gpos and rset + 2 <= gpos_end:
+                                        var rcnt = self.u16(rset)
+                                        var matched_rule = False
+                                        for ri in range(rcnt):
+                                            if rset + 2 + ri * 2 + 2 > gpos_end:
+                                                break
+                                            var rule = rset + self.u16(rset + 2 + ri * 2)
+                                            if rule < gpos or rule + 8 > gpos_end:
+                                                continue
+                                            var roff = rule
+                                            var bt_cnt = self.u16(roff); roff += 2
+                                            if roff + bt_cnt * 2 + 2 > gpos_end:
+                                                continue
+                                            var bt_seq = roff; roff += bt_cnt * 2
+                                            var in_cnt = self.u16(roff); roff += 2
+                                            if in_cnt < 1 or roff + (in_cnt - 1) * 2 + 2 > gpos_end:
+                                                continue
+                                            var in_seq = roff; roff += (in_cnt - 1) * 2
+                                            var la_cnt = self.u16(roff); roff += 2
+                                            if roff + la_cnt * 2 + 2 > gpos_end:
+                                                continue
+                                            var la_seq = roff; roff += la_cnt * 2
+                                            var pcnt = self.u16(roff); roff += 2
+                                            if roff + pcnt * 4 > gpos_end:
+                                                continue
+                                            var ok = True
+                                            var matched_pos = List[Int](capacity=in_cnt)
+                                            matched_pos.append(i)
+                                            var cur_idx = i
+                                            for k in range(1, in_cnt):
+                                                cur_idx = self._gpos_next_non_ignored(gids, cur_idx + 1, lookup_flag, mfs)
+                                                if cur_idx < 0 or cur_idx >= n:
+                                                    ok = False; break
+                                                var want = self.u16(in_seq + (k - 1) * 2)
+                                                var got = gids[cur_idx] if fmt == 1 else self.class_of(in_cdef, gids[cur_idx])
+                                                if got != want:
+                                                    ok = False; break
+                                                matched_pos.append(cur_idx)
+                                            if ok and bt_cnt > 0:
+                                                var b_idx = self._gpos_prev_non_ignored(gids, i - 1, lookup_flag, mfs)
+                                                for k in range(bt_cnt):
+                                                    if b_idx < 0:
+                                                        ok = False; break
+                                                    var want = self.u16(bt_seq + k * 2)
+                                                    var got = gids[b_idx] if fmt == 1 else self.class_of(bt_cdef, gids[b_idx])
+                                                    if got != want:
+                                                        ok = False; break
+                                                    if k + 1 < bt_cnt:
+                                                        b_idx = self._gpos_prev_non_ignored(gids, b_idx - 1, lookup_flag, mfs)
+                                            if ok and la_cnt > 0:
+                                                var l_idx = self._gpos_next_non_ignored(
+                                                    gids, matched_pos[len(matched_pos) - 1] + 1, lookup_flag, mfs
+                                                )
+                                                for k in range(la_cnt):
+                                                    if l_idx < 0:
+                                                        ok = False; break
+                                                    var want = self.u16(la_seq + k * 2)
+                                                    var got = gids[l_idx] if fmt == 1 else self.class_of(la_cdef, gids[l_idx])
+                                                    if got != want:
+                                                        ok = False; break
+                                                    if k + 1 < la_cnt:
+                                                        l_idx = self._gpos_next_non_ignored(gids, l_idx + 1, lookup_flag, mfs)
+                                            if ok:
+                                                for pi in range(pcnt):
+                                                    var seq_idx = self.u16(roff + pi * 4)
+                                                    var lk_idx = self.u16(roff + pi * 4 + 2)
+                                                    if seq_idx < len(matched_pos) and lk_idx < lookup_count:
+                                                        var target_pos = matched_pos[seq_idx]
+                                                        var nested = lookup_list + self.u16(lookup_list + 2 + lk_idx * 2)
+                                                        self._apply_gpos_lookup_at(
+                                                            nested, gpos, gpos_end, lookup_list, lookup_count,
+                                                            gids, x_adv, x_off, y_off, target_pos, target_pos + 1, depth + 1, rtl,
+                                                        )
+                                                matched_rule = True
+                                                break
+                                        if matched_rule:
+                                            break
+                    elif fmt == 3 and sub + 4 <= gpos_end:
+                        var off = sub + 2
+                        var bt_cnt = self.u16(off); off += 2
+                        if off + bt_cnt * 2 + 2 > gpos_end:
+                            continue
+                        var bt_off = off; off += bt_cnt * 2
+                        var in_cnt = self.u16(off); off += 2
+                        if in_cnt == 0 or off + in_cnt * 2 + 2 > gpos_end:
+                            continue
+                        var in_off = off; off += in_cnt * 2
+                        var la_cnt = self.u16(off); off += 2
+                        if off + la_cnt * 2 + 2 > gpos_end:
+                            continue
+                        var la_off = off; off += la_cnt * 2
+                        var pcnt = self.u16(off); off += 2
+                        if off + pcnt * 4 > gpos_end:
+                            continue
+
+                        var ok = True
+                        # Match input
+                        var matched_pos = List[Int](capacity=in_cnt)
+                        var cur_idx = i
+                        for k in range(in_cnt):
+                            if cur_idx < 0 or cur_idx >= n:
+                                ok = False; break
+                            if self.coverage_index(sub + self.u16(in_off + k * 2), gids[cur_idx]) < 0:
+                                ok = False; break
+                            matched_pos.append(cur_idx)
+                            if k + 1 < in_cnt:
+                                cur_idx = self._gpos_next_non_ignored(gids, cur_idx + 1, lookup_flag, mfs)
+                        # Match backtrack (reverse order from i - 1)
+                        if ok and bt_cnt > 0:
+                            var b_idx = self._gpos_prev_non_ignored(gids, i - 1, lookup_flag, mfs)
+                            for k in range(bt_cnt):
+                                if b_idx < 0:
+                                    ok = False; break
+                                if self.coverage_index(sub + self.u16(bt_off + k * 2), gids[b_idx]) < 0:
+                                    ok = False; break
+                                if k + 1 < bt_cnt:
+                                    b_idx = self._gpos_prev_non_ignored(gids, b_idx - 1, lookup_flag, mfs)
+                        # Match lookahead (forward from last matched input)
+                        if ok and la_cnt > 0:
+                            var l_idx = self._gpos_next_non_ignored(
+                                gids, matched_pos[len(matched_pos) - 1] + 1, lookup_flag, mfs
+                            )
+                            for k in range(la_cnt):
+                                if l_idx < 0:
+                                    ok = False; break
+                                if self.coverage_index(sub + self.u16(la_off + k * 2), gids[l_idx]) < 0:
+                                    ok = False; break
+                                if k + 1 < la_cnt:
+                                    l_idx = self._gpos_next_non_ignored(gids, l_idx + 1, lookup_flag, mfs)
+                        if ok:
+                            for pi in range(pcnt):
+                                var seq_idx = self.u16(off + pi * 4)
+                                var lk_idx = self.u16(off + pi * 4 + 2)
+                                if seq_idx < len(matched_pos) and lk_idx < lookup_count:
+                                    var target_pos = matched_pos[seq_idx]
+                                    var nested = lookup_list + self.u16(lookup_list + 2 + lk_idx * 2)
+                                    self._apply_gpos_lookup_at(
+                                        nested,
+                                        gpos,
+                                        gpos_end,
+                                        lookup_list,
+                                        lookup_count,
+                                        gids,
+                                        x_adv,
+                                        x_off,
+                                        y_off,
+                                        target_pos,
+                                        target_pos + 1,
+                                        depth + 1,
+                                        rtl,
+                                    )
+                            break
+
+    def apply_gpos(
+        self,
+        gids: List[Int],
+        mut x_adv: List[Float32],
+        mut x_off: List[Float32],
+        mut y_off: List[Float32],
+        script_tag: String,
+        lang_tag: String = "",
+        rtl: Bool = False,
+    ):
+        """Unified OpenType GPOS positioning engine driven by `find_gpos_lookups(script_tag, lang_tag)`
+        covering LookupTypes 1–9 (Single, Pair, Cursive, MarkBase, MarkLig, MarkMark, Context,
+        ChainContext, Extension) with GDEF `LookupFlag` mark-skipping, RTL visual-order mark
+        compensation (`rtl=True` / `LOOKUP_FLAG_RIGHT_TO_LEFT`), and legacy `kern` fallback."""
+        var n = len(gids)
+        if n == 0:
+            return
+        var gpos = self.table("GPOS")
+        var gpos_len = self.table_length("GPOS")
+        if gpos < 0 or gpos_len < 10 or gpos + gpos_len > len(self.data):
+            # Fallback to TrueType legacy `kern` table when no GPOS table exists
+            for i in range(n - 1):
+                x_adv[i] += self.old_kern(gids[i], gids[i + 1])
+            return
+        var gpos_end = gpos + gpos_len
+        var lookup_list = gpos + self.u16(gpos + 8)
+        if lookup_list + 2 > gpos_end:
+            return
+        var lookup_count = min(self.u16(lookup_list), (gpos_end - lookup_list - 2) // 2)
+        var lookups = self.find_gpos_lookups(script_tag, lang_tag)
+        if len(lookups) == 0:
+            for i in range(n - 1):
+                x_adv[i] += self.kerning(gids[i], gids[i + 1])
+            return
+        for li in range(len(lookups)):
+            var l_off = lookups[li][0]
+            self._apply_gpos_lookup_at(
+                l_off,
+                gpos,
+                gpos_end,
+                lookup_list,
+                lookup_count,
+                gids,
+                x_adv,
+                x_off,
+                y_off,
+                0,
+                n,
+                0,
+                rtl,
+            )
 
     def find_gsub_lookups(self, script_tag: String, lang_tag: String = "") -> List[Tuple[Int, UInt32]]:
         var out = List[Tuple[Int, UInt32]]()
@@ -2381,11 +3747,7 @@ struct TrueTypeFont(Copyable, Movable):
         if script_list + 2 > gsub_end or feature_list + 2 > gsub_end:
             return out^
 
-        var script_off = self._find_gsub_script(script_list, tag_value(script_tag))
-        if script_off < 0:
-            script_off = self._find_gsub_script(script_list, tag_value("DFLT"))
-        if script_off < 0 and (script_tag == "latn" or script_tag == "DFLT"):
-            script_off = self._find_gsub_script(script_list, tag_value("latn"))
+        var script_off = self._resolve_script_offset(gsub_end, script_list, script_tag)
         if script_off < 0 or script_off + 4 > gsub_end:
             return out^
 
@@ -2442,7 +3804,13 @@ struct TrueTypeFont(Copyable, Movable):
             out.append((lidx, m.value() if m else UInt32(0)))
         return out^
 
-    def apply_gsub(self, mut glyphs: List[GsubGlyph], script_tag: String, lang_tag: String = ""):
+    def apply_gsub(
+        self,
+        mut glyphs: List[GsubGlyph],
+        script_tag: String,
+        lang_tag: String = "",
+        stage_mask: UInt32 = UInt32(0xFFFFFFFF),
+    ):
         if self.gsub_offset < 0 or len(glyphs) == 0:
             return
         var lookups = self.find_gsub_lookups(script_tag, lang_tag)
@@ -2461,7 +3829,9 @@ struct TrueTypeFont(Copyable, Movable):
                 break
             budget -= 1
             var lidx = entry[0]
-            var fmask = entry[1]
+            var fmask = entry[1] & stage_mask
+            if fmask == 0:
+                continue
             if lidx >= 0 and lidx < lookup_count:
                 var l_off = lookup_list + self.u16(lookup_list + 2 + lidx * 2)
                 self._apply_gsub_lookup(glyphs, l_off, fmask, lookup_list, lookup_count, 0, gsub_end, budget, max_glyphs)

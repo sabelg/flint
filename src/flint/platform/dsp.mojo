@@ -597,13 +597,16 @@ def compute_spatial_3d(
 struct ItdDelayLine(Copyable, Movable):
     """64-sample circular delay line with Hermite cubic fractional interpolation
     for transient-preserving continuous Woodworth interaural time difference (ITD)."""
-    var buffer: List[Float32]
+    var buffer: Array[Float32, 64]
     var write_idx: Int
 
     def __init__(out self):
-        self.buffer = List[Float32]()
-        for _ in range(64):
-            self.buffer.append(0.0)
+        self.buffer = Array[Float32, 64](fill=0.0)
+        self.write_idx = 0
+
+    def reset(mut self):
+        for i in range(64):
+            self.buffer[i] = Float32(0.0)
         self.write_idx = 0
 
     def push(mut self, sample: Float32):

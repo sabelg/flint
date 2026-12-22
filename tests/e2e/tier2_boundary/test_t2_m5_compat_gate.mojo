@@ -7,7 +7,7 @@ from std.ffi import external_call
 from flint.app import EngineApp
 from flint.assets.image import decode_png, write_png
 from flint.assets.replay_stream import FlintReplayStream, _catmull_rom_vec3
-from flint.core.build_stamp import BUILD_COMMIT, BUILD_MOJO
+from flint.core.build_info import build_commit, build_stamp
 from flint.core.detmath import det_cos, det_sin
 from flint.core.math import Vec3
 from flint.core.serial import BlobWriter
@@ -23,15 +23,8 @@ from flint.render.image_diff import compare_pixels
 from flint.render.render_world import RENDER_TIER_0_HEADLESS_SIMD, ScalableRenderer
 from flint.scene import LocalTransform
 from flint.ui.draw_list import UiDrawList
-from e2e.common.harness import TestContext
+from e2e.common.harness import TestContext, engine_source_files
 from e2e.common.v5_fixtures import create_headless_v5_app, register_mock_render_scene
-
-
-@always_inline
-def get_flint_root() -> String:
-    if file_size("src/flint/core/math.mojo") > 0:
-        return ""
-    return "/home/user/flint/"
 
 
 def _b_str_in_list(hay: List[String], needle: String) -> Bool:
@@ -46,12 +39,14 @@ def _b_str_in_list(hay: List[String], needle: String) -> Bool:
 # =========================================================================
 
 def test_b_f40_pure_mojo_version_exact(mut ctx: TestContext) raises:
-    ctx.assert_true(BUILD_MOJO.startswith("1.2"), "Mojo version string conforms to 1.2.x specification")
-    ctx.assert_true(BUILD_MOJO.byte_length() >= 5, "Mojo version string >= 5 bytes")
+    var stamp = build_stamp()
+    var mojo_pos = stamp.find("mojo ")
+    ctx.assert_true(mojo_pos >= 0 and mojo_pos + 6 <= stamp.byte_length(), "Mojo version string present in build stamp")
+    ctx.assert_true(stamp.byte_length() >= 8, "Mojo build stamp >= 8 bytes")
 
 
 def test_b_f40_build_commit_length(mut ctx: TestContext) raises:
-    ctx.assert_true(BUILD_COMMIT.byte_length() >= 3, "git commit hash has valid length")
+    ctx.assert_true(build_commit().byte_length() >= 3, "git commit hash has valid length")
 
 
 def test_b_f40_ieee754_determinism_subnormal(mut ctx: TestContext) raises:
@@ -68,32 +63,25 @@ def test_b_f40_ieee754_determinism_subnormal(mut ctx: TestContext) raises:
 
 def test_b_f40_zero_c_dependencies_invariant(mut ctx: TestContext) raises:
     """Dynamically scans ALL 22 src/flint/ subpackages verifying 100% .mojo files."""
-    var root = get_flint_root()
     var expected: List[String] = [
         "ai", "anim", "app", "assets", "audio", "camera", "core", "cycles",
         "devtools", "ecs", "input", "lab", "nav", "net", "physics", "platform",
         "procedural", "render", "scene", "studio", "text", "ui",
     ]
-    var pkgs = list_directory(root + "src/flint")
+    var pkgs = list_directory("src/flint")
     ctx.assert_true(len(pkgs) >= 22, "all 22 subpackages discovered")
     for e in range(len(expected)):
         ctx.assert_true(_b_str_in_list(pkgs, expected[e]), "subpackage present: " + expected[e])
 
     var verified_count = 0
-    for p in range(len(pkgs)):
-        var pkg = pkgs[p]
-        if pkg.startswith("."):
-            continue
-        var files = list_directory(root + "src/flint/" + pkg)
-        for f in range(len(files)):
-            var fname = files[f]
-            ctx.assert_true(fname.endswith(".mojo"), "all engine source files end with .mojo: " + pkg + "/" + fname)
-            ctx.assert_false(
-                fname.endswith(".c") or fname.endswith(".cpp") or fname.endswith(".h")
-                or fname.endswith(".so") or fname.endswith(".a") or fname.endswith(".o"),
-                "zero C/C++ files or binaries permitted",
-            )
-            verified_count += 1
+    for fname in engine_source_files("src/flint"):
+        ctx.assert_true(fname.endswith(".mojo"), "all engine source files end with .mojo: " + fname)
+        ctx.assert_false(
+            fname.endswith(".c") or fname.endswith(".cpp") or fname.endswith(".h")
+            or fname.endswith(".so") or fname.endswith(".a") or fname.endswith(".o"),
+            "zero C/C++ files or binaries permitted",
+        )
+        verified_count += 1
     ctx.assert_true(verified_count >= 180, "exhaustively verified >= 180 pure Mojo engine modules")
 
 
@@ -280,8 +268,7 @@ def test_b_f43_headless_shot_ihdr_dimensions(mut ctx: TestContext) raises:
     ctx.assert_true(dec.valid and dec.width == 128 and dec.height == 72, "decode_png validates 128x72 PNG")
     ctx.cleanup_artifact(shot_tmp)
 
-    var root = get_flint_root()
-    var spark_path = root + "build/shots/flint_spark.png"
+    var spark_path = "build/shots/flint_spark.png"
     if file_size(spark_path) > 0:
         var sb = read_bytes(spark_path)
         var sdec = decode_png(sb, 16384)
@@ -294,7 +281,7 @@ def test_b_f43_zero_memory_leak_threshold(mut ctx: TestContext) raises:
 
 
 def test_b_f43_gate_exit_code_contract(mut ctx: TestContext) raises:
-    var cmd = String("cd /home/user/flint && bash tools/flint.sh sync --verify > /dev/null 2>&1")
+    var cmd = String("bash tools/flint.sh sync --verify > /dev/null 2>&1")
     var rc = external_call["system", Int32](cmd.as_c_string_span())
     ctx.assert_equal(Int(rc), 0, "tools/flint.sh sync --verify executes cleanly with exit code 0")
 

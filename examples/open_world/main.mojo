@@ -45,6 +45,7 @@ from flint.app import (
     STAGE_PRE_UPDATE,
     STAGE_UPDATE,
 )
+from flint.app.game_runtime import emit_dev_overlays_ui_primitives, pump_dev_overlays_input
 from flint.app.window_plugin import WindowPlugin, WindowStateResource
 from flint.assets.flpk_v3 import (
     ASSET_KIND_RAW,
@@ -621,6 +622,8 @@ def bake_cloud_and_star_sky_ibl(mut ren: FlintAaaVulkanRenderer, mut rw: RenderW
         ggx_samples=40,
     )
     ren.upload_ibl_environment(ibl)
+    # The time-of-day bake supplies both the visible sky and its irradiance.
+    ren.sota_atmo.enabled = False
     ren.sun_dir = sun_d
     ren.sun_angular_radius = Float32(0.0045)
     if preset == 0:
@@ -1006,7 +1009,6 @@ struct OpenWorldStateResource(Resource, Movable):
     var prev_bones: List[DualQuat]
     var asset_server: AssetServer
     var scene: Scene
-    var overlays: FlintDevOverlays
     var last_sim_us: Int
     var last_blas_refit_us: Int
     var workers: Int
@@ -1036,8 +1038,6 @@ struct OpenWorldStateResource(Resource, Movable):
         self.prev_bones = evaluate_sentinel_bones(Float32(0.0))
         self.asset_server = asset_server^
         self.scene = Scene("SunspireValley")
-        self.overlays = FlintDevOverlays()
-        self.overlays.show_profiler = True
         self.last_sim_us = 1
         self.last_blas_refit_us = 1
         self.workers = workers
@@ -1222,13 +1222,13 @@ def _sys_open_world_update(
         var in_opt = resources.get_ptr_mut[InputStateResource]()
         var imap_opt = resources.get_ptr[InputMap]()
         if in_opt and imap_opt:
-            ref input_state = in_opt.value()[unsafe_offset=0].input
             ref imap = imap_opt.value()[unsafe_offset=0]
             if imap.just_pressed("quit"):
                 if win_opt:
                     win_opt.value()[unsafe_offset=0].request_close()
                 return
-            if not resources.has[BridgeRoute]() and not state.overlays.handle_input(input_state):
+            var overlay_used = pump_dev_overlays_input(resources) if not resources.has[BridgeRoute]() else False
+            if not resources.has[BridgeRoute]() and not overlay_used:
                 if imap.just_pressed("tod_1"):
                     apply_time_of_day_preset(world, rw, renderer, state, 0)
                 if imap.just_pressed("tod_2"):
@@ -1466,6 +1466,18 @@ def _sys_open_world_extract_and_draw(
     var captions = resources.get_ptr_mut[BridgeCaptions]()
     if captions:
         captions.value()[].draw(rstate.ui_draw_list, renderer.width, renderer.height)
+    if st_opt and renderer.uses_vulkan():
+        ref state_pre = st_opt.value()[unsafe_offset=0]
+        if not state_pre.headless_shots and renderer.surface.is_zero_copy_gpu():
+            var ov_pre = resources.get_ptr_mut[FlintDevOverlays]()
+            if ov_pre:
+                ref ren_pre = renderer.gpu_slot[0]
+                var gpu_tot_us = max(1, Int(ren_pre.render_graph.total_gpu_ms * 1000.0))
+                ov_pre.value()[unsafe_offset=0].sync_aaa_renderer(ren_pre)
+                ov_pre.value()[unsafe_offset=0].tick_us = state_pre.last_sim_us
+                ov_pre.value()[unsafe_offset=0].render_us = gpu_tot_us
+                ov_pre.value()[unsafe_offset=0].fps = max(1, 1_000_000 // gpu_tot_us)
+            _ = emit_dev_overlays_ui_primitives(resources)
     rstate.extractor.end_extraction()
     rstate.last_render_ok = renderer.render_world(render_world, rstate.ui_draw_list)
     rstate.rendered_frames += 1
@@ -1475,7 +1487,9 @@ def _sys_open_world_extract_and_draw(
         ref state = st_opt.value()[unsafe_offset=0]
         if not state.headless_shots:
             ref ren = renderer.gpu_slot[0]
-            state.overlays.sync_aaa_renderer(ren)
+            var ov_opt = resources.get_ptr_mut[FlintDevOverlays]()
+            if ov_opt:
+                ov_opt.value()[unsafe_offset=0].sync_aaa_renderer(ren)
             if not renderer.surface.is_zero_copy_gpu():
                 var win_opt = resources.get_ptr_mut[WindowStateResource]()
                 if win_opt and len(win_opt.value()[unsafe_offset=0].windows) > 0:
@@ -1496,13 +1510,17 @@ def _sys_open_world_extract_and_draw(
                     var bp_nodes = 0
                     var phys_opt = resources.get_ptr[PhysicsWorld]()
                     if phys_opt:
-                        bp_nodes = len(phys_opt.value()[unsafe_offset=0].broadphase_nodes)
+                        bp_nodes = (
+                            len(phys_opt.value()[unsafe_offset=0].split_broadphase.static_nodes8)
+                            + len(phys_opt.value()[unsafe_offset=0].split_broadphase.dynamic_nodes8)
+                        )
 
                     renderer.cpu_canvas.triangles_drawn = ren.last_culled_meshlet_draws * 64
                     renderer.cpu_canvas.sprites_drawn = ENTITY_COUNT
-                    state.overlays.tick_us = state.last_sim_us
-                    state.overlays.render_us = gpu_tot_us
-                    state.overlays.fps = max(1, 1_000_000 // gpu_tot_us)
+                    if ov_opt:
+                        ov_opt.value()[unsafe_offset=0].tick_us = state.last_sim_us
+                        ov_opt.value()[unsafe_offset=0].render_us = gpu_tot_us
+                        ov_opt.value()[unsafe_offset=0].fps = max(1, 1_000_000 // gpu_tot_us)
                     renderer.cpu_canvas.draw_panel(14, 8, max(32, renderer.width - 28), 34, 0x0B131E, 0xF49E38)
                     renderer.cpu_canvas.draw_text(
                         24,
@@ -1527,7 +1545,8 @@ def _sys_open_world_extract_and_draw(
                         0xFFE082,
                         1,
                     )
-                    state.overlays.render(renderer.cpu_canvas)
+                    if ov_opt:
+                        ov_opt.value()[unsafe_offset=0].render(renderer.cpu_canvas)
                     win_opt.value()[unsafe_offset=0].windows[0].present(
                         renderer.cpu_canvas.pixels, renderer.width, renderer.height
                     )
@@ -2087,7 +2106,10 @@ def _populate_open_world_scene(
     var workers = max(1, app.config.worker_threads)
 
     var state = OpenWorldStateResource(headless_shots, asset_server^, sentinel_skin^, workers)
-    state.overlays.active_backend_name = "VULKAN-AAA-RT" if has_rt else "VULKAN-AAA"
+    var dev_ov = FlintDevOverlays()
+    dev_ov.show_profiler = True
+    dev_ov.active_backend_name = "VULKAN-AAA-RT" if has_rt else "VULKAN-AAA"
+    app.insert_resource[FlintDevOverlays](dev_ov^)
 
     # Camera + Audio Listener entity (no PrevGlobalTransform so shot teleports never interpolate)
     var cam_e = app.world.spawn()
@@ -2203,7 +2225,10 @@ def _run_headless_shots(mut app: EngineApp):
         var bp_nodes = 0
         var phys_opt = app.resources.get_ptr[PhysicsWorld]()
         if phys_opt:
-            bp_nodes = len(phys_opt.value()[unsafe_offset=0].broadphase_nodes)
+            bp_nodes = (
+                len(phys_opt.value()[unsafe_offset=0].split_broadphase.static_nodes8)
+                + len(phys_opt.value()[unsafe_offset=0].split_broadphase.dynamic_nodes8)
+            )
         print(
             "  [SHOT "
             + String(s_idx + 1)

@@ -48,7 +48,7 @@ def _candidate(
         var bounds = [0, 9, 15, 27, 30, MM_DIM]
         for group in range(5):
             for d in range(bounds[group], bounds[group + 1]):
-                var diff = db.soa_features[offset + d * MM_LANES] - normalized[d]
+                var diff = db.mm_db.soa_features[offset + d * MM_LANES] - normalized[d]
                 var cost = diff * diff
                 out.terms[group] += cost
                 out.total += cost

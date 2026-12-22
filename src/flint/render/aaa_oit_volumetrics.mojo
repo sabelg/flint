@@ -9,12 +9,23 @@ and Beer-Powder dark-edge self-shadowing.
 from std.math import exp, max, min, sin, sqrt
 from std.memory import bitcast
 from flint.core.math import Vec3
+from flint.render.gpu_tile_sort import (
+    KBUF_LAYER_GLASS,
+    KBUF_LAYER_TRANSLUCENT,
+    KBUF_LAYER_WATER,
+    KBUFFER_MAX_NODES,
+    KBuffer4Pixel,
+    KBufferNode,
+    kbuffer4_tile_resolve_shader,
+)
 from flint.render.spirv import AaaSpirvModule, MODEL_GL_COMPUTE
 from flint.render.aaa_visbuffer import (
+    emit_camera_ray,
     AAA_PUSH_WORDS,
     BIND_AAA_GLOBALS,
     BIND_AAA_HDR_OUT,
     BIND_AAA_OIT_NODES,
+    BIND_AAA_POST_SCRATCH,
     emit_vec3_cross,
     emit_vec3_dot,
     emit_vec3_normalize,
@@ -185,20 +196,9 @@ def oit_and_6way_volumetric_shader() -> List[UInt32]:
 
     var fw = s.float_from_uint(w_u)
     var fh = s.float_from_uint(h_u)
-    var cam_x = s.load_float(b_globals, s.uint(32))
-    var cam_y = s.load_float(b_globals, s.uint(33))
-    var cam_z = s.load_float(b_globals, s.uint(34))
     var fwd_x = s.load_float(b_globals, s.uint(36))
     var fwd_y = s.load_float(b_globals, s.uint(37))
     var fwd_z = s.load_float(b_globals, s.uint(38))
-    var tan_x = s.load_float(b_globals, s.uint(39))
-    var rgt_x = s.load_float(b_globals, s.uint(40))
-    var rgt_y = s.load_float(b_globals, s.uint(41))
-    var rgt_z = s.load_float(b_globals, s.uint(42))
-    var tan_y = s.load_float(b_globals, s.uint(43))
-    var up_x = s.load_float(b_globals, s.uint(44))
-    var up_y = s.load_float(b_globals, s.uint(45))
-    var up_z = s.load_float(b_globals, s.uint(46))
     var sun_x = s.load_float(b_globals, s.uint(48))
     var sun_y = s.load_float(b_globals, s.uint(49))
     var sun_z = s.load_float(b_globals, s.uint(50))
@@ -212,12 +212,8 @@ def oit_and_6way_volumetric_shader() -> List[UInt32]:
 
     var ndc_x = s.fsub(s.fmul(s.fdiv(s.fadd(s.float_from_uint(px), s.float(0.5)), fw), s.float(2.0)), s.float(1.0))
     var ndc_y = s.fsub(s.float(1.0), s.fmul(s.fdiv(s.fadd(s.float_from_uint(py), s.float(0.5)), fh), s.float(2.0)))
-    var rd = emit_vec3_normalize(
-        s,
-        s.fma(rgt_x, s.fmul(ndc_x, tan_x), s.fma(up_x, s.fmul(ndc_y, tan_y), fwd_x)),
-        s.fma(rgt_y, s.fmul(ndc_x, tan_x), s.fma(up_y, s.fmul(ndc_y, tan_y), fwd_y)),
-        s.fma(rgt_z, s.fmul(ndc_x, tan_x), s.fma(up_z, s.fmul(ndc_y, tan_y), fwd_z)),
-    )
+    var camera_ray = emit_camera_ray(s, b_globals, ndc_x, ndc_y)
+    var rd = camera_ray.direction
 
     var hdr_base = s.imul(pix_idx, s.uint(8))
     var opaque_z = s.load_float(b_hdr, s.iadd(hdr_base, s.uint(3)))
@@ -239,9 +235,9 @@ def oit_and_6way_volumetric_shader() -> List[UInt32]:
     var rad = s.load_float(b_oit, s.iadd(p_off, s.uint(3)))
 
     # Ray-sphere intersection against billowing plume / glass lens
-    var ocx = s.fsub(cx, cam_x)
-    var ocy = s.fsub(cy, cam_y)
-    var ocz = s.fsub(cz, cam_z)
+    var ocx = s.fsub(cx, camera_ray.origin[0])
+    var ocy = s.fsub(cy, camera_ray.origin[1])
+    var ocz = s.fsub(cz, camera_ray.origin[2])
     var t_ca = emit_vec3_dot(s, ocx, ocy, ocz, rd[0], rd[1], rd[2])
     var d2 = s.fsub(emit_vec3_dot(s, ocx, ocy, ocz, ocx, ocy, ocz), s.fmul(t_ca, t_ca))
     var rad2 = s.fmul(rad, rad)
@@ -270,9 +266,9 @@ def oit_and_6way_volumetric_shader() -> List[UInt32]:
     var em_sum = s.fadd(em_r, s.fadd(em_g, em_b))
     var is_holo = s.logical_or(s.ieq(kind, s.uint(2)), s.logical_and(s.ieq(kind, s.uint(1)), s.fgt(em_sum, s.float(0.20))))
 
-    var hit_wx = s.fma(rd[0], t_mid, cam_x)
-    var hit_wy = s.fma(rd[1], t_mid, cam_y)
-    var hit_wz = s.fma(rd[2], t_mid, cam_z)
+    var hit_wx = s.fma(rd[0], t_mid, camera_ray.origin[0])
+    var hit_wy = s.fma(rd[1], t_mid, camera_ray.origin[1])
+    var hit_wz = s.fma(rd[2], t_mid, camera_ray.origin[2])
 
     # Fresnel Rim Hologram Grazing Modulation: translucent core + glowing silhouette rim + scanlines
     var cos_v_h = s.nclamp(chord_norm, s.float(0.0), s.float(1.0))
@@ -344,9 +340,9 @@ def oit_and_6way_volumetric_shader() -> List[UInt32]:
 
     for st_i in range(4):
         var t_s = s.fma(s.float(Float32(st_i) * Float32(0.25) + Float32(0.125)), seg_len, t_en)
-        var sx_w = s.fma(rd[0], t_s, cam_x)
-        var sy_w = s.fma(rd[1], t_s, cam_y)
-        var sz_w = s.fma(rd[2], t_s, cam_z)
+        var sx_w = s.fma(rd[0], t_s, camera_ray.origin[0])
+        var sy_w = s.fma(rd[1], t_s, camera_ray.origin[1])
+        var sz_w = s.fma(rd[2], t_s, camera_ray.origin[2])
         var lx_p = s.fmul(s.fsub(sx_w, cx), inv_r)
         var ly_p = s.fmul(s.fsub(sy_w, cy), inv_r)
         var lz_p = s.fmul(s.fsub(sz_w, cz), inv_r)
@@ -490,4 +486,339 @@ def oit_and_6way_volumetric_shader() -> List[UInt32]:
     var prev_react = s.select_f(preserve_reactive, s.load_float(b_oit, react_off), s.float(0.0))
     s.store_float(b_oit, react_off, s.nmax(prev_react, oit_react))
     _ = emit_vec3_cross
+    return s.finish()
+
+
+# ============================================================================
+# Flint v6: Rasterized Translucent-Triangle 4-Node K-Buffer OIT Pass
+# ============================================================================
+
+comptime AAA_TRANSLUCENT_TRI_WORDS: Int = 16  # p0(3), p1(3), p2(3), color(3), alpha(1), ior(1), layer_kind(1), pad(1)
+
+
+@fieldwise_init
+struct TranslucentTriangleDesc(Copyable, ImplicitlyCopyable, Movable):
+    """Screen-space / world-space translucent triangle for the 4-node K-buffer OIT pass."""
+    var p0: Vec3
+    var p1: Vec3
+    var p2: Vec3
+    var color: Vec3
+    var alpha: Float32
+    var ior: Float32
+    var layer_kind: UInt32
+
+    def append_words(self, mut out: List[UInt32]):
+        out.append(bitcast[DType.uint32](self.p0.x))
+        out.append(bitcast[DType.uint32](self.p0.y))
+        out.append(bitcast[DType.uint32](self.p0.z))
+        out.append(bitcast[DType.uint32](self.p1.x))
+        out.append(bitcast[DType.uint32](self.p1.y))
+        out.append(bitcast[DType.uint32](self.p1.z))
+        out.append(bitcast[DType.uint32](self.p2.x))
+        out.append(bitcast[DType.uint32](self.p2.y))
+        out.append(bitcast[DType.uint32](self.p2.z))
+        out.append(bitcast[DType.uint32](self.color.x))
+        out.append(bitcast[DType.uint32](self.color.y))
+        out.append(bitcast[DType.uint32](self.color.z))
+        out.append(bitcast[DType.uint32](self.alpha))
+        out.append(bitcast[DType.uint32](self.ior))
+        out.append(self.layer_kind)
+        out.append(UInt32(0))
+
+
+def _edge_fn_2d(ax: Float32, ay: Float32, bx: Float32, by: Float32, px: Float32, py: Float32) -> Float32:
+    return (px - ax) * (by - ay) - (py - ay) * (bx - ax)
+
+
+def eval_translucent_tri_kbuffer4_cpu(
+    px: Float32,
+    py: Float32,
+    opaque_depth: Float32,
+    bg_rgb: Vec3,
+    tris: List[TranslucentTriangleDesc],
+) -> Tuple[Vec3, Float32, Int]:
+    """Rasterizes arbitrary translucent triangles (glass, water, foliage cards, plumes) into a
+    4-node front-to-back depth-sorted `KBuffer4Pixel` and composites over `bg_rgb`.
+    Returns `(final_rgb, final_transmittance, kbuffer_node_count)`.
+    """
+    var kb = KBuffer4Pixel()
+    for i in range(len(tris)):
+        ref tr = tris[i]
+        var area = _edge_fn_2d(tr.p0.x, tr.p0.y, tr.p1.x, tr.p1.y, tr.p2.x, tr.p2.y)
+        if area == Float32(0.0):
+            continue
+        var e0 = _edge_fn_2d(tr.p1.x, tr.p1.y, tr.p2.x, tr.p2.y, px, py)
+        var e1 = _edge_fn_2d(tr.p2.x, tr.p2.y, tr.p0.x, tr.p0.y, px, py)
+        var e2 = _edge_fn_2d(tr.p0.x, tr.p0.y, tr.p1.x, tr.p1.y, px, py)
+        var inside = (
+            (e0 >= Float32(0.0) and e1 >= Float32(0.0) and e2 >= Float32(0.0))
+            if area > Float32(0.0)
+            else (e0 <= Float32(0.0) and e1 <= Float32(0.0) and e2 <= Float32(0.0))
+        )
+        if not inside:
+            continue
+        var inv_a = Float32(1.0) / area
+        var w0 = e0 * inv_a
+        var w1 = e1 * inv_a
+        var w2 = e2 * inv_a
+        var z = w0 * tr.p0.z + w1 * tr.p1.z + w2 * tr.p2.z
+        if z > Float32(0.0) and z < opaque_depth:
+            kb.insert(KBufferNode(z, tr.color.x, tr.color.y, tr.color.z, tr.alpha, tr.ior, tr.layer_kind))
+
+    var comp = kb.composite_over_opaque(bg_rgb.x, bg_rgb.y, bg_rgb.z)
+    return (Vec3(comp[0], comp[1], comp[2]), comp[3], kb.count)
+
+
+comptime KBUF_NODE_WORDS: Int = 6  # (r, g, b, alpha, depth, packed_ior_and_layer_kind)
+comptime KBUF_PIXEL_WORDS: Int = KBUFFER_MAX_NODES * KBUF_NODE_WORDS  # 24 words/pixel
+
+
+def kbuffer_translucent_tri_raster_shader() -> List[UInt32]:
+    """SPIR-V 1.5 compute shader: 16x16 workgroup tile-binned cooperative rasterization of double-sided
+    screen-space translucent triangles into per-pixel 4-node front-to-back K-buffers (`24` words/pixel:
+    4 x `(r, g, b, alpha, depth, packed_ior_layer)`) preserving depth, IOR, and `KBUF_LAYER_*`.
+    Bindings:
+      `BIND_AAA_OIT_NODES`    = translucent triangle list at `push[3]` (`AAA_TRANSLUCENT_TRI_WORDS` per tri)
+      `BIND_AAA_HDR_OUT`      = opaque HDR+depth (`8` f32 words/pixel, `[3]=opaque_depth`)
+      `BIND_AAA_POST_SCRATCH` = 4-node K-buffer output at `push[4]` (`24` words/pixel)
+    Push[0] = width, Push[1] = height, Push[2] = tri_count, Push[3] = tris_word_off, Push[4] = kbuf_word_off.
+    """
+    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=16, group_height=16, push_words=AAA_PUSH_WORDS)
+    var b_tris = s.buffer(BIND_AAA_OIT_NODES)
+    var b_hdr = s.buffer(BIND_AAA_HDR_OUT)
+    var b_kbuf = s.buffer(BIND_AAA_POST_SCRATCH)
+
+    var px_u = s.invocation_axis(0)
+    var py_u = s.invocation_axis(1)
+    var lx = s.local_axis(0)
+    var ly = s.local_axis(1)
+    var wx = s.workgroup_axis(0)
+    var wy = s.workgroup_axis(1)
+    var local_idx = s.iadd(s.imul(ly, s.uint(16)), lx)
+
+    var w = s.push_word(0)
+    var h = s.push_word(1)
+    var tri_cnt = s.push_word(2)
+    var tris_off = s.push_word(3)
+    var kbuf_off = s.push_word(4)
+    var in_screen = s.logical_and(s.ult(px_u, w), s.ult(py_u, h))
+
+    # Cooperative 16x16 screen-tile triangle AABB binning in workgroup LDS (`[0..63]=tri_ids, [64]=tile_cnt`)
+    var tile_lds = s.workgroup_array_u32(65)
+    s.begin_if(s.ieq(local_idx, s.uint(0)))
+    s.store_workgroup_u32(tile_lds[0], tile_lds[1], s.uint(64), s.uint(0))
+    s.end_if()
+    s.workgroup_barrier()
+
+    var tx0 = s.float_from_uint(s.imul(wx, s.uint(16)))
+    var ty0 = s.float_from_uint(s.imul(wy, s.uint(16)))
+    var tx1 = s.fadd(tx0, s.float(16.0))
+    var ty1 = s.fadd(ty0, s.float(16.0))
+
+    var scan_i = s.uvar(local_idx)
+    s.begin_loop()
+    var ti_s = s.load_u(scan_i)
+    s.break_if(s.uge(ti_s, tri_cnt))
+    var tb_s = s.iadd(tris_off, s.imul(ti_s, s.uint(UInt32(AAA_TRANSLUCENT_TRI_WORDS))))
+    var sx0 = s.load_float(b_tris, tb_s)
+    var sy0 = s.load_float(b_tris, s.iadd(tb_s, s.uint(1)))
+    var sx1 = s.load_float(b_tris, s.iadd(tb_s, s.uint(3)))
+    var sy1 = s.load_float(b_tris, s.iadd(tb_s, s.uint(4)))
+    var sx2 = s.load_float(b_tris, s.iadd(tb_s, s.uint(6)))
+    var sy2 = s.load_float(b_tris, s.iadd(tb_s, s.uint(7)))
+    var min_x = s.nmin(sx0, s.nmin(sx1, sx2))
+    var max_x = s.nmax(sx0, s.nmax(sx1, sx2))
+    var min_y = s.nmin(sy0, s.nmin(sy1, sy2))
+    var max_y = s.nmax(sy0, s.nmax(sy1, sy2))
+    var overlaps = s.logical_and(
+        s.logical_and(s.fle(min_x, tx1), s.fge(max_x, tx0)),
+        s.logical_and(s.fle(min_y, ty1), s.fge(max_y, ty0)),
+    )
+    s.begin_if(overlaps)
+    var slot = s.atomic_add_workgroup_u32(tile_lds[0], tile_lds[1], s.uint(64), s.uint(1))
+    s.begin_if(s.ult(slot, s.uint(64)))
+    s.store_workgroup_u32(tile_lds[0], tile_lds[1], slot, ti_s)
+    s.end_if()
+    s.end_if()
+    s.store(scan_i, s.iadd(ti_s, s.uint(256)))
+    s.end_loop()
+    s.workgroup_barrier()
+
+    s.return_if(s.logical_not(in_screen))
+    var n_tile_tris = s.umin(s.uint(64), s.load_workgroup_u32(tile_lds[0], tile_lds[1], s.uint(64)))
+
+    var px = s.fadd(s.float_from_uint(px_u), s.float(0.5))
+    var py = s.fadd(s.float_from_uint(py_u), s.float(0.5))
+    var pix = s.iadd(s.imul(py_u, w), px_u)
+    var z_op = s.load_float(b_hdr, s.iadd(s.imul(pix, s.uint(8)), s.uint(3)))
+    var z_max = s.select_f(s.fgt(z_op, s.float(0.0)), z_op, s.float(1e20))
+
+    var d0 = s.fvar(s.float(1e30)); var r0 = s.fvar(s.float(0.0)); var g0 = s.fvar(s.float(0.0)); var b0 = s.fvar(s.float(0.0)); var a0 = s.fvar(s.float(0.0)); var m0 = s.uvar(s.uint(0))
+    var d1 = s.fvar(s.float(1e30)); var r1 = s.fvar(s.float(0.0)); var g1 = s.fvar(s.float(0.0)); var b1 = s.fvar(s.float(0.0)); var a1 = s.fvar(s.float(0.0)); var m1 = s.uvar(s.uint(0))
+    var d2 = s.fvar(s.float(1e30)); var r2 = s.fvar(s.float(0.0)); var g2 = s.fvar(s.float(0.0)); var b2 = s.fvar(s.float(0.0)); var a2 = s.fvar(s.float(0.0)); var m2 = s.uvar(s.uint(0))
+    var d3 = s.fvar(s.float(1e30)); var r3 = s.fvar(s.float(0.0)); var g3 = s.fvar(s.float(0.0)); var b3 = s.fvar(s.float(0.0)); var a3 = s.fvar(s.float(0.0)); var m3 = s.uvar(s.uint(0))
+
+    var ti = s.uvar(s.uint(0))
+    s.begin_loop()
+    var t_idx = s.load_u(ti)
+    s.break_if(s.uge(t_idx, n_tile_tris))
+    var t_cur = s.load_workgroup_u32(tile_lds[0], tile_lds[1], t_idx)
+    var tb = s.iadd(tris_off, s.imul(t_cur, s.uint(UInt32(AAA_TRANSLUCENT_TRI_WORDS))))
+    var x0 = s.load_float(b_tris, tb)
+    var y0 = s.load_float(b_tris, s.iadd(tb, s.uint(1)))
+    var z0 = s.load_float(b_tris, s.iadd(tb, s.uint(2)))
+    var x1 = s.load_float(b_tris, s.iadd(tb, s.uint(3)))
+    var y1 = s.load_float(b_tris, s.iadd(tb, s.uint(4)))
+    var z1 = s.load_float(b_tris, s.iadd(tb, s.uint(5)))
+    var x2 = s.load_float(b_tris, s.iadd(tb, s.uint(6)))
+    var y2 = s.load_float(b_tris, s.iadd(tb, s.uint(7)))
+    var z2 = s.load_float(b_tris, s.iadd(tb, s.uint(8)))
+
+    var area = s.fsub(s.fmul(s.fsub(x2, x0), s.fsub(y1, y0)), s.fmul(s.fsub(y2, y0), s.fsub(x1, x0)))
+    var e0 = s.fsub(s.fmul(s.fsub(px, x1), s.fsub(y2, y1)), s.fmul(s.fsub(py, y1), s.fsub(x2, x1)))
+    var e1 = s.fsub(s.fmul(s.fsub(px, x2), s.fsub(y0, y2)), s.fmul(s.fsub(py, y2), s.fsub(x0, x2)))
+    var e2 = s.fsub(s.fmul(s.fsub(px, x0), s.fsub(y1, y0)), s.fmul(s.fsub(py, y0), s.fsub(x1, x0)))
+
+    var pos_in = s.logical_and(
+        s.fgt(area, s.float(1e-5)),
+        s.logical_and(s.fge(e0, s.float(0.0)), s.logical_and(s.fge(e1, s.float(0.0)), s.fge(e2, s.float(0.0)))),
+    )
+    var neg_in = s.logical_and(
+        s.flt(area, s.float(-1e-5)),
+        s.logical_and(s.fle(e0, s.float(0.0)), s.logical_and(s.fle(e1, s.float(0.0)), s.fle(e2, s.float(0.0)))),
+    )
+    var tri_in = s.logical_or(pos_in, neg_in)
+    s.begin_if(tri_in)
+    var inv_a = s.fdiv(s.float(1.0), area)
+    var z_hit = s.fma(s.fmul(e0, inv_a), z0, s.fma(s.fmul(e1, inv_a), z1, s.fmul(s.fmul(e2, inv_a), z2)))
+    var vis = s.logical_and(s.fgt(z_hit, s.float(0.0)), s.flt(z_hit, z_max))
+    s.begin_if(vis)
+    var cr = s.load_float(b_tris, s.iadd(tb, s.uint(9)))
+    var cg = s.load_float(b_tris, s.iadd(tb, s.uint(10)))
+    var cb = s.load_float(b_tris, s.iadd(tb, s.uint(11)))
+    var ca = s.nclamp(s.load_float(b_tris, s.iadd(tb, s.uint(12))), s.float(0.0), s.float(1.0))
+    var c_ior = s.nclamp(s.load_float(b_tris, s.iadd(tb, s.uint(13))), s.float(1.0), s.float(4.0))
+    var c_kind = s.bit_and(s.load_word(b_tris, s.iadd(tb, s.uint(14))), s.uint(0xF))
+    var c_meta = s.bit_or(s.shl(s.saturate_uint(s.fmul(c_ior, s.float(1000.0))), s.uint(4)), c_kind)
+
+    # Insertion-sort into 4-node short-stack (front-to-back) preserving depth, IOR & KBUF_LAYER_*
+    var cd = s.fvar(z_hit); var vr = s.fvar(cr); var vg = s.fvar(cg); var vb = s.fvar(cb); var va = s.fvar(ca); var vm = s.uvar(c_meta)
+    s.begin_if(s.flt(s.load_f(cd), s.load_f(d0)))
+    var td0 = s.load_f(d0); var tr0 = s.load_f(r0); var tg0 = s.load_f(g0); var tb0 = s.load_f(b0); var ta0 = s.load_f(a0); var tm0 = s.load_u(m0)
+    s.store(d0, s.load_f(cd)); s.store(r0, s.load_f(vr)); s.store(g0, s.load_f(vg)); s.store(b0, s.load_f(vb)); s.store(a0, s.load_f(va)); s.store(m0, s.load_u(vm))
+    s.store(cd, td0); s.store(vr, tr0); s.store(vg, tg0); s.store(vb, tb0); s.store(va, ta0); s.store(vm, tm0)
+    s.end_if()
+
+    s.begin_if(s.flt(s.load_f(cd), s.load_f(d1)))
+    var td1 = s.load_f(d1); var tr1 = s.load_f(r1); var tg1 = s.load_f(g1); var tb1 = s.load_f(b1); var ta1 = s.load_f(a1); var tm1 = s.load_u(m1)
+    s.store(d1, s.load_f(cd)); s.store(r1, s.load_f(vr)); s.store(g1, s.load_f(vg)); s.store(b1, s.load_f(vb)); s.store(a1, s.load_f(va)); s.store(m1, s.load_u(vm))
+    s.store(cd, td1); s.store(vr, tr1); s.store(vg, tg1); s.store(vb, tb1); s.store(va, ta1); s.store(vm, tm1)
+    s.end_if()
+
+    s.begin_if(s.flt(s.load_f(cd), s.load_f(d2)))
+    var td2 = s.load_f(d2); var tr2 = s.load_f(r2); var tg2 = s.load_f(g2); var tb2 = s.load_f(b2); var ta2 = s.load_f(a2); var tm2 = s.load_u(m2)
+    s.store(d2, s.load_f(cd)); s.store(r2, s.load_f(vr)); s.store(g2, s.load_f(vg)); s.store(b2, s.load_f(vb)); s.store(a2, s.load_f(va)); s.store(m2, s.load_u(vm))
+    s.store(cd, td2); s.store(vr, tr2); s.store(vg, tg2); s.store(vb, tb2); s.store(va, ta2); s.store(vm, tm2)
+    s.end_if()
+
+    s.begin_if(s.flt(s.load_f(cd), s.load_f(d3)))
+    s.store(d3, s.load_f(cd)); s.store(r3, s.load_f(vr)); s.store(g3, s.load_f(vg)); s.store(b3, s.load_f(vb)); s.store(a3, s.load_f(va)); s.store(m3, s.load_u(vm))
+    s.end_if()
+
+    s.end_if()
+    s.end_if()
+
+    s.store(ti, s.iadd(t_idx, s.uint(1)))
+    s.end_loop()
+
+    var kb = s.iadd(kbuf_off, s.imul(pix, s.uint(UInt32(KBUF_PIXEL_WORDS))))
+    s.store_float(b_kbuf, s.iadd(kb, s.uint(0)), s.load_f(r0))
+    s.store_float(b_kbuf, s.iadd(kb, s.uint(1)), s.load_f(g0))
+    s.store_float(b_kbuf, s.iadd(kb, s.uint(2)), s.load_f(b0))
+    s.store_float(b_kbuf, s.iadd(kb, s.uint(3)), s.load_f(a0))
+    s.store_float(b_kbuf, s.iadd(kb, s.uint(4)), s.load_f(d0))
+    s.store_word(b_kbuf, s.iadd(kb, s.uint(5)), s.load_u(m0))
+
+    s.store_float(b_kbuf, s.iadd(kb, s.uint(6)), s.load_f(r1))
+    s.store_float(b_kbuf, s.iadd(kb, s.uint(7)), s.load_f(g1))
+    s.store_float(b_kbuf, s.iadd(kb, s.uint(8)), s.load_f(b1))
+    s.store_float(b_kbuf, s.iadd(kb, s.uint(9)), s.load_f(a1))
+    s.store_float(b_kbuf, s.iadd(kb, s.uint(10)), s.load_f(d1))
+    s.store_word(b_kbuf, s.iadd(kb, s.uint(11)), s.load_u(m1))
+
+    s.store_float(b_kbuf, s.iadd(kb, s.uint(12)), s.load_f(r2))
+    s.store_float(b_kbuf, s.iadd(kb, s.uint(13)), s.load_f(g2))
+    s.store_float(b_kbuf, s.iadd(kb, s.uint(14)), s.load_f(b2))
+    s.store_float(b_kbuf, s.iadd(kb, s.uint(15)), s.load_f(a2))
+    s.store_float(b_kbuf, s.iadd(kb, s.uint(16)), s.load_f(d2))
+    s.store_word(b_kbuf, s.iadd(kb, s.uint(17)), s.load_u(m2))
+
+    s.store_float(b_kbuf, s.iadd(kb, s.uint(18)), s.load_f(r3))
+    s.store_float(b_kbuf, s.iadd(kb, s.uint(19)), s.load_f(g3))
+    s.store_float(b_kbuf, s.iadd(kb, s.uint(20)), s.load_f(b3))
+    s.store_float(b_kbuf, s.iadd(kb, s.uint(21)), s.load_f(a3))
+    s.store_float(b_kbuf, s.iadd(kb, s.uint(22)), s.load_f(d3))
+    s.store_word(b_kbuf, s.iadd(kb, s.uint(23)), s.load_u(m3))
+    return s.finish()
+
+
+def kbuffer_translucent_tri_resolve_shader() -> List[UInt32]:
+    """Resolves per-pixel 4-node 24-word K-buffers written by `kbuffer_translucent_tri_raster_shader()`,
+    preserving depth-ordered Fresnel/IOR modulation for `KBUF_LAYER_GLASS` & `KBUF_LAYER_WATER` layers
+    and compositing front-to-back over `BIND_AAA_HDR_OUT`!
+    Push[0]=width, Push[1]=height, Push[2]=kbuf_word_off."""
+    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS)
+    var b_hdr = s.buffer(BIND_AAA_HDR_OUT)
+    var b_kbuf = s.buffer(BIND_AAA_POST_SCRATCH)
+
+    var px = s.invocation_axis(0)
+    var py = s.invocation_axis(1)
+    var w = s.push_word(0)
+    var h = s.push_word(1)
+    var kbuf_off = s.push_word(2)
+    s.return_if(s.logical_or(s.uge(px, w), s.uge(py, h)))
+
+    var pix = s.iadd(s.imul(py, w), px)
+    var kb = s.iadd(kbuf_off, s.imul(pix, s.uint(UInt32(KBUF_PIXEL_WORDS))))
+    var hb = s.imul(pix, s.uint(8))
+    var bg_r = s.load_float(b_hdr, hb)
+    var bg_g = s.load_float(b_hdr, s.iadd(hb, s.uint(1)))
+    var bg_b = s.load_float(b_hdr, s.iadd(hb, s.uint(2)))
+    var z_op = s.load_float(b_hdr, s.iadd(hb, s.uint(3)))
+
+    var acc_r = s.fvar(s.float(0.0))
+    var acc_g = s.fvar(s.float(0.0))
+    var acc_b = s.fvar(s.float(0.0))
+    var trans = s.fvar(s.float(1.0))
+
+    for k in range(KBUFFER_MAX_NODES):
+        var nb = s.iadd(kb, s.uint(UInt32(k * KBUF_NODE_WORDS)))
+        var nr = s.load_float(b_kbuf, nb)
+        var ng = s.load_float(b_kbuf, s.iadd(nb, s.uint(1)))
+        var nb_c = s.load_float(b_kbuf, s.iadd(nb, s.uint(2)))
+        var na = s.nclamp(s.load_float(b_kbuf, s.iadd(nb, s.uint(3))), s.float(0.0), s.float(1.0))
+        var nd = s.load_float(b_kbuf, s.iadd(nb, s.uint(4)))
+        var nm = s.load_word(b_kbuf, s.iadd(nb, s.uint(5)))
+        s.begin_if(s.logical_and(s.fgt(na, s.float(1e-4)), s.flt(nd, s.float(1e20))))
+        var lkind = s.bit_and(nm, s.uint(0xF))
+        var ior = s.nmax(s.float(1.0), s.fmul(s.float_from_uint(s.shr(nm, s.uint(4))), s.float(0.001)))
+        var f0_r = s.fdiv(s.fsub(ior, s.float(1.0)), s.fadd(ior, s.float(1.0)))
+        var f0 = s.fmul(f0_r, f0_r)
+        var is_dielec = s.logical_or(s.ieq(lkind, s.uint(UInt32(KBUF_LAYER_GLASS))), s.ieq(lkind, s.uint(UInt32(KBUF_LAYER_WATER))))
+        var thick_m = s.nclamp(s.fsub(z_op, nd), s.float(0.02), s.float(8.0))
+        var dielec_a = s.nclamp(s.fma(f0, s.float(0.5), s.fsub(s.float(1.0), s.exp2(s.fmul(s.fneg(thick_m), s.fmul(na, s.float(0.75)))))), s.float(0.0), s.float(1.0))
+        var eff_a = s.select_f(is_dielec, dielec_a, na)
+        var cur_t = s.load_f(trans)
+        var w_n = s.fmul(cur_t, eff_a)
+        s.store(acc_r, s.fma(nr, w_n, s.load_f(acc_r)))
+        s.store(acc_g, s.fma(ng, w_n, s.load_f(acc_g)))
+        s.store(acc_b, s.fma(nb_c, w_n, s.load_f(acc_b)))
+        s.store(trans, s.fmul(cur_t, s.fsub(s.float(1.0), eff_a)))
+        s.end_if()
+
+    var fin_t = s.load_f(trans)
+    s.store_float(b_hdr, hb, s.fma(bg_r, fin_t, s.load_f(acc_r)))
+    s.store_float(b_hdr, s.iadd(hb, s.uint(1)), s.fma(bg_g, fin_t, s.load_f(acc_g)))
+    s.store_float(b_hdr, s.iadd(hb, s.uint(2)), s.fma(bg_b, fin_t, s.load_f(acc_b)))
+    _ = KBUF_LAYER_TRANSLUCENT
     return s.finish()

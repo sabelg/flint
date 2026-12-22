@@ -1,0 +1,827 @@
+[
+  {
+    "file": "tests/fixtures/yokohama/b3dm/nishi_data7.b3dm",
+    "tag": "nishi",
+    "uri": "data/data7.b3dm",
+    "bytes": 4988300,
+    "region_deg": [
+      139.6294,
+      35.45639,
+      139.63425,
+      35.46104,
+      39.3,
+      292.8
+    ],
+    "sha256": "0a2b2fb4ba6f9a7f7b61926337f2a7484200ee1c7b7f5a349aeb782dccd374b8"
+  },
+  {
+    "file": "tests/fixtures/yokohama/b3dm/naka_data545.b3dm",
+    "tag": "naka",
+    "uri": "data/0/data545.b3dm",
+    "bytes": 4746992,
+    "region_deg": [
+      139.64087,
+      35.44798,
+      139.64325,
+      35.4499,
+      38.1,
+      108.6
+    ],
+    "sha256": "4de11f7ccf4f2465676b2bbc8ce7abb4dbd1592ef477935aa3c6393b585a7439"
+  },
+  {
+    "file": "tests/fixtures/yokohama/b3dm/nishi_data11.b3dm",
+    "tag": "nishi",
+    "uri": "data/data11.b3dm",
+    "bytes": 4201104,
+    "region_deg": [
+      139.62491,
+      35.45685,
+      139.63001,
+      35.46096,
+      38.2,
+      162.5
+    ],
+    "sha256": "9c136b2bab77e01e4279c2e935f72d893f74f9e3f714e003c6a84bf1c5257651"
+  },
+  {
+    "file": "tests/fixtures/yokohama/b3dm/nishi_data5.b3dm",
+    "tag": "nishi",
+    "uri": "data/data5.b3dm",
+    "bytes": 3925936,
+    "region_deg": [
+      139.62968,
+      35.46059,
+      139.63412,
+      35.4645,
+      39.5,
+      148.2
+    ],
+    "sha256": "7ad386e073760c643f31246b378e997a3a424737dbe20d27c5750e11f51dc7db"
+  },
+  {
+    "file": "tests/fixtures/yokohama/b3dm/nishi_data9.b3dm",
+    "tag": "nishi",
+    "uri": "data/data9.b3dm",
+    "bytes": 3705104,
+    "region_deg": [
+      139.62525,
+      35.46058,
+      139.62968,
+      35.4645,
+      39.2,
+      147.4
+    ],
+    "sha256": "b68802d15f3a5096359a6ab0d629df0d4a92333fbbcd3f9d88675b4b28dc0e6e"
+  },
+  {
+    "file": "tests/fixtures/yokohama/b3dm/nishi_data6.b3dm",
+    "tag": "nishi",
+    "uri": "data/data6.b3dm",
+    "bytes": 3358424,
+    "region_deg": [
+      139.63371,
+      35.45672,
+      139.63855,
+      35.46115,
+      36.3,
+      180.5
+    ],
+    "sha256": "46de860b7f04c693761dcb3a8a2384aac6daaf1be5afb16fe8a7ad2e8490b646"
+  },
+  {
+    "file": "tests/fixtures/yokohama/b3dm/naka_data500.b3dm",
+    "tag": "naka",
+    "uri": "data/0/data500.b3dm",
+    "bytes": 3144820,
+    "region_deg": [
+      139.63769,
+      35.45319,
+      139.64312,
+      35.45749,
+      36.9,
+      84.1
+    ],
+    "sha256": "f49375febb8c2bbab17c3ea72aaffeed172c1cd97253b7094806dff1109046d9"
+  },
+  {
+    "file": "tests/fixtures/yokohama/b3dm/naka_data648.b3dm",
+    "tag": "naka",
+    "uri": "data/0/data648.b3dm",
+    "bytes": 2973916,
+    "region_deg": [
+      139.62996,
+      35.4497,
+      139.63492,
+      35.45382,
+      35.3,
+      193.8
+    ],
+    "sha256": "3ac1033221ada94aeed691675181bbb7bb51138d7f17b18ef6f744c05c694629"
+  },
+  {
+    "file": "tests/fixtures/yokohama/b3dm/nishi_data39.b3dm",
+    "tag": "nishi",
+    "uri": "data/data39.b3dm",
+    "bytes": 2795172,
+    "region_deg": [
+      139.62502,
+      35.45314,
+      139.63011,
+      35.45694,
+      35.8,
+      193.5
+    ],
+    "sha256": "50898716fd42ed0b8ed91049d17a23fba6cd129e73db35b435a3686ef10c0f98"
+  },
+  {
+    "file": "tests/fixtures/yokohama/b3dm/nishi_data36.b3dm",
+    "tag": "nishi",
+    "uri": "data/data36.b3dm",
+    "bytes": 2747128,
+    "region_deg": [
+      139.62922,
+      35.453,
+      139.63413,
+      35.45701,
+      37.1,
+      216.4
+    ],
+    "sha256": "a75237824183a9db7d3b92cbee1717974d4b40cce6ee79b6d7e12cc79d806a47"
+  },
+  {
+    "file": "tests/fixtures/yokohama/b3dm/nishi_data35.b3dm",
+    "tag": "nishi",
+    "uri": "data/data35.b3dm",
+    "bytes": 2589744,
+    "region_deg": [
+      139.63385,
+      35.45316,
+      139.63855,
+      35.45734,
+      37.8,
+      145.0
+    ],
+    "sha256": "eec20081cfe49a9a1aeb452e69639847ad322d17212894ecbf3ae7af36396261"
+  },
+  {
+    "file": "tests/fixtures/yokohama/b3dm/naka_data646.b3dm",
+    "tag": "naka",
+    "uri": "data/0/data646.b3dm",
+    "bytes": 2383412,
+    "region_deg": [
+      139.63456,
+      35.4499,
+      139.6367,
+      35.4518,
+      38.3,
+      251.2
+    ],
+    "sha256": "89fb4ed3146e30c02a6c32c865bcb88cb7f2300dbce87d1c312848a650a2b817"
+  },
+  {
+    "file": "tests/fixtures/yokohama/b3dm/naka_data638.b3dm",
+    "tag": "naka",
+    "uri": "data/0/data638.b3dm",
+    "bytes": 2160480,
+    "region_deg": [
+      139.63011,
+      35.4537,
+      139.63456,
+      35.45749,
+      30.8,
+      335.9
+    ],
+    "sha256": "f05c782f94b95bf932827ec38b02006796d54cfd0effa1b44f467fc7c80cbef7"
+  },
+  {
+    "file": "tests/fixtures/yokohama/b3dm/nishi_data4.b3dm",
+    "tag": "nishi",
+    "uri": "data/data4.b3dm",
+    "bytes": 2150128,
+    "region_deg": [
+      139.63326,
+      35.46053,
+      139.63855,
+      35.4645,
+      38.8,
+      105.8
+    ],
+    "sha256": "f7ec68e3b3ea803b3e79afddb1e4253f8636b8bf73076a3ecb34d50e3fb7cce1"
+  },
+  {
+    "file": "tests/fixtures/yokohama/b3dm/naka_data678.b3dm",
+    "tag": "naka",
+    "uri": "data/0/data678.b3dm",
+    "bytes": 1635152,
+    "region_deg": [
+      139.63456,
+      35.44891,
+      139.63565,
+      35.4499,
+      35.6,
+      87.7
+    ],
+    "sha256": "893969608e53d3ffb6eb88e9d0932682455b304cd90083ddb3d847af92cc2bd6"
+  },
+  {
+    "file": "tests/fixtures/yokohama/b3dm/naka_data709.b3dm",
+    "tag": "naka",
+    "uri": "data/0/data709.b3dm",
+    "bytes": 1419572,
+    "region_deg": [
+      139.63349,
+      35.44879,
+      139.63478,
+      35.4499,
+      35.9,
+      80.7
+    ],
+    "sha256": "c3f838dc47d6ed61b02580c1bb2c35dff3e0074f7c2ac0f49b35e10f85a12389"
+  },
+  {
+    "file": "tests/fixtures/yokohama/b3dm/naka_data637.b3dm",
+    "tag": "naka",
+    "uri": "data/0/data637.b3dm",
+    "bytes": 1294604,
+    "region_deg": [
+      139.63456,
+      35.4537,
+      139.63884,
+      35.45749,
+      38.4,
+      75.6
+    ],
+    "sha256": "07993f53ed553b1c6761868086cc565ff99d9ee0947340399aba1d0ffcf681f4"
+  },
+  {
+    "file": "tests/fixtures/yokohama/b3dm/naka_data502.b3dm",
+    "tag": "naka",
+    "uri": "data/0/data502.b3dm",
+    "bytes": 1184220,
+    "region_deg": [
+      139.63864,
+      35.4496,
+      139.64368,
+      35.4537,
+      34.9,
+      132.7
+    ],
+    "sha256": "f196914ff369e7c79262eedb04ae11e61146b6d08cf16f39cc05bab8433cc52e"
+  },
+  {
+    "file": "tests/fixtures/yokohama/b3dm/nishi_data41.b3dm",
+    "tag": "nishi",
+    "uri": "data/data41.b3dm",
+    "bytes": 779796,
+    "region_deg": [
+      139.62492,
+      35.44934,
+      139.62968,
+      35.45329,
+      38.4,
+      98.2
+    ],
+    "sha256": "5e72bc4c1d7a61a35fbe887d3313a7978fafb7a0b52b521dee13c2d199b59574"
+  },
+  {
+    "file": "tests/fixtures/yokohama/b3dm/naka_data641.b3dm",
+    "tag": "naka",
+    "uri": "data/0/data641.b3dm",
+    "bytes": 730576,
+    "region_deg": [
+      139.63735,
+      35.45085,
+      139.63912,
+      35.45213,
+      36.0,
+      174.6
+    ],
+    "sha256": "7c3a11005044a661db73ce1da29db89f31b354445f654d9b398808e9550ed08c"
+  },
+  {
+    "file": "tests/fixtures/yokohama/b3dm/naka_data651.b3dm",
+    "tag": "naka",
+    "uri": "data/0/data651.b3dm",
+    "bytes": 728028,
+    "region_deg": [
+      139.62814,
+      35.45172,
+      139.6304,
+      35.45388,
+      35.6,
+      90.1
+    ],
+    "sha256": "d3851e5e6f49a9ce78bcc9b221ee43d8cd2ff0315d37190a6250dec58af430c2"
+  },
+  {
+    "file": "tests/fixtures/yokohama/b3dm/naka_data650.b3dm",
+    "tag": "naka",
+    "uri": "data/0/data650.b3dm",
+    "bytes": 615108,
+    "region_deg": [
+      139.626,
+      35.45356,
+      139.63051,
+      35.45749,
+      38.7,
+      173.4
+    ],
+    "sha256": "21529ee71edd9466d86c2b3cc4d9c0702a8b157bf7b0479ba5bafb9ae75b423c"
+  },
+  {
+    "file": "tests/fixtures/yokohama/b3dm/naka_data499.b3dm",
+    "tag": "naka",
+    "uri": "data/0/data499.b3dm",
+    "bytes": 429124,
+    "region_deg": [
+      139.64312,
+      35.45369,
+      139.6474,
+      35.45749,
+      36.3,
+      76.8
+    ],
+    "sha256": "4100245b8d7188dab2878799598b500aece009ab3b3186b33bb21eb7407d547d"
+  },
+  {
+    "file": "tests/fixtures/yokohama/b3dm/naka_data644.b3dm",
+    "tag": "naka",
+    "uri": "data/0/data644.b3dm",
+    "bytes": 426588,
+    "region_deg": [
+      139.6367,
+      35.44989,
+      139.63794,
+      35.45109,
+      38.7,
+      147.7
+    ],
+    "sha256": "0f68386345ed96741e71595987462f768b69cf6ff765412bf4e26943a7e1a34f"
+  },
+  {
+    "file": "tests/fixtures/yokohama/b3dm/naka_data643.b3dm",
+    "tag": "naka",
+    "uri": "data/0/data643.b3dm",
+    "bytes": 392664,
+    "region_deg": [
+      139.63776,
+      35.44983,
+      139.63891,
+      35.45105,
+      36.0,
+      76.9
+    ],
+    "sha256": "7e1d2b3afe05abe7282f0ecdbeedf10d5caec1c47b642b650514b0f64cd31c60"
+  },
+  {
+    "file": "tests/fixtures/yokohama/b3dm/naka_data668.b3dm",
+    "tag": "naka",
+    "uri": "data/0/data668.b3dm",
+    "bytes": 321580,
+    "region_deg": [
+      139.63764,
+      35.44887,
+      139.63889,
+      35.45004,
+      34.3,
+      115.0
+    ],
+    "sha256": "70e25a08ea626b019a3d953ce4014664a2eac70aafda8181ce453bd1a6f95230"
+  },
+  {
+    "file": "tests/fixtures/yokohama/b3dm/naka_data714.b3dm",
+    "tag": "naka",
+    "uri": "data/0/data714.b3dm",
+    "bytes": 299980,
+    "region_deg": [
+      139.63017,
+      35.44892,
+      139.63138,
+      35.44998,
+      36.3,
+      97.6
+    ],
+    "sha256": "aef38bfb9abda2563659e8040005a6b2913d89841cb79cccbdada92898c73f5f"
+  },
+  {
+    "file": "tests/fixtures/yokohama/b3dm/naka_data537.b3dm",
+    "tag": "naka",
+    "uri": "data/0/data537.b3dm",
+    "bytes": 294380,
+    "region_deg": [
+      139.64294,
+      35.44796,
+      139.64526,
+      35.4499,
+      37.9,
+      69.5
+    ],
+    "sha256": "61c50a1e6ee6f845f753aa5dcfaeb34a1b9527bc7eb9e0837b9e10419866b12e"
+  },
+  {
+    "file": "tests/fixtures/yokohama/b3dm/naka_data677.b3dm",
+    "tag": "naka",
+    "uri": "data/0/data677.b3dm",
+    "bytes": 286196,
+    "region_deg": [
+      139.63557,
+      35.44879,
+      139.63686,
+      35.4499,
+      36.3,
+      76.6
+    ],
+    "sha256": "f135654eb540576124392f94ee7a1b385db6618487b84a07fe6f26c7f4b13cda"
+  },
+  {
+    "file": "tests/fixtures/yokohama/b3dm/naka_data546.b3dm",
+    "tag": "naka",
+    "uri": "data/0/data546.b3dm",
+    "bytes": 234684,
+    "region_deg": [
+      139.63986,
+      35.44893,
+      139.64116,
+      35.4499,
+      35.8,
+      83.5
+    ],
+    "sha256": "1c3017b4be364970e37382b2ffa12baea30cf5fe45a2f9eafa2241fd3a55d476"
+  },
+  {
+    "file": "tests/fixtures/yokohama/b3dm/naka_data669.b3dm",
+    "tag": "naka",
+    "uri": "data/0/data669.b3dm",
+    "bytes": 226712,
+    "region_deg": [
+      139.63653,
+      35.44888,
+      139.63789,
+      35.4499,
+      36.0,
+      82.3
+    ],
+    "sha256": "867255d3899b9a2d9170de38e6218bddb6c06a078ec109ada6cd1173c4bfe784"
+  },
+  {
+    "file": "tests/fixtures/yokohama/b3dm/naka_data547.b3dm",
+    "tag": "naka",
+    "uri": "data/0/data547.b3dm",
+    "bytes": 217812,
+    "region_deg": [
+      139.63873,
+      35.44888,
+      139.63994,
+      35.4499,
+      36.3,
+      87.0
+    ],
+    "sha256": "675572b24beb4b1cd9d64a47949a0d769e776be5f4dcc676a3e35c7ebbc6beaa"
+  },
+  {
+    "file": "tests/fixtures/yokohama/b3dm/naka_data652.b3dm",
+    "tag": "naka",
+    "uri": "data/0/data652.b3dm",
+    "bytes": 206968,
+    "region_deg": [
+      139.62919,
+      35.45075,
+      139.63033,
+      35.45183,
+      38.2,
+      77.8
+    ],
+    "sha256": "a8e51db760b4dd7525077abdc02c0598e8fd8c4c332f68b6c1c5140094f4f87f"
+  },
+  {
+    "file": "tests/fixtures/yokohama/b3dm/naka_data640.b3dm",
+    "tag": "naka",
+    "uri": "data/0/data640.b3dm",
+    "bytes": 168992,
+    "region_deg": [
+      139.63456,
+      35.4518,
+      139.6367,
+      35.4537,
+      38.9,
+      70.7
+    ],
+    "sha256": "10ea0d30b0bfda48eede261c7d6041df6d74a7e92beb1b3469bb75ef673505d0"
+  },
+  {
+    "file": "tests/fixtures/yokohama/b3dm/naka_data501.b3dm",
+    "tag": "naka",
+    "uri": "data/0/data501.b3dm",
+    "bytes": 150432,
+    "region_deg": [
+      139.64291,
+      35.4499,
+      139.6474,
+      35.4537,
+      38.2,
+      57.1
+    ],
+    "sha256": "72b65be56201034a959cc159ca2f89cfe677bb29dfd202e1e10b3d48c12e189e"
+  },
+  {
+    "file": "tests/fixtures/yokohama/b3dm/naka_data536.b3dm",
+    "tag": "naka",
+    "uri": "data/0/data536.b3dm",
+    "bytes": 127192,
+    "region_deg": [
+      139.64516,
+      35.44801,
+      139.6474,
+      35.4499,
+      36.3,
+      67.4
+    ],
+    "sha256": "11fab6e6d00a5cf0080d0a8675633387ff299ba8a081bdece39e7659c6028bb2"
+  },
+  {
+    "file": "tests/fixtures/yokohama/b3dm/naka_data661.b3dm",
+    "tag": "naka",
+    "uri": "data/0/data661.b3dm",
+    "bytes": 98284,
+    "region_deg": [
+      139.62861,
+      35.44987,
+      139.62926,
+      35.4504,
+      39.2,
+      54.3
+    ],
+    "sha256": "9e7503f6cc3251e49cd2803aca535ec7d0f325fa58b2677af0626cea3c868f31"
+  },
+  {
+    "file": "tests/fixtures/yokohama/b3dm/naka_data639.b3dm",
+    "tag": "naka",
+    "uri": "data/0/data639.b3dm",
+    "bytes": 96956,
+    "region_deg": [
+      139.6367,
+      35.4518,
+      139.63884,
+      35.4537,
+      39.0,
+      53.2
+    ],
+    "sha256": "7ec065d8de725e9c1f7dd115140f17f7dbbcdf90a61bf77b71cf13a366462e07"
+  },
+  {
+    "file": "tests/fixtures/yokohama/b3dm/naka_data822.b3dm",
+    "tag": "naka",
+    "uri": "data/0/data822.b3dm",
+    "bytes": 93900,
+    "region_deg": [
+      139.62914,
+      35.44937,
+      139.62978,
+      35.44994,
+      38.9,
+      70.7
+    ],
+    "sha256": "c8a7aa5f15eb6e7dd614056645073543827489e879634e50dc54671abc69236a"
+  },
+  {
+    "file": "tests/fixtures/yokohama/b3dm/naka_data653.b3dm",
+    "tag": "naka",
+    "uri": "data/0/data653.b3dm",
+    "bytes": 90944,
+    "region_deg": [
+      139.62806,
+      35.45085,
+      139.62928,
+      35.45186,
+      38.1,
+      69.7
+    ],
+    "sha256": "69ced4626b48f5936796f2fbe84f92fa6a50d9e5d71a9db06cc5018086aa16f4"
+  },
+  {
+    "file": "tests/fixtures/yokohama/b3dm/nishi_data37.b3dm",
+    "tag": "nishi",
+    "uri": "data/data37.b3dm",
+    "bytes": 77248,
+    "region_deg": [
+      139.62968,
+      35.44938,
+      139.63412,
+      35.45316,
+      38.6,
+      45.9
+    ],
+    "sha256": "1aa4fbb9af9ecb3e859b95fe6794a6157863de8afe4649893f33c5b92c306137"
+  },
+  {
+    "file": "tests/fixtures/yokohama/b3dm/naka_data498.b3dm",
+    "tag": "naka",
+    "uri": "data/0/data498.b3dm",
+    "bytes": 73768,
+    "region_deg": [
+      139.64621,
+      35.4499,
+      139.65596,
+      35.45749,
+      39.0,
+      49.5
+    ],
+    "sha256": "cc97f713c75b435c2bcc9fcaa654a021cd6b64963f1eaeba12072a31c917cfe2"
+  },
+  {
+    "file": "tests/fixtures/yokohama/b3dm/naka_data657.b3dm",
+    "tag": "naka",
+    "uri": "data/0/data657.b3dm",
+    "bytes": 73184,
+    "region_deg": [
+      139.62915,
+      35.44987,
+      139.62978,
+      35.45039,
+      38.8,
+      69.8
+    ],
+    "sha256": "cab3d0fe6827d6bcd3e0887331daeadb83b592fd669a94f13df1991adc703b02"
+  },
+  {
+    "file": "tests/fixtures/yokohama/b3dm/naka_data655.b3dm",
+    "tag": "naka",
+    "uri": "data/0/data655.b3dm",
+    "bytes": 68572,
+    "region_deg": [
+      139.6292,
+      35.45032,
+      139.62987,
+      35.4509,
+      38.6,
+      70.0
+    ],
+    "sha256": "86a20958db198261abcaa53725a2885690d199baf94bc2381da00b359afa8c41"
+  },
+  {
+    "file": "tests/fixtures/yokohama/b3dm/naka_data827.b3dm",
+    "tag": "naka",
+    "uri": "data/0/data827.b3dm",
+    "bytes": 68460,
+    "region_deg": [
+      139.62814,
+      35.44941,
+      139.6287,
+      35.44993,
+      39.4,
+      62.6
+    ],
+    "sha256": "3fa30a8d31674f215414e3df246cb90c56520708c88ff34a88ca0a94722b7e31"
+  },
+  {
+    "file": "tests/fixtures/yokohama/b3dm/naka_data826.b3dm",
+    "tag": "naka",
+    "uri": "data/0/data826.b3dm",
+    "bytes": 59260,
+    "region_deg": [
+      139.62862,
+      35.44939,
+      139.62922,
+      35.44995,
+      39.2,
+      59.9
+    ],
+    "sha256": "5be890a465016c5b1b6ed21b35047b15f0803748065f4676db46618138bafec8"
+  },
+  {
+    "file": "tests/fixtures/yokohama/b3dm/naka_data659.b3dm",
+    "tag": "naka",
+    "uri": "data/0/data659.b3dm",
+    "bytes": 53616,
+    "region_deg": [
+      139.62835,
+      35.45034,
+      139.62923,
+      35.45122,
+      39.0,
+      54.7
+    ],
+    "sha256": "38a344f3eeb83062ed770f153afb949049da2c51e2f455a6f07cef17b98b982e"
+  },
+  {
+    "file": "tests/fixtures/yokohama/b3dm/naka_data821.b3dm",
+    "tag": "naka",
+    "uri": "data/0/data821.b3dm",
+    "bytes": 51332,
+    "region_deg": [
+      139.62971,
+      35.44938,
+      139.63032,
+      35.44991,
+      39.0,
+      69.3
+    ],
+    "sha256": "18d7786267ac84370590133d4bd2f99653dc00a2f6220903c1a1f9bca62c06ad"
+  },
+  {
+    "file": "tests/fixtures/yokohama/b3dm/naka_data656.b3dm",
+    "tag": "naka",
+    "uri": "data/0/data656.b3dm",
+    "bytes": 50180,
+    "region_deg": [
+      139.6297,
+      35.44987,
+      139.63028,
+      35.4504,
+      39.0,
+      70.3
+    ],
+    "sha256": "cc1047a74a388cab3a0b4b3d9fd6eb9ee49df67137239243d5b5500d2112491e"
+  },
+  {
+    "file": "tests/fixtures/yokohama/b3dm/naka_data662.b3dm",
+    "tag": "naka",
+    "uri": "data/0/data662.b3dm",
+    "bytes": 47424,
+    "region_deg": [
+      139.62811,
+      35.44987,
+      139.62869,
+      35.45038,
+      39.6,
+      50.8
+    ],
+    "sha256": "9d067026ecd8cfe9739e8ecab172d9c29760f4c8a6c33cb8098ee1cf2e7e676b"
+  },
+  {
+    "file": "tests/fixtures/yokohama/b3dm/naka_data710.b3dm",
+    "tag": "naka",
+    "uri": "data/0/data710.b3dm",
+    "bytes": 45668,
+    "region_deg": [
+      139.63242,
+      35.44888,
+      139.63349,
+      35.4499,
+      36.2,
+      78.1
+    ],
+    "sha256": "346635c755b5feff0ccb6367c06508341f3d5a378a212d17fddecb87611eae87"
+  },
+  {
+    "file": "tests/fixtures/yokohama/b3dm/naka_data642.b3dm",
+    "tag": "naka",
+    "uri": "data/0/data642.b3dm",
+    "bytes": 35404,
+    "region_deg": [
+      139.6367,
+      35.45085,
+      139.63802,
+      35.4518,
+      38.6,
+      47.5
+    ],
+    "sha256": "7b38fd7c42522186f8de309213c1d21fa7efa7e91e4f1c748e96c11c93cada76"
+  },
+  {
+    "file": "tests/fixtures/yokohama/b3dm/naka_data713.b3dm",
+    "tag": "naka",
+    "uri": "data/0/data713.b3dm",
+    "bytes": 17232,
+    "region_deg": [
+      139.63129,
+      35.44896,
+      139.63242,
+      35.4499,
+      38.8,
+      49.0
+    ],
+    "sha256": "2136363bdcc5f4e926715a26e79515d522b0c52533b0993dd96e61d2d2e66717"
+  },
+  {
+    "file": "tests/fixtures/yokohama/b3dm/naka_data654.b3dm",
+    "tag": "naka",
+    "uri": "data/0/data654.b3dm",
+    "bytes": 11840,
+    "region_deg": [
+      139.62968,
+      35.45032,
+      139.63028,
+      35.45085,
+      39.1,
+      69.7
+    ],
+    "sha256": "bd440b57a09957575daf1a371f9b312c3d35f093226b661fb341c9b881d93dd2"
+  },
+  {
+    "file": "tests/fixtures/yokohama/b3dm/naka_data660.b3dm",
+    "tag": "naka",
+    "uri": "data/0/data660.b3dm",
+    "bytes": 8784,
+    "region_deg": [
+      139.62814,
+      35.45038,
+      139.62867,
+      35.45093,
+      39.6,
+      51.4
+    ],
+    "sha256": "b27bf7d7273336b0845ff947cce1017e30b73f5f4165b84aa870d8f10a4f046e"
+  }
+]
