@@ -341,10 +341,44 @@ struct ExternalGpuDriver(Movable):
             return out^
         return uuid^
 
+    def _hip_pci_matches(self, vk_uuid: List[UInt8]) -> Bool:
+        """Compare PCI addresses on AMD. HIP reports the card's serial as text, while Mesa's RADV fills
+        `deviceUUID` with four little-endian words: PCI domain, bus, device and function."""
+        var fn_pci = dl_sym(self.lib_handle, "hipDeviceGetPCIBusId")
+        if fn_pci == 0 or self.fn_ctx_get_device == 0:
+            return True
+        var dev = List[Int32](length=1, fill=0)
+        if _call1(self.fn_ctx_get_device, Int(dev.unsafe_ptr())) != CU_SUCCESS:
+            return True
+        var text = List[UInt8](length=32, fill=0)
+        var rc = _call3(fn_pci, Int(text.unsafe_ptr()), len(text), Int(dev[0]))
+        _ = dev^
+        if rc != CU_SUCCESS:
+            return True
+        # "domain:bus:device.function" in hexadecimal
+        var words = List[UInt32](length=1, fill=0)
+        for i in range(len(text)):
+            var c = UInt32(text[i])
+            if c == 0:
+                break
+            if c == 58 or c == 46:
+                words.append(0)
+                continue
+            var digit = c - 48 if c < 58 else (c | 32) - 87
+            words[len(words) - 1] = words[len(words) - 1] * 16 + digit
+        if len(words) != 4:
+            return True
+        for i in range(16):
+            if UInt32(vk_uuid[i]) != (words[i // 4] >> UInt32(8 * (i % 4))) & 255:
+                return False
+        return True
+
     def device_uuid_matches(self, vk_uuid: List[UInt8]) -> Bool:
-        """Verify Vulkan `deviceUUID` matches the active CUDA device UUID (True when UUID unavailable)."""
+        """Verify that Vulkan and the active CUDA or HIP context use the same card (True when it cannot be told)."""
         if len(vk_uuid) != 16:
             return True
+        if self.backend_mode == INTEROP_MODE_ZERO_COPY_HIP:
+            return self._hip_pci_matches(vk_uuid)
         var cu_uuid = self.query_cuda_device_uuid()
         if len(cu_uuid) != 16:
             return True
