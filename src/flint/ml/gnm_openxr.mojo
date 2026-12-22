@@ -1,6 +1,6 @@
 """GNM <-> OpenXR-68 <-> Flint ARKit-52 / Audio2Face conversion (`flint.ml.gnm_openxr`).
 
-Clean-room 100% Pure Mojo 1.2 port of `gnm/shape/conversion/openxr/` (Apache-2.0):
+Clean-room 100% Pure Mojo 1.3 port of `gnm/shape/conversion/openxr/` (Apache-2.0):
   - Canonical 68 OpenXR / Android XR face blendshape table (`OPENXR_COUNT = 68`).
   - `EyeLookConverter`: Exact extrinsic XYZ eye-joint rotation -> `eyes_look_*` +
     `eyes_closed_*` damping (`up=15 deg`, `down=30 deg`, `in=30 deg`, `out=35 deg`,

@@ -1,6 +1,6 @@
 """Google GNM Head parametric 3D model & CVAE Semantic Samplers (`flint.ml.gnm_shape`).
 
-Clean-room 100% Pure Mojo 1.2 + MAX GPU port of `google/GNM` (`gnm/shape/`, Apache-2.0):
+Clean-room 100% Pure Mojo 1.3 + MAX GPU port of `google/GNM` (`gnm/shape/`, Apache-2.0):
   - Full `GnmHeadModel` supporting GNM v3.0 & v4.0 (`head` and `openxr_head` variants).
   - Native zero-copy `.npz` loader (`GnmHeadModel.load_npz`) reading Google's published
     GNM data schema (including flat `deformation_rig/*`, `skeletal_pca_mapping`,
