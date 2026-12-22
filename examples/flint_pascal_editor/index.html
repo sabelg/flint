@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Flint Pascal — Scan-to-BIM WebGPU &amp; Mojo WASM Editor</title>
+<style>
+  :root {
+    --bg: #0c0f16; --panel: #131823; --panel2: #192030; --border: #263044;
+    --text: #e6edf7; --muted: #8b9bb6; --accent: #38bdf8;
+    --measured: #22d3ee; --inferred: #f59e0b; --proposed: #34d399; --danger: #f43f5e;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; background: var(--bg); color: var(--text); font: 12.5px/1.4 Inter, system-ui, -apple-system, sans-serif; overflow: hidden; }
+  .shell { display: grid; grid-template-rows: 46px 1fr; height: 100vh; }
+  header {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 0 14px; background: var(--panel); border-bottom: 1px solid var(--border);
+  }
+  .brand { display: flex; align-items: center; gap: 9px; font-weight: 700; letter-spacing: -0.01em; font-size: 13.5px; }
+  .brand-pill { font-size: 10.5px; padding: 2px 7px; border-radius: 99px; background: rgba(56,189,248,0.16); color: var(--accent); border: 1px solid rgba(56,189,248,0.35); }
+  .top-group { display: flex; align-items: center; gap: 6px; }
+  button {
+    background: var(--panel2); color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 5px 9px; font: inherit; cursor: pointer; transition: 0.12s;
+  }
+  button:hover { border-color: #46587b; background: #20293d; }
+  button.active, button.primary { background: rgba(56,189,248,0.18); border-color: var(--accent); color: #e0f2fe; }
+  button.danger { border-color: rgba(244,63,94,0.45); color: #fda4af; }
+  .btn-sm { padding: 4px 8px; font-size: 11.5px; }
+
+  .workspace { display: grid; grid-template-columns: 248px 1fr 312px; height: 100%; overflow: hidden; }
+  aside { background: var(--panel); border-right: 1px solid var(--border); display: flex; flex-direction: column; overflow: hidden; }
+  aside.right { border-right: none; border-left: 1px solid var(--border); }
+  .sec { padding: 10px 11px; border-bottom: 1px solid var(--border); }
+  .sec-title { font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); margin-bottom: 7px; display: flex; justify-content: space-between; align-items: center; }
+  .tool-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; }
+  .tool-grid button { font-size: 11px; padding: 5px 4px; text-align: center; }
+  .prov-bar { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; }
+  .prov-chip { background: var(--panel2); border: 1px solid var(--border); border-radius: 6px; padding: 5px 6px; text-align: center; }
+  .prov-chip strong { display: block; font-size: 14px; }
+  .prov-chip span { font-size: 10px; color: var(--muted); text-transform: uppercase; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; flex: 0 0 8px; }
+  .prov-measured { background: var(--measured); color: #042f2e; }
+  .prov-inferred { background: var(--inferred); color: #451a03; }
+  .prov-proposed { background: var(--proposed); color: #052e16; }
+  .prov-unknown { background: #a855f7; color: #fff; }
+  .node-list { flex: 1; overflow-y: auto; padding: 6px; }
+  .node-row { display: flex; align-items: center; gap: 7px; padding: 5px 7px; border-radius: 5px; cursor: pointer; }
+  .node-row:hover { background: var(--panel2); }
+  .node-row.sel { background: rgba(56,189,248,0.16); outline: 1px solid rgba(56,189,248,0.45); }
+  .n-name { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .n-kind { font-size: 10px; color: var(--muted); }
+
+  .stage { position: relative; background: #0d111a; overflow: hidden; }
+  canvas { width: 100%; height: 100%; display: block; }
+  .hud-top {
+    position: absolute; top: 8px; left: 8px; right: 8px; display: flex; flex-wrap: wrap; gap: 6px; justify-content: space-between; pointer-events: none;
+  }
+  .hud-pill {
+    pointer-events: auto; background: rgba(15, 20, 31, 0.84); backdrop-filter: blur(8px);
+    border: 1px solid var(--border); border-radius: 8px; padding: 4px 7px; display: flex; align-items: center; gap: 5px; font-size: 11px; white-space: nowrap;
+  }
+  .hud-bottom {
+    position: absolute; bottom: 10px; left: 10px; right: 10px; display: flex; justify-content: space-between; align-items: center; pointer-events: none;
+  }
+  .hud-bottom .hud-pill { font-size: 11px; color: var(--muted); }
+  input[type="range"] { accent-color: var(--accent); width: 92px; }
+
+  .insp-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 7px; }
+  .badge { font-size: 10px; font-weight: 700; text-transform: uppercase; padding: 2px 6px; border-radius: 99px; }
+  .insp-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; margin-bottom: 7px; }
+  .insp-grid label { font-size: 10.5px; color: var(--muted); display: flex; flex-direction: column; gap: 2px; }
+  .insp-grid input { background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 4px; padding: 3px 5px; width: 100%; font: inherit; }
+  .insp-meta { font-size: 10.5px; color: var(--muted); margin-bottom: 7px; }
+  .insp-actions { display: flex; gap: 5px; flex-wrap: wrap; }
+  .muted { color: var(--muted); font-size: 11.5px; }
+
+  .diag-ok { color: var(--proposed); font-size: 11.5px; padding: 5px 7px; background: rgba(52,211,153,0.1); border-radius: 6px; }
+  .diag-row { font-size: 11px; padding: 5px 7px; border-radius: 5px; margin-bottom: 4px; }
+  .diag-error { background: rgba(244,63,94,0.14); border: 1px solid rgba(244,63,94,0.4); color: #fecdd3; }
+  .diag-warn { background: rgba(245,158,11,0.14); border: 1px solid rgba(245,158,11,0.4); color: #fde68a; }
+
+  .mcp-box { display: flex; flex-direction: column; gap: 6px; flex: 1; min-height: 0; padding: 10px 11px; }
+  textarea#mcp-input {
+    width: 100%; height: 64px; resize: none; background: var(--bg); color: #bae6fd;
+    border: 1px solid var(--border); border-radius: 6px; padding: 6px; font: 11px/1.35 ui-monospace, monospace;
+  }
+  .mcp-log { flex: 1; overflow-y: auto; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 6px; font: 10.5px/1.4 ui-monospace, monospace; }
+  .log-line { margin-bottom: 5px; word-break: break-word; color: #cbd5e1; }
+  .log-tag { color: var(--accent); font-weight: 700; }
+</style>
+</head>
+<body>
+<div class="shell">
+  <header>
+    <div class="brand">
+      <span>Flint Pascal</span>
+      <span class="brand-pill">Scan-to-BIM · Mojo WASM · WebGPU · MCP</span>
+    </div>
+    <div class="top-group">
+      <button id="btn-ransac" class="primary">Run RANSAC Scan-to-BIM</button>
+      <button id="btn-resolve-clash">Auto-Resolve Clashes</button>
+      <button id="btn-undo">Undo</button>
+      <button id="btn-redo">Redo</button>
+    </div>
+    <div class="top-group">
+      <button id="btn-export-glb">Export GLB</button>
+      <button id="btn-export-ifc">Export IFC4.3</button>
+      <button id="btn-export-json">Graph JSON</button>
+    </div>
+  </header>
+
+  <div class="workspace">
+    <aside>
+      <div class="sec">
+        <div class="sec-title"><span>Authoring Tools</span></div>
+        <div class="tool-grid">
+          <button data-tool="select" class="active">Select</button>
+          <button data-tool="wall">Draw Wall</button>
+          <button data-tool="door">Cut Door</button>
+          <button data-tool="window">Cut Win</button>
+          <button data-tool="column">Column</button>
+          <button data-tool="roof">Roof</button>
+          <button data-tool="stair">Stair</button>
+          <button data-tool="duct_segment">HVAC</button>
+          <button data-tool="pipe_segment">Pipe</button>
+          <button data-tool="solar_panel">Solar</button>
+          <button data-tool="skylight">Skylight</button>
+          <button data-tool="robot">Robot</button>
+        </div>
+      </div>
+
+      <div class="sec">
+        <div class="sec-title"><span>Honest Provenance</span></div>
+        <div class="prov-bar">
+          <div class="prov-chip"><strong id="prov-measured" style="color:var(--measured)">0</strong><span>Measured</span></div>
+          <div class="prov-chip"><strong id="prov-inferred" style="color:var(--inferred)">0</strong><span>Inferred</span></div>
+          <div class="prov-chip"><strong id="prov-proposed" style="color:var(--proposed)">0</strong><span>Proposed</span></div>
+        </div>
+      </div>
+
+      <div class="sec" style="border-bottom:none;padding-bottom:4px;">
+        <div class="sec-title"><span>Semantic Building Graph</span></div>
+      </div>
+      <div id="node-list" class="node-list"></div>
+    </aside>
+
+    <main class="stage">
+      <canvas id="viewport"></canvas>
+      <div class="hud-top">
+        <div class="hud-pill">
+          <button data-cam="persp" class="btn-sm active">3D Persp</button>
+          <button data-cam="iso" class="btn-sm">Iso</button>
+          <button data-cam="plan" class="btn-sm">2D Plan</button>
+          <span style="color:var(--border)">|</span>
+          <button data-mode="0" class="btn-sm active">PBR</button>
+          <button data-mode="1" class="btn-sm">Provenance</button>
+          <button data-mode="2" class="btn-sm">Clash X-Ray</button>
+        </div>
+        <div class="hud-pill">
+          <button id="btn-scan-toggle" class="btn-sm active">Scan Cloud</button>
+          <button id="btn-edges-toggle" class="btn-sm active">CAD Edges</button>
+          <label style="display:flex;align-items:center;gap:5px;font-size:11px;color:var(--muted)">
+            Cut <input id="slider-section" type="range" min="0.8" max="8.0" step="0.1" value="8.0" />
+            <span id="val-section">OFF</span>
+          </label>
+        </div>
+      </div>
+      <div class="hud-bottom">
+        <div class="hud-pill" id="stat-backend">Initializing WebGPU + Mojo WASM...</div>
+        <div class="hud-pill" id="stat-geom">Drag: Orbit · Shift/Right-Drag: Pan · Wheel: Zoom · Draw Wall: Drag on floor</div>
+      </div>
+    </main>
+
+    <aside class="right">
+      <div class="sec">
+        <div class="sec-title"><span>Node Inspector</span></div>
+        <div id="inspector-body"></div>
+      </div>
+      <div class="sec">
+        <div class="sec-title"><span>IBC &amp; MEP Clash Validator</span></div>
+        <div id="diag-list"></div>
+      </div>
+      <div class="mcp-box">
+        <div class="sec-title" style="margin-bottom:0">
+          <span>Live MCP JSON-RPC 2.0</span>
+          <button id="btn-mcp-run" class="btn-sm primary">Send</button>
+        </div>
+        <textarea id="mcp-input">{"jsonrpc":"2.0","id":101,"method":"tools/call","params":{"name":"bim.validate","arguments":{}}}</textarea>
+        <div id="mcp-log" class="mcp-log"></div>
+      </div>
+    </aside>
+  </div>
+</div>
+<script type="module" src="./app.js"></script>
+</body>
+</html>
