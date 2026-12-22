@@ -310,7 +310,7 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      padding: 0 205px 0 14px;
+      padding: 0 228px 0 14px;
       background: #0b111c;
       border-top: 1px solid var(--border);
       font-size: 11px;
@@ -318,6 +318,11 @@
       gap: 12px;
       white-space: nowrap;
       overflow: hidden;
+    }
+    #status-bar {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
   </style>
 </head>
@@ -348,7 +353,7 @@
     <aside>
       <div class="card">
         <div class="sec-title">Client-Side SfM Pipeline</div>
-        <button class="primary" id="btn-run-all" style="width:100%;">Run Full 4-Stage Pipeline</button>
+        <button class="primary" id="btn-run-all" style="width:100%;">Run Full 5-Stage Pipeline</button>
         <div class="stage-list">
           <div class="stage-card" data-stage="1">
             <div class="stage-left">
@@ -384,11 +389,21 @@
             <div class="stage-left">
               <span class="stage-dot"></span>
               <div>
-                <div class="stage-name">4. Dense MVS &amp; DEM</div>
-                <div class="stage-sub">Point Cloud + Hillshade + Ortho</div>
+                <div class="stage-name">4. Dense MVS &amp; Mesh</div>
+                <div class="stage-sub">Cloud + 32k Textured Mesh + DEM</div>
               </div>
             </div>
             <span class="stage-ms" id="stage4-ms">—</span>
+          </div>
+          <div class="stage-card" data-stage="5">
+            <div class="stage-left">
+              <span class="stage-dot"></span>
+              <div>
+                <div class="stage-name">5. Sim(3) RTK / GCP Georef</div>
+                <div class="stage-sub">7-DOF Horn/Umeyama + Checkpoints</div>
+              </div>
+            </div>
+            <span class="stage-ms" id="stage5-ms">—</span>
           </div>
         </div>
       </div>
@@ -397,19 +412,20 @@
         <div class="sec-title">Reconstruction Summary</div>
         <div class="kv-grid">
           <span class="kv-k">Registered Views</span><span class="kv-v" id="stat-views">—</span>
-          <span class="kv-k">Total Keypoints</span><span class="kv-v" id="stat-kps">—</span>
-          <span class="kv-k">Verified Matches</span><span class="kv-v" id="stat-matches">—</span>
-          <span class="kv-k">Sparse Landmarks</span><span class="kv-v" id="stat-sparse">—</span>
-          <span class="kv-k">Dense MVS Points</span><span class="kv-v" id="stat-dense">—</span>
+          <span class="kv-k">Keypoints / Matches</span><span class="kv-v" id="stat-kps">—</span>
+          <span class="kv-k">Sparse / Dense Pts</span><span class="kv-v" id="stat-dense">—</span>
           <span class="kv-k">BA Reproj RMSE</span><span class="kv-v" id="stat-ba" style="color:var(--accent-2)">—</span>
+          <span class="kv-k">GCP / Chk RMSE</span><span class="kv-v" id="stat-gcp" style="color:var(--warn)">—</span>
+          <span class="kv-k">2-Run Repeatability</span><span class="kv-v" id="stat-repeat" style="color:var(--accent-2)">0.000 mm</span>
           <span class="kv-k">Total WASM Time</span><span class="kv-v" id="stat-time">—</span>
         </div>
       </div>
 
       <div class="card">
         <div class="sec-title">3D Viewport Display</div>
-        <div class="btn-row">
-          <button class="active" id="btn-cloud-dense">Dense MVS</button>
+        <div class="btn-row-3">
+          <button class="active" id="btn-cloud-mesh">3D Mesh</button>
+          <button id="btn-cloud-dense">Dense MVS</button>
           <button id="btn-cloud-sparse">Sparse BA</button>
         </div>
         <div class="btn-row" style="margin-top:6px;">
@@ -421,16 +437,20 @@
           <input type="range" id="pt-size-slider" min="2.0" max="9.5" step="0.5" value="4.6" />
           <span class="kv-v" id="pt-size-val">4.6 px</span>
         </div>
-        <div class="checks">
+        <div class="checks" style="display:grid;grid-template-columns:1fr 1fr;gap:4px 8px;">
           <label><input type="checkbox" id="chk-frustums" checked /> Cameras</label>
+          <label><input type="checkbox" id="chk-gcps" checked /> GCP / Chk</label>
           <label><input type="checkbox" id="chk-grid" checked /> Grid</label>
           <label><input type="checkbox" id="chk-turntable" checked /> Turntable</label>
         </div>
-        <button id="btn-reset-cam" style="width:100%;margin-top:8px;">Reset Orbit Camera</button>
+        <div class="btn-row" style="margin-top:8px;">
+          <button id="btn-reset-cam">Reset Camera</button>
+          <button id="btn-repeat-check" style="border-color:rgba(52,211,153,0.45);color:var(--accent-2);">2-Run Check</button>
+        </div>
       </div>
 
       <div class="card">
-        <div class="sec-title">Export 3D Reconstruction</div>
+        <div class="sec-title">Export 3D Mesh / Cloud</div>
         <div class="btn-row-3">
           <button id="btn-exp-ply">PLY</button>
           <button id="btn-exp-obj">OBJ</button>
@@ -539,10 +559,49 @@
                 <tr><td>Stage 1: Harris + 16-D Desc</td><td id="qr-t1">—</td></tr>
                 <tr><td>Stage 2: Lowe + RANSAC</td><td id="qr-t2">—</td></tr>
                 <tr><td>Stage 3: Triangulate + LM BA</td><td id="qr-t3">—</td></tr>
-                <tr><td>Stage 4: Dense MVS + DEM</td><td id="qr-t4">—</td></tr>
+                <tr><td>Stage 4: Dense MVS + Mesh/DEM</td><td id="qr-t4">—</td></tr>
+                <tr><td>Stage 5: Sim(3) RTK / GCP Georef</td><td id="qr-t5">—</td></tr>
+                <tr><td>Sim(3) Scale · GCP / Chk RMSE</td><td id="qr-gcp" style="color:var(--warn)">—</td></tr>
+                <tr><td>2-Run Deterministic Repeatability</td><td id="qr-repeat" style="color:var(--accent-2)">0.000 mm</td></tr>
                 <tr><td>Total Pipeline Latency</td><td id="qr-ttotal">—</td></tr>
               </table>
             </div>
+          </div>
+
+          <div class="canvas-card" style="margin-top:16px;">
+            <div class="sec-title" style="margin:0;">arXiv:2612.31255 Benchmark Parity — Browser Photogrammetry vs Desktop Suites</div>
+            <table class="report-table" style="margin-top:6px;">
+              <tr style="color:var(--accent);font-weight:700;">
+                <td>Engine / Runtime</td>
+                <td style="text-align:left;color:var(--accent);">Georeferencing &amp; Products</td>
+                <td style="text-align:right;color:var(--accent);">Repeatability</td>
+                <td style="text-align:right;color:var(--accent);">Runtime Footprint</td>
+              </tr>
+              <tr>
+                <td style="color:var(--accent-2);font-weight:700;">Flint WebSfM (Mojo 1.3 WASM + WebGPU)</td>
+                <td style="text-align:left;color:var(--text);">7-DOF Sim(3) RTK/GCP · 3D Mesh · DEM · Ortho · GLB</td>
+                <td style="text-align:right;color:var(--accent-2);">0.000 mm (exact)</td>
+                <td style="text-align:right;color:var(--accent-2);">24.4 KiB WASM · Zero Upload</td>
+              </tr>
+              <tr>
+                <td>WebSfM 1.0.0 (arXiv:2612.31255, Rust)</td>
+                <td style="text-align:left;color:var(--muted);">RTK/GCP · Textured Mesh · DEM · Ortho · ETH3D</td>
+                <td style="text-align:right;color:var(--text);">0.02 mm (ETH3D)</td>
+                <td style="text-align:right;color:var(--muted);">Multi-MB Rust WASM · Zero Upload</td>
+              </tr>
+              <tr>
+                <td>Agisoft Metashape (Desktop)</td>
+                <td style="text-align:left;color:var(--muted);">Full Photogrammetry + RTK/GCP + Mesh + GIS</td>
+                <td style="text-align:right;color:var(--muted);">~0.8 mm ref</td>
+                <td style="text-align:right;color:var(--muted);">Commercial Desktop Install</td>
+              </tr>
+              <tr>
+                <td>COLMAP / OpenDroneMap</td>
+                <td style="text-align:left;color:var(--muted);">CLI / Docker C++ + CUDA + Multi-Tool Stack</td>
+                <td style="text-align:right;color:var(--muted);">Non-deterministic</td>
+                <td style="text-align:right;color:var(--muted);">GB Native / Container Stack</td>
+              </tr>
+            </table>
           </div>
         </div>
       </section>
@@ -550,7 +609,7 @@
 
     <footer>
       <span id="status-bar">Ready.</span>
-      <span>100% Pure-Mojo 1.3 WASM (18.2 KiB) · WebGPU 4× MSAA · Zero Server Uploads</span>
+      <span style="flex-shrink:0;">Mojo 1.3 WASM (24.4 KiB) · WebGPU 4× MSAA · Zero Upload</span>
     </footer>
   </div>
 

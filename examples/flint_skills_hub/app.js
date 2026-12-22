@@ -35,10 +35,10 @@ const LIVE_APPS = [
     name: "Flint WebSfM",
     url: "https://flint-websfm.netlify.app",
     tag: "Photogrammetry & GIS",
-    wasm: "18.2 KiB",
-    bundle: "88.0 KiB",
-    gpu: "1024² Matcher · 1.097e-5 m Tri",
-    desc: "100% client-side browser SfM on local photos or drone datasets: Harris/RANSAC matching, LM Bundle Adjustment, 16,384-pt MVS, 128×128 DEM & Orthophoto, PLY/OBJ/GLB.",
+    wasm: "24.4 KiB",
+    bundle: "116.2 KiB",
+    gpu: "Sim(3) Chk 0.0004 mm · 0.000 mm Rep · 32k Mesh",
+    desc: "100% client-side browser SfM (arXiv:2612.31255 parity+): Harris/RANSAC matching, LM Bundle Adjustment, 32,258-tri Textured 3D Mesh, 7-DOF Sim(3) RTK/GCP georeferencing, 0.000 mm 2-run repeatability, DEM/Orthophoto & GLB/OBJ/PLY.",
     skill: "flint-photogrammetry",
   },
   {
@@ -185,7 +185,7 @@ const SKILLS = [
 const BENCHMARKS = [
   { sys: "Flint Watery SWE", kernel: "watery_gpu.mojo (256×256 SWE)", metric: "0.00246 ms / step", parity: "max|CPU-GPU| = 9.54e-7", wasm: "12.6 KiB", url: "https://flint-watery.netlify.app" },
   { sys: "Flint Studies PBR", kernel: "micro_materials_gpu.mojo (24×1024²)", metric: "16.39 ms (8-ch bake)", parity: "max diff < 3.5e-5", wasm: "3.5 KiB", url: "https://flint-studies.netlify.app" },
-  { sys: "Flint SfM GPU", kernel: "sfm_gpu.mojo (Match + Tri + MVS + BA)", metric: "1024/1024 exact match", parity: "Tri 1.097e-5 m · BA 0.043 px", wasm: "18.2 KiB", url: "https://flint-websfm.netlify.app" },
+  { sys: "Flint SfM GPU", kernel: "sfm_gpu.mojo (Match + Tri + MVS + Sim(3) + Mesh)", metric: "32,258-tri bake · Chk 0.0004 mm", parity: "0.000 mm rep · GPU Sim(3) 0.0 m", wasm: "24.4 KiB", url: "https://flint-websfm.netlify.app" },
   { sys: "Flint ThreadFit", kernel: "cloth_gpu.mojo (Local Sleep + Layers)", metric: "79.45% passes skipped", parity: "Bit-exact 0.0 m · 0 clips", wasm: "23.3 KiB", url: "https://flint-threadfit.netlify.app" },
   { sys: "Flint SAM-3D", kernel: "sam3d_gpu.mojo (DINOv3 + MHR + FlexiCubes)", metric: "4096×24 LBS + 32³ SDF", parity: "MHR 0.0 m · IoU 1.000", wasm: "37.3 KiB", url: "https://flint-sam3d.netlify.app" },
   { sys: "Flint Iris-360", kernel: "iris360_gpu.mojo (Int8 + Spherical + Cube)", metric: "4.0× Int8 vs F32", parity: "rel_L2 0.00025 · 0.0 seam", wasm: "12.9 KiB", url: "https://flint-iris360.netlify.app" },

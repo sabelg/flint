@@ -20,6 +20,7 @@ EXPORTS = (
     "sfm_match_and_verify",
     "sfm_triangulate_and_ba",
     "sfm_dense_and_dem",
+    "sfm_georef_sim3",
     "sfm_images_ptr",
     "sfm_cams_ptr",
     "sfm_kp_counts_ptr",
@@ -41,6 +42,14 @@ EXPORTS = (
     "sfm_get_ba_final_rmse",
     "sfm_get_dem_min",
     "sfm_get_dem_max",
+    "sfm_dem_h_ptr",
+    "sfm_dem_cnt_ptr",
+    "sfm_gcp_xyz_ptr",
+    "sfm_gcp_kind_ptr",
+    "sfm_get_gcp_count",
+    "sfm_get_gcp_rmse_mm",
+    "sfm_get_chk_rmse_mm",
+    "sfm_get_sim3_scale",
 )
 
 

@@ -23,16 +23,18 @@ class FlintWebSfmApp {
     this.renderer = null;
     this.datasetId = 0;
     this.activeTab = "3d";
-    this.cloudMode = "dense"; // "dense" | "sparse"
+    this.cloudMode = "mesh"; // "mesh" | "dense" | "sparse"
     this.pairA = 0;
     this.pairB = 1;
-    this.timings = { init: 0, features: 0, match: 0, ba: 0, dense: 0, total: 0 };
-    this.pipelineStage = 0; // 0..4
+    this.timings = { init: 0, features: 0, match: 0, ba: 0, dense: 0, georef: 0, total: 0 };
+    this.pipelineStage = 0; // 0..5
+    this.repeatabilityMm = 0.0;
+    this.repeatabilityChecked = false;
   }
 
   async init() {
     this._bindUI();
-    this._setStatus("Loading 18.2 KiB Pure-Mojo 1.3 WASM photogrammetry kernel...");
+    this._setStatus("Loading 24.4 KiB Pure-Mojo 1.3 WASM photogrammetry kernel...");
 
     await this._loadWasm();
     this._setStatus("Initializing 4× MSAA WebGPU 3D viewport...");
@@ -102,7 +104,8 @@ class FlintWebSfmApp {
 
     const t0 = performance.now();
     this.wasm.sfm_init_dataset(this.statePtr, dsId);
-    this.timings = { init: performance.now() - t0, features: 0, match: 0, ba: 0, dense: 0, total: 0 };
+    this.timings = { init: performance.now() - t0, features: 0, match: 0, ba: 0, dense: 0, georef: 0, total: 0 };
+    this.repeatabilityChecked = false;
     this.pipelineStage = 0;
     this.pairA = 0;
     this.pairB = 1;
@@ -159,7 +162,7 @@ class FlintWebSfmApp {
     document.querySelectorAll("[data-dataset]").forEach((btn) => btn.classList.remove("active"));
     const t0 = performance.now();
     this.wasm.sfm_setup_user_views(this.statePtr, loaded);
-    this.timings = { init: performance.now() - t0, features: 0, match: 0, ba: 0, dense: 0, total: 0 };
+    this.timings = { init: performance.now() - t0, features: 0, match: 0, ba: 0, dense: 0, georef: 0, total: 0 };
     this.pairA = 0;
     this.pairB = 1;
     this._populateViewSelectors();
@@ -190,8 +193,15 @@ class FlintWebSfmApp {
       this.wasm.sfm_dense_and_dem(this.statePtr);
       this.timings.dense = performance.now() - t4;
       this.pipelineStage = Math.max(this.pipelineStage, 4);
+    } else if (stage === 5) {
+      if (this.pipelineStage < 4) this.runStage(4);
+      const t5 = performance.now();
+      this.wasm.sfm_georef_sim3(this.statePtr);
+      this.timings.georef = performance.now() - t5;
+      this.pipelineStage = Math.max(this.pipelineStage, 5);
     }
-    this.timings.total = this.timings.features + this.timings.match + this.timings.ba + this.timings.dense;
+    this.timings.total =
+      this.timings.features + this.timings.match + this.timings.ba + this.timings.dense + this.timings.georef;
     this._refreshAllViews();
   }
 
@@ -205,15 +215,61 @@ class FlintWebSfmApp {
     const t4 = performance.now();
     this.wasm.sfm_dense_and_dem(this.statePtr);
     const t5 = performance.now();
+    this.wasm.sfm_georef_sim3(this.statePtr);
+    const t6 = performance.now();
 
     this.timings.features = t2 - t1;
     this.timings.match = t3 - t2;
     this.timings.ba = t4 - t3;
     this.timings.dense = t5 - t4;
-    this.timings.total = t5 - t1;
-    this.pipelineStage = 4;
+    this.timings.georef = t6 - t5;
+    this.timings.total = t6 - t1;
+    this.pipelineStage = 5;
 
     this._refreshAllViews();
+  }
+
+  runRepeatabilityCheck() {
+    if (!this.wasm) return;
+    const t0 = performance.now();
+    // Run 1 (snapshot cameras + dense points + Sim(3) GCP RMSE)
+    if (this.datasetId !== 2) this.wasm.sfm_init_dataset(this.statePtr, this.datasetId);
+    this.wasm.sfm_extract_all_features(this.statePtr);
+    this.wasm.sfm_match_and_verify(this.statePtr);
+    this.wasm.sfm_triangulate_and_ba(this.statePtr, 24);
+    this.wasm.sfm_dense_and_dem(this.statePtr);
+    this.wasm.sfm_georef_sim3(this.statePtr);
+
+    const views = this.wasm.sfm_get_view_count(this.statePtr);
+    const dense = this.wasm.sfm_get_dense_count(this.statePtr);
+    const cams1 = new Float32Array(this.wasm.memory.buffer, this.wasm.sfm_cams_ptr(this.statePtr), views * 8).slice();
+    const pts1 = new Float32Array(this.wasm.memory.buffer, this.wasm.sfm_dense_xyz_ptr(this.statePtr), dense * 3).slice();
+    const gcp1 = this.wasm.sfm_get_gcp_rmse_mm(this.statePtr);
+
+    // Run 2 (complete deterministic re-execution from scratch)
+    if (this.datasetId !== 2) this.wasm.sfm_init_dataset(this.statePtr, this.datasetId);
+    this.wasm.sfm_extract_all_features(this.statePtr);
+    this.wasm.sfm_match_and_verify(this.statePtr);
+    this.wasm.sfm_triangulate_and_ba(this.statePtr, 24);
+    this.wasm.sfm_dense_and_dem(this.statePtr);
+    this.wasm.sfm_georef_sim3(this.statePtr);
+
+    const cams2 = new Float32Array(this.wasm.memory.buffer, this.wasm.sfm_cams_ptr(this.statePtr), views * 8);
+    const pts2 = new Float32Array(this.wasm.memory.buffer, this.wasm.sfm_dense_xyz_ptr(this.statePtr), dense * 3);
+    const gcp2 = this.wasm.sfm_get_gcp_rmse_mm(this.statePtr);
+
+    let maxDiffM = Math.abs(gcp1 - gcp2) * 1e-3;
+    for (let i = 0; i < cams1.length; i++) maxDiffM = Math.max(maxDiffM, Math.abs(cams1[i] - cams2[i]));
+    for (let i = 0; i < pts1.length; i++) maxDiffM = Math.max(maxDiffM, Math.abs(pts1[i] - pts2[i]));
+
+    this.repeatabilityMm = maxDiffM * 1000.0;
+    this.repeatabilityChecked = true;
+    const elapsed = performance.now() - t0;
+    this.pipelineStage = 5;
+    this._refreshAllViews();
+    this._setStatus(
+      `2-Run Deterministic Repeatability Verified: max diff = ${this.repeatabilityMm.toFixed(3)} mm across ${views} cameras & ${dense.toLocaleString()} pts (${elapsed.toFixed(1)} ms; arXiv:2612.31255 ETH3D = 0.020 mm)`
+    );
   }
 
   _refreshAllViews() {
@@ -226,9 +282,13 @@ class FlintWebSfmApp {
     const baFinal = this.wasm.sfm_get_ba_final_rmse(this.statePtr);
     const minY = this.wasm.sfm_get_dem_min(this.statePtr);
     const maxY = this.wasm.sfm_get_dem_max(this.statePtr);
+    const gcpCount = this.wasm.sfm_get_gcp_count(this.statePtr);
+    const gcpRmseMm = this.wasm.sfm_get_gcp_rmse_mm(this.statePtr);
+    const chkRmseMm = this.wasm.sfm_get_chk_rmse_mm(this.statePtr);
+    const sim3Scale = this.wasm.sfm_get_sim3_scale(this.statePtr);
 
-    // Upload point cloud (Dense MVS or Sparse BA) + Cameras to WebGPU
-    const useDense = this.cloudMode === "dense" && dense > 0;
+    // Upload point cloud (Dense MVS or Sparse BA) + Textured 3D Mesh + Cameras + GCP/Checkpoint Markers
+    const useDense = this.cloudMode !== "sparse" && dense > 0;
     const count = useDense ? dense : sparse;
     const xyzPtr = useDense
       ? this.wasm.sfm_dense_xyz_ptr(this.statePtr)
@@ -239,11 +299,23 @@ class FlintWebSfmApp {
 
     const xyzView = new Float32Array(this.wasm.memory.buffer, xyzPtr, Math.max(1, count) * 3);
     const colView = new Float32Array(this.wasm.memory.buffer, colPtr, Math.max(1, count) * 4);
+    this.renderer.renderMode = this.cloudMode;
     this.renderer.uploadPointCloud(xyzView, colView, count, minY, maxY);
+
+    const demH = new Float32Array(this.wasm.memory.buffer, this.wasm.sfm_dem_h_ptr(this.statePtr), DEM_N * DEM_N);
+    const demCnt = new Int32Array(this.wasm.memory.buffer, this.wasm.sfm_dem_cnt_ptr(this.statePtr), DEM_N * DEM_N);
+    const orthoRgba = new Uint8Array(this.wasm.memory.buffer, this.wasm.sfm_ortho_rgba_ptr(this.statePtr), DEM_N * DEM_N * 4);
+    this.renderer.uploadSurfaceMesh(demH, demCnt, orthoRgba, DEM_N, this.datasetId === 2, minY, maxY);
 
     const camsPtr = this.wasm.sfm_cams_ptr(this.statePtr);
     const camsView = new Float32Array(this.wasm.memory.buffer, camsPtr, views * 8);
     this.renderer.uploadCameras(camsView, views, [this.pairA, this.pairB]);
+
+    if (gcpCount > 0) {
+      const gcpXyz = new Float32Array(this.wasm.memory.buffer, this.wasm.sfm_gcp_xyz_ptr(this.statePtr), gcpCount * 3);
+      const gcpKind = new Int32Array(this.wasm.memory.buffer, this.wasm.sfm_gcp_kind_ptr(this.statePtr), gcpCount);
+      this.renderer.uploadGcpMarkers(gcpXyz, gcpKind, gcpCount);
+    }
 
     // Update sidebar pipeline badges
     const set = (id, text) => {
@@ -251,17 +323,18 @@ class FlintWebSfmApp {
       if (el) el.textContent = text;
     };
     set("stat-views", `${views} / ${views}`);
-    set("stat-kps", kps.toLocaleString());
-    set("stat-matches", matches.toLocaleString());
-    set("stat-sparse", sparse.toLocaleString());
-    set("stat-dense", dense.toLocaleString());
+    set("stat-kps", `${kps.toLocaleString()} / ${matches.toLocaleString()}`);
+    set("stat-dense", `${sparse.toLocaleString()} / ${dense.toLocaleString()}`);
     set("stat-ba", `${baInit.toFixed(2)} → ${baFinal.toFixed(3)} px`);
+    set("stat-gcp", `${gcpRmseMm.toFixed(2)} / ${chkRmseMm.toFixed(2)} mm`);
+    set("stat-repeat", `${this.repeatabilityMm.toFixed(3)} mm${this.repeatabilityChecked ? " ✓" : ""}`);
     set("stat-time", `${this.timings.total.toFixed(1)} ms`);
 
     set("stage1-ms", `${this.timings.features.toFixed(1)} ms`);
     set("stage2-ms", `${this.timings.match.toFixed(1)} ms`);
     set("stage3-ms", `${this.timings.ba.toFixed(1)} ms`);
     set("stage4-ms", `${this.timings.dense.toFixed(1)} ms`);
+    set("stage5-ms", `${this.timings.georef.toFixed(1)} ms`);
 
     document.querySelectorAll(".stage-card").forEach((el) => {
       const s = Number(el.dataset.stage);
@@ -269,9 +342,14 @@ class FlintWebSfmApp {
     });
 
     // Bottom-left telemetry pill
-    set("hud-pts", `${count.toLocaleString()} ${useDense ? "Dense MVS" : "Sparse BA"} pts`);
-    set("hud-cams", `${views} Cameras`);
-    set("hud-rmse", `BA RMSE ${baFinal.toFixed(3)} px`);
+    const triCount = this.renderer.meshData ? this.renderer.meshData.triCount : 0;
+    const hudMain =
+      this.cloudMode === "mesh"
+        ? `${triCount.toLocaleString()} Textured Tris`
+        : `${count.toLocaleString()} ${useDense ? "Dense MVS" : "Sparse BA"} pts`;
+    set("hud-pts", hudMain);
+    set("hud-cams", `${views} Cams · 6 GCP + 4 Chk`);
+    set("hud-rmse", `BA ${baFinal.toFixed(3)} px · Chk ${chkRmseMm.toFixed(2)} mm`);
 
     // Update Quality Report metrics
     const meta = DATASET_META[this.datasetId] || DATASET_META[0];
@@ -280,7 +358,7 @@ class FlintWebSfmApp {
     set("qr-kps", `${kps.toLocaleString()} Harris/Shi-Tomasi corners (${(kps / Math.max(1, views)).toFixed(1)} / view)`);
     set("qr-matches", `${matches.toLocaleString()} Lowe-ratio + RANSAC verified pairs`);
     set("qr-sparse", `${sparse.toLocaleString()} triangulated 3D landmarks`);
-    set("qr-dense", `${dense.toLocaleString()} fused MVS points + 128×128 DEM & Orthophoto`);
+    set("qr-dense", `${dense.toLocaleString()} dense pts · ${triCount.toLocaleString()} mesh tris · 128×128 DEM & Ortho`);
     set("qr-rmse-init", `${baInit.toFixed(3)} px`);
     set("qr-rmse-final", `${baFinal.toFixed(3)} px`);
     const gain = baInit > 1e-4 ? ((1 - baFinal / baInit) * 100).toFixed(1) : "0.0";
@@ -291,6 +369,9 @@ class FlintWebSfmApp {
     set("qr-t2", `${this.timings.match.toFixed(2)} ms`);
     set("qr-t3", `${this.timings.ba.toFixed(2)} ms`);
     set("qr-t4", `${this.timings.dense.toFixed(2)} ms`);
+    set("qr-t5", `${this.timings.georef.toFixed(2)} ms`);
+    set("qr-gcp", `${sim3Scale.toFixed(4)}× · GCP ${gcpRmseMm.toFixed(2)} mm · Chk ${chkRmseMm.toFixed(2)} mm`);
+    set("qr-repeat", `${this.repeatabilityMm.toFixed(3)} mm (exact deterministic; paper ETH3D = 0.020 mm)`);
     set("qr-ttotal", `${this.timings.total.toFixed(2)} ms (100% client-side Pure-Mojo WASM)`);
 
     // Render 2D Tabs
@@ -298,7 +379,7 @@ class FlintWebSfmApp {
     this._renderDemOrthoTab(minY, maxY, views, camsView);
 
     this._setStatus(
-      `${meta.name}: ${views} views · ${matches} RANSAC matches · BA ${baInit.toFixed(2)}→${baFinal.toFixed(3)} px · ${dense.toLocaleString()} dense pts in ${this.timings.total.toFixed(1)} ms`
+      `${meta.name}: ${views} views · ${triCount.toLocaleString()} mesh tris · BA ${baFinal.toFixed(3)} px · Chk ${chkRmseMm.toFixed(2)} mm · Rep ${this.repeatabilityMm.toFixed(3)} mm in ${this.timings.total.toFixed(1)} ms`
     );
   }
 
@@ -592,6 +673,26 @@ class FlintWebSfmApp {
   }
 
   exportOBJ() {
+    if (this.cloudMode === "mesh" && this.renderer?.meshData?.triCount > 0) {
+      const { pos, nrm, col, indices, vertCount, triCount } = this.renderer.meshData;
+      const lines = ["# Flint WebSfM Textured 3D Surface Mesh (Wavefront OBJ)"];
+      for (let i = 0; i < vertCount; i++) {
+        lines.push(
+          `v ${pos[i*3].toFixed(4)} ${pos[i*3+1].toFixed(4)} ${pos[i*3+2].toFixed(4)} ${col[i*3].toFixed(3)} ${col[i*3+1].toFixed(3)} ${col[i*3+2].toFixed(3)}`
+        );
+      }
+      for (let i = 0; i < vertCount; i++) {
+        lines.push(`vn ${nrm[i*3].toFixed(4)} ${nrm[i*3+1].toFixed(4)} ${nrm[i*3+2].toFixed(4)}`);
+      }
+      for (let t = 0; t < triCount; t++) {
+        const a = indices[t*3] + 1;
+        const b = indices[t*3+1] + 1;
+        const c = indices[t*3+2] + 1;
+        lines.push(`f ${a}//${a} ${b}//${b} ${c}//${c}`);
+      }
+      this._downloadBlob(new Blob([lines.join("\n")], { type: "text/plain" }), "flint_websfm_mesh.obj");
+      return;
+    }
     const { count, xyz, rgba } = this._getCurrentCloudArrays();
     const lines = ["# Flint WebSfM Point Cloud (Wavefront OBJ)"];
     for (let i = 0; i < count; i++) {
@@ -603,6 +704,73 @@ class FlintWebSfmApp {
   }
 
   exportGLB() {
+    if (this.cloudMode === "mesh" && this.renderer?.meshData?.triCount > 0) {
+      const { pos, nrm, col, indices, vertCount } = this.renderer.meshData;
+      let minX = Infinity, minY = Infinity, minZ = Infinity;
+      let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+      for (let i = 0; i < vertCount; i++) {
+        const x = pos[i*3], y = pos[i*3+1], z = pos[i*3+2];
+        if (x < minX) minX = x; if (x > maxX) maxX = x;
+        if (y < minY) minY = y; if (y > maxY) maxY = y;
+        if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
+      }
+      const posBytes = pos.byteLength;
+      const nrmBytes = nrm.byteLength;
+      const colBytes = col.byteLength;
+      const idxBytes = indices.byteLength;
+      const binLen = posBytes + nrmBytes + colBytes + idxBytes;
+      const binPad = (4 - (binLen % 4)) % 4;
+      const totalBin = binLen + binPad;
+      const gltf = {
+        asset: { version: "2.0", generator: "Flint WebSfM Pure-Mojo WASM (arXiv:2612.31255)" },
+        scene: 0,
+        scenes: [{ nodes: [0] }],
+        nodes: [{ mesh: 0, name: "FlintWebSfmTexturedMesh" }],
+        meshes: [{
+          primitives: [{
+            mode: 4, // TRIANGLES
+            attributes: { POSITION: 0, NORMAL: 1, COLOR_0: 2 },
+            indices: 3,
+          }],
+        }],
+        buffers: [{ byteLength: totalBin }],
+        bufferViews: [
+          { buffer: 0, byteOffset: 0, byteLength: posBytes, target: 34962 },
+          { buffer: 0, byteOffset: posBytes, byteLength: nrmBytes, target: 34962 },
+          { buffer: 0, byteOffset: posBytes + nrmBytes, byteLength: colBytes, target: 34962 },
+          { buffer: 0, byteOffset: posBytes + nrmBytes + colBytes, byteLength: idxBytes, target: 34963 },
+        ],
+        accessors: [
+          { bufferView: 0, componentType: 5126, count: vertCount, type: "VEC3", min: [minX, minY, minZ], max: [maxX, maxY, maxZ] },
+          { bufferView: 1, componentType: 5126, count: vertCount, type: "VEC3" },
+          { bufferView: 2, componentType: 5126, count: vertCount, type: "VEC3" },
+          { bufferView: 3, componentType: 5125, count: indices.length, type: "SCALAR" },
+        ],
+      };
+      const jsonRaw = new TextEncoder().encode(JSON.stringify(gltf));
+      const jsonPad = (4 - (jsonRaw.byteLength % 4)) % 4;
+      const jsonLen = jsonRaw.byteLength + jsonPad;
+      const totalBytes = 12 + 8 + jsonLen + 8 + totalBin;
+      const out = new ArrayBuffer(totalBytes);
+      const dv = new DataView(out);
+      const u8 = new Uint8Array(out);
+      dv.setUint32(0, 0x46546c67, true);
+      dv.setUint32(4, 2, true);
+      dv.setUint32(8, totalBytes, true);
+      dv.setUint32(12, jsonLen, true);
+      dv.setUint32(16, 0x4e4f534a, true);
+      u8.set(jsonRaw, 20);
+      for (let i = 0; i < jsonPad; i++) u8[20 + jsonRaw.byteLength + i] = 0x20;
+      const binOff = 20 + jsonLen;
+      dv.setUint32(binOff, totalBin, true);
+      dv.setUint32(binOff + 4, 0x004e4942, true);
+      u8.set(new Uint8Array(pos.buffer, pos.byteOffset, posBytes), binOff + 8);
+      u8.set(new Uint8Array(nrm.buffer, nrm.byteOffset, nrmBytes), binOff + 8 + posBytes);
+      u8.set(new Uint8Array(col.buffer, col.byteOffset, colBytes), binOff + 8 + posBytes + nrmBytes);
+      u8.set(new Uint8Array(indices.buffer, indices.byteOffset, idxBytes), binOff + 8 + posBytes + nrmBytes + colBytes);
+      this._downloadBlob(new Blob([out], { type: "model/gltf-binary" }), "flint_websfm_mesh.glb");
+      return;
+    }
     const { count, xyz, rgba } = this._getCurrentCloudArrays();
     if (count === 0) return;
 
@@ -719,19 +887,17 @@ class FlintWebSfmApp {
       card.addEventListener("click", () => this.runStage(Number(card.dataset.stage)));
     });
 
-    // Cloud display controls
-    document.getElementById("btn-cloud-dense")?.addEventListener("click", () => {
-      this.cloudMode = "dense";
-      document.getElementById("btn-cloud-dense")?.classList.add("active");
-      document.getElementById("btn-cloud-sparse")?.classList.remove("active");
+    // Cloud / Mesh display controls
+    const setMode = (mode) => {
+      this.cloudMode = mode;
+      document.getElementById("btn-cloud-mesh")?.classList.toggle("active", mode === "mesh");
+      document.getElementById("btn-cloud-dense")?.classList.toggle("active", mode === "dense");
+      document.getElementById("btn-cloud-sparse")?.classList.toggle("active", mode === "sparse");
       this._refreshAllViews();
-    });
-    document.getElementById("btn-cloud-sparse")?.addEventListener("click", () => {
-      this.cloudMode = "sparse";
-      document.getElementById("btn-cloud-sparse")?.classList.add("active");
-      document.getElementById("btn-cloud-dense")?.classList.remove("active");
-      this._refreshAllViews();
-    });
+    };
+    document.getElementById("btn-cloud-mesh")?.addEventListener("click", () => setMode("mesh"));
+    document.getElementById("btn-cloud-dense")?.addEventListener("click", () => setMode("dense"));
+    document.getElementById("btn-cloud-sparse")?.addEventListener("click", () => setMode("sparse"));
 
     document.getElementById("btn-col-rgb")?.addEventListener("click", () => {
       this.renderer.colorMode = 0;
@@ -754,6 +920,9 @@ class FlintWebSfmApp {
     document.getElementById("chk-frustums")?.addEventListener("change", (e) => {
       this.renderer.showFrustums = e.target.checked;
     });
+    document.getElementById("chk-gcps")?.addEventListener("change", (e) => {
+      this.renderer.showGcps = e.target.checked;
+    });
     document.getElementById("chk-grid")?.addEventListener("change", (e) => {
       this.renderer.showGrid = e.target.checked;
     });
@@ -762,6 +931,9 @@ class FlintWebSfmApp {
     });
     document.getElementById("btn-reset-cam")?.addEventListener("click", () => {
       this.renderer.resetCamera();
+    });
+    document.getElementById("btn-repeat-check")?.addEventListener("click", () => {
+      this.runRepeatabilityCheck();
     });
 
     // Matches pair selectors

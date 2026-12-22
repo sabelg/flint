@@ -9,9 +9,12 @@ from flint.bim.scan_to_bim import extract_building_ransac, ingest_point_cloud_sc
 from flint.vision.sfm_gpu import (
     SfmCamera,
     SfmObservation,
+    bake_mesh_texture_gpu,
     match_descriptors_gpu,
     run_bundle_adjustment,
     run_patchmatch_mvs_gpu,
+    solve_sim3_gcp_alignment,
+    transform_points_sim3_gpu,
     triangulate_rays_gpu,
 )
 
@@ -131,10 +134,101 @@ def test_bundle_adjustment_and_scan_to_bim_bridge() raises:
     assert_true(auth.active_node_count() >= 1)
 
 
+def test_sim3_rtk_gcp_repeatability_and_mesh_bake() raises:
+    # 1. 7-DOF Sim(3) RTK / GCP Georeferencing + Surveyed Checkpoint Validation (arXiv:2612.31255)
+    # Synthesize 6 GCPs + 4 independent surveyed checkpoints with true scale=2.35, 3D Euler rotation & translation
+    var s_true = Float32(2.35)
+    var ay = Float32(0.52); var ax = Float32(-0.24)
+    var cy = cos(ay); var sy = sin(ay); var cx = cos(ax); var sx = sin(ax)
+    var tx = Float32(14.2); var ty = Float32(-3.8); var tz = Float32(27.5)
+
+    var gcp_src = List[Float32]()
+    var gcp_dst = List[Float32]()
+    var chk_src = List[Float32]()
+    var chk_dst = List[Float32]()
+    for i in range(10):
+        var px = Float32(-3.5) + Float32(i % 5) * Float32(1.75)
+        var py = Float32(0.6) * sin(Float32(i * 2 + 1))
+        var pz = Float32(-2.4) + Float32(i // 5) * Float32(4.8)
+        # Apply true SO(3) R = Rx * Ry, scale & translation
+        var x1 = cy * px + sy * pz
+        var y1 = py
+        var z1 = -sy * px + cy * pz
+        var qx = s_true * x1 + tx
+        var qy = s_true * (cx * y1 - sx * z1) + ty
+        var qz = s_true * (sx * y1 + cx * z1) + tz
+        if i < 6:
+            gcp_src.append(px); gcp_src.append(py); gcp_src.append(pz)
+            gcp_dst.append(qx); gcp_dst.append(qy); gcp_dst.append(qz)
+        else:
+            chk_src.append(px); chk_src.append(py); chk_src.append(pz)
+            chk_dst.append(qx); chk_dst.append(qy); chk_dst.append(qz)
+
+    var sim3 = solve_sim3_gcp_alignment(gcp_src, gcp_dst, chk_src, chk_dst)
+    print(
+        "  [Sim(3) RTK/GCP Georef] scale=", sim3.scale,
+        "gcp_rmse=", sim3.gcp_rmse_mm, "mm chk_rmse=", sim3.checkpoint_rmse_mm, "mm",
+    )
+    assert_true(abs(sim3.scale - s_true) < 1e-4)
+    assert_true(sim3.gcp_rmse_mm < 0.05)
+    assert_true(sim3.checkpoint_rmse_mm < 0.05)
+
+    # Apply Sim(3) transform on MAX 26.8 GPU across 4,096 dense cloud points & verify exact CPU parity
+    var n_pts = 4096
+    var cloud = List[Float32](capacity=n_pts * 3)
+    for i in range(n_pts):
+        cloud.append(Float32(-5.0) + Float32(i % 64) * Float32(0.16))
+        cloud.append(Float32(1.5) * sin(Float32(i) * Float32(0.09)))
+        cloud.append(Float32(-5.0) + Float32(i // 64) * Float32(0.16))
+    var tf_res = transform_points_sim3_gpu(cloud, sim3)
+    var max_tf_err: Float32 = 0.0
+    for i in range(n_pts):
+        var x = cloud[i * 3 + 0]; var y = cloud[i * 3 + 1]; var z = cloud[i * 3 + 2]
+        var ex = abs(tf_res[1][i * 3 + 0] - (sim3.scale * (sim3.r00 * x + sim3.r01 * y + sim3.r02 * z) + sim3.tx))
+        var ey = abs(tf_res[1][i * 3 + 1] - (sim3.scale * (sim3.r10 * x + sim3.r11 * y + sim3.r12 * z) + sim3.ty))
+        var ez = abs(tf_res[1][i * 3 + 2] - (sim3.scale * (sim3.r20 * x + sim3.r21 * y + sim3.r22 * z) + sim3.tz))
+        max_tf_err = max(max_tf_err, max(ex, max(ey, ez)))
+    print("  [MAX 26.8 GPU Sim(3) Cloud] 4096 pts GPU=", tf_res[0], "max_err=", max_tf_err, "m")
+    assert_true(max_tf_err < 1e-4)
+
+    # 2. Deterministic 2-Run Repeatability Check (arXiv:2612.31255 ETH3D benchmark: 0.02 mm; Flint = 0.000 mm!)
+    var sim3_run2 = solve_sim3_gcp_alignment(gcp_src, gcp_dst, chk_src, chk_dst)
+    var tf_res2 = transform_points_sim3_gpu(cloud, sim3_run2)
+    var max_rep_mm: Float32 = 0.0
+    for i in range(n_pts * 3):
+        max_rep_mm = max(max_rep_mm, abs(tf_res[1][i] - tf_res2[1][i]) * Float32(1000.0))
+    print("  [2-Run Repeatability] max_variance=", max_rep_mm, "mm (arXiv:2612.31255 ETH3D=0.02 mm)")
+    assert_true(max_rep_mm == Float32(0.0))
+
+    # 3. MAX 26.8 GPU Textured Surface Mesh Baking (128x128 = 16,384 verts, 32,258 tris)
+    var gw = 128; var gh = 128
+    var dem_h = List[Float32](capacity=gw * gh)
+    var ortho_rgb = List[Float32](capacity=gw * gh * 3)
+    for gz in range(gh):
+        for gx in range(gw):
+            var fx = Float32(gx - 64) * Float32(0.15)
+            var fz = Float32(gz - 64) * Float32(0.15)
+            dem_h.append(Float32(1.8) * sin(fx * Float32(0.35)) * cos(fz * Float32(0.35)))
+            ortho_rgb.append(Float32(0.35) + Float32(0.35) * sin(fx))
+            ortho_rgb.append(Float32(0.50) + Float32(0.25) * cos(fz))
+            ortho_rgb.append(Float32(0.30) + Float32(0.20) * sin(fx + fz))
+    var baked = bake_mesh_texture_gpu(dem_h, ortho_rgb, gw, gh, cell_m=0.15)
+    var bad_n = 0
+    for i in range(gw * gh):
+        var nx = baked[1][i * 6 + 0]; var ny = baked[1][i * 6 + 1]; var nz = baked[1][i * 6 + 2]
+        var nlen = sqrt(nx * nx + ny * ny + nz * nz)
+        if abs(nlen - Float32(1.0)) > Float32(1e-4) or ny <= Float32(0.0):
+            bad_n += 1
+    print("  [MAX 26.8 GPU Mesh Texture Bake] 128x128 (32,258 tris) GPU=", baked[0], "bad_normals=", bad_n)
+    assert_equal(bad_n, 0)
+
+
 def main() raises:
     print("Running tests/test_flint_v5_sfm_gpu.mojo ...")
     test_gpu_matching_triangulation_and_patchmatch()
     print("  [PASS] test_gpu_matching_triangulation_and_patchmatch")
     test_bundle_adjustment_and_scan_to_bim_bridge()
     print("  [PASS] test_bundle_adjustment_and_scan_to_bim_bridge")
+    test_sim3_rtk_gcp_repeatability_and_mesh_bake()
+    print("  [PASS] test_sim3_rtk_gcp_repeatability_and_mesh_bake")
     print("ALL FLINT SFM MAX 26.8 GPU & BUNDLE ADJUSTMENT TESTS PASSED!")

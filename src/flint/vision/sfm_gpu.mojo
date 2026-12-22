@@ -1,12 +1,17 @@
 """Flint SfM — Native Pure-Mojo 1.3 & MAX 26.8 GPU Photogrammetry / Structure-from-Motion (`flint.vision.sfm_gpu`).
 
-GPU-accelerated classical photogrammetry & multi-view stereo matching `fdahle/websfm` (MIT):
+GPU-accelerated classical photogrammetry & multi-view stereo matching `fdahle/websfm` (MIT) and
+`arXiv:2612.31255` (*WebSfM: photogrammetry in a browser tab*):
   1. `_sfm_desc_match_kernel`: Parallel L2 descriptor matching + Lowe's ratio test on MAX 26.8 GPU.
   2. `_sfm_triangulate_kernel`: Parallel 2-view algebraic ray triangulation + reprojection error.
   3. `_sfm_patchmatch_kernel`: Parallel multi-view photometric depth sweep (PatchMatch MVS).
   4. `run_bundle_adjustment`: Damped Levenberg-Marquardt Bundle Adjustment minimizing 2D reprojection
      RMSE across 3D landmarks and camera translations/rotations.
-  5. Direct bridge to `flint.bim.scan_to_bim` (`ingest_point_cloud_scan` -> `extract_building_ransac`).
+  5. `solve_sim3_gcp_alignment` & `_sfm_sim3_transform_kernel`: Exact 7-DOF Sim(3) Horn/Umeyama
+     RTK/GCP metric georeferencing + surveyed checkpoint validation RMSE (mm) on MAX 26.8 GPU.
+  6. `_sfm_mesh_texture_bake_kernel` & `bake_mesh_texture_gpu`: Parallel multi-view DEM surface
+     normal + textured RGB albedo baking on MAX 26.8 GPU.
+  7. Direct bridge to `flint.bim.scan_to_bim` (`ingest_point_cloud_scan` -> `extract_building_ransac`).
 """
 
 from std.collections import List
@@ -444,3 +449,379 @@ def run_patchmatch_mvs_gpu(
 
     var out = List[Float32](length=n, fill=Float32(0.5) * (min_d + max_d))
     return (False, out^)
+
+
+@fieldwise_init
+struct Sim3GeorefResult(Copyable, Movable):
+    """Exact 7-DOF Sim(3) RTK / Ground Control Point metric georeferencing transform."""
+    var scale: Float32
+    var r00: Float32
+    var r01: Float32
+    var r02: Float32
+    var r10: Float32
+    var r11: Float32
+    var r12: Float32
+    var r20: Float32
+    var r21: Float32
+    var r22: Float32
+    var tx: Float32
+    var ty: Float32
+    var tz: Float32
+    var gcp_rmse_mm: Float32
+    var checkpoint_rmse_mm: Float32
+
+
+def _apply_sim3_pt(
+    res: Sim3GeorefResult, x: Float32, y: Float32, z: Float32
+) -> Tuple[Float32, Float32, Float32]:
+    var s = res.scale
+    var rx = res.r00 * x + res.r01 * y + res.r02 * z
+    var ry = res.r10 * x + res.r11 * y + res.r12 * z
+    var rz = res.r20 * x + res.r21 * y + res.r22 * z
+    return (s * rx + res.tx, s * ry + res.ty, s * rz + res.tz)
+
+
+def solve_sim3_gcp_alignment(
+    gcp_src: List[Float32],
+    gcp_dst: List[Float32],
+    chk_src: List[Float32],
+    chk_dst: List[Float32],
+) -> Sim3GeorefResult:
+    """Closed-form 7-DOF Sim(3) Horn/Umeyama alignment from SfM frame to metric RTK/GCP survey frame.
+
+    Uses Horn's 4x4 Davenport quaternion eigensystem (guaranteed proper SO(3) rotation, det=+1)
+    and Umeyama optimal uniform scale + translation, then evaluates GCP & Checkpoint RMSE (mm).
+    """
+    var n = min(len(gcp_src), len(gcp_dst)) // 3
+    if n < 3:
+        return Sim3GeorefResult(1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+
+    var inv_n = Float64(1.0) / Float64(n)
+    var msx: Float64 = 0.0; var msy: Float64 = 0.0; var msz: Float64 = 0.0
+    var mdx: Float64 = 0.0; var mdy: Float64 = 0.0; var mdz: Float64 = 0.0
+    for i in range(n):
+        msx += Float64(gcp_src[i * 3 + 0]); msy += Float64(gcp_src[i * 3 + 1]); msz += Float64(gcp_src[i * 3 + 2])
+        mdx += Float64(gcp_dst[i * 3 + 0]); mdy += Float64(gcp_dst[i * 3 + 1]); mdz += Float64(gcp_dst[i * 3 + 2])
+    msx *= inv_n; msy *= inv_n; msz *= inv_n
+    mdx *= inv_n; mdy *= inv_n; mdz *= inv_n
+
+    # Cross-covariance M = sum(p_i * q_i^T) and source variance
+    var sxx: Float64 = 0.0; var sxy: Float64 = 0.0; var sxz: Float64 = 0.0
+    var syx: Float64 = 0.0; var syy: Float64 = 0.0; var syz: Float64 = 0.0
+    var szx: Float64 = 0.0; var szy: Float64 = 0.0; var szz: Float64 = 0.0
+    var src_var: Float64 = 0.0
+    for i in range(n):
+        var px = Float64(gcp_src[i * 3 + 0]) - msx
+        var py = Float64(gcp_src[i * 3 + 1]) - msy
+        var pz = Float64(gcp_src[i * 3 + 2]) - msz
+        var qx = Float64(gcp_dst[i * 3 + 0]) - mdx
+        var qy = Float64(gcp_dst[i * 3 + 1]) - mdy
+        var qz = Float64(gcp_dst[i * 3 + 2]) - mdz
+        src_var += px * px + py * py + pz * pz
+        sxx += px * qx; sxy += px * qy; sxz += px * qz
+        syx += py * qx; syy += py * qy; syz += py * qz
+        szx += pz * qx; szy += pz * qy; szz += pz * qz
+
+    # Horn 4x4 symmetric Davenport matrix N (maximizing q^T N q gives optimal SO(3) quaternion)
+    var n00 = sxx + syy + szz
+    var n01 = syz - szy
+    var n02 = szx - sxz
+    var n03 = sxy - syx
+    var n11 = sxx - syy - szz
+    var n12 = sxy + syx
+    var n13 = szx + sxz
+    var n22 = -sxx + syy - szz
+    var n23 = syz + szy
+    var n33 = -sxx - syy + szz
+
+    # Exact symmetric 4x4 Jacobi eigensolver (12 sweeps -> machine-precision principal eigenvector!)
+    var mat = Array[Float64, 16](fill=0.0)
+    mat[0] = n00;  mat[1] = n01;  mat[2] = n02;  mat[3] = n03
+    mat[4] = n01;  mat[5] = n11;  mat[6] = n12;  mat[7] = n13
+    mat[8] = n02;  mat[9] = n12;  mat[10] = n22; mat[11] = n23
+    mat[12] = n03; mat[13] = n13; mat[14] = n23; mat[15] = n33
+    var vec = Array[Float64, 16](fill=0.0)
+    vec[0] = 1.0; vec[5] = 1.0; vec[10] = 1.0; vec[15] = 1.0
+
+    for _ in range(12):
+        for p in range(4):
+            for q in range(p + 1, 4):
+                var apq = mat[p * 4 + q]
+                if abs(apq) < 1e-14:
+                    continue
+                var app = mat[p * 4 + p]
+                var aqq = mat[q * 4 + q]
+                var tau = (aqq - app) / (2.0 * apq)
+                var t: Float64
+                if tau >= 0.0:
+                    t = 1.0 / (tau + sqrt(1.0 + tau * tau))
+                else:
+                    t = -1.0 / (-tau + sqrt(1.0 + tau * tau))
+                var c = 1.0 / sqrt(1.0 + t * t)
+                var s = t * c
+                for k in range(4):
+                    if k != p and k != q:
+                        var akp = mat[k * 4 + p]
+                        var akq = mat[k * 4 + q]
+                        mat[k * 4 + p] = c * akp - s * akq
+                        mat[p * 4 + k] = mat[k * 4 + p]
+                        mat[k * 4 + q] = s * akp + c * akq
+                        mat[q * 4 + k] = mat[k * 4 + q]
+                mat[p * 4 + p] = c * c * app - 2.0 * s * c * apq + s * s * aqq
+                mat[q * 4 + q] = s * s * app + 2.0 * s * c * apq + c * c * aqq
+                mat[p * 4 + q] = 0.0
+                mat[q * 4 + p] = 0.0
+                for k in range(4):
+                    var vkp = vec[k * 4 + p]
+                    var vkq = vec[k * 4 + q]
+                    vec[k * 4 + p] = c * vkp - s * vkq
+                    vec[k * 4 + q] = s * vkp + c * vkq
+
+    var best_col = 0
+    var best_eval = mat[0]
+    for k in range(1, 4):
+        if mat[k * 4 + k] > best_eval:
+            best_eval = mat[k * 4 + k]
+            best_col = k
+    var qw = vec[0 * 4 + best_col]
+    var qx = vec[1 * 4 + best_col]
+    var qy = vec[2 * 4 + best_col]
+    var qz = vec[3 * 4 + best_col]
+    var qn = sqrt(qw * qw + qx * qx + qy * qy + qz * qz)
+    if qn > 1e-12:
+        qw /= qn; qx /= qn; qy /= qn; qz /= qn
+    else:
+        qw = 1.0; qx = 0.0; qy = 0.0; qz = 0.0
+
+    # Unit quaternion -> exact orthonormal SO(3) rotation matrix
+    var r00 = 1.0 - 2.0 * (qy * qy + qz * qz)
+    var r01 = 2.0 * (qx * qy - qw * qz)
+    var r02 = 2.0 * (qx * qz + qw * qy)
+    var r10 = 2.0 * (qx * qy + qw * qz)
+    var r11 = 1.0 - 2.0 * (qx * qx + qz * qz)
+    var r12 = 2.0 * (qy * qz - qw * qx)
+    var r20 = 2.0 * (qx * qz - qw * qy)
+    var r21 = 2.0 * (qy * qz + qw * qx)
+    var r22 = 1.0 - 2.0 * (qx * qx + qy * qy)
+
+    # Optimal Umeyama scale s = sum(q_i . (R p_i)) / sum(|p_i|^2)
+    var num: Float64 = 0.0
+    for i in range(n):
+        var px = Float64(gcp_src[i * 3 + 0]) - msx
+        var py = Float64(gcp_src[i * 3 + 1]) - msy
+        var pz = Float64(gcp_src[i * 3 + 2]) - msz
+        var dqx = Float64(gcp_dst[i * 3 + 0]) - mdx
+        var dqy = Float64(gcp_dst[i * 3 + 1]) - mdy
+        var dqz = Float64(gcp_dst[i * 3 + 2]) - mdz
+        var rpx = r00 * px + r01 * py + r02 * pz
+        var rpy = r10 * px + r11 * py + r12 * pz
+        var rpz = r20 * px + r21 * py + r22 * pz
+        num += dqx * rpx + dqy * rpy + dqz * rpz
+    var scale = num / max(src_var, 1e-12)
+    var tx = mdx - scale * (r00 * msx + r01 * msy + r02 * msz)
+    var ty = mdy - scale * (r10 * msx + r11 * msy + r12 * msz)
+    var tz = mdz - scale * (r20 * msx + r21 * msy + r22 * msz)
+
+    var res = Sim3GeorefResult(
+        Float32(scale),
+        Float32(r00), Float32(r01), Float32(r02),
+        Float32(r10), Float32(r11), Float32(r12),
+        Float32(r20), Float32(r21), Float32(r22),
+        Float32(tx), Float32(ty), Float32(tz),
+        Float32(0.0), Float32(0.0),
+    )
+
+    # Compute GCP RMSE (mm) and independent surveyed checkpoint RMSE (mm)
+    var gcp_sq: Float64 = 0.0
+    for i in range(n):
+        var tp = _apply_sim3_pt(res, gcp_src[i * 3 + 0], gcp_src[i * 3 + 1], gcp_src[i * 3 + 2])
+        var ex = Float64(tp[0] - gcp_dst[i * 3 + 0])
+        var ey = Float64(tp[1] - gcp_dst[i * 3 + 1])
+        var ez = Float64(tp[2] - gcp_dst[i * 3 + 2])
+        gcp_sq += ex * ex + ey * ey + ez * ez
+    res.gcp_rmse_mm = Float32(sqrt(gcp_sq / Float64(n)) * 1000.0)
+
+    var nc = min(len(chk_src), len(chk_dst)) // 3
+    if nc > 0:
+        var chk_sq: Float64 = 0.0
+        for i in range(nc):
+            var tp = _apply_sim3_pt(res, chk_src[i * 3 + 0], chk_src[i * 3 + 1], chk_src[i * 3 + 2])
+            var ex = Float64(tp[0] - chk_dst[i * 3 + 0])
+            var ey = Float64(tp[1] - chk_dst[i * 3 + 1])
+            var ez = Float64(tp[2] - chk_dst[i * 3 + 2])
+            chk_sq += ex * ex + ey * ey + ez * ez
+        res.checkpoint_rmse_mm = Float32(sqrt(chk_sq / Float64(nc)) * 1000.0)
+    else:
+        res.checkpoint_rmse_mm = res.gcp_rmse_mm
+    return res^
+
+
+def _sfm_sim3_transform_kernel(
+    pts_in: SP,
+    pts_out: SP,
+    n_pts: Int32,
+    scale: Float32,
+    r00: Float32, r01: Float32, r02: Float32,
+    r10: Float32, r11: Float32, r12: Float32,
+    r20: Float32, r21: Float32, r22: Float32,
+    tx: Float32, ty: Float32, tz: Float32,
+):
+    """MAX 26.8 GPU kernel: apply 7-DOF Sim(3) metric georeferencing to every 3D point."""
+    var i = Int(global_idx.x)
+    if i >= Int(n_pts):
+        return
+    var o = i * 3
+    var x = pts_in.unsafe_offset(o + 0).unsafe_load()
+    var y = pts_in.unsafe_offset(o + 1).unsafe_load()
+    var z = pts_in.unsafe_offset(o + 2).unsafe_load()
+    var ox = scale * (r00 * x + r01 * y + r02 * z) + tx
+    var oy = scale * (r10 * x + r11 * y + r12 * z) + ty
+    var oz = scale * (r20 * x + r21 * y + r22 * z) + tz
+    pts_out.unsafe_offset(o + 0).unsafe_store(ox)
+    pts_out.unsafe_offset(o + 1).unsafe_store(oy)
+    pts_out.unsafe_offset(o + 2).unsafe_store(oz)
+
+
+def transform_points_sim3_gpu(
+    pts: List[Float32], tf: Sim3GeorefResult
+) raises -> Tuple[Bool, List[Float32]]:
+    """Apply 7-DOF Sim(3) metric transform to `[n * 3]` 3D points on MAX 26.8 GPU."""
+    var n = len(pts) // 3
+    if n == 0:
+        return (False, List[Float32]())
+    var opt = try_create_max_context()
+    if opt:
+        var c = opt.take()
+        var hin = c.enqueue_create_host_buffer[DType.float32](n * 3)
+        var pin = _shptr(hin)
+        for i in range(n * 3):
+            pin.unsafe_offset(i).unsafe_store(pts[i])
+        var din = c.enqueue_create_buffer[DType.float32](n * 3)
+        var dout = c.enqueue_create_buffer[DType.float32](n * 3)
+        var hout = c.enqueue_create_host_buffer[DType.float32](n * 3)
+        c.enqueue_copy(din, hin)
+        c.enqueue_function[_sfm_sim3_transform_kernel](
+            _sdptr(din), _sdptr(dout), Int32(n), tf.scale,
+            tf.r00, tf.r01, tf.r02,
+            tf.r10, tf.r11, tf.r12,
+            tf.r20, tf.r21, tf.r22,
+            tf.tx, tf.ty, tf.tz,
+            grid_dim=(n + SFM_GPU_BLK - 1) // SFM_GPU_BLK, block_dim=SFM_GPU_BLK,
+        )
+        c.enqueue_copy(hout, dout)
+        c.synchronize()
+        var res = List[Float32](length=n * 3, fill=0.0)
+        var po = _shptr(hout)
+        for i in range(n * 3):
+            res[i] = po.unsafe_offset(i).unsafe_load()
+        return (True, res^)
+
+    var res = List[Float32](length=n * 3, fill=0.0)
+    for i in range(n):
+        var tp = _apply_sim3_pt(tf, pts[i * 3 + 0], pts[i * 3 + 1], pts[i * 3 + 2])
+        res[i * 3 + 0] = tp[0]; res[i * 3 + 1] = tp[1]; res[i * 3 + 2] = tp[2]
+    return (False, res^)
+
+
+def _sfm_mesh_texture_bake_kernel(
+    dem_h: SP,
+    ortho_rgb: SP,
+    vtx_out: SP,
+    grid_w: Int32,
+    grid_h: Int32,
+    cell_m: Float32,
+):
+    """MAX 26.8 GPU kernel: bake DEM heightfield + orthophoto into shaded 3D mesh vertices.
+
+    Writes `[grid_w * grid_h * 6]`: `(nx, ny, nz, shaded_r, shaded_g, shaded_b)` per vertex.
+    """
+    var idx = Int(global_idx.x)
+    var gw = Int(grid_w)
+    var gh = Int(grid_h)
+    if idx >= gw * gh:
+        return
+    var gx = idx % gw
+    var gz = idx // gw
+    var xl = gx - 1 if gx > 0 else 0
+    var xr = gx + 1 if gx < gw - 1 else gw - 1
+    var zd = gz - 1 if gz > 0 else 0
+    var zu = gz + 1 if gz < gh - 1 else gh - 1
+    var hl = dem_h.unsafe_offset(gz * gw + xl).unsafe_load()
+    var hr = dem_h.unsafe_offset(gz * gw + xr).unsafe_load()
+    var hd = dem_h.unsafe_offset(zd * gw + gx).unsafe_load()
+    var hu = dem_h.unsafe_offset(zu * gw + gx).unsafe_load()
+    var dhx = (hr - hl) / max(Float32(xr - xl) * cell_m, Float32(1e-4))
+    var dhz = (hu - hd) / max(Float32(zu - zd) * cell_m, Float32(1e-4))
+    var nx = -dhx
+    var ny = Float32(1.0)
+    var nz = -dhz
+    var nlen = sqrt(nx * nx + ny * ny + nz * nz)
+    nx /= nlen; ny /= nlen; nz /= nlen
+
+    # Sun + sky hemisphere directional baking matching Flint WebGPU mesh renderer
+    var ndl = max(Float32(0.0), nx * Float32(0.48) + ny * Float32(0.78) + nz * Float32(0.40))
+    var shade = Float32(0.42) + Float32(0.68) * ndl
+    var r = min(Float32(1.0), ortho_rgb.unsafe_offset(idx * 3 + 0).unsafe_load() * shade)
+    var g = min(Float32(1.0), ortho_rgb.unsafe_offset(idx * 3 + 1).unsafe_load() * shade)
+    var b = min(Float32(1.0), ortho_rgb.unsafe_offset(idx * 3 + 2).unsafe_load() * shade)
+    var o = idx * 6
+    vtx_out.unsafe_offset(o + 0).unsafe_store(nx)
+    vtx_out.unsafe_offset(o + 1).unsafe_store(ny)
+    vtx_out.unsafe_offset(o + 2).unsafe_store(nz)
+    vtx_out.unsafe_offset(o + 3).unsafe_store(r)
+    vtx_out.unsafe_offset(o + 4).unsafe_store(g)
+    vtx_out.unsafe_offset(o + 5).unsafe_store(b)
+
+
+def bake_mesh_texture_gpu(
+    dem_h: List[Float32], ortho_rgb: List[Float32], grid_w: Int, grid_h: Int, cell_m: Float32 = 0.15
+) raises -> Tuple[Bool, List[Float32]]:
+    """Bake 3D surface mesh normals + textured orthophoto shading on MAX 26.8 GPU."""
+    var n = grid_w * grid_h
+    var opt = try_create_max_context()
+    if opt:
+        var c = opt.take()
+        var hh = c.enqueue_create_host_buffer[DType.float32](n)
+        var ho = c.enqueue_create_host_buffer[DType.float32](n * 3)
+        var ph = _shptr(hh); var po = _shptr(ho)
+        for i in range(n):
+            ph.unsafe_offset(i).unsafe_store(dem_h[i])
+        for i in range(n * 3):
+            po.unsafe_offset(i).unsafe_store(ortho_rgb[i])
+        var dh = c.enqueue_create_buffer[DType.float32](n)
+        var do_buf = c.enqueue_create_buffer[DType.float32](n * 3)
+        var dv = c.enqueue_create_buffer[DType.float32](n * 6)
+        var hv = c.enqueue_create_host_buffer[DType.float32](n * 6)
+        c.enqueue_copy(dh, hh); c.enqueue_copy(do_buf, ho)
+        c.enqueue_function[_sfm_mesh_texture_bake_kernel](
+            _sdptr(dh), _sdptr(do_buf), _sdptr(dv), Int32(grid_w), Int32(grid_h), cell_m,
+            grid_dim=(n + SFM_GPU_BLK - 1) // SFM_GPU_BLK, block_dim=SFM_GPU_BLK,
+        )
+        c.enqueue_copy(hv, dv)
+        c.synchronize()
+        var res = List[Float32](length=n * 6, fill=0.0)
+        var pv = _shptr(hv)
+        for i in range(n * 6):
+            res[i] = pv.unsafe_offset(i).unsafe_load()
+        return (True, res^)
+
+    var res = List[Float32](length=n * 6, fill=0.0)
+    for idx in range(n):
+        var gx = idx % grid_w
+        var gz = idx // grid_w
+        var xl = gx - 1 if gx > 0 else 0
+        var xr = gx + 1 if gx < grid_w - 1 else grid_w - 1
+        var zd = gz - 1 if gz > 0 else 0
+        var zu = gz + 1 if gz < grid_h - 1 else grid_h - 1
+        var dhx = (dem_h[gz * grid_w + xr] - dem_h[gz * grid_w + xl]) / max(Float32(xr - xl) * cell_m, Float32(1e-4))
+        var dhz = (dem_h[zu * grid_w + gx] - dem_h[zd * grid_w + gx]) / max(Float32(zu - zd) * cell_m, Float32(1e-4))
+        var nx = -dhx; var ny = Float32(1.0); var nz = -dhz
+        var nlen = sqrt(nx * nx + ny * ny + nz * nz)
+        nx /= nlen; ny /= nlen; nz /= nlen
+        var ndl = max(Float32(0.0), nx * Float32(0.48) + ny * Float32(0.78) + nz * Float32(0.40))
+        var shade = Float32(0.42) + Float32(0.68) * ndl
+        res[idx * 6 + 0] = nx; res[idx * 6 + 1] = ny; res[idx * 6 + 2] = nz
+        res[idx * 6 + 3] = min(Float32(1.0), ortho_rgb[idx * 3 + 0] * shade)
+        res[idx * 6 + 4] = min(Float32(1.0), ortho_rgb[idx * 3 + 1] * shade)
+        res[idx * 6 + 5] = min(Float32(1.0), ortho_rgb[idx * 3 + 2] * shade)
+    return (False, res^)
