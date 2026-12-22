@@ -5,6 +5,7 @@ No third-party compatibility library is linked into the game.
 """
 from std.ffi import external_call, _Global
 from std.math import isfinite
+from std.sys import inlined_assembly
 from std.sys.defines import is_defined
 from std.sys.info import CompilationTarget
 from std.time import monotonic
@@ -3537,6 +3538,31 @@ def process_peak_rss_bytes() -> UInt64:
 # D3: Non-Blocking POSIX IPv4 UDP Datagram Sockets & Deterministic Lockstep Peer
 # ==============================================================================
 
+def _darwin_arm64_fcntl(fd: Int32, cmd: Int32, arg: Int) -> Int32:
+    """Calls variadic Darwin `fcntl(fd, cmd, ...)` with 3rd arg on stack per arm64-apple-darwin ABI."""
+    comptime if CompilationTarget.is_macos() and not CompilationTarget.is_x86():
+        var lib = dl_open("/usr/lib/libSystem.B.dylib")
+        if lib == 0:
+            return -1
+        var fn_addr = dl_sym(lib, "fcntl")
+        if fn_addr == 0:
+            _ = dl_close(lib)
+            return -1
+        var res = inlined_assembly[
+            "mov x0, $1\nmov x1, $2\nsub sp, sp, #16\nstr $3, [sp]\nblr $4\nadd sp, sp, #16\nmov $0, x0",
+            Int64,
+            constraints="=&r,r,r,r,r,~{x0},~{x1},~{x2},~{x3},~{x4},~{x5},~{x6},~{x7},~{x8},~{x9},~{x10},~{x11},~{x12},~{x13},~{x14},~{x15},~{x16},~{x17},~{lr},~{memory},~{cc}",
+            has_side_effect=True,
+        ](Int64(fd), Int64(cmd), Int64(arg), fn_addr)
+        _ = dl_close(lib)
+        return Int32(res)
+    else:
+        _ = fd
+        _ = cmd
+        _ = arg
+        return -1
+
+
 comptime _AF_INET: Int32 = 2
 comptime _SOCK_DGRAM_NONBLOCK: Int32 = 2 | 2048  # SOCK_DGRAM (2) | SOCK_NONBLOCK (04000)
 
@@ -3544,8 +3570,11 @@ comptime _SOCK_DGRAM_NONBLOCK: Int32 = 2 | 2048  # SOCK_DGRAM (2) | SOCK_NONBLOC
 def _fill_sockaddr_in(mut addr: List[UInt8], ip_a: Int, ip_b: Int, ip_c: Int, ip_d: Int, port: Int):
     for i in range(16):
         addr[i] = 0
-    addr[0] = UInt8(_AF_INET & 255)
-    addr[1] = UInt8((_AF_INET >> 8) & 255)
+    comptime if CompilationTarget.is_macos():
+        addr[0] = 16  # sin_len
+        addr[1] = UInt8(_AF_INET)
+    else:
+        addr[0] = UInt8(_AF_INET)
     addr[2] = UInt8((port >> 8) & 255)
     addr[3] = UInt8(port & 255)
     addr[4] = UInt8(ip_a & 255)
@@ -3562,11 +3591,24 @@ def udp_open_nonblocking(bind_port: Int = 0, loopback_only: Bool = False) -> Tup
         _ = loopback_only
         return (-1, 0)
     else:
-        var fd = Int(external_call["socket", Int32](_AF_INET, _SOCK_DGRAM_NONBLOCK, Int32(0)))
+        comptime socket_type: Int32 = 2 if CompilationTarget.is_macos() else _SOCK_DGRAM_NONBLOCK
+        var fd = Int(external_call["socket", Int32](_AF_INET, socket_type, Int32(0)))
         if fd < 0:
             return (-1, 0)
+        comptime if CompilationTarget.is_macos():
+            # Set O_NONBLOCK on the newly opened descriptor (Darwin has no SOCK_NONBLOCK).
+            var rc: Int32
+            comptime if CompilationTarget.is_x86():
+                rc = external_call["fcntl", Int32](Int32(fd), Int32(4), Int32(4))
+            else:
+                rc = _darwin_arm64_fcntl(Int32(fd), 4, 4)
+            if rc < 0:
+                close_fd(fd)
+                return (-1, 0)
+        comptime sol_socket: Int32 = 0xffff if CompilationTarget.is_macos() else 1
+        comptime so_reuseaddr: Int32 = 4 if CompilationTarget.is_macos() else 2
         var opt_buf = List[Int32](length=1, fill=1)
-        _ = external_call["setsockopt", Int32](Int32(fd), Int32(1), Int32(2), opt_buf.unsafe_ptr(), UInt32(4))
+        _ = external_call["setsockopt", Int32](Int32(fd), sol_socket, so_reuseaddr, opt_buf.unsafe_ptr(), UInt32(4))
         _ = len(opt_buf)
         var addr = List[UInt8](length=16, fill=0)
         if loopback_only:
@@ -3608,7 +3650,7 @@ def udp_send_ipv4(fd: Int, ip_a: Int, ip_b: Int, ip_c: Int, ip_d: Int, port: Int
                 Int32(fd),
                 payload.unsafe_ptr(),
                 Int64(n_bytes),
-                Int32(0x4000),  # MSG_NOSIGNAL
+                Int32(0x80000 if CompilationTarget.is_macos() else 0x4000),  # MSG_NOSIGNAL
                 addr.unsafe_ptr(),
                 UInt32(16),
             )
@@ -3633,7 +3675,7 @@ def udp_recv_nonblocking(fd: Int, max_bytes: Int = 512) -> List[UInt8]:
                 Int32(fd),
                 buf.unsafe_ptr(),
                 Int64(max_bytes),
-                Int32(0x40),  # MSG_DONTWAIT
+                Int32(0x80 if CompilationTarget.is_macos() else 0x40),  # MSG_DONTWAIT
                 src_addr.unsafe_ptr(),
                 addr_len_buf.unsafe_ptr(),
             )
