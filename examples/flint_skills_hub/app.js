@@ -131,6 +131,16 @@ const LIVE_APPS = [
     desc: "Pure-Mojo 1.3 RFC-1951 DEFLATE, RFC-1950 ZLIB, RFC-1952 GZIP, and standard PKZIP multi-file archive builder with LZ77 match-map, 256-bin entropy histogram, and bit-exact roundtrip verification.",
     skill: "flint-webgpu-deploy",
   },
+  {
+    name: "Flint Physika",
+    url: "https://flint-physika.netlify.app",
+    tag: "Agent Multi-Physics",
+    wasm: "34.7 KiB",
+    bundle: "71.7 KiB",
+    gpu: "4 Domains · 3,840 Bodies · 0 pen/esc/mis",
+    desc: "AI-agent-driven 4-domain multi-physics studio uniting Voronoi fracture wall shattering, PBF dam-break liquid, XPBD cloth drops, natural-language agent commands, and deterministic 120-frame baking.",
+    skill: "flint-cloth-water-sim",
+  },
 ];
 
 const SKILLS = [
@@ -163,6 +173,7 @@ const BENCHMARKS = [
   { sys: "Flint MeshOpt", kernel: "meshopt_gpu.mojo (Quant + Morton + Cone Cull)", metric: "ACMR 3.0→0.76 · 4.02× codec", parity: "0 cull/Morton mismatch · bit-exact", wasm: "28.8 KiB", url: "https://flint-meshopt.netlify.app" },
   { sys: "Flint Earcut", kernel: "earcut_gpu.mojo (Z-Order + Holes + 3D Extrude)", metric: "1,024 footprints · 22,528 tris", parity: "dev 3.45e-16 · 0 mismatch/inv", wasm: "21.6 KiB", url: "https://flint-earcut.netlify.app" },
   { sys: "Flint Fflate", kernel: "fflate_gpu.mojo (DEFLATE/ZLIB/GZIP/PKZIP + GPU)", metric: "14.89× deflate · 64×4 KiB GPU", parity: "0 CRC/Adler mismatch · bit-exact", wasm: "22.8 KiB", url: "https://flint-fflate.netlify.app" },
+  { sys: "Flint Physika", kernel: "physika_gpu.mojo (Rigid + Fracture + Cloth + PBF)", metric: "3,840 elements · 30f GPU bake", parity: "0 pen/esc/mis · fluid err 0.0 m", wasm: "34.7 KiB", url: "https://flint-physika.netlify.app" },
 ];
 
 class FlintSkillsHub {
