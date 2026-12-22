@@ -12,7 +12,7 @@ Agent-driven 4-domain GPU multi-physics & deterministic bake engine inspired by 
 """
 
 from std.collections import List
-from std.math import abs, cos, max, min, sin, sqrt
+from std.math import abs, max, min, sqrt
 from max.gpu import global_idx
 from max.gpu.host import DeviceBuffer, DeviceContext, HostBuffer
 from flint.platform.max_context import try_create_max_context
