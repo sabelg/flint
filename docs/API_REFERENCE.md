@@ -12,7 +12,7 @@
 | Public `struct` Types | 2690 |
 | Public `trait` Interfaces | 28 |
 | Public Top-Level `def` Functions | 6060 |
-| Public Struct/Trait Methods | 12127 |
+| Public Struct/Trait Methods | 12128 |
 | Public `comptime` Constants | 9162 |
 
 ## Subpackage Index
@@ -3362,7 +3362,7 @@ Raster fallbacks for GPUs without ray tracing (`aaa_raster_fallbacks.mojo`).
 
 ### `flint.render.aaa_raytracing` ([`src/flint/render/aaa_raytracing.mojo`](../src/flint/render/aaa_raytracing.mojo))
 Milestone 3 (`V14`) & Commercial Engine v2: Hardware `VK_KHR_acceleration_structure` (`BLAS` / `TLAS`),
-- **Structs (2):** `BvhLifecycleManager` (19m), `RtGbufferHit`
+- **Structs (2):** `BvhLifecycleManager` (20m), `RtGbufferHit`
 - **Functions (13):** `write_vk_as_instance_64b`, `build_blas_triangles_ex`, `query_blas_scratch_sizes`, `ensure_tlas_capacity_mixed_opaque`, `record_build_tlas_mixed_opaque`, `emit_decode_vertex_color_rgb_spv`, `emit_window_suite_prng_spv`, `emit_rt_candidate_alpha_loop`, `emit_rt_shadow_query`, `emit_rt_surface_cache_ray`, `emit_froxel_local_lighting_at_hit`, `emit_rt_textured_hit_shade`, `emit_rt_trace_and_unpack_gbuffer_hit`
 - **Comptimes (8):** `RAY_FLAG_NONE_KHR`, `RAY_FLAG_OPAQUE_KHR`, `RAY_FLAG_TERMINATE_ON_FIRST_HIT_KHR`, `RAY_FLAG_SHADOW_OCCLUSION`, `AAA_RT_MASK_GLASS`, `AAA_RT_MASK_OPAQUE`, `AAA_GLOBALS_GLASS_SHADOW_WORD`, `AAA_GLOBALS_SHADOW_CONE_WORD`
 

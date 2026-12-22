@@ -21408,6 +21408,7 @@ struct FlintAaaVulkanRenderer(Movable):
                 kept.append(self.frame_instances[i].copy())
         self.frame_instances = kept^
         self.gpu_robust.removals.push(mesh_id, fence, blas^)
+        self.bvh_mgr.forget_mesh(mesh_id, fence)
         self.vsm.invalidate_all()
 
     def free_mesh(mut self, mesh_id: Int) -> Bool:
@@ -22317,6 +22318,11 @@ struct FlintAaaVulkanRenderer(Movable):
         if not self.gs3d_direct_mode:
             self.gs3d_frame_draws.clear()
         var m_cap = max(0, base_mesh_count)
+        # The GPU is idle: nothing may outlive the meshes, whose IDs the next sketch takes over.
+        for mid in range(m_cap, max(len(self.mesh_blas), len(self.bvh_mgr.coarse_proxy_blas))):
+            self.bvh_mgr.forget_mesh(mid, UInt64(0))
+        self.bvh_mgr.retire_finished_blas(self.vk, self.vk.timeline_value())
+        self.bvh_mgr.invalidate_tlas_topology()
         if m_cap == 0:
             _ = self.gpu_robust.removals.take_ready(self.vk, 0, True)
             for i in range(len(self.mesh_blas)):

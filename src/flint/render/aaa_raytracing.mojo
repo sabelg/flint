@@ -570,6 +570,34 @@ struct BvhLifecycleManager(Movable):
                     compacted_now += 1
         return compacted_now
 
+    def forget_mesh(mut self, mesh_id: Int, fence: UInt64):
+        """Drops what is still held for a mesh whose BLAS is going away, before its ID is reused.
+
+        A compaction left pending would copy the next BLAS under this ID into a buffer sized for the
+        old one. The coarse proxy is destroyed once `fence` has passed (0: at the next retirement).
+        """
+        var i = 0
+        while i < len(self.pending_compactions):
+            if self.pending_compactions[i].mesh_id == mesh_id:
+                _ = self.pending_compactions.pop(i)
+            else:
+                i += 1
+        if mesh_id < 0:
+            return
+        if mesh_id < len(self.coarse_proxy_blas):
+            var proxy = VulkanAccelStruct()
+            swap(proxy, self.coarse_proxy_blas[mesh_id])
+            self.coarse_proxy_first_index[mesh_id] = -1
+            if proxy.handle != 0:
+                self.retired_blas.append(proxy^)
+                self.retired_fences.append(fence)
+        if mesh_id < len(self.mesh_build_scratch_bytes):
+            self.mesh_build_scratch_bytes[mesh_id] = 0
+        if mesh_id < len(self.mesh_update_scratch_bytes):
+            self.mesh_update_scratch_bytes[mesh_id] = 0
+        if mesh_id < len(self.blas_consecutive_refits):
+            self.blas_consecutive_refits[mesh_id] = 0
+
     def retire_finished_blas(mut self, mut vk: VulkanGpu, completed_fence: UInt64, force: Bool = False):
         var i = 0
         while i < len(self.retired_blas):
