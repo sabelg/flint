@@ -6,14 +6,14 @@
 
 | Metric | Count |
 | --- | ---: |
-| Subpackages (`src/flint/*`) | 31 |
-| Mojo Modules (`.mojo`) | 841 |
-| Documented Modules | 839 / 841 (99.8%) |
-| Public `struct` Types | 2585 |
+| Subpackages (`src/flint/*`) | 32 |
+| Mojo Modules (`.mojo`) | 853 |
+| Documented Modules | 851 / 853 (99.8%) |
+| Public `struct` Types | 2629 |
 | Public `trait` Interfaces | 28 |
-| Public Top-Level `def` Functions | 5790 |
-| Public Struct/Trait Methods | 11916 |
-| Public `comptime` Constants | 8856 |
+| Public Top-Level `def` Functions | 5839 |
+| Public Struct/Trait Methods | 12040 |
+| Public `comptime` Constants | 9054 |
 
 ## Subpackage Index
 
@@ -24,6 +24,7 @@
 | [`flint.app`](#package-flintapp) | 8 | 100.0% | 56 | 2 | 43 | 157 | `flint.app` — Flint v5 EngineApp, Conflict-DAG Schedule, Resources & `<300 ms` Hot-Reload Host. |
 | [`flint.assets`](#package-flintassets) | 46 | 97.8% | 150 | 1 | 388 | 288 | Flint v5 Assets Package (`flint.assets`). |
 | [`flint.audio`](#package-flintaudio) | 26 | 100.0% | 151 | 1 | 158 | 540 | `flint.audio` — Flint v5 Real-Time AudioServer, QOA Codec, Disk Streaming, Sound-Design |
+| [`flint.bim`](#package-flintbim) | 4 | 100.0% | 8 | 0 | 12 | 56 | Flint Scan-to-BIM & Local-First BIM MCP Subsystem (`flint.bim`). |
 | [`flint.camera`](#package-flintcamera) | 6 | 100.0% | 14 | 0 | 7 | 22 | Flint v5 Camera Rig Package (`flint.camera`). |
 | [`flint.core`](#package-flintcore) | 29 | 100.0% | 84 | 2 | 414 | 617 | The safety anchor: one fixed-address mapping the log, the crash handler and |
 | [`flint.cycles`](#package-flintcycles) | 4 | 100.0% | 24 | 0 | 33 | 177 | `flint.cycles` — a pure-Mojo live-coding pattern engine in the TidalCycles style. |
@@ -32,7 +33,7 @@
 | [`flint.gameplay`](#package-flintgameplay) | 5 | 100.0% | 25 | 0 | 14 | 31 | Commercial Action-RPG Gameplay Kit (`flint.gameplay`). |
 | [`flint.input`](#package-flintinput) | 5 | 100.0% | 19 | 0 | 14 | 56 | `flint.input` — Pure-Mojo Linux Evdev Gamepad Hub & Context-Stacked Declarative `InputMap`. |
 | [`flint.lab`](#package-flintlab) | 2 | 100.0% | 2 | 0 | 4 | 0 | Flint Engine Subsystem Lab & Microbenchmark Harness (`flint.lab`). |
-| [`flint.ml`](#package-flintml) | 165 | 100.0% | 311 | 3 | 732 | 715 | Flint Engine ML Subpackage (`flint.ml`). Import concrete submodules directly (e.g. `flint.ml.onnx`, `flint.... |
+| [`flint.ml`](#package-flintml) | 173 | 100.0% | 347 | 3 | 769 | 857 | Flint Engine ML Subpackage (`flint.ml`). Import concrete submodules directly (e.g. `flint.ml.onnx`, `flint.... |
 | [`flint.narrative`](#package-flintnarrative) | 2 | 100.0% | 9 | 0 | 8 | 4 | Flint v5 Data-Driven Narrative, Quest & Inventory Kit (`flint.narrative`). |
 | [`flint.nav`](#package-flintnav) | 6 | 100.0% | 34 | 0 | 5 | 50 | Flint v5 Navigation & Crowd Steering Package (`flint.nav`). |
 | [`flint.net`](#package-flintnet) | 23 | 100.0% | 131 | 5 | 125 | 389 | Flint v5 Networking, Deterministic GGPO Rollback & Snapshot Replication (`flint.net`). |
@@ -794,6 +795,33 @@ Freestanding Zero-Allocation Pure-Mojo WASM `AudioWorklet` Render Kernel (`flint
 - **Functions (23):** `wasm_voice_kind_from_name`, `flint_audio_engine_size`, `flint_audio_init`, `flint_audio_render_128`, `flint_audio_note_on`, `flint_audio_set_param`, `flint_audio_feed_qoa`, `flint_audio_note_on_bus`, `flint_audio_get_telemetry`, `flint_audio_get_rt60`, `flint_audio_clear_pattern`, `flint_audio_add_step`, `flint_audio_foley_hit`, `flint_audio_load_foley_params`, `flint_audio_load_foley_recipe_40f`, `log_approx_f32`, `flint_audio_set_listener_quat`, `flint_audio_set_biome`, `flint_audio_set_vehicle`, `flint_audio_foley_3d`, `flint_audio_set_room_rt60`, `flint_audio_set_bus`, `flint_audio_schedule_pattern`
 - **Comptimes (93):** `WASM_QUANTUM_FRAMES`, `WASM_MAX_VOICES`, `WASM_MAX_PATTERN_STEPS`, `WASM_QOA_BUF_BYTES`, `WASM_TELEM_FLOATS`, `WASM_TELEM_EXT_FLOATS`, `WASM_VOICE_NONE`, `WASM_VOICE_BD`, `WASM_VOICE_SN`, `WASM_VOICE_HH`, `WASM_VOICE_OH`, `WASM_VOICE_CP`, `WASM_VOICE_BELL`, `WASM_VOICE_MODAL`, `WASM_VOICE_SINE`, `WASM_VOICE_SAW`, `WASM_VOICE_SQUARE`, `WASM_VOICE_TRI`, `WASM_VOICE_BASS`, `WASM_VOICE_FM`, `WASM_VOICE_NOISE`, `WASM_VOICE_VOICE`, `WASM_PARAM_MASTER_GAIN`, `WASM_PARAM_CPS`, `WASM_PARAM_CUTOFF_HZ`, `WASM_PARAM_RESONANCE`, `WASM_PARAM_REVERB_WET`, `WASM_PARAM_REVERB_FEEDBACK`, `WASM_PARAM_REVERB_DAMP`, `WASM_PARAM_PATTERN_ENABLED`, `WASM_PARAM_QOA_GAIN`, `WASM_PARAM_WIND_SPEED`, `WASM_PARAM_RAIN_INTENSITY`, `WASM_PARAM_FOLIAGE_DENSITY`, `WASM_PARAM_VEHICLE_RPM`, `WASM_PARAM_VEHICLE_THROTTLE`, `WASM_PARAM_VEHICLE_SLIP`, `WASM_PARAM_FOA_GAIN`, `WASM_PARAM_CTRL_BASE`, `WASM_PARAM_BUS_GAIN_BASE`, `WASM_PARAM_SWING`, `WASM_PARAM_PORTAL_OPENNESS`, `WASM_NUM_BUSES`, `WASM_BUS_MASTER`, `WASM_BUS_SFX`, `WASM_BUS_MUSIC`, `WASM_BUS_VOICE`, `WASM_BUS_AMBIENT`, `WASM_BUS_UI`, `WASM_TELEM_BPM_PHASE`, `WASM_TELEM_CYCLE_PHASE`, `WASM_TELEM_BEAT_PULSE`, `WASM_TELEM_BAR_INDEX`, `WASM_TELEM_KICK_ENV`, `WASM_TELEM_SNARE_ENV`, `WASM_TELEM_HAT_ENV`, `WASM_TELEM_SUB_BAND`, `WASM_TELEM_MID_BAND`, `WASM_TELEM_HIGH_BAND`, `WASM_TELEM_RMS`, `WASM_TELEM_PEAK`, `WASM_TELEM_LUFS_APPROX`, `WASM_TELEM_ACTIVE_VOICES`, `WASM_TELEM_QOA_PLAYING`, `WASM_TELEM_QUANTUMS`, `WASM_TELEM_BAND_0`, `WASM_TELEM_BAND_1`, `WASM_TELEM_BAND_2`, `WASM_TELEM_BAND_3`, `WASM_TELEM_BAND_4`, `WASM_TELEM_BAND_5`, `WASM_TELEM_BAND_6`, `WASM_TELEM_BAND_7`, `WASM_TELEM_BUS_PEAK_0`, `WASM_TELEM_BUS_PEAK_1`, `WASM_TELEM_BUS_PEAK_2`, `WASM_TELEM_BUS_PEAK_3`, `WASM_TELEM_BUS_PEAK_4`, `WASM_TELEM_BUS_PEAK_5`, `WASM_TELEM_SPECTRAL_CENTROID_HZ`, `WASM_TELEM_TRUE_PEAK_DBTP`, `WASM_TELEM_ACTIVE_RT60_SEC`, `WASM_TELEM_BUS_RMS_0`, `WASM_TELEM_BUS_RMS_1`, `WASM_TELEM_BUS_RMS_2`, `WASM_TELEM_BUS_RMS_3`, `WASM_TELEM_BUS_RMS_4`, `WASM_TELEM_BUS_RMS_5`, `WASM_TELEM_LUFS_INTEGRATED`, `WASM_TELEM_LUFS_SHORT_TERM`, `DDSP_NOISE_BAND_CENTERS_HZ`, `WASM_MAX_CUSTOM_FOLEY`, `WASM_FOLEY_RECIPE_FLOATS`
 
+<a id="package-flintbim"></a>
+## Package: `flint.bim`
+
+Flint Scan-to-BIM & Local-First BIM MCP Subsystem (`flint.bim`).
+
+**Stats:** 4 modules (100.0% documented), 8 structs, 0 traits, 12 functions, 56 comptimes.
+
+### `flint.bim` ([`src/flint/bim/__init__.mojo`](../src/flint/bim/__init__.mojo))
+Flint Scan-to-BIM & Local-First BIM MCP Subsystem (`flint.bim`).
+
+### `flint.bim.graph` ([`src/flint/bim/graph.mojo`](../src/flint/bim/graph.mojo))
+Living Semantic Building Graph, Honest Provenance & Reversible Scene Authority (`flint.bim.graph`).
+- **Structs (5):** `BimAabb` (2m), `BimNode` (2m), `ScanCloudLayer` (1m), `BimTransaction`, `BimSceneAuthority` (14m)
+- **Functions (6):** `provenance_name`, `provenance_from_name`, `node_kind_name`, `node_kind_from_name`, `is_mep_kind`, `is_structural_kind`
+- **Comptimes (51):** `PROVENANCE_MEASURED`, `PROVENANCE_INFERRED`, `PROVENANCE_UNKNOWN`, `PROVENANCE_PROPOSED`, `TX_CREATE`, `TX_UPDATE`, `TX_DELETE`, `NODE_SITE`, `NODE_BUILDING`, `NODE_LEVEL`, `NODE_ZONE`, `NODE_WALL`, `NODE_SLAB`, `NODE_CEILING`, `NODE_ROOF`, `NODE_ROOF_SEGMENT`, `NODE_DORMER`, `NODE_SKYLIGHT`, `NODE_COLUMN`, `NODE_BEAM`, `NODE_STRUCTURAL_GRID`, `NODE_STAIR`, `NODE_STAIR_SEGMENT`, `NODE_ELEVATOR`, `NODE_DOOR`, `NODE_WINDOW`, `NODE_FLOOR_OPENING`, `NODE_CABINET`, `NODE_SHELF`, `NODE_HVAC_EQUIPMENT`, `NODE_DUCT_SEGMENT`, `NODE_DUCT_FITTING`, `NODE_DUCT_TERMINAL`, `NODE_PIPE_SEGMENT`, `NODE_PIPE_FITTING`, `NODE_PIPE_TRAP`, `NODE_LINESET`, `NODE_SOLAR_PANEL`, `NODE_GUTTER`, `NODE_DOWNSPOUT`, `NODE_CHIMNEY`, `NODE_FENCE`, `NODE_TREE`, `NODE_HEDGE`, `NODE_LAWN`, `NODE_ROBOT`, `NODE_SCAN`, `NODE_GUIDE`, `NODE_MEASUREMENT`, `NODE_CONSTRUCTION_DIMENSION`, `NODE_KIND_COUNT`
+
+### `flint.bim.mcp_server` ([`src/flint/bim/mcp_server.mojo`](../src/flint/bim/mcp_server.mojo))
+Local-First Pure-Mojo Flint BIM MCP Server (`flint.bim.mcp_server`).
+- **Structs (1):** `FlintBimMcpServer` (1m)
+- **Comptimes (2):** `FLINT_BIM_MCP_PROTOCOL`, `FLINT_BIM_MCP_VERSION`
+
+### `flint.bim.scan_to_bim` ([`src/flint/bim/scan_to_bim.mojo`](../src/flint/bim/scan_to_bim.mojo))
+MapAnything Scan-to-BIM Extraction, AECO Validator & IFC4.3 / OBJ Exporters (`flint.bim.scan_to_bim`).
+- **Structs (2):** `BimDiagnostic` (2m), `ScanExtractionReport`
+- **Functions (6):** `ingest_point_cloud_scan`, `ingest_map_anything_scan`, `extract_building_from_scan`, `validate_bim_graph`, `export_ifc4_step`, `export_bim_obj`
+- **Comptimes (3):** `DIAG_INFO`, `DIAG_WARNING`, `DIAG_ERROR`
+
 <a id="package-flintcamera"></a>
 ## Package: `flint.camera`
 
@@ -1208,7 +1236,7 @@ Engine Lab Benchmark & Determinism Verification Suite (`flint.lab.bench_suite`).
 
 Flint Engine ML Subpackage (`flint.ml`). Import concrete submodules directly (e.g. `flint.ml.onnx`, `flint.ml.rgbmocap`, `flint.ml.llm.npc`).
 
-**Stats:** 165 modules (100.0% documented), 311 structs, 3 traits, 732 functions, 715 comptimes.
+**Stats:** 173 modules (100.0% documented), 347 structs, 3 traits, 769 functions, 857 comptimes.
 
 ### `flint.ml` ([`src/flint/ml/__init__.mojo`](../src/flint/ml/__init__.mojo))
 Flint Engine ML Subpackage (`flint.ml`). Import concrete submodules directly (e.g. `flint.ml.onnx`, `flint.ml.rgbmocap`, `flint.ml.llm.npc`).
@@ -1429,6 +1457,35 @@ Text to animated character (`flint.ml.gen_character`): a prompt in, a textured, 
 - **Functions (11):** `gen_stage_name`, `gen_character_validate`, `gen_character_plan`, `gen_character_stage_path`, `gen_character_final_path`, `gen_character_stage_preview_path`, `gen_character_preview_path`, `write_contact_sheet`, `render_character_preview`, `gen_character_result_json`, `generate_character`
 - **Comptimes (5):** `GEN_STAGE_MESH`, `GEN_STAGE_TEXTURE`, `GEN_STAGE_RIG`, `GEN_STAGE_CLIP`, `GEN_STAGE_COUNT`
 
+### `flint.ml.gnm_gpu` ([`src/flint/ml/gnm_gpu.mojo`](../src/flint/ml/gnm_gpu.mojo))
+Native MAX GPU (`max.gpu`) backend for Google GNM (`flint.ml.gnm_gpu`).
+- **Structs (1):** `GnmGpuBackend` (6m)
+- **Functions (2):** `pack_skin_matrices_12`, `max_gpu_available`
+- **Comptimes (3):** `FP`, `IP`, `GNM_GPU_BLK`
+
+### `flint.ml.gnm_math` ([`src/flint/ml/gnm_math.mojo`](../src/flint/ml/gnm_math.mojo))
+Core kinematics, deformation rig, UDIM, landmarks & RLS math for Google GNM (`flint.ml.gnm_math`).
+- **Structs (4):** `Mat3` (4m), `Mat4` (4m), `DeformationRig` (4m), `LandmarkConfig` (1m)
+- **Functions (13):** `axis_angle_to_rotmat`, `rotmat_to_axis_angle`, `rotmat_to_extrinsic_xyz_euler`, `axis_angle_to_quat`, `extract_bone_x_twist_angle`, `convert_rotations_frame`, `joint_transforms_world`, `apply_lbs_cpu`, `compute_vertex_normals_cpu`, `udim_tile_offset`, `offset_face_uvs_into_udim`, `solve_cholesky_spd`, `solve_regularized_least_squares`
+- **Comptimes (14):** `GNM_EPSILON`, `NO_TWIST_DRIVER`, `SMALL_HALF_ANGLE_SQ`, `ROT_FRAME_WORLD_ALIGNED`, `ROT_FRAME_BONE_ALIGNED`, `UDIM_FIRST_TILE`, `UDIM_TILES_PER_ROW`, `UDIM_SKIN`, `UDIM_LEFT_EYE_INTERIOR`, `UDIM_LEFT_EYE_EXTERIOR`, `UDIM_RIGHT_EYE_INTERIOR`, `UDIM_RIGHT_EYE_EXTERIOR`, `UDIM_TEETH_AND_GUMS`, `UDIM_TONGUE`
+
+### `flint.ml.gnm_openxr` ([`src/flint/ml/gnm_openxr.mojo`](../src/flint/ml/gnm_openxr.mojo))
+GNM <-> OpenXR-68 <-> Flint ARKit-52 / Audio2Face conversion (`flint.ml.gnm_openxr`).
+- **Structs (3):** `EyeLookConverter` (1m), `OpenXRPostprocessor` (2m), `OpenXRConversion` (5m)
+- **Functions (3):** `openxr_blendshape_names`, `openxr68_to_arkit52`, `arkit52_to_openxr68`
+- **Comptimes (70):** `OPENXR_COUNT`, `ARKIT_COUNT`, `XR_BROW_LOWERER_L`, `XR_BROW_LOWERER_R`, `XR_CHEEK_PUFF_L`, `XR_CHEEK_PUFF_R`, `XR_CHEEK_RAISER_L`, `XR_CHEEK_RAISER_R`, `XR_CHEEK_SUCK_L`, `XR_CHEEK_SUCK_R`, `XR_CHIN_RAISER_B`, `XR_CHIN_RAISER_T`, `XR_DIMPLER_L`, `XR_DIMPLER_R`, `XR_EYES_CLOSED_L`, `XR_EYES_CLOSED_R`, `XR_EYES_LOOK_DOWN_L`, `XR_EYES_LOOK_DOWN_R`, `XR_EYES_LOOK_LEFT_L`, `XR_EYES_LOOK_LEFT_R`, `XR_EYES_LOOK_RIGHT_L`, `XR_EYES_LOOK_RIGHT_R`, `XR_EYES_LOOK_UP_L`, `XR_EYES_LOOK_UP_R`, `XR_INNER_BROW_RAISER_L`, `XR_INNER_BROW_RAISER_R`, `XR_JAW_DROP`, `XR_JAW_SIDEWAYS_LEFT`, `XR_JAW_SIDEWAYS_RIGHT`, `XR_JAW_THRUST`, `XR_LID_TIGHTENER_L`, `XR_LID_TIGHTENER_R`, `XR_LIP_CORNER_DEPRESSOR_L`, `XR_LIP_CORNER_DEPRESSOR_R`, `XR_LIP_CORNER_PULLER_L`, `XR_LIP_CORNER_PULLER_R`, `XR_LIP_FUNNELER_LB`, `XR_LIP_FUNNELER_LT`, `XR_LIP_FUNNELER_RB`, `XR_LIP_FUNNELER_RT`, `XR_LIP_PRESSOR_L`, `XR_LIP_PRESSOR_R`, `XR_LIP_PUCKER_L`, `XR_LIP_PUCKER_R`, `XR_LIP_STRETCHER_L`, `XR_LIP_STRETCHER_R`, `XR_LIP_SUCK_LB`, `XR_LIP_SUCK_LT`, `XR_LIP_SUCK_RB`, `XR_LIP_SUCK_RT`, `XR_LIP_TIGHTENER_L`, `XR_LIP_TIGHTENER_R`, `XR_LIPS_TOWARD`, `XR_LOWER_LIP_DEPRESSOR_L`, `XR_LOWER_LIP_DEPRESSOR_R`, `XR_MOUTH_LEFT`, `XR_MOUTH_RIGHT`, `XR_NOSE_WRINKLER_L`, `XR_NOSE_WRINKLER_R`, `XR_OUTER_BROW_RAISER_L`, `XR_OUTER_BROW_RAISER_R`, `XR_UPPER_LID_RAISER_L`, `XR_UPPER_LID_RAISER_R`, `XR_UPPER_LIP_RAISER_L`, `XR_UPPER_LIP_RAISER_R`, `XR_TONGUE_OUT`, `XR_TONGUE_LEFT`, `XR_TONGUE_RIGHT`, `XR_TONGUE_UP`, `XR_TONGUE_DOWN`
+
+### `flint.ml.gnm_predict` ([`src/flint/ml/gnm_predict.mojo`](../src/flint/ml/gnm_predict.mojo))
+Google GNM Prediction & First-Order Fitter on Mojo MAX (`flint.ml.gnm_predict`).
+- **Structs (12):** `FaceRoi` (3m), `Dense2DLandmarks` (2m), `UncertaintyRoiTracker` (1m), `GnmCamera` (4m), `GnmLandmarkPredictor` (2m), `GmrOutput`, `GnmMeshRegressor` (2m), `FitterConfig`, `FitResult`, `FirstOrderFitter` (1m), `GnmPipelineFrameResult`, `GnmPipeline` (1m)
+- **Functions (5):** `solve_pnp_gauss_newton`, `eyeball_collision_loss`, `sticky_lips_loss`, `parameter_prior_loss`, `temporal_smoothness_loss`
+- **Comptimes (10):** `GLR_PRESET_VIT_LARGE`, `GLR_PRESET_EDGE_XXS`, `GMR_PRESET_VIT_LARGE`, `ROBUST_L2`, `ROBUST_HUBER`, `ROBUST_GEMAN_MCCLURE`, `ROBUST_CAUCHY`, `EYEBALL_CONTACT_OFFSET`, `EYEBALL_SKIN_OFFSET`, `EYEBALL_THICKNESS_OFFSET`
+
+### `flint.ml.gnm_shape` ([`src/flint/ml/gnm_shape.mojo`](../src/flint/ml/gnm_shape.mojo))
+Google GNM Head parametric 3D model & CVAE Semantic Samplers (`flint.ml.gnm_shape`).
+- **Structs (5):** `GnmHeadModel` (17m), `MlpLayer`, `CvaeMlpDecoder` (3m), `ExpressionSampler` (4m), `IdentitySampler` (4m)
+- **Comptimes (35):** `GNM_LICENSE`, `GNM_COMMERCIAL_SAFE`, `GNM_VERSION_V3`, `GNM_VERSION_V4`, `GNM_VARIANT_HEAD`, `GNM_VARIANT_OPENXR_HEAD`, `GENDER_FEMALE`, `GENDER_MALE`, `NUM_GENDERS`, `ETHNICITY_MIDDLE_EASTERN`, `ETHNICITY_ASIAN`, `ETHNICITY_WHITE`, `ETHNICITY_BLACK`, `NUM_ETHNICITIES`, `EXPR_SURPRISE`, `EXPR_DISGUST`, `EXPR_SUCK`, `EXPR_COMPRESS_FACE`, `EXPR_STRETCH_FACE`, `EXPR_HAPPY`, `EXPR_SQUINT`, `EXPR_PLATYSMA`, `EXPR_BLOW`, `EXPR_FUNNELER`, `EXPR_SMILE_WIDE`, `EXPR_CORNERS_DOWN`, `EXPR_PUCKER`, `EXPR_WINK_LEFT`, `EXPR_WINK_RIGHT`, `EXPR_MOUTH_LEFT`, `EXPR_MOUTH_RIGHT`, `EXPR_LIPS_ROLL_IN`, `EXPR_SNARL`, `EXPR_TONGUE_CENTER`, `NUM_SEMANTIC_EXPRESSIONS`
+
 ### `flint.ml.gpu` ([`src/flint/ml/gpu.mojo`](../src/flint/ml/gpu.mojo))
 MAX GPU backend for the ONNX interpreter.
 - **Structs (1):** `GpuMatmul` (74m)
@@ -1625,6 +1682,21 @@ Make-It-Animatable v1 (`flint.ml.make_it_animatable`): fast humanoid auto-riggin
 - **Structs (5):** `MiaRig`, `MakeItAnimatable` (7m), `PropRig`, `RetargetClipOptions`, `RetargetClipOutput`
 - **Functions (30):** `mia_joint_names`, `mia_joint_index`, `mia_parents`, `mia_soma_name`, `mia_depths`, `clip_to_box`, `sample_points`, `sample_points_hands`, `normalize_points`, `apply_scale_shift`, `farthest_points`, `latent_indices`, `gather_points`, `mat_mul`, `mat_point`, `hips_transform`, `ortho6d_matrix`, `rest_transforms`, `clean_weights`, `skin_to_rest`, `top_influences`, `mia_cleanup_weights`, `rig_native_model`, `rig_native_model_with`, `add_skeleton`, `mia_bone_move`, `rig_with_props`, `mb_clip_to_retarget`, `retarget_clip`, `retarget_clip_with`
 - **Comptimes (10):** `MIA_JOINTS`, `MIA_POINTS`, `MIA_LATENTS`, `MIA_HANDS_RATIO`, `MIA_HAND_BOX`, `MIA_INFLUENCES`, `MIA_BW_CHUNK`, `MIA_PREFIX`, `MIA_SKIN_T_POSE`, `MIA_SKIN_INPUT_POSE`
+
+### `flint.ml.map_anything_geom` ([`src/flint/ml/map_anything_geom.mojo`](../src/flint/ml/map_anything_geom.mojo))
+Factored 3D geometry, ray maps, intrinsics recovery & COLMAP/sfm_io export (`flint.ml.map_anything_geom`).
+- **Structs (2):** `MaIntrinsics`, `MaPose` (5m)
+- **Functions (14):** `rotmat9_to_quat_xyzw`, `canonicalize_poses_to_view0`, `apply_log_to_norm_vec3`, `apply_exp_to_norm_vec3`, `normalize_depth_non_zero`, `normalize_pose_translations`, `get_rays_in_camera_frame`, `convert_factored_to_pointmap_cpu`, `recover_pinhole_intrinsics_from_rays`, `compute_edge_mask_cpu`, `compute_multiview_consistency_confidence_cpu`, `build_sfm_scene`, `export_colmap_bundle`, `export_pointcloud_ply`
+- **Comptimes (4):** `MAP_ANYTHING_LICENSE`, `MAP_ANYTHING_APACHE_CHECKPOINT`, `MAP_ANYTHING_COMMERCIAL_SAFE`, `MA_EPS`
+
+### `flint.ml.map_anything_gpu` ([`src/flint/ml/map_anything_gpu.mojo`](../src/flint/ml/map_anything_gpu.mojo))
+Native MAX GPU (`max.gpu`) backend for Meta/CMU MapAnything (`flint.ml.map_anything_gpu`).
+- **Structs (1):** `MapAnythingGpuContext` (11m)
+- **Comptimes (6):** `FP`, `MA_GPU_BLK`, `MA_ACT_NONE`, `MA_ACT_GELU`, `MA_ACT_SILU`, `MA_ACT_RELU`
+
+### `flint.ml.map_anything_net` ([`src/flint/ml/map_anything_net.mojo`](../src/flint/ml/map_anything_net.mojo))
+Full Meta/CMU MapAnything Transformer & Multi-Modal Inference Pipeline on Mojo MAX (`flint.ml.map_anything_net`).
+- **Structs (8):** `MaLinear` (3m), `MaLayerNorm` (3m), `MaTransformerBlock` (3m), `MapAnythingConfig` (1m), `MapAnythingViewInput`, `MapAnythingViewOutput`, `MapAnythingSceneOutput` (1m), `MapAnythingModel` (4m)
 
 ### `flint.ml.marigold` ([`src/flint/ml/marigold.mojo`](../src/flint/ml/marigold.mojo))
 Marigold dense prediction on `flint.ml.diffusion` (`flint.ml.marigold`): image -> normal map.
