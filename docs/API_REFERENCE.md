@@ -6,40 +6,39 @@
 
 | Metric | Count |
 | --- | ---: |
-| Subpackages (`src/flint/*`) | 33 |
-| Mojo Modules (`.mojo`) | 868 |
-| Documented Modules | 866 / 868 (99.8%) |
-| Public `struct` Types | 2648 |
+| Subpackages (`src/flint/*`) | 31 |
+| Mojo Modules (`.mojo`) | 846 |
+| Documented Modules | 844 / 846 (99.8%) |
+| Public `struct` Types | 2610 |
 | Public `trait` Interfaces | 28 |
-| Public Top-Level `def` Functions | 5892 |
-| Public Struct/Trait Methods | 12057 |
-| Public `comptime` Constants | 9103 |
+| Public Top-Level `def` Functions | 5813 |
+| Public Struct/Trait Methods | 11987 |
+| Public `comptime` Constants | 8988 |
 
 ## Subpackage Index
 
 | Subpackage | Modules | Doc % | Structs | Traits | Functions | Comptimes | Summary |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | [`flint.ai`](#package-flintai) | 11 | 100.0% | 56 | 2 | 19 | 80 | Flint v5 Gameplay AI Package (`flint.ai`). |
-| [`flint.anim`](#package-flintanim) | 44 | 100.0% | 189 | 0 | 303 | 271 | The animation runtime (package 3.3 / v4): runs an `AnimGraphDef` on a model. |
+| [`flint.anim`](#package-flintanim) | 43 | 100.0% | 189 | 0 | 302 | 268 | The animation runtime (package 3.3 / v4): runs an `AnimGraphDef` on a model. |
 | [`flint.app`](#package-flintapp) | 8 | 100.0% | 56 | 2 | 43 | 157 | `flint.app` — Flint v5 EngineApp, Conflict-DAG Schedule, Resources & `<300 ms` Hot-Reload Host. |
-| [`flint.assets`](#package-flintassets) | 47 | 97.9% | 152 | 1 | 397 | 291 | Flint v5 Assets Package (`flint.assets`). |
+| [`flint.assets`](#package-flintassets) | 46 | 97.8% | 150 | 1 | 388 | 288 | Flint v5 Assets Package (`flint.assets`). |
 | [`flint.audio`](#package-flintaudio) | 26 | 100.0% | 151 | 1 | 158 | 540 | `flint.audio` — Flint v5 Real-Time AudioServer, QOA Codec, Disk Streaming, Sound-Design |
-| [`flint.bim`](#package-flintbim) | 5 | 100.0% | 9 | 0 | 18 | 56 | Flint Scan-to-BIM & Local-First BIM MCP Subsystem (`flint.bim`). |
 | [`flint.camera`](#package-flintcamera) | 6 | 100.0% | 14 | 0 | 7 | 22 | Flint v5 Camera Rig Package (`flint.camera`). |
-| [`flint.core`](#package-flintcore) | 30 | 100.0% | 86 | 2 | 425 | 621 | The safety anchor: one fixed-address mapping the log, the crash handler and |
+| [`flint.core`](#package-flintcore) | 29 | 100.0% | 84 | 2 | 414 | 617 | The safety anchor: one fixed-address mapping the log, the crash handler and |
 | [`flint.cycles`](#package-flintcycles) | 4 | 100.0% | 24 | 0 | 33 | 177 | `flint.cycles` — a pure-Mojo live-coding pattern engine in the TidalCycles style. |
 | [`flint.devtools`](#package-flintdevtools) | 15 | 100.0% | 40 | 1 | 87 | 179 | Pure-Mojo 1.2 Agent Client Protocol (ACP v1) client & JSON-RPC 2.0 session runner (`flint.devtools.acp_clie... |
 | [`flint.ecs`](#package-flintecs) | 2 | 100.0% | 16 | 1 | 11 | 29 | `flint.ecs` — Flint v5 Hybrid Archetype + SparseSet ECS v2. |
 | [`flint.gameplay`](#package-flintgameplay) | 5 | 100.0% | 25 | 0 | 14 | 31 | Commercial Action-RPG Gameplay Kit (`flint.gameplay`). |
 | [`flint.input`](#package-flintinput) | 5 | 100.0% | 19 | 0 | 14 | 56 | `flint.input` — Pure-Mojo Linux Evdev Gamepad Hub & Context-Stacked Declarative `InputMap`. |
 | [`flint.lab`](#package-flintlab) | 2 | 100.0% | 2 | 0 | 4 | 0 | Flint Engine Subsystem Lab & Microbenchmark Harness (`flint.lab`). |
-| [`flint.ml`](#package-flintml) | 175 | 100.0% | 348 | 3 | 775 | 865 | Flint Engine ML Subpackage (`flint.ml`). Import concrete submodules directly (e.g. `flint.ml.onnx`, `flint.... |
+| [`flint.ml`](#package-flintml) | 170 | 100.0% | 336 | 3 | 755 | 847 | Flint Engine ML Subpackage (`flint.ml`). Import concrete submodules directly (e.g. `flint.ml.onnx`, `flint.... |
 | [`flint.narrative`](#package-flintnarrative) | 2 | 100.0% | 9 | 0 | 8 | 4 | Flint v5 Data-Driven Narrative, Quest & Inventory Kit (`flint.narrative`). |
 | [`flint.nav`](#package-flintnav) | 6 | 100.0% | 34 | 0 | 5 | 50 | Flint v5 Navigation & Crowd Steering Package (`flint.nav`). |
 | [`flint.net`](#package-flintnet) | 23 | 100.0% | 131 | 5 | 125 | 389 | Flint v5 Networking, Deterministic GGPO Rollback & Snapshot Replication (`flint.net`). |
-| [`flint.physics`](#package-flintphysics) | 36 | 100.0% | 167 | 0 | 206 | 282 | 6-DOF Aerospace, Variable-Geometry Mecha Flight & SIMD8 ZEM-APN Missile Swarm (`aero6dof.mojo`, v4). |
-| [`flint.platform`](#package-flintplatform) | 27 | 100.0% | 126 | 2 | 455 | 1423 | Radeon shader assembler and compute command builder. |
-| [`flint.procedural`](#package-flintprocedural) | 65 | 100.0% | 174 | 1 | 441 | 208 | Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.proced... |
+| [`flint.physics`](#package-flintphysics) | 32 | 100.0% | 160 | 0 | 198 | 261 | 6-DOF Aerospace, Variable-Geometry Mecha Flight & SIMD8 ZEM-APN Missile Swarm (`aero6dof.mojo`, v4). |
+| [`flint.platform`](#package-flintplatform) | 26 | 100.0% | 126 | 2 | 454 | 1423 | Radeon shader assembler and compute command builder. |
+| [`flint.procedural`](#package-flintprocedural) | 63 | 100.0% | 171 | 1 | 435 | 201 | Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.proced... |
 | [`flint.render`](#package-flintrender) | 134 | 100.0% | 356 | 3 | 1299 | 1877 | Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`). |
 | [`flint.scene`](#package-flintscene) | 5 | 100.0% | 35 | 1 | 18 | 21 | `flint.scene` — Flint v5 Transform Hierarchy, Nested Prefabs & `.flscn`/`.flscnb` Scene Graph. |
 | [`flint.sketch`](#package-flintsketch) | 37 | 100.0% | 41 | 1 | 152 | 62 | `flint.sketch` — High-Level Creative 3D Scene & Sketch API (`Stage3D`, `StageMaterial`, `scatter`, `mat_*`). |
@@ -48,7 +47,6 @@
 | [`flint.traversal`](#package-flinttraversal) | 3 | 100.0% | 7 | 0 | 2 | 5 | Parkour Traversal Subsystem (`flint.traversal`). |
 | [`flint.ui`](#package-flintui) | 15 | 100.0% | 62 | 0 | 92 | 326 | Flint Engine UI Subpackage (`flint.ui`). Import concrete submodules directly (e.g. `flint.ui.context`, `fli... |
 | [`flint.vfx`](#package-flintvfx) | 6 | 100.0% | 17 | 0 | 28 | 64 | Flint Engine v5 Executable VFX Effect-Tree Subsystem (`flint.vfx`). |
-| [`flint.vision`](#package-flintvision) | 2 | 100.0% | 3 | 0 | 5 | 3 | Flint Vision — Pure-Mojo 1.3 & MAX 26.8 GPU Photogrammetry / Structure-from-Motion (`flint.vision`). |
 | [`flint.wasm`](#package-flintwasm) | 4 | 100.0% | 7 | 0 | 79 | 49 | Freestanding Zero-Allocation Pure-Mojo WASM World Runtime (`flint.wasm`). |
 | [`flint.wasm_abi`](#package-flintwasmabi) | 2 | 100.0% | 2 | 0 | 3 | 14 | Linear-memory layout and collision queries shared by physics and terrain generation. |
 | [`flint.wasm_jit`](#package-flintwasmjit) | 17 | 100.0% | 23 | 0 | 34 | 66 | Flint Pure-Mojo 1.2 Native ARM64 + x86_64 WebAssembly 2.0 W^X JIT Backend (`flint.wasm_jit`). |
@@ -120,7 +118,7 @@ Reusable Behaviour-Tree Leaf Task Library (`flint.ai.tasks`, v8 unified re-expor
 
 The animation runtime (package 3.3 / v4): runs an `AnimGraphDef` on a model.
 
-**Stats:** 44 modules (100.0% documented), 189 structs, 0 traits, 303 functions, 271 comptimes.
+**Stats:** 43 modules (100.0% documented), 189 structs, 0 traits, 302 functions, 268 comptimes.
 
 ### `flint.anim.animator` ([`src/flint/anim/animator.mojo`](../src/flint/anim/animator.mojo))
 The animation runtime (package 3.3 / v4): runs an `AnimGraphDef` on a model.
@@ -199,11 +197,6 @@ Helper joints (package 3.4 / v4): bones the engine poses itself, after IK.
 - **Structs (2):** `HelperJoint`, `HelperJoints` (5m)
 - **Functions (3):** `twist_part`, `swing_twist_decompose`, `helper_rotation`
 - **Comptimes (1):** `HELPER_PROXIMAL_TWIST`
-
-### `flint.anim.humanoit_gpu` ([`src/flint/anim/humanoit_gpu.mojo`](../src/flint/anim/humanoit_gpu.mojo))
-Flint Humanoit GPU — Native Pure-Mojo 1.3 & MAX 26.8 GPU Character, Hair & Garment Engine (`flint.anim.humanoit_gpu`).
-- **Functions (1):** `run_humanoit_gpu_suite`
-- **Comptimes (3):** `FP`, `IP`, `HUM_GPU_BLK`
 
 ### `flint.anim.inertialize` ([`src/flint/anim/inertialize.mojo`](../src/flint/anim/inertialize.mojo))
 Bollo (2018) Quintic Inertialization & Holden Exact SO(3) Springs (`flint.anim.inertialize`).
@@ -413,7 +406,7 @@ Flint v5 Window Plugin (`flint.app.window_plugin`).
 
 Flint v5 Assets Package (`flint.assets`).
 
-**Stats:** 47 modules (97.9% documented), 152 structs, 1 traits, 397 functions, 291 comptimes.
+**Stats:** 46 modules (97.8% documented), 150 structs, 1 traits, 388 functions, 288 comptimes.
 
 ### `flint.assets` ([`src/flint/assets/__init__.mojo`](../src/flint/assets/__init__.mojo))
 Flint v5 Assets Package (`flint.assets`).
@@ -582,12 +575,6 @@ Pure-Mojo Spatial SAH + Forsyth GPU Meshlet Optimizer & Continuous `QEM` `LOD 0.
 - **Structs (8):** `MeshletCluster`, `MeshLodSlice`, `CookedMeshEntry`, `GeomFreeList` (5m), `GeomMeshSpan`, `AaaGeometryPool` (17m), `PackedMeshlet`, `PackedMeshletBuffer` (1m)
 - **Functions (12):** `compute_acmr`, `optimize_vertex_cache_forsyth`, `weld_positions`, `clusterize_triangles`, `simplify_mesh_qem`, `select_mesh_lod_cpu_reference`, `cull_meshlet_cpu_reference`, `pack_clusterized_meshlets`, `export_packed_meshlet_buffer_gpu_words`, `unpack_packed_meshlet_positions`, `pack_flvm_page_words`, `unpack_flvm_page_corner_positions`
 - **Comptimes (12):** `MESHLET_MAX_VERTS`, `MESHLET_MAX_TRIS`, `AAA_MAX_MESH_LODS`, `AAA_VERTEX_WORDS`, `AAA_VERTEX_BYTES`, `AAA_MESHLET_WORDS`, `PACKED_MESHLET_MAX_VERTS`, `PACKED_MESHLET_MAX_TRIS`, `PACKED_VERTEX_BYTES`, `PACKED_MESHLET_GPU_META_WORDS`, `PACKED_MESHLET_GPU_VERTEX_WORDS`, `FLVM_PAGE_HEADER_WORDS`
-
-### `flint.assets.meshopt_gpu` ([`src/flint/assets/meshopt_gpu.mojo`](../src/flint/assets/meshopt_gpu.mojo))
-Flint MeshOpt GPU — Native Pure-Mojo 1.3 & MAX 26.8 GPU Geometry Optimizer (`flint.assets.meshopt_gpu`).
-- **Structs (2):** `MeshOptCacheStats`, `MeshOptGpuSummary`
-- **Functions (9):** `analyze_vertex_cache_and_fetch`, `optimize_vertex_cache_tipsify`, `optimize_vertex_fetch`, `encode_vertex_buffer_meshopt`, `decode_vertex_buffer_meshopt`, `encode_index_buffer_meshopt`, `decode_index_buffer_meshopt`, `build_meshlet_bounds_flat`, `run_meshopt_gpu_suite`
-- **Comptimes (3):** `FP`, `IP`, `MOPT_GPU_BLK`
 
 ### `flint.assets.model` ([`src/flint/assets/model.mojo`](../src/flint/assets/model.mojo))
 Mojo-owned geometry, material, scene, skin, and animation data.
@@ -807,38 +794,6 @@ Freestanding Zero-Allocation Pure-Mojo WASM `AudioWorklet` Render Kernel (`flint
 - **Functions (23):** `wasm_voice_kind_from_name`, `flint_audio_engine_size`, `flint_audio_init`, `flint_audio_render_128`, `flint_audio_note_on`, `flint_audio_set_param`, `flint_audio_feed_qoa`, `flint_audio_note_on_bus`, `flint_audio_get_telemetry`, `flint_audio_get_rt60`, `flint_audio_clear_pattern`, `flint_audio_add_step`, `flint_audio_foley_hit`, `flint_audio_load_foley_params`, `flint_audio_load_foley_recipe_40f`, `log_approx_f32`, `flint_audio_set_listener_quat`, `flint_audio_set_biome`, `flint_audio_set_vehicle`, `flint_audio_foley_3d`, `flint_audio_set_room_rt60`, `flint_audio_set_bus`, `flint_audio_schedule_pattern`
 - **Comptimes (93):** `WASM_QUANTUM_FRAMES`, `WASM_MAX_VOICES`, `WASM_MAX_PATTERN_STEPS`, `WASM_QOA_BUF_BYTES`, `WASM_TELEM_FLOATS`, `WASM_TELEM_EXT_FLOATS`, `WASM_VOICE_NONE`, `WASM_VOICE_BD`, `WASM_VOICE_SN`, `WASM_VOICE_HH`, `WASM_VOICE_OH`, `WASM_VOICE_CP`, `WASM_VOICE_BELL`, `WASM_VOICE_MODAL`, `WASM_VOICE_SINE`, `WASM_VOICE_SAW`, `WASM_VOICE_SQUARE`, `WASM_VOICE_TRI`, `WASM_VOICE_BASS`, `WASM_VOICE_FM`, `WASM_VOICE_NOISE`, `WASM_VOICE_VOICE`, `WASM_PARAM_MASTER_GAIN`, `WASM_PARAM_CPS`, `WASM_PARAM_CUTOFF_HZ`, `WASM_PARAM_RESONANCE`, `WASM_PARAM_REVERB_WET`, `WASM_PARAM_REVERB_FEEDBACK`, `WASM_PARAM_REVERB_DAMP`, `WASM_PARAM_PATTERN_ENABLED`, `WASM_PARAM_QOA_GAIN`, `WASM_PARAM_WIND_SPEED`, `WASM_PARAM_RAIN_INTENSITY`, `WASM_PARAM_FOLIAGE_DENSITY`, `WASM_PARAM_VEHICLE_RPM`, `WASM_PARAM_VEHICLE_THROTTLE`, `WASM_PARAM_VEHICLE_SLIP`, `WASM_PARAM_FOA_GAIN`, `WASM_PARAM_CTRL_BASE`, `WASM_PARAM_BUS_GAIN_BASE`, `WASM_PARAM_SWING`, `WASM_PARAM_PORTAL_OPENNESS`, `WASM_NUM_BUSES`, `WASM_BUS_MASTER`, `WASM_BUS_SFX`, `WASM_BUS_MUSIC`, `WASM_BUS_VOICE`, `WASM_BUS_AMBIENT`, `WASM_BUS_UI`, `WASM_TELEM_BPM_PHASE`, `WASM_TELEM_CYCLE_PHASE`, `WASM_TELEM_BEAT_PULSE`, `WASM_TELEM_BAR_INDEX`, `WASM_TELEM_KICK_ENV`, `WASM_TELEM_SNARE_ENV`, `WASM_TELEM_HAT_ENV`, `WASM_TELEM_SUB_BAND`, `WASM_TELEM_MID_BAND`, `WASM_TELEM_HIGH_BAND`, `WASM_TELEM_RMS`, `WASM_TELEM_PEAK`, `WASM_TELEM_LUFS_APPROX`, `WASM_TELEM_ACTIVE_VOICES`, `WASM_TELEM_QOA_PLAYING`, `WASM_TELEM_QUANTUMS`, `WASM_TELEM_BAND_0`, `WASM_TELEM_BAND_1`, `WASM_TELEM_BAND_2`, `WASM_TELEM_BAND_3`, `WASM_TELEM_BAND_4`, `WASM_TELEM_BAND_5`, `WASM_TELEM_BAND_6`, `WASM_TELEM_BAND_7`, `WASM_TELEM_BUS_PEAK_0`, `WASM_TELEM_BUS_PEAK_1`, `WASM_TELEM_BUS_PEAK_2`, `WASM_TELEM_BUS_PEAK_3`, `WASM_TELEM_BUS_PEAK_4`, `WASM_TELEM_BUS_PEAK_5`, `WASM_TELEM_SPECTRAL_CENTROID_HZ`, `WASM_TELEM_TRUE_PEAK_DBTP`, `WASM_TELEM_ACTIVE_RT60_SEC`, `WASM_TELEM_BUS_RMS_0`, `WASM_TELEM_BUS_RMS_1`, `WASM_TELEM_BUS_RMS_2`, `WASM_TELEM_BUS_RMS_3`, `WASM_TELEM_BUS_RMS_4`, `WASM_TELEM_BUS_RMS_5`, `WASM_TELEM_LUFS_INTEGRATED`, `WASM_TELEM_LUFS_SHORT_TERM`, `DDSP_NOISE_BAND_CENTERS_HZ`, `WASM_MAX_CUSTOM_FOLEY`, `WASM_FOLEY_RECIPE_FLOATS`
 
-<a id="package-flintbim"></a>
-## Package: `flint.bim`
-
-Flint Scan-to-BIM & Local-First BIM MCP Subsystem (`flint.bim`).
-
-**Stats:** 5 modules (100.0% documented), 9 structs, 0 traits, 18 functions, 56 comptimes.
-
-### `flint.bim` ([`src/flint/bim/__init__.mojo`](../src/flint/bim/__init__.mojo))
-Flint Scan-to-BIM & Local-First BIM MCP Subsystem (`flint.bim`).
-
-### `flint.bim.geom_builder` ([`src/flint/bim/geom_builder.mojo`](../src/flint/bim/geom_builder.mojo))
-True Parametric Architectural Geometry, Boolean Wall Cutouts & GLB/STL/OBJ/IFC4X3 Exporters (`flint.bim.geom_builder`).
-- **Structs (1):** `BimMeshData` (9m)
-- **Functions (5):** `build_bim_scene_mesh`, `export_bim_stl`, `export_bim_glb`, `export_bim_obj_detailed`, `export_ifc4_step_geom`
-
-### `flint.bim.graph` ([`src/flint/bim/graph.mojo`](../src/flint/bim/graph.mojo))
-Living Semantic Building Graph, Honest Provenance & Reversible Scene Authority (`flint.bim.graph`).
-- **Structs (5):** `BimAabb` (2m), `BimNode` (2m), `ScanCloudLayer` (1m), `BimTransaction`, `BimSceneAuthority` (15m)
-- **Functions (6):** `provenance_name`, `provenance_from_name`, `node_kind_name`, `node_kind_from_name`, `is_mep_kind`, `is_structural_kind`
-- **Comptimes (51):** `PROVENANCE_MEASURED`, `PROVENANCE_INFERRED`, `PROVENANCE_UNKNOWN`, `PROVENANCE_PROPOSED`, `TX_CREATE`, `TX_UPDATE`, `TX_DELETE`, `NODE_SITE`, `NODE_BUILDING`, `NODE_LEVEL`, `NODE_ZONE`, `NODE_WALL`, `NODE_SLAB`, `NODE_CEILING`, `NODE_ROOF`, `NODE_ROOF_SEGMENT`, `NODE_DORMER`, `NODE_SKYLIGHT`, `NODE_COLUMN`, `NODE_BEAM`, `NODE_STRUCTURAL_GRID`, `NODE_STAIR`, `NODE_STAIR_SEGMENT`, `NODE_ELEVATOR`, `NODE_DOOR`, `NODE_WINDOW`, `NODE_FLOOR_OPENING`, `NODE_CABINET`, `NODE_SHELF`, `NODE_HVAC_EQUIPMENT`, `NODE_DUCT_SEGMENT`, `NODE_DUCT_FITTING`, `NODE_DUCT_TERMINAL`, `NODE_PIPE_SEGMENT`, `NODE_PIPE_FITTING`, `NODE_PIPE_TRAP`, `NODE_LINESET`, `NODE_SOLAR_PANEL`, `NODE_GUTTER`, `NODE_DOWNSPOUT`, `NODE_CHIMNEY`, `NODE_FENCE`, `NODE_TREE`, `NODE_HEDGE`, `NODE_LAWN`, `NODE_ROBOT`, `NODE_SCAN`, `NODE_GUIDE`, `NODE_MEASUREMENT`, `NODE_CONSTRUCTION_DIMENSION`, `NODE_KIND_COUNT`
-
-### `flint.bim.mcp_server` ([`src/flint/bim/mcp_server.mojo`](../src/flint/bim/mcp_server.mojo))
-Local-First Pure-Mojo Flint BIM MCP Server (`flint.bim.mcp_server`).
-- **Structs (1):** `FlintBimMcpServer` (1m)
-- **Comptimes (2):** `FLINT_BIM_MCP_PROTOCOL`, `FLINT_BIM_MCP_VERSION`
-
-### `flint.bim.scan_to_bim` ([`src/flint/bim/scan_to_bim.mojo`](../src/flint/bim/scan_to_bim.mojo))
-MapAnything Scan-to-BIM Extraction, AECO Validator & IFC4.3 / OBJ Exporters (`flint.bim.scan_to_bim`).
-- **Structs (2):** `BimDiagnostic` (2m), `ScanExtractionReport`
-- **Functions (7):** `ingest_point_cloud_scan`, `ingest_map_anything_scan`, `extract_building_from_scan`, `extract_building_ransac`, `validate_bim_graph`, `export_ifc4_step`, `export_bim_obj`
-- **Comptimes (3):** `DIAG_INFO`, `DIAG_WARNING`, `DIAG_ERROR`
-
 <a id="package-flintcamera"></a>
 ## Package: `flint.camera`
 
@@ -881,7 +836,7 @@ Virtual Cameras, Priority Blending, Lock-On Framing & Event-Driven Shake (`flint
 
 The safety anchor: one fixed-address mapping the log, the crash handler and
 
-**Stats:** 30 modules (100.0% documented), 86 structs, 2 traits, 425 functions, 621 comptimes.
+**Stats:** 29 modules (100.0% documented), 84 structs, 2 traits, 414 functions, 617 comptimes.
 
 ### `flint.core.anchor` ([`src/flint/core/anchor.mojo`](../src/flint/core/anchor.mojo))
 The safety anchor: one fixed-address mapping the log, the crash handler and
@@ -926,12 +881,6 @@ Our own stable sort, heap and hash for simulation code (package 0.12).
 Flint Legacy Data-Oriented ECS Storage & Compatibility Re-Exports (`flint.core.ecs`).
 - **Structs (6):** `EntityHandle` (3m), `ArchetypeRegistry` (2m), `ArchetypeSlots` (8m), `EcbCommand`, `EntityCommandBuffer` (5m), `SimdColumn` (10m)
 - **Comptimes (11):** `FLINT_MAGIC`, `FLINT_ECS_VERSION`, `MAX_ARCHETYPE_SLOTS_CAP`, `ROW_FREE`, `ROW_SPAWNING`, `ROW_LIVE`, `ROW_DESPAWNING`, `GEN_MASK`, `ECB_PROV_GEN`, `ECB_OP_SPAWN`, `ECB_OP_DESPAWN`
-
-### `flint.core.fflate_gpu` ([`src/flint/core/fflate_gpu.mojo`](../src/flint/core/fflate_gpu.mojo))
-Flint Fflate GPU — Native Pure-Mojo 1.3 & MAX 26.8 GPU DEFLATE/ZLIB/GZIP/ZIP Engine (`flint.core.fflate_gpu`).
-- **Structs (2):** `ZipEntry`, `FflateGpuSummary`
-- **Functions (11):** `crc32_ieee`, `adler32`, `deflate_compress`, `inflate_decompress`, `zlib_compress`, `zlib_decompress`, `gzip_compress`, `gzip_decompress`, `zip_create`, `zip_extract`, `run_fflate_gpu_suite`
-- **Comptimes (4):** `UP`, `IP`, `FP`, `FF_GPU_BLK`
 
 ### `flint.core.ik` ([`src/flint/core/ik.mojo`](../src/flint/core/ik.mojo))
 Deterministic inverse kinematics: analytic two-bone IK, exact hinge-plane
@@ -1259,7 +1208,7 @@ Engine Lab Benchmark & Determinism Verification Suite (`flint.lab.bench_suite`).
 
 Flint Engine ML Subpackage (`flint.ml`). Import concrete submodules directly (e.g. `flint.ml.onnx`, `flint.ml.rgbmocap`, `flint.ml.llm.npc`).
 
-**Stats:** 175 modules (100.0% documented), 348 structs, 3 traits, 775 functions, 865 comptimes.
+**Stats:** 170 modules (100.0% documented), 336 structs, 3 traits, 755 functions, 847 comptimes.
 
 ### `flint.ml` ([`src/flint/ml/__init__.mojo`](../src/flint/ml/__init__.mojo))
 Flint Engine ML Subpackage (`flint.ml`). Import concrete submodules directly (e.g. `flint.ml.onnx`, `flint.ml.rgbmocap`, `flint.ml.llm.npc`).
@@ -1512,7 +1461,7 @@ Google GNM Head parametric 3D model & CVAE Semantic Samplers (`flint.ml.gnm_shap
 ### `flint.ml.gpu` ([`src/flint/ml/gpu.mojo`](../src/flint/ml/gpu.mojo))
 MAX GPU backend for the ONNX interpreter.
 - **Structs (1):** `GpuMatmul` (74m)
-- **Functions (9):** `max_stream_handle`, `gpu_binary_supported`, `gpu_unary_supported`, `launch_tc_matmul_dev`, `launch_zero_f32_dev`, `launch_reduce_sum_dev`, `launch_reduce_bias_dev`, `launch_tc_grad_w_dev`, `dtype_byte_size`
+- **Functions (10):** `max_stream_handle`, `try_create_max_context`, `gpu_binary_supported`, `gpu_unary_supported`, `launch_tc_matmul_dev`, `launch_zero_f32_dev`, `launch_reduce_sum_dev`, `launch_reduce_bias_dev`, `launch_tc_grad_w_dev`, `dtype_byte_size`
 - **Comptimes (46):** `BLOCK`, `ROWS`, `SLICE_K`, `TBM`, `TBN`, `TBK`, `TT`, `V8G`, `AT_ROWS`, `AT_KEYS`, `AW_THREADS`, `AW_ROWS`, `AW_MAXD`, `AW_PER`, `FP`, `EW_BLOCK`, `LN_THREADS`, `GB_ADD`, `GB_SUB`, `GB_MUL`, `GB_DIV`, `GB_MAX`, `GB_MIN`, `GU_SQRT`, `GU_RELU`, `GU_ABS`, `GU_NEG`, `GU_ERF`, `GU_EXP`, `GU_TANH`, `GU_SIGMOID`, `GU_RECIP`, `GU_BF16`, `DA_THREADS`, `DA_HD`, `DA_MAXT`, `TC_ACT_NONE`, `TC_ACT_RELU`, `TC_ACT_TANH`, `TC_ACT_GELU`, `TC_ACT_SILU`, `REDUCE_BLOCK`, `REDUCE_WARPS`, `SHARED_IMG_FILTER_BILATERAL_DENOISE`, `SHARED_IMG_FILTER_ACES_TONEMAP`, `SHARED_IMG_FILTER_SHARPEN`
 
 ### `flint.ml.hi3d` ([`src/flint/ml/hi3d.mojo`](../src/flint/ml/hi3d.mojo))
@@ -1571,11 +1520,6 @@ Surface support for Hi3D's 512 pass. Mojo port, see licenses/hi3d.
 ### `flint.ml.image_cutout` ([`src/flint/ml/image_cutout.mojo`](../src/flint/ml/image_cutout.mojo))
 Cut a subject out of a plain near-white background into an RGBA image.
 - **Functions (1):** `white_background_cutout`
-
-### `flint.ml.iris360_gpu` ([`src/flint/ml/iris360_gpu.mojo`](../src/flint/ml/iris360_gpu.mojo))
-Flint Iris-360 — Native Pure-Mojo 1.3 & MAX 26.8 GPU 360° Panorama Engine (`flint.ml.iris360_gpu`).
-- **Functions (3):** `compose_iris360_prompt`, `run_iris360_int8_linear_gpu`, `run_iris360_spherical_pipeline_gpu`
-- **Comptimes (4):** `FP`, `I8P`, `IRIS_GPU_BLK`, `PI_F`
 
 ### `flint.ml.jax_random` ([`src/flint/ml/jax_random.mojo`](../src/flint/ml/jax_random.mojo))
 Bit-exact `jax.random` (threefry2x32, partitionable mode) for JAX ports (`flint.ml.jax_random`).
@@ -1710,21 +1654,6 @@ Make-It-Animatable v1 (`flint.ml.make_it_animatable`): fast humanoid auto-riggin
 - **Structs (5):** `MiaRig`, `MakeItAnimatable` (7m), `PropRig`, `RetargetClipOptions`, `RetargetClipOutput`
 - **Functions (30):** `mia_joint_names`, `mia_joint_index`, `mia_parents`, `mia_soma_name`, `mia_depths`, `clip_to_box`, `sample_points`, `sample_points_hands`, `normalize_points`, `apply_scale_shift`, `farthest_points`, `latent_indices`, `gather_points`, `mat_mul`, `mat_point`, `hips_transform`, `ortho6d_matrix`, `rest_transforms`, `clean_weights`, `skin_to_rest`, `top_influences`, `mia_cleanup_weights`, `rig_native_model`, `rig_native_model_with`, `add_skeleton`, `mia_bone_move`, `rig_with_props`, `mb_clip_to_retarget`, `retarget_clip`, `retarget_clip_with`
 - **Comptimes (10):** `MIA_JOINTS`, `MIA_POINTS`, `MIA_LATENTS`, `MIA_HANDS_RATIO`, `MIA_HAND_BOX`, `MIA_INFLUENCES`, `MIA_BW_CHUNK`, `MIA_PREFIX`, `MIA_SKIN_T_POSE`, `MIA_SKIN_INPUT_POSE`
-
-### `flint.ml.map_anything_geom` ([`src/flint/ml/map_anything_geom.mojo`](../src/flint/ml/map_anything_geom.mojo))
-Factored 3D geometry, ray maps, intrinsics recovery & COLMAP/sfm_io export (`flint.ml.map_anything_geom`).
-- **Structs (2):** `MaIntrinsics`, `MaPose` (5m)
-- **Functions (14):** `rotmat9_to_quat_xyzw`, `canonicalize_poses_to_view0`, `apply_log_to_norm_vec3`, `apply_exp_to_norm_vec3`, `normalize_depth_non_zero`, `normalize_pose_translations`, `get_rays_in_camera_frame`, `convert_factored_to_pointmap_cpu`, `recover_pinhole_intrinsics_from_rays`, `compute_edge_mask_cpu`, `compute_multiview_consistency_confidence_cpu`, `build_sfm_scene`, `export_colmap_bundle`, `export_pointcloud_ply`
-- **Comptimes (4):** `MAP_ANYTHING_LICENSE`, `MAP_ANYTHING_APACHE_CHECKPOINT`, `MAP_ANYTHING_COMMERCIAL_SAFE`, `MA_EPS`
-
-### `flint.ml.map_anything_gpu` ([`src/flint/ml/map_anything_gpu.mojo`](../src/flint/ml/map_anything_gpu.mojo))
-Native MAX GPU (`max.gpu`) backend for Meta/CMU MapAnything (`flint.ml.map_anything_gpu`).
-- **Structs (1):** `MapAnythingGpuContext` (11m)
-- **Comptimes (6):** `FP`, `MA_GPU_BLK`, `MA_ACT_NONE`, `MA_ACT_GELU`, `MA_ACT_SILU`, `MA_ACT_RELU`
-
-### `flint.ml.map_anything_net` ([`src/flint/ml/map_anything_net.mojo`](../src/flint/ml/map_anything_net.mojo))
-Full Meta/CMU MapAnything Transformer & Multi-Modal Inference Pipeline on Mojo MAX (`flint.ml.map_anything_net`).
-- **Structs (8):** `MaLinear` (3m), `MaLayerNorm` (3m), `MaTransformerBlock` (3m), `MapAnythingConfig` (1m), `MapAnythingViewInput`, `MapAnythingViewOutput`, `MapAnythingSceneOutput` (1m), `MapAnythingModel` (4m)
 
 ### `flint.ml.marigold` ([`src/flint/ml/marigold.mojo`](../src/flint/ml/marigold.mojo))
 Marigold dense prediction on `flint.ml.diffusion` (`flint.ml.marigold`): image -> normal map.
@@ -1909,12 +1838,6 @@ Commercial-safe, backend-agnostic RGBMocap pipeline in pure Mojo (`flint.ml.rgbm
 Read and write named float16, bfloat16, int8, uint8 and float32 weights from a SafeTensors archive.
 - **Structs (3):** `SafeEntry`, `SafeTensors` (6m), `SafeTensorWeights` (6m)
 - **Functions (1):** `write_safetensors`
-
-### `flint.ml.sam3d_gpu` ([`src/flint/ml/sam3d_gpu.mojo`](../src/flint/ml/sam3d_gpu.mojo))
-Flint SAM-3D — Native Pure-Mojo 1.3 & MAX 26.8 GPU SAM 3D Body & Objects Engine (`flint.ml.sam3d_gpu`).
-- **Structs (1):** `Sam3dGgufHeader`
-- **Functions (4):** `parse_gguf_header`, `run_sam3d_dinov3_gpu`, `run_sam3d_mhr_lbs_gpu`, `run_sam3d_flexicubes_gpu`
-- **Comptimes (4):** `FP`, `IP`, `SAM3D_GPU_BLK`, `GGUF_MAGIC_U32`
 
 ### `flint.ml.selective_fill` ([`src/flint/ml/selective_fill.mojo`](../src/flint/ml/selective_fill.mojo))
 Choose a material estimator by predicting contiguous visible sides.
@@ -2347,7 +2270,7 @@ Pure-Mojo RFC 6455 WebSocket Transport & Browser-to-Native Crossplay Gateway (`f
 
 6-DOF Aerospace, Variable-Geometry Mecha Flight & SIMD8 ZEM-APN Missile Swarm (`aero6dof.mojo`, v4).
 
-**Stats:** 36 modules (100.0% documented), 167 structs, 0 traits, 206 functions, 282 comptimes.
+**Stats:** 32 modules (100.0% documented), 160 structs, 0 traits, 198 functions, 261 comptimes.
 
 ### `flint.physics.aero6dof` ([`src/flint/physics/aero6dof.mojo`](../src/flint/physics/aero6dof.mojo))
 6-DOF Aerospace, Variable-Geometry Mecha Flight & SIMD8 ZEM-APN Missile Swarm (`aero6dof.mojo`, v4).
@@ -2389,12 +2312,6 @@ Kinematic Character Controller (`KCC`, `flint.physics.character`, v5).
 - **Structs (2):** `CharacterControllerConfig`, `CharacterController` (6m)
 - **Functions (2):** `resolve_kcc_pair`, `resolve_kcc_pair`
 - **Comptimes (3):** `KCC_DEG_TO_RAD`, `KCC_BLOB_TAG`, `KCC_BLOB_VERSION`
-
-### `flint.physics.cloth_gpu` ([`src/flint/physics/cloth_gpu.mojo`](../src/flint/physics/cloth_gpu.mojo))
-Flint ThreadFit GPU — Native Pure-Mojo 1.3 & MAX 26.8 GPU Cloth Solver (`flint.physics.cloth_gpu`).
-- **Structs (2):** `FabricPreset`, `LocalSleepParityReport`
-- **Functions (4):** `get_fabric_preset`, `build_grid_csr`, `verify_local_sleep_parity_gpu`, `solve_ordered_layers_gpu`
-- **Comptimes (3):** `FP`, `IP`, `CLOTH_GPU_BLK`
 
 ### `flint.physics.defaults` ([`src/flint/physics/defaults.mojo`](../src/flint/physics/defaults.mojo))
 Default 3D physics solver and force-volume tuning parameters for Flint.
@@ -2457,12 +2374,6 @@ Discrete Narrowphase: SAT, GJK-EPA, and multi-point contact manifolds (v4).
 - **Functions (24):** `reduce_manifold_candidates`, `collide_sphere_sphere`, `collide_sphere_capsule`, `collide_sphere_box`, `closest_points_segments`, `collide_capsule_capsule`, `collide_capsule_box`, `get_box_axes`, `collide_box_box`, `support_minkowski`, `collide_support_support`, `collide_convex_convex_cached`, `collide_convex_convex`, `gjk_distance_support`, `gjk_distance_convex_convex_cached`, `gjk_distance_convex_convex`, `collide_convex_sphere_cached`, `collide_convex_sphere`, `collide_convex_capsule_cached`, `collide_convex_capsule`, `collide_convex_box_cached`, `collide_convex_box`, `collide_convex_triangle_cached`, `collide_convex_triangle`
 - **Comptimes (6):** `SUPPORT_SHAPE_POINT`, `SUPPORT_SHAPE_SEGMENT`, `SUPPORT_SHAPE_CAPSULE`, `SUPPORT_SHAPE_BOX`, `SUPPORT_SHAPE_TRIANGLE`, `SUPPORT_SHAPE_HULL`
 
-### `flint.physics.physika_gpu` ([`src/flint/physics/physika_gpu.mojo`](../src/flint/physics/physika_gpu.mojo))
-Flint Physika GPU — Native Pure-Mojo 1.3 & MAX 26.8 GPU Unified Multi-Physics (`flint.physics.physika_gpu`).
-- **Structs (1):** `PhysikaGpuSummary`
-- **Functions (1):** `run_physika_gpu_suite`
-- **Comptimes (3):** `FP`, `IP`, `PH_GPU_BLK`
-
 ### `flint.physics.plugin` ([`src/flint/physics/plugin.mojo`](../src/flint/physics/plugin.mojo))
 Flint v5 Physics Plugin & ECS Component Schemas (`flint.physics.plugin`).
 - **Structs (19):** `PhysicsEventsResource`, `TriggerEventsResource`, `ModalFoleyResource`, `DestructibleMeshRegistryResource` (2m), `PhysicsSyncStateResource` (17m), `RigidBodyComponent` (7m), `ColliderComponent` (10m), `JointComponent` (4m), `CharacterRootMotionSystem`, `CharacterControllerComponent` (4m), `VehicleComponent` (4m), `Aero6DofComponent` (4m), `SoftBodySlotCmd`, `PhysicsSlotCommandQueue` (6m), `PhysicsRenderSyncHookResource` (1m), `TearableClothComponent` (7m), `TearableRopeComponent` (8m), `TetSoftBodyComponent` (5m), `PhysicsPlugin` (1m)
@@ -2478,12 +2389,6 @@ Blow & Binstock (2004) Exact Polyhedral Mass & Principal Inertia (`flint.physics
 Rotational Conservative Advancement (RCA) Swept CCD & Mechanical XPBD Couplers (`flint.physics.rca_ccd`).
 - **Structs (1):** `RcaHit` (1m)
 - **Functions (6):** `swept_support_rca`, `swept_hull_rca`, `rotating_sweep_local_aabb`, `xpbd_gear_couple`, `xpbd_piston_actuator`, `xpbd_spatial_tendon`
-
-### `flint.physics.rest3d_gpu` ([`src/flint/physics/rest3d_gpu.mojo`](../src/flint/physics/rest3d_gpu.mojo))
-Flint REST3D — Native Pure-Mojo 1.3 & MAX 26.8 GPU Physically Stable 3D Scene Optimizer (`flint.physics.rest3d_gpu`).
-- **Structs (2):** `SceneObjectSpec`, `Rest3dReport`
-- **Functions (2):** `optimize_scene_cem_gpu`, `export_scene_urdf`
-- **Comptimes (3):** `FP`, `IP`, `REST3D_GPU_BLK`
 
 ### `flint.physics.shapes_v5` ([`src/flint/physics/shapes_v5.mojo`](../src/flint/physics/shapes_v5.mojo))
 Flint v5 Colliders & 6-DOF Motor Joint (`flint.physics.shapes_v5`).
@@ -2518,12 +2423,6 @@ Water physics (v4): 8-wave Golden-Angle Beaufort spectrum matching `aaa_water.mo
 - **Functions (8):** `floats`, `submerged_fraction`, `buoyant_acceleration`, `eval_beaufort_wave`, `eval_sphere_buoyancy_drag`, `eval_box_buoyancy_drag`, `eval_polyhedron_buoyancy_drag`, `eval_polyhedron_buoyancy_shallow_water`
 - **Comptimes (6):** `NO_WATER`, `WATER_DENSITY`, `WATER_DRAG`, `RHO_SEAWATER_SI`, `RHO_FRESHWATER_SI`, `MAX_BEAUFORT_WAVE_AMP`
 
-### `flint.physics.watery_gpu` ([`src/flint/physics/watery_gpu.mojo`](../src/flint/physics/watery_gpu.mojo))
-Flint Watery — Native Pure-Mojo 1.3 & MAX 26.8 GPU Real-Time Water Simulation (`flint.physics.watery_gpu`).
-- **Structs (2):** `FloatingIceBody`, `WaterySim` (7m)
-- **Functions (1):** `eval_watery_optics_gpu`
-- **Comptimes (12):** `WP`, `WATERY_GPU_BLK`, `SCENE_GLACIER`, `SCENE_WHIRLPOOL`, `SCENE_CORAL`, `SCENE_STREAM`, `SCENE_SPEEDBOAT`, `SCENE_POLAR`, `QUALITY_ULTRA`, `QUALITY_BALANCED`, `QUALITY_MOBILE`, `SNELL_CRITICAL_COS`
-
 ### `flint.physics.wind` ([`src/flint/physics/wind.mojo`](../src/flint/physics/wind.mojo))
 The wind evaluator, in fixed point (package 2.12).
 - **Structs (5):** `FxVec` (9m), `FxShape` (2m), `WindSource`, `Vorticle` (2m), `WindField` (5m)
@@ -2557,7 +2456,7 @@ Tearable XPBD Cloth & Grapple Ropes (`flint.physics.xpbd_tear`, v5).
 
 Radeon shader assembler and compute command builder.
 
-**Stats:** 27 modules (100.0% documented), 126 structs, 2 traits, 455 functions, 1423 comptimes.
+**Stats:** 26 modules (100.0% documented), 126 structs, 2 traits, 454 functions, 1423 comptimes.
 
 ### `flint.platform.amd_isa` ([`src/flint/platform/amd_isa.mojo`](../src/flint/platform/amd_isa.mojo))
 Radeon shader assembler and compute command builder.
@@ -2642,10 +2541,6 @@ Pure-Mojo macOS Cocoa / AppKit / CAMetalLayer window & Vulkan WSI backend (`flin
 - **Functions (19):** `macos_ime_required_selectors`, `macos_cursor_shape_selector`, `macos_utf8_to_utf16_len`, `macos_utf16_offset_to_scalar`, `macos_utf16_range_to_scalar`, `macos_utf8_truncate_len`, `macos_ime_state_has_marked`, `macos_ime_state_marked_range`, `macos_ime_state_selected_range`, `macos_ime_state_first_rect`, `macos_ime_state_write_marked`, `macos_ime_state_write_insert`, `macos_ime_state_write_unmark`, `cocoa_pack_rect`, `cocoa_unpack_rect`, `cocoa_flip_y`, `cocoa_keycode_to_flint_key`, `infer_gamepad_vendor_id`, `apply_apple_gamepad_snapshot`
 - **Comptimes (50):** `NS_EVENT_LEFT_MOUSE_DOWN`, `NS_EVENT_LEFT_MOUSE_UP`, `NS_EVENT_RIGHT_MOUSE_DOWN`, `NS_EVENT_RIGHT_MOUSE_UP`, `NS_EVENT_MOUSE_MOVED`, `NS_EVENT_LEFT_MOUSE_DRAGGED`, `NS_EVENT_RIGHT_MOUSE_DRAGGED`, `NS_EVENT_KEY_DOWN`, `NS_EVENT_KEY_UP`, `NS_EVENT_FLAGS_CHANGED`, `NS_EVENT_SCROLL_WHEEL`, `NS_EVENT_OTHER_MOUSE_DOWN`, `NS_EVENT_OTHER_MOUSE_UP`, `NS_EVENT_OTHER_MOUSE_DRAGGED`, `NS_MOD_CAPS_LOCK`, `NS_MOD_SHIFT`, `NS_MOD_CONTROL`, `NS_MOD_OPTION`, `NS_MOD_COMMAND`, `NX_DEVICELCTLKEYMASK`, `NX_DEVICELSHIFTKEYMASK`, `NX_DEVICERSHIFTKEYMASK`, `NX_DEVICELCMDKEYMASK`, `NX_DEVICERCMDKEYMASK`, `NX_DEVICELALTKEYMASK`, `NX_DEVICERALTKEYMASK`, `NX_DEVICERCTLKEYMASK`, `NS_DRAG_OPERATION_COPY`, `NS_WINDOW_STYLE_TITLED`, `NS_WINDOW_STYLE_CLOSABLE`, `NS_WINDOW_STYLE_MINIATURIZABLE`, `NS_WINDOW_STYLE_RESIZABLE`, `NS_WINDOW_STYLE_DEFAULT`, `NS_BACKING_STORE_BUFFERED`, `COCOA_RECT_BYTES`, `COCOA_POINT_BYTES`, `COCOA_SIZE_BYTES`, `CG_BITMAP_ARGB32_LE`, `MACOS_DELEGATE_NONE`, `MACOS_DELEGATE_WILL_CLOSE`, `MACOS_DELEGATE_DID_RESIZE`, `MACOS_DELEGATE_DID_BECOME_KEY`, `MACOS_DELEGATE_DID_RESIGN_KEY`, `MACOS_DELEGATE_DID_MINIATURIZE`, `MACOS_DELEGATE_DID_DEMINIATURIZE`, `MACOS_DELEGATE_CHANGE_BACKING`, `NS_NOT_FOUND`, `VENDOR_ID_MICROSOFT`, `VENDOR_ID_APPLE`, `MacOsWindow`
 
-### `flint.platform.max_context` ([`src/flint/platform/max_context.mojo`](../src/flint/platform/max_context.mojo))
-Shared MAX device discovery for optional engine acceleration.
-- **Functions (1):** `try_create_max_context`
-
 ### `flint.platform.os` ([`src/flint/platform/os.mojo`](../src/flint/platform/os.mojo))
 Cross-platform native operating-system services and target ABI layouts for Flint Engine.
 - **Structs (14):** `TargetOsAbiLayout`, `AndroidPlatformContract` (2m), `IosPlatformContract` (2m), `OsPipeProcess` (7m), `OsBackgroundJob` (3m), `OsDirStream` (4m), `OsFileMapping` (1m), `LockstepFrame`, `LockstepPeer` (7m), `LinuxGamepad` (9m), `RollbackEndpoint`, `RollbackSnapshot`, `RollbackInputSlot`, `RollbackPeer` (10m)
@@ -2723,7 +2618,7 @@ Pure-Mojo XKB (`xkb_keymap` text v1) & X11 keysym-to-UTF-8 translator (`flint.pl
 
 Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.procedural`).
 
-**Stats:** 65 modules (100.0% documented), 174 structs, 1 traits, 441 functions, 208 comptimes.
+**Stats:** 63 modules (100.0% documented), 171 structs, 1 traits, 435 functions, 201 comptimes.
 
 ### `flint.procedural` ([`src/flint/procedural/__init__.mojo`](../src/flint/procedural/__init__.mojo))
 Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.procedural`).
@@ -2795,12 +2690,6 @@ CAD Drawing Revision Diff & Scalloped Revision Cloud Generator (`flint.procedura
 - **Structs (3):** `DxfDiffItem`, `RevisionCloud`, `DxfDiffReport`
 - **Functions (3):** `diff_status_name`, `generate_revision_clouds`, `diff_dxf_documents`
 - **Comptimes (4):** `DIFF_UNCHANGED`, `DIFF_DELETED`, `DIFF_ADDED`, `DIFF_MODIFIED`
-
-### `flint.procedural.earcut_gpu` ([`src/flint/procedural/earcut_gpu.mojo`](../src/flint/procedural/earcut_gpu.mojo))
-Flint Earcut GPU — Native Pure-Mojo 1.3 & MAX 26.8 GPU Polygon Triangulator (`flint.procedural.earcut_gpu`).
-- **Structs (2):** `EarcutResult`, `EarcutGpuSummary`
-- **Functions (3):** `z_order_2d`, `earcut_2d`, `run_earcut_gpu_suite`
-- **Comptimes (3):** `FP`, `IP`, `EC_GPU_BLK`
 
 ### `flint.procedural.floorplan` ([`src/flint/procedural/floorplan.mojo`](../src/flint/procedural/floorplan.mojo))
 Clean-Room Parametric 2D Floorplan, Area-Balance, 3-Tier CAD Validator & 3D Greybox Engine (`flint.procedural.floorplan`).
@@ -2878,12 +2767,6 @@ Pure-Mojo Mesh Topology Quality Analyzer, 3D-Print Checker & Auto-Repair.
 Physically-Grounded Exact-Periodic Microstructure PBR Synthesizers (`flint.procedural.micro_materials`).
 - **Structs (1):** `ThinFilmParams` (1m)
 - **Functions (7):** `thinfilm_params_for_material`, `thinfilm_interference_rgb`, `eval_view_dependent_thinfilm`, `micro_material_ids`, `is_micro_material_id`, `get_extended_pbr_catalog`, `synthesize_micro_material`
-
-### `flint.procedural.micro_materials_gpu` ([`src/flint/procedural/micro_materials_gpu.mojo`](../src/flint/procedural/micro_materials_gpu.mojo))
-Flint Procedural Micro-Materials — 24-Material Catalog & Native MAX 26.8 GPU PBR Baker (`flint.procedural.micro_materials_gpu`).
-- **Structs (1):** `MicroMaterialInfo`
-- **Functions (3):** `list_micro_materials_24`, `bake_micro_material_cpu`, `bake_micro_material_gpu`
-- **Comptimes (4):** `MP`, `MICRO_GPU_BLK`, `MICRO_MAT_COUNT`, `TAU`
 
 ### `flint.procedural.model_assembly` ([`src/flint/procedural/model_assembly.mojo`](../src/flint/procedural/model_assembly.mojo))
 Named, bounded Flint geometry definitions and instanced assemblies.
@@ -4672,22 +4555,6 @@ Flint v5 ECS VFX Plugin, Character Socket Anchoring & Runtime Playback (`flint.v
 ### `flint.vfx.recombine` ([`src/flint/vfx/recombine.mojo`](../src/flint/vfx/recombine.mojo))
 10 Seed `.flvfx` Presets & Structural Recombination Engine (`flint.vfx.recombine`).
 - **Functions (3):** `vfx_preset_names`, `vfx_preset_by_name`, `recombine_effect_trees`
-
-<a id="package-flintvision"></a>
-## Package: `flint.vision`
-
-Flint Vision — Pure-Mojo 1.3 & MAX 26.8 GPU Photogrammetry / Structure-from-Motion (`flint.vision`).
-
-**Stats:** 2 modules (100.0% documented), 3 structs, 0 traits, 5 functions, 3 comptimes.
-
-### `flint.vision` ([`src/flint/vision/__init__.mojo`](../src/flint/vision/__init__.mojo))
-Flint Vision — Pure-Mojo 1.3 & MAX 26.8 GPU Photogrammetry / Structure-from-Motion (`flint.vision`).
-
-### `flint.vision.sfm_gpu` ([`src/flint/vision/sfm_gpu.mojo`](../src/flint/vision/sfm_gpu.mojo))
-Flint SfM — Native Pure-Mojo 1.3 & MAX 26.8 GPU Photogrammetry / Structure-from-Motion (`flint.vision.sfm_gpu`).
-- **Structs (3):** `SfmCamera`, `SfmObservation`, `BaReport`
-- **Functions (5):** `compute_reprojection_rmse`, `run_bundle_adjustment`, `match_descriptors_gpu`, `triangulate_rays_gpu`, `run_patchmatch_mvs_gpu`
-- **Comptimes (3):** `SP`, `IP`, `SFM_GPU_BLK`
 
 <a id="package-flintwasm"></a>
 ## Package: `flint.wasm`
