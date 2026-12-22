@@ -14,10 +14,10 @@ Pure-Mojo MAX 26.8 GPU runtime inspired by `ShirleyMaxx/REST3D` (SIGGRAPH Asia 2
 """
 
 from std.collections import List
-from std.math import abs, cos, max, min, sin, sqrt
+from std.math import abs, max, min, sqrt
 from max.gpu import global_idx
 from max.gpu.host import DeviceBuffer, DeviceContext, HostBuffer
-from flint.ml.gpu import try_create_max_context
+from flint.platform.max_context import try_create_max_context
 
 comptime FP = Pointer[Float32, MutAnyOrigin]
 comptime IP = Pointer[Int32, MutAnyOrigin]

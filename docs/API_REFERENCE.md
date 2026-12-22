@@ -7,13 +7,13 @@
 | Metric | Count |
 | --- | ---: |
 | Subpackages (`src/flint/*`) | 33 |
-| Mojo Modules (`.mojo`) | 862 |
-| Documented Modules | 860 / 862 (99.8%) |
-| Public `struct` Types | 2639 |
+| Mojo Modules (`.mojo`) | 863 |
+| Documented Modules | 861 / 863 (99.8%) |
+| Public `struct` Types | 2641 |
 | Public `trait` Interfaces | 28 |
-| Public Top-Level `def` Functions | 5865 |
+| Public Top-Level `def` Functions | 5867 |
 | Public Struct/Trait Methods | 12057 |
-| Public `comptime` Constants | 9084 |
+| Public `comptime` Constants | 9087 |
 
 ## Subpackage Index
 
@@ -37,7 +37,7 @@
 | [`flint.narrative`](#package-flintnarrative) | 2 | 100.0% | 9 | 0 | 8 | 4 | Flint v5 Data-Driven Narrative, Quest & Inventory Kit (`flint.narrative`). |
 | [`flint.nav`](#package-flintnav) | 6 | 100.0% | 34 | 0 | 5 | 50 | Flint v5 Navigation & Crowd Steering Package (`flint.nav`). |
 | [`flint.net`](#package-flintnet) | 23 | 100.0% | 131 | 5 | 125 | 389 | Flint v5 Networking, Deterministic GGPO Rollback & Snapshot Replication (`flint.net`). |
-| [`flint.physics`](#package-flintphysics) | 34 | 100.0% | 164 | 0 | 203 | 276 | 6-DOF Aerospace, Variable-Geometry Mecha Flight & SIMD8 ZEM-APN Missile Swarm (`aero6dof.mojo`, v4). |
+| [`flint.physics`](#package-flintphysics) | 35 | 100.0% | 166 | 0 | 205 | 279 | 6-DOF Aerospace, Variable-Geometry Mecha Flight & SIMD8 ZEM-APN Missile Swarm (`aero6dof.mojo`, v4). |
 | [`flint.platform`](#package-flintplatform) | 27 | 100.0% | 126 | 2 | 455 | 1423 | Radeon shader assembler and compute command builder. |
 | [`flint.procedural`](#package-flintprocedural) | 64 | 100.0% | 172 | 1 | 438 | 205 | Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.proced... |
 | [`flint.render`](#package-flintrender) | 134 | 100.0% | 356 | 3 | 1299 | 1877 | Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`). |
@@ -2330,7 +2330,7 @@ Pure-Mojo RFC 6455 WebSocket Transport & Browser-to-Native Crossplay Gateway (`f
 
 6-DOF Aerospace, Variable-Geometry Mecha Flight & SIMD8 ZEM-APN Missile Swarm (`aero6dof.mojo`, v4).
 
-**Stats:** 34 modules (100.0% documented), 164 structs, 0 traits, 203 functions, 276 comptimes.
+**Stats:** 35 modules (100.0% documented), 166 structs, 0 traits, 205 functions, 279 comptimes.
 
 ### `flint.physics.aero6dof` ([`src/flint/physics/aero6dof.mojo`](../src/flint/physics/aero6dof.mojo))
 6-DOF Aerospace, Variable-Geometry Mecha Flight & SIMD8 ZEM-APN Missile Swarm (`aero6dof.mojo`, v4).
@@ -2455,6 +2455,12 @@ Blow & Binstock (2004) Exact Polyhedral Mass & Principal Inertia (`flint.physics
 Rotational Conservative Advancement (RCA) Swept CCD & Mechanical XPBD Couplers (`flint.physics.rca_ccd`).
 - **Structs (1):** `RcaHit` (1m)
 - **Functions (6):** `swept_support_rca`, `swept_hull_rca`, `rotating_sweep_local_aabb`, `xpbd_gear_couple`, `xpbd_piston_actuator`, `xpbd_spatial_tendon`
+
+### `flint.physics.rest3d_gpu` ([`src/flint/physics/rest3d_gpu.mojo`](../src/flint/physics/rest3d_gpu.mojo))
+Flint REST3D — Native Pure-Mojo 1.3 & MAX 26.8 GPU Physically Stable 3D Scene Optimizer (`flint.physics.rest3d_gpu`).
+- **Structs (2):** `SceneObjectSpec`, `Rest3dReport`
+- **Functions (2):** `optimize_scene_cem_gpu`, `export_scene_urdf`
+- **Comptimes (3):** `FP`, `IP`, `REST3D_GPU_BLK`
 
 ### `flint.physics.shapes_v5` ([`src/flint/physics/shapes_v5.mojo`](../src/flint/physics/shapes_v5.mojo))
 Flint v5 Colliders & 6-DOF Motor Joint (`flint.physics.shapes_v5`).
