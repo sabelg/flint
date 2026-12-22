@@ -1,0 +1,768 @@
+// Flint Pascal Scan-to-BIM Editor — Living Building Graph, Pure-Mojo WASM Kernel, MCP Server & Exporters
+import { FlintPascalRenderer } from "./webgpu_renderer.js";
+
+const NODE_STRIDE = 16;
+const KIND_META = {
+  site: { id: 0, sx: 18, sy: 0.1, sz: 14, mat: "terrain" },
+  building: { id: 1, sx: 10, sy: 3.2, sz: 7, mat: "structure" },
+  level: { id: 2, sx: 10, sy: 3.2, sz: 7, mat: "level" },
+  wall: { id: 4, sx: 4.5, sy: 3.2, sz: 0.2, mat: "brick" },
+  slab: { id: 5, sx: 10.4, sy: 0.2, sz: 7.4, mat: "concrete" },
+  ceiling: { id: 6, sx: 10.2, sy: 0.15, sz: 7.2, mat: "gypsum" },
+  roof: { id: 7, sx: 10.8, sy: 1.5, sz: 7.8, mat: "terracotta_tile" },
+  skylight: { id: 10, sx: 1.4, sy: 0.18, sz: 1.2, mat: "triple_glass" },
+  column: { id: 11, sx: 0.36, sy: 3.2, sz: 0.36, mat: "reinforced_concrete" },
+  beam: { id: 12, sx: 5.0, sy: 0.35, sz: 0.3, mat: "structural_steel" },
+  stair: { id: 14, sx: 3.2, sy: 3.0, sz: 1.15, mat: "oak_timber" },
+  door: { id: 17, sx: 0.96, sy: 2.12, sz: 0.2, mat: "oak" },
+  window: { id: 18, sx: 1.6, sy: 1.25, sz: 0.2, mat: "low_e_glass" },
+  hvac_equipment: { id: 22, sx: 1.1, sy: 0.85, sz: 0.85, mat: "steel" },
+  duct_segment: { id: 23, sx: 4.2, sy: 0.32, sz: 0.36, mat: "galvanized_steel" },
+  pipe_segment: { id: 26, sx: 3.6, sy: 0.14, sz: 0.14, mat: "copper" },
+  solar_panel: { id: 30, sx: 2.2, sy: 0.08, sz: 1.15, mat: "monocrystalline_si" },
+  robot: { id: 38, sx: 0.65, sy: 0.95, sz: 0.65, mat: "anodized_alu" },
+  scan: { id: 39, sx: 10, sy: 3.2, sz: 7, mat: "point_cloud" },
+};
+const ID_TO_KIND = Object.fromEntries(Object.entries(KIND_META).map(([k, v]) => [v.id, k]));
+const PROV_TO_ID = { measured: 0, inferred: 1, unknown: 2, proposed: 3 };
+const ID_TO_PROV = ["measured", "inferred", "unknown", "proposed"];
+const DIAG_NAMES = {
+  1: ["ERROR", "INVALID_OPENING_HOST", "Opening must be hosted in an active wall"],
+  2: ["WARN", "IBC_MIN_HEIGHT", "Height below IBC 2.286m minimum"],
+  3: ["ERROR", "IBC_DOOR_WIDTH", "Door clear width below IBC/ADA 0.81m minimum"],
+  4: ["ERROR", "MEP_STRUCTURAL_CLASH", "Hard 3D clash between MEP & structural element"],
+  5: ["WARN", "SCAN_DRIFT_HIGH", "Inferred element exceeds 50mm scan RMSE tolerance"],
+};
+
+class BimAuthority {
+  constructor() {
+    this.project = "Flint Pascal Scan-to-BIM Hall";
+    this.nodes = [];
+    this.nextId = 1;
+    this.history = [];
+    this.cursor = 0;
+    this.selectedId = -1;
+    this.diags = [];
+  }
+
+  _record(op, nodeId, author, reason, before, after) {
+    this.history.length = this.cursor;
+    this.history.push({ tx: this.history.length + 1, op, nodeId, author, reason, before, after });
+    this.cursor = this.history.length;
+  }
+
+  createNode(spec, author = "human", reason = "create") {
+    const meta = KIND_META[spec.kind] || KIND_META.wall;
+    const node = {
+      id: this.nextId++,
+      kind: spec.kind || "wall",
+      name: spec.name || `${spec.kind || "wall"} #${this.nextId - 1}`,
+      host_id: spec.host_id ?? -1,
+      level_id: spec.level_id ?? 1,
+      provenance: spec.provenance || "proposed",
+      x: Number(spec.x ?? 0),
+      y: Number(spec.y ?? 0),
+      z: Number(spec.z ?? 0),
+      yaw: Number(spec.yaw ?? 0),
+      sx: Number(spec.sx ?? meta.sx),
+      sy: Number(spec.sy ?? meta.sy),
+      sz: Number(spec.sz ?? meta.sz),
+      rmse_m: Number(spec.rmse_m ?? 0),
+      material: spec.material || meta.mat,
+      author,
+      alive: true,
+    };
+    this.nodes.push(node);
+    this._record("create", node.id, author, reason, null, structuredClone(node));
+    return node;
+  }
+
+  getNode(id) {
+    return this.nodes.find((n) => n.id === id && n.alive) || null;
+  }
+
+  updateNode(id, patch, author = "human", reason = "update") {
+    const n = this.getNode(id);
+    if (!n) return null;
+    const before = structuredClone(n);
+    Object.assign(n, patch, { id, alive: true, author });
+    this._record("update", id, author, reason, before, structuredClone(n));
+    return n;
+  }
+
+  deleteNode(id, author = "human", reason = "delete") {
+    const n = this.getNode(id);
+    if (!n) return false;
+    const before = structuredClone(n);
+    n.alive = false;
+    this._record("delete", id, author, reason, before, null);
+    if (this.selectedId === id) this.selectedId = -1;
+    return true;
+  }
+
+  undo() {
+    if (this.cursor <= 0) return false;
+    const tx = this.history[--this.cursor];
+    const idx = this.nodes.findIndex((n) => n.id === tx.nodeId);
+    if (idx < 0) return false;
+    if (tx.before === null) this.nodes[idx].alive = false;
+    else this.nodes[idx] = structuredClone(tx.before);
+    return true;
+  }
+
+  redo() {
+    if (this.cursor >= this.history.length) return false;
+    const tx = this.history[this.cursor++];
+    const idx = this.nodes.findIndex((n) => n.id === tx.nodeId);
+    if (idx < 0) return false;
+    if (tx.after === null) this.nodes[idx].alive = false;
+    else this.nodes[idx] = structuredClone(tx.after);
+    return true;
+  }
+
+  activeNodes() {
+    return this.nodes.filter((n) => n.alive);
+  }
+
+  provenanceCounts() {
+    const c = { measured: 0, inferred: 0, unknown: 0, proposed: 0 };
+    for (const n of this.activeNodes()) c[n.provenance] = (c[n.provenance] || 0) + 1;
+    return c;
+  }
+}
+
+class FlintPascalApp {
+  constructor() {
+    this.auth = new BimAuthority();
+    this.tool = "select"; // select | wall | door | window | column | roof | stair | duct | pipe | solar | robot
+    this.renderMode = 0;  // 0=PBR, 1=Provenance, 2=Clash
+    this.sectionCutY = 8.0;
+    this.wallDragStart = null;
+    this.wasm = null;
+    this.statePtr = 0;
+    this.lastWasmMs = 0;
+    this.ransacMs = 0;
+    this.ransacRmseMm = 0;
+    this.mcpEndpoint = "wasm"; // "wasm" | "/api/mcp"
+  }
+
+  async boot() {
+    const canvas = document.getElementById("viewport");
+    this.renderer = new FlintPascalRenderer(canvas);
+    await this.renderer.init();
+    await this._loadWasm();
+    this._bindControls(canvas);
+    this._seedInitialScanToBimScene();
+    this._renderLoop();
+  }
+
+  async _loadWasm() {
+    const env = {
+      sin: Math.sin, sinf: Math.sin,
+      cos: Math.cos, cosf: Math.cos,
+      tan: Math.tan, tanf: Math.tan,
+      asin: Math.asin, asinf: Math.asin,
+      acos: Math.acos, acosf: Math.acos,
+      atan: Math.atan, atanf: Math.atan,
+      atan2: Math.atan2, atan2f: Math.atan2,
+      sqrt: Math.sqrt, sqrtf: Math.sqrt,
+      exp: Math.exp, expf: Math.exp,
+      log: Math.log, logf: Math.log,
+      pow: Math.pow, powf: Math.pow,
+      floor: Math.floor, floorf: Math.floor,
+      ceil: Math.ceil, ceilf: Math.ceil,
+      round: Math.round, roundf: Math.round,
+      fabs: Math.abs, fabsf: Math.abs,
+      fmin: Math.min, fminf: Math.min,
+      fmax: Math.max, fmaxf: Math.max,
+      fmod: (a, b) => a % b, fmodf: (a, b) => a % b,
+      fma: (a, b, c) => a * b + c, fmaf: (a, b, c) => Math.fround(a * b + c),
+      trunc: Math.trunc, truncf: Math.trunc,
+      exp2: (x) => Math.pow(2, x), exp2f: (x) => Math.pow(2, x),
+      log2: Math.log2, log2f: Math.log2,
+      hypot: Math.hypot, hypotf: Math.hypot,
+      copysign: (x, y) => Math.sign(y) * Math.abs(x), copysignf: (x, y) => Math.sign(y) * Math.abs(x),
+      sinh: Math.sinh, sinhf: Math.sinh,
+      cosh: Math.cosh, coshf: Math.cosh,
+      tanh: Math.tanh, tanhf: Math.tanh,
+    };
+    const resp = await fetch("./flint_pascal.wasm?v=2");
+    const bytes = await resp.arrayBuffer();
+    const { instance } = await WebAssembly.instantiate(bytes, { env });
+    this.wasm = instance.exports;
+    this.wasmBytes = bytes.byteLength;
+
+    const stateSize = this.wasm.fp_state_size();
+    const heapBase = this.wasm.__heap_base ? this.wasm.__heap_base.value : 65536;
+    const aligned = (heapBase + 63) & ~63;
+    const needBytes = aligned + stateSize + 65536;
+    const curBytes = this.wasm.memory.buffer.byteLength;
+    if (needBytes > curBytes) {
+      this.wasm.memory.grow(Math.ceil((needBytes - curBytes) / 65536));
+    }
+    this.statePtr = aligned;
+    this.wasm.fp_init(this.statePtr);
+  }
+
+  _f32(ptr, len) { return new Float32Array(this.wasm.memory.buffer, ptr, len); }
+  _u32(ptr, len) { return new Uint32Array(this.wasm.memory.buffer, ptr, len); }
+  _i32(ptr, len) { return new Int32Array(this.wasm.memory.buffer, ptr, len); }
+
+  _seedInitialScanToBimScene() {
+    // 1. Generate measured MapAnything multi-room 3D scan in Mojo WASM
+    const ptCount = this.wasm.fp_generate_demo_scan(this.statePtr);
+    const sXyz = this._f32(this.wasm.fp_scan_xyz_ptr(this.statePtr), ptCount * 3);
+    const sRgba = this._f32(this.wasm.fp_scan_rgba_ptr(this.statePtr), ptCount * 4);
+    this.renderer.uploadScan(sXyz, sRgba, ptCount);
+
+    this.auth.createNode({
+      kind: "scan", name: "MapAnything MAX 26.8 Scan", provenance: "measured",
+      x: 0, y: 0, z: 0, sx: 10, sy: 3.2, sz: 7, material: "point_cloud",
+    }, "map_anything:max26.8", "ingest_scan");
+
+    // 2. Automatically run Mojo WASM Iterative 2D RANSAC Scan-to-BIM (walls + doorways + windows + column!)
+    this.runRansacScanToBim(false);
+
+    // 3. Add a few proposed architectural/MEP nodes so all 4 provenance & geometry types shine live
+    this.auth.createNode({
+      kind: "stair", name: "Timber Stair S-01", provenance: "proposed",
+      x: -3.2, y: 0.0, z: 1.8, yaw: 0.0, sx: 3.0, sy: 3.2, sz: 1.1, material: "oak_timber",
+    }, "agent:architect", "propose_vertical_circulation");
+    this.auth.createNode({
+      kind: "roof", name: "Pitched Gable Roof", provenance: "proposed",
+      x: 0.0, y: 3.25, z: 0.0, yaw: 0.0, sx: 10.6, sy: 1.55, sz: 7.6, material: "terracotta_tile",
+    }, "agent:architect", "propose_roof");
+    this.auth.createNode({
+      kind: "solar_panel", name: "PV Solar Array 01", provenance: "proposed",
+      x: -2.0, y: 4.15, z: -1.6, yaw: 0.0, sx: 2.6, sy: 0.08, sz: 1.3, material: "monocrystalline_si",
+    }, "agent:architect", "propose_solar");
+    this.auth.createNode({
+      kind: "duct_segment", name: "HVAC Main Trunk D-01", provenance: "proposed",
+      x: 0.0, y: 2.75, z: -0.5, yaw: 0.0, sx: 6.4, sy: 0.30, sz: 0.34, material: "galvanized_steel",
+    }, "agent:mep", "route_supply_trunk");
+    this.auth.createNode({
+      kind: "pipe_segment", name: "Hydronic Copper Line P-01", provenance: "proposed",
+      x: 2.6, y: 2.45, z: 0.2, yaw: Math.PI * 0.5, sx: 5.2, sy: 0.14, sz: 0.14, material: "copper",
+    }, "agent:mep", "route_hydronic_pipe");
+    this.auth.createNode({
+      kind: "robot", name: "Site Inspection Bot", provenance: "measured",
+      x: 2.8, y: 0.0, z: -1.4, yaw: -0.5, sx: 0.65, sy: 0.92, sz: 0.65, material: "anodized_alu",
+    }, "map_anything:max26.8", "localize_robot");
+
+    this.syncToWasmAndRender();
+    this._logMcp("System", `Loaded Flint Pascal WASM (${(this.wasmBytes / 1024).toFixed(1)} KiB) + ${ptCount} scan pts + RANSAC (${this.ransacMs.toFixed(2)} ms, RMSE ${this.ransacRmseMm.toFixed(1)} mm)`);
+  }
+
+  runRansacScanToBim(clearInferred = true) {
+    if (clearInferred) {
+      for (const n of this.auth.activeNodes()) {
+        if (n.provenance === "inferred") this.auth.deleteNode(n.id, "agent:ransac", "clear_prior_inferred");
+      }
+    }
+    const t0 = performance.now();
+    const count = this.wasm.fp_run_ransac_scan_to_bim(this.statePtr, this.auth.nextId);
+    this.ransacMs = performance.now() - t0;
+    this.ransacRmseMm = this.wasm.fp_ransac_rmse_mm(this.statePtr);
+    const outBuf = this._f32(this.wasm.fp_out_nodes_ptr(this.statePtr), count * NODE_STRIDE);
+
+    const idMap = new Map();
+    for (let i = 0; i < count; i++) {
+      const b = i * NODE_STRIDE;
+      const rawId = Math.round(outBuf[b + 0]);
+      const kind = ID_TO_KIND[Math.round(outBuf[b + 1])] || "wall";
+      const rawHost = Math.round(outBuf[b + 2]);
+      const hostId = rawHost > 0 && idMap.has(rawHost) ? idMap.get(rawHost) : -1;
+      const created = this.auth.createNode({
+        kind,
+        name: kind === "wall" ? `Wall R-${i} (RANSAC)` : kind === "door" ? "Door (Scan Void)" : kind === "window" ? "Window (Scan Void)" : kind === "slab" ? "Floor Slab (Inferred)" : "Column C1 (RANSAC)",
+        host_id: hostId,
+        provenance: "inferred",
+        x: outBuf[b + 4], y: outBuf[b + 5], z: outBuf[b + 6], yaw: outBuf[b + 7],
+        sx: outBuf[b + 8], sy: outBuf[b + 9], sz: outBuf[b + 10],
+        rmse_m: outBuf[b + 11],
+      }, "agent:ransac_wasm", "ransac_scan_to_bim");
+      idMap.set(rawId, created.id);
+    }
+    if (clearInferred) {
+      this.syncToWasmAndRender();
+      this._logMcp("RANSAC", `Extracted ${count} inferred nodes in ${this.ransacMs.toFixed(2)} ms (mean RMSE ${this.ransacRmseMm.toFixed(1)} mm)`);
+    }
+    return count;
+  }
+
+  syncToWasmAndRender() {
+    const t0 = performance.now();
+    const active = this.auth.activeNodes();
+    const nBuf = this._f32(this.wasm.fp_nodes_ptr(this.statePtr), active.length * NODE_STRIDE);
+    for (let i = 0; i < active.length; i++) {
+      const n = active[i];
+      const b = i * NODE_STRIDE;
+      nBuf[b + 0] = n.id;
+      nBuf[b + 1] = (KIND_META[n.kind] || KIND_META.wall).id;
+      nBuf[b + 2] = n.host_id;
+      nBuf[b + 3] = PROV_TO_ID[n.provenance] ?? 3;
+      nBuf[b + 4] = n.x; nBuf[b + 5] = n.y; nBuf[b + 6] = n.z;
+      nBuf[b + 7] = n.yaw;
+      nBuf[b + 8] = n.sx; nBuf[b + 9] = n.sy; nBuf[b + 10] = n.sz;
+      nBuf[b + 11] = n.rmse_m;
+      nBuf[b + 12] = n.id === this.auth.selectedId ? 1.0 : 0.0;
+      nBuf[b + 13] = 0.0;
+      nBuf[b + 14] = 1.0;
+      nBuf[b + 15] = n.level_id;
+    }
+    this.wasm.fp_set_counts(this.statePtr, active.length, this.renderMode, this.sectionCutY);
+    const diagCount = this.wasm.fp_validate(this.statePtr);
+    const idxCount = this.wasm.fp_rebuild_mesh(this.statePtr);
+    const vertCount = this.wasm.fp_vert_count(this.statePtr);
+    const edgeVertCount = this.wasm.fp_edge_vert_count(this.statePtr);
+    this.lastWasmMs = performance.now() - t0;
+
+    // Read diagnostics
+    const dBuf = this._i32(this.wasm.fp_diags_ptr(this.statePtr), diagCount * 4);
+    this.auth.diags = [];
+    for (let i = 0; i < diagCount; i++) {
+      const code = dBuf[i * 4 + 1];
+      const meta = DIAG_NAMES[code] || ["INFO", "DIAG", "Diagnostic"];
+      this.auth.diags.push({
+        severity: meta[0], code: meta[1], message: meta[2],
+        nodeA: dBuf[i * 4 + 2], nodeB: dBuf[i * 4 + 3],
+      });
+    }
+
+    this.renderer.uploadMesh(
+      this._f32(this.wasm.fp_pos_ptr(this.statePtr), vertCount * 3),
+      this._f32(this.wasm.fp_norm_ptr(this.statePtr), vertCount * 3),
+      this._f32(this.wasm.fp_rgba_ptr(this.statePtr), vertCount * 4),
+      this._u32(this.wasm.fp_idx_ptr(this.statePtr), idxCount),
+      this._f32(this.wasm.fp_edge_ptr(this.statePtr), edgeVertCount * 3),
+      vertCount, idxCount, edgeVertCount
+    );
+    this._refreshUI();
+  }
+
+  async handleMcpJsonRpc(reqObj) {
+    if (this.mcpEndpoint !== "wasm") {
+      const res = await fetch(this.mcpEndpoint, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(reqObj),
+      });
+      return await res.json();
+    }
+    const id = reqObj.id ?? 1;
+    const m = reqObj.method;
+    if (m === "initialize") {
+      return { jsonrpc: "2.0", id, result: { protocolVersion: "2025-03-26", serverInfo: { name: "flint-pascal-mcp", version: "1.0.0" }, capabilities: { tools: {}, resources: {} } } };
+    }
+    if (m === "tools/list") {
+      return { jsonrpc: "2.0", id, result: { tools: ["bim.scene_summary", "bim.list_nodes", "bim.create_node", "bim.update_node", "bim.delete_node", "bim.undo", "bim.redo", "bim.extract_scan_to_bim", "bim.validate", "bim.resolve_clashes", "bim.export_ifc", "bim.export_glb"] } };
+    }
+    if (m === "tools/call") {
+      const name = reqObj.params?.name;
+      const a = reqObj.params?.arguments || {};
+      let payload = {};
+      if (name === "bim.scene_summary") {
+        payload = { project: this.auth.project, active_nodes: this.auth.activeNodes().length, provenance: this.auth.provenanceCounts(), scan_points: this.wasm.fp_scan_pt_count(this.statePtr), diagnostics: this.auth.diags.length };
+      } else if (name === "bim.list_nodes") {
+        payload = { nodes: this.auth.activeNodes().filter((n) => (!a.kind || n.kind === a.kind) && (!a.provenance || n.provenance === a.provenance)) };
+      } else if (name === "bim.create_node") {
+        const nd = this.auth.createNode(a, a.author || "agent:mcp", "mcp_create");
+        this.syncToWasmAndRender();
+        payload = { created_id: nd.id, kind: nd.kind, provenance: nd.provenance };
+      } else if (name === "bim.update_node") {
+        const nd = this.auth.updateNode(a.id, a, a.author || "agent:mcp", "mcp_update");
+        this.syncToWasmAndRender();
+        payload = nd ? { updated_id: nd.id } : { error: "not found" };
+      } else if (name === "bim.delete_node") {
+        const ok = this.auth.deleteNode(a.id, a.author || "agent:mcp", "mcp_delete");
+        this.syncToWasmAndRender();
+        payload = { deleted: ok };
+      } else if (name === "bim.undo") {
+        const ok = this.auth.undo(); this.syncToWasmAndRender(); payload = { undone: ok, cursor: this.auth.cursor };
+      } else if (name === "bim.redo") {
+        const ok = this.auth.redo(); this.syncToWasmAndRender(); payload = { redone: ok, cursor: this.auth.cursor };
+      } else if (name === "bim.extract_scan_to_bim") {
+        const c = this.runRansacScanToBim(true);
+        payload = { extracted_nodes: c, mean_rmse_mm: Number(this.ransacRmseMm.toFixed(2)), elapsed_ms: Number(this.ransacMs.toFixed(2)) };
+      } else if (name === "bim.validate") {
+        this.syncToWasmAndRender();
+        payload = { valid: this.auth.diags.filter((d) => d.severity === "ERROR").length === 0, diagnostics: this.auth.diags };
+      } else if (name === "bim.resolve_clashes") {
+        let fixed = 0;
+        for (let pass = 0; pass < 4; pass++) {
+          const clashes = this.auth.diags.filter((d) => d.code === "MEP_STRUCTURAL_CLASH");
+          if (clashes.length === 0) break;
+          const seen = new Set();
+          for (const d of clashes) {
+            if (seen.has(d.nodeA)) continue;
+            seen.add(d.nodeA);
+            const mep = this.auth.getNode(d.nodeA);
+            const st = this.auth.getNode(d.nodeB);
+            if (!mep) continue;
+            if (st && st.kind === "wall") {
+              // Trim duct/pipe span inside the wall boundary or step clear of wall plane
+              const dx = mep.x - st.x, dz = mep.z - st.z;
+              const patch = {};
+              if (Math.abs(dx) > Math.abs(dz)) {
+                patch.sx = Math.max(1.2, mep.sx - 0.9);
+                patch.x = mep.x + (dx >= 0 ? 0.35 : -0.35);
+              } else {
+                patch.z = mep.z + (dz >= 0 ? 0.65 : -0.65);
+              }
+              this.auth.updateNode(mep.id, patch, "agent:mep_resolver", "auto_reroute_wall_clash");
+            } else {
+              // Step clear laterally from column/beam
+              const dz = st && mep.z < st.z ? -0.65 : 0.65;
+              this.auth.updateNode(mep.id, { z: mep.z + dz }, "agent:mep_resolver", "auto_reroute_column_clash");
+            }
+            fixed++;
+          }
+          this.syncToWasmAndRender();
+        }
+        payload = { clashes_resolved: fixed, remaining_errors: this.auth.diags.filter((d) => d.severity === "ERROR").length };
+      } else {
+        payload = { error: `Unknown tool ${name}` };
+      }
+      return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(payload) }], isError: Boolean(payload.error) } };
+    }
+    return { jsonrpc: "2.0", id, error: { code: -32601, message: "Method not found" } };
+  }
+
+  _pickNodeAt(gx, gz) {
+    let best = null, bestD = 1.6;
+    for (const n of this.auth.activeNodes()) {
+      if (n.kind === "scan" || n.kind === "slab" || n.kind === "ceiling") continue;
+      const d = Math.hypot(gx - n.x, gz - n.z);
+      const rad = Math.max(n.sx, n.sz) * 0.55;
+      if (d <= rad && d < bestD) { bestD = d; best = n; }
+    }
+    return best;
+  }
+
+  _findNearestWall(gx, gz) {
+    let best = null, bestDist = 1.2, bestPt = [gx, gz];
+    for (const n of this.auth.activeNodes()) {
+      if (n.kind !== "wall") continue;
+      const c = Math.cos(n.yaw), s = Math.sin(n.yaw);
+      const dx = gx - n.x, dz = gz - n.z;
+      const u = dx * c + dz * s;
+      const v = -dx * s + dz * c;
+      if (Math.abs(u) <= n.sx * 0.5 && Math.abs(v) < bestDist) {
+        bestDist = Math.abs(v);
+        best = n;
+        bestPt = [n.x + u * c, n.z + u * s];
+      }
+    }
+    return best ? { wall: best, pt: bestPt } : null;
+  }
+
+  _bindControls(canvas) {
+    let draggingCam = false, panning = false, lastX = 0, lastY = 0;
+    const snap = (v) => Math.round(v * 4) / 4; // 0.25m architectural grid snap
+
+    canvas.addEventListener("pointerdown", (e) => {
+      lastX = e.clientX; lastY = e.clientY;
+      if (e.button === 2 || e.shiftKey) { panning = true; return; }
+      if (e.button === 0 && this.tool === "wall") {
+        const g = this.renderer.screenToGroundPlane(e.clientX, e.clientY, 0);
+        if (g) { this.wallDragStart = [snap(g[0]), snap(g[1])]; return; }
+      }
+      if (e.button === 0 && this.tool !== "select") {
+        const g = this.renderer.screenToGroundPlane(e.clientX, e.clientY, 0);
+        if (!g) return;
+        const sx = snap(g[0]), sz = snap(g[1]);
+        if (this.tool === "door" || this.tool === "window") {
+          const hit = this._findNearestWall(g[0], g[1]);
+          if (hit) {
+            const nd = this.auth.createNode({
+              kind: this.tool, host_id: hit.wall.id, provenance: "proposed",
+              x: hit.pt[0], y: this.tool === "window" ? 0.95 : 0.0, z: hit.pt[1], yaw: hit.wall.yaw,
+            }, "human", `place_${this.tool}`);
+            this.auth.selectedId = nd.id;
+            this.syncToWasmAndRender();
+            this._logMcp("Human", `Cut ${this.tool} #${nd.id} into ${hit.wall.name}`);
+            return;
+          }
+        }
+        const yOff = this.tool === "roof" ? 3.25 : this.tool === "solar_panel" ? 4.1 : this.tool === "duct_segment" ? 2.75 : this.tool === "pipe_segment" ? 2.45 : 0.0;
+        const nd = this.auth.createNode({ kind: this.tool, provenance: "proposed", x: sx, y: yOff, z: sz }, "human", `place_${this.tool}`);
+        this.auth.selectedId = nd.id;
+        this.syncToWasmAndRender();
+        this._logMcp("Human", `Placed ${this.tool} #${nd.id} at (${sx}, ${yOff}, ${sz})`);
+        return;
+      }
+      if (e.button === 0 && this.tool === "select") {
+        this._downPos = [e.clientX, e.clientY];
+        draggingCam = true;
+      }
+    });
+
+    window.addEventListener("pointermove", (e) => {
+      const dx = e.clientX - lastX, dy = e.clientY - lastY;
+      lastX = e.clientX; lastY = e.clientY;
+      if (this.wallDragStart) {
+        const g = this.renderer.screenToGroundPlane(e.clientX, e.clientY, 0);
+        if (g) this.renderer.setPreviewWall(this.wallDragStart, [snap(g[0]), snap(g[1])]);
+        return;
+      }
+      if (panning) {
+        const s = this.renderer.camera.dist * 0.0018;
+        const c = Math.cos(this.renderer.camera.yaw), sn = Math.sin(this.renderer.camera.yaw);
+        this.renderer.camera.target[0] -= (dx * c + dy * sn) * s;
+        this.renderer.camera.target[2] -= (-dx * sn + dy * c) * s;
+      } else if (draggingCam) {
+        this.renderer.camera.yaw -= dx * 0.007;
+        this.renderer.camera.pitch = Math.max(0.08, Math.min(1.48, this.renderer.camera.pitch + dy * 0.007));
+      }
+    });
+
+    window.addEventListener("pointerup", (e) => {
+      if (this.wallDragStart) {
+        const g = this.renderer.screenToGroundPlane(e.clientX, e.clientY, 0);
+        this.renderer.setPreviewWall(null, null);
+        if (g) {
+          const p0 = this.wallDragStart, p1 = [snap(g[0]), snap(g[1])];
+          const len = Math.hypot(p1[0] - p0[0], p1[1] - p0[1]);
+          if (len >= 0.5) {
+            const nd = this.auth.createNode({
+              kind: "wall", provenance: "proposed",
+              x: (p0[0] + p1[0]) * 0.5, y: 0.0, z: (p0[1] + p1[1]) * 0.5,
+              yaw: Math.atan2(p1[1] - p0[1], p1[0] - p0[0]), sx: len, sy: 3.2, sz: 0.2,
+            }, "human", "draw_wall");
+            this.auth.selectedId = nd.id;
+            this.syncToWasmAndRender();
+            this._logMcp("Human", `Drew wall #${nd.id} (${len.toFixed(2)} m)`);
+          }
+        }
+        this.wallDragStart = null;
+        return;
+      }
+      if (draggingCam && this._downPos && Math.hypot(e.clientX - this._downPos[0], e.clientY - this._downPos[1]) < 5) {
+        const g = this.renderer.screenToGroundPlane(e.clientX, e.clientY, 0.8);
+        if (g) {
+          const picked = this._pickNodeAt(g[0], g[1]);
+          this.auth.selectedId = picked ? picked.id : -1;
+          this.syncToWasmAndRender();
+        }
+      }
+      draggingCam = false; panning = false;
+    });
+
+    canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+    canvas.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      this.renderer.camera.dist = Math.max(3.5, Math.min(48, this.renderer.camera.dist * (1 + e.deltaY * 0.001)));
+    }, { passive: false });
+
+    // Toolbar buttons
+    document.querySelectorAll("[data-tool]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this.tool = btn.dataset.tool;
+        document.querySelectorAll("[data-tool]").forEach((b) => b.classList.toggle("active", b === btn));
+      });
+    });
+    document.querySelectorAll("[data-cam]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this.renderer.camera.mode = btn.dataset.cam;
+        document.querySelectorAll("[data-cam]").forEach((b) => b.classList.toggle("active", b === btn));
+      });
+    });
+    document.querySelectorAll("[data-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this.renderMode = Number(btn.dataset.mode);
+        document.querySelectorAll("[data-mode]").forEach((b) => b.classList.toggle("active", b === btn));
+        this.syncToWasmAndRender();
+      });
+    });
+
+    document.getElementById("btn-scan-toggle").addEventListener("click", (e) => {
+      this.renderer.showScan = !this.renderer.showScan;
+      e.currentTarget.classList.toggle("active", this.renderer.showScan);
+    });
+    document.getElementById("btn-edges-toggle").addEventListener("click", (e) => {
+      this.renderer.showEdges = !this.renderer.showEdges;
+      e.currentTarget.classList.toggle("active", this.renderer.showEdges);
+    });
+    document.getElementById("slider-section").addEventListener("input", (e) => {
+      this.sectionCutY = Number(e.target.value);
+      document.getElementById("val-section").textContent = this.sectionCutY >= 7.9 ? "OFF" : `${this.sectionCutY.toFixed(1)}m`;
+      this.syncToWasmAndRender();
+    });
+    document.getElementById("btn-undo").addEventListener("click", () => { if (this.auth.undo()) this.syncToWasmAndRender(); });
+    document.getElementById("btn-redo").addEventListener("click", () => { if (this.auth.redo()) this.syncToWasmAndRender(); });
+    document.getElementById("btn-ransac").addEventListener("click", () => this.runRansacScanToBim(true));
+    document.getElementById("btn-resolve-clash").addEventListener("click", async () => {
+      const r = await this.handleMcpJsonRpc({ jsonrpc: "2.0", id: Date.now(), method: "tools/call", params: { name: "bim.resolve_clashes", arguments: {} } });
+      this._logMcp("MCP bim.resolve_clashes", r.result.content[0].text);
+    });
+    document.getElementById("btn-mcp-run").addEventListener("click", async () => {
+      const box = document.getElementById("mcp-input");
+      try {
+        const req = JSON.parse(box.value);
+        const resp = await this.handleMcpJsonRpc(req);
+        this._logMcp(`MCP ${req.method}`, JSON.stringify(resp));
+      } catch (err) {
+        this._logMcp("MCP Error", String(err));
+      }
+    });
+    document.getElementById("btn-export-glb").addEventListener("click", () => this._downloadGlb());
+    document.getElementById("btn-export-ifc").addEventListener("click", () => this._downloadIfc());
+    document.getElementById("btn-export-json").addEventListener("click", () => this._downloadText("flint_pascal_scene.json", JSON.stringify({ project: this.auth.project, nodes: this.auth.activeNodes() }, null, 2), "application/json"));
+  }
+
+  _downloadText(filename, text, mime) {
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([text], { type: mime }));
+    a.download = filename; a.click();
+  }
+
+  _downloadGlb() {
+    const vc = this.wasm.fp_vert_count(this.statePtr);
+    const ic = this.wasm.fp_idx_count(this.statePtr);
+    const pos = this._f32(this.wasm.fp_pos_ptr(this.statePtr), vc * 3);
+    const norm = this._f32(this.wasm.fp_norm_ptr(this.statePtr), vc * 3);
+    const idx = this._u32(this.wasm.fp_idx_ptr(this.statePtr), ic);
+    const col3 = new Float32Array(vc * 3);
+    const rgba = this._f32(this.wasm.fp_rgba_ptr(this.statePtr), vc * 4);
+    for (let i = 0; i < vc; i++) { col3[i*3] = rgba[i*4]; col3[i*3+1] = rgba[i*4+1]; col3[i*3+2] = rgba[i*4+2]; }
+    const posB = pos.byteLength, nrmB = norm.byteLength, colB = col3.byteLength, idxB = idx.byteLength;
+    const binLen = (posB + nrmB + colB + idxB + 3) & ~3;
+    const json = JSON.stringify({
+      asset: { version: "2.0", generator: "Flint Pascal Scan-to-BIM WASM" },
+      scene: 0, scenes: [{ nodes: [0] }], nodes: [{ mesh: 0, name: "FlintBimScene" }],
+      meshes: [{ primitives: [{ attributes: { POSITION: 0, NORMAL: 1, COLOR_0: 2 }, indices: 3 }] }],
+      buffers: [{ byteLength: binLen }],
+      bufferViews: [
+        { buffer: 0, byteOffset: 0, byteLength: posB, target: 34962 },
+        { buffer: 0, byteOffset: posB, byteLength: nrmB, target: 34962 },
+        { buffer: 0, byteOffset: posB + nrmB, byteLength: colB, target: 34962 },
+        { buffer: 0, byteOffset: posB + nrmB + colB, byteLength: idxB, target: 34963 },
+      ],
+      accessors: [
+        { bufferView: 0, componentType: 5126, count: vc, type: "VEC3" },
+        { bufferView: 1, componentType: 5126, count: vc, type: "VEC3" },
+        { bufferView: 2, componentType: 5126, count: vc, type: "VEC3" },
+        { bufferView: 3, componentType: 5125, count: ic, type: "SCALAR" },
+      ],
+    });
+    const jb = new TextEncoder().encode(json);
+    const jLen = (jb.length + 3) & ~3;
+    const total = 12 + 8 + jLen + 8 + binLen;
+    const out = new Uint8Array(total);
+    const dv = new DataView(out.buffer);
+    dv.setUint32(0, 0x46546c67, true); dv.setUint32(4, 2, true); dv.setUint32(8, total, true);
+    dv.setUint32(12, jLen, true); dv.setUint32(16, 0x4e4f534a, true);
+    out.set(jb, 20); for (let i = jb.length; i < jLen; i++) out[20 + i] = 0x20;
+    const binOff = 20 + jLen;
+    dv.setUint32(binOff, binLen, true); dv.setUint32(binOff + 4, 0x004e4942, true);
+    let p = binOff + 8;
+    out.set(new Uint8Array(pos.buffer, pos.byteOffset, posB), p); p += posB;
+    out.set(new Uint8Array(norm.buffer, norm.byteOffset, nrmB), p); p += nrmB;
+    out.set(new Uint8Array(col3.buffer, col3.byteOffset, colB), p); p += colB;
+    out.set(new Uint8Array(idx.buffer, idx.byteOffset, idxB), p);
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([out], { type: "model/gltf-binary" }));
+    a.download = "flint_pascal_bim.glb"; a.click();
+    this._logMcp("Export", `Downloaded Binary GLB (${(total / 1024).toFixed(1)} KiB, ${vc} verts, ${ic / 3} tris)`);
+  }
+
+  _downloadIfc() {
+    let s = `ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('ViewDefinition [ReferenceView_V1.2]'),'2;1');\nFILE_NAME('flint_pascal_bim.ifc','2026-12-22T00:00:00',('Flint BIM'),('Flint Engine v5'),'Flint Mojo WASM','Flint','');\nFILE_SCHEMA(('IFC4X3_ADD2'));\nENDSEC;\nDATA;\n#1=IFCPROJECT('0FLINT_PROJ_01',$,'${this.auth.project}',$,$,$,$,$,$);\n#2=IFCDIRECTION((0.,0.,1.));\n#3=IFCDIRECTION((1.,0.,0.));\n`;
+    let eid = 10;
+    for (const n of this.auth.activeNodes()) {
+      const ent = n.kind === "wall" ? "IFCWALL" : n.kind === "slab" ? "IFCSLAB" : n.kind === "roof" ? "IFCROOF" : n.kind === "door" ? "IFCDOOR" : n.kind === "window" ? "IFCWINDOW" : n.kind === "column" ? "IFCCOLUMN" : n.kind === "stair" ? "IFCSTAIR" : n.kind === "duct_segment" ? "IFCDUCTSEGMENT" : n.kind === "pipe_segment" ? "IFCPIPESEGMENT" : n.kind === "solar_panel" ? "IFCSOLARDEVICE" : "IFCBUILDINGELEMENTPROXY";
+      s += `#${eid}=IFCCARTESIANPOINT((${n.x.toFixed(3)},${n.z.toFixed(3)},${n.y.toFixed(3)}));\n#${eid+1}=IFCAXIS2PLACEMENT3D(#${eid},#2,#3);\n#${eid+2}=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,${n.sx.toFixed(3)},${n.sz.toFixed(3)});\n#${eid+3}=IFCEXTRUDEDAREASOLID(#${eid+2},#${eid+1},#2,${n.sy.toFixed(3)});\n#${eid+4}=IFCPRODUCTDEFINITIONSHAPE($,$,(#${eid+3}));\n#${eid+5}=${ent}('FLINT_${n.id}',$,'${n.name}','${n.provenance}:${n.material}',$,#${eid+1},#${eid+4},$);\n#${eid+6}=IFCPROPERTYSINGLEVALUE('FlintProvenance',$,IFCLABEL('${n.provenance}'),$);\n#${eid+7}=IFCPROPERTYSET('PSET_${n.id}',$,'Pset_FlintProvenance',$,(#${eid+6}));\n`;
+      eid += 9;
+    }
+    s += "ENDSEC;\nEND-ISO-10303-21;\n";
+    this._downloadText("flint_pascal_bim.ifc", s, "text/plain");
+    this._logMcp("Export", `Downloaded IFC4X3 STEP (${(s.length / 1024).toFixed(1)} KiB)`);
+  }
+
+  _logMcp(tag, msg) {
+    const log = document.getElementById("mcp-log");
+    const el = document.createElement("div");
+    el.className = "log-line";
+    el.innerHTML = `<span class="log-tag">${tag}</span> ${msg.replace(/</g, "&lt;")}`;
+    log.prepend(el);
+  }
+
+  _refreshUI() {
+    const active = this.auth.activeNodes();
+    const prov = this.auth.provenanceCounts();
+    const tris = this.wasm.fp_idx_count(this.statePtr) / 3;
+    document.getElementById("stat-backend").textContent = `${this.renderer.backend} · Mojo WASM ${(this.wasmBytes / 1024).toFixed(1)} KiB`;
+    document.getElementById("stat-geom").textContent = `${active.length} nodes · ${tris | 0} tris · ${this.renderer.scanPtCount} scan pts · ${this.lastWasmMs.toFixed(2)} ms`;
+    document.getElementById("prov-measured").textContent = prov.measured;
+    document.getElementById("prov-inferred").textContent = prov.inferred;
+    document.getElementById("prov-proposed").textContent = prov.proposed;
+
+    // Outliner list
+    const list = document.getElementById("node-list");
+    list.innerHTML = "";
+    for (const n of active) {
+      const row = document.createElement("div");
+      row.className = `node-row${n.id === this.auth.selectedId ? " sel" : ""}`;
+      row.innerHTML = `<span class="dot prov-${n.provenance}"></span><span class="n-name">${n.name}</span><span class="n-kind">${n.kind}</span>`;
+      row.onclick = () => { this.auth.selectedId = n.id; this.syncToWasmAndRender(); };
+      list.appendChild(row);
+    }
+
+    // Inspector
+    const insp = document.getElementById("inspector-body");
+    const sel = this.auth.getNode(this.auth.selectedId);
+    if (!sel) {
+      insp.innerHTML = `<div class="muted">Click any node in 3D or the outliner to inspect dimensions, promote provenance, or delete.</div>`;
+    } else {
+      insp.innerHTML = `
+        <div class="insp-head"><strong>${sel.name}</strong><span class="badge prov-${sel.provenance}">${sel.provenance}</span></div>
+        <div class="insp-grid">
+          <label>X <input type="number" step="0.1" id="in-x" value="${sel.x.toFixed(2)}"></label>
+          <label>Y <input type="number" step="0.1" id="in-y" value="${sel.y.toFixed(2)}"></label>
+          <label>Z <input type="number" step="0.1" id="in-z" value="${sel.z.toFixed(2)}"></label>
+          <label>Len <input type="number" step="0.1" id="in-sx" value="${sel.sx.toFixed(2)}"></label>
+          <label>Hgt <input type="number" step="0.1" id="in-sy" value="${sel.sy.toFixed(2)}"></label>
+          <label>Thk <input type="number" step="0.05" id="in-sz" value="${sel.sz.toFixed(2)}"></label>
+        </div>
+        <div class="insp-meta">Author: <code>${sel.author}</code> · Host: <code>${sel.host_id}</code> · RMSE: <code>${(sel.rmse_m * 1000).toFixed(1)} mm</code></div>
+        <div class="insp-actions">
+          <button id="btn-apply-insp" class="btn-sm primary">Apply</button>
+          <button id="btn-promote" class="btn-sm">Verify -> Measured</button>
+          <button id="btn-del-node" class="btn-sm danger">Delete</button>
+        </div>`;
+      document.getElementById("btn-apply-insp").onclick = () => {
+        this.auth.updateNode(sel.id, {
+          x: Number(document.getElementById("in-x").value),
+          y: Number(document.getElementById("in-y").value),
+          z: Number(document.getElementById("in-z").value),
+          sx: Number(document.getElementById("in-sx").value),
+          sy: Number(document.getElementById("in-sy").value),
+          sz: Number(document.getElementById("in-sz").value),
+        }, "human", "inspector_edit");
+        this.syncToWasmAndRender();
+      };
+      document.getElementById("btn-promote").onclick = () => {
+        this.auth.updateNode(sel.id, { provenance: "measured", rmse_m: 0.0 }, "human", "promote_verified");
+        this.syncToWasmAndRender();
+      };
+      document.getElementById("btn-del-node").onclick = () => {
+        this.auth.deleteNode(sel.id, "human", "inspector_delete");
+        this.syncToWasmAndRender();
+      };
+    }
+
+    // Diagnostics
+    const dBox = document.getElementById("diag-list");
+    if (this.auth.diags.length === 0) {
+      dBox.innerHTML = `<div class="diag-ok">0 clashes · 0 IBC/host errors · All elements verified</div>`;
+    } else {
+      dBox.innerHTML = this.auth.diags.map((d) => `<div class="diag-row diag-${d.severity.toLowerCase()}"><strong>${d.code}</strong> #${d.nodeA}${d.nodeB > 0 ? " ↔ #" + d.nodeB : ""}: ${d.message}</div>`).join("");
+    }
+  }
+
+  _renderLoop() {
+    this.renderer.render();
+    requestAnimationFrame(() => this._renderLoop());
+  }
+}
+
+window.__flintPascal = new FlintPascalApp();
+window.__flintPascal.boot();

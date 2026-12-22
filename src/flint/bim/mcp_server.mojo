@@ -27,12 +27,16 @@ from flint.bim.graph import (
     provenance_from_name,
     provenance_name,
 )
+from flint.bim.geom_builder import (
+    export_bim_glb,
+    export_bim_obj_detailed,
+    export_bim_stl,
+    export_ifc4_step_geom,
+)
 from flint.bim.scan_to_bim import (
     DIAG_ERROR,
     DIAG_WARNING,
-    export_bim_obj,
-    export_ifc4_step,
-    extract_building_from_scan,
+    extract_building_ransac,
     ingest_point_cloud_scan,
     validate_bim_graph,
 )
@@ -326,7 +330,7 @@ struct FlintBimMcpServer(Movable):
 
         if name == "bim.extract_scan_to_bim":
             var sid = doc.integer(doc.object_get(args, "scan_node_id"), -1) if args >= 0 else -1
-            var rep = extract_building_from_scan(self.auth, sid)
+            var rep = extract_building_ransac(self.auth, sid)
             var payload = (
                 '{"scan_node_id":' + String(rep.scan_node_id)
                 + ',"level_id":' + String(rep.level_id)
@@ -363,7 +367,7 @@ struct FlintBimMcpServer(Movable):
             return _tool_result_text(payload)
 
         if name == "bim.export_ifc":
-            var step = export_ifc4_step(self.auth)
+            var step = export_ifc4_step_geom(self.auth)
             var path = doc.text(doc.object_get(args, "path"), "") if args >= 0 else String("")
             if path.byte_length() > 0:
                 var raw = _str_to_bytes(step)
@@ -372,13 +376,27 @@ struct FlintBimMcpServer(Movable):
             return _tool_result_text(step)
 
         if name == "bim.export_obj":
-            var obj = export_bim_obj(self.auth)
+            var obj = export_bim_obj_detailed(self.auth)
             var path = doc.text(doc.object_get(args, "path"), "") if args >= 0 else String("")
             if path.byte_length() > 0:
                 var raw = _str_to_bytes(obj)
                 _ = write_bytes(path, raw)
                 return _tool_result_text('{"exported_path":"' + _esc(path) + '","bytes":' + String(obj.byte_length()) + '}')
             return _tool_result_text(obj)
+
+        if name == "bim.export_glb":
+            var path = doc.text(doc.object_get(args, "path"), "flint_bim_scene.glb") if args >= 0 else String("flint_bim_scene.glb")
+            var glb = export_bim_glb(self.auth, False)
+            var n_bytes = len(glb)
+            _ = write_bytes(path, glb)
+            return _tool_result_text('{"exported_path":"' + _esc(path) + '","bytes":' + String(n_bytes) + '}')
+
+        if name == "bim.export_stl":
+            var path = doc.text(doc.object_get(args, "path"), "flint_bim_scene.stl") if args >= 0 else String("flint_bim_scene.stl")
+            var stl = export_bim_stl(self.auth)
+            var n_bytes = len(stl)
+            _ = write_bytes(path, stl)
+            return _tool_result_text('{"exported_path":"' + _esc(path) + '","bytes":' + String(n_bytes) + '}')
 
         if name == "bim.save_project":
             var path = doc.text(doc.object_get(args, "path"), "flint_bim_scene.json") if args >= 0 else String("flint_bim_scene.json")
@@ -415,8 +433,10 @@ def _tools_manifest_json() -> String:
         + '{"name":"bim.extract_scan_to_bim","description":"Infer floor slab, ceiling, walls, and columns over a NODE_SCAN layer"},'
         + '{"name":"bim.validate","description":"Run IBC headroom/door, opening-host, MEP-structural clash, and scan-drift checks"},'
         + '{"name":"bim.measure","description":"Compute metric 3D distance and AABB volumes between two nodes"},'
-        + '{"name":"bim.export_ifc","description":"Export building graph as ISO-10303-21 IFC4X3 STEP with Pset_FlintProvenance"},'
-        + '{"name":"bim.export_obj","description":"Export 3D Wavefront OBJ mesh"},'
+        + '{"name":"bim.export_ifc","description":"Export building graph as ISO-10303-21 IFC4X3 STEP with IFCEXTRUDEDAREASOLID & Pset_FlintProvenance"},'
+        + '{"name":"bim.export_obj","description":"Export true boolean-cut 3D Wavefront OBJ mesh"},'
+        + '{"name":"bim.export_glb","description":"Export Binary glTF 2.0 (.glb) 3D mesh with PBR normals & vertex colors"},'
+        + '{"name":"bim.export_stl","description":"Export Binary STL 3D mesh"},'
         + '{"name":"bim.save_project","description":"Persist local-first building graph JSON to disk"}'
         + ']}'
     )

@@ -14,4 +14,5 @@ build/
 saves/
 dist/
 .flint/
+.netlify/
 src/flint/core/build_stamp.mojo

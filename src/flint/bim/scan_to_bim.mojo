@@ -13,7 +13,7 @@ Bridges `flint.ml.map_anything_net` (MAX 26.8 GPU metric 3D reconstruction) dire
 """
 
 from std.collections import List
-from std.math import abs, cos, max, min, sin, sqrt
+from std.math import abs, atan2, cos, max, min, sin, sqrt
 from flint.bim.graph import (
     BimAabb,
     BimNode,
@@ -457,6 +457,263 @@ def extract_building_from_scan(
         ceiling_y=ceil_y,
         mean_wall_rmse_m=mean_rmse,
         points_analyzed=n,
+    )
+
+
+def extract_building_ransac(
+    mut auth: BimSceneAuthority,
+    scan_node_id: Int,
+    max_walls: Int = 12,
+    inlier_tol: Float32 = 0.08,
+    min_wall_points: Int = 24,
+    wall_thickness: Float32 = 0.20,
+    author: String = "agent:ransac_scan_to_bim",
+) -> ScanExtractionReport:
+    """Multi-room, arbitrary-angle iterative 2D RANSAC Scan-to-BIM + scan-hole opening detector.
+
+    Extracts perimeter & interior partition walls at ANY angle (non-Manhattan supported),
+    detects doorway/window voids along each wall from point-density gaps, and fits floor/ceiling
+    slabs with `PROVENANCE_INFERRED` linked to `scan_node_id`.
+    """
+    var layer_idx = auth.find_scan_layer_idx(scan_node_id)
+    var empty_w = List[Int]()
+    var empty_c = List[Int]()
+    if layer_idx < 0:
+        return ScanExtractionReport(scan_node_id, -1, -1, -1, -1, -1, empty_w^, empty_c^, 0.0, 0.0, 0.0, 0)
+
+    var n = auth.scan_layers[layer_idx].num_points()
+    if n < 24:
+        return extract_building_from_scan(auth, scan_node_id, 0.14, wall_thickness, author)
+
+    var min_x: Float32 = 1e9; var max_x: Float32 = -1e9
+    var min_y: Float32 = 1e9; var max_y: Float32 = -1e9
+    var min_z: Float32 = 1e9; var max_z: Float32 = -1e9
+    for i in range(n):
+        var px = auth.scan_layers[layer_idx].points_xyz[i * 3 + 0]
+        var py = auth.scan_layers[layer_idx].points_xyz[i * 3 + 1]
+        var pz = auth.scan_layers[layer_idx].points_xyz[i * 3 + 2]
+        min_x = min(min_x, px); max_x = max(max_x, px)
+        min_y = min(min_y, py); max_y = max(max_y, py)
+        min_z = min(min_z, pz); max_z = max(max_z, pz)
+
+    # Elevation histogram for floor & ceiling planes
+    var bins = 64
+    var span_y = max(max_y - min_y, Float32(0.2))
+    var hist = List[Int](length=bins, fill=0)
+    for i in range(n):
+        var py = auth.scan_layers[layer_idx].points_xyz[i * 3 + 1]
+        var b = min(max(Int(((py - min_y) / span_y) * Float32(bins - 1)), 0), bins - 1)
+        hist[b] += 1
+    var floor_bin = 0; var fc = -1
+    for b in range(bins // 3):
+        if hist[b] > fc:
+            fc = hist[b]; floor_bin = b
+    var ceil_bin = bins - 1; var cc = -1
+    for b in range((2 * bins) // 3, bins):
+        if hist[b] > cc:
+            cc = hist[b]; ceil_bin = b
+    var floor_y = min_y + (Float32(floor_bin) + Float32(0.5)) / Float32(bins) * span_y
+    var ceil_y = min_y + (Float32(ceil_bin) + Float32(0.5)) / Float32(bins) * span_y
+    var clear_h = max(ceil_y - floor_y, Float32(2.4))
+
+    var cx = Float32(0.5) * (min_x + max_x)
+    var cz = Float32(0.5) * (min_z + max_z)
+    var wx_span = max(max_x - min_x, Float32(1.0))
+    var wz_span = max(max_z - min_z, Float32(1.0))
+
+    var site_id = auth.create_node(
+        NODE_SITE, "Scanned Site", x=cx, y=floor_y, z=cz,
+        size_x=wx_span + 2.0, size_y=0.1, size_z=wz_span + 2.0,
+        provenance=PROVENANCE_INFERRED, confidence=0.95, author=author,
+        scan_ref_id=scan_node_id, material="terrain", reason="ransac_scan_to_bim",
+    )
+    var bldg_id = auth.create_node(
+        NODE_BUILDING, "Scanned Building", parent_id=site_id,
+        x=cx, y=floor_y, z=cz, size_x=wx_span, size_y=clear_h, size_z=wz_span,
+        provenance=PROVENANCE_INFERRED, confidence=0.93, author=author,
+        scan_ref_id=scan_node_id, material="structure", reason="ransac_scan_to_bim",
+    )
+    var level_id = auth.create_node(
+        NODE_LEVEL, "Level 01 (RANSAC)", parent_id=bldg_id,
+        x=cx, y=floor_y, z=cz, size_x=wx_span, size_y=clear_h, size_z=wz_span,
+        provenance=PROVENANCE_INFERRED, confidence=0.94, author=author,
+        scan_ref_id=scan_node_id, material="level", reason="ransac_scan_to_bim",
+    )
+    var slab_id = auth.create_node(
+        NODE_SLAB, "Floor Slab L01", parent_id=level_id, level_id=level_id,
+        x=cx, y=floor_y - Float32(0.20), z=cz, size_x=wx_span, size_y=0.20, size_z=wz_span,
+        provenance=PROVENANCE_INFERRED, confidence=0.95, author=author,
+        scan_ref_id=scan_node_id, scan_rmse_m=0.010, material="concrete", reason="ransac_scan_to_bim",
+    )
+    var ceil_id = auth.create_node(
+        NODE_CEILING, "Ceiling L01", parent_id=level_id, level_id=level_id,
+        x=cx, y=ceil_y, z=cz, size_x=wx_span, size_y=0.15, size_z=wz_span,
+        provenance=PROVENANCE_INFERRED, confidence=0.92, author=author,
+        scan_ref_id=scan_node_id, scan_rmse_m=0.014, material="gypsum", reason="ransac_scan_to_bim",
+    )
+
+    # Collect mid-height wall candidate points (x, y, z)
+    var y_lo = floor_y + Float32(0.18) * clear_h
+    var y_hi = floor_y + Float32(0.82) * clear_h
+    var cand_x = List[Float32]()
+    var cand_y = List[Float32]()
+    var cand_z = List[Float32]()
+    for i in range(n):
+        var py = auth.scan_layers[layer_idx].points_xyz[i * 3 + 1]
+        if py >= y_lo and py <= y_hi:
+            cand_x.append(auth.scan_layers[layer_idx].points_xyz[i * 3 + 0])
+            cand_y.append(py)
+            cand_z.append(auth.scan_layers[layer_idx].points_xyz[i * 3 + 2])
+
+    var m = len(cand_x)
+    var used = List[UInt8](length=m, fill=UInt8(0))
+    var wall_ids = List[Int]()
+    var sum_rmse: Float32 = 0.0
+    var rng_state: UInt64 = 0x517CC1B727220A95
+
+    for w_iter in range(max_walls):
+        # Gather remaining indices
+        var rem = List[Int]()
+        for i in range(m):
+            if used[i] == 0:
+                rem.append(i)
+        var rn = len(rem)
+        if rn < min_wall_points:
+            break
+
+        # Deterministic 2D RANSAC over 120 pair hypotheses
+        var best_cnt = 0
+        var best_nx: Float32 = 0.0; var best_nz: Float32 = 1.0; var best_d: Float32 = 0.0
+        for _ in range(120):
+            rng_state = rng_state * UInt64(6364136223846793005) + UInt64(1442695040888963407)
+            var ia = rem[Int((rng_state >> 16) % UInt64(rn))]
+            rng_state = rng_state * UInt64(6364136223846793005) + UInt64(1442695040888963407)
+            var ib = rem[Int((rng_state >> 16) % UInt64(rn))]
+            var dx = cand_x[ib] - cand_x[ia]
+            var dz = cand_z[ib] - cand_z[ia]
+            var ln = sqrt(dx * dx + dz * dz)
+            if ln < 0.25:
+                continue
+            var nx = -dz / ln
+            var nz = dx / ln
+            var d_off = nx * cand_x[ia] + nz * cand_z[ia]
+            var cnt = 0
+            for k in range(rn):
+                var idx = rem[k]
+                if abs(nx * cand_x[idx] + nz * cand_z[idx] - d_off) <= inlier_tol:
+                    cnt += 1
+            if cnt > best_cnt:
+                best_cnt = cnt
+                best_nx = nx; best_nz = nz; best_d = d_off
+
+        if best_cnt < min_wall_points:
+            break
+
+        # Tangent unit vector along wall: (tx, tz) = (best_nz, -best_nx)
+        var tx = best_nz
+        var tz = -best_nx
+        var min_u: Float32 = 1e9; var max_u: Float32 = -1e9
+        var r2_sum: Float64 = 0.0
+        var inlier_u = List[Float32]()
+        var inlier_y = List[Float32]()
+        for k in range(rn):
+            var idx = rem[k]
+            var err = best_nx * cand_x[idx] + best_nz * cand_z[idx] - best_d
+            if abs(err) <= inlier_tol:
+                used[idx] = UInt8(1)
+                r2_sum += Float64(err) * Float64(err)
+                var u = tx * cand_x[idx] + tz * cand_z[idx]
+                inlier_u.append(u)
+                inlier_y.append(cand_y[idx])
+                min_u = min(min_u, u); max_u = max(max_u, u)
+
+        var w_len = max_u - min_u
+        if w_len < 0.7:
+            continue
+        var u_mid = Float32(0.5) * (min_u + max_u)
+        var wx = best_nx * best_d + tx * u_mid
+        var wz = best_nz * best_d + tz * u_mid
+        var yaw = atan2(tz, tx)
+        var rmse = Float32(sqrt(r2_sum / Float64(max(len(inlier_u), 1))))
+        sum_rmse += rmse
+
+        var wid = auth.create_node(
+            NODE_WALL, "Wall R-" + String(w_iter + 1) + " (RANSAC)",
+            parent_id=level_id, level_id=level_id,
+            x=wx, y=floor_y, z=wz, yaw_rad=yaw,
+            size_x=w_len, size_y=clear_h, size_z=wall_thickness,
+            provenance=PROVENANCE_INFERRED, confidence=0.92, author=author,
+            scan_ref_id=scan_node_id, scan_rmse_m=rmse, material="brick",
+            tags="ransac,inferred", reason="ransac_wall_fit",
+        )
+        wall_ids.append(wid)
+
+        # Scan-hole opening detector along wall length (bin width ~0.25m)
+        var n_bins = max(Int(w_len / Float32(0.25)), 4)
+        var low_hits = List[Int](length=n_bins, fill=0)
+        var mid_hits = List[Int](length=n_bins, fill=0)
+        for ii in range(len(inlier_u)):
+            var b = min(max(Int(((inlier_u[ii] - min_u) / w_len) * Float32(n_bins)), 0), n_bins - 1)
+            if inlier_y[ii] < floor_y + Float32(1.0):
+                low_hits[b] += 1
+            elif inlier_y[ii] < floor_y + Float32(2.1):
+                mid_hits[b] += 1
+        # Find contiguous empty-gap runs inside interior bins [1 .. n_bins-2]
+        var b = 1
+        while b < n_bins - 1:
+            if mid_hits[b] == 0:
+                var b0 = b
+                while b < n_bins - 1 and mid_hits[b] == 0:
+                    b += 1
+                var gap_w = Float32(b - b0) / Float32(n_bins) * w_len
+                if gap_w >= 0.80 and gap_w <= 2.40:
+                    var gap_u = min_u + (Float32(b0 + b) * Float32(0.5) / Float32(n_bins)) * w_len
+                    var ox = best_nx * best_d + tx * gap_u
+                    var oz = best_nz * best_d + tz * gap_u
+                    var low_sum = 0
+                    for g in range(b0, b):
+                        low_sum += low_hits[g]
+                    if low_sum == 0:
+                        _ = auth.create_node(
+                            NODE_DOOR, "Door (Scan Void)", parent_id=level_id, host_id=wid, level_id=level_id,
+                            x=ox, y=floor_y, z=oz, yaw_rad=yaw,
+                            size_x=max(gap_w, Float32(0.90)), size_y=min(Float32(2.10), clear_h - Float32(0.2)), size_z=wall_thickness,
+                            provenance=PROVENANCE_INFERRED, confidence=0.84, author=author,
+                            scan_ref_id=scan_node_id, material="oak", tags="scan_void", reason="ransac_door_void",
+                        )
+                    else:
+                        _ = auth.create_node(
+                            NODE_WINDOW, "Window (Scan Void)", parent_id=level_id, host_id=wid, level_id=level_id,
+                            x=ox, y=floor_y + Float32(0.95), z=oz, yaw_rad=yaw,
+                            size_x=gap_w, size_y=min(Float32(1.25), clear_h - Float32(1.2)), size_z=wall_thickness,
+                            provenance=PROVENANCE_INFERRED, confidence=0.82, author=author,
+                            scan_ref_id=scan_node_id, material="glass", tags="scan_void", reason="ransac_window_void",
+                        )
+            else:
+                b += 1
+
+    # Remaining dense clusters away from walls -> interior columns
+    var col_ids = List[Int]()
+    var csx: Float64 = 0.0; var csz: Float64 = 0.0; var ccnt = 0
+    for i in range(m):
+        if used[i] == 0:
+            csx += Float64(cand_x[i]); csz += Float64(cand_z[i]); ccnt += 1
+    if ccnt >= 10:
+        col_ids.append(
+            auth.create_node(
+                NODE_COLUMN, "Column C1 (RANSAC)", parent_id=level_id, level_id=level_id,
+                x=Float32(csx / Float64(ccnt)), y=floor_y, z=Float32(csz / Float64(ccnt)),
+                size_x=0.35, size_y=clear_h, size_z=0.35,
+                provenance=PROVENANCE_INFERRED, confidence=0.86, author=author,
+                scan_ref_id=scan_node_id, scan_rmse_m=0.018, material="reinforced_concrete",
+                reason="ransac_column_fit",
+            )
+        )
+
+    var mean_rmse = (sum_rmse / Float32(len(wall_ids))) if len(wall_ids) > 0 else Float32(0.0)
+    return ScanExtractionReport(
+        scan_node_id, site_id, bldg_id, level_id, slab_id, ceil_id,
+        wall_ids^, col_ids^, floor_y, ceil_y, mean_rmse, n,
     )
 
 

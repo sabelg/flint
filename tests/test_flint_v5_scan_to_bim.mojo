@@ -12,8 +12,15 @@ Verifies:
 """
 
 from std.collections import List
-from std.math import abs, sin
+from std.math import abs, cos, sin
 from std.testing import assert_equal, assert_true
+from flint.bim.geom_builder import (
+    build_bim_scene_mesh,
+    export_bim_glb,
+    export_bim_obj_detailed,
+    export_bim_stl,
+    export_ifc4_step_geom,
+)
 from flint.bim.graph import (
     BimSceneAuthority,
     NODE_COLUMN,
@@ -21,11 +28,14 @@ from flint.bim.graph import (
     NODE_DUCT_SEGMENT,
     NODE_KIND_COUNT,
     NODE_LEVEL,
+    NODE_PIPE_SEGMENT,
     NODE_ROOF,
     NODE_SCAN,
     NODE_SKYLIGHT,
     NODE_SOLAR_PANEL,
+    NODE_STAIR,
     NODE_WALL,
+    NODE_WINDOW,
     PROVENANCE_INFERRED,
     PROVENANCE_MEASURED,
     PROVENANCE_PROPOSED,
@@ -42,6 +52,7 @@ from flint.bim.scan_to_bim import (
     export_bim_obj,
     export_ifc4_step,
     extract_building_from_scan,
+    extract_building_ransac,
     ingest_map_anything_scan,
     ingest_point_cloud_scan,
     validate_bim_graph,
@@ -238,6 +249,118 @@ def test_mcp_server_and_ifc_obj_exports() raises:
     assert_true("o solar_panel_3" in obj)
 
 
+def test_boolean_geom_glb_stl_ifc_and_json_roundtrip() raises:
+    var auth = BimSceneAuthority("Flint Pascal Geom Test")
+    var w = auth.create_node(
+        NODE_WALL, "South Facade", x=0.0, y=0.0, z=2.0, size_x=6.0, size_y=3.0, size_z=0.2,
+        provenance=PROVENANCE_INFERRED, material="brick",
+    )
+    _ = auth.create_node(
+        NODE_DOOR, "Entry Door", parent_id=w, host_id=w,
+        x=-1.5, y=0.0, z=2.0, size_x=1.0, size_y=2.1, size_z=0.22,
+        provenance=PROVENANCE_PROPOSED, material="oak",
+    )
+    _ = auth.create_node(
+        NODE_WINDOW, "Picture Window", parent_id=w, host_id=w,
+        x=1.5, y=0.9, z=2.0, size_x=1.6, size_y=1.3, size_z=0.22,
+        provenance=PROVENANCE_PROPOSED, material="glazing",
+    )
+    _ = auth.create_node(
+        NODE_ROOF, "Gable Roof", x=0.0, y=3.0, z=0.0, size_x=6.4, size_y=1.2, size_z=4.4,
+        provenance=PROVENANCE_PROPOSED, material="slate",
+    )
+    _ = auth.create_node(
+        NODE_STAIR, "Main Stair", x=2.0, y=0.0, z=-1.0, size_x=1.2, size_y=3.0, size_z=3.2,
+        provenance=PROVENANCE_PROPOSED, material="timber",
+    )
+    _ = auth.create_node(
+        NODE_PIPE_SEGMENT, "Riser Pipe", x=-2.2, y=1.5, z=-1.5, size_x=2.4, size_y=0.12, size_z=0.12,
+        provenance=PROVENANCE_PROPOSED, material="copper",
+    )
+
+    # Boolean wall with 2 openings + pitched gable roof + stair + pipe yields far more triangles than 6 boxes (72 tris)
+    var mesh = build_bim_scene_mesh(auth, False)
+    assert_true(mesh.triangle_count() > 220)
+
+    # Binary GLB 2.0 header ("glTF", version 2)
+    var glb = export_bim_glb(auth, False)
+    assert_true(len(glb) > 200)
+    assert_equal(Int(glb[0]), 0x67)  # 'g'
+    assert_equal(Int(glb[1]), 0x6C)  # 'l'
+    assert_equal(Int(glb[2]), 0x54)  # 'T'
+    assert_equal(Int(glb[3]), 0x46)  # 'F'
+    assert_equal(Int(glb[4]), 2)     # version 2
+
+    # Binary STL exact length = 84 + 50 * triangle_count
+    var stl = export_bim_stl(auth)
+    assert_equal(len(stl), 84 + 50 * mesh.triangle_count())
+
+    # Detailed OBJ & IFC4X3 STEP with real solid + opening void relations
+    var obj = export_bim_obj_detailed(auth)
+    assert_true("vn " in obj)
+    assert_true("f " in obj)
+    var ifc = export_ifc4_step_geom(auth)
+    assert_true("IFCEXTRUDEDAREASOLID" in ifc)
+    assert_true("IFCRELVOIDSELEMENT" in ifc)
+    assert_true("IFCRELFILLSELEMENT" in ifc)
+    assert_true("Pset_FlintProvenance" in ifc)
+
+    # Durable local-first JSON export -> import round-trip
+    var raw_json = auth.export_graph_json()
+    var reloaded = BimSceneAuthority.import_graph_json(raw_json)
+    assert_equal(reloaded.project_name, "Flint Pascal Geom Test")
+    assert_equal(reloaded.active_node_count(), 6)
+    assert_equal(reloaded.get_node(w).value().name, "South Facade")
+    assert_equal(reloaded.get_node(w).value().provenance, PROVENANCE_INFERRED)
+
+
+def test_ransac_angled_walls_and_scan_hole_openings() raises:
+    # Synthetic multi-wall room with a 35-degree diagonal wall + a 1.1m doorway void in the north wall
+    var pts = List[Float32]()
+    var cols = List[UInt8]()
+    var confs = List[Float32]()
+    # Floor & ceiling planes
+    for ix in range(16):
+        var x = Float32(-3.0) + Float32(ix) * Float32(0.4)
+        for iz in range(12):
+            var z = Float32(-2.0) + Float32(iz) * Float32(0.36)
+            pts.append(x); pts.append(0.0); pts.append(z)
+            cols.append(UInt8(180)); cols.append(UInt8(180)); cols.append(UInt8(180)); confs.append(1.0)
+            pts.append(x); pts.append(3.0); pts.append(z)
+            cols.append(UInt8(220)); cols.append(UInt8(220)); cols.append(UInt8(220)); confs.append(1.0)
+    # North wall at z=-2.0 with doorway void x in [-0.55, 0.55], y < 2.15
+    for iy in range(1, 10):
+        var y = Float32(iy) * Float32(0.3)
+        for ix in range(25):
+            var x = Float32(-3.0) + Float32(ix) * Float32(0.25)
+            if not (x > Float32(-0.55) and x < Float32(0.55) and y < Float32(2.15)):
+                pts.append(x); pts.append(y); pts.append(-2.0)
+                cols.append(UInt8(180)); cols.append(UInt8(120)); cols.append(UInt8(100)); confs.append(1.0)
+        # Diagonal 35-degree feature wall
+        var c35 = cos(Float32(0.610865))
+        var s35 = sin(Float32(0.610865))
+        for k in range(20):
+            var u = Float32(-2.0) + Float32(k) * Float32(0.22)
+            pts.append(Float32(0.5) + u * c35)
+            pts.append(y)
+            pts.append(Float32(1.2) + u * s35)
+            cols.append(UInt8(160)); cols.append(UInt8(150)); cols.append(UInt8(140)); confs.append(1.0)
+
+    var auth = BimSceneAuthority("RANSAC Multi-Angle Test")
+    var scan_id = ingest_point_cloud_scan(auth, "Angled Room Scan", "map_anything", pts^, cols^, confs^)
+    var rep = extract_building_ransac(auth, scan_id, max_walls=6, inlier_tol=0.08, min_wall_points=20)
+    assert_true(len(rep.wall_ids) >= 2)
+    assert_true(rep.mean_wall_rmse_m < 0.04)
+    # Verify at least one non-axis-aligned wall was extracted
+    var found_angled = False
+    for i in range(len(rep.wall_ids)):
+        var wnd = auth.get_node(rep.wall_ids[i]).value().copy()
+        var ay = abs(wnd.yaw_rad)
+        if ay > 0.25 and abs(ay - Float32(1.5707963)) > 0.25 and abs(ay - Float32(3.1415926)) > 0.25:
+            found_angled = True
+    assert_true(found_angled)
+
+
 def main() raises:
     print("Running tests/test_flint_v5_scan_to_bim.mojo ...")
     test_schema_provenance_and_undo_redo()
@@ -246,4 +369,8 @@ def main() raises:
     print("  [PASS] test_map_anything_ingest_and_scan_to_bim")
     test_mcp_server_and_ifc_obj_exports()
     print("  [PASS] test_mcp_server_and_ifc_obj_exports")
+    test_boolean_geom_glb_stl_ifc_and_json_roundtrip()
+    print("  [PASS] test_boolean_geom_glb_stl_ifc_and_json_roundtrip")
+    test_ransac_angled_walls_and_scan_hole_openings()
+    print("  [PASS] test_ransac_angled_walls_and_scan_hole_openings")
     print("ALL SCAN-TO-BIM & MCP TESTS PASSED!")

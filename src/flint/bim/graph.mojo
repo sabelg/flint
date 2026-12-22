@@ -18,6 +18,7 @@ Clean-room 100% Pure Mojo 1.3 implementation inspired by `pascalorg/editor` (MIT
 
 from std.collections import Dict, List
 from std.math import abs, cos, max, min, sin, sqrt
+from flint.core.json import parse_json
 
 # Honest provenance tiers (never silently conflate measured scans with inferred/proposed geometry)
 comptime PROVENANCE_MEASURED: Int = 0
@@ -600,6 +601,62 @@ struct BimSceneAuthority(Movable):
             first = False
         out += "]}"
         return out
+
+    @staticmethod
+    def import_graph_json(text: String) -> BimSceneAuthority:
+        """Reload a durable local-first `BimSceneAuthority` from JSON written by `export_graph_json`."""
+        var sb = text.as_bytes()
+        var raw = List[UInt8](capacity=len(sb))
+        for i in range(len(sb)):
+            raw.append(sb[i])
+        var doc = parse_json(raw)
+        var root = doc.root
+        var proj = doc.text(doc.object_get(root, "project"), "Flint Scan-to-BIM Project") if root >= 0 else String("Flint Scan-to-BIM Project")
+        var auth = BimSceneAuthority(proj)
+        if root < 0:
+            return auth^
+        var nodes_n = doc.object_get(root, "nodes")
+        if nodes_n < 0:
+            return auth^
+        var cnt = doc.array_size(nodes_n)
+        for i in range(cnt):
+            var item = doc.at(nodes_n, i)
+            var nid = doc.integer(doc.object_get(item, "id"), i + 1)
+            var kind = node_kind_from_name(doc.text(doc.object_get(item, "kind"), "wall"))
+            if kind < 0:
+                kind = NODE_WALL
+            var name = doc.text(doc.object_get(item, "name"), "node")
+            var parent_id = doc.integer(doc.object_get(item, "parent_id"), -1)
+            var host_id = doc.integer(doc.object_get(item, "host_id"), -1)
+            var level_id = doc.integer(doc.object_get(item, "level_id"), -1)
+            var pos_n = doc.object_get(item, "pos")
+            var x = Float32(doc.number(doc.at(pos_n, 0), 0.0)) if pos_n >= 0 else Float32(0.0)
+            var y = Float32(doc.number(doc.at(pos_n, 1), 0.0)) if pos_n >= 0 else Float32(0.0)
+            var z = Float32(doc.number(doc.at(pos_n, 2), 0.0)) if pos_n >= 0 else Float32(0.0)
+            var yaw = Float32(doc.number(doc.object_get(item, "yaw_rad"), 0.0))
+            var sz_n = doc.object_get(item, "size")
+            var sx = Float32(doc.number(doc.at(sz_n, 0), 1.0)) if sz_n >= 0 else Float32(1.0)
+            var sy = Float32(doc.number(doc.at(sz_n, 1), 1.0)) if sz_n >= 0 else Float32(1.0)
+            var sz = Float32(doc.number(doc.at(sz_n, 2), 1.0)) if sz_n >= 0 else Float32(1.0)
+            var prov = provenance_from_name(doc.text(doc.object_get(item, "provenance"), "proposed"))
+            var conf = Float32(doc.number(doc.object_get(item, "confidence"), 1.0))
+            var author = doc.text(doc.object_get(item, "author"), "disk")
+            var scan_ref = doc.integer(doc.object_get(item, "scan_ref_id"), -1)
+            var rmse = Float32(doc.number(doc.object_get(item, "scan_rmse_m"), 0.0))
+            var mat = doc.text(doc.object_get(item, "material"), "concrete")
+            var tags = doc.text(doc.object_get(item, "tags"), "")
+            var nd = BimNode(
+                id=nid, kind=kind, name=name, parent_id=parent_id, host_id=host_id, level_id=level_id,
+                x=x, y=y, z=z, yaw_rad=yaw, size_x=sx, size_y=sy, size_z=sz,
+                provenance=prov, confidence=conf, author=author, scan_ref_id=scan_ref,
+                scan_rmse_m=rmse, material=mat, tags=tags, alive=True,
+            )
+            var idx = len(auth.nodes)
+            auth.nodes.append(nd^)
+            auth.id_to_idx[nid] = idx
+            if nid >= auth.next_node_id:
+                auth.next_node_id = nid + 1
+        return auth^
 
 
 def _json_esc(s: String) -> String:
