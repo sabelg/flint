@@ -7,13 +7,13 @@
 | Metric | Count |
 | --- | ---: |
 | Subpackages (`src/flint/*`) | 33 |
-| Mojo Modules (`.mojo`) | 867 |
-| Documented Modules | 865 / 867 (99.8%) |
-| Public `struct` Types | 2647 |
+| Mojo Modules (`.mojo`) | 868 |
+| Documented Modules | 866 / 868 (99.8%) |
+| Public `struct` Types | 2648 |
 | Public `trait` Interfaces | 28 |
-| Public Top-Level `def` Functions | 5891 |
+| Public Top-Level `def` Functions | 5892 |
 | Public Struct/Trait Methods | 12057 |
-| Public `comptime` Constants | 9100 |
+| Public `comptime` Constants | 9103 |
 
 ## Subpackage Index
 
@@ -37,7 +37,7 @@
 | [`flint.narrative`](#package-flintnarrative) | 2 | 100.0% | 9 | 0 | 8 | 4 | Flint v5 Data-Driven Narrative, Quest & Inventory Kit (`flint.narrative`). |
 | [`flint.nav`](#package-flintnav) | 6 | 100.0% | 34 | 0 | 5 | 50 | Flint v5 Navigation & Crowd Steering Package (`flint.nav`). |
 | [`flint.net`](#package-flintnet) | 23 | 100.0% | 131 | 5 | 125 | 389 | Flint v5 Networking, Deterministic GGPO Rollback & Snapshot Replication (`flint.net`). |
-| [`flint.physics`](#package-flintphysics) | 35 | 100.0% | 166 | 0 | 205 | 279 | 6-DOF Aerospace, Variable-Geometry Mecha Flight & SIMD8 ZEM-APN Missile Swarm (`aero6dof.mojo`, v4). |
+| [`flint.physics`](#package-flintphysics) | 36 | 100.0% | 167 | 0 | 206 | 282 | 6-DOF Aerospace, Variable-Geometry Mecha Flight & SIMD8 ZEM-APN Missile Swarm (`aero6dof.mojo`, v4). |
 | [`flint.platform`](#package-flintplatform) | 27 | 100.0% | 126 | 2 | 455 | 1423 | Radeon shader assembler and compute command builder. |
 | [`flint.procedural`](#package-flintprocedural) | 65 | 100.0% | 174 | 1 | 441 | 208 | Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.proced... |
 | [`flint.render`](#package-flintrender) | 134 | 100.0% | 356 | 3 | 1299 | 1877 | Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`). |
@@ -2347,7 +2347,7 @@ Pure-Mojo RFC 6455 WebSocket Transport & Browser-to-Native Crossplay Gateway (`f
 
 6-DOF Aerospace, Variable-Geometry Mecha Flight & SIMD8 ZEM-APN Missile Swarm (`aero6dof.mojo`, v4).
 
-**Stats:** 35 modules (100.0% documented), 166 structs, 0 traits, 205 functions, 279 comptimes.
+**Stats:** 36 modules (100.0% documented), 167 structs, 0 traits, 206 functions, 282 comptimes.
 
 ### `flint.physics.aero6dof` ([`src/flint/physics/aero6dof.mojo`](../src/flint/physics/aero6dof.mojo))
 6-DOF Aerospace, Variable-Geometry Mecha Flight & SIMD8 ZEM-APN Missile Swarm (`aero6dof.mojo`, v4).
@@ -2456,6 +2456,12 @@ Discrete Narrowphase: SAT, GJK-EPA, and multi-point contact manifolds (v4).
 - **Structs (8):** `ContactPoint`, `NarrowphaseScratch` (1m), `ContactManifold` (2m), `HullFace`, `HullHalfEdge`, `ConvexHull` (7m), `SupportShape` (13m), `GjkDistanceResult`
 - **Functions (24):** `reduce_manifold_candidates`, `collide_sphere_sphere`, `collide_sphere_capsule`, `collide_sphere_box`, `closest_points_segments`, `collide_capsule_capsule`, `collide_capsule_box`, `get_box_axes`, `collide_box_box`, `support_minkowski`, `collide_support_support`, `collide_convex_convex_cached`, `collide_convex_convex`, `gjk_distance_support`, `gjk_distance_convex_convex_cached`, `gjk_distance_convex_convex`, `collide_convex_sphere_cached`, `collide_convex_sphere`, `collide_convex_capsule_cached`, `collide_convex_capsule`, `collide_convex_box_cached`, `collide_convex_box`, `collide_convex_triangle_cached`, `collide_convex_triangle`
 - **Comptimes (6):** `SUPPORT_SHAPE_POINT`, `SUPPORT_SHAPE_SEGMENT`, `SUPPORT_SHAPE_CAPSULE`, `SUPPORT_SHAPE_BOX`, `SUPPORT_SHAPE_TRIANGLE`, `SUPPORT_SHAPE_HULL`
+
+### `flint.physics.physika_gpu` ([`src/flint/physics/physika_gpu.mojo`](../src/flint/physics/physika_gpu.mojo))
+Flint Physika GPU — Native Pure-Mojo 1.3 & MAX 26.8 GPU Unified Multi-Physics (`flint.physics.physika_gpu`).
+- **Structs (1):** `PhysikaGpuSummary`
+- **Functions (1):** `run_physika_gpu_suite`
+- **Comptimes (3):** `FP`, `IP`, `PH_GPU_BLK`
 
 ### `flint.physics.plugin` ([`src/flint/physics/plugin.mojo`](../src/flint/physics/plugin.mojo))
 Flint v5 Physics Plugin & ECS Component Schemas (`flint.physics.plugin`).
