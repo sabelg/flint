@@ -3,7 +3,9 @@
     pixi run mojo build -I src -O3 --fp-mode contract=off examples/prisma/flint_render.mojo -o build/flint-studio-photo
     build/flint-studio-photo examples/prisma/takes/studio.json examples/prisma/takes/studio-photo.json build/shot.png 768 256
 
-Arguments: model, photo settings, PNG, width (square), samples, and an optional glass dispersion (0.02 is a dense flint).
+Arguments: model, photo settings, PNG, width (square), samples, an optional glass dispersion (0.02 is a dense flint)
+and an optional "raw". Without "raw" the picture is cleaned by Open Image Denoise when `flint/render/oidn.mojo` finds
+it, and 16 to 64 samples are enough.
 """
 from std.sys import argv
 from flint.assets.image import write_png
@@ -12,6 +14,7 @@ from flint.platform.os import get_time, read_bytes
 from flint.prisma.render import channel
 from flint.prisma.scene import document
 from flint.prisma.stage_scene import add_studio
+from flint.render.oidn import denoised_photo
 from flint.render.render_world import ScalableRenderer
 from flint.sketch import Stage3D
 
@@ -19,7 +22,7 @@ from flint.sketch import Stage3D
 def main() raises:
     var args = argv()
     if len(args) < 6:
-        raise Error("Usage: flint-studio-photo MODEL.json PHOTO.json OUT.png WIDTH SAMPLES [DISPERSION]")
+        raise Error("Usage: flint-studio-photo MODEL.json PHOTO.json OUT.png WIDTH SAMPLES [DISPERSION] [raw]")
     var width = Int(String(args[4]))
     var spp = Int(String(args[5]))
     var spread = Float32(atof(String(args[6]))) if len(args) > 6 else Float32(-1)
@@ -39,8 +42,15 @@ def main() raises:
     var shot = stage.capture_pixels()
     if not shot[0]:
         raise Error("Capture failed")
-    var image = gpu.readback_resolved_hdr()
     print(width, "x", width, spp, "samples", get_time() - start, "s")
+    var image = gpu.readback_resolved_hdr()
+    if len(args) < 8 or String(args[7]) != "raw":
+        start = get_time()
+        try:
+            image = denoised_photo(gpu)
+            print("denoised", get_time() - start, "s")
+        except e:
+            print("not denoised:", e)
     var pixels = List[UInt32](capacity=len(image))
     for v in image:
         var c = v * view.exposure

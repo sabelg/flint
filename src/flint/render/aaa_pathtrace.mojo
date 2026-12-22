@@ -1,7 +1,7 @@
 """Milestone M3.3: Pure-Mojo Offline Multi-Bounce Monte Carlo Path Tracer (`aaa_pathtrace.mojo`).
 
 Implements a `ShaderDsl` + `SPV_KHR_ray_query` compute pipeline (`aaa_pathtrace_shader`) supporting:
-  1. Stratified/PCG sub-pixel anti-aliasing + physical thin-lens aperture DOF
+  1. Owen-scrambled Sobol sub-pixel anti-aliasing + physical thin-lens aperture DOF
      (`aperture_fstop`, `focus_distance_m`, Shirley-Chiu concentric disk sampling).
   2. Optional camera shutter temporal interpolation across `[t, t + shutter_seconds]`
      plus multi-subframe TLAS + camera stepping via `StageCaptureContextResource`.
@@ -377,11 +377,58 @@ def _pt_env_alias_pdf(
     return s.load_f(out_pdf)
 
 
-@always_inline
-def _pt_rand_f01(mut s: AaaSpirvModule, rng_var: UInt32) -> UInt32:
-    var res = emit_pcg_hash_f01(s, s.load_u(rng_var))
-    s.store(rng_var, res[0])
-    return res[1]
+struct PtSampler(Copyable, Movable):
+    """Owen-scrambled Sobol points (Burley 2020, "Practical Hash-based Owen Scrambling"), padded in pairs.
+
+    `index` is the sample number, `seed` a hash of the pixel and `group` a variable holding the path segment.
+    Every random decision owns a fixed `(group, slot)`, so the samples of a pixel stay evenly spread for that
+    decision whatever happens elsewhere on the path."""
+    var index: UInt32
+    var seed: UInt32
+    var group: UInt32
+
+    def __init__(out self, index: UInt32, seed: UInt32, group: UInt32):
+        self.index = index
+        self.seed = seed
+        self.group = group
+
+
+comptime PT_SLOTS: Int = 24  # decisions per path segment
+comptime OP_BIT_REVERSE: UInt32 = 204
+
+
+def _pt_owen_bits(mut s: AaaSpirvModule, x_in: UInt32, seed: UInt32) -> UInt32:
+    """Laine-Karras permutation: each bit is flipped by a hash of the lower ones (input is bit-reversed)."""
+    var x = s.iadd(x_in, seed)
+    x = s.bit_xor(x, s.imul(x, s.uint(0x6C50B47C)))
+    x = s.bit_xor(x, s.imul(x, s.uint(0xB82F1E52)))
+    x = s.bit_xor(x, s.imul(x, s.uint(0xC7AFE638)))
+    return s.bit_xor(x, s.imul(x, s.uint(0x8D22F6E6)))
+
+
+def _pt_rand2(mut s: AaaSpirvModule, smp: PtSampler, slot: Int) -> Tuple[UInt32, UInt32]:
+    """Two stratified numbers in [0, 1) for decision `slot` of the current segment."""
+    var key = s.bit_xor(
+        smp.seed, s.imul(s.iadd(s.imul(s.load_u(smp.group), s.uint(UInt32(PT_SLOTS))), s.uint(UInt32(slot + 1))), s.uint(0x9E3779B9))
+    )
+    var h = emit_pcg_hash_f01(s, key)[0]
+    # Shuffle the order in which this decision walks the sequence, or paired decisions would correlate.
+    var i = s.unary(OP_BIT_REVERSE, s.type_uint, _pt_owen_bits(s, s.unary(OP_BIT_REVERSE, s.type_uint, smp.index), h))
+    # Bit-reversed second Sobol dimension: a Pascal triangle modulo 2, applied one level at a time.
+    var j = s.bit_xor(i, s.shr(s.bit_and(i, s.uint(0xAAAAAAAA)), s.uint(1)))
+    j = s.bit_xor(j, s.shr(s.bit_and(j, s.uint(0xCCCCCCCC)), s.uint(2)))
+    j = s.bit_xor(j, s.shr(s.bit_and(j, s.uint(0xF0F0F0F0)), s.uint(4)))
+    j = s.bit_xor(j, s.shr(s.bit_and(j, s.uint(0xFF00FF00)), s.uint(8)))
+    j = s.bit_xor(j, s.shr(j, s.uint(16)))
+    var hx = s.imul(s.bit_xor(h, s.uint(0x5BD1E995)), s.uint(0x2C1B3C6D))
+    var hy = s.imul(s.bit_xor(h, s.uint(0x1B873593)), s.uint(0x297A2D39))
+    var x = s.unary(OP_BIT_REVERSE, s.type_uint, _pt_owen_bits(s, i, hx))
+    var y = s.unary(OP_BIT_REVERSE, s.type_uint, _pt_owen_bits(s, j, hy))
+    var scale = s.float(1.0 / 16777216.0)
+    return (
+        s.fmul(s.float_from_uint(s.shr(x, s.uint(8))), scale),
+        s.fmul(s.float_from_uint(s.shr(y, s.uint(8))), scale),
+    )
 
 
 @always_inline
@@ -551,7 +598,8 @@ def _pt_build_ortho_basis(
 def aaa_pathtrace_shader(enable_ray_query: Bool = True) -> List[UInt32]:
     """Multi-bounce Monte Carlo path tracer (`group = 8 x 8` at native `output_w x output_h`).
     Push[0]=out_w, Push[1]=out_h, Push[2]=sample_idx, Push[3]=max_bounces,
-    Push[4]=accum_word_off, Push[5]=hist_out_off, Push[6]=reset_accum (0|1), Push[7]=pt_flags."""
+    Push[4]=accum_word_off, Push[5]=hist_out_off, Push[6]=reset_accum (0|1), Push[7]=pt_flags,
+    Push[8]=denoise_guides_off, Push[9]=mean albedo + normal off (0 = off), Push[10]=restart number."""
     var dsl = ShaderDsl(
         MODEL_GL_COMPUTE,
         group_width=8,
@@ -591,6 +639,7 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True) -> List[UInt32]:
     var reset_accum = s.ine(s.push_word(6), s.uint(0))
     var pt_flags = s.push_word(7)
     var guide_off = s.push_word(8)
+    var aov_off = s.push_word(9)
     s.return_if(s.logical_or(s.uge(px, w_u), s.uge(py, h_u)))
 
     # Optional early stop (`pt_adaptive_sem_tol > 0`): skip a pixel once its standard error falls below `tol`
@@ -679,14 +728,11 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True) -> List[UInt32]:
     var fw = s.float_from_uint(w_u)
     var fh = s.float_from_uint(h_u)
 
-    # Independent pixel + sample PRNG initialization (2 warm-up hashes to avoid pixel correlation)
-    var s0 = s.bit_xor(
-        s.iadd(s.imul(px, s.uint(1973)), s.imul(py, s.uint(9277))),
-        s.iadd(s.imul(sample_idx, s.uint(26699)), s.uint(0x9E3779B9)),
-    )
-    var rng = s.uvar(s.bit_or(s0, s.uint(1)))
-    _ = _pt_rand_f01(s, rng)
-    _ = _pt_rand_f01(s, rng)
+    # One seed per pixel and per restart. Without the restart number a moving camera would draw the same
+    # noise in every frame and a temporal filter could not remove it.
+    var seed_a = emit_pcg_hash_f01(s, s.bit_xor(px, s.imul(s.push_word(10), s.uint(0x2545F491))))[0]
+    var seed_b = emit_pcg_hash_f01(s, s.iadd(seed_a, s.imul(py, s.uint(0x9E3779B9))))[0]
+    var rnd = PtSampler(sample_idx, seed_b, s.uvar(s.uint(0)))
 
     # Load current camera basis (`b_globals[32..46]`)
     var cpos_x = s.fvar(s.load_float(b_globals, s.uint(32)))
@@ -708,7 +754,7 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True) -> List[UInt32]:
     var shutter_interp = s.ine(s.bit_and(pt_flags, s.uint(UInt32(AAA_PT_FLAG_CAM_SHUTTER_INTERP))), s.uint(0))
     var shutter_frac = s.load_float(b_globals, s.uint(UInt32(AAA_GLOBALS_PT_SHUTTER_FRAC_WORD)))
     s.begin_if(s.logical_and(shutter_interp, s.fgt(shutter_frac, s.float(1.0e-5))))
-    var u_sh = _pt_rand_f01(s, rng)
+    var u_sh = _pt_rand2(s, rnd, 2)[0]
     var tau = s.nclamp(s.fsub(s.float(1.0), s.fmul(u_sh, shutter_frac)), s.float(0.0), s.float(1.0))
     var pbase = UInt32(AAA_GLOBALS_PT_PREV_CAM_WORD)
     var px0 = s.load_float(b_globals, s.uint(pbase + 0))
@@ -760,8 +806,9 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True) -> List[UInt32]:
     var tan_x = s.load_f(tan_x_v); var tan_y = s.load_f(tan_y_v)
 
     # Sub-pixel stratified/PCG jitter (Y-sign matches `emit_pixel_camera_ray` in `aaa_rt_shadow.mojo`)
-    var jx = _pt_rand_f01(s, rng)
-    var jy = _pt_rand_f01(s, rng)
+    var u_jit = _pt_rand2(s, rnd, 0)
+    var jx = u_jit[0]
+    var jy = u_jit[1]
     var fx_p = s.fadd(s.float_from_uint(px), jx)
     var fy_p = s.fadd(s.float_from_uint(py), jy)
     var ndc_x = s.fsub(s.fmul(s.fdiv(fx_p, fw), s.float(2.0)), s.float(1.0))
@@ -793,8 +840,9 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True) -> List[UInt32]:
         s.logical_and(s.fgt(lens_r, s.float(1.0e-6)), s.fgt(focus_d, s.float(0.05))),
     )
     s.begin_if(dof_on)
-    var u_dk0 = _pt_rand_f01(s, rng)
-    var u_dk1 = _pt_rand_f01(s, rng)
+    var u_lens = _pt_rand2(s, rnd, 1)
+    var u_dk0 = u_lens[0]
+    var u_dk1 = u_lens[1]
     var sx_d = s.fma(u_dk0, s.float(2.0), s.float(-1.0))
     var sy_d = s.fma(u_dk1, s.float(2.0), s.float(-1.0))
     var ax_d = s.fabs(sx_d)
@@ -847,6 +895,11 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True) -> List[UInt32]:
     var prim_crisp_g = s.fvar(s.float(0.0))
     var prim_crisp_b = s.fvar(s.float(0.0))
     var prim_rough = s.fvar(s.float(0.5))
+    # Guides for an image denoiser: color and normal of the first surface that is neither glass nor a mirror
+    var aov_open = s.uvar(s.uint(1))
+    var aov = List[UInt32]()
+    for _ in range(6):
+        aov.append(s.fvar(s.float(0.0)))
     var cam_dist = s.fvar(s.float(0.0))
     var ray_rough_a = s.fvar(s.float(0.0))
     var prev_bsdf_pdf = s.fvar(s.float(1.0))
@@ -874,6 +927,7 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True) -> List[UInt32]:
     var seg = s.load_u(segment)
     s.break_if(s.logical_or(s.uge(b_cur, max_bounces), s.uge(seg, s.iadd(max_bounces, s.uint(24)))))
     var last_bounce = s.uge(s.iadd(b_cur, s.uint(1)), max_bounces)
+    s.store(rnd.group, s.iadd(seg, s.uint(1)))
 
     var cur_ox = s.load_f(ro_x); var cur_oy = s.load_f(ro_y); var cur_oz = s.load_f(ro_z)
     var cur_dx = s.load_f(rd_x); var cur_dy = s.load_f(rd_y); var cur_dz = s.load_f(rd_z)
@@ -1000,6 +1054,12 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True) -> List[UInt32]:
     s.store(miss_mis, _pt_mis_power2(s, s.load_f(prev_bsdf_pdf), pdf_env))
     s.end_if()
     var mw_f = s.load_f(miss_mis)
+    s.begin_if(s.ine(s.load_u(aov_open), s.uint(0)))
+    s.store(aov[0], s.nclamp(s.fmul(s.load_f(tp_r), s.load_f(miss_r)), s.float(0.0), s.float(1.0)))
+    s.store(aov[1], s.nclamp(s.fmul(s.load_f(tp_g), s.load_f(miss_g)), s.float(0.0), s.float(1.0)))
+    s.store(aov[2], s.nclamp(s.fmul(s.load_f(tp_b), s.load_f(miss_b)), s.float(0.0), s.float(1.0)))
+    s.store(aov_open, s.uint(0))
+    s.end_if()
     s.store(rad_r, s.fma(s.fmul(s.load_f(tp_r), mw_f), s.load_f(miss_r), s.load_f(rad_r)))
     s.store(rad_g, s.fma(s.fmul(s.load_f(tp_g), mw_f), s.load_f(miss_g), s.load_f(rad_g)))
     s.store(rad_b, s.fma(s.fmul(s.load_f(tp_b), mw_f), s.load_f(miss_b), s.load_f(rad_b)))
@@ -1048,6 +1108,15 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True) -> List[UInt32]:
     s.store(prim_rough, s.nclamp(rough, s.float(0.02), s.float(1.0)))
     s.end_if()
     s.store(cam_dist, s.fadd(s.load_f(cam_dist), h_t))
+    var aov_glass = s.ine(s.bit_and(s.load_u(g_w39), s.uint(AAA_INSTANCE_GLASS_BIT)), s.uint(0))
+    var aov_mirror = s.logical_and(s.fgt(metal, s.float(0.85)), s.flt(rough, s.float(0.12)))
+    s.begin_if(s.logical_and(s.ine(s.load_u(aov_open), s.uint(0)), s.logical_not(s.logical_or(aov_glass, aov_mirror))))
+    s.store(aov[0], s.nclamp(s.fmul(s.load_f(tp_r), alb_r), s.float(0.0), s.float(1.0)))
+    s.store(aov[1], s.nclamp(s.fmul(s.load_f(tp_g), alb_g), s.float(0.0), s.float(1.0)))
+    s.store(aov[2], s.nclamp(s.fmul(s.load_f(tp_b), alb_b), s.float(0.0), s.float(1.0)))
+    s.store(aov[3], nx); s.store(aov[4], ny); s.store(aov[5], nz)
+    s.store(aov_open, s.uint(0))
+    s.end_if()
 
     # Emissive contribution
     s.store(rad_r, s.fma(s.load_f(tp_r), em_r, s.load_f(rad_r)))
@@ -1132,7 +1201,7 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True) -> List[UInt32]:
     var rs_d = s.fdiv(s.fsub(s.fmul(eta, cos_i), cos_t), s.nmax(s.float(1.0e-7), s.fadd(s.fmul(eta, cos_i), cos_t)))
     var rp_d = s.fdiv(s.fsub(s.fmul(eta, cos_t), cos_i), s.nmax(s.float(1.0e-7), s.fadd(s.fmul(eta, cos_t), cos_i)))
     var fres_d = s.nmin(s.float(1.0), s.fmul(s.float(0.5), s.fma(rs_d, rs_d, s.fmul(rp_d, rp_d))))
-    var u_fres = _pt_rand_f01(s, rng)
+    var u_fres = _pt_rand2(s, rnd, 11)[0]
     var do_refl = s.logical_or(is_tir, s.flt(u_fres, fres_d))
 
     var eps_g = s.float(0.002)
@@ -1195,8 +1264,9 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True) -> List[UInt32]:
     var p_spec = s.nclamp(s.fdiv(lum_spec_m, s.nmax(s.float(1.0e-4), s.fadd(lum_spec_m, lum_diff_m))), s.float(0.08), s.float(0.92))
 
     # NEE 1: Direct Sun Light (area cone jitter + shadow ray + multi-lobe BSDF + Veach MIS)
-    var u_s0 = _pt_rand_f01(s, rng)
-    var u_s1 = _pt_rand_f01(s, rng)
+    var u_sun = _pt_rand2(s, rnd, 0)
+    var u_s0 = u_sun[0]
+    var u_s1 = u_sun[1]
     var s_rad_cone = s.nclamp(sun_ang_r, s.float(0.0), s.float(0.20))
     var r_cone = s.fmul(s_rad_cone, s.fsqrt(u_s0))
     var phi_cone = s.fmul(u_s1, s.float(6.283185307))
@@ -1247,9 +1317,10 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True) -> List[UInt32]:
     var ris_li = s.uvar(s.uint(0))
     var ris_phat = s.fvar(s.float(0.0))
     var ris_wsum = s.fvar(s.float(0.0))
-    for _ in range(4):
-        var u_cand = _pt_rand_f01(s, rng)
-        var u_pick = _pt_rand_f01(s, rng)
+    for c_i in range(4):
+        var u_light = _pt_rand2(s, rnd, 1 + c_i)
+        var u_cand = u_light[0]
+        var u_pick = u_light[1]
         var ci = s.umin(s.isub(n_lights, s.uint(1)), s.saturate_uint(s.fmul(u_cand, fn_lights)))
         var c_off = s.iadd(s.uint(UInt32(AAA_CLUSTER_LIGHTS_BASE)), s.imul(ci, s.uint(UInt32(AAA_CLUSTER_LIGHT_WORDS))))
         var c_dx = s.fsub(s.load_float(b_clusters, c_off), hx)
@@ -1300,8 +1371,9 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True) -> List[UInt32]:
     var area_l = s.fvar(s.float(0.01))
     s.begin_if(is_area_l)
     # Stratified random point on rectangular / tube area emitter surface for soft penumbra shadows
-    var su = s.fma(_pt_rand_f01(s, rng), s.float(2.0), s.float(-1.0))
-    var sv = s.fma(_pt_rand_f01(s, rng), s.float(2.0), s.float(-1.0))
+    var u_area = _pt_rand2(s, rnd, 5)
+    var su = s.fma(u_area[0], s.float(2.0), s.float(-1.0))
+    var sv = s.fma(u_area[1], s.float(2.0), s.float(-1.0))
     s.store(spx, s.fma(l_ux, su, s.fma(l_vx, sv, lpx)))
     s.store(spy, s.fma(l_uy, su, s.fma(l_vy, sv, lpy)))
     s.store(spz, s.fma(l_uz, su, s.fma(l_vz, sv, lpz)))
@@ -1391,9 +1463,10 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True) -> List[UInt32]:
 
     # NEE 3: Precomputed 64x32 HDRI Vose Alias Table Importance Sampling with Exact Matching Veach MIS PDF
     s.begin_if(s.fgt(ibl_int, s.float(1.0e-4)))
-    var u_e0 = _pt_rand_f01(s, rng)
-    var u_e1 = _pt_rand_f01(s, rng)
-    var u_e2 = _pt_rand_f01(s, rng)
+    var u_env = _pt_rand2(s, rnd, 6)
+    var u_e0 = u_env[0]
+    var u_e1 = u_env[1]
+    var u_e2 = _pt_rand2(s, rnd, 7)[0]
     var l_env = _pt_env_alias_sample(s, b_hist, env_alias_off, u_e0, u_e1, u_e2)
     var ndotl_e = s.nmax(s.float(0.0), emit_vec3_dot(s, nx, ny, nz, l_env[0], l_env[1], l_env[2]))
     var ngdotl_e = emit_vec3_dot(s, gnx, gny, gnz, l_env[0], l_env[1], l_env[2])
@@ -1462,9 +1535,10 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True) -> List[UInt32]:
     var cc_r = s.nclamp(s.load_f(g_ccr), s.float(0.03), s.float(1.0))
     var w_cc = s.fmul(cc_w, s.float(0.25))
 
-    var u_lobe = _pt_rand_f01(s, rng)
-    var u_b1 = _pt_rand_f01(s, rng)
-    var u_b2 = _pt_rand_f01(s, rng)
+    var u_lobe = _pt_rand2(s, rnd, 8)[0]
+    var u_dir = _pt_rand2(s, rnd, 9)
+    var u_b1 = u_dir[0]
+    var u_b2 = u_dir[1]
     var pick_cc = s.flt(u_lobe, w_cc)
     var u_base = s.nclamp(
         s.fdiv(s.fsub(u_lobe, w_cc), s.nmax(s.float(1.0e-5), s.fsub(s.float(1.0), w_cc))),
@@ -1514,7 +1588,7 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True) -> List[UInt32]:
     s.begin_if(s.uge(b_cur, s.uint(2)))
     var max_tp = s.nmax(s.load_f(tp_r), s.nmax(s.load_f(tp_g), s.load_f(tp_b)))
     var p_rr = s.nclamp(max_tp, s.float(0.05), s.float(0.95))
-    var u_rr = _pt_rand_f01(s, rng)
+    var u_rr = _pt_rand2(s, rnd, 10)[0]
     s.break_if(s.fgt(u_rr, p_rr))
     var inv_rr = s.fdiv(s.float(1.0), p_rr)
     s.store(tp_r, s.fmul(s.load_f(tp_r), inv_rr))
@@ -1574,6 +1648,13 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True) -> List[UInt32]:
     s.store_float(b_hist, s.iadd(acc_base, s.uint(5)), fin_ml)
 
     var inv_cnt = s.fdiv(s.float(1.0), fin_cnt)
+    s.begin_if(s.ine(aov_off, s.uint(0)))
+    for k in range(6):
+        var a_at = s.iadd(aov_off, s.iadd(s.imul(pix, s.uint(6)), s.uint(UInt32(k))))
+        var a_new = s.load_f(aov[k])
+        var a_old = s.select_f(s.fgt(fin_cnt, s.float(1.5)), s.load_float(b_hist, a_at), a_new)
+        s.store_float(b_hist, a_at, s.fma(s.fsub(a_new, a_old), inv_cnt, a_old))
+    s.end_if()
     var res_r = s.fmul(fin_sum_r, inv_cnt)
     var res_g = s.fmul(fin_sum_g, inv_cnt)
     var res_b = s.fmul(fin_sum_b, inv_cnt)

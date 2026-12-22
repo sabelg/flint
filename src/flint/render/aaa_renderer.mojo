@@ -2739,6 +2739,8 @@ struct FlintAaaVulkanRenderer(Movable):
     var rg_alt_ids: AaaRenderGraphIds
     var rg_compile_count: Int
     var layout_pathtrace_guides: Int
+    var layout_pathtrace_aov: Int  # mean albedo + normal per pixel, for `render/oidn.mojo`
+    var pt_restarts: Int  # reseeds the noise whenever live accumulation starts over
     var flvm_page_pool_buf: GpuBuffer
     var flvm_residency_buf: GpuBuffer
     var flvm_page_pool_pages: Int
@@ -3644,6 +3646,8 @@ struct FlintAaaVulkanRenderer(Movable):
         self.rg_alt_ids = AaaRenderGraphIds()
         self.rg_compile_count = 0
         self.layout_pathtrace_guides = 0
+        self.layout_pathtrace_aov = 0
+        self.pt_restarts = 0
         self.flvm_page_pool_buf = GpuBuffer()
         self.flvm_residency_buf = GpuBuffer()
         self.flvm_page_pool_pages = 0
@@ -7768,6 +7772,10 @@ struct FlintAaaVulkanRenderer(Movable):
         self.push_scratch[6] = UInt32(1) if ctx.pt_reset else UInt32(0)
         self.push_scratch[7] = eff_pt_flags
         self.push_scratch[8] = UInt32(self.layout_pathtrace_guides)
+        self.push_scratch[9] = UInt32(self.layout_pathtrace_aov)
+        if ctx.pt_reset and not self.pt_freeze_accum_reset:
+            self.pt_restarts += 1
+        self.push_scratch[10] = UInt32(0) if self.pt_freeze_accum_reset else UInt32(self.pt_restarts)
         self.vk.dispatch_aaa(
             cmd_slot,
             self.pipe_pathtrace,
@@ -14990,10 +14998,12 @@ struct FlintAaaVulkanRenderer(Movable):
             if include_pt or self.enable_path_tracer:
                 self.layout_pathtrace_accum = hi.reserve("pathtrace_accum_welford", max_pix * AAA_PT_ACCUM_WORDS)
                 self.layout_pathtrace_guides = hi.reserve("pathtrace_guides", max_pix * 6)
+                self.layout_pathtrace_aov = hi.reserve("pathtrace_aov", max_pix * 6)
                 self.layout_pt_env_alias = hi.reserve("pt_env_alias_64x32", PT_ENV_ALIAS_WORDS)
             else:
                 self.layout_pathtrace_accum = 0
                 self.layout_pathtrace_guides = 0
+                self.layout_pathtrace_aov = 0
                 self.layout_pt_env_alias = 0
             self.layout_shallow_water = hi.reserve(
                 "shallow_water_grid", AAA_SHALLOW_WATER_MAX_DIM * AAA_SHALLOW_WATER_MAX_DIM * 2
@@ -20762,6 +20772,32 @@ struct FlintAaaVulkanRenderer(Movable):
         var out = List[UInt32](length=n, fill=0)
         self.readback_pixels_into(out)
         return out^
+
+    def readback_history_floats(mut self, word: Int, count: Int) -> List[Float32]:
+        """Copies `count` floats starting at `word` of the history buffer; empty when out of range."""
+        var out = List[Float32]()
+        if not self.active or word < 0 or count <= 0 or self.buf_history.size < (word + count) * 4:
+            return out^
+        var rb = self.vk.create_buffer(count * 4, local=False, cpu_reads=True)
+        if rb.vk_buffer == 0 or rb.cpu_address == 0:
+            self.vk.destroy_buffer(rb)
+            return out^
+        self.vk.wait_idle()
+        if self.vk.begin_commands(0):
+            self.vk.copy_buffer(0, self.buf_history, word * 4, rb, 0, count * 4)
+            self.vk.memory_barrier2(0, PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_WRITE), PIPELINE_HOST, Int(ACCESS_HOST_READ))
+            var f = self.vk.submit(0)
+            if f != 0 and self.vk.wait(f):
+                out.resize(count, Float32(0))
+                _ = external_call["memcpy", Int](Int(out.unsafe_ptr()), rb.cpu_address, count * 4)
+        self.vk.destroy_buffer(rb)
+        return out^
+
+    def readback_path_guides(mut self) -> List[Float32]:
+        """Mean albedo and normal of every path-traced pixel, six floats each; empty before the first sample."""
+        if self.layout_pathtrace_aov <= 0 or self.pt_frames_executed == 0:
+            return List[Float32]()
+        return self.readback_history_floats(self.layout_pathtrace_aov, self.output_w * self.output_h * 6)
 
     def readback_resolved_hdr(mut self) -> List[Vec3]:
         """Reads back linear HDR `(R, G, B)` resolved by `FlintTSR v4` / path tracer before display OETF."""
