@@ -651,65 +651,265 @@ def test_f39_mcp_command_execution(mut ctx: TestContext) raises:
 def run_all(mut ctx: TestContext) raises:
     ctx.start_suite("T1_M4_WorldSim")
 
-    try: test_f30_broadphase_boxes_overlap_true(ctx); ctx.record_pass("test_f30_broadphase_boxes_overlap_true") except e: ctx.record_fail("test_f30_broadphase_boxes_overlap_true", String(e))
-    try: test_f30_broadphase_boxes_overlap_false(ctx); ctx.record_pass("test_f30_broadphase_boxes_overlap_false") except e: ctx.record_fail("test_f30_broadphase_boxes_overlap_false", String(e))
-    try: test_f30_hash_grid_spatial_hash(ctx); ctx.record_pass("test_f30_hash_grid_spatial_hash") except e: ctx.record_fail("test_f30_hash_grid_spatial_hash", String(e))
-    try: test_f30_active_edge_smoothing(ctx); ctx.record_pass("test_f30_active_edge_smoothing") except e: ctx.record_fail("test_f30_active_edge_smoothing", String(e))
-    try: test_f30_find_pairs_broadphase(ctx); ctx.record_pass("test_f30_find_pairs_broadphase") except e: ctx.record_fail("test_f30_find_pairs_broadphase", String(e))
+    try:
+        test_f30_broadphase_boxes_overlap_true(ctx)
+        ctx.record_pass("test_f30_broadphase_boxes_overlap_true")
+    except e:
+        ctx.record_fail("test_f30_broadphase_boxes_overlap_true", String(e))
+    try:
+        test_f30_broadphase_boxes_overlap_false(ctx)
+        ctx.record_pass("test_f30_broadphase_boxes_overlap_false")
+    except e:
+        ctx.record_fail("test_f30_broadphase_boxes_overlap_false", String(e))
+    try:
+        test_f30_hash_grid_spatial_hash(ctx)
+        ctx.record_pass("test_f30_hash_grid_spatial_hash")
+    except e:
+        ctx.record_fail("test_f30_hash_grid_spatial_hash", String(e))
+    try:
+        test_f30_active_edge_smoothing(ctx)
+        ctx.record_pass("test_f30_active_edge_smoothing")
+    except e:
+        ctx.record_fail("test_f30_active_edge_smoothing", String(e))
+    try:
+        test_f30_find_pairs_broadphase(ctx)
+        ctx.record_pass("test_f30_find_pairs_broadphase")
+    except e:
+        ctx.record_fail("test_f30_find_pairs_broadphase", String(e))
 
-    try: test_f31_sphere_capsule_manifold(ctx); ctx.record_pass("test_f31_sphere_capsule_manifold") except e: ctx.record_fail("test_f31_sphere_capsule_manifold", String(e))
-    try: test_f31_capsule_capsule_distance(ctx); ctx.record_pass("test_f31_capsule_capsule_distance") except e: ctx.record_fail("test_f31_capsule_capsule_distance", String(e))
-    try: test_f31_box_box_sat_separating_axis(ctx); ctx.record_pass("test_f31_box_box_sat_separating_axis") except e: ctx.record_fail("test_f31_box_box_sat_separating_axis", String(e))
-    try: test_f31_gjk_epa_convex_hull(ctx); ctx.record_pass("test_f31_gjk_epa_convex_hull") except e: ctx.record_fail("test_f31_gjk_epa_convex_hull", String(e))
-    try: test_f31_collision_filter_masking(ctx); ctx.record_pass("test_f31_collision_filter_masking") except e: ctx.record_fail("test_f31_collision_filter_masking", String(e))
+    try:
+        test_f31_sphere_capsule_manifold(ctx)
+        ctx.record_pass("test_f31_sphere_capsule_manifold")
+    except e:
+        ctx.record_fail("test_f31_sphere_capsule_manifold", String(e))
+    try:
+        test_f31_capsule_capsule_distance(ctx)
+        ctx.record_pass("test_f31_capsule_capsule_distance")
+    except e:
+        ctx.record_fail("test_f31_capsule_capsule_distance", String(e))
+    try:
+        test_f31_box_box_sat_separating_axis(ctx)
+        ctx.record_pass("test_f31_box_box_sat_separating_axis")
+    except e:
+        ctx.record_fail("test_f31_box_box_sat_separating_axis", String(e))
+    try:
+        test_f31_gjk_epa_convex_hull(ctx)
+        ctx.record_pass("test_f31_gjk_epa_convex_hull")
+    except e:
+        ctx.record_fail("test_f31_gjk_epa_convex_hull", String(e))
+    try:
+        test_f31_collision_filter_masking(ctx)
+        ctx.record_pass("test_f31_collision_filter_masking")
+    except e:
+        ctx.record_fail("test_f31_collision_filter_masking", String(e))
 
-    try: test_f32_simd_v8_splat_and_scale(ctx); ctx.record_pass("test_f32_simd_v8_splat_and_scale") except e: ctx.record_fail("test_f32_simd_v8_splat_and_scale", String(e))
-    try: test_f32_simd_v8_dot_product(ctx); ctx.record_pass("test_f32_simd_v8_dot_product") except e: ctx.record_fail("test_f32_simd_v8_dot_product", String(e))
-    try: test_f32_simd_v8_cross_product(ctx); ctx.record_pass("test_f32_simd_v8_cross_product") except e: ctx.record_fail("test_f32_simd_v8_cross_product", String(e))
-    try: test_f32_rodrigues_lever_arm_invariance(ctx); ctx.record_pass("test_f32_rodrigues_lever_arm_invariance") except e: ctx.record_fail("test_f32_rodrigues_lever_arm_invariance", String(e))
-    try: test_f32_parallel_island_graph_coloring(ctx); ctx.record_pass("test_f32_parallel_island_graph_coloring") except e: ctx.record_fail("test_f32_parallel_island_graph_coloring", String(e))
+    try:
+        test_f32_simd_v8_splat_and_scale(ctx)
+        ctx.record_pass("test_f32_simd_v8_splat_and_scale")
+    except e:
+        ctx.record_fail("test_f32_simd_v8_splat_and_scale", String(e))
+    try:
+        test_f32_simd_v8_dot_product(ctx)
+        ctx.record_pass("test_f32_simd_v8_dot_product")
+    except e:
+        ctx.record_fail("test_f32_simd_v8_dot_product", String(e))
+    try:
+        test_f32_simd_v8_cross_product(ctx)
+        ctx.record_pass("test_f32_simd_v8_cross_product")
+    except e:
+        ctx.record_fail("test_f32_simd_v8_cross_product", String(e))
+    try:
+        test_f32_rodrigues_lever_arm_invariance(ctx)
+        ctx.record_pass("test_f32_rodrigues_lever_arm_invariance")
+    except e:
+        ctx.record_fail("test_f32_rodrigues_lever_arm_invariance", String(e))
+    try:
+        test_f32_parallel_island_graph_coloring(ctx)
+        ctx.record_pass("test_f32_parallel_island_graph_coloring")
+    except e:
+        ctx.record_fail("test_f32_parallel_island_graph_coloring", String(e))
 
-    try: test_f33_suspension_substep_rate(ctx); ctx.record_pass("test_f33_suspension_substep_rate") except e: ctx.record_fail("test_f33_suspension_substep_rate", String(e))
-    try: test_f33_pacejka_magic_formula(ctx); ctx.record_pass("test_f33_pacejka_magic_formula") except e: ctx.record_fail("test_f33_pacejka_magic_formula", String(e))
-    try: test_f33_tire_combined_slip(ctx); ctx.record_pass("test_f33_tire_combined_slip") except e: ctx.record_fail("test_f33_tire_combined_slip", String(e))
-    try: test_f33_anti_roll_bar_stiffness(ctx); ctx.record_pass("test_f33_anti_roll_bar_stiffness") except e: ctx.record_fail("test_f33_anti_roll_bar_stiffness", String(e))
-    try: test_f33_weight_transfer_acceleration(ctx); ctx.record_pass("test_f33_weight_transfer_acceleration") except e: ctx.record_fail("test_f33_weight_transfer_acceleration", String(e))
+    try:
+        test_f33_suspension_substep_rate(ctx)
+        ctx.record_pass("test_f33_suspension_substep_rate")
+    except e:
+        ctx.record_fail("test_f33_suspension_substep_rate", String(e))
+    try:
+        test_f33_pacejka_magic_formula(ctx)
+        ctx.record_pass("test_f33_pacejka_magic_formula")
+    except e:
+        ctx.record_fail("test_f33_pacejka_magic_formula", String(e))
+    try:
+        test_f33_tire_combined_slip(ctx)
+        ctx.record_pass("test_f33_tire_combined_slip")
+    except e:
+        ctx.record_fail("test_f33_tire_combined_slip", String(e))
+    try:
+        test_f33_anti_roll_bar_stiffness(ctx)
+        ctx.record_pass("test_f33_anti_roll_bar_stiffness")
+    except e:
+        ctx.record_fail("test_f33_anti_roll_bar_stiffness", String(e))
+    try:
+        test_f33_weight_transfer_acceleration(ctx)
+        ctx.record_pass("test_f33_weight_transfer_acceleration")
+    except e:
+        ctx.record_fail("test_f33_weight_transfer_acceleration", String(e))
 
-    try: test_f34_multi_rig_palette_slices(ctx); ctx.record_pass("test_f34_multi_rig_palette_slices") except e: ctx.record_fail("test_f34_multi_rig_palette_slices", String(e))
-    try: test_f34_batched_blas_build_records(ctx); ctx.record_pass("test_f34_batched_blas_build_records") except e: ctx.record_fail("test_f34_batched_blas_build_records", String(e))
-    try: test_f34_bone_matrix_composition(ctx); ctx.record_pass("test_f34_bone_matrix_composition") except e: ctx.record_fail("test_f34_bone_matrix_composition", String(e))
-    try: test_f34_skinning_output_vertex_offset(ctx); ctx.record_pass("test_f34_skinning_output_vertex_offset") except e: ctx.record_fail("test_f34_skinning_output_vertex_offset", String(e))
-    try: test_f34_blas_refit_without_rebuild(ctx); ctx.record_pass("test_f34_blas_refit_without_rebuild") except e: ctx.record_fail("test_f34_blas_refit_without_rebuild", String(e))
+    try:
+        test_f34_multi_rig_palette_slices(ctx)
+        ctx.record_pass("test_f34_multi_rig_palette_slices")
+    except e:
+        ctx.record_fail("test_f34_multi_rig_palette_slices", String(e))
+    try:
+        test_f34_batched_blas_build_records(ctx)
+        ctx.record_pass("test_f34_batched_blas_build_records")
+    except e:
+        ctx.record_fail("test_f34_batched_blas_build_records", String(e))
+    try:
+        test_f34_bone_matrix_composition(ctx)
+        ctx.record_pass("test_f34_bone_matrix_composition")
+    except e:
+        ctx.record_fail("test_f34_bone_matrix_composition", String(e))
+    try:
+        test_f34_skinning_output_vertex_offset(ctx)
+        ctx.record_pass("test_f34_skinning_output_vertex_offset")
+    except e:
+        ctx.record_fail("test_f34_skinning_output_vertex_offset", String(e))
+    try:
+        test_f34_blas_refit_without_rebuild(ctx)
+        ctx.record_pass("test_f34_blas_refit_without_rebuild")
+    except e:
+        ctx.record_fail("test_f34_blas_refit_without_rebuild", String(e))
 
-    try: test_f35_two_bone_ik_solution(ctx); ctx.record_pass("test_f35_two_bone_ik_solution") except e: ctx.record_fail("test_f35_two_bone_ik_solution", String(e))
-    try: test_f35_aim_rotation_alignment(ctx); ctx.record_pass("test_f35_aim_rotation_alignment") except e: ctx.record_fail("test_f35_aim_rotation_alignment", String(e))
-    try: test_f35_2d_blend_space_weights(ctx); ctx.record_pass("test_f35_2d_blend_space_weights") except e: ctx.record_fail("test_f35_2d_blend_space_weights", String(e))
-    try: test_f35_motion_database_indexing(ctx); ctx.record_pass("test_f35_motion_database_indexing") except e: ctx.record_fail("test_f35_motion_database_indexing", String(e))
-    try: test_f35_soft_reach_ik_damping(ctx); ctx.record_pass("test_f35_soft_reach_ik_damping") except e: ctx.record_fail("test_f35_soft_reach_ik_damping", String(e))
+    try:
+        test_f35_two_bone_ik_solution(ctx)
+        ctx.record_pass("test_f35_two_bone_ik_solution")
+    except e:
+        ctx.record_fail("test_f35_two_bone_ik_solution", String(e))
+    try:
+        test_f35_aim_rotation_alignment(ctx)
+        ctx.record_pass("test_f35_aim_rotation_alignment")
+    except e:
+        ctx.record_fail("test_f35_aim_rotation_alignment", String(e))
+    try:
+        test_f35_2d_blend_space_weights(ctx)
+        ctx.record_pass("test_f35_2d_blend_space_weights")
+    except e:
+        ctx.record_fail("test_f35_2d_blend_space_weights", String(e))
+    try:
+        test_f35_motion_database_indexing(ctx)
+        ctx.record_pass("test_f35_motion_database_indexing")
+    except e:
+        ctx.record_fail("test_f35_motion_database_indexing", String(e))
+    try:
+        test_f35_soft_reach_ik_damping(ctx)
+        ctx.record_pass("test_f35_soft_reach_ik_damping")
+    except e:
+        ctx.record_fail("test_f35_soft_reach_ik_damping", String(e))
 
-    try: test_f36_spsc_queue_lock_free(ctx); ctx.record_pass("test_f36_spsc_queue_lock_free") except e: ctx.record_fail("test_f36_spsc_queue_lock_free", String(e))
-    try: test_f36_audio_sample_rate(ctx); ctx.record_pass("test_f36_audio_sample_rate") except e: ctx.record_fail("test_f36_audio_sample_rate", String(e))
-    try: test_f36_audio_quantum_buffer_frames(ctx); ctx.record_pass("test_f36_audio_quantum_buffer_frames") except e: ctx.record_fail("test_f36_audio_quantum_buffer_frames", String(e))
-    try: test_f36_voice_bus_volume_gains(ctx); ctx.record_pass("test_f36_voice_bus_volume_gains") except e: ctx.record_fail("test_f36_voice_bus_volume_gains", String(e))
-    try: test_f36_zero_quantum_allocations(ctx); ctx.record_pass("test_f36_zero_quantum_allocations") except e: ctx.record_fail("test_f36_zero_quantum_allocations", String(e))
+    try:
+        test_f36_spsc_queue_lock_free(ctx)
+        ctx.record_pass("test_f36_spsc_queue_lock_free")
+    except e:
+        ctx.record_fail("test_f36_spsc_queue_lock_free", String(e))
+    try:
+        test_f36_audio_sample_rate(ctx)
+        ctx.record_pass("test_f36_audio_sample_rate")
+    except e:
+        ctx.record_fail("test_f36_audio_sample_rate", String(e))
+    try:
+        test_f36_audio_quantum_buffer_frames(ctx)
+        ctx.record_pass("test_f36_audio_quantum_buffer_frames")
+    except e:
+        ctx.record_fail("test_f36_audio_quantum_buffer_frames", String(e))
+    try:
+        test_f36_voice_bus_volume_gains(ctx)
+        ctx.record_pass("test_f36_voice_bus_volume_gains")
+    except e:
+        ctx.record_fail("test_f36_voice_bus_volume_gains", String(e))
+    try:
+        test_f36_zero_quantum_allocations(ctx)
+        ctx.record_pass("test_f36_zero_quantum_allocations")
+    except e:
+        ctx.record_fail("test_f36_zero_quantum_allocations", String(e))
 
-    try: test_f37_spatial_3d_distance_attenuation(ctx); ctx.record_pass("test_f37_spatial_3d_distance_attenuation") except e: ctx.record_fail("test_f37_spatial_3d_distance_attenuation", String(e))
-    try: test_f37_spatial_3d_stereo_panning(ctx); ctx.record_pass("test_f37_spatial_3d_stereo_panning") except e: ctx.record_fail("test_f37_spatial_3d_stereo_panning", String(e))
-    try: test_f37_spatial_3d_doppler_shift(ctx); ctx.record_pass("test_f37_spatial_3d_doppler_shift") except e: ctx.record_fail("test_f37_spatial_3d_doppler_shift", String(e))
-    try: test_f37_procedural_cytomic_svf(ctx); ctx.record_pass("test_f37_procedural_cytomic_svf") except e: ctx.record_fail("test_f37_procedural_cytomic_svf", String(e))
-    try: test_f37_modal_resonator_harmonic(ctx); ctx.record_pass("test_f37_modal_resonator_harmonic") except e: ctx.record_fail("test_f37_modal_resonator_harmonic", String(e))
+    try:
+        test_f37_spatial_3d_distance_attenuation(ctx)
+        ctx.record_pass("test_f37_spatial_3d_distance_attenuation")
+    except e:
+        ctx.record_fail("test_f37_spatial_3d_distance_attenuation", String(e))
+    try:
+        test_f37_spatial_3d_stereo_panning(ctx)
+        ctx.record_pass("test_f37_spatial_3d_stereo_panning")
+    except e:
+        ctx.record_fail("test_f37_spatial_3d_stereo_panning", String(e))
+    try:
+        test_f37_spatial_3d_doppler_shift(ctx)
+        ctx.record_pass("test_f37_spatial_3d_doppler_shift")
+    except e:
+        ctx.record_fail("test_f37_spatial_3d_doppler_shift", String(e))
+    try:
+        test_f37_procedural_cytomic_svf(ctx)
+        ctx.record_pass("test_f37_procedural_cytomic_svf")
+    except e:
+        ctx.record_fail("test_f37_procedural_cytomic_svf", String(e))
+    try:
+        test_f37_modal_resonator_harmonic(ctx)
+        ctx.record_pass("test_f37_modal_resonator_harmonic")
+    except e:
+        ctx.record_fail("test_f37_modal_resonator_harmonic", String(e))
 
-    try: test_f38_evdev_key_mapping(ctx); ctx.record_pass("test_f38_evdev_key_mapping") except e: ctx.record_fail("test_f38_evdev_key_mapping", String(e))
-    try: test_f38_raw_unaccelerated_mouse_delta(ctx); ctx.record_pass("test_f38_raw_unaccelerated_mouse_delta") except e: ctx.record_fail("test_f38_raw_unaccelerated_mouse_delta", String(e))
-    try: test_f38_evdev_ff_rumble_effect(ctx); ctx.record_pass("test_f38_evdev_ff_rumble_effect") except e: ctx.record_fail("test_f38_evdev_ff_rumble_effect", String(e))
-    try: test_f38_pointer_lock_symmetry(ctx); ctx.record_pass("test_f38_pointer_lock_symmetry") except e: ctx.record_fail("test_f38_pointer_lock_symmetry", String(e))
-    try: test_f38_dual_motor_haptic_range(ctx); ctx.record_pass("test_f38_dual_motor_haptic_range") except e: ctx.record_fail("test_f38_dual_motor_haptic_range", String(e))
+    try:
+        test_f38_evdev_key_mapping(ctx)
+        ctx.record_pass("test_f38_evdev_key_mapping")
+    except e:
+        ctx.record_fail("test_f38_evdev_key_mapping", String(e))
+    try:
+        test_f38_raw_unaccelerated_mouse_delta(ctx)
+        ctx.record_pass("test_f38_raw_unaccelerated_mouse_delta")
+    except e:
+        ctx.record_fail("test_f38_raw_unaccelerated_mouse_delta", String(e))
+    try:
+        test_f38_evdev_ff_rumble_effect(ctx)
+        ctx.record_pass("test_f38_evdev_ff_rumble_effect")
+    except e:
+        ctx.record_fail("test_f38_evdev_ff_rumble_effect", String(e))
+    try:
+        test_f38_pointer_lock_symmetry(ctx)
+        ctx.record_pass("test_f38_pointer_lock_symmetry")
+    except e:
+        ctx.record_fail("test_f38_pointer_lock_symmetry", String(e))
+    try:
+        test_f38_dual_motor_haptic_range(ctx)
+        ctx.record_pass("test_f38_dual_motor_haptic_range")
+    except e:
+        ctx.record_fail("test_f38_dual_motor_haptic_range", String(e))
 
-    try: test_f39_mcp_query_ping(ctx); ctx.record_pass("test_f39_mcp_query_ping") except e: ctx.record_fail("test_f39_mcp_query_ping", String(e))
-    try: test_f39_cvar_lookup_and_set(ctx); ctx.record_pass("test_f39_cvar_lookup_and_set") except e: ctx.record_fail("test_f39_cvar_lookup_and_set", String(e))
-    try: test_f39_flamebar_zone_profiling(ctx); ctx.record_pass("test_f39_flamebar_zone_profiling") except e: ctx.record_fail("test_f39_flamebar_zone_profiling", String(e))
-    try: test_f39_gpu_buffer_inspector_bounds(ctx); ctx.record_pass("test_f39_gpu_buffer_inspector_bounds") except e: ctx.record_fail("test_f39_gpu_buffer_inspector_bounds", String(e))
-    try: test_f39_mcp_command_execution(ctx); ctx.record_pass("test_f39_mcp_command_execution") except e: ctx.record_fail("test_f39_mcp_command_execution", String(e))
+    try:
+        test_f39_mcp_query_ping(ctx)
+        ctx.record_pass("test_f39_mcp_query_ping")
+    except e:
+        ctx.record_fail("test_f39_mcp_query_ping", String(e))
+    try:
+        test_f39_cvar_lookup_and_set(ctx)
+        ctx.record_pass("test_f39_cvar_lookup_and_set")
+    except e:
+        ctx.record_fail("test_f39_cvar_lookup_and_set", String(e))
+    try:
+        test_f39_flamebar_zone_profiling(ctx)
+        ctx.record_pass("test_f39_flamebar_zone_profiling")
+    except e:
+        ctx.record_fail("test_f39_flamebar_zone_profiling", String(e))
+    try:
+        test_f39_gpu_buffer_inspector_bounds(ctx)
+        ctx.record_pass("test_f39_gpu_buffer_inspector_bounds")
+    except e:
+        ctx.record_fail("test_f39_gpu_buffer_inspector_bounds", String(e))
+    try:
+        test_f39_mcp_command_execution(ctx)
+        ctx.record_pass("test_f39_mcp_command_execution")
+    except e:
+        ctx.record_fail("test_f39_mcp_command_execution", String(e))
 
 
 def main() raises:

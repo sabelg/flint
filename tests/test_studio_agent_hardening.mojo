@@ -566,7 +566,7 @@ def test_mcp_deferred_items() raises:
     )
     assert_true(get_time() - t0 < 2.0, "starting the cook must not block")
     assert_true(started.find('"pending":true').or_else(-1) >= 0 and started.find('"build_id":').or_else(-1) >= 0, "cook is deferred: " + started)
-    var bid_at = started.find('"build_id":') + 11
+    var bid_at = started.find('"build_id":').or_else(-1) + 11
     var bid = 0
     var sb = started.as_bytes()
     while bid_at < len(sb) and sb[bid_at] >= 48 and sb[bid_at] <= 57:

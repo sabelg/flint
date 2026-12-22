@@ -143,7 +143,11 @@ def test_t4_asset_pipeline_full_ingestion(mut ctx: TestContext) raises:
 
 def run_all(mut ctx: TestContext) raises:
     ctx.start_suite("T4_RealWorld_AssetPipeline")
-    try: test_t4_asset_pipeline_full_ingestion(ctx); ctx.record_pass("test_t4_asset_pipeline_full_ingestion") except e: ctx.record_fail("test_t4_asset_pipeline_full_ingestion", String(e))
+    try:
+        test_t4_asset_pipeline_full_ingestion(ctx)
+        ctx.record_pass("test_t4_asset_pipeline_full_ingestion")
+    except e:
+        ctx.record_fail("test_t4_asset_pipeline_full_ingestion", String(e))
 
 
 def main() raises:

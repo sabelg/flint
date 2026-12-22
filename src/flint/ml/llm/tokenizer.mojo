@@ -269,7 +269,7 @@ struct BpeTokenizer(Movable):
         # the digit run length of the split regex: \p{N}{1,3} (Llama 3) or \p{N} (Qwen)
         var pre = doc.object_get(root, "pre_tokenizer")
         tok.digits = 1
-        if _find_regex(doc, pre).find("\\p{N}{1,3}") >= 0:
+        if _find_regex(doc, pre).find("\\p{N}{1,3}").or_else(-1) >= 0:
             tok.digits = 3
         var bu = _bytes_to_unicode()
         var inv = Dict[Int, Int]()

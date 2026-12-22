@@ -238,7 +238,11 @@ def test_t4_openworld_full_exploration(mut ctx: TestContext) raises:
 
 def run_all(mut ctx: TestContext) raises:
     ctx.start_suite("T4_RealWorld_OpenWorld")
-    try: test_t4_openworld_full_exploration(ctx); ctx.record_pass("test_t4_openworld_full_exploration") except e: ctx.record_fail("test_t4_openworld_full_exploration", String(e))
+    try:
+        test_t4_openworld_full_exploration(ctx)
+        ctx.record_pass("test_t4_openworld_full_exploration")
+    except e:
+        ctx.record_fail("test_t4_openworld_full_exploration", String(e))
 
 
 def main() raises:

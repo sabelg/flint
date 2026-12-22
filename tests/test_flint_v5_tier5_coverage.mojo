@@ -1888,8 +1888,8 @@ def _build_dwa_exr_with_header_counts(
         out.append(b)
     out.append(0)
     _put_le32(out, 3 * 18 + 1)
-    for ch in ["B", "G", "R"]:
-        out.append(UInt8(ord(ch)))
+    for channel in String("BGR").as_bytes():
+        out.append(channel)
         out.append(0)
         _put_le32(out, 1)  # HALF
         out.append(0); out.append(0); out.append(0); out.append(0)

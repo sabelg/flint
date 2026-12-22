@@ -57,7 +57,7 @@ def _count(hay: String, needle: String) -> Int:
     var n = 0
     var at = 0
     while True:
-        var k = hay.find(needle, at)
+        var k = hay.find(needle, at).or_else(-1)
         if k < 0:
             return n
         n += 1
@@ -131,8 +131,8 @@ def test_data_uri() raises:
     var bin_at = 20 + (Int(glb[12]) | (Int(glb[13]) << 8) | (Int(glb[14]) << 16) | (Int(glb[15]) << 24)) + 8
     var png = List[UInt8]()
     # the first buffer view is the texture: offset 0
-    var k = js.find('"byteLength": ', js.find('"bufferViews"'))
-    var e = js.find("}", k)
+    var k = js.find('"byteLength": ', js.find('"bufferViews"').or_else(-1)).or_else(-1)
+    var e = js.find("}", k).or_else(-1)
     var length = Int(String(js[byte=k + 14:e]))
     for i in range(length):
         png.append(glb[bin_at + i])

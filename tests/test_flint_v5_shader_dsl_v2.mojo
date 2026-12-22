@@ -805,9 +805,9 @@ def test_v9_single_path_ir_wgsl_bindings_and_lifo_validation() raises:
     # 2. Verify WGSL WPO emission has zero `@group(1) @binding(6)` collision (`flint_audio` vs `flint_orm_tex`)
     var sh = SurfaceShader("v9_wpo_wgsl_bindings", _eval_v2_full_shader)
     var wpo_wgsl = sh.compile_wpo_wgsl()
-    var first_b6 = wpo_wgsl.find("@group(1) @binding(6)")
+    var first_b6 = wpo_wgsl.find("@group(1) @binding(6)").or_else(-1)
     if first_b6 >= 0:
-        var second_b6 = wpo_wgsl.find("@group(1) @binding(6)", first_b6 + 1)
+        var second_b6 = wpo_wgsl.find("@group(1) @binding(6)", first_b6 + 1).or_else(-1)
         assert_equal(second_b6, -1, "v9: emit_surface_wpo_wgsl must not duplicate @group(1) @binding(6)")
     assert_true(validate_wgsl_source(wpo_wgsl).valid, "v9: WPO WGSL with non-colliding bindings must validate")
 

@@ -231,13 +231,13 @@ def test_asset_reload() raises:
             var before_t = host.stage.clip_time(root)
             var meshes = len(ren.cpu_meshes)
             var rejected_so = prefix + "_rejected.so"
-            var rejected = _fail_source().replace(
+            var rejected_body = _fail_source().replace(
                 '    _s.state_set("wheel.angle", 999)',
                 '    _ = _s.load_model("tests/fixtures/animation/morph_unrigged.glb")\n'
                 + '    var transforms = List[Mat4]()\n    transforms.append(Mat4())\n'
                 + '    _ = _s.instances(box(1,1,1), mat_pbr(), transforms)',
             )
-            rejected = "from flint.core.math import Mat4\nfrom flint.procedural.shapes import box\nfrom flint.procedural.textures import mat_pbr\n" + rejected
+            var rejected = "from flint.core.math import Mat4\nfrom flint.procedural.shapes import box\nfrom flint.procedural.textures import mat_pbr\n" + rejected_body
             assert_true(_write_text(source, rejected))
             assert_true(_compile_guest_so(info[0], info[1], source, rejected_so) >= 0)
             for attempt in range(2):
@@ -469,7 +469,7 @@ def _mock_v6_set_foliage_field_gpu_ok(
     _lod0_n: Int,
     _lod1_ptr: Pointer[UInt32, ImmAnyOrigin],
     _lod1_n: Int,
-    _tr_pos: Pointer[UInt32, ImmAnyOrigin],
+    _tr_pos: Optional[Pointer[UInt32, ImmAnyOrigin]],
     _tr_vel: Pointer[UInt32, ImmAnyOrigin],
     _tr_n: Int,
 ) abi("C") -> Int:

@@ -542,7 +542,6 @@ def _pw_worker(ctx_addr: Int, job: Int):
     var e0 = job * _CHUNK
     var e1 = min(c[].n, e0 + _CHUNK)
     var pa = fptr_at(c[].a)
-    var pb = fptr_at(c[].b)
     var po = fptr_at(c[].o)
     var op = c[].op
     if c[].mode == 2:
@@ -557,6 +556,7 @@ def _pw_worker(ctx_addr: Int, job: Int):
                 r = v * v
             po.unsafe_offset(e).unsafe_store[alignment=1](r)
         return
+    var pb = fptr_at(c[].b)
     var inner = c[].inner
     var swapped = c[].mode == 1
     var e = e0

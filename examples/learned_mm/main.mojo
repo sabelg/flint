@@ -399,7 +399,8 @@ def main() raises:
             cv.bar(UInt32(0xFF66BB6A) if pa.state == PA_IDLE else (UInt32(0xFFFFB300) if pa.state == PA_BLEND else UInt32(0xFFE53935)), W // 2, W)
             var name = String(shot)
             while name.byte_length() < 4:
-                name = "0" + name
+                var prefixed = "0" + name
+                name = prefixed^
             _ = write_png(out + "/f" + name + ".png", cv.px, W, H, False)
             shot += 1
         if flash > 0:

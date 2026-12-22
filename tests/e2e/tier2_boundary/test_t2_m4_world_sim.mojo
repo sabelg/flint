@@ -582,65 +582,265 @@ def test_b_f39_cvar_entry_index(mut ctx: TestContext) raises:
 def run_all(mut ctx: TestContext) raises:
     ctx.start_suite("T2_M4_WorldSim_Boundary")
 
-    try: test_b_f30_zero_volume_aabb(ctx); ctx.record_pass("test_b_f30_zero_volume_aabb") except e: ctx.record_fail("test_b_f30_zero_volume_aabb", String(e))
-    try: test_b_f30_touching_face_aabb(ctx); ctx.record_pass("test_b_f30_touching_face_aabb") except e: ctx.record_fail("test_b_f30_touching_face_aabb", String(e))
-    try: test_b_f30_empty_broadphase_input(ctx); ctx.record_pass("test_b_f30_empty_broadphase_input") except e: ctx.record_fail("test_b_f30_empty_broadphase_input", String(e))
-    try: test_b_f30_exact_cell_boundary_hash(ctx); ctx.record_pass("test_b_f30_exact_cell_boundary_hash") except e: ctx.record_fail("test_b_f30_exact_cell_boundary_hash", String(e))
-    try: test_b_f30_extreme_distant_aabb(ctx); ctx.record_pass("test_b_f30_extreme_distant_aabb") except e: ctx.record_fail("test_b_f30_extreme_distant_aabb", String(e))
+    try:
+        test_b_f30_zero_volume_aabb(ctx)
+        ctx.record_pass("test_b_f30_zero_volume_aabb")
+    except e:
+        ctx.record_fail("test_b_f30_zero_volume_aabb", String(e))
+    try:
+        test_b_f30_touching_face_aabb(ctx)
+        ctx.record_pass("test_b_f30_touching_face_aabb")
+    except e:
+        ctx.record_fail("test_b_f30_touching_face_aabb", String(e))
+    try:
+        test_b_f30_empty_broadphase_input(ctx)
+        ctx.record_pass("test_b_f30_empty_broadphase_input")
+    except e:
+        ctx.record_fail("test_b_f30_empty_broadphase_input", String(e))
+    try:
+        test_b_f30_exact_cell_boundary_hash(ctx)
+        ctx.record_pass("test_b_f30_exact_cell_boundary_hash")
+    except e:
+        ctx.record_fail("test_b_f30_exact_cell_boundary_hash", String(e))
+    try:
+        test_b_f30_extreme_distant_aabb(ctx)
+        ctx.record_pass("test_b_f30_extreme_distant_aabb")
+    except e:
+        ctx.record_fail("test_b_f30_extreme_distant_aabb", String(e))
 
-    try: test_b_f31_concentric_spheres_penetration(ctx); ctx.record_pass("test_b_f31_concentric_spheres_penetration") except e: ctx.record_fail("test_b_f31_concentric_spheres_penetration", String(e))
-    try: test_b_f31_touching_spheres_zero_penetration(ctx); ctx.record_pass("test_b_f31_touching_spheres_zero_penetration") except e: ctx.record_fail("test_b_f31_touching_spheres_zero_penetration", String(e))
-    try: test_b_f31_degenerate_capsule_point(ctx); ctx.record_pass("test_b_f31_degenerate_capsule_point") except e: ctx.record_fail("test_b_f31_degenerate_capsule_point", String(e))
-    try: test_b_f31_deep_sat_penetration_clamping(ctx); ctx.record_pass("test_b_f31_deep_sat_penetration_clamping") except e: ctx.record_fail("test_b_f31_deep_sat_penetration_clamping", String(e))
-    try: test_b_f31_parallel_contact_normals(ctx); ctx.record_pass("test_b_f31_parallel_contact_normals") except e: ctx.record_fail("test_b_f31_parallel_contact_normals", String(e))
+    try:
+        test_b_f31_concentric_spheres_penetration(ctx)
+        ctx.record_pass("test_b_f31_concentric_spheres_penetration")
+    except e:
+        ctx.record_fail("test_b_f31_concentric_spheres_penetration", String(e))
+    try:
+        test_b_f31_touching_spheres_zero_penetration(ctx)
+        ctx.record_pass("test_b_f31_touching_spheres_zero_penetration")
+    except e:
+        ctx.record_fail("test_b_f31_touching_spheres_zero_penetration", String(e))
+    try:
+        test_b_f31_degenerate_capsule_point(ctx)
+        ctx.record_pass("test_b_f31_degenerate_capsule_point")
+    except e:
+        ctx.record_fail("test_b_f31_degenerate_capsule_point", String(e))
+    try:
+        test_b_f31_deep_sat_penetration_clamping(ctx)
+        ctx.record_pass("test_b_f31_deep_sat_penetration_clamping")
+    except e:
+        ctx.record_fail("test_b_f31_deep_sat_penetration_clamping", String(e))
+    try:
+        test_b_f31_parallel_contact_normals(ctx)
+        ctx.record_pass("test_b_f31_parallel_contact_normals")
+    except e:
+        ctx.record_fail("test_b_f31_parallel_contact_normals", String(e))
 
-    try: test_b_f32_zero_mass_static_body(ctx); ctx.record_pass("test_b_f32_zero_mass_static_body") except e: ctx.record_fail("test_b_f32_zero_mass_static_body", String(e))
-    try: test_b_f32_zero_compliance_rigid(ctx); ctx.record_pass("test_b_f32_zero_compliance_rigid") except e: ctx.record_fail("test_b_f32_zero_compliance_rigid", String(e))
-    try: test_b_f32_extreme_compliance_soft(ctx); ctx.record_pass("test_b_f32_extreme_compliance_soft") except e: ctx.record_fail("test_b_f32_extreme_compliance_soft", String(e))
-    try: test_b_f32_rodrigues_zero_rotation(ctx); ctx.record_pass("test_b_f32_rodrigues_zero_rotation") except e: ctx.record_fail("test_b_f32_rodrigues_zero_rotation", String(e))
-    try: test_b_f32_simd_lanes_count(ctx); ctx.record_pass("test_b_f32_simd_lanes_count") except e: ctx.record_fail("test_b_f32_simd_lanes_count", String(e))
+    try:
+        test_b_f32_zero_mass_static_body(ctx)
+        ctx.record_pass("test_b_f32_zero_mass_static_body")
+    except e:
+        ctx.record_fail("test_b_f32_zero_mass_static_body", String(e))
+    try:
+        test_b_f32_zero_compliance_rigid(ctx)
+        ctx.record_pass("test_b_f32_zero_compliance_rigid")
+    except e:
+        ctx.record_fail("test_b_f32_zero_compliance_rigid", String(e))
+    try:
+        test_b_f32_extreme_compliance_soft(ctx)
+        ctx.record_pass("test_b_f32_extreme_compliance_soft")
+    except e:
+        ctx.record_fail("test_b_f32_extreme_compliance_soft", String(e))
+    try:
+        test_b_f32_rodrigues_zero_rotation(ctx)
+        ctx.record_pass("test_b_f32_rodrigues_zero_rotation")
+    except e:
+        ctx.record_fail("test_b_f32_rodrigues_zero_rotation", String(e))
+    try:
+        test_b_f32_simd_lanes_count(ctx)
+        ctx.record_pass("test_b_f32_simd_lanes_count")
+    except e:
+        ctx.record_fail("test_b_f32_simd_lanes_count", String(e))
 
-    try: test_b_f33_zero_slip_zero_force(ctx); ctx.record_pass("test_b_f33_zero_slip_zero_force") except e: ctx.record_fail("test_b_f33_zero_slip_zero_force", String(e))
-    try: test_b_f33_ninety_deg_slip_peak(ctx); ctx.record_pass("test_b_f33_ninety_deg_slip_peak") except e: ctx.record_fail("test_b_f33_ninety_deg_slip_peak", String(e))
-    try: test_b_f33_zero_normal_load_airborne(ctx); ctx.record_pass("test_b_f33_zero_normal_load_airborne") except e: ctx.record_fail("test_b_f33_zero_normal_load_airborne", String(e))
-    try: test_b_f33_suspension_full_compression(ctx); ctx.record_pass("test_b_f33_suspension_full_compression") except e: ctx.record_fail("test_b_f33_suspension_full_compression", String(e))
-    try: test_b_f33_symmetric_negative_slip(ctx); ctx.record_pass("test_b_f33_symmetric_negative_slip") except e: ctx.record_fail("test_b_f33_symmetric_negative_slip", String(e))
+    try:
+        test_b_f33_zero_slip_zero_force(ctx)
+        ctx.record_pass("test_b_f33_zero_slip_zero_force")
+    except e:
+        ctx.record_fail("test_b_f33_zero_slip_zero_force", String(e))
+    try:
+        test_b_f33_ninety_deg_slip_peak(ctx)
+        ctx.record_pass("test_b_f33_ninety_deg_slip_peak")
+    except e:
+        ctx.record_fail("test_b_f33_ninety_deg_slip_peak", String(e))
+    try:
+        test_b_f33_zero_normal_load_airborne(ctx)
+        ctx.record_pass("test_b_f33_zero_normal_load_airborne")
+    except e:
+        ctx.record_fail("test_b_f33_zero_normal_load_airborne", String(e))
+    try:
+        test_b_f33_suspension_full_compression(ctx)
+        ctx.record_pass("test_b_f33_suspension_full_compression")
+    except e:
+        ctx.record_fail("test_b_f33_suspension_full_compression", String(e))
+    try:
+        test_b_f33_symmetric_negative_slip(ctx)
+        ctx.record_pass("test_b_f33_symmetric_negative_slip")
+    except e:
+        ctx.record_fail("test_b_f33_symmetric_negative_slip", String(e))
 
-    try: test_b_f34_identity_quat(ctx); ctx.record_pass("test_b_f34_identity_quat") except e: ctx.record_fail("test_b_f34_identity_quat", String(e))
-    try: test_b_f34_antipodal_flip_alignment(ctx); ctx.record_pass("test_b_f34_antipodal_flip_alignment") except e: ctx.record_fail("test_b_f34_antipodal_flip_alignment", String(e))
-    try: test_b_f34_blend_space_exact_corners(ctx); ctx.record_pass("test_b_f34_blend_space_exact_corners") except e: ctx.record_fail("test_b_f34_blend_space_exact_corners", String(e))
-    try: test_b_f34_blend_space_uniform_center(ctx); ctx.record_pass("test_b_f34_blend_space_uniform_center") except e: ctx.record_fail("test_b_f34_blend_space_uniform_center", String(e))
-    try: test_b_f34_quat_180_deg_rotation(ctx); ctx.record_pass("test_b_f34_quat_180_deg_rotation") except e: ctx.record_fail("test_b_f34_quat_180_deg_rotation", String(e))
+    try:
+        test_b_f34_identity_quat(ctx)
+        ctx.record_pass("test_b_f34_identity_quat")
+    except e:
+        ctx.record_fail("test_b_f34_identity_quat", String(e))
+    try:
+        test_b_f34_antipodal_flip_alignment(ctx)
+        ctx.record_pass("test_b_f34_antipodal_flip_alignment")
+    except e:
+        ctx.record_fail("test_b_f34_antipodal_flip_alignment", String(e))
+    try:
+        test_b_f34_blend_space_exact_corners(ctx)
+        ctx.record_pass("test_b_f34_blend_space_exact_corners")
+    except e:
+        ctx.record_fail("test_b_f34_blend_space_exact_corners", String(e))
+    try:
+        test_b_f34_blend_space_uniform_center(ctx)
+        ctx.record_pass("test_b_f34_blend_space_uniform_center")
+    except e:
+        ctx.record_fail("test_b_f34_blend_space_uniform_center", String(e))
+    try:
+        test_b_f34_quat_180_deg_rotation(ctx)
+        ctx.record_pass("test_b_f34_quat_180_deg_rotation")
+    except e:
+        ctx.record_fail("test_b_f34_quat_180_deg_rotation", String(e))
 
-    try: test_b_f35_ik_target_at_exact_reach(ctx); ctx.record_pass("test_b_f35_ik_target_at_exact_reach") except e: ctx.record_fail("test_b_f35_ik_target_at_exact_reach", String(e))
-    try: test_b_f35_ik_target_beyond_reach(ctx); ctx.record_pass("test_b_f35_ik_target_beyond_reach") except e: ctx.record_fail("test_b_f35_ik_target_beyond_reach", String(e))
-    try: test_b_f35_ik_target_at_origin(ctx); ctx.record_pass("test_b_f35_ik_target_at_origin") except e: ctx.record_fail("test_b_f35_ik_target_at_origin", String(e))
-    try: test_b_f35_aim_rotation_collinear_forward(ctx); ctx.record_pass("test_b_f35_aim_rotation_collinear_forward") except e: ctx.record_fail("test_b_f35_aim_rotation_collinear_forward", String(e))
-    try: test_b_f35_aim_rotation_180_deg_turn(ctx); ctx.record_pass("test_b_f35_aim_rotation_180_deg_turn") except e: ctx.record_fail("test_b_f35_aim_rotation_180_deg_turn", String(e))
+    try:
+        test_b_f35_ik_target_at_exact_reach(ctx)
+        ctx.record_pass("test_b_f35_ik_target_at_exact_reach")
+    except e:
+        ctx.record_fail("test_b_f35_ik_target_at_exact_reach", String(e))
+    try:
+        test_b_f35_ik_target_beyond_reach(ctx)
+        ctx.record_pass("test_b_f35_ik_target_beyond_reach")
+    except e:
+        ctx.record_fail("test_b_f35_ik_target_beyond_reach", String(e))
+    try:
+        test_b_f35_ik_target_at_origin(ctx)
+        ctx.record_pass("test_b_f35_ik_target_at_origin")
+    except e:
+        ctx.record_fail("test_b_f35_ik_target_at_origin", String(e))
+    try:
+        test_b_f35_aim_rotation_collinear_forward(ctx)
+        ctx.record_pass("test_b_f35_aim_rotation_collinear_forward")
+    except e:
+        ctx.record_fail("test_b_f35_aim_rotation_collinear_forward", String(e))
+    try:
+        test_b_f35_aim_rotation_180_deg_turn(ctx)
+        ctx.record_pass("test_b_f35_aim_rotation_180_deg_turn")
+    except e:
+        ctx.record_fail("test_b_f35_aim_rotation_180_deg_turn", String(e))
 
-    try: test_b_f36_svf_nyquist_frequency(ctx); ctx.record_pass("test_b_f36_svf_nyquist_frequency") except e: ctx.record_fail("test_b_f36_svf_nyquist_frequency", String(e))
-    try: test_b_f36_svf_sub_bass_frequency(ctx); ctx.record_pass("test_b_f36_svf_sub_bass_frequency") except e: ctx.record_fail("test_b_f36_svf_sub_bass_frequency", String(e))
-    try: test_b_f36_svf_silent_input(ctx); ctx.record_pass("test_b_f36_svf_silent_input") except e: ctx.record_fail("test_b_f36_svf_silent_input", String(e))
-    try: test_b_f36_modal_resonator_low_frequency(ctx); ctx.record_pass("test_b_f36_modal_resonator_low_frequency") except e: ctx.record_fail("test_b_f36_modal_resonator_low_frequency", String(e))
-    try: test_b_f36_modal_resonator_decay_monotonic(ctx); ctx.record_pass("test_b_f36_modal_resonator_decay_monotonic") except e: ctx.record_fail("test_b_f36_modal_resonator_decay_monotonic", String(e))
+    try:
+        test_b_f36_svf_nyquist_frequency(ctx)
+        ctx.record_pass("test_b_f36_svf_nyquist_frequency")
+    except e:
+        ctx.record_fail("test_b_f36_svf_nyquist_frequency", String(e))
+    try:
+        test_b_f36_svf_sub_bass_frequency(ctx)
+        ctx.record_pass("test_b_f36_svf_sub_bass_frequency")
+    except e:
+        ctx.record_fail("test_b_f36_svf_sub_bass_frequency", String(e))
+    try:
+        test_b_f36_svf_silent_input(ctx)
+        ctx.record_pass("test_b_f36_svf_silent_input")
+    except e:
+        ctx.record_fail("test_b_f36_svf_silent_input", String(e))
+    try:
+        test_b_f36_modal_resonator_low_frequency(ctx)
+        ctx.record_pass("test_b_f36_modal_resonator_low_frequency")
+    except e:
+        ctx.record_fail("test_b_f36_modal_resonator_low_frequency", String(e))
+    try:
+        test_b_f36_modal_resonator_decay_monotonic(ctx)
+        ctx.record_pass("test_b_f36_modal_resonator_decay_monotonic")
+    except e:
+        ctx.record_fail("test_b_f36_modal_resonator_decay_monotonic", String(e))
 
-    try: test_b_f37_source_at_listener_origin(ctx); ctx.record_pass("test_b_f37_source_at_listener_origin") except e: ctx.record_fail("test_b_f37_source_at_listener_origin", String(e))
-    try: test_b_f37_source_beyond_max_distance(ctx); ctx.record_pass("test_b_f37_source_beyond_max_distance") except e: ctx.record_fail("test_b_f37_source_beyond_max_distance", String(e))
-    try: test_b_f37_pure_left_source(ctx); ctx.record_pass("test_b_f37_pure_left_source") except e: ctx.record_fail("test_b_f37_pure_left_source", String(e))
-    try: test_b_f37_pure_right_source(ctx); ctx.record_pass("test_b_f37_pure_right_source") except e: ctx.record_fail("test_b_f37_pure_right_source", String(e))
-    try: test_b_f37_doppler_subsonic_limit(ctx); ctx.record_pass("test_b_f37_doppler_subsonic_limit") except e: ctx.record_fail("test_b_f37_doppler_subsonic_limit", String(e))
+    try:
+        test_b_f37_source_at_listener_origin(ctx)
+        ctx.record_pass("test_b_f37_source_at_listener_origin")
+    except e:
+        ctx.record_fail("test_b_f37_source_at_listener_origin", String(e))
+    try:
+        test_b_f37_source_beyond_max_distance(ctx)
+        ctx.record_pass("test_b_f37_source_beyond_max_distance")
+    except e:
+        ctx.record_fail("test_b_f37_source_beyond_max_distance", String(e))
+    try:
+        test_b_f37_pure_left_source(ctx)
+        ctx.record_pass("test_b_f37_pure_left_source")
+    except e:
+        ctx.record_fail("test_b_f37_pure_left_source", String(e))
+    try:
+        test_b_f37_pure_right_source(ctx)
+        ctx.record_pass("test_b_f37_pure_right_source")
+    except e:
+        ctx.record_fail("test_b_f37_pure_right_source", String(e))
+    try:
+        test_b_f37_doppler_subsonic_limit(ctx)
+        ctx.record_pass("test_b_f37_doppler_subsonic_limit")
+    except e:
+        ctx.record_fail("test_b_f37_doppler_subsonic_limit", String(e))
 
-    try: test_b_f38_key_code_zero(ctx); ctx.record_pass("test_b_f38_key_code_zero") except e: ctx.record_fail("test_b_f38_key_code_zero", String(e))
-    try: test_b_f38_key_code_escape(ctx); ctx.record_pass("test_b_f38_key_code_escape") except e: ctx.record_fail("test_b_f38_key_code_escape", String(e))
-    try: test_b_f38_key_code_w(ctx); ctx.record_pass("test_b_f38_key_code_w") except e: ctx.record_fail("test_b_f38_key_code_w", String(e))
-    try: test_b_f38_key_code_space(ctx); ctx.record_pass("test_b_f38_key_code_space") except e: ctx.record_fail("test_b_f38_key_code_space", String(e))
-    try: test_b_f38_unmapped_high_key(ctx); ctx.record_pass("test_b_f38_unmapped_high_key") except e: ctx.record_fail("test_b_f38_unmapped_high_key", String(e))
+    try:
+        test_b_f38_key_code_zero(ctx)
+        ctx.record_pass("test_b_f38_key_code_zero")
+    except e:
+        ctx.record_fail("test_b_f38_key_code_zero", String(e))
+    try:
+        test_b_f38_key_code_escape(ctx)
+        ctx.record_pass("test_b_f38_key_code_escape")
+    except e:
+        ctx.record_fail("test_b_f38_key_code_escape", String(e))
+    try:
+        test_b_f38_key_code_w(ctx)
+        ctx.record_pass("test_b_f38_key_code_w")
+    except e:
+        ctx.record_fail("test_b_f38_key_code_w", String(e))
+    try:
+        test_b_f38_key_code_space(ctx)
+        ctx.record_pass("test_b_f38_key_code_space")
+    except e:
+        ctx.record_fail("test_b_f38_key_code_space", String(e))
+    try:
+        test_b_f38_unmapped_high_key(ctx)
+        ctx.record_pass("test_b_f38_unmapped_high_key")
+    except e:
+        ctx.record_fail("test_b_f38_unmapped_high_key", String(e))
 
-    try: test_b_f39_cvar_entry_out_of_bounds(ctx); ctx.record_pass("test_b_f39_cvar_entry_out_of_bounds") except e: ctx.record_fail("test_b_f39_cvar_entry_out_of_bounds", String(e))
-    try: test_b_f39_debug_draw_toggle(ctx); ctx.record_pass("test_b_f39_debug_draw_toggle") except e: ctx.record_fail("test_b_f39_debug_draw_toggle", String(e))
-    try: test_b_f39_mcp_unknown_tool(ctx); ctx.record_pass("test_b_f39_mcp_unknown_tool") except e: ctx.record_fail("test_b_f39_mcp_unknown_tool", String(e))
-    try: test_b_f39_mcp_engine_info(ctx); ctx.record_pass("test_b_f39_mcp_engine_info") except e: ctx.record_fail("test_b_f39_mcp_engine_info", String(e))
-    try: test_b_f39_cvar_entry_index(ctx); ctx.record_pass("test_b_f39_cvar_entry_index") except e: ctx.record_fail("test_b_f39_cvar_entry_index", String(e))
+    try:
+        test_b_f39_cvar_entry_out_of_bounds(ctx)
+        ctx.record_pass("test_b_f39_cvar_entry_out_of_bounds")
+    except e:
+        ctx.record_fail("test_b_f39_cvar_entry_out_of_bounds", String(e))
+    try:
+        test_b_f39_debug_draw_toggle(ctx)
+        ctx.record_pass("test_b_f39_debug_draw_toggle")
+    except e:
+        ctx.record_fail("test_b_f39_debug_draw_toggle", String(e))
+    try:
+        test_b_f39_mcp_unknown_tool(ctx)
+        ctx.record_pass("test_b_f39_mcp_unknown_tool")
+    except e:
+        ctx.record_fail("test_b_f39_mcp_unknown_tool", String(e))
+    try:
+        test_b_f39_mcp_engine_info(ctx)
+        ctx.record_pass("test_b_f39_mcp_engine_info")
+    except e:
+        ctx.record_fail("test_b_f39_mcp_engine_info", String(e))
+    try:
+        test_b_f39_cvar_entry_index(ctx)
+        ctx.record_pass("test_b_f39_cvar_entry_index")
+    except e:
+        ctx.record_fail("test_b_f39_cvar_entry_index", String(e))
 
 
 def main() raises:

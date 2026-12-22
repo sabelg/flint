@@ -932,7 +932,7 @@ def main() raises:
     )
     print(
         "  [3] NPC LLM ECS: sanitized_ok="
-        + String(clean_prompt.find("<|im_start|>") < 0)
+        + String(clean_prompt.find("<|im_start|>").or_else(-1) < 0)
         + " completed_utterance=\""
         + final_npc.last_completed_text
         + "\" transient_reaped="

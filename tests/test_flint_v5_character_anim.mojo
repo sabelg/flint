@@ -4833,7 +4833,7 @@ def _make_dense_grid_prism_mesh(nx: Int, ny: Int, nz: Int) -> NativeMesh:
                 m.positions.append(py)
                 m.positions.append(pz)
 
-    def _gid(idx_map_ref: List[Int], ix: Int, iy: Int, iz: Int) {ref} -> Int:
+    def _gid(idx_map_ref: List[Int], ix: Int, iy: Int, iz: Int) {imm} -> Int:
         return idx_map_ref[(iz * (ny + 1) + iy) * (nx + 1) + ix]
 
     # +Z and -Z faces

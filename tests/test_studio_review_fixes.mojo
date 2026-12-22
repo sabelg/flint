@@ -187,7 +187,7 @@ def test_build_paths_ownership_and_async() raises:
     )
     assert_true(_unescape(r).find('"pending":true').or_else(-1) >= 0, "socket builds are async: " + r)
     assert_true(get_time() - t0 < 30.0, "a socket client's build never waits for the compiler, even with async:false")
-    var bid_at = r.find("build_id")
+    var bid_at = r.find("build_id").or_else(-1)
     assert_true(bid_at >= 0)
     var digits = String("")
     var i = bid_at

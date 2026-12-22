@@ -153,8 +153,8 @@ def test_director_hard_enforcement_acp_spine_and_multistep_rollback() raises:
 
     var base_ent_count = len(studio.entities)
     var db = _mcp_call(mcp, studio, assets, pool, 3, "director.step", '{"stage_id":0,"action":"begin","dispatch_acp":true}')
-    assert_true(db.find('"ok":true') >= 0, db)
-    assert_true(db.find('"acp_dispatched":true') >= 0, db)
+    assert_true(db.find('"ok":true').or_else(-1) >= 0, db)
+    assert_true(db.find('"acp_dispatched":true').or_else(-1) >= 0, db)
     assert_equal(studio.agent_runtime.active_role, ROLE_SCENE_BUILDER)
 
     # HARD ENFORCEMENT: ROLE_SCENE_BUILDER MUST be forbidden from calling `code.build_hot_reload`
