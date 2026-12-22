@@ -151,6 +151,16 @@ const LIVE_APPS = [
     desc: "Apple FLiTo-inspired 1-step & 4-step Surface Light Field Image-to-3D studio with dual WebGPU decoders (Split A/B View-Dependent 3D Gaussians | Watertight SDF PBR Mesh), photo upload, and GLB/PLY export.",
     skill: "flint-3d-modeling",
   },
+  {
+    name: "Flint Scene-Anything",
+    url: "https://flint-scene-anything.netlify.app",
+    tag: "True-Scale Video→3D",
+    wasm: "24.9 KiB",
+    bundle: "66.0 KiB",
+    gpu: "0.008 cm Scale · 0 Cls Mis · 0.0 EV Err",
+    desc: "Measure-first phone video/photo to editable true-scale 3D rooms with explicit MEASURED vs ESTIMATED provenance audit, solved 24-frame camera trajectory ribbon, live object editing, and GLB/Manifest export.",
+    skill: "flint-scene-anything",
+  },
 ];
 
 const SKILLS = [
@@ -167,6 +177,7 @@ const SKILLS = [
   { name: "flint-cloth-water-sim", cat: "Physics & Stability", desc: "Freehand cuttable cloth with 1-ring active-mask GPU local sleep (0.0 m diff, 79.45% skipped), ordered multi-layer garments, and 256×256 GPU SWE oceans.", modules: "src/flint/physics/{cloth_gpu,xpbd_tear,watery_gpu}.mojo", demo: "https://flint-threadfit.netlify.app" },
   { name: "flint-photogrammetry", cat: "Vision & SfM", desc: "GPU descriptor matching, exact 2-ray triangulation, PatchMatch MVS, damped LM Bundle Adjustment, 128×128 DEM hillshade & true orthophotos.", modules: "src/flint/vision/sfm_gpu.mojo, examples/flint_websfm/", demo: "https://flint-websfm.netlify.app" },
   { name: "flint-unrender", cat: "Vision & SfM", desc: "Layered S0–S5 photo/video-to-code inverse-rendering pipeline (Stage3D, unrender_fit, part_mating, qa_score, Vulkan & WebGL2).", modules: "Stage3D, unrender_fit, qa_score", demo: null },
+  { name: "flint-scene-anything", cat: "Vision & SfM", desc: "Measure-first true-scale phone video/photo reconstruction into editable 3D scenes with MEASURED vs ESTIMATED provenance audit, solved camera trajectories, and matched exposure/lighting.", modules: "src/flint/vision/scene_anything_gpu.mojo, examples/flint_scene_anything/", demo: "https://flint-scene-anything.netlify.app" },
   { name: "flint-audio-music", cat: "Audio & Games", desc: "Pure-Mojo QOA 5:1 codec, BVH8 raycast acoustics & Woodworth HRTF, live pattern synth, local Kokoro TTS & Magenta-RT music, and WebAudio soundscapes.", modules: "src/flint/audio/, src/flint/cycles/, src/flint/ml/{kokoro,magenta_rt}.mojo", demo: "https://flint-pascal-bim.netlify.app" },
   { name: "flint-game-anything", cat: "Audio & Games", desc: "Turn any game concept or learning domain into a verified dual Human + RL AgentEnv with deterministic Arena verification.", modules: "src/flint/ai/, flint game verify/arena", demo: null },
 ];
@@ -185,6 +196,7 @@ const BENCHMARKS = [
   { sys: "Flint Fflate", kernel: "fflate_gpu.mojo (DEFLATE/ZLIB/GZIP/PKZIP + GPU)", metric: "14.89× deflate · 64×4 KiB GPU", parity: "0 CRC/Adler mismatch · bit-exact", wasm: "22.8 KiB", url: "https://flint-fflate.netlify.app" },
   { sys: "Flint Physika", kernel: "physika_gpu.mojo (Rigid + Fracture + Cloth + PBF)", metric: "3,840 elements · 30f GPU bake", parity: "0 pen/esc/mis · fluid err 0.0 m", wasm: "34.7 KiB", url: "https://flint-physika.netlify.app" },
   { sys: "Flint FLiTo", kernel: "flito_gpu.mojo (1/4-Step Flow + 3DGS + 32³ SDF)", metric: "2,048 tokens → 8,192 3DGS + 32³ SDF", parity: "1/4-step 0.0 err · op_ok 1.0", wasm: "24.2 KiB", url: "https://flint-flito.netlify.app" },
+  { sys: "Flint Scene-Anything", kernel: "scene_anything_gpu.mojo (Tri + Plane + EV)", metric: "1,024 feats · 4,096 photo px", parity: "0.008 cm scale · 0 cls/EV err", wasm: "24.9 KiB", url: "https://flint-scene-anything.netlify.app" },
 ];
 
 class FlintSkillsHub {
@@ -345,7 +357,7 @@ class FlintSkillsHub {
     });
 
     document.getElementById("btn-copy-install")?.addEventListener("click", async () => {
-      const cmd = "python3 tools/validate_skills.py  # 15 validated local skills in .agents/skills/ & .claude-plugin/marketplace.json";
+      const cmd = "python3 tools/validate_skills.py  # 16 validated local skills in .agents/skills/ & .claude-plugin/marketplace.json";
       try { await navigator.clipboard.writeText(cmd); } catch {}
       const btn = document.getElementById("btn-copy-install");
       if (btn) {

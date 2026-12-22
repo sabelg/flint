@@ -5,13 +5,13 @@
     "url": "https://flint-skills.netlify.app"
   },
   "metadata": {
-    "description": "15 local, zero-cloud-credit Agent Skills for Pure-Mojo 1.3 + MAX 26.8 GPU 3D modeling, skyboxes, PBR microstructure, photogrammetry, physics-stable scenes, cloth/ocean simulation, audio, walk-in 3D sites, and WebGPU deployment.",
+    "description": "16 local, zero-cloud-credit Agent Skills for Pure-Mojo 1.3 + MAX 26.8 GPU 3D modeling, true-scale video-to-3D scenes, skyboxes, PBR microstructure, photogrammetry, physics-stable scenes, cloth/ocean simulation, audio, walk-in 3D sites, and WebGPU deployment.",
     "version": "5.37.0"
   },
   "plugins": [
     {
       "name": "flint-creative-suite",
-      "description": "Full 15-skill Flint Engine v5 creative, 3D, physics, vision, audio, and WebGPU deployment suite.",
+      "description": "Full 16-skill Flint Engine v5 creative, 3D, physics, vision, audio, and WebGPU deployment suite.",
       "source": ".",
       "skills": [
         ".agents/skills/flint-studio-director",
@@ -28,6 +28,7 @@
         ".agents/skills/flint-audio-music",
         ".agents/skills/flint-game-anything",
         ".agents/skills/flint-walk-in",
+        ".agents/skills/flint-scene-anything",
         ".agents/skills/flint-webgpu-deploy"
       ]
     }
