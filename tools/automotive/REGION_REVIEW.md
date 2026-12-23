@@ -30,3 +30,21 @@ a reference image. This change does not supply training data or media.
 
 Run `python tools/automotive/test_identity.py` and
 `python tools/automotive/test_viewpoints.py` for offline synthetic tests.
+
+## Associate sparse landmarks with reviewed components
+
+Run `python tools/automotive/component_tracks.py "$MODEL" --masks "$LABELS"`
+on a single COLMAP text model for one stationary articulation state. Each
+registered image ID maps to an integer label PNG named after its numeric ID.
+Masks must use the exact registered camera image dimensions and the same
+label vocabulary. Reserve 0 for background and 255 for unknown. Without
+masks the report describes geometric support only.
+
+The report cross-checks both directions of each track. By default a proposed
+component requires three labelled views, at least five degrees of angular
+separation and at most two pixels of reported reprojection error. Conflicting
+or background labels veto assignment. The output refers to original point
+IDs. Keep the source reconstruction and label dictionary with the report.
+Thresholds are screening heuristics. Review dynamic, reflective and
+occluded regions separately. Run `python tools/automotive/test_component_tracks.py`
+for a synthetic consensus and rejection test.
