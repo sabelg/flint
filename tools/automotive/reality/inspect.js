@@ -35,7 +35,7 @@ export function mount(host) {
   ui.id = "auto";
   ui.innerHTML = `<nav><button id="arProjects">F &nbsp; / &nbsp; Projects</button><b>Honda Vezel</b><small>Automotive Reality · Year unknown</small><span class="spacer"></span><select aria-label="Representation" id="arRep"><option>Mesh</option><option>Hybrid</option><option>Gaussians</option><option>Surface</option></select>
 <select aria-label="Scene" id="arScene"><option>Neutral</option><option>Dealership</option><option>Daylight</option><option>Dark</option></select>
-<output id="arState">Loading appearance</output><button id="arEdit">Edit ↗</button></nav>
+<output id="arState">Loading appearance</output><button id="arCompare" hidden>Compare ↗</button><button id="arEdit">Edit ↗</button></nav>
  <nav>${Object.keys(views)
    .map((n) => '<button data-view="' + n + '">' + n + "</button>")
    .join("")}<small id="arRegion">Closed exterior only</small></nav>`;
@@ -115,6 +115,16 @@ export function mount(host) {
   api.state.layer = "Reality";
   api.state.scene = "Neutral";
   const controller = new AbortController();
+  const review = base + "review/index.html";
+  fetch(review, { signal: controller.signal })
+    .then((r) => {
+      if (active && r.ok) {
+        $("arCompare").hidden = false;
+        $("arCompare").onclick = () =>
+          window.open(review, "_blank", "noopener");
+      }
+    })
+    .catch(() => {});
   const ray = new T.Raycaster();
   let down;
   canvas.addEventListener(
@@ -210,9 +220,11 @@ export function mount(host) {
     if (!r.ok) throw Error("Missing " + path);
     return r.arrayBuffer();
   }
-  const asset = ["bounded", "run1", "run2"].includes(params.get("asset"))
+  const asset = ["bounded", "run1", "run2", "run3"].includes(
+    params.get("asset"),
+  )
     ? params.get("asset")
-    : "run2";
+    : "run3";
   async function load() {
     const [raw, sh] = await Promise.all([
       bytes(asset + ".splat"),

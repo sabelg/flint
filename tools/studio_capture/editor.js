@@ -979,7 +979,7 @@ async function openProject(id, version) {
             : "Editable source · save changes as a version",
       );
     if (info[4] && !version) {
-      const { mount } = await import("/three/reality-v1/inspect2.js");
+      const { mount } = await import("/three/reality-v1/inspect3.js");
       if (token !== turn) return;
       automotive = mount({
         vehicle: { root: model, parts: new Map() },
