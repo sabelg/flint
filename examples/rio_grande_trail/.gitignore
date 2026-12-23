@@ -1,0 +1,24 @@
+# Downloads, scenes, frames and films: large, and made again by the scripts
+/art
+/bin
+/out
+/look
+/bar
+/water
+/half0
+/half1
+/bike*/
+!/bike/
+/frames
+*.bin
+*.npz
+*.npy
+*.hdr
+*.tif
+*.log
+*.mp4
+*.run
+/*.json
+/raw
+*.jpg
+*.png
