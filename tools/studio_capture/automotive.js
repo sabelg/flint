@@ -234,7 +234,7 @@ export function mount(host) {
     $("interior").selectedIndex = 0;
     if (inside && !["Walk", "Fly"].includes(s.camera))
       $("interior").value = s.camera;
-    $("lens").value = views[s.camera][2];
+    $("lens").value = s.presetFov ?? views[s.camera][2];
     ui.querySelectorAll("[data-view]").forEach((b) =>
       b.classList.toggle("active", b.dataset.view === s.camera),
     );

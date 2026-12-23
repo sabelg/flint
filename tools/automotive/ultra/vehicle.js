@@ -171,10 +171,26 @@ export function control({
       to.set(3.3, 0.47, 2.96);
       target.y += state.lift;
     }
-    if (v[4])
-      to.sub(target)
-        .multiplyScalar(Math.max(1, 1.51 / camera.aspect))
-        .add(target);
+    // Keep the eye inside the showroom on portrait displays. Increase the
+    // vertical field of view instead of moving through the glazing.
+    const aspectFloor = v[4]
+      ? 1.51
+      : name === "Underbody"
+        ? 1.23
+        : name === "Engine" || name === "Bed"
+          ? 1.12
+          : 0;
+    const fit =
+      aspectFloor > camera.aspect
+        ? 2 *
+          T.MathUtils.radToDeg(
+            Math.atan(
+              (Math.tan(T.MathUtils.degToRad(v[2] * 0.5)) * aspectFloor) /
+                camera.aspect,
+            ),
+          )
+        : v[2];
+    state.presetFov = Math.min(98, fit);
     const dest = new T.Quaternion().setFromRotationMatrix(
       new T.Matrix4().lookAt(to, target, camera.up),
     );
@@ -185,7 +201,7 @@ export function control({
       to,
       target,
       dest,
-      angle: v[2],
+      angle: state.presetFov,
       start: performance.now() - (instant ? 800 : 0),
     };
     orbit.maxPolarAngle = name === "Underbody" ? Math.PI : Math.PI * 0.534;
