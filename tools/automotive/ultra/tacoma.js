@@ -168,10 +168,88 @@ export async function build({ baseline = false } = {}) {
       0.023,
     );
   // Crown, header rails and pillars.
-  box(body, silver, [0, 1.853, -0.19], [1.51, 0.09, 1.54], 0.044);
-  for (const x of [-0.629, 0.629])
-    box(body, black, [x, 1.899, -0.199], [0.023, 0.005, 1.382]);
-  box(body, black, [0, 1.898, -0.742], [0.068, 0.026, 0.126]);
+  if (!baseline) {
+    // The pinched ends meet the pillars below the shoulder of the crown.
+    const sections = [
+      [-0.968, 1.819, 0.727],
+      [-0.951, 1.864, 0.729],
+      [-0.873, 1.892, 0.734],
+      [-0.589, 1.896, 0.739],
+      [0.208, 1.895, 0.751],
+      [0.388, 1.883, 0.747],
+      [0.508, 1.846, 0.74],
+      [0.556, 1.801, 0.721],
+    ];
+    sheet(
+      body,
+      silver,
+      sections.map(([z, y, w]) =>
+        [-1, -0.988, -0.955, -0.86, -0.65, 0, 0.65, 0.86, 0.955, 0.988, 1].map(
+          (t) => [
+            w * t,
+            y - 0.014 * t * t - 0.048 * Math.pow(t, 26),
+            z - 0.037 * t * t * Math.max(0, z),
+          ],
+        ),
+      ),
+    );
+    for (const s of [-1, 1]) {
+      pipe(
+        body,
+        black,
+        sections.slice(1, -1).map(([z, y, w]) => [s * w * 0.877, y - 0.016, z]),
+        0.006,
+        true,
+        true,
+      );
+      pipe(
+        body,
+        silver,
+        [
+          [0.723 * s, 1.818, -0.938],
+          [0.735 * s, 1.83, -0.635],
+          [0.738 * s, 1.827, 0.28],
+          [0.747 * s, 1.795, 0.497],
+          [0.773 * s, 1.688, 0.661],
+          [0.824 * s, 1.324, 1.146],
+        ],
+        0.032,
+        true,
+      );
+    }
+    const band = [-0.72, -0.652, -0.39, 0, 0.39, 0.652, 0.72];
+    sheet(
+      wind,
+      black,
+      [
+        [1.82, 0.532],
+        [1.784, 0.594],
+        [1.755, 0.627],
+      ].map(([h, z]) =>
+        band.map((x) => [
+          x,
+          h + 0.013 * (1 - x * x),
+          z + 0.055 * (1 - (x / 0.72) ** 2),
+        ]),
+      ),
+    );
+    for (const side of [-1, 1]) {
+      const track = [-0.278, -0.174, 0, 0.165, 0.264].map((dx) => {
+        const x = 0.327 * side + dx;
+        return [
+          x,
+          1.362 + 0.044 * dx,
+          1.128 + 0.054 * (1 - (x / 0.82) ** 2) - 0.072 * dx,
+        ];
+      });
+      pipe(wind, trim, track, 0.008, true);
+      pipe(wind, black, [[0.312 * side + 0.14, 1.344, 1.153], track[2]], 0.007);
+    }
+  } else box(body, silver, [0, 1.853, -0.19], [1.51, 0.09, 1.54], 0.044);
+  if (baseline)
+    for (const x of [-0.629, 0.629])
+      box(body, black, [x, 1.899, -0.199], [0.023, 0.005, 1.382]);
+  box(body, black, [0, 1.894, -0.742], [0.068, 0.026, 0.126]);
   box(body, trim, [0, 0.57, 0.03], [1.72, 0.12, 2.02], 0.035);
   box(body, trim, [0, 1.02, 1.105], [1.66, 0.118, 0.12]);
   box(body, silver, [0, 0.95, -0.965], [1.65, 0.74, 0.08]);
@@ -193,16 +271,17 @@ export async function build({ baseline = false } = {}) {
   );
   box(body, black, [0, 1.326, 1.15], [1.63, 0.035, 0.105]);
   for (const s of [-1, 1]) {
-    pipe(
-      body,
-      silver,
-      [
-        [s * 0.726, 1.83, -0.95],
-        [s * 0.736, 1.83, 0.47],
-        [s * 0.828, 1.319, 1.153],
-      ],
-      0.053,
-    );
+    if (baseline)
+      pipe(
+        body,
+        silver,
+        [
+          [s * 0.726, 1.83, -0.95],
+          [s * 0.736, 1.83, 0.47],
+          [s * 0.828, 1.319, 1.153],
+        ],
+        0.053,
+      );
     pipe(
       body,
       trim,
@@ -372,6 +451,76 @@ export async function build({ baseline = false } = {}) {
         [top, 1.786],
         [end, 1.786],
       ].map(([z, y]) => [edge(z, y), y, z]);
+      if (!baseline) {
+        const q = f ? hi - 0.031 : hi - 0.038;
+        const u = f ? top + 0.031 : top - 0.011;
+        const outline = [
+          [lo + 0.012, 1.289],
+          [q, 1.289],
+          [q - (q - u) * 0.41, 1.495],
+          [u, 1.753],
+          [u - 0.051, 1.778],
+          [end + 0.042, 1.781],
+          [end, 1.757],
+          [lo + 0.004, 1.357],
+          [lo + 0.012, 1.289],
+        ].map(([z, y]) => [edge(z, y) + s * 0.004, y, z]);
+        pipe(door, trim, outline, 0.016);
+        const pillar = f ? lo + 0.03 : hi - 0.026;
+        sheet(
+          door,
+          black,
+          [1.29, 1.755, 1.784].map((y) =>
+            [-0.037, 0.037].map((d) => [
+              edge(pillar, y) + s * 0.005,
+              y,
+              pillar + d,
+            ]),
+          ),
+        );
+        const instep = f ? 0.32 : 0.184;
+        sheet(
+          door,
+          silver,
+          [
+            [0.642, 0.906],
+            [0.675, 0.922],
+            [0.711, 0.926],
+            [0.797, 0.924],
+            [0.826, 0.917],
+          ].map(([h, w]) =>
+            [lo + 0.01, lo + 0.036, mid, hi - 0.038, hi - 0.01].map((t) => [
+              s * (w + 0.004 * Math.cos((t - mid) * 2.8)),
+              h - t * 0.02,
+              t,
+            ]),
+          ),
+        );
+        pipe(
+          door,
+          trim,
+          [
+            [s * 0.734, 0.782, lo + 0.094],
+            [s * 0.727, 0.857, lo + instep],
+            [s * 0.727, 0.954, mid + 0.083],
+            [s * 0.743, 0.996, hi - 0.113],
+          ],
+          0.024,
+          true,
+        );
+        pipe(
+          door,
+          steel,
+          [
+            [s * 0.747, 1.135, mid + 0.062],
+            [s * 0.739, 1.12, mid + 0.106],
+            [s * 0.74, 1.12, mid + 0.195],
+            [s * 0.757, 1.145, mid + 0.215],
+          ],
+          0.012,
+          true,
+        );
+      }
       sheet(window, glass, [
         [corners[0], corners[1]],
         [corners[3], corners[2]],
@@ -475,6 +624,26 @@ export async function build({ baseline = false } = {}) {
         );
         box(mirror, alloy, [s * 1.025, 1.425, 0.84], [0.224, 0.124, 0.015]);
       }
+    }
+    if (!baseline && s === 1) {
+      const outline = [
+        [0.071, -0.068],
+        [0.09, -0.042],
+        [0.089, 0.047],
+        [0.065, 0.073],
+        [-0.062, 0.073],
+        [-0.085, 0.045],
+        [-0.085, -0.043],
+        [-0.064, -0.068],
+        [0.071, -0.068],
+      ];
+      pipe(
+        bed,
+        trim,
+        outline.map(([z, y]) => [0.937, 1.173 + y, -1.23 + z]),
+        0.0026,
+        true,
+      );
     }
     // Fenders follow a flattened octagonal wheel opening.
     for (const z of [front, rear]) {
@@ -682,7 +851,7 @@ export async function build({ baseline = false } = {}) {
     silver.metalness = 0.61;
     silver.clearcoatRoughness = 0.112;
     steel.anisotropy = 0.36;
-    glass.color.set(0x38484e);
+    glass.color.set(0x273842);
     glass.opacity = 0.49;
     glass.roughness = 0.061;
     glass.metalness = 0.075;
@@ -754,29 +923,38 @@ function fascia(k, g, b, l) {
   );
   for (let j = 0; j < 6; j++)
     for (let i = -5; i <= 5; i++) {
-      const x = 0.112 * (i + (j % 2) * 0.5),
-        y = (k.refined ? 0.89 : 0.863) + j * (k.refined ? 0.044 : 0.05);
-      if (Math.abs(x) > 0.588 - Math.max(y - 1, 0) * 0.83) continue;
-      const points = [
-        [-0.056, 0],
-        [-0.035, 0.024],
-        [0.035, 0.024],
-        [0.056, 0],
-      ].map(([a, h]) => [x + a, y + h, 2.648]);
+      const x = (k.refined ? 0.208 : 0.112) * (i + (j % 2) * 0.5),
+        y = (k.refined ? 0.845 : 0.863) + j * (k.refined ? 0.044 : 0.05);
+      if (Math.abs(x) > (k.refined ? 0.568 : 0.588) - Math.max(y - 1, 0) * 0.83)
+        continue;
+      const points = (
+        k.refined
+          ? [
+              [-0.065, 0],
+              [-0.039, 0.044],
+              [0.039, 0.044],
+              [0.065, 0],
+            ]
+          : [
+              [-0.056, 0],
+              [-0.035, 0.024],
+              [0.035, 0.024],
+              [0.056, 0],
+            ]
+      ).map(([a, h]) => [x + a, y + h, 2.648]);
       if (k.refined) {
-        for (const sign of [-1, 1]) {
-          const edge = points.map(([x, v, z]) => [x, y + sign * (v - y), z]);
-          k.sheet(
-            g,
-            trim,
-            [
-              edge,
-              edge.map(([x, v, z]) => [x, v + 0.005 * sign, z + 0.007]),
-              edge.map(([x, v, z]) => [x, v + 0.008 * sign, z - 0.012]),
-            ],
-            false,
-          );
-        }
+        // Each row supplies the upper edges of the cells below it.
+        // Half-pitch staggering makes adjacent rows share the diagonal ends.
+        k.sheet(
+          g,
+          trim,
+          [
+            points,
+            points.map(([x, y, z]) => [x, y + 0.007, z + 0.007]),
+            points.map(([x, y, z]) => [x, y + 0.013, z - 0.012]),
+          ],
+          false,
+        );
         continue;
       }
       pipe(g, black, points, 0.007);
@@ -785,7 +963,8 @@ function fascia(k, g, b, l) {
         trim,
         points.map(([x, y, z]) => [
           x,
-          2 * ((k.refined ? 0.89 : 0.863) + j * (k.refined ? 0.044 : 0.05)) - y,
+          2 * ((k.refined ? 0.845 : 0.863) + j * (k.refined ? 0.044 : 0.05)) -
+            y,
           z,
         ]),
         0.005,
@@ -958,6 +1137,36 @@ function fascia(k, g, b, l) {
           [s * (e - 0.034), h, 2.321],
         ]),
       );
+      k.sheet(
+        b,
+        silver,
+        [
+          [0.824, 0.865, 2.622],
+          [0.859, 0.872, 2.59],
+          [0.992, 0.881, 2.579],
+          [1.036, 0.895, 2.577],
+        ].map(([y, x, z]) => [
+          [s * x, y, z],
+          [s * (x + 0.022), y + 0.001, z - 0.008],
+          [s * 0.927, y + 0.016, z - 0.073],
+          [s * 0.932, y + 0.031, 2.371],
+        ]),
+      );
+      k.sheet(
+        b,
+        silver,
+        [
+          [0.461, 0.714],
+          [0.641, 0.609],
+          [0.746, 0.554],
+          [0.786, 0.606],
+        ].map(([y, x]) => [
+          [x * s, y, 2.681],
+          [(x + 0.029) * s, y + 0.002, 2.687],
+          [(x + 0.059) * s, y + 0.003, 2.666],
+          [(x + 0.092) * s, y + 0.02, 2.644],
+        ]),
+      );
       k.cyl(b, steel, [s * 0.781, 0.665, 2.657], 0.017, 0.005, "z");
     }
     const shape = (group, m, p, z, d, bevel = 0.008) =>
@@ -975,8 +1184,8 @@ function fascia(k, g, b, l) {
       silver,
       [
         [0.55, 0.806],
-        [0.907, 0.859],
-        [0.921, 0.547],
+        [k.refined ? 0.881 : 0.907, 0.859],
+        [k.refined ? 0.871 : 0.921, 0.547],
         [0.769, 0.432],
         [0.691, 0.457],
       ],

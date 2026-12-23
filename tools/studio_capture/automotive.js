@@ -78,7 +78,12 @@ function studioRig(stage, renderer, baseline) {
   });
   const shadow = new T.Mesh(
     new T.PlaneGeometry(100, 100),
-    new T.ShadowMaterial({ opacity: baseline ? 0.115 : 0.16 }),
+    new T.ShadowMaterial({
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetUnits: -2,
+      opacity: baseline ? 0.115 : 0.16,
+    }),
   );
   shadow.position.y = baseline ? -0.011 : -0.0008;
   shadow.rotation.x = -Math.PI / 2;
@@ -106,6 +111,8 @@ function studioRig(stage, renderer, baseline) {
         map,
         transparent: true,
         depthWrite: false,
+        polygonOffset: true,
+        polygonOffsetUnits: -3,
         opacity: x ? 0.99 : baseline ? 0.74 : 0.61,
       }),
     );
@@ -135,6 +142,11 @@ export function mount(host) {
     dispose,
   } = host;
   const { parts, root } = vehicle;
+  // Terrain-scale near planes cause depth banding between the showroom
+  // floor and contact shadows. Keep the edit camera unchanged after exit.
+  const priorNear = camera.near;
+  camera.near = 0.036;
+  camera.updateProjectionMatrix();
   document.body.classList.add("roam", "auto");
   editor.editing(false);
   const ui = document.createElement("div");
@@ -230,7 +242,7 @@ export function mount(host) {
     if (!vehicle.baseline)
       root.traverse((o) => {
         if (o.material?.name === "Solar glass" && !o.material.transmission)
-          o.material.opacity = inside ? 0.145 : 0.425;
+          o.material.opacity = inside ? 0.145 : 0.54;
       });
     const part = parts.get(s.selected);
     $("lift").hidden = !under || !!s.hasCapture;
@@ -313,7 +325,16 @@ export function mount(host) {
       "_blank",
       "noopener",
     );
-  $("options").before(compare);
+  const review = document.createElement("button");
+  review.textContent = "Visual lab ↗";
+  review.onclick = () =>
+    window.open(
+      "/three/dealer-v1/review/index.html#" +
+        encodeURIComponent(api.state.camera),
+      "_blank",
+      "noopener",
+    );
+  $("options").before(compare, review);
   let env = 0,
     room,
     pending;
@@ -449,7 +470,7 @@ export function mount(host) {
             thickness: 0.004,
             attenuationDistance: 0.024,
             opacity: transmit ? 0.94 : 0.47,
-            color: new T.Color(transmit ? 0xc3d3da : 0x38484e),
+            color: new T.Color(transmit ? 0xc3d3da : 0x273842),
             attenuationColor: new T.Color(0x67828a),
             needsUpdate: true,
           });
@@ -587,6 +608,8 @@ export function mount(host) {
     radiance.dispose();
     document.body.classList.remove("auto", "roam", "drawer");
     editor.editing(true);
+    camera.near = priorNear;
+    camera.updateProjectionMatrix();
     delete window.flintVehicle;
     resize();
   }
