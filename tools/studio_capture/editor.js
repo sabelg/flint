@@ -216,6 +216,13 @@ orbit.addEventListener("change", () => {
 const lightMaps = new Map();
 let automotive;
 const projects = {
+  "reality-vezel": [
+    "Flint Automotive Reality — Honda Vezel · Year unknown",
+    "3DRealCar · Captured exterior",
+    "Workshop",
+    null,
+    "/three/reality-v1/",
+  ],
   tacoma: [
     "Toyota Tacoma 2024 — Automotive Ultra",
     "TRD Off-Road · Reference",
@@ -752,7 +759,9 @@ async function openProject(id, version) {
     else {
       const url = partial
         ? "/inspection/" + id + "/volume"
-        : info[3] || "/library/" + id + ".glb";
+        : info[4]
+          ? info[4] + "first.glb"
+          : info[3] || "/library/" + id + ".glb";
       const manager = new T.LoadingManager();
       manager.setURLModifier((path) => {
         if (
@@ -798,7 +807,7 @@ async function openProject(id, version) {
     cameraPanel(flight);
     model.traverse((o) => {
       if (o.isMesh) {
-        if (info[3] && o.material?.map) {
+        if ((info[3] || info[4]) && o.material?.map) {
           // The ortho already contains captured illumination.
           const original = o.material;
           original.map.anisotropy = Math.min(
@@ -969,6 +978,27 @@ async function openProject(id, version) {
             ? "Estimated ground · Drag to orbit · Scroll to zoom · Walk or Fly with WASD"
             : "Editable source · save changes as a version",
       );
+    if (info[4] && !version) {
+      const { mount } = await import("/three/reality-v1/inspect.js");
+      if (token !== turn) return;
+      automotive = mount({
+        vehicle: { root: model, parts: new Map() },
+        stage,
+        renderer,
+        canvas,
+        camera: perspective,
+        orbit,
+        editor,
+        draw,
+        renderScene,
+        resize,
+        lighting,
+        panel,
+        dispose,
+        base: info[4],
+        title: info[0],
+      });
+    }
     if (vehicle && !version) {
       const { mount } = vehicle.prior
         ? await import("/three/vehicle-117dcd11/automotive.js")
@@ -1267,9 +1297,11 @@ function entry(id, title, sub, action) {
   b.append(text, label);
   if (!id.startsWith("flight-"))
     b.style.backgroundImage =
-      "linear-gradient(180deg, #0d131924, #0d131920 15%, #10151af5 99%), url(/library/" +
-      id +
-      ".jpg)";
+      "linear-gradient(180deg, #0d131924, #0d131920 15%, #10151af5 99%), url(" +
+      (projects[id]?.[4]
+        ? projects[id][4] + "cover.jpg"
+        : "/library/" + id + ".jpg") +
+      ")";
   b.onclick = action;
   $("library").append(b);
   return b;
