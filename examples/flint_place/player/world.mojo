@@ -154,6 +154,7 @@ def ride_place(p: Int, x: Float32, z: Float32, yaw: Float32) abi("C"):
     s[].pitch = 0
     s[].shake = 0
     s[].bump = 0
+    s[].vx = 0
     s[].y = _floor(s, x, z, 99999)
 
 
@@ -564,13 +565,20 @@ def car_step(p: Int, dt: Float32, gas: Float32, brake: Float32, steer: Float32, 
     var turn = v * tb / 2.84
     var most = hold / max(sp, Float32(1))
     turn = max(-most, min(most, turn)) * on
+    if hand > 0 and sp > 3:
+        turn *= 1.45
     s[].yaw += turn * dt
+    # the car wants to go on the way it went; the tyres pull it straight, less so on snow or with the handbrake on
+    var slip = s[].vx - v * sin(turn * dt)
+    slip *= max(Float32(0), 1 - dt * 13 * grip * grip * (Float32(0.22) if hand > 0 else Float32(1)))
+    slip = max(Float32(-4.5), min(Float32(4.5), slip)) if sp > 0.6 else Float32(0)
+    s[].vx = slip
     var side = 0.5 * tb  # the middle of the car points a little into the bend
     dx = sin(s[].yaw)
     dz = -cos(s[].yaw)
     var l = sqrt(1 + side * side)
-    var mx = (dx - dz * side) / l * v * dt
-    var mz = (dz + dx * side) / l * v * dt
+    var mx = ((dx - dz * side) / l * v - dz * slip) * dt
+    var mz = ((dz + dx * side) / l * v + dx * slip) * dt
     s[].bump = 0
     var nx = s[].x + mx
     var nz = s[].z + mz
@@ -630,6 +638,7 @@ def ride_get(p: Int, k: Int32) abi("C") -> Float32:
     if k == 10: return s[].up
     if k == 11: return Float32(Int(s[].ground))
     if k == 12: return Float32(Int(s[].bump))
+    if k == 14: return s[].vx
     return s[].far
 
 
