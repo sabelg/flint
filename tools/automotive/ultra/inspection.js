@@ -243,7 +243,38 @@ export function cabin(k) {
       }
       box(seat, trim, [x, 0.752, z + 0.131], [0.51, 0.168, 0.384], 0.051);
       box(seat, leather, [x, 0.859, z + 0.164], [0.573, 0.144, 0.492], 0.065);
-      box(seat, fabric, [x, 0.927, z + 0.159], [0.354, 0.034, 0.423], 0.016);
+      if (k.refined) {
+        const stations = [
+          [-0.042, 0.925],
+          [-0.013, 0.948],
+          [0.076, 0.944],
+          [0.181, 0.94],
+          [0.315, 0.957],
+          [0.358, 0.949],
+          [0.376, 0.914],
+        ];
+        k.sheet(
+          seat,
+          fabric,
+          stations.map(([a, b]) =>
+            [-1, -0.84, -0.45, 0, 0.45, 0.84, 1].map((t) => [
+              x + 0.179 * t,
+              b + 0.011 * t * t,
+              z + a,
+            ]),
+          ),
+        );
+        for (const s of [-1, 1]) {
+          pipe(
+            seat,
+            stitch,
+            stations.map(([a, b]) => [x + 0.155 * s, b + 0.009, z + a]),
+            0.0017,
+            true,
+          );
+        }
+      } else
+        box(seat, fabric, [x, 0.927, z + 0.159], [0.354, 0.034, 0.423], 0.016);
       box(
         seat,
         leather,
@@ -289,14 +320,15 @@ export function cabin(k) {
         cyl(seat, alloy, [x + a * 0.078, 1.445, z - 0.178], 0.012, 0.153);
       }
       box(seat, leather, [x, 1.552, z - 0.175], [0.291, 0.214, 0.169], 0.074);
-      for (let i = 0; i < 5; i++)
-        box(
-          seat,
-          trim,
-          [x, 0.95, z + 0.062 + i * 0.069],
-          [0.331, 0.002, 0.004],
-          0,
-        );
+      if (!k.refined)
+        for (let i = 0; i < 5; i++)
+          box(
+            seat,
+            trim,
+            [x, 0.95, z + 0.062 + i * 0.069],
+            [0.331, 0.002, 0.004],
+            0,
+          );
       box(seat, black, [s * 0.67, 1.192, z - 0.17], [0.04, 0.651, 0.025]);
     }
   for (const [y, z, w, h, d] of [
@@ -509,6 +541,11 @@ export function cabin(k) {
   box(center, black, [0, 1.077, 0.729], [0.363, 0.144, 0.151], 0.019);
   for (const x of [-0.127, 0, 0.127]) {
     const y = x ? 1.102 : 1.2;
+    if (k.refined && !x) {
+      cyl(center, black, [0, 1.198, 0.666], 0.018, 0.022, "z");
+      ring(center, steel, [0, 1.198, 0.653], 0.018, 0.002);
+      continue;
+    }
     cyl(center, alloy, [x, y, 0.646], x ? 0.042 : 0.026, 0.048, "z");
     cyl(center, trim, [x, y, 0.633], x ? 0.038 : 0.022, 0.052, "z");
     if (x)
@@ -532,10 +569,122 @@ export function cabin(k) {
     cyl(center, dark, [s * 0.066, 0.967, 0.288], 0.047, 0.027);
     ring(center, steel, [s * 0.066, 0.979, 0.288], 0.049, 0.005, "y");
   }
-  box(center, leather, [0, 0.987, 0.496], [0.135, 0.084, 0.177], 0.031);
-  cyl(center, steel, [0, 1.046, 0.496], 0.026, 0.129);
-  box(center, leather, [0, 1.115, 0.489], [0.084, 0.071, 0.098], 0.026);
-  box(center, alloy, [0, 1.14, 0.476], [0.074, 0.022, 0.078]);
+  if (k.refined) {
+    // Four gathered folds converge on the selector. End the gaiter at
+    // the plinth so it does not float off the tunnel at low angles.
+    const folds = [
+      [0.957, 0.075, 0.11],
+      [0.967, 0.068, 0.095],
+      [0.991, 0.051, 0.065],
+      [1.014, 0.036, 0.048],
+      [1.042, 0.028, 0.034],
+      [1.067, 0.027, 0.032],
+    ];
+    k.sheet(
+      center,
+      leather,
+      folds.map(([h, w, d], i) =>
+        Array.from({ length: 33 }, (_, j) => {
+          const t = (pi * j) / 16;
+          const fold = 1 + 0.122 * Math.cos(5 * t + i * 0.93);
+          const corner = (a) => Math.sign(a) * Math.sqrt(Math.abs(a)) * fold;
+          return [w * corner(Math.cos(t)), h, 0.496 + d * corner(Math.sin(t))];
+        }),
+      ),
+    );
+    for (const side of [-1, 1]) {
+      pipe(
+        center,
+        stitch,
+        folds.map(([h, w, d]) => [side * w * 0.37, h + 0.001, 0.496 - d]),
+        0.0015,
+        true,
+      );
+      pipe(
+        center,
+        trim,
+        [
+          [side * 0.155, 0.944, 0.286],
+          [side * 0.165, 0.977, 0.514],
+          [side * 0.17, 1.034, 0.625],
+          [side * 0.177, 1.115, 0.675],
+        ],
+        0.019,
+        true,
+      );
+      pipe(
+        dash,
+        steel,
+        [
+          [side * 0.181, 1.027, 0.665],
+          [side * 0.203, 1.105, 0.674],
+          [side * 0.202, 1.226, 0.681],
+          [side * 0.169, 1.26, 0.693],
+          [side * 0.032, 1.26, 0.693],
+        ],
+        0.009,
+        true,
+      );
+      for (let j = 0; j < 3; j++) {
+        const p = side * 0.111;
+        box(
+          center,
+          black,
+          [p, 0.963, 0.462 + j * 0.041],
+          [0.046, 0.014, 0.035],
+          0.004,
+        );
+        box(
+          center,
+          stitch,
+          [p, 0.971, 0.462 + j * 0.041],
+          [0.012, 0.002, 0.004],
+          0,
+        );
+      }
+    }
+    for (let j = 0; j < 4; j++) {
+      decal(
+        center,
+        "PRND"[j],
+        [0.085, 0.975, 0.573 - j * 0.035],
+        0.023,
+        0.016,
+        [-pi / 2, 0, pi],
+        j ? "#eeeeee" : "#52a3ff",
+      );
+    }
+    box(center, trim, [0, 1.103, 0.489], [0.087, 0.084, 0.097], 0.022);
+    box(center, black, [0, 1.124, 0.488], [0.093, 0.045, 0.111], 0.015);
+    box(center, leather, [0, 1.149, 0.49], [0.098, 0.043, 0.116], 0.02);
+    box(center, k.red, [0, 1.126, 0.431], [0.052, 0.004, 0.003], 0.001);
+    for (let i = 0; i < 38; i++) {
+      const t = (2 * pi * i) / 38;
+      box(
+        center,
+        trim,
+        [0.098 + 0.036 * Math.sin(t), 0.985, 0.384 + 0.036 * Math.cos(t)],
+        [0.003, 0.019, 0.003],
+        0,
+        [0, t, 0],
+      );
+    }
+    for (let i = 0; i < 34; i++) {
+      for (const side of [-1, 1])
+        box(
+          dash,
+          stitch,
+          [side * (0.203 + 0.015 * i), 1.282, 0.685],
+          [0.009, 0.0018, 0.002],
+          0,
+        );
+    }
+  } else {
+    box(center, leather, [0, 0.987, 0.496], [0.135, 0.084, 0.177], 0.031);
+    cyl(center, steel, [0, 1.046, 0.496], 0.026, 0.129);
+    box(center, leather, [0, 1.115, 0.489], [0.084, 0.071, 0.098], 0.026);
+    box(center, alloy, [0, 1.14, 0.476], [0.074, 0.022, 0.078]);
+  }
   cyl(center, black, [0.098, 0.98, 0.384], 0.036, 0.041);
   ring(center, alloy, [0.098, 0.996, 0.384], 0.035, 0.003, "y");
   const x = 0.414,
@@ -577,6 +726,72 @@ export function cabin(k) {
           [0.009, 0.003, 0.002],
         );
       }
+  }
+  if (k.refined) {
+    for (const side of [-1, 1]) {
+      const px = x + side * 0.129;
+      cyl(wheel, steel, [px, y, z - 0.039], 0.019, 0.007, "z", 32);
+      cyl(wheel, trim, [px, y, z - 0.043], 0.016, 0.006, "z", 32);
+      decal(
+        wheel,
+        side === 1 ? "OK" : "+",
+        [px, y, z - 0.047],
+        0.038,
+        0.012,
+        [0, pi, 0],
+        "#e9f1ff",
+      );
+      pipe(
+        wheel,
+        black,
+        [
+          [x + side * 0.074, y - 0.048, z - 0.006],
+          [x + side * 0.048, y - 0.097, z],
+          [x + side * 0.062, y - 0.158, z],
+        ],
+        0.018,
+        true,
+      );
+      pipe(
+        dash,
+        trim,
+        [
+          [x + side * 0.02, y + 0.025, z + 0.091],
+          [x + side * 0.144, y + 0.044, z + 0.084],
+          [x + side * 0.222, y + 0.058, z + 0.065],
+        ],
+        0.013,
+        true,
+      );
+      cyl(
+        dash,
+        black,
+        [x + side * 0.212, y + 0.058, z + 0.065],
+        0.02,
+        0.06,
+        "x",
+      );
+      for (let i = -1; i <= 1; i++)
+        ring(
+          dash,
+          steel,
+          [x + side * 0.212 + i * 0.01, y + 0.058, z + 0.065],
+          0.02,
+          0.001,
+          "x",
+        );
+    }
+    for (let i = 0; i < 35; i++) {
+      const a = (i * 2 * pi) / 35;
+      box(
+        wheel,
+        stitch,
+        [x + 0.076 * Math.sin(a), y + 0.064 * Math.cos(a), z - 0.051],
+        [0.006, 0.0016, 0.0016],
+        0,
+        [0, 0, -a],
+      );
+    }
   }
   box(wheel, leather, [x, y, z - 0.015], [0.166, 0.145, 0.078], 0.032);
   if (k.refined) {
@@ -866,6 +1081,173 @@ function serviceDetails(k, inferred) {
     front,
     rear,
   } = k;
+  const loom = inferred("Engine connectors"),
+    shield = inferred("Heat shielding"),
+    joints = inferred("Driveline joints");
+  const jacket = k.material("Cable jacket", 0x30333a, 0.54, 0.06);
+  const ceramic = k.material("Connector resin", 0xaaa897, 0.41, 0.08);
+  // Corrugated harnesses use the same centreline for insulation and clips.
+  function route(g, points, r, count) {
+    const curve = new T.CatmullRomCurve3(
+      points.map((p) => new T.Vector3(...p)),
+    );
+    pipe(g, jacket, points, r, true);
+    for (let i = 0; i < count; i++) {
+      const t = (i + 0.5) / count,
+        band = i % 17 === 8;
+      const geo = new T.CylinderGeometry(
+        r * 1.13,
+        r * 1.13,
+        band ? 0.015 : 0.003,
+        12,
+        1,
+        true,
+      );
+      geo.applyQuaternion(
+        new T.Quaternion().setFromUnitVectors(
+          new T.Vector3(0, 1, 0),
+          curve.getTangentAt(t),
+        ),
+      );
+      k.add(g, band ? steel : black, geo, curve.getPointAt(t).toArray());
+    }
+  }
+  route(
+    loom,
+    [
+      [-0.592, 1.202, 1.287],
+      [-0.355, 1.257, 1.328],
+      [-0.111, 1.269, 1.364],
+      [0.21, 1.266, 1.398],
+      [0.373, 1.208, 1.583],
+      [0.491, 1.192, 1.667],
+    ],
+    0.021,
+    117,
+  );
+  route(
+    loom,
+    [
+      [-0.433, 1.204, 1.785],
+      [-0.351, 1.238, 1.971],
+      [-0.22, 1.267, 2.029],
+      [-0.031, 1.231, 2.06],
+      [0.053, 1.18, 2.168],
+    ],
+    0.018,
+    80,
+  );
+  for (let i = 0; i < 4; i++) {
+    const z = 1.51 + 0.121 * i;
+    box(loom, steel, [0, 1.235, z], [0.125, 0.023, 0.073], 0.011);
+    cyl(loom, trim, [0, 1.256, z], 0.029, 0.026, "y", 24);
+    box(loom, ceramic, [0.041, 1.261, z], [0.045, 0.024, 0.031], 0.005);
+    for (let j = -1; j <= 1; j++)
+      pipe(
+        loom,
+        j === 0 ? steel : jacket,
+        [
+          [0.061, 1.262, z + 0.006 * j],
+          [0.085, 1.279, z + 0.013 * j],
+          [0.143, 1.259, z + 0.022 * j],
+        ],
+        0.003,
+        true,
+      );
+    pipe(
+      loom,
+      alloy,
+      [
+        [-0.079, 1.231, z],
+        [-0.116, 1.27, z],
+        [-0.197, 1.274, z + 0.02],
+        [-0.255, 1.181, z + 0.04],
+      ],
+      0.007,
+      true,
+    );
+    bolt(loom, -0.079, 1.247, z);
+  }
+  for (const s of [-1, 1]) {
+    const x = 0.658 * s;
+    cyl(loom, silver, [x, 1.163, 1.72], 0.095, 0.049);
+    cyl(loom, black, [x, 1.193, 1.72], 0.053, 0.021);
+    for (let i = 0; i < 3; i++)
+      bolt(
+        loom,
+        x + 0.073 * Math.sin((i * 2 * pi) / 3),
+        1.194,
+        1.72 + 0.073 * Math.cos((i * 2 * pi) / 3),
+      );
+    for (let i = 0; i < 7; i++)
+      cyl(
+        joints,
+        trim,
+        [s * (0.565 + i * 0.016), 0.405, front],
+        0.082 - i * 0.003,
+        0.011,
+        "x",
+        20,
+      );
+    for (const z of [front, rear]) {
+      for (let j = 0; j < 5; j++) {
+        const a = pi * (0.1 + j * 0.2);
+        cyl(
+          joints,
+          alloy,
+          [s * 0.103 * Math.sin(a), 0.406 + 0.103 * Math.cos(a), z - 0.142],
+          0.01,
+          0.012,
+          "z",
+          6,
+        );
+      }
+      box(joints, steel, [s * 0.195, 0.402, z], [0.042, 0.119, 0.124], 0.017);
+    }
+    pipe(
+      shield,
+      alloy,
+      [
+        [s * 0.192, 0.347, 1.315],
+        [s * 0.172, 0.349, 0.817],
+        [s * 0.161, 0.346, 0.375],
+      ],
+      0.008,
+      true,
+    );
+  }
+  for (let j = 0; j < 7; j++)
+    box(
+      loom,
+      trim,
+      [-0.53, 1.221, 1.88 + j * 0.045],
+      [0.245, 0.009, 0.014],
+      0.004,
+    );
+  for (let j = 0; j < 3; j++)
+    box(
+      loom,
+      ceramic,
+      [-0.535, 1.245, 1.49 + j * 0.019],
+      [0.133, 0.003, 0.009],
+      0,
+    );
+  for (const z of [-0.96, -0.276]) {
+    ring(shield, steel, [-0.323, 0.413, z], 0.105, 0.006);
+    cyl(shield, alloy, [-0.323, 0.413, z], 0.11, 0.023, "z", 24);
+  }
+  for (const z of [-1.34, -0.164, 0.024]) {
+    cyl(joints, trim, [0, 0.416, z], 0.075, 0.061, "z", 24);
+    ring(joints, steel, [0, 0.416, z], 0.076, 0.008);
+  }
+  for (let j = 0; j < 9; j++)
+    box(
+      shield,
+      steel,
+      [-0.327, 0.517, -1.043 + j * 0.109],
+      [0.281, 0.026, 0.071],
+      0.012,
+    );
   const rack = inferred("Steering rack"),
     harness = inferred("Harness clips"),
     ties = inferred("Chassis brackets"),

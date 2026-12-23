@@ -44,7 +44,8 @@ const errors = [];
     await p.waitForFunction(
       () => window.flintVehicle && document.querySelector("#loading").hidden,
     );
-    await snap("01-front-white");
+    await p.evaluate(() => flintVehicle.environmentReady);
+    await snap("01-front-dealer");
     const metrics = await p.evaluate(() => flintVehicle.metrics());
     console.log(metrics);
     await p.mouse.click(865, 457);
@@ -97,6 +98,16 @@ const errors = [];
     await p.mouse.up();
     await p.mouse.wheel(0, -125);
     await wait(450);
+    await show("Showroom", "00-hall");
+    await p.selectOption("#navAuto", "Walk");
+    await wait(910);
+    await p.keyboard.down("w");
+    await wait(700);
+    await p.keyboard.up("w");
+    await snap("00-walk");
+    assert.equal(await p.evaluate(() => document.pointerLockElement), null);
+    for (const name of ["Match", "Wheel", "Optics", "Bed"])
+      await show(name, name);
     await show("Side", "04-profile");
     await p.evaluate(() => {
       for (const [n] of flintVehicle.parts)
@@ -145,7 +156,7 @@ const errors = [];
     await p.evaluate(() => flintVehicle.environment("Workshop"));
     await snap("12-workshop");
     await p.evaluate(() => flintVehicle.environment("White showroom"));
-    await wait(960);
+    await snap("13-white");
     await context.close();
     await v.saveAs(out + "/walkthrough.webm");
     await v.delete();
