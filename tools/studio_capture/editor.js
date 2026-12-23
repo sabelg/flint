@@ -760,7 +760,7 @@ async function openProject(id, version) {
       const url = partial
         ? "/inspection/" + id + "/volume"
         : info[4]
-          ? info[4] + "first.glb"
+          ? info[4] + "measured.glb"
           : info[3] || "/library/" + id + ".glb";
       const manager = new T.LoadingManager();
       manager.setURLModifier((path) => {
@@ -979,7 +979,7 @@ async function openProject(id, version) {
             : "Editable source · save changes as a version",
       );
     if (info[4] && !version) {
-      const { mount } = await import("/three/reality-v1/inspect.js");
+      const { mount } = await import("/three/reality-v1/inspect2.js");
       if (token !== turn) return;
       automotive = mount({
         vehicle: { root: model, parts: new Map() },
@@ -1299,7 +1299,7 @@ function entry(id, title, sub, action) {
     b.style.backgroundImage =
       "linear-gradient(180deg, #0d131924, #0d131920 15%, #10151af5 99%), url(" +
       (projects[id]?.[4]
-        ? projects[id][4] + "cover.jpg"
+        ? projects[id][4] + "measured.jpg"
         : "/library/" + id + ".jpg") +
       ")";
   b.onclick = action;
