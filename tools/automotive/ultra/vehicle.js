@@ -67,14 +67,27 @@ export function control({
     } else if (inside && keys.size) {
       const p = camera.position,
         free = ["Walk", "Fly"].includes(state.camera),
-        s = dt * (free ? 2.4 : 0.55),
+        s = dt * (free ? (state.speed ?? 2.4) : 0.55),
         before = p.clone();
       camera.translateZ(s * (+keys.has("s") - keys.has("w")));
       camera.translateX(s * (+keys.has("d") - keys.has("a")));
       if (free) {
         if (state.camera === "Walk") {
           p.y = 1.57;
-          if (Math.abs(p.x) < 1.22 && Math.abs(p.z) < 2.91) p.copy(before);
+          if (state.obstacles) {
+            p.x = clamp(p.x, -11.68, 11.68);
+            p.z = clamp(p.z, -9.18, 9.66);
+          }
+          const walls = [
+            [-1.225, 1.225, -2.94, 2.94],
+            ...(state.obstacles || []),
+          ];
+          for (const [l, r, back, front] of walls) {
+            if (p.x > l && p.x < r && p.z > back && p.z < front) {
+              if (before.x <= l || before.x >= r) p.x = before.x;
+              else p.z = before.z;
+            }
+          }
         } else
           p.y = clamp(
             p.y + dt * 1.7 * (+keys.has("e") - keys.has("q")),

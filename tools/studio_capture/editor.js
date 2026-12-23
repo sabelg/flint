@@ -216,7 +216,11 @@ orbit.addEventListener("change", () => {
 const lightMaps = new Map();
 let automotive;
 const projects = {
-  tacoma: ["Toyota Tacoma 2024 — Automotive Ultra", "TRD Off-Road · Reference", "Workshop"],
+  tacoma: [
+    "Toyota Tacoma 2024 — Automotive Ultra",
+    "TRD Off-Road · Reference",
+    "Workshop",
+  ],
   villa: ["Nature Villa", "Architecture", "Daylight"],
   car: ["Car Concept", "Automotive", "Workshop"],
   aspen: ["Aspen Square", "Layout geometry", "Daylight"],
@@ -238,7 +242,7 @@ function draw() {
   queued = true;
   requestAnimationFrame(() => {
     queued = false;
-    if (project==="tacoma" && !$("loading").hidden) return;
+    if (project === "tacoma" && !$("loading").hidden) return;
     volume?.beforeDraw(camera, canvas);
     if (automotive?.active) automotive.beforeDraw();
     renderer.render(stage, camera);
@@ -728,8 +732,16 @@ async function openProject(id, version) {
   try {
     let root, vehicle;
     if (id === "tacoma") {
-      const recipe = await import("/automotive/tacoma.js");
-      vehicle = await recipe.build({baseline: new URLSearchParams(location.search).get("revision")==="8a9552ad"});
+      const prior =
+        new URLSearchParams(location.search).get("revision") === "117dcd11";
+      const recipe = prior
+        ? await import("/three/vehicle-117dcd11/tacoma.js")
+        : await import("/automotive/tacoma.js");
+      vehicle = await recipe.build({
+        baseline:
+          new URLSearchParams(location.search).get("revision") === "8a9552ad",
+      });
+      vehicle.prior = prior;
       root = vehicle.root;
     } else if (id === "villa") root = await villa();
     else if (id === "yokohama")
@@ -860,7 +872,7 @@ async function openProject(id, version) {
       yokohama: [[420, 235, 310], [-210, 95, -60], 46],
       alder: [[0, 25, 17.6], [-1.5, 8.7, -72], 50],
       room: [[2.25, 1.31, 6.18], [0.023, 1.124, 1.562], 58.7],
-      tacoma: [[5.06, 2.59, 6.57], [0, .93, .22], 30],
+      tacoma: [[5.06, 2.59, 6.57], [0, 0.93, 0.22], 30],
       car: [[3.6, 1.55, 4.65], [0, 0.48, 0], 38],
     }[id];
     if (opening) {
@@ -958,9 +970,28 @@ async function openProject(id, version) {
             : "Editable source · save changes as a version",
       );
     if (vehicle && !version) {
-      const {mount} = await import("./automotive.js");
+      const { mount } = vehicle.prior
+        ? await import("/three/vehicle-117dcd11/automotive.js")
+        : await import("./automotive.js");
       if (token !== turn) return;
-      automotive = mount({vehicle,stage,renderer,canvas,camera:perspective,orbit,sun,sky,editor,draw,renderScene,resize,quality,lighting,panel,dispose});
+      automotive = mount({
+        vehicle,
+        stage,
+        renderer,
+        canvas,
+        camera: perspective,
+        orbit,
+        sun,
+        sky,
+        editor,
+        draw,
+        renderScene,
+        resize,
+        quality,
+        lighting,
+        panel,
+        dispose,
+      });
     }
     $("loading").hidden = true;
     if (vehicle) renderScene();
@@ -1308,9 +1339,7 @@ function addFlight(f) {
 function inspectTerrain(suffix) {
   exitFly();
   $("tourTitle").textContent =
-    projects[project][0] +
-    " · " +
-    (suffix ? "Survey" : "Ground review");
+    projects[project][0] + " · " + (suffix ? "Survey" : "Ground review");
   $("tourView").src = "/review/" + project + suffix;
   $("tour").showModal();
 }

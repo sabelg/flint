@@ -27,7 +27,7 @@ def install(routes, scenes):
     @routes.get("/automotive/{name}")
     async def automotive(request):
         name = request.match_info["name"]
-        if name not in ("tacoma.json", "tacoma.js", "coachwork.js", "inspection.js", "vehicle.js"):
+        if name not in ("tacoma.json", "tacoma.js", "coachwork.js", "inspection.js", "vehicle.js", "showroom.js"):
             raise web.HTTPNotFound()
         return web.FileResponse(ultra / name, headers={"Cache-Control": "no-store"})
 

@@ -2,6 +2,10 @@ import * as T from "three";
 import { control } from "/automotive/vehicle.js";
 const $ = (id) => document.getElementById(id);
 const views = {
+  Wheel: [[2.22, 0.588, 2.086], [0.905, 0.42, 1.78], 43],
+  Optics: [[1.19, 1.26, 3.28], [0.695, 1.085, 2.507], 37],
+  Bed: [[1.54, 2.64, -4.45], [0, 1.018, -1.824], 45],
+  Showroom: [[5.28, 1.69, 7.52], [0, 1.045, 0.272], 37, false, true],
   Photo: [[3.7873, 1.5243, 8.574], [-0.3339, 0.6921, 0], 22.3, false, true],
   Walk: [[2.5, 1.57, 3.6], [0, 1.21, 0.31], 60, true],
   Fly: [[3.1, 2.11, 3.81], [0, 0.975, 0], 60, true],
@@ -165,9 +169,9 @@ export function mount(host) {
   const point = new T.PointLight(0xf7f8ff, 0, 6, 2);
   stage.add(point);
   ui.innerHTML = `<nav><button id="autoProjects">F &nbsp; / &nbsp; Projects</button><b>Tacoma &nbsp; 2024</b><small>TRD OFF-ROAD &nbsp; • &nbsp; DOUBLE CAB</small><span class="spacer"></span><select id="layers" aria-label="Evidence layer"><option>Immersive</option><option>Reference</option><option>Reality</option></select><output id="source">Modeled · no scan</output><small id="fpsAuto">WebGL2</small><button id="options">Lighting & quality</button><button id="editAuto">Edit ↗</button></nav>
- <section id="autoSettings" hidden><b>Lighting</b><select id="lightSet" aria-label="Environment"><option>White showroom</option><option>Cinematic</option><option>Daylight</option><option>Workshop</option></select><label>Exposure <input type="range" id="ev" min=".25" max="2" step=".05" value="1"></label><b>Quality</b><select id="tier" aria-label="Quality"><option>Performance</option><option selected>High</option><option>Ultra</option></select><label>Field of view <input type="range" id="lens" min="20" max="98" value="29"></label><button id="lamp">Exterior lights</button><label>Steer <input id="angle" type="range" min="-1" max="1" step=".05" value="0"></label><button id="spin">Rotate wheels</button><small>VIN · ${root.userData.identity.vin}</small><small>Reference proportions and inferred parts. Vehicle condition unknown.</small></section>
+ <section id="autoSettings" hidden><b>Lighting</b><select id="lightSet" aria-label="Environment"><option>Dealership</option><option>White showroom</option><option>Cinematic</option><option>Daylight</option><option>Workshop</option></select><label>Exposure <input type="range" id="ev" min=".25" max="2" step=".05" value="1"></label><b>Quality</b><select id="tier" aria-label="Quality"><option>Performance</option><option selected>High</option><option>Ultra</option></select><label>Walk speed <input id="pace" type="range" min=".5" max="4" step=".1" value="1.65"></label><label>Field of view <input type="range" id="lens" min="20" max="98" value="29"></label><button id="lamp">Exterior lights</button><label>Steer <input id="angle" type="range" min="-1" max="1" step=".05" value="0"></label><button id="spin">Rotate wheels</button><small>VIN · ${root.userData.identity.vin}</small><small>Reference proportions and inferred parts. Vehicle condition unknown.</small></section>
  <div id="blank" hidden>No registered capture for this VIN.<br>Reality contains no generated surfaces.</div>
- <nav><button data-view="Exterior">Exterior</button><select id="navAuto" aria-label="Explore"><option value="Exterior">Explore</option><option>Walk</option><option>Fly</option><option>Side</option><option>Rear</option><option>Photo</option></select><select id="interior" aria-label="Interior"><option disabled selected>Interior</option>${Object.keys(
+ <nav><button data-view="Exterior">Exterior</button><select id="navAuto" aria-label="Explore"><option value="Exterior">Explore</option><option>Walk</option><option>Fly</option><option>Side</option><option>Rear</option><option>Photo</option><option>Wheel</option><option>Optics</option><option>Bed</option><option>Showroom</option></select><select id="interior" aria-label="Interior"><option disabled selected>Interior</option>${Object.keys(
    views,
  )
    .filter((n) => views[n][3] && !["Walk", "Fly"].includes(n))
@@ -200,9 +204,17 @@ export function mount(host) {
         : s.layer === "Immersive"
           ? "Modeled · no scan"
           : "Reference only";
-    $("navAuto").value = ["Walk", "Fly", "Rear", "Side", "Photo"].includes(
-      s.camera,
-    )
+    $("navAuto").value = [
+      "Walk",
+      "Fly",
+      "Rear",
+      "Side",
+      "Photo",
+      "Bed",
+      "Wheel",
+      "Optics",
+      "Showroom",
+    ].includes(s.camera)
       ? s.camera
       : "Exterior";
     $("interior").selectedIndex = 0;
@@ -212,6 +224,12 @@ export function mount(host) {
     ui.querySelectorAll("[data-view]").forEach((b) =>
       b.classList.toggle("active", b.dataset.view === s.camera),
     );
+    refreshRoom();
+    if (!vehicle.baseline)
+      root.traverse((o) => {
+        if (o.material?.name === "Solar glass" && !o.material.transmission)
+          o.material.opacity = inside ? 0.145 : 0.425;
+      });
     const part = parts.get(s.selected);
     $("lift").hidden = !under || !!s.hasCapture;
     $("lift").textContent = s.lift ? "Lower" : "Lift";
@@ -287,17 +305,71 @@ export function mount(host) {
     window.open(
       "/?project=tacoma&view=" +
         encodeURIComponent(api.state.camera) +
-        (vehicle.baseline ? "" : "&revision=8a9552ad"),
+        (vehicle.baseline ? "" : "&revision=117dcd11"),
       "_blank",
       "noopener",
     );
   $("options").before(compare);
-  let env = 0;
+  let env = 0,
+    room,
+    pending;
+  api.state.speed = 1.65;
+  $("pace").oninput = (e) => (api.state.speed = +e.target.value);
+  function refreshRoom() {
+    if (!room) return;
+    const enabled =
+      $("lightSet").value === "Dealership" &&
+      api.state.camera !== "Underbody" &&
+      api.state.layer !== "Reality";
+    room.hall.visible = enabled;
+    api.state.obstacles = enabled ? room.bounds : null;
+    if ($("lightSet").value !== "Dealership") return;
+    stage.environment = enabled ? room.probe.texture : radiance.texture;
+    stage.background = enabled ? room.sky : new T.Color(0xc4c8ce);
+    stage.backgroundBlurriness = 0.013;
+    stage.backgroundIntensity = 2.39;
+    stage.environmentIntensity = enabled ? 0.92 : 1;
+    sky.intensity = enabled ? 0.38 : 0.62;
+    sun.position.set(-7, 6, 4);
+    sun.intensity = enabled ? 1.86 : 1.1;
+  }
   async function environment(name) {
-    if (!["White showroom", "Cinematic", "Daylight", "Workshop"].includes(name))
+    if (
+      ![
+        "Dealership",
+        "White showroom",
+        "Cinematic",
+        "Daylight",
+        "Workshop",
+      ].includes(name)
+    )
       throw Error("Invalid environment");
     const token = ++env;
     $("lightSet").value = name;
+    if (room) room.hall.visible = false;
+    api.state.obstacles = null;
+    sky.intensity = 0.62;
+    if (name === "Dealership") {
+      try {
+        pending ??= import("/automotive/showroom.js").then(({ showroom }) =>
+          showroom(host),
+        );
+        room = await pending;
+        if (!live) {
+          room.dispose();
+          return;
+        }
+        refreshRoom();
+        if (token !== env) return;
+        renderer.toneMappingExposure = 0.96;
+        $("ev").value = 0.96;
+        renderScene();
+      } catch (e) {
+        console.warn("Showroom unavailable", e);
+        if (live && token === env) await environment("White showroom");
+      }
+      return;
+    }
     if (name === "Daylight") {
       $("environment").value = "Daylight";
       await lighting();
@@ -479,6 +551,9 @@ export function mount(host) {
     orbit.removeEventListener("start", adapt);
     orbit.removeEventListener("end", restore);
     root.position.y = 0;
+    room?.dispose();
+    sky.intensity = 0.62;
+    stage.backgroundBlurriness = 0.4;
     ground?.dispose();
     sun.shadow.radius = 1;
     api.dispose();
@@ -503,6 +578,12 @@ export function mount(host) {
   preset("High");
   const initial = new URLSearchParams(location.search).get("view");
   api.view(Object.hasOwn(views, initial) ? initial : "Exterior", true);
+  const query = new URLSearchParams(location.search);
+  api.environmentReady = environment(
+    query.get("studio") === "white" || vehicle.baseline
+      ? "White showroom"
+      : "Dealership",
+  );
   return {
     get active() {
       return live;
@@ -525,6 +606,7 @@ function photoFloor(stage, camera, renderer, api) {
     reflection: { value: target.texture },
     size: { value: new T.Vector2() },
     dark: { value: false },
+    dealer: { value: false },
     enabled: { value: true },
   };
   const mat = new T.ShaderMaterial({
@@ -537,7 +619,7 @@ function photoFloor(stage, camera, renderer, api) {
     fragmentShader: `varying vec3 world;
   uniform sampler2D reflection;
   uniform vec2 size;
-  uniform bool dark;
+  uniform bool dark;uniform bool dealer;
   uniform bool enabled;
   void main(){
     vec2 uv=gl_FragCoord.xy/size;
@@ -545,7 +627,30 @@ function photoFloor(stage, camera, renderer, api) {
     float falloff=smoothstep(1.,11.,r);
     vec3 base=dark?mix(vec3(.048,.056,.069),vec3(.005,.007,.011),falloff):
      mix(vec3(.63,.661,.697),vec3(1.5,1.57,1.63),falloff);
-    if(enabled && r<8.){
+    if(dealer){
+     vec2 p=world.xz;
+     if(abs(p.x)>12.02||abs(p.y)>10.13)discard;
+     vec2 grid=abs(fract(p/1.38+.5)-.5)*1.38;
+     vec2 aa=max(fwidth(p),vec2(.0001));
+     vec2 line=1.-smoothstep(vec2(.0003),aa+.002,grid);
+     float tileRandom=fract(sin(dot(floor(p/1.38+.5),vec2(37.,113.)))*2341.);
+     base=vec3(.365,.36,.345)*(.94+.05*tileRandom-.42*max(line.x,line.y));
+     float stripe=abs(mod(p.y+p.x*.41+.5,2.)-1.);
+     base+=vec3(.37,.336,.273)*smoothstep(.054,.127,stripe)*smoothstep(1.,7.,-p.x);
+     base*=1.-.52*smoothstep(6.,10.,abs(p.y));
+     base*=.68+.32*smoothstep(.15,1.13,length(max(abs(p-vec2(-4.67,-7.95))-vec2(2.7,.55),vec2(0.))));
+     for(int j=0;j<2;j++){
+       vec2 q=abs(p-vec2(2.6+3.9*float(j),-6.94));
+       base*=.32+.68*smoothstep(.1,1.16,length(max(q-vec2(1.61,.58),vec2(0.))));
+     }
+     for(int car=0;car<3;car++){
+       vec2 q=p-(car==0?vec2(-6.68,-.87):car==1?vec2(6.35,-1.31):vec2(-6.21,6.44));
+       float t=car==0?.405:car==1?-.52:2.65;
+       float d=length((mat2(cos(t),sin(t),-sin(t),cos(t))*q)*vec2(.65,.34));
+       base*=.25+.75*smoothstep(.35,1.15,d);
+     }
+    }
+    if(enabled && (r<8.||dealer)){
       vec4 sum=vec4(0.);
       vec2 scale=vec2(.006,.022)*(1.+.32*r);
       for(int i=0;i<16;i++){
@@ -554,7 +659,7 @@ function photoFloor(stage, camera, renderer, api) {
         sum+=texture2D(reflection,vec2(1.-uv.x,uv.y)+offset);
       }
       sum/=16.;
-      float power=(dark?.37:.19)*(1.-smoothstep(2.,6.,r));
+      float power=dealer?.225:(dark?.37:.19)*(1.-smoothstep(2.,6.,r));
       base=mix(base,sum.rgb,power*sum.a);
     }
     float grain=fract(sin(dot(floor(world.xz*390.),vec2(13.74,75.23)))*3412.13);
@@ -573,9 +678,10 @@ function photoFloor(stage, camera, renderer, api) {
       api.state.camera !== "Underbody" &&
       camera.position.y > 0.025 &&
       api.state.layer !== "Reality" &&
-      ["White showroom", "Cinematic"].includes(name);
+      ["White showroom", "Cinematic", "Dealership"].includes(name);
     if (!plane.visible) return;
     renderer.getDrawingBufferSize(uniforms.size.value);
+    uniforms.dealer.value = name === "Dealership";
     uniforms.dark.value = name === "Cinematic";
     uniforms.enabled.value =
       !["Performance", "Preview", "Standard"].includes(api.state.quality) &&
@@ -589,7 +695,7 @@ function photoFloor(stage, camera, renderer, api) {
     reflected.lookAt(direction.add(reflected.position));
     const bg = stage.background;
     plane.visible = false;
-    stage.background = null;
+    stage.background = name === "Dealership" ? bg : null;
     try {
       renderer.setRenderTarget(target);
       renderer.render(stage, reflected);
