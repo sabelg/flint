@@ -22,6 +22,12 @@ def bake(root, run, dest, tiles=5):
     records = [r for r in json.loads(src.read_text()) if r["role"] == "training"]
     views = [View(frames, r) for r in records]
     m = trimesh.load(root / "derived/meshes" / run / "surface.ply", process=False)
+    capture = json.loads((root / "metadata/manifest-v2.json").read_text())
+    sources = {
+        Path(r["source"]).stem: r for r in capture["frames"] if r["role"] == "training"
+    }
+    if tiles < 1 or tiles * tiles > len(views):
+        raise ValueError("Invalid tile count")
     active = choose(views, tiles * tiles, m.bounds.mean(axis=0))
     width = tiles * 1280
     height = tiles * 960
@@ -33,13 +39,9 @@ def bake(root, run, dest, tiles=5):
     layout = []
     for i, v in enumerate(active):
         raw = Path(v.path).stem
-        depth = (
-            cv2.imread(
-                str(root / "derived/depth" / raw.replace("frame", "depth")) + ".png", -1
-            )
-            * 0.001
-        )
-        img = cv2.imread(str(root / "originals/exterior" / raw) + ".jpg")
+        ref = sources[raw]
+        depth = cv2.imread(str(root / ref["depth"]["path"]), -1) * 0.001
+        img = cv2.imread(str(root / ref["image"]["path"]))
         img = cv2.resize(img, (1280, 960), interpolation=cv2.INTER_AREA)
         mask = cv2.resize(v.mask, (1280, 960)) > 127
         dist, nearest = distance_transform_edt(~mask, return_indices=True)

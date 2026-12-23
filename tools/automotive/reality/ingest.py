@@ -55,9 +55,8 @@ def stamps(index, vehicle):
 
 def run(raw, workspace, reference, cache, index):
     meta = json.loads((reference / "capture.json").read_text())
-    assert (
-        raw.name == meta["id"] and sha(cache) == meta["expected"]["whole.tmp"]["sha256"]
-    )
+    if raw.name != meta["id"] or sha(cache) != meta["expected"]["whole.tmp"]["sha256"]:
+        raise ValueError("Invalid capture archive")
     times = stamps(index, raw.name)
 
     def save(p, dest):
@@ -91,13 +90,15 @@ def run(raw, workspace, reference, cache, index):
         if dig in seen:
             continue
         seen.add(dig)
-        assert meta["photographs"][p.name] == {
+        if meta["photographs"][p.name] != {
             "rgb_sha256": dig,
             "pose_sha256": sha(pose),
-        }
+        }:
+            raise ValueError("Unverified image or calibration")
         frame = json.loads(pose.read_text())
         with Image.open(p) as im:
-            assert im.getexif().get(274, 1) == 1
+            if im.getexif().get(274, 1) != 1:
+                raise ValueError("Unexpected rotation")
             size = im.size
         hold = i % 10 == 4
         pixels = cv2.imread(str(p), cv2.IMREAD_REDUCED_GRAYSCALE_2)
