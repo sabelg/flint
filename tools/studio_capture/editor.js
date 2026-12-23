@@ -238,7 +238,9 @@ function draw() {
   queued = true;
   requestAnimationFrame(() => {
     queued = false;
+    if (project==="tacoma" && !$("loading").hidden) return;
     volume?.beforeDraw(camera, canvas);
+    if (automotive?.active) automotive.beforeDraw();
     renderer.render(stage, camera);
     $("stats").textContent =
       canvas.width +
@@ -727,7 +729,7 @@ async function openProject(id, version) {
     let root, vehicle;
     if (id === "tacoma") {
       const recipe = await import("/automotive/tacoma.js");
-      vehicle = await recipe.build();
+      vehicle = await recipe.build({baseline: new URLSearchParams(location.search).get("revision")==="8a9552ad"});
       root = vehicle.root;
     } else if (id === "villa") root = await villa();
     else if (id === "yokohama")
@@ -961,6 +963,7 @@ async function openProject(id, version) {
       automotive = mount({vehicle,stage,renderer,canvas,camera:perspective,orbit,sun,sky,editor,draw,renderScene,resize,quality,lighting,panel,dispose});
     }
     $("loading").hidden = true;
+    if (vehicle) renderScene();
   } catch (e) {
     if (token === turn) {
       loadFailure(e.message);

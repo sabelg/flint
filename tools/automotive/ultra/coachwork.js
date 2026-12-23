@@ -4,7 +4,7 @@ import * as T from "three";
 import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
 export const V = T.Vector3,
   pi = Math.PI;
-export function workshop() {
+export function workshop(refined = true) {
   const root = new T.Group(),
     parts = new Map(),
     mats = {};
@@ -43,6 +43,11 @@ export function workshop() {
   }
   function box(g, m, p, d, b = 0.008, r) {
     const radius = Math.min(...d.map((x) => x * 0.46), b);
+    if (refined && radius > 0.002) {
+      const depth = Math.min(...d);
+      const divisions = depth > 0.09 ? 4 : depth > 0.038 ? 2 : 1;
+      return add(g, m, padded(d, radius, divisions, 0), p, r);
+    }
     const geo = new T.BoxGeometry(...d, ...Array(3).fill(radius ? 3 : 1));
     if (radius) {
       const a = geo.attributes.position,
@@ -140,6 +145,7 @@ export function workshop() {
     );
   }
   function sheet(g, m, rows) {
+    if (refined) rows = loft(rows);
     const width = rows[0].length,
       verts = [],
       index = [],
@@ -228,6 +234,8 @@ export function workshop() {
     return { root, parts, mats };
   }
   return {
+    refined,
+    add,
     root,
     parts,
     mats,
@@ -273,4 +281,160 @@ export function microfinish(material, kind, scale, repeat) {
   map.needsUpdate = true;
   material.normalMap = map;
   material.normalScale.setScalar(scale);
+}
+
+// Interpolating tensor-product patches for stamped panels. Centripetal knots
+// preserve tight creases next to long spans without uniform spline overshoot.
+function loft(grid, steps = 4) {
+  const sample = (line) =>
+    line.length < 3
+      ? line
+      : new T.CatmullRomCurve3(line.map((p) => new V(...p)))
+          .getPoints((line.length - 1) * steps)
+          .map((v) => v.toArray());
+  const transpose = (rows) => rows[0].map((_, i) => rows.map((row) => row[i]));
+  return transpose(transpose(grid.map(sample)).map(sample));
+}
+
+// Variable roll radius and crowned faces. Samples cluster near rolled seams.
+function padded(d, r, n, bulge) {
+  const count = 2 * n + 1,
+    geo = new T.BoxGeometry(...d, count, count, count),
+    a = geo.attributes.position;
+  const pos = new V(),
+    normal = new V();
+  for (let i = 0; i < a.count; i++) {
+    pos.fromBufferAttribute(a, i);
+    for (let j = 0; j < 3; j++) {
+      const k = pos.getComponent(j),
+        u = Math.abs((2 * k) / d[j]);
+      normal.setComponent(
+        j,
+        Math.sign(k) * Math.max(0, (u * count - 1) / (count - 1)),
+      );
+      pos.setComponent(j, Math.sign(k) * (d[j] * 0.5 - r));
+    }
+    normal.normalize();
+    pos.addScaledVector(normal, r);
+    if (bulge) pos.addScaledVector(normal, bulge * r);
+    a.setXYZ(i, pos.x, pos.y, pos.z);
+    geo.attributes.normal.setXYZ(i, normal.x, normal.y, normal.z);
+  }
+  return geo;
+}
+
+// Bake local cavity shading on rigid assemblies. Restrict the range so motion
+// cannot leave a large persistent ground shadow on an opened panel.
+export function occlusion(root) {
+  const size = 192,
+    step = 32,
+    voxels = new Uint8Array(size ** 3),
+    meshes = [];
+  const key = (x, y, z) =>
+    Math.floor(x * step + 96) +
+    size * (Math.floor(y * step + 10) + size * Math.floor(z * step + 96));
+  root.updateMatrixWorld(true);
+  root.traverse((o) => {
+    if (!o.isMesh || o.material.transparent || o.material.map) return;
+    const p = o.geometry.attributes.position,
+      offset = o.getWorldPosition(new V());
+    meshes.push([o, p, offset]);
+    for (let j = 0; j < p.count; j += 3) {
+      const a = new V().fromBufferAttribute(p, j).add(offset),
+        b = new V().fromBufferAttribute(p, j + 1).add(offset),
+        c = new V().fromBufferAttribute(p, j + 2).add(offset);
+      const n = Math.max(
+        1,
+        Math.ceil(
+          step * Math.max(a.distanceTo(b), b.distanceTo(c), a.distanceTo(c)),
+        ),
+      );
+      for (let v = 0; v <= n; v++)
+        for (let u = 0; u <= n - v; u++) {
+          const w = n - u - v;
+          voxels[
+            key(
+              (a.x * w + b.x * u + c.x * v) / n,
+              (a.y * w + b.y * u + c.y * v) / n,
+              (a.z * w + b.z * u + c.z * v) / n,
+            )
+          ] = 1;
+        }
+    }
+  });
+  const dirs = Array.from({ length: 26 }, (_, j) => {
+    const y = (j + 0.5) / 13 - 1,
+      t = 2.4 * j,
+      r = Math.sqrt(1 - y * y);
+    return [Math.cos(t) * r, y, Math.sin(t) * r];
+  });
+  const cache = new Map();
+  for (const [o, p, offset] of meshes) {
+    const n = o.geometry.attributes.normal,
+      colors = new Uint8Array(p.count * 3);
+    for (let i = 0; i < p.count; i++) {
+      const x = offset.x + p.getX(i),
+        y = offset.y + p.getY(i),
+        z = offset.z + p.getZ(i),
+        nx = n.getX(i),
+        ny = n.getY(i),
+        nz = n.getZ(i);
+      const id =
+        key(x, y, z) * 1000 +
+        Math.round(4 + nx * 4) * 100 +
+        Math.round(4 + ny * 4) * 10 +
+        Math.round(4 + nz * 4);
+      let value = cache.get(id);
+      if (value === undefined) {
+        let weight = 0,
+          sum = 0;
+        for (const [a, b, c] of dirs) {
+          const cosine = nx * a + ny * b + nz * c;
+          if (cosine < 0.21) continue;
+          weight += cosine;
+          for (let j = 2; j <= 6; j++) {
+            const d = j / step;
+            if (voxels[key(x + d * a, y + d * b, z + d * c)]) {
+              sum += cosine * (1.24 - j * 0.145);
+              break;
+            }
+          }
+        }
+        value = Math.round(
+          255 * Math.max(0.34, 1 - (0.82 * sum) / Math.max(weight, 0.1)),
+        );
+        cache.set(id, value);
+      }
+      colors.fill(value, i * 3, i * 3 + 3);
+    }
+    o.geometry.setAttribute("color", new T.BufferAttribute(colors, 3, true));
+    o.material.vertexColors = true;
+  }
+}
+
+// Bend paired corners in the common rest pose, including the adjacent lens
+// and trim. Transform normals using the inverse transpose of the same warp.
+export function taper(root, ends) {
+  root.updateMatrixWorld(true);
+  root.traverse((o) => {
+    if (!o.isMesh) return;
+    const base = o.getWorldPosition(new V()),
+      { position: p, normal: n } = o.geometry.attributes;
+    for (let i = 0; i < p.count; i++) {
+      const x = p.getX(i) + base.x,
+        z = p.getZ(i) + base.z;
+      const sign = Math.sign(z),
+        [edge, depth, gain] = ends[sign === 1 ? 0 : 1];
+      const dx = Math.max(Math.abs(x) - edge, 0),
+        dz = Math.max(Math.abs(z) - depth, 0);
+      if (!dx || !dz) continue;
+      const f = gain * dx * dx,
+        normal = new V().fromBufferAttribute(n, i);
+      p.setZ(i, p.getZ(i) - sign * dz * f);
+      normal.z /= 1 - f;
+      normal.x += normal.z * 2 * gain * dx * dz * sign * Math.sign(x);
+      normal.normalize();
+      n.setXYZ(i, normal.x, normal.y, normal.z);
+    }
+  });
 }

@@ -15,7 +15,7 @@ const views = {
   Engine: [[0.69, 2.5, 3.576], [0, 1.085, 1.9], 44],
   Underbody: [[0.95, -2.74, 1.62], [0, 0.44, 0.1], 67],
 };
-function studioRig(stage, renderer) {
+function studioRig(stage, renderer, baseline) {
   const set = new T.Group();
   stage.add(set);
   const room = new T.Scene();
@@ -39,6 +39,28 @@ function studioRig(stage, renderer) {
     card.lookAt(0, 0, 0);
     room.add(card);
   }
+  if (!baseline) {
+    room.background.setRGB(0.097, 0.107, 0.125);
+    for (const [x, y, z, w, h, intensity] of [
+      [3, 1.7, 5, 3, 0.38, 8],
+      [-5, 1, 0, 11, 0.23, 3],
+      [1.6, 3.2, -4, 3, 2, 4],
+      [4, 0.53, 0, 11, 1.02, 0.012],
+      [-3, 5, 1, 3, 7, 3],
+      [-4, 0.25, 2, 7, 0.72, 0.015],
+    ]) {
+      const card = new T.Mesh(
+        new T.PlaneGeometry(w, h),
+        new T.MeshBasicMaterial({
+          side: T.DoubleSide,
+          color: new T.Color(intensity, intensity * 0.996, intensity * 0.978),
+        }),
+      );
+      card.position.set(x, y, z);
+      card.lookAt(0, 0, 0);
+      room.add(card);
+    }
+  }
   const gen = new T.PMREMGenerator(renderer),
     radiance = gen.fromScene(room, 0.026);
   gen.dispose();
@@ -48,7 +70,7 @@ function studioRig(stage, renderer) {
   });
   const shadow = new T.Mesh(
     new T.PlaneGeometry(100, 100),
-    new T.ShadowMaterial({ opacity: 0.115 }),
+    new T.ShadowMaterial({ opacity: baseline ? 0.115 : 0.076 }),
   );
   shadow.position.y = -0.011;
   shadow.rotation.x = -Math.PI / 2;
@@ -76,7 +98,7 @@ function studioRig(stage, renderer) {
         map,
         transparent: true,
         depthWrite: false,
-        opacity: x ? 0.99 : 0.74,
+        opacity: x ? 0.99 : baseline ? 0.74 : 0.61,
       }),
     );
     contact.rotation.x = -Math.PI / 2;
@@ -110,7 +132,7 @@ export function mount(host) {
   const ui = document.createElement("div");
   ui.id = "auto";
   $("view").append(ui);
-  const { set, radiance } = studioRig(stage, renderer),
+  const { set, radiance } = studioRig(stage, renderer, vehicle.baseline),
     workshop = stage.environment;
   const fill = new T.HemisphereLight(0xe4ecff, 0xffede1, 1);
   stage.add(fill);
@@ -171,6 +193,23 @@ export function mount(host) {
           : "Drag to orbit · Tap a part";
   }
   const api = control({ ...host, change, views });
+  const ground = vehicle.baseline
+    ? null
+    : photoFloor(stage, camera, renderer, api);
+  if (!vehicle.baseline) {
+    for (const n of ["Preview", "Standard", "Cinematic"])
+      $("tier").add(new Option(n, n));
+    sun.shadow.radius = 4;
+  }
+  const compare = document.createElement("button");
+  compare.textContent = vehicle.baseline ? "Latest ↗" : "Baseline ↗";
+  compare.onclick = () =>
+    window.open(
+      "/?project=tacoma" + (vehicle.baseline ? "" : "&revision=8a9552ad"),
+      "_blank",
+      "noopener",
+    );
+  $("options").before(compare);
   let env = 0;
   async function environment(name) {
     if (!["White showroom", "Cinematic", "Daylight", "Workshop"].includes(name))
@@ -187,7 +226,13 @@ export function mount(host) {
     } else {
       const dark = name === "Cinematic";
       stage.background = new T.Color(
-        dark ? 0x111721 : name === "Workshop" ? 0x525a64 : 0xe6e8eb,
+        dark
+          ? 0x111721
+          : name === "Workshop"
+            ? 0x525a64
+            : vehicle.baseline
+              ? 0xe6e8eb
+              : 0xecedee,
       );
       stage.environment = name === "Workshop" ? workshop : radiance.texture;
       stage.environmentIntensity = dark
@@ -203,12 +248,50 @@ export function mount(host) {
     renderScene();
   }
   function preset(name) {
-    if (!["High", "Performance", "Ultra"].includes(name))
+    if (
+      ![
+        "High",
+        "Performance",
+        "Ultra",
+        "Preview",
+        "Standard",
+        "Cinematic",
+      ].includes(name)
+    )
       throw Error("Invalid rendering quality");
     api.state.quality = name;
-    $("quality").value = $("tier").value = name;
+    $("tier").value = name;
+    $("quality").value =
+      { Preview: "Performance", Standard: "Balanced", Cinematic: "Ultra" }[
+        name
+      ] || name;
+    if (!vehicle.baseline) {
+      root.traverse((o) => {
+        if (o.material?.name === "Solar glass") {
+          const transmit = ["Ultra", "Cinematic"].includes(name);
+          Object.assign(o.material, {
+            transmission: transmit ? 0.81 : 0,
+            thickness: 0.004,
+            attenuationDistance: 0.024,
+            opacity: transmit ? 0.94 : 0.47,
+            color: new T.Color(transmit ? 0xc3d3da : 0x38484e),
+            attenuationColor: new T.Color(0x67828a),
+            needsUpdate: true,
+          });
+        }
+      });
+    }
     api.layer(api.state.layer);
     quality();
+    if (name === "Cinematic") {
+      renderer.setPixelRatio(
+        Math.min(
+          2,
+          Math.sqrt(7200000 / (canvas.clientWidth * canvas.clientHeight)),
+        ),
+      );
+      draw();
+    }
   }
   Object.assign(api, {
     environment,
@@ -231,6 +314,7 @@ export function mount(host) {
   $("lens").oninput = (e) => api.fov(+e.target.value);
   $("lamp").onclick = () => api.lights();
   $("angle").oninput = (e) => {
+    api.articulate("Steering wheel", +e.target.value);
     for (const n of parts.keys())
       if (n.startsWith("Front") && n.endsWith("hub"))
         api.articulate(n, +e.target.value);
@@ -279,6 +363,8 @@ export function mount(host) {
     orbit.removeEventListener("start", adapt);
     orbit.removeEventListener("end", resize);
     root.position.y = 0;
+    ground?.dispose();
+    sun.shadow.radius = 1;
     api.dispose();
     ui.remove();
     stage.remove(fill, point, set);
@@ -303,6 +389,102 @@ export function mount(host) {
     get active() {
       return live;
     },
+    beforeDraw: () => ground?.draw(),
     dispose: stop,
+  };
+}
+
+// Render the actual articulated scene from the reflected camera. Only the
+// ground samples this target. The blur footprint grows with viewing distance.
+function photoFloor(stage, camera, renderer, api) {
+  const target = new T.WebGLRenderTarget(640, 400, { depthBuffer: true });
+  const reflected = new T.PerspectiveCamera(),
+    direction = new T.Vector3();
+  const uniforms = {
+    reflection: { value: target.texture },
+    size: { value: new T.Vector2() },
+    dark: { value: false },
+    enabled: { value: true },
+  };
+  const mat = new T.ShaderMaterial({
+    uniforms,
+    vertexShader: `varying vec3 world;
+  void main(){
+    world=(modelMatrix*vec4(position,1.)).xyz;
+    gl_Position=projectionMatrix*viewMatrix*vec4(world,1.);
+  }`,
+    fragmentShader: `varying vec3 world;
+  uniform sampler2D reflection;
+  uniform vec2 size;
+  uniform bool dark;
+  uniform bool enabled;
+  void main(){
+    vec2 uv=gl_FragCoord.xy/size;
+    float r=length(world.xz*vec2(.89,.66));
+    float falloff=smoothstep(1.,11.,r);
+    vec3 base=dark?mix(vec3(.048,.056,.069),vec3(.005,.007,.011),falloff):
+     mix(vec3(.63,.661,.697),vec3(1.5,1.57,1.63),falloff);
+    if(enabled && r<8.){
+      vec4 sum=vec4(0.);
+      vec2 scale=vec2(.006,.022)*(1.+.32*r);
+      for(int i=0;i<16;i++){
+        float t=float(i)*2.4;
+        vec2 offset=sqrt(float(i)/16.)*vec2(cos(t),sin(t))*scale;
+        sum+=texture2D(reflection,vec2(1.-uv.x,uv.y)+offset);
+      }
+      sum/=16.;
+      float power=(dark?.37:.19)*(1.-smoothstep(2.,6.,r));
+      base=mix(base,sum.rgb,power*sum.a);
+    }
+    float grain=fract(sin(dot(floor(world.xz*390.),vec2(13.74,75.23)))*3412.13);
+    gl_FragColor=vec4(base*(.994+.012*grain),1.);
+    #include <tonemapping_fragment>
+    #include <colorspace_fragment>
+  }`,
+  });
+  const plane = new T.Mesh(new T.PlaneGeometry(220, 220), mat);
+  plane.position.y = -0.017;
+  plane.rotation.x = -Math.PI / 2;
+  stage.add(plane);
+  function draw() {
+    const name = $("lightSet").value;
+    plane.visible =
+      api.state.camera !== "Underbody" &&
+      camera.position.y > 0.025 &&
+      api.state.layer !== "Reality" &&
+      ["White showroom", "Cinematic"].includes(name);
+    if (!plane.visible) return;
+    renderer.getDrawingBufferSize(uniforms.size.value);
+    uniforms.dark.value = name === "Cinematic";
+    uniforms.enabled.value =
+      !["Performance", "Preview", "Standard"].includes(api.state.quality) &&
+      !views[api.state.camera][3];
+    if (!uniforms.enabled.value) return;
+    reflected.copy(camera);
+    reflected.position.y *= -1;
+    camera.getWorldDirection(direction);
+    direction.y *= -1;
+    reflected.up.set(0, -1, 0);
+    reflected.lookAt(direction.add(reflected.position));
+    const bg = stage.background;
+    plane.visible = false;
+    stage.background = null;
+    try {
+      renderer.setRenderTarget(target);
+      renderer.render(stage, reflected);
+    } finally {
+      renderer.setRenderTarget(null);
+      stage.background = bg;
+      plane.visible = true;
+    }
+  }
+  return {
+    draw,
+    dispose() {
+      stage.remove(plane);
+      plane.geometry.dispose();
+      mat.dispose();
+      target.dispose();
+    },
   };
 }

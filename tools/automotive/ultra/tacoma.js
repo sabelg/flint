@@ -1,12 +1,12 @@
 import * as T from "three";
-import { workshop, pi, V, microfinish } from "./coachwork.js";
+import { workshop, pi, V, microfinish, occlusion, taper } from "./coachwork.js";
 import { cabin, powertrain } from "./inspection.js";
 
-export async function build() {
+export async function build({ baseline = false } = {}) {
   const spec = await (
     await fetch(new URL("./tacoma.json", import.meta.url))
   ).json();
-  const kit = workshop(),
+  const kit = workshop(!baseline),
     {
       root,
       part,
@@ -262,24 +262,52 @@ export async function build() {
       );
       const window = part(name + " glass", [0, 0, 0], null, door);
       const edge = (z, y) => s * (0.908 - Math.max(y - 1.255, 0) * 0.286);
-      const skin = [
-        [0.635, 0.865],
-        [0.683, 0.898],
-        [0.719, 0.906],
-        [0.84, 0.927],
-        [0.871, 0.924],
-        [0.894, 0.912],
-        [1.16, 0.921],
-        [1.231, 0.915],
-        [1.275, 0.895],
-        [1.29, 0.869],
-      ];
+      const skin = baseline
+        ? [
+            [0.635, 0.865],
+            [0.683, 0.898],
+            [0.719, 0.906],
+            [0.84, 0.927],
+            [0.871, 0.924],
+            [0.894, 0.912],
+            [1.16, 0.921],
+            [1.231, 0.915],
+            [1.275, 0.895],
+            [1.29, 0.869],
+          ]
+        : [
+            [0.621, 0.862],
+            [0.656, 0.881],
+            [0.707, 0.902],
+            [0.784, 0.918],
+            [0.844, 0.922],
+            [0.857, 0.922],
+            [0.864, 0.918],
+            [0.879, 0.912],
+            [0.902, 0.91],
+            [1.004, 0.92],
+            [1.144, 0.924],
+            [1.217, 0.919],
+            [1.245, 0.912],
+            [1.268, 0.899],
+            [1.284, 0.877],
+          ];
       sheet(
         door,
         silver,
         skin.map(([y, x]) =>
-          [lo, mid, hi].map((z) => [
-            s * (x + (z === mid ? 0.005 : 0)),
+          (baseline
+            ? [lo, mid, hi]
+            : [lo, lo + 0.009, lo + 0.065, mid, hi - 0.09, hi - 0.008, hi]
+          ).map((z) => [
+            s *
+              (x +
+                (baseline
+                  ? z === mid
+                    ? 0.005
+                    : 0
+                  : 0.004 * Math.cos((z - mid) * 2.4) -
+                    (z === hi || z === lo ? 0.008 : 0))),
             y + (y > 0.8 && y < 0.91 ? -0.024 * z : 0),
             z,
           ]),
@@ -301,6 +329,40 @@ export async function build() {
             [s * x, y + (y > 0.8 && y < 0.91 ? -0.024 * z : 0), z],
           ]),
         );
+      if (!baseline) {
+        for (const z of [lo, hi])
+          pipe(
+            door,
+            dark,
+            [
+              [s * 0.851, 0.641, z],
+              [s * 0.856, 1.246, z],
+            ],
+            0.006,
+          );
+        for (const y of [0.781, 1.094]) {
+          box(
+            door,
+            steel,
+            [s * 0.866, y, hi - 0.027],
+            [0.037, 0.061, 0.047],
+            0.007,
+          );
+          cyl(door, alloy, [s * 0.886, y, hi - 0.007], 0.011, 0.076);
+        }
+        pipe(
+          door,
+          trim,
+          [
+            [s * 0.927, 1.196, lo + 0.079],
+            [s * 0.951, 1.195, lo + 0.109],
+            [s * 0.956, 1.197, lo + 0.216],
+            [s * 0.93, 1.194, lo + 0.253],
+          ],
+          0.019,
+          true,
+        );
+      }
       const top = f ? 0.468 : hi - 0.018,
         end = f ? lo + 0.02 : lo + 0.099;
       const corners = [
@@ -456,9 +518,9 @@ export async function build() {
         silver,
         contour.map(([t, y]) =>
           [
-            [0.916, lower],
-            [0.949, lower + 0.04],
-            [0.944, y - 0.1],
+            [baseline ? 0.916 : 0.927, lower],
+            [baseline ? 0.949 : 0.935, lower + 0.04],
+            [baseline ? 0.944 : 0.934, y - 0.1],
             [0.928, y - 0.035],
             [0.905, y],
           ].map(([x, h]) => [s * x, h, t]),
@@ -502,7 +564,49 @@ export async function build() {
       );
       box(g, trim, [s * 0.85, 0.503, z - 0.537], [0.242, 0.292, 0.034]);
     }
-    box(bed, silver, [s * 0.827, 0.687, -1.083], [0.183, 0.247, 0.176], 0.031);
+    if (baseline)
+      box(
+        bed,
+        silver,
+        [s * 0.827, 0.687, -1.083],
+        [0.183, 0.247, 0.176],
+        0.031,
+      );
+    if (!baseline) {
+      box(bed, dark, [s * 0.692, 0.811, -1.118], [0.198, 0.439, 0.148], 0.057);
+      for (let j = 0; j < 9; j++)
+        box(
+          bed,
+          trim,
+          [s * 0.711, 1.124, -1.194 - j * 0.15],
+          [0.032, 0.293, 0.044],
+          0.016,
+        );
+      for (const t of [-1.229, -2.387]) {
+        ring(bed, steel, [s * 0.686, 1.191, t], 0.035, 0.007, "x");
+        box(bed, black, [s * 0.709, 1.213, t], [0.036, 0.063, 0.101]);
+      }
+      box(tail, red, [s * 0.903, 1.051, -2.569], [0.061, 0.459, 0.141], 0.03);
+      for (let i = 0; i < 14; i++)
+        box(
+          tail,
+          red,
+          [s * 0.853, 0.843 + i * 0.028, -2.67],
+          [0.081, 0.009, 0.01],
+          0.004,
+        );
+      pipe(
+        tail,
+        red,
+        [
+          [s * 0.773, 0.833, -2.687],
+          [s * 0.896, 0.844, -2.683],
+          [s * 0.895, 1.213, -2.685],
+          [s * 0.774, 1.235, -2.684],
+        ],
+        0.013,
+      );
+    }
     box(bed, trim, [s * 0.846, 1.342, -1.813], [0.174, 0.041, 1.575]);
     box(bed, trim, [s * 0.753, 1.031, -1.821], [0.073, 0.6, 1.576]);
     box(bed, trim, [s * 0.653, 0.862, rear], [0.193, 0.289, 0.957], 0.083);
@@ -552,7 +656,28 @@ export async function build() {
     microfinish(m, "grain", 0.17, 4);
   microfinish(kit.mats["Woven insert"], "weave", 0.38, 3);
   microfinish(silver, "paint", 0.089, 7);
+  if (!baseline) {
+    silver.color.set(0xaeb6c0);
+    silver.roughness = 0.245;
+    silver.metalness = 0.71;
+    silver.clearcoatRoughness = 0.065;
+    steel.anisotropy = 0.36;
+    glass.color.set(0x38484e);
+    glass.opacity = 0.49;
+    glass.roughness = 0.061;
+    glass.metalness = 0.075;
+    trim.color.set(0x191b1f);
+    rubber.color.set(0x232427);
+  }
   const result = finish();
+  result.baseline = baseline;
+  if (!baseline) {
+    taper(root, [
+      [0.47, 2.307, 1.69],
+      [0.662, 2.371, 1.62],
+    ]);
+    occlusion(result.root);
+  }
   const bounds = new T.Box3().setFromObject(root, true);
   if (
     Math.abs(front - rear - 3.35026) > 0.001 ||
@@ -610,7 +735,7 @@ function fascia(k, g, b, l) {
   for (let j = 0; j < 6; j++)
     for (let i = -5; i <= 5; i++) {
       const x = 0.112 * (i + (j % 2) * 0.5),
-        y = 0.863 + j * 0.05;
+        y = (k.refined ? 0.89 : 0.863) + j * (k.refined ? 0.044 : 0.05);
       if (Math.abs(x) > 0.588 - Math.max(y - 1, 0) * 0.83) continue;
       const points = [
         [-0.056, 0],
@@ -622,7 +747,11 @@ function fascia(k, g, b, l) {
       pipe(
         g,
         trim,
-        points.map(([x, y, z]) => [x, 2 * (0.863 + j * 0.05) - y, z]),
+        points.map(([x, y, z]) => [
+          x,
+          2 * ((k.refined ? 0.89 : 0.863) + j * (k.refined ? 0.044 : 0.05)) - y,
+          z,
+        ]),
         0.005,
       );
     }
@@ -672,6 +801,62 @@ function fascia(k, g, b, l) {
       [-0.24, 0, 0],
     );
   for (const s of [-1, 1]) {
+    if (k.refined) {
+      const lens = k.material("Optical cover " + s, 0x758599, 0.065, 0.08, {
+        transparent: true,
+        depthWrite: false,
+        opacity: 0.32,
+        clearcoat: 1,
+      });
+      k.sheet(
+        l,
+        lens,
+        [
+          [1.047, 0.707, 0.881],
+          [1.084, 0.689, 0.91],
+          [1.176, 0.607, 0.919],
+          [1.203, 0.583, 0.913],
+        ].map(([y, x, e]) => [
+          [s * x, y, 2.617],
+          [s * (x + 0.077), y, 2.628],
+          [s * (e - 0.02), y, 2.625],
+          [s * e, y, 2.569],
+          [s * 0.923, y, 2.386],
+        ]),
+      );
+      for (let j = 0; j < 2; j++) {
+        const x = s * (0.785 + 0.053 * j);
+        ring(l, alloy, [x, 1.113, 2.618], 0.024, 0.004);
+        k.cyl(l, led, [x, 1.113, 2.621], 0.018, 0.008, "z");
+      }
+      for (let j = 0; j < 8; j++)
+        box(
+          l,
+          amber,
+          [s * (0.709 + 0.006 * j), 1.116, 2.62],
+          [0.003, 0.046, 0.006],
+          0,
+        );
+      k.sheet(
+        b,
+        silver,
+        [
+          [0.437, 0.687, 0.794],
+          [0.499, 0.704, 0.865],
+          [0.616, 0.657, 0.93],
+          [0.744, 0.598, 0.94],
+          [0.795, 0.593, 0.926],
+          [0.824, 0.623, 0.91],
+        ].map(([h, x, e]) => [
+          [s * x, h, 2.656],
+          [s * (x + 0.038), h, 2.659],
+          [s * (e - 0.04), h, 2.646],
+          [s * e, h, 2.588],
+          [s * e, h, 2.321],
+        ]),
+      );
+      k.cyl(b, steel, [s * 0.781, 0.665, 2.657], 0.017, 0.005, "z");
+    }
     const shape = (group, m, p, z, d, bevel = 0.008) =>
       panel(
         group,
@@ -692,7 +877,7 @@ function fascia(k, g, b, l) {
         [0.769, 0.432],
         [0.691, 0.457],
       ],
-      2.444,
+      k.refined ? 2.396 : 2.444,
       0.301,
       0.024,
     );
@@ -705,7 +890,7 @@ function fascia(k, g, b, l) {
         [0.81, 0.452],
         [0.719, 0.456],
       ],
-      2.582,
+      k.refined ? 2.522 : 2.582,
       0.135,
     );
     shape(
@@ -847,18 +1032,69 @@ function wheels(k) {
       const wheel = part(n + " wheel", [x, y, a], ["x", pi * 2], axle);
       const tire = part(n + " tire", [x, y, a], null, wheel);
       const brake = part(n + " brake", [x, y, a], null, axle, "Inferred");
-      cyl(tire, rubber, [x, y, a], 0.394, 0.224, "x", 64);
-      for (const side of [-1, 1]) {
-        ring(tire, rubber, [x + side * 0.069, y, a], 0.324, 0.075, "x");
-        for (let i = 0; i < 3; i++)
+      if (k.refined) {
+        const section = [
+          [0.218, -0.108],
+          [0.228, -0.131],
+          [0.248, -0.137],
+          [0.296, -0.141],
+          [0.353, -0.128],
+          [0.389, -0.112],
+          [0.398, -0.087],
+          [0.399, 0],
+          [0.398, 0.087],
+          [0.389, 0.112],
+          [0.353, 0.128],
+          [0.296, 0.141],
+          [0.248, 0.137],
+          [0.228, 0.131],
+          [0.218, 0.108],
+          [0.218, -0.108],
+        ];
+        k.add(
+          tire,
+          rubber,
+          new T.LatheGeometry(
+            section.map(([r, w]) => new T.Vector2(r, w)),
+            96,
+          ),
+          [x, y, a],
+          [0, 0, pi / 2],
+        );
+        for (const r of [0.235, 0.245, 0.294, 0.325, 0.331])
           ring(
             tire,
             rubber,
-            [x + side * 0.141, y, a],
-            0.303 + i * 0.015,
+            [x + s * (r > 0.31 ? 0.134 : 0.137), y, a],
+            r,
             0.0025,
             "x",
           );
+        for (let i = 0; i < 120; i++) {
+          const t = (i * pi) / 60;
+          box(
+            tire,
+            rubber,
+            [x + s * 0.134, y + 0.327 * Math.cos(t), a + 0.327 * Math.sin(t)],
+            [0.006, 0.036, 0.005],
+            0,
+            [t, 0, 0.23 * s],
+          );
+        }
+      } else {
+        cyl(tire, rubber, [x, y, a], 0.394, 0.224, "x", 64);
+        for (const side of [-1, 1]) {
+          ring(tire, rubber, [x + side * 0.069, y, a], 0.324, 0.075, "x");
+          for (let i = 0; i < 3; i++)
+            ring(
+              tire,
+              rubber,
+              [x + side * 0.141, y, a],
+              0.303 + i * 0.015,
+              0.0025,
+              "x",
+            );
+        }
       }
       const tread = part(n + " tread", [x, y, a], null, wheel);
       for (let i = 0; i < 56; i++)
@@ -875,7 +1111,23 @@ function wheels(k) {
           );
         }
       const rim = x + s * 0.111;
-      cyl(wheel, dark, [x + s * 0.114, y, a], 0.23, 0.018, "x", 48);
+      if (k.refined) {
+        cyl(wheel, dark, [x, y, a], 0.221, 0.038, "x", 64);
+        for (const r of [0.13, 0.135, 0.14, 0.151, 0.158, 0.166])
+          ring(brake, alloy, [rim + s * 0.022, y, a], r, 0.0011, "x");
+        for (let j = 0; j < 22; j++) {
+          const t = (j * pi) / 11;
+          cyl(
+            brake,
+            dark,
+            [rim + s * 0.022, y + 0.145 * Math.cos(t), a + 0.145 * Math.sin(t)],
+            0.004,
+            0.003,
+            "x",
+            8,
+          );
+        }
+      } else cyl(wheel, dark, [x + s * 0.114, y, a], 0.23, 0.018, "x", 48);
       cyl(brake, steel, [rim + s * 0.015, y, a], 0.17, 0.013, "x", 48);
       box(brake, trim, [rim + s * 0.021, y, a - 0.142], [0.04, 0.128, 0.065]);
       ring(wheel, alloy, [rim + s * 0.034, y, a], 0.216, 0.011, "x");

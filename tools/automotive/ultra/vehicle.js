@@ -87,7 +87,12 @@ export function control({
       from = p.rotation[axis],
       end = moves.get(p)?.to ?? from;
     const to =
-      limit * clamp(value ?? (end ? 0 : 1), name.endsWith("hub") ? -1 : 0, 1);
+      limit *
+      clamp(
+        value ?? (end ? 0 : 1),
+        name.endsWith("hub") || name === "Steering wheel" ? -1 : 0,
+        1,
+      );
     moves.set(p, { axis, from, to, time: performance.now() });
     wake();
     return true;
@@ -171,7 +176,10 @@ export function control({
     if (capture) capture.visible = mode !== "Reference";
     for (const p of parts.values())
       p.visible =
-        !(state.quality === "Performance" && p.name.endsWith("tread")) &&
+        !(
+          ["Performance", "Preview"].includes(state.quality) &&
+          p.name.endsWith("tread")
+        ) &&
         !(mode === "Reference" && p.userData.source === "Inferred") &&
         !(mode === "Immersive" && capture?.userData.replaces.includes(p.name));
     change(state);
