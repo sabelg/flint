@@ -1,10 +1,22 @@
 # Automotive in Flint Studio
 
-The Studio library opens the vehicle at `/?project=tacoma`. Add
-`&revision=8a9552ad` for the previous geometry and lighting or `&view=Photo`
-for a stock-reference angle. The recovery branch `recovery/tacoma-baseline`
-preserves the exact previous source. The live comparison shares current
-navigation and export fixes. The stills and video are captures of Studio.
+The Studio library opens the vehicle at `/?project=tacoma`. Choose Walk
+for dealership travel, Match for the photographic comparison angle, or
+Wheel, Optics and Bed for details. Add `&studio=white` for the white floor.
+`&revision=117dcd11` serves the archived vehicle, controller and viewer
+modules on the same Studio instance. The recovery branch is
+`recovery/tacoma-117dcd11`. The older `8a9552ad` option selects a legacy
+geometry path in the newer host.
+
+The visual lab opens at `/three/dealer-v1/review/index.html`. Its private
+release includes the files in lab, the original CC BY 4.0 photograph with
+credit, and the current and previous Studio captures. Publisher links in
+the catalog are for inspection only. The source manifest and the image
+files must stay separate. The local photo picker uses an object URL.
+Run `python tools/automotive/viewpoints.py < tools/automotive/ultra/lab/match.json`
+from the repository root to reproduce the camera estimate. See
+[the methods and measurements](lab/verification.md) and
+[component association](../REGION_REVIEW.md).
 
 ## Scope and evidence
 
@@ -19,7 +31,7 @@ The viewer uses Studio's existing WebGL2 host, scene editor, orbit controls,
 HDR maps and GLB exporter. The browser package does not change the native
 renderer or the Sketch SDK. Its labels describe CPU-authored shapes and
 rasterized lighting. No path tracing is used. Preview omits tread blocks.
-High adds a reflected floor. Ultra enables transmissive glass. Cinematic
+High adds a reflected floor. Ultra enables transmissive glass. Photographic reference (Cinematic in the API)
 also raises stationary pixel density within a pixel budget. The in-view
 counter samples successive active frames and holds the last sample at rest.
 

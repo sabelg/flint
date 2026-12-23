@@ -1,0 +1,447 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Flint Studio · Automotive review</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      background: #101416;
+      color: #edf3f5;
+      font: 15px/1.5 system-ui;
+      margin: 0 auto;
+      max-width: 1740px;
+      padding: 2vw;
+    }
+    header,
+    nav,
+    .row {
+      display: flex;
+      gap: 14px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+    header {
+      border-bottom: 1px solid #384142;
+      padding: 0 0 16px;
+    }
+    header b {
+      letter-spacing: 0.16em;
+    }
+    a {
+      color: #a3f0d1;
+      text-decoration: none;
+    }
+    a:hover {
+      text-decoration: underline;
+    }
+    header a:first-of-type {
+      margin-left: auto;
+    }
+    h1 {
+      font-size: clamp(22px, 2vw, 34px);
+      letter-spacing: -0.03em;
+      margin: 18px 0 0;
+    }
+    p {
+      color: #bbc6c8;
+      margin: 0.5em 0 1em;
+    }
+    button,
+    select,
+    label.upload {
+      background: #222c30;
+      color: #f2f6f7;
+      padding: 9px 13px;
+      border-radius: 6px;
+      font: inherit;
+      border: 1px solid #374549;
+      cursor: pointer;
+    }
+    button[aria-pressed="true"] {
+      color: #101416;
+      background: #a3f0d1;
+    }
+    nav {
+      gap: 6px;
+      margin: 16px 0;
+    }
+    nav button {
+      font-size: 14px;
+      padding: 6px 11px;
+    }
+    .pair {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 14px;
+      margin: 15px 0;
+    }
+    figure {
+      margin: 0;
+      min-width: 0;
+    }
+    figure img,
+    #stack {
+      display: block;
+      width: 100%;
+      aspect-ratio: 1.6;
+      object-fit: contain;
+      background: #060809;
+      border-radius: 8px;
+    }
+    figcaption,
+    small {
+      color: #adbbbd;
+      font-size: 13px;
+      display: block;
+      margin: 7px 0;
+    }
+    #stack {
+      position: relative;
+      overflow: hidden;
+    }
+    #stack img {
+      position: absolute;
+      inset: 0;
+      border-radius: 0;
+    }
+    input[type="range"] {
+      width: 190px;
+      accent-color: #a3f0d1;
+    }
+    details {
+      margin: 18px 0;
+      border-top: 1px solid #374549;
+      padding-top: 12px;
+    }
+    summary {
+      cursor: pointer;
+      font-weight: 600;
+    }
+    li {
+      margin: 0.75em 0;
+    }
+    #blank {
+      display: grid;
+      place-content: center;
+      aspect-ratio: 1.6;
+      background: #191f20;
+      padding: 10%;
+      color: #bbc6c8;
+      border-radius: 8px;
+    }
+    [hidden] {
+      display: none !important;
+    }
+    @media (max-width: 850px) {
+      .pair {
+        grid-template-columns: 1fr;
+      }
+      header a:first-of-type {
+        margin-left: 0;
+      }
+    }
+  </style>
+  <header>
+    <b>FLINT</b> Studio &nbsp; / &nbsp; Automotive review
+    <a href="/?project=tacoma">Open vehicle</a
+    ><a href="current/Walkthrough.mp4">Watch walkthrough</a
+    ><a href="current/tacoma.glb">Download GLB</a
+    ><a href="verification.md">Measurements</a>
+  </header>
+  <h1>2024 Tacoma &nbsp;·&nbsp; TRD Off-Road</h1>
+  <p>
+    Reference build with inferred details. No VIN-specific scan or condition
+    assessment. Studio captures from build 3c1e680c.
+  </p>
+  <nav id="views"></nav>
+  <div class="row">
+    <select aria-label="Compare against" id="mode">
+      <option value="previous">Previous build</option>
+      <option value="photo">Photograph</option></select
+    ><label class="upload"
+      >Use local photo<input
+        id="upload"
+        hidden
+        type="file"
+        accept="image/jpeg,image/png,image/webp" /></label
+    ><label id="wipe"
+      >Overlay
+      <input type="range" id="blend" min="0" max="100" value="0" /></label
+    ><a id="open">Inspect in 3D ↗</a>
+  </div>
+  <div class="pair">
+    <figure>
+      <a id="leftLink" target="_blank" rel="noopener"
+        ><img alt="Comparison" id="left"
+      /></a>
+      <div id="blank" hidden>
+        No cleared photo for this view. Use a local photo or inspect publisher
+        links below.
+      </div>
+      <figcaption id="credit"></figcaption>
+    </figure>
+    <figure>
+      <a id="rightLink" target="_blank" rel="noopener"
+        ><div id="stack">
+          <img id="right" alt="Current Studio render" /><img
+            id="over"
+            alt=""
+          /></div
+      ></a>
+      <figcaption id="caption"></figcaption>
+    </figure>
+  </div>
+  <p id="note"></p>
+  <div class="row" id="gallery">More captures</div>
+  <details open>
+    <summary>Reference library</summary>
+    <p>
+      Only the original Commons photo is bundled. Other entries link to
+      publisher pages. Variant-specific options require independent
+      verification. Local photo comparisons stay in this tab.
+    </p>
+    <div class="row">
+      <select id="component" aria-label="Reference component"></select
+      ><a href="catalog.json">Catalog and usage terms</a
+      ><a href="match.json">Picked landmarks</a
+      ><a href="fit.json">Fit residuals</a>
+    </div>
+    <ul id="records"></ul>
+  </details>
+  <small
+    >Environment from
+    <a href="https://polyhaven.com/a/urban_street_04">Urban Street 04</a> ·
+    <a href="https://polyhaven.com/license">CC0</a>. Display trucks are staged
+    variants of the reference mesh. The reflective floor and showroom light
+    probe are approximations.</small
+  >
+  <script type="module">
+    const $ = (id) => document.getElementById(id);
+    const rows = [
+      [
+        "Matched view",
+        "Match",
+        "Match",
+        "Front three-quarter",
+        "12 hand-picked landmarks on a 650 × 444 view. RMS error 19.54 px. Lighting, rack and paint differ. The bumper, hood break, grille and forward roof corners still need work.",
+      ],
+      [
+        "Front",
+        "Exterior",
+        "01-front-dealer",
+        "Front exterior",
+        "The hood and flare shoulders now carry curved highlights. The bumper transition is still too abrupt.",
+      ],
+      [
+        "Profile",
+        "Side",
+        "04-profile",
+        "Left side",
+        "Wheelbase is set from the grade specification. Verify window rake, rear overhang and wheel opening heights against a calibrated side view.",
+      ],
+      [
+        "Rear",
+        "Rear",
+        "06-rear",
+        "Rear exterior",
+        "Lens depth, tailgate embossing and corners remain simplified.",
+      ],
+      [
+        "Wheel",
+        "Wheel",
+        "Wheel",
+        "Wheels",
+        "Split castings, valve stems and lug seats are modeled. Exact wheel finish, tire brand, sidewall lettering and tread layout are unverified.",
+      ],
+      [
+        "Headlights",
+        "Optics",
+        "Optics",
+        "Headlights",
+        "The layered reflector now sits behind a clear cover. Optical and indicator patterns remain approximate.",
+      ],
+      [
+        "Cargo",
+        "Bed",
+        "Bed",
+        "Cargo bed",
+        "Bed liner and tie-downs are approximate. No evidence of vehicle-specific wear.",
+      ],
+      [
+        "Driver",
+        "Driver",
+        "02-driver",
+        "Steering wheel",
+        "Switches, selector, trim and spokes are inferred. The displays are illustrative. The driver capture follows entry with a door open.",
+      ],
+      [
+        "Passenger",
+        "Passenger",
+        "03-Passenger",
+        "Dashboard",
+        "Dash breaks, vents, materials and trim options need closer capture.",
+      ],
+      ...["left", "center", "right"].map((v) => [
+        "Rear " + v,
+        "Rear " + v,
+        "03-Rear-" + v,
+        "Rear seats",
+        "Seat backs, stitching, door inserts and headliner remain simplified.",
+      ]),
+      [
+        "Dashboard",
+        "Dashboard",
+        "03-Dashboard",
+        "Instrument cluster",
+        "Displayed data is simulated. Equipment package and cluster layout are unverified.",
+      ],
+      [
+        "Console",
+        "Console",
+        "03-Console",
+        "Center console",
+        "Automatic shifter and boot are modeled. Drive mode control, labels and cup wells need more detail.",
+      ],
+      [
+        "Engine",
+        "Engine",
+        "08-engine",
+        "Engine compartment",
+        "Inline-four packaging is inferred. Harness bends, intake and coolant plumbing are schematic. No repair use.",
+      ],
+      [
+        "Underbody",
+        "Underbody",
+        "09-underbody",
+        "Underbody",
+        "The ladder frame, joints, shafts, exhaust and suspension are inferred. No registered underside capture.",
+      ],
+    ];
+    const data = await (await fetch("catalog.json")).json();
+    const names = Object.keys(data.byComponent);
+    for (const n of [...names, "VIN records", "All sources"])
+      $("component").add(new Option(n, n));
+    function link(text, url) {
+      const a = document.createElement("a");
+      a.textContent = text;
+      a.href = url;
+      a.rel = "noreferrer";
+      a.target = "_blank";
+      return a;
+    }
+    function references() {
+      const c = $("component").value;
+      const list = $("records");
+      list.replaceChildren();
+      if (c === "All sources") {
+        for (const s of data.sources) {
+          const li = document.createElement("li");
+          li.append(link(s.title, s.url));
+          list.append(li);
+        }
+        return;
+      }
+      for (const r of c === "VIN records"
+        ? data.records.filter((r) => r.scope === "VIN record only")
+        : data.byComponent[c].map((i) => data.records[i])) {
+        const li = document.createElement("li");
+        li.append(
+          link(r.title, data.sources[r.source].url),
+          " · " +
+            (r.resolution?.join(" × ") || "No image retained") +
+            " · " +
+            r.scope +
+            " · " +
+            r.configuration +
+            " · " +
+            data.permissions[r.rights].redistribution,
+        );
+        list.append(li);
+      }
+    }
+    $("component").onchange = references;
+    const local = new Map();
+    let view;
+    function show(row) {
+      view = row;
+      const [title, angle, file, category, note] = row;
+      const photo = $("mode").value === "photo",
+        custom = local.get(angle),
+        original = photo && !custom && angle === "Match";
+      const left = photo
+        ? custom || (original ? "commons.jpg" : null)
+        : "previous/" + (angle === "Exterior" ? "preview" : angle) + ".png";
+      $("blank").hidden = !!left;
+      $("leftLink").hidden = $("wipe").hidden = $("over").hidden = !left;
+      if (left) $("leftLink").href = $("left").src = $("over").src = left;
+      $("rightLink").href = $("right").src = "current/" + file + ".png";
+      $("over").style.opacity = $("blend").value / 100;
+      $("caption").textContent = "Current · " + title + " · 1440 × 900";
+      $("credit").replaceChildren();
+      if (original)
+        $("credit").append(
+          link("2024 Toyota Tacoma TRD Off-Road", data.sources[7].url),
+          " by Clock38030 · ",
+          link("CC BY 4.0", data.permissions.by4.license),
+          " · unmodified · another vehicle",
+        );
+      else
+        $("credit").textContent = photo
+          ? custom
+            ? "Local file · verify pose and rights"
+            : "Inspection links only"
+          : "117dcd11 · white studio · matched camera preset";
+      $("open").href = "/?project=tacoma&view=" + encodeURIComponent(angle);
+      $("note").textContent = note;
+      $("component").value = category;
+      references();
+      for (const b of $("views").children)
+        b.setAttribute("aria-pressed", b.textContent === title);
+    }
+    for (const r of rows) {
+      const b = document.createElement("button");
+      b.textContent = r[0];
+      b.onclick = () => {
+        location.hash = r[1];
+      };
+      $("views").append(b);
+    }
+    function select() {
+      const row =
+        rows.find((r) => encodeURIComponent(r[1]) === location.hash.slice(1)) ||
+        rows[0];
+      $("mode").value = row === rows[0] ? "photo" : "previous";
+      $("blend").value = 0;
+      show(row);
+    }
+    window.onhashchange = select;
+    $("mode").onchange = () => show(view);
+    $("blend").oninput = (e) =>
+      ($("over").style.opacity = e.target.value / 100);
+    $("upload").onchange = (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+      const id = view[1];
+      if (local.has(id)) URL.revokeObjectURL(local.get(id));
+      local.set(id, URL.createObjectURL(file));
+      $("mode").value = "photo";
+      show(view);
+      e.target.value = "";
+    };
+    for (const [title, path] of Object.entries({
+      Showroom: "00-hall",
+      Walk: "00-walk",
+      "Four doors": "05-open",
+      Tailgate: "07-bed",
+      Cinematic: "10-cinematic",
+      Daylight: "11-daylight",
+      Workshop: "12-workshop",
+      "White studio": "13-white",
+    }))
+      $("gallery").append(link(title, "current/" + path + ".png"));
+    select();
+  </script>
+</html>
