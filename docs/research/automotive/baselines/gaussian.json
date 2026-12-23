@@ -1,0 +1,58 @@
+{
+  "capture": "3DRealCar HQ200/2024_09_26_09_10_53",
+  "capture_source": "https://xiaobiaodu.github.io/3drealcar/download.html",
+  "license": "Apache-2.0",
+  "brush": {
+    "version": "0.3.0",
+    "source": "https://github.com/ArthurBrussee/brush/tree/v0.3.0",
+    "source_revision": "3edecbb2fe79d3e2c87eeab85b15e0b1dd10d486",
+    "binary_sha256": "8380ed40cce870025393e1ea0257e0752351c67a409d827b76dc75ec3a999a71",
+    "license": "Apache-2.0",
+    "device": "Metal Apple M4 16 GiB",
+    "resolution": [
+      512,
+      384
+    ],
+    "iterations": 3500,
+    "sh_degree": 0,
+    "elapsed_seconds": 159.37,
+    "peak_rss_bytes": 300597248,
+    "peak_footprint_bytes": 1004061680
+  },
+  "own_seed": {
+    "points": 16000,
+    "source": "experiments/capture-honda/recon/48/hull.ply",
+    "sha256": "e36a362c9a5a611e5e3d5079d2f354d1a0f57c8a2c465cb468396abac266e475"
+  },
+  "result": {
+    "gaussians": 45123,
+    "bytes": 1443936,
+    "sha256": "d0072002698d061994d6b8585803e8a16d50c5b9baeb3760d92923013e5111f5",
+    "raw_ply_sha256": "245f7a16d21f1c4b2266251dde645a8baa89f63a5000b5fbe11438b3c37140e4"
+  },
+  "split": "split.json",
+  "training_photos": 134,
+  "held_out_photos": 15,
+  "brush_quality": {
+    "psnr": 24.035982004801433,
+    "foreground_psnr": 17.29667116800944,
+    "ssim": 0.9154150724411011,
+    "foreground_ssim": 0.6041779081026714
+  },
+  "browser_quality": {
+    "psnr": 24.039791742960613,
+    "foreground_psnr": 17.274021720886232,
+    "ssim": 0.9141714294751485,
+    "foreground_ssim": 0.5976082662741343,
+    "native_replay_psnr": 43.625159454345706
+  },
+  "webgl2_orbit": {
+    "renderer": "ANGLE (Apple, ANGLE Metal Renderer: Apple M4, Unspecified Version)",
+    "width": 1200,
+    "height": 800,
+    "samples": 88,
+    "median_ms": 7.700000017881393,
+    "p95_ms": 9.299999982118607,
+    "method": "96 synchronous 1200x800 orbit renders, depth sort, draw, synchronous center pixel readback, 8 warm-up excluded. Offscreen headless Chrome."
+  }
+}

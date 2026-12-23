@@ -1,0 +1,819 @@
+{
+  "controls_ABE": [
+    {
+      "dataset": "car-concept-synthetic-calibrated",
+      "masked": false,
+      "guided": false,
+      "matcher": "exhaustive",
+      "inputs": 30,
+      "pairs": 58,
+      "matches": 1286,
+      "automatic": [
+        {
+          "poses": 2,
+          "points": 41,
+          "px": 0.16030505250622917,
+          "pose_rmse_m": null
+        }
+      ],
+      "fixed_points": 400,
+      "fixed_px": 0.5754405863678295,
+      "seconds": 18.99,
+      "report": "experiments/controls/car-concept-synthetic-calibrated/58eea7b9ae7f/result.json"
+    },
+    {
+      "dataset": "corolla",
+      "masked": false,
+      "guided": false,
+      "matcher": "exhaustive",
+      "inputs": 3,
+      "pairs": 2,
+      "matches": 86,
+      "automatic": [],
+      "fixed_points": null,
+      "fixed_px": null,
+      "seconds": 11.25,
+      "report": "experiments/controls/corolla/ab01dd9d2d74/result.json"
+    },
+    {
+      "dataset": "fountain",
+      "masked": false,
+      "guided": false,
+      "matcher": "exhaustive",
+      "inputs": 11,
+      "pairs": 50,
+      "matches": 28569,
+      "automatic": [
+        {
+          "poses": 11,
+          "points": 3590,
+          "px": 0.33987056551154915,
+          "pose_rmse_m": null
+        }
+      ],
+      "fixed_points": null,
+      "fixed_px": null,
+      "seconds": 77.49,
+      "report": "experiments/controls/fountain/304f80fea202/result.json"
+    },
+    {
+      "dataset": "hilux",
+      "masked": false,
+      "guided": false,
+      "matcher": "exhaustive",
+      "inputs": 6,
+      "pairs": 1,
+      "matches": 37,
+      "automatic": [],
+      "fixed_points": null,
+      "fixed_px": null,
+      "seconds": 22.92,
+      "report": "experiments/controls/hilux/2998d542ae86/result.json"
+    },
+    {
+      "dataset": "hilux",
+      "masked": true,
+      "guided": true,
+      "matcher": "exhaustive",
+      "inputs": 6,
+      "pairs": 0,
+      "matches": 0,
+      "automatic": [],
+      "fixed_points": null,
+      "fixed_px": null,
+      "seconds": 10.92,
+      "report": "experiments/controls/hilux/7a06e09a0191/result.json"
+    },
+    {
+      "dataset": "ranger",
+      "masked": false,
+      "guided": false,
+      "matcher": "exhaustive",
+      "inputs": 4,
+      "pairs": 2,
+      "matches": 154,
+      "automatic": [],
+      "fixed_points": null,
+      "fixed_px": null,
+      "seconds": 11.37,
+      "report": "experiments/controls/ranger/7db338a18e6d/result.json"
+    },
+    {
+      "dataset": "ranger",
+      "masked": true,
+      "guided": true,
+      "matcher": "exhaustive",
+      "inputs": 4,
+      "pairs": 0,
+      "matches": 0,
+      "automatic": [],
+      "fixed_points": null,
+      "fixed_px": null,
+      "seconds": 6.51,
+      "report": "experiments/controls/ranger/b9018012d5fe/result.json"
+    },
+    {
+      "dataset": "spectral-calibrated",
+      "masked": true,
+      "guided": false,
+      "matcher": "sequential",
+      "inputs": 30,
+      "pairs": 76,
+      "matches": 13219,
+      "automatic": [
+        {
+          "poses": 13,
+          "points": 1024,
+          "px": 0.3342725115856131,
+          "pose_rmse_m": 0.009652981527310795
+        },
+        {
+          "poses": 12,
+          "points": 868,
+          "px": 0.3329961851583737,
+          "pose_rmse_m": 0.020598667452926715
+        }
+      ],
+      "fixed_points": 4142,
+      "fixed_px": 0.2746282426783374,
+      "seconds": 29.32,
+      "report": "experiments/controls/spectral-calibrated/281dfc4ee6d7/result.json"
+    },
+    {
+      "dataset": "spectral-calibrated",
+      "masked": false,
+      "guided": false,
+      "matcher": "sequential",
+      "inputs": 30,
+      "pairs": 76,
+      "matches": 21012,
+      "automatic": [
+        {
+          "poses": 13,
+          "points": 1545,
+          "px": 0.3252864857621736,
+          "pose_rmse_m": 0.0037366575496300845
+        },
+        {
+          "poses": 12,
+          "points": 1122,
+          "px": 0.347794380092405,
+          "pose_rmse_m": 0.020343846719326618
+        }
+      ],
+      "fixed_points": 10824,
+      "fixed_px": 0.24312668620908087,
+      "seconds": 135.65,
+      "report": "experiments/controls/spectral-calibrated/e20d809ea679/result.json"
+    },
+    {
+      "dataset": "spectral-calibrated-72",
+      "masked": true,
+      "guided": false,
+      "matcher": "sequential",
+      "inputs": 66,
+      "pairs": 251,
+      "matches": 74529,
+      "automatic": [
+        {
+          "poses": 66,
+          "points": 6213,
+          "px": 0.38298210956322754,
+          "pose_rmse_m": 0.028753504916859598
+        }
+      ],
+      "fixed_points": 9646,
+      "fixed_px": 0.3223407292808172,
+      "seconds": 113.71,
+      "report": "experiments/controls/spectral-calibrated-72/182a857430b6/result.json"
+    },
+    {
+      "dataset": "spectral-synthetic-calibrated",
+      "masked": false,
+      "guided": false,
+      "matcher": "exhaustive",
+      "inputs": 30,
+      "pairs": 161,
+      "matches": 4465,
+      "automatic": [
+        {
+          "poses": 2,
+          "points": 32,
+          "px": 0.10950047863749297,
+          "pose_rmse_m": null
+        }
+      ],
+      "fixed_points": 876,
+      "fixed_px": 0.6403450106771837,
+      "seconds": 22.9,
+      "report": "experiments/controls/spectral-synthetic-calibrated/1003f0001b82/result.json"
+    }
+  ],
+  "controls_CD": [
+    {
+      "family": "honda",
+      "n": 6,
+      "verified_pairs": 0,
+      "verified_matches": 0,
+      "fixed_points": 0,
+      "fixed_px": null,
+      "contributing_known_cameras": 0,
+      "automatic_known_K": [],
+      "blind": [],
+      "global_blind": null,
+      "global_known_K": null,
+      "known_and_auto_seconds": 1.03,
+      "shared_extraction_matching_seconds": 55.68,
+      "report": "experiments/controls/honda/9fe5e8fbdfbd/6/result.json"
+    },
+    {
+      "family": "honda",
+      "n": 12,
+      "verified_pairs": 10,
+      "verified_matches": 228,
+      "fixed_points": 113,
+      "fixed_px": 0.8641781789429777,
+      "contributing_known_cameras": 8,
+      "automatic_known_K": [],
+      "blind": [],
+      "global_blind": null,
+      "global_known_K": null,
+      "known_and_auto_seconds": 1.07,
+      "shared_extraction_matching_seconds": 55.68,
+      "report": "experiments/controls/honda/9fe5e8fbdfbd/12/result.json"
+    },
+    {
+      "family": "honda",
+      "n": 24,
+      "verified_pairs": 14,
+      "verified_matches": 361,
+      "fixed_points": 216,
+      "fixed_px": 0.9485100987821746,
+      "contributing_known_cameras": 17,
+      "automatic_known_K": [],
+      "blind": [],
+      "global_blind": null,
+      "global_known_K": null,
+      "known_and_auto_seconds": 1.1,
+      "shared_extraction_matching_seconds": 55.68,
+      "report": "experiments/controls/honda/9fe5e8fbdfbd/24/result.json"
+    },
+    {
+      "family": "honda",
+      "n": 48,
+      "verified_pairs": 53,
+      "verified_matches": 1872,
+      "fixed_points": 1031,
+      "fixed_px": 0.7979525882170385,
+      "contributing_known_cameras": 44,
+      "automatic_known_K": [
+        {
+          "poses": 3,
+          "points": 81,
+          "px": 0.2815575767157017,
+          "pose_rmse_m": 0.00954279889253779
+        }
+      ],
+      "blind": [
+        {
+          "poses": 3,
+          "points": 75,
+          "px": 0.23796719707368183,
+          "pose_rmse_m": 0.014524460186799454
+        }
+      ],
+      "global_blind": null,
+      "global_known_K": null,
+      "known_and_auto_seconds": 2.76,
+      "shared_extraction_matching_seconds": 55.68,
+      "report": "experiments/controls/honda/9fe5e8fbdfbd/48/result.json"
+    },
+    {
+      "family": "honda",
+      "n": 96,
+      "verified_pairs": 192,
+      "verified_matches": 8299,
+      "fixed_points": 3080,
+      "fixed_px": 0.9259918233172268,
+      "contributing_known_cameras": 96,
+      "automatic_known_K": [
+        {
+          "poses": 14,
+          "points": 312,
+          "px": 0.6465053522293144,
+          "pose_rmse_m": 0.050834769075586025
+        },
+        {
+          "poses": 10,
+          "points": 200,
+          "px": 0.5098158826941284,
+          "pose_rmse_m": 0.032931860163623684
+        },
+        {
+          "poses": 2,
+          "points": 31,
+          "px": 0.41972708825779725,
+          "pose_rmse_m": null
+        }
+      ],
+      "blind": [
+        {
+          "poses": 14,
+          "points": 294,
+          "px": 0.6234664492390092,
+          "pose_rmse_m": 0.052586788546051866
+        }
+      ],
+      "global_blind": null,
+      "global_known_K": null,
+      "known_and_auto_seconds": 9.01,
+      "shared_extraction_matching_seconds": 55.68,
+      "report": "experiments/controls/honda/9fe5e8fbdfbd/96/result.json"
+    },
+    {
+      "family": "honda",
+      "n": 134,
+      "verified_pairs": 328,
+      "verified_matches": 16526,
+      "fixed_points": 4546,
+      "fixed_px": 0.9747079146012901,
+      "contributing_known_cameras": 134,
+      "automatic_known_K": [
+        {
+          "poses": 17,
+          "points": 330,
+          "px": 0.6414233484432795,
+          "pose_rmse_m": 0.044744507463958645
+        },
+        {
+          "poses": 16,
+          "points": 318,
+          "px": 0.6525777039584323,
+          "pose_rmse_m": 0.04329209491523719
+        },
+        {
+          "poses": 16,
+          "points": 265,
+          "px": 0.7050403140600452,
+          "pose_rmse_m": 0.03913362422243287
+        },
+        {
+          "poses": 15,
+          "points": 340,
+          "px": 0.63230716378653,
+          "pose_rmse_m": 0.05313600734742243
+        },
+        {
+          "poses": 13,
+          "points": 300,
+          "px": 0.7230422084538447,
+          "pose_rmse_m": 0.07405935400075783
+        },
+        {
+          "poses": 12,
+          "points": 250,
+          "px": 0.6462656956222997,
+          "pose_rmse_m": 0.030076676705431005
+        }
+      ],
+      "blind": [
+        {
+          "poses": 16,
+          "points": 237,
+          "px": 0.6531751778843452,
+          "pose_rmse_m": 0.027680415687233596
+        },
+        {
+          "poses": 15,
+          "points": 268,
+          "px": 0.5892044274455072,
+          "pose_rmse_m": 0.04640265947592085
+        },
+        {
+          "poses": 15,
+          "points": 279,
+          "px": 0.6458007522570793,
+          "pose_rmse_m": 0.03926305594576557
+        },
+        {
+          "poses": 15,
+          "points": 314,
+          "px": 0.6144881660953414,
+          "pose_rmse_m": 0.05813644946945304
+        },
+        {
+          "poses": 12,
+          "points": 248,
+          "px": 0.6431496129776543,
+          "pose_rmse_m": 0.028688710102533006
+        },
+        {
+          "poses": 10,
+          "points": 206,
+          "px": 0.5626068571459688,
+          "pose_rmse_m": 0.03923927205507701
+        }
+      ],
+      "global_blind": null,
+      "global_known_K": null,
+      "known_and_auto_seconds": 16.86,
+      "shared_extraction_matching_seconds": 55.68,
+      "report": "experiments/controls/honda/9fe5e8fbdfbd/134/result.json"
+    },
+    {
+      "family": "honda-scene",
+      "n": 6,
+      "verified_pairs": 1,
+      "verified_matches": 18,
+      "fixed_points": 3,
+      "fixed_px": 1.086653758638452,
+      "contributing_known_cameras": 2,
+      "automatic_known_K": [],
+      "blind": [],
+      "global_blind": [],
+      "global_known_K": null,
+      "known_and_auto_seconds": 1.56,
+      "shared_extraction_matching_seconds": 234.31,
+      "report": "experiments/controls/honda-scene/2ba2e207de85/6/result.json"
+    },
+    {
+      "family": "honda-scene",
+      "n": 12,
+      "verified_pairs": 17,
+      "verified_matches": 624,
+      "fixed_points": 417,
+      "fixed_px": 0.8096214515193447,
+      "contributing_known_cameras": 12,
+      "automatic_known_K": [],
+      "blind": [],
+      "global_blind": [],
+      "global_known_K": null,
+      "known_and_auto_seconds": 1.65,
+      "shared_extraction_matching_seconds": 234.31,
+      "report": "experiments/controls/honda-scene/2ba2e207de85/12/result.json"
+    },
+    {
+      "family": "honda-scene",
+      "n": 24,
+      "verified_pairs": 23,
+      "verified_matches": 1493,
+      "fixed_points": 1065,
+      "fixed_px": 1.2349749483232046,
+      "contributing_known_cameras": 22,
+      "automatic_known_K": [
+        {
+          "poses": 3,
+          "points": 48,
+          "px": 0.8685515607812674,
+          "pose_rmse_m": 1.0874146837836258
+        }
+      ],
+      "blind": [
+        {
+          "poses": 3,
+          "points": 46,
+          "px": 0.4308910837425391,
+          "pose_rmse_m": 1.1185003116640395
+        }
+      ],
+      "global_blind": [
+        {
+          "poses": 9,
+          "points": 40,
+          "px": 0.6260777931935012,
+          "pose_rmse_m": 3.909316203219649
+        },
+        {
+          "poses": 3,
+          "points": 24,
+          "px": 0.318643279400646,
+          "pose_rmse_m": 0.023010218184883517
+        }
+      ],
+      "global_known_K": null,
+      "known_and_auto_seconds": 2.27,
+      "shared_extraction_matching_seconds": 234.31,
+      "report": "experiments/controls/honda-scene/2ba2e207de85/24/result.json"
+    },
+    {
+      "family": "honda-scene",
+      "n": 48,
+      "verified_pairs": 87,
+      "verified_matches": 9604,
+      "fixed_points": 4562,
+      "fixed_px": 0.7561889244966856,
+      "contributing_known_cameras": 48,
+      "automatic_known_K": [
+        {
+          "poses": 3,
+          "points": 104,
+          "px": 0.3335790817649316,
+          "pose_rmse_m": 0.002746237082055002
+        }
+      ],
+      "blind": [
+        {
+          "poses": 5,
+          "points": 196,
+          "px": 0.39734363647917614,
+          "pose_rmse_m": 0.011304560504306739
+        }
+      ],
+      "global_blind": [
+        {
+          "poses": 17,
+          "points": 374,
+          "px": 0.5093475274851061,
+          "pose_rmse_m": 2.4495147659599397
+        },
+        {
+          "poses": 14,
+          "points": 311,
+          "px": 0.4748665448189004,
+          "pose_rmse_m": 3.448063091615727
+        },
+        {
+          "poses": 7,
+          "points": 200,
+          "px": 0.5617487765477186,
+          "pose_rmse_m": 0.255510493446667
+        },
+        {
+          "poses": 5,
+          "points": 9,
+          "px": 0.5205899464513859,
+          "pose_rmse_m": 2.1090990670528225
+        },
+        {
+          "poses": 5,
+          "points": 262,
+          "px": 0.592304906961132,
+          "pose_rmse_m": 0.011874901360785558
+        }
+      ],
+      "global_known_K": null,
+      "known_and_auto_seconds": 4.24,
+      "shared_extraction_matching_seconds": 234.31,
+      "report": "experiments/controls/honda-scene/2ba2e207de85/48/result.json"
+    },
+    {
+      "family": "honda-scene",
+      "n": 96,
+      "verified_pairs": 254,
+      "verified_matches": 46541,
+      "fixed_points": 15906,
+      "fixed_px": 0.8409208983774933,
+      "contributing_known_cameras": 96,
+      "automatic_known_K": [
+        {
+          "poses": 22,
+          "points": 2039,
+          "px": 0.5426859591843504,
+          "pose_rmse_m": 0.025455930442835534
+        },
+        {
+          "poses": 16,
+          "points": 1206,
+          "px": 0.5369013989363886,
+          "pose_rmse_m": 0.02891032898754003
+        },
+        {
+          "poses": 15,
+          "points": 926,
+          "px": 0.5776111440447816,
+          "pose_rmse_m": 0.03175851876660034
+        },
+        {
+          "poses": 13,
+          "points": 542,
+          "px": 0.5377729371530786,
+          "pose_rmse_m": 0.02443452469015959
+        },
+        {
+          "poses": 11,
+          "points": 429,
+          "px": 0.6038466328905384,
+          "pose_rmse_m": 0.024444138347311694
+        },
+        {
+          "poses": 8,
+          "points": 643,
+          "px": 0.46429380864081904,
+          "pose_rmse_m": 0.04152276603749161
+        }
+      ],
+      "blind": [
+        {
+          "poses": 23,
+          "points": 2162,
+          "px": 0.5339743258324959,
+          "pose_rmse_m": 0.021741974099624355
+        },
+        {
+          "poses": 16,
+          "points": 1272,
+          "px": 0.5121872941937095,
+          "pose_rmse_m": 0.023990227546399606
+        },
+        {
+          "poses": 15,
+          "points": 949,
+          "px": 0.5671441626431115,
+          "pose_rmse_m": 0.02466185615636285
+        },
+        {
+          "poses": 13,
+          "points": 561,
+          "px": 0.537789367950649,
+          "pose_rmse_m": 0.013340822471004413
+        },
+        {
+          "poses": 11,
+          "points": 417,
+          "px": 0.5883541697785205,
+          "pose_rmse_m": 0.02159040054115353
+        }
+      ],
+      "global_blind": [
+        {
+          "poses": 61,
+          "points": 4007,
+          "px": 0.5194138691990127,
+          "pose_rmse_m": 0.08690403986531689
+        },
+        {
+          "poses": 33,
+          "points": 2667,
+          "px": 0.6125449740587985,
+          "pose_rmse_m": 0.0922442338437661
+        }
+      ],
+      "global_known_K": null,
+      "known_and_auto_seconds": 30.24,
+      "shared_extraction_matching_seconds": 234.31,
+      "report": "experiments/controls/honda-scene/2ba2e207de85/96/result.json"
+    },
+    {
+      "family": "honda-scene",
+      "n": 134,
+      "verified_pairs": 390,
+      "verified_matches": 90608,
+      "fixed_points": 24816,
+      "fixed_px": 0.8785968433506606,
+      "contributing_known_cameras": 134,
+      "automatic_known_K": [
+        {
+          "poses": 45,
+          "points": 3394,
+          "px": 0.5769111998163237,
+          "pose_rmse_m": 0.11740258802068052
+        },
+        {
+          "poses": 38,
+          "points": 3325,
+          "px": 0.5484982773295317,
+          "pose_rmse_m": 0.0750648633291458
+        },
+        {
+          "poses": 37,
+          "points": 2777,
+          "px": 0.5824331017605353,
+          "pose_rmse_m": 0.14608647593384683
+        },
+        {
+          "poses": 35,
+          "points": 2501,
+          "px": 0.575324597520857,
+          "pose_rmse_m": 0.03895224842886966
+        },
+        {
+          "poses": 32,
+          "points": 2733,
+          "px": 0.5495989305567089,
+          "pose_rmse_m": 0.03401032152300034
+        },
+        {
+          "poses": 7,
+          "points": 93,
+          "px": 0.34706120836403553,
+          "pose_rmse_m": 0.12082384376434294
+        }
+      ],
+      "blind": [
+        {
+          "poses": 71,
+          "points": 5459,
+          "px": 0.5733001004846116,
+          "pose_rmse_m": 0.09726982615317438
+        },
+        {
+          "poses": 38,
+          "points": 3476,
+          "px": 0.52802779007974,
+          "pose_rmse_m": 0.04920739588986039
+        },
+        {
+          "poses": 38,
+          "points": 3101,
+          "px": 0.5403176345783545,
+          "pose_rmse_m": 0.04271826632546605
+        },
+        {
+          "poses": 27,
+          "points": 1755,
+          "px": 0.6071467490690675,
+          "pose_rmse_m": 0.03291824700698569
+        }
+      ],
+      "global_blind": [
+        {
+          "poses": 134,
+          "points": 11624,
+          "px": 0.6058400752691965,
+          "pose_rmse_m": 0.08222547739117998
+        }
+      ],
+      "global_known_K": [
+        {
+          "poses": 134,
+          "points": 11551,
+          "px": 0.5567382423279985,
+          "pose_rmse_m": 0.0752848221808332
+        }
+      ],
+      "known_and_auto_seconds": 43.08,
+      "shared_extraction_matching_seconds": 234.31,
+      "report": "experiments/controls/honda-scene/2ba2e207de85/134/result.json"
+    }
+  ],
+  "held_out_meshes": {
+    "48": {
+      "mean": {
+        "psnr_db": 12.922706566005465,
+        "ssim": 0.41952642547636704,
+        "iou": 0.9511897884349608
+      },
+      "sampled_own_to_ref": {
+        "median_cm": 4.478168549305028,
+        "p90_cm": 23.291747889750663,
+        "within_5cm": 0.53252
+      },
+      "sampled_ref_to_own": {
+        "median_cm": 2.7338961617242656,
+        "p90_cm": 8.370161493457557,
+        "within_5cm": 0.73502
+      }
+    },
+    "blind-48": {
+      "mean": {
+        "psnr_db": 11.83529982141088,
+        "ssim": 0.38648479598853364,
+        "iou": 0.935905873869203
+      },
+      "sampled_own_to_ref": {
+        "median_cm": 5.370125939289913,
+        "p90_cm": 23.753755481197377,
+        "within_5cm": 0.47169333333333335
+      },
+      "sampled_ref_to_own": {
+        "median_cm": 3.5688075108235213,
+        "p90_cm": 9.659247865964264,
+        "within_5cm": 0.6442466666666666
+      }
+    },
+    "stereo": {
+      "mean": {
+        "psnr_db": 9.026977631681707,
+        "ssim": 0.2803172655550902,
+        "iou": 0.7549832071412548
+      },
+      "sampled_own_to_ref": {
+        "median_cm": 4.488152243798428,
+        "p90_cm": 10.534515399802716,
+        "within_5cm": 0.5534266666666666
+      },
+      "sampled_ref_to_own": {
+        "median_cm": 5.671419350013472,
+        "p90_cm": 46.005975484215014,
+        "within_5cm": 0.45321333333333336
+      }
+    },
+    "scan": {
+      "mean": {
+        "psnr_db": 12.255282281208965,
+        "ssim": 0.372235295733674,
+        "iou": 0.9064556642921965
+      },
+      "sampled_own_to_ref": {
+        "median_cm": 0.0,
+        "p90_cm": 0.0,
+        "within_5cm": 1.0
+      },
+      "sampled_ref_to_own": {
+        "median_cm": 0.0,
+        "p90_cm": 0.0,
+        "within_5cm": 1.0
+      }
+    }
+  }
+}

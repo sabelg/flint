@@ -120,6 +120,7 @@
         background: #1e2a2f; border: 1px solid #445358;
       }
       .flint-tweak-body { padding: 6px 10px 10px; display: flex; flex-direction: column; gap: 6px; }
+      .flint-tweak-panel.collapsed { width: auto; }
       .flint-tweak-panel.collapsed .flint-tweak-body { display: none; }
       .flint-tweak-group { border: 1px solid #263136; border-radius: 7px; padding: 4px 8px 6px; }
       .flint-tweak-group summary {
@@ -278,6 +279,7 @@
         if (preferredBackend !== "webgl2" && typeof createFlintWebGPURenderer === "function") {
           try {
             webgpuRenderer = await createFlintWebGPURenderer(canvas, {
+              captureColor: Boolean(presentation?.captureColor),
               preferredBackend, profile:urlParams.has("profileGpu"), meshlets:urlParams.get("meshlets") !== "off",
               earlyDepth:urlParams.get("earlyDepth") !== "off",
               skipUnusedHistory:urlParams.get("skipUnusedHistory") !== "off",
@@ -950,6 +952,8 @@
         displayed=mix(displayed,lookdevFogColor*(blend?alpha:1.),ldAir);
       }
 
+      // A photographic atlas already contains the light recorded during capture.
+      ${presentation?.captureColor ? "displayed = tint.rgb * albedo.rgb * color;" : ""}
       pixel=vec4(displayed,blend?alpha:1.);
     }`;
         }
@@ -2143,7 +2147,7 @@ void main() {
         // upload consumes their revisions after the callback has finished.
         const liveGeometry = moduleSource ? makeFlintGeometry(gl, geometry, frames[0].draws) : null;
         const importedDraws = [];
-        const importedGeometry = makeFlintGeometry(gl, geometry, importedDraws, 0x40000000);
+        const importedGeometry = makeFlintGeometry(gl, geometry, importedDraws, 0x40000000, webgpuRenderer);
         const liveLights = (moduleSource || editLights) ? createFlintLights(frames[0].lights, maxLights) : null;
         const liveCamera = createFlintCamera();
         function animatedDraw(draw,handle){
@@ -2840,7 +2844,7 @@ void main() {
         let lightFrame = -1, spotRevision = -1;
         const [dx, dy, dz] = eye.map((v, i) => v - target[i]),
           startDistance = Math.max(0.01, Math.hypot(dx, dy, dz));
-        let yaw, pitch, distance, minDistance, maxDistance;
+        let yaw, pitch, distance, minDistance, maxDistance, lookEye = null, lookZoom = 1;
         function syncOrbitFromSpline() {
           if (!splineActive) return;
           if (lastSplinePose) {
@@ -2858,6 +2862,7 @@ void main() {
           splineActive = false;
         }
         function reset() {
+          lookEye = null; lookZoom = 1;
           yaw = Math.atan2(dx, dz);
           pitch = Math.asin(dy / startDistance);
           distance = startDistance;
@@ -2891,13 +2896,14 @@ void main() {
         document.querySelector("#reset").onclick = reset;
         function zoom(factor, from = distance) {
           syncOrbitFromSpline();
+          if (lookEye) { lookZoom = Math.max(.55, Math.min(1.8, lookZoom * factor)); return; }
           distance = Math.max(minDistance, Math.min(maxDistance, from * factor));
         }
         let lastView, renderedRevision = -1;
         let frameRequest, lastDrawTime = 0, lastCaptureTime = -Infinity;
         let suspended = false, snapshotPending = false;
         scene.bind(document, runtime?.control);
-        function mountDeclarativeTweaks(payload) {
+        function mountDeclarativeTweaks(payload, initiallyCollapsed) {
           const controls = Array.isArray(payload?.controls) ? payload.controls : [];
           const values = new Map();
           const updaters = new Map();
@@ -2961,11 +2967,13 @@ void main() {
             resetBtn.textContent = "Reset";
             const toggleBtn = document.createElement("button");
             toggleBtn.type = "button";
-            toggleBtn.textContent = "Hide";
-            toggleBtn.onclick = () => {
-              const collapsed = panel.classList.toggle("collapsed");
+            const setCollapsed = (collapsed) => {
+              panel.classList.toggle("collapsed", collapsed);
+              toggleBtn.setAttribute("aria-expanded", String(!collapsed));
               toggleBtn.textContent = collapsed ? "Show" : "Hide";
             };
+            setCollapsed(initiallyCollapsed);
+            toggleBtn.onclick = () => setCollapsed(!panel.classList.contains("collapsed"));
             btns.append(resetBtn, toggleBtn);
             header.append(title, btns);
             const body = document.createElement("div");
@@ -3121,11 +3129,10 @@ void main() {
         if (tweaksParam === "hidden") {
           if (presentation && typeof presentation === "object") presentation.disableAutoTweaks = true;
         }
-        mountDeclarativeTweaks(tweaksParam === "hidden" ? { version: 1, controls: [] } : flintTweaksPayload);
-        if (tweaksParam === "collapsed") {
-          const panelEl = document.querySelector(".flint-tweak-panel");
-          if (panelEl) panelEl.classList.add("collapsed");
-        }
+        mountDeclarativeTweaks(
+          tweaksParam === "hidden" ? { version: 1, controls: [] } : flintTweaksPayload,
+          tweaksParam === "" || tweaksParam === "collapsed",
+        );
         if (controlsParam === "none") {
           const footerEl = document.querySelector("footer");
           if (footerEl) footerEl.style.display = "none";
@@ -3143,7 +3150,23 @@ void main() {
           maxDistance=upper;
           yaw=Math.atan2(d[0],d[2]);
           pitch=Math.asin(d[1]/distance);
+          splineActive = false;
           target.set(center);
+          lookEye = null; lookZoom = 1;
+        }
+        function setLookFrom(position, focus, options={}) {
+          setView(position, focus, {minDistance:.05,maxDistance:5});
+          const zoom=options.zoom??1;
+          if (!Number.isFinite(zoom) || zoom < .55 || zoom > 1.8)
+            throw RangeError("Look camera zoom must be between 0.55 and 1.8");
+          lookZoom=zoom;
+          lookEye = Array.from(position);
+        }
+        function setExposure(value) {
+          if (!Number.isFinite(value) || value < .25 || value > 5)
+            throw RangeError("Exposure scale must be between 0.25 and 5");
+          lookdevState.exposureScale = value;
+          renderedRevision = -1;
         }
         // --- Client-side #remix= & #ghost= (.flrp) URL-hash sharing ---
         const MAX_GHOST_BYTES = 16384;
@@ -3179,6 +3202,9 @@ void main() {
         }
         function getCameraState() {
           return {
+            mode: lookEye ? "look" : "orbit",
+            eye: lookEye ? lookEye.map(v=>Number(v.toFixed(4))) : null,
+            zoom: Number(lookZoom.toFixed(4)),
             yaw: Number(yaw.toFixed(4)),
             pitch: Number(pitch.toFixed(4)),
             distance: Number(distance.toFixed(4)),
@@ -3692,7 +3718,7 @@ void main() {
         }
         let contactFrame = null, drawContactMarkers;
         function publishViewer() {
-          attachFlintViewer({canvas, scene, setView, loadModel:models.loadModel,
+          attachFlintViewer({canvas, scene, setView, setLookFrom, setExposure, loadModel:models.loadModel,
             setPaused: setExternalPaused,
             getPaused: () => externalPaused,
             getCameraState,
@@ -4381,6 +4407,9 @@ void main() {
           state.ensureSize = function ensureFboSize(tw, th) {
             if (!state.ready) return false;
             if (tw === state.width && th === state.height && state.hdrFbo) return true;
+            // Allocate targets on the material unit rebound by the next draw.
+            // The active unit may still hold the shadow depth map.
+            gl.activeTexture(gl.TEXTURE0);
             function buildAll(useFloat) {
               destroyTargets();
               state.width = tw; state.height = th;
@@ -4535,7 +4564,8 @@ void main() {
           if (splineActive && playing && contactFrame === null) {
             splineTime += dt;
           }
-          const handedness = Number.isFinite(flintMeta.camera_basis?.handedness)
+          const handedness = presentation?.cameraHandedness === 1 || presentation?.cameraHandedness === -1
+            ? presentation.cameraHandedness : Number.isFinite(flintMeta.camera_basis?.handedness)
             ? flintMeta.camera_basis.handedness
             : (version >= 2 ? -1 : 1);
           let sy, cy, sp, cp, cameraEye, forward, right, up, tanHalfFov;
@@ -4557,7 +4587,7 @@ void main() {
             cy = Math.cos(yaw);
             sp = Math.sin(pitch);
             cp = Math.cos(pitch);
-            cameraEye = [
+            cameraEye = lookEye || [
               target[0] + distance * sy * cp,
               target[1] + distance * sp,
               target[2] + distance * cy * cp,
@@ -4566,7 +4596,7 @@ void main() {
             // Flint's Vulkan camera points right along world-up crossed with forward.
             right = [handedness * cy, 0, -handedness * sy];
             up = [-sy * sp, cp, -cy * sp];
-            tanHalfFov = Math.tan((fov * Math.PI) / 360);
+            tanHalfFov = Math.tan((fov * Math.PI) / 360) * lookZoom;
           }
           const aspect = w / h, halfHeight = (ortho * 0.5 * distance) / startDistance;
           const farPlane = Math.max(1000, 100 * distance);
@@ -4601,7 +4631,7 @@ void main() {
             if (frame.sky) {
               const hex = (rgba) =>
                 "#" + (rgba & 0xffffff).toString(16).padStart(6, "0");
-              canvas.style.background =
+              canvas.style.background = presentation?.captureColor ? hex(frame.sky[0]) :
                 "linear-gradient(" +
                 hex(frame.sky[0]) +
                 "," +
@@ -5447,6 +5477,7 @@ void main() {
         });
       }
       openTake().catch((error) => {
+        window.flintLastError = {message: error.message, stack: error.stack || ""};
         window.dispatchEvent(new CustomEvent("flint-error", {detail: error.message}));
         document.querySelector("#error").textContent = error.message;
       });

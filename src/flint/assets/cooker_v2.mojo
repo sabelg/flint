@@ -108,7 +108,11 @@ from flint.assets.flpk_v3 import (
     load_or_init_flmeta,
     mip_to_sub_id,
 )
-from flint.assets.gltf_resources import embed_gltf
+from flint.assets.gltf_resources import (
+    embed_gltf,
+    read_gltf_resource,
+    resolve_gltf_relative_confined,
+)
 from flint.assets.glb_native import little_u32, parse_native_glb
 from flint.assets.hdr_image import decode_hdr_or_exr
 from flint.assets.jpeg import decode_image_auto
@@ -143,7 +147,8 @@ from flint.platform.os import (
 from flint.text.sdf_bake import bake_font, default_charset, dsf_bytes
 from flint.text.ttf import TrueTypeFont
 
-comptime COOKER_V2_VERSION: UInt32 = 5009
+comptime COOKER_V2_VERSION: UInt32 = 5010
+comptime _COOK_INDEX_VERSION: Int = 5
 comptime DEFAULT_COOK_CACHE_DIR = "build/cook_cache"
 comptime DEFAULT_DEP_GRAPH_FILE = "dep_graph.bin"
 comptime _COOK_BUNDLE_TAG: UInt32 = 0x324B4346  # "FCK2"
@@ -351,8 +356,17 @@ def _append_external_deps_to_hash(
         if c_uri.byte_length() == 0 or seen.get(c_uri, False):
             continue
         seen[c_uri] = True
-        var dep_path = _resolve_external_dep_disk_path(base_dir, raw_ref)
-        var dep_bytes = read_bytes(dep_path) if dep_path.byte_length() > 0 else List[UInt8]()
+        var dep_bytes = List[UInt8]()
+        if full_path.endswith(".gltf"):
+            var files = List[String]()
+            try:
+                dep_bytes = read_gltf_resource(raw_ref, base_dir, files)
+            except:
+                pass  # The importer reports missing or invalid resources when cooking.
+        else:
+            var dep_path = _resolve_external_dep_disk_path(base_dir, raw_ref)
+            if dep_path.byte_length() > 0:
+                dep_bytes = read_bytes(dep_path)
         for b in c_uri.as_bytes():
             pre.append(b)
         pre.append(UInt8(0))
@@ -2369,7 +2383,7 @@ struct _SavedAssetStamp(Copyable, Movable):
         self.deps = copy.deps.copy()
 
 
-def _write_workspace_stamp_v4(
+def _write_workspace_stamp(
     index_path: String,
     page_align: Bool,
     workspace_sig: UInt64,
@@ -2386,7 +2400,7 @@ def _write_workspace_stamp_v4(
     var new_out_st = _file_stat_tuple(output_flpk)
     var out_toc_crc = _read_u64_le_buf(flpk_bytes, 56)
     var iw = BlobWriter()
-    iw.begin(_COOK_INDEX_TAG, 4)
+    iw.begin(_COOK_INDEX_TAG, _COOK_INDEX_VERSION)
     iw.boolean(page_align)
     iw.u64(workspace_sig)
     iw.integer(len(flpk_bytes))
@@ -2501,7 +2515,7 @@ def cook_workspace(
         rep.elapsed_ms = (get_time() - t0) * 1000.0
         return rep^
 
-    # Load persisted v4 workspace stamp index (with per-asset source/meta/dependency stamps).
+    # Load persisted workspace stamp index (with per-asset source/meta/dependency stamps).
     # Supports both:
     #   (1) 100% unchanged fast path (< 1 ms, zero decompression/re-packing)
     #   (2) Partial-change incremental `.flpk` chunk-copy fast path (`pack_workspace_incremental`),
@@ -2530,8 +2544,8 @@ def cook_workspace(
         if idx_st[0] >= 12 and len(idx_raw) >= 12:
             try:
                 var ir = BlobReader(idx_raw^)
-                var idx_ver = ir.enter(_COOK_INDEX_TAG, 4)
-                if idx_ver == 4:
+                var idx_ver = ir.enter(_COOK_INDEX_TAG, _COOK_INDEX_VERSION)
+                if idx_ver == _COOK_INDEX_VERSION:
                     saved_page_align = ir.boolean()
                     saved_sig = ir.u64()
                     saved_pack_size = ir.integer()
@@ -2777,7 +2791,7 @@ def cook_workspace(
                         var idx = dirty_indices[di]
                         dep_graph.scan_asset_dependencies(full_paths[idx], rel_paths[idx])
                     _ = dep_graph.save_bin(dep_path)
-                    _write_workspace_stamp_v4(
+                    _write_workspace_stamp(
                         index_path,
                         page_align,
                         _workspace_signature(rel_paths, asset_hashes, page_align),
@@ -2849,7 +2863,7 @@ def cook_workspace(
     rep.chunks_recompressed = len(all_chunks)
     rep.archive_bytes = len(flpk_bytes)
 
-    # Persist transitive asset dependency graph (`dep_graph.bin`) BEFORE writing v4 workspace stamps
+    # Persist transitive asset dependency graph (`dep_graph.bin`) BEFORE writing workspace stamps
     # so external dependency stamps are captured accurately on the very first cook (`#068`).
     var dep_graph = AssetDepGraph()
     if rep.ok and clean_src_root.byte_length() > 0:
@@ -2861,7 +2875,7 @@ def cook_workspace(
         _ = dep_graph.save_bin(dep_path)
 
     if rep.ok and len(procedural_items) == 0:
-        _write_workspace_stamp_v4(
+        _write_workspace_stamp(
             index_path,
             page_align,
             _workspace_signature(rel_paths, input_hashes, page_align),
@@ -3178,18 +3192,18 @@ struct AssetDepGraph(Copyable, Movable):
             if not doc.valid:
                 return
             if clean_rel.endswith(".gltf"):
-                var buffers = doc.object_get(doc.root, "buffers")
-                for i in range(doc.array_size(buffers)):
-                    var uri = doc.text(doc.object_get(doc.at(buffers, i), "uri"))
-                    var resolved = _dep_join_rel(clean_rel, uri)
-                    if resolved.byte_length() > 0:
-                        self.add_edge(clean_rel, resolved)
-                var images = doc.object_get(doc.root, "images")
-                for i in range(doc.array_size(images)):
-                    var uri = doc.text(doc.object_get(doc.at(images, i), "uri"))
-                    var resolved = _dep_join_rel(clean_rel, uri)
-                    if resolved.byte_length() > 0:
-                        self.add_edge(clean_rel, resolved)
+                var base = parent_directory(full_path)
+                for table in [String("buffers"), String("images")]:
+                    var entries = doc.object_get(doc.root, table)
+                    for i in range(doc.array_size(entries)):
+                        var uri = doc.text(doc.object_get(doc.at(entries, i), "uri"))
+                        if not uri or uri.startswith("data:"):
+                            continue
+                        try:
+                            var path = resolve_gltf_relative_confined(uri, base)
+                            self.add_edge(clean_rel, _dep_join_rel(clean_rel, path.rel()))
+                        except:
+                            continue
             else:
                 var refs = List[String]()
                 _collect_json_asset_refs(doc, doc.root, refs)

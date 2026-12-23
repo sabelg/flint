@@ -37,7 +37,9 @@ def check(api, page):
     assert stats["culled"] == 0 and stats["triangles"] == 120000, stats
     reference = pixels(api)
     separate = frame(api, "reference")
-    assert separate["drawCalls"] == 10000 and separate["textureBinds"] == 4, separate
+    # The reference pass binds the same material maps and detail texture once.
+    assert separate["drawCalls"] == 10000, separate
+    assert separate["textureBinds"] == stats["textureBinds"] == 5, (stats, separate)
     assert pixels(api) == reference, "Batched and individual draws differ"
     assert pick(api, 5050) == 5050 and pick(api, 5051) == 5051
     assert frame(api, "tint")["drawCalls"] == 3

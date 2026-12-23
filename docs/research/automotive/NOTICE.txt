@@ -1,0 +1,16 @@
+3DRealCar: An In-the-wild RGB-D Car Dataset with 360-degree Views.
+Xiaobiao Du, Haiyang Sun, Shuyun Wang, Zhuojie Wu, Hongwei Sheng, Ming Lu,
+Tianqing Zhu, Kun Zhan and Yu Xin. ICCV 2025.
+Dataset and vehicle capture 2024_09_26_09_10_53 are distributed under Apache License 2.0.
+https://github.com/xiaobiaodu/3DRealCar_Toolkit
+https://xiaobiaodu.github.io/3drealcar/download.html
+HQ200.zip, HQ200/2024_09_26_09_10_53_anonymous _suv/
+The capture is a dataset example independent of the dealership inventory.
+
+Changes by Flint Automotive: OBJ conversion to glTF, photographic atlas embedded,
+foreground triangle filtering using projected masks, normals computed from the
+retained faces. The separate photographic mesh was calculated from calibrated
+camera poses and images. Those camera poses were supplied by the dataset.
+
+The .splat was trained with Brush v0.3.0 on 134 foreground-masked RGB frames,
+initialized from the photographic silhouette surface, and encoded for Flint.

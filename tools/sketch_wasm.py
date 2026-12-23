@@ -210,6 +210,9 @@ def _pixi_bin_dirs(mojo=None):
     candidates = []
     if mojo:
         candidates.append(Path(mojo).resolve().parent)
+    # A compiler wrapper can live outside its toolchain.
+    if prefix := os.environ.get("MOJO_PREFIX"):
+        candidates.append(Path(prefix) / "bin")
     candidates.append(ROOT / ".pixi" / "envs" / "default" / "bin")
     # Support git worktrees sharing the parent repository's `.pixi` environment.
     git_entry = ROOT / ".git"

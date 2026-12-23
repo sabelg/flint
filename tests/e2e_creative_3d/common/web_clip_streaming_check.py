@@ -107,7 +107,8 @@ def package(directory, source):
     clone = directory/'clone.html'
     subprocess.run([sys.executable, ROOT/'tools/sketch_web.py', scene, clone, entry, guest, '--hosted'], check=True)
     assert zlib.decompress(blob(clone.read_text(), 'take')) == take and not manifest(clone.read_text())
-    return target, len(items)
+    # The viewer uploads one resolution per texture slot on each device.
+    return target, len(by_slot)
 
 
 def play_before_refinement(page, count, browser):

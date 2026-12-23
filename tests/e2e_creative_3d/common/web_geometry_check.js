@@ -12,7 +12,7 @@
   };
   const geometry = [{ vertices: 3, indices: 0, source }];
   const draws = [{ id: 0 }, { id: 0 }];
-  const scene = makeFlintGeometry(gl, geometry, draws), api = scene.imports;
+  const scene = window.FlintWebRuntime.makeFlintGeometry(gl, geometry, draws), api = scene.imports;
   function gpuValues(mesh, attribute, destination) {
     gl.bindBuffer(gl.ARRAY_BUFFER, mesh.buffers[attribute]);
     gl.getBufferSubData(gl.ARRAY_BUFFER, 0, destination);

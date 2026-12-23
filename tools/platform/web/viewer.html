@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="es">
+  <link rel="icon" href="data:," /><meta charset="utf-8" /><meta
+    name="viewport"
+    content="width=device-width,initial-scale=1"
+  />
+  <title>Visor Flint</title
+  ><style>
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: 0;
+      color: #f7f7ee;
+      background: #182724;
+      font: 14px system-ui;
+    }
+    main {
+      position: relative;
+      width: 100vw;
+      height: 100dvh;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      touch-action: none;
+    }
+    aside,
+    footer {
+      position: absolute;
+      z-index: 3;
+      background: #142720df;
+      border: 1px solid #80978970;
+      border-radius: 6px;
+      padding: 8px 12px;
+      left: 12px;
+    }
+    aside {
+      top: 12px;
+    }
+    footer {
+      bottom: 12px;
+      max-width: 94vw;
+    }
+    button,
+    input,
+    select {
+      font: inherit;
+    }
+    button {
+      background: #d3e2cf;
+      color: #19392d;
+      border: 0;
+      border-radius: 3px;
+      padding: 4px 9px;
+    }
+    label {
+      margin-right: 5px;
+    }
+    #viewtools {
+      position: absolute;
+      z-index: 4;
+      top: 12px;
+      right: 12px;
+      display: flex;
+      gap: 5px;
+    }
+    #viewtools select,
+    button {
+      border: 1px solid #aeb9b4;
+      border-radius: 5px;
+      background: #f3f5f0;
+      color: #142a27;
+      padding: 7px;
+    }
+    aside {
+      max-width: 48%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    footer {
+      display: flex;
+      gap: 5px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+    @media (max-width: 670px) {
+      #viewtools {
+        top: 48px;
+        left: 10px;
+        right: auto;
+      }
+      aside {
+        max-width: 92%;
+      }
+    }
+  </style>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "/three/build/three.module.js",
+        "three/webgpu": "/three/build/three.webgpu.js",
+        "three/tsl": "/three/build/three.tsl.js",
+        "three/addons/": "/three/examples/jsm/"
+      }
+    }
+  </script>
+  <main>
+    <canvas></canvas>
+    <aside>
+      <strong id="backend" title="Backend de renderizado">Flint</strong> /
+      <span id="label">Cargando modelo…</span>
+    </aside>
+    <nav id="viewtools">
+      <select id="layers" hidden aria-label="Representación">
+        <option value="hybrid">Híbrida</option>
+        <option value="mesh">Malla</option>
+        <option value="splat">Gaussianas</option></select
+      ><select id="angle" aria-label="Cámara">
+        <option value="home">Cámara inicial</option>
+        <option value="front">Frente</option>
+        <option value="rear">Posterior</option>
+        <option value="side">Lateral</option>
+        <option value="top">Superior</option>
+        <option value="iso">Isométrica</option>
+      </select>
+      <select id="look" aria-label="Iluminación">
+        <option value="photo">Apariencia capturada</option>
+        <option value="showroom">Showroom</option>
+        <option value="product">Producto</option>
+        <option value="outside">Exterior</option>
+        <option value="inspect">Inspección</option></select
+      ><select id="renderQuality" aria-label="Calidad de rasterizado">
+        <option value="interactive">Interactivo</option>
+        <option value="high" selected>Alta</option>
+        <option value="ultra">Ultra</option>
+      </select>
+      <button id="garden" hidden aria-pressed="true">Jardín</button>
+      <button
+        id="nativeStill"
+        hidden
+        title="Crear imagen nativa de esta cámara a 3840 × 2160"
+      >
+        4K · Servidor
+      </button>
+      <button id="full" title="Pantalla completa">⛶</button>
+    </nav>
+    <aside
+      id="mapTools"
+      hidden
+      style="
+        position: absolute;
+        left: 10px;
+        top: 54px;
+        max-width: 82%;
+        background: #172724ed;
+        color: #f5f3e8;
+        border-radius: 6px;
+        padding: 9px;
+        font: 12px system-ui;
+      "
+    >
+      <select id="mapMode" aria-label="Capa territorial">
+        <option value="atlas">Ortofoto con curvas</option>
+        <option value="ortho">Ortofotografía</option>
+        <option value="topo">Topografía y curvas</option>
+        <option value="height">Elevaciones</option>
+        <option value="slope">Pendientes</option>
+        <option value="relief">Relieve sombreado</option>
+        <option value="points">Muestras del terreno</option>
+      </select>
+      <select id="mapInterval" aria-label="Intervalo de curvas"></select
+      ><span id="north" style="display: inline-block">↑ N</span>
+      <output style="display: block"></output><span id="mapDatum"></span
+      ><br /><span id="mapCoord"></span
+      ><span
+        id="mapScale"
+        style="
+          display: block;
+          border-bottom: 2px solid white;
+          text-align: center;
+        "
+      ></span>
+    </aside>
+    <footer>
+      <button id="png4k" title="Exportar imagen a 3840 × 2160">PNG 4K</button
+      ><button id="frame">Encuadrar</button
+      ><button
+        id="walk"
+        aria-pressed="false"
+        title="Avanzar con W/S, desplazarse con A/D"
+      >
+        Recorrer</button
+      ><select hidden id="part" aria-label="Componente"></select
+      ><button id="dragDesign" hidden aria-pressed="false">Mover diseño</button
+      ><button id="saveDesign" hidden>Guardar posición</button
+      ><button hidden id="scaleRef">Calibrar escala</button
+      ><button hidden id="measure">Medir</button>
+      <label hidden id="anim"
+        >Apertura
+        <input id="progress" type="range" min="0" max="100" value="0" /></label
+      ><span id="proposal" hidden
+        ><select id="element" aria-label="Elemento conceptual"></select
+        ><button id="place">Colocar</button
+        ><button id="saveProposal" hidden>Guardar propuesta</button>
+        <button id="undo">Deshacer</button>
+        <button id="redo">Rehacer</button></span
+      ><span id="pick"></span>
+    </footer>
+  </main>
+  <script src="/renderer/v1/splats.js"></script>
+  <script type="module" src="/ui/viewer.js"></script>
+</html>
