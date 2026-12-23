@@ -28,7 +28,6 @@ The Red Onion|red|red|cream|wine
 Golden Goose|white|white|dark|none
 Rag and Bone|black|black|cream|none
 Valentino|stone|stone|dark|none
-Loro Piana|walnut|cream|dark|none
 Zadig & Voltaire|black|black|cream|none
 Veronica Beard|navy|white|dark|none
 Vuori|sand|white|dark|none
@@ -117,7 +116,6 @@ The Little Bird|sage|cream|dark|none
 Peruvian Connection|rust|cream|dark|none
 CP Burger|red|white|red|redstripe
 Mt. Rubirosa|walnut|cream|dark|greenstripe
-Sant Ambroeus Coffee Bar|walnut|pink|dark|none
 Wayan|walnut|black|gold|none
 Butcher's Block|oak|green|cream|green
 Aspen Grog Shop|walnut|oak|cream|none
@@ -130,7 +128,6 @@ Aspen Square|walnut|walnut|cream|none
 Wells Fargo Bank|bronze|red|cream|none
 Vectra Bank|bronze|cream|dark|none
 Helly Hansen|red|white|red|none
-Cantina|orange|orange|cream|redstripe
 Bandana Aspen|white|cream|red|none
 Denimaxx|char|white|dark|none
 Sotheby’s|bronze|navy|cream|none
@@ -196,10 +193,26 @@ Arhaus|char|white|dark|none
 Jitrois|black|black|cream|none
 Kate Maller Jewelry|slate|cream|dark|none
 Jack Sutton Fine Jewelry|navy|navy|gold|none
-Aspen Emporium|oak|red|cream|redstripe
 The Residence Hotel|walnut|walnut|gold|none
 Independence Square Hotel|teal|teal|gold|none
 The Snow Lodge|walnut|white|dark|none
 Up Snowboard Rentals|black|orange|dark|none
 Rubey Park Transit Center|walnut|walnut|cream|none
 =Isis Theatre|black|black|red|none
+Gucci|black|black|cream|black
+Dior|bronze|cream|dark|cream
+Loro Piana|black|black|cream|black
+CHANEL|walnut|white|dark|cream
+Chrome Hearts|black|black|cream|none
+Catch Steak|black|black|cream|none
+Duemani|walnut|white|dark|cream
+Maja Du Brul Fine Jewelry|brick|white|red|red
+Sant Ambroeus Coffee Bar|walnut|black|cream|orange
+Sant Ambroeus|white|white|dark|orange
+Aspen Emporium|teal|yellow|dark|none
+Aspen Thrift Shop|char|green|cream|none
+The Little Nell|sand|sand|dark|none
+Swedish Hill|red|blue|cream|none
+Madhappy|char|sand|dark|none
+Betula|white|white|dark|none
+Yannaworld|blue|blue|cream|none

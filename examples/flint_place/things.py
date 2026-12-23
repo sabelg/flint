@@ -177,6 +177,25 @@ for i_, e in enumerate(tag('golf', 'green')):
         g = q + np.array([math.cos(a + k_ * .8), math.sin(a + k_ * .8)]) * 15
         if i_ % 3 < 2 and free(g, 2.) and cov[int(g[1]), int(g[0])] not in (4, 5) and road[int(g[1]), int(g[0])] < -1: M['cart'].append(R2(*g, r.random() * 6.28, r.random())); break
 for k_, l_ in (json.load(open(f'{P}/ground.json')).get('put', {}) if os.path.exists(f'{P}/ground.json') else {}).items(): M[k_] = M.get(k_, []) + [q_ for q_ in l_ if not solid(q_)]
+GJ_ = json.load(open(f'{P}/ground.json')) if os.path.exists(f'{P}/ground.json') else {}; M['tent'], M['hue'], M['stick'] = [], [], []; M['nocar'] = M.get('nocar', [])
+def kerb(p, n):  # how far the kerb is from the middle of the street
+    d = 2.
+    while d < 12 and road[int(p[1] + n[1] * d), int(p[0] + n[0] * d)] > .15: d += .1
+    return d
+for x0, z0, x1, z1 in GJ_.get('market', []):  # stalls on both sides of a street, facing the middle
+    a_, b_ = np.array([x0, z0]), np.array([x1, z1]); L_ = np.hypot(*(b_ - a_)); d_ = (b_ - a_) / L_; n_ = np.array([-d_[1], d_[0]])
+    for sg in (-1, 1):
+        for s_ in np.arange(13.5, L_ - 12.5, 3.35):
+            p = a_ + d_ * s_; k_ = kerb(p, n_ * sg)
+            if not 4 < k_ < 9 or r.random() < .07: continue
+            q = p + n_ * sg * (k_ - 1.75); M['tent'].append(R2(*q, math.atan2(-n_[1] * sg, -n_[0] * sg), r.random())); M['nocar'].append(R2(*q, 4.6, 0))
+for x0, z0, dx, dz in GJ_.get('painted', []):  # painted corners with white posts: crossing, direction of the street
+    d_ = np.array([dx, dz]) / math.hypot(dx, dz); n_ = np.array([-d_[1], d_[0]])
+    for e_ in (-1, 1):
+        for sg in (-1, 1):
+            p = np.array([x0, z0]) + d_ * e_ * 14.6; k_ = kerb(p, n_ * sg)
+            if not 4 < k_ < 11: continue
+            q = p + n_ * sg * (k_ - 1.25); M['hue'].append(R2(*q, math.atan2(d_[1], d_[0]), 8.2, 2.3, r.random())); M['nocar'].append(R2(*q, 7., 0)); [M['stick'].append(R2(*(p + d_ * u_ + n_ * sg * (k_ - 2.55)), 0, 0)) for u_ in (-3.9, -1.95, 0, 1.95, 3.9)]
 BL_ = [e for e in tag('amenity', 'place_of_worship') + tag('building', 'church') if 'Mary' in (e['tags'].get('name') or '')]
 J = json.load(open(f'{P}/web/world.json')); J['extra'].update({'bell': R2(*pos(BL_[0]))} if BL_ else {}); M['bed'] = M.get('bed', []) + M.pop('bed2', []); J['extra']['more'] = {k: v for k, v in M.items() if v}; json.dump(J, open(f'{P}/web/world.json', 'w'), separators=(',', ':'))
 print('things', {k: len(v) for k, v in M.items()}, 'fence km', round(sum(np.hypot(*np.diff(np.reshape(l[1:], (-1, 2)), axis=0).T).sum() for l in M['line']) / 1000, 1), 'world.json', round(os.path.getsize(f'{P}/web/world.json') / 1e6, 2), 'MB')
