@@ -214,7 +214,9 @@ orbit.addEventListener("change", () => {
 });
 
 const lightMaps = new Map();
+let automotive;
 const projects = {
+  tacoma: ["Toyota Tacoma 2024 — Automotive Ultra", "TRD Off-Road · Reference", "Workshop"],
   villa: ["Nature Villa", "Architecture", "Daylight"],
   car: ["Car Concept", "Automotive", "Workshop"],
   aspen: ["Aspen Square", "Layout geometry", "Daylight"],
@@ -722,8 +724,12 @@ async function openProject(id, version) {
     say("Retry or choose another project");
   }
   try {
-    let root;
-    if (id === "villa") root = await villa();
+    let root, vehicle;
+    if (id === "tacoma") {
+      const recipe = await import("/automotive/tacoma.js");
+      vehicle = await recipe.build();
+      root = vehicle.root;
+    } else if (id === "villa") root = await villa();
     else if (id === "yokohama")
       root = await yokohama((n, total) => {
         if (token === turn)
@@ -759,6 +765,8 @@ async function openProject(id, version) {
       dispose(root);
       return;
     }
+    automotive?.dispose();
+    automotive = null;
     leaveWorld();
     volume?.release();
     volume = null;
@@ -850,6 +858,7 @@ async function openProject(id, version) {
       yokohama: [[420, 235, 310], [-210, 95, -60], 46],
       alder: [[0, 25, 17.6], [-1.5, 8.7, -72], 50],
       room: [[2.25, 1.31, 6.18], [0.023, 1.124, 1.562], 58.7],
+      tacoma: [[5.06, 2.59, 6.57], [0, .93, .22], 30],
       car: [[3.6, 1.55, 4.65], [0, 0.48, 0], 38],
     }[id];
     if (opening) {
@@ -946,6 +955,11 @@ async function openProject(id, version) {
             ? "Estimated ground · Drag to orbit · Scroll to zoom · Walk or Fly with WASD"
             : "Editable source · save changes as a version",
       );
+    if (vehicle && !version) {
+      const {mount} = await import("./automotive.js");
+      if (token !== turn) return;
+      automotive = mount({vehicle,stage,renderer,canvas,camera:perspective,orbit,sun,sky,editor,draw,renderScene,resize,quality,lighting,panel,dispose});
+    }
     $("loading").hidden = true;
   } catch (e) {
     if (token === turn) {
@@ -1354,7 +1368,7 @@ $("variants").onchange = (e) => {
   } else openProject(value);
 };
 document.addEventListener("keydown", (e) => {
-  if (journey.active) return;
+  if (journey.active || automotive?.active) return;
   if (e.target.matches("input,select,textarea")) return;
   const ctrl = e.metaKey || e.ctrlKey,
     k = e.key.toLowerCase();

@@ -21,6 +21,16 @@ def install(routes, scenes):
         "walk.js": base / "tools/sketch_walk.js",
         "math.js": base / "tools/sketch_wasm_math.js",
     }
+    ultra = base / "tools/automotive/ultra"
+    files["tacoma.jpg"] = ultra / "tacoma.jpg"
+
+    @routes.get("/automotive/{name}")
+    async def automotive(request):
+        name = request.match_info["name"]
+        if name not in ("tacoma.json", "tacoma.js", "coachwork.js", "inspection.js", "vehicle.js"):
+            raise web.HTTPNotFound()
+        return web.FileResponse(ultra / name, headers={"Cache-Control": "no-store"})
+
     for name in [
         "river.hdr",
         "workshop.hdr",
@@ -68,6 +78,8 @@ def install(routes, scenes):
         name = request.match_info["name"]
         if name not in (
             "editor.js",
+            "automotive.js",
+            "automotive.css",
             "editor.css",
             "villa.js",
             "scene.js",
