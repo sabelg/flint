@@ -51,6 +51,28 @@ Ice Garden|3564 3310 36|plaster+|#cbb692|#2f5a45|.2|0
 Madhappy corner|4094.5 3264 16|stone|#cdb283|#2a2723|.2|.9
 Little Nell|4229.9 3702.7 60|plaster+|#d9c8ac|#6d2f2a|.7|2.1
 Sant Ambroeus house|3906.8 3170 12|plaster|#e8e5dc|#2b2a28|.2|0
+Bear Den|3971 3325 9|brick|#9a5442|#efece4|.2|0
+Aspen Times building|4020.6 3207.2 9|boards|#3f7996|#2c5668|.2|0
+Aspen Velo building|4158 2913 14|plaster|#d6b160|#a02a22|.2|0
+North Mill sheds|4143 2882 14|boards|#6d7472|#a03027|.2|0
+Clark's and Puppy Smith shops|4100 3000 34|stone|#9c8067|#2f4b3c|.2|.9
+Grand Hyatt|4017 3714 34|brick|#8d4c3b|#e2dac9|.7|2.9
+Yuki|4122 3612 9|wood|#684830|#29211b|.2|0
+Aspen Mountain Lodge|3510 3055 30|boards|#4d443c|#7a5a41|.7|2.9
+Aspen Street Lodge|3882 3297 18|wood|#6b4b37|#222326|.2|2.9
+Chalet Lisl|3782 3327 16|boards|#2f7391|#38281c|.7|0
+Chateau Aspen|4288 3541 26|brick|#74423a|#4a4d4f|.7|2.9
+Shadow Mountain Lodge|3544 3253 20|plaster|#dddbd3|#8a3b2f|.7|2.9
+St Moritz|3469 3240 24|plaster|#eeece6|#2b2420|.7|0
+Snow Queen Lodge|3787 3404 12|boards|#e9e7ea|#2e4c8a|.2|0
+Community Banks|4139 3133 16|brick|#9d4f3e|#2f4a3c|.2|.4
+Timberline Bank|4404 3504 10|boards|#4a555d|#e8e6df|.7|0
+Resnick Center|3350 2441 18|plaster|#e9e8e4|#2b2d30|.2|2.9
+North of Nell|4155 3697 24|brick|#8a5b48|#4b3526|.7|2.9
+Ajax Mountain building|4345 3676 24|brick|#8f5a45|#3b2c22|.7|2.65
+Joy West cottage|4128 3639 7|boards|#5f8d86|#e7e3d8|.2|0
+Miners Building|4036 3247 5|brick|#7d3a33|#4a1c1f|.2|.9
+W hotel|4297 3704 16|wood|#54402f|#221d1a|.7|0
 # * the usual coats of downtown: kind | wall | trim | a | windows
 *|brick|#8b4a3c|#1e1e20|.2|.4
 *|brick|#9b5f4a|#2f2620|.7|.1

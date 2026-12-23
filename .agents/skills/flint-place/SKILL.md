@@ -68,3 +68,5 @@ One command: `bash make.sh PLACE [fetch land town trees wasm check pack]`. Run o
 - **Canopies and flags:** `ground.json` `sails` ([x, z, yaw, length, width, height, seed]: coloured cloth over a walking street) and `flags` (names of shops that get a pair of flags).
 - **Social posts** are only for rebuilding places: building shapes, colours, shop fronts, street decoration. Take nothing about people from them.
 - A wall whose two triangles carry different heights is drawn half flat; `paint.py` mends these (`halves`).
+- **More names:** `PLACE/tenants.txt` (name | kind | lon | lat) gives nameless fronts to real businesses near their place on the map (`tenants.py`, limit 62 m). Kind 11 is a salon. No private people: only businesses with a street front. The sheet of names holds 8 x 60 (`ROWS` in shops.js and the same number twice in shaders.js).
+- **Quiet blocks:** where no named shop is within 27 m, `paint.py` turns the shop floor into an ordinary wall and drops the nameless front.

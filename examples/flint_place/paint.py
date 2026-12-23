@@ -17,6 +17,10 @@ for ln in S:
 TY = [q.strip().lstrip('*').split('|') for q in open(f'{P}/paint.txt') if q[0] == '*']; core = up & (V['q'][:, 0] < 3) & (np.hypot(C[:, 0] - 4100, C[:, 1] - 3450) < 520); n0 = len(out); out += [[q[2].strip(), float(q[4]), q[3].strip(), float(q[5])] for q in TY]; m_ = 0  # every other downtown front wears one of the usual coats
 if TY:
     g = V['q'][:, 1].astype('i8') * 7919 + (C[:, 0] // 48).astype('i8') * 0 ; own_ = np.array([v * 2654435761 % 4294967296 // 65536 % len(TY) for v in g[core].tolist()]); V['q'][core, 1] = n0 + own_; V['q'][core, 0] = 64 | np.array([KIND[q[1].strip()] for q in TY])[own_]; m_ = len(np.unique(lab[core]))
+if TY:  # where no shop with a name is near, the ground floor is an ordinary wall with windows, and there is no shop front
+    from scipy.spatial import cKDTree
+    NS = np.array([[s_[1], s_[3]] for s_ in W['signs'] if s_[0] and s_[7] != 8]); KT = cKDTree(NS); quiet = core & (KT.query(C)[0] > 27); V['q'][quiet, 1] += len(TY); out += [[*o_[:3], o_[3] + 2] for o_ in out[n0:n0 + len(TY)]]
+    a_ = len(W['signs']); W['signs'] = [s_ for s_ in W['signs'] if s_[0] or KT.query([s_[1], s_[3]])[0] < 27]; print('quiet walls', len(np.unique(lab[quiet])), 'shop fronts taken away', a_ - len(W['signs']))
 print('usual coats on', m_, 'walls'); assert len(out) <= 128
 W['extra']['paint'] = out
 HU = [m for m in re.findall(r"\['(\w+)', '#", open('player/hues.js').read())]; INK = dict(gold=0, cream=1, dark=2, red=3); AW = dict(none=0, black=1, cream=2, green=3, navy=4, red=5, wine=6, orange=7, sand=8, turq=9, yellow=10, brown=11, blackstripe=12, redstripe=13, greenstripe=14, grey=15); L = {}
@@ -38,6 +42,10 @@ def halves():
     q = V['q'][tr[:, 0]].astype(int); n = V['n'][tr[:, 0]][:, :3].astype(int); p = pos[tr].round(1); i = np.nonzero((np.abs(n[:-1, 1]) < 40) & (n[:-1] == n[1:]).all(1) & (q[:-1, :3] == q[1:, :3]).all(1) & (q[:-1, 3] != q[1:, 3]) & (np.maximum(q[:-1, 3], q[1:, 3]) < 255) & ((q[:-1, 0] & 63) < 8))[0]
     i = [j for j in i if sum((p[j, k] == p[j + 1, m]).all() for k in range(3) for m in range(3)) == 2]
     for j in i: V['q'][tr[j:j + 2].ravel(), 3] = max(q[j, 3], q[j + 1, 3])
+    k = np.nonzero((np.abs(n[:-1, 1]) < 40) & (n[:-1] == n[1:]).all(1) & (q[:-1, 2] == q[1:, 2]) & (q[:-1, 0] & 64 > 0) & (q[1:, 0] & 64 > 0) & (q[:-1, 1] != q[1:, 1]))[0]; two = 0
+    for j in k:
+        if sum((p[j, a] == p[j + 1, c]).all() for a in range(3) for c in range(3)) == 2: s_ = j if q[j, 1] < q[j + 1, 1] else j + 1; V['q'][tr[j:j + 2].ravel(), 0] = q[s_, 0]; V['q'][tr[j:j + 2].ravel(), 1] = q[s_, 1]; two += 1
+    print('walls of two colours', two)
     print('walls made whole', len(i))
 halves()
 t.save(P, V, b); json.dump(W, open(f'{P}/web/world.json', 'w'), separators=(',', ':')); print('buildings painted', len(out), 'shops dressed', n, 'not found', sorted(miss))

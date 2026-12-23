@@ -1,6 +1,6 @@
 // Flint Place: shop fronts. Each named shop gets a front of its own: posts, a base, a name board, windows with a room behind them, a door, sometimes an awning or a hanging sign.
 // W.signs: [name, x, ground, z, nx, nz, width, kind, seed, photographed]
-export const COLS = 8, ROWS = 46;
+export const COLS = 8, ROWS = 60;
 export function paintNames(list, small) {
   const cw = small ? 256 : 384, ch = small ? 42 : 64, c = new OffscreenCanvas(cw * COLS, ch * ROWS), g = c.getContext('2d'), face = ['900 % Overpass, Arial', '700 % Georgia, serif', 'italic 700 % Georgia, serif', '700 % "Palatino Linotype", Palatino, serif', '600 % Overpass, Arial']; g.fillStyle = '#000'; g.fillRect(0, 0, c.width, c.height); g.fillStyle = '#fff'; g.textAlign = 'center'; g.textBaseline = 'middle';
   list.slice(0, COLS * ROWS).forEach(([name], i) => { if (!name) return; const h = [...name].reduce((a, q) => a * 31 + q.charCodeAt(0) >>> 0, 7), f = face[(h >>> 4) % 5]; let t = name, s = ch * .86; if ((h >>> 9) % 3 === 0 && t.length < 14) t = t.toUpperCase(); if ('letterSpacing' in g) g.letterSpacing = t.length < 12 && t === t.toUpperCase() ? ch * .08 + 'px' : '0px'; for (; s > 9; s -= 1) { g.font = f.replace('%', s + 'px'); if (g.measureText(t).width < cw * .96) break } g.fillText(t, (i % COLS + .5) * cw, ((i / COLS | 0) + .54) * ch) });
