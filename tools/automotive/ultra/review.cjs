@@ -1,6 +1,5 @@
 // Browser regression and real interaction recording. No edits or server uploads.
 const { chromium } = require("playwright"),
-  fs = require("node:fs"),
   assert = require("node:assert/strict");
 const url = process.env.STUDIO_URL || "http://127.0.0.1:8766/?project=tacoma";
 const out = process.env.REVIEW_DIR || ".";
