@@ -196,6 +196,13 @@ for x0, z0, dx, dz in GJ_.get('painted', []):  # painted corners with white post
             p = np.array([x0, z0]) + d_ * e_ * 14.6; k_ = kerb(p, n_ * sg)
             if not 4 < k_ < 11: continue
             q = p + n_ * sg * (k_ - 1.25); M['hue'].append(R2(*q, math.atan2(d_[1], d_[0]), 8.2, 2.3, r.random())); M['nocar'].append(R2(*q, 7., 0)); [M['stick'].append(R2(*(p + d_ * u_ + n_ * sg * (k_ - 2.55)), 0, 0)) for u_ in (-3.9, -1.95, 0, 1.95, 3.9)]
+M['sail'] = [[*map(float, q_)] for q_ in GJ_.get('sails', [])]; M['wflag'] = []
+SG_ = {s_[0]: s_ for s_ in json.load(open(f'{P}/web/world.json')).get('signs', []) if s_[0]}
+for nm_ in GJ_.get('flags', []):  # a pair of flags beside these names
+    s_ = SG_.get(nm_)
+    if s_:
+        for sd_, k_ in ((-1, 0), (1, 1)): M['wflag'].append(R2(s_[1] - s_[5] * sd_ * .75 + s_[4] * .05, s_[3] + s_[4] * sd_ * .75 + s_[5] * .05, math.atan2(s_[5], s_[4]), k_))
+    else: print('no front for the flags of', nm_)
 BL_ = [e for e in tag('amenity', 'place_of_worship') + tag('building', 'church') if 'Mary' in (e['tags'].get('name') or '')]
 J = json.load(open(f'{P}/web/world.json')); J['extra'].update({'bell': R2(*pos(BL_[0]))} if BL_ else {}); M['bed'] = M.get('bed', []) + M.pop('bed2', []); J['extra']['more'] = {k: v for k, v in M.items() if v}; json.dump(J, open(f'{P}/web/world.json', 'w'), separators=(',', ':'))
 print('things', {k: len(v) for k, v in M.items()}, 'fence km', round(sum(np.hypot(*np.diff(np.reshape(l[1:], (-1, 2)), axis=0).T).sum() for l in M['line']) / 1000, 1), 'world.json', round(os.path.getsize(f'{P}/web/world.json') / 1e6, 2), 'MB')

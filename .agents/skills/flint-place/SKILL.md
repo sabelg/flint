@@ -65,3 +65,6 @@ One command: `bash make.sh PLACE [fetch land town trees wasm check pack]`. Run o
 - **Market and painted corners:** `ground.json` `market` ([x0, z0, x1, z1]: stalls on both sides of a street, parked cars there are left out) and `painted` ([x, z, dx, dz]: coloured kerb corners with white posts). Stalls are hidden in the evening and in winter. Inside `scatter.js`, `E` has no mood: use `K.mood()`.
 - **Instagram:** a keyword search page ("gucci aspen store") shows 12 to 24 pictures at once; read them with a zoomed screenshot, about 6 searches in one go.
 - **Memory:** strict Mojo test builds take 5 to 8 GB each. Run them in a `systemd-run --user` unit with `MemoryMax`, or the desktop is killed.
+- **Canopies and flags:** `ground.json` `sails` ([x, z, yaw, length, width, height, seed]: coloured cloth over a walking street) and `flags` (names of shops that get a pair of flags).
+- **Social posts** are only for rebuilding places: building shapes, colours, shop fronts, street decoration. Take nothing about people from them.
+- A wall whose two triangles carry different heights is drawn half flat; `paint.py` mends these (`halves`).

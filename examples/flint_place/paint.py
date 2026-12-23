@@ -32,4 +32,12 @@ for s in W['signs']:
     if q[0][0] == '=': s[9] = 2
     if s[9] == 1: continue
     s[8] = 4096 + dr + (HU.index(q[1]) << 2) + (INK[q[3]] << 7) + (AW[q[4]] << 9) + (HU.index(q[2]) << 13)
+# a wall is two triangles; where one half was measured lower than the other it came out flat, without windows
+def halves():
+    tr = ii.reshape(-1, 3); st = np.array([q[2] for q in W['tiles']]); tl = np.searchsorted([q[3] for q in W['tiles']], np.arange(0, len(ii), 3), 'right') - 1; tr = tr + st[tl][:, None]
+    q = V['q'][tr[:, 0]].astype(int); n = V['n'][tr[:, 0]][:, :3].astype(int); p = pos[tr].round(1); i = np.nonzero((np.abs(n[:-1, 1]) < 40) & (n[:-1] == n[1:]).all(1) & (q[:-1, :3] == q[1:, :3]).all(1) & (q[:-1, 3] != q[1:, 3]) & (np.maximum(q[:-1, 3], q[1:, 3]) < 255) & ((q[:-1, 0] & 63) < 8))[0]
+    i = [j for j in i if sum((p[j, k] == p[j + 1, m]).all() for k in range(3) for m in range(3)) == 2]
+    for j in i: V['q'][tr[j:j + 2].ravel(), 3] = max(q[j, 3], q[j + 1, 3])
+    print('walls made whole', len(i))
+halves()
 t.save(P, V, b); json.dump(W, open(f'{P}/web/world.json', 'w'), separators=(',', ':')); print('buildings painted', len(out), 'shops dressed', n, 'not found', sorted(miss))
