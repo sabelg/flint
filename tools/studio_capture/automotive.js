@@ -2,6 +2,7 @@ import * as T from "three";
 import { control } from "/automotive/vehicle.js";
 const $ = (id) => document.getElementById(id);
 const views = {
+  Match: [[-3.458, 1.465, 5.651], [0.52, 0.692, 0], 25.74, false, true],
   Wheel: [[2.22, 0.588, 2.086], [0.905, 0.42, 1.78], 43],
   Optics: [[1.19, 1.26, 3.28], [0.695, 1.085, 2.507], 37],
   Bed: [[1.54, 2.64, -4.45], [0, 1.018, -1.824], 45],
@@ -77,9 +78,9 @@ function studioRig(stage, renderer, baseline) {
   });
   const shadow = new T.Mesh(
     new T.PlaneGeometry(100, 100),
-    new T.ShadowMaterial({ opacity: baseline ? 0.115 : 0.076 }),
+    new T.ShadowMaterial({ opacity: baseline ? 0.115 : 0.16 }),
   );
-  shadow.position.y = -0.011;
+  shadow.position.y = baseline ? -0.011 : -0.0008;
   shadow.rotation.x = -Math.PI / 2;
   shadow.receiveShadow = true;
   set.add(shadow);
@@ -109,7 +110,7 @@ function studioRig(stage, renderer, baseline) {
       }),
     );
     contact.rotation.x = -Math.PI / 2;
-    contact.position.set(x, -0.006, z);
+    contact.position.set(x, baseline ? -0.006 : 0.0001, z);
     set.add(contact);
   }
   return { set, radiance };
@@ -171,7 +172,7 @@ export function mount(host) {
   ui.innerHTML = `<nav><button id="autoProjects">F &nbsp; / &nbsp; Projects</button><b>Tacoma &nbsp; 2024</b><small>TRD OFF-ROAD &nbsp; • &nbsp; DOUBLE CAB</small><span class="spacer"></span><select id="layers" aria-label="Evidence layer"><option>Immersive</option><option>Reference</option><option>Reality</option></select><output id="source">Modeled · no scan</output><small id="fpsAuto">WebGL2</small><button id="options">Lighting & quality</button><button id="editAuto">Edit ↗</button></nav>
  <section id="autoSettings" hidden><b>Lighting</b><select id="lightSet" aria-label="Environment"><option>Dealership</option><option>White showroom</option><option>Cinematic</option><option>Daylight</option><option>Workshop</option></select><label>Exposure <input type="range" id="ev" min=".25" max="2" step=".05" value="1"></label><b>Quality</b><select id="tier" aria-label="Quality"><option>Performance</option><option selected>High</option><option>Ultra</option></select><label>Walk speed <input id="pace" type="range" min=".5" max="4" step=".1" value="1.65"></label><label>Field of view <input type="range" id="lens" min="20" max="98" value="29"></label><button id="lamp">Exterior lights</button><label>Steer <input id="angle" type="range" min="-1" max="1" step=".05" value="0"></label><button id="spin">Rotate wheels</button><small>VIN · ${root.userData.identity.vin}</small><small>Reference proportions and inferred parts. Vehicle condition unknown.</small></section>
  <div id="blank" hidden>No registered capture for this VIN.<br>Reality contains no generated surfaces.</div>
- <nav><button data-view="Exterior">Exterior</button><select id="navAuto" aria-label="Explore"><option value="Exterior">Explore</option><option>Walk</option><option>Fly</option><option>Side</option><option>Rear</option><option>Photo</option><option>Wheel</option><option>Optics</option><option>Bed</option><option>Showroom</option></select><select id="interior" aria-label="Interior"><option disabled selected>Interior</option>${Object.keys(
+ <nav><button data-view="Exterior">Exterior</button><select id="navAuto" aria-label="Explore"><option value="Exterior">Explore</option><option>Walk</option><option>Fly</option><option>Side</option><option>Rear</option><option>Photo</option><option>Match</option><option>Wheel</option><option>Optics</option><option>Bed</option><option>Showroom</option></select><select id="interior" aria-label="Interior"><option disabled selected>Interior</option>${Object.keys(
    views,
  )
    .filter((n) => views[n][3] && !["Walk", "Fly"].includes(n))
@@ -188,13 +189,13 @@ export function mount(host) {
     set.visible = (!under || !!s.lift) && !empty;
     set.children.slice(1).forEach((o) => (o.visible = !s.lift));
     stand.visible = !!s.lift && !empty;
-    fill.intensity = under ? 2.8 : inside ? 1.015 : 0.21;
+    fill.intensity = under ? 2.8 : inside ? 1.48 : 0.34;
     point.position.set(
       0,
       under ? -1.2 + (s.lift || 0) : 1.642,
       under ? 0 : 1.917,
     );
-    point.intensity = under ? 6 : s.camera === "Engine" ? 1.1 : 0;
+    point.intensity = under ? 10 : s.camera === "Engine" ? 2.35 : 0;
     $("lamp").classList.toggle("active", s.lights);
     $("layers").value = s.layer;
     $("source").textContent = empty
@@ -210,6 +211,7 @@ export function mount(host) {
       "Rear",
       "Side",
       "Photo",
+      "Match",
       "Bed",
       "Wheel",
       "Optics",
@@ -296,7 +298,9 @@ export function mount(host) {
     : photoFloor(stage, camera, renderer, api);
   if (!vehicle.baseline) {
     for (const n of ["Preview", "Standard", "Cinematic"])
-      $("tier").add(new Option(n, n));
+      $("tier").add(
+        new Option(n === "Cinematic" ? "Photographic reference" : n, n),
+      );
     sun.shadow.radius = 4;
   }
   const compare = document.createElement("button");
@@ -315,6 +319,23 @@ export function mount(host) {
     pending;
   api.state.speed = 1.65;
   $("pace").oninput = (e) => (api.state.speed = +e.target.value);
+  // Keep nearby display vehicles out of the inspection sightline.
+  const priorRender = stage.onBeforeRender;
+  const ray = new T.Line3(),
+    nearest = new T.Vector3();
+  stage.onBeforeRender = function (...args) {
+    priorRender.apply(this, args);
+    if (!room?.hall.visible || args[2] !== camera) return;
+    const free = ["Walk", "Fly"].includes(api.state.camera);
+    ray.set(camera.position, orbit.target);
+    for (const car of room.cars) {
+      ray.closestPointToPoint(car.position, true, nearest);
+      car.visible =
+        free ||
+        Math.hypot(nearest.x - car.position.x, nearest.z - car.position.z) >
+          3.12;
+    }
+  };
   function refreshRoom() {
     if (!room) return;
     const enabled =
@@ -551,6 +572,7 @@ export function mount(host) {
     orbit.removeEventListener("start", adapt);
     orbit.removeEventListener("end", restore);
     root.position.y = 0;
+    stage.onBeforeRender = priorRender;
     room?.dispose();
     sky.intensity = 0.62;
     stage.backgroundBlurriness = 0.4;
@@ -669,7 +691,7 @@ function photoFloor(stage, camera, renderer, api) {
   }`,
   });
   const plane = new T.Mesh(new T.PlaneGeometry(220, 220), mat);
-  plane.position.y = -0.017;
+  plane.position.y = -0.002;
   plane.rotation.x = -Math.PI / 2;
   stage.add(plane);
   function draw() {

@@ -144,8 +144,8 @@ export function workshop(refined = true) {
       axis === "x" ? [at, 0, 0] : axis === "y" ? [0, at, 0] : [0, 0, at],
     );
   }
-  function sheet(g, m, rows) {
-    if (refined) rows = loft(rows);
+  function sheet(g, m, rows, smooth = refined) {
+    if (smooth) rows = loft(rows);
     const width = rows[0].length,
       verts = [],
       index = [],
@@ -255,7 +255,7 @@ export function workshop(refined = true) {
 // Seeded, tileable micro-normal textures. Paint uses a sparse flake distribution,
 // upholstery uses a short alternating weave. Keep the clear layer optically smooth.
 export function microfinish(material, kind, scale, repeat) {
-  const size = 128,
+  const size = kind === "paint" ? 512 : 256,
     bytes = new Uint8Array(size * size * 4);
   let seed = 337;
   function noise() {
@@ -287,6 +287,7 @@ export function microfinish(material, kind, scale, repeat) {
   map.wrapS = map.wrapT = T.RepeatWrapping;
   map.repeat.setScalar(repeat);
   map.generateMipmaps = true;
+  map.anisotropy = 4;
   map.minFilter = T.LinearMipmapLinearFilter;
   map.magFilter = T.LinearFilter;
   map.needsUpdate = true;

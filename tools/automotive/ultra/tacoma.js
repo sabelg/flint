@@ -500,6 +500,25 @@ export async function build({ baseline = false } = {}) {
         [start, f ? 1.345 : 1.333],
       ];
       panel(g, silver, poly, "x", s * 0.85, 0.133, 0.009);
+      if (!baseline) {
+        // Rolled shoulder over the inner fender, following the wheel opening.
+        sheet(
+          g,
+          silver,
+          arch.map(([a, y], i) => {
+            const end = i === 0 || i === 7;
+            const ground = end ? 0.55 : y + 0.039;
+            const far = end ? 0.58 : y + 0.127;
+            return [
+              [0.93, ground, 0.04],
+              [0.976, ground + 0.02, 0.08],
+              [0.978, far, 0.117],
+              [0.944, far + 0.051, 0.11],
+              [0.926, far + 0.082, 0.092],
+            ].map(([x, h, d]) => [s * x, h, z + a * (1 + d)]);
+          }),
+        );
+      }
       const lower = f ? 1.052 : 1.057;
       const contour = f
         ? [
@@ -658,17 +677,17 @@ export async function build({ baseline = false } = {}) {
   microfinish(kit.mats["Woven insert"], "weave", 0.38, 3);
   microfinish(silver, "paint", 0.089, 7);
   if (!baseline) {
-    silver.color.set(0xaeb6c0);
-    silver.roughness = 0.245;
-    silver.metalness = 0.71;
-    silver.clearcoatRoughness = 0.065;
+    silver.color.set(0xc4c9d0);
+    silver.roughness = 0.31;
+    silver.metalness = 0.61;
+    silver.clearcoatRoughness = 0.112;
     steel.anisotropy = 0.36;
     glass.color.set(0x38484e);
     glass.opacity = 0.49;
     glass.roughness = 0.061;
     glass.metalness = 0.075;
     trim.color.set(0x191b1f);
-    rubber.color.set(0x232427);
+    rubber.color.set(0x353739);
   }
   const result = finish();
   result.baseline = baseline;
@@ -744,6 +763,22 @@ function fascia(k, g, b, l) {
         [0.035, 0.024],
         [0.056, 0],
       ].map(([a, h]) => [x + a, y + h, 2.648]);
+      if (k.refined) {
+        for (const sign of [-1, 1]) {
+          const edge = points.map(([x, v, z]) => [x, y + sign * (v - y), z]);
+          k.sheet(
+            g,
+            trim,
+            [
+              edge,
+              edge.map(([x, v, z]) => [x, v + 0.005 * sign, z + 0.007]),
+              edge.map(([x, v, z]) => [x, v + 0.008 * sign, z - 0.012]),
+            ],
+            false,
+          );
+        }
+        continue;
+      }
       pipe(g, black, points, 0.007);
       pipe(
         g,
@@ -759,17 +794,23 @@ function fascia(k, g, b, l) {
   box(g, trim, [0, 1.087, 2.65], [0.942, 0.096, 0.035], 0.015);
   box(g, black, [0, 1.073, 2.667], [0.279, 0.141, 0.022], 0.04);
   badge(k, g, [0, 1.061, 2.687], 1);
-  box(b, trim, [0, 0.603, 2.533], [1.76, 0.364, 0.22], 0.065);
+  box(
+    b,
+    trim,
+    [0, 0.603, k.refined ? 2.481 : 2.533],
+    [k.refined ? 1.45 : 1.76, 0.364, 0.22],
+    0.065,
+  );
   panel(
     b,
     silver,
     [
       [-0.615, 0.866],
       [0.615, 0.866],
-      [0.729, 0.793],
+      [k.refined ? 0.612 : 0.729, 0.793],
       [0.603, 0.757],
       [-0.603, 0.757],
-      [-0.73, 0.793],
+      [k.refined ? -0.612 : -0.73, 0.793],
     ],
     "z",
     2.608,
@@ -803,10 +844,10 @@ function fascia(k, g, b, l) {
     );
   for (const s of [-1, 1]) {
     if (k.refined) {
-      const lens = k.material("Optical cover " + s, 0x758599, 0.065, 0.08, {
+      const lens = k.material("Optical cover " + s, 0x9ab6ce, 0.042, 0.04, {
         transparent: true,
         depthWrite: false,
-        opacity: 0.32,
+        opacity: 0.19,
         clearcoat: 1,
       });
       k.sheet(
@@ -825,18 +866,79 @@ function fascia(k, g, b, l) {
           [s * 0.923, y, 2.386],
         ]),
       );
-      for (let j = 0; j < 2; j++) {
-        const x = s * (0.785 + 0.053 * j);
-        ring(l, alloy, [x, 1.113, 2.618], 0.024, 0.004);
-        k.cyl(l, led, [x, 1.113, 2.621], 0.018, 0.008, "z");
+      // The reflector is inboard. The turn signal wraps around the fender.
+      const cavity = [
+        [0.662, 1.16],
+        [0.887, 1.175],
+        [0.865, 1.069],
+        [0.743, 1.063],
+      ];
+      panel(
+        l,
+        dark,
+        cavity.map(([x, y]) => [x * s, y]),
+        "z",
+        2.598,
+        0.012,
+        0.003,
+      );
+      for (let i = 0; i < 2; i++) {
+        const y = 1.105 + i * 0.032,
+          x = 0.768 - i * 0.014;
+        const bezel = [
+          [x - 0.04, y + 0.014],
+          [x + 0.038, y + 0.014],
+          [x + 0.031, y - 0.013],
+          [x - 0.019, y - 0.013],
+        ];
+        panel(
+          l,
+          alloy,
+          bezel.map(([u, v]) => [s * u, v]),
+          "z",
+          2.607,
+          0.012,
+          0.001,
+        );
+        for (let j = -2; j <= 2; j++) {
+          box(
+            l,
+            steel,
+            [s * (x + j * 0.009), y, 2.615],
+            [0.007, 0.021, 0.004],
+            0.001,
+            [0, 0.32 * s * j, 0],
+          );
+        }
+        box(l, led, [x * s, y, 2.618], [0.045, 0.007, 0.004], 0.002);
       }
-      for (let j = 0; j < 8; j++)
+      for (let j = 0; j < 8; j++) {
+        box(
+          l,
+          steel,
+          [s * (0.803 + 0.008 * j), 1.117, 2.609],
+          [0.006, 0.063, 0.009],
+          0.001,
+          [0, 0.35 * s, 0],
+        );
         box(
           l,
           amber,
-          [s * (0.709 + 0.006 * j), 1.116, 2.62],
-          [0.003, 0.046, 0.006],
-          0,
+          [s * (0.865 + 0.004 * j), 1.129, 2.619 - 0.003 * j],
+          [0.004, 0.042, 0.013],
+          0.001,
+        );
+      }
+      for (const y of [1.08, 1.156])
+        pipe(
+          l,
+          alloy,
+          [
+            [s * (y > 1.1 ? 0.686 : 0.756), y, 2.616],
+            [s * 0.867, y + 0.004, 2.613],
+            [s * 0.897, y + 0.014, 2.574],
+          ],
+          0.002,
         );
       k.sheet(
         b,
@@ -853,7 +955,7 @@ function fascia(k, g, b, l) {
           [s * (x + 0.038), h, 2.659],
           [s * (e - 0.04), h, 2.646],
           [s * e, h, 2.588],
-          [s * e, h, 2.321],
+          [s * (e - 0.034), h, 2.321],
         ]),
       );
       k.cyl(b, steel, [s * 0.781, 0.665, 2.657], 0.017, 0.005, "z");
@@ -946,20 +1048,21 @@ function fascia(k, g, b, l) {
       2.58,
       0.017,
     );
-    for (let i = 0; i < 3; i++) {
-      box(
-        l,
-        black,
-        [s * (0.736 + i * 0.051), 1.111, 2.594],
-        [0.051, 0.066, 0.025],
-      );
-      box(
-        l,
-        i ? led : amber,
-        [s * (0.736 + i * 0.051), 1.111, 2.611],
-        [0.037, 0.031, 0.016],
-      );
-    }
+    if (!k.refined)
+      for (let i = 0; i < 3; i++) {
+        box(
+          l,
+          black,
+          [s * (0.736 + i * 0.051), 1.111, 2.594],
+          [0.051, 0.066, 0.025],
+        );
+        box(
+          l,
+          i ? led : amber,
+          [s * (0.736 + i * 0.051), 1.111, 2.611],
+          [0.037, 0.031, 0.016],
+        );
+      }
     pipe(
       l,
       led,
@@ -1131,6 +1234,10 @@ function wheels(k) {
       } else cyl(wheel, dark, [x + s * 0.114, y, a], 0.23, 0.018, "x", 48);
       cyl(brake, steel, [rim + s * 0.015, y, a], 0.17, 0.013, "x", 48);
       box(brake, trim, [rim + s * 0.021, y, a - 0.142], [0.04, 0.128, 0.065]);
+      if (k.refined) {
+        alloyWheel(k, wheel, brake, tire, s, x, y, a);
+        continue;
+      }
       ring(wheel, alloy, [rim + s * 0.034, y, a], 0.216, 0.011, "x");
       cyl(wheel, black, [rim + s * 0.038, y, a], 0.091, 0.041, "x");
       cyl(wheel, trim, [rim + s * 0.062, y, a], 0.043, 0.008, "x");
@@ -1168,4 +1275,121 @@ function wheels(k) {
         }
       }
     }
+}
+
+// Independent casting, diamond-cut face, lug seats and stationary caliper.
+// Profiles are reference estimates in metres, not a supplier CAD pattern.
+function alloyWheel(k, wheel, brake, tire, s, x, y, z) {
+  const { panel, cyl, ring, box, alloy, steel, black, dark, trim } = k;
+  const cast =
+    k.mats["Graphite casting"] ||
+    k.material("Graphite casting", 0x383a3c, 0.36, 0.61);
+  const at = (d) => x + s * d;
+  const polar = (t, r, u = 0) => [
+    z + r * Math.sin(t) + u * Math.cos(t),
+    y + r * Math.cos(t) - u * Math.sin(t),
+  ];
+  const point = (t, r, d) => {
+    const [a, b] = polar(t, r);
+    return [at(d), b, a];
+  };
+  ring(wheel, cast, [at(0.139), y, z], 0.206, 0.017, "x");
+  ring(wheel, alloy, [at(0.154), y, z], 0.213, 0.007, "x");
+  ring(wheel, black, [at(0.151), y, z], 0.198, 0.005, "x");
+  cyl(wheel, cast, [at(0.143), y, z], 0.095, 0.036, "x", 64);
+  cyl(wheel, black, [at(0.164), y, z], 0.046, 0.009, "x", 48);
+  ring(wheel, steel, [at(0.169), y, z], 0.045, 0.002, "x");
+  k.decal(
+    wheel,
+    "TRD",
+    [at(0.17), y, z],
+    0.073,
+    0.026,
+    [0, (s * pi) / 2, 0],
+    "#fa2438",
+  );
+  for (let i = 0; i < 6; i++) {
+    const t = (i * pi) / 3;
+    const spoke = (m, pts, d, w, b) =>
+      panel(
+        wheel,
+        m,
+        pts.map(([r, u]) => polar(t, r, u)),
+        "x",
+        at(d),
+        w,
+        b,
+      );
+    spoke(
+      cast,
+      [
+        [0.067, -0.051],
+        [0.111, -0.05],
+        [0.17, -0.07],
+        [0.196, -0.048],
+        [0.114, 0],
+        [0.196, 0.048],
+        [0.17, 0.07],
+        [0.111, 0.05],
+        [0.067, 0.051],
+      ],
+      0.151,
+      0.018,
+      0.004,
+    );
+    for (const side of [-1, 1]) {
+      const blade = [
+        [0.08, 0.024],
+        [0.117, 0.03],
+        [0.182, 0.055],
+        [0.201, 0.031],
+        [0.208, 0.04],
+        [0.19, 0.072],
+        [0.115, 0.052],
+        [0.083, 0.049],
+      ];
+      spoke(
+        alloy,
+        blade.map(([r, u]) => [r, u * side]),
+        0.164,
+        0.003,
+        0.001,
+      );
+    }
+    const hole = t + pi / 6;
+    cyl(wheel, dark, point(hole, 0.069, 0.163), 0.017, 0.01, "x", 24);
+    ring(wheel, steel, point(hole, 0.069, 0.168), 0.015, 0.0016, "x");
+    cyl(wheel, alloy, point(hole, 0.069, 0.17), 0.011, 0.012, "x", 6);
+    cyl(wheel, steel, point(hole, 0.069, 0.177), 0.008, 0.002, "x", 12);
+  }
+  cyl(wheel, trim, point(0.017, 0.186, 0.165), 0.005, 0.028, "x", 12);
+  cyl(wheel, steel, point(0.017, 0.186, 0.18), 0.004, 0.006, "x", 12);
+  box(brake, steel, [at(0.127), y, z - 0.143], [0.042, 0.135, 0.058], 0.019);
+  for (let i = -1; i <= 1; i++)
+    box(
+      brake,
+      cast,
+      [at(0.148), y + 0.033 * i, z - 0.143],
+      [0.006, 0.012, 0.05],
+      0.003,
+    );
+  for (let i = 0; i < 56; i++) {
+    const t = (i * pi) / 28;
+    const rib = [
+      [0.344, -0.005],
+      [0.368, -0.015],
+      [0.383, -0.01],
+      [0.378, 0.01],
+      [0.351, 0.007],
+    ];
+    panel(
+      tire,
+      k.rubber,
+      rib.map(([r, u]) => polar(t, r, u)),
+      "x",
+      at(0.121),
+      0.014,
+      0.001,
+    );
+  }
 }
