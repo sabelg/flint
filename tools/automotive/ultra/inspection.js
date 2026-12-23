@@ -1,86 +1,578 @@
-import {pi} from "./coachwork.js";
-export function cabin(k){
- const {part,box,trim,dark}=k;
- const seats=part("Upholstery");
- for(const z of [-.58,.09])for(const s of [-1,1]){
-  box(seats,trim,[s*.422,.91,z+.191],[.584,.167,.48],.075);
-  box(seats,dark,[s*.422,1.14,z-.061],[.525,.637,.155],.073,[-.149,0,0]);
-  box(seats,trim,[s*.422,1.521,z-.13],[.277,.207,.165],.072)
- }
+import { pi } from "./coachwork.js";
+import * as T from "three";
+import { badge } from "./tacoma.js";
+function display(k, g, name, p, w, h, draw) {
+  const c = document.createElement("canvas");
+  c.width = 1024;
+  c.height = 512;
+  const ctx = c.getContext("2d");
+  draw(ctx);
+  const map = new T.CanvasTexture(c);
+  map.colorSpace = T.SRGBColorSpace;
+  const mat = k.material(name, 0x585858, 0.3, 0.1, {
+    map,
+    emissive: 0xffffff,
+    emissiveMap: map,
+    emissiveIntensity: 0.69,
+  });
+  k.box(g, mat, p, [w, h, 0.002], 0, [0, Math.PI, 0]);
 }
-export function powertrain(k){
- const {part,cyl,box,pipe,ring,trim,alloy,black,dark,steel,silver,front,rear}=k;
- const inferred=n=>part(n,undefined,null,undefined,"Inferred");
- const frame=inferred("Ladder frame"),susp=inferred("Suspension"),trans=inferred("Transmission"),drive=inferred("Driveshafts"),exhaust=inferred("Exhaust"),diff=inferred("Differentials");
- const lining=part("Wheel wells");
- for(const s of [-1,1]){
-  box(frame,trim,[s*.499,.431,.016],[.137,.174,4.92],.032);
-  for(const z of [front,rear]){
-   box(lining,dark,[s*.585,.768,z],[.082,.595,1.009],.082);
-   for(const dz of [-.224,.224]){
-    pipe(susp,black,[[s*.485,.382,z+dz],[s*.8,.332,z],[s*.491,.678,z+dz]],.033)
-   }
-   cyl(susp,alloy,[s*.678,.61,z],.044,.41);
-   const coil=Array.from({length:78},(_,i)=>[s*.679+.077*Math.cos(i*.524),.437+i*.0049,z+.077*Math.sin(i*.524)]);
-   pipe(susp,steel,coil,.012);
-   cyl(susp,black,[s*.677,.843,z],.123,.04);
+function dials(c) {
+  c.fillStyle = "#0b1017";
+  c.fillRect(0, 0, 1024, 512);
+  c.textAlign = "center";
+  for (const x of [242, 782]) {
+    for (let i = 0; i <= 50; i++) {
+      const t = i * 0.093 + 2.386;
+      c.beginPath();
+      c.strokeStyle = i > 41 ? "#ff4638" : "#9caec3";
+      c.lineWidth = i % 5 === 0 ? 6 : 3;
+      for (const r of [202, i % 5 === 0 ? 174 : 190])
+        c.lineTo(x + r * Math.cos(t), 261 + r * Math.sin(t));
+      c.stroke();
+      if (i % 5 === 0) {
+        c.fillStyle = "#e5faff";
+        c.font = "24px sans-serif";
+        c.fillText(
+          i * (x < 300 ? 0.2 : 3),
+          x + 146 * Math.cos(t),
+          265 + 146 * Math.sin(t),
+        );
+      }
+    }
+    c.beginPath();
+    c.strokeStyle = "#f35943";
+    c.lineWidth = 7;
+    c.moveTo(x, 261);
+    c.lineTo(x - 139, 261 + 110);
+    c.stroke();
+    c.fillStyle = "#f8f8f8";
+    c.font = "bold 56px sans-serif";
+    c.fillText(x < 300 ? "P" : "0", x, 268);
   }
- }
- for(const z of [-2.42,-1.07,-.18,.813,1.62,2.298])box(frame,trim,[0,.467,z],[1.06,.108,.127]);
- for(const z of [front,rear]){
-  const axle=inferred(z===front?"Front half shafts":"Rear axle");
-  cyl(axle,black,[0,.405,z],.064,1.673,'x');
-  cyl(diff,trim,[0,.406,z],.159,.223,'z',16,.13);
-  cyl(diff,steel,[0,.406,z-.124],.121,.026,'z',12);
-  for(const s of [-1,1])cyl(axle,trim,[s*.756,.405,z],.117,.13,'x');
- }
- for(const s of [-1,1])pipe(susp,steel,[[s*.48,.395,-.742],[s*.628,.368,rear]],.031);
- cyl(trans,steel,[0,.511,.797],.167,1.226,'z',14,.106);
- for(let i=0;i<8;i++)cyl(trans,alloy,[0,.515,.646+i*.092],.148+i*.006,.018,'z');
- box(trans,steel,[.079,.484,.11],[.458,.301,.348],.079);
- pipe(drive,steel,[[0,.437,.102],[0,.407,rear]],.054);
- pipe(drive,steel,[[.235,.463,.182],[.209,.414,1.46],[.018,.418,front]],.038);
- box(frame,black,[.326,.487,-.596],[.283,.291,1.127],.083);
- box(frame,steel,[0,.337,1.85],[.931,.094,1.051],.042);
- for(let i=-3;i<=3;i++)box(frame,trim,[i*.111,.281,1.94],[.039,.012,.413]);
- pipe(exhaust,steel,[[-.286,.687,1.89],[-.326,.423,1.026],[-.327,.387,-1.13],[-.312,.596,-1.56],[-.319,.485,-2.103],[-.856,.351,-2.268]],.042,true);
- cyl(exhaust,alloy,[-.323,.413,-.614],.106,.673,'z');
- cyl(exhaust,black,[-.837,.353,-2.27],.063,.203,'x');
- ring(frame,dark,[0,.514,-2.063],.268,.103,"y");cyl(frame,steel,[0,.578,-2.063],.202,.112);
- bay(k,inferred);
+  c.font = "26px sans-serif";
+  c.fillText("4H", 512, 82);
+  c.fillText("MPH", 782, 326);
 }
-function bay(k,inferred){
- const {box,pipe,cyl,trim,dark,black,steel,silver,alloy,material}=k;
- const core=inferred("T24A-FTS layout"),air=inferred("Air intake"),battery=inferred("Battery"),cool=inferred("Cooling and reservoirs"),wires=inferred("Hoses and wiring");
- const resin=material("Translucent tank",0xdedbd0,.34),cap=material("Service caps",0xffb124,.46),blue=material("Washer",0x2d71cb,.42);
- box(core,dark,[0,.799,1.793],[1.598,.169,1.238]);
- box(core,steel,[0,.891,1.766],[.531,.472,.733],.072);
- box(core,trim,[0,1.14,1.751],[.465,.133,.632],.051);
- for(let i=0;i<4;i++){
-  box(core,black,[0,1.215,1.526+i*.124],[.383,.056,.077]);
-  pipe(core,steel,[[-.106,1.201,1.514+i*.114],[-.228,1.209,1.512+i*.114],[-.285,1.053,1.512+i*.114]],.033,true)
- }
- cyl(core,alloy,[-.336,1.044,1.797],.118,.192,'z');
- cyl(core,cap,[.137,1.246,1.994],.036,.031);
- for(const s of [-1,1]){
-  box(core,silver,[s*.678,1.04,1.787],[.23,.235,1.227],.05);
-  box(core,silver,[s*.758,1.191,1.804],[.089,.062,1.208]);
-  for(let i=0;i<6;i++)cyl(core,steel,[s*.751,1.229,1.287+i*.185],.014,.015,'y',6);
-  for(let i=0;i<5;i++)pipe(wires,i%3?dark:trim,[[s*(.71-i*.052),1.191,1.231],[s*(.411-i*.039),1.235,1.393+i*.023],[s*(.326-i*.026),1.143,1.674+i*.098],[s*.329,1.176,2.196],[s*.591,1.146,2.278+i*.011]],.009+i*.002,true)
- }
- box(battery,black,[-.497,1.121,1.463],[.321,.205,.245]);
- box(battery,resin,[-.497,1.192,1.463],[.298,.062,.234]);
- box(battery,dark,[-.497,1.227,1.463],[.331,.032,.253]);
- box(battery,k.red,[-.418,1.253,1.54],[.068,.046,.065]);
- box(air,trim,[-.527,1.102,2.017],[.338,.233,.415],.028);
- box(air,black,[-.527,1.182,2.017],[.353,.018,.437]);
- pipe(air,trim,[[-.514,1.143,2.242],[-.395,1.18,1.968],[-.241,1.156,2.051],[.034,1.074,2.129]],.071,true);
- for(let i=0;i<8;i++)cyl(air,dark,[-.256+i*.021,1.16-i*.007,2.035+i*.009],.078,.01,'x');
- for(const [x,z] of [[.514,1.453],[.604,2.122],[.085,2.222]]){
-  box(cool,resin,[x,1.134,z],[x===.085?.412:.156,.135,.143],.041);
-  cyl(cool,x===.604?blue:black,[x,1.217,z],.042,.034)
- }
- box(core,black,[.508,1.123,1.795],[.264,.216,.329],.037);
- box(cool,trim,[0,1.044,2.386],[1.495,.303,.163]);
- for(let i=-6;i<=6;i++)cyl(cool,steel,[i*.102,1.204,2.393],.013,.012,'y',6);
+function infotainment(c) {
+  c.fillStyle = "#1d252e";
+  c.fillRect(0, 0, 1024, 512);
+  c.fillStyle = "#293845";
+  c.fillRect(35, 82, 575, 392);
+  c.fillRect(631, 82, 359, 392);
+  c.font = "bold 30px sans-serif";
+  c.fillStyle = "white";
+  c.fillText("Navigation", 61, 142);
+  c.fillText("Audio", 659, 142);
+  c.font = "26px sans-serif";
+  c.fillText("10:24 AM", 854, 52);
+  c.fillText("Home", 44, 52);
+  c.fillText("No device connected", 664, 301);
+  c.save();
+  c.beginPath();
+  c.rect(35, 167, 575, 308);
+  c.clip();
+  for (let i = 0; i < 17; i++) {
+    c.beginPath();
+    c.strokeStyle = "#475969";
+    c.lineWidth = 7;
+    c.moveTo(35 + i * 59, 128);
+    c.lineTo(-160 + i * 59, 507);
+    c.stroke();
+    c.beginPath();
+    c.moveTo(-10, i * 52);
+    c.lineTo(650, 230 + i * 52);
+    c.stroke();
+  }
+  c.beginPath();
+  c.strokeStyle = "#52c9b8";
+  c.lineWidth = 12;
+  c.moveTo(155, 530);
+  c.lineTo(286, 347);
+  c.lineTo(505, 216);
+  c.lineTo(865, 312);
+  c.stroke();
+  c.restore();
+}
+export function cabin(k) {
+  const {
+    part,
+    box,
+    pipe,
+    cyl,
+    ring,
+    trim,
+    black,
+    steel,
+    alloy,
+    dark,
+    material,
+    decal,
+  } = k;
+  const leather = material("Black upholstery", 0x25272b, 0.49, 0.02, {
+    sheen: 0.23,
+    sheenColor: new T.Color(0x908c86),
+  });
+  const fabric = material("Woven insert", 0x373a3d, 0.83, 0, {
+    sheen: 0.31,
+    sheenColor: new T.Color(0x85898d),
+  });
+  const stitch = material("Stitch", 0x78787c, 0.81),
+    carpet = material("Floor carpet", 0x13151b, 0.96),
+    roof = material("Roof lining", 0x676968, 0.88);
+  const floor = part("Floor"),
+    lining = part("Headliner"),
+    dash = part("Dashboard"),
+    wheel = part("Steering wheel"),
+    center = part("Center console"),
+    cluster = part("Instrument cluster"),
+    screen = part("Infotainment");
+  box(floor, carpet, [0, 0.645, 0.047], [1.687, 0.074, 2.05]);
+  box(lining, roof, [0, 1.796, -0.182], [1.442, 0.039, 1.455], 0.016);
+  box(lining, trim, [0, 1.764, 0.329], [0.258, 0.057, 0.256]);
+  pipe(
+    lining,
+    black,
+    [
+      [0, 1.78, 0.507],
+      [0, 1.621, 0.627],
+    ],
+    0.019,
+  );
+  box(lining, black, [0, 1.631, 0.612], [0.314, 0.094, 0.051], 0.026);
+  box(lining, steel, [0, 1.631, 0.584], [0.297, 0.077, 0.011]);
+  for (const z of [-0.56, 0.121])
+    for (const s of [-1, 1]) {
+      const f = z > 0,
+        x = s * 0.415;
+      const seat = part(
+        (f ? "Front " : "Rear ") + (s > 0 ? "left" : "right") + " seat",
+      );
+      box(seat, trim, [x, 0.752, z + 0.131], [0.51, 0.168, 0.384], 0.051);
+      box(seat, leather, [x, 0.859, z + 0.164], [0.573, 0.144, 0.492], 0.065);
+      box(seat, fabric, [x, 0.927, z + 0.159], [0.354, 0.034, 0.423], 0.016);
+      box(
+        seat,
+        leather,
+        [x, 1.152, z - 0.133],
+        [0.539, 0.593, 0.147],
+        0.064,
+        [-0.15, 0, 0],
+      );
+      box(
+        seat,
+        fabric,
+        [x, 1.174, z - 0.061],
+        [0.334, 0.476, 0.057],
+        0.026,
+        [-0.15, 0, 0],
+      );
+      for (const a of [-1, 1]) {
+        box(
+          seat,
+          leather,
+          [x + a * 0.207, 1.129, z - 0.063],
+          [0.125, 0.52, 0.151],
+          0.058,
+          [-0.18, 0, 0],
+        );
+        box(
+          seat,
+          leather,
+          [x + a * 0.222, 0.927, z + 0.19],
+          [0.098, 0.085, 0.422],
+          0.041,
+        );
+        pipe(
+          seat,
+          stitch,
+          [
+            [x + a * 0.157, 0.957, z + 0.4],
+            [x + a * 0.157, 0.957, z + 0.019],
+            [x + a * 0.157, 1.35, z - 0.047],
+          ],
+          0.002,
+        );
+        cyl(seat, alloy, [x + a * 0.078, 1.445, z - 0.178], 0.012, 0.153);
+      }
+      box(seat, leather, [x, 1.552, z - 0.175], [0.291, 0.214, 0.169], 0.074);
+      for (let i = 0; i < 5; i++)
+        box(
+          seat,
+          trim,
+          [x, 0.95, z + 0.062 + i * 0.069],
+          [0.331, 0.002, 0.004],
+          0,
+        );
+      box(seat, black, [s * 0.67, 1.192, z - 0.17], [0.04, 0.651, 0.025]);
+    }
+  for (const [y, z, w, h, d] of [
+    [0.876, -0.446, 0.356, 0.147, 0.512],
+    [1.151, -0.719, 0.354, 0.596, 0.191],
+    [1.48, -0.755, 0.227, 0.146, 0.132],
+  ])
+    box(
+      part(
+        y < 1
+          ? "Rear center cushion"
+          : y < 1.4
+            ? "Rear center seat"
+            : "Rear center rest",
+      ),
+      leather,
+      [0, y, z],
+      [w, h, d],
+      0.046,
+    );
+  box(dash, trim, [0, 1.085, 0.973], [1.639, 0.356, 0.394], 0.068);
+  box(dash, leather, [0, 1.271, 0.994], [1.658, 0.099, 0.414], 0.041);
+  box(dash, steel, [0, 1.189, 0.786], [1.623, 0.033, 0.038]);
+  box(dash, trim, [-0.456, 1.056, 0.768], [0.534, 0.208, 0.099], 0.039);
+  box(dash, black, [-0.453, 1.081, 0.712], [0.172, 0.058, 0.021]);
+  decal(
+    dash,
+    "T A C O M A",
+    [-0.431, 1.231, 0.779],
+    0.34,
+    0.045,
+    [0, pi, 0],
+    "#adb4b7",
+  );
+  for (const x of [-0.722, 0, 0.722]) {
+    const w = x ? 0.147 : 0.337;
+    box(dash, steel, [x, 1.196, 0.741], [w + 0.031, 0.116, 0.094], 0.017);
+    box(dash, dark, [x, 1.196, 0.711], [w, 0.094, 0.061]);
+    for (let i = -2; i <= 2; i++)
+      box(dash, trim, [x, 1.196 + i * 0.016, 0.678], [w - 0.01, 0.006, 0.016]);
+    for (const side of [-1, 1])
+      box(
+        dash,
+        black,
+        [x + side * w * 0.32, 1.196, 0.674],
+        [0.006, 0.093, 0.013],
+      );
+    box(dash, alloy, [x, 1.196, 0.669], [0.039, 0.014, 0.018]);
+  }
+  box(cluster, black, [0.414, 1.299, 0.792], [0.409, 0.21, 0.215], 0.037);
+  display(
+    k,
+    cluster,
+    "Instrument graphics",
+    [0.414, 1.294, 0.682],
+    0.361,
+    0.165,
+    dials,
+  );
+  box(screen, black, [0, 1.374, 0.767], [0.394, 0.224, 0.061], 0.017);
+  display(
+    k,
+    screen,
+    "Media display",
+    [0, 1.375, 0.734],
+    0.365,
+    0.193,
+    infotainment,
+  );
+  box(center, black, [0, 1.077, 0.729], [0.363, 0.144, 0.151], 0.019);
+  for (const x of [-0.127, 0, 0.127]) {
+    const y = x ? 1.102 : 1.2;
+    cyl(center, alloy, [x, y, 0.646], x ? 0.042 : 0.026, 0.048, "z");
+    cyl(center, trim, [x, y, 0.633], x ? 0.038 : 0.022, 0.052, "z");
+    if (x)
+      decal(center, "70°", [x, y, 0.605], 0.057, 0.025, [0, pi, 0], "#f1faff");
+  }
+  for (let i = -3; i <= 3; i++) {
+    box(center, steel, [i * 0.034, 1.045, 0.643], [0.026, 0.018, 0.032]);
+    box(center, black, [i * 0.034, 1.126, 0.648], [0.031, 0.039, 0.03]);
+    box(
+      center,
+      i === 0 ? k.red : stitch,
+      [i * 0.034, 1.131, 0.631],
+      [0.014, 0.005, 0.003],
+    );
+  }
+  box(center, trim, [0, 0.804, 0.356], [0.34, 0.269, 0.99], 0.037);
+  box(center, leather, [0, 0.987, 0.022], [0.368, 0.142, 0.348], 0.055);
+  box(center, black, [0, 0.939, 0.422], [0.283, 0.033, 0.43]);
+  for (const s of [-1, 1]) {
+    box(center, steel, [s * 0.156, 0.931, 0.433], [0.03, 0.066, 0.45]);
+    cyl(center, dark, [s * 0.066, 0.967, 0.288], 0.047, 0.027);
+    ring(center, steel, [s * 0.066, 0.979, 0.288], 0.049, 0.005, "y");
+  }
+  box(center, leather, [0, 0.987, 0.496], [0.135, 0.084, 0.177], 0.031);
+  cyl(center, steel, [0, 1.046, 0.496], 0.026, 0.129);
+  box(center, leather, [0, 1.115, 0.489], [0.084, 0.071, 0.098], 0.026);
+  box(center, alloy, [0, 1.14, 0.476], [0.074, 0.022, 0.078]);
+  cyl(center, black, [0.098, 0.98, 0.384], 0.036, 0.041);
+  ring(center, alloy, [0.098, 0.996, 0.384], 0.035, 0.003, "y");
+  const x = 0.414,
+    y = 1.14,
+    z = 0.558;
+  cyl(wheel, trim, [x, y, z + 0.127], 0.057, 0.127, "z");
+  ring(wheel, leather, [x, y, z], 0.189, 0.023);
+  ring(wheel, stitch, [x, y, z - 0.014], 0.173, 0.0017);
+  box(wheel, steel, [x, y, z], [0.375, 0.082, 0.038], 0.016);
+  for (const s of [-1, 1]) {
+    pipe(
+      wheel,
+      steel,
+      [
+        [x + s * 0.061, y - 0.039, z],
+        [x + s * 0.076, y - 0.17, z],
+      ],
+      0.019,
+    );
+    box(
+      wheel,
+      trim,
+      [x + s * 0.126, y, z - 0.015],
+      [0.101, 0.071, 0.035],
+      0.015,
+    );
+    for (let i = -1; i <= 1; i++)
+      for (const dy of [-0.012, 0.012]) {
+        box(
+          wheel,
+          black,
+          [x + s * 0.126 + i * 0.025, y + dy, z - 0.033],
+          [0.022, 0.018, 0.009],
+        );
+        box(
+          wheel,
+          stitch,
+          [x + s * 0.126 + i * 0.025, y + dy, z - 0.038],
+          [0.009, 0.003, 0.002],
+        );
+      }
+  }
+  box(wheel, leather, [x, y, z - 0.015], [0.166, 0.145, 0.078], 0.032);
+  badge(k, wheel, [x, y + 0.012, z - 0.058], 0.324);
+}
+export function powertrain(k) {
+  const {
+    part,
+    cyl,
+    box,
+    pipe,
+    ring,
+    trim,
+    alloy,
+    black,
+    dark,
+    steel,
+    silver,
+    front,
+    rear,
+  } = k;
+  const inferred = (n) => part(n, undefined, null, undefined, "Inferred");
+  const frame = inferred("Ladder frame"),
+    susp = inferred("Suspension"),
+    trans = inferred("Transmission"),
+    drive = inferred("Driveshafts"),
+    exhaust = inferred("Exhaust"),
+    diff = inferred("Differentials");
+  const lining = part("Wheel wells");
+  for (const s of [-1, 1]) {
+    box(frame, trim, [s * 0.499, 0.431, 0.016], [0.137, 0.174, 4.92], 0.032);
+    for (const z of [front, rear]) {
+      box(lining, dark, [s * 0.585, 0.768, z], [0.082, 0.595, 1.009], 0.082);
+      for (const dz of [-0.224, 0.224]) {
+        pipe(
+          susp,
+          black,
+          [
+            [s * 0.485, 0.382, z + dz],
+            [s * 0.8, 0.332, z],
+            [s * 0.491, 0.678, z + dz],
+          ],
+          0.033,
+        );
+      }
+      cyl(susp, alloy, [s * 0.678, 0.61, z], 0.044, 0.41);
+      const coil = Array.from({ length: 78 }, (_, i) => [
+        s * 0.679 + 0.077 * Math.cos(i * 0.524),
+        0.437 + i * 0.0049,
+        z + 0.077 * Math.sin(i * 0.524),
+      ]);
+      pipe(susp, steel, coil, 0.012);
+      cyl(susp, black, [s * 0.677, 0.843, z], 0.123, 0.04);
+    }
+  }
+  for (const z of [-2.42, -1.07, -0.18, 0.813, 1.62, 2.298])
+    box(frame, trim, [0, 0.467, z], [1.06, 0.108, 0.127]);
+  for (const z of [front, rear]) {
+    const axle = inferred(z === front ? "Front half shafts" : "Rear axle");
+    cyl(axle, black, [0, 0.405, z], 0.064, 1.673, "x");
+    cyl(diff, trim, [0, 0.406, z], 0.159, 0.223, "z", 16, 0.13);
+    cyl(diff, steel, [0, 0.406, z - 0.124], 0.121, 0.026, "z", 12);
+    for (const s of [-1, 1])
+      cyl(axle, trim, [s * 0.756, 0.405, z], 0.117, 0.13, "x");
+  }
+  for (const s of [-1, 1])
+    pipe(
+      susp,
+      steel,
+      [
+        [s * 0.48, 0.395, -0.742],
+        [s * 0.628, 0.368, rear],
+      ],
+      0.031,
+    );
+  cyl(trans, steel, [0, 0.511, 0.797], 0.167, 1.226, "z", 14, 0.106);
+  for (let i = 0; i < 8; i++)
+    cyl(
+      trans,
+      alloy,
+      [0, 0.515, 0.646 + i * 0.092],
+      0.148 + i * 0.006,
+      0.018,
+      "z",
+    );
+  box(trans, steel, [0.079, 0.484, 0.11], [0.458, 0.301, 0.348], 0.079);
+  pipe(
+    drive,
+    steel,
+    [
+      [0, 0.437, 0.102],
+      [0, 0.407, rear],
+    ],
+    0.054,
+  );
+  pipe(
+    drive,
+    steel,
+    [
+      [0.235, 0.463, 0.182],
+      [0.209, 0.414, 1.46],
+      [0.018, 0.418, front],
+    ],
+    0.038,
+  );
+  box(frame, black, [0.326, 0.487, -0.596], [0.283, 0.291, 1.127], 0.083);
+  box(frame, steel, [0, 0.337, 1.85], [0.931, 0.094, 1.051], 0.042);
+  for (let i = -3; i <= 3; i++)
+    box(frame, trim, [i * 0.111, 0.281, 1.94], [0.039, 0.012, 0.413]);
+  pipe(
+    exhaust,
+    steel,
+    [
+      [-0.286, 0.687, 1.89],
+      [-0.326, 0.423, 1.026],
+      [-0.327, 0.387, -1.13],
+      [-0.312, 0.596, -1.56],
+      [-0.319, 0.485, -2.103],
+      [-0.856, 0.351, -2.268],
+    ],
+    0.042,
+    true,
+  );
+  cyl(exhaust, alloy, [-0.323, 0.413, -0.614], 0.106, 0.673, "z");
+  cyl(exhaust, black, [-0.837, 0.353, -2.27], 0.063, 0.203, "x");
+  ring(frame, dark, [0, 0.514, -2.063], 0.268, 0.103, "y");
+  cyl(frame, steel, [0, 0.578, -2.063], 0.202, 0.112);
+  bay(k, inferred);
+}
+function bay(k, inferred) {
+  const { box, pipe, cyl, trim, dark, black, steel, silver, alloy, material } =
+    k;
+  const core = inferred("T24A-FTS layout"),
+    air = inferred("Air intake"),
+    battery = inferred("Battery"),
+    cool = inferred("Cooling and reservoirs"),
+    wires = inferred("Hoses and wiring");
+  const resin = material("Translucent tank", 0xdedbd0, 0.34),
+    cap = material("Service caps", 0xffb124, 0.46),
+    blue = material("Washer", 0x2d71cb, 0.42);
+  box(core, dark, [0, 0.799, 1.793], [1.598, 0.169, 1.238]);
+  box(core, steel, [0, 0.891, 1.766], [0.531, 0.472, 0.733], 0.072);
+  box(core, trim, [0, 1.14, 1.751], [0.465, 0.133, 0.632], 0.051);
+  for (let i = 0; i < 4; i++) {
+    box(core, black, [0, 1.215, 1.526 + i * 0.124], [0.383, 0.056, 0.077]);
+    pipe(
+      core,
+      steel,
+      [
+        [-0.106, 1.201, 1.514 + i * 0.114],
+        [-0.228, 1.209, 1.512 + i * 0.114],
+        [-0.285, 1.053, 1.512 + i * 0.114],
+      ],
+      0.033,
+      true,
+    );
+  }
+  cyl(core, alloy, [-0.336, 1.044, 1.797], 0.118, 0.192, "z");
+  cyl(core, cap, [0.137, 1.246, 1.994], 0.036, 0.031);
+  for (const s of [-1, 1]) {
+    box(core, silver, [s * 0.678, 1.04, 1.787], [0.23, 0.235, 1.227], 0.05);
+    box(core, silver, [s * 0.758, 1.191, 1.804], [0.089, 0.062, 1.208]);
+    for (let i = 0; i < 6; i++)
+      cyl(
+        core,
+        steel,
+        [s * 0.751, 1.229, 1.287 + i * 0.185],
+        0.014,
+        0.015,
+        "y",
+        6,
+      );
+    for (let i = 0; i < 5; i++)
+      pipe(
+        wires,
+        i % 3 ? dark : trim,
+        [
+          [s * (0.71 - i * 0.052), 1.191, 1.231],
+          [s * (0.411 - i * 0.039), 1.235, 1.393 + i * 0.023],
+          [s * (0.326 - i * 0.026), 1.143, 1.674 + i * 0.098],
+          [s * 0.329, 1.176, 2.196],
+          [s * 0.591, 1.146, 2.278 + i * 0.011],
+        ],
+        0.009 + i * 0.002,
+        true,
+      );
+  }
+  box(battery, black, [-0.497, 1.121, 1.463], [0.321, 0.205, 0.245]);
+  box(battery, resin, [-0.497, 1.192, 1.463], [0.298, 0.062, 0.234]);
+  box(battery, dark, [-0.497, 1.227, 1.463], [0.331, 0.032, 0.253]);
+  box(battery, k.red, [-0.418, 1.253, 1.54], [0.068, 0.046, 0.065]);
+  box(air, trim, [-0.527, 1.102, 2.017], [0.338, 0.233, 0.415], 0.028);
+  box(air, black, [-0.527, 1.182, 2.017], [0.353, 0.018, 0.437]);
+  pipe(
+    air,
+    trim,
+    [
+      [-0.514, 1.143, 2.242],
+      [-0.395, 1.18, 1.968],
+      [-0.241, 1.156, 2.051],
+      [0.034, 1.074, 2.129],
+    ],
+    0.071,
+    true,
+  );
+  for (let i = 0; i < 8; i++)
+    cyl(
+      air,
+      dark,
+      [-0.256 + i * 0.021, 1.16 - i * 0.007, 2.035 + i * 0.009],
+      0.078,
+      0.01,
+      "x",
+    );
+  for (const [x, z] of [
+    [0.514, 1.453],
+    [0.604, 2.122],
+    [0.085, 2.222],
+  ]) {
+    box(
+      cool,
+      resin,
+      [x, 1.134, z],
+      [x === 0.085 ? 0.412 : 0.156, 0.135, 0.143],
+      0.041,
+    );
+    cyl(cool, x === 0.604 ? blue : black, [x, 1.217, z], 0.042, 0.034);
+  }
+  box(core, black, [0.508, 1.123, 1.795], [0.264, 0.216, 0.329], 0.037);
+  box(cool, trim, [0, 1.044, 2.386], [1.495, 0.303, 0.163]);
+  for (let i = -6; i <= 6; i++)
+    cyl(cool, steel, [i * 0.102, 1.204, 2.393], 0.013, 0.012, "y", 6);
 }
