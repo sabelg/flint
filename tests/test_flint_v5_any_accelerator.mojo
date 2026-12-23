@@ -182,7 +182,7 @@ def main() raises:
         print("[SKIP] no MAX GPU here runs this build")
         return
     var ctx = open_max_context()
-    print("  GPU:", ctx.name(), ctx.api())
+    print("  GPU:", ctx.device().get_name(), ctx.api())
     var vk = VulkanGpu()
     if not vk.initialize():
         print("[SKIP] no Vulkan device")

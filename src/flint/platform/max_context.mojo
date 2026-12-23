@@ -31,7 +31,7 @@ def open_max_context() raises -> DeviceContext[]:
     var ctx = DeviceContext()
     if _PROBED.get_or_create_ptr()[unsafe_offset=0] == 1:
         return ctx^
-    var name = ctx.name()
+    var name = ctx.device().get_name()
     try:
         var dev = ctx.enqueue_create_buffer[DType.uint32](_PROBE_N)
         var host = ctx.enqueue_create_host_buffer[DType.uint32](_PROBE_N)
