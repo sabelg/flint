@@ -65,14 +65,30 @@ export function control({
       }
     } else if (inside && keys.size) {
       const p = camera.position,
-        s = dt * 0.55;
+        free = ["Walk", "Fly"].includes(state.camera),
+        s = dt * (free ? 2.4 : 0.55),
+        before = p.clone();
       camera.translateZ(s * (+keys.has("s") - keys.has("w")));
       camera.translateX(s * (+keys.has("d") - keys.has("a")));
-      p.x = clamp(p.x, -0.672, 0.672);
-      p.y = clamp(p.y, 1.16, 1.71);
-      const rear = state.camera.startsWith("Rear");
-      p.z = clamp(p.z, rear ? -0.615 : 0.094, rear ? -0.249 : 0.638);
-      if (!rear && p.x > 0.16 && p.y < 1.405) p.z = Math.min(0.416, p.z);
+      if (free) {
+        if (state.camera === "Walk") {
+          p.y = 1.57;
+          if (Math.abs(p.x) < 1.22 && Math.abs(p.z) < 2.91) p.copy(before);
+        } else
+          p.y = clamp(
+            p.y + dt * 1.7 * (+keys.has("e") - keys.has("q")),
+            -3,
+            15,
+          );
+        p.x = clamp(p.x, -18, 18);
+        p.z = clamp(p.z, -18, 18);
+      } else {
+        p.x = clamp(p.x, -0.672, 0.672);
+        p.y = clamp(p.y, 1.16, 1.71);
+        const rear = state.camera.startsWith("Rear");
+        p.z = clamp(p.z, rear ? -0.615 : 0.094, rear ? -0.249 : 0.638);
+        if (!rear && p.x > 0.16 && p.y < 1.405) p.z = Math.min(0.416, p.z);
+      }
     }
     if (moves.size || state.moving) renderScene();
     else draw();
@@ -138,7 +154,7 @@ export function control({
     const to = new V(...v[0]),
       target = new V(...v[1]);
     if (name === "Underbody" && state.lift) {
-      to.y += state.lift;
+      to.set(3.3, 0.47, 2.96);
       target.y += state.lift;
     }
     if (v[4])
@@ -196,6 +212,8 @@ export function control({
       throw Error("Map all observed regions before combining layers");
     if (object === root || object.parent || !object.isObject3D)
       throw Error("Expected a detached, pre-aligned capture");
+    root.position.y = 0;
+    state.lift = 0;
     moves.clear();
     for (const p of parts.values())
       if (p.userData.motion) p.rotation[p.userData.motion[0]] = 0;
@@ -283,7 +301,11 @@ export function control({
       document.exitPointerLock?.();
       if (inside) view("Exterior");
     }
-    if (inside && e.target === canvas && "wasd".includes(e.key.toLowerCase())) {
+    if (
+      inside &&
+      e.target === canvas &&
+      (state.camera === "Fly" ? "wasdqe" : "wasd").includes(e.key.toLowerCase())
+    ) {
       keys.add(e.key.toLowerCase());
       wake();
     }

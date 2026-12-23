@@ -141,20 +141,21 @@ export async function build({ baseline = false } = {}) {
       profile.map(([a, h]) => [a * w, y + h, z - 0.067 * a * a]),
     ),
   );
-  panel(
-    hood,
-    trim,
-    [
-      [-0.73, 1.22],
-      [0.73, 1.22],
-      [0.62, 2.37],
-      [-0.62, 2.37],
-    ],
-    "y",
-    1.294,
-    0.025,
-    0.01,
-  ).rotation.x = 0.043;
+  if (baseline)
+    panel(
+      hood,
+      trim,
+      [
+        [-0.73, 1.22],
+        [0.73, 1.22],
+        [0.62, 2.37],
+        [-0.62, 2.37],
+      ],
+      "y",
+      1.294,
+      0.025,
+      0.01,
+    ).rotation.x = 0.043;
   for (const s of [-1, 1])
     pipe(
       hood,

@@ -2,6 +2,8 @@ import * as T from "three";
 import { control } from "/automotive/vehicle.js";
 const $ = (id) => document.getElementById(id);
 const views = {
+  Walk: [[2.5, 1.57, 3.6], [0, 1.21, 0.31], 60, true],
+  Fly: [[3.1, 2.11, 3.81], [0, 0.975, 0], 60, true],
   Exterior: [[5.28, 2.44, 6.63], [0, 0.87, 0.245], 29, false, true],
   Rear: [[5.08, 2.65, -6.61], [0, 0.88, -0.215], 30, false, true],
   Side: [[9, 1.35, 0], [0, 0.95, 0], 28, false, true],
@@ -13,7 +15,7 @@ const views = {
   Dashboard: [[0.06, 1.455, 0.265], [0.07, 1.189, 0.86], 78, true],
   Console: [[-0.161, 1.504, 0.18], [0.016, 0.938, 0.442], 61, true],
   Engine: [[0.69, 2.5, 3.576], [0, 1.085, 1.9], 44],
-  Underbody: [[0.95, -2.74, 1.62], [0, 0.44, 0.1], 67],
+  Underbody: [[1.65, -3.34, 1.14], [0, 0.44, 0.34], 69],
 };
 function studioRig(stage, renderer, baseline) {
   const set = new T.Group();
@@ -134,17 +136,40 @@ export function mount(host) {
   $("view").append(ui);
   const { set, radiance } = studioRig(stage, renderer, vehicle.baseline),
     workshop = stage.environment;
+  const stand = new T.Group();
+  stage.add(stand);
+  for (const side of [-1, 1]) {
+    const support = new T.Mesh(
+      new T.BoxGeometry(0.152, 2.345, 0.224),
+      new T.MeshStandardMaterial({
+        color: 0x314053,
+        metalness: 0.47,
+        roughness: 0.421,
+      }),
+    );
+    support.position.set(1.36 * side, 1.17, 0);
+    stand.add(support);
+    for (const z of [-0.74, 0.72]) {
+      const arm = new T.Mesh(
+        new T.BoxGeometry(1.189, 0.08, 0.112),
+        new T.MeshStandardMaterial({ color: 0xd79028 }),
+      );
+      arm.position.set(0.946 * side, 1.81, z * 0.5);
+      arm.rotation.y = Math.atan2(z, 0.883) * side;
+      stand.add(arm);
+    }
+  }
   const fill = new T.HemisphereLight(0xe4ecff, 0xffede1, 1);
   stage.add(fill);
   const point = new T.PointLight(0xf7f8ff, 0, 6, 2);
   stage.add(point);
-  ui.innerHTML = `<nav><button id="autoProjects">F &nbsp; / &nbsp; Projects</button><b>Tacoma &nbsp; 2024</b><small>TRD OFF-ROAD &nbsp; • &nbsp; DOUBLE CAB</small><span class="spacer"></span><select id="layers" aria-label="Evidence layer"><option>Immersive</option><option>Reference</option><option>Reality</option></select><output id="source">Modeled · no scan</output><button id="options">Lighting & quality</button><button id="editAuto">Edit ↗</button></nav>
+  ui.innerHTML = `<nav><button id="autoProjects">F &nbsp; / &nbsp; Projects</button><b>Tacoma &nbsp; 2024</b><small>TRD OFF-ROAD &nbsp; • &nbsp; DOUBLE CAB</small><span class="spacer"></span><select id="layers" aria-label="Evidence layer"><option>Immersive</option><option>Reference</option><option>Reality</option></select><output id="source">Modeled · no scan</output><small id="fpsAuto">WebGL2</small><button id="options">Lighting & quality</button><button id="editAuto">Edit ↗</button></nav>
  <section id="autoSettings" hidden><b>Lighting</b><select id="lightSet" aria-label="Environment"><option>White showroom</option><option>Cinematic</option><option>Daylight</option><option>Workshop</option></select><label>Exposure <input type="range" id="ev" min=".25" max="2" step=".05" value="1"></label><b>Quality</b><select id="tier" aria-label="Quality"><option>Performance</option><option selected>High</option><option>Ultra</option></select><label>Field of view <input type="range" id="lens" min="20" max="98" value="29"></label><button id="lamp">Exterior lights</button><label>Steer <input id="angle" type="range" min="-1" max="1" step=".05" value="0"></label><button id="spin">Rotate wheels</button><small>VIN · ${root.userData.identity.vin}</small><small>Reference proportions and inferred parts. Vehicle condition unknown.</small></section>
  <div id="blank" hidden>No registered capture for this VIN.<br>Reality contains no generated surfaces.</div>
- <nav><button data-view="Exterior">Exterior</button><select id="interior" aria-label="Interior"><option disabled selected>Interior</option>${Object.keys(
+ <nav><button data-view="Exterior">Exterior</button><select id="navAuto" aria-label="Explore"><option value="Exterior">Explore</option><option>Walk</option><option>Fly</option><option>Side</option><option>Rear</option></select><select id="interior" aria-label="Interior"><option disabled selected>Interior</option>${Object.keys(
    views,
  )
-   .filter((n) => views[n][3])
+   .filter((n) => views[n][3] && !["Walk", "Fly"].includes(n))
    .map((n) => "<option>" + n + "</option>")
    .join(
      "",
@@ -155,7 +180,9 @@ export function mount(host) {
       inside = views[s.camera][3],
       empty = s.layer === "Reality" && !s.hasCapture;
     $("blank").hidden = !empty;
-    set.visible = !under && !empty;
+    set.visible = (!under || !!s.lift) && !empty;
+    set.children.slice(1).forEach((o) => (o.visible = !s.lift));
+    stand.visible = !!s.lift && !empty;
     fill.intensity = under ? 2.8 : inside ? 1.015 : 0.21;
     point.position.set(
       0,
@@ -172,8 +199,12 @@ export function mount(host) {
         : s.layer === "Immersive"
           ? "Modeled · no scan"
           : "Reference only";
+    $("navAuto").value = ["Walk", "Fly", "Rear", "Side"].includes(s.camera)
+      ? s.camera
+      : "Exterior";
     $("interior").selectedIndex = 0;
-    if (inside) $("interior").value = s.camera;
+    if (inside && !["Walk", "Fly"].includes(s.camera))
+      $("interior").value = s.camera;
     $("lens").value = views[s.camera][2];
     ui.querySelectorAll("[data-view]").forEach((b) =>
       b.classList.toggle("active", b.dataset.view === s.camera),
@@ -187,7 +218,9 @@ export function mount(host) {
     $("selection").textContent = part
       ? part.userData.source
       : inside
-        ? "Drag to look · WASD"
+        ? s.camera === "Fly"
+          ? "WASD · Q/E height"
+          : "Drag to look · WASD"
         : under
           ? "Inferred layout"
           : "Drag to orbit · Tap a part";
@@ -340,34 +373,69 @@ export function mount(host) {
     for (const n of parts.keys()) api.articulate(n, 0);
     $("angle").value = 0;
   };
+  $("navAuto").onchange = (e) => api.view(e.target.value);
   $("interior").onchange = (e) => api.view(e.target.value);
   $("layers").onchange = (e) => api.layer(e.target.value);
   ui.querySelectorAll("[data-view]").forEach(
     (b) => (b.onclick = () => api.view(b.dataset.view)),
   );
+  let frames = 0,
+    last = 0,
+    start = 0;
+  function countFrames() {
+    const t = performance.now();
+    if (t - last > 310) {
+      frames = 0;
+      start = t;
+    }
+    last = t;
+    if (++frames > 7 && t - start > 480) {
+      $("fpsAuto").textContent =
+        Math.round(((frames - 1) * 1000) / (t - start)) +
+        " FPS · " +
+        canvas.width +
+        " × " +
+        canvas.height;
+      frames = 0;
+      start = t;
+    }
+  }
   let live = true,
     settle;
   function adapt() {
     if (api.state.quality === "Ultra" || canvas.width < 1500) return;
     clearTimeout(settle);
     renderer.setPixelRatio(Math.min(1, renderer.getPixelRatio()));
-    settle = setTimeout(resize, 280);
+    settle = setTimeout(restore, 720);
   }
   orbit.addEventListener("start", adapt);
-  orbit.addEventListener("end", resize);
+  function restore() {
+    clearTimeout(settle);
+    if (api.state.quality === "Cinematic") {
+      renderer.setPixelRatio(
+        Math.min(
+          2,
+          Math.sqrt(7200000 / (canvas.clientWidth * canvas.clientHeight)),
+        ),
+      );
+      draw();
+    } else resize();
+  }
+  orbit.addEventListener("end", restore);
   function stop() {
     if (!live) return;
     live = false;
     ++env;
     clearTimeout(settle);
     orbit.removeEventListener("start", adapt);
-    orbit.removeEventListener("end", resize);
+    orbit.removeEventListener("end", restore);
     root.position.y = 0;
     ground?.dispose();
     sun.shadow.radius = 1;
     api.dispose();
     ui.remove();
-    stage.remove(fill, point, set);
+    stage.remove(fill, point, set, stand);
+    dispose(stand);
     dispose(set);
     stage.environment = workshop;
     radiance.dispose();
@@ -389,7 +457,10 @@ export function mount(host) {
     get active() {
       return live;
     },
-    beforeDraw: () => ground?.draw(),
+    beforeDraw: () => {
+      countFrames();
+      ground?.draw();
+    },
     dispose: stop,
   };
 }

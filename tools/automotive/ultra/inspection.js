@@ -742,6 +742,7 @@ export function powertrain(k) {
   ring(frame, dark, [0, 0.514, -2.063], 0.268, 0.103, "y");
   cyl(frame, steel, [0, 0.578, -2.063], 0.202, 0.112);
   bay(k, inferred);
+  if (k.refined) serviceDetails(k, inferred);
 }
 function bay(k, inferred) {
   const { box, pipe, cyl, trim, dark, black, steel, silver, alloy, material } =
@@ -846,4 +847,215 @@ function bay(k, inferred) {
   box(cool, trim, [0, 1.044, 2.386], [1.495, 0.303, 0.163]);
   for (let i = -6; i <= 6; i++)
     cyl(cool, steel, [i * 0.102, 1.204, 2.393], 0.013, 0.012, "y", 6);
+}
+
+// Schematic packaging. No fitment, service routing or wear is inferred from VIN.
+function serviceDetails(k, inferred) {
+  const {
+    part,
+    box,
+    pipe,
+    cyl,
+    ring,
+    dark,
+    black,
+    silver,
+    steel,
+    alloy,
+    trim,
+    front,
+    rear,
+  } = k;
+  const rack = inferred("Steering rack"),
+    harness = inferred("Harness clips"),
+    ties = inferred("Chassis brackets"),
+    duct = inferred("Charge plumbing"),
+    cool = inferred("Radiator"),
+    fuse = inferred("Fuse box");
+  const hood = part(
+    "Hood reinforcement",
+    undefined,
+    null,
+    k.parts.get("Hood"),
+    "Inferred",
+  );
+  function bolt(g, x, y, z, sign = 1, r = 0.011) {
+    cyl(g, steel, [x, y, z], r * 1.48, 0.005);
+    cyl(g, alloy, [x, y + sign * 0.006, z], r, 0.009, "y", 6);
+  }
+  cyl(rack, steel, [0, 0.41, front - 0.219], 0.036, 0.871, "x");
+  for (const s of [-1, 1]) {
+    pipe(
+      rack,
+      alloy,
+      [
+        [0, 0.41, front - 0.219],
+        [s * 0.619, 0.398, front - 0.215],
+        [s * 0.785, 0.405, front - 0.121],
+      ],
+      0.019,
+    );
+    for (let i = 0; i < 13; i++)
+      cyl(
+        rack,
+        trim,
+        [s * (0.338 + i * 0.013), 0.405, front - 0.217],
+        0.045 - 0.0014 * i,
+        0.011,
+        "x",
+        12,
+      );
+    for (const z of [front, rear]) {
+      for (const dz of [-0.165, 0.165]) {
+        const t = z + dz;
+        pipe(
+          ties,
+          steel,
+          [
+            [s * 0.547, 0.358, t],
+            [s * 0.764, 0.335, z],
+            [s * 0.56, 0.481, t],
+          ],
+          0.025,
+        );
+        bolt(ties, s * 0.55, 0.337, t, -1, 0.021);
+      }
+    }
+    for (let i = 0; i < 11; i++)
+      bolt(ties, s * 0.496, 0.344, -2.264 + i * 0.448, -1, 0.018);
+    for (let i = 0; i < 3; i++)
+      pipe(
+        ties,
+        i === 1 ? alloy : black,
+        [
+          [s * 0.421, 0.433, -2.13],
+          [s * 0.437, 0.389, -1],
+          [s * 0.438, 0.379 + i * 0.021, 0.083],
+          [s * 0.438, 0.397 + i * 0.02, 1.433],
+        ],
+        0.008,
+        true,
+      );
+    for (let i = 0; i < 8; i++)
+      bolt(ties, s * 0.407, 0.286, 1.461 + i * 0.117, -1);
+    for (let j = 0; j < 4; j++) {
+      const x = s * (0.121 + j * 0.025);
+      pipe(
+        harness,
+        j % 2 ? trim : black,
+        [
+          [x, 1.237, 1.348],
+          [x + 0.032, 1.269, 1.519],
+          [x, 1.256, 1.721],
+          [x - 0.044, 1.249, 1.971],
+          [s * 0.279, 1.194, 2.064],
+        ],
+        0.009,
+        true,
+      );
+    }
+    for (let i = 0; i < 4; i++) {
+      const z = 1.475 + 0.144 * i;
+      box(harness, dark, [s * 0.139, 1.251, z], [0.065, 0.048, 0.057], 0.011);
+      box(harness, steel, [s * 0.139, 1.275, z], [0.018, 0.009, 0.055]);
+      bolt(harness, s * 0.064, 1.244, z);
+    }
+    for (let i = 0; i < 6; i++)
+      bolt(harness, s * 0.293, 1.103, 1.445 + 0.111 * i);
+    pipe(
+      hood,
+      silver,
+      [
+        [s * 0.661, 1.273, 1.296],
+        [s * 0.594, 1.245, 2.133],
+        [s * 0.426, 1.221, 2.354],
+        [0, 1.219, 2.391],
+      ],
+      0.026,
+      true,
+    );
+    pipe(
+      hood,
+      steel,
+      [
+        [s * 0.647, 1.269, 1.375],
+        [s * 0.369, 1.24, 1.661],
+        [s * 0.081, 1.221, 2.34],
+      ],
+      0.023,
+      true,
+    );
+    for (let i = 0; i < 5; i++)
+      bolt(hood, s * 0.611, 1.237, 1.368 + i * 0.154, -1);
+  }
+  box(
+    hood,
+    trim,
+    [0, 1.281, 1.829],
+    [1.114, 0.032, 0.847],
+    0.014,
+    [0.044, 0, 0],
+  );
+  for (let j = -3; j <= 3; j++)
+    box(
+      hood,
+      dark,
+      [j * 0.139, 1.256, 1.842],
+      [0.098, 0.019, 0.507],
+      0.009,
+      [0.035, 0, 0.01],
+    );
+  box(cool, dark, [0, 0.93, 2.293], [1.24, 0.502, 0.071]);
+  for (let i = -33; i <= 33; i++)
+    box(cool, steel, [i * 0.016, 0.969, 2.253], [0.005, 0.442, 0.009], 0);
+  for (const z of [1.729, 1.981]) {
+    ring(duct, alloy, [-0.328, 1.069, z], 0.101, 0.013);
+    ring(duct, black, [-0.328, 1.069, z + 0.033], 0.091, 0.012);
+  }
+  pipe(
+    duct,
+    black,
+    [
+      [0.238, 1.161, 1.592],
+      [0.333, 1.226, 1.583],
+      [0.352, 1.244, 1.951],
+      [0.228, 1.162, 2.094],
+      [0.131, 1.044, 2.257],
+    ],
+    0.042,
+    true,
+  );
+  for (let i = 0; i < 18; i++)
+    cyl(
+      duct,
+      i % 8 ? trim : alloy,
+      [0.349, 1.245, 1.627 + i * 0.017],
+      0.047,
+      0.009,
+      "z",
+    );
+  box(fuse, trim, [0.521, 1.238, 1.782], [0.245, 0.035, 0.332], 0.017);
+  for (let i = 0; i < 8; i++)
+    box(
+      fuse,
+      dark,
+      [0.532, 1.256, 1.676 + i * 0.013],
+      [0.159, 0.003, 0.006],
+      0,
+    );
+  for (const x of [-0.604, -0.387]) {
+    bolt(harness, x, 1.247, 1.414, 1, 0.016);
+    pipe(
+      harness,
+      trim,
+      [
+        [x, 1.261, 1.411],
+        [x - 0.05, 1.251, 1.372],
+        [x - 0.031, 1.23, 1.294],
+        [-0.604, 1.17, 1.273],
+      ],
+      0.013,
+      true,
+    );
+  }
 }
