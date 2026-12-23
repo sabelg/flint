@@ -467,6 +467,12 @@ def ride_slow(p: Int, f: Float32) abi("C"):
     _r(p)[].v *= f
 
 
+@export("ride_turn")
+def ride_turn(p: Int, a: Float32) abi("C"):
+    """Turn on the spot by this angle."""
+    _r(p)[].yaw += a
+
+
 @always_inline
 def _car_hits(s: Pointer[Ride, MutAnyOrigin], x: Float32, z: Float32, dx: Float32, dz: Float32) -> Bool:
     """Do any of the eight points round the body lie in a building?"""
@@ -535,7 +541,7 @@ def car_step(p: Int, dt: Float32, gas: Float32, brake: Float32, steer: Float32, 
     if (brake > 0 and v >= 0.3) or (gas > 0 and v <= -0.3):
         stop += min(hold, Float32(8.2)) * max(brake, gas) * on
     if gas == 0 and brake == 0:
-        stop += 0.55 * on
+        stop += 1.7 * on
         if sp < 0.4:
             stop += 9.8 * abs(slope) * on + 1  # it stays where it is on a hill
     stop += hand * hold * on
@@ -550,8 +556,10 @@ def car_step(p: Int, dt: Float32, gas: Float32, brake: Float32, steer: Float32, 
     else:
         v = min(Float32(0), v + loss)
     s[].v = v
-    var want = steer * 0.60 / (1 + sp * 0.115)
-    s[].bar += (want - s[].bar) * min(Float32(1), dt * (Float32(6) if abs(want) < abs(s[].bar) else Float32(4)))
+    # full lock when slow; faster, only as much as gives a brisk, safe bend
+    var lock = min(Float32(0.60), 4.9 * grip * 2.84 / max(v * v, Float32(1)))
+    var want = steer * lock
+    s[].bar += (want - s[].bar) * min(Float32(1), dt * (Float32(9) if abs(want) < abs(s[].bar) else Float32(6)))
     var tb = sin(s[].bar) / max(cos(s[].bar), Float32(0.2))
     var turn = v * tb / 2.84
     var most = hold / max(sp, Float32(1))
