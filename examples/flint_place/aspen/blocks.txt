@@ -13,7 +13,7 @@
 6|Brand Building|N|4132.23 3362.81 31.80 2423.20|0|1
 7|Red Onion|S|4070.80 3509.55 6.40 2424.00|0|0
 5|Independence Building|-.41,-.912|4122.95 3546.75 2.6 2429.6|0|0
-8|Aspen Times|S|4020.6 3207.15 14.4 2416.9|0|0|Aspen Times:3:11.4
+8|Aspen Times|S|4020.6 3207.15 14.4 2416.9|0|0|Aspen Times:9:11.4
 10|Kemo Sabe|E|4138.55 3405.96 9.5 2422.9|0|0|Kemo Sabe:0:7.6
 11|Clark's Oyster Bar|N|4186.58 3470.86 9.3 2420.4|0|0|Clark's Oyster Bar:1:7
 9|RH Mountain House|E|4113.92 3500.91 21.6 2423.6|1|0|RH Mountain House:10:6

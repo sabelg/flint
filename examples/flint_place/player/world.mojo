@@ -461,6 +461,151 @@ def ride_step(p: Int, dt: Float32, pedal: Float32, brake: Float32, steer: Float3
     s[].shake += (rough * min(Float32(1), v / 6) - s[].shake) * min(Float32(1), dt * 5)
 
 
+@export("ride_slow")
+def ride_slow(p: Int, f: Float32) abi("C"):
+    """Keep only this share of the speed."""
+    _r(p)[].v *= f
+
+
+@always_inline
+def _car_hits(s: Pointer[Ride, MutAnyOrigin], x: Float32, z: Float32, dx: Float32, dz: Float32) -> Bool:
+    """Do any of the eight points round the body lie in a building?"""
+    for i in range(-1, 2):
+        for j in range(-1, 2):
+            if i == 0 and j == 0:
+                continue
+            var a = Float32(i) * 2.3
+            var b = Float32(j) * 0.95
+            if _solid(s, x + dx * a - dz * b, z + dz * a + dx * b):
+                return True
+    return False
+
+
+@export("car_step")
+def car_step(p: Int, dt: Float32, gas: Float32, brake: Float32, steer: Float32, hand: Float32, grip: Float32) abi("C"):
+    """One moment of driving. x, z is the middle of the car; brake from standing still goes backwards."""
+    var s = _r(p)
+    var dx = sin(s[].yaw)
+    var dz = -cos(s[].yaw)
+    var road = _map(s, 0, s[].x, s[].z)
+    var walk = _map(s, 1, s[].x, s[].z)
+    var path = _map(s, 2, s[].x, s[].z)
+    var wet = _map(s, 3, s[].x, s[].z)
+    var here = _floor(s, s[].x, s[].z, s[].y)
+    var deck = here > _height(s, s[].x, s[].z) + 0.4
+    var g = 3
+    var drag: Float32 = 0.9
+    var rough: Float32 = 0.8
+    var hold: Float32 = 4.6 * grip
+    if road > -0.2 or deck:
+        g = 0
+        drag = 0.16
+        rough = 0.05
+        hold = 7.6 * grip
+    elif walk > -0.2:
+        g = 1
+        drag = 0.2
+        rough = 0.12
+        hold = 7.0 * grip
+    elif path > -0.3:
+        g = 2
+        drag = 0.5
+        rough = 0.4
+        hold = 5.2 * grip
+    elif wet > 0.6:
+        g = 4
+        drag = 4.5
+    s[].ground = Int32(g)
+    var fa = _floor(s, s[].x + dx * 1.42 - dz * 0.78, s[].z + dz * 1.42 + dx * 0.78, s[].y)
+    var fb = _floor(s, s[].x + dx * 1.42 + dz * 0.78, s[].z + dz * 1.42 - dx * 0.78, s[].y)
+    var ra = _floor(s, s[].x - dx * 1.42 - dz * 0.78, s[].z - dz * 1.42 + dx * 0.78, s[].y)
+    var rb = _floor(s, s[].x - dx * 1.42 + dz * 0.78, s[].z - dz * 1.42 - dx * 0.78, s[].y)
+    var slope = max(Float32(-0.6), min(Float32(0.6), (fa + fb - ra - rb) / 5.68))
+    var tilt = max(Float32(-0.4), min(Float32(0.4), (fa + ra - fb - rb) / 3.12))
+    var v = s[].v
+    var sp = abs(v)
+    var on = Float32(1) if s[].up <= 0 else Float32(0)
+    var moving = sp > 0.02
+    var a = -9.8 * slope * on
+    if gas > 0 and v > -0.3:
+        a += gas * min(hold, 4.8 * max(Float32(0), 1 - v / 33)) * on
+    if brake > 0 and v < 0.3:
+        a -= brake * min(hold, 3.4 * max(Float32(0), 1 + v / 6.5)) * on
+    var stop = 0.0025 * v * v * 0.35 + drag * on
+    if (brake > 0 and v >= 0.3) or (gas > 0 and v <= -0.3):
+        stop += min(hold, Float32(8.2)) * max(brake, gas) * on
+    if gas == 0 and brake == 0:
+        stop += 0.55 * on
+        if sp < 0.4:
+            stop += 9.8 * abs(slope) * on + 1  # it stays where it is on a hill
+    stop += hand * hold * on
+    v += a * dt
+    var loss = stop * dt
+    if not moving and gas == 0 and brake == 0:
+        v = 0
+    elif abs(v) <= loss and gas == 0 and brake == 0:
+        v = 0
+    elif v > 0:
+        v = max(Float32(0), v - loss)
+    else:
+        v = min(Float32(0), v + loss)
+    s[].v = v
+    var want = steer * 0.60 / (1 + sp * 0.115)
+    s[].bar += (want - s[].bar) * min(Float32(1), dt * (Float32(6) if abs(want) < abs(s[].bar) else Float32(4)))
+    var tb = sin(s[].bar) / max(cos(s[].bar), Float32(0.2))
+    var turn = v * tb / 2.84
+    var most = hold / max(sp, Float32(1))
+    turn = max(-most, min(most, turn)) * on
+    s[].yaw += turn * dt
+    var side = 0.5 * tb  # the middle of the car points a little into the bend
+    dx = sin(s[].yaw)
+    dz = -cos(s[].yaw)
+    var l = sqrt(1 + side * side)
+    var mx = (dx - dz * side) / l * v * dt
+    var mz = (dz + dx * side) / l * v * dt
+    s[].bump = 0
+    var nx = s[].x + mx
+    var nz = s[].z + mz
+    if _car_hits(s, nx, nz, dx, dz) and not _solid(s, s[].x, s[].z):
+        s[].bump = 1
+        if not _car_hits(s, nx, s[].z, dx, dz):
+            nz = s[].z
+            s[].v = v * max(Float32(0), 1 - dt * 5)
+        elif not _car_hits(s, s[].x, nz, dx, dz):
+            nx = s[].x
+            s[].v = v * max(Float32(0), 1 - dt * 5)
+        else:
+            nx = s[].x
+            nz = s[].z
+            s[].v = -v * 0.15 if sp > 1.5 else Float32(0)
+            s[].yaw -= turn * dt
+    var step = sqrt((nx - s[].x) * (nx - s[].x) + (nz - s[].z) * (nz - s[].z))
+    s[].far += step
+    s[].crank += (step if v >= 0 else -step) / 0.415
+    s[].x = nx
+    s[].z = nz
+    var fl = (fa + fb + ra + rb) * 0.25
+    if s[].up > 0:
+        s[].rise -= 9.8 * dt
+        var yy = s[].y + s[].rise * dt
+        if yy <= fl:
+            s[].shake = 1
+            s[].up = 0
+            s[].rise = 0
+            s[].y = fl
+        else:
+            s[].y = yy
+            s[].up = yy - fl
+    elif s[].y - fl > 0.5 and sp > 6:
+        s[].up = s[].y - fl
+        s[].rise = 0
+    else:
+        s[].y += (fl - s[].y) * min(Float32(1), dt * 16)
+    s[].pitch += (slope - s[].pitch) * min(Float32(1), dt * 9)
+    s[].lean += (tilt + v * turn * 0.011 - s[].lean) * min(Float32(1), dt * 6)
+    s[].shake += (rough * min(Float32(1), sp / 9) - s[].shake) * min(Float32(1), dt * 5)
+
+
 @export("ride_get")
 def ride_get(p: Int, k: Int32) abi("C") -> Float32:
     var s = _r(p)

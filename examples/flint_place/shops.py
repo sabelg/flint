@@ -2,7 +2,7 @@
 A slot is a stretch of wall 4 to 7 m wide that looks at a pavement, a mall or a street. Every shop gets the slot that suits all of them together best."""
 import os, re, math, numpy as np
 from scipy.optimize import linear_sum_assignment
-OSM = dict(restaurant=1, bar=4, pub=4, nightclub=4, cafe=5, fast_food=5, bank=9, gallery=2, clothes=0, sports=3, outdoor=3, alcohol=6, wine=6, supermarket=6, chemist=6, cannabis=6, butcher=6, jewelry=7, optician=7, beauty=7, hairdresser=7, books=10, second_hand=10, bakery=5, hotel=8, guest_house=8, rental=3, bicycle_rental=3, dry_cleaning=9, cinema=4)
+OSM = dict(tattoo=11, cosmetics=11, massage=11, restaurant=1, bar=4, pub=4, nightclub=4, cafe=5, fast_food=5, bank=9, gallery=2, clothes=0, sports=3, outdoor=3, alcohol=6, wine=6, supermarket=6, chemist=6, cannabis=6, butcher=6, jewelry=7, optician=7, beauty=11, hairdresser=11, books=10, second_hand=10, bakery=5, hotel=8, guest_house=8, rental=3, bicycle_rental=3, dry_cleaning=9, cinema=4)
 norm = lambda n: re.sub(r'^the|aspen|bar$|bistro$|gallery$|cafe$|bank$|restaurant$|shop$|co$', '', re.sub(r'[^a-zà-ÿ0-9]', '', n.lower().split('(')[0].split('/')[0]))
 
 

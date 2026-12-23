@@ -1,7 +1,7 @@
 # Flint Place: ride through a real town in the browser
 
-Turns open map data into a town you can cycle, walk and fly through. Mojo compiled to WebAssembly
-does the riding and walking; the drawing is hand-written WebGPU. There is no Three.js and no other
+Turns open map data into a town you can cycle, walk, drive and fly through. Mojo compiled to WebAssembly
+does the riding, driving and walking; the drawing is hand-written WebGPU. There is no Three.js and no other
 library in the page.
 
 The first town is Aspen, Colorado, in autumn:

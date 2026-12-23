@@ -6,7 +6,7 @@ export async function ride(P, part = 0, parts = 1) {
     let s = 2, q = at(s), best = 2, still = 0, up = 0; if (q[0] < 8 || q[1] < 8 || q[0] > E.W.wide - 8 || q[1] > E.W.deep - 8) continue; w.ride_place(r, q[0], q[1], q[2]); let y = g(1), n = 0, bad = 0;
     const note = (k, v) => { out.push([k, +g(0).toFixed(1), +g(2).toFixed(1), l.n || l.k, +v.toFixed(2)]); bad++ };
     while (s < len - 3 && n++ < 60 * 300 && bad < 12) { const x = g(0), z = g(2); if (x < 6 || z < 6 || x > E.W.wide - 6 || z > E.W.deep - 6) break; let b = s, bd = 1e9; for (let k = Math.max(0, s - 1); k < s + 7; k += .5) { const e = at(k), d = Math.hypot(e[0] - x, e[1] - z); if (d < bd) { bd = d; b = k } } s = Math.max(s, b); const v = Math.abs(g(4)), a = at(s + 2.5 + v * .55), e = wrap(Math.atan2(a[0] - x, -(a[1] - z)) - g(3)); w.ride_step(r, 1 / 60, Math.abs(e) > .9 && v > 2.5 ? 0 : .85, v > 9 ? .5 : 0, Math.max(-1, Math.min(1, e * 2.4)), 0); secs += 1 / 60;
-      const c = E.clearOf(g(0), g(2)); if (c && g(10) < .9) { w.ride_place(r, c[0], c[1], g(3)); if (!still) note('car', c[2]) }
+      const c = E.clearOf(g(0), g(2), .32, g(1)); if (c) { w.ride_move(r, c[0], c[1]); if (!still) note(c[3] ? "car" : "thing", c[2]) }
       const y1 = g(1), dy = y1 - y; if (Math.abs(dy) > .16) note('jolt', dy); y = y1; if (bd > 5) { note('off', bd); q = at(s + 6); s += 6; w.ride_place(r, q[0], q[1], q[2]); y = g(1); best = s; still = 0; continue }
       if (s > best + .4) { metres += s - best; best = s; still = 0 } else if (++still > 200) { note(E.solid(g(0) + Math.sin(g(3)) * 1.2, g(2) - Math.cos(g(3)) * 1.2) ? 'wall' : 'stuck', 0); s += 9; best = s; q = at(s); w.ride_place(r, q[0], q[1], q[2]); y = g(1); still = 0 } }
     if (lanes % 40 === 0) await new Promise(f => setTimeout(f)) }

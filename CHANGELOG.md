@@ -13,7 +13,7 @@ Short hashes point at the commits.
 
 ### Added
 
-- **Examples:** `examples/flint_place` turns open map data into a town you can cycle, walk and fly
+- **Examples:** `examples/flint_place` turns open map data into a town you can cycle, walk, drive and fly
   through in the browser (Mojo WebAssembly physics, hand-written WebGPU). The first town is Aspen; the
   `flint-place` skill explains how to build another.
 - Flint sketches can export interactive, offline WebGL pages with Mojo WebAssembly behavior. The gallery includes a Hilux diagnostic workshop and an editable Sunset Farm walkthrough with surveyed elevation, building footprints and USDA soil units.

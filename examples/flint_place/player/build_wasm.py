@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "tools"))
 import sketch_wasm  # noqa: E402
 
-EXPORTS = ("ride_size", "ride_set", "ride_height", "ride_place", "ride_step", "ride_get", "roof_tile", "walk_step", "air_step", "ride_move", "ride_set_down", "undo_rows", "undo_heights", "undo_columns", "undo_index")
+EXPORTS = ("ride_size", "ride_set", "ride_height", "ride_place", "ride_step", "ride_get", "roof_tile", "walk_step", "air_step", "ride_move", "ride_set_down", "ride_slow", "car_step", "undo_rows", "undo_heights", "undo_columns", "undo_index")
 
 
 def find_mojo() -> str:
