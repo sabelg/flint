@@ -1,0 +1,59 @@
+# Flint Place: ride through a real town in the browser
+
+Turns open map data into a town you can cycle, walk and fly through. Mojo compiled to WebAssembly
+does the riding and walking; the drawing is hand-written WebGPU. There is no Three.js and no other
+library in the page.
+
+The first town is Aspen, Colorado, in autumn:
+
+- **Open world:** https://flint-aspen-ride.netlify.app
+- **Film ride along the Rio Grande Trail:** https://flint-rio-grande-trail.netlify.app
+
+## What is in this folder
+
+| Path | What it is |
+| :--- | :--- |
+| `make.sh` | Builds a place from start to finish: `bash make.sh aspen` |
+| `quick.sh` | Places things, landmarks and paint again in about 10 seconds |
+| `aspen/` | The recipe for Aspen: map area, shops, wall colours, landmarks, guided rides |
+| `player/` | The page: `world.mojo` (physics), `flint_place.js` and `shaders.js` (renderer), models and sound |
+| `bake_*.py`, `things.py`, `blocks.py`, `paint.py`, ... | Turn the map data into the files the page loads |
+| `check.py`, `shots.py`, `sh9.sh`, `robot.sh`, `ridecheck.py` | Pictures, speed and a robot cyclist that rides every street |
+| `trail_ride/` | The page of the trail ride: it plays films in step with the pedals |
+
+The downloads and the built town (about 150 MB) are not in the repository. Nor are the trail ride's
+films and pictures, or the scripts that rendered them, so `trail_ride/` does not run on its own.
+
+## Build it
+
+You need Linux, Chrome with WebGPU, Flint's own `pixi` environment for Mojo 1.3, and a Python with
+`numpy`, `scipy`, `opencv-python` and `rasterio`. Put `mojo` on your `PATH`, and set `PY` if that
+Python is not your `python3`.
+
+```bash
+cd examples/flint_place
+PY=/path/to/python bash make.sh aspen                 # everything
+PY=/path/to/python bash make.sh aspen town check      # only some steps
+```
+
+This was developed on one machine and has not been built from an empty folder on a second one. The
+close-up materials, the walking people and the ski runs are extra downloads into `free/`, which
+`make.sh` does not fetch.
+
+`.agents/skills/flint-place/SKILL.md` explains each step, how to add a new town, and what we learned.
+
+## Sources and licenses
+
+Shop fronts, lettering, people and cars in the town are invented or our own drawing. Public photographs
+were looked at for colours and shapes; none is copied.
+
+- Buildings, fronts, trees and street furniture: City of Aspen GIS (CC BY 4.0), changed.
+- Ground and roofs: Pitkin County aerial photograph, 2025, changed.
+- Streets, trails and lifts: © OpenStreetMap contributors (ODbL).
+- Shop names and places (`aspen/shops.txt`): Overture Maps Foundation (CDLA Permissive 2.0) and OpenStreetMap.
+- Distant ground: USGS. Mountain colours: contains modified Copernicus Sentinel data 2023.
+- Materials: ambientCG and Poly Haven (CC0). Walking people: Microsoft Rocketbox (MIT).
+- Sounds in `player/`, from Wikimedia Commons, cut and cleaned: magpie (`s_bird.mp3`) by Jonathon Jongsma
+  (CC BY-SA 4.0), freewheel (`s_wheel.mp3`) by Ludovic Péron (CC BY-SA 3.0), river by jackthemurray,
+  people by eguobyte, footsteps on gravel (CC0). The two CC BY-SA sounds stay under those licenses.
+- Lettering: Overpass (SIL Open Font License 1.1).

@@ -1,0 +1,42 @@
+{
+ "name": "Aspen",
+ "crs": 6428,
+ "unit": 0.3048006096012192,
+ "x0": 2612700,
+ "y0": 1492570.2133333334,
+ "wide": 5632,
+ "deep": 4608,
+ "season": "autumn",
+ "ground": [
+  "https://gispub.cityofaspen.com/server/rest/services/Derived/AspenDTM_2024",
+  "ft"
+ ],
+ "top": [
+  "https://gispub.cityofaspen.com/server/rest/services/Derived/AspenDSM_2024",
+  "ft"
+ ],
+ "photo": "https://gispub.cityofaspen.com/server/rest/services/Images/AspenArea_2024_WM",
+ "buses": [
+  [
+   4028,
+   3592,
+   3.41
+  ],
+  [
+   4046,
+   3597,
+   3.41
+  ],
+  [
+   4064,
+   3602,
+   3.41
+  ],
+  [
+   4110,
+   3633,
+   0.27
+  ]
+ ],
+ "base_y0": 1494250
+}

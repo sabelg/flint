@@ -1,0 +1,64 @@
+---
+name: flint-place
+description: Turn a real town into an open world you can fly over and ride through in the browser with Flint (Mojo WebAssembly + WebGPU, no Three.js). Use for "make my town rideable", a new area or season, or changes to the Aspen ride.
+---
+# Flint Place
+Work folder: `examples/flint_place/`. Downloads and baked data (`PLACE/raw`, `PLACE/web`, `free/`, `build/`) are git-ignored and stay out of the repository.
+
+One command: `bash make.sh PLACE [fetch land town trees wasm check pack]`. Run only the steps whose input changed.
+
+| Changed | Run |
+|---|---|
+| `player/*.js`, `shaders.js`, `index.html`, `life.js` | `check` (seconds, no rebuild) |
+| buildings, signs, furniture, tree list (`bake_town.py`, `city_model.py`) | `town check` (about 1.5 minutes) |
+| tree shapes (`bake_trees.py`) | `trees check` |
+| ride physics (`player/world.mojo`) | `wasm check` |
+
+## A new place
+1. `PLACE/place.json`: `crs` (projected), `unit` (metres per unit), `x0`,`y0` (south-west corner), `wide`,`deep` (metres, multiples of 512), and image services for ground, top surface and photo.
+2. Look for the town's own open data first: search its ArcGIS account for scene services (3D buildings), tree and furniture layers. `aspen/city.py` and `city_model.py` show how to read an I3S building layer, including its photographed fronts and `uvRegion`.
+3. `PLACE/views.txt`: `name:x,z,degrees[,height][,key held]`. Names starting with `r` stand exactly there; others snap to the nearest street.
+
+## Rules learned
+- Always look at `build/look/place_NAME.jpg` after `check`; a run without errors can still be wrong.
+- Wait for `done` in the bake log before checking: `build.bin` is written long before `world.json`.
+- Phones get half-size maps: index cover maps by `position / size * dimensions`, never by metres.
+- `GPU=low ARGS='gpu=low&touch'` measures the light version; `skip=near,far,grass,ground,build,shadow,air,glow` finds what costs time.
+- The two wide shadow maps are redrawn only after the view has moved on; keep it so.
+- Slow devices first lose the light in the air, then get the LITE shaders, then fewer pixels.
+- `bench/three.html` draws the same town in Three.js for honest comparisons (`BENCH=1 PAGE=three.html`).
+- Credit every source on the page (Aspen: City of Aspen GIS CC BY 4.0, OpenStreetMap ODbL, USGS).
+
+## Extras added on 22 December 2026
+- `extra_tex.py PLACE`: free close-up materials (ambientCG) into `detail.webp`, the fir twig (Poly Haven), and autumn mountain colours from Sentinel-2 (`far_photo.py`, no account needed) into `peaks.webp`.
+- `rides.py PLACE`: guided rides from `rides.json`; keeps to trails and streets and away from parked cars. `bake_folk.py`: walking people from Microsoft Rocketbox through Blender (`folk_blender.py`). `make.sh PLACE town` runs both at the end.
+- `E.mood` = winter, cloud, snow, rain, level. The page's `season('today')` asks the National Weather Service and the river gauge.
+- Height functions exist twice (JS `f4_`, shader `far4`): change the grid size in both, for both axes.
+- Map can grow south and east: raise `wide`/`deep`, keep `base_y0`, lower `y0` (see `fetch.py`, `bake_land.py`). Trees are stored as x/W, z/D. At most 128 building tiles, 16 pictures per shader (evening light lives in the alpha of `tint`).
+- Loading unpacks in a second WebAssembly room that is dropped; phones get the `*s` files from `bake_small.py`.
+- `err.sh` shows why a page does not start. `runs.py`: ski runs. `E.mood.eve`: evening. `PLACE.upGondola()`, `PLACE.lift.s`: gondola tests.
+
+## Streets, shops and things (Dec 23)
+- `curbs.py`: surveyed curb lines (city layer `curbs.json`) set the real street widths (`l`, `r` per lane) and become raised kerbs (`props.bin` arrays 5 and 6). Cars park slantwise on one side of streets wider than 15 m; none on streets under 9.6 m, nor within 4.3 m of an alley, drive or trail.
+- `shops.py` + `PLACE/shops.txt` (name|lon|lat by kind, from Overture Maps places, cleaned by hand): each shop gets a stretch of wall by least total distance; `signs` in world.json = [name, x, ground, z, nx, nz, width, kind, seed, photographed]. `player/shops.js` builds the fronts, `SHOPS` in shaders.js draws room, window display and door by kind (0 clothes, 1 restaurant, 2 gallery, 3 sports, 4 bar, 5 cafe, 6 groceries, 7 jewellery, 8 hotel, 9 bank, 10 home). An empty name is a front without lettering.
+- `things.py` -> `extra.more` (traffic lights, courts, pools, hot tubs, playgrounds, fences, walls, flags ...); `player/things.js` has the models. Must run after bake_town.py (make.sh does).
+- `bash robot.sh PLACE` (`W=30`): a robot cyclist rides every street and trail (240 km in 25 s) and lists stuck spots; `bench/lanes.json` must be rewritten from town.json after the land step.
+- Read Overture without a download: pyarrow over S3 with row-group bounding boxes, about 10 s for a town.
+
+## Landmarks, people who stay, yards, photo pages
+
+- **Landmarks:** `bake_town.py` writes `marks` = [kind, x, z, nx, nz, width, y0, y1] in world.json for walls that get a hand-made front; `player/shops.js` `buildMarks(list, low)` draws it (kind 0 Wheeler, 1 Hotel Jerome). Closed boxes in the City model that cover an open entrance are dropped by node number ("entrance opened" in the log).
+- **People who stay:** `life.js` `stay()` seats people on benches and cafe chairs and puts talkers before shops. `folk.bin` has 27 frames each: 12 walk, 5 sit, 7 talk, 3 phone.
+- **Yards:** `things.py` adds cars in drives, bins, path lights, loungers, grills, trampolines, cafe sets to `extra.more`; the models are in `player/things.js`.
+- **Building photos:** kept as brightness (r8, full size) plus colour (rg8, quarter size), 5 pages, small versions for phones.
+- **Lumpy squares:** `PLACE/ground.json` (`flat` outlines, `stairs` with wide/from/to) makes paved squares even and joins levels with real stairs. Used at the gondola plaza. Needs `make.sh PLACE land town`.
+- **Looking around:** `tour.py SEED N X Z R` gives random street views as STEPS for `shots.py`. No `|` or `||` inside a step's JS. Wait for the bake to end before taking pictures: world.json is incomplete until then.
+- **Quick changes:** `python things.py PLACE` alone (1.5 s) re-places everything in `extra.more`; hand-placed things go in `ground.json` under `put` ({kind: [[x, z, yaw, seed]]}; `seat`, `tubs`, `globe`, `nocar` are special). Only ground, walls, balconies and roof units need `make.sh PLACE town`.
+- **Nine pictures:** `STEPS=... bash sh9.sh`, or `bash sh9.sh SEED X Z R` for random streets. Flying is `roam('air', ...)`, not `'fly'`.
+- **Loading:** the walls' photographs load after the town shows (`photos()` in flint_place.js); `slim.py` stores open ground coarser; `needles.py` draws the spruce frond; `start.webp` is the loading picture.
+- **Evening:** `u.eve.y` is 1 on the bicycle and turns on its headlight (`town()` in COMMON).
+- **Historic corners:** `PLACE/blocks.txt` lists walls (kind, name, face, middle, width, top, corner, photo); `blocks.py` puts them in world.json and repaints the shops on them; `player/blocks.js` draws the relief and `corner_()` in shaders.js the materials. Run after `things.py` (from a world.json without blocks). Colours and shapes come from looking at public photographs; none is copied.
+- **Paint from photographs:** `PLACE/paint.txt` gives a building its real wall kind, colour, trim and windows (`+` after the kind = every building in reach, `gone` = take it away, `*` lines = the usual coats of downtown); `PLACE/looks.txt` gives each shop its posts, board, letters and awning. `paint.py` writes both (bit 64 in the wall style = own paint, table in `extra.paint`, shop looks packed in the sign seed from 4096 up). `quick.sh PLACE` re-runs things, blocks and paint in 10 s from `PLACE/world_base.json`; delete that file after a full build. Find walls with `town_io.walls`.
+- **Where to look:** an image search for "<shop> <town> exterior" shows a page of thumbnails per place and is quicker than social feeds, which stop loading after a few searches. Look, write down colours and shapes, copy nothing.
+- **Landmarks in `blocks.js`:** 9 RH, 10 painted brick shop, 11 wooden false front, 12 cottage porch, 13 chalet balcony, 14 woven wood screen, 15 belfry (1 courthouse, 2 church), 16 round tower (corner 1: square stone tower with spire), 17 music tent, 18 bus station roof.
+- **Long film rides:** pack with `RIDE=long.bin` set, or the layer behind near things is taken from the wrong path. Same cuts in five qualities (AV1 full HD, 720, light; H.264 720, light); the player times each download and picks the next piece, and keeps only two films open.

@@ -1,0 +1,16 @@
+# Downloads and baked data: rebuilt by make.sh, never committed
+/free
+/build
+_ck.py
+*/raw
+*/web
+*/web_ok
+*/*.bin
+*/*.npy
+*/*.npz
+*/*.log
+*/town.json
+*/world_base.json
+/trail_ride/*.mp4
+/trail_ride/*.webp
+/trail_ride/*.jpg

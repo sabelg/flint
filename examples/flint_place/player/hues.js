@@ -1,0 +1,5 @@
+// Flint Place: the paints of the shop fronts, named in PLACE/looks.txt by these names
+export const HUES = [['black', '#1b1b1d'], ['char', '#38393c'], ['bronze', '#3a2f26'], ['oak', '#91663d'], ['walnut', '#4c3324'], ['cream', '#e4d9c0'], ['white', '#efece6'], ['grey', '#8c8b87'], ['taupe', '#9a8a77'], ['navy', '#1d2a46'], ['blue', '#3c6ba3'], ['sky', '#86aecb'], ['teal', '#14424a'], ['green', '#1b4a37'], ['sage', '#7f9079'], ['olive', '#4c5135'], ['red', '#96201f'], ['wine', '#5e1a25'], ['brick', '#97503d'], ['orange', '#d8742a'], ['yellow', '#e7b735'], ['mint', '#8bbfad'], ['pink', '#d696a2'], ['gold', '#ae8842'], ['sand', '#cbb189'], ['steel', '#5c6972'], ['turq', '#3696a0'], ['stone', '#b2a18d'], ['plum', '#4a2b44'], ['rust', '#a3502b'], ['slate', '#445059'], ['ivory', '#f6f1e2']];
+export const lin = h => [1, 3, 5].map(i => Math.pow(parseInt(h.slice(i, i + 2), 16) / 255, 2.2));
+const soft = c => { const l = c[0] * .25 + c[1] * .6 + c[2] * .15; return c.map(v => (l + (v - l) * .72) * .78) };
+export const HUE_WGSL = `array<vec3f, 32>(${HUES.map(([, h]) => `vec3f(${soft(lin(h)).map(v => v.toFixed(4)).join(',')})`).join(',')})`;
