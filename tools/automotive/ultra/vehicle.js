@@ -11,6 +11,7 @@ export function control({
   renderScene,
   views,
   change,
+  dispose: release,
 }) {
   const { root, parts } = vehicle,
     events = new AbortController(),
@@ -202,8 +203,7 @@ export function control({
     renderScene();
   }
   function attachReality(object, regions) {
-    // Suppress an entire reference component wherever evidence exists. Unknown
-    // alignment is viewable only on its own, never behind a generated surface.
+    // Suppress a whole component wherever a reviewed capture has coverage.
     if (
       !Array.isArray(regions) ||
       !regions.length ||
@@ -217,7 +217,10 @@ export function control({
     moves.clear();
     for (const p of parts.values())
       if (p.userData.motion) p.rotation[p.userData.motion[0]] = 0;
-    capture?.removeFromParent();
+    if (capture) {
+      capture.removeFromParent();
+      if (capture.userData.evidence) release(capture);
+    }
     capture = object;
     object.userData.replaces = [...regions];
     root.parent.add(object);
@@ -327,7 +330,10 @@ export function control({
       disposed = true;
       events.abort();
       cancelAnimationFrame(request);
-      capture?.removeFromParent();
+      if (capture) {
+        capture.removeFromParent();
+        if (capture.userData.evidence) release(capture);
+      }
       root.visible = true;
       for (const p of parts.values()) p.visible = true;
       orbit.enabled = true;

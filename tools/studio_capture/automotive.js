@@ -2,6 +2,7 @@ import * as T from "three";
 import { control } from "/automotive/vehicle.js";
 const $ = (id) => document.getElementById(id);
 const views = {
+  Photo: [[3.7873, 1.5243, 8.574], [-0.3339, 0.6921, 0], 22.3, false, true],
   Walk: [[2.5, 1.57, 3.6], [0, 1.21, 0.31], 60, true],
   Fly: [[3.1, 2.11, 3.81], [0, 0.975, 0], 60, true],
   Exterior: [[5.28, 2.44, 6.63], [0, 0.87, 0.245], 29, false, true],
@@ -166,7 +167,7 @@ export function mount(host) {
   ui.innerHTML = `<nav><button id="autoProjects">F &nbsp; / &nbsp; Projects</button><b>Tacoma &nbsp; 2024</b><small>TRD OFF-ROAD &nbsp; • &nbsp; DOUBLE CAB</small><span class="spacer"></span><select id="layers" aria-label="Evidence layer"><option>Immersive</option><option>Reference</option><option>Reality</option></select><output id="source">Modeled · no scan</output><small id="fpsAuto">WebGL2</small><button id="options">Lighting & quality</button><button id="editAuto">Edit ↗</button></nav>
  <section id="autoSettings" hidden><b>Lighting</b><select id="lightSet" aria-label="Environment"><option>White showroom</option><option>Cinematic</option><option>Daylight</option><option>Workshop</option></select><label>Exposure <input type="range" id="ev" min=".25" max="2" step=".05" value="1"></label><b>Quality</b><select id="tier" aria-label="Quality"><option>Performance</option><option selected>High</option><option>Ultra</option></select><label>Field of view <input type="range" id="lens" min="20" max="98" value="29"></label><button id="lamp">Exterior lights</button><label>Steer <input id="angle" type="range" min="-1" max="1" step=".05" value="0"></label><button id="spin">Rotate wheels</button><small>VIN · ${root.userData.identity.vin}</small><small>Reference proportions and inferred parts. Vehicle condition unknown.</small></section>
  <div id="blank" hidden>No registered capture for this VIN.<br>Reality contains no generated surfaces.</div>
- <nav><button data-view="Exterior">Exterior</button><select id="navAuto" aria-label="Explore"><option value="Exterior">Explore</option><option>Walk</option><option>Fly</option><option>Side</option><option>Rear</option></select><select id="interior" aria-label="Interior"><option disabled selected>Interior</option>${Object.keys(
+ <nav><button data-view="Exterior">Exterior</button><select id="navAuto" aria-label="Explore"><option value="Exterior">Explore</option><option>Walk</option><option>Fly</option><option>Side</option><option>Rear</option><option>Photo</option></select><select id="interior" aria-label="Interior"><option disabled selected>Interior</option>${Object.keys(
    views,
  )
    .filter((n) => views[n][3] && !["Walk", "Fly"].includes(n))
@@ -199,7 +200,9 @@ export function mount(host) {
         : s.layer === "Immersive"
           ? "Modeled · no scan"
           : "Reference only";
-    $("navAuto").value = ["Walk", "Fly", "Rear", "Side"].includes(s.camera)
+    $("navAuto").value = ["Walk", "Fly", "Rear", "Side", "Photo"].includes(
+      s.camera,
+    )
       ? s.camera
       : "Exterior";
     $("interior").selectedIndex = 0;
@@ -226,6 +229,50 @@ export function mount(host) {
           : "Drag to orbit · Tap a part";
   }
   const api = control({ ...host, change, views });
+  api.loadObservedGLB = async (buffer, manifest) => {
+    if (
+      !manifest ||
+      !(buffer instanceof ArrayBuffer) ||
+      buffer.byteLength < 20 ||
+      new DataView(buffer).getUint32(0, true) !== 0x46546c67
+    )
+      throw Error("Expected self-contained GLB data");
+    if (
+      manifest.vin !== root.userData.identity.vin ||
+      manifest.approval !== "Reviewed" ||
+      !manifest.source ||
+      !["Observed", "Reconstructed"].includes(manifest.provenance) ||
+      !Array.isArray(manifest.matrix) ||
+      manifest.matrix.length !== 4 ||
+      manifest.matrix.some(
+        (r) => !Array.isArray(r) || r.length !== 4 || !r.every(Number.isFinite),
+      )
+    )
+      throw Error(
+        "A matching VIN, source and reviewed four by four alignment are required",
+      );
+    const { GLTFLoader } = await import("three/addons/loaders/GLTFLoader.js");
+    const manager = new T.LoadingManager();
+    manager.setURLModifier((path) => {
+      if (!path.startsWith("blob:") && !path.startsWith("data:"))
+        throw Error("External GLB resources are unsupported");
+      return path;
+    });
+    const { scene } = await new GLTFLoader(manager).parseAsync(buffer, "");
+    const matrix = new T.Matrix4().set(...manifest.matrix.flat());
+    if (!(matrix.determinant() > 0) || !live) {
+      dispose(scene);
+      throw Error("Invalid orientation or inactive scene");
+    }
+    scene.applyMatrix4(matrix);
+    scene.userData.evidence = structuredClone(manifest);
+    try {
+      api.attachReality(scene, manifest.regions);
+    } catch (e) {
+      dispose(scene);
+      throw e;
+    }
+  };
   const ground = vehicle.baseline
     ? null
     : photoFloor(stage, camera, renderer, api);
@@ -238,7 +285,9 @@ export function mount(host) {
   compare.textContent = vehicle.baseline ? "Latest ↗" : "Baseline ↗";
   compare.onclick = () =>
     window.open(
-      "/?project=tacoma" + (vehicle.baseline ? "" : "&revision=8a9552ad"),
+      "/?project=tacoma&view=" +
+        encodeURIComponent(api.state.camera) +
+        (vehicle.baseline ? "" : "&revision=8a9552ad"),
       "_blank",
       "noopener",
     );
@@ -452,7 +501,8 @@ export function mount(host) {
   };
   environment("White showroom");
   preset("High");
-  api.view("Exterior", true);
+  const initial = new URLSearchParams(location.search).get("view");
+  api.view(Object.hasOwn(views, initial) ? initial : "Exterior", true);
   return {
     get active() {
       return live;

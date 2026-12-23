@@ -272,7 +272,18 @@ export function microfinish(material, kind, scale, repeat) {
         kind === "weave" ? Math.sin((j * pi) / 3) * 0.59 : (noise() - 0.5) * r;
       bytes.set([128 + 120 * x, 128 + 120 * y, 255, 255], index);
     }
-  const map = new T.DataTexture(bytes, size, size);
+  // Canvas-backed normals preserve the byte layout and also support the
+  // Studio glTF exporter's resampling path for non-unit normal strength.
+  const canvas = document.createElement("canvas");
+  canvas.width = canvas.height = size;
+  const ctx = canvas.getContext("2d");
+  ctx.putImageData(
+    new ImageData(new Uint8ClampedArray(bytes.buffer), size, size),
+    0,
+    0,
+  );
+  const map = new T.CanvasTexture(canvas);
+  map.flipY = false;
   map.wrapS = map.wrapT = T.RepeatWrapping;
   map.repeat.setScalar(repeat);
   map.generateMipmaps = true;
