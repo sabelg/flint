@@ -87,6 +87,10 @@ from flint.procedural.geom_kernel import (
     vec3d_normalize,
     wrap_angle_tau,
 )
+from flint.procedural.gregory_blend import (
+    offset_analytic_surface_3d,
+    offset_nurbs_surface,
+)
 from flint.procedural.step_ap242 import (
     STEP_ARG_ENUM,
     STEP_ARG_FLOAT,
@@ -3123,6 +3127,241 @@ def _step_resolve_units_and_angle(
     return (String("METRE"), 1.0, angle_scale)
 
 
+struct _StepUnitTable(Copyable, Movable):
+    """Per-representation & global STEP length/angle unit resolution table."""
+
+    var global_unit_name: String
+    var global_length_scale: Float64
+    var global_angle_scale: Float64
+    var ctx_length_scale: Dict[Int, Float64]
+    var ctx_angle_scale: Dict[Int, Float64]
+    var rep_length_scale: Dict[Int, Float64]
+    var rep_angle_scale: Dict[Int, Float64]
+
+    def __init__(out self):
+        self.global_unit_name = "METRE"
+        self.global_length_scale = 1.0
+        self.global_angle_scale = 1.0
+        self.ctx_length_scale = Dict[Int, Float64]()
+        self.ctx_angle_scale = Dict[Int, Float64]()
+        self.rep_length_scale = Dict[Int, Float64]()
+        self.rep_angle_scale = Dict[Int, Float64]()
+
+    def __init__(out self, *, copy: Self):
+        self.global_unit_name = copy.global_unit_name
+        self.global_length_scale = copy.global_length_scale
+        self.global_angle_scale = copy.global_angle_scale
+        self.ctx_length_scale = copy.ctx_length_scale.copy()
+        self.ctx_angle_scale = copy.ctx_angle_scale.copy()
+        self.rep_length_scale = copy.rep_length_scale.copy()
+        self.rep_angle_scale = copy.rep_angle_scale.copy()
+
+    def length_scale_for_rep(self, rep_ref: Int) -> Float64:
+        var opt = self.rep_length_scale.get(rep_ref)
+        if opt:
+            return opt.value()
+        return self.global_length_scale
+
+    def angle_scale_for_rep(self, rep_ref: Int) -> Float64:
+        var opt = self.rep_angle_scale.get(rep_ref)
+        if opt:
+            return opt.value()
+        return self.global_angle_scale
+
+
+def _step_rep_context_ref(ent: StepEntity) -> Int:
+    """Extract `context_of_items` entity ref from a shape representation entity."""
+    var rargs = ent.find_sub_args("ADVANCED_BREP_SHAPE_REPRESENTATION")
+    if len(rargs) < 3:
+        rargs = ent.find_sub_args("MANIFOLD_SURFACE_SHAPE_REPRESENTATION")
+    if len(rargs) < 3:
+        rargs = ent.find_sub_args("SHAPE_REPRESENTATION")
+    if len(rargs) < 3:
+        rargs = ent.find_sub_args("REPRESENTATION")
+    if len(rargs) >= 3:
+        return ent.get_ref(rargs[2])
+    return -1
+
+
+def _step_build_unit_table(
+    entities: List[StepEntity],
+    id_to_idx: Dict[Int, Int],
+) -> _StepUnitTable:
+    """Resolve per-representation `GEOMETRIC_REPRESENTATION_CONTEXT` units plus global fallback."""
+    var tbl = _StepUnitTable()
+    var gres = _step_resolve_units_and_angle(entities, id_to_idx)
+    tbl.global_unit_name = gres[0]
+    tbl.global_length_scale = gres[1]
+    tbl.global_angle_scale = gres[2]
+
+    var length_unit_scales = Dict[Int, Float64]()
+    var length_unit_is_conv = Dict[Int, Bool]()
+    var angle_unit_scales = Dict[Int, Float64]()
+    var found_si_length = False
+    var si_unit_scale = 1.0
+
+    for i in range(len(entities)):
+        ref ent = entities[i]
+        if ent.has_sub_type("SI_UNIT"):
+            var sargs = ent.find_sub_args("SI_UNIT")
+            var si_res = _step_si_length_scale(ent, sargs)
+            if si_res[0]:
+                length_unit_scales[ent.id] = si_res[2]
+                length_unit_is_conv[ent.id] = False
+                if not found_si_length:
+                    found_si_length = True
+                    si_unit_scale = si_res[2]
+            elif len(sargs) >= 2 and _to_upper_ascii(ent.get_str(sargs[1])) == "RADIAN":
+                angle_unit_scales[ent.id] = 1.0
+
+    for _pass in range(3):
+        for i in range(len(entities)):
+            ref ent = entities[i]
+            if not ent.has_sub_type("CONVERSION_BASED_UNIT"):
+                continue
+            var cargs = ent.find_sub_args("CONVERSION_BASED_UNIT")
+            var cname = _to_upper_ascii(ent.get_str(cargs[0])) if len(cargs) >= 1 else String("")
+            if ent.has_sub_type("PLANE_ANGLE_UNIT"):
+                if cname == "DEGREE" or cname == "DEGREES" or cname == "DEG":
+                    angle_unit_scales[ent.id] = GEOM_PI / 180.0
+                else:
+                    var mref = ent.get_ref(cargs[1]) if len(cargs) >= 2 else -1
+                    var midx = id_to_idx.get(mref)
+                    if midx:
+                        ref ment = entities[midx.value()]
+                        var margs = ment.find_sub_args("PLANE_ANGLE_MEASURE_WITH_UNIT")
+                        if len(margs) == 0:
+                            margs = ment.find_sub_args("MEASURE_WITH_UNIT")
+                        if len(margs) >= 1:
+                            var fac = _step_arg_f64(ment, margs[0])
+                            if fac > 0.0:
+                                angle_unit_scales[ent.id] = fac
+                continue
+            if ent.has_sub_type("SOLID_ANGLE_UNIT"):
+                continue
+            var is_length_conv = (
+                ent.has_sub_type("LENGTH_UNIT")
+                or cname == "INCH"
+                or cname == "INCHES"
+                or cname == "IN"
+                or cname == "FOOT"
+                or cname == "FEET"
+                or cname == "FT"
+                or cname == "YARD"
+                or cname == "YD"
+                or cname == "MILLIMETRE"
+                or cname == "MILLIMETER"
+                or cname == "MM"
+            )
+            var measure_ref = ent.get_ref(cargs[1]) if len(cargs) >= 2 else -1
+            var factor = 0.0
+            var base_scale = 1.0
+            var resolved_base = False
+            if measure_ref >= 0:
+                var midx_opt = id_to_idx.get(measure_ref)
+                if midx_opt:
+                    ref ment = entities[midx_opt.value()]
+                    var is_lmwu = ment.has_sub_type("LENGTH_MEASURE_WITH_UNIT")
+                    var is_mwu = ment.has_sub_type("MEASURE_WITH_UNIT")
+                    if is_lmwu or is_mwu:
+                        var margs = ment.find_sub_args(
+                            "LENGTH_MEASURE_WITH_UNIT" if is_lmwu else "MEASURE_WITH_UNIT"
+                        )
+                        if is_lmwu:
+                            is_length_conv = True
+                        elif len(margs) >= 1:
+                            var mn = margs[0]
+                            if mn >= 0 and mn < len(ment.nodes) and ment.nodes[mn].kind == STEP_ARG_TYPED:
+                                var tname = _to_upper_ascii(ment.nodes[mn].text)
+                                if tname == "LENGTH_MEASURE" or tname == "POSITIVE_LENGTH_MEASURE":
+                                    is_length_conv = True
+                        if len(margs) >= 1:
+                            factor = _step_arg_f64(ment, margs[0])
+                        if len(margs) >= 2:
+                            var uref = ment.get_ref(margs[1])
+                            var b_opt = length_unit_scales.get(uref)
+                            if b_opt:
+                                base_scale = b_opt.value()
+                                resolved_base = True
+                            elif found_si_length:
+                                base_scale = si_unit_scale
+            if is_length_conv:
+                var us: Float64
+                if factor > 0.0 and (resolved_base or found_si_length):
+                    us = factor * base_scale
+                elif factor > 0.0:
+                    us = factor
+                elif cname == "INCH" or cname == "INCHES" or cname == "IN":
+                    us = 0.0254
+                elif cname == "FOOT" or cname == "FEET" or cname == "FT":
+                    us = 0.3048
+                elif cname == "YARD" or cname == "YD":
+                    us = 0.9144
+                elif cname == "MILLIMETRE" or cname == "MILLIMETER" or cname == "MM":
+                    us = 0.001
+                else:
+                    us = 1.0
+                length_unit_scales[ent.id] = us
+                length_unit_is_conv[ent.id] = True
+
+    # Map each GLOBAL_UNIT_ASSIGNED_CONTEXT entity ID -> its exact length & angle scale
+    for i in range(len(entities)):
+        ref ent = entities[i]
+        if ent.has_sub_type("GLOBAL_UNIT_ASSIGNED_CONTEXT"):
+            var uargs = ent.find_sub_args("GLOBAL_UNIT_ASSIGNED_CONTEXT")
+            if len(uargs) >= 1:
+                var lid = uargs[0]
+                if lid >= 0 and lid < len(ent.nodes) and ent.nodes[lid].kind == STEP_ARG_LIST:
+                    var kids = ent.nodes[lid].children.copy()
+                    var has_conv = False
+                    var conv_sc = 1.0
+                    var has_si = False
+                    var si_sc = 1.0
+                    var has_ang = False
+                    var ang_sc = 1.0
+                    for ki in range(len(kids)):
+                        var uref = ent.get_ref(kids[ki])
+                        var lsc_opt = length_unit_scales.get(uref)
+                        if lsc_opt:
+                            var is_c = length_unit_is_conv.get(uref).or_else(False)
+                            if is_c and not has_conv:
+                                has_conv = True
+                                conv_sc = lsc_opt.value()
+                            elif (not is_c) and not has_si:
+                                has_si = True
+                                si_sc = lsc_opt.value()
+                        var asc_opt = angle_unit_scales.get(uref)
+                        if asc_opt and not has_ang:
+                            has_ang = True
+                            ang_sc = asc_opt.value()
+                    if has_conv:
+                        tbl.ctx_length_scale[ent.id] = conv_sc
+                    elif has_si:
+                        tbl.ctx_length_scale[ent.id] = si_sc
+                    if has_ang:
+                        tbl.ctx_angle_scale[ent.id] = ang_sc
+
+    # Map every shape representation entity ID -> its own context's length & angle scale
+    for i in range(len(entities)):
+        ref ent = entities[i]
+        if (
+            ent.has_sub_type("ADVANCED_BREP_SHAPE_REPRESENTATION")
+            or ent.has_sub_type("MANIFOLD_SURFACE_SHAPE_REPRESENTATION")
+            or ent.has_sub_type("SHAPE_REPRESENTATION")
+            or ent.has_sub_type("REPRESENTATION")
+        ):
+            var ctx_ref = _step_rep_context_ref(ent)
+            if ctx_ref >= 0:
+                var cl_opt = tbl.ctx_length_scale.get(ctx_ref)
+                if cl_opt:
+                    tbl.rep_length_scale[ent.id] = cl_opt.value()
+                var ca_opt = tbl.ctx_angle_scale.get(ctx_ref)
+                if ca_opt:
+                    tbl.rep_angle_scale[ent.id] = ca_opt.value()
+
+    return tbl^
+
+
 def _step_read_vec2d(
     entities: List[StepEntity],
     id_to_idx: Dict[Int, Int],
@@ -3157,6 +3396,54 @@ def _step_frame_from_axis2(
 ) -> Frame3d:
     var ax = _step_read_axis2(entities, id_to_idx, ax_ref, uscale)
     return Frame3d.from_origin_xz(ax[0], ax[2], ax[1])
+
+
+def _step_frame_from_placement(
+    entities: List[StepEntity],
+    id_to_idx: Dict[Int, Int],
+    ref_id: Int,
+    uscale: Float64,
+) -> Frame3d:
+    """Resolve `AXIS2_PLACEMENT_3D` or `CARTESIAN_TRANSFORMATION_OPERATOR_3D` to a right-handed `Frame3d`."""
+    var idx_opt = id_to_idx.get(ref_id)
+    if not idx_opt:
+        return Frame3d.identity()
+    ref ent = entities[idx_opt.value()]
+    if (
+        ent.has_sub_type("CARTESIAN_TRANSFORMATION_OPERATOR_3D")
+        or ent.has_sub_type("CARTESIAN_TRANSFORMATION_OPERATOR")
+    ):
+        var targs = ent.find_sub_args(
+            "CARTESIAN_TRANSFORMATION_OPERATOR_3D"
+            if ent.has_sub_type("CARTESIAN_TRANSFORMATION_OPERATOR_3D")
+            else "CARTESIAN_TRANSFORMATION_OPERATOR"
+        )
+        var ax_x = Vec3d(1.0, 0.0, 0.0)
+        var ax_y = Vec3d(0.0, 1.0, 0.0)
+        var ax_z = Vec3d(0.0, 0.0, 1.0)
+        var orig = Vec3d(0.0, 0.0, 0.0)
+        if len(targs) >= 3:
+            var r1 = ent.get_ref(targs[2])
+            if r1 >= 0:
+                ax_x = _norm_f64(_step_read_vec3d(entities, id_to_idx, r1, 1.0, ax_x))
+        if len(targs) >= 4:
+            var r2 = ent.get_ref(targs[3])
+            if r2 >= 0:
+                ax_y = _norm_f64(_step_read_vec3d(entities, id_to_idx, r2, 1.0, ax_y))
+        if len(targs) >= 5:
+            var ro = ent.get_ref(targs[4])
+            if ro >= 0:
+                orig = _step_read_vec3d(entities, id_to_idx, ro, uscale, orig)
+        if len(targs) >= 7:
+            var r3 = ent.get_ref(targs[6])
+            if r3 >= 0:
+                ax_z = _norm_f64(_step_read_vec3d(entities, id_to_idx, r3, 1.0, ax_z))
+            else:
+                ax_z = _norm_f64(ax_x.cross(ax_y))
+        else:
+            ax_z = _norm_f64(ax_x.cross(ax_y))
+        return Frame3d.from_origin_xz(orig, ax_x, ax_z)
+    return _step_frame_from_axis2(entities, id_to_idx, ref_id, uscale)
 
 
 def _se3_between_frames(
@@ -3770,6 +4057,38 @@ def _step_fit_pcurve_on_face(
             for i in range(m):
                 pts[i] = Vec2d(pts[i].u, pts[i].v + shift_v)
 
+    # Seam-safe unwrapping for u-closed NURBS surfaces (e.g. revolved / extruded closed curves)
+    if face.use_nurbs and m >= 3:
+        var du_n = face.nurbs_surf.domain_u()
+        var dv_n = face.nurbs_surf.domain_v()
+        var u_span_n = du_n.v - du_n.u
+        var v_mid_n = 0.5 * (dv_n.u + dv_n.v)
+        if u_span_n > 1.0e-9 and vec3d_dist(
+            face.nurbs_surf.eval_point(du_n.u, v_mid_n),
+            face.nurbs_surf.eval_point(du_n.v, v_mid_n),
+        ) <= 1.0e-5:
+            var mid_idx = m // 2
+            if has_u_center and (
+                abs(pts[mid_idx].u - du_n.u) <= 1.0e-4 * u_span_n
+                or abs(pts[mid_idx].u - du_n.v) <= 1.0e-4 * u_span_n
+            ):
+                var snap_u = du_n.u if abs(u_center - du_n.u) <= abs(u_center - du_n.v) else du_n.v
+                pts[mid_idx] = Vec2d(snap_u, pts[mid_idx].v)
+            var idx_dn = mid_idx - 1
+            while idx_dn >= 0:
+                var du_step = pts[idx_dn].u - pts[idx_dn + 1].u
+                if du_step > 0.5 * u_span_n:
+                    pts[idx_dn] = Vec2d(clamp_f64(pts[idx_dn].u - u_span_n, du_n.u, du_n.v), pts[idx_dn].v)
+                elif du_step < -0.5 * u_span_n:
+                    pts[idx_dn] = Vec2d(clamp_f64(pts[idx_dn].u + u_span_n, du_n.u, du_n.v), pts[idx_dn].v)
+                idx_dn -= 1
+            for idx_up in range(mid_idx + 1, m):
+                var du_step = pts[idx_up].u - pts[idx_up - 1].u
+                if du_step > 0.5 * u_span_n:
+                    pts[idx_up] = Vec2d(clamp_f64(pts[idx_up].u - u_span_n, du_n.u, du_n.v), pts[idx_up].v)
+                elif du_step < -0.5 * u_span_n:
+                    pts[idx_up] = Vec2d(clamp_f64(pts[idx_up].u + u_span_n, du_n.u, du_n.v), pts[idx_up].v)
+
     return PCurve2D(_step_fit_nurbs_2d(pts, params), 0.0, 1.0)
 
 
@@ -4060,6 +4379,485 @@ def _step_build_edge_curve_3d(
     return NurbsCurve3D.make_line(p_start, p_end)
 
 
+def _step_read_vector(
+    entities: List[StepEntity],
+    id_to_idx: Dict[Int, Int],
+    vec_ref: Int,
+    uscale: Float64,
+) -> Tuple[Bool, Vec3d, Float64]:
+    """Resolve STEP `VECTOR(name, dir_ref, magnitude)` -> `(ok, unit_dir, scaled_mag)`."""
+    var v_opt = id_to_idx.get(vec_ref)
+    if not v_opt:
+        return (False, Vec3d(0.0, 0.0, 1.0), 1.0 * uscale)
+    ref vent = entities[v_opt.value()]
+    var vargs = vent.find_sub_args("VECTOR")
+    var dref: Int
+    var mag_nd: Int
+    if len(vargs) >= 3:
+        dref = vent.get_ref(vargs[1])
+        mag_nd = vargs[2]
+    elif len(vargs) >= 2:
+        dref = vent.get_ref(vargs[0])
+        mag_nd = vargs[1]
+    else:
+        return (False, Vec3d(0.0, 0.0, 1.0), 1.0 * uscale)
+    var vdir = _norm_f64(_step_read_vec3d(entities, id_to_idx, dref, 1.0, Vec3d(0.0, 0.0, 1.0)))
+    var mag = _step_arg_f64(vent, mag_nd) * uscale
+    if mag < 0.0:
+        vdir = vec3d_neg(vdir)
+        mag = -mag
+    return (True, vdir, mag)
+
+
+def _step_read_line(
+    entities: List[StepEntity],
+    id_to_idx: Dict[Int, Int],
+    lent: StepEntity,
+    uscale: Float64,
+) -> Tuple[Bool, Vec3d, Vec3d, Float64]:
+    """Resolve STEP `LINE(name, pnt_ref, vec_ref)` -> `(ok, origin, unit_dir, scaled_mag)`."""
+    var largs = lent.find_sub_args("LINE")
+    var p_ref: Int
+    var v_ref: Int
+    if len(largs) >= 3:
+        p_ref = lent.get_ref(largs[1])
+        v_ref = lent.get_ref(largs[2])
+    elif len(largs) >= 2:
+        p_ref = lent.get_ref(largs[0])
+        v_ref = lent.get_ref(largs[1])
+    else:
+        return (False, Vec3d(0.0, 0.0, 0.0), Vec3d(0.0, 0.0, 1.0), 1.0)
+    var p0 = _step_read_vec3d(entities, id_to_idx, p_ref, uscale, Vec3d(0.0, 0.0, 0.0))
+    var vr = _step_read_vector(entities, id_to_idx, v_ref, uscale)
+    if not vr[0]:
+        return (False, p0, Vec3d(0.0, 0.0, 1.0), 1.0)
+    return (True, p0, vr[1], vr[2])
+
+
+def _step_build_nurbs_revolve(
+    profile: NurbsCurve3D,
+    ax_orig: Vec3d,
+    ax_dir: Vec3d,
+) -> NurbsSurface3D:
+    """Piegl & Tiller Algorithm A8.1: exact rational degree-(2, deg) NURBS surface of revolution."""
+    var ax = _norm_f64(ax_dir)
+    var num_v = len(profile.ctrl_pts)
+    var deg_v = profile.degree
+    if num_v < 2:
+        return NurbsSurface3D()
+
+    var knots_u = List[Float64](capacity=12)
+    knots_u.append(0.0)
+    knots_u.append(0.0)
+    knots_u.append(0.0)
+    knots_u.append(0.5 * GEOM_PI)
+    knots_u.append(0.5 * GEOM_PI)
+    knots_u.append(GEOM_PI)
+    knots_u.append(GEOM_PI)
+    knots_u.append(1.5 * GEOM_PI)
+    knots_u.append(1.5 * GEOM_PI)
+    knots_u.append(GEOM_TAU)
+    knots_u.append(GEOM_TAU)
+    knots_u.append(GEOM_TAU)
+
+    var w1 = sqrt(0.5)
+    var wu = Array[Float64, 9](fill=1.0)
+    wu[1] = w1
+    wu[3] = w1
+    wu[5] = w1
+    wu[7] = w1
+
+    var cx = Array[Float64, 9](fill=0.0)
+    var cy = Array[Float64, 9](fill=0.0)
+    cx[0] = 1.0;  cy[0] = 0.0
+    cx[1] = 1.0;  cy[1] = 1.0
+    cx[2] = 0.0;  cy[2] = 1.0
+    cx[3] = -1.0; cy[3] = 1.0
+    cx[4] = -1.0; cy[4] = 0.0
+    cx[5] = -1.0; cy[5] = -1.0
+    cx[6] = 0.0;  cy[6] = -1.0
+    cx[7] = 1.0;  cy[7] = -1.0
+    cx[8] = 1.0;  cy[8] = 0.0
+
+    var o_pts = List[Vec3d](capacity=num_v)
+    var ex_dirs = List[Vec3d](capacity=num_v)
+    var ey_dirs = List[Vec3d](capacity=num_v)
+    var radii = List[Float64](capacity=num_v)
+    var p_weights = List[Float64](capacity=num_v)
+
+    for j in range(num_v):
+        var pj = profile.ctrl_pts[j].to_vec3d()
+        var wj = profile.ctrl_pts[j].w
+        var zj = (pj - ax_orig).dot(ax)
+        var oj = ax_orig + ax * zj
+        var rv = pj - oj
+        var rj = rv.length()
+        o_pts.append(oj)
+        radii.append(rj)
+        p_weights.append(wj)
+        if rj > 1.0e-12:
+            var ex = rv * (1.0 / rj)
+            ex_dirs.append(ex)
+            ey_dirs.append(ax.cross(ex))
+        else:
+            ex_dirs.append(Vec3d(0.0, 0.0, 0.0))
+            ey_dirs.append(Vec3d(0.0, 0.0, 0.0))
+
+    var cpts = List[Vec4d](capacity=9 * num_v)
+    for i in range(9):
+        var wui = wu[i]
+        var cxi = cx[i]
+        var cyi = cy[i]
+        for j in range(num_v):
+            var q = o_pts[j] + (ex_dirs[j] * cxi + ey_dirs[j] * cyi) * radii[j]
+            cpts.append(Vec4d.from_point_weight(q, wui * p_weights[j]))
+
+    return NurbsSurface3D(2, deg_v, knots_u, profile.knots, 9, num_v, cpts)
+
+
+def _step_build_nurbs_extrude(
+    profile: NurbsCurve3D,
+    vdir: Vec3d,
+    vmag: Float64,
+    face_pts: List[Vec3d],
+) -> NurbsSurface3D:
+    """Build exact rational degree-(deg, 1) NURBS linear extrusion surface covering `face_pts`."""
+    var num_u = len(profile.ctrl_pts)
+    if num_u < 2:
+        return NurbsSurface3D()
+    var dom = profile.domain()
+    var c_min_z = 1.0e300
+    var c_max_z = -1.0e300
+    for k in range(17):
+        var t = dom.u + (dom.v - dom.u) * (Float64(k) / 16.0)
+        var pz = profile.eval_point(t).dot(vdir)
+        c_min_z = min(c_min_z, pz)
+        c_max_z = max(c_max_z, pz)
+
+    var s_lo = 0.0
+    var s_hi = vmag if vmag > 1.0e-12 else 1.0
+    if len(face_pts) > 0:
+        var p_min_z = face_pts[0].dot(vdir)
+        var p_max_z = p_min_z
+        for k in range(1, len(face_pts)):
+            var pz = face_pts[k].dot(vdir)
+            p_min_z = min(p_min_z, pz)
+            p_max_z = max(p_max_z, pz)
+        var need_lo = p_min_z - c_max_z
+        var need_hi = p_max_z - c_min_z
+        if need_lo < s_lo - 1.0e-6:
+            s_lo = need_lo
+        if need_hi > s_hi + 1.0e-6:
+            s_hi = need_hi
+    if s_hi <= s_lo + 1.0e-9:
+        s_hi = s_lo + max(vmag, 1.0)
+
+    var knots_v = List[Float64](capacity=4)
+    knots_v.append(0.0)
+    knots_v.append(0.0)
+    knots_v.append(1.0)
+    knots_v.append(1.0)
+
+    var cpts = List[Vec4d](capacity=num_u * 2)
+    for i in range(num_u):
+        var pi = profile.ctrl_pts[i].to_vec3d()
+        var wi = profile.ctrl_pts[i].w
+        cpts.append(Vec4d.from_point_weight(pi + vdir * s_lo, wi))
+        cpts.append(Vec4d.from_point_weight(pi + vdir * s_hi, wi))
+
+    return NurbsSurface3D(profile.degree, 1, profile.knots, knots_v, num_u, 2, cpts)
+
+
+def _step_parse_surface_3d(
+    entities: List[StepEntity],
+    id_to_idx: Dict[Int, Int],
+    surf_ref: Int,
+    uscale: Float64,
+    angle_scale: Float64,
+    face_pts: List[Vec3d],
+    depth: Int = 0,
+) -> Tuple[Bool, Bool, AnalyticSurf3D, NurbsSurface3D, Bool, Bool]:
+    """Recursively parse STEP analytic, NURBS, revolved, linearly extruded, and offset surfaces.
+
+    Returns `(ok, use_nurbs, analytic_surf, nurbs_surf, is_complex_nurbs, flip_sense)`.
+    """
+    var def_plane = AnalyticSurf3D.make_plane(Vec3d(0.0, 0.0, 0.0), Vec3d(0.0, 0.0, 1.0))
+    if depth > 8:
+        return (False, False, def_plane, NurbsSurface3D(), False, False)
+    var s_opt = id_to_idx.get(surf_ref)
+    if not s_opt:
+        return (False, False, def_plane, NurbsSurface3D(), False, False)
+    ref sent = entities[s_opt.value()]
+
+    if sent.has_sub_type("PLANE"):
+        var pargs = sent.find_sub_args("PLANE")
+        if len(pargs) >= 2:
+            var ax_ref = sent.get_ref(pargs[1])
+            return (
+                True,
+                False,
+                AnalyticSurf3D.make_plane_frame(_step_frame_from_axis2(entities, id_to_idx, ax_ref, uscale)),
+                NurbsSurface3D(),
+                False,
+                False,
+            )
+    elif sent.has_sub_type("CYLINDRICAL_SURFACE"):
+        var cargs = sent.find_sub_args("CYLINDRICAL_SURFACE")
+        if len(cargs) >= 3:
+            var fr = _step_frame_from_axis2(entities, id_to_idx, sent.get_ref(cargs[1]), uscale)
+            var rad = _step_arg_f64(sent, cargs[2]) * uscale
+            return (True, False, AnalyticSurf3D(SURFACE_CYLINDER, fr, rad, 0.0, 0.0), NurbsSurface3D(), False, False)
+    elif sent.has_sub_type("CONICAL_SURFACE"):
+        var cargs = sent.find_sub_args("CONICAL_SURFACE")
+        if len(cargs) >= 4:
+            var fr = _step_frame_from_axis2(entities, id_to_idx, sent.get_ref(cargs[1]), uscale)
+            var rad = _step_arg_f64(sent, cargs[2]) * uscale
+            var semi = _step_arg_f64(sent, cargs[3]) * angle_scale
+            return (True, False, AnalyticSurf3D(SURFACE_CONE, fr, rad, 0.0, semi), NurbsSurface3D(), False, False)
+    elif sent.has_sub_type("SPHERICAL_SURFACE"):
+        var sargs = sent.find_sub_args("SPHERICAL_SURFACE")
+        if len(sargs) >= 3:
+            var fr = _step_frame_from_axis2(entities, id_to_idx, sent.get_ref(sargs[1]), uscale)
+            var rad = _step_arg_f64(sent, sargs[2]) * uscale
+            return (True, False, AnalyticSurf3D(SURFACE_SPHERE, fr, rad, 0.0, 0.0), NurbsSurface3D(), False, False)
+    elif sent.has_sub_type("TOROIDAL_SURFACE"):
+        var targs = sent.find_sub_args("TOROIDAL_SURFACE")
+        if len(targs) >= 4:
+            var fr = _step_frame_from_axis2(entities, id_to_idx, sent.get_ref(targs[1]), uscale)
+            var rmaj = _step_arg_f64(sent, targs[2]) * uscale
+            var rmin = _step_arg_f64(sent, targs[3]) * uscale
+            return (True, False, AnalyticSurf3D(SURFACE_TORUS, fr, rmaj, rmin, 0.0), NurbsSurface3D(), False, False)
+    elif sent.has_sub_type("B_SPLINE_SURFACE") or sent.has_sub_type("B_SPLINE_SURFACE_WITH_KNOTS"):
+        var nr = _step_parse_nurbs_surface(entities, id_to_idx, sent, uscale)
+        if nr[0]:
+            var is_cx = sent.is_complex or sent.has_sub_type("RATIONAL_B_SPLINE_SURFACE")
+            return (True, True, def_plane, nr[1].copy(), is_cx, False)
+
+    elif sent.has_sub_type("SURFACE_OF_REVOLUTION"):
+        var rargs = sent.find_sub_args("SURFACE_OF_REVOLUTION")
+        var curve_ref = -1
+        var ax1_ref = -1
+        if len(rargs) >= 3:
+            curve_ref = sent.get_ref(rargs[1])
+            ax1_ref = sent.get_ref(rargs[2])
+        elif len(rargs) >= 2:
+            curve_ref = sent.get_ref(rargs[0])
+            ax1_ref = sent.get_ref(rargs[1])
+        var ax1 = _step_read_axis1(entities, id_to_idx, ax1_ref, uscale)
+        var ax_orig = ax1[0]
+        var ax_dir = ax1[1]
+        var c_opt = id_to_idx.get(curve_ref)
+        if not c_opt:
+            return (False, False, def_plane, NurbsSurface3D(), False, False)
+        ref cent = entities[c_opt.value()]
+
+        if cent.has_sub_type("LINE"):
+            var lr = _step_read_line(entities, id_to_idx, cent, uscale)
+            if not lr[0]:
+                return (False, False, def_plane, NurbsSurface3D(), False, False)
+            var p0 = lr[1]
+            var ldir = lr[2]
+            var lmag = lr[3]
+            var dot_a = ldir.dot(ax_dir)
+            var ldir_perp = ldir - ax_dir * dot_a
+            var sin_a_abs = ldir_perp.length()
+            var z0 = (p0 - ax_orig).dot(ax_dir)
+            var p0_ax = ax_orig + ax_dir * z0
+            var r0_vec = p0 - p0_ax
+            var r0 = r0_vec.length()
+
+            if sin_a_abs <= 1.0e-7:
+                # Swept line parallel to revolution axis -> exact CYLINDER
+                if r0 > 1.0e-9:
+                    var fr = Frame3d.from_origin_xz(p0_ax, vec3d_normalize(r0_vec), ax_dir)
+                    var cyl = AnalyticSurf3D(SURFACE_CYLINDER, fr, r0, 0.0, 0.0)
+                    var flip = dot_a < 0.0
+                    return (True, False, cyl, NurbsSurface3D(), False, flip)
+            elif abs(dot_a) <= 1.0e-7:
+                # Swept line perpendicular to revolution axis -> exact PLANE
+                var p_rep = p0 if r0 > 1.0e-9 else (p0 + ldir)
+                var r_rep = p_rep - (ax_orig + ax_dir * (p_rep - ax_orig).dot(ax_dir))
+                var n_rev = (ax_dir.cross(r_rep)).cross(ldir)
+                var n_pl = vec3d_normalize(n_rev) if n_rev.length() > 1.0e-12 else ax_dir
+                return (True, False, AnalyticSurf3D.make_plane(p0_ax, n_pl), NurbsSurface3D(), False, False)
+            else:
+                # Sloped line: check coplanarity with axis -> exact CONE, else rational NURBS hyperboloid
+                var skew_n = vec3d_normalize(ax_dir.cross(ldir))
+                var dist_skew = abs((p0 - ax_orig).dot(skew_n))
+                if dist_skew <= 1.0e-5:
+                    var e_rad = vec3d_normalize(ldir_perp)
+                    var r0_signed = r0_vec.dot(e_rad)
+                    var t_apex = -r0_signed / sin_a_abs
+                    var p_apex = p0 + ldir * t_apex
+                    var p_ref = p0 if r0 > 1.0e-9 else (p0 + ldir)
+                    var z_from_apex = (p_ref - p_apex).dot(ax_dir)
+                    var cone_z = ax_dir if z_from_apex >= 0.0 else vec3d_neg(ax_dir)
+                    var p_ref_ax = p_apex + cone_z * (p_ref - p_apex).dot(cone_z)
+                    var r_ref_vec = p_ref - p_ref_ax
+                    var rho_ref = r_ref_vec.length()
+                    var z_local = abs((p_ref - p_apex).dot(cone_z))
+                    var half_ang = atan2(rho_ref, max(z_local, 1.0e-12))
+                    var er = vec3d_normalize(r_ref_vec)
+                    var cone_fr = Frame3d.from_origin_xz(p_apex, er, cone_z)
+                    var cone = AnalyticSurf3D(SURFACE_CONE, cone_fr, 0.0, 0.0, half_ang)
+                    var n_an = er * cos(half_ang) - cone_z * sin(half_ang)
+                    var n_rev = (ax_dir.cross(er)).cross(ldir)
+                    var flip = n_rev.dot(n_an) < 0.0
+                    return (True, False, cone, NurbsSurface3D(), False, flip)
+                # Skew line revolved -> rational NURBS surface of revolution
+                var line_c = NurbsCurve3D.make_line(p0, p0 + ldir * max(lmag, 1.0e-3))
+                var rev_n = _step_build_nurbs_revolve(line_c, ax_orig, ax_dir)
+                return (True, True, def_plane, rev_n^, False, False)
+
+        elif cent.has_sub_type("CIRCLE"):
+            var cargs = cent.find_sub_args("CIRCLE")
+            var c_ax_ref = -1
+            var crad = 0.0
+            if len(cargs) >= 3:
+                c_ax_ref = cent.get_ref(cargs[1])
+                crad = _step_arg_f64(cent, cargs[2]) * uscale
+            elif len(cargs) >= 2:
+                c_ax_ref = cent.get_ref(cargs[0])
+                crad = _step_arg_f64(cent, cargs[1]) * uscale
+            if crad > 1.0e-12:
+                var cfr = _step_frame_from_axis2(entities, id_to_idx, c_ax_ref, uscale)
+                var coplanar = (
+                    abs(cfr.z_dir.dot(ax_dir)) <= 1.0e-6
+                    and abs((cfr.origin - ax_orig).dot(cfr.z_dir)) <= 1.0e-5
+                )
+                var z_c = (cfr.origin - ax_orig).dot(ax_dir)
+                var t_center = ax_orig + ax_dir * z_c
+                var r_vec = cfr.origin - t_center
+                var r_maj = r_vec.length()
+                if coplanar and r_maj > crad + 1.0e-6:
+                    var x_dir = vec3d_normalize(r_vec)
+                    var tfr = Frame3d.from_origin_xz(t_center, x_dir, ax_dir)
+                    var tor = AnalyticSurf3D(SURFACE_TORUS, tfr, r_maj, crad, 0.0)
+                    var t_c = cfr.z_dir.cross(x_dir)
+                    var t_u = ax_dir.cross(x_dir)
+                    var flip = t_u.cross(t_c).dot(x_dir) < 0.0
+                    return (True, False, tor, NurbsSurface3D(), False, flip)
+                if coplanar and r_maj <= 1.0e-6:
+                    var sph = AnalyticSurf3D(
+                        SURFACE_SPHERE, Frame3d.from_origin_z(t_center, ax_dir), crad, 0.0, 0.0
+                    )
+                    return (True, False, sph, NurbsSurface3D(), False, False)
+                var circ_c = NurbsCurve3D.make_circle_arc(cfr, crad, 0.0, GEOM_TAU)
+                var rev_n = _step_build_nurbs_revolve(circ_c, ax_orig, ax_dir)
+                return (True, True, def_plane, rev_n^, False, False)
+
+        elif cent.has_sub_type("ELLIPSE"):
+            var eargs = cent.find_sub_args("ELLIPSE")
+            if len(eargs) >= 4:
+                var efr = _step_frame_from_axis2(entities, id_to_idx, cent.get_ref(eargs[1]), uscale)
+                var a_rad = _step_arg_f64(cent, eargs[2]) * uscale
+                var b_rad = _step_arg_f64(cent, eargs[3]) * uscale
+                var ell_c = NurbsCurve3D.make_ellipse_arc(efr, a_rad, b_rad, 0.0, GEOM_TAU)
+                var rev_n = _step_build_nurbs_revolve(ell_c, ax_orig, ax_dir)
+                return (True, True, def_plane, rev_n^, False, False)
+
+        elif cent.has_sub_type("B_SPLINE_CURVE") or cent.has_sub_type("B_SPLINE_CURVE_WITH_KNOTS"):
+            var nr = _step_parse_nurbs_curve_3d(entities, id_to_idx, cent, uscale)
+            if nr[0]:
+                var rev_n = _step_build_nurbs_revolve(nr[1], ax_orig, ax_dir)
+                return (True, True, def_plane, rev_n^, False, False)
+
+    elif sent.has_sub_type("SURFACE_OF_LINEAR_EXTRUSION"):
+        var xargs = sent.find_sub_args("SURFACE_OF_LINEAR_EXTRUSION")
+        var curve_ref = -1
+        var vec_ref = -1
+        if len(xargs) >= 3:
+            curve_ref = sent.get_ref(xargs[1])
+            vec_ref = sent.get_ref(xargs[2])
+        elif len(xargs) >= 2:
+            curve_ref = sent.get_ref(xargs[0])
+            vec_ref = sent.get_ref(xargs[1])
+        var vr = _step_read_vector(entities, id_to_idx, vec_ref, uscale)
+        if not vr[0]:
+            return (False, False, def_plane, NurbsSurface3D(), False, False)
+        var vdir = vr[1]
+        var vmag = vr[2]
+        var c_opt = id_to_idx.get(curve_ref)
+        if not c_opt:
+            return (False, False, def_plane, NurbsSurface3D(), False, False)
+        ref cent = entities[c_opt.value()]
+
+        if cent.has_sub_type("LINE"):
+            var lr = _step_read_line(entities, id_to_idx, cent, uscale)
+            if lr[0]:
+                var n_pl = lr[2].cross(vdir)
+                if n_pl.length() > 1.0e-12:
+                    var fr = Frame3d.from_origin_xz(lr[1], lr[2], vec3d_normalize(n_pl))
+                    return (True, False, AnalyticSurf3D.make_plane_frame(fr), NurbsSurface3D(), False, False)
+
+        elif cent.has_sub_type("CIRCLE"):
+            var cargs = cent.find_sub_args("CIRCLE")
+            var c_ax_ref = -1
+            var crad = 0.0
+            if len(cargs) >= 3:
+                c_ax_ref = cent.get_ref(cargs[1])
+                crad = _step_arg_f64(cent, cargs[2]) * uscale
+            elif len(cargs) >= 2:
+                c_ax_ref = cent.get_ref(cargs[0])
+                crad = _step_arg_f64(cent, cargs[1]) * uscale
+            if crad > 1.0e-12:
+                var cfr = _step_frame_from_axis2(entities, id_to_idx, c_ax_ref, uscale)
+                var dot_cv = cfr.z_dir.dot(vdir)
+                if abs(dot_cv) >= 1.0 - 1.0e-6:
+                    var cyl_fr = Frame3d.from_origin_xz(cfr.origin, cfr.x_dir, vdir)
+                    var cyl = AnalyticSurf3D(SURFACE_CYLINDER, cyl_fr, crad, 0.0, 0.0)
+                    var flip = dot_cv < 0.0
+                    return (True, False, cyl, NurbsSurface3D(), False, flip)
+                var circ_c = NurbsCurve3D.make_circle_arc(cfr, crad, 0.0, GEOM_TAU)
+                var ext_n = _step_build_nurbs_extrude(circ_c, vdir, vmag, face_pts)
+                return (True, True, def_plane, ext_n^, False, False)
+
+        elif cent.has_sub_type("ELLIPSE"):
+            var eargs = cent.find_sub_args("ELLIPSE")
+            if len(eargs) >= 4:
+                var efr = _step_frame_from_axis2(entities, id_to_idx, cent.get_ref(eargs[1]), uscale)
+                var a_rad = _step_arg_f64(cent, eargs[2]) * uscale
+                var b_rad = _step_arg_f64(cent, eargs[3]) * uscale
+                var ell_c = NurbsCurve3D.make_ellipse_arc(efr, a_rad, b_rad, 0.0, GEOM_TAU)
+                var ext_n = _step_build_nurbs_extrude(ell_c, vdir, vmag, face_pts)
+                return (True, True, def_plane, ext_n^, False, False)
+
+        elif cent.has_sub_type("B_SPLINE_CURVE") or cent.has_sub_type("B_SPLINE_CURVE_WITH_KNOTS"):
+            var nr = _step_parse_nurbs_curve_3d(entities, id_to_idx, cent, uscale)
+            if nr[0]:
+                var ext_n = _step_build_nurbs_extrude(nr[1], vdir, vmag, face_pts)
+                return (True, True, def_plane, ext_n^, False, False)
+
+    elif sent.has_sub_type("OFFSET_SURFACE"):
+        var oargs = sent.find_sub_args("OFFSET_SURFACE")
+        var basis_ref = -1
+        var off_dist = 0.0
+        if len(oargs) >= 3:
+            if sent.nodes[oargs[0]].kind == STEP_ARG_REF:
+                basis_ref = sent.get_ref(oargs[0])
+                off_dist = _step_arg_f64(sent, oargs[1]) * uscale
+            else:
+                basis_ref = sent.get_ref(oargs[1])
+                off_dist = _step_arg_f64(sent, oargs[2]) * uscale
+        elif len(oargs) >= 2:
+            basis_ref = sent.get_ref(oargs[0])
+            off_dist = _step_arg_f64(sent, oargs[1]) * uscale
+        if basis_ref >= 0:
+            var base = _step_parse_surface_3d(
+                entities, id_to_idx, basis_ref, uscale, angle_scale, face_pts, depth + 1
+            )
+            if base[0]:
+                var basis_flip = base[5]
+                var eff_dist = -off_dist if basis_flip else off_dist
+                if not base[1]:
+                    var off_an = offset_analytic_surface_3d(base[2], eff_dist)
+                    return (True, False, off_an[0], NurbsSurface3D(), base[4], basis_flip)
+                var off_nb = offset_nurbs_surface(base[3], eff_dist)
+                return (True, True, def_plane, off_nb^, base[4], basis_flip)
+
+    return (False, False, def_plane, NurbsSurface3D(), False, False)
+
+
 def _step_build_solid_from_shell(
     entities: List[StepEntity],
     id_to_idx: Dict[Int, Int],
@@ -4227,69 +5025,68 @@ def _step_build_solid_from_shell(
         var surf_ref = fent.get_ref(fargs[2])
         var face_sense = fent.get_bool(fargs[3])
 
-        var s_opt = id_to_idx.get(surf_ref)
-        if not s_opt:
-            continue
-        ref sent = entities[s_opt.value()]
-
-        var use_nurbs = False
-        var analytic_surf = AnalyticSurf3D.make_plane(Vec3d(0.0, 0.0, 0.0), Vec3d(0.0, 0.0, 1.0))
-        var nurbs_surf = NurbsSurface3D()
-        var surf_ok = False
-
-        if sent.has_sub_type("PLANE"):
-            var pargs = sent.find_sub_args("PLANE")
-            if len(pargs) >= 2:
-                analytic_surf = AnalyticSurf3D.make_plane_frame(
-                    _step_frame_from_axis2(entities, id_to_idx, sent.get_ref(pargs[1]), uscale)
-                )
-                surf_ok = True
-        elif sent.has_sub_type("CYLINDRICAL_SURFACE"):
-            var cargs = sent.find_sub_args("CYLINDRICAL_SURFACE")
-            if len(cargs) >= 3:
-                var fr = _step_frame_from_axis2(entities, id_to_idx, sent.get_ref(cargs[1]), uscale)
-                var rad = _step_arg_f64(sent, cargs[2]) * uscale
-                analytic_surf = AnalyticSurf3D(SURFACE_CYLINDER, fr, rad, 0.0, 0.0)
-                surf_ok = True
-        elif sent.has_sub_type("CONICAL_SURFACE"):
-            var cargs = sent.find_sub_args("CONICAL_SURFACE")
-            if len(cargs) >= 4:
-                var fr = _step_frame_from_axis2(entities, id_to_idx, sent.get_ref(cargs[1]), uscale)
-                var rad = _step_arg_f64(sent, cargs[2]) * uscale
-                var semi = _step_arg_f64(sent, cargs[3]) * angle_scale
-                analytic_surf = AnalyticSurf3D(SURFACE_CONE, fr, rad, 0.0, semi)
-                surf_ok = True
-        elif sent.has_sub_type("SPHERICAL_SURFACE"):
-            var sargs = sent.find_sub_args("SPHERICAL_SURFACE")
-            if len(sargs) >= 3:
-                var fr = _step_frame_from_axis2(entities, id_to_idx, sent.get_ref(sargs[1]), uscale)
-                var rad = _step_arg_f64(sent, sargs[2]) * uscale
-                analytic_surf = AnalyticSurf3D(SURFACE_SPHERE, fr, rad, 0.0, 0.0)
-                surf_ok = True
-        elif sent.has_sub_type("TOROIDAL_SURFACE"):
-            var targs = sent.find_sub_args("TOROIDAL_SURFACE")
-            if len(targs) >= 4:
-                var fr = _step_frame_from_axis2(entities, id_to_idx, sent.get_ref(targs[1]), uscale)
-                var rmaj = _step_arg_f64(sent, targs[2]) * uscale
-                var rmin = _step_arg_f64(sent, targs[3]) * uscale
-                analytic_surf = AnalyticSurf3D(SURFACE_TORUS, fr, rmaj, rmin, 0.0)
-                surf_ok = True
-        elif sent.has_sub_type("B_SPLINE_SURFACE") or sent.has_sub_type("B_SPLINE_SURFACE_WITH_KNOTS"):
-            var nr = _step_parse_nurbs_surface(entities, id_to_idx, sent, uscale)
-            if nr[0]:
-                use_nurbs = True
-                nurbs_surf = nr[1].copy()
-                surf_ok = True
-                if sent.is_complex or sent.has_sub_type("RATIONAL_B_SPLINE_SURFACE"):
-                    complex_nurbs_used += 1
-
-        if not surf_ok:
-            continue
-
-        # Parse face bounds
+        # Parse face bounds first so exotic surfaces (e.g. SURFACE_OF_LINEAR_EXTRUSION) know exact trim span
         if blid < 0 or blid >= len(fent.nodes) or fent.nodes[blid].kind != STEP_ARG_LIST:
             continue
         var b_nodes = fent.nodes[blid].children.copy()
+
+        var face_pts = List[Vec3d]()
+        for bi in range(len(b_nodes)):
+            var b_opt = id_to_idx.get(fent.get_ref(b_nodes[bi]))
+            if not b_opt:
+                continue
+            ref bent = entities[b_opt.value()]
+            var bargs = bent.find_sub_args("FACE_OUTER_BOUND")
+            if len(bargs) == 0:
+                bargs = bent.find_sub_args("FACE_BOUND")
+            if len(bargs) < 2:
+                continue
+            var l_opt = id_to_idx.get(bent.get_ref(bargs[1]))
+            if not l_opt:
+                continue
+            ref lent = entities[l_opt.value()]
+            var largs = lent.find_sub_args("EDGE_LOOP")
+            if len(largs) < 2:
+                continue
+            var olid = largs[1]
+            if olid < 0 or olid >= len(lent.nodes) or lent.nodes[olid].kind != STEP_ARG_LIST:
+                continue
+            var oe_nodes = lent.nodes[olid].children.copy()
+            for oi in range(len(oe_nodes)):
+                var oe_opt = id_to_idx.get(lent.get_ref(oe_nodes[oi]))
+                if not oe_opt:
+                    continue
+                ref oeent = entities[oe_opt.value()]
+                var oeargs = oeent.find_sub_args("ORIENTED_EDGE")
+                if len(oeargs) < 5:
+                    continue
+                var ecref = oeent.get_ref(oeargs[3])
+                var sp_opt = closed_circle_splits.get(ecref)
+                if sp_opt:
+                    var sp = sp_opt.value()
+                    face_pts.append(solid.vertices[sp.v0])
+                    face_pts.append(solid.vertices[sp.v1])
+                else:
+                    var eid_opt = ec_to_eid.get(ecref)
+                    if eid_opt:
+                        var ce3 = solid.edges[eid_opt.value()].curve_3d.copy()
+                        var dm = ce3.domain()
+                        face_pts.append(ce3.eval_point(dm.u))
+                        face_pts.append(ce3.eval_point(0.5 * (dm.u + dm.v)))
+                        face_pts.append(ce3.eval_point(dm.v))
+
+        var sres = _step_parse_surface_3d(
+            entities, id_to_idx, surf_ref, uscale, angle_scale, face_pts, 0
+        )
+        if not sres[0]:
+            continue
+        var use_nurbs = sres[1]
+        var analytic_surf = sres[2]
+        var nurbs_surf = sres[3].copy()
+        if sres[4]:
+            complex_nurbs_used += 1
+        if sres[5]:
+            face_sense = not face_sense
 
         # Check Case B: single full-revolution CYLINDRICAL_SURFACE or CONICAL_SURFACE with 2 closed-circle bounds
         if (
@@ -4383,7 +5180,7 @@ def _step_build_solid_from_shell(
                 var et0_c = solid.edges[top.eid0].curve_3d.copy()
                 var et1_c = solid.edges[top.eid1].curve_3d.copy()
 
-                # Align cylinder frame X with b_v0 so u in [0, pi] and [pi, 2*pi] match exact seam vertices
+                # Align cylinder/cone frame X with b_v0 so u in [0, pi] and [pi, 2*pi] match exact seam vertices
                 var d_b0 = analytic_surf.frame.to_local_point(solid.vertices[b_v0])
                 var x_aligned = vec3d_normalize(
                     analytic_surf.frame.x_dir * d_b0.x + analytic_surf.frame.y_dir * d_b0.y
@@ -4395,14 +5192,33 @@ def _step_build_solid_from_shell(
                     analytic_surf.kind, aligned_fr, analytic_surf.radius, 0.0, analytic_surf.half_angle
                 )
 
+                # Pick which bottom & top half-circle edges lie on u in [0, pi] (y_local > 0) vs [pi, 2*pi]
+                var eb0_mid = eb0_c.eval_point(0.5 * (eb0_c.domain().u + eb0_c.domain().v))
+                var bot_e0_is_h0 = (eb0_mid - aligned_fr.origin).dot(aligned_fr.y_dir) >= 0.0
+                var b_h0_eid = bot.eid0 if bot_e0_is_h0 else bot.eid1
+                var b_h1_eid = bot.eid1 if bot_e0_is_h0 else bot.eid0
+                var b_h0_c = eb0_c.copy() if bot_e0_is_h0 else eb1_c.copy()
+                var b_h1_c = eb1_c.copy() if bot_e0_is_h0 else eb0_c.copy()
+                var b_h0_fwd = solid.edges[b_h0_eid].v0 == b_v0
+                var b_h1_fwd = solid.edges[b_h1_eid].v0 == b_v1
+
+                var et0_mid = et0_c.eval_point(0.5 * (et0_c.domain().u + et0_c.domain().v))
+                var top_e0_is_h0 = (et0_mid - aligned_fr.origin).dot(aligned_fr.y_dir) >= 0.0
+                var t_h0_eid = top.eid0 if top_e0_is_h0 else top.eid1
+                var t_h1_eid = top.eid1 if top_e0_is_h0 else top.eid0
+                var t_h0_c = et0_c.copy() if top_e0_is_h0 else et1_c.copy()
+                var t_h1_c = et1_c.copy() if top_e0_is_h0 else et0_c.copy()
+                var t_h0_rev = solid.edges[t_h0_eid].v0 == t_v1
+                var t_h1_rev = solid.edges[t_h1_eid].v0 == t_v0
+
                 var f_h0 = TrimmedFace(aligned_surf, face_sense)
                 var l_h0 = UVLoop(True)
                 l_h0.add_coedge(
                     CoEdge(
-                        bot.eid0,
-                        eb0_c,
-                        _step_fit_pcurve_on_face(f_h0, eb0_c, 0.5 * GEOM_PI, True, 0.0, False),
-                        True,
+                        b_h0_eid,
+                        b_h0_c,
+                        _step_fit_pcurve_on_face(f_h0, b_h0_c, 0.5 * GEOM_PI, True, 0.0, False),
+                        b_h0_fwd,
                     )
                 )
                 l_h0.add_coedge(
@@ -4415,10 +5231,10 @@ def _step_build_solid_from_shell(
                 )
                 l_h0.add_coedge(
                     CoEdge(
-                        top.eid0,
-                        et0_c,
-                        _step_fit_pcurve_on_face(f_h0, et0_c, 0.5 * GEOM_PI, True, 0.0, False),
-                        False,
+                        t_h0_eid,
+                        t_h0_c,
+                        _step_fit_pcurve_on_face(f_h0, t_h0_c, 0.5 * GEOM_PI, True, 0.0, False),
+                        t_h0_rev,
                     )
                 )
                 l_h0.add_coedge(
@@ -4437,10 +5253,10 @@ def _step_build_solid_from_shell(
                 var l_h1 = UVLoop(True)
                 l_h1.add_coedge(
                     CoEdge(
-                        bot.eid1,
-                        eb1_c,
-                        _step_fit_pcurve_on_face(f_h1, eb1_c, 1.5 * GEOM_PI, True, 0.0, False),
-                        True,
+                        b_h1_eid,
+                        b_h1_c,
+                        _step_fit_pcurve_on_face(f_h1, b_h1_c, 1.5 * GEOM_PI, True, 0.0, False),
+                        b_h1_fwd,
                     )
                 )
                 l_h1.add_coedge(
@@ -4453,10 +5269,10 @@ def _step_build_solid_from_shell(
                 )
                 l_h1.add_coedge(
                     CoEdge(
-                        top.eid1,
-                        et1_c,
-                        _step_fit_pcurve_on_face(f_h1, et1_c, 1.5 * GEOM_PI, True, 0.0, False),
-                        False,
+                        t_h1_eid,
+                        t_h1_c,
+                        _step_fit_pcurve_on_face(f_h1, t_h1_c, 1.5 * GEOM_PI, True, 0.0, False),
+                        t_h1_rev,
                     )
                 )
                 l_h1.add_coedge(
@@ -4490,12 +5306,26 @@ def _step_build_solid_from_shell(
             or analytic_surf.kind == SURFACE_TORUS
         )
         var is_per_v = (not use_nurbs) and (analytic_surf.kind == SURFACE_TORUS)
+        var is_nurbs_closed_u = False
+        var nurbs_u0 = 0.0
+        var nurbs_u_span = 1.0
+        if use_nurbs:
+            var du_c = nurbs_surf.domain_u()
+            var dv_c = nurbs_surf.domain_v()
+            nurbs_u0 = du_c.u
+            nurbs_u_span = du_c.v - du_c.u
+            var v_mc = 0.5 * (dv_c.u + dv_c.v)
+            if nurbs_u_span > 1.0e-9 and vec3d_dist(
+                nurbs_surf.eval_point(du_c.u, v_mc),
+                nurbs_surf.eval_point(du_c.v, v_mc),
+            ) <= 1.0e-5:
+                is_nurbs_closed_u = True
         var sum_cu = 0.0
         var sum_su = 0.0
         var sum_cv = 0.0
         var sum_sv = 0.0
         var n_per_samp = 0
-        if is_per_u:
+        if is_per_u or is_nurbs_closed_u:
             for bi in range(len(b_nodes)):
                 var b_opt = id_to_idx.get(fent.get_ref(b_nodes[bi]))
                 if not b_opt:
@@ -4532,14 +5362,28 @@ def _step_build_solid_from_shell(
                     var ce3 = solid.edges[eid_opt.value()].curve_3d.copy()
                     var dm = ce3.domain()
                     var uv_m = _step_project_on_face(face, ce3.eval_point(0.5 * (dm.u + dm.v)))
-                    sum_cu += cos(uv_m.u)
-                    sum_su += sin(uv_m.u)
-                    if is_per_v:
-                        sum_cv += cos(uv_m.v)
-                        sum_sv += sin(uv_m.v)
-                    n_per_samp += 1
-        var u_center = wrap_angle_tau(atan2(sum_su, sum_cu)) if n_per_samp > 0 else 0.0
+                    if is_nurbs_closed_u:
+                        var u_rel = (uv_m.u - nurbs_u0) / nurbs_u_span
+                        if u_rel > 1.0e-4 and u_rel < 1.0 - 1.0e-4:
+                            var th = u_rel * GEOM_TAU
+                            sum_cu += cos(th)
+                            sum_su += sin(th)
+                            n_per_samp += 1
+                    else:
+                        sum_cu += cos(uv_m.u)
+                        sum_su += sin(uv_m.u)
+                        if is_per_v:
+                            sum_cv += cos(uv_m.v)
+                            sum_sv += sin(uv_m.v)
+                        n_per_samp += 1
+        var u_center = 0.0
+        if n_per_samp > 0:
+            if is_nurbs_closed_u:
+                u_center = nurbs_u0 + wrap_angle_tau(atan2(sum_su, sum_cu)) * (nurbs_u_span / GEOM_TAU)
+            else:
+                u_center = wrap_angle_tau(atan2(sum_su, sum_cu))
         var v_center = wrap_angle_tau(atan2(sum_sv, sum_cv)) if (n_per_samp > 0 and is_per_v) else 0.0
+        var has_u_center_fit = (is_per_u or is_nurbs_closed_u) and (n_per_samp > 0)
 
         var standalone_pcs = surf_to_pcurves.get(surf_ref)
         var cand_loops = List[UVLoop]()
@@ -4745,7 +5589,7 @@ def _step_build_solid_from_shell(
                             break
 
                 if not got_pc:
-                    pc = _step_fit_pcurve_on_face(face, c3, u_center, is_per_u, v_center, is_per_v)
+                    pc = _step_fit_pcurve_on_face(face, c3, u_center, has_u_center_fit, v_center, is_per_v)
                 uv_loop.add_coedge(CoEdge(eid, c3, pc, eff_sense))
 
             if len(uv_loop.coedges) == 0:
@@ -4882,6 +5726,41 @@ def _step_collect_rep_solids(
     return res^
 
 
+def _step_collect_rep_mapped_items(
+    entities: List[StepEntity],
+    id_to_idx: Dict[Int, Int],
+    rep_ref: Int,
+) -> List[Int]:
+    """Collect all `MAPPED_ITEM` entity refs inside a shape representation's item list."""
+    var res = List[Int]()
+    var r_opt = id_to_idx.get(rep_ref)
+    if not r_opt:
+        return res^
+    ref rent = entities[r_opt.value()]
+    var rargs = rent.find_sub_args("ADVANCED_BREP_SHAPE_REPRESENTATION")
+    if len(rargs) == 0:
+        rargs = rent.find_sub_args("MANIFOLD_SURFACE_SHAPE_REPRESENTATION")
+    if len(rargs) == 0:
+        rargs = rent.find_sub_args("SHAPE_REPRESENTATION")
+    if len(rargs) == 0:
+        rargs = rent.find_sub_args("REPRESENTATION")
+    if len(rargs) < 2:
+        return res^
+    var ilid = rargs[1]
+    if ilid < 0 or ilid >= len(rent.nodes) or rent.nodes[ilid].kind != STEP_ARG_LIST:
+        return res^
+    var kids = rent.nodes[ilid].children.copy()
+    for ki in range(len(kids)):
+        var iref = rent.get_ref(kids[ki])
+        var i_opt = id_to_idx.get(iref)
+        if not i_opt:
+            continue
+        ref ient = entities[i_opt.value()]
+        if ient.has_sub_type("MAPPED_ITEM"):
+            res.append(iref)
+    return res^
+
+
 def _step_rep_priority(
     entities: List[StepEntity],
     id_to_idx: Dict[Int, Int],
@@ -4892,12 +5771,15 @@ def _step_rep_priority(
     if not r_opt:
         return 0
     ref rent = entities[r_opt.value()]
-    var has_solids = len(_step_collect_rep_solids(entities, id_to_idx, rep_ref)) > 0
+    var has_geom = (
+        len(_step_collect_rep_solids(entities, id_to_idx, rep_ref)) > 0
+        or len(_step_collect_rep_mapped_items(entities, id_to_idx, rep_ref)) > 0
+    )
     if rent.has_sub_type("ADVANCED_BREP_SHAPE_REPRESENTATION"):
-        return 4 if has_solids else 3
+        return 4 if has_geom else 3
     if rent.has_sub_type("MANIFOLD_SURFACE_SHAPE_REPRESENTATION"):
-        return 4 if has_solids else 3
-    if has_solids:
+        return 4 if has_geom else 3
+    if has_geom:
         return 2
     if rent.has_sub_type("SHAPE_REPRESENTATION"):
         return 1
@@ -5094,18 +5976,210 @@ def _step_resolve_body_style(
     return (False, 0.75, 0.75, 0.75)
 
 
+struct _StepSolidCache(Copyable, Movable):
+    """Template B-Rep solid cache for fast `MAPPED_ITEM` + `REPRESENTATION_MAP` instancing."""
+
+    var solids: Dict[Int, TrimmedBRepSolid]
+    var names: Dict[Int, String]
+    var shells: Dict[Int, Int]
+    var scales: Dict[Int, Float64]
+
+    def __init__(out self):
+        self.solids = Dict[Int, TrimmedBRepSolid]()
+        self.names = Dict[Int, String]()
+        self.shells = Dict[Int, Int]()
+        self.scales = Dict[Int, Float64]()
+
+    def __init__(out self, *, copy: Self):
+        self.solids = copy.solids.copy()
+        self.names = copy.names.copy()
+        self.shells = copy.shells.copy()
+        self.scales = copy.scales.copy()
+
+
+def _step_emit_rep_bodies(
+    entities: List[StepEntity],
+    id_to_idx: Dict[Int, Int],
+    style_map: Dict[Int, _StepStyleRGB],
+    unit_table: _StepUnitTable,
+    rep_ref: Int,
+    cur_xform: _StepSE3,
+    has_cur_xform: Bool,
+    name_hint: String,
+    has_style_override: Bool,
+    style_override: _StepStyleRGB,
+    depth: Int,
+    mut solid_cache: _StepSolidCache,
+    mut assy: CommercialStepAssembly,
+):
+    """Emit all direct B-Rep solids and recursively expanded `MAPPED_ITEM` instances in `rep_ref`."""
+    if depth > 16 or rep_ref < 0:
+        return
+    var rep_uscale = unit_table.length_scale_for_rep(rep_ref)
+    var rep_angle_scale = unit_table.angle_scale_for_rep(rep_ref)
+
+    # 1. Direct B-Rep solids in this representation
+    var solid_refs = _step_collect_rep_solids(entities, id_to_idx, rep_ref)
+    for si in range(len(solid_refs)):
+        var sref = solid_refs[si]
+        var sname: String
+        var sh_ref: Int
+        var local_solid: TrimmedBRepSolid
+
+        var cached_opt = solid_cache.solids.get(sref)
+        var cached_sc_opt = solid_cache.scales.get(sref)
+        if cached_opt and cached_sc_opt and abs(cached_sc_opt.value() - rep_uscale) <= 1.0e-12:
+            local_solid = cached_opt.value().copy()
+            sname = solid_cache.names.get(sref).or_else("")
+            sh_ref = solid_cache.shells.get(sref).or_else(-1)
+        else:
+            var built = _step_build_solid_from_brep_entity(
+                entities,
+                id_to_idx,
+                sref,
+                rep_uscale,
+                rep_angle_scale,
+                assy.pcurves_used,
+                assy.complex_nurbs_used,
+            )
+            sname = built[0]
+            sh_ref = built[1]
+            local_solid = built[2].copy()
+            if len(local_solid.faces) > 0:
+                solid_cache.solids[sref] = local_solid.copy()
+                solid_cache.names[sref] = sname
+                solid_cache.shells[sref] = sh_ref
+                solid_cache.scales[sref] = rep_uscale
+
+        if len(local_solid.faces) == 0:
+            continue
+        var placed_solid = local_solid^
+        if has_cur_xform:
+            var tv = cur_xform.t
+            placed_solid = transform_trimmed_solid(placed_solid, cur_xform.R, tv.x, tv.y, tv.z)
+
+        var diag = (placed_solid.aabb_max - placed_solid.aabb_min).length()
+        var ctol = max(1.0e-4, min(0.02, diag * 0.015))
+        var mesh = tessellate_trimmed_brep_watertight(placed_solid, ctol)
+
+        var has_sty = has_style_override
+        var cr = style_override.r
+        var cg = style_override.g
+        var cb = style_override.b
+        if not has_sty:
+            var sty = _step_resolve_body_style(entities, id_to_idx, style_map, rep_ref, sref, sh_ref)
+            has_sty = sty[0]
+            cr = sty[1]
+            cg = sty[2]
+            cb = sty[3]
+
+        var body = CommercialStepAssemblyBody()
+        if name_hint.byte_length() > 0:
+            body.name = name_hint
+        elif sname.byte_length() > 0:
+            body.name = sname
+        else:
+            body.name = "Body_" + String(len(assy.bodies))
+        body.solid = placed_solid^
+        body.has_style = has_sty
+        body.color_r = cr
+        body.color_g = cg
+        body.color_b = cb
+        body.is_watertight = mesh.is_watertight
+        body.open_edges = mesh.open_edges
+        body.non_manifold_edges = mesh.non_manifold_edges
+        body.volume = mesh.volume
+        assy.total_faces += len(body.solid.faces)
+        assy.bodies.append(body^)
+
+    # 2. Instanced MAPPED_ITEM + REPRESENTATION_MAP items in this representation
+    var mapped_refs = _step_collect_rep_mapped_items(entities, id_to_idx, rep_ref)
+    for mi in range(len(mapped_refs)):
+        var mi_ref = mapped_refs[mi]
+        var mi_opt = id_to_idx.get(mi_ref)
+        if not mi_opt:
+            continue
+        ref mient = entities[mi_opt.value()]
+        var margs = mient.find_sub_args("MAPPED_ITEM")
+        var mi_name = String("")
+        var rm_ref = -1
+        var tgt_ref = -1
+        if len(margs) >= 3:
+            mi_name = mient.get_str(margs[0])
+            rm_ref = mient.get_ref(margs[1])
+            tgt_ref = mient.get_ref(margs[2])
+        elif len(margs) >= 2:
+            var ri_args = mient.find_sub_args("REPRESENTATION_ITEM")
+            if len(ri_args) >= 1:
+                mi_name = mient.get_str(ri_args[0])
+            rm_ref = mient.get_ref(margs[0])
+            tgt_ref = mient.get_ref(margs[1])
+        if rm_ref < 0:
+            continue
+        var rm_opt = id_to_idx.get(rm_ref)
+        if not rm_opt:
+            continue
+        ref rment = entities[rm_opt.value()]
+        var rmargs = rment.find_sub_args("REPRESENTATION_MAP")
+        if len(rmargs) < 2:
+            continue
+        var orig_ax_ref = rment.get_ref(rmargs[0])
+        var mapped_rep_ref = rment.get_ref(rmargs[1])
+        if mapped_rep_ref < 0:
+            continue
+
+        var mapped_uscale = unit_table.length_scale_for_rep(mapped_rep_ref)
+        var f_origin = (
+            _step_frame_from_placement(entities, id_to_idx, orig_ax_ref, mapped_uscale)
+            if orig_ax_ref >= 0
+            else Frame3d.identity()
+        )
+        var f_target = (
+            _step_frame_from_placement(entities, id_to_idx, tgt_ref, rep_uscale)
+            if tgt_ref >= 0
+            else Frame3d.identity()
+        )
+        var map_se3_t = _se3_between_frames(f_origin, f_target)
+        var map_se3 = _StepSE3(map_se3_t[0].copy(), map_se3_t[1])
+        var inst_xform = _se3_compose(cur_xform, map_se3)
+
+        var inst_has_sty = has_style_override
+        var inst_sty = style_override
+        var mi_sty_opt = style_map.get(mi_ref)
+        if mi_sty_opt:
+            inst_has_sty = True
+            inst_sty = mi_sty_opt.value()
+
+        var inst_name = mi_name if mi_name.byte_length() > 0 else name_hint
+        _step_emit_rep_bodies(
+            entities,
+            id_to_idx,
+            style_map,
+            unit_table,
+            mapped_rep_ref,
+            inst_xform,
+            True,
+            inst_name,
+            inst_has_sty,
+            inst_sty,
+            depth + 1,
+            solid_cache,
+            assy,
+        )
+
+
 def _step_traverse_assembly(
     entities: List[StepEntity],
     id_to_idx: Dict[Int, Int],
     style_map: Dict[Int, _StepStyleRGB],
+    unit_table: _StepUnitTable,
     nauo_edges: List[_StepNauoEdge],
     parent_to_edges: Dict[Int, List[Int]],
     cur_pd: Int,
     cur_xform: _StepSE3,
     has_cur_xform: Bool,
-    uscale: Float64,
-    angle_scale: Float64,
     depth: Int,
+    mut solid_cache: _StepSolidCache,
     mut assy: CommercialStepAssembly,
 ):
     """Recursively traverse multi-level `NAUO` sub-assemblies composing `T_world = T_parent * T_local`."""
@@ -5120,55 +6194,24 @@ def _step_traverse_assembly(
         var next_xform = _se3_compose(cur_xform, edge.local_xform)
         var next_has_xform = has_cur_xform or edge.has_xform
 
-        # Emit any B-Rep solids attached directly to this occurrence's representation
+        # Emit any direct B-Rep solids AND MAPPED_ITEM instances attached to this occurrence's rep
         if edge.child_rep_ref >= 0:
-            var solid_refs = _step_collect_rep_solids(entities, id_to_idx, edge.child_rep_ref)
-            for si in range(len(solid_refs)):
-                var sref = solid_refs[si]
-                var built = _step_build_solid_from_brep_entity(
-                    entities,
-                    id_to_idx,
-                    sref,
-                    uscale,
-                    angle_scale,
-                    assy.pcurves_used,
-                    assy.complex_nurbs_used,
-                )
-                var sname = built[0]
-                var sh_ref = built[1]
-                var local_solid = built[2].copy()
-                if len(local_solid.faces) == 0:
-                    continue
-                var placed_solid = local_solid^
-                if next_has_xform:
-                    var tv = next_xform.t
-                    placed_solid = transform_trimmed_solid(placed_solid, next_xform.R, tv.x, tv.y, tv.z)
-
-                var diag = (placed_solid.aabb_max - placed_solid.aabb_min).length()
-                var ctol = max(1.0e-4, min(0.02, diag * 0.015))
-                var mesh = tessellate_trimmed_brep_watertight(placed_solid, ctol)
-
-                var sty = _step_resolve_body_style(
-                    entities, id_to_idx, style_map, edge.child_rep_ref, sref, sh_ref
-                )
-                var body = CommercialStepAssemblyBody()
-                if edge.occ_name.byte_length() > 0:
-                    body.name = edge.occ_name
-                elif edge.prod_name.byte_length() > 0:
-                    body.name = edge.prod_name
-                else:
-                    body.name = sname
-                body.solid = placed_solid^
-                body.has_style = sty[0]
-                body.color_r = sty[1]
-                body.color_g = sty[2]
-                body.color_b = sty[3]
-                body.is_watertight = mesh.is_watertight
-                body.open_edges = mesh.open_edges
-                body.non_manifold_edges = mesh.non_manifold_edges
-                body.volume = mesh.volume
-                assy.total_faces += len(body.solid.faces)
-                assy.bodies.append(body^)
+            var ename = edge.occ_name if edge.occ_name.byte_length() > 0 else edge.prod_name
+            _step_emit_rep_bodies(
+                entities,
+                id_to_idx,
+                style_map,
+                unit_table,
+                edge.child_rep_ref,
+                next_xform,
+                next_has_xform,
+                ename,
+                False,
+                _StepStyleRGB(0.75, 0.75, 0.75),
+                0,
+                solid_cache,
+                assy,
+            )
 
         # Recurse into child sub-assembly occurrences if this child PD is itself a parent assembly
         if edge.child_pd >= 0 and parent_to_edges.get(edge.child_pd):
@@ -5176,14 +6219,14 @@ def _step_traverse_assembly(
                 entities,
                 id_to_idx,
                 style_map,
+                unit_table,
                 nauo_edges,
                 parent_to_edges,
                 edge.child_pd,
                 next_xform,
                 next_has_xform,
-                uscale,
-                angle_scale,
                 depth + 1,
+                solid_cache,
                 assy,
             )
 
@@ -5191,11 +6234,13 @@ def _step_traverse_assembly(
 def import_commercial_step_assembly_v6(step_text: String) -> CommercialStepAssembly:
     """Import a commercial multi-part STEP assembly into live editable `TrimmedBRepSolid` bodies.
 
-    Supports SI/Imperial (`INCH`/`FOOT`) units, multi-level `NAUO` + `CONTEXT_DEPENDENT_SHAPE_REPRESENTATION` +
-    `ITEM_DEFINED_TRANSFORMATION` rigid SE(3) composition, `BREP_WITH_VOIDS` internal void cavities,
-    `STYLED_ITEM -> COLOUR_RGB`, analytic (`PLANE`, `CYLINDRICAL_SURFACE`, `CONICAL_SURFACE`,
-    `SPHERICAL_SURFACE`, `TOROIDAL_SURFACE`) & complex multi-line rational `B_SPLINE_SURFACE_WITH_KNOTS`
-    faces, and `PCURVE` / `SEAM_CURVE` trim curves.
+    Supports SI/Imperial (`INCH`/`FOOT`) and mixed-unit per-representation contexts, multi-level
+    `NAUO` + `CONTEXT_DEPENDENT_SHAPE_REPRESENTATION` + `ITEM_DEFINED_TRANSFORMATION` rigid SE(3)
+    composition, `MAPPED_ITEM` + `REPRESENTATION_MAP` instancing, `BREP_WITH_VOIDS` internal void
+    cavities, `STYLED_ITEM -> COLOUR_RGB`, analytic (`PLANE`, `CYLINDRICAL_SURFACE`,
+    `CONICAL_SURFACE`, `SPHERICAL_SURFACE`, `TOROIDAL_SURFACE`), exotic (`SURFACE_OF_REVOLUTION`,
+    `SURFACE_OF_LINEAR_EXTRUSION`, `OFFSET_SURFACE`), complex multi-line rational
+    `B_SPLINE_SURFACE_WITH_KNOTS` faces, and `PCURVE` / `SEAM_CURVE` trim curves.
     """
     var assy = CommercialStepAssembly()
     if step_text.find("ISO-10303-21").or_else(-1) < 0:
@@ -5210,11 +6255,11 @@ def import_commercial_step_assembly_v6(step_text: String) -> CommercialStepAssem
     for i in range(len(entities)):
         id_to_idx[entities[i].id] = i
 
-    var ures = _step_resolve_units_and_angle(entities, id_to_idx)
-    assy.unit_name = ures[0]
-    assy.unit_scale_m = ures[1]
-    var uscale = assy.unit_scale_m
-    var angle_scale = ures[2]
+    var unit_table = _step_build_unit_table(entities, id_to_idx)
+    assy.unit_name = unit_table.global_unit_name
+    assy.unit_scale_m = unit_table.global_length_scale
+    var uscale = unit_table.global_length_scale
+    var angle_scale = unit_table.global_angle_scale
 
     # Build style lookup target_entity_id -> RGB
     var style_map = Dict[Int, _StepStyleRGB]()
@@ -5319,7 +6364,7 @@ def import_commercial_step_assembly_v6(step_text: String) -> CommercialStepAssem
                     elif pds.has_sub_type("NEXT_ASSEMBLY_USAGE_OCCURRENCE"):
                         nauo_to_cdsr[pds.id] = ent.id
 
-    # Build parent -> child NAUO assembly graph with exact (r1 vs r2) transform direction resolution
+    # Build parent -> child NAUO assembly graph with exact (r1 vs r2) transform direction & per-rep unit scaling
     var nauo_edges = List[_StepNauoEdge]()
     var parent_to_edges = Dict[Int, List[Int]]()
     var is_child_pd = Dict[Int, Bool]()
@@ -5352,43 +6397,49 @@ def import_commercial_step_assembly_v6(step_text: String) -> CommercialStepAssem
                 if rri_opt:
                     ref rrent = entities[rri_opt.value()]
                     var rr_args = rrent.find_sub_args("REPRESENTATION_RELATIONSHIP")
+                    var rr_r1 = -1
+                    var rr_r2 = -1
                     if len(rr_args) >= 4:
-                        var r1 = rrent.get_ref(rr_args[2])
-                        var r2 = rrent.get_ref(rr_args[3])
-                        var r1_pd = rep_to_pd.get(r1).or_else(-1)
-                        var r2_pd = rep_to_pd.get(r2).or_else(-1)
+                        rr_r1 = rrent.get_ref(rr_args[2])
+                        rr_r2 = rrent.get_ref(rr_args[3])
+                        var r1_pd = rep_to_pd.get(rr_r1).or_else(-1)
+                        var r2_pd = rep_to_pd.get(rr_r2).or_else(-1)
                         var r1_is_child = (related_pd >= 0 and r1_pd == related_pd) or (
-                            child_rep_ref >= 0 and r1 == child_rep_ref
+                            child_rep_ref >= 0 and rr_r1 == child_rep_ref
                         )
                         var r2_is_child = (related_pd >= 0 and r2_pd == related_pd) or (
-                            child_rep_ref >= 0 and r2 == child_rep_ref
+                            child_rep_ref >= 0 and rr_r2 == child_rep_ref
                         )
                         var r1_is_parent = (relating_pd >= 0 and r1_pd == relating_pd) or (
-                            parent_rep_ref >= 0 and r1 == parent_rep_ref
+                            parent_rep_ref >= 0 and rr_r1 == parent_rep_ref
                         )
                         var r2_is_parent = (relating_pd >= 0 and r2_pd == relating_pd) or (
-                            parent_rep_ref >= 0 and r2 == parent_rep_ref
+                            parent_rep_ref >= 0 and rr_r2 == parent_rep_ref
                         )
 
                         if (r1_is_parent and not r1_is_child) or (r2_is_child and not r2_is_parent):
                             reverse_dir = True
                             if child_rep_ref < 0:
-                                child_rep_ref = r2
+                                child_rep_ref = rr_r2
                         elif (r1_is_child and not r1_is_parent) or (r2_is_parent and not r2_is_child):
                             reverse_dir = False
                             if child_rep_ref < 0:
-                                child_rep_ref = r1
+                                child_rep_ref = rr_r1
                         else:
-                            var s1 = _step_collect_rep_solids(entities, id_to_idx, r1)
-                            var s2 = _step_collect_rep_solids(entities, id_to_idx, r2)
-                            if len(s2) > 0 and len(s1) == 0:
+                            var g1 = len(_step_collect_rep_solids(entities, id_to_idx, rr_r1)) + len(
+                                _step_collect_rep_mapped_items(entities, id_to_idx, rr_r1)
+                            )
+                            var g2 = len(_step_collect_rep_solids(entities, id_to_idx, rr_r2)) + len(
+                                _step_collect_rep_mapped_items(entities, id_to_idx, rr_r2)
+                            )
+                            if g2 > 0 and g1 == 0:
                                 reverse_dir = True
                                 if child_rep_ref < 0:
-                                    child_rep_ref = r2
+                                    child_rep_ref = rr_r2
                             else:
                                 reverse_dir = False
                                 if child_rep_ref < 0:
-                                    child_rep_ref = r1
+                                    child_rep_ref = rr_r1
 
                     var rrwt_args = rrent.find_sub_args("REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION")
                     var idt_ref = -1
@@ -5404,10 +6455,12 @@ def import_commercial_step_assembly_v6(step_text: String) -> CommercialStepAssem
                             if len(idt_args) >= 4:
                                 var ax1_ref = idtent.get_ref(idt_args[2])
                                 var ax2_ref = idtent.get_ref(idt_args[3])
+                                var scale_ax1 = unit_table.length_scale_for_rep(rr_r1)
+                                var scale_ax2 = unit_table.length_scale_for_rep(rr_r2)
                                 if ax1_ref >= 0:
-                                    f_ax1 = _step_frame_from_axis2(entities, id_to_idx, ax1_ref, uscale)
+                                    f_ax1 = _step_frame_from_placement(entities, id_to_idx, ax1_ref, scale_ax1)
                                 if ax2_ref >= 0:
-                                    f_ax2 = _step_frame_from_axis2(entities, id_to_idx, ax2_ref, uscale)
+                                    f_ax2 = _step_frame_from_placement(entities, id_to_idx, ax2_ref, scale_ax2)
                                 if ax1_ref >= 0 or ax2_ref >= 0:
                                     has_xform = True
 
@@ -5441,6 +6494,8 @@ def import_commercial_step_assembly_v6(step_text: String) -> CommercialStepAssem
             lst.append(e_idx)
             parent_to_edges[relating_pd] = lst^
 
+    var solid_cache = _StepSolidCache()
+
     # Traverse multi-level assembly starting from top-level root PDs (not children of any NAUO)
     var roots = List[Int]()
     for ri in range(len(parent_pd_order)):
@@ -5451,22 +6506,90 @@ def import_commercial_step_assembly_v6(step_text: String) -> CommercialStepAssem
         roots.append(parent_pd_order[0])
 
     for ri in range(len(roots)):
+        var root_rep_opt = pd_to_rep.get(roots[ri])
+        if root_rep_opt:
+            var rrep = root_rep_opt.value()
+            if (
+                len(_step_collect_rep_solids(entities, id_to_idx, rrep)) > 0
+                or len(_step_collect_rep_mapped_items(entities, id_to_idx, rrep)) > 0
+            ):
+                _step_emit_rep_bodies(
+                    entities,
+                    id_to_idx,
+                    style_map,
+                    unit_table,
+                    rrep,
+                    _se3_identity(),
+                    False,
+                    "",
+                    False,
+                    _StepStyleRGB(0.75, 0.75, 0.75),
+                    0,
+                    solid_cache,
+                    assy,
+                )
         _step_traverse_assembly(
             entities,
             id_to_idx,
             style_map,
+            unit_table,
             nauo_edges,
             parent_to_edges,
             roots[ri],
             _se3_identity(),
             False,
-            uscale,
-            angle_scale,
             0,
+            solid_cache,
             assy,
         )
 
-    # Fallback for standalone (non-NAUO) STEP files containing MANIFOLD_SOLID_BREP / BREP_WITH_VOIDS / SHELL_BASED_SURFACE_MODEL
+    # Non-NAUO shape-representation pass (supports MAPPED_ITEM + REPRESENTATION_MAP & mixed-unit reps!)
+    if len(assy.bodies) == 0:
+        var used_mapped_target_reps = Dict[Int, Bool]()
+        for i in range(len(entities)):
+            ref ent = entities[i]
+            if ent.has_sub_type("MAPPED_ITEM"):
+                var margs = ent.find_sub_args("MAPPED_ITEM")
+                var rm_ref = -1
+                if len(margs) >= 3:
+                    rm_ref = ent.get_ref(margs[1])
+                elif len(margs) >= 2:
+                    rm_ref = ent.get_ref(margs[0])
+                var rm_opt = id_to_idx.get(rm_ref)
+                if rm_opt:
+                    ref rment = entities[rm_opt.value()]
+                    var rmargs = rment.find_sub_args("REPRESENTATION_MAP")
+                    if len(rmargs) >= 2:
+                        var mrep_ref = rment.get_ref(rmargs[1])
+                        if mrep_ref >= 0:
+                            used_mapped_target_reps[mrep_ref] = True
+
+        for i in range(len(entities)):
+            ref ent = entities[i]
+            if (
+                ent.has_sub_type("ADVANCED_BREP_SHAPE_REPRESENTATION")
+                or ent.has_sub_type("MANIFOLD_SURFACE_SHAPE_REPRESENTATION")
+                or ent.has_sub_type("SHAPE_REPRESENTATION")
+            ):
+                if used_mapped_target_reps.get(ent.id):
+                    continue
+                _step_emit_rep_bodies(
+                    entities,
+                    id_to_idx,
+                    style_map,
+                    unit_table,
+                    ent.id,
+                    _se3_identity(),
+                    False,
+                    "",
+                    False,
+                    _StepStyleRGB(0.75, 0.75, 0.75),
+                    0,
+                    solid_cache,
+                    assy,
+                )
+
+    # Final fallback for bare (unwrapped) MANIFOLD_SOLID_BREP / BREP_WITH_VOIDS / SHELL_BASED_SURFACE_MODEL
     if len(assy.bodies) == 0:
         for i in range(len(entities)):
             ref ent = entities[i]

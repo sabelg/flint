@@ -46,6 +46,25 @@ from typing import Any, BinaryIO
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WASM_PATH = REPO_ROOT / "examples" / "flint_forma123" / "flint_forma123.wasm"
+NATIVE_CAD_BIN = REPO_ROOT / "build" / "flint-cad-v6"
+SUPPORTED_NATIVE_OPS = (
+    "info",
+    "gcs-demo",
+    "fillet-demo",
+    "ap242-demo",
+    "gpu-bench",
+    "boolean-demo",
+    "feature-tree-demo",
+    "hlr-demo",
+    "shapefix-demo",
+    "step-import",
+    "sweep-demo",
+    "fillet-solid-demo",
+    "shell-solid-demo",
+    "shells-demo",
+    "step-assembly",
+    "curved-hlr",
+)
 
 CONTACT_NAMES = ("INTERSECTING", "CONTACT", "NEAR_GAP", "DISJOINT")
 SUPPORTED_EXPORT_FORMATS = frozenset(("glb", "step", "stl", "obj", "svg"))
@@ -62,6 +81,7 @@ PRESET_META = [
     {"id": 6, "name": "G2 Rolling-Ball + Gregory Block", "parts": ["G2 Gregory Block", "Calibration Puck"]},
     {"id": 7, "name": "Trimmed NURBS Saddle + SSI", "parts": ["Bicubic NURBS Saddle", "Analytic Cylinder"]},
     {"id": 8, "name": "Custom AST Program", "parts": ["Base Plate", "Copper Loft", "Top Collar", "Hex Nut #1", "Hex Nut #2", "Hex Nut #3", "Hex Nut #4", "Hex Nut #5", "Hex Nut #6"]},
+    {"id": 9, "name": "T-Pipe Saddle + RMF Sweep", "parts": ["Main Manifold Pipe", "Branch Pipe + Viviani Saddle", "G2 Saddle Fillet Collar", "Bishop RMF S-Bend Pipe"]},
 ]
 
 MAT_PALETTE: dict[str, list[float]] = {
@@ -89,7 +109,7 @@ MCP_TOOLS = [
             "type": "object",
             "properties": {
                 "code": {"type": "string", "description": "Forma-Pipe or build123d CAD script source."},
-                "preset_id": {"type": "integer", "minimum": 0, "maximum": 8, "description": "Optional explicit preset override (0..7 presets, 8 = live custom AST program)."},
+                "preset_id": {"type": "integer", "minimum": 0, "maximum": 9, "description": "Optional explicit preset override (0..7 & 9 built-in presets, 8 = live custom AST program)."},
                 "p0": {"type": "number", "description": "Primary width/size scale (0.5..2.0)."},
                 "p1": {"type": "number", "description": "Height/extrusion scale (0.5..2.0)."},
                 "p2": {"type": "number", "description": "Bore/wall/fillet parameter (0.5..2.0)."},
@@ -104,13 +124,14 @@ MCP_TOOLS = [
     },
     {
         "name": "inspect",
-        "description": "Inspect current CAD model (bbox, volume, Euler genus, pairwise contact graph, optional 2D section at y_cut) OR inspect an ISO 10303-21 STEP file/text via step_path or step_text.",
+        "description": "Inspect current CAD model (bbox, volume, Euler genus, pairwise contact graph, optional 2D section at y_cut), inspect an ISO 10303-21 STEP file/text via step_path or step_text, OR query the native Pure-Mojo `build/flint-cad-v6` B-Rep/GPU kernel via native_op.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "y_cut": {"type": "number", "minimum": 0.05, "maximum": 0.95, "description": "Optional normalized Y section height (0.05..0.95)."},
                 "step_path": {"type": "string", "description": "Optional path to an ISO 10303-21 .step/.stp file to inspect."},
                 "step_text": {"type": "string", "description": "Optional raw ISO 10303-21 Part-21 STEP text to inspect."},
+                "native_op": {"type": "string", "enum": list(SUPPORTED_NATIVE_OPS), "description": "Optional native Pure-Mojo `build/flint-cad-v6` kernel op (all 16 CLI commands) to execute directly."},
             },
         },
     },
@@ -191,7 +212,7 @@ WebAssembly.instantiate(raw, { env: mathEnv }).then(({ instance }) => {
       ? totalOps
       : (totalOps === 0 ? 0 : Math.max(1, Math.floor((totalOps * featureStep + 3) / 4)));
   } else {
-    const pid = Math.max(0, Math.min(7, +req.preset_id || 0));
+    const pid = Math.max(0, Math.min(9, +req.preset_id || 0));
     if (typeof w.cad_set_feature_state === "function") {
       w.cad_set_feature_state(ptr, featureStep, draftDeg);
       w.cad_set_params(ptr, pid, +req.p0, +req.p1, +req.p2, +req.p3, +req.y_cut, +req.gap_mm);
@@ -807,7 +828,9 @@ def parse_cad_script(code: str, overrides: dict[str, Any] | None = None) -> dict
     )
 
     matched_preset: int | None = None
-    if any(k in low for k in ("nurbs_saddle", "trim_ssi", "nurbssurface")):
+    if any(k in low for k in ("t_pipe", "viviani", "rmf_sweep", "fillet_saddle")):
+        matched_preset = 9
+    elif any(k in low for k in ("nurbs_saddle", "trim_ssi", "nurbssurface")):
         matched_preset = 7
     elif any(k in low for k in ("fillet_g2", "gregory", "scurvelaw")):
         matched_preset = 6
@@ -826,7 +849,7 @@ def parse_cad_script(code: str, overrides: dict[str, Any] | None = None) -> dict
 
     use_ast = False
     if "preset_id" in ov and ov["preset_id"] is not None:
-        preset_id = max(0, min(8, _require_int("preset_id", ov["preset_id"])))
+        preset_id = max(0, min(9, _require_int("preset_id", ov["preset_id"])))
         use_ast = preset_id == 8
     elif has_explicit_custom_prim and ast_ops:
         preset_id = 8
@@ -1206,6 +1229,45 @@ def eval_geometry(params: dict[str, Any], include_mesh: bool = False, force_fall
 # ============================================================================
 # ISO 10303-21 STEP Part-21 Inspector (for `inspect(step_path=...|step_text=...)`)
 # ============================================================================
+
+
+def _run_native_cad_v6(op: str, extra_arg: str | None = None) -> dict[str, Any]:
+    """Delegate directly to the compiled Pure-Mojo `build/flint-cad-v6` B-Rep/GPU kernel binary."""
+    if op not in SUPPORTED_NATIVE_OPS:
+        return {"ok": False, "mode": "native-cad-v6", "error": f"unsupported_native_op:{op}"}
+    if not NATIVE_CAD_BIN.is_file():
+        return {"ok": False, "mode": "native-cad-v6", "error": f"native_binary_missing:{NATIVE_CAD_BIN}"}
+    cmd = [str(NATIVE_CAD_BIN), op]
+    if extra_arg is not None and str(extra_arg).strip():
+        cmd.append(str(extra_arg))
+    t0 = time.perf_counter()
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "mode": "native-cad-v6", "op": op, "error": "native_timeout"}
+    except OSError as exc:
+        return {"ok": False, "mode": "native-cad-v6", "op": op, "error": f"native_exec_error:{exc}"}
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+    parsed_json: Any = None
+    if lines:
+        try:
+            parsed_json = _strict_json_loads(lines[-1])
+        except Exception:
+            parsed_json = None
+    out: dict[str, Any] = {
+        "ok": proc.returncode == 0,
+        "mode": "native-cad-v6",
+        "binary": str(NATIVE_CAD_BIN),
+        "op": op,
+        "returncode": proc.returncode,
+        "elapsed_ms": elapsed_ms,
+        "output_lines": lines[:40],
+        "stderr": (proc.stderr or "").strip()[:400],
+    }
+    if parsed_json is not None:
+        out["result"] = parsed_json
+    return out
 
 
 def _inspect_step_text(step_text: str, source: str = "inline") -> dict[str, Any]:
@@ -1892,8 +1954,13 @@ class FlintCadMcpServer:
         return out
 
     def tool_inspect(self, args: dict[str, Any]) -> dict[str, Any]:
+        native_op = args.get("native_op")
         step_path = args.get("step_path")
         step_text = args.get("step_text")
+        if native_op is not None and str(native_op).strip():
+            op_name = str(native_op).strip()
+            extra = str(step_path).strip() if (op_name in ("step-import", "step-assembly") and step_path is not None) else None
+            return _run_native_cad_v6(op_name, extra_arg=extra)
         if step_path is not None and str(step_path).strip():
             p = Path(str(step_path))
             if not p.is_file():
@@ -1902,7 +1969,12 @@ class FlintCadMcpServer:
                 txt = p.read_text(encoding="utf-8", errors="replace")
             except OSError as exc:
                 return {"ok": False, "error": f"step_read_error:{exc}"}
-            return _inspect_step_text(txt, source=str(p))
+            res = _inspect_step_text(txt, source=str(p))
+            if res.get("ok") and NATIVE_CAD_BIN.is_file():
+                nat = _run_native_cad_v6("step-import", extra_arg=str(p))
+                if nat.get("ok"):
+                    res["native_step"] = nat.get("result") or nat["output_lines"]
+            return res
         if step_text is not None and str(step_text).strip():
             return _inspect_step_text(str(step_text), source="inline")
 
@@ -2332,11 +2404,11 @@ def run_self_test() -> int:
     tool_names = [t["name"] for t in list_resp["result"]["tools"]]
     assert tool_names == ["eval", "inspect", "tx", "export"], f"Unexpected tools: {tool_names}"
     eval_props = list_resp["result"]["tools"][0]["inputSchema"]["properties"]
-    assert eval_props["preset_id"]["maximum"] == 8
+    assert eval_props["preset_id"]["maximum"] == 9
     assert "feature_step" in eval_props and "draft_deg" in eval_props
     assert eval_props["draft_deg"]["maximum"] == 12.0
     insp_props = list_resp["result"]["tools"][1]["inputSchema"]["properties"]
-    assert "step_path" in insp_props and "step_text" in insp_props
+    assert "step_path" in insp_props and "step_text" in insp_props and "native_op" in insp_props
     print(f"[PASS] MCP initialize + tools/list -> {tool_names}")
 
     # 2. Tool 1: eval (Forma-Pipe clean lint -> 0-token clean lint, no 'lint' key!)
@@ -2425,6 +2497,21 @@ def run_self_test() -> int:
     ev_draft_clamp = _call_mcp_tool(srv, 332, "eval", {"code": forma_code, "feature_step": 4, "draft_deg": 15.0})
     assert ev_draft_clamp["ok"] and ev_draft_clamp["draft_deg"] == 12.0, f"Expected draft_deg clamped to 12.0, got {ev_draft_clamp['draft_deg']}"
     print(f"[PASS] FeatureTree rollback (step1 parts={ev_step1['parts']} < step4 parts={ev_step4['parts']}) + draft_deg=8.0 & clamp 15->12")
+
+    # 2d. Round-6 Preset 9 (T-Pipe Viviani Saddle + G2 Fillet + Bishop RMF S-Bend) + Native Kernel Bridge
+    ev_p9_s1 = _call_mcp_tool(srv, 334, "eval", {"code": 't_pipe = cyl(76, 235) | fillet_saddle(r=18) | rmf_sweep()', "preset_id": 9, "feature_step": 1})
+    ev_p9_s4 = _call_mcp_tool(srv, 335, "eval", {"code": 't_pipe = cyl(76, 235) | fillet_saddle(r=18) | rmf_sweep()', "preset_id": 9, "feature_step": 4})
+    assert ev_p9_s1["ok"] and ev_p9_s4["ok"] and ev_p9_s4["preset_id"] == 9
+    assert ev_p9_s1["parts"] == 1 and ev_p9_s4["parts"] == 4 and ev_p9_s4["tris"] > ev_p9_s1["tris"]
+    if NATIVE_CAD_BIN.is_file():
+        nat_info = _call_mcp_tool(srv, 336, "inspect", {"native_op": "info"})
+        assert nat_info["ok"] is True and nat_info["mode"] == "native-cad-v6"
+        assert nat_info.get("result", {}).get("module_count") == 14
+        nat_assy = _call_mcp_tool(srv, 337, "inspect", {"native_op": "step-assembly"})
+        assert nat_assy["ok"] is True and nat_assy.get("result", {}).get("watertight_bodies") == 2
+        print(f"[PASS] Preset 9 T-Pipe+RMF (parts 1->4, tris={ev_p9_s4['tris']}) + native build/flint-cad-v6 bridge (info={nat_info['elapsed_ms']}ms, step-assembly={nat_assy['elapsed_ms']}ms)")
+    else:
+        print(f"[PASS] Preset 9 T-Pipe+RMF (parts 1->4, tris={ev_p9_s4['tris']}; native binary not prebuilt)")
 
     # Restore flange as active model for tx & export checks
     _ = _call_mcp_tool(srv, 34, "eval", {"code": forma_code})

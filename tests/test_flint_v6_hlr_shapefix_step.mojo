@@ -37,6 +37,10 @@ from flint.core.math import Vec3
 from flint.procedural.brep import (
     BRepFace,
     BRepSolid,
+    SURFACE_CONE,
+    SURFACE_CYLINDER,
+    SURFACE_PLANE,
+    SURFACE_TORUS,
     Vec3d,
     Wire2D,
     brep_box,
@@ -1884,6 +1888,519 @@ def test_curved_hlr_thin_wall_and_self_occlusion() raises:
     )
 
 
+# ============================================================================
+# Test 10: Exotic STEP Surfaces, MAPPED_ITEM Instancing & Mixed-Unit Sub-Assemblies
+# ============================================================================
+
+
+def test_step_exotic_surfaces_mapped_item_and_mixed_units() raises:
+    var pi = 3.14159265358979323846
+
+    # ------------------------------------------------------------------
+    # 10a. Exotic Surfaces: SURFACE_OF_REVOLUTION (Cone/Cylinder/Plane/Torus/NURBS),
+    #      SURFACE_OF_LINEAR_EXTRUSION (Line->Plane, Circle->Cylinder, B-Spline->NURBS),
+    #      and OFFSET_SURFACE (Analytic Plane, Analytic Cylinder, NURBS Surface)
+    # ------------------------------------------------------------------
+    var exotic_step = String(
+        "ISO-10303-21;\nHEADER;\n"
+        "FILE_DESCRIPTION(('Exotic STEP Surfaces Live TrimmedFace Fixture'),'2;1');\n"
+        "FILE_NAME('exotic_surfaces.step','2026-12-24T08:00:00',('Flint'),('Flint'),'','','');\n"
+        "FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));\nENDSEC;\nDATA;\n"
+        "#1 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT($, .METRE.) );\n"
+        "#2 = ( NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($, .RADIAN.) );\n"
+        "#3 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#1, #2))\n"
+        "       REPRESENTATION_CONTEXT('3D', '') );\n"
+        "#10 = CARTESIAN_POINT('O', (0., 0., 0.));\n"
+        "#11 = DIRECTION('X', (1., 0., 0.));\n"
+        "#12 = DIRECTION('Y', (0., 1., 0.));\n"
+        "#13 = DIRECTION('Z', (0., 0., 1.));\n"
+        "#14 = DIRECTION('NegX', (-1., 0., 0.));\n"
+        "#15 = DIRECTION('NegY', (0., -1., 0.));\n"
+        "#16 = DIRECTION('NegZ', (0., 0., -1.));\n"
+        "#17 = AXIS1_PLACEMENT('ZRevAxis', #10, #13);\n"
+        "\n"
+        "/* === Body 0: Revolved Conical Frustum (R_bot=0.4, R_top=0.2, H=0.6) === */\n"
+        "/* Wall: SURFACE_OF_REVOLUTION(sloped LINE); Bot: SURFACE_OF_REVOLUTION(perp LINE); */\n"
+        "/* Top: OFFSET_SURFACE(PLANE at z=0, +0.6) */\n"
+        "#100 = CARTESIAN_POINT('FBotC', (0., 0., 0.));\n"
+        "#101 = CARTESIAN_POINT('FTopC', (0., 0., 0.6));\n"
+        "#102 = CARTESIAN_POINT('FBotSeam', (0.4, 0., 0.));\n"
+        "#103 = CARTESIAN_POINT('FTopSeam', (0.2, 0., 0.6));\n"
+        "#104 = VERTEX_POINT('FV0', #102);\n"
+        "#105 = VERTEX_POINT('FV1', #103);\n"
+        "#106 = DIRECTION('SlopedDir', (-0.2, 0., 0.6));\n"
+        "#107 = VECTOR('SlopedVec', #106, 0.6324555320336759);\n"
+        "#108 = LINE('ConeGenLine', #102, #107);\n"
+        "#109 = SURFACE_OF_REVOLUTION('RevConeWall', #108, #17);\n"
+        "#110 = VECTOR('RadVec', #11, 0.4);\n"
+        "#111 = LINE('RadLine', #100, #110);\n"
+        "#112 = SURFACE_OF_REVOLUTION('RevBotPlane', #111, #17);\n"
+        "#113 = AXIS2_PLACEMENT_3D('Z0PosAx', #100, #13, #11);\n"
+        "#114 = PLANE('BaseZ0Plane', #113);\n"
+        "#115 = OFFSET_SURFACE('OffsetTopPlane', #114, 0.6, .F.);\n"
+        "#116 = AXIS2_PLACEMENT_3D('FTopAx', #101, #13, #11);\n"
+        "#117 = CIRCLE('FBotCirc', #113, 0.4);\n"
+        "#118 = CIRCLE('FTopCirc', #116, 0.2);\n"
+        "#119 = EDGE_CURVE('FBotEdge', #104, #104, #117, .T.);\n"
+        "#120 = EDGE_CURVE('FTopEdge', #105, #105, #118, .T.);\n"
+        "#121 = ORIENTED_EDGE('', *, *, #119, .T.);\n"
+        "#122 = ORIENTED_EDGE('', *, *, #120, .T.);\n"
+        "#123 = ORIENTED_EDGE('', *, *, #119, .F.);\n"
+        "#124 = EDGE_LOOP('', (#121)); #125 = FACE_OUTER_BOUND('', #124, .T.);\n"
+        "#126 = EDGE_LOOP('', (#122)); #127 = FACE_BOUND('', #126, .T.);\n"
+        "#128 = ADVANCED_FACE('FrustumWall', (#125, #127), #109, .T.);\n"
+        "#129 = EDGE_LOOP('', (#122)); #130 = FACE_OUTER_BOUND('', #129, .T.);\n"
+        "#131 = ADVANCED_FACE('FrustumTop', (#130), #115, .T.);\n"
+        "#132 = EDGE_LOOP('', (#123)); #133 = FACE_OUTER_BOUND('', #132, .T.);\n"
+        "#134 = ADVANCED_FACE('FrustumBot', (#133), #112, .T.);\n"
+        "#135 = CLOSED_SHELL('FrustumShell', (#128, #131, #134));\n"
+        "#136 = MANIFOLD_SOLID_BREP('RevolvedFrustum', #135);\n"
+        "\n"
+        "/* === Body 1: Extruded & Offset Cylinder (R=0.30+0.05=0.35, H=0.5) === */\n"
+        "/* Wall: OFFSET_SURFACE(SURFACE_OF_LINEAR_EXTRUSION(CIRCLE R=0.30), +0.05) */\n"
+        "/* Top: SURFACE_OF_LINEAR_EXTRUSION(LINE X, VEC Y) -> PLANE at z=0.5 */\n"
+        "#200 = CARTESIAN_POINT('CBotC', (2., 0., 0.));\n"
+        "#201 = CARTESIAN_POINT('CTopC', (2., 0., 0.5));\n"
+        "#202 = CARTESIAN_POINT('CBotSeam', (2.35, 0., 0.));\n"
+        "#203 = CARTESIAN_POINT('CTopSeam', (2.35, 0., 0.5));\n"
+        "#204 = VERTEX_POINT('CV0', #202);\n"
+        "#205 = VERTEX_POINT('CV1', #203);\n"
+        "#206 = AXIS2_PLACEMENT_3D('CBotAx', #200, #13, #11);\n"
+        "#207 = AXIS2_PLACEMENT_3D('CTopAx', #201, #13, #11);\n"
+        "#208 = AXIS2_PLACEMENT_3D('CBotOutAx', #200, #16, #11);\n"
+        "#209 = CIRCLE('BaseCirc30', #206, 0.30);\n"
+        "#210 = VECTOR('ExtrZ50', #13, 0.5);\n"
+        "#211 = SURFACE_OF_LINEAR_EXTRUSION('ExtrCyl30', #209, #210);\n"
+        "#212 = OFFSET_SURFACE('OffsetCyl35', #211, 0.05, .F.);\n"
+        "#213 = VECTOR('LineX1', #11, 1.0);\n"
+        "#214 = LINE('TopLineX', #201, #213);\n"
+        "#215 = VECTOR('ExtrY1', #12, 1.0);\n"
+        "#216 = SURFACE_OF_LINEAR_EXTRUSION('ExtrTopPlane', #214, #215);\n"
+        "#217 = PLANE('CylBotPlane', #208);\n"
+        "#218 = CIRCLE('CBotCirc35', #206, 0.35);\n"
+        "#219 = CIRCLE('CTopCirc35', #207, 0.35);\n"
+        "#220 = EDGE_CURVE('CBotEdge', #204, #204, #218, .T.);\n"
+        "#221 = EDGE_CURVE('CTopEdge', #205, #205, #219, .T.);\n"
+        "#222 = ORIENTED_EDGE('', *, *, #220, .T.);\n"
+        "#223 = ORIENTED_EDGE('', *, *, #221, .T.);\n"
+        "#224 = ORIENTED_EDGE('', *, *, #220, .F.);\n"
+        "#225 = EDGE_LOOP('', (#222)); #226 = FACE_OUTER_BOUND('', #225, .T.);\n"
+        "#227 = EDGE_LOOP('', (#223)); #228 = FACE_BOUND('', #227, .T.);\n"
+        "#229 = ADVANCED_FACE('OffsetCylWall', (#226, #228), #212, .T.);\n"
+        "#230 = EDGE_LOOP('', (#223)); #231 = FACE_OUTER_BOUND('', #230, .T.);\n"
+        "#232 = ADVANCED_FACE('ExtrCylTop', (#231), #216, .T.);\n"
+        "#233 = EDGE_LOOP('', (#224)); #234 = FACE_OUTER_BOUND('', #233, .T.);\n"
+        "#235 = ADVANCED_FACE('CylBotCap', (#234), #217, .T.);\n"
+        "#236 = CLOSED_SHELL('CylShell', (#229, #232, #235));\n"
+        "#237 = MANIFOLD_SOLID_BREP('ExtrudedOffsetCylinder', #236);\n"
+        "\n"
+        "/* === Body 2: Curved B-Spline Linear Extrusion + Offset NURBS Back Face === */\n"
+        "/* Base [0,1]x[0,1] with quadratic parabolic front bulge (y_mid=-0.1), H=0.5 */\n"
+        "/* Exact volume = (1 + 1/15) * 0.5 = 8/15 = 0.5333333333 m^3 */\n"
+        "#300 = CARTESIAN_POINT('', (0., 0., 0.));\n"
+        "#301 = CARTESIAN_POINT('', (1., 0., 0.));\n"
+        "#302 = CARTESIAN_POINT('', (1., 1., 0.));\n"
+        "#303 = CARTESIAN_POINT('', (0., 1., 0.));\n"
+        "#304 = CARTESIAN_POINT('', (0., 0., 0.5));\n"
+        "#305 = CARTESIAN_POINT('', (1., 0., 0.5));\n"
+        "#306 = CARTESIAN_POINT('', (1., 1., 0.5));\n"
+        "#307 = CARTESIAN_POINT('', (0., 1., 0.5));\n"
+        "#308 = CARTESIAN_POINT('', (0.5, -0.2, 0.));\n"
+        "#309 = CARTESIAN_POINT('', (0.5, -0.2, 0.5));\n"
+        "#310 = VERTEX_POINT('', #300); #311 = VERTEX_POINT('', #301);\n"
+        "#312 = VERTEX_POINT('', #302); #313 = VERTEX_POINT('', #303);\n"
+        "#314 = VERTEX_POINT('', #304); #315 = VERTEX_POINT('', #305);\n"
+        "#316 = VERTEX_POINT('', #306); #317 = VERTEX_POINT('', #307);\n"
+        "#320 = B_SPLINE_CURVE_WITH_KNOTS('FrontBotBSpl', 2, (#300, #308, #301),\n"
+        "       .UNSPECIFIED., .F., .F., (3, 3), (0., 1.), .PIECEWISE_BEZIER_KNOTS.);\n"
+        "#321 = B_SPLINE_CURVE_WITH_KNOTS('FrontTopBSpl', 2, (#304, #309, #305),\n"
+        "       .UNSPECIFIED., .F., .F., (3, 3), (0., 1.), .PIECEWISE_BEZIER_KNOTS.);\n"
+        "#322 = SURFACE_OF_LINEAR_EXTRUSION('CurvedFrontSurf', #320, #210);\n"
+        "/* Back basis NURBS plane at y=0.8 (u along +Z, v along +X => normal=+Y), offset +0.2 -> y=1.0 */\n"
+        "#323 = CARTESIAN_POINT('', (0., 0.8, 0.)); #324 = CARTESIAN_POINT('', (1., 0.8, 0.));\n"
+        "#325 = CARTESIAN_POINT('', (0., 0.8, 0.5)); #326 = CARTESIAN_POINT('', (1., 0.8, 0.5));\n"
+        "#327 = B_SPLINE_SURFACE_WITH_KNOTS('BackBasisNurbs', 1, 1,\n"
+        "       ((#323, #324), (#325, #326)), .PLANE_SURF., .F., .F., .F.,\n"
+        "       (2, 2), (2, 2), (0., 1.), (0., 1.), .UNSPECIFIED.);\n"
+        "#328 = OFFSET_SURFACE('BackOffsetNurbs', #327, 0.2, .F.);\n"
+        "#330 = VECTOR('', #11, 1.); #331 = VECTOR('', #12, 1.);\n"
+        "#332 = VECTOR('', #14, 1.); #333 = VECTOR('', #15, 1.);\n"
+        "#334 = LINE('', #301, #331); #335 = LINE('', #302, #332); #336 = LINE('', #303, #333);\n"
+        "#337 = LINE('', #305, #331); #338 = LINE('', #306, #332); #339 = LINE('', #307, #333);\n"
+        "#340 = LINE('', #300, #210); #341 = LINE('', #301, #210);\n"
+        "#342 = LINE('', #302, #210); #343 = LINE('', #303, #210);\n"
+        "#350 = EDGE_CURVE('', #310, #311, #320, .T.);\n"
+        "#351 = EDGE_CURVE('', #311, #312, #334, .T.);\n"
+        "#352 = EDGE_CURVE('', #312, #313, #335, .T.);\n"
+        "#353 = EDGE_CURVE('', #313, #310, #336, .T.);\n"
+        "#354 = EDGE_CURVE('', #314, #315, #321, .T.);\n"
+        "#355 = EDGE_CURVE('', #315, #316, #337, .T.);\n"
+        "#356 = EDGE_CURVE('', #316, #317, #338, .T.);\n"
+        "#357 = EDGE_CURVE('', #317, #314, #339, .T.);\n"
+        "#358 = EDGE_CURVE('', #310, #314, #340, .T.);\n"
+        "#359 = EDGE_CURVE('', #311, #315, #341, .T.);\n"
+        "#360 = EDGE_CURVE('', #312, #316, #342, .T.);\n"
+        "#361 = EDGE_CURVE('', #313, #317, #343, .T.);\n"
+        "#362 = AXIS2_PLACEMENT_3D('', #300, #16, #12); #363 = PLANE('', #362);\n"
+        "#364 = AXIS2_PLACEMENT_3D('', #304, #13, #11); #365 = PLANE('', #364);\n"
+        "#366 = AXIS2_PLACEMENT_3D('', #301, #11, #12); #367 = PLANE('', #366);\n"
+        "#368 = AXIS2_PLACEMENT_3D('', #300, #14, #13); #369 = PLANE('', #368);\n"
+        "/* 6 faces of Body 2 */\n"
+        "#370 = ORIENTED_EDGE('', *, *, #353, .F.); #371 = ORIENTED_EDGE('', *, *, #352, .F.);\n"
+        "#372 = ORIENTED_EDGE('', *, *, #351, .F.); #373 = ORIENTED_EDGE('', *, *, #350, .F.);\n"
+        "#374 = EDGE_LOOP('', (#370, #371, #372, #373)); #375 = FACE_OUTER_BOUND('', #374, .T.);\n"
+        "#376 = ADVANCED_FACE('CurvedBot', (#375), #363, .T.);\n"
+        "#380 = ORIENTED_EDGE('', *, *, #354, .T.); #381 = ORIENTED_EDGE('', *, *, #355, .T.);\n"
+        "#382 = ORIENTED_EDGE('', *, *, #356, .T.); #383 = ORIENTED_EDGE('', *, *, #357, .T.);\n"
+        "#384 = EDGE_LOOP('', (#380, #381, #382, #383)); #385 = FACE_OUTER_BOUND('', #384, .T.);\n"
+        "#386 = ADVANCED_FACE('CurvedTop', (#385), #365, .T.);\n"
+        "#390 = ORIENTED_EDGE('', *, *, #350, .T.); #391 = ORIENTED_EDGE('', *, *, #359, .T.);\n"
+        "#392 = ORIENTED_EDGE('', *, *, #354, .F.); #393 = ORIENTED_EDGE('', *, *, #358, .F.);\n"
+        "#394 = EDGE_LOOP('', (#390, #391, #392, #393)); #395 = FACE_OUTER_BOUND('', #394, .T.);\n"
+        "#396 = ADVANCED_FACE('CurvedFront', (#395), #322, .T.);\n"
+        "#400 = ORIENTED_EDGE('', *, *, #351, .T.); #401 = ORIENTED_EDGE('', *, *, #360, .T.);\n"
+        "#402 = ORIENTED_EDGE('', *, *, #355, .F.); #403 = ORIENTED_EDGE('', *, *, #359, .F.);\n"
+        "#404 = EDGE_LOOP('', (#400, #401, #402, #403)); #405 = FACE_OUTER_BOUND('', #404, .T.);\n"
+        "#406 = ADVANCED_FACE('CurvedRight', (#405), #367, .T.);\n"
+        "#410 = ORIENTED_EDGE('', *, *, #352, .T.); #411 = ORIENTED_EDGE('', *, *, #361, .T.);\n"
+        "#412 = ORIENTED_EDGE('', *, *, #356, .F.); #413 = ORIENTED_EDGE('', *, *, #360, .F.);\n"
+        "#414 = EDGE_LOOP('', (#410, #411, #412, #413)); #415 = FACE_OUTER_BOUND('', #414, .T.);\n"
+        "#416 = ADVANCED_FACE('CurvedBackOffset', (#415), #328, .T.);\n"
+        "#420 = ORIENTED_EDGE('', *, *, #353, .T.); #421 = ORIENTED_EDGE('', *, *, #358, .T.);\n"
+        "#422 = ORIENTED_EDGE('', *, *, #357, .F.); #423 = ORIENTED_EDGE('', *, *, #361, .F.);\n"
+        "#424 = EDGE_LOOP('', (#420, #421, #422, #423)); #425 = FACE_OUTER_BOUND('', #424, .T.);\n"
+        "#426 = ADVANCED_FACE('CurvedLeft', (#425), #369, .T.);\n"
+        "#430 = CLOSED_SHELL('CurvedShell', (#376, #386, #396, #406, #416, #426));\n"
+        "#431 = MANIFOLD_SOLID_BREP('ExtrudedCurvedNurbsBlock', #430);\n"
+        "\n"
+        "/* === Body 3: Revolved Cylinder (parallel LINE) + Revolved Torus & B-Spline Shell === */\n"
+        "#500 = CARTESIAN_POINT('RCLoc', (0.25, 0., 0.));\n"
+        "#501 = CARTESIAN_POINT('RCTop', (0.25, 0., 0.4));\n"
+        "#502 = CARTESIAN_POINT('RCTopC', (0., 0., 0.4));\n"
+        "#503 = VERTEX_POINT('', #500); #504 = VERTEX_POINT('', #501);\n"
+        "#505 = VECTOR('', #13, 0.4);\n"
+        "#506 = LINE('ParLine', #500, #505);\n"
+        "#507 = SURFACE_OF_REVOLUTION('RevParCyl', #506, #17);\n"
+        "#508 = AXIS2_PLACEMENT_3D('', #502, #13, #11);\n"
+        "#509 = PLANE('', #508);\n"
+        "#510 = CIRCLE('', #113, 0.25); #511 = CIRCLE('', #508, 0.25);\n"
+        "#512 = EDGE_CURVE('', #503, #503, #510, .T.);\n"
+        "#513 = EDGE_CURVE('', #504, #504, #511, .T.);\n"
+        "#514 = ORIENTED_EDGE('', *, *, #512, .T.);\n"
+        "#515 = ORIENTED_EDGE('', *, *, #513, .T.);\n"
+        "#516 = ORIENTED_EDGE('', *, *, #512, .F.);\n"
+        "#517 = EDGE_LOOP('', (#514)); #518 = FACE_OUTER_BOUND('', #517, .T.);\n"
+        "#519 = EDGE_LOOP('', (#515)); #520 = FACE_BOUND('', #519, .T.);\n"
+        "#521 = ADVANCED_FACE('RevCylWall', (#518, #520), #507, .T.);\n"
+        "#522 = EDGE_LOOP('', (#515)); #523 = FACE_OUTER_BOUND('', #522, .T.);\n"
+        "#524 = ADVANCED_FACE('RevCylTop', (#523), #509, .T.);\n"
+        "#525 = EDGE_LOOP('', (#516)); #526 = FACE_OUTER_BOUND('', #525, .T.);\n"
+        "#527 = ADVANCED_FACE('RevCylBot', (#526), #112, .T.);\n"
+        "#528 = CLOSED_SHELL('RevCylShell', (#521, #524, #527));\n"
+        "#529 = MANIFOLD_SOLID_BREP('RevolvedCylinder', #528);\n"
+        "\n"
+        "/* Revolved Coplanar CIRCLE -> Analytic Torus + Revolved B-Spline -> Rational NURBS Open Shell */\n"
+        "#540 = CARTESIAN_POINT('TorC', (0.5, 0., 0.));\n"
+        "#541 = AXIS2_PLACEMENT_3D('TorCircAx', #540, #12, #11);\n"
+        "#542 = CIRCLE('TorProfCirc', #541, 0.15);\n"
+        "#543 = SURFACE_OF_REVOLUTION('RevTorusSurf', #542, #17);\n"
+        "#544 = CARTESIAN_POINT('', (0.65, 0., 0.)); #545 = CARTESIAN_POINT('', (0., 0.65, 0.));\n"
+        "#546 = CARTESIAN_POINT('', (0., 0.5, 0.15)); #547 = CARTESIAN_POINT('', (0.5, 0., 0.15));\n"
+        "#548 = VERTEX_POINT('', #544); #549 = VERTEX_POINT('', #545);\n"
+        "#550 = VERTEX_POINT('', #546); #551 = VERTEX_POINT('', #547);\n"
+        "#552 = CIRCLE('', #113, 0.65);\n"
+        "#553 = AXIS2_PLACEMENT_3D('', #540, #12, #11);\n"
+        "#554 = CARTESIAN_POINT('', (0., 0., 0.15));\n"
+        "#555 = AXIS2_PLACEMENT_3D('', #554, #13, #11); #556 = CIRCLE('', #555, 0.5);\n"
+        "#557 = CARTESIAN_POINT('', (0., 0.5, 0.));\n"
+        "#558 = AXIS2_PLACEMENT_3D('', #557, #14, #12); #559 = CIRCLE('', #558, 0.15);\n"
+        "#560 = EDGE_CURVE('', #548, #549, #552, .T.);\n"
+        "#561 = EDGE_CURVE('', #549, #550, #559, .T.);\n"
+        "#562 = EDGE_CURVE('', #550, #551, #556, .F.);\n"
+        "#563 = EDGE_CURVE('', #551, #548, #542, .F.);\n"
+        "#564 = ORIENTED_EDGE('', *, *, #560, .T.); #565 = ORIENTED_EDGE('', *, *, #561, .T.);\n"
+        "#566 = ORIENTED_EDGE('', *, *, #562, .T.); #567 = ORIENTED_EDGE('', *, *, #563, .T.);\n"
+        "#568 = EDGE_LOOP('', (#564, #565, #566, #567)); #569 = FACE_OUTER_BOUND('', #568, .T.);\n"
+        "#570 = ADVANCED_FACE('RevTorusPatch', (#569), #543, .T.);\n"
+        "#571 = CARTESIAN_POINT('', (0.3, 0., 0.)); #572 = CARTESIAN_POINT('', (0.4, 0., 0.25));\n"
+        "#573 = CARTESIAN_POINT('', (0.3, 0., 0.5));\n"
+        "#574 = B_SPLINE_CURVE_WITH_KNOTS('RevProfBSpl', 2, (#571, #572, #573),\n"
+        "       .UNSPECIFIED., .F., .F., (3, 3), (0., 1.), .PIECEWISE_BEZIER_KNOTS.);\n"
+        "#575 = SURFACE_OF_REVOLUTION('RevBSplSurf', #574, #17);\n"
+        "#576 = CARTESIAN_POINT('', (0., 0.3, 0.)); #577 = CARTESIAN_POINT('', (0., 0.3, 0.5));\n"
+        "#578 = CARTESIAN_POINT('', (0., 0.4, 0.25));\n"
+        "#579 = B_SPLINE_CURVE_WITH_KNOTS('RevProfBSpl90', 2, (#576, #578, #577),\n"
+        "       .UNSPECIFIED., .F., .F., (3, 3), (0., 1.), .PIECEWISE_BEZIER_KNOTS.);\n"
+        "#580 = VERTEX_POINT('', #571); #581 = VERTEX_POINT('', #576);\n"
+        "#582 = VERTEX_POINT('', #577); #583 = VERTEX_POINT('', #573);\n"
+        "#584 = CIRCLE('', #113, 0.3);\n"
+        "#585 = CARTESIAN_POINT('', (0., 0., 0.5));\n"
+        "#586 = AXIS2_PLACEMENT_3D('', #585, #13, #11); #587 = CIRCLE('', #586, 0.3);\n"
+        "#588 = EDGE_CURVE('', #580, #581, #584, .T.);\n"
+        "#589 = EDGE_CURVE('', #581, #582, #579, .T.);\n"
+        "#590 = EDGE_CURVE('', #582, #583, #587, .F.);\n"
+        "#591 = EDGE_CURVE('', #583, #580, #574, .F.);\n"
+        "#592 = ORIENTED_EDGE('', *, *, #588, .T.); #593 = ORIENTED_EDGE('', *, *, #589, .T.);\n"
+        "#594 = ORIENTED_EDGE('', *, *, #590, .T.); #595 = ORIENTED_EDGE('', *, *, #591, .T.);\n"
+        "#596 = EDGE_LOOP('', (#592, #593, #594, #595)); #597 = FACE_OUTER_BOUND('', #596, .T.);\n"
+        "#598 = ADVANCED_FACE('RevBSplPatch', (#597), #575, .T.);\n"
+        "#599 = OPEN_SHELL('RevPatches', (#570, #598));\n"
+        "#600 = SHELL_BASED_SURFACE_MODEL('RevTorusAndBSplModel', (#599));\n"
+        "#601 = ADVANCED_BREP_SHAPE_REPRESENTATION('ExoticSurfacesRep', (#136, #237, #431, #529, #600), #3);\n"
+        "ENDSEC;\nEND-ISO-10303-21;\n"
+    )
+
+    var ex_assy = import_commercial_step_assembly_v6(exotic_step)
+    assert_equal(len(ex_assy.bodies), 5)
+
+    # Body 0: Revolved Conical Frustum (R_bot=0.4, R_top=0.2, H=0.6)
+    var b_frust = ex_assy.bodies[0].copy()
+    assert_true(b_frust.is_watertight)
+    assert_equal(b_frust.open_edges, 0)
+    assert_equal(b_frust.non_manifold_edges, 0)
+    assert_equal(b_frust.solid.faces[0].analytic_surf.kind, SURFACE_CONE)
+    assert_equal(b_frust.solid.faces[2].analytic_surf.kind, SURFACE_PLANE)
+    assert_equal(b_frust.solid.faces[3].analytic_surf.kind, SURFACE_PLANE)
+    var exp_frust_vol = (pi * 0.6 / 3.0) * (0.4 * 0.4 + 0.4 * 0.2 + 0.2 * 0.2)
+    assert_true(abs(b_frust.volume - exp_frust_vol) / exp_frust_vol < 0.015)
+    _assert_near(b_frust.solid.aabb_min.z, 0.0, 1.0e-5)
+    _assert_near(b_frust.solid.aabb_max.z, 0.6, 1.0e-5)
+
+    # Body 1: Extruded Circle R=0.30 + OFFSET_SURFACE(+0.05) -> R=0.35, H=0.5, Top=Extruded Line Plane
+    var b_ocyl = ex_assy.bodies[1].copy()
+    assert_true(b_ocyl.is_watertight)
+    assert_equal(b_ocyl.open_edges, 0)
+    assert_equal(b_ocyl.non_manifold_edges, 0)
+    assert_equal(b_ocyl.solid.faces[0].analytic_surf.kind, SURFACE_CYLINDER)
+    _assert_near(b_ocyl.solid.faces[0].analytic_surf.radius, 0.35, 1.0e-9)
+    assert_equal(b_ocyl.solid.faces[2].analytic_surf.kind, SURFACE_PLANE)
+    var exp_ocyl_vol = pi * 0.35 * 0.35 * 0.5
+    assert_true(abs(b_ocyl.volume - exp_ocyl_vol) / exp_ocyl_vol < 0.015)
+    _assert_near(b_ocyl.solid.aabb_min.x, 2.0 - 0.35, 1.0e-4)
+    _assert_near(b_ocyl.solid.aabb_max.x, 2.0 + 0.35, 1.0e-4)
+
+    # Body 2: Curved B-Spline Linear Extrusion (deg 2x1 NURBS) + Offset NURBS Back Face (y=0.8+0.2=1.0)
+    var b_curv = ex_assy.bodies[2].copy()
+    assert_true(b_curv.is_watertight)
+    assert_equal(b_curv.open_edges, 0)
+    assert_equal(b_curv.non_manifold_edges, 0)
+    assert_true(b_curv.solid.faces[2].use_nurbs)
+    assert_equal(b_curv.solid.faces[2].nurbs_surf.deg_u, 2)
+    assert_equal(b_curv.solid.faces[2].nurbs_surf.deg_v, 1)
+    assert_true(b_curv.solid.faces[4].use_nurbs)
+    _assert_near(b_curv.solid.faces[4].eval_point(0.5, 0.5).y, 1.0, 1.0e-6)
+    var exp_curv_vol = 8.0 / 15.0
+    assert_true(abs(b_curv.volume - exp_curv_vol) / exp_curv_vol < 0.01)
+    _assert_near(b_curv.solid.aabb_min.y, -0.1, 1.0e-3)
+    _assert_near(b_curv.solid.aabb_max.y, 1.0, 1.0e-5)
+
+    # Body 3: Revolved Parallel Line -> Cylinder (R=0.25, H=0.4)
+    var b_rcyl = ex_assy.bodies[3].copy()
+    assert_true(b_rcyl.is_watertight)
+    assert_equal(b_rcyl.open_edges, 0)
+    assert_equal(b_rcyl.non_manifold_edges, 0)
+    assert_equal(b_rcyl.solid.faces[0].analytic_surf.kind, SURFACE_CYLINDER)
+    var exp_rcyl_vol = pi * 0.25 * 0.25 * 0.4
+    assert_true(abs(b_rcyl.volume - exp_rcyl_vol) / exp_rcyl_vol < 0.015)
+
+    # Body 4: Revolved Coplanar CIRCLE -> Analytic Torus + Revolved B-Spline -> Rational Degree-(2,2) NURBS
+    var b_revp = ex_assy.bodies[4].copy()
+    assert_equal(len(b_revp.solid.faces), 2)
+    assert_false(b_revp.solid.faces[0].use_nurbs)
+    assert_equal(b_revp.solid.faces[0].analytic_surf.kind, SURFACE_TORUS)
+    _assert_near(b_revp.solid.faces[0].analytic_surf.radius, 0.5, 1.0e-9)
+    _assert_near(b_revp.solid.faces[0].analytic_surf.minor_radius, 0.15, 1.0e-9)
+    assert_true(b_revp.solid.faces[1].use_nurbs)
+    assert_equal(b_revp.solid.faces[1].nurbs_surf.deg_u, 2)
+    assert_equal(b_revp.solid.faces[1].nurbs_surf.deg_v, 2)
+    # At u=pi/2, v=0.5 (midpoint of B-spline r=(0.3+2*0.4+0.3)/4=0.35, z=0.25): point=(0, 0.35, 0.25)
+    var p_rev_mid = b_revp.solid.faces[1].nurbs_surf.eval_point(0.5 * pi, 0.5)
+    _assert_near(p_rev_mid.x, 0.0, 1.0e-6)
+    _assert_near(p_rev_mid.y, 0.35, 1.0e-6)
+    _assert_near(p_rev_mid.z, 0.25, 1.0e-6)
+
+    # ------------------------------------------------------------------
+    # 10b. MAPPED_ITEM + REPRESENTATION_MAP Instancing
+    #      1 template box [0,1]x[0,2]x[0,0.5] (V=1.0) instanced twice:
+    #        - Inst 0: rot +90 deg Z + translate (1, 2, 0) -> AABB [-1,1]x[2,3]x[0,0.5]
+    #        - Inst 1: translate (5, 0, 0)                 -> AABB [5,6]x[0,2]x[0,0.5]
+    # ------------------------------------------------------------------
+    var tmpl_box = _emit_step_box_shell(100, "TmplBox", 0.0, 0.0, 0.0, 1.0, 2.0, 0.5)
+    var mapped_step = String(
+        "ISO-10303-21;\nHEADER;\n"
+        "FILE_DESCRIPTION(('MAPPED_ITEM + REPRESENTATION_MAP Instancing Fixture'),'2;1');\n"
+        "FILE_NAME('mapped_instancing.step','2026-12-24T08:00:00',('Flint'),('Flint'),'','','');\n"
+        "FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));\nENDSEC;\nDATA;\n"
+        "#1 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT($, .METRE.) );\n"
+        "#2 = ( NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($, .RADIAN.) );\n"
+        "#3 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#1, #2))\n"
+        "       REPRESENTATION_CONTEXT('3D', '') );\n"
+        "#10 = CARTESIAN_POINT('O', (0., 0., 0.));\n"
+        "#11 = DIRECTION('X', (1., 0., 0.)); #12 = DIRECTION('Y', (0., 1., 0.));\n"
+        "#13 = DIRECTION('Z', (0., 0., 1.));\n"
+        "#14 = AXIS2_PLACEMENT_3D('MapOrig', #10, #13, #11);\n"
+    )
+    mapped_step += tmpl_box[0]
+    mapped_step += (
+        "#300 = MANIFOLD_SOLID_BREP('TemplateBoxSolid', #" + String(tmpl_box[1]) + ");\n"
+        "#301 = ADVANCED_BREP_SHAPE_REPRESENTATION('TemplateBoxRep', (#300, #14), #3);\n"
+        "#302 = REPRESENTATION_MAP(#14, #301);\n"
+        "/* Instance 1: rot +90 deg Z (x'=+Y, z'=+Z) + translate (1, 2, 0) */\n"
+        "#310 = CARTESIAN_POINT('P1', (1., 2., 0.));\n"
+        "#311 = AXIS2_PLACEMENT_3D('Place1', #310, #13, #12);\n"
+        "#312 = MAPPED_ITEM('BoxInst_Rot90', #302, #311);\n"
+        "/* Instance 2: translate (5, 0, 0) */\n"
+        "#320 = CARTESIAN_POINT('P2', (5., 0., 0.));\n"
+        "#321 = AXIS2_PLACEMENT_3D('Place2', #320, #13, #11);\n"
+        "#322 = MAPPED_ITEM('BoxInst_Trans5', #302, #321);\n"
+        "#330 = SHAPE_REPRESENTATION('MappedAssyRep', (#312, #322), #3);\n"
+        "/* Style template RGB (0.10, 0.35, 0.85) */\n"
+        "#340 = COLOUR_RGB('CobaltBlue', 0.10, 0.35, 0.85);\n"
+        "#341 = FILL_AREA_STYLE_COLOUR('', #340);\n"
+        "#342 = FILL_AREA_STYLE('', (#341));\n"
+        "#343 = SURFACE_STYLE_FILL_AREA(#342);\n"
+        "#344 = SURFACE_SIDE_STYLE('', (#343));\n"
+        "#345 = SURFACE_STYLE_USAGE(.BOTH., #344);\n"
+        "#346 = PRESENTATION_STYLE_ASSIGNMENT((#345));\n"
+        "#347 = STYLED_ITEM('TmplStyle', (#346), #300);\n"
+        "ENDSEC;\nEND-ISO-10303-21;\n"
+    )
+    var map_assy = import_commercial_step_assembly_v6(mapped_step)
+    assert_equal(len(map_assy.bodies), 2)
+    var m0 = map_assy.bodies[0].copy()
+    var m1 = map_assy.bodies[1].copy()
+    assert_equal(m0.name, "BoxInst_Rot90")
+    assert_equal(m1.name, "BoxInst_Trans5")
+    assert_true(m0.is_watertight)
+    assert_equal(m0.open_edges, 0)
+    assert_equal(m0.non_manifold_edges, 0)
+    assert_true(m1.is_watertight)
+    assert_equal(m1.open_edges, 0)
+    assert_equal(m1.non_manifold_edges, 0)
+    assert_true(m0.has_style)
+    assert_true(m1.has_style)
+    _assert_near(m0.color_r, 0.10, 1.0e-9)
+    _assert_near(m0.color_g, 0.35, 1.0e-9)
+    _assert_near(m0.color_b, 0.85, 1.0e-9)
+    _assert_near(m1.color_b, 0.85, 1.0e-9)
+    _assert_near(m0.volume, 1.0, 1.0e-5)
+    _assert_near(m1.volume, 1.0, 1.0e-5)
+    # Inst 0 AABB: [-1, 1] x [2, 3] x [0, 0.5]
+    _assert_near(m0.solid.aabb_min.x, -1.0, 1.0e-6)
+    _assert_near(m0.solid.aabb_max.x, 1.0, 1.0e-6)
+    _assert_near(m0.solid.aabb_min.y, 2.0, 1.0e-6)
+    _assert_near(m0.solid.aabb_max.y, 3.0, 1.0e-6)
+    _assert_near(m0.solid.aabb_min.z, 0.0, 1.0e-6)
+    _assert_near(m0.solid.aabb_max.z, 0.5, 1.0e-6)
+    # Inst 1 AABB: [5, 6] x [0, 2] x [0, 0.5]
+    _assert_near(m1.solid.aabb_min.x, 5.0, 1.0e-6)
+    _assert_near(m1.solid.aabb_max.x, 6.0, 1.0e-6)
+    _assert_near(m1.solid.aabb_min.y, 0.0, 1.0e-6)
+    _assert_near(m1.solid.aabb_max.y, 2.0, 1.0e-6)
+    _assert_near(m1.solid.aabb_min.z, 0.0, 1.0e-6)
+    _assert_near(m1.solid.aabb_max.z, 0.5, 1.0e-6)
+
+    # ------------------------------------------------------------------
+    # 10c. Mixed-Unit Assembly (INCH + MILLIMETRE in ONE STEP file)
+    #      Body 0: Base block 2 x 2 x 1 in   (INCH context #15)
+    #      Body 1: Metric pin 20 x 20 x 50 mm (MILLIMETRE context #16)
+    # ------------------------------------------------------------------
+    var inch_block = _emit_step_box_shell(200, "InchBase", 0.0, 0.0, 0.0, 2.0, 2.0, 1.0)
+    var mm_pin = _emit_step_box_shell(400, "MetricPin", 0.0, 0.0, 0.0, 20.0, 20.0, 50.0)
+    var mixed_step = String(
+        "ISO-10303-21;\nHEADER;\n"
+        "FILE_DESCRIPTION(('Mixed-Unit INCH + MILLIMETRE Assembly'),'2;1');\n"
+        "FILE_NAME('mixed_units.step','2026-12-24T08:00:00',('Flint'),('Flint'),'','','');\n"
+        "FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));\nENDSEC;\nDATA;\n"
+        "/* Shared SI MILLIMETRE (#10) and Conversion INCH (#13) units */\n"
+        "#10 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI., .METRE.) );\n"
+        "#11 = LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4), #10);\n"
+        "#12 = DIMENSIONAL_EXPONENTS(1., 0., 0., 0., 0., 0., 0.);\n"
+        "#13 = ( CONVERSION_BASED_UNIT('INCH', #11) LENGTH_UNIT() NAMED_UNIT(#12) );\n"
+        "#14 = ( NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($, .RADIAN.) );\n"
+        "#15 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#13, #14))\n"
+        "        REPRESENTATION_CONTEXT('3D', 'Imperial Inch Context') );\n"
+        "#16 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#10, #14))\n"
+        "        REPRESENTATION_CONTEXT('3D', 'SI Millimetre Context') );\n"
+        "#20 = APPLICATION_CONTEXT('automotive design');\n"
+        "#21 = PRODUCT_CONTEXT('', #20, 'mechanical');\n"
+        "#22 = PRODUCT_DEFINITION_CONTEXT('part definition', #20, 'design');\n"
+        "#30 = PRODUCT('A', 'MixedAssy', '', (#21)); #31 = PRODUCT_DEFINITION_FORMATION('1', '', #30);\n"
+        "#32 = PRODUCT_DEFINITION('d', '', #31, #22); #33 = PRODUCT_DEFINITION_SHAPE('', '', #32);\n"
+        "#40 = PRODUCT('B', 'InchFlange', '', (#21)); #41 = PRODUCT_DEFINITION_FORMATION('1', '', #40);\n"
+        "#42 = PRODUCT_DEFINITION('d', '', #41, #22); #43 = PRODUCT_DEFINITION_SHAPE('', '', #42);\n"
+        "#50 = PRODUCT('P', 'MetricPin', '', (#21)); #51 = PRODUCT_DEFINITION_FORMATION('1', '', #50);\n"
+        "#52 = PRODUCT_DEFINITION('d', '', #51, #22); #53 = PRODUCT_DEFINITION_SHAPE('', '', #52);\n"
+        "#60 = CARTESIAN_POINT('', (0., 0., 0.));\n"
+        "#61 = DIRECTION('', (1., 0., 0.)); #62 = DIRECTION('', (0., 0., 1.));\n"
+        "#63 = AXIS2_PLACEMENT_3D('IdAx', #60, #62, #61);\n"
+        "#64 = CARTESIAN_POINT('PinPlaceInInch', (1., 1., 1.));\n"
+        "#65 = AXIS2_PLACEMENT_3D('PinPlaceAx', #64, #62, #61);\n"
+    )
+    mixed_step += inch_block[0]
+    mixed_step += mm_pin[0]
+    mixed_step += (
+        "#700 = MANIFOLD_SOLID_BREP('InchFlangeSolid', #" + String(inch_block[1]) + ");\n"
+        "#701 = ADVANCED_BREP_SHAPE_REPRESENTATION('InchFlangeRep', (#700, #63), #15);\n"
+        "#702 = SHAPE_DEFINITION_REPRESENTATION(#43, #701);\n"
+        "#710 = MANIFOLD_SOLID_BREP('MetricPinSolid', #" + String(mm_pin[1]) + ");\n"
+        "#711 = ADVANCED_BREP_SHAPE_REPRESENTATION('MetricPinRep', (#710, #63), #16);\n"
+        "#712 = SHAPE_DEFINITION_REPRESENTATION(#53, #711);\n"
+        "#720 = SHAPE_REPRESENTATION('TopMixedAssyRep', (#63, #65), #15);\n"
+        "#721 = SHAPE_DEFINITION_REPRESENTATION(#33, #720);\n"
+        "#800 = NEXT_ASSEMBLY_USAGE_OCCURRENCE('1', 'InchFlange-1', '', #32, #42, $);\n"
+        "#801 = PRODUCT_DEFINITION_SHAPE('', '', #800);\n"
+        "#802 = ITEM_DEFINED_TRANSFORMATION('', '', #63, #63);\n"
+        "#803 = ( REPRESENTATION_RELATIONSHIP('', '', #701, #720)\n"
+        "         REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#802)\n"
+        "         SHAPE_REPRESENTATION_RELATIONSHIP() );\n"
+        "#804 = CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#803, #801);\n"
+        "#810 = NEXT_ASSEMBLY_USAGE_OCCURRENCE('2', 'MetricPin-1', '', #32, #52, $);\n"
+        "#811 = PRODUCT_DEFINITION_SHAPE('', '', #810);\n"
+        "#812 = ITEM_DEFINED_TRANSFORMATION('', '', #63, #65);\n"
+        "#813 = ( REPRESENTATION_RELATIONSHIP('', '', #711, #720)\n"
+        "         REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#812)\n"
+        "         SHAPE_REPRESENTATION_RELATIONSHIP() );\n"
+        "#814 = CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#813, #811);\n"
+        "ENDSEC;\nEND-ISO-10303-21;\n"
+    )
+    var mix_assy = import_commercial_step_assembly_v6(mixed_step)
+    assert_equal(len(mix_assy.bodies), 2)
+    var mb0 = mix_assy.bodies[0].copy()
+    var mb1 = mix_assy.bodies[1].copy()
+    assert_true(mb0.is_watertight)
+    assert_equal(mb0.open_edges, 0)
+    assert_equal(mb0.non_manifold_edges, 0)
+    assert_true(mb1.is_watertight)
+    assert_equal(mb1.open_edges, 0)
+    assert_equal(mb1.non_manifold_edges, 0)
+
+    var exp_vol_inch = (2.0 * 0.0254) * (2.0 * 0.0254) * (1.0 * 0.0254)
+    var exp_vol_mm = 0.020 * 0.020 * 0.050
+    _assert_near(mb0.volume, exp_vol_inch, 1.0e-7)
+    _assert_near(mb1.volume, exp_vol_mm, 1.0e-7)
+    # Verify exact physical meter AABBs (flange in INCH, pin in MM placed at (1,1,1) in = 0.0254 m)
+    _assert_near(mb0.solid.aabb_max.x, 2.0 * 0.0254, 1.0e-6)
+    _assert_near(mb0.solid.aabb_max.z, 1.0 * 0.0254, 1.0e-6)
+    _assert_near(mb1.solid.aabb_min.x, 0.0254, 1.0e-6)
+    _assert_near(mb1.solid.aabb_max.x, 0.0254 + 0.020, 1.0e-6)
+    _assert_near(mb1.solid.aabb_min.z, 0.0254, 1.0e-6)
+    _assert_near(mb1.solid.aabb_max.z, 0.0254 + 0.050, 1.0e-6)
+
+    print(
+        "[PASS] Test 10: Exotic STEP Surfaces + MAPPED_ITEM Instancing + Mixed-Unit Assembly"
+        + " (frust_vol=" + String(b_frust.volume)
+        + ", ocyl_vol=" + String(b_ocyl.volume)
+        + ", curv_vol=" + String(b_curv.volume)
+        + "; mapped=" + String(len(map_assy.bodies))
+        + ", m0_vol=" + String(m0.volume)
+        + ", m1_vol=" + String(m1.volume)
+        + "; mixed_inch_vol=" + String(mb0.volume)
+        + ", mixed_mm_vol=" + String(mb1.volume)
+        + ")"
+    )
+
+
 def main() raises:
     print("=== Flint v6 Engineer 3: HLR Blueprints, ShapeFix Healing & Commercial STEP ===")
     test_hlr_hollow_plate_and_svg()
@@ -1895,4 +2412,5 @@ def main() raises:
     test_curved_analytic_hlr_on_trimmed_brep()
     test_step_assembly_hole_order_multilevel_voids()
     test_curved_hlr_thin_wall_and_self_occlusion()
+    test_step_exotic_surfaces_mapped_item_and_mixed_units()
     print("=== ALL ENGINEER 3 TESTS PASSED ===")

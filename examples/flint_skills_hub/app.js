@@ -165,10 +165,10 @@ const LIVE_APPS = [
     name: "Flint Forma123",
     url: "https://flint-forma123.netlify.app",
     tag: "B-Rep · NURBS · GCS · MCP",
-    wasm: "45.9 KiB",
-    bundle: "208.1 KiB",
-    gpu: "4/4 GPU Kernels Live · T-Pipe G2 1.29e-7% · RMF Sweeps",
-    desc: "110% Pure-Mojo OpenCASCADE-parity CAD studio v6: dual Forma-Pipe & build123d AST (plate/loft/revolve/shell/cone/torus/helix), 3D picking/ruler/explode, continuous 2D GCS drag, 9-preset FeatureTree + exact Draft 5°, RMF sweeps/helices, coincident & void booleans, T-pipe G2 fillets, curved thick-shell, NAUO STEP→B-Rep, analytic curved HLR, 16-cmd CLI & MCP v3.",
+    wasm: "48.4 KiB",
+    bundle: "212.3 KiB",
+    gpu: "4/4 GPU Kernels Live · 10 Presets · T-Pipe G2 & RMF",
+    desc: "115% Pure-Mojo OpenCASCADE-parity CAD studio v6: dual Forma-Pipe & build123d AST, 10 presets incl. T-Pipe Viviani Saddle + G2 Fillet + Bishop RMF Sweep, 3D picking/ruler/explode, 2D GCS drag, coincident Cone/Torus/NURBS booleans, 3-way corner fillet chains, exotic STEP (Rev/Ext/Offset/MAPPED_ITEM/Mixed-Unit), analytic curved HLR, 16-cmd CLI & native-kernel MCP.",
     skill: "flint-3d-modeling",
   },
 ];
@@ -207,7 +207,7 @@ const BENCHMARKS = [
   { sys: "Flint Physika", kernel: "physika_gpu.mojo (Rigid + Fracture + Cloth + PBF)", metric: "3,840 elements · 30f GPU bake", parity: "0 pen/esc/mis · fluid err 0.0 m", wasm: "34.7 KiB", url: "https://flint-physika.netlify.app" },
   { sys: "Flint FLiTo", kernel: "flito_gpu.mojo (1/4-Step Flow + 3DGS + 32³ SDF)", metric: "2,048 tokens → 8,192 3DGS + 32³ SDF", parity: "1/4-step 0.0 err · op_ok 1.0", wasm: "24.2 KiB", url: "https://flint-flito.netlify.app" },
   { sys: "Flint Scene-Anything", kernel: "scene_anything_gpu.mojo (Tri + Plane + EV)", metric: "1,024 feats · 4,096 photo px", parity: "0.008 cm scale · 0 cls/EV err", wasm: "24.9 KiB", url: "https://flint-scene-anything.netlify.app" },
-  { sys: "Flint Forma123 v6", kernel: "brep_boolean_v6 + fillet + hlr + step_ap242 + 4/4 GPU", metric: "15/15 Bool+RMF+Void · T-Pipe G2 1.29e-7% · Curved HLR", parity: "0 open/nm · 4/4 GPU Live · NAUO STEP→B-Rep · 16-cmd CLI+CI", wasm: "45.9 KiB", url: "https://flint-forma123.netlify.app" },
+  { sys: "Flint Forma123 v6", kernel: "brep_boolean_v6 + fillet + hlr + step_ap242 + 4/4 GPU", metric: "16/16 Bool+RMF · 3-Way Corner Fillet · Exotic STEP", parity: "0 open/nm · 4/4 GPU Live · Native MCP Bridge · 16-cmd CLI+CI", wasm: "48.4 KiB", url: "https://flint-forma123.netlify.app" },
 ];
 
 class FlintSkillsHub {

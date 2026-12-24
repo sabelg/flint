@@ -570,12 +570,25 @@ def _fit_pcurve_for_curve_3d(
     var is_periodic_v = (not face.use_nurbs) and (
         face.analytic_surf.kind == SURFACE_TORUS
     )
+    var has_pole_u = (not face.use_nurbs) and (
+        face.analytic_surf.kind == SURFACE_CONE
+        or face.analytic_surf.kind == SURFACE_SPHERE
+    )
+    var first_singular = False
+    var last_singular = False
     for i in range(m):
         var frac = Float64(i) / Float64(m - 1)
         var t = dom.u + (dom.v - dom.u) * frac
         var p3 = curve_3d.eval_point(t)
         var uv = _project_point_on_face(face, p3, u_lo, u_hi, v_lo, v_hi)
-        if i > 0 and is_periodic_u:
+        if has_pole_u and (i == 0 or i == m - 1):
+            var dl = face.analytic_surf.frame.to_local_point(p3)
+            if dl.x * dl.x + dl.y * dl.y <= 1.0e-18:
+                if i == 0:
+                    first_singular = True
+                else:
+                    last_singular = True
+        if i > 0 and is_periodic_u and not (i == 1 and first_singular):
             # Maintain continuous unwrapped u along the curve
             var prev_u = pts[i - 1].u
             while uv.u - prev_u > GEOM_PI:
@@ -590,6 +603,11 @@ def _fit_pcurve_for_curve_3d(
                 uv.v += GEOM_TAU
         pts.append(uv)
         params.append(t)
+
+    if first_singular and m >= 2:
+        pts[0] = Vec2d(pts[1].u, pts[0].v)
+    if last_singular and m >= 2:
+        pts[m - 1] = Vec2d(pts[m - 2].u, pts[m - 1].v)
 
     # Ensure unwrapped periodic curve midpoint lands inside [u_lo, u_hi] (and [v_lo, v_hi] for Torus)
     if is_periodic_u and m > 0:
@@ -5638,6 +5656,199 @@ def _collect_face_boundary_paves(
             _collect_edge_pave(edges_table[oe_id], p1, v1, paves)
 
 
+def _check_face_overlap_coincident_one_way(
+    src: TrimmedFace,
+    dst: TrimmedFace,
+    ov_min: Vec3d,
+    ov_max: Vec3d,
+    tol: Float64,
+) -> Bool:
+    var uvbs = _face_uv_bounds(src)
+    var su0 = uvbs[0].u; var sv0 = uvbs[0].v
+    var su1 = uvbs[1].u; var sv1 = uvbs[1].v
+    var uvbd = _face_uv_bounds(dst)
+    var du0 = uvbd[0].u; var dv0 = uvbd[0].v
+    var du1 = uvbd[1].u; var dv1 = uvbd[1].v
+    var pad = max(tol, 1.0e-4)
+
+    # Locate the UV sub-box of `src` lying inside the 3D overlap AABB
+    var ou0 = 1.0e300; var ou1 = -1.0e300
+    var ov0 = 1.0e300; var ov1 = -1.0e300
+    var n_scan = 13
+    for iu in range(n_scan):
+        var u = su0 + (su1 - su0) * (Float64(iu) / Float64(n_scan - 1))
+        for iv in range(n_scan):
+            var v = sv0 + (sv1 - sv0) * (Float64(iv) / Float64(n_scan - 1))
+            if not _face_uv_contains_tol(src, Vec2d(u, v), su0, su1, sv0, sv1):
+                continue
+            var p = src.eval_point(u, v)
+            if (
+                p.x >= ov_min.x - pad and p.x <= ov_max.x + pad
+                and p.y >= ov_min.y - pad and p.y <= ov_max.y + pad
+                and p.z >= ov_min.z - pad and p.z <= ov_max.z + pad
+            ):
+                if u < ou0: ou0 = u
+                if u > ou1: ou1 = u
+                if v < ov0: ov0 = v
+                if v > ov1: ov1 = v
+
+    # Also project `dst` outer-loop vertices onto `src` to capture narrow overlaps accurately
+    for ci in range(len(dst.outer_loop.coedges)):
+        var ce = dst.outer_loop.coedges[ci].copy()
+        var p_end = ce.curve_3d.eval_point(ce.t0)
+        if (
+            p_end.x >= ov_min.x - pad and p_end.x <= ov_max.x + pad
+            and p_end.y >= ov_min.y - pad and p_end.y <= ov_max.y + pad
+            and p_end.z >= ov_min.z - pad and p_end.z <= ov_max.z + pad
+        ):
+            var uv_s = _project_point_on_face(src, p_end, su0, su1, sv0, sv1)
+            if (
+                vec3d_dist(p_end, src.eval_point(uv_s.u, uv_s.v)) <= tol
+                and _face_uv_contains_tol(src, uv_s, su0, su1, sv0, sv1)
+            ):
+                if uv_s.u < ou0: ou0 = uv_s.u
+                if uv_s.u > ou1: ou1 = uv_s.u
+                if uv_s.v < ov0: ov0 = uv_s.v
+                if uv_s.v > ov1: ov1 = uv_s.v
+
+    if ou1 - ou0 <= 1.0e-5 or ov1 - ov0 <= 1.0e-5:
+        return False
+
+    # Check 3x3 interior UV points of `src` in the overlapping region against `dst`
+    var fracs = Array[Float64, 3](fill=0.0)
+    fracs[0] = 0.25
+    fracs[1] = 0.50
+    fracs[2] = 0.75
+    var tested = 0
+    for iu in range(3):
+        var u = ou0 + (ou1 - ou0) * fracs[iu]
+        for iv in range(3):
+            var v = ov0 + (ov1 - ov0) * fracs[iv]
+            if not _face_uv_contains_tol(src, Vec2d(u, v), su0, su1, sv0, sv1):
+                continue
+            var ev_s = src.eval_d2(u, v)
+            var p = ev_s.p
+            if (
+                p.x < ov_min.x - pad or p.x > ov_max.x + pad
+                or p.y < ov_min.y - pad or p.y > ov_max.y + pad
+                or p.z < ov_min.z - pad or p.z > ov_max.z + pad
+            ):
+                continue
+            var uv_d = _project_point_on_face(dst, p, du0, du1, dv0, dv1)
+            var ev_d = dst.eval_d2(uv_d.u, uv_d.v)
+            if vec3d_dist(p, ev_d.p) > tol:
+                return False
+            if abs(ev_s.normal.dot(ev_d.normal)) <= 0.999:
+                return False
+            tested += 1
+
+    return tested >= 1
+
+
+def _nurbs_faces_are_coincident(
+    fa: TrimmedFace, fb: TrimmedFace, tol: Float64 = 1.0e-4
+) -> Bool:
+    """Detect coincident NURBS (or NURBS-vs-analytic) trimmed faces via symmetric 3x3 overlap projection."""
+    var bba = _compute_face_aabb(fa)
+    var bbb = _compute_face_aabb(fb)
+    if not bba.overlaps(bbb, tol):
+        return False
+    var ov_min = Vec3d(
+        max(bba.min_pt.x, bbb.min_pt.x),
+        max(bba.min_pt.y, bbb.min_pt.y),
+        max(bba.min_pt.z, bbb.min_pt.z),
+    )
+    var ov_max = Vec3d(
+        min(bba.max_pt.x, bbb.max_pt.x),
+        min(bba.max_pt.y, bbb.max_pt.y),
+        min(bba.max_pt.z, bbb.max_pt.z),
+    )
+    if not _check_face_overlap_coincident_one_way(fa, fb, ov_min, ov_max, tol):
+        return False
+    if not _check_face_overlap_coincident_one_way(fb, fa, ov_min, ov_max, tol):
+        return False
+    return True
+
+
+def _find_nurbs_clamped_domain_crossings(
+    c3: NurbsCurve3D,
+    t_lo: Float64,
+    t_hi: Float64,
+    dst_face: TrimmedFace,
+    du0: Float64,
+    du1: Float64,
+    dv0: Float64,
+    dv1: Float64,
+    edges_table: List[TopoCurveEdge],
+    mut breaks: List[Float64],
+):
+    """Detect exact entry/exit breaks where curve `c3` crosses a NURBS face's clamped UV boundary."""
+    if not dst_face.use_nurbs:
+        return
+    var bnd_eids = List[Int]()
+    for ci in range(len(dst_face.outer_loop.coedges)):
+        var eid = dst_face.outer_loop.coedges[ci].edge_id
+        if not edges_table[eid].is_degenerate:
+            bnd_eids.append(eid)
+    for hi in range(len(dst_face.inner_loops)):
+        for ci in range(len(dst_face.inner_loops[hi].coedges)):
+            var eid = dst_face.inner_loops[hi].coedges[ci].edge_id
+            if not edges_table[eid].is_degenerate:
+                bnd_eids.append(eid)
+    if len(bnd_eids) == 0:
+        return
+
+    var n_s = 64
+    var surf_tol = 2.0e-4
+    var prev_t = t_lo
+    var prev_p = c3.eval_point(prev_t)
+    var prev_uv = _project_point_on_face(dst_face, prev_p, du0, du1, dv0, dv1)
+    var prev_in = vec3d_dist(prev_p, dst_face.eval_point(prev_uv.u, prev_uv.v)) <= surf_tol
+
+    for s in range(1, n_s + 1):
+        var cur_t = t_lo + (t_hi - t_lo) * (Float64(s) / Float64(n_s))
+        var cur_p = c3.eval_point(cur_t)
+        var cur_uv = _project_point_on_face(dst_face, cur_p, du0, du1, dv0, dv1)
+        var cur_in = vec3d_dist(cur_p, dst_face.eval_point(cur_uv.u, cur_uv.v)) <= surf_tol
+        if cur_in != prev_in:
+            var mid_p = c3.eval_point(0.5 * (prev_t + cur_t))
+            var best_eid = -1
+            var best_ed = 1.0e300
+            for bi in range(len(bnd_eids)):
+                var eid = bnd_eids[bi]
+                var d = edges_table[eid].curve_3d.project_point(mid_p).dist
+                if d < best_ed:
+                    best_ed = d
+                    best_eid = eid
+            if best_eid >= 0:
+                var bnd_crv = edges_table[best_eid].curve_3d.copy()
+                var la = prev_t
+                var lb = cur_t
+                var phi = 0.6180339887498949
+                var x1 = lb - phi * (lb - la)
+                var x2 = la + phi * (lb - la)
+                var f1 = bnd_crv.project_point(c3.eval_point(x1)).dist
+                var f2 = bnd_crv.project_point(c3.eval_point(x2)).dist
+                for _ in range(40):
+                    if f1 < f2:
+                        lb = x2
+                        x2 = x1
+                        f2 = f1
+                        x1 = lb - phi * (lb - la)
+                        f1 = bnd_crv.project_point(c3.eval_point(x1)).dist
+                    else:
+                        la = x1
+                        x1 = x2
+                        f1 = f2
+                        x2 = la + phi * (lb - la)
+                        f2 = bnd_crv.project_point(c3.eval_point(x2)).dist
+                var t_star = 0.5 * (la + lb)
+                if bnd_crv.project_point(c3.eval_point(t_star)).dist <= 2.0e-4:
+                    breaks.append(t_star)
+        prev_t = cur_t
+        prev_in = cur_in
+
+
 def _imprint_coedges_onto_coincident_face(
     src_face: TrimmedFace,
     dst_face: TrimmedFace,
@@ -5694,6 +5905,10 @@ def _imprint_coedges_onto_coincident_face(
         _find_boundary_crossings_on_face(
             crv_wrap, t_lo, t_hi, dst_face, du0, du1, dv0, dv1, breaks
         )
+        if dst_face.use_nurbs:
+            _find_nurbs_clamped_domain_crossings(
+                c3, t_lo, t_hi, dst_face, du0, du1, dv0, dv1, work.edges, breaks
+            )
         for dv_i in range(len(dst_verts)):
             var proj = c3.project_point(dst_verts[dv_i])
             if proj.dist <= 2.0e-4 and proj.u > t_lo + 1.0e-5 and proj.u < t_hi - 1.0e-5:
@@ -5749,15 +5964,21 @@ def _imprint_coedges_onto_coincident_face(
                 var pm1 = c3.eval_point(0.5 * (tm + tb))
                 _collect_face_boundary_paves(dst_face, work.edges, p0, v0, pm, vm, paves)
                 if not _point_on_face_boundary_3d(dst_face, work.edges, pm0, 2.0e-4):
-                    if not _has_duplicate_face_ssi(ssi_on_dst[dst_fi], p0, pm, pm0, 5.0e-4):
-                        var sub_a = _subcurve_3d(c3, ta, tm)
+                    var sub_a = _subcurve_3d(c3, ta, tm)
+                    if (
+                        not _has_duplicate_face_ssi(ssi_on_dst[dst_fi], p0, pm, pm0, 5.0e-4)
+                        and not _curve_covered_by_face_ssi(ssi_on_dst[dst_fi], sub_a, 5.0e-4)
+                    ):
                         var pc_a = _fit_pcurve_for_curve_3d(dst_face, sub_a, du0, du1, 25, dv0, dv1)
                         var eid_a = work.add_edge(v0, vm, sub_a, False)
                         ssi_on_dst[dst_fi].append(_FaceSSIEdge(eid_a, v0, vm, sub_a, pc_a))
                         ssi_curves_found += 1
                 if not _point_on_face_boundary_3d(dst_face, work.edges, pm1, 2.0e-4):
-                    if not _has_duplicate_face_ssi(ssi_on_dst[dst_fi], pm, p0, pm1, 5.0e-4):
-                        var sub_b = _subcurve_3d(c3, tm, tb)
+                    var sub_b = _subcurve_3d(c3, tm, tb)
+                    if (
+                        not _has_duplicate_face_ssi(ssi_on_dst[dst_fi], pm, p0, pm1, 5.0e-4)
+                        and not _curve_covered_by_face_ssi(ssi_on_dst[dst_fi], sub_b, 5.0e-4)
+                    ):
                         var pc_b = _fit_pcurve_for_curve_3d(dst_face, sub_b, du0, du1, 25, dv0, dv1)
                         var eid_b = work.add_edge(vm, v0, sub_b, False)
                         ssi_on_dst[dst_fi].append(_FaceSSIEdge(eid_b, vm, v0, sub_b, pc_b))
@@ -5777,14 +5998,18 @@ def _imprint_coedges_onto_coincident_face(
             if _point_on_face_boundary_3d(dst_face, work.edges, pm, 2.0e-4):
                 continue
 
-            if _has_duplicate_face_ssi(ssi_on_dst[dst_fi], p0, p1, pm, 5.0e-4):
-                continue
-
             var sub_c3: NurbsCurve3D
             if abs(ta - t_lo) <= 1.0e-9 and abs(tb - t_hi) <= 1.0e-9:
                 sub_c3 = c3.copy()
             else:
                 sub_c3 = _subcurve_3d(c3, ta, tb)
+
+            if (
+                _has_duplicate_face_ssi(ssi_on_dst[dst_fi], p0, p1, pm, 5.0e-4)
+                or _curve_covered_by_face_ssi(ssi_on_dst[dst_fi], sub_c3, 5.0e-4)
+            ):
+                continue
+
             var pc_dst = _fit_pcurve_for_curve_3d(dst_face, sub_c3, du0, du1, 25, dv0, dv1)
             var new_eid = work.add_edge(v0, v1, sub_c3, False)
             ssi_on_dst[dst_fi].append(_FaceSSIEdge(new_eid, v0, v1, sub_c3, pc_dst))
@@ -5873,7 +6098,35 @@ def brep_boolean_curved(
     var ssi_curves_found = 0
     var max_ssi_residual: Float64 = 0.0
 
+    # Pass 2a: Detect & imprint all coincident analytic (Plane/Sphere/Cyl/Cone/Torus) and NURBS face pairs first
+    # so exact B-Rep boundary edges are recorded before non-coincident SSI runs on adjacent boundary contacts.
+    var pair_done = List[Bool](length=len(cand_a), fill=False)
     for pi in range(len(cand_a)):
+        var fi = cand_a[pi]
+        var fj = cand_b[pi]
+        var fa = faces_a[fi].copy()
+        var fb = faces_b[fj].copy()
+        var is_coinc = False
+        if not fa.use_nurbs and not fb.use_nurbs:
+            if fa.analytic_surf.kind == fb.analytic_surf.kind:
+                var coinc_res = intersect_analytic_surfaces(
+                    fa.analytic_surf, fb.analytic_surf, 1.0e-9
+                )
+                if coinc_res.coincident:
+                    is_coinc = True
+        else:
+            if _nurbs_faces_are_coincident(fa, fb, 1.0e-4):
+                is_coinc = True
+        if is_coinc:
+            _imprint_coincident_face_pair(
+                fa, fi, fb, fj, work, ssi_on_a, ssi_on_b, paves, ssi_curves_found
+            )
+            pair_done[pi] = True
+
+    # Pass 2b: Exact Analytic & NURBS SSI for all remaining non-coincident face pairs
+    for pi in range(len(cand_a)):
+        if pair_done[pi]:
+            continue
         var fi = cand_a[pi]
         var fj = cand_b[pi]
         var fa = faces_a[fi].copy()

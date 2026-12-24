@@ -633,7 +633,7 @@ def _build_preset(mut s: Forma123State):
             _add_prism_annulus(s, 0.0, height + gap_m, height + gap_m + Float32(0.30) * p1, 0.0, Float32(0.58) * p0, Float32(0.24) * p0, 28, 0.04, 0.92, 0.68, 0.26, 0.94, 0.18, 1)
         s.euler_genus = 0
 
-    else:
+    elif ds == 7:
         # Preset 7: Trimmed Bicubic NURBS Saddle + Analytic Cylinder + Exact 3D Viviani SSI Curve
         var span = Float32(1.75) * p0
         var amp = Float32(0.52) * p1
@@ -674,6 +674,101 @@ def _build_preset(mut s: Forma123State):
                 var sy1 = Float32(1.06) + amp * (su1 * su1 - sv1 * sv1)
                 _push_edge(s, sx0, sy0, sz0, sx1, sy1, sz1, 1.0, 0.82, 0.18, 1.0)
         s.euler_genus = 1 if fstep >= 3 else 0
+
+    else:
+        # Preset 9: Exact Curved T-Pipe Viviani Saddle + G2 Rolling-Ball Fillet Collar + Bishop RMF S-Bend Pipe
+        var r1 = Float32(0.76) * p0
+        var h1 = Float32(2.35) * p1
+        var r2 = min(r1 * Float32(0.72), Float32(0.48) * p0)
+        var r_fil = min(Float32(0.28), Float32(0.18) * p2)
+        var y_mid = h1 * Float32(0.48)
+        # Step 1: Main vertical steel manifold cylinder (hollow)
+        _add_prism_annulus(s, 0.0, 0.0, h1, 0.0, r1, r1 * Float32(0.72), 32, 0.04, 0.64, 0.74, 0.86, 0.92, 0.20, 0)
+        # Step 2: Perpendicular +X copper branch cylinder starting cleanly on the exact 3D Viviani saddle!
+        if fstep >= 2:
+            var x_end = r1 + Float32(1.25) * p0
+            var nb = 28
+            for i in range(nb):
+                var a0 = CAD_TAU * Float32(i) / Float32(nb)
+                var a1 = CAD_TAU * Float32((i + 1) % nb) / Float32(nb)
+                var y0 = y_mid + cos(a0) * r2; var z0 = sin(a0) * r2
+                var y1 = y_mid + cos(a1) * r2; var z1 = sin(a1) * r2
+                var x0 = sqrt(max(Float32(0.01), r1 * r1 - z0 * z0))
+                var x1 = sqrt(max(Float32(0.01), r1 * r1 - z1 * z1))
+                # Outer branch wall trimmed directly to the Viviani saddle curve (outward CCW winding)!
+                _add_quad(s, x0, y0, z0, x1, y1, z1, x_end, y1, z1, x_end, y0, z0, 0.90, 0.54, 0.34, 0.94, 0.20, 1)
+                # Inner branch bore (inward normal toward branch axis) + end flange ring (+X outward)
+                var ri2 = r2 * Float32(0.72)
+                var iy0 = y_mid + cos(a0) * ri2; var iz0 = sin(a0) * ri2
+                var iy1 = y_mid + cos(a1) * ri2; var iz1 = sin(a1) * ri2
+                var ix0 = sqrt(max(Float32(0.01), r1 * r1 - iz0 * iz0))
+                var ix1 = sqrt(max(Float32(0.01), r1 * r1 - iz1 * iz1))
+                _add_quad(s, ix0, iy0, iz0, x_end, iy0, iz0, x_end, iy1, iz1, ix1, iy1, iz1, 0.78, 0.44, 0.28, 0.92, 0.24, 1)
+                _add_quad(s, x_end, y0, z0, x_end, y1, z1, x_end, iy1, iz1, x_end, iy0, iz0, 0.90, 0.54, 0.34, 0.94, 0.20, 1)
+                # Glowing amber-gold exact 3D Viviani Saddle SSI curve!
+                _push_edge(s, x0 + 0.012, y0, z0, x1 + 0.012, y1, z1, 1.0, 0.84, 0.20, 1.0)
+                _push_edge(s, x_end, y0, z0, x_end, y1, z1, 0.08, 0.14, 0.22, 0.55)
+        # Step 3: Smooth Class-A G2 Rolling-Ball Viviani Saddle Fillet Collar blending main & branch pipes!
+        if fstep >= 3:
+            var nb = 28; var nv = 6
+            for i in range(nb):
+                var a0 = CAD_TAU * Float32(i) / Float32(nb)
+                var a1 = CAD_TAU * Float32((i + 1) % nb) / Float32(nb)
+                var ca0 = cos(a0); var sa0 = sin(a0)
+                var ca1 = cos(a1); var sa1 = sin(a1)
+                for iv in range(nv):
+                    var t0 = Float32(iv) / Float32(nv)
+                    var t1 = Float32(iv + 1) / Float32(nv)
+                    # Circular quarter-arc rolling-ball profile (1 - cos(theta), 1 - sin(theta))
+                    var ang0 = t0 * CAD_PI * Float32(0.5); var ang1 = t1 * CAD_PI * Float32(0.5)
+                    var dr0 = r_fil * (Float32(1.0) - sin(ang0)); var dx0 = r_fil * (Float32(1.0) - cos(ang0))
+                    var dr1 = r_fil * (Float32(1.0) - sin(ang1)); var dx1 = r_fil * (Float32(1.0) - cos(ang1))
+                    var rr0 = r2 + dr0; var rr1 = r2 + dr1
+                    var z00 = sa0 * rr0; var y00 = y_mid + ca0 * rr0
+                    var z10 = sa1 * rr0; var y10 = y_mid + ca1 * rr0
+                    var z01 = sa0 * rr1; var y01 = y_mid + ca0 * rr1
+                    var z11 = sa1 * rr1; var y11 = y_mid + ca1 * rr1
+                    var x00 = sqrt(max(Float32(0.01), r1 * r1 - min(r1 * r1 * Float32(0.95), z00 * z00))) + dx0
+                    var x10 = sqrt(max(Float32(0.01), r1 * r1 - min(r1 * r1 * Float32(0.95), z10 * z10))) + dx0
+                    var x01 = sqrt(max(Float32(0.01), r1 * r1 - min(r1 * r1 * Float32(0.95), z01 * z01))) + dx1
+                    var x11 = sqrt(max(Float32(0.01), r1 * r1 - min(r1 * r1 * Float32(0.95), z11 * z11))) + dx1
+                    _add_quad(s, x00, y00, z00, x10, y10, z10, x11, y11, z11, x01, y01, z01, 0.22, 0.80, 0.88, 0.90, 0.16, 2)
+        # Step 4: Bishop RMF S-Bend Swept Brass Manifold Pipe rising from top of main pipe (`| on(main) + gap_m`)
+        if fstep >= 4:
+            var y_sw0 = h1 + gap_m
+            var sw_h = Float32(1.15) * p1
+            var sw_dx = Float32(0.85) * p0
+            var r_tb = r1 * Float32(0.46)
+            var ns = 20; var nt = 16
+            for iseg in range(ns):
+                var t0 = Float32(iseg) / Float32(ns); var t1 = Float32(iseg + 1) / Float32(ns)
+                # Smooth cubic Hermite S-bend spine with vertical start/end tangents
+                var s0 = t0 * t0 * (Float32(3.0) - Float32(2.0) * t0)
+                var s1 = t1 * t1 * (Float32(3.0) - Float32(2.0) * t1)
+                var ds0 = Float32(6.0) * t0 * (Float32(1.0) - t0)
+                var ds1 = Float32(6.0) * t1 * (Float32(1.0) - t1)
+                var cx0 = -sw_dx * s0; var cy0 = y_sw0 + sw_h * t0
+                var cx1 = -sw_dx * s1; var cy1 = y_sw0 + sw_h * t1
+                # Twist-free RMF normal in XY plane perpendicular to tangent (-sw_dx*ds, sw_h)
+                var tx0 = -sw_dx * ds0; var ty0 = sw_h; var tl0 = sqrt(tx0 * tx0 + ty0 * ty0)
+                var tx1 = -sw_dx * ds1; var ty1 = sw_h; var tl1 = sqrt(tx1 * tx1 + ty1 * ty1)
+                var nx0 = ty0 / tl0; var ny0 = -tx0 / tl0
+                var nx1 = ty1 / tl1; var ny1 = -tx1 / tl1
+                for it in range(nt):
+                    var p0a = CAD_TAU * Float32(it) / Float32(nt)
+                    var p1a = CAD_TAU * Float32((it + 1) % nt) / Float32(nt)
+                    var c0a = cos(p0a) * r_tb; var s0a = sin(p0a) * r_tb
+                    var c1a = cos(p1a) * r_tb; var s1a = sin(p1a) * r_tb
+                    _add_quad(
+                        s,
+                        cx0 + nx0 * c0a, cy0 + ny0 * c0a, s0a,
+                        cx1 + nx1 * c0a, cy1 + ny1 * c0a, s0a,
+                        cx1 + nx1 * c1a, cy1 + ny1 * c1a, s1a,
+                        cx0 + nx0 * c1a, cy0 + ny0 * c1a, s1a,
+                        0.90, 0.70, 0.28, 0.94, 0.18, 3,
+                    )
+            _add_prism_annulus(s, -sw_dx, y_sw0 + sw_h, y_sw0 + sw_h + Float32(0.16), 0.0, r_tb * Float32(1.45), r_tb * Float32(0.72), 24, 0.03, 0.76, 0.80, 0.88, 0.94, 0.20, 3)
+        s.euler_genus = 2 if fstep >= 2 else 1
 
     # Compute exact pairwise 3D clearance & Forma contact graph across all parts
     _finalize_lint_and_section(s)

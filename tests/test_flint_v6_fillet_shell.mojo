@@ -7,6 +7,7 @@ from std.testing import assert_equal, assert_true
 from flint.core.math import Vec2, Vec3
 from flint.procedural.brep import (
     BRepSolid,
+    SURFACE_CONE,
     SURFACE_CYLINDER,
     SURFACE_PLANE,
     Vec3d,
@@ -22,7 +23,9 @@ from flint.procedural.brep_boolean_v6 import (
     make_trimmed_box,
     make_trimmed_cone,
     make_trimmed_cylinder,
+    make_trimmed_extrude,
     make_trimmed_nurbs_slab,
+    make_trimmed_sphere,
     tessellate_trimmed_brep_watertight,
 )
 from flint.procedural.brep_query import brep_measure, brep_validate
@@ -33,6 +36,7 @@ from flint.procedural.fillet_rolling_ball import (
     TrimmedFilletReport,
     build_fillet_g1_nurbs,
     build_fillet_g2_nurbs,
+    fillet_trimmed_edge_chain_v6,
     fillet_trimmed_edge_v6,
     march_rolling_ball_fillet,
     measure_continuity_g0_g1_g2,
@@ -910,15 +914,18 @@ def test_r5_cone_parallel_shell_bored_box_and_fillet_guards() raises:
     assert_true(not rep_disj.success)
     assert_true(rep_disj.error_msg.byte_length() > 0)
 
-    # 2. Adjacent unsupported Plane-Plane pair on Box
+    # 2. Invalid radius <= 0 and oversized radius >= face span on adjacent Box faces
     var adj_b = -1
     for fi in range(1, len(box.faces)):
         if fi != disj_b:
             adj_b = fi
             break
-    var rep_unsup = fillet_trimmed_edge_v6(box, disj_a, adj_b, 0.1)
-    assert_true(not rep_unsup.success)
-    assert_true(rep_unsup.error_msg.byte_length() > 0)
+    var rep_neg_r = fillet_trimmed_edge_v6(box, disj_a, adj_b, -0.05)
+    assert_true(not rep_neg_r.success)
+    assert_true(rep_neg_r.error_msg.byte_length() > 0)
+    var rep_big_r = fillet_trimmed_edge_v6(box, disj_a, adj_b, 2.5)
+    assert_true(not rep_big_r.success)
+    assert_true(rep_big_r.error_msg.byte_length() > 0)
 
     # 3. Disjoint Box side face (+X) vs inner bore Cylinder on `bored_box`
     var side_x_idx = -1
@@ -949,6 +956,12 @@ def test_r5_cone_parallel_shell_bored_box_and_fillet_guards() raises:
     assert_true(not rep_oob.success)
     assert_true(rep_oob.error_msg.byte_length() > 0)
 
+    # 5. Unsupported surface pair (adjacent Sphere-Sphere lunes)
+    var sph = make_trimmed_sphere(Vec3d(0.0, 0.0, 0.0), 1.0)
+    var rep_unsup_sph = fillet_trimmed_edge_v6(sph, 0, 1, 0.1)
+    assert_true(not rep_unsup_sph.success)
+    assert_true(rep_unsup_sph.error_msg.byte_length() > 0)
+
     print(
         "[PASS] Test 10 R5 hardening | 45-deg cone shell V=",
         rep_cone.volume,
@@ -964,7 +977,183 @@ def test_r5_cone_parallel_shell_bored_box_and_fillet_guards() raises:
         bored_rel_err,
         " open=",
         rep_bored.open_edges,
-        " | fillet failure guards=4/4 rejected cleanly",
+        " | fillet failure guards=6/6 rejected cleanly",
+    )
+
+
+def test_fillet_general_pairs_and_corner_chain() raises:
+    """Test 11: Plane-Plane (box + oblique), Plane-Cone frustum, Plane-NURBS saddle, and 3-edge corner chain."""
+    # --- (a) Plane-Plane Box edge fillet (orthogonal 90 deg) + Oblique dihedral prism ---
+    var box = make_trimmed_box(Vec3d(-1.0, -1.0, -1.0), Vec3d(1.0, 1.0, 1.0))
+    var top_fi = -1
+    var px_fi = -1
+    var py_fi = -1
+    for fi in range(len(box.faces)):
+        var n = box.faces[fi].eval_d2(0.0, 0.0).normal
+        if n.z > 0.9:
+            top_fi = fi
+        elif n.x > 0.9:
+            px_fi = fi
+        elif n.y > 0.9:
+            py_fi = fi
+    assert_true(top_fi >= 0 and px_fi >= 0 and py_fi >= 0)
+
+    var r_pp = 0.25
+    var rep_pp = fillet_trimmed_edge_v6(box, top_fi, px_fi, r_pp, 33, 9)
+    assert_true(rep_pp.success)
+    assert_true(rep_pp.used_gpu)
+    assert_true(rep_pp.gpu_max_diff < 1.0e-4)
+    assert_true(rep_pp.max_g0 < 1.0e-9)
+    assert_true(rep_pp.max_g1_deg < 1.0e-4)
+    assert_true(rep_pp.max_g2_pct < 1.0e-6)
+    assert_equal(rep_pp.open_edges, 0)
+    assert_equal(rep_pp.non_manifold, 0)
+
+    var v_pp_exact = 8.0 - (1.0 - _PI * 0.25) * r_pp * r_pp * 2.0
+    var pp_rel_err = abs(rep_pp.volume - v_pp_exact) / v_pp_exact
+    assert_true(pp_rel_err < 0.005)
+
+    # Oblique dihedral trapezoidal prism (side faces meet at acute/obtuse dihedral angles)
+    var trap_prof = List[UVVec2d]()
+    trap_prof.append(UVVec2d(-1.5, -1.0))
+    trap_prof.append(UVVec2d(1.5, -1.0))
+    trap_prof.append(UVVec2d(0.8, 1.0))
+    trap_prof.append(UVVec2d(-0.8, 1.0))
+    var prism = make_trimmed_extrude(trap_prof, 2.0)
+    var m_prism_orig = tessellate_trimmed_brep_watertight(prism, 0.01)
+    # Find two adjacent slanted vertical side walls (oblique dihedral angle!)
+    var side_a = -1
+    var side_b = -1
+    for fi in range(len(prism.faces)):
+        var nf_a = prism.faces[fi].eval_d2(0.0, 0.0).normal
+        if abs(nf_a.z) > 0.5:
+            continue
+        for fj in range(fi + 1, len(prism.faces)):
+            var nf_b = prism.faces[fj].eval_d2(0.0, 0.0).normal
+            if abs(nf_b.z) > 0.5:
+                continue
+            var d = abs(nf_a.dot(nf_b))
+            if d > 0.1 and d < 0.9:
+                side_a = fi
+                side_b = fj
+                break
+        if side_a >= 0:
+            break
+    assert_true(side_a >= 0 and side_b >= 0)
+    var rep_oblique = fillet_trimmed_edge_v6(prism, side_a, side_b, 0.2, 33, 9)
+    assert_true(rep_oblique.success)
+    assert_true(rep_oblique.used_gpu)
+    assert_true(rep_oblique.max_g2_pct < 1.0e-6)
+    assert_equal(rep_oblique.open_edges, 0)
+    assert_equal(rep_oblique.non_manifold, 0)
+    assert_true(rep_oblique.volume > 0.0 and rep_oblique.volume < m_prism_orig.volume)
+
+    # --- (b) Plane-Cone Frustum rim fillet & Plane-NURBS Saddle edge fillet ---
+    var frustum = make_trimmed_cone(Vec3d(0.0, 0.0, 0.0), Vec3d(0.0, 0.0, 1.0), 1.5, 1.0, 0.5)
+    var m_frust_orig = tessellate_trimmed_brep_watertight(frustum, 0.01)
+    var cone_wall_fi = -1
+    var cone_top_fi = -1
+    for fi in range(len(frustum.faces)):
+        ref f = frustum.faces[fi]
+        if f.use_nurbs:
+            continue
+        if f.analytic_surf.kind == SURFACE_CONE and cone_wall_fi < 0:
+            cone_wall_fi = fi
+        elif f.analytic_surf.kind == SURFACE_PLANE and f.eval_d2(0.0, 0.0).normal.z > 0.9:
+            cone_top_fi = fi
+    assert_true(cone_wall_fi >= 0 and cone_top_fi >= 0)
+
+    var rep_cone = fillet_trimmed_edge_v6(frustum, cone_top_fi, cone_wall_fi, 0.15, 49, 9)
+    assert_true(rep_cone.success)
+    assert_true(rep_cone.used_gpu)
+    assert_true(rep_cone.gpu_max_diff < 1.0e-4)
+    assert_true(rep_cone.max_g0 < 1.0e-9)
+    assert_true(rep_cone.max_g1_deg < 1.0e-4)
+    assert_true(rep_cone.max_g2_pct < 1.0e-5)
+    assert_equal(rep_cone.open_edges, 0)
+    assert_equal(rep_cone.non_manifold, 0)
+    assert_true(rep_cone.volume > 0.0 and rep_cone.volume < m_frust_orig.volume)
+
+    # Plane-NURBS curved edge on `make_trimmed_nurbs_slab`
+    var slab = make_trimmed_nurbs_slab(UVVec2d(-1.0, -1.0), UVVec2d(1.0, 1.0), -1.0, 1.0, 0.25)
+    var m_slab_orig = tessellate_trimmed_brep_watertight(slab, 0.01)
+    # face 1 = slab:top_nurbs (curved saddle), face 2 = slab:wall0 (planar -Y wall)
+    var rep_pn = fillet_trimmed_edge_v6(slab, 2, 1, 0.20, 41, 9)
+    assert_true(rep_pn.success)
+    assert_true(rep_pn.used_gpu)
+    assert_true(rep_pn.gpu_max_diff < 1.0e-4)
+    assert_true(rep_pn.max_g0 < 1.0e-6)
+    assert_true(rep_pn.max_g1_deg < 1.0e-2)
+    assert_true(rep_pn.max_g2_pct < 1.0e-4)
+    assert_equal(rep_pn.open_edges, 0)
+    assert_equal(rep_pn.non_manifold, 0)
+    assert_true(rep_pn.volume > 0.0 and rep_pn.volume < m_slab_orig.volume)
+
+    # --- (c) `fillet_trimmed_edge_chain_v6` 3-Edge Corner Chain + Setback Corner Blend ---
+    var r_ch = 0.25
+    var chain_pairs = List[Tuple[Int, Int]]()
+    chain_pairs.append((top_fi, px_fi))
+    chain_pairs.append((top_fi, py_fi))
+    chain_pairs.append((px_fi, py_fi))
+
+    var rep_ch = fillet_trimmed_edge_chain_v6(box, chain_pairs, r_ch, 33)
+    assert_true(rep_ch.success)
+    assert_true(rep_ch.used_gpu)
+    assert_true(rep_ch.gpu_max_diff < 1.0e-4)
+    assert_true(rep_ch.max_g0 < 1.0e-9)
+    assert_true(rep_ch.max_g1_deg < 1.0e-4)
+    assert_true(rep_ch.max_g2_pct < 1.0e-5)
+    assert_equal(rep_ch.open_edges, 0)
+    assert_equal(rep_ch.non_manifold, 0)
+
+    # Exact analytical volume for 3 concurrent edges of length L=2.0 meeting at 1 spherical octant corner:
+    # V = L^3 - 3 * (1 - pi/4) * r^2 * (L - r) - (1 - pi/6) * r^3
+    var v_ch_exact = (
+        8.0
+        - 3.0 * (1.0 - _PI * 0.25) * r_ch * r_ch * (2.0 - r_ch)
+        - (1.0 - _PI / 6.0) * r_ch * r_ch * r_ch
+    )
+    var ch_rel_err = abs(rep_ch.volume - v_ch_exact) / v_ch_exact
+    assert_true(ch_rel_err < 0.005)
+
+    print(
+        "[PASS] Test 11 general fillets & 3-way corner chain | Plane-Plane V=",
+        rep_pp.volume,
+        " (exact=",
+        v_pp_exact,
+        ", rel_err=",
+        pp_rel_err,
+        ", G2_%=",
+        rep_pp.max_g2_pct,
+        ") | Oblique open=",
+        rep_oblique.open_edges,
+        " G2_%=",
+        rep_oblique.max_g2_pct,
+        " | Plane-Cone V=",
+        rep_cone.volume,
+        " G2_%=",
+        rep_cone.max_g2_pct,
+        " open=",
+        rep_cone.open_edges,
+        " | Plane-NURBS V=",
+        rep_pn.volume,
+        " G2_%=",
+        rep_pn.max_g2_pct,
+        " open=",
+        rep_pn.open_edges,
+        " | 3-Corner Chain V=",
+        rep_ch.volume,
+        " (exact=",
+        v_ch_exact,
+        ", rel_err=",
+        ch_rel_err,
+        ", G2_%=",
+        rep_ch.max_g2_pct,
+        ", open=",
+        rep_ch.open_edges,
+        ", GPU=",
+        rep_ch.used_gpu,
+        ")",
     )
 
 
@@ -979,4 +1168,5 @@ def main() raises:
     test_fillet_trimmed_edge_v6_bore_and_tpipe()
     test_shell_trimmed_solid_v6_curved_and_clamped()
     test_r5_cone_parallel_shell_bored_box_and_fillet_guards()
+    test_fillet_general_pairs_and_corner_chain()
     print("=== ALL V6 FILLET, GREGORY & THICK SHELL TESTS PASSED ===")

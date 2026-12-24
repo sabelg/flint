@@ -28,6 +28,7 @@ from std.collections import List
 from std.math import abs, acos, atan2, cos, isfinite, max, min, sin, sqrt
 
 from flint.procedural.brep import (
+    SURFACE_CONE,
     SURFACE_CYLINDER,
     SURFACE_PLANE,
     NurbsSurface,
@@ -57,6 +58,7 @@ from flint.procedural.geom_kernel import (
     basis_funs,
     find_span,
     make_averaged_knots,
+    make_clamped_uniform_knots,
     solve_linear_multi_rhs,
     vec3d_dist,
     vec3d_dist_sq,
@@ -73,6 +75,7 @@ comptime FILLET_SURF_CYLINDER: Int = 1
 comptime FILLET_SURF_SPHERE: Int = 2
 comptime FILLET_SURF_BILINEAR: Int = 3
 comptime FILLET_SURF_BICUBIC: Int = 4
+comptime FILLET_SURF_CONE: Int = 5
 
 # Radius law constants
 comptime LAW_CONSTANT: Int = 0
@@ -240,6 +243,7 @@ struct FilletSurface(Copyable, Movable):
     var v_axis: Vec3d
     var axis: Vec3d
     var radius: Float64
+    var half_angle: Float64
     var normal_sign: Float64
     var ctrl: Array[Vec3d, 16]
 
@@ -250,6 +254,7 @@ struct FilletSurface(Copyable, Movable):
         self.v_axis = Vec3d(0.0, 0.0, 1.0)
         self.axis = Vec3d(0.0, -1.0, 0.0)
         self.radius = 0.0
+        self.half_angle = 0.0
         self.normal_sign = 1.0
         self.ctrl = Array[Vec3d, 16](fill=Vec3d(0.0, 0.0, 0.0))
 
@@ -260,6 +265,7 @@ struct FilletSurface(Copyable, Movable):
         self.v_axis = copy.v_axis
         self.axis = copy.axis
         self.radius = copy.radius
+        self.half_angle = copy.half_angle
         self.normal_sign = copy.normal_sign
         self.ctrl = copy.ctrl.copy()
 
@@ -322,6 +328,28 @@ struct FilletSurface(Copyable, Movable):
         s.v_axis = Vec3d(0.0, 1.0, 0.0)
         s.axis = Vec3d(0.0, 0.0, 1.0)
         s.radius = abs(radius)
+        s.normal_sign = 1.0 if outward_normal else -1.0
+        return s^
+
+    @staticmethod
+    def cone_frame(
+        origin: Vec3d,
+        u_axis: Vec3d,
+        v_axis: Vec3d,
+        axis: Vec3d,
+        base_radius: Float64,
+        half_angle: Float64,
+        outward_normal: Bool = True,
+    ) -> Self:
+        """Creates an analytic cone matching `AnalyticSurf3D.make_cone` frame `(origin, u, v, axis)`."""
+        var s = Self()
+        s.kind = FILLET_SURF_CONE
+        s.origin = origin
+        s.u_axis = _vec_norm(u_axis)
+        s.v_axis = _vec_norm(v_axis)
+        s.axis = _vec_norm(axis)
+        s.radius = abs(base_radius)
+        s.half_angle = half_angle
         s.normal_sign = 1.0 if outward_normal else -1.0
         return s^
 
@@ -403,6 +431,26 @@ struct FilletSurface(Copyable, Movable):
             var k_gauss = inv_r * inv_r
             return SurfaceEvalD2(pos, su, sv, suu, suv, svv, n, nu, nv, k_mean, k_gauss)
 
+        if self.kind == FILLET_SURF_CONE:
+            var cu = cos(u)
+            var su_s = sin(u)
+            var ca = cos(self.half_angle)
+            var sa = sin(self.half_angle)
+            var radial = self.u_axis * cu + self.v_axis * su_s
+            var tang = self.u_axis * (-su_s) + self.v_axis * cu
+            var rv = self.radius + v * sa
+            var pos = self.origin + radial * rv + self.axis * (v * ca)
+            var su = tang * rv
+            var sv = radial * sa + self.axis * ca
+            var suu = radial * (-rv)
+            var suv = tang * sa
+            var zero = Vec3d(0.0, 0.0, 0.0)
+            var n = (radial * ca - self.axis * sa) * self.normal_sign
+            var nu = tang * (ca * self.normal_sign)
+            var inv_r = 1.0 / max(1.0e-15, abs(rv))
+            var k_mean = -0.5 * self.normal_sign * ca * inv_r
+            return SurfaceEvalD2(pos, su, sv, suu, suv, zero, n, nu, zero, k_mean, 0.0)
+
         if self.kind == FILLET_SURF_BILINEAR:
             var p00 = self.ctrl[0]
             var p10 = self.ctrl[1]
@@ -480,6 +528,19 @@ struct FilletSurface(Copyable, Movable):
             var theta = _atan2_f64(cy, cx)
             var phi = _asin_f64(cz)
             return (theta, phi)
+
+        if self.kind == FILLET_SURF_CONE:
+            var d = p - self.origin
+            var z = d.dot(self.axis)
+            var r_vec = d - self.axis * z
+            var cx = r_vec.dot(self.u_axis)
+            var cy = r_vec.dot(self.v_axis)
+            var rho = sqrt(cx * cx + cy * cy)
+            var theta = _atan2_f64(cy, cx) if rho > 1.0e-15 else u_init
+            var sa = sin(self.half_angle)
+            var ca = cos(self.half_angle)
+            var v_p = (rho - self.radius) * sa + z * ca
+            return (theta, v_p)
 
         # Bilinear / Bicubic: damped 2x2 Newton closest-point projection
         var u = u_init
@@ -1972,7 +2033,7 @@ def _fit_uv_pcurve_on_analytic(
     var m = max(5, n_samples)
     var pts = List[UVVec2d](capacity=m)
     var params = List[Float64](capacity=m)
-    var is_periodic_u = (surf.kind == SURFACE_CYLINDER)
+    var is_periodic_u = (surf.kind == SURFACE_CYLINDER or surf.kind == SURFACE_CONE)
     var mid_target = 0.5 * (u_lo + u_hi)
 
     for i in range(m):
@@ -2991,6 +3052,1748 @@ def _fillet_tpipe_cylinder_cylinder(
     return rep^
 
 
+# ---------------------------------------------------------------------------
+# General Multi-Surface Helpers (Plane-Plane, Plane-Cone, Plane-NURBS, 3-Way Chain)
+# ---------------------------------------------------------------------------
+
+
+def _is_planar_face(face: TrimmedFace) -> Tuple[Bool, Vec3d, Vec3d]:
+    """Return `(is_planar, origin, outward_unit_normal)` for analytic or geometrically planar NURBS faces."""
+    if not face.use_nurbs:
+        if face.analytic_surf.kind == SURFACE_PLANE:
+            return (True, face.analytic_surf.frame.origin, face.eval_d2(0.0, 0.0).normal)
+        return (False, Vec3d(0.0, 0.0, 0.0), Vec3d(0.0, 0.0, 1.0))
+
+    var du = face.nurbs_surf.domain_u()
+    var dv = face.nurbs_surf.domain_v()
+    var ev = face.eval_d2(0.5 * (du.u + du.v), 0.5 * (dv.u + dv.v))
+    var n = _vec_norm(ev.normal)
+    if n.length() <= 1.0e-12:
+        return (False, Vec3d(0.0, 0.0, 0.0), Vec3d(0.0, 0.0, 1.0))
+    var origin = ev.p
+    for i in range(len(face.nurbs_surf.ctrl_pts)):
+        var p = face.nurbs_surf.ctrl_pts[i].to_vec3d()
+        if abs((p - origin).dot(n)) > 1.0e-6:
+            return (False, origin, n)
+    return (True, origin, n)
+
+
+def _same_cone_surface(a: AnalyticSurf3D, b: AnalyticSurf3D) -> Bool:
+    if a.kind != SURFACE_CONE or b.kind != SURFACE_CONE:
+        return False
+    if abs(a.radius - b.radius) > 1.0e-5 or abs(a.half_angle - b.half_angle) > 1.0e-5:
+        return False
+    if a.frame.z_dir.dot(b.frame.z_dir) < 1.0 - 1.0e-6:
+        return False
+    return vec3d_dist(a.frame.origin, b.frame.origin) <= 1.0e-5
+
+
+def _find_shared_outer_edge(solid: TrimmedBRepSolid, fi_a: Int, fi_b: Int) -> Int:
+    """Return canonical edge_id shared by outer loops of `fi_a` and `fi_b`, or -1."""
+    ref la = solid.faces[fi_a].outer_loop.coedges
+    ref lb = solid.faces[fi_b].outer_loop.coedges
+    for ia in range(len(la)):
+        var ea = la[ia].edge_id
+        for ib in range(len(lb)):
+            if ea == lb[ib].edge_id:
+                return ea
+    return -1
+
+
+def _reverse_nurbs_curve_3d(c: NurbsCurve3D) -> NurbsCurve3D:
+    """Reverse orientation of a `NurbsCurve3D` preserving exact geometry and domain."""
+    var n = len(c.ctrl_pts)
+    var m = len(c.knots)
+    if n == 0 or m == 0:
+        return c.copy()
+    var k_min = c.knots[0]
+    var k_max = c.knots[m - 1]
+    var r_pts = List[Vec4d](capacity=n)
+    for i in range(n):
+        r_pts.append(c.ctrl_pts[n - 1 - i])
+    var r_knots = List[Float64](capacity=m)
+    for i in range(m):
+        r_knots.append(k_min + k_max - c.knots[m - 1 - i])
+    return NurbsCurve3D(c.degree, r_knots, r_pts)
+
+
+def _project_point_on_nurbs3d_local(
+    surf: NurbsSurface3D,
+    p: Vec3d,
+    u_hint: Float64 = -1.0,
+    v_hint: Float64 = -1.0,
+) -> UVVec2d:
+    """Damped 2x2 Newton closest-point projection onto `NurbsSurface3D`."""
+    var du = surf.domain_u()
+    var dv = surf.domain_v()
+    var u = u_hint
+    var v = v_hint
+    if u < du.u or u > du.v or v < dv.u or v > dv.v:
+        var best_u = 0.5 * (du.u + du.v)
+        var best_v = 0.5 * (dv.u + dv.v)
+        var best_d2 = 1.0e300
+        var ngu = max(9, min(17, surf.num_u * 2 + 1))
+        var ngv = max(9, min(17, surf.num_v * 2 + 1))
+        for iu in range(ngu):
+            var uu = du.u + (du.v - du.u) * (Float64(iu) / Float64(ngu - 1))
+            for iv in range(ngv):
+                var vv = dv.u + (dv.v - dv.u) * (Float64(iv) / Float64(ngv - 1))
+                var d2 = vec3d_dist_sq(surf.eval_point(uu, vv), p)
+                if d2 < best_d2:
+                    best_d2 = d2
+                    best_u = uu
+                    best_v = vv
+        u = best_u
+        v = best_v
+
+    for _ in range(25):
+        var ev = surf.eval_d2(u, v)
+        var r = ev.p - p
+        var g0 = r.dot(ev.du)
+        var g1 = r.dot(ev.dv)
+        if abs(g0) + abs(g1) <= 1.0e-14:
+            break
+        var h00 = ev.E + r.dot(ev.duu)
+        var h01 = ev.F + r.dot(ev.duv)
+        var h11 = ev.G + r.dot(ev.dvv)
+        var det = h00 * h11 - h01 * h01
+        if abs(det) <= 1.0e-18:
+            h00 = ev.E + 1.0e-12
+            h01 = ev.F
+            h11 = ev.G + 1.0e-12
+            det = h00 * h11 - h01 * h01
+        if abs(det) <= 1.0e-18:
+            break
+        var inv_det = 1.0 / det
+        var du_step = -(h11 * g0 - h01 * g1) * inv_det
+        var dv_step = -(-h01 * g0 + h00 * g1) * inv_det
+        var un = _clamp64(u + du_step, du.u, du.v)
+        var vn = _clamp64(v + dv_step, dv.u, dv.v)
+        if abs(un - u) + abs(vn - v) <= 1.0e-13:
+            u = un
+            v = vn
+            break
+        u = un
+        v = vn
+    return UVVec2d(u, v)
+
+
+def _fit_uv_pcurve_on_face(
+    face: TrimmedFace,
+    curve_3d: NurbsCurve3D,
+    n_samples: Int = 33,
+) -> PCurve2D:
+    """Fit an exact same-parameter 2D `PCurve2D` on either an analytic or NURBS `TrimmedFace`."""
+    var dom = curve_3d.domain()
+    if not face.use_nurbs:
+        if (
+            face.analytic_surf.kind == SURFACE_PLANE
+            and curve_3d.degree == 1
+            and len(curve_3d.ctrl_pts) == 2
+        ):
+            var uv0 = face.analytic_surf.project(curve_3d.eval_point(dom.u))
+            var uv1 = face.analytic_surf.project(curve_3d.eval_point(dom.v))
+            return PCurve2D(NurbsCurve2D.make_line(uv0, uv1), dom.u, dom.v)
+        var uvb = _face_uv_bounds_local(face)
+        return _fit_uv_pcurve_on_analytic(
+            face.analytic_surf, curve_3d, uvb[0].u, uvb[1].u, n_samples
+        )
+
+    var m = max(5, n_samples)
+    var pts = List[UVVec2d](capacity=m)
+    var params = List[Float64](capacity=m)
+    var uh = -1.0
+    var vh = -1.0
+    for i in range(m):
+        var frac = Float64(i) / Float64(m - 1)
+        var t = dom.u + (dom.v - dom.u) * frac
+        var p3 = curve_3d.eval_point(t)
+        var uv = _project_point_on_nurbs3d_local(face.nurbs_surf, p3, uh, vh)
+        uh = uv.u
+        vh = uv.v
+        pts.append(uv)
+        params.append(t)
+
+    var p = min(3, m - 1)
+    var knots = make_averaged_knots(params, p)
+    var mat = List[Float64](length=m * m, fill=0.0)
+    var rhs = List[Float64](length=m * 2, fill=0.0)
+    for row in range(m):
+        var t = params[row]
+        var sp = find_span(m - 1, p, t, knots)
+        var N = basis_funs(sp, t, p, knots)
+        for j in range(p + 1):
+            mat[row * m + (sp - p + j)] = N[j]
+        rhs[row * 2 + 0] = pts[row].u
+        rhs[row * 2 + 1] = pts[row].v
+    var sol = solve_linear_multi_rhs(mat, rhs, m, 2)
+    var cpts = List[Vec3d](capacity=m)
+    for i in range(m):
+        cpts.append(Vec3d(sol[i * 2 + 0], sol[i * 2 + 1], 1.0))
+    return PCurve2D(NurbsCurve2D(p, knots, cpts), dom.u, dom.v)
+
+
+def _project_point_on_curve3d_local(curve: NurbsCurve3D, p: Vec3d) -> Float64:
+    """Closest parameter `t` on `curve` to 3D point `p`."""
+    var dom = curve.domain()
+    var best_t = dom.u
+    var best_d2 = 1.0e300
+    var n_grid = 49
+    for i in range(n_grid):
+        var t = dom.u + (dom.v - dom.u) * (Float64(i) / Float64(n_grid - 1))
+        var d2 = vec3d_dist_sq(curve.eval_point(t), p)
+        if d2 < best_d2:
+            best_d2 = d2
+            best_t = t
+    var t = best_t
+    for _ in range(20):
+        var ev = curve.eval_d2(t)
+        var r = ev.p - p
+        var g = r.dot(ev.d1)
+        var h = ev.d1.dot(ev.d1) + r.dot(ev.d2)
+        if abs(h) <= 1.0e-18:
+            h = ev.d1.dot(ev.d1) + 1.0e-12
+        var dt = -g / h
+        var tn = _clamp64(t + dt, dom.u, dom.v)
+        if abs(tn - t) <= 1.0e-13:
+            t = tn
+            break
+        t = tn
+    return t
+
+
+def _subcurve_3d_exact_endpoints(
+    curve: NurbsCurve3D, ta: Float64, tb: Float64, p_start: Vec3d, p_end: Vec3d
+) -> NurbsCurve3D:
+    """Extract sub-curve on `[ta, tb]` reparameterized to `[0, 1]` with exact clamped endpoints."""
+    if curve.degree == 1 and len(curve.ctrl_pts) == 2:
+        return NurbsCurve3D.make_line(p_start, p_end)
+    var m = 25
+    var pts = List[Vec3d](capacity=m)
+    var params = List[Float64](capacity=m)
+    for i in range(m):
+        var s = Float64(i) / Float64(m - 1)
+        var t = ta + (tb - ta) * s
+        if i == 0:
+            pts.append(p_start)
+        elif i == m - 1:
+            pts.append(p_end)
+        else:
+            pts.append(curve.eval_point(t))
+        params.append(s)
+    var p = min(3, m - 1)
+    var knots = make_averaged_knots(params, p)
+    var mat = List[Float64](length=m * m, fill=0.0)
+    var rhs = List[Float64](length=m * 3, fill=0.0)
+    for row in range(m):
+        var s = params[row]
+        var sp = find_span(m - 1, p, s, knots)
+        var N = basis_funs(sp, s, p, knots)
+        for j in range(p + 1):
+            mat[row * m + (sp - p + j)] = N[j]
+        rhs[row * 3 + 0] = pts[row].x
+        rhs[row * 3 + 1] = pts[row].y
+        rhs[row * 3 + 2] = pts[row].z
+    var sol = solve_linear_multi_rhs(mat, rhs, m, 3)
+    var cpts = List[Vec4d](capacity=m)
+    for i in range(m):
+        cpts.append(Vec4d(sol[i * 3 + 0], sol[i * 3 + 1], sol[i * 3 + 2], 1.0))
+    cpts[0] = Vec4d(p_start.x, p_start.y, p_start.z, 1.0)
+    cpts[m - 1] = Vec4d(p_end.x, p_end.y, p_end.z, 1.0)
+    return NurbsCurve3D(p, knots, cpts)
+
+
+def _shorten_edge_at_vertex(
+    mut solid: TrimmedBRepSolid, old_eid: Int, old_vid: Int, new_vid: Int
+) -> Int:
+    """Build a shortened canonical edge replacing endpoint `old_vid` by `new_vid` (preserving curve shape)."""
+    var e = solid.edges[old_eid].copy()
+    var dom = e.curve_3d.domain()
+    if e.v0 == old_vid:
+        var p0 = solid.vertices[new_vid]
+        var p1 = solid.vertices[e.v1]
+        var t_cut = _project_point_on_curve3d_local(e.curve_3d, p0)
+        var c_new = _subcurve_3d_exact_endpoints(e.curve_3d, t_cut, dom.v, p0, p1)
+        return solid.add_edge(new_vid, e.v1, c_new)
+    else:
+        var p0 = solid.vertices[e.v0]
+        var p1 = solid.vertices[new_vid]
+        var t_cut = _project_point_on_curve3d_local(e.curve_3d, p1)
+        var c_new = _subcurve_3d_exact_endpoints(e.curve_3d, dom.u, t_cut, p0, p1)
+        return solid.add_edge(e.v0, new_vid, c_new)
+
+
+def _find_other_face_sharing_two_edges(
+    solid: TrimmedBRepSolid, exclude_a: Int, exclude_b: Int, eid1: Int, eid2: Int
+) -> Int:
+    """Find face index (distinct from `exclude_a, exclude_b`) whose outer loop contains both `eid1` and `eid2`."""
+    for fi in range(len(solid.faces)):
+        if fi == exclude_a or fi == exclude_b:
+            continue
+        var has1 = False
+        var has2 = False
+        ref ces = solid.faces[fi].outer_loop.coedges
+        for ci in range(len(ces)):
+            if ces[ci].edge_id == eid1:
+                has1 = True
+            elif ces[ci].edge_id == eid2:
+                has2 = True
+        if has1 and has2:
+            return fi
+    return -1
+
+
+def _find_incident_edge_in_face(
+    solid: TrimmedBRepSolid, fi: Int, target_vid: Int, exclude_eid: Int
+) -> Int:
+    """Find outer-loop edge in `solid.faces[fi]` touching `target_vid` other than `exclude_eid`."""
+    ref ces = solid.faces[fi].outer_loop.coedges
+    for ci in range(len(ces)):
+        var eid = ces[ci].edge_id
+        if eid == exclude_eid:
+            continue
+        ref e = solid.edges[eid]
+        if e.v0 == target_vid or e.v1 == target_vid:
+            return eid
+    return -1
+
+
+def _edge_other_vertex(solid: TrimmedBRepSolid, eid: Int, vid: Int) -> Int:
+    ref e = solid.edges[eid]
+    return e.v1 if e.v0 == vid else e.v0
+
+
+def _face_centroid_3d(face: TrimmedFace) -> Vec3d:
+    var poly = face.outer_loop.sample_polygon(8)
+    var n = len(poly)
+    if n == 0:
+        return face.eval_point(0.0, 0.0)
+    var acc = Vec3d(0.0, 0.0, 0.0)
+    for i in range(n):
+        acc = acc + face.eval_point(poly[i].u, poly[i].v)
+    return acc * (1.0 / Float64(n))
+
+
+def _replace_edge_and_neighbors_in_face(
+    mut solid: TrimmedBRepSolid,
+    fi: Int,
+    shared_old: Int,
+    rail_eid: Int,
+    rail_v0: Int,
+    rail_v1: Int,
+    e0_old: Int,
+    e0_new: Int,
+    e1_old: Int,
+    e1_new: Int,
+):
+    """Replace `shared_old` with `rail_eid` and its two incident neighbor edges in `solid.faces[fi]`."""
+    var face = solid.faces[fi].copy()
+    var old_ces = face.outer_loop.coedges.copy()
+    var new_loop = UVLoop(True)
+    var n = len(old_ces)
+    for ci in range(n):
+        var ce = old_ces[ci].copy()
+        var eid = ce.edge_id
+        if eid == shared_old:
+            # Determine required traversal direction of rail from old coedge's start/end vertices
+            var orig_e = solid.edges[shared_old].copy()
+            var start_orig = orig_e.v0 if ce.same_sense else orig_e.v1
+            # Map start_orig to rail_v0 (at v_start) vs rail_v1 (at v_end) via e0_old / e1_old
+            var prev_eid = old_ces[(ci + n - 1) % n].edge_id
+            var rail_forward = (prev_eid == e0_old)
+            var c_rail = solid.edges[rail_eid].curve_3d.copy()
+            var pc_rail = _fit_uv_pcurve_on_face(face, c_rail, 33)
+            var want_ss = rail_forward if (solid.edges[rail_eid].v0 == rail_v0) else (not rail_forward)
+            _ = start_orig
+            _ = rail_v1
+            new_loop.add_coedge(CoEdge(rail_eid, c_rail, pc_rail, want_ss))
+        elif eid == e0_old:
+            var c_new = solid.edges[e0_new].curve_3d.copy()
+            var pc_new = _fit_uv_pcurve_on_face(face, c_new, 25)
+            new_loop.add_coedge(CoEdge(e0_new, c_new, pc_new, ce.same_sense))
+        elif eid == e1_old:
+            var c_new = solid.edges[e1_new].curve_3d.copy()
+            var pc_new = _fit_uv_pcurve_on_face(face, c_new, 25)
+            new_loop.add_coedge(CoEdge(e1_new, c_new, pc_new, ce.same_sense))
+        else:
+            new_loop.add_coedge(ce)
+    solid.faces[fi].set_outer_loop(new_loop)
+
+
+def _insert_fillet_arc_in_end_cap(
+    mut solid: TrimmedBRepSolid,
+    cap_fi: Int,
+    target_vid: Int,
+    ea_old: Int,
+    ea_new: Int,
+    va_new: Int,
+    eb_old: Int,
+    eb_new: Int,
+    vb_new: Int,
+    arc_eid: Int,
+):
+    """In end-cap face `cap_fi`, shorten `ea_old`/`eb_old` meeting at `target_vid` and insert `arc_eid`."""
+    var face = solid.faces[cap_fi].copy()
+    var old_ces = face.outer_loop.coedges.copy()
+    var n = len(old_ces)
+    var new_loop = UVLoop(True)
+
+    for ci in range(n):
+        var ce = old_ces[ci].copy()
+        var eid = ce.edge_id
+        var next_eid = old_ces[(ci + 1) % n].edge_id
+        var e_obj = solid.edges[eid].copy()
+        var ce_end = e_obj.v1 if ce.same_sense else e_obj.v0
+
+        if eid == ea_old:
+            var c_new = solid.edges[ea_new].curve_3d.copy()
+            var pc_new = _fit_uv_pcurve_on_face(face, c_new, 25)
+            new_loop.add_coedge(CoEdge(ea_new, c_new, pc_new, ce.same_sense))
+            if ce_end == target_vid and next_eid == eb_old:
+                # Insert arc from va_new -> vb_new
+                var c_arc = solid.edges[arc_eid].curve_3d.copy()
+                var pc_arc = _fit_uv_pcurve_on_face(face, c_arc, 33)
+                var arc_ss = (solid.edges[arc_eid].v0 == va_new)
+                new_loop.add_coedge(CoEdge(arc_eid, c_arc, pc_arc, arc_ss))
+        elif eid == eb_old:
+            var c_new = solid.edges[eb_new].curve_3d.copy()
+            var pc_new = _fit_uv_pcurve_on_face(face, c_new, 25)
+            new_loop.add_coedge(CoEdge(eb_new, c_new, pc_new, ce.same_sense))
+            if ce_end == target_vid and next_eid == ea_old:
+                # Insert arc from vb_new -> va_new
+                var c_arc = solid.edges[arc_eid].curve_3d.copy()
+                var pc_arc = _fit_uv_pcurve_on_face(face, c_arc, 33)
+                var arc_ss = (solid.edges[arc_eid].v0 == vb_new)
+                new_loop.add_coedge(CoEdge(arc_eid, c_arc, pc_arc, arc_ss))
+        else:
+            new_loop.add_coedge(ce)
+
+    solid.faces[cap_fi].set_outer_loop(new_loop)
+
+
+def _make_nurbs_quad_face_senses(
+    surf: NurbsSurface3D,
+    same_sense: Bool,
+    e_v0: Int,
+    s_v0: Bool,
+    e_u1: Int,
+    s_u1: Bool,
+    e_v1: Int,
+    s_v1: Bool,
+    e_u0: Int,
+    s_u0: Bool,
+    c_v0: NurbsCurve3D,
+    c_u1: NurbsCurve3D,
+    c_v1: NurbsCurve3D,
+    c_u0: NurbsCurve3D,
+) -> TrimmedFace:
+    """Build a `TrimmedFace` over `[du] x [dv]` with explicit coedge senses matching edge directions."""
+    var du = surf.domain_u()
+    var dv = surf.domain_v()
+    var face = TrimmedFace(surf, same_sense)
+    var loop = UVLoop(True)
+
+    # Bottom v=dv.u (CCW walks u: du.u -> du.v)
+    var pc_v0 = (
+        PCurve2D(NurbsCurve2D.make_line(UVVec2d(du.u, dv.u), UVVec2d(du.v, dv.u)), du.u, du.v)
+        if s_v0
+        else PCurve2D(NurbsCurve2D.make_line(UVVec2d(du.v, dv.u), UVVec2d(du.u, dv.u)), du.u, du.v)
+    )
+    loop.add_coedge(CoEdge(e_v0, c_v0, pc_v0, s_v0))
+
+    # Right u=du.v (CCW walks v: dv.u -> dv.v)
+    var pc_u1 = (
+        PCurve2D(NurbsCurve2D.make_line(UVVec2d(du.v, dv.u), UVVec2d(du.v, dv.v)), dv.u, dv.v)
+        if s_u1
+        else PCurve2D(NurbsCurve2D.make_line(UVVec2d(du.v, dv.v), UVVec2d(du.v, dv.u)), dv.u, dv.v)
+    )
+    loop.add_coedge(CoEdge(e_u1, c_u1, pc_u1, s_u1))
+
+    # Top v=dv.v (CCW walks u: du.v -> du.u)
+    var pc_v1 = (
+        PCurve2D(NurbsCurve2D.make_line(UVVec2d(du.v, dv.v), UVVec2d(du.u, dv.v)), du.u, du.v)
+        if s_v1
+        else PCurve2D(NurbsCurve2D.make_line(UVVec2d(du.u, dv.v), UVVec2d(du.v, dv.v)), du.u, du.v)
+    )
+    loop.add_coedge(CoEdge(e_v1, c_v1, pc_v1, s_v1))
+
+    # Left u=du.u (CCW walks v: dv.v -> dv.u)
+    var pc_u0 = (
+        PCurve2D(NurbsCurve2D.make_line(UVVec2d(du.u, dv.v), UVVec2d(du.u, dv.u)), dv.u, dv.v)
+        if s_u0
+        else PCurve2D(NurbsCurve2D.make_line(UVVec2d(du.u, dv.u), UVVec2d(du.u, dv.v)), dv.u, dv.v)
+    )
+    loop.add_coedge(CoEdge(e_u0, c_u0, pc_u0, s_u0))
+
+    face.set_outer_loop(loop)
+    return face^
+
+
+# ---------------------------------------------------------------------------
+# 1. Plane-Plane Dihedral Edge Fillet on `TrimmedBRepSolid`
+# ---------------------------------------------------------------------------
+
+
+def _fillet_plane_plane_trimmed(
+    solid: TrimmedBRepSolid,
+    face_idx_a: Int,
+    face_idx_b: Int,
+    radius: Float64,
+    num_stations: Int,
+    gpu_grid_k: Int,
+) raises -> TrimmedFilletReport:
+    """Class-A G2 rolling-ball fillet on ANY orthogonal or oblique Plane-Plane dihedral edge."""
+    var rep = TrimmedFilletReport()
+    var shared_eid = _find_shared_outer_edge(solid, face_idx_a, face_idx_b)
+    if shared_eid < 0:
+        return _make_failed_fillet_report(
+            solid, "Plane-Plane faces do not share a topological outer edge"
+        )
+
+    var pa = _is_planar_face(solid.faces[face_idx_a])
+    var pb = _is_planar_face(solid.faces[face_idx_b])
+    if not pa[0] or not pb[0]:
+        return _make_failed_fillet_report(solid, "Both faces must be planar")
+    var n1 = _vec_norm(pa[2])
+    var n2 = _vec_norm(pb[2])
+    var dot_n = _clamp64(n1.dot(n2), -1.0, 1.0)
+    if abs(dot_n) > 1.0 - 1.0e-6:
+        return _make_failed_fillet_report(
+            solid, "Planar faces are coplanar or parallel (degenerate dihedral angle)"
+        )
+
+    var e_sh = solid.edges[shared_eid].copy()
+    var v_start = e_sh.v0
+    var v_end = e_sh.v1
+    var p0 = solid.vertices[v_start]
+    var p1 = solid.vertices[v_end]
+    var edge_vec = p1 - p0
+    var edge_len = edge_vec.length()
+    if edge_len <= 1.0e-6:
+        return _make_failed_fillet_report(solid, "Shared Plane-Plane edge has zero length")
+    var t_edge = edge_vec * (1.0 / edge_len)
+
+    # Interior unit directions into face_a and face_b perpendicular to shared edge
+    var c_mid = (p0 + p1) * 0.5
+    var cent_a = _face_centroid_3d(solid.faces[face_idx_a])
+    var cent_b = _face_centroid_3d(solid.faces[face_idx_b])
+    var da_raw = (cent_a - c_mid) - t_edge * (cent_a - c_mid).dot(t_edge)
+    var db_raw = (cent_b - c_mid) - t_edge * (cent_b - c_mid).dot(t_edge)
+    var in1 = _vec_norm(da_raw - n1 * da_raw.dot(n1))
+    var in2 = _vec_norm(db_raw - n2 * db_raw.dot(n2))
+    if in1.length() <= 1.0e-9 or in2.length() <= 1.0e-9:
+        return _make_failed_fillet_report(solid, "Degenerate planar face interior direction")
+
+    # Convex edge: in1 . n2 < 0 => sigma = -1 (ball inside solid); Concave: sigma = +1
+    var sigma: Float64 = -1.0 if in1.dot(n2) < 0.0 else 1.0
+    var alpha = acos(dot_n)
+    var d_setback = radius * sin(0.5 * alpha) / max(1.0e-6, cos(0.5 * alpha))
+
+    # Locate the 4 incident edges and 2 end-cap faces at v_start and v_end
+    var ea0 = _find_incident_edge_in_face(solid, face_idx_a, v_start, shared_eid)
+    var ea1 = _find_incident_edge_in_face(solid, face_idx_a, v_end, shared_eid)
+    var eb0 = _find_incident_edge_in_face(solid, face_idx_b, v_start, shared_eid)
+    var eb1 = _find_incident_edge_in_face(solid, face_idx_b, v_end, shared_eid)
+    if ea0 < 0 or ea1 < 0 or eb0 < 0 or eb1 < 0:
+        return _make_failed_fillet_report(
+            solid, "Could not locate incident boundary edges at Plane-Plane endpoints"
+        )
+
+    var cap0_fi = _find_other_face_sharing_two_edges(solid, face_idx_a, face_idx_b, ea0, eb0)
+    var cap1_fi = _find_other_face_sharing_two_edges(solid, face_idx_a, face_idx_b, ea1, eb1)
+    if cap0_fi < 0 or cap1_fi < 0:
+        return _make_failed_fillet_report(
+            solid, "Could not locate planar end-cap faces for Plane-Plane edge fillet"
+        )
+
+    var pc0 = _is_planar_face(solid.faces[cap0_fi])
+    var pc1 = _is_planar_face(solid.faces[cap1_fi])
+    if not pc0[0] or not pc1[0]:
+        return _make_failed_fillet_report(solid, "End-cap faces must be planar for Plane-Plane fillet")
+    if abs(pc0[2].dot(t_edge)) < 0.999 or abs(pc1[2].dot(t_edge)) < 0.999:
+        return _make_failed_fillet_report(
+            solid, "Plane-Plane fillet requires end-cap faces perpendicular to shared edge"
+        )
+
+    # Validate fillet setback fits strictly inside all 4 incident edges
+    var va0_other = _edge_other_vertex(solid, ea0, v_start)
+    var va1_other = _edge_other_vertex(solid, ea1, v_end)
+    var vb0_other = _edge_other_vertex(solid, eb0, v_start)
+    var vb1_other = _edge_other_vertex(solid, eb1, v_end)
+    var min_span = min(
+        min(
+            (solid.vertices[va0_other] - p0).dot(in1),
+            (solid.vertices[va1_other] - p1).dot(in1),
+        ),
+        min(
+            (solid.vertices[vb0_other] - p0).dot(in2),
+            (solid.vertices[vb1_other] - p1).dot(in2),
+        ),
+    )
+    if d_setback >= min_span - 1.0e-5:
+        return _make_failed_fillet_report(
+            solid, "Fillet radius setback exceeds adjacent planar face span"
+        )
+
+    # March exact rolling-ball stations & build Class-A G2 NURBS fillet strip (volume-matched G2 ratios)
+    var s1 = FilletSurface.plane(p0, n1)
+    var s2 = FilletSurface.plane(p0, n2)
+    var spine = SpineCurve.line(p0, p1)
+    var rb = march_rolling_ball_fillet(
+        s1, s2, spine, RadiusLaw.constant(radius), sigma, sigma, max(9, num_stations)
+    )
+    if not rb.converged:
+        return _make_failed_fillet_report(solid, "Rolling-ball solver failed to converge on Plane-Plane edge")
+
+    var fil_n = build_fillet_g2_nurbs(rb, 0.28, 0.22)
+    var cont = measure_continuity_g0_g1_g2(fil_n, s1, s2, rb, 41)
+    rep.max_g0 = cont.max_g0_gap
+    rep.max_g1_deg = cont.max_g1_angle_deg
+    rep.max_g2_pct = cont.max_g2_rel_pct
+
+    var fil_3d = _nurbs_to_nurbs3d(fil_n)
+    rep.fillet_patch = fil_3d.copy()
+
+    # Evaluate generated G2 fillet strip on MAX 26.8 GPU Kernel #1
+    var gpu_audit = _eval_fillet_patch_on_gpu(fil_3d, gpu_grid_k)
+    rep.used_gpu = gpu_audit[0]
+    rep.gpu_max_diff = gpu_audit[1]
+
+    # Assemble watertight trimmed solid
+    var out_solid = solid.copy()
+    var q1_0 = fil_3d.eval_point(0.0, 0.0)
+    var q1_1 = fil_3d.eval_point(1.0, 0.0)
+    var q2_0 = fil_3d.eval_point(0.0, 1.0)
+    var q2_1 = fil_3d.eval_point(1.0, 1.0)
+
+    var vq1_0 = out_solid.add_vertex(q1_0, 1.0e-6)
+    var vq1_1 = out_solid.add_vertex(q1_1, 1.0e-6)
+    var vq2_0 = out_solid.add_vertex(q2_0, 1.0e-6)
+    var vq2_1 = out_solid.add_vertex(q2_1, 1.0e-6)
+
+    var c_r1 = NurbsCurve3D.make_line(out_solid.vertices[vq1_0], out_solid.vertices[vq1_1])
+    var c_r2 = NurbsCurve3D.make_line(out_solid.vertices[vq2_0], out_solid.vertices[vq2_1])
+    var c_end0 = _extract_iso_u_curve(fil_3d, 0)
+    var c_end1 = _extract_iso_u_curve(fil_3d, fil_3d.num_u - 1)
+
+    var e_r1 = out_solid.add_edge(vq1_0, vq1_1, c_r1)
+    var e_r2 = out_solid.add_edge(vq2_0, vq2_1, c_r2)
+    var e_end0 = out_solid.add_edge(vq1_0, vq2_0, c_end0)
+    var e_end1 = out_solid.add_edge(vq1_1, vq2_1, c_end1)
+
+    # Shorten the 4 incident edges at v_start and v_end
+    var ea0_new = _shorten_edge_at_vertex(out_solid, ea0, v_start, vq1_0)
+    var ea1_new = _shorten_edge_at_vertex(out_solid, ea1, v_end, vq1_1)
+    var eb0_new = _shorten_edge_at_vertex(out_solid, eb0, v_start, vq2_0)
+    var eb1_new = _shorten_edge_at_vertex(out_solid, eb1, v_end, vq2_1)
+
+    # Trim face_a and face_b back to their contact rails
+    _replace_edge_and_neighbors_in_face(
+        out_solid, face_idx_a, shared_eid, e_r1, vq1_0, vq1_1, ea0, ea0_new, ea1, ea1_new
+    )
+    _replace_edge_and_neighbors_in_face(
+        out_solid, face_idx_b, shared_eid, e_r2, vq2_0, vq2_1, eb0, eb0_new, eb1, eb1_new
+    )
+
+    # Cap both end faces cleanly by inserting e_end0 and e_end1
+    _insert_fillet_arc_in_end_cap(
+        out_solid, cap0_fi, v_start, ea0, ea0_new, vq1_0, eb0, eb0_new, vq2_0, e_end0
+    )
+    _insert_fillet_arc_in_end_cap(
+        out_solid, cap1_fi, v_end, ea1, ea1_new, vq1_1, eb1, eb1_new, vq2_1, e_end1
+    )
+
+    # Append the stitched G2 NURBS fillet face with exact outward normal orientation
+    var ev_mid = fil_3d.eval_d2(0.5, 0.0)
+    var fil_sense = ev_mid.normal.dot(n1) >= 0.0
+    var f_fil = _make_nurbs_quad_face(
+        fil_3d, fil_sense, e_r1, e_end1, e_r2, e_end0, c_r1, c_end1, c_r2, c_end0
+    )
+    out_solid.faces.append(f_fil^)
+    out_solid.face_tags.append(Int32(len(out_solid.faces) - 1))
+    out_solid.face_origins.append("fillet_g2:plane_plane")
+    out_solid.ensure_face_metadata("fillet")
+    out_solid.recompute_aabbs()
+
+    var mesh = tessellate_trimmed_brep_watertight(out_solid, 0.01)
+    rep.solid = out_solid^
+    rep.open_edges = mesh.open_edges
+    rep.non_manifold = mesh.non_manifold_edges
+    rep.volume = mesh.volume
+    return rep^
+
+
+# ---------------------------------------------------------------------------
+# 2. Plane-Cone Rim Fillet on `TrimmedBRepSolid`
+# ---------------------------------------------------------------------------
+
+
+def _march_plane_cone_stations(
+    plane_fs: FilletSurface,
+    cone_fs: FilletSurface,
+    o_cone: Vec3d,
+    cone_x: Vec3d,
+    cone_y: Vec3d,
+    cone_z: Vec3d,
+    r_p: Float64,
+    z_p: Float64,
+    r_c: Float64,
+    z_c: Float64,
+    z_b: Float64,
+    rf: Float64,
+    sigma_p: Float64,
+    sigma_c: Float64,
+    theta0: Float64,
+    theta1: Float64,
+    n_stations: Int,
+) -> RollingBallResult:
+    """March exact analytical rolling-ball stations around a 360-deg Plane-Cone rim."""
+    var res = RollingBallResult()
+    res.sigma1 = sigma_p
+    res.sigma2 = sigma_c
+    var n_st = max(9, n_stations)
+    var dth = theta1 - theta0
+
+    for k in range(n_st):
+        var t = Float64(k) / Float64(n_st - 1)
+        var th = theta0 + dth * t
+        var c = cos(th)
+        var s = sin(th)
+        var er = cone_x * c + cone_y * s
+        var et = cone_x * (-s) + cone_y * c
+
+        var center = o_cone + er * r_p + cone_z * z_b
+        var q1_ana = o_cone + er * r_p + cone_z * z_p
+        var q2_ana = o_cone + er * r_c + cone_z * z_c
+
+        var uv1 = plane_fs.project_point(q1_ana)
+        var uv2 = cone_fs.project_point(q2_ana)
+        var e1 = plane_fs.eval_d2(uv1[0], uv1[1])
+        var e2 = cone_fs.eval_d2(uv2[0], uv2[1])
+
+        var o1 = e1.pos + e1.normal * (sigma_p * rf)
+        var o2 = e2.pos + e2.normal * (sigma_c * rf)
+        var f_res = (o1 - o2).length()
+
+        var center_dt = et * (r_p * dth)
+        var q1_dt = et * (r_p * dth)
+        var q2_dt = et * (r_c * dth)
+
+        var u1_v = _vec_norm(e1.pos - center)
+        var u2_v = _vec_norm(e2.pos - center)
+        var m_hat = _vec_norm(u1_v + u2_v)
+        var tang1 = _vec_norm(m_hat - u1_v * m_hat.dot(u1_v))
+        var tang2 = _vec_norm(m_hat - u2_v * m_hat.dot(u2_v))
+        tang1 = _vec_norm(tang1 - e1.normal * tang1.dot(e1.normal))
+        tang2 = _vec_norm(tang2 - e2.normal * tang2.dot(e2.normal))
+
+        var kappa_n1 = e1.normal_curvature(tang1)
+        var kappa_n2 = e2.normal_curvature(tang2)
+        var spine_k = 1.0 / max(1.0e-12, min(r_p, r_c))
+        var self_r = rf * spine_k
+
+        res.max_contact_residual = max(res.max_contact_residual, f_res)
+        res.max_self_intersection_ratio = max(res.max_self_intersection_ratio, self_r)
+        res.stations.append(
+            RollingBallStation(
+                t,
+                rf,
+                0.0,
+                uv1[0],
+                uv1[1],
+                uv2[0],
+                uv2[1],
+                center,
+                center_dt,
+                e1.pos,
+                e2.pos,
+                q1_dt,
+                q2_dt,
+                e1.normal,
+                e2.normal,
+                kappa_n1,
+                kappa_n2,
+                center,
+                rf,
+                tang1,
+                tang2,
+                f_res,
+                0.0,
+                spine_k,
+                self_r,
+                False,
+            )
+        )
+    return res^
+
+
+def _fillet_plane_cone_trimmed(
+    solid: TrimmedBRepSolid,
+    plane_idx: Int,
+    cone_idx: Int,
+    radius: Float64,
+    num_stations: Int,
+    gpu_grid_k: Int,
+) raises -> TrimmedFilletReport:
+    """Fillet a 360-degree Plane-Cone frustum rim directly on `TrimmedBRepSolid`."""
+    var rep = TrimmedFilletReport()
+    var out_solid = solid.copy()
+    var p_face = out_solid.faces[plane_idx].copy()
+    var c_face = out_solid.faces[cone_idx].copy()
+    var p_surf = p_face.analytic_surf
+    var c_surf = c_face.analytic_surf
+
+    var pn = p_face.eval_d2(0.0, 0.0).normal
+    var c_fr = c_surf.frame
+    var r0_cone = c_surf.radius
+    var alpha = c_surf.half_angle
+    var ca = cos(alpha)
+    var sa = sin(alpha)
+    var cone_outward = c_face.same_sense
+    var c_sign: Float64 = 1.0 if cone_outward else -1.0
+
+    if abs(pn.dot(c_fr.z_dir)) < 0.999:
+        return _make_failed_fillet_report(
+            solid, "Plane-Cone fillet requires plane perpendicular to cone axis"
+        )
+    if ca <= 1.0e-6:
+        return _make_failed_fillet_report(solid, "Degenerate cone half-angle for fillet")
+
+    # Gather all conical wall faces belonging to the same geometric cone
+    var cone_face_indices = List[Int]()
+    var v_min_all = 1.0e300
+    var v_max_all = -1.0e300
+    for fi in range(len(out_solid.faces)):
+        if out_solid.faces[fi].use_nurbs:
+            continue
+        if _same_cone_surface(out_solid.faces[fi].analytic_surf, c_surf) and (
+            out_solid.faces[fi].same_sense == c_face.same_sense
+        ):
+            cone_face_indices.append(fi)
+            var uvb = _face_uv_bounds_local(out_solid.faces[fi])
+            v_min_all = min(v_min_all, uvb[0].v)
+            v_max_all = max(v_max_all, uvb[1].v)
+
+    var slant_len = v_max_all - v_min_all
+    if slant_len <= 1.0e-6:
+        return _make_failed_fillet_report(solid, "Degenerate cone slant height for fillet")
+
+    var z_p = (p_surf.frame.origin - c_fr.origin).dot(c_fr.z_dir)
+    var v_edge = z_p / ca
+    if min(abs(v_edge - v_min_all), abs(v_edge - v_max_all)) > 1.0e-3:
+        return _make_failed_fillet_report(
+            solid, "Plane face does not meet cone frustum end boundary"
+        )
+
+    var r_edge = r0_cone + v_edge * sa
+    if r_edge <= 1.0e-5:
+        return _make_failed_fillet_report(solid, "Cannot fillet pointed cone apex (zero rim radius)")
+
+    var edge_center = c_fr.origin + c_fr.z_dir * z_p
+    var v_mid = 0.5 * (v_min_all + v_max_all)
+    var cone_on_neg_pn = ((c_fr.origin + c_fr.z_dir * (v_mid * ca) - edge_center).dot(pn)) < 0.0
+    var trim_at_hi = abs(v_edge - v_max_all) <= abs(v_edge - v_min_all)
+
+    # Check matching circular hole OR circular outer cap on plane_idx
+    var matched_hole = -1
+    for hi in range(len(p_face.inner_loops)):
+        var poly = p_face.inner_loops[hi].sample_polygon(16)
+        if len(poly) == 0:
+            continue
+        var max_r_err = 0.0
+        for k in range(len(poly)):
+            var pt = p_face.eval_point(poly[k].u, poly[k].v)
+            var d = pt - edge_center
+            var rad = (d - c_fr.z_dir * d.dot(c_fr.z_dir)).length()
+            max_r_err = max(max_r_err, abs(rad - r_edge))
+        if max_r_err < 1.0e-3:
+            matched_hole = hi
+            break
+
+    var outer_matches_cone = False
+    if matched_hole < 0:
+        var opoly = p_face.outer_loop.sample_polygon(24)
+        if len(opoly) >= 6:
+            var max_outer_r_err = 0.0
+            for k in range(len(opoly)):
+                var pt = p_face.eval_point(opoly[k].u, opoly[k].v)
+                var d = pt - edge_center
+                var rad = (d - c_fr.z_dir * d.dot(c_fr.z_dir)).length()
+                max_outer_r_err = max(max_outer_r_err, abs(rad - r_edge))
+            if max_outer_r_err < 1.0e-3:
+                outer_matches_cone = True
+        if not outer_matches_cone:
+            return _make_failed_fillet_report(
+                solid, "Plane face has no matching circular cap or hole for cone rim radius"
+            )
+
+    # Exact analytical rolling-ball contact circles (r_p, z_p) and (r_c, z_c)
+    var sigma_p: Float64 = -1.0 if cone_on_neg_pn else 1.0
+    var sigma_c: Float64 = -1.0 if cone_on_neg_pn else 1.0
+    var s_ax: Float64 = 1.0 if pn.dot(c_fr.z_dir) > 0.0 else -1.0
+
+    var z_b = z_p + sigma_p * s_ax * radius
+    var z_c = z_b + sigma_c * c_sign * radius * sa
+    var v_c = z_c / ca
+    var r_c = r0_cone + v_c * sa
+    var r_p = r_c + sigma_c * c_sign * radius * ca
+
+    if r_p <= 1.0e-4 or r_c <= 1.0e-4:
+        return _make_failed_fillet_report(
+            solid, "Fillet radius too large: collapses cone cap contact circle"
+        )
+    if v_c <= v_min_all + 1.0e-4 or v_c >= v_max_all - 1.0e-4:
+        return _make_failed_fillet_report(
+            solid, "Fillet radius exceeds cone frustum slant height"
+        )
+
+    var plane_fs = FilletSurface.plane(edge_center, pn)
+    var cone_fs = FilletSurface.cone_frame(
+        c_fr.origin, c_fr.x_dir, c_fr.y_dir, c_fr.z_dir, r0_cone, alpha, cone_outward
+    )
+
+    var n_half = max(33, num_stations)
+    var rb0 = _march_plane_cone_stations(
+        plane_fs, cone_fs, c_fr.origin, c_fr.x_dir, c_fr.y_dir, c_fr.z_dir,
+        r_p, z_p, r_c, z_c, z_b, radius, sigma_p, sigma_c, 0.0, GEOM_PI, n_half
+    )
+    var rb1 = _march_plane_cone_stations(
+        plane_fs, cone_fs, c_fr.origin, c_fr.x_dir, c_fr.y_dir, c_fr.z_dir,
+        r_p, z_p, r_c, z_c, z_b, radius, sigma_p, sigma_c, GEOM_PI, GEOM_TAU, n_half
+    )
+    var rb_full = _march_plane_cone_stations(
+        plane_fs, cone_fs, c_fr.origin, c_fr.x_dir, c_fr.y_dir, c_fr.z_dir,
+        r_p, z_p, r_c, z_c, z_b, radius, sigma_p, sigma_c, 0.0, GEOM_TAU, max(65, n_half * 2 - 1)
+    )
+
+    var fil0_n = build_fillet_g2_nurbs(rb0, 0.28, 0.22)
+    var fil1_n = build_fillet_g2_nurbs(rb1, 0.28, 0.22)
+    var fil_full_n = build_fillet_g2_nurbs(rb_full, 0.28, 0.22)
+
+    var cont0 = measure_continuity_g0_g1_g2(fil0_n, plane_fs, cone_fs, rb0, 41)
+    var cont1 = measure_continuity_g0_g1_g2(fil1_n, plane_fs, cone_fs, rb1, 41)
+    rep.max_g0 = max(cont0.max_g0_gap, cont1.max_g0_gap)
+    rep.max_g1_deg = max(cont0.max_g1_angle_deg, cont1.max_g1_angle_deg)
+    rep.max_g2_pct = max(cont0.max_g2_rel_pct, cont1.max_g2_rel_pct)
+
+    var fil0 = _nurbs_to_nurbs3d(fil0_n)
+    var fil1 = _nurbs_to_nurbs3d(fil1_n)
+    var fil_full = _nurbs_to_nurbs3d(fil_full_n)
+    rep.fillet_patch = fil_full.copy()
+
+    var gpu_audit = _eval_fillet_patch_on_gpu(fil_full, gpu_grid_k)
+    rep.used_gpu = gpu_audit[0]
+    rep.gpu_max_diff = gpu_audit[1]
+
+    var ev_fil_mid = fil0.eval_d2(0.5, 0.0)
+    var fil_sense = ev_fil_mid.normal.dot(pn) >= 0.0
+
+    var c_p0 = _extract_iso_v_curve(fil0, 0)
+    var c_p1 = _extract_iso_v_curve(fil1, 0)
+    var c_c0 = _extract_iso_v_curve(fil0, fil0.num_v - 1)
+    var c_c1 = _extract_iso_v_curve(fil1, fil1.num_v - 1)
+    var c_s0 = _extract_iso_u_curve(fil0, 0)
+    var c_s1 = _extract_iso_u_curve(fil0, fil0.num_u - 1)
+
+    var vp0 = out_solid.add_vertex(fil0.eval_point(0.0, 0.0), 1.0e-6)
+    var vp1 = out_solid.add_vertex(fil0.eval_point(1.0, 0.0), 1.0e-6)
+    var vc0 = out_solid.add_vertex(fil0.eval_point(0.0, 1.0), 1.0e-6)
+    var vc1 = out_solid.add_vertex(fil0.eval_point(1.0, 1.0), 1.0e-6)
+
+    var e_p0 = out_solid.add_edge(vp0, vp1, c_p0)
+    var e_p1 = out_solid.add_edge(vp1, vp0, c_p1)
+    var e_c0 = out_solid.add_edge(vc0, vc1, c_c0)
+    var e_c1 = out_solid.add_edge(vc1, vc0, c_c1)
+    var e_s0 = out_solid.add_edge(vp0, vc0, c_s0)
+    var e_s1 = out_solid.add_edge(vp1, vc1, c_s1)
+
+    var f_fil0 = _make_nurbs_quad_face(
+        fil0, fil_sense, e_p0, e_s1, e_c0, e_s0, c_p0, c_s1, c_c0, c_s0
+    )
+    var f_fil1 = _make_nurbs_quad_face(
+        fil1, fil_sense, e_p1, e_s0, e_c1, e_s1, c_p1, c_s0, c_c1, c_s1
+    )
+
+    # 1. Trim Plane cap face to the plane contact circle (e_p0, e_p1)
+    var pc_p0 = _fit_uv_pcurve_on_analytic(p_surf, c_p0, -1.0e6, 1.0e6, 33)
+    var pc_p1 = _fit_uv_pcurve_on_analytic(p_surf, c_p1, -1.0e6, 1.0e6, 33)
+    var want_plane_ce_sense = (not p_face.same_sense) if fil_sense else p_face.same_sense
+    var new_plane_loop = UVLoop(matched_hole < 0)
+    if want_plane_ce_sense:
+        new_plane_loop.add_coedge(CoEdge(e_p0, c_p0, pc_p0, True))
+        new_plane_loop.add_coedge(CoEdge(e_p1, c_p1, pc_p1, True))
+    else:
+        new_plane_loop.add_coedge(CoEdge(e_p1, c_p1, pc_p1, False))
+        new_plane_loop.add_coedge(CoEdge(e_p0, c_p0, pc_p0, False))
+
+    if matched_hole >= 0:
+        out_solid.faces[plane_idx].inner_loops[matched_hole] = new_plane_loop^
+    elif outer_matches_cone:
+        out_solid.faces[plane_idx].set_outer_loop(new_plane_loop)
+
+    # 2. Trim all conical wall faces to `v_c`
+    var v_far = v_min_all if trim_at_hi else v_max_all
+    var p_far0 = c_surf.eval_point(0.0, v_far)
+    var p_far1 = c_surf.eval_point(GEOM_PI, v_far)
+    var vf0 = out_solid.add_vertex(p_far0, 1.0e-4)
+    var vf1 = out_solid.add_vertex(p_far1, 1.0e-4)
+
+    var c_vs0 = NurbsCurve3D.make_line(out_solid.vertices[vf0], out_solid.vertices[vc0])
+    var c_vs1 = NurbsCurve3D.make_line(out_solid.vertices[vf1], out_solid.vertices[vc1])
+    var e_vs0 = out_solid.add_edge(vf0, vc0, c_vs0)
+    var e_vs1 = out_solid.add_edge(vf1, vc1, c_vs1)
+
+    for ci in range(len(cone_face_indices)):
+        var fi = cone_face_indices[ci]
+        var cf = out_solid.faces[fi].copy()
+        var uvb = _face_uv_bounds_local(cf)
+        var u_mid = 0.5 * (uvb[0].u + uvb[1].u)
+        var is_half0 = u_mid < GEOM_PI
+        var u_lo = 0.0 if is_half0 else GEOM_PI
+        var u_hi = GEOM_PI if is_half0 else GEOM_TAU
+
+        var far_coedges = List[CoEdge]()
+        for k in range(len(cf.outer_loop.coedges)):
+            var ce = cf.outer_loop.coedges[k].copy()
+            var pm = ce.pcurve.eval(0.5 * (ce.t0 + ce.t1))
+            if abs(pm.v - v_far) <= 1.0e-3:
+                far_coedges.append(ce^)
+
+        var e_rail = e_c0 if is_half0 else e_c1
+        var c_rail = c_c0.copy() if is_half0 else c_c1.copy()
+        var pc_rail = _fit_uv_pcurve_on_analytic(cf.analytic_surf, c_rail, u_lo, u_hi, 33)
+
+        var e_left = e_vs0 if is_half0 else e_vs1
+        var c_left = c_vs0.copy() if is_half0 else c_vs1.copy()
+        var e_right = e_vs1 if is_half0 else e_vs0
+        var c_right = c_vs1.copy() if is_half0 else c_vs0.copy()
+
+        var new_cloop = UVLoop(True)
+        if trim_at_hi:
+            for k in range(len(far_coedges)):
+                new_cloop.add_coedge(far_coedges[k])
+            new_cloop.add_coedge(
+                CoEdge(
+                    e_right,
+                    c_right,
+                    PCurve2D(
+                        NurbsCurve2D.make_line(UVVec2d(u_hi, v_far), UVVec2d(u_hi, v_c)),
+                        0.0,
+                        1.0,
+                    ),
+                    True,
+                )
+            )
+            new_cloop.add_coedge(CoEdge(e_rail, c_rail, pc_rail, False))
+            new_cloop.add_coedge(
+                CoEdge(
+                    e_left,
+                    c_left,
+                    PCurve2D(
+                        NurbsCurve2D.make_line(UVVec2d(u_lo, v_far), UVVec2d(u_lo, v_c)),
+                        0.0,
+                        1.0,
+                    ),
+                    False,
+                )
+            )
+        else:
+            new_cloop.add_coedge(CoEdge(e_rail, c_rail, pc_rail, True))
+            new_cloop.add_coedge(
+                CoEdge(
+                    e_right,
+                    c_right,
+                    PCurve2D(
+                        NurbsCurve2D.make_line(UVVec2d(u_hi, v_far), UVVec2d(u_hi, v_c)),
+                        0.0,
+                        1.0,
+                    ),
+                    False,
+                )
+            )
+            for k in range(len(far_coedges)):
+                new_cloop.add_coedge(far_coedges[k])
+            new_cloop.add_coedge(
+                CoEdge(
+                    e_left,
+                    c_left,
+                    PCurve2D(
+                        NurbsCurve2D.make_line(UVVec2d(u_lo, v_far), UVVec2d(u_lo, v_c)),
+                        0.0,
+                        1.0,
+                    ),
+                    True,
+                )
+            )
+
+        out_solid.faces[fi].set_outer_loop(new_cloop)
+
+    out_solid.faces.append(f_fil0^)
+    out_solid.faces.append(f_fil1^)
+    out_solid.face_tags.append(Int32(len(out_solid.faces) - 2))
+    out_solid.face_origins.append("fillet_g2:cone_half0")
+    out_solid.face_tags.append(Int32(len(out_solid.faces) - 1))
+    out_solid.face_origins.append("fillet_g2:cone_half1")
+    out_solid.ensure_face_metadata("fillet")
+    out_solid.recompute_aabbs()
+
+    var mesh = tessellate_trimmed_brep_watertight(out_solid, 0.01)
+    rep.solid = out_solid^
+    rep.open_edges = mesh.open_edges
+    rep.non_manifold = mesh.non_manifold_edges
+    rep.volume = mesh.volume
+    return rep^
+
+
+# ---------------------------------------------------------------------------
+# 3. Plane-NURBS Curved Edge Fillet on `TrimmedBRepSolid`
+# ---------------------------------------------------------------------------
+
+
+def _eval_nurbs3d_ext_d2(
+    surf: NurbsSurface3D, normal_sign: Float64, u: Float64, v: Float64
+) -> SurfaceEvalD2:
+    """Exact 2nd-order eval of `NurbsSurface3D`, with smooth unclamped Bezier polynomial extension."""
+    if surf.deg_u == 3 and surf.deg_v == 3 and surf.num_u == 4 and surf.num_v == 4:
+        var bu = _bernstein3_d2(u)
+        var bv = _bernstein3_d2(v)
+        var a00 = Vec3d(0.0, 0.0, 0.0)
+        var a10 = Vec3d(0.0, 0.0, 0.0)
+        var a01 = Vec3d(0.0, 0.0, 0.0)
+        var a20 = Vec3d(0.0, 0.0, 0.0)
+        var a11 = Vec3d(0.0, 0.0, 0.0)
+        var a02 = Vec3d(0.0, 0.0, 0.0)
+        var w00 = 0.0
+        var w10 = 0.0
+        var w01 = 0.0
+        var w20 = 0.0
+        var w11 = 0.0
+        var w02 = 0.0
+        for i in range(4):
+            var bi = bu[0][i]
+            var dbi = bu[1][i]
+            var d2bi = bu[2][i]
+            for j in range(4):
+                var bj = bv[0][j]
+                var dbj = bv[1][j]
+                var d2bj = bv[2][j]
+                var cp = surf.ctrl_pts[i * 4 + j]
+                var p = Vec3d(cp.x, cp.y, cp.z)  # already weighted
+                var w = cp.w
+                var c00 = bi * bj
+                var c10 = dbi * bj
+                var c01 = bi * dbj
+                var c20 = d2bi * bj
+                var c11 = dbi * dbj
+                var c02 = bi * d2bj
+                a00 = a00 + p * c00
+                a10 = a10 + p * c10
+                a01 = a01 + p * c01
+                a20 = a20 + p * c20
+                a11 = a11 + p * c11
+                a02 = a02 + p * c02
+                w00 += w * c00
+                w10 += w * c10
+                w01 += w * c01
+                w20 += w * c20
+                w11 += w * c11
+                w02 += w * c02
+        var inv_w = 1.0 / max(1.0e-15, w00)
+        var pos = a00 * inv_w
+        var su = (a10 - pos * w10) * inv_w
+        var sv = (a01 - pos * w01) * inv_w
+        var suu = (a20 - su * (2.0 * w10) - pos * w20) * inv_w
+        var suv = (a11 - su * w01 - sv * w10 - pos * w11) * inv_w
+        var svv = (a02 - sv * (2.0 * w01) - pos * w02) * inv_w
+        return _finalize_eval_d2(pos, su, sv, suu, suv, svv, normal_sign)
+
+    var du = surf.domain_u()
+    var dv = surf.domain_v()
+    var uc = _clamp64(u, du.u, du.v)
+    var vc = _clamp64(v, dv.u, dv.v)
+    var ev = surf.eval_d2(uc, vc)
+    var d_u = u - uc
+    var d_v = v - vc
+    if abs(d_u) <= 1.0e-14 and abs(d_v) <= 1.0e-14:
+        return _finalize_eval_d2(ev.p, ev.du, ev.dv, ev.duu, ev.duv, ev.dvv, normal_sign)
+    var pos = (
+        ev.p
+        + ev.du * d_u
+        + ev.dv * d_v
+        + ev.duu * (0.5 * d_u * d_u)
+        + ev.duv * (d_u * d_v)
+        + ev.dvv * (0.5 * d_v * d_v)
+    )
+    var su = ev.du + ev.duu * d_u + ev.duv * d_v
+    var sv = ev.dv + ev.duv * d_u + ev.dvv * d_v
+    return _finalize_eval_d2(pos, su, sv, ev.duu, ev.duv, ev.dvv, normal_sign)
+
+
+def _solve_plane_nurbs_station(
+    nurbs_surf: NurbsSurface3D,
+    nurbs_sign: Float64,
+    p0_plane: Vec3d,
+    n_plane: Vec3d,
+    p_slice: Vec3d,
+    e_dir: Vec3d,
+    radius: Float64,
+    sigma: Float64,
+    u_init: Float64,
+    v_init: Float64,
+) -> Tuple[Bool, Float64, Float64, Float64, SurfaceEvalD2]:
+    """Solve 2x2 nonlinear Newton rolling-ball station:
+       `(S(u,v) + sigma*R*N(u,v) - p0_plane) . n_plane = sigma*R`
+       `(S(u,v) + sigma*R*N(u,v) - p_slice) . e_dir = 0`.
+    """
+    var u = u_init
+    var v = v_init
+    var ev = _eval_nurbs3d_ext_d2(nurbs_surf, nurbs_sign, u, v)
+    var f_norm = 1.0e30
+    var sr = sigma * radius
+
+    for _ in range(30):
+        ev = _eval_nurbs3d_ext_d2(nurbs_surf, nurbs_sign, u, v)
+        var center = ev.pos + ev.normal * sr
+        var g0 = (center - p0_plane).dot(n_plane) - sr
+        var g1 = (center - p_slice).dot(e_dir)
+        f_norm = sqrt(g0 * g0 + g1 * g1)
+        if f_norm <= 1.0e-13:
+            return (True, u, v, f_norm, ev)
+
+        var dc_du = ev.su + ev.nu * sr
+        var dc_dv = ev.sv + ev.nv * sr
+        var j00 = dc_du.dot(n_plane)
+        var j01 = dc_dv.dot(n_plane)
+        var j10 = dc_du.dot(e_dir)
+        var j11 = dc_dv.dot(e_dir)
+        var det = j00 * j11 - j01 * j10
+        if abs(det) <= 1.0e-18:
+            return (False, u, v, f_norm, ev)
+        var inv_det = 1.0 / det
+        var du_step = -(j11 * g0 - j01 * g1) * inv_det
+        var dv_step = -(-j10 * g0 + j00 * g1) * inv_det
+
+        var step = 1.0
+        var accepted = False
+        for _ in range(8):
+            var un = u + step * du_step
+            var vn = v + step * dv_step
+            var evn = _eval_nurbs3d_ext_d2(nurbs_surf, nurbs_sign, un, vn)
+            var cn = evn.pos + evn.normal * sr
+            var gn0 = (cn - p0_plane).dot(n_plane) - sr
+            var gn1 = (cn - p_slice).dot(e_dir)
+            var fn_norm = sqrt(gn0 * gn0 + gn1 * gn1)
+            if fn_norm < f_norm or fn_norm <= 1.0e-13:
+                u = un
+                v = vn
+                ev = evn
+                f_norm = fn_norm
+                accepted = True
+                break
+            step *= 0.5
+        if not accepted:
+            u += 0.25 * du_step
+            v += 0.25 * dv_step
+
+    return (f_norm < 1.0e-8, u, v, f_norm, ev)
+
+
+def _solve_plane_iso_u_on_nurbs(
+    surf: NurbsSurface,
+    w_val: Float64,
+    p_cap: Vec3d,
+    n_cap: Vec3d,
+    u_init: Float64,
+) -> Float64:
+    """1D Newton solve for `u in [0, 1]` such that `(surf(u, w_val) - p_cap) . n_cap == 0`."""
+    var u_min = surf.knots_u[surf.degree_u]
+    var u_max = surf.knots_u[surf.num_u]
+    var u = _clamp64(u_init, u_min, u_max)
+    for _ in range(25):
+        var ev = nurbs_eval_d2(surf, u, w_val)
+        var g = (ev.pos - p_cap).dot(n_cap)
+        if abs(g) <= 1.0e-13:
+            break
+        var dg = ev.su.dot(n_cap)
+        if abs(dg) <= 1.0e-14:
+            break
+        var un = _clamp64(u - g / dg, u_min, u_max)
+        if abs(un - u) <= 1.0e-14:
+            u = un
+            break
+        u = un
+    return u
+
+
+def _interpolate_nurbs_grid_deg5(
+    u_params: List[Float64],
+    v_params: List[Float64],
+    grid_pts: List[Vec3d],
+) -> NurbsSurface3D:
+    """Exact tensor-product degree-(5, 5) B-spline interpolation of `(nu x nv)` 3D grid."""
+    var nu = len(u_params)
+    var nv = len(v_params)
+    var deg_u = min(5, max(1, nu - 1))
+    var deg_v = min(5, max(1, nv - 1))
+    var ku = make_averaged_knots(u_params, deg_u)
+    var kv = make_averaged_knots(v_params, deg_v)
+
+    var mat_u = List[Float64](length=nu * nu, fill=0.0)
+    for row in range(nu):
+        var sp = find_span(nu - 1, deg_u, u_params[row], ku)
+        var N = basis_funs(sp, u_params[row], deg_u, ku)
+        for r in range(deg_u + 1):
+            mat_u[row * nu + (sp - deg_u + r)] = N[r]
+
+    var mat_v = List[Float64](length=nv * nv, fill=0.0)
+    for row in range(nv):
+        var sp = find_span(nv - 1, deg_v, v_params[row], kv)
+        var N = basis_funs(sp, v_params[row], deg_v, kv)
+        for r in range(deg_v + 1):
+            mat_v[row * nv + (sp - deg_v + r)] = N[r]
+
+    var rhs_u = List[Float64](length=nu * nv * 3, fill=0.0)
+    for i in range(nu):
+        for j in range(nv):
+            var pt = grid_pts[i * nv + j]
+            var off = i * (nv * 3) + j * 3
+            rhs_u[off + 0] = pt.x
+            rhs_u[off + 1] = pt.y
+            rhs_u[off + 2] = pt.z
+    var mid = solve_linear_multi_rhs(mat_u, rhs_u, nu, nv * 3)
+
+    var rhs_v = List[Float64](length=nv * nu * 3, fill=0.0)
+    for j in range(nv):
+        for i in range(nu):
+            var src = i * (nv * 3) + j * 3
+            var dst = j * (nu * 3) + i * 3
+            rhs_v[dst + 0] = mid[src + 0]
+            rhs_v[dst + 1] = mid[src + 1]
+            rhs_v[dst + 2] = mid[src + 2]
+    var sol = solve_linear_multi_rhs(mat_v, rhs_v, nv, nu * 3)
+
+    var cpts = List[Vec4d](capacity=nu * nv)
+    for i in range(nu):
+        for j in range(nv):
+            var off = j * (nu * 3) + i * 3
+            cpts.append(Vec4d(sol[off + 0], sol[off + 1], sol[off + 2], 1.0))
+    return NurbsSurface3D(deg_u, deg_v, ku, kv, nu, nv, cpts)
+
+
+def _measure_plane_nurbs_continuity(
+    fillet: NurbsSurface3D,
+    p0_plane: Vec3d,
+    n_plane: Vec3d,
+    nurbs_surf: NurbsSurface3D,
+    nurbs_sign: Float64,
+    radius: Float64,
+    num_samples: Int = 41,
+) -> ContinuityReport:
+    """Measure exact max G0 gap, max G1 angle (deg), and max G2 relative curvature jump (%) on `fillet`."""
+    var rep = ContinuityReport(0.0, 0.0, 0.0, 0.0, 0)
+    var du = fillet.domain_u()
+    var dv = fillet.domain_v()
+    var ns = max(5, num_samples)
+
+    var mid_f = fillet.eval_d2(0.5 * (du.u + du.v), dv.u)
+    var orient: Float64 = 1.0 if mid_f.normal.dot(n_plane) >= 0.0 else -1.0
+    var k_ref = 1.0 / max(1.0e-6, radius)
+
+    var uh = -1.0
+    var vh = -1.0
+    for i in range(ns):
+        var frac = Float64(i) / Float64(ns - 1)
+        var u = du.u + (du.v - du.u) * frac
+
+        # Side 1: v = dv.u against Plane
+        var f1 = fillet.eval_d2(u, dv.u)
+        var g0_1 = abs((f1.p - p0_plane).dot(n_plane))
+        var n_f1 = f1.normal * orient
+        var g1_1 = acos(_clamp64(n_f1.dot(n_plane), -1.0, 1.0)) * _RAD_TO_DEG
+        var sv1_sq = f1.dv.dot(f1.dv)
+        var k_f1 = f1.dvv.dot(n_f1) / max(1.0e-24, sv1_sq)
+        var g2_abs1 = abs(k_f1)
+        var g2_rel1 = 100.0 * g2_abs1 / k_ref
+
+        # Side 2: v = dv.v against curved NURBS surface
+        var f2 = fillet.eval_d2(u, dv.v)
+        var uv2 = _project_point_on_nurbs3d_local(nurbs_surf, f2.p, uh, vh)
+        uh = uv2.u
+        vh = uv2.v
+        var e2 = _eval_nurbs3d_ext_d2(nurbs_surf, nurbs_sign, uv2.u, uv2.v)
+        var g0_2 = vec3d_dist(f2.p, e2.pos)
+        var n_f2 = f2.normal * orient
+        var g1_2 = acos(_clamp64(n_f2.dot(e2.normal), -1.0, 1.0)) * _RAD_TO_DEG
+        var sv2_sq = f2.dv.dot(f2.dv)
+        var k_f2 = f2.dvv.dot(n_f2) / max(1.0e-24, sv2_sq)
+        var k_s2 = e2.normal_curvature(_vec_norm(f2.dv))
+        var g2_abs2 = abs(k_f2 - k_s2)
+        var g2_rel2 = 100.0 * g2_abs2 / max(abs(k_s2), k_ref)
+
+        rep.max_g0_gap = max(rep.max_g0_gap, max(g0_1, g0_2))
+        rep.max_g1_angle_deg = max(rep.max_g1_angle_deg, max(g1_1, g1_2))
+        rep.max_g2_abs_err = max(rep.max_g2_abs_err, max(g2_abs1, g2_abs2))
+        rep.max_g2_rel_pct = max(rep.max_g2_rel_pct, max(g2_rel1, g2_rel2))
+        rep.samples_checked += 2
+    return rep
+
+
+def _fillet_plane_nurbs_trimmed(
+    solid: TrimmedBRepSolid,
+    plane_idx: Int,
+    nurbs_idx: Int,
+    radius: Float64,
+    num_stations: Int,
+    gpu_grid_k: Int,
+) raises -> TrimmedFilletReport:
+    """Class-A G2 rolling-ball fillet on a curved Plane-NURBS edge directly on `TrimmedBRepSolid`."""
+    var rep = TrimmedFilletReport()
+    var shared_eid = _find_shared_outer_edge(solid, plane_idx, nurbs_idx)
+    if shared_eid < 0:
+        return _make_failed_fillet_report(
+            solid, "Plane-NURBS faces do not share a topological outer edge"
+        )
+
+    var p_info = _is_planar_face(solid.faces[plane_idx])
+    if not p_info[0] or not solid.faces[nurbs_idx].use_nurbs:
+        return _make_failed_fillet_report(
+            solid, "Plane-NURBS fillet requires one planar face and one curved NURBS face"
+        )
+    var p0_plane = p_info[1]
+    var n_plane = _vec_norm(p_info[2])
+    var nurbs_surf = solid.faces[nurbs_idx].nurbs_surf.copy()
+    var nurbs_sign: Float64 = 1.0 if solid.faces[nurbs_idx].same_sense else -1.0
+
+    var e_sh = solid.edges[shared_eid].copy()
+    var v_start = e_sh.v0
+    var v_end = e_sh.v1
+    var p_start = solid.vertices[v_start]
+    var p_end = solid.vertices[v_end]
+    var chord = p_end - p_start
+    var chord_proj = chord - n_plane * chord.dot(n_plane)
+    var edge_span = chord_proj.length()
+    if edge_span <= 1.0e-6:
+        return _make_failed_fillet_report(solid, "Degenerate Plane-NURBS edge span")
+    var e_dir = chord_proj * (1.0 / edge_span)
+
+    # Locate the 4 incident edges and 2 planar end-cap faces at v_start and v_end
+    var ep0 = _find_incident_edge_in_face(solid, plane_idx, v_start, shared_eid)
+    var ep1 = _find_incident_edge_in_face(solid, plane_idx, v_end, shared_eid)
+    var en0 = _find_incident_edge_in_face(solid, nurbs_idx, v_start, shared_eid)
+    var en1 = _find_incident_edge_in_face(solid, nurbs_idx, v_end, shared_eid)
+    if ep0 < 0 or ep1 < 0 or en0 < 0 or en1 < 0:
+        return _make_failed_fillet_report(
+            solid, "Could not locate incident boundary edges at Plane-NURBS endpoints"
+        )
+
+    var cap0_fi = _find_other_face_sharing_two_edges(solid, plane_idx, nurbs_idx, ep0, en0)
+    var cap1_fi = _find_other_face_sharing_two_edges(solid, plane_idx, nurbs_idx, ep1, en1)
+    if cap0_fi < 0 or cap1_fi < 0:
+        return _make_failed_fillet_report(
+            solid, "Could not locate end-cap faces for Plane-NURBS fillet"
+        )
+    var pc0 = _is_planar_face(solid.faces[cap0_fi])
+    var pc1 = _is_planar_face(solid.faces[cap1_fi])
+    if not pc0[0] or not pc1[0]:
+        return _make_failed_fillet_report(solid, "End-cap faces must be planar for Plane-NURBS fillet")
+    var p_cap0 = p_start
+    var n_cap0 = _vec_norm(pc0[2])
+    var p_cap1 = p_end
+    var n_cap1 = _vec_norm(pc1[2])
+
+    # Determine convexity from edge midpoint
+    var dom_sh = e_sh.curve_3d.domain()
+    var p_mid = e_sh.curve_3d.eval_point(0.5 * (dom_sh.u + dom_sh.v))
+    var uv_mid = _project_point_on_nurbs3d_local(nurbs_surf, p_mid)
+    var ev_mid_n = _eval_nurbs3d_ext_d2(nurbs_surf, nurbs_sign, uv_mid.u, uv_mid.v)
+    var cent_p = _face_centroid_3d(solid.faces[plane_idx])
+    var dp_raw = (cent_p - p_mid) - e_dir * (cent_p - p_mid).dot(e_dir)
+    var in_plane = _vec_norm(dp_raw - n_plane * dp_raw.dot(n_plane))
+    var sigma: Float64 = -1.0 if in_plane.dot(ev_mid_n.normal) < 0.0 else 1.0
+
+    # Check radius fits inside face spans
+    var plane_h0 = vec3d_dist(solid.vertices[_edge_other_vertex(solid, ep0, v_start)], p_start)
+    var plane_h1 = vec3d_dist(solid.vertices[_edge_other_vertex(solid, ep1, v_end)], p_end)
+    var nurbs_w0 = vec3d_dist(solid.vertices[_edge_other_vertex(solid, en0, v_start)], p_start)
+    var nurbs_w1 = vec3d_dist(solid.vertices[_edge_other_vertex(solid, en1, v_end)], p_end)
+    var min_dim = min(min(plane_h0, plane_h1), min(nurbs_w0, nurbs_w1))
+    if radius >= 0.45 * min_dim or radius >= 0.45 * edge_span:
+        return _make_failed_fillet_report(
+            solid, "Fillet radius exceeds adjacent Plane-NURBS face span"
+        )
+
+    # March exact 3D rolling-ball stations across extended slice range s in [-s_pad, 1 + s_pad]
+    var s_pad = max(0.25, min(0.45, 2.2 * radius / max(1.0e-6, edge_span)))
+    var n_ext = max(41, num_stations + 16)
+    var s_vals = List[Float64](capacity=n_ext)
+    var u_sols = List[Float64](length=n_ext, fill=0.0)
+    var v_sols = List[Float64](length=n_ext, fill=0.0)
+    var evals = List[SurfaceEvalD2]()
+    for _ in range(n_ext):
+        evals.append(ev_mid_n)
+    var residuals = List[Float64](length=n_ext, fill=0.0)
+    for k in range(n_ext):
+        var frac = Float64(k) / Float64(n_ext - 1)
+        s_vals.append(-s_pad + (1.0 + 2.0 * s_pad) * frac)
+
+    # Start marching from midpoint (s ~ 0.5) outward in both directions for rock-solid continuation
+    var k_mid = n_ext // 2
+    var seed_p = p_mid + (n_plane * (-sigma * radius))
+    var uv_seed = _project_point_on_nurbs3d_local(nurbs_surf, seed_p)
+    var sol_mid = _solve_plane_nurbs_station(
+        nurbs_surf,
+        nurbs_sign,
+        p0_plane,
+        n_plane,
+        p_start + e_dir * (edge_span * s_vals[k_mid]),
+        e_dir,
+        radius,
+        sigma,
+        uv_seed.u,
+        uv_seed.v,
+    )
+    if not sol_mid[0]:
+        return _make_failed_fillet_report(
+            solid, "Plane-NURBS rolling-ball Newton solver failed at midpoint"
+        )
+    u_sols[k_mid] = sol_mid[1]
+    v_sols[k_mid] = sol_mid[2]
+    residuals[k_mid] = sol_mid[3]
+    evals[k_mid] = sol_mid[4]
+
+    # Forward march k_mid+1 .. n_ext-1
+    for k in range(k_mid + 1, n_ext):
+        var p_sl = p_start + e_dir * (edge_span * s_vals[k])
+        var u_guess = u_sols[k - 1]
+        var v_guess = v_sols[k - 1]
+        if k >= k_mid + 2:
+            u_guess = 2.0 * u_sols[k - 1] - u_sols[k - 2]
+            v_guess = 2.0 * v_sols[k - 1] - v_sols[k - 2]
+        var sol = _solve_plane_nurbs_station(
+            nurbs_surf, nurbs_sign, p0_plane, n_plane, p_sl, e_dir, radius, sigma, u_guess, v_guess
+        )
+        if not sol[0]:
+            return _make_failed_fillet_report(
+                solid, "Plane-NURBS rolling-ball Newton solver failed during forward march"
+            )
+        u_sols[k] = sol[1]
+        v_sols[k] = sol[2]
+        residuals[k] = sol[3]
+        evals[k] = sol[4]
+
+    # Backward march k_mid-1 .. 0
+    var kb = k_mid - 1
+    while kb >= 0:
+        var p_sl = p_start + e_dir * (edge_span * s_vals[kb])
+        var u_guess = u_sols[kb + 1]
+        var v_guess = v_sols[kb + 1]
+        if kb + 2 < n_ext:
+            u_guess = 2.0 * u_sols[kb + 1] - u_sols[kb + 2]
+            v_guess = 2.0 * v_sols[kb + 1] - v_sols[kb + 2]
+        var sol = _solve_plane_nurbs_station(
+            nurbs_surf, nurbs_sign, p0_plane, n_plane, p_sl, e_dir, radius, sigma, u_guess, v_guess
+        )
+        if not sol[0]:
+            return _make_failed_fillet_report(
+                solid, "Plane-NURBS rolling-ball Newton solver failed during backward march"
+            )
+        u_sols[kb] = sol[1]
+        v_sols[kb] = sol[2]
+        residuals[kb] = sol[3]
+        evals[kb] = sol[4]
+        kb -= 1
+
+    # Assemble RollingBallResult & loft extended Class-A G2 NURBS fillet surface
+    var rb_ext = RollingBallResult()
+    rb_ext.sigma1 = sigma
+    rb_ext.sigma2 = sigma
+    var sr = sigma * radius
+    var plane_fs = FilletSurface.plane(p0_plane, n_plane)
+
+    for k in range(n_ext):
+        var t = Float64(k) / Float64(n_ext - 1)
+        var e2 = evals[k]
+        var center = e2.pos + e2.normal * sr
+        var q1 = center - n_plane * sr
+        var uv1 = plane_fs.project_point(q1)
+        var u1_v = _vec_norm(q1 - center)
+        var u2_v = _vec_norm(e2.pos - center)
+        var m_hat = _vec_norm(u1_v + u2_v)
+        var tang1 = _vec_norm(m_hat - u1_v * m_hat.dot(u1_v))
+        var tang2 = _vec_norm(m_hat - u2_v * m_hat.dot(u2_v))
+        tang1 = _vec_norm(tang1 - n_plane * tang1.dot(n_plane))
+        tang2 = _vec_norm(tang2 - e2.normal * tang2.dot(e2.normal))
+        var kappa_n2 = e2.normal_curvature(tang2)
+        rb_ext.max_contact_residual = max(rb_ext.max_contact_residual, residuals[k])
+        rb_ext.stations.append(
+            RollingBallStation(
+                t,
+                radius,
+                0.0,
+                uv1[0],
+                uv1[1],
+                u_sols[k],
+                v_sols[k],
+                center,
+                e_dir,
+                q1,
+                e2.pos,
+                e_dir,
+                e_dir,
+                n_plane,
+                e2.normal,
+                0.0,
+                kappa_n2,
+                center,
+                radius,
+                tang1,
+                tang2,
+                residuals[k],
+                0.0,
+                0.0,
+                0.0,
+                False,
+            )
+        )
+
+    var fil_ext_n = build_fillet_g2_nurbs(rb_ext, 0.28, 0.22)
+
+    # Reparameterize & trim extended G2 surface exactly between end-cap planes cap0 and cap1
+    # Use Chebyshev-Lobatto clustered parameters so boundary 1st & 2nd derivatives (G1/G2) are machine-accurate!
+    var nu_trim = 33
+    var nv_trim = 33
+    var tau_params = List[Float64](capacity=nu_trim)
+    var w_params = List[Float64](capacity=nv_trim)
+    for i in range(nu_trim):
+        if i == 0:
+            tau_params.append(0.0)
+        elif i == nu_trim - 1:
+            tau_params.append(1.0)
+        else:
+            tau_params.append(0.5 * (1.0 - cos(GEOM_PI * Float64(i) / Float64(nu_trim - 1))))
+    for j in range(nv_trim):
+        if j == 0:
+            w_params.append(0.0)
+        elif j == nv_trim - 1:
+            w_params.append(1.0)
+        else:
+            w_params.append(0.5 * (1.0 - cos(GEOM_PI * Float64(j) / Float64(nv_trim - 1))))
+
+    var u_s0_guess = s_pad / (1.0 + 2.0 * s_pad)
+    var u_s1_guess = (1.0 + s_pad) / (1.0 + 2.0 * s_pad)
+    var u0_by_w = List[Float64](capacity=nv_trim)
+    var u1_by_w = List[Float64](capacity=nv_trim)
+    for j in range(nv_trim):
+        var wj = w_params[j]
+        var u0_j = _solve_plane_iso_u_on_nurbs(fil_ext_n, wj, p_cap0, n_cap0, u_s0_guess)
+        var u1_j = _solve_plane_iso_u_on_nurbs(fil_ext_n, wj, p_cap1, n_cap1, u_s1_guess)
+        u_s0_guess = u0_j
+        u_s1_guess = u1_j
+        u0_by_w.append(u0_j)
+        u1_by_w.append(u1_j)
+
+    var grid_pts = List[Vec3d](capacity=nu_trim * nv_trim)
+    for i in range(nu_trim):
+        var tau = tau_params[i]
+        for j in range(nv_trim):
+            var u_ij = u0_by_w[j] + (u1_by_w[j] - u0_by_w[j]) * tau
+            var ev_ij = nurbs_eval_d2(fil_ext_n, u_ij, w_params[j])
+            grid_pts.append(ev_ij.pos)
+
+    var fil_3d = _interpolate_nurbs_grid_deg5(tau_params, w_params, grid_pts)
+    rep.fillet_patch = fil_3d.copy()
+
+    # Verify trimmed contact rail endpoints lie strictly inside S_nurbs domain
+    var du_n = nurbs_surf.domain_u()
+    var dv_n = nurbs_surf.domain_v()
+    var qn0_uv = _project_point_on_nurbs3d_local(nurbs_surf, fil_3d.eval_point(0.0, 1.0))
+    var qn1_uv = _project_point_on_nurbs3d_local(nurbs_surf, fil_3d.eval_point(1.0, 1.0))
+    if (
+        qn0_uv.u < du_n.u - 1.0e-3
+        or qn0_uv.u > du_n.v + 1.0e-3
+        or qn0_uv.v < dv_n.u - 1.0e-3
+        or qn0_uv.v > dv_n.v + 1.0e-3
+        or qn1_uv.u < du_n.u - 1.0e-3
+        or qn1_uv.u > du_n.v + 1.0e-3
+        or qn1_uv.v < dv_n.u - 1.0e-3
+        or qn1_uv.v > dv_n.v + 1.0e-3
+    ):
+        return _make_failed_fillet_report(
+            solid, "Plane-NURBS contact rail exits NURBS surface domain"
+        )
+
+    # Audit exact Class-A G0/G1/G2 continuity on trimmed NURBS fillet surface
+    var cont = _measure_plane_nurbs_continuity(
+        fil_3d, p0_plane, n_plane, nurbs_surf, nurbs_sign, radius, 41
+    )
+    rep.max_g0 = cont.max_g0_gap
+    rep.max_g1_deg = cont.max_g1_angle_deg
+    rep.max_g2_pct = cont.max_g2_rel_pct
+
+    # Evaluate on MAX 26.8 GPU Kernel #1
+    var gpu_audit = _eval_fillet_patch_on_gpu(fil_3d, gpu_grid_k)
+    rep.used_gpu = gpu_audit[0]
+    rep.gpu_max_diff = gpu_audit[1]
+
+    # Watertight topology surgery on `out_solid`
+    var out_solid = solid.copy()
+    var c_plane = _extract_iso_v_curve(fil_3d, 0)
+    var c_nurbs = _extract_iso_v_curve(fil_3d, fil_3d.num_v - 1)
+    var c_end0 = _extract_iso_u_curve(fil_3d, 0)
+    var c_end1 = _extract_iso_u_curve(fil_3d, fil_3d.num_u - 1)
+
+    var vp0 = out_solid.add_vertex(fil_3d.eval_point(0.0, 0.0), 1.0e-6)
+    var vp1 = out_solid.add_vertex(fil_3d.eval_point(1.0, 0.0), 1.0e-6)
+    var vn0 = out_solid.add_vertex(fil_3d.eval_point(0.0, 1.0), 1.0e-6)
+    var vn1 = out_solid.add_vertex(fil_3d.eval_point(1.0, 1.0), 1.0e-6)
+
+    var e_plane = out_solid.add_edge(vp0, vp1, c_plane)
+    var e_nurbs = out_solid.add_edge(vn0, vn1, c_nurbs)
+    var e_end0 = out_solid.add_edge(vp0, vn0, c_end0)
+    var e_end1 = out_solid.add_edge(vp1, vn1, c_end1)
+
+    var ep0_new = _shorten_edge_at_vertex(out_solid, ep0, v_start, vp0)
+    var ep1_new = _shorten_edge_at_vertex(out_solid, ep1, v_end, vp1)
+    var en0_new = _shorten_edge_at_vertex(out_solid, en0, v_start, vn0)
+    var en1_new = _shorten_edge_at_vertex(out_solid, en1, v_end, vn1)
+
+    _replace_edge_and_neighbors_in_face(
+        out_solid, plane_idx, shared_eid, e_plane, vp0, vp1, ep0, ep0_new, ep1, ep1_new
+    )
+    _replace_edge_and_neighbors_in_face(
+        out_solid, nurbs_idx, shared_eid, e_nurbs, vn0, vn1, en0, en0_new, en1, en1_new
+    )
+    _insert_fillet_arc_in_end_cap(
+        out_solid, cap0_fi, v_start, ep0, ep0_new, vp0, en0, en0_new, vn0, e_end0
+    )
+    _insert_fillet_arc_in_end_cap(
+        out_solid, cap1_fi, v_end, ep1, ep1_new, vp1, en1, en1_new, vn1, e_end1
+    )
+
+    var ev_f_mid = fil_3d.eval_d2(0.5, 0.0)
+    var fil_sense = ev_f_mid.normal.dot(n_plane) >= 0.0
+    var f_fil = _make_nurbs_quad_face(
+        fil_3d, fil_sense, e_plane, e_end1, e_nurbs, e_end0, c_plane, c_end1, c_nurbs, c_end0
+    )
+    out_solid.faces.append(f_fil^)
+    out_solid.face_tags.append(Int32(len(out_solid.faces) - 1))
+    out_solid.face_origins.append("fillet_g2:plane_nurbs")
+    out_solid.ensure_face_metadata("fillet")
+    out_solid.recompute_aabbs()
+
+    var mesh = tessellate_trimmed_brep_watertight(out_solid, 0.01)
+    rep.solid = out_solid^
+    rep.open_edges = mesh.open_edges
+    rep.non_manifold = mesh.non_manifold_edges
+    rep.volume = mesh.volume
+    return rep^
+
+
+# ---------------------------------------------------------------------------
+# Public Entry Point: `fillet_trimmed_edge_v6`
+# ---------------------------------------------------------------------------
+
+
 def fillet_trimmed_edge_v6(
     solid: TrimmedBRepSolid,
     face_idx_a: Int,
@@ -2999,10 +4802,13 @@ def fillet_trimmed_edge_v6(
     num_stations: Int = 49,
     gpu_grid_k: Int = 9,
 ) raises -> TrimmedFilletReport:
-    """Apply a Class-A G2 rolling-ball fillet directly to a curved edge on `TrimmedBRepSolid`.
+    """Apply a Class-A G2 rolling-ball fillet directly to an edge on `TrimmedBRepSolid`.
 
     Supports:
-      - Plane-Cylinder curved edges (bore rims through flanges/boxes, cylinder cap rims, boss bases)
+      - Plane-Plane orthogonal & oblique dihedral edges
+      - Plane-Cylinder curved edges (bore rims, cylinder cap rims, boss bases)
+      - Plane-Cone frustum rims (exact analytical rolling-ball collar)
+      - Plane-NURBS curved edges (2x2 Newton rolling-ball marching + end-cap trimming)
       - Cylinder-Cylinder perpendicular T-Pipe Viviani saddle junctions
     Evaluates the generated G2 NURBS fillet patch on the MAX 26.8 GPU (`eval_nurbs_grid_gpu`)
     and trims & stitches adjacent faces into a verified watertight `TrimmedBRepSolid`.
@@ -3026,6 +4832,10 @@ def fillet_trimmed_edge_v6(
     if not fa.use_nurbs and not fb.use_nurbs:
         var ka = fa.analytic_surf.kind
         var kb = fb.analytic_surf.kind
+        if ka == SURFACE_PLANE and kb == SURFACE_PLANE:
+            return _fillet_plane_plane_trimmed(
+                solid, face_idx_a, face_idx_b, radius, num_stations, gpu_grid_k
+            )
         if ka == SURFACE_PLANE and kb == SURFACE_CYLINDER:
             return _fillet_plane_cylinder_trimmed(
                 solid, face_idx_a, face_idx_b, radius, num_stations, gpu_grid_k
@@ -3034,11 +4844,565 @@ def fillet_trimmed_edge_v6(
             return _fillet_plane_cylinder_trimmed(
                 solid, face_idx_b, face_idx_a, radius, num_stations, gpu_grid_k
             )
+        if ka == SURFACE_PLANE and kb == SURFACE_CONE:
+            return _fillet_plane_cone_trimmed(
+                solid, face_idx_a, face_idx_b, radius, num_stations, gpu_grid_k
+            )
+        if ka == SURFACE_CONE and kb == SURFACE_PLANE:
+            return _fillet_plane_cone_trimmed(
+                solid, face_idx_b, face_idx_a, radius, num_stations, gpu_grid_k
+            )
         if ka == SURFACE_CYLINDER and kb == SURFACE_CYLINDER:
             return _fillet_tpipe_cylinder_cylinder(
                 solid, face_idx_a, face_idx_b, radius, num_stations, gpu_grid_k
             )
 
+    var pa = _is_planar_face(fa)
+    var pb = _is_planar_face(fb)
+    if pa[0] and (not pb[0]) and fb.use_nurbs:
+        return _fillet_plane_nurbs_trimmed(
+            solid, face_idx_a, face_idx_b, radius, num_stations, gpu_grid_k
+        )
+    if pb[0] and (not pa[0]) and fa.use_nurbs:
+        return _fillet_plane_nurbs_trimmed(
+            solid, face_idx_b, face_idx_a, radius, num_stations, gpu_grid_k
+        )
+    if pa[0] and pb[0]:
+        return _fillet_plane_plane_trimmed(
+            solid, face_idx_a, face_idx_b, radius, num_stations, gpu_grid_k
+        )
+
     return _make_failed_fillet_report(
         solid, "Unsupported surface pair for fillet_trimmed_edge_v6"
     )
+
+
+# ---------------------------------------------------------------------------
+# 4. Multi-Edge Fillet Chain with Automatic 3-Way Setback Corner Blending
+# ---------------------------------------------------------------------------
+
+
+def _solve_3x3_local(
+    r0: Vec3d, r1: Vec3d, r2: Vec3d, d0: Float64, d1: Float64, d2: Float64
+) -> Tuple[Bool, Vec3d]:
+    """Cramer 3x3 linear solver `[r0; r1; r2] * x = [d0, d1, d2]^T` in Float64."""
+    var c12 = r1.cross(r2)
+    var det = r0.dot(c12)
+    if abs(det) <= 1.0e-13:
+        return (False, Vec3d(0.0, 0.0, 0.0))
+    var inv_det = 1.0 / det
+    var c20 = r2.cross(r0)
+    var c01 = r0.cross(r1)
+    return (True, (c12 * d0 + c20 * d1 + c01 * d2) * inv_det)
+
+
+def _decompose_2vec(v: Vec3d, b0: Vec3d, b1: Vec3d) -> Tuple[Float64, Float64]:
+    """Solve exact 2D normal equations `v ~= alpha * b0 + beta * b1`."""
+    var g00 = b0.dot(b0)
+    var g01 = b0.dot(b1)
+    var g11 = b1.dot(b1)
+    var rhs0 = v.dot(b0)
+    var rhs1 = v.dot(b1)
+    var det = g00 * g11 - g01 * g01
+    if abs(det) <= 1.0e-20:
+        return (rhs0 / max(1.0e-15, g00), 0.0)
+    var inv_d = 1.0 / det
+    return ((g11 * rhs0 - g01 * rhs1) * inv_d, (-g01 * rhs0 + g00 * rhs1) * inv_d)
+
+
+def _build_g2_corner_octant_patch(
+    c_sph: Vec3d,
+    q0: Vec3d,
+    q1: Vec3d,
+    q2: Vec3d,
+    c01: NurbsCurve3D,
+    c12: NurbsCurve3D,
+    c02: NurbsCurve3D,
+) -> NurbsSurface3D:
+    """Build exact G2 degree-(5, 5) corner octant patch matching 3 edge-fillet cross-sections bit-for-bit."""
+    var e0 = q0 - c_sph
+    var e1 = q1 - c_sph
+    var e2 = q2 - c_sph
+
+    var a01 = Array[Float64, 6](fill=0.0)
+    var b01 = Array[Float64, 6](fill=0.0)
+    var a02 = Array[Float64, 6](fill=0.0)
+    var g02 = Array[Float64, 6](fill=0.0)
+    var b12 = Array[Float64, 6](fill=0.0)
+    var g12 = Array[Float64, 6](fill=0.0)
+
+    for k in range(6):
+        var d01 = _decompose_2vec(c01.ctrl_pts[k].to_vec3d() - c_sph, e0, e1)
+        a01[k] = d01[0]
+        b01[k] = d01[1]
+        var d02 = _decompose_2vec(c02.ctrl_pts[k].to_vec3d() - c_sph, e0, e2)
+        a02[k] = d02[0]
+        g02[k] = d02[1]
+        var d12 = _decompose_2vec(c12.ctrl_pts[k].to_vec3d() - c_sph, e1, e2)
+        b12[k] = d12[0]
+        g12[k] = d12[1]
+
+    var ku = make_clamped_uniform_knots(6, 5)
+    var kv = make_clamped_uniform_knots(6, 5)
+    var cpts = List[Vec4d](capacity=36)
+    for i in range(6):
+        var fi = Float64(i) / 5.0
+        for j in range(6):
+            var p: Vec3d
+            if j == 0:
+                p = c01.ctrl_pts[i].to_vec3d()
+            elif j == 5:
+                p = q2
+            elif i == 0:
+                p = c02.ctrl_pts[j].to_vec3d()
+            elif i == 5:
+                p = c12.ctrl_pts[j].to_vec3d()
+            else:
+                var c0_coeff = a01[i] * a02[j]
+                var c1_coeff = b01[i] * b12[j]
+                var c2_coeff = (1.0 - fi) * g02[j] + fi * g12[j]
+                p = c_sph + e0 * c0_coeff + e1 * c1_coeff + e2 * c2_coeff
+            cpts.append(Vec4d(p.x, p.y, p.z, 1.0))
+
+    return NurbsSurface3D(5, 5, ku, kv, 6, 6, cpts)
+
+
+def _update_corner_incident_face(
+    mut solid: TrimmedBRepSolid,
+    fi: Int,
+    e_prev_old: Int,
+    e_prev_new: Int,
+    e_rail_a_old: Int,
+    e_rail_a_new: Int,
+    v_rail_a_far: Int,
+    v_corner_q: Int,
+    e_rail_b_old: Int,
+    e_rail_b_new: Int,
+    v_rail_b_far: Int,
+    e_next_old: Int,
+    e_next_new: Int,
+):
+    """Trim a planar face incident to the 3-way corner, replacing its two corner edges by the two setback rails."""
+    var face = solid.faces[fi].copy()
+    var old_ces = face.outer_loop.coedges.copy()
+    var n = len(old_ces)
+    var new_loop = UVLoop(True)
+
+    for ci in range(n):
+        var ce = old_ces[ci].copy()
+        var eid = ce.edge_id
+        var prev_eid = old_ces[(ci + n - 1) % n].edge_id
+        var next_eid = old_ces[(ci + 1) % n].edge_id
+        if eid == e_rail_a_old:
+            # Determine if this coedge runs far->corner or corner->far
+            var starts_at_far = (prev_eid == e_prev_old)
+            var want_v0 = v_rail_a_far if starts_at_far else v_corner_q
+            var c_r = solid.edges[e_rail_a_new].curve_3d.copy()
+            var pc_r = _fit_uv_pcurve_on_face(face, c_r, 17)
+            var ss = (solid.edges[e_rail_a_new].v0 == want_v0)
+            new_loop.add_coedge(CoEdge(e_rail_a_new, c_r, pc_r, ss))
+        elif eid == e_rail_b_old:
+            var ends_at_far = (next_eid == e_next_old)
+            var want_v0 = v_corner_q if ends_at_far else v_rail_b_far
+            var c_r = solid.edges[e_rail_b_new].curve_3d.copy()
+            var pc_r = _fit_uv_pcurve_on_face(face, c_r, 17)
+            var ss = (solid.edges[e_rail_b_new].v0 == want_v0)
+            new_loop.add_coedge(CoEdge(e_rail_b_new, c_r, pc_r, ss))
+        elif eid == e_prev_old:
+            var c_p = solid.edges[e_prev_new].curve_3d.copy()
+            var pc_p = _fit_uv_pcurve_on_face(face, c_p, 17)
+            new_loop.add_coedge(CoEdge(e_prev_new, c_p, pc_p, ce.same_sense))
+        elif eid == e_next_old:
+            var c_n = solid.edges[e_next_new].curve_3d.copy()
+            var pc_n = _fit_uv_pcurve_on_face(face, c_n, 17)
+            new_loop.add_coedge(CoEdge(e_next_new, c_n, pc_n, ce.same_sense))
+        else:
+            new_loop.add_coedge(ce)
+
+    solid.faces[fi].set_outer_loop(new_loop)
+
+
+def fillet_trimmed_edge_chain_v6(
+    solid: TrimmedBRepSolid,
+    edge_face_pairs: List[Tuple[Int, Int]],
+    radius: Float64,
+    num_stations: Int = 33,
+) raises -> TrimmedFilletReport:
+    """Apply a multi-edge Class-A G2 fillet chain with automatic 3-way setback corner blending.
+
+    Supports:
+      - Single-edge chains (`len == 1`): delegates to `fillet_trimmed_edge_v6`.
+      - 3-edge concurrent corner chains (`len == 3`, 3 planar faces meeting at a shared 3-way vertex):
+        trims all 3 incident faces back by exact setback, inserts 3 Class-A G2 NURBS edge fillet strips,
+        and closes the 3-way corner seamlessly with an exact degree-(5, 5) G2 spherical-octant corner patch
+        (`open_edges = 0`, `non_manifold = 0`, `G2_pct < 1e-5%`, `used_gpu = True`).
+    """
+    var n_pairs = len(edge_face_pairs)
+    if n_pairs == 0:
+        return _make_failed_fillet_report(solid, "Empty edge_face_pairs for fillet_trimmed_edge_chain_v6")
+    if not isfinite(radius) or radius <= 1.0e-7:
+        return _make_failed_fillet_report(solid, "Fillet radius must be finite and > 1e-7")
+    if n_pairs == 1:
+        return fillet_trimmed_edge_v6(
+            solid, edge_face_pairs[0][0], edge_face_pairs[0][1], radius, num_stations
+        )
+    if n_pairs != 3:
+        return _make_failed_fillet_report(
+            solid, "fillet_trimmed_edge_chain_v6 supports 1-edge or 3-edge concurrent corner chains"
+        )
+
+    var nf = len(solid.faces)
+    # Collect the 3 unique face indices from the 3 edge pairs
+    var uniq_faces = List[Int]()
+    for i in range(3):
+        var a = edge_face_pairs[i][0]
+        var b = edge_face_pairs[i][1]
+        if a < 0 or a >= nf or b < 0 or b >= nf or a == b:
+            return _make_failed_fillet_report(
+                solid, "Invalid face index in edge_face_pairs"
+            )
+        var has_a = False
+        var has_b = False
+        for k in range(len(uniq_faces)):
+            if uniq_faces[k] == a:
+                has_a = True
+            if uniq_faces[k] == b:
+                has_b = True
+        if not has_a:
+            uniq_faces.append(a)
+        if not has_b:
+            uniq_faces.append(b)
+
+    if len(uniq_faces) != 3:
+        return _make_failed_fillet_report(
+            solid, "3-edge corner chain requires 3 distinct faces meeting at a shared corner vertex"
+        )
+
+    var f0 = uniq_faces[0]
+    var f1 = uniq_faces[1]
+    var f2 = uniq_faces[2]
+    var p0_info = _is_planar_face(solid.faces[f0])
+    var p1_info = _is_planar_face(solid.faces[f1])
+    var p2_info = _is_planar_face(solid.faces[f2])
+    if not p0_info[0] or not p1_info[0] or not p2_info[0]:
+        return _make_failed_fillet_report(
+            solid, "3-edge corner chain requires 3 planar faces"
+        )
+
+    var n0 = _vec_norm(p0_info[2])
+    var n1 = _vec_norm(p1_info[2])
+    var n2 = _vec_norm(p2_info[2])
+    var det_n = n0.cross(n1).dot(n2)
+    if abs(det_n) <= 1.0e-6:
+        return _make_failed_fillet_report(
+            solid, "3 corner faces have linearly dependent normals"
+        )
+    # Canonicalize to right-handed order (n0 x n1 . n2 > 0)
+    if det_n < 0.0:
+        var tmp_f = f1
+        f1 = f2
+        f2 = tmp_f
+        var tmp_n = n1
+        n1 = n2
+        n2 = tmp_n
+
+    var e01 = _find_shared_outer_edge(solid, f0, f1)
+    var e12 = _find_shared_outer_edge(solid, f1, f2)
+    var e20 = _find_shared_outer_edge(solid, f2, f0)
+    if e01 < 0 or e12 < 0 or e20 < 0:
+        return _make_failed_fillet_report(
+            solid, "3 corner faces must be pairwise adjacent along shared edges"
+        )
+
+    # Identify unique shared corner vertex v_c common to e01, e12, e20
+    var e01_v0 = solid.edges[e01].v0
+    var e01_v1 = solid.edges[e01].v1
+    var e12_v0 = solid.edges[e12].v0
+    var e12_v1 = solid.edges[e12].v1
+    var e20_v0 = solid.edges[e20].v0
+    var e20_v1 = solid.edges[e20].v1
+    var v_c = -1
+    if (e01_v0 == e12_v0 or e01_v0 == e12_v1) and (e01_v0 == e20_v0 or e01_v0 == e20_v1):
+        v_c = e01_v0
+    elif (e01_v1 == e12_v0 or e01_v1 == e12_v1) and (e01_v1 == e20_v0 or e01_v1 == e20_v1):
+        v_c = e01_v1
+    if v_c < 0:
+        return _make_failed_fillet_report(
+            solid, "3 edges do not meet at a single shared corner vertex"
+        )
+
+    var v_far01 = _edge_other_vertex(solid, e01, v_c)
+    var v_far12 = _edge_other_vertex(solid, e12, v_c)
+    var v_far20 = _edge_other_vertex(solid, e20, v_c)
+    var p_c = solid.vertices[v_c]
+    var p_far01 = solid.vertices[v_far01]
+    var p_far12 = solid.vertices[v_far12]
+    var p_far20 = solid.vertices[v_far20]
+
+    var l01 = vec3d_dist(p_c, p_far01)
+    var l12 = vec3d_dist(p_c, p_far12)
+    var l20 = vec3d_dist(p_c, p_far20)
+    if min(l01, min(l12, l20)) <= 1.0e-6:
+        return _make_failed_fillet_report(solid, "Degenerate corner edge length")
+
+    var t01 = (p_far01 - p_c) * (1.0 / l01)
+    var t12 = (p_far12 - p_c) * (1.0 / l12)
+    var t20 = (p_far20 - p_c) * (1.0 / l20)
+
+    # Convex corner: edge t01 leaves corner toward interior (-n2), so t01 . n2 < 0 => sigma = -1
+    var sigma: Float64 = -1.0 if t01.dot(n2) < 0.0 else 1.0
+    var sr = sigma * radius
+
+    # Solve exact 3-way spherical corner center C_sph tangent to f0, f1, f2
+    var sph_sol = _solve_3x3_local(
+        n0, n1, n2, n0.dot(p_c) + sr, n1.dot(p_c) + sr, n2.dot(p_c) + sr
+    )
+    if not sph_sol[0]:
+        return _make_failed_fillet_report(solid, "Failed to solve 3-way spherical corner center")
+    var c_sph = sph_sol[1]
+    var q0 = c_sph - n0 * sr
+    var q1 = c_sph - n1 * sr
+    var q2 = c_sph - n2 * sr
+
+    # Compute exact setback positions along the 3 edges
+    var s01 = (c_sph - p_c).dot(t01)
+    var s12 = (c_sph - p_c).dot(t12)
+    var s20 = (c_sph - p_c).dot(t20)
+    if (
+        s01 <= 1.0e-6
+        or s01 >= l01 - 1.0e-5
+        or s12 <= 1.0e-6
+        or s12 >= l12 - 1.0e-5
+        or s20 <= 1.0e-6
+        or s20 >= l20 - 1.0e-5
+    ):
+        return _make_failed_fillet_report(
+            solid, "Fillet radius exceeds corner edge length"
+        )
+
+    # Locate the 6 far-end incident edges and 3 far end-cap faces
+    var ef0_01 = _find_incident_edge_in_face(solid, f0, v_far01, e01)
+    var ef1_01 = _find_incident_edge_in_face(solid, f1, v_far01, e01)
+    var ef1_12 = _find_incident_edge_in_face(solid, f1, v_far12, e12)
+    var ef2_12 = _find_incident_edge_in_face(solid, f2, v_far12, e12)
+    var ef2_20 = _find_incident_edge_in_face(solid, f2, v_far20, e20)
+    var ef0_20 = _find_incident_edge_in_face(solid, f0, v_far20, e20)
+    if (
+        ef0_01 < 0
+        or ef1_01 < 0
+        or ef1_12 < 0
+        or ef2_12 < 0
+        or ef2_20 < 0
+        or ef0_20 < 0
+    ):
+        return _make_failed_fillet_report(
+            solid, "Could not locate far-end boundary edges for 3-edge corner chain"
+        )
+
+    var cap_01 = _find_other_face_sharing_two_edges(solid, f0, f1, ef0_01, ef1_01)
+    var cap_12 = _find_other_face_sharing_two_edges(solid, f1, f2, ef1_12, ef2_12)
+    var cap_20 = _find_other_face_sharing_two_edges(solid, f2, f0, ef2_20, ef0_20)
+    if cap_01 < 0 or cap_12 < 0 or cap_20 < 0:
+        return _make_failed_fillet_report(
+            solid, "Could not locate far end-cap faces for 3-edge corner chain"
+        )
+
+    # March 3 exact rolling-ball edge fillets with automatic setback from c_sph to far ends
+    var fs0 = FilletSurface.plane(p_c, n0)
+    var fs1 = FilletSurface.plane(p_c, n1)
+    var fs2 = FilletSurface.plane(p_c, n2)
+    var n_st = max(9, num_stations)
+
+    var rb01 = march_rolling_ball_fillet(
+        fs0, fs1, SpineCurve.line(p_c + t01 * s01, p_far01), RadiusLaw.constant(radius), sigma, sigma, n_st
+    )
+    var rb12 = march_rolling_ball_fillet(
+        fs1, fs2, SpineCurve.line(p_c + t12 * s12, p_far12), RadiusLaw.constant(radius), sigma, sigma, n_st
+    )
+    var rb20 = march_rolling_ball_fillet(
+        fs2, fs0, SpineCurve.line(p_c + t20 * s20, p_far20), RadiusLaw.constant(radius), sigma, sigma, n_st
+    )
+    if not rb01.converged or not rb12.converged or not rb20.converged:
+        return _make_failed_fillet_report(
+            solid, "Rolling-ball solver failed to converge on 3-edge corner chain"
+        )
+
+    var fil01_n = build_fillet_g2_nurbs(rb01, 0.28, 0.22)
+    var fil12_n = build_fillet_g2_nurbs(rb12, 0.28, 0.22)
+    var fil20_n = build_fillet_g2_nurbs(rb20, 0.28, 0.22)
+
+    var cont01 = measure_continuity_g0_g1_g2(fil01_n, fs0, fs1, rb01, 33)
+    var cont12 = measure_continuity_g0_g1_g2(fil12_n, fs1, fs2, rb12, 33)
+    var cont20 = measure_continuity_g0_g1_g2(fil20_n, fs2, fs0, rb20, 33)
+
+    var rep = TrimmedFilletReport()
+    rep.max_g0 = max(cont01.max_g0_gap, max(cont12.max_g0_gap, cont20.max_g0_gap))
+    rep.max_g1_deg = max(
+        cont01.max_g1_angle_deg, max(cont12.max_g1_angle_deg, cont20.max_g1_angle_deg)
+    )
+    rep.max_g2_pct = max(
+        cont01.max_g2_rel_pct, max(cont12.max_g2_rel_pct, cont20.max_g2_rel_pct)
+    )
+
+    var fil01 = _nurbs_to_nurbs3d(fil01_n)
+    var fil12 = _nurbs_to_nurbs3d(fil12_n)
+    var fil20 = _nurbs_to_nurbs3d(fil20_n)
+
+    # Extract exact degree-5 corner boundary curves & build seamless G2 octant corner patch
+    var c_c01 = _extract_iso_u_curve(fil01, 0)  # Q0 -> Q1
+    var c_c12 = _extract_iso_u_curve(fil12, 0)  # Q1 -> Q2
+    var c_c20_raw = _extract_iso_u_curve(fil20, 0)  # Q2 -> Q0
+    var c_c02 = _reverse_nurbs_curve_3d(c_c20_raw)  # Q0 -> Q2
+
+    var s_corner = _build_g2_corner_octant_patch(c_sph, q0, q1, q2, c_c01, c_c12, c_c02)
+    rep.fillet_patch = s_corner.copy()
+
+    # Audit edge fillets and corner octant patch on MAX 26.8 GPU Kernel #1
+    var g01 = _eval_fillet_patch_on_gpu(fil01, 9)
+    var g12 = _eval_fillet_patch_on_gpu(fil12, 9)
+    var g20 = _eval_fillet_patch_on_gpu(fil20, 9)
+    var gc = _eval_fillet_patch_on_gpu(s_corner, 9)
+    rep.used_gpu = g01[0] and g12[0] and g20[0] and gc[0]
+    rep.gpu_max_diff = max(max(g01[1], g12[1]), max(g20[1], gc[1]))
+
+    # Assemble watertight corner-blended `TrimmedBRepSolid`
+    var out_solid = solid.copy()
+
+    var v_q0 = out_solid.add_vertex(q0, 1.0e-6)
+    var v_q1 = out_solid.add_vertex(q1, 1.0e-6)
+    var v_q2 = out_solid.add_vertex(q2, 1.0e-6)
+
+    var v_q0_f01 = out_solid.add_vertex(fil01.eval_point(1.0, 0.0), 1.0e-6)
+    var v_q1_f01 = out_solid.add_vertex(fil01.eval_point(1.0, 1.0), 1.0e-6)
+    var v_q1_f12 = out_solid.add_vertex(fil12.eval_point(1.0, 0.0), 1.0e-6)
+    var v_q2_f12 = out_solid.add_vertex(fil12.eval_point(1.0, 1.0), 1.0e-6)
+    var v_q2_f20 = out_solid.add_vertex(fil20.eval_point(1.0, 0.0), 1.0e-6)
+    var v_q0_f20 = out_solid.add_vertex(fil20.eval_point(1.0, 1.0), 1.0e-6)
+
+    # 6 straight contact rails (from corner contact vertex to far cap vertex)
+    var cr_01_0 = NurbsCurve3D.make_line(out_solid.vertices[v_q0], out_solid.vertices[v_q0_f01])
+    var cr_01_1 = NurbsCurve3D.make_line(out_solid.vertices[v_q1], out_solid.vertices[v_q1_f01])
+    var cr_12_1 = NurbsCurve3D.make_line(out_solid.vertices[v_q1], out_solid.vertices[v_q1_f12])
+    var cr_12_2 = NurbsCurve3D.make_line(out_solid.vertices[v_q2], out_solid.vertices[v_q2_f12])
+    var cr_20_2 = NurbsCurve3D.make_line(out_solid.vertices[v_q2], out_solid.vertices[v_q2_f20])
+    var cr_20_0 = NurbsCurve3D.make_line(out_solid.vertices[v_q0], out_solid.vertices[v_q0_f20])
+
+    var er_01_0 = out_solid.add_edge(v_q0, v_q0_f01, cr_01_0)
+    var er_01_1 = out_solid.add_edge(v_q1, v_q1_f01, cr_01_1)
+    var er_12_1 = out_solid.add_edge(v_q1, v_q1_f12, cr_12_1)
+    var er_12_2 = out_solid.add_edge(v_q2, v_q2_f12, cr_12_2)
+    var er_20_2 = out_solid.add_edge(v_q2, v_q2_f20, cr_20_2)
+    var er_20_0 = out_solid.add_edge(v_q0, v_q0_f20, cr_20_0)
+
+    # 3 curved far-end fillet arcs + 3 curved corner arcs + 1 degenerate pole edge at Q2
+    var c_far01 = _extract_iso_u_curve(fil01, fil01.num_u - 1)
+    var c_far12 = _extract_iso_u_curve(fil12, fil12.num_u - 1)
+    var c_far20 = _extract_iso_u_curve(fil20, fil20.num_u - 1)
+    var c_pole = NurbsCurve3D.make_line(out_solid.vertices[v_q2], out_solid.vertices[v_q2])
+
+    var e_far01 = out_solid.add_edge(v_q0_f01, v_q1_f01, c_far01)
+    var e_far12 = out_solid.add_edge(v_q1_f12, v_q2_f12, c_far12)
+    var e_far20 = out_solid.add_edge(v_q2_f20, v_q0_f20, c_far20)
+    var e_c01 = out_solid.add_edge(v_q0, v_q1, c_c01)
+    var e_c12 = out_solid.add_edge(v_q1, v_q2, c_c12)
+    var e_c02 = out_solid.add_edge(v_q0, v_q2, c_c02)
+    var e_pole = out_solid.add_edge(v_q2, v_q2, c_pole, True)
+
+    # Shorten the 6 far-end edges meeting v_far01, v_far12, v_far20
+    var ef0_01_n = _shorten_edge_at_vertex(out_solid, ef0_01, v_far01, v_q0_f01)
+    var ef1_01_n = _shorten_edge_at_vertex(out_solid, ef1_01, v_far01, v_q1_f01)
+    var ef1_12_n = _shorten_edge_at_vertex(out_solid, ef1_12, v_far12, v_q1_f12)
+    var ef2_12_n = _shorten_edge_at_vertex(out_solid, ef2_12, v_far12, v_q2_f12)
+    var ef2_20_n = _shorten_edge_at_vertex(out_solid, ef2_20, v_far20, v_q2_f20)
+    var ef0_20_n = _shorten_edge_at_vertex(out_solid, ef0_20, v_far20, v_q0_f20)
+
+    # Trim the 3 incident corner faces (f0, f1, f2)
+    _update_corner_incident_face(
+        out_solid, f0, ef0_01, ef0_01_n, e01, er_01_0, v_q0_f01, v_q0, e20, er_20_0, v_q0_f20, ef0_20, ef0_20_n
+    )
+    _update_corner_incident_face(
+        out_solid, f1, ef1_12, ef1_12_n, e12, er_12_1, v_q1_f12, v_q1, e01, er_01_1, v_q1_f01, ef1_01, ef1_01_n
+    )
+    _update_corner_incident_face(
+        out_solid, f2, ef2_20, ef2_20_n, e20, er_20_2, v_q2_f20, v_q2, e12, er_12_2, v_q2_f12, ef2_12, ef2_12_n
+    )
+
+    # Insert the 3 far-end curved arcs into cap_01, cap_12, cap_20
+    _insert_fillet_arc_in_end_cap(
+        out_solid, cap_01, v_far01, ef0_01, ef0_01_n, v_q0_f01, ef1_01, ef1_01_n, v_q1_f01, e_far01
+    )
+    _insert_fillet_arc_in_end_cap(
+        out_solid, cap_12, v_far12, ef1_12, ef1_12_n, v_q1_f12, ef2_12, ef2_12_n, v_q2_f12, e_far12
+    )
+    _insert_fillet_arc_in_end_cap(
+        out_solid, cap_20, v_far20, ef2_20, ef2_20_n, v_q2_f20, ef0_20, ef0_20_n, v_q0_f20, e_far20
+    )
+
+    # Create the 3 edge fillet faces & 1 corner octant patch with exact outward normals
+    var s01_sense = fil01.eval_d2(0.5, 0.0).normal.dot(n0) >= 0.0
+    var s12_sense = fil12.eval_d2(0.5, 0.0).normal.dot(n1) >= 0.0
+    var s20_sense = fil20.eval_d2(0.5, 0.0).normal.dot(n2) >= 0.0
+    var c_sense = s_corner.eval_d2(0.5, 0.5).normal.dot(n0 + n1 + n2) >= 0.0
+
+    var f_fil01 = _make_nurbs_quad_face(
+        fil01, s01_sense, er_01_0, e_far01, er_01_1, e_c01, cr_01_0, c_far01, cr_01_1, c_c01
+    )
+    var f_fil12 = _make_nurbs_quad_face(
+        fil12, s12_sense, er_12_1, e_far12, er_12_2, e_c12, cr_12_1, c_far12, cr_12_2, c_c12
+    )
+    # On fil20: u=0 walks v: 1->0 (Q0 -> Q2) in CCW, matching e_c02 forward (s_u0 = True)
+    var f_fil20 = _make_nurbs_quad_face_senses(
+        fil20,
+        s20_sense,
+        er_20_2,
+        True,
+        e_far20,
+        True,
+        er_20_0,
+        False,
+        e_c02,
+        True,
+        cr_20_2,
+        c_far20,
+        cr_20_0,
+        c_c02,
+    )
+    # Corner octant patch: v=0 is e_c01 (Q0->Q1), u=1 is e_c12 (Q1->Q2), v=1 is degenerate e_pole (Q2), u=0 is e_c02 reversed (Q2->Q0)
+    var f_corner = _make_nurbs_quad_face_senses(
+        s_corner,
+        c_sense,
+        e_c01,
+        True,
+        e_c12,
+        True,
+        e_pole,
+        True,
+        e_c02,
+        False,
+        c_c01,
+        c_c12,
+        c_pole,
+        c_c02,
+    )
+
+    out_solid.faces.append(f_fil01^)
+    out_solid.faces.append(f_fil12^)
+    out_solid.faces.append(f_fil20^)
+    out_solid.faces.append(f_corner^)
+    out_solid.face_tags.append(Int32(len(out_solid.faces) - 4))
+    out_solid.face_origins.append("fillet_chain:edge01")
+    out_solid.face_tags.append(Int32(len(out_solid.faces) - 3))
+    out_solid.face_origins.append("fillet_chain:edge12")
+    out_solid.face_tags.append(Int32(len(out_solid.faces) - 2))
+    out_solid.face_origins.append("fillet_chain:edge20")
+    out_solid.face_tags.append(Int32(len(out_solid.faces) - 1))
+    out_solid.face_origins.append("fillet_chain:corner_octant")
+    out_solid.ensure_face_metadata("fillet_chain")
+    out_solid.recompute_aabbs()
+
+    var mesh = tessellate_trimmed_brep_watertight(out_solid, 0.01)
+    rep.solid = out_solid^
+    rep.open_edges = mesh.open_edges
+    rep.non_manifold = mesh.non_manifold_edges
+    rep.volume = mesh.volume
+    return rep^

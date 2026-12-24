@@ -188,6 +188,29 @@ base = RectangleRounded(w, d, 40) | extrude(${(34*p.p1).toFixed(0)}, bore=${(44*
 hub  = Cylinder(74, ${(90*p.p1).toFixed(0)}, bore=${(44*p.p2).toFixed(0)}) | on(base, gap=${p.gap.toFixed(1)}) | mat("teal")
 bolts = RegularPolygon(18, 6) | extrude(24) | PolarLocations(138, ${p.p3}, y=34) | mat("brass")`,
   },
+  {
+    id: 9,
+    name: "T-Pipe Saddle + RMF Sweep",
+    material: "Steel Pipe + Copper Branch + G2 Collar + Brass RMF S-Bend",
+    parts: ["Main Pipe", "Branch Pipe", "G2 Viviani Fillet", "RMF S-Bend Manifold"],
+    labels: ["Pipe Dia", "Manifold H", "G2 Fillet R", "Stations"],
+    defaults: { p0: 1.0, p1: 1.0, p2: 1.0, p3: 6, yCut: 0.48, gap: 0.0 },
+    formaCode: (p) =>
+`# Exact Curved T-Pipe Viviani Saddle + G2 Fillet + Bishop RMF Sweep
+units(mm)
+main   = cyl(r=${(76*p.p0).toFixed(1)}, h=${(235*p.p1).toFixed(1)}, bore=${(54*p.p0).toFixed(1)}) | mat("steel")
+branch = cyl(r=${(48*p.p0).toFixed(1)}, h=${(125*p.p0).toFixed(1)}) | trim_viviani(main) | mat("copper")
+collar = fillet_g2_saddle(main, branch, r=${(18*p.p2).toFixed(1)}) | mat("anodized_cyan")
+sbend  = sweep_rmf_pipe(r=${(35*p.p0).toFixed(1)}, dx=${(85*p.p0).toFixed(1)}, h=${(115*p.p1).toFixed(1)}) | on(main, gap=${p.gap.toFixed(1)}) | mat("brass")
+section(y=${Math.round(p.yCut * 100)}%)`,
+    b123Code: (p) =>
+`# build123d + Flint v6 Exact Curved Boolean + G2 Saddle + Bishop RMF
+with BuildPart() as manifold:
+    main = Cylinder(${(76*p.p0).toFixed(1)}, ${(235*p.p1).toFixed(1)}) - Cylinder(${(54*p.p0).toFixed(1)}, ${(235*p.p1).toFixed(1)})
+    branch = Rot(Y=90) * Cylinder(${(48*p.p0).toFixed(1)}, ${(125*p.p0).toFixed(1)})
+    fillet_trimmed_edge_v6(main, branch, radius=${(18*p.p2).toFixed(1)}) # G2 1.29e-7%
+    sbend = make_trimmed_sweep_pipe(hermite_sbend(), r=${(35*p.p0).toFixed(1)}) # offset=${p.gap.toFixed(1)}mm`,
+  },
 ];
 
 const MAT_PALETTE = {

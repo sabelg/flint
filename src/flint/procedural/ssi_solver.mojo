@@ -931,6 +931,53 @@ def _ssi_cylinder_cylinder(
     return res^
 
 
+def intersect_cone_cone_coincident(
+    c1: AnalyticSurf3D, c2: AnalyticSurf3D, tol: Float64 = 1.0e-5
+) -> SSIResult:
+    """Detect coincident analytic cones (identical apex, collinear axis, matching half-angle)."""
+    var res = SSIResult()
+    if c1.kind != SURFACE_CONE or c2.kind != SURFACE_CONE:
+        return res^
+    var eff_tol = max(tol, 1.0e-5)
+    var a1 = c1.frame.z_dir
+    var a2 = c2.frame.z_dir
+    if abs(a1.dot(a2)) <= 1.0 - 1.0e-6:
+        return res^
+    var alpha1 = c1.half_angle
+    var alpha2 = c2.half_angle
+    if abs(alpha1 - alpha2) >= eff_tol:
+        return res^
+    var sa1 = sin(alpha1)
+    var sa2 = sin(alpha2)
+    if abs(sa1) <= 1.0e-12 or abs(sa2) <= 1.0e-12:
+        return res^
+    var apex1 = c1.frame.origin - a1 * (c1.radius * cos(alpha1) / sa1)
+    var apex2 = c2.frame.origin - a2 * (c2.radius * cos(alpha2) / sa2)
+    if vec3d_dist(apex1, apex2) < eff_tol:
+        res.coincident = True
+    return res^
+
+
+def intersect_torus_torus_coincident(
+    t1: AnalyticSurf3D, t2: AnalyticSurf3D, tol: Float64 = 1.0e-5
+) -> SSIResult:
+    """Detect coincident analytic tori (identical center, collinear axis, matching major/minor radii)."""
+    var res = SSIResult()
+    if t1.kind != SURFACE_TORUS or t2.kind != SURFACE_TORUS:
+        return res^
+    var eff_tol = max(tol, 1.0e-5)
+    if vec3d_dist(t1.frame.origin, t2.frame.origin) >= eff_tol:
+        return res^
+    if abs(t1.frame.z_dir.dot(t2.frame.z_dir)) <= 1.0 - 1.0e-6:
+        return res^
+    if abs(t1.radius - t2.radius) >= eff_tol:
+        return res^
+    if abs(t1.minor_radius - t2.minor_radius) >= eff_tol:
+        return res^
+    res.coincident = True
+    return res^
+
+
 def intersect_analytic_surfaces(
     s1: AnalyticSurf3D, s2: AnalyticSurf3D, tol: Float64 = 1.0e-9
 ) -> SSIResult:
@@ -960,6 +1007,10 @@ def intersect_analytic_surfaces(
         return _ssi_cylinder_sphere(s2, s1, tol)
     if k1 == SURFACE_CYLINDER and k2 == SURFACE_CYLINDER:
         return _ssi_cylinder_cylinder(s1, s2, tol)
+    if k1 == SURFACE_CONE and k2 == SURFACE_CONE:
+        return intersect_cone_cone_coincident(s1, s2, max(tol, 1.0e-5))
+    if k1 == SURFACE_TORUS and k2 == SURFACE_TORUS:
+        return intersect_torus_torus_coincident(s1, s2, max(tol, 1.0e-5))
 
     return SSIResult()
 

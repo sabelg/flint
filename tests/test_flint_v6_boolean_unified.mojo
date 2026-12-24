@@ -29,8 +29,8 @@ Tests:
 """
 
 from std.collections import List
-from std.math import abs, acos, cos, sin, sqrt
-from std.testing import assert_equal, assert_true
+from std.math import abs, acos, atan2, cos, sin, sqrt
+from std.testing import assert_equal, assert_false, assert_true
 
 from flint.procedural.brep import Vec3d
 from flint.procedural.brep_boolean_v6 import (
@@ -60,6 +60,7 @@ from flint.procedural.brep_boolean_v6 import (
     make_trimmed_sweep,
     make_trimmed_sweep_pipe,
     make_trimmed_torus,
+    rotate_trimmed_solid,
     tessellate_trimmed_brep_watertight,
     transform_trimmed_solid,
 )
@@ -71,12 +72,15 @@ from flint.procedural.geom_kernel import (
     Frame3d,
     NurbsCurve2D,
     NurbsCurve3D,
+    NurbsSurface3D,
     PCurve2D,
     TrimmedFace,
     UVLoop,
     Vec2d,
+    Vec4d,
     make_clamped_uniform_knots,
 )
+from flint.procedural.ssi_solver import intersect_analytic_surfaces
 
 
 def test_primitives_watertight() raises:
@@ -1469,6 +1473,384 @@ def test_r5_sweep_hardening_closed_oring_and_1edge_imprint() raises:
     )
 
 
+def _make_ruled_nurbs_wall_between(
+    bot_pts: List[Vec4d], top_pts: List[Vec4d], ku: List[Float64]
+) -> NurbsSurface3D:
+    """Build exact degree-(3,1) ruled NURBS wall connecting `bot_pts` (v=0) to `top_pts` (v=1)."""
+    var kv = make_clamped_uniform_knots(2, 1)
+    var cpts = List[Vec4d]()
+    for i in range(4):
+        cpts.append(bot_pts[i])
+        cpts.append(top_pts[i])
+    return NurbsSurface3D(3, 1, ku, kv, 4, 2, cpts)
+
+
+def _make_global_saddle_nurbs_slab(
+    min_xy: Vec2d,
+    max_xy: Vec2d,
+    z_bot_base: Float64,
+    z_top_base: Float64,
+    saddle_amp: Float64,
+) -> TrimmedBRepSolid:
+    """Build a watertight 6-face 100% NURBS solid whose top and bottom surfaces lie on the exact
+    global hyperbolic paraboloids `z_top(x,y) = z_top_base + amp*(x^2 - y^2)` and
+    `z_bot(x,y) = z_bot_base + amp*(x^2 - y^2)` over `[x0, x1] x [y0, y1]`.
+    """
+    var solid = TrimmedBRepSolid()
+    var x0 = min_xy.u
+    var x1 = max_xy.u
+    var y0 = min_xy.v
+    var y1 = max_xy.v
+
+    # Exact cubic Bernstein coefficients of x(s)^2 on [x0, x1] and y(t)^2 on [y0, y1]
+    var cx = Array[Float64, 4](fill=0.0)
+    cx[0] = x0 * x0
+    cx[1] = (x0 * x0 + 2.0 * x0 * x1) / 3.0
+    cx[2] = (2.0 * x0 * x1 + x1 * x1) / 3.0
+    cx[3] = x1 * x1
+
+    var cy = Array[Float64, 4](fill=0.0)
+    cy[0] = y0 * y0
+    cy[1] = (y0 * y0 + 2.0 * y0 * y1) / 3.0
+    cy[2] = (2.0 * y0 * y1 + y1 * y1) / 3.0
+    cy[3] = y1 * y1
+
+    var ku = make_clamped_uniform_knots(4, 3)
+    var kv = make_clamped_uniform_knots(4, 3)
+    var bot_grid = List[Vec4d]()
+    var top_grid = List[Vec4d]()
+    for i in range(4):
+        var xi = x0 + (x1 - x0) * (Float64(i) / 3.0)
+        for j in range(4):
+            var yj = y0 + (y1 - y0) * (Float64(j) / 3.0)
+            var s_val = saddle_amp * (cx[i] - cy[j])
+            bot_grid.append(Vec4d(xi, yj, z_bot_base + s_val, 1.0))
+            top_grid.append(Vec4d(xi, yj, z_top_base + s_val, 1.0))
+
+    var s_bot = NurbsSurface3D(3, 3, ku, kv, 4, 4, bot_grid)
+    var s_top = NurbsSurface3D(3, 3, ku, kv, 4, 4, top_grid)
+
+    var vb00 = solid.add_vertex(s_bot.eval_point(0.0, 0.0))
+    var vb10 = solid.add_vertex(s_bot.eval_point(1.0, 0.0))
+    var vb11 = solid.add_vertex(s_bot.eval_point(1.0, 1.0))
+    var vb01 = solid.add_vertex(s_bot.eval_point(0.0, 1.0))
+
+    var vt00 = solid.add_vertex(s_top.eval_point(0.0, 0.0))
+    var vt10 = solid.add_vertex(s_top.eval_point(1.0, 0.0))
+    var vt11 = solid.add_vertex(s_top.eval_point(1.0, 1.0))
+    var vt01 = solid.add_vertex(s_top.eval_point(0.0, 1.0))
+
+    var cb0_pts = List[Vec4d]()
+    var cb1_pts = List[Vec4d]()
+    var cb2_pts = List[Vec4d]()
+    var cb3_pts = List[Vec4d]()
+    var ct0_pts = List[Vec4d]()
+    var ct1_pts = List[Vec4d]()
+    var ct2_pts = List[Vec4d]()
+    var ct3_pts = List[Vec4d]()
+    for k in range(4):
+        cb0_pts.append(bot_grid[k * 4 + 0])
+        cb1_pts.append(bot_grid[3 * 4 + k])
+        cb2_pts.append(bot_grid[(3 - k) * 4 + 3])
+        cb3_pts.append(bot_grid[0 * 4 + (3 - k)])
+        ct0_pts.append(top_grid[k * 4 + 0])
+        ct1_pts.append(top_grid[3 * 4 + k])
+        ct2_pts.append(top_grid[(3 - k) * 4 + 3])
+        ct3_pts.append(top_grid[0 * 4 + (3 - k)])
+
+    var eb0_c = NurbsCurve3D(3, ku, cb0_pts)
+    var eb1_c = NurbsCurve3D(3, kv, cb1_pts)
+    var eb2_c = NurbsCurve3D(3, ku, cb2_pts)
+    var eb3_c = NurbsCurve3D(3, kv, cb3_pts)
+    var eb0 = solid.add_edge(vb00, vb10, eb0_c)
+    var eb1 = solid.add_edge(vb10, vb11, eb1_c)
+    var eb2 = solid.add_edge(vb11, vb01, eb2_c)
+    var eb3 = solid.add_edge(vb01, vb00, eb3_c)
+
+    var et0_c = NurbsCurve3D(3, ku, ct0_pts)
+    var et1_c = NurbsCurve3D(3, kv, ct1_pts)
+    var et2_c = NurbsCurve3D(3, ku, ct2_pts)
+    var et3_c = NurbsCurve3D(3, kv, ct3_pts)
+    var et0 = solid.add_edge(vt00, vt10, et0_c)
+    var et1 = solid.add_edge(vt10, vt11, et1_c)
+    var et2 = solid.add_edge(vt11, vt01, et2_c)
+    var et3 = solid.add_edge(vt01, vt00, et3_c)
+
+    var ev0_c = NurbsCurve3D.make_line(solid.vertices[vb00], solid.vertices[vt00])
+    var ev1_c = NurbsCurve3D.make_line(solid.vertices[vb10], solid.vertices[vt10])
+    var ev2_c = NurbsCurve3D.make_line(solid.vertices[vb11], solid.vertices[vt11])
+    var ev3_c = NurbsCurve3D.make_line(solid.vertices[vb01], solid.vertices[vt01])
+    var ev0 = solid.add_edge(vb00, vt00, ev0_c)
+    var ev1 = solid.add_edge(vb10, vt10, ev1_c)
+    var ev2 = solid.add_edge(vb11, vt11, ev2_c)
+    var ev3 = solid.add_edge(vb01, vt01, ev3_c)
+
+    # Bottom NURBS saddle face (-Z outward => same_sense = False)
+    var f_bot = TrimmedFace(s_bot, False)
+    var l_bot = UVLoop(True)
+    l_bot.add_coedge(CoEdge(eb0, eb0_c, PCurve2D(NurbsCurve2D.make_line(Vec2d(0.0, 0.0), Vec2d(1.0, 0.0)), 0.0, 1.0), True))
+    l_bot.add_coedge(CoEdge(eb1, eb1_c, PCurve2D(NurbsCurve2D.make_line(Vec2d(1.0, 0.0), Vec2d(1.0, 1.0)), 0.0, 1.0), True))
+    l_bot.add_coedge(CoEdge(eb2, eb2_c, PCurve2D(NurbsCurve2D.make_line(Vec2d(1.0, 1.0), Vec2d(0.0, 1.0)), 0.0, 1.0), True))
+    l_bot.add_coedge(CoEdge(eb3, eb3_c, PCurve2D(NurbsCurve2D.make_line(Vec2d(0.0, 1.0), Vec2d(0.0, 0.0)), 0.0, 1.0), True))
+    f_bot.set_outer_loop(l_bot)
+
+    # Top NURBS saddle face (+Z outward => same_sense = True)
+    var f_top = TrimmedFace(s_top, True)
+    var l_top = UVLoop(True)
+    l_top.add_coedge(CoEdge(et0, et0_c, PCurve2D(NurbsCurve2D.make_line(Vec2d(0.0, 0.0), Vec2d(1.0, 0.0)), 0.0, 1.0), True))
+    l_top.add_coedge(CoEdge(et1, et1_c, PCurve2D(NurbsCurve2D.make_line(Vec2d(1.0, 0.0), Vec2d(1.0, 1.0)), 0.0, 1.0), True))
+    l_top.add_coedge(CoEdge(et2, et2_c, PCurve2D(NurbsCurve2D.make_line(Vec2d(1.0, 1.0), Vec2d(0.0, 1.0)), 0.0, 1.0), True))
+    l_top.add_coedge(CoEdge(et3, et3_c, PCurve2D(NurbsCurve2D.make_line(Vec2d(0.0, 1.0), Vec2d(0.0, 0.0)), 0.0, 1.0), True))
+    f_top.set_outer_loop(l_top)
+
+    # 4 exact ruled NURBS side walls connecting bottom & top saddle edges
+    var w0_surf = _make_ruled_nurbs_wall_between(cb0_pts, ct0_pts, ku)
+    var f_w0 = TrimmedFace(w0_surf, True)
+    var l_w0 = UVLoop(True)
+    l_w0.add_coedge(CoEdge(eb0, eb0_c, PCurve2D(NurbsCurve2D.make_line(Vec2d(0.0, 0.0), Vec2d(1.0, 0.0)), 0.0, 1.0), True))
+    l_w0.add_coedge(CoEdge(ev1, ev1_c, PCurve2D(NurbsCurve2D.make_line(Vec2d(1.0, 0.0), Vec2d(1.0, 1.0)), 0.0, 1.0), True))
+    l_w0.add_coedge(CoEdge(et0, et0_c, PCurve2D(NurbsCurve2D.make_line(Vec2d(0.0, 1.0), Vec2d(1.0, 1.0)), 0.0, 1.0), False))
+    l_w0.add_coedge(CoEdge(ev0, ev0_c, PCurve2D(NurbsCurve2D.make_line(Vec2d(0.0, 0.0), Vec2d(0.0, 1.0)), 0.0, 1.0), False))
+    f_w0.set_outer_loop(l_w0)
+
+    var w1_surf = _make_ruled_nurbs_wall_between(cb1_pts, ct1_pts, kv)
+    var f_w1 = TrimmedFace(w1_surf, True)
+    var l_w1 = UVLoop(True)
+    l_w1.add_coedge(CoEdge(eb1, eb1_c, PCurve2D(NurbsCurve2D.make_line(Vec2d(0.0, 0.0), Vec2d(1.0, 0.0)), 0.0, 1.0), True))
+    l_w1.add_coedge(CoEdge(ev2, ev2_c, PCurve2D(NurbsCurve2D.make_line(Vec2d(1.0, 0.0), Vec2d(1.0, 1.0)), 0.0, 1.0), True))
+    l_w1.add_coedge(CoEdge(et1, et1_c, PCurve2D(NurbsCurve2D.make_line(Vec2d(0.0, 1.0), Vec2d(1.0, 1.0)), 0.0, 1.0), False))
+    l_w1.add_coedge(CoEdge(ev1, ev1_c, PCurve2D(NurbsCurve2D.make_line(Vec2d(0.0, 0.0), Vec2d(0.0, 1.0)), 0.0, 1.0), False))
+    f_w1.set_outer_loop(l_w1)
+
+    var w2_surf = _make_ruled_nurbs_wall_between(cb2_pts, ct2_pts, ku)
+    var f_w2 = TrimmedFace(w2_surf, True)
+    var l_w2 = UVLoop(True)
+    l_w2.add_coedge(CoEdge(eb2, eb2_c, PCurve2D(NurbsCurve2D.make_line(Vec2d(0.0, 0.0), Vec2d(1.0, 0.0)), 0.0, 1.0), True))
+    l_w2.add_coedge(CoEdge(ev3, ev3_c, PCurve2D(NurbsCurve2D.make_line(Vec2d(1.0, 0.0), Vec2d(1.0, 1.0)), 0.0, 1.0), True))
+    l_w2.add_coedge(CoEdge(et2, et2_c, PCurve2D(NurbsCurve2D.make_line(Vec2d(0.0, 1.0), Vec2d(1.0, 1.0)), 0.0, 1.0), False))
+    l_w2.add_coedge(CoEdge(ev2, ev2_c, PCurve2D(NurbsCurve2D.make_line(Vec2d(0.0, 0.0), Vec2d(0.0, 1.0)), 0.0, 1.0), False))
+    f_w2.set_outer_loop(l_w2)
+
+    var w3_surf = _make_ruled_nurbs_wall_between(cb3_pts, ct3_pts, kv)
+    var f_w3 = TrimmedFace(w3_surf, True)
+    var l_w3 = UVLoop(True)
+    l_w3.add_coedge(CoEdge(eb3, eb3_c, PCurve2D(NurbsCurve2D.make_line(Vec2d(0.0, 0.0), Vec2d(1.0, 0.0)), 0.0, 1.0), True))
+    l_w3.add_coedge(CoEdge(ev0, ev0_c, PCurve2D(NurbsCurve2D.make_line(Vec2d(1.0, 0.0), Vec2d(1.0, 1.0)), 0.0, 1.0), True))
+    l_w3.add_coedge(CoEdge(et3, et3_c, PCurve2D(NurbsCurve2D.make_line(Vec2d(0.0, 1.0), Vec2d(1.0, 1.0)), 0.0, 1.0), False))
+    l_w3.add_coedge(CoEdge(ev3, ev3_c, PCurve2D(NurbsCurve2D.make_line(Vec2d(0.0, 0.0), Vec2d(0.0, 1.0)), 0.0, 1.0), False))
+    f_w3.set_outer_loop(l_w3)
+
+    solid.faces.append(f_bot^)
+    solid.faces.append(f_top^)
+    solid.faces.append(f_w0^)
+    solid.faces.append(f_w1^)
+    solid.faces.append(f_w2^)
+    solid.faces.append(f_w3^)
+    solid.face_tags.append(Int32(0)); solid.face_origins.append("gslab:bot_nurbs")
+    solid.face_tags.append(Int32(1)); solid.face_origins.append("gslab:top_nurbs")
+    solid.face_tags.append(Int32(2)); solid.face_origins.append("gslab:wall0")
+    solid.face_tags.append(Int32(3)); solid.face_origins.append("gslab:wall1")
+    solid.face_tags.append(Int32(4)); solid.face_origins.append("gslab:wall2")
+    solid.face_tags.append(Int32(5)); solid.face_origins.append("gslab:wall3")
+    solid.recompute_aabbs()
+    return solid^
+
+
+def test_coincident_cone_torus_nurbs_imprinting() raises:
+    print("[16/16] Testing Coincident Cone-Cone, Torus-Torus & NURBS-NURBS Face Imprinting...")
+
+    # --- 16a: Overlapping Coaxial Cone Frustums (same apex z=3.0 & half-angle atan2(1, 3)) ---
+    # Cone_A: z in [0.0, 1.5], r(0)=1.0, r(1.5)=0.5
+    # Cone_B: z in [0.75, 2.25], r(0.75)=0.75, r(2.25)=0.25
+    var cone_a = make_trimmed_cone(Vec3d(0.0, 0.0, 0.0), Vec3d(0.0, 0.0, 1.0), 1.0, 1.5, 0.5)
+    var cone_b = make_trimmed_cone(Vec3d(0.0, 0.0, 0.75), Vec3d(0.0, 0.0, 1.0), 0.75, 1.5, 0.25)
+
+    # Direct coincident analytic Cone-Cone SSI detection check
+    var cone_ssi_same = intersect_analytic_surfaces(
+        cone_a.faces[0].analytic_surf, cone_b.faces[0].analytic_surf, 1.0e-9
+    )
+    assert_true(cone_ssi_same.coincident)
+    var cone_diff_apex = AnalyticSurf3D.make_cone(
+        Vec3d(0.0, 0.0, 2.5), Vec3d(0.0, 0.0, -1.0), 0.25, atan2(0.5, 1.5)
+    )
+    var cone_ssi_diff = intersect_analytic_surfaces(
+        cone_a.faces[0].analytic_surf, cone_diff_apex, 1.0e-9
+    )
+    assert_false(cone_ssi_diff.coincident)
+
+    # Cone_A U Cone_B -> frustum z in [0, 2.25], r_bot = 1.0, r_top = 0.25
+    var res_cu = brep_boolean_curved(cone_a, cone_b, BOOL_UNION)
+    var solid_cu = res_cu[0].copy()
+    var rep_cu = res_cu[1]
+    var mesh_cu = tessellate_trimmed_brep_watertight(solid_cu, 0.006)
+    var v_cu_exact = (GEOM_PI / 3.0) * 2.25 * (1.0 * 1.0 + 1.0 * 0.25 + 0.25 * 0.25)
+    var err_cu = abs(mesh_cu.volume - v_cu_exact) / v_cu_exact
+    print(
+        "  16a Cone_A U Cone_B: used_gpu=", rep_cu.used_gpu,
+        " ssi_curves=", rep_cu.ssi_curves_found,
+        " faces=", rep_cu.output_faces,
+        " open=", mesh_cu.open_edges,
+        " nm=", mesh_cu.non_manifold_edges,
+        " V=", mesh_cu.volume,
+        " exact=", v_cu_exact,
+        " rel_err=", err_cu,
+    )
+    assert_true(rep_cu.used_gpu)
+    assert_equal(mesh_cu.open_edges, 0)
+    assert_equal(mesh_cu.non_manifold_edges, 0)
+    assert_true(mesh_cu.is_watertight)
+    assert_true(err_cu < 0.01)
+
+    # Cone_A - Cone_B -> frustum z in [0, 0.75], r_bot = 1.0, r_top = 0.75
+    var res_cs = brep_boolean_curved(cone_a, cone_b, BOOL_SUBTRACT)
+    var solid_cs = res_cs[0].copy()
+    var rep_cs = res_cs[1]
+    var mesh_cs = tessellate_trimmed_brep_watertight(solid_cs, 0.006)
+    var v_cs_exact = (GEOM_PI / 3.0) * 0.75 * (1.0 * 1.0 + 1.0 * 0.75 + 0.75 * 0.75)
+    var err_cs = abs(mesh_cs.volume - v_cs_exact) / v_cs_exact
+    print(
+        "  16a Cone_A - Cone_B: used_gpu=", rep_cs.used_gpu,
+        " ssi_curves=", rep_cs.ssi_curves_found,
+        " faces=", rep_cs.output_faces,
+        " open=", mesh_cs.open_edges,
+        " nm=", mesh_cs.non_manifold_edges,
+        " V=", mesh_cs.volume,
+        " exact=", v_cs_exact,
+        " rel_err=", err_cs,
+    )
+    assert_true(rep_cs.used_gpu)
+    assert_equal(mesh_cs.open_edges, 0)
+    assert_equal(mesh_cs.non_manifold_edges, 0)
+    assert_true(mesh_cs.is_watertight)
+    assert_true(err_cs < 0.01)
+
+    # --- 16b: Coincident NURBS Saddle Slabs (exact z = +-1.0 + 0.25*(x^2 - y^2), shifted in X) ---
+    var slab_a = _make_global_saddle_nurbs_slab(Vec2d(-1.0, -1.0), Vec2d(1.0, 1.0), -1.0, 1.0, 0.25)
+    var slab_b = _make_global_saddle_nurbs_slab(Vec2d(0.0, -1.0), Vec2d(2.0, 1.0), -1.0, 1.0, 0.25)
+
+    # Slab_A U Slab_B -> x in [-1, 2], y in [-1, 1], height 2.0 everywhere -> exact V = 12.0
+    var res_su = brep_boolean_curved(slab_a, slab_b, BOOL_UNION)
+    var solid_su = res_su[0].copy()
+    var rep_su = res_su[1]
+    var mesh_su = tessellate_trimmed_brep_watertight(solid_su, 0.01)
+    var v_su_exact = 12.0
+    var err_su = abs(mesh_su.volume - v_su_exact) / v_su_exact
+    print(
+        "  16b NURBS Slab_A U Slab_B: used_gpu=", rep_su.used_gpu,
+        " ssi_curves=", rep_su.ssi_curves_found,
+        " faces=", rep_su.output_faces,
+        " open=", mesh_su.open_edges,
+        " nm=", mesh_su.non_manifold_edges,
+        " V=", mesh_su.volume,
+        " exact=", v_su_exact,
+        " rel_err=", err_su,
+    )
+    assert_true(rep_su.used_gpu)
+    assert_equal(mesh_su.open_edges, 0)
+    assert_equal(mesh_su.non_manifold_edges, 0)
+    assert_true(mesh_su.is_watertight)
+    assert_true(err_su < 0.01)
+
+    # Slab_A - Slab_B -> x in [-1, 0], y in [-1, 1], height 2.0 everywhere -> exact V = 4.0
+    var res_ss = brep_boolean_curved(slab_a, slab_b, BOOL_SUBTRACT)
+    var solid_ss = res_ss[0].copy()
+    var rep_ss = res_ss[1]
+    var mesh_ss = tessellate_trimmed_brep_watertight(solid_ss, 0.01)
+    var v_ss_exact = 4.0
+    var err_ss = abs(mesh_ss.volume - v_ss_exact) / v_ss_exact
+    print(
+        "  16b NURBS Slab_A - Slab_B: used_gpu=", rep_ss.used_gpu,
+        " ssi_curves=", rep_ss.ssi_curves_found,
+        " faces=", rep_ss.output_faces,
+        " open=", mesh_ss.open_edges,
+        " nm=", mesh_ss.non_manifold_edges,
+        " V=", mesh_ss.volume,
+        " exact=", v_ss_exact,
+        " rel_err=", err_ss,
+    )
+    assert_true(rep_ss.used_gpu)
+    assert_equal(mesh_ss.open_edges, 0)
+    assert_equal(mesh_ss.non_manifold_edges, 0)
+    assert_true(mesh_ss.is_watertight)
+    assert_true(err_ss < 0.01)
+
+    # --- 16c: Coincident Torus detection + identical & rotated Torus boolean imprinting ---
+    var R_tor = 1.0
+    var r_tor = 0.3
+    var t_surf_a = AnalyticSurf3D.make_torus(Vec3d(0.0, 0.0, 0.0), Vec3d(0.0, 0.0, 1.0), R_tor, r_tor)
+    var t_surf_same = AnalyticSurf3D.make_torus(Vec3d(0.0, 0.0, 0.0), Vec3d(0.0, 0.0, -1.0), R_tor, r_tor)
+    var t_surf_shift = AnalyticSurf3D.make_torus(Vec3d(0.05, 0.0, 0.0), Vec3d(0.0, 0.0, 1.0), R_tor, r_tor)
+    var t_surf_tilt = AnalyticSurf3D.make_torus(Vec3d(0.0, 0.0, 0.0), Vec3d(0.0, 1.0, 0.0), R_tor, r_tor)
+    var t_surf_rad = AnalyticSurf3D.make_torus(Vec3d(0.0, 0.0, 0.0), Vec3d(0.0, 0.0, 1.0), R_tor, r_tor + 0.05)
+
+    assert_true(intersect_analytic_surfaces(t_surf_a, t_surf_same, 1.0e-9).coincident)
+    assert_false(intersect_analytic_surfaces(t_surf_a, t_surf_shift, 1.0e-9).coincident)
+    assert_false(intersect_analytic_surfaces(t_surf_a, t_surf_tilt, 1.0e-9).coincident)
+    assert_false(intersect_analytic_surfaces(t_surf_a, t_surf_rad, 1.0e-9).coincident)
+
+    var tor_a = make_trimmed_torus(Vec3d(0.0, 0.0, 0.0), Vec3d(0.0, 0.0, 1.0), R_tor, r_tor)
+    var tor_b = make_trimmed_torus(Vec3d(0.0, 0.0, 0.0), Vec3d(0.0, 0.0, 1.0), R_tor, r_tor)
+    var v_tor_exact = 2.0 * GEOM_PI * GEOM_PI * R_tor * r_tor * r_tor
+
+    # Identical Torus_A U Torus_B
+    var res_tu = brep_boolean_curved(tor_a, tor_b, BOOL_UNION)
+    var mesh_tu = tessellate_trimmed_brep_watertight(res_tu[0], 0.008)
+    var err_tu = abs(mesh_tu.volume - v_tor_exact) / v_tor_exact
+    print(
+        "  16c Torus_A U Torus_B: used_gpu=", res_tu[1].used_gpu,
+        " faces=", res_tu[1].output_faces,
+        " open=", mesh_tu.open_edges,
+        " nm=", mesh_tu.non_manifold_edges,
+        " V=", mesh_tu.volume,
+        " exact=", v_tor_exact,
+        " rel_err=", err_tu,
+    )
+    assert_true(res_tu[1].used_gpu)
+    assert_equal(mesh_tu.open_edges, 0)
+    assert_equal(mesh_tu.non_manifold_edges, 0)
+    assert_true(mesh_tu.is_watertight)
+    assert_true(err_tu < 0.015)
+
+    # Identical Torus_A n Torus_B
+    var res_ti = brep_boolean_curved(tor_a, tor_b, BOOL_INTERSECT)
+    var mesh_ti = tessellate_trimmed_brep_watertight(res_ti[0], 0.008)
+    var err_ti = abs(mesh_ti.volume - v_tor_exact) / v_tor_exact
+    print(
+        "  16c Torus_A n Torus_B: used_gpu=", res_ti[1].used_gpu,
+        " faces=", res_ti[1].output_faces,
+        " open=", mesh_ti.open_edges,
+        " nm=", mesh_ti.non_manifold_edges,
+        " V=", mesh_ti.volume,
+        " exact=", v_tor_exact,
+        " rel_err=", err_ti,
+    )
+    assert_true(res_ti[1].used_gpu)
+    assert_equal(mesh_ti.open_edges, 0)
+    assert_equal(mesh_ti.non_manifold_edges, 0)
+    assert_true(mesh_ti.is_watertight)
+    assert_true(err_ti < 0.015)
+
+    # Seam-offset coincident Torus_A U rotate(Torus_A, Z, pi/4) (exercises periodic u-seam imprinting!)
+    var tor_rot = rotate_trimmed_solid(tor_a, Vec3d(0.0, 0.0, 1.0), 0.25 * GEOM_PI)
+    var res_tr = brep_boolean_curved(tor_a, tor_rot, BOOL_UNION)
+    var mesh_tr = tessellate_trimmed_brep_watertight(res_tr[0], 0.008)
+    var err_tr = abs(mesh_tr.volume - v_tor_exact) / v_tor_exact
+    print(
+        "  16c Torus_A U RotatedTorus(45deg): used_gpu=", res_tr[1].used_gpu,
+        " faces=", res_tr[1].output_faces,
+        " open=", mesh_tr.open_edges,
+        " nm=", mesh_tr.non_manifold_edges,
+        " V=", mesh_tr.volume,
+        " exact=", v_tor_exact,
+        " rel_err=", err_tr,
+    )
+    assert_true(res_tr[1].used_gpu)
+    assert_equal(mesh_tr.open_edges, 0)
+    assert_equal(mesh_tr.non_manifold_edges, 0)
+    assert_true(mesh_tr.is_watertight)
+    assert_true(err_tr < 0.015)
+
+
 def main() raises:
     test_primitives_watertight()
     test_box_minus_cylinder()
@@ -1485,4 +1867,5 @@ def main() raises:
     test_coincident_coaxial_cylinders()
     test_multishell_void_cavity()
     test_r5_sweep_hardening_closed_oring_and_1edge_imprint()
-    print("ALL 15 UNIFIED CURVED B-REP BOOLEAN & WATERTIGHT CDT TESTS PASSED!")
+    test_coincident_cone_torus_nurbs_imprinting()
+    print("ALL 16 UNIFIED CURVED B-REP BOOLEAN & WATERTIGHT CDT TESTS PASSED!")
