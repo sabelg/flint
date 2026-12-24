@@ -11,8 +11,10 @@ def load(P):
     return W, V, ii, pos, T, b
 
 
-def save(P, V, old):
-    raw = V.view('u1').reshape(len(V), 20); d = raw.copy(); d[1:] -= raw[:-1]; r = np.ascontiguousarray(d.T).tobytes(); c = zlib.compress(r, 9); l0 = struct.unpack_from('<II', old, 4)[1]; r1, l1 = struct.unpack_from('<II', old, 12); body = old[20 + l0:20 + l0 + l1]; open(f'{P}/web/build.bin', 'wb').write(struct.pack('<IIIII', 2, len(r), len(c), r1, l1) + c + body)
+def save(P, V, old, index=None):
+    raw = V.view('u1').reshape(len(V), 20); d = raw.copy(); d[1:] -= raw[:-1]; r = np.ascontiguousarray(d.T).tobytes(); c = zlib.compress(r, 9); l0 = struct.unpack_from('<II', old, 4)[1]; r1, l1 = struct.unpack_from('<II', old, 12); body = old[20 + l0:20 + l0 + l1]
+    if index is not None: body = zlib.compress(index, 9); r1, l1 = len(index), len(body)
+    open(f'{P}/web/build.bin', 'wb').write(struct.pack('<IIIII', 2, len(r), len(c), r1, l1) + c + body)
 
 
 def walls(V, pos, sel):

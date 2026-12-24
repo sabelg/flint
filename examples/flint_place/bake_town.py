@@ -254,7 +254,7 @@ for q in T['lanes']:
     if q['kind'] in ('residential', 'tertiary', 'secondary', 'primary', 'trunk', 'unclassified', 'living_street') and q['name']:
         mid = a.mean(0)
         if not HAS2 and (mid[0] > 3000 and mid[1] > 2500 or KC.query(mid)[0] < 120): cv2.polylines(side, [fix(a)], False, 1, int((q['w'] + 5.2) * 2), cv2.LINE_8, 4)  # town streets have pavements
-        if not q['one'] and q['kind'] in ('trunk', 'primary', 'secondary', 'tertiary') and q['w'] > 8: # signed distance to the middle of the street; the small streets have no line
+        if not q['one'] and q['kind'] in ('trunk', 'primary', 'secondary', 'tertiary') and q['w'] > 8 and not (os.path.exists(f'{P}/mainroad.json') and 'Main Street' in q['name'] and mid[0] > 3085): # signed distance to the middle of the street; the small streets have no line
             for s0, s1 in zip(a[:-1], a[1:]):
                 l = np.hypot(*(s1 - s0))
                 if l < .2: continue

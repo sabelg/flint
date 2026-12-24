@@ -15,6 +15,7 @@ The first town is Aspen, Colorado, in autumn:
 | :--- | :--- |
 | `make.sh` | Builds a place from start to finish: `bash make.sh aspen` |
 | `quick.sh` | Places things, landmarks and paint again in about 10 seconds |
+| `facades.py` | Builds real house fronts from `aspen/facades.txt`, measured in street photographs |
 | `aspen/` | The recipe for Aspen: map area, shops, wall colours, landmarks, guided rides |
 | `player/` | The page: `world.mojo` (physics), `flint_place.js` and `shaders.js` (renderer), models and sound |
 | `bake_*.py`, `things.py`, `blocks.py`, `paint.py`, ... | Turn the map data into the files the page loads |

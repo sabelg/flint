@@ -2,7 +2,7 @@
 Casa Tua|4095.75 3544 24|wood|#4a352a|#2b201a|.7|0
 Clark's Oyster Bar|4186.6 3470.9 5.5|wood|#8d5c36|#8e1f24|.2|0
 Hermes chalet|4195 3475.5 6|brick|#5a3a31|#33231d|.1|.9
-Explore Booksellers|3921 3214.7 12|boards|#4f7da3|#ece9e2|.2|0
+Explore Booksellers|3921 3214.7 12|boards|#6d372f|#ebe4d4|.2|0
 Matsuhisa|3990.4 3249 16|boards|#a9c4d8|#f0eee8|.2|0
 Matsuhisa side|3985.7 3256.5 12|boards|#e0c372|#f0eee8|.2|0
 Steak House 316|4015.1 3303.3 12|boards|#ecebe6|#1c1c1e|.2|.9
@@ -14,7 +14,7 @@ Meat and Cheese block|3983.7 3326 20|brick|#8a4535|#1f1f21|.2|.4
 Prada|4135.5 3498 16|brick|#8d4636|#26221f|.2|.6
 Hyman and Mill low shops|4023 3429.6 14|stone|#c79a6b|#4a3524|.2|.9
 Paradise Bakery|4140 3525.5 16|brick|#a86a58|#1d4738|.2|.9
-Explore back|3917.6 3218.3 9|boards|#4f7da3|#ece9e2|.2|0
+Explore back|3917.6 3218.3 9|boards|#6d372f|#ebe4d4|.2|0
 Aspen Square|4246.6 3582 46|brick|#6d3a31|#2b211c|.2|.9
 Aspen Square back|4236.5 3628.3 46|brick|#6d3a31|#2b211c|.2|.9
 Mountain Chalet|3958 3611.7 34|plaster|#edeae3|#33241a|.2|0
@@ -52,7 +52,7 @@ Madhappy corner|4094.5 3264 16|stone|#cdb283|#2a2723|.2|.9
 Little Nell|4229.9 3702.7 60|plaster+|#d9c8ac|#6d2f2a|.7|2.1
 Sant Ambroeus house|3906.8 3170 12|plaster|#e8e5dc|#2b2a28|.2|0
 Bear Den|3971 3325 9|brick|#9a5442|#efece4|.2|0
-Aspen Times building|4020.6 3207.2 9|boards|#3f7996|#2c5668|.2|0
+Aspen Times building|4020.6 3207.2 9|boards|#4d6577|#2f4757|.2|0
 Aspen Velo building|4158 2913 14|plaster|#d6b160|#a02a22|.2|0
 North Mill sheds|4143 2882 14|boards|#6d7472|#a03027|.2|0
 Clark's and Puppy Smith shops|4100 3000 34|stone|#9c8067|#2f4b3c|.2|.9
@@ -73,6 +73,29 @@ Ajax Mountain building|4345 3676 24|brick|#8f5a45|#3b2c22|.7|2.65
 Joy West cottage|4128 3639 7|boards|#5f8d86|#e7e3d8|.2|0
 Miners Building|4036 3247 5|brick|#7d3a33|#4a1c1f|.2|.9
 W hotel|4297 3704 16|wood|#54402f|#221d1a|.7|0
+West Main blue townhouse|3646.5 3098.2 9|boards|#2f4d86|#1f2836|.7|0
+West Main grey townhouse|3638.7 3095.5 9|boards|#4b4f55|#2b2d31|.7|0
+West Main slate cottage|3650 3140.4 8|boards|#59627a|#d9c4ae|.2|0
+West Main white house|3627.4 3131.8 9|boards|#e9e6de|#3a3632|.2|0
+218 East Main|3914.2 3172.3 8|boards|#eceae6|#b9b6ae|.2|0
+218 East Main side|3923.5 3171.1 8|boards|#eceae6|#b9b6ae|.2|0
+218 East Main wing|3932.2 3176.4 7|boards|#e8e6e0|#7d2f2a|.2|0
+Log house East Main|3940.6 3176.9 7|log|#4a4038|#2a2420|.2|0
+Log lodge East Main|3948 3181 7|log|#4a4038|#2a2420|.2|0
+Shingle corner Main and Monarch|3957.9 3189 9|wood|#66503c|#24302a|.2|.9
+Shingle corner back|3976.2 3190.5 9|wood|#66503c|#24302a|.2|.9
+Red porch cottage|3938.1 3216 6|boards|#6d372f|#ebe4d4|.2|0
+Red porch cottage side|3942.3 3218.1 6|boards|#6d372f|#ebe4d4|.2|0
+Brown brick shops|3952.3 3218.6 12|brick|#8d6349|#2c2320|.2|.9
+Brown brick shops east|3966.5 3222.2 9|brick|#8d6349|#2c2320|.2|.9
+Yellow cottage|4008.1 3238.5 5|boards|#d3a243|#3c7f86|.2|0
+Miners long wall|4031.7 3245.5 9|brick|#7d3a33|#4a1c1f|.2|.9
+White front|4056.8 3252.2 8|boards|#3d3f43|#1d1e20|.2|2.9
+Black corner|4068 3251 7|boards|#35373a|#1b1c1e|.2|0
+Tan corner block|4127.3 3267.6 8|stone|#b89f7c|#2e2925|.2|.4
+Courthouse Place|4343.2 3287.9 60|plaster|#b9aa93|#4c4034|.2|2.9
+Stone block East Main|4310.7 3323.7 14|stone|#c6b28f|#2a2927|.2|2.9
+Stone block East Main 2|4345.8 3330.3 26|stone|#c6b28f|#2a2927|.2|2.9
 # * the usual coats of downtown: kind | wall | trim | a | windows
 *|brick|#8b4a3c|#1e1e20|.2|.4
 *|brick|#9b5f4a|#2f2620|.7|.1

@@ -1,0 +1,28 @@
+"""Street trees back in their pits and strips: the full build takes every plant off the ways, also the city's own trees that stand beside or in a pavement.
+python streettrees.py PLACE -> web/trees.bin and the count in world.json (keeps the first trees.bin as PLACE/trees_base.bin)"""
+import sys, os, re, json, struct, zlib, shutil, numpy as np, cv2
+from scipy import ndimage as nd
+from scipy.spatial import cKDTree
+from pyproj import Transformer
+P = sys.argv[1]; C = json.load(open(f'{P}/place.json')); W, D, U = C['wide'], C['deep'], C['unit']; F = f'{P}/web/trees.bin'; O = f'{P}/trees_base.bin'
+if not os.path.exists(O): shutil.copy(F, O)
+b = open(O, 'rb').read(); n = struct.unpack_from('<I', b)[0]; o = 4 + n * 8; B = []
+for i in range(n): c = struct.unpack_from('<I', b, 8 + i * 8)[0]; B.append(zlib.decompress(b[o:o + c])); o += c
+x, z = (np.frombuffer(B[i], '<u2') for i in (0, 1)); h, k = (np.frombuffer(B[i], 'u1') for i in (2, 3)); X = np.c_[x / 65535 * W, z / 65535 * D]
+src = open('bake_town.py').read(); KD = eval(re.search(r'KD = (dict\(.*?\));', src).group(1)); f = [q for q in json.load(open(f'{P}/raw/city/trees.json'))['features'] if q['attributes']['STATUS'] == 'Alive' and q.get('geometry')]
+TF = Transformer.from_crs(4326, C['crs'], always_xy=True); a, e = TF.transform([q['geometry']['x'] for q in f], [q['geometry']['y'] for q in f]); cp = np.c_[(np.array(a) - C['x0']) * U, D - (np.array(e) - C['y0']) * U]; kd = np.array([KD.get(q['attributes']['SPECIES_CO'], 3) for q in f]); dbh = np.array([float(q['attributes']['DBH_EXACT'] or 0) for q in f])
+Z = np.load(f'{P}/raster.npz'); big = (D * 2, W * 2); un = lambda q: np.unpackbits(Z[q])[:big[0] * big[1]].reshape(big); road = un('road'); T = json.load(open(f'{P}/town.json')); bl = np.zeros(big, 'u1'); [cv2.fillPoly(bl, [np.int32(np.round(np.asarray(r) * 32)) for r in q['o'] if len(r) > 2], 1, cv2.LINE_8, 4) for q in T['buildings']]
+if os.path.exists(f'{P}/cityfoot.npy'): bl = np.maximum(bl, np.load(f'{P}/cityfoot.npy'))
+ok = (cp[:, 0] > 3) & (cp[:, 1] > 3) & (cp[:, 0] < W - 3) & (cp[:, 1] < D - 3); cp, kd, dbh = cp[ok], kd[ok], dbh[ok]; H = Z['H']
+low = (k & 7) < 5; dd = cKDTree(X[low]).query(cp)[0]; miss = dd > 1.6; cp, kd, dbh = cp[miss], kd[miss], dbh[miss]; n0 = len(cp)
+dr, (jr, ir) = nd.distance_transform_edt(1 - road, return_indices=True); at = lambda p: (np.clip((p[:, 1] * 2).astype(int), 0, big[0] - 1), np.clip((p[:, 0] * 2).astype(int), 0, big[1] - 1))
+for _ in range(6):  # a trunk stands a little behind the kerb
+    i = at(cp); q = dr[i] / 2; away = cp - np.c_[ir[i], jr[i]] / 2; ln = np.maximum(np.hypot(*away.T), .3)[:, None]; cp = cp + away / ln * np.where((q > 0) & (q < .75), .8 - q, 0)[:, None]
+i = at(cp); db = nd.distance_transform_edt(1 - np.minimum(bl, 1))[i] / 2; ok = (dr[i] / 2 > .4) & (db > .9); way = np.zeros(big, 'u1'); [cv2.polylines(way, [np.int32(np.round(np.array(q['p']) * 32))], False, 1, 5, cv2.LINE_8, 4) for q in T['lanes'] if q['kind'] in ('trail', 'service') and len(q['p']) > 1]; ok &= way[i] == 0
+J = json.load(open(f'{P}/web/world.json')); zb = zlib.decompress((lambda b_: b_[4 + struct.unpack_from('<I', b_)[0] * 8:][:struct.unpack_from('<I', b_, 8)[0]])(open(f'{P}/web/props.bin', 'rb').read())); zb = np.frombuffer(zb, '<f4').reshape(-1, 4); ok &= cKDTree(zb[:, :2]).query(cp)[0] > 2.2
+_, ii = np.unique(np.round(cp / .9), axis=0, return_index=True); one = np.zeros(len(cp), bool); one[ii] = True; ok &= one; cp, kd, dbh = cp[ok], kd[ok], dbh[ok]
+hm = nd.maximum_filter(np.where(bl > 0, 0, H), 5)[at(cp)]; hh = np.where(hm > 2, hm, np.clip(2.5 + dbh * .55, 2.5, 16)); hh = np.where(kd >= 16, np.minimum(hh, 6.5), hh); hh = np.where((kd & 7) >= 5, np.minimum(hh, 3.2), hh); hh = np.minimum(hh, np.where((kd & 7) < 2, 33., np.where(kd == 4, 27., 21.)))
+X = np.r_[X, cp]; x = np.uint16(np.round(X[:, 0] / W * 65535)); z = np.uint16(np.round(X[:, 1] / D * 65535)); h = np.r_[h, np.uint8(np.clip(np.round(hh * 6), 1, 255))]; k = np.r_[k, np.uint8(kd)]
+cell = (X[:, 1] // 64).astype(int) * 256 + (X[:, 0] // 64).astype(int); q = np.argsort(cell, kind='stable'); cell = cell[q]; out = [a_.tobytes() for a_ in (x[q], z[q], h[q], k[q], np.searchsorted(cell, np.arange(256 * 128 + 1)).astype('<u4'))]; z_ = [zlib.compress(a_, 9) for a_ in out]; open(F, 'wb').write(struct.pack('<I', len(out)) + b''.join(struct.pack('<II', len(a_), len(c_)) for a_, c_ in zip(out, z_)) + b''.join(z_))
+for g in (f'{P}/web/world.json', f'{P}/world_base.json'): J = json.load(open(g)); J['trees'] = len(X); json.dump(J, open(g, 'w'), separators=(',', ':'))
+print('missing city trees', n0, 'back in place', len(cp), 'trees now', len(X), 'kinds', np.bincount(kd))

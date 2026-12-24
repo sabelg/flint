@@ -1,7 +1,8 @@
 # python shots.py : run JS steps and photograph the page itself. STEPS="name|js|wait;;..."
 import os,re
 s=open('check.py').read(); a=s.index('    for a in SHOTS:'); b=s.index("    [print('LOG', l[:500])")
-s=s[:a]+'''    for st in os.environ['STEPS'].split(';;'):
+s=s[:a]+'''    if os.environ.get('DPR'): call('Emulation.setDeviceMetricsOverride', width=W, height=H, deviceScaleFactor=float(os.environ['DPR']), mobile=True); time.sleep(.5)
+    for st in os.environ['STEPS'].split(';;'):
         name, js, wt = st.strip().split('|')
         if js.startswith('T '):  # T type x,y x,y ...
             for m in js[2:].split('/'):

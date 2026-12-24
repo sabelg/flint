@@ -14,3 +14,8 @@ _ck.py
 /trail_ride/*.mp4
 /trail_ride/*.webp
 /trail_ride/*.jpg
+*/streetpaint.json
+*/shift.json
+*/signs0.json
+*/mainroad_fit.json
+*/leaves_base.webp

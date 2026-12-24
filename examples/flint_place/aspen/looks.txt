@@ -1,6 +1,6 @@
 # shop | posts | name board | letters | awning
-!Explore Books|white|navy|cream|none
-!Explore|white|navy|cream|none
+!Explore Books|white|wine|cream|none
+!Explore|white|wine|cream|none
 !Matsuhisa|white|slate|cream|none
 !Steak House No 316|black|black|cream|black
 !White House Tavern|white|black|cream|none
@@ -224,7 +224,7 @@ PARC|char|green|cream|none
 The Monarch|black|black|gold|none
 Clark's Market|oak|slate|cream|none
 Bad Harriet|teal|teal|gold|none
-Aspen Times|blue|blue|cream|none
+Aspen Times|slate|slate|cream|none
 Jour de Fête|oak|navy|cream|none
 Velvet Buck|walnut|walnut|gold|red
 Mountain Social Bar & Lounge|walnut|walnut|gold|none
