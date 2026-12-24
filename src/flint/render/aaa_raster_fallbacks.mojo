@@ -174,6 +174,15 @@ def raster_fallback_history_words(max_pix: Int) -> Int:
     return 64 + max_pix * 10 + 4096
 
 
+def screen_space_fallback_active(mode: Int, has_ray_query: Bool, max_pix: Int, max_buffer: Int) -> Bool:
+    """Select automatic GTAO and SSR only when their history fits one storage descriptor."""
+    if mode == AAA_FALLBACK_AUTO and max_buffer > 0:
+        var words = rt_shadow_raw_offset(max_pix) + rt_shadow_total_words(max_pix) + raster_fallback_history_words(max_pix)
+        if words > max_buffer // 4:
+            return False
+    return fallback_active(mode, has_ray_query)
+
+
 def ssr_pyramid_levels(w: Int, h: Int, base: Int) -> List[Tuple[Int, Int, Int]]:
     """`(word offset, width, height)` of each closest-depth pyramid level; level `l` is `max(1, w >> l)` wide
     and its last column/row also covers the leftover texels of odd parents."""
@@ -1447,8 +1456,8 @@ struct AaaRasterFallbacks(Movable):
         self.last_ssr_ran = False
         var gx = (w + 7) // 8
         var gy = (h + 7) // 8
-        var run_gtao = fallback_active(self.gtao_mode, has_ray_query) and self.gtao_strength > Float32(0.0)
-        var run_ssr = fallback_active(self.ssr_mode, has_ray_query) and self.ssr_intensity > Float32(0.0)
+        var run_gtao = screen_space_fallback_active(self.gtao_mode, has_ray_query, max_pix, vk.max_buffer) and self.gtao_strength > Float32(0.0)
+        var run_ssr = screen_space_fallback_active(self.ssr_mode, has_ray_query, max_pix, vk.max_buffer) and self.ssr_intensity > Float32(0.0)
         if run_gtao:
             if self.pipe_gtao_trace == 0:
                 self.pipe_gtao_trace = vk.create_aaa_compute_pipeline(pipe_layout, gtao_trace_shader())

@@ -1,5 +1,5 @@
 from std.ffi import external_call
-from flint.platform.os import env_value, file_size, last_errno
+from flint.platform.os import close_inherited_fds, env_value, file_size, last_errno
 from flint.studio.command_menu import CommandMenu
 
 comptime SAVE = 1
@@ -279,7 +279,7 @@ def _launch(var command: String) -> Int32:
     var child = external_call["fork", Int32]()
     if child == 0:
         _ = external_call["setpgid", Int32](Int32(0), Int32(0))
-        _ = external_call["close_range", Int32](UInt32(3), UInt32(0xFFFFFFFF), UInt32(0))
+        close_inherited_fds()
         var shell_path = shell.as_c_string_span()
         _ = external_call["execl", Int32](
             shell_path,

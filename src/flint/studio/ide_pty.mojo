@@ -2,6 +2,7 @@
 from std.collections import List
 from std.ffi import external_call
 from std.math import max, min
+from flint.platform.os import close_inherited_fds
 from flint.devtools.job_runner import (
     ChildExecPrelude,
     child_exec_prelude,
@@ -317,7 +318,7 @@ struct IdePty(Movable):
         )
         if pid == 0:
             child_exec_prelude(prelude, new_group=False)
-            _ = external_call["close_range", Int32](UInt32(3), UInt32(0xFFFFFFFF), UInt32(0))
+            close_inherited_fds()
             _ = external_call["execv", Int32](program.unsafe_ptr(), argv.unsafe_ptr())
             external_call["_exit", NoneType](Int32(127))
         _ = program[0]
@@ -358,7 +359,7 @@ struct IdePty(Movable):
         if pid == 0:
             # forkpty already made the child a session (and process-group) leader.
             child_exec_prelude(prelude, new_group=False)
-            _ = external_call["close_range", Int32](UInt32(3), UInt32(0xFFFFFFFF), UInt32(0))
+            close_inherited_fds()
             _ = external_call["execv", Int32](program.unsafe_ptr(), argv.unsafe_ptr())
             external_call["_exit", NoneType](Int32(127))
         _ = program[0]
