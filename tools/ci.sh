@@ -42,7 +42,10 @@ V5_EXCLUDE=()   # v5 suite basenames that must not run here (none today)
 
 # Studio group: STUDIO_TEST_SUITES from tools/flint.sh (built at -O1 by `flint.sh test studio
 # --build-only`) plus the profile-compare CLI test. Run headless like the CPU suites.
-STUDIO_SUITES=("studio_profile_compare  tests/test_studio_profile_compare.sh")
+STUDIO_SUITES=()
+if [[ -z "${FLINT_STUDIO_SHARDS:-}" || "${FLINT_STUDIO_SHARD:-}" == 0 ]]; then
+    STUDIO_SUITES+=("studio_profile_compare  tests/test_studio_profile_compare.sh")
+fi
 mapfile -t _studio_names < <(bash "${ROOT}/tools/flint.sh" test --list-studio-suites)
 if [[ "${#_studio_names[@]}" -eq 0 ]]; then
     echo "[CI] ERROR: failed to query STUDIO_TEST_SUITES from tools/flint.sh" >&2
