@@ -287,6 +287,7 @@ def _add_rounded_plate_with_bore(
     r_corner: Float32, r_bore: Float32,
     r: Float32, g: Float32, b: Float32,
     met: Float32, rough: Float32, pid: Int32,
+    off_x: Float32 = 0.0, off_z: Float32 = 0.0,
 ):
     """Watertight rounded-corner rectangular flange plate with exact circular central through-bore."""
     var n = 32
@@ -303,13 +304,11 @@ def _add_rounded_plate_with_bore(
     for i in range(n):
         var ang = CAD_TAU * Float32(i) / Float32(n)
         var ca = cos(ang); var sa = sin(ang)
-        # Exact ray-intersection with rounded rectangle in XZ at angle `ang`
         var tx = hw / max(Float32(1e-4), abs(ca))
         var tz = hd / max(Float32(1e-4), abs(sa))
         var t_box = min(tx, tz)
         var px = ca * t_box
         var pz = sa * t_box
-        # Clamp corners smoothly onto the corner fillet circle of radius `rc`
         var cx_c = max(-iw, min(iw, px))
         var cz_c = max(-idp, min(idp, pz))
         var dx = px - cx_c; var dz = pz - cz_c
@@ -317,8 +316,8 @@ def _add_rounded_plate_with_bore(
         if dl > rc and dl > Float32(1e-5):
             px = cx_c + dx * (rc / dl)
             pz = cz_c + dz * (rc / dl)
-        ox[i] = px; oz[i] = pz
-        ix[i] = ca * r_bore; iz[i] = sa * r_bore
+        ox[i] = px + off_x; oz[i] = pz + off_z
+        ix[i] = ca * r_bore + off_x; iz[i] = sa * r_bore + off_z
 
     var has_bore = r_bore > Float32(0.02)
     for i in range(n):
@@ -336,8 +335,8 @@ def _add_rounded_plate_with_bore(
             _add_quad(s, ix1, y0, iz1, ix0, y0, iz0, x0, y0, z0, x1, y0, z1, r, g, b, met, rough, pid)
             _push_edge(s, ix0, y1, iz0, ix1, y1, iz1, 0.08, 0.14, 0.22, 0.58)
         else:
-            _add_tri(s, 0.0, y1, 0.0, x1, y1, z1, x0, y1, z0, r, g, b, met, rough, pid)
-            _add_tri(s, 0.0, y0, 0.0, x0, y0, z0, x1, y0, z1, r, g, b, met, rough, pid)
+            _add_tri(s, off_x, y1, off_z, x1, y1, z1, x0, y1, z0, r, g, b, met, rough, pid)
+            _add_tri(s, off_x, y0, off_z, x0, y0, z0, x1, y0, z1, r, g, b, met, rough, pid)
 
 
 def _add_revolve_profile(
@@ -349,6 +348,7 @@ def _add_revolve_profile(
     y_off: Float32,
     r: Float32, g: Float32, b: Float32,
     met: Float32, rough: Float32, pid: Int32,
+    off_x: Float32 = 0.0, off_z: Float32 = 0.0,
 ):
     """Watertight 360-deg revolved solid from a closed 2D `(r, y)` lathe contour."""
     var n = max(8, segs)
@@ -361,10 +361,10 @@ def _add_revolve_profile(
             var a1 = CAD_TAU * Float32((i + 1) % n) / Float32(n)
             var c0 = cos(a0); var s0 = sin(a0)
             var c1 = cos(a1); var s1 = sin(a1)
-            var ax = c0 * r0; var az = s0 * r0
-            var bx = c1 * r0; var bz = s1 * r0
-            var cx = c1 * r1; var cz = s1 * r1
-            var dx = c0 * r1; var dz = s0 * r1
+            var ax = off_x + c0 * r0; var az = off_z + s0 * r0
+            var bx = off_x + c1 * r0; var bz = off_z + s1 * r0
+            var cx = off_x + c1 * r1; var cz = off_z + s1 * r1
+            var dx = off_x + c0 * r1; var dz = off_z + s0 * r1
             _add_quad(s, bx, y0, bz, ax, y0, az, dx, y1, dz, cx, y1, cz, r, g, b, met, rough, pid)
             if k % 2 == 0:
                 _push_edge(s, ax, y0, az, bx, y0, bz, 0.08, 0.14, 0.22, 0.36)
@@ -378,6 +378,7 @@ def _add_loft_ring(
     wall: Float32, segs: Int,
     r: Float32, g: Float32, b: Float32,
     met: Float32, rough: Float32, pid: Int32,
+    off_x: Float32 = 0.0, off_z: Float32 = 0.0,
 ):
     """Smooth superellipse loft segment transitioning square (sq=1) -> circle (sq=0) with hollow wall."""
     var n = max(12, segs)
@@ -393,17 +394,17 @@ def _add_loft_ring(
         var m10 = Float32(1.0) + (sc0 - Float32(1.0)) * sq1
         var m11 = Float32(1.0) + (sc1 - Float32(1.0)) * sq1
 
-        var ox00 = c0 * rad0 * m00; var oz00 = s0 * rad0 * m00
-        var ox01 = c1 * rad0 * m01; var oz01 = s1 * rad0 * m01
-        var ox10 = c0 * rad1 * m10; var oz10 = s0 * rad1 * m10
-        var ox11 = c1 * rad1 * m11; var oz11 = s1 * rad1 * m11
+        var ox00 = off_x + c0 * rad0 * m00; var oz00 = off_z + s0 * rad0 * m00
+        var ox01 = off_x + c1 * rad0 * m01; var oz01 = off_z + s1 * rad0 * m01
+        var ox10 = off_x + c0 * rad1 * m10; var oz10 = off_z + s0 * rad1 * m10
+        var ox11 = off_x + c1 * rad1 * m11; var oz11 = off_z + s1 * rad1 * m11
 
         var ir0 = max(Float32(0.15), rad0 - wall)
         var ir1 = max(Float32(0.15), rad1 - wall)
-        var ix00 = c0 * ir0 * m00; var iz00 = s0 * ir0 * m00
-        var ix01 = c1 * ir0 * m01; var iz01 = s1 * ir0 * m01
-        var ix10 = c0 * ir1 * m10; var iz10 = s0 * ir1 * m10
-        var ix11 = c1 * ir1 * m11; var iz11 = s1 * ir1 * m11
+        var ix00 = off_x + c0 * ir0 * m00; var iz00 = off_z + s0 * ir0 * m00
+        var ix01 = off_x + c1 * ir0 * m01; var iz01 = off_z + s1 * ir0 * m01
+        var ix10 = off_x + c0 * ir1 * m10; var iz10 = off_z + s0 * ir1 * m10
+        var ix11 = off_x + c1 * ir1 * m11; var iz11 = off_z + s1 * ir1 * m11
 
         _add_quad(s, ox01, y0, oz01, ox00, y0, oz00, ox10, y1, oz10, ox11, y1, oz11, r, g, b, met, rough, pid)
         _add_quad(s, ix00, y0, iz00, ix01, y0, iz01, ix11, y1, iz11, ix10, y1, iz10, r, g, b, met, rough, pid)
@@ -706,18 +707,36 @@ def _finalize_lint_and_section(mut s: Forma123State):
                 var shrink = max(Float32(0.55), Float32(1.0) - (tan_d * dy) / max(Float32(0.35), rr))
                 s.verts[o + 0] = part_cx[pid] + rx * shrink
                 s.verts[o + 2] = part_cz[pid] + rz * shrink
-        var ne = Int(s.edge_vert_count)
-        var y_min_g = s.bbox_min_y
-        for i in range(ne):
-            var o = i * 7
-            var dy = max(Float32(0.0), s.edges[o + 1] - y_min_g)
-            var rx = s.edges[o + 0]
-            var rz = s.edges[o + 2]
-            var rr = sqrt(rx * rx + rz * rz)
-            if rr > Float32(1e-4):
-                var shrink = max(Float32(0.55), Float32(1.0) - (tan_d * dy) / max(Float32(0.35), rr))
-                s.edges[o + 0] = rx * shrink
-                s.edges[o + 2] = rz * shrink
+        # Taper each crease edge segment around its owning part's exact (part_cx, part_cz, part_ymin)
+        # so wireframe stays 100% locked to every off-center or stacked solid!
+        var n_eseg = Int(s.edge_vert_count) // 2
+        for es in range(n_eseg):
+            var o0 = (es * 2) * 7
+            var o1 = (es * 2 + 1) * 7
+            var mx = Float32(0.5) * (s.edges[o0 + 0] + s.edges[o1 + 0])
+            var my = Float32(0.5) * (s.edges[o0 + 1] + s.edges[o1 + 1])
+            var mz = Float32(0.5) * (s.edges[o0 + 2] + s.edges[o1 + 2])
+            var best_p = 0
+            var best_d: Float32 = 1e18
+            for p in range(np0):
+                var po = p * 6
+                var dx = max(s.part_aabbs[po + 0] - mx, max(Float32(0.0), mx - s.part_aabbs[po + 3]))
+                var dy = max(s.part_aabbs[po + 1] - my, max(Float32(0.0), my - s.part_aabbs[po + 4]))
+                var dz = max(s.part_aabbs[po + 2] - mz, max(Float32(0.0), mz - s.part_aabbs[po + 5]))
+                var d2 = dx * dx + dy * dy + dz * dz
+                if d2 < best_d:
+                    best_d = d2
+                    best_p = p
+            for k in range(2):
+                var ok = (es * 2 + k) * 7
+                var dy = max(Float32(0.0), s.edges[ok + 1] - part_ymin[best_p])
+                var rx = s.edges[ok + 0] - part_cx[best_p]
+                var rz = s.edges[ok + 2] - part_cz[best_p]
+                var rr = sqrt(rx * rx + rz * rz)
+                if rr > Float32(1e-4):
+                    var shrink = max(Float32(0.55), Float32(1.0) - (tan_d * dy) / max(Float32(0.35), rr))
+                    s.edges[ok + 0] = part_cx[best_p] + rx * shrink
+                    s.edges[ok + 2] = part_cz[best_p] + rz * shrink
 
         # Recompute exact face normals, global & per-part AABBs, signed volume, and surface area
         s.bbox_min_x = 1e6; s.bbox_min_y = 1e6; s.bbox_min_z = 1e6
@@ -829,6 +848,14 @@ def _finalize_lint_and_section(mut s: Forma123State):
             else: x1 = px; z1 = pz
             cnt += 1
         if cnt == 2 and scnt < MAX_SEC_SEGS:
+            # Orient cut segment consistently with triangle outward XZ normal so shoelace area never cancels!
+            var nx_t = s.verts[o0 + 3]
+            var nz_t = s.verts[o0 + 5]
+            var seg_cross = (z1 - z0) * nx_t - (x1 - x0) * nz_t
+            if seg_cross < Float32(0.0):
+                var tx = x0; var tz = z0
+                x0 = x1; z0 = z1
+                x1 = tx; z1 = tz
             s.sec_segs[scnt * 4 + 0] = x0; s.sec_segs[scnt * 4 + 1] = z0
             s.sec_segs[scnt * 4 + 2] = x1; s.sec_segs[scnt * 4 + 3] = z1
             scnt += 1
@@ -968,7 +995,10 @@ def _reset_scene(mut s: Forma123State):
 
 
 def _add_extruded_sketch_2d(
-    mut s: Forma123State, height: Float32, y_base: Float32, pid: Int32
+    mut s: Forma123State, height: Float32, y_base: Float32, pid: Int32,
+    off_x: Float32 = 0.0, off_z: Float32 = 0.0,
+    cr: Float32 = 0.24, cg: Float32 = 0.78, cb: Float32 = 0.68,
+    met: Float32 = 0.82, rough: Float32 = 0.24,
 ):
     """Extrude the live 2D GCS-solved constrained bracket + concentric bore into a watertight 3D solid."""
     var scale = Float32(0.01)
@@ -978,15 +1008,12 @@ def _add_extruded_sketch_2d(
     var y0 = y_base
     var y1 = y_base + max(Float32(0.15), height)
 
-    # Center sketch around (0, 0) in XZ
     var px = Array[Float32, 5](fill=0.0)
     var pz = Array[Float32, 5](fill=0.0)
     for i in range(5):
-        px[i] = s.sketch_pts[i * 2 + 0] * scale - cx_s
-        pz[i] = -(s.sketch_pts[i * 2 + 1] * scale - cz_s)
+        px[i] = s.sketch_pts[i * 2 + 0] * scale - cx_s + off_x
+        pz[i] = -(s.sketch_pts[i * 2 + 1] * scale - cz_s) + off_z
 
-    # Sample 30 perimeter vertices around the 5-edge constrained polygon (6 per edge)
-    # so the concentric circular bore stitches cleanly & watertightly!
     var ox = Array[Float32, 30](fill=0.0)
     var oz = Array[Float32, 30](fill=0.0)
     for e in range(5):
@@ -996,22 +1023,18 @@ def _add_extruded_sketch_2d(
             ox[e * 6 + k] = px[e] + (px[en] - px[e]) * u
             oz[e * 6 + k] = pz[e] + (pz[en] - pz[e]) * u
 
-    var cr: Float32 = 0.24; var cg: Float32 = 0.78; var cb: Float32 = 0.68
     for i in range(30):
         var j = (i + 1) % 30
         var x0 = ox[i]; var z0 = oz[i]
         var x1 = ox[j]; var z1 = oz[j]
-        var a0 = atan2(z0, x0)
-        var a1 = atan2(z1, x1)
-        var ix0 = cos(a0) * r_bore; var iz0 = sin(a0) * r_bore
-        var ix1 = cos(a1) * r_bore; var iz1 = sin(a1) * r_bore
-        # Outer wall
-        _add_quad(s, x0, y0, z0, x1, y0, z1, x1, y1, z1, x0, y1, z0, cr, cg, cb, 0.82, 0.24, pid)
-        # Inner concentric bore wall
-        _add_quad(s, ix1, y0, iz1, ix0, y0, iz0, ix0, y1, iz0, ix1, y1, iz1, cr, cg, cb, 0.82, 0.24, pid)
-        # Top & bottom caps
-        _add_quad(s, x0, y1, z0, x1, y1, z1, ix1, y1, iz1, ix0, y1, iz0, cr, cg, cb, 0.82, 0.24, pid)
-        _add_quad(s, ix0, y0, iz0, ix1, y0, iz1, x1, y0, z1, x0, y0, z0, cr, cg, cb, 0.82, 0.24, pid)
+        var a0 = atan2(z0 - off_z, x0 - off_x)
+        var a1 = atan2(z1 - off_z, x1 - off_x)
+        var ix0 = off_x + cos(a0) * r_bore; var iz0 = off_z + sin(a0) * r_bore
+        var ix1 = off_x + cos(a1) * r_bore; var iz1 = off_z + sin(a1) * r_bore
+        _add_quad(s, x0, y0, z0, x1, y0, z1, x1, y1, z1, x0, y1, z0, cr, cg, cb, met, rough, pid)
+        _add_quad(s, ix1, y0, iz1, ix0, y0, iz0, ix0, y1, iz0, ix1, y1, iz1, cr, cg, cb, met, rough, pid)
+        _add_quad(s, x0, y1, z0, x1, y1, z1, ix1, y1, iz1, ix0, y1, iz0, cr, cg, cb, met, rough, pid)
+        _add_quad(s, ix0, y0, iz0, ix1, y0, iz1, x1, y0, z1, x0, y0, z0, cr, cg, cb, met, rough, pid)
         _push_edge(s, x0, y1, z0, x1, y1, z1, 0.08, 0.14, 0.22, 0.62)
         _push_edge(s, ix0, y1, iz0, ix1, y1, iz1, 0.08, 0.14, 0.22, 0.62)
     for e in range(5):
@@ -1076,26 +1099,26 @@ def cad_exec_program(ptr: Int, n_ops: Int32, y_cut: Float32) abi("C") -> Int32:
                 s[].euler_genus += 1
             prev_max_y = y0 + a2
         elif op == 4:
-            # OP_ROUNDED_PLATE: a0=w, a1=d, a2=h, a3=r_bore
-            _add_rounded_plate_with_bore(s[], a0, max(Float32(0.1), a1), y0, y0 + a2, min(a0, a1) * Float32(0.14), max(Float32(0.0), a3), cr, cg, cb, met, rough, pid)
+            # OP_ROUNDED_PLATE: a0=w, a1=d, a2=h, a3=r_bore (honoring cx, cz!)
+            _add_rounded_plate_with_bore(s[], a0, max(Float32(0.1), a1), y0, y0 + a2, min(a0, a1) * Float32(0.14), max(Float32(0.0), a3), cr, cg, cb, met, rough, pid, cx, cz)
             if a3 > Float32(0.02):
                 s[].euler_genus += 1
             prev_max_y = y0 + a2
         elif op == 5:
-            # OP_EXTRUDE_SKETCH: a0=height
-            _add_extruded_sketch_2d(s[], a0, y0, pid)
+            # OP_EXTRUDE_SKETCH: a0=height (honoring cx, cz and material!)
+            _add_extruded_sketch_2d(s[], a0, y0, pid, cx, cz, cr, cg, cb, met, rough)
             prev_max_y = y0 + a0
         elif op == 6:
-            # OP_LOFT: a0=r_bot, a1=r_top, a2=h, a3=wall
+            # OP_LOFT: a0=r_bot, a1=r_top, a2=h, a3=wall (honoring cx, cz!)
             var wall = max(Float32(0.08), a3)
             var rt = max(Float32(0.2), a1)
             for st in range(5):
                 var t0 = Float32(st) / Float32(5); var t1 = Float32(st + 1) / Float32(5)
-                _add_loft_ring(s[], y0 + t0 * a2, y0 + t1 * a2, a0 + (rt - a0) * t0, Float32(1.0) - t0, a0 + (rt - a0) * t1, Float32(1.0) - t1, wall, 28, cr, cg, cb, met, rough, pid)
+                _add_loft_ring(s[], y0 + t0 * a2, y0 + t1 * a2, a0 + (rt - a0) * t0, Float32(1.0) - t0, a0 + (rt - a0) * t1, Float32(1.0) - t1, wall, 28, cr, cg, cb, met, rough, pid, cx, cz)
             s[].euler_genus += 1
             prev_max_y = y0 + a2
         elif op == 7:
-            # OP_REVOLVE_PULLEY: a0=r_out, a1=r_in, a2=height, a3=groove_depth
+            # OP_REVOLVE_PULLEY: a0=r_out, a1=r_in, a2=height, a3=groove_depth (honoring cx, cz!)
             var rin = max(Float32(0.08), min(a0 * Float32(0.65), a1))
             var gr = min(a0 - rin - Float32(0.05), max(Float32(0.12), a3))
             var pr = Array[Float32, 12](fill=0.0)
@@ -1108,7 +1131,7 @@ def cad_exec_program(ptr: Int, n_ops: Int32, y_cut: Float32) abi("C") -> Int32:
             pr[5] = a0;       py[5] = a2 * Float32(0.78)
             pr[6] = a0;       py[6] = a2
             pr[7] = rin;      py[7] = a2
-            _add_revolve_profile(s[], pr, py, 8, 32, y0, cr, cg, cb, met, rough, pid)
+            _add_revolve_profile(s[], pr, py, 8, 32, y0, cr, cg, cb, met, rough, pid, cx, cz)
             s[].euler_genus += 1
             prev_max_y = y0 + a2
         elif op == 8:
@@ -1121,6 +1144,80 @@ def cad_exec_program(ptr: Int, n_ops: Int32, y_cut: Float32) abi("C") -> Int32:
             _add_box(s[], cx + a0 * Float32(0.5) - wt * Float32(0.5), y0 + sy * Float32(0.5), cz, wt, sy, a2 - wt * Float32(2.0), cr, cg, cb, met, rough, pid)
             _add_box(s[], cx - a0 * Float32(0.5) + wt * Float32(0.5), y0 + sy * Float32(0.5), cz, wt, sy, a2 - wt * Float32(2.0), cr, cg, cb, met, rough, pid)
             prev_max_y = y0 + sy
+        elif op == 9:
+            # OP_CONE: a0=r_bot, a1=r_top, a2=h, a3=r_bore
+            var rt_c = max(Float32(0.02), a1)
+            var pr = Array[Float32, 12](fill=0.0)
+            var py = Array[Float32, 12](fill=0.0)
+            var rb_in = max(Float32(0.0), min(min(a0, rt_c) * Float32(0.8), a3))
+            if rb_in > Float32(0.02):
+                pr[0] = rb_in; py[0] = 0.0
+                pr[1] = a0;    py[1] = 0.0
+                pr[2] = rt_c;  py[2] = a2
+                pr[3] = rb_in; py[3] = a2
+                _add_revolve_profile(s[], pr, py, 4, 28, y0, cr, cg, cb, met, rough, pid, cx, cz)
+                s[].euler_genus += 1
+            else:
+                pr[0] = 0.001; py[0] = 0.0
+                pr[1] = a0;    py[1] = 0.0
+                pr[2] = rt_c;  py[2] = a2
+                pr[3] = 0.001; py[3] = a2
+                _add_revolve_profile(s[], pr, py, 4, 28, y0, cr, cg, cb, met, rough, pid, cx, cz)
+            prev_max_y = y0 + a2
+        elif op == 10:
+            # OP_TORUS: a0=r_major, a1=r_minor
+            var rmaj = max(Float32(0.2), a0)
+            var rmin = max(Float32(0.05), min(rmaj * Float32(0.75), a1))
+            var yc_t = y0 + rmin
+            var nu = 28; var nv = 16
+            for iv in range(nv):
+                var v0 = CAD_TAU * Float32(iv) / Float32(nv)
+                var v1 = CAD_TAU * Float32((iv + 1) % nv) / Float32(nv)
+                var rr0 = rmaj + cos(v0) * rmin; var yy0 = yc_t + sin(v0) * rmin
+                var rr1 = rmaj + cos(v1) * rmin; var yy1 = yc_t + sin(v1) * rmin
+                for iu in range(nu):
+                    var u0 = CAD_TAU * Float32(iu) / Float32(nu)
+                    var u1 = CAD_TAU * Float32((iu + 1) % nu) / Float32(nu)
+                    _add_quad(
+                        s[],
+                        cx + cos(u1) * rr0, yy0, cz + sin(u1) * rr0,
+                        cx + cos(u0) * rr0, yy0, cz + sin(u0) * rr0,
+                        cx + cos(u0) * rr1, yy1, cz + sin(u0) * rr1,
+                        cx + cos(u1) * rr1, yy1, cz + sin(u1) * rr1,
+                        cr, cg, cb, met, rough, pid,
+                    )
+            s[].euler_genus += 1
+            prev_max_y = y0 + rmin * Float32(2.0)
+        elif op == 11:
+            # OP_HELIX_PIPE: a0=r_helix, a1=r_tube, a2=pitch, a3=turns
+            var r_hx = max(Float32(0.25), a0)
+            var r_tb = max(Float32(0.04), min(r_hx * Float32(0.45), a1))
+            var pitch = max(r_tb * Float32(2.4), a2)
+            var turns = max(Float32(0.5), min(Float32(4.0), a3))
+            var ns = 36; var nt = 12
+            var y_base_h = y0 + r_tb
+            for iseg in range(ns):
+                var t0 = Float32(iseg) / Float32(ns)
+                var t1 = Float32(iseg + 1) / Float32(ns)
+                var th0 = CAD_TAU * turns * t0; var th1 = CAD_TAU * turns * t1
+                var c0x = cx + cos(th0) * r_hx; var c0y = y_base_h + t0 * turns * pitch; var c0z = cz + sin(th0) * r_hx
+                var c1x = cx + cos(th1) * r_hx; var c1y = y_base_h + t1 * turns * pitch; var c1z = cz + sin(th1) * r_hx
+                var n0x = cos(th0); var n0z = sin(th0)
+                var n1x = cos(th1); var n1z = sin(th1)
+                for it in range(nt):
+                    var p0 = CAD_TAU * Float32(it) / Float32(nt)
+                    var p1 = CAD_TAU * Float32((it + 1) % nt) / Float32(nt)
+                    var cp0 = cos(p0) * r_tb; var sp0 = sin(p0) * r_tb
+                    var cp1 = cos(p1) * r_tb; var sp1 = sin(p1) * r_tb
+                    _add_quad(
+                        s[],
+                        c0x + n0x * cp0, c0y + sp0, c0z + n0z * cp0,
+                        c1x + n1x * cp0, c1y + sp0, c1z + n1z * cp0,
+                        c1x + n1x * cp1, c1y + sp1, c1z + n1z * cp1,
+                        c0x + n0x * cp1, c0y + sp1, c0z + n0z * cp1,
+                        cr, cg, cb, met, rough, pid,
+                    )
+            prev_max_y = y_base_h + turns * pitch + r_tb
 
     _finalize_lint_and_section(s[])
     return s[].tri_count

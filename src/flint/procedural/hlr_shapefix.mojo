@@ -3190,6 +3190,67 @@ def _se3_between_frames(
     return (R^, f_to.origin - ro1)
 
 
+@fieldwise_init
+struct _StepSE3(Copyable, Movable):
+    var R: Array[Float64, 9]
+    var t: Vec3d
+
+
+def _se3_identity() -> _StepSE3:
+    var R = Array[Float64, 9](fill=0.0)
+    R[0] = 1.0
+    R[4] = 1.0
+    R[8] = 1.0
+    return _StepSE3(R^, Vec3d(0.0, 0.0, 0.0))
+
+
+def _se3_compose(parent: _StepSE3, local: _StepSE3) -> _StepSE3:
+    """Compose rigid SE(3) transforms: `T_world = T_parent * T_local` (`p' = R_p*(R_l*p + t_l) + t_p`)."""
+    var R = Array[Float64, 9](fill=0.0)
+    for r in range(3):
+        for c in range(3):
+            R[r * 3 + c] = (
+                parent.R[r * 3 + 0] * local.R[0 * 3 + c]
+                + parent.R[r * 3 + 1] * local.R[1 * 3 + c]
+                + parent.R[r * 3 + 2] * local.R[2 * 3 + c]
+            )
+    var lt = local.t
+    var rt = Vec3d(
+        parent.R[0] * lt.x + parent.R[1] * lt.y + parent.R[2] * lt.z,
+        parent.R[3] * lt.x + parent.R[4] * lt.y + parent.R[5] * lt.z,
+        parent.R[6] * lt.x + parent.R[7] * lt.y + parent.R[8] * lt.z,
+    )
+    return _StepSE3(R^, parent.t + rt)
+
+
+struct _StepNauoEdge(Copyable, Movable):
+    var occ_name: String
+    var prod_name: String
+    var parent_pd: Int
+    var child_pd: Int
+    var child_rep_ref: Int
+    var local_xform: _StepSE3
+    var has_xform: Bool
+
+    def __init__(out self):
+        self.occ_name = ""
+        self.prod_name = ""
+        self.parent_pd = -1
+        self.child_pd = -1
+        self.child_rep_ref = -1
+        self.local_xform = _se3_identity()
+        self.has_xform = False
+
+    def __init__(out self, *, copy: Self):
+        self.occ_name = copy.occ_name
+        self.prod_name = copy.prod_name
+        self.parent_pd = copy.parent_pd
+        self.child_pd = copy.child_pd
+        self.child_rep_ref = copy.child_rep_ref
+        self.local_xform = copy.local_xform.copy()
+        self.has_xform = copy.has_xform
+
+
 def _step_expand_knots(mults: List[Int], knots: List[Float64]) -> List[Float64]:
     var expanded = List[Float64]()
     var n = min(len(mults), len(knots))
@@ -3722,6 +3783,7 @@ def _step_try_parse_pcurve(
     angle_scale: Float64,
     u_center: Float64,
     has_u_center: Bool,
+    allow_periodic_shift: Bool = True,
 ) -> Tuple[Bool, PCurve2D]:
     """Parse explicit STEP `PCURVE` -> `DEFINITIONAL_REPRESENTATION` into a verified `PCurve2D`."""
     var pc_opt = id_to_idx.get(pcurve_ref)
@@ -3833,7 +3895,7 @@ def _step_try_parse_pcurve(
         or face.analytic_surf.kind == SURFACE_CONE
         or face.analytic_surf.kind == SURFACE_TORUS
     )
-    if is_per_u and has_u_center:
+    if allow_periodic_shift and is_per_u and has_u_center:
         var uv_m = cand_c2.eval_point(0.5)
         var shift = 0.0
         if uv_m.u - u_center > GEOM_PI:
@@ -4006,16 +4068,19 @@ def _step_build_solid_from_shell(
     angle_scale: Float64,
     mut pcurves_used: Int,
     mut complex_nurbs_used: Int,
+    auto_orient_outward: Bool = True,
 ) -> TrimmedBRepSolid:
-    """Construct a live watertight `TrimmedBRepSolid` from a STEP `CLOSED_SHELL`."""
+    """Construct a live watertight `TrimmedBRepSolid` from a STEP `CLOSED_SHELL` or `OPEN_SHELL`."""
     var solid = TrimmedBRepSolid()
     var sh_opt = id_to_idx.get(shell_ref)
     if not sh_opt:
         return solid^
     ref shent = entities[sh_opt.value()]
+    var is_closed_shell = True
     var sh_args = shent.find_sub_args("CLOSED_SHELL")
     if len(sh_args) < 2:
         sh_args = shent.find_sub_args("OPEN_SHELL")
+        is_closed_shell = False
     if len(sh_args) < 2:
         return solid^
     var flid = sh_args[1]
@@ -4476,8 +4541,10 @@ def _step_build_solid_from_shell(
         var u_center = wrap_angle_tau(atan2(sum_su, sum_cu)) if n_per_samp > 0 else 0.0
         var v_center = wrap_angle_tau(atan2(sum_sv, sum_cv)) if (n_per_samp > 0 and is_per_v) else 0.0
 
-        var outer_set = False
         var standalone_pcs = surf_to_pcurves.get(surf_ref)
+        var cand_loops = List[UVLoop]()
+        var cand_is_outer = List[Bool]()
+        var cand_bbox_area = List[Float64]()
 
         for bi in range(len(b_nodes)):
             var bref = fent.get_ref(b_nodes[bi])
@@ -4503,7 +4570,8 @@ def _step_build_solid_from_shell(
                 continue
             var oe_nodes = lent.nodes[olid].children.copy()
 
-            var uv_loop = UVLoop(is_outer or not outer_set)
+            var uv_loop = UVLoop(is_outer)
+            var used_seam_refs = List[Int]()
             var n_oe = len(oe_nodes)
             for oi in range(n_oe):
                 var idx_oe = oi if bound_orient else (n_oe - 1 - oi)
@@ -4541,12 +4609,13 @@ def _step_build_solid_from_shell(
                 var eid = eid_opt.value()
                 var c3 = solid.edges[eid].curve_3d.copy()
 
-                # Try explicit STEP PCURVE first (from SURFACE_CURVE/SEAM_CURVE or standalone PCURVE)
+                # Try explicit STEP PCURVE first (handling SEAM_CURVE double-PCURVE selection on periodic surfaces)
                 var got_pc = False
                 var pc = PCurve2D()
                 var ec_pcs_opt = ec_pcurve_refs.get(ecref)
                 if ec_pcs_opt:
                     var ec_pcs = ec_pcs_opt.value().copy()
+                    var surf_match_refs = List[Int]()
                     for pi in range(len(ec_pcs)):
                         var pref = ec_pcs[pi]
                         var p_idx_opt = id_to_idx.get(pref)
@@ -4560,20 +4629,114 @@ def _step_build_solid_from_shell(
                         elif len(pa) >= 2:
                             bs_ref = pcent.get_ref(pa[0])
                         if bs_ref == surf_ref:
+                            surf_match_refs.append(pref)
+
+                    if len(surf_match_refs) == 1:
+                        var parsed_pc = _step_try_parse_pcurve(
+                            entities,
+                            id_to_idx,
+                            surf_match_refs[0],
+                            face,
+                            c3,
+                            uscale,
+                            angle_scale,
+                            u_center,
+                            is_per_u,
+                            True,
+                        )
+                        if parsed_pc[0]:
+                            pc = parsed_pc[1].copy()
+                            got_pc = True
+                            pcurves_used += 1
+                    elif len(surf_match_refs) >= 2:
+                        # Periodic SEAM_CURVE with two PCURVEs on the same basis surface (e.g. u=0 & u=2*pi):
+                        # Parse all candidates without collapsing their periodic domain, then pick the one
+                        # matching this oriented edge's loop continuity / seam orientation.
+                        var cand_pcs = List[PCurve2D]()
+                        var cand_refs = List[Int]()
+                        for pi in range(len(surf_match_refs)):
+                            var pref = surf_match_refs[pi]
                             var parsed_pc = _step_try_parse_pcurve(
-                                entities, id_to_idx, pref, face, c3, uscale, angle_scale, u_center, is_per_u
+                                entities,
+                                id_to_idx,
+                                pref,
+                                face,
+                                c3,
+                                uscale,
+                                angle_scale,
+                                u_center,
+                                is_per_u,
+                                False,
                             )
                             if parsed_pc[0]:
-                                pc = parsed_pc[1].copy()
+                                cand_pcs.append(parsed_pc[1].copy())
+                                cand_refs.append(pref)
+
+                        if len(cand_pcs) > 0:
+                            var best_k = -1
+                            var best_score = 1.0e300
+                            var has_prev = len(uv_loop.coedges) > 0
+                            var prev_end = Vec2d(0.0, 0.0)
+                            if has_prev:
+                                ref pce = uv_loop.coedges[len(uv_loop.coedges) - 1]
+                                prev_end = pce.pcurve.eval(pce.t1 if pce.same_sense else pce.t0)
+
+                            # Count how many times this seam edge appears in this loop
+                            var seam_occ_in_loop = 0
+                            for o2 in range(n_oe):
+                                var oe2_opt = id_to_idx.get(lent.get_ref(oe_nodes[o2]))
+                                if oe2_opt:
+                                    var o2args = entities[oe2_opt.value()].find_sub_args("ORIENTED_EDGE")
+                                    if len(o2args) >= 5 and entities[oe2_opt.value()].get_ref(o2args[3]) == ecref:
+                                        seam_occ_in_loop += 1
+
+                            for ck in range(len(cand_pcs)):
+                                var cref = cand_refs[ck]
+                                var already_used = False
+                                for uk in range(len(used_seam_refs)):
+                                    if used_seam_refs[uk] == cref:
+                                        already_used = True
+                                        break
+                                var used_pen = 1.0e6 if already_used else 0.0
+                                var c_start = cand_pcs[ck].eval(
+                                    cand_pcs[ck].t0 if eff_sense else cand_pcs[ck].t1
+                                )
+                                var c_end = cand_pcs[ck].eval(
+                                    cand_pcs[ck].t1 if eff_sense else cand_pcs[ck].t0
+                                )
+                                var c_mid = cand_pcs[ck].eval(0.5 * (cand_pcs[ck].t0 + cand_pcs[ck].t1))
+                                var score = used_pen
+                                if has_prev:
+                                    var d_u = c_start.u - prev_end.u
+                                    var d_v = c_start.v - prev_end.v
+                                    score += sqrt(d_u * d_u + d_v * d_v)
+                                elif seam_occ_in_loop >= 2:
+                                    # Full periodic face starting on a seam: CCW outer loop has +v at u_hi, -v at u_lo
+                                    var du_t = c_end.u - c_start.u
+                                    var dv_t = c_end.v - c_start.v
+                                    if abs(dv_t) >= abs(du_t):
+                                        score += -c_mid.u if dv_t >= 0.0 else c_mid.u
+                                    else:
+                                        score += c_mid.v if du_t >= 0.0 else -c_mid.v
+                                else:
+                                    var d_u = c_mid.u - u_center
+                                    var d_v = (c_mid.v - v_center) if is_per_v else 0.0
+                                    score += sqrt(d_u * d_u + d_v * d_v)
+                                if score < best_score:
+                                    best_score = score
+                                    best_k = ck
+
+                            if best_k >= 0:
+                                pc = cand_pcs[best_k].copy()
+                                used_seam_refs.append(cand_refs[best_k])
                                 got_pc = True
                                 pcurves_used += 1
-                                break
 
                 if not got_pc and standalone_pcs:
                     var spcs = standalone_pcs.value().copy()
                     for pi in range(len(spcs)):
                         var parsed_pc = _step_try_parse_pcurve(
-                            entities, id_to_idx, spcs[pi], face, c3, uscale, angle_scale, u_center, is_per_u
+                            entities, id_to_idx, spcs[pi], face, c3, uscale, angle_scale, u_center, is_per_u, True
                         )
                         if parsed_pc[0]:
                             pc = parsed_pc[1].copy()
@@ -4587,18 +4750,54 @@ def _step_build_solid_from_shell(
 
             if len(uv_loop.coedges) == 0:
                 continue
-            var s_area = uv_loop.signed_area(16)
-            if is_outer or not outer_set:
-                if s_area < 0.0:
-                    uv_loop = _step_reverse_uv_loop(uv_loop)
-                face.set_outer_loop(uv_loop)
-                outer_set = True
-            else:
-                if s_area > 0.0:
-                    uv_loop = _step_reverse_uv_loop(uv_loop)
-                face.add_inner_loop(uv_loop)
+            var lpoly = uv_loop.sample_polygon(16)
+            var bbox_area = abs(uv_loop.signed_area(16))
+            if len(lpoly) > 0:
+                var lu0 = lpoly[0].u
+                var lv0 = lpoly[0].v
+                var lu1 = lpoly[0].u
+                var lv1 = lpoly[0].v
+                for pk in range(1, len(lpoly)):
+                    lu0 = min(lu0, lpoly[pk].u)
+                    lv0 = min(lv0, lpoly[pk].v)
+                    lu1 = max(lu1, lpoly[pk].u)
+                    lv1 = max(lv1, lpoly[pk].v)
+                var ba = (lu1 - lu0) * (lv1 - lv0)
+                if ba > 1.0e-18:
+                    bbox_area = ba
+            cand_loops.append(uv_loop^)
+            cand_is_outer.append(is_outer)
+            cand_bbox_area.append(bbox_area)
 
-        if outer_set:
+        # Clean 2-pass bound resolution:
+        # Pass 1: locate explicit FACE_OUTER_BOUND (fallback: bound with largest 2D UV bounding area)
+        var outer_idx = -1
+        var best_outer_area = -1.0
+        for bk in range(len(cand_loops)):
+            if cand_is_outer[bk] and cand_bbox_area[bk] > best_outer_area:
+                best_outer_area = cand_bbox_area[bk]
+                outer_idx = bk
+        if outer_idx < 0:
+            for bk in range(len(cand_loops)):
+                if cand_bbox_area[bk] > best_outer_area:
+                    best_outer_area = cand_bbox_area[bk]
+                    outer_idx = bk
+
+        # Pass 2: assign outer loop & preserve EVERY other bound in face.inner_loops regardless of STEP SET order
+        if outer_idx >= 0:
+            var oloop = cand_loops[outer_idx].copy()
+            oloop.is_outer = True
+            if oloop.signed_area(16) < 0.0:
+                oloop = _step_reverse_uv_loop(oloop)
+            face.set_outer_loop(oloop)
+            for bk in range(len(cand_loops)):
+                if bk == outer_idx:
+                    continue
+                var iloop = cand_loops[bk].copy()
+                iloop.is_outer = False
+                if iloop.signed_area(16) > 0.0:
+                    iloop = _step_reverse_uv_loop(iloop)
+                face.add_inner_loop(iloop)
             solid.faces.append(face^)
             solid.face_tags.append(Int32(len(solid.faces) - 1))
             solid.face_origins.append(fname if fname.byte_length() > 0 else ("step:f" + String(fi)))
@@ -4606,16 +4805,44 @@ def _step_build_solid_from_shell(
     solid.ensure_face_metadata("step")
     solid.recompute_aabbs()
 
-    # Verify outward orientation using exact signed volume; flip all faces if inverted
-    if len(solid.faces) > 0:
+    # Verify outward orientation using exact signed volume ONLY on closed manifold shells (never OPEN_SHELL)
+    if is_closed_shell and auto_orient_outward and len(solid.faces) > 0:
         var diag = (solid.aabb_max - solid.aabb_min).length()
         var ctol = max(1.0e-4, min(0.02, diag * 0.02))
         var m_chk = tessellate_trimmed_brep_watertight(solid, ctol)
-        if m_chk.volume < -1.0e-12:
+        if m_chk.open_edges == 0 and m_chk.volume < -1.0e-12:
             for fi in range(len(solid.faces)):
                 solid.faces[fi].same_sense = not solid.faces[fi].same_sense
 
     return solid^
+
+
+def _step_append_solid(mut dst: TrimmedBRepSolid, src: TrimmedBRepSolid):
+    """Merge all vertices, edges, and trimmed faces of `src` (e.g., an internal void shell) into `dst`."""
+    var v_off = len(dst.vertices)
+    for vi in range(len(src.vertices)):
+        dst.vertices.append(src.vertices[vi])
+    var e_off = len(dst.edges)
+    for ei in range(len(src.edges)):
+        ref e = src.edges[ei]
+        var new_eid = dst.add_edge(e.v0 + v_off, e.v1 + v_off, e.curve_3d, e.is_degenerate)
+        dst.edges[new_eid].t0 = e.t0
+        dst.edges[new_eid].t1 = e.t1
+    for fi in range(len(src.faces)):
+        var nf = src.faces[fi].copy()
+        for ci in range(len(nf.outer_loop.coedges)):
+            nf.outer_loop.coedges[ci].edge_id += e_off
+        for hi in range(len(nf.inner_loops)):
+            for ci in range(len(nf.inner_loops[hi].coedges)):
+                nf.inner_loops[hi].coedges[ci].edge_id += e_off
+        dst.faces.append(nf^)
+        dst.face_tags.append(Int32(len(dst.faces) - 1))
+        if fi < len(src.face_origins):
+            dst.face_origins.append(src.face_origins[fi])
+        else:
+            dst.face_origins.append("step:void:" + String(fi))
+    dst.ensure_face_metadata("step")
+    dst.recompute_aabbs()
 
 
 def _step_collect_rep_solids(
@@ -4623,13 +4850,15 @@ def _step_collect_rep_solids(
     id_to_idx: Dict[Int, Int],
     rep_ref: Int,
 ) -> List[Int]:
-    """Collect all `MANIFOLD_SOLID_BREP` / `BREP_WITH_VOIDS` item refs inside a shape rep."""
+    """Collect all `MANIFOLD_SOLID_BREP` / `BREP_WITH_VOIDS` / `SHELL_BASED_SURFACE_MODEL` item refs."""
     var res = List[Int]()
     var r_opt = id_to_idx.get(rep_ref)
     if not r_opt:
         return res^
     ref rent = entities[r_opt.value()]
     var rargs = rent.find_sub_args("ADVANCED_BREP_SHAPE_REPRESENTATION")
+    if len(rargs) == 0:
+        rargs = rent.find_sub_args("MANIFOLD_SURFACE_SHAPE_REPRESENTATION")
     if len(rargs) == 0:
         rargs = rent.find_sub_args("SHAPE_REPRESENTATION")
     if len(rargs) < 2:
@@ -4644,9 +4873,35 @@ def _step_collect_rep_solids(
         if not i_opt:
             continue
         ref ient = entities[i_opt.value()]
-        if ient.has_sub_type("MANIFOLD_SOLID_BREP") or ient.has_sub_type("BREP_WITH_VOIDS"):
+        if (
+            ient.has_sub_type("MANIFOLD_SOLID_BREP")
+            or ient.has_sub_type("BREP_WITH_VOIDS")
+            or ient.has_sub_type("SHELL_BASED_SURFACE_MODEL")
+        ):
             res.append(iref)
     return res^
+
+
+def _step_rep_priority(
+    entities: List[StepEntity],
+    id_to_idx: Dict[Int, Int],
+    rep_ref: Int,
+) -> Int:
+    """Rank shape representations so empty placement-only reps NEVER overwrite geometry reps."""
+    var r_opt = id_to_idx.get(rep_ref)
+    if not r_opt:
+        return 0
+    ref rent = entities[r_opt.value()]
+    var has_solids = len(_step_collect_rep_solids(entities, id_to_idx, rep_ref)) > 0
+    if rent.has_sub_type("ADVANCED_BREP_SHAPE_REPRESENTATION"):
+        return 4 if has_solids else 3
+    if rent.has_sub_type("MANIFOLD_SURFACE_SHAPE_REPRESENTATION"):
+        return 4 if has_solids else 3
+    if has_solids:
+        return 2
+    if rent.has_sub_type("SHAPE_REPRESENTATION"):
+        return 1
+    return 0
 
 
 def _step_solid_outer_shell(
@@ -4661,9 +4916,148 @@ def _step_solid_outer_shell(
     var args = sent.find_sub_args("MANIFOLD_SOLID_BREP")
     if len(args) == 0:
         args = sent.find_sub_args("BREP_WITH_VOIDS")
-    if len(args) < 2:
-        return (String(""), -1)
-    return (sent.get_str(args[0]), sent.get_ref(args[1]))
+    if len(args) >= 2:
+        return (sent.get_str(args[0]), sent.get_ref(args[1]))
+    var sb_args = sent.find_sub_args("SHELL_BASED_SURFACE_MODEL")
+    if len(sb_args) >= 2:
+        var slid = sb_args[1]
+        if slid >= 0 and slid < len(sent.nodes) and sent.nodes[slid].kind == STEP_ARG_LIST:
+            var kids = sent.nodes[slid].children.copy()
+            if len(kids) > 0:
+                return (sent.get_str(sb_args[0]), sent.get_ref(kids[0]))
+    return (String(""), -1)
+
+
+def _step_build_solid_from_brep_entity(
+    entities: List[StepEntity],
+    id_to_idx: Dict[Int, Int],
+    solid_ref: Int,
+    uscale: Float64,
+    angle_scale: Float64,
+    mut pcurves_used: Int,
+    mut complex_nurbs_used: Int,
+) -> Tuple[String, Int, TrimmedBRepSolid]:
+    """Build a multi-shell `TrimmedBRepSolid` from `MANIFOLD_SOLID_BREP`, `BREP_WITH_VOIDS`, or `SHELL_BASED_SURFACE_MODEL`."""
+    var s_opt = id_to_idx.get(solid_ref)
+    if not s_opt:
+        return (String(""), -1, TrimmedBRepSolid())
+    ref sent = entities[s_opt.value()]
+
+    if sent.has_sub_type("BREP_WITH_VOIDS"):
+        var bargs = sent.find_sub_args("BREP_WITH_VOIDS")
+        if len(bargs) < 2:
+            return (String(""), -1, TrimmedBRepSolid())
+        var sname = sent.get_str(bargs[0])
+        var outer_sh_ref = sent.get_ref(bargs[1])
+        if outer_sh_ref < 0:
+            return (sname, -1, TrimmedBRepSolid())
+        var solid = _step_build_solid_from_shell(
+            entities,
+            id_to_idx,
+            outer_sh_ref,
+            uscale,
+            angle_scale,
+            pcurves_used,
+            complex_nurbs_used,
+            True,
+        )
+        # Parse args[2] list of ORIENTED_CLOSED_SHELL internal void shells
+        if len(bargs) >= 3:
+            var vlid = bargs[2]
+            if vlid >= 0 and vlid < len(sent.nodes) and sent.nodes[vlid].kind == STEP_ARG_LIST:
+                var vkids = sent.nodes[vlid].children.copy()
+                for vi in range(len(vkids)):
+                    var vref = sent.get_ref(vkids[vi])
+                    var v_opt = id_to_idx.get(vref)
+                    if not v_opt:
+                        continue
+                    ref vent = entities[v_opt.value()]
+                    var inner_sh_ref = -1
+                    var orient = True
+                    if vent.has_sub_type("ORIENTED_CLOSED_SHELL"):
+                        var oargs = vent.find_sub_args("ORIENTED_CLOSED_SHELL")
+                        if len(oargs) >= 4:
+                            inner_sh_ref = vent.get_ref(oargs[2])
+                            orient = vent.get_bool(oargs[3])
+                        elif len(oargs) >= 3:
+                            inner_sh_ref = vent.get_ref(oargs[2])
+                    elif vent.has_sub_type("CLOSED_SHELL"):
+                        inner_sh_ref = vref
+                        orient = True
+                    if inner_sh_ref < 0:
+                        continue
+                    var void_solid = _step_build_solid_from_shell(
+                        entities,
+                        id_to_idx,
+                        inner_sh_ref,
+                        uscale,
+                        angle_scale,
+                        pcurves_used,
+                        complex_nurbs_used,
+                        False,
+                    )
+                    if len(void_solid.faces) == 0:
+                        continue
+                    if not orient:
+                        for fi in range(len(void_solid.faces)):
+                            void_solid.faces[fi].same_sense = not void_solid.faces[fi].same_sense
+                    _step_append_solid(solid, void_solid)
+        return (sname, outer_sh_ref, solid^)
+
+    if sent.has_sub_type("MANIFOLD_SOLID_BREP"):
+        var margs = sent.find_sub_args("MANIFOLD_SOLID_BREP")
+        if len(margs) < 2:
+            return (String(""), -1, TrimmedBRepSolid())
+        var sname = sent.get_str(margs[0])
+        var sh_ref = sent.get_ref(margs[1])
+        if sh_ref < 0:
+            return (sname, -1, TrimmedBRepSolid())
+        var solid = _step_build_solid_from_shell(
+            entities,
+            id_to_idx,
+            sh_ref,
+            uscale,
+            angle_scale,
+            pcurves_used,
+            complex_nurbs_used,
+            True,
+        )
+        return (sname, sh_ref, solid^)
+
+    if sent.has_sub_type("SHELL_BASED_SURFACE_MODEL"):
+        var sb_args = sent.find_sub_args("SHELL_BASED_SURFACE_MODEL")
+        if len(sb_args) < 2:
+            return (String(""), -1, TrimmedBRepSolid())
+        var sname = sent.get_str(sb_args[0])
+        var slid = sb_args[1]
+        var combined = TrimmedBRepSolid()
+        var first_sh_ref = -1
+        if slid >= 0 and slid < len(sent.nodes) and sent.nodes[slid].kind == STEP_ARG_LIST:
+            var kids = sent.nodes[slid].children.copy()
+            for ki in range(len(kids)):
+                var sh_ref = sent.get_ref(kids[ki])
+                if sh_ref < 0:
+                    continue
+                if first_sh_ref < 0:
+                    first_sh_ref = sh_ref
+                var sh_solid = _step_build_solid_from_shell(
+                    entities,
+                    id_to_idx,
+                    sh_ref,
+                    uscale,
+                    angle_scale,
+                    pcurves_used,
+                    complex_nurbs_used,
+                    False,
+                )
+                if len(sh_solid.faces) > 0:
+                    if len(combined.faces) == 0:
+                        combined = sh_solid^
+                    else:
+                        _step_append_solid(combined, sh_solid)
+        return (sname, first_sh_ref, combined^)
+
+    return (String(""), -1, TrimmedBRepSolid())
 
 
 def _step_resolve_body_style(
@@ -4687,6 +5081,8 @@ def _step_resolve_body_style(
     if sh_opt:
         ref shent = entities[sh_opt.value()]
         var sh_args = shent.find_sub_args("CLOSED_SHELL")
+        if len(sh_args) < 2:
+            sh_args = shent.find_sub_args("OPEN_SHELL")
         if len(sh_args) >= 2:
             var flid = sh_args[1]
             if flid >= 0 and flid < len(shent.nodes) and shent.nodes[flid].kind == STEP_ARG_LIST:
@@ -4698,13 +5094,108 @@ def _step_resolve_body_style(
     return (False, 0.75, 0.75, 0.75)
 
 
+def _step_traverse_assembly(
+    entities: List[StepEntity],
+    id_to_idx: Dict[Int, Int],
+    style_map: Dict[Int, _StepStyleRGB],
+    nauo_edges: List[_StepNauoEdge],
+    parent_to_edges: Dict[Int, List[Int]],
+    cur_pd: Int,
+    cur_xform: _StepSE3,
+    has_cur_xform: Bool,
+    uscale: Float64,
+    angle_scale: Float64,
+    depth: Int,
+    mut assy: CommercialStepAssembly,
+):
+    """Recursively traverse multi-level `NAUO` sub-assemblies composing `T_world = T_parent * T_local`."""
+    if depth > 32:
+        return
+    var out_opt = parent_to_edges.get(cur_pd)
+    if not out_opt:
+        return
+    var edge_idxs = out_opt.value().copy()
+    for ei in range(len(edge_idxs)):
+        ref edge = nauo_edges[edge_idxs[ei]]
+        var next_xform = _se3_compose(cur_xform, edge.local_xform)
+        var next_has_xform = has_cur_xform or edge.has_xform
+
+        # Emit any B-Rep solids attached directly to this occurrence's representation
+        if edge.child_rep_ref >= 0:
+            var solid_refs = _step_collect_rep_solids(entities, id_to_idx, edge.child_rep_ref)
+            for si in range(len(solid_refs)):
+                var sref = solid_refs[si]
+                var built = _step_build_solid_from_brep_entity(
+                    entities,
+                    id_to_idx,
+                    sref,
+                    uscale,
+                    angle_scale,
+                    assy.pcurves_used,
+                    assy.complex_nurbs_used,
+                )
+                var sname = built[0]
+                var sh_ref = built[1]
+                var local_solid = built[2].copy()
+                if len(local_solid.faces) == 0:
+                    continue
+                var placed_solid = local_solid^
+                if next_has_xform:
+                    var tv = next_xform.t
+                    placed_solid = transform_trimmed_solid(placed_solid, next_xform.R, tv.x, tv.y, tv.z)
+
+                var diag = (placed_solid.aabb_max - placed_solid.aabb_min).length()
+                var ctol = max(1.0e-4, min(0.02, diag * 0.015))
+                var mesh = tessellate_trimmed_brep_watertight(placed_solid, ctol)
+
+                var sty = _step_resolve_body_style(
+                    entities, id_to_idx, style_map, edge.child_rep_ref, sref, sh_ref
+                )
+                var body = CommercialStepAssemblyBody()
+                if edge.occ_name.byte_length() > 0:
+                    body.name = edge.occ_name
+                elif edge.prod_name.byte_length() > 0:
+                    body.name = edge.prod_name
+                else:
+                    body.name = sname
+                body.solid = placed_solid^
+                body.has_style = sty[0]
+                body.color_r = sty[1]
+                body.color_g = sty[2]
+                body.color_b = sty[3]
+                body.is_watertight = mesh.is_watertight
+                body.open_edges = mesh.open_edges
+                body.non_manifold_edges = mesh.non_manifold_edges
+                body.volume = mesh.volume
+                assy.total_faces += len(body.solid.faces)
+                assy.bodies.append(body^)
+
+        # Recurse into child sub-assembly occurrences if this child PD is itself a parent assembly
+        if edge.child_pd >= 0 and parent_to_edges.get(edge.child_pd):
+            _step_traverse_assembly(
+                entities,
+                id_to_idx,
+                style_map,
+                nauo_edges,
+                parent_to_edges,
+                edge.child_pd,
+                next_xform,
+                next_has_xform,
+                uscale,
+                angle_scale,
+                depth + 1,
+                assy,
+            )
+
+
 def import_commercial_step_assembly_v6(step_text: String) -> CommercialStepAssembly:
     """Import a commercial multi-part STEP assembly into live editable `TrimmedBRepSolid` bodies.
 
-    Supports SI/Imperial (`INCH`/`FOOT`) units, `NAUO` + `CONTEXT_DEPENDENT_SHAPE_REPRESENTATION` +
-    `ITEM_DEFINED_TRANSFORMATION` rigid SE(3) placements, `STYLED_ITEM -> COLOUR_RGB`, analytic
-    (`PLANE`, `CYLINDRICAL_SURFACE`, `CONICAL_SURFACE`, `SPHERICAL_SURFACE`, `TOROIDAL_SURFACE`) &
-    complex multi-line rational `B_SPLINE_SURFACE_WITH_KNOTS` faces, and `PCURVE` trim curves.
+    Supports SI/Imperial (`INCH`/`FOOT`) units, multi-level `NAUO` + `CONTEXT_DEPENDENT_SHAPE_REPRESENTATION` +
+    `ITEM_DEFINED_TRANSFORMATION` rigid SE(3) composition, `BREP_WITH_VOIDS` internal void cavities,
+    `STYLED_ITEM -> COLOUR_RGB`, analytic (`PLANE`, `CYLINDRICAL_SURFACE`, `CONICAL_SURFACE`,
+    `SPHERICAL_SURFACE`, `TOROIDAL_SURFACE`) & complex multi-line rational `B_SPLINE_SURFACE_WITH_KNOTS`
+    faces, and `PCURVE` / `SEAM_CURVE` trim curves.
     """
     var assy = CommercialStepAssembly()
     if step_text.find("ISO-10303-21").or_else(-1) < 0:
@@ -4745,8 +5236,10 @@ def import_commercial_step_assembly_v6(step_text: String) -> CommercialStepAssem
                 if col[0]:
                     style_map[target_ref] = _StepStyleRGB(col[2], col[3], col[4])
 
-    # Index PRODUCT_DEFINITION -> SHAPE_REPRESENTATION via SHAPE_DEFINITION_REPRESENTATION
+    # Index PRODUCT_DEFINITION <-> SHAPE_REPRESENTATION with priority so placement-only
+    # SHAPE_REPRESENTATION NEVER overwrites ADVANCED_BREP / MANIFOLD_SURFACE shape reps!
     var pd_to_rep = Dict[Int, Int]()
+    var rep_to_pd = Dict[Int, Int]()
     for i in range(len(entities)):
         ref ent = entities[i]
         if ent.has_sub_type("SHAPE_DEFINITION_REPRESENTATION"):
@@ -4761,7 +5254,47 @@ def import_commercial_step_assembly_v6(step_text: String) -> CommercialStepAssem
                     if len(pargs) >= 3:
                         var pd_ref = pds.get_ref(pargs[2])
                         if pd_ref >= 0:
-                            pd_to_rep[pd_ref] = rep_ref
+                            rep_to_pd[rep_ref] = pd_ref
+                            var prev_opt = pd_to_rep.get(pd_ref)
+                            if not prev_opt:
+                                pd_to_rep[pd_ref] = rep_ref
+                            else:
+                                var new_prio = _step_rep_priority(entities, id_to_idx, rep_ref)
+                                var old_prio = _step_rep_priority(entities, id_to_idx, prev_opt.value())
+                                if new_prio > old_prio:
+                                    pd_to_rep[pd_ref] = rep_ref
+
+    # Also upgrade pd_to_rep via non-transforming SHAPE_REPRESENTATION_RELATIONSHIP links
+    for i in range(len(entities)):
+        ref ent = entities[i]
+        if (
+            ent.has_sub_type("SHAPE_REPRESENTATION_RELATIONSHIP")
+            and not ent.has_sub_type("REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION")
+        ):
+            var rr_args = ent.find_sub_args("REPRESENTATION_RELATIONSHIP")
+            if len(rr_args) < 4:
+                rr_args = ent.find_sub_args("SHAPE_REPRESENTATION_RELATIONSHIP")
+            if len(rr_args) >= 4:
+                var r1 = ent.get_ref(rr_args[2])
+                var r2 = ent.get_ref(rr_args[3])
+                var pd1 = rep_to_pd.get(r1).or_else(-1)
+                var pd2 = rep_to_pd.get(r2).or_else(-1)
+                if pd1 >= 0 and r2 >= 0 and pd2 < 0:
+                    rep_to_pd[r2] = pd1
+                    var prev_opt = pd_to_rep.get(pd1)
+                    if (not prev_opt) or (
+                        _step_rep_priority(entities, id_to_idx, r2)
+                        > _step_rep_priority(entities, id_to_idx, prev_opt.value())
+                    ):
+                        pd_to_rep[pd1] = r2
+                elif pd2 >= 0 and r1 >= 0 and pd1 < 0:
+                    rep_to_pd[r1] = pd2
+                    var prev_opt = pd_to_rep.get(pd2)
+                    if (not prev_opt) or (
+                        _step_rep_priority(entities, id_to_idx, r1)
+                        > _step_rep_priority(entities, id_to_idx, prev_opt.value())
+                    ):
+                        pd_to_rep[pd2] = r1
 
     # Index NAUO -> CDSR -> REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION
     var nauo_to_cdsr = Dict[Int, Int]()
@@ -4786,7 +5319,13 @@ def import_commercial_step_assembly_v6(step_text: String) -> CommercialStepAssem
                     elif pds.has_sub_type("NEXT_ASSEMBLY_USAGE_OCCURRENCE"):
                         nauo_to_cdsr[pds.id] = ent.id
 
-    # Process NAUO assembly occurrences
+    # Build parent -> child NAUO assembly graph with exact (r1 vs r2) transform direction resolution
+    var nauo_edges = List[_StepNauoEdge]()
+    var parent_to_edges = Dict[Int, List[Int]]()
+    var is_child_pd = Dict[Int, Bool]()
+    var parent_pd_order = List[Int]()
+    var seen_parent_pd = Dict[Int, Bool]()
+
     for i in range(len(entities)):
         ref ent = entities[i]
         if not ent.has_sub_type("NEXT_ASSEMBLY_USAGE_OCCURRENCE"):
@@ -4794,13 +5333,16 @@ def import_commercial_step_assembly_v6(step_text: String) -> CommercialStepAssem
         assy.nauo_links += 1
         var nargs = ent.find_sub_args("NEXT_ASSEMBLY_USAGE_OCCURRENCE")
         var occ_name = ent.get_str(nargs[1]) if len(nargs) >= 2 else String("")
+        var relating_pd = ent.get_ref(nargs[3]) if len(nargs) >= 4 else -1
         var related_pd = ent.get_ref(nargs[4]) if len(nargs) >= 5 else -1
         var prod_name = _step_product_name_from_pd(entities, id_to_idx, related_pd)
 
+        var parent_rep_ref = pd_to_rep.get(relating_pd).or_else(-1)
         var child_rep_ref = pd_to_rep.get(related_pd).or_else(-1)
-        var f_from = Frame3d.identity()
-        var f_to = Frame3d.identity()
+        var f_ax1 = Frame3d.identity()
+        var f_ax2 = Frame3d.identity()
         var has_xform = False
+        var reverse_dir = False
 
         var cdsr_opt = nauo_to_cdsr.get(ent.id)
         if cdsr_opt:
@@ -4813,15 +5355,41 @@ def import_commercial_step_assembly_v6(step_text: String) -> CommercialStepAssem
                     if len(rr_args) >= 4:
                         var r1 = rrent.get_ref(rr_args[2])
                         var r2 = rrent.get_ref(rr_args[3])
-                        if child_rep_ref < 0:
+                        var r1_pd = rep_to_pd.get(r1).or_else(-1)
+                        var r2_pd = rep_to_pd.get(r2).or_else(-1)
+                        var r1_is_child = (related_pd >= 0 and r1_pd == related_pd) or (
+                            child_rep_ref >= 0 and r1 == child_rep_ref
+                        )
+                        var r2_is_child = (related_pd >= 0 and r2_pd == related_pd) or (
+                            child_rep_ref >= 0 and r2 == child_rep_ref
+                        )
+                        var r1_is_parent = (relating_pd >= 0 and r1_pd == relating_pd) or (
+                            parent_rep_ref >= 0 and r1 == parent_rep_ref
+                        )
+                        var r2_is_parent = (relating_pd >= 0 and r2_pd == relating_pd) or (
+                            parent_rep_ref >= 0 and r2 == parent_rep_ref
+                        )
+
+                        if (r1_is_parent and not r1_is_child) or (r2_is_child and not r2_is_parent):
+                            reverse_dir = True
+                            if child_rep_ref < 0:
+                                child_rep_ref = r2
+                        elif (r1_is_child and not r1_is_parent) or (r2_is_parent and not r2_is_child):
+                            reverse_dir = False
+                            if child_rep_ref < 0:
+                                child_rep_ref = r1
+                        else:
                             var s1 = _step_collect_rep_solids(entities, id_to_idx, r1)
                             var s2 = _step_collect_rep_solids(entities, id_to_idx, r2)
-                            if len(s1) > 0:
-                                child_rep_ref = r1
-                            elif len(s2) > 0:
-                                child_rep_ref = r2
+                            if len(s2) > 0 and len(s1) == 0:
+                                reverse_dir = True
+                                if child_rep_ref < 0:
+                                    child_rep_ref = r2
                             else:
-                                child_rep_ref = r1
+                                reverse_dir = False
+                                if child_rep_ref < 0:
+                                    child_rep_ref = r1
+
                     var rrwt_args = rrent.find_sub_args("REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION")
                     var idt_ref = -1
                     if len(rrwt_args) >= 5:
@@ -4837,81 +5405,88 @@ def import_commercial_step_assembly_v6(step_text: String) -> CommercialStepAssem
                                 var ax1_ref = idtent.get_ref(idt_args[2])
                                 var ax2_ref = idtent.get_ref(idt_args[3])
                                 if ax1_ref >= 0:
-                                    f_from = _step_frame_from_axis2(entities, id_to_idx, ax1_ref, uscale)
+                                    f_ax1 = _step_frame_from_axis2(entities, id_to_idx, ax1_ref, uscale)
                                 if ax2_ref >= 0:
-                                    f_to = _step_frame_from_axis2(entities, id_to_idx, ax2_ref, uscale)
+                                    f_ax2 = _step_frame_from_axis2(entities, id_to_idx, ax2_ref, uscale)
+                                if ax1_ref >= 0 or ax2_ref >= 0:
                                     has_xform = True
 
-        if child_rep_ref < 0:
-            continue
-        var solid_refs = _step_collect_rep_solids(entities, id_to_idx, child_rep_ref)
-        for si in range(len(solid_refs)):
-            var sref = solid_refs[si]
-            var sh_info = _step_solid_outer_shell(entities, id_to_idx, sref)
-            var sname = sh_info[0]
-            var sh_ref = sh_info[1]
-            if sh_ref < 0:
-                continue
-            var local_solid = _step_build_solid_from_shell(
-                entities,
-                id_to_idx,
-                sh_ref,
-                uscale,
-                angle_scale,
-                assy.pcurves_used,
-                assy.complex_nurbs_used,
-            )
-            if len(local_solid.faces) == 0:
-                continue
-            var placed_solid = local_solid^
-            if has_xform:
-                var se3 = _se3_between_frames(f_from, f_to)
-                var tv = se3[1]
-                placed_solid = transform_trimmed_solid(placed_solid, se3[0], tv.x, tv.y, tv.z)
+        var edge = _StepNauoEdge()
+        edge.occ_name = occ_name
+        edge.prod_name = prod_name
+        edge.parent_pd = relating_pd
+        edge.child_pd = related_pd
+        edge.child_rep_ref = child_rep_ref
+        edge.has_xform = has_xform
+        if has_xform:
+            var se3 = _se3_between_frames(f_ax2, f_ax1) if reverse_dir else _se3_between_frames(f_ax1, f_ax2)
+            edge.local_xform = _StepSE3(se3[0].copy(), se3[1])
+        else:
+            edge.local_xform = _se3_identity()
 
-            var diag = (placed_solid.aabb_max - placed_solid.aabb_min).length()
-            var ctol = max(1.0e-4, min(0.02, diag * 0.015))
-            var mesh = tessellate_trimmed_brep_watertight(placed_solid, ctol)
+        var e_idx = len(nauo_edges)
+        nauo_edges.append(edge^)
+        if related_pd >= 0:
+            is_child_pd[related_pd] = True
+        if not seen_parent_pd.get(relating_pd):
+            seen_parent_pd[relating_pd] = True
+            parent_pd_order.append(relating_pd)
+        var pe_opt = parent_to_edges.get(relating_pd)
+        if pe_opt:
+            var lst = pe_opt.value().copy()
+            lst.append(e_idx)
+            parent_to_edges[relating_pd] = lst^
+        else:
+            var lst = List[Int]()
+            lst.append(e_idx)
+            parent_to_edges[relating_pd] = lst^
 
-            var sty = _step_resolve_body_style(entities, id_to_idx, style_map, child_rep_ref, sref, sh_ref)
-            var body = CommercialStepAssemblyBody()
-            if occ_name.byte_length() > 0:
-                body.name = occ_name
-            elif prod_name.byte_length() > 0:
-                body.name = prod_name
-            else:
-                body.name = sname
-            body.solid = placed_solid^
-            body.has_style = sty[0]
-            body.color_r = sty[1]
-            body.color_g = sty[2]
-            body.color_b = sty[3]
-            body.is_watertight = mesh.is_watertight
-            body.open_edges = mesh.open_edges
-            body.non_manifold_edges = mesh.non_manifold_edges
-            body.volume = mesh.volume
-            assy.total_faces += len(body.solid.faces)
-            assy.bodies.append(body^)
+    # Traverse multi-level assembly starting from top-level root PDs (not children of any NAUO)
+    var roots = List[Int]()
+    for ri in range(len(parent_pd_order)):
+        var ppd = parent_pd_order[ri]
+        if not is_child_pd.get(ppd):
+            roots.append(ppd)
+    if len(roots) == 0 and len(parent_pd_order) > 0:
+        roots.append(parent_pd_order[0])
 
-    # Fallback for standalone (non-NAUO) STEP files containing MANIFOLD_SOLID_BREP / BREP_WITH_VOIDS
+    for ri in range(len(roots)):
+        _step_traverse_assembly(
+            entities,
+            id_to_idx,
+            style_map,
+            nauo_edges,
+            parent_to_edges,
+            roots[ri],
+            _se3_identity(),
+            False,
+            uscale,
+            angle_scale,
+            0,
+            assy,
+        )
+
+    # Fallback for standalone (non-NAUO) STEP files containing MANIFOLD_SOLID_BREP / BREP_WITH_VOIDS / SHELL_BASED_SURFACE_MODEL
     if len(assy.bodies) == 0:
         for i in range(len(entities)):
             ref ent = entities[i]
-            if ent.has_sub_type("MANIFOLD_SOLID_BREP") or ent.has_sub_type("BREP_WITH_VOIDS"):
-                var sh_info = _step_solid_outer_shell(entities, id_to_idx, ent.id)
-                var sname = sh_info[0]
-                var sh_ref = sh_info[1]
-                if sh_ref < 0:
-                    continue
-                var solid = _step_build_solid_from_shell(
+            if (
+                ent.has_sub_type("MANIFOLD_SOLID_BREP")
+                or ent.has_sub_type("BREP_WITH_VOIDS")
+                or ent.has_sub_type("SHELL_BASED_SURFACE_MODEL")
+            ):
+                var built = _step_build_solid_from_brep_entity(
                     entities,
                     id_to_idx,
-                    sh_ref,
+                    ent.id,
                     uscale,
                     angle_scale,
                     assy.pcurves_used,
                     assy.complex_nurbs_used,
                 )
+                var sname = built[0]
+                var sh_ref = built[1]
+                var solid = built[2].copy()
                 if len(solid.faces) == 0:
                     continue
                 var diag = (solid.aabb_max - solid.aabb_min).length()
@@ -5171,6 +5746,120 @@ def _refine_sil_newton_2d(
     return Vec2d(u, v)
 
 
+def _uv_point_in_poly(pt: Vec2d, poly: List[Vec2d]) -> Bool:
+    var n = len(poly)
+    if n < 3:
+        return False
+    var inside = False
+    for i in range(n):
+        var a = poly[i]
+        var b = poly[(i + 1) % n]
+        if (a.v > pt.v) != (b.v > pt.v):
+            var u_cross = a.u + (pt.v - a.v) * (b.u - a.u) / (b.v - a.v)
+            if pt.u < u_cross:
+                inside = not inside
+    return inside
+
+
+def _uv_point_in_loops(pt: Vec2d, loops_polys: List[List[Vec2d]]) -> Bool:
+    if len(loops_polys) == 0:
+        return True
+    if not _uv_point_in_poly(pt, loops_polys[0]):
+        return False
+    for hi in range(1, len(loops_polys)):
+        if _uv_point_in_poly(pt, loops_polys[hi]):
+            return False
+    return True
+
+
+def _clip_uv_segment_to_face_loops(
+    loops_polys: List[List[Vec2d]],
+    ca: Vec2d,
+    cb: Vec2d,
+) -> List[Tuple[Vec2d, Vec2d]]:
+    """Trim a 2D UV silhouette segment `ca -> cb` cleanly against outer and inner face UV boundaries."""
+    var du = cb.u - ca.u
+    var dv = cb.v - ca.v
+    var seg_len = sqrt(du * du + dv * dv)
+    var out_segs = List[Tuple[Vec2d, Vec2d]]()
+    if seg_len < 1.0e-12:
+        return out_segs^
+
+    var smin_u = min(ca.u, cb.u) - 1.0e-7
+    var smax_u = max(ca.u, cb.u) + 1.0e-7
+    var smin_v = min(ca.v, cb.v) - 1.0e-7
+    var smax_v = max(ca.v, cb.v) + 1.0e-7
+
+    var ts = List[Float64]()
+    ts.append(0.0)
+    ts.append(1.0)
+    for li in range(len(loops_polys)):
+        ref poly = loops_polys[li]
+        var np = len(poly)
+        for k in range(np):
+            var pa = poly[k]
+            var pb = poly[(k + 1) % np]
+            if (
+                max(pa.u, pb.u) < smin_u
+                or min(pa.u, pb.u) > smax_u
+                or max(pa.v, pb.v) < smin_v
+                or min(pa.v, pb.v) > smax_v
+            ):
+                continue
+            var eu = pb.u - pa.u
+            var ev = pb.v - pa.v
+            var denom = du * ev - dv * eu
+            if abs(denom) > 1.0e-14:
+                var ru = pa.u - ca.u
+                var rv = pa.v - ca.v
+                var t = (ru * ev - rv * eu) / denom
+                var s = (ru * dv - rv * du) / denom
+                if t > 1.0e-6 and t < 1.0 - 1.0e-6 and s >= -1.0e-6 and s <= 1.0 + 1.0e-6:
+                    ts.append(t)
+
+    _sort_f64_inplace(ts)
+    var unique_ts = List[Float64]()
+    unique_ts.append(ts[0])
+    for k in range(1, len(ts)):
+        if ts[k] - unique_ts[len(unique_ts) - 1] > 1.0e-6:
+            unique_ts.append(ts[k])
+
+    var run_on = False
+    var run_a = 0.0
+    var run_b = 0.0
+    for k in range(len(unique_ts) - 1):
+        var ta = unique_ts[k]
+        var tb = unique_ts[k + 1]
+        if tb - ta < 1.0e-7:
+            continue
+        var tm = 0.5 * (ta + tb)
+        var pm = Vec2d(ca.u + tm * du, ca.v + tm * dv)
+        if _uv_point_in_loops(pm, loops_polys):
+            if not run_on:
+                run_on = True
+                run_a = ta
+                run_b = tb
+            else:
+                run_b = tb
+        else:
+            if run_on:
+                out_segs.append(
+                    (
+                        Vec2d(ca.u + run_a * du, ca.v + run_a * dv),
+                        Vec2d(ca.u + run_b * du, ca.v + run_b * dv),
+                    )
+                )
+                run_on = False
+    if run_on:
+        out_segs.append(
+            (
+                Vec2d(ca.u + run_a * du, ca.v + run_a * dv),
+                Vec2d(ca.u + run_b * du, ca.v + run_b * dv),
+            )
+        )
+    return out_segs^
+
+
 def _extract_analytic_silhouettes(
     solid: TrimmedBRepSolid,
     eye_dir: Vec3d,
@@ -5181,9 +5870,11 @@ def _extract_analytic_silhouettes(
 ) -> Int:
     """Compute exact analytic `N(u, v) · V = 0` silhouette curves across all curved faces."""
     var sil_curves = 0
-    # Track emitted straight-line silhouette midpoints+endpoints to avoid double-counting seam silhouettes
+    # Track emitted straight-line silhouette endpoints & edge indices to deduplicate seam silhouettes
+    # while recording BOTH incident faces `(face_a, face_b)` for exact self-occlusion skipping
     var seen_a = List[Vec3d]()
     var seen_b = List[Vec3d]()
+    var seen_edge_idx = List[Int]()
 
     for fi in range(len(solid.faces)):
         var face = solid.faces[fi].copy()
@@ -5223,6 +5914,9 @@ def _extract_analytic_silhouettes(
                                 (vec3d_dist(p0, seen_a[dk]) < 1.0e-4 and vec3d_dist(p1, seen_b[dk]) < 1.0e-4)
                                 or (vec3d_dist(p0, seen_b[dk]) < 1.0e-4 and vec3d_dist(p1, seen_a[dk]) < 1.0e-4)
                             ):
+                                var eidx = seen_edge_idx[dk]
+                                if cand_edges[eidx].face_b < 0 and cand_edges[eidx].face_a != fi:
+                                    cand_edges[eidx].face_b = fi
                                 dup = True
                                 break
                         if dup:
@@ -5230,6 +5924,7 @@ def _extract_analytic_silhouettes(
                         if _project_3d_segment_to_edge(p0, p1, rx, ux, fwd, HLR_EDGE_SILHOUETTE, fi, -1, cand_edges):
                             seen_a.append(p0)
                             seen_b.append(p1)
+                            seen_edge_idx.append(len(cand_edges) - 1)
                             sil_curves += 1
             continue
 
@@ -5268,6 +5963,9 @@ def _extract_analytic_silhouettes(
                                 (vec3d_dist(p0, seen_a[dk]) < 1.0e-4 and vec3d_dist(p1, seen_b[dk]) < 1.0e-4)
                                 or (vec3d_dist(p0, seen_b[dk]) < 1.0e-4 and vec3d_dist(p1, seen_a[dk]) < 1.0e-4)
                             ):
+                                var eidx = seen_edge_idx[dk]
+                                if cand_edges[eidx].face_b < 0 and cand_edges[eidx].face_a != fi:
+                                    cand_edges[eidx].face_b = fi
                                 dup = True
                                 break
                         if dup:
@@ -5275,6 +5973,7 @@ def _extract_analytic_silhouettes(
                         if _project_3d_segment_to_edge(p0, p1, rx, ux, fwd, HLR_EDGE_SILHOUETTE, fi, -1, cand_edges):
                             seen_a.append(p0)
                             seen_b.append(p1)
+                            seen_edge_idx.append(len(cand_edges) - 1)
                             sil_curves += 1
             continue
 
@@ -5342,9 +6041,29 @@ def _extract_analytic_silhouettes(
             sil_curves += face_arcs
             continue
 
-        # 4. SURFACE_TORUS & SURFACE_NURBS: 2D grid sign-change marching + Newton refinement on N(u,v)·V = 0
-        var nu = 24
-        var nv = 24
+        # 4. SURFACE_TORUS & SURFACE_NURBS: adaptive >=36x36 grid marching + Newton refinement + exact UV clipping
+        var nu: Int
+        var nv: Int
+        if face.use_nurbs:
+            var spans_u = 1
+            for ki in range(1, len(face.nurbs_surf.knots_u)):
+                if face.nurbs_surf.knots_u[ki] - face.nurbs_surf.knots_u[ki - 1] > 1.0e-9:
+                    spans_u += 1
+            var spans_v = 1
+            for ki in range(1, len(face.nurbs_surf.knots_v)):
+                if face.nurbs_surf.knots_v[ki] - face.nurbs_surf.knots_v[ki - 1] > 1.0e-9:
+                    spans_v += 1
+            nu = max(36, min(128, max(spans_u * 8, face.nurbs_surf.num_u * 4)))
+            nv = max(36, min(128, max(spans_v * 8, face.nurbs_surf.num_v * 4)))
+        else:
+            nu = max(36, min(72, Int((u1 - u0) * 12.0) + 1))
+            nv = max(36, min(72, Int((v1 - v0) * 12.0) + 1))
+
+        var loops_polys = List[List[Vec2d]]()
+        loops_polys.append(face.outer_loop.sample_polygon(32))
+        for hi in range(len(face.inner_loops)):
+            loops_polys.append(face.inner_loops[hi].sample_polygon(32))
+
         var fvals = List[Float64](length=(nu + 1) * (nv + 1), fill=0.0)
         for iu in range(nu + 1):
             var u = u0 + (u1 - u0) * (Float64(iu) / Float64(nu))
@@ -5375,26 +6094,38 @@ def _extract_analytic_silhouettes(
                 if (f01 <= 0.0 and f00 > 0.0) or (f01 > 0.0 and f00 <= 0.0):
                     cross_uv.append(_refine_sil_root_1d(face, eye_dir, Vec2d(ua, vb), Vec2d(ua, va), f01, f00))
 
-                if len(cross_uv) >= 2:
+                if len(cross_uv) == 2:
                     var ca = _refine_sil_newton_2d(face, eye_dir, cross_uv[0], u0, u1, v0, v1)
                     var cb = _refine_sil_newton_2d(face, eye_dir, cross_uv[1], u0, u1, v0, v1)
-                    var cm = Vec2d(0.5 * (ca.u + cb.u), 0.5 * (ca.v + cb.v))
-                    if face.contains_uv(cm, 16):
-                        var p0 = face.eval_point(ca.u, ca.v)
-                        var p1 = face.eval_point(cb.u, cb.v)
+                    var clipped = _clip_uv_segment_to_face_loops(loops_polys, ca, cb)
+                    for ck in range(len(clipped)):
+                        var p0 = face.eval_point(clipped[ck][0].u, clipped[ck][0].v)
+                        var p1 = face.eval_point(clipped[ck][1].u, clipped[ck][1].v)
                         if _project_3d_segment_to_edge(p0, p1, rx, ux, fwd, HLR_EDGE_SILHOUETTE, fi, -1, cand_edges):
                             cell_segs += 1
-                    if len(cross_uv) == 4:
-                        var cc = _refine_sil_newton_2d(face, eye_dir, cross_uv[2], u0, u1, v0, v1)
-                        var cd = _refine_sil_newton_2d(face, eye_dir, cross_uv[3], u0, u1, v0, v1)
-                        var cm2 = Vec2d(0.5 * (cc.u + cd.u), 0.5 * (cc.v + cd.v))
-                        if face.contains_uv(cm2, 16):
-                            var p2 = face.eval_point(cc.u, cc.v)
-                            var p3 = face.eval_point(cd.u, cd.v)
-                            if _project_3d_segment_to_edge(
-                                p2, p3, rx, ux, fwd, HLR_EDGE_SILHOUETTE, fi, -1, cand_edges
-                            ):
-                                cell_segs += 1
+                elif len(cross_uv) == 4:
+                    var c0 = _refine_sil_newton_2d(face, eye_dir, cross_uv[0], u0, u1, v0, v1)
+                    var c1 = _refine_sil_newton_2d(face, eye_dir, cross_uv[1], u0, u1, v0, v1)
+                    var c2 = _refine_sil_newton_2d(face, eye_dir, cross_uv[2], u0, u1, v0, v1)
+                    var c3 = _refine_sil_newton_2d(face, eye_dir, cross_uv[3], u0, u1, v0, v1)
+                    var f_ctr = face.eval_d2(0.5 * (ua + ub), 0.5 * (va + vb)).normal.dot(eye_dir)
+                    var same_diag = (f00 > 0.0 and f_ctr > 0.0) or (f00 <= 0.0 and f_ctr <= 0.0)
+                    var pa0 = c0
+                    var pb0 = c1 if same_diag else c3
+                    var pa1 = c2
+                    var pb1 = c3 if same_diag else c1
+                    var clip0 = _clip_uv_segment_to_face_loops(loops_polys, pa0, pb0)
+                    for ck in range(len(clip0)):
+                        var p0 = face.eval_point(clip0[ck][0].u, clip0[ck][0].v)
+                        var p1 = face.eval_point(clip0[ck][1].u, clip0[ck][1].v)
+                        if _project_3d_segment_to_edge(p0, p1, rx, ux, fwd, HLR_EDGE_SILHOUETTE, fi, -1, cand_edges):
+                            cell_segs += 1
+                    var clip1 = _clip_uv_segment_to_face_loops(loops_polys, pa1, pb1)
+                    for ck in range(len(clip1)):
+                        var p2 = face.eval_point(clip1[ck][0].u, clip1[ck][0].v)
+                        var p3 = face.eval_point(clip1[ck][1].u, clip1[ck][1].v)
+                        if _project_3d_segment_to_edge(p2, p3, rx, ux, fwd, HLR_EDGE_SILHOUETTE, fi, -1, cand_edges):
+                            cell_segs += 1
         if cell_segs > 0:
             sil_curves += 1
 
@@ -5497,6 +6228,126 @@ def _extract_brep_boundary_edges(
     return boundary_curves
 
 
+def _tessellate_solid_with_face_ids(
+    solid: TrimmedBRepSolid,
+    chord_tol: Float64,
+    rx: Vec3d,
+    ux: Vec3d,
+    fwd: Vec3d,
+) -> List[_ProjTri]:
+    """Tessellate each `TrimmedFace` cleanly so every `_ProjTri` carries its exact owning B-Rep `face_id`."""
+    var proj_tris = List[_ProjTri]()
+    var n_edges = len(solid.edges)
+    var n_verts = len(solid.vertices)
+
+    for fi in range(len(solid.faces)):
+        var fsolid = TrimmedBRepSolid()
+        var vmap = Dict[Int, Int]()
+        var emap = Dict[Int, Int]()
+        var fcopy = solid.faces[fi].copy()
+
+        # Map outer loop edges & vertices
+        for ci in range(len(fcopy.outer_loop.coedges)):
+            var old_eid = fcopy.outer_loop.coedges[ci].edge_id
+            if old_eid < 0 or old_eid >= n_edges:
+                continue
+            var mapped = emap.get(old_eid)
+            if mapped:
+                fcopy.outer_loop.coedges[ci].edge_id = mapped.value()
+            else:
+                ref e = solid.edges[old_eid]
+                var nv0: Int
+                var vm0 = vmap.get(e.v0)
+                if vm0:
+                    nv0 = vm0.value()
+                else:
+                    nv0 = len(fsolid.vertices)
+                    fsolid.vertices.append(solid.vertices[e.v0] if (e.v0 >= 0 and e.v0 < n_verts) else Vec3d(0.0, 0.0, 0.0))
+                    vmap[e.v0] = nv0
+                var nv1: Int
+                var vm1 = vmap.get(e.v1)
+                if vm1:
+                    nv1 = vm1.value()
+                else:
+                    nv1 = len(fsolid.vertices)
+                    fsolid.vertices.append(solid.vertices[e.v1] if (e.v1 >= 0 and e.v1 < n_verts) else Vec3d(0.0, 0.0, 0.0))
+                    vmap[e.v1] = nv1
+                var new_eid = fsolid.add_edge(nv0, nv1, e.curve_3d, e.is_degenerate)
+                fsolid.edges[new_eid].t0 = e.t0
+                fsolid.edges[new_eid].t1 = e.t1
+                emap[old_eid] = new_eid
+                fcopy.outer_loop.coedges[ci].edge_id = new_eid
+
+        # Map inner hole loop edges & vertices
+        for hi in range(len(fcopy.inner_loops)):
+            for ci in range(len(fcopy.inner_loops[hi].coedges)):
+                var old_eid = fcopy.inner_loops[hi].coedges[ci].edge_id
+                if old_eid < 0 or old_eid >= n_edges:
+                    continue
+                var mapped = emap.get(old_eid)
+                if mapped:
+                    fcopy.inner_loops[hi].coedges[ci].edge_id = mapped.value()
+                else:
+                    ref e = solid.edges[old_eid]
+                    var nv0: Int
+                    var vm0 = vmap.get(e.v0)
+                    if vm0:
+                        nv0 = vm0.value()
+                    else:
+                        nv0 = len(fsolid.vertices)
+                        fsolid.vertices.append(solid.vertices[e.v0] if (e.v0 >= 0 and e.v0 < n_verts) else Vec3d(0.0, 0.0, 0.0))
+                        vmap[e.v0] = nv0
+                    var nv1: Int
+                    var vm1 = vmap.get(e.v1)
+                    if vm1:
+                        nv1 = vm1.value()
+                    else:
+                        nv1 = len(fsolid.vertices)
+                        fsolid.vertices.append(solid.vertices[e.v1] if (e.v1 >= 0 and e.v1 < n_verts) else Vec3d(0.0, 0.0, 0.0))
+                        vmap[e.v1] = nv1
+                    var new_eid = fsolid.add_edge(nv0, nv1, e.curve_3d, e.is_degenerate)
+                    fsolid.edges[new_eid].t0 = e.t0
+                    fsolid.edges[new_eid].t1 = e.t1
+                    emap[old_eid] = new_eid
+                    fcopy.inner_loops[hi].coedges[ci].edge_id = new_eid
+
+        fsolid.faces.append(fcopy^)
+        var fmesh = tessellate_trimmed_brep_watertight(fsolid, chord_tol)
+        for t in range(fmesh.triangle_count):
+            var i0 = fmesh.indices[t * 3 + 0]
+            var i1 = fmesh.indices[t * 3 + 1]
+            var i2 = fmesh.indices[t * 3 + 2]
+            var pa = fmesh.positions[i0]
+            var pb = fmesh.positions[i1]
+            var pc = fmesh.positions[i2]
+            var au = pa.dot(rx); var av = pa.dot(ux); var az = pa.dot(fwd)
+            var bu = pb.dot(rx); var bv = pb.dot(ux); var bz = pb.dot(fwd)
+            var cu = pc.dot(rx); var cv = pc.dot(ux); var cz = pc.dot(fwd)
+            var denom = (bu - au) * (cv - av) - (bv - av) * (cu - au)
+            if abs(denom) < 1.0e-12:
+                continue
+            proj_tris.append(
+                _ProjTri(
+                    au,
+                    av,
+                    az,
+                    bu,
+                    bv,
+                    bz,
+                    cu,
+                    cv,
+                    cz,
+                    1.0 / denom,
+                    min(au, min(bu, cu)),
+                    max(au, max(bu, cu)),
+                    min(av, min(bv, cv)),
+                    max(av, max(bv, cv)),
+                    fi,
+                )
+            )
+    return proj_tris^
+
+
 def _is_occluded_by_indexed_tris(
     tris: List[_ProjTri],
     tri_indices: List[Int],
@@ -5505,12 +6356,22 @@ def _is_occluded_by_indexed_tris(
     v_mid: Float64,
     z_mid: Float64,
     z_tol: Float64,
+    skip_face_a: Int = -1,
+    skip_face_b: Int = -1,
 ) -> Bool:
-    """Float64 ray-triangle depth test restricted to GPU-broadphase-culled overlapping triangles."""
+    """Float64 ray-triangle depth test restricted to GPU-broadphase-culled overlapping triangles.
+
+    Skips triangles belonging to incident faces `(skip_face_a, skip_face_b)` so grazing
+    silhouettes and curved fillets never self-occlude, while keeping `z_tol` razor-tight.
+    """
     var n_check = len(tris) if use_all else len(tri_indices)
     for k in range(n_check):
         var ti = k if use_all else tri_indices[k]
         ref tri = tris[ti]
+        if (skip_face_a >= 0 and tri.face_idx == skip_face_a) or (
+            skip_face_b >= 0 and tri.face_idx == skip_face_b
+        ):
+            continue
         if (
             u_mid < tri.min_u - 1.0e-7
             or u_mid > tri.max_u + 1.0e-7
@@ -5611,6 +6472,7 @@ def compute_curved_hlr_v6(
     solid: TrimmedBRepSolid,
     view_dir: Vec3,
     title: String = "Flint Curved HLR",
+    up_dir: Vec3 = Vec3(0.0, 1.0, 0.0),
 ) -> CurvedHlrResult:
     """Compute exact analytic `N(u,v) · V = 0` Curved HLR directly on a `TrimmedBRepSolid`.
 
@@ -5620,14 +6482,15 @@ def compute_curved_hlr_v6(
     edges at occlusion crossings into visible/hidden segments, and emits ISO SVG.
     """
     var res = CurvedHlrResult()
-    var basis = _build_view_basis(Vec3d.from_vec3(view_dir), Vec3d(0.0, 1.0, 0.0))
+    var up_d = Vec3d.from_vec3(up_dir)
+    var basis = _build_view_basis(Vec3d.from_vec3(view_dir), up_d)
     var eye_dir = basis[0]
     var rx = basis[1]
     var ux = basis[2]
     var fwd = basis[3]
 
     res.hlr.view_dir = eye_dir
-    res.hlr.up_dir = Vec3d(0.0, 1.0, 0.0)
+    res.hlr.up_dir = up_d
     res.hlr.right_axis = rx
     res.hlr.up_axis = ux
     res.hlr.forward_axis = fwd
@@ -5645,44 +6508,10 @@ def compute_curved_hlr_v6(
     res.hlr.silhouette_edges = sil_curves
     res.hlr.crease_edges = bnd_curves
 
-    # 2. Tessellate curved solid for exact depth occlusion testing
+    # 2. Per-face tessellation preserving exact B-Rep `face_id` on every `_ProjTri`
     var diag = (solid.aabb_max - solid.aabb_min).length()
-    var chord_tol = max(1.0e-4, min(0.012, diag * 0.005))
-    var mesh = tessellate_trimmed_brep_watertight(solid, chord_tol)
-
-    var proj_tris = List[_ProjTri]()
-    for t in range(mesh.triangle_count):
-        var i0 = mesh.indices[t * 3 + 0]
-        var i1 = mesh.indices[t * 3 + 1]
-        var i2 = mesh.indices[t * 3 + 2]
-        var pa = mesh.positions[i0]
-        var pb = mesh.positions[i1]
-        var pc = mesh.positions[i2]
-        var au = pa.dot(rx); var av = pa.dot(ux); var az = pa.dot(fwd)
-        var bu = pb.dot(rx); var bv = pb.dot(ux); var bz = pb.dot(fwd)
-        var cu = pc.dot(rx); var cv = pc.dot(ux); var cz = pc.dot(fwd)
-        var denom = (bu - au) * (cv - av) - (bv - av) * (cu - au)
-        if abs(denom) < 1.0e-12:
-            continue
-        proj_tris.append(
-            _ProjTri(
-                au,
-                av,
-                az,
-                bu,
-                bv,
-                bz,
-                cu,
-                cv,
-                cz,
-                1.0 / denom,
-                min(au, min(bu, cu)),
-                max(au, max(bu, cu)),
-                min(av, min(bv, cv)),
-                max(av, max(bv, cv)),
-                t,
-            )
-        )
+    var chord_tol = max(1.0e-4, min(0.004, diag * 0.0015))
+    var proj_tris = _tessellate_solid_with_face_ids(solid, chord_tol, rx, ux, fwd)
 
     var n_cand = len(cand_edges)
     var n_tris = len(proj_tris)
@@ -5725,22 +6554,41 @@ def compute_curved_hlr_v6(
         var bp = broadphase_aabb_pairs_gpu(aabbs, n_total, max_per_box, False)
         used_gpu = bp[0]
         var flat_pairs = bp[2].copy()
-        var pair_counts = List[Int](length=n_cand, fill=0)
+        var pair_counts = List[Int](length=n_total, fill=0)
         var pidx = 0
         while pidx + 1 < len(flat_pairs):
             var a = Int(flat_pairs[pidx])
             var b = Int(flat_pairs[pidx + 1])
-            if a < n_cand:
+            if a >= 0 and a < n_total:
                 pair_counts[a] += 1
-                if b < n_cand:
-                    edge_edge_adj[a].append(b)
-                    edge_edge_adj[b].append(a)
-                else:
-                    edge_tri_adj[a].append(b - n_cand)
+            if a < n_cand and b < n_cand:
+                edge_edge_adj[a].append(b)
+                edge_edge_adj[b].append(a)
+            elif a < n_cand and b >= n_cand:
+                edge_tri_adj[a].append(b - n_cand)
+            elif b < n_cand and a >= n_cand:
+                edge_tri_adj[b].append(a - n_cand)
             pidx += 2
-        for i in range(n_cand):
-            if pair_counts[i] >= max_per_box:
-                edge_overflow[i] = True
+        var pad_f64 = Float64(pad_f32)
+        for a in range(n_cand):
+            if pair_counts[a] >= max_per_box:
+                edge_overflow[a] = True
+                # Symmetric overflow propagation: any overlapping edge b > a or recorded partner b
+                # may have missed (a, b) when box a capped at max_per_box.
+                ref ea = cand_edges[a]
+                for b in range(a + 1, n_cand):
+                    ref eb = cand_edges[b]
+                    if not (
+                        ea.max_u + pad_f64 < eb.min_u - pad_f64
+                        or ea.min_u - pad_f64 > eb.max_u + pad_f64
+                        or ea.max_v + pad_f64 < eb.min_v - pad_f64
+                        or ea.min_v - pad_f64 > eb.max_v + pad_f64
+                    ):
+                        edge_overflow[b] = True
+                for k in range(len(edge_edge_adj[a])):
+                    var b = edge_edge_adj[a][k]
+                    if b >= 0 and b < n_cand:
+                        edge_overflow[b] = True
         bp_ok = True
     except:
         bp_ok = False
@@ -5748,8 +6596,8 @@ def compute_curved_hlr_v6(
 
     res.used_gpu_broadphase = used_gpu
 
-    # 4. Split each projected edge at 2D crossings & test depth visibility against GPU-culled triangles
-    var z_tol = max(1.0e-4, 2.0 * chord_tol)
+    # 4. Split each projected edge at 2D crossings & test depth visibility with face-ID skipping & tight z_tol
+    var z_tol = max(1.0e-7, 1.0e-5 * max(diag, 1.0e-3))
     var has_bounds = False
 
     for i in range(n_cand):
@@ -5825,7 +6673,7 @@ def compute_curved_hlr_v6(
             var zm = ei.z0 + tm * (ei.z1 - ei.z0)
 
             var occ = _is_occluded_by_indexed_tris(
-                proj_tris, edge_tri_adj[i], use_full_scan, um, vm, zm, z_tol
+                proj_tris, edge_tri_adj[i], use_full_scan, um, vm, zm, z_tol, ei.face_a, ei.face_b
             )
             var vis = HLR_HIDDEN if occ else HLR_VISIBLE
 

@@ -20,6 +20,7 @@ from flint.procedural.brep_boolean_v6 import (
     BOOL_UNION,
     brep_boolean_curved,
     make_trimmed_box,
+    make_trimmed_cone,
     make_trimmed_cylinder,
     make_trimmed_nurbs_slab,
     tessellate_trimmed_brep_watertight,
@@ -834,6 +835,139 @@ def test_shell_trimmed_solid_v6_curved_and_clamped() raises:
     )
 
 
+def test_r5_cone_parallel_shell_bored_box_and_fillet_guards() raises:
+    """Test 10: 45-deg Cone exact parallel wall shelling, Box-Cyl bored block shelling, and fillet validation guards."""
+    # --- (a) 45-degree Cone Frustum `shell_trimmed_solid_v6` exact parallel wall thickness ---
+    # r_bot = 1.5, r_top = 0.5, h = 1.0 => alpha = 45 deg (tan(alpha) = 1.0, sin_a = cos_a = sqrt(2)/2)
+    var r_bot = 1.5
+    var r_top = 0.5
+    var h_cone = 1.0
+    var t_wall = 0.1
+    var cone_45 = make_trimmed_cone(Vec3d(0.0, 0.0, 0.0), Vec3d(0.0, 0.0, 1.0), r_bot, h_cone, r_top)
+    var rep_cone = shell_trimmed_solid_v6(cone_45, t_wall)
+
+    var sin_a = sin(_PI * 0.25)
+    var cos_a = cos(_PI * 0.25)
+    var r_bot_in = r_bot - t_wall * (1.0 + sin_a) / cos_a
+    var r_top_in = r_top - t_wall * (1.0 - sin_a) / cos_a
+    var h_in = h_cone - 2.0 * t_wall
+    var v_outer_cone = (_PI / 3.0) * h_cone * (r_bot * r_bot + r_bot * r_top + r_top * r_top)
+    var v_inner_cone = (_PI / 3.0) * h_in * (r_bot_in * r_bot_in + r_bot_in * r_top_in + r_top_in * r_top_in)
+    var v_shell_cone_exact = v_outer_cone - v_inner_cone
+    var cone_rel_err = abs(rep_cone.volume - v_shell_cone_exact) / v_shell_cone_exact
+
+    assert_equal(rep_cone.open_edges, 0)
+    assert_equal(rep_cone.non_manifold, 0)
+    assert_equal(rep_cone.clamped_self_intersections, 0)
+    assert_true(cone_rel_err < 0.01)
+
+    # Also verify `offset_analytic_surface_3d` pointed cone apex shift & outward torus spindle guard
+    var pt_cone = AnalyticSurf3D.make_cone(Vec3d(0.0, 0.0, 1.0), Vec3d(0.0, 0.0, -1.0), 0.0, _PI * 0.25)
+    var pt_off = offset_analytic_surface_3d(pt_cone, -0.1)
+    assert_true(not pt_off[1])
+    assert_true(abs(pt_off[0].radius) < 1.0e-12)
+    # Apex shifts inward along +z_dir (downward -Z) by 0.1 / sin(45 deg) = 0.1 * sqrt(2)
+    assert_true(abs(pt_off[0].frame.origin.z - (1.0 - 0.1 / sin_a)) < 1.0e-12)
+
+    var tor_spindle = AnalyticSurf3D.make_torus(Vec3d(0.0, 0.0, 0.0), Vec3d(0.0, 0.0, 1.0), 1.0, 0.4)
+    var tor_sp_off = offset_analytic_surface_3d(tor_spindle, 0.7)
+    assert_true(tor_sp_off[1])  # r_minor + offset = 1.1 >= r_major = 1.0 -> clamped!
+
+    # --- (b) `Box - Cyl` bored block passed to `shell_trimmed_solid_v6` preserves outer box ---
+    var box = make_trimmed_box(Vec3d(-1.0, -1.0, -1.0), Vec3d(1.0, 1.0, 1.0))
+    var bore = make_trimmed_cylinder(Vec3d(0.0, 0.0, -1.5), Vec3d(0.0, 0.0, 1.0), 0.35, 3.0)
+    var bored_box = brep_boolean_curved(box, bore, BOOL_SUBTRACT)[0].copy()
+    var m_bored_orig = tessellate_trimmed_brep_watertight(bored_box, 0.012)
+    var t_box = 0.15
+    var rep_bored = shell_trimmed_solid_v6(bored_box, t_box)
+    assert_equal(rep_bored.open_edges, 0)
+    assert_equal(rep_bored.non_manifold, 0)
+    # Outer AABB must still be the full [-1, 1]^3 box (NOT destroyed into a bare cylinder!)
+    assert_true(abs(rep_bored.solid.aabb_min.x - (-1.0)) < 1.0e-3)
+    assert_true(abs(rep_bored.solid.aabb_max.x - 1.0) < 1.0e-3)
+    assert_true(abs(rep_bored.solid.aabb_min.y - (-1.0)) < 1.0e-3)
+    assert_true(abs(rep_bored.solid.aabb_max.y - 1.0) < 1.0e-3)
+    assert_true(len(rep_bored.solid.faces) >= len(bored_box.faces))
+    # Exact hollow bored-box volume: (8 - pi*0.35^2*2) - (1.7^3 - pi*0.50^2*1.7)
+    var v_cav_exact = 1.7 * 1.7 * 1.7 - _PI * 0.50 * 0.50 * 1.7
+    var v_bored_shell_exact = (8.0 - _PI * 0.35 * 0.35 * 2.0) - v_cav_exact
+    var bored_rel_err = abs(rep_bored.volume - v_bored_shell_exact) / v_bored_shell_exact
+    assert_true(rep_bored.volume < m_bored_orig.volume)
+    assert_true(bored_rel_err < 0.02)
+
+    # --- (c) `fillet_trimmed_edge_v6` returns `success = False` on disjoint/unsupported/invalid inputs ---
+    # 1. Disjoint opposite faces on Box (e.g. face 0 vs face 1 at z=-1 vs z=+1, or find disjoint pair)
+    var disj_a = 0
+    var disj_b = -1
+    var n0 = box.faces[0].eval_d2(0.0, 0.0).normal
+    for fi in range(1, len(box.faces)):
+        var nf_i = box.faces[fi].eval_d2(0.0, 0.0).normal
+        if n0.dot(nf_i) < -0.99:
+            disj_b = fi
+            break
+    assert_true(disj_b > 0)
+    var rep_disj = fillet_trimmed_edge_v6(box, disj_a, disj_b, 0.1)
+    assert_true(not rep_disj.success)
+    assert_true(rep_disj.error_msg.byte_length() > 0)
+
+    # 2. Adjacent unsupported Plane-Plane pair on Box
+    var adj_b = -1
+    for fi in range(1, len(box.faces)):
+        if fi != disj_b:
+            adj_b = fi
+            break
+    var rep_unsup = fillet_trimmed_edge_v6(box, disj_a, adj_b, 0.1)
+    assert_true(not rep_unsup.success)
+    assert_true(rep_unsup.error_msg.byte_length() > 0)
+
+    # 3. Disjoint Box side face (+X) vs inner bore Cylinder on `bored_box`
+    var side_x_idx = -1
+    var bore_idx = -1
+    for fi in range(len(bored_box.faces)):
+        ref f = bored_box.faces[fi]
+        if f.use_nurbs:
+            continue
+        if f.analytic_surf.kind == SURFACE_PLANE and f.eval_d2(0.0, 0.0).normal.x > 0.9:
+            side_x_idx = fi
+        elif f.analytic_surf.kind == SURFACE_CYLINDER and bore_idx < 0:
+            bore_idx = fi
+    assert_true(side_x_idx >= 0 and bore_idx >= 0)
+    var rep_disj_pc = fillet_trimmed_edge_v6(bored_box, side_x_idx, bore_idx, 0.1)
+    assert_true(not rep_disj_pc.success)
+    assert_true(rep_disj_pc.error_msg.byte_length() > 0)
+
+    # 4. Out-of-bounds radius (rf >= cyl_r) on valid adjacent top plane & bore cylinder
+    var top_z_idx = -1
+    for fi in range(len(bored_box.faces)):
+        ref f = bored_box.faces[fi]
+        if not f.use_nurbs and f.analytic_surf.kind == SURFACE_PLANE:
+            if f.eval_d2(0.0, 0.0).normal.z > 0.9:
+                top_z_idx = fi
+                break
+    assert_true(top_z_idx >= 0)
+    var rep_oob = fillet_trimmed_edge_v6(bored_box, top_z_idx, bore_idx, 0.5)
+    assert_true(not rep_oob.success)
+    assert_true(rep_oob.error_msg.byte_length() > 0)
+
+    print(
+        "[PASS] Test 10 R5 hardening | 45-deg cone shell V=",
+        rep_cone.volume,
+        " exact=",
+        v_shell_cone_exact,
+        " rel_err=",
+        cone_rel_err,
+        " | bored_box shell V=",
+        rep_bored.volume,
+        " exact=",
+        v_bored_shell_exact,
+        " rel_err=",
+        bored_rel_err,
+        " open=",
+        rep_bored.open_edges,
+        " | fillet failure guards=4/4 rejected cleanly",
+    )
+
+
 def main() raises:
     test_rolling_ball_plane_plane_convex_and_concave()
     test_rolling_ball_plane_cylinder_and_sphere_curved_spine()
@@ -844,4 +978,5 @@ def main() raises:
     test_brep_shell_thick_open_box_and_perforated_plate()
     test_fillet_trimmed_edge_v6_bore_and_tpipe()
     test_shell_trimmed_solid_v6_curved_and_clamped()
+    test_r5_cone_parallel_shell_bored_box_and_fillet_guards()
     print("=== ALL V6 FILLET, GREGORY & THICK SHELL TESTS PASSED ===")

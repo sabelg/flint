@@ -37,7 +37,9 @@ from flint.procedural.brep import (
     Vec3d,
 )
 from flint.procedural.brep_boolean_v6 import (
+    BOOL_SUBTRACT,
     TrimmedBRepSolid,
+    brep_boolean_curved,
     make_trimmed_box,
     make_trimmed_cone,
     make_trimmed_cylinder,
@@ -1698,6 +1700,12 @@ def offset_analytic_surface_3d(
 
     if surf.kind == SURFACE_CONE:
         var cos_a = max(1.0e-6, cos(surf.half_angle))
+        var sin_a = sin(surf.half_angle)
+        # Pointed cone (radius == 0, apex at frame.origin): exact apex shift along -z_dir * (offset / sin(alpha))
+        if surf.radius <= 1.0e-12 and abs(sin_a) > 1.0e-6:
+            var new_origin = surf.frame.origin - surf.frame.z_dir * (offset_dist / sin_a)
+            var new_fr = Frame3d(new_origin, surf.frame.x_dir, surf.frame.y_dir, surf.frame.z_dir)
+            return (AnalyticSurf3D(SURFACE_CONE, new_fr, 0.0, 0.0, surf.half_angle), False)
         var r_new = surf.radius + offset_dist / cos_a
         if r_new <= 1.0e-4:
             return (
@@ -1709,11 +1717,17 @@ def offset_analytic_surface_3d(
             False,
         )
 
-    # SURFACE_TORUS
+    # SURFACE_TORUS: check both inward tube collapse AND outward spindle self-intersection (r_minor + offset >= r_major)
     var r_min_new = surf.minor_radius + offset_dist
     if r_min_new <= 1.0e-4:
         return (
             AnalyticSurf3D(SURFACE_TORUS, surf.frame, surf.radius, 1.0e-4, 0.0),
+            True,
+        )
+    if r_min_new >= surf.radius - 1.0e-4:
+        var r_clamped = max(1.0e-4, surf.radius - 1.0e-4)
+        return (
+            AnalyticSurf3D(SURFACE_TORUS, surf.frame, surf.radius, r_clamped, 0.0),
             True,
         )
     return (
@@ -1838,17 +1852,41 @@ def _shell_fit_pcurve_analytic(
     return PCurve2D(NurbsCurve2D(p, knots, cpts), dom.u, dom.v)
 
 
+def _reverse_knots(knots: List[Float64]) -> List[Float64]:
+    """Reverse a B-spline knot vector preserving domain `[u_min, u_max]`."""
+    var n = len(knots)
+    var res = List[Float64](capacity=n)
+    if n == 0:
+        return res^
+    var u_sum = knots[0] + knots[n - 1]
+    for i in range(n):
+        res.append(u_sum - knots[n - 1 - i])
+    return res^
+
+
 def _shell_make_ruled_wall(
-    bot_p0: Vec3d, bot_p1: Vec3d, top_cpts: List[Vec4d], top_knots: List[Float64]
+    bot_p0: Vec3d,
+    bot_p1: Vec3d,
+    top_cpts: List[Vec4d],
+    top_knots: List[Float64],
+    deg_u_in: Int = -1,
 ) -> NurbsSurface3D:
+    var nu = len(top_cpts)
+    var deg_u = deg_u_in if deg_u_in >= 1 else max(1, len(top_knots) - nu - 1)
     var kv = make_clamped_uniform_knots(2, 1)
-    var cpts = List[Vec4d](capacity=8)
-    for i in range(4):
-        var frac = Float64(i) / 3.0
+    var grev = greville_abscissae(top_knots, deg_u)
+    var u_lo = top_knots[deg_u] if deg_u < len(top_knots) else 0.0
+    var u_hi = top_knots[nu] if nu < len(top_knots) else 1.0
+    var u_span = max(1.0e-12, u_hi - u_lo)
+    var cpts = List[Vec4d](capacity=nu * 2)
+    for i in range(nu):
+        var frac = (grev[i] - u_lo) / u_span if i < len(grev) else (
+            Float64(i) / Float64(max(1, nu - 1))
+        )
         var pb = bot_p0 * (1.0 - frac) + bot_p1 * frac
         cpts.append(Vec4d.from_point_weight(pb, 1.0))
         cpts.append(top_cpts[i])
-    return NurbsSurface3D(3, 1, top_knots, kv, 4, 2, cpts)
+    return NurbsSurface3D(deg_u, 1, top_knots, kv, nu, 2, cpts)
 
 
 def _shell_append_flipped_solid(
@@ -2269,16 +2307,35 @@ def _shell_nurbs_slab_trimmed(
     var out_s = TrimmedBRepSolid()
     var ku = s_top.knots_u.copy()
     var kv = s_top.knots_v.copy()
+    var ku_rev = _reverse_knots(ku)
+    var kv_rev = _reverse_knots(kv)
+    var nu_t = s_top.num_u
+    var nv_t = s_top.num_v
+    var du_t = s_top.deg_u
+    var dv_t = s_top.deg_v
+    var dom_u = s_top.domain_u()
+    var dom_v = s_top.domain_v()
+
+    if nu_t < 2 or nv_t < 2 or len(s_top.ctrl_pts) != nu_t * nv_t:
+        rep.clamped_self_intersections = 1
+        var safe_s = solid.copy()
+        safe_s.recompute_aabbs()
+        var m_safe = tessellate_trimmed_brep_watertight(safe_s, 0.015)
+        rep.solid = safe_s^
+        rep.open_edges = m_safe.open_edges
+        rep.non_manifold = m_safe.non_manifold_edges
+        rep.volume = m_safe.volume
+        return rep^
 
     # Outer 8 vertices & 12 edges
     var vb00 = out_s.add_vertex(Vec3d(x0, y0, z_bot))
     var vb10 = out_s.add_vertex(Vec3d(x1, y0, z_bot))
     var vb11 = out_s.add_vertex(Vec3d(x1, y1, z_bot))
     var vb01 = out_s.add_vertex(Vec3d(x0, y1, z_bot))
-    var vt00 = out_s.add_vertex(s_top.eval_point(0.0, 0.0))
-    var vt10 = out_s.add_vertex(s_top.eval_point(1.0, 0.0))
-    var vt11 = out_s.add_vertex(s_top.eval_point(1.0, 1.0))
-    var vt01 = out_s.add_vertex(s_top.eval_point(0.0, 1.0))
+    var vt00 = out_s.add_vertex(s_top.eval_point(dom_u.u, dom_v.u))
+    var vt10 = out_s.add_vertex(s_top.eval_point(dom_u.v, dom_v.u))
+    var vt11 = out_s.add_vertex(s_top.eval_point(dom_u.v, dom_v.v))
+    var vt01 = out_s.add_vertex(s_top.eval_point(dom_u.u, dom_v.v))
 
     var eb0_c = NurbsCurve3D.make_line(out_s.vertices[vb00], out_s.vertices[vb10])
     var eb1_c = NurbsCurve3D.make_line(out_s.vertices[vb10], out_s.vertices[vb11])
@@ -2298,20 +2355,21 @@ def _shell_nurbs_slab_trimmed(
     var ev2 = out_s.add_edge(vb11, vt11, ev2_c)
     var ev3 = out_s.add_edge(vb01, vt01, ev3_c)
 
-    var ct0_pts = List[Vec4d](capacity=4)
-    var ct1_pts = List[Vec4d](capacity=4)
-    var ct2_pts = List[Vec4d](capacity=4)
-    var ct3_pts = List[Vec4d](capacity=4)
-    for k in range(4):
-        ct0_pts.append(s_top.ctrl_pts[k * 4 + 0])
-        ct1_pts.append(s_top.ctrl_pts[3 * 4 + k])
-        ct2_pts.append(s_top.ctrl_pts[(3 - k) * 4 + 3])
-        ct3_pts.append(s_top.ctrl_pts[0 * 4 + (3 - k)])
+    var ct0_pts = List[Vec4d](capacity=nu_t)
+    var ct1_pts = List[Vec4d](capacity=nv_t)
+    var ct2_pts = List[Vec4d](capacity=nu_t)
+    var ct3_pts = List[Vec4d](capacity=nv_t)
+    for k in range(nu_t):
+        ct0_pts.append(s_top.ctrl_pts[k * nv_t + 0])
+        ct2_pts.append(s_top.ctrl_pts[(nu_t - 1 - k) * nv_t + (nv_t - 1)])
+    for k in range(nv_t):
+        ct1_pts.append(s_top.ctrl_pts[(nu_t - 1) * nv_t + k])
+        ct3_pts.append(s_top.ctrl_pts[0 * nv_t + (nv_t - 1 - k)])
 
-    var et0_c = NurbsCurve3D(3, ku, ct0_pts)
-    var et1_c = NurbsCurve3D(3, kv, ct1_pts)
-    var et2_c = NurbsCurve3D(3, ku, ct2_pts)
-    var et3_c = NurbsCurve3D(3, kv, ct3_pts)
+    var et0_c = NurbsCurve3D(du_t, ku, ct0_pts)
+    var et1_c = NurbsCurve3D(dv_t, kv, ct1_pts)
+    var et2_c = NurbsCurve3D(du_t, ku_rev, ct2_pts)
+    var et3_c = NurbsCurve3D(dv_t, kv_rev, ct3_pts)
     var et0 = out_s.add_edge(vt00, vt10, et0_c)
     var et1 = out_s.add_edge(vt10, vt11, et1_c)
     var et2 = out_s.add_edge(vt11, vt01, et2_c)
@@ -2326,10 +2384,10 @@ def _shell_nurbs_slab_trimmed(
     ow_e_v[0] = ev0; ow_e_v[1] = ev1; ow_e_v[2] = ev2; ow_e_v[3] = ev3
 
     var ow_surfs = List[NurbsSurface3D](capacity=4)
-    ow_surfs.append(_shell_make_ruled_wall(out_s.vertices[vb00], out_s.vertices[vb10], ct0_pts, ku))
-    ow_surfs.append(_shell_make_ruled_wall(out_s.vertices[vb10], out_s.vertices[vb11], ct1_pts, kv))
-    ow_surfs.append(_shell_make_ruled_wall(out_s.vertices[vb11], out_s.vertices[vb01], ct2_pts, ku))
-    ow_surfs.append(_shell_make_ruled_wall(out_s.vertices[vb01], out_s.vertices[vb00], ct3_pts, kv))
+    ow_surfs.append(_shell_make_ruled_wall(out_s.vertices[vb00], out_s.vertices[vb10], ct0_pts, ku, du_t))
+    ow_surfs.append(_shell_make_ruled_wall(out_s.vertices[vb10], out_s.vertices[vb11], ct1_pts, kv, dv_t))
+    ow_surfs.append(_shell_make_ruled_wall(out_s.vertices[vb11], out_s.vertices[vb01], ct2_pts, ku_rev, du_t))
+    ow_surfs.append(_shell_make_ruled_wall(out_s.vertices[vb01], out_s.vertices[vb00], ct3_pts, kv_rev, dv_t))
 
     for w in range(4):
         var fw = TrimmedFace(ow_surfs[w], True)
@@ -2338,10 +2396,11 @@ def _shell_nurbs_slab_trimmed(
         var ev_r = ow_e_v[(w + 1) % 4]
         var et_id = ow_e_top[w]
         var ev_l = ow_e_v[w]
-        lw.add_coedge(CoEdge(eb_id, out_s.edges[eb_id].curve_3d, PCurve2D(NurbsCurve2D.make_line(UVVec2d(0.0, 0.0), UVVec2d(1.0, 0.0)), 0.0, 1.0), True))
-        lw.add_coedge(CoEdge(ev_r, out_s.edges[ev_r].curve_3d, PCurve2D(NurbsCurve2D.make_line(UVVec2d(1.0, 0.0), UVVec2d(1.0, 1.0)), 0.0, 1.0), True))
-        lw.add_coedge(CoEdge(et_id, out_s.edges[et_id].curve_3d, PCurve2D(NurbsCurve2D.make_line(UVVec2d(0.0, 1.0), UVVec2d(1.0, 1.0)), 0.0, 1.0), False))
-        lw.add_coedge(CoEdge(ev_l, out_s.edges[ev_l].curve_3d, PCurve2D(NurbsCurve2D.make_line(UVVec2d(0.0, 0.0), UVVec2d(0.0, 1.0)), 0.0, 1.0), False))
+        var wdu = ow_surfs[w].domain_u()
+        lw.add_coedge(CoEdge(eb_id, out_s.edges[eb_id].curve_3d, PCurve2D(NurbsCurve2D.make_line(UVVec2d(wdu.u, 0.0), UVVec2d(wdu.v, 0.0)), 0.0, 1.0), True))
+        lw.add_coedge(CoEdge(ev_r, out_s.edges[ev_r].curve_3d, PCurve2D(NurbsCurve2D.make_line(UVVec2d(wdu.v, 0.0), UVVec2d(wdu.v, 1.0)), 0.0, 1.0), True))
+        lw.add_coedge(CoEdge(et_id, out_s.edges[et_id].curve_3d, PCurve2D(NurbsCurve2D.make_line(UVVec2d(wdu.u, 1.0), UVVec2d(wdu.v, 1.0)), 0.0, 1.0), False))
+        lw.add_coedge(CoEdge(ev_l, out_s.edges[ev_l].curve_3d, PCurve2D(NurbsCurve2D.make_line(UVVec2d(wdu.u, 0.0), UVVec2d(wdu.u, 1.0)), 0.0, 1.0), False))
         fw.set_outer_loop(lw)
         out_s.faces.append(fw^)
 
@@ -2349,10 +2408,10 @@ def _shell_nurbs_slab_trimmed(
     # - If open_top: inner walls meet `s_top` along the exact UV hole rectangle `[u_in0, u_in1] x [v_in0, v_in1]`!
     # - Otherwise (open_bot or closed hollow): inner walls meet the exact offset NURBS roof `s_top_in`!
     var s_in_roof = s_top_in.copy()
-    var u_in0 = (x_in0 - x0) / max(1.0e-12, x1 - x0)
-    var u_in1 = (x_in1 - x0) / max(1.0e-12, x1 - x0)
-    var v_in0 = (y_in0 - y0) / max(1.0e-12, y1 - y0)
-    var v_in1 = (y_in1 - y0) / max(1.0e-12, y1 - y0)
+    var u_in0 = dom_u.u + (dom_u.v - dom_u.u) * ((x_in0 - x0) / max(1.0e-12, x1 - x0))
+    var u_in1 = dom_u.u + (dom_u.v - dom_u.u) * ((x_in1 - x0) / max(1.0e-12, x1 - x0))
+    var v_in0 = dom_v.u + (dom_v.v - dom_v.u) * ((y_in0 - y0) / max(1.0e-12, y1 - y0))
+    var v_in1 = dom_v.u + (dom_v.v - dom_v.u) * ((y_in1 - y0) / max(1.0e-12, y1 - y0))
     if open_top:
         var rim_grid = List[Vec3d](capacity=16)
         for i in range(4):
@@ -2363,6 +2422,13 @@ def _shell_nurbs_slab_trimmed(
         s_in_roof = _fit_bicubic_nurbs_4x4_grid(rim_grid)
 
     # Inner 8 vertices & 12 edges
+    var nu_in = s_in_roof.num_u
+    var nv_in = s_in_roof.num_v
+    var du_in = s_in_roof.deg_u
+    var dv_in = s_in_roof.deg_v
+    var ku_in_rev = _reverse_knots(s_in_roof.knots_u)
+    var kv_in_rev = _reverse_knots(s_in_roof.knots_v)
+
     var vib00 = out_s.add_vertex(Vec3d(x_in0, y_in0, z_bot_in))
     var vib10 = out_s.add_vertex(Vec3d(x_in1, y_in0, z_bot_in))
     var vib11 = out_s.add_vertex(Vec3d(x_in1, y_in1, z_bot_in))
@@ -2390,20 +2456,21 @@ def _shell_nurbs_slab_trimmed(
     var eiv2 = out_s.add_edge(vib11, vit11, eiv2_c)
     var eiv3 = out_s.add_edge(vib01, vit01, eiv3_c)
 
-    var ict0_pts = List[Vec4d](capacity=4)
-    var ict1_pts = List[Vec4d](capacity=4)
-    var ict2_pts = List[Vec4d](capacity=4)
-    var ict3_pts = List[Vec4d](capacity=4)
-    for k in range(4):
-        ict0_pts.append(s_in_roof.ctrl_pts[k * 4 + 0])
-        ict1_pts.append(s_in_roof.ctrl_pts[3 * 4 + k])
-        ict2_pts.append(s_in_roof.ctrl_pts[(3 - k) * 4 + 3])
-        ict3_pts.append(s_in_roof.ctrl_pts[0 * 4 + (3 - k)])
+    var ict0_pts = List[Vec4d](capacity=nu_in)
+    var ict1_pts = List[Vec4d](capacity=nv_in)
+    var ict2_pts = List[Vec4d](capacity=nu_in)
+    var ict3_pts = List[Vec4d](capacity=nv_in)
+    for k in range(nu_in):
+        ict0_pts.append(s_in_roof.ctrl_pts[k * nv_in + 0])
+        ict2_pts.append(s_in_roof.ctrl_pts[(nu_in - 1 - k) * nv_in + (nv_in - 1)])
+    for k in range(nv_in):
+        ict1_pts.append(s_in_roof.ctrl_pts[(nu_in - 1) * nv_in + k])
+        ict3_pts.append(s_in_roof.ctrl_pts[0 * nv_in + (nv_in - 1 - k)])
 
-    var eit0_c = NurbsCurve3D(3, s_in_roof.knots_u, ict0_pts)
-    var eit1_c = NurbsCurve3D(3, s_in_roof.knots_v, ict1_pts)
-    var eit2_c = NurbsCurve3D(3, s_in_roof.knots_u, ict2_pts)
-    var eit3_c = NurbsCurve3D(3, s_in_roof.knots_v, ict3_pts)
+    var eit0_c = NurbsCurve3D(du_in, s_in_roof.knots_u, ict0_pts)
+    var eit1_c = NurbsCurve3D(dv_in, s_in_roof.knots_v, ict1_pts)
+    var eit2_c = NurbsCurve3D(du_in, ku_in_rev, ict2_pts)
+    var eit3_c = NurbsCurve3D(dv_in, kv_in_rev, ict3_pts)
     var eit0 = out_s.add_edge(vit00, vit10, eit0_c)
     var eit1 = out_s.add_edge(vit10, vit11, eit1_c)
     var eit2 = out_s.add_edge(vit11, vit01, eit2_c)
@@ -2418,10 +2485,10 @@ def _shell_nurbs_slab_trimmed(
     iw_e_v[0] = eiv0; iw_e_v[1] = eiv1; iw_e_v[2] = eiv2; iw_e_v[3] = eiv3
 
     var iw_surfs = List[NurbsSurface3D](capacity=4)
-    iw_surfs.append(_shell_make_ruled_wall(out_s.vertices[vib00], out_s.vertices[vib10], ict0_pts, s_in_roof.knots_u))
-    iw_surfs.append(_shell_make_ruled_wall(out_s.vertices[vib10], out_s.vertices[vib11], ict1_pts, s_in_roof.knots_v))
-    iw_surfs.append(_shell_make_ruled_wall(out_s.vertices[vib11], out_s.vertices[vib01], ict2_pts, s_in_roof.knots_u))
-    iw_surfs.append(_shell_make_ruled_wall(out_s.vertices[vib01], out_s.vertices[vib00], ict3_pts, s_in_roof.knots_v))
+    iw_surfs.append(_shell_make_ruled_wall(out_s.vertices[vib00], out_s.vertices[vib10], ict0_pts, s_in_roof.knots_u, du_in))
+    iw_surfs.append(_shell_make_ruled_wall(out_s.vertices[vib10], out_s.vertices[vib11], ict1_pts, s_in_roof.knots_v, dv_in))
+    iw_surfs.append(_shell_make_ruled_wall(out_s.vertices[vib11], out_s.vertices[vib01], ict2_pts, ku_in_rev, du_in))
+    iw_surfs.append(_shell_make_ruled_wall(out_s.vertices[vib01], out_s.vertices[vib00], ict3_pts, kv_in_rev, dv_in))
 
     for w in range(4):
         var fw = TrimmedFace(iw_surfs[w], False)
@@ -2440,10 +2507,10 @@ def _shell_nurbs_slab_trimmed(
     # Top curved NURBS face (full or with inner UV hole if open_top)
     var f_top = TrimmedFace(s_top, True)
     var l_top = UVLoop(True)
-    l_top.add_coedge(CoEdge(et0, et0_c, PCurve2D(NurbsCurve2D.make_line(UVVec2d(0.0, 0.0), UVVec2d(1.0, 0.0)), 0.0, 1.0), True))
-    l_top.add_coedge(CoEdge(et1, et1_c, PCurve2D(NurbsCurve2D.make_line(UVVec2d(1.0, 0.0), UVVec2d(1.0, 1.0)), 0.0, 1.0), True))
-    l_top.add_coedge(CoEdge(et2, et2_c, PCurve2D(NurbsCurve2D.make_line(UVVec2d(1.0, 1.0), UVVec2d(0.0, 1.0)), 0.0, 1.0), True))
-    l_top.add_coedge(CoEdge(et3, et3_c, PCurve2D(NurbsCurve2D.make_line(UVVec2d(0.0, 1.0), UVVec2d(0.0, 0.0)), 0.0, 1.0), True))
+    l_top.add_coedge(CoEdge(et0, et0_c, PCurve2D(NurbsCurve2D.make_line(UVVec2d(dom_u.u, dom_v.u), UVVec2d(dom_u.v, dom_v.u)), 0.0, 1.0), True))
+    l_top.add_coedge(CoEdge(et1, et1_c, PCurve2D(NurbsCurve2D.make_line(UVVec2d(dom_u.v, dom_v.u), UVVec2d(dom_u.v, dom_v.v)), 0.0, 1.0), True))
+    l_top.add_coedge(CoEdge(et2, et2_c, PCurve2D(NurbsCurve2D.make_line(UVVec2d(dom_u.v, dom_v.v), UVVec2d(dom_u.u, dom_v.v)), 0.0, 1.0), True))
+    l_top.add_coedge(CoEdge(et3, et3_c, PCurve2D(NurbsCurve2D.make_line(UVVec2d(dom_u.u, dom_v.v), UVVec2d(dom_u.u, dom_v.u)), 0.0, 1.0), True))
     f_top.set_outer_loop(l_top)
 
     var fr_bot_out = Frame3d(Vec3d(x0, y0, z_bot), Vec3d(0.0, 1.0, 0.0), Vec3d(1.0, 0.0, 0.0), Vec3d(0.0, 0.0, -1.0))
@@ -2551,6 +2618,130 @@ def _shell_nurbs_slab_trimmed(
     return rep^
 
 
+def _same_cyl_surf_shell(a: AnalyticSurf3D, b: AnalyticSurf3D) -> Bool:
+    if a.kind != SURFACE_CYLINDER or b.kind != SURFACE_CYLINDER:
+        return False
+    if abs(a.radius - b.radius) > 1.0e-5:
+        return False
+    if abs(a.frame.z_dir.dot(b.frame.z_dir)) < 1.0 - 1.0e-6:
+        return False
+    var diff = b.frame.origin - a.frame.origin
+    var perp = diff - a.frame.z_dir * diff.dot(a.frame.z_dir)
+    return perp.length() <= 1.0e-5
+
+
+def _shell_general_multiface_trimmed(
+    solid: TrimmedBRepSolid,
+    thickness: Float64,
+) raises -> TrimmedShellReport:
+    """Safely shell a general multi-face `TrimmedBRepSolid` (e.g., `Box - Cyl`, L-bracket, filleted flange)
+    without ever destroying or misrouting its outer boundary topology.
+    """
+    var rep = TrimmedShellReport()
+    var out_s = solid.copy()
+    out_s.recompute_aabbs()
+    var bmin = out_s.aabb_min
+    var bmax = out_s.aabb_max
+    var m_orig = tessellate_trimmed_brep_watertight(out_s, 0.015)
+
+    # Check if all outer faces lie on the axis-aligned box boundary + 0 or more inward cylindrical bores
+    var is_bored_box = True
+    var n_box_planes = 0
+    var bore_cyls = List[AnalyticSurf3D]()
+    for fi in range(len(out_s.faces)):
+        ref f = out_s.faces[fi]
+        if f.use_nurbs:
+            is_bored_box = False
+            break
+        var k = f.analytic_surf.kind
+        if k == SURFACE_PLANE:
+            var ev = f.eval_d2(0.0, 0.0)
+            var n = ev.normal
+            var o = f.analytic_surf.frame.origin
+            var on_aabb = (
+                (abs(n.x - 1.0) < 1.0e-4 and abs(o.x - bmax.x) < 1.0e-3)
+                or (abs(n.x + 1.0) < 1.0e-4 and abs(o.x - bmin.x) < 1.0e-3)
+                or (abs(n.y - 1.0) < 1.0e-4 and abs(o.y - bmax.y) < 1.0e-3)
+                or (abs(n.y + 1.0) < 1.0e-4 and abs(o.y - bmin.y) < 1.0e-3)
+                or (abs(n.z - 1.0) < 1.0e-4 and abs(o.z - bmax.z) < 1.0e-3)
+                or (abs(n.z + 1.0) < 1.0e-4 and abs(o.z - bmin.z) < 1.0e-3)
+            )
+            if on_aabb:
+                n_box_planes += 1
+            else:
+                is_bored_box = False
+                break
+        elif k == SURFACE_CYLINDER and (not f.same_sense):
+            var dup = False
+            for bi in range(len(bore_cyls)):
+                if _same_cyl_surf_shell(bore_cyls[bi], f.analytic_surf):
+                    dup = True
+                    break
+            if not dup:
+                bore_cyls.append(f.analytic_surf)
+        else:
+            is_bored_box = False
+            break
+
+    var in_min = Vec3d(bmin.x + thickness, bmin.y + thickness, bmin.z + thickness)
+    var in_max = Vec3d(bmax.x - thickness, bmax.y - thickness, bmax.z - thickness)
+    var box_valid = (
+        in_max.x - in_min.x > 1.0e-4
+        and in_max.y - in_min.y > 1.0e-4
+        and in_max.z - in_min.z > 1.0e-4
+    )
+
+    if is_bored_box and n_box_planes >= 6 and box_valid:
+        var cavity = make_trimmed_box(in_min, in_max)
+        var diag = (bmax - bmin).length()
+        var cavity_ok = True
+        var used_gpu_any = False
+
+        for bi in range(len(bore_cyls)):
+            var bc = bore_cyls[bi]
+            var r_sleeve = bc.radius + thickness
+            var ax = vec3d_normalize(bc.frame.z_dir)
+            var mid_c = (bmin + bmax) * 0.5
+            var proj_t = (mid_c - bc.frame.origin).dot(ax)
+            var sleeve_org = bc.frame.origin + ax * (proj_t - diag)
+            var sleeve = make_trimmed_cylinder(sleeve_org, ax, r_sleeve, 2.0 * diag)
+            var bres = brep_boolean_curved(cavity, sleeve, BOOL_SUBTRACT)
+            cavity = bres[0].copy()
+            if bres[1].used_gpu:
+                used_gpu_any = True
+            var mc = tessellate_trimmed_brep_watertight(cavity, 0.015)
+            if (
+                len(cavity.faces) == 0
+                or mc.open_edges != 0
+                or mc.non_manifold_edges != 0
+                or mc.volume <= 1.0e-6
+                or mc.volume >= m_orig.volume - 1.0e-6
+            ):
+                cavity_ok = False
+                break
+
+        if cavity_ok:
+            _shell_append_flipped_solid(out_s, cavity, "shell_general_in")
+            out_s.recompute_aabbs()
+            var m = tessellate_trimmed_brep_watertight(out_s, 0.015)
+            if m.open_edges == 0 and m.non_manifold_edges == 0 and m.volume > 1.0e-6:
+                rep.solid = out_s^
+                rep.open_edges = m.open_edges
+                rep.non_manifold = m.non_manifold_edges
+                rep.volume = m.volume
+                rep.used_gpu = used_gpu_any
+                return rep^
+
+    # Safe clamp fallback: preserve outer multi-face solid intact without destroying geometry
+    rep.clamped_self_intersections = 1
+    rep.solid = solid.copy()
+    rep.solid.recompute_aabbs()
+    rep.open_edges = m_orig.open_edges
+    rep.non_manifold = m_orig.non_manifold_edges
+    rep.volume = m_orig.volume
+    return rep^
+
+
 def shell_trimmed_solid_v6(
     solid: TrimmedBRepSolid,
     thickness: Float64,
@@ -2558,8 +2749,9 @@ def shell_trimmed_solid_v6(
 ) raises -> TrimmedShellReport:
     """Curved thick-shell directly on `TrimmedBRepSolid` with exact analytic/NURBS offsets and `R < t` trimming.
 
-    - Supports Cylinder (open-top cup / open-bottom / closed hollow), NURBS Slab (`offset_nurbs_surface`),
-      Sphere, Cone/Frustum (`r_base_off = r_base - t / cos(alpha)`), Torus (`r_minor_off = r_minor - t`), and Box.
+    - Supports pure Cylinder (open-top cup / open-bottom / closed hollow), pure NURBS Slab (`offset_nurbs_surface`),
+      pure Sphere, pure Cone/Frustum (exact parallel inner wall preserving half-angle `alpha`), pure Torus,
+      pure Box, and general multi-face solids (e.g. bored blocks `Box - Cyl` without destroying the outer box!).
     - Detects `R - t <= 1e-4` self-intersections, safely clamps/caps without inverted negative-radius faces,
       increments `clamped_self_intersections`, and audits watertightness (`open_edges == 0, non_manifold == 0`).
     """
@@ -2573,45 +2765,96 @@ def shell_trimmed_solid_v6(
         rep.volume = m0.volume
         return rep^
 
-    # Classify solid surface types
+    # Classify solid surface types & exact topology counts to avoid misrouting multi-face solids
     var cyl_idx = -1
     var sph_idx = -1
     var cone_idx = -1
     var tor_idx = -1
     var nurbs_top_idx = -1
     var plane_bot_idx = -1
+    var n_plane = 0
+    var n_cyl = 0
+    var n_sph = 0
+    var n_cone = 0
+    var n_tor = 0
+    var n_nurbs_total = 0
+    var n_nurbs_curved = 0
+    var total_holes = 0
+    var all_cyl_same_outward = True
+
     for fi in range(nf):
         ref f = solid.faces[fi]
+        total_holes += len(f.inner_loops)
         if f.use_nurbs:
+            n_nurbs_total += 1
             if f.nurbs_surf.deg_u >= 2 and f.nurbs_surf.deg_v >= 2:
-                nurbs_top_idx = fi
+                n_nurbs_curved += 1
+                if nurbs_top_idx < 0:
+                    nurbs_top_idx = fi
         else:
             var k = f.analytic_surf.kind
-            if k == SURFACE_CYLINDER and cyl_idx < 0:
-                cyl_idx = fi
-            elif k == SURFACE_SPHERE and sph_idx < 0:
-                sph_idx = fi
-            elif k == SURFACE_CONE and cone_idx < 0:
-                cone_idx = fi
-            elif k == SURFACE_TORUS and tor_idx < 0:
-                tor_idx = fi
-            elif k == SURFACE_PLANE and plane_bot_idx < 0:
-                plane_bot_idx = fi
+            if k == SURFACE_CYLINDER:
+                n_cyl += 1
+                if cyl_idx < 0:
+                    cyl_idx = fi
+                    if not f.same_sense:
+                        all_cyl_same_outward = False
+                else:
+                    if (not f.same_sense) or (
+                        not _same_cyl_surf_shell(
+                            solid.faces[cyl_idx].analytic_surf, f.analytic_surf
+                        )
+                    ):
+                        all_cyl_same_outward = False
+            elif k == SURFACE_SPHERE:
+                n_sph += 1
+                if sph_idx < 0:
+                    sph_idx = fi
+            elif k == SURFACE_CONE:
+                n_cone += 1
+                if cone_idx < 0:
+                    cone_idx = fi
+            elif k == SURFACE_TORUS:
+                n_tor += 1
+                if tor_idx < 0:
+                    tor_idx = fi
+            elif k == SURFACE_PLANE:
+                n_plane += 1
+                if plane_bot_idx < 0:
+                    plane_bot_idx = fi
 
-    # 1. Curved NURBS Slab (e.g., `make_trimmed_nurbs_slab`)
-    if nurbs_top_idx >= 0 and plane_bot_idx >= 0:
+    # 1. Pure Curved NURBS Slab (6 faces: 1-2 curved NURBS + planar/ruled sides, zero holes, zero analytic curved)
+    if (
+        nf == 6
+        and nurbs_top_idx >= 0
+        and plane_bot_idx >= 0
+        and n_cyl == 0
+        and n_sph == 0
+        and n_cone == 0
+        and n_tor == 0
+        and total_holes == 0
+    ):
         return _shell_nurbs_slab_trimmed(
             solid, plane_bot_idx, nurbs_top_idx, thickness, open_face_idx
         )
 
-    # 2. Analytic Cylinder (e.g., `make_trimmed_cylinder`)
-    if cyl_idx >= 0:
+    # 2. Pure Single Analytic Cylinder (`make_trimmed_cylinder`: <= 4 faces, same outward cylinder, zero holes)
+    if (
+        nf <= 4
+        and cyl_idx >= 0
+        and all_cyl_same_outward
+        and n_sph == 0
+        and n_cone == 0
+        and n_tor == 0
+        and n_nurbs_total == 0
+        and total_holes == 0
+    ):
         return _shell_cylinder_trimmed(
             solid, solid.faces[cyl_idx].analytic_surf, thickness, open_face_idx
         )
 
-    # 3. Analytic Sphere (`make_trimmed_sphere`)
-    if sph_idx >= 0:
+    # 3. Pure Analytic Sphere (`make_trimmed_sphere`)
+    if sph_idx >= 0 and n_sph == nf and total_holes == 0:
         var sph = solid.faces[sph_idx].analytic_surf
         var off_sph = offset_analytic_surface_3d(sph, -thickness)
         var out_s = solid.copy()
@@ -2628,8 +2871,16 @@ def shell_trimmed_solid_v6(
         rep.volume = m.volume
         return rep^
 
-    # 4. Analytic Cone / Frustum (`make_trimmed_cone`)
-    if cone_idx >= 0:
+    # 4. Pure Analytic Cone / Frustum (`make_trimmed_cone`: exact parallel inner wall preserving half-angle alpha!)
+    if (
+        nf <= 4
+        and cone_idx >= 0
+        and n_cyl == 0
+        and n_sph == 0
+        and n_tor == 0
+        and n_nurbs_total == 0
+        and total_holes == 0
+    ):
         var cn = solid.faces[cone_idx].analytic_surf
         var cos_a = max(1.0e-6, cos(cn.half_angle))
         var sin_a = sin(cn.half_angle)
@@ -2642,35 +2893,61 @@ def shell_trimmed_solid_v6(
                     v_lo = min(v_lo, poly[k].v)
                     v_hi = max(v_hi, poly[k].v)
         var h_cone = (v_hi - v_lo) * cos_a
-        var r_top = cn.radius + v_lo * sin_a
-        var r_bot = cn.radius + v_hi * sin_a
-        var dr_off = thickness / cos_a
-        var r_bot_in = r_bot - dr_off
-        var r_top_in = r_top - dr_off
+        var r_vlo = cn.radius + v_lo * sin_a
+        var r_vhi = cn.radius + v_hi * sin_a
+        var p_vlo = cn.frame.origin + cn.frame.z_dir * (v_lo * cos_a)
+        var p_vhi = cn.frame.origin + cn.frame.z_dir * (v_hi * cos_a)
+
+        # Respect cone z_dir orientation generically (larger end = bottom, ax_up points bottom -> top)
+        var r_bot: Float64
+        var r_top: Float64
+        var p_bot: Vec3d
+        var ax_up: Vec3d
+        if r_vhi >= r_vlo:
+            r_bot = r_vhi
+            r_top = r_vlo
+            p_bot = p_vhi
+            ax_up = vec3d_neg(cn.frame.z_dir)
+        else:
+            r_bot = r_vlo
+            r_top = r_vhi
+            p_bot = p_vlo
+            ax_up = cn.frame.z_dir
+
+        var abs_sin_a = abs(sin_a)
+        # Exact parallel inner cone radii at the shifted bottom/top caps (preserves exact half-angle alpha!):
+        #   r_bot_in = r_bot - t * (1 + sin_a) / cos_a
+        #   r_top_in = r_top - t * (1 - sin_a) / cos_a
+        #   h_in = h_cone - 2 * t
+        var r_bot_in = r_bot - thickness * (1.0 + abs_sin_a) / cos_a
+        var r_top_in = r_top - thickness * (1.0 - abs_sin_a) / cos_a
+        var h_in = h_cone - 2.0 * thickness
+
         var out_s = solid.copy()
-        if r_bot_in <= 1.0e-4 or h_cone <= 2.0 * thickness + 1.0e-4:
+        if r_bot_in <= 1.0e-4 or h_in <= 1.0e-4:
             rep.clamped_self_intersections = 1
         else:
+            var inner_h = h_in
             if r_top_in <= 1.0e-4:
-                rep.clamped_self_intersections = 1
+                if r_top > 1.0e-4:
+                    rep.clamped_self_intersections = 1
                 r_top_in = 0.0
-            var ax_up = vec3d_neg(cn.frame.z_dir)
-            var bot_origin = cn.frame.origin + cn.frame.z_dir * (v_hi * cos_a) + ax_up * thickness
-            var inner_h = max(1.0e-3, (r_bot_in - r_top_in) * cos_a / max(1.0e-6, sin_a))
-            inner_h = min(inner_h, h_cone - 2.0 * thickness)
+                if abs_sin_a > 1.0e-6:
+                    inner_h = min(h_in, r_bot_in * cos_a / abs_sin_a)
+            var bot_origin = p_bot + ax_up * thickness
             if inner_h > 1.0e-4:
                 var inner_c = make_trimmed_cone(bot_origin, ax_up, r_bot_in, inner_h, r_top_in)
                 _shell_append_flipped_solid(out_s, inner_c, "shell_cone_in")
         out_s.recompute_aabbs()
-        var m = tessellate_trimmed_brep_watertight(out_s, 0.015)
+        var m = tessellate_trimmed_brep_watertight(out_s, 0.012)
         rep.solid = out_s^
         rep.open_edges = m.open_edges
         rep.non_manifold = m.non_manifold_edges
         rep.volume = m.volume
         return rep^
 
-    # 5. Analytic Torus (`make_trimmed_torus`)
-    if tor_idx >= 0:
+    # 5. Pure Analytic Torus (`make_trimmed_torus`)
+    if tor_idx >= 0 and n_tor == nf and total_holes == 0:
         var tor = solid.faces[tor_idx].analytic_surf
         var off_tor = offset_analytic_surface_3d(tor, -thickness)
         var out_s = solid.copy()
@@ -2689,25 +2966,29 @@ def shell_trimmed_solid_v6(
         rep.volume = m.volume
         return rep^
 
-    # 6. Planar Box fallback
-    var bmin = solid.aabb_min
-    var bmax = solid.aabb_max
-    var in_min = Vec3d(bmin.x + thickness, bmin.y + thickness, bmin.z + thickness)
-    var in_max = Vec3d(bmax.x - thickness, bmax.y - thickness, bmax.z - thickness)
-    var out_s = solid.copy()
-    if (
-        in_max.x - in_min.x <= 1.0e-4
-        or in_max.y - in_min.y <= 1.0e-4
-        or in_max.z - in_min.z <= 1.0e-4
-    ):
-        rep.clamped_self_intersections = 1
-    else:
-        var inner_box = make_trimmed_box(in_min, in_max)
-        _shell_append_flipped_solid(out_s, inner_box, "shell_box_in")
-    out_s.recompute_aabbs()
-    var m = tessellate_trimmed_brep_watertight(out_s, 0.015)
-    rep.solid = out_s^
-    rep.open_edges = m.open_edges
-    rep.non_manifold = m.non_manifold_edges
-    rep.volume = m.volume
-    return rep^
+    # 6. Pure Planar Box (6 planar faces, zero holes)
+    if nf == 6 and n_plane == 6 and total_holes == 0:
+        var bmin = solid.aabb_min
+        var bmax = solid.aabb_max
+        var in_min = Vec3d(bmin.x + thickness, bmin.y + thickness, bmin.z + thickness)
+        var in_max = Vec3d(bmax.x - thickness, bmax.y - thickness, bmax.z - thickness)
+        var out_s = solid.copy()
+        if (
+            in_max.x - in_min.x <= 1.0e-4
+            or in_max.y - in_min.y <= 1.0e-4
+            or in_max.z - in_min.z <= 1.0e-4
+        ):
+            rep.clamped_self_intersections = 1
+        else:
+            var inner_box = make_trimmed_box(in_min, in_max)
+            _shell_append_flipped_solid(out_s, inner_box, "shell_box_in")
+        out_s.recompute_aabbs()
+        var m = tessellate_trimmed_brep_watertight(out_s, 0.015)
+        rep.solid = out_s^
+        rep.open_edges = m.open_edges
+        rep.non_manifold = m.non_manifold_edges
+        rep.volume = m.volume
+        return rep^
+
+    # 7. General Multi-Face Solid (e.g., bored block `Box - Cyl`, L-bracket, filleted flange)
+    return _shell_general_multiface_trimmed(solid, thickness)

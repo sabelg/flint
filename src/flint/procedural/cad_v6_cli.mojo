@@ -26,9 +26,13 @@ from flint.platform.os import read_bytes
 from flint.procedural.brep import BRepFace, NurbsSurface, Vec3d, brep_box
 from flint.procedural.brep_boolean_v6 import (
     BOOL_SUBTRACT,
+    analyze_trimmed_solid_shells,
     brep_boolean_curved,
     make_trimmed_box,
     make_trimmed_cylinder,
+    make_trimmed_pipe_helix,
+    make_trimmed_sphere,
+    make_trimmed_sweep_pipe,
     tessellate_trimmed_brep_watertight,
 )
 from flint.procedural.brep_predicates import orient3d_exact
@@ -51,6 +55,7 @@ from flint.procedural.fillet_rolling_ball import (
     RadiusLaw,
     SpineCurve,
     build_fillet_g2_nurbs,
+    fillet_trimmed_edge_v6,
     march_rolling_ball_fillet,
     measure_continuity_g0_g1_g2,
 )
@@ -59,11 +64,22 @@ from flint.procedural.gcs_solver import (
     GcsSystem,
     Vec3f64,
 )
-from flint.procedural.geom_kernel import AnalyticSurf3D
-from flint.procedural.gregory_blend import solve_spherical_three_corner
+from flint.procedural.geom_kernel import (
+    AnalyticSurf3D,
+    NurbsCurve3D,
+    SURFACE_CYLINDER,
+    SURFACE_PLANE,
+    make_clamped_uniform_knots,
+)
+from flint.procedural.gregory_blend import (
+    shell_trimmed_solid_v6,
+    solve_spherical_three_corner,
+)
 from flint.procedural.hlr_shapefix import (
+    compute_curved_hlr_v6,
     compute_hlr_projection,
     export_hlr_svg,
+    import_commercial_step_assembly_v6,
     import_commercial_step_v6,
     make_hlr_hollow_plate,
     shapefix_heal_solid,
@@ -82,8 +98,10 @@ from flint.procedural.step_ap242 import (
     Ap242Model,
     Ap242PCurve,
     Ap242Pmi,
+    ap242_to_trimmed_brep,
     export_ap242_step,
     import_ap242_step,
+    trimmed_brep_to_ap242,
 )
 
 comptime _CLI_PI: Float64 = 3.14159265358979323846
@@ -297,8 +315,8 @@ def _cmd_fillet_demo() -> String:
     )
 
 
-def _cmd_ap242_demo() -> String:
-    """Run ISO 10303-21 AP242 Trimmed NURBS + STYLED_ITEM + PMI export/import round-trip."""
+def _cmd_ap242_demo() raises -> String:
+    """Run ISO 10303-21 AP242 Trimmed NURBS + STYLED_ITEM + PMI + curved TrimmedBRepSolid round-trip."""
     var model = Ap242Model("FlintV6_AP242_Demo")
 
     var nurbs_face = Ap242Face("freeform_skin", AP242_SURF_NURBS)
@@ -374,6 +392,31 @@ def _cmd_ap242_demo() -> String:
             max_err = max(max_err, max(cp_d, wt_d))
         ok = ok and max_err < 1.0e-9 and rt.faces[0].color.valid
 
+    # Curved TrimmedBRepSolid lossless AP242 round-trip: Box - Cylinder
+    var rt_box = make_trimmed_box(Vec3d(-2.0, -1.5, 0.0), Vec3d(2.0, 1.5, 2.0))
+    var rt_cyl = make_trimmed_cylinder(Vec3d(0.0, 0.0, -0.5), Vec3d(0.0, 0.0, 1.0), 0.75, 3.0)
+    var rt_bool = brep_boolean_curved(rt_box, rt_cyl, BOOL_SUBTRACT)
+    var drilled = rt_bool[0].copy()
+    var drilled_mesh_orig = tessellate_trimmed_brep_watertight(drilled, 0.02)
+    var drilled_ap = trimmed_brep_to_ap242(drilled, "DrilledBlockAP242")
+    var drilled_step = export_ap242_step(drilled_ap, include_comments=True)
+    var drilled_rt_ap = import_ap242_step(drilled_step)
+    var drilled_rt = ap242_to_trimmed_brep(drilled_rt_ap)
+    var drilled_mesh_rt = tessellate_trimmed_brep_watertight(drilled_rt, 0.02)
+    var roundtrip_vol_err = abs(drilled_mesh_rt.volume - drilled_mesh_orig.volume)
+    var roundtrip_open_edges = drilled_mesh_rt.open_edges
+
+    var rt_ok = (
+        drilled_ap.is_closed_shell
+        and drilled_rt_ap.is_closed_shell
+        and len(drilled_rt_ap.faces) == len(drilled.faces)
+        and drilled_mesh_rt.is_watertight
+        and roundtrip_open_edges == 0
+        and drilled_mesh_rt.non_manifold_edges == 0
+        and roundtrip_vol_err < 1.0e-5
+    )
+    ok = ok and rt_ok
+
     var errors = 0 if ok else 1
     return (
         '{"command": "ap242-demo", "bytes": '
@@ -384,6 +427,10 @@ def _cmd_ap242_demo() -> String:
         + String(len(rt.faces))
         + ', "pmis": '
         + String(len(rt.pmis))
+        + ', "roundtrip_vol_err": '
+        + _json_f64(roundtrip_vol_err)
+        + ', "roundtrip_open_edges": '
+        + String(roundtrip_open_edges)
         + ', "errors": '
         + String(errors)
         + ', "ok": '
@@ -910,8 +957,457 @@ def _cmd_step_import(file_path: String = "") -> String:
     )
 
 
+def _builtin_commercial_step_assembly_sample() -> String:
+    """Built-in SolidWorks Imperial 2-body NAUO assembly (Machined_Flange_Block + Locating_Pin_Collar)."""
+    return String(
+        "ISO-10303-21;\n"
+        "HEADER;\n"
+        "FILE_DESCRIPTION(('SolidWorks Imperial Multi-Part Assembly'),'2;1');\n"
+        "FILE_NAME('flange_pin_assy.STEP','2026-12-24T06:55:00',('Flint'),('SolidWorks'),\n"
+        "  'SolidWorks 2025 SP4','SOLIDWORKS 2025','');\n"
+        "FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));\n"
+        "ENDSEC;\n"
+        "DATA;\n"
+        "#10 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI., .METRE.) );\n"
+        "#11 = LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4), #10);\n"
+        "#12 = DIMENSIONAL_EXPONENTS(1., 0., 0., 0., 0., 0., 0.);\n"
+        "#13 = ( CONVERSION_BASED_UNIT('INCH', #11) LENGTH_UNIT() NAMED_UNIT(#12) );\n"
+        "#14 = ( NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($, .RADIAN.) );\n"
+        "#15 = ( NAMED_UNIT(*) SI_UNIT($, .STERADIAN.) SOLID_ANGLE_UNIT() );\n"
+        "#16 = UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-05), #13, 'distance_accuracy_value', '');\n"
+        "#17 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#16))\n"
+        "        GLOBAL_UNIT_ASSIGNED_CONTEXT((#13, #14, #15)) REPRESENTATION_CONTEXT('3D', 'Imperial Inch Context') );\n"
+        "#18 = ( GEOMETRIC_REPRESENTATION_CONTEXT(2) PARAMETRIC_REPRESENTATION_CONTEXT() REPRESENTATION_CONTEXT('2D', '') );\n"
+        "#100 = APPLICATION_CONTEXT('automotive design');\n"
+        "#101 = PRODUCT_CONTEXT('', #100, 'mechanical');\n"
+        "#102 = PRODUCT('ASM-100', 'Flange_Pin_Assy', '', (#101));\n"
+        "#103 = PRODUCT_DEFINITION_FORMATION('1', '', #102);\n"
+        "#104 = PRODUCT_DEFINITION_CONTEXT('part definition', #100, 'design');\n"
+        "#105 = PRODUCT_DEFINITION('design', '', #103, #104);\n"
+        "#110 = PRODUCT('PRT-201', 'Machined_Flange_Block', '', (#101));\n"
+        "#111 = PRODUCT_DEFINITION_FORMATION('1', '', #110);\n"
+        "#112 = PRODUCT_DEFINITION('design', '', #111, #104);\n"
+        "#113 = PRODUCT_DEFINITION_SHAPE('', '', #112);\n"
+        "#120 = PRODUCT('PRT-202', 'Locating_Pin_Collar', '', (#101));\n"
+        "#121 = PRODUCT_DEFINITION_FORMATION('1', '', #120);\n"
+        "#122 = PRODUCT_DEFINITION('design', '', #121, #104);\n"
+        "#123 = PRODUCT_DEFINITION_SHAPE('', '', #122);\n"
+        "#200 = CARTESIAN_POINT('Origin', (0., 0., 0.));\n"
+        "#201 = DIRECTION('PosZ', (0., 0., 1.));\n"
+        "#202 = DIRECTION('PosX', (1., 0., 0.));\n"
+        "#203 = DIRECTION('PosY', (0., 1., 0.));\n"
+        "#204 = AXIS2_PLACEMENT_3D('RootFrame', #200, #201, #202);\n"
+        "#205 = CARTESIAN_POINT('FlangeOrigin', (2., 1., 0.5));\n"
+        "#206 = AXIS2_PLACEMENT_3D('FlangePlace', #205, #201, #203);\n"
+        "#207 = CARTESIAN_POINT('PinOrigin', (8., 2., 0.));\n"
+        "#208 = AXIS2_PLACEMENT_3D('PinPlace', #207, #201, #202);\n"
+        "#209 = DIRECTION('NegZ', (0., 0., -1.));\n"
+        "#210 = DIRECTION('NegX', (-1., 0., 0.));\n"
+        "#211 = DIRECTION('NegY', (0., -1., 0.));\n"
+        "#300 = CARTESIAN_POINT('B000', (0., 0., 0.));\n"
+        "#301 = CARTESIAN_POINT('B100', (4., 0., 0.));\n"
+        "#302 = CARTESIAN_POINT('B110', (4., 3., 0.));\n"
+        "#303 = CARTESIAN_POINT('B010', (0., 3., 0.));\n"
+        "#304 = CARTESIAN_POINT('T001', (0., 0., 2.));\n"
+        "#305 = CARTESIAN_POINT('T101', (4., 0., 2.));\n"
+        "#306 = CARTESIAN_POINT('T111', (4., 3., 2.));\n"
+        "#307 = CARTESIAN_POINT('T011', (0., 3., 2.));\n"
+        "#310 = VERTEX_POINT('V0', #300); #311 = VERTEX_POINT('V1', #301);\n"
+        "#312 = VERTEX_POINT('V2', #302); #313 = VERTEX_POINT('V3', #303);\n"
+        "#314 = VERTEX_POINT('V4', #304); #315 = VERTEX_POINT('V5', #305);\n"
+        "#316 = VERTEX_POINT('V6', #306); #317 = VERTEX_POINT('V7', #307);\n"
+        "#320 = CARTESIAN_POINT('', (0., 1.5, 2.));\n"
+        "#321 = CARTESIAN_POINT('', (2., 0., 2.));\n"
+        "#322 = CARTESIAN_POINT('', (2., 1.5, 2.));\n"
+        "#323 = CARTESIAN_POINT('', (2., 3., 2.));\n"
+        "#324 = CARTESIAN_POINT('', (4., 1.5, 2.));\n"
+        "#325 = ( BOUNDED_SURFACE()\n"
+        "         B_SPLINE_SURFACE(2, 2, ((#304, #320, #307), (#321, #322, #323), (#305, #324, #306)), .PLANE_SURF., .F., .F., .F.)\n"
+        "         B_SPLINE_SURFACE_WITH_KNOTS((3, 3), (3, 3), (0., 1.), (0., 1.), .PIECEWISE_BEZIER_KNOTS.)\n"
+        "         GEOMETRIC_REPRESENTATION_ITEM()\n"
+        "         RATIONAL_B_SPLINE_SURFACE(((1., 0.707106781186548, 1.), (0.707106781186548, 0.5, 0.707106781186548), (1., 0.707106781186548, 1.)))\n"
+        "         REPRESENTATION_ITEM('Top_Rational_NURBS_Deck') SURFACE() );\n"
+        "#330 = AXIS2_PLACEMENT_3D('PlBot', #300, #209, #203); #331 = PLANE('BotPlane', #330);\n"
+        "#332 = AXIS2_PLACEMENT_3D('PlFront', #300, #211, #202); #333 = PLANE('FrontPlane', #332);\n"
+        "#334 = AXIS2_PLACEMENT_3D('PlRight', #301, #202, #203); #335 = PLANE('RightPlane', #334);\n"
+        "#336 = AXIS2_PLACEMENT_3D('PlBack', #303, #203, #201); #337 = PLANE('BackPlane', #336);\n"
+        "#338 = AXIS2_PLACEMENT_3D('PlLeft', #300, #210, #201); #339 = PLANE('LeftPlane', #338);\n"
+        "#340 = VECTOR('', #202, 4.); #341 = VECTOR('', #203, 3.);\n"
+        "#342 = VECTOR('', #210, 4.); #343 = VECTOR('', #211, 3.); #344 = VECTOR('', #201, 2.);\n"
+        "#350 = LINE('LB0', #300, #340); #351 = LINE('LB1', #301, #341);\n"
+        "#352 = LINE('LB2', #302, #342); #353 = LINE('LB3', #303, #343);\n"
+        "#354 = LINE('LT0', #304, #340); #355 = LINE('LT1', #305, #341);\n"
+        "#356 = LINE('LT2', #306, #342); #357 = LINE('LT3', #307, #343);\n"
+        "#358 = LINE('LV0', #300, #344); #359 = LINE('LV1', #301, #344);\n"
+        "#360 = LINE('LV2', #302, #344); #361 = LINE('LV3', #303, #344);\n"
+        "#370 = CARTESIAN_POINT('', (0., 0.)); #371 = CARTESIAN_POINT('', (1., 0.));\n"
+        "#372 = CARTESIAN_POINT('', (1., 1.)); #373 = CARTESIAN_POINT('', (0., 1.));\n"
+        "#374 = DIRECTION('', (1., 0.)); #375 = DIRECTION('', (0., 1.));\n"
+        "#376 = DIRECTION('', (-1., 0.)); #377 = DIRECTION('', (0., -1.));\n"
+        "#378 = VECTOR('', #374, 1.); #379 = VECTOR('', #375, 1.);\n"
+        "#380 = VECTOR('', #376, 1.); #381 = VECTOR('', #377, 1.);\n"
+        "#382 = LINE('PC2D_T0', #370, #378); #383 = DEFINITIONAL_REPRESENTATION('', (#382), #18);\n"
+        "#384 = PCURVE('PC_T0', #325, #383); #385 = SURFACE_CURVE('SC_T0', #354, (#384), .PCURVE_S1.);\n"
+        "#386 = LINE('PC2D_T1', #371, #379); #387 = DEFINITIONAL_REPRESENTATION('', (#386), #18);\n"
+        "#388 = PCURVE('PC_T1', #325, #387); #389 = SURFACE_CURVE('SC_T1', #355, (#388), .PCURVE_S1.);\n"
+        "#390 = LINE('PC2D_T2', #372, #380); #391 = DEFINITIONAL_REPRESENTATION('', (#390), #18);\n"
+        "#392 = PCURVE('PC_T2', #325, #391); #393 = SURFACE_CURVE('SC_T2', #356, (#392), .PCURVE_S1.);\n"
+        "#394 = LINE('PC2D_T3', #373, #381); #395 = DEFINITIONAL_REPRESENTATION('', (#394), #18);\n"
+        "#396 = PCURVE('PC_T3', #325, #395); #397 = SURFACE_CURVE('SC_T3', #357, (#396), .PCURVE_S1.);\n"
+        "#400 = EDGE_CURVE('EB0', #310, #311, #350, .T.); #401 = EDGE_CURVE('EB1', #311, #312, #351, .T.);\n"
+        "#402 = EDGE_CURVE('EB2', #312, #313, #352, .T.); #403 = EDGE_CURVE('EB3', #313, #310, #353, .T.);\n"
+        "#404 = EDGE_CURVE('ET0', #314, #315, #385, .T.); #405 = EDGE_CURVE('ET1', #315, #316, #389, .T.);\n"
+        "#406 = EDGE_CURVE('ET2', #316, #317, #393, .T.); #407 = EDGE_CURVE('ET3', #317, #314, #397, .T.);\n"
+        "#408 = EDGE_CURVE('EV0', #310, #314, #358, .T.); #409 = EDGE_CURVE('EV1', #311, #315, #359, .T.);\n"
+        "#410 = EDGE_CURVE('EV2', #312, #316, #360, .T.); #411 = EDGE_CURVE('EV3', #313, #317, #361, .T.);\n"
+        "#420 = ORIENTED_EDGE('', *, *, #403, .F.); #421 = ORIENTED_EDGE('', *, *, #402, .F.);\n"
+        "#422 = ORIENTED_EDGE('', *, *, #401, .F.); #423 = ORIENTED_EDGE('', *, *, #400, .F.);\n"
+        "#424 = EDGE_LOOP('', (#420, #421, #422, #423)); #425 = FACE_OUTER_BOUND('', #424, .T.);\n"
+        "#426 = ADVANCED_FACE('FlangeBot', (#425), #331, .T.);\n"
+        "#430 = ORIENTED_EDGE('', *, *, #404, .T.); #431 = ORIENTED_EDGE('', *, *, #405, .T.);\n"
+        "#432 = ORIENTED_EDGE('', *, *, #406, .T.); #433 = ORIENTED_EDGE('', *, *, #407, .T.);\n"
+        "#434 = EDGE_LOOP('', (#430, #431, #432, #433)); #435 = FACE_OUTER_BOUND('', #434, .T.);\n"
+        "#436 = ADVANCED_FACE('FlangeTopNURBS', (#435), #325, .T.);\n"
+        "#440 = ORIENTED_EDGE('', *, *, #400, .T.); #441 = ORIENTED_EDGE('', *, *, #409, .T.);\n"
+        "#442 = ORIENTED_EDGE('', *, *, #404, .F.); #443 = ORIENTED_EDGE('', *, *, #408, .F.);\n"
+        "#444 = EDGE_LOOP('', (#440, #441, #442, #443)); #445 = FACE_OUTER_BOUND('', #444, .T.);\n"
+        "#446 = ADVANCED_FACE('FlangeFront', (#445), #333, .T.);\n"
+        "#450 = ORIENTED_EDGE('', *, *, #401, .T.); #451 = ORIENTED_EDGE('', *, *, #410, .T.);\n"
+        "#452 = ORIENTED_EDGE('', *, *, #405, .F.); #453 = ORIENTED_EDGE('', *, *, #409, .F.);\n"
+        "#454 = EDGE_LOOP('', (#450, #451, #452, #453)); #455 = FACE_OUTER_BOUND('', #454, .T.);\n"
+        "#456 = ADVANCED_FACE('FlangeRight', (#455), #335, .T.);\n"
+        "#460 = ORIENTED_EDGE('', *, *, #402, .T.); #461 = ORIENTED_EDGE('', *, *, #411, .T.);\n"
+        "#462 = ORIENTED_EDGE('', *, *, #406, .F.); #463 = ORIENTED_EDGE('', *, *, #410, .F.);\n"
+        "#464 = EDGE_LOOP('', (#460, #461, #462, #463)); #465 = FACE_OUTER_BOUND('', #464, .T.);\n"
+        "#466 = ADVANCED_FACE('FlangeBack', (#465), #337, .T.);\n"
+        "#470 = ORIENTED_EDGE('', *, *, #403, .T.); #471 = ORIENTED_EDGE('', *, *, #408, .T.);\n"
+        "#472 = ORIENTED_EDGE('', *, *, #407, .F.); #473 = ORIENTED_EDGE('', *, *, #411, .F.);\n"
+        "#474 = EDGE_LOOP('', (#470, #471, #472, #473)); #475 = FACE_OUTER_BOUND('', #474, .T.);\n"
+        "#476 = ADVANCED_FACE('FlangeLeft', (#475), #339, .T.);\n"
+        "#489 = CLOSED_SHELL('FlangeShell', (#426, #436, #446, #456, #466, #476));\n"
+        "#490 = MANIFOLD_SOLID_BREP('Machined_Flange_Solid', #489);\n"
+        "#491 = ADVANCED_BREP_SHAPE_REPRESENTATION('Flange_Rep', (#490, #204), #17);\n"
+        "#492 = SHAPE_DEFINITION_REPRESENTATION(#113, #491);\n"
+        "#600 = CARTESIAN_POINT('PinBotC', (0., 0., 0.)); #601 = CARTESIAN_POINT('PinTopC', (0., 0., 3.));\n"
+        "#602 = CARTESIAN_POINT('PinBotSeam', (0.75, 0., 0.)); #603 = CARTESIAN_POINT('PinTopSeam', (0.75, 0., 3.));\n"
+        "#604 = VERTEX_POINT('PV0', #602); #605 = VERTEX_POINT('PV1', #603);\n"
+        "#606 = AXIS2_PLACEMENT_3D('PinCylAx', #600, #201, #202);\n"
+        "#607 = AXIS2_PLACEMENT_3D('PinTopAx', #601, #201, #202);\n"
+        "#608 = AXIS2_PLACEMENT_3D('PinBotOutAx', #600, #209, #202);\n"
+        "#609 = CYLINDRICAL_SURFACE('PinWallSurf', #606, 0.75);\n"
+        "#610 = PLANE('PinTopPlane', #607); #611 = PLANE('PinBotPlane', #608);\n"
+        "#612 = CIRCLE('PinBotCirc', #606, 0.75); #613 = CIRCLE('PinTopCirc', #607, 0.75);\n"
+        "#614 = EDGE_CURVE('PinBotEdge', #604, #604, #612, .T.);\n"
+        "#615 = EDGE_CURVE('PinTopEdge', #605, #605, #613, .T.);\n"
+        "#616 = ORIENTED_EDGE('', *, *, #614, .T.); #617 = ORIENTED_EDGE('', *, *, #615, .T.);\n"
+        "#618 = ORIENTED_EDGE('', *, *, #614, .F.);\n"
+        "#619 = EDGE_LOOP('', (#616)); #620 = FACE_OUTER_BOUND('', #619, .T.);\n"
+        "#621 = EDGE_LOOP('', (#617)); #622 = FACE_BOUND('', #621, .T.);\n"
+        "#623 = ADVANCED_FACE('PinWall', (#620, #622), #609, .T.);\n"
+        "#624 = EDGE_LOOP('', (#617)); #625 = FACE_OUTER_BOUND('', #624, .T.);\n"
+        "#626 = ADVANCED_FACE('PinTopCap', (#625), #610, .T.);\n"
+        "#627 = EDGE_LOOP('', (#618)); #628 = FACE_OUTER_BOUND('', #627, .T.);\n"
+        "#629 = ADVANCED_FACE('PinBotCap', (#628), #611, .T.);\n"
+        "#689 = CLOSED_SHELL('PinShell', (#623, #626, #629));\n"
+        "#690 = MANIFOLD_SOLID_BREP('Locating_Pin_Solid', #689);\n"
+        "#691 = ADVANCED_BREP_SHAPE_REPRESENTATION('Pin_Rep', (#690, #204), #17);\n"
+        "#692 = SHAPE_DEFINITION_REPRESENTATION(#123, #691);\n"
+        "#699 = SHAPE_REPRESENTATION('TopAssy_Rep', (#204, #206, #208), #17);\n"
+        "#700 = NEXT_ASSEMBLY_USAGE_OCCURRENCE('1', 'Machined_Flange_Block-1', '', #105, #112, $);\n"
+        "#701 = PRODUCT_DEFINITION_SHAPE('', '', #700);\n"
+        "#702 = ITEM_DEFINED_TRANSFORMATION('', '', #204, #206);\n"
+        "#703 = ( REPRESENTATION_RELATIONSHIP('', '', #491, #699)\n"
+        "         REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#702) SHAPE_REPRESENTATION_RELATIONSHIP() );\n"
+        "#704 = CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#703, #701);\n"
+        "#710 = NEXT_ASSEMBLY_USAGE_OCCURRENCE('2', 'Locating_Pin_Collar-1', '', #105, #122, $);\n"
+        "#711 = PRODUCT_DEFINITION_SHAPE('', '', #710);\n"
+        "#712 = ITEM_DEFINED_TRANSFORMATION('', '', #204, #208);\n"
+        "#713 = ( REPRESENTATION_RELATIONSHIP('', '', #691, #699)\n"
+        "         REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#712) SHAPE_REPRESENTATION_RELATIONSHIP() );\n"
+        "#714 = CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#713, #711);\n"
+        "#800 = COLOUR_RGB('MachinedSteelBlue', 0.20, 0.45, 0.78);\n"
+        "#801 = FILL_AREA_STYLE_COLOUR('', #800); #802 = FILL_AREA_STYLE('', (#801));\n"
+        "#803 = SURFACE_STYLE_FILL_AREA(#802); #804 = SURFACE_SIDE_STYLE('', (#803));\n"
+        "#805 = SURFACE_STYLE_USAGE(.BOTH., #804); #806 = PRESENTATION_STYLE_ASSIGNMENT((#805));\n"
+        "#807 = STYLED_ITEM('FlangeStyle', (#806), #490);\n"
+        "#810 = COLOUR_RGB('BrassGold', 0.85, 0.68, 0.22);\n"
+        "#811 = FILL_AREA_STYLE_COLOUR('', #810); #812 = FILL_AREA_STYLE('', (#811));\n"
+        "#813 = SURFACE_STYLE_FILL_AREA(#812); #814 = SURFACE_SIDE_STYLE('', (#813));\n"
+        "#815 = SURFACE_STYLE_USAGE(.BOTH., #814); #816 = PRESENTATION_STYLE_ASSIGNMENT((#815));\n"
+        "#817 = STYLED_ITEM('PinStyle', (#816), #690);\n"
+        "ENDSEC;\n"
+        "END-ISO-10303-21;\n"
+    )
+
+
+def _cmd_sweep_demo() -> String:
+    """Run Bishop RMF S-bend sweep pipe (`make_trimmed_sweep_pipe`) + 3D helix (`make_trimmed_pipe_helix`)."""
+    var ctrl = List[Vec3d]()
+    ctrl.append(Vec3d(0.0, 0.0, -2.0))
+    ctrl.append(Vec3d(0.55, 0.35, -0.7))
+    ctrl.append(Vec3d(-0.55, -0.35, 0.7))
+    ctrl.append(Vec3d(0.0, 0.0, 2.0))
+    var knots = make_clamped_uniform_knots(4, 3)
+    var s_spine = NurbsCurve3D.from_points(3, knots, ctrl)
+
+    var s_pipe = make_trimmed_sweep_pipe(s_spine, 0.30, 24)
+    var m_pipe = tessellate_trimmed_brep_watertight(s_pipe, 0.008)
+
+    var helix = make_trimmed_pipe_helix(1.0, 0.9, 1.5, 0.18)
+    var m_helix = tessellate_trimmed_brep_watertight(helix, 0.008)
+
+    var open_edges = m_pipe.open_edges + m_helix.open_edges
+    var non_manifold = m_pipe.non_manifold_edges + m_helix.non_manifold_edges
+    var ok = (
+        m_pipe.is_watertight
+        and m_helix.is_watertight
+        and open_edges == 0
+        and non_manifold == 0
+        and m_pipe.volume > 1.0
+        and m_helix.volume > 0.5
+    )
+    var errors = 0 if ok else 1
+    return (
+        '{"command": "sweep-demo", "open_edges": '
+        + String(open_edges)
+        + ', "non_manifold": '
+        + String(non_manifold)
+        + ', "pipe_vol": '
+        + _json_f64(m_pipe.volume)
+        + ', "helix_vol": '
+        + _json_f64(m_helix.volume)
+        + ', "errors": '
+        + String(errors)
+        + ', "ok": '
+        + _json_bool(ok)
+        + "}"
+    )
+
+
+def _cmd_fillet_solid_demo() raises -> String:
+    """Run curved-edge G2 rolling-ball fillet (`fillet_trimmed_edge_v6`) on Plane-Cylinder bore rim."""
+    var box = make_trimmed_box(Vec3d(-1.0, -1.0, -1.0), Vec3d(1.0, 1.0, 1.0))
+    var bore_cyl = make_trimmed_cylinder(Vec3d(0.0, 0.0, -1.5), Vec3d(0.0, 0.0, 1.0), 0.4, 3.0)
+    var bool_bore = brep_boolean_curved(box, bore_cyl, BOOL_SUBTRACT)
+    var flange = bool_bore[0].copy()
+
+    var top_plane_idx = -1
+    var bore_face_idx = -1
+    for fi in range(len(flange.faces)):
+        ref f = flange.faces[fi]
+        if f.use_nurbs:
+            continue
+        if f.analytic_surf.kind == SURFACE_PLANE and abs(f.analytic_surf.frame.origin.z - 1.0) < 1.0e-4:
+            if f.eval_d2(0.0, 0.0).normal.z > 0.9:
+                top_plane_idx = fi
+        elif f.analytic_surf.kind == SURFACE_CYLINDER and bore_face_idx < 0:
+            bore_face_idx = fi
+
+    var rep = fillet_trimmed_edge_v6(flange, top_plane_idx, bore_face_idx, 0.15, 49, 9)
+    var ok = (
+        top_plane_idx >= 0
+        and bore_face_idx >= 0
+        and rep.open_edges == 0
+        and rep.non_manifold == 0
+        and rep.max_g0 < 1.0e-9
+        and rep.max_g1_deg < 1.0e-4
+        and rep.max_g2_pct < 0.01
+        and rep.volume > 0.0
+    )
+    var errors = 0 if ok else 1
+    return (
+        '{"command": "fillet-solid-demo", "used_gpu": '
+        + _json_bool(rep.used_gpu)
+        + ', "max_g2_pct": '
+        + _json_f64(rep.max_g2_pct)
+        + ', "open_edges": '
+        + String(rep.open_edges)
+        + ', "non_manifold": '
+        + String(rep.non_manifold)
+        + ', "volume": '
+        + _json_f64(rep.volume)
+        + ', "errors": '
+        + String(errors)
+        + ', "ok": '
+        + _json_bool(ok)
+        + "}"
+    )
+
+
+def _cmd_shell_solid_demo() raises -> String:
+    """Run curved thick-shell (`shell_trimmed_solid_v6`) on open-top Cylinder cup."""
+    var cyl = make_trimmed_cylinder(Vec3d(0.0, 0.0, 0.0), Vec3d(0.0, 0.0, 1.0), 1.0, 2.0)
+    var rep = shell_trimmed_solid_v6(cyl, 0.2, 2)
+    var expected_vol = _CLI_PI * (1.0 * 1.0 * 2.0 - 0.8 * 0.8 * 1.8)
+    var rel_err = abs(rep.volume - expected_vol) / expected_vol
+    var ok = (
+        rep.open_edges == 0
+        and rep.non_manifold == 0
+        and rep.clamped_self_intersections == 0
+        and rel_err < 0.015
+    )
+    var errors = 0 if ok else 1
+    return (
+        '{"command": "shell-solid-demo", "used_gpu": '
+        + _json_bool(rep.used_gpu)
+        + ', "open_edges": '
+        + String(rep.open_edges)
+        + ', "non_manifold": '
+        + String(rep.non_manifold)
+        + ', "volume": '
+        + _json_f64(rep.volume)
+        + ', "errors": '
+        + String(errors)
+        + ', "ok": '
+        + _json_bool(ok)
+        + "}"
+    )
+
+
+def _cmd_shells_demo() raises -> String:
+    """Run multi-shell void/cavity topology analysis (`analyze_trimmed_solid_shells`) on Box - InnerSphere."""
+    var box = make_trimmed_box(Vec3d(-1.0, -1.0, -1.0), Vec3d(1.0, 1.0, 1.0))
+    var inner_sph = make_trimmed_sphere(Vec3d(0.0, 0.0, 0.0), 0.5)
+    var res_sub = brep_boolean_curved(box, inner_sph, BOOL_SUBTRACT)
+    var solid_sub = res_sub[0].copy()
+    var mesh_sub = tessellate_trimmed_brep_watertight(solid_sub, 0.008)
+    var shells_sub = analyze_trimmed_solid_shells(solid_sub, 0.008)
+
+    var n_outer = 0
+    var n_voids = 0
+    for si in range(len(shells_sub)):
+        if shells_sub[si].is_void:
+            n_voids += 1
+        else:
+            n_outer += 1
+
+    var v_exact = 8.0 - (4.0 / 3.0) * _CLI_PI * 0.5 * 0.5 * 0.5
+    var rel_err = abs(mesh_sub.volume - v_exact) / v_exact
+    var ok = (
+        len(shells_sub) == 2
+        and n_outer == 1
+        and n_voids == 1
+        and mesh_sub.is_watertight
+        and mesh_sub.open_edges == 0
+        and mesh_sub.non_manifold_edges == 0
+        and rel_err < 0.015
+    )
+    var errors = 0 if ok else 1
+    return (
+        '{"command": "shells-demo", "shells": '
+        + String(len(shells_sub))
+        + ', "outer": '
+        + String(n_outer)
+        + ', "voids": '
+        + String(n_voids)
+        + ', "open_edges": '
+        + String(mesh_sub.open_edges)
+        + ', "volume": '
+        + _json_f64(mesh_sub.volume)
+        + ', "errors": '
+        + String(errors)
+        + ', "ok": '
+        + _json_bool(ok)
+        + "}"
+    )
+
+
+def _cmd_step_assembly(file_path: String = "") -> String:
+    """Run `import_commercial_step_assembly_v6` on file path or built-in SolidWorks Imperial NAUO assembly."""
+    var step_text: String
+    var source_label = String("builtin")
+    if file_path.byte_length() > 0:
+        source_label = file_path
+        var raw = read_bytes(file_path)
+        if len(raw) == 0:
+            return (
+                '{"command": "step-assembly", "source": '
+                + json_quote(file_path)
+                + ', "error": "file_read_failed", "errors": 1, "ok": false}'
+            )
+        step_text = String(unsafe_from_utf8=raw)
+    else:
+        step_text = _builtin_commercial_step_assembly_sample()
+
+    var assy = import_commercial_step_assembly_v6(step_text)
+    var n_bodies = len(assy.bodies)
+    var watertight_bodies = 0
+    var total_volume: Float64 = 0.0
+    for bi in range(n_bodies):
+        if assy.bodies[bi].is_watertight and assy.bodies[bi].open_edges == 0:
+            watertight_bodies += 1
+        total_volume += assy.bodies[bi].volume
+
+    var ok = (
+        n_bodies > 0
+        and assy.total_faces > 0
+        and watertight_bodies == n_bodies
+        and total_volume > 0.0
+    )
+    var errors = 0 if ok else 1
+    return (
+        '{"command": "step-assembly", "source": '
+        + json_quote(source_label)
+        + ', "bodies": '
+        + String(n_bodies)
+        + ', "unit": '
+        + json_quote(assy.unit_name)
+        + ', "scale_m": '
+        + _json_f64(assy.unit_scale_m)
+        + ', "total_faces": '
+        + String(assy.total_faces)
+        + ', "watertight_bodies": '
+        + String(watertight_bodies)
+        + ', "total_volume": '
+        + _json_f64(total_volume)
+        + ', "nauo_links": '
+        + String(assy.nauo_links)
+        + ', "errors": '
+        + String(errors)
+        + ', "ok": '
+        + _json_bool(ok)
+        + "}"
+    )
+
+
+def _cmd_curved_hlr() raises -> String:
+    """Run exact analytic `N(u,v) . V = 0` curved HLR (`compute_curved_hlr_v6`) on Box - Cylinder."""
+    var box = make_trimmed_box(Vec3d(-1.0, -1.0, -0.5), Vec3d(1.0, 1.0, 0.5))
+    var cyl = make_trimmed_cylinder(Vec3d(0.0, 0.0, -1.0), Vec3d(0.0, 0.0, 1.0), 0.45, 2.0)
+    var bool_res = brep_boolean_curved(box, cyl, BOOL_SUBTRACT)
+    var bored = bool_res[0].copy()
+
+    var hlr = compute_curved_hlr_v6(bored, Vec3(1.0, 0.85, 1.0), "FLINT V6 CURVED HLR DEMO")
+    var svg_bytes = hlr.svg.byte_length()
+    var ok = (
+        hlr.analytic_silhouette_curves >= 2
+        and hlr.hlr.visible_edges > 0
+        and hlr.hlr.hidden_edges > 0
+        and svg_bytes > 1000
+        and hlr.svg.find("stroke-dasharray=\"6 4\"").or_else(-1) >= 0
+    )
+    var errors = 0 if ok else 1
+    return (
+        '{"command": "curved-hlr", "analytic_silhouettes": '
+        + String(hlr.analytic_silhouette_curves)
+        + ', "visible": '
+        + String(hlr.hlr.visible_edges)
+        + ', "hidden": '
+        + String(hlr.hlr.hidden_edges)
+        + ', "used_gpu": '
+        + _json_bool(hlr.used_gpu_broadphase)
+        + ', "svg_bytes": '
+        + String(svg_bytes)
+        + ', "errors": '
+        + String(errors)
+        + ', "ok": '
+        + _json_bool(ok)
+        + "}"
+    )
+
+
 def cad_v6_supported_commands() -> List[String]:
-    """Return the canonical list of 10 supported Flint v6 CAD CLI subcommands."""
+    """Return the canonical list of 16 supported Flint v6 CAD CLI subcommands."""
     var cmds = List[String]()
     cmds.append("info")
     cmds.append("gcs-demo")
@@ -923,6 +1419,12 @@ def cad_v6_supported_commands() -> List[String]:
     cmds.append("hlr-demo")
     cmds.append("shapefix-demo")
     cmds.append("step-import")
+    cmds.append("sweep-demo")
+    cmds.append("fillet-solid-demo")
+    cmds.append("shell-solid-demo")
+    cmds.append("shells-demo")
+    cmds.append("step-assembly")
+    cmds.append("curved-hlr")
     return cmds^
 
 
@@ -948,6 +1450,18 @@ def run_cad_v6_command(cmd: String, extra_arg: String = "") raises -> String:
         return _cmd_shapefix_demo()
     if cmd == "step-import":
         return _cmd_step_import(extra_arg)
+    if cmd == "sweep-demo":
+        return _cmd_sweep_demo()
+    if cmd == "fillet-solid-demo":
+        return _cmd_fillet_solid_demo()
+    if cmd == "shell-solid-demo":
+        return _cmd_shell_solid_demo()
+    if cmd == "shells-demo":
+        return _cmd_shells_demo()
+    if cmd == "step-assembly":
+        return _cmd_step_assembly(extra_arg)
+    if cmd == "curved-hlr":
+        return _cmd_curved_hlr()
     return (
         '{"command": '
         + json_quote(cmd)

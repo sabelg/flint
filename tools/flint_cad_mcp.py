@@ -27,6 +27,7 @@ Usage:
 
 from __future__ import annotations
 
+import ast
 import base64
 import copy
 import datetime
@@ -96,7 +97,7 @@ MCP_TOOLS = [
                 "y_cut": {"type": "number", "minimum": 0.05, "maximum": 0.95, "description": "Normalized Y section height (0.05..0.95)."},
                 "gap_mm": {"type": "number", "description": "Mating clearance/interference offset in mm."},
                 "feature_step": {"type": "integer", "minimum": 1, "maximum": 4, "description": "FeatureTree rollback step (1..4)."},
-                "draft_deg": {"type": "number", "minimum": 0.0, "maximum": 15.0, "description": "Injection-molding draft taper angle in degrees (0..15)."},
+                "draft_deg": {"type": "number", "minimum": 0.0, "maximum": 12.0, "description": "Injection-molding draft taper angle in degrees (0..12)."},
             },
             "required": ["code"],
         },
@@ -164,34 +165,41 @@ WebAssembly.instantiate(raw, { env: mathEnv }).then(({ instance }) => {
     w.memory.grow(Math.ceil((need - w.memory.buffer.byteLength) / 65536));
   }
   const featureStep = Math.max(1, Math.min(4, Math.round(+req.feature_step || 4)));
-  const draftDeg = Math.max(0.0, Math.min(15.0, +req.draft_deg || 0.0));
+  const draftDeg = Math.max(0.0, Math.min(12.0, +req.draft_deg || 0.0));
   const ops = Array.isArray(req.ast_ops) ? req.ast_ops : [];
   const useAst = ops.length > 0 && (+req.preset_id === 8 || !!req.use_ast);
 
   const t0 = performance.now();
   let executedOps = 0;
   if (useAst && typeof w.cad_op_buf_ptr === "function" && typeof w.cad_exec_program === "function") {
-    if (typeof w.cad_set_feature_opts === "function") {
+    if (typeof w.cad_set_feature_state === "function") {
+      w.cad_set_feature_state(ptr, featureStep, draftDeg);
+    } else if (typeof w.cad_set_feature_opts === "function") {
       w.cad_set_feature_opts(ptr, featureStep, draftDeg);
     }
-    const maxOps = featureStep < 4
-      ? Math.max(1, Math.min(ops.length, Math.ceil((ops.length * featureStep) / 4)))
-      : Math.min(32, ops.length);
+    const totalOps = Math.min(32, ops.length);
     const opBuf = new Float32Array(w.memory.buffer, w.cad_op_buf_ptr(ptr), 512);
     opBuf.fill(0);
-    for (let i = 0; i < maxOps; i++) {
+    for (let i = 0; i < totalOps; i++) {
       const row = ops[i];
       for (let k = 0; k < Math.min(16, row.length); k++) {
         opBuf[i * 16 + k] = +row[k];
       }
     }
-    w.cad_exec_program(ptr, maxOps, +req.y_cut);
-    executedOps = maxOps;
+    w.cad_exec_program(ptr, totalOps, +req.y_cut);
+    executedOps = featureStep >= 4
+      ? totalOps
+      : (totalOps === 0 ? 0 : Math.max(1, Math.floor((totalOps * featureStep + 3) / 4)));
   } else {
     const pid = Math.max(0, Math.min(7, +req.preset_id || 0));
-    w.cad_set_params(ptr, pid, +req.p0, +req.p1, +req.p2, +req.p3, +req.y_cut, +req.gap_mm);
-    if (typeof w.cad_set_feature_opts === "function") {
-      w.cad_set_feature_opts(ptr, featureStep, draftDeg);
+    if (typeof w.cad_set_feature_state === "function") {
+      w.cad_set_feature_state(ptr, featureStep, draftDeg);
+      w.cad_set_params(ptr, pid, +req.p0, +req.p1, +req.p2, +req.p3, +req.y_cut, +req.gap_mm);
+    } else {
+      w.cad_set_params(ptr, pid, +req.p0, +req.p1, +req.p2, +req.p3, +req.y_cut, +req.gap_mm);
+      if (typeof w.cad_set_feature_opts === "function") {
+        w.cad_set_feature_opts(ptr, featureStep, draftDeg);
+      }
     }
   }
   const evalMs = performance.now() - t0;
@@ -288,76 +296,428 @@ WebAssembly.instantiate(raw, { env: mathEnv }).then(({ instance }) => {
 
 
 # ============================================================================
+# Strict JSON & Numeric Parameter Validation Helpers
+# ============================================================================
+
+
+def _reject_json_constant(val: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant not allowed: {val}")
+
+
+def _strict_json_loads(s: str) -> Any:
+    return json.loads(s, parse_constant=_reject_json_constant)
+
+
+def _strict_json_dumps(obj: Any) -> str:
+    return json.dumps(obj, separators=(",", ":"), allow_nan=False)
+
+
+def _require_float(name: str, v: Any) -> float:
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        raise ValueError(f"invalid_number:{name}")
+    fv = float(v)
+    if not math.isfinite(fv):
+        raise ValueError(f"non_finite_number:{name}")
+    return fv
+
+
+def _require_int(name: str, v: Any) -> int:
+    if isinstance(v, bool) or not isinstance(v, int):
+        raise ValueError(f"invalid_integer:{name}")
+    return int(v)
+
+
+# ============================================================================
 # Forma-Pipe / build123d Live Custom AST Compiler -> 16-float WASM op_buf rows
 # ============================================================================
 
 
+def _eval_scalar_expr(expr: str, vars_map: dict[str, float]) -> float | None:
+    """Safely evaluate arithmetic expressions (+, -, *, /, unary +/-, parens, scalar variables)."""
+    s = str(expr).strip()
+    if not s:
+        return None
+    try:
+        tree = ast.parse(s, mode="eval")
+    except SyntaxError:
+        return None
+
+    def _eval_node(node: ast.AST) -> float:
+        if isinstance(node, ast.Expression):
+            return _eval_node(node.body)
+        if isinstance(node, ast.Constant):
+            if isinstance(node.value, bool) or not isinstance(node.value, (int, float)):
+                raise ValueError("non-numeric constant")
+            v = float(node.value)
+            if not math.isfinite(v):
+                raise ValueError("non-finite constant")
+            return v
+        if isinstance(node, ast.Name):
+            if node.id in vars_map:
+                return vars_map[node.id]
+            raise ValueError(f"unknown var: {node.id}")
+        if isinstance(node, ast.UnaryOp):
+            operand = _eval_node(node.operand)
+            if isinstance(node.op, ast.UAdd):
+                return +operand
+            if isinstance(node.op, ast.USub):
+                return -operand
+            raise ValueError("unsupported unary op")
+        if isinstance(node, ast.BinOp):
+            left = _eval_node(node.left)
+            right = _eval_node(node.right)
+            if isinstance(node.op, ast.Add):
+                return left + right
+            if isinstance(node.op, ast.Sub):
+                return left - right
+            if isinstance(node.op, ast.Mult):
+                return left * right
+            if isinstance(node.op, ast.Div):
+                if abs(right) < 1e-18:
+                    raise ValueError("division by zero")
+                return left / right
+            raise ValueError("unsupported bin op")
+        raise ValueError("unsupported ast node")
+
+    try:
+        val = _eval_node(tree)
+        return val if math.isfinite(val) else None
+    except Exception:
+        return None
+
+
+def _split_call_args(inner: str) -> list[str]:
+    """Split comma-separated call arguments respecting nested parentheses/quotes."""
+    parts: list[str] = []
+    cur: list[str] = []
+    depth = 0
+    quote: str | None = None
+    for ch in inner:
+        if quote is not None:
+            cur.append(ch)
+            if ch == quote:
+                quote = None
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            cur.append(ch)
+        elif ch in ("(", "["):
+            depth += 1
+            cur.append(ch)
+        elif ch in (")", "]"):
+            depth = max(0, depth - 1)
+            cur.append(ch)
+        elif ch == "," and depth == 0:
+            tok = "".join(cur).strip()
+            if tok:
+                parts.append(tok)
+            cur = []
+        else:
+            cur.append(ch)
+    tok = "".join(cur).strip()
+    if tok:
+        parts.append(tok)
+    return parts
+
+
+def _match_call_args(text: str, pattern: str, flags: int = 0) -> tuple[str, str] | None:
+    """Find call matching regex ending with `(` and return `(matched_name, balanced_inner_args)`."""
+    m = re.search(pattern, text, flags)
+    if not m:
+        return None
+    start = m.end()
+    depth = 1
+    quote: str | None = None
+    i = start
+    while i < len(text) and depth > 0:
+        ch = text[i]
+        if quote is not None:
+            if ch == quote:
+                quote = None
+        else:
+            if ch in ("'", '"'):
+                quote = ch
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    return (m.group(0)[:-1], text[start:i])
+        i += 1
+    return None
+
+
 def compile_script_to_ops(code: str) -> list[list[float]]:
-    """Compile Forma-Pipe / build123d primitive lines into WASM `cad_op_buf_ptr` 16-float opcodes."""
+    """Compile Forma-Pipe / build123d scripts (in parity with app.js) into WASM `cad_op_buf_ptr` 16-float opcodes."""
     ops: list[list[float]] = []
-    pid = 0
+    vars_map: dict[str, float] = {}
+    var_top_y: dict[str, float] = {}
     sc = 0.01  # mm -> WASM world units (1 world unit = 100 mm)
 
+    # Join multi-line `|` pipe continuations into logical statements
+    stmts: list[str] = []
     for raw in code.splitlines():
-        line = re.sub(r"#.*$", "", raw).strip()
-        if not line or line.startswith("units(") or line.startswith("section("):
+        cleaned = re.sub(r"#.*$", "", raw).strip()
+        if not cleaned:
+            continue
+        if (cleaned.startswith("|") or (stmts and stmts[-1].endswith("|"))) and stmts:
+            stmts[-1] = stmts[-1] + " " + cleaned
+        else:
+            stmts.append(cleaned)
+
+    pid = 0
+    prev_max_y = 0.0
+
+    def num_val(s: str) -> float | None:
+        return _eval_scalar_expr(s, vars_map)
+
+    for line in stmts:
+        if line.startswith(("units(", "section(", "from ", "import ")):
             continue
 
-        mat_m = re.search(r'mat\(\s*["\']([a-z_]+)["\']\s*\)', line, re.IGNORECASE)
+        # Scalar variable assignment: `w = 380` or `h = w * 0.25`
+        var_name = ""
+        rhs = line
+        assign_m = re.match(r"^([A-Za-z_]\w*)\s*=\s*(.+)$", line)
+        if assign_m:
+            cand = num_val(assign_m.group(2))
+            if cand is not None:
+                vars_map[assign_m.group(1)] = cand
+                continue
+            var_name = assign_m.group(1)
+            rhs = assign_m.group(2).strip()
+
+        mat_m = re.search(r'mat\(\s*["\']([a-z_]+)["\']\s*\)', rhs, re.IGNORECASE)
         mat = MAT_PALETTE.get((mat_m.group(1) if mat_m else "steel").lower(), MAT_PALETTE["steel"])
-        on_prev = 1.0 if re.search(r"on\([^)]*\)", line, re.IGNORECASE) else 0.0
-        gap_m = re.search(r"gap\s*=\s*(-?\d+(?:\.\d+)?)", line, re.IGNORECASE)
-        gap_mm = float(gap_m.group(1)) if gap_m else 0.0
 
-        at_m = re.search(
-            r"(?:at|Pos)\(\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*(?:,\s*(-?\d+(?:\.\d+)?))?\s*\)",
-            line,
-            re.IGNORECASE,
-        )
-        cx = float(at_m.group(1)) * sc if at_m else 0.0
-        cy = float(at_m.group(2)) * sc if (at_m and at_m.group(3) is not None) else 0.0
-        cz = float(at_m.group(3) if at_m.group(3) is not None else at_m.group(2)) * sc if at_m else 0.0
+        gap_m = re.search(r"\bgap\s*=\s*([^,)]+)", rhs, re.IGNORECASE)
+        gap_val = num_val(gap_m.group(1)) if gap_m else None
+        gap_mm = gap_val if gap_val is not None else 0.0
 
-        bore_m = re.search(r"bore\s*=\s*(\d+(?:\.\d+)?)", line, re.IGNORECASE) or re.search(
-            r"cut\(\s*(?:cyl|Cylinder)\(\s*(\d+(?:\.\d+)?)", line, re.IGNORECASE
+        on_call = _match_call_args(rhs, r"\bon\(", re.IGNORECASE)
+        on_prev = 0.0
+        cy = 0.0
+        if on_call is not None:
+            on_args = _split_call_args(on_call[1])
+            target = ""
+            for a in on_args:
+                if "=" not in a:
+                    target = a.strip()
+                    break
+            if target and target in var_top_y:
+                cy = var_top_y[target]
+                on_prev = 0.0  # explicit named target top Y
+            else:
+                on_prev = 1.0
+
+        cx = 0.0
+        cz = 0.0
+        pos_call = _match_call_args(rhs, r"\bPos\(", re.IGNORECASE)
+        at_call = _match_call_args(rhs, r"\bat\(", re.IGNORECASE)
+        if pos_call is not None:
+            parts = _split_call_args(pos_call[1])
+            has_kw = any("=" in p for p in parts)
+            if has_kw:
+                for p in parts:
+                    kv = re.match(r"^([xyzXYZ])\s*=\s*(.+)$", p)
+                    if not kv:
+                        continue
+                    v = num_val(kv.group(2))
+                    if v is None:
+                        continue
+                    k = kv.group(1).lower()
+                    # build123d Z-up: X -> cx, Y -> cz (depth), Z -> cy (vertical height)
+                    if k == "x":
+                        cx = v * sc
+                    elif k == "y":
+                        cz = v * sc
+                    elif k == "z":
+                        cy = v * sc
+            else:
+                vals = [num_val(p) for p in parts]
+                if len(vals) >= 2 and vals[0] is not None and vals[1] is not None:
+                    cx = vals[0] * sc
+                    cz = vals[1] * sc
+                    if len(vals) >= 3 and vals[2] is not None:
+                        cy = vals[2] * sc
+        elif at_call is not None:
+            parts = _split_call_args(at_call[1])
+            has_kw = any("=" in p for p in parts)
+            if has_kw:
+                for p in parts:
+                    kv = re.match(r"^([xyzXYZ])\s*=\s*(.+)$", p)
+                    if not kv:
+                        continue
+                    v = num_val(kv.group(2))
+                    if v is None:
+                        continue
+                    k = kv.group(1).lower()
+                    if k == "x":
+                        cx = v * sc
+                    elif k == "y":
+                        cy = v * sc
+                    elif k == "z":
+                        cz = v * sc
+            else:
+                vals = [num_val(p) for p in parts]
+                if len(vals) >= 2 and vals[0] is not None and vals[1] is not None:
+                    cx = vals[0] * sc
+                    if len(vals) >= 3 and vals[2] is not None:
+                        cy = vals[1] * sc
+                        cz = vals[2] * sc
+                    else:
+                        cz = vals[1] * sc
+
+        bore_m = re.search(r"\bbore\s*=\s*([^,)]+)", rhs, re.IGNORECASE) or re.search(
+            r"cut\(\s*(?:cyl|Cylinder)\(\s*([^,)]+)", rhs, re.IGNORECASE
         )
-        r_bore = float(bore_m.group(1)) * sc if bore_m else 0.0
+        bore_val = num_val(bore_m.group(1)) if bore_m else None
+        r_bore = (bore_val * sc) if bore_val is not None else 0.0
+
+        chamf_call = _match_call_args(rhs, r"\b(?:chamfer|fillet|bevel)\(", re.IGNORECASE)
+        chamf = 0.0
+        if chamf_call is not None:
+            c_args = [x for x in _split_call_args(chamf_call[1]) if "=" not in x]
+            c_val = num_val(c_args[0]) if c_args else None
+            if c_val is not None:
+                chamf = c_val * sc
+
+        wall_m = re.search(r"\bwall\s*=\s*([^,)]+)", rhs, re.IGNORECASE)
+        wall_val = num_val(wall_m.group(1)) if wall_m else None
+        wall_arg = (wall_val * sc) if wall_val is not None else 0.14
+
+        ext_call = _match_call_args(rhs, r"\bextrude\(", re.IGNORECASE)
+        ext_pipe_h: float | None = None
+        ext_sketch_h: float | None = None
+        if ext_call is not None:
+            e_args = _split_call_args(ext_call[1])
+            e_pos = [x for x in e_args if "=" not in x]
+            if len(e_pos) >= 2 and e_pos[0].lower() == "sketch":
+                ext_sketch_h = num_val(e_pos[1])
+            elif len(e_pos) >= 1:
+                ext_pipe_h = num_val(e_pos[0])
+            for ea in e_args:
+                kv = re.match(r"^(?:amount|height)\s*=\s*(.+)$", ea, re.IGNORECASE)
+                if kv and ext_pipe_h is None:
+                    ext_pipe_h = num_val(kv.group(1))
+
+        def _pos_nums(call_res: tuple[str, str] | None) -> list[float] | None:
+            if call_res is None:
+                return None
+            raw_pos = [x for x in _split_call_args(call_res[1]) if "=" not in x]
+            out_v: list[float] = []
+            for x in raw_pos:
+                v = num_val(x)
+                if v is None:
+                    return None
+                out_v.append(v)
+            return out_v
 
         base_op: list[float] | None = None
-        plate_m = re.search(r"plate\(\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)", line, re.IGNORECASE)
-        box_m = re.search(r"(?:box|Box)\(\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)", line)
-        cyl_m = re.search(r"(?:cyl|Cylinder)\(\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)", line)
-        hex_m = re.search(r"(?:hex|hex_prism)\(\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)", line, re.IGNORECASE)
-        loft_m = re.search(r"loft\(\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)", line, re.IGNORECASE)
-        ext_m = re.search(r"extrude\(\s*sketch\s*,\s*(\d+(?:\.\d+)?)", line, re.IGNORECASE)
+        op_height = 0.0
 
-        if plate_m:
-            base_op = [4.0, cx, cy, cz, float(plate_m.group(1)) * sc, float(plate_m.group(2)) * sc, float(plate_m.group(3)) * sc, r_bore, *mat, float(pid), on_prev, gap_mm]
-        elif box_m and r_bore > 0.01:
-            base_op = [4.0, cx, cy, cz, float(box_m.group(1)) * sc, float(box_m.group(2)) * sc, float(box_m.group(3)) * sc, r_bore, *mat, float(pid), on_prev, gap_mm]
-        elif box_m:
-            base_op = [1.0, cx, cy, cz, float(box_m.group(1)) * sc, float(box_m.group(3)) * sc, float(box_m.group(2)) * sc, 0.0, *mat, float(pid), on_prev, gap_mm]
-        elif cyl_m:
-            base_op = [2.0, cx, cy, cz, float(cyl_m.group(1)) * sc, r_bore, float(cyl_m.group(2)) * sc, 0.03, *mat, float(pid), on_prev, gap_mm]
-        elif hex_m:
-            base_op = [3.0, cx, cy, cz, float(hex_m.group(1)) * sc, r_bore, float(hex_m.group(2)) * sc, 0.03, *mat, float(pid), on_prev, gap_mm]
-        elif loft_m:
-            base_op = [6.0, cx, cy, cz, float(loft_m.group(1)) * sc, float(loft_m.group(2)) * sc, float(loft_m.group(3)) * sc, 0.14, *mat, float(pid), on_prev, gap_mm]
-        elif ext_m:
-            base_op = [5.0, cx, cy, cz, float(ext_m.group(1)) * sc, 0.0, 0.0, 0.0, *mat, float(pid), on_prev, gap_mm]
+        plate_c = _match_call_args(rhs, r"\bplate\(", re.IGNORECASE)
+        rr_c = _match_call_args(rhs, r"\bRectangleRounded\(", re.IGNORECASE)
+        shell_c = _match_call_args(rhs, r"\bshell\(", re.IGNORECASE)
+        rev_c = _match_call_args(rhs, r"\brevolve\(", re.IGNORECASE)
+        box_c = _match_call_args(rhs, r"\b(?:box|Box)\(")
+        cyl_c = _match_call_args(rhs, r"\b(?:cyl|Cylinder)\(")
+        hex_c = _match_call_args(rhs, r"\b(?:hex|hex_prism|RegularPolygon)\(", re.IGNORECASE)
+        loft_c = _match_call_args(rhs, r"\bloft\(", re.IGNORECASE)
+
+        if plate_c is not None:
+            a = _pos_nums(plate_c)
+            if a is not None and len(a) >= 3:
+                op_height = a[2] * sc
+                base_op = [4.0, cx, cy, cz, a[0] * sc, a[1] * sc, op_height, r_bore, *mat, float(pid), on_prev, gap_mm]
+        elif rr_c is not None:
+            a = _pos_nums(rr_c)
+            h = ext_pipe_h if ext_pipe_h is not None else 34.0
+            if a is not None and len(a) >= 2:
+                op_height = h * sc
+                base_op = [4.0, cx, cy, cz, a[0] * sc, a[1] * sc, op_height, r_bore, *mat, float(pid), on_prev, gap_mm]
+        elif shell_c is not None:
+            a = _pos_nums(shell_c)
+            if a is not None and len(a) >= 3:
+                op_height = a[2] * sc
+                base_op = [8.0, cx, cy, cz, a[0] * sc, op_height, a[1] * sc, wall_arg, *mat, float(pid), on_prev, gap_mm]
+        elif rev_c is not None:
+            a = _pos_nums(rev_c)
+            if a is not None and len(a) >= 3:
+                op_height = a[2] * sc
+                groove = a[3] * sc if len(a) >= 4 else (a[0] - a[1]) * sc * 0.35
+                base_op = [7.0, cx, cy, cz, a[0] * sc, a[1] * sc, op_height, groove, *mat, float(pid), on_prev, gap_mm]
+        elif box_c is not None:
+            a = _pos_nums(box_c)
+            if a is not None and len(a) >= 3:
+                op_height = a[2] * sc
+                if r_bore > 0.01:
+                    base_op = [4.0, cx, cy, cz, a[0] * sc, a[1] * sc, op_height, r_bore, *mat, float(pid), on_prev, gap_mm]
+                else:
+                    base_op = [1.0, cx, cy, cz, a[0] * sc, op_height, a[1] * sc, chamf, *mat, float(pid), on_prev, gap_mm]
+        elif cyl_c is not None:
+            a = _pos_nums(cyl_c)
+            if a is not None and len(a) >= 2:
+                op_height = a[1] * sc
+                base_op = [2.0, cx, cy, cz, a[0] * sc, r_bore, op_height, max(0.03, chamf), *mat, float(pid), on_prev, gap_mm]
+        elif hex_c is not None:
+            a = _pos_nums(hex_c)
+            if a is not None and len(a) >= 1:
+                if ext_pipe_h is not None:
+                    h = ext_pipe_h
+                elif hex_c[0].lower() == "regularpolygon":
+                    h = 22.0
+                else:
+                    h = a[1] if len(a) >= 2 else 22.0
+                op_height = h * sc
+                base_op = [3.0, cx, cy, cz, a[0] * sc, r_bore, op_height, max(0.03, chamf), *mat, float(pid), on_prev, gap_mm]
+        elif loft_c is not None:
+            a = _pos_nums(loft_c)
+            if a is not None and len(a) >= 3:
+                op_height = a[2] * sc
+                base_op = [6.0, cx, cy, cz, a[0] * sc, a[1] * sc, op_height, wall_arg, *mat, float(pid), on_prev, gap_mm]
+        elif ext_sketch_h is not None:
+            op_height = ext_sketch_h * sc
+            base_op = [5.0, cx, cy, cz, op_height, 0.0, 0.0, 0.0, *mat, float(pid), on_prev, gap_mm]
 
         if base_op is None:
             continue
 
-        rad_m = re.search(
-            r"pattern_radial\(\s*(\d+)\s*,\s*r\s*=\s*(\d+(?:\.\d+)?)(?:\s*,\s*y\s*=\s*(-?\d+(?:\.\d+)?))?",
-            line,
-            re.IGNORECASE,
-        )
-        if rad_m:
-            n = max(2, min(12, int(rad_m.group(1))))
-            rad = float(rad_m.group(2)) * sc
-            py = float(rad_m.group(3)) * sc if rad_m.group(3) is not None else cy
+        eff_y0 = (prev_max_y + gap_mm * sc) if on_prev == 1.0 else (cy + gap_mm * sc)
+        eff_top_y = eff_y0 + op_height
+        if var_name:
+            var_top_y[var_name] = eff_top_y
+        prev_max_y = eff_top_y
+
+        rad_c = _match_call_args(rhs, r"\b(?:pattern_radial|PolarLocations)\(", re.IGNORECASE)
+        grid_c = _match_call_args(rhs, r"\b(?:pattern_grid|GridLocations)\(", re.IGNORECASE)
+        if rad_c is not None:
+            raw_args = _split_call_args(rad_c[1])
+            n = 6
+            rad = 1.2
+            py = eff_y0 if on_prev == 1.0 else cy
+            pos_vals = [num_val(x) for x in raw_args if "=" not in x]
+            if rad_c[0].lower() == "polarlocations":
+                if len(pos_vals) >= 1 and pos_vals[0] is not None:
+                    rad = pos_vals[0] * sc
+                if len(pos_vals) >= 2 and pos_vals[1] is not None:
+                    n = max(2, min(12, int(round(pos_vals[1]))))
+            else:
+                if len(pos_vals) >= 1 and pos_vals[0] is not None:
+                    n = max(2, min(12, int(round(pos_vals[0]))))
+                if len(pos_vals) >= 2 and pos_vals[1] is not None:
+                    rad = pos_vals[1] * sc
+            for a_str in raw_args:
+                rkv = re.match(r"^(?:r|radius)\s*=\s*(.+)$", a_str, re.IGNORECASE)
+                ykv = re.match(r"^(?:y|z)\s*=\s*(.+)$", a_str, re.IGNORECASE)
+                if rkv:
+                    v = num_val(rkv.group(1))
+                    if v is not None:
+                        rad = v * sc
+                if ykv:
+                    v = num_val(ykv.group(1))
+                    if v is not None:
+                        py = v * sc
             for k in range(n):
                 ang = (2.0 * math.pi * k) / n
                 op_copy = list(base_op)
@@ -368,6 +728,40 @@ def compile_script_to_ops(code: str) -> list[list[float]]:
                 op_copy[14] = 0.0
                 ops.append(op_copy)
             pid = min(MAX_PARTS - 1, pid + n)
+        elif grid_c is not None:
+            raw_args = _split_call_args(grid_c[1])
+            pos_vals = [num_val(x) for x in raw_args if "=" not in x]
+            py = eff_y0 if on_prev == 1.0 else cy
+            for a_str in raw_args:
+                ykv = re.match(r"^(?:y|z)\s*=\s*(.+)$", a_str, re.IGNORECASE)
+                if ykv:
+                    v = num_val(ykv.group(1))
+                    if v is not None:
+                        py = v * sc
+            if grid_c[0].lower() == "gridlocations":
+                # build123d GridLocations(x_spacing, y_spacing, x_count, y_count)
+                sx = (pos_vals[0] if len(pos_vals) >= 1 and pos_vals[0] is not None else 140.0) * sc
+                sz = (pos_vals[1] if len(pos_vals) >= 2 and pos_vals[1] is not None else 120.0) * sc
+                nx = max(1, min(4, int(round(pos_vals[2] if len(pos_vals) >= 3 and pos_vals[2] is not None else 2.0))))
+                nz = max(1, min(4, int(round(pos_vals[3] if len(pos_vals) >= 4 and pos_vals[3] is not None else 2.0))))
+            else:
+                # Forma-Pipe pattern_grid(nx, nz, sx, sz)
+                nx = max(1, min(4, int(round(pos_vals[0] if len(pos_vals) >= 1 and pos_vals[0] is not None else 2.0))))
+                nz = max(1, min(4, int(round(pos_vals[1] if len(pos_vals) >= 2 and pos_vals[1] is not None else 2.0))))
+                sx = (pos_vals[2] if len(pos_vals) >= 3 and pos_vals[2] is not None else 140.0) * sc
+                sz = (pos_vals[3] if len(pos_vals) >= 4 and pos_vals[3] is not None else 120.0) * sc
+            k = 0
+            for ix in range(nx):
+                for iz in range(nz):
+                    op_copy = list(base_op)
+                    op_copy[1] = (ix - (nx - 1) * 0.5) * sx
+                    op_copy[2] = py
+                    op_copy[3] = (iz - (nz - 1) * 0.5) * sz
+                    op_copy[13] = float(min(MAX_PARTS - 1, pid + k))
+                    op_copy[14] = 0.0
+                    ops.append(op_copy)
+                    k += 1
+            pid = min(MAX_PARTS - 1, pid + k)
         else:
             ops.append(base_op)
             pid = min(MAX_PARTS - 1, pid + 1)
@@ -398,9 +792,18 @@ def parse_cad_script(code: str, overrides: dict[str, Any] | None = None) -> dict
 
     ast_ops = compile_script_to_ops(code)
     has_explicit_custom_prim = any(
-        k in low for k in ("plate(", "pattern_radial(", "extrude(sketch")
+        k in low for k in (
+            "plate(",
+            "pattern_radial(",
+            "polarlocations(",
+            "pattern_grid(",
+            "extrude(sketch",
+            "regularpolygon(",
+        )
     ) or bool(re.search(r"loft\(\s*\d", low)) or (
         bool(re.search(r"\bhex\(\s*\d", low)) and not any(k in low for k in ("bolt", "thread(", "sweep_helix"))
+    ) or (
+        bool(re.search(r"\b(?:revolve|shell)\(\s*\d", low))
     )
 
     matched_preset: int | None = None
@@ -408,7 +811,7 @@ def parse_cad_script(code: str, overrides: dict[str, Any] | None = None) -> dict
         matched_preset = 7
     elif any(k in low for k in ("fillet_g2", "gregory", "scurvelaw")):
         matched_preset = 6
-    elif any(k in low for k in ("standoff", "enclosure", "gridlocations", 'open="top"')):
+    elif any(k in low for k in ("standoff", "enclosure", 'open="top"')) or ("gridlocations" in low and not ast_ops):
         matched_preset = 5
     elif any(k in low for k in ("pulley", "revolve", "groove_v")):
         matched_preset = 4
@@ -423,7 +826,7 @@ def parse_cad_script(code: str, overrides: dict[str, Any] | None = None) -> dict
 
     use_ast = False
     if "preset_id" in ov and ov["preset_id"] is not None:
-        preset_id = max(0, min(8, int(ov["preset_id"])))
+        preset_id = max(0, min(8, _require_int("preset_id", ov["preset_id"])))
         use_ast = preset_id == 8
     elif has_explicit_custom_prim and ast_ops:
         preset_id = 8
@@ -431,7 +834,7 @@ def parse_cad_script(code: str, overrides: dict[str, Any] | None = None) -> dict
     elif matched_preset is not None:
         preset_id = matched_preset
     elif ast_ops:
-        # Pure custom Forma-Pipe/build123d primitives (box/cyl/hex/loft) without a preset keyword
+        # Pure custom Forma-Pipe/build123d primitives (box/cyl/hex/loft/GridLocations) without a preset keyword
         preset_id = 8
         use_ast = True
     else:
@@ -460,24 +863,24 @@ def parse_cad_script(code: str, overrides: dict[str, Any] | None = None) -> dict
 
     m_draft = re.search(r"(?:draft_deg|draft)\s*[=(]\s*(\d+(?:\.\d+)?)", code, re.IGNORECASE)
     if m_draft:
-        draft_deg = max(0.0, min(15.0, float(m_draft.group(1))))
+        draft_deg = max(0.0, min(12.0, float(m_draft.group(1))))
 
     if "p0" in ov and ov["p0"] is not None:
-        p0 = max(0.4, min(2.5, float(ov["p0"])))
+        p0 = max(0.4, min(2.5, _require_float("p0", ov["p0"])))
     if "p1" in ov and ov["p1"] is not None:
-        p1 = max(0.4, min(2.5, float(ov["p1"])))
+        p1 = max(0.4, min(2.5, _require_float("p1", ov["p1"])))
     if "p2" in ov and ov["p2"] is not None:
-        p2 = max(0.4, min(2.5, float(ov["p2"])))
+        p2 = max(0.4, min(2.5, _require_float("p2", ov["p2"])))
     if "p3" in ov and ov["p3"] is not None:
-        p3 = max(3.0, min(12.0, float(ov["p3"])))
+        p3 = max(3.0, min(12.0, _require_float("p3", ov["p3"])))
     if "y_cut" in ov and ov["y_cut"] is not None:
-        y_cut = max(0.05, min(0.95, float(ov["y_cut"])))
+        y_cut = max(0.05, min(0.95, _require_float("y_cut", ov["y_cut"])))
     if "gap_mm" in ov and ov["gap_mm"] is not None:
-        gap_mm = max(-10.0, min(40.0, float(ov["gap_mm"])))
+        gap_mm = max(-10.0, min(40.0, _require_float("gap_mm", ov["gap_mm"])))
     if "feature_step" in ov and ov["feature_step"] is not None:
-        feature_step = max(1, min(4, int(ov["feature_step"])))
+        feature_step = max(1, min(4, _require_int("feature_step", ov["feature_step"])))
     if "draft_deg" in ov and ov["draft_deg"] is not None:
-        draft_deg = max(0.0, min(15.0, float(ov["draft_deg"])))
+        draft_deg = max(0.0, min(12.0, _require_float("draft_deg", ov["draft_deg"])))
 
     if use_ast and not ast_ops:
         ast_ops = _default_custom_ast_ops(p0, p1, p2, p3, gap_mm)
@@ -599,7 +1002,7 @@ def eval_pure_python(
     y_cut = float(params["y_cut"])
     gap_mm = float(params["gap_mm"])
     feature_step = max(1, min(4, int(params.get("feature_step", 4))))
-    draft_deg = max(0.0, min(15.0, float(params.get("draft_deg", 0.0))))
+    draft_deg = max(0.0, min(12.0, float(params.get("draft_deg", 0.0))))
     ast_ops: list[list[float]] = list(params.get("ast_ops") or [])
     use_ast = bool(params.get("use_ast")) and len(ast_ops) > 0
 
@@ -608,10 +1011,11 @@ def eval_pure_python(
     genus = 0
 
     if use_ast:
+        total_cnt = min(32, len(ast_ops))
         max_ops = (
-            max(1, min(len(ast_ops), math.ceil((len(ast_ops) * feature_step) / 4)))
+            max(1, (total_cnt * feature_step + 3) // 4)
             if feature_step < 4
-            else min(32, len(ast_ops))
+            else total_cnt
         )
         prev_max_y = 0.0
         for row in ast_ops[:max_ops]:
@@ -625,8 +1029,8 @@ def eval_pure_python(
             met, rough = float(row[11]), float(row[12])
             on_prev = int(row[14])
             gap_w = float(row[15]) * 0.01
-            y0 = (prev_max_y + gap_w) if on_prev == 1 else cy
-            if op == 1:  # OP_BOX
+            y0 = (prev_max_y + gap_w) if on_prev == 1 else (cy + gap_w)
+            if op in (1, 8):  # OP_BOX / OP_SHELL_BOX
                 sy = max(0.05, a1)
                 bb = [cx - 0.5 * a0, y0, cz - 0.5 * a2, cx + 0.5 * a0, y0 + sy, cz + 0.5 * a2]
                 prev_max_y = y0 + sy
@@ -641,7 +1045,7 @@ def eval_pure_python(
                 if a3 > 0.02:
                     genus += 1
                 prev_max_y = y0 + a2
-            elif op == 6:  # OP_LOFT
+            elif op in (6, 7):  # OP_LOFT / OP_REVOLVE_PULLEY
                 r_max = max(a0, max(0.2, a1))
                 bb = [cx - r_max, y0, cz - r_max, cx + r_max, y0 + a2, cz + r_max]
                 genus += 1
@@ -772,13 +1176,13 @@ def eval_geometry(params: dict[str, Any], include_mesh: bool = False, force_fall
     try:
         proc = subprocess.run(
             [node_bin, "-e", _NODE_WASM_RUNNER],
-            input=json.dumps(runner_req, separators=(",", ":")),
+            input=_strict_json_dumps(runner_req),
             capture_output=True,
             text=True,
             check=True,
             timeout=15,
         )
-        data = json.loads(proc.stdout)
+        data = _strict_json_loads(proc.stdout)
         if include_mesh:
             if "verts_b64" in data:
                 raw_bytes = base64.b64decode(data.pop("verts_b64"))
@@ -1039,7 +1443,7 @@ def _write_glb(path: Path, verts: list[float], name: str) -> int:
             {"bufferView": 2, "componentType": 5126, "count": v_cnt, "type": "VEC3"},
         ],
     }
-    json_raw = json.dumps(gltf, separators=(",", ":")).encode("utf-8")
+    json_raw = _strict_json_dumps(gltf).encode("utf-8")
     json_pad = (4 - (len(json_raw) % 4)) % 4
     json_chunk = json_raw + (b" " * json_pad)
 
@@ -1060,8 +1464,8 @@ def _norm3(x: float, y: float, z: float, fallback: tuple[float, float, float]) -
 
 
 def _write_step_ap242(path: Path, verts: list[float], name: str, bbox_mm: list[float]) -> int:
-    """Write valid ISO 10303-21 AP242 STEP with real PLANE + AXIS2_PLACEMENT_3D + DIRECTION +
-    ADVANCED_FACE + CLOSED_SHELL + MANIFOLD_SOLID_BREP + STYLED_ITEM + PMI (never `$,.T.`)."""
+    """Write valid ISO 10303-21 AP242 STEP with outward CCW PLANE + AXIS2_PLACEMENT_3D + DIRECTION +
+    ADVANCED_FACE + CLOSED_SHELL + MANIFOLD_SOLID_BREP + STYLED_ITEM + valid AP242 PMI."""
     v_cnt = len(verts) // 12
     safe = re.sub(r"[^A-Za-z0-9_]", "_", name)
     bw = bbox_mm[0] if bbox_mm else 0.0
@@ -1076,28 +1480,34 @@ def _write_step_ap242(path: Path, verts: list[float], name: str, bbox_mm: list[f
         "DATA;",
         "#1=APPLICATION_CONTEXT('managed model based 3d engineering');",
         "#2=PRODUCT_DEFINITION_CONTEXT('part definition',#1,'design');",
-        f"#3=PRODUCT('{safe}','{safe}','',());",
-        "#4=COLOUR_RGB('PartAlbedo',0.620000,0.720000,0.860000);",
-        "#5=FILL_AREA_STYLE_COLOUR('SurfaceFill',#4);",
-        "#6=FILL_AREA_STYLE('FillStyle',(#5));",
-        "#7=SURFACE_STYLE_FILL_AREA(#6);",
-        "#8=SURFACE_SIDE_STYLE('SideStyle',(#7));",
-        "#9=SURFACE_STYLE_USAGE(.BOTH.,#8);",
-        "#10=PRESENTATION_STYLE_ASSIGNMENT((#9));",
-        "#11=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );",
-        "#12=( NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.) );",
-        "#13=( NAMED_UNIT(*) SI_UNIT($,.STERADIAN.) SOLID_ANGLE_UNIT() );",
-        "#14=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.0E-5),#11,'distance_accuracy_value','');",
-        "#15=( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#14)) GLOBAL_UNIT_ASSIGNED_CONTEXT((#11,#12,#13)) REPRESENTATION_CONTEXT('3D','MM') );",
+        "#3=PRODUCT_CONTEXT('',#1,'mechanical');",
+        f"#4=PRODUCT('{safe}','{safe}','',(#3));",
+        "#5=PRODUCT_DEFINITION_FORMATION('','',#4);",
+        "#6=PRODUCT_DEFINITION('design','',#5,#2);",
+        "#7=PRODUCT_DEFINITION_SHAPE('','',#6);",
+        "#8=COLOUR_RGB('PartAlbedo',0.620000,0.720000,0.860000);",
+        "#9=FILL_AREA_STYLE_COLOUR('SurfaceFill',#8);",
+        "#10=FILL_AREA_STYLE('FillStyle',(#9));",
+        "#11=SURFACE_STYLE_FILL_AREA(#10);",
+        "#12=SURFACE_SIDE_STYLE('SideStyle',(#11));",
+        "#13=SURFACE_STYLE_USAGE(.BOTH.,#12);",
+        "#14=PRESENTATION_STYLE_ASSIGNMENT((#13));",
+        "#15=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );",
+        "#16=( NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.) );",
+        "#17=( NAMED_UNIT(*) SI_UNIT($,.STERADIAN.) SOLID_ANGLE_UNIT() );",
+        "#18=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.0E-5),#15,'distance_accuracy_value','');",
+        "#19=( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#18)) GLOBAL_UNIT_ASSIGNED_CONTEXT((#15,#16,#17)) REPRESENTATION_CONTEXT('3D','MM') );",
     ]
     eid = 20
     face_ids: list[str] = []
     for t in range(0, v_cnt - 2, 3):
         o0, o1, o2 = t * 12, (t + 1) * 12, (t + 2) * 12
-        # CAD Z-up coordinates in mm: (x, z, y) * 100
+        # CAD Z-up coordinates in mm: (x, z, y) * 100.
+        # Because (x, y, z) -> (x, z, y) is a reflection (det = -1), swap (p1, p2)
+        # so triangle winding stays CCW and computed face normals `dn` point OUTWARD.
         a = (verts[o0] * 100.0, verts[o0 + 2] * 100.0, verts[o0 + 1] * 100.0)
-        b = (verts[o1] * 100.0, verts[o1 + 2] * 100.0, verts[o1 + 1] * 100.0)
-        c = (verts[o2] * 100.0, verts[o2 + 2] * 100.0, verts[o2 + 1] * 100.0)
+        b = (verts[o2] * 100.0, verts[o2 + 2] * 100.0, verts[o2 + 1] * 100.0)
+        c = (verts[o1] * 100.0, verts[o1 + 2] * 100.0, verts[o1 + 1] * 100.0)
         e01 = (b[0] - a[0], b[1] - a[1], b[2] - a[2])
         e12 = (c[0] - b[0], c[1] - b[1], c[2] - b[2])
         e20 = (a[0] - c[0], a[1] - c[1], a[2] - c[2])
@@ -1156,14 +1566,20 @@ def _write_step_ap242(path: Path, verts: list[float], name: str, bbox_mm: list[f
         lines.append(f"#{af}=ADVANCED_FACE('',(#{fb}),#{pl},.T.);")
         face_ids.append(f"#{af}")
 
-    sh, br, rep, st, df, dm, fl = eid, eid + 1, eid + 2, eid + 3, eid + 4, eid + 5, eid + 6
+    sh, br, rep, sdr, st = eid, eid + 1, eid + 2, eid + 3, eid + 4
+    sa, df, dm, lmw_w, dcr, lmw_f, fl = eid + 5, eid + 6, eid + 7, eid + 8, eid + 9, eid + 10, eid + 11
     lines.append(f"#{sh}=CLOSED_SHELL('',({','.join(face_ids)}));")
     lines.append(f"#{br}=MANIFOLD_SOLID_BREP('{safe}',#{sh});")
-    lines.append(f"#{rep}=ADVANCED_BREP_SHAPE_REPRESENTATION('{safe}',(#{br}),#15);")
-    lines.append(f"#{st}=STYLED_ITEM('PartStyle',(#10),#{br});")
-    lines.append(f"#{df}=DATUM_FEATURE('A','Primary Datum Plane',#{br},.T.);")
-    lines.append(f"#{dm}=DIMENSIONAL_SIZE(#{br},'EnvelopeWidth={bw:.3f}mm +/-0.05mm');")
-    lines.append(f"#{fl}=FLATNESS_TOLERANCE('DatumA_Flatness','0.02mm',#{br},#{br});")
+    lines.append(f"#{rep}=ADVANCED_BREP_SHAPE_REPRESENTATION('{safe}',(#{br}),#19);")
+    lines.append(f"#{sdr}=SHAPE_DEFINITION_REPRESENTATION(#7,#{rep});")
+    lines.append(f"#{st}=STYLED_ITEM('PartStyle',(#14),#{br});")
+    lines.append(f"#{sa}=SHAPE_ASPECT('PrimaryDatumSurface','',#7,.T.);")
+    lines.append(f"#{df}=DATUM_FEATURE('A','Primary Datum Plane',#7,.T.);")
+    lines.append(f"#{dm}=DIMENSIONAL_SIZE(#{sa},'EnvelopeWidth');")
+    lines.append(f"#{lmw_w}=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE({bw:.6f}),#15);")
+    lines.append(f"#{dcr}=DIMENSIONAL_CHARACTERISTIC_REPRESENTATION(#{dm},#{lmw_w});")
+    lines.append(f"#{lmw_f}=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.020000),#15);")
+    lines.append(f"#{fl}=FLATNESS_TOLERANCE('DatumA_Flatness','',#{lmw_f},#{sa});")
     lines.append("ENDSEC;")
     lines.append("END-ISO-10303-21;")
     text = "\n".join(lines) + "\n"
@@ -1495,7 +1911,7 @@ class FlintCadMcpServer:
         params = copy.deepcopy(self.state["params"])
         res = self.state["metrics"]
         if "y_cut" in args and args["y_cut"] is not None:
-            new_y = max(0.05, min(0.95, float(args["y_cut"])))
+            new_y = max(0.05, min(0.95, _require_float("y_cut", args["y_cut"])))
             if abs(new_y - params["y_cut"]) > 1e-6:
                 params["y_cut"] = new_y
                 res = eval_geometry(params, include_mesh=False, force_fallback=self.force_fallback)
@@ -1507,8 +1923,8 @@ class FlintCadMcpServer:
             "preset": meta["name"],
             "preset_id": pid,
             "syntax": params["syntax"],
-            "feature_step": params.get("feature_step", 4),
-            "draft_deg": params.get("draft_deg", 0.0),
+            "feature_step": res.get("feature_step", params.get("feature_step", 4)),
+            "draft_deg": res.get("draft_deg", params.get("draft_deg", 0.0)),
             "bbox": res["bbox"],
             "volume_cm3": res["volume_cm3"],
             "area_cm2": res["area_cm2"],
@@ -1559,7 +1975,15 @@ class FlintCadMcpServer:
                 "committed_rev": len(self.committed_history),
             }
         if action == "rollback":
-            steps = max(1, int(args.get("steps", 1)))
+            raw_steps = args.get("steps", 1)
+            steps = 1 if raw_steps is None else _require_int("steps", raw_steps)
+            if steps < 1:
+                return {
+                    "ok": False,
+                    "action": "rollback",
+                    "error": "invalid_steps:must_be_>=_1",
+                    "depth": len(self.tx_stack),
+                }
             if not self.tx_stack:
                 return {"ok": False, "action": "rollback", "error": "no_open_transaction", "depth": 0}
             popped = None
@@ -1653,8 +2077,11 @@ class FlintCadMcpServer:
                 "error": {"code": -32600, "message": "Invalid Request: expected JSON object"},
             }
         method = req.get("method")
+        is_notification = "id" not in req
         req_id = req.get("id")
         if not isinstance(method, str) or not method:
+            if is_notification:
+                return None
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -1667,13 +2094,15 @@ class FlintCadMcpServer:
         elif isinstance(raw_params, dict):
             params = raw_params
         else:
+            if is_notification:
+                return None
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "error": {"code": -32602, "message": "Invalid params: expected object"},
             }
 
-        if method == "notifications/initialized" or (req_id is None and method.startswith("notifications/")):
+        if is_notification or method == "notifications/initialized" or (req_id is None and method.startswith("notifications/")):
             return None
 
         if method == "initialize":
@@ -1727,7 +2156,7 @@ class FlintCadMcpServer:
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "result": {
-                    "content": [{"type": "text", "text": json.dumps(res, separators=(",", ":"))}],
+                    "content": [{"type": "text", "text": _strict_json_dumps(res)}],
                     "isError": not bool(res.get("ok", False)),
                 },
             }
@@ -1740,7 +2169,7 @@ class FlintCadMcpServer:
 
 
 def _write_rpc_frame(stdout_buf: BinaryIO, obj: dict[str, Any], use_cl: bool) -> None:
-    payload = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+    payload = _strict_json_dumps(obj).encode("utf-8")
     if use_cl:
         stdout_buf.write(f"Content-Length: {len(payload)}\r\n\r\n".encode("ascii") + payload)
     else:
@@ -1779,10 +2208,10 @@ def serve_stdio(
             continue
 
         use_cl = False
+        low_stripped = stripped.lower()
         is_header_line = (
-            b":" in stripped
-            and not stripped.startswith(b"{")
-            and not stripped.startswith(b"[")
+            low_stripped.startswith(b"content-length:")
+            or low_stripped.startswith(b"content-type:")
         )
         if is_header_line:
             use_cl = True
@@ -1830,7 +2259,7 @@ def serve_stdio(
             raw_body = stripped
 
         try:
-            req = json.loads(raw_body.decode("utf-8"))
+            req = _strict_json_loads(raw_body.decode("utf-8"))
         except Exception as exc:
             _write_rpc_frame(
                 out_b,
@@ -1905,6 +2334,7 @@ def run_self_test() -> int:
     eval_props = list_resp["result"]["tools"][0]["inputSchema"]["properties"]
     assert eval_props["preset_id"]["maximum"] == 8
     assert "feature_step" in eval_props and "draft_deg" in eval_props
+    assert eval_props["draft_deg"]["maximum"] == 12.0
     insp_props = list_resp["result"]["tools"][1]["inputSchema"]["properties"]
     assert "step_path" in insp_props and "step_text" in insp_props
     print(f"[PASS] MCP initialize + tools/list -> {tool_names}")
@@ -1922,7 +2352,7 @@ def run_self_test() -> int:
     assert "lint" not in ev1, f"Expected 0-token clean lint, got {ev1}"
     print(f"[PASS] Tool 1 eval (Forma-Pipe) -> tris={ev1['tris']} parts={ev1['parts']} genus={ev1['genus']} backend={ev1['backend']} eval_ms={ev1['eval_ms']}")
 
-    # 2b. Live Custom AST eval (preset_id == 8 & auto-detected Forma-Pipe primitives)
+    # 2b. Live Custom AST eval (preset_id == 8, Preset 8 b123Code >= 8 ops, variables, continuations, Pos/GridLocations)
     custom_ast_code = (
         'base = plate(380, 320, 34, bore=44) | mat("steel")\n'
         'duct = loft(78, 56, 110) | on(base, gap=0.0) | mat("copper")\n'
@@ -1934,7 +2364,53 @@ def run_self_test() -> int:
     assert ev_ast["tris"] > 0 and ev_ast["parts"] >= 4 and ev_ast.get("ast_ops", 0) == 9
     ev_ast_auto = _call_mcp_tool(srv, 301, "eval", {"code": 'base = box(200, 160, 30) | mat("steel")\npost = cyl(45, 70) | on(base, gap=0.0) | mat("copper")\n'})
     assert ev_ast_auto["ok"] is True and ev_ast_auto["preset_id"] == 8 and ev_ast_auto.get("ast_ops", 0) == 2
-    print(f"[PASS] Tool 1 eval (Live Custom AST preset 8) -> tris={ev_ast['tris']} parts={ev_ast['parts']} ast_ops={ev_ast.get('ast_ops')} backend={ev_ast['backend']}")
+
+    # Preset 8 b123Code parity: scalar vars, RectangleRounded, extrude, named on(base), RegularPolygon, PolarLocations
+    preset8_b123 = (
+        "# Live build123d AST — real build123d ops, variables & PolarLocations!\n"
+        "w = 380\n"
+        "d = 320\n"
+        'base = RectangleRounded(w, d, 40)\n'
+        '  | extrude(34, bore=44)\n'
+        '  | mat("steel")\n'
+        'hub  = Cylinder(74, 90, bore=44) | on(base, gap=0.0) | mat("teal")\n'
+        'bolts = RegularPolygon(18, 6) | extrude(24) | PolarLocations(138, 6, y=34) | mat("brass")\n'
+    )
+    b123_ops = compile_script_to_ops(preset8_b123)
+    assert len(b123_ops) == 8, f"Expected Preset 8 b123Code to compile to 8 ops, got {len(b123_ops)}"
+    assert abs(b123_ops[1][2] - 0.34) < 1e-6 and b123_ops[1][14] == 0.0, "Named on(base) must resolve base top Y=0.34"
+    ev_b123 = _call_mcp_tool(srv, 302, "eval", {"code": preset8_b123})
+    assert ev_b123["ok"] is True and ev_b123["preset_id"] == 8 and ev_b123.get("ast_ops") == 8
+    assert ev_b123["tris"] > 0 and ev_b123["parts"] == 8
+
+    # Single-truncation feature_step=2 accuracy on 8-op program (must run 4 ops, NOT double-truncated to 2!)
+    ev_b123_s2 = _call_mcp_tool(srv, 303, "eval", {"code": preset8_b123, "preset_id": 8, "feature_step": 2})
+    assert ev_b123_s2["ok"] is True and ev_b123_s2.get("ast_ops") == 4
+    assert ev_b123_s2["parts"] == 4, f"Expected 4 parts at feature_step=2 (single truncation), got {ev_b123_s2['parts']}"
+
+    # Verify GridLocations(sx, sy, nx, ny) vs pattern_grid(nx, nz, sx, sz), Pos(X=,Y=,Z=), revolve, shell, chamfer
+    adv_code = (
+        "s = 100 + 20\n"
+        'encl = shell(s * 2, 180, 60, wall=10) | mat("slate")\n'
+        'pul  = revolve(80, 25, 40) | Pos(X=10, Y=20, Z=75) | mat("brass")\n'
+        'cham = box(50, 40, 30) | chamfer(6) | on(encl) | mat("steel")\n'
+        'g1   = cyl(10, 20) | GridLocations(160, 120, 2, 3) | mat("copper")\n'
+        'g2   = cyl(10, 20) | pattern_grid(3, 2, 160, 120) | mat("titanium")\n'
+    )
+    adv_ops = compile_script_to_ops(adv_code)
+    assert len(adv_ops) == 15, f"Expected 1+1+1+6+6=15 ops, got {len(adv_ops)}"
+    assert adv_ops[0][0] == 8.0 and abs(adv_ops[0][4] - 2.40) < 1e-6  # shell with scalar expr s*2=240mm
+    assert adv_ops[1][0] == 7.0 and abs(adv_ops[1][1] - 0.10) < 1e-6 and abs(adv_ops[1][2] - 0.75) < 1e-6 and abs(adv_ops[1][3] - 0.20) < 1e-6  # Pos Z->cy!
+    assert adv_ops[2][0] == 1.0 and abs(adv_ops[2][7] - 0.06) < 1e-6 and abs(adv_ops[2][2] - 0.60) < 1e-6  # chamfer & named on(encl)
+    # GridLocations(160, 120, 2, 3): 2 columns in X (x = +/-0.80), 3 rows in Z (z = -1.2, 0, +1.2)
+    g1_xs = sorted({round(op[1], 3) for op in adv_ops[3:9]})
+    g1_zs = sorted({round(op[3], 3) for op in adv_ops[3:9]})
+    assert g1_xs == [-0.8, 0.8] and g1_zs == [-1.2, 0.0, 1.2], f"GridLocations arg order wrong: xs={g1_xs} zs={g1_zs}"
+    # pattern_grid(3, 2, 160, 120): 3 columns in X (x = -1.6, 0, +1.6), 2 rows in Z (z = +/-0.60)
+    g2_xs = sorted({round(op[1], 3) for op in adv_ops[9:15]})
+    g2_zs = sorted({round(op[3], 3) for op in adv_ops[9:15]})
+    assert g2_xs == [-1.6, 0.0, 1.6] and g2_zs == [-0.6, 0.6], f"pattern_grid arg order wrong: xs={g2_xs} zs={g2_zs}"
+    print(f"[PASS] Tool 1 eval (Live Custom AST + Preset 8 b123Code 8 ops + step2=4 single-truncation + Pos/GridLocations) -> backend={ev_b123['backend']}")
 
     # 2c. FeatureTree rollback (`feature_step`) + injection-molding `draft_deg`
     ev_step4 = _call_mcp_tool(srv, 31, "eval", {"code": forma_code, "feature_step": 4, "draft_deg": 0.0})
@@ -1946,7 +2422,9 @@ def run_self_test() -> int:
     insp_draft = _call_mcp_tool(srv, 331, "inspect", {})
     assert ev_draft["ok"] and ev_draft["draft_deg"] == 8.0
     assert insp_draft["section"]["area_cm2"] < insp_nodraft["section"]["area_cm2"]
-    print(f"[PASS] FeatureTree rollback (step1 parts={ev_step1['parts']} < step4 parts={ev_step4['parts']}) + draft_deg=8.0 (sec {insp_nodraft['section']['area_cm2']} -> {insp_draft['section']['area_cm2']} cm2)")
+    ev_draft_clamp = _call_mcp_tool(srv, 332, "eval", {"code": forma_code, "feature_step": 4, "draft_deg": 15.0})
+    assert ev_draft_clamp["ok"] and ev_draft_clamp["draft_deg"] == 12.0, f"Expected draft_deg clamped to 12.0, got {ev_draft_clamp['draft_deg']}"
+    print(f"[PASS] FeatureTree rollback (step1 parts={ev_step1['parts']} < step4 parts={ev_step4['parts']}) + draft_deg=8.0 & clamp 15->12")
 
     # Restore flange as active model for tx & export checks
     _ = _call_mcp_tool(srv, 34, "eval", {"code": forma_code})
@@ -2052,9 +2530,45 @@ def run_self_test() -> int:
         assert "PLANE(" in step_txt and "AXIS2_PLACEMENT_3D(" in step_txt and "DIRECTION(" in step_txt
         assert "ADVANCED_FACE(" in step_txt and "CLOSED_SHELL(" in step_txt and "MANIFOLD_SOLID_BREP(" in step_txt
         assert "STYLED_ITEM(" in step_txt
+        assert "PRODUCT_DEFINITION_SHAPE(" in step_txt and "SHAPE_ASPECT(" in step_txt
+        assert "LENGTH_MEASURE_WITH_UNIT(" in step_txt and "DIMENSIONAL_CHARACTERISTIC_REPRESENTATION(" in step_txt
         assert "DIMENSIONAL_SIZE(" in step_txt and "FLATNESS_TOLERANCE(" in step_txt and "DATUM_FEATURE(" in step_txt
         assert "$,.T." not in step_txt, "STEP AP242 must never emit null surface `$,.T.`!"
         assert "FACE_SURFACE(" not in step_txt, "STEP AP242 should emit valid ADVANCED_FACE+PLANE!"
+        # Verify PMI entities reference SHAPE_ASPECT / PRODUCT_DEFINITION_SHAPE, NOT MANIFOLD_SOLID_BREP (#br)!
+        br_m = re.search(r"#(\d+)=MANIFOLD_SOLID_BREP\(", step_txt)
+        assert br_m is not None
+        br_ref = f"#{br_m.group(1)}"
+        for pmi_ent in ("DATUM_FEATURE(", "DIMENSIONAL_SIZE(", "FLATNESS_TOLERANCE("):
+            pmi_line = next(ln for ln in step_txt.splitlines() if pmi_ent in ln)
+            assert br_ref not in pmi_line, f"Invalid AP242 PMI references MANIFOLD_SOLID_BREP {br_ref}: {pmi_line}"
+
+        # Verify STEP AP242 outward CCW triangle winding & outward PLANE normals (signed volume > 0!)
+        step_pts: dict[int, tuple[float, float, float]] = {}
+        step_dirs: dict[int, tuple[float, float, float]] = {}
+        for ln in step_txt.splitlines():
+            pm = re.match(r"#(\d+)=CARTESIAN_POINT\('',\(([^,]+),([^,]+),([^)]+)\)\);", ln)
+            if pm:
+                step_pts[int(pm.group(1))] = (float(pm.group(2)), float(pm.group(3)), float(pm.group(4)))
+            dm = re.match(r"#(\d+)=DIRECTION\('',\(([^,]+),([^,]+),([^)]+)\)\);", ln)
+            if dm:
+                step_dirs[int(dm.group(1))] = (float(dm.group(2)), float(dm.group(3)), float(dm.group(4)))
+        signed_vol6 = 0.0
+        checked_faces = 0
+        for ln in step_txt.splitlines():
+            axm = re.match(r"#\d+=AXIS2_PLACEMENT_3D\('',#(\d+),#(\d+),#\d+\);", ln)
+            if axm:
+                p0_id, dn_id = int(axm.group(1)), int(axm.group(2))
+                if p0_id in step_pts and (p0_id + 1) in step_pts and (p0_id + 2) in step_pts and dn_id in step_dirs:
+                    pa, pb, pc = step_pts[p0_id], step_pts[p0_id + 1], step_pts[p0_id + 2]
+                    dn = step_dirs[dn_id]
+                    ux, uy, uz = pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]
+                    vx, vy, vz = pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]
+                    cx_n, cy_n, cz_n = uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx
+                    assert cx_n * dn[0] + cy_n * dn[1] + cz_n * dn[2] > 0.0, "STEP PLANE normal disagrees with CCW loop"
+                    signed_vol6 += pa[0] * (pb[1] * pc[2] - pb[2] * pc[1]) + pa[1] * (pb[2] * pc[0] - pb[0] * pc[2]) + pa[2] * (pb[0] * pc[1] - pb[1] * pc[0])
+                    checked_faces += 1
+        assert checked_faces > 0 and signed_vol6 > 0.0, f"STEP mesh has inverted inward normals! signed_vol6={signed_vol6}"
 
         # Round-trip inspect on the exported STEP file via step_path
         insp_file = _call_mcp_tool(srv, 37, "inspect", {"step_path": str(by_fmt["step"])})
@@ -2108,6 +2622,52 @@ def run_self_test() -> int:
     assert bad_type is not None and bad_type["result"]["isError"] is True
     assert "tool_exception" in bad_type["result"]["content"][0]["text"]
 
+    # Reject JSON booleans for numeric/int fields and reject steps < 1 on tx(rollback)
+    bad_bool_f = srv.handle_jsonrpc({
+        "jsonrpc": "2.0", "id": 42, "method": "tools/call",
+        "params": {"name": "eval", "arguments": {"code": "box(10,10,10)", "p0": True}},
+    })
+    assert bad_bool_f is not None and bad_bool_f["result"]["isError"] is True
+    assert "invalid_number:p0" in bad_bool_f["result"]["content"][0]["text"]
+
+    bad_bool_i = srv.handle_jsonrpc({
+        "jsonrpc": "2.0", "id": 43, "method": "tools/call",
+        "params": {"name": "eval", "arguments": {"code": "box(10,10,10)", "feature_step": False}},
+    })
+    assert bad_bool_i is not None and bad_bool_i["result"]["isError"] is True
+    assert "invalid_integer:feature_step" in bad_bool_i["result"]["content"][0]["text"]
+
+    bad_steps0 = _call_mcp_tool(srv, 44, "tx", {"action": "rollback", "steps": 0})
+    assert bad_steps0["ok"] is False and "invalid_steps" in bad_steps0["error"]
+    bad_steps_neg = _call_mcp_tool(srv, 45, "tx", {"action": "rollback", "steps": -2})
+    assert bad_steps_neg["ok"] is False and "invalid_steps" in bad_steps_neg["error"]
+    bad_steps_bool = srv.handle_jsonrpc({
+        "jsonrpc": "2.0", "id": 46, "method": "tools/call",
+        "params": {"name": "tx", "arguments": {"action": "rollback", "steps": True}},
+    })
+    assert bad_steps_bool is not None and bad_steps_bool["result"]["isError"] is True
+
+    # JSON-RPC 2.0 Notification silence: ANY request object without `"id"` MUST return None!
+    assert srv.handle_jsonrpc({"jsonrpc": "2.0", "method": "ping"}) is None
+    assert srv.handle_jsonrpc({"jsonrpc": "2.0", "method": "notifications/initialized"}) is None
+    assert srv.handle_jsonrpc({"jsonrpc": "2.0", "method": "unknown/notify", "params": {}}) is None
+
+    # NDJSON stream test: reject NaN/Infinity, arbitrary `:` non-header line does NOT hang, notification stays silent
+    ndjson_in = (
+        b'{"jsonrpc":"2.0","method":"ping"}\n'
+        b'foo: bar\n'
+        b'{"jsonrpc":"2.0","id":201,"method":"tools/call","params":{"name":"eval","arguments":{"code":"box(10,10,10)","p0":NaN}}}\n'
+        b'{"jsonrpc":"2.0","id":202,"method":"ping"}\n'
+    )
+    nd_out = io.BytesIO()
+    serve_stdio(stdin_buf=io.BytesIO(ndjson_in), stdout_buf=nd_out, server=FlintCadMcpServer())
+    nd_lines = [ln for ln in nd_out.getvalue().decode("utf-8").splitlines() if ln.strip()]
+    assert len(nd_lines) == 3, f"Expected 3 NDJSON responses (notification silent), got {len(nd_lines)}: {nd_lines}"
+    nd_objs = [_strict_json_loads(ln) for ln in nd_lines]
+    assert nd_objs[0]["error"]["code"] == -32700  # `foo: bar` rejected cleanly without hanging
+    assert nd_objs[1]["error"]["code"] == -32700  # `NaN` rejected strictly
+    assert nd_objs[2]["id"] == 202 and "result" in nd_objs[2]
+
     # Stream framing test: Content-Type before Content-Length + bad Content-Length + bad JSON + non-dict JSON
     msg_ping = b'{"jsonrpc":"2.0","id":101,"method":"ping"}'
     msg_bad_json = b"{broken json"
@@ -2133,7 +2693,7 @@ def run_self_test() -> int:
     assert frames[2]["error"]["code"] == -32700
     assert frames[3]["error"]["code"] == -32600
     assert frames[4]["id"] == 102 and "result" in frames[4]
-    print("[PASS] JSON-RPC 2.0 multi-header Content-Length framing & malformed payload recovery")
+    print("[PASS] JSON-RPC 2.0 multi-header framing, NaN/bool/steps=0 validation, outward STEP normals, valid AP242 PMI & notification silence")
 
     print("=== ALL 4 MCP TOOLS & PROTOCOL CHECKS PASSED (EXIT 0) ===")
     return 0

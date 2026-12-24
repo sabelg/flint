@@ -53,7 +53,7 @@ EXPORTS = (
 def find_mojo() -> str:
     for cand in (
         ROOT / ".pixi/envs/default/bin/mojo",
-        Path("/home/user/flint/.pixi/envs/default/bin/mojo"),
+        Path.cwd() / ".pixi/envs/default/bin/mojo",
     ):
         if cand.is_file():
             return str(cand)

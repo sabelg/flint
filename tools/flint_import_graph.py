@@ -594,6 +594,16 @@ def compute_ci_plan(
         or c == "tools/flint_bench.py"
         for c in norm_changed
     )
+    run_cad_v6 = full_rebuild or any(
+        c == "tools/cad_v6_tool.mojo"
+        or c == "tools/flint_cad_mcp.py"
+        or c.startswith("src/flint/procedural/")
+        or c.startswith("examples/flint_forma123/")
+        for c in norm_changed
+    )
+    if run_cad_v6 and not full_rebuild:
+        if (resolved_root / "tests" / "test_flint_v6_cli_mcp.mojo").is_file():
+            impacted_core.add("test_flint_v6_cli_mcp")
 
     # Estimate wall-clock minutes with 4-way parallel incremental builds (budget < 15m).
     est_min = 0.5
@@ -605,6 +615,8 @@ def compute_ci_plan(
         est_min += 0.5
     if run_live_mcp:
         est_min += 1.0
+    if run_cad_v6:
+        est_min += 0.5
     if run_template_smoke:
         est_min += 1.0
     est_min = round(est_min, 2)
@@ -652,6 +664,7 @@ def compute_ci_plan(
         "run_template_smoke": run_template_smoke,
         "run_perf_gate": run_perf_gate,
         "run_live_mcp": run_live_mcp,
+        "run_cad_v6": run_cad_v6,
         "estimated_minutes": est_min,
         "within_15m_budget": est_min <= 15.0,
     }
@@ -907,7 +920,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 print(f"  python_tests:  {', '.join(plan['impacted_python_tests']) or '(none)'}")
                 print(
                     f"  gates: bridge={plan['run_bridge_check']} fuzz={plan['run_fuzz']} "
-                    f"templates={plan['run_template_smoke']} perf={plan['run_perf_gate']} live_mcp={plan['run_live_mcp']}"
+                    f"templates={plan['run_template_smoke']} perf={plan['run_perf_gate']} "
+                    f"live_mcp={plan['run_live_mcp']} cad_v6={plan['run_cad_v6']}"
                 )
             return 0
 

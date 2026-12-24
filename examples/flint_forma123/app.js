@@ -191,13 +191,19 @@ bolts = RegularPolygon(18, 6) | extrude(24) | PolarLocations(138, ${p.p3}, y=34)
 ];
 
 const MAT_PALETTE = {
-  steel:    [0.64, 0.74, 0.86, 0.90, 0.24],
-  brushed_steel: [0.64, 0.74, 0.86, 0.90, 0.24],
-  brass:    [0.90, 0.68, 0.28, 0.94, 0.20],
-  copper:   [0.90, 0.52, 0.34, 0.94, 0.22],
-  titanium: [0.76, 0.80, 0.86, 0.94, 0.20],
-  teal:     [0.18, 0.72, 0.76, 0.78, 0.26],
-  slate:    [0.36, 0.44, 0.56, 0.76, 0.32],
+  steel:          [0.64, 0.74, 0.86, 0.90, 0.24],
+  brushed_steel:  [0.64, 0.74, 0.86, 0.90, 0.24],
+  chrome_steel:   [0.78, 0.84, 0.92, 0.95, 0.16],
+  brass:          [0.90, 0.68, 0.28, 0.94, 0.20],
+  machined_brass: [0.90, 0.68, 0.28, 0.94, 0.20],
+  copper:         [0.90, 0.52, 0.34, 0.94, 0.22],
+  polished_copper:[0.92, 0.54, 0.36, 0.95, 0.20],
+  titanium:       [0.76, 0.80, 0.86, 0.94, 0.20],
+  teal:           [0.18, 0.72, 0.76, 0.78, 0.26],
+  anodized_teal:  [0.18, 0.72, 0.76, 0.78, 0.26],
+  anodized_cyan:  [0.22, 0.74, 0.90, 0.78, 0.22],
+  slate:          [0.36, 0.44, 0.56, 0.76, 0.32],
+  anodized_slate: [0.36, 0.44, 0.56, 0.76, 0.32],
 };
 
 class FlintForma123App {
@@ -290,7 +296,9 @@ class FlintForma123App {
     this.draftDeg = 0.0;
     this.explode = 0.0;
     this.selectedPart = -1;
+    this.measureMode = false;
     this.measurePts = [];
+    document.getElementById("btn-measure")?.classList.remove("active");
     if (this.renderer) {
       this.renderer.setSelectedPart(-1);
       this.renderer.setMeasurePoints(null, null);
@@ -451,8 +459,11 @@ class FlintForma123App {
             if (!kv) continue;
             const v = numVal(kv[2]) * sc;
             if (!Number.isFinite(v)) continue;
-            const k = kv[1].toLowerCase();
-            if (k === "x") cx = v; else if (k === "y") cy = v; else if (k === "z") cz = v;
+            // In build123d Z-up `Pos(Z=42)`, uppercase Z is vertical height (Y in WebGPU)
+            const rawK = kv[1];
+            if (rawK === "x" || rawK === "X") cx = v;
+            else if (rawK === "Z" || rawK === "y") cy = v;
+            else cz = v;
           }
         } else {
           const vals = parts.map(numVal);
@@ -481,8 +492,13 @@ class FlintForma123App {
       const loftM = rhs.match(/loft\(([^)]+)\)/i);
       const revM = rhs.match(/revolve\(([^)]+)\)/i);
       const shellM = rhs.match(/shell\(([^)]+)\)/i);
+      const coneM = rhs.match(/(?:cone|Cone)\(([^)]+)\)/);
+      const torusM = rhs.match(/(?:torus|Torus)\(([^)]+)\)/);
+      const helixM = rhs.match(/(?:helix|sweep_pipe|sweep)\(([^)]+)\)/i);
       const extSketchM = rhs.match(/extrude\(\s*sketch\s*,\s*([^,)]+)/i);
-      const extPipeM = rhs.match(/extrude\(\s*([^,)]+)/i);
+      const extPipeM = rhs.match(/extrude\(\s*(?:amount\s*=\s*)?([^,)]+)/i);
+      const shellArgs = shellM ? parseArgs(shellM[1]).filter((x) => !/=/.test(x)).map(numVal) : [];
+      const isStandaloneShell = shellArgs.length >= 3 && shellArgs.every(Number.isFinite);
 
       if (plateM) {
         const a = parseArgs(plateM[1]).filter((x) => !/=/.test(x)).map(numVal);
@@ -497,11 +513,28 @@ class FlintForma123App {
           opHeight = h * sc;
           baseOp = [4, cx, cy, cz, a[0] * sc, a[1] * sc, opHeight, rBore, ...mat, pid, onPrev, gapMm];
         }
-      } else if (shellM) {
-        const a = parseArgs(shellM[1]).filter((x) => !/=/.test(x)).map(numVal);
+      } else if (isStandaloneShell) {
+        opHeight = shellArgs[2] * sc;
+        baseOp = [8, cx, cy, cz, shellArgs[0] * sc, opHeight, shellArgs[1] * sc, wallArg, ...mat, pid, onPrev, gapMm];
+      } else if (coneM) {
+        const a = parseArgs(coneM[1]).filter((x) => !/=/.test(x)).map(numVal);
         if (a.length >= 3 && a.every(Number.isFinite)) {
           opHeight = a[2] * sc;
-          baseOp = [8, cx, cy, cz, a[0] * sc, opHeight, a[1] * sc, wallArg, ...mat, pid, onPrev, gapMm];
+          baseOp = [9, cx, cy, cz, a[0] * sc, a[1] * sc, opHeight, rBore, ...mat, pid, onPrev, gapMm];
+        }
+      } else if (torusM) {
+        const a = parseArgs(torusM[1]).filter((x) => !/=/.test(x)).map(numVal);
+        if (a.length >= 2 && Number.isFinite(a[0]) && Number.isFinite(a[1])) {
+          opHeight = a[1] * 2 * sc;
+          baseOp = [10, cx, cy, cz, a[0] * sc, a[1] * sc, 28, 16, ...mat, pid, onPrev, gapMm];
+        }
+      } else if (helixM) {
+        const a = parseArgs(helixM[1]).filter((x) => !/=/.test(x)).map(numVal);
+        if (a.length >= 2 && Number.isFinite(a[0]) && Number.isFinite(a[1])) {
+          const pitch = Number.isFinite(a[2]) ? a[2] * sc : a[1] * 3.0 * sc;
+          const turns = Number.isFinite(a[3]) ? a[3] : 2.0;
+          opHeight = pitch * turns + a[1] * 2 * sc;
+          baseOp = [11, cx, cy, cz, a[0] * sc, a[1] * sc, pitch, turns, ...mat, pid, onPrev, gapMm];
         }
       } else if (revM) {
         const a = parseArgs(revM[1]).filter((x) => !/=/.test(x)).map(numVal);
@@ -514,7 +547,9 @@ class FlintForma123App {
         const a = parseArgs(boxM[1]).filter((x) => !/=/.test(x)).map(numVal);
         if (a.length >= 3 && a.every(Number.isFinite)) {
           opHeight = a[2] * sc;
-          if (rBore > 0.01) {
+          if (shellM && shellArgs.length >= 1 && Number.isFinite(shellArgs[0])) {
+            baseOp = [8, cx, cy, cz, a[0] * sc, opHeight, a[1] * sc, shellArgs[0] * sc, ...mat, pid, onPrev, gapMm];
+          } else if (rBore > 0.01) {
             baseOp = [4, cx, cy, cz, a[0] * sc, a[1] * sc, opHeight, rBore, ...mat, pid, onPrev, gapMm];
           } else {
             baseOp = [1, cx, cy, cz, a[0] * sc, opHeight, a[1] * sc, chamf, ...mat, pid, onPrev, gapMm];
@@ -553,9 +588,7 @@ class FlintForma123App {
       }
 
       const effY0 = onPrev === 1 ? (prevMaxY + gapMm * sc) : (cy + gapMm * sc);
-      const effTopY = effY0 + opHeight;
-      if (varName) varTopY.set(varName, effTopY);
-      prevMaxY = effTopY;
+      let effTopY = effY0 + opHeight;
       const baseLabel = varName ? varName.replace(/_/g, " ") : `Part ${pid + 1}`;
 
       const radM = rhs.match(/(?:pattern_radial|PolarLocations)\(([^)]+)\)/i);
@@ -578,6 +611,7 @@ class FlintForma123App {
           if (ykv) { const v = numVal(ykv[1]); if (Number.isFinite(v)) py = v * sc; }
         }
         if (onPrev === 1) py = effY0;
+        effTopY = py + opHeight;
         for (let k = 0; k < n; k++) {
           const ang = (Math.PI * 2 * k) / n;
           const opCopy = [...baseOp];
@@ -587,26 +621,32 @@ class FlintForma123App {
           const pIdx = Math.min(MAX_PARTS - 1, pid + k);
           opCopy[13] = pIdx;
           opCopy[14] = 0;
+          opCopy[15] = 0; // py already incorporates gapMm when onPrev===1 (prevent double gap!)
           ops.push(opCopy);
           partNames[pIdx] = `${baseLabel} #${k + 1}`;
         }
         pid = Math.min(MAX_PARTS - 1, pid + n);
       } else if (gridM) {
         const pos = parseArgs(gridM[1]).filter((x) => !/=/.test(x)).map(numVal);
-        const nx = Math.max(1, Math.min(4, Math.round(pos[0] || 2)));
-        const nz = Math.max(1, Math.min(4, Math.round(pos[1] || 2)));
-        const sx = (pos[2] || 140) * sc;
-        const sz = (pos[3] || 120) * sc;
+        const isB123Grid = /GridLocations/i.test(gridM[0]);
+        // build123d GridLocations(x_spacing, y_spacing, x_count, y_count) vs pattern_grid(nx, nz, sx, sz)
+        const nx = Math.max(1, Math.min(4, Math.round((isB123Grid ? pos[2] : pos[0]) || 2)));
+        const nz = Math.max(1, Math.min(4, Math.round((isB123Grid ? pos[3] : pos[1]) || 2)));
+        const sx = ((isB123Grid ? pos[0] : pos[2]) || 140) * sc;
+        const sz = ((isB123Grid ? pos[1] : pos[3]) || 120) * sc;
+        const py = onPrev === 1 ? effY0 : cy;
+        effTopY = py + opHeight;
         let k = 0;
         for (let ix = 0; ix < nx; ix++) {
           for (let iz = 0; iz < nz; iz++) {
             const opCopy = [...baseOp];
             opCopy[1] = (ix - (nx - 1) * 0.5) * sx;
-            opCopy[2] = onPrev === 1 ? effY0 : cy;
+            opCopy[2] = py;
             opCopy[3] = (iz - (nz - 1) * 0.5) * sz;
             const pIdx = Math.min(MAX_PARTS - 1, pid + k);
             opCopy[13] = pIdx;
             opCopy[14] = 0;
+            opCopy[15] = 0;
             ops.push(opCopy);
             partNames[pIdx] = `${baseLabel} #${k + 1}`;
             k++;
@@ -618,6 +658,8 @@ class FlintForma123App {
         partNames[pid] = baseLabel;
         pid = Math.min(MAX_PARTS - 1, pid + 1);
       }
+      if (varName) varTopY.set(varName, effTopY);
+      prevMaxY = effTopY;
     }
     if (ops.length > 32) errors.push(`Truncated ${ops.length - 32} ops past 32-op WASM buffer`);
     return { ops: ops.slice(0, 32), partNames, errors };
@@ -625,9 +667,14 @@ class FlintForma123App {
 
   parseEditorAndEval(resetCam = false) {
     const text = document.getElementById("dsl-editor")?.value || "";
-    const { ops, partNames, errors } = this._compileScriptToOps(text);
-    const isAstTrigger = this.customMode || this.presetId === 8 || /\b(plate|RectangleRounded|pattern_radial|PolarLocations|pattern_grid|GridLocations|revolve|shell|extrude\(sketch)\b/.test(text);
-    if (isAstTrigger) {
+    const meta = PRESETS[this.presetId] || PRESETS[0];
+    const presetTemplate = (this.syntax === "forma" ? meta.formaCode(this.params) : meta.b123Code(this.params)).trim();
+    const isCustomTrigger =
+      this.presetId === 8 ||
+      this.sceneMode === "custom" ||
+      (text.trim() !== presetTemplate && /\b(plate|cone|Cone|torus|Torus|helix|sweep_pipe|pattern_radial|extrude\(sketch)\b/.test(text));
+    if (isCustomTrigger) {
+      const { ops, partNames, errors } = this._compileScriptToOps(text);
       if (ops.length === 0) {
         this._showDslDiag(errors.length ? `AST Compile Error: ${errors[0]}` : "AST Compile Error: no valid CAD ops found (editor preserved).");
         return;
@@ -661,6 +708,11 @@ class FlintForma123App {
   extrudeSketchTo3D() {
     if (!this.wasm) return;
     this.solveAndRenderGcs(0.0);
+    this.selectedPart = -1;
+    this.measurePts = [];
+    this.renderer?.setSelectedPart(-1);
+    this.renderer?.setMeasurePoints(null, null);
+    this._showPickHud("");
     const t0 = performance.now();
     if (this.wasm.cad_set_feature_state) {
       this.wasm.cad_set_feature_state(this.statePtr, this.featureStep, this.draftDeg);
@@ -755,22 +807,26 @@ class FlintForma123App {
       const off = offsets[pid];
       outV[o] += off[0]; outV[o + 1] += off[1]; outV[o + 2] += off[2];
     }
-    // Shift crease edges by nearest part AABB so edges stay crisp in exploded view
+    // Shift each crease edge segment by its MIDPOINT's owning part so edges never tear diagonally!
     const outE = new Float32Array(edges.subarray(0, eCnt * 7));
-    for (let i = 0; i < eCnt; i++) {
-      const o = i * 7;
+    const nSeg = Math.floor(eCnt / 2);
+    for (let s = 0; s < nSeg; s++) {
+      const o0 = (s * 2) * 7, o1 = (s * 2 + 1) * 7;
+      const mx = 0.5 * (outE[o0] + outE[o1]);
+      const my = 0.5 * (outE[o0 + 1] + outE[o1 + 1]);
+      const mz = 0.5 * (outE[o0 + 2] + outE[o1 + 2]);
       let bestP = 0, bestD = Infinity;
-      const ex = outE[o], ey = outE[o + 1], ez = outE[o + 2];
       for (let p = 0; p < pCnt; p++) {
         const ao = p * 6;
-        const dx = Math.max(aabbs[ao] - ex, 0, ex - aabbs[ao + 3]);
-        const dy = Math.max(aabbs[ao + 1] - ey, 0, ey - aabbs[ao + 4]);
-        const dz = Math.max(aabbs[ao + 2] - ez, 0, ez - aabbs[ao + 5]);
+        const dx = Math.max(aabbs[ao] - mx, 0, mx - aabbs[ao + 3]);
+        const dy = Math.max(aabbs[ao + 1] - my, 0, my - aabbs[ao + 4]);
+        const dz = Math.max(aabbs[ao + 2] - mz, 0, mz - aabbs[ao + 5]);
         const d = dx * dx + dy * dy + dz * dz;
         if (d < bestD) { bestD = d; bestP = p; }
       }
       const off = offsets[bestP];
-      outE[o] += off[0]; outE[o + 1] += off[1]; outE[o + 2] += off[2];
+      outE[o0] += off[0]; outE[o0 + 1] += off[1]; outE[o0 + 2] += off[2];
+      outE[o1] += off[0]; outE[o1 + 1] += off[1]; outE[o1 + 2] += off[2];
     }
     this.renderer.uploadGeometry(outV, vCnt, outE, eCnt, yCutW, centerY);
   }
@@ -832,6 +888,11 @@ class FlintForma123App {
     const cDist = new Float32Array(this.wasm.memory.buffer, this.wasm.cad_contact_dist_ptr(this.statePtr), MAX_PARTS * MAX_PARTS);
     const cState = new Int32Array(this.wasm.memory.buffer, this.wasm.cad_contact_state_ptr(this.statePtr), MAX_PARTS * MAX_PARTS);
 
+    if (this.selectedPart >= pCnt) {
+      this.selectedPart = -1;
+      this.renderer.setSelectedPart(-1);
+      this._showPickHud("");
+    }
     this._uploadWithExplode(verts, vCnt, edges, eCnt, aabbs, pCnt, yCutW, bh * 0.0048);
     if (resetCam) this.renderer.resetCamera();
 
@@ -934,11 +995,21 @@ class FlintForma123App {
   }
 
   _renderBlueprintSvg(verts, vCnt, edges, eCnt, secSegs, sCnt, bw, bh, bd, vol, genus, yCutW, meta, hasIntersect) {
-    // 1200x900 ISO Engineering Blueprint SVG: Silhouette + Crease HLR (4-sample split), Auto-Scale, Top/Front/Right + Section A-A
-    const maxDim = Math.max(0.5, bw * 0.01, bh * 0.01, bd * 0.01);
-    const scale = Math.min(135, Math.max(24, 240 / maxDim));
+    // 1200x900 ISO Engineering Blueprint SVG: Silhouette + Crease HLR (4-subsegment split), Centered Views, ClipPaths, Top/Front/Right + Section A-A
+    const escXml = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+    let mnX = Infinity, mxX = -Infinity, mnY = Infinity, mxY = -Infinity, mnZ = Infinity, mxZ = -Infinity;
+    for (let i = 0; i < vCnt; i++) {
+      const o = i * 12;
+      const vx = verts[o], vy = verts[o + 1], vz = verts[o + 2];
+      if (vx < mnX) mnX = vx; if (vx > mxX) mxX = vx;
+      if (vy < mnY) mnY = vy; if (vy > mxY) mxY = vy;
+      if (vz < mnZ) mnZ = vz; if (vz > mxZ) mxZ = vz;
+    }
+    if (!Number.isFinite(mnX)) { mnX = -1; mxX = 1; mnY = 0; mxY = 1; mnZ = -1; mxZ = 1; }
+    const midX = 0.5 * (mnX + mxX), midY = 0.5 * (mnY + mxY), midZ = 0.5 * (mnZ + mxZ);
+    const spanX = Math.max(0.2, mxX - mnX), spanY = Math.max(0.2, mxY - mnY), spanZ = Math.max(0.2, mxZ - mnZ);
+    const scale = Math.min(135, 290 / Math.max(spanX, spanZ), 260 / Math.max(spanY, spanZ));
 
-    // Extract view-dependent silhouette & sharp crease edges directly from mesh triangles!
     const buildMeshEdges = (viewDir) => {
       const nTri = Math.floor(vCnt / 3);
       const map = new Map();
@@ -986,26 +1057,29 @@ class FlintForma123App {
       const isOccluded = (px, py, pz) => {
         for (let i = 0; i < tris2d.length; i++) {
           const tr = tris2d[i];
-          if (px < tr[9] || px > tr[10] || py < tr[11] || py > tr[12]) continue;
+          if (px < tr[9] - 1e-4 || px > tr[10] + 1e-4 || py < tr[11] - 1e-4 || py > tr[12] + 1e-4) continue;
           const l0 = ((tr[4] - tr[7]) * (px - tr[6]) + (tr[6] - tr[3]) * (py - tr[7])) * tr[13];
           const l1 = ((tr[7] - tr[1]) * (px - tr[6]) + (tr[0] - tr[6]) * (py - tr[7])) * tr[13];
           const l2 = 1.0 - l0 - l1;
-          if (l0 >= 0.002 && l1 >= 0.002 && l2 >= 0.002) {
-            if (l0 * tr[2] + l1 * tr[5] + l2 * tr[8] > pz + 0.015) return true;
+          if (l0 >= -1e-4 && l1 >= -1e-4 && l2 >= -1e-4) {
+            if (l0 * tr[2] + l1 * tr[5] + l2 * tr[8] > pz + 0.012) return true;
           }
         }
         return false;
       };
       const meshSegs = buildMeshEdges(viewDir);
-      const vis = [], hid = [];
+      const vis = [], hid = [], ssi = [];
       let minU = Infinity, maxU = -Infinity, minV = Infinity, maxV = -Infinity;
-      const emitEdge = (ax, ay, az, bx, by, bz) => {
+      const emitEdge = (ax, ay, az, bx, by, bz, targetArr = null) => {
         const x0 = uFn(ax, ay, az), y0 = vFn(ax, ay, az), z0 = dFn(ax, ay, az);
         const x1 = uFn(bx, by, bz), y1 = vFn(bx, by, bz), z1 = dFn(bx, by, bz);
         if (Math.hypot(x1 - x0, y1 - y0) < 1e-4) return;
         minU = Math.min(minU, x0, x1); maxU = Math.max(maxU, x0, x1);
         minV = Math.min(minV, y0, y1); maxV = Math.max(maxV, y0, y1);
-        // 4-subsegment split so partially occluded edges cleanly transition visible <-> hidden!
+        if (targetArr) {
+          targetArr.push(`M${(cx + x0 * scale).toFixed(1)},${(cy - y0 * scale).toFixed(1)}L${(cx + x1 * scale).toFixed(1)},${(cy - y1 * scale).toFixed(1)}`);
+          return;
+        }
         const sub = 4;
         for (let s = 0; s < sub; s++) {
           const t0 = s / sub, t1 = (s + 1) / sub, tm = 0.5 * (t0 + t1);
@@ -1020,28 +1094,44 @@ class FlintForma123App {
         const a = meshSegs[i], b = meshSegs[i + 1];
         emitEdge(a[0], a[1], a[2], b[0], b[1], b[2]);
       }
+      // Also preserve glowing amber-gold Viviani SSI curves from WASM edges (Preset 08)!
+      const nWasmE = Math.floor(eCnt / 2);
+      for (let e = 0; e < nWasmE; e++) {
+        const o0 = (e * 2) * 7, o1 = (e * 2 + 1) * 7;
+        if (edges[o0 + 3] > 0.92 && edges[o0 + 4] > 0.72 && edges[o0 + 5] < 0.35) {
+          emitEdge(edges[o0], edges[o0+1], edges[o0+2], edges[o1], edges[o1+1], edges[o1+2], ssi);
+        }
+      }
       if (!Number.isFinite(minU)) { minU = -1; maxU = 1; minV = -1; maxV = 1; }
-      return { vis: vis.join(""), hid: hid.join(""), visCnt: vis.length, hidCnt: hid.length, minU, maxU, minV, maxV };
+      return { vis: vis.join(""), hid: hid.join(""), ssi: ssi.join(""), visCnt: vis.length, hidCnt: hid.length, minU, maxU, minV, maxV };
     };
 
-    const halfY = bh * 0.005;
-    const topHlr = hlrProject((x, y, z) => x, (x, y, z) => -z, (x, y, z) => y, [0, 1, 0], 220, 240);
-    const frontHlr = hlrProject((x, y, z) => x, (x, y, z) => y - halfY, (x, y, z) => z, [0, 0, 1], 620, 245);
-    const rightHlr = hlrProject((x, y, z) => -z, (x, y, z) => y - halfY, (x, y, z) => x, [1, 0, 0], 995, 245);
+    const topHlr = hlrProject((x, y, z) => x - midX, (x, y, z) => -(z - midZ), (x, y, z) => y, [0, 1, 0], 218, 240);
+    const frontHlr = hlrProject((x, y, z) => x - midX, (x, y, z) => y - midY, (x, y, z) => z, [0, 0, 1], 615, 245);
+    const rightHlr = hlrProject((x, y, z) => -(z - midZ), (x, y, z) => y - midY, (x, y, z) => x, [1, 0, 0], 995, 245);
 
     let secPath = "";
     for (let i = 0; i < sCnt; i++) {
-      const x0 = 260 + secSegs[i * 4 + 0] * scale;
-      const z0 = 675 + secSegs[i * 4 + 1] * scale;
-      const x1 = 260 + secSegs[i * 4 + 2] * scale;
-      const z1 = 675 + secSegs[i * 4 + 3] * scale;
+      const x0 = 268 + (secSegs[i * 4 + 0] - midX) * scale;
+      const z0 = 675 + (secSegs[i * 4 + 1] - midZ) * scale;
+      const x1 = 268 + (secSegs[i * 4 + 2] - midX) * scale;
+      const z1 = 675 + (secSegs[i * 4 + 3] - midZ) * scale;
       secPath += `M${x0.toFixed(1)},${z0.toFixed(1)}L${x1.toFixed(1)},${z1.toFixed(1)}`;
     }
-    const yCutSvg = 245 - (yCutW - halfY) * scale;
-    const tx0 = 220 + topHlr.minU * scale, tx1 = 220 + topHlr.maxU * scale;
-    const fy0 = 245 - frontHlr.maxV * scale, fy1 = 245 - frontHlr.minV * scale;
+    const yCutSvg = Math.max(60, Math.min(435, 245 - (yCutW - midY) * scale));
+    const tx0 = Math.max(36, 218 + topHlr.minU * scale), tx1 = Math.min(404, 218 + topHlr.maxU * scale);
+    const rx0 = Math.max(834, 995 + rightHlr.minU * scale), rx1 = Math.min(1158, 995 + rightHlr.maxU * scale);
+    const fy0 = Math.max(66, 245 - frontHlr.maxV * scale), fy1 = Math.min(420, 245 - frontHlr.minV * scale);
+    const safeName = escXml(meta.name.toUpperCase());
+    const safeMat = escXml(meta.material);
 
     const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 900" width="1200" height="900">
+  <defs>
+    <clipPath id="cp-top"><rect x="24" y="54" width="390" height="394"/></clipPath>
+    <clipPath id="cp-front"><rect x="424" y="54" width="386" height="394"/></clipPath>
+    <clipPath id="cp-right"><rect x="820" y="54" width="356" height="394"/></clipPath>
+    <clipPath id="cp-sec"><rect x="24" y="494" width="490" height="382"/></clipPath>
+  </defs>
   <rect width="1200" height="900" fill="#07101c"/>
   <rect x="18" y="18" width="1164" height="864" fill="none" stroke="#1e3a5f" stroke-width="2"/>
   <line x1="420" y1="18" x2="420" y2="455" stroke="#162840" stroke-width="1" stroke-dasharray="6 4"/>
@@ -1052,27 +1142,43 @@ class FlintForma123App {
   <text x="434" y="44" fill="#38bdf8" font-family="Inter,sans-serif" font-size="13" font-weight="700">FRONT ELEVATION (+Z) · ${frontHlr.visCnt}V/${frontHlr.hidCnt}H</text>
   <text x="830" y="44" fill="#38bdf8" font-family="Inter,sans-serif" font-size="13" font-weight="700">RIGHT ELEVATION (+X) · ${rightHlr.visCnt}V/${rightHlr.hidCnt}H</text>
   <text x="32" y="484" fill="#34d399" font-family="Inter,sans-serif" font-size="14" font-weight="700">LIVE CROSS-SECTION A-A @ Y = ${(yCutW * 100).toFixed(1)} mm (${sCnt} SEGS)</text>
-  <path d="${topHlr.hid}" fill="none" stroke="#475569" stroke-width="1.05" stroke-dasharray="5 4"/>
-  <path d="${topHlr.vis}" fill="none" stroke="#7dd3fc" stroke-width="1.6" stroke-linecap="round"/>
-  <path d="${frontHlr.hid}" fill="none" stroke="#475569" stroke-width="1.05" stroke-dasharray="5 4"/>
-  <path d="${frontHlr.vis}" fill="none" stroke="#7dd3fc" stroke-width="1.6" stroke-linecap="round"/>
-  <path d="${rightHlr.hid}" fill="none" stroke="#475569" stroke-width="1.05" stroke-dasharray="5 4"/>
-  <path d="${rightHlr.vis}" fill="none" stroke="#7dd3fc" stroke-width="1.6" stroke-linecap="round"/>
-  <line x1="450" y1="${yCutSvg.toFixed(1)}" x2="790" y2="${yCutSvg.toFixed(1)}" stroke="#34d399" stroke-width="1.6" stroke-dasharray="10 5"/>
-  <text x="444" y="${(yCutSvg + 4).toFixed(1)}" fill="#34d399" text-anchor="end" font-family="monospace" font-size="11">A-A</text>
-  <path d="${secPath}" fill="none" stroke="#22d3ee" stroke-width="2.4" stroke-linecap="round"/>
-  <line x1="${tx0.toFixed(1)}" y1="422" x2="${tx1.toFixed(1)}" y2="422" stroke="#fbbf24" stroke-width="1.4"/>
-  <line x1="${tx0.toFixed(1)}" y1="414" x2="${tx0.toFixed(1)}" y2="430" stroke="#fbbf24" stroke-width="1.4"/>
-  <line x1="${tx1.toFixed(1)}" y1="414" x2="${tx1.toFixed(1)}" y2="430" stroke="#fbbf24" stroke-width="1.4"/>
-  <text x="${(0.5*(tx0+tx1)).toFixed(1)}" y="414" fill="#fbbf24" text-anchor="middle" font-family="monospace" font-size="12" font-weight="700">W = ${bw.toFixed(1)} mm · D = ${bd.toFixed(1)} mm</text>
-  <line x1="800" y1="${fy0.toFixed(1)}" x2="800" y2="${fy1.toFixed(1)}" stroke="#fbbf24" stroke-width="1.4"/>
-  <line x1="793" y1="${fy0.toFixed(1)}" x2="807" y2="${fy0.toFixed(1)}" stroke="#fbbf24" stroke-width="1.4"/>
-  <line x1="793" y1="${fy1.toFixed(1)}" x2="807" y2="${fy1.toFixed(1)}" stroke="#fbbf24" stroke-width="1.4"/>
-  <text x="792" y="${(0.5*(fy0+fy1)+4).toFixed(1)}" fill="#fbbf24" text-anchor="end" font-family="monospace" font-size="12" font-weight="700">H = ${bh.toFixed(1)} mm</text>
+  <g clip-path="url(#cp-top)">
+    <path d="${topHlr.hid}" fill="none" stroke="#475569" stroke-width="1.05" stroke-dasharray="5 4"/>
+    <path d="${topHlr.vis}" fill="none" stroke="#7dd3fc" stroke-width="1.6" stroke-linecap="round"/>
+    <path d="${topHlr.ssi}" fill="none" stroke="#fbbf24" stroke-width="2.0" stroke-linecap="round"/>
+  </g>
+  <g clip-path="url(#cp-front)">
+    <path d="${frontHlr.hid}" fill="none" stroke="#475569" stroke-width="1.05" stroke-dasharray="5 4"/>
+    <path d="${frontHlr.vis}" fill="none" stroke="#7dd3fc" stroke-width="1.6" stroke-linecap="round"/>
+    <path d="${frontHlr.ssi}" fill="none" stroke="#fbbf24" stroke-width="2.0" stroke-linecap="round"/>
+    <line x1="452" y1="${yCutSvg.toFixed(1)}" x2="788" y2="${yCutSvg.toFixed(1)}" stroke="#34d399" stroke-width="1.5" stroke-dasharray="10 5"/>
+    <text x="448" y="${(yCutSvg + 4).toFixed(1)}" fill="#34d399" text-anchor="end" font-family="monospace" font-size="11">A-A</text>
+  </g>
+  <g clip-path="url(#cp-right)">
+    <path d="${rightHlr.hid}" fill="none" stroke="#475569" stroke-width="1.05" stroke-dasharray="5 4"/>
+    <path d="${rightHlr.vis}" fill="none" stroke="#7dd3fc" stroke-width="1.6" stroke-linecap="round"/>
+    <path d="${rightHlr.ssi}" fill="none" stroke="#fbbf24" stroke-width="2.0" stroke-linecap="round"/>
+    <line x1="846" y1="${yCutSvg.toFixed(1)}" x2="1152" y2="${yCutSvg.toFixed(1)}" stroke="#34d399" stroke-width="1.5" stroke-dasharray="10 5"/>
+  </g>
+  <g clip-path="url(#cp-sec)">
+    <path d="${secPath}" fill="none" stroke="#22d3ee" stroke-width="2.4" stroke-linecap="round"/>
+  </g>
+  <line x1="${tx0.toFixed(1)}" y1="432" x2="${tx1.toFixed(1)}" y2="432" stroke="#fbbf24" stroke-width="1.4"/>
+  <line x1="${tx0.toFixed(1)}" y1="425" x2="${tx0.toFixed(1)}" y2="439" stroke="#fbbf24" stroke-width="1.4"/>
+  <line x1="${tx1.toFixed(1)}" y1="425" x2="${tx1.toFixed(1)}" y2="439" stroke="#fbbf24" stroke-width="1.4"/>
+  <text x="${(0.5*(tx0+tx1)).toFixed(1)}" y="424" fill="#fbbf24" text-anchor="middle" font-family="monospace" font-size="12" font-weight="700">W = ${bw.toFixed(1)} mm</text>
+  <line x1="${rx0.toFixed(1)}" y1="432" x2="${rx1.toFixed(1)}" y2="432" stroke="#fbbf24" stroke-width="1.4"/>
+  <line x1="${rx0.toFixed(1)}" y1="425" x2="${rx0.toFixed(1)}" y2="439" stroke="#fbbf24" stroke-width="1.4"/>
+  <line x1="${rx1.toFixed(1)}" y1="425" x2="${rx1.toFixed(1)}" y2="439" stroke="#fbbf24" stroke-width="1.4"/>
+  <text x="${(0.5*(rx0+rx1)).toFixed(1)}" y="424" fill="#fbbf24" text-anchor="middle" font-family="monospace" font-size="12" font-weight="700">D = ${bd.toFixed(1)} mm</text>
+  <line x1="1164" y1="${fy0.toFixed(1)}" x2="1164" y2="${fy1.toFixed(1)}" stroke="#fbbf24" stroke-width="1.4"/>
+  <line x1="1158" y1="${fy0.toFixed(1)}" x2="1170" y2="${fy0.toFixed(1)}" stroke="#fbbf24" stroke-width="1.4"/>
+  <line x1="1158" y1="${fy1.toFixed(1)}" x2="1170" y2="${fy1.toFixed(1)}" stroke="#fbbf24" stroke-width="1.4"/>
+  <text x="1154" y="${(0.5*(fy0+fy1)+4).toFixed(1)}" fill="#fbbf24" text-anchor="end" font-family="monospace" font-size="12" font-weight="700">H = ${bh.toFixed(1)} mm</text>
   <rect x="548" y="492" width="612" height="368" rx="8" fill="#0c1626" stroke="#223a5e" stroke-width="1.5"/>
-  <text x="572" y="532" fill="#e2e8f0" font-family="Inter,sans-serif" font-size="22" font-weight="700">FLINT FORMA123 v5 — ISO HLR SHEET</text>
-  <text x="572" y="564" fill="#38bdf8" font-family="monospace" font-size="15">PART: ${meta.name.toUpperCase()}</text>
-  <text x="572" y="596" fill="#94a3b8" font-family="monospace" font-size="13">MATERIAL:  ${meta.material}</text>
+  <text x="572" y="532" fill="#e2e8f0" font-family="Inter,sans-serif" font-size="22" font-weight="700">FLINT FORMA123 v6 — ISO HLR SHEET</text>
+  <text x="572" y="564" fill="#38bdf8" font-family="monospace" font-size="15">PART: ${safeName}</text>
+  <text x="572" y="596" fill="#94a3b8" font-family="monospace" font-size="13">MATERIAL:  ${safeMat}</text>
   <text x="572" y="626" fill="#94a3b8" font-family="monospace" font-size="13">ENVELOPE:  ${bw.toFixed(1)} × ${bh.toFixed(1)} × ${bd.toFixed(1)} mm (ISO mm · Step ${this.featureStep} · Draft ${this.draftDeg.toFixed(0)}°)</text>
   <text x="572" y="656" fill="#94a3b8" font-family="monospace" font-size="13">VOLUME:    ${vol.toFixed(1)} cm³   ·   EULER GENUS: g = ${genus}</text>
   <text x="572" y="686" fill="${hasIntersect ? "#f87171" : "#34d399"}" font-family="monospace" font-size="14" font-weight="700">LINT:      ${hasIntersect ? "WARNING — ASSEMBLY INTERSECTION" : "PASS — WATERTIGHT MANIFOLD (0 ERRORS)"}</text>
@@ -1304,12 +1410,17 @@ class FlintForma123App {
     let unitName = "MM", unitScale = 0.01; // 1 scene unit = 100 mm
     const stats = { cyl: 0, sph: 0, cone: 0, nurbs: 0, circles: 0, faces: 0 };
 
-    // Detect physical STEP units (SI_UNIT / CONVERSION_BASED_UNIT)
-    const upper = clean.toUpperCase();
-    if (upper.includes("'INCH'") || upper.includes("'IN'")) { unitName = "INCH"; unitScale = 0.254; }
-    else if (upper.includes("'FOOT'") || upper.includes("'FT'")) { unitName = "FOOT"; unitScale = 3.048; }
-    else if (upper.includes("SI_UNIT(.MILLI.,.METRE.)") || upper.includes("SI_UNIT( .MILLI. , .METRE. )")) { unitName = "MM"; unitScale = 0.01; }
-    else if (upper.includes("SI_UNIT($,.METRE.)") || upper.includes("SI_UNIT( $ , .METRE. )")) { unitName = "M"; unitScale = 10.0; }
+    // Detect physical STEP units ONLY from actual unit entity statements (zero false positives from file/part names!)
+    for (const raw of stmts) {
+      const up = raw.toUpperCase();
+      if (up.includes("CONVERSION_BASED_UNIT") && up.includes("LENGTH_UNIT")) {
+        if (up.includes("'INCH'")) { unitName = "INCH"; unitScale = 0.254; }
+        else if (up.includes("'FOOT'")) { unitName = "FOOT"; unitScale = 3.048; }
+      } else if (up.includes("SI_UNIT") && !up.includes("CONVERSION_BASED_UNIT")) {
+        if (up.includes(".MILLI.") && up.includes(".METRE.")) { unitName = "MM"; unitScale = 0.01; }
+        else if (up.includes(".METRE.") && !up.includes(".MILLI.")) { unitName = "M"; unitScale = 10.0; }
+      }
+    }
 
     const numRe = /-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g;
     for (const raw of stmts) {
@@ -1372,9 +1483,9 @@ class FlintForma123App {
     }
 
     const triBuf = new Float32Array(this.wasm.memory.buffer, this.wasm.cad_step_tri_buf_ptr(this.statePtr), 4096 * 9);
-    let nTris = 0;
+    let nTris = 0, truncatedTris = 0;
     const pushTri = (a, b, c) => {
-      if (nTris >= 4096) return;
+      if (nTris >= 4096) { truncatedTris++; return; }
       triBuf.set([a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]], nTris * 9);
       nTris++;
     };
@@ -1401,15 +1512,35 @@ class FlintForma123App {
         const oe = oEdges.get(oeid); if (!oe) continue;
         const ed = edges.get(oe[0]); if (!ed) continue;
         const cir = circles.get(ed.geom);
-        if (cir && lp.refs.length <= 2) {
+        if (cir) {
           const fr = getFrame(cir.ax);
-          const segs = lp.refs.length === 1 ? 24 : 12;
-          for (let k = 0; k < segs; k++) {
-            const ang = (Math.PI * 2 * k) / 24;
-            const ca = Math.cos(ang) * cir.r, sa = Math.sin(ang) * cir.r;
-            out.push([fr.orig[0] + fr.x[0]*ca + fr.y[0]*sa, fr.orig[1] + fr.x[1]*ca + fr.y[1]*sa, fr.orig[2] + fr.x[2]*ca + fr.y[2]*sa]);
+          if (lp.refs.length === 1) {
+            for (let k = 0; k < 24; k++) {
+              const ang = (Math.PI * 2 * k) / 24;
+              const ca = Math.cos(ang) * cir.r, sa = Math.sin(ang) * cir.r;
+              out.push([fr.orig[0] + fr.x[0]*ca + fr.y[0]*sa, fr.orig[1] + fr.x[1]*ca + fr.y[1]*sa, fr.orig[2] + fr.x[2]*ca + fr.y[2]*sa]);
+            }
+            continue;
           }
-          continue;
+          const pStart = pts.get(verts.get(oe[1] ? ed.v1 : ed.v0));
+          const pEnd = pts.get(verts.get(oe[1] ? ed.v0 : ed.v1));
+          if (pStart && pEnd) {
+            const angOf = (p) => Math.atan2(
+              (p[0]-fr.orig[0])*fr.y[0] + (p[1]-fr.orig[1])*fr.y[1] + (p[2]-fr.orig[2])*fr.y[2],
+              (p[0]-fr.orig[0])*fr.x[0] + (p[1]-fr.orig[1])*fr.x[1] + (p[2]-fr.orig[2])*fr.x[2]
+            );
+            const a0 = angOf(pStart), a1 = angOf(pEnd);
+            let da = a1 - a0;
+            if (oe[1]) { if (da >= 0) da -= Math.PI * 2; }
+            else { if (da <= 0) da += Math.PI * 2; }
+            const segs = Math.max(4, Math.min(16, Math.ceil((Math.abs(da) / (Math.PI * 2)) * 24)));
+            for (let k = 0; k < segs; k++) {
+              const ang = a0 + (da * k) / segs;
+              const ca = Math.cos(ang) * cir.r, sa = Math.sin(ang) * cir.r;
+              out.push([fr.orig[0] + fr.x[0]*ca + fr.y[0]*sa, fr.orig[1] + fr.x[1]*ca + fr.y[1]*sa, fr.orig[2] + fr.x[2]*ca + fr.y[2]*sa]);
+            }
+            continue;
+          }
         }
         const vp = verts.get(oe[1] ? ed.v1 : ed.v0);
         const p = pts.get(vp);
@@ -1417,10 +1548,17 @@ class FlintForma123App {
       }
       return out;
     };
+    const ptInTri2 = (p, a, b, c) => {
+      const c1 = (b[0]-a[0])*(p[1]-a[1]) - (b[1]-a[1])*(p[0]-a[0]);
+      const c2 = (c[0]-b[0])*(p[1]-b[1]) - (c[1]-b[1])*(p[0]-b[0]);
+      const c3 = (a[0]-c[0])*(p[1]-c[1]) - (a[1]-c[1])*(p[0]-c[0]);
+      const neg = c1 < -1e-9 || c2 < -1e-9 || c3 < -1e-9;
+      const pos = c1 > 1e-9 || c2 > 1e-9 || c3 > 1e-9;
+      return !(neg && pos);
+    };
     const triangulatePoly = (poly) => {
       if (poly.length < 3) return;
       if (poly.length === 3) { pushTri(poly[0], poly[1], poly[2]); return; }
-      // Newell normal + 2D ear-clipping (handles concave polygons cleanly!)
       let nx = 0, ny = 0, nz = 0;
       for (let i = 0; i < poly.length; i++) {
         const a = poly[i], b = poly[(i + 1) % poly.length];
@@ -1435,13 +1573,21 @@ class FlintForma123App {
       let area2 = 0;
       for (let i = 0; i < pts2.length; i++) { const a = pts2[i], b = pts2[(i+1)%pts2.length]; area2 += a[0]*b[1] - b[0]*a[1]; }
       const sgn = area2 >= 0 ? 1 : -1;
-      let guard = poly.length * 3;
+      let guard = poly.length * 4;
       while (idx.length > 3 && guard-- > 0) {
         let clipped = false;
         for (let i = 0; i < idx.length; i++) {
           const i0 = idx[(i - 1 + idx.length) % idx.length], i1 = idx[i], i2 = idx[(i + 1) % idx.length];
           const a = pts2[i0], b = pts2[i1], c = pts2[i2];
           if (((b[0]-a[0])*(c[1]-a[1]) - (b[1]-a[1])*(c[0]-a[0])) * sgn <= 1e-8) continue;
+          // True ear-clipping: verify no other polygon vertex lies inside triangle (a, b, c)!
+          let hasInside = false;
+          for (let j = 0; j < idx.length; j++) {
+            const ij = idx[j];
+            if (ij === i0 || ij === i1 || ij === i2) continue;
+            if (ptInTri2(pts2[ij], a, b, c)) { hasInside = true; break; }
+          }
+          if (hasInside) continue;
           pushTri(poly[i0], poly[i1], poly[i2]);
           idx.splice(i, 1);
           clipped = true;
@@ -1478,7 +1624,8 @@ class FlintForma123App {
           }
         }
         if (!Number.isFinite(hMin) || hMax - hMin < 1e-4) { hMin = 0; hMax = cs.r * 2; }
-        const r0 = cs.r, r1 = coneSurfs.has(af.surf) ? Math.max(0.01, cs.r + (hMax - hMin) * Math.tan(cs.ang)) : cs.r;
+        const r0 = coneSurfs.has(af.surf) ? Math.max(0.01, cs.r + hMin * Math.tan(cs.ang)) : cs.r;
+        const r1 = coneSurfs.has(af.surf) ? Math.max(0.01, cs.r + hMax * Math.tan(cs.ang)) : cs.r;
         const segs = 24;
         for (let k = 0; k < segs; k++) {
           const a0 = (Math.PI * 2 * k) / segs, a1 = (Math.PI * 2 * (k + 1)) / segs;
@@ -1514,12 +1661,48 @@ class FlintForma123App {
         }
         continue;
       }
-      // Planar / polygon face bounds (outer loop)
+      // 2-pass planar bound handling: explicit FACE_OUTER_BOUND first, else largest-bbox FACE_BOUND (never drops FACE_BOUND outer faces!)
+      let outerLoop = null;
+      const holeLoops = [];
       for (const bid of af.bounds) {
-        const fb = fBounds.get(bid);
-        if (!fb || !fb.outer) continue;
-        const lp = loopsMap.get(fb.loop);
-        if (lp) triangulatePoly(sampleLoopPts(lp));
+        const fb = fBounds.get(bid); if (!fb) continue;
+        const lp = loopsMap.get(fb.loop); if (!lp) continue;
+        const poly = sampleLoopPts(lp);
+        if (poly.length < 3) continue;
+        if (fb.outer && !outerLoop) outerLoop = poly;
+        else holeLoops.push(poly);
+      }
+      if (!outerLoop && holeLoops.length > 0) {
+        let bestI = 0, bestSpan = -1;
+        for (let i = 0; i < holeLoops.length; i++) {
+          const p = holeLoops[i];
+          let mnx = Infinity, mxx = -Infinity, mny = Infinity, mxy = -Infinity, mnz = Infinity, mxz = -Infinity;
+          for (const q of p) { mnx=Math.min(mnx,q[0]); mxx=Math.max(mxx,q[0]); mny=Math.min(mny,q[1]); mxy=Math.max(mxy,q[1]); mnz=Math.min(mnz,q[2]); mxz=Math.max(mxz,q[2]); }
+          const sp = (mxx-mnx) + (mxy-mny) + (mxz-mnz);
+          if (sp > bestSpan) { bestSpan = sp; bestI = i; }
+        }
+        outerLoop = holeLoops.splice(bestI, 1)[0];
+      }
+      if (outerLoop) {
+        if (holeLoops.length > 0) {
+          // Bridge inner holes into outer polygon via minimal-distance bridge edge so holes stay cut out!
+          let merged = [...outerLoop];
+          for (const hole of holeLoops) {
+            let bestO = 0, bestH = 0, bestD = Infinity;
+            for (let oi = 0; oi < merged.length; oi++) {
+              for (let hi = 0; hi < hole.length; hi++) {
+                const d = Math.hypot(merged[oi][0]-hole[hi][0], merged[oi][1]-hole[hi][1], merged[oi][2]-hole[hi][2]);
+                if (d < bestD) { bestD = d; bestO = oi; bestH = hi; }
+              }
+            }
+            const revHole = [];
+            for (let k = 0; k < hole.length; k++) revHole.push(hole[(bestH - k + hole.length) % hole.length]);
+            merged = [...merged.slice(0, bestO + 1), ...revHole, hole[bestH], merged[bestO], ...merged.slice(bestO + 1)];
+          }
+          triangulatePoly(merged);
+        } else {
+          triangulatePoly(outerLoop);
+        }
       }
     }
     // Fallback for standalone POLY_LOOP or bare NURBS/analytic entities without ADVANCED_FACE
@@ -1541,9 +1724,15 @@ class FlintForma123App {
       return;
     }
     const savedTris = new Float32Array(triBuf.subarray(0, nTris * 9));
-    const label = `Imported STEP [${unitName}]: ${file.name} (${nTris} tris · ${stats.faces} faces, ${stats.cyl} cyl, ${stats.nurbs} NURBS)`;
+    const truncNote = truncatedTris > 0 ? ` · capped at 4096 (+${truncatedTris} omitted)` : "";
+    const label = `Imported STEP [${unitName}]: ${file.name} (${nTris} tris · ${stats.faces} faces, ${stats.cyl} cyl, ${stats.nurbs} NURBS${truncNote})`;
     this.lastStepTris = savedTris;
     this.lastStepMeta = { nTris, unitScale, label };
+    this.selectedPart = -1;
+    this.measurePts = [];
+    this.renderer?.setSelectedPart(-1);
+    this.renderer?.setMeasurePoints(null, null);
+    this._showPickHud("");
     const t0 = performance.now();
     if (this.wasm.cad_set_feature_state) {
       this.wasm.cad_set_feature_state(this.statePtr, this.featureStep, this.draftDeg);
@@ -1564,7 +1753,7 @@ class FlintForma123App {
   }
 
   exportSTEP() {
-    // Standards-compliant ISO 10303-21 AP242 B-Rep (PLANE + AXIS2_PLACEMENT_3D + ADVANCED_FACE + CLOSED_SHELL + STYLED_ITEM + PMI)
+    // Valid ISO 10303-21 AP242 B-Rep (EDGE_LOOP + ORIENTED_EDGE + EDGE_CURVE + LINE + PLANE + ADVANCED_FACE + CLOSED_SHELL + outward normals!)
     const { vCnt, verts } = this._getVertSlice();
     const meta = PRESETS[this.presetId] || PRESETS[0];
     const bw = (this.wasm.cad_get_bbox_dim(this.statePtr, 0) * 100.0).toFixed(3);
@@ -1572,8 +1761,8 @@ class FlintForma123App {
     const lines = [
       "ISO-10303-21;",
       "HEADER;",
-      `FILE_DESCRIPTION(('Flint Forma123 v5 Pure-Mojo AP242 CAD + PMI'),'2;1');`,
-      `FILE_NAME('${meta.name.replace(/[^A-Za-z0-9_]/g, "_")}_ap242.step','${today}',('Flint Engine'),('Flint Forma123 v5 WASM'),'','','');`,
+      `FILE_DESCRIPTION(('Flint Forma123 v6 Pure-Mojo AP242 CAD + PMI'),'2;1');`,
+      `FILE_NAME('${meta.name.replace(/[^A-Za-z0-9_]/g, "_")}_ap242.step','${today}',('Flint Engine'),('Flint Forma123 v6 WASM'),'','','');`,
       "FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));",
       "ENDSEC;",
       "DATA;",
@@ -1586,30 +1775,63 @@ class FlintForma123App {
       "#7=SURFACE_STYLE_FILL_AREA(#6);",
       "#8=SURFACE_SIDE_STYLE('SideStyle',(#7));",
       "#9=SURFACE_STYLE_USAGE(.BOTH.,#8);",
-      "#10=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));",
+      "#10=PRESENTATION_STYLE_ASSIGNMENT((#9));",
+      "#11=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));",
+      "#12=PRODUCT_DEFINITION_FORMATION('1','',#3);",
+      "#13=PRODUCT_DEFINITION('design','',#12,#2);",
+      "#14=PRODUCT_DEFINITION_SHAPE('PartShape','',#13);",
     ];
     let id = 20;
     const faceIds = [];
     for (let t = 0; t < vCnt; t += 3) {
       const o0 = t * 12, o1 = (t + 1) * 12, o2 = (t + 2) * 12;
-      const p0 = id++, p1 = id++, p2 = id++, lp = id++, fb = id++, dn = id++, ax = id++, pl = id++, af = id++;
-      lines.push(`#${p0}=CARTESIAN_POINT('',(${(verts[o0]*100).toFixed(6)},${(verts[o0+2]*100).toFixed(6)},${(verts[o0+1]*100).toFixed(6)}));`);
-      lines.push(`#${p1}=CARTESIAN_POINT('',(${(verts[o1]*100).toFixed(6)},${(verts[o1+2]*100).toFixed(6)},${(verts[o1+1]*100).toFixed(6)}));`);
-      lines.push(`#${p2}=CARTESIAN_POINT('',(${(verts[o2]*100).toFixed(6)},${(verts[o2+2]*100).toFixed(6)},${(verts[o2+1]*100).toFixed(6)}));`);
-      lines.push(`#${lp}=POLY_LOOP('',(#${p0},#${p1},#${p2}));`);
+      // Convert Y-up (x, y, z) -> Z-up (x, -z, y) (proper rotation, preserves right-handed CCW winding & outward normal!)
+      const pts3 = [
+        [verts[o0]*100, -verts[o0+2]*100, verts[o0+1]*100],
+        [verts[o1]*100, -verts[o1+2]*100, verts[o1+1]*100],
+        [verts[o2]*100, -verts[o2+2]*100, verts[o2+1]*100],
+      ];
+      const e1 = [pts3[1][0]-pts3[0][0], pts3[1][1]-pts3[0][1], pts3[1][2]-pts3[0][2]];
+      const e2 = [pts3[2][0]-pts3[0][0], pts3[2][1]-pts3[0][1], pts3[2][2]-pts3[0][2]];
+      const nx = e1[1]*e2[2] - e1[2]*e2[1], ny = e1[2]*e2[0] - e1[0]*e2[2], nz = e1[0]*e2[1] - e1[1]*e2[0];
+      const nl = Math.hypot(nx, ny, nz);
+      if (nl < 1e-8) continue;
+      const pIds = [], vIds = [], oeIds = [];
+      for (let k = 0; k < 3; k++) {
+        const pid = id++, vid = id++;
+        lines.push(`#${pid}=CARTESIAN_POINT('',(${pts3[k][0].toFixed(6)},${pts3[k][1].toFixed(6)},${pts3[k][2].toFixed(6)}));`);
+        lines.push(`#${vid}=VERTEX_POINT('',#${pid});`);
+        pIds.push(pid); vIds.push(vid);
+      }
+      for (let k = 0; k < 3; k++) {
+        const kn = (k + 1) % 3;
+        const dx = pts3[kn][0]-pts3[k][0], dy = pts3[kn][1]-pts3[k][1], dz = pts3[kn][2]-pts3[k][2];
+        const dl = Math.hypot(dx, dy, dz) || 1;
+        const dirId = id++, vecId = id++, lnId = id++, ecId = id++, oeId = id++;
+        lines.push(`#${dirId}=DIRECTION('',(${(dx/dl).toFixed(6)},${(dy/dl).toFixed(6)},${(dz/dl).toFixed(6)}));`);
+        lines.push(`#${vecId}=VECTOR('',#${dirId},${dl.toFixed(6)});`);
+        lines.push(`#${lnId}=LINE('',#${pIds[k]},#${vecId});`);
+        lines.push(`#${ecId}=EDGE_CURVE('',#${vIds[k]},#${vIds[kn]},#${lnId},.T.);`);
+        lines.push(`#${oeId}=ORIENTED_EDGE('',*,*,#${ecId},.T.);`);
+        oeIds.push(`#${oeId}`);
+      }
+      const lp = id++, fb = id++, dn = id++, ax = id++, pl = id++, af = id++;
+      lines.push(`#${lp}=EDGE_LOOP('',(${oeIds.join(",")}));`);
       lines.push(`#${fb}=FACE_OUTER_BOUND('',#${lp},.T.);`);
-      lines.push(`#${dn}=DIRECTION('',(${verts[o0+3].toFixed(6)},${verts[o0+5].toFixed(6)},${verts[o0+4].toFixed(6)}));`);
-      lines.push(`#${ax}=AXIS2_PLACEMENT_3D('',#${p0},#${dn},$);`);
+      lines.push(`#${dn}=DIRECTION('',(${(nx/nl).toFixed(6)},${(ny/nl).toFixed(6)},${(nz/nl).toFixed(6)}));`);
+      lines.push(`#${ax}=AXIS2_PLACEMENT_3D('',#${pIds[0]},#${dn},$);`);
       lines.push(`#${pl}=PLANE('',#${ax});`);
       lines.push(`#${af}=ADVANCED_FACE('',(#${fb}),#${pl},.T.);`);
       faceIds.push(`#${af}`);
     }
-    const sh = id++, br = id++, st = id++, dm = id++, fl = id++;
+    const sh = id++, br = id++, st = id++, sa = id++, dm = id++, lm = id++, fl = id++;
     lines.push(`#${sh}=CLOSED_SHELL('',(${faceIds.join(",")}));`);
     lines.push(`#${br}=MANIFOLD_SOLID_BREP('${meta.name}',#${sh});`);
-    lines.push(`#${st}=STYLED_ITEM('PartStyle',(#9),#${br});`);
-    lines.push(`#${dm}=DIMENSIONAL_SIZE(#${br},'EnvelopeWidth=${bw}mm +/-0.05mm');`);
-    lines.push(`#${fl}=FLATNESS_TOLERANCE('DatumA_Flatness','0.02mm',$,#${br});`);
+    lines.push(`#${st}=STYLED_ITEM('PartStyle',(#10),#${br});`);
+    lines.push(`#${sa}=SHAPE_ASPECT('EnvelopeAspect','',#14,.T.);`);
+    lines.push(`#${dm}=DIMENSIONAL_SIZE(#${sa},'EnvelopeWidth=${bw}mm +/-0.05mm');`);
+    lines.push(`#${lm}=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.02),#11);`);
+    lines.push(`#${fl}=FLATNESS_TOLERANCE('DatumA_Flatness','',#${lm},#${sa});`);
     lines.push("ENDSEC;", "END-ISO-10303-21;");
     this._downloadBlob(new Blob([lines.join("\n")], { type: "application/step" }), "flint_forma123_ap242.step");
   }
@@ -1746,6 +1968,11 @@ class FlintForma123App {
       this.explode = pct / 100.0;
       const val = document.getElementById("val-explode");
       if (val) val.textContent = `${Math.round(pct)}%`;
+      if (this.measurePts.length > 0) {
+        this.measurePts = [];
+        this.renderer?.setMeasurePoints(null, null);
+        if (this.measureMode) this._showPickHud("Ruler Active: Click 2 points in 3D");
+      }
       if (this.wasm) {
         const vCnt = this.wasm.cad_get_vert_count(this.statePtr);
         const eCnt = this.wasm.cad_get_edge_vert_count(this.statePtr);
@@ -1755,7 +1982,12 @@ class FlintForma123App {
         const verts = new Float32Array(this.wasm.memory.buffer, this.wasm.cad_verts_ptr(this.statePtr), Math.max(1, vCnt) * 12);
         const edges = new Float32Array(this.wasm.memory.buffer, this.wasm.cad_edges_ptr(this.statePtr), Math.max(1, eCnt) * 7);
         const aabbs = new Float32Array(this.wasm.memory.buffer, this.wasm.cad_aabbs_ptr(this.statePtr), MAX_PARTS * 6);
-        this._uploadWithExplode(verts, vCnt, edges, eCnt, aabbs, pCnt, yCutW, bh * 0.0048);
+        if (this.selectedPart >= pCnt) {
+      this.selectedPart = -1;
+      this.renderer.setSelectedPart(-1);
+      this._showPickHud("");
+    }
+    this._uploadWithExplode(verts, vCnt, edges, eCnt, aabbs, pCnt, yCutW, bh * 0.0048);
       }
     });
     document.getElementById("btn-measure")?.addEventListener("click", (e) => {

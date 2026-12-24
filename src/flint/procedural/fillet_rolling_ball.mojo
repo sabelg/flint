@@ -1683,6 +1683,8 @@ struct TrimmedFilletReport(Copyable, Movable):
     var open_edges: Int
     var non_manifold: Int
     var volume: Float64
+    var success: Bool
+    var error_msg: String
 
     def __init__(out self):
         self.solid = TrimmedBRepSolid()
@@ -1695,6 +1697,8 @@ struct TrimmedFilletReport(Copyable, Movable):
         self.open_edges = 0
         self.non_manifold = 0
         self.volume = 0.0
+        self.success = True
+        self.error_msg = ""
 
     def __init__(out self, *, copy: Self):
         self.solid = copy.solid.copy()
@@ -1707,6 +1711,126 @@ struct TrimmedFilletReport(Copyable, Movable):
         self.open_edges = copy.open_edges
         self.non_manifold = copy.non_manifold
         self.volume = copy.volume
+        self.success = copy.success
+        self.error_msg = copy.error_msg
+
+
+def _make_failed_fillet_report(
+    solid: TrimmedBRepSolid, msg: String
+) raises -> TrimmedFilletReport:
+    """Build an explicit failure `TrimmedFilletReport` preserving the input solid untouched."""
+    var rep = TrimmedFilletReport()
+    rep.success = False
+    rep.error_msg = msg
+    rep.solid = solid.copy()
+    if len(solid.faces) > 0:
+        var m = tessellate_trimmed_brep_watertight(solid, 0.015)
+        rep.open_edges = m.open_edges
+        rep.non_manifold = m.non_manifold_edges
+        rep.volume = m.volume
+    return rep^
+
+
+def _collect_face_edge_ids(face: TrimmedFace) -> List[Int]:
+    var ids = List[Int]()
+    for ci in range(len(face.outer_loop.coedges)):
+        ids.append(face.outer_loop.coedges[ci].edge_id)
+    for hi in range(len(face.inner_loops)):
+        for ci in range(len(face.inner_loops[hi].coedges)):
+            ids.append(face.inner_loops[hi].coedges[ci].edge_id)
+    return ids^
+
+
+def _sample_face_boundary_pts_3d(face: TrimmedFace, n_per_loop: Int = 24) -> List[Vec3d]:
+    var pts = List[Vec3d]()
+    var opoly = face.outer_loop.sample_polygon(n_per_loop)
+    for k in range(len(opoly)):
+        pts.append(face.eval_point(opoly[k].u, opoly[k].v))
+    for hi in range(len(face.inner_loops)):
+        var hpoly = face.inner_loops[hi].sample_polygon(n_per_loop)
+        for k in range(len(hpoly)):
+            pts.append(face.eval_point(hpoly[k].u, hpoly[k].v))
+    return pts^
+
+
+def _faces_are_adjacent_or_intersecting(
+    solid: TrimmedBRepSolid, fi_a: Int, fi_b: Int
+) -> Bool:
+    """Verify two faces share a topological edge or meet geometrically within 2e-3."""
+    var eids_a = _collect_face_edge_ids(solid.faces[fi_a])
+    var eids_b = _collect_face_edge_ids(solid.faces[fi_b])
+    for ia in range(len(eids_a)):
+        for ib in range(len(eids_b)):
+            if eids_a[ia] == eids_b[ib]:
+                return True
+
+    # Geometric boundary proximity fallback (handles split seams or unmerged coincident edges)
+    var pts_a = _sample_face_boundary_pts_3d(solid.faces[fi_a], 24)
+    var pts_b = _sample_face_boundary_pts_3d(solid.faces[fi_b], 24)
+    var tol_sq = 2.0e-3 * 2.0e-3
+    for ia in range(len(pts_a)):
+        for ib in range(len(pts_b)):
+            if vec3d_dist_sq(pts_a[ia], pts_b[ib]) <= tol_sq:
+                return True
+    return False
+
+
+def _copy_face_into_solid_remapped(
+    src: TrimmedBRepSolid,
+    fi: Int,
+    mut dst: TrimmedBRepSolid,
+):
+    """Copy untouched face `src.faces[fi]` and its edges/vertices into `dst`."""
+    var f = src.faces[fi].copy()
+    for ci in range(len(f.outer_loop.coedges)):
+        var old_eid = f.outer_loop.coedges[ci].edge_id
+        if old_eid >= 0 and old_eid < len(src.edges):
+            var e = src.edges[old_eid].copy()
+            var nv0 = dst.add_vertex(src.vertices[e.v0], 1.0e-6)
+            var nv1 = dst.add_vertex(src.vertices[e.v1], 1.0e-6)
+            var new_eid = dst.add_edge(nv0, nv1, e.curve_3d, e.is_degenerate)
+            f.outer_loop.coedges[ci].edge_id = new_eid
+    for hi in range(len(f.inner_loops)):
+        for ci in range(len(f.inner_loops[hi].coedges)):
+            var old_eid = f.inner_loops[hi].coedges[ci].edge_id
+            if old_eid >= 0 and old_eid < len(src.edges):
+                var e = src.edges[old_eid].copy()
+                var nv0 = dst.add_vertex(src.vertices[e.v0], 1.0e-6)
+                var nv1 = dst.add_vertex(src.vertices[e.v1], 1.0e-6)
+                var new_eid = dst.add_edge(nv0, nv1, e.curve_3d, e.is_degenerate)
+                f.inner_loops[hi].coedges[ci].edge_id = new_eid
+    dst.faces.append(f^)
+    var tag = src.face_tags[fi] if fi < len(src.face_tags) else Int32(len(dst.faces) - 1)
+    var orig = src.face_origins[fi] if fi < len(src.face_origins) else ("preserved:" + String(fi))
+    dst.face_tags.append(tag)
+    dst.face_origins.append(orig)
+
+
+def _copy_inner_loops_into_face(
+    src: TrimmedBRepSolid,
+    src_fi: Int,
+    target_surf: AnalyticSurf3D,
+    u_lo: Float64,
+    u_hi: Float64,
+    mut dst: TrimmedBRepSolid,
+    mut target_face: TrimmedFace,
+):
+    """Preserve inner hole loops from `src.faces[src_fi]` onto rebuilt `target_face`."""
+    ref sf = src.faces[src_fi]
+    for hi in range(len(sf.inner_loops)):
+        var new_hl = UVLoop(False)
+        for ci in range(len(sf.inner_loops[hi].coedges)):
+            var ce = sf.inner_loops[hi].coedges[ci].copy()
+            var old_eid = ce.edge_id
+            if old_eid >= 0 and old_eid < len(src.edges):
+                var e = src.edges[old_eid].copy()
+                var nv0 = dst.add_vertex(src.vertices[e.v0], 1.0e-6)
+                var nv1 = dst.add_vertex(src.vertices[e.v1], 1.0e-6)
+                var new_eid = dst.add_edge(nv0, nv1, e.curve_3d, e.is_degenerate)
+                var pc_re = _fit_uv_pcurve_on_analytic(target_surf, e.curve_3d, u_lo, u_hi, 25)
+                new_hl.add_coedge(CoEdge(new_eid, e.curve_3d, pc_re, ce.same_sense))
+        if len(new_hl.coedges) > 0:
+            target_face.add_inner_loop(new_hl)
 
 
 def _nurbs_to_nurbs3d(s: NurbsSurface) -> NurbsSurface3D:
@@ -2228,6 +2352,12 @@ def _fillet_plane_cylinder_trimmed(
     var cyl_r = c_surf.radius
     var cyl_outward = c_face.same_sense  # False for subtracted bore, True for solid cylinder
 
+    # Validate plane is perpendicular to cylinder axis
+    if abs(pn.dot(c_fr.z_dir)) < 0.999:
+        return _make_failed_fillet_report(
+            solid, "Plane-Cylinder fillet requires plane perpendicular to cylinder axis"
+        )
+
     # Find all cylinder faces belonging to the same geometric cylinder and their v-range
     var cyl_face_indices = List[Int]()
     var v_min_all = 1.0e300
@@ -2243,11 +2373,62 @@ def _fillet_plane_cylinder_trimmed(
             v_min_all = min(v_min_all, uvb[0].v)
             v_max_all = max(v_max_all, uvb[1].v)
 
+    var cyl_height = v_max_all - v_min_all
+    if cyl_height <= 1.0e-6:
+        return _make_failed_fillet_report(solid, "Degenerate cylinder height for fillet")
+    if radius >= cyl_r - 1.0e-5:
+        return _make_failed_fillet_report(
+            solid, "Fillet radius must be strictly smaller than cylinder radius"
+        )
+    if radius >= cyl_height - 1.0e-5:
+        return _make_failed_fillet_report(
+            solid, "Fillet radius must be strictly smaller than cylinder height"
+        )
+
     var v_plane = (p_surf.frame.origin - c_fr.origin).dot(c_fr.z_dir)
+    if min(abs(v_plane - v_min_all), abs(v_plane - v_max_all)) > 1.0e-3:
+        return _make_failed_fillet_report(
+            solid, "Plane face does not meet cylinder end boundary"
+        )
+
     var edge_center = c_fr.origin + c_fr.z_dir * v_plane
     var v_mid = 0.5 * (v_min_all + v_max_all)
     var cyl_on_neg_pn = ((c_fr.origin + c_fr.z_dir * v_mid - edge_center).dot(pn)) < 0.0
     var trim_at_hi = abs(v_plane - v_max_all) <= abs(v_plane - v_min_all)
+
+    # Check BEFORE mutating whether plane_idx has a matching circular hole OR is truly the circular end cap
+    var matched_hole = -1
+    for hi in range(len(p_face.inner_loops)):
+        var poly = p_face.inner_loops[hi].sample_polygon(16)
+        if len(poly) == 0:
+            continue
+        var max_r_err = 0.0
+        for k in range(len(poly)):
+            var pt = p_face.eval_point(poly[k].u, poly[k].v)
+            var d = pt - edge_center
+            var rad = (d - c_fr.z_dir * d.dot(c_fr.z_dir)).length()
+            max_r_err = max(max_r_err, abs(rad - cyl_r))
+        if max_r_err < 1.0e-3:
+            matched_hole = hi
+            break
+
+    var outer_matches_cyl = False
+    if matched_hole < 0:
+        var opoly = p_face.outer_loop.sample_polygon(24)
+        if len(opoly) >= 6:
+            var max_outer_r_err = 0.0
+            for k in range(len(opoly)):
+                var pt = p_face.eval_point(opoly[k].u, opoly[k].v)
+                var d = pt - edge_center
+                var rad = (d - c_fr.z_dir * d.dot(c_fr.z_dir)).length()
+                max_outer_r_err = max(max_outer_r_err, abs(rad - cyl_r))
+            if max_outer_r_err < 1.0e-3:
+                outer_matches_cyl = True
+        if not outer_matches_cyl:
+            return _make_failed_fillet_report(
+                solid,
+                "Plane face has no matching circular bore hole or circular end cap for cylinder radius",
+            )
 
     # Determine rolling-ball offset signs:
     # - Convex bore rim or convex outer cylinder top rim: ball inside solid (sigma_p = -1, sigma_c = -1)
@@ -2328,22 +2509,6 @@ def _fillet_plane_cylinder_trimmed(
     var pc_p0 = _fit_uv_pcurve_on_analytic(p_surf, c_p0, -1.0e6, 1.0e6, 33)
     var pc_p1 = _fit_uv_pcurve_on_analytic(p_surf, c_p1, -1.0e6, 1.0e6, 33)
 
-    # Check if an inner loop matches the circular bore rim around `edge_center`
-    var matched_hole = -1
-    for hi in range(len(p_face.inner_loops)):
-        var poly = p_face.inner_loops[hi].sample_polygon(16)
-        if len(poly) == 0:
-            continue
-        var max_r_err = 0.0
-        for k in range(len(poly)):
-            var pt = p_face.eval_point(poly[k].u, poly[k].v)
-            var d = pt - edge_center
-            var rad = (d - c_fr.z_dir * d.dot(c_fr.z_dir)).length()
-            max_r_err = max(max_r_err, abs(rad - cyl_r))
-        if max_r_err < 1.0e-3:
-            matched_hole = hi
-            break
-
     # Build plane contact loop matching opposite mesh edge sense to fillet face (`fil_sense == True` -> forward)
     var want_plane_ce_sense = (not p_face.same_sense) if fil_sense else p_face.same_sense
     var new_plane_loop = UVLoop(matched_hole < 0)
@@ -2356,7 +2521,7 @@ def _fillet_plane_cylinder_trimmed(
 
     if matched_hole >= 0:
         out_solid.faces[plane_idx].inner_loops[matched_hole] = new_plane_loop^
-    else:
+    elif outer_matches_cyl:
         out_solid.faces[plane_idx].set_outer_loop(new_plane_loop)
 
     # 2. Trim all cylinder faces belonging to this cylinder back to `v_cyl_rail`
@@ -2507,8 +2672,27 @@ def _fillet_tpipe_cylinder_cylinder(
     var ax1 = vec3d_normalize(s_main.frame.z_dir)
     var ax2 = vec3d_normalize(s_branch.frame.z_dir)
 
-    # Closest intersection point between the two perpendicular cylinder axes
+    # Validate near-perpendicular, intersecting (non-skew) axes & valid T-pipe radii
+    if abs(ax1.dot(ax2)) >= 0.05:
+        return _make_failed_fillet_report(
+            solid, "Cylinder-Cylinder T-pipe fillet requires near-perpendicular axes (|ax1.ax2| < 0.05)"
+        )
+    if r1 <= r2 + 1.0e-5:
+        return _make_failed_fillet_report(
+            solid, "Cylinder-Cylinder T-pipe fillet requires main radius > branch radius"
+        )
     var d_org = s_branch.frame.origin - s_main.frame.origin
+    var cross_ax = ax1.cross(ax2)
+    var cross_len = cross_ax.length()
+    if cross_len <= 1.0e-6:
+        return _make_failed_fillet_report(solid, "Cylinder axes are parallel")
+    var axis_sep = abs(d_org.dot(cross_ax)) / cross_len
+    if axis_sep > 1.0e-3:
+        return _make_failed_fillet_report(
+            solid, "Cylinder-Cylinder T-pipe fillet requires intersecting non-skew axes"
+        )
+
+    # Closest intersection point between the two perpendicular cylinder axes
     var t1 = d_org.dot(ax1)
     var t2 = -d_org.dot(ax2)
     var o_int = ((s_main.frame.origin + ax1 * t1) + (s_branch.frame.origin + ax2 * t2)) * 0.5
@@ -2518,18 +2702,21 @@ def _fillet_tpipe_cylinder_cylinder(
     var z_hi = -1.0e300
     var x_lo = 1.0e300
     var x_hi = -1.0e300
+    var face_replaced = List[Bool](length=len(solid.faces), fill=False)
     for fi in range(len(solid.faces)):
         if solid.faces[fi].use_nurbs:
             continue
         var fs = solid.faces[fi].analytic_surf
         var poly = solid.faces[fi].outer_loop.sample_polygon(16)
         if _same_cylinder_surface(fs, s_main):
+            face_replaced[fi] = True
             for k in range(len(poly)):
                 var p = solid.faces[fi].eval_point(poly[k].u, poly[k].v)
                 var zv = (p - o_int).dot(ax1)
                 z_lo = min(z_lo, zv)
                 z_hi = max(z_hi, zv)
         elif _same_cylinder_surface(fs, s_branch):
+            face_replaced[fi] = True
             for k in range(len(poly)):
                 var p = solid.faces[fi].eval_point(poly[k].u, poly[k].v)
                 var xv = (p - o_int).dot(ax2)
@@ -2540,6 +2727,37 @@ def _fillet_tpipe_cylinder_cylinder(
     var x_max_branch = x_hi if abs(x_hi) >= abs(x_lo) else (-x_lo)
     var ez = ax1
     var ey = vec3d_normalize(ez.cross(ex))
+
+    if (
+        x_max_branch <= r1 + radius + 1.0e-4
+        or z_lo >= -(r2 + radius) - 1.0e-4
+        or z_hi <= (r2 + radius) + 1.0e-4
+    ):
+        return _make_failed_fillet_report(
+            solid, "Fillet radius exceeds T-pipe cylinder axial extent"
+        )
+
+    # Identify the 3 planar end caps of the T-pipe so extra untouched faces & cap inner loops are preserved
+    var orig_mtop_fi = -1
+    var orig_mbot_fi = -1
+    var orig_btop_fi = -1
+    for fi in range(len(solid.faces)):
+        if face_replaced[fi] or solid.faces[fi].use_nurbs:
+            continue
+        ref f = solid.faces[fi]
+        if f.analytic_surf.kind != SURFACE_PLANE:
+            continue
+        var f_norm = f.eval_d2(0.0, 0.0).normal
+        var fo = f.analytic_surf.frame.origin
+        if f_norm.dot(ez) > 0.999 and abs((fo - o_int).dot(ez) - z_hi) < 1.0e-3:
+            face_replaced[fi] = True
+            orig_mtop_fi = fi
+        elif f_norm.dot(ez) < -0.999 and abs((fo - o_int).dot(ez) - z_lo) < 1.0e-3:
+            face_replaced[fi] = True
+            orig_mbot_fi = fi
+        elif f_norm.dot(ex) > 0.999 and abs((fo - o_int).dot(ex) - x_max_branch) < 1.0e-3:
+            face_replaced[fi] = True
+            orig_btop_fi = fi
 
     # March exact rolling-ball Viviani saddle stations across both halves and full 360 deg
     var cyl1_fs = FilletSurface.cylinder(o_int, ez, r1, True)
@@ -2731,6 +2949,13 @@ def _fillet_tpipe_cylinder_cylinder(
     l_btop.add_coedge(CoEdge(ebr_t1, cbr_t1, _fit_uv_pcurve_on_analytic(s_btop, cbr_t1, -r2, r2, 25), True))
     f_btop.set_outer_loop(l_btop)
 
+    if orig_mtop_fi >= 0 and len(solid.faces[orig_mtop_fi].inner_loops) > 0:
+        _copy_inner_loops_into_face(solid, orig_mtop_fi, s_mtop, -r1, r1, out_solid, f_mtop)
+    if orig_mbot_fi >= 0 and len(solid.faces[orig_mbot_fi].inner_loops) > 0:
+        _copy_inner_loops_into_face(solid, orig_mbot_fi, s_mbot, -r1, r1, out_solid, f_mbot)
+    if orig_btop_fi >= 0 and len(solid.faces[orig_btop_fi].inner_loops) > 0:
+        _copy_inner_loops_into_face(solid, orig_btop_fi, s_btop, -r2, r2, out_solid, f_btop)
+
     out_solid.faces.append(f_mfront^)
     out_solid.faces.append(f_mback^)
     out_solid.faces.append(f_mtop^)
@@ -2749,6 +2974,13 @@ def _fillet_tpipe_cylinder_cylinder(
     out_solid.face_tags.append(Int32(6)); out_solid.face_origins.append("tpipe:branch_cap")
     out_solid.face_tags.append(Int32(7)); out_solid.face_origins.append("tpipe:fillet_g2_half0")
     out_solid.face_tags.append(Int32(8)); out_solid.face_origins.append("tpipe:fillet_g2_half1")
+
+    # Preserve any additional untouched faces from input `solid` (e.g. inner bores, extra flanges, cavities)
+    for fi in range(len(solid.faces)):
+        if not face_replaced[fi]:
+            _copy_face_into_solid_remapped(solid, fi, out_solid)
+
+    out_solid.ensure_face_metadata("tpipe")
     out_solid.recompute_aabbs()
 
     var mesh = tessellate_trimmed_brep_watertight(out_solid, 0.01)
@@ -2774,19 +3006,20 @@ def fillet_trimmed_edge_v6(
       - Cylinder-Cylinder perpendicular T-Pipe Viviani saddle junctions
     Evaluates the generated G2 NURBS fillet patch on the MAX 26.8 GPU (`eval_nurbs_grid_gpu`)
     and trims & stitches adjacent faces into a verified watertight `TrimmedBRepSolid`.
+    Sets `success = False` and explicit `error_msg` on invalid indices, disjoint faces, out-of-bounds
+    radii, or unsupported surface pairs.
     """
     var nf = len(solid.faces)
-    if (
-        face_idx_a < 0
-        or face_idx_a >= nf
-        or face_idx_b < 0
-        or face_idx_b >= nf
-        or face_idx_a == face_idx_b
-        or radius <= 1.0e-7
-    ):
-        var empty = TrimmedFilletReport()
-        empty.solid = solid.copy()
-        return empty^
+    if face_idx_a < 0 or face_idx_a >= nf or face_idx_b < 0 or face_idx_b >= nf:
+        return _make_failed_fillet_report(solid, "Invalid face index for fillet_trimmed_edge_v6")
+    if face_idx_a == face_idx_b:
+        return _make_failed_fillet_report(solid, "face_idx_a and face_idx_b must be distinct")
+    if not isfinite(radius) or radius <= 1.0e-7:
+        return _make_failed_fillet_report(solid, "Fillet radius must be finite and > 1e-7")
+    if not _faces_are_adjacent_or_intersecting(solid, face_idx_a, face_idx_b):
+        return _make_failed_fillet_report(
+            solid, "Selected faces are disjoint (not adjacent or intersecting)"
+        )
 
     ref fa = solid.faces[face_idx_a]
     ref fb = solid.faces[face_idx_b]
@@ -2806,10 +3039,6 @@ def fillet_trimmed_edge_v6(
                 solid, face_idx_a, face_idx_b, radius, num_stations, gpu_grid_k
             )
 
-    var fallback = TrimmedFilletReport()
-    fallback.solid = solid.copy()
-    var m = tessellate_trimmed_brep_watertight(solid, 0.015)
-    fallback.open_edges = m.open_edges
-    fallback.non_manifold = m.non_manifold_edges
-    fallback.volume = m.volume
-    return fallback^
+    return _make_failed_fillet_report(
+        solid, "Unsupported surface pair for fillet_trimmed_edge_v6"
+    )

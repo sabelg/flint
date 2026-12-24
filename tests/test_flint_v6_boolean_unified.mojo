@@ -41,6 +41,7 @@ from flint.procedural.brep_boolean_v6 import (
     CLASS_OUT,
     ProfileSeg2D,
     SolidShellInfo,
+    TrimmedBRepSolid,
     analyze_trimmed_solid_shells,
     brep_boolean_curved,
     classify_face_vs_solid_gpu,
@@ -65,7 +66,14 @@ from flint.procedural.brep_boolean_v6 import (
 from flint.procedural.geom_kernel import (
     GEOM_PI,
     GEOM_TAU,
+    AnalyticSurf3D,
+    CoEdge,
+    Frame3d,
+    NurbsCurve2D,
     NurbsCurve3D,
+    PCurve2D,
+    TrimmedFace,
+    UVLoop,
     Vec2d,
     make_clamped_uniform_knots,
 )
@@ -1284,6 +1292,183 @@ def test_multishell_void_cavity() raises:
     assert_true(err_int < 0.01)
 
 
+def _make_single_edge_cap_cylinder(
+    origin: Vec3d, radius: Float64, height: Float64
+) -> TrimmedBRepSolid:
+    """Build a watertight cylinder whose top & bottom caps are each a SINGLE 1-edge closed 360-deg circle."""
+    var solid = TrimmedBRepSolid()
+    var fr_bot = Frame3d.from_origin_z(origin, Vec3d(0.0, 0.0, 1.0))
+    var fr_top = Frame3d(origin + Vec3d(0.0, 0.0, height), fr_bot.x_dir, fr_bot.y_dir, fr_bot.z_dir)
+
+    var s_cyl = AnalyticSurf3D.make_cylinder(origin, Vec3d(0.0, 0.0, 1.0), radius)
+    var s_top = AnalyticSurf3D.make_plane_frame(fr_top)
+    var s_bot = AnalyticSurf3D.make_plane_frame(fr_bot)
+
+    var vb = solid.add_vertex(s_cyl.eval_point(0.0, 0.0))
+    var vt = solid.add_vertex(s_cyl.eval_point(0.0, height))
+
+    var c_bot = NurbsCurve3D.make_circle_arc(fr_bot, radius, 0.0, GEOM_TAU)
+    var c_top = NurbsCurve3D.make_circle_arc(fr_top, radius, 0.0, GEOM_TAU)
+    var c_seam = NurbsCurve3D.make_line(solid.vertices[vb], solid.vertices[vt])
+
+    var e_bot = solid.add_edge(vb, vb, c_bot)
+    var e_top = solid.add_edge(vt, vt, c_top)
+    var e_seam = solid.add_edge(vb, vt, c_seam)
+
+    # Top cap: 1-edge closed circle (v0 == v1 == vt)
+    var f_top = TrimmedFace(s_top, True)
+    var l_top = UVLoop(True)
+    l_top.add_coedge(
+        CoEdge(e_top, c_top, PCurve2D(NurbsCurve2D.make_circle_arc(Vec2d(0.0, 0.0), radius, 0.0, GEOM_TAU), 0.0, 1.0), True)
+    )
+    f_top.set_outer_loop(l_top)
+
+    # Bottom cap: 1-edge closed circle (v0 == v1 == vb, same_sense = False => outward normal -Z)
+    var f_bot = TrimmedFace(s_bot, False)
+    var l_bot = UVLoop(True)
+    l_bot.add_coedge(
+        CoEdge(e_bot, c_bot, PCurve2D(NurbsCurve2D.make_circle_arc(Vec2d(0.0, 0.0), radius, 0.0, GEOM_TAU), 0.0, 1.0), True)
+    )
+    f_bot.set_outer_loop(l_bot)
+
+    # Full 360-deg cylindrical wall face
+    var f_wall = TrimmedFace(s_cyl, True)
+    var l_wall = UVLoop(True)
+    l_wall.add_coedge(CoEdge(e_bot, c_bot, PCurve2D(NurbsCurve2D.make_line(Vec2d(0.0, 0.0), Vec2d(GEOM_TAU, 0.0)), 0.0, 1.0), True))
+    l_wall.add_coedge(CoEdge(e_seam, c_seam, PCurve2D(NurbsCurve2D.make_line(Vec2d(GEOM_TAU, 0.0), Vec2d(GEOM_TAU, height)), 0.0, 1.0), True))
+    l_wall.add_coedge(CoEdge(e_top, c_top, PCurve2D(NurbsCurve2D.make_line(Vec2d(0.0, height), Vec2d(GEOM_TAU, height)), 0.0, 1.0), False))
+    l_wall.add_coedge(CoEdge(e_seam, c_seam, PCurve2D(NurbsCurve2D.make_line(Vec2d(0.0, 0.0), Vec2d(0.0, height)), 0.0, 1.0), False))
+    f_wall.set_outer_loop(l_wall)
+
+    solid.faces.append(f_bot^)
+    solid.faces.append(f_top^)
+    solid.faces.append(f_wall^)
+    solid.face_tags.append(Int32(0)); solid.face_origins.append("cyl1e:bot")
+    solid.face_tags.append(Int32(1)); solid.face_origins.append("cyl1e:top")
+    solid.face_tags.append(Int32(2)); solid.face_origins.append("cyl1e:wall")
+    solid.recompute_aabbs()
+    return solid^
+
+
+def test_r5_sweep_hardening_closed_oring_and_1edge_imprint() raises:
+    print("[15/15] Testing R5 sharp m>6 sweeps, closed O-ring holonomy sweep & 1-edge closed circle imprint...")
+
+    # --- (a) Sharp 8-sided Octagon & 8-vert stepped L-bracket `make_trimmed_sweep` (degree-1 flat walls!) ---
+    var line_spine = NurbsCurve3D.make_line(Vec3d(0.0, 0.0, 0.0), Vec3d(0.0, 0.0, 2.0))
+
+    # Regular octagon inscribed in radius R_oct = 0.6 -> Area = 2 * sqrt(2) * R_oct^2, H = 2.0
+    var r_oct = 0.6
+    var oct_poly = List[Vec2d]()
+    for i in range(8):
+        var th = GEOM_TAU * (Float64(i) / 8.0)
+        oct_poly.append(Vec2d(r_oct * cos(th), r_oct * sin(th)))
+    var oct_sweep = make_trimmed_sweep(line_spine, oct_poly, 10)
+    var m_oct = tessellate_trimmed_brep_watertight(oct_sweep, 0.015)
+    var v_oct_exact = 2.0 * sqrt(2.0) * r_oct * r_oct * 2.0
+    var err_oct = abs(m_oct.volume - v_oct_exact) / v_oct_exact
+    # Verify 8 crisp degree-1 ruled lateral faces + 2 planar caps = 10 faces
+    assert_equal(len(oct_sweep.faces), 10)
+    for fi in range(2, 10):
+        assert_true(oct_sweep.faces[fi].use_nurbs)
+        assert_equal(oct_sweep.faces[fi].nurbs_surf.deg_u, 1)
+    assert_equal(m_oct.open_edges, 0)
+    assert_equal(m_oct.non_manifold_edges, 0)
+    assert_true(m_oct.is_watertight)
+    assert_true(err_oct < 1.0e-5)
+
+    # 8-vertex non-convex stepped L-bracket (m = 8 > 6) swept along straight spine
+    # Area = (2.0*0.5) + (0.5*1.5) + (0.4*0.4) = 1.0 + 0.75 + 0.16 = 1.91
+    var step_l = List[Vec2d]()
+    step_l.append(Vec2d(0.0, 0.0))
+    step_l.append(Vec2d(2.0, 0.0))
+    step_l.append(Vec2d(2.0, 0.5))
+    step_l.append(Vec2d(0.9, 0.5))
+    step_l.append(Vec2d(0.9, 0.9))
+    step_l.append(Vec2d(0.5, 0.9))
+    step_l.append(Vec2d(0.5, 2.0))
+    step_l.append(Vec2d(0.0, 2.0))
+    var l_sweep = make_trimmed_sweep(line_spine, step_l, 10)
+    var m_l = tessellate_trimmed_brep_watertight(l_sweep, 0.015)
+    var v_l_exact = 1.91 * 2.0
+    var err_l = abs(m_l.volume - v_l_exact) / v_l_exact
+    assert_equal(len(l_sweep.faces), 10)
+    for fi in range(2, 10):
+        assert_equal(l_sweep.faces[fi].nurbs_surf.deg_u, 1)
+    assert_equal(m_l.open_edges, 0)
+    assert_equal(m_l.non_manifold_edges, 0)
+    assert_true(m_l.is_watertight)
+    assert_true(err_l < 1.0e-5)
+
+    # --- (b) Closed circular O-ring spine `make_trimmed_sweep_pipe` (0 caps/bulkheads, exact torus volume) ---
+    var R_oring = 1.0
+    var r_oring = 0.25
+    var fr_xy = Frame3d.from_origin_z(Vec3d(0.0, 0.0, 0.0), Vec3d(0.0, 0.0, 1.0))
+    var oring_spine = NurbsCurve3D.make_circle_arc(fr_xy, R_oring, 0.0, GEOM_TAU)
+    var oring = make_trimmed_sweep_pipe(oring_spine, r_oring, 36)
+    var m_oring = tessellate_trimmed_brep_watertight(oring, 0.008)
+    var v_oring_exact = 2.0 * GEOM_PI * GEOM_PI * R_oring * r_oring * r_oring
+    var err_oring = abs(m_oring.volume - v_oring_exact) / v_oring_exact
+    assert_equal(len(oring.faces), 2)
+    assert_equal(m_oring.open_edges, 0)
+    assert_equal(m_oring.non_manifold_edges, 0)
+    assert_true(m_oring.is_watertight)
+    assert_true(err_oring < 0.015)
+
+    # Also verify closed-spine polygonal sweep (square ring: 4 lateral faces, 0 caps/bulkheads)
+    var sq_ring = List[Vec2d]()
+    sq_ring.append(Vec2d(-0.15, -0.15))
+    sq_ring.append(Vec2d(0.15, -0.15))
+    sq_ring.append(Vec2d(0.15, 0.15))
+    sq_ring.append(Vec2d(-0.15, 0.15))
+    var sq_oring = make_trimmed_sweep(oring_spine, sq_ring, 36)
+    var m_sq_oring = tessellate_trimmed_brep_watertight(sq_oring, 0.01)
+    var v_sq_oring_exact = 0.09 * GEOM_TAU * R_oring
+    var err_sq_oring = abs(m_sq_oring.volume - v_sq_oring_exact) / v_sq_oring_exact
+    assert_equal(len(sq_oring.faces), 4)
+    assert_equal(m_sq_oring.open_edges, 0)
+    assert_equal(m_sq_oring.non_manifold_edges, 0)
+    assert_true(m_sq_oring.is_watertight)
+    assert_true(err_sq_oring < 0.015)
+
+    # Verify helix parameter guards reject zero-pitch & coil-colliding helices cleanly
+    var bad_helix_pitch = make_trimmed_pipe_helix(1.0, 0.0, 2.0, 0.15)
+    assert_equal(len(bad_helix_pitch.faces), 0)
+    var bad_helix_coil = make_trimmed_pipe_helix(1.0, 0.2, 2.0, 0.15)
+    assert_equal(len(bad_helix_coil.faces), 0)
+
+    # --- (c) Coincident 1-edge closed circle imprint (`Box - SingleEdgeCapCyl` coplanar at z=1.0) ---
+    var box = make_trimmed_box(Vec3d(-1.0, -1.0, -1.0), Vec3d(1.0, 1.0, 1.0))
+    var r_1e = 0.4
+    var h_1e = 1.0
+    var cyl_1e = _make_single_edge_cap_cylinder(Vec3d(0.0, 0.0, 0.0), r_1e, h_1e)
+    var m_cyl_1e = tessellate_trimmed_brep_watertight(cyl_1e, 0.01)
+    assert_equal(m_cyl_1e.open_edges, 0)
+    assert_equal(len(cyl_1e.faces[1].outer_loop.coedges), 1)  # Confirm 1-edge closed circle!
+    var res_1e = brep_boolean_curved(box, cyl_1e, BOOL_SUBTRACT)
+    var solid_1e = res_1e[0].copy()
+    var m_1e = tessellate_trimmed_brep_watertight(solid_1e, 0.01)
+    var v_1e_exact = 8.0 - GEOM_PI * r_1e * r_1e * h_1e
+    var err_1e = abs(m_1e.volume - v_1e_exact) / v_1e_exact
+    var hole_faces_1e = 0
+    for fi in range(len(solid_1e.faces)):
+        if len(solid_1e.faces[fi].inner_loops) >= 1:
+            hole_faces_1e += 1
+    assert_equal(m_1e.open_edges, 0)
+    assert_equal(m_1e.non_manifold_edges, 0)
+    assert_true(m_1e.is_watertight)
+    assert_equal(hole_faces_1e, 1)
+    assert_true(err_1e < 0.02)
+
+    print(
+        "  Octagon sweep: faces=", len(oct_sweep.faces), " err=", err_oct,
+        " | Stepped-L(8v): faces=", len(l_sweep.faces), " err=", err_l,
+        " | Closed O-ring: faces=", len(oring.faces), " open=", m_oring.open_edges,
+        " V=", m_oring.volume, " exact=", v_oring_exact, " err=", err_oring,
+        " | 1-edge imprint: holes=", hole_faces_1e, " open=", m_1e.open_edges,
+        " V=", m_1e.volume, " exact=", v_1e_exact, " err=", err_1e,
+    )
+
+
 def main() raises:
     test_primitives_watertight()
     test_box_minus_cylinder()
@@ -1299,4 +1484,5 @@ def main() raises:
     test_trimmed_sweep_rmf_and_helix()
     test_coincident_coaxial_cylinders()
     test_multishell_void_cavity()
-    print("ALL 14 UNIFIED CURVED B-REP BOOLEAN & WATERTIGHT CDT TESTS PASSED!")
+    test_r5_sweep_hardening_closed_oring_and_1edge_imprint()
+    print("ALL 15 UNIFIED CURVED B-REP BOOLEAN & WATERTIGHT CDT TESTS PASSED!")

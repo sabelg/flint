@@ -1,16 +1,22 @@
 """Verification Suite for Flint v6 CAD CLI Dispatcher (`flint.procedural.cad_v6_cli`).
 
-Tests all 10 unified v6 CAD subcommands + `run_cad_v6_cli` exit codes:
-  1. `info`: capability summary across all 14 v6 CAD modules + live probes
-  2. `gcs-demo`: real 2D sketch + 3D FrameSE3 assembly mate GCS solve
-  3. `fillet-demo`: Class-A G2 variable-radius rolling-ball fillet + 3-corner blend
-  4. `ap242-demo`: ISO 10303-21 AP242 Trimmed NURBS + STYLED_ITEM + PMI round-trip
-  5. `gpu-bench`: all 4 MAX 26.8 GPU CAD kernels with 0 CPU<->GPU mismatches
-  6. `boolean-demo`: unified curved B-Rep boolean (Box - Cylinder) + watertight CDT
-  7. `feature-tree-demo`: 5-feature FeatureTree build + rollback + edit + draft taper
-  8. `hlr-demo`: analytical HLR projection + ISO Third-Angle SVG blueprint
-  9. `shapefix-demo`: ShapeFix solid healing on corrupted B-Rep box
+Tests all 16 unified v6 CAD subcommands + `run_cad_v6_cli` exit codes:
+  1.  `info`: capability summary across all 14 v6 CAD modules + live probes
+  2.  `gcs-demo`: real 2D sketch + 3D FrameSE3 assembly mate GCS solve
+  3.  `fillet-demo`: Class-A G2 variable-radius rolling-ball fillet + 3-corner blend
+  4.  `ap242-demo`: ISO 10303-21 AP242 Trimmed NURBS + STYLED_ITEM + PMI + TrimmedBRepSolid round-trip
+  5.  `gpu-bench`: all 4 MAX 26.8 GPU CAD kernels with 0 CPU<->GPU mismatches
+  6.  `boolean-demo`: unified curved B-Rep boolean (Box - Cylinder) + watertight CDT
+  7.  `feature-tree-demo`: 5-feature FeatureTree build + rollback + edit + draft taper
+  8.  `hlr-demo`: analytical HLR projection + ISO Third-Angle SVG blueprint
+  9.  `shapefix-demo`: ShapeFix solid healing on corrupted B-Rep box
   10. `step-import`: commercial STEP AP242 importer on built-in sample & error path
+  11. `sweep-demo`: Bishop RMF S-bend sweep pipe + 3D helical pipe
+  12. `fillet-solid-demo`: curved-edge G2 rolling-ball fillet on Plane-Cylinder bore rim
+  13. `shell-solid-demo`: curved thick-shell on open-top Cylinder
+  14. `shells-demo`: multi-shell void/cavity analysis on Box - InnerSphere
+  15. `step-assembly`: live SolidWorks Imperial NAUO multi-body STEP assembly importer
+  16. `curved-hlr`: exact analytic N(u,v).V=0 curved HLR on Box - Cylinder
 """
 
 from std.collections import List
@@ -31,7 +37,7 @@ def _assert_cmd_ok(cmd: String, json_out: String) raises:
 
 def test_cad_v6_cli_all_subcommands() raises:
     var cmds = cad_v6_supported_commands()
-    assert_equal(len(cmds), 10)
+    assert_equal(len(cmds), 16)
 
     # 1. info (all 14 v6 CAD modules)
     var info_json = run_cad_v6_command("info")
@@ -60,13 +66,15 @@ def test_cad_v6_cli_all_subcommands() raises:
     assert_true('"g1_deg":' in fillet_json)
     assert_true('"g2_pct":' in fillet_json)
 
-    # 4. ap242-demo
+    # 4. ap242-demo (NURBS + STYLED_ITEM + PMI + curved TrimmedBRepSolid lossless round-trip)
     var ap242_json = run_cad_v6_command("ap242-demo")
     _assert_cmd_ok("ap242-demo", ap242_json)
     assert_true('"bytes":' in ap242_json)
     assert_true('"max_err":' in ap242_json)
     assert_true('"faces": 2' in ap242_json)
     assert_true('"pmis": 3' in ap242_json)
+    assert_true('"roundtrip_vol_err":' in ap242_json)
+    assert_true('"roundtrip_open_edges": 0' in ap242_json)
 
     # 5. gpu-bench
     var gpu_json = run_cad_v6_command("gpu-bench")
@@ -125,7 +133,62 @@ def test_cad_v6_cli_all_subcommands() raises:
     assert_true('"errors": 1' in step_missing)
     print("[PASS] step-import (missing file) ->", step_missing)
 
-    # 11. Unknown command fails cleanly
+    # 11. sweep-demo (Bishop RMF S-bend pipe + 3D helix pipe)
+    var sweep_json = run_cad_v6_command("sweep-demo")
+    _assert_cmd_ok("sweep-demo", sweep_json)
+    assert_true('"open_edges": 0' in sweep_json)
+    assert_true('"non_manifold": 0' in sweep_json)
+    assert_true('"pipe_vol":' in sweep_json)
+    assert_true('"helix_vol":' in sweep_json)
+
+    # 12. fillet-solid-demo (curved-edge G2 rolling-ball fillet on Plane-Cylinder bore rim)
+    var fil_solid_json = run_cad_v6_command("fillet-solid-demo")
+    _assert_cmd_ok("fillet-solid-demo", fil_solid_json)
+    assert_true('"used_gpu":' in fil_solid_json)
+    assert_true('"max_g2_pct":' in fil_solid_json)
+    assert_true('"open_edges": 0' in fil_solid_json)
+    assert_true('"volume":' in fil_solid_json)
+
+    # 13. shell-solid-demo (curved thick-shell on open-top Cylinder)
+    var shell_solid_json = run_cad_v6_command("shell-solid-demo")
+    _assert_cmd_ok("shell-solid-demo", shell_solid_json)
+    assert_true('"used_gpu":' in shell_solid_json)
+    assert_true('"open_edges": 0' in shell_solid_json)
+    assert_true('"volume":' in shell_solid_json)
+
+    # 14. shells-demo (multi-shell Box - InnerSphere outer + void cavity)
+    var shells_json = run_cad_v6_command("shells-demo")
+    _assert_cmd_ok("shells-demo", shells_json)
+    assert_true('"shells": 2' in shells_json)
+    assert_true('"outer": 1' in shells_json)
+    assert_true('"voids": 1' in shells_json)
+    assert_true('"volume":' in shells_json)
+
+    # 15. step-assembly (built-in SolidWorks Imperial NAUO assembly + missing file error)
+    var assy_json = run_cad_v6_command("step-assembly")
+    _assert_cmd_ok("step-assembly", assy_json)
+    assert_true('"bodies": 2' in assy_json)
+    assert_true('"unit": "INCH"' in assy_json)
+    assert_true('"scale_m": 0.0254' in assy_json)
+    assert_true('"total_faces": 10' in assy_json)
+    assert_true('"watertight_bodies": 2' in assy_json)
+    assert_true('"total_volume":' in assy_json)
+
+    var assy_missing = run_cad_v6_command("step-assembly", "/nonexistent/flint_missing_assy.step")
+    assert_true('"ok": false' in assy_missing)
+    assert_true('"errors": 1' in assy_missing)
+    print("[PASS] step-assembly (missing file) ->", assy_missing)
+
+    # 16. curved-hlr (exact analytic curved HLR on Box - Cylinder)
+    var chlr_json = run_cad_v6_command("curved-hlr")
+    _assert_cmd_ok("curved-hlr", chlr_json)
+    assert_true('"analytic_silhouettes":' in chlr_json)
+    assert_true('"visible":' in chlr_json)
+    assert_true('"hidden":' in chlr_json)
+    assert_true('"used_gpu":' in chlr_json)
+    assert_true('"svg_bytes":' in chlr_json)
+
+    # 17. Unknown command fails cleanly
     var bad_json = run_cad_v6_command("nonexistent-subcmd")
     assert_true('"ok": false' in bad_json)
     assert_true('"errors": 1' in bad_json)

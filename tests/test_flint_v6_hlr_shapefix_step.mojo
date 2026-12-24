@@ -57,6 +57,7 @@ from flint.procedural.brep_boolean_v6 import (
 )
 from flint.procedural.brep_query import brep_measure, brep_validate
 from flint.procedural.hlr_shapefix import (
+    HLR_EDGE_SILHOUETTE,
     HLR_HIDDEN,
     HLR_VISIBLE,
     compute_curved_hlr_v6,
@@ -1367,6 +1368,522 @@ def test_curved_analytic_hlr_on_trimmed_brep() raises:
     )
 
 
+# ============================================================================
+# Test 8: Round-5 STEP Hardening (FACE_BOUND before FACE_OUTER_BOUND,
+#         Multi-Level NAUO SE(3) Composition & Reversed RR, BREP_WITH_VOIDS)
+# ============================================================================
+
+
+def _emit_step_box_shell(
+    base_id: Int,
+    name: String,
+    x0: Float64,
+    y0: Float64,
+    z0: Float64,
+    x1: Float64,
+    y1: Float64,
+    z1: Float64,
+) -> Tuple[String, Int]:
+    """Emit a watertight 6-face STEP `CLOSED_SHELL` box `[x0,x1]x[y0,y1]x[z0,z1]`.
+
+    Uses entity IDs `[base_id .. base_id + 149]` and returns `(step_chunk, closed_shell_id)`.
+    """
+    var b = base_id
+    var dx = x1 - x0
+    var dy = y1 - y0
+    var dz = z1 - z0
+    var s = String("")
+    # Shared directions: b+0..b+5 = +X, +Y, +Z, -X, -Y, -Z
+    s += "#" + String(b + 0) + " = DIRECTION('', (1., 0., 0.));\n"
+    s += "#" + String(b + 1) + " = DIRECTION('', (0., 1., 0.));\n"
+    s += "#" + String(b + 2) + " = DIRECTION('', (0., 0., 1.));\n"
+    s += "#" + String(b + 3) + " = DIRECTION('', (-1., 0., 0.));\n"
+    s += "#" + String(b + 4) + " = DIRECTION('', (0., -1., 0.));\n"
+    s += "#" + String(b + 5) + " = DIRECTION('', (0., 0., -1.));\n"
+    # 8 corners: b+10..b+17
+    s += "#" + String(b + 10) + " = CARTESIAN_POINT('', (" + String(x0) + ", " + String(y0) + ", " + String(z0) + "));\n"
+    s += "#" + String(b + 11) + " = CARTESIAN_POINT('', (" + String(x1) + ", " + String(y0) + ", " + String(z0) + "));\n"
+    s += "#" + String(b + 12) + " = CARTESIAN_POINT('', (" + String(x1) + ", " + String(y1) + ", " + String(z0) + "));\n"
+    s += "#" + String(b + 13) + " = CARTESIAN_POINT('', (" + String(x0) + ", " + String(y1) + ", " + String(z0) + "));\n"
+    s += "#" + String(b + 14) + " = CARTESIAN_POINT('', (" + String(x0) + ", " + String(y0) + ", " + String(z1) + "));\n"
+    s += "#" + String(b + 15) + " = CARTESIAN_POINT('', (" + String(x1) + ", " + String(y0) + ", " + String(z1) + "));\n"
+    s += "#" + String(b + 16) + " = CARTESIAN_POINT('', (" + String(x1) + ", " + String(y1) + ", " + String(z1) + "));\n"
+    s += "#" + String(b + 17) + " = CARTESIAN_POINT('', (" + String(x0) + ", " + String(y1) + ", " + String(z1) + "));\n"
+    # 8 vertices: b+20..b+27
+    for k in range(8):
+        s += "#" + String(b + 20 + k) + " = VERTEX_POINT('', #" + String(b + 10 + k) + ");\n"
+    # 5 vectors: b+30..b+34 (+X*dx, +Y*dy, -X*dx, -Y*dy, +Z*dz)
+    s += "#" + String(b + 30) + " = VECTOR('', #" + String(b + 0) + ", " + String(dx) + ");\n"
+    s += "#" + String(b + 31) + " = VECTOR('', #" + String(b + 1) + ", " + String(dy) + ");\n"
+    s += "#" + String(b + 32) + " = VECTOR('', #" + String(b + 3) + ", " + String(dx) + ");\n"
+    s += "#" + String(b + 33) + " = VECTOR('', #" + String(b + 4) + ", " + String(dy) + ");\n"
+    s += "#" + String(b + 34) + " = VECTOR('', #" + String(b + 2) + ", " + String(dz) + ");\n"
+    # 12 lines: b+40..b+51
+    s += "#" + String(b + 40) + " = LINE('', #" + String(b + 10) + ", #" + String(b + 30) + ");\n"
+    s += "#" + String(b + 41) + " = LINE('', #" + String(b + 11) + ", #" + String(b + 31) + ");\n"
+    s += "#" + String(b + 42) + " = LINE('', #" + String(b + 12) + ", #" + String(b + 32) + ");\n"
+    s += "#" + String(b + 43) + " = LINE('', #" + String(b + 13) + ", #" + String(b + 33) + ");\n"
+    s += "#" + String(b + 44) + " = LINE('', #" + String(b + 14) + ", #" + String(b + 30) + ");\n"
+    s += "#" + String(b + 45) + " = LINE('', #" + String(b + 15) + ", #" + String(b + 31) + ");\n"
+    s += "#" + String(b + 46) + " = LINE('', #" + String(b + 16) + ", #" + String(b + 32) + ");\n"
+    s += "#" + String(b + 47) + " = LINE('', #" + String(b + 17) + ", #" + String(b + 33) + ");\n"
+    s += "#" + String(b + 48) + " = LINE('', #" + String(b + 10) + ", #" + String(b + 34) + ");\n"
+    s += "#" + String(b + 49) + " = LINE('', #" + String(b + 11) + ", #" + String(b + 34) + ");\n"
+    s += "#" + String(b + 50) + " = LINE('', #" + String(b + 12) + ", #" + String(b + 34) + ");\n"
+    s += "#" + String(b + 51) + " = LINE('', #" + String(b + 13) + ", #" + String(b + 34) + ");\n"
+    # 12 EDGE_CURVEs: b+60..b+71
+    s += "#" + String(b + 60) + " = EDGE_CURVE('', #" + String(b + 20) + ", #" + String(b + 21) + ", #" + String(b + 40) + ", .T.);\n"
+    s += "#" + String(b + 61) + " = EDGE_CURVE('', #" + String(b + 21) + ", #" + String(b + 22) + ", #" + String(b + 41) + ", .T.);\n"
+    s += "#" + String(b + 62) + " = EDGE_CURVE('', #" + String(b + 22) + ", #" + String(b + 23) + ", #" + String(b + 42) + ", .T.);\n"
+    s += "#" + String(b + 63) + " = EDGE_CURVE('', #" + String(b + 23) + ", #" + String(b + 20) + ", #" + String(b + 43) + ", .T.);\n"
+    s += "#" + String(b + 64) + " = EDGE_CURVE('', #" + String(b + 24) + ", #" + String(b + 25) + ", #" + String(b + 44) + ", .T.);\n"
+    s += "#" + String(b + 65) + " = EDGE_CURVE('', #" + String(b + 25) + ", #" + String(b + 26) + ", #" + String(b + 45) + ", .T.);\n"
+    s += "#" + String(b + 66) + " = EDGE_CURVE('', #" + String(b + 26) + ", #" + String(b + 27) + ", #" + String(b + 46) + ", .T.);\n"
+    s += "#" + String(b + 67) + " = EDGE_CURVE('', #" + String(b + 27) + ", #" + String(b + 24) + ", #" + String(b + 47) + ", .T.);\n"
+    s += "#" + String(b + 68) + " = EDGE_CURVE('', #" + String(b + 20) + ", #" + String(b + 24) + ", #" + String(b + 48) + ", .T.);\n"
+    s += "#" + String(b + 69) + " = EDGE_CURVE('', #" + String(b + 21) + ", #" + String(b + 25) + ", #" + String(b + 49) + ", .T.);\n"
+    s += "#" + String(b + 70) + " = EDGE_CURVE('', #" + String(b + 22) + ", #" + String(b + 26) + ", #" + String(b + 50) + ", .T.);\n"
+    s += "#" + String(b + 71) + " = EDGE_CURVE('', #" + String(b + 23) + ", #" + String(b + 27) + ", #" + String(b + 51) + ", .T.);\n"
+    # 6 Planes (outward normals): b+80..b+91
+    s += "#" + String(b + 80) + " = AXIS2_PLACEMENT_3D('', #" + String(b + 10) + ", #" + String(b + 5) + ", #" + String(b + 1) + ");\n"
+    s += "#" + String(b + 81) + " = PLANE('', #" + String(b + 80) + ");\n"
+    s += "#" + String(b + 82) + " = AXIS2_PLACEMENT_3D('', #" + String(b + 14) + ", #" + String(b + 2) + ", #" + String(b + 0) + ");\n"
+    s += "#" + String(b + 83) + " = PLANE('', #" + String(b + 82) + ");\n"
+    s += "#" + String(b + 84) + " = AXIS2_PLACEMENT_3D('', #" + String(b + 10) + ", #" + String(b + 4) + ", #" + String(b + 0) + ");\n"
+    s += "#" + String(b + 85) + " = PLANE('', #" + String(b + 84) + ");\n"
+    s += "#" + String(b + 86) + " = AXIS2_PLACEMENT_3D('', #" + String(b + 11) + ", #" + String(b + 0) + ", #" + String(b + 1) + ");\n"
+    s += "#" + String(b + 87) + " = PLANE('', #" + String(b + 86) + ");\n"
+    s += "#" + String(b + 88) + " = AXIS2_PLACEMENT_3D('', #" + String(b + 13) + ", #" + String(b + 1) + ", #" + String(b + 2) + ");\n"
+    s += "#" + String(b + 89) + " = PLANE('', #" + String(b + 88) + ");\n"
+    s += "#" + String(b + 90) + " = AXIS2_PLACEMENT_3D('', #" + String(b + 10) + ", #" + String(b + 3) + ", #" + String(b + 2) + ");\n"
+    s += "#" + String(b + 91) + " = PLANE('', #" + String(b + 90) + ");\n"
+    # 6 Faces (7 entities each: 4 OE + LOOP + BOUND + FACE) at b+100 + f*7
+    # Face 0: Bottom (-Z): 63F, 62F, 61F, 60F
+    s += "#" + String(b + 100) + " = ORIENTED_EDGE('', *, *, #" + String(b + 63) + ", .F.);\n"
+    s += "#" + String(b + 101) + " = ORIENTED_EDGE('', *, *, #" + String(b + 62) + ", .F.);\n"
+    s += "#" + String(b + 102) + " = ORIENTED_EDGE('', *, *, #" + String(b + 61) + ", .F.);\n"
+    s += "#" + String(b + 103) + " = ORIENTED_EDGE('', *, *, #" + String(b + 60) + ", .F.);\n"
+    s += "#" + String(b + 104) + " = EDGE_LOOP('', (#" + String(b + 100) + ", #" + String(b + 101) + ", #" + String(b + 102) + ", #" + String(b + 103) + "));\n"
+    s += "#" + String(b + 105) + " = FACE_OUTER_BOUND('', #" + String(b + 104) + ", .T.);\n"
+    s += "#" + String(b + 106) + " = ADVANCED_FACE('" + name + "_Bot', (#" + String(b + 105) + "), #" + String(b + 81) + ", .T.);\n"
+    # Face 1: Top (+Z): 64T, 65T, 66T, 67T
+    s += "#" + String(b + 107) + " = ORIENTED_EDGE('', *, *, #" + String(b + 64) + ", .T.);\n"
+    s += "#" + String(b + 108) + " = ORIENTED_EDGE('', *, *, #" + String(b + 65) + ", .T.);\n"
+    s += "#" + String(b + 109) + " = ORIENTED_EDGE('', *, *, #" + String(b + 66) + ", .T.);\n"
+    s += "#" + String(b + 110) + " = ORIENTED_EDGE('', *, *, #" + String(b + 67) + ", .T.);\n"
+    s += "#" + String(b + 111) + " = EDGE_LOOP('', (#" + String(b + 107) + ", #" + String(b + 108) + ", #" + String(b + 109) + ", #" + String(b + 110) + "));\n"
+    s += "#" + String(b + 112) + " = FACE_OUTER_BOUND('', #" + String(b + 111) + ", .T.);\n"
+    s += "#" + String(b + 113) + " = ADVANCED_FACE('" + name + "_Top', (#" + String(b + 112) + "), #" + String(b + 83) + ", .T.);\n"
+    # Face 2: Front (-Y): 60T, 69T, 64F, 68F
+    s += "#" + String(b + 114) + " = ORIENTED_EDGE('', *, *, #" + String(b + 60) + ", .T.);\n"
+    s += "#" + String(b + 115) + " = ORIENTED_EDGE('', *, *, #" + String(b + 69) + ", .T.);\n"
+    s += "#" + String(b + 116) + " = ORIENTED_EDGE('', *, *, #" + String(b + 64) + ", .F.);\n"
+    s += "#" + String(b + 117) + " = ORIENTED_EDGE('', *, *, #" + String(b + 68) + ", .F.);\n"
+    s += "#" + String(b + 118) + " = EDGE_LOOP('', (#" + String(b + 114) + ", #" + String(b + 115) + ", #" + String(b + 116) + ", #" + String(b + 117) + "));\n"
+    s += "#" + String(b + 119) + " = FACE_OUTER_BOUND('', #" + String(b + 118) + ", .T.);\n"
+    s += "#" + String(b + 120) + " = ADVANCED_FACE('" + name + "_Front', (#" + String(b + 119) + "), #" + String(b + 85) + ", .T.);\n"
+    # Face 3: Right (+X): 61T, 70T, 65F, 69F
+    s += "#" + String(b + 121) + " = ORIENTED_EDGE('', *, *, #" + String(b + 61) + ", .T.);\n"
+    s += "#" + String(b + 122) + " = ORIENTED_EDGE('', *, *, #" + String(b + 70) + ", .T.);\n"
+    s += "#" + String(b + 123) + " = ORIENTED_EDGE('', *, *, #" + String(b + 65) + ", .F.);\n"
+    s += "#" + String(b + 124) + " = ORIENTED_EDGE('', *, *, #" + String(b + 69) + ", .F.);\n"
+    s += "#" + String(b + 125) + " = EDGE_LOOP('', (#" + String(b + 121) + ", #" + String(b + 122) + ", #" + String(b + 123) + ", #" + String(b + 124) + "));\n"
+    s += "#" + String(b + 126) + " = FACE_OUTER_BOUND('', #" + String(b + 125) + ", .T.);\n"
+    s += "#" + String(b + 127) + " = ADVANCED_FACE('" + name + "_Right', (#" + String(b + 126) + "), #" + String(b + 87) + ", .T.);\n"
+    # Face 4: Back (+Y): 62T, 71T, 66F, 70F
+    s += "#" + String(b + 128) + " = ORIENTED_EDGE('', *, *, #" + String(b + 62) + ", .T.);\n"
+    s += "#" + String(b + 129) + " = ORIENTED_EDGE('', *, *, #" + String(b + 71) + ", .T.);\n"
+    s += "#" + String(b + 130) + " = ORIENTED_EDGE('', *, *, #" + String(b + 66) + ", .F.);\n"
+    s += "#" + String(b + 131) + " = ORIENTED_EDGE('', *, *, #" + String(b + 70) + ", .F.);\n"
+    s += "#" + String(b + 132) + " = EDGE_LOOP('', (#" + String(b + 128) + ", #" + String(b + 129) + ", #" + String(b + 130) + ", #" + String(b + 131) + "));\n"
+    s += "#" + String(b + 133) + " = FACE_OUTER_BOUND('', #" + String(b + 132) + ", .T.);\n"
+    s += "#" + String(b + 134) + " = ADVANCED_FACE('" + name + "_Back', (#" + String(b + 133) + "), #" + String(b + 89) + ", .T.);\n"
+    # Face 5: Left (-X): 63T, 68T, 67F, 71F
+    s += "#" + String(b + 135) + " = ORIENTED_EDGE('', *, *, #" + String(b + 63) + ", .T.);\n"
+    s += "#" + String(b + 136) + " = ORIENTED_EDGE('', *, *, #" + String(b + 68) + ", .T.);\n"
+    s += "#" + String(b + 137) + " = ORIENTED_EDGE('', *, *, #" + String(b + 67) + ", .F.);\n"
+    s += "#" + String(b + 138) + " = ORIENTED_EDGE('', *, *, #" + String(b + 71) + ", .F.);\n"
+    s += "#" + String(b + 139) + " = EDGE_LOOP('', (#" + String(b + 135) + ", #" + String(b + 136) + ", #" + String(b + 137) + ", #" + String(b + 138) + "));\n"
+    s += "#" + String(b + 140) + " = FACE_OUTER_BOUND('', #" + String(b + 139) + ", .T.);\n"
+    s += "#" + String(b + 141) + " = ADVANCED_FACE('" + name + "_Left', (#" + String(b + 140) + "), #" + String(b + 91) + ", .T.);\n"
+    # Closed shell: b+142
+    var sh_id = b + 142
+    s += (
+        "#" + String(sh_id) + " = CLOSED_SHELL('" + name + "_Shell', ("
+        + "#" + String(b + 106) + ", #" + String(b + 113) + ", #" + String(b + 120) + ", "
+        + "#" + String(b + 127) + ", #" + String(b + 134) + ", #" + String(b + 141)
+        + "));\n"
+    )
+    return (s^, sh_id)
+
+
+def test_step_assembly_hole_order_multilevel_voids() raises:
+    # ------------------------------------------------------------------
+    # 8a. FACE_BOUND hole listed BEFORE FACE_OUTER_BOUND on top & bottom
+    #     Outer plate: [0, 100] x [0, 100] x [0, 20] mm (V = 2.0e-4 m^3)
+    #     Inner hole:  [30, 70] x [30, 70] x [0, 20] mm (V = 3.2e-5 m^3)
+    #     Expected exact holed volume = 1.68e-4 m^3
+    # ------------------------------------------------------------------
+    var hole_step = String(
+        "ISO-10303-21;\nHEADER;\n"
+        "FILE_DESCRIPTION(('Holed Plate FACE_BOUND-first Test'),'2;1');\n"
+        "FILE_NAME('hole_order.step','2026-12-24T07:00:00',('Flint'),('Flint'),'','','');\n"
+        "FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));\nENDSEC;\nDATA;\n"
+        "#1 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI., .METRE.) );\n"
+        "#2 = ( NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($, .RADIAN.) );\n"
+        "#3 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#1, #2))\n"
+        "       REPRESENTATION_CONTEXT('3D', '') );\n"
+        "#10 = DIRECTION('', (1., 0., 0.));\n"
+        "#11 = DIRECTION('', (0., 1., 0.));\n"
+        "#12 = DIRECTION('', (0., 0., 1.));\n"
+        "#13 = DIRECTION('', (-1., 0., 0.));\n"
+        "#14 = DIRECTION('', (0., -1., 0.));\n"
+        "#15 = DIRECTION('', (0., 0., -1.));\n"
+        "/* Outer corners 0..7 ([0,100]^2 x [0,20] mm) */\n"
+        "#20 = CARTESIAN_POINT('', (0., 0., 0.)); #21 = CARTESIAN_POINT('', (100., 0., 0.));\n"
+        "#22 = CARTESIAN_POINT('', (100., 100., 0.)); #23 = CARTESIAN_POINT('', (0., 100., 0.));\n"
+        "#24 = CARTESIAN_POINT('', (0., 0., 20.)); #25 = CARTESIAN_POINT('', (100., 0., 20.));\n"
+        "#26 = CARTESIAN_POINT('', (100., 100., 20.)); #27 = CARTESIAN_POINT('', (0., 100., 20.));\n"
+        "#30 = VERTEX_POINT('', #20); #31 = VERTEX_POINT('', #21);\n"
+        "#32 = VERTEX_POINT('', #22); #33 = VERTEX_POINT('', #23);\n"
+        "#34 = VERTEX_POINT('', #24); #35 = VERTEX_POINT('', #25);\n"
+        "#36 = VERTEX_POINT('', #26); #37 = VERTEX_POINT('', #27);\n"
+        "/* Inner hole corners 0..7 ([30,70]^2 x [0,20] mm) */\n"
+        "#40 = CARTESIAN_POINT('', (30., 30., 0.)); #41 = CARTESIAN_POINT('', (70., 30., 0.));\n"
+        "#42 = CARTESIAN_POINT('', (70., 70., 0.)); #43 = CARTESIAN_POINT('', (30., 70., 0.));\n"
+        "#44 = CARTESIAN_POINT('', (30., 30., 20.)); #45 = CARTESIAN_POINT('', (70., 30., 20.));\n"
+        "#46 = CARTESIAN_POINT('', (70., 70., 20.)); #47 = CARTESIAN_POINT('', (30., 70., 20.));\n"
+        "#50 = VERTEX_POINT('', #40); #51 = VERTEX_POINT('', #41);\n"
+        "#52 = VERTEX_POINT('', #42); #53 = VERTEX_POINT('', #43);\n"
+        "#54 = VERTEX_POINT('', #44); #55 = VERTEX_POINT('', #45);\n"
+        "#56 = VERTEX_POINT('', #46); #57 = VERTEX_POINT('', #47);\n"
+        "#60 = VECTOR('', #10, 100.); #61 = VECTOR('', #11, 100.);\n"
+        "#62 = VECTOR('', #13, 100.); #63 = VECTOR('', #14, 100.);\n"
+        "#64 = VECTOR('', #12, 20.);\n"
+        "#65 = VECTOR('', #10, 40.); #66 = VECTOR('', #11, 40.);\n"
+        "#67 = VECTOR('', #13, 40.); #68 = VECTOR('', #14, 40.);\n"
+        "/* Outer 12 edges #100..#111 */\n"
+        "#70 = LINE('', #20, #60); #71 = LINE('', #21, #61); #72 = LINE('', #22, #62); #73 = LINE('', #23, #63);\n"
+        "#74 = LINE('', #24, #60); #75 = LINE('', #25, #61); #76 = LINE('', #26, #62); #77 = LINE('', #27, #63);\n"
+        "#78 = LINE('', #20, #64); #79 = LINE('', #21, #64); #80 = LINE('', #22, #64); #81 = LINE('', #23, #64);\n"
+        "#100 = EDGE_CURVE('', #30, #31, #70, .T.); #101 = EDGE_CURVE('', #31, #32, #71, .T.);\n"
+        "#102 = EDGE_CURVE('', #32, #33, #72, .T.); #103 = EDGE_CURVE('', #33, #30, #73, .T.);\n"
+        "#104 = EDGE_CURVE('', #34, #35, #74, .T.); #105 = EDGE_CURVE('', #35, #36, #75, .T.);\n"
+        "#106 = EDGE_CURVE('', #36, #37, #76, .T.); #107 = EDGE_CURVE('', #37, #34, #77, .T.);\n"
+        "#108 = EDGE_CURVE('', #30, #34, #78, .T.); #109 = EDGE_CURVE('', #31, #35, #79, .T.);\n"
+        "#110 = EDGE_CURVE('', #32, #36, #80, .T.); #111 = EDGE_CURVE('', #33, #37, #81, .T.);\n"
+        "/* Inner hole 12 edges #120..#131 */\n"
+        "#82 = LINE('', #40, #65); #83 = LINE('', #41, #66); #84 = LINE('', #42, #67); #85 = LINE('', #43, #68);\n"
+        "#86 = LINE('', #44, #65); #87 = LINE('', #45, #66); #88 = LINE('', #46, #67); #89 = LINE('', #47, #68);\n"
+        "#90 = LINE('', #40, #64); #91 = LINE('', #41, #64); #92 = LINE('', #42, #64); #93 = LINE('', #43, #64);\n"
+        "#120 = EDGE_CURVE('', #50, #51, #82, .T.); #121 = EDGE_CURVE('', #51, #52, #83, .T.);\n"
+        "#122 = EDGE_CURVE('', #52, #53, #84, .T.); #123 = EDGE_CURVE('', #53, #50, #85, .T.);\n"
+        "#124 = EDGE_CURVE('', #54, #55, #86, .T.); #125 = EDGE_CURVE('', #55, #56, #87, .T.);\n"
+        "#126 = EDGE_CURVE('', #56, #57, #88, .T.); #127 = EDGE_CURVE('', #57, #54, #89, .T.);\n"
+        "#128 = EDGE_CURVE('', #50, #54, #90, .T.); #129 = EDGE_CURVE('', #51, #55, #91, .T.);\n"
+        "#130 = EDGE_CURVE('', #52, #56, #92, .T.); #131 = EDGE_CURVE('', #53, #57, #93, .T.);\n"
+        "/* Planes */\n"
+        "#140 = AXIS2_PLACEMENT_3D('', #20, #15, #11); #141 = PLANE('', #140);\n"
+        "#142 = AXIS2_PLACEMENT_3D('', #24, #12, #10); #143 = PLANE('', #142);\n"
+        "#144 = AXIS2_PLACEMENT_3D('', #20, #14, #10); #145 = PLANE('', #144);\n"
+        "#146 = AXIS2_PLACEMENT_3D('', #21, #10, #11); #147 = PLANE('', #146);\n"
+        "#148 = AXIS2_PLACEMENT_3D('', #23, #11, #12); #149 = PLANE('', #148);\n"
+        "#150 = AXIS2_PLACEMENT_3D('', #20, #13, #12); #151 = PLANE('', #150);\n"
+        "#152 = AXIS2_PLACEMENT_3D('', #40, #11, #10); #153 = PLANE('', #152);\n"
+        "#154 = AXIS2_PLACEMENT_3D('', #41, #13, #11); #155 = PLANE('', #154);\n"
+        "#156 = AXIS2_PLACEMENT_3D('', #43, #14, #12); #157 = PLANE('', #156);\n"
+        "#158 = AXIS2_PLACEMENT_3D('', #40, #10, #12); #159 = PLANE('', #158);\n"
+        "/* Bottom face (-Z): FACE_BOUND hole (#205) listed BEFORE FACE_OUTER_BOUND (#210)! */\n"
+        "#200 = ORIENTED_EDGE('', *, *, #120, .T.); #201 = ORIENTED_EDGE('', *, *, #121, .T.);\n"
+        "#202 = ORIENTED_EDGE('', *, *, #122, .T.); #203 = ORIENTED_EDGE('', *, *, #123, .T.);\n"
+        "#204 = EDGE_LOOP('', (#200, #201, #202, #203)); #205 = FACE_BOUND('BotHole', #204, .T.);\n"
+        "#206 = ORIENTED_EDGE('', *, *, #103, .F.); #207 = ORIENTED_EDGE('', *, *, #102, .F.);\n"
+        "#208 = ORIENTED_EDGE('', *, *, #101, .F.); #209 = ORIENTED_EDGE('', *, *, #100, .F.);\n"
+        "#210 = EDGE_LOOP('', (#206, #207, #208, #209)); #211 = FACE_OUTER_BOUND('BotOuter', #210, .T.);\n"
+        "#212 = ADVANCED_FACE('HoledBot', (#205, #211), #141, .T.);\n"
+        "/* Top face (+Z): FACE_BOUND hole (#225) listed BEFORE FACE_OUTER_BOUND (#231)! */\n"
+        "#220 = ORIENTED_EDGE('', *, *, #127, .F.); #221 = ORIENTED_EDGE('', *, *, #126, .F.);\n"
+        "#222 = ORIENTED_EDGE('', *, *, #125, .F.); #223 = ORIENTED_EDGE('', *, *, #124, .F.);\n"
+        "#224 = EDGE_LOOP('', (#220, #221, #222, #223)); #225 = FACE_BOUND('TopHole', #224, .T.);\n"
+        "#226 = ORIENTED_EDGE('', *, *, #104, .T.); #227 = ORIENTED_EDGE('', *, *, #105, .T.);\n"
+        "#228 = ORIENTED_EDGE('', *, *, #106, .T.); #229 = ORIENTED_EDGE('', *, *, #107, .T.);\n"
+        "#230 = EDGE_LOOP('', (#226, #227, #228, #229)); #231 = FACE_OUTER_BOUND('TopOuter', #230, .T.);\n"
+        "#232 = ADVANCED_FACE('HoledTop', (#225, #231), #143, .T.);\n"
+        "/* 4 Outer Side Faces */\n"
+        "#240 = ORIENTED_EDGE('', *, *, #100, .T.); #241 = ORIENTED_EDGE('', *, *, #109, .T.);\n"
+        "#242 = ORIENTED_EDGE('', *, *, #104, .F.); #243 = ORIENTED_EDGE('', *, *, #108, .F.);\n"
+        "#244 = EDGE_LOOP('', (#240, #241, #242, #243)); #245 = FACE_OUTER_BOUND('', #244, .T.);\n"
+        "#246 = ADVANCED_FACE('OutFront', (#245), #145, .T.);\n"
+        "#250 = ORIENTED_EDGE('', *, *, #101, .T.); #251 = ORIENTED_EDGE('', *, *, #110, .T.);\n"
+        "#252 = ORIENTED_EDGE('', *, *, #105, .F.); #253 = ORIENTED_EDGE('', *, *, #109, .F.);\n"
+        "#254 = EDGE_LOOP('', (#250, #251, #252, #253)); #255 = FACE_OUTER_BOUND('', #254, .T.);\n"
+        "#256 = ADVANCED_FACE('OutRight', (#255), #147, .T.);\n"
+        "#260 = ORIENTED_EDGE('', *, *, #102, .T.); #261 = ORIENTED_EDGE('', *, *, #111, .T.);\n"
+        "#262 = ORIENTED_EDGE('', *, *, #106, .F.); #263 = ORIENTED_EDGE('', *, *, #110, .F.);\n"
+        "#264 = EDGE_LOOP('', (#260, #261, #262, #263)); #265 = FACE_OUTER_BOUND('', #264, .T.);\n"
+        "#266 = ADVANCED_FACE('OutBack', (#265), #149, .T.);\n"
+        "#270 = ORIENTED_EDGE('', *, *, #103, .T.); #271 = ORIENTED_EDGE('', *, *, #108, .T.);\n"
+        "#272 = ORIENTED_EDGE('', *, *, #107, .F.); #273 = ORIENTED_EDGE('', *, *, #111, .F.);\n"
+        "#274 = EDGE_LOOP('', (#270, #271, #272, #273)); #275 = FACE_OUTER_BOUND('', #274, .T.);\n"
+        "#276 = ADVANCED_FACE('OutLeft', (#275), #151, .T.);\n"
+        "/* 4 Inner Hole Wall Faces (normals pointing inward into hole) */\n"
+        "#280 = ORIENTED_EDGE('', *, *, #120, .F.); #281 = ORIENTED_EDGE('', *, *, #128, .T.);\n"
+        "#282 = ORIENTED_EDGE('', *, *, #124, .T.); #283 = ORIENTED_EDGE('', *, *, #129, .F.);\n"
+        "#284 = EDGE_LOOP('', (#280, #281, #282, #283)); #285 = FACE_OUTER_BOUND('', #284, .T.);\n"
+        "#286 = ADVANCED_FACE('HoleFront', (#285), #153, .T.);\n"
+        "#290 = ORIENTED_EDGE('', *, *, #121, .F.); #291 = ORIENTED_EDGE('', *, *, #129, .T.);\n"
+        "#292 = ORIENTED_EDGE('', *, *, #125, .T.); #293 = ORIENTED_EDGE('', *, *, #130, .F.);\n"
+        "#294 = EDGE_LOOP('', (#290, #291, #292, #293)); #295 = FACE_OUTER_BOUND('', #294, .T.);\n"
+        "#296 = ADVANCED_FACE('HoleRight', (#295), #155, .T.);\n"
+        "#300 = ORIENTED_EDGE('', *, *, #122, .F.); #301 = ORIENTED_EDGE('', *, *, #130, .T.);\n"
+        "#302 = ORIENTED_EDGE('', *, *, #126, .T.); #303 = ORIENTED_EDGE('', *, *, #131, .F.);\n"
+        "#304 = EDGE_LOOP('', (#300, #301, #302, #303)); #305 = FACE_OUTER_BOUND('', #304, .T.);\n"
+        "#306 = ADVANCED_FACE('HoleBack', (#305), #157, .T.);\n"
+        "#310 = ORIENTED_EDGE('', *, *, #123, .F.); #311 = ORIENTED_EDGE('', *, *, #131, .T.);\n"
+        "#312 = ORIENTED_EDGE('', *, *, #127, .T.); #313 = ORIENTED_EDGE('', *, *, #128, .F.);\n"
+        "#314 = EDGE_LOOP('', (#310, #311, #312, #313)); #315 = FACE_OUTER_BOUND('', #314, .T.);\n"
+        "#316 = ADVANCED_FACE('HoleLeft', (#315), #159, .T.);\n"
+        "#320 = CLOSED_SHELL('HoledPlateShell', (#212, #232, #246, #256, #266, #276, #286, #296, #306, #316));\n"
+        "#321 = MANIFOLD_SOLID_BREP('HoledPlate', #320);\n"
+        "#322 = ADVANCED_BREP_SHAPE_REPRESENTATION('HoledPlateRep', (#321), #3);\n"
+        "ENDSEC;\nEND-ISO-10303-21;\n"
+    )
+    var hole_assy = import_commercial_step_assembly_v6(hole_step)
+    assert_equal(len(hole_assy.bodies), 1)
+    var hbody = hole_assy.bodies[0].copy()
+    assert_true(hbody.is_watertight)
+    assert_equal(hbody.open_edges, 0)
+    assert_equal(hbody.non_manifold_edges, 0)
+    var holed_faces = 0
+    for fi in range(len(hbody.solid.faces)):
+        if len(hbody.solid.faces[fi].inner_loops) >= 1:
+            holed_faces += 1
+    assert_true(holed_faces >= 2)
+    var exp_holed_vol = 0.1 * 0.1 * 0.02 - 0.04 * 0.04 * 0.02  # 1.68e-4 m^3
+    _assert_near(hbody.volume, exp_holed_vol, 1.0e-7)
+
+    # ------------------------------------------------------------------
+    # 8b. 2-Level Nested NAUO Sub-Assembly (Root -> SubAsm -> Pin)
+    #     + Placement-only SHAPE_REPRESENTATION priority guard
+    #     + Reversed (parent_rep, child_rep) RRWT direction verification
+    # ------------------------------------------------------------------
+    var pin_box = _emit_step_box_shell(500, "PinBox", 0.0, 0.0, 0.0, 1.0, 2.0, 0.5)
+    var ml_step = String(
+        "ISO-10303-21;\nHEADER;\n"
+        "FILE_DESCRIPTION(('2-Level Nested NAUO Sub-Assembly'),'2;1');\n"
+        "FILE_NAME('multilevel_nauo.step','2026-12-24T07:00:00',('Flint'),('Flint'),'','','');\n"
+        "FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));\nENDSEC;\nDATA;\n"
+        "#1 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT($, .METRE.) );\n"
+        "#2 = ( NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($, .RADIAN.) );\n"
+        "#3 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#1, #2))\n"
+        "       REPRESENTATION_CONTEXT('3D', '') );\n"
+        "#10 = APPLICATION_CONTEXT('automotive design');\n"
+        "#11 = PRODUCT_CONTEXT('', #10, 'mechanical');\n"
+        "#12 = PRODUCT_DEFINITION_CONTEXT('part definition', #10, 'design');\n"
+        "/* Root (#22), SubAsm (#32), Pin (#42) */\n"
+        "#20 = PRODUCT('R', 'Root', '', (#11)); #21 = PRODUCT_DEFINITION_FORMATION('1', '', #20);\n"
+        "#22 = PRODUCT_DEFINITION('d', '', #21, #12); #23 = PRODUCT_DEFINITION_SHAPE('', '', #22);\n"
+        "#30 = PRODUCT('S', 'SubAsm', '', (#11)); #31 = PRODUCT_DEFINITION_FORMATION('1', '', #30);\n"
+        "#32 = PRODUCT_DEFINITION('d', '', #31, #12); #33 = PRODUCT_DEFINITION_SHAPE('', '', #32);\n"
+        "#40 = PRODUCT('P', 'Pin', '', (#11)); #41 = PRODUCT_DEFINITION_FORMATION('1', '', #40);\n"
+        "#42 = PRODUCT_DEFINITION('d', '', #41, #12); #43 = PRODUCT_DEFINITION_SHAPE('', '', #42);\n"
+        "/* Frames */\n"
+        "#100 = CARTESIAN_POINT('O', (0., 0., 0.));\n"
+        "#101 = DIRECTION('X', (1., 0., 0.)); #102 = DIRECTION('Y', (0., 1., 0.));\n"
+        "#103 = DIRECTION('Z', (0., 0., 1.)); #104 = DIRECTION('NegY', (0., -1., 0.));\n"
+        "#105 = AXIS2_PLACEMENT_3D('IdentityAx', #100, #103, #101);\n"
+        "/* T_root_sub: rot +90 deg Z (x'=Y, z'=Z) + translate (10, 20, 3) */\n"
+        "#106 = CARTESIAN_POINT('SubOrig', (10., 20., 3.));\n"
+        "#107 = AXIS2_PLACEMENT_3D('SubInRoot', #106, #103, #102);\n"
+        "/* T_sub_pin: rot +90 deg X (x'=X, z'=-Y, y'=Z) + translate (4, 5, 6) */\n"
+        "#108 = CARTESIAN_POINT('PinOrig', (4., 5., 6.));\n"
+        "#109 = AXIS2_PLACEMENT_3D('PinInSub', #108, #104, #101);\n"
+    )
+    ml_step += pin_box[0]
+    ml_step += (
+        "#700 = MANIFOLD_SOLID_BREP('PinSolid', #" + String(pin_box[1]) + ");\n"
+        "#701 = ADVANCED_BREP_SHAPE_REPRESENTATION('Pin_BRep', (#700, #105), #3);\n"
+        "#702 = SHAPE_DEFINITION_REPRESENTATION(#43, #701);\n"
+        "/* Placement-only SHAPE_REPRESENTATION declared AFTER Pin_BRep: MUST NOT overwrite pd_to_rep! */\n"
+        "#703 = SHAPE_REPRESENTATION('Pin_EmptyPlacement', (#105), #3);\n"
+        "#704 = SHAPE_DEFINITION_REPRESENTATION(#43, #703);\n"
+        "#710 = SHAPE_REPRESENTATION('SubAsm_Rep', (#105, #109), #3);\n"
+        "#711 = SHAPE_DEFINITION_REPRESENTATION(#33, #710);\n"
+        "#720 = SHAPE_REPRESENTATION('Root_Rep', (#105, #107), #3);\n"
+        "#721 = SHAPE_DEFINITION_REPRESENTATION(#23, #720);\n"
+        "/* Level 1: Root (#22) -> SubAsm (#32) with standard (child_rep, parent_rep) RR */\n"
+        "#800 = NEXT_ASSEMBLY_USAGE_OCCURRENCE('1', 'SubAsm-1', '', #22, #32, $);\n"
+        "#801 = PRODUCT_DEFINITION_SHAPE('', '', #800);\n"
+        "#802 = ITEM_DEFINED_TRANSFORMATION('', '', #105, #107);\n"
+        "#803 = ( REPRESENTATION_RELATIONSHIP('', '', #710, #720)\n"
+        "         REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#802)\n"
+        "         SHAPE_REPRESENTATION_RELATIONSHIP() );\n"
+        "#804 = CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#803, #801);\n"
+        "/* Level 2: SubAsm (#32) -> Pin (#42) with REVERSED (parent_rep=#710, child_rep=#701) RR! */\n"
+        "#810 = NEXT_ASSEMBLY_USAGE_OCCURRENCE('2', 'Pin-1', '', #32, #42, $);\n"
+        "#811 = PRODUCT_DEFINITION_SHAPE('', '', #810);\n"
+        "#812 = ITEM_DEFINED_TRANSFORMATION('', '', #109, #105);\n"
+        "#813 = ( REPRESENTATION_RELATIONSHIP('', '', #710, #701)\n"
+        "         REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#812)\n"
+        "         SHAPE_REPRESENTATION_RELATIONSHIP() );\n"
+        "#814 = CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#813, #811);\n"
+        "ENDSEC;\nEND-ISO-10303-21;\n"
+    )
+    var ml_assy = import_commercial_step_assembly_v6(ml_step)
+    assert_equal(ml_assy.nauo_links, 2)
+    assert_equal(len(ml_assy.bodies), 1)
+    var pin_body = ml_assy.bodies[0].copy()
+    assert_equal(pin_body.name, "Pin-1")
+    assert_true(pin_body.is_watertight)
+    _assert_near(pin_body.volume, 1.0, 1.0e-5)
+    # Exact composed T_root_sub * T_sub_pin world AABB: [5.0, 5.5] x [24.0, 25.0] x [9.0, 11.0]
+    _assert_near(pin_body.solid.aabb_min.x, 5.0, 1.0e-6)
+    _assert_near(pin_body.solid.aabb_max.x, 5.5, 1.0e-6)
+    _assert_near(pin_body.solid.aabb_min.y, 24.0, 1.0e-6)
+    _assert_near(pin_body.solid.aabb_max.y, 25.0, 1.0e-6)
+    _assert_near(pin_body.solid.aabb_min.z, 9.0, 1.0e-6)
+    _assert_near(pin_body.solid.aabb_max.z, 11.0, 1.0e-6)
+
+    # ------------------------------------------------------------------
+    # 8c. BREP_WITH_VOIDS outer box [0,2]^3 (V=8) + inner void [0.5,1.5]^3 (V=1)
+    #     Expected: 12 faces, watertight, exact net volume = 7.0 m^3
+    # ------------------------------------------------------------------
+    var outer_box = _emit_step_box_shell(100, "OuterCube", 0.0, 0.0, 0.0, 2.0, 2.0, 2.0)
+    var void_box = _emit_step_box_shell(300, "VoidCube", 0.5, 0.5, 0.5, 1.5, 1.5, 1.5)
+    var void_step = String(
+        "ISO-10303-21;\nHEADER;\n"
+        "FILE_DESCRIPTION(('BREP_WITH_VOIDS Hollow Cube'),'2;1');\n"
+        "FILE_NAME('void_cube.step','2026-12-24T07:00:00',('Flint'),('Flint'),'','','');\n"
+        "FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));\nENDSEC;\nDATA;\n"
+        "#1 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT($, .METRE.) );\n"
+        "#2 = ( NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($, .RADIAN.) );\n"
+        "#3 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#1, #2))\n"
+        "       REPRESENTATION_CONTEXT('3D', '') );\n"
+    )
+    void_step += outer_box[0]
+    void_step += void_box[0]
+    void_step += (
+        "#600 = ORIENTED_CLOSED_SHELL('InnerVoid', *, #" + String(void_box[1]) + ", .F.);\n"
+        "#601 = BREP_WITH_VOIDS('HollowCube', #" + String(outer_box[1]) + ", (#600));\n"
+        "#602 = ADVANCED_BREP_SHAPE_REPRESENTATION('VoidCubeRep', (#601), #3);\n"
+        "ENDSEC;\nEND-ISO-10303-21;\n"
+    )
+    var void_assy = import_commercial_step_assembly_v6(void_step)
+    assert_equal(len(void_assy.bodies), 1)
+    var vbody = void_assy.bodies[0].copy()
+    assert_equal(len(vbody.solid.faces), 12)  # 6 outer + 6 internal void faces
+    assert_true(vbody.is_watertight)
+    assert_equal(vbody.open_edges, 0)
+    assert_equal(vbody.non_manifold_edges, 0)
+    _assert_near(vbody.volume, 8.0 - 1.0, 1.0e-5)
+
+    print(
+        "[PASS] Test 8: STEP Hole-Order + Multi-Level NAUO + BREP_WITH_VOIDS"
+        + " (holed_faces=" + String(holed_faces)
+        + ", hole_vol=" + String(hbody.volume)
+        + "; ml_min=(" + String(pin_body.solid.aabb_min.x) + "," + String(pin_body.solid.aabb_min.y) + "," + String(pin_body.solid.aabb_min.z) + ")"
+        + "; void_faces=" + String(len(vbody.solid.faces))
+        + ", net_vol=" + String(vbody.volume)
+        + ")"
+    )
+
+
+# ============================================================================
+# Test 9: Curved HLR Thin-Wall Occlusion (0.005 wall / 1.0 span) &
+#         Zero Grazing Silhouette Self-Occlusion
+# ============================================================================
+
+
+def test_curved_hlr_thin_wall_and_self_occlusion() raises:
+    # (a) Blind cylindrical cavity behind an EXACT 0.005 front wall on a 1.0x1.0 block:
+    #     Box [-0.5, 0.5]^2 x [0.0, 0.5] minus cylinder R=0.35 reaching z = 0.495 (wall = 0.005)
+    var block = make_trimmed_box(Vec3d(-0.5, -0.5, 0.0), Vec3d(0.5, 0.5, 0.5))
+    var cavity = make_trimmed_cylinder(Vec3d(0.0, 0.0, -0.05), Vec3d(0.0, 0.0, 1.0), 0.35, 0.545)
+    var thin_block = brep_boolean_curved(block, cavity, BOOL_SUBTRACT)[0].copy()
+
+    # View from +Z directly through the 0.005 front wall: EVERY circular cavity rim edge behind
+    # the 0.005 wall must be 100% HLR_HIDDEN (zero thin-wall bleed!)
+    var hlr_tw = compute_curved_hlr_v6(
+        thin_block, Vec3(0.0, 0.0, 1.0), "THIN WALL 0.005 BLIND BORE", Vec3(0.0, 1.0, 0.0)
+    )
+    assert_true(hlr_tw.hlr.visible_edges > 0)
+    assert_true(hlr_tw.hlr.hidden_edges > 0)
+    var back_hidden = 0
+    var back_bleed = 0
+    for i in range(len(hlr_tw.hlr.segments)):
+        var seg = hlr_tw.hlr.segments[i]
+        var um = 0.5 * (seg.u0 + seg.u1)
+        var vm = 0.5 * (seg.v0 + seg.v1)
+        var zm = 0.5 * (seg.z0 + seg.z1)
+        # Front face sits at z_fwd = -0.500; cavity rim sits at z_fwd = -0.495 (only 0.005 deeper!)
+        if abs(um) < 0.48 and abs(vm) < 0.48 and zm > -0.499:
+            if seg.visibility == HLR_HIDDEN:
+                back_hidden += 1
+            else:
+                back_bleed += 1
+    assert_true(back_hidden > 0)
+    assert_equal(back_bleed, 0)
+
+    # (b) Thin-walled curved hollow cylinder (R_out = 0.5, R_in = 0.495, wall = 0.005, H = 1.0)
+    #     Viewed from +X with custom up_dir = +Z:
+    #       - Outer curved silhouettes (|u| = 0.5) MUST be 100% HLR_VISIBLE (zero grazing self-occlusion!)
+    #       - Inner curved silhouettes (|u| = 0.495) behind the 0.005 wall MUST be 100% HLR_HIDDEN!
+    var cyl_out = make_trimmed_cylinder(Vec3d(0.0, 0.0, -0.5), Vec3d(0.0, 0.0, 1.0), 0.5, 1.0)
+    var cyl_in = make_trimmed_cylinder(Vec3d(0.0, 0.0, -0.6), Vec3d(0.0, 0.0, 1.0), 0.495, 1.2)
+    var pipe = brep_boolean_curved(cyl_out, cyl_in, BOOL_SUBTRACT)[0].copy()
+
+    var hlr_pipe = compute_curved_hlr_v6(
+        pipe, Vec3(1.0, 0.0, 0.0), "THIN CURVED PIPE 0.005 WALL", Vec3(0.0, 0.0, 1.0)
+    )
+    assert_true(hlr_pipe.analytic_silhouette_curves >= 4)
+    assert_true(hlr_pipe.hlr.visible_edges > 0)
+    assert_true(hlr_pipe.hlr.hidden_edges > 0)
+
+    var outer_sil_vis = 0
+    var outer_sil_hid = 0
+    var inner_sil_vis = 0
+    var inner_sil_hid = 0
+    for i in range(len(hlr_pipe.hlr.segments)):
+        var seg = hlr_pipe.hlr.segments[i]
+        if seg.edge_kind == HLR_EDGE_SILHOUETTE:
+            var um = abs(0.5 * (seg.u0 + seg.u1))
+            if um > 0.4975:
+                if seg.visibility == HLR_VISIBLE:
+                    outer_sil_vis += 1
+                else:
+                    outer_sil_hid += 1
+            else:
+                if seg.visibility == HLR_VISIBLE:
+                    inner_sil_vis += 1
+                else:
+                    inner_sil_hid += 1
+    assert_true(outer_sil_vis >= 2)
+    assert_equal(outer_sil_hid, 0)
+    assert_true(inner_sil_hid >= 2)
+    assert_equal(inner_sil_vis, 0)
+
+    # Also verify angled ISO view with custom up_dir = +Z preserves visible outer silhouettes & hidden inner edges
+    var hlr_iso = compute_curved_hlr_v6(
+        pipe, Vec3(1.0, 0.7, 0.35), "THIN PIPE ISO", Vec3(0.0, 0.0, 1.0)
+    )
+    assert_true(hlr_iso.analytic_silhouette_curves >= 4)
+    assert_true(hlr_iso.hlr.visible_edges > 0)
+    assert_true(hlr_iso.hlr.hidden_edges > 0)
+
+    print(
+        "[PASS] Test 9: Curved HLR Thin-Wall & Self-Occlusion"
+        + " (0.005-wall back_hid=" + String(back_hidden)
+        + ", bleed=" + String(back_bleed)
+        + "; pipe outer_sil_vis=" + String(outer_sil_vis)
+        + ", outer_sil_hid=" + String(outer_sil_hid)
+        + ", inner_sil_hid=" + String(inner_sil_hid)
+        + ", inner_sil_vis=" + String(inner_sil_vis)
+        + "; iso vis=" + String(hlr_iso.hlr.visible_edges)
+        + ", hid=" + String(hlr_iso.hlr.hidden_edges)
+        + ")"
+    )
+
+
 def main() raises:
     print("=== Flint v6 Engineer 3: HLR Blueprints, ShapeFix Healing & Commercial STEP ===")
     test_hlr_hollow_plate_and_svg()
@@ -1376,4 +1893,6 @@ def main() raises:
     test_solidworks_inch_assembly_torture()
     test_commercial_step_assembly_to_trimmed_brep()
     test_curved_analytic_hlr_on_trimmed_brep()
+    test_step_assembly_hole_order_multilevel_voids()
+    test_curved_hlr_thin_wall_and_self_occlusion()
     print("=== ALL ENGINEER 3 TESTS PASSED ===")

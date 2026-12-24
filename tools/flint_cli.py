@@ -5701,7 +5701,9 @@ def _cmd_cad(argv: Sequence[str]) -> int:
             description=(
                 "Flint v6 Native B-Rep/NURBS/GCS/AP242/Boolean/FeatureTree/HLR/ShapeFix/STEP/MAX-GPU CAD CLI "
                 "(`info`, `gcs-demo`, `fillet-demo`, `ap242-demo`, `gpu-bench`, `boolean-demo`, "
-                "`feature-tree-demo`, `hlr-demo`, `shapefix-demo`, `step-import [FILE]`)."
+                "`feature-tree-demo`, `hlr-demo`, `shapefix-demo`, `step-import [FILE]`, "
+                "`sweep-demo`, `fillet-solid-demo`, `shell-solid-demo`, `shells-demo`, "
+                "`step-assembly [FILE]`, `curved-hlr`)."
             ),
             actions=(
                 "info",
@@ -5714,6 +5716,12 @@ def _cmd_cad(argv: Sequence[str]) -> int:
                 "hlr-demo",
                 "shapefix-demo",
                 "step-import",
+                "sweep-demo",
+                "fillet-solid-demo",
+                "shell-solid-demo",
+                "shells-demo",
+                "step-assembly",
+                "curved-hlr",
             ),
             tool_src_name="cad_v6_tool.mojo",
             bin_name="flint-cad-v6",

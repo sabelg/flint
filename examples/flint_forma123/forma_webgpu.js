@@ -128,7 +128,8 @@ struct LineIn {
 
 struct LineOut {
   @builtin(position) clipPos : vec4<f32>,
-  @location(0) col : vec4<f32>,
+  @location(0) col      : vec4<f32>,
+  @location(1) worldPos : vec3<f32>,
 };
 
 @vertex
@@ -136,11 +137,15 @@ fn vsMain(in : LineIn) -> LineOut {
   var out : LineOut;
   out.clipPos = uFrame.viewProj * vec4<f32>(in.pos, 1.0);
   out.col = in.col;
+  out.worldPos = in.pos;
   return out;
 }
 
 @fragment
 fn fsMain(in : LineOut) -> @location(0) vec4<f32> {
+  if (uFrame.eyePos.w > 0.5 && in.worldPos.y > uFrame.clipInfo.x + 0.015) {
+    discard;
+  }
   return in.col;
 }
 `;
@@ -492,14 +497,15 @@ export class FormaWebGpuRenderer {
       return { orig: eye, dir: [dx / dl, dy / dl, dz / dl] };
     }
     const orthoR = this.distance * 0.44;
+    const orthoDist = Math.max(16.0, this.distance * 2.4);
     if (slot === 1) { // Front +Z
-      return { orig: [this.target[0] + ndcX * orthoR * asp, this.target[1] + ndcY * orthoR, this.target[2] + 12.0], dir: [0, 0, -1] };
+      return { orig: [this.target[0] + ndcX * orthoR * asp, this.target[1] + ndcY * orthoR, this.target[2] + orthoDist], dir: [0, 0, -1] };
     }
     if (slot === 2) { // Top +Y
-      return { orig: [this.target[0] + ndcX * orthoR * asp, this.target[1] + 12.0, this.target[2] - ndcY * orthoR], dir: [0, -1, 0] };
+      return { orig: [this.target[0] + ndcX * orthoR * asp, this.target[1] + orthoDist, this.target[2] - ndcY * orthoR], dir: [0, -1, 0] };
     }
     // Right +X
-    return { orig: [this.target[0] + 12.0, this.target[1] + ndcY * orthoR, this.target[2] - ndcX * orthoR * asp], dir: [-1, 0, 0] };
+    return { orig: [this.target[0] + orthoDist, this.target[1] + ndcY * orthoR, this.target[2] - ndcX * orthoR * asp], dir: [-1, 0, 0] };
   }
 
   pickAtClient(clientX, clientY) {
@@ -550,7 +556,9 @@ export class FormaWebGpuRenderer {
     let dragMode = 0, lx = 0, ly = 0, sx = 0, sy = 0, moved = false;
     this.canvas.addEventListener("contextmenu", (e) => e.preventDefault());
     this.canvas.addEventListener("pointerdown", (e) => {
-      dragMode = e.button === 2 || e.shiftKey ? 2 : 1;
+      const rect = this.canvas.getBoundingClientRect();
+      const inOrthoQuad = this.viewMode === "quad" && ((e.clientX - rect.left) >= rect.width * 0.5 || (e.clientY - rect.top) >= rect.height * 0.5);
+      dragMode = (e.button === 2 || e.shiftKey || inOrthoQuad) ? 2 : 1;
       lx = sx = e.clientX; ly = sy = e.clientY;
       moved = false;
       this.canvas.setPointerCapture(e.pointerId);
@@ -654,17 +662,19 @@ export class FormaWebGpuRenderer {
       const hh = Math.floor(H / 2);
       const asp = hw / Math.max(1, hh);
       const orthoR = this.distance * 0.44;
+      const orthoDist = Math.max(16.0, this.distance * 2.4);
+      const orthoFar = orthoDist * 3.0;
       // 0: Perspective ISO (top-left)
-      this._writeUniforms(0, mat4Mul(mat4Perspective((42 * Math.PI) / 180, asp, 0.1, 80.0), mat4LookAt(eyeIso, this.target, [0, 1, 0])), eyeIso);
+      this._writeUniforms(0, mat4Mul(mat4Perspective((42 * Math.PI) / 180, asp, 0.1, 100.0), mat4LookAt(eyeIso, this.target, [0, 1, 0])), eyeIso);
       // 1: Front Ortho +Z (top-right)
-      const eyeF = [this.target[0], this.target[1], this.target[2] + 12.0];
-      this._writeUniforms(1, mat4Mul(mat4Ortho(-orthoR * asp, orthoR * asp, -orthoR, orthoR, 0.1, 40.0), mat4LookAt(eyeF, this.target, [0, 1, 0])), eyeF);
+      const eyeF = [this.target[0], this.target[1], this.target[2] + orthoDist];
+      this._writeUniforms(1, mat4Mul(mat4Ortho(-orthoR * asp, orthoR * asp, -orthoR, orthoR, 0.1, orthoFar), mat4LookAt(eyeF, this.target, [0, 1, 0])), eyeF);
       // 2: Top Plan Ortho +Y (bottom-left)
-      const eyeT = [this.target[0], this.target[1] + 12.0, this.target[2] + 0.001];
-      this._writeUniforms(2, mat4Mul(mat4Ortho(-orthoR * asp, orthoR * asp, -orthoR, orthoR, 0.1, 40.0), mat4LookAt(eyeT, this.target, [0, 0, -1])), eyeT);
+      const eyeT = [this.target[0], this.target[1] + orthoDist, this.target[2] + 0.001];
+      this._writeUniforms(2, mat4Mul(mat4Ortho(-orthoR * asp, orthoR * asp, -orthoR, orthoR, 0.1, orthoFar), mat4LookAt(eyeT, this.target, [0, 0, -1])), eyeT);
       // 3: Right Elevation Ortho +X (bottom-right)
-      const eyeR = [this.target[0] + 12.0, this.target[1], this.target[2]];
-      this._writeUniforms(3, mat4Mul(mat4Ortho(-orthoR * asp, orthoR * asp, -orthoR, orthoR, 0.1, 40.0), mat4LookAt(eyeR, this.target, [0, 1, 0])), eyeR);
+      const eyeR = [this.target[0] + orthoDist, this.target[1], this.target[2]];
+      this._writeUniforms(3, mat4Mul(mat4Ortho(-orthoR * asp, orthoR * asp, -orthoR, orthoR, 0.1, orthoFar), mat4LookAt(eyeR, this.target, [0, 1, 0])), eyeR);
     } else {
       const asp = W / Math.max(1, H);
       this._writeUniforms(0, mat4Mul(mat4Perspective((42 * Math.PI) / 180, asp, 0.1, 80.0), mat4LookAt(eyeIso, this.target, [0, 1, 0])), eyeIso);
