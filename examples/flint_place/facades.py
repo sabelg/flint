@@ -10,6 +10,9 @@ P = sys.argv[1]; F = f'{P}/web/world.json'; W = json.load(open(F)); M = json.loa
 S0 = f'{P}/signs0.json'; B0 = f'{P}/build0.bin'; BB = f'{P}/web/build.bin'
 if W['extra'].get('facades') is not None and os.path.exists(S0): W['signs'], W['marks'], W['extra']['roof'], W['extra']['balc'] = json.load(open(S0)); shutil.copy(B0, BB)
 else: json.dump([W['signs'], W['marks'], W['extra']['roof'], W['extra']['balc']], open(S0, 'w')); shutil.copy(BB, B0)
+T0 = f'{P}/trim0.json'  # the general porches and carved gables of the old houses
+if os.path.exists(T0): W['extra']['trim'] = json.load(open(T0))
+elif W['extra'].get('trim'): json.dump(W['extra']['trim'], open(T0, 'w'))
 if not os.path.exists(f'{P}/fronts0.bin'): shutil.copy(f'{P}/web/fronts.bin', f'{P}/fronts0.bin')
 def world(la, lo): x, y = transform('EPSG:4326', f"EPSG:{M['crs']}", [lo], [la]); return np.array([(x[0] - M['x0']) * f_, M['deep'] - (y[0] - M['y0']) * f_])
 L = [l.rstrip() for l in open(f'{P}/facades.txt') if l.strip() and l.strip()[0] != '%']; out = []; cur = None; n_ = 0; cache = {}
@@ -20,6 +23,7 @@ def heights():
     d = (o[0].astype('u4') | (o[1].astype('u4') << 8)).reshape(W['deep'] // 2, W['wide'] // 2).astype('u2'); d[:, 0] = np.cumsum(d[:, 0], dtype='u2'); return np.cumsum(d, axis=1, dtype='u2') * W['scale'] + W['low']
 import struct, zlib
 HZ = heights(); hz = lambda p: float(HZ[int(p[1] / 2), int(p[0] / 2)])
+def half(f): return f.w / 2 + (float(f.opt.split('wide')[1].split()[0]) if 'wide' in f.opt else 0)
 class Front:
     def __init__(s, l):
         q = [v.strip() for v in l[2:].split('|')]; s.name = q[0]; s.opt = q[6] if len(q) > 6 else ''; cx, cz, fa = [float(v) for v in q[1].split()]; v = q[2].split(); s.cam = world(float(v[0]), float(v[1])); s.head, s.pitch = math.radians(float(v[2])), math.radians(float(v[3])); eye = float(v[4]) if len(v) > 4 else 2.45
@@ -45,7 +49,7 @@ class Front:
     def box(s, a, off=.16):
         X = [s.x(a[0], a[1], off), s.x(a[2], a[3], off)]; Y = [s.y(a[1], a[0], off), s.y(a[3], a[2], off)]; return [rd(min(X)), rd(min(Y)), rd(max(X)), rd(max(Y))]
     def x(s, v, y=400, off=.16): return float(v[:-1]) if v.endswith('m') else s.at(v, 400 if str(y).endswith('m') else y, off)[0] + s.w / 2
-    def y(s, v, x=640, off=.16): return float(v[:-1]) if v.endswith('m') else s.at(640 if str(x).endswith('m') else x, v, off)[1]
+    def y(s, v, x=640, off=.16): return (s.top - s.foot + float(v[1:-1]) if v[0] == 'T' else float(v[:-1])) if v.endswith('m') else s.at(640 if str(x).endswith('m') else x, v, off)[1]
 for l in L:
     if l.startswith('F '): cur = Front(l); out.append(cur); continue
     q = shlex.split(l, comments=False); k = q[0]; q = q[1:]; s = cur
@@ -79,7 +83,7 @@ WW, V, ii, pos, T_, old = town_io.load(P); tri = ii.reshape(-1, 3); tile = np.se
 for f in out:
     d = pos[:, [0, 2]] - f.c
     if 'clear' in f.opt:  # whatever the map has standing before this wall goes into the ground
-        far = float(f.opt.split('clear')[1].split()[0]); ct = d[tri].mean(1); tm = (np.abs(ct @ f.t) < f.w / 2 + .5) & (ct @ f.n > .3) & (ct @ f.n < far); m = np.zeros(len(V), bool); m[tri[tm].ravel()] = True; V['p'][m, 1] = np.round((f.foot - 6 - 1000 - WW['low']) * 32).astype('i2'); pos[m, 1] = f.foot - 6; low_ += int(m.sum()); print(f.name, 'cleared', int(m.sum()))
+        far = float(f.opt.split('clear')[1].split()[0]); ct = d[tri].mean(1); tm = (np.abs(ct @ f.t) < half(f) + .5) & (ct @ f.n > .3) & (ct @ f.n < far); m = np.zeros(len(V), bool); m[tri[tm].ravel()] = True; V['p'][m, 1] = np.round((f.foot - 6 - 1000 - WW['low']) * 32).astype('i2'); pos[m, 1] = f.foot - 6; low_ += int(m.sum()); print(f.name, 'cleared', int(m.sum()))
     if f.mat >= 0 and any(q[0] == 'v' and q[5] > .3 for q in f.parts):  # a deep entrance: the map's flat wall behind this front would close it
         o = (d @ f.n)[tri]; uu = (d @ f.t)[tri]; tm = (np.abs(o) < .5).all(1) & (np.abs(uu) < f.w / 2 + 1.5).all(1); m = np.zeros(len(V), bool); m[tri[tm].ravel()] = True; V['p'][m, 1] = np.round((f.foot - 6 - 1000 - WW['low']) * 32).astype('i2'); pos[m, 1] = f.foot - 6; low_ += int(m.sum()); print(f.name, 'opened', int(tm.sum()))
 # the house behind each front is cut to the height that the photograph shows: whatever stands higher in the box behind it goes, a flat roof closes the hole and a wall the step
@@ -88,8 +92,7 @@ import struct, zlib
 F0 = f'{P}/fronts0.bin'; bf = open(F0, 'rb').read(); r0, c0 = struct.unpack_from('<II', bf, 4); Q = np.frombuffer(zlib.decompress(bf[12:12 + c0]), '<f4').reshape(-1, 3, 8).copy(); Q[:, :, 1] += WW['low']
 def fore(f): return float(f.opt.split('fore')[1].split()[0]) if 'fore' in f.opt else 1.2
 class Before:  # the space in front of a front, for what the map has standing there
-    def __init__(s, f, far): s.o, s.c, s.n, s.t, s.w, s.top, s.opt, s.foot = f, f.c + f.n * (far - 1.2), f.n, f.t, f.w + .1, f.foot - 1, '', f.foot
-def half(f): return f.w / 2 + (float(f.opt.split('wide')[1].split()[0]) if 'wide' in f.opt else 0)
+    def __init__(s, f, far): s.o, s.c, s.n, s.t, s.w, s.top, s.opt, s.foot = f, f.c + f.n * (far - 1.2), f.n, f.t, half(f) * 2 + .1, f.foot - 1, '', f.foot
 def low_part(f, dep, q, new):
     """thin leftovers just outside the box lose what stands higher than the front, or they stand up like blades"""
     pu, po = (q[:, [0, 2]] - f.c) @ f.t, (q[:, [0, 2]] - f.c) @ f.n
@@ -152,6 +155,19 @@ for f, dep in boxes():
                         if hi_ < f.top + .1: continue
                         p_, q_ = p.copy(), q.copy(); p_[1], q_[1] = min(p[1], hi_), min(q[1], hi_); add.append((f, 'w', np.array([[p[0], f.top - .05, p[2]], [q[0], f.top - .05, q[2]], q_, p_])))
         work[k] = new
+# the other walls of a house with a built front wear its colour
+PN = W['extra'].setdefault('paint0', len(W['extra']['paint'])); PT = W['extra']['paint'] = W['extra']['paint'][:PN]; KD_ = {0: 0, 1: 3, 2: 3, 3: 1, 11: 4, 12: 5, 13: 6, 4: 6, 9: 6}; hex_ = lambda c: '#%06x' % c; dun = {}; own_n = 0; up_ = (V['q'][:, 0] & 63) < 8
+lum = lambda c: sum(((c >> k & 255) / 255) ** 2.2 for k in (16, 8, 0)) / 3
+for f in sorted(out, key=lambda f: -f.w):
+    if f.mat not in KD_ or 'nopaint' in f.opt: continue
+    d = np.hypot(pos[:, 0] - f.c[0], pos[:, 2] - f.c[1]); j_ = np.nonzero(up_ & (np.abs((pos[:, [0, 2]] - f.c) @ f.n) < .7) & (np.abs((pos[:, [0, 2]] - f.c) @ f.t) < f.w / 2 + .5) & (V['n'][:, [0, 2]] @ f.n > 100))[0]
+    if not len(j_) or V['q'][j_[0], 0] >= 64: continue
+    s_, k_ = V['q'][j_[0], 1], V['q'][j_[0], 0]; m_ = up_ & (V['q'][:, 1] == s_) & (V['q'][:, 0] == k_) & (d < 45); tr = next((p[8] for p in f.parts if p[0] == 'w' and len(p) > 8 and isinstance(p[8], int) and lum(p[8]) > .3), 0xd8d5cb); st_ = KD_[f.mat]; e_ = [hex_(f.col), .2, hex_(tr), 2. if st_ < 3 else 0.]
+    if e_ not in PT:
+        if len(PT) > 255: continue
+        PT.append(e_)
+    V['q'][m_, 0] = 64 | st_; V['q'][m_, 1] = PT.index(e_); own_n += 1
+print('houses that wear the colour of their front', own_n, 'coats', len(PT))
 changed = [k for k, v in work.items() if not (len(v) == 1 and len(v[0]) == 3 and np.allclose(v[0], ctr[k]))]
 idx = ii.reshape(-1, 3).copy()
 for k in changed:
@@ -181,7 +197,7 @@ print('pieces of houses cut', len(changed), 'photo walls cut', cutq, 'new pieces
 if changed:
     z = np.diff(np.r_[0, idx.ravel()].astype('i8')); z = ((z << 1) ^ (z >> 63)).astype('<u4'); I_new = np.ascontiguousarray(z.view('u1').reshape(-1, 4).T).tobytes()
 else: I_new = None
-if low_ or changed: town_io.save(P, V, old, I_new); print('lowered', low_, 'points')
+if low_ or changed or own_n: town_io.save(P, V, old, I_new); print('lowered', low_, 'points')
 # photographed walls behind a built front are not needed any more
 FF = f'{P}/web/fronts.bin'; mid_ = Q[:, :, [0, 2]].mean(1); nn_ = Q[:, 0, [3, 5]]; gone = np.zeros(len(Q), bool)
 for f in out:
@@ -198,8 +214,19 @@ for q in W['extra']['roof']:
         if 'clear' in f.opt and zone(q[0], q[2], f, .5, float(f.opt.split('clear')[1].split()[0])): keep = False
     if keep: rf.append(q)
 print('roof things', len(W['extra']['roof']), '->', len(rf)); W['extra']['roof'] = rf
+if W['extra'].get('trim'):  # a house with its own porch or gable does not need the general one
+    TR = W['extra']['trim']
+    def own(q, kind):
+        for f in out:
+            if not any(p[0] in kind for p in f.parts) or q[2] * f.n[0] + q[3] * f.n[1] < .9: continue
+            d = np.array([q[0], q[1]]) - f.c
+            if abs(d @ f.n) < 1.8 and abs(d @ f.t) < f.w / 2 + .6: return True
+        return False
+    was = len(TR['porch']), len(TR['gable']); TR['porch'] = [q for q in TR['porch'] if not own(q, 'shp')]; TR['gable'] = [q for q in TR['gable'] if not own(q, 'gh')]; print('general porches', was[0], '->', len(TR['porch']), 'gables', was[1], '->', len(TR['gable']))
 W['extra']['balc'] = [q for q in W['extra']['balc'] if not any(zone((q[0] + q[2]) / 2, (q[1] + q[3]) / 2, f, -2.5, 9 if 'clear' in f.opt else 2.5) for f in out)]
 W['signs'] = [q for q in W['signs'] if not any('clear' in f.opt and zone(q[1], q[3], f, .3, float(f.opt.split('clear')[1].split()[0])) for f in out)]
+for box in (W['extra'], W['extra'].get('more') or {}):  # no firewood stacked before a front door
+    if isinstance(box, dict) and box.get('wood'): was = len(box['wood']); box['wood'] = [q for q in box['wood'] if not any(zone(q[0], q[1], f, -.3, 4.6) for f in out)]; print('firewood', was, '->', len(box['wood']))
 near = lambda x, z, nx, nz, f: (abs((np.array([x, z]) - f.c) @ f.n) < 1.6 and abs((np.array([x, z]) - f.c) @ f.t) < f.w / 2 and nx * f.n[0] + nz * f.n[1] > .85)
 a, b = len(W['signs']), len(W['marks']); W['signs'] = [q for q in W['signs'] if not any(near(q[1], q[3], q[4], q[5], f) for f in out)]; W['marks'] = [m for m in W['marks'] if not any(near(m[1], m[2], m[3], m[4], f) and 'keepmark' not in f.name for f in out)]
 for f in out:

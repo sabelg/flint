@@ -23,6 +23,15 @@ J = json.load(open(f'{P}/web/world.json')); zb = zlib.decompress((lambda b_: b_[
 _, ii = np.unique(np.round(cp / .9), axis=0, return_index=True); one = np.zeros(len(cp), bool); one[ii] = True; ok &= one; cp, kd, dbh = cp[ok], kd[ok], dbh[ok]
 hm = nd.maximum_filter(np.where(bl > 0, 0, H), 5)[at(cp)]; hh = np.where(hm > 2, hm, np.clip(2.5 + dbh * .55, 2.5, 16)); hh = np.where(kd >= 16, np.minimum(hh, 6.5), hh); hh = np.where((kd & 7) >= 5, np.minimum(hh, 3.2), hh); hh = np.minimum(hh, np.where((kd & 7) < 2, 33., np.where(kd == 4, 27., 21.)))
 X = np.r_[X, cp]; x = np.uint16(np.round(X[:, 0] / W * 65535)); z = np.uint16(np.round(X[:, 1] / D * 65535)); h = np.r_[h, np.uint8(np.clip(np.round(hh * 6), 1, 255))]; k = np.r_[k, np.uint8(kd)]
+if os.path.exists(f'{P}/treefix.txt'):  # x z height: trees that are smaller today than in the old count, or gone
+    h = h.copy(); keep = np.ones(len(X), bool)
+    for l in open(f'{P}/treefix.txt'):
+        if l[0] == '%' or not l.strip(): continue
+        fx, fz, fh = map(float, l.split()[:3]); d = np.hypot(X[:, 0] - fx, X[:, 1] - fz); i = int(d.argmin())
+        if d[i] > 1.5: print('no tree at', fx, fz); continue
+        if fh: h[i] = max(1, round(fh * 6))
+        else: keep[i] = False
+    X, x, z, h, k = X[keep], x[keep], z[keep], h[keep], k[keep]
 cell = (X[:, 1] // 64).astype(int) * 256 + (X[:, 0] // 64).astype(int); q = np.argsort(cell, kind='stable'); cell = cell[q]; out = [a_.tobytes() for a_ in (x[q], z[q], h[q], k[q], np.searchsorted(cell, np.arange(256 * 128 + 1)).astype('<u4'))]; z_ = [zlib.compress(a_, 9) for a_ in out]; open(F, 'wb').write(struct.pack('<I', len(out)) + b''.join(struct.pack('<II', len(a_), len(c_)) for a_, c_ in zip(out, z_)) + b''.join(z_))
 for g in (f'{P}/web/world.json', f'{P}/world_base.json'): J = json.load(open(g)); J['trees'] = len(X); json.dump(J, open(g, 'w'), separators=(',', ':'))
 print('missing city trees', n0, 'back in place', len(cp), 'trees now', len(X), 'kinds', np.bincount(kd))

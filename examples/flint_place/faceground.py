@@ -6,7 +6,8 @@ c = np.frombuffer(zlib.decompress(B[4]), 'u1').reshape(D, W).copy(); J = json.lo
 Z, X = np.mgrid[0:D, 0:W]
 for f, q in zip(fr, names):
     cx, cz, nx, nz, w = f[:5]; x0, x1, z0, z1 = int(cx - 45), int(cx + 45), int(cz - 45), int(cz + 45); x = X[z0:z1, x0:x1] + .5 - cx; z = Z[z0:z1, x0:x1] + .5 - cz; o = x * nx + z * nz; u = x * nz - z * nx + w / 2; s = c[z0:z1, x0:x1]; k = re.search(r'clear (\S+)', ''.join(q[6:]) )
-    if k: m = (o > .5) & (o < float(k[1])) & (u > -.4) & (u < w + .4) & (s == 13); s[m] = 15; ch += int(m.sum()); print(q[0], 'freed', int(m.sum()))
+    wd = re.search(r'wide (\S+)', ''.join(q[6:])); wd = float(wd[1]) if wd else 0
+    if k: m = (o > .5) & (o < float(k[1])) & (u > -.4 - wd) & (u < w + .4 + wd) & (s == 13); s[m] = 15; ch += int(m.sum()); print(q[0], 'freed', int(m.sum()))
     for a in f[9]:
         if a[0] == 'h': m = (o < .2) & (o > -a[3]) & (u > a[1]) & (u < a[2]) & (s != 13); s[m] = 13; ch += int(m.sum()); print(q[0], 'solid', int(m.sum()))
         if a[0] == 'e' and a[5] < -3 and a[3] < .5: m = (o < .2) & (o > a[5]) & (u > a[1]) & (u < a[2]) & (s != 13); s[m] = 13; ch += int(m.sum()); print(q[0], 'solid', int(m.sum()))

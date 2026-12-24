@@ -27,7 +27,7 @@ b = open(f'{P}/props_base.bin' if os.path.exists(f'{P}/props_base.bin') else f'{
 if not os.path.exists(f'{P}/props_base.bin'): shutil.copy(f'{P}/web/props.bin', f'{P}/props_base.bin')
 n = struct.unpack_from('<I', b)[0]; H = [struct.unpack_from('<II', b, 4 + i * 8) for i in range(n)]; o = 4 + n * 8; B = []
 for _, c in H: B.append(zlib.decompress(b[o:o + c])); o += c
-zeb = cKDTree(np.frombuffer(B[0], '<f4').reshape(-1, 4)[:, :2]); no = np.array([q[:3] for q in more.get('nocar', [])]); bays = 0; gone = {}
+zeb = cKDTree(np.frombuffer(B[0], '<f4').reshape(-1, 4)[:, :2]); no = np.array([q[:3] for q in more.get('nocar', [])] + ([[float(v) for v in l.split()[:3]] for l in open(f'{P}/nocar.txt') if l.strip() and l[0] != '%'] if __import__('os').path.exists(f'{P}/nocar.txt') else [])); bays = 0; gone = {}
 clear = lambda q, e: not len(no) or (np.hypot(no[:, 0] - q[0], no[:, 1] - q[1]) > no[:, 2] - 1.2 + e).all()
 for ln in open(f'{P}/parking.txt'):
     if ln[0] in '#\n': continue
