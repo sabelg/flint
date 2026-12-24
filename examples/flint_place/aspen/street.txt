@@ -1,0 +1,26 @@
+% small things seen in the open street photographs (Mapillary, muthu, 2 Oct 2019)
+% road x z x z: the street with the old twin lamps
+road 4432.0 3620.6 4600.0 3666.8 4775.0 3714.9
+% lamp x z angle
+lamp 4477.1 3640.3 1.84
+lamp 4539.1 3657.3 1.84
+lamp 4573.1 3666.7 1.84
+lamp 4638.1 3684.6 1.84
+lamp 4674.1 3694.5 1.84
+lamp 4504.5 3634.8 1.84
+lamp 4535.5 3643.3 1.84
+lamp 4601.5 3661.4 1.84
+lamp 4646.5 3673.8 1.84
+lamp 4677.5 3682.3 1.84
+% line kind x z x z: 0 boards, 3 pickets, 9 only solid
+line 9 4434.81 3610.41 4464.81 3618.66
+line 9 4477.81 3622.23 4493.81 3626.63
+line 9 4533.91 3637.25 4542.91 3639.72
+line 9 4661.81 3672.83 4674.81 3676.41
+line 9 4675.81 3676.68 4693.81 3681.63
+line 9 4694.49 3683.06 4716.49 3689.11
+line 9 4728.17 3693.57 4741.17 3697.15
+line 9 4802.44 3712.96 4826.44 3719.56
+line 9 4786.35 3728.44 4805.35 3733.66
+% mesh x z reach: the wire fence along Maroon Creek Road
+mesh 1436 3180 330

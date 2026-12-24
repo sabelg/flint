@@ -57,4 +57,11 @@ were looked at for colours and shapes; none is copied.
 - Sounds in `player/`, from Wikimedia Commons, cut and cleaned: magpie (`s_bird.mp3`) by Jonathon Jongsma
   (CC BY-SA 4.0), freewheel (`s_wheel.mp3`) by Ludovic Péron (CC BY-SA 3.0), river by jackthemurray,
   people by eguobyte, footsteps on gravel (CC0). The two CC BY-SA sounds stay under those licenses.
+- House fronts, garden walls, fences and lamps on East Cooper Avenue, Original Street, the road east and
+  parts of Main Street, in `aspen/facades.txt`, `aspen/street.txt` and `aspen/treefix.txt`: drawn by hand
+  from street photographs by muthu on Mapillary, 2 October 2019 (CC BY-SA 4.0), changed.
+- **Non-commercial use only:** the red lodge on East Cooper Avenue, the plum-coloured house on East Hopkins
+  Avenue and the blue shops on the Hyman mall, in `aspen/facades.txt`: drawn by hand after photographs by
+  Joe Shlabotnik on Flickr, February 2025 (CC BY-NC-SA 2.0), changed. Take those three out, or draw them
+  again from another source, before any commercial use.
 - Lettering: Overpass (SIL Open Font License 1.1).
