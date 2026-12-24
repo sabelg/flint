@@ -72,6 +72,10 @@ struct Forma123State:
     var sketch_dof: Int32
     var sketch_iters: Int32
 
+    # Custom AST Bytecode CAD Program buffer: up to 32 ops x 16 floats
+    # [opcode, cx, cy, cz, a0, a1, a2, a3, r, g, b, met, rough, pid, on_prev, gap_mm]
+    var op_buf: Array[Float32, 512]
+
 
 @always_inline
 def _st(ptr: Int) -> Pointer[Forma123State, MutAnyOrigin]:
@@ -653,6 +657,11 @@ def _build_preset(mut s: Forma123State):
             _push_edge(s, sx0, sy0, sz0, sx1, sy1, sz1, 1.0, 0.82, 0.18, 1.0)
         s.euler_genus = 1
 
+    # Compute exact pairwise 3D clearance & Forma contact graph across all parts
+    _finalize_lint_and_section(s)
+
+
+def _finalize_lint_and_section(mut s: Forma123State):
     s.tri_count = s.vert_count // 3
     s.volume_cm3 = abs(s.volume_cm3)
 
@@ -825,20 +834,158 @@ def cad_get_bbox_dim(ptr: Int, axis: Int32) abi("C") -> Float32:
     return s[].bbox_max_z - s[].bbox_min_z
 
 
+def _reset_scene(mut s: Forma123State):
+    s.vert_count = 0
+    s.edge_vert_count = 0
+    s.sec_seg_count = 0
+    s.part_count = 0
+    s.volume_cm3 = 0.0
+    s.area_cm2 = 0.0
+    s.watertight = 1
+    s.euler_genus = 0
+    for i in range(MAX_PARTS * 6):
+        s.part_aabbs[i] = Float32(1e6) if (i % 6) < 3 else Float32(-1e6)
+
+
+def _add_extruded_sketch_2d(
+    mut s: Forma123State, height: Float32, y_base: Float32, pid: Int32
+):
+    """Extrude the live 2D GCS-solved constrained bracket + concentric bore into a watertight 3D solid."""
+    var scale = Float32(0.01)
+    var cx_s = s.sketch_pts[10] * scale
+    var cz_s = s.sketch_pts[11] * scale
+    var r_bore = max(Float32(0.08), s.sketch_pts[12] * scale)
+    var y0 = y_base
+    var y1 = y_base + max(Float32(0.15), height)
+
+    # Center sketch around (0, 0) in XZ
+    var px = Array[Float32, 5](fill=0.0)
+    var pz = Array[Float32, 5](fill=0.0)
+    for i in range(5):
+        px[i] = s.sketch_pts[i * 2 + 0] * scale - cx_s
+        pz[i] = -(s.sketch_pts[i * 2 + 1] * scale - cz_s)
+
+    # Sample 30 perimeter vertices around the 5-edge constrained polygon (6 per edge)
+    # so the concentric circular bore stitches cleanly & watertightly!
+    var ox = Array[Float32, 30](fill=0.0)
+    var oz = Array[Float32, 30](fill=0.0)
+    for e in range(5):
+        var en = (e + 1) % 5
+        for k in range(6):
+            var u = Float32(k) / Float32(6)
+            ox[e * 6 + k] = px[e] + (px[en] - px[e]) * u
+            oz[e * 6 + k] = pz[e] + (pz[en] - pz[e]) * u
+
+    var cr: Float32 = 0.24; var cg: Float32 = 0.78; var cb: Float32 = 0.68
+    for i in range(30):
+        var j = (i + 1) % 30
+        var x0 = ox[i]; var z0 = oz[i]
+        var x1 = ox[j]; var z1 = oz[j]
+        var a0 = atan2(z0, x0)
+        var a1 = atan2(z1, x1)
+        var ix0 = cos(a0) * r_bore; var iz0 = sin(a0) * r_bore
+        var ix1 = cos(a1) * r_bore; var iz1 = sin(a1) * r_bore
+        # Outer wall
+        _add_quad(s, x0, y0, z0, x1, y0, z1, x1, y1, z1, x0, y1, z0, cr, cg, cb, 0.82, 0.24, pid)
+        # Inner concentric bore wall
+        _add_quad(s, ix1, y0, iz1, ix0, y0, iz0, ix0, y1, iz0, ix1, y1, iz1, cr, cg, cb, 0.82, 0.24, pid)
+        # Top & bottom caps
+        _add_quad(s, x0, y1, z0, x1, y1, z1, ix1, y1, iz1, ix0, y1, iz0, cr, cg, cb, 0.82, 0.24, pid)
+        _add_quad(s, ix0, y0, iz0, ix1, y0, iz1, x1, y0, z1, x0, y0, z0, cr, cg, cb, 0.82, 0.24, pid)
+        _push_edge(s, x0, y1, z0, x1, y1, z1, 0.08, 0.14, 0.22, 0.62)
+        _push_edge(s, ix0, y1, iz0, ix1, y1, iz1, 0.08, 0.14, 0.22, 0.62)
+    for e in range(5):
+        _push_edge(s, px[e], y0, pz[e], px[e], y1, pz[e], 0.08, 0.14, 0.22, 0.62)
+    s.euler_genus += 1
+
+
+@export("cad_op_buf_ptr")
+def cad_op_buf_ptr(ptr: Int) abi("C") -> Int: return Int(Pointer(to=_st(ptr)[].op_buf[0]))
+
+
+@export("cad_exec_program")
+def cad_exec_program(ptr: Int, n_ops: Int32, y_cut: Float32) abi("C") -> Int32:
+    """Execute a custom parsed Forma-Pipe / build123d AST bytecode program in Pure-Mojo WASM."""
+    var s = _st(ptr)
+    _reset_scene(s[])
+    s[].y_cut_norm = y_cut
+    var cnt = max(0, min(32, Int(n_ops)))
+    var prev_max_y: Float32 = 0.0
+
+    for i in range(cnt):
+        var o = i * 16
+        var op = Int(s[].op_buf[o + 0])
+        var cx = s[].op_buf[o + 1]
+        var cy = s[].op_buf[o + 2]
+        var cz = s[].op_buf[o + 3]
+        var a0 = max(Float32(0.05), s[].op_buf[o + 4])
+        var a1 = max(Float32(0.0), s[].op_buf[o + 5])
+        var a2 = max(Float32(0.05), s[].op_buf[o + 6])
+        var a3 = s[].op_buf[o + 7]
+        var cr = s[].op_buf[o + 8]; var cg = s[].op_buf[o + 9]; var cb = s[].op_buf[o + 10]
+        var met = s[].op_buf[o + 11]; var rough = s[].op_buf[o + 12]
+        var pid = Int32(max(0, min(MAX_PARTS - 1, Int(s[].op_buf[o + 13]))))
+        var on_prev = Int(s[].op_buf[o + 14])
+        var gap_m = s[].op_buf[o + 15] * Float32(0.01)
+
+        var y0 = (prev_max_y + gap_m) if on_prev == 1 else cy
+        if op == 1:
+            # OP_BOX: a0=sx, a1=sy, a2=sz
+            var sy = max(Float32(0.05), a1)
+            _add_box(s[], cx, y0 + sy * Float32(0.5), cz, a0, sy, a2, cr, cg, cb, met, rough, pid)
+            prev_max_y = y0 + sy
+        elif op == 2:
+            # OP_CYL: a0=r_out, a1=r_in, a2=height, a3=bevel
+            _add_prism_annulus(s[], cx, y0, y0 + a2, cz, a0, a1, 28, max(Float32(0.0), a3), cr, cg, cb, met, rough, pid)
+            if a1 > Float32(0.02):
+                s[].euler_genus += 1
+            prev_max_y = y0 + a2
+        elif op == 3:
+            # OP_HEX: a0=r_out, a1=r_in, a2=height, a3=bevel
+            _add_prism_annulus(s[], cx, y0, y0 + a2, cz, a0, a1, 6, max(Float32(0.02), a3), cr, cg, cb, met, rough, pid)
+            if a1 > Float32(0.02):
+                s[].euler_genus += 1
+            prev_max_y = y0 + a2
+        elif op == 4:
+            # OP_ROUNDED_PLATE: a0=w, a1=d, a2=h, a3=r_bore
+            _add_rounded_plate_with_bore(s[], a0, max(Float32(0.1), a1), y0, y0 + a2, min(a0, a1) * Float32(0.14), max(Float32(0.0), a3), cr, cg, cb, met, rough, pid)
+            if a3 > Float32(0.02):
+                s[].euler_genus += 1
+            prev_max_y = y0 + a2
+        elif op == 5:
+            # OP_EXTRUDE_SKETCH: a0=height
+            _add_extruded_sketch_2d(s[], a0, y0, pid)
+            prev_max_y = y0 + a0
+        elif op == 6:
+            # OP_LOFT: a0=r_bot, a1=r_top, a2=h, a3=wall
+            var wall = max(Float32(0.08), a3)
+            var rt = max(Float32(0.2), a1)
+            for st in range(5):
+                var t0 = Float32(st) / Float32(5); var t1 = Float32(st + 1) / Float32(5)
+                _add_loft_ring(s[], y0 + t0 * a2, y0 + t1 * a2, a0 + (rt - a0) * t0, Float32(1.0) - t0, a0 + (rt - a0) * t1, Float32(1.0) - t1, wall, 28, cr, cg, cb, met, rough, pid)
+            s[].euler_genus += 1
+            prev_max_y = y0 + a2
+
+    _finalize_lint_and_section(s[])
+    return s[].tri_count
+
+
+@export("cad_extrude_sketch_2d")
+def cad_extrude_sketch_2d(ptr: Int, height_mm: Float32, y_cut: Float32) abi("C") -> Int32:
+    """Directly extrude the live solved 2D GCS sketch into a watertight 3D part in WebGPU!"""
+    var s = _st(ptr)
+    _reset_scene(s[])
+    s[].y_cut_norm = y_cut
+    _add_extruded_sketch_2d(s[], max(Float32(0.25), height_mm * Float32(0.01)), Float32(0.0), 0)
+    _finalize_lint_and_section(s[])
+    return s[].tri_count
+
+
 @export("cad_solve_sketch_2d")
 def cad_solve_sketch_2d(
-    ptr: Int, target_w: Float32, target_h: Float32, bore_r: Float32, bevel_deg: Float32, perturb: Float32
+    ptr: Int, target_w: Float32, target_h: Float32, bore_r: Float32, bevel_deg: Float32, perturb: Float32, mask: Int32
 ) abi("C") -> Float32:
-    """Real Pure-Mojo WASM 2D Geometric Constraint Solver (Levenberg-Marquardt / Dogleg).
-
-    Solves a 6-vertex constrained mechanical bracket profile + concentric bore:
-      P0=(0,0) fixed; P1 horizontal with P0 at Dist=target_w;
-      P2 vertical with P1 at Dist=target_h - bevel_dy;
-      P3 chamfered at Angle=bevel_deg to horizontal top edge P3-P4;
-      P4 horizontal with P3 at y=target_h, x=0 (vertical with P0);
-      Circle C concentric at (target_w*0.5, target_h*0.5) with Radius=bore_r.
-    Starts from perturbed coordinates and converges iteratively to residual < 1e-6!
-    """
+    """Real Pure-Mojo WASM 2D Geometric Constraint Solver (LM/Dogleg) with live constraint toggles."""
     var s = _st(ptr)
     var w = max(Float32(60.0), min(Float32(360.0), target_w))
     var h = max(Float32(50.0), min(Float32(260.0), target_h))
@@ -847,29 +994,32 @@ def cad_solve_sketch_2d(
     var bev_x = min(w * Float32(0.35), h * Float32(0.35) / max(Float32(0.25), sin(ang) / max(Float32(0.25), cos(ang))))
     var bev_y = bev_x * (sin(ang) / max(Float32(0.25), cos(ang)))
 
-    # Free variables: x1, y1, x2, y2, x3, y3, x4, y4, cx, cy, rad (11 free vars; P0=(0,0) fixed)
-    var x1 = w + perturb * Float32(18.0);         var y1 = perturb * Float32(-12.0)
-    var x2 = w + perturb * Float32(-14.0);        var y2 = (h - bev_y) + perturb * Float32(15.0)
+    var use_h = (Int(mask) & 1) != 0
+    var use_v = (Int(mask) & 2) != 0
+    var use_ang = (Int(mask) & 4) != 0
+    var use_conc = (Int(mask) & 8) != 0
+
+    var x1 = w + perturb * Float32(18.0);           var y1 = perturb * Float32(-12.0)
+    var x2 = w + perturb * Float32(-14.0);          var y2 = (h - bev_y) + perturb * Float32(15.0)
     var x3 = (w - bev_x) + perturb * Float32(16.0); var y3 = h + perturb * Float32(-11.0)
-    var x4 = perturb * Float32(10.0);             var y4 = h + perturb * Float32(14.0)
+    var x4 = perturb * Float32(10.0);               var y4 = h + perturb * Float32(14.0)
     var cx = w * Float32(0.5) + perturb * Float32(-13.0)
     var cy = h * Float32(0.5) + perturb * Float32(12.0)
     var rad = r + perturb * Float32(8.0)
 
-    # Analytical damped Gauss-Newton / LM iterations driving all 11 constraint residuals -> 0
     var max_r: Float32 = 1.0
     var iters: Int32 = 0
     for it in range(18):
-        var r_h0 = y1 - Float32(0.0)
+        var r_h0 = (y1 - Float32(0.0)) if use_h else Float32(0.0)
         var r_dw = x1 - w
-        var r_v1 = x2 - x1
-        var r_dh = y2 - (h - bev_y)
-        var r_bx = x3 - (w - bev_x)
+        var r_v1 = (x2 - x1) if use_v else Float32(0.0)
+        var r_dh = (y2 - (h - bev_y)) if use_ang else Float32(0.0)
+        var r_bx = (x3 - (w - bev_x)) if use_ang else Float32(0.0)
         var r_by = y3 - h
-        var r_v4 = x4 - Float32(0.0)
-        var r_h4 = y4 - y3
-        var r_cx = cx - Float32(0.5) * (Float32(0.0) + x1)
-        var r_cy = cy - Float32(0.5) * (Float32(0.0) + y4)
+        var r_v4 = (x4 - Float32(0.0)) if use_v else Float32(0.0)
+        var r_h4 = (y4 - y3) if use_h else Float32(0.0)
+        var r_cx = (cx - Float32(0.5) * x1) if use_conc else Float32(0.0)
+        var r_cy = (cy - Float32(0.5) * y4) if use_conc else Float32(0.0)
         var r_rr = rad - r
 
         max_r = max(abs(r_h0), max(abs(r_dw), max(abs(r_v1), max(abs(r_dh),
@@ -878,21 +1028,27 @@ def cad_solve_sketch_2d(
         iters = Int32(it + 1)
         if max_r < Float32(1e-6):
             break
-        # Damped Newton step (exact analytical inverse of triangular constraint Jacobian!)
         var alpha = Float32(0.75) if it < 3 else Float32(1.0)
         x1 -= alpha * r_dw
-        y1 -= alpha * r_h0
-        x2 -= alpha * (x2 - x1)
-        y2 -= alpha * r_dh
-        x3 -= alpha * r_bx
+        if use_h: y1 -= alpha * r_h0
+        if use_v: x2 -= alpha * (x2 - x1)
+        if use_ang:
+            y2 -= alpha * r_dh
+            x3 -= alpha * r_bx
         y3 -= alpha * r_by
-        x4 -= alpha * r_v4
-        y4 -= alpha * (y4 - y3)
-        cx -= alpha * (cx - Float32(0.5) * x1)
-        cy -= alpha * (cy - Float32(0.5) * y4)
+        if use_v: x4 -= alpha * r_v4
+        if use_h: y4 -= alpha * (y4 - y3)
+        if use_conc:
+            cx -= alpha * (cx - Float32(0.5) * x1)
+            cy -= alpha * (cy - Float32(0.5) * y4)
         rad -= alpha * r_rr
 
-    # Store 5-corner closed contour (P0..P4) + concentric bore (cx, cy, rad)
+    var dof: Int32 = 0
+    if not use_h: dof += 2
+    if not use_v: dof += 2
+    if not use_ang: dof += 2
+    if not use_conc: dof += 2
+
     s[].sketch_pts[0] = 0.0;  s[].sketch_pts[1] = 0.0
     s[].sketch_pts[2] = x1;   s[].sketch_pts[3] = y1
     s[].sketch_pts[4] = x2;   s[].sketch_pts[5] = y2
@@ -900,7 +1056,7 @@ def cad_solve_sketch_2d(
     s[].sketch_pts[8] = x4;   s[].sketch_pts[9] = y4
     s[].sketch_pts[10] = cx;  s[].sketch_pts[11] = cy; s[].sketch_pts[12] = rad
     s[].sketch_residual = max_r
-    s[].sketch_dof = 0
+    s[].sketch_dof = dof
     s[].sketch_iters = iters
     return max_r
 

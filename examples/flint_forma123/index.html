@@ -231,6 +231,7 @@
           <option value="5">06 · Beveled Enclosure</option>
           <option value="6">07 · G2 Rolling-Ball + Gregory</option>
           <option value="7">08 · Trimmed NURBS + SSI</option>
+          <option value="8">09 · Custom AST Script (Live)</option>
         </select>
       </div>
     </header>
@@ -350,8 +351,17 @@
               </div>
               <div style="display:flex;gap:8px;align-items:center;">
                 <span id="gcs-dof-badge" style="padding:4px 9px;border-radius:999px;font-size:11px;font-weight:700;background:rgba(52,211,153,0.14);color:var(--accent-2);border:1px solid rgba(52,211,153,0.35);">DOF = 0 · FULLY CONSTRAINED</span>
-                <button class="primary" id="btn-gcs-perturb">Perturb &amp; Re-Solve</button>
+                <button id="btn-gcs-perturb">Perturb &amp; Solve</button>
+                <button class="primary" id="btn-gcs-extrude">Extrude → 3D Studio</button>
               </div>
+            </div>
+            <div style="display:flex;flex-wrap:wrap;gap:14px;align-items:center;font-size:11px;color:var(--muted);background:#0c1626;border:1px solid var(--border);border-radius:8px;padding:7px 12px;">
+              <strong style="color:var(--accent);text-transform:uppercase;font-size:10px;letter-spacing:0.6px;">Active Constraints:</strong>
+              <label style="display:flex;align-items:center;gap:5px;cursor:pointer;"><input type="checkbox" id="gcs-c-h" checked /> Horizontal (H)</label>
+              <label style="display:flex;align-items:center;gap:5px;cursor:pointer;"><input type="checkbox" id="gcs-c-v" checked /> Vertical (V)</label>
+              <label style="display:flex;align-items:center;gap:5px;cursor:pointer;"><input type="checkbox" id="gcs-c-a" checked /> Chamfer Angle (∠)</label>
+              <label style="display:flex;align-items:center;gap:5px;cursor:pointer;"><input type="checkbox" id="gcs-c-c" checked /> Concentric Bore (◎)</label>
+              <span style="margin-left:auto;color:var(--text);">Extrude Depth: <strong id="gcs-vex">65 mm</strong> <input type="range" id="gcs-ex" min="25" max="140" step="5" value="65" style="width:90px;vertical-align:middle;accent-color:var(--accent-2);" /></span>
             </div>
             <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:12px;background:#0c1626;border:1px solid var(--border);border-radius:8px;padding:10px 12px;">
               <div>

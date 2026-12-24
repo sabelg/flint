@@ -1725,9 +1725,9 @@ struct _BspTree(Copyable, Movable):
         if len(polys) == 0:
             return
         if depth > 64:
-            # Preserve deep-branch polygons as leaf coplanars instead of silently dropping faces
+            # Preserve deep-branch polygons on this leaf node instead of silently dropping faces
             for i in range(len(polys)):
-                self.nodes[node_idx].coplanar.append(polys[i].copy())
+                self.nodes[node_idx].polys.append(polys[i].copy())
             return
         if not self.nodes[node_idx].has_plane:
             self.nodes[node_idx].plane = _choose_split_plane(polys)

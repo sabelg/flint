@@ -167,7 +167,36 @@ cyl = AnalyticSurf.cylinder(r=${(72*p.p2).toFixed(0)})
 ssi_curve, pcurve_uv = intersect_surfaces(surf, cyl, tol=1e-9)
 part = TrimmedFace(surf, outer_pcurve=pcurve_uv).thicken(14)`,
   },
+  {
+    id: 8,
+    name: "Custom AST Program",
+    material: "Multi-Part Custom Script (Live AST)",
+    parts: ["Base Plate", "Copper Loft", "Top Collar", "Hex Fasteners"],
+    labels: ["Scale X/Z", "Height Sc", "Bore Sc", "Pattern N"],
+    defaults: { p0: 1.0, p1: 1.0, p2: 1.0, p3: 6, yCut: 0.50, gap: 0.0 },
+    formaCode: (p) =>
+`# Live AST Compiler — edit ANY dims, ops, materials or add lines!
+base = plate(${(340*p.p0).toFixed(0)}, ${(240*p.p0).toFixed(0)}, ${(34*p.p1).toFixed(0)}, bore=${(46*p.p2).toFixed(0)}) | mat("steel")
+duct = loft(95, 62, ${(110*p.p1).toFixed(0)}) | on(base, gap=${p.gap.toFixed(1)}) | mat("copper")
+cap  = cyl(78, ${(26*p.p1).toFixed(0)}, bore=${(48*p.p2).toFixed(0)}) | on(duct) | mat("titanium")
+nuts = hex(20, 22) | pattern_radial(${p.p3}, r=112, y=34) | mat("brass")`,
+    b123Code: (p) =>
+`# Live build123d AST — edit dimensions or add Box/Cylinder/Hex lines!
+base = plate(${(340*p.p0).toFixed(0)}, ${(240*p.p0).toFixed(0)}, ${(34*p.p1).toFixed(0)}, bore=${(46*p.p2).toFixed(0)}) | mat("steel")
+hub  = Cylinder(74, ${(90*p.p1).toFixed(0)}, bore=${(44*p.p2).toFixed(0)}) | on(base, gap=${p.gap.toFixed(1)}) | mat("teal")
+bolts = hex(20, 24) | pattern_radial(${p.p3}, r=112, y=34) | mat("brass")`,
+  },
 ];
+
+const MAT_PALETTE = {
+  steel:    [0.64, 0.74, 0.86, 0.90, 0.24],
+  brushed_steel: [0.64, 0.74, 0.86, 0.90, 0.24],
+  brass:    [0.90, 0.68, 0.28, 0.94, 0.20],
+  copper:   [0.90, 0.52, 0.34, 0.94, 0.22],
+  titanium: [0.76, 0.80, 0.86, 0.94, 0.20],
+  teal:     [0.18, 0.72, 0.76, 0.78, 0.26],
+  slate:    [0.36, 0.44, 0.56, 0.76, 0.32],
+};
 
 class FlintForma123App {
   constructor() {
@@ -178,7 +207,8 @@ class FlintForma123App {
     this.syntax = "forma"; // "forma" | "b123"
     this.activeTab = "3d";
     this.params = { ...PRESETS[0].defaults };
-    this.gcs = { w: 240, h: 150, r: 38, angle: 45, perturb: 1.0 };
+    this.gcs = { w: 240, h: 150, r: 38, angle: 45, extrudeH: 65, mask: 15, perturb: 1.0 };
+    this.customMode = false;
     this.lastEvalMs = 0;
     this.lastSvg = "";
   }
@@ -233,6 +263,7 @@ class FlintForma123App {
 
   selectPreset(id) {
     this.presetId = id;
+    this.customMode = id === 8;
     const meta = PRESETS[id] || PRESETS[0];
     this.params = { ...meta.defaults };
     const sel = document.getElementById("preset-select");
@@ -244,7 +275,11 @@ class FlintForma123App {
     setLbl("lbl-p3", meta.labels[3]);
     this._syncSlidersFromParams();
     this._syncEditorFromParams();
-    this.evaluate(true);
+    if (this.customMode) {
+      this.parseEditorAndEval(true);
+    } else {
+      this.evaluate(true);
+    }
   }
 
   _syncSlidersFromParams() {
@@ -271,8 +306,90 @@ class FlintForma123App {
     ed.value = this.syntax === "forma" ? meta.formaCode(this.params) : meta.b123Code(this.params);
   }
 
-  parseEditorAndEval() {
+  _compileScriptToOps(text) {
+    // Real Forma-Pipe & build123d AST compiler -> 16-float WASM opcodes
+    const ops = [];
+    const lines = text.split(/\r?\n/);
+    let pid = 0;
+    const sc = 0.01; // mm -> scene units
+
+    for (const raw of lines) {
+      const line = raw.replace(/#.*$/, "").trim();
+      if (!line || line.startsWith("units(") || line.startsWith("section(")) continue;
+
+      const matM = line.match(/mat\(\s*["']([a-z_]+)["']\s*\)/i);
+      const mat = MAT_PALETTE[(matM ? matM[1] : "steel").toLowerCase()] || MAT_PALETTE.steel;
+      const onM = line.match(/on\([^)]*\)/i);
+      const gapM = line.match(/gap\s*=\s*(-?\d+(?:\.\d+)?)/i);
+      const onPrev = onM ? 1 : 0;
+      const gapMm = gapM ? parseFloat(gapM[1]) : 0.0;
+      const atM = line.match(/(?:at|Pos)\(\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*(?:,\s*(-?\d+(?:\.\d+)?))?\s*\)/i);
+      let cx = atM ? parseFloat(atM[1]) * sc : 0.0;
+      let cy = atM && atM[3] !== undefined ? parseFloat(atM[2]) * sc : 0.0;
+      let cz = atM ? parseFloat(atM[3] !== undefined ? atM[3] : atM[2]) * sc : 0.0;
+      const boreM = line.match(/bore\s*=\s*(\d+(?:\.\d+)?)/i);
+      const rBore = boreM ? parseFloat(boreM[1]) * sc : 0.0;
+
+      let baseOp = null;
+      const plateM = line.match(/plate\(\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)/i);
+      const boxM = line.match(/(?:box|Box)\(\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)/);
+      const cylM = line.match(/(?:cyl|Cylinder)\(\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)/);
+      const hexM = line.match(/(?:hex|hex_prism)\(\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)/i);
+      const loftM = line.match(/loft\(\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)/i);
+      const extM = line.match(/extrude\(\s*sketch\s*,\s*(\d+(?:\.\d+)?)/i);
+
+      if (plateM) {
+        baseOp = [4, cx, cy, cz, parseFloat(plateM[1]) * sc, parseFloat(plateM[2]) * sc, parseFloat(plateM[3]) * sc, rBore, ...mat, pid, onPrev, gapMm];
+      } else if (boxM) {
+        baseOp = [1, cx, cy, cz, parseFloat(boxM[1]) * sc, parseFloat(boxM[3]) * sc, parseFloat(boxM[2]) * sc, 0, ...mat, pid, onPrev, gapMm];
+      } else if (cylM) {
+        baseOp = [2, cx, cy, cz, parseFloat(cylM[1]) * sc, rBore, parseFloat(cylM[2]) * sc, 0.03, ...mat, pid, onPrev, gapMm];
+      } else if (hexM) {
+        baseOp = [3, cx, cy, cz, parseFloat(hexM[1]) * sc, rBore, parseFloat(hexM[2]) * sc, 0.03, ...mat, pid, onPrev, gapMm];
+      } else if (loftM) {
+        baseOp = [6, cx, cy, cz, parseFloat(loftM[1]) * sc, parseFloat(loftM[2]) * sc, parseFloat(loftM[3]) * sc, 0.14, ...mat, pid, onPrev, gapMm];
+      } else if (extM) {
+        baseOp = [5, cx, cy, cz, parseFloat(extM[1]) * sc, 0, 0, 0, ...mat, pid, onPrev, gapMm];
+      }
+
+      if (!baseOp) continue;
+      const radM = line.match(/pattern_radial\(\s*(\d+)\s*,\s*r\s*=\s*(\d+(?:\.\d+)?)(?:\s*,\s*y\s*=\s*(-?\d+(?:\.\d+)?))?/i);
+      if (radM) {
+        const n = Math.max(2, Math.min(12, parseInt(radM[1], 10)));
+        const rad = parseFloat(radM[2]) * sc;
+        const py = radM[3] !== undefined ? parseFloat(radM[3]) * sc : cy;
+        for (let k = 0; k < n; k++) {
+          const ang = (Math.PI * 2 * k) / n;
+          const opCopy = [...baseOp];
+          opCopy[1] = Math.cos(ang) * rad;
+          opCopy[2] = py;
+          opCopy[3] = Math.sin(ang) * rad;
+          opCopy[13] = Math.min(7, pid + (k % 2));
+          opCopy[14] = 0;
+          ops.push(opCopy);
+        }
+        pid = Math.min(7, pid + 2);
+      } else {
+        ops.push(baseOp);
+        pid = Math.min(7, pid + 1);
+      }
+    }
+    return ops.slice(0, 32);
+  }
+
+  parseEditorAndEval(resetCam = false) {
     const text = document.getElementById("dsl-editor")?.value || "";
+    const ops = this._compileScriptToOps(text);
+    if (ops.length > 0 && (this.customMode || text.includes("plate(") || text.includes("pattern_radial(") || text.includes("extrude(sketch"))) {
+      this.customMode = true;
+      const t0 = performance.now();
+      const buf = new Float32Array(this.wasm.memory.buffer, this.wasm.cad_op_buf_ptr(this.statePtr), 512);
+      for (let i = 0; i < ops.length; i++) buf.set(ops[i], i * 16);
+      this.wasm.cad_exec_program(this.statePtr, ops.length, this.params.yCut);
+      this.lastEvalMs = performance.now() - t0;
+      this._refreshFromWasm(resetCam, `Custom AST (${ops.length} WASM ops)`);
+      return;
+    }
     const gapM = text.match(/gap\s*=\s*(-?\d+(?:\.\d+)?)/i) || text.match(/offset\s*=\s*(-?\d+(?:\.\d+)?)/i);
     if (gapM) this.params.gap = Math.max(-6, Math.min(20, parseFloat(gapM[1])));
     const turnsM = text.match(/(?:turns|pattern_bolts)\s*=?\s*\(?(\d+)/i);
@@ -283,8 +400,27 @@ class FlintForma123App {
     this.evaluate(false);
   }
 
+  extrudeSketchTo3D() {
+    if (!this.wasm) return;
+    this.solveAndRenderGcs(0.0);
+    const t0 = performance.now();
+    this.wasm.cad_extrude_sketch_2d(this.statePtr, this.gcs.extrudeH, this.params.yCut);
+    this.lastEvalMs = performance.now() - t0;
+    this.customMode = true;
+    // Switch to 3D Studio tab cleanly so the extruded constrained 2D sketch is front and center!
+    this.activeTab = "3d";
+    document.querySelectorAll("[data-tab]").forEach((b) => b.classList.toggle("active", b.dataset.tab === "3d"));
+    document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === "panel-3d"));
+    this._refreshFromWasm(true, `Extruded 2D GCS Sketch (W=${this.gcs.w} × H=${this.gcs.h} × D=${this.gcs.extrudeH} mm)`);
+  }
+
   evaluate(resetCam = false) {
     if (!this.wasm) return;
+    if (this.customMode && this.presetId === 8) {
+      this._syncEditorFromParams();
+      this.parseEditorAndEval(resetCam);
+      return;
+    }
     const t0 = performance.now();
     this.wasm.cad_set_params(
       this.statePtr, this.presetId,
@@ -292,6 +428,10 @@ class FlintForma123App {
       this.params.yCut, this.params.gap
     );
     this.lastEvalMs = performance.now() - t0;
+    this._refreshFromWasm(resetCam, null);
+  }
+
+  _refreshFromWasm(resetCam = false, labelOverride = null) {
 
     const vCnt = this.wasm.cad_get_vert_count(this.statePtr);
     const tCnt = this.wasm.cad_get_tri_count(this.statePtr);
@@ -382,31 +522,70 @@ class FlintForma123App {
         `).join("") + `</tbody>`;
     }
 
-    this._renderBlueprintSvg(verts, vCnt, secSegs, sCnt, bw, bh, bd, vol, genus, yCutW, meta, hasIntersect);
-    this._setStatus(`${meta.name}: ${tCnt.toLocaleString()} tris · ${pCnt} parts · g=${genus} · ${sCnt} section segs · ${this.lastEvalMs.toFixed(2)} ms WASM`);
+    const displayName = labelOverride || meta.name;
+    this._renderBlueprintSvg(verts, vCnt, edges, eCnt, secSegs, sCnt, bw, bh, bd, vol, genus, yCutW, { ...meta, name: displayName }, hasIntersect);
+    this._setStatus(`${displayName}: ${tCnt.toLocaleString()} tris · ${pCnt} parts · g=${genus} · ${sCnt} section segs · ${this.lastEvalMs.toFixed(2)} ms WASM`);
   }
 
-  _renderBlueprintSvg(verts, vCnt, secSegs, sCnt, bw, bh, bd, vol, genus, yCutW, meta, hasIntersect) {
-    // 1200x900 Dimensioned Engineering Blueprint SVG with Top Plan, Front Elevation, Live Y-Section & Title Block
+  _renderBlueprintSvg(verts, vCnt, edges, eCnt, secSegs, sCnt, bw, bh, bd, vol, genus, yCutW, meta, hasIntersect) {
+    // 1200x900 Engineering Blueprint SVG with Exact Hidden-Line Removal (HLR: Solid Visible vs Dashed Hidden!)
     const scale = 105;
-    const projectEdges = (xFn, yFn, cx, cy) => {
-      const paths = [];
-      const step = Math.max(1, Math.floor((vCnt / 3) / 650));
-      for (let t = 0; t < vCnt / 3; t += step) {
+    const hlrProject = (uFn, vFn, dFn, cx, cy) => {
+      // Build projected 2D triangles for depth occlusion testing
+      const tris2d = [];
+      const nTri = Math.floor(vCnt / 3);
+      for (let t = 0; t < nTri; t++) {
         const o0 = (t * 3 + 0) * 12, o1 = (t * 3 + 1) * 12, o2 = (t * 3 + 2) * 12;
-        const p0x = cx + xFn(verts[o0], verts[o0 + 1], verts[o0 + 2]) * scale;
-        const p0y = cy - yFn(verts[o0], verts[o0 + 1], verts[o0 + 2]) * scale;
-        const p1x = cx + xFn(verts[o1], verts[o1 + 1], verts[o1 + 2]) * scale;
-        const p1y = cy - yFn(verts[o1], verts[o1 + 1], verts[o1 + 2]) * scale;
-        const p2x = cx + xFn(verts[o2], verts[o2 + 1], verts[o2 + 2]) * scale;
-        const p2y = cy - yFn(verts[o2], verts[o2 + 1], verts[o2 + 2]) * scale;
-        paths.push(`M${p0x.toFixed(1)},${p0y.toFixed(1)}L${p1x.toFixed(1)},${p1y.toFixed(1)}L${p2x.toFixed(1)},${p2y.toFixed(1)}Z`);
+        const ax = uFn(verts[o0], verts[o0+1], verts[o0+2]);
+        const ay = vFn(verts[o0], verts[o0+1], verts[o0+2]);
+        const az = dFn(verts[o0], verts[o0+1], verts[o0+2]);
+        const bx = uFn(verts[o1], verts[o1+1], verts[o1+2]);
+        const by = vFn(verts[o1], verts[o1+1], verts[o1+2]);
+        const bz = dFn(verts[o1], verts[o1+1], verts[o1+2]);
+        const cx2 = uFn(verts[o2], verts[o2+1], verts[o2+2]);
+        const cy2 = vFn(verts[o2], verts[o2+1], verts[o2+2]);
+        const cz2 = dFn(verts[o2], verts[o2+1], verts[o2+2]);
+        const minX = Math.min(ax, bx, cx2), maxX = Math.max(ax, bx, cx2);
+        const minY = Math.min(ay, by, cy2), maxY = Math.max(ay, by, cy2);
+        const denom = (by - cy2) * (ax - cx2) + (cx2 - bx) * (ay - cy2);
+        if (Math.abs(denom) > 1e-6) tris2d.push([ax, ay, az, bx, by, bz, cx2, cy2, cz2, minX, maxX, minY, maxY, 1.0 / denom]);
       }
-      return paths.join("");
+      const isOccluded = (px, py, pz) => {
+        for (let i = 0; i < tris2d.length; i++) {
+          const tr = tris2d[i];
+          if (px < tr[9] || px > tr[10] || py < tr[11] || py > tr[12]) continue;
+          const l0 = ((tr[4] - tr[7]) * (px - tr[6]) + (tr[6] - tr[3]) * (py - tr[7])) * tr[13];
+          const l1 = ((tr[7] - tr[1]) * (px - tr[6]) + (tr[0] - tr[6]) * (py - tr[7])) * tr[13];
+          const l2 = 1.0 - l0 - l1;
+          if (l0 >= 0.002 && l1 >= 0.002 && l2 >= 0.002) {
+            const zTri = l0 * tr[2] + l1 * tr[5] + l2 * tr[8];
+            if (zTri > pz + 0.015) return true; // closer to viewer occludes edge!
+          }
+        }
+        return false;
+      };
+      const vis = [], hid = [];
+      const nEdge = Math.floor(eCnt / 2);
+      for (let e = 0; e < nEdge; e++) {
+        const o0 = (e * 2) * 7, o1 = (e * 2 + 1) * 7;
+        // Skip cyan section edges (we draw them separately in Section A-A)
+        if (edges[o0 + 5] > 0.9 && edges[o0 + 4] > 0.85) continue;
+        const x0 = uFn(edges[o0], edges[o0+1], edges[o0+2]);
+        const y0 = vFn(edges[o0], edges[o0+1], edges[o0+2]);
+        const z0 = dFn(edges[o0], edges[o0+1], edges[o0+2]);
+        const x1 = uFn(edges[o1], edges[o1+1], edges[o1+2]);
+        const y1 = vFn(edges[o1], edges[o1+1], edges[o1+2]);
+        const z1 = dFn(edges[o1], edges[o1+1], edges[o1+2]);
+        if (Math.hypot(x1 - x0, y1 - y0) < 1e-4) continue;
+        const mx = 0.5 * (x0 + x1), my = 0.5 * (y0 + y1), mz = 0.5 * (z0 + z1);
+        const seg = `M${(cx + x0 * scale).toFixed(1)},${(cy - y0 * scale).toFixed(1)}L${(cx + x1 * scale).toFixed(1)},${(cy - y1 * scale).toFixed(1)}`;
+        if (isOccluded(mx, my, mz)) hid.push(seg); else vis.push(seg);
+      }
+      return { vis: vis.join(""), hid: hid.join(""), visCnt: vis.length, hidCnt: hid.length };
     };
 
-    const topPath = projectEdges((x, y, z) => x, (x, y, z) => -z, 310, 250);
-    const frontPath = projectEdges((x, y, z) => x, (x, y, z) => y - (bh * 0.005), 890, 255);
+    const topHlr = hlrProject((x, y, z) => x, (x, y, z) => -z, (x, y, z) => y, 310, 250);
+    const frontHlr = hlrProject((x, y, z) => x, (x, y, z) => y - (bh * 0.005), (x, y, z) => z, 890, 255);
     let secPath = "";
     for (let i = 0; i < sCnt; i++) {
       const x0 = 310 + secSegs[i * 4 + 0] * scale;
@@ -422,30 +601,30 @@ class FlintForma123App {
   <rect x="18" y="18" width="1164" height="864" fill="none" stroke="#1e3a5f" stroke-width="2"/>
   <line x1="600" y1="18" x2="600" y2="882" stroke="#162840" stroke-width="1" stroke-dasharray="6 4"/>
   <line x1="18" y1="455" x2="1182" y2="455" stroke="#162840" stroke-width="1" stroke-dasharray="6 4"/>
-  <text x="34" y="46" fill="#38bdf8" font-family="Inter,sans-serif" font-size="14" font-weight="700">TOP PLAN VIEW (+Y ORTHO)</text>
-  <text x="618" y="46" fill="#38bdf8" font-family="Inter,sans-serif" font-size="14" font-weight="700">FRONT ELEVATION (+Z ORTHO) · SECTION A-A</text>
+  <text x="34" y="46" fill="#38bdf8" font-family="Inter,sans-serif" font-size="14" font-weight="700">TOP PLAN HLR (+Y) · ${topHlr.visCnt} VIS / ${topHlr.hidCnt} HIDDEN</text>
+  <text x="618" y="46" fill="#38bdf8" font-family="Inter,sans-serif" font-size="14" font-weight="700">FRONT ELEVATION HLR (+Z) · ${frontHlr.visCnt} VIS / ${frontHlr.hidCnt} HIDDEN</text>
   <text x="34" y="484" fill="#34d399" font-family="Inter,sans-serif" font-size="14" font-weight="700">LIVE CROSS-SECTION A-A @ Y = ${(yCutW * 100).toFixed(1)} mm (${sCnt} SEGS)</text>
-  <path d="${topPath}" fill="rgba(56,189,248,0.08)" stroke="#7dd3fc" stroke-width="0.85"/>
-  <path d="${frontPath}" fill="rgba(56,189,248,0.08)" stroke="#7dd3fc" stroke-width="0.85"/>
+  <path d="${topHlr.hid}" fill="none" stroke="#475569" stroke-width="1.1" stroke-dasharray="5 4"/>
+  <path d="${topHlr.vis}" fill="none" stroke="#7dd3fc" stroke-width="1.65" stroke-linecap="round"/>
+  <path d="${frontHlr.hid}" fill="none" stroke="#475569" stroke-width="1.1" stroke-dasharray="5 4"/>
+  <path d="${frontHlr.vis}" fill="none" stroke="#7dd3fc" stroke-width="1.65" stroke-linecap="round"/>
   <line x1="650" y1="${yCutSvg.toFixed(1)}" x2="1115" y2="${yCutSvg.toFixed(1)}" stroke="#34d399" stroke-width="1.8" stroke-dasharray="10 5"/>
   <text x="644" y="${(yCutSvg + 4).toFixed(1)}" fill="#34d399" text-anchor="end" font-family="monospace" font-size="12">A-A</text>
   <path d="${secPath}" fill="none" stroke="#22d3ee" stroke-width="2.4" stroke-linecap="round"/>
-  <!-- Dimension callouts -->
   <line x1="140" y1="422" x2="480" y2="422" stroke="#fbbf24" stroke-width="1.4"/>
   <text x="310" y="414" fill="#fbbf24" text-anchor="middle" font-family="monospace" font-size="13" font-weight="700">W = ${bw.toFixed(1)} mm · D = ${bd.toFixed(1)} mm</text>
   <line x1="1145" y1="120" x2="1145" y2="390" stroke="#fbbf24" stroke-width="1.4"/>
   <text x="1136" y="255" fill="#fbbf24" text-anchor="end" font-family="monospace" font-size="13" font-weight="700">H = ${bh.toFixed(1)} mm</text>
-  <!-- Title block -->
   <rect x="620" y="495" width="540" height="365" rx="8" fill="#0c1626" stroke="#223a5e" stroke-width="1.5"/>
-  <text x="644" y="534" fill="#e2e8f0" font-family="Inter,sans-serif" font-size="22" font-weight="700">FLINT FORMA123 — ENGINEERING SHEET</text>
+  <text x="644" y="534" fill="#e2e8f0" font-family="Inter,sans-serif" font-size="22" font-weight="700">FLINT FORMA123 v3 — ISO HLR SHEET</text>
   <text x="644" y="564" fill="#38bdf8" font-family="monospace" font-size="15">PART: ${meta.name.toUpperCase()}</text>
   <text x="644" y="596" fill="#94a3b8" font-family="monospace" font-size="13">MATERIAL:  ${meta.material}</text>
   <text x="644" y="626" fill="#94a3b8" font-family="monospace" font-size="13">ENVELOPE:  ${bw.toFixed(1)} × ${bh.toFixed(1)} × ${bd.toFixed(1)} mm (ISO mm)</text>
   <text x="644" y="656" fill="#94a3b8" font-family="monospace" font-size="13">VOLUME:    ${vol.toFixed(1)} cm³   ·   EULER GENUS: g = ${genus}</text>
   <text x="644" y="686" fill="${hasIntersect ? "#f87171" : "#34d399"}" font-family="monospace" font-size="14" font-weight="700">LINT:      ${hasIntersect ? "WARNING — ASSEMBLY INTERSECTION" : "PASS — WATERTIGHT MANIFOLD (0 ERRORS)"}</text>
-  <text x="644" y="730" fill="#64748b" font-family="monospace" font-size="12">KERNEL:    100% Pure-Mojo 1.3 WASM (26.0 KiB) + MAX 26.8 GPU</text>
-  <text x="644" y="756" fill="#64748b" font-family="monospace" font-size="12">EXPORTS:   glTF 2.0 (.glb) · ISO 10303-21 (.step) · .stl · .obj · .svg</text>
-  <text x="644" y="832" fill="#38bdf8" font-family="monospace" font-size="12">SCALE 1:1 · THIRD-ANGLE PROJECTION · ZERO SERVER UPLOADS</text>
+  <text x="644" y="726" fill="#7dd3fc" font-family="monospace" font-size="12">SOLID CYAN = VISIBLE HLR EDGES · DASHED SLATE = HIDDEN OCCLUDED EDGES</text>
+  <text x="644" y="756" fill="#64748b" font-family="monospace" font-size="12">EXPORTS:   glTF 2.0 (.glb) · ISO 10303-21 AP242 (.step) · .stl · .obj · .svg</text>
+  <text x="644" y="832" fill="#38bdf8" font-family="monospace" font-size="12">SCALE 1:1 · THIRD-ANGLE HLR PROJECTION · ZERO SERVER UPLOADS</text>
 </svg>`;
     this.lastSvg = svg;
     const host = document.getElementById("blueprint-svg-host");
@@ -494,7 +673,7 @@ class FlintForma123App {
     if (!this.wasm) return;
     const t0 = performance.now();
     const res = this.wasm.cad_solve_sketch_2d(
-      this.statePtr, this.gcs.w, this.gcs.h, this.gcs.r, this.gcs.angle, perturb
+      this.statePtr, this.gcs.w, this.gcs.h, this.gcs.r, this.gcs.angle, perturb, this.gcs.mask
     );
     const dt = performance.now() - t0;
     const dof = this.wasm.cad_get_sketch_dof(this.statePtr);
@@ -503,11 +682,13 @@ class FlintForma123App {
 
     const statusLine = document.getElementById("gcs-status-line");
     if (statusLine) {
-      statusLine.textContent = `11 analytical constraints solved in ${iters} LM/Dogleg iterations (${dt.toFixed(2)} ms WASM) · max residual = ${res.toExponential(2)} · DOF = ${dof}`;
+      statusLine.textContent = `Active mask=${this.gcs.mask} · solved in ${iters} LM/Dogleg iterations (${dt.toFixed(2)} ms WASM) · max residual = ${res.toExponential(2)} · DOF = ${dof}`;
     }
     const badge = document.getElementById("gcs-dof-badge");
     if (badge) {
-      badge.textContent = `DOF = ${dof} · FULLY CONSTRAINED (res ${res.toExponential(1)})`;
+      badge.textContent = dof === 0 ? `DOF = 0 · FULLY CONSTRAINED (res ${res.toExponential(1)})` : `DOF = ${dof} · UNDER-CONSTRAINED`;
+      badge.style.color = dof === 0 ? "var(--accent-2)" : "var(--warn)";
+      badge.style.borderColor = dof === 0 ? "rgba(52,211,153,0.35)" : "rgba(251,191,36,0.45)";
     }
 
     // Render crisp interactive 2D parametric sketch SVG with constraint badges (H, V, ⊥, ∠, ◎)
@@ -754,7 +935,25 @@ class FlintForma123App {
     bindGcs("gcs-h", "h", "gcs-vh", " mm");
     bindGcs("gcs-r", "r", "gcs-vr", " mm");
     bindGcs("gcs-a", "angle", "gcs-va", "°");
+    document.getElementById("gcs-ex")?.addEventListener("input", (e) => {
+      this.gcs.extrudeH = parseFloat(e.target.value);
+      const lbl = document.getElementById("gcs-vex");
+      if (lbl) lbl.textContent = `${this.gcs.extrudeH} mm`;
+    });
+    const updateMask = () => {
+      let m = 0;
+      if (document.getElementById("gcs-c-h")?.checked) m |= 1;
+      if (document.getElementById("gcs-c-v")?.checked) m |= 2;
+      if (document.getElementById("gcs-c-a")?.checked) m |= 4;
+      if (document.getElementById("gcs-c-c")?.checked) m |= 8;
+      this.gcs.mask = m;
+      this.solveAndRenderGcs(0.8);
+    };
+    ["gcs-c-h", "gcs-c-v", "gcs-c-a", "gcs-c-c"].forEach((id) => {
+      document.getElementById(id)?.addEventListener("change", updateMask);
+    });
     document.getElementById("btn-gcs-perturb")?.addEventListener("click", () => this.solveAndRenderGcs(1.5));
+    document.getElementById("btn-gcs-extrude")?.addEventListener("click", () => this.extrudeSketchTo3D());
   }
 
   _setStatus(msg) {

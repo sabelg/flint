@@ -1552,6 +1552,14 @@ CORE_TEST_SUITES=(
     test_flint_v6_w4_assets_proc_media
     test_flint_v6_w5_net_gameplay_ui
     test_flint_v6_v34_vertical_slice
+    test_flint_v6_predicates_topo
+    test_flint_v6_nurbs_ssi
+    test_flint_v6_fillet_shell
+    test_flint_v6_gcs_ap242_gpu
+    test_flint_v6_boolean_unified
+    test_flint_v6_feature_tree
+    test_flint_v6_hlr_shapefix_step
+    test_flint_v6_cli_mcp
     test_flint_v11g_studio_hardening
     test_flint_v11g_media_and_ui
     test_e2e

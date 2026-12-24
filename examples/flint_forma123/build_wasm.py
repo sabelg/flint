@@ -38,6 +38,9 @@ EXPORTS = (
     "cad_sketch_pts_ptr",
     "cad_get_sketch_dof",
     "cad_get_sketch_iters",
+    "cad_op_buf_ptr",
+    "cad_exec_program",
+    "cad_extrude_sketch_2d",
 )
 
 
