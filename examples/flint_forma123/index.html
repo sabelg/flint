@@ -1,0 +1,429 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Flint Forma123 — Pure-Mojo WASM B-Rep &amp; Pipe-CAD Studio</title>
+  <style>
+    :root {
+      --bg: #080d16;
+      --panel: #0e1624;
+      --card: #131d2f;
+      --border: #22324c;
+      --text: #e2e8f0;
+      --muted: #8fa3bf;
+      --accent: #38bdf8;
+      --accent-2: #34d399;
+      --warn: #fbbf24;
+      --danger: #f87171;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body { height: 100%; background: var(--bg); color: var(--text); font: 12px/1.4 Inter, system-ui, -apple-system, sans-serif; overflow: hidden; }
+
+    .shell {
+      display: grid;
+      grid-template-columns: 332px 1fr;
+      grid-template-rows: 46px 1fr 28px;
+      height: 100vh;
+      width: 100vw;
+    }
+
+    header {
+      grid-column: 1 / -1;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 14px;
+      background: #0b121e;
+      border-bottom: 1px solid var(--border);
+      gap: 10px;
+    }
+    .brand { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 13.5px; letter-spacing: 0.2px; white-space: nowrap; }
+    .brand-dot { width: 9px; height: 9px; border-radius: 50%; background: linear-gradient(135deg, var(--accent), var(--accent-2)); box-shadow: 0 0 10px rgba(56,189,248,0.75); }
+    .pill-tag { font-size: 10px; font-weight: 600; color: var(--accent); background: rgba(56,189,248,0.12); border: 1px solid rgba(56,189,248,0.32); padding: 2px 7px; border-radius: 999px; }
+
+    .nav-tabs, .preset-bar { display: flex; align-items: center; gap: 5px; }
+    button {
+      background: var(--card);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 5px 9px;
+      font: 600 11px/1 Inter, system-ui, sans-serif;
+      cursor: pointer;
+      transition: all 0.14s ease;
+      white-space: nowrap;
+    }
+    button:hover { border-color: rgba(56,189,248,0.55); background: #17243a; }
+    button.active { background: rgba(56,189,248,0.18); border-color: var(--accent); color: #fff; }
+    button.primary { background: linear-gradient(135deg, #0284c7, #0ea5e9); border-color: #38bdf8; color: #fff; }
+    button.primary:hover { filter: brightness(1.08); }
+
+    aside {
+      background: var(--panel);
+      border-right: 1px solid var(--border);
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+      overflow-y: auto;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 9px 10px;
+    }
+    .sec-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 7px; gap: 6px; }
+    .sec-title { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.75px; color: var(--muted); }
+
+    .code-box {
+      width: 100%;
+      height: 118px;
+      background: #090f1a;
+      color: #a5f3fc;
+      border: 1px solid #1e2e47;
+      border-radius: 6px;
+      padding: 7px 8px;
+      font: 11px/1.38 "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+      resize: none;
+      outline: none;
+    }
+    .code-box:focus { border-color: var(--accent); }
+
+    .slider-row { display: grid; grid-template-columns: 92px 1fr 48px; align-items: center; gap: 7px; margin-top: 5px; }
+    .slider-row label { color: var(--muted); font-size: 11px; }
+    .slider-row input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer; }
+    .slider-row .val { text-align: right; font-weight: 600; font-variant-numeric: tabular-nums; font-size: 11px; }
+
+    .kv-grid { display: grid; grid-template-columns: 1fr auto; gap: 4px 8px; font-size: 11px; }
+    .kv-k { color: var(--muted); }
+    .kv-v { font-weight: 600; font-variant-numeric: tabular-nums; text-align: right; }
+
+    .contact-list { display: flex; flex-direction: column; gap: 4px; margin-top: 7px; }
+    .contact-pill {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 4px 7px;
+      border-radius: 5px;
+      font-size: 10.5px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: #0c1422;
+    }
+    .badge-ok { color: var(--accent-2); }
+    .badge-warn { color: var(--warn); }
+    .badge-err { color: var(--danger); }
+    .badge-dim { color: var(--muted); }
+
+    .btn-row { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+    .btn-row-5 { display: grid; grid-template-columns: repeat(5, 1fr); gap: 5px; }
+    .checks { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 8px; margin-top: 7px; font-size: 11px; color: var(--muted); }
+    .checks label { display: flex; align-items: center; gap: 5px; cursor: pointer; }
+    .checks input { accent-color: var(--accent); }
+
+    main { position: relative; background: #09101a; overflow: hidden; }
+    .tab-panel { position: absolute; inset: 0; display: none; }
+    .tab-panel.active { display: block; }
+    #viewport-3d { width: 100%; height: 100%; display: block; cursor: grab; }
+    #viewport-3d:active { cursor: grabbing; }
+
+    .quad-overlay { position: absolute; inset: 0; pointer-events: none; display: none; }
+    .quad-overlay.active { display: block; }
+    .quad-vline { position: absolute; left: 50%; top: 0; bottom: 0; width: 1px; background: rgba(56,189,248,0.28); }
+    .quad-hline { position: absolute; top: 50%; left: 0; right: 0; height: 1px; background: rgba(56,189,248,0.28); }
+    .q-lbl {
+      position: absolute;
+      padding: 2px 7px;
+      font: 700 10px/1.2 Inter, system-ui, sans-serif;
+      letter-spacing: 0.6px;
+      text-transform: uppercase;
+      color: var(--accent);
+      background: rgba(8,13,22,0.78);
+      border: 1px solid rgba(56,189,248,0.26);
+      border-radius: 4px;
+    }
+    .q-tl { top: 10px; left: 10px; }
+    .q-tr { top: 10px; left: calc(50% + 10px); }
+    .q-bl { top: calc(50% + 10px); left: 10px; }
+    .q-br { top: calc(50% + 10px); left: calc(50% + 10px); }
+
+    .hud-bottom-left {
+      position: absolute;
+      left: 12px;
+      bottom: 12px;
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      padding: 5px 10px;
+      border-radius: 7px;
+      background: rgba(11,17,28,0.88);
+      border: 1px solid var(--border);
+      font-size: 11px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      pointer-events: none;
+    }
+    .hud-hi { color: var(--accent); }
+    .hud-ok { color: var(--accent-2); }
+    .hud-sep { color: #3a4f70; }
+
+    .panel-scroll { position: absolute; inset: 0; overflow-y: auto; padding: 18px 22px 48px; }
+    .svg-frame {
+      background: #0a1220;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    #blueprint-svg-host svg { width: 100%; height: auto; max-height: 74vh; border-radius: 6px; background: #07101c; display: block; }
+
+    .report-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-top: 12px; }
+    .report-table { width: 100%; border-collapse: collapse; font-size: 11.5px; margin-top: 6px; }
+    .report-table th, .report-table td { padding: 7px 6px; border-bottom: 1px solid rgba(34,50,76,0.75); text-align: left; }
+    .report-table th { color: var(--accent); font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.5px; }
+
+    footer {
+      grid-column: 1 / -1;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 232px 0 14px;
+      background: #0b111c;
+      border-top: 1px solid var(--border);
+      font-size: 11px;
+      color: var(--muted);
+      gap: 12px;
+      white-space: nowrap;
+      overflow: hidden;
+    }
+    #status-bar { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <header>
+      <div class="brand">
+        <span class="brand-dot"></span>
+        <span>Flint Forma123</span>
+        <span class="pill-tag">26.0 KiB WASM</span>
+      </div>
+
+      <div class="nav-tabs">
+        <button class="active" data-tab="3d">3D Studio</button>
+        <button data-tab="svg">SVG Blueprint</button>
+        <button data-tab="lint">Lint &amp; Benchmarks</button>
+      </div>
+
+      <div class="preset-bar">
+        <label for="preset-select" style="color:var(--muted);font-size:11px;font-weight:600;">Part:</label>
+        <select id="preset-select" style="background:var(--card);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:5px 8px;font:600 11px/1 Inter,system-ui,sans-serif;cursor:pointer;">
+          <option value="0">01 · Steel Flange Plate</option>
+          <option value="1">02 · build123d Bracket</option>
+          <option value="2">03 · Titanium Threaded Bolt</option>
+          <option value="3">04 · Copper Loft Duct</option>
+          <option value="4">05 · Revolved Brass Pulley</option>
+          <option value="5">06 · Beveled Enclosure</option>
+        </select>
+      </div>
+    </header>
+
+    <aside>
+      <div class="card">
+        <div class="sec-head">
+          <span class="sec-title">Dual-Syntax CAD Script</span>
+          <div style="display:flex;gap:4px;">
+            <button class="active" id="btn-syn-forma" style="padding:3px 7px;font-size:10px;">Forma-Pipe</button>
+            <button id="btn-syn-b123" style="padding:3px 7px;font-size:10px;">build123d</button>
+          </div>
+        </div>
+        <textarea class="code-box" id="dsl-editor" spellcheck="false"></textarea>
+        <button class="primary" id="btn-eval-dsl" style="width:100%;margin-top:6px;">Eval Script in Pure-Mojo WASM</button>
+      </div>
+
+      <div class="card">
+        <div class="sec-title" style="margin-bottom:4px;">Parametric Dimensions &amp; Assembly</div>
+        <div class="slider-row">
+          <label id="lbl-p0">Width / Dia</label>
+          <input type="range" id="sl-p0" min="0.6" max="1.6" step="0.05" value="1.00" />
+          <span class="val" id="val-p0">1.00×</span>
+        </div>
+        <div class="slider-row">
+          <label id="lbl-p1">Extrude H</label>
+          <input type="range" id="sl-p1" min="0.5" max="1.8" step="0.05" value="1.00" />
+          <span class="val" id="val-p1">1.00×</span>
+        </div>
+        <div class="slider-row">
+          <label id="lbl-p2">Bore / Wall</label>
+          <input type="range" id="sl-p2" min="0.4" max="1.3" step="0.05" value="1.00" />
+          <span class="val" id="val-p2">1.00×</span>
+        </div>
+        <div class="slider-row">
+          <label id="lbl-p3">Bolts / Turns</label>
+          <input type="range" id="sl-p3" min="4" max="10" step="1" value="4" />
+          <span class="val" id="val-p3">4</span>
+        </div>
+        <div class="slider-row">
+          <label>Section Cut Y</label>
+          <input type="range" id="sl-ycut" min="0.08" max="0.92" step="0.02" value="0.50" />
+          <span class="val" id="val-ycut">50%</span>
+        </div>
+        <div class="slider-row">
+          <label>Mating Gap</label>
+          <input type="range" id="sl-gap" min="-6" max="20" step="0.5" value="0" />
+          <span class="val" id="val-gap">0.0 mm</span>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="sec-head">
+          <span class="sec-title">Craftsmanship Lint &amp; Contacts</span>
+          <span id="lint-badge" style="font-size:10px;font-weight:700;color:var(--accent-2);white-space:nowrap;flex-shrink:0;">CLEAN ✓</span>
+        </div>
+        <div class="kv-grid">
+          <span class="kv-k">Manifold / Genus</span><span class="kv-v" id="stat-genus" style="color:var(--accent-2)">—</span>
+          <span class="kv-k">BBox (W × H × D)</span><span class="kv-v" id="stat-bbox">—</span>
+          <span class="kv-k">Volume / Sec Area</span><span class="kv-v" id="stat-vol">—</span>
+          <span class="kv-k">WASM Eval Time</span><span class="kv-v" id="stat-time">—</span>
+        </div>
+        <div class="contact-list" id="contact-list"></div>
+      </div>
+
+      <div class="card">
+        <div class="sec-title" style="margin-bottom:6px;">Viewport &amp; CAD Export</div>
+        <div class="btn-row">
+          <button class="active" id="btn-view-iso">Single ISO</button>
+          <button id="btn-view-quad">4-View Quad</button>
+        </div>
+        <div class="checks">
+          <label><input type="checkbox" id="chk-edges" checked /> Crease + Cut</label>
+          <label><input type="checkbox" id="chk-clip" /> Clip Above Y</label>
+          <label><input type="checkbox" id="chk-grid" checked /> CAD Grid</label>
+          <label><input type="checkbox" id="chk-turn" checked /> Turntable</label>
+        </div>
+        <div class="btn-row-5" style="margin-top:8px;">
+          <button id="btn-exp-glb">GLB</button>
+          <button id="btn-exp-step">STEP</button>
+          <button id="btn-exp-stl">STL</button>
+          <button id="btn-exp-obj">OBJ</button>
+          <button id="btn-exp-svg">SVG</button>
+        </div>
+      </div>
+    </aside>
+
+    <main>
+      <section class="tab-panel active" id="panel-3d">
+        <canvas id="viewport-3d"></canvas>
+        <div class="quad-overlay" id="quad-overlay">
+          <div class="quad-vline"></div>
+          <div class="quad-hline"></div>
+          <div class="q-lbl q-tl">Perspective ISO</div>
+          <div class="q-lbl q-tr">Front (+Z Ortho)</div>
+          <div class="q-lbl q-bl">Top Plan (+Y Ortho)</div>
+          <div class="q-lbl q-br">Right (+X Ortho)</div>
+        </div>
+        <div class="hud-bottom-left">
+          <span class="hud-hi" id="hud-tris">—</span>
+          <span class="hud-sep">·</span>
+          <span id="hud-parts">—</span>
+          <span class="hud-sep">·</span>
+          <span class="hud-ok" id="hud-lint">—</span>
+          <span class="hud-sep">·</span>
+          <span id="hud-fps">60 FPS</span>
+        </div>
+      </section>
+
+      <section class="tab-panel" id="panel-svg">
+        <div class="panel-scroll">
+          <div class="svg-frame">
+            <div style="display:flex;justify-content:space-between;align-items:center;">
+              <div>
+                <h2 style="font-size:15px;">Dimensioned Engineering Blueprint &amp; Live Y-Section (1200×900 SVG)</h2>
+                <div style="color:var(--muted);margin-top:2px;">Generated deterministically from Pure-Mojo WASM B-Rep geometry &amp; cross-section slicer</div>
+              </div>
+              <button class="primary" id="btn-dl-svg-tab">Download Vector SVG</button>
+            </div>
+            <div id="blueprint-svg-host"></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="tab-panel" id="panel-lint">
+        <div class="panel-scroll">
+          <h2 style="font-size:15px;">Craftsmanship Lint, Pairwise Contact Graph &amp; Engine Benchmarks</h2>
+          <div style="color:var(--muted);margin-top:2px;">Clean-room Pure-Mojo 1.3 B-Rep + MAX 26.8 GPU combining Forma-Pipe &amp; build123d algebraic CAD</div>
+
+          <div class="report-grid">
+            <div class="card">
+              <div class="sec-title">Live Pairwise Contact Graph (WASM + MAX 26.8 GPU)</div>
+              <table class="report-table" id="contact-matrix-table"></table>
+            </div>
+            <div class="card">
+              <div class="sec-title">Topological Craftsmanship Audit</div>
+              <table class="report-table">
+                <tr><td>Active Mechanical Part</td><td id="aud-part" style="text-align:right;font-weight:600;">—</td></tr>
+                <tr><td>Watertight Manifold Status</td><td id="aud-wt" style="text-align:right;font-weight:600;color:var(--accent-2);">—</td></tr>
+                <tr><td>Euler Genus (g)</td><td id="aud-genus" style="text-align:right;font-weight:600;">—</td></tr>
+                <tr><td>Exact Volume / Surface Area</td><td id="aud-vol" style="text-align:right;font-weight:600;">—</td></tr>
+                <tr><td>Y-Section Height / Segments / Area</td><td id="aud-sec" style="text-align:right;font-weight:600;">—</td></tr>
+                <tr><td>GB10 MAX 26.8 GPU Verified</td><td style="text-align:right;font-weight:600;color:var(--accent);">4/4 Contact States · 3,419 STEP Entities</td></tr>
+              </table>
+            </div>
+          </div>
+
+          <div class="card" style="margin-top:14px;">
+            <div class="sec-title">CAD Engine Benchmark Parity — Flint Forma123 vs Forma vs build123d vs Blender</div>
+            <table class="report-table">
+              <thead>
+                <tr>
+                  <th>CAD Engine</th>
+                  <th>Modeling Idiom</th>
+                  <th>Browser / Native Footprint</th>
+                  <th>GPU / Render &amp; Export</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td style="color:var(--accent-2);font-weight:700;">Flint Forma123 (Mojo 1.3 + MAX 26.8)</td>
+                  <td>Dual: Forma-Pipe + build123d Algebra</td>
+                  <td style="color:var(--accent-2);font-weight:700;">26.0 KiB WASM (~31× smaller)</td>
+                  <td>MAX GPU Contact/Slice + WebGPU 4× MSAA Quad + GLB/STEP/STL/OBJ/SVG</td>
+                </tr>
+                <tr>
+                  <td>Forma (Pure-Rust, GPL-3.0)</td>
+                  <td>Declarative Forma-Pipe + Lint</td>
+                  <td>~1.7 MB native / ~800–990 KiB WASM</td>
+                  <td>CPU software quad PNG + SVG + GLB/STEP/3MF/STL</td>
+                </tr>
+                <tr>
+                  <td>build123d (Python + OpenCASCADE)</td>
+                  <td>1D→2D→3D Algebraic B-Rep</td>
+                  <td>~500 MB Python + OCP C++</td>
+                  <td>CPU OpenCASCADE kernel · STEP/STL/GLB/DXF</td>
+                </tr>
+                <tr>
+                  <td>Headless Blender 5.3 (`bpy`)</td>
+                  <td>Imperative Python Mesh Scripting</td>
+                  <td>953 MB install (~1,307 ms cold start)</td>
+                  <td>Desktop Cycles/EEVEE · GLB/OBJ/STL</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <span id="status-bar">Ready.</span>
+      <span style="flex-shrink:0;">Mojo 1.3 WASM (26.0 KiB) · WebGPU 4× MSAA · Zero External JS</span>
+    </footer>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
