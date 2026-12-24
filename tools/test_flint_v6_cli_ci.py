@@ -849,7 +849,8 @@ class TestFlintV6PublishAndTemplates(unittest.TestCase):
         self.assertIn("_parse_impacted_lab_tokens", gv_src)
         self.assertIn("checked == 0 perf metrics", gv_src)
         ci_sh_src = (TOOLS / "ci.sh").read_text(encoding="utf-8")
-        self.assertIn("lab render --fast", ci_sh_src)
+        self.assertIn('if [[ "$_lname" == "render" ]]', ci_sh_src)
+        self.assertIn('bash tools/flint.sh lab "$_lname"', ci_sh_src)
         self.assertIn("VK_ICD_FILENAMES", ci_sh_src)
 
         # 2. Real C-ABI `libflint_engine.so` exports & strict `pkg-cache --verify` in tools/flint.sh
@@ -996,10 +997,11 @@ class TestFlintV6PublishAndTemplates(unittest.TestCase):
                 self.assertGreater(len(buf.raw[:slen].decode("utf-8", "replace").strip()), 0)
                 self.assertTrue((ROOT / "build" / ".flint_engine_shim" / "flint_engine_shim.mojo").is_file())
 
-        # 2. Parallel `FLINT_CI_JOBS` lab execution in `tools/ci.sh --pr-fast`
+        # 2. Build labs in parallel, then time them in isolation.
         ci_sh_src = (TOOLS / "ci.sh").read_text(encoding="utf-8")
         self.assertIn("FLINT_CI_JOBS", ci_sh_src)
         self.assertIn("_lab_pids", ci_sh_src)
+        self.assertLess(ci_sh_src.index('wait "$_lpid"'), ci_sh_src.index('bash tools/flint.sh lab "$_lname"'))
         self.assertIn("wait -n", ci_sh_src)
         self.assertIn("FAIL lab_${_lname}", ci_sh_src)
 
