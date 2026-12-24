@@ -42,9 +42,11 @@ EXPORTS = (
     "cad_exec_program",
     "cad_extrude_sketch_2d",
     "cad_set_feature_opts",
+    "cad_set_feature_state",
     "cad_drag_sketch_pt",
     "cad_step_tri_buf_ptr",
     "cad_load_step_tris",
+    "cad_load_step_tris_scaled",
 )
 
 

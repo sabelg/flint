@@ -165,10 +165,10 @@ const LIVE_APPS = [
     name: "Flint Forma123",
     url: "https://flint-forma123.netlify.app",
     tag: "B-Rep · NURBS · GCS · MCP",
-    wasm: "39.8 KiB",
-    bundle: "144.5 KiB",
-    gpu: "Chained & T-Pipe NURBS Bool · G2 4.37e-28% · 4 GPU",
-    desc: "Full Pure-Mojo OpenCASCADE-parity CAD studio: live custom AST Forma-Pipe & build123d compiler, draggable 2D Sketch-to-3D GCS solver, FeatureTree Rollback + Draft 5°, client-side .STEP AP242 importer, chained & T-pipe curved B-Rep booleans, Class-A G2 fillets + Gregory corners, ISO HLR blueprints, 4-Tool MCP server & CLI.",
+    wasm: "43.6 KiB",
+    bundle: "192.6 KiB",
+    gpu: "All-Pair Curved Bool · GPU Orient3D + Fillet · AP242 Solid",
+    desc: "Full Pure-Mojo OpenCASCADE-parity CAD studio v5: dual Forma-Pipe & build123d AST compiler with variables/named on(), 3D picking/ruler/exploded assembly, continuous 2D GCS handle drag + numeric dims, 9-preset FeatureTree + exact Draft 5°, curved .STEP importer, silhouette HLR SVG, 10-cmd CLI & hardened 4-Tool MCP.",
     skill: "flint-3d-modeling",
   },
 ];
@@ -207,7 +207,7 @@ const BENCHMARKS = [
   { sys: "Flint Physika", kernel: "physika_gpu.mojo (Rigid + Fracture + Cloth + PBF)", metric: "3,840 elements · 30f GPU bake", parity: "0 pen/esc/mis · fluid err 0.0 m", wasm: "34.7 KiB", url: "https://flint-physika.netlify.app" },
   { sys: "Flint FLiTo", kernel: "flito_gpu.mojo (1/4-Step Flow + 3DGS + 32³ SDF)", metric: "2,048 tokens → 8,192 3DGS + 32³ SDF", parity: "1/4-step 0.0 err · op_ok 1.0", wasm: "24.2 KiB", url: "https://flint-flito.netlify.app" },
   { sys: "Flint Scene-Anything", kernel: "scene_anything_gpu.mojo (Tri + Plane + EV)", metric: "1,024 feats · 4,096 photo px", parity: "0.008 cm scale · 0 cls/EV err", wasm: "24.9 KiB", url: "https://flint-scene-anything.netlify.app" },
-  { sys: "Flint Forma123 v6", kernel: "brep_boolean_v6 + feature_tree + hlr + gpu", metric: "Chained & T-Pipe Bool · G2 4.37e-28% · CAx-IF STEP", parity: "0 open/nm · 8/8 CI suites · 4/4 GPU · 4-Tool MCP", wasm: "39.8 KiB", url: "https://flint-forma123.netlify.app" },
+  { sys: "Flint Forma123 v6", kernel: "brep_boolean_v6 + feature_tree + step_ap242 + gpu", metric: "All-Pair Bool · Bore G2 Fillet + Chamfer · AP242 Solid", parity: "0 open/nm · 8/8 CI + MCP · GPU Bool/Fillet · 10-cmd CLI", wasm: "43.6 KiB", url: "https://flint-forma123.netlify.app" },
 ];
 
 class FlintSkillsHub {

@@ -32,7 +32,7 @@ Pipeline:
 """
 
 from std.collections import List
-from std.math import abs, atan2, ceil, cos, max, min, sin, sqrt
+from std.math import abs, atan2, ceil, cos, log, max, min, sin, sqrt
 
 from flint.procedural.brep import (
     SURFACE_CONE,
@@ -50,7 +50,10 @@ from flint.procedural.brep_predicates import (
     ray_tri_intersect_sos,
 )
 from flint.procedural.brep_topo import CommonBlock, PaveBlock, TopoBRep
-from flint.procedural.cad_nurbs_gpu import broadphase_aabb_pairs_gpu
+from flint.procedural.cad_nurbs_gpu import (
+    broadphase_aabb_pairs_gpu,
+    orient3d_exact_batch_gpu,
+)
 from flint.procedural.geom_kernel import (
     GEOM_HALF_PI,
     GEOM_PI,
@@ -80,7 +83,9 @@ from flint.procedural.geom_kernel import (
     wrap_angle_tau,
 )
 from flint.procedural.ssi_solver import (
+    SSI_CURVE_HYPERBOLA,
     SSI_CURVE_LINE,
+    SSI_CURVE_PARABOLA,
     SSICurve3D,
     SSIResult,
     intersect_analytic_surfaces,
@@ -219,6 +224,8 @@ struct TrimmedBRepSolid(Copyable, Movable):
     var aabb_min: Vec3d
     var aabb_max: Vec3d
     var topo: TopoBRep
+    var face_tags: List[Int32]
+    var face_origins: List[String]
 
     def __init__(out self):
         self.faces = List[TrimmedFace]()
@@ -228,6 +235,8 @@ struct TrimmedBRepSolid(Copyable, Movable):
         self.aabb_min = Vec3d(0.0, 0.0, 0.0)
         self.aabb_max = Vec3d(0.0, 0.0, 0.0)
         self.topo = TopoBRep()
+        self.face_tags = List[Int32]()
+        self.face_origins = List[String]()
 
     def __init__(out self, *, copy: Self):
         self.faces = copy.faces.copy()
@@ -237,6 +246,17 @@ struct TrimmedBRepSolid(Copyable, Movable):
         self.aabb_min = copy.aabb_min
         self.aabb_max = copy.aabb_max
         self.topo = copy.topo.copy()
+        self.face_tags = copy.face_tags.copy()
+        self.face_origins = copy.face_origins.copy()
+
+    def ensure_face_metadata(mut self, prefix: String = "face"):
+        """Ensure `face_tags` and `face_origins` match `len(self.faces)`."""
+        while len(self.face_tags) < len(self.faces):
+            var idx = len(self.face_tags)
+            self.face_tags.append(Int32(idx))
+        while len(self.face_origins) < len(self.faces):
+            var idx = len(self.face_origins)
+            self.face_origins.append(prefix + ":" + String(idx))
 
     def add_vertex(mut self, p: Vec3d, tol: Float64 = 1.0e-7) -> Int:
         var tol2 = tol * tol
@@ -401,14 +421,23 @@ def _project_point_nurbs(surf: NurbsSurface3D, p: Vec3d) -> Vec2d:
 
 
 def _project_point_on_face(
-    face: TrimmedFace, p: Vec3d, u_lo: Float64, u_hi: Float64
+    face: TrimmedFace,
+    p: Vec3d,
+    u_lo: Float64,
+    u_hi: Float64,
+    v_lo: Float64 = -1.0e30,
+    v_hi: Float64 = 1.0e30,
 ) -> Vec2d:
     if face.use_nurbs:
         return _project_point_nurbs(face.nurbs_surf, p)
     var uv = face.analytic_surf.project(p)
     var k = face.analytic_surf.kind
     if k == SURFACE_CYLINDER or k == SURFACE_SPHERE or k == SURFACE_CONE or k == SURFACE_TORUS:
-        uv = Vec2d(_unwrap_u_to_range(uv.u, u_lo, u_hi), uv.v)
+        var u_u = _unwrap_u_to_range(uv.u, u_lo, u_hi)
+        var v_u = uv.v
+        if k == SURFACE_TORUS and v_lo > -1.0e20:
+            v_u = _unwrap_u_to_range(uv.v, v_lo, v_hi)
+        uv = Vec2d(u_u, v_u)
     return uv
 
 
@@ -483,6 +512,8 @@ def _fit_pcurve_for_curve_3d(
     u_lo: Float64,
     u_hi: Float64,
     n_samples: Int = 25,
+    v_lo: Float64 = -1.0e30,
+    v_hi: Float64 = 1.0e30,
 ) -> PCurve2D:
     """Fit a same-parameter `PCurve2D` on `face` matching `curve_3d` over its exact domain."""
     var dom = curve_3d.domain()
@@ -504,12 +535,16 @@ def _fit_pcurve_for_curve_3d(
         face.analytic_surf.kind == SURFACE_CYLINDER
         or face.analytic_surf.kind == SURFACE_SPHERE
         or face.analytic_surf.kind == SURFACE_CONE
+        or face.analytic_surf.kind == SURFACE_TORUS
+    )
+    var is_periodic_v = (not face.use_nurbs) and (
+        face.analytic_surf.kind == SURFACE_TORUS
     )
     for i in range(m):
         var frac = Float64(i) / Float64(m - 1)
         var t = dom.u + (dom.v - dom.u) * frac
         var p3 = curve_3d.eval_point(t)
-        var uv = _project_point_on_face(face, p3, u_lo, u_hi)
+        var uv = _project_point_on_face(face, p3, u_lo, u_hi, v_lo, v_hi)
         if i > 0 and is_periodic_u:
             # Maintain continuous unwrapped u along the curve
             var prev_u = pts[i - 1].u
@@ -517,10 +552,16 @@ def _fit_pcurve_for_curve_3d(
                 uv.u -= GEOM_TAU
             while uv.u - prev_u < -GEOM_PI:
                 uv.u += GEOM_TAU
+        if i > 0 and is_periodic_v:
+            var prev_v = pts[i - 1].v
+            while uv.v - prev_v > GEOM_PI:
+                uv.v -= GEOM_TAU
+            while uv.v - prev_v < -GEOM_PI:
+                uv.v += GEOM_TAU
         pts.append(uv)
         params.append(t)
 
-    # Ensure unwrapped periodic curve midpoint lands inside [u_lo, u_hi]
+    # Ensure unwrapped periodic curve midpoint lands inside [u_lo, u_hi] (and [v_lo, v_hi] for Torus)
     if is_periodic_u and m > 0:
         var mid_u = pts[m // 2].u
         var shift = 0.0
@@ -531,6 +572,17 @@ def _fit_pcurve_for_curve_3d(
         if shift != 0.0:
             for i in range(m):
                 pts[i] = Vec2d(pts[i].u + shift, pts[i].v)
+
+    if is_periodic_v and m > 0 and v_lo > -1.0e20:
+        var mid_v = pts[m // 2].v
+        var shift_v = 0.0
+        if mid_v < v_lo - 1.0e-4 and mid_v + GEOM_TAU <= v_hi + 1.0e-4:
+            shift_v = GEOM_TAU
+        elif mid_v > v_hi + 1.0e-4 and mid_v - GEOM_TAU >= v_lo - 1.0e-4:
+            shift_v = -GEOM_TAU
+        if shift_v != 0.0:
+            for i in range(m):
+                pts[i] = Vec2d(pts[i].u, pts[i].v + shift_v)
 
     return PCurve2D(_fit_nurbs_curve_2d(pts, params), dom.u, dom.v)
 
@@ -619,6 +671,57 @@ def _analytic_face_to_nurbs(face: TrimmedFace) -> NurbsSurface3D:
                 var cv_pt = arc_v.ctrl_pts[j].to_vec3d()
                 var wv = arc_v.ctrl_pts[j].w
                 var p = O + (X * (cu_pt.x * cv_pt.x) + Y * (cu_pt.y * cv_pt.x) + Z * cv_pt.y) * R
+                cpts.append(Vec4d.from_point_weight(p, wu * wv))
+        return NurbsSurface3D(
+            arc_u.degree, arc_v.degree, arc_u.knots, arc_v.knots, nu, nv, cpts
+        )
+
+    if s.kind == SURFACE_CONE:
+        var arc_u = NurbsCurve3D.make_circle_arc(Frame3d.identity(), 1.0, u0, u1)
+        var nu = len(arc_u.ctrl_pts)
+        var kv = make_clamped_uniform_knots(2, 1)
+        var ca = cos(s.half_angle)
+        var sa = sin(s.half_angle)
+        var r0 = s.radius + v0 * sa
+        var r1 = s.radius + v1 * sa
+        var z0 = v0 * ca
+        var z1 = v1 * ca
+        var O = s.frame.origin
+        var X = s.frame.x_dir
+        var Y = s.frame.y_dir
+        var Z = s.frame.z_dir
+        var cpts = List[Vec4d]()
+        for i in range(nu):
+            var cu_pt = arc_u.ctrl_pts[i].to_vec3d()
+            var wu = arc_u.ctrl_pts[i].w
+            var er = X * cu_pt.x + Y * cu_pt.y
+            var p0 = O + er * r0 + Z * z0
+            var p1 = O + er * r1 + Z * z1
+            cpts.append(Vec4d.from_point_weight(p0, wu))
+            cpts.append(Vec4d.from_point_weight(p1, wu))
+        return NurbsSurface3D(arc_u.degree, 1, arc_u.knots, kv, nu, 2, cpts)
+
+    if s.kind == SURFACE_TORUS:
+        var arc_u = NurbsCurve3D.make_circle_arc(Frame3d.identity(), 1.0, u0, u1)
+        var arc_v = NurbsCurve3D.make_circle_arc(Frame3d.identity(), 1.0, v0, v1)
+        var nu = len(arc_u.ctrl_pts)
+        var nv = len(arc_v.ctrl_pts)
+        var cpts = List[Vec4d]()
+        var O = s.frame.origin
+        var X = s.frame.x_dir
+        var Y = s.frame.y_dir
+        var Z = s.frame.z_dir
+        var R = s.radius
+        var r = s.minor_radius
+        for i in range(nu):
+            var cu_pt = arc_u.ctrl_pts[i].to_vec3d()
+            var wu = arc_u.ctrl_pts[i].w
+            var er = X * cu_pt.x + Y * cu_pt.y
+            for j in range(nv):
+                var cv_pt = arc_v.ctrl_pts[j].to_vec3d()
+                var wv = arc_v.ctrl_pts[j].w
+                var rho = R + r * cv_pt.x
+                var p = O + er * rho + Z * (r * cv_pt.y)
                 cpts.append(Vec4d.from_point_weight(p, wu * wv))
         return NurbsSurface3D(
             arc_u.degree, arc_v.degree, arc_u.knots, arc_v.knots, nu, nv, cpts
@@ -761,6 +864,12 @@ def make_trimmed_box(min_pt: Vec3d, max_pt: Vec3d) -> TrimmedBRepSolid:
     solid.faces.append(f_py^)
     solid.faces.append(f_nx^)
     solid.faces.append(f_px^)
+    solid.face_tags.append(Int32(0)); solid.face_origins.append("box:-z")
+    solid.face_tags.append(Int32(1)); solid.face_origins.append("box:+z")
+    solid.face_tags.append(Int32(2)); solid.face_origins.append("box:-y")
+    solid.face_tags.append(Int32(3)); solid.face_origins.append("box:+y")
+    solid.face_tags.append(Int32(4)); solid.face_origins.append("box:-x")
+    solid.face_tags.append(Int32(5)); solid.face_origins.append("box:+x")
     solid.recompute_aabbs()
     return solid^
 
@@ -836,6 +945,10 @@ def make_trimmed_cylinder(
     solid.faces.append(f_c1^)
     solid.faces.append(f_top^)
     solid.faces.append(f_bot^)
+    solid.face_tags.append(Int32(0)); solid.face_origins.append("cyl:wall0")
+    solid.face_tags.append(Int32(1)); solid.face_origins.append("cyl:wall1")
+    solid.face_tags.append(Int32(2)); solid.face_origins.append("cyl:top")
+    solid.face_tags.append(Int32(3)); solid.face_origins.append("cyl:bot")
     solid.recompute_aabbs()
     return solid^
 
@@ -883,6 +996,8 @@ def make_trimmed_sphere(center: Vec3d, radius: Float64) -> TrimmedBRepSolid:
         loop.add_coedge(CoEdge(e_left, c_left, _fit_pcurve_for_curve_3d(face, c_left, u0, u1), False))
         face.set_outer_loop(loop)
         solid.faces.append(face^)
+        solid.face_tags.append(Int32(k))
+        solid.face_origins.append("sphere:lune" + String(k))
 
     solid.recompute_aabbs()
     return solid^
@@ -1045,6 +1160,1168 @@ def make_trimmed_nurbs_slab(
     solid.faces.append(f_w1^)
     solid.faces.append(f_w2^)
     solid.faces.append(f_w3^)
+    solid.face_tags.append(Int32(0)); solid.face_origins.append("slab:bot")
+    solid.face_tags.append(Int32(1)); solid.face_origins.append("slab:top_nurbs")
+    solid.face_tags.append(Int32(2)); solid.face_origins.append("slab:wall0")
+    solid.face_tags.append(Int32(3)); solid.face_origins.append("slab:wall1")
+    solid.face_tags.append(Int32(4)); solid.face_origins.append("slab:wall2")
+    solid.face_tags.append(Int32(5)); solid.face_origins.append("slab:wall3")
+    solid.recompute_aabbs()
+    return solid^
+
+
+# ============================================================================
+# 3b. Rigid SE(3) Transforms, Cone/Torus Primitives & Constructive Builders
+# ============================================================================
+
+
+@always_inline
+def _mat3_mul_vec(r: Array[Float64, 9], v: Vec3d) -> Vec3d:
+    return Vec3d(
+        r[0] * v.x + r[1] * v.y + r[2] * v.z,
+        r[3] * v.x + r[4] * v.y + r[5] * v.z,
+        r[6] * v.x + r[7] * v.y + r[8] * v.z,
+    )
+
+
+def make_rotation_matrix_euler(
+    rx: Float64, ry: Float64, rz: Float64
+) -> Array[Float64, 9]:
+    """Build 3x3 row-major rotation matrix `R = Rz(rz) * Ry(ry) * Rx(rx)`."""
+    var cx = cos(rx); var sx = sin(rx)
+    var cy = cos(ry); var sy = sin(ry)
+    var cz = cos(rz); var sz = sin(rz)
+    var m = Array[Float64, 9](fill=0.0)
+    m[0] = cz * cy
+    m[1] = cz * sy * sx - sz * cx
+    m[2] = cz * sy * cx + sz * sx
+    m[3] = sz * cy
+    m[4] = sz * sy * sx + cz * cx
+    m[5] = sz * sy * cx - cz * sx
+    m[6] = -sy
+    m[7] = cy * sx
+    m[8] = cy * cx
+    return m^
+
+
+def make_rotation_matrix_axis_angle(
+    axis: Vec3d, angle_rad: Float64
+) -> Array[Float64, 9]:
+    """Rodrigues 3x3 row-major rotation matrix about unit `axis` by `angle_rad`."""
+    var u = vec3d_normalize(axis)
+    var c = cos(angle_rad)
+    var s = sin(angle_rad)
+    var t = 1.0 - c
+    var m = Array[Float64, 9](fill=0.0)
+    m[0] = t * u.x * u.x + c
+    m[1] = t * u.x * u.y - s * u.z
+    m[2] = t * u.x * u.z + s * u.y
+    m[3] = t * u.x * u.y + s * u.z
+    m[4] = t * u.y * u.y + c
+    m[5] = t * u.y * u.z - s * u.x
+    m[6] = t * u.x * u.z - s * u.y
+    m[7] = t * u.y * u.z + s * u.x
+    m[8] = t * u.z * u.z + c
+    return m^
+
+
+def _transform_nurbs_curve_3d(
+    curve: NurbsCurve3D, rot_mat3: Array[Float64, 9], t_vec: Vec3d
+) -> NurbsCurve3D:
+    var cpts = List[Vec4d]()
+    for i in range(len(curve.ctrl_pts)):
+        var cp = curve.ctrl_pts[i]
+        var p = _mat3_mul_vec(rot_mat3, cp.to_vec3d()) + t_vec
+        cpts.append(Vec4d.from_point_weight(p, cp.w))
+    return NurbsCurve3D(curve.degree, curve.knots, cpts)
+
+
+def _transform_nurbs_surface_3d(
+    surf: NurbsSurface3D, rot_mat3: Array[Float64, 9], t_vec: Vec3d
+) -> NurbsSurface3D:
+    var cpts = List[Vec4d]()
+    for i in range(len(surf.ctrl_pts)):
+        var cp = surf.ctrl_pts[i]
+        var p = _mat3_mul_vec(rot_mat3, cp.to_vec3d()) + t_vec
+        cpts.append(Vec4d.from_point_weight(p, cp.w))
+    return NurbsSurface3D(
+        surf.deg_u,
+        surf.deg_v,
+        surf.knots_u,
+        surf.knots_v,
+        surf.num_u,
+        surf.num_v,
+        cpts,
+    )
+
+
+def _transform_frame_3d(
+    fr: Frame3d, rot_mat3: Array[Float64, 9], t_vec: Vec3d
+) -> Frame3d:
+    return Frame3d(
+        _mat3_mul_vec(rot_mat3, fr.origin) + t_vec,
+        _mat3_mul_vec(rot_mat3, fr.x_dir),
+        _mat3_mul_vec(rot_mat3, fr.y_dir),
+        _mat3_mul_vec(rot_mat3, fr.z_dir),
+    )
+
+
+def transform_trimmed_solid(
+    solid: TrimmedBRepSolid,
+    rot_mat3: Array[Float64, 9],
+    tx: Float64 = 0.0,
+    ty: Float64 = 0.0,
+    tz: Float64 = 0.0,
+) -> TrimmedBRepSolid:
+    """Apply an exact rigid SE(3) transform `p' = rot_mat3 * p + (tx, ty, tz)` to `solid`.
+
+    Transforms all vertices, 3D edge curves, analytic frames (planes, cylinders, spheres,
+    cones, tori), NURBS control points, and coedge 3D curves while keeping UV parameterizations
+    and persistent T-Naming metadata invariant.
+    """
+    var res = TrimmedBRepSolid()
+    var t_vec = Vec3d(tx, ty, tz)
+
+    for vi in range(len(solid.vertices)):
+        res.vertices.append(_mat3_mul_vec(rot_mat3, solid.vertices[vi]) + t_vec)
+
+    for ei in range(len(solid.edges)):
+        var e = solid.edges[ei].copy()
+        var c3_t = _transform_nurbs_curve_3d(e.curve_3d, rot_mat3, t_vec)
+        res.edges.append(TopoCurveEdge(e.edge_id, e.v0, e.v1, c3_t, e.is_degenerate))
+
+    for fi in range(len(solid.faces)):
+        var f = solid.faces[fi].copy()
+        if f.use_nurbs:
+            f.nurbs_surf = _transform_nurbs_surface_3d(f.nurbs_surf, rot_mat3, t_vec)
+        else:
+            f.analytic_surf.frame = _transform_frame_3d(f.analytic_surf.frame, rot_mat3, t_vec)
+        for ci in range(len(f.outer_loop.coedges)):
+            f.outer_loop.coedges[ci].curve_3d = _transform_nurbs_curve_3d(
+                f.outer_loop.coedges[ci].curve_3d, rot_mat3, t_vec
+            )
+        for hi in range(len(f.inner_loops)):
+            for ci in range(len(f.inner_loops[hi].coedges)):
+                f.inner_loops[hi].coedges[ci].curve_3d = _transform_nurbs_curve_3d(
+                    f.inner_loops[hi].coedges[ci].curve_3d, rot_mat3, t_vec
+                )
+        res.faces.append(f^)
+
+    res.face_tags = solid.face_tags.copy()
+    res.face_origins = solid.face_origins.copy()
+    res.ensure_face_metadata("xform")
+    res.recompute_aabbs()
+    return res^
+
+
+def translate_trimmed_solid(
+    solid: TrimmedBRepSolid, delta: Vec3d
+) -> TrimmedBRepSolid:
+    """Translate `solid` by `delta`."""
+    var eye = Array[Float64, 9](fill=0.0)
+    eye[0] = 1.0
+    eye[4] = 1.0
+    eye[8] = 1.0
+    return transform_trimmed_solid(solid, eye, delta.x, delta.y, delta.z)
+
+
+def rotate_trimmed_solid(
+    solid: TrimmedBRepSolid,
+    axis: Vec3d,
+    angle_rad: Float64,
+    pivot: Vec3d = Vec3d(0.0, 0.0, 0.0),
+) -> TrimmedBRepSolid:
+    """Rotate `solid` about `(pivot, axis)` by `angle_rad`."""
+    var R = make_rotation_matrix_axis_angle(axis, angle_rad)
+    var t = pivot - _mat3_mul_vec(R, pivot)
+    return transform_trimmed_solid(solid, R, t.x, t.y, t.z)
+
+
+def make_trimmed_cone(
+    origin: Vec3d,
+    axis: Vec3d,
+    bottom_radius: Float64,
+    height: Float64,
+    top_radius: Float64 = 0.0,
+) -> TrimmedBRepSolid:
+    """Construct a watertight exact analytic cone or truncated frustum `TrimmedBRepSolid`."""
+    if abs(bottom_radius - top_radius) <= 1.0e-12:
+        return make_trimmed_cylinder(origin, axis, bottom_radius, height)
+
+    var ax = vec3d_normalize(axis)
+    if top_radius > bottom_radius:
+        return make_trimmed_cone(
+            origin + ax * height, vec3d_neg(ax), top_radius, height, bottom_radius
+        )
+
+    var solid = TrimmedBRepSolid()
+    var dr = bottom_radius - top_radius
+    var slant = sqrt(dr * dr + height * height)
+    var half_angle = atan2(dr, height)
+    # Orient cone axis downward (-ax) from top center so radius grows from top_radius -> bottom_radius
+    var top_center = origin + ax * height
+    var cone = AnalyticSurf3D.make_cone(top_center, vec3d_neg(ax), top_radius, half_angle)
+    var fr = cone.frame  # fr.z_dir == -ax, v = 0 at top, v = slant at bottom
+
+    var fr_bot = Frame3d(origin, fr.x_dir, fr.y_dir, fr.z_dir)  # outward normal = -ax = fr.z_dir
+    var vb0 = solid.add_vertex(cone.eval_point(0.0, slant))
+    var vb1 = solid.add_vertex(cone.eval_point(GEOM_PI, slant))
+    var eb0_c = NurbsCurve3D.make_circle_arc(fr_bot, bottom_radius, 0.0, GEOM_PI)
+    var eb1_c = NurbsCurve3D.make_circle_arc(fr_bot, bottom_radius, GEOM_PI, GEOM_TAU)
+    var eb0 = solid.add_edge(vb0, vb1, eb0_c)
+    var eb1 = solid.add_edge(vb1, vb0, eb1_c)
+
+    if top_radius <= 1.0e-12:
+        # Pointed cone with exact degenerate apex edges (3 faces: 2 half-cones + bottom disk)
+        var v_apex = solid.add_vertex(top_center)
+        var es0_c = NurbsCurve3D.make_line(solid.vertices[v_apex], solid.vertices[vb0])
+        var es1_c = NurbsCurve3D.make_line(solid.vertices[v_apex], solid.vertices[vb1])
+        var es0 = solid.add_edge(v_apex, vb0, es0_c)
+        var es1 = solid.add_edge(v_apex, vb1, es1_c)
+        var ap_c = NurbsCurve3D.make_line(solid.vertices[v_apex], solid.vertices[v_apex])
+        var e_ap0 = solid.add_edge(v_apex, v_apex, ap_c, True)
+        var e_ap1 = solid.add_edge(v_apex, v_apex, ap_c, True)
+
+        # Half-cone 0: u in [0, pi], v in [0, slant]
+        var f_c0 = TrimmedFace(cone, True)
+        var l_c0 = UVLoop(True)
+        l_c0.add_coedge(CoEdge(e_ap0, ap_c, PCurve2D(NurbsCurve2D.make_line(Vec2d(0.0, 0.0), Vec2d(GEOM_PI, 0.0)), 0.0, 1.0), True))
+        l_c0.add_coedge(CoEdge(es1, es1_c, PCurve2D(NurbsCurve2D.make_line(Vec2d(GEOM_PI, 0.0), Vec2d(GEOM_PI, slant)), 0.0, 1.0), True))
+        l_c0.add_coedge(CoEdge(eb0, eb0_c, _fit_pcurve_for_curve_3d(f_c0, eb0_c, 0.0, GEOM_PI), False))
+        l_c0.add_coedge(CoEdge(es0, es0_c, PCurve2D(NurbsCurve2D.make_line(Vec2d(0.0, 0.0), Vec2d(0.0, slant)), 0.0, 1.0), False))
+        f_c0.set_outer_loop(l_c0)
+
+        # Half-cone 1: u in [pi, 2*pi], v in [0, slant]
+        var f_c1 = TrimmedFace(cone, True)
+        var l_c1 = UVLoop(True)
+        l_c1.add_coedge(CoEdge(e_ap1, ap_c, PCurve2D(NurbsCurve2D.make_line(Vec2d(GEOM_PI, 0.0), Vec2d(GEOM_TAU, 0.0)), 0.0, 1.0), True))
+        l_c1.add_coedge(CoEdge(es0, es0_c, PCurve2D(NurbsCurve2D.make_line(Vec2d(GEOM_TAU, 0.0), Vec2d(GEOM_TAU, slant)), 0.0, 1.0), True))
+        l_c1.add_coedge(CoEdge(eb1, eb1_c, _fit_pcurve_for_curve_3d(f_c1, eb1_c, GEOM_PI, GEOM_TAU), False))
+        l_c1.add_coedge(CoEdge(es1, es1_c, PCurve2D(NurbsCurve2D.make_line(Vec2d(GEOM_PI, 0.0), Vec2d(GEOM_PI, slant)), 0.0, 1.0), False))
+        f_c1.set_outer_loop(l_c1)
+
+        # Bottom circular planar cap (outward = -ax = fr.z_dir)
+        var s_bot = AnalyticSurf3D.make_plane_frame(fr_bot)
+        var f_bot = TrimmedFace(s_bot, True)
+        var l_bot = UVLoop(True)
+        l_bot.add_coedge(CoEdge(eb0, eb0_c, PCurve2D(NurbsCurve2D.make_circle_arc(Vec2d(0.0, 0.0), bottom_radius, 0.0, GEOM_PI), 0.0, 1.0), True))
+        l_bot.add_coedge(CoEdge(eb1, eb1_c, PCurve2D(NurbsCurve2D.make_circle_arc(Vec2d(0.0, 0.0), bottom_radius, GEOM_PI, GEOM_TAU), 0.0, 1.0), True))
+        f_bot.set_outer_loop(l_bot)
+
+        solid.faces.append(f_c0^)
+        solid.faces.append(f_c1^)
+        solid.faces.append(f_bot^)
+        solid.face_tags.append(Int32(0)); solid.face_origins.append("cone:wall0")
+        solid.face_tags.append(Int32(1)); solid.face_origins.append("cone:wall1")
+        solid.face_tags.append(Int32(2)); solid.face_origins.append("cone:bot")
+    else:
+        # Frustum (4 faces: 2 half-cones + bottom cap + top cap)
+        var vt0 = solid.add_vertex(cone.eval_point(0.0, 0.0))
+        var vt1 = solid.add_vertex(cone.eval_point(GEOM_PI, 0.0))
+        var et0_c = NurbsCurve3D.make_circle_arc(fr, top_radius, 0.0, GEOM_PI)
+        var et1_c = NurbsCurve3D.make_circle_arc(fr, top_radius, GEOM_PI, GEOM_TAU)
+        var et0 = solid.add_edge(vt0, vt1, et0_c)
+        var et1 = solid.add_edge(vt1, vt0, et1_c)
+        var es0_c = NurbsCurve3D.make_line(solid.vertices[vt0], solid.vertices[vb0])
+        var es1_c = NurbsCurve3D.make_line(solid.vertices[vt1], solid.vertices[vb1])
+        var es0 = solid.add_edge(vt0, vb0, es0_c)
+        var es1 = solid.add_edge(vt1, vb1, es1_c)
+
+        var f_c0 = TrimmedFace(cone, True)
+        var l_c0 = UVLoop(True)
+        l_c0.add_coedge(CoEdge(et0, et0_c, _fit_pcurve_for_curve_3d(f_c0, et0_c, 0.0, GEOM_PI), True))
+        l_c0.add_coedge(CoEdge(es1, es1_c, PCurve2D(NurbsCurve2D.make_line(Vec2d(GEOM_PI, 0.0), Vec2d(GEOM_PI, slant)), 0.0, 1.0), True))
+        l_c0.add_coedge(CoEdge(eb0, eb0_c, _fit_pcurve_for_curve_3d(f_c0, eb0_c, 0.0, GEOM_PI), False))
+        l_c0.add_coedge(CoEdge(es0, es0_c, PCurve2D(NurbsCurve2D.make_line(Vec2d(0.0, 0.0), Vec2d(0.0, slant)), 0.0, 1.0), False))
+        f_c0.set_outer_loop(l_c0)
+
+        var f_c1 = TrimmedFace(cone, True)
+        var l_c1 = UVLoop(True)
+        l_c1.add_coedge(CoEdge(et1, et1_c, _fit_pcurve_for_curve_3d(f_c1, et1_c, GEOM_PI, GEOM_TAU), True))
+        l_c1.add_coedge(CoEdge(es0, es0_c, PCurve2D(NurbsCurve2D.make_line(Vec2d(GEOM_TAU, 0.0), Vec2d(GEOM_TAU, slant)), 0.0, 1.0), True))
+        l_c1.add_coedge(CoEdge(eb1, eb1_c, _fit_pcurve_for_curve_3d(f_c1, eb1_c, GEOM_PI, GEOM_TAU), False))
+        l_c1.add_coedge(CoEdge(es1, es1_c, PCurve2D(NurbsCurve2D.make_line(Vec2d(GEOM_PI, 0.0), Vec2d(GEOM_PI, slant)), 0.0, 1.0), False))
+        f_c1.set_outer_loop(l_c1)
+
+        # Bottom cap (-ax == fr.z_dir)
+        var s_bot = AnalyticSurf3D.make_plane_frame(fr_bot)
+        var f_bot = TrimmedFace(s_bot, True)
+        var l_bot = UVLoop(True)
+        l_bot.add_coedge(CoEdge(eb0, eb0_c, PCurve2D(NurbsCurve2D.make_circle_arc(Vec2d(0.0, 0.0), bottom_radius, 0.0, GEOM_PI), 0.0, 1.0), True))
+        l_bot.add_coedge(CoEdge(eb1, eb1_c, PCurve2D(NurbsCurve2D.make_circle_arc(Vec2d(0.0, 0.0), bottom_radius, GEOM_PI, GEOM_TAU), 0.0, 1.0), True))
+        f_bot.set_outer_loop(l_bot)
+
+        # Top cap (+ax == -fr.z_dir)
+        var fr_top_out = Frame3d(top_center, fr.x_dir, vec3d_neg(fr.y_dir), ax)
+        var s_top = AnalyticSurf3D.make_plane_frame(fr_top_out)
+        var f_top = TrimmedFace(s_top, True)
+        var l_top = UVLoop(True)
+        l_top.add_coedge(CoEdge(et1, et1_c, _fit_pcurve_for_curve_3d(f_top, et1_c, -top_radius, top_radius), False))
+        l_top.add_coedge(CoEdge(et0, et0_c, _fit_pcurve_for_curve_3d(f_top, et0_c, -top_radius, top_radius), False))
+        f_top.set_outer_loop(l_top)
+
+        solid.faces.append(f_c0^)
+        solid.faces.append(f_c1^)
+        solid.faces.append(f_bot^)
+        solid.faces.append(f_top^)
+        solid.face_tags.append(Int32(0)); solid.face_origins.append("cone:wall0")
+        solid.face_tags.append(Int32(1)); solid.face_origins.append("cone:wall1")
+        solid.face_tags.append(Int32(2)); solid.face_origins.append("cone:bot")
+        solid.face_tags.append(Int32(3)); solid.face_origins.append("cone:top")
+
+    solid.recompute_aabbs()
+    return solid^
+
+
+def make_trimmed_torus(
+    center: Vec3d, axis: Vec3d, major_radius: Float64, minor_radius: Float64
+) -> TrimmedBRepSolid:
+    """Construct a watertight 4-patch (2x2 periodic) exact analytic torus `TrimmedBRepSolid`."""
+    var solid = TrimmedBRepSolid()
+    var tor = AnalyticSurf3D.make_torus(center, axis, major_radius, minor_radius)
+    var fr = tor.frame
+    var R = major_radius
+    var r = minor_radius
+
+    # 4 corner vertices at (u, v) in {0, pi} x {0, pi}
+    var verts = Array[Int, 4](fill=0)
+    for iu in range(2):
+        var u = Float64(iu) * GEOM_PI
+        for iv in range(2):
+            var v = Float64(iv) * GEOM_PI
+            verts[iu * 2 + iv] = solid.add_vertex(tor.eval_point(u, v))
+
+    # 4 u-circle half-edges: eu[iu * 2 + iv] runs u in [iu*pi, (iu+1)*pi] at v = iv*pi
+    var eu_ids = Array[Int, 4](fill=0)
+    var eu_crvs = List[NurbsCurve3D]()
+    for iu in range(2):
+        var u0 = Float64(iu) * GEOM_PI
+        var u1 = Float64(iu + 1) * GEOM_PI
+        for iv in range(2):
+            var rho = R + r if iv == 0 else R - r
+            var c = NurbsCurve3D.make_circle_arc(fr, rho, u0, u1)
+            var v0_id = verts[iu * 2 + iv]
+            var v1_id = verts[((iu + 1) % 2) * 2 + iv]
+            eu_ids[iu * 2 + iv] = solid.add_edge(v0_id, v1_id, c)
+            eu_crvs.append(c^)
+
+    # 4 v-circle half-edges: ev[iu * 2 + iv] runs v in [iv*pi, (iv+1)*pi] at u = iu*pi
+    var ev_ids = Array[Int, 4](fill=0)
+    var ev_crvs = List[NurbsCurve3D]()
+    for iu in range(2):
+        var er = fr.x_dir if iu == 0 else vec3d_neg(fr.x_dir)
+        var tube_c = fr.origin + er * R
+        var tube_fr = Frame3d(tube_c, er, fr.z_dir, er.cross(fr.z_dir))
+        for iv in range(2):
+            var v0 = Float64(iv) * GEOM_PI
+            var v1 = Float64(iv + 1) * GEOM_PI
+            var c = NurbsCurve3D.make_circle_arc(tube_fr, r, v0, v1)
+            var v0_id = verts[iu * 2 + iv]
+            var v1_id = verts[iu * 2 + ((iv + 1) % 2)]
+            ev_ids[iu * 2 + iv] = solid.add_edge(v0_id, v1_id, c)
+            ev_crvs.append(c^)
+
+    var tag_idx: Int32 = 0
+    for iu in range(2):
+        var u0 = Float64(iu) * GEOM_PI
+        var u1 = Float64(iu + 1) * GEOM_PI
+        var iu_next = (iu + 1) % 2
+        for iv in range(2):
+            var v0 = Float64(iv) * GEOM_PI
+            var v1 = Float64(iv + 1) * GEOM_PI
+            var iv_next = (iv + 1) % 2
+
+            var f = TrimmedFace(tor, True)
+            var loop = UVLoop(True)
+            var e_bot = eu_ids[iu * 2 + iv]
+            var c_bot = eu_crvs[iu * 2 + iv].copy()
+            var e_right = ev_ids[iu_next * 2 + iv]
+            var c_right = ev_crvs[iu_next * 2 + iv].copy()
+            var e_top = eu_ids[iu * 2 + iv_next]
+            var c_top = eu_crvs[iu * 2 + iv_next].copy()
+            var e_left = ev_ids[iu * 2 + iv]
+            var c_left = ev_crvs[iu * 2 + iv].copy()
+
+            loop.add_coedge(CoEdge(e_bot, c_bot, _fit_pcurve_for_curve_3d(f, c_bot, u0, u1, 25, v0, v1), True))
+            loop.add_coedge(CoEdge(e_right, c_right, _fit_pcurve_for_curve_3d(f, c_right, u0, u1, 25, v0, v1), True))
+            loop.add_coedge(CoEdge(e_top, c_top, _fit_pcurve_for_curve_3d(f, c_top, u0, u1, 25, v0, v1), False))
+            loop.add_coedge(CoEdge(e_left, c_left, _fit_pcurve_for_curve_3d(f, c_left, u0, u1, 25, v0, v1), False))
+            f.set_outer_loop(loop)
+            solid.faces.append(f^)
+            solid.face_tags.append(tag_idx)
+            solid.face_origins.append("torus:patch" + String(iu) + String(iv))
+            tag_idx += 1
+
+    solid.recompute_aabbs()
+    return solid^
+
+
+@fieldwise_init
+struct ProfileSeg2D(Copyable, ImplicitlyCopyable, Movable):
+    """2D profile segment (line or circular arc) for exact analytic `make_trimmed_extrude_profile`."""
+    var is_arc: Bool
+    var p0: Vec2d
+    var p1: Vec2d
+    var center: Vec2d
+    var radius: Float64
+    var start_angle: Float64
+    var end_angle: Float64
+
+    @staticmethod
+    def line(p0: Vec2d, p1: Vec2d) -> ProfileSeg2D:
+        return ProfileSeg2D(False, p0, p1, Vec2d(0.0, 0.0), 0.0, 0.0, 0.0)
+
+    @staticmethod
+    def arc(
+        center: Vec2d, radius: Float64, start_angle: Float64, end_angle: Float64
+    ) -> ProfileSeg2D:
+        var a0 = Vec2d(center.u + radius * cos(start_angle), center.v + radius * sin(start_angle))
+        var a1 = Vec2d(center.u + radius * cos(end_angle), center.v + radius * sin(end_angle))
+        return ProfileSeg2D(True, a0, a1, center, radius, start_angle, end_angle)
+
+
+def _signed_area_2d(pts: List[Vec2d]) -> Float64:
+    var n = len(pts)
+    if n < 3:
+        return 0.0
+    var acc = 0.0
+    for i in range(n):
+        var p0 = pts[i]
+        var p1 = pts[(i + 1) % n]
+        acc += p0.u * p1.v - p1.u * p0.v
+    return 0.5 * acc
+
+
+def make_trimmed_extrude(
+    profile_2d: List[Vec2d],
+    height: Float64,
+    frame: Frame3d = Frame3d.identity(),
+) -> TrimmedBRepSolid:
+    """Extrude a closed 2D polygon `profile_2d` by `height` along `frame.z_dir` into a watertight B-Rep."""
+    var solid = TrimmedBRepSolid()
+    var pts = List[Vec2d]()
+    for i in range(len(profile_2d)):
+        if len(pts) == 0 or (profile_2d[i] - pts[len(pts) - 1]).length_sq() > 1.0e-18:
+            pts.append(profile_2d[i])
+    if len(pts) >= 2 and (pts[0] - pts[len(pts) - 1]).length_sq() <= 1.0e-18:
+        _ = pts.pop()
+    var n = len(pts)
+    if n < 3 or height <= 1.0e-12:
+        return solid^
+
+    # Ensure CCW orientation in 2D so side normals point outward
+    if _signed_area_2d(pts) < 0.0:
+        var rev = List[Vec2d]()
+        var k = n - 1
+        while k >= 0:
+            rev.append(pts[k])
+            k -= 1
+        pts = rev^
+
+    var vb = List[Int]()
+    var vt = List[Int]()
+    for i in range(n):
+        vb.append(solid.add_vertex(frame.to_world_point(Vec3d(pts[i].u, pts[i].v, 0.0))))
+        vt.append(solid.add_vertex(frame.to_world_point(Vec3d(pts[i].u, pts[i].v, height))))
+
+    var eb = List[Int]()
+    var et = List[Int]()
+    var ev = List[Int]()
+    for i in range(n):
+        var j = (i + 1) % n
+        eb.append(solid.add_edge(vb[i], vb[j], NurbsCurve3D.make_line(solid.vertices[vb[i]], solid.vertices[vb[j]])))
+        et.append(solid.add_edge(vt[i], vt[j], NurbsCurve3D.make_line(solid.vertices[vt[i]], solid.vertices[vt[j]])))
+        ev.append(solid.add_edge(vb[i], vt[i], NurbsCurve3D.make_line(solid.vertices[vb[i]], solid.vertices[vt[i]])))
+
+    # Bottom planar cap (-z_dir outward)
+    var fr_bot = Frame3d(frame.origin, frame.x_dir, vec3d_neg(frame.y_dir), vec3d_neg(frame.z_dir))
+    var s_bot = AnalyticSurf3D.make_plane_frame(fr_bot)
+    var f_bot = TrimmedFace(s_bot, True)
+    var l_bot = UVLoop(True)
+    var k_b = n - 1
+    while k_b >= 0:
+        var eid = eb[k_b]
+        var e = solid.edges[eid].copy()
+        var uv0 = s_bot.project(solid.vertices[e.v0])
+        var uv1 = s_bot.project(solid.vertices[e.v1])
+        l_bot.add_coedge(CoEdge(eid, e.curve_3d, PCurve2D(NurbsCurve2D.make_line(uv0, uv1), 0.0, 1.0), False))
+        k_b -= 1
+    f_bot.set_outer_loop(l_bot)
+    solid.faces.append(f_bot^)
+    solid.face_tags.append(Int32(0))
+    solid.face_origins.append("extrude:bot")
+
+    # Top planar cap (+z_dir outward)
+    var fr_top = Frame3d(frame.origin + frame.z_dir * height, frame.x_dir, frame.y_dir, frame.z_dir)
+    var s_top = AnalyticSurf3D.make_plane_frame(fr_top)
+    var f_top = TrimmedFace(s_top, True)
+    var l_top = UVLoop(True)
+    for i in range(n):
+        var eid = et[i]
+        var e = solid.edges[eid].copy()
+        var uv0 = s_top.project(solid.vertices[e.v0])
+        var uv1 = s_top.project(solid.vertices[e.v1])
+        l_top.add_coedge(CoEdge(eid, e.curve_3d, PCurve2D(NurbsCurve2D.make_line(uv0, uv1), 0.0, 1.0), True))
+    f_top.set_outer_loop(l_top)
+    solid.faces.append(f_top^)
+    solid.face_tags.append(Int32(1))
+    solid.face_origins.append("extrude:top")
+
+    # N planar side walls
+    for i in range(n):
+        var j = (i + 1) % n
+        var d2 = (pts[j] - pts[i]).normalized()
+        var x_w = frame.to_world_vec(Vec3d(d2.u, d2.v, 0.0))
+        var y_w = frame.z_dir
+        var z_w = vec3d_normalize(x_w.cross(y_w))
+        var w_fr = Frame3d(solid.vertices[vb[i]], x_w, y_w, z_w)
+        var f_w = _make_planar_rect_face(
+            solid, w_fr, eb[i], True, ev[j], True, et[i], False, ev[i], False
+        )
+        solid.faces.append(f_w^)
+        solid.face_tags.append(Int32(2 + i))
+        solid.face_origins.append("extrude:wall" + String(i))
+
+    solid.recompute_aabbs()
+    return solid^
+
+
+def make_trimmed_extrude_profile(
+    segs_in: List[ProfileSeg2D],
+    height: Float64,
+    frame: Frame3d = Frame3d.identity(),
+) -> TrimmedBRepSolid:
+    """Extrude a closed 2D line/arc profile (`ProfileSeg2D`) into exact planar & cylindrical faces."""
+    var solid = TrimmedBRepSolid()
+    if len(segs_in) < 2 or height <= 1.0e-12:
+        return solid^
+
+    # Subdivide any arc > pi into 2 sub-arcs so cylindrical walls stay seam-free
+    var segs = List[ProfileSeg2D]()
+    for i in range(len(segs_in)):
+        var s = segs_in[i]
+        if s.is_arc and abs(s.end_angle - s.start_angle) > GEOM_PI + 1.0e-9:
+            var mid = 0.5 * (s.start_angle + s.end_angle)
+            segs.append(ProfileSeg2D.arc(s.center, s.radius, s.start_angle, mid))
+            segs.append(ProfileSeg2D.arc(s.center, s.radius, mid, s.end_angle))
+        else:
+            segs.append(s)
+
+    var n = len(segs)
+    var vb = List[Int]()
+    var vt = List[Int]()
+    for i in range(n):
+        var p = segs[i].p0
+        vb.append(solid.add_vertex(frame.to_world_point(Vec3d(p.u, p.v, 0.0))))
+        vt.append(solid.add_vertex(frame.to_world_point(Vec3d(p.u, p.v, height))))
+
+    var fr_top = Frame3d(frame.origin + frame.z_dir * height, frame.x_dir, frame.y_dir, frame.z_dir)
+    var eb = List[Int]()
+    var et = List[Int]()
+    var ev = List[Int]()
+    for i in range(n):
+        var j = (i + 1) % n
+        var s = segs[i]
+        ev.append(solid.add_edge(vb[i], vt[i], NurbsCurve3D.make_line(solid.vertices[vb[i]], solid.vertices[vt[i]])))
+        if not s.is_arc:
+            eb.append(solid.add_edge(vb[i], vb[j], NurbsCurve3D.make_line(solid.vertices[vb[i]], solid.vertices[vb[j]])))
+            et.append(solid.add_edge(vt[i], vt[j], NurbsCurve3D.make_line(solid.vertices[vt[i]], solid.vertices[vt[j]])))
+        else:
+            var c_bot = frame.to_world_point(Vec3d(s.center.u, s.center.v, 0.0))
+            var c_top = frame.to_world_point(Vec3d(s.center.u, s.center.v, height))
+            var arc_fr_b = Frame3d(c_bot, frame.x_dir, frame.y_dir, frame.z_dir)
+            var arc_fr_t = Frame3d(c_top, frame.x_dir, frame.y_dir, frame.z_dir)
+            if s.end_angle >= s.start_angle:
+                eb.append(solid.add_edge(vb[i], vb[j], NurbsCurve3D.make_circle_arc(arc_fr_b, s.radius, s.start_angle, s.end_angle)))
+                et.append(solid.add_edge(vt[i], vt[j], NurbsCurve3D.make_circle_arc(arc_fr_t, s.radius, s.start_angle, s.end_angle)))
+            else:
+                var rev_b = NurbsCurve3D.make_circle_arc(arc_fr_b, s.radius, s.end_angle, s.start_angle)
+                var rev_t = NurbsCurve3D.make_circle_arc(arc_fr_t, s.radius, s.end_angle, s.start_angle)
+                eb.append(solid.add_edge(vb[j], vb[i], rev_b))
+                et.append(solid.add_edge(vt[j], vt[i], rev_t))
+
+    # Bottom cap (-z_dir)
+    var fr_bot = Frame3d(frame.origin, frame.x_dir, vec3d_neg(frame.y_dir), vec3d_neg(frame.z_dir))
+    var s_bot = AnalyticSurf3D.make_plane_frame(fr_bot)
+    var f_bot = TrimmedFace(s_bot, True)
+    var l_bot = UVLoop(True)
+    var kb = n - 1
+    while kb >= 0:
+        var eid = eb[kb]
+        var e = solid.edges[eid].copy()
+        var seg_fwd = (not segs[kb].is_arc) or (segs[kb].end_angle >= segs[kb].start_angle)
+        var pc = _fit_pcurve_for_curve_3d(f_bot, e.curve_3d, -1.0e6, 1.0e6, 25)
+        l_bot.add_coedge(CoEdge(eid, e.curve_3d, pc, not seg_fwd))
+        kb -= 1
+    f_bot.set_outer_loop(l_bot)
+    solid.faces.append(f_bot^)
+    solid.face_tags.append(Int32(0)); solid.face_origins.append("extrude_prof:bot")
+
+    # Top cap (+z_dir)
+    var s_top = AnalyticSurf3D.make_plane_frame(fr_top)
+    var f_top = TrimmedFace(s_top, True)
+    var l_top = UVLoop(True)
+    for i in range(n):
+        var eid = et[i]
+        var e = solid.edges[eid].copy()
+        var seg_fwd = (not segs[i].is_arc) or (segs[i].end_angle >= segs[i].start_angle)
+        var pc = _fit_pcurve_for_curve_3d(f_top, e.curve_3d, -1.0e6, 1.0e6, 25)
+        l_top.add_coedge(CoEdge(eid, e.curve_3d, pc, seg_fwd))
+    f_top.set_outer_loop(l_top)
+    solid.faces.append(f_top^)
+    solid.face_tags.append(Int32(1)); solid.face_origins.append("extrude_prof:top")
+
+    # Side walls (exact planes for lines, exact cylinders for arcs)
+    for i in range(n):
+        var j = (i + 1) % n
+        var s = segs[i]
+        if not s.is_arc:
+            var d2 = (s.p1 - s.p0).normalized()
+            var x_w = frame.to_world_vec(Vec3d(d2.u, d2.v, 0.0))
+            var y_w = frame.z_dir
+            var z_w = vec3d_normalize(x_w.cross(y_w))
+            var w_fr = Frame3d(solid.vertices[vb[i]], x_w, y_w, z_w)
+            var f_w = _make_planar_rect_face(
+                solid, w_fr, eb[i], True, ev[j], True, et[i], False, ev[i], False
+            )
+            solid.faces.append(f_w^)
+            solid.face_tags.append(Int32(2 + i))
+            solid.face_origins.append("extrude_prof:plane" + String(i))
+        else:
+            var c_world = frame.to_world_point(Vec3d(s.center.u, s.center.v, 0.0))
+            var cyl_fr = Frame3d(c_world, frame.x_dir, frame.y_dir, frame.z_dir)
+            var cyl = AnalyticSurf3D(SURFACE_CYLINDER, cyl_fr, s.radius, 0.0, 0.0)
+            var is_ccw_arc = s.end_angle >= s.start_angle
+            var u0 = s.start_angle if is_ccw_arc else s.end_angle
+            var u1 = s.end_angle if is_ccw_arc else s.start_angle
+            var f_c = TrimmedFace(cyl, is_ccw_arc)
+            var l_c = UVLoop(True)
+            var eb_e = solid.edges[eb[i]].copy()
+            var et_e = solid.edges[et[i]].copy()
+            var ev_l_id = ev[i] if is_ccw_arc else ev[j]
+            var ev_r_id = ev[j] if is_ccw_arc else ev[i]
+            var ev_l = solid.edges[ev_l_id].copy()
+            var ev_r = solid.edges[ev_r_id].copy()
+            l_c.add_coedge(CoEdge(eb[i], eb_e.curve_3d, _fit_pcurve_for_curve_3d(f_c, eb_e.curve_3d, u0, u1), True))
+            l_c.add_coedge(CoEdge(ev_r_id, ev_r.curve_3d, PCurve2D(NurbsCurve2D.make_line(Vec2d(u1, 0.0), Vec2d(u1, height)), 0.0, 1.0), True))
+            l_c.add_coedge(CoEdge(et[i], et_e.curve_3d, _fit_pcurve_for_curve_3d(f_c, et_e.curve_3d, u0, u1), False))
+            l_c.add_coedge(CoEdge(ev_l_id, ev_l.curve_3d, PCurve2D(NurbsCurve2D.make_line(Vec2d(u0, 0.0), Vec2d(u0, height)), 0.0, 1.0), False))
+            f_c.set_outer_loop(l_c)
+            solid.faces.append(f_c^)
+            solid.face_tags.append(Int32(2 + i))
+            solid.face_origins.append("extrude_prof:cyl" + String(i))
+
+    solid.recompute_aabbs()
+    return solid^
+
+
+def make_trimmed_revolve(
+    profile_rz: List[Vec2d],
+    axis_origin: Vec3d = Vec3d(0.0, 0.0, 0.0),
+    axis_dir: Vec3d = Vec3d(0.0, 0.0, 1.0),
+) -> TrimmedBRepSolid:
+    """Revolve a 2D `(r, z)` profile 360 deg around `(axis_origin, axis_dir)` into exact analytic faces.
+
+    Supports both open axis-to-axis profiles (`r[0] == 0` and `r[-1] == 0`, e.g., stepped shafts)
+    and closed ring profiles (`all r > 0`, e.g., hollow bushings / flanges), producing exact
+    cylindrical, conical, and planar/annular watertight faces.
+    """
+    var solid = TrimmedBRepSolid()
+    var pts = List[Vec2d]()
+    for i in range(len(profile_rz)):
+        if len(pts) == 0 or (profile_rz[i] - pts[len(pts) - 1]).length_sq() > 1.0e-18:
+            pts.append(profile_rz[i])
+    var n_raw = len(pts)
+    if n_raw < 3:
+        return solid^
+
+    var is_open_axis = (pts[0].u <= 1.0e-9 and pts[n_raw - 1].u <= 1.0e-9)
+    if not is_open_axis and (pts[0] - pts[n_raw - 1]).length_sq() <= 1.0e-18:
+        _ = pts.pop()
+    var n = len(pts)
+    if n < 3:
+        return solid^
+
+    # Ensure CCW in (r, z) so solid interior is on the LEFT and outward normal is (dz, -dr)
+    if _signed_area_2d(pts) < 0.0:
+        var rev = List[Vec2d]()
+        var k = n - 1
+        while k >= 0:
+            rev.append(pts[k])
+            k -= 1
+        pts = rev^
+
+    var fr = Frame3d.from_origin_z(axis_origin, axis_dir)
+    var v_u0 = List[Int]()
+    var v_u1 = List[Int]()
+    var e_arc0 = List[Int]()
+    var e_arc1 = List[Int]()
+    for i in range(n):
+        var r = pts[i].u
+        var z = pts[i].v
+        if r <= 1.0e-9:
+            var va = solid.add_vertex(fr.to_world_point(Vec3d(0.0, 0.0, z)))
+            v_u0.append(va)
+            v_u1.append(va)
+            e_arc0.append(-1)
+            e_arc1.append(-1)
+        else:
+            var p0 = fr.to_world_point(Vec3d(r, 0.0, z))
+            var p1 = fr.to_world_point(Vec3d(-r, 0.0, z))
+            var id0 = solid.add_vertex(p0)
+            var id1 = solid.add_vertex(p1)
+            var fr_z = Frame3d(fr.origin + fr.z_dir * z, fr.x_dir, fr.y_dir, fr.z_dir)
+            var c0 = NurbsCurve3D.make_circle_arc(fr_z, r, 0.0, GEOM_PI)
+            var c1 = NurbsCurve3D.make_circle_arc(fr_z, r, GEOM_PI, GEOM_TAU)
+            v_u0.append(id0)
+            v_u1.append(id1)
+            e_arc0.append(solid.add_edge(id0, id1, c0))
+            e_arc1.append(solid.add_edge(id1, id0, c1))
+
+    var n_segs = (n - 1) if is_open_axis else n
+    var tag_idx: Int32 = 0
+
+    for seg in range(n_segs):
+        var i = seg
+        var j = (seg + 1) % n
+        var r0 = pts[i].u; var z0 = pts[i].v
+        var r1 = pts[j].u; var z1 = pts[j].v
+        var dr = r1 - r0
+        var dz = z1 - z0
+        if dr * dr + dz * dz <= 1.0e-18:
+            continue
+
+        # Case 1: Horizontal planar disk or annulus (dz == 0)
+        if abs(dz) <= 1.0e-9:
+            if dr > 0.0:
+                # Outward normal = -z_dir
+                var fr_p = Frame3d(fr.origin + fr.z_dir * z0, fr.x_dir, vec3d_neg(fr.y_dir), vec3d_neg(fr.z_dir))
+                var sp = AnalyticSurf3D.make_plane_frame(fr_p)
+                var fp = TrimmedFace(sp, True)
+                var lo = UVLoop(True)
+                var e1_out = solid.edges[e_arc1[j]].copy()
+                var e0_out = solid.edges[e_arc0[j]].copy()
+                lo.add_coedge(CoEdge(e_arc1[j], e1_out.curve_3d, _fit_pcurve_for_curve_3d(fp, e1_out.curve_3d, -r1, r1), False))
+                lo.add_coedge(CoEdge(e_arc0[j], e0_out.curve_3d, _fit_pcurve_for_curve_3d(fp, e0_out.curve_3d, -r1, r1), False))
+                fp.set_outer_loop(lo)
+                if r0 > 1.0e-9:
+                    var lh = UVLoop(False)
+                    var e0_in = solid.edges[e_arc0[i]].copy()
+                    var e1_in = solid.edges[e_arc1[i]].copy()
+                    lh.add_coedge(CoEdge(e_arc0[i], e0_in.curve_3d, _fit_pcurve_for_curve_3d(fp, e0_in.curve_3d, -r0, r0), True))
+                    lh.add_coedge(CoEdge(e_arc1[i], e1_in.curve_3d, _fit_pcurve_for_curve_3d(fp, e1_in.curve_3d, -r0, r0), True))
+                    fp.add_inner_loop(lh)
+                solid.faces.append(fp^)
+                solid.face_tags.append(tag_idx); solid.face_origins.append("revolve:plane_bot" + String(seg))
+                tag_idx += 1
+            else:
+                # dr < 0 -> Outward normal = +z_dir
+                var fr_p = Frame3d(fr.origin + fr.z_dir * z0, fr.x_dir, fr.y_dir, fr.z_dir)
+                var sp = AnalyticSurf3D.make_plane_frame(fr_p)
+                var fp = TrimmedFace(sp, True)
+                var lo = UVLoop(True)
+                var e0_out = solid.edges[e_arc0[i]].copy()
+                var e1_out = solid.edges[e_arc1[i]].copy()
+                lo.add_coedge(CoEdge(e_arc0[i], e0_out.curve_3d, _fit_pcurve_for_curve_3d(fp, e0_out.curve_3d, -r0, r0), True))
+                lo.add_coedge(CoEdge(e_arc1[i], e1_out.curve_3d, _fit_pcurve_for_curve_3d(fp, e1_out.curve_3d, -r0, r0), True))
+                fp.set_outer_loop(lo)
+                if r1 > 1.0e-9:
+                    var lh = UVLoop(False)
+                    var e1_in = solid.edges[e_arc1[j]].copy()
+                    var e0_in = solid.edges[e_arc0[j]].copy()
+                    lh.add_coedge(CoEdge(e_arc1[j], e1_in.curve_3d, _fit_pcurve_for_curve_3d(fp, e1_in.curve_3d, -r1, r1), False))
+                    lh.add_coedge(CoEdge(e_arc0[j], e0_in.curve_3d, _fit_pcurve_for_curve_3d(fp, e0_in.curve_3d, -r1, r1), False))
+                    fp.add_inner_loop(lh)
+                solid.faces.append(fp^)
+                solid.face_tags.append(tag_idx); solid.face_origins.append("revolve:plane_top" + String(seg))
+                tag_idx += 1
+            continue
+
+        # Case 2: Vertical cylinder (dr == 0, r0 > 0)
+        if abs(dr) <= 1.0e-9:
+            var R = 0.5 * (r0 + r1)
+            var is_outer = dz > 0.0
+            var lo_idx = i if is_outer else j
+            var hi_idx = j if is_outer else i
+            var z_lo = z0 if is_outer else z1
+            var z_hi = z1 if is_outer else z0
+            var cyl = AnalyticSurf3D(SURFACE_CYLINDER, fr, R, 0.0, 0.0)
+            var es0_c = NurbsCurve3D.make_line(solid.vertices[v_u0[lo_idx]], solid.vertices[v_u0[hi_idx]])
+            var es1_c = NurbsCurve3D.make_line(solid.vertices[v_u1[lo_idx]], solid.vertices[v_u1[hi_idx]])
+            var es0 = solid.add_edge(v_u0[lo_idx], v_u0[hi_idx], es0_c)
+            var es1 = solid.add_edge(v_u1[lo_idx], v_u1[hi_idx], es1_c)
+
+            var e_b0 = solid.edges[e_arc0[lo_idx]].copy()
+            var e_b1 = solid.edges[e_arc1[lo_idx]].copy()
+            var e_t0 = solid.edges[e_arc0[hi_idx]].copy()
+            var e_t1 = solid.edges[e_arc1[hi_idx]].copy()
+
+            var fc0 = TrimmedFace(cyl, is_outer)
+            var lc0 = UVLoop(True)
+            lc0.add_coedge(CoEdge(e_arc0[lo_idx], e_b0.curve_3d, _fit_pcurve_for_curve_3d(fc0, e_b0.curve_3d, 0.0, GEOM_PI), True))
+            lc0.add_coedge(CoEdge(es1, es1_c, PCurve2D(NurbsCurve2D.make_line(Vec2d(GEOM_PI, z_lo), Vec2d(GEOM_PI, z_hi)), 0.0, 1.0), True))
+            lc0.add_coedge(CoEdge(e_arc0[hi_idx], e_t0.curve_3d, _fit_pcurve_for_curve_3d(fc0, e_t0.curve_3d, 0.0, GEOM_PI), False))
+            lc0.add_coedge(CoEdge(es0, es0_c, PCurve2D(NurbsCurve2D.make_line(Vec2d(0.0, z_lo), Vec2d(0.0, z_hi)), 0.0, 1.0), False))
+            fc0.set_outer_loop(lc0)
+
+            var fc1 = TrimmedFace(cyl, is_outer)
+            var lc1 = UVLoop(True)
+            lc1.add_coedge(CoEdge(e_arc1[lo_idx], e_b1.curve_3d, _fit_pcurve_for_curve_3d(fc1, e_b1.curve_3d, GEOM_PI, GEOM_TAU), True))
+            lc1.add_coedge(CoEdge(es0, es0_c, PCurve2D(NurbsCurve2D.make_line(Vec2d(GEOM_TAU, z_lo), Vec2d(GEOM_TAU, z_hi)), 0.0, 1.0), True))
+            lc1.add_coedge(CoEdge(e_arc1[hi_idx], e_t1.curve_3d, _fit_pcurve_for_curve_3d(fc1, e_t1.curve_3d, GEOM_PI, GEOM_TAU), False))
+            lc1.add_coedge(CoEdge(es1, es1_c, PCurve2D(NurbsCurve2D.make_line(Vec2d(GEOM_PI, z_lo), Vec2d(GEOM_PI, z_hi)), 0.0, 1.0), False))
+            fc1.set_outer_loop(lc1)
+
+            solid.faces.append(fc0^); solid.face_tags.append(tag_idx); solid.face_origins.append("revolve:cyl" + String(seg) + "_0"); tag_idx += 1
+            solid.faces.append(fc1^); solid.face_tags.append(tag_idx); solid.face_origins.append("revolve:cyl" + String(seg) + "_1"); tag_idx += 1
+            continue
+
+        # Case 3: Conical frustum or pointed cone (dr != 0, dz != 0)
+        var slant = sqrt(dr * dr + dz * dz)
+        var half_ang = atan2(abs(dr), abs(dz))
+        var is_outer = dz > 0.0
+        var r_sm_idx = i if r0 < r1 else j
+        var r_bg_idx = j if r0 < r1 else i
+        var r_sm = pts[r_sm_idx].u
+        var z_sm = pts[r_sm_idx].v
+        var z_bg = pts[r_bg_idx].v
+        var opens_up = (z_bg > z_sm)  # True => cone_axis = +fr.z_dir, False => -fr.z_dir
+
+        var es0_c = NurbsCurve3D.make_line(solid.vertices[v_u0[r_sm_idx]], solid.vertices[v_u0[r_bg_idx]])
+        var es1_c = NurbsCurve3D.make_line(solid.vertices[v_u1[r_sm_idx]], solid.vertices[v_u1[r_bg_idx]])
+        var es0 = solid.add_edge(v_u0[r_sm_idx], v_u0[r_bg_idx], es0_c)
+        var es1 = solid.add_edge(v_u1[r_sm_idx], v_u1[r_bg_idx], es1_c)
+
+        if opens_up:
+            # cone_frame = (O + Z*z_sm, X, Y, Z): u_cone matches fr u directly
+            var c_fr = Frame3d(fr.origin + fr.z_dir * z_sm, fr.x_dir, fr.y_dir, fr.z_dir)
+            var cone = AnalyticSurf3D(SURFACE_CONE, c_fr, r_sm, 0.0, half_ang)
+            var e_bg0 = solid.edges[e_arc0[r_bg_idx]].copy()
+            var e_bg1 = solid.edges[e_arc1[r_bg_idx]].copy()
+
+            var fk0 = TrimmedFace(cone, is_outer)
+            var lk0 = UVLoop(True)
+            if r_sm <= 1.0e-9:
+                var ap_c = NurbsCurve3D.make_line(solid.vertices[v_u0[r_sm_idx]], solid.vertices[v_u0[r_sm_idx]])
+                var e_ap0 = solid.add_edge(v_u0[r_sm_idx], v_u0[r_sm_idx], ap_c, True)
+                lk0.add_coedge(CoEdge(e_ap0, ap_c, PCurve2D(NurbsCurve2D.make_line(Vec2d(0.0, 0.0), Vec2d(GEOM_PI, 0.0)), 0.0, 1.0), True))
+            else:
+                var e_sm0 = solid.edges[e_arc0[r_sm_idx]].copy()
+                lk0.add_coedge(CoEdge(e_arc0[r_sm_idx], e_sm0.curve_3d, _fit_pcurve_for_curve_3d(fk0, e_sm0.curve_3d, 0.0, GEOM_PI), True))
+            lk0.add_coedge(CoEdge(es1, es1_c, PCurve2D(NurbsCurve2D.make_line(Vec2d(GEOM_PI, 0.0), Vec2d(GEOM_PI, slant)), 0.0, 1.0), True))
+            lk0.add_coedge(CoEdge(e_arc0[r_bg_idx], e_bg0.curve_3d, _fit_pcurve_for_curve_3d(fk0, e_bg0.curve_3d, 0.0, GEOM_PI), False))
+            lk0.add_coedge(CoEdge(es0, es0_c, PCurve2D(NurbsCurve2D.make_line(Vec2d(0.0, 0.0), Vec2d(0.0, slant)), 0.0, 1.0), False))
+            fk0.set_outer_loop(lk0)
+
+            var fk1 = TrimmedFace(cone, is_outer)
+            var lk1 = UVLoop(True)
+            if r_sm <= 1.0e-9:
+                var ap_c = NurbsCurve3D.make_line(solid.vertices[v_u0[r_sm_idx]], solid.vertices[v_u0[r_sm_idx]])
+                var e_ap1 = solid.add_edge(v_u0[r_sm_idx], v_u0[r_sm_idx], ap_c, True)
+                lk1.add_coedge(CoEdge(e_ap1, ap_c, PCurve2D(NurbsCurve2D.make_line(Vec2d(GEOM_PI, 0.0), Vec2d(GEOM_TAU, 0.0)), 0.0, 1.0), True))
+            else:
+                var e_sm1 = solid.edges[e_arc1[r_sm_idx]].copy()
+                lk1.add_coedge(CoEdge(e_arc1[r_sm_idx], e_sm1.curve_3d, _fit_pcurve_for_curve_3d(fk1, e_sm1.curve_3d, GEOM_PI, GEOM_TAU), True))
+            lk1.add_coedge(CoEdge(es0, es0_c, PCurve2D(NurbsCurve2D.make_line(Vec2d(GEOM_TAU, 0.0), Vec2d(GEOM_TAU, slant)), 0.0, 1.0), True))
+            lk1.add_coedge(CoEdge(e_arc1[r_bg_idx], e_bg1.curve_3d, _fit_pcurve_for_curve_3d(fk1, e_bg1.curve_3d, GEOM_PI, GEOM_TAU), False))
+            lk1.add_coedge(CoEdge(es1, es1_c, PCurve2D(NurbsCurve2D.make_line(Vec2d(GEOM_PI, 0.0), Vec2d(GEOM_PI, slant)), 0.0, 1.0), False))
+            fk1.set_outer_loop(lk1)
+
+            solid.faces.append(fk0^); solid.face_tags.append(tag_idx); solid.face_origins.append("revolve:cone" + String(seg) + "_0"); tag_idx += 1
+            solid.faces.append(fk1^); solid.face_tags.append(tag_idx); solid.face_origins.append("revolve:cone" + String(seg) + "_1"); tag_idx += 1
+        else:
+            # opens_down: cone_frame = (O + Z*z_sm, X, -Y, -Z); u_cone in [0,pi] maps to e_arc1 (reversed), [pi,2pi] to e_arc0 (reversed)
+            var c_fr = Frame3d(fr.origin + fr.z_dir * z_sm, fr.x_dir, vec3d_neg(fr.y_dir), vec3d_neg(fr.z_dir))
+            var cone = AnalyticSurf3D(SURFACE_CONE, c_fr, r_sm, 0.0, half_ang)
+            var e_bg0 = solid.edges[e_arc0[r_bg_idx]].copy()
+            var e_bg1 = solid.edges[e_arc1[r_bg_idx]].copy()
+
+            var fk0 = TrimmedFace(cone, is_outer)
+            var lk0 = UVLoop(True)
+            if r_sm <= 1.0e-9:
+                var ap_c = NurbsCurve3D.make_line(solid.vertices[v_u0[r_sm_idx]], solid.vertices[v_u0[r_sm_idx]])
+                var e_ap0 = solid.add_edge(v_u0[r_sm_idx], v_u0[r_sm_idx], ap_c, True)
+                lk0.add_coedge(CoEdge(e_ap0, ap_c, PCurve2D(NurbsCurve2D.make_line(Vec2d(0.0, 0.0), Vec2d(GEOM_PI, 0.0)), 0.0, 1.0), True))
+            else:
+                var e_sm1 = solid.edges[e_arc1[r_sm_idx]].copy()
+                lk0.add_coedge(CoEdge(e_arc1[r_sm_idx], e_sm1.curve_3d, _fit_pcurve_for_curve_3d(fk0, e_sm1.curve_3d, 0.0, GEOM_PI), False))
+            lk0.add_coedge(CoEdge(es1, es1_c, PCurve2D(NurbsCurve2D.make_line(Vec2d(GEOM_PI, 0.0), Vec2d(GEOM_PI, slant)), 0.0, 1.0), True))
+            lk0.add_coedge(CoEdge(e_arc1[r_bg_idx], e_bg1.curve_3d, _fit_pcurve_for_curve_3d(fk0, e_bg1.curve_3d, 0.0, GEOM_PI), True))
+            lk0.add_coedge(CoEdge(es0, es0_c, PCurve2D(NurbsCurve2D.make_line(Vec2d(0.0, 0.0), Vec2d(0.0, slant)), 0.0, 1.0), False))
+            fk0.set_outer_loop(lk0)
+
+            var fk1 = TrimmedFace(cone, is_outer)
+            var lk1 = UVLoop(True)
+            if r_sm <= 1.0e-9:
+                var ap_c = NurbsCurve3D.make_line(solid.vertices[v_u0[r_sm_idx]], solid.vertices[v_u0[r_sm_idx]])
+                var e_ap1 = solid.add_edge(v_u0[r_sm_idx], v_u0[r_sm_idx], ap_c, True)
+                lk1.add_coedge(CoEdge(e_ap1, ap_c, PCurve2D(NurbsCurve2D.make_line(Vec2d(GEOM_PI, 0.0), Vec2d(GEOM_TAU, 0.0)), 0.0, 1.0), True))
+            else:
+                var e_sm0 = solid.edges[e_arc0[r_sm_idx]].copy()
+                lk1.add_coedge(CoEdge(e_arc0[r_sm_idx], e_sm0.curve_3d, _fit_pcurve_for_curve_3d(fk1, e_sm0.curve_3d, GEOM_PI, GEOM_TAU), False))
+            lk1.add_coedge(CoEdge(es0, es0_c, PCurve2D(NurbsCurve2D.make_line(Vec2d(GEOM_TAU, 0.0), Vec2d(GEOM_TAU, slant)), 0.0, 1.0), True))
+            lk1.add_coedge(CoEdge(e_arc0[r_bg_idx], e_bg0.curve_3d, _fit_pcurve_for_curve_3d(fk1, e_bg0.curve_3d, GEOM_PI, GEOM_TAU), True))
+            lk1.add_coedge(CoEdge(es1, es1_c, PCurve2D(NurbsCurve2D.make_line(Vec2d(GEOM_PI, 0.0), Vec2d(GEOM_PI, slant)), 0.0, 1.0), False))
+            fk1.set_outer_loop(lk1)
+
+            solid.faces.append(fk0^); solid.face_tags.append(tag_idx); solid.face_origins.append("revolve:cone" + String(seg) + "_0"); tag_idx += 1
+            solid.faces.append(fk1^); solid.face_tags.append(tag_idx); solid.face_origins.append("revolve:cone" + String(seg) + "_1"); tag_idx += 1
+
+    solid.recompute_aabbs()
+    return solid^
+
+
+def _loft_grid_shared_v(
+    grid: List[List[Vec3d]],
+    u_params: List[Float64],
+    v_params: List[Float64],
+    deg_u_in: Int,
+    deg_v_in: Int,
+) -> NurbsSurface3D:
+    """Interpolate a `num_u x num_v` point grid `grid[iu][iv]` on exact shared `(u_params, v_params)`."""
+    var nu = len(u_params)
+    var nv = len(v_params)
+    var p = min(deg_u_in, nu - 1)
+    var q = min(deg_v_in, nv - 1)
+    var ku = make_averaged_knots(u_params, p)
+    var kv = make_averaged_knots(v_params, q)
+
+    var mat_u = List[Float64](length=nu * nu, fill=0.0)
+    for i in range(nu):
+        var sp = find_span(nu - 1, p, u_params[i], ku)
+        var Nu = basis_funs(sp, u_params[i], p, ku)
+        for r in range(p + 1):
+            mat_u[i * nu + (sp - p + r)] = Nu[r]
+
+    var mat_v = List[Float64](length=nv * nv, fill=0.0)
+    for j in range(nv):
+        var sp = find_span(nv - 1, q, v_params[j], kv)
+        var Nv = basis_funs(sp, v_params[j], q, kv)
+        for r in range(q + 1):
+            mat_v[j * nv + (sp - q + r)] = Nv[r]
+
+    # Step 1: solve along u for each section j
+    var rhs_u = List[Float64](length=nu * nv * 3, fill=0.0)
+    for i in range(nu):
+        for j in range(nv):
+            var pt = grid[i][j]
+            var off = i * (nv * 3) + j * 3
+            rhs_u[off + 0] = pt.x
+            rhs_u[off + 1] = pt.y
+            rhs_u[off + 2] = pt.z
+    var mid = solve_linear_multi_rhs(mat_u, rhs_u, nu, nv * 3)
+
+    # Step 2: solve along v for each control row i
+    var rhs_v = List[Float64](length=nv * nu * 3, fill=0.0)
+    for j in range(nv):
+        for i in range(nu):
+            var src = i * (nv * 3) + j * 3
+            var dst = j * (nu * 3) + i * 3
+            rhs_v[dst + 0] = mid[src + 0]
+            rhs_v[dst + 1] = mid[src + 1]
+            rhs_v[dst + 2] = mid[src + 2]
+    var sol = solve_linear_multi_rhs(mat_v, rhs_v, nv, nu * 3)
+
+    var cpts = List[Vec4d]()
+    for i in range(nu):
+        for j in range(nv):
+            var idx = j * (nu * 3) + i * 3
+            cpts.append(Vec4d(sol[idx + 0], sol[idx + 1], sol[idx + 2], 1.0))
+    return NurbsSurface3D(p, q, ku, kv, nu, nv, cpts)
+
+
+def _newell_normal_3d(loop: List[Vec3d]) -> Vec3d:
+    var n = len(loop)
+    var nx = 0.0; var ny = 0.0; var nz = 0.0
+    for i in range(n):
+        var a = loop[i]
+        var b = loop[(i + 1) % n]
+        nx += (a.y - b.y) * (a.z + b.z)
+        ny += (a.z - b.z) * (a.x + b.x)
+        nz += (a.x - b.x) * (a.y + b.y)
+    return vec3d_normalize(Vec3d(nx, ny, nz))
+
+
+def _centroid_3d(pts: List[Vec3d]) -> Vec3d:
+    if len(pts) == 0:
+        return Vec3d(0.0, 0.0, 0.0)
+    var acc = Vec3d(0.0, 0.0, 0.0)
+    for i in range(len(pts)):
+        acc = acc + pts[i]
+    return acc * (1.0 / Float64(len(pts)))
+
+
+def make_trimmed_loft(
+    sections_in: List[List[Vec3d]], deg_v: Int = 3
+) -> TrimmedBRepSolid:
+    """Construct a capped watertight `TrimmedBRepSolid` by lofting closed planar multi-sections.
+
+    Builds exact bit-matched NURBS lateral faces sharing identical `v_params` seam curves,
+    plus exact planar bottom and top caps. Supports both polygonal (`M <= 6`: `M` lofted walls)
+    and smooth multi-point closed profiles (`M > 6`: 2 smooth cubic NURBS half-shells).
+    """
+    var solid = TrimmedBRepSolid()
+    var k_cnt = len(sections_in)
+    if k_cnt < 2:
+        return solid^
+    var m = len(sections_in[0])
+    if m < 3:
+        return solid^
+    for k in range(1, k_cnt):
+        if len(sections_in[k]) != m:
+            return solid^
+
+    # Ensure every section is oriented CCW when viewed from the loft direction (c_top - c_bot)
+    var secs = List[List[Vec3d]]()
+    for k in range(k_cnt):
+        secs.append(sections_in[k].copy())
+
+    var c_bot = _centroid_3d(secs[0])
+    var c_top = _centroid_3d(secs[k_cnt - 1])
+    var loft_dir = vec3d_normalize(c_top - c_bot)
+    var n_bot_ccw = _newell_normal_3d(secs[0])
+    if n_bot_ccw.dot(loft_dir) < 0.0:
+        for k in range(k_cnt):
+            var rev = List[Vec3d]()
+            var idx = m - 1
+            while idx >= 0:
+                rev.append(secs[k][idx])
+                idx -= 1
+            secs[k] = rev^
+        n_bot_ccw = vec3d_neg(n_bot_ccw)
+    var n_top_ccw = _newell_normal_3d(secs[k_cnt - 1])
+    if n_top_ccw.dot(loft_dir) < 0.0:
+        n_top_ccw = vec3d_neg(n_top_ccw)
+
+    # Global chord-length v_params shared across ALL lateral walls so seam curves match bit-for-bit!
+    var v_params = List[Float64](length=k_cnt, fill=0.0)
+    var v_tot = 0.0
+    for k in range(1, k_cnt):
+        var avg_d = 0.0
+        for i in range(m):
+            avg_d += vec3d_dist(secs[k - 1][i], secs[k][i])
+        v_tot += avg_d / Float64(m)
+        v_params[k] = v_tot
+    if v_tot > 1.0e-12:
+        for k in range(k_cnt):
+            v_params[k] /= v_tot
+    else:
+        for k in range(k_cnt):
+            v_params[k] = Float64(k) / Float64(k_cnt - 1)
+    v_params[k_cnt - 1] = 1.0
+
+    # Partition each closed section into W patches: M linear-u walls for polygons (M<=6), or 2 smooth halves (M>6)
+    var patch_starts = List[Int]()
+    var patch_counts = List[Int]()
+    var patch_deg_u: Int
+    if m <= 6:
+        patch_deg_u = 1
+        for i in range(m):
+            patch_starts.append(i)
+            patch_counts.append(2)
+    else:
+        patch_deg_u = 3
+        var half = m // 2
+        patch_starts.append(0)
+        patch_counts.append(half + 1)
+        patch_starts.append(half)
+        patch_counts.append(m - half + 1)
+
+    var n_walls = len(patch_starts)
+    var wall_surfs = List[NurbsSurface3D]()
+    for w in range(n_walls):
+        var st = patch_starts[w]
+        var cnt = patch_counts[w]
+        var grid = List[List[Vec3d]]()
+        for iu in range(cnt):
+            var col = List[Vec3d]()
+            var p_idx = (st + iu) % m
+            for k in range(k_cnt):
+                col.append(secs[k][p_idx])
+            grid.append(col^)
+        var u_params = List[Float64]()
+        for iu in range(cnt):
+            u_params.append(Float64(iu) / Float64(cnt - 1))
+        wall_surfs.append(_loft_grid_shared_v(grid, u_params, v_params, patch_deg_u, deg_v))
+
+    # Build canonical corner vertices, seam edges, bottom edges, and top edges directly from NURBS iso-curves
+    var v_bot = List[Int]()
+    var v_top = List[Int]()
+    var e_seam = List[Int]()
+    for w in range(n_walls):
+        var s = wall_surfs[w].copy()
+        var vb_id = solid.add_vertex(s.eval_point(0.0, 0.0))
+        var vt_id = solid.add_vertex(s.eval_point(0.0, 1.0))
+        v_bot.append(vb_id)
+        v_top.append(vt_id)
+        var seam_cpts = List[Vec4d]()
+        for j in range(s.num_v):
+            seam_cpts.append(s.ctrl_pts[0 * s.num_v + j])
+        var seam_c3 = NurbsCurve3D(s.deg_v, s.knots_v, seam_cpts)
+        e_seam.append(solid.add_edge(vb_id, vt_id, seam_c3))
+
+    var e_bot = List[Int]()
+    var e_top = List[Int]()
+    for w in range(n_walls):
+        var s = wall_surfs[w].copy()
+        var w_next = (w + 1) % n_walls
+        var bot_cpts = List[Vec4d]()
+        var top_cpts = List[Vec4d]()
+        for i in range(s.num_u):
+            bot_cpts.append(s.ctrl_pts[i * s.num_v + 0])
+            top_cpts.append(s.ctrl_pts[i * s.num_v + (s.num_v - 1)])
+        var bot_c3 = NurbsCurve3D(s.deg_u, s.knots_u, bot_cpts)
+        var top_c3 = NurbsCurve3D(s.deg_u, s.knots_u, top_cpts)
+        e_bot.append(solid.add_edge(v_bot[w], v_bot[w_next], bot_c3))
+        e_top.append(solid.add_edge(v_top[w], v_top[w_next], top_c3))
+
+    # Planar bottom cap (outward normal = -n_bot_ccw)
+    var fr_bot = Frame3d.from_origin_z(c_bot, vec3d_neg(n_bot_ccw))
+    var s_bot = AnalyticSurf3D.make_plane_frame(fr_bot)
+    var f_bot = TrimmedFace(s_bot, True)
+    var l_bot = UVLoop(True)
+    var kb = n_walls - 1
+    while kb >= 0:
+        var eid = e_bot[kb]
+        var e = solid.edges[eid].copy()
+        var pc = _fit_pcurve_for_curve_3d(f_bot, e.curve_3d, -1.0e6, 1.0e6, 25)
+        l_bot.add_coedge(CoEdge(eid, e.curve_3d, pc, False))
+        kb -= 1
+    f_bot.set_outer_loop(l_bot)
+    solid.faces.append(f_bot^)
+    solid.face_tags.append(Int32(0)); solid.face_origins.append("loft:bot")
+
+    # Planar top cap (outward normal = +n_top_ccw)
+    var fr_top = Frame3d.from_origin_z(c_top, n_top_ccw)
+    var s_top = AnalyticSurf3D.make_plane_frame(fr_top)
+    var f_top = TrimmedFace(s_top, True)
+    var l_top = UVLoop(True)
+    for w in range(n_walls):
+        var eid = e_top[w]
+        var e = solid.edges[eid].copy()
+        var pc = _fit_pcurve_for_curve_3d(f_top, e.curve_3d, -1.0e6, 1.0e6, 25)
+        l_top.add_coedge(CoEdge(eid, e.curve_3d, pc, True))
+    f_top.set_outer_loop(l_top)
+    solid.faces.append(f_top^)
+    solid.face_tags.append(Int32(1)); solid.face_origins.append("loft:top")
+
+    # NURBS lateral faces
+    for w in range(n_walls):
+        var w_next = (w + 1) % n_walls
+        var f_w = TrimmedFace(wall_surfs[w], True)
+        var l_w = UVLoop(True)
+        var eb_e = solid.edges[e_bot[w]].copy()
+        var es_r = solid.edges[e_seam[w_next]].copy()
+        var et_e = solid.edges[e_top[w]].copy()
+        var es_l = solid.edges[e_seam[w]].copy()
+        l_w.add_coedge(CoEdge(e_bot[w], eb_e.curve_3d, PCurve2D(NurbsCurve2D.make_line(Vec2d(0.0, 0.0), Vec2d(1.0, 0.0)), 0.0, 1.0), True))
+        l_w.add_coedge(CoEdge(e_seam[w_next], es_r.curve_3d, PCurve2D(NurbsCurve2D.make_line(Vec2d(1.0, 0.0), Vec2d(1.0, 1.0)), 0.0, 1.0), True))
+        l_w.add_coedge(CoEdge(e_top[w], et_e.curve_3d, PCurve2D(NurbsCurve2D.make_line(Vec2d(0.0, 1.0), Vec2d(1.0, 1.0)), 0.0, 1.0), False))
+        l_w.add_coedge(CoEdge(e_seam[w], es_l.curve_3d, PCurve2D(NurbsCurve2D.make_line(Vec2d(0.0, 0.0), Vec2d(0.0, 1.0)), 0.0, 1.0), False))
+        f_w.set_outer_loop(l_w)
+        solid.faces.append(f_w^)
+        solid.face_tags.append(Int32(2 + w)); solid.face_origins.append("loft:wall" + String(w))
+
     solid.recompute_aabbs()
     return solid^
 
@@ -1768,6 +3045,17 @@ def tessellate_trimmed_brep_watertight(
                 # Match horizontal resolution of curved boundary so vertical rulings stay tight
                 nu_grid = max(8, min(24, Int(ceil(du / 0.18))))
                 nv_grid = max(2, min(6, Int(ceil(dv / 0.75))))
+            elif not face.use_nurbs and face.analytic_surf.kind == SURFACE_CONE:
+                nu_grid = max(10, min(24, Int(ceil(du / 0.16))))
+                nv_grid = max(3, min(8, Int(ceil(dv / 0.5))))
+            elif not face.use_nurbs and face.analytic_surf.kind == SURFACE_TORUS:
+                var step_u = max(0.12, sqrt(2.0 * max(chord_tol, 1.0e-3) / max(face.analytic_surf.radius, 0.1)))
+                var step_v = max(0.14, sqrt(2.0 * max(chord_tol, 1.0e-3) / max(face.analytic_surf.minor_radius, 0.05)))
+                nu_grid = max(10, min(20, Int(ceil(du / step_u))))
+                nv_grid = max(10, min(20, Int(ceil(dv / step_v))))
+            elif face.use_nurbs:
+                nu_grid = 12
+                nv_grid = 8
             else:
                 nu_grid = 7
                 nv_grid = 7
@@ -1976,6 +3264,9 @@ def _refine_ssi_coedge_crossing(
     u_lo: Float64,
     u_hi: Float64,
     is_periodic_u: Bool,
+    v_lo: Float64 = -1.0e30,
+    v_hi: Float64 = 1.0e30,
+    is_periodic_v: Bool = False,
 ) -> Float64:
     """2x2 Newton-Raphson refinement of `project_face(ssi(t)) == ce.pcurve(s)` to `1e-12`."""
     var t = clamp_f64(t_init, t_lo, t_hi)
@@ -1987,12 +3278,17 @@ def _refine_ssi_coedge_crossing(
     for _ in range(14):
         var q_ev = ce.pcurve.eval_d2(s)
         var q = q_ev.p
-        var p = _project_point_on_face(face, _ssi_eval_point(ssi, t), u_lo, u_hi)
+        var p = _project_point_on_face(face, _ssi_eval_point(ssi, t), u_lo, u_hi, v_lo, v_hi)
         if is_periodic_u:
             while p.u - q.u > GEOM_PI:
                 p.u -= GEOM_TAU
             while p.u - q.u < -GEOM_PI:
                 p.u += GEOM_TAU
+        if is_periodic_v:
+            while p.v - q.v > GEOM_PI:
+                p.v -= GEOM_TAU
+            while p.v - q.v < -GEOM_PI:
+                p.v += GEOM_TAU
         var r = p - q
         var err = r.length()
         if err < best_err:
@@ -2006,8 +3302,8 @@ def _refine_ssi_coedge_crossing(
         var dt_span = tp - tm
         if dt_span <= 1.0e-15:
             break
-        var pp = _project_point_on_face(face, _ssi_eval_point(ssi, tp), u_lo, u_hi)
-        var pm = _project_point_on_face(face, _ssi_eval_point(ssi, tm), u_lo, u_hi)
+        var pp = _project_point_on_face(face, _ssi_eval_point(ssi, tp), u_lo, u_hi, v_lo, v_hi)
+        var pm = _project_point_on_face(face, _ssi_eval_point(ssi, tm), u_lo, u_hi, v_lo, v_hi)
         if is_periodic_u:
             while pp.u - p.u > GEOM_PI:
                 pp.u -= GEOM_TAU
@@ -2017,6 +3313,15 @@ def _refine_ssi_coedge_crossing(
                 pm.u -= GEOM_TAU
             while pm.u - p.u < -GEOM_PI:
                 pm.u += GEOM_TAU
+        if is_periodic_v:
+            while pp.v - p.v > GEOM_PI:
+                pp.v -= GEOM_TAU
+            while pp.v - p.v < -GEOM_PI:
+                pp.v += GEOM_TAU
+            while pm.v - p.v > GEOM_PI:
+                pm.v -= GEOM_TAU
+            while pm.v - p.v < -GEOM_PI:
+                pm.v += GEOM_TAU
         var dp = (pp - pm) * (1.0 / dt_span)
         var dq = q_ev.d1
 
@@ -2039,12 +3344,17 @@ def _refine_ssi_coedge_crossing(
         s = s_next
 
     var q_fin = ce.pcurve.eval(s)
-    var p_fin = _project_point_on_face(face, _ssi_eval_point(ssi, t), u_lo, u_hi)
+    var p_fin = _project_point_on_face(face, _ssi_eval_point(ssi, t), u_lo, u_hi, v_lo, v_hi)
     if is_periodic_u:
         while p_fin.u - q_fin.u > GEOM_PI:
             p_fin.u -= GEOM_TAU
         while p_fin.u - q_fin.u < -GEOM_PI:
             p_fin.u += GEOM_TAU
+    if is_periodic_v:
+        while p_fin.v - q_fin.v > GEOM_PI:
+            p_fin.v -= GEOM_TAU
+        while p_fin.v - q_fin.v < -GEOM_PI:
+            p_fin.v += GEOM_TAU
     if (p_fin - q_fin).length() < best_err:
         best_t = t
     return best_t
@@ -2094,41 +3404,57 @@ def _find_boundary_crossings_on_face(
         face.analytic_surf.kind == SURFACE_CYLINDER
         or face.analytic_surf.kind == SURFACE_SPHERE
         or face.analytic_surf.kind == SURFACE_CONE
+        or face.analytic_surf.kind == SURFACE_TORUS
+    )
+    var is_periodic_v = (not face.use_nurbs) and (
+        face.analytic_surf.kind == SURFACE_TORUS
     )
 
     var prev_t = t_lo
-    var prev_uv = _project_point_on_face(face, _ssi_eval_point(ssi, prev_t), u_lo, u_hi)
+    var prev_uv = _project_point_on_face(face, _ssi_eval_point(ssi, prev_t), u_lo, u_hi, v_lo, v_hi)
     if is_periodic_u:
-        var u_init = Array[Float64, 4](fill=0.0)
-        u_init[0] = u_lo
-        u_init[1] = u_hi
-        u_init[2] = u_lo - GEOM_TAU
-        u_init[3] = u_hi + GEOM_TAU
-        for uk in range(4):
+        var u_init = Array[Float64, 6](fill=0.0)
+        u_init[0] = u_lo; u_init[1] = u_hi
+        u_init[2] = u_lo - GEOM_TAU; u_init[3] = u_hi - GEOM_TAU
+        u_init[4] = u_lo + GEOM_TAU; u_init[5] = u_hi + GEOM_TAU
+        for uk in range(6):
             if abs(prev_uv.u - u_init[uk]) <= 1.0e-7:
+                breaks.append(t_lo)
+                break
+    if is_periodic_v:
+        var v_init = Array[Float64, 6](fill=0.0)
+        v_init[0] = v_lo; v_init[1] = v_hi
+        v_init[2] = v_lo - GEOM_TAU; v_init[3] = v_hi - GEOM_TAU
+        v_init[4] = v_lo + GEOM_TAU; v_init[5] = v_hi + GEOM_TAU
+        for vk in range(6):
+            if abs(prev_uv.v - v_init[vk]) <= 1.0e-7:
                 breaks.append(t_lo)
                 break
 
     for s in range(1, n_s + 1):
         var cur_t = t_lo + (t_hi - t_lo) * (Float64(s) / Float64(n_s))
-        var cur_uv = _project_point_on_face(face, _ssi_eval_point(ssi, cur_t), u_lo, u_hi)
+        var cur_uv = _project_point_on_face(face, _ssi_eval_point(ssi, cur_t), u_lo, u_hi, v_lo, v_hi)
 
-        # Unwrap cur_uv relative to prev_uv so crossing u_lo or u_hi is continuous
+        # Unwrap cur_uv relative to prev_uv so crossing u_lo/u_hi (or v_lo/v_hi for Torus) is continuous
         var cur_uv_cont = cur_uv
         if is_periodic_u:
             while cur_uv_cont.u - prev_uv.u > GEOM_PI:
                 cur_uv_cont.u -= GEOM_TAU
             while cur_uv_cont.u - prev_uv.u < -GEOM_PI:
                 cur_uv_cont.u += GEOM_TAU
+        if is_periodic_v:
+            while cur_uv_cont.v - prev_uv.v > GEOM_PI:
+                cur_uv_cont.v -= GEOM_TAU
+            while cur_uv_cont.v - prev_uv.v < -GEOM_PI:
+                cur_uv_cont.v += GEOM_TAU
 
-        # 1. Exact iso-u boundary crossings on periodic faces (cylinder/sphere seams!)
+        # 1. Exact iso-u boundary crossings on periodic faces (cylinder/sphere/cone/torus seams!)
         if is_periodic_u:
-            var u_targets = Array[Float64, 4](fill=0.0)
-            u_targets[0] = u_lo
-            u_targets[1] = u_hi
-            u_targets[2] = u_lo - GEOM_TAU
-            u_targets[3] = u_hi + GEOM_TAU
-            for uk in range(4):
+            var u_targets = Array[Float64, 6](fill=0.0)
+            u_targets[0] = u_lo; u_targets[1] = u_hi
+            u_targets[2] = u_lo - GEOM_TAU; u_targets[3] = u_hi - GEOM_TAU
+            u_targets[4] = u_lo + GEOM_TAU; u_targets[5] = u_hi + GEOM_TAU
+            for uk in range(6):
                 var ut = u_targets[uk]
                 var d0 = prev_uv.u - ut
                 var d1 = cur_uv_cont.u - ut
@@ -2140,12 +3466,41 @@ def _find_boundary_crossings_on_face(
                         var fa = d0
                         for _ in range(36):
                             var lm = 0.5 * (la + lb)
-                            var uvm = _project_point_on_face(face, _ssi_eval_point(ssi, lm), u_lo, u_hi)
+                            var uvm = _project_point_on_face(face, _ssi_eval_point(ssi, lm), u_lo, u_hi, v_lo, v_hi)
                             while uvm.u - prev_uv.u > GEOM_PI:
                                 uvm.u -= GEOM_TAU
                             while uvm.u - prev_uv.u < -GEOM_PI:
                                 uvm.u += GEOM_TAU
                             var fm = uvm.u - ut
+                            if (fa <= 0.0 and fm <= 0.0) or (fa >= 0.0 and fm >= 0.0):
+                                la = lm; fa = fm
+                            else:
+                                lb = lm
+                        breaks.append(0.5 * (la + lb))
+
+        # 1b. Exact iso-v boundary crossings on periodic torus faces
+        if is_periodic_v:
+            var v_targets = Array[Float64, 6](fill=0.0)
+            v_targets[0] = v_lo; v_targets[1] = v_hi
+            v_targets[2] = v_lo - GEOM_TAU; v_targets[3] = v_hi - GEOM_TAU
+            v_targets[4] = v_lo + GEOM_TAU; v_targets[5] = v_hi + GEOM_TAU
+            for vk in range(6):
+                var vt = v_targets[vk]
+                var d0 = prev_uv.v - vt
+                var d1 = cur_uv_cont.v - vt
+                if (d0 <= 0.0 and d1 >= 0.0) or (d0 >= 0.0 and d1 <= 0.0):
+                    if abs(d1 - d0) > 1.0e-12:
+                        var la = prev_t
+                        var lb = cur_t
+                        var fa = d0
+                        for _ in range(36):
+                            var lm = 0.5 * (la + lb)
+                            var uvm = _project_point_on_face(face, _ssi_eval_point(ssi, lm), u_lo, u_hi, v_lo, v_hi)
+                            while uvm.v - prev_uv.v > GEOM_PI:
+                                uvm.v -= GEOM_TAU
+                            while uvm.v - prev_uv.v < -GEOM_PI:
+                                uvm.v += GEOM_TAU
+                            var fm = uvm.v - vt
                             if (fa <= 0.0 and fm <= 0.0) or (fa >= 0.0 and fm >= 0.0):
                                 la = lm; fa = fm
                             else:
@@ -2162,12 +3517,16 @@ def _find_boundary_crossings_on_face(
                 ):
                     # Exact iso-u seam crossing already refined to 1e-12 in step 1
                     continue
+                if is_periodic_v and ce_is_outer[ci] and abs(pa.v - pb.v) <= 1.0e-9 and (
+                    abs(pa.v - v_lo) <= 1.0e-6 or abs(pa.v - v_hi) <= 1.0e-6
+                ):
+                    continue
                 var hit = _seg_intersect_2d(prev_uv, cur_uv_cont, pa, pb)
                 if hit[0]:
                     var t_est = prev_t + (cur_t - prev_t) * hit[1]
                     var s_est = ce_svals[ci][k] + (ce_svals[ci][k + 1] - ce_svals[ci][k]) * hit[2]
                     var t_cross = _refine_ssi_coedge_crossing(
-                        ssi, t_est, t_lo, t_hi, s_est, all_coedges[ci], face, u_lo, u_hi, is_periodic_u
+                        ssi, t_est, t_lo, t_hi, s_est, all_coedges[ci], face, u_lo, u_hi, is_periodic_u, v_lo, v_hi, is_periodic_v
                     )
                     breaks.append(t_cross)
 
@@ -2191,8 +3550,8 @@ def _trim_ssi_curve_to_face_pair(
 
     var t_lo = ssi.t_min
     var t_hi = ssi.t_max
-    if ssi.kind == SSI_CURVE_LINE:
-        # Clamp infinite line to overlap AABB of fa and fb
+    if ssi.kind == SSI_CURVE_LINE or ssi.kind == SSI_CURVE_PARABOLA or ssi.kind == SSI_CURVE_HYPERBOLA:
+        # Clamp unbounded curve to overlap AABB of fa and fb
         var omin = Vec3d(
             max(bba.min_pt.x, bbb.min_pt.x) - 0.1,
             max(bba.min_pt.y, bbb.min_pt.y) - 0.1,
@@ -2203,10 +3562,10 @@ def _trim_ssi_curve_to_face_pair(
             min(bba.max_pt.y, bbb.max_pt.y) + 0.1,
             min(bba.max_pt.z, bbb.max_pt.z) + 0.1,
         )
-        var d = ssi.frame.x_dir
         var o = ssi.frame.origin
-        t_lo = 1.0e300
-        t_hi = -1.0e300
+        var axis_proj = ssi.frame.x_dir if ssi.kind == SSI_CURVE_LINE else ssi.frame.y_dir
+        var p_lo = 1.0e300
+        var p_hi = -1.0e300
         for cx in range(2):
             for cy in range(2):
                 for cz in range(2):
@@ -2215,11 +3574,23 @@ def _trim_ssi_curve_to_face_pair(
                         omin.y if cy == 0 else omax.y,
                         omin.z if cz == 0 else omax.z,
                     )
-                    var tp = (corner - o).dot(d)
-                    t_lo = min(t_lo, tp)
-                    t_hi = max(t_hi, tp)
-        if t_hi <= t_lo + 1.0e-9:
-            return out_segs^
+                    var tp = (corner - o).dot(axis_proj)
+                    p_lo = min(p_lo, tp)
+                    p_hi = max(p_hi, tp)
+        if ssi.kind == SSI_CURVE_LINE:
+            t_lo = p_lo
+            t_hi = p_hi
+            if t_hi <= t_lo + 1.0e-9:
+                return out_segs^
+        elif ssi.kind == SSI_CURVE_PARABOLA:
+            t_lo = p_lo - 0.1
+            t_hi = p_hi + 0.1
+        else:
+            var sb = max(abs(ssi.param_b), 1.0e-6)
+            var y0 = p_lo / sb
+            var y1 = p_hi / sb
+            t_lo = log(y0 + sqrt(y0 * y0 + 1.0)) - 0.25
+            t_hi = log(y1 + sqrt(y1 * y1 + 1.0)) + 0.25
 
     var breaks = List[Float64]()
     if not ssi.is_closed:
@@ -2264,8 +3635,8 @@ def _trim_ssi_curve_to_face_pair(
             continue
         var tm = 0.5 * (ta + tb)
         var pm = _ssi_eval_point(ssi, tm)
-        var uva = _project_point_on_face(fa, pm, ua0, ua1)
-        var uvb = _project_point_on_face(fb, pm, ub0, ub1)
+        var uva = _project_point_on_face(fa, pm, ua0, ua1, va0, va1)
+        var uvb = _project_point_on_face(fb, pm, ub0, ub1, vb0, vb1)
         if not (_face_uv_contains_tol(fa, uva, ua0, ua1, va0, va1) and _face_uv_contains_tol(fb, uvb, ub0, ub1, vb0, vb1)):
             continue
         # Ensure non-degenerate 3D length
@@ -2289,8 +3660,8 @@ def _trim_ssi_curve_to_face_pair(
                 prms.append(s)
             c3 = _fit_nurbs_curve_3d(pts3, prms)
 
-        var pca = _fit_pcurve_for_curve_3d(fa, c3, ua0, ua1, fit_samples)
-        var pcb = _fit_pcurve_for_curve_3d(fb, c3, ub0, ub1, fit_samples)
+        var pca = _fit_pcurve_for_curve_3d(fa, c3, ua0, ua1, fit_samples, va0, va1)
+        var pcb = _fit_pcurve_for_curve_3d(fb, c3, ub0, ub1, fit_samples, vb0, vb1)
         out_segs.append((c3^, pca^, pcb^))
 
     return out_segs^
@@ -2487,9 +3858,237 @@ def _coedge_angles(ce: CoEdge) -> Tuple[Float64, Float64]:
     return (atan2(d_dep.v, d_dep.u), atan2(d_rev.v, d_rev.u))
 
 
+def _find_or_add_vertex_3d(
+    mut vertices: List[Vec3d], p: Vec3d, tol: Float64 = 5.0e-5
+) -> Int:
+    var tol2 = tol * tol
+    for i in range(len(vertices)):
+        if vec3d_dist_sq(vertices[i], p) <= tol2:
+            return i
+    var idx = len(vertices)
+    vertices.append(p)
+    return idx
+
+
+def _refine_pcurve_pcurve_crossing(
+    pc_a: PCurve2D,
+    pc_b: PCurve2D,
+    ta_init: Float64,
+    tb_init: Float64,
+) -> Tuple[Float64, Float64]:
+    """2x2 Newton-Raphson refinement of `pc_a(ta) == pc_b(tb)` to `1e-12`."""
+    var ta = clamp_f64(ta_init, pc_a.t0, pc_a.t1)
+    var tb = clamp_f64(tb_init, pc_b.t0, pc_b.t1)
+    var best_ta = ta
+    var best_tb = tb
+    var best_err = (pc_a.eval(ta) - pc_b.eval(tb)).length()
+
+    for _ in range(12):
+        var ea = pc_a.eval_d2(ta)
+        var eb = pc_b.eval_d2(tb)
+        var r = ea.p - eb.p
+        var err = r.length()
+        if err < best_err:
+            best_err = err
+            best_ta = ta
+            best_tb = tb
+        if err <= 1.0e-12:
+            return (ta, tb)
+        var a11 = ea.d1.u
+        var a12 = -eb.d1.u
+        var a21 = ea.d1.v
+        var a22 = -eb.d1.v
+        var det = a11 * a22 - a12 * a21
+        if abs(det) <= 1.0e-18:
+            break
+        var dta = (-r.u * a22 + r.v * a12) / det
+        var dtb = (a11 * (-r.v) - a21 * (-r.u)) / det
+        var ta_n = clamp_f64(ta + dta, pc_a.t0, pc_a.t1)
+        var tb_n = clamp_f64(tb + dtb, pc_b.t0, pc_b.t1)
+        if abs(ta_n - ta) + abs(tb_n - tb) <= 1.0e-13:
+            ta = ta_n
+            tb = tb_n
+            break
+        ta = ta_n
+        tb = tb_n
+
+    var fin_err = (pc_a.eval(ta) - pc_b.eval(tb)).length()
+    if fin_err < best_err:
+        best_ta = ta
+        best_tb = tb
+    return (best_ta, best_tb)
+
+
+def _find_or_add_split_edge(
+    mut edges_table: List[TopoCurveEdge],
+    va: Int,
+    vb: Int,
+    sub_c3: NurbsCurve3D,
+) -> Int:
+    """Reuse an already-created split edge with identical endpoints and midpoint, or allocate new."""
+    var dom = sub_c3.domain()
+    var pm = sub_c3.eval_point(0.5 * (dom.u + dom.v))
+    for eid in range(len(edges_table)):
+        var e = edges_table[eid].copy()
+        if e.is_degenerate:
+            continue
+        if e.v0 == va and e.v1 == vb:
+            var em = e.curve_3d.eval_point(0.5 * (e.t0 + e.t1))
+            if vec3d_dist(pm, em) <= 5.0e-4:
+                return eid
+    var new_eid = len(edges_table)
+    edges_table.append(TopoCurveEdge(new_eid, va, vb, sub_c3, False))
+    return new_eid
+
+
+def _collect_ssi_crossing_paves_for_list(
+    ssi_lists: List[List[_FaceSSIEdge]],
+    mut vertices: List[Vec3d],
+    mut edges_table: List[TopoCurveEdge],
+    mut ssi_paves: List[_EdgePave],
+):
+    """Detect all interior SSI-SSI crossings across faces and record canonical edge paves."""
+    for fi in range(len(ssi_lists)):
+        var active = ssi_lists[fi].copy()
+        var m = len(active)
+        if m < 2:
+            continue
+        for i in range(m):
+            for j in range(i + 1, m):
+                var n_s = 24
+                var pc_i = active[i].pcurve.copy()
+                var pc_j = active[j].pcurve.copy()
+                for si in range(n_s):
+                    var ti0 = pc_i.t0 + (pc_i.t1 - pc_i.t0) * (Float64(si) / Float64(n_s))
+                    var ti1 = pc_i.t0 + (pc_i.t1 - pc_i.t0) * (Float64(si + 1) / Float64(n_s))
+                    var a0 = pc_i.eval(ti0); var a1 = pc_i.eval(ti1)
+                    for sj in range(n_s):
+                        var tj0 = pc_j.t0 + (pc_j.t1 - pc_j.t0) * (Float64(sj) / Float64(n_s))
+                        var tj1 = pc_j.t0 + (pc_j.t1 - pc_j.t0) * (Float64(sj + 1) / Float64(n_s))
+                        var b0 = pc_j.eval(tj0); var b1 = pc_j.eval(tj1)
+                        var hit = _seg_intersect_2d(a0, a1, b0, b1)
+                        if hit[0]:
+                            var ti_est = ti0 + (ti1 - ti0) * hit[1]
+                            var tj_est = tj0 + (tj1 - tj0) * hit[2]
+                            var refined = _refine_pcurve_pcurve_crossing(pc_i, pc_j, ti_est, tj_est)
+                            var ti = refined[0]
+                            var tj = refined[1]
+                            var span_i = pc_i.t1 - pc_i.t0
+                            var span_j = pc_j.t1 - pc_j.t0
+                            var in_i = ti > pc_i.t0 + 1.0e-4 * span_i and ti < pc_i.t1 - 1.0e-4 * span_i
+                            var in_j = tj > pc_j.t0 + 1.0e-4 * span_j and tj < pc_j.t1 - 1.0e-4 * span_j
+                            if not in_i and not in_j:
+                                continue
+                            var ei = edges_table[active[i].edge_id].copy()
+                            var ej = edges_table[active[j].edge_id].copy()
+                            var frac_i = (ti - pc_i.t0) / span_i if abs(span_i) > 1.0e-15 else 0.0
+                            var frac_j = (tj - pc_j.t0) / span_j if abs(span_j) > 1.0e-15 else 0.0
+                            var t3_i = ei.t0 + (ei.t1 - ei.t0) * frac_i
+                            var t3_j = ej.t0 + (ej.t1 - ej.t0) * frac_j
+                            var p_cross = (ei.curve_3d.eval_point(t3_i) + ej.curve_3d.eval_point(t3_j)) * 0.5
+                            var v_cross = _find_or_add_vertex_3d(vertices, p_cross, 5.0e-5)
+                            if in_i:
+                                ssi_paves.append(_EdgePave(active[i].edge_id, t3_i, v_cross))
+                            if in_j:
+                                ssi_paves.append(_EdgePave(active[j].edge_id, t3_j, v_cross))
+
+
+def _apply_ssi_paves_to_face_lists(
+    mut ssi_lists: List[List[_FaceSSIEdge]],
+    edges_table: List[TopoCurveEdge],
+    split_ids: List[List[Int]],
+    split_ta: List[List[Float64]],
+    split_tb: List[List[Float64]],
+):
+    for fi in range(len(ssi_lists)):
+        var old_list = ssi_lists[fi].copy()
+        var new_list = List[_FaceSSIEdge]()
+        for si in range(len(old_list)):
+            var se = old_list[si].copy()
+            var eid = se.edge_id
+            if eid >= len(split_ids) or len(split_ids[eid]) == 0:
+                new_list.append(se^)
+                continue
+            var orig_e = edges_table[eid].copy()
+            var orig_span = orig_e.t1 - orig_e.t0
+            var pc_span = se.pcurve.t1 - se.pcurve.t0
+            for k in range(len(split_ids[eid])):
+                var sub_eid = split_ids[eid][k]
+                var sub_e = edges_table[sub_eid].copy()
+                var f0 = (split_ta[eid][k] - orig_e.t0) / orig_span if abs(orig_span) > 1.0e-15 else 0.0
+                var f1 = (split_tb[eid][k] - orig_e.t0) / orig_span if abs(orig_span) > 1.0e-15 else 1.0
+                var sub_pc = _subpcurve_2d(se.pcurve, se.pcurve.t0 + pc_span * f0, se.pcurve.t0 + pc_span * f1)
+                new_list.append(_FaceSSIEdge(sub_eid, sub_e.v0, sub_e.v1, sub_e.curve_3d, sub_pc))
+        ssi_lists[fi] = new_list^
+
+
+def _propagate_ssi_crossings(
+    mut ssi_on_a: List[List[_FaceSSIEdge]],
+    mut ssi_on_b: List[List[_FaceSSIEdge]],
+    mut vertices: List[Vec3d],
+    mut edges_table: List[TopoCurveEdge],
+):
+    """Split any SSI edges that cross strictly inside a face and propagate canonical splits to BOTH solids."""
+    var ssi_paves = List[_EdgePave]()
+    _collect_ssi_crossing_paves_for_list(ssi_on_a, vertices, edges_table, ssi_paves)
+    _collect_ssi_crossing_paves_for_list(ssi_on_b, vertices, edges_table, ssi_paves)
+    if len(ssi_paves) == 0:
+        return
+
+    var n_orig_edges = len(edges_table)
+    var split_ids = List[List[Int]]()
+    var split_ta = List[List[Float64]]()
+    var split_tb = List[List[Float64]]()
+    for eid in range(n_orig_edges):
+        var ts = List[Float64]()
+        var vids = List[Int]()
+        var e = edges_table[eid].copy()
+        for pi in range(len(ssi_paves)):
+            if ssi_paves[pi].edge_id == eid:
+                ts.append(ssi_paves[pi].t)
+                vids.append(ssi_paves[pi].vid)
+        if len(ts) == 0:
+            split_ids.append(List[Int]())
+            split_ta.append(List[Float64]())
+            split_tb.append(List[Float64]())
+            continue
+        for i in range(1, len(ts)):
+            var kt = ts[i]; var kv = vids[i]
+            var j = i - 1
+            while j >= 0 and ts[j] > kt:
+                ts[j + 1] = ts[j]; vids[j + 1] = vids[j]; j -= 1
+            ts[j + 1] = kt; vids[j + 1] = kv
+        var uts = List[Float64]()
+        var uvids = List[Int]()
+        uts.append(e.t0); uvids.append(e.v0)
+        for i in range(len(ts)):
+            if ts[i] > uts[len(uts) - 1] + 1.0e-5 and ts[i] < e.t1 - 1.0e-5:
+                uts.append(ts[i]); uvids.append(vids[i])
+        uts.append(e.t1); uvids.append(e.v1)
+        var s_ids = List[Int]()
+        var s_ta = List[Float64]()
+        var s_tb = List[Float64]()
+        for k in range(len(uts) - 1):
+            var ta = uts[k]; var tb = uts[k + 1]
+            if uvids[k] == uvids[k + 1]:
+                continue
+            var sub_c3 = _subcurve_3d(e.curve_3d, ta, tb)
+            var new_eid = _find_or_add_split_edge(edges_table, uvids[k], uvids[k + 1], sub_c3)
+            s_ids.append(new_eid)
+            s_ta.append(ta)
+            s_tb.append(tb)
+        split_ids.append(s_ids^)
+        split_ta.append(s_ta^)
+        split_tb.append(s_tb^)
+
+    _apply_ssi_paves_to_face_lists(ssi_on_a, edges_table, split_ids, split_ta, split_tb)
+    _apply_ssi_paves_to_face_lists(ssi_on_b, edges_table, split_ids, split_ta, split_tb)
+
+
 def _split_face_by_ssi_edges(
     face: TrimmedFace,
     ssi_edges: List[_FaceSSIEdge],
+    mut vertices_table: List[Vec3d],
     mut edges_table: List[TopoCurveEdge],
 ) -> List[TrimmedFace]:
     """Split `face`'s UV domain along interior `ssi_edges` via planar half-edge arrangement."""
@@ -2498,7 +4097,8 @@ def _split_face_by_ssi_edges(
         result.append(face.copy())
         return result^
 
-    # First check if any pair of SSI edges cross each other strictly inside the face; if so, split!
+    # First check if any pair of SSI edges cross each other strictly inside the face; if so,
+    # refine crossings to 1e-12, create exact new crossing vertices, and split cleanly!
     var active_ssi = ssi_edges.copy()
     var n_orig_ssi = len(active_ssi)
     var ssi_breaks = List[List[Float64]]()
@@ -2519,8 +4119,11 @@ def _split_face_by_ssi_edges(
                     var b0 = pc_j.eval(tj0); var b1 = pc_j.eval(tj1)
                     var hit = _seg_intersect_2d(a0, a1, b0, b1)
                     if hit[0]:
-                        var ti = ti0 + (ti1 - ti0) * hit[1]
-                        var tj = tj0 + (tj1 - tj0) * hit[2]
+                        var ti_est = ti0 + (ti1 - ti0) * hit[1]
+                        var tj_est = tj0 + (tj1 - tj0) * hit[2]
+                        var refined = _refine_pcurve_pcurve_crossing(pc_i, pc_j, ti_est, tj_est)
+                        var ti = refined[0]
+                        var tj = refined[1]
                         if ti > pc_i.t0 + 1.0e-4 and ti < pc_i.t1 - 1.0e-4:
                             ssi_breaks[i].append(ti)
                         if tj > pc_j.t0 + 1.0e-4 and tj < pc_j.t1 - 1.0e-4:
@@ -2532,17 +4135,41 @@ def _split_face_by_ssi_edges(
             final_ssi.append(active_ssi[i].copy())
         else:
             var br = ssi_breaks[i].copy()
-            br.append(active_ssi[i].pcurve.t0)
-            br.append(active_ssi[i].pcurve.t1)
+            var pc_t0 = active_ssi[i].pcurve.t0
+            var pc_t1 = active_ssi[i].pcurve.t1
+            br.append(pc_t0)
+            br.append(pc_t1)
             _sort_unique_f64(br, 1.0e-4)
             var e0 = active_ssi[i].copy()
-            for k in range(len(br) - 1):
-                var ta = br[k]; var tb = br[k + 1]
-                var sub_c3 = _subcurve_3d(e0.curve_3d, ta, tb)
-                var sub_pc = _subpcurve_2d(e0.pcurve, ta, tb)
-                var new_eid = len(edges_table)
-                edges_table.append(TopoCurveEdge(new_eid, e0.v0, e0.v1, sub_c3, False))
-                final_ssi.append(_FaceSSIEdge(new_eid, e0.v0, e0.v1, sub_c3, sub_pc))
+            var c3_dom = e0.curve_3d.domain()
+            var pc_span = pc_t1 - pc_t0
+            var c3_span = c3_dom.v - c3_dom.u
+
+            # Allocate exact crossing vertices at every interior break parameter
+            var br_vids = List[Int]()
+            var br_t3 = List[Float64]()
+            var nb = len(br)
+            for k in range(nb):
+                var frac = (br[k] - pc_t0) / pc_span if abs(pc_span) > 1.0e-15 else 0.0
+                var t3 = c3_dom.u + c3_span * frac
+                br_t3.append(t3)
+                if k == 0:
+                    br_vids.append(e0.v0)
+                elif k == nb - 1:
+                    br_vids.append(e0.v1)
+                else:
+                    var p_cross = e0.curve_3d.eval_point(t3)
+                    br_vids.append(_find_or_add_vertex_3d(vertices_table, p_cross, 5.0e-5))
+
+            for k in range(nb - 1):
+                var va = br_vids[k]
+                var vb = br_vids[k + 1]
+                if va == vb:
+                    continue
+                var sub_c3 = _subcurve_3d(e0.curve_3d, br_t3[k], br_t3[k + 1])
+                var sub_pc = _subpcurve_2d(e0.pcurve, br[k], br[k + 1])
+                var new_eid = _find_or_add_split_edge(edges_table, va, vb, sub_c3)
+                final_ssi.append(_FaceSSIEdge(new_eid, va, vb, sub_c3, sub_pc))
 
     # Build 2D UV planar half-edge graph
     var nodes = List[Vec2d]()
@@ -2790,11 +4417,88 @@ def _point_in_mesh_sos(p: Vec3d, mesh: WatertightMeshReport) -> Bool:
     return (hits & 1) == 1
 
 
+def _point_in_mesh_sos_gpu(
+    p: Vec3d, mesh: WatertightMeshReport, mut used_orient3d_gpu: Bool
+) raises -> Bool:
+    """Exact `+X` ray-parity point-in-solid test batching candidate `orient3d` on MAX 26.8 GPU."""
+    var n_tri = mesh.triangle_count
+    var cand_tris = List[Int]()
+    var tets = List[Float64]()
+
+    for t in range(n_tri):
+        var i0 = mesh.indices[t * 3 + 0]
+        var i1 = mesh.indices[t * 3 + 1]
+        var i2 = mesh.indices[t * 3 + 2]
+        if i0 == i1 or i1 == i2 or i2 == i0:
+            continue
+        var a = mesh.positions[i0]
+        var b = mesh.positions[i1]
+        var c = mesh.positions[i2]
+        # Fast AABB rejection for +X ray (exact equality is preserved for SoS!)
+        if p.x > a.x and p.x > b.x and p.x > c.x:
+            continue
+        if p.y < a.y and p.y < b.y and p.y < c.y:
+            continue
+        if p.y > a.y and p.y > b.y and p.y > c.y:
+            continue
+        if p.z < a.z and p.z < b.z and p.z < c.z:
+            continue
+        if p.z > a.z and p.z > b.z and p.z > c.z:
+            continue
+        cand_tris.append(t)
+        tets.append(a.x); tets.append(a.y); tets.append(a.z)
+        tets.append(b.x); tets.append(b.y); tets.append(b.z)
+        tets.append(c.x); tets.append(c.y); tets.append(c.z)
+        tets.append(p.x); tets.append(p.y); tets.append(p.z)
+
+    var n_cand = len(cand_tris)
+    if n_cand == 0:
+        return False
+
+    var gpu_res = orient3d_exact_batch_gpu(tets, n_cand, False)
+    if gpu_res[0]:
+        used_orient3d_gpu = True
+    var gpu_signs = gpu_res[1].copy()
+
+    var hits = 0
+    for k in range(n_cand):
+        var t = cand_tris[k]
+        var i0 = mesh.indices[t * 3 + 0]
+        var i1 = mesh.indices[t * 3 + 1]
+        var i2 = mesh.indices[t * 3 + 2]
+        var a = mesh.positions[i0]
+        var b = mesh.positions[i1]
+        var c = mesh.positions[i2]
+
+        var o0 = orient2d_exact(a.y, a.z, b.y, b.z, p.y, p.z)
+        var o1 = orient2d_exact(b.y, b.z, c.y, c.z, p.y, p.z)
+        var o2 = orient2d_exact(c.y, c.z, a.y, a.z, p.y, p.z)
+        var s3 = Int(gpu_signs[k])
+
+        if o0 != 0.0 and o1 != 0.0 and o2 != 0.0 and s3 != 0:
+            var s0 = 1 if o0 > 0.0 else -1
+            var s1 = 1 if o1 > 0.0 else -1
+            var s2 = 1 if o2 > 0.0 else -1
+            if s0 == s1 and s1 == s2 and s3 == s0:
+                hits += 1
+        else:
+            # Exact boundary/coplanar tie -> symbolic SoS tie-breaker
+            if ray_tri_intersect_sos(
+                p,
+                a, UInt64(i0 + 1),
+                b, UInt64(i1 + 1),
+                c, UInt64(i2 + 1),
+            ):
+                hits += 1
+    return (hits & 1) == 1
+
+
 def _classify_face_vs_solid(
     face: TrimmedFace,
     other: TrimmedBRepSolid,
     other_mesh: WatertightMeshReport,
-) -> Int:
+    mut used_orient3d_gpu: Bool,
+) raises -> Int:
     """Classify `face` against `other` solid into `CLASS_OUT`, `CLASS_IN`, `CLASS_ON_SAME`, `CLASS_ON_OPP`."""
     var sample = _pick_face_interior_sample(face)
     var p = sample[0]
@@ -2820,7 +4524,7 @@ def _classify_face_vs_solid(
             continue
         var oface = other.faces[fi].copy()
         var uvb = _face_uv_bounds(oface)
-        var uv = _project_point_on_face(oface, p, uvb[0].u, uvb[1].u)
+        var uv = _project_point_on_face(oface, p, uvb[0].u, uvb[1].u, uvb[0].v, uvb[1].v)
         var ev_o = oface.eval_d2(uv.u, uv.v)
         if vec3d_dist(p, ev_o.p) <= 1.0e-4:
             if _face_uv_contains_tol(oface, uv, uvb[0].u, uvb[1].u, uvb[0].v, uvb[1].v):
@@ -2830,9 +4534,8 @@ def _classify_face_vs_solid(
                 if d < -0.99:
                     return CLASS_ON_OPP
 
-    # Exact Simulation-of-Simplicity ray-parity test (`ray_tri_intersect_sos`) +
-    # nearest-triangle exact Shewchuk `orient3d_exact` / `orient3d_sos` boundary verification.
-    var is_in = _point_in_mesh_sos(p, other_mesh)
+    # Batched GPU Shewchuk `orient3d_exact_batch_gpu` ray-triangle parity test + SoS tie-breaker
+    var is_in = _point_in_mesh_sos_gpu(p, other_mesh, used_orient3d_gpu)
     var best_t = -1
     var best_d2 = 1.0e300
     for t in range(other_mesh.triangle_count):
@@ -2851,15 +4554,34 @@ def _classify_face_vs_solid(
         var a = other_mesh.positions[i0]
         var b = other_mesh.positions[i1]
         var c = other_mesh.positions[i2]
-        var o3 = orient3d_exact(a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z, p.x, p.y, p.z)
-        if o3 == 0.0:
+        var near_tet = List[Float64]()
+        near_tet.append(a.x); near_tet.append(a.y); near_tet.append(a.z)
+        near_tet.append(b.x); near_tet.append(b.y); near_tet.append(b.z)
+        near_tet.append(c.x); near_tet.append(c.y); near_tet.append(c.z)
+        near_tet.append(p.x); near_tet.append(p.y); near_tet.append(p.z)
+        var near_gpu = orient3d_exact_batch_gpu(near_tet, 1, False)
+        if near_gpu[0]:
+            used_orient3d_gpu = True
+        var sgn = Int(near_gpu[1][0])
+        if sgn == 0:
             var sos_sgn = orient3d_sos(
                 a, UInt64(i0 + 1), b, UInt64(i1 + 1), c, UInt64(i2 + 1), p, UInt64(0xFFFFFFFE)
             )
             is_in = sos_sgn > 0
         else:
-            is_in = o3 > 0.0
+            is_in = sgn > 0
     return CLASS_IN if is_in else CLASS_OUT
+
+
+def classify_face_vs_solid_gpu(
+    face: TrimmedFace,
+    other: TrimmedBRepSolid,
+    other_mesh: WatertightMeshReport,
+) raises -> Tuple[Int, Bool]:
+    """Public wrapper returning `(classification, used_orient3d_gpu)` via `orient3d_exact_batch_gpu`."""
+    var used_o3d_gpu = False
+    var cls = _classify_face_vs_solid(face, other, other_mesh, used_o3d_gpu)
+    return (cls, used_o3d_gpu)
 
 
 def _surfaces_same_domain(f1: TrimmedFace, f2: TrimmedFace) -> Bool:
@@ -2922,12 +4644,24 @@ def _merge_same_domain_planar_faces(mut solid: TrimmedBRepSolid) -> Int:
                     )
                     new_loop.add_coedge(CoEdge(ce_j.edge_id, e.curve_3d, pc_reproj, ce_j.same_sense))
                 solid.faces[i].set_outer_loop(new_loop)
-                # Remove face j
+                # Remove face j (keeping T-Naming metadata synchronized)
                 var next_faces = List[TrimmedFace]()
+                var next_tags = List[Int32]()
+                var next_origins = List[String]()
+                var has_tags = len(solid.face_tags) == nf
+                var has_origins = len(solid.face_origins) == nf
                 for k in range(nf):
                     if k != j:
                         next_faces.append(solid.faces[k].copy())
+                        if has_tags:
+                            next_tags.append(solid.face_tags[k])
+                        if has_origins:
+                            next_origins.append(solid.face_origins[k])
                 solid.faces = next_faces^
+                if has_tags:
+                    solid.face_tags = next_tags^
+                if has_origins:
+                    solid.face_origins = next_origins^
                 merged += 1
                 changed = True
                 break
@@ -3096,6 +4830,17 @@ def _unify_edges_with_topo_common_blocks(
     return len(commons)
 
 
+def _has_closed_form_analytic_ssi(k1: Int, k2: Int) -> Bool:
+    """Return True iff `intersect_analytic_surfaces` has an exact closed-form solver for `(k1, k2)`."""
+    if k1 == SURFACE_TORUS or k2 == SURFACE_TORUS:
+        return False
+    if k1 == SURFACE_CONE and k2 != SURFACE_PLANE:
+        return False
+    if k2 == SURFACE_CONE and k1 != SURFACE_PLANE:
+        return False
+    return True
+
+
 def brep_boolean_curved(
     a: TrimmedBRepSolid, b: TrimmedBRepSolid, op: Int
 ) raises -> Tuple[TrimmedBRepSolid, BoolBooleanReport]:
@@ -3171,7 +4916,9 @@ def brep_boolean_curved(
         var bbb = b.face_aabbs[fj]
 
         var ssi_res: SSIResult
-        if not fa.use_nurbs and not fb.use_nurbs:
+        if not fa.use_nurbs and not fb.use_nurbs and _has_closed_form_analytic_ssi(
+            fa.analytic_surf.kind, fb.analytic_surf.kind
+        ):
             ssi_res = intersect_analytic_surfaces(fa.analytic_surf, fb.analytic_surf, 1.0e-9)
         else:
             var sa_n = fa.nurbs_surf.copy() if fa.use_nurbs else _analytic_face_to_nurbs(fa)
@@ -3238,21 +4985,43 @@ def brep_boolean_curved(
 
     work.vertices = work_a.vertices.copy()
     work.edges = work_a.edges.copy()
+
+    # Propagate any interior SSI-SSI crossings consistently across BOTH partner solids
+    _propagate_ssi_crossings(ssi_on_a, ssi_on_b, work.vertices, work.edges)
+
     var split_a = List[TrimmedFace]()
+    var split_a_tags = List[Int32]()
+    var split_a_origins = List[String]()
     var split_b = List[TrimmedFace]()
+    var split_b_tags = List[Int32]()
+    var split_b_origins = List[String]()
     for i in range(nA):
-        var subs = _split_face_by_ssi_edges(work_a.faces[i], ssi_on_a[i], work.edges)
+        var subs = _split_face_by_ssi_edges(work_a.faces[i], ssi_on_a[i], work.vertices, work.edges)
+        var base_tag = a.face_tags[i] if i < len(a.face_tags) else Int32(i)
+        var base_orig = a.face_origins[i] if i < len(a.face_origins) else ("A:" + String(i))
         for s in range(len(subs)):
             split_a.append(subs[s].copy())
+            split_a_tags.append(base_tag)
+            if len(subs) > 1:
+                split_a_origins.append(base_orig + "/s" + String(s))
+            else:
+                split_a_origins.append(base_orig)
     for j in range(nB):
-        var subs = _split_face_by_ssi_edges(work_a.faces[nA + j], ssi_on_b[j], work.edges)
+        var subs = _split_face_by_ssi_edges(work_a.faces[nA + j], ssi_on_b[j], work.vertices, work.edges)
+        var base_tag = b.face_tags[j] if j < len(b.face_tags) else Int32(10000 + j)
+        var base_orig = b.face_origins[j] if j < len(b.face_origins) else ("B:" + String(j))
         for s in range(len(subs)):
             split_b.append(subs[s].copy())
+            split_b_tags.append(base_tag)
+            if len(subs) > 1:
+                split_b_origins.append(base_orig + "/s" + String(s))
+            else:
+                split_b_origins.append(base_orig)
 
     var total_split_faces = len(split_a) + len(split_b)
 
     # -----------------------------------------------------------------------
-    # Stage 4: Exact Classification, Boolean Truth Table, Orientation & Same-Domain Merge
+    # Stage 4: Exact GPU-Batched Classification, Boolean Truth Table & Merge
     # -----------------------------------------------------------------------
     var mesh_a = tessellate_trimmed_brep_watertight(a, 0.015)
     var mesh_b = tessellate_trimmed_brep_watertight(b, 0.015)
@@ -3261,8 +5030,9 @@ def brep_boolean_curved(
     out_solid.vertices = work.vertices.copy()
     out_solid.edges = work.edges.copy()
 
+    var used_orient3d_gpu = False
     for i in range(len(split_a)):
-        var cls = _classify_face_vs_solid(split_a[i], b, mesh_b)
+        var cls = _classify_face_vs_solid(split_a[i], b, mesh_b, used_orient3d_gpu)
         var keep = False
         if op == BOOL_UNION:
             keep = (cls == CLASS_OUT or cls == CLASS_ON_SAME)
@@ -3272,9 +5042,11 @@ def brep_boolean_curved(
             keep = (cls == CLASS_IN or cls == CLASS_ON_SAME)
         if keep:
             out_solid.faces.append(split_a[i].copy())
+            out_solid.face_tags.append(split_a_tags[i])
+            out_solid.face_origins.append(split_a_origins[i])
 
     for j in range(len(split_b)):
-        var cls = _classify_face_vs_solid(split_b[j], a, mesh_a)
+        var cls = _classify_face_vs_solid(split_b[j], a, mesh_a, used_orient3d_gpu)
         var keep = False
         var flip = False
         if op == BOOL_UNION:
@@ -3289,12 +5061,17 @@ def brep_boolean_curved(
             if flip:
                 f_keep.same_sense = not f_keep.same_sense
             out_solid.faces.append(f_keep^)
+            out_solid.face_tags.append(split_b_tags[j])
+            out_solid.face_origins.append(split_b_origins[j])
+
+    used_gpu = used_gpu or used_orient3d_gpu
 
     # Unify coincident vertices & edges via `TopoBRep.unify_common_blocks` (`CommonBlock` invariant)
     var common_blocks_count = _unify_edges_with_topo_common_blocks(out_solid)
 
     # Merge adjacent coplanar Same-Domain faces
     var merged_sd = _merge_same_domain_planar_faces(out_solid)
+    out_solid.ensure_face_metadata("bool")
     out_solid.recompute_aabbs()
 
     # Count unique active edges referenced by surviving faces

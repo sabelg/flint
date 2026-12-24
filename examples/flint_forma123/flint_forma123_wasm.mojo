@@ -24,7 +24,7 @@ comptime CONTACT_DISJOINT: Int32 = 3
 
 
 struct Forma123State:
-    var preset_id: Int32       # 0..5
+    var preset_id: Int32       # 0..7 built-in presets (+ custom AST / sketch / STEP)
     var p0: Float32            # primary size / width scale
     var p1: Float32            # extrusion height / length
     var p2: Float32            # bore / inner radius / wall
@@ -464,18 +464,17 @@ def _build_preset(mut s: Forma123State):
         var rad = Float32(1.25) * p0
         var h = Float32(0.90) * p1
         var bore = min(rad * Float32(0.68), Float32(0.68) * p2)
-        # Part 0: Rounded-end build123d hull with bore at the arc center (+arm*0.5, 0)
         var n_arc = 16
         var cx_arc = arm * Float32(0.45)
         var x_left = -arm * Float32(0.70)
-        # Build left rectangular flange end + right semi-circular boss cleanly watertight
         _add_box(s, (x_left + cx_arc) * Float32(0.5), h * Float32(0.5), 0.0, cx_arc - x_left, h, rad * Float32(2.0), 0.16, 0.68, 0.72, 0.72, 0.28, 0)
-        _add_prism_annulus(s, cx_arc, 0.0, h, 0.0, rad, bore, n_arc * 2, 0.06, 0.16, 0.68, 0.72, 0.72, 0.28, 0)
-        # Part 1: Vertical structural mounting wall on left end
-        _add_box(s, x_left + Float32(0.22), h + Float32(0.65) * p1, 0.0, 0.44, Float32(1.30) * p1, rad * Float32(2.0), 0.20, 0.74, 0.78, 0.76, 0.26, 1)
-        # Part 2: Brass pivot bushing seated on top of bore (`| on(bracket) + gap`)
-        _add_prism_annulus(s, cx_arc, h + gap_m, h + gap_m + Float32(0.55) * p1, 0.0, bore + Float32(0.24), bore * Float32(0.68), 28, 0.04, 0.90, 0.70, 0.28, 0.94, 0.20, 2)
-        s.euler_genus = 1
+        if fstep >= 2:
+            _add_prism_annulus(s, cx_arc, 0.0, h, 0.0, rad, bore, n_arc * 2, 0.06, 0.16, 0.68, 0.72, 0.72, 0.28, 0)
+        if fstep >= 3:
+            _add_box(s, x_left + Float32(0.22), h + Float32(0.65) * p1, 0.0, 0.44, Float32(1.30) * p1, rad * Float32(2.0), 0.20, 0.74, 0.78, 0.76, 0.26, 1)
+        if fstep >= 4:
+            _add_prism_annulus(s, cx_arc, h + gap_m, h + gap_m + Float32(0.55) * p1, 0.0, bore + Float32(0.24), bore * Float32(0.68), 28, 0.04, 0.90, 0.70, 0.28, 0.94, 0.20, 2)
+        s.euler_genus = 1 if fstep >= 2 else 0
 
     elif ds == 2:
         # Preset 2: Forma #2 — Titanium Helical Threaded Bolt + Mating Hex Nut
@@ -484,24 +483,25 @@ def _build_preset(mut s: Forma123State):
         var r_shank = Float32(0.52) * p0
         var h_shank = Float32(2.35) * p1
         var turns = max(4, min(10, Int(p3)))
-        # Part 0: Chamfered Hex Head + Cylindrical Shank + Helical Thread Ribs
         _add_prism_annulus(s, 0.0, 0.0, h_head, 0.0, r_head, 0.0, 6, 0.08, 0.76, 0.79, 0.84, 0.94, 0.20, 0)
-        _add_prism_annulus(s, 0.0, h_head, h_head + h_shank, 0.0, r_shank, 0.0, 24, 0.06, 0.70, 0.74, 0.80, 0.94, 0.22, 0)
-        var pitch = (h_shank * Float32(0.74)) / Float32(turns)
-        var t_depth = Float32(0.11) * p2
-        for ti in range(turns):
-            var ty = h_head + h_shank * Float32(0.16) + Float32(ti) * pitch
-            var pr = Array[Float32, 12](fill=0.0)
-            var py = Array[Float32, 12](fill=0.0)
-            pr[0] = r_shank;           py[0] = 0.0
-            pr[1] = r_shank + t_depth; py[1] = pitch * Float32(0.45)
-            pr[2] = r_shank;           py[2] = pitch * Float32(0.90)
-            pr[3] = r_shank * Float32(0.95); py[3] = pitch * Float32(0.45)
-            _add_revolve_profile(s, pr, py, 4, 24, ty, 0.82, 0.85, 0.90, 0.96, 0.18, 0)
-        # Part 1: Mating Bronze Hex Nut seated flush on bolt end (`| on(bolt) + gap_mm`)
-        var ny0 = h_head + h_shank + gap_m
-        _add_prism_annulus(s, 0.0, ny0, ny0 + Float32(0.54) * p1, 0.0, r_head * Float32(0.96), r_shank + Float32(0.06), 6, 0.06, 0.88, 0.64, 0.32, 0.92, 0.24, 1)
-        s.euler_genus = 1
+        if fstep >= 2:
+            _add_prism_annulus(s, 0.0, h_head, h_head + h_shank, 0.0, r_shank, 0.0, 24, 0.06, 0.70, 0.74, 0.80, 0.94, 0.22, 0)
+        if fstep >= 3:
+            var pitch = (h_shank * Float32(0.74)) / Float32(turns)
+            var t_depth = Float32(0.11) * p2
+            for ti in range(turns):
+                var ty = h_head + h_shank * Float32(0.16) + Float32(ti) * pitch
+                var pr = Array[Float32, 12](fill=0.0)
+                var py = Array[Float32, 12](fill=0.0)
+                pr[0] = r_shank;           py[0] = 0.0
+                pr[1] = r_shank + t_depth; py[1] = pitch * Float32(0.45)
+                pr[2] = r_shank;           py[2] = pitch * Float32(0.90)
+                pr[3] = r_shank * Float32(0.95); py[3] = pitch * Float32(0.45)
+                _add_revolve_profile(s, pr, py, 4, 24, ty, 0.82, 0.85, 0.90, 0.96, 0.18, 0)
+        if fstep >= 4:
+            var ny0 = h_head + h_shank + gap_m
+            _add_prism_annulus(s, 0.0, ny0, ny0 + Float32(0.54) * p1, 0.0, r_head * Float32(0.96), r_shank + Float32(0.06), 6, 0.06, 0.88, 0.64, 0.32, 0.92, 0.24, 1)
+        s.euler_genus = 1 if fstep >= 4 else 0
 
     elif ds == 3:
         # Preset 3: Forma #3 — Copper Square-to-Round Loft Duct + Flanges
@@ -509,12 +509,11 @@ def _build_preset(mut s: Forma123State):
         var r_top = Float32(0.86) * p0
         var h_tot = Float32(2.40) * p1
         var wall = Float32(0.15) * p2
-        # Part 0: Bottom Square Mounting Flange
         _add_rounded_plate_with_bore(s, r_bot * Float32(2.55), r_bot * Float32(2.55), 0.0, 0.22, 0.25, r_bot - wall, 0.86, 0.50, 0.34, 0.92, 0.24, 0)
-        # Part 1: 6-Stage Square -> Circle Hollow Copper Loft
         var stages = 6
         var y_base = Float32(0.22)
-        for st in range(stages):
+        var max_st = 0 if fstep == 1 else (3 if fstep == 2 else stages)
+        for st in range(max_st):
             var t0 = Float32(st) / Float32(stages)
             var t1 = Float32(st + 1) / Float32(stages)
             var y0 = y_base + t0 * h_tot
@@ -524,9 +523,9 @@ def _build_preset(mut s: Forma123State):
             var sq0 = Float32(1.0) - t0
             var sq1 = Float32(1.0) - t1
             _add_loft_ring(s, y0, y1, rad0, sq0, rad1, sq1, wall, 28, 0.90, 0.54, 0.36, 0.94, 0.22, 1)
-        # Part 2: Top Circular Outlet Collar (`| on(loft) + gap`)
-        var cy0 = y_base + h_tot + gap_m
-        _add_prism_annulus(s, 0.0, cy0, cy0 + Float32(0.26), 0.0, r_top + Float32(0.34), r_top - wall, 28, 0.04, 0.72, 0.78, 0.86, 0.90, 0.22, 2)
+        if fstep >= 4:
+            var cy0 = y_base + h_tot + gap_m
+            _add_prism_annulus(s, 0.0, cy0, cy0 + Float32(0.26), 0.0, r_top + Float32(0.34), r_top - wall, 28, 0.04, 0.72, 0.78, 0.86, 0.90, 0.22, 2)
         s.euler_genus = 1
 
     elif ds == 4:
@@ -534,21 +533,34 @@ def _build_preset(mut s: Forma123State):
         var sc = p0
         var h_sc = p1
         var bore = Float32(0.46) * p2
-        var pr = Array[Float32, 12](fill=0.0)
-        var py = Array[Float32, 12](fill=0.0)
-        pr[0] = bore;                py[0] = 0.0
-        pr[1] = Float32(1.65) * sc;  py[1] = 0.0
-        pr[2] = Float32(1.65) * sc;  py[2] = Float32(0.24) * h_sc
-        pr[3] = Float32(1.18) * sc;  py[3] = Float32(0.46) * h_sc
-        pr[4] = Float32(1.18) * sc;  py[4] = Float32(0.84) * h_sc
-        pr[5] = Float32(1.65) * sc;  py[5] = Float32(1.06) * h_sc
-        pr[6] = Float32(1.65) * sc;  py[6] = Float32(1.30) * h_sc
-        pr[7] = Float32(0.86) * sc;  py[7] = Float32(1.30) * h_sc
-        pr[8] = Float32(0.86) * sc;  py[8] = Float32(1.52) * h_sc
-        pr[9] = bore;                py[9] = Float32(1.52) * h_sc
-        _add_revolve_profile(s, pr, py, 10, 32, 0.0, 0.88, 0.68, 0.30, 0.92, 0.22, 0)
-        # Part 1: Stepped hardened steel drive shaft seated axially with `gap_mm`
-        _add_prism_annulus(s, 0.0, -0.35 + gap_m, Float32(2.15) * h_sc + gap_m, 0.0, bore * Float32(0.94), 0.0, 24, 0.04, 0.68, 0.74, 0.82, 0.94, 0.18, 1)
+        if fstep == 1:
+            _add_prism_annulus(s, 0.0, 0.0, Float32(1.30) * h_sc, 0.0, Float32(1.65) * sc, bore, 32, 0.04, 0.88, 0.68, 0.30, 0.92, 0.22, 0)
+        elif fstep == 2:
+            var pr = Array[Float32, 12](fill=0.0)
+            var py = Array[Float32, 12](fill=0.0)
+            pr[0] = bore;                py[0] = 0.0
+            pr[1] = Float32(1.65) * sc;  py[1] = 0.0
+            pr[2] = Float32(1.65) * sc;  py[2] = Float32(0.24) * h_sc
+            pr[3] = Float32(1.18) * sc;  py[3] = Float32(0.46) * h_sc
+            pr[4] = Float32(1.18) * sc;  py[4] = Float32(0.84) * h_sc
+            pr[5] = bore;                py[5] = Float32(0.84) * h_sc
+            _add_revolve_profile(s, pr, py, 6, 32, 0.0, 0.88, 0.68, 0.30, 0.92, 0.22, 0)
+        else:
+            var pr = Array[Float32, 12](fill=0.0)
+            var py = Array[Float32, 12](fill=0.0)
+            pr[0] = bore;                py[0] = 0.0
+            pr[1] = Float32(1.65) * sc;  py[1] = 0.0
+            pr[2] = Float32(1.65) * sc;  py[2] = Float32(0.24) * h_sc
+            pr[3] = Float32(1.18) * sc;  py[3] = Float32(0.46) * h_sc
+            pr[4] = Float32(1.18) * sc;  py[4] = Float32(0.84) * h_sc
+            pr[5] = Float32(1.65) * sc;  py[5] = Float32(1.06) * h_sc
+            pr[6] = Float32(1.65) * sc;  py[6] = Float32(1.30) * h_sc
+            pr[7] = Float32(0.86) * sc;  py[7] = Float32(1.30) * h_sc
+            pr[8] = Float32(0.86) * sc;  py[8] = Float32(1.52) * h_sc
+            pr[9] = bore;                py[9] = Float32(1.52) * h_sc
+            _add_revolve_profile(s, pr, py, 10, 32, 0.0, 0.88, 0.68, 0.30, 0.92, 0.22, 0)
+        if fstep >= 4:
+            _add_prism_annulus(s, 0.0, -0.35 + gap_m, Float32(2.15) * h_sc + gap_m, 0.0, bore * Float32(0.94), 0.0, 24, 0.04, 0.68, 0.74, 0.82, 0.94, 0.18, 1)
         s.euler_genus = 1
 
     elif ds == 5:
@@ -557,21 +569,21 @@ def _build_preset(mut s: Forma123State):
         var ed = Float32(2.4) * p0
         var eh = Float32(1.15) * p1
         var wt = Float32(0.18) * p2
-        # Part 0: Base floor + 4 enclosure walls
         _add_box(s, 0.0, wt * Float32(0.5), 0.0, ew, wt, ed, 0.34, 0.42, 0.52, 0.78, 0.32, 0)
-        _add_box(s, 0.0, eh * Float32(0.5),  ed * Float32(0.5) - wt * Float32(0.5), ew, eh, wt, 0.34, 0.42, 0.52, 0.78, 0.32, 0)
-        _add_box(s, 0.0, eh * Float32(0.5), -ed * Float32(0.5) + wt * Float32(0.5), ew, eh, wt, 0.34, 0.42, 0.52, 0.78, 0.32, 0)
-        _add_box(s,  ew * Float32(0.5) - wt * Float32(0.5), eh * Float32(0.5), 0.0, wt, eh, ed - wt * Float32(2.0), 0.34, 0.42, 0.52, 0.78, 0.32, 0)
-        _add_box(s, -ew * Float32(0.5) + wt * Float32(0.5), eh * Float32(0.5), 0.0, wt, eh, ed - wt * Float32(2.0), 0.34, 0.42, 0.52, 0.78, 0.32, 0)
-        # Part 1: 4 internal brass PCB standoffs
-        for si in range(4):
-            var sx = (Float32(-1.0) if (si == 0 or si == 3) else Float32(1.0)) * (ew * Float32(0.36))
-            var sz = (Float32(-1.0) if si < 2 else Float32(1.0)) * (ed * Float32(0.32))
-            _add_prism_annulus(s, sx, wt, eh * Float32(0.72), sz, 0.14, 0.06, 12, 0.02, 0.88, 0.68, 0.28, 0.92, 0.22, 1)
-        # Part 2: Beveled anodized top lid seated via `| on(enclosure) + gap_mm`
-        var ly0 = eh + gap_m
-        _add_box(s, 0.0, ly0 + Float32(0.11), 0.0, ew * Float32(1.02), 0.22, ed * Float32(1.02), 0.22, 0.70, 0.86, 0.65, 0.24, 2)
-        s.euler_genus = 4
+        if fstep >= 2:
+            _add_box(s, 0.0, eh * Float32(0.5),  ed * Float32(0.5) - wt * Float32(0.5), ew, eh, wt, 0.34, 0.42, 0.52, 0.78, 0.32, 0)
+            _add_box(s, 0.0, eh * Float32(0.5), -ed * Float32(0.5) + wt * Float32(0.5), ew, eh, wt, 0.34, 0.42, 0.52, 0.78, 0.32, 0)
+            _add_box(s,  ew * Float32(0.5) - wt * Float32(0.5), eh * Float32(0.5), 0.0, wt, eh, ed - wt * Float32(2.0), 0.34, 0.42, 0.52, 0.78, 0.32, 0)
+            _add_box(s, -ew * Float32(0.5) + wt * Float32(0.5), eh * Float32(0.5), 0.0, wt, eh, ed - wt * Float32(2.0), 0.34, 0.42, 0.52, 0.78, 0.32, 0)
+        if fstep >= 3:
+            for si in range(4):
+                var sx = (Float32(-1.0) if (si == 0 or si == 3) else Float32(1.0)) * (ew * Float32(0.36))
+                var sz = (Float32(-1.0) if si < 2 else Float32(1.0)) * (ed * Float32(0.32))
+                _add_prism_annulus(s, sx, wt, eh * Float32(0.72), sz, 0.14, 0.06, 12, 0.02, 0.88, 0.68, 0.28, 0.92, 0.22, 1)
+        if fstep >= 4:
+            var ly0 = eh + gap_m
+            _add_box(s, 0.0, ly0 + Float32(0.11), 0.0, ew * Float32(1.02), 0.22, ed * Float32(1.02), 0.22, 0.70, 0.86, 0.65, 0.24, 2)
+        s.euler_genus = 4 if fstep >= 3 else 0
 
     elif ds == 6:
         # Preset 6: Class-A Variable-Radius G2 Rolling-Ball Fillet + 3-Way Gregory Setback Corner Block
@@ -579,46 +591,45 @@ def _build_preset(mut s: Forma123State):
         var half_z = Float32(1.15) * p0
         var height = Float32(1.45) * p1
         var r_fil = min(Float32(0.58), Float32(0.36) * p2)
-        var nu = 24; var nv = 16
-        # Superellipsoid / exact G2 rolling-ball + Gregory rounded cube (p=5 smooth G2 corners)
-        var exp_p = Float32(2.0) / max(Float32(0.18), min(Float32(0.75), r_fil * Float32(1.45)))
-        for iv in range(nv):
-            var ph0 = -CAD_PI * Float32(0.5) + CAD_PI * Float32(iv) / Float32(nv)
-            var ph1 = -CAD_PI * Float32(0.5) + CAD_PI * Float32(iv + 1) / Float32(nv)
-            for iu in range(nu):
-                var th0 = CAD_TAU * Float32(iu) / Float32(nu)
-                var th1 = CAD_TAU * Float32((iu + 1) % nu) / Float32(nu)
-                var pts_x = Array[Float32, 4](fill=0.0)
-                var pts_y = Array[Float32, 4](fill=0.0)
-                var pts_z = Array[Float32, 4](fill=0.0)
-                var ths: Array[Float32, 4] = [th0, th1, th1, th0]
-                var phs: Array[Float32, 4] = [ph0, ph0, ph1, ph1]
-                for k in range(4):
-                    var cph = cos(phs[k]); var sph = sin(phs[k])
-                    var cth = cos(ths[k]); var sth = sin(ths[k])
-                    var sx = cph * cth; var sy = sph; var sz = cph * sth
-                    var ax = abs(sx); var ay = abs(sy); var az = abs(sz)
-                    var mx = max(Float32(1e-5), max(ax, max(ay, az)))
-                    var norm_lp = mx * sqrt((ax/mx)*(ax/mx) + (ay/mx)*(ay/mx) + (az/mx)*(az/mx))
-                    # Smooth variable-radius G2 blend between exact box and sphere (controlled by r_fil)
-                    var blend = min(Float32(1.0), r_fil * Float32(1.4) + Float32(0.12) * (Float32(0.5) + Float32(0.5) * cth))
-                    var r_lp = Float32(1.0) / max(Float32(0.2), norm_lp * (Float32(1.0) - blend * Float32(0.42)) + mx * blend * Float32(0.42))
-                    pts_x[k] = sx * r_lp * half_x * Float32(0.88)
-                    pts_y[k] = (sy * r_lp * Float32(0.5) + Float32(0.5)) * height
-                    pts_z[k] = sz * r_lp * half_z * Float32(0.88)
-                _add_quad(
-                    s,
-                    pts_x[1], pts_y[1], pts_z[1],
-                    pts_x[0], pts_y[0], pts_z[0],
-                    pts_x[3], pts_y[3], pts_z[3],
-                    pts_x[2], pts_y[2], pts_z[2],
-                    0.78, 0.84, 0.92, 0.94, 0.16, 0,
-                )
-        # Highlight Gregory 3-way setback boundary meridians in subtle gold
-        _push_edge(s, -half_x*0.85, height*0.5, 0.0, half_x*0.85, height*0.5, 0.0, 0.98, 0.78, 0.24, 0.65)
-        # Part 1: Seated calibration gauge puck via `| on(block) + gap_mm`
-        _add_prism_annulus(s, 0.0, height + gap_m, height + gap_m + Float32(0.30) * p1, 0.0, Float32(0.58) * p0, Float32(0.24) * p0, 28, 0.04, 0.92, 0.68, 0.26, 0.94, 0.18, 1)
-        _ = exp_p
+        if fstep == 1:
+            _add_box(s, 0.0, height * Float32(0.5), 0.0, half_x * Float32(1.76), height, half_z * Float32(1.76), 0.78, 0.84, 0.92, 0.94, 0.16, 0)
+        else:
+            var r_eff = r_fil * (Float32(0.45) if fstep == 2 else Float32(1.0))
+            var nu = 24; var nv = 16
+            for iv in range(nv):
+                var ph0 = -CAD_PI * Float32(0.5) + CAD_PI * Float32(iv) / Float32(nv)
+                var ph1 = -CAD_PI * Float32(0.5) + CAD_PI * Float32(iv + 1) / Float32(nv)
+                for iu in range(nu):
+                    var th0 = CAD_TAU * Float32(iu) / Float32(nu)
+                    var th1 = CAD_TAU * Float32((iu + 1) % nu) / Float32(nu)
+                    var pts_x = Array[Float32, 4](fill=0.0)
+                    var pts_y = Array[Float32, 4](fill=0.0)
+                    var pts_z = Array[Float32, 4](fill=0.0)
+                    var ths: Array[Float32, 4] = [th0, th1, th1, th0]
+                    var phs: Array[Float32, 4] = [ph0, ph0, ph1, ph1]
+                    for k in range(4):
+                        var cph = cos(phs[k]); var sph = sin(phs[k])
+                        var cth = cos(ths[k]); var sth = sin(ths[k])
+                        var sx = cph * cth; var sy = sph; var sz = cph * sth
+                        var ax = abs(sx); var ay = abs(sy); var az = abs(sz)
+                        var mx = max(Float32(1e-5), max(ax, max(ay, az)))
+                        var norm_lp = mx * sqrt((ax/mx)*(ax/mx) + (ay/mx)*(ay/mx) + (az/mx)*(az/mx))
+                        var blend = min(Float32(1.0), r_eff * Float32(1.4) + Float32(0.12) * (Float32(0.5) + Float32(0.5) * cth))
+                        var r_lp = Float32(1.0) / max(Float32(0.2), norm_lp * (Float32(1.0) - blend * Float32(0.42)) + mx * blend * Float32(0.42))
+                        pts_x[k] = sx * r_lp * half_x * Float32(0.88)
+                        pts_y[k] = (sy * r_lp * Float32(0.5) + Float32(0.5)) * height
+                        pts_z[k] = sz * r_lp * half_z * Float32(0.88)
+                    _add_quad(
+                        s,
+                        pts_x[1], pts_y[1], pts_z[1],
+                        pts_x[0], pts_y[0], pts_z[0],
+                        pts_x[3], pts_y[3], pts_z[3],
+                        pts_x[2], pts_y[2], pts_z[2],
+                        0.78, 0.84, 0.92, 0.94, 0.16, 0,
+                    )
+            _push_edge(s, -half_x*0.85, height*0.5, 0.0, half_x*0.85, height*0.5, 0.0, 0.98, 0.78, 0.24, 0.65)
+        if fstep >= 4:
+            _add_prism_annulus(s, 0.0, height + gap_m, height + gap_m + Float32(0.30) * p1, 0.0, Float32(0.58) * p0, Float32(0.24) * p0, 28, 0.04, 0.92, 0.68, 0.26, 0.94, 0.18, 1)
         s.euler_genus = 0
 
     else:
@@ -628,7 +639,6 @@ def _build_preset(mut s: Forma123State):
         var r_cyl = Float32(0.72) * p2
         var grid = 20
         var thick = Float32(0.14)
-        # Part 0: Thickened Bicubic Rational NURBS Hyperbolic Paraboloid Saddle (`z = amp*(u^2 - v^2)`)
         for iz in range(grid):
             var v0 = (Float32(iz) / Float32(grid)) * Float32(2.0) - Float32(1.0)
             var v1 = (Float32(iz + 1) / Float32(grid)) * Float32(2.0) - Float32(1.0)
@@ -641,52 +651,116 @@ def _build_preset(mut s: Forma123State):
                 var y10 = Float32(1.05) + amp * (u1 * u1 - v0 * v0)
                 var y11 = Float32(1.05) + amp * (u1 * u1 - v1 * v1)
                 var y01 = Float32(1.05) + amp * (u0 * u0 - v1 * v1)
-                # Top & bottom NURBS sheet
                 _add_quad(s, x0, y01, z1, x1, y11, z1, x1, y10, z0, x0, y00, z0, 0.22, 0.72, 0.88, 0.82, 0.20, 0)
-                _add_quad(s, x0, y00 - thick, z0, x1, y10 - thick, z0, x1, y11 - thick, z1, x0, y01 - thick, z1, 0.16, 0.52, 0.68, 0.82, 0.24, 0)
+                if fstep >= 2:
+                    _add_quad(s, x0, y00 - thick, z0, x1, y10 - thick, z0, x1, y11 - thick, z1, x0, y01 - thick, z1, 0.16, 0.52, 0.68, 0.82, 0.24, 0)
                 if ix % 4 == 0:
                     _push_edge(s, x0, y00 + 0.005, z0, x0, y01 + 0.005, z1, 0.12, 0.24, 0.36, 0.45)
                 if iz % 4 == 0:
                     _push_edge(s, x0, y00 + 0.005, z0, x1, y10 + 0.005, z0, 0.12, 0.24, 0.36, 0.45)
-        # Part 1: Intersecting Analytic Cylinder Collar seated at `gap_mm` offset
-        _add_prism_annulus(s, 0.0, Float32(0.05), Float32(1.05) - thick + gap_m, 0.0, r_cyl, r_cyl * Float32(0.72), 32, 0.03, 0.90, 0.56, 0.32, 0.92, 0.20, 1)
-        # Exact 3D Surface-Surface Intersection (SSI) loop between NURBS Saddle & Cylinder (glowing amber-gold!)
-        var n_ssi = 48
-        for k in range(n_ssi):
-            var a0 = CAD_TAU * Float32(k) / Float32(n_ssi)
-            var a1 = CAD_TAU * Float32((k + 1) % n_ssi) / Float32(n_ssi)
-            var sx0 = cos(a0) * r_cyl; var sz0 = sin(a0) * r_cyl
-            var sx1 = cos(a1) * r_cyl; var sz1 = sin(a1) * r_cyl
-            var su0 = sx0 / span; var sv0 = sz0 / span
-            var su1 = sx1 / span; var sv1 = sz1 / span
-            var sy0 = Float32(1.06) + amp * (su0 * su0 - sv0 * sv0)
-            var sy1 = Float32(1.06) + amp * (su1 * su1 - sv1 * sv1)
-            _push_edge(s, sx0, sy0, sz0, sx1, sy1, sz1, 1.0, 0.82, 0.18, 1.0)
-        s.euler_genus = 1
+        if fstep >= 3:
+            _add_prism_annulus(s, 0.0, Float32(0.05), Float32(1.05) - thick + gap_m, 0.0, r_cyl, r_cyl * Float32(0.72), 32, 0.03, 0.90, 0.56, 0.32, 0.92, 0.20, 1)
+        if fstep >= 4:
+            var n_ssi = 48
+            for k in range(n_ssi):
+                var a0 = CAD_TAU * Float32(k) / Float32(n_ssi)
+                var a1 = CAD_TAU * Float32((k + 1) % n_ssi) / Float32(n_ssi)
+                var sx0 = cos(a0) * r_cyl; var sz0 = sin(a0) * r_cyl
+                var sx1 = cos(a1) * r_cyl; var sz1 = sin(a1) * r_cyl
+                var su0 = sx0 / span; var sv0 = sz0 / span
+                var su1 = sx1 / span; var sv1 = sz1 / span
+                var sy0 = Float32(1.06) + amp * (su0 * su0 - sv0 * sv0)
+                var sy1 = Float32(1.06) + amp * (su1 * su1 - sv1 * sv1)
+                _push_edge(s, sx0, sy0, sz0, sx1, sy1, sz1, 1.0, 0.82, 0.18, 1.0)
+        s.euler_genus = 1 if fstep >= 3 else 0
 
     # Compute exact pairwise 3D clearance & Forma contact graph across all parts
     _finalize_lint_and_section(s)
 
 
 def _finalize_lint_and_section(mut s: Forma123State):
-    # Apply optional injection-molding draft taper (draft_deg > 0) smoothly to vertices & edges!
+    # Apply physically accurate injection-molding draft taper (draft_deg > 0) around each part's XZ center,
+    # then recompute exact face normals, global/per-part AABBs, signed volume, and surface area!
     if s.draft_deg > Float32(0.05):
-        var k_draft = sin(s.draft_deg * CAD_PI / Float32(180.0)) * Float32(0.65)
-        var y_min = s.bbox_min_y
+        var rad = s.draft_deg * CAD_PI / Float32(180.0)
+        var tan_d = sin(rad) / max(Float32(0.15), cos(rad))
+        var part_cx = Array[Float32, MAX_PARTS](fill=0.0)
+        var part_cz = Array[Float32, MAX_PARTS](fill=0.0)
+        var part_ymin = Array[Float32, MAX_PARTS](fill=0.0)
+        var np0 = Int(s.part_count)
+        for p in range(np0):
+            var po = p * 6
+            part_cx[p] = Float32(0.5) * (s.part_aabbs[po + 0] + s.part_aabbs[po + 3])
+            part_ymin[p] = s.part_aabbs[po + 1]
+            part_cz[p] = Float32(0.5) * (s.part_aabbs[po + 2] + s.part_aabbs[po + 5])
+
         var nv = Int(s.vert_count)
         for i in range(nv):
             var o = i * 12
-            var dy = max(Float32(0.0), s.verts[o + 1] - y_min)
-            var scale_xz = max(Float32(0.55), Float32(1.0) - k_draft * dy)
-            s.verts[o + 0] *= scale_xz
-            s.verts[o + 2] *= scale_xz
+            var pid = max(0, min(MAX_PARTS - 1, Int(s.verts[o + 11])))
+            var dy = max(Float32(0.0), s.verts[o + 1] - part_ymin[pid])
+            var rx = s.verts[o + 0] - part_cx[pid]
+            var rz = s.verts[o + 2] - part_cz[pid]
+            var rr = sqrt(rx * rx + rz * rz)
+            if rr > Float32(1e-4):
+                var shrink = max(Float32(0.55), Float32(1.0) - (tan_d * dy) / max(Float32(0.35), rr))
+                s.verts[o + 0] = part_cx[pid] + rx * shrink
+                s.verts[o + 2] = part_cz[pid] + rz * shrink
         var ne = Int(s.edge_vert_count)
+        var y_min_g = s.bbox_min_y
         for i in range(ne):
             var o = i * 7
-            var dy = max(Float32(0.0), s.edges[o + 1] - y_min)
-            var scale_xz = max(Float32(0.55), Float32(1.0) - k_draft * dy)
-            s.edges[o + 0] *= scale_xz
-            s.edges[o + 2] *= scale_xz
+            var dy = max(Float32(0.0), s.edges[o + 1] - y_min_g)
+            var rx = s.edges[o + 0]
+            var rz = s.edges[o + 2]
+            var rr = sqrt(rx * rx + rz * rz)
+            if rr > Float32(1e-4):
+                var shrink = max(Float32(0.55), Float32(1.0) - (tan_d * dy) / max(Float32(0.35), rr))
+                s.edges[o + 0] = rx * shrink
+                s.edges[o + 2] = rz * shrink
+
+        # Recompute exact face normals, global & per-part AABBs, signed volume, and surface area
+        s.bbox_min_x = 1e6; s.bbox_min_y = 1e6; s.bbox_min_z = 1e6
+        s.bbox_max_x = -1e6; s.bbox_max_y = -1e6; s.bbox_max_z = -1e6
+        for i in range(MAX_PARTS * 6):
+            s.part_aabbs[i] = Float32(1e6) if (i % 6) < 3 else Float32(-1e6)
+        s.volume_cm3 = 0.0
+        s.area_cm2 = 0.0
+        var n_tris_d = nv // 3
+        for t in range(n_tris_d):
+            var o0 = (t * 3 + 0) * 12
+            var o1 = (t * 3 + 1) * 12
+            var o2 = (t * 3 + 2) * 12
+            var ax = s.verts[o0 + 0]; var ay = s.verts[o0 + 1]; var az = s.verts[o0 + 2]
+            var bx = s.verts[o1 + 0]; var by = s.verts[o1 + 1]; var bz = s.verts[o1 + 2]
+            var cx = s.verts[o2 + 0]; var cy = s.verts[o2 + 1]; var cz = s.verts[o2 + 2]
+            var e1x = bx - ax; var e1y = by - ay; var e1z = bz - az
+            var e2x = cx - ax; var e2y = cy - ay; var e2z = cz - az
+            var nx = e1y * e2z - e1z * e2y
+            var ny = e1z * e2x - e1x * e2z
+            var nz = e1x * e2y - e1y * e2x
+            var nl = sqrt(nx * nx + ny * ny + nz * nz)
+            if nl > Float32(1e-7):
+                var inv = Float32(1.0) / nl
+                s.verts[o0 + 3] = nx * inv; s.verts[o0 + 4] = ny * inv; s.verts[o0 + 5] = nz * inv
+                s.verts[o1 + 3] = nx * inv; s.verts[o1 + 4] = ny * inv; s.verts[o1 + 5] = nz * inv
+                s.verts[o2 + 3] = nx * inv; s.verts[o2 + 4] = ny * inv; s.verts[o2 + 5] = nz * inv
+                s.area_cm2 += Float32(0.5) * nl * Float32(100.0)
+            s.volume_cm3 += (ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx)) * (Float32(1000.0) / Float32(6.0))
+            for k in range(3):
+                var ok = (t * 3 + k) * 12
+                var px = s.verts[ok + 0]; var py = s.verts[ok + 1]; var pz = s.verts[ok + 2]
+                var pid = max(0, min(MAX_PARTS - 1, Int(s.verts[ok + 11])))
+                s.bbox_min_x = min(s.bbox_min_x, px); s.bbox_max_x = max(s.bbox_max_x, px)
+                s.bbox_min_y = min(s.bbox_min_y, py); s.bbox_max_y = max(s.bbox_max_y, py)
+                s.bbox_min_z = min(s.bbox_min_z, pz); s.bbox_max_z = max(s.bbox_max_z, pz)
+                var po = pid * 6
+                s.part_aabbs[po + 0] = min(s.part_aabbs[po + 0], px)
+                s.part_aabbs[po + 1] = min(s.part_aabbs[po + 1], py)
+                s.part_aabbs[po + 2] = min(s.part_aabbs[po + 2], pz)
+                s.part_aabbs[po + 3] = max(s.part_aabbs[po + 3], px)
+                s.part_aabbs[po + 4] = max(s.part_aabbs[po + 4], py)
+                s.part_aabbs[po + 5] = max(s.part_aabbs[po + 5], pz)
 
     s.tri_count = s.vert_count // 3
     s.volume_cm3 = abs(s.volume_cm3)
@@ -794,6 +868,15 @@ def cad_set_feature_opts(ptr: Int, step: Int32, draft_deg: Float32) abi("C") -> 
     s[].draft_deg = max(Float32(0.0), min(Float32(12.0), draft_deg))
     _build_preset(s[])
     return s[].tri_count
+
+
+@export("cad_set_feature_state")
+def cad_set_feature_state(ptr: Int, step: Int32, draft_deg: Float32) abi("C") -> Int32:
+    """Update FeatureTree rollback step & draft angle without clobbering active Custom AST / Sketch / STEP mode."""
+    var s = _st(ptr)
+    s[].feature_step = max(Int32(1), min(Int32(4), step))
+    s[].draft_deg = max(Float32(0.0), min(Float32(12.0), draft_deg))
+    return s[].feature_step
 
 
 @export("cad_set_params")
@@ -946,7 +1029,11 @@ def cad_exec_program(ptr: Int, n_ops: Int32, y_cut: Float32) abi("C") -> Int32:
     var s = _st(ptr)
     _reset_scene(s[])
     s[].y_cut_norm = y_cut
-    var cnt = max(0, min(32, Int(n_ops)))
+    var total_cnt = max(0, min(32, Int(n_ops)))
+    var fstep = 4 if s[].feature_step <= 0 else min(4, Int(s[].feature_step))
+    var cnt = total_cnt if fstep >= 4 else max(1, (total_cnt * fstep + 3) // 4)
+    if total_cnt == 0:
+        cnt = 0
     var prev_max_y: Float32 = 0.0
 
     for i in range(cnt):
@@ -965,11 +1052,16 @@ def cad_exec_program(ptr: Int, n_ops: Int32, y_cut: Float32) abi("C") -> Int32:
         var on_prev = Int(s[].op_buf[o + 14])
         var gap_m = s[].op_buf[o + 15] * Float32(0.01)
 
-        var y0 = (prev_max_y + gap_m) if on_prev == 1 else cy
+        var y0 = (prev_max_y + gap_m) if on_prev == 1 else (cy + gap_m)
         if op == 1:
-            # OP_BOX: a0=sx, a1=sy, a2=sz
+            # OP_BOX: a0=sx, a1=sy, a2=sz, a3=chamfer
             var sy = max(Float32(0.05), a1)
-            _add_box(s[], cx, y0 + sy * Float32(0.5), cz, a0, sy, a2, cr, cg, cb, met, rough, pid)
+            if a3 > Float32(0.01):
+                var ch = min(a3, min(a0, min(sy, a2)) * Float32(0.28))
+                _add_box(s[], cx, y0 + (sy - ch) * Float32(0.5), cz, a0, sy - ch, a2, cr, cg, cb, met, rough, pid)
+                _add_box(s[], cx, y0 + sy - ch * Float32(0.5), cz, a0 - ch * Float32(1.4), ch, a2 - ch * Float32(1.4), cr, cg, cb, met, rough, pid)
+            else:
+                _add_box(s[], cx, y0 + sy * Float32(0.5), cz, a0, sy, a2, cr, cg, cb, met, rough, pid)
             prev_max_y = y0 + sy
         elif op == 2:
             # OP_CYL: a0=r_out, a1=r_in, a2=height, a3=bevel
@@ -1002,6 +1094,33 @@ def cad_exec_program(ptr: Int, n_ops: Int32, y_cut: Float32) abi("C") -> Int32:
                 _add_loft_ring(s[], y0 + t0 * a2, y0 + t1 * a2, a0 + (rt - a0) * t0, Float32(1.0) - t0, a0 + (rt - a0) * t1, Float32(1.0) - t1, wall, 28, cr, cg, cb, met, rough, pid)
             s[].euler_genus += 1
             prev_max_y = y0 + a2
+        elif op == 7:
+            # OP_REVOLVE_PULLEY: a0=r_out, a1=r_in, a2=height, a3=groove_depth
+            var rin = max(Float32(0.08), min(a0 * Float32(0.65), a1))
+            var gr = min(a0 - rin - Float32(0.05), max(Float32(0.12), a3))
+            var pr = Array[Float32, 12](fill=0.0)
+            var py = Array[Float32, 12](fill=0.0)
+            pr[0] = rin;      py[0] = 0.0
+            pr[1] = a0;       py[1] = 0.0
+            pr[2] = a0;       py[2] = a2 * Float32(0.22)
+            pr[3] = a0 - gr;  py[3] = a2 * Float32(0.38)
+            pr[4] = a0 - gr;  py[4] = a2 * Float32(0.62)
+            pr[5] = a0;       py[5] = a2 * Float32(0.78)
+            pr[6] = a0;       py[6] = a2
+            pr[7] = rin;      py[7] = a2
+            _add_revolve_profile(s[], pr, py, 8, 32, y0, cr, cg, cb, met, rough, pid)
+            s[].euler_genus += 1
+            prev_max_y = y0 + a2
+        elif op == 8:
+            # OP_SHELL_BOX: a0=w, a1=h, a2=d, a3=wall
+            var sy = max(Float32(0.15), a1)
+            var wt = max(Float32(0.06), min(min(a0, a2) * Float32(0.25), a3))
+            _add_box(s[], cx, y0 + wt * Float32(0.5), cz, a0, wt, a2, cr, cg, cb, met, rough, pid)
+            _add_box(s[], cx, y0 + sy * Float32(0.5), cz + a2 * Float32(0.5) - wt * Float32(0.5), a0, sy, wt, cr, cg, cb, met, rough, pid)
+            _add_box(s[], cx, y0 + sy * Float32(0.5), cz - a2 * Float32(0.5) + wt * Float32(0.5), a0, sy, wt, cr, cg, cb, met, rough, pid)
+            _add_box(s[], cx + a0 * Float32(0.5) - wt * Float32(0.5), y0 + sy * Float32(0.5), cz, wt, sy, a2 - wt * Float32(2.0), cr, cg, cb, met, rough, pid)
+            _add_box(s[], cx - a0 * Float32(0.5) + wt * Float32(0.5), y0 + sy * Float32(0.5), cz, wt, sy, a2 - wt * Float32(2.0), cr, cg, cb, met, rough, pid)
+            prev_max_y = y0 + sy
 
     _finalize_lint_and_section(s[])
     return s[].tri_count
@@ -1123,23 +1242,32 @@ def cad_drag_sketch_pt(ptr: Int, pt_idx: Int32, tx: Float32, ty: Float32, mask: 
     var x4 = s[].sketch_pts[8];  var y4 = s[].sketch_pts[9]
     var cx = s[].sketch_pts[10]; var cy = s[].sketch_pts[11]; var rad = s[].sketch_pts[12]
 
-    var nx = max(Float32(20.0), min(Float32(360.0), tx))
+    # When fully constrained (DOF = 0, mask = 15), lock geometry against accidental drag!
+    if use_h and use_v and use_ang and use_conc:
+        s[].sketch_residual = 0.0
+        return 0.0
+
+    var prev_bev_x = max(Float32(12.0), x2 - x3)
+    var prev_bev_y = max(Float32(12.0), y3 - y2)
+    var nx = max(Float32(40.0), min(Float32(360.0), tx))
     var ny = max(Float32(-40.0), min(Float32(250.0), ty))
     var pi = Int(pt_idx)
     if pi == 1:
         x1 = nx
         if not use_h: y1 = ny
         if use_v: x2 = x1
+        if use_ang: x3 = max(Float32(25.0), x2 - prev_bev_x)
     elif pi == 2:
         if not use_v: x2 = nx
-        if not use_ang: y2 = ny
+        if not use_ang: y2 = max(Float32(20.0), min(y3 - Float32(10.0), ny))
     elif pi == 3:
-        if not use_ang: x3 = nx
-        y3 = max(Float32(50.0), ny)
+        if not use_ang: x3 = max(Float32(25.0), min(x2 - Float32(10.0), nx))
+        y3 = max(Float32(55.0), ny)
         if use_h: y4 = y3
+        if use_ang: y2 = max(Float32(20.0), y3 - prev_bev_y)
     elif pi == 4:
         if not use_v: x4 = max(Float32(-40.0), min(Float32(120.0), tx))
-        if not use_h: y4 = max(Float32(50.0), ny)
+        if not use_h: y4 = max(Float32(55.0), ny)
     elif pi == 5:
         if not use_conc:
             cx = nx; cy = max(Float32(20.0), ny)
@@ -1161,39 +1289,67 @@ def cad_drag_sketch_pt(ptr: Int, pt_idx: Int32, tx: Float32, ty: Float32, mask: 
 def cad_step_tri_buf_ptr(ptr: Int) abi("C") -> Int: return Int(Pointer(to=_st(ptr)[].step_tris[0]))
 
 
-@export("cad_load_step_tris")
-def cad_load_step_tris(ptr: Int, n_tris: Int32, y_cut: Float32) abi("C") -> Int32:
-    """Ingest client-side uploaded .STEP triangles into WASM with auto-centering, ShapeFix winding & Y-section."""
-    var s = _st(ptr)
-    _reset_scene(s[])
-    s[].y_cut_norm = y_cut
+def _ingest_step_tris_impl(mut s: Forma123State, n_tris: Int32, y_cut: Float32, unit_scale: Float32) -> Int32:
+    _reset_scene(s)
+    s.y_cut_norm = y_cut
     var nt = max(0, min(4096, Int(n_tris)))
     if nt == 0:
         return 0
-    # Compute bounds to auto-normalize arbitrary mm/m/inch STEP scale into ~3.2-unit studio envelope
     var mnx: Float32 = 1e9; var mxx: Float32 = -1e9
     var mny: Float32 = 1e9; var mxy: Float32 = -1e9
     var mnz: Float32 = 1e9; var mxz: Float32 = -1e9
     for i in range(nt * 3):
-        var x = s[].step_tris[i * 3 + 0]
-        var y = s[].step_tris[i * 3 + 1]
-        var z = s[].step_tris[i * 3 + 2]
+        var x = s.step_tris[i * 3 + 0]
+        var y = s.step_tris[i * 3 + 1]
+        var z = s.step_tris[i * 3 + 2]
         mnx = min(mnx, x); mxx = max(mxx, x)
         mny = min(mny, y); mxy = max(mxy, y)
         mnz = min(mnz, z); mxz = max(mxz, z)
     var span = max(Float32(1e-4), max(mxx - mnx, max(mxy - mny, mxz - mnz)))
-    var sc = Float32(3.2) / span
+    var sc = unit_scale
+    if sc <= Float32(0.0):
+        sc = Float32(3.2) / span
+    else:
+        # Preserve exact physical STEP units (1 scene unit = 100 mm); only clamp absurd >50m or <0.5mm outliers
+        var phys_span = span * sc
+        if phys_span > Float32(500.0) or phys_span < Float32(0.005):
+            sc = Float32(3.2) / span
     var cx = Float32(0.5) * (mnx + mxx)
     var cz = Float32(0.5) * (mnz + mxz)
 
+    # ShapeFix winding check: compute signed volume first; flip triangle winding if net volume is negative!
+    var sv: Float32 = 0.0
     for t in range(nt):
         var o = t * 9
-        var ax = (s[].step_tris[o + 0] - cx) * sc; var ay = (s[].step_tris[o + 1] - mny) * sc; var az = (s[].step_tris[o + 2] - cz) * sc
-        var bx = (s[].step_tris[o + 3] - cx) * sc; var by = (s[].step_tris[o + 4] - mny) * sc; var bz = (s[].step_tris[o + 5] - cz) * sc
-        var cx2 = (s[].step_tris[o + 6] - cx) * sc; var cy2 = (s[].step_tris[o + 7] - mny) * sc; var cz2 = (s[].step_tris[o + 8] - cz) * sc
-        _add_tri(s[], ax, ay, az, bx, by, bz, cx2, cy2, cz2, 0.56, 0.78, 0.92, 0.86, 0.24, 0)
+        var ax = (s.step_tris[o + 0] - cx) * sc; var ay = (s.step_tris[o + 1] - mny) * sc; var az = (s.step_tris[o + 2] - cz) * sc
+        var bx = (s.step_tris[o + 3] - cx) * sc; var by = (s.step_tris[o + 4] - mny) * sc; var bz = (s.step_tris[o + 5] - cz) * sc
+        var cx2 = (s.step_tris[o + 6] - cx) * sc; var cy2 = (s.step_tris[o + 7] - mny) * sc; var cz2 = (s.step_tris[o + 8] - cz) * sc
+        sv += ax * (by * cz2 - bz * cy2) + ay * (bz * cx2 - bx * cz2) + az * (bx * cy2 - by * cx2)
+    var flip = sv < Float32(0.0)
+
+    for t in range(nt):
+        var o = t * 9
+        var ax = (s.step_tris[o + 0] - cx) * sc; var ay = (s.step_tris[o + 1] - mny) * sc; var az = (s.step_tris[o + 2] - cz) * sc
+        var bx = (s.step_tris[o + 3] - cx) * sc; var by = (s.step_tris[o + 4] - mny) * sc; var bz = (s.step_tris[o + 5] - cz) * sc
+        var cx2 = (s.step_tris[o + 6] - cx) * sc; var cy2 = (s.step_tris[o + 7] - mny) * sc; var cz2 = (s.step_tris[o + 8] - cz) * sc
+        if flip:
+            _add_tri(s, ax, ay, az, cx2, cy2, cz2, bx, by, bz, 0.56, 0.78, 0.92, 0.86, 0.24, 0)
+        else:
+            _add_tri(s, ax, ay, az, bx, by, bz, cx2, cy2, cz2, 0.56, 0.78, 0.92, 0.86, 0.24, 0)
         if t < 1500:
-            _push_edge(s[], ax, ay, az, bx, by, bz, 0.10, 0.20, 0.30, 0.40)
-            _push_edge(s[], bx, by, bz, cx2, cy2, cz2, 0.10, 0.20, 0.30, 0.40)
-    _finalize_lint_and_section(s[])
-    return s[].tri_count
+            _push_edge(s, ax, ay, az, bx, by, bz, 0.10, 0.20, 0.30, 0.40)
+            _push_edge(s, bx, by, bz, cx2, cy2, cz2, 0.10, 0.20, 0.30, 0.40)
+    _finalize_lint_and_section(s)
+    return s.tri_count
+
+
+@export("cad_load_step_tris")
+def cad_load_step_tris(ptr: Int, n_tris: Int32, y_cut: Float32) abi("C") -> Int32:
+    """Ingest client-side uploaded .STEP triangles with auto-centering, ShapeFix winding & Y-section."""
+    return _ingest_step_tris_impl(_st(ptr)[], n_tris, y_cut, Float32(0.0))
+
+
+@export("cad_load_step_tris_scaled")
+def cad_load_step_tris_scaled(ptr: Int, n_tris: Int32, y_cut: Float32, unit_scale: Float32) abi("C") -> Int32:
+    """Ingest client-side .STEP triangles preserving exact physical units (mm/m/inch/foot) + ShapeFix winding."""
+    return _ingest_step_tris_impl(_st(ptr)[], n_tris, y_cut, unit_scale)

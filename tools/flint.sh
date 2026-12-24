@@ -1375,6 +1375,7 @@ cmd_build() {
             "${ROOT}/tests/test_flint_v6_feature_tree.mojo"
             "${ROOT}/tests/test_flint_v6_hlr_shapefix_step.mojo"
             "${ROOT}/tests/test_flint_v6_cli_mcp.mojo"
+            "${ROOT}/tools/cad_v6_tool.mojo"
         )
         build_outs+=(
             "${ROOT}/build/flint-v6-predicates-topo-test"
@@ -1385,6 +1386,7 @@ cmd_build() {
             "${ROOT}/build/flint-v6-feature-tree-test"
             "${ROOT}/build/flint-v6-hlr-shapefix-step-test"
             "${ROOT}/build/flint-v6-cli-mcp-test"
+            "${ROOT}/build/flint-cad-v6"
         )
         build_labels+=(
             "tests/test_flint_v6_predicates_topo.mojo -> build/flint-v6-predicates-topo-test"
@@ -1395,6 +1397,7 @@ cmd_build() {
             "tests/test_flint_v6_feature_tree.mojo -> build/flint-v6-feature-tree-test"
             "tests/test_flint_v6_hlr_shapefix_step.mojo -> build/flint-v6-hlr-shapefix-step-test"
             "tests/test_flint_v6_cli_mcp.mojo -> build/flint-v6-cli-mcp-test"
+            "tools/cad_v6_tool.mojo -> build/flint-cad-v6"
         )
     fi
     if [[ "$target" == "all" || "$target" == "test" || "$target" == "e2e" ]]; then
@@ -1801,6 +1804,20 @@ run_cad_v6_suites() {
     "${ROOT}/build/flint-v6-hlr-shapefix-step-test"
     echo "[Flint] Running Flint v6 CAD CLI & MCP test suite..."
     "${ROOT}/build/flint-v6-cli-mcp-test"
+    echo "[Flint] Building & smoke-checking Flint v6 Native CAD CLI (tools/cad_v6_tool.mojo -> build/flint-cad-v6 info)..."
+    resolve_mojo
+    compile_mojo "${ROOT}/tools/cad_v6_tool.mojo" "${ROOT}/build/flint-cad-v6"
+    local v6_info_out
+    v6_info_out="$("${ROOT}/build/flint-cad-v6" info)"
+    echo "$v6_info_out"
+    if [[ "$v6_info_out" != *'"ok": true'* || "$v6_info_out" != *'"module_count": 14'* ]]; then
+        echo "[Flint] ERROR: build/flint-cad-v6 info smoke check failed" >&2
+        return 1
+    fi
+    if [[ -f "${ROOT}/tools/flint_cad_mcp.py" ]] && command -v python3 >/dev/null 2>&1; then
+        echo "[Flint] Running Flint v6 CAD MCP Server self-test (tools/flint_cad_mcp.py --self-test)..."
+        python3 "${ROOT}/tools/flint_cad_mcp.py" --self-test
+    fi
 }
 
 cmd_test() {

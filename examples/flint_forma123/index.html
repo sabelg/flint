@@ -247,6 +247,7 @@
           </div>
         </div>
         <textarea class="code-box" id="dsl-editor" spellcheck="false"></textarea>
+        <div id="dsl-diag" style="display:none;margin-top:5px;padding:4px 7px;border-radius:6px;font-size:10px;font-family:monospace;background:rgba(248,113,113,0.12);border:1px solid rgba(248,113,113,0.4);color:#fca5a5;"></div>
         <button class="primary" id="btn-eval-dsl" style="width:100%;margin-top:6px;">Eval Script in Pure-Mojo WASM</button>
       </div>
 
@@ -311,10 +312,21 @@
       </div>
 
       <div class="card">
-        <div class="sec-title" style="margin-bottom:6px;">Viewport &amp; CAD Export</div>
+        <div class="sec-head" style="margin-bottom:6px;">
+          <span class="sec-title">Viewport &amp; CAD Export</span>
+          <div style="display:flex;gap:4px;">
+            <button id="btn-measure" style="padding:2px 6px;font-size:10px;" title="Click 2 points in 3D to measure">Ruler</button>
+            <button id="btn-reset-cam" style="padding:2px 6px;font-size:10px;" title="Reset 3D camera">Reset</button>
+          </div>
+        </div>
         <div class="btn-row">
           <button class="active" id="btn-view-iso">Single ISO</button>
           <button id="btn-view-quad">4-View Quad</button>
+        </div>
+        <div class="slider-row" style="margin-top:6px;">
+          <label>Explode</label>
+          <input type="range" id="sl-explode" min="0" max="100" step="2" value="0" />
+          <span class="val" id="val-explode">0%</span>
         </div>
         <div class="checks">
           <label><input type="checkbox" id="chk-edges" checked /> Crease + Cut</label>
@@ -351,6 +363,7 @@
           <span class="hud-ok" id="hud-lint">—</span>
           <span class="hud-sep">·</span>
           <span id="hud-fps">60 FPS</span>
+          <span id="hud-pick" style="display:none;margin-left:6px;padding-left:8px;border-left:1px solid var(--border);color:#fbbf24;font-weight:700;"></span>
         </div>
       </section>
 
@@ -378,19 +391,19 @@
             </div>
             <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:12px;background:#0c1626;border:1px solid var(--border);border-radius:8px;padding:10px 12px;">
               <div>
-                <div style="display:flex;justify-content:space-between;font-size:11px;"><span style="color:var(--muted);">Width (mm)</span><strong id="gcs-vw">240 mm</strong></div>
-                <input type="range" id="gcs-w" min="100" max="340" step="5" value="240" style="width:100%;accent-color:var(--accent);margin-top:4px;" />
+                <div style="display:flex;justify-content:space-between;align-items:center;font-size:11px;"><span style="color:var(--muted);">Width (mm)</span><input type="number" id="gcs-nw" min="100" max="340" step="1" value="240" style="width:58px;background:#07101c;color:var(--text);border:1px solid var(--border);border-radius:4px;padding:1px 4px;font-size:11px;text-align:right;" /></div>
+                <input type="range" id="gcs-w" min="100" max="340" step="1" value="240" style="width:100%;accent-color:var(--accent);margin-top:4px;" />
               </div>
               <div>
-                <div style="display:flex;justify-content:space-between;font-size:11px;"><span style="color:var(--muted);">Height (mm)</span><strong id="gcs-vh">150 mm</strong></div>
-                <input type="range" id="gcs-h" min="80" max="230" step="5" value="150" style="width:100%;accent-color:var(--accent);margin-top:4px;" />
+                <div style="display:flex;justify-content:space-between;align-items:center;font-size:11px;"><span style="color:var(--muted);">Height (mm)</span><input type="number" id="gcs-nh" min="80" max="230" step="1" value="150" style="width:58px;background:#07101c;color:var(--text);border:1px solid var(--border);border-radius:4px;padding:1px 4px;font-size:11px;text-align:right;" /></div>
+                <input type="range" id="gcs-h" min="80" max="230" step="1" value="150" style="width:100%;accent-color:var(--accent);margin-top:4px;" />
               </div>
               <div>
-                <div style="display:flex;justify-content:space-between;font-size:11px;"><span style="color:var(--muted);">Concentric Bore R</span><strong id="gcs-vr">38 mm</strong></div>
-                <input type="range" id="gcs-r" min="16" max="62" step="2" value="38" style="width:100%;accent-color:var(--accent);margin-top:4px;" />
+                <div style="display:flex;justify-content:space-between;align-items:center;font-size:11px;"><span style="color:var(--muted);">Bore R (mm)</span><input type="number" id="gcs-nr" min="16" max="62" step="1" value="38" style="width:58px;background:#07101c;color:var(--text);border:1px solid var(--border);border-radius:4px;padding:1px 4px;font-size:11px;text-align:right;" /></div>
+                <input type="range" id="gcs-r" min="16" max="62" step="1" value="38" style="width:100%;accent-color:var(--accent);margin-top:4px;" />
               </div>
               <div>
-                <div style="display:flex;justify-content:space-between;font-size:11px;"><span style="color:var(--muted);">Chamfer Angle</span><strong id="gcs-va">45°</strong></div>
+                <div style="display:flex;justify-content:space-between;align-items:center;font-size:11px;"><span style="color:var(--muted);">Chamfer (°)</span><input type="number" id="gcs-na" min="20" max="70" step="1" value="45" style="width:58px;background:#07101c;color:var(--text);border:1px solid var(--border);border-radius:4px;padding:1px 4px;font-size:11px;text-align:right;" /></div>
                 <input type="range" id="gcs-a" min="20" max="70" step="1" value="45" style="width:100%;accent-color:var(--accent);margin-top:4px;" />
               </div>
             </div>
@@ -490,10 +503,10 @@
               </thead>
               <tbody>
                 <tr>
-                  <td style="color:var(--accent-2);font-weight:700;">Flint Forma123 v2 (Mojo 1.3 + MAX 26.8)</td>
-                  <td>Dual Pipe + build123d + 2D GCS + G2 NURBS</td>
-                  <td style="color:var(--accent-2);font-weight:700;">29.5 KiB WASM (~27× smaller)</td>
-                  <td>4 MAX GPU Kernels + WebGPU 4× MSAA Quad + GLB/AP242 STEP/STL/OBJ/SVG</td>
+                  <td style="color:var(--accent-2);font-weight:700;">Flint Forma123 v5 (Mojo 1.3 + MAX 26.8)</td>
+                  <td>Dual Pipe + build123d + 2D GCS + G2 NURBS + FeatureTree + STEP</td>
+                  <td style="color:var(--accent-2);font-weight:700;">43.6 KiB WASM (~22× smaller)</td>
+                  <td>4 MAX GPU Kernels + WebGPU 4× MSAA Quad + Picking/Ruler/Explode + GLB/AP242/STL/OBJ/HLR SVG</td>
                 </tr>
                 <tr>
                   <td>Forma (Pure-Rust, GPL-3.0)</td>

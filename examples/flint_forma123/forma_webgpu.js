@@ -23,6 +23,7 @@ struct VsOut {
   @location(1) normal   : vec3<f32>,
   @location(2) albedo   : vec3<f32>,
   @location(3) mat      : vec2<f32>,
+  @location(4) partId   : f32,
 };
 
 @vertex
@@ -33,6 +34,7 @@ fn vsMain(in : VsIn) -> VsOut {
   out.normal = in.nrm;
   out.albedo = in.color;
   out.mat = in.mat.xy;
+  out.partId = in.mat.z;
   return out;
 }
 
@@ -95,6 +97,12 @@ fn fsMain(in : VsOut, @builtin(front_facing) isFront : bool) -> @location(0) vec
   // Highlight interior cross-section cutaway walls in warm copper tint when clipped
   if (!isFront && uFrame.eyePos.w > 0.5) {
     col = mix(col, vec3<f32>(0.18, 0.72, 0.88), 0.35);
+  }
+
+  // Highlight selected 3D CAD part with crisp sky-cyan Fresnel rim glow
+  if (uFrame.clipInfo.z >= 0.0 && abs(in.partId - uFrame.clipInfo.z) < 0.25) {
+    let rim = pow(clamp(1.0 - max(dot(n, v), 0.0), 0.0, 1.0), 2.2);
+    col = mix(col, vec3<f32>(0.22, 0.88, 1.0), 0.22 + 0.55 * rim);
   }
 
   // Filmic ACES-like tone map + sRGB gamma
@@ -222,6 +230,12 @@ export class FormaWebGpuRenderer {
     this.edgeVertCount = 0;
     this.gridBuffer = null;
     this.gridVertCount = 0;
+    this.measureBuffer = null;
+    this.measureVertCount = 0;
+    this.lastVerts = null; // CPU copy of currently displayed (possibly exploded) verts for exact ray picking
+    this.selectedPart = -1;
+    this.onTurntableChange = null;
+    this.onPickClick = null;
 
     // Camera & viewport options
     this.viewMode = "iso"; // "iso" | "quad"
@@ -396,7 +410,10 @@ export class FormaWebGpuRenderer {
     const mBytes = Math.max(48, this.vertCount * 12 * 4);
     this.meshBuffer = this.device.createBuffer({ size: mBytes, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
     if (this.vertCount > 0) {
-      this.device.queue.writeBuffer(this.meshBuffer, 0, vertsF32.buffer, vertsF32.byteOffset, this.vertCount * 12 * 4);
+      this.lastVerts = new Float32Array(vertsF32.subarray(0, this.vertCount * 12));
+      this.device.queue.writeBuffer(this.meshBuffer, 0, this.lastVerts.buffer, 0, this.vertCount * 12 * 4);
+    } else {
+      this.lastVerts = null;
     }
 
     if (this.edgeBuffer) this.edgeBuffer.destroy();
@@ -405,6 +422,120 @@ export class FormaWebGpuRenderer {
     if (this.edgeVertCount > 0) {
       this.device.queue.writeBuffer(this.edgeBuffer, 0, edgesF32.buffer, edgesF32.byteOffset, this.edgeVertCount * 7 * 4);
     }
+  }
+
+  setSelectedPart(pid) {
+    this.selectedPart = Number.isFinite(pid) ? pid : -1;
+  }
+
+  setMeasurePoints(pA, pB) {
+    if (!this.device) return;
+    if (this.measureBuffer) { this.measureBuffer.destroy(); this.measureBuffer = null; }
+    this.measureVertCount = 0;
+    const verts = [];
+    const seg = (a, b, r, g, bl, al) => verts.push(a[0], a[1], a[2], r, g, bl, al, b[0], b[1], b[2], r, g, bl, al);
+    const cross = (p, s) => {
+      seg([p[0]-s, p[1], p[2]], [p[0]+s, p[1], p[2]], 1.0, 0.80, 0.18, 1.0);
+      seg([p[0], p[1]-s, p[2]], [p[0], p[1]+s, p[2]], 1.0, 0.80, 0.18, 1.0);
+      seg([p[0], p[1], p[2]-s], [p[0], p[1], p[2]+s], 1.0, 0.80, 0.18, 1.0);
+    };
+    if (pA) cross(pA, 0.12);
+    if (pB) {
+      cross(pB, 0.12);
+      seg(pA, pB, 1.0, 0.84, 0.22, 1.0);
+    }
+    if (verts.length > 0) {
+      const data = new Float32Array(verts);
+      this.measureBuffer = this.device.createBuffer({ size: data.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+      this.device.queue.writeBuffer(this.measureBuffer, 0, data);
+      this.measureVertCount = verts.length / 7;
+    }
+  }
+
+  _getRayAtClient(clientX, clientY) {
+    const rect = this.canvas.getBoundingClientRect();
+    if (rect.width < 2 || rect.height < 2) return null;
+    let nx = (clientX - rect.left) / rect.width;
+    let ny = (clientY - rect.top) / rect.height;
+    let slot = 0;
+    let asp = rect.width / rect.height;
+    if (this.viewMode === "quad") {
+      const right = nx >= 0.5 ? 1 : 0;
+      const bottom = ny >= 0.5 ? 1 : 0;
+      slot = bottom * 2 + right;
+      nx = (nx - right * 0.5) * 2.0;
+      ny = (ny - bottom * 0.5) * 2.0;
+    }
+    const ndcX = nx * 2.0 - 1.0;
+    const ndcY = 1.0 - ny * 2.0;
+
+    if (slot === 0) {
+      const eye = [
+        this.target[0] + Math.sin(this.yaw) * Math.cos(this.pitch) * this.distance,
+        this.target[1] + Math.sin(this.pitch) * this.distance,
+        this.target[2] + Math.cos(this.yaw) * Math.cos(this.pitch) * this.distance,
+      ];
+      let fx = this.target[0] - eye[0], fy = this.target[1] - eye[1], fz = this.target[2] - eye[2];
+      const fl = Math.hypot(fx, fy, fz) || 1;
+      fx /= fl; fy /= fl; fz /= fl;
+      // right = normalize(f x up)
+      let rx = -fz, ry = 0, rz = fx;
+      const rl = Math.hypot(rx, ry, rz) || 1;
+      rx /= rl; rz /= rl;
+      // camUp = r x f
+      const ux = ry * fz - rz * fy, uy = rz * fx - rx * fz, uz = rx * fy - ry * fx;
+      const tanH = Math.tan((42 * Math.PI) / 360);
+      let dx = fx + rx * (ndcX * asp * tanH) + ux * (ndcY * tanH);
+      let dy = fy + ry * (ndcX * asp * tanH) + uy * (ndcY * tanH);
+      let dz = fz + rz * (ndcX * asp * tanH) + uz * (ndcY * tanH);
+      const dl = Math.hypot(dx, dy, dz) || 1;
+      return { orig: eye, dir: [dx / dl, dy / dl, dz / dl] };
+    }
+    const orthoR = this.distance * 0.44;
+    if (slot === 1) { // Front +Z
+      return { orig: [this.target[0] + ndcX * orthoR * asp, this.target[1] + ndcY * orthoR, this.target[2] + 12.0], dir: [0, 0, -1] };
+    }
+    if (slot === 2) { // Top +Y
+      return { orig: [this.target[0] + ndcX * orthoR * asp, this.target[1] + 12.0, this.target[2] - ndcY * orthoR], dir: [0, -1, 0] };
+    }
+    // Right +X
+    return { orig: [this.target[0] + 12.0, this.target[1] + ndcY * orthoR, this.target[2] - ndcX * orthoR * asp], dir: [-1, 0, 0] };
+  }
+
+  pickAtClient(clientX, clientY) {
+    if (!this.lastVerts || this.vertCount < 3) return null;
+    const ray = this._getRayAtClient(clientX, clientY);
+    if (!ray) return null;
+    const [ox, oy, oz] = ray.orig;
+    const [dx, dy, dz] = ray.dir;
+    const v = this.lastVerts;
+    const nTri = Math.floor(this.vertCount / 3);
+    let bestT = Infinity, bestPid = -1;
+    for (let t = 0; t < nTri; t++) {
+      const o0 = (t * 3) * 12, o1 = o0 + 12, o2 = o0 + 24;
+      const ax = v[o0], ay = v[o0 + 1], az = v[o0 + 2];
+      const e1x = v[o1] - ax, e1y = v[o1 + 1] - ay, e1z = v[o1 + 2] - az;
+      const e2x = v[o2] - ax, e2y = v[o2 + 1] - ay, e2z = v[o2 + 2] - az;
+      const hx = dy * e2z - dz * e2y, hy = dz * e2x - dx * e2z, hz = dx * e2y - dy * e2x;
+      const a = e1x * hx + e1y * hy + e1z * hz;
+      if (Math.abs(a) < 1e-7) continue;
+      const f = 1.0 / a;
+      const sx = ox - ax, sy = oy - ay, sz = oz - az;
+      const u = f * (sx * hx + sy * hy + sz * hz);
+      if (u < 0.0 || u > 1.0) continue;
+      const qx = sy * e1z - sz * e1y, qy = sz * e1x - sx * e1z, qz = sx * e1y - sy * e1x;
+      const w = f * (dx * qx + dy * qy + dz * qz);
+      if (w < 0.0 || u + w > 1.0) continue;
+      const dist = f * (e2x * qx + e2y * qy + e2z * qz);
+      if (dist > 0.05 && dist < bestT) {
+        const hitY = oy + dy * dist;
+        if (this.clipAbove && hitY > this.yCutWorld) continue;
+        bestT = dist;
+        bestPid = Math.round(v[o0 + 11]);
+      }
+    }
+    if (bestPid < 0) return null;
+    return { partId: bestPid, point: [ox + dx * bestT, oy + dy * bestT, oz + dz * bestT], dist: bestT };
   }
 
   resetCamera() {
@@ -416,17 +547,24 @@ export class FormaWebGpuRenderer {
   }
 
   _initPointerControls() {
-    let dragMode = 0, lx = 0, ly = 0;
+    let dragMode = 0, lx = 0, ly = 0, sx = 0, sy = 0, moved = false;
     this.canvas.addEventListener("contextmenu", (e) => e.preventDefault());
     this.canvas.addEventListener("pointerdown", (e) => {
       dragMode = e.button === 2 || e.shiftKey ? 2 : 1;
-      lx = e.clientX; ly = e.clientY;
-      this.turntable = false;
+      lx = sx = e.clientX; ly = sy = e.clientY;
+      moved = false;
       this.canvas.setPointerCapture(e.pointerId);
     });
     this.canvas.addEventListener("pointermove", (e) => {
       if (!dragMode) return;
       const dx = e.clientX - lx, dy = e.clientY - ly;
+      if (Math.hypot(e.clientX - sx, e.clientY - sy) > 4) {
+        moved = true;
+        if (this.turntable) {
+          this.turntable = false;
+          if (this.onTurntableChange) this.onTurntableChange(false);
+        }
+      }
       lx = e.clientX; ly = e.clientY;
       if (dragMode === 1) {
         this.yaw -= dx * 0.007;
@@ -438,12 +576,18 @@ export class FormaWebGpuRenderer {
         this.target[1] += dy * sc;
       }
     });
-    const end = () => { dragMode = 0; };
+    const end = (e) => {
+      if (dragMode === 1 && !moved && this.onPickClick) {
+        const hit = this.pickAtClient(e.clientX, e.clientY);
+        this.onPickClick(hit);
+      }
+      dragMode = 0;
+    };
     this.canvas.addEventListener("pointerup", end);
-    this.canvas.addEventListener("pointercancel", end);
+    this.canvas.addEventListener("pointercancel", () => { dragMode = 0; });
     this.canvas.addEventListener("wheel", (e) => {
       e.preventDefault();
-      this.distance = Math.max(2.4, Math.min(18.0, this.distance * (1.0 + Math.sign(e.deltaY) * 0.09)));
+      this.distance = Math.max(2.0, Math.min(22.0, this.distance * (1.0 + Math.sign(e.deltaY) * 0.09)));
     }, { passive: false });
   }
 
@@ -451,7 +595,7 @@ export class FormaWebGpuRenderer {
     const u = new Float32Array(24);
     u.set(vp, 0);
     u[16] = eye[0]; u[17] = eye[1]; u[18] = eye[2]; u[19] = this.clipAbove ? 1.0 : 0.0;
-    u[20] = this.yCutWorld; u[21] = 1.0; u[22] = 0.0; u[23] = 0.0;
+    u[20] = this.yCutWorld; u[21] = 1.0; u[22] = this.selectedPart; u[23] = 0.0;
     this.device.queue.writeBuffer(this.uniformBuffers[slot], 0, u);
   }
 
@@ -471,6 +615,11 @@ export class FormaWebGpuRenderer {
       pass.setPipeline(this.linePipeline);
       pass.setVertexBuffer(0, this.edgeBuffer);
       pass.draw(this.edgeVertCount);
+    }
+    if (this.measureVertCount > 0 && this.measureBuffer) {
+      pass.setPipeline(this.linePipeline);
+      pass.setVertexBuffer(0, this.measureBuffer);
+      pass.draw(this.measureVertCount);
     }
   }
 

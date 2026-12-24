@@ -1471,7 +1471,7 @@ def _march_one_direction(
 
     var cur = start
     var prev_t = vec3d_normalize(init_dir)
-    var max_steps = 400
+    var max_steps = 600
 
     for step in range(max_steps):
         var e1 = s1.eval_d2(cur.u1, cur.v1)
@@ -1855,24 +1855,39 @@ def intersect_nurbs_surfaces(
     var patches1 = s1.decompose_bezier()
     var patches2 = s2.decompose_bezier()
 
-    # Estimate global bounding scale for curvature-adaptive step bounds
-    var bmin = Vec3d(1.0e300, 1.0e300, 1.0e300)
-    var bmax = Vec3d(-1.0e300, -1.0e300, -1.0e300)
+    # Estimate global bounding scale from both surfaces for curvature-adaptive step bounds
+    var bmin1 = Vec3d(1.0e300, 1.0e300, 1.0e300)
+    var bmax1 = Vec3d(-1.0e300, -1.0e300, -1.0e300)
     for i in range(len(patches1)):
-        bmin = Vec3d(
-            min(bmin.x, patches1[i].aabb_min.x),
-            min(bmin.y, patches1[i].aabb_min.y),
-            min(bmin.z, patches1[i].aabb_min.z),
+        bmin1 = Vec3d(
+            min(bmin1.x, patches1[i].aabb_min.x),
+            min(bmin1.y, patches1[i].aabb_min.y),
+            min(bmin1.z, patches1[i].aabb_min.z),
         )
-        bmax = Vec3d(
-            max(bmax.x, patches1[i].aabb_max.x),
-            max(bmax.y, patches1[i].aabb_max.y),
-            max(bmax.z, patches1[i].aabb_max.z),
+        bmax1 = Vec3d(
+            max(bmax1.x, patches1[i].aabb_max.x),
+            max(bmax1.y, patches1[i].aabb_max.y),
+            max(bmax1.z, patches1[i].aabb_max.z),
         )
-    var diag = max(1.0e-3, (bmax - bmin).length())
-    var ds_min = diag * 0.005
-    var ds_max = diag * 0.06
-    var chord_tol = diag * 0.0005
+    var bmin2 = Vec3d(1.0e300, 1.0e300, 1.0e300)
+    var bmax2 = Vec3d(-1.0e300, -1.0e300, -1.0e300)
+    for i in range(len(patches2)):
+        bmin2 = Vec3d(
+            min(bmin2.x, patches2[i].aabb_min.x),
+            min(bmin2.y, patches2[i].aabb_min.y),
+            min(bmin2.z, patches2[i].aabb_min.z),
+        )
+        bmax2 = Vec3d(
+            max(bmax2.x, patches2[i].aabb_max.x),
+            max(bmax2.y, patches2[i].aabb_max.y),
+            max(bmax2.z, patches2[i].aabb_max.z),
+        )
+    var diag1 = max(1.0e-3, (bmax1 - bmin1).length())
+    var diag2 = max(1.0e-3, (bmax2 - bmin2).length())
+    var diag = min(diag1, diag2)
+    var ds_min = diag * 0.004
+    var ds_max = diag * 0.05
+    var chord_tol = diag * 0.0004
 
     # 1. Bézier AABB culling + Sederberg normal-cone subdivision
     var pairs = List[_SubPatchPair]()
@@ -1938,19 +1953,30 @@ def intersect_nurbs_surfaces(
         if mid_s[0]:
             _dedup_add_seed(seeds, mid_s[1], 1.0e-3)
 
-        # Extra 2x2 interior probes when normal cones were not loop-free
+        # Extra interior probes when normal cones were not loop-free (catches closed loops & Cone/Torus branches)
         if not pr.loop_free:
-            for iu in range(2):
-                var u1q = pr.u1a + (pr.u1b - pr.u1a) * (0.25 + 0.5 * Float64(iu))
-                for iv in range(2):
+            for iu in range(3):
+                var u1q = pr.u1a + (pr.u1b - pr.u1a) * (0.2 + 0.3 * Float64(iu))
+                for iv in range(3):
                     var v1q = pr.v1a + (pr.v1b - pr.v1a) * (
-                        0.25 + 0.5 * Float64(iv)
+                        0.2 + 0.3 * Float64(iv)
                     )
                     var q_s = _refine_seed_min_norm(
                         s1, s2, u1q, v1q, u2m, v2m, du1, dv1, du2, dv2, 1.0e-11
                     )
                     if q_s[0]:
                         _dedup_add_seed(seeds, q_s[1], 1.0e-3)
+            for iu in range(2):
+                var u2q = pr.u2a + (pr.u2b - pr.u2a) * (0.25 + 0.5 * Float64(iu))
+                for iv in range(2):
+                    var v2q = pr.v2a + (pr.v2b - pr.v2a) * (
+                        0.25 + 0.5 * Float64(iv)
+                    )
+                    var q_s2 = _refine_seed_min_norm(
+                        s1, s2, u1m, v1m, u2q, v2q, du1, dv1, du2, dv2, 1.0e-11
+                    )
+                    if q_s2[0]:
+                        _dedup_add_seed(seeds, q_s2[1], 1.0e-3)
 
     if len(seeds) == 0:
         return res^

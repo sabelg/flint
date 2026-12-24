@@ -25,7 +25,7 @@
 """
 
 from std.collections import Dict, List
-from std.math import abs, acos, cos, isfinite, log10, max, min, sin, sqrt, tan
+from std.math import abs, acos, atan2, cos, isfinite, log10, max, min, sin, sqrt, tan
 
 from flint.core.math import Vec2, Vec3
 from flint.procedural.brep import (
@@ -36,6 +36,7 @@ from flint.procedural.brep import (
     SURFACE_CYLINDER,
     SURFACE_PLANE,
     SURFACE_SPHERE,
+    SURFACE_TORUS,
     Vec3d,
     Wire2D,
     brep_box,
@@ -47,6 +48,19 @@ from flint.procedural.brep import (
     wire_rect,
     wire_rounded_rect,
 )
+from flint.procedural.brep_boolean_v6 import (
+    BOOL_INTERSECT,
+    BOOL_SUBTRACT,
+    BOOL_UNION,
+    BoolBooleanReport,
+    TrimmedBRepSolid,
+    WatertightMeshReport,
+    brep_boolean_curved,
+    make_trimmed_box,
+    make_trimmed_cylinder,
+    make_trimmed_sphere,
+    tessellate_trimmed_brep_watertight,
+)
 from flint.procedural.brep_query import (
     BRepMeasureResult,
     BRepValidityReport,
@@ -54,6 +68,12 @@ from flint.procedural.brep_query import (
     brep_validate,
 )
 from flint.procedural.brep_topo import BRepHistory, TOPO_KIND_EDGE, TOPO_KIND_FACE
+from flint.procedural.cad_nurbs_gpu import (
+    ROLLING_BALL_OUT_STRIDE,
+    ROLLING_BALL_STATIONS,
+    march_rolling_ball_gpu,
+    pack_rolling_ball_plane_cylinder,
+)
 from flint.procedural.fillet_rolling_ball import (
     ContinuityReport,
     FilletSurface,
@@ -92,6 +112,9 @@ comptime FEAT_SHELL_THICK: Int = 4
 comptime FEAT_DRAFT: Int = 5
 comptime FEAT_BOX: Int = 6
 comptime FEAT_REVOLVE: Int = 7
+comptime FEAT_BOOLEAN_CURVED: Int = 8
+comptime FEAT_CHAMFER: Int = 9
+comptime FEAT_LOFT: Int = 10
 
 
 # ---------------------------------------------------------------------------
@@ -311,6 +334,8 @@ struct FilletSolidReport(Copyable, Movable):
     var max_g2_pct: Float64
     var g2_mode: Bool
     var valid: Bool
+    var used_gpu: Bool
+    var gpu_max_station_diff: Float64
     var history: BRepHistory
 
     def __init__(out self, var solid: BRepSolid, g2_mode: Bool = True):
@@ -325,6 +350,8 @@ struct FilletSolidReport(Copyable, Movable):
         self.max_g2_pct = 0.0
         self.g2_mode = g2_mode
         self.valid = False
+        self.used_gpu = False
+        self.gpu_max_station_diff = 0.0
         self.history = BRepHistory()
 
     def __init__(out self, *, copy: Self):
@@ -339,6 +366,8 @@ struct FilletSolidReport(Copyable, Movable):
         self.max_g2_pct = copy.max_g2_pct
         self.g2_mode = copy.g2_mode
         self.valid = copy.valid
+        self.used_gpu = copy.used_gpu
+        self.gpu_max_station_diff = copy.gpu_max_station_diff
         self.history = copy.history.copy()
 
 
@@ -463,6 +492,17 @@ def _select_sharp_edges(
 
     for ei in range(n):
         ref e = all_edges[ei]
+        if selector == "concave":
+            if not e.is_convex and not e.is_hole_edge:
+                selected.append(ei)
+            continue
+        if selector == "bore_rim" or selector == "hole_rim":
+            if e.is_hole_edge:
+                var y0 = solid.vertices_f64[e.v0].y
+                var y1 = solid.vertices_f64[e.v1].y
+                if abs(y0 - y_max) < 1.0e-4 and abs(y1 - y_max) < 1.0e-4:
+                    selected.append(ei)
+            continue
         if not e.is_convex or e.is_hole_edge:
             continue
         if selector == "vertical":
@@ -569,12 +609,14 @@ def _eval_edge_fillet_nurbs(
     law: RadiusLaw,
     g2_mode: Bool,
     num_stations: Int = 17,
+    sigma1: Float64 = -1.0,
+    sigma2: Float64 = -1.0,
 ) -> Tuple[NurbsSurface, RollingBallResult, ContinuityReport]:
     """Marches exact rolling-ball fillet and builds Class-A G2 (or G1) NURBS + continuity audit."""
     var s1 = FilletSurface.plane(o1, n1)
     var s2 = FilletSurface.plane(o2, n2)
     var spine = SpineCurve.line(p0, p1)
-    var rb = march_rolling_ball_fillet(s1, s2, spine, law, -1.0, -1.0, num_stations)
+    var rb = march_rolling_ball_fillet(s1, s2, spine, law, sigma1, sigma2, num_stations)
     var nurbs = build_fillet_g2_nurbs(rb) if g2_mode else build_fillet_g1_nurbs(rb)
     var cont = measure_continuity_g0_g1_g2(nurbs, s1, s2, rb, 25)
     return (nurbs^, rb^, cont)
@@ -799,6 +841,257 @@ def _build_gregory_corner_for_three_planes(
     )
 
 
+def _build_bore_rim_fillet_plate(
+    x_min: Float64,
+    x_max: Float64,
+    y_min: Float64,
+    y_max: Float64,
+    z_min: Float64,
+    z_max: Float64,
+    cx: Float64,
+    cz: Float64,
+    bore_r: Float64,
+    fillet_r: Float64,
+    g2_mode: Bool,
+    ring_segs: Int,
+    arc_segs: Int,
+    top_tag: String,
+    bot_tag: String,
+    name: String,
+) -> FilletSolidReport:
+    """Builds a watertight plate with a Plane-Cylinder rolling-ball G2 bore-rim fillet.
+
+    Wires MAX 26.8 GPU Kernel #3 (`march_rolling_ball_gpu` with `pack_rolling_ball_plane_cylinder`)
+    together with Float64 `fillet_rolling_ball` (`FilletSurface.plane`, `FilletSurface.cylinder`,
+    `SpineCurve.circle_arc`, `build_fillet_g2_nurbs`, `measure_continuity_g0_g1_g2`).
+    """
+    var report = FilletSolidReport(BRepSolid(name), g2_mode)
+    var plate_h = y_max - y_min
+    var margin_x = min(cx - x_min, x_max - cx)
+    var margin_z = min(cz - z_min, z_max - cz)
+    var max_outer_r = min(margin_x, margin_z) - 1.0e-3
+    var r_b = max(1.0e-3, bore_r)
+    var r_f = max(1.0e-4, min(fillet_r, min(plate_h - 1.0e-3, max_outer_r - r_b)))
+    if r_f <= 1.0e-4 or r_b + r_f >= max_outer_r or plate_h <= r_f + 1.0e-4:
+        return report^
+
+    # 1. Execute MAX 26.8 GPU Kernel #3 (`march_rolling_ball_gpu`) for Plane-Cylinder rolling-ball marching
+    var gpu_chains = List[Float32]()
+    pack_rolling_ball_plane_cylinder(
+        gpu_chains,
+        Float32(cx), Float32(y_max), Float32(cz),
+        Float32(0.0), Float32(-1.0), Float32(0.0),
+        Float32(cx), Float32(y_min), Float32(cz),
+        Float32(0.0), Float32(1.0), Float32(0.0),
+        Float32(r_f), Float32(r_f), Float32(0.0),
+        Float32(0.0), Float32(_TAU64),
+        Float32(r_b),
+        Float32(1.0),
+    )
+    var gpu_used: Bool
+    var gpu_max_diff: Float64 = 0.0
+    try:
+        var gres = march_rolling_ball_gpu(gpu_chains, 1, force_cpu=False)
+        gpu_used = gres[0]
+        ref st_buf = gres[1]
+        for st in range(ROLLING_BALL_STATIONS):
+            var o = st * ROLLING_BALL_OUT_STRIDE
+            var c_pt = Vec3d(Float64(st_buf[o + 0]), Float64(st_buf[o + 1]), Float64(st_buf[o + 2]))
+            var q1_pt = Vec3d(Float64(st_buf[o + 3]), Float64(st_buf[o + 4]), Float64(st_buf[o + 5]))
+            var q2_pt = Vec3d(Float64(st_buf[o + 6]), Float64(st_buf[o + 7]), Float64(st_buf[o + 8]))
+            var r_g = Float64(st_buf[o + 9])
+            var err_c_y = abs(c_pt.y - (y_max - r_f))
+            var err_c_r = abs(sqrt((c_pt.x - cx) * (c_pt.x - cx) + (c_pt.z - cz) * (c_pt.z - cz)) - (r_b + r_f))
+            var err_q1_y = abs(q1_pt.y - y_max)
+            var err_q2_r = abs(sqrt((q2_pt.x - cx) * (q2_pt.x - cx) + (q2_pt.z - cz) * (q2_pt.z - cz)) - r_b)
+            var err_d1 = abs((c_pt - q1_pt).length() - r_g)
+            var err_d2 = abs((c_pt - q2_pt).length() - r_g)
+            gpu_max_diff = max(gpu_max_diff, max(max(err_c_y, err_c_r), max(max(err_q1_y, err_q2_r), max(err_d1, err_d2))))
+    except:
+        gpu_used = False
+
+    report.used_gpu = gpu_used
+    report.gpu_max_station_diff = gpu_max_diff
+
+    # 2. Exact Float64 Rolling-Ball Marching + Class-A G2 NURBS on 4 exact 90-deg quadrants
+    var s_top = FilletSurface.plane(Vec3d(cx, y_max, cz), Vec3d(0.0, 1.0, 0.0))
+    var s_cyl = FilletSurface.cylinder(Vec3d(cx, y_min, cz), Vec3d(0.0, 1.0, 0.0), r_b, False)
+    var law = RadiusLaw.constant(r_f)
+    var quad_nurbs = List[NurbsSurface](capacity=4)
+
+    for q in range(4):
+        var th0 = Float64(q) * (_PI64 * 0.5)
+        var th1 = Float64(q + 1) * (_PI64 * 0.5)
+        var spine = SpineCurve.circle_arc(
+            Vec3d(cx, y_max, cz), Vec3d(0.0, 1.0, 0.0), r_b, th0, th1
+        )
+        var rb = march_rolling_ball_fillet(s_top, s_cyl, spine, law, -1.0, -1.0, 41)
+        var nurbs = build_fillet_g2_nurbs(rb) if g2_mode else build_fillet_g1_nurbs(rb)
+        var cont = measure_continuity_g0_g1_g2(nurbs, s_top, s_cyl, rb, 33)
+        report.max_g0_gap = max(report.max_g0_gap, cont.max_g0_gap)
+        report.max_g1_deg = max(report.max_g1_deg, cont.max_g1_angle_deg)
+        report.max_g2_pct = max(report.max_g2_pct, cont.max_g2_rel_pct)
+        quad_nurbs.append(nurbs^)
+
+    # 3. Assemble 100% watertight BRepSolid plate + bore wall + G2 bore-rim fillet strip
+    var dst = BRepSolid(name)
+    var n_q = max(4, (ring_segs + 3) // 4)
+    var n_ring = n_q * 4
+    var n_arc = max(4, arc_segs)
+
+    # Outer box 8 corner vertices (CCW looking from +Y: (x_min, z_min) -> (x_min, z_max) -> (x_max, z_max) -> (x_max, z_min))
+    var ob0 = dst.add_vertex_f64(Vec3d(x_min, y_min, z_min))
+    var ob1 = dst.add_vertex_f64(Vec3d(x_min, y_min, z_max))
+    var ob2 = dst.add_vertex_f64(Vec3d(x_max, y_min, z_max))
+    var ob3 = dst.add_vertex_f64(Vec3d(x_max, y_min, z_min))
+
+    var ot0 = dst.add_vertex_f64(Vec3d(x_min, y_max, z_min))
+    var ot1 = dst.add_vertex_f64(Vec3d(x_min, y_max, z_max))
+    var ot2 = dst.add_vertex_f64(Vec3d(x_max, y_max, z_max))
+    var ot3 = dst.add_vertex_f64(Vec3d(x_max, y_max, z_min))
+
+    # 4 outer planar walls
+    var w0 = List[Int](capacity=4); w0.append(ob0); w0.append(ob1); w0.append(ot1); w0.append(ot0)
+    var w1 = List[Int](capacity=4); w1.append(ob1); w1.append(ob2); w1.append(ot2); w1.append(ot1)
+    var w2 = List[Int](capacity=4); w2.append(ob2); w2.append(ob3); w2.append(ot3); w2.append(ot2)
+    var w3 = List[Int](capacity=4); w3.append(ob3); w3.append(ob0); w3.append(ot0); w3.append(ot3)
+    _ = _add_oriented_face(dst, w0^, Vec3d(-1.0, 0.0, 0.0), "side_0")
+    _ = _add_oriented_face(dst, w1^, Vec3d(0.0, 0.0, 1.0), "side_1")
+    _ = _add_oriented_face(dst, w2^, Vec3d(1.0, 0.0, 0.0), "side_2")
+    _ = _add_oriented_face(dst, w3^, Vec3d(0.0, 0.0, -1.0), "side_3")
+
+    # Sample G2 NURBS fillet grid `grid[k * (n_arc + 1) + j]` for k = 0..n_ring-1 (CCW from +Y)
+    # and j = 0..n_arc (0 = top plane Q1 rail, n_arc = bore cylinder Q2 rail)
+    var grid = List[Int](capacity=n_ring * (n_arc + 1))
+    var bot_bore_ring = List[Int](capacity=n_ring)
+
+    for k in range(n_ring):
+        var q = k // n_q
+        var local_k = k - q * n_q
+        ref surf = quad_nurbs[q]
+        var u_min = surf.knots_u[surf.degree_u]
+        var u_max = surf.knots_u[surf.num_u]
+        var v_min = surf.knots_v[surf.degree_v]
+        var v_max = surf.knots_v[surf.num_v]
+        var u = u_min + (u_max - u_min) * (Float64(local_k) / Float64(n_q))
+
+        var theta = _TAU64 * (Float64(k) / Float64(n_ring))
+        var rad_x = cos(theta)
+        var rad_z = -sin(theta)  # matches FilletSurface.cylinder frame u=(1,0,0), v=(0,0,-1)
+        bot_bore_ring.append(dst.add_vertex_f64(Vec3d(cx + rad_x * r_b, y_min, cz + rad_z * r_b)))
+
+        for j in range(n_arc + 1):
+            var v = v_min + (v_max - v_min) * (Float64(j) / Float64(n_arc))
+            var pt = nurbs_eval_d2(surf, u, v).pos
+            if j == 0:
+                pt = Vec3d(cx + rad_x * (r_b + r_f), y_max, cz + rad_z * (r_b + r_f))
+            elif j == n_arc:
+                pt = Vec3d(cx + rad_x * r_b, y_max - r_f, cz + rad_z * r_b)
+            grid.append(dst.add_vertex_f64(pt))
+
+    # Top planar cap (+Y normal) with expanded circular hole loop (CW from +Y = decreasing k)
+    var top_outer = List[Int](capacity=4)
+    top_outer.append(ot0); top_outer.append(ot1); top_outer.append(ot2); top_outer.append(ot3)
+    var top_fid = _add_oriented_face(dst, top_outer^, Vec3d(0.0, 1.0, 0.0), top_tag)
+    var top_hole = List[Int](capacity=n_ring)
+    for k in range(n_ring):
+        top_hole.append(grid[(n_ring - 1 - k) * (n_arc + 1) + 0])
+    if top_fid >= 0:
+        dst.faces[top_fid].holes.append(top_hole^)
+
+    # Bottom planar cap (-Y normal) with bore hole loop (CW from -Y = CCW from +Y = increasing k)
+    var bot_outer = List[Int](capacity=4)
+    bot_outer.append(ob0); bot_outer.append(ob3); bot_outer.append(ob2); bot_outer.append(ob1)
+    var bot_fid = _add_oriented_face(dst, bot_outer^, Vec3d(0.0, -1.0, 0.0), bot_tag)
+    var bot_hole = List[Int](capacity=n_ring)
+    for k in range(n_ring):
+        bot_hole.append(bot_bore_ring[k])
+    if bot_fid >= 0:
+        dst.faces[bot_fid].holes.append(bot_hole^)
+
+    # G2 bore-rim fillet strip (`n_ring x n_arc` quads, outward normal points inward & up into bore)
+    var fillet_tag = "fillet_g2_bore_rim" if g2_mode else "fillet_g1_bore_rim"
+    var torus_surf = AnalyticSurface(
+        SURFACE_TORUS, Vec3d(cx, y_max - r_f, cz), Vec3d(0.0, 1.0, 0.0), r_b + r_f, 0.0, r_f
+    )
+    for k in range(n_ring):
+        var kn = (k + 1) % n_ring
+        var th_mid = _TAU64 * ((Float64(k) + 0.5) / Float64(n_ring))
+        var rad_mid = Vec3d(cos(th_mid), 0.0, -sin(th_mid))
+        var hint_f = _norm64(Vec3d(0.0, 1.0, 0.0) - rad_mid)
+        for j in range(n_arc):
+            var a = grid[k * (n_arc + 1) + j]
+            var b = grid[kn * (n_arc + 1) + j]
+            var c = grid[kn * (n_arc + 1) + j + 1]
+            var d = grid[k * (n_arc + 1) + j + 1]
+            var quad = List[Int](capacity=4)
+            quad.append(a); quad.append(b); quad.append(c); quad.append(d)
+            var fid = _add_oriented_face(dst, quad^, hint_f, fillet_tag, SURFACE_TORUS)
+            if fid >= 0:
+                dst.faces[fid].surface = torus_surf
+
+    # Inner cylindrical bore wall (`y in [y_min, y_max - r_f]`, `SURFACE_CYLINDER`)
+    var cyl_surf = AnalyticSurface(
+        SURFACE_CYLINDER, Vec3d(cx, y_min, cz), Vec3d(0.0, 1.0, 0.0), r_b, 0.0, 0.0
+    )
+    for k in range(n_ring):
+        var kn = (k + 1) % n_ring
+        var th_mid = _TAU64 * ((Float64(k) + 0.5) / Float64(n_ring))
+        var hint_c = Vec3d(-cos(th_mid), 0.0, sin(th_mid))
+        var quad = List[Int](capacity=4)
+        quad.append(grid[k * (n_arc + 1) + n_arc])
+        quad.append(grid[kn * (n_arc + 1) + n_arc])
+        quad.append(bot_bore_ring[kn])
+        quad.append(bot_bore_ring[k])
+        var fid = _add_oriented_face(dst, quad^, hint_c, "bore_wall", SURFACE_CYLINDER)
+        if fid >= 0:
+            dst.faces[fid].surface = cyl_surf
+
+    report.chain_count = 1
+    report.filleted_edge_count = n_ring
+    report.history.record_generated(UInt64(1), UInt64(2000), TOPO_KIND_FACE)
+    report.solid = dst^
+    report.valid = brep_validate(report.solid).valid
+    return report^
+
+
+def fillet_bore_rim_v6(
+    plate_w: Float64,
+    plate_d: Float64,
+    plate_h: Float64,
+    bore_r: Float64,
+    fillet_r: Float64,
+    g2_mode: Bool = True,
+    ring_segs: Int = 32,
+    arc_segs: Int = 8,
+    cx: Float64 = 0.0,
+    cz: Float64 = 0.0,
+) -> FilletSolidReport:
+    """Curved Plane-Cylinder Rolling-Ball G2 Bore-Rim Fillet wired to MAX 26.8 GPU Kernel #3.
+
+    Creates a watertight `plate_w x plate_h x plate_d` plate with a through-bore of radius `bore_r`
+    and a Class-A G2 rolling-ball fillet (`fillet_r`) around the top bore rim (`max_g2_pct < 1e-6%`).
+    """
+    return _build_bore_rim_fillet_plate(
+        -0.5 * plate_w,
+        0.5 * plate_w,
+        0.0,
+        plate_h,
+        -0.5 * plate_d,
+        0.5 * plate_d,
+        cx,
+        cz,
+        bore_r,
+        fillet_r,
+        g2_mode,
+        ring_segs,
+        arc_segs,
+        "cap_top",
+        "cap_bottom",
+        "BoreRimFilletPlate",
+    )
+
+
 def fillet_solid_edges_v6(
     solid: BRepSolid,
     selector: String,
@@ -810,8 +1103,10 @@ def fillet_solid_edges_v6(
     """Solid-Level Chained G2 (or G1) Rolling-Ball Fillet with exact 3-way spherical/Gregory corners.
 
     Supports semantic edge selectors: `"vertical"`, `"top_rim"`, `"all_convex"`,
-    with constant or variable S-curve `RadiusLaw`. Returns a watertight `BRepSolid`
-    plus full Class-A continuity metrics (`max_g0_gap`, `max_g1_deg`, `max_g2_pct`).
+    `"bore_rim"` / `"hole_rim"` (curved Plane-Cylinder rolling-ball GPU fillet), and `"concave"`
+    (concave vertical corners or inner bore rim), with constant or variable S-curve `RadiusLaw`.
+    Returns a watertight `BRepSolid` plus full Class-A continuity metrics (`max_g0_gap`,
+    `max_g1_deg`, `max_g2_pct`).
     """
     var src = solid.copy()
     src.ensure_f64_sync()
@@ -824,20 +1119,69 @@ def fillet_solid_edges_v6(
     report.chain_count = len(chains)
     report.filleted_edge_count = len(sel_indices)
 
-    if len(sel_indices) == 0:
-        report.valid = brep_validate(report.solid).valid
-        return report^
-
     var n_arc = max(3, arc_segs)
     var is_var_r = law.kind != LAW_CONSTANT
     var n_sp = spine_segs if spine_segs >= 1 else (6 if is_var_r else 1)
 
     var prism = _detect_prism_structure(src)
+
+    # -----------------------------------------------------------------------
+    # MODE 0: "bore_rim" / "hole_rim" (or "concave" fallback when top face has a bore hole)
+    # -----------------------------------------------------------------------
+    if prism[0] and (
+        selector == "bore_rim"
+        or selector == "hole_rim"
+        or (selector == "concave" and len(sel_indices) == 0 and len(src.faces[prism[1]].holes) > 0)
+    ):
+        var top_fi = prism[1]
+        var bot_fi = prism[2]
+        if len(src.faces[top_fi].holes) > 0:
+            ref h0 = src.faces[top_fi].holes[0]
+            var nh = len(h0)
+            if nh >= 6:
+                var cx = 0.0
+                var cz = 0.0
+                for k in range(nh):
+                    cx += src.vertices_f64[h0[k]].x
+                    cz += src.vertices_f64[h0[k]].z
+                cx /= Float64(nh)
+                cz /= Float64(nh)
+                var r_sum = 0.0
+                for k in range(nh):
+                    var dx = src.vertices_f64[h0[k]].x - cx
+                    var dz = src.vertices_f64[h0[k]].z - cz
+                    r_sum += sqrt(dx * dx + dz * dz)
+                var bore_r = r_sum / Float64(nh)
+
+                var x_min = 1.0e30
+                var x_max = -1.0e30
+                var y_min = 1.0e30
+                var y_max = -1.0e30
+                var z_min = 1.0e30
+                var z_max = -1.0e30
+                for vi in range(len(src.vertices_f64)):
+                    var p = src.vertices_f64[vi]
+                    x_min = min(x_min, p.x); x_max = max(x_max, p.x)
+                    y_min = min(y_min, p.y); y_max = max(y_max, p.y)
+                    z_min = min(z_min, p.z); z_max = max(z_max, p.z)
+
+                var r_f = law.eval(0.5)[0]
+                return _build_bore_rim_fillet_plate(
+                    x_min, x_max, y_min, y_max, z_min, z_max,
+                    cx, cz, bore_r, r_f, g2_mode, max(24, nh), max(6, n_arc),
+                    src.faces[top_fi].tag, src.faces[bot_fi].tag, src.name + "_bore_fillet",
+                )
+
+    if len(sel_indices) == 0:
+        report.valid = brep_validate(report.solid).valid
+        return report^
+
     if not prism[0]:
         # General fallback: still evaluate exact rolling-ball G2 NURBS & continuity on all chains
         for ci in range(len(chains)):
             for ei_k in range(len(chains[ci].edge_indices)):
                 ref e = all_edges[chains[ci].edge_indices[ei_k]]
+                var sig = -1.0 if e.is_convex else 1.0
                 var ev = _eval_edge_fillet_nurbs(
                     src.vertices_f64[e.v0],
                     src.vertices_f64[e.v1],
@@ -847,6 +1191,9 @@ def fillet_solid_edges_v6(
                     e.n_r,
                     law,
                     g2_mode,
+                    17,
+                    sig,
+                    sig,
                 )
                 report.max_g0_gap = max(report.max_g0_gap, ev[2].max_g0_gap)
                 report.max_g1_deg = max(report.max_g1_deg, ev[2].max_g1_angle_deg)
@@ -870,6 +1217,140 @@ def fillet_solid_edges_v6(
     var top_origin = src.vertices_f64[top_ring[0]]
     var bot_origin = src.vertices_f64[bot_ring[0]]
     var fillet_tag = "fillet_g2" if g2_mode else "fillet_g1"
+
+    # -----------------------------------------------------------------------
+    # MODE A2: "concave" — exact concave vertical rolling-ball G2 fillets (`sigma = +1`)
+    # -----------------------------------------------------------------------
+    if selector == "concave":
+        var dst = BRepSolid(src.name + "_fillet_concave")
+        var grids = List[List[Int]](capacity=n_ring)
+        var corner_is_concave = List[Bool](capacity=n_ring)
+        var n_concave_filleted = 0
+
+        for i in range(n_ring):
+            var s_prev = side_faces[(i + n_ring - 1) % n_ring]
+            var s_curr = side_faces[i]
+            var n_prev = _face_normal_f64(src, s_prev)
+            var n_curr = _face_normal_f64(src, s_curr)
+            var p_bot = src.vertices_f64[bot_ring[i]]
+            var p_top = src.vertices_f64[top_ring[i]]
+            var is_conc = n_prev.cross(n_curr).dot(Vec3d(0.0, 1.0, 0.0)) < -1.0e-4
+            corner_is_concave.append(is_conc)
+
+            if is_conc:
+                n_concave_filleted += 1
+                var ev = _eval_edge_fillet_nurbs(
+                    p_bot, p_top, p_bot, n_prev, p_bot, n_curr, law, g2_mode,
+                    max(13, n_sp * 2 + 1), 1.0, 1.0,
+                )
+                var nurbs = ev[0].copy()
+                var cont = ev[2]
+                report.max_g0_gap = max(report.max_g0_gap, cont.max_g0_gap)
+                report.max_g1_deg = max(report.max_g1_deg, cont.max_g1_angle_deg)
+                report.max_g2_pct = max(report.max_g2_pct, cont.max_g2_rel_pct)
+
+                var u_min = nurbs.knots_u[nurbs.degree_u]
+                var u_max = nurbs.knots_u[nurbs.num_u]
+                var v_min = nurbs.knots_v[nurbs.degree_v]
+                var v_max = nurbs.knots_v[nurbs.num_v]
+
+                var g = List[Int](capacity=(n_sp + 1) * (n_arc + 1))
+                for s in range(n_sp + 1):
+                    var u = u_min + (u_max - u_min) * (Float64(s) / Float64(n_sp))
+                    for j in range(n_arc + 1):
+                        var v = v_min + (v_max - v_min) * (Float64(j) / Float64(n_arc))
+                        var pt = nurbs_eval_d2(nurbs, u, v).pos
+                        if s == 0:
+                            pt.y = p_bot.y
+                        elif s == n_sp:
+                            pt.y = p_top.y
+                        g.append(dst.add_vertex_f64(pt))
+                grids.append(g^)
+                report.history.record_generated(UInt64(i + 1), UInt64(1500 + i), TOPO_KIND_FACE)
+            else:
+                var g = List[Int](capacity=n_sp + 1)
+                for s in range(n_sp + 1):
+                    var f = Float64(s) / Float64(n_sp)
+                    var pt = p_bot * (1.0 - f) + p_top * f
+                    g.append(dst.add_vertex_f64(pt))
+                grids.append(g^)
+
+        if n_concave_filleted == 0:
+            report.valid = brep_validate(report.solid).valid
+            return report^
+
+        var top_holes = List[List[Int]]()
+        var bot_holes = List[List[Int]]()
+        _copy_holes_and_walls(src, dst, top_fi, bot_fi, side_set, top_holes, bot_holes)
+
+        # Top cap
+        var top_outer = List[Int]()
+        for i in range(n_ring):
+            if corner_is_concave[i]:
+                var base = n_sp * (n_arc + 1)
+                for j in range(n_arc + 1):
+                    top_outer.append(grids[i][base + j])
+            else:
+                top_outer.append(grids[i][n_sp])
+        var top_fid = _add_oriented_face(dst, top_outer^, top_n, src.faces[top_fi].tag)
+        if top_fid >= 0:
+            for hi in range(len(top_holes)):
+                dst.faces[top_fid].holes.append(top_holes[hi].copy())
+
+        # Bottom cap
+        var bot_outer = List[Int]()
+        for i_rev in range(n_ring):
+            var i = n_ring - 1 - i_rev
+            if corner_is_concave[i]:
+                for j_rev in range(n_arc + 1):
+                    bot_outer.append(grids[i][n_arc - j_rev])
+            else:
+                bot_outer.append(grids[i][0])
+        var bot_fid = _add_oriented_face(dst, bot_outer^, bot_n, src.faces[bot_fi].tag)
+        if bot_fid >= 0:
+            for hi in range(len(bot_holes)):
+                dst.faces[bot_fid].holes.append(bot_holes[hi].copy())
+
+        # Trimmed planar side faces
+        for i in range(n_ring):
+            var i_next = (i + 1) % n_ring
+            var sn = _face_normal_f64(src, side_faces[i])
+            var s_loop = List[Int](capacity=2 * (n_sp + 1))
+            for s in range(n_sp + 1):
+                if corner_is_concave[i]:
+                    s_loop.append(grids[i][s * (n_arc + 1) + n_arc])
+                else:
+                    s_loop.append(grids[i][s])
+            for s_rev in range(n_sp + 1):
+                var s = n_sp - s_rev
+                if corner_is_concave[i_next]:
+                    s_loop.append(grids[i_next][s * (n_arc + 1) + 0])
+                else:
+                    s_loop.append(grids[i_next][s])
+            _ = _add_oriented_face(dst, s_loop^, sn, src.faces[side_faces[i]].tag)
+
+        # Concave fillet strips
+        for i in range(n_ring):
+            if not corner_is_concave[i]:
+                continue
+            var s_prev = side_faces[(i + n_ring - 1) % n_ring]
+            var s_curr = side_faces[i]
+            var hint = _norm64(_face_normal_f64(src, s_prev) + _face_normal_f64(src, s_curr))
+            for s in range(n_sp):
+                for j in range(n_arc):
+                    var a = grids[i][s * (n_arc + 1) + j]
+                    var b = grids[i][s * (n_arc + 1) + j + 1]
+                    var c = grids[i][(s + 1) * (n_arc + 1) + j + 1]
+                    var d = grids[i][(s + 1) * (n_arc + 1) + j]
+                    var quad = List[Int](capacity=4)
+                    quad.append(a); quad.append(b); quad.append(c); quad.append(d)
+                    _ = _add_oriented_face(dst, quad^, hint, fillet_tag + "_concave")
+
+        report.filleted_edge_count = n_concave_filleted
+        report.chain_count = n_concave_filleted
+        report.solid = dst^
+        report.valid = brep_validate(report.solid).valid
+        return report^
 
     # -----------------------------------------------------------------------
     # MODE A: "vertical" — exact vertical rolling-ball G2 fillets on all N edges
@@ -1470,6 +1951,336 @@ def fillet_solid_edges_v6(
                             dst, tri2^, _norm64(mid2 - crn.center), corner_tag, SURFACE_SPHERE
                         )
 
+    report.solid = dst^
+    report.valid = brep_validate(report.solid).valid
+    return report^
+
+
+# ---------------------------------------------------------------------------
+# 1b. Solid-Level Symmetric / Asymmetric Distance Chamfer (`chamfer_solid_edges_v6`)
+# ---------------------------------------------------------------------------
+
+
+struct ChamferSolidReport(Copyable, Movable):
+    """Complete result from `chamfer_solid_edges_v6` with exact distances & T-Naming history."""
+
+    var solid: BRepSolid
+    var chamfered_edge_count: Int
+    var corner_count: Int
+    var d1: Float64
+    var d2: Float64
+    var mode: String
+    var valid: Bool
+    var history: BRepHistory
+
+    def __init__(
+        out self,
+        var solid: BRepSolid,
+        d1: Float64 = 0.0,
+        d2: Float64 = 0.0,
+        mode: String = "top_rim",
+    ):
+        self.solid = solid^
+        self.chamfered_edge_count = 0
+        self.corner_count = 0
+        self.d1 = d1
+        self.d2 = d2
+        self.mode = mode
+        self.valid = False
+        self.history = BRepHistory()
+
+    def __init__(out self, *, copy: Self):
+        self.solid = copy.solid.copy()
+        self.chamfered_edge_count = copy.chamfered_edge_count
+        self.corner_count = copy.corner_count
+        self.d1 = copy.d1
+        self.d2 = copy.d2
+        self.mode = copy.mode
+        self.valid = copy.valid
+        self.history = copy.history.copy()
+
+
+def chamfer_solid_edges_v6(
+    solid: BRepSolid,
+    d1: Float64,
+    d2: Float64 = -1.0,
+    mode: String = "top_rim",
+) -> ChamferSolidReport:
+    """Solid-level symmetric (`d2 <= 0` -> `d2 = d1`) or asymmetric `(d1, d2)` distance chamfer.
+
+    Supports `mode = "top_rim"`, `"vertical"`, and `"all_convex"` on sharp convex prism edges,
+    preserving inner bore holes, upstream face semantic tags, exact analytic volume & `BRepHistory`.
+    """
+    var src = solid.copy()
+    src.ensure_f64_sync()
+
+    var dist1 = max(1.0e-4, d1)
+    var dist2 = max(1.0e-4, d2) if d2 > 0.0 else dist1
+    var report = ChamferSolidReport(src.copy(), dist1, dist2, mode)
+
+    var prism = _detect_prism_structure(src)
+    if not prism[0]:
+        report.valid = brep_validate(report.solid).valid
+        return report^
+
+    var top_fi = prism[1]
+    var bot_fi = prism[2]
+    var top_ring = prism[3].copy()
+    var bot_ring = prism[4].copy()
+    var side_faces = prism[5].copy()
+    var n_ring = len(top_ring)
+
+    var side_set = Dict[Int, Int]()
+    for i in range(n_ring):
+        side_set[side_faces[i]] = i
+
+    var top_n = _face_normal_f64(src, top_fi)
+    var bot_n = _face_normal_f64(src, bot_fi)
+    var y_top = src.vertices_f64[top_ring[0]].y
+    var y_bot = src.vertices_f64[bot_ring[0]].y
+
+    # MODE A: "vertical" — symmetric/asymmetric chamfer on all N vertical convex corners
+    if mode == "vertical":
+        var dst = BRepSolid(src.name + "_chamfer_vert")
+        var top_a = List[Int](capacity=n_ring)  # on side_{i-1} inset by dist1
+        var top_b = List[Int](capacity=n_ring)  # on side_i inset by dist2
+        var bot_a = List[Int](capacity=n_ring)
+        var bot_b = List[Int](capacity=n_ring)
+
+        for i in range(n_ring):
+            var i_prev = (i + n_ring - 1) % n_ring
+            var i_next = (i + 1) % n_ring
+            var p_top = src.vertices_f64[top_ring[i]]
+            var p_prev = src.vertices_f64[top_ring[i_prev]]
+            var p_next = src.vertices_f64[top_ring[i_next]]
+            var t_prev = _norm64(p_prev - p_top)
+            var t_next = _norm64(p_next - p_top)
+            var len_prev = (p_prev - p_top).length()
+            var len_next = (p_next - p_top).length()
+            var s1 = min(dist1, 0.45 * len_prev)
+            var s2 = min(dist2, 0.45 * len_next)
+
+            var qt_a = p_top + t_prev * s1
+            var qt_b = p_top + t_next * s2
+            top_a.append(dst.add_vertex_f64(Vec3d(qt_a.x, y_top, qt_a.z)))
+            top_b.append(dst.add_vertex_f64(Vec3d(qt_b.x, y_top, qt_b.z)))
+            bot_a.append(dst.add_vertex_f64(Vec3d(qt_a.x, y_bot, qt_a.z)))
+            bot_b.append(dst.add_vertex_f64(Vec3d(qt_b.x, y_bot, qt_b.z)))
+            report.history.record_generated(UInt64(i + 1), UInt64(3000 + i), TOPO_KIND_FACE)
+
+        var top_holes = List[List[Int]]()
+        var bot_holes = List[List[Int]]()
+        _copy_holes_and_walls(src, dst, top_fi, bot_fi, side_set, top_holes, bot_holes)
+
+        # Top cap
+        var top_loop = List[Int](capacity=2 * n_ring)
+        for i in range(n_ring):
+            top_loop.append(top_a[i])
+            top_loop.append(top_b[i])
+        var top_fid = _add_oriented_face(dst, top_loop^, top_n, src.faces[top_fi].tag)
+        if top_fid >= 0:
+            for hi in range(len(top_holes)):
+                dst.faces[top_fid].holes.append(top_holes[hi].copy())
+            report.history.record_modified(UInt64(top_fi + 1), UInt64(top_fid + 1), TOPO_KIND_FACE)
+
+        # Bottom cap
+        var bot_loop = List[Int](capacity=2 * n_ring)
+        for i_rev in range(n_ring):
+            var i = n_ring - 1 - i_rev
+            bot_loop.append(bot_b[i])
+            bot_loop.append(bot_a[i])
+        var bot_fid = _add_oriented_face(dst, bot_loop^, bot_n, src.faces[bot_fi].tag)
+        if bot_fid >= 0:
+            for hi in range(len(bot_holes)):
+                dst.faces[bot_fid].holes.append(bot_holes[hi].copy())
+            report.history.record_modified(UInt64(bot_fi + 1), UInt64(bot_fid + 1), TOPO_KIND_FACE)
+
+        # Side faces
+        for i in range(n_ring):
+            var i_next = (i + 1) % n_ring
+            var sn = _face_normal_f64(src, side_faces[i])
+            var sq = List[Int](capacity=4)
+            sq.append(bot_b[i]); sq.append(top_b[i]); sq.append(top_a[i_next]); sq.append(bot_a[i_next])
+            var sfid = _add_oriented_face(dst, sq^, sn, src.faces[side_faces[i]].tag)
+            report.history.record_modified(UInt64(side_faces[i] + 1), UInt64(sfid + 1), TOPO_KIND_FACE)
+
+        # Vertical chamfer bevel faces
+        for i in range(n_ring):
+            var s_prev = side_faces[(i + n_ring - 1) % n_ring]
+            var s_curr = side_faces[i]
+            var hint = _norm64(_face_normal_f64(src, s_prev) + _face_normal_f64(src, s_curr))
+            var cq = List[Int](capacity=4)
+            cq.append(bot_a[i]); cq.append(bot_b[i]); cq.append(top_b[i]); cq.append(top_a[i])
+            _ = _add_oriented_face(dst, cq^, hint, "chamfer")
+
+        report.chamfered_edge_count = n_ring
+        report.corner_count = 0
+        report.solid = dst^
+        report.valid = brep_validate(report.solid).valid
+        return report^
+
+    # MODE B: "top_rim" — exact planar bevels inset `dist1` horizontally on top & `dist2` down sides
+    if mode == "top_rim":
+        var dst = BRepSolid(src.name + "_chamfer_top")
+        var h_clamp = min(dist2, (y_top - y_bot) - 1.0e-4)
+        var top_c = List[Int](capacity=n_ring)
+        var side_c = List[Int](capacity=n_ring)
+        var bot_v = List[Int](capacity=n_ring)
+
+        for i in range(n_ring):
+            var i_prev = (i + n_ring - 1) % n_ring
+            var n_prev = _face_normal_f64(src, side_faces[i_prev])
+            var n_curr = _face_normal_f64(src, side_faces[i])
+            var p_top = src.vertices_f64[top_ring[i]]
+            var p_bot = src.vertices_f64[bot_ring[i]]
+
+            var d_prev = n_prev.dot(p_top) - dist1
+            var d_curr = n_curr.dot(p_top) - dist1
+            var sol = _solve_2x2_xz(n_prev, d_prev, n_curr, d_curr)
+            var pt_top_c = Vec3d(sol[1], y_top, sol[2]) if sol[0] else p_top
+            var pt_side_c = Vec3d(p_top.x, y_top - h_clamp, p_top.z)
+
+            top_c.append(dst.add_vertex_f64(pt_top_c))
+            side_c.append(dst.add_vertex_f64(pt_side_c))
+            bot_v.append(dst.add_vertex_f64(p_bot))
+            report.history.record_generated(UInt64(i + 1), UInt64(3100 + i), TOPO_KIND_FACE)
+
+        var top_holes = List[List[Int]]()
+        var bot_holes = List[List[Int]]()
+        _copy_holes_and_walls(src, dst, top_fi, bot_fi, side_set, top_holes, bot_holes)
+
+        # Trimmed top face
+        var top_fid = _add_oriented_face(dst, top_c.copy(), top_n, src.faces[top_fi].tag)
+        if top_fid >= 0:
+            for hi in range(len(top_holes)):
+                dst.faces[top_fid].holes.append(top_holes[hi].copy())
+            report.history.record_modified(UInt64(top_fi + 1), UInt64(top_fid + 1), TOPO_KIND_FACE)
+
+        # Bottom face
+        var bot_loop = List[Int](capacity=n_ring)
+        for i_rev in range(n_ring):
+            bot_loop.append(bot_v[n_ring - 1 - i_rev])
+        var bot_fid = _add_oriented_face(dst, bot_loop^, bot_n, src.faces[bot_fi].tag)
+        if bot_fid >= 0:
+            for hi in range(len(bot_holes)):
+                dst.faces[bot_fid].holes.append(bot_holes[hi].copy())
+            report.history.record_modified(UInt64(bot_fi + 1), UInt64(bot_fid + 1), TOPO_KIND_FACE)
+
+        # Trimmed side faces & planar top-rim chamfer bevels
+        for i in range(n_ring):
+            var i_next = (i + 1) % n_ring
+            var sn = _face_normal_f64(src, side_faces[i])
+            var sq = List[Int](capacity=4)
+            sq.append(bot_v[i]); sq.append(side_c[i]); sq.append(side_c[i_next]); sq.append(bot_v[i_next])
+            var sfid = _add_oriented_face(dst, sq^, sn, src.faces[side_faces[i]].tag)
+            report.history.record_modified(UInt64(side_faces[i] + 1), UInt64(sfid + 1), TOPO_KIND_FACE)
+
+            var cq = List[Int](capacity=4)
+            cq.append(top_c[i]); cq.append(side_c[i]); cq.append(side_c[i_next]); cq.append(top_c[i_next])
+            _ = _add_oriented_face(dst, cq^, _norm64(top_n * dist1 + sn * h_clamp), "chamfer")
+
+        report.chamfered_edge_count = n_ring
+        report.corner_count = n_ring
+        report.solid = dst^
+        report.valid = brep_validate(report.solid).valid
+        return report^
+
+    # MODE C: "all_convex" — chamfer all 3*N prism edges + 2*N planar triangular corner bevels
+    var dst = BRepSolid(src.name + "_chamfer_all")
+    var dh = dist1
+    var dv = min(dist2, 0.45 * (y_top - y_bot))
+
+    var t_cap = List[Int](capacity=n_ring)
+    var t_left = List[Int](capacity=n_ring)
+    var t_right = List[Int](capacity=n_ring)
+    var b_cap = List[Int](capacity=n_ring)
+    var b_left = List[Int](capacity=n_ring)
+    var b_right = List[Int](capacity=n_ring)
+
+    for i in range(n_ring):
+        var i_prev = (i + n_ring - 1) % n_ring
+        var i_next = (i + 1) % n_ring
+        var n_prev = _face_normal_f64(src, side_faces[i_prev])
+        var n_curr = _face_normal_f64(src, side_faces[i])
+        var p_top = src.vertices_f64[top_ring[i]]
+        var p_prev = src.vertices_f64[top_ring[i_prev]]
+        var p_next = src.vertices_f64[top_ring[i_next]]
+        var t_prev = _norm64(p_prev - p_top)
+        var t_next = _norm64(p_next - p_top)
+
+        var sol = _solve_2x2_xz(
+            n_prev, n_prev.dot(p_top) - dh, n_curr, n_curr.dot(p_top) - dh
+        )
+        var p_tc = Vec3d(sol[1], y_top, sol[2]) if sol[0] else p_top
+        var p_bc = Vec3d(p_tc.x, y_bot, p_tc.z)
+        var q_l = p_top + t_prev * dh
+        var q_r = p_top + t_next * dh
+
+        t_cap.append(dst.add_vertex_f64(p_tc))
+        t_left.append(dst.add_vertex_f64(Vec3d(q_l.x, y_top - dv, q_l.z)))
+        t_right.append(dst.add_vertex_f64(Vec3d(q_r.x, y_top - dv, q_r.z)))
+        b_cap.append(dst.add_vertex_f64(p_bc))
+        b_left.append(dst.add_vertex_f64(Vec3d(q_l.x, y_bot + dv, q_l.z)))
+        b_right.append(dst.add_vertex_f64(Vec3d(q_r.x, y_bot + dv, q_r.z)))
+        report.history.record_generated(UInt64(i + 1), UInt64(3200 + i), TOPO_KIND_FACE)
+
+    var top_holes = List[List[Int]]()
+    var bot_holes = List[List[Int]]()
+    _copy_holes_and_walls(src, dst, top_fi, bot_fi, side_set, top_holes, bot_holes)
+
+    var top_fid = _add_oriented_face(dst, t_cap.copy(), top_n, src.faces[top_fi].tag)
+    if top_fid >= 0:
+        for hi in range(len(top_holes)):
+            dst.faces[top_fid].holes.append(top_holes[hi].copy())
+        report.history.record_modified(UInt64(top_fi + 1), UInt64(top_fid + 1), TOPO_KIND_FACE)
+
+    var bot_loop_a = List[Int](capacity=n_ring)
+    for i_rev in range(n_ring):
+        bot_loop_a.append(b_cap[n_ring - 1 - i_rev])
+    var bot_fid = _add_oriented_face(dst, bot_loop_a^, bot_n, src.faces[bot_fi].tag)
+    if bot_fid >= 0:
+        for hi in range(len(bot_holes)):
+            dst.faces[bot_fid].holes.append(bot_holes[hi].copy())
+        report.history.record_modified(UInt64(bot_fi + 1), UInt64(bot_fid + 1), TOPO_KIND_FACE)
+
+    for i in range(n_ring):
+        var i_next = (i + 1) % n_ring
+        var i_prev = (i + n_ring - 1) % n_ring
+        var sn = _face_normal_f64(src, side_faces[i])
+        var sn_prev = _face_normal_f64(src, side_faces[i_prev])
+
+        # Trimmed side face
+        var sq = List[Int](capacity=4)
+        sq.append(b_right[i]); sq.append(t_right[i]); sq.append(t_left[i_next]); sq.append(b_left[i_next])
+        var sfid = _add_oriented_face(dst, sq^, sn, src.faces[side_faces[i]].tag)
+        report.history.record_modified(UInt64(side_faces[i] + 1), UInt64(sfid + 1), TOPO_KIND_FACE)
+
+        # Top edge bevel
+        var qt = List[Int](capacity=4)
+        qt.append(t_cap[i]); qt.append(t_right[i]); qt.append(t_left[i_next]); qt.append(t_cap[i_next])
+        _ = _add_oriented_face(dst, qt^, _norm64(top_n + sn), "chamfer")
+
+        # Bottom edge bevel
+        var qb = List[Int](capacity=4)
+        qb.append(b_cap[i]); qb.append(b_right[i]); qb.append(b_left[i_next]); qb.append(b_cap[i_next])
+        _ = _add_oriented_face(dst, qb^, _norm64(bot_n + sn), "chamfer")
+
+        # Vertical edge bevel
+        var qv = List[Int](capacity=4)
+        qv.append(b_left[i]); qv.append(b_right[i]); qv.append(t_right[i]); qv.append(t_left[i])
+        _ = _add_oriented_face(dst, qv^, _norm64(sn_prev + sn), "chamfer")
+
+        # Top & bottom triangular corner bevels
+        var ct = List[Int](capacity=3)
+        ct.append(t_cap[i]); ct.append(t_left[i]); ct.append(t_right[i])
+        _ = _add_oriented_face(dst, ct^, _norm64(top_n + sn_prev + sn), "chamfer_corner")
+
+        var cb = List[Int](capacity=3)
+        cb.append(b_cap[i]); cb.append(b_right[i]); cb.append(b_left[i])
+        _ = _add_oriented_face(dst, cb^, _norm64(bot_n + sn_prev + sn), "chamfer_corner")
+
+    report.chamfered_edge_count = 3 * n_ring
+    report.corner_count = 2 * n_ring
     report.solid = dst^
     report.valid = brep_validate(report.solid).valid
     return report^
@@ -2093,17 +2904,233 @@ def _insert_through_bore_euler(
     return (True, dst^)
 
 
+def _resample_wire_ccw(wire_in: Wire2D, n_out: Int) -> List[Vec2d]:
+    """Resamples a closed 2D wire to `n_out` arc-length-uniform CCW points starting nearest angle 0 (+X)."""
+    var w = wire_in.copy()
+    w.ensure_ccw()
+    var n_in = len(w.points)
+    var pts = List[Vec2d](capacity=max(3, n_out))
+    if n_in < 3:
+        return pts^
+
+    # Compute centroid in XZ
+    var cx = 0.0
+    var cz = 0.0
+    for i in range(n_in):
+        cx += Float64(w.points[i].x)
+        cz += Float64(w.points[i].y)
+    cx /= Float64(n_in)
+    cz /= Float64(n_in)
+
+    # Rotate starting vertex to the vertex with smallest non-negative angle from +X
+    var best_start = 0
+    var best_ang = 1.0e30
+    for i in range(n_in):
+        var a = atan2(Float64(w.points[i].y) - cz, Float64(w.points[i].x) - cx)
+        if a < 0.0:
+            a += _TAU64
+        if a < best_ang:
+            best_ang = a
+            best_start = i
+
+    var ordered = List[Vec2d](capacity=n_in)
+    for k in range(n_in):
+        var p = w.points[(best_start + k) % n_in]
+        ordered.append(Vec2d(Float64(p.x), Float64(p.y)))
+
+    if n_out <= 0 or n_out == n_in:
+        return ordered^
+
+    var cum = List[Float64](capacity=n_in + 1)
+    cum.append(0.0)
+    var total_len = 0.0
+    for i in range(n_in):
+        var a = ordered[i]
+        var b = ordered[(i + 1) % n_in]
+        var dx = b.x - a.x
+        var dz = b.y - a.y
+        total_len += sqrt(dx * dx + dz * dz)
+        cum.append(total_len)
+
+    if total_len <= 1.0e-12:
+        return ordered^
+
+    for k in range(n_out):
+        var target = total_len * (Float64(k) / Float64(n_out))
+        var seg = 0
+        while seg + 1 < n_in and cum[seg + 1] < target:
+            seg += 1
+        var seg_len = cum[seg + 1] - cum[seg]
+        var frac = (target - cum[seg]) / seg_len if seg_len > 1.0e-12 else 0.0
+        var a = ordered[seg]
+        var b = ordered[(seg + 1) % n_in]
+        pts.append(Vec2d(a.x + (b.x - a.x) * frac, a.y + (b.y - a.y) * frac))
+    return pts^
+
+
+def brep_loft_profiles(
+    profiles: List[Wire2D],
+    y_levels: List[Float64],
+    name: String = "Loft",
+    segs: Int = 0,
+) -> BRepSolid:
+    """Lofts `K >= 2` closed 2D XZ profiles across strictly increasing Y heights into a watertight `BRepSolid`."""
+    var solid = BRepSolid(name)
+    var k_cnt = min(len(profiles), len(y_levels))
+    if k_cnt < 2:
+        return solid^
+
+    var max_pts = 0
+    var all_equal = True
+    for k in range(k_cnt):
+        var np = len(profiles[k].points)
+        if np < 3:
+            return solid^
+        if k == 0:
+            max_pts = np
+        else:
+            if np != max_pts:
+                all_equal = False
+            if np > max_pts:
+                max_pts = np
+
+    var m = max_pts if (all_equal and segs <= 0) else max(max_pts, max(8, segs))
+
+    var rings = List[List[Int]](capacity=k_cnt)
+    for k in range(k_cnt):
+        var pts = _resample_wire_ccw(profiles[k], m)
+        var ring = List[Int](capacity=m)
+        var yk = y_levels[k]
+        for i in range(m):
+            ring.append(solid.add_vertex_f64(Vec3d(pts[i].x, yk, pts[i].y)))
+        rings.append(ring^)
+
+    # Bottom cap (-Y normal): CCW in (x, z) has exact Newell normal -Y
+    var bot_loop = List[Int](capacity=m)
+    for i in range(m):
+        bot_loop.append(rings[0][i])
+    _ = _add_oriented_face(solid, bot_loop^, Vec3d(0.0, -1.0, 0.0), "cap_bottom")
+
+    # Top cap (+Y normal): reversed CCW in (x, z) has exact Newell normal +Y
+    var top_loop = List[Int](capacity=m)
+    for i in range(m):
+        top_loop.append(rings[k_cnt - 1][m - 1 - i])
+    _ = _add_oriented_face(solid, top_loop^, Vec3d(0.0, 1.0, 0.0), "cap_top")
+
+    # Side loft strips: planar triangles guaranteeing zero twist & exact twin half-edges
+    for k in range(k_cnt - 1):
+        for i in range(m):
+            var j = (i + 1) % m
+            var b0 = rings[k][i]
+            var b1 = rings[k][j]
+            var t0 = rings[k + 1][i]
+            var t1 = rings[k + 1][j]
+            var p_b0 = solid.vertices_f64[b0]
+            var p_b1 = solid.vertices_f64[b1]
+            var p_t0 = solid.vertices_f64[t0]
+            var p_t1 = solid.vertices_f64[t1]
+
+            var n1 = _norm64((p_b0 - p_b1).cross(p_t0 - p_b1))
+            var tri1 = List[Int](capacity=3)
+            tri1.append(b1); tri1.append(b0); tri1.append(t0)
+            _ = _add_oriented_face(solid, tri1^, n1, "loft_wall")
+
+            var n2 = _norm64((p_t0 - p_b1).cross(p_t1 - p_b1))
+            var tri2 = List[Int](capacity=3)
+            tri2.append(b1); tri2.append(t0); tri2.append(t1)
+            _ = _add_oriented_face(solid, tri2^, n2, "loft_wall")
+
+    return solid^
+
+
+def trimmed_brep_to_brep_solid(
+    trimmed: TrimmedBRepSolid,
+    name: String = "TrimmedSolid",
+    chord_tol: Float64 = 0.02,
+    feat_name: String = "",
+) -> Tuple[BRepSolid, WatertightMeshReport]:
+    """Tessellates a curved `TrimmedBRepSolid` watertight and converts it into a tagged `BRepSolid`."""
+    var mesh = tessellate_trimmed_brep_watertight(trimmed, chord_tol)
+    var solid = BRepSolid(name)
+    if mesh.triangle_count == 0:
+        return (solid^, mesh^)
+
+    var flip_winding = mesh.volume < 0.0
+    var y_min = 1.0e30
+    var y_max = -1.0e30
+    for t in range(mesh.triangle_count):
+        for k in range(3):
+            var p = mesh.positions[mesh.indices[t * 3 + k]]
+            y_min = min(y_min, p.y)
+            y_max = max(y_max, p.y)
+
+    var vmap = List[Int](length=len(mesh.positions), fill=-1)
+    var prefix = feat_name + ":" if feat_name.byte_length() > 0 else String("")
+
+    for t in range(mesh.triangle_count):
+        var i0 = mesh.indices[t * 3 + 0]
+        var i1 = mesh.indices[t * 3 + (2 if flip_winding else 1)]
+        var i2 = mesh.indices[t * 3 + (1 if flip_winding else 2)]
+        if i0 == i1 or i1 == i2 or i2 == i0:
+            continue
+
+        var p0 = mesh.positions[i0]
+        var p1 = mesh.positions[i1]
+        var p2 = mesh.positions[i2]
+        var n_raw = (p1 - p0).cross(p2 - p0)
+        var n_len = n_raw.length()
+        if n_len <= 1.0e-14:
+            continue
+        var n64 = n_raw * (1.0 / n_len)
+
+        if vmap[i0] < 0:
+            vmap[i0] = solid.add_vertex_f64(p0)
+        if vmap[i1] < 0:
+            vmap[i1] = solid.add_vertex_f64(p1)
+        if vmap[i2] < 0:
+            vmap[i2] = solid.add_vertex_f64(p2)
+
+        var cy = (p0.y + p1.y + p2.y) * (1.0 / 3.0)
+        var tag: String
+        var surf_kind = SURFACE_PLANE
+        if n64.y > 0.99 and abs(cy - y_max) < 1.0e-3:
+            tag = prefix + "top_face" if prefix.byte_length() > 0 else "cap_top"
+        elif n64.y < -0.99 and abs(cy - y_min) < 1.0e-3:
+            tag = prefix + "bottom_face" if prefix.byte_length() > 0 else "cap_bottom"
+        elif abs(n64.y) < 0.05 and (abs(n64.x) > 0.99 or abs(n64.z) > 0.99):
+            tag = prefix + "side_face" if prefix.byte_length() > 0 else "side_face"
+        else:
+            tag = prefix + "curved_wall" if prefix.byte_length() > 0 else "curved_wall"
+            surf_kind = SURFACE_CYLINDER
+
+        var loop = List[Int](capacity=3)
+        loop.append(vmap[i0])
+        loop.append(vmap[i1])
+        loop.append(vmap[i2])
+        var surf = AnalyticSurface(surf_kind, p0, n64, 0.0, 0.0, 0.0)
+        var f = BRepFace(len(solid.faces), n64.to_vec3(), tag, surf)
+        f.outer = loop^
+        solid.faces.append(f^)
+
+    return (solid^, mesh^)
+
+
 struct FeatureTree(Copyable, Movable):
     """Parametric CAD Feature History Tree with Persistent T-Naming & Rollback Bar."""
 
     var nodes: List[FeatureNode]
     var rollback_index: Int  # Inclusive index of last active feature (`-1` if empty)
     var solid: BRepSolid
+    var trimmed_solid: TrimmedBRepSolid
+    var has_trimmed_solid: Bool
     var current_wire: Wire2D
     var last_gcs_report: GcsReport
     var last_fillet_report: FilletSolidReport
+    var last_chamfer_report: ChamferSolidReport
+    var last_boolean_report: BoolBooleanReport
     var last_validation: BRepValidityReport
     var last_measure: BRepMeasureResult
+    var used_gpu: Bool
     var topo_tags: List[TopoTagEntry]
     var history: BRepHistory
 
@@ -2111,11 +3138,16 @@ struct FeatureTree(Copyable, Movable):
         self.nodes = List[FeatureNode]()
         self.rollback_index = -1
         self.solid = BRepSolid("Empty")
+        self.trimmed_solid = TrimmedBRepSolid()
+        self.has_trimmed_solid = False
         self.current_wire = Wire2D()
         self.last_gcs_report = GcsReport()
         self.last_fillet_report = FilletSolidReport(BRepSolid("Empty"), True)
+        self.last_chamfer_report = ChamferSolidReport(BRepSolid("Empty"))
+        self.last_boolean_report = BoolBooleanReport(False, 0, 0, 0.0, 0, 0, 0, 0, 0)
         self.last_validation = BRepValidityReport()
         self.last_measure = BRepMeasureResult()
+        self.used_gpu = False
         self.topo_tags = List[TopoTagEntry]()
         self.history = BRepHistory()
 
@@ -2123,11 +3155,16 @@ struct FeatureTree(Copyable, Movable):
         self.nodes = copy.nodes.copy()
         self.rollback_index = copy.rollback_index
         self.solid = copy.solid.copy()
+        self.trimmed_solid = copy.trimmed_solid.copy()
+        self.has_trimmed_solid = copy.has_trimmed_solid
         self.current_wire = copy.current_wire.copy()
         self.last_gcs_report = copy.last_gcs_report.copy()
         self.last_fillet_report = copy.last_fillet_report.copy()
+        self.last_chamfer_report = copy.last_chamfer_report.copy()
+        self.last_boolean_report = copy.last_boolean_report
         self.last_validation = copy.last_validation.copy()
         self.last_measure = copy.last_measure.copy()
+        self.used_gpu = copy.used_gpu
         self.topo_tags = copy.topo_tags.copy()
         self.history = copy.history.copy()
 
@@ -2168,6 +3205,7 @@ struct FeatureTree(Copyable, Movable):
         cz: Float64 = 0.0,
         depth: Float64 = 0.0,
         segs: Int = 20,
+        use_curved: Bool = False,
     ) -> Int:
         var n = FeatureNode(FEAT_CUT_BORE, name)
         n.params["radius"] = radius
@@ -2175,6 +3213,51 @@ struct FeatureTree(Copyable, Movable):
         n.params["cz"] = cz
         n.params["depth"] = depth  # 0.0 => through-bore
         n.params["segs"] = Float64(segs)
+        n.bool_params["use_curved"] = use_curved
+        return self.add_node(n^)
+
+    def add_boolean_curved(
+        mut self,
+        name: String,
+        op: Int = BOOL_SUBTRACT,
+        tool_kind: String = "cylinder",
+        radius: Float64 = 0.5,
+        height: Float64 = 3.0,
+        center: Vec3d = Vec3d(0.0, 0.0, 0.0),
+        axis: Vec3d = Vec3d(0.0, 1.0, 0.0),
+        box_size: Vec3d = Vec3d(1.0, 1.0, 1.0),
+        chord_tol: Float64 = 0.02,
+    ) -> Int:
+        """Adds an exact curved B-Rep boolean feature executed via `brep_boolean_curved`."""
+        var n = FeatureNode(FEAT_BOOLEAN_CURVED, name)
+        n.params["op"] = Float64(op)
+        n.str_params["tool_kind"] = tool_kind
+        n.params["radius"] = radius
+        n.params["height"] = height
+        n.params["cx"] = center.x
+        n.params["cy"] = center.y
+        n.params["cz"] = center.z
+        n.params["ax"] = axis.x
+        n.params["ay"] = axis.y
+        n.params["az"] = axis.z
+        n.params["bx"] = box_size.x
+        n.params["by"] = box_size.y
+        n.params["bz"] = box_size.z
+        n.params["chord_tol"] = chord_tol
+        return self.add_node(n^)
+
+    def add_chamfer(
+        mut self,
+        name: String,
+        d1: Float64,
+        d2: Float64 = -1.0,
+        mode: String = "top_rim",
+    ) -> Int:
+        """Adds a symmetric (`d2 <= 0`) or asymmetric `(d1, d2)` distance chamfer feature."""
+        var n = FeatureNode(FEAT_CHAMFER, name)
+        n.params["d1"] = d1
+        n.params["d2"] = d2
+        n.str_params["mode"] = mode
         return self.add_node(n^)
 
     def add_fillet_g2(
@@ -2236,12 +3319,38 @@ struct FeatureTree(Copyable, Movable):
         outer_r: Float64,
         height: Float64,
         segs: Int = 24,
+        top_outer_r: Float64 = -1.0,
     ) -> Int:
         var n = FeatureNode(FEAT_REVOLVE, name)
         n.params["inner_r"] = inner_r
         n.params["outer_r"] = outer_r
+        n.params["top_outer_r"] = top_outer_r
         n.params["height"] = height
         n.params["segs"] = Float64(segs)
+        return self.add_node(n^)
+
+    def add_loft(
+        mut self,
+        name: String,
+        w_bot: Float64,
+        d_bot: Float64,
+        w_top: Float64,
+        d_top: Float64,
+        height: Float64,
+        segs: Int = 0,
+        round_top: Bool = False,
+        y_base: Float64 = 0.0,
+    ) -> Int:
+        """Adds a parametric multi-section loft feature with full T-Naming & history."""
+        var n = FeatureNode(FEAT_LOFT, name)
+        n.params["w_bot"] = w_bot
+        n.params["d_bot"] = d_bot
+        n.params["w_top"] = w_top
+        n.params["d_top"] = d_top
+        n.params["height"] = height
+        n.params["segs"] = Float64(segs)
+        n.params["y_base"] = y_base
+        n.bool_params["round_top"] = round_top
         return self.add_node(n^)
 
     # --- Parameter Editing & Rollback Bar ---
@@ -2290,7 +3399,7 @@ struct FeatureTree(Copyable, Movable):
         if len(hits) > 0:
             return hits^
 
-        # 2. Semantic group match (`"<feat>:side_faces"` -> `"<feat>:side_face_*"`)
+        # 2. Semantic group match (`"<feat>:side_faces"` -> `"<feat>:side_face*"` or `"<feat>:loft_wall"` / `"<feat>:outer_wall"`)
         var colon_pos = -1
         var q_bytes = tag_query.as_bytes()
         for i in range(len(q_bytes)):
@@ -2302,11 +3411,33 @@ struct FeatureTree(Copyable, Movable):
         var role = String(tag_query[byte=colon_pos + 1:]) if colon_pos >= 0 else tag_query
 
         if role == "side_faces":
-            var side_prefix = feat_prefix + ":side_face_"
+            var side_prefix = feat_prefix + ":side_face"
             var sp_len = side_prefix.byte_length()
             for fi in range(len(solid.faces)):
                 var ft = solid.faces[fi].tag
-                if ft.byte_length() >= sp_len and String(ft[byte=:sp_len]) == side_prefix:
+                if (
+                    (ft.byte_length() >= sp_len and String(ft[byte=:sp_len]) == side_prefix)
+                    or ft == feat_prefix + ":loft_wall"
+                    or ft == feat_prefix + ":outer_wall"
+                ):
+                    hits.append(fi)
+            if len(hits) > 0:
+                return hits^
+
+        if role == "chamfer":
+            for fi in range(len(solid.faces)):
+                if solid.faces[fi].tag == "chamfer" or solid.faces[fi].tag == "chamfer_corner":
+                    hits.append(fi)
+            if len(hits) > 0:
+                return hits^
+
+        if role == "curved_wall" or role == "bore_wall":
+            for fi in range(len(solid.faces)):
+                if (
+                    solid.faces[fi].tag == feat_prefix + ":curved_wall"
+                    or solid.faces[fi].tag == feat_prefix + ":bore_wall"
+                    or solid.faces[fi].surface.kind == SURFACE_CYLINDER
+                ):
                     hits.append(fi)
             if len(hits) > 0:
                 return hits^
@@ -2366,12 +3497,31 @@ struct FeatureTree(Copyable, Movable):
 
     # --- Full Parametric Rebuild Engine ---
 
+    def _current_solid_as_trimmed(self) -> TrimmedBRepSolid:
+        """Returns active `TrimmedBRepSolid` or lifts current prismatic `BRepSolid` bounds into `make_trimmed_box`."""
+        if self.has_trimmed_solid and len(self.trimmed_solid.faces) > 0:
+            return self.trimmed_solid.copy()
+        var s = self.solid.copy()
+        s.ensure_f64_sync()
+        if len(s.vertices_f64) == 0:
+            return make_trimmed_box(Vec3d(-1.0, 0.0, -1.0), Vec3d(1.0, 2.0, 1.0))
+        var bmin = s.vertices_f64[0]
+        var bmax = s.vertices_f64[0]
+        for vi in range(1, len(s.vertices_f64)):
+            var p = s.vertices_f64[vi]
+            bmin = Vec3d(min(bmin.x, p.x), min(bmin.y, p.y), min(bmin.z, p.z))
+            bmax = Vec3d(max(bmax.x, p.x), max(bmax.y, p.y), max(bmax.z, p.z))
+        return make_trimmed_box(bmin, bmax)
+
     def rebuild(mut self) -> Bool:
         """Replays active feature nodes `0 .. rollback_index`, updating persistent T-Names & provenance history."""
         self.topo_tags = List[TopoTagEntry]()
         self.history = BRepHistory()
         self.solid = BRepSolid("Rebuilt")
+        self.trimmed_solid = TrimmedBRepSolid()
+        self.has_trimmed_solid = False
         self.current_wire = Wire2D()
+        self.used_gpu = False
 
         var n_nodes = len(self.nodes)
         if n_nodes == 0:
@@ -2439,6 +3589,7 @@ struct FeatureTree(Copyable, Movable):
                         side_idx += 1
                     self.history.record_generated(UInt64(idx + 1), eid, TOPO_KIND_FACE)
                 self.solid = ext^
+                self.has_trimmed_solid = False
 
             elif node.kind == FEAT_BOX:
                 var w = node.get_f64("width", 4.0)
@@ -2448,27 +3599,187 @@ struct FeatureTree(Copyable, Movable):
                 b.ensure_f64_sync()
                 var side_idx = 0
                 for fi in range(len(b.faces)):
+                    var eid = next_eid
+                    next_eid += UInt64(1)
                     if b.faces[fi].tag == "cap_top":
-                        b.faces[fi].tag = node.name + ":top_face"
+                        var tname = node.name + ":top_face"
+                        b.faces[fi].tag = tname
+                        self.topo_tags.append(
+                            TopoTagEntry(tname, node.name, "top_face", Vec3d(0.0, 1.0, 0.0), eid)
+                        )
                     elif b.faces[fi].tag == "cap_bottom":
-                        b.faces[fi].tag = node.name + ":bottom_face"
+                        var bname = node.name + ":bottom_face"
+                        b.faces[fi].tag = bname
+                        self.topo_tags.append(
+                            TopoTagEntry(bname, node.name, "bottom_face", Vec3d(0.0, -1.0, 0.0), eid)
+                        )
                     else:
-                        b.faces[fi].tag = node.name + ":side_face_" + String(side_idx)
+                        var sname = node.name + ":side_face_" + String(side_idx)
+                        b.faces[fi].tag = sname
+                        self.topo_tags.append(
+                            TopoTagEntry(sname, node.name, "side_faces", _face_normal_f64(b, fi), eid)
+                        )
                         side_idx += 1
+                    self.history.record_generated(UInt64(idx + 1), eid, TOPO_KIND_FACE)
                 self.solid = b^
+                self.trimmed_solid = make_trimmed_box(
+                    Vec3d(-0.5 * w, 0.0, -0.5 * d), Vec3d(0.5 * w, h, 0.5 * d)
+                )
+                self.has_trimmed_solid = True
 
             elif node.kind == FEAT_REVOLVE:
                 var r_in = max(0.0, node.get_f64("inner_r", 0.5))
                 var r_out = max(r_in + 0.1, node.get_f64("outer_r", 1.5))
+                var r_top_raw = node.get_f64("top_outer_r", -1.0)
+                var r_top = max(r_in + 0.05, r_top_raw) if r_top_raw > 0.0 else r_out
                 var h = max(0.1, node.get_f64("height", 2.0))
                 var segs = max(8, Int(node.get_f64("segs", 24.0)))
                 var prof = List[Vec2]()
                 prof.append(Vec2(Float32(r_in), Float32(0.0)))
                 prof.append(Vec2(Float32(r_out), Float32(0.0)))
-                prof.append(Vec2(Float32(r_out), Float32(h)))
+                prof.append(Vec2(Float32(r_top), Float32(h)))
                 prof.append(Vec2(Float32(r_in), Float32(h)))
-                self.solid = brep_revolve(prof, segs, node.name)
-                self.solid.ensure_f64_sync()
+                var rev = brep_revolve(prof, segs, node.name)
+                rev.ensure_f64_sync()
+
+                # Assign persistent semantic TopoTags + provenance history on revolved faces
+                var has_top = False
+                var has_bot = False
+                var has_out = False
+                var has_in = False
+                for fi in range(len(rev.faces)):
+                    var n64 = _face_normal_f64(rev, fi)
+                    var p0 = rev.vertices_f64[rev.faces[fi].outer[0]]
+                    var rad_xz = Vec3d(p0.x, 0.0, p0.z)
+                    if n64.y > 0.9:
+                        rev.faces[fi].tag = node.name + ":top_face"
+                        has_top = True
+                    elif n64.y < -0.9:
+                        rev.faces[fi].tag = node.name + ":bottom_face"
+                        has_bot = True
+                    elif n64.dot(rad_xz) >= 0.0:
+                        rev.faces[fi].tag = node.name + ":outer_wall"
+                        has_out = True
+                    else:
+                        rev.faces[fi].tag = node.name + ":inner_wall"
+                        has_in = True
+
+                if has_top:
+                    var eid = next_eid; next_eid += UInt64(1)
+                    self.topo_tags.append(TopoTagEntry(node.name + ":top_face", node.name, "top_face", Vec3d(0.0, 1.0, 0.0), eid))
+                    self.history.record_generated(UInt64(idx + 1), eid, TOPO_KIND_FACE)
+                if has_bot:
+                    var eid = next_eid; next_eid += UInt64(1)
+                    self.topo_tags.append(TopoTagEntry(node.name + ":bottom_face", node.name, "bottom_face", Vec3d(0.0, -1.0, 0.0), eid))
+                    self.history.record_generated(UInt64(idx + 1), eid, TOPO_KIND_FACE)
+                if has_out:
+                    var eid = next_eid; next_eid += UInt64(1)
+                    self.topo_tags.append(TopoTagEntry(node.name + ":outer_wall", node.name, "outer_wall", Vec3d(1.0, 0.0, 0.0), eid))
+                    self.history.record_generated(UInt64(idx + 1), eid, TOPO_KIND_FACE)
+                if has_in:
+                    var eid = next_eid; next_eid += UInt64(1)
+                    self.topo_tags.append(TopoTagEntry(node.name + ":inner_wall", node.name, "inner_wall", Vec3d(-1.0, 0.0, 0.0), eid))
+                    self.history.record_generated(UInt64(idx + 1), eid, TOPO_KIND_FACE)
+
+                self.solid = rev^
+                self.has_trimmed_solid = False
+
+            elif node.kind == FEAT_LOFT:
+                var wb = max(0.05, node.get_f64("w_bot", 4.0))
+                var db = max(0.05, node.get_f64("d_bot", 3.0))
+                var wt = max(0.05, node.get_f64("w_top", 2.0))
+                var dt = max(0.05, node.get_f64("d_top", 1.5))
+                var h = max(0.05, node.get_f64("height", 2.5))
+                var y_base = node.get_f64("y_base", 0.0)
+                var segs = Int(node.get_f64("segs", 0.0))
+                var round_top = node.get_bool("round_top", False)
+
+                var w0 = wire_rect(Float32(wb), Float32(db))
+                var w1 = (
+                    wire_circle(Float32(0.5 * min(wt, dt)), max(12, segs if segs > 0 else 20))
+                    if round_top
+                    else wire_rect(Float32(wt), Float32(dt))
+                )
+                var profs = List[Wire2D](capacity=2)
+                profs.append(w0^)
+                profs.append(w1^)
+                var ys = List[Float64](capacity=2)
+                ys.append(y_base)
+                ys.append(y_base + h)
+
+                var lofted = brep_loft_profiles(profs, ys, node.name, segs)
+                lofted.ensure_f64_sync()
+
+                for fi in range(len(lofted.faces)):
+                    if lofted.faces[fi].tag == "cap_top":
+                        lofted.faces[fi].tag = node.name + ":top_face"
+                    elif lofted.faces[fi].tag == "cap_bottom":
+                        lofted.faces[fi].tag = node.name + ":bottom_face"
+                    else:
+                        lofted.faces[fi].tag = node.name + ":loft_wall"
+
+                var eid_t = next_eid; next_eid += UInt64(1)
+                self.topo_tags.append(TopoTagEntry(node.name + ":top_face", node.name, "top_face", Vec3d(0.0, 1.0, 0.0), eid_t))
+                self.history.record_generated(UInt64(idx + 1), eid_t, TOPO_KIND_FACE)
+                var eid_b = next_eid; next_eid += UInt64(1)
+                self.topo_tags.append(TopoTagEntry(node.name + ":bottom_face", node.name, "bottom_face", Vec3d(0.0, -1.0, 0.0), eid_b))
+                self.history.record_generated(UInt64(idx + 1), eid_b, TOPO_KIND_FACE)
+                var eid_w = next_eid; next_eid += UInt64(1)
+                self.topo_tags.append(TopoTagEntry(node.name + ":loft_wall", node.name, "loft_wall", Vec3d(1.0, 0.0, 0.0), eid_w))
+                self.history.record_generated(UInt64(idx + 1), eid_w, TOPO_KIND_FACE)
+
+                self.solid = lofted^
+                self.has_trimmed_solid = False
+
+            elif node.kind == FEAT_BOOLEAN_CURVED:
+                var op = Int(node.get_f64("op", Float64(BOOL_SUBTRACT)))
+                var tkind = node.get_str("tool_kind", "cylinder")
+                var rad = max(1.0e-3, node.get_f64("radius", 0.5))
+                var h = max(1.0e-3, node.get_f64("height", 3.0))
+                var ctr = Vec3d(node.get_f64("cx", 0.0), node.get_f64("cy", 0.0), node.get_f64("cz", 0.0))
+                var ax = _norm64(Vec3d(node.get_f64("ax", 0.0), node.get_f64("ay", 1.0), node.get_f64("az", 0.0)))
+                var ctol = max(1.0e-3, node.get_f64("chord_tol", 0.02))
+
+                var solid_a = self._current_solid_as_trimmed()
+                var solid_b: TrimmedBRepSolid
+                if tkind == "sphere":
+                    solid_b = make_trimmed_sphere(ctr, rad)
+                elif tkind == "box":
+                    var bx = node.get_f64("bx", 1.0)
+                    var by = node.get_f64("by", 1.0)
+                    var bz = node.get_f64("bz", 1.0)
+                    solid_b = make_trimmed_box(
+                        Vec3d(ctr.x - 0.5 * bx, ctr.y - 0.5 * by, ctr.z - 0.5 * bz),
+                        Vec3d(ctr.x + 0.5 * bx, ctr.y + 0.5 * by, ctr.z + 0.5 * bz),
+                    )
+                else:
+                    var cyl_orig = ctr - ax * (0.5 * h)
+                    solid_b = make_trimmed_cylinder(cyl_orig, ax, rad, h)
+
+                try:
+                    var bres = brep_boolean_curved(solid_a, solid_b, op)
+                    var out_tr = bres[0].copy()
+                    var brep_rep = bres[1]
+                    self.used_gpu = self.used_gpu or brep_rep.used_gpu
+                    self.last_boolean_report = brep_rep
+                    self.trimmed_solid = out_tr.copy()
+                    self.has_trimmed_solid = True
+
+                    var conv = trimmed_brep_to_brep_solid(out_tr, node.name, ctol, node.name)
+                    self.solid = conv[0].copy()
+                    self.solid.ensure_f64_sync()
+
+                    var eid_t = next_eid; next_eid += UInt64(1)
+                    self.topo_tags.append(TopoTagEntry(node.name + ":top_face", node.name, "top_face", Vec3d(0.0, 1.0, 0.0), eid_t))
+                    self.history.record_generated(UInt64(idx + 1), eid_t, TOPO_KIND_FACE)
+                    var eid_b = next_eid; next_eid += UInt64(1)
+                    self.topo_tags.append(TopoTagEntry(node.name + ":bottom_face", node.name, "bottom_face", Vec3d(0.0, -1.0, 0.0), eid_b))
+                    self.history.record_generated(UInt64(idx + 1), eid_b, TOPO_KIND_FACE)
+                    var eid_c = next_eid; next_eid += UInt64(1)
+                    self.topo_tags.append(TopoTagEntry(node.name + ":curved_wall", node.name, "curved_wall", Vec3d(1.0, 0.0, 0.0), eid_c))
+                    self.history.record_generated(UInt64(idx + 1), eid_c, TOPO_KIND_FACE)
+                except:
+                    pass
 
             elif node.kind == FEAT_CUT_BORE:
                 var rad = max(1.0e-3, node.get_f64("radius", 0.4))
@@ -2476,14 +3787,39 @@ struct FeatureTree(Copyable, Movable):
                 var cz = node.get_f64("cz", 0.0)
                 var bore_depth = node.get_f64("depth", 0.0)
                 var segs = max(8, Int(node.get_f64("segs", 20.0)))
+                var use_curved = node.get_bool("use_curved", False)
 
                 var done_clean = False
-                if bore_depth <= 1.0e-6:
+                if use_curved:
+                    var meas = brep_measure(self.solid)
+                    var y0 = Float64(meas.bounds_min.y)
+                    var y1 = Float64(meas.bounds_max.y)
+                    var cyl_h = (bore_depth + 0.5) if bore_depth > 1.0e-5 else ((y1 - y0) + 1.0)
+                    var cyl_y0 = (y1 - bore_depth) if bore_depth > 1.0e-5 else (y0 - 0.5)
+                    var solid_a = self._current_solid_as_trimmed()
+                    var cyl_b = make_trimmed_cylinder(
+                        Vec3d(cx, cyl_y0, cz), Vec3d(0.0, 1.0, 0.0), rad, cyl_h
+                    )
+                    try:
+                        var bres = brep_boolean_curved(solid_a, cyl_b, BOOL_SUBTRACT)
+                        self.used_gpu = self.used_gpu or bres[1].used_gpu
+                        self.last_boolean_report = bres[1]
+                        self.trimmed_solid = bres[0].copy()
+                        self.has_trimmed_solid = True
+                        var conv = trimmed_brep_to_brep_solid(bres[0], node.name, 0.02, node.name)
+                        self.solid = conv[0].copy()
+                        self.solid.ensure_f64_sync()
+                        done_clean = True
+                    except:
+                        done_clean = False
+
+                if not done_clean and bore_depth <= 1.0e-6:
                     var res_e = _insert_through_bore_euler(
                         self.solid, cx, cz, rad, segs, node.name
                     )
                     if res_e[0]:
                         self.solid = res_e[1].copy()
+                        self.has_trimmed_solid = False
                         done_clean = True
 
                 if not done_clean:
@@ -2508,6 +3844,7 @@ struct FeatureTree(Copyable, Movable):
                     )
                     self.solid = brep_subtract(self.solid, tool, node.name)
                     self.solid.ensure_f64_sync()
+                    self.has_trimmed_solid = False
 
                 var eid = next_eid
                 next_eid += UInt64(1)
@@ -2521,6 +3858,23 @@ struct FeatureTree(Copyable, Movable):
                     )
                 )
                 self.history.record_generated(UInt64(idx + 1), eid, TOPO_KIND_FACE)
+
+            elif node.kind == FEAT_CHAMFER:
+                var d1 = max(1.0e-4, node.get_f64("d1", 0.2))
+                var d2 = node.get_f64("d2", -1.0)
+                var mode = node.get_str("mode", "top_rim")
+                var crep = chamfer_solid_edges_v6(self.solid, d1, d2, mode)
+                self.solid = crep.solid.copy()
+                self.last_chamfer_report = crep.copy()
+                self.has_trimmed_solid = False
+                for hi in range(len(crep.history.modified)):
+                    self.history.modified.append(crep.history.modified[hi])
+                for hi in range(len(crep.history.generated)):
+                    self.history.generated.append(crep.history.generated[hi])
+                var eid = next_eid; next_eid += UInt64(1)
+                self.topo_tags.append(
+                    TopoTagEntry(node.name + ":chamfer", node.name, "chamfer", Vec3d(0.0, 1.0, 0.0), eid)
+                )
 
             elif node.kind == FEAT_FILLET_G2:
                 var sel = node.get_str("selector", "vertical")
@@ -2536,6 +3890,8 @@ struct FeatureTree(Copyable, Movable):
                 var frep = fillet_solid_edges_v6(self.solid, sel, law, g2, asegs)
                 self.solid = frep.solid.copy()
                 self.last_fillet_report = frep.copy()
+                self.used_gpu = self.used_gpu or frep.used_gpu
+                self.has_trimmed_solid = False
                 for hi in range(len(frep.history.modified)):
                     self.history.modified.append(frep.history.modified[hi])
                 for hi in range(len(frep.history.generated)):
@@ -2550,6 +3906,7 @@ struct FeatureTree(Copyable, Movable):
                     self.solid, thick, rem_faces, join_arc, node.name
                 )
                 self.solid.ensure_f64_sync()
+                self.has_trimmed_solid = False
                 for ri in range(len(rem_faces)):
                     self.history.record_deleted(UInt64(rem_faces[ri] + 1))
 
@@ -2562,6 +3919,7 @@ struct FeatureTree(Copyable, Movable):
                 )
                 self.solid = apply_draft_taper(self.solid, pdir, ang, node.name)
                 self.solid.ensure_f64_sync()
+                self.has_trimmed_solid = False
 
         self.last_validation = brep_validate(self.solid)
         self.last_measure = brep_measure(self.solid)

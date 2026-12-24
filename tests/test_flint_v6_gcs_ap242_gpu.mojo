@@ -11,6 +11,14 @@ from std.math import abs, cos, max, sin, sqrt
 from std.testing import assert_equal, assert_true
 
 from flint.procedural.brep import NurbsSurface, Vec3d
+from flint.procedural.brep_boolean_v6 import (
+    BOOL_SUBTRACT,
+    brep_boolean_curved,
+    make_trimmed_box,
+    make_trimmed_cylinder,
+    make_trimmed_sphere,
+    tessellate_trimmed_brep_watertight,
+)
 from flint.procedural.gcs_solver import (
     GCS_PI,
     GCS_STATUS_FULLY_CONSTRAINED,
@@ -28,9 +36,12 @@ from flint.procedural.step_ap242 import (
     AP242_PMI_DIMENSIONAL_SIZE,
     AP242_PMI_FLATNESS,
     AP242_PMI_POSITION,
+    AP242_SURF_CONE,
     AP242_SURF_CYLINDER,
     AP242_SURF_NURBS,
     AP242_SURF_PLANE,
+    AP242_SURF_SPHERE,
+    AP242_SURF_TORUS,
     Ap242Color,
     Ap242Edge,
     Ap242Face,
@@ -40,10 +51,12 @@ from flint.procedural.step_ap242 import (
     Ap242Pmi,
     Ap242Vec2d,
     StepLexer,
+    ap242_to_trimmed_brep,
     export_ap242_step,
     format_step_f64,
     import_ap242_step,
     parse_step_f64,
+    trimmed_brep_to_ap242,
 )
 from flint.procedural.cad_nurbs_gpu import (
     ROLLING_BALL_OUT_STRIDE,
@@ -491,6 +504,160 @@ def test_ap242_roundtrip() raises:
     print("[PASS] AP242 Round-Trip: Rational NURBS + 1-Edge Cap + Seam + RGB + 4 PMI (max_err =", max_cp_err, ")")
 
 
+def test_ap242_closed_shell_analytic_surfaces() raises:
+    """Tests CLOSED_SHELL + MANIFOLD_SOLID_BREP + CONICAL/SPHERICAL/TOROIDAL_SURFACE + STYLED_ITEM + PMI."""
+    var model = Ap242Model("NozzleClosedSolid")
+    model.is_closed_shell = True
+
+    # Face 0: CONICAL_SURFACE
+    var f_cone = Ap242Face("nozzle_cone", AP242_SURF_CONE)
+    f_cone.origin = Vec3d(0.0, 0.0, 0.0)
+    f_cone.axis = Vec3d(0.0, 0.0, 1.0)
+    f_cone.ref_dir = Vec3d(1.0, 0.0, 0.0)
+    f_cone.radius = 5.0
+    f_cone.semi_angle = 0.2617993877991494  # 15 deg
+    f_cone.color = Ap242Color(0.25, 0.65, 0.85, True)
+    var lp_cone = Ap242Loop(is_outer=True, orientation=True)
+    lp_cone.edges.append(
+        Ap242Edge.closed_circle(Vec3d(0.0, 0.0, 0.0), Vec3d(0.0, 0.0, 1.0), Vec3d(1.0, 0.0, 0.0), 5.0)
+    )
+    f_cone.loops.append(lp_cone^)
+    model.faces.append(f_cone^)
+
+    # Face 1: SPHERICAL_SURFACE
+    var f_sph = Ap242Face("dome_sphere", AP242_SURF_SPHERE)
+    f_sph.origin = Vec3d(0.0, 0.0, 10.0)
+    f_sph.axis = Vec3d(0.0, 0.0, 1.0)
+    f_sph.ref_dir = Vec3d(1.0, 0.0, 0.0)
+    f_sph.radius = 4.25
+    f_sph.color = Ap242Color(0.85, 0.45, 0.15, True)
+    var lp_sph = Ap242Loop(is_outer=True, orientation=True)
+    lp_sph.edges.append(
+        Ap242Edge.closed_circle(Vec3d(0.0, 0.0, 10.0), Vec3d(0.0, 0.0, 1.0), Vec3d(1.0, 0.0, 0.0), 4.25)
+    )
+    f_sph.loops.append(lp_sph^)
+    model.faces.append(f_sph^)
+
+    # Face 2: TOROIDAL_SURFACE
+    var f_tor = Ap242Face("fillet_torus", AP242_SURF_TORUS)
+    f_tor.origin = Vec3d(1.0, -2.0, 3.0)
+    f_tor.axis = Vec3d(0.0, 0.0, 1.0)
+    f_tor.ref_dir = Vec3d(1.0, 0.0, 0.0)
+    f_tor.radius = 6.5
+    f_tor.minor_radius = 1.25
+    var lp_tor = Ap242Loop(is_outer=True, orientation=True)
+    lp_tor.edges.append(
+        Ap242Edge.closed_circle(Vec3d(1.0, -2.0, 3.0), Vec3d(0.0, 0.0, 1.0), Vec3d(1.0, 0.0, 0.0), 7.75)
+    )
+    f_tor.loops.append(lp_tor^)
+    model.faces.append(f_tor^)
+
+    model.pmis.append(Ap242Pmi(AP242_PMI_DATUM, "A", "nozzle_cone", 0.0, "A"))
+    model.pmis.append(Ap242Pmi(AP242_PMI_DIMENSIONAL_SIZE, "cone_base_dia", "nozzle_cone", 10.0, ""))
+
+    var step_text = export_ap242_step(model, include_comments=True)
+    assert_true("CLOSED_SHELL(" in step_text, "Closed model must emit CLOSED_SHELL")
+    assert_true("MANIFOLD_SOLID_BREP(" in step_text, "Closed model must emit MANIFOLD_SOLID_BREP")
+    assert_true("CONICAL_SURFACE(" in step_text, "Must emit CONICAL_SURFACE")
+    assert_true("SPHERICAL_SURFACE(" in step_text, "Must emit SPHERICAL_SURFACE")
+    assert_true("TOROIDAL_SURFACE(" in step_text, "Must emit TOROIDAL_SURFACE")
+    assert_true("STYLED_ITEM(" in step_text, "Must emit STYLED_ITEM alongside CLOSED_SHELL")
+
+    var rt = import_ap242_step(step_text)
+    assert_true(rt.is_closed_shell, "Imported CLOSED_SHELL model must set is_closed_shell == True")
+    assert_equal(len(rt.faces), 3)
+
+    # Verify CONICAL_SURFACE exact round-trip
+    assert_equal(rt.faces[0].surface_kind, AP242_SURF_CONE)
+    assert_true(abs(rt.faces[0].radius - 5.0) < 1.0e-12)
+    assert_true(abs(rt.faces[0].semi_angle - 0.2617993877991494) < 1.0e-12)
+    assert_true(rt.faces[0].color.valid and abs(rt.faces[0].color.r - 0.25) < 1.0e-12)
+
+    # Verify SPHERICAL_SURFACE exact round-trip
+    assert_equal(rt.faces[1].surface_kind, AP242_SURF_SPHERE)
+    assert_true(abs(rt.faces[1].radius - 4.25) < 1.0e-12)
+    assert_true((rt.faces[1].origin - Vec3d(0.0, 0.0, 10.0)).length() < 1.0e-12)
+
+    # Verify TOROIDAL_SURFACE exact round-trip
+    assert_equal(rt.faces[2].surface_kind, AP242_SURF_TORUS)
+    assert_true(abs(rt.faces[2].radius - 6.5) < 1.0e-12)
+    assert_true(abs(rt.faces[2].minor_radius - 1.25) < 1.0e-12)
+    assert_true((rt.faces[2].origin - Vec3d(1.0, -2.0, 3.0)).length() < 1.0e-12)
+    assert_equal(len(rt.pmis), 2)
+
+    print("[PASS] AP242 CLOSED_SHELL + MANIFOLD_SOLID_BREP + CONICAL/SPHERICAL/TOROIDAL_SURFACE + PMI")
+
+
+def test_ap242_trimmed_brep_solid_lossless_roundtrip() raises:
+    """Full TrimmedBRepSolid -> trimmed_brep_to_ap242 -> export_ap242_step -> import_ap242_step -> ap242_to_trimmed_brep round-trip."""
+    # Case 1: Analytic Sphere (SPHERICAL_SURFACE + degenerate poles)
+    var sph = make_trimmed_sphere(Vec3d(1.0, -0.5, 2.0), 1.5)
+    var sph_mesh_orig = tessellate_trimmed_brep_watertight(sph, 0.03)
+    assert_true(sph_mesh_orig.is_watertight)
+
+    var sph_ap = trimmed_brep_to_ap242(sph, "AnalyticSphere")
+    assert_true(sph_ap.is_closed_shell)
+    var sph_step = export_ap242_step(sph_ap, include_comments=False)
+    assert_true("CLOSED_SHELL(" in sph_step)
+    assert_true("MANIFOLD_SOLID_BREP(" in sph_step)
+    assert_true("SPHERICAL_SURFACE(" in sph_step)
+
+    var sph_rt_ap = import_ap242_step(sph_step)
+    assert_true(sph_rt_ap.is_closed_shell)
+    assert_equal(len(sph_rt_ap.faces), len(sph.faces))
+    var sph_rt = ap242_to_trimmed_brep(sph_rt_ap)
+    var sph_mesh_rt = tessellate_trimmed_brep_watertight(sph_rt, 0.03)
+    assert_true(sph_mesh_rt.is_watertight, "Round-tripped sphere must tessellate watertight")
+    assert_equal(sph_mesh_rt.open_edges, 0)
+    assert_equal(sph_mesh_rt.non_manifold_edges, 0)
+    assert_true(
+        abs(sph_mesh_rt.volume - sph_mesh_orig.volume) < 1.0e-6,
+        "Round-tripped sphere volume must match original to < 1e-6",
+    )
+
+    # Case 2: Curved Boolean Box minus Cylinder (PLANE + CYLINDRICAL_SURFACE + inner hole UV loops!)
+    var box = make_trimmed_box(Vec3d(-2.0, -1.5, 0.0), Vec3d(2.0, 1.5, 2.0))
+    var cyl = make_trimmed_cylinder(Vec3d(0.0, 0.0, -0.5), Vec3d(0.0, 0.0, 1.0), 0.75, 3.0)
+    var bool_res = brep_boolean_curved(box, cyl, BOOL_SUBTRACT)
+    var drilled = bool_res[0].copy()
+    var drilled_mesh_orig = tessellate_trimmed_brep_watertight(drilled, 0.02)
+    assert_true(drilled_mesh_orig.is_watertight)
+
+    var drilled_ap = trimmed_brep_to_ap242(drilled, "DrilledBlockAP242")
+    assert_true(drilled_ap.is_closed_shell)
+    var drilled_step = export_ap242_step(drilled_ap, include_comments=True)
+    assert_true("CLOSED_SHELL(" in drilled_step)
+    assert_true("MANIFOLD_SOLID_BREP(" in drilled_step)
+    assert_true("CYLINDRICAL_SURFACE(" in drilled_step)
+    assert_true("FACE_BOUND(" in drilled_step, "Inner circular bore hole loops must emit FACE_BOUND")
+
+    var drilled_rt_ap = import_ap242_step(drilled_step)
+    assert_true(drilled_rt_ap.is_closed_shell)
+    assert_equal(len(drilled_rt_ap.faces), len(drilled.faces))
+    var drilled_rt = ap242_to_trimmed_brep(drilled_rt_ap)
+    var drilled_mesh_rt = tessellate_trimmed_brep_watertight(drilled_rt, 0.02)
+    assert_true(drilled_mesh_rt.is_watertight, "Round-tripped drilled curved-boolean block must tessellate watertight")
+    assert_equal(drilled_mesh_rt.open_edges, 0)
+    assert_equal(drilled_mesh_rt.non_manifold_edges, 0)
+    assert_true(
+        abs(drilled_mesh_rt.volume - drilled_mesh_orig.volume) < 1.0e-5,
+        "Round-tripped drilled block volume must match original",
+    )
+
+    print(
+        "[PASS] AP242 TrimmedBRepSolid Lossless Round-Trip: "
+        + "sphere_vol="
+        + String(sph_mesh_rt.volume)
+        + " (err="
+        + String(abs(sph_mesh_rt.volume - sph_mesh_orig.volume))
+        + "), drilled_vol="
+        + String(drilled_mesh_rt.volume)
+        + " (err="
+        + String(abs(drilled_mesh_rt.volume - drilled_mesh_orig.volume))
+        + "), open_edges=0"
+    )
+
+
 # ============================================================================
 # Part 3: MAX 26.8 GPU CAD Kernels (GB10 GPU = True + 0 CPU<->GPU Mismatches)
 # ============================================================================
@@ -740,8 +907,10 @@ def main() raises:
     test_gcs_sketch4_qr_dof_and_drag_projection()
     test_gcs_3d_assembly_frame_se3_mates()
     test_ap242_roundtrip()
+    test_ap242_closed_shell_analytic_surfaces()
+    test_ap242_trimmed_brep_solid_lossless_roundtrip()
     test_gpu_kernel1_nurbs_eval()
     test_gpu_kernel2_lbvh_morton_pairs()
     test_gpu_kernel3_rolling_ball_fillet()
     test_gpu_kernel4_orient3d_exact()
-    print("=== ALL 10 TESTS PASSED WITH ZERO ERRORS ===")
+    print("=== ALL 12 TESTS PASSED WITH ZERO ERRORS ===")

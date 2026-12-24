@@ -22,9 +22,34 @@
 """
 
 from std.collections import Dict, List
-from std.math import abs, round, sqrt
+from std.math import abs, atan2, min, round, sqrt
 
-from flint.procedural.brep import NurbsCurve, NurbsSurface, Vec3d
+from flint.procedural.brep import (
+    SURFACE_CONE,
+    SURFACE_CYLINDER,
+    SURFACE_PLANE,
+    SURFACE_SPHERE,
+    SURFACE_TORUS,
+    NurbsCurve,
+    NurbsSurface,
+    Vec3d,
+)
+from flint.procedural.brep_boolean_v6 import TrimmedBRepSolid
+from flint.procedural.geom_kernel import (
+    GEOM_TAU,
+    AnalyticSurf3D,
+    CoEdge,
+    Frame3d,
+    NurbsCurve2D,
+    NurbsCurve3D,
+    NurbsSurface3D,
+    PCurve2D,
+    TrimmedFace,
+    UVLoop,
+    Vec2d,
+    Vec4d,
+    vec3d_dist,
+)
 
 # StepArgNode kinds
 comptime STEP_ARG_UNSET: Int = 0    # $
@@ -41,6 +66,9 @@ comptime STEP_ARG_TYPED: Int = 8    # LENGTH_MEASURE(0.05)
 comptime AP242_SURF_PLANE: Int = 0
 comptime AP242_SURF_CYLINDER: Int = 1
 comptime AP242_SURF_NURBS: Int = 2
+comptime AP242_SURF_CONE: Int = 3
+comptime AP242_SURF_SPHERE: Int = 4
+comptime AP242_SURF_TORUS: Int = 5
 
 # AP242 3D edge curve kinds
 comptime AP242_CURVE_LINE: Int = 0
@@ -929,11 +957,13 @@ struct Ap242Color(Copyable, ImplicitlyCopyable, Movable):
 struct Ap242Face(Copyable, Movable):
     """AP242 trimmed face with analytic or rational NURBS carrier, trim loops, and optional RGB style."""
     var name: String
-    var surface_kind: Int  # AP242_SURF_PLANE / CYLINDER / NURBS
+    var surface_kind: Int  # AP242_SURF_PLANE / CYLINDER / NURBS / CONE / SPHERE / TORUS
     var origin: Vec3d
     var axis: Vec3d
     var ref_dir: Vec3d
     var radius: Float64
+    var semi_angle: Float64
+    var minor_radius: Float64
     var nurbs: NurbsSurface
     var same_sense: Bool
     var loops: List[Ap242Loop]
@@ -946,6 +976,8 @@ struct Ap242Face(Copyable, Movable):
         self.axis = Vec3d(0.0, 0.0, 1.0)
         self.ref_dir = Vec3d(1.0, 0.0, 0.0)
         self.radius = 0.0
+        self.semi_angle = 0.0
+        self.minor_radius = 0.0
         self.nurbs = NurbsSurface(3, 3)
         self.same_sense = True
         self.loops = List[Ap242Loop]()
@@ -958,6 +990,8 @@ struct Ap242Face(Copyable, Movable):
         self.axis = copy.axis
         self.ref_dir = copy.ref_dir
         self.radius = copy.radius
+        self.semi_angle = copy.semi_angle
+        self.minor_radius = copy.minor_radius
         self.nurbs = copy.nurbs.copy()
         self.same_sense = copy.same_sense
         self.loops = copy.loops.copy()
@@ -998,18 +1032,21 @@ struct Ap242Model(Copyable, Movable):
     """Complete AP242 CAD part with trimmed NURBS/analytic faces, RGB styles, and semantic PMI."""
     var product_name: String
     var schema_name: String
+    var is_closed_shell: Bool
     var faces: List[Ap242Face]
     var pmis: List[Ap242Pmi]
 
     def __init__(out self, product_name: String = "FlintAP242Part"):
         self.product_name = product_name
         self.schema_name = "AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF"
+        self.is_closed_shell = False
         self.faces = List[Ap242Face]()
         self.pmis = List[Ap242Pmi]()
 
     def __init__(out self, *, copy: Self):
         self.product_name = copy.product_name
         self.schema_name = copy.schema_name
+        self.is_closed_shell = copy.is_closed_shell
         self.faces = copy.faces.copy()
         self.pmis = copy.pmis.copy()
 
@@ -1247,6 +1284,24 @@ def _emit_surface(mut w: _StepWriter, face: Ap242Face) -> Int:
             "CYLINDRICAL_SURFACE(" + _escape_step_string(face.name) + ",#" + String(ax_id)
             + "," + format_step_f64(face.radius) + ")"
         )
+    elif face.surface_kind == AP242_SURF_CONE:
+        var ax_id = w.axis2_3d(face.origin, face.axis, face.ref_dir)
+        return w.emit(
+            "CONICAL_SURFACE(" + _escape_step_string(face.name) + ",#" + String(ax_id)
+            + "," + format_step_f64(face.radius) + "," + format_step_f64(face.semi_angle) + ")"
+        )
+    elif face.surface_kind == AP242_SURF_SPHERE:
+        var ax_id = w.axis2_3d(face.origin, face.axis, face.ref_dir)
+        return w.emit(
+            "SPHERICAL_SURFACE(" + _escape_step_string(face.name) + ",#" + String(ax_id)
+            + "," + format_step_f64(face.radius) + ")"
+        )
+    elif face.surface_kind == AP242_SURF_TORUS:
+        var ax_id = w.axis2_3d(face.origin, face.axis, face.ref_dir)
+        return w.emit(
+            "TOROIDAL_SURFACE(" + _escape_step_string(face.name) + ",#" + String(ax_id)
+            + "," + format_step_f64(face.radius) + "," + format_step_f64(face.minor_radius) + ")"
+        )
     else:
         var ns = face.nurbs.copy()
         var rows_str = String("(")
@@ -1451,9 +1506,18 @@ def export_ap242_step(model: Ap242Model, include_comments: Bool = True) -> Strin
             f_list += ","
         f_list += "#" + String(face_ids[i])
     f_list += ")"
-    var shell_id = w.emit("OPEN_SHELL(''," + f_list + ")")
-    var sbsm_id = w.emit("SHELL_BASED_SURFACE_MODEL(" + _escape_step_string(model.product_name) + ",(#" + String(shell_id) + "))")
-    var rep_id = w.emit("ADVANCED_BREP_SHAPE_REPRESENTATION('',(#" + String(sbsm_id) + "),#" + String(ctx3d) + ")")
+    var body_item_id: Int
+    if model.is_closed_shell and len(face_ids) > 0:
+        var shell_id = w.emit("CLOSED_SHELL(''," + f_list + ")")
+        body_item_id = w.emit(
+            "MANIFOLD_SOLID_BREP(" + _escape_step_string(model.product_name) + ",#" + String(shell_id) + ")"
+        )
+    else:
+        var shell_id = w.emit("OPEN_SHELL(''," + f_list + ")")
+        body_item_id = w.emit(
+            "SHELL_BASED_SURFACE_MODEL(" + _escape_step_string(model.product_name) + ",(#" + String(shell_id) + "))"
+        )
+    var rep_id = w.emit("ADVANCED_BREP_SHAPE_REPRESENTATION('',(#" + String(body_item_id) + "),#" + String(ctx3d) + ")")
     _ = w.emit("SHAPE_DEFINITION_REPRESENTATION(#" + String(pds) + ",#" + String(rep_id) + ")")
 
     if len(styled_ids) > 0:
@@ -1776,6 +1840,29 @@ def _read_surface_into_face(
             var ax = _read_axis2_3d(ent_list, id_map, ent_list[idx].get_ref(cargs[1]))
             face.origin = ax[0]; face.axis = ax[1]; face.ref_dir = ax[2]
             face.radius = ent_list[idx].get_float(cargs[2])
+    elif ent_list[idx].has_sub_type("CONICAL_SURFACE"):
+        face.surface_kind = AP242_SURF_CONE
+        var cargs = ent_list[idx].find_sub_args("CONICAL_SURFACE")
+        if len(cargs) >= 4:
+            var ax = _read_axis2_3d(ent_list, id_map, ent_list[idx].get_ref(cargs[1]))
+            face.origin = ax[0]; face.axis = ax[1]; face.ref_dir = ax[2]
+            face.radius = ent_list[idx].get_float(cargs[2])
+            face.semi_angle = ent_list[idx].get_float(cargs[3])
+    elif ent_list[idx].has_sub_type("SPHERICAL_SURFACE"):
+        face.surface_kind = AP242_SURF_SPHERE
+        var sargs = ent_list[idx].find_sub_args("SPHERICAL_SURFACE")
+        if len(sargs) >= 3:
+            var ax = _read_axis2_3d(ent_list, id_map, ent_list[idx].get_ref(sargs[1]))
+            face.origin = ax[0]; face.axis = ax[1]; face.ref_dir = ax[2]
+            face.radius = ent_list[idx].get_float(sargs[2])
+    elif ent_list[idx].has_sub_type("TOROIDAL_SURFACE"):
+        face.surface_kind = AP242_SURF_TORUS
+        var targs = ent_list[idx].find_sub_args("TOROIDAL_SURFACE")
+        if len(targs) >= 4:
+            var ax = _read_axis2_3d(ent_list, id_map, ent_list[idx].get_ref(targs[1]))
+            face.origin = ax[0]; face.axis = ax[1]; face.ref_dir = ax[2]
+            face.radius = ent_list[idx].get_float(targs[2])
+            face.minor_radius = ent_list[idx].get_float(targs[3])
     elif ent_list[idx].has_sub_type("B_SPLINE_SURFACE_WITH_KNOTS"):
         face.surface_kind = AP242_SURF_NURBS
         var ns = NurbsSurface(3, 3)
@@ -1912,6 +1999,8 @@ def import_ap242_step(step_text: String) -> Ap242Model:
             var pargs = ent_list[i].find_sub_args("PRODUCT")
             if len(pargs) >= 1:
                 model.product_name = ent_list[i].get_str(pargs[0])
+        elif ent_list[i].has_sub_type("CLOSED_SHELL") or ent_list[i].has_sub_type("MANIFOLD_SOLID_BREP"):
+            model.is_closed_shell = True
 
     # Map ADVANCED_FACE entity id -> Ap242Color from STYLED_ITEM
     var face_color_map = Dict[Int, Ap242Color]()
@@ -2051,3 +2140,383 @@ def import_ap242_step(step_text: String) -> Ap242Model:
                 )
 
     return model^
+
+
+# ============================================================================
+# 5. `TrimmedBRepSolid` <-> `Ap242Model` Lossless Round-Trip Converters
+# ============================================================================
+
+
+def _nurbs_surf_3d_to_brep(s: NurbsSurface3D) -> NurbsSurface:
+    var out_s = NurbsSurface(s.deg_u, s.deg_v)
+    out_s.num_u = s.num_u
+    out_s.num_v = s.num_v
+    out_s.knots_u = s.knots_u.copy()
+    out_s.knots_v = s.knots_v.copy()
+    out_s.control_points = List[Vec3d](capacity=len(s.ctrl_pts))
+    out_s.weights = List[Float64](capacity=len(s.ctrl_pts))
+    for i in range(len(s.ctrl_pts)):
+        var cp = s.ctrl_pts[i]
+        out_s.control_points.append(cp.to_vec3d())
+        out_s.weights.append(cp.w)
+    return out_s^
+
+
+def _brep_nurbs_surf_to_3d(s: NurbsSurface) -> NurbsSurface3D:
+    var n = len(s.control_points)
+    var cpts = List[Vec4d](capacity=n)
+    for i in range(n):
+        var w = s.weights[i] if i < len(s.weights) else 1.0
+        cpts.append(Vec4d.from_point_weight(s.control_points[i], w))
+    return NurbsSurface3D(
+        s.degree_u, s.degree_v, s.knots_u, s.knots_v, s.num_u, s.num_v, cpts
+    )
+
+
+def _nurbs_curve_3d_to_brep(c: NurbsCurve3D) -> NurbsCurve:
+    var out_c = NurbsCurve(c.degree)
+    out_c.knots = c.knots.copy()
+    out_c.control_points = List[Vec3d](capacity=len(c.ctrl_pts))
+    out_c.weights = List[Float64](capacity=len(c.ctrl_pts))
+    for i in range(len(c.ctrl_pts)):
+        var cp = c.ctrl_pts[i]
+        out_c.control_points.append(cp.to_vec3d())
+        out_c.weights.append(cp.w)
+    return out_c^
+
+
+def _brep_nurbs_curve_to_3d(c: NurbsCurve) -> NurbsCurve3D:
+    return NurbsCurve3D.from_points_weights(
+        c.degree, c.knots, c.control_points, c.weights
+    )
+
+
+def _reverse_nurbs_curve_2d(c: NurbsCurve2D) -> NurbsCurve2D:
+    """Return exact reversed 2D NURBS curve `c_rev(t) = c(t0 + t1 - t)`."""
+    var n = len(c.ctrl_pts)
+    var m = len(c.knots)
+    if n == 0 or m == 0:
+        return c.copy()
+    var dom = c.domain()
+    var sum_dom = dom.u + dom.v
+    var rev_pts = List[Vec3d](capacity=n)
+    for i in range(n):
+        rev_pts.append(c.ctrl_pts[n - 1 - i])
+    var rev_knots = List[Float64](capacity=m)
+    for i in range(m):
+        rev_knots.append(sum_dom - c.knots[m - 1 - i])
+    return NurbsCurve2D(c.degree, rev_knots, rev_pts)
+
+
+def _pcurve_2d_to_ap242(pc: PCurve2D) -> Ap242PCurve:
+    var n = len(pc.curve.ctrl_pts)
+    if n == 0:
+        return Ap242PCurve.line(0.0, 0.0, 1.0, 0.0)
+    if pc.curve.degree == 1 and n == 2:
+        var p0 = pc.eval(pc.t0)
+        var p1 = pc.eval(pc.t1)
+        return Ap242PCurve.line(p0.u, p0.v, p1.u, p1.v)
+
+    var out_pc = Ap242PCurve(AP242_PCURVE_BSPLINE)
+    out_pc.degree = pc.curve.degree
+    out_pc.knots = pc.curve.knots.copy()
+    out_pc.ctrl_pts = List[Ap242Vec2d](capacity=n)
+    out_pc.weights = List[Float64](capacity=n)
+    for i in range(n):
+        var cp = pc.curve.ctrl_pts[i]
+        var w = cp.z if abs(cp.z) > 1.0e-15 else 1.0
+        var inv_w = 1.0 / w
+        out_pc.ctrl_pts.append(Ap242Vec2d(cp.x * inv_w, cp.y * inv_w))
+        out_pc.weights.append(w)
+    return out_pc^
+
+
+def _ap242_pcurve_to_2d(pc: Ap242PCurve) -> PCurve2D:
+    if pc.kind == AP242_PCURVE_LINE:
+        return PCurve2D(
+            NurbsCurve2D.make_line(
+                Vec2d(pc.p0.u, pc.p0.v), Vec2d(pc.p1.u, pc.p1.v)
+            ),
+            0.0,
+            1.0,
+        )
+    if pc.kind == AP242_PCURVE_CIRCLE:
+        return PCurve2D(
+            NurbsCurve2D.make_circle_arc(
+                Vec2d(pc.p0.u, pc.p0.v), pc.radius, 0.0, GEOM_TAU
+            ),
+            0.0,
+            1.0,
+        )
+    var n = len(pc.ctrl_pts)
+    var pts = List[Vec2d](capacity=n)
+    var wts = List[Float64](capacity=n)
+    for i in range(n):
+        pts.append(Vec2d(pc.ctrl_pts[i].u, pc.ctrl_pts[i].v))
+        wts.append(pc.weights[i] if i < len(pc.weights) else 1.0)
+    var nc2 = NurbsCurve2D.from_points_weights(pc.degree, pc.knots, pts, wts)
+    var dom = nc2.domain()
+    return PCurve2D(nc2, dom.u, dom.v)
+
+
+def _coedge_to_ap242_edge(ce: CoEdge) -> Ap242Edge:
+    var c3 = ce.curve_3d.copy()
+    var dom = c3.domain() if len(c3.ctrl_pts) > 0 else Vec2d(0.0, 1.0)
+    var p0 = c3.eval_point(dom.u) if len(c3.ctrl_pts) > 0 else Vec3d(0.0, 0.0, 0.0)
+    var p1 = c3.eval_point(dom.v) if len(c3.ctrl_pts) > 0 else Vec3d(0.0, 0.0, 0.0)
+
+    var e: Ap242Edge
+    if c3.degree == 1 and len(c3.ctrl_pts) == 2:
+        e = Ap242Edge.line(p0, p1)
+    else:
+        e = Ap242Edge(AP242_CURVE_BSPLINE)
+        e.start_pt = p0
+        e.end_pt = p1
+        e.bspline = _nurbs_curve_3d_to_brep(c3)
+    e.same_sense = True
+    e.orientation = ce.same_sense
+    e.pcurves.append(_pcurve_2d_to_ap242(ce.pcurve))
+    return e^
+
+
+def _ap242_edge_to_curve_3d(e: Ap242Edge) -> NurbsCurve3D:
+    if e.curve_kind == AP242_CURVE_LINE:
+        return NurbsCurve3D.make_line(e.start_pt, e.end_pt)
+    if e.curve_kind == AP242_CURVE_CIRCLE:
+        var fr = Frame3d.from_origin_xz(e.center, e.ref_dir, e.axis)
+        var d_se = vec3d_dist(e.start_pt, e.end_pt)
+        if d_se <= 1.0e-7:
+            return NurbsCurve3D.make_circle_arc(fr, e.radius, 0.0, GEOM_TAU)
+        var lp0 = fr.to_local_point(e.start_pt)
+        var lp1 = fr.to_local_point(e.end_pt)
+        var a0 = atan2(lp0.y, lp0.x)
+        var a1 = atan2(lp1.y, lp1.x)
+        if a1 <= a0 + 1.0e-9:
+            a1 += GEOM_TAU
+        return NurbsCurve3D.make_circle_arc(fr, e.radius, a0, a1)
+    if len(e.bspline.control_points) >= 2:
+        return _brep_nurbs_curve_to_3d(e.bspline)
+    return NurbsCurve3D.make_line(e.start_pt, e.end_pt)
+
+
+def _project_curve_3d_to_face_pcurve(face: TrimmedFace, c3: NurbsCurve3D) -> PCurve2D:
+    """Fallback projection of a 3D edge curve onto a face when STEP omits explicit PCURVE."""
+    var dom = c3.domain()
+    if face.use_nurbs:
+        return PCurve2D(NurbsCurve2D.make_line(Vec2d(0.0, 0.0), Vec2d(1.0, 0.0)), 0.0, 1.0)
+    var p0 = c3.eval_point(dom.u)
+    var p1 = c3.eval_point(dom.v)
+    var uv0 = face.analytic_surf.project(p0)
+    var uv1 = face.analytic_surf.project(p1)
+    if c3.degree == 1 and len(c3.ctrl_pts) == 2:
+        return PCurve2D(NurbsCurve2D.make_line(uv0, uv1), 0.0, 1.0)
+    # Sample polyline approximation for curved edges lacking explicit PCURVE
+    var n_pts = 9
+    var pts = List[Vec2d](capacity=n_pts)
+    var knots = List[Float64](capacity=n_pts + 2)
+    knots.append(0.0)
+    knots.append(0.0)
+    for k in range(n_pts):
+        var f = Float64(k) / Float64(n_pts - 1)
+        var t = dom.u + (dom.v - dom.u) * f
+        pts.append(face.analytic_surf.project(c3.eval_point(t)))
+        if k > 0 and k < n_pts - 1:
+            knots.append(f)
+    knots.append(1.0)
+    knots.append(1.0)
+    return PCurve2D(NurbsCurve2D.from_points(1, knots, pts), 0.0, 1.0)
+
+
+def trimmed_brep_to_ap242(
+    solid: TrimmedBRepSolid, product_name: String = "FlintTrimmedSolid"
+) -> Ap242Model:
+    """Convert a curved `TrimmedBRepSolid` into an ISO 10303-21 `Ap242Model` preserving all
+    analytic surfaces (Plane, Cylinder, Cone, Sphere, Torus), NURBS surfaces, outer & inner UV loops."""
+    var model = Ap242Model(product_name)
+
+    # Detect closed manifold shell: >= 4 faces and every active non-degenerate edge used >= 2 times
+    var edge_uses = List[Int](length=len(solid.edges), fill=0)
+    for fi in range(len(solid.faces)):
+        ref tf = solid.faces[fi]
+        for ci in range(len(tf.outer_loop.coedges)):
+            var eid = tf.outer_loop.coedges[ci].edge_id
+            if eid >= 0 and eid < len(edge_uses):
+                edge_uses[eid] += 1
+        for hi in range(len(tf.inner_loops)):
+            for ci in range(len(tf.inner_loops[hi].coedges)):
+                var eid = tf.inner_loops[hi].coedges[ci].edge_id
+                if eid >= 0 and eid < len(edge_uses):
+                    edge_uses[eid] += 1
+
+    var all_shared = len(solid.faces) >= 4
+    if all_shared:
+        for eid in range(len(solid.edges)):
+            if edge_uses[eid] > 0 and not solid.edges[eid].is_degenerate:
+                if edge_uses[eid] < 2:
+                    all_shared = False
+                    break
+    model.is_closed_shell = all_shared
+
+    for fi in range(len(solid.faces)):
+        var tf = solid.faces[fi].copy()
+        var fname = "face_" + String(fi)
+        var af = Ap242Face(fname, AP242_SURF_PLANE)
+        af.same_sense = tf.same_sense
+
+        if tf.use_nurbs:
+            af.surface_kind = AP242_SURF_NURBS
+            af.nurbs = _nurbs_surf_3d_to_brep(tf.nurbs_surf)
+        else:
+            var s = tf.analytic_surf
+            af.origin = s.frame.origin
+            af.axis = s.frame.z_dir
+            af.ref_dir = s.frame.x_dir
+            if s.kind == SURFACE_PLANE:
+                af.surface_kind = AP242_SURF_PLANE
+            elif s.kind == SURFACE_CYLINDER:
+                af.surface_kind = AP242_SURF_CYLINDER
+                af.radius = s.radius
+            elif s.kind == SURFACE_CONE:
+                af.surface_kind = AP242_SURF_CONE
+                af.radius = s.radius
+                af.semi_angle = s.half_angle
+            elif s.kind == SURFACE_SPHERE:
+                af.surface_kind = AP242_SURF_SPHERE
+                af.radius = s.radius
+            elif s.kind == SURFACE_TORUS:
+                af.surface_kind = AP242_SURF_TORUS
+                af.radius = s.radius
+                af.minor_radius = s.minor_radius
+            else:
+                af.surface_kind = AP242_SURF_PLANE
+
+        # Outer UV loop
+        var outer_lp = Ap242Loop(is_outer=True, orientation=True)
+        for ci in range(len(tf.outer_loop.coedges)):
+            outer_lp.edges.append(_coedge_to_ap242_edge(tf.outer_loop.coedges[ci]))
+        af.loops.append(outer_lp^)
+
+        # Inner hole UV loops
+        for hi in range(len(tf.inner_loops)):
+            var hole_lp = Ap242Loop(is_outer=False, orientation=True)
+            for ci in range(len(tf.inner_loops[hi].coedges)):
+                hole_lp.edges.append(
+                    _coedge_to_ap242_edge(tf.inner_loops[hi].coedges[ci])
+                )
+            af.loops.append(hole_lp^)
+
+        model.faces.append(af^)
+
+    return model^
+
+
+def _find_or_add_canonical_edge(
+    mut solid: TrimmedBRepSolid,
+    c3: NurbsCurve3D,
+    mut pc: PCurve2D,
+    orig_orientation: Bool,
+) -> Tuple[Int, Bool]:
+    """Weld shared 3D curves into canonical `solid.edges` so round-tripped solids tessellate watertight."""
+    var dom = c3.domain()
+    var p0 = c3.eval_point(dom.u)
+    var p1 = c3.eval_point(dom.v)
+    var pm = c3.eval_point(0.5 * (dom.u + dom.v))
+    var is_deg = vec3d_dist(p0, p1) <= 1.0e-7 and vec3d_dist(p0, pm) <= 1.0e-7
+
+    var v0 = solid.add_vertex(p0, 1.0e-5)
+    var v1 = solid.add_vertex(p1, 1.0e-5)
+    if is_deg:
+        var eid = solid.add_edge(v0, v0, c3, True)
+        return (eid, orig_orientation)
+
+    var pq1 = c3.eval_point(dom.u + 0.25 * (dom.v - dom.u))
+    var pq3 = c3.eval_point(dom.u + 0.75 * (dom.v - dom.u))
+
+    for eid in range(len(solid.edges)):
+        if solid.edges[eid].is_degenerate:
+            continue
+        var ev0 = solid.edges[eid].v0
+        var ev1 = solid.edges[eid].v1
+        if (ev0 == v0 and ev1 == v1) or (ev0 == v1 and ev1 == v0):
+            var ex_t0 = solid.edges[eid].t0
+            var ex_t1 = solid.edges[eid].t1
+            var em = solid.edges[eid].curve_3d.eval_point(0.5 * (ex_t0 + ex_t1))
+            if vec3d_dist(pm, em) > 5.0e-4:
+                continue
+            var eq1 = solid.edges[eid].curve_3d.eval_point(
+                ex_t0 + 0.25 * (ex_t1 - ex_t0)
+            )
+            if ev0 == v0 and ev1 == v1 and vec3d_dist(pq1, eq1) <= 5.0e-4:
+                return (eid, orig_orientation)
+            if ev0 == v1 and ev1 == v0 and vec3d_dist(pq3, eq1) <= 5.0e-4:
+                var rev_c2 = _reverse_nurbs_curve_2d(pc.curve)
+                var rev_dom = rev_c2.domain()
+                pc = PCurve2D(rev_c2, rev_dom.u, rev_dom.v)
+                return (eid, not orig_orientation)
+
+    var new_eid = solid.add_edge(v0, v1, c3, False)
+    return (new_eid, orig_orientation)
+
+
+def ap242_to_trimmed_brep(model: Ap242Model) -> TrimmedBRepSolid:
+    """Convert an `Ap242Model` back into a canonical, watertight-tessellatable `TrimmedBRepSolid`."""
+    var solid = TrimmedBRepSolid()
+
+    for fi in range(len(model.faces)):
+        var af = model.faces[fi].copy()
+        var tf: TrimmedFace
+        if af.surface_kind == AP242_SURF_NURBS:
+            tf = TrimmedFace(_brep_nurbs_surf_to_3d(af.nurbs), af.same_sense)
+        else:
+            var fr = Frame3d.from_origin_xz(af.origin, af.ref_dir, af.axis)
+            var sk = SURFACE_PLANE
+            var r_maj = 0.0
+            var r_min = 0.0
+            var half_a = 0.0
+            if af.surface_kind == AP242_SURF_CYLINDER:
+                sk = SURFACE_CYLINDER
+                r_maj = af.radius
+            elif af.surface_kind == AP242_SURF_CONE:
+                sk = SURFACE_CONE
+                r_maj = af.radius
+                half_a = af.semi_angle
+            elif af.surface_kind == AP242_SURF_SPHERE:
+                sk = SURFACE_SPHERE
+                r_maj = af.radius
+            elif af.surface_kind == AP242_SURF_TORUS:
+                sk = SURFACE_TORUS
+                r_maj = af.radius
+                r_min = af.minor_radius
+            var asurf = AnalyticSurf3D(sk, fr, r_maj, r_min, half_a)
+            tf = TrimmedFace(asurf, af.same_sense)
+
+        var has_outer = False
+        for li in range(len(af.loops)):
+            var lp = af.loops[li].copy()
+            var uv_lp = UVLoop(lp.is_outer)
+            for ei in range(len(lp.edges)):
+                var e = lp.edges[ei].copy()
+                var c3 = _ap242_edge_to_curve_3d(e)
+                var pc = (
+                    _ap242_pcurve_to_2d(e.pcurves[0])
+                    if len(e.pcurves) > 0
+                    else _project_curve_3d_to_face_pcurve(tf, c3)
+                )
+                var bound = _find_or_add_canonical_edge(
+                    solid, c3, pc, e.orientation
+                )
+                var eid = bound[0]
+                var ce_sense = bound[1]
+                uv_lp.add_coedge(
+                    CoEdge(eid, solid.edges[eid].curve_3d, pc, ce_sense)
+                )
+            if lp.is_outer and not has_outer:
+                tf.set_outer_loop(uv_lp)
+                has_outer = True
+            else:
+                tf.add_inner_loop(uv_lp)
+
+        solid.faces.append(tf^)
+
+    solid.recompute_aabbs()
+    return solid^

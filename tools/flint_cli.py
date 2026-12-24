@@ -633,7 +633,7 @@ def check_orphans(root: Path = ROOT, e2e_only: bool = False) -> Dict[str, Any]:
         counts["top_level_mojo"] = len(top_files)
         for p in top_files:
             stem = p.stem
-            if stem.startswith("test_flint_v5_") or stem.startswith("test_flint_v6_"):
+            if stem.startswith("test_flint_v5_"):
                 continue
             if stem not in registered:
                 top_orphans.append(str(p.relative_to(root)))
@@ -5698,8 +5698,23 @@ def _cmd_cad(argv: Sequence[str]) -> int:
         return _run_mojo_tool(
             v6_argv,
             name="cad v6",
-            description="Flint v6 Native B-Rep/NURBS/GCS/AP242/MAX-GPU CAD CLI (`info`, `gcs-demo`, `fillet-demo`, `ap242-demo`, `gpu-bench`).",
-            actions=("info", "gcs-demo", "fillet-demo", "ap242-demo", "gpu-bench"),
+            description=(
+                "Flint v6 Native B-Rep/NURBS/GCS/AP242/Boolean/FeatureTree/HLR/ShapeFix/STEP/MAX-GPU CAD CLI "
+                "(`info`, `gcs-demo`, `fillet-demo`, `ap242-demo`, `gpu-bench`, `boolean-demo`, "
+                "`feature-tree-demo`, `hlr-demo`, `shapefix-demo`, `step-import [FILE]`)."
+            ),
+            actions=(
+                "info",
+                "gcs-demo",
+                "fillet-demo",
+                "ap242-demo",
+                "gpu-bench",
+                "boolean-demo",
+                "feature-tree-demo",
+                "hlr-demo",
+                "shapefix-demo",
+                "step-import",
+            ),
             tool_src_name="cad_v6_tool.mojo",
             bin_name="flint-cad-v6",
             dep_sources=(
@@ -5714,6 +5729,10 @@ def _cmd_cad(argv: Sequence[str]) -> int:
                 ROOT / "src" / "flint" / "procedural" / "step_ap242.mojo",
                 ROOT / "src" / "flint" / "procedural" / "cad_nurbs_gpu.mojo",
                 ROOT / "src" / "flint" / "procedural" / "cad_dsl_gpu.mojo",
+                ROOT / "src" / "flint" / "procedural" / "brep_boolean_v6.mojo",
+                ROOT / "src" / "flint" / "procedural" / "feature_tree.mojo",
+                ROOT / "src" / "flint" / "procedural" / "hlr_shapefix.mojo",
+                ROOT / "src" / "flint" / "procedural" / "step_import.mojo",
             ),
         )
     if argv and argv[0] == "mcp":
