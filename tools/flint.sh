@@ -1375,6 +1375,9 @@ cmd_build() {
             "${ROOT}/tests/test_flint_v6_feature_tree.mojo"
             "${ROOT}/tests/test_flint_v6_hlr_shapefix_step.mojo"
             "${ROOT}/tests/test_flint_v6_cli_mcp.mojo"
+            "${ROOT}/tests/test_flint_cadfit_gpu.mojo"
+            "${ROOT}/tests/test_flint_car_fillet_font.mojo"
+            "${ROOT}/tests/test_flint_car_1100_render.mojo"
             "${ROOT}/tools/cad_v6_tool.mojo"
         )
         build_outs+=(
@@ -1386,6 +1389,9 @@ cmd_build() {
             "${ROOT}/build/flint-v6-feature-tree-test"
             "${ROOT}/build/flint-v6-hlr-shapefix-step-test"
             "${ROOT}/build/flint-v6-cli-mcp-test"
+            "${ROOT}/build/flint-cadfit-gpu-test"
+            "${ROOT}/build/flint-car-fillet-font-test"
+            "${ROOT}/build/flint-car-1100-render-test"
             "${ROOT}/build/flint-cad-v6"
         )
         build_labels+=(
@@ -1397,6 +1403,9 @@ cmd_build() {
             "tests/test_flint_v6_feature_tree.mojo -> build/flint-v6-feature-tree-test"
             "tests/test_flint_v6_hlr_shapefix_step.mojo -> build/flint-v6-hlr-shapefix-step-test"
             "tests/test_flint_v6_cli_mcp.mojo -> build/flint-v6-cli-mcp-test"
+            "tests/test_flint_cadfit_gpu.mojo -> build/flint-cadfit-gpu-test"
+            "tests/test_flint_car_fillet_font.mojo -> build/flint-car-fillet-font-test"
+            "tests/test_flint_car_1100_render.mojo -> build/flint-car-1100-render-test"
             "tools/cad_v6_tool.mojo -> build/flint-cad-v6"
         )
     fi
@@ -1595,6 +1604,9 @@ CORE_TEST_SUITES=(
     test_flint_v6_feature_tree
     test_flint_v6_hlr_shapefix_step
     test_flint_v6_cli_mcp
+    test_flint_cadfit_gpu
+    test_flint_car_fillet_font
+    test_flint_car_1100_render
     test_flint_v11g_studio_hardening
     test_flint_v11g_media_and_ui
     test_e2e
@@ -1804,6 +1816,12 @@ run_cad_v6_suites() {
     "${ROOT}/build/flint-v6-hlr-shapefix-step-test"
     echo "[Flint] Running Flint v6 CAD CLI & MCP test suite..."
     "${ROOT}/build/flint-v6-cli-mcp-test"
+    echo "[Flint] Running Flint MIT CADFit GPU Hybrid Optimizer test suite..."
+    "${ROOT}/build/flint-cadfit-gpu-test"
+    echo "[Flint] Running Flint Car-Scale Multi-Station Fillet & TTF Curved B-Rep Text test suite..."
+    "${ROOT}/build/flint-car-fillet-font-test"
+    echo "[Flint] Running Flint 1,100-Part Car Assembly & Zero-Blender Studio Render test suite..."
+    "${ROOT}/build/flint-car-1100-render-test"
     echo "[Flint] Building & smoke-checking Flint v6 Native CAD CLI (tools/cad_v6_tool.mojo -> build/flint-cad-v6 info)..."
     resolve_mojo
     compile_mojo "${ROOT}/tools/cad_v6_tool.mojo" "${ROOT}/build/flint-cad-v6"

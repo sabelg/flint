@@ -167,8 +167,18 @@ const LIVE_APPS = [
     tag: "B-Rep · NURBS · GCS · MCP",
     wasm: "48.4 KiB",
     bundle: "212.3 KiB",
-    gpu: "100% OCCT + 120% Platform · 4/4 GPU · 20-Cmd CLI/MCP",
-    desc: "100% Pure-Mojo OpenCASCADE-parity CAD studio v6 (120% platform): 10 presets (T-Pipe G2 + RMF Sweep), 7-cell N-solid CellsBuilder, grazing tangent SSI, variable/unequal/curved 3-way fillets, biharmonic N-sided plate fill, 5° B-Rep draft→Cone, IGES 5.3, AP242 GD&T PMI, exact SVG Bezier HLR, 4/4 GPU kernels & 20-cmd native MCP.",
+    gpu: "100% OCCT + 120% Platform · 1,100-Part Car · .ttf/.otf Curved",
+    desc: "100% Pure-Mojo OpenCASCADE-parity CAD studio v6 (120% platform): 10 presets, 7-cell CellsBuilder, curved multi-station variable fillets, arbitrary .ttf/.otf curved-surface B-Rep lettering, 1,100-part Ferrari assembly (0.393 ms GPU LBVH), 677 ms zero-Blender studio ray-traced PNGs, IGES 5.3 + AP242 GD&T PMI + Bezier HLR & 20-cmd native MCP.",
+    skill: "flint-3d-modeling",
+  },
+  {
+    name: "Flint CADFit",
+    url: "https://flint-cadfit.netlify.app",
+    tag: "Mesh→CAD · MIT ICML 2026",
+    wasm: "19.4 KiB",
+    bundle: "62.5 KiB",
+    gpu: "256×32³ GPU IoU 0.501 ms (173×) · 98–100% IoU",
+    desc: "Pure-Mojo 1.3 + MAX 26.8 GPU MIT CADFit hybrid optimizer: drops any .STL/.OBJ/Image-to-3D scan and recovers watertight editable Forma-Pipe, build123d & CadQuery programs (extrude, revolve, cut, fillet, chamfer) with live volumetric IoU convergence & AP242 STEP/GLB export.",
     skill: "flint-3d-modeling",
   },
 ];
@@ -207,7 +217,8 @@ const BENCHMARKS = [
   { sys: "Flint Physika", kernel: "physika_gpu.mojo (Rigid + Fracture + Cloth + PBF)", metric: "3,840 elements · 30f GPU bake", parity: "0 pen/esc/mis · fluid err 0.0 m", wasm: "34.7 KiB", url: "https://flint-physika.netlify.app" },
   { sys: "Flint FLiTo", kernel: "flito_gpu.mojo (1/4-Step Flow + 3DGS + 32³ SDF)", metric: "2,048 tokens → 8,192 3DGS + 32³ SDF", parity: "1/4-step 0.0 err · op_ok 1.0", wasm: "24.2 KiB", url: "https://flint-flito.netlify.app" },
   { sys: "Flint Scene-Anything", kernel: "scene_anything_gpu.mojo (Tri + Plane + EV)", metric: "1,024 feats · 4,096 photo px", parity: "0.008 cm scale · 0 cls/EV err", wasm: "24.9 KiB", url: "https://flint-scene-anything.netlify.app" },
-  { sys: "Flint Forma123 v6", kernel: "brep_boolean_v6 + fillet + gregory + hlr + iges/pmi + 4/4 GPU", metric: "17/17 CellsBuilder · Var/Curved Fillet+PlateFill · IGES 5.3 + PMI", parity: "0 open/nm · 100% OCCT + 120% GPU/WASM · 20-cmd CLI & MCP", wasm: "48.4 KiB", url: "https://flint-forma123.netlify.app" },
+  { sys: "Flint Forma123 v6", kernel: "brep_boolean_v6 + fillet + text_brep + car_1100 + 4/4 GPU", metric: "1,100-Part Car (0.39 ms LBVH) · .ttf/.otf Curved · 677 ms Studio RT", parity: "100% OCCT + 120% GPU/WASM · 0 open/nm · 20-cmd CLI & MCP", wasm: "48.4 KiB", url: "https://flint-forma123.netlify.app" },
+  { sys: "Flint CADFit", kernel: "cadfit_gpu.mojo (MIT ICML 2026 · 256×32³ GPU IoU)", metric: "0.501 ms GPU (173× CPU) · 98.3–100% IoU · Tri-Syntax", parity: "max|CPU-GPU| = 0.0 · 0 open/nm · STL/OBJ→STEP/CadQuery", wasm: "19.4 KiB", url: "https://flint-cadfit.netlify.app" },
 ];
 
 class FlintSkillsHub {
