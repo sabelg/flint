@@ -31,6 +31,7 @@ from flint.render.aaa_raster_fallbacks import (
     blend_mesh_fragment_shader,
     blend_mesh_vertex_shader,
     fallback_active,
+    screen_space_fallback_active,
     gtao_cosine_visibility_cpu,
     gtao_denoise_apply_shader,
     gtao_trace_shader,
@@ -130,6 +131,9 @@ def test_spirv_and_cpu():
 
     # Modes: AUTO only without ray query
     _assert(fallback_active(AAA_FALLBACK_AUTO, False) and not fallback_active(AAA_FALLBACK_AUTO, True), "AUTO follows ray query")
+    var limit = 128 * 1024 * 1024
+    _assert(not screen_space_fallback_active(AAA_FALLBACK_AUTO, False, 1280 * 720, limit), "720p history exceeds 128 MiB")
+    _assert(screen_space_fallback_active(AAA_FALLBACK_AUTO, False, 640 * 360, limit), "automatic effects return at 360p")
     _assert(fallback_active(AAA_FALLBACK_ON, True) and not fallback_active(AAA_FALLBACK_OFF, False), "ON / OFF modes")
 
     # Pyramid levels end at 1x1 and halve

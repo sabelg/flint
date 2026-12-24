@@ -276,6 +276,9 @@ for test_file in "${TESTS[@]+"${TESTS[@]}"}"; do
     tier_dir="${rel_path%%/*}"
     tier_num="${tier_dir#tier}"
     t_sec="${FLINT_CREATIVE_E2E_TIMEOUT:-$(default_timeout_for_tier "$tier_num" "${test_file##*.}")}"
+    if [[ "$rel_path" == "tier1/t1_m5_docs_and_showpieces.sh" && -n "${FLINT_SHOWPIECES_TIMEOUT:-}" ]]; then
+        t_sec="${FLINT_CREATIVE_E2E_TIMEOUT:-$FLINT_SHOWPIECES_TIMEOUT}"
+    fi
     key="$(_test_key "$test_file")"
     run_log="${RUN_TMP}/logs/${key}.run.log"
 

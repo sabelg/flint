@@ -4764,7 +4764,7 @@ struct VulkanGpu(Movable):
             if wait_semaphore != 0:
                 ws.append(VkSubmit2SemaphoreDesc(wait_semaphore, wait_value, wait_stage, 0))
             var ss = List[VkSubmit2SemaphoreDesc]()
-            ss.append(VkSubmit2SemaphoreDesc(self.transfer_timeline, value, PIPELINE_TRANSFER, 0))
+            ss.append(VkSubmit2SemaphoreDesc(self.transfer_timeline, value, PIPELINE_ALL_COMMANDS, 0))
             if not self._queue_submit2_impl(self.transfer_queue, self.command_buffers[frame], ws, ss, "vkQueueSubmit2(transfer)"):
                 return 0
             self.transfer_next += 1
@@ -4991,12 +4991,8 @@ struct VulkanGpu(Movable):
         var value = self.side_next if is_side else self.next_signal
         var tl_sem = self.side_timeline if is_side else self.timeline
         var sigs = extra_signals.copy()
-        var sig_stage = (
-            PIPELINE_COMPUTE | PIPELINE_TRANSFER
-            if is_side
-            else PIPELINE_COMPUTE | PIPELINE_TRANSFER | PIPELINE_COLOR_ATTACHMENT_OUTPUT
-        )
-        sigs.append(VkSubmit2SemaphoreDesc(tl_sem, value, sig_stage, 0))
+        # A host wait on this value permits recycling every submitted command buffer.
+        sigs.append(VkSubmit2SemaphoreDesc(tl_sem, value, PIPELINE_ALL_COMMANDS, 0))
         if not self.submit_cmd_buffers2(cmd_buffers, waits, sigs, use_side_queue=is_side):
             return 0
         if is_side:
@@ -5043,7 +5039,7 @@ struct VulkanGpu(Movable):
             if wait_semaphore != 0:
                 ws.append(VkSubmit2SemaphoreDesc(wait_semaphore, wait_value, wait_stage, 0))
             var ss = List[VkSubmit2SemaphoreDesc]()
-            ss.append(VkSubmit2SemaphoreDesc(self.side_timeline, value, PIPELINE_COMPUTE | PIPELINE_TRANSFER, 0))
+            ss.append(VkSubmit2SemaphoreDesc(self.side_timeline, value, PIPELINE_ALL_COMMANDS, 0))
             if not self._queue_submit2_impl(self.side_queue, self.command_buffers[frame], ws, ss, "vkQueueSubmit2(side)"):
                 return 0
             self.side_next += 1
@@ -5141,7 +5137,7 @@ struct VulkanGpu(Movable):
             var ss = List[VkSubmit2SemaphoreDesc]()
             ss.append(
                 VkSubmit2SemaphoreDesc(
-                    self.timeline, value, PIPELINE_COMPUTE | PIPELINE_TRANSFER | PIPELINE_COLOR_ATTACHMENT_OUTPUT, 0
+                    self.timeline, value, PIPELINE_ALL_COMMANDS, 0
                 )
             )
             if not self._queue_submit2_impl(self.queue, self.command_buffers[frame], ws, ss, "vkQueueSubmit2(wait)"):
@@ -6174,7 +6170,7 @@ struct VulkanGpu(Movable):
                 )
             var ss = List[VkSubmit2SemaphoreDesc]()
             var ext_sig_stage = PIPELINE_COMPUTE | PIPELINE_TRANSFER | PIPELINE_COLOR_ATTACHMENT_OUTPUT
-            ss.append(VkSubmit2SemaphoreDesc(self.timeline, value, ext_sig_stage, 0))
+            ss.append(VkSubmit2SemaphoreDesc(self.timeline, value, PIPELINE_ALL_COMMANDS, 0))
             if signal_semaphore != 0:
                 ss.append(VkSubmit2SemaphoreDesc(signal_semaphore, signal_value, ext_sig_stage, 0))
             if not self._queue_submit2_impl(
@@ -6485,7 +6481,7 @@ struct VulkanGpu(Movable):
             var ss = List[VkSubmit2SemaphoreDesc]()
             ss.append(
                 VkSubmit2SemaphoreDesc(
-                    self.timeline, value, PIPELINE_COMPUTE | PIPELINE_TRANSFER | PIPELINE_COLOR_ATTACHMENT_OUTPUT, 0
+                    self.timeline, value, PIPELINE_ALL_COMMANDS, 0
                 )
             )
             if not self._queue_submit2_impl(self.queue, self.command_buffers[frame], ws, ss, "vkQueueSubmit2"):
@@ -7219,7 +7215,7 @@ struct VulkanGpu(Movable):
             ws.append(VkSubmit2SemaphoreDesc(extra_wait_sem, extra_wait_val, extra_wait_stage, 0))
         var ss = List[VkSubmit2SemaphoreDesc]()
         var pres_sig_stage = PIPELINE_COLOR_ATTACHMENT_OUTPUT | PIPELINE_TRANSFER | PIPELINE_COMPUTE
-        ss.append(VkSubmit2SemaphoreDesc(self.timeline, value, pres_sig_stage, 0))
+        ss.append(VkSubmit2SemaphoreDesc(self.timeline, value, PIPELINE_ALL_COMMANDS, 0))
         ss.append(VkSubmit2SemaphoreDesc(self.finished_semaphores[image], UInt64(0), pres_sig_stage, 0))
         if not self.submit_cmd_buffers2(cmd_buffers, ws, ss, use_side_queue=False):
             return 0

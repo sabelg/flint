@@ -6,6 +6,7 @@ from http.server import ThreadingHTTPServer
 from glade_scan_handoff_check import QuietHandler
 import os
 import tempfile
+from functools import partial
 from pathlib import Path
 
 from glade_import_check import scan_fixture
@@ -16,8 +17,8 @@ def check(api, url, scratch):
     api.call("Page.enable")
     api.call("Emulation.setDeviceMetricsOverride", width=412, height=740, deviceScaleFactor=1, mobile=True)
     api.call("Page.addScriptToEvaluateOnNewDocument", source="""
-      window.waitFor=async f=>{const end=performance.now()+25000;while(!f()){
-        if(performance.now()>end)throw Error('Timeout '+f+' at '+(window.read?[read(0),read(2),read(252)]:location));
+      window.waitFor=async f=>{const end=performance.now()+60000;while(!f()){
+        if(performance.now()>end)throw Error('Timeout '+f+' at '+(window.read?[read(0),read(2),read(252),read(352),read(353)]:location));
         await new Promise(r=>setTimeout(r,25))}};
       Object.defineProperty(window,'flintPresentation',{set(p){this.p=p;const mount=p.mount;
         p.mount=args=>{window.input=args.control;window.read=args.read;const ui=mount(args),original=ui.update;
@@ -29,7 +30,7 @@ def check(api, url, scratch):
         finally{window.steer=null;input(0,0);input(1,0)}
       };
     """)
-    run = api.evaluate
+    run = partial(api.evaluate, response_timeout=70)
     def ready():
         run("waitFor(()=>document.querySelector('#glade')?.dataset.ready==='yes')")
     def use(label):

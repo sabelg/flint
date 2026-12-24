@@ -5856,8 +5856,15 @@ def test_v9_cross_os_audio_ios_xkb_window_facade_and_kit_plugins() raises:
     assert_false(aa.is_open())
     assert_false(aa.open(sample_rate=48000, channels=2))  # libaaudio.so absent on desktop Linux
     aa.close()
-    assert_false(configure_ios_audio_session())
-    assert_false(set_audio_session_active(True))
+    comptime if CompilationTarget.is_macos():
+        # AVAudioSession can be present on macOS. Check rejection of an invalid
+        # category, then exercise activation and release any acquired session.
+        assert_false(configure_ios_audio_session(category="FlintInvalidAudioCategory"))
+        if configure_ios_audio_session() and set_audio_session_active(True):
+            assert_true(set_audio_session_active(False))
+    else:
+        assert_false(configure_ios_audio_session())
+        assert_false(set_audio_session_active(True))
 
     # 3. AudioServer.pause_all() / resume_all() wired inside _consume_lifecycle_transition
     var srv_lc = AudioServer(48000, 128)

@@ -11,7 +11,7 @@
 | Documented Modules | 839 / 841 (99.8%) |
 | Public `struct` Types | 2585 |
 | Public `trait` Interfaces | 28 |
-| Public Top-Level `def` Functions | 5790 |
+| Public Top-Level `def` Functions | 5792 |
 | Public Struct/Trait Methods | 11919 |
 | Public `comptime` Constants | 8856 |
 
@@ -37,9 +37,9 @@
 | [`flint.nav`](#package-flintnav) | 6 | 100.0% | 34 | 0 | 5 | 50 | Flint v5 Navigation & Crowd Steering Package (`flint.nav`). |
 | [`flint.net`](#package-flintnet) | 23 | 100.0% | 131 | 5 | 125 | 389 | Flint v5 Networking, Deterministic GGPO Rollback & Snapshot Replication (`flint.net`). |
 | [`flint.physics`](#package-flintphysics) | 32 | 100.0% | 160 | 0 | 198 | 261 | 6-DOF Aerospace, Variable-Geometry Mecha Flight & SIMD8 ZEM-APN Missile Swarm (`aero6dof.mojo`, v4). |
-| [`flint.platform`](#package-flintplatform) | 26 | 100.0% | 126 | 2 | 454 | 1423 | Radeon shader assembler and compute command builder. |
+| [`flint.platform`](#package-flintplatform) | 26 | 100.0% | 126 | 2 | 455 | 1423 | Radeon shader assembler and compute command builder. |
 | [`flint.procedural`](#package-flintprocedural) | 63 | 100.0% | 171 | 1 | 435 | 201 | Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.proced... |
-| [`flint.render`](#package-flintrender) | 134 | 100.0% | 356 | 3 | 1299 | 1877 | Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`). |
+| [`flint.render`](#package-flintrender) | 134 | 100.0% | 356 | 3 | 1300 | 1877 | Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`). |
 | [`flint.scene`](#package-flintscene) | 5 | 100.0% | 35 | 1 | 18 | 21 | `flint.scene` — Flint v5 Transform Hierarchy, Nested Prefabs & `.flscn`/`.flscnb` Scene Graph. |
 | [`flint.sketch`](#package-flintsketch) | 37 | 100.0% | 41 | 1 | 152 | 62 | `flint.sketch` — High-Level Creative 3D Scene & Sketch API (`Stage3D`, `StageMaterial`, `scatter`, `mat_*`). |
 | [`flint.studio`](#package-flintstudio) | 91 | 98.9% | 237 | 2 | 545 | 740 | Flint v5 Visual Editor (`Flint Studio`): $O(1)$ Async 40-Bit VisBuffer Picking, Analytical 3D Gizmos, |
@@ -2427,7 +2427,7 @@ Tearable XPBD Cloth & Grapple Ropes (`flint.physics.xpbd_tear`, v5).
 
 Radeon shader assembler and compute command builder.
 
-**Stats:** 26 modules (100.0% documented), 126 structs, 2 traits, 454 functions, 1423 comptimes.
+**Stats:** 26 modules (100.0% documented), 126 structs, 2 traits, 455 functions, 1423 comptimes.
 
 ### `flint.platform.amd_isa` ([`src/flint/platform/amd_isa.mojo`](../src/flint/platform/amd_isa.mojo))
 Radeon shader assembler and compute command builder.
@@ -2515,7 +2515,7 @@ Pure-Mojo macOS Cocoa / AppKit / CAMetalLayer window & Vulkan WSI backend (`flin
 ### `flint.platform.os` ([`src/flint/platform/os.mojo`](../src/flint/platform/os.mojo))
 Cross-platform native operating-system services and target ABI layouts for Flint Engine.
 - **Structs (14):** `TargetOsAbiLayout`, `AndroidPlatformContract` (2m), `IosPlatformContract` (2m), `OsPipeProcess` (7m), `OsBackgroundJob` (3m), `OsDirStream` (4m), `OsFileMapping` (1m), `LockstepFrame`, `LockstepPeer` (7m), `LinuxGamepad` (9m), `RollbackEndpoint`, `RollbackSnapshot`, `RollbackInputSlot`, `RollbackPeer` (10m)
-- **Functions (88):** `detect_bionic_runtime`, `current_target_os`, `current_target_arch`, `target_os_name`, `target_arch_name`, `target_os_abi_layout`, `current_os_abi_layout`, `sanitize_app_id`, `sandboxed_save_directory`, `sandboxed_asset_directory`, `get_time`, `unix_time_sec`, `env_value`, `env_now`, `env_flag`, `os_yield_thread`, `os_current_thread_id`, `set_signal_action`, `install_quit_signal_handlers`, `quit_signal_received`, `open_path_fd`, `open_read`, `os_open_read`, `os_pread`, `open_write`, `append_bytes`, `make_dirs`, `rename_file`, `remove_file`, `fsync_path`, `parent_directory`, `executable_path`, `executable_dir`, `file_mode`, `write_synced`, `durable_rename`, `write_file_durable`, `player_save_directory`, `player_save_directory_for`, `close_fd`, `win32_quote_cmdline_arg`, `win32_build_cmdline`, `make_secure_temp_path`, `run_process_stdout_to_file`, `run_process_redirected`, `file_size`, `is_symlink`, `is_directory`, `real_path`, `win32_is_reserved_device_name`, `win32_normalize_canonical_path`, `win32_resolve_confined_path`, `os_resolve_confined_path`, `file_stamp`, `list_directory`, `os_opendir`, `read_at`, `libc_errno`, `last_errno`, `os_sleep_ms`, `os_spawn_thread`, `os_join_thread`, `os_tls_alloc`, `os_tls_free`, `os_tls_get`, `os_tls_set`, `os_mmap_file`, `os_munmap_file`, `os_munmap_file`, `os_virtual_alloc`, `os_virtual_free`, `os_wait_on_address`, `os_wake_address_single`, `os_wake_address_all`, `os_win32_create_file_w`, `os_win32_close_handle`, `read_bytes`, `read_stream`, `write_bytes`, `write_save`, `read_save_count`, `read_save`, `process_status_bytes`, `process_rss_bytes`, `process_peak_rss_bytes`, `udp_open_nonblocking`, `udp_send_ipv4`, `udp_recv_nonblocking`
+- **Functions (89):** `detect_bionic_runtime`, `current_target_os`, `current_target_arch`, `target_os_name`, `target_arch_name`, `target_os_abi_layout`, `current_os_abi_layout`, `sanitize_app_id`, `sandboxed_save_directory`, `sandboxed_asset_directory`, `get_time`, `unix_time_sec`, `env_value`, `env_now`, `env_flag`, `os_yield_thread`, `os_current_thread_id`, `set_signal_action`, `install_quit_signal_handlers`, `quit_signal_received`, `open_path_fd`, `open_read`, `os_open_read`, `os_pread`, `open_write`, `append_bytes`, `make_dirs`, `rename_file`, `remove_file`, `fsync_path`, `parent_directory`, `executable_path`, `executable_dir`, `file_mode`, `write_synced`, `durable_rename`, `write_file_durable`, `player_save_directory`, `player_save_directory_for`, `close_inherited_fds`, `close_fd`, `win32_quote_cmdline_arg`, `win32_build_cmdline`, `make_secure_temp_path`, `run_process_stdout_to_file`, `run_process_redirected`, `file_size`, `is_symlink`, `is_directory`, `real_path`, `win32_is_reserved_device_name`, `win32_normalize_canonical_path`, `win32_resolve_confined_path`, `os_resolve_confined_path`, `file_stamp`, `list_directory`, `os_opendir`, `read_at`, `libc_errno`, `last_errno`, `os_sleep_ms`, `os_spawn_thread`, `os_join_thread`, `os_tls_alloc`, `os_tls_free`, `os_tls_get`, `os_tls_set`, `os_mmap_file`, `os_munmap_file`, `os_munmap_file`, `os_virtual_alloc`, `os_virtual_free`, `os_wait_on_address`, `os_wake_address_single`, `os_wake_address_all`, `os_win32_create_file_w`, `os_win32_close_handle`, `read_bytes`, `read_stream`, `write_bytes`, `write_save`, `read_save_count`, `read_save`, `process_status_bytes`, `process_rss_bytes`, `process_peak_rss_bytes`, `udp_open_nonblocking`, `udp_send_ipv4`, `udp_recv_nonblocking`
 - **Comptimes (30):** `TARGET_OS_LINUX`, `TARGET_OS_WINDOWS`, `TARGET_OS_MACOS`, `TARGET_OS_ANDROID`, `TARGET_OS_IOS`, `TARGET_ARCH_X86_64`, `TARGET_ARCH_AARCH64`, `TARGET_ARCH_WASM32`, `ERRNO_SYM_GLIBC`, `ERRNO_SYM_BIONIC`, `ERRNO_SYM_DARWIN`, `ERRNO_SYM_WIN32`, `VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR`, `VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT`, `QuitSignalHandler`, `DURABLE_OK`, `FAULT_NONE`, `FAULT_SHORT_WRITE`, `FAULT_BEFORE_RENAME`, `EINTR`, `OS_TLS_INVALID_KEY`, `LOCKSTEP_MAGIC`, `JS_EVENT_BUTTON`, `JS_EVENT_AXIS`, `JS_EVENT_INIT`, `GAMEPAD_MAX_AXES`, `GAMEPAD_MAX_BUTTONS`, `ROLLBACK_MAGIC`, `MAX_ROLLBACK_PLAYERS`, `MAX_ROLLBACK_WINDOW`
 
 ### `flint.platform.pulse` ([`src/flint/platform/pulse.mojo`](../src/flint/platform/pulse.mojo))
@@ -2922,7 +2922,7 @@ Cached Deterministic Non-Destructive World-Recipe PCG DAG (`flint.procedural.wor
 
 Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`).
 
-**Stats:** 134 modules (100.0% documented), 356 structs, 3 traits, 1299 functions, 1877 comptimes.
+**Stats:** 134 modules (100.0% documented), 356 structs, 3 traits, 1300 functions, 1877 comptimes.
 
 ### `flint.render.aaa_2dgs` ([`src/flint/render/aaa_2dgs.mojo`](../src/flint/render/aaa_2dgs.mojo))
 Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`).
@@ -3064,7 +3064,7 @@ Milestone 4 (`V15`) & Phase 4 (`V19`):
 ### `flint.render.aaa_raster_fallbacks` ([`src/flint/render/aaa_raster_fallbacks.mojo`](../src/flint/render/aaa_raster_fallbacks.mojo))
 Raster fallbacks for GPUs without ray tracing (`aaa_raster_fallbacks.mojo`).
 - **Structs (5):** `AaaLocalShadowRegion` (1m), `AaaBlendDraw`, `AaaShadowCaster`, `RetiredBlendImage`, `AaaRasterFallbacks` (13m)
-- **Functions (19):** `fallback_active`, `raster_fallback_base_offset`, `gtao_raw_offset`, `ssr_result_offset`, `blend_accum_offset`, `ssr_pyramid_offset`, `raster_fallback_history_words`, `ssr_pyramid_levels`, `gtao_cosine_visibility_cpu`, `gtao_trace_shader`, `gtao_denoise_apply_shader`, `ssr_pyramid_shader`, `ssr_trace_shader`, `ssr_composite_shader`, `local_shadow_depth_vertex_shader`, `blend_mesh_vertex_shader`, `blend_mesh_fragment_shader`, `blend_composite_shader`, `sort_blend_draws_back_to_front`
+- **Functions (20):** `fallback_active`, `raster_fallback_base_offset`, `gtao_raw_offset`, `ssr_result_offset`, `blend_accum_offset`, `ssr_pyramid_offset`, `raster_fallback_history_words`, `screen_space_fallback_active`, `ssr_pyramid_levels`, `gtao_cosine_visibility_cpu`, `gtao_trace_shader`, `gtao_denoise_apply_shader`, `ssr_pyramid_shader`, `ssr_trace_shader`, `ssr_composite_shader`, `local_shadow_depth_vertex_shader`, `blend_mesh_vertex_shader`, `blend_mesh_fragment_shader`, `blend_composite_shader`, `sort_blend_draws_back_to_front`
 - **Comptimes (11):** `AAA_FALLBACK_AUTO`, `AAA_FALLBACK_ON`, `AAA_FALLBACK_OFF`, `AAA_GTAO_SLICES`, `AAA_GTAO_STEPS`, `AAA_SSR_MAX_ITERS`, `AAA_SSR_MAX_LEVELS`, `AAA_SSR_RESULT_WORDS`, `AAA_SKY_Z`, `AAA_OIT_DEFAULT_MAX_TRIS`, `AAA_BLEND_RETIRE_DELAY_FRAMES`
 
 ### `flint.render.aaa_raytracing` ([`src/flint/render/aaa_raytracing.mojo`](../src/flint/render/aaa_raytracing.mojo))

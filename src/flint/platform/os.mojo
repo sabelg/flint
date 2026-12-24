@@ -1165,6 +1165,17 @@ def player_save_directory_for(game_id: String) -> String:
     return player_save_directory() + "/" + name
 
 
+def close_inherited_fds():
+    """Close descriptors above stderr in a forked child before exec."""
+    comptime if CompilationTarget.is_linux():
+        if external_call["close_range", Int32](UInt32(3), UInt32(0xFFFFFFFF), UInt32(0)) == Int32(0):
+            return
+    comptime if CompilationTarget.is_linux() or CompilationTarget.is_macos():
+        var limit = external_call["getdtablesize", Int32]()
+        for fd in range(3, Int(limit)):
+            _ = external_call["close", Int32](Int32(fd))
+
+
 def close_fd(fd: Int):
     if fd >= 0:
         comptime if _IS_WINDOWS:
@@ -1559,8 +1570,7 @@ def run_process_stdout_to_file(
                 _ = external_call["close", Int32](out_fd)
             if null_w_fd > Int32(2):
                 _ = external_call["close", Int32](null_w_fd)
-            comptime if CompilationTarget.is_linux():
-                _ = external_call["close_range", Int32](UInt32(3), UInt32(0xFFFFFFFF), UInt32(0))
+            close_inherited_fds()
             _ = external_call["execv", Int32](arg_buf.unsafe_ptr(), ptrs.unsafe_ptr())
             external_call["_exit", NoneType](Int32(127))
 
@@ -1716,8 +1726,7 @@ def run_process_redirected(
                             _ = external_call["close", Int32](err_null)
                 if out_fd > Int32(2):
                     _ = external_call["close", Int32](out_fd)
-            comptime if CompilationTarget.is_linux():
-                _ = external_call["close_range", Int32](UInt32(3), UInt32(0xFFFFFFFF), UInt32(0))
+            close_inherited_fds()
             _ = external_call["execv", Int32](arg_buf.unsafe_ptr(), ptrs.unsafe_ptr())
             external_call["_exit", NoneType](Int32(127))
 
