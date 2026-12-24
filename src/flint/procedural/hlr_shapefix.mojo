@@ -19,10 +19,17 @@
        signed-volume outward orientation verification.
   3. Commercial Third-Party STEP Compatibility Parser (`import_commercial_step_v6`, `CommercialStepReport`):
      - Built on `StepLexer` & `parse_step_f64` (`flint.procedural.step_ap242`).
-     - Parses OpenCASCADE / FreeCAD / SolidWorks entities:
-       `CONVERSION_BASED_UNIT('INCH', ...)` (`1 in = 25.4 mm = 0.0254 m`), `.MILLI.`, `.METRE.`,
-       `ELLIPSE`, `SURFACE_OF_REVOLUTION`, `SURFACE_OF_LINEAR_EXTRUSION`, `BREP_WITH_VOIDS`,
-       `OPEN_SHELL`, and `MAPPED_ITEM` + `REPRESENTATION_MAP` + `CARTESIAN_TRANSFORMATION_OPERATOR_3D`.
+     - Parses real-world OpenCASCADE 7.x / FreeCAD 1.0 / SolidWorks / NIST CAx-IF AP214 & AP242 idioms:
+       * Complex multi-line combined `BOUNDED_SURFACE` + `B_SPLINE_SURFACE` +
+         `B_SPLINE_SURFACE_WITH_KNOTS` + `RATIONAL_B_SPLINE_SURFACE` + `REPRESENTATION_ITEM` + `SURFACE`.
+       * Complex combined `CONVERSION_BASED_UNIT` + `LENGTH_UNIT` + `NAMED_UNIT` (`INCH` = `0.0254 m`,
+         `FOOT` = `0.3048 m`), `SI_UNIT` (`.MILLI.`, `.METRE.`, etc.) & `GLOBAL_UNIT_ASSIGNED_CONTEXT`.
+       * `ADVANCED_BREP_SHAPE_REPRESENTATION`, `MANIFOLD_SURFACE_SHAPE_REPRESENTATION`,
+         `PCURVE` + `DEFINITIONAL_REPRESENTATION`, `SURFACE_CURVE`, `SEAM_CURVE`,
+         `NEXT_ASSEMBLY_USAGE_OCCURRENCE` + `CONTEXT_DEPENDENT_SHAPE_REPRESENTATION`,
+         `STYLED_ITEM` + `COLOUR_RGB`, `ELLIPSE`, `SURFACE_OF_REVOLUTION`,
+         `SURFACE_OF_LINEAR_EXTRUSION`, `BREP_WITH_VOIDS`, `OPEN_SHELL`, and
+         `MAPPED_ITEM` + `REPRESENTATION_MAP` + `CARTESIAN_TRANSFORMATION_OPERATOR_3D`.
 """
 
 from std.collections import Dict, List
@@ -1587,6 +1594,240 @@ struct CommercialStepMappedInstance(Copyable, Movable):
         self.scale = copy.scale
 
 
+struct CommercialStepRationalSurface(Copyable, Movable):
+    """Parsed complex/combined NURBS (`RATIONAL_B_SPLINE_SURFACE` + `B_SPLINE_SURFACE_WITH_KNOTS`)."""
+
+    var entity_id: Int
+    var name: String
+    var degree_u: Int
+    var degree_v: Int
+    var num_u: Int
+    var num_v: Int
+    var surface_form: String
+    var u_closed: Bool
+    var v_closed: Bool
+    var self_intersect: Bool
+    var u_multiplicities: List[Int]
+    var v_multiplicities: List[Int]
+    var u_knots: List[Float64]
+    var v_knots: List[Float64]
+    var knot_spec: String
+    var control_points: List[Vec3d]
+    var weights: List[Float64]
+    var is_rational: Bool
+    var is_complex: Bool
+
+    def __init__(out self):
+        self.entity_id = 0
+        self.name = ""
+        self.degree_u = 0
+        self.degree_v = 0
+        self.num_u = 0
+        self.num_v = 0
+        self.surface_form = "UNSPECIFIED"
+        self.u_closed = False
+        self.v_closed = False
+        self.self_intersect = False
+        self.u_multiplicities = List[Int]()
+        self.v_multiplicities = List[Int]()
+        self.u_knots = List[Float64]()
+        self.v_knots = List[Float64]()
+        self.knot_spec = "UNSPECIFIED"
+        self.control_points = List[Vec3d]()
+        self.weights = List[Float64]()
+        self.is_rational = False
+        self.is_complex = False
+
+    def __init__(out self, *, copy: Self):
+        self.entity_id = copy.entity_id
+        self.name = copy.name
+        self.degree_u = copy.degree_u
+        self.degree_v = copy.degree_v
+        self.num_u = copy.num_u
+        self.num_v = copy.num_v
+        self.surface_form = copy.surface_form
+        self.u_closed = copy.u_closed
+        self.v_closed = copy.v_closed
+        self.self_intersect = copy.self_intersect
+        self.u_multiplicities = copy.u_multiplicities.copy()
+        self.v_multiplicities = copy.v_multiplicities.copy()
+        self.u_knots = copy.u_knots.copy()
+        self.v_knots = copy.v_knots.copy()
+        self.knot_spec = copy.knot_spec
+        self.control_points = copy.control_points.copy()
+        self.weights = copy.weights.copy()
+        self.is_rational = copy.is_rational
+        self.is_complex = copy.is_complex
+
+
+struct CommercialStepShapeRep(Copyable, Movable):
+    """Parsed `ADVANCED_BREP_SHAPE_REPRESENTATION` or `MANIFOLD_SURFACE_SHAPE_REPRESENTATION`."""
+
+    var entity_id: Int
+    var rep_type: String
+    var name: String
+    var item_refs: List[Int]
+    var context_ref: Int
+    var item_count: Int
+
+    def __init__(out self):
+        self.entity_id = 0
+        self.rep_type = ""
+        self.name = ""
+        self.item_refs = List[Int]()
+        self.context_ref = -1
+        self.item_count = 0
+
+    def __init__(out self, *, copy: Self):
+        self.entity_id = copy.entity_id
+        self.rep_type = copy.rep_type
+        self.name = copy.name
+        self.item_refs = copy.item_refs.copy()
+        self.context_ref = copy.context_ref
+        self.item_count = copy.item_count
+
+
+struct CommercialStepPCurve(Copyable, Movable):
+    """Parsed `PCURVE` + `DEFINITIONAL_REPRESENTATION` 2D parameter-space trim curve."""
+
+    var entity_id: Int
+    var name: String
+    var basis_surface_ref: Int
+    var basis_surface_type: String
+    var def_rep_ref: Int
+    var curve_2d_ref: Int
+    var curve_2d_type: String
+
+    def __init__(out self):
+        self.entity_id = 0
+        self.name = ""
+        self.basis_surface_ref = -1
+        self.basis_surface_type = ""
+        self.def_rep_ref = -1
+        self.curve_2d_ref = -1
+        self.curve_2d_type = ""
+
+    def __init__(out self, *, copy: Self):
+        self.entity_id = copy.entity_id
+        self.name = copy.name
+        self.basis_surface_ref = copy.basis_surface_ref
+        self.basis_surface_type = copy.basis_surface_type
+        self.def_rep_ref = copy.def_rep_ref
+        self.curve_2d_ref = copy.curve_2d_ref
+        self.curve_2d_type = copy.curve_2d_type
+
+
+struct CommercialStepSurfaceCurve(Copyable, Movable):
+    """Parsed `SURFACE_CURVE` or `SEAM_CURVE` binding a 3D curve with associated `PCURVE`s."""
+
+    var entity_id: Int
+    var name: String
+    var is_seam: Bool
+    var curve_3d_ref: Int
+    var curve_3d_type: String
+    var associated_pcurve_refs: List[Int]
+    var master_representation: String
+
+    def __init__(out self):
+        self.entity_id = 0
+        self.name = ""
+        self.is_seam = False
+        self.curve_3d_ref = -1
+        self.curve_3d_type = ""
+        self.associated_pcurve_refs = List[Int]()
+        self.master_representation = ""
+
+    def __init__(out self, *, copy: Self):
+        self.entity_id = copy.entity_id
+        self.name = copy.name
+        self.is_seam = copy.is_seam
+        self.curve_3d_ref = copy.curve_3d_ref
+        self.curve_3d_type = copy.curve_3d_type
+        self.associated_pcurve_refs = copy.associated_pcurve_refs.copy()
+        self.master_representation = copy.master_representation
+
+
+struct CommercialStepAssemblyLink(Copyable, Movable):
+    """Parsed `NEXT_ASSEMBLY_USAGE_OCCURRENCE` + `CONTEXT_DEPENDENT_SHAPE_REPRESENTATION` link."""
+
+    var nauo_entity_id: Int
+    var id_str: String
+    var name: String
+    var relating_pd_ref: Int
+    var related_pd_ref: Int
+    var relating_product_name: String
+    var related_product_name: String
+    var cdsr_entity_id: Int
+    var has_transform: Bool
+    var origin: Vec3d
+    var axis_z: Vec3d
+    var ref_x: Vec3d
+
+    def __init__(out self):
+        self.nauo_entity_id = 0
+        self.id_str = ""
+        self.name = ""
+        self.relating_pd_ref = -1
+        self.related_pd_ref = -1
+        self.relating_product_name = ""
+        self.related_product_name = ""
+        self.cdsr_entity_id = -1
+        self.has_transform = False
+        self.origin = Vec3d(0.0, 0.0, 0.0)
+        self.axis_z = Vec3d(0.0, 0.0, 1.0)
+        self.ref_x = Vec3d(1.0, 0.0, 0.0)
+
+    def __init__(out self, *, copy: Self):
+        self.nauo_entity_id = copy.nauo_entity_id
+        self.id_str = copy.id_str
+        self.name = copy.name
+        self.relating_pd_ref = copy.relating_pd_ref
+        self.related_pd_ref = copy.related_pd_ref
+        self.relating_product_name = copy.relating_product_name
+        self.related_product_name = copy.related_product_name
+        self.cdsr_entity_id = copy.cdsr_entity_id
+        self.has_transform = copy.has_transform
+        self.origin = copy.origin
+        self.axis_z = copy.axis_z
+        self.ref_x = copy.ref_x
+
+
+struct CommercialStepStyledItem(Copyable, Movable):
+    """Parsed `STYLED_ITEM` resolved through presentation style chain to `COLOUR_RGB`."""
+
+    var entity_id: Int
+    var name: String
+    var target_ref: Int
+    var target_type: String
+    var has_rgb: Bool
+    var color_name: String
+    var r: Float64
+    var g: Float64
+    var b: Float64
+
+    def __init__(out self):
+        self.entity_id = 0
+        self.name = ""
+        self.target_ref = -1
+        self.target_type = ""
+        self.has_rgb = False
+        self.color_name = ""
+        self.r = 0.0
+        self.g = 0.0
+        self.b = 0.0
+
+    def __init__(out self, *, copy: Self):
+        self.entity_id = copy.entity_id
+        self.name = copy.name
+        self.target_ref = copy.target_ref
+        self.target_type = copy.target_type
+        self.has_rgb = copy.has_rgb
+        self.color_name = copy.color_name
+        self.r = copy.r
+        self.g = copy.g
+        self.b = copy.b
+
+
 struct CommercialStepReport(Copyable, Movable):
     """Structured parse report from `import_commercial_step_v6`."""
 
@@ -1595,6 +1836,11 @@ struct CommercialStepReport(Copyable, Movable):
     var unit_name: String
     var unit_scale_to_meters: Float64
     var total_entities: Int
+    var complex_rational_surfaces: Int
+    var pcurves: Int
+    var styled_items: Int
+    var nauo_links: Int
+    var cartesian_points: Int
     var entity_counts: Dict[String, Int]
     var ellipses: List[CommercialStepEllipse]
     var revolutions: List[CommercialStepRevolution]
@@ -1602,6 +1848,12 @@ struct CommercialStepReport(Copyable, Movable):
     var breps_with_voids: List[CommercialStepBRepWithVoids]
     var open_shells: List[CommercialStepOpenShell]
     var mapped_instances: List[CommercialStepMappedInstance]
+    var rational_surfaces: List[CommercialStepRationalSurface]
+    var shape_reps: List[CommercialStepShapeRep]
+    var pcurve_list: List[CommercialStepPCurve]
+    var surface_curves: List[CommercialStepSurfaceCurve]
+    var assembly_links: List[CommercialStepAssemblyLink]
+    var styled_item_list: List[CommercialStepStyledItem]
     var warnings: List[String]
 
     def __init__(out self):
@@ -1610,6 +1862,11 @@ struct CommercialStepReport(Copyable, Movable):
         self.unit_name = "METRE"
         self.unit_scale_to_meters = 1.0
         self.total_entities = 0
+        self.complex_rational_surfaces = 0
+        self.pcurves = 0
+        self.styled_items = 0
+        self.nauo_links = 0
+        self.cartesian_points = 0
         self.entity_counts = Dict[String, Int]()
         self.ellipses = List[CommercialStepEllipse]()
         self.revolutions = List[CommercialStepRevolution]()
@@ -1617,6 +1874,12 @@ struct CommercialStepReport(Copyable, Movable):
         self.breps_with_voids = List[CommercialStepBRepWithVoids]()
         self.open_shells = List[CommercialStepOpenShell]()
         self.mapped_instances = List[CommercialStepMappedInstance]()
+        self.rational_surfaces = List[CommercialStepRationalSurface]()
+        self.shape_reps = List[CommercialStepShapeRep]()
+        self.pcurve_list = List[CommercialStepPCurve]()
+        self.surface_curves = List[CommercialStepSurfaceCurve]()
+        self.assembly_links = List[CommercialStepAssemblyLink]()
+        self.styled_item_list = List[CommercialStepStyledItem]()
         self.warnings = List[String]()
 
     def __init__(out self, *, copy: Self):
@@ -1625,6 +1888,11 @@ struct CommercialStepReport(Copyable, Movable):
         self.unit_name = copy.unit_name
         self.unit_scale_to_meters = copy.unit_scale_to_meters
         self.total_entities = copy.total_entities
+        self.complex_rational_surfaces = copy.complex_rational_surfaces
+        self.pcurves = copy.pcurves
+        self.styled_items = copy.styled_items
+        self.nauo_links = copy.nauo_links
+        self.cartesian_points = copy.cartesian_points
         self.entity_counts = copy.entity_counts.copy()
         self.ellipses = copy.ellipses.copy()
         self.revolutions = copy.revolutions.copy()
@@ -1632,6 +1900,12 @@ struct CommercialStepReport(Copyable, Movable):
         self.breps_with_voids = copy.breps_with_voids.copy()
         self.open_shells = copy.open_shells.copy()
         self.mapped_instances = copy.mapped_instances.copy()
+        self.rational_surfaces = copy.rational_surfaces.copy()
+        self.shape_reps = copy.shape_reps.copy()
+        self.pcurve_list = copy.pcurve_list.copy()
+        self.surface_curves = copy.surface_curves.copy()
+        self.assembly_links = copy.assembly_links.copy()
+        self.styled_item_list = copy.styled_item_list.copy()
         self.warnings = copy.warnings.copy()
 
     def get_count(self, entity_type: String) -> Int:
@@ -1738,6 +2012,35 @@ def _step_read_axis1(
     return (origin, axis_dir)
 
 
+def _step_semantic_type(ent: StepEntity) -> String:
+    """Return the most informative semantic entity type for simple or complex STEP entities."""
+    if not ent.is_complex:
+        return ent.type_name
+    if ent.has_sub_type("RATIONAL_B_SPLINE_SURFACE"):
+        return "RATIONAL_B_SPLINE_SURFACE"
+    if ent.has_sub_type("B_SPLINE_SURFACE_WITH_KNOTS"):
+        return "B_SPLINE_SURFACE_WITH_KNOTS"
+    if ent.has_sub_type("B_SPLINE_SURFACE"):
+        return "B_SPLINE_SURFACE"
+    if ent.has_sub_type("RATIONAL_B_SPLINE_CURVE"):
+        return "RATIONAL_B_SPLINE_CURVE"
+    if ent.has_sub_type("B_SPLINE_CURVE_WITH_KNOTS"):
+        return "B_SPLINE_CURVE_WITH_KNOTS"
+    if ent.has_sub_type("B_SPLINE_CURVE"):
+        return "B_SPLINE_CURVE"
+    if ent.has_sub_type("SEAM_CURVE"):
+        return "SEAM_CURVE"
+    if ent.has_sub_type("SURFACE_CURVE"):
+        return "SURFACE_CURVE"
+    if ent.has_sub_type("CONVERSION_BASED_UNIT"):
+        return "CONVERSION_BASED_UNIT"
+    if ent.has_sub_type("SI_UNIT"):
+        return "SI_UNIT"
+    if ent.has_sub_type("REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION"):
+        return "REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION"
+    return ent.type_name
+
+
 def _step_si_length_scale(ent: StepEntity, args: List[Int]) -> Tuple[Bool, String, Float64]:
     """Evaluate `SI_UNIT(prefix, name)` for length units (`.METRE.`)."""
     if len(args) < 2:
@@ -1752,11 +2055,103 @@ def _step_si_length_scale(ent: StepEntity, args: List[Int]) -> Tuple[Bool, Strin
         return (True, "MILLIMETRE", 0.001)
     if pref == "CENTI":
         return (True, "CENTIMETRE", 0.01)
+    if pref == "DECI":
+        return (True, "DECIMETRE", 0.1)
     if pref == "MICRO":
         return (True, "MICROMETRE", 1.0e-6)
+    if pref == "NANO":
+        return (True, "NANOMETRE", 1.0e-9)
     if pref == "KILO":
         return (True, "KILOMETRE", 1000.0)
     return (True, "METRE", 1.0)
+
+
+def _step_product_name_from_pd(
+    entities: List[StepEntity],
+    id_to_idx: Dict[Int, Int],
+    pd_ref: Int,
+) -> String:
+    """Resolve `PRODUCT_DEFINITION` -> `PRODUCT_DEFINITION_FORMATION` -> `PRODUCT` name."""
+    var pd_opt = id_to_idx.get(pd_ref)
+    if not pd_opt:
+        return ""
+    ref pd = entities[pd_opt.value()]
+    var pd_args = pd.find_sub_args("PRODUCT_DEFINITION")
+    if len(pd_args) >= 3:
+        var pdf_ref = pd.get_ref(pd_args[2])
+        var pdf_opt = id_to_idx.get(pdf_ref)
+        if pdf_opt:
+            ref pdf = entities[pdf_opt.value()]
+            var pdf_args = pdf.find_sub_args("PRODUCT_DEFINITION_FORMATION")
+            if len(pdf_args) == 0:
+                pdf_args = pdf.find_sub_args("PRODUCT_DEFINITION_FORMATION_WITH_SPECIFIED_SOURCE")
+            if len(pdf_args) >= 3:
+                var prod_ref = pdf.get_ref(pdf_args[2])
+                var prod_opt = id_to_idx.get(prod_ref)
+                if prod_opt:
+                    ref prod = entities[prod_opt.value()]
+                    var pargs = prod.find_sub_args("PRODUCT")
+                    if len(pargs) >= 2:
+                        var pname = prod.get_str(pargs[1])
+                        if pname.byte_length() > 0:
+                            return pname
+                    if len(pargs) >= 1:
+                        return prod.get_str(pargs[0])
+    if len(pd_args) >= 1:
+        return pd.get_str(pd_args[0])
+    return ""
+
+
+def _step_resolve_styled_color(
+    entities: List[StepEntity],
+    id_to_idx: Dict[Int, Int],
+    ent: StepEntity,
+    styles_node_id: Int,
+) -> Tuple[Bool, String, Float64, Float64, Float64]:
+    """BFS walk from `STYLED_ITEM` styles list through presentation entities to `COLOUR_RGB`."""
+    if styles_node_id < 0 or styles_node_id >= len(ent.nodes):
+        return (False, "", 0.0, 0.0, 0.0)
+    var frontier = List[Int]()
+    if ent.nodes[styles_node_id].kind == STEP_ARG_LIST:
+        var kids = ent.nodes[styles_node_id].children.copy()
+        for ki in range(len(kids)):
+            var r = ent.get_ref(kids[ki])
+            if r >= 0:
+                frontier.append(r)
+    elif ent.nodes[styles_node_id].kind == STEP_ARG_REF:
+        frontier.append(ent.get_ref(styles_node_id))
+
+    var visited = Dict[Int, Bool]()
+    for _depth in range(10):
+        var next_frontier = List[Int]()
+        for fi in range(len(frontier)):
+            var eid = frontier[fi]
+            if visited.get(eid):
+                continue
+            visited[eid] = True
+            var idx_opt = id_to_idx.get(eid)
+            if not idx_opt:
+                continue
+            ref cur = entities[idx_opt.value()]
+            if cur.has_sub_type("COLOUR_RGB"):
+                var cargs = cur.find_sub_args("COLOUR_RGB")
+                if len(cargs) >= 4:
+                    return (
+                        True,
+                        cur.get_str(cargs[0]),
+                        _step_arg_f64(cur, cargs[1]),
+                        _step_arg_f64(cur, cargs[2]),
+                        _step_arg_f64(cur, cargs[3]),
+                    )
+            for ni in range(len(cur.nodes)):
+                if cur.nodes[ni].kind == STEP_ARG_REF:
+                    var nr = cur.nodes[ni].int_val
+                    if nr >= 0 and not visited.get(nr):
+                        next_frontier.append(nr)
+        frontier = next_frontier^
+        if len(frontier) == 0:
+            break
+    return (False, "", 0.0, 0.0, 0.0)
 
 
 def _step_shell_face_count(
@@ -1785,7 +2180,7 @@ def _step_shell_face_count(
 
 
 def import_commercial_step_v6(step_text: String) -> CommercialStepReport:
-    """Parse commercial OpenCASCADE / FreeCAD / SolidWorks STEP files using `StepLexer`."""
+    """Parse commercial OpenCASCADE 7.x / FreeCAD 1.0 / SolidWorks / NIST CAx-IF STEP files."""
     var report = CommercialStepReport()
     if step_text.find("ISO-10303-21").or_else(-1) < 0:
         report.warnings.append("Missing ISO-10303-21 header token")
@@ -1811,8 +2206,13 @@ def import_commercial_step_v6(step_text: String) -> CommercialStepReport:
         else:
             _step_inc_count(report.entity_counts, ent.type_name)
 
-    # Pass 1: Resolve SI length units and CONVERSION_BASED_UNIT (e.g. 'INCH' -> 0.0254 m)
-    var si_scales = Dict[Int, Float64]()
+    report.cartesian_points = report.get_count("CARTESIAN_POINT")
+
+    # Pass 1: Resolve SI length units, complex CONVERSION_BASED_UNITs (`INCH`, `FOOT`, etc.),
+    # and `GLOBAL_UNIT_ASSIGNED_CONTEXT` preferences.
+    var length_unit_scales = Dict[Int, Float64]()
+    var length_unit_names = Dict[Int, String]()
+    var length_unit_is_conv = Dict[Int, Bool]()
     var found_si_length = False
     var si_unit_name = String("METRE")
     var si_unit_scale = 1.0
@@ -1823,7 +2223,9 @@ def import_commercial_step_v6(step_text: String) -> CommercialStepReport:
             var sargs = ent.find_sub_args("SI_UNIT")
             var si_res = _step_si_length_scale(ent, sargs)
             if si_res[0]:
-                si_scales[ent.id] = si_res[2]
+                length_unit_scales[ent.id] = si_res[2]
+                length_unit_names[ent.id] = si_res[1]
+                length_unit_is_conv[ent.id] = False
                 if not found_si_length:
                     found_si_length = True
                     si_unit_name = si_res[1]
@@ -1833,56 +2235,124 @@ def import_commercial_step_v6(step_text: String) -> CommercialStepReport:
     var conv_unit_name = String("")
     var conv_unit_scale = 1.0
 
-    for i in range(len(entities)):
-        ref ent = entities[i]
-        if ent.has_sub_type("CONVERSION_BASED_UNIT"):
+    # Up to 3 passes to resolve chained CONVERSION_BASED_UNIT definitions (e.g. FOOT -> 12 * INCH)
+    for _pass in range(3):
+        for i in range(len(entities)):
+            ref ent = entities[i]
+            if not ent.has_sub_type("CONVERSION_BASED_UNIT"):
+                continue
+            if ent.has_sub_type("PLANE_ANGLE_UNIT") or ent.has_sub_type("SOLID_ANGLE_UNIT"):
+                continue
             var cargs = ent.find_sub_args("CONVERSION_BASED_UNIT")
             var cname = _to_upper_ascii(ent.get_str(cargs[0])) if len(cargs) >= 1 else String("")
             var is_length_conv = (
                 ent.has_sub_type("LENGTH_UNIT")
                 or cname == "INCH"
+                or cname == "INCHES"
                 or cname == "IN"
                 or cname == "FOOT"
+                or cname == "FEET"
                 or cname == "FT"
+                or cname == "YARD"
+                or cname == "YD"
                 or cname == "MILLIMETRE"
+                or cname == "MILLIMETER"
                 or cname == "MM"
             )
             var measure_ref = ent.get_ref(cargs[1]) if len(cargs) >= 2 else -1
             var factor = 0.0
             var base_scale = 1.0
+            var resolved_base = False
             if measure_ref >= 0:
                 var midx_opt = id_to_idx.get(measure_ref)
                 if midx_opt:
                     ref ment = entities[midx_opt.value()]
-                    if (
-                        ment.type_name == "LENGTH_MEASURE_WITH_UNIT"
-                        or ment.type_name == "MEASURE_WITH_UNIT"
-                    ):
-                        if ment.type_name == "LENGTH_MEASURE_WITH_UNIT":
+                    var is_lmwu = ment.has_sub_type("LENGTH_MEASURE_WITH_UNIT")
+                    var is_mwu = ment.has_sub_type("MEASURE_WITH_UNIT")
+                    if is_lmwu or is_mwu:
+                        var margs = ment.find_sub_args(
+                            "LENGTH_MEASURE_WITH_UNIT" if is_lmwu else "MEASURE_WITH_UNIT"
+                        )
+                        if is_lmwu:
                             is_length_conv = True
-                        if len(ment.arg_ids) >= 1:
-                            factor = _step_arg_f64(ment, ment.arg_ids[0])
-                        if len(ment.arg_ids) >= 2:
-                            var uref = ment.get_ref(ment.arg_ids[1])
-                            var b_opt = si_scales.get(uref)
+                        elif len(margs) >= 1:
+                            var mn = margs[0]
+                            if mn >= 0 and mn < len(ment.nodes) and ment.nodes[mn].kind == STEP_ARG_TYPED:
+                                var tname = _to_upper_ascii(ment.nodes[mn].text)
+                                if tname == "LENGTH_MEASURE" or tname == "POSITIVE_LENGTH_MEASURE":
+                                    is_length_conv = True
+                        if len(margs) >= 1:
+                            factor = _step_arg_f64(ment, margs[0])
+                        if len(margs) >= 2:
+                            var uref = ment.get_ref(margs[1])
+                            var b_opt = length_unit_scales.get(uref)
                             if b_opt:
                                 base_scale = b_opt.value()
+                                resolved_base = True
                             elif found_si_length:
                                 base_scale = si_unit_scale
 
             if is_length_conv:
-                found_conv_length = True
-                conv_unit_name = cname if cname.byte_length() > 0 else String("CONVERSION_UNIT")
-                if factor > 0.0:
-                    conv_unit_scale = factor * base_scale
-                elif cname == "INCH" or cname == "IN":
-                    conv_unit_scale = 0.0254
-                elif cname == "FOOT" or cname == "FT":
-                    conv_unit_scale = 0.3048
+                var uname = cname if cname.byte_length() > 0 else String("CONVERSION_UNIT")
+                var us: Float64
+                if factor > 0.0 and (resolved_base or found_si_length):
+                    us = factor * base_scale
+                elif factor > 0.0:
+                    us = factor
+                elif cname == "INCH" or cname == "INCHES" or cname == "IN":
+                    us = 0.0254
+                elif cname == "FOOT" or cname == "FEET" or cname == "FT":
+                    us = 0.3048
+                elif cname == "YARD" or cname == "YD":
+                    us = 0.9144
+                elif cname == "MILLIMETRE" or cname == "MILLIMETER" or cname == "MM":
+                    us = 0.001
                 else:
-                    conv_unit_scale = 1.0
+                    us = 1.0
+                length_unit_scales[ent.id] = us
+                length_unit_names[ent.id] = uname
+                length_unit_is_conv[ent.id] = True
+                found_conv_length = True
+                conv_unit_name = uname
+                conv_unit_scale = us
 
-    if found_conv_length:
+    var found_ctx_conv = False
+    var ctx_conv_name = String("")
+    var ctx_conv_scale = 1.0
+    var found_ctx_si = False
+    var ctx_si_name = String("")
+    var ctx_si_scale = 1.0
+
+    for i in range(len(entities)):
+        ref ent = entities[i]
+        if ent.has_sub_type("GLOBAL_UNIT_ASSIGNED_CONTEXT"):
+            var uargs = ent.find_sub_args("GLOBAL_UNIT_ASSIGNED_CONTEXT")
+            if len(uargs) >= 1:
+                var lid = uargs[0]
+                if lid >= 0 and lid < len(ent.nodes) and ent.nodes[lid].kind == STEP_ARG_LIST:
+                    var kids = ent.nodes[lid].children.copy()
+                    for ki in range(len(kids)):
+                        var uref = ent.get_ref(kids[ki])
+                        var sc_opt = length_unit_scales.get(uref)
+                        if sc_opt:
+                            var un = length_unit_names.get(uref).or_else("METRE")
+                            var is_c = length_unit_is_conv.get(uref).or_else(False)
+                            if is_c and not found_ctx_conv:
+                                found_ctx_conv = True
+                                ctx_conv_name = un
+                                ctx_conv_scale = sc_opt.value()
+                            elif (not is_c) and not found_ctx_si:
+                                found_ctx_si = True
+                                ctx_si_name = un
+                                ctx_si_scale = sc_opt.value()
+
+    if found_ctx_conv:
+        report.unit_name = ctx_conv_name
+        report.unit_scale_to_meters = ctx_conv_scale
+    elif found_ctx_si:
+        report.unit_name = ctx_si_name
+        report.unit_scale_to_meters = ctx_si_scale
+    elif found_conv_length:
         report.unit_name = conv_unit_name
         report.unit_scale_to_meters = conv_unit_scale
     elif found_si_length:
@@ -1894,160 +2364,466 @@ def import_commercial_step_v6(step_text: String) -> CommercialStepReport:
 
     var uscale = report.unit_scale_to_meters
 
-    # Pass 2: Extract commercial geometric, topological, and assembly instancing entities
+    # Index `CONTEXT_DEPENDENT_SHAPE_REPRESENTATION` -> `NEXT_ASSEMBLY_USAGE_OCCURRENCE`
+    var nauo_to_cdsr = Dict[Int, Int]()
+    var cdsr_to_reprel = Dict[Int, Int]()
+    for i in range(len(entities)):
+        ref ent = entities[i]
+        if ent.has_sub_type("CONTEXT_DEPENDENT_SHAPE_REPRESENTATION"):
+            var cargs = ent.find_sub_args("CONTEXT_DEPENDENT_SHAPE_REPRESENTATION")
+            if len(cargs) >= 2:
+                var rep_rel_ref = ent.get_ref(cargs[0])
+                var pds_ref = ent.get_ref(cargs[1])
+                cdsr_to_reprel[ent.id] = rep_rel_ref
+                var pds_opt = id_to_idx.get(pds_ref)
+                if pds_opt:
+                    ref pds = entities[pds_opt.value()]
+                    if pds.has_sub_type("PRODUCT_DEFINITION_SHAPE"):
+                        var pargs = pds.find_sub_args("PRODUCT_DEFINITION_SHAPE")
+                        if len(pargs) >= 3:
+                            var nauo_ref = pds.get_ref(pargs[2])
+                            if nauo_ref >= 0:
+                                nauo_to_cdsr[nauo_ref] = ent.id
+                    elif pds.has_sub_type("NEXT_ASSEMBLY_USAGE_OCCURRENCE"):
+                        nauo_to_cdsr[pds.id] = ent.id
+
+    # Pass 2: Extract commercial geometric, topological, NURBS, styling, and assembly entities
     for i in range(len(entities)):
         ref ent = entities[i]
 
+        # Complex/combined rational B-spline surface:
+        # `#id = ( BOUNDED_SURFACE() B_SPLINE_SURFACE(...) B_SPLINE_SURFACE_WITH_KNOTS(...)
+        #          GEOMETRIC_REPRESENTATION_ITEM() RATIONAL_B_SPLINE_SURFACE(...)
+        #          REPRESENTATION_ITEM('') SURFACE() );`
+        if ent.has_sub_type("RATIONAL_B_SPLINE_SURFACE") and (
+            ent.has_sub_type("B_SPLINE_SURFACE") or ent.has_sub_type("B_SPLINE_SURFACE_WITH_KNOTS")
+        ):
+            var rsurf = CommercialStepRationalSurface()
+            rsurf.entity_id = ent.id
+            rsurf.is_rational = True
+            rsurf.is_complex = ent.is_complex
+            var ri_args = ent.find_sub_args("REPRESENTATION_ITEM")
+            if len(ri_args) >= 1:
+                rsurf.name = ent.get_str(ri_args[0])
+
+            var bs_args = ent.find_sub_args("B_SPLINE_SURFACE")
+            if len(bs_args) >= 3:
+                rsurf.degree_u = ent.get_int(bs_args[0])
+                rsurf.degree_v = ent.get_int(bs_args[1])
+                var cp_lid = bs_args[2]
+                if cp_lid >= 0 and cp_lid < len(ent.nodes) and ent.nodes[cp_lid].kind == STEP_ARG_LIST:
+                    var row_nodes = ent.nodes[cp_lid].children.copy()
+                    rsurf.num_u = len(row_nodes)
+                    for ui in range(rsurf.num_u):
+                        var rid = row_nodes[ui]
+                        if rid >= 0 and rid < len(ent.nodes) and ent.nodes[rid].kind == STEP_ARG_LIST:
+                            var col_nodes = ent.nodes[rid].children.copy()
+                            if ui == 0:
+                                rsurf.num_v = len(col_nodes)
+                            for vi in range(len(col_nodes)):
+                                var pt_ref = ent.get_ref(col_nodes[vi])
+                                rsurf.control_points.append(
+                                    _step_read_vec3d(
+                                        entities, id_to_idx, pt_ref, uscale, Vec3d(0.0, 0.0, 0.0)
+                                    )
+                                )
+                if len(bs_args) >= 4:
+                    rsurf.surface_form = ent.get_str(bs_args[3])
+                if len(bs_args) >= 5:
+                    rsurf.u_closed = ent.get_bool(bs_args[4])
+                if len(bs_args) >= 6:
+                    rsurf.v_closed = ent.get_bool(bs_args[5])
+                if len(bs_args) >= 7:
+                    rsurf.self_intersect = ent.get_bool(bs_args[6])
+
+            var bsk_args = ent.find_sub_args("B_SPLINE_SURFACE_WITH_KNOTS")
+            if len(bsk_args) >= 4:
+                var um_lid = bsk_args[0]
+                var vm_lid = bsk_args[1]
+                var uk_lid = bsk_args[2]
+                var vk_lid = bsk_args[3]
+                if um_lid >= 0 and um_lid < len(ent.nodes) and ent.nodes[um_lid].kind == STEP_ARG_LIST:
+                    var um_nodes = ent.nodes[um_lid].children.copy()
+                    for k in range(len(um_nodes)):
+                        rsurf.u_multiplicities.append(ent.get_int(um_nodes[k]))
+                if vm_lid >= 0 and vm_lid < len(ent.nodes) and ent.nodes[vm_lid].kind == STEP_ARG_LIST:
+                    var vm_nodes = ent.nodes[vm_lid].children.copy()
+                    for k in range(len(vm_nodes)):
+                        rsurf.v_multiplicities.append(ent.get_int(vm_nodes[k]))
+                if uk_lid >= 0 and uk_lid < len(ent.nodes) and ent.nodes[uk_lid].kind == STEP_ARG_LIST:
+                    var uk_nodes = ent.nodes[uk_lid].children.copy()
+                    for k in range(len(uk_nodes)):
+                        rsurf.u_knots.append(_step_arg_f64(ent, uk_nodes[k]))
+                if vk_lid >= 0 and vk_lid < len(ent.nodes) and ent.nodes[vk_lid].kind == STEP_ARG_LIST:
+                    var vk_nodes = ent.nodes[vk_lid].children.copy()
+                    for k in range(len(vk_nodes)):
+                        rsurf.v_knots.append(_step_arg_f64(ent, vk_nodes[k]))
+                if len(bsk_args) >= 5:
+                    rsurf.knot_spec = ent.get_str(bsk_args[4])
+
+            var rat_args = ent.find_sub_args("RATIONAL_B_SPLINE_SURFACE")
+            if len(rat_args) >= 1:
+                var w_lid = rat_args[0]
+                if w_lid >= 0 and w_lid < len(ent.nodes) and ent.nodes[w_lid].kind == STEP_ARG_LIST:
+                    var w_rows = ent.nodes[w_lid].children.copy()
+                    for ui in range(len(w_rows)):
+                        var wrid = w_rows[ui]
+                        if wrid >= 0 and wrid < len(ent.nodes) and ent.nodes[wrid].kind == STEP_ARG_LIST:
+                            var w_cols = ent.nodes[wrid].children.copy()
+                            for vi in range(len(w_cols)):
+                                rsurf.weights.append(_step_arg_f64(ent, w_cols[vi]))
+
+            report.rational_surfaces.append(rsurf^)
+            report.complex_rational_surfaces += 1
+
+        # ADVANCED_BREP_SHAPE_REPRESENTATION / MANIFOLD_SURFACE_SHAPE_REPRESENTATION
+        elif ent.has_sub_type("ADVANCED_BREP_SHAPE_REPRESENTATION") or ent.has_sub_type(
+            "MANIFOLD_SURFACE_SHAPE_REPRESENTATION"
+        ):
+            var is_adv = ent.has_sub_type("ADVANCED_BREP_SHAPE_REPRESENTATION")
+            var rtype = (
+                String("ADVANCED_BREP_SHAPE_REPRESENTATION")
+                if is_adv
+                else String("MANIFOLD_SURFACE_SHAPE_REPRESENTATION")
+            )
+            var sargs = ent.find_sub_args(rtype)
+            var srep = CommercialStepShapeRep()
+            srep.entity_id = ent.id
+            srep.rep_type = rtype
+            if len(sargs) >= 1:
+                srep.name = ent.get_str(sargs[0])
+            if len(sargs) >= 2:
+                var ilid = sargs[1]
+                if ilid >= 0 and ilid < len(ent.nodes) and ent.nodes[ilid].kind == STEP_ARG_LIST:
+                    var kids = ent.nodes[ilid].children.copy()
+                    for ki in range(len(kids)):
+                        var iref = ent.get_ref(kids[ki])
+                        if iref >= 0:
+                            srep.item_refs.append(iref)
+                    srep.item_count = len(srep.item_refs)
+            if len(sargs) >= 3:
+                srep.context_ref = ent.get_ref(sargs[2])
+            report.shape_reps.append(srep^)
+
+        # PCURVE('name', #basis_surface, #definitional_representation)
+        elif ent.has_sub_type("PCURVE"):
+            var pargs = ent.find_sub_args("PCURVE")
+            var pc = CommercialStepPCurve()
+            pc.entity_id = ent.id
+            if len(pargs) >= 3:
+                pc.name = ent.get_str(pargs[0])
+                pc.basis_surface_ref = ent.get_ref(pargs[1])
+                pc.def_rep_ref = ent.get_ref(pargs[2])
+            elif len(pargs) >= 2:
+                var ri_args = ent.find_sub_args("REPRESENTATION_ITEM")
+                if len(ri_args) >= 1:
+                    pc.name = ent.get_str(ri_args[0])
+                pc.basis_surface_ref = ent.get_ref(pargs[0])
+                pc.def_rep_ref = ent.get_ref(pargs[1])
+            var bs_opt = id_to_idx.get(pc.basis_surface_ref)
+            if bs_opt:
+                pc.basis_surface_type = _step_semantic_type(entities[bs_opt.value()])
+            var dr_opt = id_to_idx.get(pc.def_rep_ref)
+            if dr_opt:
+                ref drent = entities[dr_opt.value()]
+                var dr_args = drent.find_sub_args("DEFINITIONAL_REPRESENTATION")
+                if len(dr_args) >= 2:
+                    var ilid = dr_args[1]
+                    if ilid >= 0 and ilid < len(drent.nodes) and drent.nodes[ilid].kind == STEP_ARG_LIST:
+                        var kids = drent.nodes[ilid].children.copy()
+                        if len(kids) > 0:
+                            pc.curve_2d_ref = drent.get_ref(kids[0])
+                            var c2_opt = id_to_idx.get(pc.curve_2d_ref)
+                            if c2_opt:
+                                pc.curve_2d_type = _step_semantic_type(entities[c2_opt.value()])
+            report.pcurve_list.append(pc^)
+            report.pcurves += 1
+
+        # SURFACE_CURVE / SEAM_CURVE
+        elif ent.has_sub_type("SEAM_CURVE") or ent.has_sub_type("SURFACE_CURVE"):
+            var sc = CommercialStepSurfaceCurve()
+            sc.entity_id = ent.id
+            sc.is_seam = ent.has_sub_type("SEAM_CURVE")
+            var sc_args = ent.find_sub_args("SEAM_CURVE" if sc.is_seam else "SURFACE_CURVE")
+            if len(sc_args) == 0 and sc.is_seam:
+                sc_args = ent.find_sub_args("SURFACE_CURVE")
+            if len(sc_args) >= 4:
+                sc.name = ent.get_str(sc_args[0])
+                sc.curve_3d_ref = ent.get_ref(sc_args[1])
+                var alid = sc_args[2]
+                if alid >= 0 and alid < len(ent.nodes) and ent.nodes[alid].kind == STEP_ARG_LIST:
+                    var kids = ent.nodes[alid].children.copy()
+                    for ki in range(len(kids)):
+                        var pref = ent.get_ref(kids[ki])
+                        if pref >= 0:
+                            sc.associated_pcurve_refs.append(pref)
+                sc.master_representation = ent.get_str(sc_args[3])
+            elif len(sc_args) >= 3:
+                var ri_args = ent.find_sub_args("REPRESENTATION_ITEM")
+                if len(ri_args) >= 1:
+                    sc.name = ent.get_str(ri_args[0])
+                sc.curve_3d_ref = ent.get_ref(sc_args[0])
+                var alid = sc_args[1]
+                if alid >= 0 and alid < len(ent.nodes) and ent.nodes[alid].kind == STEP_ARG_LIST:
+                    var kids = ent.nodes[alid].children.copy()
+                    for ki in range(len(kids)):
+                        var pref = ent.get_ref(kids[ki])
+                        if pref >= 0:
+                            sc.associated_pcurve_refs.append(pref)
+                sc.master_representation = ent.get_str(sc_args[2])
+            var c3_opt = id_to_idx.get(sc.curve_3d_ref)
+            if c3_opt:
+                sc.curve_3d_type = _step_semantic_type(entities[c3_opt.value()])
+            report.surface_curves.append(sc^)
+
+        # NEXT_ASSEMBLY_USAGE_OCCURRENCE + linked CONTEXT_DEPENDENT_SHAPE_REPRESENTATION
+        elif ent.has_sub_type("NEXT_ASSEMBLY_USAGE_OCCURRENCE"):
+            var nargs = ent.find_sub_args("NEXT_ASSEMBLY_USAGE_OCCURRENCE")
+            var alink = CommercialStepAssemblyLink()
+            alink.nauo_entity_id = ent.id
+            if len(nargs) >= 1:
+                alink.id_str = ent.get_str(nargs[0])
+            if len(nargs) >= 2:
+                alink.name = ent.get_str(nargs[1])
+            if len(nargs) >= 5:
+                alink.relating_pd_ref = ent.get_ref(nargs[3])
+                alink.related_pd_ref = ent.get_ref(nargs[4])
+                alink.relating_product_name = _step_product_name_from_pd(
+                    entities, id_to_idx, alink.relating_pd_ref
+                )
+                alink.related_product_name = _step_product_name_from_pd(
+                    entities, id_to_idx, alink.related_pd_ref
+                )
+            var cdsr_opt = nauo_to_cdsr.get(ent.id)
+            if cdsr_opt:
+                alink.cdsr_entity_id = cdsr_opt.value()
+                var rr_ref_opt = cdsr_to_reprel.get(alink.cdsr_entity_id)
+                if rr_ref_opt:
+                    var rr_idx_opt = id_to_idx.get(rr_ref_opt.value())
+                    if rr_idx_opt:
+                        ref rrent = entities[rr_idx_opt.value()]
+                        var rrwt_args = rrent.find_sub_args("REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION")
+                        var idt_ref = -1
+                        if len(rrwt_args) >= 5:
+                            idt_ref = rrent.get_ref(rrwt_args[4])
+                        elif len(rrwt_args) >= 1:
+                            idt_ref = rrent.get_ref(rrwt_args[0])
+                        if idt_ref >= 0:
+                            var idt_idx_opt = id_to_idx.get(idt_ref)
+                            if idt_idx_opt:
+                                ref idtent = entities[idt_idx_opt.value()]
+                                var idt_args = idtent.find_sub_args("ITEM_DEFINED_TRANSFORMATION")
+                                if len(idt_args) >= 4:
+                                    var tgt_ax_ref = idtent.get_ref(idt_args[3])
+                                    if tgt_ax_ref < 0:
+                                        tgt_ax_ref = idtent.get_ref(idt_args[2])
+                                    if tgt_ax_ref >= 0:
+                                        var ax = _step_read_axis2(entities, id_to_idx, tgt_ax_ref, uscale)
+                                        alink.origin = ax[0]
+                                        alink.axis_z = ax[1]
+                                        alink.ref_x = ax[2]
+                                        alink.has_transform = True
+            report.assembly_links.append(alink^)
+            report.nauo_links += 1
+
+        # STYLED_ITEM / OVER_RIDING_STYLED_ITEM -> COLOUR_RGB
+        elif ent.has_sub_type("STYLED_ITEM") or ent.has_sub_type("OVER_RIDING_STYLED_ITEM"):
+            var is_over = ent.has_sub_type("OVER_RIDING_STYLED_ITEM")
+            var st_args = ent.find_sub_args("OVER_RIDING_STYLED_ITEM" if is_over else "STYLED_ITEM")
+            var si = CommercialStepStyledItem()
+            si.entity_id = ent.id
+            var styles_nd = -1
+            if len(st_args) >= 3:
+                si.name = ent.get_str(st_args[0])
+                styles_nd = st_args[1]
+                si.target_ref = ent.get_ref(st_args[2])
+            elif len(st_args) >= 2:
+                var ri_args = ent.find_sub_args("REPRESENTATION_ITEM")
+                if len(ri_args) >= 1:
+                    si.name = ent.get_str(ri_args[0])
+                styles_nd = st_args[0]
+                si.target_ref = ent.get_ref(st_args[1])
+            var tgt_opt = id_to_idx.get(si.target_ref)
+            if tgt_opt:
+                si.target_type = _step_semantic_type(entities[tgt_opt.value()])
+            var col = _step_resolve_styled_color(entities, id_to_idx, ent, styles_nd)
+            si.has_rgb = col[0]
+            si.color_name = col[1]
+            si.r = col[2]
+            si.g = col[3]
+            si.b = col[4]
+            report.styled_item_list.append(si^)
+            report.styled_items += 1
+
         # ELLIPSE('name', #axis2_placement_3d, semi_axis_1, semi_axis_2)
-        if ent.type_name == "ELLIPSE" and len(ent.arg_ids) >= 4:
-            var ell = CommercialStepEllipse()
-            ell.entity_id = ent.id
-            ell.name = ent.get_str(ent.arg_ids[0])
-            var ax = _step_read_axis2(entities, id_to_idx, ent.get_ref(ent.arg_ids[1]), uscale)
-            ell.center = ax[0]
-            ell.axis = ax[1]
-            ell.ref_dir = ax[2]
-            ell.semi_axis_1 = _step_arg_f64(ent, ent.arg_ids[2]) * uscale
-            ell.semi_axis_2 = _step_arg_f64(ent, ent.arg_ids[3]) * uscale
-            report.ellipses.append(ell^)
+        elif ent.has_sub_type("ELLIPSE"):
+            var eargs = ent.find_sub_args("ELLIPSE")
+            if len(eargs) >= 4:
+                var ell = CommercialStepEllipse()
+                ell.entity_id = ent.id
+                ell.name = ent.get_str(eargs[0])
+                var ax = _step_read_axis2(entities, id_to_idx, ent.get_ref(eargs[1]), uscale)
+                ell.center = ax[0]
+                ell.axis = ax[1]
+                ell.ref_dir = ax[2]
+                ell.semi_axis_1 = _step_arg_f64(ent, eargs[2]) * uscale
+                ell.semi_axis_2 = _step_arg_f64(ent, eargs[3]) * uscale
+                report.ellipses.append(ell^)
 
         # SURFACE_OF_REVOLUTION('name', #swept_curve, #axis1_placement)
-        elif ent.type_name == "SURFACE_OF_REVOLUTION" and len(ent.arg_ids) >= 3:
-            var rev = CommercialStepRevolution()
-            rev.entity_id = ent.id
-            rev.name = ent.get_str(ent.arg_ids[0])
-            rev.swept_curve_ref = ent.get_ref(ent.arg_ids[1])
-            var cidx_opt = id_to_idx.get(rev.swept_curve_ref)
-            if cidx_opt:
-                rev.swept_curve_type = entities[cidx_opt.value()].type_name
-            var ax1 = _step_read_axis1(entities, id_to_idx, ent.get_ref(ent.arg_ids[2]), uscale)
-            rev.axis_origin = ax1[0]
-            rev.axis_dir = ax1[1]
-            report.revolutions.append(rev^)
+        elif ent.has_sub_type("SURFACE_OF_REVOLUTION"):
+            var rargs = ent.find_sub_args("SURFACE_OF_REVOLUTION")
+            if len(rargs) >= 3:
+                var rev = CommercialStepRevolution()
+                rev.entity_id = ent.id
+                rev.name = ent.get_str(rargs[0])
+                rev.swept_curve_ref = ent.get_ref(rargs[1])
+                var cidx_opt = id_to_idx.get(rev.swept_curve_ref)
+                if cidx_opt:
+                    rev.swept_curve_type = _step_semantic_type(entities[cidx_opt.value()])
+                var ax1 = _step_read_axis1(entities, id_to_idx, ent.get_ref(rargs[2]), uscale)
+                rev.axis_origin = ax1[0]
+                rev.axis_dir = ax1[1]
+                report.revolutions.append(rev^)
 
         # SURFACE_OF_LINEAR_EXTRUSION('name', #swept_curve, #vector)
-        elif ent.type_name == "SURFACE_OF_LINEAR_EXTRUSION" and len(ent.arg_ids) >= 3:
-            var ext = CommercialStepLinearExtrusion()
-            ext.entity_id = ent.id
-            ext.name = ent.get_str(ent.arg_ids[0])
-            ext.swept_curve_ref = ent.get_ref(ent.arg_ids[1])
-            var cidx_opt = id_to_idx.get(ext.swept_curve_ref)
-            if cidx_opt:
-                ext.swept_curve_type = entities[cidx_opt.value()].type_name
-            var vec_ref = ent.get_ref(ent.arg_ids[2])
-            var vidx_opt = id_to_idx.get(vec_ref)
-            if vidx_opt:
-                ref vent = entities[vidx_opt.value()]
-                if len(vent.arg_ids) >= 3:
-                    var dref = vent.get_ref(vent.arg_ids[1])
-                    ext.extrusion_dir = _norm_f64(
-                        _step_read_vec3d(entities, id_to_idx, dref, 1.0, Vec3d(0.0, 0.0, 1.0))
-                    )
-                    ext.extrusion_length = _step_arg_f64(vent, vent.arg_ids[2]) * uscale
-            report.linear_extrusions.append(ext^)
+        elif ent.has_sub_type("SURFACE_OF_LINEAR_EXTRUSION"):
+            var xargs = ent.find_sub_args("SURFACE_OF_LINEAR_EXTRUSION")
+            if len(xargs) >= 3:
+                var ext = CommercialStepLinearExtrusion()
+                ext.entity_id = ent.id
+                ext.name = ent.get_str(xargs[0])
+                ext.swept_curve_ref = ent.get_ref(xargs[1])
+                var cidx_opt = id_to_idx.get(ext.swept_curve_ref)
+                if cidx_opt:
+                    ext.swept_curve_type = _step_semantic_type(entities[cidx_opt.value()])
+                var vec_ref = ent.get_ref(xargs[2])
+                var vidx_opt = id_to_idx.get(vec_ref)
+                if vidx_opt:
+                    ref vent = entities[vidx_opt.value()]
+                    var vargs = vent.find_sub_args("VECTOR")
+                    if len(vargs) >= 3:
+                        var dref = vent.get_ref(vargs[1])
+                        ext.extrusion_dir = _norm_f64(
+                            _step_read_vec3d(entities, id_to_idx, dref, 1.0, Vec3d(0.0, 0.0, 1.0))
+                        )
+                        ext.extrusion_length = _step_arg_f64(vent, vargs[2]) * uscale
+                report.linear_extrusions.append(ext^)
 
         # BREP_WITH_VOIDS('name', #outer_closed_shell, (#void_1, #void_2, ...))
-        elif ent.type_name == "BREP_WITH_VOIDS" and len(ent.arg_ids) >= 3:
-            var bwv = CommercialStepBRepWithVoids()
-            bwv.entity_id = ent.id
-            bwv.name = ent.get_str(ent.arg_ids[0])
-            bwv.outer_shell_ref = ent.get_ref(ent.arg_ids[1])
-            bwv.outer_face_count = _step_shell_face_count(entities, id_to_idx, bwv.outer_shell_ref)
-            var vlist_id = ent.arg_ids[2]
-            if vlist_id >= 0 and vlist_id < len(ent.nodes) and ent.nodes[vlist_id].kind == STEP_ARG_LIST:
-                var kids = ent.nodes[vlist_id].children.copy()
-                for ki in range(len(kids)):
-                    var vref = ent.get_ref(kids[ki])
-                    if vref >= 0:
-                        bwv.void_shell_refs.append(vref)
-                        bwv.total_void_face_count += _step_shell_face_count(entities, id_to_idx, vref)
-                bwv.void_count = len(bwv.void_shell_refs)
-            report.breps_with_voids.append(bwv^)
+        elif ent.has_sub_type("BREP_WITH_VOIDS"):
+            var bargs = ent.find_sub_args("BREP_WITH_VOIDS")
+            if len(bargs) >= 3:
+                var bwv = CommercialStepBRepWithVoids()
+                bwv.entity_id = ent.id
+                bwv.name = ent.get_str(bargs[0])
+                bwv.outer_shell_ref = ent.get_ref(bargs[1])
+                bwv.outer_face_count = _step_shell_face_count(entities, id_to_idx, bwv.outer_shell_ref)
+                var vlist_id = bargs[2]
+                if vlist_id >= 0 and vlist_id < len(ent.nodes) and ent.nodes[vlist_id].kind == STEP_ARG_LIST:
+                    var kids = ent.nodes[vlist_id].children.copy()
+                    for ki in range(len(kids)):
+                        var vref = ent.get_ref(kids[ki])
+                        if vref >= 0:
+                            bwv.void_shell_refs.append(vref)
+                            bwv.total_void_face_count += _step_shell_face_count(entities, id_to_idx, vref)
+                    bwv.void_count = len(bwv.void_shell_refs)
+                report.breps_with_voids.append(bwv^)
 
         # OPEN_SHELL('name', (#face1, #face2, ...))
-        elif ent.type_name == "OPEN_SHELL" and len(ent.arg_ids) >= 2:
-            var osh = CommercialStepOpenShell()
-            osh.entity_id = ent.id
-            osh.name = ent.get_str(ent.arg_ids[0])
-            var flist_id = ent.arg_ids[1]
-            if flist_id >= 0 and flist_id < len(ent.nodes) and ent.nodes[flist_id].kind == STEP_ARG_LIST:
-                var kids = ent.nodes[flist_id].children.copy()
-                for ki in range(len(kids)):
-                    var fref = ent.get_ref(kids[ki])
-                    if fref >= 0:
-                        osh.face_refs.append(fref)
-                osh.face_count = len(osh.face_refs)
-            report.open_shells.append(osh^)
+        elif ent.has_sub_type("OPEN_SHELL"):
+            var oargs = ent.find_sub_args("OPEN_SHELL")
+            if len(oargs) >= 2:
+                var osh = CommercialStepOpenShell()
+                osh.entity_id = ent.id
+                osh.name = ent.get_str(oargs[0])
+                var flist_id = oargs[1]
+                if flist_id >= 0 and flist_id < len(ent.nodes) and ent.nodes[flist_id].kind == STEP_ARG_LIST:
+                    var kids = ent.nodes[flist_id].children.copy()
+                    for ki in range(len(kids)):
+                        var fref = ent.get_ref(kids[ki])
+                        if fref >= 0:
+                            osh.face_refs.append(fref)
+                    osh.face_count = len(osh.face_refs)
+                report.open_shells.append(osh^)
 
         # MAPPED_ITEM('name', #representation_map, #target_xform_or_axis2)
-        elif ent.type_name == "MAPPED_ITEM" and len(ent.arg_ids) >= 3:
-            var inst = CommercialStepMappedInstance()
-            inst.entity_id = ent.id
-            inst.name = ent.get_str(ent.arg_ids[0])
-            inst.rep_map_ref = ent.get_ref(ent.arg_ids[1])
-            inst.target_ref = ent.get_ref(ent.arg_ids[2])
+        elif ent.has_sub_type("MAPPED_ITEM"):
+            var margs = ent.find_sub_args("MAPPED_ITEM")
+            if len(margs) >= 3:
+                var inst = CommercialStepMappedInstance()
+                inst.entity_id = ent.id
+                inst.name = ent.get_str(margs[0])
+                inst.rep_map_ref = ent.get_ref(margs[1])
+                inst.target_ref = ent.get_ref(margs[2])
 
-            # Resolve REPRESENTATION_MAP(#mapping_origin, #mapped_representation)
-            var rmidx_opt = id_to_idx.get(inst.rep_map_ref)
-            if rmidx_opt:
-                ref rment = entities[rmidx_opt.value()]
-                if rment.type_name == "REPRESENTATION_MAP" and len(rment.arg_ids) >= 2:
-                    inst.mapped_rep_ref = rment.get_ref(rment.arg_ids[1])
-                    var mrep_opt = id_to_idx.get(inst.mapped_rep_ref)
-                    if mrep_opt:
-                        ref mrep = entities[mrep_opt.value()]
-                        if len(mrep.arg_ids) >= 1:
-                            inst.mapped_rep_name = mrep.get_str(mrep.arg_ids[0])
+                # Resolve REPRESENTATION_MAP(#mapping_origin, #mapped_representation)
+                var rmidx_opt = id_to_idx.get(inst.rep_map_ref)
+                if rmidx_opt:
+                    ref rment = entities[rmidx_opt.value()]
+                    var rmargs = rment.find_sub_args("REPRESENTATION_MAP")
+                    if len(rmargs) >= 2:
+                        inst.mapped_rep_ref = rment.get_ref(rmargs[1])
+                        var mrep_opt = id_to_idx.get(inst.mapped_rep_ref)
+                        if mrep_opt:
+                            ref mrep = entities[mrep_opt.value()]
+                            if len(mrep.arg_ids) >= 1:
+                                inst.mapped_rep_name = mrep.get_str(mrep.arg_ids[0])
 
-            # Resolve CARTESIAN_TRANSFORMATION_OPERATOR_3D or AXIS2_PLACEMENT_3D target
-            var tidx_opt = id_to_idx.get(inst.target_ref)
-            if tidx_opt:
-                ref tent = entities[tidx_opt.value()]
-                if (
-                    tent.type_name == "CARTESIAN_TRANSFORMATION_OPERATOR_3D"
-                    or tent.type_name == "CARTESIAN_TRANSFORMATION_OPERATOR"
-                ):
-                    # (name, description, axis1, axis2, local_origin, scale, [axis3])
-                    if len(tent.arg_ids) >= 3:
-                        var ax1_ref = tent.get_ref(tent.arg_ids[2])
-                        if ax1_ref >= 0:
-                            inst.axis_x = _norm_f64(
-                                _step_read_vec3d(entities, id_to_idx, ax1_ref, 1.0, inst.axis_x)
-                            )
-                    if len(tent.arg_ids) >= 4:
-                        var ax2_ref = tent.get_ref(tent.arg_ids[3])
-                        if ax2_ref >= 0:
-                            inst.axis_y = _norm_f64(
-                                _step_read_vec3d(entities, id_to_idx, ax2_ref, 1.0, inst.axis_y)
-                            )
-                    if len(tent.arg_ids) >= 5:
-                        var org_ref = tent.get_ref(tent.arg_ids[4])
-                        if org_ref >= 0:
-                            inst.origin = _step_read_vec3d(entities, id_to_idx, org_ref, uscale, inst.origin)
-                    if len(tent.arg_ids) >= 6:
-                        var sc_nd = tent.arg_ids[5]
-                        if tent.nodes[sc_nd].kind == STEP_ARG_FLOAT or tent.nodes[sc_nd].kind == STEP_ARG_INT:
-                            var sc = _step_arg_f64(tent, sc_nd)
-                            if sc > 0.0:
-                                inst.scale = sc
-                    if len(tent.arg_ids) >= 7:
-                        var ax3_ref = tent.get_ref(tent.arg_ids[6])
-                        if ax3_ref >= 0:
-                            inst.axis_z = _norm_f64(
-                                _step_read_vec3d(entities, id_to_idx, ax3_ref, 1.0, inst.axis_z)
-                            )
+                # Resolve CARTESIAN_TRANSFORMATION_OPERATOR_3D or AXIS2_PLACEMENT_3D target
+                var tidx_opt = id_to_idx.get(inst.target_ref)
+                if tidx_opt:
+                    ref tent = entities[tidx_opt.value()]
+                    if (
+                        tent.has_sub_type("CARTESIAN_TRANSFORMATION_OPERATOR_3D")
+                        or tent.has_sub_type("CARTESIAN_TRANSFORMATION_OPERATOR")
+                    ):
+                        var targs = tent.find_sub_args(
+                            "CARTESIAN_TRANSFORMATION_OPERATOR_3D"
+                            if tent.has_sub_type("CARTESIAN_TRANSFORMATION_OPERATOR_3D")
+                            else "CARTESIAN_TRANSFORMATION_OPERATOR"
+                        )
+                        # (name, description, axis1, axis2, local_origin, scale, [axis3])
+                        if len(targs) >= 3:
+                            var ax1_ref = tent.get_ref(targs[2])
+                            if ax1_ref >= 0:
+                                inst.axis_x = _norm_f64(
+                                    _step_read_vec3d(entities, id_to_idx, ax1_ref, 1.0, inst.axis_x)
+                                )
+                        if len(targs) >= 4:
+                            var ax2_ref = tent.get_ref(targs[3])
+                            if ax2_ref >= 0:
+                                inst.axis_y = _norm_f64(
+                                    _step_read_vec3d(entities, id_to_idx, ax2_ref, 1.0, inst.axis_y)
+                                )
+                        if len(targs) >= 5:
+                            var org_ref = tent.get_ref(targs[4])
+                            if org_ref >= 0:
+                                inst.origin = _step_read_vec3d(entities, id_to_idx, org_ref, uscale, inst.origin)
+                        if len(targs) >= 6:
+                            var sc_nd = targs[5]
+                            if tent.nodes[sc_nd].kind == STEP_ARG_FLOAT or tent.nodes[sc_nd].kind == STEP_ARG_INT:
+                                var sc = _step_arg_f64(tent, sc_nd)
+                                if sc > 0.0:
+                                    inst.scale = sc
+                        if len(targs) >= 7:
+                            var ax3_ref = tent.get_ref(targs[6])
+                            if ax3_ref >= 0:
+                                inst.axis_z = _norm_f64(
+                                    _step_read_vec3d(entities, id_to_idx, ax3_ref, 1.0, inst.axis_z)
+                                )
+                            else:
+                                inst.axis_z = _norm_f64(inst.axis_x.cross(inst.axis_y))
                         else:
                             inst.axis_z = _norm_f64(inst.axis_x.cross(inst.axis_y))
-                    else:
-                        inst.axis_z = _norm_f64(inst.axis_x.cross(inst.axis_y))
-                elif tent.type_name == "AXIS2_PLACEMENT_3D":
-                    var ax = _step_read_axis2(entities, id_to_idx, inst.target_ref, uscale)
-                    inst.origin = ax[0]
-                    inst.axis_z = ax[1]
-                    inst.axis_x = ax[2]
-                    inst.axis_y = _norm_f64(inst.axis_z.cross(inst.axis_x))
+                    elif tent.has_sub_type("AXIS2_PLACEMENT_3D"):
+                        var ax = _step_read_axis2(entities, id_to_idx, inst.target_ref, uscale)
+                        inst.origin = ax[0]
+                        inst.axis_z = ax[1]
+                        inst.axis_x = ax[2]
+                        inst.axis_y = _norm_f64(inst.axis_z.cross(inst.axis_x))
 
-            report.mapped_instances.append(inst^)
+                report.mapped_instances.append(inst^)
 
     report.ok = True
     return report^

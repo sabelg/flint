@@ -221,7 +221,6 @@
       </div>
 
       <div class="preset-bar">
-        <label for="preset-select" style="color:var(--muted);font-size:11px;font-weight:600;">Part:</label>
         <select id="preset-select" style="background:var(--card);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:5px 8px;font:600 11px/1 Inter,system-ui,sans-serif;cursor:pointer;">
           <option value="0">01 · Steel Flange Plate</option>
           <option value="1">02 · build123d Bracket</option>
@@ -233,6 +232,8 @@
           <option value="7">08 · Trimmed NURBS + SSI</option>
           <option value="8">09 · Custom AST Script (Live)</option>
         </select>
+        <button id="btn-upload-step" style="border-color:rgba(52,211,153,0.45);color:var(--accent-2);">Import .STEP</button>
+        <input id="step-file-input" type="file" accept=".step,.stp,.STEP,.STP" hidden />
       </div>
     </header>
 
@@ -280,6 +281,18 @@
           <label>Mating Gap</label>
           <input type="range" id="sl-gap" min="-6" max="20" step="0.5" value="0" />
           <span class="val" id="val-gap">0.0 mm</span>
+        </div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:5px;margin-top:7px;padding-top:6px;border-top:1px solid rgba(34,50,76,0.7);">
+          <span style="font-size:10px;color:var(--muted);font-weight:600;">FeatureTree:</span>
+          <div style="display:flex;gap:3px;">
+            <button class="ft-btn" data-fstep="1" style="padding:3px 6px;font-size:10px;">1</button>
+            <button class="ft-btn" data-fstep="2" style="padding:3px 6px;font-size:10px;">2</button>
+            <button class="ft-btn" data-fstep="3" style="padding:3px 6px;font-size:10px;">3</button>
+            <button class="ft-btn active" data-fstep="4" style="padding:3px 6px;font-size:10px;">4</button>
+          </div>
+          <label style="display:flex;align-items:center;gap:4px;font-size:10px;color:var(--muted);cursor:pointer;">
+            <input type="checkbox" id="chk-draft" /> Draft 5°
+          </label>
         </div>
       </div>
 

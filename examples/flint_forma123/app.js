@@ -3,7 +3,7 @@
 
 import { FormaWebGpuRenderer } from "./forma_webgpu.js";
 
-const MAX_PARTS = 8;
+const MAX_PARTS = 16;
 const CONTACT_NAMES = ["INTERSECTING", "CONTACT", "NEAR_GAP", "DISJOINT"];
 const CONTACT_CLASS = ["badge-err", "badge-ok", "badge-warn", "badge-dim"];
 
@@ -171,20 +171,20 @@ part = TrimmedFace(surf, outer_pcurve=pcurve_uv).thicken(14)`,
     id: 8,
     name: "Custom AST Program",
     material: "Multi-Part Custom Script (Live AST)",
-    parts: ["Base Plate", "Copper Loft", "Top Collar", "Hex Fasteners"],
+    parts: ["Base Plate", "Copper Loft", "Top Collar", "Hex Nut #1", "Hex Nut #2", "Hex Nut #3", "Hex Nut #4", "Hex Nut #5", "Hex Nut #6"],
     labels: ["Scale X/Z", "Height Sc", "Bore Sc", "Pattern N"],
     defaults: { p0: 1.0, p1: 1.0, p2: 1.0, p3: 6, yCut: 0.50, gap: 0.0 },
     formaCode: (p) =>
 `# Live AST Compiler — edit ANY dims, ops, materials or add lines!
-base = plate(${(340*p.p0).toFixed(0)}, ${(240*p.p0).toFixed(0)}, ${(34*p.p1).toFixed(0)}, bore=${(46*p.p2).toFixed(0)}) | mat("steel")
-duct = loft(95, 62, ${(110*p.p1).toFixed(0)}) | on(base, gap=${p.gap.toFixed(1)}) | mat("copper")
-cap  = cyl(78, ${(26*p.p1).toFixed(0)}, bore=${(48*p.p2).toFixed(0)}) | on(duct) | mat("titanium")
-nuts = hex(20, 22) | pattern_radial(${p.p3}, r=112, y=34) | mat("brass")`,
+base = plate(${(380*p.p0).toFixed(0)}, ${(320*p.p0).toFixed(0)}, ${(34*p.p1).toFixed(0)}, bore=${(44*p.p2).toFixed(0)}) | mat("steel")
+duct = loft(78, 56, ${(110*p.p1).toFixed(0)}) | on(base, gap=${p.gap.toFixed(1)}) | mat("copper")
+cap  = cyl(72, ${(26*p.p1).toFixed(0)}, bore=${(44*p.p2).toFixed(0)}) | on(duct) | mat("titanium")
+nuts = hex(18, 22) | pattern_radial(${p.p3}, r=138, y=34) | mat("brass")`,
     b123Code: (p) =>
 `# Live build123d AST — edit dimensions or add Box/Cylinder/Hex lines!
-base = plate(${(340*p.p0).toFixed(0)}, ${(240*p.p0).toFixed(0)}, ${(34*p.p1).toFixed(0)}, bore=${(46*p.p2).toFixed(0)}) | mat("steel")
+base = plate(${(380*p.p0).toFixed(0)}, ${(320*p.p0).toFixed(0)}, ${(34*p.p1).toFixed(0)}, bore=${(44*p.p2).toFixed(0)}) | mat("steel")
 hub  = Cylinder(74, ${(90*p.p1).toFixed(0)}, bore=${(44*p.p2).toFixed(0)}) | on(base, gap=${p.gap.toFixed(1)}) | mat("teal")
-bolts = hex(20, 24) | pattern_radial(${p.p3}, r=112, y=34) | mat("brass")`,
+bolts = hex(18, 24) | pattern_radial(${p.p3}, r=138, y=34) | mat("brass")`,
   },
 ];
 
@@ -327,7 +327,7 @@ class FlintForma123App {
       let cx = atM ? parseFloat(atM[1]) * sc : 0.0;
       let cy = atM && atM[3] !== undefined ? parseFloat(atM[2]) * sc : 0.0;
       let cz = atM ? parseFloat(atM[3] !== undefined ? atM[3] : atM[2]) * sc : 0.0;
-      const boreM = line.match(/bore\s*=\s*(\d+(?:\.\d+)?)/i);
+      const boreM = line.match(/bore\s*=\s*(\d+(?:\.\d+)?)/i) || line.match(/cut\(\s*(?:cyl|Cylinder)\(\s*(\d+(?:\.\d+)?)/i);
       const rBore = boreM ? parseFloat(boreM[1]) * sc : 0.0;
 
       let baseOp = null;
@@ -340,6 +340,9 @@ class FlintForma123App {
 
       if (plateM) {
         baseOp = [4, cx, cy, cz, parseFloat(plateM[1]) * sc, parseFloat(plateM[2]) * sc, parseFloat(plateM[3]) * sc, rBore, ...mat, pid, onPrev, gapMm];
+      } else if (boxM && rBore > 0.01) {
+        // `box(...) | cut(cyl(r))` -> watertight bored plate!
+        baseOp = [4, cx, cy, cz, parseFloat(boxM[1]) * sc, parseFloat(boxM[2]) * sc, parseFloat(boxM[3]) * sc, rBore, ...mat, pid, onPrev, gapMm];
       } else if (boxM) {
         baseOp = [1, cx, cy, cz, parseFloat(boxM[1]) * sc, parseFloat(boxM[3]) * sc, parseFloat(boxM[2]) * sc, 0, ...mat, pid, onPrev, gapMm];
       } else if (cylM) {
@@ -364,14 +367,14 @@ class FlintForma123App {
           opCopy[1] = Math.cos(ang) * rad;
           opCopy[2] = py;
           opCopy[3] = Math.sin(ang) * rad;
-          opCopy[13] = Math.min(7, pid + (k % 2));
+          opCopy[13] = Math.min(MAX_PARTS - 1, pid + k);
           opCopy[14] = 0;
           ops.push(opCopy);
         }
-        pid = Math.min(7, pid + 2);
+        pid = Math.min(MAX_PARTS - 1, pid + n);
       } else {
         ops.push(baseOp);
-        pid = Math.min(7, pid + 1);
+        pid = Math.min(MAX_PARTS - 1, pid + 1);
       }
     }
     return ops.slice(0, 32);
@@ -669,29 +672,8 @@ class FlintForma123App {
     this._downloadBlob(new Blob([lines.join("\n")], { type: "model/stl" }), "flint_forma123_part.stl");
   }
 
-  solveAndRenderGcs(perturb = 1.0) {
-    if (!this.wasm) return;
-    const t0 = performance.now();
-    const res = this.wasm.cad_solve_sketch_2d(
-      this.statePtr, this.gcs.w, this.gcs.h, this.gcs.r, this.gcs.angle, perturb, this.gcs.mask
-    );
-    const dt = performance.now() - t0;
-    const dof = this.wasm.cad_get_sketch_dof(this.statePtr);
-    const iters = this.wasm.cad_get_sketch_iters(this.statePtr);
+  _renderGcsSvgFromWasm(res, iters) {
     const pts = new Float32Array(this.wasm.memory.buffer, this.wasm.cad_sketch_pts_ptr(this.statePtr), 16);
-
-    const statusLine = document.getElementById("gcs-status-line");
-    if (statusLine) {
-      statusLine.textContent = `Active mask=${this.gcs.mask} · solved in ${iters} LM/Dogleg iterations (${dt.toFixed(2)} ms WASM) · max residual = ${res.toExponential(2)} · DOF = ${dof}`;
-    }
-    const badge = document.getElementById("gcs-dof-badge");
-    if (badge) {
-      badge.textContent = dof === 0 ? `DOF = 0 · FULLY CONSTRAINED (res ${res.toExponential(1)})` : `DOF = ${dof} · UNDER-CONSTRAINED`;
-      badge.style.color = dof === 0 ? "var(--accent-2)" : "var(--warn)";
-      badge.style.borderColor = dof === 0 ? "rgba(52,211,153,0.35)" : "rgba(251,191,36,0.45)";
-    }
-
-    // Render crisp interactive 2D parametric sketch SVG with constraint badges (H, V, ⊥, ∠, ◎)
     const ox = 250, oy = 390, sc = 1.55;
     const tx = (x) => ox + x * sc;
     const ty = (y) => oy - y * sc;
@@ -704,7 +686,7 @@ class FlintForma123App {
     ];
     const cx = tx(pts[10]), cy = ty(pts[11]), cr = pts[12] * sc;
     const poly = p.map((q) => `${q[0].toFixed(1)},${q[1].toFixed(1)}`).join(" ");
-    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 470" width="1000" height="470" style="width:100%;height:auto;max-height:60vh;border-radius:8px;background:#07101c;display:block;">
+    const svg = `<svg id="gcs-svg-el" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 470" width="1000" height="470" style="width:100%;height:auto;max-height:58vh;border-radius:8px;background:#07101c;display:block;touch-action:none;user-select:none;">
   <defs>
     <pattern id="ggrid" width="31" height="31" patternUnits="userSpaceOnUse">
       <path d="M 31 0 L 0 0 0 31" fill="none" stroke="rgba(56,189,248,0.08)" stroke-width="1"/>
@@ -717,9 +699,9 @@ class FlintForma123App {
   <circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="${cr.toFixed(1)}" fill="#07101c" stroke="#34d399" stroke-width="2.6"/>
   <line x1="${(cx-12).toFixed(1)}" y1="${cy.toFixed(1)}" x2="${(cx+12).toFixed(1)}" y2="${cy.toFixed(1)}" stroke="#38bdf8" stroke-width="1.2"/>
   <line x1="${cx.toFixed(1)}" y1="${(cy-12).toFixed(1)}" x2="${cx.toFixed(1)}" y2="${(cy+12).toFixed(1)}" stroke="#38bdf8" stroke-width="1.2"/>
-  ${p.map((q, i) => `<circle cx="${q[0].toFixed(1)}" cy="${q[1].toFixed(1)}" r="5" fill="${i===0 ? '#fbbf24' : '#38bdf8'}" stroke="#07101c" stroke-width="1.5"/>`).join("")}
-  <!-- Geometric Constraint Badges -->
-  <g font-family="monospace" font-size="11" font-weight="700" text-anchor="middle">
+  ${p.map((q, i) => `<circle data-drag-pt="${i}" cx="${q[0].toFixed(1)}" cy="${q[1].toFixed(1)}" r="${i===0?6:8}" fill="${i===0 ? '#fbbf24' : '#38bdf8'}" stroke="#07101c" stroke-width="2" style="cursor:${i===0?'not-allowed':'grab'};"/>`).join("")}
+  <circle data-drag-pt="5" cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="7" fill="#fbbf24" stroke="#07101c" stroke-width="2" style="cursor:grab;"/>
+  <g font-family="monospace" font-size="11" font-weight="700" text-anchor="middle" pointer-events="none">
     <rect x="${((p[0][0]+p[1][0])*0.5-14).toFixed(1)}" y="${(oy+8).toFixed(1)}" width="28" height="18" rx="4" fill="#13233a" stroke="#38bdf8"/>
     <text x="${((p[0][0]+p[1][0])*0.5).toFixed(1)}" y="${(oy+21).toFixed(1)}" fill="#38bdf8">H</text>
     <rect x="${(p[1][0]+10).toFixed(1)}" y="${((p[1][1]+p[2][1])*0.5-9).toFixed(1)}" width="28" height="18" rx="4" fill="#13233a" stroke="#38bdf8"/>
@@ -731,14 +713,137 @@ class FlintForma123App {
     <rect x="${(cx+cr+10).toFixed(1)}" y="${(cy-9).toFixed(1)}" width="74" height="18" rx="4" fill="#13233a" stroke="#fbbf24"/>
     <text x="${(cx+cr+47).toFixed(1)}" y="${(cy+4).toFixed(1)}" fill="#fbbf24">◎ R=${this.gcs.r}mm</text>
   </g>
-  <!-- Dimension Callouts -->
-  <text x="${((p[0][0]+p[1][0])*0.5).toFixed(1)}" y="${(oy+46).toFixed(1)}" fill="#fbbf24" text-anchor="middle" font-family="monospace" font-size="13" font-weight="700">W = ${this.gcs.w.toFixed(1)} mm</text>
-  <text x="${(p[0][0]-52).toFixed(1)}" y="${((p[0][1]+p[4][1])*0.5+4).toFixed(1)}" fill="#fbbf24" text-anchor="end" font-family="monospace" font-size="13" font-weight="700">H = ${this.gcs.h.toFixed(1)} mm</text>
+  <text x="${((p[0][0]+p[1][0])*0.5).toFixed(1)}" y="${(oy+46).toFixed(1)}" fill="#fbbf24" text-anchor="middle" font-family="monospace" font-size="13" font-weight="700">W = ${pts[2].toFixed(1)} mm</text>
+  <text x="${(p[0][0]-52).toFixed(1)}" y="${((p[0][1]+p[4][1])*0.5+4).toFixed(1)}" fill="#fbbf24" text-anchor="end" font-family="monospace" font-size="13" font-weight="700">H = ${pts[9].toFixed(1)} mm</text>
   <text x="${((p[2][0]+p[3][0])*0.5+28).toFixed(1)}" y="${((p[2][1]+p[3][1])*0.5-8).toFixed(1)}" fill="#34d399" font-family="monospace" font-size="12" font-weight="700">∠ ${this.gcs.angle}°</text>
-  <text x="16" y="26" fill="#94a3b8" font-family="monospace" font-size="12">P0=(0,0) FIXED · 11 FREE VARS · 11 ANALYTICAL CONSTRAINTS · RESIDUAL = ${res.toExponential(2)} · SOLVED IN ${iters} ITERS</text>
+  <text x="16" y="26" fill="#94a3b8" font-family="monospace" font-size="12">DRAG ANY BLUE/GOLD HANDLE TO TEST LIVE CONSTRAINTS · RESIDUAL = ${res.toExponential(2)} · ${iters} ITERS</text>
 </svg>`;
     const host = document.getElementById("gcs-svg-host");
-    if (host) host.innerHTML = svg;
+    if (!host) return;
+    host.innerHTML = svg;
+
+    // Bind live pointer-dragging on handles P1..P4 & Bore Center C (5)
+    const svgEl = host.querySelector("#gcs-svg-el");
+    if (!svgEl) return;
+    let activePt = -1;
+    svgEl.querySelectorAll("[data-drag-pt]").forEach((el) => {
+      const idx = Number(el.dataset.dragPt);
+      if (idx <= 0) return;
+      el.addEventListener("pointerdown", (e) => {
+        activePt = idx;
+        svgEl.setPointerCapture(e.pointerId);
+      });
+    });
+    svgEl.addEventListener("pointermove", (e) => {
+      if (activePt <= 0) return;
+      const rect = svgEl.getBoundingClientRect();
+      const sx = ((e.clientX - rect.left) / rect.width) * 1000;
+      const sy = ((e.clientY - rect.top) / rect.height) * 470;
+      const wx = (sx - ox) / sc;
+      const wy = (oy - sy) / sc;
+      this.wasm.cad_drag_sketch_pt(this.statePtr, activePt, wx, wy, this.gcs.mask);
+      this._renderGcsSvgFromWasm(0.0, 1);
+    });
+    const endDrag = () => { activePt = -1; };
+    svgEl.addEventListener("pointerup", endDrag);
+    svgEl.addEventListener("pointercancel", endDrag);
+  }
+
+  solveAndRenderGcs(perturb = 1.0) {
+    if (!this.wasm) return;
+    const t0 = performance.now();
+    const res = this.wasm.cad_solve_sketch_2d(
+      this.statePtr, this.gcs.w, this.gcs.h, this.gcs.r, this.gcs.angle, perturb, this.gcs.mask
+    );
+    const dt = performance.now() - t0;
+    const dof = this.wasm.cad_get_sketch_dof(this.statePtr);
+    const iters = this.wasm.cad_get_sketch_iters(this.statePtr);
+
+    const statusLine = document.getElementById("gcs-status-line");
+    if (statusLine) {
+      statusLine.textContent = `Active mask=${this.gcs.mask} · solved in ${iters} LM/Dogleg iterations (${dt.toFixed(2)} ms WASM) · max residual = ${res.toExponential(2)} · DOF = ${dof}`;
+    }
+    const badge = document.getElementById("gcs-dof-badge");
+    if (badge) {
+      badge.textContent = dof === 0 ? `DOF = 0 · FULLY CONSTRAINED (res ${res.toExponential(1)})` : `DOF = ${dof} · UNDER-CONSTRAINED (Drag Handles!)`;
+      badge.style.color = dof === 0 ? "var(--accent-2)" : "var(--warn)";
+      badge.style.borderColor = dof === 0 ? "rgba(52,211,153,0.35)" : "rgba(251,191,36,0.45)";
+    }
+    this._renderGcsSvgFromWasm(res, iters);
+  }
+
+  async importStepFile(file) {
+    const text = await file.text();
+    // Multi-line Part-21 statement splitter stripping /* ... */ comments
+    const clean = text.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/\r?\n/g, " ");
+    const stmts = clean.split(";");
+    const pts = new Map();
+    const verts = new Map();
+    const edges = new Map();
+    const oEdges = new Map();
+    const loops = [];
+    for (const raw of stmts) {
+      const m = raw.trim().match(/^#(\d+)\s*=\s*(.+)$/);
+      if (!m) continue;
+      const id = parseInt(m[1], 10);
+      const body = m[2].trim();
+      if (body.startsWith("CARTESIAN_POINT")) {
+        const nm = body.match(/\(\s*(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*,\s*(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*,\s*(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*\)/);
+        if (nm) pts.set(id, [parseFloat(nm[1]), parseFloat(nm[3]), parseFloat(nm[2])]); // Z-up -> Y-up
+      } else if (body.startsWith("VERTEX_POINT")) {
+        const rm = body.match(/#(\d+)/);
+        if (rm) verts.set(id, parseInt(rm[1], 10));
+      } else if (body.startsWith("EDGE_CURVE")) {
+        const refs = [...body.matchAll(/#(\d+)/g)].map((x) => parseInt(x[1], 10));
+        if (refs.length >= 2) edges.set(id, [refs[0], refs[1]]);
+      } else if (body.startsWith("ORIENTED_EDGE")) {
+        const refs = [...body.matchAll(/#(\d+)/g)].map((x) => parseInt(x[1], 10));
+        const rev = body.endsWith(",.F.)") || body.endsWith(", .F.)");
+        if (refs.length >= 1) oEdges.set(id, [refs[0], rev]);
+      } else if (body.startsWith("POLY_LOOP")) {
+        const refs = [...body.matchAll(/#(\d+)/g)].map((x) => parseInt(x[1], 10));
+        if (refs.length >= 3) loops.push({ kind: "poly", refs });
+      } else if (body.startsWith("EDGE_LOOP")) {
+        const refs = [...body.matchAll(/#(\d+)/g)].map((x) => parseInt(x[1], 10));
+        if (refs.length >= 3) loops.push({ kind: "edge", refs });
+      }
+    }
+    // Fan-triangulate all imported loops into WASM step_tris buffer (max 4,096 tris)
+    const triBuf = new Float32Array(this.wasm.memory.buffer, this.wasm.cad_step_tri_buf_ptr(this.statePtr), 4096 * 9);
+    let nTris = 0;
+    for (const lp of loops) {
+      const polyPts = [];
+      if (lp.kind === "poly") {
+        for (const pid of lp.refs) { const p = pts.get(pid); if (p) polyPts.push(p); }
+      } else {
+        for (const oeid of lp.refs) {
+          const oe = oEdges.get(oeid);
+          if (!oe) continue;
+          const ed = edges.get(oe[0]);
+          if (!ed) continue;
+          const vp = verts.get(oe[1] ? ed[1] : ed[0]);
+          const p = pts.get(vp);
+          if (p) polyPts.push(p);
+        }
+      }
+      for (let i = 1; i + 1 < polyPts.length && nTris < 4096; i++) {
+        const a = polyPts[0], b = polyPts[i], c = polyPts[i + 1];
+        triBuf.set([a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]], nTris * 9);
+        nTris++;
+      }
+    }
+    if (nTris === 0) {
+      this._setStatus(`STEP import: parsed ${pts.size} points from ${file.name} (no polygon/edge loops found).`);
+      return;
+    }
+    const t0 = performance.now();
+    this.wasm.cad_load_step_tris(this.statePtr, nTris, this.params.yCut);
+    this.lastEvalMs = performance.now() - t0;
+    this.customMode = true;
+    this.activeTab = "3d";
+    document.querySelectorAll("[data-tab]").forEach((b) => b.classList.toggle("active", b.dataset.tab === "3d"));
+    document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === "panel-3d"));
+    this._refreshFromWasm(true, `Imported STEP: ${file.name} (${nTris} tris, ${pts.size} pts)`);
   }
 
   exportSTEP() {
@@ -954,6 +1059,33 @@ class FlintForma123App {
     });
     document.getElementById("btn-gcs-perturb")?.addEventListener("click", () => this.solveAndRenderGcs(1.5));
     document.getElementById("btn-gcs-extrude")?.addEventListener("click", () => this.extrudeSketchTo3D());
+
+    // FeatureTree Rollback (1..4) & Draft 5 deg
+    let curStep = 4;
+    const applyFeatureOpts = () => {
+      if (!this.wasm) return;
+      const draft = document.getElementById("chk-draft")?.checked ? 5.0 : 0.0;
+      const t0 = performance.now();
+      this.wasm.cad_set_feature_opts(this.statePtr, curStep, draft);
+      this.lastEvalMs = performance.now() - t0;
+      this.customMode = false;
+      this._refreshFromWasm(false, null);
+    };
+    document.querySelectorAll(".ft-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        curStep = Number(btn.dataset.fstep);
+        document.querySelectorAll(".ft-btn").forEach((b) => b.classList.toggle("active", Number(b.dataset.fstep) === curStep));
+        applyFeatureOpts();
+      });
+    });
+    document.getElementById("chk-draft")?.addEventListener("change", applyFeatureOpts);
+
+    // Client-side .STEP file import
+    const stepInput = document.getElementById("step-file-input");
+    document.getElementById("btn-upload-step")?.addEventListener("click", () => stepInput?.click());
+    stepInput?.addEventListener("change", (e) => {
+      if (e.target.files && e.target.files[0]) this.importStepFile(e.target.files[0]);
+    });
   }
 
   _setStatus(msg) {

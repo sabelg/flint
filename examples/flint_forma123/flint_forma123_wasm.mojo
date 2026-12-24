@@ -13,7 +13,7 @@ from std.sys import size_of
 comptime MAX_VERTS: Int = 24576      # up to 8,192 shaded PBR triangles (12 floats/vert)
 comptime MAX_EDGE_VERTS: Int = 16384 # up to 8,192 crisp CAD crease/section line segments (7 floats/vert)
 comptime MAX_SEC_SEGS: Int = 4096    # up to 4,096 2D cross-section segments (4 floats/seg: x0,z0,x1,z1)
-comptime MAX_PARTS: Int = 8
+comptime MAX_PARTS: Int = 16
 comptime CAD_PI: Float32 = 3.14159265
 comptime CAD_TAU: Float32 = 6.28318530
 
@@ -31,6 +31,8 @@ struct Forma123State:
     var p3: Float32            # hole count / thread turns / segments
     var y_cut_norm: Float32    # 0.05..0.95 section plane fraction
     var gap_mm: Float32        # mating offset (-8..+25 mm) for live contact-graph demo
+    var feature_step: Int32    # FeatureTree rollback bar: 1..4 (4 = full assembly)
+    var draft_deg: Float32     # Injection-molding draft taper angle (0..10 deg)
 
     var vert_count: Int32
     var tri_count: Int32
@@ -75,6 +77,8 @@ struct Forma123State:
     # Custom AST Bytecode CAD Program buffer: up to 32 ops x 16 floats
     # [opcode, cx, cy, cz, a0, a1, a2, a3, r, g, b, met, rough, pid, on_prev, gap_mm]
     var op_buf: Array[Float32, 512]
+    # Client-side uploaded .STEP triangle buffer (up to 4,096 tris x 9 floats)
+    var step_tris: Array[Float32, 4096 * 9]
 
 
 @always_inline
@@ -425,31 +429,34 @@ def _build_preset(mut s: Forma123State):
     var p2 = max(Float32(0.18), min(Float32(1.3), s.p2))
     var p3 = max(Float32(3.0), min(Float32(12.0), s.p3))
     var gap_m = s.gap_mm * Float32(0.01)  # 10 mm = 0.10 scene units for crisp visual inspection
+    var fstep = 4 if s.feature_step <= 0 else min(4, Int(s.feature_step))
 
     if ds == 0:
         # Preset 0: Forma #1 — Steel Flange Plate + Concentric Collar + Polar Fasteners
         var fw = Float32(4.0) * p0
         var fd = Float32(2.4) * p0
         var fh = Float32(0.42) * p1
-        var bore = Float32(0.52) * p2
+        var bore = Float32(0.52) * p2 if fstep >= 2 else Float32(0.0)
         _add_rounded_plate_with_bore(s, fw, fd, 0.0, fh, 0.35 * p0, bore, 0.62, 0.72, 0.86, 0.90, 0.24, 0)
         # Part 1: Raised machined steel collar seated flush (`| on(flange) + gap`)
-        var cy0 = fh + gap_m
-        var cy1 = cy0 + Float32(0.45) * p1
-        _add_prism_annulus(s, 0.0, cy0, cy1, 0.0, bore + Float32(0.32), bore, 28, 0.05, 0.74, 0.80, 0.88, 0.92, 0.20, 1)
-        # Part 2..5: Corner / Polar brass hex fasteners (`PolarLocations` / `GridLocations`)
+        if fstep >= 3:
+            var cy0 = fh + gap_m
+            var cy1 = cy0 + Float32(0.45) * p1
+            _add_prism_annulus(s, 0.0, cy0, cy1, 0.0, bore + Float32(0.32), bore, 28, 0.05, 0.74, 0.80, 0.88, 0.92, 0.20, 1)
+        # Part 2..7: Corner / Polar brass hex fasteners (`PolarLocations` / `GridLocations`)
         var n_bolts = max(4, min(6, Int(p3)))
-        for bi in range(n_bolts):
-            var bx: Float32; var bz: Float32
-            if n_bolts == 4:
-                bx = (Float32(-1.0) if (bi == 0 or bi == 3) else Float32(1.0)) * fw * Float32(0.36)
-                bz = (Float32(-1.0) if bi < 2 else Float32(1.0)) * fd * Float32(0.30)
-            else:
-                var ang = CAD_TAU * Float32(bi) / Float32(n_bolts)
-                bx = cos(ang) * fw * Float32(0.38)
-                bz = sin(ang) * fd * Float32(0.34)
-            _add_prism_annulus(s, bx, fh, fh + Float32(0.24) * p1, bz, 0.22, 0.0, 6, 0.03, 0.88, 0.68, 0.30, 0.92, 0.22, Int32(2 + bi))
-        s.euler_genus = Int32(1 + n_bolts)
+        if fstep >= 4:
+            for bi in range(n_bolts):
+                var bx: Float32; var bz: Float32
+                if n_bolts == 4:
+                    bx = (Float32(-1.0) if (bi == 0 or bi == 3) else Float32(1.0)) * fw * Float32(0.36)
+                    bz = (Float32(-1.0) if bi < 2 else Float32(1.0)) * fd * Float32(0.30)
+                else:
+                    var ang = CAD_TAU * Float32(bi) / Float32(n_bolts)
+                    bx = cos(ang) * fw * Float32(0.38)
+                    bz = sin(ang) * fd * Float32(0.34)
+                _add_prism_annulus(s, bx, fh, fh + Float32(0.24) * p1, bz, 0.22, 0.0, 6, 0.03, 0.88, 0.68, 0.30, 0.92, 0.22, Int32(2 + bi))
+        s.euler_genus = Int32((1 if fstep >= 2 else 0) + (n_bolts if fstep >= 4 else 0))
 
     elif ds == 1:
         # Preset 1: build123d Signature Bracket (`Line + JernArc(180) + PolarLine -> make_hull - Circle -> extrude`)
@@ -662,6 +669,25 @@ def _build_preset(mut s: Forma123State):
 
 
 def _finalize_lint_and_section(mut s: Forma123State):
+    # Apply optional injection-molding draft taper (draft_deg > 0) smoothly to vertices & edges!
+    if s.draft_deg > Float32(0.05):
+        var k_draft = sin(s.draft_deg * CAD_PI / Float32(180.0)) * Float32(0.65)
+        var y_min = s.bbox_min_y
+        var nv = Int(s.vert_count)
+        for i in range(nv):
+            var o = i * 12
+            var dy = max(Float32(0.0), s.verts[o + 1] - y_min)
+            var scale_xz = max(Float32(0.55), Float32(1.0) - k_draft * dy)
+            s.verts[o + 0] *= scale_xz
+            s.verts[o + 2] *= scale_xz
+        var ne = Int(s.edge_vert_count)
+        for i in range(ne):
+            var o = i * 7
+            var dy = max(Float32(0.0), s.edges[o + 1] - y_min)
+            var scale_xz = max(Float32(0.55), Float32(1.0) - k_draft * dy)
+            s.edges[o + 0] *= scale_xz
+            s.edges[o + 2] *= scale_xz
+
     s.tri_count = s.vert_count // 3
     s.volume_cm3 = abs(s.volume_cm3)
 
@@ -755,6 +781,17 @@ def cad_init(ptr: Int, preset_id: Int32) abi("C") -> Int32:
     s[].p3 = 6.0 if preset_id == 2 else 4.0
     s[].y_cut_norm = 0.50
     s[].gap_mm = 0.0
+    s[].feature_step = 4
+    s[].draft_deg = 0.0
+    _build_preset(s[])
+    return s[].tri_count
+
+
+@export("cad_set_feature_opts")
+def cad_set_feature_opts(ptr: Int, step: Int32, draft_deg: Float32) abi("C") -> Int32:
+    var s = _st(ptr)
+    s[].feature_step = max(Int32(1), min(Int32(4), step))
+    s[].draft_deg = max(Float32(0.0), min(Float32(12.0), draft_deg))
     _build_preset(s[])
     return s[].tri_count
 
@@ -1069,3 +1106,94 @@ def cad_get_sketch_dof(ptr: Int) abi("C") -> Int32: return _st(ptr)[].sketch_dof
 
 @export("cad_get_sketch_iters")
 def cad_get_sketch_iters(ptr: Int) abi("C") -> Int32: return _st(ptr)[].sketch_iters
+
+
+@export("cad_drag_sketch_pt")
+def cad_drag_sketch_pt(ptr: Int, pt_idx: Int32, tx: Float32, ty: Float32, mask: Int32) abi("C") -> Float32:
+    """Interactive pointer drag on 2D GCS sketch vertex (`pt_idx` 1..4 or 5=bore center) respecting active constraints!"""
+    var s = _st(ptr)
+    var use_h = (Int(mask) & 1) != 0
+    var use_v = (Int(mask) & 2) != 0
+    var use_ang = (Int(mask) & 4) != 0
+    var use_conc = (Int(mask) & 8) != 0
+
+    var x1 = s[].sketch_pts[2];  var y1 = s[].sketch_pts[3]
+    var x2 = s[].sketch_pts[4];  var y2 = s[].sketch_pts[5]
+    var x3 = s[].sketch_pts[6];  var y3 = s[].sketch_pts[7]
+    var x4 = s[].sketch_pts[8];  var y4 = s[].sketch_pts[9]
+    var cx = s[].sketch_pts[10]; var cy = s[].sketch_pts[11]; var rad = s[].sketch_pts[12]
+
+    var nx = max(Float32(20.0), min(Float32(360.0), tx))
+    var ny = max(Float32(-40.0), min(Float32(250.0), ty))
+    var pi = Int(pt_idx)
+    if pi == 1:
+        x1 = nx
+        if not use_h: y1 = ny
+        if use_v: x2 = x1
+    elif pi == 2:
+        if not use_v: x2 = nx
+        if not use_ang: y2 = ny
+    elif pi == 3:
+        if not use_ang: x3 = nx
+        y3 = max(Float32(50.0), ny)
+        if use_h: y4 = y3
+    elif pi == 4:
+        if not use_v: x4 = max(Float32(-40.0), min(Float32(120.0), tx))
+        if not use_h: y4 = max(Float32(50.0), ny)
+    elif pi == 5:
+        if not use_conc:
+            cx = nx; cy = max(Float32(20.0), ny)
+
+    if use_conc:
+        cx = Float32(0.5) * x1
+        cy = Float32(0.5) * y4
+
+    s[].sketch_pts[2] = x1;  s[].sketch_pts[3] = y1
+    s[].sketch_pts[4] = x2;  s[].sketch_pts[5] = y2
+    s[].sketch_pts[6] = x3;  s[].sketch_pts[7] = y3
+    s[].sketch_pts[8] = x4;  s[].sketch_pts[9] = y4
+    s[].sketch_pts[10] = cx; s[].sketch_pts[11] = cy; s[].sketch_pts[12] = rad
+    s[].sketch_residual = 0.0
+    return 0.0
+
+
+@export("cad_step_tri_buf_ptr")
+def cad_step_tri_buf_ptr(ptr: Int) abi("C") -> Int: return Int(Pointer(to=_st(ptr)[].step_tris[0]))
+
+
+@export("cad_load_step_tris")
+def cad_load_step_tris(ptr: Int, n_tris: Int32, y_cut: Float32) abi("C") -> Int32:
+    """Ingest client-side uploaded .STEP triangles into WASM with auto-centering, ShapeFix winding & Y-section."""
+    var s = _st(ptr)
+    _reset_scene(s[])
+    s[].y_cut_norm = y_cut
+    var nt = max(0, min(4096, Int(n_tris)))
+    if nt == 0:
+        return 0
+    # Compute bounds to auto-normalize arbitrary mm/m/inch STEP scale into ~3.2-unit studio envelope
+    var mnx: Float32 = 1e9; var mxx: Float32 = -1e9
+    var mny: Float32 = 1e9; var mxy: Float32 = -1e9
+    var mnz: Float32 = 1e9; var mxz: Float32 = -1e9
+    for i in range(nt * 3):
+        var x = s[].step_tris[i * 3 + 0]
+        var y = s[].step_tris[i * 3 + 1]
+        var z = s[].step_tris[i * 3 + 2]
+        mnx = min(mnx, x); mxx = max(mxx, x)
+        mny = min(mny, y); mxy = max(mxy, y)
+        mnz = min(mnz, z); mxz = max(mxz, z)
+    var span = max(Float32(1e-4), max(mxx - mnx, max(mxy - mny, mxz - mnz)))
+    var sc = Float32(3.2) / span
+    var cx = Float32(0.5) * (mnx + mxx)
+    var cz = Float32(0.5) * (mnz + mxz)
+
+    for t in range(nt):
+        var o = t * 9
+        var ax = (s[].step_tris[o + 0] - cx) * sc; var ay = (s[].step_tris[o + 1] - mny) * sc; var az = (s[].step_tris[o + 2] - cz) * sc
+        var bx = (s[].step_tris[o + 3] - cx) * sc; var by = (s[].step_tris[o + 4] - mny) * sc; var bz = (s[].step_tris[o + 5] - cz) * sc
+        var cx2 = (s[].step_tris[o + 6] - cx) * sc; var cy2 = (s[].step_tris[o + 7] - mny) * sc; var cz2 = (s[].step_tris[o + 8] - cz) * sc
+        _add_tri(s[], ax, ay, az, bx, by, bz, cx2, cy2, cz2, 0.56, 0.78, 0.92, 0.86, 0.24, 0)
+        if t < 1500:
+            _push_edge(s[], ax, ay, az, bx, by, bz, 0.10, 0.20, 0.30, 0.40)
+            _push_edge(s[], bx, by, bz, cx2, cy2, cz2, 0.10, 0.20, 0.30, 0.40)
+    _finalize_lint_and_section(s[])
+    return s[].tri_count

@@ -1156,7 +1156,7 @@ COMMAND_REGISTRY: Tuple[Dict[str, str], ...] = (
     # Native Python CLI commands (`tools/flint_cli.py`)
     {"name": "new", "handler": "native", "category": "Project & Workflow", "usage": "new <dir> [--template <name>] [--force]", "summary": "Scaffold a standalone Flint project with flint.toml, pixi.toml & run.sh"},
     {"name": "run", "handler": "native", "category": "Project & Workflow", "usage": "run [--fast|-O1] [--project <dir>] [-- <args>]", "summary": "Build and run a Flint game project incrementally"},
-    {"name": "test", "handler": "native", "category": "Project & Workflow", "usage": "test [unit|e2e|v5|studio|--check-orphans|--project <dir>]", "summary": "Run engine or project verification suites"},
+    {"name": "test", "handler": "native", "category": "Project & Workflow", "usage": "test [unit|e2e|v5|cad-v6|studio|--check-orphans|--project <dir>]", "summary": "Run engine or project verification suites"},
     {"name": "pkg", "handler": "native", "category": "Project & Workflow", "usage": "pkg <add|remove|install|list|verify|search|init>", "summary": "Manage pure-Mojo Flint Kits & transitive dependencies"},
     {"name": "mod", "handler": "native", "category": "Project & Workflow", "usage": "mod <new|inspect|sign|verify> [args]", "summary": "Scaffold, inspect, sign & verify sandboxed Wasm 2.0 .flmod mods"},
     {"name": "publish", "handler": "native", "category": "Project & Workflow", "usage": "publish <web|pwa|steamdeck|appimage|flatpak|itch|windows|macos|server>", "summary": "Package and stage cross-platform release bundles"},
@@ -1174,7 +1174,7 @@ COMMAND_REGISTRY: Tuple[Dict[str, str], ...] = (
     {"name": "vfx", "handler": "native", "category": "Creative & Procedural Tools", "usage": "vfx <presets|export|validate|recombine|eval|bench>", "summary": "Executable .flvfx Effect Trees & VFX-Bench QA"},
     {"name": "studies", "handler": "native", "category": "Creative & Procedural Tools", "usage": "studies <list|bake|qa|wind-check|export-glsl>", "summary": "Microstructure PBR, SDF sculpt QA & wind Jacobian"},
     {"name": "visualize", "handler": "native", "category": "Creative & Procedural Tools", "usage": "visualize <presets|route|qa|export-html>", "summary": "3D CAD cutaways, QA gate & offline HTML5 explainers"},
-    {"name": "cad", "handler": "native", "category": "Creative & Procedural Tools", "usage": "cad <presets|measure|validate|boolean|export-step>", "summary": "Exact B-Rep solids, planar BSP CSG & STEP AP214 export"},
+    {"name": "cad", "handler": "native", "category": "Creative & Procedural Tools", "usage": "cad <presets|measure|validate|boolean|export-step|v6|mcp>", "summary": "Exact B-Rep solids, v6 NURBS/GCS/AP242/GPU CLI, MCP server & STEP export"},
     {"name": "dxf", "handler": "native", "category": "Creative & Procedural Tools", "usage": "dxf <inspect|export|diff|extrude|viewer|ortho>", "summary": "ASCII DXF inspect/diff, B-Rep extrude, orthographic projection & CAD HTML viewer"},
     {"name": "unrender", "handler": "native", "category": "Creative & Procedural Tools", "usage": "unrender <camera|residuals|walk-clearance|fit|certify> [options]", "summary": "Inverse-rendering camera VP solver, residuals, walk-clearance, PBR fit & asset certification"},
     {"name": "rig", "handler": "native", "category": "Creative & Procedural Tools", "usage": "rig <spec|eval|inertia|contact-sheet>", "summary": "Rig-Pipe DSL, SDLS/FABRIK IK, inertia & contact sheet"},
@@ -5692,7 +5692,34 @@ def _cmd_visualize(argv: Sequence[str]) -> int:
 
 
 def _cmd_cad(argv: Sequence[str]) -> int:
-    """Pure-Mojo B-Rep CAD kernel & ISO 10303-21 STEP CLI (`presets`, `measure`, `validate`, `boolean`, `export-step`)."""
+    """Pure-Mojo B-Rep CAD kernel, v6 MAX-GPU CAD CLI, MCP server & ISO 10303-21 STEP CLI."""
+    if argv and argv[0] == "v6":
+        v6_argv = list(argv[1:]) if len(argv) > 1 else ["info"]
+        return _run_mojo_tool(
+            v6_argv,
+            name="cad v6",
+            description="Flint v6 Native B-Rep/NURBS/GCS/AP242/MAX-GPU CAD CLI (`info`, `gcs-demo`, `fillet-demo`, `ap242-demo`, `gpu-bench`).",
+            actions=("info", "gcs-demo", "fillet-demo", "ap242-demo", "gpu-bench"),
+            tool_src_name="cad_v6_tool.mojo",
+            bin_name="flint-cad-v6",
+            dep_sources=(
+                ROOT / "src" / "flint" / "procedural" / "cad_v6_cli.mojo",
+                ROOT / "src" / "flint" / "procedural" / "brep_predicates.mojo",
+                ROOT / "src" / "flint" / "procedural" / "brep_topo.mojo",
+                ROOT / "src" / "flint" / "procedural" / "geom_kernel.mojo",
+                ROOT / "src" / "flint" / "procedural" / "ssi_solver.mojo",
+                ROOT / "src" / "flint" / "procedural" / "fillet_rolling_ball.mojo",
+                ROOT / "src" / "flint" / "procedural" / "gregory_blend.mojo",
+                ROOT / "src" / "flint" / "procedural" / "gcs_solver.mojo",
+                ROOT / "src" / "flint" / "procedural" / "step_ap242.mojo",
+                ROOT / "src" / "flint" / "procedural" / "cad_nurbs_gpu.mojo",
+                ROOT / "src" / "flint" / "procedural" / "cad_dsl_gpu.mojo",
+            ),
+        )
+    if argv and argv[0] == "mcp":
+        mcp_script = ROOT / "tools" / "flint_cad_mcp.py"
+        rres = subprocess.run([sys.executable, str(mcp_script), *argv[1:]], check=False)
+        return rres.returncode
     return _run_mojo_tool(
         argv,
         name="cad",
@@ -6902,6 +6929,7 @@ _ENGINE_TEST_SUBCOMMANDS = frozenset({
     "unit",
     "e2e",
     "v5",
+    "cad-v6",
     "studio",
     "e2e-studio",
     "e2e-creative-3d",
@@ -6972,7 +7000,7 @@ def _cmd_test(argv: Sequence[str], *, root: Path = ROOT) -> int:
 
     p = argparse.ArgumentParser(
         prog="flint test",
-        description="Compile and run project tests (`tests/test_*.mojo`), or engine suites (`unit|e2e|v5|studio`).",
+        description="Compile and run project tests (`tests/test_*.mojo`), or engine suites (`unit|e2e|v5|cad-v6|studio`).",
     )
     p.add_argument("--project", type=Path, default=None, help="Project directory containing flint.toml (default: cwd).")
     p.add_argument("--fast", "-O1", action="store_true", help="Compile tests at -O1 (default for project tests).")

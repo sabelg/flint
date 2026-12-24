@@ -143,9 +143,10 @@ WebAssembly.instantiate(raw, { env: mathEnv }).then(({ instance }) => {
   const sCnt = w.cad_get_sec_seg_count(ptr);
   const buf = w.memory.buffer;
 
-  const aabbsF32 = new Float32Array(buf, w.cad_aabbs_ptr(ptr), 8 * 6);
-  const cDist = new Float32Array(buf, w.cad_contact_dist_ptr(ptr), 64);
-  const cState = new Int32Array(buf, w.cad_contact_state_ptr(ptr), 64);
+  const maxParts = 16;
+  const aabbsF32 = new Float32Array(buf, w.cad_aabbs_ptr(ptr), maxParts * 6);
+  const cDist = new Float32Array(buf, w.cad_contact_dist_ptr(ptr), maxParts * maxParts);
+  const cState = new Int32Array(buf, w.cad_contact_state_ptr(ptr), maxParts * maxParts);
 
   const partAabbs = [];
   let minX = Infinity, minY = Infinity, minZ = Infinity;
@@ -167,7 +168,7 @@ WebAssembly.instantiate(raw, { env: mathEnv }).then(({ instance }) => {
   const names = ["INTERSECTING", "CONTACT", "NEAR_GAP", "DISJOINT"];
   for (let i = 0; i < pCnt; i++) {
     for (let j = i + 1; j < pCnt; j++) {
-      const idx = i * 8 + j;
+      const idx = i * maxParts + j;
       const st = cState[idx];
       contacts.push({
         a: i,

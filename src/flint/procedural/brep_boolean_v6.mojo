@@ -500,16 +500,17 @@ def _fit_pcurve_for_curve_3d(
     var m = max(5, n_samples)
     var pts = List[Vec2d]()
     var params = List[Float64]()
+    var is_periodic_u = (not face.use_nurbs) and (
+        face.analytic_surf.kind == SURFACE_CYLINDER
+        or face.analytic_surf.kind == SURFACE_SPHERE
+        or face.analytic_surf.kind == SURFACE_CONE
+    )
     for i in range(m):
         var frac = Float64(i) / Float64(m - 1)
         var t = dom.u + (dom.v - dom.u) * frac
         var p3 = curve_3d.eval_point(t)
         var uv = _project_point_on_face(face, p3, u_lo, u_hi)
-        if i > 0 and not face.use_nurbs and (
-            face.analytic_surf.kind == SURFACE_CYLINDER
-            or face.analytic_surf.kind == SURFACE_SPHERE
-            or face.analytic_surf.kind == SURFACE_CONE
-        ):
+        if i > 0 and is_periodic_u:
             # Maintain continuous unwrapped u along the curve
             var prev_u = pts[i - 1].u
             while uv.u - prev_u > GEOM_PI:
@@ -518,6 +519,19 @@ def _fit_pcurve_for_curve_3d(
                 uv.u += GEOM_TAU
         pts.append(uv)
         params.append(t)
+
+    # Ensure unwrapped periodic curve midpoint lands inside [u_lo, u_hi]
+    if is_periodic_u and m > 0:
+        var mid_u = pts[m // 2].u
+        var shift = 0.0
+        if mid_u < u_lo - 1.0e-4 and mid_u + GEOM_TAU <= u_hi + 1.0e-4:
+            shift = GEOM_TAU
+        elif mid_u > u_hi + 1.0e-4 and mid_u - GEOM_TAU >= u_lo - 1.0e-4:
+            shift = -GEOM_TAU
+        if shift != 0.0:
+            for i in range(m):
+                pts[i] = Vec2d(pts[i].u + shift, pts[i].v)
+
     return PCurve2D(_fit_nurbs_curve_2d(pts, params), dom.u, dom.v)
 
 
@@ -1936,12 +1950,104 @@ def _face_uv_contains_tol(face: TrimmedFace, uv: Vec2d, u_lo: Float64, u_hi: Flo
     return False
 
 
-def _ssi_eval_point(ssi: SSICurve3D, t: Float64) -> Vec3d:
-    if len(ssi.curve_3d.ctrl_pts) > 0 and ssi.kind != SSI_CURVE_LINE:
+def _ssi_eval_point(ssi: SSICurve3D, t_in: Float64) -> Vec3d:
+    var t = t_in
+    if ssi.is_closed:
+        var period = ssi.t_max - ssi.t_min
+        if period > 1.0e-12:
+            while t < ssi.t_min:
+                t += period
+            while t > ssi.t_max:
+                t -= period
+    if len(ssi.curve_3d.ctrl_pts) > 0 and ssi.kind == 5:
         var dom = ssi.curve_3d.domain()
-        if t >= dom.u - 1.0e-9 and t <= dom.v + 1.0e-9 and ssi.kind == 5:
-            return ssi.curve_3d.eval_point(clamp_f64(t, dom.u, dom.v))
+        return ssi.curve_3d.eval_point(clamp_f64(t, dom.u, dom.v))
     return ssi.eval_point(t)
+
+
+def _refine_ssi_coedge_crossing(
+    ssi: SSICurve3D,
+    t_init: Float64,
+    t_lo: Float64,
+    t_hi: Float64,
+    s_init: Float64,
+    ce: CoEdge,
+    face: TrimmedFace,
+    u_lo: Float64,
+    u_hi: Float64,
+    is_periodic_u: Bool,
+) -> Float64:
+    """2x2 Newton-Raphson refinement of `project_face(ssi(t)) == ce.pcurve(s)` to `1e-12`."""
+    var t = clamp_f64(t_init, t_lo, t_hi)
+    var s = clamp_f64(s_init, ce.t0, ce.t1)
+    var h_t = 1.0e-7 * max(1.0, t_hi - t_lo)
+    var best_t = t
+    var best_err = 1.0e300
+
+    for _ in range(14):
+        var q_ev = ce.pcurve.eval_d2(s)
+        var q = q_ev.p
+        var p = _project_point_on_face(face, _ssi_eval_point(ssi, t), u_lo, u_hi)
+        if is_periodic_u:
+            while p.u - q.u > GEOM_PI:
+                p.u -= GEOM_TAU
+            while p.u - q.u < -GEOM_PI:
+                p.u += GEOM_TAU
+        var r = p - q
+        var err = r.length()
+        if err < best_err:
+            best_err = err
+            best_t = t
+        if err <= 1.0e-12:
+            return t
+
+        var tp = min(t_hi, t + h_t)
+        var tm = max(t_lo, t - h_t)
+        var dt_span = tp - tm
+        if dt_span <= 1.0e-15:
+            break
+        var pp = _project_point_on_face(face, _ssi_eval_point(ssi, tp), u_lo, u_hi)
+        var pm = _project_point_on_face(face, _ssi_eval_point(ssi, tm), u_lo, u_hi)
+        if is_periodic_u:
+            while pp.u - p.u > GEOM_PI:
+                pp.u -= GEOM_TAU
+            while pp.u - p.u < -GEOM_PI:
+                pp.u += GEOM_TAU
+            while pm.u - p.u > GEOM_PI:
+                pm.u -= GEOM_TAU
+            while pm.u - p.u < -GEOM_PI:
+                pm.u += GEOM_TAU
+        var dp = (pp - pm) * (1.0 / dt_span)
+        var dq = q_ev.d1
+
+        var a11 = dp.u
+        var a12 = -dq.u
+        var a21 = dp.v
+        var a22 = -dq.v
+        var det = a11 * a22 - a12 * a21
+        if abs(det) <= 1.0e-18:
+            break
+        var dt = (-r.u * a22 + r.v * a12) / det
+        var ds = (a11 * (-r.v) - a21 * (-r.u)) / det
+        var t_next = clamp_f64(t + dt, t_lo, t_hi)
+        var s_next = clamp_f64(s + ds, ce.t0, ce.t1)
+        if abs(t_next - t) + abs(s_next - s) <= 1.0e-13:
+            t = t_next
+            s = s_next
+            break
+        t = t_next
+        s = s_next
+
+    var q_fin = ce.pcurve.eval(s)
+    var p_fin = _project_point_on_face(face, _ssi_eval_point(ssi, t), u_lo, u_hi)
+    if is_periodic_u:
+        while p_fin.u - q_fin.u > GEOM_PI:
+            p_fin.u -= GEOM_TAU
+        while p_fin.u - q_fin.u < -GEOM_PI:
+            p_fin.u += GEOM_TAU
+    if (p_fin - q_fin).length() < best_err:
+        best_t = t
+    return best_t
 
 
 def _find_boundary_crossings_on_face(
@@ -1955,11 +2061,34 @@ def _find_boundary_crossings_on_face(
     v_hi: Float64,
     mut breaks: List[Float64],
 ):
-    """Find all parameter values `t in [t_lo, t_hi]` where `ssi(t)` crosses `face`'s UV boundary."""
-    var poly = face.outer_loop.sample_polygon(24)
-    var np = len(poly)
-    if np < 3:
+    """Find all parameter values `t in [t_lo, t_hi]` where `ssi(t)` crosses `face`'s UV outer or inner boundaries."""
+    var all_coedges = List[CoEdge]()
+    var ce_is_outer = List[Bool]()
+    for ci in range(len(face.outer_loop.coedges)):
+        all_coedges.append(face.outer_loop.coedges[ci].copy())
+        ce_is_outer.append(True)
+    for hi in range(len(face.inner_loops)):
+        for ci in range(len(face.inner_loops[hi].coedges)):
+            all_coedges.append(face.inner_loops[hi].coedges[ci].copy())
+            ce_is_outer.append(False)
+    if len(all_coedges) == 0:
         return
+
+    # Pre-sample each coedge with exact parameter values for segment broad-phase + Newton refinement
+    var segs_per_ce = 24
+    var ce_pts = List[List[Vec2d]]()
+    var ce_svals = List[List[Float64]]()
+    for ci in range(len(all_coedges)):
+        var ce = all_coedges[ci].copy()
+        var pts = List[Vec2d]()
+        var svals = List[Float64]()
+        for k in range(segs_per_ce + 1):
+            var s = ce.t0 + (ce.t1 - ce.t0) * (Float64(k) / Float64(segs_per_ce))
+            pts.append(ce.pcurve.eval(s))
+            svals.append(s)
+        ce_pts.append(pts^)
+        ce_svals.append(svals^)
+
     var n_s = 128
     var is_periodic_u = (not face.use_nurbs) and (
         face.analytic_surf.kind == SURFACE_CYLINDER
@@ -1969,6 +2098,17 @@ def _find_boundary_crossings_on_face(
 
     var prev_t = t_lo
     var prev_uv = _project_point_on_face(face, _ssi_eval_point(ssi, prev_t), u_lo, u_hi)
+    if is_periodic_u:
+        var u_init = Array[Float64, 4](fill=0.0)
+        u_init[0] = u_lo
+        u_init[1] = u_hi
+        u_init[2] = u_lo - GEOM_TAU
+        u_init[3] = u_hi + GEOM_TAU
+        for uk in range(4):
+            if abs(prev_uv.u - u_init[uk]) <= 1.0e-7:
+                breaks.append(t_lo)
+                break
+
     for s in range(1, n_s + 1):
         var cur_t = t_lo + (t_hi - t_lo) * (Float64(s) / Float64(n_s))
         var cur_uv = _project_point_on_face(face, _ssi_eval_point(ssi, cur_t), u_lo, u_hi)
@@ -2012,28 +2152,24 @@ def _find_boundary_crossings_on_face(
                                 lb = lm
                         breaks.append(0.5 * (la + lb))
 
-        # 2. General polygon boundary crossings
-        for k in range(np):
-            var pa = poly[k]
-            var pb = poly[(k + 1) % np]
-            var hit = _seg_intersect_2d(prev_uv, cur_uv_cont, pa, pb)
-            if hit[0]:
-                var t_cross = prev_t + (cur_t - prev_t) * hit[1]
-                # Refine crossing on boundary via local bisection on inside/outside
-                var la = max(t_lo, t_cross - (cur_t - prev_t) * 0.5)
-                var lb = min(t_hi, t_cross + (cur_t - prev_t) * 0.5)
-                var in_a = face.contains_uv(_project_point_on_face(face, _ssi_eval_point(ssi, la), u_lo, u_hi), 16)
-                var in_b = face.contains_uv(_project_point_on_face(face, _ssi_eval_point(ssi, lb), u_lo, u_hi), 16)
-                if in_a != in_b:
-                    for _ in range(32):
-                        var lm = 0.5 * (la + lb)
-                        var in_m = face.contains_uv(_project_point_on_face(face, _ssi_eval_point(ssi, lm), u_lo, u_hi), 16)
-                        if in_m == in_a:
-                            la = lm
-                        else:
-                            lb = lm
-                    t_cross = 0.5 * (la + lb)
-                breaks.append(t_cross)
+        # 2. Exact coedge-vs-SSI UV crossings (outer loop + all existing inner hole loops)
+        for ci in range(len(all_coedges)):
+            for k in range(segs_per_ce):
+                var pa = ce_pts[ci][k]
+                var pb = ce_pts[ci][k + 1]
+                if is_periodic_u and ce_is_outer[ci] and abs(pa.u - pb.u) <= 1.0e-9 and (
+                    abs(pa.u - u_lo) <= 1.0e-6 or abs(pa.u - u_hi) <= 1.0e-6
+                ):
+                    # Exact iso-u seam crossing already refined to 1e-12 in step 1
+                    continue
+                var hit = _seg_intersect_2d(prev_uv, cur_uv_cont, pa, pb)
+                if hit[0]:
+                    var t_est = prev_t + (cur_t - prev_t) * hit[1]
+                    var s_est = ce_svals[ci][k] + (ce_svals[ci][k + 1] - ce_svals[ci][k]) * hit[2]
+                    var t_cross = _refine_ssi_coedge_crossing(
+                        ssi, t_est, t_lo, t_hi, s_est, all_coedges[ci], face, u_lo, u_hi, is_periodic_u
+                    )
+                    breaks.append(t_cross)
 
         prev_t = cur_t
         prev_uv = cur_uv
@@ -2094,6 +2230,9 @@ def _trim_ssi_curve_to_face_pair(
     _sort_unique_f64(breaks, 1.0e-5)
 
     var period = t_hi - t_lo
+    if ssi.is_closed and len(breaks) >= 2 and (breaks[0] + period - breaks[len(breaks) - 1]) <= 1.0e-5:
+        _ = breaks.pop()
+
     var intervals_a = List[Float64]()
     var intervals_b = List[Float64]()
 
@@ -2137,23 +2276,21 @@ def _trim_ssi_curve_to_face_pair(
 
         # Fit exact same-parameter [0, 1] curve_3d + pcurve_a + pcurve_b
         var c3: NurbsCurve3D
+        var fit_samples = 33 if ssi.kind == 5 else 25
         if ssi.kind == SSI_CURVE_LINE:
             c3 = NurbsCurve3D.make_line(p0, p1)
         else:
-            var m = 25
             var pts3 = List[Vec3d]()
             var prms = List[Float64]()
-            for i in range(m):
-                var s = Float64(i) / Float64(m - 1)
+            for i in range(fit_samples):
+                var s = Float64(i) / Float64(fit_samples - 1)
                 var t_eval = ta + (tb - ta) * s
-                if ssi.is_closed and t_eval > t_hi:
-                    t_eval -= period
                 pts3.append(_ssi_eval_point(ssi, t_eval))
                 prms.append(s)
             c3 = _fit_nurbs_curve_3d(pts3, prms)
 
-        var pca = _fit_pcurve_for_curve_3d(fa, c3, ua0, ua1, 25)
-        var pcb = _fit_pcurve_for_curve_3d(fb, c3, ub0, ub1, 25)
+        var pca = _fit_pcurve_for_curve_3d(fa, c3, ua0, ua1, fit_samples)
+        var pcb = _fit_pcurve_for_curve_3d(fb, c3, ub0, ub1, fit_samples)
         out_segs.append((c3^, pca^, pcb^))
 
     return out_segs^
@@ -2568,7 +2705,7 @@ def _split_face_by_ssi_edges(
         var h_poly = neg_loops[hi].sample_polygon(16)
         if len(h_poly) == 0:
             continue
-        var probe = h_poly[0]
+        var probe = h_poly[1] if len(h_poly) > 1 else h_poly[0]
         var h_area = neg_areas[hi]
         var best_parent = -1
         var best_p_area = 1.0e300
@@ -2605,27 +2742,31 @@ def _pick_face_interior_sample(face: TrimmedFace) -> Tuple[Vec3d, Vec3d]:
         hole_polys.append(face.inner_loops[hi].sample_polygon(16))
 
     var ng = 11
-    for iu in range(1, ng):
-        var u = u0 + (u1 - u0) * (Float64(iu) / Float64(ng))
-        for iv in range(1, ng):
-            var v = v0 + (v1 - v0) * (Float64(iv) / Float64(ng))
-            var q = Vec2d(u, v)
-            if not face.contains_uv(q, 24):
-                continue
-            var min_d2 = 1.0e300
-            for k in range(len(poly)):
-                var d2 = _seg_dist_sq_2d(q, poly[k], poly[(k + 1) % len(poly)])
-                if d2 < min_d2:
-                    min_d2 = d2
-            for hi in range(len(hole_polys)):
-                var hp = hole_polys[hi].copy()
-                for k in range(len(hp)):
-                    var d2 = _seg_dist_sq_2d(q, hp[k], hp[(k + 1) % len(hp)])
+    for pass_idx in range(2):
+        var grid_n = ng if pass_idx == 0 else 29
+        for iu in range(1, grid_n):
+            var u = u0 + (u1 - u0) * (Float64(iu) / Float64(grid_n))
+            for iv in range(1, grid_n):
+                var v = v0 + (v1 - v0) * (Float64(iv) / Float64(grid_n))
+                var q = Vec2d(u, v)
+                if not face.contains_uv(q, 24):
+                    continue
+                var min_d2 = 1.0e300
+                for k in range(len(poly)):
+                    var d2 = _seg_dist_sq_2d(q, poly[k], poly[(k + 1) % len(poly)])
                     if d2 < min_d2:
                         min_d2 = d2
-            if min_d2 > best_clear:
-                best_clear = min_d2
-                best_uv = q
+                for hi in range(len(hole_polys)):
+                    var hp = hole_polys[hi].copy()
+                    for k in range(len(hp)):
+                        var d2 = _seg_dist_sq_2d(q, hp[k], hp[(k + 1) % len(hp)])
+                        if d2 < min_d2:
+                            min_d2 = d2
+                if min_d2 > best_clear:
+                    best_clear = min_d2
+                    best_uv = q
+        if best_clear >= 0.0:
+            break
 
     var ev = face.eval_d2(best_uv.u, best_uv.v)
     return (ev.p, ev.normal)
@@ -2843,6 +2984,25 @@ def _unify_edges_with_topo_common_blocks(
     mut solid: TrimmedBRepSolid,
 ) -> Int:
     """Use `TopoBRep`, `PaveBlock`, and `CommonBlock` to weld coincident vertices & edges."""
+    # First weld coincident vertices (matching TopoBRep 1e-5 tolerance) so unified edges share vertex IDs
+    var nv = len(solid.vertices)
+    var v_canon = List[Int]()
+    var v_tol2 = 1.0e-10  # (1e-5)^2
+    for vi in range(nv):
+        var p = solid.vertices[vi]
+        var found = vi
+        for vj in range(vi):
+            if v_canon[vj] == vj and vec3d_dist_sq(solid.vertices[vj], p) <= v_tol2:
+                found = vj
+                break
+        v_canon.append(found)
+    for eid in range(len(solid.edges)):
+        var cv0 = v_canon[solid.edges[eid].v0]
+        var cv1 = v_canon[solid.edges[eid].v1]
+        if solid.edges[eid].is_degenerate or cv0 != cv1:
+            solid.edges[eid].v0 = cv0
+            solid.edges[eid].v1 = cv1
+
     var topo = TopoBRep()
     var v_to_topo = List[Int]()
     for vi in range(len(solid.vertices)):
@@ -2908,11 +3068,13 @@ def _unify_edges_with_topo_common_blocks(
                 solid.faces[fi].outer_loop.coedges[ci].curve_3d = solid.edges[new_e].curve_3d.copy()
                 if flp:
                     solid.faces[fi].outer_loop.coedges[ci].same_sense = not solid.faces[fi].outer_loop.coedges[ci].same_sense
-                    var uvb = _face_uv_bounds(solid.faces[fi])
-                    var pc_new = _fit_pcurve_for_curve_3d(
-                        solid.faces[fi], solid.edges[new_e].curve_3d, uvb[0].u, uvb[1].u, 25
-                    )
-                    solid.faces[fi].outer_loop.coedges[ci].pcurve = pc_new^
+                var uvb = _face_uv_bounds(solid.faces[fi])
+                var pc_new = _fit_pcurve_for_curve_3d(
+                    solid.faces[fi], solid.edges[new_e].curve_3d, uvb[0].u, uvb[1].u, 25
+                )
+                solid.faces[fi].outer_loop.coedges[ci].t0 = pc_new.t0
+                solid.faces[fi].outer_loop.coedges[ci].t1 = pc_new.t1
+                solid.faces[fi].outer_loop.coedges[ci].pcurve = pc_new^
         for hi in range(len(solid.faces[fi].inner_loops)):
             for ci in range(len(solid.faces[fi].inner_loops[hi].coedges)):
                 var old_e = solid.faces[fi].inner_loops[hi].coedges[ci].edge_id
@@ -2923,11 +3085,13 @@ def _unify_edges_with_topo_common_blocks(
                     solid.faces[fi].inner_loops[hi].coedges[ci].curve_3d = solid.edges[new_e].curve_3d.copy()
                     if flp:
                         solid.faces[fi].inner_loops[hi].coedges[ci].same_sense = not solid.faces[fi].inner_loops[hi].coedges[ci].same_sense
-                        var uvb = _face_uv_bounds(solid.faces[fi])
-                        var pc_new = _fit_pcurve_for_curve_3d(
-                            solid.faces[fi], solid.edges[new_e].curve_3d, uvb[0].u, uvb[1].u, 25
-                        )
-                        solid.faces[fi].inner_loops[hi].coedges[ci].pcurve = pc_new^
+                    var uvb = _face_uv_bounds(solid.faces[fi])
+                    var pc_new = _fit_pcurve_for_curve_3d(
+                        solid.faces[fi], solid.edges[new_e].curve_3d, uvb[0].u, uvb[1].u, 25
+                    )
+                    solid.faces[fi].inner_loops[hi].coedges[ci].t0 = pc_new.t0
+                    solid.faces[fi].inner_loops[hi].coedges[ci].t1 = pc_new.t1
+                    solid.faces[fi].inner_loops[hi].coedges[ci].pcurve = pc_new^
 
     return len(commons)
 
@@ -3039,15 +3203,25 @@ def brep_boolean_curved(
                 ssi_on_a[fi].append(_FaceSSIEdge(eid, v0, v1, c3, pca))
                 ssi_on_b[fj].append(_FaceSSIEdge(eid, v0, v1, c3, pcb))
 
-                # Register paves on any original boundary edges of fa or fb hit by endpoints
+                # Register paves on any original outer or inner boundary edges of fa or fb hit by endpoints
                 for ce_i in range(len(fa.outer_loop.coedges)):
                     var oe_id = fa.outer_loop.coedges[ce_i].edge_id
                     _collect_edge_pave(work.edges[oe_id], p0, v0, paves)
                     _collect_edge_pave(work.edges[oe_id], p1, v1, paves)
+                for hi in range(len(fa.inner_loops)):
+                    for ce_i in range(len(fa.inner_loops[hi].coedges)):
+                        var oe_id = fa.inner_loops[hi].coedges[ce_i].edge_id
+                        _collect_edge_pave(work.edges[oe_id], p0, v0, paves)
+                        _collect_edge_pave(work.edges[oe_id], p1, v1, paves)
                 for ce_j in range(len(fb.outer_loop.coedges)):
                     var oe_id = fb.outer_loop.coedges[ce_j].edge_id
                     _collect_edge_pave(work.edges[oe_id], p0, v0, paves)
                     _collect_edge_pave(work.edges[oe_id], p1, v1, paves)
+                for hj in range(len(fb.inner_loops)):
+                    for ce_j in range(len(fb.inner_loops[hj].coedges)):
+                        var oe_id = fb.inner_loops[hj].coedges[ce_j].edge_id
+                        _collect_edge_pave(work.edges[oe_id], p0, v0, paves)
+                        _collect_edge_pave(work.edges[oe_id], p1, v1, paves)
 
     # -----------------------------------------------------------------------
     # Stage 3: Split Paved Boundary Edges + Split Face UV Domains + Unify `CommonBlock`s

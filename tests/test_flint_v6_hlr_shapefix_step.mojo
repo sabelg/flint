@@ -16,6 +16,17 @@ Tests:
        `ELLIPSE`, `SURFACE_OF_REVOLUTION`, `SURFACE_OF_LINEAR_EXTRUSION`, `BREP_WITH_VOIDS`,
        `OPEN_SHELL`, and `MAPPED_ITEM` + `REPRESENTATION_MAP` + `CARTESIAN_TRANSFORMATION_OPERATOR_3D`.
      - `.MILLI.` and `.METRE.` SI unit scale verification.
+  4. NIST CAx-IF / OpenCASCADE 7.x Complex Multi-Line AP242 Torture Fixture:
+     - Multi-line combined `BOUNDED_SURFACE` + `B_SPLINE_SURFACE` + `B_SPLINE_SURFACE_WITH_KNOTS` +
+       `RATIONAL_B_SPLINE_SURFACE` + `REPRESENTATION_ITEM` + `SURFACE` entities.
+     - `ADVANCED_BREP_SHAPE_REPRESENTATION`, `MANIFOLD_SURFACE_SHAPE_REPRESENTATION`,
+       `PCURVE` + `DEFINITIONAL_REPRESENTATION`, `SURFACE_CURVE`, `SEAM_CURVE`, `STYLED_ITEM` + `COLOUR_RGB`,
+       and `CONVERSION_BASED_UNIT('DEGREE', ...)` plane-angle non-interference with `.MILLI. .METRE.`.
+  5. SolidWorks Inch Assembly + Complex Unit + `STYLED_ITEM` + `NAUO` + `PCURVE` Torture Fixture:
+     - Complex `CONVERSION_BASED_UNIT('INCH', ...)` + `LENGTH_UNIT()` + `NAMED_UNIT(...)` +
+       `GLOBAL_UNIT_ASSIGNED_CONTEXT`, `NEXT_ASSEMBLY_USAGE_OCCURRENCE` +
+       `CONTEXT_DEPENDENT_SHAPE_REPRESENTATION` + complex `REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION`,
+       multi-body `STYLED_ITEM` -> `COLOUR_RGB`, `PCURVE`, complex rational surface, plus `FOOT` (`0.3048 m`) check.
 """
 
 from std.collections import List
@@ -404,9 +415,513 @@ def test_commercial_step_v6_parser() raises:
     )
 
 
+# ============================================================================
+# Test 4: NIST CAx-IF / OpenCASCADE 7.x Complex Multi-Line AP242 Torture Fixture
+# ============================================================================
+
+
+def test_nist_caxif_occt_ap242_torture() raises:
+    var caxif_step = String(
+        "ISO-10303-21;\n"
+        "HEADER;\n"
+        "/* NIST CAx-IF / OpenCASCADE 7.7 / FreeCAD 1.0 AP242 Torture Corpus Fixture */\n"
+        "FILE_DESCRIPTION(('Open CASCADE Model','CAx-IF AP242 Complex NURBS Benchmark'),'2;1');\n"
+        "FILE_NAME('nist_caxif_nurbs_patch.stp','2026-12-24T06:00:00',('NIST CAx-IF'),('FreeCAD 1.0'),\n"
+        "  'Open CASCADE STEP processor 7.7','Open CASCADE 7.7','');\n"
+        "FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF { 1 0 10303 442 1 1 4 }'));\n"
+        "ENDSEC;\n"
+        "DATA;\n"
+        "/* Units: SI millimetres + plane-angle DEGREE conversion (must NOT override length unit!) */\n"
+        "#1 = ( LENGTH_UNIT()\n"
+        "       NAMED_UNIT(*)\n"
+        "       SI_UNIT(.MILLI., .METRE.) );\n"
+        "#2 = ( NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($, .RADIAN.) );\n"
+        "#3 = PLANE_ANGLE_MEASURE_WITH_UNIT(PLANE_ANGLE_MEASURE(0.0174532925199433), #2);\n"
+        "#4 = DIMENSIONAL_EXPONENTS(0., 0., 0., 0., 0., 0., 0.);\n"
+        "#5 = ( CONVERSION_BASED_UNIT('DEGREE', #3)\n"
+        "       NAMED_UNIT(#4)\n"
+        "       PLANE_ANGLE_UNIT() );\n"
+        "#6 = ( NAMED_UNIT(*) SI_UNIT($, .STERADIAN.) SOLID_ANGLE_UNIT() );\n"
+        "#7 = UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-07), #1, 'distance_accuracy_value',\n"
+        "       'confusion accuracy');\n"
+        "#8 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3)\n"
+        "       GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#7))\n"
+        "       GLOBAL_UNIT_ASSIGNED_CONTEXT((#1, #5, #6))\n"
+        "       REPRESENTATION_CONTEXT('Context #1', '3D Context with UNIT and UNCERTAINTY') );\n"
+        "\n"
+        "/* 16 control points (4x4 bicubic grid, in mm) for Complex Rational B-Spline Surface #42 */\n"
+        "#10 = CARTESIAN_POINT('', (0., 0., 0.));\n"
+        "#11 = CARTESIAN_POINT('', (0., 33.3333333333333, 5.));\n"
+        "#12 = CARTESIAN_POINT('', (0., 66.6666666666667, 5.));\n"
+        "#13 = CARTESIAN_POINT('', (0., 100., 0.));\n"
+        "#14 = CARTESIAN_POINT('', (33.3333333333333, 0., 5.));\n"
+        "#15 = CARTESIAN_POINT('', (33.3333333333333, 33.3333333333333, 18.));\n"
+        "#16 = CARTESIAN_POINT('', (33.3333333333333, 66.6666666666667, 18.));\n"
+        "#17 = CARTESIAN_POINT('', (33.3333333333333, 100., 5.));\n"
+        "#18 = CARTESIAN_POINT('', (66.6666666666667, 0., 5.));\n"
+        "#19 = CARTESIAN_POINT('', (66.6666666666667, 33.3333333333333, 18.));\n"
+        "#20 = CARTESIAN_POINT('', (66.6666666666667, 66.6666666666667, 18.));\n"
+        "#21 = CARTESIAN_POINT('', (66.6666666666667, 100., 5.));\n"
+        "#22 = CARTESIAN_POINT('', (100., 0., 0.));\n"
+        "#23 = CARTESIAN_POINT('', (100., 33.3333333333333, 5.));\n"
+        "#24 = CARTESIAN_POINT('', (100., 66.6666666666667, 5.));\n"
+        "#25 = CARTESIAN_POINT('', (100., 100., 0.));\n"
+        "\n"
+        "/* Complex multi-line combined rational bicubic B-spline surface (OCCT 7.x idiom) */\n"
+        "#42 = ( BOUNDED_SURFACE()\n"
+        "        B_SPLINE_SURFACE(3, 3, (\n"
+        "          (#10, #11, #12, #13),\n"
+        "          (#14, #15, #16, #17),\n"
+        "          (#18, #19, #20, #21),\n"
+        "          (#22, #23, #24, #25)),\n"
+        "          .UNSPECIFIED., .F., .F., .F.)\n"
+        "        B_SPLINE_SURFACE_WITH_KNOTS(\n"
+        "          (4, 4), (4, 4), (0., 1.), (0., 1.), .UNSPECIFIED.)\n"
+        "        GEOMETRIC_REPRESENTATION_ITEM()\n"
+        "        RATIONAL_B_SPLINE_SURFACE((\n"
+        "          /* row 0 */ (1., 1., 1., 1.),\n"
+        "          /* row 1 */ (1., 0.707106781186548, 0.707106781186548, 1.),\n"
+        "          /* row 2 */ (1., 0.707106781186548, 0.707106781186548, 1.),\n"
+        "          /* row 3 */ (1., 1., 1., 1.)))\n"
+        "        REPRESENTATION_ITEM('CAxIF_Bicubic_Fillet')\n"
+        "        SURFACE() );\n"
+        "\n"
+        "/* Second complex rational surface: biquadratic (2x2, 3x3 grid) dome patch */\n"
+        "#30 = CARTESIAN_POINT('', (0., 0., 20.));\n"
+        "#31 = CARTESIAN_POINT('', (0., 50., 35.));\n"
+        "#32 = CARTESIAN_POINT('', (0., 100., 20.));\n"
+        "#33 = CARTESIAN_POINT('', (50., 0., 35.));\n"
+        "#34 = CARTESIAN_POINT('', (50., 50., 50.));\n"
+        "#35 = CARTESIAN_POINT('', (50., 100., 35.));\n"
+        "#36 = CARTESIAN_POINT('', (100., 0., 20.));\n"
+        "#37 = CARTESIAN_POINT('', (100., 50., 35.));\n"
+        "#38 = CARTESIAN_POINT('', (100., 100., 20.));\n"
+        "#43 = ( BOUNDED_SURFACE()\n"
+        "        B_SPLINE_SURFACE(2, 2, (\n"
+        "          (#30, #31, #32),\n"
+        "          (#33, #34, #35),\n"
+        "          (#36, #37, #38)),\n"
+        "          .UNSPECIFIED., .F., .F., .F.)\n"
+        "        B_SPLINE_SURFACE_WITH_KNOTS((3, 3), (3, 3), (0., 1.), (0., 1.), .PIECEWISE_BEZIER_KNOTS.)\n"
+        "        GEOMETRIC_REPRESENTATION_ITEM()\n"
+        "        RATIONAL_B_SPLINE_SURFACE((\n"
+        "          (1., 0.707106781186548, 1.),\n"
+        "          (0.707106781186548, 0.5, 0.707106781186548),\n"
+        "          (1., 0.707106781186548, 1.)))\n"
+        "        REPRESENTATION_ITEM('')\n"
+        "        SURFACE() );\n"
+        "\n"
+        "/* 2D parameter-space PCURVEs + DEFINITIONAL_REPRESENTATION + SURFACE_CURVE + SEAM_CURVE */\n"
+        "#50 = ( GEOMETRIC_REPRESENTATION_CONTEXT(2)\n"
+        "        PARAMETRIC_REPRESENTATION_CONTEXT()\n"
+        "        REPRESENTATION_CONTEXT('2D SPACE', '') );\n"
+        "#51 = CARTESIAN_POINT('', (0., 0.));\n"
+        "#52 = DIRECTION('', (1., 0.));\n"
+        "#53 = VECTOR('', #52, 1.);\n"
+        "#54 = LINE('TrimU0', #51, #53);\n"
+        "#55 = DEFINITIONAL_REPRESENTATION('', (#54), #50);\n"
+        "#56 = PCURVE('PCurve_Edge1_S1', #42, #55);\n"
+        "\n"
+        "#57 = CARTESIAN_POINT('', (0., 0.));\n"
+        "#58 = CARTESIAN_POINT('', (0.5, 0.25));\n"
+        "#59 = CARTESIAN_POINT('', (1., 0.));\n"
+        "#60 = ( BOUNDED_CURVE()\n"
+        "        B_SPLINE_CURVE(2, (#57, #58, #59), .UNSPECIFIED., .F., .F.)\n"
+        "        B_SPLINE_CURVE_WITH_KNOTS((3, 3), (0., 1.), .PIECEWISE_BEZIER_KNOTS.)\n"
+        "        CURVE()\n"
+        "        GEOMETRIC_REPRESENTATION_ITEM()\n"
+        "        RATIONAL_B_SPLINE_CURVE((1., 0.707106781186548, 1.))\n"
+        "        REPRESENTATION_ITEM('Trim2D_NURBS') );\n"
+        "#61 = DEFINITIONAL_REPRESENTATION('', (#60), #50);\n"
+        "#62 = PCURVE('PCurve_Seam_A', #42, #61);\n"
+        "#63 = PCURVE('PCurve_Seam_B', #43, #55);\n"
+        "\n"
+        "#64 = DIRECTION('', (1., 0., 0.));\n"
+        "#65 = VECTOR('', #64, 100.);\n"
+        "#66 = LINE('Edge3D_Base', #10, #65);\n"
+        "#67 = SURFACE_CURVE('SurfCurve_1', #66, (#56), .PCURVE_S1.);\n"
+        "#68 = SEAM_CURVE('SeamCurve_1', #66, (#62, #63), .CURVE_3D.);\n"
+        "\n"
+        "/* Topology: ADVANCED_FACE, OPEN_SHELL, CLOSED_SHELL, ADVANCED_BREP & MANIFOLD_SURFACE reps */\n"
+        "#70 = ADVANCED_FACE('FilletFace', (), #42, .T.);\n"
+        "#71 = ADVANCED_FACE('DomeFace', (), #43, .T.);\n"
+        "#72 = OPEN_SHELL('NurbsSkin', (#70, #71));\n"
+        "#73 = SHELL_BASED_SURFACE_MODEL('SurfacePatchModel', (#72));\n"
+        "#74 = MANIFOLD_SURFACE_SHAPE_REPRESENTATION('NurbsSurfaceRep', (#73), #8);\n"
+        "#75 = CLOSED_SHELL('SolidShell', (#70, #71));\n"
+        "#76 = MANIFOLD_SOLID_BREP('NurbsSolid', #75);\n"
+        "#77 = ADVANCED_BREP_SHAPE_REPRESENTATION('MainBRepRep', (#76), #8);\n"
+        "\n"
+        "/* Styling: STYLED_ITEM -> ... -> COLOUR_RGB */\n"
+        "#80 = COLOUR_RGB('CAxIF_Cyan', 0.15, 0.55, 0.85);\n"
+        "#81 = FILL_AREA_STYLE_COLOUR('', #80);\n"
+        "#82 = FILL_AREA_STYLE('', (#81));\n"
+        "#83 = SURFACE_STYLE_FILL_AREA(#82);\n"
+        "#84 = SURFACE_SIDE_STYLE('', (#83));\n"
+        "#85 = SURFACE_STYLE_USAGE(.BOTH., #84);\n"
+        "#86 = PRESENTATION_STYLE_ASSIGNMENT((#85));\n"
+        "#87 = STYLED_ITEM('FilletFaceColor', (#86), #70);\n"
+        "#88 = MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION('', (#87), #8);\n"
+        "ENDSEC;\n"
+        "END-ISO-10303-21;\n"
+    )
+
+    var rep = import_commercial_step_v6(caxif_step)
+    assert_true(rep.ok)
+    assert_true(rep.schema_name.find("AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF").or_else(-1) >= 0)
+    # Plane-angle DEGREE conversion unit must NOT override SI MILLIMETRE length unit!
+    assert_equal(rep.unit_name, "MILLIMETRE")
+    _assert_near(rep.unit_scale_to_meters, 0.001, 1.0e-12)
+
+    # Verify required summary counts on CommercialStepReport
+    assert_equal(rep.complex_rational_surfaces, 2)
+    assert_equal(rep.pcurves, 3)
+    assert_equal(rep.styled_items, 1)
+    assert_equal(rep.nauo_links, 0)
+    assert_equal(rep.cartesian_points, 29)  # 16 + 9 (3D) + 4 (2D)
+
+    # Verify complex rational B-spline surface #42 details
+    assert_equal(len(rep.rational_surfaces), 2)
+    assert_equal(rep.rational_surfaces[0].entity_id, 42)
+    assert_equal(rep.rational_surfaces[0].name, "CAxIF_Bicubic_Fillet")
+    assert_true(rep.rational_surfaces[0].is_complex)
+    assert_true(rep.rational_surfaces[0].is_rational)
+    assert_equal(rep.rational_surfaces[0].degree_u, 3)
+    assert_equal(rep.rational_surfaces[0].degree_v, 3)
+    assert_equal(rep.rational_surfaces[0].num_u, 4)
+    assert_equal(rep.rational_surfaces[0].num_v, 4)
+    assert_equal(len(rep.rational_surfaces[0].control_points), 16)
+    assert_equal(len(rep.rational_surfaces[0].weights), 16)
+    assert_equal(len(rep.rational_surfaces[0].u_multiplicities), 2)
+    assert_equal(rep.rational_surfaces[0].u_multiplicities[0], 4)
+    assert_equal(rep.rational_surfaces[0].u_multiplicities[1], 4)
+    _assert_near(rep.rational_surfaces[0].u_knots[0], 0.0, 1.0e-12)
+    _assert_near(rep.rational_surfaces[0].u_knots[1], 1.0, 1.0e-12)
+    # Control point #25 = (100., 100., 0.) mm -> (0.1, 0.1, 0.0) m
+    _assert_near(rep.rational_surfaces[0].control_points[15].x, 0.1, 1.0e-9)
+    _assert_near(rep.rational_surfaces[0].control_points[15].y, 0.1, 1.0e-9)
+    # Interior weight [1, 1] = idx 5 -> 0.707106781186548
+    _assert_near(rep.rational_surfaces[0].weights[5], 0.707106781186548, 1.0e-12)
+
+    # Verify second complex rational surface #43 (biquadratic 3x3)
+    assert_equal(rep.rational_surfaces[1].entity_id, 43)
+    assert_equal(rep.rational_surfaces[1].degree_u, 2)
+    assert_equal(rep.rational_surfaces[1].degree_v, 2)
+    assert_equal(rep.rational_surfaces[1].num_u, 3)
+    assert_equal(rep.rational_surfaces[1].num_v, 3)
+    assert_equal(len(rep.rational_surfaces[1].control_points), 9)
+    assert_equal(len(rep.rational_surfaces[1].weights), 9)
+    _assert_near(rep.rational_surfaces[1].weights[4], 0.5, 1.0e-12)
+    assert_equal(rep.rational_surfaces[1].knot_spec, "PIECEWISE_BEZIER_KNOTS")
+
+    # Verify ADVANCED_BREP_SHAPE_REPRESENTATION & MANIFOLD_SURFACE_SHAPE_REPRESENTATION
+    assert_equal(rep.get_count("ADVANCED_BREP_SHAPE_REPRESENTATION"), 1)
+    assert_equal(rep.get_count("MANIFOLD_SURFACE_SHAPE_REPRESENTATION"), 1)
+    assert_equal(len(rep.shape_reps), 2)
+    assert_equal(rep.shape_reps[0].rep_type, "MANIFOLD_SURFACE_SHAPE_REPRESENTATION")
+    assert_equal(rep.shape_reps[0].name, "NurbsSurfaceRep")
+    assert_equal(rep.shape_reps[1].rep_type, "ADVANCED_BREP_SHAPE_REPRESENTATION")
+    assert_equal(rep.shape_reps[1].name, "MainBRepRep")
+
+    # Verify PCURVE + DEFINITIONAL_REPRESENTATION + SURFACE_CURVE + SEAM_CURVE
+    assert_equal(len(rep.pcurve_list), 3)
+    assert_equal(rep.pcurve_list[0].basis_surface_type, "RATIONAL_B_SPLINE_SURFACE")
+    assert_equal(rep.pcurve_list[0].curve_2d_type, "LINE")
+    assert_equal(rep.pcurve_list[1].basis_surface_type, "RATIONAL_B_SPLINE_SURFACE")
+    assert_equal(rep.pcurve_list[1].curve_2d_type, "RATIONAL_B_SPLINE_CURVE")
+    assert_equal(len(rep.surface_curves), 2)
+    assert_false(rep.surface_curves[0].is_seam)
+    assert_equal(rep.surface_curves[0].curve_3d_type, "LINE")
+    assert_equal(len(rep.surface_curves[0].associated_pcurve_refs), 1)
+    assert_true(rep.surface_curves[1].is_seam)
+    assert_equal(len(rep.surface_curves[1].associated_pcurve_refs), 2)
+    assert_equal(rep.surface_curves[1].master_representation, "CURVE_3D")
+
+    # Verify STYLED_ITEM -> COLOUR_RGB
+    assert_equal(len(rep.styled_item_list), 1)
+    assert_true(rep.styled_item_list[0].has_rgb)
+    assert_equal(rep.styled_item_list[0].color_name, "CAxIF_Cyan")
+    assert_equal(rep.styled_item_list[0].target_type, "ADVANCED_FACE")
+    _assert_near(rep.styled_item_list[0].r, 0.15, 1.0e-9)
+    _assert_near(rep.styled_item_list[0].g, 0.55, 1.0e-9)
+    _assert_near(rep.styled_item_list[0].b, 0.85, 1.0e-9)
+
+    print(
+        "[PASS] Test 4: NIST CAx-IF / OCCT 7.x AP242 Torture (unit="
+        + rep.unit_name
+        + ", complex_nurbs="
+        + String(rep.complex_rational_surfaces)
+        + ", pcurves="
+        + String(rep.pcurves)
+        + ", styled="
+        + String(rep.styled_items)
+        + ", pts="
+        + String(rep.cartesian_points)
+        + ")"
+    )
+
+
+# ============================================================================
+# Test 5: SolidWorks Inch Assembly + Complex Unit + STYLED_ITEM + NAUO + PCURVE
+# ============================================================================
+
+
+def test_solidworks_inch_assembly_torture() raises:
+    var sw_step = String(
+        "ISO-10303-21;\n"
+        "HEADER;\n"
+        "/* SolidWorks Imperial Assembly AP214/AP242 Export Torture Fixture */\n"
+        "FILE_DESCRIPTION(('SolidWorks Imperial Assembly'),'2;1');\n"
+        "FILE_NAME('gearbox_assy.STEP','2026-12-24T06:00:00',('SW_Eng'),('SolidWorks Corp'),\n"
+        "  'SolidWorks 2025 SP3','SOLIDWORKS 2025','');\n"
+        "FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));\n"
+        "ENDSEC;\n"
+        "DATA;\n"
+        "/* Complex combined CONVERSION_BASED_UNIT('INCH') + LENGTH_UNIT + NAMED_UNIT */\n"
+        "#10 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI., .METRE.) );\n"
+        "#11 = LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4), #10);\n"
+        "#12 = DIMENSIONAL_EXPONENTS(1., 0., 0., 0., 0., 0., 0.);\n"
+        "#13 = ( CONVERSION_BASED_UNIT('INCH', #11)\n"
+        "        LENGTH_UNIT()\n"
+        "        NAMED_UNIT(#12) );\n"
+        "#14 = ( NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($, .RADIAN.) );\n"
+        "#15 = ( NAMED_UNIT(*) SI_UNIT($, .STERADIAN.) SOLID_ANGLE_UNIT() );\n"
+        "#16 = UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-05), #13, 'distance_accuracy_value', '');\n"
+        "#17 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3)\n"
+        "        GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#16))\n"
+        "        GLOBAL_UNIT_ASSIGNED_CONTEXT((#13, #14, #15))\n"
+        "        REPRESENTATION_CONTEXT('3D', 'SolidWorks Inch Context') );\n"
+        "\n"
+        "/* Product tree: Gearbox_Top_Assy -> Housing_Block + Drive_Shaft */\n"
+        "#100 = APPLICATION_CONTEXT('automotive design');\n"
+        "#101 = PRODUCT_CONTEXT('', #100, 'mechanical');\n"
+        "#102 = PRODUCT('ASM-001', 'Gearbox_Top_Assy', '', (#101));\n"
+        "#103 = PRODUCT_DEFINITION_FORMATION('1', '', #102);\n"
+        "#104 = PRODUCT_DEFINITION_CONTEXT('part definition', #100, 'design');\n"
+        "#105 = PRODUCT_DEFINITION('design', '', #103, #104);\n"
+        "\n"
+        "#110 = PRODUCT('PRT-101', 'Housing_Block', '', (#101));\n"
+        "#111 = PRODUCT_DEFINITION_FORMATION('1', '', #110);\n"
+        "#112 = PRODUCT_DEFINITION('design', '', #111, #104);\n"
+        "\n"
+        "#120 = PRODUCT('PRT-102', 'Drive_Shaft', '', (#101));\n"
+        "#121 = PRODUCT_DEFINITION_FORMATION('1', '', #120);\n"
+        "#122 = PRODUCT_DEFINITION('design', '', #121, #104);\n"
+        "\n"
+        "/* Geometry frames & commercial surfaces (in inches) */\n"
+        "#200 = CARTESIAN_POINT('Origin', (0., 0., 0.));\n"
+        "#201 = DIRECTION('Z', (0., 0., 1.));\n"
+        "#202 = DIRECTION('X', (1., 0., 0.));\n"
+        "#203 = DIRECTION('Y', (0., 1., 0.));\n"
+        "#204 = AXIS2_PLACEMENT_3D('RootFrame', #200, #201, #202);\n"
+        "#205 = CARTESIAN_POINT('HousingPos', (4., 0., 0.));\n"
+        "#206 = AXIS2_PLACEMENT_3D('HousingPlace', #205, #201, #202);\n"
+        "#207 = CARTESIAN_POINT('ShaftPos', (0., 2.5, 1.));\n"
+        "#208 = AXIS2_PLACEMENT_3D('ShaftPlace', #207, #201, #203);\n"
+        "\n"
+        "#210 = ELLIPSE('PortProfile', #204, 1.5, 0.75);\n"
+        "#211 = AXIS1_PLACEMENT('ShaftRevAxis', #200, #201);\n"
+        "#212 = SURFACE_OF_REVOLUTION('ShaftFillet', #210, #211);\n"
+        "#213 = VECTOR('BossExtrude', #201, 2.0);\n"
+        "#214 = SURFACE_OF_LINEAR_EXTRUSION('HousingWall', #210, #213);\n"
+        "\n"
+        "/* Complex rational blend patch (bilinear 2x2) inside Housing_Block */\n"
+        "#220 = CARTESIAN_POINT('', (0., 0., 0.));\n"
+        "#221 = CARTESIAN_POINT('', (0., 2., 0.));\n"
+        "#222 = CARTESIAN_POINT('', (2., 0., 0.5));\n"
+        "#223 = CARTESIAN_POINT('', (2., 2., 0.5));\n"
+        "#224 = ( BOUNDED_SURFACE()\n"
+        "         B_SPLINE_SURFACE(1, 1, ((#220, #221), (#222, #223)), .UNSPECIFIED., .F., .F., .F.)\n"
+        "         B_SPLINE_SURFACE_WITH_KNOTS((2, 2), (2, 2), (0., 1.), (0., 1.), .UNSPECIFIED.)\n"
+        "         GEOMETRIC_REPRESENTATION_ITEM()\n"
+        "         RATIONAL_B_SPLINE_SURFACE(((1., 1.), (1., 1.)))\n"
+        "         REPRESENTATION_ITEM('SW_Blend_Patch')\n"
+        "         SURFACE() );\n"
+        "\n"
+        "/* PCURVEs + DEFINITIONAL_REPRESENTATION + SURFACE_CURVE + SEAM_CURVE */\n"
+        "#230 = ( GEOMETRIC_REPRESENTATION_CONTEXT(2)\n"
+        "         PARAMETRIC_REPRESENTATION_CONTEXT()\n"
+        "         REPRESENTATION_CONTEXT('2D', '') );\n"
+        "#231 = CARTESIAN_POINT('', (0., 0.));\n"
+        "#232 = DIRECTION('', (0., 1.));\n"
+        "#233 = VECTOR('', #232, 1.);\n"
+        "#234 = LINE('SW_PCurveLine', #231, #233);\n"
+        "#235 = DEFINITIONAL_REPRESENTATION('', (#234), #230);\n"
+        "#236 = PCURVE('SW_PC1', #224, #235);\n"
+        "#237 = PCURVE('SW_PC2', #212, #235);\n"
+        "#238 = LINE('SW_3DEdge', #220, #213);\n"
+        "#239 = SURFACE_CURVE('SW_SC', #238, (#236), .PCURVE_S1.);\n"
+        "#240 = SEAM_CURVE('SW_Seam', #238, (#236, #237), .PCURVE_S2.);\n"
+        "\n"
+        "/* Shells, BREP_WITH_VOIDS, OPEN_SHELL, ADVANCED_BREP_SHAPE_REPRESENTATION */\n"
+        "#250 = ADVANCED_FACE('HousingFace1', (), #224, .T.);\n"
+        "#251 = ADVANCED_FACE('ShaftFace1', (), #212, .T.);\n"
+        "#252 = CLOSED_SHELL('HousingOuter', (#250));\n"
+        "#253 = CLOSED_SHELL('HousingVoid', (#250));\n"
+        "#254 = ORIENTED_CLOSED_SHELL('', *, #253, .F.);\n"
+        "#255 = BREP_WITH_VOIDS('HousingBody', #252, (#254));\n"
+        "#256 = OPEN_SHELL('CoverPatch', (#251));\n"
+        "#257 = ADVANCED_BREP_SHAPE_REPRESENTATION('Housing_Rep', (#255, #204), #17);\n"
+        "#258 = ADVANCED_BREP_SHAPE_REPRESENTATION('Shaft_Rep', (#251, #204), #17);\n"
+        "#259 = SHAPE_REPRESENTATION('TopAssy_Rep', (#204, #206, #208), #17);\n"
+        "\n"
+        "/* NAUO + CONTEXT_DEPENDENT_SHAPE_REPRESENTATION + complex RRWT (SolidWorks assembly links) */\n"
+        "#270 = NEXT_ASSEMBLY_USAGE_OCCURRENCE('1', 'Housing_Block-1', '', #105, #112, $);\n"
+        "#271 = PRODUCT_DEFINITION_SHAPE('', '', #270);\n"
+        "#272 = ITEM_DEFINED_TRANSFORMATION('', '', #204, #206);\n"
+        "#273 = ( REPRESENTATION_RELATIONSHIP('', '', #257, #259)\n"
+        "         REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#272)\n"
+        "         SHAPE_REPRESENTATION_RELATIONSHIP() );\n"
+        "#274 = CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#273, #271);\n"
+        "\n"
+        "#280 = NEXT_ASSEMBLY_USAGE_OCCURRENCE('2', 'Drive_Shaft-1', '', #105, #122, $);\n"
+        "#281 = PRODUCT_DEFINITION_SHAPE('', '', #280);\n"
+        "#282 = ITEM_DEFINED_TRANSFORMATION('', '', #204, #208);\n"
+        "#283 = ( REPRESENTATION_RELATIONSHIP('', '', #258, #259)\n"
+        "         REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#282)\n"
+        "         SHAPE_REPRESENTATION_RELATIONSHIP() );\n"
+        "#284 = CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#283, #281);\n"
+        "\n"
+        "/* Multi-body SolidWorks STYLED_ITEM -> COLOUR_RGB chains */\n"
+        "#300 = COLOUR_RGB('AnodizedRed', 0.85, 0.12, 0.10);\n"
+        "#301 = FILL_AREA_STYLE_COLOUR('', #300);\n"
+        "#302 = FILL_AREA_STYLE('', (#301));\n"
+        "#303 = SURFACE_STYLE_FILL_AREA(#302);\n"
+        "#304 = SURFACE_SIDE_STYLE('', (#303));\n"
+        "#305 = SURFACE_STYLE_USAGE(.BOTH., #304);\n"
+        "#306 = PRESENTATION_STYLE_ASSIGNMENT((#305));\n"
+        "#307 = STYLED_ITEM('HousingStyle', (#306), #255);\n"
+        "\n"
+        "#310 = COLOUR_RGB('MachinedAlum', 0.76, 0.78, 0.80);\n"
+        "#311 = FILL_AREA_STYLE_COLOUR('', #310);\n"
+        "#312 = FILL_AREA_STYLE('', (#311));\n"
+        "#313 = SURFACE_STYLE_FILL_AREA(#312);\n"
+        "#314 = SURFACE_SIDE_STYLE('', (#313));\n"
+        "#315 = SURFACE_STYLE_USAGE(.BOTH., #314);\n"
+        "#316 = PRESENTATION_STYLE_ASSIGNMENT((#315));\n"
+        "#317 = STYLED_ITEM('ShaftStyle', (#316), #251);\n"
+        "ENDSEC;\n"
+        "END-ISO-10303-21;\n"
+    )
+
+    var rep = import_commercial_step_v6(sw_step)
+    assert_true(rep.ok)
+    assert_true(rep.schema_name.find("AUTOMOTIVE_DESIGN").or_else(-1) >= 0)
+    assert_equal(rep.unit_name, "INCH")
+    _assert_near(rep.unit_scale_to_meters, 0.0254, 1.0e-12)
+
+    # Verify required counts on CommercialStepReport
+    assert_equal(rep.complex_rational_surfaces, 1)
+    assert_equal(rep.pcurves, 2)
+    assert_equal(rep.styled_items, 2)
+    assert_equal(rep.nauo_links, 2)
+    assert_equal(rep.cartesian_points, 8)  # #200, #205, #207, #220..#223, #231
+
+    # Verify NAUO + CONTEXT_DEPENDENT_SHAPE_REPRESENTATION assembly tree & inch->meter placements
+    assert_equal(len(rep.assembly_links), 2)
+    assert_equal(rep.assembly_links[0].name, "Housing_Block-1")
+    assert_equal(rep.assembly_links[0].relating_product_name, "Gearbox_Top_Assy")
+    assert_equal(rep.assembly_links[0].related_product_name, "Housing_Block")
+    assert_equal(rep.assembly_links[0].cdsr_entity_id, 274)
+    assert_true(rep.assembly_links[0].has_transform)
+    _assert_near(rep.assembly_links[0].origin.x, 4.0 * 0.0254, 1.0e-9)
+    _assert_near(rep.assembly_links[0].origin.y, 0.0, 1.0e-9)
+
+    assert_equal(rep.assembly_links[1].name, "Drive_Shaft-1")
+    assert_equal(rep.assembly_links[1].relating_product_name, "Gearbox_Top_Assy")
+    assert_equal(rep.assembly_links[1].related_product_name, "Drive_Shaft")
+    assert_equal(rep.assembly_links[1].cdsr_entity_id, 284)
+    assert_true(rep.assembly_links[1].has_transform)
+    _assert_near(rep.assembly_links[1].origin.y, 2.5 * 0.0254, 1.0e-9)
+    _assert_near(rep.assembly_links[1].origin.z, 1.0 * 0.0254, 1.0e-9)
+
+    # Verify STYLED_ITEM -> COLOUR_RGB resolution
+    assert_equal(len(rep.styled_item_list), 2)
+    assert_true(rep.styled_item_list[0].has_rgb)
+    assert_equal(rep.styled_item_list[0].color_name, "AnodizedRed")
+    assert_equal(rep.styled_item_list[0].target_type, "BREP_WITH_VOIDS")
+    _assert_near(rep.styled_item_list[0].r, 0.85, 1.0e-9)
+    _assert_near(rep.styled_item_list[0].g, 0.12, 1.0e-9)
+    _assert_near(rep.styled_item_list[0].b, 0.10, 1.0e-9)
+
+    assert_true(rep.styled_item_list[1].has_rgb)
+    assert_equal(rep.styled_item_list[1].color_name, "MachinedAlum")
+    assert_equal(rep.styled_item_list[1].target_type, "ADVANCED_FACE")
+    _assert_near(rep.styled_item_list[1].r, 0.76, 1.0e-9)
+    _assert_near(rep.styled_item_list[1].g, 0.78, 1.0e-9)
+    _assert_near(rep.styled_item_list[1].b, 0.80, 1.0e-9)
+
+    # Verify PCURVE, SURFACE_CURVE, SEAM_CURVE & complex rational surface scaling
+    assert_equal(len(rep.pcurve_list), 2)
+    assert_equal(rep.pcurve_list[0].basis_surface_type, "RATIONAL_B_SPLINE_SURFACE")
+    assert_equal(rep.pcurve_list[1].basis_surface_type, "SURFACE_OF_REVOLUTION")
+    assert_equal(len(rep.surface_curves), 2)
+    _assert_near(rep.rational_surfaces[0].control_points[3].x, 2.0 * 0.0254, 1.0e-9)
+    _assert_near(rep.rational_surfaces[0].control_points[3].z, 0.5 * 0.0254, 1.0e-9)
+
+    # Verify commercial entities & shape reps
+    assert_equal(len(rep.shape_reps), 2)
+    assert_equal(len(rep.ellipses), 1)
+    assert_equal(len(rep.revolutions), 1)
+    assert_equal(len(rep.linear_extrusions), 1)
+    assert_equal(len(rep.breps_with_voids), 1)
+    assert_equal(len(rep.open_shells), 1)
+
+    # Also verify OCCT / SolidWorks complex combined FOOT unit (`0.3048 m`) — direct & chained!
+    var sw_foot_direct = String(
+        "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n"
+        "#10 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI., .METRE.) );\n"
+        "#11 = LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(304.8), #10);\n"
+        "#12 = DIMENSIONAL_EXPONENTS(1., 0., 0., 0., 0., 0., 0.);\n"
+        "#13 = ( CONVERSION_BASED_UNIT('FOOT', #11) LENGTH_UNIT() NAMED_UNIT(#12) );\n"
+        "#14 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#13))\n"
+        "        REPRESENTATION_CONTEXT('3D', 'Foot Context') );\n"
+        "ENDSEC;\nEND-ISO-10303-21;\n"
+    )
+    var rep_ft = import_commercial_step_v6(sw_foot_direct)
+    assert_true(rep_ft.ok)
+    assert_equal(rep_ft.unit_name, "FOOT")
+    _assert_near(rep_ft.unit_scale_to_meters, 0.3048, 1.0e-12)
+
+    var sw_foot_chained = String(
+        "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));\nENDSEC;\nDATA;\n"
+        "#10 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI., .METRE.) );\n"
+        "#11 = LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4), #10);\n"
+        "#12 = DIMENSIONAL_EXPONENTS(1., 0., 0., 0., 0., 0., 0.);\n"
+        "#13 = ( CONVERSION_BASED_UNIT('INCH', #11) LENGTH_UNIT() NAMED_UNIT(#12) );\n"
+        "#14 = LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(12.0), #13);\n"
+        "#15 = ( CONVERSION_BASED_UNIT('FOOT', #14) LENGTH_UNIT() NAMED_UNIT(#12) );\n"
+        "#16 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#15))\n"
+        "        REPRESENTATION_CONTEXT('3D', 'Chained Foot Context') );\n"
+        "ENDSEC;\nEND-ISO-10303-21;\n"
+    )
+    var rep_ft2 = import_commercial_step_v6(sw_foot_chained)
+    assert_true(rep_ft2.ok)
+    assert_equal(rep_ft2.unit_name, "FOOT")
+    _assert_near(rep_ft2.unit_scale_to_meters, 0.3048, 1.0e-12)
+
+    print(
+        "[PASS] Test 5: SolidWorks Inch Assembly + Complex Units (unit="
+        + rep.unit_name
+        + ", nauo="
+        + String(rep.nauo_links)
+        + ", styled="
+        + String(rep.styled_items)
+        + ", pcurves="
+        + String(rep.pcurves)
+        + ", complex_nurbs="
+        + String(rep.complex_rational_surfaces)
+        + ", foot_scale="
+        + String(rep_ft.unit_scale_to_meters)
+        + ")"
+    )
+
+
 def main() raises:
     print("=== Flint v6 Engineer 3: HLR Blueprints, ShapeFix Healing & Commercial STEP ===")
     test_hlr_hollow_plate_and_svg()
     test_shapefix_heal_corrupted_box()
     test_commercial_step_v6_parser()
+    test_nist_caxif_occt_ap242_torture()
+    test_solidworks_inch_assembly_torture()
     print("=== ALL ENGINEER 3 TESTS PASSED ===")

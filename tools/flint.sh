@@ -1365,6 +1365,38 @@ cmd_build() {
             "tests/test_flint_v11g_media_and_ui.mojo -> build/flint-v11g-media-and-ui-test"
         )
     fi
+    if [[ "$target" == "all" || "$target" == "test" || "$target" == "unit" || "$target" == "cad-v6" ]]; then
+        build_srcs+=(
+            "${ROOT}/tests/test_flint_v6_predicates_topo.mojo"
+            "${ROOT}/tests/test_flint_v6_nurbs_ssi.mojo"
+            "${ROOT}/tests/test_flint_v6_fillet_shell.mojo"
+            "${ROOT}/tests/test_flint_v6_gcs_ap242_gpu.mojo"
+            "${ROOT}/tests/test_flint_v6_boolean_unified.mojo"
+            "${ROOT}/tests/test_flint_v6_feature_tree.mojo"
+            "${ROOT}/tests/test_flint_v6_hlr_shapefix_step.mojo"
+            "${ROOT}/tests/test_flint_v6_cli_mcp.mojo"
+        )
+        build_outs+=(
+            "${ROOT}/build/flint-v6-predicates-topo-test"
+            "${ROOT}/build/flint-v6-nurbs-ssi-test"
+            "${ROOT}/build/flint-v6-fillet-shell-test"
+            "${ROOT}/build/flint-v6-gcs-ap242-gpu-test"
+            "${ROOT}/build/flint-v6-boolean-unified-test"
+            "${ROOT}/build/flint-v6-feature-tree-test"
+            "${ROOT}/build/flint-v6-hlr-shapefix-step-test"
+            "${ROOT}/build/flint-v6-cli-mcp-test"
+        )
+        build_labels+=(
+            "tests/test_flint_v6_predicates_topo.mojo -> build/flint-v6-predicates-topo-test"
+            "tests/test_flint_v6_nurbs_ssi.mojo -> build/flint-v6-nurbs-ssi-test"
+            "tests/test_flint_v6_fillet_shell.mojo -> build/flint-v6-fillet-shell-test"
+            "tests/test_flint_v6_gcs_ap242_gpu.mojo -> build/flint-v6-gcs-ap242-gpu-test"
+            "tests/test_flint_v6_boolean_unified.mojo -> build/flint-v6-boolean-unified-test"
+            "tests/test_flint_v6_feature_tree.mojo -> build/flint-v6-feature-tree-test"
+            "tests/test_flint_v6_hlr_shapefix_step.mojo -> build/flint-v6-hlr-shapefix-step-test"
+            "tests/test_flint_v6_cli_mcp.mojo -> build/flint-v6-cli-mcp-test"
+        )
+    fi
     if [[ "$target" == "all" || "$target" == "test" || "$target" == "e2e" ]]; then
         build_srcs+=("${ROOT}/tests/test_e2e.mojo")
         build_outs+=("${ROOT}/build/flint-e2e")
@@ -1752,6 +1784,25 @@ run_v5_suites() {
     done
 }
 
+run_cad_v6_suites() {
+    echo "[Flint] Running Flint v6 CAD Predicates & Topology test suite..."
+    "${ROOT}/build/flint-v6-predicates-topo-test"
+    echo "[Flint] Running Flint v6 CAD NURBS & SSI test suite..."
+    "${ROOT}/build/flint-v6-nurbs-ssi-test"
+    echo "[Flint] Running Flint v6 CAD Fillet & Shell test suite..."
+    "${ROOT}/build/flint-v6-fillet-shell-test"
+    echo "[Flint] Running Flint v6 CAD GCS/AP242/GPU test suite..."
+    "${ROOT}/build/flint-v6-gcs-ap242-gpu-test"
+    echo "[Flint] Running Flint v6 CAD Unified Boolean test suite..."
+    "${ROOT}/build/flint-v6-boolean-unified-test"
+    echo "[Flint] Running Flint v6 CAD Feature Tree test suite..."
+    "${ROOT}/build/flint-v6-feature-tree-test"
+    echo "[Flint] Running Flint v6 CAD HLR/ShapeFix/STEP test suite..."
+    "${ROOT}/build/flint-v6-hlr-shapefix-step-test"
+    echo "[Flint] Running Flint v6 CAD CLI & MCP test suite..."
+    "${ROOT}/build/flint-v6-cli-mcp-test"
+}
+
 cmd_test() {
     local sub="${1:-}"
     if [[ "$CALLER_PWD" != "$ROOT" && -f "${CALLER_PWD}/flint.toml" ]]; then
@@ -1818,10 +1869,15 @@ cmd_test() {
         "${ROOT}/build/flint-v6-w4-assets-proc-media-test"
         echo "[Flint] Running Flint v6 W5 Net/Gameplay/UI test suite..."
         "${ROOT}/build/flint-v6-w5-net-gameplay-ui-test"
+        run_cad_v6_suites
         echo "[Flint] Running Flint v11g Studio Hardening test suite..."
         "${ROOT}/build/flint-v11g-studio-hardening-test"
         echo "[Flint] Running Flint v11g Media & UI test suite..."
         "${ROOT}/build/flint-v11g-media-and-ui-test"
+    elif [[ "$sub" == "cad-v6" ]]; then
+        shift
+        cmd_build cad-v6 "$@"
+        run_cad_v6_suites
     elif [[ "$sub" == "v5" ]]; then
         cmd_build v5
         run_v5_suites
@@ -1908,6 +1964,7 @@ cmd_test() {
         "${ROOT}/build/flint-v6-w4-assets-proc-media-test"
         echo "[Flint] Running Flint v6 W5 Net/Gameplay/UI test suite..."
         "${ROOT}/build/flint-v6-w5-net-gameplay-ui-test"
+        run_cad_v6_suites
         echo "[Flint] Running Flint v11g Studio Hardening test suite..."
         "${ROOT}/build/flint-v11g-studio-hardening-test"
         echo "[Flint] Running Flint v11g Media & UI test suite..."
@@ -2771,6 +2828,7 @@ cmd_gate() {
     "${ROOT}/build/flint-v6-w3-netcode-crossplay-test"
     "${ROOT}/build/flint-v6-w4-assets-proc-media-test"
     "${ROOT}/build/flint-v6-w5-net-gameplay-ui-test"
+    run_cad_v6_suites
     "${ROOT}/build/flint-v11g-studio-hardening-test"
     "${ROOT}/build/flint-v11g-media-and-ui-test"
     bash "${ROOT}/tests/test_studio_ide.sh"
