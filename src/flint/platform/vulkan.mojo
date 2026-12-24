@@ -288,6 +288,7 @@ comptime TYPE_CALIBRATED_TIMESTAMP_INFO: UInt32 = 1000184000
 comptime DEVICE_TYPE_INTEGRATED: UInt32 = 1
 comptime DEVICE_TYPE_DISCRETE: UInt32 = 2
 comptime DEVICE_TYPE_VIRTUAL: UInt32 = 3
+comptime DEVICE_TYPE_CPU: UInt32 = 4
 comptime QUEUE_GRAPHICS: UInt32 = 1
 comptime QUEUE_COMPUTE: UInt32 = 2
 comptime QUEUE_TRANSFER: UInt32 = 4
@@ -3875,7 +3876,7 @@ struct VulkanGpu(Movable):
             self.has_device_fault = True
             self.robust.has_device_fault = True
         var want_rt = (
-            self.device_type != 4
+            self.device_type != DEVICE_TYPE_CPU
             and "VK_KHR_acceleration_structure" in offered
             and "VK_KHR_ray_query" in offered
             and "VK_KHR_deferred_host_operations" in offered
@@ -6192,7 +6193,10 @@ struct VulkanGpu(Movable):
         put32(info + 20, 1)
         put64(info + 24, semaphores)
         put64(info + 32, values)
-        var result = call3(self.fn_wait_semaphores, self.device, info, WAIT_TIMEOUT_NS)
+        # Software Vulkan can JIT an entire pipeline on the first submission.
+        # Keep this wait bounded even when the driver's shader cache is cold.
+        var timeout_ns: Int = 30_000_000_000 if self.device_type == DEVICE_TYPE_CPU else WAIT_TIMEOUT_NS
+        var result = call3(self.fn_wait_semaphores, self.device, info, timeout_ns)
         if result == TIMEOUT:
             return self.fail("fence wait timed out")
         return self.check(result, "vkWaitSemaphores")

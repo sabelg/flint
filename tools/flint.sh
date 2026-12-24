@@ -576,6 +576,11 @@ compile_mojo() {
     mv -f "$tmp" "$out"
     mv -f "$opt_tmp" "${out}.opt"
     rm -rf "$stage_dir"
+    # A live sketch's .next.so is renamed immediately after compilation. Its
+    # temporary wrapper and dependencies cannot be reused for a later build.
+    if [[ "$skip_fresh" == 1 ]]; then
+        return 0
+    fi
     if [[ "${FLINT_NAIVE_FRESHNESS:-0}" != "1" ]] && command -v python3 >/dev/null 2>&1 && [[ -f "${ROOT}/tools/flint_import_graph.py" ]]; then
         local wm_args=(
             "${ROOT}/tools/flint_import_graph.py"
@@ -1859,6 +1864,20 @@ cmd_test() {
                 return $?
                 ;;
         esac
+    fi
+    if [[ ("$sub" == "--list-studio-suites" || "$sub" == "studio") && ( -n "${FLINT_STUDIO_SHARDS:-}" || -n "${FLINT_STUDIO_SHARD:-}" ) ]]; then
+        local shard="${FLINT_STUDIO_SHARD:-}" count="${FLINT_STUDIO_SHARDS:-}"
+        if [[ ! "$shard" =~ ^(0|[1-9][0-9]*)$ || ! "$count" =~ ^[1-9][0-9]*$ ]] ||
+           (( shard >= count || count > ${#STUDIO_TEST_SUITES[@]} )); then
+            echo "[Flint] Invalid Studio shard $shard of $count" >&2
+            return 2
+        fi
+        local -a subset=()
+        local index
+        for ((index=shard; index<${#STUDIO_TEST_SUITES[@]}; index+=count)); do
+            subset+=("${STUDIO_TEST_SUITES[index]}")
+        done
+        STUDIO_TEST_SUITES=("${subset[@]}")
     fi
     if [[ "$sub" == "--list-studio-suites" ]]; then
         printf '%s\n' "${STUDIO_TEST_SUITES[@]}"

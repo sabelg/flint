@@ -156,13 +156,18 @@ function runQueueWaitMs() {
 }
 
 const waitBefore = runQueueWaitMs();
+// A hosted VM can stop executing without a Linux run-queue wait. Measure the
+// building thread alone so background compiler threads cannot hide a pause.
+const cpuBefore = process.threadCpuUsage?.();
 const coldBuildStart = performance.now();
 const bvh = buildMeshBvh(terrain.positions, terrain.indices);
 const coldBuildMs = performance.now() - coldBuildStart;
+const cpuDelta = cpuBefore && process.threadCpuUsage(cpuBefore);
+const cpuMs = cpuDelta ? (cpuDelta.user + cpuDelta.system) / 1000 : null;
 const waitAfter = runQueueWaitMs();
 const waitMs = waitBefore === null || waitAfter === null ? null : waitAfter - waitBefore;
 if (process.argv.includes("--cold-build-sample")) {
-  console.log(JSON.stringify({ wallMs: coldBuildMs, waitMs }));
+  console.log(JSON.stringify({ wallMs: coldBuildMs, waitMs, cpuMs }));
   process.exit(0);
 }
 
@@ -637,16 +642,20 @@ console.log(
 );
 
 const coldLimitMs = 100;
-let sample = { wallMs: coldBuildMs, waitMs };
+let sample = { wallMs: coldBuildMs, waitMs, cpuMs };
 for (let retry = 0; retry < 2 && sample.wallMs >= coldLimitMs; retry++) {
-  if (sample.waitMs === null || sample.waitMs <= 0 || sample.wallMs - sample.waitMs >= coldLimitMs) break;
-  console.log(`  Cold sample: ${sample.wallMs.toFixed(2)} ms with ${sample.waitMs.toFixed(2)} ms in the CPU run queue. Repeating in a fresh process.`);
+  // Only retry a measured interruption. Success still requires a new cold
+  // wall-clock sample below the original limit, never a CPU-adjusted time.
+  const queued = sample.waitMs != null && sample.wallMs - sample.waitMs < coldLimitMs;
+  const paused = sample.cpuMs != null && sample.cpuMs < coldLimitMs && sample.wallMs - sample.cpuMs >= 10;
+  if (!queued && !paused) break;
+  console.log("  Interrupted cold sample, repeating in a fresh process:", sample);
   sample = JSON.parse(execFileSync(process.execPath, [fileURLToPath(import.meta.url), "--cold-build-sample"], { encoding: "utf8" }));
   console.log(`  Fresh cold build: ${sample.wallMs.toFixed(2)} ms`);
 }
 assert.ok(sample.wallMs < coldLimitMs,
   `Cold BVH build took ${sample.wallMs.toFixed(2)} ms (limit ${coldLimitMs} ms, ` +
-  `run queue ${sample.waitMs === null ? "unavailable" : sample.waitMs.toFixed(2) + " ms"})`);
+  `run queue ${sample.waitMs ?? "unknown"} ms, thread CPU ${sample.cpuMs ?? "unknown"} ms)`);
 assert.ok(medianBuildMs < 100, `Warm BVH build took ${medianBuildMs.toFixed(2)} ms (limit 100 ms)`);
 assert.ok(bvhMedianMs < 0.02, `BVH median query ${bvhMedianMs.toFixed(4)} ms exceeded 0.02 ms`);
 assert.ok(autoMedianMs < 0.02, `Auto-cached pickMesh median query ${autoMedianMs.toFixed(4)} ms exceeded 0.02 ms`);
