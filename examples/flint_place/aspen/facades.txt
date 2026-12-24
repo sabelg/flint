@@ -5902,3 +5902,33 @@ e 4.7m 5.4m 0m .55m .5 1.2 #33363a stucco
 e 7.0m 7.7m 0m .55m .5 1.2 #33363a stucco
 e 13.6m 14.299999999999999m 0m .55m .5 1.2 #b9b7ae stucco
 e 16.2m 16.9m 0m .55m .5 1.2 #33363a stucco
+
+% ==== East End from the air
+
+% the house with the solar roof on East Hopkins Avenue. Its outline, height, flat grass roofs and terrace come from the County's air photo of 2025; walls and windows are ours
+F Solar house, west part | 4597.46 3499.18 15.6 | 39.1868 -106.8126 15 0 | board #4b4038 | -2.5m 2.5m free 2416.93 | 6.9m | cap 0 nopaint
+h 0m 5.00m 7.50 6.9m 6.96m 0 board #4b4038 #8b8d8e #2b2a29
+w .6m 3.7m 4.4m 6.3m 3x1 #1d1f21
+w .6m .4m 4.4m 2.7m 3x1 #1d1f21
+F Solar house, west room | 4595.56 3506.43 15.6 | 39.1868 -106.8126 15 0 | stucco #8d8a83 | -2.575m 2.575m free 2416.93 | 3.5m | cap 0 nopaint
+h 0m 5.15m 6.10 3.5m 3.56m 0 stucco #8d8a83 #56603a #2b2a29
+F Solar house, front | 4603.29 3498.93 15.6 | 39.1868 -106.8126 15 0 | stucco #8d8a83 | -2.85m 2.85m free 2416.93 | 6.9m | cap 0 nopaint
+h 0m 5.70m 2.60 6.9m 6.96m 0 stucco #8d8a83 #8b8d8e #2b2a29
+w .8m 3.6m 4.9m 6.3m 3x1 #1d1f21
+d 2.2m .05m 3.4m 2.6m 1x1 #6a4a30
+w 3.9m .5m 5.1m 2.6m 1x1 #1d1f21
+b 1.6m 2.8m 5.4m 2.98m 1.3 #2b2a29
+F Solar house, main part | 4604.40 3501.84 15.6 | 39.1868 -106.8126 15 0 | board #4b4038 | -4.7m 4.7m free 2416.93 | 6.9m | cap 0 nopaint
+h 0m 9.40m 10.90 6.9m 6.96m 0 board #4b4038 #8b8d8e #2b2a29
+F Solar house, low front | 4607.95 3499.72 15.6 | 39.1868 -106.8126 15 0 | stucco #8d8a83 | -1.8499999999999999m 1.8499999999999999m free 2416.93 | 3.2m | cap 0 nopaint
+h 0m 3.70m 3.00 3.2m 3.2600000000000002m 0 stucco #8d8a83 #56603a #2b2a29
+w .5m .5m 3.2m 2.6m 2x1 #1d1f21
+F Solar house, garden side | 4601.46 3512.37 195.6 | 39.1868 -106.8126 15 0 | board #4b4038 | -4.7m 4.7m free 2416.93 | 6.9m | cap 0 nopaint
+w .7m 3.7m 5.0m 6.3m 4x1 #1d1f21
+w 5.8m 3.9m 8.7m 6.1m 2x1 #1d1f21
+w .7m .1m 5.4m 2.8m 4x1 #1d1f21
+d 6.6m 0m 7.6m 2.4m 1x1 #6a4a30
+b 0m 3.1m 9.4m 3.3m 1.5 #2b2a29
+n 0m 3.3m 9.4m 4.25m .3 .04 1.45 #2b2a29
+F Solar house, garden room | 4593.91 3512.34 195.6 | 39.1868 -106.8126 15 0 | stucco #8d8a83 | -2.575m 2.575m free 2416.93 | 3.5m | cap 0 nopaint
+w .5m .1m 4.6m 2.8m 4x1 #1d1f21
