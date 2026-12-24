@@ -393,15 +393,14 @@ def _import_brep_step_inner(step_text: String, z_up_input: Bool = True) raises -
     var bi = 0
     while bi < n_bytes:
         var ch = step_text[byte=bi]
-        var nx = step_text[byte=bi + 1] if (bi + 1 < n_bytes) else ""
         if in_comment:
-            if ch == "*" and nx == "/":
+            if ch == "*" and bi + 1 < n_bytes and step_text[byte=bi + 1] == "/":
                 in_comment = False
                 bi += 2
                 continue
             bi += 1
             continue
-        if not in_quote and ch == "/" and nx == "*":
+        if not in_quote and ch == "/" and bi + 1 < n_bytes and step_text[byte=bi + 1] == "*":
             in_comment = True
             bi += 2
             continue

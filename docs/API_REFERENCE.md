@@ -7,13 +7,13 @@
 | Metric | Count |
 | --- | ---: |
 | Subpackages (`src/flint/*`) | 33 |
-| Mojo Modules (`.mojo`) | 870 |
-| Documented Modules | 868 / 870 (99.8%) |
-| Public `struct` Types | 2651 |
+| Mojo Modules (`.mojo`) | 884 |
+| Documented Modules | 882 / 884 (99.8%) |
+| Public `struct` Types | 2759 |
 | Public `trait` Interfaces | 28 |
-| Public Top-Level `def` Functions | 5897 |
-| Public Struct/Trait Methods | 12057 |
-| Public `comptime` Constants | 9108 |
+| Public Top-Level `def` Functions | 6028 |
+| Public Struct/Trait Methods | 12298 |
+| Public `comptime` Constants | 9251 |
 
 ## Subpackage Index
 
@@ -38,9 +38,9 @@
 | [`flint.nav`](#package-flintnav) | 6 | 100.0% | 34 | 0 | 5 | 50 | Flint v5 Navigation & Crowd Steering Package (`flint.nav`). |
 | [`flint.net`](#package-flintnet) | 23 | 100.0% | 131 | 5 | 125 | 389 | Flint v5 Networking, Deterministic GGPO Rollback & Snapshot Replication (`flint.net`). |
 | [`flint.physics`](#package-flintphysics) | 36 | 100.0% | 167 | 0 | 206 | 282 | 6-DOF Aerospace, Variable-Geometry Mecha Flight & SIMD8 ZEM-APN Missile Swarm (`aero6dof.mojo`, v4). |
-| [`flint.platform`](#package-flintplatform) | 27 | 100.0% | 126 | 2 | 455 | 1423 | Radeon shader assembler and compute command builder. |
-| [`flint.procedural`](#package-flintprocedural) | 65 | 100.0% | 174 | 1 | 441 | 208 | Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.proced... |
-| [`flint.render`](#package-flintrender) | 134 | 100.0% | 356 | 3 | 1299 | 1877 | Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`). |
+| [`flint.platform`](#package-flintplatform) | 27 | 100.0% | 126 | 2 | 456 | 1423 | Radeon shader assembler and compute command builder. |
+| [`flint.procedural`](#package-flintprocedural) | 79 | 100.0% | 282 | 1 | 570 | 351 | Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.proced... |
+| [`flint.render`](#package-flintrender) | 134 | 100.0% | 356 | 3 | 1300 | 1877 | Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`). |
 | [`flint.scene`](#package-flintscene) | 5 | 100.0% | 35 | 1 | 18 | 21 | `flint.scene` — Flint v5 Transform Hierarchy, Nested Prefabs & `.flscn`/`.flscnb` Scene Graph. |
 | [`flint.sketch`](#package-flintsketch) | 37 | 100.0% | 41 | 1 | 152 | 62 | `flint.sketch` — High-Level Creative 3D Scene & Sketch API (`Stage3D`, `StageMaterial`, `scatter`, `mat_*`). |
 | [`flint.studio`](#package-flintstudio) | 91 | 98.9% | 237 | 2 | 545 | 740 | Flint v5 Visual Editor (`Flint Studio`): $O(1)$ Async 40-Bit VisBuffer Picking, Analytical 3D Gizmos, |
@@ -2563,7 +2563,7 @@ Tearable XPBD Cloth & Grapple Ropes (`flint.physics.xpbd_tear`, v5).
 
 Radeon shader assembler and compute command builder.
 
-**Stats:** 27 modules (100.0% documented), 126 structs, 2 traits, 455 functions, 1423 comptimes.
+**Stats:** 27 modules (100.0% documented), 126 structs, 2 traits, 456 functions, 1423 comptimes.
 
 ### `flint.platform.amd_isa` ([`src/flint/platform/amd_isa.mojo`](../src/flint/platform/amd_isa.mojo))
 Radeon shader assembler and compute command builder.
@@ -2655,7 +2655,7 @@ Shared MAX device discovery for optional engine acceleration.
 ### `flint.platform.os` ([`src/flint/platform/os.mojo`](../src/flint/platform/os.mojo))
 Cross-platform native operating-system services and target ABI layouts for Flint Engine.
 - **Structs (14):** `TargetOsAbiLayout`, `AndroidPlatformContract` (2m), `IosPlatformContract` (2m), `OsPipeProcess` (7m), `OsBackgroundJob` (3m), `OsDirStream` (4m), `OsFileMapping` (1m), `LockstepFrame`, `LockstepPeer` (7m), `LinuxGamepad` (9m), `RollbackEndpoint`, `RollbackSnapshot`, `RollbackInputSlot`, `RollbackPeer` (10m)
-- **Functions (88):** `detect_bionic_runtime`, `current_target_os`, `current_target_arch`, `target_os_name`, `target_arch_name`, `target_os_abi_layout`, `current_os_abi_layout`, `sanitize_app_id`, `sandboxed_save_directory`, `sandboxed_asset_directory`, `get_time`, `unix_time_sec`, `env_value`, `env_now`, `env_flag`, `os_yield_thread`, `os_current_thread_id`, `set_signal_action`, `install_quit_signal_handlers`, `quit_signal_received`, `open_path_fd`, `open_read`, `os_open_read`, `os_pread`, `open_write`, `append_bytes`, `make_dirs`, `rename_file`, `remove_file`, `fsync_path`, `parent_directory`, `executable_path`, `executable_dir`, `file_mode`, `write_synced`, `durable_rename`, `write_file_durable`, `player_save_directory`, `player_save_directory_for`, `close_fd`, `win32_quote_cmdline_arg`, `win32_build_cmdline`, `make_secure_temp_path`, `run_process_stdout_to_file`, `run_process_redirected`, `file_size`, `is_symlink`, `is_directory`, `real_path`, `win32_is_reserved_device_name`, `win32_normalize_canonical_path`, `win32_resolve_confined_path`, `os_resolve_confined_path`, `file_stamp`, `list_directory`, `os_opendir`, `read_at`, `libc_errno`, `last_errno`, `os_sleep_ms`, `os_spawn_thread`, `os_join_thread`, `os_tls_alloc`, `os_tls_free`, `os_tls_get`, `os_tls_set`, `os_mmap_file`, `os_munmap_file`, `os_munmap_file`, `os_virtual_alloc`, `os_virtual_free`, `os_wait_on_address`, `os_wake_address_single`, `os_wake_address_all`, `os_win32_create_file_w`, `os_win32_close_handle`, `read_bytes`, `read_stream`, `write_bytes`, `write_save`, `read_save_count`, `read_save`, `process_status_bytes`, `process_rss_bytes`, `process_peak_rss_bytes`, `udp_open_nonblocking`, `udp_send_ipv4`, `udp_recv_nonblocking`
+- **Functions (89):** `detect_bionic_runtime`, `current_target_os`, `current_target_arch`, `target_os_name`, `target_arch_name`, `target_os_abi_layout`, `current_os_abi_layout`, `sanitize_app_id`, `sandboxed_save_directory`, `sandboxed_asset_directory`, `get_time`, `unix_time_sec`, `env_value`, `env_now`, `env_flag`, `os_yield_thread`, `os_current_thread_id`, `set_signal_action`, `install_quit_signal_handlers`, `quit_signal_received`, `open_path_fd`, `open_read`, `os_open_read`, `os_pread`, `open_write`, `append_bytes`, `make_dirs`, `rename_file`, `remove_file`, `fsync_path`, `parent_directory`, `executable_path`, `executable_dir`, `file_mode`, `write_synced`, `durable_rename`, `write_file_durable`, `player_save_directory`, `player_save_directory_for`, `close_inherited_fds`, `close_fd`, `win32_quote_cmdline_arg`, `win32_build_cmdline`, `make_secure_temp_path`, `run_process_stdout_to_file`, `run_process_redirected`, `file_size`, `is_symlink`, `is_directory`, `real_path`, `win32_is_reserved_device_name`, `win32_normalize_canonical_path`, `win32_resolve_confined_path`, `os_resolve_confined_path`, `file_stamp`, `list_directory`, `os_opendir`, `read_at`, `libc_errno`, `last_errno`, `os_sleep_ms`, `os_spawn_thread`, `os_join_thread`, `os_tls_alloc`, `os_tls_free`, `os_tls_get`, `os_tls_set`, `os_mmap_file`, `os_munmap_file`, `os_munmap_file`, `os_virtual_alloc`, `os_virtual_free`, `os_wait_on_address`, `os_wake_address_single`, `os_wake_address_all`, `os_win32_create_file_w`, `os_win32_close_handle`, `read_bytes`, `read_stream`, `write_bytes`, `write_save`, `read_save_count`, `read_save`, `process_status_bytes`, `process_rss_bytes`, `process_peak_rss_bytes`, `udp_open_nonblocking`, `udp_send_ipv4`, `udp_recv_nonblocking`
 - **Comptimes (30):** `TARGET_OS_LINUX`, `TARGET_OS_WINDOWS`, `TARGET_OS_MACOS`, `TARGET_OS_ANDROID`, `TARGET_OS_IOS`, `TARGET_ARCH_X86_64`, `TARGET_ARCH_AARCH64`, `TARGET_ARCH_WASM32`, `ERRNO_SYM_GLIBC`, `ERRNO_SYM_BIONIC`, `ERRNO_SYM_DARWIN`, `ERRNO_SYM_WIN32`, `VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR`, `VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT`, `QuitSignalHandler`, `DURABLE_OK`, `FAULT_NONE`, `FAULT_SHORT_WRITE`, `FAULT_BEFORE_RENAME`, `EINTR`, `OS_TLS_INVALID_KEY`, `LOCKSTEP_MAGIC`, `JS_EVENT_BUTTON`, `JS_EVENT_AXIS`, `JS_EVENT_INIT`, `GAMEPAD_MAX_AXES`, `GAMEPAD_MAX_BUTTONS`, `ROLLBACK_MAGIC`, `MAX_ROLLBACK_PLAYERS`, `MAX_ROLLBACK_WINDOW`
 
 ### `flint.platform.pulse` ([`src/flint/platform/pulse.mojo`](../src/flint/platform/pulse.mojo))
@@ -2729,7 +2729,7 @@ Pure-Mojo XKB (`xkb_keymap` text v1) & X11 keysym-to-UTF-8 translator (`flint.pl
 
 Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.procedural`).
 
-**Stats:** 65 modules (100.0% documented), 174 structs, 1 traits, 441 functions, 208 comptimes.
+**Stats:** 79 modules (100.0% documented), 282 structs, 1 traits, 570 functions, 351 comptimes.
 
 ### `flint.procedural` ([`src/flint/procedural/__init__.mojo`](../src/flint/procedural/__init__.mojo))
 Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.procedural`).
@@ -2765,20 +2765,51 @@ Clean-Room Pure-Mojo 1.2 Exact B-Rep Solid Kernel & Planar BSP CSG (`flint.proce
 Parametric B-Rep Assemblies & Transactional History (`flint.procedural.brep_assembly`).
 - **Structs (2):** `BRepInstance`, `BRepAssembly` (15m)
 
+### `flint.procedural.brep_boolean_v6` ([`src/flint/procedural/brep_boolean_v6.mojo`](../src/flint/procedural/brep_boolean_v6.mojo))
+Unified Curved B-Rep Boolean & Watertight Trimmed-NURBS CDT Mesher (`flint.procedural.brep_boolean_v6`).
+- **Structs (7):** `FaceAABB` (1m), `TopoCurveEdge`, `BoolBooleanReport`, `WatertightMeshReport`, `TrimmedBRepSolid` (4m), `SolidShellInfo`, `ProfileSeg2D` (2m)
+- **Functions (23):** `make_trimmed_box`, `make_trimmed_cylinder`, `make_trimmed_sphere`, `make_trimmed_nurbs_slab`, `make_rotation_matrix_euler`, `make_rotation_matrix_axis_angle`, `transform_trimmed_solid`, `translate_trimmed_solid`, `rotate_trimmed_solid`, `make_trimmed_cone`, `make_trimmed_torus`, `make_trimmed_extrude`, `make_trimmed_extrude_profile`, `make_trimmed_revolve`, `make_trimmed_loft`, `compute_bishop_rmf_frames`, `make_trimmed_sweep`, `make_trimmed_sweep_pipe`, `make_trimmed_pipe_helix`, `tessellate_trimmed_brep_watertight`, `analyze_trimmed_solid_shells`, `classify_face_vs_solid_gpu`, `brep_boolean_curved`
+- **Comptimes (7):** `BOOL_UNION`, `BOOL_SUBTRACT`, `BOOL_INTERSECT`, `CLASS_OUT`, `CLASS_IN`, `CLASS_ON_SAME`, `CLASS_ON_OPP`
+
+### `flint.procedural.brep_predicates` ([`src/flint/procedural/brep_predicates.mojo`](../src/flint/procedural/brep_predicates.mojo))
+Exact Adaptive-Precision Geometric Predicates & Simulation of Simplicity (`flint.procedural.brep_predicates`).
+- **Structs (1):** `Expansion` (3m)
+- **Functions (16):** `fast_two_sum`, `two_sum`, `two_diff`, `split_f64`, `two_prod_presplit`, `two_prod`, `expansion_sign`, `expansion_negate`, `grow_expansion`, `expansion_sum`, `scale_expansion`, `orient2d_exact`, `orient3d_exact`, `incircle2d_exact`, `orient3d_sos`, `ray_tri_intersect_sos`
+
 ### `flint.procedural.brep_query` ([`src/flint/procedural/brep_query.mojo`](../src/flint/procedural/brep_query.mojo))
 Exact B-Rep Solid Queries, Face Picking & Watertight Validator (`flint.procedural.brep_query`).
 - **Structs (3):** `BRepMeasureResult`, `BRepValidityReport`, `BRepFaceHit` (1m)
 - **Functions (4):** `brep_measure`, `brep_validate`, `brep_contains_point`, `brep_pick_face`
+
+### `flint.procedural.brep_topo` ([`src/flint/procedural/brep_topo.mojo`](../src/flint/procedural/brep_topo.mojo))
+Index-Addressed Radial-Edge B-Rep Topology, Atomic Euler Operators & PaveFiller (`flint.procedural.brep_topo`).
+- **Structs (12):** `HistoryEntry`, `BRepHistory` (6m), `Pave`, `PaveBlock`, `CommonBlock`, `TopoVertex`, `TopoEdge`, `TopoHalfEdge`, `TopoLoop`, `TopoFace`, `TopoShell`, `TopoBRep` (20m)
+- **Comptimes (4):** `TOPO_KIND_VERTEX`, `TOPO_KIND_EDGE`, `TOPO_KIND_FACE`, `TOPO_KIND_SHELL`
 
 ### `flint.procedural.brush_level` ([`src/flint/procedural/brush_level.mojo`](../src/flint/procedural/brush_level.mojo))
 Convex Half-Space CSG Brush Whitebox Level Builder & Invariant Auditor (`flint.procedural.brush_level`).
 - **Structs (9):** `BrushPlane` (1m), `BrushSolid` (4m), `LevelEntity`, `BrushLevel` (14m), `LevelVoxelGrid` (5m), `LeakAuditResult`, `NavFlankAuditResult`, `SightlineCoverAuditResult`, `BrushAuditOverlaySummary`
 - **Functions (11):** `compile_brush_to_mesh`, `compile_level_meshes_by_material`, `make_box_brush`, `rasterize_level_voxels`, `audit_level_leaks`, `audit_navigation_and_flanks`, `raycast_level_brushes`, `audit_sightlines_and_cover`, `brush_subtract`, `import_quake_map_brushes`, `audit_brush_sightline_and_clearance`
 
+### `flint.procedural.cad_dsl_gpu` ([`src/flint/procedural/cad_dsl_gpu.mojo`](../src/flint/procedural/cad_dsl_gpu.mojo))
+Flint Forma123 — Pure-Mojo 1.3 Parametric B-Rep, Pipe-CAD & MAX 26.8 GPU Craftsmanship Lint (`flint.procedural.cad_dsl_gpu`).
+- **Structs (5):** `Curve1D` (7m), `Sketch2D` (4m), `PartBounds`, `FormaPart` (1m), `CraftLintReport`
+- **Functions (13):** `extrude_sketch`, `solid_bounds`, `pipe_translate`, `pipe_on`, `pipe_align_x`, `select_faces`, `lint_part`, `preset_steel_flange`, `preset_build123d_bracket`, `preset_revolved_pulley`, `preset_hex_nut`, `compute_contact_graph_gpu`, `slice_mesh_triangles_gpu`
+- **Comptimes (8):** `FP`, `IP`, `CAD_GPU_BLK`, `CAD_PI`, `CONTACT_INTERSECTING`, `CONTACT_TOUCHING`, `CONTACT_NEAR_GAP`, `CONTACT_DISJOINT`
+
 ### `flint.procedural.cad_kit` ([`src/flint/procedural/cad_kit.mojo`](../src/flint/procedural/cad_kit.mojo))
 Parametric 3D Mechanical CAD & Cutaway Primitives (`flint.procedural.cad_kit`).
 - **Structs (2):** `CadEdgeSegment`, `CadPart`
 - **Functions (16):** `cad_is_structural_token`, `cad_is_accent_token`, `cad_token_rgb`, `extract_hard_edges`, `cad_cutaway_cylinder`, `cad_blade_ring`, `cad_combustor_ring`, `cad_shaft`, `cad_pipe_elbow`, `cad_helical_spring`, `cad_spur_gear`, `cad_piston_plunger`, `cad_flow_ribbon`, `cad_box_plate`, `cad_base_mount`, `cad_kit_to_dxf_ortho`
+
+### `flint.procedural.cad_nurbs_gpu` ([`src/flint/procedural/cad_nurbs_gpu.mojo`](../src/flint/procedural/cad_nurbs_gpu.mojo))
+MAX 26.8 GPU CAD Accelerator (`flint.procedural.cad_nurbs_gpu`).
+- **Functions (7):** `eval_nurbs_grid_gpu`, `broadphase_aabb_pairs_gpu`, `pack_rolling_ball_plane_plane`, `pack_rolling_ball_plane_cylinder`, `march_rolling_ball_gpu`, `orient3d_exact_f64`, `orient3d_exact_batch_gpu`
+- **Comptimes (10):** `FP32`, `FP64`, `IP32`, `CAD_NURBS_BLK`, `ROLLING_BALL_STATIONS`, `ROLLING_BALL_STRIDE`, `ROLLING_BALL_OUT_STRIDE`, `ROLLING_BALL_PLANE_PLANE`, `ROLLING_BALL_PLANE_CYLINDER`, `SHEWCHUK_SPLITTER`
+
+### `flint.procedural.cad_v6_cli` ([`src/flint/procedural/cad_v6_cli.mojo`](../src/flint/procedural/cad_v6_cli.mojo))
+Flint v6 Native CAD CLI Dispatcher & Unified Verification Library (`flint.procedural.cad_v6_cli`).
+- **Functions (3):** `cad_v6_supported_commands`, `run_cad_v6_command`, `run_cad_v6_cli`
 
 ### `flint.procedural.city_building` ([`src/flint/procedural/city_building.mojo`](../src/flint/procedural/city_building.mojo))
 Native articulated city building compiler. Builds semantic meshes and glTF joint animation.
@@ -2808,6 +2839,18 @@ Flint Earcut GPU — Native Pure-Mojo 1.3 & MAX 26.8 GPU Polygon Triangulator (`
 - **Functions (3):** `z_order_2d`, `earcut_2d`, `run_earcut_gpu_suite`
 - **Comptimes (3):** `FP`, `IP`, `EC_GPU_BLK`
 
+### `flint.procedural.feature_tree` ([`src/flint/procedural/feature_tree.mojo`](../src/flint/procedural/feature_tree.mojo))
+Solid-Level Chained G2 Rolling-Ball Fillet, Industrial Manufacturing Ops & Parametric Feature Tree (`flint.procedural.feature_tree`).
+- **Structs (8):** `SharpEdgeInfo`, `EdgeChain`, `FilletSolidReport`, `ChamferSolidReport`, `SheetMetalUnfoldResult`, `TopoTagEntry`, `FeatureNode` (3m), `FeatureTree` (20m)
+- **Functions (9):** `fillet_bore_rim_v6`, `fillet_solid_edges_v6`, `chamfer_solid_edges_v6`, `apply_draft_taper`, `build_helical_thread_solid`, `din6935_k_factor`, `unfold_sheet_metal_bend`, `brep_loft_profiles`, `trimmed_brep_to_brep_solid`
+- **Comptimes (11):** `FEAT_GCS_SKETCH`, `FEAT_EXTRUDE`, `FEAT_CUT_BORE`, `FEAT_FILLET_G2`, `FEAT_SHELL_THICK`, `FEAT_DRAFT`, `FEAT_BOX`, `FEAT_REVOLVE`, `FEAT_BOOLEAN_CURVED`, `FEAT_CHAMFER`, `FEAT_LOFT`
+
+### `flint.procedural.fillet_rolling_ball` ([`src/flint/procedural/fillet_rolling_ball.mojo`](../src/flint/procedural/fillet_rolling_ball.mojo))
+Class-A Rolling-Ball Fillet Kernel (`flint.procedural.fillet_rolling_ball`).
+- **Structs (9):** `SurfaceEvalD2` (1m), `FilletSurface` (9m), `RadiusLaw` (6m), `SpineEval`, `SpineCurve` (4m), `RollingBallStation`, `RollingBallResult`, `ContinuityReport`, `TrimmedFilletReport`
+- **Functions (7):** `march_rolling_ball_fillet`, `nurbs_eval_d2`, `build_fillet_g1_nurbs`, `build_fillet_g2_nurbs`, `measure_continuity_g0_g1_g2`, `fillet_trimmed_edge_v6`, `fillet_trimmed_edge_chain_v6`
+- **Comptimes (13):** `FILLET_SURF_PLANE`, `FILLET_SURF_CYLINDER`, `FILLET_SURF_SPHERE`, `FILLET_SURF_BILINEAR`, `FILLET_SURF_BICUBIC`, `FILLET_SURF_CONE`, `LAW_CONSTANT`, `LAW_LINEAR`, `LAW_SCURVE_HERMITE`, `LAW_CHORD_WIDTH`, `SPINE_LINE`, `SPINE_CIRCLE_ARC`, `SPINE_CUBIC_BEZIER`
+
 ### `flint.procedural.floorplan` ([`src/flint/procedural/floorplan.mojo`](../src/flint/procedural/floorplan.mojo))
 Clean-Room Parametric 2D Floorplan, Area-Balance, 3-Tier CAD Validator & 3D Greybox Engine (`flint.procedural.floorplan`).
 - **Structs (9):** `FloorplanRoom` (1m), `FloorplanDoor`, `PortalSpec`, `FloorplanSpec`, `AuditFinding`, `FloorplanValidationReport` (1m), `DxfReadbackReport`, `RoomProgramEntry`, `FloorplanProgram`
@@ -2831,17 +2874,40 @@ Botanical Branching Trees, `512x512` Alpha-Cutout Sprig Atlases, Bark & Understo
 - **Functions (5):** `biome_preset_names`, `biome_preset_by_name`, `simulate_forest_succession`, `simulate_competitive_succession_on_heightfield`, `classify_forest_lods`
 - **Comptimes (7):** `ROLE_CLIMAX`, `ROLE_RIPARIAN`, `ROLE_PIONEER`, `ROLE_UNDERSTORY`, `PLANT_LOD_IMPOSTOR`, `PLANT_LOD_DISSOLVE`, `PLANT_LOD_MESH`
 
+### `flint.procedural.gcs_solver` ([`src/flint/procedural/gcs_solver.mojo`](../src/flint/procedural/gcs_solver.mojo))
+Pure-Mojo 1.3 2D Sketch & 3D Assembly Mate Geometric Constraint Solver (`flint.procedural.gcs_solver`).
+- **Structs (10):** `Point2DRef`, `Circle2DRef`, `FrameSE3Ref`, `Vec3f64` (4m), `SparseEntry`, `JacobianRow` (1m), `GcsConstraint`, `GcsReport`, `PivotedQRResult`, `GcsSystem` (33m)
+- **Comptimes (29):** `GCS_PI`, `GCS_TWO_PI`, `GCS_COINCIDENT`, `GCS_HORIZONTAL`, `GCS_VERTICAL`, `GCS_PARALLEL`, `GCS_PERPENDICULAR`, `GCS_TANGENT_LINE_CIRCLE`, `GCS_TANGENT_CIRCLE_CIRCLE`, `GCS_EQUAL_LENGTH`, `GCS_CONCENTRIC`, `GCS_POINT_ON_LINE`, `GCS_POINT_ON_CIRCLE`, `GCS_MIDPOINT`, `GCS_SYMMETRIC_LINE`, `GCS_DISTANCE_PP`, `GCS_DISTANCE_PL`, `GCS_RADIUS`, `GCS_ANGLE_LL`, `GCS_FIX_PARAM`, `GCS_COINCIDENT_PLANE_3D`, `GCS_COAXIAL_AXIS_3D`, `GCS_PARALLEL_AXIS_3D`, `GCS_DISTANCE_3D`, `GCS_QUAT_UNIT_NORM`, `GCS_STATUS_FULLY_CONSTRAINED`, `GCS_STATUS_UNDER_CONSTRAINED`, `GCS_STATUS_REDUNDANT`, `GCS_STATUS_OVER_CONSTRAINED_CONFLICT`
+
 ### `flint.procedural.geology` ([`src/flint/procedural/geology.mojo`](../src/flint/procedural/geology.mojo))
 Geological Joint-Set Fracture Networks & Habitat-Driven Moss Colonization (`flint.procedural.geology`).
 - **Structs (7):** `FracturePatch`, `JointFractureSet`, `GeologicalRockResult`, `MossConfig`, `MossColonizationResult`, `StrataLayer`, `StrataColumn` (6m)
 - **Functions (4):** `generate_fracture_network`, `evaluate_fracture_influence`, `build_geological_rock`, `grow_moss_colonies`
 - **Comptimes (4):** `ROCK_FJORD_BOULDER`, `ROCK_COLUMNAR_BASALT`, `ROCK_BEDDED_SANDSTONE`, `ROCK_SLATE_SLAB`
 
+### `flint.procedural.geom_kernel` ([`src/flint/procedural/geom_kernel.mojo`](../src/flint/procedural/geom_kernel.mojo))
+Pure-Mojo 1.3 Differential Geometry, NURBS & Trimmed B-Rep Face Kernel (`flint.procedural.geom_kernel`).
+- **Structs (17):** `Vec2d` (5m), `Vec4d` (3m), `Frame3d` (7m), `SurfEval` (1m), `CurveEval3D` (2m), `CurveEval2D` (1m), `CurveProjResult`, `SurfProjResult`, `NurbsCurve3D` (13m), `BezierPatch` (5m), `NurbsSurface3D` (15m), `AnalyticSurf3D` (11m), `NurbsCurve2D` (7m), `PCurve2D` (2m), `CoEdge`, `UVLoop` (4m), `TrimmedFace` (7m)
+- **Functions (20):** `clamp_f64`, `wrap_angle_tau`, `vec3d_neg`, `vec3d_dist_sq`, `vec3d_dist`, `vec3d_normalize`, `vec3d_lerp`, `make_surf_eval`, `find_span`, `basis_funs`, `ders_basis_funs`, `make_clamped_uniform_knots`, `make_averaged_knots`, `greville_abscissae`, `solve_linear_system`, `solve_linear_multi_rhs`, `make_curves_compatible`, `nurbs_loft_sections`, `nurbs_coons_patch`, `nurbs_gordon_surface`
+- **Comptimes (4):** `GEOM_PI`, `GEOM_TAU`, `GEOM_HALF_PI`, `MAX_P`
+
 ### `flint.procedural.grammar_wfc` ([`src/flint/procedural/grammar_wfc.mojo`](../src/flint/procedural/grammar_wfc.mojo))
 Seeded Wave Function Collapse & Split-Grammar Architectural Settlement Generator (`flint.procedural.grammar_wfc`).
 - **Structs (10):** `WfcBitset` (12m), `WfcTileDef` (2m), `WfcTileSet` (3m), `WfcPlacement`, `WfcSolveResult` (2m), `WfcGrid3D` (8m), `ScopeBox` (6m), `BuildingStyle`, `BuildingMeshOutput`, `CgaBuildingWithInterior`
 - **Functions (7):** `opposite_face`, `synthesize_split_grammar_building`, `load_cga_style_from_json`, `eval_cga_program_json`, `eval_cga_building_facades`, `build_wfc_settlement_mesh`, `build_wfc_settlement_mesh_on_terrain`
 - **Comptimes (21):** `FACE_POS_X`, `FACE_NEG_X`, `FACE_POS_Y`, `FACE_NEG_Y`, `FACE_POS_Z`, `FACE_NEG_Z`, `SOCK_AIR`, `SOCK_GROUND`, `SOCK_STREET`, `SOCK_PLAZA`, `SOCK_WALL`, `SOCK_ROOF_BASE`, `SOCK_DOOR`, `WFC_ROLE_EMPTY`, `WFC_ROLE_STREET`, `WFC_ROLE_PLAZA`, `WFC_ROLE_HOUSE`, `WFC_ROLE_ARCADE`, `WFC_ROLE_TOWER`, `WFC_ROLE_ROOF`, `WFC_MAX_TILES`
+
+### `flint.procedural.gregory_blend` ([`src/flint/procedural/gregory_blend.mojo`](../src/flint/procedural/gregory_blend.mojo))
+Gregory Vertex Blends, Spherical Corners, Charrot-Gregory S-Patches & Exact Thick Shelling (`flint.procedural.gregory_blend`).
+- **Structs (5):** `Vec2d` (2m), `SphericalCornerResult` (2m), `GregoryPatch` (3m), `CharrotGregoryPatch` (7m), `TrimmedShellReport`
+- **Functions (7):** `solve_spherical_three_corner`, `build_gregory_g1_patch`, `measure_gregory_boundary_g1_deg`, `brep_shell_thick`, `offset_analytic_surface_3d`, `offset_nurbs_surface`, `shell_trimmed_solid_v6`
+- **Comptimes (20):** `GP_P00`, `GP_P10`, `GP_P20`, `GP_P30`, `GP_P01`, `GP_P02`, `GP_P03`, `GP_P31`, `GP_P32`, `GP_P33`, `GP_P13`, `GP_P23`, `GP_P11_U`, `GP_P11_V`, `GP_P21_U`, `GP_P21_V`, `GP_P12_U`, `GP_P12_V`, `GP_P22_U`, `GP_P22_V`
+
+### `flint.procedural.hlr_shapefix` ([`src/flint/procedural/hlr_shapefix.mojo`](../src/flint/procedural/hlr_shapefix.mojo))
+Exact Analytical HLR Blueprints, B-Rep ShapeFix Healing & Commercial STEP Compatibility (`flint.procedural.hlr_shapefix`).
+- **Structs (19):** `HlrSegment2D`, `HlrProjection`, `ShapeFixReport`, `CommercialStepEllipse`, `CommercialStepRevolution`, `CommercialStepLinearExtrusion`, `CommercialStepBRepWithVoids`, `CommercialStepOpenShell`, `CommercialStepMappedInstance`, `CommercialStepRationalSurface`, `CommercialStepShapeRep`, `CommercialStepPCurve`, `CommercialStepSurfaceCurve`, `CommercialStepAssemblyLink`, `CommercialStepStyledItem`, `CommercialStepReport` (1m), `CommercialStepAssemblyBody`, `CommercialStepAssembly`, `CurvedHlrResult`
+- **Functions (9):** `make_hlr_hollow_plate`, `make_hlr_sample_box`, `make_hlr_sample_cylinder`, `compute_hlr_projection`, `export_hlr_svg`, `shapefix_heal_solid`, `import_commercial_step_v6`, `import_commercial_step_assembly_v6`, `compute_curved_hlr_v6`
+- **Comptimes (6):** `HLR_VISIBLE`, `HLR_HIDDEN`, `HLR_EDGE_CREASE`, `HLR_EDGE_SILHOUETTE`, `HLR_EDGE_BOUNDARY`, `HlrResult`
 
 ### `flint.procedural.isosurface` ([`src/flint/procedural/isosurface.mojo`](../src/flint/procedural/isosurface.mojo))
 Iso-surface extraction from SDF grids for Flint's geometry kit (`flint.procedural.isosurface`).
@@ -3001,6 +3067,18 @@ High-level Pure-Mojo procedural geometry, spline/profile generators, and sculpti
 - **Functions (22):** `box`, `sphere`, `icosahedron`, `cylinder`, `cone`, `torus`, `torus_knot`, `capsule`, `disc`, `grid`, `lathe`, `extrude`, `tube`, `tube_var`, `heightfield`, `displace`, `twist`, `bend`, `taper`, `merge`, `recompute_normals`, `subdivide`
 - **Comptimes (3):** `HeightFn`, `TubeRadiusFn`, `DisplaceFn`
 
+### `flint.procedural.ssi_solver` ([`src/flint/procedural/ssi_solver.mojo`](../src/flint/procedural/ssi_solver.mojo))
+Pure-Mojo 1.3 Analytic & General NURBS Surface-Surface Intersection (SSI) Solver (`flint.procedural.ssi_solver`).
+- **Structs (3):** `SSICurve3D` (1m), `SSIResult`, `DupinTangencyResult`
+- **Functions (9):** `solve_2x2`, `solve_3x3`, `solve_4x4`, `intersect_cone_cone_coincident`, `intersect_torus_torus_coincident`, `intersect_analytic_surfaces`, `normal_cones_loop_free`, `dupin_tangency_branches`, `intersect_nurbs_surfaces`
+- **Comptimes (6):** `SSI_CURVE_LINE`, `SSI_CURVE_CIRCLE`, `SSI_CURVE_ELLIPSE`, `SSI_CURVE_PARABOLA`, `SSI_CURVE_HYPERBOLA`, `SSI_CURVE_NURBS`
+
+### `flint.procedural.step_ap242` ([`src/flint/procedural/step_ap242.mojo`](../src/flint/procedural/step_ap242.mojo))
+ISO 10303-21 Part-21 Streaming Lexer & STEP AP242 Trimmed NURBS + Styling + PMI (`flint.procedural.step_ap242`).
+- **Structs (12):** `StepArgNode`, `StepSubEntity`, `StepEntity` (7m), `StepLexer` (1m), `Ap242Vec2d`, `Ap242PCurve` (2m), `Ap242Edge` (3m), `Ap242Loop`, `Ap242Color`, `Ap242Face`, `Ap242Pmi`, `Ap242Model`
+- **Functions (6):** `format_step_f64`, `parse_step_f64`, `export_ap242_step`, `import_ap242_step`, `trimmed_brep_to_ap242`, `ap242_to_trimmed_brep`
+- **Comptimes (25):** `STEP_ARG_UNSET`, `STEP_ARG_DERIVED`, `STEP_ARG_REF`, `STEP_ARG_INT`, `STEP_ARG_FLOAT`, `STEP_ARG_STRING`, `STEP_ARG_ENUM`, `STEP_ARG_LIST`, `STEP_ARG_TYPED`, `AP242_SURF_PLANE`, `AP242_SURF_CYLINDER`, `AP242_SURF_NURBS`, `AP242_SURF_CONE`, `AP242_SURF_SPHERE`, `AP242_SURF_TORUS`, `AP242_CURVE_LINE`, `AP242_CURVE_CIRCLE`, `AP242_CURVE_BSPLINE`, `AP242_PCURVE_LINE`, `AP242_PCURVE_CIRCLE`, `AP242_PCURVE_BSPLINE`, `AP242_PMI_DIMENSIONAL_SIZE`, `AP242_PMI_FLATNESS`, `AP242_PMI_POSITION`, `AP242_PMI_DATUM`
+
 ### `flint.procedural.step_export` ([`src/flint/procedural/step_export.mojo`](../src/flint/procedural/step_export.mojo))
 Clean-Room ISO 10303-21 STEP (`AP214`) CAD Exporter (`flint.procedural.step_export`).
 - **Structs (2):** `StepExportConfig`, `StepExportReport`
@@ -3074,7 +3152,7 @@ Cached Deterministic Non-Destructive World-Recipe PCG DAG (`flint.procedural.wor
 
 Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`).
 
-**Stats:** 134 modules (100.0% documented), 356 structs, 3 traits, 1299 functions, 1877 comptimes.
+**Stats:** 134 modules (100.0% documented), 356 structs, 3 traits, 1300 functions, 1877 comptimes.
 
 ### `flint.render.aaa_2dgs` ([`src/flint/render/aaa_2dgs.mojo`](../src/flint/render/aaa_2dgs.mojo))
 Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`).
@@ -3216,7 +3294,7 @@ Milestone 4 (`V15`) & Phase 4 (`V19`):
 ### `flint.render.aaa_raster_fallbacks` ([`src/flint/render/aaa_raster_fallbacks.mojo`](../src/flint/render/aaa_raster_fallbacks.mojo))
 Raster fallbacks for GPUs without ray tracing (`aaa_raster_fallbacks.mojo`).
 - **Structs (5):** `AaaLocalShadowRegion` (1m), `AaaBlendDraw`, `AaaShadowCaster`, `RetiredBlendImage`, `AaaRasterFallbacks` (13m)
-- **Functions (19):** `fallback_active`, `raster_fallback_base_offset`, `gtao_raw_offset`, `ssr_result_offset`, `blend_accum_offset`, `ssr_pyramid_offset`, `raster_fallback_history_words`, `ssr_pyramid_levels`, `gtao_cosine_visibility_cpu`, `gtao_trace_shader`, `gtao_denoise_apply_shader`, `ssr_pyramid_shader`, `ssr_trace_shader`, `ssr_composite_shader`, `local_shadow_depth_vertex_shader`, `blend_mesh_vertex_shader`, `blend_mesh_fragment_shader`, `blend_composite_shader`, `sort_blend_draws_back_to_front`
+- **Functions (20):** `fallback_active`, `raster_fallback_base_offset`, `gtao_raw_offset`, `ssr_result_offset`, `blend_accum_offset`, `ssr_pyramid_offset`, `raster_fallback_history_words`, `screen_space_fallback_active`, `ssr_pyramid_levels`, `gtao_cosine_visibility_cpu`, `gtao_trace_shader`, `gtao_denoise_apply_shader`, `ssr_pyramid_shader`, `ssr_trace_shader`, `ssr_composite_shader`, `local_shadow_depth_vertex_shader`, `blend_mesh_vertex_shader`, `blend_mesh_fragment_shader`, `blend_composite_shader`, `sort_blend_draws_back_to_front`
 - **Comptimes (11):** `AAA_FALLBACK_AUTO`, `AAA_FALLBACK_ON`, `AAA_FALLBACK_OFF`, `AAA_GTAO_SLICES`, `AAA_GTAO_STEPS`, `AAA_SSR_MAX_ITERS`, `AAA_SSR_MAX_LEVELS`, `AAA_SSR_RESULT_WORDS`, `AAA_SKY_Z`, `AAA_OIT_DEFAULT_MAX_TRIS`, `AAA_BLEND_RETIRE_DELAY_FRAMES`
 
 ### `flint.render.aaa_raytracing` ([`src/flint/render/aaa_raytracing.mojo`](../src/flint/render/aaa_raytracing.mojo))

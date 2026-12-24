@@ -282,8 +282,8 @@ def _fillet_polygon_2d(poly_in: List[Vec2], radius_in: Float32, steps: Int) -> T
         var a_end = p_cur + u_next * trim
 
         # Exact rational quadratic circular arc between `(a_start, n_in)` and `(a_end, n_out)`
-        # Rational weight w1 = sin(half_ang) = sqrt(0.5 * (1 + cos_a)) produces a true circular fillet!
-        var w1 = max(Float32(0.15), sqrt(max(Float32(0.0), Float32(0.5) * (Float32(1.0) - u_prev.dot(u_next)))))
+        # The middle control point is the intersection of the two tangents.
+        var w1 = max(Float32(0.15), sin_h)
         for s in range(arc_steps + 1):
             var t = Float32(s) / Float32(arc_steps)
             var omt = Float32(1.0) - t
