@@ -7862,3 +7862,2856 @@ def compute_curved_hlr_v6(
     res.hlr.hidden_edges = res.hlr.hidden_segs
     res.svg = _render_curved_hlr_iso_svg(res.hlr, solid, sil_curves, bnd_curves, title)
     return res^
+
+
+def hlr_project_trimmed_solid(
+    solid: TrimmedBRepSolid,
+    view_dir: Vec3,
+    title: String = "Flint Curved HLR",
+    up_dir: Vec3 = Vec3(0.0, 1.0, 0.0),
+) -> CurvedHlrResult:
+    """Convenience alias for `compute_curved_hlr_v6` on a `TrimmedBRepSolid`."""
+    return compute_curved_hlr_v6(solid, view_dir, title, up_dir)
+
+
+# ============================================================================
+# 6. Exact 2D SVG Cubic Bezier Curved HLR Export (`hlr_curved_export_svg_bezier`)
+#    Philip Schneider (Graphics Gems I, 1990) Chord-Length Least-Squares Cubic Fitter
+# ============================================================================
+
+
+struct SvgBezierStats(Copyable, Movable):
+    """Exact 2D C1 cubic-Bezier SVG export & compression statistics for Curved HLR."""
+
+    var svg: String
+    var visible_cubics: Int
+    var hidden_cubics: Int
+    var visible_lines: Int
+    var hidden_lines: Int
+    var raw_segments: Int
+    var max_fit_error: Float64
+
+    def __init__(out self):
+        self.svg = ""
+        self.visible_cubics = 0
+        self.hidden_cubics = 0
+        self.visible_lines = 0
+        self.hidden_lines = 0
+        self.raw_segments = 0
+        self.max_fit_error = 0.0
+
+    def __init__(out self, *, copy: Self):
+        self.svg = copy.svg
+        self.visible_cubics = copy.visible_cubics
+        self.hidden_cubics = copy.hidden_cubics
+        self.visible_lines = copy.visible_lines
+        self.hidden_lines = copy.hidden_lines
+        self.raw_segments = copy.raw_segments
+        self.max_fit_error = copy.max_fit_error
+
+
+@fieldwise_init
+struct _CubicBezier2D(Copyable, ImplicitlyCopyable, Movable):
+    var p0: Vec2d
+    var p1: Vec2d
+    var p2: Vec2d
+    var p3: Vec2d
+
+
+@always_inline
+def _v2_add(a: Vec2d, b: Vec2d) -> Vec2d:
+    return Vec2d(a.u + b.u, a.v + b.v)
+
+
+@always_inline
+def _v2_sub(a: Vec2d, b: Vec2d) -> Vec2d:
+    return Vec2d(a.u - b.u, a.v - b.v)
+
+
+@always_inline
+def _v2_scale(a: Vec2d, s: Float64) -> Vec2d:
+    return Vec2d(a.u * s, a.v * s)
+
+
+@always_inline
+def _v2_neg(a: Vec2d) -> Vec2d:
+    return Vec2d(-a.u, -a.v)
+
+
+@always_inline
+def _v2_dot(a: Vec2d, b: Vec2d) -> Float64:
+    return a.u * b.u + a.v * b.v
+
+
+@always_inline
+def _v2_len(a: Vec2d) -> Float64:
+    return sqrt(a.u * a.u + a.v * a.v)
+
+
+@always_inline
+def _v2_dist(a: Vec2d, b: Vec2d) -> Float64:
+    var du = a.u - b.u
+    var dv = a.v - b.v
+    return sqrt(du * du + dv * dv)
+
+
+@always_inline
+def _v2_norm(a: Vec2d) -> Vec2d:
+    var l = _v2_len(a)
+    if l > 1.0e-15:
+        return Vec2d(a.u / l, a.v / l)
+    return Vec2d(1.0, 0.0)
+
+
+@always_inline
+def _eval_cubic_2d(c: _CubicBezier2D, t: Float64) -> Vec2d:
+    var mt = 1.0 - t
+    var mt2 = mt * mt
+    var t2 = t * t
+    var b0 = mt2 * mt
+    var b1 = 3.0 * mt2 * t
+    var b2 = 3.0 * mt * t2
+    var b3 = t2 * t
+    return Vec2d(
+        b0 * c.p0.u + b1 * c.p1.u + b2 * c.p2.u + b3 * c.p3.u,
+        b0 * c.p0.v + b1 * c.p1.v + b2 * c.p2.v + b3 * c.p3.v,
+    )
+
+
+@always_inline
+def _eval_cubic_d1(c: _CubicBezier2D, t: Float64) -> Vec2d:
+    var mt = 1.0 - t
+    var a0 = 3.0 * mt * mt
+    var a1 = 6.0 * mt * t
+    var a2 = 3.0 * t * t
+    var d0 = _v2_sub(c.p1, c.p0)
+    var d1 = _v2_sub(c.p2, c.p1)
+    var d2 = _v2_sub(c.p3, c.p2)
+    return Vec2d(
+        a0 * d0.u + a1 * d1.u + a2 * d2.u,
+        a0 * d0.v + a1 * d1.v + a2 * d2.v,
+    )
+
+
+@always_inline
+def _eval_cubic_d2(c: _CubicBezier2D, t: Float64) -> Vec2d:
+    var mt = 1.0 - t
+    var e0 = Vec2d(c.p2.u - 2.0 * c.p1.u + c.p0.u, c.p2.v - 2.0 * c.p1.v + c.p0.v)
+    var e1 = Vec2d(c.p3.u - 2.0 * c.p2.u + c.p1.u, c.p3.v - 2.0 * c.p2.v + c.p1.v)
+    return Vec2d(6.0 * (mt * e0.u + t * e1.u), 6.0 * (mt * e0.v + t * e1.v))
+
+
+def _fmt_f64_3(v: Float64) -> String:
+    """Format a Float64 to 3 decimal places cleanly for SVG Bezier coordinates."""
+    if not isfinite(v):
+        return "0.000"
+    var neg = v < 0.0
+    var a = -v if neg else v
+    var scaled = Int64(round(a * 1000.0))
+    if scaled == 0:
+        return "0.000"
+    var whole = scaled // Int64(1000)
+    var frac = scaled % Int64(1000)
+    var frac_str: String
+    if frac < 10:
+        frac_str = "00" + String(frac)
+    elif frac < 100:
+        frac_str = "0" + String(frac)
+    else:
+        frac_str = String(frac)
+    var prefix = "-" if neg else ""
+    return prefix + String(whole) + "." + frac_str
+
+
+def _schneider_chord_params(pts: List[Vec2d], first: Int, last: Int) -> List[Float64]:
+    var n = last - first + 1
+    var u = List[Float64](capacity=n)
+    u.append(0.0)
+    for i in range(1, n):
+        u.append(u[i - 1] + _v2_dist(pts[first + i], pts[first + i - 1]))
+    var total = u[n - 1]
+    if total > 1.0e-15:
+        for i in range(1, n):
+            u[i] /= total
+    else:
+        var denom = Float64(max(1, n - 1))
+        for i in range(1, n):
+            u[i] = Float64(i) / denom
+    u[n - 1] = 1.0
+    return u^
+
+
+def _schneider_left_tangent(pts: List[Vec2d], first: Int, last: Int) -> Vec2d:
+    var k = first + 1
+    while k <= last:
+        var d = _v2_sub(pts[k], pts[first])
+        if _v2_len(d) > 1.0e-12:
+            return _v2_norm(d)
+        k += 1
+    return Vec2d(1.0, 0.0)
+
+
+def _schneider_right_tangent(pts: List[Vec2d], first: Int, last: Int) -> Vec2d:
+    var k = last - 1
+    while k >= first:
+        var d = _v2_sub(pts[k], pts[last])
+        if _v2_len(d) > 1.0e-12:
+            return _v2_norm(d)
+        k -= 1
+    return Vec2d(-1.0, 0.0)
+
+
+def _schneider_center_tangent(pts: List[Vec2d], center: Int) -> Vec2d:
+    """Inward unit tangent at `center` pointing from `center+1` toward `center-1`."""
+    var v1 = _v2_sub(pts[center - 1], pts[center])
+    var v2 = _v2_sub(pts[center], pts[center + 1])
+    var sum = Vec2d(0.5 * (v1.u + v2.u), 0.5 * (v1.v + v2.v))
+    if _v2_len(sum) > 1.0e-12:
+        return _v2_norm(sum)
+    if _v2_len(v1) > 1.0e-12:
+        return _v2_norm(v1)
+    if _v2_len(v2) > 1.0e-12:
+        return _v2_norm(v2)
+    return Vec2d(1.0, 0.0)
+
+
+def _schneider_generate_bezier(
+    pts: List[Vec2d],
+    first: Int,
+    last: Int,
+    u_prime: List[Float64],
+    t_hat1: Vec2d,
+    t_hat2: Vec2d,
+) -> _CubicBezier2D:
+    """Philip Schneider Graphics Gems I least-squares cubic Bezier generator with Wu/Barsky fallback."""
+    var p0 = pts[first]
+    var p3 = pts[last]
+    var n_pts = last - first + 1
+
+    var c00 = 0.0
+    var c01 = 0.0
+    var c11 = 0.0
+    var x0 = 0.0
+    var x1 = 0.0
+
+    for i in range(n_pts):
+        var t = u_prime[i]
+        var mt = 1.0 - t
+        var mt2 = mt * mt
+        var t2 = t * t
+        var b0 = mt2 * mt
+        var b1 = 3.0 * mt2 * t
+        var b2 = 3.0 * mt * t2
+        var b3 = t2 * t
+
+        var a1 = _v2_scale(t_hat1, b1)
+        var a2 = _v2_scale(t_hat2, b2)
+
+        c00 += _v2_dot(a1, a1)
+        c01 += _v2_dot(a1, a2)
+        c11 += _v2_dot(a2, a2)
+
+        var base_u = p0.u * (b0 + b1) + p3.u * (b2 + b3)
+        var base_v = p0.v * (b0 + b1) + p3.v * (b2 + b3)
+        var tmp = Vec2d(pts[first + i].u - base_u, pts[first + i].v - base_v)
+        x0 += _v2_dot(a1, tmp)
+        x1 += _v2_dot(a2, tmp)
+
+    var det_c0_c1 = c00 * c11 - c01 * c01
+    var det_c0_x = c00 * x1 - c01 * x0
+    var det_x_c1 = x0 * c11 - x1 * c01
+
+    var alpha_l = (det_x_c1 / det_c0_c1) if abs(det_c0_c1) > 1.0e-12 else 0.0
+    var alpha_r = (det_c0_x / det_c0_c1) if abs(det_c0_c1) > 1.0e-12 else 0.0
+
+    var seg_len = _v2_dist(p0, p3)
+    var eps = 1.0e-6 * max(seg_len, 1.0e-6)
+    if alpha_l < eps or alpha_r < eps:
+        var chord = 0.0
+        for i in range(1, n_pts):
+            chord += _v2_dist(pts[first + i], pts[first + i - 1])
+        var dist_est = (seg_len / 3.0) if seg_len > 1.0e-9 else (chord / 3.0)
+        var p1 = _v2_add(p0, _v2_scale(t_hat1, dist_est))
+        var p2 = _v2_add(p3, _v2_scale(t_hat2, dist_est))
+        return _CubicBezier2D(p0, p1, p2, p3)
+
+    var p1 = _v2_add(p0, _v2_scale(t_hat1, alpha_l))
+    var p2 = _v2_add(p3, _v2_scale(t_hat2, alpha_r))
+    return _CubicBezier2D(p0, p1, p2, p3)
+
+
+def _schneider_max_error(
+    pts: List[Vec2d],
+    first: Int,
+    last: Int,
+    bez: _CubicBezier2D,
+    u: List[Float64],
+) -> Tuple[Float64, Int]:
+    var max_dist = 0.0
+    var split_pt = (first + last) // 2
+    for i in range(first + 1, last):
+        var p = _eval_cubic_2d(bez, u[i - first])
+        var d = _v2_dist(p, pts[i])
+        if d > max_dist:
+            max_dist = d
+            split_pt = i
+    return (max_dist, split_pt)
+
+
+def _schneider_reparameterize(
+    pts: List[Vec2d],
+    first: Int,
+    last: Int,
+    u: List[Float64],
+    bez: _CubicBezier2D,
+) -> List[Float64]:
+    var n = last - first + 1
+    var u_new = u.copy()
+    for i in range(1, n - 1):
+        var t = u[i]
+        var q0 = _v2_sub(_eval_cubic_2d(bez, t), pts[first + i])
+        var q1 = _eval_cubic_d1(bez, t)
+        var q2 = _eval_cubic_d2(bez, t)
+        var num = _v2_dot(q0, q1)
+        var den = _v2_dot(q1, q1) + _v2_dot(q0, q2)
+        if abs(den) > 1.0e-12:
+            var tn = clamp_f64(t - num / den, 0.0, 1.0)
+            u_new[i] = tn
+    return u_new^
+
+
+def _schneider_fit_cubic_rec(
+    pts: List[Vec2d],
+    first: Int,
+    last: Int,
+    t_hat1: Vec2d,
+    t_hat2: Vec2d,
+    tol: Float64,
+    depth: Int,
+    mut cubics: List[_CubicBezier2D],
+    mut global_max_err: Float64,
+):
+    var n_pts = last - first + 1
+    if n_pts <= 1:
+        return
+    if n_pts == 2:
+        var p0 = pts[first]
+        var p3 = pts[last]
+        var d3 = _v2_dist(p0, p3) / 3.0
+        var p1 = _v2_add(p0, _v2_scale(t_hat1, d3))
+        var p2 = _v2_add(p3, _v2_scale(t_hat2, d3))
+        cubics.append(_CubicBezier2D(p0, p1, p2, p3))
+        return
+
+    var u = _schneider_chord_params(pts, first, last)
+    var bez = _schneider_generate_bezier(pts, first, last, u, t_hat1, t_hat2)
+    var err_res = _schneider_max_error(pts, first, last, bez, u)
+    var max_err = err_res[0]
+    var split_pt = err_res[1]
+
+    if max_err <= tol:
+        cubics.append(bez)
+        if max_err > global_max_err:
+            global_max_err = max_err
+        return
+
+    var iter_err = max(tol * 16.0, 2.0e-2)
+    if max_err < iter_err:
+        for _ in range(4):
+            var u_next = _schneider_reparameterize(pts, first, last, u, bez)
+            var bez_next = _schneider_generate_bezier(pts, first, last, u_next, t_hat1, t_hat2)
+            var next_res = _schneider_max_error(pts, first, last, bez_next, u_next)
+            if next_res[0] < max_err:
+                u = u_next^
+                bez = bez_next
+                max_err = next_res[0]
+                split_pt = next_res[1]
+            if max_err <= tol:
+                cubics.append(bez)
+                if max_err > global_max_err:
+                    global_max_err = max_err
+                return
+
+    if depth >= 20 or last - first <= 1:
+        cubics.append(bez)
+        if max_err > global_max_err:
+            global_max_err = max_err
+        return
+
+    if split_pt <= first or split_pt >= last:
+        split_pt = (first + last) // 2
+
+    var t_center = _schneider_center_tangent(pts, split_pt)
+    _schneider_fit_cubic_rec(
+        pts, first, split_pt, t_hat1, t_center, tol, depth + 1, cubics, global_max_err
+    )
+    _schneider_fit_cubic_rec(
+        pts, split_pt, last, _v2_neg(t_center), t_hat2, tol, depth + 1, cubics, global_max_err
+    )
+
+
+def _chain_hlr_segments_smooth(
+    segs: List[HlrSegment2D],
+    vis_filter: Int,
+    join_tol: Float64,
+    cos_corner: Float64,
+) -> List[List[Vec2d]]:
+    """Chain contiguous HLR segments of a single visibility into smooth polylines."""
+    var filtered = List[HlrSegment2D]()
+    for i in range(len(segs)):
+        ref s = segs[i]
+        if s.visibility != vis_filter:
+            continue
+        var d = _v2_dist(Vec2d(s.u0, s.v0), Vec2d(s.u1, s.v1))
+        if d > 1.0e-10:
+            filtered.append(s)
+
+    var n = len(filtered)
+    var used = List[Bool](length=n, fill=False)
+    var chains = List[List[Vec2d]]()
+
+    for i in range(n):
+        if used[i]:
+            continue
+        used[i] = True
+        var pts = List[Vec2d]()
+        pts.append(Vec2d(filtered[i].u0, filtered[i].v0))
+        pts.append(Vec2d(filtered[i].u1, filtered[i].v1))
+
+        # Extend forward from tail
+        while True:
+            var tail = pts[len(pts) - 1]
+            var prev = pts[len(pts) - 2]
+            var t_tail = _v2_norm(_v2_sub(tail, prev))
+            var best_j = -1
+            var best_rev = False
+            var best_dot = cos_corner - 1.0
+            var best_dist = join_tol + 1.0
+
+            for j in range(n):
+                if used[j]:
+                    continue
+                var a = Vec2d(filtered[j].u0, filtered[j].v0)
+                var b = Vec2d(filtered[j].u1, filtered[j].v1)
+                var da = _v2_dist(tail, a)
+                if da <= join_tol:
+                    var dir = _v2_norm(_v2_sub(b, a))
+                    var dot_v = _v2_dot(t_tail, dir)
+                    if dot_v >= cos_corner and (
+                        dot_v > best_dot + 1.0e-6 or (abs(dot_v - best_dot) <= 1.0e-6 and da < best_dist)
+                    ):
+                        best_j = j
+                        best_rev = False
+                        best_dot = dot_v
+                        best_dist = da
+                var db = _v2_dist(tail, b)
+                if db <= join_tol:
+                    var dir = _v2_norm(_v2_sub(a, b))
+                    var dot_v = _v2_dot(t_tail, dir)
+                    if dot_v >= cos_corner and (
+                        dot_v > best_dot + 1.0e-6 or (abs(dot_v - best_dot) <= 1.0e-6 and db < best_dist)
+                    ):
+                        best_j = j
+                        best_rev = True
+                        best_dot = dot_v
+                        best_dist = db
+
+            if best_j < 0:
+                break
+            used[best_j] = True
+            var next_p = (
+                Vec2d(filtered[best_j].u0, filtered[best_j].v0)
+                if best_rev
+                else Vec2d(filtered[best_j].u1, filtered[best_j].v1)
+            )
+            pts.append(next_p)
+            if len(pts) >= 4 and _v2_dist(next_p, pts[0]) <= join_tol:
+                break
+
+        # Extend backward from head if not already closed
+        if not (len(pts) >= 4 and _v2_dist(pts[len(pts) - 1], pts[0]) <= join_tol):
+            var front = List[Vec2d]()
+            while True:
+                var head = front[len(front) - 1] if len(front) > 0 else pts[0]
+                var nxt = (
+                    front[len(front) - 2]
+                    if len(front) >= 2
+                    else (pts[0] if len(front) == 1 else pts[1])
+                )
+                var t_head = _v2_norm(_v2_sub(nxt, head))
+                var best_j = -1
+                var best_rev = False
+                var best_dot = cos_corner - 1.0
+                var best_dist = join_tol + 1.0
+
+                for j in range(n):
+                    if used[j]:
+                        continue
+                    var a = Vec2d(filtered[j].u0, filtered[j].v0)
+                    var b = Vec2d(filtered[j].u1, filtered[j].v1)
+                    # Incoming segment ending at head: a -> b (b == head)
+                    var db = _v2_dist(head, b)
+                    if db <= join_tol:
+                        var dir = _v2_norm(_v2_sub(b, a))
+                        var dot_v = _v2_dot(dir, t_head)
+                        if dot_v >= cos_corner and (
+                            dot_v > best_dot + 1.0e-6
+                            or (abs(dot_v - best_dot) <= 1.0e-6 and db < best_dist)
+                        ):
+                            best_j = j
+                            best_rev = False
+                            best_dot = dot_v
+                            best_dist = db
+                    # Incoming segment reversed ending at head: b -> a (a == head)
+                    var da = _v2_dist(head, a)
+                    if da <= join_tol:
+                        var dir = _v2_norm(_v2_sub(a, b))
+                        var dot_v = _v2_dot(dir, t_head)
+                        if dot_v >= cos_corner and (
+                            dot_v > best_dot + 1.0e-6
+                            or (abs(dot_v - best_dot) <= 1.0e-6 and da < best_dist)
+                        ):
+                            best_j = j
+                            best_rev = True
+                            best_dot = dot_v
+                            best_dist = da
+
+                if best_j < 0:
+                    break
+                used[best_j] = True
+                var prev_p = (
+                    Vec2d(filtered[best_j].u1, filtered[best_j].v1)
+                    if best_rev
+                    else Vec2d(filtered[best_j].u0, filtered[best_j].v0)
+                )
+                front.append(prev_p)
+                if _v2_dist(prev_p, pts[len(pts) - 1]) <= join_tol:
+                    break
+
+            if len(front) > 0:
+                var merged = List[Vec2d](capacity=len(front) + len(pts))
+                var k = len(front) - 1
+                while k >= 0:
+                    merged.append(front[k])
+                    k -= 1
+                for m in range(len(pts)):
+                    merged.append(pts[m])
+                pts = merged^
+
+        chains.append(pts^)
+
+    return chains^
+
+
+def _chain_is_linear(pts: List[Vec2d], lin_tol: Float64, join_tol: Float64) -> Bool:
+    var n = len(pts)
+    if n <= 2:
+        return True
+    var p0 = pts[0]
+    var p1 = pts[n - 1]
+    var chord = _v2_sub(p1, p0)
+    var clen = _v2_len(chord)
+    if clen <= max(join_tol * 2.0, 1.0e-8):
+        return False
+    var dir = Vec2d(chord.u / clen, chord.v / clen)
+    var prev_s = 0.0
+    for i in range(1, n - 1):
+        var rel = _v2_sub(pts[i], p0)
+        var s = _v2_dot(rel, dir)
+        if s < prev_s - 1.0e-5 * clen or s > clen * (1.0 + 1.0e-5):
+            return False
+        var perp = abs(rel.u * dir.v - rel.v * dir.u)
+        if perp > lin_tol:
+            return False
+        prev_s = s
+    return True
+
+
+def hlr_curved_export_svg_bezier(
+    curved: CurvedHlrResult,
+    title: String = "Flint Curved HLR Bezier",
+    tol: Float64 = 5.0e-4,
+    corner_angle_deg: Float64 = 25.0,
+) -> SvgBezierStats:
+    """Export a `CurvedHlrResult` to crisp 2D SVG using Philip Schneider C1 cubic Bezier fitting.
+
+    Chains contiguous visible and hidden segments into smooth polylines (breaking at corners
+    with turn angle > `corner_angle_deg` or visibility transitions), fits exact C1-continuous
+    cubic Beziers within `tol`, and emits `<path d="M ... C ...">` elements plus `<line>` edges.
+    """
+    var stats = SvgBezierStats()
+    ref proj = curved.hlr
+    stats.raw_segments = len(proj.segments)
+
+    var span_u = max(proj.u_max - proj.u_min, 1.0e-5)
+    var span_v = max(proj.v_max - proj.v_min, 1.0e-5)
+    var span = max(span_u, span_v)
+    var scale = min(860.0 / span_u, 580.0 / span_v)
+    var cx = 570.0
+    var cy = 410.0
+    var u_mid = 0.5 * (proj.u_min + proj.u_max)
+    var v_mid = 0.5 * (proj.v_min + proj.v_max)
+
+    var join_tol = max(1.0e-5, min(1.0e-3, span * 5.0e-4))
+    var cos_corner = cos(corner_angle_deg * _HLR_PI / 180.0)
+    var lin_tol = max(1.0e-6, tol * 0.25)
+
+    var svg = String("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    svg += "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1200\" height=\"900\" viewBox=\"0 0 1200 900\">\n"
+    svg += "  <rect x=\"0\" y=\"0\" width=\"1200\" height=\"900\" fill=\"#ffffff\" />\n"
+    svg += "  <rect x=\"18\" y=\"18\" width=\"1164\" height=\"864\" fill=\"none\" stroke=\"#111827\" stroke-width=\"2.2\" />\n"
+    svg += "  <rect x=\"26\" y=\"26\" width=\"1148\" height=\"848\" fill=\"none\" stroke=\"#374151\" stroke-width=\"0.9\" />\n"
+
+    # Emit hidden layer first, then visible layer on top
+    for pass_idx in range(2):
+        var is_hid = pass_idx == 0
+        var vis_flag = HLR_HIDDEN if is_hid else HLR_VISIBLE
+        var chains = _chain_hlr_segments_smooth(proj.segments, vis_flag, join_tol, cos_corner)
+
+        if is_hid:
+            svg += "  <g id=\"hlr_hidden_bezier\" fill=\"none\" stroke=\"#6b7280\" stroke-width=\"1.1\" stroke-dasharray=\"4,3\" stroke-linecap=\"round\">\n"
+        else:
+            svg += "  <g id=\"hlr_visible_bezier\" fill=\"none\" stroke=\"#111827\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\">\n"
+
+        for ci in range(len(chains)):
+            var pts = chains[ci].copy()
+            var np = len(pts)
+            if np < 2:
+                continue
+
+            if _chain_is_linear(pts, lin_tol, join_tol):
+                var x0 = cx + (pts[0].u - u_mid) * scale
+                var y0 = cy - (pts[0].v - v_mid) * scale
+                var x1 = cx + (pts[np - 1].u - u_mid) * scale
+                var y1 = cy - (pts[np - 1].v - v_mid) * scale
+                if is_hid:
+                    svg += (
+                        "    <line x1=\"" + _fmt_f64_3(x0) + "\" y1=\"" + _fmt_f64_3(y0)
+                        + "\" x2=\"" + _fmt_f64_3(x1) + "\" y2=\"" + _fmt_f64_3(y1)
+                        + "\" stroke-dasharray=\"4,3\" />\n"
+                    )
+                    stats.hidden_lines += 1
+                else:
+                    svg += (
+                        "    <line x1=\"" + _fmt_f64_3(x0) + "\" y1=\"" + _fmt_f64_3(y0)
+                        + "\" x2=\"" + _fmt_f64_3(x1) + "\" y2=\"" + _fmt_f64_3(y1)
+                        + "\" />\n"
+                    )
+                    stats.visible_lines += 1
+            else:
+                var cubics = List[_CubicBezier2D]()
+                var is_closed = np >= 4 and _v2_dist(pts[0], pts[np - 1]) <= join_tol
+                if is_closed:
+                    pts[np - 1] = pts[0]
+                    var mid = np // 2
+                    var t_seam = _v2_norm(_v2_sub(pts[1], pts[np - 2]))
+                    var t_mid = _schneider_center_tangent(pts, mid)
+                    _schneider_fit_cubic_rec(
+                        pts, 0, mid, t_seam, t_mid, tol, 0, cubics, stats.max_fit_error
+                    )
+                    _schneider_fit_cubic_rec(
+                        pts, mid, np - 1, _v2_neg(t_mid), _v2_neg(t_seam), tol, 0, cubics, stats.max_fit_error
+                    )
+                else:
+                    var t1 = _schneider_left_tangent(pts, 0, np - 1)
+                    var t2 = _schneider_right_tangent(pts, 0, np - 1)
+                    _schneider_fit_cubic_rec(
+                        pts, 0, np - 1, t1, t2, tol, 0, cubics, stats.max_fit_error
+                    )
+
+                if len(cubics) > 0:
+                    var x0 = cx + (cubics[0].p0.u - u_mid) * scale
+                    var y0 = cy - (cubics[0].p0.v - v_mid) * scale
+                    var d_str = "M " + _fmt_f64_3(x0) + " " + _fmt_f64_3(y0)
+                    for k in range(len(cubics)):
+                        ref cb = cubics[k]
+                        var c1x = cx + (cb.p1.u - u_mid) * scale
+                        var c1y = cy - (cb.p1.v - v_mid) * scale
+                        var c2x = cx + (cb.p2.u - u_mid) * scale
+                        var c2y = cy - (cb.p2.v - v_mid) * scale
+                        var ex = cx + (cb.p3.u - u_mid) * scale
+                        var ey = cy - (cb.p3.v - v_mid) * scale
+                        d_str += (
+                            " C " + _fmt_f64_3(c1x) + " " + _fmt_f64_3(c1y)
+                            + " " + _fmt_f64_3(c2x) + " " + _fmt_f64_3(c2y)
+                            + " " + _fmt_f64_3(ex) + " " + _fmt_f64_3(ey)
+                        )
+                    if is_closed:
+                        d_str += " Z"
+                    if is_hid:
+                        svg += "    <path d=\"" + d_str + "\" stroke-dasharray=\"4,3\" />\n"
+                        stats.hidden_cubics += len(cubics)
+                    else:
+                        svg += "    <path d=\"" + d_str + "\" />\n"
+                        stats.visible_cubics += len(cubics)
+
+        svg += "  </g>\n"
+
+    svg += "  <g id=\"title_block\">\n"
+    svg += "    <rect x=\"740\" y=\"768\" width=\"434\" height=\"106\" fill=\"#f9fafb\" stroke=\"#111827\" stroke-width=\"1.6\" />\n"
+    svg += (
+        "    <text x=\"754\" y=\"796\" font-family=\"monospace\" font-size=\"15\" font-weight=\"bold\" fill=\"#111827\">"
+        + _xml_escape(title)
+        + "</text>\n"
+    )
+    svg += (
+        "    <text x=\"754\" y=\"828\" font-family=\"monospace\" font-size=\"11\" fill=\"#374151\">"
+        + "CUBICS VIS:" + String(stats.visible_cubics)
+        + " HID:" + String(stats.hidden_cubics)
+        + "  RAW:" + String(stats.raw_segments)
+        + "</text>\n"
+    )
+    svg += (
+        "    <text x=\"754\" y=\"856\" font-family=\"monospace\" font-size=\"11\" fill=\"#374151\">"
+        + "C1 CUBIC BEZIER FIT  LINES:"
+        + String(stats.visible_lines + stats.hidden_lines)
+        + "</text>\n"
+    )
+    svg += "  </g>\n"
+    svg += "</svg>\n"
+    stats.svg = svg^
+    return stats^
+
+
+# ============================================================================
+# 7. Full Semantic STEP AP242 GD&T PMI Importer (`step_import_pmi_v6`)
+# ============================================================================
+
+
+struct StepPmiDatum(Copyable, Movable):
+    """Semantic STEP AP242 Datum / Datum Feature."""
+
+    var label: String
+    var description: String
+    var aspect_name: String
+
+    def __init__(
+        out self,
+        label: String = "",
+        description: String = "",
+        aspect_name: String = "",
+    ):
+        self.label = label
+        self.description = description
+        self.aspect_name = aspect_name
+
+    def __init__(out self, *, copy: Self):
+        self.label = copy.label
+        self.description = copy.description
+        self.aspect_name = copy.aspect_name
+
+
+struct StepPmiDimension(Copyable, Movable):
+    """Semantic STEP AP242 Dimensional Size / Location with exact physical units."""
+
+    var name: String
+    var value_m: Float64
+    var value_mm: Float64
+    var aspect_name: String
+    var kind: String
+
+    def __init__(
+        out self,
+        name: String = "",
+        value_m: Float64 = 0.0,
+        value_mm: Float64 = 0.0,
+        aspect_name: String = "",
+        kind: String = "DIMENSIONAL_SIZE",
+    ):
+        self.name = name
+        self.value_m = value_m
+        self.value_mm = value_mm
+        self.aspect_name = aspect_name
+        self.kind = kind
+
+    def __init__(out self, *, copy: Self):
+        self.name = copy.name
+        self.value_m = copy.value_m
+        self.value_mm = copy.value_mm
+        self.aspect_name = copy.aspect_name
+        self.kind = copy.kind
+
+
+struct StepPmiTolerance(Copyable, Movable):
+    """Semantic STEP AP242 Geometric Tolerance (GD&T) with resolved datum references."""
+
+    var kind: String
+    var name: String
+    var value_m: Float64
+    var value_mm: Float64
+    var aspect_name: String
+    var datum_refs: List[String]
+
+    def __init__(
+        out self,
+        kind: String = "",
+        name: String = "",
+        value_m: Float64 = 0.0,
+        value_mm: Float64 = 0.0,
+        aspect_name: String = "",
+    ):
+        self.kind = kind
+        self.name = name
+        self.value_m = value_m
+        self.value_mm = value_mm
+        self.aspect_name = aspect_name
+        self.datum_refs = List[String]()
+
+    def __init__(out self, *, copy: Self):
+        self.kind = copy.kind
+        self.name = copy.name
+        self.value_m = copy.value_m
+        self.value_mm = copy.value_mm
+        self.aspect_name = copy.aspect_name
+        self.datum_refs = copy.datum_refs.copy()
+
+
+struct StepPmiReport(Copyable, Movable):
+    """Complete semantic GD&T PMI import report for commercial & Flint STEP AP242 files."""
+
+    var unit_name: String
+    var unit_scale_m: Float64
+    var datums: List[StepPmiDatum]
+    var dimensions: List[StepPmiDimension]
+    var tolerances: List[StepPmiTolerance]
+    var ok: Bool
+
+    def __init__(out self):
+        self.unit_name = "METRE"
+        self.unit_scale_m = 1.0
+        self.datums = List[StepPmiDatum]()
+        self.dimensions = List[StepPmiDimension]()
+        self.tolerances = List[StepPmiTolerance]()
+        self.ok = False
+
+    def __init__(out self, *, copy: Self):
+        self.unit_name = copy.unit_name
+        self.unit_scale_m = copy.unit_scale_m
+        self.datums = copy.datums.copy()
+        self.dimensions = copy.dimensions.copy()
+        self.tolerances = copy.tolerances.copy()
+        self.ok = copy.ok
+
+
+def _step_pmi_build_unit_scales(
+    entities: List[StepEntity],
+    id_to_idx: Dict[Int, Int],
+) -> Dict[Int, Float64]:
+    """Map every length `SI_UNIT` & `CONVERSION_BASED_UNIT` entity ID to exact meters-per-unit."""
+    var scales = Dict[Int, Float64]()
+    var found_si = False
+    var si_fallback = 1.0
+
+    for i in range(len(entities)):
+        ref ent = entities[i]
+        if ent.has_sub_type("SI_UNIT"):
+            var sargs = ent.find_sub_args("SI_UNIT")
+            var si_res = _step_si_length_scale(ent, sargs)
+            if si_res[0]:
+                scales[ent.id] = si_res[2]
+                if not found_si:
+                    found_si = True
+                    si_fallback = si_res[2]
+
+    for _pass in range(3):
+        for i in range(len(entities)):
+            ref ent = entities[i]
+            if not ent.has_sub_type("CONVERSION_BASED_UNIT"):
+                continue
+            if ent.has_sub_type("PLANE_ANGLE_UNIT") or ent.has_sub_type("SOLID_ANGLE_UNIT"):
+                continue
+            var cargs = ent.find_sub_args("CONVERSION_BASED_UNIT")
+            var cname = _to_upper_ascii(ent.get_str(cargs[0])) if len(cargs) >= 1 else String("")
+            var is_len = (
+                ent.has_sub_type("LENGTH_UNIT")
+                or cname == "INCH"
+                or cname == "INCHES"
+                or cname == "IN"
+                or cname == "FOOT"
+                or cname == "FEET"
+                or cname == "FT"
+                or cname == "YARD"
+                or cname == "YD"
+                or cname == "MILLIMETRE"
+                or cname == "MILLIMETER"
+                or cname == "MM"
+            )
+            var mref = ent.get_ref(cargs[1]) if len(cargs) >= 2 else -1
+            var factor = 0.0
+            var base_scale = 1.0
+            var resolved_base = False
+            if mref >= 0:
+                var midx_opt = id_to_idx.get(mref)
+                if midx_opt:
+                    ref ment = entities[midx_opt.value()]
+                    var is_lmwu = ment.has_sub_type("LENGTH_MEASURE_WITH_UNIT")
+                    var is_mwu = ment.has_sub_type("MEASURE_WITH_UNIT")
+                    if is_lmwu or is_mwu:
+                        var margs = ment.find_sub_args(
+                            "LENGTH_MEASURE_WITH_UNIT" if is_lmwu else "MEASURE_WITH_UNIT"
+                        )
+                        if is_lmwu:
+                            is_len = True
+                        elif len(margs) >= 1:
+                            var mn = margs[0]
+                            if mn >= 0 and mn < len(ment.nodes) and ment.nodes[mn].kind == STEP_ARG_TYPED:
+                                var tn = _to_upper_ascii(ment.nodes[mn].text)
+                                if tn == "LENGTH_MEASURE" or tn == "POSITIVE_LENGTH_MEASURE":
+                                    is_len = True
+                        if len(margs) >= 1:
+                            factor = _step_arg_f64(ment, margs[0])
+                        if len(margs) >= 2:
+                            var uref = ment.get_ref(margs[1])
+                            var b_opt = scales.get(uref)
+                            if b_opt:
+                                base_scale = b_opt.value()
+                                resolved_base = True
+                            elif found_si:
+                                base_scale = si_fallback
+            if is_len:
+                var us: Float64
+                if factor > 0.0 and (resolved_base or found_si):
+                    us = factor * base_scale
+                elif factor > 0.0:
+                    us = factor
+                elif cname == "INCH" or cname == "INCHES" or cname == "IN":
+                    us = 0.0254
+                elif cname == "FOOT" or cname == "FEET" or cname == "FT":
+                    us = 0.3048
+                elif cname == "YARD" or cname == "YD":
+                    us = 0.9144
+                elif cname == "MILLIMETRE" or cname == "MILLIMETER" or cname == "MM":
+                    us = 0.001
+                else:
+                    us = 1.0
+                scales[ent.id] = us
+
+    return scales^
+
+
+def _step_pmi_resolve_aspect_name(
+    entities: List[StepEntity],
+    id_to_idx: Dict[Int, Int],
+    ref_id: Int,
+) -> String:
+    var idx_opt = id_to_idx.get(ref_id)
+    if not idx_opt:
+        return ""
+    ref ent = entities[idx_opt.value()]
+    var sargs = ent.find_sub_args("SHAPE_ASPECT")
+    if len(sargs) >= 1:
+        var nm = ent.get_str(sargs[0])
+        if nm.byte_length() > 0:
+            return nm
+        if len(sargs) >= 2:
+            return ent.get_str(sargs[1])
+    var dargs = ent.find_sub_args("DATUM_FEATURE")
+    if len(dargs) >= 1:
+        var nm = ent.get_str(dargs[0])
+        if nm.byte_length() > 0:
+            return nm
+    var gargs = ent.find_sub_args("GEOMETRIC_TOLERANCE_TARGET")
+    if len(gargs) >= 1:
+        var nm = ent.get_str(gargs[0])
+        if nm.byte_length() > 0:
+            return nm
+    if len(ent.arg_ids) >= 1:
+        return ent.get_str(ent.arg_ids[0])
+    return ""
+
+
+def _step_pmi_resolve_measure_m(
+    entities: List[StepEntity],
+    id_to_idx: Dict[Int, Int],
+    unit_scales: Dict[Int, Float64],
+    unit_tbl: _StepUnitTable,
+    fallback_scale: Float64,
+    ref_id: Int,
+    depth: Int = 0,
+) -> Tuple[Bool, Float64, String]:
+    """Resolve physical length in meters from `LENGTH_MEASURE_WITH_UNIT`, `MEASURE_REPRESENTATION_ITEM`,
+    `VALUE_REPRESENTATION_ITEM`, or `SHAPE_DIMENSION_REPRESENTATION`."""
+    if depth > 6 or ref_id < 0:
+        return (False, 0.0, String(""))
+    var idx_opt = id_to_idx.get(ref_id)
+    if not idx_opt:
+        return (False, 0.0, String(""))
+    ref ent = entities[idx_opt.value()]
+
+    # Direct LENGTH_MEASURE_WITH_UNIT / MEASURE_WITH_UNIT (including complex MEASURE_REPRESENTATION_ITEM)
+    if ent.has_sub_type("LENGTH_MEASURE_WITH_UNIT") or ent.has_sub_type("MEASURE_WITH_UNIT"):
+        var margs = ent.find_sub_args("LENGTH_MEASURE_WITH_UNIT")
+        if len(margs) == 0:
+            margs = ent.find_sub_args("MEASURE_WITH_UNIT")
+        if len(margs) >= 1:
+            var raw_v = _step_arg_f64(ent, margs[0])
+            var sc = fallback_scale
+            if len(margs) >= 2:
+                var uref = ent.get_ref(margs[1])
+                var uopt = unit_scales.get(uref)
+                if uopt:
+                    sc = uopt.value()
+            var item_name = String("")
+            var rargs = ent.find_sub_args("REPRESENTATION_ITEM")
+            if len(rargs) >= 1:
+                item_name = ent.get_str(rargs[0])
+            return (True, raw_v * sc, item_name)
+
+    # Simple MEASURE_REPRESENTATION_ITEM(name, value, unit)
+    if ent.has_sub_type("MEASURE_REPRESENTATION_ITEM"):
+        var margs = ent.find_sub_args("MEASURE_REPRESENTATION_ITEM")
+        if len(margs) >= 2:
+            var nm = ent.get_str(margs[0])
+            var raw_v = _step_arg_f64(ent, margs[1])
+            var sc = fallback_scale
+            if len(margs) >= 3:
+                var uref = ent.get_ref(margs[2])
+                var uopt = unit_scales.get(uref)
+                if uopt:
+                    sc = uopt.value()
+            return (True, raw_v * sc, nm)
+
+    # VALUE_REPRESENTATION_ITEM(name, value)
+    if ent.has_sub_type("VALUE_REPRESENTATION_ITEM"):
+        var vargs = ent.find_sub_args("VALUE_REPRESENTATION_ITEM")
+        if len(vargs) >= 2:
+            var nm = ent.get_str(vargs[0])
+            var raw_v = _step_arg_f64(ent, vargs[1])
+            return (True, raw_v * fallback_scale, nm)
+
+    # SHAPE_DIMENSION_REPRESENTATION / REPRESENTATION wrapping one or more measure items
+    if (
+        ent.has_sub_type("SHAPE_DIMENSION_REPRESENTATION")
+        or ent.has_sub_type("REPRESENTATION")
+    ):
+        var rargs = ent.find_sub_args("SHAPE_DIMENSION_REPRESENTATION")
+        if len(rargs) < 2:
+            rargs = ent.find_sub_args("REPRESENTATION")
+        if len(rargs) >= 2:
+            var rep_scale = fallback_scale
+            if len(rargs) >= 3:
+                var ctx_ref = ent.get_ref(rargs[2])
+                var cl_opt = unit_tbl.ctx_length_scale.get(ctx_ref)
+                if cl_opt:
+                    rep_scale = cl_opt.value()
+            var list_nid = rargs[1]
+            if list_nid >= 0 and list_nid < len(ent.nodes) and ent.nodes[list_nid].kind == STEP_ARG_LIST:
+                var kids = ent.nodes[list_nid].children.copy()
+                var best_ok = False
+                var best_val = 0.0
+                var best_nm = String("")
+                for ki in range(len(kids)):
+                    var cref = ent.get_ref(kids[ki])
+                    var cres = _step_pmi_resolve_measure_m(
+                        entities, id_to_idx, unit_scales, unit_tbl, rep_scale, cref, depth + 1
+                    )
+                    if cres[0]:
+                        var low_nm = _to_upper_ascii(cres[2])
+                        if (not best_ok) or low_nm == "NOMINAL" or low_nm == "VALUE":
+                            best_ok = True
+                            best_val = cres[1]
+                            best_nm = cres[2]
+                            if low_nm == "NOMINAL" or low_nm == "VALUE":
+                                break
+                if best_ok:
+                    return (True, best_val, best_nm)
+
+    return (False, 0.0, String(""))
+
+
+def _step_pmi_collect_datum_refs(
+    entities: List[StepEntity],
+    id_to_idx: Dict[Int, Int],
+    datum_id_to_label: Dict[Int, String],
+    ref_id: Int,
+    mut out_refs: List[String],
+    depth: Int = 0,
+):
+    """Recursively resolve `DATUM_SYSTEM` / `DATUM_REFERENCE_COMPARTMENT` / `DATUM_REFERENCE_ELEMENT`
+    / `DATUM_REFERENCE` / `DATUM` / `DATUM_FEATURE` into ordered datum label strings."""
+    if depth > 8 or ref_id < 0:
+        return
+    var direct = datum_id_to_label.get(ref_id)
+    if direct:
+        var lbl = direct.value()
+        if lbl.byte_length() > 0:
+            var dup = False
+            for k in range(len(out_refs)):
+                if out_refs[k] == lbl:
+                    dup = True
+                    break
+            if not dup:
+                out_refs.append(lbl)
+        return
+
+    var idx_opt = id_to_idx.get(ref_id)
+    if not idx_opt:
+        return
+    ref ent = entities[idx_opt.value()]
+
+    # DATUM_SYSTEM(name, desc, of_shape, product_definitional, constituents)
+    if ent.has_sub_type("DATUM_SYSTEM"):
+        var dsargs = ent.find_sub_args("DATUM_SYSTEM")
+        for ai in range(len(dsargs)):
+            var nid = dsargs[ai]
+            if nid >= 0 and nid < len(ent.nodes) and ent.nodes[nid].kind == STEP_ARG_LIST:
+                var kids = ent.nodes[nid].children.copy()
+                for ki in range(len(kids)):
+                    _step_pmi_collect_datum_refs(
+                        entities, id_to_idx, datum_id_to_label, ent.get_ref(kids[ki]), out_refs, depth + 1
+                    )
+        return
+
+    # DATUM_REFERENCE_COMPARTMENT(..., constituents) or GENERAL_DATUM_REFERENCE
+    if (
+        ent.has_sub_type("DATUM_REFERENCE_COMPARTMENT")
+        or ent.has_sub_type("DATUM_REFERENCE_ELEMENT")
+        or ent.has_sub_type("GENERAL_DATUM_REFERENCE")
+    ):
+        var dargs = ent.find_sub_args("DATUM_REFERENCE_COMPARTMENT")
+        if len(dargs) == 0:
+            dargs = ent.find_sub_args("DATUM_REFERENCE_ELEMENT")
+        if len(dargs) == 0:
+            dargs = ent.find_sub_args("GENERAL_DATUM_REFERENCE")
+        var before_n = len(out_refs)
+        for ai in range(len(dargs)):
+            var nid = dargs[ai]
+            if nid < 0 or nid >= len(ent.nodes):
+                continue
+            if ent.nodes[nid].kind == STEP_ARG_REF:
+                _step_pmi_collect_datum_refs(
+                    entities, id_to_idx, datum_id_to_label, ent.get_ref(nid), out_refs, depth + 1
+                )
+            elif ent.nodes[nid].kind == STEP_ARG_LIST:
+                var kids = ent.nodes[nid].children.copy()
+                for ki in range(len(kids)):
+                    _step_pmi_collect_datum_refs(
+                        entities, id_to_idx, datum_id_to_label, ent.get_ref(kids[ki]), out_refs, depth + 1
+                    )
+        # Also scan all sub-entity args if complex
+        if len(out_refs) == before_n and ent.is_complex:
+            for si in range(len(ent.sub_entities)):
+                ref sub = ent.sub_entities[si]
+                for ai in range(len(sub.arg_ids)):
+                    var nid = sub.arg_ids[ai]
+                    if nid < 0 or nid >= len(ent.nodes):
+                        continue
+                    if ent.nodes[nid].kind == STEP_ARG_REF:
+                        _step_pmi_collect_datum_refs(
+                            entities, id_to_idx, datum_id_to_label, ent.get_ref(nid), out_refs, depth + 1
+                        )
+                    elif ent.nodes[nid].kind == STEP_ARG_LIST:
+                        var kids = ent.nodes[nid].children.copy()
+                        for ki in range(len(kids)):
+                            _step_pmi_collect_datum_refs(
+                                entities, id_to_idx, datum_id_to_label, ent.get_ref(kids[ki]), out_refs, depth + 1
+                            )
+        return
+
+    # DATUM_REFERENCE(precedence, referenced_datum) / REFERENCED_MODIFIED_DATUM(prec, ref_datum, mod)
+    if ent.has_sub_type("DATUM_REFERENCE") or ent.has_sub_type("REFERENCED_MODIFIED_DATUM"):
+        var rargs = ent.find_sub_args("DATUM_REFERENCE")
+        if len(rargs) == 0:
+            rargs = ent.find_sub_args("REFERENCED_MODIFIED_DATUM")
+        for ai in range(len(rargs)):
+            var cref = ent.get_ref(rargs[ai])
+            if cref >= 0:
+                _step_pmi_collect_datum_refs(
+                    entities, id_to_idx, datum_id_to_label, cref, out_refs, depth + 1
+                )
+        return
+
+
+def _step_pmi_tolerance_kind(ent: StepEntity) -> String:
+    if ent.has_sub_type("FLATNESS_TOLERANCE"):
+        return "FLATNESS_TOLERANCE"
+    if ent.has_sub_type("PERPENDICULARITY_TOLERANCE"):
+        return "PERPENDICULARITY_TOLERANCE"
+    if ent.has_sub_type("POSITION_TOLERANCE"):
+        return "POSITION_TOLERANCE"
+    if ent.has_sub_type("CONCENTRICITY_TOLERANCE"):
+        return "CONCENTRICITY_TOLERANCE"
+    if ent.has_sub_type("CYLINDRICITY_TOLERANCE"):
+        return "CYLINDRICITY_TOLERANCE"
+    if ent.has_sub_type("CIRCULARITY_TOLERANCE") or ent.has_sub_type("ROUNDNESS_TOLERANCE"):
+        return "CIRCULARITY_TOLERANCE"
+    if ent.has_sub_type("SURFACE_PROFILE_TOLERANCE"):
+        return "SURFACE_PROFILE_TOLERANCE"
+    return ""
+
+
+def step_import_pmi_v6(step_text: String) raises -> StepPmiReport:
+    """Import full semantic STEP AP242 GD&T PMI (Datums, Dimensions, Geometric Tolerances).
+
+    Reuses `StepLexer` & `_step_build_unit_table` to compute exact physical values in meters
+    and millimeters (respecting per-measure `LENGTH_MEASURE_WITH_UNIT` units such as `INCH`
+    or `MILLIMETRE`) on both commercial AP242 files and Flint `export_ap242_step` output.
+    """
+    var rep = StepPmiReport()
+    var lex = StepLexer(step_text)
+    var entities = lex.parse_all()
+    if len(entities) == 0:
+        return rep^
+
+    var id_to_idx = Dict[Int, Int]()
+    for i in range(len(entities)):
+        id_to_idx[entities[i].id] = i
+
+    var unit_tbl = _step_build_unit_table(entities, id_to_idx)
+    var unit_scales = _step_pmi_build_unit_scales(entities, id_to_idx)
+    rep.unit_name = unit_tbl.global_unit_name
+    rep.unit_scale_m = unit_tbl.global_length_scale
+    rep.ok = True
+
+    # 1. Resolve DATUM & DATUM_FEATURE links (including SHAPE_ASPECT_RELATIONSHIP linking feature -> datum)
+    var datum_id_to_label = Dict[Int, String]()
+    var datum_feature_to_datum = Dict[Int, Int]()
+    var datum_to_feature = Dict[Int, Int]()
+
+    for i in range(len(entities)):
+        ref ent = entities[i]
+        if ent.has_sub_type("SHAPE_ASPECT_RELATIONSHIP"):
+            var rargs = ent.find_sub_args("SHAPE_ASPECT_RELATIONSHIP")
+            if len(rargs) >= 4:
+                var ra = ent.get_ref(rargs[2])
+                var rb = ent.get_ref(rargs[3])
+                var ia_opt = id_to_idx.get(ra)
+                var ib_opt = id_to_idx.get(rb)
+                if ia_opt and ib_opt:
+                    ref ea = entities[ia_opt.value()]
+                    ref eb = entities[ib_opt.value()]
+                    if ea.has_sub_type("DATUM_FEATURE") and eb.has_sub_type("DATUM"):
+                        datum_feature_to_datum[ra] = rb
+                        datum_to_feature[rb] = ra
+                    elif eb.has_sub_type("DATUM_FEATURE") and ea.has_sub_type("DATUM"):
+                        datum_feature_to_datum[rb] = ra
+                        datum_to_feature[ra] = rb
+
+    # Collect explicit DATUM entities first
+    var emitted_df = Dict[Int, Bool]()
+    for i in range(len(entities)):
+        ref ent = entities[i]
+        if not ent.has_sub_type("DATUM"):
+            continue
+        var dargs = ent.find_sub_args("DATUM")
+        var sargs = ent.find_sub_args("SHAPE_ASPECT")
+        var label = String("")
+        var desc = String("")
+        var aspect = String("")
+        if len(dargs) >= 5:
+            label = ent.get_str(dargs[4])
+            desc = ent.get_str(dargs[1])
+            aspect = ent.get_str(dargs[0])
+        elif len(dargs) >= 1:
+            label = ent.get_str(dargs[0])
+            if len(dargs) >= 2:
+                desc = ent.get_str(dargs[1])
+        if len(sargs) >= 1:
+            if aspect.byte_length() == 0:
+                aspect = ent.get_str(sargs[0])
+            if len(sargs) >= 2 and desc.byte_length() == 0:
+                desc = ent.get_str(sargs[1])
+        if label.byte_length() == 0:
+            label = aspect
+        if aspect.byte_length() == 0:
+            aspect = label
+
+        # Merge linked DATUM_FEATURE metadata if present
+        var df_opt = datum_to_feature.get(ent.id)
+        if df_opt:
+            var df_id = df_opt.value()
+            emitted_df[df_id] = True
+            datum_id_to_label[df_id] = label
+            var df_idx = id_to_idx.get(df_id)
+            if df_idx:
+                ref dfe = entities[df_idx.value()]
+                var dfa = dfe.find_sub_args("DATUM_FEATURE")
+                if len(dfa) == 0:
+                    dfa = dfe.find_sub_args("SHAPE_ASPECT")
+                if len(dfa) >= 1 and dfe.get_str(dfa[0]).byte_length() > 0:
+                    aspect = dfe.get_str(dfa[0])
+                if len(dfa) >= 2 and desc.byte_length() == 0:
+                    desc = dfe.get_str(dfa[1])
+
+        datum_id_to_label[ent.id] = label
+        rep.datums.append(StepPmiDatum(label, desc, aspect))
+
+    # Collect standalone DATUM_FEATURE entities (e.g., Flint export_ap242_step & commercial DATUM_FEATUREs)
+    for i in range(len(entities)):
+        ref ent = entities[i]
+        if not ent.has_sub_type("DATUM_FEATURE"):
+            continue
+        if emitted_df.get(ent.id).or_else(False):
+            continue
+        var dargs = ent.find_sub_args("DATUM_FEATURE")
+        if len(dargs) == 0:
+            dargs = ent.find_sub_args("SHAPE_ASPECT")
+        var label = ent.get_str(dargs[0]) if len(dargs) >= 1 else String("")
+        var desc = ent.get_str(dargs[1]) if len(dargs) >= 2 else String("")
+        var aspect = desc if desc.byte_length() > 0 else label
+        datum_id_to_label[ent.id] = label
+        rep.datums.append(StepPmiDatum(label, desc, aspect))
+
+    # 2. Map DIMENSIONAL_CHARACTERISTIC_REPRESENTATION(dim_ref, rep_or_measure_ref)
+    var dim_to_val_m = Dict[Int, Float64]()
+    var dim_to_item_name = Dict[Int, String]()
+    for i in range(len(entities)):
+        ref ent = entities[i]
+        if ent.has_sub_type("DIMENSIONAL_CHARACTERISTIC_REPRESENTATION"):
+            var args = ent.find_sub_args("DIMENSIONAL_CHARACTERISTIC_REPRESENTATION")
+            if len(args) >= 2:
+                var dim_ref = ent.get_ref(args[0])
+                var meas_ref = ent.get_ref(args[1])
+                var mres = _step_pmi_resolve_measure_m(
+                    entities, id_to_idx, unit_scales, unit_tbl, unit_tbl.global_length_scale, meas_ref
+                )
+                if mres[0]:
+                    dim_to_val_m[dim_ref] = mres[1]
+                    if mres[2].byte_length() > 0:
+                        dim_to_item_name[dim_ref] = mres[2]
+
+    # 3. Resolve DIMENSIONAL_SIZE & DIMENSIONAL_LOCATION
+    for i in range(len(entities)):
+        ref ent = entities[i]
+        if ent.has_sub_type("DIMENSIONAL_SIZE"):
+            var args = ent.find_sub_args("DIMENSIONAL_SIZE")
+            var aspect = _step_pmi_resolve_aspect_name(entities, id_to_idx, ent.get_ref(args[0])) if len(args) >= 1 else String("")
+            var nm = ent.get_str(args[1]) if len(args) >= 2 else String("")
+            if nm.byte_length() == 0:
+                nm = dim_to_item_name.get(ent.id).or_else("")
+            var vm = dim_to_val_m.get(ent.id).or_else(0.0)
+            rep.dimensions.append(StepPmiDimension(nm, vm, vm * 1000.0, aspect, "DIMENSIONAL_SIZE"))
+        elif ent.has_sub_type("DIMENSIONAL_LOCATION"):
+            var args = ent.find_sub_args("DIMENSIONAL_LOCATION")
+            if len(args) == 0:
+                args = ent.find_sub_args("SHAPE_ASPECT_RELATIONSHIP")
+            var nm = ent.get_str(args[0]) if len(args) >= 1 else String("")
+            if nm.byte_length() == 0:
+                nm = dim_to_item_name.get(ent.id).or_else("")
+            var a1 = _step_pmi_resolve_aspect_name(entities, id_to_idx, ent.get_ref(args[2])) if len(args) >= 3 else String("")
+            var a2 = _step_pmi_resolve_aspect_name(entities, id_to_idx, ent.get_ref(args[3])) if len(args) >= 4 else String("")
+            var aspect = a1
+            if a2.byte_length() > 0:
+                aspect = (a1 + " -> " + a2) if a1.byte_length() > 0 else a2
+            var vm = dim_to_val_m.get(ent.id).or_else(0.0)
+            rep.dimensions.append(StepPmiDimension(nm, vm, vm * 1000.0, aspect, "DIMENSIONAL_LOCATION"))
+
+    # 4. Resolve Geometric Tolerances & Datum References
+    for i in range(len(entities)):
+        ref ent = entities[i]
+        var tkind = _step_pmi_tolerance_kind(ent)
+        if tkind.byte_length() == 0:
+            continue
+
+        var gt_args = ent.find_sub_args("GEOMETRIC_TOLERANCE")
+        if len(gt_args) < 4:
+            gt_args = ent.find_sub_args(tkind)
+        if len(gt_args) < 4 and tkind == "CIRCULARITY_TOLERANCE":
+            gt_args = ent.find_sub_args("ROUNDNESS_TOLERANCE")
+        if len(gt_args) < 4:
+            continue
+
+        var tname = ent.get_str(gt_args[0])
+        var tdesc = ent.get_str(gt_args[1])
+        var mag_ref = ent.get_ref(gt_args[2])
+        var asp_ref = ent.get_ref(gt_args[3])
+
+        var mres = _step_pmi_resolve_measure_m(
+            entities, id_to_idx, unit_scales, unit_tbl, unit_tbl.global_length_scale, mag_ref
+        )
+        var vm = mres[1] if mres[0] else 0.0
+        var aspect = _step_pmi_resolve_aspect_name(entities, id_to_idx, asp_ref)
+
+        var tol_item = StepPmiTolerance(tkind, tname, vm, vm * 1000.0, aspect)
+
+        # Datum references: complex GEOMETRIC_TOLERANCE_WITH_DATUM_REFERENCE((#...)) OR 5th arg of simple subtype
+        var dr_args = ent.find_sub_args("GEOMETRIC_TOLERANCE_WITH_DATUM_REFERENCE")
+        if len(dr_args) >= 1:
+            var lnid = dr_args[0]
+            if lnid >= 0 and lnid < len(ent.nodes):
+                if ent.nodes[lnid].kind == STEP_ARG_LIST:
+                    var kids = ent.nodes[lnid].children.copy()
+                    for ki in range(len(kids)):
+                        _step_pmi_collect_datum_refs(
+                            entities, id_to_idx, datum_id_to_label, ent.get_ref(kids[ki]), tol_item.datum_refs
+                        )
+                elif ent.nodes[lnid].kind == STEP_ARG_REF:
+                    _step_pmi_collect_datum_refs(
+                        entities, id_to_idx, datum_id_to_label, ent.get_ref(lnid), tol_item.datum_refs
+                    )
+        elif len(gt_args) >= 5:
+            var lnid = gt_args[4]
+            if lnid >= 0 and lnid < len(ent.nodes):
+                if ent.nodes[lnid].kind == STEP_ARG_LIST:
+                    var kids = ent.nodes[lnid].children.copy()
+                    for ki in range(len(kids)):
+                        _step_pmi_collect_datum_refs(
+                            entities, id_to_idx, datum_id_to_label, ent.get_ref(kids[ki]), tol_item.datum_refs
+                        )
+                elif ent.nodes[lnid].kind == STEP_ARG_REF:
+                    _step_pmi_collect_datum_refs(
+                        entities, id_to_idx, datum_id_to_label, ent.get_ref(lnid), tol_item.datum_refs
+                    )
+
+        # Fallback: if no explicit datum entity ref resolved, check if description matches a known datum label
+        if len(tol_item.datum_refs) == 0 and tdesc.byte_length() > 0:
+            for di in range(len(rep.datums)):
+                if rep.datums[di].label == tdesc:
+                    tol_item.datum_refs.append(tdesc)
+                    break
+
+        rep.tolerances.append(tol_item^)
+
+    return rep^
+
+
+# ============================================================================
+# 8. Legacy IGES 5.3 Parser & B-Rep/NURBS Importer (`iges_import_v6`)
+# ============================================================================
+
+
+struct IgesImportResult(Copyable, Movable):
+    """Complete IGES 5.3 geometry, NURBS, and stitched `TrimmedBRepSolid` import result."""
+
+    var unit_flag: Int
+    var unit_name: String
+    var unit_scale_m: Float64
+    var entity_count: Int
+    var lines: Int
+    var arcs: Int
+    var transforms: Int
+    var nurbs_curves: Int
+    var nurbs_surfaces: Int
+    var trimmed_surfaces: Int
+    var revolved_surfaces: Int
+    var extruded_surfaces: Int
+    var planes: Int
+    var msbo_solids: Int
+    var curves: List[NurbsCurve3D]
+    var surfaces: List[NurbsSurface3D]
+    var solids: List[TrimmedBRepSolid]
+    var bbox_min: Vec3
+    var bbox_max: Vec3
+    var ok: Bool
+    var error_msg: String
+
+    def __init__(out self):
+        self.unit_flag = 1
+        self.unit_name = "INCH"
+        self.unit_scale_m = 0.0254
+        self.entity_count = 0
+        self.lines = 0
+        self.arcs = 0
+        self.transforms = 0
+        self.nurbs_curves = 0
+        self.nurbs_surfaces = 0
+        self.trimmed_surfaces = 0
+        self.revolved_surfaces = 0
+        self.extruded_surfaces = 0
+        self.planes = 0
+        self.msbo_solids = 0
+        self.curves = List[NurbsCurve3D]()
+        self.surfaces = List[NurbsSurface3D]()
+        self.solids = List[TrimmedBRepSolid]()
+        self.bbox_min = Vec3(0.0, 0.0, 0.0)
+        self.bbox_max = Vec3(0.0, 0.0, 0.0)
+        self.ok = False
+        self.error_msg = ""
+
+    def __init__(out self, *, copy: Self):
+        self.unit_flag = copy.unit_flag
+        self.unit_name = copy.unit_name
+        self.unit_scale_m = copy.unit_scale_m
+        self.entity_count = copy.entity_count
+        self.lines = copy.lines
+        self.arcs = copy.arcs
+        self.transforms = copy.transforms
+        self.nurbs_curves = copy.nurbs_curves
+        self.nurbs_surfaces = copy.nurbs_surfaces
+        self.trimmed_surfaces = copy.trimmed_surfaces
+        self.revolved_surfaces = copy.revolved_surfaces
+        self.extruded_surfaces = copy.extruded_surfaces
+        self.planes = copy.planes
+        self.msbo_solids = copy.msbo_solids
+        self.curves = copy.curves.copy()
+        self.surfaces = copy.surfaces.copy()
+        self.solids = copy.solids.copy()
+        self.bbox_min = copy.bbox_min
+        self.bbox_max = copy.bbox_max
+        self.ok = copy.ok
+        self.error_msg = copy.error_msg
+
+
+@fieldwise_init
+struct _IgesMat34(Copyable, ImplicitlyCopyable, Movable):
+    var r00: Float64; var r01: Float64; var r02: Float64; var tx: Float64
+    var r10: Float64; var r11: Float64; var r12: Float64; var ty: Float64
+    var r20: Float64; var r21: Float64; var r22: Float64; var tz: Float64
+
+    @staticmethod
+    def identity() -> _IgesMat34:
+        return _IgesMat34(
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+        )
+
+    def compose(self, child: _IgesMat34) -> _IgesMat34:
+        return _IgesMat34(
+            self.r00 * child.r00 + self.r01 * child.r10 + self.r02 * child.r20,
+            self.r00 * child.r01 + self.r01 * child.r11 + self.r02 * child.r21,
+            self.r00 * child.r02 + self.r01 * child.r12 + self.r02 * child.r22,
+            self.r00 * child.tx + self.r01 * child.ty + self.r02 * child.tz + self.tx,
+            self.r10 * child.r00 + self.r11 * child.r10 + self.r12 * child.r20,
+            self.r10 * child.r01 + self.r11 * child.r11 + self.r12 * child.r21,
+            self.r10 * child.r02 + self.r11 * child.r12 + self.r12 * child.r22,
+            self.r10 * child.tx + self.r11 * child.ty + self.r12 * child.tz + self.ty,
+            self.r20 * child.r00 + self.r21 * child.r10 + self.r22 * child.r20,
+            self.r20 * child.r01 + self.r21 * child.r11 + self.r22 * child.r21,
+            self.r20 * child.r02 + self.r21 * child.r12 + self.r22 * child.r22,
+            self.r20 * child.tx + self.r21 * child.ty + self.r22 * child.tz + self.tz,
+        )
+
+    def apply_point(self, p: Vec3d, scale: Float64 = 1.0) -> Vec3d:
+        return Vec3d(
+            (self.r00 * p.x + self.r01 * p.y + self.r02 * p.z + self.tx) * scale,
+            (self.r10 * p.x + self.r11 * p.y + self.r12 * p.z + self.ty) * scale,
+            (self.r20 * p.x + self.r21 * p.y + self.r22 * p.z + self.tz) * scale,
+        )
+
+    def apply_dir(self, d: Vec3d) -> Vec3d:
+        return _norm_f64(
+            Vec3d(
+                self.r00 * d.x + self.r01 * d.y + self.r02 * d.z,
+                self.r10 * d.x + self.r11 * d.y + self.r12 * d.z,
+                self.r20 * d.x + self.r21 * d.y + self.r22 * d.z,
+            )
+        )
+
+
+struct _IgesDE(Copyable, Movable):
+    var de_seq: Int
+    var entity_type: Int
+    var param_ptr: Int
+    var xform_ptr: Int
+    var status: String
+    var param_lines: Int
+    var form_num: Int
+    var label: String
+    var params: List[String]
+
+    def __init__(out self):
+        self.de_seq = 0
+        self.entity_type = 0
+        self.param_ptr = 0
+        self.xform_ptr = 0
+        self.status = ""
+        self.param_lines = 0
+        self.form_num = 0
+        self.label = ""
+        self.params = List[String]()
+
+    def __init__(out self, *, copy: Self):
+        self.de_seq = copy.de_seq
+        self.entity_type = copy.entity_type
+        self.param_ptr = copy.param_ptr
+        self.xform_ptr = copy.xform_ptr
+        self.status = copy.status
+        self.param_lines = copy.param_lines
+        self.form_num = copy.form_num
+        self.label = copy.label
+        self.params = copy.params.copy()
+
+
+def _iges_trim_ascii(s: String) -> String:
+    var bytes = s.as_bytes()
+    var n = len(bytes)
+    var lo = 0
+    while lo < n and (
+        bytes[lo] == UInt8(ord(" "))
+        or bytes[lo] == UInt8(ord("\t"))
+        or bytes[lo] == UInt8(ord("\r"))
+        or bytes[lo] == UInt8(ord("\n"))
+    ):
+        lo += 1
+    var hi = n
+    while hi > lo and (
+        bytes[hi - 1] == UInt8(ord(" "))
+        or bytes[hi - 1] == UInt8(ord("\t"))
+        or bytes[hi - 1] == UInt8(ord("\r"))
+        or bytes[hi - 1] == UInt8(ord("\n"))
+    ):
+        hi -= 1
+    if lo >= hi:
+        return ""
+    return String(s[byte=lo:hi])
+
+
+def _iges_parse_int(s: String, default_v: Int = 0) -> Int:
+    var t = _iges_trim_ascii(s)
+    var n = t.byte_length()
+    if n == 0:
+        return default_v
+    var bytes = t.as_bytes()
+    var i = 0
+    var neg = False
+    if bytes[i] == UInt8(ord("-")):
+        neg = True
+        i += 1
+    elif bytes[i] == UInt8(ord("+")):
+        i += 1
+    var acc = 0
+    var got_digit = False
+    while i < n:
+        var b = bytes[i]
+        if b >= UInt8(ord("0")) and b <= UInt8(ord("9")):
+            acc = acc * 10 + Int(b - UInt8(ord("0")))
+            got_digit = True
+            i += 1
+        else:
+            break
+    if not got_digit:
+        return default_v
+    return -acc if neg else acc
+
+
+def _iges_parse_f64(s: String, default_v: Float64 = 0.0) -> Float64:
+    """Parse IGES float literal including Fortran `D`/`d` exponents (e.g. `1.5D-3`)."""
+    var t = _iges_trim_ascii(s)
+    if t.byte_length() == 0:
+        return default_v
+    var bytes = t.as_bytes()
+    var has_d = False
+    for i in range(len(bytes)):
+        if bytes[i] == UInt8(ord("D")) or bytes[i] == UInt8(ord("d")):
+            has_d = True
+            break
+    if not has_d:
+        return parse_step_f64(t)
+    var norm = String("")
+    for i in range(len(bytes)):
+        if bytes[i] == UInt8(ord("D")) or bytes[i] == UInt8(ord("d")):
+            norm += "E"
+        else:
+            norm += String(t[byte=i : i + 1])
+    return parse_step_f64(norm)
+
+
+def _iges_slice_cols(line: String, start_col0: Int, end_col0: Int) -> String:
+    var n = line.byte_length()
+    if start_col0 >= n:
+        return ""
+    var hi = min(end_col0, n)
+    return String(line[byte=start_col0:hi])
+
+
+def _iges_parse_params(
+    raw: String,
+    param_delim: UInt8,
+    rec_delim: UInt8,
+) -> List[String]:
+    """Tokenize an IGES Global or Parameter Data record handling Hollerith `nH...` strings."""
+    var tokens = List[String]()
+    var bytes = raw.as_bytes()
+    var n = len(bytes)
+    var i = 0
+
+    while i < n:
+        while i < n and (bytes[i] == UInt8(ord(" ")) or bytes[i] == UInt8(ord("\t"))):
+            i += 1
+        if i >= n:
+            break
+        if bytes[i] == rec_delim:
+            break
+        if bytes[i] == param_delim:
+            tokens.append("")
+            i += 1
+            continue
+
+        # Check for Hollerith string: <digits>H<exact len chars>
+        var j = i
+        var h_len = 0
+        var has_digits = False
+        while j < n and bytes[j] >= UInt8(ord("0")) and bytes[j] <= UInt8(ord("9")):
+            h_len = h_len * 10 + Int(bytes[j] - UInt8(ord("0")))
+            has_digits = True
+            j += 1
+        if has_digits and j < n and (bytes[j] == UInt8(ord("H")) or bytes[j] == UInt8(ord("h"))):
+            var s_start = j + 1
+            var s_end = min(s_start + h_len, n)
+            tokens.append(String(raw[byte=s_start:s_end]))
+            i = s_end
+            while i < n and (bytes[i] == UInt8(ord(" ")) or bytes[i] == UInt8(ord("\t"))):
+                i += 1
+            if i < n and bytes[i] == param_delim:
+                i += 1
+            elif i < n and bytes[i] == rec_delim:
+                break
+            continue
+
+        # Regular numeric / string token up to param_delim or rec_delim
+        var tok_start = i
+        while i < n and bytes[i] != param_delim and bytes[i] != rec_delim:
+            i += 1
+        tokens.append(_iges_trim_ascii(String(raw[byte=tok_start:i])))
+        if i < n and bytes[i] == param_delim:
+            i += 1
+        elif i < n and bytes[i] == rec_delim:
+            break
+
+    return tokens^
+
+
+def _iges_parse_global(
+    global_raw: String,
+) -> Tuple[UInt8, UInt8, Int, String, Float64, Float64]:
+    """Parse IGES Global section delimiters, unit flag/name/scale, and model space scale."""
+    var p_delim = UInt8(ord(","))
+    var r_delim = UInt8(ord(";"))
+    var bytes = global_raw.as_bytes()
+    var n = len(bytes)
+    var pos = 0
+
+    while pos < n and bytes[pos] == UInt8(ord(" ")):
+        pos += 1
+    # Field 1: parameter delimiter (empty `,` -> default `,`, or `1H<c>`)
+    if pos < n and bytes[pos] == UInt8(ord(",")):
+        pos += 1
+    elif pos + 2 < n and bytes[pos] == UInt8(ord("1")) and (
+        bytes[pos + 1] == UInt8(ord("H")) or bytes[pos + 1] == UInt8(ord("h"))
+    ):
+        p_delim = bytes[pos + 2]
+        pos += 3
+        while pos < n and bytes[pos] == UInt8(ord(" ")):
+            pos += 1
+        if pos < n and bytes[pos] == p_delim:
+            pos += 1
+
+    # Field 2: record delimiter (empty -> default `;`, or `1H<r>`)
+    while pos < n and bytes[pos] == UInt8(ord(" ")):
+        pos += 1
+    if pos < n and bytes[pos] == p_delim:
+        pos += 1
+    elif pos + 2 < n and bytes[pos] == UInt8(ord("1")) and (
+        bytes[pos + 1] == UInt8(ord("H")) or bytes[pos + 1] == UInt8(ord("h"))
+    ):
+        r_delim = bytes[pos + 2]
+        pos += 3
+        while pos < n and bytes[pos] == UInt8(ord(" ")):
+            pos += 1
+        if pos < n and bytes[pos] == p_delim:
+            pos += 1
+
+    var rest = String(global_raw[byte=pos:n]) if pos < n else String("")
+    var fields = _iges_parse_params(rest, p_delim, r_delim)
+    # `fields[0]` corresponds to Global Parameter 3!
+    # So Global Parameter 13 (Model Space Scale) is `fields[10]`,
+    # Global Parameter 14 (Units Flag) is `fields[11]`,
+    # Global Parameter 15 (Units Name) is `fields[12]`.
+    var model_scale = 1.0
+    if len(fields) > 10 and fields[10].byte_length() > 0:
+        var ms = _iges_parse_f64(fields[10], 1.0)
+        if ms > 1.0e-12:
+            model_scale = ms
+
+    var uflag = 1
+    if len(fields) > 11 and fields[11].byte_length() > 0:
+        uflag = _iges_parse_int(fields[11], 1)
+
+    var uname = String("INCH")
+    var uscale = 0.0254
+    if uflag == 1:
+        uname = "INCH"; uscale = 0.0254
+    elif uflag == 2:
+        uname = "MM"; uscale = 0.001
+    elif uflag == 4:
+        uname = "FT"; uscale = 0.3048
+    elif uflag == 5:
+        uname = "MI"; uscale = 1609.344
+    elif uflag == 6:
+        uname = "M"; uscale = 1.0
+    elif uflag == 7:
+        uname = "KM"; uscale = 1000.0
+    elif uflag == 8:
+        uname = "MIL"; uscale = 2.54e-5
+    elif uflag == 9:
+        uname = "UM"; uscale = 1.0e-6
+    elif uflag == 10:
+        uname = "CM"; uscale = 0.01
+    elif uflag == 11:
+        uname = "UIN"; uscale = 2.54e-8
+    else:
+        if len(fields) > 12:
+            var un_up = _to_upper_ascii(_iges_trim_ascii(fields[12]))
+            if un_up == "MM":
+                uname = "MM"; uscale = 0.001
+            elif un_up == "M":
+                uname = "M"; uscale = 1.0
+            elif un_up == "FT":
+                uname = "FT"; uscale = 0.3048
+            elif un_up == "CM":
+                uname = "CM"; uscale = 0.01
+            else:
+                uname = "INCH"; uscale = 0.0254
+
+    return (p_delim, r_delim, uflag, uname, uscale, model_scale)
+
+
+def _iges_resolve_xform(
+    entries: List[_IgesDE],
+    de_to_idx: Dict[Int, Int],
+    xform_ptr: Int,
+    depth: Int = 0,
+) -> _IgesMat34:
+    if xform_ptr <= 0 or depth > 12:
+        return _IgesMat34.identity()
+    var idx_opt = de_to_idx.get(xform_ptr)
+    if not idx_opt:
+        return _IgesMat34.identity()
+    ref ent = entries[idx_opt.value()]
+    if ent.entity_type != 124 or len(ent.params) < 13:
+        return _IgesMat34.identity()
+    var local = _IgesMat34(
+        _iges_parse_f64(ent.params[1]),
+        _iges_parse_f64(ent.params[2]),
+        _iges_parse_f64(ent.params[3]),
+        _iges_parse_f64(ent.params[4]),
+        _iges_parse_f64(ent.params[5]),
+        _iges_parse_f64(ent.params[6]),
+        _iges_parse_f64(ent.params[7]),
+        _iges_parse_f64(ent.params[8]),
+        _iges_parse_f64(ent.params[9]),
+        _iges_parse_f64(ent.params[10]),
+        _iges_parse_f64(ent.params[11]),
+        _iges_parse_f64(ent.params[12]),
+    )
+    if ent.xform_ptr > 0:
+        var parent = _iges_resolve_xform(entries, de_to_idx, ent.xform_ptr, depth + 1)
+        return parent.compose(local)
+    return local
+
+
+def _iges_transform_curve_3d(
+    crv: NurbsCurve3D,
+    xf: _IgesMat34,
+    scale: Float64,
+) -> NurbsCurve3D:
+    var cpts = List[Vec4d](capacity=len(crv.ctrl_pts))
+    for i in range(len(crv.ctrl_pts)):
+        var cp = crv.ctrl_pts[i]
+        var p = xf.apply_point(cp.to_vec3d(), scale)
+        cpts.append(Vec4d.from_point_weight(p, cp.w))
+    return NurbsCurve3D(crv.degree, crv.knots, cpts)
+
+
+def _iges_transform_surface_3d(
+    surf: NurbsSurface3D,
+    xf: _IgesMat34,
+    scale: Float64,
+) -> NurbsSurface3D:
+    var cpts = List[Vec4d](capacity=len(surf.ctrl_pts))
+    for i in range(len(surf.ctrl_pts)):
+        var cp = surf.ctrl_pts[i]
+        var p = xf.apply_point(cp.to_vec3d(), scale)
+        cpts.append(Vec4d.from_point_weight(p, cp.w))
+    return NurbsSurface3D(
+        surf.deg_u, surf.deg_v, surf.knots_u, surf.knots_v, surf.num_u, surf.num_v, cpts
+    )
+
+
+def _iges_parse_curve_3d(
+    entries: List[_IgesDE],
+    de_to_idx: Dict[Int, Int],
+    de_ptr: Int,
+    parent_xf: _IgesMat34,
+    scale: Float64,
+) -> Tuple[Bool, NurbsCurve3D]:
+    """Parse IGES 110 (Line), 100 (Circular Arc), or 126 (Rational B-Spline Curve) into `NurbsCurve3D`."""
+    var idx_opt = de_to_idx.get(de_ptr)
+    if not idx_opt:
+        return (False, NurbsCurve3D())
+    ref ent = entries[idx_opt.value()]
+    var xf = parent_xf.compose(_iges_resolve_xform(entries, de_to_idx, ent.xform_ptr))
+
+    if ent.entity_type == 110 and len(ent.params) >= 7:
+        var p0 = Vec3d(
+            _iges_parse_f64(ent.params[1]),
+            _iges_parse_f64(ent.params[2]),
+            _iges_parse_f64(ent.params[3]),
+        )
+        var p1 = Vec3d(
+            _iges_parse_f64(ent.params[4]),
+            _iges_parse_f64(ent.params[5]),
+            _iges_parse_f64(ent.params[6]),
+        )
+        return (True, NurbsCurve3D.make_line(xf.apply_point(p0, scale), xf.apply_point(p1, scale)))
+
+    if ent.entity_type == 100 and len(ent.params) >= 8:
+        var zt = _iges_parse_f64(ent.params[1])
+        var cx = _iges_parse_f64(ent.params[2])
+        var cy = _iges_parse_f64(ent.params[3])
+        var x2 = _iges_parse_f64(ent.params[4])
+        var y2 = _iges_parse_f64(ent.params[5])
+        var x3 = _iges_parse_f64(ent.params[6])
+        var y3 = _iges_parse_f64(ent.params[7])
+        var dx0 = x2 - cx
+        var dy0 = y2 - cy
+        var rad = sqrt(dx0 * dx0 + dy0 * dy0)
+        if rad <= 1.0e-12:
+            return (False, NurbsCurve3D())
+        var a0 = atan2(dy0, dx0)
+        var dx1 = x3 - cx
+        var dy1 = y3 - cy
+        var a1 = atan2(dy1, dx1)
+        var d_end = sqrt((x3 - x2) * (x3 - x2) + (y3 - y2) * (y3 - y2))
+        if d_end <= 1.0e-9 * max(rad, 1.0):
+            a1 = a0 + GEOM_TAU
+        else:
+            while a1 <= a0 + 1.0e-12:
+                a1 += GEOM_TAU
+        var local_frame = Frame3d(
+            Vec3d(cx, cy, zt),
+            Vec3d(1.0, 0.0, 0.0),
+            Vec3d(0.0, 1.0, 0.0),
+            Vec3d(0.0, 0.0, 1.0),
+        )
+        var local_arc = NurbsCurve3D.make_circle_arc(local_frame, rad, a0, a1)
+        return (True, _iges_transform_curve_3d(local_arc, xf, scale))
+
+    if ent.entity_type == 126 and len(ent.params) >= 7:
+        var K = _iges_parse_int(ent.params[1], -1)
+        var M = _iges_parse_int(ent.params[2], -1)
+        if K < 1 or M < 1:
+            return (False, NurbsCurve3D())
+        var n_pts = K + 1
+        var n_knots = K + M + 2
+        var need = 7 + n_knots + n_pts + 3 * n_pts
+        if len(ent.params) < need:
+            return (False, NurbsCurve3D())
+        var pos = 7
+        var knots = List[Float64](capacity=n_knots)
+        for _ in range(n_knots):
+            knots.append(_iges_parse_f64(ent.params[pos]))
+            pos += 1
+        var weights = List[Float64](capacity=n_pts)
+        for _ in range(n_pts):
+            var w = _iges_parse_f64(ent.params[pos], 1.0)
+            weights.append(w if abs(w) > 1.0e-15 else 1.0)
+            pos += 1
+        var pts = List[Vec3d](capacity=n_pts)
+        for _ in range(n_pts):
+            var px = _iges_parse_f64(ent.params[pos])
+            var py = _iges_parse_f64(ent.params[pos + 1])
+            var pz = _iges_parse_f64(ent.params[pos + 2])
+            pos += 3
+            pts.append(xf.apply_point(Vec3d(px, py, pz), scale))
+        return (True, NurbsCurve3D.from_points_weights(M, knots, pts, weights))
+
+    return (False, NurbsCurve3D())
+
+
+def _iges_parse_curve_2d_list(
+    entries: List[_IgesDE],
+    de_to_idx: Dict[Int, Int],
+    de_ptr: Int,
+    mut out_curves: List[NurbsCurve2D],
+    depth: Int = 0,
+):
+    """Parse IGES 2D parametric trim curve (`102`, `110`, `100`, `126`) in unscaled UV space."""
+    if depth > 8 or de_ptr <= 0:
+        return
+    var idx_opt = de_to_idx.get(de_ptr)
+    if not idx_opt:
+        return
+    ref ent = entries[idx_opt.value()]
+
+    if ent.entity_type == 102 and len(ent.params) >= 2:
+        var cnt = _iges_parse_int(ent.params[1], 0)
+        for k in range(cnt):
+            if 2 + k < len(ent.params):
+                var cptr = _iges_parse_int(ent.params[2 + k], 0)
+                _iges_parse_curve_2d_list(entries, de_to_idx, cptr, out_curves, depth + 1)
+        return
+
+    if ent.entity_type == 110 and len(ent.params) >= 7:
+        var u0 = _iges_parse_f64(ent.params[1])
+        var v0 = _iges_parse_f64(ent.params[2])
+        var u1 = _iges_parse_f64(ent.params[4])
+        var v1 = _iges_parse_f64(ent.params[5])
+        out_curves.append(NurbsCurve2D.make_line(Vec2d(u0, v0), Vec2d(u1, v1)))
+        return
+
+    if ent.entity_type == 100 and len(ent.params) >= 8:
+        var cx = _iges_parse_f64(ent.params[2])
+        var cy = _iges_parse_f64(ent.params[3])
+        var x2 = _iges_parse_f64(ent.params[4])
+        var y2 = _iges_parse_f64(ent.params[5])
+        var x3 = _iges_parse_f64(ent.params[6])
+        var y3 = _iges_parse_f64(ent.params[7])
+        var rad = sqrt((x2 - cx) * (x2 - cx) + (y2 - cy) * (y2 - cy))
+        if rad <= 1.0e-12:
+            return
+        var a0 = atan2(y2 - cy, x2 - cx)
+        var a1 = atan2(y3 - cy, x3 - cx)
+        if sqrt((x3 - x2) * (x3 - x2) + (y3 - y2) * (y3 - y2)) <= 1.0e-9 * max(rad, 1.0):
+            a1 = a0 + GEOM_TAU
+        else:
+            while a1 <= a0 + 1.0e-12:
+                a1 += GEOM_TAU
+        out_curves.append(NurbsCurve2D.make_circle_arc(Vec2d(cx, cy), rad, a0, a1))
+        return
+
+    if ent.entity_type == 126 and len(ent.params) >= 7:
+        var K = _iges_parse_int(ent.params[1], -1)
+        var M = _iges_parse_int(ent.params[2], -1)
+        if K < 1 or M < 1:
+            return
+        var n_pts = K + 1
+        var n_knots = K + M + 2
+        if len(ent.params) < 7 + n_knots + n_pts + 3 * n_pts:
+            return
+        var pos = 7
+        var knots = List[Float64](capacity=n_knots)
+        for _ in range(n_knots):
+            knots.append(_iges_parse_f64(ent.params[pos]))
+            pos += 1
+        var weights = List[Float64](capacity=n_pts)
+        for _ in range(n_pts):
+            var w = _iges_parse_f64(ent.params[pos], 1.0)
+            weights.append(w if abs(w) > 1.0e-15 else 1.0)
+            pos += 1
+        var pts2 = List[Vec2d](capacity=n_pts)
+        for _ in range(n_pts):
+            var pu = _iges_parse_f64(ent.params[pos])
+            var pv = _iges_parse_f64(ent.params[pos + 1])
+            pos += 3
+            pts2.append(Vec2d(pu, pv))
+        out_curves.append(NurbsCurve2D.from_points_weights(M, knots, pts2, weights))
+
+
+def _iges_collect_uv_curve_des(
+    entries: List[_IgesDE],
+    de_to_idx: Dict[Int, Int],
+    de_ptr: Int,
+    mut uv_des: Dict[Int, Bool],
+    depth: Int = 0,
+):
+    if depth > 8 or de_ptr <= 0:
+        return
+    uv_des[de_ptr] = True
+    var idx_opt = de_to_idx.get(de_ptr)
+    if not idx_opt:
+        return
+    ref ent = entries[idx_opt.value()]
+    if ent.entity_type == 102 and len(ent.params) >= 2:
+        var cnt = _iges_parse_int(ent.params[1], 0)
+        for k in range(cnt):
+            if 2 + k < len(ent.params):
+                _iges_collect_uv_curve_des(
+                    entries, de_to_idx, _iges_parse_int(ent.params[2 + k], 0), uv_des, depth + 1
+                )
+
+
+def _iges_build_revolve_nurbs(
+    profile: NurbsCurve3D,
+    ax_orig: Vec3d,
+    ax_dir: Vec3d,
+    sa: Float64,
+    ta: Float64,
+) -> NurbsSurface3D:
+    """Exact Piegl & Tiller Algorithm A8.1 rational NURBS surface of revolution over `[sa, ta]`."""
+    var ax = _norm_f64(ax_dir)
+    var num_v = len(profile.ctrl_pts)
+    if num_v < 2:
+        return NurbsSurface3D()
+
+    var sweep = ta - sa
+    if abs(sweep) < 1.0e-12:
+        sweep = GEOM_TAU
+    var abs_sw = abs(sweep)
+    var n_arcs: Int
+    if abs_sw <= 0.5 * GEOM_PI + 1.0e-12:
+        n_arcs = 1
+    elif abs_sw <= GEOM_PI + 1.0e-12:
+        n_arcs = 2
+    elif abs_sw <= 1.5 * GEOM_PI + 1.0e-12:
+        n_arcs = 3
+    else:
+        n_arcs = 4
+
+    var dtheta = sweep / Float64(n_arcs)
+    var w1 = cos(0.5 * dtheta)
+    var tan_half = sin(0.5 * dtheta) / w1
+    var num_u = 2 * n_arcs + 1
+
+    var cx = List[Float64](capacity=num_u)
+    var cy = List[Float64](capacity=num_u)
+    var wu = List[Float64](capacity=num_u)
+
+    var theta = sa
+    cx.append(cos(theta))
+    cy.append(sin(theta))
+    wu.append(1.0)
+    for _ in range(n_arcs):
+        var t_next = theta + dtheta
+        var x0 = cos(theta)
+        var y0 = sin(theta)
+        var tx0 = -sin(theta)
+        var ty0 = cos(theta)
+        cx.append(x0 + tx0 * tan_half)
+        cy.append(y0 + ty0 * tan_half)
+        wu.append(w1)
+        cx.append(cos(t_next))
+        cy.append(sin(t_next))
+        wu.append(1.0)
+        theta = t_next
+
+    var knots_u = List[Float64](capacity=num_u + 3)
+    for _ in range(3):
+        knots_u.append(sa)
+    for seg in range(1, n_arcs):
+        var kv = sa + sweep * (Float64(seg) / Float64(n_arcs))
+        knots_u.append(kv)
+        knots_u.append(kv)
+    for _ in range(3):
+        knots_u.append(sa + sweep)
+
+    var o_pts = List[Vec3d](capacity=num_v)
+    var ex_dirs = List[Vec3d](capacity=num_v)
+    var ey_dirs = List[Vec3d](capacity=num_v)
+    var radii = List[Float64](capacity=num_v)
+    var p_weights = List[Float64](capacity=num_v)
+
+    for j in range(num_v):
+        var pj = profile.ctrl_pts[j].to_vec3d()
+        var wj = profile.ctrl_pts[j].w
+        var zj = (pj - ax_orig).dot(ax)
+        var oj = ax_orig + ax * zj
+        var rv = pj - oj
+        var rj = rv.length()
+        o_pts.append(oj)
+        radii.append(rj)
+        p_weights.append(wj)
+        if rj > 1.0e-12:
+            var ex = rv * (1.0 / rj)
+            ex_dirs.append(ex)
+            ey_dirs.append(ax.cross(ex))
+        else:
+            ex_dirs.append(Vec3d(0.0, 0.0, 0.0))
+            ey_dirs.append(Vec3d(0.0, 0.0, 0.0))
+
+    var cpts = List[Vec4d](capacity=num_u * num_v)
+    for i in range(num_u):
+        var wui = wu[i]
+        var cxi = cx[i]
+        var cyi = cy[i]
+        for j in range(num_v):
+            var q = o_pts[j] + (ex_dirs[j] * cxi + ey_dirs[j] * cyi) * radii[j]
+            cpts.append(Vec4d.from_point_weight(q, wui * p_weights[j]))
+
+    return NurbsSurface3D(2, profile.degree, knots_u, profile.knots, num_u, num_v, cpts)
+
+
+def _iges_parse_surface_3d(
+    entries: List[_IgesDE],
+    de_to_idx: Dict[Int, Int],
+    de_ptr: Int,
+    parent_xf: _IgesMat34,
+    scale: Float64,
+) -> Tuple[Bool, Bool, NurbsSurface3D, AnalyticSurf3D]:
+    """Parse IGES 128 (NURBS Surface), 120 (Revolved), 122 (Tabulated Cylinder), or 108 (Plane).
+
+    Returns `(ok, is_nurbs, nurbs_surf, analytic_surf)`.
+    """
+    var dummy_plane = AnalyticSurf3D.make_plane(Vec3d(0.0, 0.0, 0.0), Vec3d(0.0, 0.0, 1.0))
+    var idx_opt = de_to_idx.get(de_ptr)
+    if not idx_opt:
+        return (False, True, NurbsSurface3D(), dummy_plane)
+    ref ent = entries[idx_opt.value()]
+    var xf = parent_xf.compose(_iges_resolve_xform(entries, de_to_idx, ent.xform_ptr))
+
+    # 128: Rational B-Spline Surface (IGES 5.3 §4.24: U index i varies fastest, V index j varies slowest!)
+    if ent.entity_type == 128 and len(ent.params) >= 10:
+        var K1 = _iges_parse_int(ent.params[1], -1)
+        var K2 = _iges_parse_int(ent.params[2], -1)
+        var M1 = _iges_parse_int(ent.params[3], -1)
+        var M2 = _iges_parse_int(ent.params[4], -1)
+        if K1 < 1 or K2 < 1 or M1 < 1 or M2 < 1:
+            return (False, True, NurbsSurface3D(), dummy_plane)
+        var num_u = K1 + 1
+        var num_v = K2 + 1
+        var n_ku = K1 + M1 + 2
+        var n_kv = K2 + M2 + 2
+        var n_cp = num_u * num_v
+        var need = 10 + n_ku + n_kv + n_cp + 3 * n_cp
+        if len(ent.params) < need:
+            return (False, True, NurbsSurface3D(), dummy_plane)
+
+        var pos = 10
+        var knots_u = List[Float64](capacity=n_ku)
+        for _ in range(n_ku):
+            knots_u.append(_iges_parse_f64(ent.params[pos]))
+            pos += 1
+        var knots_v = List[Float64](capacity=n_kv)
+        for _ in range(n_kv):
+            knots_v.append(_iges_parse_f64(ent.params[pos]))
+            pos += 1
+
+        var w_iges = List[Float64](capacity=n_cp)
+        for _ in range(n_cp):
+            var w = _iges_parse_f64(ent.params[pos], 1.0)
+            w_iges.append(w if abs(w) > 1.0e-15 else 1.0)
+            pos += 1
+
+        var p_iges = List[Vec3d](capacity=n_cp)
+        for _ in range(n_cp):
+            var px = _iges_parse_f64(ent.params[pos])
+            var py = _iges_parse_f64(ent.params[pos + 1])
+            var pz = _iges_parse_f64(ent.params[pos + 2])
+            pos += 3
+            p_iges.append(xf.apply_point(Vec3d(px, py, pz), scale))
+
+        # Transpose IGES (j * num_u + i) -> Flint NurbsSurface3D (i * num_v + j)
+        var cpts = List[Vec4d](capacity=n_cp)
+        for i in range(num_u):
+            for j in range(num_v):
+                var src_idx = j * num_u + i
+                cpts.append(Vec4d.from_point_weight(p_iges[src_idx], w_iges[src_idx]))
+
+        return (True, True, NurbsSurface3D(M1, M2, knots_u, knots_v, num_u, num_v, cpts), dummy_plane)
+
+    # 120: Surface of Revolution (L_ptr, C_ptr, SA, TA)
+    if ent.entity_type == 120 and len(ent.params) >= 5:
+        var l_ptr = _iges_parse_int(ent.params[1], 0)
+        var c_ptr = _iges_parse_int(ent.params[2], 0)
+        var sa = _iges_parse_f64(ent.params[3], 0.0)
+        var ta = _iges_parse_f64(ent.params[4], GEOM_TAU)
+        var axis_res = _iges_parse_curve_3d(entries, de_to_idx, l_ptr, _IgesMat34.identity(), 1.0)
+        var prof_res = _iges_parse_curve_3d(entries, de_to_idx, c_ptr, _IgesMat34.identity(), 1.0)
+        if not axis_res[0] or not prof_res[0]:
+            return (False, True, NurbsSurface3D(), dummy_plane)
+        var adom = axis_res[1].domain()
+        var a0 = axis_res[1].eval_point(adom.u)
+        var a1 = axis_res[1].eval_point(adom.v)
+        var adir = _norm_f64(a1 - a0)
+        var local_rev = _iges_build_revolve_nurbs(prof_res[1], a0, adir, sa, ta)
+        if len(local_rev.ctrl_pts) == 0:
+            return (False, True, NurbsSurface3D(), dummy_plane)
+        return (True, True, _iges_transform_surface_3d(local_rev, xf, scale), dummy_plane)
+
+    # 122: Tabulated Cylinder (DE_ptr, LX, LY, LZ)
+    if ent.entity_type == 122 and len(ent.params) >= 5:
+        var c_ptr = _iges_parse_int(ent.params[1], 0)
+        var lx = _iges_parse_f64(ent.params[2])
+        var ly = _iges_parse_f64(ent.params[3])
+        var lz = _iges_parse_f64(ent.params[4])
+        var dir_res = _iges_parse_curve_3d(entries, de_to_idx, c_ptr, _IgesMat34.identity(), 1.0)
+        if not dir_res[0]:
+            return (False, True, NurbsSurface3D(), dummy_plane)
+        var prof = dir_res[1].copy()
+        var p_start = prof.eval_point(prof.domain().u)
+        var ext_vec = Vec3d(lx, ly, lz) - p_start
+        var num_u = len(prof.ctrl_pts)
+        var kv = List[Float64](capacity=4)
+        kv.append(0.0); kv.append(0.0); kv.append(1.0); kv.append(1.0)
+        var cpts = List[Vec4d](capacity=num_u * 2)
+        for i in range(num_u):
+            var pi = prof.ctrl_pts[i].to_vec3d()
+            var wi = prof.ctrl_pts[i].w
+            cpts.append(Vec4d.from_point_weight(xf.apply_point(pi, scale), wi))
+            cpts.append(Vec4d.from_point_weight(xf.apply_point(pi + ext_vec, scale), wi))
+        return (
+            True,
+            True,
+            NurbsSurface3D(prof.degree, 1, prof.knots, kv, num_u, 2, cpts),
+            dummy_plane,
+        )
+
+    # 108: Plane (A, B, C, D, PTR, X, Y, Z, SIZE)
+    if ent.entity_type == 108 and len(ent.params) >= 5:
+        var A = _iges_parse_f64(ent.params[1])
+        var B = _iges_parse_f64(ent.params[2])
+        var C = _iges_parse_f64(ent.params[3])
+        var D = _iges_parse_f64(ent.params[4])
+        var n_raw = Vec3d(A, B, C)
+        var n_len = n_raw.length()
+        if n_len <= 1.0e-15:
+            return (False, False, NurbsSurface3D(), dummy_plane)
+        var n_loc = n_raw * (1.0 / n_len)
+        var orig_loc = n_loc * (D / n_len)
+        if len(ent.params) >= 9:
+            var px = _iges_parse_f64(ent.params[6])
+            var py = _iges_parse_f64(ent.params[7])
+            var pz = _iges_parse_f64(ent.params[8])
+            var cand = Vec3d(px, py, pz)
+            if abs(n_raw.dot(cand) - D) <= 1.0e-5 * max(1.0, abs(D)):
+                orig_loc = cand
+        var p_m = xf.apply_point(orig_loc, scale)
+        var n_m = xf.apply_dir(n_loc)
+        return (True, False, NurbsSurface3D(), AnalyticSurf3D.make_plane(p_m, n_m))
+
+    return (False, True, NurbsSurface3D(), dummy_plane)
+
+
+def _iges_lift_2d_curve_on_face(
+    face: TrimmedFace,
+    c2: NurbsCurve2D,
+) -> NurbsCurve3D:
+    """Lift a 2D UV `NurbsCurve2D` to an exact/fitted 3D `NurbsCurve3D` on `face`."""
+    var dom = c2.domain()
+    var uv0 = c2.eval_point(dom.u)
+    var uv1 = c2.eval_point(dom.v)
+    var p0 = face.eval_point(uv0.u, uv0.v)
+    var p1 = face.eval_point(uv1.u, uv1.v)
+
+    # Check if linear in 3D (exact for bilinear NURBS & planes!)
+    var is_lin = True
+    var d_chord = p1 - p0
+    var clen = d_chord.length()
+    for k in range(1, 8):
+        var frac = Float64(k) / 8.0
+        var t = dom.u + (dom.v - dom.u) * frac
+        var uv = c2.eval_point(t)
+        var pk = face.eval_point(uv.u, uv.v)
+        var pl = p0 + d_chord * frac
+        if vec3d_dist(pk, pl) > max(1.0e-6, clen * 1.0e-5):
+            is_lin = False
+            break
+    if is_lin:
+        return NurbsCurve3D.make_line(p0, p1)
+
+    # Fit cubic B-spline through 13 sampled 3D points on S(c2(t))
+    comptime N_FIT: Int = 13
+    var pts = List[Vec3d](capacity=N_FIT)
+    var params = List[Float64](capacity=N_FIT)
+    for k in range(N_FIT):
+        var frac = Float64(k) / Float64(N_FIT - 1)
+        var t = dom.u + (dom.v - dom.u) * frac
+        var uv = c2.eval_point(t)
+        pts.append(face.eval_point(uv.u, uv.v))
+        params.append(frac)
+
+    var p = 3
+    var knots = make_averaged_knots(params, p)
+    var A = List[Float64](length=N_FIT * N_FIT, fill=0.0)
+    var B = List[Float64](length=N_FIT * 3, fill=0.0)
+    for r in range(N_FIT):
+        var span = find_span(N_FIT - 1, p, params[r], knots)
+        var N = basis_funs(span, params[r], p, knots)
+        for j in range(p + 1):
+            A[r * N_FIT + (span - p + j)] = N[j]
+        B[r * 3 + 0] = pts[r].x
+        B[r * 3 + 1] = pts[r].y
+        B[r * 3 + 2] = pts[r].z
+    var X = solve_linear_multi_rhs(A, B, N_FIT, 3)
+    var cpts = List[Vec4d](capacity=N_FIT)
+    for r in range(N_FIT):
+        cpts.append(Vec4d(X[r * 3 + 0], X[r * 3 + 1], X[r * 3 + 2], 1.0))
+    return NurbsCurve3D(p, knots, cpts)
+
+
+def _iges_build_natural_uv_loop(face: TrimmedFace) -> UVLoop:
+    var loop = UVLoop(True)
+    var u0 = 0.0; var u1 = 1.0
+    var v0 = 0.0; var v1 = 1.0
+    if face.use_nurbs:
+        var du = face.nurbs_surf.domain_u()
+        var dv = face.nurbs_surf.domain_v()
+        u0 = du.u; u1 = du.v
+        v0 = dv.u; v1 = dv.v
+    var c0 = NurbsCurve2D.make_line(Vec2d(u0, v0), Vec2d(u1, v0))
+    var c1 = NurbsCurve2D.make_line(Vec2d(u1, v0), Vec2d(u1, v1))
+    var c2 = NurbsCurve2D.make_line(Vec2d(u1, v1), Vec2d(u0, v1))
+    var c3 = NurbsCurve2D.make_line(Vec2d(u0, v1), Vec2d(u0, v0))
+    var segs = List[NurbsCurve2D]()
+    segs.append(c0^); segs.append(c1^); segs.append(c2^); segs.append(c3^)
+    for k in range(4):
+        var pc = PCurve2D(segs[k], 0.0, 1.0)
+        var crv3 = _iges_lift_2d_curve_on_face(face, segs[k])
+        loop.add_coedge(CoEdge(-1, crv3, pc, True))
+    return loop^
+
+
+def _iges_parse_142_loop(
+    entries: List[_IgesDE],
+    de_to_idx: Dict[Int, Int],
+    de_142: Int,
+    face: TrimmedFace,
+    is_outer: Bool,
+) -> UVLoop:
+    var loop = UVLoop(is_outer)
+    var idx_opt = de_to_idx.get(de_142)
+    if not idx_opt:
+        return loop^
+    ref ent = entries[idx_opt.value()]
+    if ent.entity_type != 142 or len(ent.params) < 5:
+        return loop^
+
+    var bptr = _iges_parse_int(ent.params[3], 0)
+    var c2_list = List[NurbsCurve2D]()
+    if bptr > 0:
+        _iges_parse_curve_2d_list(entries, de_to_idx, bptr, c2_list)
+
+    for k in range(len(c2_list)):
+        var c2_norm = _step_normalize_nurbs_curve_2d(c2_list[k])
+        var pc = PCurve2D(c2_norm, 0.0, 1.0)
+        var c3 = _iges_lift_2d_curve_on_face(face, c2_norm)
+        loop.add_coedge(CoEdge(-1, c3, pc, True))
+
+    if len(loop.coedges) > 0:
+        var sa = loop.signed_area(16)
+        if is_outer and sa < 0.0:
+            loop = _step_reverse_uv_loop(loop)
+        elif (not is_outer) and sa > 0.0:
+            loop = _step_reverse_uv_loop(loop)
+    return loop^
+
+
+def _iges_stitch_faces_to_solid(faces_in: List[TrimmedFace]) -> TrimmedBRepSolid:
+    """Stitch `TrimmedFace`s into a canonical-edge watertight `TrimmedBRepSolid` with BFS orientation."""
+    var solid = TrimmedBRepSolid()
+    var nf = len(faces_in)
+    if nf == 0:
+        return solid^
+
+    # Estimate model diagonal for weld tolerance
+    var bmin = Vec3d(1.0e300, 1.0e300, 1.0e300)
+    var bmax = Vec3d(-1.0e300, -1.0e300, -1.0e300)
+    for fi in range(nf):
+        var poly = faces_in[fi].outer_loop.sample_polygon(8)
+        for k in range(len(poly)):
+            var p = faces_in[fi].eval_point(poly[k].u, poly[k].v)
+            bmin = Vec3d(min(bmin.x, p.x), min(bmin.y, p.y), min(bmin.z, p.z))
+            bmax = Vec3d(max(bmax.x, p.x), max(bmax.y, p.y), max(bmax.z, p.z))
+    var diag = (bmax - bmin).length()
+    var weld_tol = max(1.0e-6, min(5.0e-4, diag * 1.0e-4))
+
+    # Helper inline via canonical edge matching
+    for fi in range(nf):
+        var f = faces_in[fi].copy()
+
+        # Process outer loop coedges
+        for ci in range(len(f.outer_loop.coedges)):
+            var ce = f.outer_loop.coedges[ci].copy()
+            var c3 = ce.curve_3d.copy()
+            var dom = c3.domain()
+            var p0 = c3.eval_point(dom.u)
+            var p1 = c3.eval_point(dom.v)
+            var pm = c3.eval_point(0.5 * (dom.u + dom.v))
+            var v0 = solid.add_vertex(p0, weld_tol)
+            var v1 = solid.add_vertex(p1, weld_tol)
+
+            var found_eid = -1
+            var matched_rev = False
+            for eid in range(len(solid.edges)):
+                ref ex = solid.edges[eid]
+                var ex_pm = ex.curve_3d.eval_point(0.5 * (ex.t0 + ex.t1))
+                if ex.v0 == v0 and ex.v1 == v1 and vec3d_dist(ex_pm, pm) <= weld_tol * 4.0:
+                    found_eid = eid
+                    matched_rev = False
+                    break
+                if ex.v0 == v1 and ex.v1 == v0 and vec3d_dist(ex_pm, pm) <= weld_tol * 4.0:
+                    found_eid = eid
+                    matched_rev = True
+                    break
+
+            if found_eid >= 0:
+                ce.edge_id = found_eid
+                ce.curve_3d = solid.edges[found_eid].curve_3d.copy()
+                if matched_rev:
+                    var rev_c2 = _step_reverse_nurbs_curve_2d(ce.pcurve.curve)
+                    ce.pcurve = PCurve2D(rev_c2, solid.edges[found_eid].t0, solid.edges[found_eid].t1)
+                    ce.t0 = solid.edges[found_eid].t0
+                    ce.t1 = solid.edges[found_eid].t1
+                    ce.same_sense = not ce.same_sense
+                else:
+                    ce.t0 = solid.edges[found_eid].t0
+                    ce.t1 = solid.edges[found_eid].t1
+            else:
+                var new_eid = solid.add_edge(v0, v1, c3, False)
+                ce.edge_id = new_eid
+                ce.t0 = solid.edges[new_eid].t0
+                ce.t1 = solid.edges[new_eid].t1
+            f.outer_loop.coedges[ci] = ce^
+
+        # Process inner hole loop coedges
+        for hi in range(len(f.inner_loops)):
+            for ci in range(len(f.inner_loops[hi].coedges)):
+                var ce = f.inner_loops[hi].coedges[ci].copy()
+                var c3 = ce.curve_3d.copy()
+                var dom = c3.domain()
+                var p0 = c3.eval_point(dom.u)
+                var p1 = c3.eval_point(dom.v)
+                var pm = c3.eval_point(0.5 * (dom.u + dom.v))
+                var v0 = solid.add_vertex(p0, weld_tol)
+                var v1 = solid.add_vertex(p1, weld_tol)
+
+                var found_eid = -1
+                var matched_rev = False
+                for eid in range(len(solid.edges)):
+                    ref ex = solid.edges[eid]
+                    var ex_pm = ex.curve_3d.eval_point(0.5 * (ex.t0 + ex.t1))
+                    if ex.v0 == v0 and ex.v1 == v1 and vec3d_dist(ex_pm, pm) <= weld_tol * 4.0:
+                        found_eid = eid
+                        matched_rev = False
+                        break
+                    if ex.v0 == v1 and ex.v1 == v0 and vec3d_dist(ex_pm, pm) <= weld_tol * 4.0:
+                        found_eid = eid
+                        matched_rev = True
+                        break
+
+                if found_eid >= 0:
+                    ce.edge_id = found_eid
+                    ce.curve_3d = solid.edges[found_eid].curve_3d.copy()
+                    if matched_rev:
+                        var rev_c2 = _step_reverse_nurbs_curve_2d(ce.pcurve.curve)
+                        ce.pcurve = PCurve2D(rev_c2, solid.edges[found_eid].t0, solid.edges[found_eid].t1)
+                        ce.t0 = solid.edges[found_eid].t0
+                        ce.t1 = solid.edges[found_eid].t1
+                        ce.same_sense = not ce.same_sense
+                    else:
+                        ce.t0 = solid.edges[found_eid].t0
+                        ce.t1 = solid.edges[found_eid].t1
+                else:
+                    var new_eid = solid.add_edge(v0, v1, c3, False)
+                    ce.edge_id = new_eid
+                    ce.t0 = solid.edges[new_eid].t0
+                    ce.t1 = solid.edges[new_eid].t1
+                f.inner_loops[hi].coedges[ci] = ce^
+
+        solid.faces.append(f^)
+
+    # BFS consistent face winding across shared canonical edges
+    var n_edges = len(solid.edges)
+    var e_faces = List[List[Int]](capacity=n_edges)
+    var e_senses = List[List[Bool]](capacity=n_edges)
+    for _ in range(n_edges):
+        e_faces.append(List[Int]())
+        e_senses.append(List[Bool]())
+
+    for fi in range(len(solid.faces)):
+        ref fl = solid.faces[fi].outer_loop
+        for ci in range(len(fl.coedges)):
+            var eid = fl.coedges[ci].edge_id
+            if eid >= 0 and eid < n_edges:
+                e_faces[eid].append(fi)
+                e_senses[eid].append(fl.coedges[ci].same_sense)
+
+    var visited = List[Bool](length=len(solid.faces), fill=False)
+    for start_f in range(len(solid.faces)):
+        if visited[start_f]:
+            continue
+        var queue = List[Int]()
+        queue.append(start_f)
+        visited[start_f] = True
+        var qhead = 0
+        while qhead < len(queue):
+            var cur = queue[qhead]
+            qhead += 1
+            var cur_ss = solid.faces[cur].same_sense
+            ref cur_loop = solid.faces[cur].outer_loop
+            for ci in range(len(cur_loop.coedges)):
+                var eid = cur_loop.coedges[ci].edge_id
+                if eid < 0 or eid >= n_edges:
+                    continue
+                if len(e_faces[eid]) != 2:
+                    continue
+                var ce_cur_sense = cur_loop.coedges[ci].same_sense
+                var dir_cur = (cur_ss == ce_cur_sense)
+                for k in range(2):
+                    var nbr = e_faces[eid][k]
+                    if nbr == cur or visited[nbr]:
+                        continue
+                    var ce_nbr_sense = e_senses[eid][k]
+                    # Adjacent face must traverse shared edge in OPPOSITE 3D direction: dir_nbr != dir_cur
+                    var want_dir_nbr = not dir_cur
+                    solid.faces[nbr].same_sense = (want_dir_nbr == ce_nbr_sense)
+                    visited[nbr] = True
+                    queue.append(nbr)
+
+    solid.ensure_face_metadata("iges")
+    solid.recompute_aabbs()
+
+    # If watertight closed shell has negative signed volume, flip all faces outward
+    var ctol = max(1.0e-4, min(0.02, max(diag, 1.0e-3) * 0.02))
+    var m_chk = tessellate_trimmed_brep_watertight(solid, ctol)
+    if m_chk.open_edges == 0 and m_chk.non_manifold_edges == 0 and m_chk.volume < -1.0e-12:
+        for fi in range(len(solid.faces)):
+            solid.faces[fi].same_sense = not solid.faces[fi].same_sense
+
+    return solid^
+
+
+def _iges_update_bbox(
+    mut has_bb: Bool,
+    mut bmin: Vec3d,
+    mut bmax: Vec3d,
+    p: Vec3d,
+):
+    if not has_bb:
+        bmin = p
+        bmax = p
+        has_bb = True
+    else:
+        bmin = Vec3d(min(bmin.x, p.x), min(bmin.y, p.y), min(bmin.z, p.z))
+        bmax = Vec3d(max(bmax.x, p.x), max(bmax.y, p.y), max(bmax.z, p.z))
+
+
+def iges_import_v6(iges_text: String) raises -> IgesImportResult:
+    """Strict 80-column IGES 5.3 parser & B-Rep/NURBS importer.
+
+    Parses `S`/`G`/`D`/`P`/`T` sections with terminate count validation, Global delimiters & units,
+    chained `124` SE(3) transforms, `110` Line, `100` Circular Arc, `126` Rational B-Spline Curve,
+    `128` Rational B-Spline Surface, `120` Surface of Revolution, `122` Tabulated Cylinder,
+    `108` Plane, `142`/`144` Trimmed Parametric Surfaces, and `186` MSBO solids, stitching closed
+    trimmed shells into watertight `TrimmedBRepSolid`s.
+    """
+    var res = IgesImportResult()
+    var bytes = iges_text.as_bytes()
+    var n_bytes = len(bytes)
+    if n_bytes == 0:
+        res.error_msg = "Empty IGES input"
+        return res^
+
+    # 1. Split into lines and classify by Column 73 (0-indexed 72) section letter
+    var s_count = 0
+    var g_count = 0
+    var d_lines = List[String]()
+    var p_lines = List[String]()
+    var global_raw = String("")
+    var has_term = False
+    var term_line = String("")
+
+    var pos = 0
+    while pos < n_bytes:
+        var line_start = pos
+        while pos < n_bytes and bytes[pos] != UInt8(ord("\n")):
+            pos += 1
+        var line_end = pos
+        if line_end > line_start and bytes[line_end - 1] == UInt8(ord("\r")):
+            line_end -= 1
+        if pos < n_bytes and bytes[pos] == UInt8(ord("\n")):
+            pos += 1
+
+        if line_end == line_start:
+            continue
+        var line = String(iges_text[byte=line_start:line_end])
+        if line.byte_length() < 73:
+            res.error_msg = "IGES line shorter than 73 columns"
+            return res^
+        var sec = line.as_bytes()[72]
+        if sec == UInt8(ord("S")):
+            s_count += 1
+        elif sec == UInt8(ord("G")):
+            g_count += 1
+            global_raw += _iges_slice_cols(line, 0, 72)
+        elif sec == UInt8(ord("D")):
+            d_lines.append(line^)
+        elif sec == UInt8(ord("P")):
+            p_lines.append(line^)
+        elif sec == UInt8(ord("T")):
+            has_term = True
+            term_line = line^
+
+    var d_count = len(d_lines)
+    var p_count = len(p_lines)
+    if d_count % 2 != 0:
+        res.error_msg = "IGES Directory Entry section has odd line count"
+        return res^
+
+    # Validate Terminate (`T`) section counts if present
+    if has_term:
+        var t_s = _iges_parse_int(_iges_slice_cols(term_line, 1, 8), -1)
+        var t_g = _iges_parse_int(_iges_slice_cols(term_line, 9, 16), -1)
+        var t_d = _iges_parse_int(_iges_slice_cols(term_line, 17, 24), -1)
+        var t_p = _iges_parse_int(_iges_slice_cols(term_line, 25, 32), -1)
+        if (t_s >= 0 and t_s != s_count) or (t_g >= 0 and t_g != g_count) or (
+            t_d >= 0 and t_d != d_count
+        ) or (t_p >= 0 and t_p != p_count):
+            res.error_msg = "IGES Terminate section line counts mismatch"
+            return res^
+
+    # 2. Parse Global section delimiters & unit scale
+    var ginfo = _iges_parse_global(global_raw)
+    var p_delim = ginfo[0]
+    var r_delim = ginfo[1]
+    res.unit_flag = ginfo[2]
+    res.unit_name = ginfo[3]
+    res.unit_scale_m = ginfo[4]
+    var model_scale = ginfo[5]
+    var coord_scale = res.unit_scale_m / model_scale if model_scale > 1.0e-12 else res.unit_scale_m
+
+    # 3. Parse Directory Entries (2 lines per entity, 8-char fields)
+    var n_ents = d_count // 2
+    var entries = List[_IgesDE](capacity=n_ents)
+    var de_to_idx = Dict[Int, Int]()
+
+    for ei in range(n_ents):
+        ref l1 = d_lines[ei * 2]
+        ref l2 = d_lines[ei * 2 + 1]
+        var de = _IgesDE()
+        var seq1 = _iges_parse_int(_iges_slice_cols(l1, 73, 80), ei * 2 + 1)
+        de.de_seq = seq1
+        de.entity_type = _iges_parse_int(_iges_slice_cols(l1, 0, 8), 0)
+        de.param_ptr = _iges_parse_int(_iges_slice_cols(l1, 8, 16), 0)
+        de.xform_ptr = _iges_parse_int(_iges_slice_cols(l1, 48, 56), 0)
+        de.status = _iges_trim_ascii(_iges_slice_cols(l1, 64, 72))
+        de.param_lines = _iges_parse_int(_iges_slice_cols(l2, 24, 32), 0)
+        de.form_num = _iges_parse_int(_iges_slice_cols(l2, 32, 40), 0)
+        de.label = _iges_trim_ascii(_iges_slice_cols(l2, 56, 64))
+        de_to_idx[de.de_seq] = ei
+        entries.append(de^)
+
+    res.entity_count = n_ents
+
+    # 4. Group Parameter Data (`P`) lines by DE pointer in cols 65–72
+    var p_raw_by_idx = List[String](length=n_ents, fill=String(""))
+    for pi in range(p_count):
+        ref pl = p_lines[pi]
+        var de_ptr = _iges_parse_int(_iges_slice_cols(pl, 64, 72), -1)
+        var idx_opt = de_to_idx.get(de_ptr)
+        if idx_opt:
+            var eidx = idx_opt.value()
+            p_raw_by_idx[eidx] += _iges_slice_cols(pl, 0, 64)
+
+    for ei in range(n_ents):
+        if p_raw_by_idx[ei].byte_length() > 0:
+            entries[ei].params = _iges_parse_params(p_raw_by_idx[ei], p_delim, r_delim)
+
+    # 5. Identify pure 2D UV trim curve DEs referenced as BPTR of 142 entities
+    var uv_only_des = Dict[Int, Bool]()
+    for ei in range(n_ents):
+        if entries[ei].entity_type == 142 and len(entries[ei].params) >= 4:
+            var bptr = _iges_parse_int(entries[ei].params[3], 0)
+            if bptr > 0:
+                _iges_collect_uv_curve_des(entries, de_to_idx, bptr, uv_only_des)
+
+    # 6. Convert all geometric entities & collect trimmed faces
+    var has_bb = False
+    var bmin = Vec3d(0.0, 0.0, 0.0)
+    var bmax = Vec3d(0.0, 0.0, 0.0)
+    var trimmed_faces = List[TrimmedFace]()
+    var id_xf = _IgesMat34.identity()
+
+    for ei in range(n_ents):
+        var etype = entries[ei].entity_type
+        var de_seq = entries[ei].de_seq
+
+        if etype == 124:
+            res.transforms += 1
+        elif etype == 110 or etype == 100 or etype == 126:
+            if uv_only_des.get(de_seq).or_else(False):
+                continue
+            var cres = _iges_parse_curve_3d(entries, de_to_idx, de_seq, id_xf, coord_scale)
+            if cres[0]:
+                var crv = cres[1].copy()
+                var dom = crv.domain()
+                for s in range(17):
+                    var t = dom.u + (dom.v - dom.u) * (Float64(s) / 16.0)
+                    _iges_update_bbox(has_bb, bmin, bmax, crv.eval_point(t))
+                res.curves.append(crv^)
+                if etype == 110:
+                    res.lines += 1
+                elif etype == 100:
+                    res.arcs += 1
+                else:
+                    res.nurbs_curves += 1
+        elif etype == 128 or etype == 120 or etype == 122:
+            var sres = _iges_parse_surface_3d(entries, de_to_idx, de_seq, id_xf, coord_scale)
+            if sres[0] and sres[1]:
+                var surf = sres[2].copy()
+                var du = surf.domain_u()
+                var dv = surf.domain_v()
+                for iu in range(9):
+                    var u = du.u + (du.v - du.u) * (Float64(iu) / 8.0)
+                    for iv in range(9):
+                        var v = dv.u + (dv.v - dv.u) * (Float64(iv) / 8.0)
+                        _iges_update_bbox(has_bb, bmin, bmax, surf.eval_point(u, v))
+                res.surfaces.append(surf^)
+                if etype == 128:
+                    res.nurbs_surfaces += 1
+                elif etype == 120:
+                    res.revolved_surfaces += 1
+                else:
+                    res.extruded_surfaces += 1
+        elif etype == 108:
+            res.planes += 1
+        elif etype == 144 and len(entries[ei].params) >= 5:
+            var pts_ptr = _iges_parse_int(entries[ei].params[1], 0)
+            var n1 = _iges_parse_int(entries[ei].params[2], 0)
+            var n2 = _iges_parse_int(entries[ei].params[3], 0)
+            var pto = _iges_parse_int(entries[ei].params[4], 0)
+            var parent_xf = _iges_resolve_xform(entries, de_to_idx, entries[ei].xform_ptr)
+            var sres = _iges_parse_surface_3d(entries, de_to_idx, pts_ptr, parent_xf, coord_scale)
+            if sres[0]:
+                var face = (
+                    TrimmedFace(sres[2], True) if sres[1] else TrimmedFace(sres[3], True)
+                )
+                var oloop: UVLoop
+                if n1 == 1 and pto > 0:
+                    oloop = _iges_parse_142_loop(entries, de_to_idx, pto, face, True)
+                    if len(oloop.coedges) == 0:
+                        oloop = _iges_build_natural_uv_loop(face)
+                else:
+                    oloop = _iges_build_natural_uv_loop(face)
+                face.set_outer_loop(oloop)
+
+                for hi in range(n2):
+                    if 5 + hi < len(entries[ei].params):
+                        var pti = _iges_parse_int(entries[ei].params[5 + hi], 0)
+                        if pti > 0:
+                            var hloop = _iges_parse_142_loop(entries, de_to_idx, pti, face, False)
+                            if len(hloop.coedges) > 0:
+                                face.add_inner_loop(hloop)
+
+                trimmed_faces.append(face^)
+                res.trimmed_surfaces += 1
+        elif etype == 186 and len(entries[ei].params) >= 2:
+            res.msbo_solids += 1
+            var shell_ptr = _iges_parse_int(entries[ei].params[1], 0)
+            var sh_idx = de_to_idx.get(shell_ptr)
+            if sh_idx and entries[sh_idx.value()].entity_type == 514:
+                ref sh_ent = entries[sh_idx.value()]
+                var n_f = _iges_parse_int(sh_ent.params[1], 0) if len(sh_ent.params) >= 2 else 0
+                var msbo_faces = List[TrimmedFace]()
+                var msbo_xf = _iges_resolve_xform(entries, de_to_idx, entries[ei].xform_ptr)
+                for fk in range(n_f):
+                    if 2 + 2 * fk >= len(sh_ent.params):
+                        break
+                    var f_ptr = _iges_parse_int(sh_ent.params[2 + 2 * fk], 0)
+                    var f_of = _iges_parse_int(sh_ent.params[3 + 2 * fk], 1) if (3 + 2 * fk < len(sh_ent.params)) else 1
+                    var f_idx = de_to_idx.get(f_ptr)
+                    if not f_idx or entries[f_idx.value()].entity_type != 510:
+                        continue
+                    ref f_ent = entries[f_idx.value()]
+                    if len(f_ent.params) < 2:
+                        continue
+                    var s_ptr = _iges_parse_int(f_ent.params[1], 0)
+                    var sres = _iges_parse_surface_3d(entries, de_to_idx, s_ptr, msbo_xf, coord_scale)
+                    if sres[0]:
+                        var tf = (
+                            TrimmedFace(sres[2], f_of != 0)
+                            if sres[1]
+                            else TrimmedFace(sres[3], f_of != 0)
+                        )
+                        tf.set_outer_loop(_iges_build_natural_uv_loop(tf))
+                        msbo_faces.append(tf^)
+                if len(msbo_faces) > 0:
+                    var m_solid = _iges_stitch_faces_to_solid(msbo_faces)
+                    _iges_update_bbox(has_bb, bmin, bmax, m_solid.aabb_min)
+                    _iges_update_bbox(has_bb, bmin, bmax, m_solid.aabb_max)
+                    res.solids.append(m_solid^)
+
+    # 7. Stitch collected 144 Trimmed Surfaces into watertight TrimmedBRepSolid
+    if len(trimmed_faces) > 0:
+        var stitched = _iges_stitch_faces_to_solid(trimmed_faces)
+        _iges_update_bbox(has_bb, bmin, bmax, stitched.aabb_min)
+        _iges_update_bbox(has_bb, bmin, bmax, stitched.aabb_max)
+        res.solids.append(stitched^)
+
+    if has_bb:
+        res.bbox_min = Vec3(Float32(bmin.x), Float32(bmin.y), Float32(bmin.z))
+        res.bbox_max = Vec3(Float32(bmax.x), Float32(bmax.y), Float32(bmax.z))
+
+    res.ok = True
+    return res^

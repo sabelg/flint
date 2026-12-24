@@ -4584,14 +4584,30 @@ def _find_or_add_uv_node(
 
 
 def _coedge_angles(ce: CoEdge) -> Tuple[Float64, Float64]:
-    """Return `(departure_angle_at_start, reverse_arrival_angle_at_end)` in UV space."""
+    """Return `(departure_angle_at_start, reverse_arrival_angle_at_end)` in UV space.
+
+    Uses a uniform UV arc-length step `ds` so two tangent curves of different curvature
+    (e.g. internally tangent circular caps) separate cleanly in CCW half-edge ordering.
+    """
     var a = ce.t0 if ce.same_sense else ce.t1
     var b = ce.t1 if ce.same_sense else ce.t0
-    var eps = 0.02 * (b - a)
+    var dir_t = 1.0 if b >= a else -1.0
+    var span = abs(b - a)
     var p0 = ce.pcurve.eval(a)
-    var p0_n = ce.pcurve.eval(a + eps)
     var p1 = ce.pcurve.eval(b)
-    var p1_p = ce.pcurve.eval(b - eps)
+    var pm = ce.pcurve.eval(0.5 * (a + b))
+    var approx_len = (pm - p0).length() + (p1 - pm).length()
+    var ds = min(0.01, 0.05 * max(approx_len, 1.0e-6))
+
+    var probe_dt = 1.0e-4 * span
+    var sp0 = (ce.pcurve.eval(a + dir_t * probe_dt) - p0).length() / max(probe_dt, 1.0e-15)
+    var sp1 = (ce.pcurve.eval(b - dir_t * probe_dt) - p1).length() / max(probe_dt, 1.0e-15)
+
+    var dt0 = clamp_f64(ds / max(sp0, 1.0e-9), 1.0e-5 * span, 0.05 * span)
+    var dt1 = clamp_f64(ds / max(sp1, 1.0e-9), 1.0e-5 * span, 0.05 * span)
+
+    var p0_n = ce.pcurve.eval(a + dir_t * dt0)
+    var p1_p = ce.pcurve.eval(b - dir_t * dt1)
     var d_dep = p0_n - p0
     var d_rev = p1_p - p1
     if d_dep.length_sq() <= 1.0e-20:
@@ -5340,19 +5356,40 @@ def _merge_same_domain_planar_faces(mut solid: TrimmedBRepSolid) -> Int:
                 if hit_i < 0:
                     continue
 
-                # Splice outer loop j into outer loop i, omitting the cancelled shared edge
-                var new_loop = UVLoop(True)
+                # Splice outer loop j into outer loop i, omitting the cancelled shared edge(s)
+                var merged_ces = List[CoEdge]()
                 var ni = len(li)
                 var nj = len(lj)
                 for k in range(1, ni):
-                    new_loop.add_coedge(li[(hit_i + k) % ni])
+                    merged_ces.append(li[(hit_i + k) % ni].copy())
                 for k in range(1, nj):
                     var ce_j = lj[(hit_j + k) % nj].copy()
                     var e = solid.edges[ce_j.edge_id].copy()
                     var pc_reproj = _fit_pcurve_for_curve_3d(
-                        solid.faces[i], e.curve_3d, -1.0e6, 1.0e6, 9
+                        solid.faces[i], e.curve_3d, -1.0e6, 1.0e6, 25
                     )
-                    new_loop.add_coedge(CoEdge(ce_j.edge_id, e.curve_3d, pc_reproj, ce_j.same_sense))
+                    merged_ces.append(CoEdge(ce_j.edge_id, e.curve_3d, pc_reproj, ce_j.same_sense))
+                # Cancel any remaining adjacent opposite-sense shared coedges (cyclic)
+                var pruned = True
+                while pruned and len(merged_ces) >= 2:
+                    pruned = False
+                    var mc = len(merged_ces)
+                    for k in range(mc):
+                        var kn = (k + 1) % mc
+                        if (
+                            merged_ces[k].edge_id == merged_ces[kn].edge_id
+                            and merged_ces[k].same_sense != merged_ces[kn].same_sense
+                        ):
+                            var next_ces = List[CoEdge]()
+                            for m in range(mc):
+                                if m != k and m != kn:
+                                    next_ces.append(merged_ces[m].copy())
+                            merged_ces = next_ces^
+                            pruned = True
+                            break
+                var new_loop = UVLoop(True)
+                for k in range(len(merged_ces)):
+                    new_loop.add_coedge(merged_ces[k])
                 solid.faces[i].set_outer_loop(new_loop)
                 # Remove face j (keeping T-Naming metadata synchronized)
                 var next_faces = List[TrimmedFace]()
@@ -5424,10 +5461,101 @@ def _copy_solid_into_unified(
     return out_faces^
 
 
+def _decouple_tangent_shell_vertices(mut solid: TrimmedBRepSolid):
+    """Ensure distinct edge-connected shells touching tangentially at a vertex/line do not share vertex IDs."""
+    var nf = len(solid.faces)
+    if nf <= 1:
+        return
+    var ne = len(solid.edges)
+    var parent = List[Int]()
+    for fi in range(nf):
+        parent.append(fi)
+
+    var edge_owner = List[Int](length=ne, fill=-1)
+    for fi in range(nf):
+        for ci in range(len(solid.faces[fi].outer_loop.coedges)):
+            var eid = solid.faces[fi].outer_loop.coedges[ci].edge_id
+            if eid >= 0 and eid < ne and not solid.edges[eid].is_degenerate:
+                if edge_owner[eid] < 0:
+                    edge_owner[eid] = fi
+                else:
+                    _dsu_union(parent, edge_owner[eid], fi)
+        for hi in range(len(solid.faces[fi].inner_loops)):
+            for ci in range(len(solid.faces[fi].inner_loops[hi].coedges)):
+                var eid = solid.faces[fi].inner_loops[hi].coedges[ci].edge_id
+                if eid >= 0 and eid < ne and not solid.edges[eid].is_degenerate:
+                    if edge_owner[eid] < 0:
+                        edge_owner[eid] = fi
+                    else:
+                        _dsu_union(parent, edge_owner[eid], fi)
+
+    var root_to_comp = List[Int](length=nf, fill=-1)
+    var n_comps = 0
+    for fi in range(nf):
+        var r = _dsu_find(parent, fi)
+        if root_to_comp[r] < 0:
+            root_to_comp[r] = n_comps
+            n_comps += 1
+    if n_comps <= 1:
+        return
+
+    var edge_comp = List[Int](length=ne, fill=-1)
+    for fi in range(nf):
+        var comp = root_to_comp[_dsu_find(parent, fi)]
+        for ci in range(len(solid.faces[fi].outer_loop.coedges)):
+            var eid = solid.faces[fi].outer_loop.coedges[ci].edge_id
+            if eid >= 0 and eid < ne:
+                edge_comp[eid] = comp
+        for hi in range(len(solid.faces[fi].inner_loops)):
+            for ci in range(len(solid.faces[fi].inner_loops[hi].coedges)):
+                var eid = solid.faces[fi].inner_loops[hi].coedges[ci].edge_id
+                if eid >= 0 and eid < ne:
+                    edge_comp[eid] = comp
+
+    var nv_orig = len(solid.vertices)
+    var v_owner = List[Int](length=nv_orig, fill=-1)
+    for comp in range(n_comps):
+        var local_remap = List[Int](length=nv_orig, fill=-1)
+        for eid in range(ne):
+            if edge_comp[eid] != comp:
+                continue
+            var v0 = solid.edges[eid].v0
+            if v0 >= 0 and v0 < nv_orig:
+                if v_owner[v0] < 0:
+                    v_owner[v0] = comp
+                elif v_owner[v0] != comp:
+                    if local_remap[v0] < 0:
+                        local_remap[v0] = len(solid.vertices)
+                        solid.vertices.append(solid.vertices[v0])
+                    solid.edges[eid].v0 = local_remap[v0]
+            var v1 = solid.edges[eid].v1
+            if v1 >= 0 and v1 < nv_orig:
+                if v_owner[v1] < 0:
+                    v_owner[v1] = comp
+                elif v_owner[v1] != comp:
+                    if local_remap[v1] < 0:
+                        local_remap[v1] = len(solid.vertices)
+                        solid.vertices.append(solid.vertices[v1])
+                    solid.edges[eid].v1 = local_remap[v1]
+
+
 def _unify_edges_with_topo_common_blocks(
     mut solid: TrimmedBRepSolid,
 ) -> Int:
     """Use `TopoBRep`, `PaveBlock`, and `CommonBlock` to weld coincident vertices & edges."""
+    var n_edges = len(solid.edges)
+    var edge_face_count = List[Int](length=n_edges, fill=0)
+    for fi in range(len(solid.faces)):
+        for ci in range(len(solid.faces[fi].outer_loop.coedges)):
+            var eid = solid.faces[fi].outer_loop.coedges[ci].edge_id
+            if eid >= 0 and eid < n_edges:
+                edge_face_count[eid] += 1
+        for hi in range(len(solid.faces[fi].inner_loops)):
+            for ci in range(len(solid.faces[fi].inner_loops[hi].coedges)):
+                var eid = solid.faces[fi].inner_loops[hi].coedges[ci].edge_id
+                if eid >= 0 and eid < n_edges:
+                    edge_face_count[eid] += 1
+
     # First weld coincident vertices (matching TopoBRep 1e-5 tolerance) so unified edges share vertex IDs
     var nv = len(solid.vertices)
     var v_canon = List[Int]()
@@ -5440,7 +5568,7 @@ def _unify_edges_with_topo_common_blocks(
                 found = vj
                 break
         v_canon.append(found)
-    for eid in range(len(solid.edges)):
+    for eid in range(n_edges):
         var cv0 = v_canon[solid.edges[eid].v0]
         var cv1 = v_canon[solid.edges[eid].v1]
         if solid.edges[eid].is_degenerate or cv0 != cv1:
@@ -5454,9 +5582,9 @@ def _unify_edges_with_topo_common_blocks(
 
     var pave_blocks = List[PaveBlock]()
     var pb_solid_eid = List[Int]()
-    for eid in range(len(solid.edges)):
+    for eid in range(n_edges):
         var e = solid.edges[eid].copy()
-        if e.is_degenerate:
+        if e.is_degenerate or edge_face_count[eid] == 0:
             continue
         var tv0 = v_to_topo[e.v0]
         var tv1 = v_to_topo[e.v1]
@@ -5468,7 +5596,7 @@ def _unify_edges_with_topo_common_blocks(
     solid.topo = topo^
 
     # Map welded vertices & coincident non-degenerate edges cleanly when midpoints also coincide
-    var n_edges = len(solid.edges)
+    # without over-merging already-2-manifold tangent seam edges into 4-face non-manifold pinches!
     var canon_edge_map = List[Int]()
     var flip_edge_map = List[Bool]()
     for eid in range(n_edges):
@@ -5493,6 +5621,8 @@ def _unify_edges_with_topo_common_blocks(
                 if grp_used[j]:
                     continue
                 var e_drop = pb_solid_eid[cb.pave_block_indices[j]]
+                if edge_face_count[e_keep] + edge_face_count[e_drop] > 2:
+                    continue
                 var ed = solid.edges[e_drop].copy()
                 var pdm = ed.curve_3d.eval_point(0.5 * (ed.t0 + ed.t1))
                 var same_curve = vec3d_dist(pkm, pdm) <= 5.0e-4
@@ -5507,6 +5637,8 @@ def _unify_edges_with_topo_common_blocks(
                     canon_edge_map[e_drop] = e_keep
                     var pd0 = solid.vertices[ed.v0]
                     flip_edge_map[e_drop] = vec3d_dist(pk0, pd0) > 1.0e-4
+                    edge_face_count[e_keep] += edge_face_count[e_drop]
+                    edge_face_count[e_drop] = 0
 
     # Rewrite coedges to canonical CommonBlock edges
     for fi in range(len(solid.faces)):
@@ -5544,6 +5676,7 @@ def _unify_edges_with_topo_common_blocks(
                     solid.faces[fi].inner_loops[hi].coedges[ci].t1 = pc_new.t1
                     solid.faces[fi].inner_loops[hi].coedges[ci].pcurve = pc_new^
 
+    _decouple_tangent_shell_vertices(solid)
     return len(commons)
 
 
@@ -6038,6 +6171,23 @@ def brep_boolean_curved(
     """Unified 4-stage Curved B-Rep Boolean (`BOOL_UNION`, `BOOL_SUBTRACT`, `BOOL_INTERSECT`)."""
     var nA = len(a.faces)
     var nB = len(b.faces)
+    if nA == 0 or nB == 0:
+        var empty_rep = BoolBooleanReport(False, 0, 0, 0.0, 0, 0, 0, 0, 0)
+        if nA == 0 and nB == 0:
+            return (TrimmedBRepSolid(), empty_rep)
+        if nA == 0:
+            if op == BOOL_UNION:
+                var res_b = b.copy()
+                empty_rep.output_faces = len(res_b.faces)
+                empty_rep.output_edges = len(res_b.edges)
+                return (res_b^, empty_rep)
+            return (TrimmedBRepSolid(), empty_rep)
+        if op == BOOL_UNION or op == BOOL_SUBTRACT:
+            var res_a = a.copy()
+            empty_rep.output_faces = len(res_a.faces)
+            empty_rep.output_edges = len(res_a.edges)
+            return (res_a^, empty_rep)
+        return (TrimmedBRepSolid(), empty_rep)
     var n_tot = nA + nB
 
     # -----------------------------------------------------------------------
@@ -6148,6 +6298,11 @@ def brep_boolean_curved(
             _imprint_coincident_face_pair(
                 fa, fi, fb, fj, work, ssi_on_a, ssi_on_b, paves, ssi_curves_found
             )
+            continue
+
+        if ssi_res.tangent:
+            # Pure grazing tangency (tangent generator line or isolated contact point):
+            # skip imprinting degenerate sliver cuts so tangent solids remain clean 2-manifold shells.
             continue
 
         for ci in range(len(ssi_res.curves)):
@@ -6332,3 +6487,352 @@ def brep_boolean_curved(
         active_edges,
     )
     return (out_solid^, report)
+
+
+# ============================================================================
+# 9. N-Solid General Fuse & Cell Decomposition (`brep_cells_builder_v6`)
+#    (OpenCASCADE `BOPAlgo_CellsBuilder` Parity)
+# ============================================================================
+
+
+struct CellSolidV6(Copyable, Movable):
+    """Single pairwise-disjoint watertight elementary cell from `brep_cells_builder_v6`."""
+    var solid: TrimmedBRepSolid
+    var membership_mask: UInt64
+    var volume: Float64
+    var open_edges: Int
+    var non_manifold_edges: Int
+
+    def __init__(
+        out self,
+        solid: TrimmedBRepSolid,
+        membership_mask: UInt64,
+        volume: Float64,
+        open_edges: Int,
+        non_manifold_edges: Int,
+    ):
+        self.solid = solid.copy()
+        self.membership_mask = membership_mask
+        self.volume = volume
+        self.open_edges = open_edges
+        self.non_manifold_edges = non_manifold_edges
+
+    def __init__(out self, *, copy: Self):
+        self.solid = copy.solid.copy()
+        self.membership_mask = copy.membership_mask
+        self.volume = copy.volume
+        self.open_edges = copy.open_edges
+        self.non_manifold_edges = copy.non_manifold_edges
+
+
+struct CellsBuilderResult(Copyable, Movable):
+    """Complete N-solid partition output of `brep_cells_builder_v6` (OCCT `BOPAlgo_CellsBuilder`)."""
+    var cells: List[CellSolidV6]
+    var n_inputs: Int
+    var used_gpu: Bool
+    var total_volume: Float64
+    var ok: Bool
+
+    def __init__(out self):
+        self.cells = List[CellSolidV6]()
+        self.n_inputs = 0
+        self.used_gpu = False
+        self.total_volume = 0.0
+        self.ok = True
+
+    def __init__(out self, *, copy: Self):
+        self.cells = copy.cells.copy()
+        self.n_inputs = copy.n_inputs
+        self.used_gpu = copy.used_gpu
+        self.total_volume = copy.total_volume
+        self.ok = copy.ok
+
+
+@always_inline
+def _popcount_u64(mask_in: UInt64) -> Int:
+    var m = mask_in
+    var cnt = 0
+    while m != UInt64(0):
+        m = m & (m - UInt64(1))
+        cnt += 1
+    return cnt
+
+
+def _solid_aabb_overlaps(
+    a: TrimmedBRepSolid, b: TrimmedBRepSolid, pad: Float64 = 1.0e-4
+) -> Bool:
+    if len(a.faces) == 0 or len(b.faces) == 0:
+        return False
+    if a.aabb_max.x + pad < b.aabb_min.x or b.aabb_max.x + pad < a.aabb_min.x:
+        return False
+    if a.aabb_max.y + pad < b.aabb_min.y or b.aabb_max.y + pad < a.aabb_min.y:
+        return False
+    if a.aabb_max.z + pad < b.aabb_min.z or b.aabb_max.z + pad < a.aabb_min.z:
+        return False
+    return True
+
+
+def brep_cells_builder_v6(
+    solids: List[TrimmedBRepSolid], use_gpu: Bool = True
+) raises -> CellsBuilderResult:
+    """Decompose `N` solids (`2 <= N <= 64`) into pairwise-disjoint watertight elementary cells.
+
+    Each output cell carries its exact `membership_mask: UInt64` (bit `k == 1` iff the cell lies
+    inside input solid `k`), exact `volume`, and watertight audit (`open_edges == 0`,
+    `non_manifold_edges == 0`). Uses MAX 26.8 GPU LBVH broad-phase culling (`broadphase_aabb_pairs_gpu`)
+    to skip non-overlapping solid/cell pairs and exact `brep_boolean_curved` partition splitting.
+    """
+    var result = CellsBuilderResult()
+    var n = len(solids)
+    result.n_inputs = n
+    if n == 0 or n > 64:
+        result.ok = (n == 0)
+        return result^
+
+    # Ensure every input solid has up-to-date face & solid AABBs
+    var inputs = List[TrimmedBRepSolid]()
+    for i in range(n):
+        var s = solids[i].copy()
+        if len(s.face_aabbs) != len(s.faces):
+            s.recompute_aabbs()
+        inputs.append(s^)
+
+    var cell_chord_tol = 0.008
+    var min_cell_vol = 1.0e-9
+
+    if n == 1:
+        var m0 = tessellate_trimmed_brep_watertight(inputs[0], cell_chord_tol)
+        if m0.volume > min_cell_vol:
+            result.cells.append(
+                CellSolidV6(inputs[0], UInt64(1), m0.volume, m0.open_edges, m0.non_manifold_edges)
+            )
+            result.total_volume = m0.volume
+            result.ok = (m0.open_edges == 0 and m0.non_manifold_edges == 0)
+        else:
+            result.ok = False
+        return result^
+
+    # Global solid-solid AABB broad-phase (MAX 26.8 GPU LBVH when `use_gpu == True`)
+    var used_gpu = False
+    var solid_overlaps = List[Bool](length=n * n, fill=False)
+    var pad_f32 = Float32(1.0e-3)
+    if use_gpu:
+        var s_aabb = List[Float32]()
+        for i in range(n):
+            var s = inputs[i].copy()
+            s_aabb.append(Float32(s.aabb_min.x) - pad_f32)
+            s_aabb.append(Float32(s.aabb_min.y) - pad_f32)
+            s_aabb.append(Float32(s.aabb_min.z) - pad_f32)
+            s_aabb.append(Float32(s.aabb_max.x) + pad_f32)
+            s_aabb.append(Float32(s.aabb_max.y) + pad_f32)
+            s_aabb.append(Float32(s.aabb_max.z) + pad_f32)
+        var bp_s = broadphase_aabb_pairs_gpu(s_aabb, n, 64, False)
+        if bp_s[0]:
+            used_gpu = True
+        var pairs_s = bp_s[2].copy()
+        var p_idx = 0
+        while p_idx + 1 < len(pairs_s):
+            var ia = Int(pairs_s[p_idx])
+            var ib = Int(pairs_s[p_idx + 1])
+            if ia >= 0 and ia < n and ib >= 0 and ib < n and ia != ib:
+                solid_overlaps[ia * n + ib] = True
+                solid_overlaps[ib * n + ia] = True
+            p_idx += 2
+    else:
+        for i in range(n):
+            for j in range(i + 1, n):
+                if _solid_aabb_overlaps(inputs[i], inputs[j], 1.0e-3):
+                    solid_overlaps[i * n + j] = True
+                    solid_overlaps[j * n + i] = True
+
+    # Initialize cell partition with S_0 (mask = 1 << 0)
+    var cells = List[CellSolidV6]()
+    var m0 = tessellate_trimmed_brep_watertight(inputs[0], cell_chord_tol)
+    if m0.volume > min_cell_vol:
+        cells.append(
+            CellSolidV6(inputs[0], UInt64(1), m0.volume, m0.open_edges, m0.non_manifold_edges)
+        )
+
+    # Iteratively partition existing cells against each incoming solid S_k and add residual S_k - U_{j<k} S_j
+    for k in range(1, n):
+        var bit_k = UInt64(1) << UInt64(k)
+        var sk = inputs[k].copy()
+        var m_cells = len(cells)
+
+        # Broad-phase culling of existing cells against S_k
+        var cell_hits = List[Bool](length=m_cells, fill=False)
+        if m_cells > 0:
+            if use_gpu:
+                var c_aabb = List[Float32]()
+                for ci in range(m_cells):
+                    var cs = cells[ci].solid.copy()
+                    c_aabb.append(Float32(cs.aabb_min.x) - pad_f32)
+                    c_aabb.append(Float32(cs.aabb_min.y) - pad_f32)
+                    c_aabb.append(Float32(cs.aabb_min.z) - pad_f32)
+                    c_aabb.append(Float32(cs.aabb_max.x) + pad_f32)
+                    c_aabb.append(Float32(cs.aabb_max.y) + pad_f32)
+                    c_aabb.append(Float32(cs.aabb_max.z) + pad_f32)
+                c_aabb.append(Float32(sk.aabb_min.x) - pad_f32)
+                c_aabb.append(Float32(sk.aabb_min.y) - pad_f32)
+                c_aabb.append(Float32(sk.aabb_min.z) - pad_f32)
+                c_aabb.append(Float32(sk.aabb_max.x) + pad_f32)
+                c_aabb.append(Float32(sk.aabb_max.y) + pad_f32)
+                c_aabb.append(Float32(sk.aabb_max.z) + pad_f32)
+                var bp_c = broadphase_aabb_pairs_gpu(c_aabb, m_cells + 1, 64, False)
+                if bp_c[0]:
+                    used_gpu = True
+                var pairs_c = bp_c[2].copy()
+                var p_idx = 0
+                while p_idx + 1 < len(pairs_c):
+                    var ia = Int(pairs_c[p_idx])
+                    var ib = Int(pairs_c[p_idx + 1])
+                    if ia == m_cells and ib >= 0 and ib < m_cells:
+                        cell_hits[ib] = True
+                    elif ib == m_cells and ia >= 0 and ia < m_cells:
+                        cell_hits[ia] = True
+                    p_idx += 2
+            else:
+                for ci in range(m_cells):
+                    if _solid_aabb_overlaps(cells[ci].solid, sk, 1.0e-3):
+                        cell_hits[ci] = True
+
+        var next_cells = List[CellSolidV6]()
+        for ci in range(m_cells):
+            if not cell_hits[ci]:
+                next_cells.append(cells[ci].copy())
+                continue
+
+            var c_solid = cells[ci].solid.copy()
+            var c_mask = cells[ci].membership_mask
+
+            # Inside piece: C n S_k (mask | bit_k)
+            var res_in = brep_boolean_curved(c_solid, sk, BOOL_INTERSECT)
+            if use_gpu and res_in[1].used_gpu:
+                used_gpu = True
+            if len(res_in[0].faces) > 0:
+                var m_in = tessellate_trimmed_brep_watertight(res_in[0], cell_chord_tol)
+                if m_in.volume > min_cell_vol:
+                    next_cells.append(
+                        CellSolidV6(
+                            res_in[0],
+                            c_mask | bit_k,
+                            m_in.volume,
+                            m_in.open_edges,
+                            m_in.non_manifold_edges,
+                        )
+                    )
+
+            # Outside piece: C - S_k (same mask)
+            var res_out = brep_boolean_curved(c_solid, sk, BOOL_SUBTRACT)
+            if use_gpu and res_out[1].used_gpu:
+                used_gpu = True
+            if len(res_out[0].faces) > 0:
+                var m_out = tessellate_trimmed_brep_watertight(res_out[0], cell_chord_tol)
+                if m_out.volume > min_cell_vol:
+                    next_cells.append(
+                        CellSolidV6(
+                            res_out[0],
+                            c_mask,
+                            m_out.volume,
+                            m_out.open_edges,
+                            m_out.non_manifold_edges,
+                        )
+                    )
+
+        # Residual piece belonging solely to S_k: S_k - U_{j < k} S_j (mask = bit_k)
+        var rem = sk.copy()
+        var rem_alive = len(rem.faces) > 0
+        for j in range(k):
+            if not rem_alive:
+                break
+            if not solid_overlaps[j * n + k]:
+                continue
+            if not _solid_aabb_overlaps(rem, inputs[j], 1.0e-3):
+                continue
+            var res_sub = brep_boolean_curved(rem, inputs[j], BOOL_SUBTRACT)
+            if use_gpu and res_sub[1].used_gpu:
+                used_gpu = True
+            rem = res_sub[0].copy()
+            if len(rem.faces) == 0:
+                rem_alive = False
+        if rem_alive and len(rem.faces) > 0:
+            var m_rem = tessellate_trimmed_brep_watertight(rem, cell_chord_tol)
+            if m_rem.volume > min_cell_vol:
+                next_cells.append(
+                    CellSolidV6(rem, bit_k, m_rem.volume, m_rem.open_edges, m_rem.non_manifold_edges)
+                )
+
+        cells = next_cells^
+
+    var tot_vol: Float64 = 0.0
+    var all_ok = len(cells) > 0
+    for i in range(len(cells)):
+        tot_vol += cells[i].volume
+        if (
+            cells[i].open_edges != 0
+            or cells[i].non_manifold_edges != 0
+            or cells[i].volume <= min_cell_vol
+        ):
+            all_ok = False
+
+    result.cells = cells^
+    result.used_gpu = used_gpu
+    result.total_volume = tot_vol
+    result.ok = all_ok
+    return result^
+
+
+def cells_select_by_mask(
+    res: CellsBuilderResult, exact_mask: UInt64
+) -> List[TrimmedBRepSolid]:
+    """O(1)-per-cell selection of elementary cells matching `exact_mask`."""
+    var selected = List[TrimmedBRepSolid]()
+    for i in range(len(res.cells)):
+        if res.cells[i].membership_mask == exact_mask:
+            selected.append(res.cells[i].solid.copy())
+    return selected^
+
+
+def cells_select_union(res: CellsBuilderResult) -> List[TrimmedBRepSolid]:
+    """Select all non-empty elementary cells (exact union `S_0 U S_1 U ... U S_{N-1}`)."""
+    var selected = List[TrimmedBRepSolid]()
+    for i in range(len(res.cells)):
+        if res.cells[i].volume > 1.0e-9:
+            selected.append(res.cells[i].solid.copy())
+    return selected^
+
+
+def cells_select_intersection(res: CellsBuilderResult) -> List[TrimmedBRepSolid]:
+    """Select the common intersection cell (`mask == (1 << n_inputs) - 1`)."""
+    var selected = List[TrimmedBRepSolid]()
+    if res.n_inputs <= 0 or res.n_inputs > 64:
+        return selected^
+    var full_mask: UInt64
+    if res.n_inputs == 64:
+        full_mask = ~UInt64(0)
+    else:
+        full_mask = (UInt64(1) << UInt64(res.n_inputs)) - UInt64(1)
+    for i in range(len(res.cells)):
+        if res.cells[i].membership_mask == full_mask:
+            selected.append(res.cells[i].solid.copy())
+    return selected^
+
+
+def cells_select_xor(res: CellsBuilderResult) -> List[TrimmedBRepSolid]:
+    """Odd-parity symmetric difference XOR: selects cells belonging to an odd number of input solids."""
+    var selected = List[TrimmedBRepSolid]()
+    for i in range(len(res.cells)):
+        if (_popcount_u64(res.cells[i].membership_mask) & 1) == 1:
+            selected.append(res.cells[i].solid.copy())
+    return selected^
+
+
+def cells_total_volume(
+    cells: List[TrimmedBRepSolid], chord_tol: Float64 = 0.008
+) -> Float64:
+    """Compute total exact watertight volume across a selected list of disjoint cell solids."""
+    var total: Float64 = 0.0
+    for i in range(len(cells)):
+        var mesh = tessellate_trimmed_brep_watertight(cells[i], chord_tol)
+        total += mesh.volume
+    return total

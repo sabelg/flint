@@ -39,11 +39,19 @@ from flint.procedural.brep_boolean_v6 import (
     BOOL_UNION,
     CLASS_IN,
     CLASS_OUT,
+    CellSolidV6,
+    CellsBuilderResult,
     ProfileSeg2D,
     SolidShellInfo,
     TrimmedBRepSolid,
     analyze_trimmed_solid_shells,
     brep_boolean_curved,
+    brep_cells_builder_v6,
+    cells_select_by_mask,
+    cells_select_intersection,
+    cells_select_union,
+    cells_select_xor,
+    cells_total_volume,
     classify_face_vs_solid_gpu,
     compute_bishop_rmf_frames,
     make_rotation_matrix_axis_angle,
@@ -80,7 +88,11 @@ from flint.procedural.geom_kernel import (
     Vec4d,
     make_clamped_uniform_knots,
 )
-from flint.procedural.ssi_solver import intersect_analytic_surfaces
+from flint.procedural.ssi_solver import (
+    SSI_CURVE_LINE,
+    intersect_analytic_surfaces,
+    intersect_parallel_cylinders_tangent,
+)
 
 
 def test_primitives_watertight() raises:
@@ -1851,6 +1863,292 @@ def test_coincident_cone_torus_nurbs_imprinting() raises:
     assert_true(err_tr < 0.015)
 
 
+def test_r7_grazing_tangent_ssi_and_cells_builder() raises:
+    print("[17/17] Testing Grazing Tangent SSI + N-Solid General Fuse & Cell Decomposition...")
+
+    # --- 17a: Grazing / Higher-Order Tangent SSI Detection ---
+    # 1. Parallel Cylinder-Cylinder external tangency (d == r1 + r2)
+    var c_ext1 = AnalyticSurf3D.make_cylinder(Vec3d(0.0, 0.0, 0.0), Vec3d(0.0, 0.0, 1.0), 0.5)
+    var c_ext2 = AnalyticSurf3D.make_cylinder(Vec3d(1.2, 0.0, 0.0), Vec3d(0.0, 0.0, 1.0), 0.7)
+    var r_cc_ext = intersect_analytic_surfaces(c_ext1, c_ext2, 1.0e-9)
+    assert_true(r_cc_ext.tangent)
+    assert_false(r_cc_ext.coincident)
+    assert_equal(len(r_cc_ext.curves), 1)
+    assert_equal(r_cc_ext.curves[0].kind, SSI_CURVE_LINE)
+    assert_true(len(r_cc_ext.curves[0].points) >= 2)
+    assert_true((r_cc_ext.tangency_point - Vec3d(0.5, 0.0, 0.0)).length() < 1.0e-12)
+    for k in range(len(r_cc_ext.curves[0].points)):
+        var pt = r_cc_ext.curves[0].points[k]
+        assert_true(c_ext1.distance_to_point(pt) < 1.0e-12)
+        assert_true(c_ext2.distance_to_point(pt) < 1.0e-12)
+    # Dedicated span helper check
+    var r_cc_span = intersect_parallel_cylinders_tangent(c_ext1, c_ext2, -2.0, 3.0, 1.0e-9)
+    assert_true(r_cc_span.tangent)
+    assert_equal(len(r_cc_span.curves), 1)
+    assert_true(abs(r_cc_span.curves[0].t_min - (-2.0)) < 1.0e-12)
+    assert_true(abs(r_cc_span.curves[0].t_max - 3.0) < 1.0e-12)
+
+    # 2. Parallel Cylinder-Cylinder internal tangency (d == |r1 - r2|, both orderings & anti-parallel axis)
+    var c_int_big = AnalyticSurf3D.make_cylinder(Vec3d(0.0, 0.0, 0.0), Vec3d(0.0, 0.0, 1.0), 1.0)
+    var c_int_sml = AnalyticSurf3D.make_cylinder(Vec3d(0.6, 0.0, 0.0), Vec3d(0.0, 0.0, -1.0), 0.4)
+    var r_cc_int = intersect_analytic_surfaces(c_int_big, c_int_sml, 1.0e-9)
+    assert_true(r_cc_int.tangent)
+    assert_equal(len(r_cc_int.curves), 1)
+    assert_equal(r_cc_int.curves[0].kind, SSI_CURVE_LINE)
+    assert_true((r_cc_int.tangency_point - Vec3d(1.0, 0.0, 0.0)).length() < 1.0e-12)
+    for k in range(5):
+        var pt = r_cc_int.curves[0].eval_point(Float64(k - 2) * 0.5)
+        assert_true(c_int_big.distance_to_point(pt) < 1.0e-12)
+        assert_true(c_int_sml.distance_to_point(pt) < 1.0e-12)
+    var r_cc_int_rev = intersect_analytic_surfaces(c_int_sml, c_int_big, 1.0e-9)
+    assert_true(r_cc_int_rev.tangent)
+    assert_true((r_cc_int_rev.tangency_point - Vec3d(1.0, 0.0, 0.0)).length() < 1.0e-12)
+
+    # 3. Tangent Plane-Cylinder (|dot(n, a)| < 1e-6, |signed_dist| == R)
+    var pl_tan = AnalyticSurf3D.make_plane(Vec3d(1.0, 0.0, 0.0), Vec3d(1.0, 0.0, 0.0))
+    var cyl_tan = AnalyticSurf3D.make_cylinder(Vec3d(1.5, 0.0, 0.0), Vec3d(0.0, 0.0, 1.0), 0.5)
+    var r_pc_tan = intersect_analytic_surfaces(pl_tan, cyl_tan, 1.0e-9)
+    assert_true(r_pc_tan.tangent)
+    assert_equal(len(r_pc_tan.curves), 1)
+    assert_equal(r_pc_tan.curves[0].kind, SSI_CURVE_LINE)
+    assert_true((r_pc_tan.tangency_point - Vec3d(1.0, 0.0, 0.0)).length() < 1.0e-12)
+    for k in range(5):
+        var pt = r_pc_tan.curves[0].eval_point(Float64(k - 2) * 0.5)
+        assert_true(pl_tan.distance_to_point(pt) < 1.0e-12)
+        assert_true(cyl_tan.distance_to_point(pt) < 1.0e-12)
+
+    # 4. Tangent Plane-Sphere (||d| - R| <= tol)
+    var sp_tan = AnalyticSurf3D.make_sphere(Vec3d(0.0, 0.0, 2.0), 1.0)
+    var pl_sp = AnalyticSurf3D.make_plane(Vec3d(0.0, 0.0, 1.0), Vec3d(0.0, 0.0, 1.0))
+    var r_ps_tan = intersect_analytic_surfaces(pl_sp, sp_tan, 1.0e-9)
+    assert_true(r_ps_tan.tangent)
+    assert_equal(len(r_ps_tan.curves), 0)
+    assert_equal(len(r_ps_tan.isolated_points), 1)
+    assert_true((r_ps_tan.tangency_point - Vec3d(0.0, 0.0, 1.0)).length() < 1.0e-12)
+    assert_true(pl_sp.distance_to_point(r_ps_tan.tangency_point) < 1.0e-12)
+    assert_true(sp_tan.distance_to_point(r_ps_tan.tangency_point) < 1.0e-12)
+
+    # 5. Tangent Sphere-Sphere (external & internal)
+    var sp_a = AnalyticSurf3D.make_sphere(Vec3d(0.0, 0.0, 0.0), 1.0)
+    var sp_ext = AnalyticSurf3D.make_sphere(Vec3d(1.7, 0.0, 0.0), 0.7)
+    var r_ss_ext = intersect_analytic_surfaces(sp_a, sp_ext, 1.0e-9)
+    assert_true(r_ss_ext.tangent)
+    assert_equal(len(r_ss_ext.curves), 0)
+    assert_equal(len(r_ss_ext.isolated_points), 1)
+    assert_true((r_ss_ext.tangency_point - Vec3d(1.0, 0.0, 0.0)).length() < 1.0e-12)
+
+    var sp_int = AnalyticSurf3D.make_sphere(Vec3d(0.4, 0.0, 0.0), 0.6)
+    var r_ss_int = intersect_analytic_surfaces(sp_a, sp_int, 1.0e-9)
+    assert_true(r_ss_int.tangent)
+    assert_equal(len(r_ss_int.curves), 0)
+    assert_equal(len(r_ss_int.isolated_points), 1)
+    assert_true((r_ss_int.tangency_point - Vec3d(1.0, 0.0, 0.0)).length() < 1.0e-12)
+
+    # Non-tangent transversal check -> tangent must remain False
+    var sp_trans = AnalyticSurf3D.make_sphere(Vec3d(1.0, 0.0, 0.0), 1.0)
+    assert_false(intersect_analytic_surfaces(sp_a, sp_trans, 1.0e-9).tangent)
+
+    # --- 17a-bool: Booleans on Externally Tangent Cylinders & Cylinder Tangent to Box ---
+    # Two externally tangent cylinders touching along seam line x = 0.5, y = 0, z in [0, 2]
+    var tc1 = make_trimmed_cylinder(Vec3d(0.0, 0.0, 0.0), Vec3d(0.0, 0.0, 1.0), 0.5, 2.0)
+    var tc2 = make_trimmed_cylinder(Vec3d(1.0, 0.0, 0.0), Vec3d(0.0, 0.0, 1.0), 0.5, 2.0)
+    var v_tc = GEOM_PI * 0.5 * 0.5 * 2.0
+
+    var res_tcu = brep_boolean_curved(tc1, tc2, BOOL_UNION)
+    var m_tcu = tessellate_trimmed_brep_watertight(res_tcu[0], 0.008)
+    var err_tcu = abs(m_tcu.volume - 2.0 * v_tc) / (2.0 * v_tc)
+    print(
+        "  17a Tangent Cyl1 U Cyl2 (X-seam): open=", m_tcu.open_edges,
+        " nm=", m_tcu.non_manifold_edges,
+        " V=", m_tcu.volume, " exact=", 2.0 * v_tc, " rel_err=", err_tcu,
+    )
+    assert_equal(m_tcu.open_edges, 0)
+    assert_equal(m_tcu.non_manifold_edges, 0)
+    assert_true(m_tcu.is_watertight)
+    assert_true(err_tcu < 0.005)
+
+    var res_tcs = brep_boolean_curved(tc1, tc2, BOOL_SUBTRACT)
+    var m_tcs = tessellate_trimmed_brep_watertight(res_tcs[0], 0.008)
+    var err_tcs = abs(m_tcs.volume - v_tc) / v_tc
+    print(
+        "  17a Tangent Cyl1 - Cyl2 (X-seam): open=", m_tcs.open_edges,
+        " nm=", m_tcs.non_manifold_edges,
+        " V=", m_tcs.volume, " exact=", v_tc, " rel_err=", err_tcs,
+    )
+    assert_equal(m_tcs.open_edges, 0)
+    assert_equal(m_tcs.non_manifold_edges, 0)
+    assert_true(m_tcs.is_watertight)
+    assert_true(err_tcs < 0.005)
+
+    # Externally tangent cylinders touching mid-wall along Y (y = 0.5, x = 0)
+    var tc_y = make_trimmed_cylinder(Vec3d(0.0, 1.0, 0.0), Vec3d(0.0, 0.0, 1.0), 0.5, 2.0)
+    var res_tcy = brep_boolean_curved(tc1, tc_y, BOOL_UNION)
+    var m_tcy = tessellate_trimmed_brep_watertight(res_tcy[0], 0.008)
+    var err_tcy = abs(m_tcy.volume - 2.0 * v_tc) / (2.0 * v_tc)
+    print(
+        "  17a Tangent Cyl1 U CylY (Y-wall): open=", m_tcy.open_edges,
+        " nm=", m_tcy.non_manifold_edges,
+        " V=", m_tcy.volume, " exact=", 2.0 * v_tc, " rel_err=", err_tcy,
+    )
+    assert_equal(m_tcy.open_edges, 0)
+    assert_equal(m_tcy.non_manifold_edges, 0)
+    assert_true(m_tcy.is_watertight)
+    assert_true(err_tcy < 0.005)
+
+    # Cylinder resting tangentially on Box x = +1 face
+    var t_box = make_trimmed_box(Vec3d(-1.0, -1.0, -1.0), Vec3d(1.0, 1.0, 1.0))
+    var t_cyl = make_trimmed_cylinder(Vec3d(1.5, 0.0, -1.0), Vec3d(0.0, 0.0, 1.0), 0.5, 2.0)
+    var res_tbu = brep_boolean_curved(t_box, t_cyl, BOOL_UNION)
+    var m_tbu = tessellate_trimmed_brep_watertight(res_tbu[0], 0.008)
+    var v_tbu_exact = 8.0 + v_tc
+    var err_tbu = abs(m_tbu.volume - v_tbu_exact) / v_tbu_exact
+    print(
+        "  17a Tangent Box U Cyl: open=", m_tbu.open_edges,
+        " nm=", m_tbu.non_manifold_edges,
+        " V=", m_tbu.volume, " exact=", v_tbu_exact, " rel_err=", err_tbu,
+    )
+    assert_equal(m_tbu.open_edges, 0)
+    assert_equal(m_tbu.non_manifold_edges, 0)
+    assert_true(m_tbu.is_watertight)
+    assert_true(err_tbu < 0.005)
+
+    var res_tbs = brep_boolean_curved(t_box, t_cyl, BOOL_SUBTRACT)
+    var m_tbs = tessellate_trimmed_brep_watertight(res_tbs[0], 0.008)
+    assert_equal(m_tbs.open_edges, 0)
+    assert_equal(m_tbs.non_manifold_edges, 0)
+    assert_true(m_tbs.is_watertight)
+    assert_true(abs(m_tbs.volume - 8.0) / 8.0 < 1.0e-5)
+
+    # Internally tangent cylinders: Cyl_big (r=1.0) & Cyl_small (r=0.5) touching along x = 1.0
+    var tc_big = make_trimmed_cylinder(Vec3d(0.0, 0.0, 0.0), Vec3d(0.0, 0.0, 1.0), 1.0, 2.0)
+    var tc_sml = make_trimmed_cylinder(Vec3d(0.5, 0.0, 0.0), Vec3d(0.0, 0.0, 1.0), 0.5, 2.0)
+    var v_big_exact = GEOM_PI * 1.0 * 1.0 * 2.0
+    var res_tiu = brep_boolean_curved(tc_big, tc_sml, BOOL_UNION)
+    var m_tiu = tessellate_trimmed_brep_watertight(res_tiu[0], 0.008)
+    var err_tiu = abs(m_tiu.volume - v_big_exact) / v_big_exact
+    print(
+        "  17a Internal Tangent CylBig U CylSml: open=", m_tiu.open_edges,
+        " nm=", m_tiu.non_manifold_edges,
+        " V=", m_tiu.volume, " exact=", v_big_exact, " rel_err=", err_tiu,
+    )
+    assert_equal(m_tiu.open_edges, 0)
+    assert_equal(m_tiu.non_manifold_edges, 0)
+    assert_true(m_tiu.is_watertight)
+    assert_true(err_tiu < 0.005)
+
+    var res_tii = brep_boolean_curved(tc_big, tc_sml, BOOL_INTERSECT)
+    var m_tii = tessellate_trimmed_brep_watertight(res_tii[0], 0.008)
+    var err_tii = abs(m_tii.volume - v_tc) / v_tc
+    print(
+        "  17a Internal Tangent CylBig n CylSml: open=", m_tii.open_edges,
+        " nm=", m_tii.non_manifold_edges,
+        " V=", m_tii.volume, " exact=", v_tc, " rel_err=", err_tii,
+    )
+    assert_equal(m_tii.open_edges, 0)
+    assert_equal(m_tii.non_manifold_edges, 0)
+    assert_true(m_tii.is_watertight)
+    assert_true(err_tii < 0.005)
+
+    # --- 17b: N-Solid General Fuse & Cell Decomposition (`brep_cells_builder_v6`) ---
+    # 3 mutually intersecting mixed planar + curved solids (Box_A, Box_B, Cyl_C)
+    # producing all 7 non-empty Venn diagram regions: 001, 010, 011, 100, 101, 110, 111
+    var box_a = make_trimmed_box(Vec3d(-1.0, -1.0, -1.0), Vec3d(0.5, 0.5, 0.5))
+    var box_b = make_trimmed_box(Vec3d(-0.5, -0.5, -0.5), Vec3d(1.0, 1.0, 1.0))
+    var r_c = 0.35
+    var cyl_c = make_trimmed_cylinder(Vec3d(0.0, 0.0, -0.8), Vec3d(0.0, 0.0, 1.0), r_c, 2.1)
+
+    var inputs = List[TrimmedBRepSolid]()
+    inputs.append(box_a^)
+    inputs.append(box_b^)
+    inputs.append(cyl_c^)
+
+    var cb_res = brep_cells_builder_v6(inputs, True)
+    print(
+        "  17b CellsBuilder(Box_A, Box_B, Cyl_C): ok=", cb_res.ok,
+        " used_gpu=", cb_res.used_gpu,
+        " n_cells=", len(cb_res.cells),
+        " total_V=", cb_res.total_volume,
+    )
+    assert_true(cb_res.ok)
+    assert_true(cb_res.used_gpu)
+    assert_equal(cb_res.n_inputs, 3)
+    assert_equal(len(cb_res.cells), 7)
+
+    var disk_c = GEOM_PI * r_c * r_c
+    var v_a_exact = 3.375
+    var v_b_exact = 3.375
+    var v_c_exact = 2.1 * disk_c
+    var v_union_exact = 5.75 + 0.3 * disk_c
+    var v_inter_exact = 1.0 * disk_c
+    var v_xor_exact = 4.75 + 0.5 * disk_c
+    var v_ab_only_exact = 1.0 - 1.0 * disk_c
+
+    var seen_mask = List[Int](length=8, fill=0)
+    var sum_v = Array[Float64, 3](fill=0.0)
+    var sum_all: Float64 = 0.0
+    for i in range(len(cb_res.cells)):
+        var cell = cb_res.cells[i].copy()
+        var m = Int(cell.membership_mask)
+        print(
+            "    cell[", i, "] mask=", m,
+            " open=", cell.open_edges,
+            " nm=", cell.non_manifold_edges,
+            " V=", cell.volume,
+        )
+        assert_true(m >= 1 and m <= 7)
+        seen_mask[m] += 1
+        assert_equal(cell.open_edges, 0)
+        assert_equal(cell.non_manifold_edges, 0)
+        assert_true(cell.volume > 1.0e-9)
+        sum_all += cell.volume
+        for k in range(3):
+            if (cell.membership_mask & (UInt64(1) << UInt64(k))) != UInt64(0):
+                sum_v[k] += cell.volume
+
+    for m in range(1, 8):
+        assert_equal(seen_mask[m], 1)
+
+    var err_union = abs(sum_all - v_union_exact) / v_union_exact
+    var err_a = abs(sum_v[0] - v_a_exact) / v_a_exact
+    var err_b = abs(sum_v[1] - v_b_exact) / v_b_exact
+    var err_c = abs(sum_v[2] - v_c_exact) / v_c_exact
+    print(
+        "  17b Inclusion-Exclusion: err_U=", err_union,
+        " err_A=", err_a, " err_B=", err_b, " err_C=", err_c,
+    )
+    assert_true(err_union < 0.005)
+    assert_true(err_a < 0.005)
+    assert_true(err_b < 0.005)
+    assert_true(err_c < 0.005)
+
+    # Verify O(1) cell-selection helpers
+    var sel_u = cells_select_union(cb_res)
+    assert_equal(len(sel_u), 7)
+    var vol_sel_u = cells_total_volume(sel_u)
+    assert_true(abs(vol_sel_u - v_union_exact) / v_union_exact < 0.005)
+
+    var sel_i = cells_select_intersection(cb_res)
+    assert_equal(len(sel_i), 1)
+    var vol_sel_i = cells_total_volume(sel_i)
+    assert_true(abs(vol_sel_i - v_inter_exact) / v_inter_exact < 0.005)
+
+    var sel_x = cells_select_xor(cb_res)
+    assert_equal(len(sel_x), 4)
+    var vol_sel_x = cells_total_volume(sel_x)
+    assert_true(abs(vol_sel_x - v_xor_exact) / v_xor_exact < 0.005)
+
+    var sel_011 = cells_select_by_mask(cb_res, UInt64(0b011))
+    assert_equal(len(sel_011), 1)
+    var vol_sel_011 = cells_total_volume(sel_011)
+    assert_true(abs(vol_sel_011 - v_ab_only_exact) / v_ab_only_exact < 0.005)
+    print(
+        "  17b Selections: V(U)=", vol_sel_u,
+        " V(n)=", vol_sel_i,
+        " V(XOR)=", vol_sel_x,
+        " V(011)=", vol_sel_011,
+    )
+
+
 def main() raises:
     test_primitives_watertight()
     test_box_minus_cylinder()
@@ -1868,4 +2166,5 @@ def main() raises:
     test_multishell_void_cavity()
     test_r5_sweep_hardening_closed_oring_and_1edge_imprint()
     test_coincident_cone_torus_nurbs_imprinting()
-    print("ALL 16 UNIFIED CURVED B-REP BOOLEAN & WATERTIGHT CDT TESTS PASSED!")
+    test_r7_grazing_tangent_ssi_and_cells_builder()
+    print("ALL 17 UNIFIED CURVED B-REP BOOLEAN & WATERTIGHT CDT TESTS PASSED!")

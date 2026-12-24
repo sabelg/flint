@@ -64,6 +64,10 @@ SUPPORTED_NATIVE_OPS = (
     "shells-demo",
     "step-assembly",
     "curved-hlr",
+    "cells-demo",
+    "var-fillet-demo",
+    "plate-fill-demo",
+    "iges-pmi-demo",
 )
 
 CONTACT_NAMES = ("INTERSECTING", "CONTACT", "NEAR_GAP", "DISJOINT")
@@ -131,7 +135,7 @@ MCP_TOOLS = [
                 "y_cut": {"type": "number", "minimum": 0.05, "maximum": 0.95, "description": "Optional normalized Y section height (0.05..0.95)."},
                 "step_path": {"type": "string", "description": "Optional path to an ISO 10303-21 .step/.stp file to inspect."},
                 "step_text": {"type": "string", "description": "Optional raw ISO 10303-21 Part-21 STEP text to inspect."},
-                "native_op": {"type": "string", "enum": list(SUPPORTED_NATIVE_OPS), "description": "Optional native Pure-Mojo `build/flint-cad-v6` kernel op (all 16 CLI commands) to execute directly."},
+                "native_op": {"type": "string", "enum": list(SUPPORTED_NATIVE_OPS), "description": "Optional native Pure-Mojo `build/flint-cad-v6` kernel op (all 20 CLI commands) to execute directly."},
             },
         },
     },
@@ -1959,7 +1963,7 @@ class FlintCadMcpServer:
         step_text = args.get("step_text")
         if native_op is not None and str(native_op).strip():
             op_name = str(native_op).strip()
-            extra = str(step_path).strip() if (op_name in ("step-import", "step-assembly") and step_path is not None) else None
+            extra = str(step_path).strip() if (op_name in ("step-import", "step-assembly", "iges-pmi-demo") and step_path is not None) else None
             return _run_native_cad_v6(op_name, extra_arg=extra)
         if step_path is not None and str(step_path).strip():
             p = Path(str(step_path))
@@ -2509,7 +2513,11 @@ def run_self_test() -> int:
         assert nat_info.get("result", {}).get("module_count") == 14
         nat_assy = _call_mcp_tool(srv, 337, "inspect", {"native_op": "step-assembly"})
         assert nat_assy["ok"] is True and nat_assy.get("result", {}).get("watertight_bodies") == 2
-        print(f"[PASS] Preset 9 T-Pipe+RMF (parts 1->4, tris={ev_p9_s4['tris']}) + native build/flint-cad-v6 bridge (info={nat_info['elapsed_ms']}ms, step-assembly={nat_assy['elapsed_ms']}ms)")
+        nat_cells = _call_mcp_tool(srv, 338, "inspect", {"native_op": "cells-demo"})
+        assert nat_cells["ok"] is True and nat_cells.get("result", {}).get("cells") == 7
+        nat_iges = _call_mcp_tool(srv, 339, "inspect", {"native_op": "iges-pmi-demo"})
+        assert nat_iges["ok"] is True and nat_iges.get("result", {}).get("pmi_tols") == 2 and nat_iges.get("result", {}).get("bezier_vis", 0) > 0
+        print(f"[PASS] Preset 9 T-Pipe+RMF (parts 1->4, tris={ev_p9_s4['tris']}) + native 20-cmd bridge (info={nat_info['elapsed_ms']}ms, cells={nat_cells['elapsed_ms']}ms, iges-pmi={nat_iges['elapsed_ms']}ms)")
     else:
         print(f"[PASS] Preset 9 T-Pipe+RMF (parts 1->4, tris={ev_p9_s4['tris']}; native binary not prebuilt)")
 

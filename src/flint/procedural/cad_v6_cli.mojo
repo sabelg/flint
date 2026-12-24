@@ -26,8 +26,12 @@ from flint.platform.os import read_bytes
 from flint.procedural.brep import BRepFace, NurbsSurface, Vec3d, brep_box
 from flint.procedural.brep_boolean_v6 import (
     BOOL_SUBTRACT,
+    TrimmedBRepSolid,
     analyze_trimmed_solid_shells,
     brep_boolean_curved,
+    brep_cells_builder_v6,
+    cells_select_intersection,
+    cells_select_xor,
     make_trimmed_box,
     make_trimmed_cylinder,
     make_trimmed_pipe_helix,
@@ -55,7 +59,9 @@ from flint.procedural.fillet_rolling_ball import (
     RadiusLaw,
     SpineCurve,
     build_fillet_g2_nurbs,
+    draft_trimmed_solid_v6,
     fillet_trimmed_edge_v6,
+    fillet_trimmed_edge_variable_v6,
     march_rolling_ball_fillet,
     measure_continuity_g0_g1_g2,
 )
@@ -72,6 +78,7 @@ from flint.procedural.geom_kernel import (
     make_clamped_uniform_knots,
 )
 from flint.procedural.gregory_blend import (
+    fill_n_sided_plate_energy_v6,
     shell_trimmed_solid_v6,
     solve_spherical_three_corner,
 )
@@ -79,16 +86,20 @@ from flint.procedural.hlr_shapefix import (
     compute_curved_hlr_v6,
     compute_hlr_projection,
     export_hlr_svg,
+    hlr_curved_export_svg_bezier,
+    iges_import_v6,
     import_commercial_step_assembly_v6,
     import_commercial_step_v6,
     make_hlr_hollow_plate,
     shapefix_heal_solid,
+    step_import_pmi_v6,
 )
 from flint.procedural.ssi_solver import intersect_analytic_surfaces
 from flint.procedural.step_ap242 import (
     AP242_PMI_DATUM,
     AP242_PMI_DIMENSIONAL_SIZE,
     AP242_PMI_FLATNESS,
+    AP242_PMI_POSITION,
     AP242_SURF_NURBS,
     AP242_SURF_PLANE,
     Ap242Color,
@@ -1406,8 +1417,252 @@ def _cmd_curved_hlr() raises -> String:
     )
 
 
+def _pad80_iges(content: String, sec: String, seq: Int) -> String:
+    var out = content
+    while out.byte_length() < 72:
+        out += " "
+    var s_num = String(seq)
+    var pad = String("")
+    while pad.byte_length() + s_num.byte_length() < 7:
+        pad += " "
+    return out + sec + pad + s_num + "\n"
+
+
+def _cmd_cells_demo() raises -> String:
+    """N-solid single-pass CellsBuilder (3 mutually overlapping planar+curved solids -> 7 watertight cells)."""
+    var solids = List[TrimmedBRepSolid]()
+    solids.append(make_trimmed_box(Vec3d(0.0, 0.0, 0.0), Vec3d(2.0, 2.0, 1.0)))
+    solids.append(make_trimmed_box(Vec3d(1.0, 0.5, 0.0), Vec3d(3.0, 2.5, 1.0)))
+    solids.append(make_trimmed_cylinder(Vec3d(1.5, 2.0, 0.0), Vec3d(0.0, 0.0, 1.0), 0.75, 1.0))
+    var res = brep_cells_builder_v6(solids, use_gpu=True)
+    var inter = cells_select_intersection(res)
+    var xor_cells = cells_select_xor(res)
+    var max_open = 0
+    var max_nm = 0
+    for i in range(len(res.cells)):
+        if res.cells[i].open_edges > max_open:
+            max_open = res.cells[i].open_edges
+        if res.cells[i].non_manifold_edges > max_nm:
+            max_nm = res.cells[i].non_manifold_edges
+    var ok = (
+        res.ok
+        and len(res.cells) == 7
+        and len(inter) == 1
+        and len(xor_cells) == 4
+        and max_open == 0
+        and max_nm == 0
+        and res.total_volume > 5.0
+    )
+    var errors = 0 if ok else 1
+    return (
+        '{"command": "cells-demo", "n_inputs": '
+        + String(res.n_inputs)
+        + ', "cells": '
+        + String(len(res.cells))
+        + ', "inter_cells": '
+        + String(len(inter))
+        + ', "xor_cells": '
+        + String(len(xor_cells))
+        + ', "used_gpu": '
+        + _json_bool(res.used_gpu)
+        + ', "open_edges": '
+        + String(max_open)
+        + ', "non_manifold": '
+        + String(max_nm)
+        + ', "total_volume": '
+        + _json_f64(res.total_volume)
+        + ', "errors": '
+        + String(errors)
+        + ', "ok": '
+        + _json_bool(ok)
+        + "}"
+    )
+
+
+def _cmd_var_fillet_demo() raises -> String:
+    """Variable-radius rolling-ball fillet (r: 0.15->0.35) + 5 deg parting-line B-Rep draft on Cylinder->Cone."""
+    var box = make_trimmed_box(Vec3d(0.0, 0.0, 0.0), Vec3d(2.0, 2.0, 2.0))
+    var vf = fillet_trimmed_edge_variable_v6(box, 1, 3, 0.15, 0.35, use_gpu=True)
+    var cyl = make_trimmed_cylinder(Vec3d(0.0, 0.0, 0.0), Vec3d(0.0, 0.0, 1.0), 1.0, 2.0)
+    var dr = draft_trimmed_solid_v6(cyl, Vec3(0.0, 0.0, 1.0), Vec3(0.0, 0.0, 0.0), 5.0)
+    var ok = (
+        vf.success
+        and vf.open_edges == 0
+        and vf.non_manifold == 0
+        and dr.success
+        and dr.open_edges == 0
+        and dr.non_manifold_edges == 0
+        and dr.drafted_faces >= 1
+    )
+    var errors = 0 if ok else 1
+    return (
+        '{"command": "var-fillet-demo", "used_gpu": '
+        + _json_bool(vf.used_gpu)
+        + ', "fillet_vol": '
+        + _json_f64(vf.volume)
+        + ', "fillet_open": '
+        + String(vf.open_edges)
+        + ', "draft_faces": '
+        + String(dr.drafted_faces)
+        + ', "draft_vol": '
+        + _json_f64(dr.volume)
+        + ', "draft_open": '
+        + String(dr.open_edges)
+        + ', "errors": '
+        + String(errors)
+        + ', "ok": '
+        + _json_bool(ok)
+        + "}"
+    )
+
+
+def _cmd_plate_fill_demo() raises -> String:
+    """Variational biharmonic thin-plate energy 5-sided Class-A hole fill (BRepFill_Filling parity)."""
+    var b_pts = List[List[Vec3]]()
+    var b_nrms = List[List[Vec3]]()
+    var n_sides = 5
+    var seg_samples = 6
+    for s in range(n_sides):
+        var a0 = 2.0 * _CLI_PI * Float64(s) / Float64(n_sides)
+        var a1 = 2.0 * _CLI_PI * Float64(s + 1) / Float64(n_sides)
+        var p0x = cos(a0); var p0y = sin(a0)
+        var p1x = cos(a1); var p1y = sin(a1)
+        var edge_pts = List[Vec3]()
+        var edge_nrm = List[Vec3]()
+        for k in range(seg_samples):
+            var t = Float64(k) / Float64(seg_samples - 1)
+            var x = p0x + (p1x - p0x) * t
+            var y = p0y + (p1y - p0y) * t
+            var z = 0.12 * (x * x - y * y)
+            var nx = -0.24 * x
+            var ny = 0.24 * y
+            var nz = 1.0
+            var nl = sqrt(nx * nx + ny * ny + nz * nz)
+            edge_pts.append(Vec3(Float32(x), Float32(y), Float32(z)))
+            edge_nrm.append(Vec3(Float32(nx / nl), Float32(ny / nl), Float32(nz / nl)))
+        b_pts.append(edge_pts^)
+        b_nrms.append(edge_nrm^)
+    var inter = List[Vec3]()
+    inter.append(Vec3(0.0, 0.0, 0.18))
+    inter.append(Vec3(0.25, -0.15, 0.14))
+    var pf = fill_n_sided_plate_energy_v6(b_pts, b_nrms, inter)
+    var ok = (
+        pf.converged
+        and pf.n_sides == 5
+        and pf.max_g0_err < 1.0e-5
+        and pf.max_point_err < 1.0e-5
+        and pf.bending_energy < pf.baseline_energy
+    )
+    var errors = 0 if ok else 1
+    return (
+        '{"command": "plate-fill-demo", "n_sides": '
+        + String(pf.n_sides)
+        + ', "max_g0": '
+        + _json_f64(pf.max_g0_err)
+        + ', "max_g1_deg": '
+        + _json_f64(pf.max_g1_deg)
+        + ', "max_pt_err": '
+        + _json_f64(pf.max_point_err)
+        + ', "e_plate": '
+        + _json_f64(pf.bending_energy)
+        + ', "e_base": '
+        + _json_f64(pf.baseline_energy)
+        + ', "errors": '
+        + String(errors)
+        + ', "ok": '
+        + _json_bool(ok)
+        + "}"
+    )
+
+
+def _cmd_iges_pmi_demo(extra_arg: String = "") raises -> String:
+    """Legacy 80-col IGES 5.3 import + semantic STEP AP242 GD&T PMI round-trip + SVG Cubic Bezier curved HLR."""
+    var iges_src = String("builtin")
+    var iges_txt = String("")
+    if extra_arg.byte_length() > 0:
+        iges_src = extra_arg
+        var raw_b = read_bytes(extra_arg)
+        if len(raw_b) == 0:
+            return (
+                '{"command": "iges-pmi-demo", "source": '
+                + json_quote(extra_arg)
+                + ', "error": "file_read_failed", "errors": 1, "ok": false}'
+            )
+        var s_buf = String("")
+        for i in range(len(raw_b)):
+            s_buf += chr(Int(raw_b[i]))
+        iges_txt = s_buf
+    else:
+        iges_txt += _pad80_iges("FLINT V6 IGES 5.3 DEMO (INCH UNIT + LINE + ARC)", "S", 1)
+        iges_txt += _pad80_iges("1H,,1H;,6HFLINT6,8Hdemo.igs,5HFLINT,5H1.3.0,32,38,6,308,15,", "G", 1)
+        iges_txt += _pad80_iges("6HFLINT6,1.0,1,2HIN,1,0.01,15H20261224.084000,1.0E-7,100.0,", "G", 2)
+        iges_txt += _pad80_iges("5HFLINT,5HFLINT,11,0,15H20261224.084000;", "G", 3)
+        iges_txt += _pad80_iges("     110       1       0       0       0       0       0       000000000", "D", 1)
+        iges_txt += _pad80_iges("     110       0       0       1       0                         LINE01", "D", 2)
+        iges_txt += _pad80_iges("     100       2       0       0       0       0       0       000000000", "D", 3)
+        iges_txt += _pad80_iges("     100       0       0       1       0                          ARC01", "D", 4)
+        iges_txt += _pad80_iges("110,0.0,0.0,0.0,2.0,0.0,0.0;                                           1", "P", 1)
+        iges_txt += _pad80_iges("100,0.0,0.0,0.0,1.0,0.0,0.0,1.0;                                       3", "P", 2)
+        iges_txt += _pad80_iges("S      1G      3D      4P      2", "T", 1)
+    var iges = iges_import_v6(iges_txt)
+
+    # Round-trip semantic AP242 GD&T PMI
+    var rt_box = make_trimmed_box(Vec3d(0.0, 0.0, 0.0), Vec3d(0.08, 0.05, 0.03))
+    var ap_m = trimmed_brep_to_ap242(rt_box, "FlintPmiDemo")
+    ap_m.pmis.append(Ap242Pmi(AP242_PMI_DATUM, "A", "Face0", 0.0, "A"))
+    ap_m.pmis.append(Ap242Pmi(AP242_PMI_DIMENSIONAL_SIZE, "BlockLen", "Face0", 80.0, ""))
+    ap_m.pmis.append(Ap242Pmi(AP242_PMI_FLATNESS, "FaceFlat", "Face0", 0.05, ""))
+    ap_m.pmis.append(Ap242Pmi(AP242_PMI_POSITION, "PinPos", "Face1", 0.12, "A"))
+    var pmi = step_import_pmi_v6(export_ap242_step(ap_m))
+
+    # Exact SVG Cubic Bezier Curved HLR on Box - Cylinder
+    var b_box = make_trimmed_box(Vec3d(-1.0, -1.0, -0.5), Vec3d(1.0, 1.0, 0.5))
+    var b_cyl = make_trimmed_cylinder(Vec3d(0.0, 0.0, -0.7), Vec3d(0.0, 0.0, 1.0), 0.45, 1.4)
+    var bored_tup = brep_boolean_curved(b_box, b_cyl, BOOL_SUBTRACT)
+    var hlr = compute_curved_hlr_v6(bored_tup[0], Vec3(1.0, 0.85, 1.0), "FLINT BEZIER HLR")
+    var bez = hlr_curved_export_svg_bezier(hlr, "FLINT BEZIER HLR")
+
+    var ok = (
+        iges.ok
+        and iges.entity_count >= 1
+        and pmi.ok
+        and len(pmi.datums) >= 1
+        and len(pmi.dimensions) >= 1
+        and len(pmi.tolerances) >= 2
+        and bez.visible_cubics > 0
+        and bez.hidden_cubics > 0
+        and bez.max_fit_error < 1.0e-3
+    )
+    var errors = 0 if ok else 1
+    return (
+        '{"command": "iges-pmi-demo", "source": '
+        + json_quote(iges_src)
+        + ', "iges_unit": '
+        + json_quote(iges.unit_name)
+        + ', "iges_entities": '
+        + String(iges.entity_count)
+        + ', "pmi_datums": '
+        + String(len(pmi.datums))
+        + ', "pmi_dims": '
+        + String(len(pmi.dimensions))
+        + ', "pmi_tols": '
+        + String(len(pmi.tolerances))
+        + ', "bezier_vis": '
+        + String(bez.visible_cubics)
+        + ', "bezier_hid": '
+        + String(bez.hidden_cubics)
+        + ', "bezier_err": '
+        + _json_f64(bez.max_fit_error)
+        + ', "errors": '
+        + String(errors)
+        + ', "ok": '
+        + _json_bool(ok)
+        + "}"
+    )
+
+
 def cad_v6_supported_commands() -> List[String]:
-    """Return the canonical list of 16 supported Flint v6 CAD CLI subcommands."""
+    """Return the canonical list of 20 supported Flint v6 CAD CLI subcommands."""
     var cmds = List[String]()
     cmds.append("info")
     cmds.append("gcs-demo")
@@ -1425,6 +1680,10 @@ def cad_v6_supported_commands() -> List[String]:
     cmds.append("shells-demo")
     cmds.append("step-assembly")
     cmds.append("curved-hlr")
+    cmds.append("cells-demo")
+    cmds.append("var-fillet-demo")
+    cmds.append("plate-fill-demo")
+    cmds.append("iges-pmi-demo")
     return cmds^
 
 
@@ -1462,6 +1721,14 @@ def run_cad_v6_command(cmd: String, extra_arg: String = "") raises -> String:
         return _cmd_step_assembly(extra_arg)
     if cmd == "curved-hlr":
         return _cmd_curved_hlr()
+    if cmd == "cells-demo":
+        return _cmd_cells_demo()
+    if cmd == "var-fillet-demo":
+        return _cmd_var_fillet_demo()
+    if cmd == "plate-fill-demo":
+        return _cmd_plate_fill_demo()
+    if cmd == "iges-pmi-demo":
+        return _cmd_iges_pmi_demo(extra_arg)
     return (
         '{"command": '
         + json_quote(cmd)

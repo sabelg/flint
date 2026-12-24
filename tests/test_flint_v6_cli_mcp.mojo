@@ -37,7 +37,7 @@ def _assert_cmd_ok(cmd: String, json_out: String) raises:
 
 def test_cad_v6_cli_all_subcommands() raises:
     var cmds = cad_v6_supported_commands()
-    assert_equal(len(cmds), 16)
+    assert_equal(len(cmds), 20)
 
     # 1. info (all 14 v6 CAD modules)
     var info_json = run_cad_v6_command("info")
@@ -188,7 +188,41 @@ def test_cad_v6_cli_all_subcommands() raises:
     assert_true('"used_gpu":' in chlr_json)
     assert_true('"svg_bytes":' in chlr_json)
 
-    # 17. Unknown command fails cleanly
+    # 17. cells-demo (N-solid CellsBuilder 3-solid 7-cell Venn partition)
+    var cells_json = run_cad_v6_command("cells-demo")
+    _assert_cmd_ok("cells-demo", cells_json)
+    assert_true('"cells": 7' in cells_json)
+    assert_true('"inter_cells": 1' in cells_json)
+    assert_true('"xor_cells": 4' in cells_json)
+    assert_true('"open_edges": 0' in cells_json)
+
+    # 18. var-fillet-demo (variable-radius fillet + 5 deg Cylinder->Cone parting-line draft)
+    var vf_json = run_cad_v6_command("var-fillet-demo")
+    _assert_cmd_ok("var-fillet-demo", vf_json)
+    assert_true('"fillet_open": 0' in vf_json)
+    assert_true('"draft_open": 0' in vf_json)
+    assert_true('"draft_faces":' in vf_json)
+
+    # 19. plate-fill-demo (biharmonic plate-energy 5-sided Class-A hole fill)
+    var pf_json = run_cad_v6_command("plate-fill-demo")
+    _assert_cmd_ok("plate-fill-demo", pf_json)
+    assert_true('"n_sides": 5' in pf_json)
+    assert_true('"e_plate":' in pf_json)
+
+    # 20. iges-pmi-demo (IGES 5.3 + AP242 GD&T PMI round-trip + Bezier SVG HLR)
+    var ip_json = run_cad_v6_command("iges-pmi-demo")
+    _assert_cmd_ok("iges-pmi-demo", ip_json)
+    assert_true('"iges_unit": "INCH"' in ip_json)
+    assert_true('"pmi_tols": 2' in ip_json)
+    assert_true('"bezier_vis":' in ip_json)
+    assert_true('"bezier_hid":' in ip_json)
+
+    var ip_missing = run_cad_v6_command("iges-pmi-demo", "/nonexistent/flint_missing_v6.igs")
+    assert_true('"ok": false' in ip_missing)
+    assert_true('"errors": 1' in ip_missing)
+    print("[PASS] iges-pmi-demo (missing file) ->", ip_missing)
+
+    # 21. Unknown command fails cleanly
     var bad_json = run_cad_v6_command("nonexistent-subcmd")
     assert_true('"ok": false' in bad_json)
     assert_true('"errors": 1' in bad_json)

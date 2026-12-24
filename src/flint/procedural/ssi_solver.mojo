@@ -266,16 +266,22 @@ struct SSIResult(Copyable, Movable):
     var curves: List[SSICurve3D]
     var isolated_points: List[Vec3d]
     var coincident: Bool
+    var tangent: Bool
+    var tangency_point: Vec3d
 
     def __init__(out self):
         self.curves = List[SSICurve3D]()
         self.isolated_points = List[Vec3d]()
         self.coincident = False
+        self.tangent = False
+        self.tangency_point = Vec3d(0.0, 0.0, 0.0)
 
     def __init__(out self, *, copy: Self):
         self.curves = copy.curves.copy()
         self.isolated_points = copy.isolated_points.copy()
         self.coincident = copy.coincident
+        self.tangent = copy.tangent
+        self.tangency_point = copy.tangency_point
 
 
 def _make_line_ssi(origin: Vec3d, direction: Vec3d) -> SSICurve3D:
@@ -290,6 +296,37 @@ def _make_line_ssi(origin: Vec3d, direction: Vec3d) -> SSICurve3D:
     c.t_max = 10.0
     c.is_closed = False
     c.curve_3d = NurbsCurve3D.make_line(origin - d, origin + d)
+    return c^
+
+
+def _make_tangent_line_ssi(
+    origin: Vec3d,
+    direction: Vec3d,
+    t_min: Float64 = -10.0,
+    t_max: Float64 = 10.0,
+    n_samples: Int = 17,
+) -> SSICurve3D:
+    """Create an exact 3D tangent generator `SSI_CURVE_LINE` sampled over `[t_min, t_max]`."""
+    var c = SSICurve3D()
+    c.kind = SSI_CURVE_LINE
+    var d = vec3d_normalize(direction)
+    var ref_dir = Vec3d(0.0, 0.0, 1.0)
+    if abs(d.z) > 0.9:
+        ref_dir = Vec3d(1.0, 0.0, 0.0)
+    c.frame = Frame3d.from_origin_xz(origin, d, ref_dir)
+    var t0 = min(t_min, t_max)
+    var t1 = max(t_min, t_max)
+    if t1 - t0 <= 1.0e-12:
+        t0 = -1.0
+        t1 = 1.0
+    c.t_min = t0
+    c.t_max = t1
+    c.is_closed = False
+    c.curve_3d = NurbsCurve3D.make_line(origin + d * t0, origin + d * t1)
+    var ns = max(2, n_samples)
+    for k in range(ns):
+        var t = t0 + (t1 - t0) * (Float64(k) / Float64(ns - 1))
+        c.points.append(origin + d * t)
     return c^
 
 
@@ -462,7 +499,7 @@ def _ssi_plane_sphere(
     pl: AnalyticSurf3D, sp: AnalyticSurf3D, tol: Float64
 ) -> SSIResult:
     var res = SSIResult()
-    var n = pl.frame.z_dir
+    var n = vec3d_normalize(pl.frame.z_dir)
     var op = pl.frame.origin
     var cs = sp.frame.origin
     var R = sp.radius
@@ -470,7 +507,9 @@ def _ssi_plane_sphere(
     if abs(h) > R + tol:
         return res^
     var pc = cs - n * h
-    if abs(R - abs(h)) <= tol:
+    if abs(abs(h) - R) <= tol:
+        res.tangent = True
+        res.tangency_point = pc
         res.isolated_points.append(pc)
         return res^
     var r = sqrt(max(0.0, R * R - h * h))
@@ -496,10 +535,31 @@ def _ssi_sphere_sphere(
         return res^
 
     var e = diff * (1.0 / d)
+    # External tangency: |d - (r1 + r2)| <= tol
+    if abs(d - (r1 + r2)) <= tol:
+        var p_tan = c1 + e * (0.5 * (r1 + d - r2))
+        res.tangent = True
+        res.tangency_point = p_tan
+        res.isolated_points.append(p_tan)
+        return res^
+    # Internal tangency: |d - |r1 - r2|| <= tol
+    if abs(d - abs(r1 - r2)) <= tol:
+        var p_tan = (
+            c1 + e * (0.5 * (r1 + d + r2))
+            if r1 >= r2
+            else c1 - e * (0.5 * (r1 + r2 - d))
+        )
+        res.tangent = True
+        res.tangency_point = p_tan
+        res.isolated_points.append(p_tan)
+        return res^
+
     var x = (d * d + r1 * r1 - r2 * r2) / (2.0 * d)
     var r_sq = r1 * r1 - x * x
     var pc = c1 + e * x
     if r_sq <= tol * tol:
+        res.tangent = True
+        res.tangency_point = pc
         res.isolated_points.append(pc)
         return res^
     res.curves.append(_make_circle_ssi(pc, e, sqrt(max(0.0, r_sq))))
@@ -510,21 +570,24 @@ def _ssi_plane_cylinder(
     pl: AnalyticSurf3D, cyl: AnalyticSurf3D, tol: Float64
 ) -> SSIResult:
     var res = SSIResult()
-    var n = pl.frame.z_dir
+    var n = vec3d_normalize(pl.frame.z_dir)
     var op = pl.frame.origin
     var oc = cyl.frame.origin
-    var a = cyl.frame.z_dir
+    var a = vec3d_normalize(cyl.frame.z_dir)
     var R = cyl.radius
     var c = n.dot(a)
 
-    # Case 1: Plane parallel to cylinder axis -> 0, 1, or 2 parallel lines
-    if abs(c) <= tol:
+    # Case 1: Plane parallel to cylinder axis -> 0, 1 (tangent), or 2 parallel lines
+    var par_tol = max(1.0e-6, tol)
+    if abs(c) < par_tol:
         var h = n.dot(oc - op)
         if abs(h) > R + tol:
             return res^
         var q = oc - n * h
-        if abs(R - abs(h)) <= tol:
-            res.curves.append(_make_line_ssi(q, a))
+        if abs(abs(h) - R) <= tol:
+            res.tangent = True
+            res.tangency_point = q
+            res.curves.append(_make_tangent_line_ssi(q, a))
             return res^
         var w = sqrt(max(0.0, R * R - h * h))
         var u = vec3d_normalize(a.cross(n))
@@ -657,6 +720,8 @@ def _ssi_cylinder_sphere(
         if rc > rs + tol:
             return res^
         if abs(rc - rs) <= tol:
+            res.tangent = True
+            res.tangency_point = p0 + cyl.frame.x_dir * rc
             res.curves.append(_make_circle_ssi(p0, a, rc))
             return res^
         var h = sqrt(max(0.0, rs * rs - rc * rc))
@@ -673,7 +738,10 @@ def _ssi_cylinder_sphere(
     if d_max < -tol:
         return res^
     if abs(d_max) <= tol:
-        res.isolated_points.append(p0 + x1 * rc)
+        var p_tan = p0 + x1 * rc
+        res.tangent = True
+        res.tangency_point = p_tan
+        res.isolated_points.append(p_tan)
         return res^
 
     var n_pts = 96
@@ -727,41 +795,114 @@ def _ssi_cylinder_sphere(
     return res^
 
 
+def intersect_parallel_cylinders_tangent(
+    c1: AnalyticSurf3D,
+    c2: AnalyticSurf3D,
+    t_min: Float64 = -10.0,
+    t_max: Float64 = 10.0,
+    tol: Float64 = 1.0e-9,
+) -> SSIResult:
+    """Detect parallel cylinder-cylinder external/internal tangency & return exact generator line."""
+    var res = SSIResult()
+    if c1.kind != SURFACE_CYLINDER or c2.kind != SURFACE_CYLINDER:
+        return res^
+    var o1 = c1.frame.origin
+    var a1 = vec3d_normalize(c1.frame.z_dir)
+    var r1 = c1.radius
+    var o2 = c2.frame.origin
+    var a2 = vec3d_normalize(c2.frame.z_dir)
+    var r2 = c2.radius
+    if abs(a1.dot(a2)) <= 1.0 - 1.0e-6:
+        return res^
+    var dv = o2 - o1
+    var axial_offset = dv.dot(a1)
+    var v_perp = dv - a1 * axial_offset
+    var d = v_perp.length()
+    var eff_tol = max(tol, 1.0e-9)
+    if d <= eff_tol:
+        if abs(r1 - r2) <= eff_tol:
+            res.coincident = True
+        return res^
+    var e1 = v_perp * (1.0 / d)
+    var base = o1 + a1 * (0.5 * axial_offset)
+    if abs(d - (r1 + r2)) <= eff_tol:
+        var p_tan = base + e1 * (0.5 * (r1 + d - r2))
+        res.tangent = True
+        res.tangency_point = p_tan
+        res.curves.append(_make_tangent_line_ssi(p_tan, a1, t_min, t_max))
+        return res^
+    if abs(d - abs(r1 - r2)) <= eff_tol:
+        var p_tan = (
+            base + e1 * (0.5 * (r1 + d + r2))
+            if r1 >= r2
+            else base - e1 * (0.5 * (r1 + r2 - d))
+        )
+        res.tangent = True
+        res.tangency_point = p_tan
+        res.curves.append(_make_tangent_line_ssi(p_tan, a1, t_min, t_max))
+        return res^
+    return res^
+
+
 def _ssi_cylinder_cylinder(
     c1: AnalyticSurf3D, c2: AnalyticSurf3D, tol: Float64
 ) -> SSIResult:
-    """Closed-form Cylinder-Cylinder SSI: parallel lines, equal-radius dual ellipses, and
-    general skew / unequal-radius discriminant `Delta(theta) >= 0` Viviani branch solver.
+    """Closed-form Cylinder-Cylinder SSI: parallel lines, external/internal tangency, equal-radius
+    dual ellipses, and general skew / unequal-radius discriminant `Delta(theta) >= 0` solver.
     """
     var res = SSIResult()
     var o1 = c1.frame.origin
-    var a1 = c1.frame.z_dir
+    var a1 = vec3d_normalize(c1.frame.z_dir)
     var r1 = c1.radius
     var o2 = c2.frame.origin
-    var a2 = c2.frame.z_dir
+    var a2 = vec3d_normalize(c2.frame.z_dir)
     var r2 = c2.radius
 
     var c = a1.dot(a2)
     var cross = a1.cross(a2)
     var s = cross.length()
 
-    # Case 1: Parallel axes -> 0, 1, or 2 parallel lines (or coincident)
-    if s <= tol:
+    # Case 1: Parallel axes -> 0, 1 (external/internal tangent), or 2 parallel lines (or coincident)
+    if abs(c) > 1.0 - 1.0e-6 or s <= max(tol, 1.0e-6):
         var dv = o2 - o1
-        var v_perp = dv - a1 * dv.dot(a1)
+        var axial_offset = dv.dot(a1)
+        var v_perp = dv - a1 * axial_offset
         var d = v_perp.length()
-        if d <= tol:
-            if abs(r1 - r2) <= tol:
+        var eff_tol = max(tol, 1.0e-9)
+        if d <= eff_tol:
+            if abs(r1 - r2) <= eff_tol:
                 res.coincident = True
             return res^
-        if d > r1 + r2 + tol or d < abs(r1 - r2) - tol:
+        if d > r1 + r2 + eff_tol or d < abs(r1 - r2) - eff_tol:
             return res^
         var e1 = v_perp * (1.0 / d)
+        var base = o1 + a1 * (0.5 * axial_offset)
+        # External tangency: |d - (r1 + r2)| <= tol
+        if abs(d - (r1 + r2)) <= eff_tol:
+            var p_tan = base + e1 * (0.5 * (r1 + d - r2))
+            res.tangent = True
+            res.tangency_point = p_tan
+            res.curves.append(_make_tangent_line_ssi(p_tan, a1))
+            return res^
+        # Internal tangency: |d - |r1 - r2|| <= tol
+        if abs(d - abs(r1 - r2)) <= eff_tol:
+            var p_tan = (
+                base + e1 * (0.5 * (r1 + d + r2))
+                if r1 >= r2
+                else base - e1 * (0.5 * (r1 + r2 - d))
+            )
+            res.tangent = True
+            res.tangency_point = p_tan
+            res.curves.append(_make_tangent_line_ssi(p_tan, a1))
+            return res^
         var e2 = vec3d_normalize(a1.cross(e1))
         var x = (d * d + r1 * r1 - r2 * r2) / (2.0 * d)
         var y_sq = r1 * r1 - x * x
-        if y_sq <= tol * tol:
-            res.curves.append(_make_line_ssi(o1 + e1 * x, a1))
+        if y_sq <= eff_tol * eff_tol:
+            var p_tan = base + e1 * x
+            res.tangent = True
+            res.tangency_point = p_tan
+            res.curves.append(_make_tangent_line_ssi(p_tan, a1))
             return res^
         var y = sqrt(max(0.0, y_sq))
         res.curves.append(_make_line_ssi(o1 + e1 * x + e2 * y, a1))
@@ -871,8 +1012,10 @@ def _ssi_cylinder_cylinder(
     # Subcase 3d: Single bounded loop around theta = 0 (c_lo > -1, c_hi >= 1)
     if c_lo > -1.0 and c_hi >= 1.0 - 1.0e-7:
         if c_lo >= 1.0 - tol:
-            var z0 = 0.0
-            res.isolated_points.append(p1 + x1 * r1 + z1 * z0)
+            var pt = p1 + x1 * r1
+            res.tangent = True
+            res.tangency_point = pt
+            res.isolated_points.append(pt)
             return res^
         var t0 = acos(clamp_f64(c_lo, -1.0, 1.0))
         var pts = List[Vec3d]()
@@ -892,7 +1035,10 @@ def _ssi_cylinder_cylinder(
     # Subcase 3e: Single bounded loop around theta = pi (c_lo <= -1, c_hi < 1)
     if c_lo <= -1.0 + 1.0e-7 and c_hi < 1.0:
         if c_hi <= -1.0 + tol:
-            res.isolated_points.append(p1 - x1 * r1)
+            var pt = p1 - x1 * r1
+            res.tangent = True
+            res.tangency_point = pt
+            res.isolated_points.append(pt)
             return res^
         var t1_a = acos(clamp_f64(c_hi, -1.0, 1.0))
         var span_half = GEOM_PI - t1_a

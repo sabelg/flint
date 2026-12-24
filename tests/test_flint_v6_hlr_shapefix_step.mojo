@@ -64,13 +64,29 @@ from flint.procedural.hlr_shapefix import (
     HLR_EDGE_SILHOUETTE,
     HLR_HIDDEN,
     HLR_VISIBLE,
+    IgesImportResult,
+    StepPmiReport,
+    SvgBezierStats,
     compute_curved_hlr_v6,
     compute_hlr_projection,
     export_hlr_svg,
+    hlr_curved_export_svg_bezier,
+    hlr_project_trimmed_solid,
+    iges_import_v6,
     import_commercial_step_assembly_v6,
     import_commercial_step_v6,
     make_hlr_hollow_plate,
     shapefix_heal_solid,
+    step_import_pmi_v6,
+)
+from flint.procedural.step_ap242 import (
+    AP242_PMI_DATUM,
+    AP242_PMI_DIMENSIONAL_SIZE,
+    AP242_PMI_FLATNESS,
+    AP242_PMI_POSITION,
+    Ap242Pmi,
+    export_ap242_step,
+    trimmed_brep_to_ap242,
 )
 
 
@@ -2401,6 +2417,529 @@ def test_step_exotic_surfaces_mapped_item_and_mixed_units() raises:
     )
 
 
+# ============================================================================
+# Test 11: R7-C Final Long-Tail — Cubic Bezier Curved HLR SVG, Semantic AP242
+#          GD&T PMI Importer, and Strict 80-Column IGES 5.3 B-Rep/NURBS Importer
+# ============================================================================
+
+
+def _iges_pad_right(s: String, width: Int) -> String:
+    var res = s
+    if res.byte_length() > width:
+        return String(res[byte=0:width])
+    while res.byte_length() < width:
+        res += " "
+    return res^
+
+
+def _iges_pad_left(s: String, width: Int) -> String:
+    var n = s.byte_length()
+    if n >= width:
+        return String(s[byte=n - width:n])
+    var pad = String("")
+    for _ in range(width - n):
+        pad += " "
+    return pad + s
+
+
+struct _Iges80Builder(Copyable, Movable):
+    var s_lines: List[String]
+    var g_lines: List[String]
+    var d_lines: List[String]
+    var p_lines: List[String]
+
+    def __init__(out self):
+        self.s_lines = List[String]()
+        self.g_lines = List[String]()
+        self.d_lines = List[String]()
+        self.p_lines = List[String]()
+
+    def __init__(out self, *, copy: Self):
+        self.s_lines = copy.s_lines.copy()
+        self.g_lines = copy.g_lines.copy()
+        self.d_lines = copy.d_lines.copy()
+        self.p_lines = copy.p_lines.copy()
+
+    def add_start(mut self, text: String):
+        var seq = len(self.s_lines) + 1
+        self.s_lines.append(_iges_pad_right(text, 72) + "S" + _iges_pad_left(String(seq), 7))
+
+    def add_global(mut self, raw_global: String):
+        var n = raw_global.byte_length()
+        var pos = 0
+        while pos < n:
+            var end = min(pos + 72, n)
+            var chunk = String(raw_global[byte=pos:end])
+            var seq = len(self.g_lines) + 1
+            self.g_lines.append(_iges_pad_right(chunk, 72) + "G" + _iges_pad_left(String(seq), 7))
+            pos = end
+
+    def add_entity(
+        mut self,
+        etype: Int,
+        params_str: String,
+        xform_de: Int = 0,
+        status: String = "00000000",
+        label: String = "",
+    ) -> Int:
+        var de_seq = len(self.d_lines) + 1
+        var p_start = len(self.p_lines) + 1
+        var full_p = params_str + ";"
+        var pn = full_p.byte_length()
+        var pos = 0
+        var p_cnt = 0
+        while pos < pn:
+            var end = min(pos + 64, pn)
+            var chunk = String(full_p[byte=pos:end])
+            var pseq = len(self.p_lines) + 1
+            self.p_lines.append(
+                _iges_pad_right(chunk, 64)
+                + _iges_pad_left(String(de_seq), 8)
+                + "P"
+                + _iges_pad_left(String(pseq), 7)
+            )
+            p_cnt += 1
+            pos = end
+
+        var d1 = (
+            _iges_pad_left(String(etype), 8)
+            + _iges_pad_left(String(p_start), 8)
+            + _iges_pad_left("0", 8)
+            + _iges_pad_left("0", 8)
+            + _iges_pad_left("0", 8)
+            + _iges_pad_left("0", 8)
+            + _iges_pad_left(String(xform_de), 8)
+            + _iges_pad_left("0", 8)
+            + _iges_pad_left(status, 8)
+            + "D"
+            + _iges_pad_left(String(de_seq), 7)
+        )
+        var d2 = (
+            _iges_pad_left(String(etype), 8)
+            + _iges_pad_left("0", 8)
+            + _iges_pad_left("0", 8)
+            + _iges_pad_left(String(p_cnt), 8)
+            + _iges_pad_left("0", 8)
+            + _iges_pad_left("0", 8)
+            + _iges_pad_left("0", 8)
+            + _iges_pad_right(label, 8)
+            + _iges_pad_left("0", 8)
+            + "D"
+            + _iges_pad_left(String(de_seq + 1), 7)
+        )
+        self.d_lines.append(d1^)
+        self.d_lines.append(d2^)
+        return de_seq
+
+    def finish(self) -> String:
+        var doc = String("")
+        for i in range(len(self.s_lines)):
+            doc += self.s_lines[i] + "\n"
+        for i in range(len(self.g_lines)):
+            doc += self.g_lines[i] + "\n"
+        for i in range(len(self.d_lines)):
+            doc += self.d_lines[i] + "\n"
+        for i in range(len(self.p_lines)):
+            doc += self.p_lines[i] + "\n"
+        var term = (
+            "S" + _iges_pad_left(String(len(self.s_lines)), 7)
+            + "G" + _iges_pad_left(String(len(self.g_lines)), 7)
+            + "D" + _iges_pad_left(String(len(self.d_lines)), 7)
+            + "P" + _iges_pad_left(String(len(self.p_lines)), 7)
+        )
+        doc += _iges_pad_right(term, 72) + "T" + _iges_pad_left("1", 7) + "\n"
+        return doc^
+
+
+def _iges_emit_bilinear_patch(
+    mut b: _Iges80Builder,
+    p00: Vec3d,
+    p10: Vec3d,
+    p01: Vec3d,
+    p11: Vec3d,
+    label: String,
+) -> Int:
+    """Emit IGES 128 bilinear (deg 1x1) patch with U-fastest ordering: P(0,0), P(1,0), P(0,1), P(1,1)."""
+    var pstr = (
+        "128,1,1,1,1,0,0,1,0,0,"
+        + "0.0,0.0,1.0,1.0,0.0,0.0,1.0,1.0,"
+        + "1.0,1.0,1.0,1.0,"
+        + String(p00.x) + "," + String(p00.y) + "," + String(p00.z) + ","
+        + String(p10.x) + "," + String(p10.y) + "," + String(p10.z) + ","
+        + String(p01.x) + "," + String(p01.y) + "," + String(p01.z) + ","
+        + String(p11.x) + "," + String(p11.y) + "," + String(p11.z) + ","
+        + "0.0,1.0,0.0,1.0"
+    )
+    var s_de = b.add_entity(128, pstr, 0, "00000000", label)
+    # 144 Trimmed Surface using natural domain boundary (N1=0, N2=0, PTO=0)
+    var t_de = b.add_entity(144, "144," + String(s_de) + ",0,0,0", 0, "00000000", "T_" + label)
+    return t_de
+
+
+def test_r7c_bezier_svg_pmi_and_iges53() raises:
+    # ------------------------------------------------------------------
+    # 11a. Exact 2D SVG Cubic Bezier Curved HLR Export
+    # ------------------------------------------------------------------
+    var box = make_trimmed_box(Vec3d(-1.0, -1.0, -0.5), Vec3d(1.0, 1.0, 0.5))
+    var cyl = make_trimmed_cylinder(Vec3d(0.0, 0.0, -1.0), Vec3d(0.0, 0.0, 1.0), 0.45, 2.0)
+    var bored = brep_boolean_curved(box, cyl, BOOL_SUBTRACT)[0].copy()
+
+    var hlr_bc = hlr_project_trimmed_solid(bored, Vec3(1.0, 0.85, 1.0), "BOX-CYL BEZIER")
+    var bez_bc: SvgBezierStats = hlr_curved_export_svg_bezier(hlr_bc, "BOX-CYL BEZIER")
+    assert_true(bez_bc.visible_cubics > 0)
+    assert_true(bez_bc.hidden_cubics > 0)
+    assert_true(bez_bc.max_fit_error < 1.0e-3)
+    assert_true(bez_bc.svg.find("<path").or_else(-1) >= 0)
+    assert_true(bez_bc.svg.find(" C ").or_else(-1) >= 0)
+    assert_true(bez_bc.svg.find("stroke-dasharray").or_else(-1) >= 0)
+    var bc_prims = bez_bc.visible_cubics + bez_bc.hidden_cubics + bez_bc.visible_lines + bez_bc.hidden_lines
+    var bc_comp = Float64(bez_bc.raw_segments) / Float64(bc_prims)
+    assert_true(bc_comp > 1.5)
+
+    var sph = make_trimmed_sphere(Vec3d(0.0, 0.0, 0.0), 0.8)
+    var hlr_sp = hlr_project_trimmed_solid(sph, Vec3(1.0, 0.7, 0.9), "SPHERE BEZIER")
+    var bez_sp: SvgBezierStats = hlr_curved_export_svg_bezier(hlr_sp, "SPHERE BEZIER")
+    assert_true(bez_sp.visible_cubics > 0)
+    assert_true(bez_sp.max_fit_error < 1.0e-3)
+    assert_true(bez_sp.svg.find("<path").or_else(-1) >= 0)
+    assert_true(bez_sp.svg.find(" C ").or_else(-1) >= 0)
+    var sp_prims = bez_sp.visible_cubics + bez_sp.hidden_cubics + bez_sp.visible_lines + bez_sp.hidden_lines
+    var sp_comp = Float64(bez_sp.raw_segments) / Float64(sp_prims)
+    assert_true(sp_comp > 1.5)
+
+    # ------------------------------------------------------------------
+    # 11b. Full Semantic STEP AP242 GD&T PMI Importer (`step_import_pmi_v6`)
+    # ------------------------------------------------------------------
+    var inch_pmi_step = String(
+        "ISO-10303-21;\nHEADER;\n"
+        "FILE_DESCRIPTION(('Commercial Inch AP242 PMI Fixture'),'2;1');\n"
+        "FILE_NAME('inch_bracket_pmi.stp','2026-12-24T08:30:00',('QA'),('Flint'),'','','');\n"
+        "FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));\nENDSEC;\nDATA;\n"
+        "#10 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI., .METRE.) );\n"
+        "#11 = LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4), #10);\n"
+        "#12 = DIMENSIONAL_EXPONENTS(1., 0., 0., 0., 0., 0., 0.);\n"
+        "#13 = ( CONVERSION_BASED_UNIT('INCH', #11) LENGTH_UNIT() NAMED_UNIT(#12) );\n"
+        "#14 = ( NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($, .RADIAN.) );\n"
+        "#15 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#13, #14))\n"
+        "        REPRESENTATION_CONTEXT('3D', 'Inch PMI Context') );\n"
+        "#20 = APPLICATION_CONTEXT('managed model based 3d engineering');\n"
+        "#21 = PRODUCT_CONTEXT('', #20, 'mechanical');\n"
+        "#22 = PRODUCT('BRK-01', 'InchBracket', '', (#21));\n"
+        "#23 = PRODUCT_DEFINITION_FORMATION('1', '', #22);\n"
+        "#24 = PRODUCT_DEFINITION_CONTEXT('part definition', #20, 'design');\n"
+        "#25 = PRODUCT_DEFINITION('design', '', #23, #24);\n"
+        "#26 = PRODUCT_DEFINITION_SHAPE('', '', #25);\n"
+        "/* Shape Aspects & Datums A, B */\n"
+        "#30 = SHAPE_ASPECT('BaseFace', 'Bottom Mounting Plane', #26, .T.);\n"
+        "#31 = SHAPE_ASPECT('SideWall', 'Vertical Datum Wall', #26, .T.);\n"
+        "#32 = SHAPE_ASPECT('MainBore', 'Precision Center Bore', #26, .T.);\n"
+        "#40 = DATUM_FEATURE('A', 'Primary Mounting Datum', #26, .T.);\n"
+        "#41 = DATUM_FEATURE('B', 'Secondary Alignment Datum', #26, .T.);\n"
+        "#42 = DATUM_REFERENCE(1, #40);\n"
+        "#43 = DATUM_REFERENCE(2, #41);\n"
+        "#44 = DATUM_REFERENCE_ELEMENT('A', '', #26, .F., #40);\n"
+        "#45 = DATUM_REFERENCE_ELEMENT('B', '', #26, .F., #41);\n"
+        "#46 = DATUM_REFERENCE_COMPARTMENT('A', '', #26, .F., (#44));\n"
+        "#47 = DATUM_REFERENCE_COMPARTMENT('B', '', #26, .F., (#45));\n"
+        "#48 = DATUM_SYSTEM('DS_AB', '', #26, .F., (#46, #47));\n"
+        "/* DIMENSIONAL_SIZE: 2.5 in = 63.5 mm = 0.0635 m */\n"
+        "#50 = DIMENSIONAL_SIZE(#32, 'BoreDiameter');\n"
+        "#51 = ( LENGTH_MEASURE_WITH_UNIT() MEASURE_REPRESENTATION_ITEM()\n"
+        "        MEASURE_WITH_UNIT(LENGTH_MEASURE(2.5), #13) REPRESENTATION_ITEM('nominal') );\n"
+        "#52 = SHAPE_DIMENSION_REPRESENTATION('BoreDimRep', (#51), #15);\n"
+        "#53 = DIMENSIONAL_CHARACTERISTIC_REPRESENTATION(#50, #52);\n"
+        "/* DIMENSIONAL_LOCATION: 1.25 in = 31.75 mm */\n"
+        "#55 = DIMENSIONAL_LOCATION('BoreHeight', '', #30, #32);\n"
+        "#56 = LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.25), #13);\n"
+        "#57 = DIMENSIONAL_CHARACTERISTIC_REPRESENTATION(#55, #56);\n"
+        "/* FLATNESS_TOLERANCE: 0.002 in = 0.0508 mm */\n"
+        "#60 = LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.002), #13);\n"
+        "#61 = FLATNESS_TOLERANCE('BaseFlatness', '', #60, #30);\n"
+        "/* PERPENDICULARITY_TOLERANCE: 0.005 in = 0.127 mm referencing Datum A */\n"
+        "#62 = LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.005), #13);\n"
+        "#63 = PERPENDICULARITY_TOLERANCE('WallPerp', '', #62, #31, (#42));\n"
+        "/* POSITION_TOLERANCE: 0.010 in = 0.254 mm referencing Datum System A | B */\n"
+        "#64 = LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.010), #13);\n"
+        "#65 = ( GEOMETRIC_TOLERANCE('BoreTruePos', '', #64, #32)\n"
+        "        GEOMETRIC_TOLERANCE_WITH_DATUM_REFERENCE((#48))\n"
+        "        POSITION_TOLERANCE() );\n"
+        "/* Additional GD&T kinds: CYLINDRICITY, CIRCULARITY, CONCENTRICITY, SURFACE_PROFILE */\n"
+        "#66 = LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.001), #13);\n"
+        "#67 = CYLINDRICITY_TOLERANCE('BoreCyl', '', #66, #32);\n"
+        "#68 = CIRCULARITY_TOLERANCE('BoreCirc', '', #66, #32);\n"
+        "#69 = CONCENTRICITY_TOLERANCE('BoreConc', '', #62, #32, (#43));\n"
+        "#70 = SURFACE_PROFILE_TOLERANCE('TopProf', '', #64, #30, (#42));\n"
+        "ENDSEC;\nEND-ISO-10303-21;\n"
+    )
+    var pmi_in: StepPmiReport = step_import_pmi_v6(inch_pmi_step)
+    assert_true(pmi_in.ok)
+    assert_equal(pmi_in.unit_name, "INCH")
+    _assert_near(pmi_in.unit_scale_m, 0.0254, 1.0e-12)
+    assert_equal(len(pmi_in.datums), 2)
+    assert_equal(pmi_in.datums[0].label, "A")
+    assert_equal(pmi_in.datums[1].label, "B")
+    assert_equal(len(pmi_in.dimensions), 2)
+    assert_equal(pmi_in.dimensions[0].name, "BoreDiameter")
+    assert_equal(pmi_in.dimensions[0].kind, "DIMENSIONAL_SIZE")
+    _assert_near(pmi_in.dimensions[0].value_mm, 63.5, 1.0e-9)
+    _assert_near(pmi_in.dimensions[0].value_m, 0.0635, 1.0e-12)
+    assert_equal(pmi_in.dimensions[1].name, "BoreHeight")
+    assert_equal(pmi_in.dimensions[1].kind, "DIMENSIONAL_LOCATION")
+    _assert_near(pmi_in.dimensions[1].value_mm, 31.75, 1.0e-9)
+
+    assert_equal(len(pmi_in.tolerances), 7)
+    assert_equal(pmi_in.tolerances[0].kind, "FLATNESS_TOLERANCE")
+    _assert_near(pmi_in.tolerances[0].value_mm, 0.0508, 1.0e-9)
+    _assert_near(pmi_in.tolerances[0].value_m, 5.08e-5, 1.0e-12)
+
+    assert_equal(pmi_in.tolerances[1].kind, "PERPENDICULARITY_TOLERANCE")
+    _assert_near(pmi_in.tolerances[1].value_mm, 0.127, 1.0e-9)
+    assert_equal(len(pmi_in.tolerances[1].datum_refs), 1)
+    assert_equal(pmi_in.tolerances[1].datum_refs[0], "A")
+
+    assert_equal(pmi_in.tolerances[2].kind, "POSITION_TOLERANCE")
+    _assert_near(pmi_in.tolerances[2].value_mm, 0.254, 1.0e-9)
+    assert_equal(len(pmi_in.tolerances[2].datum_refs), 2)
+    assert_equal(pmi_in.tolerances[2].datum_refs[0], "A")
+    assert_equal(pmi_in.tolerances[2].datum_refs[1], "B")
+
+    assert_equal(pmi_in.tolerances[3].kind, "CYLINDRICITY_TOLERANCE")
+    _assert_near(pmi_in.tolerances[3].value_mm, 0.0254, 1.0e-9)
+    assert_equal(pmi_in.tolerances[4].kind, "CIRCULARITY_TOLERANCE")
+    _assert_near(pmi_in.tolerances[4].value_mm, 0.0254, 1.0e-9)
+    assert_equal(pmi_in.tolerances[5].kind, "CONCENTRICITY_TOLERANCE")
+    assert_equal(pmi_in.tolerances[5].datum_refs[0], "B")
+    assert_equal(pmi_in.tolerances[6].kind, "SURFACE_PROFILE_TOLERANCE")
+    assert_equal(pmi_in.tolerances[6].datum_refs[0], "A")
+
+    # Round-trip directly on STEP generated by `export_ap242_step` (`flint.procedural.step_ap242`)
+    var rt_box = make_trimmed_box(Vec3d(0.0, 0.0, 0.0), Vec3d(0.08, 0.05, 0.03))
+    var ap_model = trimmed_brep_to_ap242(rt_box, "FlintPmiBlock")
+    ap_model.pmis.append(Ap242Pmi(AP242_PMI_DATUM, "A", "Face0", 0.0, "A"))
+    ap_model.pmis.append(Ap242Pmi(AP242_PMI_DIMENSIONAL_SIZE, "BlockLen", "Face0", 80.0, ""))
+    ap_model.pmis.append(Ap242Pmi(AP242_PMI_FLATNESS, "FaceFlat", "Face0", 0.05, ""))
+    ap_model.pmis.append(Ap242Pmi(AP242_PMI_POSITION, "PinPos", "Face1", 0.12, "A"))
+    var ap_step = export_ap242_step(ap_model)
+    var pmi_rt: StepPmiReport = step_import_pmi_v6(ap_step)
+    assert_true(pmi_rt.ok)
+    assert_equal(pmi_rt.unit_name, "MILLIMETRE")
+    _assert_near(pmi_rt.unit_scale_m, 0.001, 1.0e-12)
+    assert_equal(len(pmi_rt.datums), 1)
+    assert_equal(pmi_rt.datums[0].label, "A")
+    assert_equal(len(pmi_rt.dimensions), 1)
+    assert_equal(pmi_rt.dimensions[0].name, "BlockLen")
+    _assert_near(pmi_rt.dimensions[0].value_mm, 80.0, 1.0e-9)
+    _assert_near(pmi_rt.dimensions[0].value_m, 0.080, 1.0e-12)
+    assert_equal(len(pmi_rt.tolerances), 2)
+    assert_equal(pmi_rt.tolerances[0].kind, "FLATNESS_TOLERANCE")
+    _assert_near(pmi_rt.tolerances[0].value_mm, 0.05, 1.0e-9)
+    assert_equal(pmi_rt.tolerances[1].kind, "POSITION_TOLERANCE")
+    _assert_near(pmi_rt.tolerances[1].value_mm, 0.12, 1.0e-9)
+    assert_equal(len(pmi_rt.tolerances[1].datum_refs), 1)
+    assert_equal(pmi_rt.tolerances[1].datum_refs[0], "A")
+
+    # ------------------------------------------------------------------
+    # 11c. Strict 80-Column IGES 5.3 Parser & B-Rep/NURBS Importer
+    # ------------------------------------------------------------------
+    # (i) Inch IGES (unit_flag=1): 124 (rot +90 deg Z + trans (10,20,5) in),
+    #     110 Line, 100 Arc, 126 Rational NURBS Curve, 128 Parabolic Dome Surface, 144 Trimmed Surface
+    var b1 = _Iges80Builder()
+    b1.add_start("FLINT IGES 5.3 INCH NURBS + TRANSFORM + TRIMMED SURFACE TEST")
+    b1.add_global(
+        "1H,,1H;,8HFLINT_IN,12Hinch_test.igs,5HFLINT,5H1.3.0,"
+        + "32,38,6,308,15,8HFLINT_IN,1.0,1,2HIN,1,0.01,15H20261224.083000,"
+        + "1.0E-7,100.0,5HFLINT,5HFLINT,11,0,15H20261224.083000;"
+    )
+    # 124: R = rot +90 deg Z [[0,-1,0],[1,0,0],[0,0,1]], T = (10, 20, 5) inches
+    var xf_de = b1.add_entity(
+        124,
+        "124,0.0,-1.0,0.0,10.0,1.0,0.0,0.0,20.0,0.0,0.0,1.0,5.0",
+        0,
+        "00000000",
+        "XFORM90",
+    )
+    # 110: Line (0,0,0) -> (4,0,0) in, transformed by xf_de
+    _ = b1.add_entity(110, "110,0.0,0.0,0.0,4.0,0.0,0.0", xf_de, "00000000", "LINE1")
+    # 100: Quarter-circle arc R=2 in Z=0 plane from (2,0) to (0,2), transformed by xf_de
+    _ = b1.add_entity(100, "100,0.0,0.0,0.0,2.0,0.0,0.0,2.0", xf_de, "00000000", "ARC1")
+    # 126: Rational degree-2 curve: ctrl pts (0,0,0),(2,2,0),(4,0,0), weights (1,0.5,1)
+    _ = b1.add_entity(
+        126,
+        "126,2,2,1,0,0,0,0.0,0.0,0.0,1.0,1.0,1.0,1.0,0.5,1.0,"
+        + "0.0,0.0,0.0,2.0,2.0,0.0,4.0,0.0,0.0,0.0,1.0,0.0,0.0,1.0",
+        xf_de,
+        "00000000",
+        "NCURV1",
+    )
+    # 128: Degree (2,2) parabolic dome P(i,j)=(i, 2*j, z_ij), z=[[0,2,0],[2,4,2],[0,2,0]]
+    #      IGES U-fastest ordering: j=0 (i=0,1,2), j=1 (i=0,1,2), j=2 (i=0,1,2)
+    var dome_de = b1.add_entity(
+        128,
+        "128,2,2,2,2,0,0,1,0,0,"
+        + "0.0,0.0,0.0,1.0,1.0,1.0,0.0,0.0,0.0,1.0,1.0,1.0,"
+        + "1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,"
+        + "0.0,0.0,0.0,1.0,0.0,2.0,2.0,0.0,0.0,"
+        + "0.0,2.0,2.0,1.0,2.0,4.0,2.0,2.0,2.0,"
+        + "0.0,4.0,0.0,1.0,4.0,2.0,2.0,4.0,0.0,"
+        + "0.0,1.0,0.0,1.0",
+        xf_de,
+        "00000000",
+        "DOME128",
+    )
+    # 2D UV trim loop [0.1, 0.9] x [0.1, 0.9] on dome_de via 4x 110 + 102 + 142 + 144
+    var uv0 = b1.add_entity(110, "110,0.1,0.1,0.0,0.9,0.1,0.0", 0, "00010500", "UV0")
+    var uv1 = b1.add_entity(110, "110,0.9,0.1,0.0,0.9,0.9,0.0", 0, "00010500", "UV1")
+    var uv2 = b1.add_entity(110, "110,0.9,0.9,0.0,0.1,0.9,0.0", 0, "00010500", "UV2")
+    var uv3 = b1.add_entity(110, "110,0.1,0.9,0.0,0.1,0.1,0.0", 0, "00010500", "UV3")
+    var comp_de = b1.add_entity(
+        102,
+        "102,4," + String(uv0) + "," + String(uv1) + "," + String(uv2) + "," + String(uv3),
+        0,
+        "00010500",
+        "COMP102",
+    )
+    var c142_de = b1.add_entity(
+        142, "142,0," + String(dome_de) + "," + String(comp_de) + ",0,1", 0, "00010000", "CRV142"
+    )
+    _ = b1.add_entity(
+        144, "144," + String(dome_de) + ",1,0," + String(c142_de), 0, "00000000", "TRIM144"
+    )
+    # 120 Surface of Revolution (Z-axis line + parallel line at x=3, z in [0,4], SA=0, TA=pi)
+    var rev_ax = b1.add_entity(110, "110,0.0,0.0,0.0,0.0,0.0,10.0", 0, "00010000", "REVAX")
+    var rev_gen = b1.add_entity(110, "110,3.0,0.0,0.0,3.0,0.0,4.0", 0, "00010000", "REVGEN")
+    _ = b1.add_entity(
+        120,
+        "120," + String(rev_ax) + "," + String(rev_gen) + ",0.0,3.14159265358979323846",
+        0,
+        "00000000",
+        "REV120",
+    )
+    # 122 Tabulated Cylinder (line (0,0,0)->(2,0,0) extruded along +Z by 5 in)
+    var tab_dir = b1.add_entity(110, "110,0.0,0.0,0.0,2.0,0.0,0.0", 0, "00010000", "TABDIR")
+    _ = b1.add_entity(
+        122, "122," + String(tab_dir) + ",0.0,0.0,5.0", 0, "00000000", "TAB122"
+    )
+
+    var iges_in: IgesImportResult = iges_import_v6(b1.finish())
+    assert_true(iges_in.ok)
+    assert_equal(iges_in.unit_flag, 1)
+    assert_equal(iges_in.unit_name, "INCH")
+    _assert_near(iges_in.unit_scale_m, 0.0254, 1.0e-12)
+    assert_equal(iges_in.transforms, 1)
+    assert_equal(iges_in.lines, 4)
+    assert_equal(iges_in.arcs, 1)
+    assert_equal(iges_in.nurbs_curves, 1)
+    assert_equal(iges_in.nurbs_surfaces, 1)
+    assert_equal(iges_in.revolved_surfaces, 1)
+    assert_equal(iges_in.extruded_surfaces, 1)
+    assert_equal(iges_in.trimmed_surfaces, 1)
+    assert_equal(len(iges_in.curves), 6)
+    assert_equal(len(iges_in.surfaces), 3)
+    assert_equal(len(iges_in.solids), 1)
+
+    var inch = 0.0254
+    # Exact transformed evaluation on 110 Line end (t=1): local (4,0,0) -> (10,24,5)*inch
+    var lp1 = iges_in.curves[0].eval_point(1.0)
+    _assert_near(lp1.x, 10.0 * inch, 1.0e-9)
+    _assert_near(lp1.y, 24.0 * inch, 1.0e-9)
+    _assert_near(lp1.z, 5.0 * inch, 1.0e-9)
+
+    # Exact transformed evaluation on 100 Arc midpoint (t=0.5): local (sqrt(2),sqrt(2),0)
+    var sq2 = sqrt(2.0)
+    var apm = iges_in.curves[1].eval_point(0.5)
+    _assert_near(apm.x, (-sq2 + 10.0) * inch, 1.0e-9)
+    _assert_near(apm.y, (sq2 + 20.0) * inch, 1.0e-9)
+    _assert_near(apm.z, 5.0 * inch, 1.0e-9)
+
+    # Exact transformed evaluation on 126 Rational NURBS Curve at t=0.5: local (2.0, 2/3, 0)
+    var ncm = iges_in.curves[2].eval_point(0.5)
+    _assert_near(ncm.x, (-(2.0 / 3.0) + 10.0) * inch, 1.0e-9)
+    _assert_near(ncm.y, (2.0 + 20.0) * inch, 1.0e-9)
+    _assert_near(ncm.z, 5.0 * inch, 1.0e-9)
+
+    # Exact transformed evaluation on 128 Parabolic Dome at asymmetric (u=0.25, v=0.75):
+    # local = (0.5, 3.0, 1.5) -> transformed ((-3+10)*in, (0.5+20)*in, (1.5+5)*in)
+    var nsp = iges_in.surfaces[0].eval_point(0.25, 0.75)
+    _assert_near(nsp.x, 7.0 * inch, 1.0e-9)
+    _assert_near(nsp.y, 20.5 * inch, 1.0e-9)
+    _assert_near(nsp.z, 6.5 * inch, 1.0e-9)
+
+    # Exact evaluation on 120 Surface of Revolution at u=pi/2, v=0.5 -> (0, 3, 2) in
+    var rev_p = iges_in.surfaces[1].eval_point(0.5 * 3.14159265358979323846, 0.5)
+    _assert_near(rev_p.x, 0.0, 1.0e-9)
+    _assert_near(rev_p.y, 3.0 * inch, 1.0e-9)
+    _assert_near(rev_p.z, 2.0 * inch, 1.0e-9)
+
+    # Exact evaluation on 122 Tabulated Cylinder at u=0.5, v=0.5 -> (1, 0, 2.5) in
+    var tab_p = iges_in.surfaces[2].eval_point(0.5, 0.5)
+    _assert_near(tab_p.x, 1.0 * inch, 1.0e-9)
+    _assert_near(tab_p.y, 0.0, 1.0e-9)
+    _assert_near(tab_p.z, 2.5 * inch, 1.0e-9)
+
+    # (ii) Millimetre IGES (unit_flag=2): closed 6-face trimmed box [0,100]x[0,60]x[0,40] mm
+    #      -> stitched into a live watertight TrimmedBRepSolid (open=0, nm=0, vol=0.00024 m^3)
+    var b2 = _Iges80Builder()
+    b2.add_start("FLINT IGES 5.3 MILLIMETRE 6-FACE CLOSED TRIMMED BOX SOLID")
+    b2.add_global(
+        "1H,,1H;,8HFLINT_MM,10Hmm_box.igs,5HFLINT,5H1.3.0,"
+        + "32,38,6,308,15,8HFLINT_MM,1.0,2,2HMM,1,0.01,15H20261224.083000,"
+        + "1.0E-6,200.0,5HFLINT,5HFLINT,11,0,15H20261224.083000;"
+    )
+    var c000 = Vec3d(0.0, 0.0, 0.0)
+    var c100 = Vec3d(100.0, 0.0, 0.0)
+    var c110 = Vec3d(100.0, 60.0, 0.0)
+    var c010 = Vec3d(0.0, 60.0, 0.0)
+    var c001 = Vec3d(0.0, 0.0, 40.0)
+    var c101 = Vec3d(100.0, 0.0, 40.0)
+    var c111 = Vec3d(100.0, 60.0, 40.0)
+    var c011 = Vec3d(0.0, 60.0, 40.0)
+    # Emit all 6 faces (deliberately mixed local patch orientations to exercise BFS stitching!)
+    _ = _iges_emit_bilinear_patch(b2, c000, c100, c010, c110, "ZMIN")
+    _ = _iges_emit_bilinear_patch(b2, c001, c101, c011, c111, "ZMAX")
+    _ = _iges_emit_bilinear_patch(b2, c000, c100, c001, c101, "YMIN")
+    _ = _iges_emit_bilinear_patch(b2, c010, c110, c011, c111, "YMAX")
+    _ = _iges_emit_bilinear_patch(b2, c000, c010, c001, c011, "XMIN")
+    _ = _iges_emit_bilinear_patch(b2, c100, c110, c101, c111, "XMAX")
+
+    var iges_mm: IgesImportResult = iges_import_v6(b2.finish())
+    assert_true(iges_mm.ok)
+    assert_equal(iges_mm.unit_flag, 2)
+    assert_equal(iges_mm.unit_name, "MM")
+    _assert_near(iges_mm.unit_scale_m, 0.001, 1.0e-12)
+    assert_equal(iges_mm.nurbs_surfaces, 6)
+    assert_equal(iges_mm.trimmed_surfaces, 6)
+    assert_equal(len(iges_mm.solids), 1)
+
+    var mm_solid = iges_mm.solids[0].copy()
+    assert_equal(len(mm_solid.faces), 6)
+    var mm_mesh = tessellate_trimmed_brep_watertight(mm_solid, 0.002)
+    assert_true(mm_mesh.is_watertight)
+    assert_equal(mm_mesh.open_edges, 0)
+    assert_equal(mm_mesh.non_manifold_edges, 0)
+    var exp_mm_vol = 0.100 * 0.060 * 0.040
+    _assert_near(mm_mesh.volume, exp_mm_vol, 1.0e-7)
+    _assert_near(mm_solid.aabb_min.x, 0.0, 1.0e-6)
+    _assert_near(mm_solid.aabb_max.x, 0.100, 1.0e-6)
+    _assert_near(mm_solid.aabb_max.y, 0.060, 1.0e-6)
+    _assert_near(mm_solid.aabb_max.z, 0.040, 1.0e-6)
+
+    print(
+        "[PASS] Test 11: R7-C Bezier SVG HLR + STEP AP242 PMI + IGES 5.3 Importer"
+        + " (bc_cubics=" + String(bez_bc.visible_cubics) + "/" + String(bez_bc.hidden_cubics)
+        + ", bc_err=" + String(bez_bc.max_fit_error)
+        + ", bc_comp=" + String(bc_comp) + "x"
+        + "; sp_cubics=" + String(bez_sp.visible_cubics)
+        + ", sp_err=" + String(bez_sp.max_fit_error)
+        + ", sp_comp=" + String(sp_comp) + "x"
+        + "; pmi_in=" + String(len(pmi_in.datums)) + "D/" + String(len(pmi_in.dimensions)) + "Dim/" + String(len(pmi_in.tolerances)) + "Tol"
+        + ", pmi_rt=" + String(len(pmi_rt.datums)) + "D/" + String(len(pmi_rt.dimensions)) + "Dim/" + String(len(pmi_rt.tolerances)) + "Tol"
+        + "; iges_mm_vol=" + String(mm_mesh.volume)
+        + ", open=" + String(mm_mesh.open_edges)
+        + ", nm=" + String(mm_mesh.non_manifold_edges)
+        + ")"
+    )
+
+
 def main() raises:
     print("=== Flint v6 Engineer 3: HLR Blueprints, ShapeFix Healing & Commercial STEP ===")
     test_hlr_hollow_plate_and_svg()
@@ -2413,4 +2952,5 @@ def main() raises:
     test_step_assembly_hole_order_multilevel_voids()
     test_curved_hlr_thin_wall_and_self_occlusion()
     test_step_exotic_surfaces_mapped_item_and_mixed_units()
+    test_r7c_bezier_svg_pmi_and_iges53()
     print("=== ALL ENGINEER 3 TESTS PASSED ===")

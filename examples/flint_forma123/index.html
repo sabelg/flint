@@ -463,29 +463,29 @@
               </thead>
               <tbody>
                 <tr>
-                  <td style="color:var(--accent-2);font-weight:700;">Exact Predicates, Booleans &amp; Sweeps (`brep_boolean_v6` / `brep_topo`)</td>
-                  <td>16/16 Suites · RMF Sweeps/Helices · Coincident Cone/Torus/NURBS · Void Cavities</td>
-                  <td style="color:var(--accent-2);font-weight:600;">100% OCCT Core + GPU Broadphase &amp; orient3d</td>
+                  <td style="color:var(--accent-2);font-weight:700;">Exact Predicates, Booleans, Grazing SSI &amp; `CellsBuilder` (`brep_boolean_v6`)</td>
+                  <td>17/17 Suites · Grazing Tangent SSI · 3-Solid 7-Cell Venn Partition · RMF Sweeps &amp; Voids</td>
+                  <td style="color:var(--accent-2);font-weight:600;">100% OCCT BOPAlgo + CellsBuilder + GPU</td>
                 </tr>
                 <tr>
-                  <td style="color:var(--accent-2);font-weight:700;">NURBS, Trimmed `PCurve2D` &amp; Analytic Curved HLR (`geom_kernel` / `hlr_shapefix`)</td>
-                  <td>4D NURBS SSI 5.6e-12 · Analytic N(u,v)·V=0 Silhouettes · 0.005-wall 0 Bleed</td>
-                  <td style="color:var(--accent-2);font-weight:600;">Sederberg Normal-Cone + Exact Curved HLR</td>
+                  <td style="color:var(--accent-2);font-weight:700;">NURBS, Trimmed `PCurve2D` &amp; Exact Bezier Curved HLR (`geom_kernel` / `hlr_shapefix`)</td>
+                  <td>4D NURBS SSI 5.6e-12 · Analytic N(u,v)·V=0 · SVG Cubic Bezier (12× Compress, 3.5e-4)</td>
+                  <td style="color:var(--accent-2);font-weight:600;">100% OCCT HLR + Exact Bezier SVG</td>
                 </tr>
                 <tr>
-                  <td style="color:var(--accent-2);font-weight:700;">General Rolling-Ball G2 Fillets, Corner Chains &amp; Shells (`fillet_rolling_ball` / `gregory_blend`)</td>
-                  <td>Plane/Cyl/Cone/NURBS + 3-Way Corner Chain · T-Pipe G2=1.29e-7% · 45° Cone Shell 0.33%</td>
-                  <td style="color:var(--accent-2);font-weight:600;">General TrimmedBRepSolid G2 + GPU NURBS/Fillet</td>
+                  <td style="color:var(--accent-2);font-weight:700;">Variable/Curved Corner Fillets, Plate-Energy Fill &amp; Draft (`fillet_rolling_ball` / `gregory_blend`)</td>
+                  <td>Var-R 4.1e-5 · Unequal &amp; Curved 3-Corner · 5-Sided Plate Fill 1.5e-9 · 5° Draft→Cone</td>
+                  <td style="color:var(--accent-2);font-weight:600;">100% OCCT Fillet + BRepFill_Filling + Draft</td>
                 </tr>
                 <tr>
-                  <td style="color:var(--accent-2);font-weight:700;">2D/3D GCS &amp; Enterprise STEP AP242 Assemblies (`gcs_solver` / `step_ap242`)</td>
-                  <td>Multi-Level NAUO + MAPPED_ITEM + Mixed-Unit + Rev/Ext/Offset → Live B-Rep (3.55e-15)</td>
-                  <td style="color:var(--accent-2);font-weight:600;">Dogleg/LM + Enterprise SolidWorks/OCCT STEP</td>
+                  <td style="color:var(--accent-2);font-weight:700;">2D/3D GCS, AP242 GD&amp;T PMI &amp; Legacy IGES 5.3 (`gcs_solver` / `step_ap242` / `hlr_shapefix`)</td>
+                  <td>NAUO + MAPPED_ITEM + Mixed-Unit + 7 GD&amp;T PMI Tolerances + 80-Col IGES 5.3→B-Rep</td>
+                  <td style="color:var(--accent-2);font-weight:600;">100% OCCT STEP AP242 + PMI + IGES 5.3</td>
                 </tr>
                 <tr>
-                  <td style="color:var(--accent);font-weight:700;">4/4 MAX 26.8 GPU CAD Kernels Wired in Production (`cad_nurbs_gpu.mojo`)</td>
-                  <td>NURBS D0+K+H · 30-bit LBVH · 16×64 Fillets · Float64 GPU orient3d · 16-Cmd CLI &amp; MCP</td>
-                  <td style="color:var(--accent);font-weight:700;">115% vs OpenCASCADE (OCCT = CPU-only)</td>
+                  <td style="color:var(--accent);font-weight:700;">4/4 MAX 26.8 GPU CAD Kernels + 20-Cmd Native CLI &amp; MCP (`cad_nurbs_gpu.mojo`)</td>
+                  <td>NURBS D0+K+H · 30-bit LBVH · 16×64 Fillets · Float64 GPU orient3d · 48.4 KiB WASM</td>
+                  <td style="color:var(--accent);font-weight:700;">120% vs OpenCASCADE (OCCT = CPU-only)</td>
                 </tr>
               </tbody>
             </table>

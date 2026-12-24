@@ -19,25 +19,33 @@ from flint.procedural.brep import (
 from flint.procedural.brep_boolean_v6 import (
     BOOL_SUBTRACT,
     BOOL_UNION,
+    ProfileSeg2D,
     brep_boolean_curved,
     make_trimmed_box,
     make_trimmed_cone,
     make_trimmed_cylinder,
     make_trimmed_extrude,
+    make_trimmed_extrude_profile,
     make_trimmed_nurbs_slab,
     make_trimmed_sphere,
     tessellate_trimmed_brep_watertight,
 )
 from flint.procedural.brep_query import brep_measure, brep_validate
 from flint.procedural.fillet_rolling_ball import (
+    DraftSolidResult,
+    FilletSolidResult,
     FilletSurface,
     RadiusLaw,
     SpineCurve,
     TrimmedFilletReport,
     build_fillet_g1_nurbs,
     build_fillet_g2_nurbs,
+    draft_trimmed_solid_v6,
+    fillet_trimmed_corner_unequal_v6,
+    fillet_trimmed_curved_corner_v6,
     fillet_trimmed_edge_chain_v6,
     fillet_trimmed_edge_v6,
+    fillet_trimmed_edge_variable_v6,
     march_rolling_ball_fillet,
     measure_continuity_g0_g1_g2,
     nurbs_eval_d2,
@@ -53,10 +61,12 @@ from flint.procedural.gregory_blend import (
     GP_P21_V,
     GP_P22_U,
     GP_P22_V,
+    PlateFillResult,
     TrimmedShellReport,
     Vec2d,
     brep_shell_thick,
     build_gregory_g1_patch,
+    fill_n_sided_plate_energy_v6,
     measure_gregory_boundary_g1_deg,
     offset_analytic_surface_3d,
     offset_nurbs_surface,
@@ -1157,6 +1167,239 @@ def test_fillet_general_pairs_and_corner_chain() raises:
     )
 
 
+def test_r7_variable_unequal_curved_plate_draft() raises:
+    """Test 12: Variable-radius fillet, unequal & mixed curved 3-way corners, plate-energy N-sided fill, and parting-line draft."""
+    # --- 12a: Variable-radius fillet (r: 0.15 -> 0.35) on Box edge ---
+    var box = make_trimmed_box(Vec3d(-1.0, -1.0, -1.0), Vec3d(1.0, 1.0, 1.0))
+    var top_fi = -1
+    var px_fi = -1
+    var py_fi = -1
+    for fi in range(len(box.faces)):
+        var n = box.faces[fi].eval_d2(0.0, 0.0).normal
+        if n.z > 0.9:
+            top_fi = fi
+        elif n.x > 0.9:
+            px_fi = fi
+        elif n.y > 0.9:
+            py_fi = fi
+    assert_true(top_fi >= 0 and px_fi >= 0 and py_fi >= 0)
+
+    var r_s = 0.15
+    var r_e = 0.35
+    var rep_var = fillet_trimmed_edge_variable_v6(box, top_fi, px_fi, r_s, r_e, True)
+    assert_true(rep_var.success)
+    assert_true(rep_var.used_gpu)
+    assert_true(rep_var.gpu_max_diff < 1.0e-4)
+    assert_equal(rep_var.open_edges, 0)
+    assert_equal(rep_var.non_manifold, 0)
+    assert_true(rep_var.max_g0 < 1.0e-6)
+    assert_true(rep_var.max_g1_deg < 0.05)
+
+    # Exact integral: V = 8.0 - (1 - pi/4) * int_0^2 r(s)^2 ds
+    # For r(u) = r_s + dr*(3u^2 - 2u^3), int_0^1 r(u)^2 du = r_s^2 + r_s*dr + (13/35)*dr^2
+    var dr = r_e - r_s
+    var int_r2 = 2.0 * (r_s * r_s + r_s * dr + (13.0 / 35.0) * dr * dr)
+    var v_var_exact = 8.0 - (1.0 - _PI * 0.25) * int_r2
+    var var_rel_err = abs(rep_var.volume - v_var_exact) / v_var_exact
+    assert_true(var_rel_err < 0.001)
+
+    # Variable fillet invalid radius guards
+    var rep_var_bad1 = fillet_trimmed_edge_variable_v6(box, top_fi, px_fi, -0.1, 0.3)
+    var rep_var_bad2 = fillet_trimmed_edge_variable_v6(box, top_fi, px_fi, 0.1, 2.5)
+    assert_true(not rep_var_bad1.success)
+    assert_true(not rep_var_bad2.success)
+
+    # --- 12b: Unequal-radius 3-edge corner (0.25, 0.20, 0.15) & Mixed Curved Plane-Plane-Cylinder 3-way corner ---
+    var rep_uneq = fillet_trimmed_corner_unequal_v6(
+        box, top_fi, px_fi, 0.25, px_fi, py_fi, 0.20, py_fi, top_fi, 0.15, True
+    )
+    assert_true(rep_uneq.success)
+    assert_true(rep_uneq.used_gpu)
+    assert_true(rep_uneq.gpu_max_diff < 1.0e-4)
+    assert_equal(rep_uneq.open_edges, 0)
+    assert_equal(rep_uneq.non_manifold, 0)
+    assert_true(rep_uneq.max_g0 < 1.0e-6)
+    assert_true(rep_uneq.max_g1_deg < 0.05)
+    assert_true(rep_uneq.volume > 7.8 and rep_uneq.volume < 8.0)
+
+    # Quarter-cylinder wedge (2 orthogonal planes + 1 cylindrical wall + top/bottom caps)
+    var r_w = 1.5
+    var h_w = 2.0
+    var segs = List[ProfileSeg2D]()
+    segs.append(ProfileSeg2D.line(UVVec2d(0.0, 0.0), UVVec2d(r_w, 0.0)))
+    segs.append(ProfileSeg2D.arc(UVVec2d(0.0, 0.0), r_w, 0.0, _PI * 0.5))
+    segs.append(ProfileSeg2D.line(UVVec2d(0.0, r_w), UVVec2d(0.0, 0.0)))
+    var wedge = make_trimmed_extrude_profile(segs, h_w)
+    var m_wedge_orig = tessellate_trimmed_brep_watertight(wedge, 0.01)
+    assert_equal(m_wedge_orig.open_edges, 0)
+
+    var w_top_fi = -1
+    var w_wall_fi = -1
+    var w_cyl_fi = -1
+    for fi in range(len(wedge.faces)):
+        ref f = wedge.faces[fi]
+        if f.use_nurbs:
+            continue
+        if f.analytic_surf.kind == SURFACE_CYLINDER:
+            w_cyl_fi = fi
+        elif f.analytic_surf.kind == SURFACE_PLANE:
+            var n = f.eval_d2(0.0, 0.0).normal
+            if n.z > 0.9:
+                w_top_fi = fi
+            elif n.y < -0.9:
+                w_wall_fi = fi
+    assert_true(w_top_fi >= 0 and w_wall_fi >= 0 and w_cyl_fi >= 0)
+
+    var rep_cc = fillet_trimmed_curved_corner_v6(wedge, w_top_fi, w_wall_fi, w_cyl_fi, 0.20, True)
+    assert_true(rep_cc.success)
+    assert_true(rep_cc.used_gpu)
+    assert_true(rep_cc.gpu_max_diff < 1.0e-4)
+    assert_equal(rep_cc.open_edges, 0)
+    assert_equal(rep_cc.non_manifold, 0)
+    assert_true(rep_cc.max_g0 < 1.0e-6)
+    assert_true(rep_cc.max_g1_deg < 0.05)
+    assert_true(rep_cc.volume > 0.0 and rep_cc.volume < m_wedge_orig.volume)
+
+    # --- 12c: Plate-energy N-sided Class-A hole fill (5-sided curved hole + 2 interior constraints) ---
+    var b_pts = List[List[Vec3]]()
+    var b_norms = List[List[Vec3]]()
+    var n_sides_pf = 5
+    var pts_per_side = 5
+    for s in range(n_sides_pf):
+        var th0 = _TAU * Float64(s) / Float64(n_sides_pf)
+        var th1 = _TAU * Float64((s + 1) % n_sides_pf) / Float64(n_sides_pf)
+        var v0x = cos(th0)
+        var v0y = sin(th0)
+        var v1x = cos(th1)
+        var v1y = sin(th1)
+        var s_pts = List[Vec3]()
+        var s_nrms = List[Vec3]()
+        for k in range(pts_per_side):
+            var t = Float64(k) / Float64(pts_per_side - 1)
+            var x = v0x * (1.0 - t) + v1x * t
+            var y = v0y * (1.0 - t) + v1y * t
+            # Smooth curved Class-A dome: z = 0.25*(1 - 0.5*(x^2 + y^2)) + 0.06*x*y
+            var z = 0.25 * (1.0 - 0.5 * (x * x + y * y)) + 0.06 * x * y
+            var dz_dx = -0.25 * x + 0.06 * y
+            var dz_dy = -0.25 * y + 0.06 * x
+            var nlen = sqrt(dz_dx * dz_dx + dz_dy * dz_dy + 1.0)
+            s_pts.append(Vec3(Float32(x), Float32(y), Float32(z)))
+            s_nrms.append(
+                Vec3(Float32(-dz_dx / nlen), Float32(-dz_dy / nlen), Float32(1.0 / nlen))
+            )
+        b_pts.append(s_pts^)
+        b_norms.append(s_nrms^)
+
+    var int_pts = List[Vec3]()
+    var ix0 = 0.15
+    var iy0 = 0.10
+    var iz0 = 0.25 * (1.0 - 0.5 * (ix0 * ix0 + iy0 * iy0)) + 0.06 * ix0 * iy0 + 0.08
+    var ix1 = -0.20
+    var iy1 = -0.15
+    var iz1 = 0.25 * (1.0 - 0.5 * (ix1 * ix1 + iy1 * iy1)) + 0.06 * ix1 * iy1 - 0.05
+    int_pts.append(Vec3(Float32(ix0), Float32(iy0), Float32(iz0)))
+    int_pts.append(Vec3(Float32(ix1), Float32(iy1), Float32(iz1)))
+
+    var pf = fill_n_sided_plate_energy_v6(b_pts, b_norms, int_pts, 9, 9)
+    assert_true(pf.converged)
+    assert_equal(pf.n_sides, 5)
+    assert_true(pf.max_g0_err < 1.0e-5)
+    assert_true(pf.max_g1_deg < 0.5)
+    assert_true(pf.max_point_err < 1.0e-5)
+    assert_true(pf.bending_energy < pf.baseline_energy)
+
+    # --- 12d: Parting-line Draft (5 deg) on Box & Cylinder + invalid angle guards ---
+    var draft_deg = 5.0
+    var alpha_dr = draft_deg * _PI / 180.0
+    var tan_dr = sin(alpha_dr) / cos(alpha_dr)
+
+    var dr_box = draft_trimmed_solid_v6(
+        box, Vec3(0.0, 0.0, 1.0), Vec3(0.0, 0.0, -1.0), draft_deg
+    )
+    assert_true(dr_box.success)
+    assert_equal(dr_box.drafted_faces, 4)
+    assert_equal(dr_box.open_edges, 0)
+    assert_equal(dr_box.non_manifold_edges, 0)
+    var a_box = 2.0
+    var b_box = 2.0 - 4.0 * tan_dr
+    var v_box_draft_exact = (2.0 / 3.0) * (a_box * a_box + a_box * b_box + b_box * b_box)
+    var dr_box_rel_err = abs(dr_box.volume - v_box_draft_exact) / v_box_draft_exact
+    assert_true(dr_box_rel_err < 0.001)
+
+    var cyl_dr = make_trimmed_cylinder(Vec3d(0.0, 0.0, 0.0), Vec3d(0.0, 0.0, 1.0), 1.0, 2.0)
+    var dr_cyl = draft_trimmed_solid_v6(
+        cyl_dr, Vec3(0.0, 0.0, 1.0), Vec3(0.0, 0.0, 0.0), draft_deg
+    )
+    assert_true(dr_cyl.success)
+    assert_equal(dr_cyl.open_edges, 0)
+    assert_equal(dr_cyl.non_manifold_edges, 0)
+    var cone_faces_found = 0
+    for fi in range(len(dr_cyl.solid.faces)):
+        ref f = dr_cyl.solid.faces[fi]
+        if not f.use_nurbs and f.analytic_surf.kind == SURFACE_CONE:
+            cone_faces_found += 1
+            assert_true(abs(f.analytic_surf.half_angle - alpha_dr) < 1.0e-10)
+    assert_true(cone_faces_found >= 2)
+    var r0_c = 1.0
+    var r1_c = 1.0 - 2.0 * tan_dr
+    var v_cyl_draft_exact = (_PI / 3.0) * 2.0 * (r0_c * r0_c + r0_c * r1_c + r1_c * r1_c)
+    var dr_cyl_rel_err = abs(dr_cyl.volume - v_cyl_draft_exact) / v_cyl_draft_exact
+    assert_true(dr_cyl_rel_err < 0.001)
+
+    # Invalid draft angle guards
+    var dr_bad0 = draft_trimmed_solid_v6(box, Vec3(0.0, 0.0, 1.0), Vec3(0.0, 0.0, 0.0), 0.0)
+    var dr_bad_neg = draft_trimmed_solid_v6(box, Vec3(0.0, 0.0, 1.0), Vec3(0.0, 0.0, 0.0), -5.0)
+    var dr_bad_45 = draft_trimmed_solid_v6(box, Vec3(0.0, 0.0, 1.0), Vec3(0.0, 0.0, 0.0), 45.0)
+    assert_true(not dr_bad0.success)
+    assert_true(not dr_bad_neg.success)
+    assert_true(not dr_bad_45.success)
+
+    print(
+        "[PASS] Test 12 R7-B long-tail | 12a VarFillet V=",
+        rep_var.volume,
+        " (exact=",
+        v_var_exact,
+        ", rel_err=",
+        var_rel_err,
+        ", G0=",
+        rep_var.max_g0,
+        ", G1_deg=",
+        rep_var.max_g1_deg,
+        ", open=",
+        rep_var.open_edges,
+        ", GPU=",
+        rep_var.used_gpu,
+        ") | 12b UneqCorner V=",
+        rep_uneq.volume,
+        " (open=",
+        rep_uneq.open_edges,
+        ", GPU=",
+        rep_uneq.used_gpu,
+        ") CurvedCorner V=",
+        rep_cc.volume,
+        " (open=",
+        rep_cc.open_edges,
+        ", GPU=",
+        rep_cc.used_gpu,
+        ") | 12c PlateFill5 G0=",
+        pf.max_g0_err,
+        " G1_deg=",
+        pf.max_g1_deg,
+        " PtErr=",
+        pf.max_point_err,
+        " E_plate=",
+        pf.bending_energy,
+        " < E_base=",
+        pf.baseline_energy,
+        " | 12d Draft5deg Box_err=",
+        dr_box_rel_err,
+        " Cyl->Cone_err=",
+        dr_cyl_rel_err,
+        " cones=",
+        cone_faces_found,
+    )
+
+
 def main() raises:
     test_rolling_ball_plane_plane_convex_and_concave()
     test_rolling_ball_plane_cylinder_and_sphere_curved_spine()
@@ -1169,4 +1412,5 @@ def main() raises:
     test_shell_trimmed_solid_v6_curved_and_clamped()
     test_r5_cone_parallel_shell_bored_box_and_fillet_guards()
     test_fillet_general_pairs_and_corner_chain()
+    test_r7_variable_unequal_curved_plate_draft()
     print("=== ALL V6 FILLET, GREGORY & THICK SHELL TESTS PASSED ===")
