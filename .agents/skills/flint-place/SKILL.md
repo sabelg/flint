@@ -100,6 +100,8 @@ One command: `bash make.sh PLACE [fetch land town trees wasm check pack]`. Run o
 - **Fronts on the wrong wall:** a front takes the nearest wall that faces its way. If its width in the output of `facades.py` is much smaller than its parts, give it `free FOOT` and its own width.
 - **Old data:** `PLACE/treefix.txt` (x z height, 0 = gone) corrects trees that are smaller today, `PLACE/nocar.txt` (x z reach) keeps a parking spot empty.
 - **After adding or removing a whole building:** `faceground.py PLACE write`, then `bake_small.py PLACE`. `fillground.py` closes old building pits in the heights.
+- **Drawing only what is in view:** `inView(x, z, w)` in flint_place.js is a cone on the map; `put` sorts every list into near/far and in view/out of view (the picture draws the middle two parts, the shadow maps all). Meshes that cover the whole town go through `upCut` (squares of 128 m) and `cutDraw`. `&skip=cone` turns the test off: static things must look the same with and without it. Far trees are drawn near to far in four rings (`args0`, CULL in shaders.js).
+- **Measuring speed:** without `&full` the player changes its resolution to hold the frame rate, so card times of two versions can only be compared with `&full`.
 - **Only look at street photographs.** Measure and describe; never copy their pixels. Brand names are set in the project's own lettering, murals are replaced by invented patterns.
 - **Loose things:** `player/loose.js` holds chairs, cones and balls you can push, carry and throw. `bench/push.js` tests them.
 - **Tree shade on phones** is drawn with half of the leaves (`thin=1` in the address shows all); street lamps that the city's list puts well inside a road are moved to its edge when the page starts.
