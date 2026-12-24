@@ -633,7 +633,7 @@ def check_orphans(root: Path = ROOT, e2e_only: bool = False) -> Dict[str, Any]:
         counts["top_level_mojo"] = len(top_files)
         for p in top_files:
             stem = p.stem
-            if stem.startswith("test_flint_v5_"):
+            if stem.startswith("test_flint_v5_") or stem.startswith("test_flint_v6_"):
                 continue
             if stem not in registered:
                 top_orphans.append(str(p.relative_to(root)))

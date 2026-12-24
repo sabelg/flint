@@ -1722,7 +1722,12 @@ struct _BspTree(Copyable, Movable):
         self.nodes = copy.nodes.copy()
 
     def build(mut self, node_idx: Int, polys: List[_BspPoly], depth: Int = 0):
-        if len(polys) == 0 or depth > 64:
+        if len(polys) == 0:
+            return
+        if depth > 64:
+            # Preserve deep-branch polygons as leaf coplanars instead of silently dropping faces
+            for i in range(len(polys)):
+                self.nodes[node_idx].coplanar.append(polys[i].copy())
             return
         if not self.nodes[node_idx].has_plane:
             self.nodes[node_idx].plane = _choose_split_plane(polys)

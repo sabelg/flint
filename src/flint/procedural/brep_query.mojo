@@ -12,7 +12,7 @@ from std.collections import Dict, List
 from std.math import abs, isfinite, max, min, sqrt
 
 from flint.core.math import Vec3
-from flint.procedural.brep import BRepSolid, triangulate_brep_face
+from flint.procedural.brep import BRepSolid, Vec3d, triangulate_brep_face
 
 
 struct BRepMeasureResult(Copyable, Movable):
@@ -235,20 +235,28 @@ def brep_validate(solid: BRepSolid) -> BRepValidityReport:
                 undir_counts[uk] = (prev_u.value() + 1) if prev_u else 1
 
     # Check every undirected edge has exactly 2 incident faces and every directed half-edge has its opposite
+    var undir_unpaired = 0
+    var undir_non_manifold = 0
     for item in undir_counts.items():
         if item.value == 1:
-            rep.unpaired_edges += 1
+            undir_unpaired += 1
         elif item.value != 2:
-            rep.non_manifold_edges += 1
+            undir_non_manifold += 1
 
+    var dir_unpaired = 0
+    var dir_non_manifold = 0
     for item in dir_counts.items():
         if item.value > 1:
-            rep.non_manifold_edges += 1
+            dir_non_manifold += 1
         var a = Int(item.key >> 32)
         var b = Int(item.key & UInt64(0xFFFFFFFF))
         var opp = dir_counts.get(_dir_edge_key(b, a))
         if not opp:
-            rep.unpaired_edges += 1
+            dir_unpaired += 1
+
+    # Take max instead of summing so unpaired / non-manifold edges are never double-counted
+    rep.unpaired_edges = undir_unpaired if undir_unpaired >= dir_unpaired else dir_unpaired
+    rep.non_manifold_edges = undir_non_manifold if undir_non_manifold >= dir_non_manifold else dir_non_manifold
 
     var meas = brep_measure(solid)
     rep.is_closed = rep.unpaired_edges == 0
@@ -290,23 +298,61 @@ def _ray_tri_intersect(ro: Vec3, rd: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Tuple[B
     return (False, Float32(0.0))
 
 
+def _ray_tri_intersect_f64(
+    ro: Vec3d, rd: Vec3d, a: Vec3d, b: Vec3d, c: Vec3d
+) -> Tuple[Bool, Float64]:
+    var e1 = b - a
+    var e2 = c - a
+    var h = rd.cross(e2)
+    var det = e1.dot(h)
+    if abs(det) < 1e-12:
+        return (False, 0.0)
+    var inv_det = 1.0 / det
+    var s = ro - a
+    var u = inv_det * s.dot(h)
+    # Half-open barycentric bounds [0, 1) eliminate double-counting on shared triangle edges!
+    if u < 0.0 or u > 1.0:
+        return (False, 0.0)
+    var q = s.cross(e1)
+    var v = inv_det * rd.dot(q)
+    if v < 0.0 or u + v > 1.0:
+        return (False, 0.0)
+    var t = inv_det * e2.dot(q)
+    if t > 1e-9:
+        return (True, t)
+    return (False, 0.0)
+
+
 def brep_contains_point(solid: BRepSolid, p: Vec3) -> Bool:
-    """Exact ray-parity test returning True iff `p` lies strictly inside `solid`."""
-    var rd = Vec3(0.7314159, 0.5217281, 0.4391237).normalized()
-    var hits = 0
-    for fi in range(len(solid.faces)):
-        var tris = triangulate_brep_face(solid.vertices, solid.faces[fi])
-        var nt = len(tris) // 3
-        for ti in range(nt):
-            var r = _ray_tri_intersect(
-                p, rd,
-                solid.vertices[tris[ti * 3]],
-                solid.vertices[tris[ti * 3 + 1]],
-                solid.vertices[tris[ti * 3 + 2]],
-            )
-            if r[0]:
-                hits += 1
-    return (hits & 1) == 1
+    """Robust 3-ray majority-vote Float64 ray-parity test returning True iff `p` lies inside `solid`."""
+    var p64 = Vec3d.from_vec3(p)
+    var dirs = Array[Vec3d, 3](fill=Vec3d(0.0, 0.0, 0.0))
+    var d0 = Vec3d(0.7314159265, 0.5217281828, 0.4391237451)
+    var d1 = Vec3d(-0.4172938471, 0.8192837465, 0.3932187654)
+    var d2 = Vec3d(0.2891726354, -0.3781928374, 0.8794123654)
+    dirs[0] = d0 * (1.0 / d0.length())
+    dirs[1] = d1 * (1.0 / d1.length())
+    dirs[2] = d2 * (1.0 / d2.length())
+
+    var inside_votes = 0
+    for ri in range(3):
+        var rd = dirs[ri]
+        var hits = 0
+        for fi in range(len(solid.faces)):
+            var tris = triangulate_brep_face(solid.vertices, solid.faces[fi])
+            var nt = len(tris) // 3
+            for ti in range(nt):
+                var i0 = tris[ti * 3]
+                var i1 = tris[ti * 3 + 1]
+                var i2 = tris[ti * 3 + 2]
+                var a = solid.vertices_f64[i0] if i0 < len(solid.vertices_f64) else Vec3d.from_vec3(solid.vertices[i0])
+                var b = solid.vertices_f64[i1] if i1 < len(solid.vertices_f64) else Vec3d.from_vec3(solid.vertices[i1])
+                var c = solid.vertices_f64[i2] if i2 < len(solid.vertices_f64) else Vec3d.from_vec3(solid.vertices[i2])
+                if _ray_tri_intersect_f64(p64, rd, a, b, c)[0]:
+                    hits += 1
+        if (hits & 1) == 1:
+            inside_votes += 1
+    return inside_votes >= 2
 
 
 def brep_pick_face(solid: BRepSolid, ray_origin: Vec3, ray_dir: Vec3) -> BRepFaceHit:

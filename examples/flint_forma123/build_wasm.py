@@ -34,6 +34,10 @@ EXPORTS = (
     "cad_get_sec_area_cm2",
     "cad_get_y_cut",
     "cad_get_bbox_dim",
+    "cad_solve_sketch_2d",
+    "cad_sketch_pts_ptr",
+    "cad_get_sketch_dof",
+    "cad_get_sketch_iters",
 )
 
 

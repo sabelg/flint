@@ -281,12 +281,17 @@ def _fillet_polygon_2d(poly_in: List[Vec2], radius_in: Float32, steps: Int) -> T
         var a_start = p_cur + u_prev * trim
         var a_end = p_cur + u_next * trim
 
-        # Quadratic Bezier / circular arc blend between `(a_start, n_in)` and `(a_end, n_out)`
+        # Exact rational quadratic circular arc between `(a_start, n_in)` and `(a_end, n_out)`
+        # Rational weight w1 = sin(half_ang) = sqrt(0.5 * (1 + cos_a)) produces a true circular fillet!
+        var w1 = max(Float32(0.15), sqrt(max(Float32(0.0), Float32(0.5) * (Float32(1.0) - u_prev.dot(u_next)))))
         for s in range(arc_steps + 1):
             var t = Float32(s) / Float32(arc_steps)
             var omt = Float32(1.0) - t
-            # Rational-like circular weight keeps arc bulged nicely around corner
-            var p_arc = a_start * (omt * omt) + p_cur * (Float32(2.0) * omt * t) + a_end * (t * t)
+            var b0 = omt * omt
+            var b1 = Float32(2.0) * omt * t * w1
+            var b2 = t * t
+            var denom = b0 + b1 + b2
+            var p_arc = (a_start * b0 + p_cur * b1 + a_end * b2) * (Float32(1.0) / denom)
             var n_arc = _norm2d(n_in * omt + n_out * t)
             if len(pts) == 0 or (p_arc - pts[len(pts) - 1]).length_squared() > Float32(1e-10):
                 pts.append(p_arc)

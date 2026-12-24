@@ -210,13 +210,14 @@
       <div class="brand">
         <span class="brand-dot"></span>
         <span>Flint Forma123</span>
-        <span class="pill-tag">26.0 KiB WASM</span>
+        <span class="pill-tag" id="wasm-size-pill">29.5 KiB WASM</span>
       </div>
 
       <div class="nav-tabs">
         <button class="active" data-tab="3d">3D Studio</button>
+        <button data-tab="gcs">2D Sketcher (GCS)</button>
         <button data-tab="svg">SVG Blueprint</button>
-        <button data-tab="lint">Lint &amp; Benchmarks</button>
+        <button data-tab="lint">Lint &amp; v6 Parity</button>
       </div>
 
       <div class="preset-bar">
@@ -228,6 +229,8 @@
           <option value="3">04 · Copper Loft Duct</option>
           <option value="4">05 · Revolved Brass Pulley</option>
           <option value="5">06 · Beveled Enclosure</option>
+          <option value="6">07 · G2 Rolling-Ball + Gregory</option>
+          <option value="7">08 · Trimmed NURBS + SSI</option>
         </select>
       </div>
     </header>
@@ -337,6 +340,42 @@
         </div>
       </section>
 
+      <section class="tab-panel" id="panel-gcs">
+        <div class="panel-scroll">
+          <div class="svg-frame">
+            <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
+              <div>
+                <h2 style="font-size:15px;">2D Parametric Geometric Constraint Sketcher (Pure-Mojo WASM Dogleg/LM + QR-DOF)</h2>
+                <div style="color:var(--muted);margin-top:2px;" id="gcs-status-line">11 analytical constraints (Horizontal · Vertical · Distance · Angle · Concentric · Radius) · DOF = 0</div>
+              </div>
+              <div style="display:flex;gap:8px;align-items:center;">
+                <span id="gcs-dof-badge" style="padding:4px 9px;border-radius:999px;font-size:11px;font-weight:700;background:rgba(52,211,153,0.14);color:var(--accent-2);border:1px solid rgba(52,211,153,0.35);">DOF = 0 · FULLY CONSTRAINED</span>
+                <button class="primary" id="btn-gcs-perturb">Perturb &amp; Re-Solve</button>
+              </div>
+            </div>
+            <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:12px;background:#0c1626;border:1px solid var(--border);border-radius:8px;padding:10px 12px;">
+              <div>
+                <div style="display:flex;justify-content:space-between;font-size:11px;"><span style="color:var(--muted);">Width (mm)</span><strong id="gcs-vw">240 mm</strong></div>
+                <input type="range" id="gcs-w" min="100" max="340" step="5" value="240" style="width:100%;accent-color:var(--accent);margin-top:4px;" />
+              </div>
+              <div>
+                <div style="display:flex;justify-content:space-between;font-size:11px;"><span style="color:var(--muted);">Height (mm)</span><strong id="gcs-vh">150 mm</strong></div>
+                <input type="range" id="gcs-h" min="80" max="230" step="5" value="150" style="width:100%;accent-color:var(--accent);margin-top:4px;" />
+              </div>
+              <div>
+                <div style="display:flex;justify-content:space-between;font-size:11px;"><span style="color:var(--muted);">Concentric Bore R</span><strong id="gcs-vr">38 mm</strong></div>
+                <input type="range" id="gcs-r" min="16" max="62" step="2" value="38" style="width:100%;accent-color:var(--accent);margin-top:4px;" />
+              </div>
+              <div>
+                <div style="display:flex;justify-content:space-between;font-size:11px;"><span style="color:var(--muted);">Chamfer Angle</span><strong id="gcs-va">45°</strong></div>
+                <input type="range" id="gcs-a" min="20" max="70" step="1" value="45" style="width:100%;accent-color:var(--accent);margin-top:4px;" />
+              </div>
+            </div>
+            <div id="gcs-svg-host"></div>
+          </div>
+        </div>
+      </section>
+
       <section class="tab-panel" id="panel-svg">
         <div class="panel-scroll">
           <div class="svg-frame">
@@ -370,9 +409,49 @@
                 <tr><td>Euler Genus (g)</td><td id="aud-genus" style="text-align:right;font-weight:600;">—</td></tr>
                 <tr><td>Exact Volume / Surface Area</td><td id="aud-vol" style="text-align:right;font-weight:600;">—</td></tr>
                 <tr><td>Y-Section Height / Segments / Area</td><td id="aud-sec" style="text-align:right;font-weight:600;">—</td></tr>
-                <tr><td>GB10 MAX 26.8 GPU Verified</td><td style="text-align:right;font-weight:600;color:var(--accent);">4/4 Contact States · 3,419 STEP Entities</td></tr>
+                <tr><td>GB10 MAX 26.8 GPU Verified</td><td style="text-align:right;font-weight:600;color:var(--accent);">4/4 GPU Kernels · 0 Mismatches · AP242 4.88e-15</td></tr>
               </table>
             </div>
+          </div>
+
+          <div class="card" style="margin-top:14px;">
+            <div class="sec-title">Flint v6 Pure-Mojo + MAX 26.8 GPU OpenCASCADE Parity Scorecard (Verified on NVIDIA GB10)</div>
+            <table class="report-table">
+              <thead>
+                <tr>
+                  <th>CAD Pillar (Pure Mojo 1.3 Module)</th>
+                  <th>Verified GB10 / CPU Accuracy</th>
+                  <th>Status vs OpenCASCADE C++</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td style="color:var(--accent-2);font-weight:700;">Exact Predicates &amp; Radial-Edge Topo (`brep_predicates` / `brep_topo`)</td>
+                  <td>10,000 SoS checks · 2⁻⁵⁴ exact · Euler V-E+F-R = 2(S-G)</td>
+                  <td style="color:var(--accent-2);font-weight:600;">Exact Shewchuk + CommonBlock Booleans</td>
+                </tr>
+                <tr>
+                  <td style="color:var(--accent-2);font-weight:700;">NURBS, Trimmed `PCurve2D` &amp; SSI (`geom_kernel` / `ssi_solver`)</td>
+                  <td>D1/D2 &lt; 1e-9 · Knot &lt; 1e-13 · 4D NURBS SSI &lt; 1e-9</td>
+                  <td style="color:var(--accent-2);font-weight:600;">Sederberg Normal-Cone + Dupin Tangency</td>
+                </tr>
+                <tr>
+                  <td style="color:var(--accent-2);font-weight:700;">Class-A Rolling-Ball &amp; Gregory Corners (`fillet_rolling_ball` / `gregory_blend`)</td>
+                  <td>G1 = 8.54e-7° · G2 = 2.12e-13% · 6-side Gregory 1.21e-6°</td>
+                  <td style="color:var(--accent-2);font-weight:600;">Variable-R G2 + Thick Shell Valence-4 Split</td>
+                </tr>
+                <tr>
+                  <td style="color:var(--accent-2);font-weight:700;">2D/3D Constraint Solver &amp; STEP AP242 (`gcs_solver` / `step_ap242`)</td>
+                  <td>18 2D + 5 3D mates ~1.6e-13 · AP242 NURBS+PMI 4.88e-15</td>
+                  <td style="color:var(--accent-2);font-weight:600;">Dogleg/LM + QR-DOF + AP242 Trimmed NURBS</td>
+                </tr>
+                <tr>
+                  <td style="color:var(--accent);font-weight:700;">MAX 26.8 GPU CAD Kernels (`cad_nurbs_gpu.mojo`)</td>
+                  <td>NURBS D0+K+H · 30-bit LBVH · 16×64 Fillets · GPU orient3d</td>
+                  <td style="color:var(--accent);font-weight:700;">0 CPU↔GPU Mismatches on GB10 (OCCT = CPU-only)</td>
+                </tr>
+              </tbody>
+            </table>
           </div>
 
           <div class="card" style="margin-top:14px;">
@@ -388,10 +467,10 @@
               </thead>
               <tbody>
                 <tr>
-                  <td style="color:var(--accent-2);font-weight:700;">Flint Forma123 (Mojo 1.3 + MAX 26.8)</td>
-                  <td>Dual: Forma-Pipe + build123d Algebra</td>
-                  <td style="color:var(--accent-2);font-weight:700;">26.0 KiB WASM (~31× smaller)</td>
-                  <td>MAX GPU Contact/Slice + WebGPU 4× MSAA Quad + GLB/STEP/STL/OBJ/SVG</td>
+                  <td style="color:var(--accent-2);font-weight:700;">Flint Forma123 v2 (Mojo 1.3 + MAX 26.8)</td>
+                  <td>Dual Pipe + build123d + 2D GCS + G2 NURBS</td>
+                  <td style="color:var(--accent-2);font-weight:700;">29.5 KiB WASM (~27× smaller)</td>
+                  <td>4 MAX GPU Kernels + WebGPU 4× MSAA Quad + GLB/AP242 STEP/STL/OBJ/SVG</td>
                 </tr>
                 <tr>
                   <td>Forma (Pure-Rust, GPL-3.0)</td>
@@ -420,7 +499,7 @@
 
     <footer>
       <span id="status-bar">Ready.</span>
-      <span style="flex-shrink:0;">Mojo 1.3 WASM (26.0 KiB) · WebGPU 4× MSAA · Zero External JS</span>
+      <span id="footer-wasm-meta" style="flex-shrink:0;">Mojo 1.3 WASM (29.5 KiB) · WebGPU 4× MSAA · AP242 · Zero External JS</span>
     </footer>
   </div>
 

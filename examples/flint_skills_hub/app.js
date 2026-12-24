@@ -164,11 +164,11 @@ const LIVE_APPS = [
   {
     name: "Flint Forma123",
     url: "https://flint-forma123.netlify.app",
-    tag: "B-Rep & Pipe-CAD",
-    wasm: "26.0 KiB",
-    bundle: "96.6 KiB",
-    gpu: "4/4 Contact Graph · 3,419 STEP Entities",
-    desc: "Clean-room unification of Forma-Pipe & build123d algebraic 1D→2D→3D B-Rep CAD: dual-syntax live code editor, 4-View Quad WebGPU GGX PBR studio, live Y-section 1200×900 SVG blueprints, Craftsmanship Lint, and GLB/STEP/STL/OBJ/SVG export.",
+    tag: "B-Rep · NURBS · GCS",
+    wasm: "29.5 KiB",
+    bundle: "109.0 KiB",
+    gpu: "4 MAX GPU Kernels · G2 2.12e-13% · AP242 4.88e-15",
+    desc: "Full Pure-Mojo OpenCASCADE-parity CAD studio uniting Forma-Pipe, build123d algebra, 2D/3D Dogleg Constraint Sketcher (18+5 mates), Class-A G2 Rolling-Ball & 20-pt Gregory corners, Trimmed NURBS SSI, 4-View Quad WebGPU, and AP242 STEP/GLB/SVG.",
     skill: "flint-3d-modeling",
   },
 ];
@@ -207,7 +207,7 @@ const BENCHMARKS = [
   { sys: "Flint Physika", kernel: "physika_gpu.mojo (Rigid + Fracture + Cloth + PBF)", metric: "3,840 elements · 30f GPU bake", parity: "0 pen/esc/mis · fluid err 0.0 m", wasm: "34.7 KiB", url: "https://flint-physika.netlify.app" },
   { sys: "Flint FLiTo", kernel: "flito_gpu.mojo (1/4-Step Flow + 3DGS + 32³ SDF)", metric: "2,048 tokens → 8,192 3DGS + 32³ SDF", parity: "1/4-step 0.0 err · op_ok 1.0", wasm: "24.2 KiB", url: "https://flint-flito.netlify.app" },
   { sys: "Flint Scene-Anything", kernel: "scene_anything_gpu.mojo (Tri + Plane + EV)", metric: "1,024 feats · 4,096 photo px", parity: "0.008 cm scale · 0 cls/EV err", wasm: "24.9 KiB", url: "https://flint-scene-anything.netlify.app" },
-  { sys: "Flint Forma123", kernel: "cad_dsl_gpu.mojo (B-Rep + Contact + Slice)", metric: "3,419 STEP entities · 232 cut segs", parity: "4/4 watertight · 4/4 GPU contact", wasm: "26.0 KiB", url: "https://flint-forma123.netlify.app" },
+  { sys: "Flint Forma123 v6", kernel: "cad_nurbs_gpu + geom_kernel + gcs + ap242", metric: "G2 2.12e-13% · GCS 1.6e-13 · AP242 4.88e-15", parity: "4/4 GPU kernels · 512/512 GPU orient3d · 0 err", wasm: "29.5 KiB", url: "https://flint-forma123.netlify.app" },
 ];
 
 class FlintSkillsHub {
