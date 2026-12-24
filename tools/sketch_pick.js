@@ -444,6 +444,22 @@ function _flintCompactLeafBounds(bounds, triCount, groupSize) {
   return grouped;
 }
 
+function _flintOrderedLeaf(positions, indices, start, end, bounds, meta, node) {
+  let x0 = Infinity, y0 = Infinity, z0 = Infinity;
+  let x1 = -Infinity, y1 = -Infinity, z1 = -Infinity;
+  for (let i = 3 * start; i < 3 * end; i++) {
+    const v = (indices ? indices[i] : i) * 3;
+    const x = positions[v], y = positions[v + 1], z = positions[v + 2];
+    x0 = Math.min(x0, x); y0 = Math.min(y0, y); z0 = Math.min(z0, z);
+    x1 = Math.max(x1, x); y1 = Math.max(y1, y); z1 = Math.max(z1, z);
+  }
+  if (!Number.isFinite(x0 + y0 + z0 + x1 + y1 + z1)) return false;
+  meta[node * 2] = start;
+  meta[node * 2 + 1] = start - end;
+  _flintWritePaddedBounds(bounds, node * 6, x0, y0, z0, x1, y1, z1);
+  return true;
+}
+
 // A balanced tree over contiguous triangles needs no sorting when the mesh is
 // already spatially ordered. Reject it if neighboring subtrees overlap heavily.
 function _flintOrderedTree(positions, indices, triCount, leafSize, depthLimit, packTriangles, fingerprint) {
@@ -457,18 +473,7 @@ function _flintOrderedTree(positions, indices, triCount, leafSize, depthLimit, p
   let node = 2 ** maxDepth - 1;
   for (let start = 0; start < triCount; start += leafSize) {
     const end = Math.min(start + leafSize, triCount);
-    let x0 = Infinity, y0 = Infinity, z0 = Infinity;
-    let x1 = -Infinity, y1 = -Infinity, z1 = -Infinity;
-    for (let i = 3 * start; i < 3 * end; i++) {
-      const v = (indices ? indices[i] : i) * 3;
-      const x = positions[v], y = positions[v + 1], z = positions[v + 2];
-      x0 = Math.min(x0, x); y0 = Math.min(y0, y); z0 = Math.min(z0, z);
-      x1 = Math.max(x1, x); y1 = Math.max(y1, y); z1 = Math.max(z1, z);
-    }
-    if (!Number.isFinite(x0 + y0 + z0 + x1 + y1 + z1)) return null;
-    meta[node * 2] = start;
-    meta[node * 2 + 1] = start - end;
-    _flintWritePaddedBounds(bounds, node * 6, x0, y0, z0, x1, y1, z1);
+    if (!_flintOrderedLeaf(positions, indices, start, end, bounds, meta, node)) return null;
     if (++node === nodeCount) node = leafCount - 1;
   }
   let overlapping = 0;

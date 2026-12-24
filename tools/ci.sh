@@ -42,7 +42,10 @@ V5_EXCLUDE=()   # v5 suite basenames that must not run here (none today)
 
 # Studio group: STUDIO_TEST_SUITES from tools/flint.sh (built at -O1 by `flint.sh test studio
 # --build-only`) plus the profile-compare CLI test. Run headless like the CPU suites.
-STUDIO_SUITES=("studio_profile_compare  tests/test_studio_profile_compare.sh")
+STUDIO_SUITES=()
+if [[ -z "${FLINT_STUDIO_SHARDS:-}" || "${FLINT_STUDIO_SHARD:-}" == 0 ]]; then
+    STUDIO_SUITES+=("studio_profile_compare  tests/test_studio_profile_compare.sh")
+fi
 mapfile -t _studio_names < <(bash "${ROOT}/tools/flint.sh" test --list-studio-suites)
 if [[ "${#_studio_names[@]}" -eq 0 ]]; then
     echo "[CI] ERROR: failed to query STUDIO_TEST_SUITES from tools/flint.sh" >&2
@@ -231,25 +234,17 @@ if [[ "$pr_fast" -eq 1 ]]; then
             _labs_to_run+=("$_lab")
         done
         if [[ "${#_labs_to_run[@]}" -gt 0 ]]; then
-            stamp "Running ${#_labs_to_run[@]} impacted EngineBenchSuite lab(s) in parallel (FLINT_CI_JOBS=${_lab_jobs}): ${_labs_to_run[*]}"
+            # Use the same optimization level as the full gate. Finish all builds
+            # before timing any lab so compilers don't compete with the samples.
+            stamp "Building impacted labs (-O3, ${_lab_jobs} jobs): ${_labs_to_run[*]}"
+            mkdir -p "${ROOT}/build/labs"
             _lab_pids=()
-            _lab_names=()
             _lab_active=0
             for _lab in "${_labs_to_run[@]}"; do
                 rm -f "${ROOT}/build/labs/lab_${_lab}_perf.csv"
-                if [[ "$_lab" == "render" ]]; then
-                    if [[ -n "$_lab_lvp" ]]; then
-                        env -u WAYLAND_DISPLAY -u DISPLAY VK_ICD_FILENAMES="$_lab_lvp" VK_DRIVER_FILES="$_lab_lvp" FLINT_HEADLESS=1 \
-                            bash tools/flint.sh lab render --fast > "$LOG_DIR/lab_render.log" 2>&1 &
-                    else
-                        env -u WAYLAND_DISPLAY -u DISPLAY FLINT_HEADLESS=1 \
-                            bash tools/flint.sh lab render --fast > "$LOG_DIR/lab_render.log" 2>&1 &
-                    fi
-                else
-                    bash tools/flint.sh lab "$_lab" --fast > "$LOG_DIR/lab_${_lab}.log" 2>&1 &
-                fi
+                bash tools/flint.sh compile-one "${ROOT}/labs/lab_${_lab}.mojo" \
+                    "${ROOT}/build/labs/flint-lab-${_lab}" -O3 > "$LOG_DIR/lab_${_lab}.log" 2>&1 &
                 _lab_pids+=("$!")
-                _lab_names+=("$_lab")
                 _lab_active=$(( _lab_active + 1 ))
                 if (( _lab_active >= _lab_jobs )); then
                     wait -n || true
@@ -259,8 +254,27 @@ if [[ "$pr_fast" -eq 1 ]]; then
             _lab_fail=0
             for _idx in "${!_lab_pids[@]}"; do
                 _lpid="${_lab_pids[$_idx]}"
-                _lname="${_lab_names[$_idx]}"
+                _lname="${_labs_to_run[$_idx]}"
                 if ! wait "$_lpid"; then
+                    tail -n 30 "$LOG_DIR/lab_${_lname}.log" || true
+                    stamp "FAIL build lab_${_lname}"
+                    _lab_fail=1
+                fi
+            done
+            if (( _lab_fail != 0 )); then
+                exit 1
+            fi
+            for _lname in "${_labs_to_run[@]}"; do
+                stamp "Measuring lab_${_lname}"
+                _lab_cmd=(bash tools/flint.sh lab "$_lname")
+                if [[ "$_lname" == "render" ]]; then
+                    _lab_env=(env -u WAYLAND_DISPLAY -u DISPLAY FLINT_HEADLESS=1)
+                    if [[ -n "$_lab_lvp" ]]; then
+                        _lab_env+=(VK_ICD_FILENAMES="$_lab_lvp" VK_DRIVER_FILES="$_lab_lvp")
+                    fi
+                    _lab_cmd=("${_lab_env[@]}" "${_lab_cmd[@]}")
+                fi
+                if ! "${_lab_cmd[@]}" >> "$LOG_DIR/lab_${_lname}.log" 2>&1; then
                     tail -n 30 "$LOG_DIR/lab_${_lname}.log" || true
                     stamp "FAIL lab_${_lname}"
                     _lab_fail=1

@@ -790,6 +790,24 @@ class TestFlintV6PublishAndTemplates(unittest.TestCase):
         self.assertIn("flint_speech_cancel", js_src)
         self.assertIn("window.speechSynthesis", js_src)
 
+    def test_studio_shards_partition_the_full_suite(self):
+        def suites(**env):
+            result = subprocess.run(
+                ["bash", "tools/ci.sh", "--list"], cwd=ROOT, text=True,
+                env={**os.environ, "FLINT_STUDIO_SHARD": "", "FLINT_STUDIO_SHARDS": "", **env},
+                capture_output=True, check=True,
+            )
+            return result.stdout.split("Studio suites (headless, -O1):\n")[1].splitlines()
+
+        full = suites()
+        groups = [suites(FLINT_STUDIO_SHARD=str(i), FLINT_STUDIO_SHARDS="3") for i in range(3)]
+        self.assertTrue(all(groups))
+        self.assertCountEqual(full, [line for group in groups for line in group])
+        self.assertEqual(sum("studio_profile_compare" in line for line in groups[0]), 1)
+        for shard, count in [("3", "3"), ("-1", "3"), ("0", "0"), ("x", "2"), ("0", ""), ("", "3")]:
+            with self.subTest(shard=shard, count=count), self.assertRaises(subprocess.CalledProcessError):
+                suites(FLINT_STUDIO_SHARD=shard, FLINT_STUDIO_SHARDS=count)
+
     def test_v11b_fail_closed_impacted_labs_engine_so_crash_dxf_macos_release(self):
         # 1. Fail-closed PR CI `--impacted-labs` in gate_verify.mojo & Lavapipe render lab in ci.sh
         gv_src = (TOOLS / "gate_verify.mojo").read_text(encoding="utf-8")
@@ -797,7 +815,8 @@ class TestFlintV6PublishAndTemplates(unittest.TestCase):
         self.assertIn("_parse_impacted_lab_tokens", gv_src)
         self.assertIn("checked == 0 perf metrics", gv_src)
         ci_sh_src = (TOOLS / "ci.sh").read_text(encoding="utf-8")
-        self.assertIn("lab render --fast", ci_sh_src)
+        self.assertIn('if [[ "$_lname" == "render" ]]', ci_sh_src)
+        self.assertIn('bash tools/flint.sh lab "$_lname"', ci_sh_src)
         self.assertIn("VK_ICD_FILENAMES", ci_sh_src)
 
         # 2. Real C-ABI `libflint_engine.so` exports & strict `pkg-cache --verify` in tools/flint.sh
@@ -944,10 +963,11 @@ class TestFlintV6PublishAndTemplates(unittest.TestCase):
                 self.assertGreater(len(buf.raw[:slen].decode("utf-8", "replace").strip()), 0)
                 self.assertTrue((ROOT / "build" / ".flint_engine_shim" / "flint_engine_shim.mojo").is_file())
 
-        # 2. Parallel `FLINT_CI_JOBS` lab execution in `tools/ci.sh --pr-fast`
+        # 2. Build labs in parallel, then time them in isolation.
         ci_sh_src = (TOOLS / "ci.sh").read_text(encoding="utf-8")
         self.assertIn("FLINT_CI_JOBS", ci_sh_src)
         self.assertIn("_lab_pids", ci_sh_src)
+        self.assertLess(ci_sh_src.index('wait "$_lpid"'), ci_sh_src.index('bash tools/flint.sh lab "$_lname"'))
         self.assertIn("wait -n", ci_sh_src)
         self.assertIn("FAIL lab_${_lname}", ci_sh_src)
 
