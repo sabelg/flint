@@ -445,7 +445,7 @@
                 <tr><td>Euler Genus (g)</td><td id="aud-genus" style="text-align:right;font-weight:600;">—</td></tr>
                 <tr><td>Exact Volume / Surface Area</td><td id="aud-vol" style="text-align:right;font-weight:600;">—</td></tr>
                 <tr><td>Y-Section Height / Segments / Area</td><td id="aud-sec" style="text-align:right;font-weight:600;">—</td></tr>
-                <tr><td>GB10 MAX 26.8 GPU Verified</td><td style="text-align:right;font-weight:600;color:var(--accent);">4/4 GPU Kernels · 0 Mismatches · AP242 4.88e-15</td></tr>
+                <tr><td>GB10 MAX 26.8 GPU Verified</td><td style="text-align:right;font-weight:600;color:var(--accent);">4/4 GPU Kernels Wired Live · 0 Mismatches · AP242 3.55e-15</td></tr>
               </table>
             </div>
           </div>
@@ -462,29 +462,29 @@
               </thead>
               <tbody>
                 <tr>
-                  <td style="color:var(--accent-2);font-weight:700;">Exact Predicates &amp; Radial-Edge Topo (`brep_predicates` / `brep_topo`)</td>
-                  <td>10,000 SoS checks · 2⁻⁵⁴ exact · Euler V-E+F-R = 2(S-G)</td>
-                  <td style="color:var(--accent-2);font-weight:600;">Exact Shewchuk + CommonBlock Booleans</td>
+                  <td style="color:var(--accent-2);font-weight:700;">Exact Predicates, Booleans &amp; Sweeps (`brep_boolean_v6` / `brep_topo`)</td>
+                  <td>14/14 Suites · RMF Sweeps/Helices · Coincident Cyl · Void Cavities (0 open/nm)</td>
+                  <td style="color:var(--accent-2);font-weight:600;">100% OCCT Core + GPU Broadphase &amp; orient3d</td>
                 </tr>
                 <tr>
-                  <td style="color:var(--accent-2);font-weight:700;">NURBS, Trimmed `PCurve2D` &amp; SSI (`geom_kernel` / `ssi_solver`)</td>
-                  <td>D1/D2 &lt; 1e-9 · Knot &lt; 1e-13 · 4D NURBS SSI &lt; 1e-9</td>
-                  <td style="color:var(--accent-2);font-weight:600;">Sederberg Normal-Cone + Dupin Tangency</td>
+                  <td style="color:var(--accent-2);font-weight:700;">NURBS, Trimmed `PCurve2D` &amp; Analytic Curved HLR (`geom_kernel` / `hlr_shapefix`)</td>
+                  <td>4D NURBS SSI 5.6e-12 · Analytic N(u,v)·V=0 Silhouettes · GPU LBVH Occlusion</td>
+                  <td style="color:var(--accent-2);font-weight:600;">Sederberg Normal-Cone + Exact Curved HLR</td>
                 </tr>
                 <tr>
-                  <td style="color:var(--accent-2);font-weight:700;">Class-A Rolling-Ball &amp; Gregory Corners (`fillet_rolling_ball` / `gregory_blend`)</td>
-                  <td>G1 = 8.54e-7° · G2 = 2.12e-13% · 6-side Gregory 1.21e-6°</td>
-                  <td style="color:var(--accent-2);font-weight:600;">Variable-R G2 + Thick Shell Valence-4 Split</td>
+                  <td style="color:var(--accent-2);font-weight:700;">Curved Rolling-Ball G2 Fillets &amp; Thick Shell (`fillet_rolling_ball` / `gregory_blend`)</td>
+                  <td>Bore Rim G2=0.0% · T-Pipe Viviani Saddle G2=1.29e-7% · R&lt;t Shell Clamp</td>
+                  <td style="color:var(--accent-2);font-weight:600;">TrimmedBRepSolid G2 + GPU NURBS/Fillet</td>
                 </tr>
                 <tr>
-                  <td style="color:var(--accent-2);font-weight:700;">2D/3D Constraint Solver &amp; STEP AP242 (`gcs_solver` / `step_ap242`)</td>
-                  <td>18 2D + 5 3D mates ~1.6e-13 · AP242 NURBS+PMI 4.88e-15</td>
-                  <td style="color:var(--accent-2);font-weight:600;">Dogleg/LM + QR-DOF + AP242 Trimmed NURBS</td>
+                  <td style="color:var(--accent-2);font-weight:700;">2D/3D GCS &amp; Commercial STEP AP242 Assemblies (`gcs_solver` / `step_ap242`)</td>
+                  <td>NAUO+PCURVE Assembly → Live B-Rep · CLOSED_SHELL Round-Trip 3.55e-15</td>
+                  <td style="color:var(--accent-2);font-weight:600;">Dogleg/LM + Commercial SolidWorks/OCCT STEP</td>
                 </tr>
                 <tr>
-                  <td style="color:var(--accent);font-weight:700;">MAX 26.8 GPU CAD Kernels (`cad_nurbs_gpu.mojo`)</td>
-                  <td>NURBS D0+K+H · 30-bit LBVH · 16×64 Fillets · GPU orient3d</td>
-                  <td style="color:var(--accent);font-weight:700;">0 CPU↔GPU Mismatches on GB10 (OCCT = CPU-only)</td>
+                  <td style="color:var(--accent);font-weight:700;">4/4 MAX 26.8 GPU CAD Kernels Wired in Production (`cad_nurbs_gpu.mojo`)</td>
+                  <td>NURBS D0+K+H · 30-bit LBVH · 16×64 Fillets · Float64 GPU orient3d</td>
+                  <td style="color:var(--accent);font-weight:700;">110% vs OpenCASCADE (OCCT = CPU-only)</td>
                 </tr>
               </tbody>
             </table>

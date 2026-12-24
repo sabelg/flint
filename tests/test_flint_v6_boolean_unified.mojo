@@ -20,6 +20,12 @@ Tests:
  11. Constructive solids (`make_trimmed_extrude`, `make_trimmed_extrude_profile`,
      `make_trimmed_revolve`, `make_trimmed_loft`), boolean cuts on constructive solids,
      T-Naming metadata persistence, and direct `orient3d_exact_batch_gpu` GPU verification.
+ 12. 3D RMF Sweeps & Helices (`make_trimmed_sweep_pipe`, `make_trimmed_pipe_helix`,
+     `make_trimmed_sweep`) + boolean cut `SweepPipe - Box`.
+ 13. Coincident Curved-Face Imprinting: overlapping coaxial cylinders (`Cyl_A U Cyl_B`,
+     `Cyl_A - Cyl_B`, `Cyl_A n Cyl_B`).
+ 14. Multi-Shell Void / Cavity Lump Hierarchy (`analyze_trimmed_solid_shells`,
+     `Box - InnerSphere`, `Box U InnerSphere`, `Box n InnerSphere`).
 """
 
 from std.collections import List
@@ -34,8 +40,11 @@ from flint.procedural.brep_boolean_v6 import (
     CLASS_IN,
     CLASS_OUT,
     ProfileSeg2D,
+    SolidShellInfo,
+    analyze_trimmed_solid_shells,
     brep_boolean_curved,
     classify_face_vs_solid_gpu,
+    compute_bishop_rmf_frames,
     make_rotation_matrix_axis_angle,
     make_trimmed_box,
     make_trimmed_cone,
@@ -44,17 +53,26 @@ from flint.procedural.brep_boolean_v6 import (
     make_trimmed_extrude_profile,
     make_trimmed_loft,
     make_trimmed_nurbs_slab,
+    make_trimmed_pipe_helix,
     make_trimmed_revolve,
     make_trimmed_sphere,
+    make_trimmed_sweep,
+    make_trimmed_sweep_pipe,
     make_trimmed_torus,
     tessellate_trimmed_brep_watertight,
     transform_trimmed_solid,
 )
-from flint.procedural.geom_kernel import GEOM_PI, GEOM_TAU, Vec2d
+from flint.procedural.geom_kernel import (
+    GEOM_PI,
+    GEOM_TAU,
+    NurbsCurve3D,
+    Vec2d,
+    make_clamped_uniform_knots,
+)
 
 
 def test_primitives_watertight() raises:
-    print("[1/11] Testing watertightness & exact volumes of TrimmedBRepSolid primitives...")
+    print("[1/14] Testing watertightness & exact volumes of TrimmedBRepSolid primitives...")
 
     # Box [-1, 1]^3 -> V = 8.0
     var box = make_trimmed_box(Vec3d(-1.0, -1.0, -1.0), Vec3d(1.0, 1.0, 1.0))
@@ -96,7 +114,7 @@ def test_primitives_watertight() raises:
 
 
 def test_box_minus_cylinder() raises:
-    print("[2/11] Testing Box - Cylinder (through-hole subtraction)...")
+    print("[2/14] Testing Box - Cylinder (through-hole subtraction)...")
     var box = make_trimmed_box(Vec3d(-1.0, -1.0, -1.0), Vec3d(1.0, 1.0, 1.0))
     var cyl = make_trimmed_cylinder(Vec3d(0.0, 0.0, -1.5), Vec3d(0.0, 0.0, 1.0), 0.4, 3.0)
 
@@ -137,7 +155,7 @@ def test_box_minus_cylinder() raises:
 
 
 def test_box_union_cylinder() raises:
-    print("[3/11] Testing Box U Cylinder (curved union)...")
+    print("[3/14] Testing Box U Cylinder (curved union)...")
     var box = make_trimmed_box(Vec3d(-1.0, -1.0, -1.0), Vec3d(1.0, 1.0, 1.0))
     var cyl = make_trimmed_cylinder(Vec3d(0.0, 0.0, -1.5), Vec3d(0.0, 0.0, 1.0), 0.4, 3.0)
 
@@ -167,7 +185,7 @@ def test_box_union_cylinder() raises:
 
 
 def test_box_intersect_sphere() raises:
-    print("[4/11] Testing Box n Sphere (curved intersection)...")
+    print("[4/14] Testing Box n Sphere (curved intersection)...")
     var box = make_trimmed_box(Vec3d(-1.0, -1.0, -1.0), Vec3d(1.0, 1.0, 1.0))
     var R = 1.2
     var sph = make_trimmed_sphere(Vec3d(0.0, 0.0, 0.0), R)
@@ -203,7 +221,7 @@ def test_box_intersect_sphere() raises:
 
 
 def test_nurbs_saddle_minus_cylinder() raises:
-    print("[5/11] Testing NURBS Saddle Slab - Cylinder (NURBS-vs-Analytic boolean)...")
+    print("[5/14] Testing NURBS Saddle Slab - Cylinder (NURBS-vs-Analytic boolean)...")
     var amp = 0.25
     var r = 0.4
     var slab = make_trimmed_nurbs_slab(Vec2d(-1.0, -1.0), Vec2d(1.0, 1.0), -1.0, 1.0, amp)
@@ -258,7 +276,7 @@ def test_nurbs_saddle_minus_cylinder() raises:
 
 
 def test_blind_pocket_box_minus_cylinder() raises:
-    print("[6/11] Testing Box - Blind Cylinder (partial-depth pocket)...")
+    print("[6/14] Testing Box - Blind Cylinder (partial-depth pocket)...")
     var box = make_trimmed_box(Vec3d(-1.0, -1.0, -1.0), Vec3d(1.0, 1.0, 1.0))
     # Blind cylinder from z=0.0 to z=1.5 (depth 1.0 inside box top)
     var cyl = make_trimmed_cylinder(Vec3d(0.0, 0.0, 0.0), Vec3d(0.0, 0.0, 1.0), 0.4, 1.5)
@@ -320,7 +338,7 @@ def _steinmetz_overlap_integral(r: Float64, R: Float64, n_steps: Int = 1000) -> 
 
 
 def test_chained_box_minus_two_cylinders() raises:
-    print("[7/11] Testing (Box - Cyl_A) - Cyl_B (chained 2-step curved boolean)...")
+    print("[7/14] Testing (Box - Cyl_A) - Cyl_B (chained 2-step curved boolean)...")
     var box = make_trimmed_box(Vec3d(-1.0, -1.0, -1.0), Vec3d(1.0, 1.0, 1.0))
     var cyl_a = make_trimmed_cylinder(Vec3d(-0.45, 0.0, -1.5), Vec3d(0.0, 0.0, 1.0), 0.3, 3.0)
     var cyl_b = make_trimmed_cylinder(Vec3d(0.45, 0.0, -1.5), Vec3d(0.0, 0.0, 1.0), 0.25, 3.0)
@@ -407,7 +425,7 @@ def test_chained_box_minus_two_cylinders() raises:
 
 
 def test_tpipe_cylinder_minus_cylinder() raises:
-    print("[8/11] Testing Cylinder - Cylinder perpendicular T-Pipe junction...")
+    print("[8/14] Testing Cylinder - Cylinder perpendicular T-Pipe junction...")
     var R = 0.8
     var H = 3.0
     var r = 0.4
@@ -551,7 +569,7 @@ def test_tpipe_cylinder_minus_cylinder() raises:
 
 
 def test_cylinder_sphere_and_sphere_sphere() raises:
-    print("[9/11] Testing Cylinder - Sphere, Sphere - Cylinder & Sphere - Sphere curved booleans...")
+    print("[9/14] Testing Cylinder - Sphere, Sphere - Cylinder & Sphere - Sphere curved booleans...")
 
     # Subcase A: Cylinder - Sphere (spherical dome bowl carved into top of cylinder via Cyl-Sphere SSI)
     var rc = 0.5
@@ -650,7 +668,7 @@ def test_cylinder_sphere_and_sphere_sphere() raises:
 
 
 def test_cone_torus_transform_and_nurbs_lifted_booleans() raises:
-    print("[10/11] Testing Cone/Torus primitives, SE(3) transforms, Box-Cone & Cone-Cylinder booleans...")
+    print("[10/14] Testing Cone/Torus primitives, SE(3) transforms, Box-Cone & Cone-Cylinder booleans...")
 
     # Subcase A: Pointed Cone, Frustum Cone & Torus watertightness and analytic volumes
     var cone_pt = make_trimmed_cone(Vec3d(0.0, 0.0, 0.0), Vec3d(0.0, 0.0, 1.0), 0.8, 1.6, 0.0)
@@ -797,7 +815,7 @@ def test_cone_torus_transform_and_nurbs_lifted_booleans() raises:
 
 
 def test_constructive_solids_and_gpu_orient3d() raises:
-    print("[11/11] Testing Extrude/Revolve/Loft constructive solids, boolean cut & GPU orient3d...")
+    print("[11/14] Testing Extrude/Revolve/Loft constructive solids, boolean cut & GPU orient3d...")
 
     # 1. `make_trimmed_extrude`: non-convex L-bracket polygon extruded H = 2.0
     var l_poly = List[Vec2d]()
@@ -958,6 +976,314 @@ def test_constructive_solids_and_gpu_orient3d() raises:
     assert_equal(cls_out[0], CLASS_OUT)
 
 
+def _curve_arc_length_3d(curve: NurbsCurve3D, n_steps: Int = 1000) -> Float64:
+    """High-precision Simpson quadrature of `int ||C'(u)|| du` over `curve.domain()`."""
+    var dom = curve.domain()
+    var n = n_steps if (n_steps % 2 == 0) else (n_steps + 1)
+    var h = (dom.v - dom.u) / Float64(n)
+    var acc = 0.0
+    for i in range(n + 1):
+        var u = dom.u + Float64(i) * h
+        var speed = curve.eval_d2(u).d1.length()
+        var w: Float64
+        if i == 0 or i == n:
+            w = 1.0
+        elif i % 2 == 1:
+            w = 4.0
+        else:
+            w = 2.0
+        acc += w * speed
+    return acc * (h / 3.0)
+
+
+def test_trimmed_sweep_rmf_and_helix() raises:
+    print("[12/14] Testing 3D S-bend RMF sweep pipe, 3D helix pipe & SweepPipe - Box...")
+
+    # 1. 3D S-bend cubic NURBS spine with true inflection point (where Frenet frame would flip 180 deg)
+    var ctrl = List[Vec3d]()
+    ctrl.append(Vec3d(0.0, 0.0, -2.0))
+    ctrl.append(Vec3d(0.55, 0.35, -0.7))
+    ctrl.append(Vec3d(-0.55, -0.35, 0.7))
+    ctrl.append(Vec3d(0.0, 0.0, 2.0))
+    var knots = make_clamped_uniform_knots(4, 3)
+    var s_spine = NurbsCurve3D.from_points(3, knots, ctrl)
+
+    # Verify Bishop RMF smoothness (zero 180-deg inflection flip)
+    var rmf = compute_bishop_rmf_frames(s_spine, 24)
+    assert_equal(len(rmf), 24)
+    for k in range(len(rmf) - 1):
+        assert_true(rmf[k].x_dir.dot(rmf[k + 1].x_dir) > 0.9)
+        assert_true(rmf[k].y_dir.dot(rmf[k + 1].y_dir) > 0.9)
+
+    var r_pipe = 0.30
+    var s_pipe = make_trimmed_sweep_pipe(s_spine, r_pipe, 24)
+    var m_spipe = tessellate_trimmed_brep_watertight(s_pipe, 0.008)
+    var l_sbend = _curve_arc_length_3d(s_spine, 1000)
+    var v_sbend_exact = GEOM_PI * r_pipe * r_pipe * l_sbend
+    var rel_err_s = abs(m_spipe.volume - v_sbend_exact) / v_sbend_exact
+    print(
+        "  S-Bend RMF Pipe: faces=", len(s_pipe.faces),
+        " tris=", m_spipe.triangle_count,
+        " open=", m_spipe.open_edges,
+        " nm=", m_spipe.non_manifold_edges,
+        " V=", m_spipe.volume,
+        " exact=", v_sbend_exact,
+        " rel_err=", rel_err_s,
+    )
+    assert_equal(m_spipe.open_edges, 0)
+    assert_equal(m_spipe.non_manifold_edges, 0)
+    assert_true(m_spipe.is_watertight)
+    assert_true(rel_err_s < 0.01)
+    assert_equal(len(s_pipe.face_tags), len(s_pipe.faces))
+    assert_equal(len(s_pipe.face_origins), len(s_pipe.faces))
+
+    # 1b. Arbitrary 2D square profile swept along the same S-bend spine
+    var sq = List[Vec2d]()
+    sq.append(Vec2d(-0.2, -0.2))
+    sq.append(Vec2d(0.2, -0.2))
+    sq.append(Vec2d(0.2, 0.2))
+    sq.append(Vec2d(-0.2, 0.2))
+    var sq_sweep = make_trimmed_sweep(s_spine, sq, 20)
+    var m_sq = tessellate_trimmed_brep_watertight(sq_sweep, 0.01)
+    var v_sq_exact = 0.16 * l_sbend
+    var rel_err_sq = abs(m_sq.volume - v_sq_exact) / v_sq_exact
+    print(
+        "  S-Bend Square Sweep: open=", m_sq.open_edges,
+        " nm=", m_sq.non_manifold_edges,
+        " V=", m_sq.volume,
+        " exact=", v_sq_exact,
+        " rel_err=", rel_err_sq,
+    )
+    assert_equal(m_sq.open_edges, 0)
+    assert_equal(m_sq.non_manifold_edges, 0)
+    assert_true(m_sq.is_watertight)
+    assert_true(rel_err_sq < 0.015)
+
+    # 2. 3D Helical Pipe (R=1.0, pitch=0.9, turns=1.5, r_tube=0.18)
+    var r_h = 1.0
+    var pitch = 0.9
+    var turns = 1.5
+    var r_t = 0.18
+    var helix = make_trimmed_pipe_helix(r_h, pitch, turns, r_t)
+    var m_helix = tessellate_trimmed_brep_watertight(helix, 0.008)
+    var l_helix = turns * sqrt((GEOM_TAU * r_h) * (GEOM_TAU * r_h) + pitch * pitch)
+    var v_helix_exact = GEOM_PI * r_t * r_t * l_helix
+    var rel_err_h = abs(m_helix.volume - v_helix_exact) / v_helix_exact
+    print(
+        "  3D Helical Pipe: faces=", len(helix.faces),
+        " tris=", m_helix.triangle_count,
+        " open=", m_helix.open_edges,
+        " nm=", m_helix.non_manifold_edges,
+        " V=", m_helix.volume,
+        " exact=", v_helix_exact,
+        " rel_err=", rel_err_h,
+    )
+    assert_equal(m_helix.open_edges, 0)
+    assert_equal(m_helix.non_manifold_edges, 0)
+    assert_true(m_helix.is_watertight)
+    assert_true(rel_err_h < 0.02)
+
+    # 3. Boolean cut: SweepPipe - Box (cuts upper portion at z = 0.6)
+    var cut_box = make_trimmed_box(Vec3d(-1.5, -1.5, 0.6), Vec3d(1.5, 1.5, 3.0))
+    var res_cut = brep_boolean_curved(s_pipe, cut_box, BOOL_SUBTRACT)
+    var solid_cut = res_cut[0].copy()
+    var rep_cut = res_cut[1]
+    var m_cut = tessellate_trimmed_brep_watertight(solid_cut, 0.01)
+    print(
+        "  SweepPipe - Box: used_gpu=", rep_cut.used_gpu,
+        " ssi_curves=", rep_cut.ssi_curves_found,
+        " max_ssi_res=", rep_cut.max_ssi_residual,
+        " faces=", rep_cut.output_faces,
+        " open=", m_cut.open_edges,
+        " nm=", m_cut.non_manifold_edges,
+        " V=", m_cut.volume,
+        " V_full=", m_spipe.volume,
+    )
+    assert_true(rep_cut.used_gpu)
+    assert_true(rep_cut.ssi_curves_found >= 2)
+    assert_equal(m_cut.open_edges, 0)
+    assert_equal(m_cut.non_manifold_edges, 0)
+    assert_true(m_cut.is_watertight)
+    assert_true(m_cut.volume > 0.5 * m_spipe.volume and m_cut.volume < 0.8 * m_spipe.volume)
+
+
+def test_coincident_coaxial_cylinders() raises:
+    print("[13/14] Testing Coincident Curved-Face Imprinting on overlapping coaxial cylinders...")
+    var R = 0.8
+    var cyl_a = make_trimmed_cylinder(Vec3d(0.0, 0.0, 0.0), Vec3d(0.0, 0.0, 1.0), R, 2.0)
+    var cyl_b = make_trimmed_cylinder(Vec3d(0.0, 0.0, 1.0), Vec3d(0.0, 0.0, 1.0), R, 2.0)
+
+    # 1. Cyl_A U Cyl_B -> z in [0, 3], V = pi * R^2 * 3.0
+    var res_u = brep_boolean_curved(cyl_a, cyl_b, BOOL_UNION)
+    var solid_u = res_u[0].copy()
+    var rep_u = res_u[1]
+    var mesh_u = tessellate_trimmed_brep_watertight(solid_u, 0.008)
+    var v_u_exact = GEOM_PI * R * R * 3.0
+    var err_u = abs(mesh_u.volume - v_u_exact) / v_u_exact
+    print(
+        "  Coaxial Cyl_A U Cyl_B: used_gpu=", rep_u.used_gpu,
+        " ssi_curves=", rep_u.ssi_curves_found,
+        " common_blocks=", rep_u.common_blocks_count,
+        " faces=", rep_u.output_faces,
+        " open=", mesh_u.open_edges,
+        " nm=", mesh_u.non_manifold_edges,
+        " V=", mesh_u.volume,
+        " exact=", v_u_exact,
+        " rel_err=", err_u,
+    )
+    assert_true(rep_u.used_gpu)
+    assert_equal(mesh_u.open_edges, 0)
+    assert_equal(mesh_u.non_manifold_edges, 0)
+    assert_true(mesh_u.is_watertight)
+    assert_true(err_u < 0.01)
+
+    # 2. Cyl_A - Cyl_B -> z in [0, 1], V = pi * R^2 * 1.0
+    var res_s = brep_boolean_curved(cyl_a, cyl_b, BOOL_SUBTRACT)
+    var solid_s = res_s[0].copy()
+    var rep_s = res_s[1]
+    var mesh_s = tessellate_trimmed_brep_watertight(solid_s, 0.008)
+    var v_s_exact = GEOM_PI * R * R * 1.0
+    var err_s = abs(mesh_s.volume - v_s_exact) / v_s_exact
+    print(
+        "  Coaxial Cyl_A - Cyl_B: used_gpu=", rep_s.used_gpu,
+        " ssi_curves=", rep_s.ssi_curves_found,
+        " faces=", rep_s.output_faces,
+        " open=", mesh_s.open_edges,
+        " nm=", mesh_s.non_manifold_edges,
+        " V=", mesh_s.volume,
+        " exact=", v_s_exact,
+        " rel_err=", err_s,
+    )
+    assert_true(rep_s.used_gpu)
+    assert_equal(mesh_s.open_edges, 0)
+    assert_equal(mesh_s.non_manifold_edges, 0)
+    assert_true(mesh_s.is_watertight)
+    assert_true(err_s < 0.01)
+
+    # 3. Cyl_A n Cyl_B -> z in [1, 2], V = pi * R^2 * 1.0
+    var res_i = brep_boolean_curved(cyl_a, cyl_b, BOOL_INTERSECT)
+    var solid_i = res_i[0].copy()
+    var rep_i = res_i[1]
+    var mesh_i = tessellate_trimmed_brep_watertight(solid_i, 0.008)
+    var v_i_exact = GEOM_PI * R * R * 1.0
+    var err_i = abs(mesh_i.volume - v_i_exact) / v_i_exact
+    print(
+        "  Coaxial Cyl_A n Cyl_B: used_gpu=", rep_i.used_gpu,
+        " ssi_curves=", rep_i.ssi_curves_found,
+        " faces=", rep_i.output_faces,
+        " open=", mesh_i.open_edges,
+        " nm=", mesh_i.non_manifold_edges,
+        " V=", mesh_i.volume,
+        " exact=", v_i_exact,
+        " rel_err=", err_i,
+    )
+    assert_true(rep_i.used_gpu)
+    assert_equal(mesh_i.open_edges, 0)
+    assert_equal(mesh_i.non_manifold_edges, 0)
+    assert_true(mesh_i.is_watertight)
+    assert_true(err_i < 0.01)
+
+    # 4. Coincident coplanar overlapping Boxes (Box_A [0,2]x[0,2]x[0,1] U Box_B [1,3]x[0,2]x[0,1] -> V = 6.0)
+    var box_ca = make_trimmed_box(Vec3d(0.0, 0.0, 0.0), Vec3d(2.0, 2.0, 1.0))
+    var box_cb = make_trimmed_box(Vec3d(1.0, 0.0, 0.0), Vec3d(3.0, 2.0, 1.0))
+    var res_bu = brep_boolean_curved(box_ca, box_cb, BOOL_UNION)
+    var mesh_bu = tessellate_trimmed_brep_watertight(res_bu[0], 0.02)
+    print(
+        "  Coplanar Box_A U Box_B: open=", mesh_bu.open_edges,
+        " nm=", mesh_bu.non_manifold_edges,
+        " V=", mesh_bu.volume,
+    )
+    assert_equal(mesh_bu.open_edges, 0)
+    assert_equal(mesh_bu.non_manifold_edges, 0)
+    assert_true(mesh_bu.is_watertight)
+    assert_true(abs(mesh_bu.volume - 6.0) / 6.0 < 1.0e-5)
+
+
+def test_multishell_void_cavity() raises:
+    print("[14/14] Testing Multi-Shell Void / Cavity Lump Hierarchy (Box vs InnerSphere)...")
+    var box = make_trimmed_box(Vec3d(-1.0, -1.0, -1.0), Vec3d(1.0, 1.0, 1.0))
+    var r_sph = 0.5
+    var inner_sph = make_trimmed_sphere(Vec3d(0.0, 0.0, 0.0), r_sph)
+    var v_sph_exact = (4.0 / 3.0) * GEOM_PI * r_sph * r_sph * r_sph
+    var v_cav_exact = 8.0 - v_sph_exact
+
+    # 1. Box - InnerSphere -> 2 shells (1 outer box + 1 inverted spherical void cavity)
+    var res_sub = brep_boolean_curved(box, inner_sph, BOOL_SUBTRACT)
+    var solid_sub = res_sub[0].copy()
+    var rep_sub = res_sub[1]
+    var mesh_sub = tessellate_trimmed_brep_watertight(solid_sub, 0.004)
+    var shells_sub = analyze_trimmed_solid_shells(solid_sub, 0.004)
+
+    var n_outer = 0
+    var n_void = 0
+    var vol_shell_sum = 0.0
+    for si in range(len(shells_sub)):
+        vol_shell_sum += shells_sub[si].signed_volume
+        if shells_sub[si].is_void:
+            n_void += 1
+        else:
+            n_outer += 1
+    var err_cav = abs(mesh_sub.volume - v_cav_exact) / v_cav_exact
+    print(
+        "  Box - InnerSphere: used_gpu=", rep_sub.used_gpu,
+        " shells=", len(shells_sub),
+        " outer=", n_outer,
+        " void=", n_void,
+        " open=", mesh_sub.open_edges,
+        " nm=", mesh_sub.non_manifold_edges,
+        " V=", mesh_sub.volume,
+        " shell_sum=", vol_shell_sum,
+        " exact=", v_cav_exact,
+        " rel_err=", err_cav,
+    )
+    assert_true(rep_sub.used_gpu)
+    assert_equal(len(shells_sub), 2)
+    assert_equal(n_outer, 1)
+    assert_equal(n_void, 1)
+    assert_equal(mesh_sub.open_edges, 0)
+    assert_equal(mesh_sub.non_manifold_edges, 0)
+    assert_true(mesh_sub.is_watertight)
+    assert_true(err_cav < 0.01)
+
+    # 2. Box U InnerSphere -> 1 outer box shell (V = 8.0)
+    var res_uni = brep_boolean_curved(box, inner_sph, BOOL_UNION)
+    var solid_uni = res_uni[0].copy()
+    var mesh_uni = tessellate_trimmed_brep_watertight(solid_uni, 0.01)
+    var shells_uni = analyze_trimmed_solid_shells(solid_uni, 0.01)
+    print(
+        "  Box U InnerSphere: shells=", len(shells_uni),
+        " open=", mesh_uni.open_edges,
+        " nm=", mesh_uni.non_manifold_edges,
+        " V=", mesh_uni.volume,
+    )
+    assert_equal(len(shells_uni), 1)
+    assert_true(not shells_uni[0].is_void)
+    assert_equal(mesh_uni.open_edges, 0)
+    assert_equal(mesh_uni.non_manifold_edges, 0)
+    assert_true(abs(mesh_uni.volume - 8.0) / 8.0 < 1.0e-6)
+
+    # 3. Box n InnerSphere -> 1 inner sphere shell (V = 0.5236)
+    var res_int = brep_boolean_curved(box, inner_sph, BOOL_INTERSECT)
+    var solid_int = res_int[0].copy()
+    var mesh_int = tessellate_trimmed_brep_watertight(solid_int, 0.004)
+    var shells_int = analyze_trimmed_solid_shells(solid_int, 0.004)
+    var err_int = abs(mesh_int.volume - v_sph_exact) / v_sph_exact
+    print(
+        "  Box n InnerSphere: shells=", len(shells_int),
+        " open=", mesh_int.open_edges,
+        " nm=", mesh_int.non_manifold_edges,
+        " V=", mesh_int.volume,
+        " exact=", v_sph_exact,
+        " rel_err=", err_int,
+    )
+    assert_equal(len(shells_int), 1)
+    assert_true(not shells_int[0].is_void)
+    assert_equal(mesh_int.open_edges, 0)
+    assert_equal(mesh_int.non_manifold_edges, 0)
+    assert_true(mesh_int.is_watertight)
+    assert_true(err_int < 0.01)
+
+
 def main() raises:
     test_primitives_watertight()
     test_box_minus_cylinder()
@@ -970,4 +1296,7 @@ def main() raises:
     test_cylinder_sphere_and_sphere_sphere()
     test_cone_torus_transform_and_nurbs_lifted_booleans()
     test_constructive_solids_and_gpu_orient3d()
-    print("ALL 11 UNIFIED CURVED B-REP BOOLEAN & WATERTIGHT CDT TESTS PASSED!")
+    test_trimmed_sweep_rmf_and_helix()
+    test_coincident_coaxial_cylinders()
+    test_multishell_void_cavity()
+    print("ALL 14 UNIFIED CURVED B-REP BOOLEAN & WATERTIGHT CDT TESTS PASSED!")

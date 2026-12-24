@@ -30,7 +30,7 @@ Tests:
 """
 
 from std.collections import List
-from std.math import abs
+from std.math import abs, sqrt
 from std.testing import assert_equal, assert_false, assert_true
 
 from flint.core.math import Vec3
@@ -45,12 +45,24 @@ from flint.procedural.brep import (
     wire_circle,
     wire_rect,
 )
+from flint.procedural.brep_boolean_v6 import (
+    BOOL_SUBTRACT,
+    brep_boolean_curved,
+    make_trimmed_box,
+    make_trimmed_cone,
+    make_trimmed_cylinder,
+    make_trimmed_sphere,
+    make_trimmed_torus,
+    tessellate_trimmed_brep_watertight,
+)
 from flint.procedural.brep_query import brep_measure, brep_validate
 from flint.procedural.hlr_shapefix import (
     HLR_HIDDEN,
     HLR_VISIBLE,
+    compute_curved_hlr_v6,
     compute_hlr_projection,
     export_hlr_svg,
+    import_commercial_step_assembly_v6,
     import_commercial_step_v6,
     make_hlr_hollow_plate,
     shapefix_heal_solid,
@@ -917,6 +929,444 @@ def test_solidworks_inch_assembly_torture() raises:
     )
 
 
+# ============================================================================
+# Test 6: Commercial Multi-Part STEP Assembly -> Live TrimmedBRepSolid + Boolean
+# ============================================================================
+
+
+def test_commercial_step_assembly_to_trimmed_brep() raises:
+    var step_assy = String(
+        "ISO-10303-21;\n"
+        "HEADER;\n"
+        "/* SolidWorks Imperial Multi-Part Assembly: NAUO + SE(3) + PCURVE + Complex Rational NURBS */\n"
+        "FILE_DESCRIPTION(('SolidWorks Imperial Multi-Part Assembly'),'2;1');\n"
+        "FILE_NAME('flange_pin_assy.STEP','2026-12-24T06:55:00',('Flint'),('SolidWorks'),\n"
+        "  'SolidWorks 2025 SP4','SOLIDWORKS 2025','');\n"
+        "FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));\n"
+        "ENDSEC;\n"
+        "DATA;\n"
+        "/* Complex Imperial INCH Length Unit + SI Angle Units */\n"
+        "#10 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI., .METRE.) );\n"
+        "#11 = LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4), #10);\n"
+        "#12 = DIMENSIONAL_EXPONENTS(1., 0., 0., 0., 0., 0., 0.);\n"
+        "#13 = ( CONVERSION_BASED_UNIT('INCH', #11)\n"
+        "        LENGTH_UNIT()\n"
+        "        NAMED_UNIT(#12) );\n"
+        "#14 = ( NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($, .RADIAN.) );\n"
+        "#15 = ( NAMED_UNIT(*) SI_UNIT($, .STERADIAN.) SOLID_ANGLE_UNIT() );\n"
+        "#16 = UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-05), #13, 'distance_accuracy_value', '');\n"
+        "#17 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3)\n"
+        "        GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#16))\n"
+        "        GLOBAL_UNIT_ASSIGNED_CONTEXT((#13, #14, #15))\n"
+        "        REPRESENTATION_CONTEXT('3D', 'Imperial Inch Context') );\n"
+        "#18 = ( GEOMETRIC_REPRESENTATION_CONTEXT(2)\n"
+        "        PARAMETRIC_REPRESENTATION_CONTEXT()\n"
+        "        REPRESENTATION_CONTEXT('2D', '') );\n"
+        "\n"
+        "/* Assembly Product Tree */\n"
+        "#100 = APPLICATION_CONTEXT('automotive design');\n"
+        "#101 = PRODUCT_CONTEXT('', #100, 'mechanical');\n"
+        "#102 = PRODUCT('ASM-100', 'Flange_Pin_Assy', '', (#101));\n"
+        "#103 = PRODUCT_DEFINITION_FORMATION('1', '', #102);\n"
+        "#104 = PRODUCT_DEFINITION_CONTEXT('part definition', #100, 'design');\n"
+        "#105 = PRODUCT_DEFINITION('design', '', #103, #104);\n"
+        "\n"
+        "#110 = PRODUCT('PRT-201', 'Machined_Flange_Block', '', (#101));\n"
+        "#111 = PRODUCT_DEFINITION_FORMATION('1', '', #110);\n"
+        "#112 = PRODUCT_DEFINITION('design', '', #111, #104);\n"
+        "#113 = PRODUCT_DEFINITION_SHAPE('', '', #112);\n"
+        "\n"
+        "#120 = PRODUCT('PRT-202', 'Locating_Pin_Collar', '', (#101));\n"
+        "#121 = PRODUCT_DEFINITION_FORMATION('1', '', #120);\n"
+        "#122 = PRODUCT_DEFINITION('design', '', #121, #104);\n"
+        "#123 = PRODUCT_DEFINITION_SHAPE('', '', #122);\n"
+        "\n"
+        "/* Shared Directions & Assembly SE(3) Placement Frames (in inches) */\n"
+        "#200 = CARTESIAN_POINT('Origin', (0., 0., 0.));\n"
+        "#201 = DIRECTION('PosZ', (0., 0., 1.));\n"
+        "#202 = DIRECTION('PosX', (1., 0., 0.));\n"
+        "#203 = DIRECTION('PosY', (0., 1., 0.));\n"
+        "#204 = AXIS2_PLACEMENT_3D('RootFrame', #200, #201, #202);\n"
+        "#205 = CARTESIAN_POINT('FlangeOrigin', (2., 1., 0.5));\n"
+        "#206 = AXIS2_PLACEMENT_3D('FlangePlace', #205, #201, #203);\n"
+        "#207 = CARTESIAN_POINT('PinOrigin', (8., 2., 0.));\n"
+        "#208 = AXIS2_PLACEMENT_3D('PinPlace', #207, #201, #202);\n"
+        "#209 = DIRECTION('NegZ', (0., 0., -1.));\n"
+        "#210 = DIRECTION('NegX', (-1., 0., 0.));\n"
+        "#211 = DIRECTION('NegY', (0., -1., 0.));\n"
+        "\n"
+        "/* ================================================================== */\n"
+        "/* Body 0: Machined_Flange_Block [0,4] x [0,3] x [0,2] inches         */\n"
+        "/*   Top face (z=2) is a complex rational bicubic/biquadratic NURBS   */\n"
+        "/*   surface with explicit 2D PCURVEs on all 4 top edges!             */\n"
+        "/* ================================================================== */\n"
+        "#300 = CARTESIAN_POINT('B000', (0., 0., 0.));\n"
+        "#301 = CARTESIAN_POINT('B100', (4., 0., 0.));\n"
+        "#302 = CARTESIAN_POINT('B110', (4., 3., 0.));\n"
+        "#303 = CARTESIAN_POINT('B010', (0., 3., 0.));\n"
+        "#304 = CARTESIAN_POINT('T001', (0., 0., 2.));\n"
+        "#305 = CARTESIAN_POINT('T101', (4., 0., 2.));\n"
+        "#306 = CARTESIAN_POINT('T111', (4., 3., 2.));\n"
+        "#307 = CARTESIAN_POINT('T011', (0., 3., 2.));\n"
+        "\n"
+        "#310 = VERTEX_POINT('V0', #300);\n"
+        "#311 = VERTEX_POINT('V1', #301);\n"
+        "#312 = VERTEX_POINT('V2', #302);\n"
+        "#313 = VERTEX_POINT('V3', #303);\n"
+        "#314 = VERTEX_POINT('V4', #304);\n"
+        "#315 = VERTEX_POINT('V5', #305);\n"
+        "#316 = VERTEX_POINT('V6', #306);\n"
+        "#317 = VERTEX_POINT('V7', #307);\n"
+        "\n"
+        "/* Complex multi-line rational 3x3 NURBS top surface at z = 2.0 in */\n"
+        "#320 = CARTESIAN_POINT('', (0., 1.5, 2.));\n"
+        "#321 = CARTESIAN_POINT('', (2., 0., 2.));\n"
+        "#322 = CARTESIAN_POINT('', (2., 1.5, 2.));\n"
+        "#323 = CARTESIAN_POINT('', (2., 3., 2.));\n"
+        "#324 = CARTESIAN_POINT('', (4., 1.5, 2.));\n"
+        "#325 = ( BOUNDED_SURFACE()\n"
+        "         B_SPLINE_SURFACE(2, 2, (\n"
+        "           (#304, #320, #307),\n"
+        "           (#321, #322, #323),\n"
+        "           (#305, #324, #306)),\n"
+        "           .PLANE_SURF., .F., .F., .F.)\n"
+        "         B_SPLINE_SURFACE_WITH_KNOTS((3, 3), (3, 3), (0., 1.), (0., 1.), .PIECEWISE_BEZIER_KNOTS.)\n"
+        "         GEOMETRIC_REPRESENTATION_ITEM()\n"
+        "         RATIONAL_B_SPLINE_SURFACE((\n"
+        "           (1., 0.707106781186548, 1.),\n"
+        "           (0.707106781186548, 0.5, 0.707106781186548),\n"
+        "           (1., 0.707106781186548, 1.)))\n"
+        "         REPRESENTATION_ITEM('Top_Rational_NURBS_Deck')\n"
+        "         SURFACE() );\n"
+        "\n"
+        "/* 5 Planar Face Surfaces */\n"
+        "#330 = AXIS2_PLACEMENT_3D('PlBot', #300, #209, #203);\n"
+        "#331 = PLANE('BotPlane', #330);\n"
+        "#332 = AXIS2_PLACEMENT_3D('PlFront', #300, #211, #202);\n"
+        "#333 = PLANE('FrontPlane', #332);\n"
+        "#334 = AXIS2_PLACEMENT_3D('PlRight', #301, #202, #203);\n"
+        "#335 = PLANE('RightPlane', #334);\n"
+        "#336 = AXIS2_PLACEMENT_3D('PlBack', #303, #203, #201);\n"
+        "#337 = PLANE('BackPlane', #336);\n"
+        "#338 = AXIS2_PLACEMENT_3D('PlLeft', #300, #210, #201);\n"
+        "#339 = PLANE('LeftPlane', #338);\n"
+        "\n"
+        "/* 3D Line Curves for the 12 Block Edges */\n"
+        "#340 = VECTOR('', #202, 4.); #341 = VECTOR('', #203, 3.);\n"
+        "#342 = VECTOR('', #210, 4.); #343 = VECTOR('', #211, 3.);\n"
+        "#344 = VECTOR('', #201, 2.);\n"
+        "#350 = LINE('LB0', #300, #340); #351 = LINE('LB1', #301, #341);\n"
+        "#352 = LINE('LB2', #302, #342); #353 = LINE('LB3', #303, #343);\n"
+        "#354 = LINE('LT0', #304, #340); #355 = LINE('LT1', #305, #341);\n"
+        "#356 = LINE('LT2', #306, #342); #357 = LINE('LT3', #307, #343);\n"
+        "#358 = LINE('LV0', #300, #344); #359 = LINE('LV1', #301, #344);\n"
+        "#360 = LINE('LV2', #302, #344); #361 = LINE('LV3', #303, #344);\n"
+        "\n"
+        "/* 2D PCURVEs on the Complex Rational Top NURBS Surface (#325) */\n"
+        "#370 = CARTESIAN_POINT('', (0., 0.));\n"
+        "#371 = CARTESIAN_POINT('', (1., 0.));\n"
+        "#372 = CARTESIAN_POINT('', (1., 1.));\n"
+        "#373 = CARTESIAN_POINT('', (0., 1.));\n"
+        "#374 = DIRECTION('', (1., 0.)); #375 = DIRECTION('', (0., 1.));\n"
+        "#376 = DIRECTION('', (-1., 0.)); #377 = DIRECTION('', (0., -1.));\n"
+        "#378 = VECTOR('', #374, 1.); #379 = VECTOR('', #375, 1.);\n"
+        "#380 = VECTOR('', #376, 1.); #381 = VECTOR('', #377, 1.);\n"
+        "#382 = LINE('PC2D_T0', #370, #378); #383 = DEFINITIONAL_REPRESENTATION('', (#382), #18);\n"
+        "#384 = PCURVE('PC_T0', #325, #383); #385 = SURFACE_CURVE('SC_T0', #354, (#384), .PCURVE_S1.);\n"
+        "#386 = LINE('PC2D_T1', #371, #379); #387 = DEFINITIONAL_REPRESENTATION('', (#386), #18);\n"
+        "#388 = PCURVE('PC_T1', #325, #387); #389 = SURFACE_CURVE('SC_T1', #355, (#388), .PCURVE_S1.);\n"
+        "#390 = LINE('PC2D_T2', #372, #380); #391 = DEFINITIONAL_REPRESENTATION('', (#390), #18);\n"
+        "#392 = PCURVE('PC_T2', #325, #391); #393 = SURFACE_CURVE('SC_T2', #356, (#392), .PCURVE_S1.);\n"
+        "#394 = LINE('PC2D_T3', #373, #381); #395 = DEFINITIONAL_REPRESENTATION('', (#394), #18);\n"
+        "#396 = PCURVE('PC_T3', #325, #395); #397 = SURFACE_CURVE('SC_T3', #357, (#396), .PCURVE_S1.);\n"
+        "\n"
+        "/* 12 Canonical EDGE_CURVEs */\n"
+        "#400 = EDGE_CURVE('EB0', #310, #311, #350, .T.);\n"
+        "#401 = EDGE_CURVE('EB1', #311, #312, #351, .T.);\n"
+        "#402 = EDGE_CURVE('EB2', #312, #313, #352, .T.);\n"
+        "#403 = EDGE_CURVE('EB3', #313, #310, #353, .T.);\n"
+        "#404 = EDGE_CURVE('ET0', #314, #315, #385, .T.);\n"
+        "#405 = EDGE_CURVE('ET1', #315, #316, #389, .T.);\n"
+        "#406 = EDGE_CURVE('ET2', #316, #317, #393, .T.);\n"
+        "#407 = EDGE_CURVE('ET3', #317, #314, #397, .T.);\n"
+        "#408 = EDGE_CURVE('EV0', #310, #314, #358, .T.);\n"
+        "#409 = EDGE_CURVE('EV1', #311, #315, #359, .T.);\n"
+        "#410 = EDGE_CURVE('EV2', #312, #316, #360, .T.);\n"
+        "#411 = EDGE_CURVE('EV3', #313, #317, #361, .T.);\n"
+        "\n"
+        "/* 6 ADVANCED_FACEs for Machined_Flange_Block */\n"
+        "/* Bottom (-Z): V0->V3->V2->V1 */\n"
+        "#420 = ORIENTED_EDGE('', *, *, #403, .F.); #421 = ORIENTED_EDGE('', *, *, #402, .F.);\n"
+        "#422 = ORIENTED_EDGE('', *, *, #401, .F.); #423 = ORIENTED_EDGE('', *, *, #400, .F.);\n"
+        "#424 = EDGE_LOOP('', (#420, #421, #422, #423)); #425 = FACE_OUTER_BOUND('', #424, .T.);\n"
+        "#426 = ADVANCED_FACE('FlangeBot', (#425), #331, .T.);\n"
+        "/* Top (+Z NURBS): V4->V5->V6->V7 */\n"
+        "#430 = ORIENTED_EDGE('', *, *, #404, .T.); #431 = ORIENTED_EDGE('', *, *, #405, .T.);\n"
+        "#432 = ORIENTED_EDGE('', *, *, #406, .T.); #433 = ORIENTED_EDGE('', *, *, #407, .T.);\n"
+        "#434 = EDGE_LOOP('', (#430, #431, #432, #433)); #435 = FACE_OUTER_BOUND('', #434, .T.);\n"
+        "#436 = ADVANCED_FACE('FlangeTopNURBS', (#435), #325, .T.);\n"
+        "/* Front (-Y): V0->V1->V5->V4 */\n"
+        "#440 = ORIENTED_EDGE('', *, *, #400, .T.); #441 = ORIENTED_EDGE('', *, *, #409, .T.);\n"
+        "#442 = ORIENTED_EDGE('', *, *, #404, .F.); #443 = ORIENTED_EDGE('', *, *, #408, .F.);\n"
+        "#444 = EDGE_LOOP('', (#440, #441, #442, #443)); #445 = FACE_OUTER_BOUND('', #444, .T.);\n"
+        "#446 = ADVANCED_FACE('FlangeFront', (#445), #333, .T.);\n"
+        "/* Right (+X): V1->V2->V6->V5 */\n"
+        "#450 = ORIENTED_EDGE('', *, *, #401, .T.); #451 = ORIENTED_EDGE('', *, *, #410, .T.);\n"
+        "#452 = ORIENTED_EDGE('', *, *, #405, .F.); #453 = ORIENTED_EDGE('', *, *, #409, .F.);\n"
+        "#454 = EDGE_LOOP('', (#450, #451, #452, #453)); #455 = FACE_OUTER_BOUND('', #454, .T.);\n"
+        "#456 = ADVANCED_FACE('FlangeRight', (#455), #335, .T.);\n"
+        "/* Back (+Y): V2->V3->V7->V6 */\n"
+        "#460 = ORIENTED_EDGE('', *, *, #402, .T.); #461 = ORIENTED_EDGE('', *, *, #411, .T.);\n"
+        "#462 = ORIENTED_EDGE('', *, *, #406, .F.); #463 = ORIENTED_EDGE('', *, *, #410, .F.);\n"
+        "#464 = EDGE_LOOP('', (#460, #461, #462, #463)); #465 = FACE_OUTER_BOUND('', #464, .T.);\n"
+        "#466 = ADVANCED_FACE('FlangeBack', (#465), #337, .T.);\n"
+        "/* Left (-X): V3->V0->V4->V7 */\n"
+        "#470 = ORIENTED_EDGE('', *, *, #403, .T.); #471 = ORIENTED_EDGE('', *, *, #408, .T.);\n"
+        "#472 = ORIENTED_EDGE('', *, *, #407, .F.); #473 = ORIENTED_EDGE('', *, *, #411, .F.);\n"
+        "#474 = EDGE_LOOP('', (#470, #471, #472, #473)); #475 = FACE_OUTER_BOUND('', #474, .T.);\n"
+        "#476 = ADVANCED_FACE('FlangeLeft', (#475), #339, .T.);\n"
+        "\n"
+        "#489 = CLOSED_SHELL('FlangeShell', (#426, #436, #446, #456, #466, #476));\n"
+        "#490 = MANIFOLD_SOLID_BREP('Machined_Flange_Solid', #489);\n"
+        "#491 = ADVANCED_BREP_SHAPE_REPRESENTATION('Flange_Rep', (#490, #204), #17);\n"
+        "#492 = SHAPE_DEFINITION_REPRESENTATION(#113, #491);\n"
+        "\n"
+        "/* ================================================================== */\n"
+        "/* Body 1: Locating_Pin_Collar (R=0.75 in, H=3.0 in, SolidWorks Cyl)  */\n"
+        "/* ================================================================== */\n"
+        "#600 = CARTESIAN_POINT('PinBotC', (0., 0., 0.));\n"
+        "#601 = CARTESIAN_POINT('PinTopC', (0., 0., 3.));\n"
+        "#602 = CARTESIAN_POINT('PinBotSeam', (0.75, 0., 0.));\n"
+        "#603 = CARTESIAN_POINT('PinTopSeam', (0.75, 0., 3.));\n"
+        "#604 = VERTEX_POINT('PV0', #602);\n"
+        "#605 = VERTEX_POINT('PV1', #603);\n"
+        "#606 = AXIS2_PLACEMENT_3D('PinCylAx', #600, #201, #202);\n"
+        "#607 = AXIS2_PLACEMENT_3D('PinTopAx', #601, #201, #202);\n"
+        "#608 = AXIS2_PLACEMENT_3D('PinBotOutAx', #600, #209, #202);\n"
+        "#609 = CYLINDRICAL_SURFACE('PinWallSurf', #606, 0.75);\n"
+        "#610 = PLANE('PinTopPlane', #607);\n"
+        "#611 = PLANE('PinBotPlane', #608);\n"
+        "#612 = CIRCLE('PinBotCirc', #606, 0.75);\n"
+        "#613 = CIRCLE('PinTopCirc', #607, 0.75);\n"
+        "#614 = EDGE_CURVE('PinBotEdge', #604, #604, #612, .T.);\n"
+        "#615 = EDGE_CURVE('PinTopEdge', #605, #605, #613, .T.);\n"
+        "#616 = ORIENTED_EDGE('', *, *, #614, .T.);\n"
+        "#617 = ORIENTED_EDGE('', *, *, #615, .T.);\n"
+        "#618 = ORIENTED_EDGE('', *, *, #614, .F.);\n"
+        "#619 = EDGE_LOOP('', (#616)); #620 = FACE_OUTER_BOUND('', #619, .T.);\n"
+        "#621 = EDGE_LOOP('', (#617)); #622 = FACE_BOUND('', #621, .T.);\n"
+        "#623 = ADVANCED_FACE('PinWall', (#620, #622), #609, .T.);\n"
+        "#624 = EDGE_LOOP('', (#617)); #625 = FACE_OUTER_BOUND('', #624, .T.);\n"
+        "#626 = ADVANCED_FACE('PinTopCap', (#625), #610, .T.);\n"
+        "#627 = EDGE_LOOP('', (#618)); #628 = FACE_OUTER_BOUND('', #627, .T.);\n"
+        "#629 = ADVANCED_FACE('PinBotCap', (#628), #611, .T.);\n"
+        "#689 = CLOSED_SHELL('PinShell', (#623, #626, #629));\n"
+        "#690 = MANIFOLD_SOLID_BREP('Locating_Pin_Solid', #689);\n"
+        "#691 = ADVANCED_BREP_SHAPE_REPRESENTATION('Pin_Rep', (#690, #204), #17);\n"
+        "#692 = SHAPE_DEFINITION_REPRESENTATION(#123, #691);\n"
+        "\n"
+        "/* Top-Level Assembly Rep & NAUO + CDSR + SE(3) Rigid Transforms */\n"
+        "#699 = SHAPE_REPRESENTATION('TopAssy_Rep', (#204, #206, #208), #17);\n"
+        "#700 = NEXT_ASSEMBLY_USAGE_OCCURRENCE('1', 'Machined_Flange_Block-1', '', #105, #112, $);\n"
+        "#701 = PRODUCT_DEFINITION_SHAPE('', '', #700);\n"
+        "#702 = ITEM_DEFINED_TRANSFORMATION('', '', #204, #206);\n"
+        "#703 = ( REPRESENTATION_RELATIONSHIP('', '', #491, #699)\n"
+        "         REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#702)\n"
+        "         SHAPE_REPRESENTATION_RELATIONSHIP() );\n"
+        "#704 = CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#703, #701);\n"
+        "\n"
+        "#710 = NEXT_ASSEMBLY_USAGE_OCCURRENCE('2', 'Locating_Pin_Collar-1', '', #105, #122, $);\n"
+        "#711 = PRODUCT_DEFINITION_SHAPE('', '', #710);\n"
+        "#712 = ITEM_DEFINED_TRANSFORMATION('', '', #204, #208);\n"
+        "#713 = ( REPRESENTATION_RELATIONSHIP('', '', #691, #699)\n"
+        "         REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#712)\n"
+        "         SHAPE_REPRESENTATION_RELATIONSHIP() );\n"
+        "#714 = CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#713, #711);\n"
+        "\n"
+        "/* STYLED_ITEM -> COLOUR_RGB for Both Assembly Bodies */\n"
+        "#800 = COLOUR_RGB('MachinedSteelBlue', 0.20, 0.45, 0.78);\n"
+        "#801 = FILL_AREA_STYLE_COLOUR('', #800);\n"
+        "#802 = FILL_AREA_STYLE('', (#801));\n"
+        "#803 = SURFACE_STYLE_FILL_AREA(#802);\n"
+        "#804 = SURFACE_SIDE_STYLE('', (#803));\n"
+        "#805 = SURFACE_STYLE_USAGE(.BOTH., #804);\n"
+        "#806 = PRESENTATION_STYLE_ASSIGNMENT((#805));\n"
+        "#807 = STYLED_ITEM('FlangeStyle', (#806), #490);\n"
+        "\n"
+        "#810 = COLOUR_RGB('BrassGold', 0.85, 0.68, 0.22);\n"
+        "#811 = FILL_AREA_STYLE_COLOUR('', #810);\n"
+        "#812 = FILL_AREA_STYLE('', (#811));\n"
+        "#813 = SURFACE_STYLE_FILL_AREA(#812);\n"
+        "#814 = SURFACE_SIDE_STYLE('', (#813));\n"
+        "#815 = SURFACE_STYLE_USAGE(.BOTH., #814);\n"
+        "#816 = PRESENTATION_STYLE_ASSIGNMENT((#815));\n"
+        "#817 = STYLED_ITEM('PinStyle', (#816), #690);\n"
+        "ENDSEC;\n"
+        "END-ISO-10303-21;\n"
+    )
+
+    var assy = import_commercial_step_assembly_v6(step_assy)
+    assert_equal(assy.unit_name, "INCH")
+    _assert_near(assy.unit_scale_m, 0.0254, 1.0e-12)
+    assert_equal(assy.nauo_links, 2)
+    assert_equal(len(assy.bodies), 2)
+    assert_true(assy.pcurves_used >= 4)
+    assert_true(assy.complex_nurbs_used >= 1)
+    assert_equal(assy.total_faces, 10)  # 6 (flange block) + 4 (split pin cylinder)
+
+    var inch = 0.0254
+    var pi = 3.14159265358979323846
+
+    # Verify Body 0: Machined_Flange_Block (4 x 3 x 2 in, rotated 90 deg around Z + translated (2, 1, 0.5) in)
+    var b0 = assy.bodies[0].copy()
+    assert_equal(b0.name, "Machined_Flange_Block-1")
+    assert_true(b0.is_watertight)
+    assert_equal(b0.open_edges, 0)
+    assert_equal(b0.non_manifold_edges, 0)
+    assert_true(b0.has_style)
+    _assert_near(b0.color_r, 0.20, 1.0e-9)
+    _assert_near(b0.color_g, 0.45, 1.0e-9)
+    _assert_near(b0.color_b, 0.78, 1.0e-9)
+    var exp_vol0 = (4.0 * inch) * (3.0 * inch) * (2.0 * inch)
+    _assert_near(b0.volume, exp_vol0, exp_vol0 * 1.0e-4)
+    # Verify exact SE(3)-transformed AABB: [-1, 2] x [1, 5] x [0.5, 2.5] in
+    _assert_near(b0.solid.aabb_min.x, -1.0 * inch, 1.0e-6)
+    _assert_near(b0.solid.aabb_max.x, 2.0 * inch, 1.0e-6)
+    _assert_near(b0.solid.aabb_min.y, 1.0 * inch, 1.0e-6)
+    _assert_near(b0.solid.aabb_max.y, 5.0 * inch, 1.0e-6)
+    _assert_near(b0.solid.aabb_min.z, 0.5 * inch, 1.0e-6)
+    _assert_near(b0.solid.aabb_max.z, 2.5 * inch, 1.0e-6)
+
+    # Verify Body 1: Locating_Pin_Collar (R=0.75 in, H=3.0 in, placed at (8, 2, 0) in)
+    var b1 = assy.bodies[1].copy()
+    assert_equal(b1.name, "Locating_Pin_Collar-1")
+    assert_true(b1.is_watertight)
+    assert_equal(b1.open_edges, 0)
+    assert_equal(b1.non_manifold_edges, 0)
+    assert_true(b1.has_style)
+    _assert_near(b1.color_r, 0.85, 1.0e-9)
+    _assert_near(b1.color_g, 0.68, 1.0e-9)
+    _assert_near(b1.color_b, 0.22, 1.0e-9)
+    var exp_vol1 = pi * (0.75 * inch) * (0.75 * inch) * (3.0 * inch)
+    assert_true(abs(b1.volume - exp_vol1) / exp_vol1 < 0.015)
+    _assert_near(b1.solid.aabb_min.x, (8.0 - 0.75) * inch, 1.0e-4)
+    _assert_near(b1.solid.aabb_max.x, (8.0 + 0.75) * inch, 1.0e-4)
+    _assert_near(b1.solid.aabb_min.y, (2.0 - 0.75) * inch, 1.0e-4)
+    _assert_near(b1.solid.aabb_max.y, (2.0 + 0.75) * inch, 1.0e-4)
+
+    # Run a LIVE curved B-Rep boolean (BOOL_SUBTRACT through-bore) right on imported body0!
+    var bore_r = 0.6 * inch
+    var cutter = make_trimmed_cylinder(
+        Vec3d(0.5 * inch, 3.0 * inch, 0.0),
+        Vec3d(0.0, 0.0, 1.0),
+        bore_r,
+        4.0 * inch,
+    )
+    var cut_res = brep_boolean_curved(b0.solid, cutter, BOOL_SUBTRACT)
+    var cut_solid = cut_res[0].copy()
+    var cut_mesh = tessellate_trimmed_brep_watertight(cut_solid, 0.002)
+    assert_true(cut_mesh.is_watertight)
+    assert_equal(cut_mesh.open_edges, 0)
+    assert_equal(cut_mesh.non_manifold_edges, 0)
+    var exp_cut_vol = exp_vol0 - pi * bore_r * bore_r * (2.0 * inch)
+    assert_true(abs(cut_mesh.volume - exp_cut_vol) / exp_cut_vol < 0.015)
+
+    # Also feed imported+edited STEP body straight into Curved Analytic HLR!
+    var step_hlr = compute_curved_hlr_v6(cut_solid, Vec3(1.0, 0.85, 1.0), "IMPORTED STEP CUT FLANGE")
+    assert_true(step_hlr.analytic_silhouette_curves >= 2)
+    assert_true(step_hlr.hlr.visible_edges > 0)
+    assert_true(step_hlr.hlr.hidden_edges > 0)
+    assert_true(step_hlr.used_gpu_broadphase)
+
+    print(
+        "[PASS] Test 6: Commercial STEP Assembly -> Live TrimmedBRepSolid + Boolean"
+        + " (unit=" + assy.unit_name
+        + ", bodies=" + String(len(assy.bodies))
+        + ", pcurves=" + String(assy.pcurves_used)
+        + ", nurbs=" + String(assy.complex_nurbs_used)
+        + ", vol0=" + String(b0.volume)
+        + ", vol1=" + String(b1.volume)
+        + ", cut_vol=" + String(cut_mesh.volume)
+        + ", cut_open=" + String(cut_mesh.open_edges)
+        + ")"
+    )
+
+
+# ============================================================================
+# Test 7: Exact Analytic `N(u,v) · V = 0` Curved HLR Directly on TrimmedBRepSolid
+# ============================================================================
+
+
+def test_curved_analytic_hlr_on_trimmed_brep() raises:
+    # (a) Curved Box - Cylinder TrimmedBRepSolid
+    var box = make_trimmed_box(Vec3d(-1.0, -1.0, -0.5), Vec3d(1.0, 1.0, 0.5))
+    var cyl = make_trimmed_cylinder(Vec3d(0.0, 0.0, -1.0), Vec3d(0.0, 0.0, 1.0), 0.45, 2.0)
+    var bool_res = brep_boolean_curved(box, cyl, BOOL_SUBTRACT)
+    var bored = bool_res[0].copy()
+
+    var hlr_bc = compute_curved_hlr_v6(bored, Vec3(1.0, 0.85, 1.0), "CURVED BOX-CYLINDER HLR")
+    assert_true(hlr_bc.analytic_silhouette_curves >= 2)
+    assert_true(hlr_bc.boundary_curves > 0)
+    assert_true(hlr_bc.hlr.visible_edges > 0)
+    assert_true(hlr_bc.hlr.hidden_edges > 0)
+    assert_equal(len(hlr_bc.hlr.segments), hlr_bc.hlr.visible_edges + hlr_bc.hlr.hidden_edges)
+    assert_true(hlr_bc.used_gpu_broadphase)
+    assert_true(hlr_bc.svg.find("<svg").or_else(-1) >= 0)
+    assert_true(hlr_bc.svg.find("width=\"1200\"").or_else(-1) >= 0)
+    assert_true(hlr_bc.svg.find("stroke-dasharray=\"6 4\"").or_else(-1) >= 0)
+    assert_true(hlr_bc.svg.find("CURVED BOX-CYLINDER HLR").or_else(-1) >= 0)
+    assert_true(hlr_bc.svg.find("</svg>").or_else(-1) >= 0)
+
+    # (b) Exact Analytic Sphere Great-Circle Silhouette HLR
+    var sph_r = 0.8
+    var sph = make_trimmed_sphere(Vec3d(0.0, 0.0, 0.0), sph_r)
+    var hlr_sp = compute_curved_hlr_v6(sph, Vec3(1.0, 0.7, 0.9), "EXACT SPHERE GREAT-CIRCLE HLR")
+    assert_true(hlr_sp.analytic_silhouette_curves >= 2)
+    assert_true(hlr_sp.hlr.visible_edges > 0)
+    assert_true(hlr_sp.used_gpu_broadphase)
+    assert_true(hlr_sp.svg.find("<svg").or_else(-1) >= 0)
+    assert_true(hlr_sp.svg.find("EXACT SPHERE GREAT-CIRCLE HLR").or_else(-1) >= 0)
+    assert_true(hlr_sp.svg.find("</svg>").or_else(-1) >= 0)
+
+    # Verify every sphere silhouette segment lies on the EXACT great circle radius R = 0.8
+    for i in range(len(hlr_sp.hlr.segments)):
+        var seg = hlr_sp.hlr.segments[i]
+        var r0 = sqrt(seg.u0 * seg.u0 + seg.v0 * seg.v0)
+        var r1 = sqrt(seg.u1 * seg.u1 + seg.v1 * seg.v1)
+        _assert_near(r0, sph_r, 1.0e-5)
+        _assert_near(r1, sph_r, 1.0e-5)
+
+    # (c) Cone exact analytic generators & Torus 2D Newton-refined N(u,v)·V = 0 silhouettes
+    var cone = make_trimmed_cone(Vec3d(0.0, 0.0, 0.0), Vec3d(0.0, 0.0, 1.0), 0.6, 1.2, 0.2)
+    var hlr_cn = compute_curved_hlr_v6(cone, Vec3(1.0, 0.4, 0.2), "CONE ANALYTIC HLR")
+    assert_true(hlr_cn.analytic_silhouette_curves >= 2)
+    assert_true(hlr_cn.hlr.visible_edges > 0)
+    assert_true(hlr_cn.hlr.hidden_edges > 0)
+    assert_true(hlr_cn.used_gpu_broadphase)
+
+    var tor = make_trimmed_torus(Vec3d(0.0, 0.0, 0.0), Vec3d(0.0, 0.0, 1.0), 0.8, 0.25)
+    var hlr_tr = compute_curved_hlr_v6(tor, Vec3(1.0, 0.6, 0.8), "TORUS MARCHING-NEWTON HLR")
+    assert_true(hlr_tr.analytic_silhouette_curves >= 2)
+    assert_true(hlr_tr.hlr.visible_edges > 0)
+    assert_true(hlr_tr.hlr.hidden_edges > 0)
+    assert_true(hlr_tr.used_gpu_broadphase)
+
+    print(
+        "[PASS] Test 7: Curved Analytic HLR on TrimmedBRepSolid"
+        + " (box-cyl sil=" + String(hlr_bc.analytic_silhouette_curves)
+        + ", bnd=" + String(hlr_bc.boundary_curves)
+        + ", vis=" + String(hlr_bc.hlr.visible_edges)
+        + ", hid=" + String(hlr_bc.hlr.hidden_edges)
+        + ", gpu=" + String(hlr_bc.used_gpu_broadphase)
+        + "; sphere sil=" + String(hlr_sp.analytic_silhouette_curves)
+        + ", vis=" + String(hlr_sp.hlr.visible_edges)
+        + "; cone sil=" + String(hlr_cn.analytic_silhouette_curves)
+        + "; torus sil=" + String(hlr_tr.analytic_silhouette_curves)
+        + ", svg_bytes=" + String(hlr_bc.svg.byte_length())
+        + ")"
+    )
+
+
 def main() raises:
     print("=== Flint v6 Engineer 3: HLR Blueprints, ShapeFix Healing & Commercial STEP ===")
     test_hlr_hollow_plate_and_svg()
@@ -924,4 +1374,6 @@ def main() raises:
     test_commercial_step_v6_parser()
     test_nist_caxif_occt_ap242_torture()
     test_solidworks_inch_assembly_torture()
+    test_commercial_step_assembly_to_trimmed_brep()
+    test_curved_analytic_hlr_on_trimmed_brep()
     print("=== ALL ENGINEER 3 TESTS PASSED ===")

@@ -33,7 +33,7 @@
 """
 
 from std.collections import Dict, List
-from std.math import abs, cos, floor, isfinite, max, min, round, sqrt
+from std.math import abs, acos, atan2, cos, floor, isfinite, max, min, round, sin, sqrt
 from std.memory import bitcast
 
 from flint.core.math import Vec2, Vec3
@@ -41,7 +41,11 @@ from flint.procedural.brep import (
     AnalyticSurface,
     BRepFace,
     BRepSolid,
+    SURFACE_CONE,
+    SURFACE_CYLINDER,
     SURFACE_PLANE,
+    SURFACE_SPHERE,
+    SURFACE_TORUS,
     Vec3d,
     Wire2D,
     brep_box,
@@ -51,7 +55,38 @@ from flint.procedural.brep import (
     wire_circle,
     wire_rect,
 )
+from flint.procedural.brep_boolean_v6 import (
+    TrimmedBRepSolid,
+    tessellate_trimmed_brep_watertight,
+    transform_trimmed_solid,
+)
 from flint.procedural.brep_query import brep_measure, brep_validate
+from flint.procedural.cad_nurbs_gpu import broadphase_aabb_pairs_gpu
+from flint.procedural.geom_kernel import (
+    GEOM_PI,
+    GEOM_TAU,
+    AnalyticSurf3D,
+    CoEdge,
+    Frame3d,
+    NurbsCurve2D,
+    NurbsCurve3D,
+    NurbsSurface3D,
+    PCurve2D,
+    TrimmedFace,
+    UVLoop,
+    Vec2d,
+    Vec4d,
+    basis_funs,
+    clamp_f64,
+    find_span,
+    make_averaged_knots,
+    solve_linear_multi_rhs,
+    vec3d_dist,
+    vec3d_dist_sq,
+    vec3d_neg,
+    vec3d_normalize,
+    wrap_angle_tau,
+)
 from flint.procedural.step_ap242 import (
     STEP_ARG_ENUM,
     STEP_ARG_FLOAT,
@@ -278,6 +313,8 @@ struct HlrProjection(Copyable, Movable):
     var segments: List[HlrSegment2D]
     var visible_segs: Int
     var hidden_segs: Int
+    var visible_edges: Int
+    var hidden_edges: Int
     var crease_edges: Int
     var silhouette_edges: Int
     var u_min: Float64
@@ -294,6 +331,8 @@ struct HlrProjection(Copyable, Movable):
         self.segments = List[HlrSegment2D]()
         self.visible_segs = 0
         self.hidden_segs = 0
+        self.visible_edges = 0
+        self.hidden_edges = 0
         self.crease_edges = 0
         self.silhouette_edges = 0
         self.u_min = 0.0
@@ -310,6 +349,8 @@ struct HlrProjection(Copyable, Movable):
         self.segments = copy.segments.copy()
         self.visible_segs = copy.visible_segs
         self.hidden_segs = copy.hidden_segs
+        self.visible_edges = copy.visible_edges
+        self.hidden_edges = copy.hidden_edges
         self.crease_edges = copy.crease_edges
         self.silhouette_edges = copy.silhouette_edges
         self.u_min = copy.u_min
@@ -321,6 +362,9 @@ struct HlrProjection(Copyable, Movable):
         self.right_axis = copy.right_axis
         self.up_axis = copy.up_axis
         self.forward_axis = copy.forward_axis
+
+
+comptime HlrResult = HlrProjection
 
 
 @fieldwise_init
@@ -788,6 +832,8 @@ def compute_hlr_projection(
                 proj.v_min = min(proj.v_min, min(sv0, sv1))
                 proj.v_max = max(proj.v_max, max(sv0, sv1))
 
+    proj.visible_edges = proj.visible_segs
+    proj.hidden_edges = proj.hidden_segs
     return proj^
 
 
@@ -2827,3 +2873,3021 @@ def import_commercial_step_v6(step_text: String) -> CommercialStepReport:
 
     report.ok = True
     return report^
+
+
+# ============================================================================
+# 4. Commercial Multi-Part STEP Assembly -> Live `TrimmedBRepSolid` Assembly
+# ============================================================================
+
+
+struct CommercialStepAssemblyBody(Copyable, Movable):
+    """A placed, unit-scaled, SE(3)-transformed editable `TrimmedBRepSolid` from a STEP assembly."""
+
+    var name: String
+    var solid: TrimmedBRepSolid
+    var color_r: Float64
+    var color_g: Float64
+    var color_b: Float64
+    var has_style: Bool
+    var is_watertight: Bool
+    var open_edges: Int
+    var non_manifold_edges: Int
+    var volume: Float64
+
+    def __init__(out self):
+        self.name = ""
+        self.solid = TrimmedBRepSolid()
+        self.color_r = 0.75
+        self.color_g = 0.75
+        self.color_b = 0.75
+        self.has_style = False
+        self.is_watertight = False
+        self.open_edges = 0
+        self.non_manifold_edges = 0
+        self.volume = 0.0
+
+    def __init__(out self, *, copy: Self):
+        self.name = copy.name
+        self.solid = copy.solid.copy()
+        self.color_r = copy.color_r
+        self.color_g = copy.color_g
+        self.color_b = copy.color_b
+        self.has_style = copy.has_style
+        self.is_watertight = copy.is_watertight
+        self.open_edges = copy.open_edges
+        self.non_manifold_edges = copy.non_manifold_edges
+        self.volume = copy.volume
+
+
+struct CommercialStepAssembly(Copyable, Movable):
+    """Multi-part commercial STEP assembly converted to live watertight `TrimmedBRepSolid` bodies."""
+
+    var unit_name: String
+    var unit_scale_m: Float64
+    var bodies: List[CommercialStepAssemblyBody]
+    var nauo_links: Int
+    var total_faces: Int
+    var pcurves_used: Int
+    var complex_nurbs_used: Int
+
+    def __init__(out self):
+        self.unit_name = "METRE"
+        self.unit_scale_m = 1.0
+        self.bodies = List[CommercialStepAssemblyBody]()
+        self.nauo_links = 0
+        self.total_faces = 0
+        self.pcurves_used = 0
+        self.complex_nurbs_used = 0
+
+    def __init__(out self, *, copy: Self):
+        self.unit_name = copy.unit_name
+        self.unit_scale_m = copy.unit_scale_m
+        self.bodies = copy.bodies.copy()
+        self.nauo_links = copy.nauo_links
+        self.total_faces = copy.total_faces
+        self.pcurves_used = copy.pcurves_used
+        self.complex_nurbs_used = copy.complex_nurbs_used
+
+
+@fieldwise_init
+struct _StepClosedCircleSplit(Copyable, ImplicitlyCopyable, Movable):
+    var eid0: Int
+    var eid1: Int
+    var v0: Int
+    var v1: Int
+    var frame: Frame3d
+    var radius: Float64
+    var same_sense: Bool
+
+
+@fieldwise_init
+struct _StepStyleRGB(Copyable, ImplicitlyCopyable, Movable):
+    var r: Float64
+    var g: Float64
+    var b: Float64
+
+
+def _step_resolve_units_and_angle(
+    entities: List[StepEntity],
+    id_to_idx: Dict[Int, Int],
+) -> Tuple[String, Float64, Float64]:
+    """Resolve length unit `(unit_name, scale_to_meters)` and plane angle scale to radians."""
+    var length_unit_scales = Dict[Int, Float64]()
+    var length_unit_names = Dict[Int, String]()
+    var length_unit_is_conv = Dict[Int, Bool]()
+    var found_si_length = False
+    var si_unit_name = String("METRE")
+    var si_unit_scale = 1.0
+    var angle_scale = 1.0
+
+    for i in range(len(entities)):
+        ref ent = entities[i]
+        if ent.has_sub_type("SI_UNIT"):
+            var sargs = ent.find_sub_args("SI_UNIT")
+            var si_res = _step_si_length_scale(ent, sargs)
+            if si_res[0]:
+                length_unit_scales[ent.id] = si_res[2]
+                length_unit_names[ent.id] = si_res[1]
+                length_unit_is_conv[ent.id] = False
+                if not found_si_length:
+                    found_si_length = True
+                    si_unit_name = si_res[1]
+                    si_unit_scale = si_res[2]
+
+    var found_conv_length = False
+    var conv_unit_name = String("")
+    var conv_unit_scale = 1.0
+
+    for _pass in range(3):
+        for i in range(len(entities)):
+            ref ent = entities[i]
+            if not ent.has_sub_type("CONVERSION_BASED_UNIT"):
+                continue
+            var cargs = ent.find_sub_args("CONVERSION_BASED_UNIT")
+            var cname = _to_upper_ascii(ent.get_str(cargs[0])) if len(cargs) >= 1 else String("")
+            if ent.has_sub_type("PLANE_ANGLE_UNIT"):
+                if cname == "DEGREE" or cname == "DEGREES" or cname == "DEG":
+                    angle_scale = GEOM_PI / 180.0
+                continue
+            if ent.has_sub_type("SOLID_ANGLE_UNIT"):
+                continue
+            var is_length_conv = (
+                ent.has_sub_type("LENGTH_UNIT")
+                or cname == "INCH"
+                or cname == "INCHES"
+                or cname == "IN"
+                or cname == "FOOT"
+                or cname == "FEET"
+                or cname == "FT"
+                or cname == "YARD"
+                or cname == "YD"
+                or cname == "MILLIMETRE"
+                or cname == "MILLIMETER"
+                or cname == "MM"
+            )
+            var measure_ref = ent.get_ref(cargs[1]) if len(cargs) >= 2 else -1
+            var factor = 0.0
+            var base_scale = 1.0
+            var resolved_base = False
+            if measure_ref >= 0:
+                var midx_opt = id_to_idx.get(measure_ref)
+                if midx_opt:
+                    ref ment = entities[midx_opt.value()]
+                    var is_lmwu = ment.has_sub_type("LENGTH_MEASURE_WITH_UNIT")
+                    var is_mwu = ment.has_sub_type("MEASURE_WITH_UNIT")
+                    if is_lmwu or is_mwu:
+                        var margs = ment.find_sub_args(
+                            "LENGTH_MEASURE_WITH_UNIT" if is_lmwu else "MEASURE_WITH_UNIT"
+                        )
+                        if is_lmwu:
+                            is_length_conv = True
+                        elif len(margs) >= 1:
+                            var mn = margs[0]
+                            if mn >= 0 and mn < len(ment.nodes) and ment.nodes[mn].kind == STEP_ARG_TYPED:
+                                var tname = _to_upper_ascii(ment.nodes[mn].text)
+                                if tname == "LENGTH_MEASURE" or tname == "POSITIVE_LENGTH_MEASURE":
+                                    is_length_conv = True
+                        if len(margs) >= 1:
+                            factor = _step_arg_f64(ment, margs[0])
+                        if len(margs) >= 2:
+                            var uref = ment.get_ref(margs[1])
+                            var b_opt = length_unit_scales.get(uref)
+                            if b_opt:
+                                base_scale = b_opt.value()
+                                resolved_base = True
+                            elif found_si_length:
+                                base_scale = si_unit_scale
+
+            if is_length_conv:
+                var uname = cname if cname.byte_length() > 0 else String("CONVERSION_UNIT")
+                var us: Float64
+                if factor > 0.0 and (resolved_base or found_si_length):
+                    us = factor * base_scale
+                elif factor > 0.0:
+                    us = factor
+                elif cname == "INCH" or cname == "INCHES" or cname == "IN":
+                    us = 0.0254
+                elif cname == "FOOT" or cname == "FEET" or cname == "FT":
+                    us = 0.3048
+                elif cname == "YARD" or cname == "YD":
+                    us = 0.9144
+                elif cname == "MILLIMETRE" or cname == "MILLIMETER" or cname == "MM":
+                    us = 0.001
+                else:
+                    us = 1.0
+                length_unit_scales[ent.id] = us
+                length_unit_names[ent.id] = uname
+                length_unit_is_conv[ent.id] = True
+                found_conv_length = True
+                conv_unit_name = uname
+                conv_unit_scale = us
+
+    var found_ctx_conv = False
+    var ctx_conv_name = String("")
+    var ctx_conv_scale = 1.0
+    var found_ctx_si = False
+    var ctx_si_name = String("")
+    var ctx_si_scale = 1.0
+
+    for i in range(len(entities)):
+        ref ent = entities[i]
+        if ent.has_sub_type("GLOBAL_UNIT_ASSIGNED_CONTEXT"):
+            var uargs = ent.find_sub_args("GLOBAL_UNIT_ASSIGNED_CONTEXT")
+            if len(uargs) >= 1:
+                var lid = uargs[0]
+                if lid >= 0 and lid < len(ent.nodes) and ent.nodes[lid].kind == STEP_ARG_LIST:
+                    var kids = ent.nodes[lid].children.copy()
+                    for ki in range(len(kids)):
+                        var uref = ent.get_ref(kids[ki])
+                        var sc_opt = length_unit_scales.get(uref)
+                        if sc_opt:
+                            var un = length_unit_names.get(uref).or_else("METRE")
+                            var is_c = length_unit_is_conv.get(uref).or_else(False)
+                            if is_c and not found_ctx_conv:
+                                found_ctx_conv = True
+                                ctx_conv_name = un
+                                ctx_conv_scale = sc_opt.value()
+                            elif (not is_c) and not found_ctx_si:
+                                found_ctx_si = True
+                                ctx_si_name = un
+                                ctx_si_scale = sc_opt.value()
+
+    if found_ctx_conv:
+        return (ctx_conv_name, ctx_conv_scale, angle_scale)
+    if found_ctx_si:
+        return (ctx_si_name, ctx_si_scale, angle_scale)
+    if found_conv_length:
+        return (conv_unit_name, conv_unit_scale, angle_scale)
+    if found_si_length:
+        return (si_unit_name, si_unit_scale, angle_scale)
+    return (String("METRE"), 1.0, angle_scale)
+
+
+def _step_read_vec2d(
+    entities: List[StepEntity],
+    id_to_idx: Dict[Int, Int],
+    ref_id: Int,
+    scale_u: Float64,
+    scale_v: Float64,
+    default_v: Vec2d,
+) -> Vec2d:
+    var idx_opt = id_to_idx.get(ref_id)
+    if not idx_opt:
+        return default_v
+    ref ent = entities[idx_opt.value()]
+    if len(ent.arg_ids) < 2:
+        return default_v
+    var list_id = ent.arg_ids[1]
+    if list_id < 0 or list_id >= len(ent.nodes) or ent.nodes[list_id].kind != STEP_ARG_LIST:
+        return default_v
+    var kids = ent.nodes[list_id].children.copy()
+    if len(kids) < 2:
+        return default_v
+    return Vec2d(
+        _step_arg_f64(ent, kids[0]) * scale_u,
+        _step_arg_f64(ent, kids[1]) * scale_v,
+    )
+
+
+def _step_frame_from_axis2(
+    entities: List[StepEntity],
+    id_to_idx: Dict[Int, Int],
+    ax_ref: Int,
+    uscale: Float64,
+) -> Frame3d:
+    var ax = _step_read_axis2(entities, id_to_idx, ax_ref, uscale)
+    return Frame3d.from_origin_xz(ax[0], ax[2], ax[1])
+
+
+def _se3_between_frames(
+    f_from: Frame3d, f_to: Frame3d
+) -> Tuple[Array[Float64, 9], Vec3d]:
+    """Compute exact rigid SE(3) `(R, t)` mapping `p` from `f_from` to `f_to` (`p' = R*p + t`)."""
+    var R = Array[Float64, 9](fill=0.0)
+    var x1 = f_from.x_dir
+    var y1 = f_from.y_dir
+    var z1 = f_from.z_dir
+    var x2 = f_to.x_dir
+    var y2 = f_to.y_dir
+    var z2 = f_to.z_dir
+
+    R[0] = x2.x * x1.x + y2.x * y1.x + z2.x * z1.x
+    R[1] = x2.x * x1.y + y2.x * y1.y + z2.x * z1.y
+    R[2] = x2.x * x1.z + y2.x * y1.z + z2.x * z1.z
+    R[3] = x2.y * x1.x + y2.y * y1.x + z2.y * z1.x
+    R[4] = x2.y * x1.y + y2.y * y1.y + z2.y * z1.y
+    R[5] = x2.y * x1.z + y2.y * y1.z + z2.y * z1.z
+    R[6] = x2.z * x1.x + y2.z * y1.x + z2.z * z1.x
+    R[7] = x2.z * x1.y + y2.z * y1.y + z2.z * z1.y
+    R[8] = x2.z * x1.z + y2.z * y1.z + z2.z * z1.z
+
+    var o1 = f_from.origin
+    var ro1 = Vec3d(
+        R[0] * o1.x + R[1] * o1.y + R[2] * o1.z,
+        R[3] * o1.x + R[4] * o1.y + R[5] * o1.z,
+        R[6] * o1.x + R[7] * o1.y + R[8] * o1.z,
+    )
+    return (R^, f_to.origin - ro1)
+
+
+def _step_expand_knots(mults: List[Int], knots: List[Float64]) -> List[Float64]:
+    var expanded = List[Float64]()
+    var n = min(len(mults), len(knots))
+    for i in range(n):
+        var m = mults[i]
+        var kv = knots[i]
+        for _ in range(m):
+            expanded.append(kv)
+    return expanded^
+
+
+def _step_reverse_nurbs_curve_3d(c: NurbsCurve3D) -> NurbsCurve3D:
+    var n_pts = len(c.ctrl_pts)
+    var n_k = len(c.knots)
+    if n_pts == 0 or n_k == 0:
+        return c.copy()
+    var dom = c.domain()
+    var u_sum = dom.u + dom.v
+    var rk = List[Float64](capacity=n_k)
+    for i in range(n_k):
+        rk.append(u_sum - c.knots[n_k - 1 - i])
+    var rpts = List[Vec4d](capacity=n_pts)
+    for i in range(n_pts):
+        rpts.append(c.ctrl_pts[n_pts - 1 - i])
+    return NurbsCurve3D(c.degree, rk, rpts)
+
+
+def _step_reverse_nurbs_curve_2d(c: NurbsCurve2D) -> NurbsCurve2D:
+    var n_pts = len(c.ctrl_pts)
+    var n_k = len(c.knots)
+    if n_pts == 0 or n_k == 0:
+        return c.copy()
+    var dom = c.domain()
+    var u_sum = dom.u + dom.v
+    var rk = List[Float64](capacity=n_k)
+    for i in range(n_k):
+        rk.append(u_sum - c.knots[n_k - 1 - i])
+    var rpts = List[Vec3d](capacity=n_pts)
+    for i in range(n_pts):
+        rpts.append(c.ctrl_pts[n_pts - 1 - i])
+    return NurbsCurve2D(c.degree, rk, rpts)
+
+
+def _step_normalize_nurbs_curve_2d(c: NurbsCurve2D) -> NurbsCurve2D:
+    var dom = c.domain()
+    var span = dom.v - dom.u
+    if abs(span) <= 1.0e-15:
+        return c.copy()
+    var inv_s = 1.0 / span
+    var nk = List[Float64](capacity=len(c.knots))
+    for i in range(len(c.knots)):
+        nk.append((c.knots[i] - dom.u) * inv_s)
+    return NurbsCurve2D(c.degree, nk, c.ctrl_pts)
+
+
+def _step_parse_nurbs_surface(
+    entities: List[StepEntity],
+    id_to_idx: Dict[Int, Int],
+    ent: StepEntity,
+    uscale: Float64,
+) -> Tuple[Bool, NurbsSurface3D]:
+    """Parse simple or complex multi-line rational/polynomial `B_SPLINE_SURFACE_WITH_KNOTS`."""
+    var deg_u: Int
+    var deg_v: Int
+    var num_u = 0
+    var num_v = 0
+    var pts = List[Vec3d]()
+    var weights = List[Float64]()
+    var u_mults = List[Int]()
+    var v_mults = List[Int]()
+    var u_knots = List[Float64]()
+    var v_knots = List[Float64]()
+
+    if ent.is_complex:
+        var bs_args = ent.find_sub_args("B_SPLINE_SURFACE")
+        if len(bs_args) < 3:
+            return (False, NurbsSurface3D())
+        deg_u = ent.get_int(bs_args[0])
+        deg_v = ent.get_int(bs_args[1])
+        var cp_lid = bs_args[2]
+        if cp_lid >= 0 and cp_lid < len(ent.nodes) and ent.nodes[cp_lid].kind == STEP_ARG_LIST:
+            var rows = ent.nodes[cp_lid].children.copy()
+            num_u = len(rows)
+            for ui in range(num_u):
+                var rid = rows[ui]
+                if rid >= 0 and rid < len(ent.nodes) and ent.nodes[rid].kind == STEP_ARG_LIST:
+                    var cols = ent.nodes[rid].children.copy()
+                    if ui == 0:
+                        num_v = len(cols)
+                    for vi in range(len(cols)):
+                        pts.append(
+                            _step_read_vec3d(
+                                entities, id_to_idx, ent.get_ref(cols[vi]), uscale, Vec3d(0.0, 0.0, 0.0)
+                            )
+                        )
+        var bsk_args = ent.find_sub_args("B_SPLINE_SURFACE_WITH_KNOTS")
+        if len(bsk_args) >= 4:
+            var uml = bsk_args[0]
+            var vml = bsk_args[1]
+            var ukl = bsk_args[2]
+            var vkl = bsk_args[3]
+            if uml >= 0 and uml < len(ent.nodes) and ent.nodes[uml].kind == STEP_ARG_LIST:
+                var ns = ent.nodes[uml].children.copy()
+                for k in range(len(ns)):
+                    u_mults.append(ent.get_int(ns[k]))
+            if vml >= 0 and vml < len(ent.nodes) and ent.nodes[vml].kind == STEP_ARG_LIST:
+                var ns = ent.nodes[vml].children.copy()
+                for k in range(len(ns)):
+                    v_mults.append(ent.get_int(ns[k]))
+            if ukl >= 0 and ukl < len(ent.nodes) and ent.nodes[ukl].kind == STEP_ARG_LIST:
+                var ns = ent.nodes[ukl].children.copy()
+                for k in range(len(ns)):
+                    u_knots.append(_step_arg_f64(ent, ns[k]))
+            if vkl >= 0 and vkl < len(ent.nodes) and ent.nodes[vkl].kind == STEP_ARG_LIST:
+                var ns = ent.nodes[vkl].children.copy()
+                for k in range(len(ns)):
+                    v_knots.append(_step_arg_f64(ent, ns[k]))
+        var rat_args = ent.find_sub_args("RATIONAL_B_SPLINE_SURFACE")
+        if len(rat_args) >= 1:
+            var w_lid = rat_args[0]
+            if w_lid >= 0 and w_lid < len(ent.nodes) and ent.nodes[w_lid].kind == STEP_ARG_LIST:
+                var w_rows = ent.nodes[w_lid].children.copy()
+                for ui in range(len(w_rows)):
+                    var wrid = w_rows[ui]
+                    if wrid >= 0 and wrid < len(ent.nodes) and ent.nodes[wrid].kind == STEP_ARG_LIST:
+                        var w_cols = ent.nodes[wrid].children.copy()
+                        for vi in range(len(w_cols)):
+                            weights.append(_step_arg_f64(ent, w_cols[vi]))
+    else:
+        # Simple B_SPLINE_SURFACE_WITH_KNOTS(name, u_deg, v_deg, cp_list, form, uc, vc, si, um, vm, uk, vk, kspec)
+        var args = ent.find_sub_args("B_SPLINE_SURFACE_WITH_KNOTS")
+        if len(args) < 12:
+            return (False, NurbsSurface3D())
+        deg_u = ent.get_int(args[1])
+        deg_v = ent.get_int(args[2])
+        var cp_lid = args[3]
+        if cp_lid >= 0 and cp_lid < len(ent.nodes) and ent.nodes[cp_lid].kind == STEP_ARG_LIST:
+            var rows = ent.nodes[cp_lid].children.copy()
+            num_u = len(rows)
+            for ui in range(num_u):
+                var rid = rows[ui]
+                if rid >= 0 and rid < len(ent.nodes) and ent.nodes[rid].kind == STEP_ARG_LIST:
+                    var cols = ent.nodes[rid].children.copy()
+                    if ui == 0:
+                        num_v = len(cols)
+                    for vi in range(len(cols)):
+                        pts.append(
+                            _step_read_vec3d(
+                                entities, id_to_idx, ent.get_ref(cols[vi]), uscale, Vec3d(0.0, 0.0, 0.0)
+                            )
+                        )
+        var uml = args[8]
+        var vml = args[9]
+        var ukl = args[10]
+        var vkl = args[11]
+        if uml >= 0 and uml < len(ent.nodes) and ent.nodes[uml].kind == STEP_ARG_LIST:
+            var ns = ent.nodes[uml].children.copy()
+            for k in range(len(ns)):
+                u_mults.append(ent.get_int(ns[k]))
+        if vml >= 0 and vml < len(ent.nodes) and ent.nodes[vml].kind == STEP_ARG_LIST:
+            var ns = ent.nodes[vml].children.copy()
+            for k in range(len(ns)):
+                v_mults.append(ent.get_int(ns[k]))
+        if ukl >= 0 and ukl < len(ent.nodes) and ent.nodes[ukl].kind == STEP_ARG_LIST:
+            var ns = ent.nodes[ukl].children.copy()
+            for k in range(len(ns)):
+                u_knots.append(_step_arg_f64(ent, ns[k]))
+        if vkl >= 0 and vkl < len(ent.nodes) and ent.nodes[vkl].kind == STEP_ARG_LIST:
+            var ns = ent.nodes[vkl].children.copy()
+            for k in range(len(ns)):
+                v_knots.append(_step_arg_f64(ent, ns[k]))
+
+    if num_u < 2 or num_v < 2 or len(pts) != num_u * num_v:
+        return (False, NurbsSurface3D())
+    var ku = _step_expand_knots(u_mults, u_knots)
+    var kv = _step_expand_knots(v_mults, v_knots)
+    if len(ku) != num_u + deg_u + 1 or len(kv) != num_v + deg_v + 1:
+        return (False, NurbsSurface3D())
+    if len(weights) != len(pts):
+        weights = List[Float64](length=len(pts), fill=1.0)
+    return (True, NurbsSurface3D.from_grid_weights(deg_u, deg_v, ku, kv, num_u, num_v, pts, weights))
+
+
+def _step_parse_nurbs_curve_3d(
+    entities: List[StepEntity],
+    id_to_idx: Dict[Int, Int],
+    ent: StepEntity,
+    uscale: Float64,
+) -> Tuple[Bool, NurbsCurve3D]:
+    var deg: Int
+    var pts = List[Vec3d]()
+    var weights = List[Float64]()
+    var mults = List[Int]()
+    var knots = List[Float64]()
+
+    if ent.is_complex:
+        var bc_args = ent.find_sub_args("B_SPLINE_CURVE")
+        if len(bc_args) < 2:
+            return (False, NurbsCurve3D())
+        deg = ent.get_int(bc_args[0])
+        var cp_lid = bc_args[1]
+        if cp_lid >= 0 and cp_lid < len(ent.nodes) and ent.nodes[cp_lid].kind == STEP_ARG_LIST:
+            var kids = ent.nodes[cp_lid].children.copy()
+            for k in range(len(kids)):
+                pts.append(
+                    _step_read_vec3d(
+                        entities, id_to_idx, ent.get_ref(kids[k]), uscale, Vec3d(0.0, 0.0, 0.0)
+                    )
+                )
+        var bck_args = ent.find_sub_args("B_SPLINE_CURVE_WITH_KNOTS")
+        if len(bck_args) >= 2:
+            var ml = bck_args[0]
+            var kl = bck_args[1]
+            if ml >= 0 and ml < len(ent.nodes) and ent.nodes[ml].kind == STEP_ARG_LIST:
+                var ns = ent.nodes[ml].children.copy()
+                for k in range(len(ns)):
+                    mults.append(ent.get_int(ns[k]))
+            if kl >= 0 and kl < len(ent.nodes) and ent.nodes[kl].kind == STEP_ARG_LIST:
+                var ns = ent.nodes[kl].children.copy()
+                for k in range(len(ns)):
+                    knots.append(_step_arg_f64(ent, ns[k]))
+        var rat_args = ent.find_sub_args("RATIONAL_B_SPLINE_CURVE")
+        if len(rat_args) >= 1:
+            var wl = rat_args[0]
+            if wl >= 0 and wl < len(ent.nodes) and ent.nodes[wl].kind == STEP_ARG_LIST:
+                var ns = ent.nodes[wl].children.copy()
+                for k in range(len(ns)):
+                    weights.append(_step_arg_f64(ent, ns[k]))
+    else:
+        var args = ent.find_sub_args("B_SPLINE_CURVE_WITH_KNOTS")
+        if len(args) < 8:
+            return (False, NurbsCurve3D())
+        deg = ent.get_int(args[1])
+        var cp_lid = args[2]
+        if cp_lid >= 0 and cp_lid < len(ent.nodes) and ent.nodes[cp_lid].kind == STEP_ARG_LIST:
+            var kids = ent.nodes[cp_lid].children.copy()
+            for k in range(len(kids)):
+                pts.append(
+                    _step_read_vec3d(
+                        entities, id_to_idx, ent.get_ref(kids[k]), uscale, Vec3d(0.0, 0.0, 0.0)
+                    )
+                )
+        var ml = args[6]
+        var kl = args[7]
+        if ml >= 0 and ml < len(ent.nodes) and ent.nodes[ml].kind == STEP_ARG_LIST:
+            var ns = ent.nodes[ml].children.copy()
+            for k in range(len(ns)):
+                mults.append(ent.get_int(ns[k]))
+        if kl >= 0 and kl < len(ent.nodes) and ent.nodes[kl].kind == STEP_ARG_LIST:
+            var ns = ent.nodes[kl].children.copy()
+            for k in range(len(ns)):
+                knots.append(_step_arg_f64(ent, ns[k]))
+
+    var full_k = _step_expand_knots(mults, knots)
+    if len(pts) < 2 or len(full_k) != len(pts) + deg + 1:
+        return (False, NurbsCurve3D())
+    if len(weights) != len(pts):
+        weights = List[Float64](length=len(pts), fill=1.0)
+    var c3 = NurbsCurve3D.from_points_weights(deg, full_k, pts, weights)
+    return (True, c3.normalized_knots())
+
+
+def _step_parse_nurbs_curve_2d(
+    entities: List[StepEntity],
+    id_to_idx: Dict[Int, Int],
+    ent: StepEntity,
+    scale_u: Float64,
+    scale_v: Float64,
+) -> Tuple[Bool, NurbsCurve2D]:
+    var deg: Int
+    var pts = List[Vec2d]()
+    var weights = List[Float64]()
+    var mults = List[Int]()
+    var knots = List[Float64]()
+
+    if ent.is_complex:
+        var bc_args = ent.find_sub_args("B_SPLINE_CURVE")
+        if len(bc_args) < 2:
+            return (False, NurbsCurve2D())
+        deg = ent.get_int(bc_args[0])
+        var cp_lid = bc_args[1]
+        if cp_lid >= 0 and cp_lid < len(ent.nodes) and ent.nodes[cp_lid].kind == STEP_ARG_LIST:
+            var kids = ent.nodes[cp_lid].children.copy()
+            for k in range(len(kids)):
+                pts.append(
+                    _step_read_vec2d(
+                        entities, id_to_idx, ent.get_ref(kids[k]), scale_u, scale_v, Vec2d(0.0, 0.0)
+                    )
+                )
+        var bck_args = ent.find_sub_args("B_SPLINE_CURVE_WITH_KNOTS")
+        if len(bck_args) >= 2:
+            var ml = bck_args[0]
+            var kl = bck_args[1]
+            if ml >= 0 and ml < len(ent.nodes) and ent.nodes[ml].kind == STEP_ARG_LIST:
+                var ns = ent.nodes[ml].children.copy()
+                for k in range(len(ns)):
+                    mults.append(ent.get_int(ns[k]))
+            if kl >= 0 and kl < len(ent.nodes) and ent.nodes[kl].kind == STEP_ARG_LIST:
+                var ns = ent.nodes[kl].children.copy()
+                for k in range(len(ns)):
+                    knots.append(_step_arg_f64(ent, ns[k]))
+        var rat_args = ent.find_sub_args("RATIONAL_B_SPLINE_CURVE")
+        if len(rat_args) >= 1:
+            var wl = rat_args[0]
+            if wl >= 0 and wl < len(ent.nodes) and ent.nodes[wl].kind == STEP_ARG_LIST:
+                var ns = ent.nodes[wl].children.copy()
+                for k in range(len(ns)):
+                    weights.append(_step_arg_f64(ent, ns[k]))
+    else:
+        var args = ent.find_sub_args("B_SPLINE_CURVE_WITH_KNOTS")
+        if len(args) < 8:
+            return (False, NurbsCurve2D())
+        deg = ent.get_int(args[1])
+        var cp_lid = args[2]
+        if cp_lid >= 0 and cp_lid < len(ent.nodes) and ent.nodes[cp_lid].kind == STEP_ARG_LIST:
+            var kids = ent.nodes[cp_lid].children.copy()
+            for k in range(len(kids)):
+                pts.append(
+                    _step_read_vec2d(
+                        entities, id_to_idx, ent.get_ref(kids[k]), scale_u, scale_v, Vec2d(0.0, 0.0)
+                    )
+                )
+        var ml = args[6]
+        var kl = args[7]
+        if ml >= 0 and ml < len(ent.nodes) and ent.nodes[ml].kind == STEP_ARG_LIST:
+            var ns = ent.nodes[ml].children.copy()
+            for k in range(len(ns)):
+                mults.append(ent.get_int(ns[k]))
+        if kl >= 0 and kl < len(ent.nodes) and ent.nodes[kl].kind == STEP_ARG_LIST:
+            var ns = ent.nodes[kl].children.copy()
+            for k in range(len(ns)):
+                knots.append(_step_arg_f64(ent, ns[k]))
+
+    var full_k = _step_expand_knots(mults, knots)
+    if len(pts) < 2 or len(full_k) != len(pts) + deg + 1:
+        return (False, NurbsCurve2D())
+    if len(weights) != len(pts):
+        weights = List[Float64](length=len(pts), fill=1.0)
+    var c2 = NurbsCurve2D.from_points_weights(deg, full_k, pts, weights)
+    return (True, _step_normalize_nurbs_curve_2d(c2))
+
+
+def _step_project_point_nurbs(surf: NurbsSurface3D, p: Vec3d) -> Vec2d:
+    var du = surf.domain_u()
+    var dv = surf.domain_v()
+    var best_u = 0.5 * (du.u + du.v)
+    var best_v = 0.5 * (dv.u + dv.v)
+    var best_d2 = 1.0e300
+    var n_g = 9
+    for iu in range(n_g):
+        var u = du.u + (du.v - du.u) * (Float64(iu) / Float64(n_g - 1))
+        for iv in range(n_g):
+            var v = dv.u + (dv.v - dv.u) * (Float64(iv) / Float64(n_g - 1))
+            var d2 = vec3d_dist_sq(surf.eval_point(u, v), p)
+            if d2 < best_d2:
+                best_d2 = d2
+                best_u = u
+                best_v = v
+    var u = best_u
+    var v = best_v
+    for _ in range(25):
+        var ev = surf.eval_d2(u, v)
+        var r = ev.p - p
+        var g1 = r.dot(ev.du)
+        var g2 = r.dot(ev.dv)
+        if abs(g1) + abs(g2) <= 1.0e-14:
+            break
+        var a11 = ev.E + r.dot(ev.duu)
+        var a12 = ev.F + r.dot(ev.duv)
+        var a22 = ev.G + r.dot(ev.dvv)
+        var det = a11 * a22 - a12 * a12
+        var step_u: Float64
+        var step_v: Float64
+        if abs(det) > 1.0e-14 and a11 > 0.0 and det > 0.0:
+            step_u = -(a22 * g1 - a12 * g2) / det
+            step_v = -(-a12 * g1 + a11 * g2) / det
+        else:
+            var gn = max(ev.E * ev.G - ev.F * ev.F, 1.0e-12)
+            step_u = -(ev.G * g1 - ev.F * g2) / gn
+            step_v = -(-ev.F * g1 + ev.E * g2) / gn
+        var u_next = clamp_f64(u + step_u, du.u, du.v)
+        var v_next = clamp_f64(v + step_v, dv.u, dv.v)
+        if abs(u_next - u) + abs(v_next - v) <= 1.0e-13:
+            u = u_next
+            v = v_next
+            break
+        u = u_next
+        v = v_next
+    return Vec2d(u, v)
+
+
+def _step_project_on_face(face: TrimmedFace, p: Vec3d) -> Vec2d:
+    if face.use_nurbs:
+        return _step_project_point_nurbs(face.nurbs_surf, p)
+    return face.analytic_surf.project(p)
+
+
+def _step_fit_nurbs_2d(pts: List[Vec2d], params: List[Float64]) -> NurbsCurve2D:
+    var m = len(pts)
+    if m <= 2:
+        return NurbsCurve2D.make_line(pts[0], pts[m - 1])
+    var p = min(3, m - 1)
+    var knots = make_averaged_knots(params, p)
+    var mat = List[Float64](length=m * m, fill=0.0)
+    var rhs = List[Float64](length=m * 2, fill=0.0)
+    for row in range(m):
+        var sp = find_span(m - 1, p, params[row], knots)
+        var N = basis_funs(sp, params[row], p, knots)
+        for r in range(p + 1):
+            mat[row * m + (sp - p + r)] = N[r]
+        rhs[row * 2 + 0] = pts[row].u
+        rhs[row * 2 + 1] = pts[row].v
+    var sol = solve_linear_multi_rhs(mat, rhs, m, 2)
+    var cpts = List[Vec3d]()
+    for i in range(m):
+        cpts.append(Vec3d(sol[i * 2 + 0], sol[i * 2 + 1], 1.0))
+    return NurbsCurve2D(p, knots, cpts)
+
+
+def _step_fit_pcurve_on_face(
+    face: TrimmedFace,
+    curve_3d: NurbsCurve3D,
+    u_center: Float64,
+    has_u_center: Bool,
+    v_center: Float64,
+    has_v_center: Bool,
+) -> PCurve2D:
+    var dom = curve_3d.domain()
+    if (
+        curve_3d.degree == 1
+        and len(curve_3d.ctrl_pts) == 2
+        and not face.use_nurbs
+        and face.analytic_surf.kind == SURFACE_PLANE
+    ):
+        var uv0 = face.analytic_surf.project(curve_3d.eval_point(dom.u))
+        var uv1 = face.analytic_surf.project(curve_3d.eval_point(dom.v))
+        return PCurve2D(NurbsCurve2D.make_line(uv0, uv1), 0.0, 1.0)
+
+    var is_per_u = (not face.use_nurbs) and (
+        face.analytic_surf.kind == SURFACE_CYLINDER
+        or face.analytic_surf.kind == SURFACE_SPHERE
+        or face.analytic_surf.kind == SURFACE_CONE
+        or face.analytic_surf.kind == SURFACE_TORUS
+    )
+    var is_per_v = (not face.use_nurbs) and (face.analytic_surf.kind == SURFACE_TORUS)
+
+    var is_straight = curve_3d.degree == 1 and len(curve_3d.ctrl_pts) == 2
+    var m = 2 if (is_straight and not face.use_nurbs and face.analytic_surf.kind == SURFACE_PLANE) else 25
+    if is_straight and (not face.use_nurbs) and (
+        face.analytic_surf.kind == SURFACE_CYLINDER or face.analytic_surf.kind == SURFACE_CONE
+    ):
+        var p0 = curve_3d.eval_point(dom.u)
+        var p1 = curve_3d.eval_point(dom.v)
+        var uv0 = face.analytic_surf.project(p0)
+        var uv1 = face.analytic_surf.project(p1)
+        if has_u_center:
+            while uv0.u - u_center > GEOM_PI:
+                uv0.u -= GEOM_TAU
+            while uv0.u - u_center < -GEOM_PI:
+                uv0.u += GEOM_TAU
+            while uv1.u - uv0.u > GEOM_PI:
+                uv1.u -= GEOM_TAU
+            while uv1.u - uv0.u < -GEOM_PI:
+                uv1.u += GEOM_TAU
+        if abs(uv1.u - uv0.u) < 1.0e-5:
+            return PCurve2D(NurbsCurve2D.make_line(uv0, uv1), 0.0, 1.0)
+
+    var pts = List[Vec2d](capacity=m)
+    var params = List[Float64](capacity=m)
+    for i in range(m):
+        var frac = Float64(i) / Float64(m - 1)
+        var t = dom.u + (dom.v - dom.u) * frac
+        var uv = _step_project_on_face(face, curve_3d.eval_point(t))
+        if i == 0:
+            if is_per_u and has_u_center:
+                while uv.u - u_center > GEOM_PI:
+                    uv.u -= GEOM_TAU
+                while uv.u - u_center < -GEOM_PI:
+                    uv.u += GEOM_TAU
+            if is_per_v and has_v_center:
+                while uv.v - v_center > GEOM_PI:
+                    uv.v -= GEOM_TAU
+                while uv.v - v_center < -GEOM_PI:
+                    uv.v += GEOM_TAU
+        else:
+            if is_per_u:
+                while uv.u - pts[i - 1].u > GEOM_PI:
+                    uv.u -= GEOM_TAU
+                while uv.u - pts[i - 1].u < -GEOM_PI:
+                    uv.u += GEOM_TAU
+            if is_per_v:
+                while uv.v - pts[i - 1].v > GEOM_PI:
+                    uv.v -= GEOM_TAU
+                while uv.v - pts[i - 1].v < -GEOM_PI:
+                    uv.v += GEOM_TAU
+        pts.append(uv)
+        params.append(frac)
+
+    if is_per_u and has_u_center:
+        var mid_u = pts[m // 2].u
+        var shift = 0.0
+        if mid_u - u_center > GEOM_PI:
+            shift = -GEOM_TAU
+        elif mid_u - u_center < -GEOM_PI:
+            shift = GEOM_TAU
+        if shift != 0.0:
+            for i in range(m):
+                pts[i] = Vec2d(pts[i].u + shift, pts[i].v)
+    if is_per_v and has_v_center:
+        var mid_v = pts[m // 2].v
+        var shift_v = 0.0
+        if mid_v - v_center > GEOM_PI:
+            shift_v = -GEOM_TAU
+        elif mid_v - v_center < -GEOM_PI:
+            shift_v = GEOM_TAU
+        if shift_v != 0.0:
+            for i in range(m):
+                pts[i] = Vec2d(pts[i].u, pts[i].v + shift_v)
+
+    return PCurve2D(_step_fit_nurbs_2d(pts, params), 0.0, 1.0)
+
+
+def _step_try_parse_pcurve(
+    entities: List[StepEntity],
+    id_to_idx: Dict[Int, Int],
+    pcurve_ref: Int,
+    face: TrimmedFace,
+    curve_3d: NurbsCurve3D,
+    uscale: Float64,
+    angle_scale: Float64,
+    u_center: Float64,
+    has_u_center: Bool,
+) -> Tuple[Bool, PCurve2D]:
+    """Parse explicit STEP `PCURVE` -> `DEFINITIONAL_REPRESENTATION` into a verified `PCurve2D`."""
+    var pc_opt = id_to_idx.get(pcurve_ref)
+    if not pc_opt:
+        return (False, PCurve2D())
+    ref pcent = entities[pc_opt.value()]
+    var pargs = pcent.find_sub_args("PCURVE")
+    var dr_ref = -1
+    if len(pargs) >= 3:
+        dr_ref = pcent.get_ref(pargs[2])
+    elif len(pargs) >= 2:
+        dr_ref = pcent.get_ref(pargs[1])
+    var dr_opt = id_to_idx.get(dr_ref)
+    if not dr_opt:
+        return (False, PCurve2D())
+    ref drent = entities[dr_opt.value()]
+    var dr_args = drent.find_sub_args("DEFINITIONAL_REPRESENTATION")
+    if len(dr_args) < 2:
+        return (False, PCurve2D())
+    var ilid = dr_args[1]
+    if ilid < 0 or ilid >= len(drent.nodes) or drent.nodes[ilid].kind != STEP_ARG_LIST:
+        return (False, PCurve2D())
+    var kids = drent.nodes[ilid].children.copy()
+    if len(kids) == 0:
+        return (False, PCurve2D())
+    var c2_ref = drent.get_ref(kids[0])
+    var c2_opt = id_to_idx.get(c2_ref)
+    if not c2_opt:
+        return (False, PCurve2D())
+    ref c2ent = entities[c2_opt.value()]
+
+    var scale_u = 1.0
+    var scale_v = 1.0
+    if not face.use_nurbs:
+        var sk = face.analytic_surf.kind
+        if sk == SURFACE_PLANE:
+            scale_u = uscale
+            scale_v = uscale
+        elif sk == SURFACE_CYLINDER or sk == SURFACE_CONE:
+            scale_u = angle_scale
+            scale_v = uscale
+        else:
+            scale_u = angle_scale
+            scale_v = angle_scale
+
+    var dom = curve_3d.domain()
+    var p3_start = curve_3d.eval_point(dom.u)
+    var p3_end = curve_3d.eval_point(dom.v)
+    var p3_mid = curve_3d.eval_point(0.5 * (dom.u + dom.v))
+    var cand_c2 = NurbsCurve2D()
+    var parsed = False
+
+    if c2ent.has_sub_type("LINE"):
+        var largs = c2ent.find_sub_args("LINE")
+        if len(largs) >= 3:
+            var q0 = _step_read_vec2d(
+                entities, id_to_idx, c2ent.get_ref(largs[1]), scale_u, scale_v, Vec2d(0.0, 0.0)
+            )
+            var v_opt = id_to_idx.get(c2ent.get_ref(largs[2]))
+            if v_opt:
+                ref vent = entities[v_opt.value()]
+                var vargs = vent.find_sub_args("VECTOR")
+                if len(vargs) >= 3:
+                    var d2 = _step_read_vec2d(
+                        entities, id_to_idx, vent.get_ref(vargs[1]), 1.0, 1.0, Vec2d(1.0, 0.0)
+                    ).normalized()
+                    var mag = _step_arg_f64(vent, vargs[2])
+                    var dv = Vec2d(d2.u * mag * scale_u, d2.v * mag * scale_v)
+                    var q1 = q0 + dv
+                    var e_dir = vec3d_dist(face.eval_point(q0.u, q0.v), p3_start) + vec3d_dist(
+                        face.eval_point(q1.u, q1.v), p3_end
+                    )
+                    var e_rev = vec3d_dist(face.eval_point(q1.u, q1.v), p3_start) + vec3d_dist(
+                        face.eval_point(q0.u, q0.v), p3_end
+                    )
+                    if e_dir <= 1.0e-3:
+                        cand_c2 = NurbsCurve2D.make_line(q0, q1)
+                        parsed = True
+                    elif e_rev <= 1.0e-3:
+                        cand_c2 = NurbsCurve2D.make_line(q1, q0)
+                        parsed = True
+                    else:
+                        # Trim infinite 2D STEP LINE to the 3D edge endpoints projected along d2
+                        var uv_s = _step_project_on_face(face, p3_start)
+                        var uv_e = _step_project_on_face(face, p3_end)
+                        var s0 = (uv_s - q0).dot(d2)
+                        var s1 = (uv_e - q0).dot(d2)
+                        var qa = q0 + d2 * s0
+                        var qb = q0 + d2 * s1
+                        if (
+                            vec3d_dist(face.eval_point(qa.u, qa.v), p3_start) <= 1.0e-3
+                            and vec3d_dist(face.eval_point(qb.u, qb.v), p3_end) <= 1.0e-3
+                        ):
+                            cand_c2 = NurbsCurve2D.make_line(qa, qb)
+                            parsed = True
+    elif c2ent.has_sub_type("B_SPLINE_CURVE") or c2ent.has_sub_type("B_SPLINE_CURVE_WITH_KNOTS"):
+        var nr = _step_parse_nurbs_curve_2d(entities, id_to_idx, c2ent, scale_u, scale_v)
+        if nr[0]:
+            cand_c2 = nr[1].copy()
+            parsed = True
+
+    if not parsed:
+        return (False, PCurve2D())
+
+    # Periodic shift for analytic periodic surfaces if needed
+    var is_per_u = (not face.use_nurbs) and (
+        face.analytic_surf.kind == SURFACE_CYLINDER
+        or face.analytic_surf.kind == SURFACE_SPHERE
+        or face.analytic_surf.kind == SURFACE_CONE
+        or face.analytic_surf.kind == SURFACE_TORUS
+    )
+    if is_per_u and has_u_center:
+        var uv_m = cand_c2.eval_point(0.5)
+        var shift = 0.0
+        if uv_m.u - u_center > GEOM_PI:
+            shift = -GEOM_TAU
+        elif uv_m.u - u_center < -GEOM_PI:
+            shift = GEOM_TAU
+        if shift != 0.0:
+            for ci in range(len(cand_c2.ctrl_pts)):
+                var cp = cand_c2.ctrl_pts[ci]
+                cand_c2.ctrl_pts[ci] = Vec3d(cp.x + shift * cp.z, cp.y, cp.z)
+
+    var uv0 = cand_c2.eval_point(0.0)
+    var uv1 = cand_c2.eval_point(1.0)
+    var uvm = cand_c2.eval_point(0.5)
+    var d_fwd = vec3d_dist(face.eval_point(uv0.u, uv0.v), p3_start) + vec3d_dist(
+        face.eval_point(uv1.u, uv1.v), p3_end
+    )
+    var d_rev = vec3d_dist(face.eval_point(uv1.u, uv1.v), p3_start) + vec3d_dist(
+        face.eval_point(uv0.u, uv0.v), p3_end
+    )
+    if d_rev < d_fwd and d_rev <= 1.0e-3:
+        cand_c2 = _step_reverse_nurbs_curve_2d(cand_c2)
+        uvm = cand_c2.eval_point(0.5)
+        d_fwd = d_rev
+    var d_mid = vec3d_dist(face.eval_point(uvm.u, uvm.v), p3_mid)
+    if d_fwd <= 1.0e-3 and d_mid <= 2.0e-3:
+        return (True, PCurve2D(cand_c2, 0.0, 1.0))
+    return (False, PCurve2D())
+
+
+def _step_reverse_uv_loop(loop: UVLoop) -> UVLoop:
+    var rev = UVLoop(loop.is_outer)
+    var n = len(loop.coedges)
+    for k in range(n):
+        var ce = loop.coedges[n - 1 - k].copy()
+        ce.same_sense = not ce.same_sense
+        rev.add_coedge(ce)
+    return rev^
+
+
+def _step_read_vertex_point(
+    entities: List[StepEntity],
+    id_to_idx: Dict[Int, Int],
+    vp_ref: Int,
+    uscale: Float64,
+) -> Vec3d:
+    var vp_opt = id_to_idx.get(vp_ref)
+    if not vp_opt:
+        return Vec3d(0.0, 0.0, 0.0)
+    ref vpent = entities[vp_opt.value()]
+    var vargs = vpent.find_sub_args("VERTEX_POINT")
+    if len(vargs) >= 2:
+        return _step_read_vec3d(entities, id_to_idx, vpent.get_ref(vargs[1]), uscale, Vec3d(0.0, 0.0, 0.0))
+    return Vec3d(0.0, 0.0, 0.0)
+
+
+def _step_unwrap_geom_curve_ref(
+    entities: List[StepEntity],
+    id_to_idx: Dict[Int, Int],
+    geom_ref: Int,
+) -> Tuple[Int, List[Int]]:
+    """If `geom_ref` is `SURFACE_CURVE` or `SEAM_CURVE`, return `(curve_3d_ref, pcurve_refs)`."""
+    var pcurve_refs = List[Int]()
+    var g_opt = id_to_idx.get(geom_ref)
+    if not g_opt:
+        return (geom_ref, pcurve_refs^)
+    ref gent = entities[g_opt.value()]
+    if gent.has_sub_type("SEAM_CURVE") or gent.has_sub_type("SURFACE_CURVE"):
+        var sc_args = gent.find_sub_args("SEAM_CURVE" if gent.has_sub_type("SEAM_CURVE") else "SURFACE_CURVE")
+        if len(sc_args) == 0:
+            sc_args = gent.find_sub_args("SURFACE_CURVE")
+        var c3_ref = geom_ref
+        var alid = -1
+        if len(sc_args) >= 4:
+            c3_ref = gent.get_ref(sc_args[1])
+            alid = sc_args[2]
+        elif len(sc_args) >= 3:
+            c3_ref = gent.get_ref(sc_args[0])
+            alid = sc_args[1]
+        if alid >= 0 and alid < len(gent.nodes) and gent.nodes[alid].kind == STEP_ARG_LIST:
+            var kids = gent.nodes[alid].children.copy()
+            for ki in range(len(kids)):
+                var pref = gent.get_ref(kids[ki])
+                if pref >= 0:
+                    pcurve_refs.append(pref)
+        return (c3_ref, pcurve_refs^)
+    return (geom_ref, pcurve_refs^)
+
+
+def _step_build_edge_curve_3d(
+    entities: List[StepEntity],
+    id_to_idx: Dict[Int, Int],
+    c3_ref: Int,
+    p_start: Vec3d,
+    p_end: Vec3d,
+    edge_same_sense: Bool,
+    uscale: Float64,
+) -> NurbsCurve3D:
+    var c_opt = id_to_idx.get(c3_ref)
+    if not c_opt:
+        return NurbsCurve3D.make_line(p_start, p_end)
+    ref cent = entities[c_opt.value()]
+
+    if cent.has_sub_type("CIRCLE"):
+        var cargs = cent.find_sub_args("CIRCLE")
+        if len(cargs) >= 3:
+            var fr = _step_frame_from_axis2(entities, id_to_idx, cent.get_ref(cargs[1]), uscale)
+            var rad = _step_arg_f64(cent, cargs[2]) * uscale
+            var d0 = fr.to_local_point(p_start)
+            var d1 = fr.to_local_point(p_end)
+            var a0 = wrap_angle_tau(atan2(d0.y, d0.x))
+            var a1 = wrap_angle_tau(atan2(d1.y, d1.x))
+            if vec3d_dist(p_start, p_end) <= 1.0e-7:
+                if edge_same_sense:
+                    return NurbsCurve3D.make_circle_arc(fr, rad, a0, a0 + GEOM_TAU)
+                var fr_cw = Frame3d(fr.origin, fr.x_dir, vec3d_neg(fr.y_dir), vec3d_neg(fr.z_dir))
+                return NurbsCurve3D.make_circle_arc(fr_cw, rad, -a0, -a0 + GEOM_TAU)
+            if edge_same_sense:
+                var sw = wrap_angle_tau(a1 - a0)
+                if sw <= 1.0e-9:
+                    sw = GEOM_TAU
+                return NurbsCurve3D.make_circle_arc(fr, rad, a0, a0 + sw)
+            var sw_cw = wrap_angle_tau(a0 - a1)
+            if sw_cw <= 1.0e-9:
+                sw_cw = GEOM_TAU
+            var fr_cw = Frame3d(fr.origin, fr.x_dir, vec3d_neg(fr.y_dir), vec3d_neg(fr.z_dir))
+            var a0_cw = wrap_angle_tau(-a0)
+            return NurbsCurve3D.make_circle_arc(fr_cw, rad, a0_cw, a0_cw + sw_cw)
+
+    if cent.has_sub_type("ELLIPSE"):
+        var eargs = cent.find_sub_args("ELLIPSE")
+        if len(eargs) >= 4:
+            var fr = _step_frame_from_axis2(entities, id_to_idx, cent.get_ref(eargs[1]), uscale)
+            var a_rad = _step_arg_f64(cent, eargs[2]) * uscale
+            var b_rad = _step_arg_f64(cent, eargs[3]) * uscale
+            var d0 = fr.to_local_point(p_start)
+            var d1 = fr.to_local_point(p_end)
+            var a0 = wrap_angle_tau(atan2(d0.y / max(b_rad, 1.0e-12), d0.x / max(a_rad, 1.0e-12)))
+            var a1 = wrap_angle_tau(atan2(d1.y / max(b_rad, 1.0e-12), d1.x / max(a_rad, 1.0e-12)))
+            if edge_same_sense:
+                var sw = wrap_angle_tau(a1 - a0)
+                if sw <= 1.0e-9:
+                    sw = GEOM_TAU
+                return NurbsCurve3D.make_ellipse_arc(fr, a_rad, b_rad, a0, a0 + sw)
+            var sw_cw = wrap_angle_tau(a0 - a1)
+            if sw_cw <= 1.0e-9:
+                sw_cw = GEOM_TAU
+            var fr_cw = Frame3d(fr.origin, fr.x_dir, vec3d_neg(fr.y_dir), vec3d_neg(fr.z_dir))
+            var a0_cw = wrap_angle_tau(-a0)
+            return NurbsCurve3D.make_ellipse_arc(fr_cw, a_rad, b_rad, a0_cw, a0_cw + sw_cw)
+
+    if cent.has_sub_type("B_SPLINE_CURVE") or cent.has_sub_type("B_SPLINE_CURVE_WITH_KNOTS"):
+        var nr = _step_parse_nurbs_curve_3d(entities, id_to_idx, cent, uscale)
+        if nr[0]:
+            var c3 = nr[1].copy()
+            var d_fwd = vec3d_dist(c3.eval_point(0.0), p_start) + vec3d_dist(c3.eval_point(1.0), p_end)
+            var d_rev = vec3d_dist(c3.eval_point(1.0), p_start) + vec3d_dist(c3.eval_point(0.0), p_end)
+            if (not edge_same_sense and d_rev <= d_fwd + 1.0e-5) or d_rev < d_fwd:
+                return _step_reverse_nurbs_curve_3d(c3)
+            return c3^
+
+    return NurbsCurve3D.make_line(p_start, p_end)
+
+
+def _step_build_solid_from_shell(
+    entities: List[StepEntity],
+    id_to_idx: Dict[Int, Int],
+    shell_ref: Int,
+    uscale: Float64,
+    angle_scale: Float64,
+    mut pcurves_used: Int,
+    mut complex_nurbs_used: Int,
+) -> TrimmedBRepSolid:
+    """Construct a live watertight `TrimmedBRepSolid` from a STEP `CLOSED_SHELL`."""
+    var solid = TrimmedBRepSolid()
+    var sh_opt = id_to_idx.get(shell_ref)
+    if not sh_opt:
+        return solid^
+    ref shent = entities[sh_opt.value()]
+    var sh_args = shent.find_sub_args("CLOSED_SHELL")
+    if len(sh_args) < 2:
+        sh_args = shent.find_sub_args("OPEN_SHELL")
+    if len(sh_args) < 2:
+        return solid^
+    var flid = sh_args[1]
+    if flid < 0 or flid >= len(shent.nodes) or shent.nodes[flid].kind != STEP_ARG_LIST:
+        return solid^
+    var face_ref_nodes = shent.nodes[flid].children.copy()
+    var face_refs = List[Int]()
+    for fi in range(len(face_ref_nodes)):
+        var fr = shent.get_ref(face_ref_nodes[fi])
+        if fr >= 0:
+            face_refs.append(fr)
+
+    # Index standalone PCURVEs by basis_surface_ref for matching when EDGE_CURVE doesn't wrap SURFACE_CURVE
+    var surf_to_pcurves = Dict[Int, List[Int]]()
+    for i in range(len(entities)):
+        ref ent = entities[i]
+        if ent.has_sub_type("PCURVE"):
+            var pa = ent.find_sub_args("PCURVE")
+            var bs_ref = -1
+            if len(pa) >= 3:
+                bs_ref = ent.get_ref(pa[1])
+            elif len(pa) >= 2:
+                bs_ref = ent.get_ref(pa[0])
+            if bs_ref >= 0:
+                var prev = surf_to_pcurves.get(bs_ref)
+                if prev:
+                    var lst = prev.value().copy()
+                    lst.append(ent.id)
+                    surf_to_pcurves[bs_ref] = lst^
+                else:
+                    var lst = List[Int]()
+                    lst.append(ent.id)
+                    surf_to_pcurves[bs_ref] = lst^
+
+    # Pre-scan all EDGE_CURVEs referenced by this shell; split closed full-circle edges into 2 canonical half-circles
+    var ec_to_eid = Dict[Int, Int]()
+    var ec_pcurve_refs = Dict[Int, List[Int]]()
+    var closed_circle_splits = Dict[Int, _StepClosedCircleSplit]()
+
+    for fi in range(len(face_refs)):
+        var f_opt = id_to_idx.get(face_refs[fi])
+        if not f_opt:
+            continue
+        ref fent = entities[f_opt.value()]
+        var fargs = fent.find_sub_args("ADVANCED_FACE")
+        if len(fargs) < 4:
+            continue
+        var blid = fargs[1]
+        if blid < 0 or blid >= len(fent.nodes) or fent.nodes[blid].kind != STEP_ARG_LIST:
+            continue
+        var b_nodes = fent.nodes[blid].children.copy()
+        for bi in range(len(b_nodes)):
+            var bref = fent.get_ref(b_nodes[bi])
+            var b_opt = id_to_idx.get(bref)
+            if not b_opt:
+                continue
+            ref bent = entities[b_opt.value()]
+            var bargs = bent.find_sub_args("FACE_OUTER_BOUND")
+            if len(bargs) == 0:
+                bargs = bent.find_sub_args("FACE_BOUND")
+            if len(bargs) < 2:
+                continue
+            var lref = bent.get_ref(bargs[1])
+            var l_opt = id_to_idx.get(lref)
+            if not l_opt:
+                continue
+            ref lent = entities[l_opt.value()]
+            var largs = lent.find_sub_args("EDGE_LOOP")
+            if len(largs) < 2:
+                continue
+            var olid = largs[1]
+            if olid < 0 or olid >= len(lent.nodes) or lent.nodes[olid].kind != STEP_ARG_LIST:
+                continue
+            var oe_nodes = lent.nodes[olid].children.copy()
+            for oi in range(len(oe_nodes)):
+                var oeref = lent.get_ref(oe_nodes[oi])
+                var oe_opt = id_to_idx.get(oeref)
+                if not oe_opt:
+                    continue
+                ref oeent = entities[oe_opt.value()]
+                var oeargs = oeent.find_sub_args("ORIENTED_EDGE")
+                if len(oeargs) < 5:
+                    continue
+                var ecref = oeent.get_ref(oeargs[3])
+                if ec_to_eid.get(ecref) or closed_circle_splits.get(ecref):
+                    continue
+                var ec_opt = id_to_idx.get(ecref)
+                if not ec_opt:
+                    continue
+                ref ecent = entities[ec_opt.value()]
+                var ecargs = ecent.find_sub_args("EDGE_CURVE")
+                if len(ecargs) < 5:
+                    continue
+                var p0 = _step_read_vertex_point(entities, id_to_idx, ecent.get_ref(ecargs[1]), uscale)
+                var p1 = _step_read_vertex_point(entities, id_to_idx, ecent.get_ref(ecargs[2]), uscale)
+                var geom_ref = ecent.get_ref(ecargs[3])
+                var ec_sense = ecent.get_bool(ecargs[4])
+                var unwr = _step_unwrap_geom_curve_ref(entities, id_to_idx, geom_ref)
+                var c3_ref = unwr[0]
+                ec_pcurve_refs[ecref] = unwr[1].copy()
+
+                # Check if closed full circle (`v_start == v_end` & CIRCLE)
+                var is_closed_circ = False
+                var c_opt = id_to_idx.get(c3_ref)
+                if c_opt and vec3d_dist(p0, p1) <= 1.0e-7:
+                    ref cent = entities[c_opt.value()]
+                    if cent.has_sub_type("CIRCLE"):
+                        var cargs = cent.find_sub_args("CIRCLE")
+                        if len(cargs) >= 3:
+                            var fr = _step_frame_from_axis2(entities, id_to_idx, cent.get_ref(cargs[1]), uscale)
+                            var rad = _step_arg_f64(cent, cargs[2]) * uscale
+                            var cv0 = solid.add_vertex(fr.to_world_point(Vec3d(rad, 0.0, 0.0)))
+                            var cv1 = solid.add_vertex(fr.to_world_point(Vec3d(-rad, 0.0, 0.0)))
+                            var arc0 = NurbsCurve3D.make_circle_arc(fr, rad, 0.0, GEOM_PI)
+                            var arc1 = NurbsCurve3D.make_circle_arc(fr, rad, GEOM_PI, GEOM_TAU)
+                            var eid0 = solid.add_edge(cv0, cv1, arc0, False)
+                            var eid1 = solid.add_edge(cv1, cv0, arc1, False)
+                            closed_circle_splits[ecref] = _StepClosedCircleSplit(
+                                eid0, eid1, cv0, cv1, fr, rad, ec_sense
+                            )
+                            is_closed_circ = True
+
+                if not is_closed_circ:
+                    var v0 = solid.add_vertex(p0)
+                    var v1 = solid.add_vertex(p1)
+                    var is_deg = v0 == v1 and vec3d_dist(p0, p1) <= 1.0e-9
+                    var c3 = _step_build_edge_curve_3d(
+                        entities, id_to_idx, c3_ref, solid.vertices[v0], solid.vertices[v1], ec_sense, uscale
+                    )
+                    var eid = solid.add_edge(v0, v1, c3, is_deg)
+                    ec_to_eid[ecref] = eid
+
+    # Build each ADVANCED_FACE -> TrimmedFace (or 2 half-faces for full-revolution closed-circle cylinder/cone)
+    for fi in range(len(face_refs)):
+        var f_opt = id_to_idx.get(face_refs[fi])
+        if not f_opt:
+            continue
+        ref fent = entities[f_opt.value()]
+        var fargs = fent.find_sub_args("ADVANCED_FACE")
+        if len(fargs) < 4:
+            continue
+        var fname = fent.get_str(fargs[0])
+        var blid = fargs[1]
+        var surf_ref = fent.get_ref(fargs[2])
+        var face_sense = fent.get_bool(fargs[3])
+
+        var s_opt = id_to_idx.get(surf_ref)
+        if not s_opt:
+            continue
+        ref sent = entities[s_opt.value()]
+
+        var use_nurbs = False
+        var analytic_surf = AnalyticSurf3D.make_plane(Vec3d(0.0, 0.0, 0.0), Vec3d(0.0, 0.0, 1.0))
+        var nurbs_surf = NurbsSurface3D()
+        var surf_ok = False
+
+        if sent.has_sub_type("PLANE"):
+            var pargs = sent.find_sub_args("PLANE")
+            if len(pargs) >= 2:
+                analytic_surf = AnalyticSurf3D.make_plane_frame(
+                    _step_frame_from_axis2(entities, id_to_idx, sent.get_ref(pargs[1]), uscale)
+                )
+                surf_ok = True
+        elif sent.has_sub_type("CYLINDRICAL_SURFACE"):
+            var cargs = sent.find_sub_args("CYLINDRICAL_SURFACE")
+            if len(cargs) >= 3:
+                var fr = _step_frame_from_axis2(entities, id_to_idx, sent.get_ref(cargs[1]), uscale)
+                var rad = _step_arg_f64(sent, cargs[2]) * uscale
+                analytic_surf = AnalyticSurf3D(SURFACE_CYLINDER, fr, rad, 0.0, 0.0)
+                surf_ok = True
+        elif sent.has_sub_type("CONICAL_SURFACE"):
+            var cargs = sent.find_sub_args("CONICAL_SURFACE")
+            if len(cargs) >= 4:
+                var fr = _step_frame_from_axis2(entities, id_to_idx, sent.get_ref(cargs[1]), uscale)
+                var rad = _step_arg_f64(sent, cargs[2]) * uscale
+                var semi = _step_arg_f64(sent, cargs[3]) * angle_scale
+                analytic_surf = AnalyticSurf3D(SURFACE_CONE, fr, rad, 0.0, semi)
+                surf_ok = True
+        elif sent.has_sub_type("SPHERICAL_SURFACE"):
+            var sargs = sent.find_sub_args("SPHERICAL_SURFACE")
+            if len(sargs) >= 3:
+                var fr = _step_frame_from_axis2(entities, id_to_idx, sent.get_ref(sargs[1]), uscale)
+                var rad = _step_arg_f64(sent, sargs[2]) * uscale
+                analytic_surf = AnalyticSurf3D(SURFACE_SPHERE, fr, rad, 0.0, 0.0)
+                surf_ok = True
+        elif sent.has_sub_type("TOROIDAL_SURFACE"):
+            var targs = sent.find_sub_args("TOROIDAL_SURFACE")
+            if len(targs) >= 4:
+                var fr = _step_frame_from_axis2(entities, id_to_idx, sent.get_ref(targs[1]), uscale)
+                var rmaj = _step_arg_f64(sent, targs[2]) * uscale
+                var rmin = _step_arg_f64(sent, targs[3]) * uscale
+                analytic_surf = AnalyticSurf3D(SURFACE_TORUS, fr, rmaj, rmin, 0.0)
+                surf_ok = True
+        elif sent.has_sub_type("B_SPLINE_SURFACE") or sent.has_sub_type("B_SPLINE_SURFACE_WITH_KNOTS"):
+            var nr = _step_parse_nurbs_surface(entities, id_to_idx, sent, uscale)
+            if nr[0]:
+                use_nurbs = True
+                nurbs_surf = nr[1].copy()
+                surf_ok = True
+                if sent.is_complex or sent.has_sub_type("RATIONAL_B_SPLINE_SURFACE"):
+                    complex_nurbs_used += 1
+
+        if not surf_ok:
+            continue
+
+        # Parse face bounds
+        if blid < 0 or blid >= len(fent.nodes) or fent.nodes[blid].kind != STEP_ARG_LIST:
+            continue
+        var b_nodes = fent.nodes[blid].children.copy()
+
+        # Check Case B: single full-revolution CYLINDRICAL_SURFACE or CONICAL_SURFACE with 2 closed-circle bounds
+        if (
+            not use_nurbs
+            and (analytic_surf.kind == SURFACE_CYLINDER or analytic_surf.kind == SURFACE_CONE)
+            and len(b_nodes) == 2
+        ):
+            var c_ec0 = -1
+            var c_ec1 = -1
+            var valid_case_b = True
+            for bi in range(2):
+                var bref = fent.get_ref(b_nodes[bi])
+                var b_opt = id_to_idx.get(bref)
+                if not b_opt:
+                    valid_case_b = False
+                    break
+                ref bent = entities[b_opt.value()]
+                var bargs = bent.find_sub_args("FACE_OUTER_BOUND")
+                if len(bargs) == 0:
+                    bargs = bent.find_sub_args("FACE_BOUND")
+                if len(bargs) < 2:
+                    valid_case_b = False
+                    break
+                var l_opt = id_to_idx.get(bent.get_ref(bargs[1]))
+                if not l_opt:
+                    valid_case_b = False
+                    break
+                ref lent = entities[l_opt.value()]
+                var largs = lent.find_sub_args("EDGE_LOOP")
+                if len(largs) < 2:
+                    valid_case_b = False
+                    break
+                var olid = largs[1]
+                if olid < 0 or olid >= len(lent.nodes) or lent.nodes[olid].kind != STEP_ARG_LIST:
+                    valid_case_b = False
+                    break
+                var oe_nodes = lent.nodes[olid].children.copy()
+                if len(oe_nodes) != 1:
+                    valid_case_b = False
+                    break
+                var oe_opt = id_to_idx.get(lent.get_ref(oe_nodes[0]))
+                if not oe_opt:
+                    valid_case_b = False
+                    break
+                ref oeent = entities[oe_opt.value()]
+                var oeargs = oeent.find_sub_args("ORIENTED_EDGE")
+                if len(oeargs) < 5:
+                    valid_case_b = False
+                    break
+                var ecref = oeent.get_ref(oeargs[3])
+                if not closed_circle_splits.get(ecref):
+                    valid_case_b = False
+                    break
+                if bi == 0:
+                    c_ec0 = ecref
+                else:
+                    c_ec1 = ecref
+
+            if valid_case_b and c_ec0 >= 0 and c_ec1 >= 0:
+                var sp0 = closed_circle_splits.get(c_ec0).value()
+                var sp1 = closed_circle_splits.get(c_ec1).value()
+                var v_z0 = analytic_surf.project(solid.vertices[sp0.v0]).v
+                var v_z1 = analytic_surf.project(solid.vertices[sp1.v0]).v
+                var bot = sp0 if v_z0 <= v_z1 else sp1
+                var top = sp1 if v_z0 <= v_z1 else sp0
+                var v_lo = min(v_z0, v_z1)
+                var v_hi = max(v_z0, v_z1)
+
+                # Match vertices aligned at u=0 and u=pi on analytic_surf
+                var b_v0 = bot.v0
+                var b_v1 = bot.v1
+                var t_v0 = top.v0
+                var t_v1 = top.v1
+                if vec3d_dist(
+                    solid.vertices[b_v0],
+                    solid.vertices[t_v1] - analytic_surf.frame.z_dir * (v_hi - v_lo),
+                ) < vec3d_dist(
+                    solid.vertices[b_v0],
+                    solid.vertices[t_v0] - analytic_surf.frame.z_dir * (v_hi - v_lo),
+                ):
+                    t_v0 = top.v1
+                    t_v1 = top.v0
+
+                var es0_c = NurbsCurve3D.make_line(solid.vertices[b_v0], solid.vertices[t_v0])
+                var es1_c = NurbsCurve3D.make_line(solid.vertices[b_v1], solid.vertices[t_v1])
+                var es0 = solid.add_edge(b_v0, t_v0, es0_c, False)
+                var es1 = solid.add_edge(b_v1, t_v1, es1_c, False)
+
+                var eb0_c = solid.edges[bot.eid0].curve_3d.copy()
+                var eb1_c = solid.edges[bot.eid1].curve_3d.copy()
+                var et0_c = solid.edges[top.eid0].curve_3d.copy()
+                var et1_c = solid.edges[top.eid1].curve_3d.copy()
+
+                # Align cylinder frame X with b_v0 so u in [0, pi] and [pi, 2*pi] match exact seam vertices
+                var d_b0 = analytic_surf.frame.to_local_point(solid.vertices[b_v0])
+                var x_aligned = vec3d_normalize(
+                    analytic_surf.frame.x_dir * d_b0.x + analytic_surf.frame.y_dir * d_b0.y
+                )
+                var aligned_fr = Frame3d.from_origin_xz(
+                    analytic_surf.frame.origin, x_aligned, analytic_surf.frame.z_dir
+                )
+                var aligned_surf = AnalyticSurf3D(
+                    analytic_surf.kind, aligned_fr, analytic_surf.radius, 0.0, analytic_surf.half_angle
+                )
+
+                var f_h0 = TrimmedFace(aligned_surf, face_sense)
+                var l_h0 = UVLoop(True)
+                l_h0.add_coedge(
+                    CoEdge(
+                        bot.eid0,
+                        eb0_c,
+                        _step_fit_pcurve_on_face(f_h0, eb0_c, 0.5 * GEOM_PI, True, 0.0, False),
+                        True,
+                    )
+                )
+                l_h0.add_coedge(
+                    CoEdge(
+                        es1,
+                        es1_c,
+                        PCurve2D(NurbsCurve2D.make_line(Vec2d(GEOM_PI, v_lo), Vec2d(GEOM_PI, v_hi)), 0.0, 1.0),
+                        True,
+                    )
+                )
+                l_h0.add_coedge(
+                    CoEdge(
+                        top.eid0,
+                        et0_c,
+                        _step_fit_pcurve_on_face(f_h0, et0_c, 0.5 * GEOM_PI, True, 0.0, False),
+                        False,
+                    )
+                )
+                l_h0.add_coedge(
+                    CoEdge(
+                        es0,
+                        es0_c,
+                        PCurve2D(NurbsCurve2D.make_line(Vec2d(0.0, v_lo), Vec2d(0.0, v_hi)), 0.0, 1.0),
+                        False,
+                    )
+                )
+                if l_h0.signed_area(16) < 0.0:
+                    l_h0 = _step_reverse_uv_loop(l_h0)
+                f_h0.set_outer_loop(l_h0)
+
+                var f_h1 = TrimmedFace(aligned_surf, face_sense)
+                var l_h1 = UVLoop(True)
+                l_h1.add_coedge(
+                    CoEdge(
+                        bot.eid1,
+                        eb1_c,
+                        _step_fit_pcurve_on_face(f_h1, eb1_c, 1.5 * GEOM_PI, True, 0.0, False),
+                        True,
+                    )
+                )
+                l_h1.add_coedge(
+                    CoEdge(
+                        es0,
+                        es0_c,
+                        PCurve2D(NurbsCurve2D.make_line(Vec2d(GEOM_TAU, v_lo), Vec2d(GEOM_TAU, v_hi)), 0.0, 1.0),
+                        True,
+                    )
+                )
+                l_h1.add_coedge(
+                    CoEdge(
+                        top.eid1,
+                        et1_c,
+                        _step_fit_pcurve_on_face(f_h1, et1_c, 1.5 * GEOM_PI, True, 0.0, False),
+                        False,
+                    )
+                )
+                l_h1.add_coedge(
+                    CoEdge(
+                        es1,
+                        es1_c,
+                        PCurve2D(NurbsCurve2D.make_line(Vec2d(GEOM_PI, v_lo), Vec2d(GEOM_PI, v_hi)), 0.0, 1.0),
+                        False,
+                    )
+                )
+                if l_h1.signed_area(16) < 0.0:
+                    l_h1 = _step_reverse_uv_loop(l_h1)
+                f_h1.set_outer_loop(l_h1)
+
+                solid.faces.append(f_h0^)
+                solid.face_tags.append(Int32(len(solid.faces) - 1))
+                solid.face_origins.append((fname if fname.byte_length() > 0 else "step_cyl") + ":0")
+                solid.faces.append(f_h1^)
+                solid.face_tags.append(Int32(len(solid.faces) - 1))
+                solid.face_origins.append((fname if fname.byte_length() > 0 else "step_cyl") + ":1")
+                continue
+
+        # Standard face construction (Case A: planar, half-cyl/cone/sphere/torus, NURBS, circular caps)
+        var face = TrimmedFace(nurbs_surf, face_sense) if use_nurbs else TrimmedFace(analytic_surf, face_sense)
+
+        # Estimate periodic u/v center from edge midpoints on this face
+        var is_per_u = (not use_nurbs) and (
+            analytic_surf.kind == SURFACE_CYLINDER
+            or analytic_surf.kind == SURFACE_SPHERE
+            or analytic_surf.kind == SURFACE_CONE
+            or analytic_surf.kind == SURFACE_TORUS
+        )
+        var is_per_v = (not use_nurbs) and (analytic_surf.kind == SURFACE_TORUS)
+        var sum_cu = 0.0
+        var sum_su = 0.0
+        var sum_cv = 0.0
+        var sum_sv = 0.0
+        var n_per_samp = 0
+        if is_per_u:
+            for bi in range(len(b_nodes)):
+                var b_opt = id_to_idx.get(fent.get_ref(b_nodes[bi]))
+                if not b_opt:
+                    continue
+                ref bent = entities[b_opt.value()]
+                var bargs = bent.find_sub_args("FACE_OUTER_BOUND")
+                if len(bargs) == 0:
+                    bargs = bent.find_sub_args("FACE_BOUND")
+                if len(bargs) < 2:
+                    continue
+                var l_opt = id_to_idx.get(bent.get_ref(bargs[1]))
+                if not l_opt:
+                    continue
+                ref lent = entities[l_opt.value()]
+                var largs = lent.find_sub_args("EDGE_LOOP")
+                if len(largs) < 2:
+                    continue
+                var olid = largs[1]
+                if olid < 0 or olid >= len(lent.nodes) or lent.nodes[olid].kind != STEP_ARG_LIST:
+                    continue
+                var oe_nodes = lent.nodes[olid].children.copy()
+                for oi in range(len(oe_nodes)):
+                    var oe_opt = id_to_idx.get(lent.get_ref(oe_nodes[oi]))
+                    if not oe_opt:
+                        continue
+                    ref oeent = entities[oe_opt.value()]
+                    var oeargs = oeent.find_sub_args("ORIENTED_EDGE")
+                    if len(oeargs) < 5:
+                        continue
+                    var ecref = oeent.get_ref(oeargs[3])
+                    var eid_opt = ec_to_eid.get(ecref)
+                    if not eid_opt:
+                        continue
+                    var ce3 = solid.edges[eid_opt.value()].curve_3d.copy()
+                    var dm = ce3.domain()
+                    var uv_m = _step_project_on_face(face, ce3.eval_point(0.5 * (dm.u + dm.v)))
+                    sum_cu += cos(uv_m.u)
+                    sum_su += sin(uv_m.u)
+                    if is_per_v:
+                        sum_cv += cos(uv_m.v)
+                        sum_sv += sin(uv_m.v)
+                    n_per_samp += 1
+        var u_center = wrap_angle_tau(atan2(sum_su, sum_cu)) if n_per_samp > 0 else 0.0
+        var v_center = wrap_angle_tau(atan2(sum_sv, sum_cv)) if (n_per_samp > 0 and is_per_v) else 0.0
+
+        var outer_set = False
+        var standalone_pcs = surf_to_pcurves.get(surf_ref)
+
+        for bi in range(len(b_nodes)):
+            var bref = fent.get_ref(b_nodes[bi])
+            var b_opt = id_to_idx.get(bref)
+            if not b_opt:
+                continue
+            ref bent = entities[b_opt.value()]
+            var is_outer = bent.has_sub_type("FACE_OUTER_BOUND")
+            var bargs = bent.find_sub_args("FACE_OUTER_BOUND" if is_outer else "FACE_BOUND")
+            if len(bargs) < 3:
+                continue
+            var lref = bent.get_ref(bargs[1])
+            var bound_orient = bent.get_bool(bargs[2])
+            var l_opt = id_to_idx.get(lref)
+            if not l_opt:
+                continue
+            ref lent = entities[l_opt.value()]
+            var largs = lent.find_sub_args("EDGE_LOOP")
+            if len(largs) < 2:
+                continue
+            var olid = largs[1]
+            if olid < 0 or olid >= len(lent.nodes) or lent.nodes[olid].kind != STEP_ARG_LIST:
+                continue
+            var oe_nodes = lent.nodes[olid].children.copy()
+
+            var uv_loop = UVLoop(is_outer or not outer_set)
+            var n_oe = len(oe_nodes)
+            for oi in range(n_oe):
+                var idx_oe = oi if bound_orient else (n_oe - 1 - oi)
+                var oe_opt = id_to_idx.get(lent.get_ref(oe_nodes[idx_oe]))
+                if not oe_opt:
+                    continue
+                ref oeent = entities[oe_opt.value()]
+                var oeargs = oeent.find_sub_args("ORIENTED_EDGE")
+                if len(oeargs) < 5:
+                    continue
+                var ecref = oeent.get_ref(oeargs[3])
+                var oe_sense = oeent.get_bool(oeargs[4])
+                var eff_sense = oe_sense if bound_orient else (not oe_sense)
+
+                # Handle split closed circle on planar cap / face
+                var sp_opt = closed_circle_splits.get(ecref)
+                if sp_opt:
+                    var sp = sp_opt.value()
+                    var dir_pos = eff_sense if sp.same_sense else (not eff_sense)
+                    var c0 = solid.edges[sp.eid0].curve_3d.copy()
+                    var c1 = solid.edges[sp.eid1].curve_3d.copy()
+                    var pc0 = _step_fit_pcurve_on_face(face, c0, u_center, is_per_u, v_center, is_per_v)
+                    var pc1 = _step_fit_pcurve_on_face(face, c1, u_center, is_per_u, v_center, is_per_v)
+                    if dir_pos:
+                        uv_loop.add_coedge(CoEdge(sp.eid0, c0, pc0, True))
+                        uv_loop.add_coedge(CoEdge(sp.eid1, c1, pc1, True))
+                    else:
+                        uv_loop.add_coedge(CoEdge(sp.eid1, c1, pc1, False))
+                        uv_loop.add_coedge(CoEdge(sp.eid0, c0, pc0, False))
+                    continue
+
+                var eid_opt = ec_to_eid.get(ecref)
+                if not eid_opt:
+                    continue
+                var eid = eid_opt.value()
+                var c3 = solid.edges[eid].curve_3d.copy()
+
+                # Try explicit STEP PCURVE first (from SURFACE_CURVE/SEAM_CURVE or standalone PCURVE)
+                var got_pc = False
+                var pc = PCurve2D()
+                var ec_pcs_opt = ec_pcurve_refs.get(ecref)
+                if ec_pcs_opt:
+                    var ec_pcs = ec_pcs_opt.value().copy()
+                    for pi in range(len(ec_pcs)):
+                        var pref = ec_pcs[pi]
+                        var p_idx_opt = id_to_idx.get(pref)
+                        if not p_idx_opt:
+                            continue
+                        ref pcent = entities[p_idx_opt.value()]
+                        var pa = pcent.find_sub_args("PCURVE")
+                        var bs_ref = -1
+                        if len(pa) >= 3:
+                            bs_ref = pcent.get_ref(pa[1])
+                        elif len(pa) >= 2:
+                            bs_ref = pcent.get_ref(pa[0])
+                        if bs_ref == surf_ref:
+                            var parsed_pc = _step_try_parse_pcurve(
+                                entities, id_to_idx, pref, face, c3, uscale, angle_scale, u_center, is_per_u
+                            )
+                            if parsed_pc[0]:
+                                pc = parsed_pc[1].copy()
+                                got_pc = True
+                                pcurves_used += 1
+                                break
+
+                if not got_pc and standalone_pcs:
+                    var spcs = standalone_pcs.value().copy()
+                    for pi in range(len(spcs)):
+                        var parsed_pc = _step_try_parse_pcurve(
+                            entities, id_to_idx, spcs[pi], face, c3, uscale, angle_scale, u_center, is_per_u
+                        )
+                        if parsed_pc[0]:
+                            pc = parsed_pc[1].copy()
+                            got_pc = True
+                            pcurves_used += 1
+                            break
+
+                if not got_pc:
+                    pc = _step_fit_pcurve_on_face(face, c3, u_center, is_per_u, v_center, is_per_v)
+                uv_loop.add_coedge(CoEdge(eid, c3, pc, eff_sense))
+
+            if len(uv_loop.coedges) == 0:
+                continue
+            var s_area = uv_loop.signed_area(16)
+            if is_outer or not outer_set:
+                if s_area < 0.0:
+                    uv_loop = _step_reverse_uv_loop(uv_loop)
+                face.set_outer_loop(uv_loop)
+                outer_set = True
+            else:
+                if s_area > 0.0:
+                    uv_loop = _step_reverse_uv_loop(uv_loop)
+                face.add_inner_loop(uv_loop)
+
+        if outer_set:
+            solid.faces.append(face^)
+            solid.face_tags.append(Int32(len(solid.faces) - 1))
+            solid.face_origins.append(fname if fname.byte_length() > 0 else ("step:f" + String(fi)))
+
+    solid.ensure_face_metadata("step")
+    solid.recompute_aabbs()
+
+    # Verify outward orientation using exact signed volume; flip all faces if inverted
+    if len(solid.faces) > 0:
+        var diag = (solid.aabb_max - solid.aabb_min).length()
+        var ctol = max(1.0e-4, min(0.02, diag * 0.02))
+        var m_chk = tessellate_trimmed_brep_watertight(solid, ctol)
+        if m_chk.volume < -1.0e-12:
+            for fi in range(len(solid.faces)):
+                solid.faces[fi].same_sense = not solid.faces[fi].same_sense
+
+    return solid^
+
+
+def _step_collect_rep_solids(
+    entities: List[StepEntity],
+    id_to_idx: Dict[Int, Int],
+    rep_ref: Int,
+) -> List[Int]:
+    """Collect all `MANIFOLD_SOLID_BREP` / `BREP_WITH_VOIDS` item refs inside a shape rep."""
+    var res = List[Int]()
+    var r_opt = id_to_idx.get(rep_ref)
+    if not r_opt:
+        return res^
+    ref rent = entities[r_opt.value()]
+    var rargs = rent.find_sub_args("ADVANCED_BREP_SHAPE_REPRESENTATION")
+    if len(rargs) == 0:
+        rargs = rent.find_sub_args("SHAPE_REPRESENTATION")
+    if len(rargs) < 2:
+        return res^
+    var ilid = rargs[1]
+    if ilid < 0 or ilid >= len(rent.nodes) or rent.nodes[ilid].kind != STEP_ARG_LIST:
+        return res^
+    var kids = rent.nodes[ilid].children.copy()
+    for ki in range(len(kids)):
+        var iref = rent.get_ref(kids[ki])
+        var i_opt = id_to_idx.get(iref)
+        if not i_opt:
+            continue
+        ref ient = entities[i_opt.value()]
+        if ient.has_sub_type("MANIFOLD_SOLID_BREP") or ient.has_sub_type("BREP_WITH_VOIDS"):
+            res.append(iref)
+    return res^
+
+
+def _step_solid_outer_shell(
+    entities: List[StepEntity],
+    id_to_idx: Dict[Int, Int],
+    solid_ref: Int,
+) -> Tuple[String, Int]:
+    var s_opt = id_to_idx.get(solid_ref)
+    if not s_opt:
+        return (String(""), -1)
+    ref sent = entities[s_opt.value()]
+    var args = sent.find_sub_args("MANIFOLD_SOLID_BREP")
+    if len(args) == 0:
+        args = sent.find_sub_args("BREP_WITH_VOIDS")
+    if len(args) < 2:
+        return (String(""), -1)
+    return (sent.get_str(args[0]), sent.get_ref(args[1]))
+
+
+def _step_resolve_body_style(
+    entities: List[StepEntity],
+    id_to_idx: Dict[Int, Int],
+    style_map: Dict[Int, _StepStyleRGB],
+    rep_ref: Int,
+    solid_ref: Int,
+    shell_ref: Int,
+) -> Tuple[Bool, Float64, Float64, Float64]:
+    var s1 = style_map.get(solid_ref)
+    if s1:
+        return (True, s1.value().r, s1.value().g, s1.value().b)
+    var s2 = style_map.get(shell_ref)
+    if s2:
+        return (True, s2.value().r, s2.value().g, s2.value().b)
+    var s3 = style_map.get(rep_ref)
+    if s3:
+        return (True, s3.value().r, s3.value().g, s3.value().b)
+    var sh_opt = id_to_idx.get(shell_ref)
+    if sh_opt:
+        ref shent = entities[sh_opt.value()]
+        var sh_args = shent.find_sub_args("CLOSED_SHELL")
+        if len(sh_args) >= 2:
+            var flid = sh_args[1]
+            if flid >= 0 and flid < len(shent.nodes) and shent.nodes[flid].kind == STEP_ARG_LIST:
+                var kids = shent.nodes[flid].children.copy()
+                for ki in range(len(kids)):
+                    var fs = style_map.get(shent.get_ref(kids[ki]))
+                    if fs:
+                        return (True, fs.value().r, fs.value().g, fs.value().b)
+    return (False, 0.75, 0.75, 0.75)
+
+
+def import_commercial_step_assembly_v6(step_text: String) -> CommercialStepAssembly:
+    """Import a commercial multi-part STEP assembly into live editable `TrimmedBRepSolid` bodies.
+
+    Supports SI/Imperial (`INCH`/`FOOT`) units, `NAUO` + `CONTEXT_DEPENDENT_SHAPE_REPRESENTATION` +
+    `ITEM_DEFINED_TRANSFORMATION` rigid SE(3) placements, `STYLED_ITEM -> COLOUR_RGB`, analytic
+    (`PLANE`, `CYLINDRICAL_SURFACE`, `CONICAL_SURFACE`, `SPHERICAL_SURFACE`, `TOROIDAL_SURFACE`) &
+    complex multi-line rational `B_SPLINE_SURFACE_WITH_KNOTS` faces, and `PCURVE` trim curves.
+    """
+    var assy = CommercialStepAssembly()
+    if step_text.find("ISO-10303-21").or_else(-1) < 0:
+        return assy^
+
+    var lexer = StepLexer(step_text)
+    var entities = lexer.parse_all()
+    if len(entities) == 0:
+        return assy^
+
+    var id_to_idx = Dict[Int, Int]()
+    for i in range(len(entities)):
+        id_to_idx[entities[i].id] = i
+
+    var ures = _step_resolve_units_and_angle(entities, id_to_idx)
+    assy.unit_name = ures[0]
+    assy.unit_scale_m = ures[1]
+    var uscale = assy.unit_scale_m
+    var angle_scale = ures[2]
+
+    # Build style lookup target_entity_id -> RGB
+    var style_map = Dict[Int, _StepStyleRGB]()
+    for i in range(len(entities)):
+        ref ent = entities[i]
+        if ent.has_sub_type("STYLED_ITEM") or ent.has_sub_type("OVER_RIDING_STYLED_ITEM"):
+            var is_over = ent.has_sub_type("OVER_RIDING_STYLED_ITEM")
+            var st_args = ent.find_sub_args("OVER_RIDING_STYLED_ITEM" if is_over else "STYLED_ITEM")
+            var styles_nd = -1
+            var target_ref = -1
+            if len(st_args) >= 3:
+                styles_nd = st_args[1]
+                target_ref = ent.get_ref(st_args[2])
+            elif len(st_args) >= 2:
+                styles_nd = st_args[0]
+                target_ref = ent.get_ref(st_args[1])
+            if target_ref >= 0:
+                var col = _step_resolve_styled_color(entities, id_to_idx, ent, styles_nd)
+                if col[0]:
+                    style_map[target_ref] = _StepStyleRGB(col[2], col[3], col[4])
+
+    # Index PRODUCT_DEFINITION -> SHAPE_REPRESENTATION via SHAPE_DEFINITION_REPRESENTATION
+    var pd_to_rep = Dict[Int, Int]()
+    for i in range(len(entities)):
+        ref ent = entities[i]
+        if ent.has_sub_type("SHAPE_DEFINITION_REPRESENTATION"):
+            var sargs = ent.find_sub_args("SHAPE_DEFINITION_REPRESENTATION")
+            if len(sargs) >= 2:
+                var pds_ref = ent.get_ref(sargs[0])
+                var rep_ref = ent.get_ref(sargs[1])
+                var pds_opt = id_to_idx.get(pds_ref)
+                if pds_opt and rep_ref >= 0:
+                    ref pds = entities[pds_opt.value()]
+                    var pargs = pds.find_sub_args("PRODUCT_DEFINITION_SHAPE")
+                    if len(pargs) >= 3:
+                        var pd_ref = pds.get_ref(pargs[2])
+                        if pd_ref >= 0:
+                            pd_to_rep[pd_ref] = rep_ref
+
+    # Index NAUO -> CDSR -> REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION
+    var nauo_to_cdsr = Dict[Int, Int]()
+    var cdsr_to_reprel = Dict[Int, Int]()
+    for i in range(len(entities)):
+        ref ent = entities[i]
+        if ent.has_sub_type("CONTEXT_DEPENDENT_SHAPE_REPRESENTATION"):
+            var cargs = ent.find_sub_args("CONTEXT_DEPENDENT_SHAPE_REPRESENTATION")
+            if len(cargs) >= 2:
+                var rr_ref = ent.get_ref(cargs[0])
+                var pds_ref = ent.get_ref(cargs[1])
+                cdsr_to_reprel[ent.id] = rr_ref
+                var pds_opt = id_to_idx.get(pds_ref)
+                if pds_opt:
+                    ref pds = entities[pds_opt.value()]
+                    if pds.has_sub_type("PRODUCT_DEFINITION_SHAPE"):
+                        var pargs = pds.find_sub_args("PRODUCT_DEFINITION_SHAPE")
+                        if len(pargs) >= 3:
+                            var nref = pds.get_ref(pargs[2])
+                            if nref >= 0:
+                                nauo_to_cdsr[nref] = ent.id
+                    elif pds.has_sub_type("NEXT_ASSEMBLY_USAGE_OCCURRENCE"):
+                        nauo_to_cdsr[pds.id] = ent.id
+
+    # Process NAUO assembly occurrences
+    for i in range(len(entities)):
+        ref ent = entities[i]
+        if not ent.has_sub_type("NEXT_ASSEMBLY_USAGE_OCCURRENCE"):
+            continue
+        assy.nauo_links += 1
+        var nargs = ent.find_sub_args("NEXT_ASSEMBLY_USAGE_OCCURRENCE")
+        var occ_name = ent.get_str(nargs[1]) if len(nargs) >= 2 else String("")
+        var related_pd = ent.get_ref(nargs[4]) if len(nargs) >= 5 else -1
+        var prod_name = _step_product_name_from_pd(entities, id_to_idx, related_pd)
+
+        var child_rep_ref = pd_to_rep.get(related_pd).or_else(-1)
+        var f_from = Frame3d.identity()
+        var f_to = Frame3d.identity()
+        var has_xform = False
+
+        var cdsr_opt = nauo_to_cdsr.get(ent.id)
+        if cdsr_opt:
+            var rr_opt = cdsr_to_reprel.get(cdsr_opt.value())
+            if rr_opt:
+                var rri_opt = id_to_idx.get(rr_opt.value())
+                if rri_opt:
+                    ref rrent = entities[rri_opt.value()]
+                    var rr_args = rrent.find_sub_args("REPRESENTATION_RELATIONSHIP")
+                    if len(rr_args) >= 4:
+                        var r1 = rrent.get_ref(rr_args[2])
+                        var r2 = rrent.get_ref(rr_args[3])
+                        if child_rep_ref < 0:
+                            var s1 = _step_collect_rep_solids(entities, id_to_idx, r1)
+                            var s2 = _step_collect_rep_solids(entities, id_to_idx, r2)
+                            if len(s1) > 0:
+                                child_rep_ref = r1
+                            elif len(s2) > 0:
+                                child_rep_ref = r2
+                            else:
+                                child_rep_ref = r1
+                    var rrwt_args = rrent.find_sub_args("REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION")
+                    var idt_ref = -1
+                    if len(rrwt_args) >= 5:
+                        idt_ref = rrent.get_ref(rrwt_args[4])
+                    elif len(rrwt_args) >= 1:
+                        idt_ref = rrent.get_ref(rrwt_args[0])
+                    if idt_ref >= 0:
+                        var idti_opt = id_to_idx.get(idt_ref)
+                        if idti_opt:
+                            ref idtent = entities[idti_opt.value()]
+                            var idt_args = idtent.find_sub_args("ITEM_DEFINED_TRANSFORMATION")
+                            if len(idt_args) >= 4:
+                                var ax1_ref = idtent.get_ref(idt_args[2])
+                                var ax2_ref = idtent.get_ref(idt_args[3])
+                                if ax1_ref >= 0:
+                                    f_from = _step_frame_from_axis2(entities, id_to_idx, ax1_ref, uscale)
+                                if ax2_ref >= 0:
+                                    f_to = _step_frame_from_axis2(entities, id_to_idx, ax2_ref, uscale)
+                                    has_xform = True
+
+        if child_rep_ref < 0:
+            continue
+        var solid_refs = _step_collect_rep_solids(entities, id_to_idx, child_rep_ref)
+        for si in range(len(solid_refs)):
+            var sref = solid_refs[si]
+            var sh_info = _step_solid_outer_shell(entities, id_to_idx, sref)
+            var sname = sh_info[0]
+            var sh_ref = sh_info[1]
+            if sh_ref < 0:
+                continue
+            var local_solid = _step_build_solid_from_shell(
+                entities,
+                id_to_idx,
+                sh_ref,
+                uscale,
+                angle_scale,
+                assy.pcurves_used,
+                assy.complex_nurbs_used,
+            )
+            if len(local_solid.faces) == 0:
+                continue
+            var placed_solid = local_solid^
+            if has_xform:
+                var se3 = _se3_between_frames(f_from, f_to)
+                var tv = se3[1]
+                placed_solid = transform_trimmed_solid(placed_solid, se3[0], tv.x, tv.y, tv.z)
+
+            var diag = (placed_solid.aabb_max - placed_solid.aabb_min).length()
+            var ctol = max(1.0e-4, min(0.02, diag * 0.015))
+            var mesh = tessellate_trimmed_brep_watertight(placed_solid, ctol)
+
+            var sty = _step_resolve_body_style(entities, id_to_idx, style_map, child_rep_ref, sref, sh_ref)
+            var body = CommercialStepAssemblyBody()
+            if occ_name.byte_length() > 0:
+                body.name = occ_name
+            elif prod_name.byte_length() > 0:
+                body.name = prod_name
+            else:
+                body.name = sname
+            body.solid = placed_solid^
+            body.has_style = sty[0]
+            body.color_r = sty[1]
+            body.color_g = sty[2]
+            body.color_b = sty[3]
+            body.is_watertight = mesh.is_watertight
+            body.open_edges = mesh.open_edges
+            body.non_manifold_edges = mesh.non_manifold_edges
+            body.volume = mesh.volume
+            assy.total_faces += len(body.solid.faces)
+            assy.bodies.append(body^)
+
+    # Fallback for standalone (non-NAUO) STEP files containing MANIFOLD_SOLID_BREP / BREP_WITH_VOIDS
+    if len(assy.bodies) == 0:
+        for i in range(len(entities)):
+            ref ent = entities[i]
+            if ent.has_sub_type("MANIFOLD_SOLID_BREP") or ent.has_sub_type("BREP_WITH_VOIDS"):
+                var sh_info = _step_solid_outer_shell(entities, id_to_idx, ent.id)
+                var sname = sh_info[0]
+                var sh_ref = sh_info[1]
+                if sh_ref < 0:
+                    continue
+                var solid = _step_build_solid_from_shell(
+                    entities,
+                    id_to_idx,
+                    sh_ref,
+                    uscale,
+                    angle_scale,
+                    assy.pcurves_used,
+                    assy.complex_nurbs_used,
+                )
+                if len(solid.faces) == 0:
+                    continue
+                var diag = (solid.aabb_max - solid.aabb_min).length()
+                var ctol = max(1.0e-4, min(0.02, diag * 0.015))
+                var mesh = tessellate_trimmed_brep_watertight(solid, ctol)
+                var sty = _step_resolve_body_style(entities, id_to_idx, style_map, -1, ent.id, sh_ref)
+                var body = CommercialStepAssemblyBody()
+                body.name = sname if sname.byte_length() > 0 else ("Body_" + String(len(assy.bodies)))
+                body.solid = solid^
+                body.has_style = sty[0]
+                body.color_r = sty[1]
+                body.color_g = sty[2]
+                body.color_b = sty[3]
+                body.is_watertight = mesh.is_watertight
+                body.open_edges = mesh.open_edges
+                body.non_manifold_edges = mesh.non_manifold_edges
+                body.volume = mesh.volume
+                assy.total_faces += len(body.solid.faces)
+                assy.bodies.append(body^)
+
+    return assy^
+
+
+# ============================================================================
+# 5. Exact Analytic `N(u,v) · V = 0` Curved HLR Directly on `TrimmedBRepSolid`
+# ============================================================================
+
+
+struct CurvedHlrResult(Copyable, Movable):
+    """Exact curved analytic silhouette + boundary HLR result directly on a `TrimmedBRepSolid`."""
+
+    var hlr: HlrResult
+    var analytic_silhouette_curves: Int
+    var boundary_curves: Int
+    var used_gpu_broadphase: Bool
+    var svg: String
+
+    def __init__(out self):
+        self.hlr = HlrResult()
+        self.analytic_silhouette_curves = 0
+        self.boundary_curves = 0
+        self.used_gpu_broadphase = False
+        self.svg = ""
+
+    def __init__(out self, *, copy: Self):
+        self.hlr = copy.hlr.copy()
+        self.analytic_silhouette_curves = copy.analytic_silhouette_curves
+        self.boundary_curves = copy.boundary_curves
+        self.used_gpu_broadphase = copy.used_gpu_broadphase
+        self.svg = copy.svg
+
+
+def _trimmed_face_uv_bounds(face: TrimmedFace) -> Tuple[Vec2d, Vec2d]:
+    var poly = face.outer_loop.sample_polygon(24)
+    if len(poly) == 0:
+        if face.use_nurbs:
+            var du = face.nurbs_surf.domain_u()
+            var dv = face.nurbs_surf.domain_v()
+            return (Vec2d(du.u, dv.u), Vec2d(du.v, dv.v))
+        return (Vec2d(0.0, 0.0), Vec2d(1.0, 1.0))
+    var u0 = poly[0].u
+    var v0 = poly[0].v
+    var u1 = poly[0].u
+    var v1 = poly[0].v
+    for i in range(1, len(poly)):
+        u0 = min(u0, poly[i].u)
+        v0 = min(v0, poly[i].v)
+        u1 = max(u1, poly[i].u)
+        v1 = max(v1, poly[i].v)
+    return (Vec2d(u0, v0), Vec2d(u1, v1))
+
+
+def _project_3d_segment_to_edge(
+    p0: Vec3d,
+    p1: Vec3d,
+    rx: Vec3d,
+    ux: Vec3d,
+    fwd: Vec3d,
+    ekind: Int,
+    fa: Int,
+    fb: Int,
+    mut cand_edges: List[_ProjEdge],
+) -> Bool:
+    var u0 = p0.dot(rx)
+    var v0 = p0.dot(ux)
+    var z0 = p0.dot(fwd)
+    var u1 = p1.dot(rx)
+    var v1 = p1.dot(ux)
+    var z1 = p1.dot(fwd)
+    var du = u1 - u0
+    var dv = v1 - v0
+    if sqrt(du * du + dv * dv) < 1.0e-8:
+        return False
+    cand_edges.append(
+        _ProjEdge(
+            u0,
+            v0,
+            z0,
+            u1,
+            v1,
+            z1,
+            min(u0, u1),
+            max(u0, u1),
+            min(v0, v1),
+            max(v0, v1),
+            ekind,
+            fa,
+            fb,
+        )
+    )
+    return True
+
+
+def _clip_const_u_line_to_face(
+    face: TrimmedFace,
+    u_sol: Float64,
+    u0: Float64,
+    u1: Float64,
+    v0: Float64,
+    v1: Float64,
+) -> List[Tuple[Float64, Float64]]:
+    """Clip constant-u meridian `u = u_sol`, `v in [v0, v1]` to `face`'s exact UV trim domain."""
+    var vs = List[Float64]()
+    vs.append(v0)
+    vs.append(v1)
+
+    # Nudge test u slightly inward if u_sol sits right on seam boundary u0 or u1
+    var u_test = u_sol
+    var u_span = u1 - u0
+    if u_span > 1.0e-6:
+        if abs(u_sol - u0) < 1.0e-4:
+            u_test = u0 + min(1.0e-4, 0.01 * u_span)
+        elif abs(u_sol - u1) < 1.0e-4:
+            u_test = u1 - min(1.0e-4, 0.01 * u_span)
+
+    # Collect all crossings of line u = u_test with outer loop and inner holes
+    var loops_polys = List[List[Vec2d]]()
+    loops_polys.append(face.outer_loop.sample_polygon(32))
+    for hi in range(len(face.inner_loops)):
+        loops_polys.append(face.inner_loops[hi].sample_polygon(32))
+
+    for li in range(len(loops_polys)):
+        ref poly = loops_polys[li]
+        var np = len(poly)
+        for k in range(np):
+            var pa = poly[k]
+            var pb = poly[(k + 1) % np]
+            var da = pa.u - u_test
+            var db = pb.u - u_test
+            if (da <= 0.0 and db > 0.0) or (db <= 0.0 and da > 0.0):
+                var t = -da / (db - da)
+                var vc = pa.v + t * (pb.v - pa.v)
+                if vc > v0 + 1.0e-7 and vc < v1 - 1.0e-7:
+                    vs.append(vc)
+
+    _sort_f64_inplace(vs)
+    var unique_vs = List[Float64]()
+    unique_vs.append(vs[0])
+    for k in range(1, len(vs)):
+        if vs[k] - unique_vs[len(unique_vs) - 1] > 1.0e-6:
+            unique_vs.append(vs[k])
+
+    var intervals = List[Tuple[Float64, Float64]]()
+    var run_on = False
+    var run_a = 0.0
+    var run_b = 0.0
+    for k in range(len(unique_vs) - 1):
+        var va = unique_vs[k]
+        var vb = unique_vs[k + 1]
+        if vb - va < 1.0e-7:
+            continue
+        var vm = 0.5 * (va + vb)
+        if face.contains_uv(Vec2d(u_test, vm), 24):
+            if not run_on:
+                run_on = True
+                run_a = va
+                run_b = vb
+            else:
+                run_b = vb
+        else:
+            if run_on:
+                intervals.append((run_a, run_b))
+                run_on = False
+    if run_on:
+        intervals.append((run_a, run_b))
+    return intervals^
+
+
+def _refine_sil_root_1d(
+    face: TrimmedFace,
+    eye_dir: Vec3d,
+    uva: Vec2d,
+    uvb: Vec2d,
+    fa: Float64,
+    fb: Float64,
+) -> Vec2d:
+    """Refine `N(u, v) · V = 0` root along segment `uva -> uvb` via safeguarded secant/bisection."""
+    var lo = 0.0
+    var hi = 1.0
+    var flo = fa
+    var fhi = fb
+    var t = clamp_f64(fa / (fa - fb), 0.0, 1.0) if abs(fa - fb) > 1.0e-15 else 0.5
+    for _ in range(10):
+        var uv = Vec2d(uva.u + t * (uvb.u - uva.u), uva.v + t * (uvb.v - uva.v))
+        var fm = face.eval_d2(uv.u, uv.v).normal.dot(eye_dir)
+        if abs(fm) <= 1.0e-12:
+            return uv
+        if (flo <= 0.0 and fm <= 0.0) or (flo >= 0.0 and fm >= 0.0):
+            lo = t
+            flo = fm
+        else:
+            hi = t
+            fhi = fm
+        if abs(fhi - flo) > 1.0e-15:
+            var ts = lo + (hi - lo) * (-flo / (fhi - flo))
+            t = clamp_f64(ts, lo + 0.1 * (hi - lo), hi - 0.1 * (hi - lo))
+        else:
+            t = 0.5 * (lo + hi)
+    return Vec2d(uva.u + t * (uvb.u - uva.u), uva.v + t * (uvb.v - uva.v))
+
+
+def _refine_sil_newton_2d(
+    face: TrimmedFace,
+    eye_dir: Vec3d,
+    uv_in: Vec2d,
+    u0: Float64,
+    u1: Float64,
+    v0: Float64,
+    v1: Float64,
+) -> Vec2d:
+    """3-step 2D Newton projection onto exact `f(u, v) = N(u, v) · V = 0` contour."""
+    var u = clamp_f64(uv_in.u, u0, u1)
+    var v = clamp_f64(uv_in.v, v0, v1)
+    var du_eps = max(1.0e-6, (u1 - u0) * 1.0e-5)
+    var dv_eps = max(1.0e-6, (v1 - v0) * 1.0e-5)
+    for _ in range(4):
+        var f = face.eval_d2(u, v).normal.dot(eye_dir)
+        if abs(f) <= 1.0e-11:
+            break
+        var up = clamp_f64(u + du_eps, u0, u1)
+        var um = clamp_f64(u - du_eps, u0, u1)
+        var vp = clamp_f64(v + dv_eps, v0, v1)
+        var vm = clamp_f64(v - dv_eps, v0, v1)
+        var dfdu = (
+            face.eval_d2(up, v).normal.dot(eye_dir) - face.eval_d2(um, v).normal.dot(eye_dir)
+        ) / max(up - um, 1.0e-12)
+        var dfdv = (
+            face.eval_d2(u, vp).normal.dot(eye_dir) - face.eval_d2(u, vm).normal.dot(eye_dir)
+        ) / max(vp - vm, 1.0e-12)
+        var g2 = dfdu * dfdu + dfdv * dfdv
+        if g2 <= 1.0e-18:
+            break
+        var step_u = -f * dfdu / g2
+        var step_v = -f * dfdv / g2
+        u = clamp_f64(u + step_u, u0, u1)
+        v = clamp_f64(v + step_v, v0, v1)
+    return Vec2d(u, v)
+
+
+def _extract_analytic_silhouettes(
+    solid: TrimmedBRepSolid,
+    eye_dir: Vec3d,
+    rx: Vec3d,
+    ux: Vec3d,
+    fwd: Vec3d,
+    mut cand_edges: List[_ProjEdge],
+) -> Int:
+    """Compute exact analytic `N(u, v) · V = 0` silhouette curves across all curved faces."""
+    var sil_curves = 0
+    # Track emitted straight-line silhouette midpoints+endpoints to avoid double-counting seam silhouettes
+    var seen_a = List[Vec3d]()
+    var seen_b = List[Vec3d]()
+
+    for fi in range(len(solid.faces)):
+        var face = solid.faces[fi].copy()
+        if not face.use_nurbs and face.analytic_surf.kind == SURFACE_PLANE:
+            continue
+
+        var uvb = _trimmed_face_uv_bounds(face)
+        var u0 = uvb[0].u
+        var v0 = uvb[0].v
+        var u1 = uvb[1].u
+        var v1 = uvb[1].v
+
+        # 1. SURFACE_CYLINDER: exact analytical generator meridians N(u)·V = 0
+        if not face.use_nurbs and face.analytic_surf.kind == SURFACE_CYLINDER:
+            var fr = face.analytic_surf.frame
+            var vx = eye_dir.dot(fr.x_dir)
+            var vy = eye_dir.dot(fr.y_dir)
+            if sqrt(vx * vx + vy * vy) <= 1.0e-9:
+                continue
+            var u_base = atan2(-vx, vy)
+            var roots = Array[Float64, 2](fill=0.0)
+            roots[0] = u_base
+            roots[1] = u_base + GEOM_PI
+            for ri in range(2):
+                for k_shift in range(-2, 3):
+                    var u_sol = roots[ri] + Float64(k_shift) * GEOM_TAU
+                    if u_sol < u0 - 1.0e-5 or u_sol > u1 + 1.0e-5:
+                        continue
+                    var u_clamped = clamp_f64(u_sol, u0, u1)
+                    var segs = _clip_const_u_line_to_face(face, u_clamped, u0, u1, v0, v1)
+                    for si in range(len(segs)):
+                        var p0 = face.eval_point(u_clamped, segs[si][0])
+                        var p1 = face.eval_point(u_clamped, segs[si][1])
+                        var dup = False
+                        for dk in range(len(seen_a)):
+                            if (
+                                (vec3d_dist(p0, seen_a[dk]) < 1.0e-4 and vec3d_dist(p1, seen_b[dk]) < 1.0e-4)
+                                or (vec3d_dist(p0, seen_b[dk]) < 1.0e-4 and vec3d_dist(p1, seen_a[dk]) < 1.0e-4)
+                            ):
+                                dup = True
+                                break
+                        if dup:
+                            continue
+                        if _project_3d_segment_to_edge(p0, p1, rx, ux, fwd, HLR_EDGE_SILHOUETTE, fi, -1, cand_edges):
+                            seen_a.append(p0)
+                            seen_b.append(p1)
+                            sil_curves += 1
+            continue
+
+        # 2. SURFACE_CONE: exact analytical cone generators cos(a)*(Vx cos u + Vy sin u) = sin(a)*Vz
+        if not face.use_nurbs and face.analytic_surf.kind == SURFACE_CONE:
+            var fr = face.analytic_surf.frame
+            var vx = eye_dir.dot(fr.x_dir)
+            var vy = eye_dir.dot(fr.y_dir)
+            var vz = eye_dir.dot(fr.z_dir)
+            var vr = sqrt(vx * vx + vy * vy)
+            var ca = cos(face.analytic_surf.half_angle)
+            var sa = sin(face.analytic_surf.half_angle)
+            if vr <= 1.0e-9 or abs(ca) <= 1.0e-9:
+                continue
+            var rhs = (sa * vz) / (ca * vr)
+            if abs(rhs) >= 1.0 - 1.0e-9:
+                continue
+            var phi = atan2(vy, vx)
+            var delta = acos(clamp_f64(rhs, -1.0, 1.0))
+            var roots = Array[Float64, 2](fill=0.0)
+            roots[0] = phi + delta
+            roots[1] = phi - delta
+            for ri in range(2):
+                for k_shift in range(-2, 3):
+                    var u_sol = roots[ri] + Float64(k_shift) * GEOM_TAU
+                    if u_sol < u0 - 1.0e-5 or u_sol > u1 + 1.0e-5:
+                        continue
+                    var u_clamped = clamp_f64(u_sol, u0, u1)
+                    var segs = _clip_const_u_line_to_face(face, u_clamped, u0, u1, v0, v1)
+                    for si in range(len(segs)):
+                        var p0 = face.eval_point(u_clamped, segs[si][0])
+                        var p1 = face.eval_point(u_clamped, segs[si][1])
+                        var dup = False
+                        for dk in range(len(seen_a)):
+                            if (
+                                (vec3d_dist(p0, seen_a[dk]) < 1.0e-4 and vec3d_dist(p1, seen_b[dk]) < 1.0e-4)
+                                or (vec3d_dist(p0, seen_b[dk]) < 1.0e-4 and vec3d_dist(p1, seen_a[dk]) < 1.0e-4)
+                            ):
+                                dup = True
+                                break
+                        if dup:
+                            continue
+                        if _project_3d_segment_to_edge(p0, p1, rx, ux, fwd, HLR_EDGE_SILHOUETTE, fi, -1, cand_edges):
+                            seen_a.append(p0)
+                            seen_b.append(p1)
+                            sil_curves += 1
+            continue
+
+        # 3. SURFACE_SPHERE: exact analytical great circle perpendicular to V (`dot(P - C, V) == 0`)
+        if not face.use_nurbs and face.analytic_surf.kind == SURFACE_SPHERE:
+            var center = face.analytic_surf.frame.origin
+            var rad = face.analytic_surf.radius
+            var sil_frame = Frame3d.from_origin_z(center, eye_dir)
+            var e1 = sil_frame.x_dir
+            var e2 = sil_frame.y_dir
+            var n_steps = 96
+            var u_mid_dom = 0.5 * (u0 + u1)
+            var in_arc = False
+            var arc_emitted = 0
+            var face_arcs = 0
+            var first_inside = False
+            var last_inside = False
+
+            for k in range(n_steps):
+                var th0 = GEOM_TAU * (Float64(k) / Float64(n_steps))
+                var th1 = GEOM_TAU * (Float64(k + 1) / Float64(n_steps))
+                var thm = 0.5 * (th0 + th1)
+                var p0 = center + (e1 * cos(th0) + e2 * sin(th0)) * rad
+                var p1 = center + (e1 * cos(th1) + e2 * sin(th1)) * rad
+                var pm = center + (e1 * cos(thm) + e2 * sin(thm)) * rad
+
+                var uvm = face.analytic_surf.project(pm)
+                while uvm.u - u_mid_dom > GEOM_PI:
+                    uvm.u -= GEOM_TAU
+                while uvm.u - u_mid_dom < -GEOM_PI:
+                    uvm.u += GEOM_TAU
+
+                var inside = (
+                    uvm.u >= u0 - 1.0e-5
+                    and uvm.u <= u1 + 1.0e-5
+                    and uvm.v >= v0 - 1.0e-5
+                    and uvm.v <= v1 + 1.0e-5
+                )
+                if inside:
+                    var u_chk = clamp_f64(uvm.u, u0 + 1.0e-4 * (u1 - u0), u1 - 1.0e-4 * (u1 - u0))
+                    var v_chk = clamp_f64(uvm.v, v0 + 1.0e-4 * (v1 - v0), v1 - 1.0e-4 * (v1 - v0))
+                    inside = face.contains_uv(Vec2d(u_chk, v_chk), 16)
+
+                if k == 0:
+                    first_inside = inside
+                if k == n_steps - 1:
+                    last_inside = inside
+
+                if inside:
+                    if not in_arc:
+                        in_arc = True
+                        arc_emitted = 0
+                    if _project_3d_segment_to_edge(p0, p1, rx, ux, fwd, HLR_EDGE_SILHOUETTE, fi, -1, cand_edges):
+                        arc_emitted += 1
+                else:
+                    if in_arc and arc_emitted > 0:
+                        face_arcs += 1
+                    in_arc = False
+                    arc_emitted = 0
+
+            if in_arc and arc_emitted > 0:
+                face_arcs += 1
+            if first_inside and last_inside and face_arcs > 1:
+                face_arcs -= 1
+            sil_curves += face_arcs
+            continue
+
+        # 4. SURFACE_TORUS & SURFACE_NURBS: 2D grid sign-change marching + Newton refinement on N(u,v)·V = 0
+        var nu = 24
+        var nv = 24
+        var fvals = List[Float64](length=(nu + 1) * (nv + 1), fill=0.0)
+        for iu in range(nu + 1):
+            var u = u0 + (u1 - u0) * (Float64(iu) / Float64(nu))
+            for iv in range(nv + 1):
+                var v = v0 + (v1 - v0) * (Float64(iv) / Float64(nv))
+                fvals[iu * (nv + 1) + iv] = face.eval_d2(u, v).normal.dot(eye_dir)
+
+        var cell_segs = 0
+        for iu in range(nu):
+            var ua = u0 + (u1 - u0) * (Float64(iu) / Float64(nu))
+            var ub = u0 + (u1 - u0) * (Float64(iu + 1) / Float64(nu))
+            for iv in range(nv):
+                var va = v0 + (v1 - v0) * (Float64(iv) / Float64(nv))
+                var vb = v0 + (v1 - v0) * (Float64(iv + 1) / Float64(nv))
+
+                var f00 = fvals[iu * (nv + 1) + iv]
+                var f10 = fvals[(iu + 1) * (nv + 1) + iv]
+                var f11 = fvals[(iu + 1) * (nv + 1) + (iv + 1)]
+                var f01 = fvals[iu * (nv + 1) + (iv + 1)]
+
+                var cross_uv = List[Vec2d]()
+                if (f00 <= 0.0 and f10 > 0.0) or (f00 > 0.0 and f10 <= 0.0):
+                    cross_uv.append(_refine_sil_root_1d(face, eye_dir, Vec2d(ua, va), Vec2d(ub, va), f00, f10))
+                if (f10 <= 0.0 and f11 > 0.0) or (f10 > 0.0 and f11 <= 0.0):
+                    cross_uv.append(_refine_sil_root_1d(face, eye_dir, Vec2d(ub, va), Vec2d(ub, vb), f10, f11))
+                if (f11 <= 0.0 and f01 > 0.0) or (f11 > 0.0 and f01 <= 0.0):
+                    cross_uv.append(_refine_sil_root_1d(face, eye_dir, Vec2d(ub, vb), Vec2d(ua, vb), f11, f01))
+                if (f01 <= 0.0 and f00 > 0.0) or (f01 > 0.0 and f00 <= 0.0):
+                    cross_uv.append(_refine_sil_root_1d(face, eye_dir, Vec2d(ua, vb), Vec2d(ua, va), f01, f00))
+
+                if len(cross_uv) >= 2:
+                    var ca = _refine_sil_newton_2d(face, eye_dir, cross_uv[0], u0, u1, v0, v1)
+                    var cb = _refine_sil_newton_2d(face, eye_dir, cross_uv[1], u0, u1, v0, v1)
+                    var cm = Vec2d(0.5 * (ca.u + cb.u), 0.5 * (ca.v + cb.v))
+                    if face.contains_uv(cm, 16):
+                        var p0 = face.eval_point(ca.u, ca.v)
+                        var p1 = face.eval_point(cb.u, cb.v)
+                        if _project_3d_segment_to_edge(p0, p1, rx, ux, fwd, HLR_EDGE_SILHOUETTE, fi, -1, cand_edges):
+                            cell_segs += 1
+                    if len(cross_uv) == 4:
+                        var cc = _refine_sil_newton_2d(face, eye_dir, cross_uv[2], u0, u1, v0, v1)
+                        var cd = _refine_sil_newton_2d(face, eye_dir, cross_uv[3], u0, u1, v0, v1)
+                        var cm2 = Vec2d(0.5 * (cc.u + cd.u), 0.5 * (cc.v + cd.v))
+                        if face.contains_uv(cm2, 16):
+                            var p2 = face.eval_point(cc.u, cc.v)
+                            var p3 = face.eval_point(cd.u, cd.v)
+                            if _project_3d_segment_to_edge(
+                                p2, p3, rx, ux, fwd, HLR_EDGE_SILHOUETTE, fi, -1, cand_edges
+                            ):
+                                cell_segs += 1
+        if cell_segs > 0:
+            sil_curves += 1
+
+    return sil_curves
+
+
+def _extract_brep_boundary_edges(
+    solid: TrimmedBRepSolid,
+    rx: Vec3d,
+    ux: Vec3d,
+    fwd: Vec3d,
+    crease_angle_deg: Float64,
+    mut cand_edges: List[_ProjEdge],
+) -> Int:
+    """Sample sharp B-Rep topological crease & boundary coedges smoothly into projected segments."""
+    var n_edges = len(solid.edges)
+    var edge_faces = List[List[Int]]()
+    var edge_mid_uv = List[List[Vec2d]]()
+    for _ in range(n_edges):
+        edge_faces.append(List[Int]())
+        edge_mid_uv.append(List[Vec2d]())
+
+    for fi in range(len(solid.faces)):
+        ref f = solid.faces[fi]
+        for ci in range(len(f.outer_loop.coedges)):
+            ref ce = f.outer_loop.coedges[ci]
+            var eid = ce.edge_id
+            if eid >= 0 and eid < n_edges:
+                var dup = False
+                for k in range(len(edge_faces[eid])):
+                    if edge_faces[eid][k] == fi:
+                        dup = True
+                        break
+                if not dup:
+                    edge_faces[eid].append(fi)
+                    edge_mid_uv[eid].append(ce.pcurve.eval(0.5 * (ce.t0 + ce.t1)))
+        for hi in range(len(f.inner_loops)):
+            for ci in range(len(f.inner_loops[hi].coedges)):
+                ref ce = f.inner_loops[hi].coedges[ci]
+                var eid = ce.edge_id
+                if eid >= 0 and eid < n_edges:
+                    var dup = False
+                    for k in range(len(edge_faces[eid])):
+                        if edge_faces[eid][k] == fi:
+                            dup = True
+                            break
+                    if not dup:
+                        edge_faces[eid].append(fi)
+                        edge_mid_uv[eid].append(ce.pcurve.eval(0.5 * (ce.t0 + ce.t1)))
+
+    var cos_crease = cos(crease_angle_deg * _HLR_PI / 180.0)
+    var boundary_curves = 0
+
+    for eid in range(n_edges):
+        ref e = solid.edges[eid]
+        if e.is_degenerate:
+            continue
+        var nf_inc = len(edge_faces[eid])
+        if nf_inc == 0:
+            continue
+
+        var fa = edge_faces[eid][0]
+        var fb = edge_faces[eid][1] if nf_inc > 1 else -1
+        var keep = False
+        var ekind = HLR_EDGE_CREASE
+
+        if nf_inc == 1:
+            keep = True
+            ekind = HLR_EDGE_BOUNDARY
+        elif nf_inc == 2:
+            var uv_a = edge_mid_uv[eid][0]
+            var uv_b = edge_mid_uv[eid][1]
+            var n1 = solid.faces[fa].eval_d2(uv_a.u, uv_a.v).normal
+            var n2 = solid.faces[fb].eval_d2(uv_b.u, uv_b.v).normal
+            var cos_dih = n1.dot(n2)
+            # Keep sharp creases; skip smooth C1/G1 internal partition seams (e.g. half-cyl / sphere lunes)
+            if cos_dih < cos_crease:
+                keep = True
+                ekind = HLR_EDGE_CREASE
+        else:
+            keep = True
+            ekind = HLR_EDGE_CREASE
+
+        if not keep:
+            continue
+
+        var is_line = e.curve_3d.degree == 1 and len(e.curve_3d.ctrl_pts) == 2
+        var n_segs = 1 if is_line else 24
+        var emitted = 0
+        for s in range(n_segs):
+            var t0 = e.t0 + (e.t1 - e.t0) * (Float64(s) / Float64(n_segs))
+            var t1 = e.t0 + (e.t1 - e.t0) * (Float64(s + 1) / Float64(n_segs))
+            var p0 = e.curve_3d.eval_point(t0)
+            var p1 = e.curve_3d.eval_point(t1)
+            if _project_3d_segment_to_edge(p0, p1, rx, ux, fwd, ekind, fa, fb, cand_edges):
+                emitted += 1
+        if emitted > 0:
+            boundary_curves += 1
+
+    return boundary_curves
+
+
+def _is_occluded_by_indexed_tris(
+    tris: List[_ProjTri],
+    tri_indices: List[Int],
+    use_all: Bool,
+    u_mid: Float64,
+    v_mid: Float64,
+    z_mid: Float64,
+    z_tol: Float64,
+) -> Bool:
+    """Float64 ray-triangle depth test restricted to GPU-broadphase-culled overlapping triangles."""
+    var n_check = len(tris) if use_all else len(tri_indices)
+    for k in range(n_check):
+        var ti = k if use_all else tri_indices[k]
+        ref tri = tris[ti]
+        if (
+            u_mid < tri.min_u - 1.0e-7
+            or u_mid > tri.max_u + 1.0e-7
+            or v_mid < tri.min_v - 1.0e-7
+            or v_mid > tri.max_v + 1.0e-7
+        ):
+            continue
+        var dbu = tri.bu - tri.au
+        var dbv = tri.bv - tri.av
+        var dcu = tri.cu - tri.au
+        var dcv = tri.cv - tri.av
+        var pu = u_mid - tri.au
+        var pv = v_mid - tri.av
+        var w1 = (pu * dcv - pv * dcu) * tri.inv_denom
+        if w1 < -1.0e-6 or w1 > 1.0 + 1.0e-6:
+            continue
+        var w2 = (dbu * pv - dbv * pu) * tri.inv_denom
+        if w2 < -1.0e-6 or w1 + w2 > 1.0 + 1.0e-6:
+            continue
+        var w0 = 1.0 - w1 - w2
+        if w0 >= -1.0e-6:
+            var z_face = w0 * tri.az + w1 * tri.bz + w2 * tri.cz
+            if z_face < z_mid - z_tol:
+                return True
+    return False
+
+
+def _render_curved_hlr_iso_svg(
+    proj: HlrResult,
+    solid: TrimmedBRepSolid,
+    analytic_silhouettes: Int,
+    boundary_curves: Int,
+    title: String,
+) -> String:
+    """Render a crisp 1200x900 ISO SVG blueprint for a curved `TrimmedBRepSolid` HLR view."""
+    var dx_mm = (solid.aabb_max.x - solid.aabb_min.x) * 1000.0
+    var dy_mm = (solid.aabb_max.y - solid.aabb_min.y) * 1000.0
+    var dz_mm = (solid.aabb_max.z - solid.aabb_min.z) * 1000.0
+
+    var span_u = max(proj.u_max - proj.u_min, 1.0e-5)
+    var span_v = max(proj.v_max - proj.v_min, 1.0e-5)
+    var scale = min(860.0 / span_u, 580.0 / span_v)
+
+    var svg = String("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    svg += "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1200\" height=\"900\" viewBox=\"0 0 1200 900\">\n"
+    svg += "  <rect x=\"0\" y=\"0\" width=\"1200\" height=\"900\" fill=\"#ffffff\" />\n"
+    svg += "  <rect x=\"18\" y=\"18\" width=\"1164\" height=\"864\" fill=\"none\" stroke=\"#111827\" stroke-width=\"2.2\" />\n"
+    svg += "  <rect x=\"26\" y=\"26\" width=\"1148\" height=\"848\" fill=\"none\" stroke=\"#374151\" stroke-width=\"0.9\" />\n"
+
+    svg += _render_svg_view(proj, 570.0, 410.0, scale, "EXACT ANALYTIC CURVED HLR", True)
+
+    svg += "  <g id=\"title_block\">\n"
+    svg += "    <rect x=\"740\" y=\"754\" width=\"434\" height=\"120\" fill=\"#f9fafb\" stroke=\"#111827\" stroke-width=\"1.6\" />\n"
+    svg += "    <line x1=\"740\" y1=\"796\" x2=\"1174\" y2=\"796\" stroke=\"#111827\" stroke-width=\"1.0\" />\n"
+    svg += "    <line x1=\"740\" y1=\"834\" x2=\"1174\" y2=\"834\" stroke=\"#111827\" stroke-width=\"1.0\" />\n"
+    svg += "    <line x1=\"980\" y1=\"796\" x2=\"980\" y2=\"874\" stroke=\"#111827\" stroke-width=\"1.0\" />\n"
+    svg += (
+        "    <text x=\"754\" y=\"781\" font-family=\"monospace\" font-size=\"15\" font-weight=\"bold\" fill=\"#111827\">"
+        + _xml_escape(title)
+        + "</text>\n"
+    )
+    svg += (
+        "    <text x=\"754\" y=\"820\" font-family=\"monospace\" font-size=\"11\" fill=\"#374151\">"
+        + "ENVELOPE: "
+        + _fmt_f64_2(dx_mm)
+        + " x "
+        + _fmt_f64_2(dy_mm)
+        + " x "
+        + _fmt_f64_2(dz_mm)
+        + " mm</text>\n"
+    )
+    svg += (
+        "    <text x=\"992\" y=\"820\" font-family=\"monospace\" font-size=\"11\" fill=\"#374151\">"
+        + "SIL: "
+        + String(analytic_silhouettes)
+        + "  BND: "
+        + String(boundary_curves)
+        + "</text>\n"
+    )
+    svg += (
+        "    <text x=\"754\" y=\"858\" font-family=\"monospace\" font-size=\"11\" fill=\"#374151\">"
+        + "PROJECTION: ISO ANALYTIC HLR</text>\n"
+    )
+    svg += (
+        "    <text x=\"992\" y=\"858\" font-family=\"monospace\" font-size=\"11\" fill=\"#374151\">"
+        + "VIS: "
+        + String(proj.visible_edges)
+        + "  HID: "
+        + String(proj.hidden_edges)
+        + "</text>\n"
+    )
+    svg += "  </g>\n"
+    svg += "</svg>\n"
+    return svg^
+
+
+def compute_curved_hlr_v6(
+    solid: TrimmedBRepSolid,
+    view_dir: Vec3,
+    title: String = "Flint Curved HLR",
+) -> CurvedHlrResult:
+    """Compute exact analytic `N(u,v) · V = 0` Curved HLR directly on a `TrimmedBRepSolid`.
+
+    Extracts exact analytic silhouette curves (`Cylinder`, `Sphere`, `Cone`, `Torus`, `NURBS`)
+    clipped to face UV trim domains plus smooth 3D B-Rep boundary coedges, uses MAX 26.8 GPU
+    `broadphase_aabb_pairs_gpu` for 2D edge-vs-edge & edge-vs-triangle overlap culling, splits
+    edges at occlusion crossings into visible/hidden segments, and emits ISO SVG.
+    """
+    var res = CurvedHlrResult()
+    var basis = _build_view_basis(Vec3d.from_vec3(view_dir), Vec3d(0.0, 1.0, 0.0))
+    var eye_dir = basis[0]
+    var rx = basis[1]
+    var ux = basis[2]
+    var fwd = basis[3]
+
+    res.hlr.view_dir = eye_dir
+    res.hlr.up_dir = Vec3d(0.0, 1.0, 0.0)
+    res.hlr.right_axis = rx
+    res.hlr.up_axis = ux
+    res.hlr.forward_axis = fwd
+
+    if len(solid.faces) == 0:
+        res.svg = _render_curved_hlr_iso_svg(res.hlr, solid, 0, 0, title)
+        return res^
+
+    # 1. Extract exact analytic silhouette curves N(u,v)·V = 0 & sharp B-Rep boundary curves
+    var cand_edges = List[_ProjEdge]()
+    var sil_curves = _extract_analytic_silhouettes(solid, eye_dir, rx, ux, fwd, cand_edges)
+    var bnd_curves = _extract_brep_boundary_edges(solid, rx, ux, fwd, 25.0, cand_edges)
+    res.analytic_silhouette_curves = sil_curves
+    res.boundary_curves = bnd_curves
+    res.hlr.silhouette_edges = sil_curves
+    res.hlr.crease_edges = bnd_curves
+
+    # 2. Tessellate curved solid for exact depth occlusion testing
+    var diag = (solid.aabb_max - solid.aabb_min).length()
+    var chord_tol = max(1.0e-4, min(0.012, diag * 0.005))
+    var mesh = tessellate_trimmed_brep_watertight(solid, chord_tol)
+
+    var proj_tris = List[_ProjTri]()
+    for t in range(mesh.triangle_count):
+        var i0 = mesh.indices[t * 3 + 0]
+        var i1 = mesh.indices[t * 3 + 1]
+        var i2 = mesh.indices[t * 3 + 2]
+        var pa = mesh.positions[i0]
+        var pb = mesh.positions[i1]
+        var pc = mesh.positions[i2]
+        var au = pa.dot(rx); var av = pa.dot(ux); var az = pa.dot(fwd)
+        var bu = pb.dot(rx); var bv = pb.dot(ux); var bz = pb.dot(fwd)
+        var cu = pc.dot(rx); var cv = pc.dot(ux); var cz = pc.dot(fwd)
+        var denom = (bu - au) * (cv - av) - (bv - av) * (cu - au)
+        if abs(denom) < 1.0e-12:
+            continue
+        proj_tris.append(
+            _ProjTri(
+                au,
+                av,
+                az,
+                bu,
+                bv,
+                bz,
+                cu,
+                cv,
+                cz,
+                1.0 / denom,
+                min(au, min(bu, cu)),
+                max(au, max(bu, cu)),
+                min(av, min(bv, cv)),
+                max(av, max(bv, cv)),
+                t,
+            )
+        )
+
+    var n_cand = len(cand_edges)
+    var n_tris = len(proj_tris)
+    if n_cand == 0:
+        res.svg = _render_curved_hlr_iso_svg(res.hlr, solid, sil_curves, bnd_curves, title)
+        return res^
+
+    # 3. MAX 26.8 GPU Morton LBVH broadphase AABB overlap culling (edges vs edges & edges vs triangles)
+    var n_total = n_cand + n_tris
+    var aabbs = List[Float32](capacity=n_total * 6)
+    var pad_f32 = Float32(max(1.0e-4, diag * 1.0e-4))
+    for i in range(n_cand):
+        ref e = cand_edges[i]
+        aabbs.append(Float32(e.min_u) - pad_f32)
+        aabbs.append(Float32(e.min_v) - pad_f32)
+        aabbs.append(Float32(0.0))
+        aabbs.append(Float32(e.max_u) + pad_f32)
+        aabbs.append(Float32(e.max_v) + pad_f32)
+        aabbs.append(Float32(1.0))
+    for t in range(n_tris):
+        ref tr = proj_tris[t]
+        aabbs.append(Float32(tr.min_u) - pad_f32)
+        aabbs.append(Float32(tr.min_v) - pad_f32)
+        aabbs.append(Float32(0.0))
+        aabbs.append(Float32(tr.max_u) + pad_f32)
+        aabbs.append(Float32(tr.max_v) + pad_f32)
+        aabbs.append(Float32(1.0))
+
+    var max_per_box = max(256, min(1024, n_total))
+    var edge_edge_adj = List[List[Int]]()
+    var edge_tri_adj = List[List[Int]]()
+    var edge_overflow = List[Bool](length=n_cand, fill=False)
+    for _ in range(n_cand):
+        edge_edge_adj.append(List[Int]())
+        edge_tri_adj.append(List[Int]())
+
+    var bp_ok: Bool
+    var used_gpu: Bool
+    try:
+        var bp = broadphase_aabb_pairs_gpu(aabbs, n_total, max_per_box, False)
+        used_gpu = bp[0]
+        var flat_pairs = bp[2].copy()
+        var pair_counts = List[Int](length=n_cand, fill=0)
+        var pidx = 0
+        while pidx + 1 < len(flat_pairs):
+            var a = Int(flat_pairs[pidx])
+            var b = Int(flat_pairs[pidx + 1])
+            if a < n_cand:
+                pair_counts[a] += 1
+                if b < n_cand:
+                    edge_edge_adj[a].append(b)
+                    edge_edge_adj[b].append(a)
+                else:
+                    edge_tri_adj[a].append(b - n_cand)
+            pidx += 2
+        for i in range(n_cand):
+            if pair_counts[i] >= max_per_box:
+                edge_overflow[i] = True
+        bp_ok = True
+    except:
+        bp_ok = False
+        used_gpu = False
+
+    res.used_gpu_broadphase = used_gpu
+
+    # 4. Split each projected edge at 2D crossings & test depth visibility against GPU-culled triangles
+    var z_tol = max(1.0e-4, 2.0 * chord_tol)
+    var has_bounds = False
+
+    for i in range(n_cand):
+        ref ei = cand_edges[i]
+        var ts = List[Float64]()
+        ts.append(0.0)
+        ts.append(1.0)
+
+        var dx1 = ei.u1 - ei.u0
+        var dy1 = ei.v1 - ei.v0
+        var len1_sq = dx1 * dx1 + dy1 * dy1
+        var len1 = sqrt(len1_sq)
+
+        var use_full_scan = (not bp_ok) or edge_overflow[i]
+        var n_nbrs = n_cand if use_full_scan else len(edge_edge_adj[i])
+        for ni in range(n_nbrs):
+            var j = ni if use_full_scan else edge_edge_adj[i][ni]
+            if i == j:
+                continue
+            ref ej = cand_edges[j]
+            if (
+                ei.max_u < ej.min_u - 1.0e-7
+                or ei.min_u > ej.max_u + 1.0e-7
+                or ei.max_v < ej.min_v - 1.0e-7
+                or ei.min_v > ej.max_v + 1.0e-7
+            ):
+                continue
+            var dx2 = ej.u1 - ej.u0
+            var dy2 = ej.v1 - ej.v0
+            var denom = dx1 * dy2 - dy1 * dx2
+            var ru = ej.u0 - ei.u0
+            var rv = ej.v0 - ei.v0
+            if abs(denom) > 1.0e-12:
+                var t = (ru * dy2 - rv * dx2) / denom
+                var s = (ru * dy1 - rv * dx1) / denom
+                if t > 1.0e-6 and t < 1.0 - 1.0e-6 and s >= -1.0e-6 and s <= 1.0 + 1.0e-6:
+                    ts.append(t)
+            elif len1 > 1.0e-12:
+                var cross_dist = abs(ru * dy1 - rv * dx1) / len1
+                if cross_dist < 1.0e-7:
+                    var t_c = (ru * dx1 + rv * dy1) / len1_sq
+                    var t_d = ((ej.u1 - ei.u0) * dx1 + (ej.v1 - ei.v0) * dy1) / len1_sq
+                    if t_c > 1.0e-6 and t_c < 1.0 - 1.0e-6:
+                        ts.append(t_c)
+                    if t_d > 1.0e-6 and t_d < 1.0 - 1.0e-6:
+                        ts.append(t_d)
+
+        # Add gentle uniform subdivision on long segments so tangent silhouette transitions are crisp
+        var min_sub = max(2, min(12, Int(len1 / max(diag * 0.08, 1.0e-4)) + 1))
+        for si in range(1, min_sub):
+            ts.append(Float64(si) / Float64(min_sub))
+
+        _sort_f64_inplace(ts)
+        var unique_ts = List[Float64]()
+        unique_ts.append(ts[0])
+        for k in range(1, len(ts)):
+            if ts[k] - unique_ts[len(unique_ts) - 1] > 1.0e-6:
+                unique_ts.append(ts[k])
+
+        var run_active = False
+        var run_t0 = 0.0
+        var run_t1 = 0.0
+        var run_vis = HLR_VISIBLE
+
+        for k in range(len(unique_ts) - 1):
+            var ta = unique_ts[k]
+            var tb = unique_ts[k + 1]
+            if tb - ta < 1.0e-7:
+                continue
+            var tm = 0.5 * (ta + tb)
+            var um = ei.u0 + tm * dx1
+            var vm = ei.v0 + tm * dy1
+            var zm = ei.z0 + tm * (ei.z1 - ei.z0)
+
+            var occ = _is_occluded_by_indexed_tris(
+                proj_tris, edge_tri_adj[i], use_full_scan, um, vm, zm, z_tol
+            )
+            var vis = HLR_HIDDEN if occ else HLR_VISIBLE
+
+            if not run_active:
+                run_active = True
+                run_t0 = ta
+                run_t1 = tb
+                run_vis = vis
+            elif vis == run_vis:
+                run_t1 = tb
+            else:
+                var su0 = ei.u0 + run_t0 * dx1
+                var sv0 = ei.v0 + run_t0 * dy1
+                var sz0 = ei.z0 + run_t0 * (ei.z1 - ei.z0)
+                var su1 = ei.u0 + run_t1 * dx1
+                var sv1 = ei.v0 + run_t1 * dy1
+                var sz1 = ei.z0 + run_t1 * (ei.z1 - ei.z0)
+                res.hlr.segments.append(
+                    HlrSegment2D(su0, sv0, sz0, su1, sv1, sz1, run_vis, ei.edge_kind, ei.face_a, ei.face_b)
+                )
+                if run_vis == HLR_VISIBLE:
+                    res.hlr.visible_segs += 1
+                else:
+                    res.hlr.hidden_segs += 1
+                if not has_bounds:
+                    res.hlr.u_min = min(su0, su1); res.hlr.u_max = max(su0, su1)
+                    res.hlr.v_min = min(sv0, sv1); res.hlr.v_max = max(sv0, sv1)
+                    has_bounds = True
+                else:
+                    res.hlr.u_min = min(res.hlr.u_min, min(su0, su1))
+                    res.hlr.u_max = max(res.hlr.u_max, max(su0, su1))
+                    res.hlr.v_min = min(res.hlr.v_min, min(sv0, sv1))
+                    res.hlr.v_max = max(res.hlr.v_max, max(sv0, sv1))
+                run_t0 = ta
+                run_t1 = tb
+                run_vis = vis
+
+        if run_active and (run_t1 - run_t0) >= 1.0e-7:
+            var su0 = ei.u0 + run_t0 * dx1
+            var sv0 = ei.v0 + run_t0 * dy1
+            var sz0 = ei.z0 + run_t0 * (ei.z1 - ei.z0)
+            var su1 = ei.u0 + run_t1 * dx1
+            var sv1 = ei.v0 + run_t1 * dy1
+            var sz1 = ei.z0 + run_t1 * (ei.z1 - ei.z0)
+            res.hlr.segments.append(
+                HlrSegment2D(su0, sv0, sz0, su1, sv1, sz1, run_vis, ei.edge_kind, ei.face_a, ei.face_b)
+            )
+            if run_vis == HLR_VISIBLE:
+                res.hlr.visible_segs += 1
+            else:
+                res.hlr.hidden_segs += 1
+            if not has_bounds:
+                res.hlr.u_min = min(su0, su1); res.hlr.u_max = max(su0, su1)
+                res.hlr.v_min = min(sv0, sv1); res.hlr.v_max = max(sv0, sv1)
+                has_bounds = True
+            else:
+                res.hlr.u_min = min(res.hlr.u_min, min(su0, su1))
+                res.hlr.u_max = max(res.hlr.u_max, max(su0, su1))
+                res.hlr.v_min = min(res.hlr.v_min, min(sv0, sv1))
+                res.hlr.v_max = max(res.hlr.v_max, max(sv0, sv1))
+
+    res.hlr.visible_edges = res.hlr.visible_segs
+    res.hlr.hidden_edges = res.hlr.hidden_segs
+    res.svg = _render_curved_hlr_iso_svg(res.hlr, solid, sil_curves, bnd_curves, title)
+    return res^

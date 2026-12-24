@@ -7,23 +7,37 @@ from std.testing import assert_equal, assert_true
 from flint.core.math import Vec2, Vec3
 from flint.procedural.brep import (
     BRepSolid,
+    SURFACE_CYLINDER,
+    SURFACE_PLANE,
     Vec3d,
     Wire2D,
     brep_box,
     brep_extrude,
     wire_rect,
 )
+from flint.procedural.brep_boolean_v6 import (
+    BOOL_SUBTRACT,
+    BOOL_UNION,
+    brep_boolean_curved,
+    make_trimmed_box,
+    make_trimmed_cylinder,
+    make_trimmed_nurbs_slab,
+    tessellate_trimmed_brep_watertight,
+)
 from flint.procedural.brep_query import brep_measure, brep_validate
 from flint.procedural.fillet_rolling_ball import (
     FilletSurface,
     RadiusLaw,
     SpineCurve,
+    TrimmedFilletReport,
     build_fillet_g1_nurbs,
     build_fillet_g2_nurbs,
+    fillet_trimmed_edge_v6,
     march_rolling_ball_fillet,
     measure_continuity_g0_g1_g2,
     nurbs_eval_d2,
 )
+from flint.procedural.geom_kernel import AnalyticSurf3D, Vec2d as UVVec2d
 from flint.procedural.gregory_blend import (
     CharrotGregoryPatch,
     GP_P11_U,
@@ -34,10 +48,14 @@ from flint.procedural.gregory_blend import (
     GP_P21_V,
     GP_P22_U,
     GP_P22_V,
+    TrimmedShellReport,
     Vec2d,
     brep_shell_thick,
     build_gregory_g1_patch,
     measure_gregory_boundary_g1_deg,
+    offset_analytic_surface_3d,
+    offset_nurbs_surface,
+    shell_trimmed_solid_v6,
     solve_spherical_three_corner,
 )
 
@@ -622,6 +640,200 @@ def test_brep_shell_thick_open_box_and_perforated_plate() raises:
     )
 
 
+def test_fillet_trimmed_edge_v6_bore_and_tpipe() raises:
+    """Test 8: Curved-edge rolling-ball G2 fillet on Plane-Cylinder bore rim AND Cylinder-Cylinder T-Pipe Viviani saddle + GPU Kernel #1."""
+    # --- (a) Plane-Cylinder bore rim on Box - Cylinder TrimmedBRepSolid ---
+    var box = make_trimmed_box(Vec3d(-1.0, -1.0, -1.0), Vec3d(1.0, 1.0, 1.0))
+    var r_bore = 0.4
+    var r_fil_bore = 0.15
+    var bore_cyl = make_trimmed_cylinder(Vec3d(0.0, 0.0, -1.5), Vec3d(0.0, 0.0, 1.0), r_bore, 3.0)
+    var bool_bore = brep_boolean_curved(box, bore_cyl, BOOL_SUBTRACT)
+    var flange = bool_bore[0].copy()
+    var m_flange_orig = tessellate_trimmed_brep_watertight(flange, 0.01)
+
+    # Locate top plane (+Z at z=1.0) and inner bore cylinder face
+    var top_plane_idx = -1
+    var bore_face_idx = -1
+    for fi in range(len(flange.faces)):
+        ref f = flange.faces[fi]
+        if f.use_nurbs:
+            continue
+        if f.analytic_surf.kind == SURFACE_PLANE and abs(f.analytic_surf.frame.origin.z - 1.0) < 1.0e-4:
+            if f.eval_d2(0.0, 0.0).normal.z > 0.9:
+                top_plane_idx = fi
+        elif f.analytic_surf.kind == SURFACE_CYLINDER and bore_face_idx < 0:
+            bore_face_idx = fi
+    assert_true(top_plane_idx >= 0)
+    assert_true(bore_face_idx >= 0)
+
+    var rep_bore = fillet_trimmed_edge_v6(flange, top_plane_idx, bore_face_idx, r_fil_bore, 49, 9)
+    assert_true(rep_bore.used_gpu)
+    assert_true(rep_bore.gpu_max_diff < 1.0e-4)
+    assert_true(rep_bore.max_g0 < 1.0e-9)
+    assert_true(rep_bore.max_g1_deg < 1.0e-4)
+    assert_true(rep_bore.max_g2_pct < 1.0e-6)
+    assert_equal(rep_bore.open_edges, 0)
+    assert_equal(rep_bore.non_manifold, 0)
+
+    # Analytical removed ring volume (Pappus centroid theorem for circular arc fillet)
+    var v_rem_est = (
+        _TAU
+        * r_fil_bore
+        * r_fil_bore
+        * (r_bore * (1.0 - _PI * 0.25) + r_fil_bore * (5.0 / 6.0 - _PI * 0.25))
+    )
+    var v_bore_expected = m_flange_orig.volume - v_rem_est
+    assert_true(rep_bore.volume < m_flange_orig.volume)
+    assert_true(abs(rep_bore.volume - v_bore_expected) / v_bore_expected < 0.005)
+
+    # --- (b) Cylinder-Cylinder T-Pipe Viviani Saddle curved edge ---
+    var r1 = 0.8
+    var h1 = 3.0
+    var r2 = 0.4
+    var l2 = 1.5
+    var r_fil_tpipe = 0.15
+    var main_cyl = make_trimmed_cylinder(Vec3d(0.0, 0.0, -1.5), Vec3d(0.0, 0.0, 1.0), r1, h1)
+    var branch_cyl = make_trimmed_cylinder(Vec3d(0.0, 0.0, 0.0), Vec3d(1.0, 0.0, 0.0), r2, l2)
+    var bool_tp = brep_boolean_curved(main_cyl, branch_cyl, BOOL_UNION)
+    var tpipe = bool_tp[0].copy()
+    var m_tp_orig = tessellate_trimmed_brep_watertight(tpipe, 0.01)
+
+    var main_idx = -1
+    var branch_idx = -1
+    for fi in range(len(tpipe.faces)):
+        ref f = tpipe.faces[fi]
+        if f.use_nurbs or f.analytic_surf.kind != SURFACE_CYLINDER:
+            continue
+        if abs(f.analytic_surf.radius - r1) < 1.0e-4 and main_idx < 0:
+            main_idx = fi
+        elif abs(f.analytic_surf.radius - r2) < 1.0e-4 and branch_idx < 0:
+            branch_idx = fi
+    assert_true(main_idx >= 0)
+    assert_true(branch_idx >= 0)
+
+    var rep_tp = fillet_trimmed_edge_v6(tpipe, main_idx, branch_idx, r_fil_tpipe, 65, 9)
+    assert_true(rep_tp.used_gpu)
+    assert_true(rep_tp.gpu_max_diff < 1.0e-4)
+    assert_true(rep_tp.max_g0 < 1.0e-9)
+    assert_true(rep_tp.max_g1_deg < 1.0e-4)
+    assert_true(rep_tp.max_g2_pct < 1.0e-6)
+    assert_equal(rep_tp.open_edges, 0)
+    assert_equal(rep_tp.non_manifold, 0)
+    # Concave exterior G2 saddle fillet ADDS material cleanly above unfilleted T-Pipe volume
+    # (for degree-5 G2 cross-section with lambda=0.40, mu=0.45, spandrel area ~ 0.074 * R_f^2 => dV ~ 0.004-0.005)
+    var v_added = rep_tp.volume - m_tp_orig.volume
+    assert_true(v_added > 0.002 and v_added < 0.02)
+
+    print(
+        "[PASS] Test 8 fillet_trimmed_edge_v6 | bore: GPU=",
+        rep_bore.used_gpu,
+        " gpu_diff=",
+        rep_bore.gpu_max_diff,
+        " G0=",
+        rep_bore.max_g0,
+        " G1_deg=",
+        rep_bore.max_g1_deg,
+        " G2_%=",
+        rep_bore.max_g2_pct,
+        " open=",
+        rep_bore.open_edges,
+        " V=",
+        rep_bore.volume,
+        " | T-Pipe: GPU=",
+        rep_tp.used_gpu,
+        " gpu_diff=",
+        rep_tp.gpu_max_diff,
+        " G0=",
+        rep_tp.max_g0,
+        " G1_deg=",
+        rep_tp.max_g1_deg,
+        " G2_%=",
+        rep_tp.max_g2_pct,
+        " open=",
+        rep_tp.open_edges,
+        " V=",
+        rep_tp.volume,
+        " (+",
+        v_added,
+        ")",
+    )
+
+
+def test_shell_trimmed_solid_v6_curved_and_clamped() raises:
+    """Test 9: Curved thick-shell on open-top Cylinder, NURBS Slab, Cone/Torus offsets, and R < t self-intersection clamp."""
+    # --- (a) Open-top Cylinder: R=1.0, H=2.0, t=0.2 -> exact cup volume pi*(1^2*2 - 0.8^2*1.8) ---
+    var cyl = make_trimmed_cylinder(Vec3d(0.0, 0.0, 0.0), Vec3d(0.0, 0.0, 1.0), 1.0, 2.0)
+    var rep_cup = shell_trimmed_solid_v6(cyl, 0.2, 2)  # face 2 = cyl:top
+    var expected_cup_vol = _PI * (1.0 * 1.0 * 2.0 - 0.8 * 0.8 * 1.8)
+    var cup_rel_err = abs(rep_cup.volume - expected_cup_vol) / expected_cup_vol
+    assert_equal(rep_cup.open_edges, 0)
+    assert_equal(rep_cup.non_manifold, 0)
+    assert_equal(rep_cup.clamped_self_intersections, 0)
+    assert_true(rep_cup.used_gpu)
+    assert_true(cup_rel_err < 0.015)
+
+    # --- (b) Curved NURBS Saddle Slab thick shell (open bottom face 0 -> vaulted NURBS shell) ---
+    var slab = make_trimmed_nurbs_slab(UVVec2d(-1.0, -1.0), UVVec2d(1.0, 1.0), -1.0, 1.0, 0.25)
+    var m_slab_orig = tessellate_trimmed_brep_watertight(slab, 0.015)
+    var rep_slab = shell_trimmed_solid_v6(slab, 0.2, 0)  # face 0 = slab:bot removed
+    assert_equal(rep_slab.open_edges, 0)
+    assert_equal(rep_slab.non_manifold, 0)
+    assert_equal(rep_slab.clamped_self_intersections, 0)
+    assert_true(rep_slab.used_gpu)
+    # Outer vol = 8.0; inner cavity approx (1.6 * 1.6 * 1.8) = 4.608 -> shell vol approx 3.39
+    assert_true(rep_slab.volume > 2.5 and rep_slab.volume < m_slab_orig.volume * 0.6)
+
+    # Also verify exact Cone (`r_off = r + t/cos(alpha)`), Torus (`r_minor_off = r_minor + t`), and `offset_nurbs_surface`
+    var cone_s = AnalyticSurf3D.make_cone(Vec3d(0.0, 0.0, 0.0), Vec3d(0.0, 0.0, 1.0), 1.0, 0.5)
+    var cone_off = offset_analytic_surface_3d(cone_s, 0.2)
+    assert_true(not cone_off[1])
+    assert_true(abs(cone_off[0].radius - (1.0 + 0.2 / cos(0.5))) < 1.0e-12)
+
+    var tor_s = AnalyticSurf3D.make_torus(Vec3d(0.0, 0.0, 0.0), Vec3d(0.0, 0.0, 1.0), 2.0, 0.5)
+    var tor_off = offset_analytic_surface_3d(tor_s, 0.15)
+    assert_true(not tor_off[1])
+    assert_true(abs(tor_off[0].minor_radius - 0.65) < 1.0e-12)
+
+    var top_nurbs = slab.faces[1].nurbs_surf.copy()
+    var off_nurbs = offset_nurbs_surface(top_nurbs, -0.2)
+    var ev_orig = top_nurbs.eval_d2(0.5, 0.5)
+    var p_off = off_nurbs.eval_point(0.5, 0.5)
+    assert_true(((p_off - ev_orig.p) - ev_orig.normal * (-0.2)).length() < 1.0e-3)
+
+    # --- (c) Tight-radius R < t self-intersection clamp (R=0.15, t=0.25) ---
+    var thin_cyl = make_trimmed_cylinder(Vec3d(0.0, 0.0, 0.0), Vec3d(0.0, 0.0, 1.0), 0.15, 2.0)
+    var rep_clamp = shell_trimmed_solid_v6(thin_cyl, 0.25, 2)
+    assert_true(rep_clamp.clamped_self_intersections >= 1)
+    assert_equal(rep_clamp.open_edges, 0)
+    assert_equal(rep_clamp.non_manifold, 0)
+    var expected_thin_vol = _PI * 0.15 * 0.15 * 2.0
+    assert_true(rep_clamp.volume > 0.0)
+    assert_true(abs(rep_clamp.volume - expected_thin_vol) / expected_thin_vol < 0.015)
+
+    print(
+        "[PASS] Test 9 shell_trimmed_solid_v6 | cup V=",
+        rep_cup.volume,
+        " (exact=",
+        expected_cup_vol,
+        ", rel_err=",
+        cup_rel_err,
+        ", open=",
+        rep_cup.open_edges,
+        ") | nurbs_slab V=",
+        rep_slab.volume,
+        " (open=",
+        rep_slab.open_edges,
+        ", GPU=",
+        rep_slab.used_gpu,
+        ") | R<t clamp=",
+        rep_clamp.clamped_self_intersections,
+        " open=",
+        rep_clamp.open_edges,
+        " V=",
+        rep_clamp.volume,
+    )
+
+
 def main() raises:
     test_rolling_ball_plane_plane_convex_and_concave()
     test_rolling_ball_plane_cylinder_and_sphere_curved_spine()
@@ -630,4 +842,6 @@ def main() raises:
     test_gregory_20pt_mismatched_twists()
     test_charrot_gregory_ngon_setback()
     test_brep_shell_thick_open_box_and_perforated_plate()
+    test_fillet_trimmed_edge_v6_bore_and_tpipe()
+    test_shell_trimmed_solid_v6_curved_and_clamped()
     print("=== ALL V6 FILLET, GREGORY & THICK SHELL TESTS PASSED ===")

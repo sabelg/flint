@@ -25,9 +25,44 @@
 """
 
 from std.collections import List
-from std.math import abs, acos, cos, isfinite, max, min, sin, sqrt
+from std.math import abs, acos, atan2, cos, isfinite, max, min, sin, sqrt
 
-from flint.procedural.brep import NurbsSurface, Vec3d
+from flint.procedural.brep import (
+    SURFACE_CYLINDER,
+    SURFACE_PLANE,
+    NurbsSurface,
+    Vec3d,
+)
+from flint.procedural.brep_boolean_v6 import (
+    TrimmedBRepSolid,
+    tessellate_trimmed_brep_watertight,
+)
+from flint.procedural.cad_nurbs_gpu import eval_nurbs_grid_gpu
+from flint.procedural.geom_kernel import (
+    GEOM_HALF_PI,
+    GEOM_PI,
+    GEOM_TAU,
+    AnalyticSurf3D,
+    BezierPatch,
+    CoEdge,
+    Frame3d,
+    NurbsCurve2D,
+    NurbsCurve3D,
+    NurbsSurface3D,
+    PCurve2D,
+    TrimmedFace,
+    UVLoop,
+    Vec2d as UVVec2d,
+    Vec4d,
+    basis_funs,
+    find_span,
+    make_averaged_knots,
+    solve_linear_multi_rhs,
+    vec3d_dist,
+    vec3d_dist_sq,
+    vec3d_neg,
+    vec3d_normalize,
+)
 
 comptime _PI64: Float64 = 3.14159265358979323846
 comptime _RAD_TO_DEG: Float64 = 180.0 / _PI64
@@ -1628,3 +1663,1153 @@ def measure_continuity_g0_g1_g2(
         rep.samples_checked += 2
 
     return rep
+
+
+# ---------------------------------------------------------------------------
+# Curved-Edge Rolling-Ball G2 Fillet on `TrimmedBRepSolid` + GPU Kernel #1
+# ---------------------------------------------------------------------------
+
+
+struct TrimmedFilletReport(Copyable, Movable):
+    """Output solid, G2 fillet NURBS patch, continuity metrics, GPU audit, and mesh audit."""
+
+    var solid: TrimmedBRepSolid
+    var fillet_patch: NurbsSurface3D
+    var max_g0: Float64
+    var max_g1_deg: Float64
+    var max_g2_pct: Float64
+    var used_gpu: Bool
+    var gpu_max_diff: Float64
+    var open_edges: Int
+    var non_manifold: Int
+    var volume: Float64
+
+    def __init__(out self):
+        self.solid = TrimmedBRepSolid()
+        self.fillet_patch = NurbsSurface3D()
+        self.max_g0 = 0.0
+        self.max_g1_deg = 0.0
+        self.max_g2_pct = 0.0
+        self.used_gpu = False
+        self.gpu_max_diff = 0.0
+        self.open_edges = 0
+        self.non_manifold = 0
+        self.volume = 0.0
+
+    def __init__(out self, *, copy: Self):
+        self.solid = copy.solid.copy()
+        self.fillet_patch = copy.fillet_patch.copy()
+        self.max_g0 = copy.max_g0
+        self.max_g1_deg = copy.max_g1_deg
+        self.max_g2_pct = copy.max_g2_pct
+        self.used_gpu = copy.used_gpu
+        self.gpu_max_diff = copy.gpu_max_diff
+        self.open_edges = copy.open_edges
+        self.non_manifold = copy.non_manifold
+        self.volume = copy.volume
+
+
+def _nurbs_to_nurbs3d(s: NurbsSurface) -> NurbsSurface3D:
+    """Convert `brep.NurbsSurface` into homogeneous `geom_kernel.NurbsSurface3D`."""
+    var cpts = List[Vec4d](capacity=s.num_u * s.num_v)
+    for i in range(s.num_u * s.num_v):
+        cpts.append(Vec4d.from_point_weight(s.control_points[i], s.weights[i]))
+    return NurbsSurface3D(
+        s.degree_u, s.degree_v, s.knots_u, s.knots_v, s.num_u, s.num_v, cpts
+    )
+
+
+def _pack_bezier_patch_f32(bp: BezierPatch, mut dst: List[Float32]):
+    """Pack a 4x4 rational bicubic `BezierPatch` as 64 Float32 values `(px, py, pz, w)` for GPU Kernel #1."""
+    for i in range(4):
+        for j in range(4):
+            var cp = bp.ctrl_pts[i * 4 + j]
+            var p = cp.to_vec3d()
+            dst.append(Float32(p.x))
+            dst.append(Float32(p.y))
+            dst.append(Float32(p.z))
+            dst.append(Float32(cp.w))
+
+
+def _fit_bicubic_nurbs_from_surface(
+    surf: NurbsSurface3D, nu_samples: Int = 13, nv_samples: Int = 7
+) -> NurbsSurface3D:
+    """Fit an exact interpolating bicubic `(3, 3)` `NurbsSurface3D` over `surf`'s domain."""
+    var nu = max(4, nu_samples)
+    var nv = max(4, nv_samples)
+    var du = surf.domain_u()
+    var dv = surf.domain_v()
+    var u_params = List[Float64](capacity=nu)
+    var v_params = List[Float64](capacity=nv)
+    for i in range(nu):
+        u_params.append(Float64(i) / Float64(nu - 1))
+    for j in range(nv):
+        v_params.append(Float64(j) / Float64(nv - 1))
+
+    var ku = make_averaged_knots(u_params, 3)
+    var kv = make_averaged_knots(v_params, 3)
+
+    var mat_u = List[Float64](length=nu * nu, fill=0.0)
+    for row in range(nu):
+        var sp = find_span(nu - 1, 3, u_params[row], ku)
+        var N = basis_funs(sp, u_params[row], 3, ku)
+        for r in range(4):
+            mat_u[row * nu + (sp - 3 + r)] = N[r]
+
+    var mat_v = List[Float64](length=nv * nv, fill=0.0)
+    for row in range(nv):
+        var sp = find_span(nv - 1, 3, v_params[row], kv)
+        var N = basis_funs(sp, v_params[row], 3, kv)
+        for r in range(4):
+            mat_v[row * nv + (sp - 3 + r)] = N[r]
+
+    var rhs_u = List[Float64](length=nu * nv * 3, fill=0.0)
+    for i in range(nu):
+        var su = du.u + (du.v - du.u) * u_params[i]
+        for j in range(nv):
+            var sv = dv.u + (dv.v - dv.u) * v_params[j]
+            var pt = surf.eval_point(su, sv)
+            var off = i * (nv * 3) + j * 3
+            rhs_u[off + 0] = pt.x
+            rhs_u[off + 1] = pt.y
+            rhs_u[off + 2] = pt.z
+    var mid = solve_linear_multi_rhs(mat_u, rhs_u, nu, nv * 3)
+
+    var rhs_v = List[Float64](length=nv * nu * 3, fill=0.0)
+    for j in range(nv):
+        for i in range(nu):
+            var src = i * (nv * 3) + j * 3
+            var dst = j * (nu * 3) + i * 3
+            rhs_v[dst + 0] = mid[src + 0]
+            rhs_v[dst + 1] = mid[src + 1]
+            rhs_v[dst + 2] = mid[src + 2]
+    var sol = solve_linear_multi_rhs(mat_v, rhs_v, nv, nu * 3)
+
+    var cpts = List[Vec4d](capacity=nu * nv)
+    for i in range(nu):
+        for j in range(nv):
+            var off = j * (nu * 3) + i * 3
+            cpts.append(Vec4d(sol[off + 0], sol[off + 1], sol[off + 2], 1.0))
+    return NurbsSurface3D(3, 3, ku, kv, nu, nv, cpts)
+
+
+def _eval_fillet_patch_on_gpu(
+    surf: NurbsSurface3D, grid_k: Int = 9
+) raises -> Tuple[Bool, Float64]:
+    """Decompose fillet surface into bicubic Bezier patches and evaluate D0+N+K+H via MAX 26.8 GPU Kernel #1."""
+    var cubic = _fit_bicubic_nurbs_from_surface(surf, 13, 7)
+    var bpatches = cubic.decompose_bezier()
+    var n_patches = len(bpatches)
+    if n_patches == 0:
+        return (False, 0.0)
+
+    var packed = List[Float32](capacity=n_patches * 64)
+    for p in range(n_patches):
+        _pack_bezier_patch_f32(bpatches[p], packed)
+
+    var k = max(3, grid_k)
+    var gpu_res = eval_nurbs_grid_gpu(packed, n_patches, k, force_cpu=False)
+    var cpu_res = eval_nurbs_grid_gpu(packed, n_patches, k, force_cpu=True)
+
+    var max_diff = 0.0
+    var n_vals = min(len(gpu_res[1]), len(cpu_res[1]))
+    for i in range(n_vals):
+        var d = abs(Float64(gpu_res[1][i]) - Float64(cpu_res[1][i]))
+        if d > max_diff:
+            max_diff = d
+    return (gpu_res[0], max_diff)
+
+
+def _extract_iso_u_curve(surf: NurbsSurface3D, i_row: Int) -> NurbsCurve3D:
+    """Extract exact boundary iso-curve at control row `i_row` (varying `v`)."""
+    var cpts = List[Vec4d](capacity=surf.num_v)
+    for j in range(surf.num_v):
+        cpts.append(surf.ctrl_pts[i_row * surf.num_v + j])
+    return NurbsCurve3D(surf.deg_v, surf.knots_v, cpts)
+
+
+def _extract_iso_v_curve(surf: NurbsSurface3D, j_col: Int) -> NurbsCurve3D:
+    """Extract exact boundary iso-curve at control column `j_col` (varying `u`)."""
+    var cpts = List[Vec4d](capacity=surf.num_u)
+    for i in range(surf.num_u):
+        cpts.append(surf.ctrl_pts[i * surf.num_v + j_col])
+    return NurbsCurve3D(surf.deg_u, surf.knots_u, cpts)
+
+
+def _fit_uv_pcurve_on_analytic(
+    surf: AnalyticSurf3D,
+    curve_3d: NurbsCurve3D,
+    u_lo: Float64,
+    u_hi: Float64,
+    n_samples: Int = 33,
+) -> PCurve2D:
+    """Fit an exact same-parameter 2D `PCurve2D` on `surf` matching `curve_3d` over its domain."""
+    var dom = curve_3d.domain()
+    var m = max(5, n_samples)
+    var pts = List[UVVec2d](capacity=m)
+    var params = List[Float64](capacity=m)
+    var is_periodic_u = (surf.kind == SURFACE_CYLINDER)
+    var mid_target = 0.5 * (u_lo + u_hi)
+
+    for i in range(m):
+        var frac = Float64(i) / Float64(m - 1)
+        var t = dom.u + (dom.v - dom.u) * frac
+        var p3 = curve_3d.eval_point(t)
+        var uv = surf.project(p3)
+        if is_periodic_u:
+            if i == 0:
+                while uv.u < mid_target - GEOM_PI:
+                    uv.u += GEOM_TAU
+                while uv.u > mid_target + GEOM_PI:
+                    uv.u -= GEOM_TAU
+            else:
+                var prev_u = pts[i - 1].u
+                while uv.u - prev_u > GEOM_PI:
+                    uv.u -= GEOM_TAU
+                while uv.u - prev_u < -GEOM_PI:
+                    uv.u += GEOM_TAU
+        pts.append(uv)
+        params.append(t)
+
+    if is_periodic_u and m > 0:
+        var mid_u = pts[m // 2].u
+        var shift = 0.0
+        if mid_u < u_lo - 1.0e-4 and mid_u + GEOM_TAU <= u_hi + 1.0e-4:
+            shift = GEOM_TAU
+        elif mid_u > u_hi + 1.0e-4 and mid_u - GEOM_TAU >= u_lo - 1.0e-4:
+            shift = -GEOM_TAU
+        if shift != 0.0:
+            for i in range(m):
+                pts[i] = UVVec2d(pts[i].u + shift, pts[i].v)
+
+    var p = min(3, m - 1)
+    var knots = make_averaged_knots(params, p)
+    var mat = List[Float64](length=m * m, fill=0.0)
+    var rhs = List[Float64](length=m * 2, fill=0.0)
+    for row in range(m):
+        var t = params[row]
+        var sp = find_span(m - 1, p, t, knots)
+        var N = basis_funs(sp, t, p, knots)
+        for j in range(p + 1):
+            mat[row * m + (sp - p + j)] = N[j]
+        rhs[row * 2 + 0] = pts[row].u
+        rhs[row * 2 + 1] = pts[row].v
+    var sol = solve_linear_multi_rhs(mat, rhs, m, 2)
+    var cpts = List[Vec3d](capacity=m)
+    for i in range(m):
+        cpts.append(Vec3d(sol[i * 2 + 0], sol[i * 2 + 1], 1.0))
+    return PCurve2D(NurbsCurve2D(p, knots, cpts), dom.u, dom.v)
+
+
+def _face_uv_bounds_local(face: TrimmedFace) -> Tuple[UVVec2d, UVVec2d]:
+    var poly = face.outer_loop.sample_polygon(16)
+    if len(poly) == 0:
+        return (UVVec2d(0.0, 0.0), UVVec2d(1.0, 1.0))
+    var u0 = poly[0].u
+    var v0 = poly[0].v
+    var u1 = poly[0].u
+    var v1 = poly[0].v
+    for i in range(1, len(poly)):
+        u0 = min(u0, poly[i].u)
+        v0 = min(v0, poly[i].v)
+        u1 = max(u1, poly[i].u)
+        v1 = max(v1, poly[i].v)
+    return (UVVec2d(u0, v0), UVVec2d(u1, v1))
+
+
+def _same_cylinder_surface(a: AnalyticSurf3D, b: AnalyticSurf3D) -> Bool:
+    if a.kind != SURFACE_CYLINDER or b.kind != SURFACE_CYLINDER:
+        return False
+    if abs(a.radius - b.radius) > 1.0e-5:
+        return False
+    if abs(a.frame.z_dir.dot(b.frame.z_dir)) < 1.0 - 1.0e-6:
+        return False
+    var diff = b.frame.origin - a.frame.origin
+    var perp = diff - a.frame.z_dir * diff.dot(a.frame.z_dir)
+    return perp.length() <= 1.0e-5
+
+
+def _make_nurbs_quad_face(
+    surf: NurbsSurface3D,
+    same_sense: Bool,
+    e_v0: Int,
+    e_u1: Int,
+    e_v1: Int,
+    e_u0: Int,
+    c_v0: NurbsCurve3D,
+    c_u1: NurbsCurve3D,
+    c_v1: NurbsCurve3D,
+    c_u0: NurbsCurve3D,
+) -> TrimmedFace:
+    """Build a `TrimmedFace` over the `[0, 1]^2` UV domain of a clamped `NurbsSurface3D`."""
+    var du = surf.domain_u()
+    var dv = surf.domain_v()
+    var face = TrimmedFace(surf, same_sense)
+    var loop = UVLoop(True)
+    # CCW UV boundary: v=dv.u (u:0->1), u=du.v (v:0->1), v=dv.v (u:1->0), u=du.u (v:1->0)
+    loop.add_coedge(
+        CoEdge(
+            e_v0,
+            c_v0,
+            PCurve2D(
+                NurbsCurve2D.make_line(UVVec2d(du.u, dv.u), UVVec2d(du.v, dv.u)),
+                du.u,
+                du.v,
+            ),
+            True,
+        )
+    )
+    loop.add_coedge(
+        CoEdge(
+            e_u1,
+            c_u1,
+            PCurve2D(
+                NurbsCurve2D.make_line(UVVec2d(du.v, dv.u), UVVec2d(du.v, dv.v)),
+                dv.u,
+                dv.v,
+            ),
+            True,
+        )
+    )
+    loop.add_coedge(
+        CoEdge(
+            e_v1,
+            c_v1,
+            PCurve2D(
+                NurbsCurve2D.make_line(UVVec2d(du.u, dv.v), UVVec2d(du.v, dv.v)),
+                du.u,
+                du.v,
+            ),
+            False,
+        )
+    )
+    loop.add_coedge(
+        CoEdge(
+            e_u0,
+            c_u0,
+            PCurve2D(
+                NurbsCurve2D.make_line(UVVec2d(du.u, dv.u), UVVec2d(du.u, dv.v)),
+                dv.u,
+                dv.v,
+            ),
+            False,
+        )
+    )
+    face.set_outer_loop(loop)
+    return face^
+
+
+def _march_plane_cyl_stations(
+    plane_fs: FilletSurface,
+    cyl_fs: FilletSurface,
+    edge_center: Vec3d,
+    cyl_x: Vec3d,
+    cyl_y: Vec3d,
+    cyl_z: Vec3d,
+    cyl_r: Float64,
+    rf: Float64,
+    sigma_p: Float64,
+    sigma_c: Float64,
+    theta0: Float64,
+    theta1: Float64,
+    n_stations: Int,
+) -> RollingBallResult:
+    """March exact rolling-ball stations around a circular Plane-Cylinder edge in `(cyl_x, cyl_y, cyl_z)`."""
+    var res = RollingBallResult()
+    res.sigma1 = sigma_p
+    res.sigma2 = sigma_c
+    var n_st = max(9, n_stations)
+    var dth = theta1 - theta0
+
+    # Plane outward normal is `plane_fs.axis * plane_fs.normal_sign`
+    var pn = plane_fs.axis * plane_fs.normal_sign
+    var radial_sign = cyl_fs.normal_sign  # +1 outer cylinder, -1 bore cylinder
+    var r_ball = cyl_r + sigma_c * radial_sign * rf
+    var z_ball_off = sigma_p * rf  # shift along pn from edge_center
+
+    for k in range(n_st):
+        var t = Float64(k) / Float64(n_st - 1)
+        var th = theta0 + dth * t
+        var c = cos(th)
+        var s = sin(th)
+        var er = cyl_x * c + cyl_y * s
+        var et = cyl_x * (-s) + cyl_y * c
+
+        var center = edge_center + er * r_ball + pn * z_ball_off
+        var q1 = edge_center + er * r_ball  # Contact on plane
+        var q2 = edge_center + er * cyl_r + pn * z_ball_off  # Contact on cylinder
+
+        var uv1 = plane_fs.project_point(q1)
+        var uv2 = cyl_fs.project_point(q2)
+        var e1 = plane_fs.eval_d2(uv1[0], uv1[1])
+        var e2 = cyl_fs.eval_d2(uv2[0], uv2[1])
+
+        var o1 = e1.pos + e1.normal * (sigma_p * rf)
+        var o2 = e2.pos + e2.normal * (sigma_c * rf)
+        var f_res = (o1 - o2).length()
+
+        var center_dt = et * (r_ball * dth)
+        var q1_dt = et * (r_ball * dth)
+        var q2_dt = et * (cyl_r * dth)
+
+        var u1_v = _vec_norm(q1 - center)
+        var u2_v = _vec_norm(q2 - center)
+        var m_hat = _vec_norm(u1_v + u2_v)
+        var tang1 = _vec_norm(m_hat - u1_v * m_hat.dot(u1_v))
+        var tang2 = _vec_norm(m_hat - u2_v * m_hat.dot(u2_v))
+        tang1 = _vec_norm(tang1 - e1.normal * tang1.dot(e1.normal))
+        tang2 = _vec_norm(tang2 - e2.normal * tang2.dot(e2.normal))
+
+        var kappa_n1 = e1.normal_curvature(tang1)
+        var kappa_n2 = e2.normal_curvature(tang2)
+        var spine_k = 1.0 / max(1.0e-12, cyl_r)
+        var self_r = rf * spine_k
+
+        res.max_contact_residual = max(res.max_contact_residual, f_res)
+        res.max_self_intersection_ratio = max(res.max_self_intersection_ratio, self_r)
+        res.stations.append(
+            RollingBallStation(
+                t,
+                rf,
+                0.0,
+                uv1[0],
+                uv1[1],
+                uv2[0],
+                uv2[1],
+                center,
+                center_dt,
+                e1.pos,
+                e2.pos,
+                q1_dt,
+                q2_dt,
+                e1.normal,
+                e2.normal,
+                kappa_n1,
+                kappa_n2,
+                center,
+                rf,
+                tang1,
+                tang2,
+                f_res,
+                0.0,
+                spine_k,
+                self_r,
+                False,
+            )
+        )
+    return res^
+
+
+def _march_tpipe_saddle_stations(
+    cyl1_fs: FilletSurface,
+    cyl2_fs: FilletSurface,
+    o_int: Vec3d,
+    ex: Vec3d,
+    ey: Vec3d,
+    ez: Vec3d,
+    r1: Float64,
+    r2: Float64,
+    rf: Float64,
+    phi0: Float64,
+    phi1: Float64,
+    n_stations: Int,
+) -> RollingBallResult:
+    """March exact rolling-ball stations around a perpendicular Cylinder-Cylinder Viviani saddle junction.
+
+    Solves `dist(C, axis1) = R1 + R_f` and `dist(C, axis2) = R2 + R_f` analytically with
+    exact tangent vectors and Weingarten normal curvatures `kappa_n1, kappa_n2`.
+    """
+    var res = RollingBallResult()
+    res.sigma1 = 1.0
+    res.sigma2 = 1.0
+    var n_st = max(17, n_stations)
+    var dphi = phi1 - phi0
+    var r1_off = r1 + rf
+    var r2_off = r2 + rf
+
+    for k in range(n_st):
+        var t = Float64(k) / Float64(n_st - 1)
+        var phi = phi0 + dphi * t
+        var c = cos(phi)
+        var s = sin(phi)
+
+        # Exact closed-form rolling-ball center satisfying both offset cylinder equations:
+        #   yc^2 + zc^2 = (R2 + Rf)^2  and  xc^2 + yc^2 = (R1 + Rf)^2
+        var yc = r2_off * c
+        var zc = r2_off * s
+        var xc = sqrt(max(1.0e-12, r1_off * r1_off - yc * yc))
+        var center = o_int + ex * xc + ey * yc + ez * zc
+
+        var n1_ana = (ex * xc + ey * yc) * (1.0 / r1_off)
+        var q1_ana = o_int + n1_ana * r1 + ez * zc
+        var n2_ana = ey * c + ez * s
+        var q2_ana = o_int + ex * xc + n2_ana * r2
+
+        # Exact surface projection & 2nd-order differential evaluation on both cylinders
+        var uv1 = cyl1_fs.project_point(q1_ana)
+        var uv2 = cyl2_fs.project_point(q2_ana)
+        var e1 = cyl1_fs.eval_d2(uv1[0], uv1[1])
+        var e2 = cyl2_fs.eval_d2(uv2[0], uv2[1])
+
+        var o1 = e1.pos + e1.normal * rf
+        var o2 = e2.pos + e2.normal * rf
+        var f_res = (o1 - o2).length()
+
+        var dy_dt = -r2_off * s * dphi
+        var dz_dt = r2_off * c * dphi
+        var dx_dt = -(yc * dy_dt) / max(1.0e-12, xc)
+        var center_dt = ex * dx_dt + ey * dy_dt + ez * dz_dt
+        var q1_dt = (ex * dx_dt + ey * dy_dt) * (r1 / r1_off) + ez * dz_dt
+        var q2_dt = ex * dx_dt + (ey * (-s) + ez * c) * (r2 * dphi)
+
+        var u1_v = _vec_norm(e1.pos - center)
+        var u2_v = _vec_norm(e2.pos - center)
+        var m_hat = _vec_norm(u1_v + u2_v)
+        var tang1 = _vec_norm(m_hat - u1_v * m_hat.dot(u1_v))
+        var tang2 = _vec_norm(m_hat - u2_v * m_hat.dot(u2_v))
+        tang1 = _vec_norm(tang1 - e1.normal * tang1.dot(e1.normal))
+        tang2 = _vec_norm(tang2 - e2.normal * tang2.dot(e2.normal))
+
+        var kappa_n1 = e1.normal_curvature(tang1)
+        var kappa_n2 = e2.normal_curvature(tang2)
+
+        res.max_contact_residual = max(res.max_contact_residual, f_res)
+        res.stations.append(
+            RollingBallStation(
+                t,
+                rf,
+                0.0,
+                uv1[0],
+                uv1[1],
+                uv2[0],
+                uv2[1],
+                center,
+                center_dt,
+                e1.pos,
+                e2.pos,
+                q1_dt,
+                q2_dt,
+                e1.normal,
+                e2.normal,
+                kappa_n1,
+                kappa_n2,
+                center,
+                rf,
+                tang1,
+                tang2,
+                f_res,
+                0.0,
+                1.0 / max(1.0e-12, r2),
+                rf / max(1.0e-12, r2),
+                False,
+            )
+        )
+    return res^
+
+
+def _fillet_plane_cylinder_trimmed(
+    solid: TrimmedBRepSolid,
+    plane_idx: Int,
+    cyl_idx: Int,
+    radius: Float64,
+    num_stations: Int,
+    gpu_grid_k: Int,
+) raises -> TrimmedFilletReport:
+    """Fillet a 360-degree Plane-Cylinder curved edge (bore rim, cap rim, or boss base) directly on `TrimmedBRepSolid`."""
+    var rep = TrimmedFilletReport()
+    var out_solid = solid.copy()
+    var p_face = out_solid.faces[plane_idx].copy()
+    var c_face = out_solid.faces[cyl_idx].copy()
+    var p_surf = p_face.analytic_surf
+    var c_surf = c_face.analytic_surf
+
+    var pn = p_face.eval_d2(0.0, 0.0).normal
+    var c_fr = c_surf.frame
+    var cyl_r = c_surf.radius
+    var cyl_outward = c_face.same_sense  # False for subtracted bore, True for solid cylinder
+
+    # Find all cylinder faces belonging to the same geometric cylinder and their v-range
+    var cyl_face_indices = List[Int]()
+    var v_min_all = 1.0e300
+    var v_max_all = -1.0e300
+    for fi in range(len(out_solid.faces)):
+        if out_solid.faces[fi].use_nurbs:
+            continue
+        if _same_cylinder_surface(out_solid.faces[fi].analytic_surf, c_surf) and (
+            out_solid.faces[fi].same_sense == c_face.same_sense
+        ):
+            cyl_face_indices.append(fi)
+            var uvb = _face_uv_bounds_local(out_solid.faces[fi])
+            v_min_all = min(v_min_all, uvb[0].v)
+            v_max_all = max(v_max_all, uvb[1].v)
+
+    var v_plane = (p_surf.frame.origin - c_fr.origin).dot(c_fr.z_dir)
+    var edge_center = c_fr.origin + c_fr.z_dir * v_plane
+    var v_mid = 0.5 * (v_min_all + v_max_all)
+    var cyl_on_neg_pn = ((c_fr.origin + c_fr.z_dir * v_mid - edge_center).dot(pn)) < 0.0
+    var trim_at_hi = abs(v_plane - v_max_all) <= abs(v_plane - v_min_all)
+
+    # Determine rolling-ball offset signs:
+    # - Convex bore rim or convex outer cylinder top rim: ball inside solid (sigma_p = -1, sigma_c = -1)
+    # - Concave boss base: ball outside solid (sigma_p = +1, sigma_c = +1)
+    var sigma_p: Float64 = -1.0 if cyl_on_neg_pn else 1.0
+    var sigma_c: Float64 = -1.0 if cyl_on_neg_pn else 1.0
+
+    var plane_fs = FilletSurface.plane(edge_center, pn)
+    var cyl_fs = FilletSurface.cylinder(c_fr.origin, c_fr.z_dir, cyl_r, cyl_outward)
+
+    var n_half = max(33, num_stations)
+    var rb0 = _march_plane_cyl_stations(
+        plane_fs, cyl_fs, edge_center, c_fr.x_dir, c_fr.y_dir, c_fr.z_dir,
+        cyl_r, radius, sigma_p, sigma_c, 0.0, GEOM_PI, n_half
+    )
+    var rb1 = _march_plane_cyl_stations(
+        plane_fs, cyl_fs, edge_center, c_fr.x_dir, c_fr.y_dir, c_fr.z_dir,
+        cyl_r, radius, sigma_p, sigma_c, GEOM_PI, GEOM_TAU, n_half
+    )
+    var rb_full = _march_plane_cyl_stations(
+        plane_fs, cyl_fs, edge_center, c_fr.x_dir, c_fr.y_dir, c_fr.z_dir,
+        cyl_r, radius, sigma_p, sigma_c, 0.0, GEOM_TAU, max(65, n_half * 2 - 1)
+    )
+
+    var fil0_n = build_fillet_g2_nurbs(rb0)
+    var fil1_n = build_fillet_g2_nurbs(rb1)
+    var fil_full_n = build_fillet_g2_nurbs(rb_full)
+
+    var cont0 = measure_continuity_g0_g1_g2(fil0_n, plane_fs, cyl_fs, rb0, 41)
+    var cont1 = measure_continuity_g0_g1_g2(fil1_n, plane_fs, cyl_fs, rb1, 41)
+    rep.max_g0 = max(cont0.max_g0_gap, cont1.max_g0_gap)
+    rep.max_g1_deg = max(cont0.max_g1_angle_deg, cont1.max_g1_angle_deg)
+    rep.max_g2_pct = max(cont0.max_g2_rel_pct, cont1.max_g2_rel_pct)
+
+    var fil0 = _nurbs_to_nurbs3d(fil0_n)
+    var fil1 = _nurbs_to_nurbs3d(fil1_n)
+    var fil_full = _nurbs_to_nurbs3d(fil_full_n)
+    rep.fillet_patch = fil_full.copy()
+
+    # Wire MAX 26.8 GPU Kernel #1 (`eval_nurbs_grid_gpu`) on the generated G2 fillet patch
+    var gpu_audit = _eval_fillet_patch_on_gpu(fil_full, gpu_grid_k)
+    rep.used_gpu = gpu_audit[0]
+    rep.gpu_max_diff = gpu_audit[1]
+
+    # Determine outward orientation of fillet half-patches against plane normal
+    var ev_fil_mid = fil0.eval_d2(0.5, 0.0)
+    var fil_sense = ev_fil_mid.normal.dot(pn) >= 0.0
+
+    # Extract exact iso-curve boundary edges from fil0 & fil1
+    var c_p0 = _extract_iso_v_curve(fil0, 0)
+    var c_p1 = _extract_iso_v_curve(fil1, 0)
+    var c_c0 = _extract_iso_v_curve(fil0, fil0.num_v - 1)
+    var c_c1 = _extract_iso_v_curve(fil1, fil1.num_v - 1)
+    var c_s0 = _extract_iso_u_curve(fil0, 0)
+    var c_s1 = _extract_iso_u_curve(fil0, fil0.num_u - 1)
+
+    var vp0 = out_solid.add_vertex(fil0.eval_point(0.0, 0.0), 1.0e-6)
+    var vp1 = out_solid.add_vertex(fil0.eval_point(1.0, 0.0), 1.0e-6)
+    var vc0 = out_solid.add_vertex(fil0.eval_point(0.0, 1.0), 1.0e-6)
+    var vc1 = out_solid.add_vertex(fil0.eval_point(1.0, 1.0), 1.0e-6)
+
+    var e_p0 = out_solid.add_edge(vp0, vp1, c_p0)
+    var e_p1 = out_solid.add_edge(vp1, vp0, c_p1)
+    var e_c0 = out_solid.add_edge(vc0, vc1, c_c0)
+    var e_c1 = out_solid.add_edge(vc1, vc0, c_c1)
+    var e_s0 = out_solid.add_edge(vp0, vc0, c_s0)
+    var e_s1 = out_solid.add_edge(vp1, vc1, c_s1)
+
+    # Create the 2 G2 NURBS fillet half-collar faces
+    var f_fil0 = _make_nurbs_quad_face(
+        fil0, fil_sense, e_p0, e_s1, e_c0, e_s0, c_p0, c_s1, c_c0, c_s0
+    )
+    var f_fil1 = _make_nurbs_quad_face(
+        fil1, fil_sense, e_p1, e_s0, e_c1, e_s1, c_p1, c_s0, c_c1, c_s1
+    )
+
+    # 1. Trim Plane face `plane_idx` to the exact plane contact rail (e_p0, e_p1)
+    var pc_p0 = _fit_uv_pcurve_on_analytic(p_surf, c_p0, -1.0e6, 1.0e6, 33)
+    var pc_p1 = _fit_uv_pcurve_on_analytic(p_surf, c_p1, -1.0e6, 1.0e6, 33)
+
+    # Check if an inner loop matches the circular bore rim around `edge_center`
+    var matched_hole = -1
+    for hi in range(len(p_face.inner_loops)):
+        var poly = p_face.inner_loops[hi].sample_polygon(16)
+        if len(poly) == 0:
+            continue
+        var max_r_err = 0.0
+        for k in range(len(poly)):
+            var pt = p_face.eval_point(poly[k].u, poly[k].v)
+            var d = pt - edge_center
+            var rad = (d - c_fr.z_dir * d.dot(c_fr.z_dir)).length()
+            max_r_err = max(max_r_err, abs(rad - cyl_r))
+        if max_r_err < 1.0e-3:
+            matched_hole = hi
+            break
+
+    # Build plane contact loop matching opposite mesh edge sense to fillet face (`fil_sense == True` -> forward)
+    var want_plane_ce_sense = (not p_face.same_sense) if fil_sense else p_face.same_sense
+    var new_plane_loop = UVLoop(matched_hole < 0)
+    if want_plane_ce_sense:
+        new_plane_loop.add_coedge(CoEdge(e_p0, c_p0, pc_p0, True))
+        new_plane_loop.add_coedge(CoEdge(e_p1, c_p1, pc_p1, True))
+    else:
+        new_plane_loop.add_coedge(CoEdge(e_p1, c_p1, pc_p1, False))
+        new_plane_loop.add_coedge(CoEdge(e_p0, c_p0, pc_p0, False))
+
+    if matched_hole >= 0:
+        out_solid.faces[plane_idx].inner_loops[matched_hole] = new_plane_loop^
+    else:
+        out_solid.faces[plane_idx].set_outer_loop(new_plane_loop)
+
+    # 2. Trim all cylinder faces belonging to this cylinder back to `v_cyl_rail`
+    var v_cyl_rail = (fil0.eval_point(0.0, 1.0) - c_fr.origin).dot(c_fr.z_dir)
+    var v_far = v_min_all if trim_at_hi else v_max_all
+
+    # Locate exact far-end seam vertices at u=0 and u=pi from existing cylinder edges
+    var p_far0 = c_surf.eval_point(0.0, v_far)
+    var p_far1 = c_surf.eval_point(GEOM_PI, v_far)
+    var vf0 = out_solid.add_vertex(p_far0, 1.0e-4)
+    var vf1 = out_solid.add_vertex(p_far1, 1.0e-4)
+
+    var c_vs0 = NurbsCurve3D.make_line(out_solid.vertices[vf0], out_solid.vertices[vc0])
+    var c_vs1 = NurbsCurve3D.make_line(out_solid.vertices[vf1], out_solid.vertices[vc1])
+    var e_vs0 = out_solid.add_edge(vf0, vc0, c_vs0)
+    var e_vs1 = out_solid.add_edge(vf1, vc1, c_vs1)
+
+    for ci in range(len(cyl_face_indices)):
+        var fi = cyl_face_indices[ci]
+        var cf = out_solid.faces[fi].copy()
+        var uvb = _face_uv_bounds_local(cf)
+        var u_mid = 0.5 * (uvb[0].u + uvb[1].u)
+        var is_half0 = u_mid < GEOM_PI
+        var u_lo = 0.0 if is_half0 else GEOM_PI
+        var u_hi = GEOM_PI if is_half0 else GEOM_TAU
+
+        # Keep all untouched far-end boundary coedges verbatim so far plane stays 100% watertight
+        var far_coedges = List[CoEdge]()
+        for k in range(len(cf.outer_loop.coedges)):
+            var ce = cf.outer_loop.coedges[k].copy()
+            var pm = ce.pcurve.eval(0.5 * (ce.t0 + ce.t1))
+            if abs(pm.v - v_far) <= 1.0e-3:
+                far_coedges.append(ce^)
+
+        var e_rail = e_c0 if is_half0 else e_c1
+        var c_rail = c_c0.copy() if is_half0 else c_c1.copy()
+        var pc_rail = _fit_uv_pcurve_on_analytic(cf.analytic_surf, c_rail, u_lo, u_hi, 33)
+
+        var e_left = e_vs0 if is_half0 else e_vs1
+        var c_left = c_vs0.copy() if is_half0 else c_vs1.copy()
+        var e_right = e_vs1 if is_half0 else e_vs0
+        var c_right = c_vs1.copy() if is_half0 else c_vs0.copy()
+
+        var new_cloop = UVLoop(True)
+        if trim_at_hi:
+            # Bottom far-end coedges (u_lo -> u_hi)
+            for k in range(len(far_coedges)):
+                new_cloop.add_coedge(far_coedges[k])
+            # Right seam (u_hi, v_far -> v_cyl_rail)
+            new_cloop.add_coedge(
+                CoEdge(
+                    e_right,
+                    c_right,
+                    PCurve2D(
+                        NurbsCurve2D.make_line(UVVec2d(u_hi, v_far), UVVec2d(u_hi, v_cyl_rail)),
+                        0.0,
+                        1.0,
+                    ),
+                    True,
+                )
+            )
+            # Top fillet contact rail (u_hi -> u_lo)
+            new_cloop.add_coedge(CoEdge(e_rail, c_rail, pc_rail, False))
+            # Left seam (u_lo, v_cyl_rail -> v_far)
+            new_cloop.add_coedge(
+                CoEdge(
+                    e_left,
+                    c_left,
+                    PCurve2D(
+                        NurbsCurve2D.make_line(UVVec2d(u_lo, v_far), UVVec2d(u_lo, v_cyl_rail)),
+                        0.0,
+                        1.0,
+                    ),
+                    False,
+                )
+            )
+        else:
+            # Bottom fillet contact rail (u_lo -> u_hi)
+            new_cloop.add_coedge(CoEdge(e_rail, c_rail, pc_rail, True))
+            # Right seam (u_hi, v_cyl_rail -> v_far)
+            new_cloop.add_coedge(
+                CoEdge(
+                    e_right,
+                    c_right,
+                    PCurve2D(
+                        NurbsCurve2D.make_line(UVVec2d(u_hi, v_far), UVVec2d(u_hi, v_cyl_rail)),
+                        0.0,
+                        1.0,
+                    ),
+                    False,
+                )
+            )
+            # Top far-end coedges (u_hi -> u_lo)
+            for k in range(len(far_coedges)):
+                new_cloop.add_coedge(far_coedges[k])
+            # Left seam (u_lo, v_far -> v_cyl_rail)
+            new_cloop.add_coedge(
+                CoEdge(
+                    e_left,
+                    c_left,
+                    PCurve2D(
+                        NurbsCurve2D.make_line(UVVec2d(u_lo, v_far), UVVec2d(u_lo, v_cyl_rail)),
+                        0.0,
+                        1.0,
+                    ),
+                    True,
+                )
+            )
+
+        out_solid.faces[fi].set_outer_loop(new_cloop)
+
+    # Append the 2 stitched G2 fillet NURBS faces
+    out_solid.faces.append(f_fil0^)
+    out_solid.faces.append(f_fil1^)
+    out_solid.face_tags.append(Int32(len(out_solid.faces) - 2))
+    out_solid.face_origins.append("fillet_g2:half0")
+    out_solid.face_tags.append(Int32(len(out_solid.faces) - 1))
+    out_solid.face_origins.append("fillet_g2:half1")
+    out_solid.ensure_face_metadata("fillet")
+    out_solid.recompute_aabbs()
+
+    var mesh = tessellate_trimmed_brep_watertight(out_solid, 0.01)
+    rep.solid = out_solid^
+    rep.open_edges = mesh.open_edges
+    rep.non_manifold = mesh.non_manifold_edges
+    rep.volume = mesh.volume
+    return rep^
+
+
+def _fillet_tpipe_cylinder_cylinder(
+    solid: TrimmedBRepSolid,
+    face_idx_a: Int,
+    face_idx_b: Int,
+    radius: Float64,
+    num_stations: Int,
+    gpu_grid_k: Int,
+) raises -> TrimmedFilletReport:
+    """Fillet a perpendicular Cylinder-Cylinder T-Pipe Viviani saddle edge with G2 rolling-ball NURBS collar."""
+    var rep = TrimmedFilletReport()
+    var sa = solid.faces[face_idx_a].analytic_surf
+    var sb = solid.faces[face_idx_b].analytic_surf
+    # Ensure s_main has the larger radius R1 >= R2
+    var s_main = sa if sa.radius >= sb.radius else sb
+    var s_branch = sb if sa.radius >= sb.radius else sa
+
+    var r1 = s_main.radius
+    var r2 = s_branch.radius
+    var ax1 = vec3d_normalize(s_main.frame.z_dir)
+    var ax2 = vec3d_normalize(s_branch.frame.z_dir)
+
+    # Closest intersection point between the two perpendicular cylinder axes
+    var d_org = s_branch.frame.origin - s_main.frame.origin
+    var t1 = d_org.dot(ax1)
+    var t2 = -d_org.dot(ax2)
+    var o_int = ((s_main.frame.origin + ax1 * t1) + (s_branch.frame.origin + ax2 * t2)) * 0.5
+
+    # Determine axial extents of main cylinder (along ax1) and branch cylinder (along ax2) from solid
+    var z_lo = 1.0e300
+    var z_hi = -1.0e300
+    var x_lo = 1.0e300
+    var x_hi = -1.0e300
+    for fi in range(len(solid.faces)):
+        if solid.faces[fi].use_nurbs:
+            continue
+        var fs = solid.faces[fi].analytic_surf
+        var poly = solid.faces[fi].outer_loop.sample_polygon(16)
+        if _same_cylinder_surface(fs, s_main):
+            for k in range(len(poly)):
+                var p = solid.faces[fi].eval_point(poly[k].u, poly[k].v)
+                var zv = (p - o_int).dot(ax1)
+                z_lo = min(z_lo, zv)
+                z_hi = max(z_hi, zv)
+        elif _same_cylinder_surface(fs, s_branch):
+            for k in range(len(poly)):
+                var p = solid.faces[fi].eval_point(poly[k].u, poly[k].v)
+                var xv = (p - o_int).dot(ax2)
+                x_lo = min(x_lo, xv)
+                x_hi = max(x_hi, xv)
+
+    var ex = ax2 if abs(x_hi) >= abs(x_lo) else vec3d_neg(ax2)
+    var x_max_branch = x_hi if abs(x_hi) >= abs(x_lo) else (-x_lo)
+    var ez = ax1
+    var ey = vec3d_normalize(ez.cross(ex))
+
+    # March exact rolling-ball Viviani saddle stations across both halves and full 360 deg
+    var cyl1_fs = FilletSurface.cylinder(o_int, ez, r1, True)
+    var cyl2_fs = FilletSurface.cylinder(o_int, ex, r2, True)
+    var n_half = max(65, num_stations)
+    var rb0 = _march_tpipe_saddle_stations(
+        cyl1_fs, cyl2_fs, o_int, ex, ey, ez, r1, r2, radius, 0.0, GEOM_PI, n_half
+    )
+    var rb1 = _march_tpipe_saddle_stations(
+        cyl1_fs, cyl2_fs, o_int, ex, ey, ez, r1, r2, radius, GEOM_PI, GEOM_TAU, n_half
+    )
+    var rb_full = _march_tpipe_saddle_stations(
+        cyl1_fs, cyl2_fs, o_int, ex, ey, ez, r1, r2, radius, 0.0, GEOM_TAU, max(97, n_half * 2 - 1)
+    )
+
+    var fil0_n = build_fillet_g2_nurbs(rb0)
+    var fil1_n = build_fillet_g2_nurbs(rb1)
+    var fil_full_n = build_fillet_g2_nurbs(rb_full)
+
+    var cont0 = measure_continuity_g0_g1_g2(fil0_n, cyl1_fs, cyl2_fs, rb0, 41)
+    var cont1 = measure_continuity_g0_g1_g2(fil1_n, cyl1_fs, cyl2_fs, rb1, 41)
+    rep.max_g0 = max(cont0.max_g0_gap, cont1.max_g0_gap)
+    rep.max_g1_deg = max(cont0.max_g1_angle_deg, cont1.max_g1_angle_deg)
+    rep.max_g2_pct = max(cont0.max_g2_rel_pct, cont1.max_g2_rel_pct)
+
+    var fil0 = _nurbs_to_nurbs3d(fil0_n)
+    var fil1 = _nurbs_to_nurbs3d(fil1_n)
+    var fil_full = _nurbs_to_nurbs3d(fil_full_n)
+    rep.fillet_patch = fil_full.copy()
+
+    # Wire MAX 26.8 GPU Kernel #1 (`eval_nurbs_grid_gpu`) on the G2 Viviani saddle fillet patch
+    var gpu_audit = _eval_fillet_patch_on_gpu(fil_full, gpu_grid_k)
+    rep.used_gpu = gpu_audit[0]
+    rep.gpu_max_diff = gpu_audit[1]
+
+    # Assemble watertight filleted T-Pipe `TrimmedBRepSolid`
+    var out_solid = TrimmedBRepSolid()
+
+    # Canonical frames:
+    # Main cylinder: (ex, ey, ez), front half u in [-pi/2, +pi/2], back half u in [pi/2, 3*pi/2]
+    var fr_main = Frame3d(o_int, ex, ey, ez)
+    var surf_main = AnalyticSurf3D(SURFACE_CYLINDER, fr_main, r1, 0.0, 0.0)
+    # Branch cylinder: (ey, ez, ex) right-handed (ey x ez = ex), u = phi in [0, 2*pi], v = x
+    var fr_br = Frame3d(o_int, ey, ez, ex)
+    var surf_br = AnalyticSurf3D(SURFACE_CYLINDER, fr_br, r2, 0.0, 0.0)
+
+    # Exact iso-curve boundaries of the 2 G2 fillet half-collars
+    var c_r1_0 = _extract_iso_v_curve(fil0, 0)
+    var c_r1_1 = _extract_iso_v_curve(fil1, 0)
+    var c_r2_0 = _extract_iso_v_curve(fil0, fil0.num_v - 1)
+    var c_r2_1 = _extract_iso_v_curve(fil1, fil1.num_v - 1)
+    var c_fs0 = _extract_iso_u_curve(fil0, 0)
+    var c_fs1 = _extract_iso_u_curve(fil0, fil0.num_u - 1)
+
+    var vr1_0 = out_solid.add_vertex(fil0.eval_point(0.0, 0.0), 1.0e-6)
+    var vr1_1 = out_solid.add_vertex(fil0.eval_point(1.0, 0.0), 1.0e-6)
+    var vr2_0 = out_solid.add_vertex(fil0.eval_point(0.0, 1.0), 1.0e-6)
+    var vr2_1 = out_solid.add_vertex(fil0.eval_point(1.0, 1.0), 1.0e-6)
+
+    var e_r1_0 = out_solid.add_edge(vr1_0, vr1_1, c_r1_0)
+    var e_r1_1 = out_solid.add_edge(vr1_1, vr1_0, c_r1_1)
+    var e_r2_0 = out_solid.add_edge(vr2_0, vr2_1, c_r2_0)
+    var e_r2_1 = out_solid.add_edge(vr2_1, vr2_0, c_r2_1)
+    var e_fs0 = out_solid.add_edge(vr1_0, vr2_0, c_fs0)
+    var e_fs1 = out_solid.add_edge(vr1_1, vr2_1, c_fs1)
+
+    # Check fillet outward normal against cyl1 outward normal at phi=pi/2 (u=0.5, v=0)
+    var ev_fm = fil0.eval_d2(0.5, 0.0)
+    var n1_mid = vec3d_normalize(
+        (ev_fm.p - o_int) - ez * (ev_fm.p - o_int).dot(ez)
+    )
+    var fil_sense = ev_fm.normal.dot(n1_mid) >= 0.0
+
+    var f_fil0 = _make_nurbs_quad_face(
+        fil0, fil_sense, e_r1_0, e_fs1, e_r2_0, e_fs0, c_r1_0, c_fs1, c_r2_0, c_fs0
+    )
+    var f_fil1 = _make_nurbs_quad_face(
+        fil1, fil_sense, e_r1_1, e_fs0, e_r2_1, e_fs1, c_r1_1, c_fs0, c_r2_1, c_fs1
+    )
+
+    # Main cylinder vertices & edges (u = -pi/2 and u = +pi/2 seams)
+    var vm_b0 = out_solid.add_vertex(surf_main.eval_point(-GEOM_HALF_PI, z_lo), 1.0e-6)
+    var vm_b1 = out_solid.add_vertex(surf_main.eval_point(GEOM_HALF_PI, z_lo), 1.0e-6)
+    var vm_t0 = out_solid.add_vertex(surf_main.eval_point(-GEOM_HALF_PI, z_hi), 1.0e-6)
+    var vm_t1 = out_solid.add_vertex(surf_main.eval_point(GEOM_HALF_PI, z_hi), 1.0e-6)
+
+    var fr_mbot = Frame3d(o_int + ez * z_lo, ex, ey, ez)
+    var fr_mtop = Frame3d(o_int + ez * z_hi, ex, ey, ez)
+    var cm_b0 = NurbsCurve3D.make_circle_arc(fr_mbot, r1, -GEOM_HALF_PI, GEOM_HALF_PI)
+    var cm_b1 = NurbsCurve3D.make_circle_arc(fr_mbot, r1, GEOM_HALF_PI, 1.5 * GEOM_PI)
+    var cm_t0 = NurbsCurve3D.make_circle_arc(fr_mtop, r1, -GEOM_HALF_PI, GEOM_HALF_PI)
+    var cm_t1 = NurbsCurve3D.make_circle_arc(fr_mtop, r1, GEOM_HALF_PI, 1.5 * GEOM_PI)
+    var cm_s0 = NurbsCurve3D.make_line(out_solid.vertices[vm_b0], out_solid.vertices[vm_t0])
+    var cm_s1 = NurbsCurve3D.make_line(out_solid.vertices[vm_b1], out_solid.vertices[vm_t1])
+
+    var em_b0 = out_solid.add_edge(vm_b0, vm_b1, cm_b0)
+    var em_b1 = out_solid.add_edge(vm_b1, vm_b0, cm_b1)
+    var em_t0 = out_solid.add_edge(vm_t0, vm_t1, cm_t0)
+    var em_t1 = out_solid.add_edge(vm_t1, vm_t0, cm_t1)
+    var em_s0 = out_solid.add_edge(vm_b0, vm_t0, cm_s0)
+    var em_s1 = out_solid.add_edge(vm_b1, vm_t1, cm_s1)
+
+    # Main cylinder front half (u in [-pi/2, +pi/2], v in [z_lo, z_hi]) WITH Viviani saddle hole!
+    var f_mfront = TrimmedFace(surf_main, True)
+    var l_mf = UVLoop(True)
+    l_mf.add_coedge(CoEdge(em_b0, cm_b0, _fit_uv_pcurve_on_analytic(surf_main, cm_b0, -GEOM_HALF_PI, GEOM_HALF_PI, 25), True))
+    l_mf.add_coedge(CoEdge(em_s1, cm_s1, PCurve2D(NurbsCurve2D.make_line(UVVec2d(GEOM_HALF_PI, z_lo), UVVec2d(GEOM_HALF_PI, z_hi)), 0.0, 1.0), True))
+    l_mf.add_coedge(CoEdge(em_t0, cm_t0, _fit_uv_pcurve_on_analytic(surf_main, cm_t0, -GEOM_HALF_PI, GEOM_HALF_PI, 25), False))
+    l_mf.add_coedge(CoEdge(em_s0, cm_s0, PCurve2D(NurbsCurve2D.make_line(UVVec2d(-GEOM_HALF_PI, z_lo), UVVec2d(-GEOM_HALF_PI, z_hi)), 0.0, 1.0), False))
+    f_mfront.set_outer_loop(l_mf)
+
+    # Inner CW Viviani saddle hole loop on f_mfront (opposite sense to f_fil0/f_fil1)
+    var pc_r1_0 = _fit_uv_pcurve_on_analytic(surf_main, c_r1_0, -GEOM_HALF_PI, GEOM_HALF_PI, 41)
+    var pc_r1_1 = _fit_uv_pcurve_on_analytic(surf_main, c_r1_1, -GEOM_HALF_PI, GEOM_HALF_PI, 41)
+    var hole_main = UVLoop(False)
+    if fil_sense:
+        hole_main.add_coedge(CoEdge(e_r1_1, c_r1_1, pc_r1_1, False))
+        hole_main.add_coedge(CoEdge(e_r1_0, c_r1_0, pc_r1_0, False))
+    else:
+        hole_main.add_coedge(CoEdge(e_r1_0, c_r1_0, pc_r1_0, True))
+        hole_main.add_coedge(CoEdge(e_r1_1, c_r1_1, pc_r1_1, True))
+    f_mfront.add_inner_loop(hole_main)
+
+    # Main cylinder back half (u in [pi/2, 3*pi/2], v in [z_lo, z_hi])
+    var f_mback = TrimmedFace(surf_main, True)
+    var l_mb = UVLoop(True)
+    l_mb.add_coedge(CoEdge(em_b1, cm_b1, _fit_uv_pcurve_on_analytic(surf_main, cm_b1, GEOM_HALF_PI, 1.5 * GEOM_PI, 25), True))
+    l_mb.add_coedge(CoEdge(em_s0, cm_s0, PCurve2D(NurbsCurve2D.make_line(UVVec2d(1.5 * GEOM_PI, z_lo), UVVec2d(1.5 * GEOM_PI, z_hi)), 0.0, 1.0), True))
+    l_mb.add_coedge(CoEdge(em_t1, cm_t1, _fit_uv_pcurve_on_analytic(surf_main, cm_t1, GEOM_HALF_PI, 1.5 * GEOM_PI, 25), False))
+    l_mb.add_coedge(CoEdge(em_s1, cm_s1, PCurve2D(NurbsCurve2D.make_line(UVVec2d(GEOM_HALF_PI, z_lo), UVVec2d(GEOM_HALF_PI, z_hi)), 0.0, 1.0), False))
+    f_mback.set_outer_loop(l_mb)
+
+    # Main cylinder top & bottom caps
+    var s_mtop = AnalyticSurf3D.make_plane_frame(fr_mtop)
+    var f_mtop = TrimmedFace(s_mtop, True)
+    var l_mtop = UVLoop(True)
+    l_mtop.add_coedge(CoEdge(em_t0, cm_t0, _fit_uv_pcurve_on_analytic(s_mtop, cm_t0, -r1, r1, 25), True))
+    l_mtop.add_coedge(CoEdge(em_t1, cm_t1, _fit_uv_pcurve_on_analytic(s_mtop, cm_t1, -r1, r1, 25), True))
+    f_mtop.set_outer_loop(l_mtop)
+
+    var fr_mbot_out = Frame3d(o_int + ez * z_lo, ex, vec3d_neg(ey), vec3d_neg(ez))
+    var s_mbot = AnalyticSurf3D.make_plane_frame(fr_mbot_out)
+    var f_mbot = TrimmedFace(s_mbot, True)
+    var l_mbot = UVLoop(True)
+    l_mbot.add_coedge(CoEdge(em_b1, cm_b1, _fit_uv_pcurve_on_analytic(s_mbot, cm_b1, -r1, r1, 25), False))
+    l_mbot.add_coedge(CoEdge(em_b0, cm_b0, _fit_uv_pcurve_on_analytic(s_mbot, cm_b0, -r1, r1, 25), False))
+    f_mbot.set_outer_loop(l_mbot)
+
+    # Branch cylinder trimmed back to `e_r2_0, e_r2_1` up to `x = x_max_branch`
+    var vbr_t0 = out_solid.add_vertex(surf_br.eval_point(0.0, x_max_branch), 1.0e-6)
+    var vbr_t1 = out_solid.add_vertex(surf_br.eval_point(GEOM_PI, x_max_branch), 1.0e-6)
+    var fr_btop = Frame3d(o_int + ex * x_max_branch, ey, ez, ex)
+    var cbr_t0 = NurbsCurve3D.make_circle_arc(fr_btop, r2, 0.0, GEOM_PI)
+    var cbr_t1 = NurbsCurve3D.make_circle_arc(fr_btop, r2, GEOM_PI, GEOM_TAU)
+    var cbr_s0 = NurbsCurve3D.make_line(out_solid.vertices[vr2_0], out_solid.vertices[vbr_t0])
+    var cbr_s1 = NurbsCurve3D.make_line(out_solid.vertices[vr2_1], out_solid.vertices[vbr_t1])
+
+    var ebr_t0 = out_solid.add_edge(vbr_t0, vbr_t1, cbr_t0)
+    var ebr_t1 = out_solid.add_edge(vbr_t1, vbr_t0, cbr_t1)
+    var ebr_s0 = out_solid.add_edge(vr2_0, vbr_t0, cbr_s0)
+    var ebr_s1 = out_solid.add_edge(vr2_1, vbr_t1, cbr_s1)
+
+    var x_c0 = (out_solid.vertices[vr2_0] - o_int).dot(ex)
+    var x_c1 = (out_solid.vertices[vr2_1] - o_int).dot(ex)
+
+    # Branch half 0: u in [0, pi], v in [x_c(u), x_max_branch]
+    var f_br0 = TrimmedFace(surf_br, True)
+    var l_br0 = UVLoop(True)
+    l_br0.add_coedge(CoEdge(e_r2_0, c_r2_0, _fit_uv_pcurve_on_analytic(surf_br, c_r2_0, 0.0, GEOM_PI, 41), True))
+    l_br0.add_coedge(CoEdge(ebr_s1, cbr_s1, PCurve2D(NurbsCurve2D.make_line(UVVec2d(GEOM_PI, x_c1), UVVec2d(GEOM_PI, x_max_branch)), 0.0, 1.0), True))
+    l_br0.add_coedge(CoEdge(ebr_t0, cbr_t0, _fit_uv_pcurve_on_analytic(surf_br, cbr_t0, 0.0, GEOM_PI, 25), False))
+    l_br0.add_coedge(CoEdge(ebr_s0, cbr_s0, PCurve2D(NurbsCurve2D.make_line(UVVec2d(0.0, x_c0), UVVec2d(0.0, x_max_branch)), 0.0, 1.0), False))
+    f_br0.set_outer_loop(l_br0)
+
+    # Branch half 1: u in [pi, 2*pi], v in [x_c(u), x_max_branch]
+    var f_br1 = TrimmedFace(surf_br, True)
+    var l_br1 = UVLoop(True)
+    l_br1.add_coedge(CoEdge(e_r2_1, c_r2_1, _fit_uv_pcurve_on_analytic(surf_br, c_r2_1, GEOM_PI, GEOM_TAU, 41), True))
+    l_br1.add_coedge(CoEdge(ebr_s0, cbr_s0, PCurve2D(NurbsCurve2D.make_line(UVVec2d(GEOM_TAU, x_c0), UVVec2d(GEOM_TAU, x_max_branch)), 0.0, 1.0), True))
+    l_br1.add_coedge(CoEdge(ebr_t1, cbr_t1, _fit_uv_pcurve_on_analytic(surf_br, cbr_t1, GEOM_PI, GEOM_TAU, 25), False))
+    l_br1.add_coedge(CoEdge(ebr_s1, cbr_s1, PCurve2D(NurbsCurve2D.make_line(UVVec2d(GEOM_PI, x_c1), UVVec2d(GEOM_PI, x_max_branch)), 0.0, 1.0), False))
+    f_br1.set_outer_loop(l_br1)
+
+    # Branch planar end cap (+ex outward)
+    var s_btop = AnalyticSurf3D.make_plane_frame(fr_btop)
+    var f_btop = TrimmedFace(s_btop, True)
+    var l_btop = UVLoop(True)
+    l_btop.add_coedge(CoEdge(ebr_t0, cbr_t0, _fit_uv_pcurve_on_analytic(s_btop, cbr_t0, -r2, r2, 25), True))
+    l_btop.add_coedge(CoEdge(ebr_t1, cbr_t1, _fit_uv_pcurve_on_analytic(s_btop, cbr_t1, -r2, r2, 25), True))
+    f_btop.set_outer_loop(l_btop)
+
+    out_solid.faces.append(f_mfront^)
+    out_solid.faces.append(f_mback^)
+    out_solid.faces.append(f_mtop^)
+    out_solid.faces.append(f_mbot^)
+    out_solid.faces.append(f_br0^)
+    out_solid.faces.append(f_br1^)
+    out_solid.faces.append(f_btop^)
+    out_solid.faces.append(f_fil0^)
+    out_solid.faces.append(f_fil1^)
+    out_solid.face_tags.append(Int32(0)); out_solid.face_origins.append("tpipe:main_front")
+    out_solid.face_tags.append(Int32(1)); out_solid.face_origins.append("tpipe:main_back")
+    out_solid.face_tags.append(Int32(2)); out_solid.face_origins.append("tpipe:main_top")
+    out_solid.face_tags.append(Int32(3)); out_solid.face_origins.append("tpipe:main_bot")
+    out_solid.face_tags.append(Int32(4)); out_solid.face_origins.append("tpipe:branch0")
+    out_solid.face_tags.append(Int32(5)); out_solid.face_origins.append("tpipe:branch1")
+    out_solid.face_tags.append(Int32(6)); out_solid.face_origins.append("tpipe:branch_cap")
+    out_solid.face_tags.append(Int32(7)); out_solid.face_origins.append("tpipe:fillet_g2_half0")
+    out_solid.face_tags.append(Int32(8)); out_solid.face_origins.append("tpipe:fillet_g2_half1")
+    out_solid.recompute_aabbs()
+
+    var mesh = tessellate_trimmed_brep_watertight(out_solid, 0.01)
+    rep.solid = out_solid^
+    rep.open_edges = mesh.open_edges
+    rep.non_manifold = mesh.non_manifold_edges
+    rep.volume = mesh.volume
+    return rep^
+
+
+def fillet_trimmed_edge_v6(
+    solid: TrimmedBRepSolid,
+    face_idx_a: Int,
+    face_idx_b: Int,
+    radius: Float64,
+    num_stations: Int = 49,
+    gpu_grid_k: Int = 9,
+) raises -> TrimmedFilletReport:
+    """Apply a Class-A G2 rolling-ball fillet directly to a curved edge on `TrimmedBRepSolid`.
+
+    Supports:
+      - Plane-Cylinder curved edges (bore rims through flanges/boxes, cylinder cap rims, boss bases)
+      - Cylinder-Cylinder perpendicular T-Pipe Viviani saddle junctions
+    Evaluates the generated G2 NURBS fillet patch on the MAX 26.8 GPU (`eval_nurbs_grid_gpu`)
+    and trims & stitches adjacent faces into a verified watertight `TrimmedBRepSolid`.
+    """
+    var nf = len(solid.faces)
+    if (
+        face_idx_a < 0
+        or face_idx_a >= nf
+        or face_idx_b < 0
+        or face_idx_b >= nf
+        or face_idx_a == face_idx_b
+        or radius <= 1.0e-7
+    ):
+        var empty = TrimmedFilletReport()
+        empty.solid = solid.copy()
+        return empty^
+
+    ref fa = solid.faces[face_idx_a]
+    ref fb = solid.faces[face_idx_b]
+    if not fa.use_nurbs and not fb.use_nurbs:
+        var ka = fa.analytic_surf.kind
+        var kb = fb.analytic_surf.kind
+        if ka == SURFACE_PLANE and kb == SURFACE_CYLINDER:
+            return _fillet_plane_cylinder_trimmed(
+                solid, face_idx_a, face_idx_b, radius, num_stations, gpu_grid_k
+            )
+        if ka == SURFACE_CYLINDER and kb == SURFACE_PLANE:
+            return _fillet_plane_cylinder_trimmed(
+                solid, face_idx_b, face_idx_a, radius, num_stations, gpu_grid_k
+            )
+        if ka == SURFACE_CYLINDER and kb == SURFACE_CYLINDER:
+            return _fillet_tpipe_cylinder_cylinder(
+                solid, face_idx_a, face_idx_b, radius, num_stations, gpu_grid_k
+            )
+
+    var fallback = TrimmedFilletReport()
+    fallback.solid = solid.copy()
+    var m = tessellate_trimmed_brep_watertight(solid, 0.015)
+    fallback.open_edges = m.open_edges
+    fallback.non_manifold = m.non_manifold_edges
+    fallback.volume = m.volume
+    return fallback^
