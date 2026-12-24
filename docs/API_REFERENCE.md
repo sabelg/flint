@@ -7,13 +7,13 @@
 | Metric | Count |
 | --- | ---: |
 | Subpackages (`src/flint/*`) | 33 |
-| Mojo Modules (`.mojo`) | 884 |
-| Documented Modules | 882 / 884 (99.8%) |
-| Public `struct` Types | 2769 |
+| Mojo Modules (`.mojo`) | 891 |
+| Documented Modules | 889 / 891 (99.8%) |
+| Public `struct` Types | 2806 |
 | Public `trait` Interfaces | 28 |
-| Public Top-Level `def` Functions | 6044 |
-| Public Struct/Trait Methods | 12298 |
-| Public `comptime` Constants | 9252 |
+| Public Top-Level `def` Functions | 6095 |
+| Public Struct/Trait Methods | 12327 |
+| Public `comptime` Constants | 9314 |
 
 ## Subpackage Index
 
@@ -39,7 +39,7 @@
 | [`flint.net`](#package-flintnet) | 23 | 100.0% | 131 | 5 | 125 | 389 | Flint v5 Networking, Deterministic GGPO Rollback & Snapshot Replication (`flint.net`). |
 | [`flint.physics`](#package-flintphysics) | 36 | 100.0% | 167 | 0 | 206 | 282 | 6-DOF Aerospace, Variable-Geometry Mecha Flight & SIMD8 ZEM-APN Missile Swarm (`aero6dof.mojo`, v4). |
 | [`flint.platform`](#package-flintplatform) | 27 | 100.0% | 126 | 2 | 456 | 1423 | Radeon shader assembler and compute command builder. |
-| [`flint.procedural`](#package-flintprocedural) | 79 | 100.0% | 292 | 1 | 586 | 352 | Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.proced... |
+| [`flint.procedural`](#package-flintprocedural) | 86 | 100.0% | 329 | 1 | 637 | 414 | Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.proced... |
 | [`flint.render`](#package-flintrender) | 134 | 100.0% | 356 | 3 | 1300 | 1877 | Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`). |
 | [`flint.scene`](#package-flintscene) | 5 | 100.0% | 35 | 1 | 18 | 21 | `flint.scene` — Flint v5 Transform Hierarchy, Nested Prefabs & `.flscn`/`.flscnb` Scene Graph. |
 | [`flint.sketch`](#package-flintsketch) | 37 | 100.0% | 41 | 1 | 152 | 62 | `flint.sketch` — High-Level Creative 3D Scene & Sketch API (`Stage3D`, `StageMaterial`, `scatter`, `mat_*`). |
@@ -2729,7 +2729,7 @@ Pure-Mojo XKB (`xkb_keymap` text v1) & X11 keysym-to-UTF-8 translator (`flint.pl
 
 Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.procedural`).
 
-**Stats:** 79 modules (100.0% documented), 292 structs, 1 traits, 586 functions, 352 comptimes.
+**Stats:** 86 modules (100.0% documented), 329 structs, 1 traits, 637 functions, 414 comptimes.
 
 ### `flint.procedural` ([`src/flint/procedural/__init__.mojo`](../src/flint/procedural/__init__.mojo))
 Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.procedural`).
@@ -2791,11 +2791,23 @@ Convex Half-Space CSG Brush Whitebox Level Builder & Invariant Auditor (`flint.p
 - **Structs (9):** `BrushPlane` (1m), `BrushSolid` (4m), `LevelEntity`, `BrushLevel` (14m), `LevelVoxelGrid` (5m), `LeakAuditResult`, `NavFlankAuditResult`, `SightlineCoverAuditResult`, `BrushAuditOverlaySummary`
 - **Functions (11):** `compile_brush_to_mesh`, `compile_level_meshes_by_material`, `make_box_brush`, `rasterize_level_voxels`, `audit_level_leaks`, `audit_navigation_and_flanks`, `raycast_level_brushes`, `audit_sightlines_and_cover`, `brush_subtract`, `import_quake_map_brushes`, `audit_brush_sightline_and_clearance`
 
+### `flint.procedural.cad_car_studio_render` ([`src/flint/procedural/cad_car_studio_render.mojo`](../src/flint/procedural/cad_car_studio_render.mojo))
+Track 3 — Full 1,100-Part Ferrari GT B-Rep Assembly Benchmark + Zero-Blender Automotive PBR & Studio BVH Ray-Traced Renderer (`flint.procedural.cad_car_studio_render`).
+- **Structs (7):** `AutoMaterialSpec`, `CarPartTemplate`, `CarPartInstance`, `BroadphaseBenchReport`, `CarAssembly1100`, `AutoPbrTextureBank`, `StudioRenderReport`
+- **Functions (8):** `build_automotive_materials`, `run_car_1100_broadphase_benchmark`, `build_full_car_1100_assembly`, `export_car_assembly_step_ap242`, `export_car_assembly_glb`, `bake_automotive_pbr_bank`, `render_car_corner_studio_png`, `render_automotive_studio_v6`
+- **Comptimes (31):** `MAT_ROSSO_CORSA`, `MAT_BREMBO_RED`, `MAT_CARBON_ROTOR`, `MAT_CARBON_TWILL`, `MAT_TIRE_RUBBER`, `MAT_FORGED_ALLOY`, `MAT_CHROME_BADGE`, `MAT_SMOKED_GLASS`, `MAT_ALCANTARA`, `MAT_TITANIUM_EXHAUST`, `TPL_TIRE_TORUS`, `TPL_RIM_FLANGE`, `TPL_WHEEL_HUB`, `TPL_WHEEL_SPOKE`, `TPL_BRAKE_ROTOR`, `TPL_BREMBO_CALIPER`, `TPL_COILOVER_SPRING`, `TPL_DAMPER_CYL`, `TPL_CONTROL_ARM`, `TPL_BALL_JOINT`, `TPL_LUG_BOLT`, `TPL_NURBS_PANEL`, `TPL_ENGINE_CYL`, `TPL_EXHAUST_PIPE`, `TPL_CARBON_BLADE`, `TPL_BRACKET_FASTENER`, `CAR_WHEELBASE_M`, `CAR_TRACK_M`, `CAR_AXLE_HALF_X`, `CAR_TRACK_HALF_Y`, `CAR_WHEEL_CENTER_Z`
+
 ### `flint.procedural.cad_dsl_gpu` ([`src/flint/procedural/cad_dsl_gpu.mojo`](../src/flint/procedural/cad_dsl_gpu.mojo))
 Flint Forma123 — Pure-Mojo 1.3 Parametric B-Rep, Pipe-CAD & MAX 26.8 GPU Craftsmanship Lint (`flint.procedural.cad_dsl_gpu`).
 - **Structs (5):** `Curve1D` (7m), `Sketch2D` (4m), `PartBounds`, `FormaPart` (1m), `CraftLintReport`
 - **Functions (13):** `extrude_sketch`, `solid_bounds`, `pipe_translate`, `pipe_on`, `pipe_align_x`, `select_faces`, `lint_part`, `preset_steel_flange`, `preset_build123d_bracket`, `preset_revolved_pulley`, `preset_hex_nut`, `compute_contact_graph_gpu`, `slice_mesh_triangles_gpu`
 - **Comptimes (8):** `FP`, `IP`, `CAD_GPU_BLK`, `CAD_PI`, `CONTACT_INTERSECTING`, `CONTACT_TOUCHING`, `CONTACT_NEAR_GAP`, `CONTACT_DISJOINT`
+
+### `flint.procedural.cad_joints` ([`src/flint/procedural/cad_joints.mojo`](../src/flint/procedural/cad_joints.mojo))
+Kinematic Assembly Motion Joints, Closed-Loop LM-IK & Sweep Collision Auditor (`flint.procedural.cad_joints`).
+- **Structs (6):** `JointTransform` (4m), `KinematicLink` (2m), `LoopClosureConstraint`, `KinematicSolveReport`, `SweepAuditReport`, `KinematicAssembly` (6m)
+- **Functions (11):** `apply_se3_vector`, `apply_se3_point`, `compose_se3`, `inverse_se3`, `rodrigues_transform`, `exp_so3_transform`, `build_double_wishbone_suspension_v6`, `suspension_wheel_travel_m`, `suspension_camber_deg`, `suspension_damper_compression_m`, `build_gear_rack_train_v6`
+- **Comptimes (6):** `JOINT_RIGID`, `JOINT_REVOLUTE`, `JOINT_SLIDER`, `JOINT_CYLINDRICAL`, `JOINT_BALL`, `JOINT_GEAR`
 
 ### `flint.procedural.cad_kit` ([`src/flint/procedural/cad_kit.mojo`](../src/flint/procedural/cad_kit.mojo))
 Parametric 3D Mechanical CAD & Cutaway Primitives (`flint.procedural.cad_kit`).
@@ -2807,9 +2819,20 @@ MAX 26.8 GPU CAD Accelerator (`flint.procedural.cad_nurbs_gpu`).
 - **Functions (7):** `eval_nurbs_grid_gpu`, `broadphase_aabb_pairs_gpu`, `pack_rolling_ball_plane_plane`, `pack_rolling_ball_plane_cylinder`, `march_rolling_ball_gpu`, `orient3d_exact_f64`, `orient3d_exact_batch_gpu`
 - **Comptimes (10):** `FP32`, `FP64`, `IP32`, `CAD_NURBS_BLK`, `ROLLING_BALL_STATIONS`, `ROLLING_BALL_STRIDE`, `ROLLING_BALL_OUT_STRIDE`, `ROLLING_BALL_PLANE_PLANE`, `ROLLING_BALL_PLANE_CYLINDER`, `SHEWCHUK_SPLITTER`
 
+### `flint.procedural.cad_text_brep` ([`src/flint/procedural/cad_text_brep.mojo`](../src/flint/procedural/cad_text_brep.mojo))
+Arbitrary TrueType/OpenType (`.ttf`/`.otf`) Curved-Surface 3D B-Rep Lettering & Badges (`flint.procedural.cad_text_brep`).
+- **Structs (1):** `TextBRepResult`
+- **Functions (4):** `ttf_text_to_brep_flat_v6`, `emboss_ttf_text_on_nurbs_v6`, `emboss_ttf_text_on_cylinder_v6`, `find_system_ttf_fonts`
+
 ### `flint.procedural.cad_v6_cli` ([`src/flint/procedural/cad_v6_cli.mojo`](../src/flint/procedural/cad_v6_cli.mojo))
 Flint v6 Native CAD CLI Dispatcher & Unified Verification Library (`flint.procedural.cad_v6_cli`).
 - **Functions (3):** `cad_v6_supported_commands`, `run_cad_v6_command`, `run_cad_v6_cli`
+
+### `flint.procedural.cadfit_gpu` ([`src/flint/procedural/cadfit_gpu.mojo`](../src/flint/procedural/cadfit_gpu.mojo))
+MIT CADFit (ICML 2026) on Pure Mojo 1.3 + MAX 26.8 GPU (`flint.procedural.cadfit_gpu`).
+- **Structs (5):** `CadFitOp` (6m), `CadFitProgram` (2m), `CadFitTargetGrid`, `CadFitBatchEvalResult`, `CadFitResult`
+- **Functions (14):** `parse_stl_triangles`, `export_triangles_binary_stl`, `export_triangles_ascii_stl`, `voxelize_triangles`, `triangles_from_trimmed_brep`, `voxelize_trimmed_brep`, `eval_cadfit_program_sdf`, `eval_cadfit_batch_cpu`, `eval_cadfit_batch_gpu`, `compile_cadfit_program_brep`, `synthesize_forma_pipe_code`, `synthesize_build123d_code`, `synthesize_cadquery_code`, `cadfit_reconstruct_v6`
+- **Comptimes (17):** `FP32`, `IP32`, `CADFIT_RES`, `CADFIT_SLICE`, `CADFIT_VOXELS`, `CADFIT_PACKED_WORDS`, `CADFIT_OP_BOX`, `CADFIT_OP_CYL`, `CADFIT_OP_CUT_CYL`, `CADFIT_OP_CUT_BOX`, `CADFIT_OP_REVOLVE`, `CADFIT_REVOLVE_STEPPED`, `CADFIT_REVOLVE_GROOVED`, `CADFIT_OP_STRIDE`, `CADFIT_MAX_OPS`, `CADFIT_PROG_FLOATS`, `CADFIT_GPU_BLK`
 
 ### `flint.procedural.city_building` ([`src/flint/procedural/city_building.mojo`](../src/flint/procedural/city_building.mojo))
 Native articulated city building compiler. Builds semantic meshes and glTF joint animation.
@@ -2820,6 +2843,11 @@ Native articulated city building compiler. Builds semantic meshes and glTF joint
 - **Structs (1):** `SkinnedMeshData`
 - **Functions (3):** `build_subd_cyber_enforcer_rigged_v3`, `build_subd_cyber_enforcer_rigged`, `build_articulated_crowd_pose_bank`
 - **Comptimes (1):** `ENFORCER_BONE_COUNT`
+
+### `flint.procedural.drawing_pdf` ([`src/flint/procedural/drawing_pdf.mojo`](../src/flint/procedural/drawing_pdf.mojo))
+SVG 2D Sketch Importer & Pure-Mojo Vector PDF 1.4 Engineering Drawing Pack (`flint.procedural.drawing_pdf`).
+- **Structs (5):** `SvgIsland2D`, `SvgSketch2D`, `SvgExtrudeResult`, `HoleCallout`, `DrawingPdfResult`
+- **Functions (3):** `svg_import_sketch_v6`, `svg_extrude_solid_v6`, `export_drawing_pdf_v6`
 
 ### `flint.procedural.dxf` ([`src/flint/procedural/dxf.mojo`](../src/flint/procedural/dxf.mojo))
 Pure-Mojo ASCII DXF Parser, Writer & DXF-to-BRep 3D Extruder (`flint.procedural.dxf`).
@@ -2847,8 +2875,8 @@ Solid-Level Chained G2 Rolling-Ball Fillet, Industrial Manufacturing Ops & Param
 
 ### `flint.procedural.fillet_rolling_ball` ([`src/flint/procedural/fillet_rolling_ball.mojo`](../src/flint/procedural/fillet_rolling_ball.mojo))
 Class-A Rolling-Ball Fillet Kernel (`flint.procedural.fillet_rolling_ball`).
-- **Structs (10):** `SurfaceEvalD2` (1m), `FilletSurface` (9m), `RadiusLaw` (6m), `SpineEval`, `SpineCurve` (4m), `RollingBallStation`, `RollingBallResult`, `ContinuityReport`, `TrimmedFilletReport`, `DraftSolidResult`
-- **Functions (11):** `march_rolling_ball_fillet`, `nurbs_eval_d2`, `build_fillet_g1_nurbs`, `build_fillet_g2_nurbs`, `measure_continuity_g0_g1_g2`, `fillet_trimmed_edge_v6`, `fillet_trimmed_edge_chain_v6`, `fillet_trimmed_edge_variable_v6`, `fillet_trimmed_corner_unequal_v6`, `fillet_trimmed_curved_corner_v6`, `draft_trimmed_solid_v6`
+- **Structs (11):** `SurfaceEvalD2` (1m), `FilletSurface` (9m), `RadiusLaw` (6m), `SpineEval`, `SpineCurve` (4m), `RollingBallStation`, `RollingBallResult`, `ContinuityReport`, `TrimmedFilletReport`, `DraftSolidResult`, `RadiusStation`
+- **Functions (12):** `march_rolling_ball_fillet`, `nurbs_eval_d2`, `build_fillet_g1_nurbs`, `build_fillet_g2_nurbs`, `measure_continuity_g0_g1_g2`, `fillet_trimmed_edge_v6`, `fillet_trimmed_edge_chain_v6`, `fillet_trimmed_edge_variable_v6`, `fillet_trimmed_corner_unequal_v6`, `fillet_trimmed_curved_corner_v6`, `draft_trimmed_solid_v6`, `fillet_trimmed_edge_multistation_v6`
 - **Comptimes (14):** `FILLET_SURF_PLANE`, `FILLET_SURF_CYLINDER`, `FILLET_SURF_SPHERE`, `FILLET_SURF_BILINEAR`, `FILLET_SURF_BICUBIC`, `FILLET_SURF_CONE`, `LAW_CONSTANT`, `LAW_LINEAR`, `LAW_SCURVE_HERMITE`, `LAW_CHORD_WIDTH`, `SPINE_LINE`, `SPINE_CIRCLE_ARC`, `SPINE_CUBIC_BEZIER`, `FilletSolidResult`
 
 ### `flint.procedural.floorplan` ([`src/flint/procedural/floorplan.mojo`](../src/flint/procedural/floorplan.mojo))
@@ -2873,6 +2901,11 @@ Botanical Branching Trees, `512x512` Alpha-Cutout Sprig Atlases, Bark & Understo
 - **Structs (3):** `BiomePreset`, `PlantInstance`, `ForestSuccessionResult`
 - **Functions (5):** `biome_preset_names`, `biome_preset_by_name`, `simulate_forest_succession`, `simulate_competitive_succession_on_heightfield`, `classify_forest_lods`
 - **Comptimes (7):** `ROLE_CLIMAX`, `ROLE_RIPARIAN`, `ROLE_PIONEER`, `ROLE_UNDERSTORY`, `PLANT_LOD_IMPOSTOR`, `PLANT_LOD_DISSOLVE`, `PLANT_LOD_MESH`
+
+### `flint.procedural.format_3mf` ([`src/flint/procedural/format_3mf.mojo`](../src/flint/procedural/format_3mf.mojo))
+Flint Multi-Part / Multi-Color `.3mf` Slicer Format (`flint.procedural.format_3mf`).
+- **Structs (4):** `ThreeMfMaterial`, `ThreeMfMesh`, `ThreeMfBuildItem` (3m), `ThreeMfModel` (3m)
+- **Functions (4):** `trimmed_solid_to_3mf_mesh`, `sheet_metal_to_3mf_mesh`, `export_3mf_v6`, `import_3mf_v6`
 
 ### `flint.procedural.gcs_solver` ([`src/flint/procedural/gcs_solver.mojo`](../src/flint/procedural/gcs_solver.mojo))
 Pure-Mojo 1.3 2D Sketch & 3D Assembly Mate Geometric Constraint Solver (`flint.procedural.gcs_solver`).
@@ -3066,6 +3099,12 @@ Analytic SDF Surface-Sculpting & Coating Operators (`flint.procedural.sdf_sculpt
 High-level Pure-Mojo procedural geometry, spline/profile generators, and sculpting ops (`flint.procedural.shapes`).
 - **Functions (22):** `box`, `sphere`, `icosahedron`, `cylinder`, `cone`, `torus`, `torus_knot`, `capsule`, `disc`, `grid`, `lathe`, `extrude`, `tube`, `tube_var`, `heightfield`, `displace`, `twist`, `bend`, `taper`, `merge`, `recompute_normals`, `subdivide`
 - **Comptimes (3):** `HeightFn`, `TubeRadiusFn`, `DisplaceFn`
+
+### `flint.procedural.sheet_metal` ([`src/flint/procedural/sheet_metal.mojo`](../src/flint/procedural/sheet_metal.mojo))
+Flint Parametric Sheet Metal Engine — K-Factor Bend Math, Continuous Fold 3D Watertight Builder & Flat Pattern DXF (`flint.procedural.sheet_metal`).
+- **Structs (8):** `SheetMetalSpec`, `SheetFlange`, `SheetHole`, `SheetMetalPart` (3m), `SheetMetal3DResult`, `BendLine2D`, `HoleCircle2D`, `FlatPattern2D`
+- **Functions (6):** `bend_allowance_mm`, `outside_setback_mm`, `bend_deduction_mm`, `build_sheet_metal_3d_v6`, `unfold_sheet_metal_flat_v6`, `export_flat_pattern_dxf`
+- **Comptimes (8):** `SM_PI`, `SM_TAU`, `SM_DEG2RAD`, `SM_HOLE_SEGS`, `EDGE_POS_Y`, `EDGE_NEG_Y`, `EDGE_POS_X`, `EDGE_NEG_X`
 
 ### `flint.procedural.ssi_solver` ([`src/flint/procedural/ssi_solver.mojo`](../src/flint/procedural/ssi_solver.mojo))
 Pure-Mojo 1.3 Analytic & General NURBS Surface-Surface Intersection (SSI) Solver (`flint.procedural.ssi_solver`).

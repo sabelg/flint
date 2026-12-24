@@ -243,7 +243,11 @@ from flint.audio.speech import (
     SPEECH_PRIO_NORMAL,
     SPEECH_PRIO_HIGH,
     SPEECH_PRIO_CRITICAL,
+    SPEECH_ROUTE_ATSPI2,
     SPEECH_ROUTE_FORMANT,
+    SPEECH_ROUTE_NSACCESSIBILITY,
+    SPEECH_ROUTE_UIA,
+    _SPEECH_IS_WINDOWS,
     _build_dbus_hello_frame,
     _build_atspi2_announcement_frame,
     _dbus_hex_uid,
@@ -6606,10 +6610,20 @@ def test_v12b_macos_hidraw_speech_motionkit_switch_and_safearea() raises:
     assert_true(utt_id > 0)
     # Same focus on next frame deduplicates (no spam)
     assert_equal(narrate_ui_focus(sq_def, ui_ctx, role="button"), 0)
-    # Polling with allow_atspi2=True gracefully falls back to FormantTTS when AT-SPI2/D-Bus is absent
+    # Only the offline fallback returns PCM. A native announcement has no clip.
     var pol = sq_def.poll_and_sync(is_audio_playing=False)
     assert_true(pol[0])
-    assert_true(pol[1].valid or sq_def.queue.last_route() == SPEECH_ROUTE_FORMANT)
+    var route = sq_def.queue.last_route()
+    assert_equal(pol[1].valid, route == SPEECH_ROUTE_FORMANT)
+    if not pol[1].valid:
+        comptime if CompilationTarget.is_linux():
+            assert_equal(route, SPEECH_ROUTE_ATSPI2)
+        elif CompilationTarget.is_macos():
+            assert_equal(route, SPEECH_ROUTE_NSACCESSIBILITY)
+        elif _SPEECH_IS_WINDOWS:
+            assert_equal(route, SPEECH_ROUTE_UIA)
+        else:
+            raise Error("Expected offline speech on a platform without native announcements")
     ui_ctx.end_frame()
 
     # 5. MotionKit `is_settled()`, disabled/popup gating & `glass_any_unsettled` idle-sleep scheduling

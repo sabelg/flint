@@ -830,9 +830,10 @@ jobs:
           print(_ed25519_public_key(seed).hex())
           PYKEY
           )
+          # The publisher looks up the prebuilt host by its underscored project slug.
           pixi run mojo build -D "FLINT_EMBEDDED_PLUGIN_PUBKEY=$pubkey" --target-accelerator apple-m1 /tmp/flint-macos-studio-game/src/main.mojo \
             -I src -I /tmp/flint-macos-studio-game/src -I /tmp/flint-macos-studio-game/.flint/packages \
-            -O1 --fp-mode contract=off --Werror -o /tmp/flint-macos-studio-game/build/macos/flint-macos-studio-game
+            -O1 --fp-mode contract=off --Werror -o /tmp/flint-macos-studio-game/build/macos/flint_macos_studio_game
           python3 tools/flint_cli.py publish macos --project /tmp/flint-macos-studio-game --out /tmp/flint-macos-studio-pub --json
           APP_BIN="$(find /tmp/flint-macos-studio-pub -path '*.app/Contents/MacOS/*' -type f | head -n 1)"
           test -x "$APP_BIN"
