@@ -370,13 +370,10 @@ fi
 
 # ---------------------------------------------------------------------------
 # 2. --Werror builds. `flint.sh build` writes the build stamp, skips up-to-date binaries and uses the
-#    gate's flags (-I src -I tests -O3 --fp-mode contract=off --Werror). The v5 suites dominate, so
-#    they get the parallel slots; the small targets build alongside them in one serial chain.
+#    gate's flags (-I src -I tests -O3 --fp-mode contract=off --Werror). Each group uses the requested compile budget
+#    and finishes before the next starts, including on memory-constrained hosted runners.
 # ---------------------------------------------------------------------------
 build_fail=0
-pid_v5=""
-pid_core=""
-pid_studio=""
 if [[ "$pr_fast" -eq 1 && "${_full_rb:-0}" == "0" ]]; then
     stamp "Building impacted PR-fast core, v5 & studio suites in parallel (--Werror, ${jobs} jobs)"
     (
@@ -462,12 +459,11 @@ if [[ "$pr_fast" -eq 1 && "${_full_rb:-0}" == "0" ]]; then
     ) > "$LOG_DIR/build_pr_fast.log" 2>&1 || { build_fail=1; stamp "FAIL build pr-fast (see build/ci-logs/build_pr_fast.log)"; }
 elif [[ "$studio" -ne 2 ]]; then
     stamp "Building test binaries (--Werror, ${jobs} parallel v5 jobs)"
-    bash tools/flint.sh build v5 -j "$jobs" > "$LOG_DIR/build_v5.log" 2>&1 &
-    pid_v5=$!
+    bash tools/flint.sh build v5 -j "$jobs" > "$LOG_DIR/build_v5.log" 2>&1 || { build_fail=1; stamp "FAIL build v5 (see build/ci-logs/build_v5.log)"; }
     (
-        bash tools/flint.sh build unit -j 3 &&
+        bash tools/flint.sh build unit -j "$jobs" &&
         bash tools/flint.sh build e2e &&
-        bash tools/flint.sh build cycles -j 2 &&
+        bash tools/flint.sh build cycles -j "$jobs" &&
         bash tools/flint.sh build sketch_host &&
         bash tools/flint.sh build sketch_01 &&
         {
@@ -487,18 +483,13 @@ elif [[ "$studio" -ne 2 ]]; then
                 bash tools/flint.sh compile-one "$_vsrc" "${ROOT}/build/v5/${_vbase}" "-O1" "" || exit 1
             done
         }
-    ) > "$LOG_DIR/build_core.log" 2>&1 &
-    pid_core=$!
+    ) > "$LOG_DIR/build_core.log" 2>&1 || { build_fail=1; stamp "FAIL build unit/e2e/cycles (see build/ci-logs/build_core.log)"; }
 fi
 if [[ "$studio" -ne 0 && ! ( "$pr_fast" -eq 1 && "${_full_rb:-0}" == "0" ) ]]; then
     # Each Studio suite imports the whole editor; -O1 keeps them to a few minutes each.
     stamp "Building Studio suites (--Werror, -O1)"
-    FLINT_STUDIO_TEST_OPT=-O1 bash tools/flint.sh test studio --build-only > "$LOG_DIR/build_studio.log" 2>&1 &
-    pid_studio=$!
+    FLINT_STUDIO_TEST_OPT=-O1 bash tools/flint.sh test studio --build-only > "$LOG_DIR/build_studio.log" 2>&1 || { build_fail=1; stamp "FAIL build studio (see build/ci-logs/build_studio.log)"; }
 fi
-[[ -z "$pid_v5" ]] || wait "$pid_v5" || { build_fail=1; stamp "FAIL build v5 (see build/ci-logs/build_v5.log)"; }
-[[ -z "$pid_core" ]] || wait "$pid_core" || { build_fail=1; stamp "FAIL build unit/e2e/cycles (see build/ci-logs/build_core.log)"; }
-[[ -z "$pid_studio" ]] || wait "$pid_studio" || { build_fail=1; stamp "FAIL build studio (see build/ci-logs/build_studio.log)"; }
 if [[ "$build_fail" -ne 0 ]]; then
     grep -hE 'error|warning' "$LOG_DIR"/build_*.log | head -n 60
     exit 1

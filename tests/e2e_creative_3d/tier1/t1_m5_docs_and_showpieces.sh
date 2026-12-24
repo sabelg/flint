@@ -180,7 +180,7 @@ test_case_showpieces_compile_strict_werror() {
         out_bin="${TMPD}/bin/${stem}"
         clog="${TMPD}/${stem}.compile.log"
         rc=0
-        timeout -k 5 180 "$MOJO_BIN" build -I "${ROOT}/src" "$opt" --fp-mode contract=off --Werror \
+        timeout -k 5 "${FLINT_CREATIVE_COMPILE_TIMEOUT:-180}" "$MOJO_BIN" build -I "${ROOT}/src" "$opt" --fp-mode contract=off --Werror \
             "$f" -o "$out_bin" >"$clog" 2>&1 || rc=$?
         if [[ "$rc" -ne 0 || ! -x "$out_bin" ]]; then
             record_case_fail "m5_showpieces_compile_strict_werror" "${base} failed --Werror compile (rc=${rc}): $(tail -n 8 "$clog" | tr '\n' ' ')"

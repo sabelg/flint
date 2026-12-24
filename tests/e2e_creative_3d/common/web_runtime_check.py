@@ -123,13 +123,13 @@ class DevTools:
         self.session = None
         self.resource_urls = set()
 
-    def call(self, method, **params):
+    def call(self, method, *, response_timeout=20, **params):
         self.seq += 1
         request = {"id": self.seq, "method": method, "params": params}
         if self.session:
             request["sessionId"] = self.session
         self.requests.write(json.dumps(request).encode() + b"\0")
-        deadline = time.monotonic() + 20
+        deadline = time.monotonic() + response_timeout
         while True:
             while b"\0" not in self.buffer:
                 remaining = deadline - time.monotonic()
@@ -152,8 +152,8 @@ class DevTools:
                     raise RuntimeError((method, msg["error"]))
                 return msg["result"]
 
-    def evaluate(self, expression):
-        result = self.call("Runtime.evaluate", expression=expression, returnByValue=True, awaitPromise=True)
+    def evaluate(self, expression, *, response_timeout=20):
+        result = self.call("Runtime.evaluate", expression=expression, returnByValue=True, awaitPromise=True, response_timeout=response_timeout)
         if "exceptionDetails" in result:
             raise RuntimeError(result["exceptionDetails"])
         return result["result"].get("value")

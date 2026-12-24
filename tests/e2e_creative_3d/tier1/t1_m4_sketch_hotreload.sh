@@ -194,10 +194,17 @@ test_case_flint_sh_sketch_cli_compiles_guest_so() {
     cat >"$art" <<'MOJO'
 from flint.assets.mesh_builder import MeshBuilder
 from flint.core.math import Vec3
+from flint.platform.os import list_directory, read_bytes, write_bytes
 from flint.sketch import Stage3D, StageMaterial
 
 
 def main():
+    # Single-shot CLI runs remove their guest as soon as the host exits.
+    # Save the loaded guest from this isolated project for the ELF check below.
+    for entry in list_directory("build/sketch"):
+        if entry.startswith("art_") and entry.endswith(".so"):
+            var image = read_bytes("build/sketch/" + entry)
+            _ = write_bytes("observed-guest.so", image)
     var stage = Stage3D("CLI Hot Sketch", width=320, height=180, mood="golden_hour", headless=True)
     var mb = MeshBuilder()
     mb.add_beveled_box(Vec3(), Vec3(0.6, 0.6, 0.6), bevel=0.05)
@@ -223,14 +230,9 @@ MOJO
         return
     fi
 
-    local so_path=""
-    local -a search_dirs=("${TMPD}/sketch_cli")
-    if [[ -d "${ROOT}/build" ]]; then
-        search_dirs+=("${ROOT}/build")
-    fi
-    so_path="$(find "${search_dirs[@]}" -maxdepth 4 -type f -name '*.so' -newer "$art" -size +0c 2>/dev/null | head -n 1 || true)"
-    if [[ -z "$so_path" ]]; then
-        record_case_fail "m4_flint_sh_sketch_cli_compiles_guest_so" "no fresh .so artifact generated in ${TMPD}/sketch_cli or ${ROOT}/build"
+    local so_path="${TMPD}/sketch_cli/observed-guest.so"
+    if [[ ! -s "$so_path" ]]; then
+        record_case_fail "m4_flint_sh_sketch_cli_compiles_guest_so" "running guest did not save its library"
         return
     fi
 

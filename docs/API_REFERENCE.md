@@ -9,11 +9,11 @@
 | Subpackages (`src/flint/*`) | 33 |
 | Mojo Modules (`.mojo`) | 884 |
 | Documented Modules | 882 / 884 (99.8%) |
-| Public `struct` Types | 2759 |
+| Public `struct` Types | 2769 |
 | Public `trait` Interfaces | 28 |
-| Public Top-Level `def` Functions | 6028 |
+| Public Top-Level `def` Functions | 6044 |
 | Public Struct/Trait Methods | 12298 |
-| Public `comptime` Constants | 9251 |
+| Public `comptime` Constants | 9252 |
 
 ## Subpackage Index
 
@@ -39,7 +39,7 @@
 | [`flint.net`](#package-flintnet) | 23 | 100.0% | 131 | 5 | 125 | 389 | Flint v5 Networking, Deterministic GGPO Rollback & Snapshot Replication (`flint.net`). |
 | [`flint.physics`](#package-flintphysics) | 36 | 100.0% | 167 | 0 | 206 | 282 | 6-DOF Aerospace, Variable-Geometry Mecha Flight & SIMD8 ZEM-APN Missile Swarm (`aero6dof.mojo`, v4). |
 | [`flint.platform`](#package-flintplatform) | 27 | 100.0% | 126 | 2 | 456 | 1423 | Radeon shader assembler and compute command builder. |
-| [`flint.procedural`](#package-flintprocedural) | 79 | 100.0% | 282 | 1 | 570 | 351 | Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.proced... |
+| [`flint.procedural`](#package-flintprocedural) | 79 | 100.0% | 292 | 1 | 586 | 352 | Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.proced... |
 | [`flint.render`](#package-flintrender) | 134 | 100.0% | 356 | 3 | 1300 | 1877 | Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`). |
 | [`flint.scene`](#package-flintscene) | 5 | 100.0% | 35 | 1 | 18 | 21 | `flint.scene` — Flint v5 Transform Hierarchy, Nested Prefabs & `.flscn`/`.flscnb` Scene Graph. |
 | [`flint.sketch`](#package-flintsketch) | 37 | 100.0% | 41 | 1 | 152 | 62 | `flint.sketch` — High-Level Creative 3D Scene & Sketch API (`Stage3D`, `StageMaterial`, `scatter`, `mat_*`). |
@@ -2729,7 +2729,7 @@ Pure-Mojo XKB (`xkb_keymap` text v1) & X11 keysym-to-UTF-8 translator (`flint.pl
 
 Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.procedural`).
 
-**Stats:** 79 modules (100.0% documented), 282 structs, 1 traits, 570 functions, 351 comptimes.
+**Stats:** 79 modules (100.0% documented), 292 structs, 1 traits, 586 functions, 352 comptimes.
 
 ### `flint.procedural` ([`src/flint/procedural/__init__.mojo`](../src/flint/procedural/__init__.mojo))
 Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.procedural`).
@@ -2767,8 +2767,8 @@ Parametric B-Rep Assemblies & Transactional History (`flint.procedural.brep_asse
 
 ### `flint.procedural.brep_boolean_v6` ([`src/flint/procedural/brep_boolean_v6.mojo`](../src/flint/procedural/brep_boolean_v6.mojo))
 Unified Curved B-Rep Boolean & Watertight Trimmed-NURBS CDT Mesher (`flint.procedural.brep_boolean_v6`).
-- **Structs (7):** `FaceAABB` (1m), `TopoCurveEdge`, `BoolBooleanReport`, `WatertightMeshReport`, `TrimmedBRepSolid` (4m), `SolidShellInfo`, `ProfileSeg2D` (2m)
-- **Functions (23):** `make_trimmed_box`, `make_trimmed_cylinder`, `make_trimmed_sphere`, `make_trimmed_nurbs_slab`, `make_rotation_matrix_euler`, `make_rotation_matrix_axis_angle`, `transform_trimmed_solid`, `translate_trimmed_solid`, `rotate_trimmed_solid`, `make_trimmed_cone`, `make_trimmed_torus`, `make_trimmed_extrude`, `make_trimmed_extrude_profile`, `make_trimmed_revolve`, `make_trimmed_loft`, `compute_bishop_rmf_frames`, `make_trimmed_sweep`, `make_trimmed_sweep_pipe`, `make_trimmed_pipe_helix`, `tessellate_trimmed_brep_watertight`, `analyze_trimmed_solid_shells`, `classify_face_vs_solid_gpu`, `brep_boolean_curved`
+- **Structs (9):** `FaceAABB` (1m), `TopoCurveEdge`, `BoolBooleanReport`, `WatertightMeshReport`, `TrimmedBRepSolid` (4m), `SolidShellInfo`, `ProfileSeg2D` (2m), `CellSolidV6`, `CellsBuilderResult`
+- **Functions (29):** `make_trimmed_box`, `make_trimmed_cylinder`, `make_trimmed_sphere`, `make_trimmed_nurbs_slab`, `make_rotation_matrix_euler`, `make_rotation_matrix_axis_angle`, `transform_trimmed_solid`, `translate_trimmed_solid`, `rotate_trimmed_solid`, `make_trimmed_cone`, `make_trimmed_torus`, `make_trimmed_extrude`, `make_trimmed_extrude_profile`, `make_trimmed_revolve`, `make_trimmed_loft`, `compute_bishop_rmf_frames`, `make_trimmed_sweep`, `make_trimmed_sweep_pipe`, `make_trimmed_pipe_helix`, `tessellate_trimmed_brep_watertight`, `analyze_trimmed_solid_shells`, `classify_face_vs_solid_gpu`, `brep_boolean_curved`, `brep_cells_builder_v6`, `cells_select_by_mask`, `cells_select_union`, `cells_select_intersection`, `cells_select_xor`, `cells_total_volume`
 - **Comptimes (7):** `BOOL_UNION`, `BOOL_SUBTRACT`, `BOOL_INTERSECT`, `CLASS_OUT`, `CLASS_IN`, `CLASS_ON_SAME`, `CLASS_ON_OPP`
 
 ### `flint.procedural.brep_predicates` ([`src/flint/procedural/brep_predicates.mojo`](../src/flint/procedural/brep_predicates.mojo))
@@ -2847,9 +2847,9 @@ Solid-Level Chained G2 Rolling-Ball Fillet, Industrial Manufacturing Ops & Param
 
 ### `flint.procedural.fillet_rolling_ball` ([`src/flint/procedural/fillet_rolling_ball.mojo`](../src/flint/procedural/fillet_rolling_ball.mojo))
 Class-A Rolling-Ball Fillet Kernel (`flint.procedural.fillet_rolling_ball`).
-- **Structs (9):** `SurfaceEvalD2` (1m), `FilletSurface` (9m), `RadiusLaw` (6m), `SpineEval`, `SpineCurve` (4m), `RollingBallStation`, `RollingBallResult`, `ContinuityReport`, `TrimmedFilletReport`
-- **Functions (7):** `march_rolling_ball_fillet`, `nurbs_eval_d2`, `build_fillet_g1_nurbs`, `build_fillet_g2_nurbs`, `measure_continuity_g0_g1_g2`, `fillet_trimmed_edge_v6`, `fillet_trimmed_edge_chain_v6`
-- **Comptimes (13):** `FILLET_SURF_PLANE`, `FILLET_SURF_CYLINDER`, `FILLET_SURF_SPHERE`, `FILLET_SURF_BILINEAR`, `FILLET_SURF_BICUBIC`, `FILLET_SURF_CONE`, `LAW_CONSTANT`, `LAW_LINEAR`, `LAW_SCURVE_HERMITE`, `LAW_CHORD_WIDTH`, `SPINE_LINE`, `SPINE_CIRCLE_ARC`, `SPINE_CUBIC_BEZIER`
+- **Structs (10):** `SurfaceEvalD2` (1m), `FilletSurface` (9m), `RadiusLaw` (6m), `SpineEval`, `SpineCurve` (4m), `RollingBallStation`, `RollingBallResult`, `ContinuityReport`, `TrimmedFilletReport`, `DraftSolidResult`
+- **Functions (11):** `march_rolling_ball_fillet`, `nurbs_eval_d2`, `build_fillet_g1_nurbs`, `build_fillet_g2_nurbs`, `measure_continuity_g0_g1_g2`, `fillet_trimmed_edge_v6`, `fillet_trimmed_edge_chain_v6`, `fillet_trimmed_edge_variable_v6`, `fillet_trimmed_corner_unequal_v6`, `fillet_trimmed_curved_corner_v6`, `draft_trimmed_solid_v6`
+- **Comptimes (14):** `FILLET_SURF_PLANE`, `FILLET_SURF_CYLINDER`, `FILLET_SURF_SPHERE`, `FILLET_SURF_BILINEAR`, `FILLET_SURF_BICUBIC`, `FILLET_SURF_CONE`, `LAW_CONSTANT`, `LAW_LINEAR`, `LAW_SCURVE_HERMITE`, `LAW_CHORD_WIDTH`, `SPINE_LINE`, `SPINE_CIRCLE_ARC`, `SPINE_CUBIC_BEZIER`, `FilletSolidResult`
 
 ### `flint.procedural.floorplan` ([`src/flint/procedural/floorplan.mojo`](../src/flint/procedural/floorplan.mojo))
 Clean-Room Parametric 2D Floorplan, Area-Balance, 3-Tier CAD Validator & 3D Greybox Engine (`flint.procedural.floorplan`).
@@ -2899,14 +2899,14 @@ Seeded Wave Function Collapse & Split-Grammar Architectural Settlement Generator
 
 ### `flint.procedural.gregory_blend` ([`src/flint/procedural/gregory_blend.mojo`](../src/flint/procedural/gregory_blend.mojo))
 Gregory Vertex Blends, Spherical Corners, Charrot-Gregory S-Patches & Exact Thick Shelling (`flint.procedural.gregory_blend`).
-- **Structs (5):** `Vec2d` (2m), `SphericalCornerResult` (2m), `GregoryPatch` (3m), `CharrotGregoryPatch` (7m), `TrimmedShellReport`
-- **Functions (7):** `solve_spherical_three_corner`, `build_gregory_g1_patch`, `measure_gregory_boundary_g1_deg`, `brep_shell_thick`, `offset_analytic_surface_3d`, `offset_nurbs_surface`, `shell_trimmed_solid_v6`
+- **Structs (6):** `Vec2d` (2m), `SphericalCornerResult` (2m), `GregoryPatch` (3m), `CharrotGregoryPatch` (7m), `TrimmedShellReport`, `PlateFillResult`
+- **Functions (8):** `solve_spherical_three_corner`, `build_gregory_g1_patch`, `measure_gregory_boundary_g1_deg`, `brep_shell_thick`, `offset_analytic_surface_3d`, `offset_nurbs_surface`, `shell_trimmed_solid_v6`, `fill_n_sided_plate_energy_v6`
 - **Comptimes (20):** `GP_P00`, `GP_P10`, `GP_P20`, `GP_P30`, `GP_P01`, `GP_P02`, `GP_P03`, `GP_P31`, `GP_P32`, `GP_P33`, `GP_P13`, `GP_P23`, `GP_P11_U`, `GP_P11_V`, `GP_P21_U`, `GP_P21_V`, `GP_P12_U`, `GP_P12_V`, `GP_P22_U`, `GP_P22_V`
 
 ### `flint.procedural.hlr_shapefix` ([`src/flint/procedural/hlr_shapefix.mojo`](../src/flint/procedural/hlr_shapefix.mojo))
 Exact Analytical HLR Blueprints, B-Rep ShapeFix Healing & Commercial STEP Compatibility (`flint.procedural.hlr_shapefix`).
-- **Structs (19):** `HlrSegment2D`, `HlrProjection`, `ShapeFixReport`, `CommercialStepEllipse`, `CommercialStepRevolution`, `CommercialStepLinearExtrusion`, `CommercialStepBRepWithVoids`, `CommercialStepOpenShell`, `CommercialStepMappedInstance`, `CommercialStepRationalSurface`, `CommercialStepShapeRep`, `CommercialStepPCurve`, `CommercialStepSurfaceCurve`, `CommercialStepAssemblyLink`, `CommercialStepStyledItem`, `CommercialStepReport` (1m), `CommercialStepAssemblyBody`, `CommercialStepAssembly`, `CurvedHlrResult`
-- **Functions (9):** `make_hlr_hollow_plate`, `make_hlr_sample_box`, `make_hlr_sample_cylinder`, `compute_hlr_projection`, `export_hlr_svg`, `shapefix_heal_solid`, `import_commercial_step_v6`, `import_commercial_step_assembly_v6`, `compute_curved_hlr_v6`
+- **Structs (25):** `HlrSegment2D`, `HlrProjection`, `ShapeFixReport`, `CommercialStepEllipse`, `CommercialStepRevolution`, `CommercialStepLinearExtrusion`, `CommercialStepBRepWithVoids`, `CommercialStepOpenShell`, `CommercialStepMappedInstance`, `CommercialStepRationalSurface`, `CommercialStepShapeRep`, `CommercialStepPCurve`, `CommercialStepSurfaceCurve`, `CommercialStepAssemblyLink`, `CommercialStepStyledItem`, `CommercialStepReport` (1m), `CommercialStepAssemblyBody`, `CommercialStepAssembly`, `CurvedHlrResult`, `SvgBezierStats`, `StepPmiDatum`, `StepPmiDimension`, `StepPmiTolerance`, `StepPmiReport`, `IgesImportResult`
+- **Functions (13):** `make_hlr_hollow_plate`, `make_hlr_sample_box`, `make_hlr_sample_cylinder`, `compute_hlr_projection`, `export_hlr_svg`, `shapefix_heal_solid`, `import_commercial_step_v6`, `import_commercial_step_assembly_v6`, `compute_curved_hlr_v6`, `hlr_project_trimmed_solid`, `hlr_curved_export_svg_bezier`, `step_import_pmi_v6`, `iges_import_v6`
 - **Comptimes (6):** `HLR_VISIBLE`, `HLR_HIDDEN`, `HLR_EDGE_CREASE`, `HLR_EDGE_SILHOUETTE`, `HLR_EDGE_BOUNDARY`, `HlrResult`
 
 ### `flint.procedural.isosurface` ([`src/flint/procedural/isosurface.mojo`](../src/flint/procedural/isosurface.mojo))
@@ -3070,7 +3070,7 @@ High-level Pure-Mojo procedural geometry, spline/profile generators, and sculpti
 ### `flint.procedural.ssi_solver` ([`src/flint/procedural/ssi_solver.mojo`](../src/flint/procedural/ssi_solver.mojo))
 Pure-Mojo 1.3 Analytic & General NURBS Surface-Surface Intersection (SSI) Solver (`flint.procedural.ssi_solver`).
 - **Structs (3):** `SSICurve3D` (1m), `SSIResult`, `DupinTangencyResult`
-- **Functions (9):** `solve_2x2`, `solve_3x3`, `solve_4x4`, `intersect_cone_cone_coincident`, `intersect_torus_torus_coincident`, `intersect_analytic_surfaces`, `normal_cones_loop_free`, `dupin_tangency_branches`, `intersect_nurbs_surfaces`
+- **Functions (10):** `solve_2x2`, `solve_3x3`, `solve_4x4`, `intersect_parallel_cylinders_tangent`, `intersect_cone_cone_coincident`, `intersect_torus_torus_coincident`, `intersect_analytic_surfaces`, `normal_cones_loop_free`, `dupin_tangency_branches`, `intersect_nurbs_surfaces`
 - **Comptimes (6):** `SSI_CURVE_LINE`, `SSI_CURVE_CIRCLE`, `SSI_CURVE_ELLIPSE`, `SSI_CURVE_PARABOLA`, `SSI_CURVE_HYPERBOLA`, `SSI_CURVE_NURBS`
 
 ### `flint.procedural.step_ap242` ([`src/flint/procedural/step_ap242.mojo`](../src/flint/procedural/step_ap242.mojo))
