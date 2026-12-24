@@ -210,7 +210,7 @@
       <div class="brand">
         <span class="brand-dot"></span>
         <span>Flint Forma123</span>
-        <span class="pill-tag" id="wasm-size-pill">48.4 KiB WASM</span>
+        <span class="pill-tag" id="wasm-size-pill">57.9 KiB WASM</span>
       </div>
 
       <div class="nav-tabs">
@@ -232,6 +232,8 @@
           <option value="7">08 · Trimmed NURBS + SSI</option>
           <option value="8">09 · Custom AST Script (Live)</option>
           <option value="9">10 · T-Pipe Saddle + RMF Sweep (B-Rep)</option>
+          <option value="10">11 · Sheet-Metal K-Factor Unfold (0→90°)</option>
+          <option value="11">12 · Kinematic Suspension &amp; Caliper</option>
         </select>
         <button id="btn-upload-step" style="border-color:rgba(52,211,153,0.45);color:var(--accent-2);">Import .STEP</button>
         <input id="step-file-input" type="file" accept=".step,.stp,.STEP,.STP" hidden />
@@ -338,9 +340,13 @@
         <div class="btn-row-5" style="margin-top:8px;">
           <button id="btn-exp-glb">GLB</button>
           <button id="btn-exp-step">STEP</button>
-          <button id="btn-exp-stl">STL</button>
-          <button id="btn-exp-obj">OBJ</button>
+          <button id="btn-exp-3mf" style="border-color:rgba(52,211,153,0.45);color:var(--accent-2);">3MF</button>
+          <button id="btn-exp-pdf" style="border-color:rgba(56,189,248,0.45);color:var(--accent);">PDF</button>
           <button id="btn-exp-svg">SVG</button>
+        </div>
+        <div class="btn-row" style="margin-top:5px;">
+          <button id="btn-exp-stl">Export .STL</button>
+          <button id="btn-exp-obj">Export .OBJ</button>
         </div>
       </div>
     </aside>
@@ -505,8 +511,8 @@
               <tbody>
                 <tr>
                   <td style="color:var(--accent-2);font-weight:700;">Flint Forma123 v6 (Mojo 1.3 + MAX 26.8)</td>
-                  <td>Dual Pipe + build123d + 2D GCS + G2 T-Pipe + RMF Sweep + FeatureTree + STEP</td>
-                  <td style="color:var(--accent-2);font-weight:700;">48.4 KiB WASM (~20× smaller)</td>
+                  <td>Dual Pipe + build123d + 2D GCS + Sheet Metal + Kinematic Joints + STEP/IGES/3MF/PDF</td>
+                  <td style="color:var(--accent-2);font-weight:700;">57.9 KiB WASM (~17× smaller)</td>
                   <td>4 MAX GPU Kernels + WebGPU 4× MSAA Quad + Picking/Ruler/Explode + GLB/AP242/STL/OBJ/HLR SVG</td>
                 </tr>
                 <tr>
@@ -536,7 +542,7 @@
 
     <footer>
       <span id="status-bar">Ready.</span>
-      <span id="footer-wasm-meta" style="flex-shrink:0;">Mojo 1.3 WASM (48.4 KiB) · WebGPU 4× MSAA · AP242 · Zero External JS</span>
+      <span id="footer-wasm-meta" style="flex-shrink:0;">Mojo 1.3 WASM (57.9 KiB) · WebGPU 4× MSAA · AP242 · 3MF · PDF · Zero External JS</span>
     </footer>
   </div>
 

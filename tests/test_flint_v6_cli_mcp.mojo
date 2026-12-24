@@ -37,7 +37,7 @@ def _assert_cmd_ok(cmd: String, json_out: String) raises:
 
 def test_cad_v6_cli_all_subcommands() raises:
     var cmds = cad_v6_supported_commands()
-    assert_equal(len(cmds), 20)
+    assert_equal(len(cmds), 23)
 
     # 1. info (all 14 v6 CAD modules)
     var info_json = run_cad_v6_command("info")
@@ -222,7 +222,26 @@ def test_cad_v6_cli_all_subcommands() raises:
     assert_true('"errors": 1' in ip_missing)
     print("[PASS] iges-pmi-demo (missing file) ->", ip_missing)
 
-    # 21. Unknown command fails cleanly
+    # 21. sheet-metal-demo (K-factor 4-wall U-enclosure + flat-pattern DXF)
+    var sm_json = run_cad_v6_command("sheet-metal-demo")
+    _assert_cmd_ok("sheet-metal-demo", sm_json)
+    assert_true('"open_edges": 0' in sm_json)
+    assert_true('"bends": 4' in sm_json)
+    assert_true('"holes": 3' in sm_json)
+
+    # 22. export-3mf-demo (multi-part/multi-color/instanced .3mf PKZIP round-trip)
+    var mf_json = run_cad_v6_command("export-3mf-demo")
+    _assert_cmd_ok("export-3mf-demo", mf_json)
+    assert_true('"materials": 2' in mf_json)
+    assert_true('"items": 3' in mf_json)
+
+    # 23. joints-pdf-demo (double-wishbone kinematic sweep + vector PDF 1.4 drawing)
+    var jp_json = run_cad_v6_command("joints-pdf-demo")
+    _assert_cmd_ok("joints-pdf-demo", jp_json)
+    assert_true('"collisions": 0' in jp_json)
+    assert_true('"pdf_holes": 2' in jp_json)
+
+    # 24. Unknown command fails cleanly
     var bad_json = run_cad_v6_command("nonexistent-subcmd")
     assert_true('"ok": false' in bad_json)
     assert_true('"errors": 1' in bad_json)

@@ -675,7 +675,7 @@ def _build_preset(mut s: Forma123State):
                 _push_edge(s, sx0, sy0, sz0, sx1, sy1, sz1, 1.0, 0.82, 0.18, 1.0)
         s.euler_genus = 1 if fstep >= 3 else 0
 
-    else:
+    elif ds == 9:
         # Preset 9: Exact Curved T-Pipe Viviani Saddle + G2 Rolling-Ball Fillet Collar + Bishop RMF S-Bend Pipe
         var r1 = Float32(0.76) * p0
         var h1 = Float32(2.35) * p1
@@ -769,6 +769,213 @@ def _build_preset(mut s: Forma123State):
                     )
             _add_prism_annulus(s, -sw_dx, y_sw0 + sw_h, y_sw0 + sw_h + Float32(0.16), 0.0, r_tb * Float32(1.45), r_tb * Float32(0.72), 24, 0.03, 0.76, 0.80, 0.88, 0.94, 0.20, 3)
         s.euler_genus = 2 if fstep >= 2 else 1
+
+    elif ds == 10:
+        # Preset 10 (11 in UI): Parametric Sheet-Metal K-Factor Enclosure with Live Fold (0 deg -> 90 deg)!
+        var bw = Float32(2.20) * p0
+        var bd = Float32(1.50) * p0
+        var fl = Float32(0.76) * p1
+        var th = Float32(0.055)
+        var r_in = Float32(0.085)
+        var k_fac = Float32(0.42)
+        var fold_t = max(Float32(0.0), min(Float32(1.0), (p2 - Float32(0.4)) / Float32(0.8)))
+        var ang = fold_t * CAD_PI * Float32(0.5)
+        var bsegs = max(4, min(10, Int(p3)))
+        # Base plate with 4 mounting holes & glowing bend lines (Step 1)
+        _add_box(s, 0.0, th * Float32(0.5), 0.0, bw, th, bd, 0.68, 0.76, 0.86, 0.92, 0.22, 0)
+        var hx = bw * Float32(0.5); var hz = bd * Float32(0.5)
+        # Glowing cyan K-factor bend centerlines along all 4 edges
+        _push_edge(s, -hx, th + 0.008, hz, hx, th + 0.008, hz, 0.14, 0.92, 0.98, 0.95)
+        _push_edge(s, -hx, th + 0.008, -hz, hx, th + 0.008, -hz, 0.14, 0.92, 0.98, 0.95)
+        _push_edge(s, hx, th + 0.008, -hz, hx, th + 0.008, hz, 0.14, 0.92, 0.98, 0.95)
+        _push_edge(s, -hx, th + 0.008, -hz, -hx, th + 0.008, hz, 0.14, 0.92, 0.98, 0.95)
+        # Step 2: Front (+Z) & Back (-Z) bent flanges with exact neutral-axis K-factor arc!
+        if fstep >= 2:
+            var r_out = r_in + th
+            var r_n = r_in + k_fac * th
+            var arc_len = (CAD_PI * Float32(0.5) - ang) * r_n
+            for side in range(2):
+                var sgn = Float32(1.0) if side == 0 else Float32(-1.0)
+                var z_hinge = sgn * hz
+                var cy_c = th + r_in
+                var x0 = -hx + Float32(0.08); var x1 = hx - Float32(0.08)
+                var nz_end = z_hinge; var ny_end = th
+                if ang > Float32(0.02):
+                    for ib in range(bsegs):
+                        var a0 = ang * Float32(ib) / Float32(bsegs)
+                        var a1 = ang * Float32(ib + 1) / Float32(bsegs)
+                        var io_z0 = z_hinge + sgn * r_out * sin(a0); var io_y0 = cy_c - r_out * cos(a0)
+                        var io_z1 = z_hinge + sgn * r_out * sin(a1); var io_y1 = cy_c - r_out * cos(a1)
+                        var ii_z0 = z_hinge + sgn * r_in * sin(a0);  var ii_y0 = cy_c - r_in * cos(a0)
+                        var ii_z1 = z_hinge + sgn * r_in * sin(a1);  var ii_y1 = cy_c - r_in * cos(a1)
+                        if side == 0:
+                            _add_quad(s, x0, io_y0, io_z0, x1, io_y0, io_z0, x1, io_y1, io_z1, x0, io_y1, io_z1, 0.24, 0.72, 0.86, 0.90, 0.20, 1)
+                            _add_quad(s, x1, ii_y0, ii_z0, x0, ii_y0, ii_z0, x0, ii_y1, ii_z1, x1, ii_y1, ii_z1, 0.54, 0.66, 0.78, 0.88, 0.24, 1)
+                        else:
+                            _add_quad(s, x1, io_y0, io_z0, x0, io_y0, io_z0, x0, io_y1, io_z1, x1, io_y1, io_z1, 0.24, 0.72, 0.86, 0.90, 0.20, 1)
+                            _add_quad(s, x0, ii_y0, ii_z0, x1, ii_y0, ii_z0, x1, ii_y1, ii_z1, x0, ii_y1, ii_z1, 0.54, 0.66, 0.78, 0.88, 0.24, 1)
+                    nz_end = z_hinge + sgn * r_in * sin(ang)
+                    ny_end = cy_c - r_in * cos(ang)
+                var dz = sgn * cos(ang); var dy = sin(ang)
+                var nz_o = -sgn * sin(ang); var ny_o = cos(ang)
+                var l_eff = fl + arc_len
+                var pz0 = nz_end; var py0 = ny_end
+                var pz1 = pz0 + dz * l_eff; var py1 = py0 + dy * l_eff
+                var oz0 = pz0 - nz_o * th; var oy0 = py0 - ny_o * th
+                var oz1 = pz1 - nz_o * th; var oy1 = py1 - ny_o * th
+                if side == 0:
+                    _add_quad(s, x0, oy0, oz0, x1, oy0, oz0, x1, oy1, oz1, x0, oy1, oz1, 0.64, 0.74, 0.86, 0.92, 0.22, 1)
+                    _add_quad(s, x1, py0, pz0, x0, py0, pz0, x0, py1, pz1, x1, py1, pz1, 0.56, 0.68, 0.80, 0.90, 0.24, 1)
+                    _add_quad(s, x0, oy1, oz1, x1, oy1, oz1, x1, py1, pz1, x0, py1, pz1, 0.76, 0.84, 0.92, 0.94, 0.18, 1)
+                    _add_quad(s, x1, oy0, oz0, x1, py0, pz0, x1, py1, pz1, x1, oy1, oz1, 0.64, 0.74, 0.86, 0.92, 0.22, 1)
+                    _add_quad(s, x0, py0, pz0, x0, oy0, oz0, x0, oy1, oz1, x0, py1, pz1, 0.64, 0.74, 0.86, 0.92, 0.22, 1)
+                else:
+                    _add_quad(s, x1, oy0, oz0, x0, oy0, oz0, x0, oy1, oz1, x1, oy1, oz1, 0.64, 0.74, 0.86, 0.92, 0.22, 1)
+                    _add_quad(s, x0, py0, pz0, x1, py0, pz0, x1, py1, pz1, x0, py1, pz1, 0.56, 0.68, 0.80, 0.90, 0.24, 1)
+                    _add_quad(s, x1, oy1, oz1, x0, oy1, oz1, x0, py1, pz1, x1, py1, pz1, 0.76, 0.84, 0.92, 0.94, 0.18, 1)
+                    _add_quad(s, x0, oy0, oz0, x0, py0, pz0, x0, py1, pz1, x0, oy1, oz1, 0.64, 0.74, 0.86, 0.92, 0.22, 1)
+                    _add_quad(s, x1, py0, pz0, x1, oy0, oz0, x1, oy1, oz1, x1, py1, pz1, 0.64, 0.74, 0.86, 0.92, 0.22, 1)
+                _push_edge(s, x0, oy1, oz1, x1, oy1, oz1, 0.08, 0.14, 0.22, 0.65)
+        # Step 3: Left (-X) & Right (+X) bent side flanges with corner reliefs!
+        if fstep >= 3:
+            var r_out = r_in + th
+            var r_n = r_in + k_fac * th
+            var arc_len = (CAD_PI * Float32(0.5) - ang) * r_n
+            for side in range(2):
+                var sgn = Float32(1.0) if side == 0 else Float32(-1.0)
+                var x_hinge = sgn * hx
+                var cy_c = th + r_in
+                var z0 = -hz + Float32(0.10); var z1 = hz - Float32(0.10)
+                var nx_end = x_hinge; var ny_end = th
+                if ang > Float32(0.02):
+                    for ib in range(bsegs):
+                        var a0 = ang * Float32(ib) / Float32(bsegs)
+                        var a1 = ang * Float32(ib + 1) / Float32(bsegs)
+                        var io_x0 = x_hinge + sgn * r_out * sin(a0); var io_y0 = cy_c - r_out * cos(a0)
+                        var io_x1 = x_hinge + sgn * r_out * sin(a1); var io_y1 = cy_c - r_out * cos(a1)
+                        var ii_x0 = x_hinge + sgn * r_in * sin(a0);  var ii_y0 = cy_c - r_in * cos(a0)
+                        var ii_x1 = x_hinge + sgn * r_in * sin(a1);  var ii_y1 = cy_c - r_in * cos(a1)
+                        if side == 0:
+                            _add_quad(s, io_x0, io_y0, z1, io_x0, io_y0, z0, io_x1, io_y1, z0, io_x1, io_y1, z1, 0.24, 0.72, 0.86, 0.90, 0.20, 2)
+                            _add_quad(s, ii_x0, ii_y0, z0, ii_x0, ii_y0, z1, ii_x1, ii_y1, z1, ii_x1, ii_y1, z0, 0.54, 0.66, 0.78, 0.88, 0.24, 2)
+                        else:
+                            _add_quad(s, io_x0, io_y0, z0, io_x0, io_y0, z1, io_x1, io_y1, z1, io_x1, io_y1, z0, 0.24, 0.72, 0.86, 0.90, 0.20, 2)
+                            _add_quad(s, ii_x0, ii_y0, z1, ii_x0, ii_y0, z0, ii_x1, ii_y1, z0, ii_x1, ii_y1, z1, 0.54, 0.66, 0.78, 0.88, 0.24, 2)
+                    nx_end = x_hinge + sgn * r_in * sin(ang)
+                    ny_end = cy_c - r_in * cos(ang)
+                var dx = sgn * cos(ang); var dy = sin(ang)
+                var nx_o = -sgn * sin(ang); var ny_o = cos(ang)
+                var l_eff = fl * Float32(0.88) + arc_len
+                var px0 = nx_end; var py0 = ny_end
+                var px1 = px0 + dx * l_eff; var py1 = py0 + dy * l_eff
+                var ox0 = px0 - nx_o * th; var oy0 = py0 - ny_o * th
+                var ox1 = px1 - nx_o * th; var oy1 = py1 - ny_o * th
+                if side == 0:
+                    _add_quad(s, ox0, oy0, z1, ox0, oy0, z0, ox1, oy1, z0, ox1, oy1, z1, 0.78, 0.62, 0.30, 0.92, 0.22, 2)
+                    _add_quad(s, px0, py0, z0, px0, py0, z1, px1, py1, z1, px1, py1, z0, 0.68, 0.54, 0.26, 0.90, 0.24, 2)
+                    _add_quad(s, ox1, oy1, z1, ox1, oy1, z0, px1, py1, z0, px1, py1, z1, 0.88, 0.72, 0.36, 0.94, 0.18, 2)
+                    _add_quad(s, ox0, oy0, z0, px0, py0, z0, px1, py1, z0, ox1, oy1, z0, 0.78, 0.62, 0.30, 0.92, 0.22, 2)
+                    _add_quad(s, px0, py0, z1, ox0, oy0, z1, ox1, oy1, z1, px1, py1, z1, 0.78, 0.62, 0.30, 0.92, 0.22, 2)
+                else:
+                    _add_quad(s, ox0, oy0, z0, ox0, oy0, z1, ox1, oy1, z1, ox1, oy1, z0, 0.78, 0.62, 0.30, 0.92, 0.22, 2)
+                    _add_quad(s, px0, py0, z1, px0, py0, z0, px1, py1, z0, px1, py1, z1, 0.68, 0.54, 0.26, 0.90, 0.24, 2)
+                    _add_quad(s, ox1, oy1, z0, ox1, oy1, z1, px1, py1, z1, px1, py1, z0, 0.88, 0.72, 0.36, 0.94, 0.18, 2)
+                    _add_quad(s, ox0, oy0, z1, px0, py0, z1, px1, py1, z1, ox1, oy1, z1, 0.78, 0.62, 0.30, 0.92, 0.22, 2)
+                    _add_quad(s, px0, py0, z0, ox0, oy0, z0, ox1, oy1, z0, px1, py1, z0, 0.78, 0.62, 0.30, 0.92, 0.22, 2)
+        # Step 4: Four precision brass PEM standoffs mounted on base plate
+        if fstep >= 4:
+            for ix in range(2):
+                for iz in range(2):
+                    var sx_p = (Float32(-0.68) if ix == 0 else Float32(0.68)) * hx
+                    var sz_p = (Float32(-0.62) if iz == 0 else Float32(0.62)) * hz
+                    _add_prism_annulus(s, sx_p, th + gap_m, th + gap_m + Float32(0.24), sz_p, Float32(0.10), Float32(0.05), 14, 0.01, 0.90, 0.70, 0.28, 0.94, 0.18, 3)
+        s.euler_genus = 4 if fstep >= 4 else 0
+
+    else:
+        # Preset 11 (12 in UI): Kinematic Double-Wishbone Car Suspension & Brake Corner (Live Wheel Travel!)
+        var r_rot = Float32(0.88) * p0
+        var arm_l = Float32(1.45) * p1
+        # Map p2 (0.4..1.3) to exact jounce/rebound wheel travel (-0.42..+0.42 world = -42..+42 mm scaled)
+        var trav_t = max(Float32(-1.0), min(Float32(1.0), (p2 - Float32(0.85)) / Float32(0.45)))
+        var q_lo = trav_t * Float32(0.32)   # lower control arm revolute angle (rad)
+        var q_hi = trav_t * Float32(0.37)   # shorter upper control arm -> realistic negative camber gain!
+        var l_lo = arm_l
+        var l_hi = arm_l * Float32(0.76)
+        var x_ch = -Float32(0.85) * p1
+        var y_lo0 = Float32(0.45); var y_hi0 = Float32(1.38)
+        var x_lo1 = x_ch + l_lo * cos(q_lo); var y_lo1 = y_lo0 + l_lo * sin(q_lo)
+        var x_hi1 = x_ch + Float32(0.22) * p1 + l_hi * cos(q_hi); var y_hi1 = y_hi0 + l_hi * sin(q_hi)
+        var x_hub = Float32(0.5) * (x_lo1 + x_hi1) + Float32(0.26)
+        var y_hub = Float32(0.5) * (y_lo1 + y_hi1)
+
+        # Step 1: Chassis Subframe Rail + Articulated Lower & Upper Wishbone A-Arms
+        _add_box(s, x_ch - Float32(0.18), Float32(0.92), 0.0, Float32(0.36), Float32(1.24), Float32(1.20), 0.28, 0.34, 0.44, 0.86, 0.30, 0)
+        # Helper inline bars for A-arm wishbone tubes (lower front/rear + upper front/rear)
+        for ia in range(4):
+            var is_up = ia >= 2
+            var z_piv = Float32(0.46) if (ia % 2 == 0) else Float32(-0.46)
+            var ax0 = (x_ch + Float32(0.22) * p1) if is_up else x_ch
+            var ay0 = y_hi0 if is_up else y_lo0
+            var ax1 = x_hi1 if is_up else x_lo1
+            var ay1 = y_hi1 if is_up else y_lo1
+            var br = Float32(0.055)
+            # Swept 4-sided structural wishbone strut from chassis pivot to ball joint
+            var dz_b = -z_piv; var dx_b = ax1 - ax0; var dy_b = ay1 - ay0
+            var bl = max(Float32(0.05), sqrt(dx_b * dx_b + dy_b * dy_b + dz_b * dz_b))
+            var nx_b = -dy_b / bl * br; var ny_b = dx_b / bl * br
+            var cr = Float32(0.64) if is_up else Float32(0.76)
+            var cg = Float32(0.74) if is_up else Float32(0.80)
+            var cb = Float32(0.86) if is_up else Float32(0.88)
+            _add_quad(s, ax0 - nx_b, ay0 - ny_b, z_piv + br, ax1 - nx_b, ay1 - ny_b, br, ax1 + nx_b, ay1 + ny_b, br, ax0 + nx_b, ay0 + ny_b, z_piv + br, cr, cg, cb, 0.92, 0.20, 1)
+            _add_quad(s, ax1 - nx_b, ay1 - ny_b, -br, ax0 - nx_b, ay0 - ny_b, z_piv - br, ax0 + nx_b, ay0 + ny_b, z_piv - br, ax1 + nx_b, ay1 + ny_b, -br, cr, cg, cb, 0.92, 0.20, 1)
+            _add_quad(s, ax0 + nx_b, ay0 + ny_b, z_piv + br, ax1 + nx_b, ay1 + ny_b, br, ax1 + nx_b, ay1 + ny_b, -br, ax0 + nx_b, ay0 + ny_b, z_piv - br, cr, cg, cb, 0.92, 0.20, 1)
+            _add_quad(s, ax1 - nx_b, ay1 - ny_b, br, ax0 - nx_b, ay0 - ny_b, z_piv + br, ax0 - nx_b, ay0 - ny_b, z_piv - br, ax1 - nx_b, ay1 - ny_b, -br, cr, cg, cb, 0.92, 0.20, 1)
+            _push_edge(s, ax0, ay0, z_piv, ax1, ay1, 0.0, 0.18, 0.92, 0.98, 0.90)
+
+        # Step 2: Upright Knuckle + Compressing Helical Coilover Spring & Damper (Slider Joint!)
+        if fstep >= 2:
+            _add_box(s, Float32(0.5) * (x_lo1 + x_hi1), y_hub, 0.0, Float32(0.24), abs(y_hi1 - y_lo1) + Float32(0.18), Float32(0.32), 0.72, 0.76, 0.84, 0.94, 0.20, 2)
+            # Coilover damper from chassis upper mount to lower arm midpoint
+            var sx0 = x_ch + Float32(0.08); var sy0 = y_hi0 + Float32(0.42)
+            var sx1 = Float32(0.5) * (x_ch + x_lo1); var sy1 = Float32(0.5) * (y_lo0 + y_lo1)
+            var ncoils = max(4, min(10, Int(p3)))
+            var nsteps = ncoils * 10
+            var r_sp = Float32(0.13)
+            var dx_s = sx1 - sx0; var dy_s = sy1 - sy0
+            var sl_s = max(Float32(0.1), sqrt(dx_s * dx_s + dy_s * dy_s))
+            var ux_s = -dy_s / sl_s; var uy_s = dx_s / sl_s
+            for ic in range(nsteps):
+                var t0 = Float32(ic) / Float32(nsteps); var t1 = Float32(ic + 1) / Float32(nsteps)
+                var a0 = Float32(ncoils) * CAD_TAU * t0; var a1 = Float32(ncoils) * CAD_TAU * t1
+                var p0x = sx0 + dx_s * t0 + ux_s * cos(a0) * r_sp
+                var p0y = sy0 + dy_s * t0 + uy_s * cos(a0) * r_sp
+                var p0z = sin(a0) * r_sp
+                var p1x = sx0 + dx_s * t1 + ux_s * cos(a1) * r_sp
+                var p1y = sy0 + dy_s * t1 + uy_s * cos(a1) * r_sp
+                var p1z = sin(a1) * r_sp
+                _push_edge(s, p0x, p0y, p0z, p1x, p1y, p1z, 0.98, 0.82, 0.14, 1.0)
+                _add_quad(s, p0x, p0y - 0.025, p0z, p1x, p1y - 0.025, p1z, p1x, p1y + 0.025, p1z, p0x, p0y + 0.025, p0z, 0.96, 0.78, 0.14, 0.88, 0.22, 2)
+
+        # Step 3: Ventilated Carbon-Ceramic Brake Rotor & Forged Hub (Revolute Spin Joint!)
+        if fstep >= 3:
+            var nr = 32; var rt = Float32(0.12); var r_in_r = r_rot * Float32(0.46)
+            var rx0 = x_hub + gap_m; var rx1 = rx0 + rt
+            for i in range(nr):
+                var a0 = CAD_TAU * Float32(i) / Float32(nr); var a1 = CAD_TAU * Float32((i + 1) % nr) / Float32(nr)
+                var oy0 = y_hub + cos(a0) * r_rot; var oz0 = sin(a0) * r_rot
+                var oy1 = y_hub + cos(a1) * r_rot; var oz1 = sin(a1) * r_rot
+                var iy0 = y_hub + cos(a0) * r_in_r; var iz0 = sin(a0) * r_in_r
+                var iy1 = y_hub + cos(a1) * r_in_r; var iz1 = sin(a1) * r_in_r
+                _add_quad(s, rx0, oy0, oz0, rx0, oy1, oz1, rx1, oy1, oz1, rx1, oy0, oz0, 0.56, 0.60, 0.66, 0.92, 0.28, 3)
+                _add_quad(s, rx1, oy0, oz0, rx1, oy1, oz1, rx1, iy1, iz1, rx1, iy0, iz0, 0.62, 0.66, 0.72, 0.90, 0.26, 3)
+                _add_quad(s, rx0, iy0, iz0, rx0, iy1, iz1, rx0, oy1, oz1, rx0, oy0, oz0, 0.52, 0.56, 0.62, 0.90, 0.28, 3)
+                _add_quad(s, rx1, iy0, iz0, rx1, iy1, iz1, rx0, iy1, iz1, rx0, iy0, iz0, 0.34, 0.38, 0.44, 0.88, 0.30, 3)
+                _push_edge(s, rx1 + 0.004, oy0, oz0, rx1 + 0.004, oy1, oz1, 0.14, 0.22, 0.32, 0.55)
+
+        # Step 4: Anodized Red 6-Piston Filleted Brembo Brake Caliper
+        if fstep >= 4:
+            _add_box(s, x_hub + gap_m + Float32(0.06), y_hub, -r_rot * Float32(0.76), Float32(0.32), r_rot * Float32(0.92), Float32(0.46), 0.88, 0.12, 0.12, 0.88, 0.16, 4)
+        s.euler_genus = 1 if fstep >= 3 else 0
 
     # Compute exact pairwise 3D clearance & Forma contact graph across all parts
     _finalize_lint_and_section(s)

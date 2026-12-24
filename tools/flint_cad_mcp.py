@@ -68,6 +68,9 @@ SUPPORTED_NATIVE_OPS = (
     "var-fillet-demo",
     "plate-fill-demo",
     "iges-pmi-demo",
+    "sheet-metal-demo",
+    "export-3mf-demo",
+    "joints-pdf-demo",
 )
 
 CONTACT_NAMES = ("INTERSECTING", "CONTACT", "NEAR_GAP", "DISJOINT")
@@ -86,6 +89,8 @@ PRESET_META = [
     {"id": 7, "name": "Trimmed NURBS Saddle + SSI", "parts": ["Bicubic NURBS Saddle", "Analytic Cylinder"]},
     {"id": 8, "name": "Custom AST Program", "parts": ["Base Plate", "Copper Loft", "Top Collar", "Hex Nut #1", "Hex Nut #2", "Hex Nut #3", "Hex Nut #4", "Hex Nut #5", "Hex Nut #6"]},
     {"id": 9, "name": "T-Pipe Saddle + RMF Sweep", "parts": ["Main Manifold Pipe", "Branch Pipe + Viviani Saddle", "G2 Saddle Fillet Collar", "Bishop RMF S-Bend Pipe"]},
+    {"id": 10, "name": "Sheet-Metal K-Factor Enclosure", "parts": ["Base Plate + Bend Lines", "Front/Back Bends", "Side Relief Flanges", "PEM Standoffs"]},
+    {"id": 11, "name": "Kinematic Suspension & Caliper", "parts": ["Subframe", "Double-Wishbone Arms", "Upright + Coilover", "Carbon-Ceramic Rotor", "6-Piston Red Caliper"]},
 ]
 
 MAT_PALETTE: dict[str, list[float]] = {
@@ -113,7 +118,7 @@ MCP_TOOLS = [
             "type": "object",
             "properties": {
                 "code": {"type": "string", "description": "Forma-Pipe or build123d CAD script source."},
-                "preset_id": {"type": "integer", "minimum": 0, "maximum": 9, "description": "Optional explicit preset override (0..7 & 9 built-in presets, 8 = live custom AST program)."},
+                "preset_id": {"type": "integer", "minimum": 0, "maximum": 11, "description": "Optional explicit preset override (0..7 & 9..11 built-in presets, 8 = live custom AST program)."},
                 "p0": {"type": "number", "description": "Primary width/size scale (0.5..2.0)."},
                 "p1": {"type": "number", "description": "Height/extrusion scale (0.5..2.0)."},
                 "p2": {"type": "number", "description": "Bore/wall/fillet parameter (0.5..2.0)."},
@@ -135,7 +140,7 @@ MCP_TOOLS = [
                 "y_cut": {"type": "number", "minimum": 0.05, "maximum": 0.95, "description": "Optional normalized Y section height (0.05..0.95)."},
                 "step_path": {"type": "string", "description": "Optional path to an ISO 10303-21 .step/.stp file to inspect."},
                 "step_text": {"type": "string", "description": "Optional raw ISO 10303-21 Part-21 STEP text to inspect."},
-                "native_op": {"type": "string", "enum": list(SUPPORTED_NATIVE_OPS), "description": "Optional native Pure-Mojo `build/flint-cad-v6` kernel op (all 20 CLI commands) to execute directly."},
+                "native_op": {"type": "string", "enum": list(SUPPORTED_NATIVE_OPS), "description": "Optional native Pure-Mojo `build/flint-cad-v6` kernel op (all 23 CLI commands) to execute directly."},
             },
         },
     },
@@ -216,7 +221,7 @@ WebAssembly.instantiate(raw, { env: mathEnv }).then(({ instance }) => {
       ? totalOps
       : (totalOps === 0 ? 0 : Math.max(1, Math.floor((totalOps * featureStep + 3) / 4)));
   } else {
-    const pid = Math.max(0, Math.min(9, +req.preset_id || 0));
+    const pid = Math.max(0, Math.min(11, +req.preset_id || 0));
     if (typeof w.cad_set_feature_state === "function") {
       w.cad_set_feature_state(ptr, featureStep, draftDeg);
       w.cad_set_params(ptr, pid, +req.p0, +req.p1, +req.p2, +req.p3, +req.y_cut, +req.gap_mm);
@@ -853,7 +858,7 @@ def parse_cad_script(code: str, overrides: dict[str, Any] | None = None) -> dict
 
     use_ast = False
     if "preset_id" in ov and ov["preset_id"] is not None:
-        preset_id = max(0, min(9, _require_int("preset_id", ov["preset_id"])))
+        preset_id = max(0, min(11, _require_int("preset_id", ov["preset_id"])))
         use_ast = preset_id == 8
     elif has_explicit_custom_prim and ast_ops:
         preset_id = 8
@@ -2408,7 +2413,7 @@ def run_self_test() -> int:
     tool_names = [t["name"] for t in list_resp["result"]["tools"]]
     assert tool_names == ["eval", "inspect", "tx", "export"], f"Unexpected tools: {tool_names}"
     eval_props = list_resp["result"]["tools"][0]["inputSchema"]["properties"]
-    assert eval_props["preset_id"]["maximum"] == 9
+    assert eval_props["preset_id"]["maximum"] == 11
     assert "feature_step" in eval_props and "draft_deg" in eval_props
     assert eval_props["draft_deg"]["maximum"] == 12.0
     insp_props = list_resp["result"]["tools"][1]["inputSchema"]["properties"]
@@ -2517,7 +2522,13 @@ def run_self_test() -> int:
         assert nat_cells["ok"] is True and nat_cells.get("result", {}).get("cells") == 7
         nat_iges = _call_mcp_tool(srv, 339, "inspect", {"native_op": "iges-pmi-demo"})
         assert nat_iges["ok"] is True and nat_iges.get("result", {}).get("pmi_tols") == 2 and nat_iges.get("result", {}).get("bezier_vis", 0) > 0
-        print(f"[PASS] Preset 9 T-Pipe+RMF (parts 1->4, tris={ev_p9_s4['tris']}) + native 20-cmd bridge (info={nat_info['elapsed_ms']}ms, cells={nat_cells['elapsed_ms']}ms, iges-pmi={nat_iges['elapsed_ms']}ms)")
+        nat_sm = _call_mcp_tool(srv, 340, "inspect", {"native_op": "sheet-metal-demo"})
+        assert nat_sm["ok"] is True and nat_sm.get("result", {}).get("bends") == 4
+        nat_3mf = _call_mcp_tool(srv, 341, "inspect", {"native_op": "export-3mf-demo"})
+        assert nat_3mf["ok"] is True and nat_3mf.get("result", {}).get("items") == 3
+        nat_jp = _call_mcp_tool(srv, 342, "inspect", {"native_op": "joints-pdf-demo"})
+        assert nat_jp["ok"] is True and nat_jp.get("result", {}).get("pdf_holes") == 2 and nat_jp.get("result", {}).get("collisions") == 0
+        print(f"[PASS] Preset 9..11 + native 23-cmd bridge (info={nat_info['elapsed_ms']}ms, sm={nat_sm['elapsed_ms']}ms, 3mf={nat_3mf['elapsed_ms']}ms, joints-pdf={nat_jp['elapsed_ms']}ms)")
     else:
         print(f"[PASS] Preset 9 T-Pipe+RMF (parts 1->4, tris={ev_p9_s4['tris']}; native binary not prebuilt)")
 

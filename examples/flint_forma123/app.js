@@ -211,6 +211,56 @@ with BuildPart() as manifold:
     fillet_trimmed_edge_v6(main, branch, radius=${(18*p.p2).toFixed(1)}) # G2 1.29e-7%
     sbend = make_trimmed_sweep_pipe(hermite_sbend(), r=${(35*p.p0).toFixed(1)}) # offset=${p.gap.toFixed(1)}mm`,
   },
+  {
+    id: 10,
+    name: "Sheet-Metal K-Factor Enclosure",
+    material: "Laser-Cut Steel + Brass PEM Standoffs",
+    parts: ["Base Plate + Bend Lines", "Front/Back Bends", "Side Relief Flanges", "PEM Standoffs"],
+    labels: ["Base Span", "Flange H", "Fold 0→90°", "Bend Segs"],
+    defaults: { p0: 1.0, p1: 1.0, p2: 1.2, p3: 6, yCut: 0.45, gap: 0.0 },
+    formaCode: (p) => {
+      const ang = Math.round(Math.max(0, Math.min(1, (p.p2 - 0.4) / 0.8)) * 90);
+      return `# Parametric Sheet Metal (K=0.42, Live Unfold 0..90 deg)
+units("mm")
+sheet = sheet_base(${(220*p.p0).toFixed(0)}, ${(150*p.p0).toFixed(0)}, t=2.0, k=0.42, r_in=3.0)
+  | bend_flange("front,back", h=${(76*p.p1).toFixed(0)}, angle=${ang}deg)
+  | bend_flange("left,right", h=${(67*p.p1).toFixed(0)}, angle=${ang}deg, relief=3.0)
+standoffs = pem_standoff(r=10, h=24) | pattern_grid(2, 2) | on(sheet, gap=${p.gap.toFixed(1)})`;
+    },
+    b123Code: (p) => {
+      const ang = Math.round(Math.max(0, Math.min(1, (p.p2 - 0.4) / 0.8)) * 90);
+      return `# SheetMetalPart + K-Factor Flat-Pattern Unfold & DXF Export
+spec = SheetMetalSpec(thickness_mm=2.0, bend_radius_mm=3.0, k_factor=0.42)
+part = SheetMetalPart(spec).add_base_flange(${(220*p.p0).toFixed(0)}, ${(150*p.p0).toFixed(0)})
+part.add_edge_flange(0..3, length_mm=${(76*p.p1).toFixed(0)}, bend_angle_deg=${ang})
+flat_dxf = export_flat_pattern_dxf(unfold_sheet_metal_flat_v6(part))`;
+    },
+  },
+  {
+    id: 11,
+    name: "Kinematic Suspension & Caliper",
+    material: "Subframe + Forged A-Arms + Carbon Rotor + Red Caliper",
+    parts: ["Subframe", "Double-Wishbone Arms", "Upright + Coilover", "Carbon-Ceramic Rotor", "6-Piston Red Caliper"],
+    labels: ["Rotor Dia", "Arm Span", "Wheel Travel", "Spring Coils"],
+    defaults: { p0: 1.0, p1: 1.0, p2: 0.85, p3: 7, yCut: 0.50, gap: 0.0 },
+    formaCode: (p) => {
+      const mm = Math.round(((p.p2 - 0.85) / 0.45) * 60);
+      return `# Closed-Loop Double-Wishbone Kinematic Suspension (Travel=${mm >= 0 ? "+" : ""}${mm} mm)
+units("mm")
+assy = kinematic_suspension(arm_span=${(145*p.p1).toFixed(0)}, travel_mm=${mm}, coils=${p.p3})
+  | joint("revolute", "lower_arm", limits=(-15deg, 15deg))
+  | joint("ball_loop", "upper_upright", residual="<1e-9m")
+  | joint("slider", "coilover_damper")
+brake = rotor(r=${(88*p.p0).toFixed(0)}, gap=${p.gap.toFixed(1)}) | caliper_6piston(mat="anodized_red")`;
+    },
+    b123Code: (p) => {
+      const mm = Math.round(((p.p2 - 0.85) / 0.45) * 60);
+      return `# Flint v6 KinematicAssembly Double-Wishbone 4-Bar Solver
+assy = build_double_wishbone_suspension_v6()
+assy.drive_wheel_travel_mm(${mm}) # solves passive upper arm & camber (<1e-9 m)
+audit = assy.check_sweep_collisions(driver=1, q_start=-0.26, q_end=0.26, steps=21)`;
+    },
+  },
 ];
 
 const MAT_PALETTE = {
@@ -1923,6 +1973,129 @@ class FlintForma123App {
     this._downloadBlob(new Blob([this.lastSvg], { type: "image/svg+xml" }), "flint_forma123_blueprint.svg");
   }
 
+  export3MF() {
+    if (!this.wasm) return;
+    const vCnt = this.wasm.cad_get_vert_count(this.statePtr);
+    const vf = new Float32Array(this.wasm.memory.buffer, this.wasm.cad_verts_ptr(this.statePtr), vCnt * 12);
+    const vertsXml = [];
+    const trisXml = [];
+    for (let i = 0; i < vCnt; i++) {
+      const o = i * 12;
+      vertsXml.push(`<vertex x="${(vf[o]*100).toFixed(3)}" y="${(vf[o+2]*100).toFixed(3)}" z="${(vf[o+1]*100).toFixed(3)}"/>`);
+    }
+    for (let t = 0; t + 2 < vCnt; t += 3) {
+      trisXml.push(`<triangle v1="${t}" v2="${t+2}" v3="${t+1}"/>`);
+    }
+    const modelXml =
+      `<?xml version="1.0" encoding="UTF-8"?>\n` +
+      `<model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">\n` +
+      `  <resources>\n` +
+      `    <basematerials id="1"><base name="FlintCAD" displaycolor="#38BDF8"/></basematerials>\n` +
+      `    <object id="2" type="model" pid="1" pindex="0"><mesh><vertices>${vertsXml.join("")}</vertices><triangles>${trisXml.join("")}</triangles></mesh></object>\n` +
+      `  </resources>\n` +
+      `  <build><item objectid="2"/></build>\n</model>\n`;
+    const ctXml = `<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/></Types>`;
+    const relsXml = `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/></Relationships>`;
+    const zipBytes = this._buildStoredZip([
+      ["[Content_Types].xml", new TextEncoder().encode(ctXml)],
+      ["_rels/.rels", new TextEncoder().encode(relsXml)],
+      ["3D/3dmodel.model", new TextEncoder().encode(modelXml)],
+    ]);
+    this._downloadBlob(new Blob([zipBytes], { type: "model/3mf" }), "flint_forma123_slicer.3mf");
+  }
+
+  _buildStoredZip(entries) {
+    const crcTable = new Uint32Array(256);
+    for (let n = 0; n < 256; n++) {
+      let c = n;
+      for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+      crcTable[n] = c >>> 0;
+    }
+    const crc32 = (u8) => {
+      let c = 0xFFFFFFFF;
+      for (let i = 0; i < u8.length; i++) c = crcTable[(c ^ u8[i]) & 0xFF] ^ (c >>> 8);
+      return (c ^ 0xFFFFFFFF) >>> 0;
+    };
+    const parts = [];
+    const central = [];
+    let offset = 0;
+    for (const [name, data] of entries) {
+      const nb = new TextEncoder().encode(name);
+      const crc = crc32(data);
+      const lh = new ArrayBuffer(30 + nb.length);
+      const dv = new DataView(lh);
+      dv.setUint32(0, 0x04034B50, true); dv.setUint16(4, 20, true); dv.setUint16(8, 0, true);
+      dv.setUint32(14, crc, true); dv.setUint32(18, data.length, true); dv.setUint32(22, data.length, true);
+      dv.setUint16(26, nb.length, true);
+      new Uint8Array(lh).set(nb, 30);
+      parts.push(new Uint8Array(lh), data);
+      const ch = new ArrayBuffer(46 + nb.length);
+      const cdv = new DataView(ch);
+      cdv.setUint32(0, 0x02014B50, true); cdv.setUint16(4, 20, true); cdv.setUint16(6, 20, true);
+      cdv.setUint32(16, crc, true); cdv.setUint32(20, data.length, true); cdv.setUint32(24, data.length, true);
+      cdv.setUint16(28, nb.length, true); cdv.setUint32(42, offset, true);
+      new Uint8Array(ch).set(nb, 46);
+      central.push(new Uint8Array(ch));
+      offset += 30 + nb.length + data.length;
+    }
+    const cdSize = central.reduce((s, c) => s + c.length, 0);
+    const eocd = new ArrayBuffer(22);
+    const edv = new DataView(eocd);
+    edv.setUint32(0, 0x06054B50, true); edv.setUint16(8, entries.length, true); edv.setUint16(10, entries.length, true);
+    edv.setUint32(12, cdSize, true); edv.setUint32(16, offset, true);
+    const total = offset + cdSize + 22;
+    const out = new Uint8Array(total);
+    let pos = 0;
+    for (const p of parts) { out.set(p, pos); pos += p.length; }
+    for (const c of central) { out.set(c, pos); pos += c.length; }
+    out.set(new Uint8Array(eocd), pos);
+    return out;
+  }
+
+  exportPDF() {
+    if (!this.wasm) return;
+    const bw = (this.wasm.cad_get_bbox_dim(this.statePtr, 0) * 100).toFixed(1);
+    const bh = (this.wasm.cad_get_bbox_dim(this.statePtr, 1) * 100).toFixed(1);
+    const bd = (this.wasm.cad_get_bbox_dim(this.statePtr, 2) * 100).toFixed(1);
+    const vol = this.wasm.cad_get_volume_cm3(this.statePtr).toFixed(2);
+    const eCnt = this.wasm.cad_get_edge_vert_count(this.statePtr);
+    const ef = new Float32Array(this.wasm.memory.buffer, this.wasm.cad_edges_ptr(this.statePtr), Math.max(1, eCnt) * 7);
+    const title = (PRESETS[this.presetId]?.name || "Flint Forma123 Part").replace(/[()\\]/g, "");
+    const cmds = [
+      "0.08 0.14 0.24 RG 1.4 w 24 24 794 547 re S",
+      "0.5 w 421 24 m 421 571 l S 24 298 m 818 298 l S",
+      "BT /F1 13 Tf 36 550 Td (FLINT V6 VECTOR ENGINEERING DRAWING :: " + title + ") Tj ET",
+      "BT /F1 9 Tf 36 534 Td (UNITS: MM | THIRD-ANGLE PROJECTION | BBOX: " + bw + " x " + bh + " x " + bd + " mm | VOL: " + vol + " cm3) Tj ET",
+      "BT /F1 9 Tf 436 550 Td (FRONT ELEVATION +Z) Tj ET",
+      "BT /F1 9 Tf 36 280 Td (TOP PLAN +Y) Tj ET",
+      "0.05 0.35 0.65 RG 0.85 w",
+    ];
+    const sc = Math.min(72, 160 / Math.max(0.6, Math.max(+bw, +bh, +bd) / 100));
+    for (let i = 0; i + 1 < eCnt && i < 6000; i += 2) {
+      const o0 = i * 7, o1 = (i + 1) * 7;
+      // Front elevation (+Z) in top-right quadrant
+      cmds.push(`${(615 + ef[o0]*sc).toFixed(1)} ${(395 + ef[o0+1]*sc).toFixed(1)} m ${(615 + ef[o1]*sc).toFixed(1)} ${(395 + ef[o1+1]*sc).toFixed(1)} l S`);
+      // Top plan (+Y) in bottom-left quadrant
+      cmds.push(`${(222 + ef[o0]*sc).toFixed(1)} ${(160 - ef[o0+2]*sc).toFixed(1)} m ${(222 + ef[o1]*sc).toFixed(1)} ${(160 - ef[o1+2]*sc).toFixed(1)} l S`);
+    }
+    const stream = cmds.join("\n") + "\n";
+    const objs = [
+      "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",
+      "2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n",
+      "3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 842 595] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >> endobj\n",
+      "4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n",
+      `5 0 obj << /Length ${stream.length} >> stream\n${stream}endstream endobj\n`,
+    ];
+    let pdf = "%PDF-1.4\n";
+    const offs = [0];
+    for (const o of objs) { offs.push(pdf.length); pdf += o; }
+    const xrefOff = pdf.length;
+    pdf += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n`;
+    for (let i = 1; i <= objs.length; i++) pdf += `${String(offs[i]).padStart(10, "0")} 00000 n \n`;
+    pdf += `trailer << /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${xrefOff}\n%%EOF\n`;
+    this._downloadBlob(new Blob([pdf], { type: "application/pdf" }), "flint_forma123_drawing.pdf");
+  }
+
   _downloadBlob(blob, filename) {
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
@@ -2034,6 +2207,8 @@ class FlintForma123App {
     document.getElementById("btn-exp-stl")?.addEventListener("click", () => this.exportSTL());
     document.getElementById("btn-exp-obj")?.addEventListener("click", () => this.exportOBJ());
     document.getElementById("btn-exp-svg")?.addEventListener("click", () => this.exportSVG());
+    document.getElementById("btn-exp-3mf")?.addEventListener("click", () => this.export3MF());
+    document.getElementById("btn-exp-pdf")?.addEventListener("click", () => this.exportPDF());
     document.getElementById("btn-dl-svg-tab")?.addEventListener("click", () => this.exportSVG());
 
     // 2D Parametric Constraint Sketcher sliders + numeric inputs + Perturb & Re-Solve

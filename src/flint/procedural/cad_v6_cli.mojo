@@ -94,6 +94,30 @@ from flint.procedural.hlr_shapefix import (
     shapefix_heal_solid,
     step_import_pmi_v6,
 )
+from flint.procedural.cad_joints import (
+    build_double_wishbone_suspension_v6,
+    suspension_camber_deg,
+)
+from flint.procedural.drawing_pdf import export_drawing_pdf_v6
+from flint.procedural.format_3mf import (
+    ThreeMfBuildItem,
+    ThreeMfModel,
+    export_3mf_v6,
+    import_3mf_v6,
+    sheet_metal_to_3mf_mesh,
+    trimmed_solid_to_3mf_mesh,
+)
+from flint.procedural.sheet_metal import (
+    EDGE_NEG_X,
+    EDGE_NEG_Y,
+    EDGE_POS_X,
+    EDGE_POS_Y,
+    SheetMetalPart,
+    SheetMetalSpec,
+    build_sheet_metal_3d_v6,
+    export_flat_pattern_dxf,
+    unfold_sheet_metal_flat_v6,
+)
 from flint.procedural.ssi_solver import intersect_analytic_surfaces
 from flint.procedural.step_ap242 import (
     AP242_PMI_DATUM,
@@ -1661,8 +1685,141 @@ def _cmd_iges_pmi_demo(extra_arg: String = "") raises -> String:
     )
 
 
+def _cmd_sheet_metal_demo() raises -> String:
+    """Parametric K-factor sheet-metal U-enclosure (0->90 deg continuous unfold + CNC flat-pattern DXF)."""
+    var spec = SheetMetalSpec(thickness_mm=2.0, bend_radius_mm=3.0, k_factor=0.42)
+    var part = SheetMetalPart(spec)
+    var base_idx = part.add_base_flange(120.0, 80.0)
+    var f_py = part.add_edge_flange(EDGE_POS_Y, 35.0, 90.0)
+    var _f_ny = part.add_edge_flange(EDGE_NEG_Y, 35.0, 90.0)
+    var _f_px = part.add_edge_flange(EDGE_POS_X, 35.0, 60.0)
+    var _f_nx = part.add_edge_flange(EDGE_NEG_X, 35.0, -45.0)
+    part.add_hole(base_idx, -30.0, 0.0, 4.0)
+    part.add_hole(base_idx, 30.0, 0.0, 4.0)
+    part.add_hole(f_py, 0.0, 15.0, 5.0)
+    var sm = build_sheet_metal_3d_v6(part, fold_t=1.0, bend_segs=8)
+    var flat = unfold_sheet_metal_flat_v6(part)
+    var dxf = export_flat_pattern_dxf(flat)
+    var ok = (
+        sm.is_watertight
+        and sm.open_edges == 0
+        and sm.non_manifold == 0
+        and len(flat.bend_lines) == 4
+        and len(flat.holes) == 3
+        and dxf.byte_length() > 500
+    )
+    var errors = 0 if ok else 1
+    return (
+        '{"command": "sheet-metal-demo", "open_edges": '
+        + String(sm.open_edges)
+        + ', "non_manifold": '
+        + String(sm.non_manifold)
+        + ', "bends": '
+        + String(len(flat.bend_lines))
+        + ', "holes": '
+        + String(len(flat.holes))
+        + ', "flat_w_mm": '
+        + _json_f64(flat.flat_width_mm)
+        + ', "flat_h_mm": '
+        + _json_f64(flat.flat_height_mm)
+        + ', "dxf_bytes": '
+        + String(dxf.byte_length())
+        + ', "errors": '
+        + String(errors)
+        + ', "ok": '
+        + _json_bool(ok)
+        + "}"
+    )
+
+
+def _cmd_export_3mf_demo() raises -> String:
+    """Multi-part / multi-color / instanced OPC .3mf export + lossless Pure-Mojo fflate round-trip."""
+    var spec = SheetMetalSpec(thickness_mm=2.0, bend_radius_mm=3.0, k_factor=0.42)
+    var part = SheetMetalPart(spec)
+    var _b = part.add_base_flange(100.0, 70.0)
+    var _f = part.add_edge_flange(EDGE_POS_Y, 30.0, 90.0)
+    var sm = build_sheet_metal_3d_v6(part, fold_t=1.0, bend_segs=6)
+    var cyl = make_trimmed_cylinder(Vec3d(0.0, 0.0, 0.0), Vec3d(0.0, 0.0, 1.0), 8.0, 14.0)
+    var model = ThreeMfModel("millimeter")
+    var m0 = model.add_material("FlintBlue", "#2563EB")
+    var m1 = model.add_material("FlintRed", "#DC2626")
+    var id0 = model.add_mesh(sheet_metal_to_3mf_mesh(2, "Enclosure", sm, m0))
+    var id1 = model.add_mesh(trimmed_solid_to_3mf_mesh(3, "BossPin", cyl, m1, 0.25))
+    model.add_item(ThreeMfBuildItem.identity(id0))
+    model.add_item(ThreeMfBuildItem.translated(id1, -25.0, 0.0, 2.0))
+    model.add_item(ThreeMfBuildItem.translated(id1, 25.0, 0.0, 2.0))
+    var zbytes = export_3mf_v6(model)
+    var imp = import_3mf_v6(zbytes)
+    var ok = (
+        len(zbytes) > 256
+        and imp.unit == "millimeter"
+        and len(imp.materials) == 2
+        and len(imp.meshes) == 2
+        and len(imp.items) == 3
+    )
+    var errors = 0 if ok else 1
+    return (
+        '{"command": "export-3mf-demo", "bytes": '
+        + String(len(zbytes))
+        + ', "materials": '
+        + String(len(imp.materials))
+        + ', "meshes": '
+        + String(len(imp.meshes))
+        + ', "items": '
+        + String(len(imp.items))
+        + ', "errors": '
+        + String(errors)
+        + ', "ok": '
+        + _json_bool(ok)
+        + "}"
+    )
+
+
+def _cmd_joints_pdf_demo() raises -> String:
+    """Closed-loop double-wishbone suspension kinematic sweep + Pure-Mojo vector PDF 1.4 engineering drawing."""
+    var susp = build_double_wishbone_suspension_v6()
+    var sweep = susp.check_sweep_collisions(1, -0.25, 0.25, 11, True)
+    susp.set_joint(1, 0.25)
+    var _rep = susp.solve_kinematics(48, 1.0e-12)
+    var camber_bump = suspension_camber_deg(susp)
+
+    var box = make_trimmed_box(Vec3d(0.0, 0.0, 0.0), Vec3d(0.10, 0.06, 0.016))
+    var cyl1 = make_trimmed_cylinder(Vec3d(0.032, 0.030, -0.004), Vec3d(0.0, 0.0, 1.0), 0.012, 0.024)
+    var cyl2 = make_trimmed_cylinder(Vec3d(0.074, 0.030, -0.004), Vec3d(0.0, 0.0, 1.0), 0.007, 0.024)
+    var sub1 = brep_boolean_curved(box, cyl1, BOOL_SUBTRACT)
+    var sub2 = brep_boolean_curved(sub1[0], cyl2, BOOL_SUBTRACT)
+    var pdf = export_drawing_pdf_v6(sub2[0], "FLINT FLANGE V6", "FLINT-FLG-2414")
+    var ok = (
+        sweep.all_converged
+        and sweep.max_loop_residual < 1.0e-9
+        and sweep.collision_pairs == 0
+        and camber_bump < -1.0
+        and pdf.ok
+        and pdf.holes_detected == 2
+        and len(pdf.pdf_bytes) > 2000
+    )
+    var errors = 0 if ok else 1
+    return (
+        '{"command": "joints-pdf-demo", "max_loop_res": '
+        + _json_f64(sweep.max_loop_residual)
+        + ', "collisions": '
+        + String(sweep.collision_pairs)
+        + ', "camber_bump_deg": '
+        + _json_f64(camber_bump)
+        + ', "pdf_bytes": '
+        + String(len(pdf.pdf_bytes))
+        + ', "pdf_holes": '
+        + String(pdf.holes_detected)
+        + ', "errors": '
+        + String(errors)
+        + ', "ok": '
+        + _json_bool(ok)
+        + "}"
+    )
+
+
 def cad_v6_supported_commands() -> List[String]:
-    """Return the canonical list of 20 supported Flint v6 CAD CLI subcommands."""
+    """Return the canonical list of 23 supported Flint v6 CAD CLI subcommands."""
     var cmds = List[String]()
     cmds.append("info")
     cmds.append("gcs-demo")
@@ -1684,6 +1841,9 @@ def cad_v6_supported_commands() -> List[String]:
     cmds.append("var-fillet-demo")
     cmds.append("plate-fill-demo")
     cmds.append("iges-pmi-demo")
+    cmds.append("sheet-metal-demo")
+    cmds.append("export-3mf-demo")
+    cmds.append("joints-pdf-demo")
     return cmds^
 
 
@@ -1729,6 +1889,12 @@ def run_cad_v6_command(cmd: String, extra_arg: String = "") raises -> String:
         return _cmd_plate_fill_demo()
     if cmd == "iges-pmi-demo":
         return _cmd_iges_pmi_demo(extra_arg)
+    if cmd == "sheet-metal-demo":
+        return _cmd_sheet_metal_demo()
+    if cmd == "export-3mf-demo":
+        return _cmd_export_3mf_demo()
+    if cmd == "joints-pdf-demo":
+        return _cmd_joints_pdf_demo()
     return (
         '{"command": '
         + json_quote(cmd)

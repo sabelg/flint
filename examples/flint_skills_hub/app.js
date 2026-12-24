@@ -165,10 +165,10 @@ const LIVE_APPS = [
     name: "Flint Forma123",
     url: "https://flint-forma123.netlify.app",
     tag: "B-Rep · NURBS · GCS · MCP",
-    wasm: "48.4 KiB",
-    bundle: "212.3 KiB",
-    gpu: "100% OCCT + 120% Platform · 1,100-Part Car · .ttf/.otf Curved",
-    desc: "100% Pure-Mojo OpenCASCADE-parity CAD studio v6 (120% platform): 10 presets, 7-cell CellsBuilder, curved multi-station variable fillets, arbitrary .ttf/.otf curved-surface B-Rep lettering, 1,100-part Ferrari assembly (0.393 ms GPU LBVH), 677 ms zero-Blender studio ray-traced PNGs, IGES 5.3 + AP242 GD&T PMI + Bezier HLR & 20-cmd native MCP.",
+    wasm: "57.9 KiB",
+    bundle: "232.0 KiB",
+    gpu: "100% OCCT + MitCad Parity · 12 Presets · 1,100-Part Car",
+    desc: "100% Pure-Mojo OpenCASCADE + MitCad parity studio: 12 presets (live Sheet-Metal K-factor 0→90° unfold + Kinematic Double-Wishbone Suspension), 7-cell CellsBuilder, curved multi-station fillets, .ttf/.otf curved B-Rep text, 1,100-part Ferrari assembly, 677 ms zero-Blender studio RT, STEP/IGES/3MF/PDF/SVG & 23-cmd native MCP.",
     skill: "flint-3d-modeling",
   },
   {
@@ -217,7 +217,7 @@ const BENCHMARKS = [
   { sys: "Flint Physika", kernel: "physika_gpu.mojo (Rigid + Fracture + Cloth + PBF)", metric: "3,840 elements · 30f GPU bake", parity: "0 pen/esc/mis · fluid err 0.0 m", wasm: "34.7 KiB", url: "https://flint-physika.netlify.app" },
   { sys: "Flint FLiTo", kernel: "flito_gpu.mojo (1/4-Step Flow + 3DGS + 32³ SDF)", metric: "2,048 tokens → 8,192 3DGS + 32³ SDF", parity: "1/4-step 0.0 err · op_ok 1.0", wasm: "24.2 KiB", url: "https://flint-flito.netlify.app" },
   { sys: "Flint Scene-Anything", kernel: "scene_anything_gpu.mojo (Tri + Plane + EV)", metric: "1,024 feats · 4,096 photo px", parity: "0.008 cm scale · 0 cls/EV err", wasm: "24.9 KiB", url: "https://flint-scene-anything.netlify.app" },
-  { sys: "Flint Forma123 v6", kernel: "brep_boolean_v6 + fillet + text_brep + car_1100 + 4/4 GPU", metric: "1,100-Part Car (0.39 ms LBVH) · .ttf/.otf Curved · 677 ms Studio RT", parity: "100% OCCT + 120% GPU/WASM · 0 open/nm · 20-cmd CLI & MCP", wasm: "48.4 KiB", url: "https://flint-forma123.netlify.app" },
+  { sys: "Flint Forma123 v6", kernel: "brep_boolean_v6 + sheet_metal + 3mf + joints + pdf + 4/4 GPU", metric: "Sheet Metal 0.01% · 2.9e-13 m Joints · Vector PDF · 1,100-Part Car", parity: "100% OCCT+MitCad · 0 open/nm · .3MF/PDF/STEP/IGES · 23-cmd CLI/MCP", wasm: "57.9 KiB", url: "https://flint-forma123.netlify.app" },
   { sys: "Flint CADFit", kernel: "cadfit_gpu.mojo (MIT ICML 2026 · 256×32³ GPU IoU)", metric: "0.501 ms GPU (173× CPU) · 98.3–100% IoU · Tri-Syntax", parity: "max|CPU-GPU| = 0.0 · 0 open/nm · STL/OBJ→STEP/CadQuery", wasm: "19.4 KiB", url: "https://flint-cadfit.netlify.app" },
 ];
 
