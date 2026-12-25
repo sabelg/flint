@@ -23,11 +23,12 @@ J = json.load(open(f'{P}/web/world.json')); zb = zlib.decompress((lambda b_: b_[
 _, ii = np.unique(np.round(cp / .9), axis=0, return_index=True); one = np.zeros(len(cp), bool); one[ii] = True; ok &= one; cp, kd, dbh = cp[ok], kd[ok], dbh[ok]
 hm = nd.maximum_filter(np.where(bl > 0, 0, H), 5)[at(cp)]; hh = np.where(hm > 2, hm, np.clip(2.5 + dbh * .55, 2.5, 16)); hh = np.where(kd >= 16, np.minimum(hh, 6.5), hh); hh = np.where((kd & 7) >= 5, np.minimum(hh, 3.2), hh); hh = np.minimum(hh, np.where((kd & 7) < 2, 33., np.where(kd == 4, 27., 21.)))
 X = np.r_[X, cp]; x = np.uint16(np.round(X[:, 0] / W * 65535)); z = np.uint16(np.round(X[:, 1] / D * 65535)); h = np.r_[h, np.uint8(np.clip(np.round(hh * 6), 1, 255))]; k = np.r_[k, np.uint8(kd)]
-if os.path.exists(f'{P}/treefix.txt'):  # x z height: trees that are smaller today than in the old count, or gone
+fix = [l for g in ('treefix.txt', 'towntrees.txt') if os.path.exists(f'{P}/{g}') for l in open(f'{P}/{g}')]
+if fix:  # x z height: trees that are smaller today than in the old count, or gone
     h = h.copy(); k = k.copy(); keep = np.ones(len(X), bool)
-    for l in open(f'{P}/treefix.txt'):
+    for l in fix:
         if l[0] == '%' or not l.strip(): continue
-        q_ = l.split(); new = q_[0] == '+'; q_ = [float(v) for v in q_[new:]]; fx, fz, fh = q_[:3]  # + x z height kind: a tree the count does not know. kind = 0-4 plus 8 red, 16 deep red, 24 blue, 32 purple
+        q_ = l.split('#')[0].split(); new = q_[0] == '+'; q_ = [float(v) for v in q_[new:]]; fx, fz, fh = q_[:3]  # + x z height kind: a tree the count does not know. kind = 0-4 plus 8 red, 16 deep red, 24 blue, 32 purple
         if new: X = np.r_[X, [[fx, fz]]]; x = np.r_[x, np.uint16([round(fx / W * 65535)])]; z = np.r_[z, np.uint16([round(fz / D * 65535)])]; h = np.r_[h, np.uint8([round(fh * 6)])]; k = np.r_[k, np.uint8([int(q_[3])])]; keep = np.r_[keep, True]; continue
         d = np.hypot(X[:, 0] - fx, X[:, 1] - fz); i = int(d.argmin())
         if d[i] > 1.5: print('no tree at', fx, fz); continue
@@ -35,6 +36,12 @@ if os.path.exists(f'{P}/treefix.txt'):  # x z height: trees that are smaller tod
         else: keep[i] = False
         if len(q_) > 3: k = k.copy(); k[i] = int(q_[3])
     X, x, z, h, k = X[keep], x[keep], z[keep], h[keep], k[keep]
+if os.path.exists(f'{P}/slopetrees.npz'):  # the woods on the slopes, from the County's 2025 air photo: green there and no tree of ours
+    q_ = np.load(f'{P}/slopetrees.npz'); x, z, h, k = [np.r_[a_, q_[n_]] for a_, n_ in ((x, 'x'), (z, 'z'), (h, 'h'), (k, 'k'))]; X = np.c_[x / 65535 * W, z / 65535 * D]
+if os.path.exists(f'{P}/clear.txt'):  # x z angle length width: no plants there
+    for l in open(f'{P}/clear.txt'):
+        if l[0] == '%': continue
+        a_, b_, g_, l_, w_ = map(float, l.split()[:5]); u_ = (X[:, 0] - a_) * np.cos(g_) + (X[:, 1] - b_) * np.sin(g_); v_ = -(X[:, 0] - a_) * np.sin(g_) + (X[:, 1] - b_) * np.cos(g_); q_ = (abs(u_) > l_ / 2) | (abs(v_) > w_ / 2); X, x, z, h, k = X[q_], x[q_], z[q_], h[q_], k[q_]
 cell = (X[:, 1] // 64).astype(int) * 256 + (X[:, 0] // 64).astype(int); q = np.argsort(cell, kind='stable'); cell = cell[q]; out = [a_.tobytes() for a_ in (x[q], z[q], h[q], k[q], np.searchsorted(cell, np.arange(256 * 128 + 1)).astype('<u4'))]; z_ = [zlib.compress(a_, 9) for a_ in out]; open(F, 'wb').write(struct.pack('<I', len(out)) + b''.join(struct.pack('<II', len(a_), len(c_)) for a_, c_ in zip(out, z_)) + b''.join(z_))
 for g in (f'{P}/web/world.json', f'{P}/world_base.json'): J = json.load(open(g)); J['trees'] = len(X); json.dump(J, open(g, 'w'), separators=(',', ':'))
 print('missing city trees', n0, 'back in place', len(cp), 'trees now', len(X), 'kinds', np.bincount(kd))

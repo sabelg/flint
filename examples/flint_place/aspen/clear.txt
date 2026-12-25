@@ -1,0 +1,2 @@
+% x z angle length width: places where no plants stand
+4036.8 3630.4 .2723 39.5 20.5

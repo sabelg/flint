@@ -20,3 +20,5 @@ _ck.py
 */trim0.json
 */mainroad_fit.json
 */leaves_base.webp
+# small, and nothing in make.sh can rebuild it
+!*/slopetrees.npz
