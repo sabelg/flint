@@ -119,6 +119,25 @@ from flint.procedural.orbitscan_metrology import (
     solve_photometric_stereo_4led,
     umeyama_similarity_solve,
 )
+from flint.assets.immersive_map import (
+    LabelCandidate,
+    PmTileRecord,
+    TileLoadScheduler,
+    decode_relief_grid,
+    encode_terrarium_rgb,
+    make_sample_city_mvt_layers,
+    mercator_from_latlon,
+    mvt_decode_tile,
+    mvt_encode_tile,
+    plan_map_frame_tiles,
+    pmtiles_id_to_zxy,
+    pmtiles_lookup_tile,
+    pmtiles_parse_header,
+    pmtiles_write_archive,
+    pmtiles_zxy_to_id,
+    project_globe_unroll,
+    solve_label_collisions,
+)
 from flint.procedural.cad_dsl_gpu import lint_part, preset_steel_flange
 from flint.procedural.cad_nurbs_gpu import (
     ROLLING_BALL_OUT_STRIDE,
@@ -2362,8 +2381,131 @@ def _cmd_orbitscan_printkit(extra_arg: String = "") -> String:
     )
 
 
+def _cmd_map_pmtiles_demo() -> String:
+    """Run PMTiles v3 Hilbert codec + MVT v2.1 protobuf round-trip + Terrarium elevation decode."""
+    var mvt_bytes = mvt_encode_tile(make_sample_city_mvt_layers())
+    var recs = List[PmTileRecord]()
+    recs.append(PmTileRecord(14, 14547, 6451, mvt_bytes.copy()))
+    recs.append(PmTileRecord(12, 3636, 1612, mvt_bytes.copy()))
+    recs.append(PmTileRecord(0, 0, 0, mvt_bytes.copy()))
+
+    var archive = pmtiles_write_archive(recs)
+    var hdr = pmtiles_parse_header(archive)
+    var hit = pmtiles_lookup_tile(archive, 14, 14547, 6451)
+    var decoded = mvt_decode_tile(hit[0])
+    var tid = pmtiles_zxy_to_id(14, 14547, 6451)
+    var inv = pmtiles_id_to_zxy(tid)
+
+    # Terrarium 8x8 relief decode
+    var rgb = List[UInt8](capacity=8 * 8 * 3)
+    for y in range(8):
+        for x in range(8):
+            var c = encode_terrarium_rgb(1200.0 - Float64((x - 4) * (x - 4) + (y - 4) * (y - 4)) * 35.0)
+            rgb.append(c[0]); rgb.append(c[1]); rgb.append(c[2])
+    var grid = decode_relief_grid(rgb, 8, 8, 30.0, False)
+
+    var hole_ok = (
+        len(decoded) == 2
+        and len(decoded[0].features) == 3
+        and len(decoded[0].features[1].rings) == 2
+        and decoded[0].features[1].rings[1].is_hole
+    )
+    var ok = (
+        hdr.ok
+        and hit[1]
+        and inv[0] == 14 and inv[1] == 14547 and inv[2] == 6451
+        and hole_ok
+        and grid.max_elev_m > 1100.0
+    )
+    var errors = 0 if ok else 1
+    return (
+        '{"command": "map-pmtiles-demo", "spec_version": '
+        + String(Int(hdr.spec_version))
+        + ', "hilbert_id": '
+        + String(tid)
+        + ', "archive_bytes": '
+        + String(len(archive))
+        + ', "mvt_bytes": '
+        + String(len(mvt_bytes))
+        + ', "mvt_layers": '
+        + String(len(decoded))
+        + ', "courtyard_hole": '
+        + _json_bool(hole_ok)
+        + ', "relief_max_m": '
+        + _json_f64(grid.max_elev_m)
+        + ', "errors": '
+        + String(errors)
+        + ', "ok": '
+        + _json_bool(ok)
+        + "}"
+    )
+
+
+def _cmd_map_frame_plan() -> String:
+    """Run Globe-to-Flat Unroll + viewport tile planner + pyramid fallback + priority label collision solver."""
+    var mc = mercator_from_latlon(35.4540, 139.6380)
+    var cx = Int(mc[0] * Float64(1 << 14))
+    var cy = Int(mc[1] * Float64(1 << 14))
+    var loaded = List[UInt64]()
+    loaded.append(pmtiles_zxy_to_id(14, cx, cy))
+    loaded.append(pmtiles_zxy_to_id(12, cx >> 2, cy >> 2))
+    loaded.append(pmtiles_zxy_to_id(0, 0, 0))
+
+    var plan = plan_map_frame_tiles(35.4540, 139.6380, 14, 1, loaded)
+    var p_globe = project_globe_unroll(35.4540, 149.6380, 35.4540, 139.6380, 2.0, 0.0)
+    var p_flat = project_globe_unroll(35.4540, 149.6380, 35.4540, 139.6380, 14.0, 0.0)
+
+    var sched = TileLoadScheduler(1000, 16000)
+    var d1 = sched.record_failure(pmtiles_zxy_to_id(14, cx + 1, cy), 1000)
+    var d2 = sched.record_failure(pmtiles_zxy_to_id(14, cx + 1, cy), 2000)
+    var freed = sched.network_returned(2500)
+
+    var cands = List[LabelCandidate]()
+    cands.append(LabelCandidate("Minor Alley", 305.0, 202.0, 90.0, 18.0, 10))
+    cands.append(LabelCandidate("Minato Mirai", 300.0, 200.0, 110.0, 20.0, 100))
+    cands.append(LabelCandidate("Bayfront Ave", 520.0, 240.0, 100.0, 18.0, 60))
+    cands.append(LabelCandidate("Harbor Park", 525.0, 244.0, 95.0, 18.0, 30))
+    cands.append(LabelCandidate("Ferry Pier", 180.0, 420.0, 86.0, 18.0, 50, True))
+    var col = solve_label_collisions(cands, 4.0)
+
+    var ok = (
+        len(plan.tiles) == 9
+        and plan.missing == 0
+        and plan.direct_hits == 1
+        and plan.fallback_hits == 8
+        and p_globe.unroll_t == 0.0
+        and p_flat.unroll_t == 1.0
+        and d1 == 1000 and d2 == 2000 and freed == 1
+        and col.ok and col.overlaps_verified == 0 and col.placed_count == 3
+    )
+    var errors = 0 if ok else 1
+    return (
+        '{"command": "map-frame-plan", "planned_tiles": '
+        + String(len(plan.tiles))
+        + ', "direct_hits": '
+        + String(plan.direct_hits)
+        + ', "fallback_hits": '
+        + String(plan.fallback_hits)
+        + ', "missing_tiles": '
+        + String(plan.missing)
+        + ', "labels_placed": '
+        + String(col.placed_count)
+        + ', "labels_culled": '
+        + String(col.culled_count)
+        + ', "label_overlaps": '
+        + String(col.overlaps_verified)
+        + ', "backoff_ms": ['
+        + String(d1) + ", " + String(d2)
+        + '], "errors": '
+        + String(errors)
+        + ', "ok": '
+        + _json_bool(ok)
+        + "}"
+    )
+
+
 def cad_v6_supported_commands() -> List[String]:
-    """Return the canonical list of 33 supported Flint v6 CAD CLI subcommands."""
+    """Return the canonical list of 35 supported Flint v6 CAD CLI subcommands."""
     var cmds = List[String]()
     cmds.append("info")
     cmds.append("gcs-demo")
@@ -2398,6 +2540,8 @@ def cad_v6_supported_commands() -> List[String]:
     cmds.append("saturn-oqa")
     cmds.append("orbitscan-metrology")
     cmds.append("orbitscan-printkit")
+    cmds.append("map-pmtiles-demo")
+    cmds.append("map-frame-plan")
     return cmds^
 
 
@@ -2469,6 +2613,10 @@ def run_cad_v6_command(cmd: String, extra_arg: String = "") raises -> String:
         return _cmd_orbitscan_metrology(extra_arg)
     if cmd == "orbitscan-printkit":
         return _cmd_orbitscan_printkit(extra_arg)
+    if cmd == "map-pmtiles-demo":
+        return _cmd_map_pmtiles_demo()
+    if cmd == "map-frame-plan":
+        return _cmd_map_frame_plan()
     return (
         '{"command": '
         + json_quote(cmd)

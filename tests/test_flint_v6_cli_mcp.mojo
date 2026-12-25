@@ -37,7 +37,7 @@ def _assert_cmd_ok(cmd: String, json_out: String) raises:
 
 def test_cad_v6_cli_all_subcommands() raises:
     var cmds = cad_v6_supported_commands()
-    assert_equal(len(cmds), 33)
+    assert_equal(len(cmds), 35)
 
     # 1. info (all 14 v6 CAD modules)
     var info_json = run_cad_v6_command("info")
@@ -296,7 +296,19 @@ def test_cad_v6_cli_all_subcommands() raises:
     assert_true('"printer_count": 14' in op_json)
     assert_true('"diagonal_45_used": 1' in op_json)
 
-    # 34. Unknown command fails cleanly
+    # 34. map-pmtiles-demo (PMTiles v3 Hilbert codec + MVT v2.1 protobuf + Terrarium relief)
+    var mp_json = run_cad_v6_command("map-pmtiles-demo")
+    _assert_cmd_ok("map-pmtiles-demo", mp_json)
+    assert_true('"spec_version": 3' in mp_json)
+    assert_true('"courtyard_hole": true' in mp_json)
+
+    # 35. map-frame-plan (Globe-to-Flat unroll + pyramid fallback + priority label collision solver)
+    var mfp_json = run_cad_v6_command("map-frame-plan")
+    _assert_cmd_ok("map-frame-plan", mfp_json)
+    assert_true('"missing_tiles": 0' in mfp_json)
+    assert_true('"label_overlaps": 0' in mfp_json)
+
+    # 36. Unknown command fails cleanly
     var bad_json = run_cad_v6_command("nonexistent-subcmd")
     assert_true('"ok": false' in bad_json)
     assert_true('"errors": 1' in bad_json)

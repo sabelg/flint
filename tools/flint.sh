@@ -1391,6 +1391,7 @@ cmd_build() {
             "${ROOT}/tests/test_flint_taper_dsl.mojo"
             "${ROOT}/tests/test_flint_saturn_drafting.mojo"
             "${ROOT}/tests/test_flint_orbitscan_metrology.mojo"
+            "${ROOT}/tests/test_flint_immersive_map.mojo"
             "${ROOT}/tools/cad_v6_tool.mojo"
         )
         build_outs+=(
@@ -1413,6 +1414,7 @@ cmd_build() {
             "${ROOT}/build/flint-taper-dsl-test"
             "${ROOT}/build/flint-saturn-drafting-test"
             "${ROOT}/build/flint-orbitscan-metrology-test"
+            "${ROOT}/build/flint-immersive-map-test"
             "${ROOT}/build/flint-cad-v6"
         )
         build_labels+=(
@@ -1435,6 +1437,7 @@ cmd_build() {
             "tests/test_flint_taper_dsl.mojo -> build/flint-taper-dsl-test"
             "tests/test_flint_saturn_drafting.mojo -> build/flint-saturn-drafting-test"
             "tests/test_flint_orbitscan_metrology.mojo -> build/flint-orbitscan-metrology-test"
+            "tests/test_flint_immersive_map.mojo -> build/flint-immersive-map-test"
             "tools/cad_v6_tool.mojo -> build/flint-cad-v6"
         )
     fi
@@ -1644,6 +1647,7 @@ CORE_TEST_SUITES=(
     test_flint_taper_dsl
     test_flint_saturn_drafting
     test_flint_orbitscan_metrology
+    test_flint_immersive_map
     test_flint_v11g_studio_hardening
     test_flint_v11g_media_and_ui
     test_e2e
@@ -1875,6 +1879,8 @@ run_cad_v6_suites() {
     "${ROOT}/build/flint-saturn-drafting-test"
     echo "[Flint] Running Flint OrbitScan Metrology, 4-LED Photometric Stereo & 14-Printer Pack test suite..."
     "${ROOT}/build/flint-orbitscan-metrology-test"
+    echo "[Flint] Running Flint ImmersiveMap Core (PMTiles v3, MVT, Relief & Planner) test suite..."
+    "${ROOT}/build/flint-immersive-map-test"
     echo "[Flint] Building & smoke-checking Flint v6 Native CAD CLI (tools/cad_v6_tool.mojo -> build/flint-cad-v6 info)..."
     resolve_mojo
     compile_mojo "${ROOT}/tools/cad_v6_tool.mojo" "${ROOT}/build/flint-cad-v6"

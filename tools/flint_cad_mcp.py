@@ -81,6 +81,8 @@ SUPPORTED_NATIVE_OPS = (
     "saturn-oqa",
     "orbitscan-metrology",
     "orbitscan-printkit",
+    "map-pmtiles-demo",
+    "map-frame-plan",
 )
 
 CONTACT_NAMES = ("INTERSECTING", "CONTACT", "NEAR_GAP", "DISJOINT")
