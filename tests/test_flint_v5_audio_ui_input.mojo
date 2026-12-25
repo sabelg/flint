@@ -6771,6 +6771,16 @@ def _v13b_fn_addr[F: AnyType](f: F) -> UInt64:
     return Pointer(to=f).unsafe_bitcast[UInt64]()[unsafe_offset=0]
 
 
+def _v13b_text_sel(name_p: Int) abi("C") -> Int:
+    return 1 if _cstr_eq(name_p, "UTF8String") else 0
+
+
+def _v13b_text_msg(receiver: UInt64, selector: Int) abi("C") -> Int:
+    if selector != 1 or receiver == 0:
+        return 0
+    return Int(receiver)
+
+
 def test_v13b_cvars_archive_console_shift_hud_a11y_mobile_ime_promotion_and_unrender() raises:
     """Verifies v13-B cuts (#017, #026, #099, #032):
       1. `CVarRegistry.save_archive` / `load_archive` (`cvars.cfg`) persisting `CVAR_FLAG_ARCHIVE` CVars.
@@ -6970,13 +6980,22 @@ def test_v13b_cvars_archive_console_shift_hud_a11y_mobile_ime_promotion_and_unre
     assert_equal(_ios_imp_is_secure_text_entry(UInt64(1), 0), UInt8(0))
     iw.set_virtual_keyboard(True, VKB_TYPE_PASSWORD)
     assert_equal(_ios_imp_is_secure_text_entry(UInt64(1), 0), UInt8(1))
-    # Deliver UTF-8 text & deleteBackward through ObjC UIKeyInput IMPs
-    var sample_txt = String("hi!")
+    # macOS loads libobjc even without UIKit. Mock UTF8String dispatch
+    # so objc_msgSend never receives the raw bytes as an NSString.
+    var sample_txt = String("hi!é")
+    ios_bridge_bind_objc_runtime(
+        Int(_v13b_fn_addr(_v13b_text_sel)), Int(_v13b_fn_addr(_v13b_text_msg)), 0, iw.backing_scale
+    )
     _ios_imp_insert_text(UInt64(1), 0, UInt64(Int(sample_txt.as_c_string_span().ptr())))
-    _ = sample_txt.byte_length()
+    var objc_text = iw.drain_text_input()
+    # Exercise the host fallback separately, with runtime dispatch disabled.
+    ios_bridge_bind_objc_runtime(0, 0, 0, iw.backing_scale)
+    _ios_imp_insert_text(UInt64(1), 0, UInt64(Int(sample_txt.as_c_string_span().ptr())))
+    ios_bridge_bind_objc_runtime(iw.fn_sel_reg, iw.fn_msg_send, iw.fn_msg_send_stret, iw.backing_scale)
     _ios_imp_delete_backward(UInt64(1), 0)
     _ios_imp_delete_backward(UInt64(1), 0)
-    assert_equal(iw.drain_text_input(), "hi!")
+    assert_equal(objc_text, sample_txt)
+    assert_equal(iw.drain_text_input(), sample_txt)
     assert_equal(iw.drain_delete_backward_count(), 2)
 
     # CADisplayLink ProMotion 60-120 Hz pacing & thermal throttling step-down

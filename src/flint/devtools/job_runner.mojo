@@ -512,14 +512,22 @@ struct JobRunner(Movable):
         return True
 
     def prune_finished(mut self, keep: Int = MAX_FINISHED_JOBS):
-        """Bounds the job list: keeps the `keep` newest finished jobs, every running or still reaping
-        one, and `last_completed_id` (for `latest_diagnostics`)."""
-        var finished = 0
+        """Keep active and reaping jobs plus up to `keep` finished jobs, including the
+        latest completion for diagnostics. A zero limit still preserves that completion."""
+        if len(self.jobs) <= keep:
+            return
+        # Jobs are stored in launch order. The last one to finish might be
+        # older than every other retained job, so reserve its slot first.
+        var latest = self.find_index(self.last_completed_id)
+        var remaining = keep
+        if latest >= 0 and self.jobs[latest].is_finished() and not self.jobs[latest].is_reaping():
+            remaining -= 1
         var i = len(self.jobs) - 1
         while i >= 0:
-            if self.jobs[i].is_finished() and not self.jobs[i].is_reaping():
-                finished += 1
-                if finished > keep and self.jobs[i].id != self.last_completed_id:
+            if i != latest and self.jobs[i].is_finished() and not self.jobs[i].is_reaping():
+                if remaining > 0:
+                    remaining -= 1
+                else:
                     _ = self.jobs.pop(i)
             i -= 1
 

@@ -140,14 +140,17 @@ def main() raises:
     var rep_clean = cook_workspace(pa_ws, clean_pack, pool, cache_dir=tmp + "/fresh-cache", page_align=False)
     var arch_edit = FlpkV3MappedArchive.open(pa_compact)
     var rd_edit = arch_edit.read_by_path("a.json", 0)
+    var identical = read_bytes(pa_compact) == read_bytes(clean_pack)
     var edit_ok = (
         saved_stamp == 0 and restored_stamp == 0 and rep_clean.ok
-        and read_bytes(pa_compact) == read_bytes(clean_pack)
+        and identical
         and rep_pa1.ok
         and rep_pa2.ok
         and sz_compact > 0
         and sz_aligned > sz_compact
         and rep_edit.ok
+        and rep_edit.used_incremental_pack
+        and rep_edit.chunks_reused_from_pack >= 2
         and arch_edit.valid
         and rd_edit[0]
         and _bytes_equal_str(rd_edit[1], '{"k":"BBBB"}\n')
@@ -156,7 +159,8 @@ def main() raises:
     _ = runner.check(
         "t2_api_same_size_edit_and_page_align_false",
         edit_ok,
-        "sz_aligned=" + String(sz_aligned) + " sz_compact=" + String(sz_compact),
+        "sz_aligned=" + String(sz_aligned) + " sz_compact=" + String(sz_compact)
+        + " identical=" + String(identical) + " reused=" + String(rep_edit.chunks_reused_from_pack),
     )
 
     var damaged = read_bytes(pa_compact)

@@ -1971,6 +1971,18 @@ def pack_workspace_incremental(
     """Builds a valid `.flpk` v3 archive by raw-copying unchanged pre-compressed entry slabs
     directly from `prior_flpk_path` (zero decompression, zero LZ4 re-compression!) and appending
     only `fresh_chunks` for dirty/new assets (`#068`)."""
+    return _pack_workspace_incremental(
+        prior_flpk_path, keep_asset_uuids, fresh_chunks, page_align, List[String]()
+    )
+
+
+def _pack_workspace_incremental(
+    prior_flpk_path: String,
+    keep_asset_uuids: List[AssetUuid],
+    fresh_chunks: List[FlpkBuildChunk],
+    page_align: Bool,
+    workspace_paths: List[String],
+) -> IncrementalPackResult:
     var res = IncrementalPackResult()
     var prior = FlpkV3MappedArchive.open(prior_flpk_path)
     if not prior.valid:
@@ -2071,6 +2083,33 @@ def pack_workspace_incremental(
     if UInt64(n) > FLPK_MAX_ENTRIES:
         prior.close()
         return res^
+    # A full cook emits each asset in directory traversal order. Appending
+    # dirty assets after reused ones otherwise changes the TOC and payload
+    # offsets. Link indices backwards to preserve each bundle's subchunk order
+    # without moving compressed data or sorting by numeric sub-ID.
+    var order = List[Int](capacity=n)
+    if len(workspace_paths) == 0:
+        for i in range(n):
+            order.append(i)
+    else:
+        var first = Dict[String, Int]()
+        var following = List[Int](length=n, fill=-1)
+        for i in range(n - 1, -1, -1):
+            ref path = entries[i].rel_path
+            following[i] = first.get(path, -1)
+            first[path] = i
+        for path in workspace_paths:
+            var idx = first.get(path, -1)
+            if idx < 0:
+                prior.close()
+                return res^
+            while idx >= 0:
+                order.append(idx)
+                idx = following[idx]
+        if len(order) != n:
+            prior.close()
+            return res^
+
     var hcap = 0 if n == 0 else 16
     while n > 0 and hcap < max(16, n * 2):
         if UInt64(hcap) > FLPK_MAX_HASH_CAP // 2:
@@ -2087,7 +2126,7 @@ def pack_workspace_incremental(
     var wide_bytes = 0
     var max_path_len = 0
     for i in range(n):
-        ref p = entries[i].rel_path
+        ref p = entries[order[i]].rel_path
         var plen = p.byte_length()
         if plen > max_path_len:
             max_path_len = plen
@@ -2105,7 +2144,7 @@ def pack_workspace_incremental(
     var str_packed = List[UInt32](capacity=n)
     var path_offsets = Dict[String, UInt32]()
     for i in range(n):
-        ref e = entries[i]
+        ref e = entries[order[i]]
         var cached_off = path_offsets.get(e.rel_path)
         if cached_off:
             str_packed.append(cached_off.value())
@@ -2136,7 +2175,7 @@ def pack_workspace_incremental(
     var cur_off = _inc_align_up(meta_end, slab_align) if n > 0 else meta_end
     var offsets = List[Int](capacity=n)
     for i in range(n):
-        var slen = entries[i].stored_len()
+        var slen = entries[order[i]].stored_len()
         cur_off = _inc_align_up(cur_off, slab_align if slen >= 4096 and page_align else 64)
         offsets.append(cur_off)
         cur_off += slen
@@ -2155,7 +2194,7 @@ def pack_workspace_incremental(
     var p_sub = List[UInt16](length=hcap, fill=0)
 
     for i in range(n):
-        ref e = entries[i]
+        ref e = entries[order[i]]
         var ins_hi = e.uuid.hi
         var ins_lo = e.uuid.lo
         var ins_toc = UInt32(i)
@@ -2215,7 +2254,7 @@ def pack_workspace_incremental(
     _inc_put_u64_le(out, UInt64(0))
 
     for i in range(n):
-        ref e = entries[i]
+        ref e = entries[order[i]]
         _inc_put_u64_le(out, e.uuid.hi)
         _inc_put_u64_le(out, e.uuid.lo)
         _inc_put_u64_le(out, fnv64_str(e.rel_path))
@@ -2261,7 +2300,7 @@ def pack_workspace_incremental(
     out.resize(total_bytes, UInt8(0))
     var out_base = Int(out.unsafe_ptr())
     for i in range(n):
-        ref e = entries[i]
+        ref e = entries[order[i]]
         var slen = e.stored_len()
         if slen <= 0:
             continue
@@ -2755,8 +2794,8 @@ def cook_workspace(
                 rep.elapsed_ms = (get_time() - t0) * 1000.0
                 return rep^
 
-            var inc_res = pack_workspace_incremental(
-                output_flpk, keep_uuids, dirty_chunks, page_align=page_align
+            var inc_res = _pack_workspace_incremental(
+                output_flpk, keep_uuids, dirty_chunks, page_align, rel_paths
             )
             if inc_res.ok and len(inc_res.flpk_bytes) >= FLPK_HEADER_BYTES:
                 rep.ok = write_file_durable(output_flpk, inc_res.flpk_bytes)
