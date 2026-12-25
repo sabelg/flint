@@ -71,6 +71,8 @@ SUPPORTED_NATIVE_OPS = (
     "sheet-metal-demo",
     "export-3mf-demo",
     "joints-pdf-demo",
+    "polybrush-demo",
+    "hair-groom-demo",
 )
 
 CONTACT_NAMES = ("INTERSECTING", "CONTACT", "NEAR_GAP", "DISJOINT")

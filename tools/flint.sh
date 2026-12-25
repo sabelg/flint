@@ -1386,6 +1386,7 @@ cmd_build() {
             "${ROOT}/tests/test_flint_sheet_metal_3mf.mojo"
             "${ROOT}/tests/test_flint_joints_pdf_svg.mojo"
             "${ROOT}/tests/test_flint_polybrush_gpu.mojo"
+            "${ROOT}/tests/test_flint_mesh2hair_gpu.mojo"
             "${ROOT}/tools/cad_v6_tool.mojo"
         )
         build_outs+=(
@@ -1403,6 +1404,7 @@ cmd_build() {
             "${ROOT}/build/flint-sheet-metal-3mf-test"
             "${ROOT}/build/flint-joints-pdf-svg-test"
             "${ROOT}/build/flint-polybrush-gpu-test"
+            "${ROOT}/build/flint-mesh2hair-gpu-test"
             "${ROOT}/build/flint-cad-v6"
         )
         build_labels+=(
@@ -1420,6 +1422,7 @@ cmd_build() {
             "tests/test_flint_sheet_metal_3mf.mojo -> build/flint-sheet-metal-3mf-test"
             "tests/test_flint_joints_pdf_svg.mojo -> build/flint-joints-pdf-svg-test"
             "tests/test_flint_polybrush_gpu.mojo -> build/flint-polybrush-gpu-test"
+            "tests/test_flint_mesh2hair_gpu.mojo -> build/flint-mesh2hair-gpu-test"
             "tools/cad_v6_tool.mojo -> build/flint-cad-v6"
         )
     fi
@@ -1624,6 +1627,7 @@ CORE_TEST_SUITES=(
     test_flint_sheet_metal_3mf
     test_flint_joints_pdf_svg
     test_flint_polybrush_gpu
+    test_flint_mesh2hair_gpu
     test_flint_v11g_studio_hardening
     test_flint_v11g_media_and_ui
     test_e2e
@@ -1845,6 +1849,8 @@ run_cad_v6_suites() {
     "${ROOT}/build/flint-joints-pdf-svg-test"
     echo "[Flint] Running Flint Polybrush GPU Mesh Sculpting, Painting & Scattering test suite..."
     "${ROOT}/build/flint-polybrush-gpu-test"
+    echo "[Flint] Running Flint Mesh2Hair GPU Grooming, FTL-XPBD Physics & Ogawa Alembic test suite..."
+    "${ROOT}/build/flint-mesh2hair-gpu-test"
     echo "[Flint] Building & smoke-checking Flint v6 Native CAD CLI (tools/cad_v6_tool.mojo -> build/flint-cad-v6 info)..."
     resolve_mojo
     compile_mojo "${ROOT}/tools/cad_v6_tool.mojo" "${ROOT}/build/flint-cad-v6"

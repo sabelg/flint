@@ -42,6 +42,30 @@ from flint.procedural.brep_boolean_v6 import (
 from flint.procedural.brep_predicates import orient3d_exact
 from flint.procedural.brep_query import brep_measure, brep_validate
 from flint.procedural.brep_topo import TopoBRep
+from flint.procedural.polybrush_gpu import (
+    MIRROR_X,
+    MIRROR_Z,
+    PolybrushSettings,
+    export_polybrush_glb,
+    make_polybrush_terrain,
+    polybrush_paint_stroke,
+    polybrush_scatter_stroke,
+    polybrush_sculpt_stroke,
+    polybrush_taubin_smooth_stroke,
+)
+from flint.procedural.mesh2hair_gpu import (
+    GROOM_MASK_ALL,
+    GROOM_MASK_SCALP_ONLY,
+    GroomExportOptions,
+    HAIR_BRUSH_COMB,
+    HairPhysicsConfig,
+    HairSculptSettings,
+    export_groom_alembic_ogawa,
+    generate_joe_higan_groom,
+    generate_metahuman_5zone_groom,
+    hair_sculpt_stroke,
+    step_hair_physics,
+)
 from flint.procedural.cad_dsl_gpu import lint_part, preset_steel_flange
 from flint.procedural.cad_nurbs_gpu import (
     ROLLING_BALL_OUT_STRIDE,
@@ -1818,8 +1842,80 @@ def _cmd_joints_pdf_demo() raises -> String:
     )
 
 
+def _cmd_polybrush_demo() raises -> String:
+    """Run Flint Polybrush GPU sculpt + Taubin smooth + 4-ch splat + Poisson scatter + GLB export."""
+    var m = make_polybrush_terrain(32, Float32(8.0), True)
+    var cfg = PolybrushSettings.defaults()
+    cfg.radius = Float32(1.5)
+    cfg.strength = Float32(0.55)
+    cfg.mirror_mask = MIRROR_X | MIRROR_Z
+    var rs = polybrush_sculpt_stroke(m, Vec3(1.5, 0.0, 1.2), Vec3(0.0, 1.0, 0.0), cfg, use_gpu=True)
+    var rsm = polybrush_taubin_smooth_stroke(m, Vec3(1.5, 0.0, 1.2), cfg, use_gpu=True)
+    cfg.splat_channel = Int32(2)
+    var rp = polybrush_paint_stroke(m, Vec3(1.5, 0.0, 1.2), cfg, is_splat=True, use_gpu=True)
+    var rsc = polybrush_scatter_stroke(m, Vec3(1.5, 0.0, 1.2), cfg)
+    var glb = export_polybrush_glb(m, "FlintPolybrushDemo")
+    var ok = rs.ok and rsm.ok and rp.ok and rsc.ok and len(glb) > 20000
+    var errors = 0 if ok else 1
+    return (
+        '{"command": "polybrush-demo", "used_gpu": '
+        + _json_bool(rs.used_gpu and rsm.used_gpu and rp.used_gpu)
+        + ', "verts_modified": '
+        + String(rs.verts_modified)
+        + ', "scattered": '
+        + String(rsc.instances_added)
+        + ', "glb_bytes": '
+        + String(len(glb))
+        + ', "errors": '
+        + String(errors)
+        + ', "ok": '
+        + _json_bool(ok)
+        + "}"
+    )
+
+
+def _cmd_hair_groom_demo() raises -> String:
+    """Run Flint Mesh2Hair 5-zone MetaHuman + Joe Higan groom, Hair Curves Comb, GPU FTL-XPBD & UE5 Ogawa .abc export."""
+    var mh = generate_metahuman_5zone_groom(seed=42)
+    var joe = generate_joe_higan_groom(seed=77)
+    var sc_cfg = HairSculptSettings.defaults()
+    sc_cfg.brush = HAIR_BRUSH_COMB
+    var r_sc = hair_sculpt_stroke(joe, Vec3(0.45, 1.85, 0.35), Vec3(0.20, -0.10, 0.12), sc_cfg)
+    var ph_cfg = HairPhysicsConfig.defaults()
+    var r_ph = step_hair_physics(mh, ph_cfg, use_gpu=True)
+    var abc_all = export_groom_alembic_ogawa(mh, GroomExportOptions.ue5_metahuman(GROOM_MASK_ALL))
+    var abc_scalp = export_groom_alembic_ogawa(mh, GroomExportOptions.ue5_metahuman(GROOM_MASK_SCALP_ONLY))
+    var ok = (
+        r_sc.ok
+        and r_ph.ok
+        and r_ph.max_len_err < Float32(1.0e-4)
+        and len(abc_all) > 40000
+        and len(abc_scalp) < len(abc_all)
+    )
+    var errors = 0 if ok else 1
+    return (
+        '{"command": "hair-groom-demo", "used_gpu": '
+        + _json_bool(r_ph.used_gpu)
+        + ', "metahuman_strands": '
+        + String(mh.alive_count())
+        + ', "joe_strands": '
+        + String(joe.alive_count())
+        + ', "sculpted_strands": '
+        + String(r_sc.strands_modified)
+        + ', "abc_all_bytes": '
+        + String(len(abc_all))
+        + ', "abc_scalp_bytes": '
+        + String(len(abc_scalp))
+        + ', "errors": '
+        + String(errors)
+        + ', "ok": '
+        + _json_bool(ok)
+        + "}"
+    )
+
+
 def cad_v6_supported_commands() -> List[String]:
-    """Return the canonical list of 23 supported Flint v6 CAD CLI subcommands."""
+    """Return the canonical list of 25 supported Flint v6 CAD CLI subcommands."""
     var cmds = List[String]()
     cmds.append("info")
     cmds.append("gcs-demo")
@@ -1844,6 +1940,8 @@ def cad_v6_supported_commands() -> List[String]:
     cmds.append("sheet-metal-demo")
     cmds.append("export-3mf-demo")
     cmds.append("joints-pdf-demo")
+    cmds.append("polybrush-demo")
+    cmds.append("hair-groom-demo")
     return cmds^
 
 
@@ -1895,6 +1993,10 @@ def run_cad_v6_command(cmd: String, extra_arg: String = "") raises -> String:
         return _cmd_export_3mf_demo()
     if cmd == "joints-pdf-demo":
         return _cmd_joints_pdf_demo()
+    if cmd == "polybrush-demo":
+        return _cmd_polybrush_demo()
+    if cmd == "hair-groom-demo":
+        return _cmd_hair_groom_demo()
     return (
         '{"command": '
         + json_quote(cmd)

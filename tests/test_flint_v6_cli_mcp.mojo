@@ -37,7 +37,7 @@ def _assert_cmd_ok(cmd: String, json_out: String) raises:
 
 def test_cad_v6_cli_all_subcommands() raises:
     var cmds = cad_v6_supported_commands()
-    assert_equal(len(cmds), 23)
+    assert_equal(len(cmds), 25)
 
     # 1. info (all 14 v6 CAD modules)
     var info_json = run_cad_v6_command("info")
@@ -241,7 +241,17 @@ def test_cad_v6_cli_all_subcommands() raises:
     assert_true('"collisions": 0' in jp_json)
     assert_true('"pdf_holes": 2' in jp_json)
 
-    # 24. Unknown command fails cleanly
+    # 24. polybrush-demo (GPU sculpt + Taubin smooth + splat + Poisson scatter + GLB)
+    var pb_json = run_cad_v6_command("polybrush-demo")
+    _assert_cmd_ok("polybrush-demo", pb_json)
+    assert_true('"glb_bytes":' in pb_json)
+
+    # 25. hair-groom-demo (5-zone MetaHuman + Joe Higan groom + GPU FTL-XPBD + UE5 Ogawa .abc)
+    var hg_json = run_cad_v6_command("hair-groom-demo")
+    _assert_cmd_ok("hair-groom-demo", hg_json)
+    assert_true('"abc_all_bytes":' in hg_json)
+
+    # 26. Unknown command fails cleanly
     var bad_json = run_cad_v6_command("nonexistent-subcmd")
     assert_true('"ok": false' in bad_json)
     assert_true('"errors": 1' in bad_json)

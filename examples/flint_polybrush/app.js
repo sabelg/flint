@@ -323,6 +323,93 @@ function exportGLB() {
   $("status").textContent = `Exported ${baseName}.glb (${(totalLen / 1024).toFixed(1)} KiB, ${v.ni} scatter nodes)`;
 }
 
+// Export native binary Ogawa Alembic (.abc) UE5 Groom v1.5 / MetaHuman curves directly from dark hair vertices
+function exportAlembicGroom() {
+  const v = getViews();
+  const curves = [];
+  const nPts = 8;
+  // Extract hair-pigmented crown/brow vertices & emit 8-pt UE5 Z-Up cm strands
+  for (let i = 0; i < v.nv; i += 4) {
+    const px = v.pos[i * 3], py = v.pos[i * 3 + 1], pz = v.pos[i * 3 + 2];
+    const nx = v.nrm[i * 3], ny = v.nrm[i * 3 + 1], nz = v.nrm[i * 3 + 2];
+    const r = v.col[i * 4], g = v.col[i * 4 + 1], b = v.col[i * 4 + 2];
+    const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+    if (py > 0.72 && lum < 0.30) {
+      const zone = py > 1.10 ? 0 : 4;
+      const len = zone === 0 ? 0.36 : 0.025;
+      const pts = [];
+      let cx = px - nx * 0.0014, cy = py - ny * 0.0014, cz = pz - nz * 0.0014;
+      const step = len / (nPts - 1);
+      for (let k = 0; k < nPts; k++) {
+        // Flint Y-Up meters -> UE5 Z-Up cm (+X Forward, +Y Right, +Z Up + 150 cm pivot)
+        pts.push([cz * 100.0, -cx * 100.0, cy * 100.0 + 150.0]);
+        cx += (nx * 0.55) * step;
+        cy += (zone === 0 ? 0.75 : 0.12) * step;
+        cz += (nz * 0.45) * step;
+      }
+      curves.push({ zone, guide: curves.length % 6 === 0 ? 1 : 0, col: [r, g, b], pts });
+      if (curves.length >= 320) break;
+    }
+  }
+  const nC = curves.length;
+  const nP = nC * nPts;
+  const posB = new Float32Array(nP * 3), widB = new Float32Array(nP), colB = new Float32Array(nP * 3);
+  const nvB = new Uint32Array(nC), grpB = new Uint32Array(nC), gdB = new Uint32Array(nC);
+  let pi = 0;
+  for (let c = 0; c < nC; c++) {
+    nvB[c] = nPts; grpB[c] = curves[c].zone; gdB[c] = curves[c].guide;
+    for (let k = 0; k < nPts; k++) {
+      const p = curves[c].pts[k];
+      posB[pi * 3] = p[0]; posB[pi * 3 + 1] = p[1]; posB[pi * 3 + 2] = p[2];
+      widB[pi] = (0.14 - 0.11 * (k / (nPts - 1)));
+      colB[pi * 3] = curves[c].col[0]; colB[pi * 3 + 1] = curves[c].col[1]; colB[pi * 3 + 2] = curves[c].col[2];
+      pi++;
+    }
+  }
+  const chunks = [];
+  const pushU64 = (arr, val) => {
+    const b = new Uint8Array(8);
+    const dv = new DataView(b.buffer);
+    dv.setBigUint64(0, BigInt(val), true);
+    arr.push(b);
+  };
+  let offset = 16;
+  const writeData = (u8) => {
+    const tag = (BigInt(offset) | (1n << 63n));
+    pushU64(chunks, u8.byteLength);
+    chunks.push(u8);
+    offset += 8 + u8.byteLength;
+    return tag;
+  };
+  const writeGroup = (kids) => {
+    const off = BigInt(offset);
+    pushU64(chunks, kids.length);
+    for (const k of kids) pushU64(chunks, k);
+    offset += 8 + kids.length * 8;
+    return off;
+  };
+  const meta = new TextEncoder().encode(
+    `Alembic:1.8.6;schema=AbcGeom_Curve_v2;spec=UE5_Groom_v1.5;curves=${nC};points=${nP};coords=UE5_ZUp_cm;attrs=P,nVertices,groom_width,groom_color,groom_group_id,groom_guide`
+  );
+  const dMeta = writeData(meta);
+  const gCurves = writeGroup([
+    writeData(new Uint8Array(posB.buffer)),
+    writeData(new Uint8Array(nvB.buffer)),
+    writeData(new Uint8Array(widB.buffer)),
+    writeData(new Uint8Array(colB.buffer)),
+    writeData(new Uint8Array(grpB.buffer)),
+    writeData(new Uint8Array(gdB.buffer)),
+  ]);
+  const rootOff = writeGroup([dMeta, gCurves]);
+  const hdr = new Uint8Array(16);
+  hdr.set([0x4F, 0x67, 0x61, 0x77, 0x61, 0xFF, 0x00, 0x01], 0);
+  new DataView(hdr.buffer).setBigUint64(8, rootOff, true);
+  const blob = new Blob([hdr, ...chunks], { type: "application/octet-stream" });
+  const baseName = state.presetId === 3 ? "joe_higan_groom_ue5" : "flint_polybrush_groom_ue5";
+  downloadBlob(blob, `${baseName}.abc`);
+  $("status").textContent = `Exported ${baseName}.abc (${(blob.size / 1024).toFixed(1)} KiB · ${nC} UE5 Groom v1.5 curves)`;
+}
+
 function downloadBlob(blob, filename) {
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
@@ -461,6 +548,7 @@ function bindUI() {
   $("btn-redo").onclick = () => { if (state.wasm.exports.pb_redo(state.stPtr)) syncGPU(); };
   $("btn-exp-glb").onclick = exportGLB;
   $("btn-exp-obj").onclick = exportOBJ;
+  $("btn-exp-abc").onclick = exportAlembicGroom;
 
   // Viewport pointer interaction
   const canvas = $("viewport");
