@@ -37,7 +37,7 @@ def _assert_cmd_ok(cmd: String, json_out: String) raises:
 
 def test_cad_v6_cli_all_subcommands() raises:
     var cmds = cad_v6_supported_commands()
-    assert_equal(len(cmds), 27)
+    assert_equal(len(cmds), 29)
 
     # 1. info (all 14 v6 CAD modules)
     var info_json = run_cad_v6_command("info")
@@ -261,7 +261,18 @@ def test_cad_v6_cli_all_subcommands() raises:
     _assert_cmd_ok("print-prep-demo", pp_json)
     assert_true('"pins": 2' in pp_json)
 
-    # 28. Unknown command fails cleanly
+    # 28. taper-inspect (75-part 2-octave Synth Keyboard .taper audit)
+    var ti_json = run_cad_v6_command("taper-inspect")
+    _assert_cmd_ok("taper-inspect", ti_json)
+    assert_true('"parts": 75' in ti_json)
+    assert_true('"watertight": true' in ti_json)
+
+    # 29. taper-deliver (atomic view.glb + solid.step + print.stl + preview.ppm)
+    var td_json = run_cad_v6_command("taper-deliver")
+    _assert_cmd_ok("taper-deliver", td_json)
+    assert_true('"glb_bytes":' in td_json and '"step_bytes":' in td_json)
+
+    # 30. Unknown command fails cleanly
     var bad_json = run_cad_v6_command("nonexistent-subcmd")
     assert_true('"ok": false' in bad_json)
     assert_true('"errors": 1' in bad_json)

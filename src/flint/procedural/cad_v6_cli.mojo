@@ -83,6 +83,12 @@ from flint.procedural.oxysculpt_gpu import (
     oxy_subdivide_loop,
     oxy_vdb_from_oxyspheres,
 )
+from flint.procedural.taper_dsl import (
+    taper_deliver,
+    taper_eval_source,
+    taper_example_synth,
+    taper_inspect,
+)
 from flint.procedural.cad_dsl_gpu import lint_part, preset_steel_flange
 from flint.procedural.cad_nurbs_gpu import (
     ROLLING_BALL_OUT_STRIDE,
@@ -2004,8 +2010,84 @@ def _cmd_print_prep_demo() raises -> String:
     )
 
 
+def _cmd_taper_inspect(extra_arg: String = "") -> String:
+    """Inspect a .taper design (file path in extra_arg or built-in 2-octave Synth Keyboard)."""
+    var src = taper_example_synth()
+    var source_lbl = String("builtin:synth.taper")
+    if extra_arg.byte_length() > 0:
+        var rb = read_bytes(extra_arg)
+        if not rb[0]:
+            return '{"command": "taper-inspect", "source": ' + json_quote(extra_arg) + ', "error": "file_read_failed", "errors": 1, "ok": false}'
+        var s = String("")
+        for i in range(len(rb[1])):
+            s += chr(Int(rb[1][i]))
+        src = s
+        source_lbl = extra_arg
+    var sc = taper_eval_source(src)
+    var rep = taper_inspect(sc)
+    var errors = 0 if rep.ok else 1
+    return (
+        '{"command": "taper-inspect", "source": '
+        + json_quote(source_lbl)
+        + ', "design": '
+        + json_quote(rep.design_name)
+        + ', "params": '
+        + String(rep.param_count)
+        + ', "parts": '
+        + String(rep.part_count)
+        + ', "tris": '
+        + String(rep.total_tris)
+        + ', "open_edges": '
+        + String(rep.open_edges)
+        + ', "watertight": '
+        + _json_bool(rep.watertight)
+        + ', "volume_cm3": '
+        + _json_f64(Float64(rep.volume_cm3))
+        + ', "errors": '
+        + String(errors)
+        + ', "ok": '
+        + _json_bool(rep.ok)
+        + "}"
+    )
+
+
+def _cmd_taper_deliver(extra_arg: String = "") -> String:
+    """Run atomic .taper multi-artifact deliver (view.glb + solid.step + print.stl + preview.ppm)."""
+    var src = taper_example_synth()
+    if extra_arg.byte_length() > 0:
+        var rb = read_bytes(extra_arg)
+        if not rb[0]:
+            return '{"command": "taper-deliver", "source": ' + json_quote(extra_arg) + ', "error": "file_read_failed", "errors": 1, "ok": false}'
+        var s = String("")
+        for i in range(len(rb[1])):
+            s += chr(Int(rb[1][i]))
+        src = s
+    var sc = taper_eval_source(src)
+    var b = taper_deliver(sc)
+    var errors = 0 if b.ok else 1
+    return (
+        '{"command": "taper-deliver", "design": '
+        + json_quote(sc.design_name)
+        + ', "parts": '
+        + String(len(sc.parts))
+        + ', "glb_bytes": '
+        + String(len(b.view_glb))
+        + ', "step_bytes": '
+        + String(b.solid_step.byte_length())
+        + ', "stl_bytes": '
+        + String(len(b.print_stl))
+        + ', "ppm_bytes": '
+        + String(len(b.preview_ppm))
+        + ', "errors": '
+        + String(errors)
+        + ', "ok": '
+        + _json_bool(b.ok)
+        + "}"
+    )
+
+
 def cad_v6_supported_commands() -> List[String]:
-    """Return the canonical list of 27 supported Flint v6 CAD CLI subcommands."""
+    """Return the canonical list of 29 supported Flint v6 CAD CLI subcommands."""
     var cmds = List[String]()
     cmds.append("info")
     cmds.append("gcs-demo")
@@ -2034,6 +2116,8 @@ def cad_v6_supported_commands() -> List[String]:
     cmds.append("hair-groom-demo")
     cmds.append("sculpt-clay-demo")
     cmds.append("print-prep-demo")
+    cmds.append("taper-inspect")
+    cmds.append("taper-deliver")
     return cmds^
 
 
@@ -2093,6 +2177,10 @@ def run_cad_v6_command(cmd: String, extra_arg: String = "") raises -> String:
         return _cmd_sculpt_clay_demo()
     if cmd == "print-prep-demo":
         return _cmd_print_prep_demo()
+    if cmd == "taper-inspect":
+        return _cmd_taper_inspect(extra_arg)
+    if cmd == "taper-deliver":
+        return _cmd_taper_deliver(extra_arg)
     return (
         '{"command": '
         + json_quote(cmd)

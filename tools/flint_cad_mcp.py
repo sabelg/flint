@@ -75,6 +75,8 @@ SUPPORTED_NATIVE_OPS = (
     "hair-groom-demo",
     "sculpt-clay-demo",
     "print-prep-demo",
+    "taper-inspect",
+    "taper-deliver",
 )
 
 CONTACT_NAMES = ("INTERSECTING", "CONTACT", "NEAR_GAP", "DISJOINT")
