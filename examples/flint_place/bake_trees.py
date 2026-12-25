@@ -35,8 +35,8 @@ for k in range(7):
     if k in (2, 3) and tk is not None: ax_ = tk[0].copy(); ax_[:, [0, 2]] *= 1.35; tk = (ax_,) + tuple(tk[1:])
     R = np.percentile(np.hypot(lp[:, 0], lp[:, 2]), 97)
     crown = lp.mean(0); d = lp - [0, np.median(lp[:, 1]), 0]; soft = unit(d * [1, .75, 1] / [R, H * .4, R] + [0, .25, 0]); ln2 = unit(ln * .45 + soft); dep = np.clip(np.sqrt((lp[:, 0] ** 2 + lp[:, 2] ** 2)) / R, 0, 1); ao = .52 + .48 * dep ** 1.2; ao *= .80 + .20 * np.clip(lp[:, 1] / H, 0, 1); lc2 = lc * ao[:, None]
-    if tk is not None: parts.append((tk[0], tk[1], np.tile(np.array(wc), (len(tk[0]), 1)) * (.8 + .2 * r.random((len(tk[0]), 1))), tk[3]))
-    if k in (2, 3, 4) and tk is not None: fat = tk[0].copy(); fat[:, [0, 2]] *= 1.7; parts[0] = (fat, tk[1], np.tile(np.array(wc) * .72, (len(fat), 1)), tk[3])
+    if tk is not None: parts.append((tk[0], tk[1], np.tile(np.array(wc), (len(tk[0]), 1)) * (.8 + .2 * r.random((len(tk[0]), 1))), tk[-1]))
+    if k in (2, 3, 4) and tk is not None: fat = tk[0].copy(); fat[:, [0, 2]] *= 1.7; parts[0] = (fat, tk[1], np.tile(np.array(wc) * .72, (len(fat), 1)), tk[-1])
     parts += [(wd[0], wd[1], np.tile(np.array(wc) * .8, (len(wd[0]), 1)), wd[3]), (lp, ln2, lc2, li)]
     for v in range(NV):
         B = splat(parts, H, v / NV * 2 * np.pi); a = B[..., 7:8]; al = np.clip(a * 1.35, 0, 1); c_ = B[..., :3] / np.maximum(a, .02); n_ = B[..., 3:6] / np.maximum(a, .02); n_ = unit(n_ + 1e-5); f = c_.copy(); w_ = (a[..., 0] > .02).astype('f4')
@@ -45,9 +45,9 @@ for k in range(7):
     # near: bark tubes and a few thousand cards, each standing for a small spray of leaves
     q = lp.reshape(-1, 4, 3) if len(li) * 2 == len(lp) else lp.reshape(-1, 4, 3); m = len(q); pick = r.permutation(m)[:cards]; c0 = q.mean(1)[pick]; gr = np.sqrt(m / cards) * (1.05 if k > 1 else 1.0); ax = unit(q[pick, 2] - q[pick, 0]); wd_ = unit(q[pick, 3] - q[pick, 1]); L_ = np.linalg.norm(q[pick, 2] - q[pick, 0], axis=1); L_ = np.clip(L_ * gr * (.72 if k > 1 else .9), .16, (.56, .56, .50, .50, .66, .34, .34)[k])[:, None]; w2 = L_ * (.5 if k > 1 else .42)
     cp = np.stack([c0 - ax * L_ * .5 - wd_ * w2, c0 - ax * L_ * .5 + wd_ * w2, c0 + ax * L_ * .5 + wd_ * w2, c0 + ax * L_ * .5 - wd_ * w2], 1).reshape(-1, 3); cn = np.repeat(ln2.reshape(-1, 4, 3)[pick].mean(1), 4, 0); cc = np.repeat(lc2.reshape(-1, 4, 3)[pick].mean(1), 4, 0); sl = 1 + r.integers(0, 3, cards) if k > 1 else np.zeros(cards, int); u0 = np.repeat(sl, 4) * 64; uv = np.tile(np.array([[0, 0], [63, 0], [63, 255], [0, 255]]), (cards, 1)); uv[:, 0] += u0; I_ = np.arange(cards)[:, None] * 4; ci = np.concatenate([I_ + [0, 1, 2], I_ + [0, 2, 3]])
-    tubesv = [(p_, n_, c_, np.asarray(i_).astype(int)) for p_, n_, c_, i_ in ([(tk[0], tk[1], parts[0][2], tk[3])] if tk is not None else []) + parts[-2:-1]]; keep = []
+    tubesv = [(p_, n_, c_, np.asarray(i_).astype(int)) for p_, n_, c_, i_ in ([(tk[0], tk[1], parts[0][2], tk[-1])] if tk is not None else []) + parts[-2:-1]]; keep = []
     for p_, n_, c_, i_ in tubesv:  # thick wood only
-        e = np.linalg.norm(p_[i_[:, 0]] - p_[i_[:, 1]], axis=1) + np.linalg.norm(p_[i_[:, 1]] - p_[i_[:, 2]], axis=1); i_ = i_[np.argsort(-e)[:(420 if len(p_) < 900 else 900)]]; us, iv = np.unique(i_, return_inverse=True); keep.append((p_[us], n_[us], c_[us], iv.reshape(-1, 3)))
+        e = np.linalg.norm(p_[i_[:, 0]] - p_[i_[:, 1]], axis=1) + np.linalg.norm(p_[i_[:, 1]] - p_[i_[:, 2]], axis=1); i_ = i_[np.argsort(-e)[:(440 if len(p_) < 900 else 900)]]; us, iv = np.unique(i_, return_inverse=True); keep.append((p_[us], n_[us], c_[us], iv.reshape(-1, 3)))
     vv, ii, o = [], [], 0
     for p_, n_, c_, i_ in keep: q_ = np.zeros(len(p_), [('p', '<i2', 4), ('n', 'i1', 4), ('c', 'u1', 4)]); q_['p'][:, :3] = np.round(p_ / H * 16000); q_['n'][:, :3] = np.round(n_ * 127); q_['c'][:, :3] = np.clip(c_ ** (1 / 2.2) * 255, 0, 255); q_['c'][:, 3] = 255; vv.append(q_); ii.append(i_ + o); o += len(p_)
     q_ = np.zeros(len(cp), [('p', '<i2', 4), ('n', 'i1', 4), ('c', 'u1', 4)]); q_['p'][:, :3] = np.round(cp / H * 16000); q_['p'][:, 3] = uv[:, 0].astype(int) * 1; q_['n'][:, :3] = np.round(cn * 127); q_['n'][:, 3] = uv[:, 1] // 2; q_['c'][:, :3] = np.clip(np.clip(cc, 0, 1) ** (1 / 2.2) * 255, 0, 255); q_['c'][:, 3] = 0; vv.append(q_); ii.append(ci + o); Vv = np.concatenate(vv); Ii = np.concatenate([a_.ravel() for a_ in ii]).astype('<u4'); near.append((Vv, Ii)); info.append([len(Vv), len(Ii), float(R / H)]); print(k, 'near', len(Vv), len(Ii) // 3, 'crown', round(R / H, 2), flush=True)

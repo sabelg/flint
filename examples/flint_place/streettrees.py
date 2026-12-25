@@ -42,6 +42,18 @@ if os.path.exists(f'{P}/clear.txt'):  # x z angle length width: no plants there
     for l in open(f'{P}/clear.txt'):
         if l[0] == '%': continue
         a_, b_, g_, l_, w_ = map(float, l.split()[:5]); u_ = (X[:, 0] - a_) * np.cos(g_) + (X[:, 1] - b_) * np.sin(g_); v_ = -(X[:, 0] - a_) * np.sin(g_) + (X[:, 1] - b_) * np.cos(g_); q_ = (abs(u_) > l_ / 2) | (abs(v_) > w_ / 2); X, x, z, h, k = X[q_], x[q_], z[q_], h[q_], k[q_]
+if os.path.exists(f'{P}/paved.txt'):  # no bushes on the runway
+    m_ = np.zeros((D, W), 'u1'); [cv2.fillPoly(m_, [np.int32(np.reshape([float(v) for v in l.split()[1:]], (-1, 1, 2)))], 1) for l in open(f'{P}/paved.txt') if l[:4] in ('pave', 'slab')]; q_ = m_[X[:, 1].astype(int).clip(0, D - 1), X[:, 0].astype(int).clip(0, W - 1)] == 0; X, x, z, h, k = X[q_], x[q_], z[q_], h[q_], k[q_]
+kd_ = k & 7; gone = np.zeros(len(X), bool)  # no trunk inside another: of two that stand too close the taller one stays
+for m_, r_ in ((kd_ < 2, 2.7), ((kd_ >= 2) & (kd_ < 5), 1.35)):
+    j_ = np.nonzero(m_)[0]
+    for a_, b_ in cKDTree(X[j_]).query_pairs(r_, output_type='ndarray'):
+        a_, b_ = j_[a_], j_[b_]
+        if not gone[a_] and not gone[b_] and np.hypot(*(X[a_] - X[b_])) < max(1., min(r_, .14 * max(h[a_], h[b_]) / 6 + .3)): gone[b_ if h[a_] >= h[b_] else a_] = True
+b_ = open(f'{P}/web/near.bin', 'rb').read(); n_ = struct.unpack_from('<I', b_)[0]; p_ = 4 + n_ * 8; B_ = []
+for i_ in range(n_): c_ = struct.unpack_from('<I', b_, 8 + i_ * 8)[0]; B_.append(np.frombuffer(zlib.decompress(b_[p_:p_ + c_]), 'u1')); p_ += c_
+sd_ = [np.cumsum(B_[i_].reshape(D, W), 1, dtype='u1').astype('f4') * .063 - 8.06 for i_ in (2, 5)]; at_ = lambda a_: a_[X[:, 1].astype(int).clip(0, D - 1), X[:, 0].astype(int).clip(0, W - 1)]; wet_ = (at_(sd_[1]) > .2) | (at_(sd_[0]) > -.25); gone |= wet_  # nor in the river or on a trail
+X, x, z, h, k = X[~gone], x[~gone], z[~gone], h[~gone], k[~gone]; print('trees that stood inside another, in the water or on a trail', int(gone.sum()), int(wet_.sum()))
 cell = (X[:, 1] // 64).astype(int) * 256 + (X[:, 0] // 64).astype(int); q = np.argsort(cell, kind='stable'); cell = cell[q]; out = [a_.tobytes() for a_ in (x[q], z[q], h[q], k[q], np.searchsorted(cell, np.arange(256 * 128 + 1)).astype('<u4'))]; z_ = [zlib.compress(a_, 9) for a_ in out]; open(F, 'wb').write(struct.pack('<I', len(out)) + b''.join(struct.pack('<II', len(a_), len(c_)) for a_, c_ in zip(out, z_)) + b''.join(z_))
 for g in (f'{P}/web/world.json', f'{P}/world_base.json'): J = json.load(open(g)); J['trees'] = len(X); json.dump(J, open(g, 'w'), separators=(',', ':'))
 print('missing city trees', n0, 'back in place', len(cp), 'trees now', len(X), 'kinds', np.bincount(kd))

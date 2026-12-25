@@ -37,6 +37,10 @@ if os.path.exists(f'{P}/lotedges.txt'):  # ploughed snow heaped up beside the pa
     print('snow heaps', len(M['heap']))
 if os.path.exists(f'{P}/lotlines.txt'):  # white lines of the parking lots
     M['mark'] += [[0, .1, *map(float, l.split())] for l in open(f'{P}/lotlines.txt') if l[0] != '%']
+big = []
+for q in sorted([q for q in M['court'] if q[5] == 2], key=lambda q: -q[3] * q[4]):  # the map stacks small practice pitches on big ones: keep the biggest
+    if all(math.hypot(q[0] - b_[0], q[1] - b_[1]) > (q[3] + b_[3]) * .42 for b_ in big): big.append(q)
+M['court'] = [q for q in M['court'] if q[5] != 2 or q in big]
 if os.path.exists(f'{P}/bluecourts.txt'):  # tennis courts: green all over unless they are blue in the air photo
     J_ = [tuple(map(float, l.split())) for l in open(f'{P}/bluecourts.txt') if l[0] != '%']
     for q in M['court']:

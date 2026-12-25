@@ -122,3 +122,11 @@ One command: `bash make.sh PLACE [fetch land town trees wasm check pack]`. Run o
 - **Materials with their own coordinates** (courts, rink, terraces) carry them in the place of the normal, so snow on them needs an upright normal given by hand.
 - **Traffic in bends:** an oncoming car notices you from 30 m, slows and moves over (`meet` in `life.js`). Judge drives over several runs: traffic is random, and one run proves little.
 - **Loading:** `pack.py` packs the heights smaller and writes a stamp of every file into `index.html` (`window.STAMP`), so a second visit loads from the device.
+- **Laser scan:** put LAS 1.4 tiles in `PLACE/raw/las/`, then `scan.py PLACE` once; `roofs.py` (in `rebuild.sh`, after `facades.py`) lists what stands on the roofs in `extra.roof`.
+- **After `bake_trees.py` or a new ground:** `river.py`, `spruce.py`, `needletwig.py`, then `bake_small.py`. `spruce.py` keeps its first pictures (`tree_color0.webp`, `tree_shape0.webp`, `trees_near0.bin`); delete those three when the trees were baked again. The last piece of a tree part list is its triangles (`tk[-1]`): with the wrong one, near trees lose their trunks.
+- **Order of the last steps:** `winter.py`, `season.py`, `trails.py`. Each adds to `world.json`.
+- **Buses:** `buses.py` writes `web/buses.json`; `player/timetable.js` puts each bus where the timetable has it at the clock's time.
+- **Things to do:** `player/play.js` (ski, paraglide, float, skate, putt, find places), `wild.js` (animals), `trail.js` (trail furniture), `season.js`, `valley.js` (horses, elk, half-pipe), `rooms2.js` (six more rooms, one with a piano you can play). Buttons are in `index.html`.
+- **Near trees** are sorted front to back and their leaves in eight directions; `&skip=leafsort,leafback` turns it off.
+- **Opening:** `pack.py` starts the big downloads in a small script at the top of the page (`window.EARLY`); `&noearly` turns it off.
+- **WGSL** needs brackets when `&&` and `||` are mixed, or the page does not start.

@@ -11,5 +11,8 @@ for f, pick in (('land.bin', (0,)), ('near.bin', (6,)), ('nears.bin', (6,))):
         H.append((r, len(d))); B.append(d)
     open(f'{L}/{f}', 'wb').write(struct.pack('<I', n) + b''.join(struct.pack('<II', *h) for h in H) + b''.join(B))
 V = {f: hashlib.md5(open(f'{L}/{f}', 'rb').read()).hexdigest()[:8] for f in sorted(os.listdir(L)) if f.endswith(('.bin', '.webp', '.wasm')) or f in ('world.json', 'trees_near.json')}
-s = open(f'{L}/index.html').read(); a = s.index('<script'); s = s[:a] + '<script>window.STAMP=' + json.dumps(V, separators=(',', ':')) + '</script>\n' + s[a:]; open(f'{L}/index.html', 'w').write(s)
+# the big files start to come while the page is still asking for the graphics card; the scripts all at once
+MODS = [f for f in sorted(os.listdir(L)) if f.endswith('.js') and f != 'speed.js']
+EARLY = "if(navigator.gpu&&!/[?&]noearly/.test(location.search)){const t=matchMedia('(pointer:coarse)').matches||/[?&]touch/.test(location.search);window.EARLY={};for(const f of ['world.json','land.bin','build.bin','trees.bin','far.bin','trees_near.bin','props.bin','leaves.webp','tint.webp',...(t?['nears.bin','tree_colors.webp','tree_shapes.webp','handss.webp','peakss.webp','details.webp','mids.webp']:[])]){const c=new AbortController();EARLY[f]=fetch(f+'?v='+STAMP[f],{signal:c.signal,cache:'force-cache'});EARLY[f].stop=c;EARLY[f].catch(()=>0)}}"
+s = open(f'{L}/index.html').read(); a = s.index('<script'); s = s[:a] + '<script>window.STAMP=' + json.dumps(V, separators=(',', ':')) + '</script>\n' + '<script>' + EARLY + '</script>\n' + ''.join(f'<link rel="modulepreload" href="{f}">' for f in MODS) + '\n' + s[a:]; open(f'{L}/index.html', 'w').write(s)
 print('stamped', len(V), 'files; for a phone', round(sum(os.path.getsize(f'{L}/{f}') for f in ('land.bin', 'nears.bin', 'build.bin', 'trees.bin', 'world.json')) / 1e6, 1), 'MB of map')

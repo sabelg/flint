@@ -3011,13 +3011,13 @@ w 8.00m 0.60m 10.40m 2.60m 2x1 #1f1d1c
 w 8.00m 3.80m 10.40m 5.80m 2x1 #1f1d1c
 w 12.00m 0.60m 13.60m 2.60m 2x1 #1f1d1c
 w 12.00m 3.80m 13.60m 5.80m 2x1 #1f1d1c
-F Rose brick house | 3526.24 3003.55 15.6 | 39.1928353 -106.8253868 195 0 | brick #a5705a | city | city | cap 0
-w 0.90m 0.90m 2.10m 2.40m 2x2 #e6e0d2 C
-w 0.90m 4.00m 2.10m 5.50m 2x2 #e6e0d2 C
-w 3.00m 0.90m 4.20m 2.40m 2x2 #e6e0d2 C
-w 3.00m 4.00m 4.20m 5.50m 2x2 #e6e0d2 C
-w 5.10m 0.90m 6.30m 2.40m 2x2 #e6e0d2 C
-w 5.10m 4.00m 6.30m 5.50m 2x2 #e6e0d2 C
+F Yellow Queen Anne | 3526.24 3003.55 15.6 | 39.1928353 -106.8253868 195 0 | clap #efe2b4 | city | city | cap 0
+w 0.90m 0.90m 2.10m 2.40m 2x2 #f4f0e4 C
+w 0.90m 4.00m 2.10m 5.50m 2x2 #f4f0e4 C
+w 3.00m 0.90m 4.20m 2.40m 2x2 #f4f0e4 C
+w 3.00m 4.00m 4.20m 5.50m 2x2 #f4f0e4 C
+w 5.10m 0.90m 6.30m 2.40m 2x2 #f4f0e4 C
+w 5.10m 4.00m 6.30m 5.50m 2x2 #f4f0e4 C
 F Yellow house | 3314.68 2940.57 15.6 | 39.1934589 -106.8283248 195 0 | clap #cf9f3e | city | city | cap 0
 s 0m 19.25m 3.5m 2.75m .1 1.5 #5d5046 shingle .1 #f0e9d6
 m 0m 0m 19.25m .55m brick #8a4a38

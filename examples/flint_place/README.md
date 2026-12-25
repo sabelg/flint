@@ -19,6 +19,10 @@ The first town is Aspen, Colorado, in autumn:
 | `drivesground.py` | Turns garden into driveway, parking pad or patio where the County's air photo shows pavement |
 | `realcars.py` | Parks cars where the air photo shows them (`aspen/realcars.txt`) |
 | `garages.py`, `details.py` | Garage doors where a driveway meets the wall; mats, lamps, numbers, steps, pots, carts at the doors |
+| `las.py`, `scan.py`, `roofs.py` | Read the City's laser scan and put the measured machines, vents and chimneys on the roofs |
+| `buses.py` | Real bus lines, stops and trips from the open timetable (GTFS) |
+| `season.py`, `trails.py`, `winter.py` | Things of each season; signs, boards and steps on the trails |
+| `river.py`, `spruce.py`, `needletwig.py` | Level water, better spruces from afar and up close |
 | `rebuild.sh` | Runs all of these in the right order |
 | `player/speed.js` | Speed test on the device itself: open the page with `?speed&full&time` |
 | `aspen/` | The recipe for Aspen: map area, shops, wall colours, landmarks, guided rides |
@@ -44,7 +48,8 @@ PY=/path/to/python bash make.sh aspen town check      # only some steps
 
 This was developed on one machine and has not been built from an empty folder on a second one. The
 close-up materials, the walking people and the ski runs are extra downloads into `free/`, which
-`make.sh` does not fetch.
+`make.sh` does not fetch. The laser tiles (`PLACE/raw/las/*.las`) and the bus timetable
+(`PLACE/raw/gtfs/rfta.zip`) are not fetched either; without the tiles the roofs keep their simple machines.
 
 `.agents/skills/flint-place/SKILL.md` explains each step, how to add a new town, and what we learned.
 
@@ -55,6 +60,11 @@ were looked at for colours and shapes; none is copied.
 
 - Buildings, fronts, trees and street furniture: City of Aspen GIS (CC BY 4.0), changed.
 - Ground and roofs: Pitkin County aerial photograph, 2025, changed.
+- Machines, chimneys and skylights on the roofs: laser scan 2024, City of Aspen GIS, changed.
+- Bus routes, stops and times: open timetable of the Roaring Fork Transportation Authority (winter 2026-27),
+  changed. The buses in the town are not live.
+- Where bears, moose and birds turn up: sightings shared through GBIF, places only, no names of observers.
+- The old houses: National Register of Historic Places, National Park Service.
 - Streets, trails and lifts: © OpenStreetMap contributors (ODbL).
 - Shop names and places (`aspen/shops.txt`): Overture Maps Foundation (CDLA Permissive 2.0) and OpenStreetMap.
 - Distant ground: USGS. Mountain colours: contains modified Copernicus Sentinel data 2023.

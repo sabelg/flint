@@ -243,8 +243,8 @@ if os.path.exists(f'{P}/street.txt'):  # small things seen in the open street ph
         v = [float(e) for e in q[1:]]
         if q[0] == 'road': E_['p'] = v
         elif q[0] == 'lamp': E_['lamps'].append(v)
-        elif q[0] == 'mesh':  # x z reach: board fences there are dark wire ones
+        elif q[0] in ('mesh', 'iron'):  # x z reach: board fences there are dark wire ones
             for e in M_['line'][:n0_]:
-                if e[0] == 0 and all(np.hypot(e[i] - v[0], e[i + 1] - v[1]) < v[2] for i in range(1, len(e) - 1, 2)): e[0] = 8
+                if e[0] == 0 and all(np.hypot(e[i] - v[0], e[i + 1] - v[1]) < v[2] for i in range(1, len(e) - 1, 2)): e[0] = 8 if q[0] == 'mesh' else 5
         elif q[0] == 'line': M_['line'].append([int(v[0]), *v[1:]])
 json.dump(W, open(F, 'w'), separators=(',', ':'), ensure_ascii=False); print(len(out), 'fronts,', sum(len(f.parts) for f in out), 'parts; shop fronts', a, '->', len(W['signs']), 'marks', b, '->', len(W['marks']))

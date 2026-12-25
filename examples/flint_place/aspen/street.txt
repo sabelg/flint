@@ -24,3 +24,7 @@ line 9 4802.44 3712.96 4826.44 3719.56
 line 9 4786.35 3728.44 4805.35 3733.66
 % mesh x z reach: the wire fence along Maroon Creek Road
 mesh 1436 3180 330
+% Pioneer Park has its old iron fence; a white picket fence stands before the yellow house on Bleeker (National Register, 1987)
+iron 3450 2952 46
+line 3 3514 2996.5 3521.5 2998.6
+line 3 3524.5 2999.4 3536 3002.6
