@@ -98,6 +98,27 @@ from flint.procedural.saturn_drafting import (
     saturn_layout_dimensions,
     saturn_oqa_verify_bytes,
 )
+from flint.procedural.orbitscan_metrology import (
+    MAT_MACRO,
+    MAT_STANDARD,
+    MAT_XL_450,
+    Vec3m,
+    _rot_axis_angle,
+    export_aruco_mat_3mf,
+    export_aruco_mat_pdf,
+    export_print_kit_3mf,
+    get_orbitscan_printer_profiles,
+    make_aruco_mat_layout,
+    make_autorig_compact_kit_parts,
+    make_dual_pass_test_part,
+    make_noisy_bracket_scan_fixture,
+    make_photometric_stereo_coin_fixture,
+    orbitscan_cad_cleanup,
+    orbitscan_flip_stitch,
+    orbitscan_pack_print_kit,
+    solve_photometric_stereo_4led,
+    umeyama_similarity_solve,
+)
 from flint.procedural.cad_dsl_gpu import lint_part, preset_steel_flange
 from flint.procedural.cad_nurbs_gpu import (
     ROLLING_BALL_OUT_STRIDE,
@@ -2221,8 +2242,128 @@ def _cmd_saturn_oqa(extra_arg: String = "") -> String:
     )
 
 
+def _cmd_orbitscan_metrology(extra_arg: String = "") -> String:
+    """Run Umeyama SVD true-mm calibration, 2-pass flip ICP, 4-LED photometric stereo & M2-M8 CAD cleanup."""
+    var mat_preset = MAT_STANDARD
+    var mat_name = String("standard")
+    if extra_arg == "macro":
+        mat_preset = MAT_MACRO
+        mat_name = String("macro")
+    elif extra_arg == "xl_450":
+        mat_preset = MAT_XL_450
+        mat_name = String("xl_450")
+
+    var mat = make_aruco_mat_layout(mat_preset)
+    var true_rot = _rot_axis_angle(Vec3m(0.3, -0.5, 0.8), 0.72)
+    var inv_rot = true_rot.transpose()
+    var true_t = Vec3m(14.2, -23.7, 8.5)
+    var dst_mm = List[Vec3m]()
+    var src_sfm = List[Vec3m]()
+    for i in range(len(mat.markers)):
+        var mk = mat.markers[i]
+        var q = Vec3m(mk.cx_mm, mk.cy_mm, 0.0 if (i % 3 != 0) else 6.0)
+        dst_mm.append(q)
+        src_sfm.append(inv_rot.mul_vec(q - true_t) * (1.0 / 37.5))
+    var um = umeyama_similarity_solve(src_sfm, dst_mm, True)
+
+    var pdf = export_aruco_mat_pdf(mat)
+    var tmf = export_aruco_mat_3mf(mat)
+
+    var pair = make_dual_pass_test_part()
+    var stitch = orbitscan_flip_stitch(pair[0], pair[1])
+    var srep = stitch[1]
+
+    var fx = make_photometric_stereo_coin_fixture(32, 32, 0.5, 1.8)
+    var ps = solve_photometric_stereo_4led(32, 32, 0.5, fx[0], fx[1], fx[2], fx[3], fx[4], fx[5])
+
+    var scan = make_noisy_bracket_scan_fixture()
+    var clean = orbitscan_cad_cleanup(scan)
+
+    var ok = (
+        um.ok
+        and um.rmse_mm < 1.0e-5
+        and len(pdf) > 4000
+        and len(tmf) > 8000
+        and srep.ok
+        and ps.ok
+        and clean.ok
+        and len(clean.holes_rebored) == 2
+    )
+    var errors = 0 if ok else 1
+    return (
+        '{"command": "orbitscan-metrology", "mat": '
+        + json_quote(mat_name)
+        + ', "umeyama_scale": '
+        + _json_f64(um.scale)
+        + ', "umeyama_rmse_mm": '
+        + _json_f64(um.rmse_mm)
+        + ', "flip_init_rmse_mm": '
+        + _json_f64(srep.initial_rmse_mm)
+        + ', "flip_final_rmse_mm": '
+        + _json_f64(srep.final_rmse_mm)
+        + ', "photometric_err_deg": '
+        + _json_f64(ps.mean_normal_err_deg)
+        + ', "relief_peak_mm": '
+        + _json_f64(ps.peak_height_mm)
+        + ', "rough_before_mm": '
+        + _json_f64(clean.roughness_before_mm)
+        + ', "rough_after_mm": '
+        + _json_f64(clean.roughness_after_mm)
+        + ', "holes_rebored": '
+        + String(len(clean.holes_rebored))
+        + ', "mat_pdf_bytes": '
+        + String(len(pdf))
+        + ', "mat_3mf_bytes": '
+        + String(len(tmf))
+        + ', "errors": '
+        + String(errors)
+        + ', "ok": '
+        + _json_bool(ok)
+        + "}"
+    )
+
+
+def _cmd_orbitscan_printkit(extra_arg: String = "") -> String:
+    """Run 14-printer 0/45-deg diagonal bed-fit & multi-plate .3mf AutoRig kit packer."""
+    var printers = get_orbitscan_printer_profiles()
+    var chosen_idx = 2  # Creality Ender-3 V3 (220x220x250) demonstrates 45-deg diagonal arm fit
+    if extra_arg.byte_length() > 0:
+        for i in range(len(printers)):
+            if printers[i].id == extra_arg:
+                chosen_idx = i
+                break
+    var kit = make_autorig_compact_kit_parts()
+    var pack = orbitscan_pack_print_kit(printers[chosen_idx], kit)
+    var plate0 = export_print_kit_3mf(pack, 0)
+    var ok = pack.ok and len(printers) == 14 and len(plate0) > 1000
+    var errors = 0 if ok else 1
+    return (
+        '{"command": "orbitscan-printkit", "printer_count": '
+        + String(len(printers))
+        + ', "printer": '
+        + json_quote(pack.printer_id)
+        + ', "bed_mm": "'
+        + String(Int(pack.bed_x_mm)) + "x" + String(Int(pack.bed_y_mm)) + "x" + String(Int(pack.bed_z_mm))
+        + '", "plates_used": '
+        + String(pack.plates_used)
+        + ', "diagonal_45_used": '
+        + String(pack.diagonal_45_used)
+        + ', "unplaceable": '
+        + String(pack.unplaceable_parts)
+        + ', "utilization_pct": '
+        + _json_f64(pack.bed_utilization_pct)
+        + ', "plate0_3mf_bytes": '
+        + String(len(plate0))
+        + ', "errors": '
+        + String(errors)
+        + ', "ok": '
+        + _json_bool(ok)
+        + "}"
+    )
+
+
 def cad_v6_supported_commands() -> List[String]:
-    """Return the canonical list of 31 supported Flint v6 CAD CLI subcommands."""
+    """Return the canonical list of 33 supported Flint v6 CAD CLI subcommands."""
     var cmds = List[String]()
     cmds.append("info")
     cmds.append("gcs-demo")
@@ -2255,6 +2396,8 @@ def cad_v6_supported_commands() -> List[String]:
     cmds.append("taper-deliver")
     cmds.append("saturn-draft")
     cmds.append("saturn-oqa")
+    cmds.append("orbitscan-metrology")
+    cmds.append("orbitscan-printkit")
     return cmds^
 
 
@@ -2322,6 +2465,10 @@ def run_cad_v6_command(cmd: String, extra_arg: String = "") raises -> String:
         return _cmd_saturn_draft(extra_arg)
     if cmd == "saturn-oqa":
         return _cmd_saturn_oqa(extra_arg)
+    if cmd == "orbitscan-metrology":
+        return _cmd_orbitscan_metrology(extra_arg)
+    if cmd == "orbitscan-printkit":
+        return _cmd_orbitscan_printkit(extra_arg)
     return (
         '{"command": '
         + json_quote(cmd)

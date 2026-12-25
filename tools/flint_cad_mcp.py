@@ -79,6 +79,8 @@ SUPPORTED_NATIVE_OPS = (
     "taper-deliver",
     "saturn-draft",
     "saturn-oqa",
+    "orbitscan-metrology",
+    "orbitscan-printkit",
 )
 
 CONTACT_NAMES = ("INTERSECTING", "CONTACT", "NEAR_GAP", "DISJOINT")

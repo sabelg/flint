@@ -37,7 +37,7 @@ def _assert_cmd_ok(cmd: String, json_out: String) raises:
 
 def test_cad_v6_cli_all_subcommands() raises:
     var cmds = cad_v6_supported_commands()
-    assert_equal(len(cmds), 31)
+    assert_equal(len(cmds), 33)
 
     # 1. info (all 14 v6 CAD modules)
     var info_json = run_cad_v6_command("info")
@@ -284,7 +284,19 @@ def test_cad_v6_cli_all_subcommands() raises:
     assert_true('"fixtures_passed": 3' in so_json)
     assert_true('"tamper_caught": true' in so_json)
 
-    # 32. Unknown command fails cleanly
+    # 32. orbitscan-metrology (Umeyama SVD + 2-pass flip ICP + 4-LED photometric stereo + M3/M5 re-bore)
+    var om_json = run_cad_v6_command("orbitscan-metrology")
+    _assert_cmd_ok("orbitscan-metrology", om_json)
+    assert_true('"holes_rebored": 2' in om_json)
+    assert_true('"mat_pdf_bytes":' in om_json)
+
+    # 33. orbitscan-printkit (14-printer 0/45-deg diagonal bed fit + multi-plate .3mf packer)
+    var op_json = run_cad_v6_command("orbitscan-printkit")
+    _assert_cmd_ok("orbitscan-printkit", op_json)
+    assert_true('"printer_count": 14' in op_json)
+    assert_true('"diagonal_45_used": 1' in op_json)
+
+    # 34. Unknown command fails cleanly
     var bad_json = run_cad_v6_command("nonexistent-subcmd")
     assert_true('"ok": false' in bad_json)
     assert_true('"errors": 1' in bad_json)
