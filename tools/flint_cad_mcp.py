@@ -77,6 +77,8 @@ SUPPORTED_NATIVE_OPS = (
     "print-prep-demo",
     "taper-inspect",
     "taper-deliver",
+    "saturn-draft",
+    "saturn-oqa",
 )
 
 CONTACT_NAMES = ("INTERSECTING", "CONTACT", "NEAR_GAP", "DISJOINT")

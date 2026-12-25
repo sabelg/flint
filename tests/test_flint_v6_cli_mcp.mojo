@@ -37,7 +37,7 @@ def _assert_cmd_ok(cmd: String, json_out: String) raises:
 
 def test_cad_v6_cli_all_subcommands() raises:
     var cmds = cad_v6_supported_commands()
-    assert_equal(len(cmds), 29)
+    assert_equal(len(cmds), 31)
 
     # 1. info (all 14 v6 CAD modules)
     var info_json = run_cad_v6_command("info")
@@ -272,7 +272,19 @@ def test_cad_v6_cli_all_subcommands() raises:
     _assert_cmd_ok("taper-deliver", td_json)
     assert_true('"glb_bytes":' in td_json and '"step_bytes":' in td_json)
 
-    # 30. Unknown command fails cleanly
+    # 30. saturn-draft (evidence-driven 2D drafting .DXF + vector .PDF + OQA)
+    var sd_json = run_cad_v6_command("saturn-draft")
+    _assert_cmd_ok("saturn-draft", sd_json)
+    assert_true('"verdict": "PASS"' in sd_json)
+    assert_true('"jumps_after": 0' in sd_json)
+
+    # 31. saturn-oqa (3-fixture zero-trust independent readback OQA + tamper gate)
+    var so_json = run_cad_v6_command("saturn-oqa")
+    _assert_cmd_ok("saturn-oqa", so_json)
+    assert_true('"fixtures_passed": 3' in so_json)
+    assert_true('"tamper_caught": true' in so_json)
+
+    # 32. Unknown command fails cleanly
     var bad_json = run_cad_v6_command("nonexistent-subcmd")
     assert_true('"ok": false' in bad_json)
     assert_true('"errors": 1' in bad_json)

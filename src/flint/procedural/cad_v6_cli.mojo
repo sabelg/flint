@@ -89,6 +89,15 @@ from flint.procedural.taper_dsl import (
     taper_example_synth,
     taper_inspect,
 )
+from flint.procedural.saturn_drafting import (
+    export_saturn_dxf,
+    export_saturn_pdf,
+    make_saturn_bossed_flange,
+    make_saturn_mixed_unit_chain_fixture,
+    make_saturn_stepped_shaft,
+    saturn_layout_dimensions,
+    saturn_oqa_verify_bytes,
+)
 from flint.procedural.cad_dsl_gpu import lint_part, preset_steel_flange
 from flint.procedural.cad_nurbs_gpu import (
     ROLLING_BALL_OUT_STRIDE,
@@ -2086,8 +2095,134 @@ def _cmd_taper_deliver(extra_arg: String = "") -> String:
     )
 
 
+def _cmd_saturn_draft(extra_arg: String = "") -> String:
+    """Run evidence-driven 2D CAD drafting (.DXF + vector .PDF) with constrained dimension layout & OQA."""
+    var preset = extra_arg if extra_arg.byte_length() > 0 else String("shaft")
+    var sheet = make_saturn_stepped_shaft()
+    if preset == "flange":
+        sheet = make_saturn_bossed_flange()
+    elif preset == "plate":
+        sheet = make_saturn_mixed_unit_chain_fixture()
+    else:
+        preset = String("shaft")
+
+    var lay = saturn_layout_dimensions(sheet)
+    var dxf = export_saturn_dxf(sheet)
+    var pdf = export_saturn_pdf(sheet)
+    var oqa = saturn_oqa_verify_bytes(dxf, pdf)
+    var ok = oqa.ok and lay.ok and lay.tier_jumps_after == 0 and lay.overlaps_after == 0 and oqa.verdict == "PASS"
+    var errors = 0 if ok else 1
+    return (
+        '{"command": "saturn-draft", "preset": '
+        + json_quote(preset)
+        + ', "title": '
+        + json_quote(sheet.title)
+        + ', "jumps_before": '
+        + String(lay.tier_jumps_before)
+        + ', "jumps_after": '
+        + String(lay.tier_jumps_after)
+        + ', "overlaps_after": '
+        + String(lay.overlaps_after)
+        + ', "dxf_bytes": '
+        + String(dxf.byte_length())
+        + ', "pdf_bytes": '
+        + String(len(pdf))
+        + ', "dxf_dims": '
+        + String(oqa.dxf_dims)
+        + ', "verdict": '
+        + json_quote(oqa.verdict)
+        + ', "dxf_sha256": '
+        + json_quote(oqa.dxf_sha256)
+        + ', "pdf_sha256": '
+        + json_quote(oqa.pdf_sha256)
+        + ', "errors": '
+        + String(errors)
+        + ', "ok": '
+        + _json_bool(ok)
+        + "}"
+    )
+
+
+def _cmd_saturn_oqa(extra_arg: String = "") -> String:
+    """Run zero-trust independent readback OQA on SaturnCAD .DXF/.PDF deliverables + tamper gate."""
+    if extra_arg.byte_length() > 0 and extra_arg != "all" and extra_arg != "shaft" and extra_arg != "flange" and extra_arg != "plate":
+        var rb = read_bytes(extra_arg)
+        if not rb[0]:
+            return '{"command": "saturn-oqa", "source": ' + json_quote(extra_arg) + ', "error": "file_read_failed", "errors": 1, "ok": false}'
+        var dxf_s = String("")
+        for i in range(len(rb[1])):
+            dxf_s += chr(Int(rb[1][i]))
+        var empty_pdf = List[UInt8]()
+        var oqa = saturn_oqa_verify_bytes(dxf_s, empty_pdf)
+        var dxf_only_errs = oqa.dim_reading_mismatches + oqa.chain_tier_jumps + oqa.text_hatch_overlaps + oqa.ink_out_of_bounds
+        var ok_file = dxf_only_errs == 0 and (oqa.dxf_lines + oqa.dxf_circles > 0) and oqa.dxf_dims > 0
+        var errs_file = 0 if ok_file else (dxf_only_errs if dxf_only_errs > 0 else 1)
+        return (
+            '{"command": "saturn-oqa", "source": '
+            + json_quote(extra_arg)
+            + ', "verdict": '
+            + json_quote(String("PASS") if ok_file else String("FAIL"))
+            + ', "dxf_dims": '
+            + String(oqa.dxf_dims)
+            + ', "dim_mismatches": '
+            + String(oqa.dim_reading_mismatches)
+            + ', "chain_tier_jumps": '
+            + String(oqa.chain_tier_jumps)
+            + ', "text_hatch_overlaps": '
+            + String(oqa.text_hatch_overlaps)
+            + ', "dxf_sha256": '
+            + json_quote(oqa.dxf_sha256)
+            + ', "errors": '
+            + String(errs_file)
+            + ', "ok": '
+            + _json_bool(ok_file)
+            + "}"
+        )
+
+    var s1 = make_saturn_stepped_shaft()
+    _ = saturn_layout_dimensions(s1)
+    var r1 = saturn_oqa_verify_bytes(export_saturn_dxf(s1), export_saturn_pdf(s1))
+
+    var s2 = make_saturn_bossed_flange()
+    _ = saturn_layout_dimensions(s2)
+    var r2 = saturn_oqa_verify_bytes(export_saturn_dxf(s2), export_saturn_pdf(s2))
+
+    var s3 = make_saturn_mixed_unit_chain_fixture()
+    var lay3 = saturn_layout_dimensions(s3)
+    var dxf3 = export_saturn_dxf(s3)
+    var pdf3 = export_saturn_pdf(s3)
+    var r3 = saturn_oqa_verify_bytes(dxf3, pdf3)
+
+    # Adversarial tamper test: corrupt "200.00" -> "185.00" in raw DXF string
+    var tampered = dxf3.replace("\n1\n200.00\n", "\n1\n185.00\n")
+    var r_tamper = saturn_oqa_verify_bytes(tampered, pdf3)
+    var tamper_caught = (not r_tamper.ok) and r_tamper.verdict == "FAIL" and r_tamper.dim_reading_mismatches == 1
+
+    var ok = r1.ok and r2.ok and r3.ok and lay3.tier_jumps_before == 15 and lay3.tier_jumps_after == 0 and tamper_caught
+    var errors = 0 if ok else 1
+    return (
+        '{"command": "saturn-oqa", "fixtures_passed": '
+        + String((1 if r1.ok else 0) + (1 if r2.ok else 0) + (1 if r3.ok else 0))
+        + ', "chain_jumps_before": '
+        + String(lay3.tier_jumps_before)
+        + ', "chain_jumps_after": '
+        + String(lay3.tier_jumps_after)
+        + ', "tamper_caught": '
+        + _json_bool(tamper_caught)
+        + ', "verdict": '
+        + json_quote(String("PASS") if ok else String("FAIL"))
+        + ', "shaft_sha256": '
+        + json_quote(r1.dxf_sha256)
+        + ', "errors": '
+        + String(errors)
+        + ', "ok": '
+        + _json_bool(ok)
+        + "}"
+    )
+
+
 def cad_v6_supported_commands() -> List[String]:
-    """Return the canonical list of 29 supported Flint v6 CAD CLI subcommands."""
+    """Return the canonical list of 31 supported Flint v6 CAD CLI subcommands."""
     var cmds = List[String]()
     cmds.append("info")
     cmds.append("gcs-demo")
@@ -2118,6 +2253,8 @@ def cad_v6_supported_commands() -> List[String]:
     cmds.append("print-prep-demo")
     cmds.append("taper-inspect")
     cmds.append("taper-deliver")
+    cmds.append("saturn-draft")
+    cmds.append("saturn-oqa")
     return cmds^
 
 
@@ -2181,6 +2318,10 @@ def run_cad_v6_command(cmd: String, extra_arg: String = "") raises -> String:
         return _cmd_taper_inspect(extra_arg)
     if cmd == "taper-deliver":
         return _cmd_taper_deliver(extra_arg)
+    if cmd == "saturn-draft":
+        return _cmd_saturn_draft(extra_arg)
+    if cmd == "saturn-oqa":
+        return _cmd_saturn_oqa(extra_arg)
     return (
         '{"command": '
         + json_quote(cmd)
