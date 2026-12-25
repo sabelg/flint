@@ -66,6 +66,23 @@ from flint.procedural.mesh2hair_gpu import (
     hair_sculpt_stroke,
     step_hair_physics,
 )
+from flint.procedural.oxysculpt_gpu import (
+    OXY_ALPHA_SCALES,
+    OXY_BRUSH_CLAY_BUILDUP,
+    OXY_BRUSH_DAM_STANDARD,
+    OXY_MIRROR_X,
+    OxyBrushSettings,
+    OxySphereNode,
+    export_oxy_stl_binary,
+    make_oxy_clay_icosphere,
+    oxy_brush_stroke,
+    oxy_check_wall_thickness,
+    oxy_hollow_with_drain_holes,
+    oxy_measure_print_stats,
+    oxy_split_with_pins,
+    oxy_subdivide_loop,
+    oxy_vdb_from_oxyspheres,
+)
 from flint.procedural.cad_dsl_gpu import lint_part, preset_steel_flange
 from flint.procedural.cad_nurbs_gpu import (
     ROLLING_BALL_OUT_STRIDE,
@@ -1914,8 +1931,81 @@ def _cmd_hair_groom_demo() raises -> String:
     )
 
 
+def _cmd_sculpt_clay_demo() raises -> String:
+    """Run OxySculpt GPU digital clay brushes, Loop subdiv & OxySpheres VDB remesh."""
+    var clay = make_oxy_clay_icosphere(2, Float32(1.5))
+    var cfg = OxyBrushSettings.defaults()
+    cfg.brush = OXY_BRUSH_CLAY_BUILDUP
+    cfg.alpha_stamp = OXY_ALPHA_SCALES
+    cfg.mirror_mask = OXY_MIRROR_X
+    var r1 = oxy_brush_stroke(clay, Vec3(0.6, 0.3, 1.3), Vec3(0.4, 0.2, 0.88), Vec3(0.15, 0.1, 0.1), cfg, use_gpu=True)
+    cfg.brush = OXY_BRUSH_DAM_STANDARD
+    var r2 = oxy_brush_stroke(clay, Vec3(0.4, 0.2, 1.4), Vec3(0.3, 0.15, 0.94), Vec3(0.1, -0.1, 0.05), cfg, use_gpu=True)
+    oxy_subdivide_loop(clay)
+    var st = oxy_measure_print_stats(clay)
+    var nodes = List[OxySphereNode]()
+    nodes.append(OxySphereNode(0.0, -0.9, 0.0, 0.75, 0.0, 0.8, 0.0, 0.65, 0.22))
+    var vdb = oxy_vdb_from_oxyspheres(nodes, res=22, symmetrize_x=True, use_gpu=True)
+    var vst = oxy_measure_print_stats(vdb[0])
+    var ok = r1.ok and r2.ok and st.watertight and vst.watertight and st.tri_count == 1280
+    var errors = 0 if ok else 1
+    return (
+        '{"command": "sculpt-clay-demo", "used_gpu": '
+        + _json_bool(r1.used_gpu and r2.used_gpu and vdb[1])
+        + ', "clay_tris": '
+        + String(st.tri_count)
+        + ', "vdb_tris": '
+        + String(vst.tri_count)
+        + ', "watertight": '
+        + _json_bool(st.watertight and vst.watertight)
+        + ', "errors": '
+        + String(errors)
+        + ', "ok": '
+        + _json_bool(ok)
+        + "}"
+    )
+
+
+def _cmd_print_prep_demo() raises -> String:
+    """Run OxySculpt 3D-Printing Prep Suite: GPU wall-thickness, SLA hollow + drain, split+pins & binary .STL."""
+    var m = make_oxy_clay_icosphere(3, Float32(1.5))
+    var solid = oxy_measure_print_stats(m, unit_scale_mm=Float32(25.0))
+    var wt = oxy_check_wall_thickness(m, unit_scale_mm=Float32(25.0), min_wall_mm=Float32(2.0), use_gpu=True)
+    var hol = oxy_hollow_with_drain_holes(m, wall_thickness_units=Float32(0.16))
+    var hst = oxy_measure_print_stats(hol, unit_scale_mm=Float32(25.0))
+    var nodes = List[OxySphereNode]()
+    nodes.append(OxySphereNode(0.0, -0.8, 0.0, 0.9, 0.0, 0.8, 0.0, 0.9, 0.20))
+    var sp = oxy_split_with_pins(nodes, split_y=Float32(0.0), res=22, use_gpu=True)
+    var stl = export_oxy_stl_binary(sp.upper)
+    var ok = (
+        wt.ok
+        and hst.watertight
+        and hst.volume_cm3 < solid.volume_cm3 * Float32(0.50)
+        and sp.ok
+        and len(stl) > 10000
+    )
+    var errors = 0 if ok else 1
+    return (
+        '{"command": "print-prep-demo", "used_gpu": '
+        + _json_bool(wt.used_gpu)
+        + ', "solid_cm3": '
+        + _json_f64(Float64(solid.volume_cm3))
+        + ', "hollow_cm3": '
+        + _json_f64(Float64(hst.volume_cm3))
+        + ', "pins": '
+        + String(sp.pin_count)
+        + ', "stl_bytes": '
+        + String(len(stl))
+        + ', "errors": '
+        + String(errors)
+        + ', "ok": '
+        + _json_bool(ok)
+        + "}"
+    )
+
+
 def cad_v6_supported_commands() -> List[String]:
-    """Return the canonical list of 25 supported Flint v6 CAD CLI subcommands."""
+    """Return the canonical list of 27 supported Flint v6 CAD CLI subcommands."""
     var cmds = List[String]()
     cmds.append("info")
     cmds.append("gcs-demo")
@@ -1942,6 +2032,8 @@ def cad_v6_supported_commands() -> List[String]:
     cmds.append("joints-pdf-demo")
     cmds.append("polybrush-demo")
     cmds.append("hair-groom-demo")
+    cmds.append("sculpt-clay-demo")
+    cmds.append("print-prep-demo")
     return cmds^
 
 
@@ -1997,6 +2089,10 @@ def run_cad_v6_command(cmd: String, extra_arg: String = "") raises -> String:
         return _cmd_polybrush_demo()
     if cmd == "hair-groom-demo":
         return _cmd_hair_groom_demo()
+    if cmd == "sculpt-clay-demo":
+        return _cmd_sculpt_clay_demo()
+    if cmd == "print-prep-demo":
+        return _cmd_print_prep_demo()
     return (
         '{"command": '
         + json_quote(cmd)

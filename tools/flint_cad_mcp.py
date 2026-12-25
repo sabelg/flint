@@ -73,6 +73,8 @@ SUPPORTED_NATIVE_OPS = (
     "joints-pdf-demo",
     "polybrush-demo",
     "hair-groom-demo",
+    "sculpt-clay-demo",
+    "print-prep-demo",
 )
 
 CONTACT_NAMES = ("INTERSECTING", "CONTACT", "NEAR_GAP", "DISJOINT")

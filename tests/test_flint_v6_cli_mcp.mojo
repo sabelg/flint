@@ -37,7 +37,7 @@ def _assert_cmd_ok(cmd: String, json_out: String) raises:
 
 def test_cad_v6_cli_all_subcommands() raises:
     var cmds = cad_v6_supported_commands()
-    assert_equal(len(cmds), 25)
+    assert_equal(len(cmds), 27)
 
     # 1. info (all 14 v6 CAD modules)
     var info_json = run_cad_v6_command("info")
@@ -251,7 +251,17 @@ def test_cad_v6_cli_all_subcommands() raises:
     _assert_cmd_ok("hair-groom-demo", hg_json)
     assert_true('"abc_all_bytes":' in hg_json)
 
-    # 26. Unknown command fails cleanly
+    # 26. sculpt-clay-demo (OxySculpt GPU digital clay + Loop subdiv + OxySpheres VDB)
+    var sc_json = run_cad_v6_command("sculpt-clay-demo")
+    _assert_cmd_ok("sculpt-clay-demo", sc_json)
+    assert_true('"watertight": true' in sc_json)
+
+    # 27. print-prep-demo (GPU wall-thickness + SLA hollow + split-with-pins + binary .STL)
+    var pp_json = run_cad_v6_command("print-prep-demo")
+    _assert_cmd_ok("print-prep-demo", pp_json)
+    assert_true('"pins": 2' in pp_json)
+
+    # 28. Unknown command fails cleanly
     var bad_json = run_cad_v6_command("nonexistent-subcmd")
     assert_true('"ok": false' in bad_json)
     assert_true('"errors": 1' in bad_json)
