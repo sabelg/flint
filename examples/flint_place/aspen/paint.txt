@@ -112,3 +112,8 @@ Stone block East Main 2|4345.8 3330.3 26|stone|#c6b28f|#2a2927|.2|2.9
 Callahan cabin 1880s, hewn logs|3417 3174 9|log+|#80583a|#d9d2c0|.1|0
 Pioneer Park 1885, brick|3454 2934 14|brick|#8d4a38|#ece4d2|.1|.6
 Waite house 1888|3684 2812 11|boards|#dfe0da|#5d7486|.1|0
+Crystal Palace top floor|3970 3366 15|plaster+|#54575a|#232527|.2|.9
+Prospector|3953 3418 17|plaster+|#b8a184|#3a322c|.2|.9
+Wheeler Square|3991 3430 17|brick+|#b8623e|#3a3634|.2|0
+Lofts behind the cottages, east|4257 3351 9.9|brick+|#a3664c|#4a4d50|.2|.6
+Lofts behind the cottages, west|4242 3347 9.5|brick+|#86483a|#4a4d50|.2|.6

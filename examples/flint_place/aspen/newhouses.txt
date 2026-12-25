@@ -1,0 +1,10 @@
+% see newhouses.py. Checked by eye against the air photo of 2025.
+not 3405 2272 45   % Music Tent, drawn by hand
+not 4318 3024 22   % the theatre tent in the park, drawn by hand
+not 2346 1221 25   % a trail beside a wall
+not 872 1647 14    % the bridge over the underpass
+gone 3111 1560 24
+gone 3120 1540 12
+new 1532 3036 20
+new 4934 2527 16
+new 4727 2656 16

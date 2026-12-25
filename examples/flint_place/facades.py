@@ -119,10 +119,20 @@ def cut(poly, f, dep):
             if sa * sb < 0: m = p + (q - p) * sa / (sa - sb); A.append(m); B_.append(m)
         out_.append(np.array(B_)); cur = np.array(A)
     return out_, cur
+RZ = np.load(f'{P}/raster.npz') if os.path.exists(f'{P}/raster.npz') else None; HM, GM = (RZ['H'], RZ['G']) if RZ is not None else (None, None); held = 0
+def deep(f, dep):
+    """how far back the house is as low as its front: the City's height map knows where it steps up"""
+    global held
+    if HM is None or dep <= .6: return dep
+    w_ = np.linspace(-f.w / 2 + .7, f.w / 2 - .7, max(3, int(f.w)))
+    for o in np.arange(.75, dep, .5):
+        q = f.c[None] - f.n * o + f.t * w_[:, None]; j, i = (q[:, 1] * 2).astype(int).clip(0, HM.shape[0] - 1), (q[:, 0] * 2).astype(int).clip(0, HM.shape[1] - 1); h = HM[j, i]; k = h > 2; z = h + GM[j // 2, i // 2]
+        if k.mean() > .6 and np.percentile(z[k], 35) > f.top + 1.1 and np.percentile(z[k], 75) - np.percentile(z[k], 35) < 1.5: held += 1; return max(.5, o - .4)
+    return dep
 def boxes():
     for f in out:
         if f.mat < 0: continue
-        w_ = f.opt.split('cap')[1].split() if 'cap' in f.opt else []; yield f, float(w_[0]) if w_ and re.match(r'[0-9.]+$', w_[0]) else 8.
+        w_ = f.opt.split('cap')[1].split() if 'cap' in f.opt else []; yield f, deep(f, float(w_[0]) if w_ and re.match(r'[0-9.]+$', w_[0]) else 8.)
         if 'clear' in f.opt: far = float(f.opt.split('clear')[1].split()[0]); yield Before(f, far), far - 1.5
 work = {}; nT = 0; BX = [(f, dep) for f, dep in boxes() if dep > 0 and not isinstance(f, Before)]
 def beyond(m, f):  # how high things stay at a point that another front's box may also cut

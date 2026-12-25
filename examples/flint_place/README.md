@@ -20,11 +20,15 @@ The first town is Aspen, Colorado, in autumn:
 | `realcars.py` | Parks cars where the air photo shows them (`aspen/realcars.txt`) |
 | `garages.py`, `details.py` | Garage doors where a driveway meets the wall; mats, lamps, numbers, steps, pots, carts at the doors |
 | `las.py`, `scan.py`, `roofs.py` | Read the City's laser scan and put the measured machines, vents and chimneys on the roofs |
+| `citymap.py`, `wires.py` | Read the City's own drawn map (outlines, roof lines, street edges, walks, driveways) and turn the roof lines into roof faces |
+| `newhouses.py`, `accuracy.py` | Rebuild houses from the drawn roofs and the height map, keep whichever fits the height map better, and list what is still wrong |
+| `cityground.py`, `curbgap.py` | Put the City's street edges, lots, walks and driveways into the ground; open the curb where a driveway crosses |
 | `buses.py` | Real bus lines, stops and trips from the open timetable (GTFS) |
 | `season.py`, `trails.py`, `winter.py` | Things of each season; signs, boards and steps on the trails |
 | `river.py`, `spruce.py`, `needletwig.py` | Level water, better spruces from afar and up close |
 | `rebuild.sh` | Runs all of these in the right order |
 | `player/speed.js` | Speed test on the device itself: open the page with `?speed&full&time` |
+| `player/report.js` | The flag button: tap what is wrong, send a note through Netlify Forms |
 | `aspen/` | The recipe for Aspen: map area, shops, wall colours, landmarks, guided rides |
 | `player/` | The page: `world.mojo` (physics), `flint_place.js` and `shaders.js` (renderer), models and sound |
 | `bake_*.py`, `things.py`, `blocks.py`, `paint.py`, ... | Turn the map data into the files the page loads |
@@ -51,6 +55,9 @@ close-up materials, the walking people and the ski runs are extra downloads into
 `make.sh` does not fetch. The laser tiles (`PLACE/raw/las/*.las`) and the bus timetable
 (`PLACE/raw/gtfs/rfta.zip`) are not fetched either; without the tiles the roofs keep their simple machines.
 
+After `make.sh`, the City's shapes go in with `citymap.py`, `newhouses.py`, `cityground.py` and `rebuild.sh`, in that order.
+The page shows the city alone. Add `?life` to its address to bring back people, cars and buses.
+
 `.agents/skills/flint-place/SKILL.md` explains each step, how to add a new town, and what we learned.
 
 ## Sources and licenses
@@ -60,6 +67,8 @@ were looked at for colours and shapes; none is copied.
 
 - Buildings, fronts, trees and street furniture: City of Aspen GIS (CC BY 4.0), changed.
 - Ground and roofs: Pitkin County aerial photograph, 2025, changed.
+- Building shapes, roof lines, street edges, lots, walks, driveways, height map and roof colours: City of Aspen GIS, 2004-2024, changed.
+- Some downtown fronts: drawn by hand after files the City published for public hearings.
 - Machines, chimneys and skylights on the roofs: laser scan 2024, City of Aspen GIS, changed.
 - Bus routes, stops and times: open timetable of the Roaring Fork Transportation Authority (winter 2026-27),
   changed. The buses in the town are not live.

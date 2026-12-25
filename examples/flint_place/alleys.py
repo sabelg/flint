@@ -76,6 +76,24 @@ for l in T:
     q = s + nrm * off
     if any(np.hypot(*(q - x)) < h + half + .25 for x, h in busy) and any(np.hypot(*(q - x)) < 1.75 for x, h in busy) or len(cars) and np.hypot(*(cars - q).T).min() < 2.6: lost += 1; continue
     a = math.atan2(-nrm[1], -nrm[0]); out[k].append(R2(*q, a + r.normal(0, .035), r.random()) + ([col[l[3]]] if len(l) > 3 else [])); busy.append((q, half))
+import os
+if os.path.exists(f'{P}/raw/city/v/waste.json'):  # and where the City's own count of garbage containers has one that the photo does not show
+    c0 = len(out['dump']); bins = 0; have = [np.array(q[:2]) for q in M.get('bin', [])]
+    for g in json.load(open(f'{P}/raw/city/v/waste.json')):
+        q = np.array(g['p'][0][0][:2]); t, size = g['a'].get('CONTAINTYPE'), g['a'].get('CONTAINSIZE') or 0; big_ = t in ('D', 'C') or 1.5 <= size <= 10; half = .72 if big_ else .35
+        if not (6 < q[0] < W - 6 and 6 < q[1] < D - 6): continue
+        for r_ in np.arange(0, 4, .5):  # out of a wall
+            z_ = [q + r_ * np.array([math.cos(v), math.sin(v)]) for v in np.arange(0, 6.28, .5)]; z_ = [v for v in z_ if cov[int(v[1]), int(v[0])] != 13]
+            if z_: q = z_[0]; break
+        else: continue
+        w = [(hit(q, np.array([math.cos(v), math.sin(v)]), 4.), v) for v in np.arange(0, 6.28, .26)]; w = min(((h_[0], v, h_[1]) for h_, v in w if h_), default=None, key=lambda v: v[0])
+        if w: q = q + np.array([math.cos(w[1]), math.sin(w[1])]) * (w[0] - half - .08); a = math.atan2(w[2][1], w[2][0])
+        else: a = r.uniform(-3, 3)
+        if any(np.hypot(*(q - x)) < h + half + (.9 if big_ else .1) for x, h in busy) or road_[int(q[1]), int(q[0])] > 2.4: lost += 1; continue
+        busy.append((q, half))
+        if big_: out['dump'].append(R2(*q, a + r.normal(0, .035), r.random()) + [2 if g['a'].get('WASTETYPE') == 'R' else 0])
+        elif not have or min(np.hypot(*(q - x)) for x in have) > .8: M['bin'].append(R2(*q, a, r.random())); have.append(q); bins += 1
+    print('containers from the City count: large', len(out['dump']) - c0, 'small', bins)
 # the walls along the alleys, looked at every 40 cm
 for a, e in lines:
     L = np.hypot(*(e - a)); d = (e - a) / L

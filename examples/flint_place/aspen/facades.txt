@@ -2787,25 +2787,25 @@ w 5.90m 1.00m 7.00m 2.40m 2x2 #6a6458 C
 b 0m 2.6m 8m 2.75m .1 #efece2
 
 % Hyman past Hunter, north side
+% five arches: from the drawing in case 0021.2014.AHPC (610 E Hyman)
 F Brick piers and arches | 4277.91 3470.61 195.6 | 39.1884572 -106.8167832 15 0 | stucco #b3916a | city | 8.6m | cap 34
 b 0m 8.2m 7.54m 8.6m .25 #8a4a36 brick
-e 0.00m 0.55m 0m 8.4m 0 .3 #a0583f brick
-e 1.75m 2.30m 0m 8.4m 0 .3 #a0583f brick
-e 3.50m 4.05m 0m 8.4m 0 .3 #a0583f brick
-e 5.25m 5.80m 0m 8.4m 0 .3 #a0583f brick
-e 7.00m 7.55m 0m 8.4m 0 .3 #a0583f brick
-w 0.70m 5.10m 1.60m 7.80m 1x1 #1d1f21 A
-w 2.45m 5.10m 3.35m 7.80m 1x1 #1d1f21 A
-w 4.20m 5.10m 5.10m 7.80m 1x1 #1d1f21 A
-w 5.95m 5.10m 6.85m 7.80m 1x1 #1d1f21 A
-w 0.65m 0.40m 1.65m 2.30m 2x1 #1d1f21 g=1
-w 0.65m 2.60m 1.65m 3.90m 2x1 #1d1f21 g=1
-w 2.40m 0.40m 3.40m 2.30m 2x1 #1d1f21 g=1
-w 2.40m 2.60m 3.40m 3.90m 2x1 #1d1f21 g=1
-w 4.15m 0.40m 5.15m 2.30m 2x1 #1d1f21 g=1
-w 4.15m 2.60m 5.15m 3.90m 2x1 #1d1f21 g=1
-w 5.90m 0.40m 6.90m 2.30m 2x1 #1d1f21 g=1
-w 5.90m 2.60m 6.90m 3.90m 2x1 #1d1f21 g=1
+e 0.00m 0.36m 0m 8.4m 0 .3 #a0583f brick
+e 1.44m 1.80m 0m 8.4m 0 .3 #a0583f brick
+e 2.87m 3.23m 0m 8.4m 0 .3 #a0583f brick
+e 4.31m 4.67m 0m 8.4m 0 .3 #a0583f brick
+e 5.74m 6.10m 0m 8.4m 0 .3 #a0583f brick
+e 7.18m 7.54m 0m 8.4m 0 .3 #a0583f brick
+w 0.44m 5.25m 1.36m 8.04m 1x1 #1d1f21 A
+w 0.44m .1m 1.36m 4.04m 1x3 #1d1f21 A
+w 1.88m 5.25m 2.79m 8.04m 1x1 #1d1f21 A
+w 1.88m .1m 2.79m 4.04m 1x3 #1d1f21 A
+w 3.31m 5.25m 4.23m 8.04m 1x1 #1d1f21 A
+w 3.31m .1m 4.23m 4.04m 1x3 #1d1f21 A
+w 4.75m 5.25m 5.66m 8.04m 1x1 #1d1f21 A
+w 4.75m .1m 5.66m 4.04m 1x3 #1d1f21 A
+w 6.18m 5.25m 7.10m 8.04m 1x1 #1d1f21 A
+w 6.18m .1m 7.10m 4.04m 1x3 #1d1f21 A
 F Rough stone west | 4285.15 3469.63 195.6 | 39.1884572 -106.8167832 15 0 | stone #b2703f | city | 5.3m | cap 34
 b 0m 5.0m 5.87m 5.4m .5 #2a2422 board
 m 2.2m 0m 3.9m 5.0m board #1f1d1d
@@ -5932,3 +5932,235 @@ b 0m 3.1m 9.4m 3.3m 1.5 #2b2a29
 n 0m 3.3m 9.4m 4.25m .3 .04 1.45 #2b2a29
 F Solar house, garden room | 4593.91 3512.34 195.6 | 39.1868 -106.8126 15 0 | stucco #8d8a83 | -2.575m 2.575m free 2416.93 | 3.5m | cap 0 nopaint
 w .5m .1m 4.6m 2.8m 4x1 #1d1f21
+
+% Crystal Palace, Monarch and Hyman: measured in the drawings of the City's public hearing (case 0035.2015.AHPC), placed on the height map of 2024
+F Crystal Palace brick | 3963.5 3385.7 196.9 | 39.1906 -106.8212 15 0 | brick #74452f | -13.05m -2.95m free 2412.2 | 8.97m | cap 0 nopaint
+b 0m 8.45m 10.1m 8.97m .34 #2f2a28
+b 0m 4.55m 10.1m 4.78m .12 #2f2a28
+b 0m 0m 10.1m .35m .05 #5c3a2a
+w 1.18m 5.4m 2.00m 7.5m 1x2 #26262a A
+w 2.51m 5.4m 3.33m 7.5m 1x2 #26262a A
+w 4.04m 5.4m 4.86m 7.5m 1x2 #26262a A
+w 5.69m 5.4m 6.51m 7.5m 1x2 #26262a A
+w 7.22m 5.4m 8.04m 7.5m 1x2 #26262a A
+w .9m .45m 1.75m 3.1m 1x2 #26262a
+d 1.85m 0m 3.5m 2.5m 2x1 #26262a
+w 1.85m 2.55m 3.5m 3.1m 2x1 #26262a
+w 3.6m .45m 4.5m 3.1m 1x2 #26262a
+w 5.17m .45m 8.7m 3.1m 3x2 #26262a
+F Crystal Palace new part | 3963.5 3385.7 196.9 | 39.1906 -106.8212 15 0 | board #4c4f52 | -2.95m 13.05m free 2412.2 | 8.97m | cap 0 nopaint
+m 0m 0m 7.45m 4.62m brick #74452f
+b 0m 4.6m 7.5m 4.8m .12 #2f2a28
+b 0m 8.68m 16m 8.97m .1 #2a2c2e
+w .2m .45m 2.75m 3.1m 3x2 #26262a
+w 3.3m .45m 6.6m 3.1m 3x2 #26262a
+w .2m 4.95m 2.5m 7.65m 2x2 #1f2123
+w 8.1m 4.85m 11.05m 7.65m 2x2 #1f2123
+w 12.3m 4.85m 15.3m 7.65m 2x2 #1f2123
+w 8.1m .05m 11.05m 3.8m 2x2 #1f2123
+w 12.3m .05m 15.3m 3.8m 2x2 #1f2123
+e 7.9m 15.6m 3.88m 4.02m 0 1.0 #2a2c2e
+m 2.95m 4.82m 3.65m 8.66m green #4a5a34
+m 7.05m 4.82m 7.75m 8.66m green #4a5a34
+m 11.3m .1m 12.05m 8.66m green #4a5a34
+m 15.45m .1m 15.95m 8.66m green #4a5a34
+F Crystal Palace on Monarch | 3954.64 3369.7 286.9 | 39.1906 -106.8212 15 0 | brick #74452f | -12.6m 12.6m free 2411.9 | 8.97m | cap 0 nopaint
+e 0m 24.7m 0m 8.88m -5 -.02 #74452f brick
+b 0m 8.45m 25.2m 8.97m .34 #2f2a28
+b 0m 4.55m 25.2m 4.78m .12 #2f2a28
+w 0.68m 5.46m 1.44m 7.65m 1x2 #26262a A
+w 2.32m 5.46m 3.08m 7.65m 1x2 #26262a A
+w 4.08m 5.46m 4.84m 7.65m 1x2 #26262a A
+w 5.82m 5.46m 6.58m 7.65m 1x2 #26262a A
+w 7.48m 5.46m 8.24m 7.65m 1x2 #26262a A
+w 9.12m 5.46m 9.88m 7.65m 1x2 #26262a A
+w 10.82m 5.46m 11.58m 7.65m 1x2 #26262a A
+w 17.82m 5.46m 18.58m 7.65m 1x2 #26262a A
+w 19.59m 5.46m 20.35m 7.65m 1x2 #26262a A
+w 21.22m 5.46m 21.98m 7.65m 1x2 #26262a A
+w 22.82m 5.46m 23.58m 7.65m 1x2 #26262a A
+w 1.06m .05m 2.9m 2.8m 2x3 #4a3a2e A
+w 4.6m .05m 6.4m 2.8m 2x3 #4a3a2e A
+w 8.65m .05m 10.5m 2.8m 2x3 #4a3a2e A
+w 11.5m .05m 13.3m 2.8m 2x3 #4a3a2e A
+m 16.1m .05m 25.0m 3.95m plain #232527
+t 16.5m 3.25m 24.6m 3.75m "ASPEN COMMISSION COMPANY" #d2c9b2 bold
+t 16.5m 2.55m 24.6m 3.0m "GENERAL MERCHANT" #d2c9b2 bold
+t 18.6m .9m 24.2m 2.1m "CIGARS" #d2c9b2 bold
+F Crystal Palace north end | 3958.97 3355.5 286.9 | 39.1906 -106.8212 15 0 | board #4c4f52 | -2.28m 2.28m free 2411.5 | 11.35m | cap 0 nopaint
+e 0m 4.56m 0m 11.25m -5 -.02 #4c4f52 board
+w .7m .2m 3.4m 2.8m 2x2 #1f2123
+w .7m 4.4m 3.4m 7.6m 2x2 #1f2123
+w .7m 9.0m 3.4m 11.0m 2x1 #1f2123
+e .5m 3.7m 3.3m 3.45m 0 .8 #2a2c2e
+m 3.7m .1m 4.4m 11.2m green #4a5a34
+% the Prospector, Monarch and Hyman: from a photograph in case 0001.2017.AHPC
+F Prospector west | 3941.0 3416.9 285 | 39.1906 -106.8212 15 0 | stucco #b8a184 | -10.50m 10.50m free 2411.7 | 8.3m | cap 0 nopaint
+b 0m 8.02m 21.00m 8.3m .5 #3a322c
+v 0.25m 2.85m 3.25m 5.10m 1.5 #8d7a63
+e 0.13m 3.37m 2.50m 3.20m 0 .14 #b8a184 stucco
+nn 0.25m 3.20m 3.25m 3.85m .16 .03 .05 .09 #2c2826
+v 0.25m 5.55m 3.25m 7.80m 1.5 #8d7a63
+e 0.13m 3.37m 5.20m 5.90m 0 .14 #b8a184 stucco
+nn 0.25m 5.90m 3.25m 6.55m .16 .03 .05 .09 #2c2826
+w 0.60m .5m 2.90m 1.9m 3x1 #2c2826
+v 3.75m 2.85m 6.75m 5.10m 1.5 #8d7a63
+e 3.63m 6.87m 2.50m 3.20m 0 .14 #b8a184 stucco
+nn 3.75m 3.20m 6.75m 3.85m .16 .03 .05 .09 #2c2826
+v 3.75m 5.55m 6.75m 7.80m 1.5 #8d7a63
+e 3.63m 6.87m 5.20m 5.90m 0 .14 #b8a184 stucco
+nn 3.75m 5.90m 6.75m 6.55m .16 .03 .05 .09 #2c2826
+w 4.10m .5m 6.40m 1.9m 3x1 #2c2826
+v 7.25m 2.85m 10.25m 5.10m 1.5 #8d7a63
+e 7.13m 10.37m 2.50m 3.20m 0 .14 #b8a184 stucco
+nn 7.25m 3.20m 10.25m 3.85m .16 .03 .05 .09 #2c2826
+v 7.25m 5.55m 10.25m 7.80m 1.5 #8d7a63
+e 7.13m 10.37m 5.20m 5.90m 0 .14 #b8a184 stucco
+nn 7.25m 5.90m 10.25m 6.55m .16 .03 .05 .09 #2c2826
+w 7.60m .5m 9.90m 1.9m 3x1 #2c2826
+v 10.75m 2.85m 13.75m 5.10m 1.5 #8d7a63
+e 10.63m 13.87m 2.50m 3.20m 0 .14 #b8a184 stucco
+nn 10.75m 3.20m 13.75m 3.85m .16 .03 .05 .09 #2c2826
+v 10.75m 5.55m 13.75m 7.80m 1.5 #8d7a63
+e 10.63m 13.87m 5.20m 5.90m 0 .14 #b8a184 stucco
+nn 10.75m 5.90m 13.75m 6.55m .16 .03 .05 .09 #2c2826
+w 11.10m .5m 13.40m 1.9m 3x1 #2c2826
+v 14.25m 2.85m 17.25m 5.10m 1.5 #8d7a63
+e 14.13m 17.37m 2.50m 3.20m 0 .14 #b8a184 stucco
+nn 14.25m 3.20m 17.25m 3.85m .16 .03 .05 .09 #2c2826
+v 14.25m 5.55m 17.25m 7.80m 1.5 #8d7a63
+e 14.13m 17.37m 5.20m 5.90m 0 .14 #b8a184 stucco
+nn 14.25m 5.90m 17.25m 6.55m .16 .03 .05 .09 #2c2826
+w 14.60m .5m 16.90m 1.9m 3x1 #2c2826
+v 17.75m 2.85m 20.75m 5.10m 1.5 #8d7a63
+e 17.63m 20.87m 2.50m 3.20m 0 .14 #b8a184 stucco
+nn 17.75m 3.20m 20.75m 3.85m .16 .03 .05 .09 #2c2826
+v 17.75m 5.55m 20.75m 7.80m 1.5 #8d7a63
+e 17.63m 20.87m 5.20m 5.90m 0 .14 #b8a184 stucco
+nn 17.75m 5.90m 20.75m 6.55m .16 .03 .05 .09 #2c2826
+w 18.10m .5m 20.40m 1.9m 3x1 #2c2826
+F Prospector on Hyman 1 | 3950.6 3405.4 15 | 39.1906 -106.8212 15 0 | stucco #b8a184 | -3.00m 3.00m free 2411.6 | 8.3m | cap 0 nopaint
+b 0m 8.02m 6.00m 8.3m .5 #3a322c
+v 0.25m 2.85m 2.75m 5.10m 1.5 #8d7a63
+e 0.13m 2.87m 2.50m 3.20m 0 .14 #b8a184 stucco
+nn 0.25m 3.20m 2.75m 3.85m .16 .03 .05 .09 #2c2826
+v 0.25m 5.55m 2.75m 7.80m 1.5 #8d7a63
+e 0.13m 2.87m 5.20m 5.90m 0 .14 #b8a184 stucco
+nn 0.25m 5.90m 2.75m 6.55m .16 .03 .05 .09 #2c2826
+w 0.60m .5m 2.40m 1.9m 3x1 #2c2826
+v 3.25m 2.85m 5.75m 5.10m 1.5 #8d7a63
+e 3.13m 5.87m 2.50m 3.20m 0 .14 #b8a184 stucco
+nn 3.25m 3.20m 5.75m 3.85m .16 .03 .05 .09 #2c2826
+v 3.25m 5.55m 5.75m 7.80m 1.5 #8d7a63
+e 3.13m 5.87m 5.20m 5.90m 0 .14 #b8a184 stucco
+nn 3.25m 5.90m 5.75m 6.55m .16 .03 .05 .09 #2c2826
+w 3.60m .5m 5.40m 1.9m 3x1 #2c2826
+F Prospector on Hyman 2 | 3962.5 3409.4 15 | 39.1906 -106.8212 15 0 | stucco #b8a184 | -4.15m 4.15m free 2411.6 | 8.3m | cap 0 nopaint
+b 0m 8.02m 8.30m 8.3m .5 #3a322c
+v 0.25m 2.85m 3.90m 5.10m 1.5 #8d7a63
+e 0.13m 4.02m 2.50m 3.20m 0 .14 #b8a184 stucco
+nn 0.25m 3.20m 3.90m 3.85m .16 .03 .05 .09 #2c2826
+v 0.25m 5.55m 3.90m 7.80m 1.5 #8d7a63
+e 0.13m 4.02m 5.20m 5.90m 0 .14 #b8a184 stucco
+nn 0.25m 5.90m 3.90m 6.55m .16 .03 .05 .09 #2c2826
+w 0.60m .5m 3.55m 1.9m 3x1 #2c2826
+v 4.40m 2.85m 8.05m 5.10m 1.5 #8d7a63
+e 4.28m 8.17m 2.50m 3.20m 0 .14 #b8a184 stucco
+nn 4.40m 3.20m 8.05m 3.85m .16 .03 .05 .09 #2c2826
+v 4.40m 5.55m 8.05m 7.80m 1.5 #8d7a63
+e 4.28m 8.17m 5.20m 5.90m 0 .14 #b8a184 stucco
+nn 4.40m 5.90m 8.05m 6.55m .16 .03 .05 .09 #2c2826
+w 4.75m .5m 7.70m 1.9m 3x1 #2c2826
+
+% brick lofts behind the three miners cottages: from the drawings in case 0014.2005.AHPC (534 E Hopkins); brick colours are our own choice
+F Lofts behind the cottages | 4246.52 3356.8 195.6 | 39.1886 -106.8168 15 0 | brick #86483a | -14.45m 14.45m free 2413.3 | 7.35m | cap 0 nopaint
+e 11.67m 19.75m 0m 7.2m 0 .12 #985843 brick
+e 19.75m 28.90m 0m 7.3m 0 .06 #a3664c brick
+m 10.50m 0m 11.67m 7.35m board #4a4d50
+w 10.64m 3.6m 11.53m 5.6m 1x2 #2a2c2e
+w 10.64m 0.6m 11.53m 2.7m 1x2 #2a2c2e
+w 0.36m 0.15m 3.23m 2.8m 3x2 #2a2c2e
+w 3.68m 0.15m 6.73m 2.8m 3x2 #2a2c2e
+w 7.27m 0.15m 10.14m 2.8m 3x2 #2a2c2e
+w 0.36m 3.6m 3.23m 6.2m 2x2 #2a2c2e
+w 3.95m 3.9m 5.12m 5.8m 1x2 #2a2c2e
+w 5.39m 3.9m 6.55m 5.8m 1x2 #2a2c2e
+w 7.36m 3.9m 8.53m 5.8m 1x2 #2a2c2e
+w 8.80m 3.9m 9.96m 5.8m 1x2 #2a2c2e
+w 11.94m 0.15m 16.07m 2.8m 3x2 #2a2c2e
+w 11.94m 3.6m 14.36m 6.2m 2x2 #2a2c2e
+w 16.42m 0.5m 17.23m 2.6m 1x2 #2a2c2e
+w 17.41m 0.5m 18.22m 2.6m 1x2 #2a2c2e
+w 18.40m 0.5m 19.21m 2.6m 1x2 #2a2c2e
+w 14.81m 3.7m 15.98m 5.9m 1x2 #2a2c2e A
+w 16.33m 3.7m 17.50m 5.9m 1x2 #2a2c2e A
+w 17.86m 3.7m 19.03m 5.9m 1x2 #2a2c2e A
+w 20.82m 0.5m 21.72m 2.5m 1x2 #2a2c2e
+w 20.82m 3.8m 21.72m 5.7m 1x2 #2a2c2e
+w 22.17m 0.5m 23.07m 2.5m 1x2 #2a2c2e
+w 22.17m 3.8m 23.07m 5.7m 1x2 #2a2c2e
+w 24.05m 0.5m 24.95m 2.5m 1x2 #2a2c2e
+w 24.05m 3.8m 24.95m 5.7m 1x2 #2a2c2e
+w 25.13m 0.5m 26.03m 2.5m 1x2 #2a2c2e
+w 25.13m 3.8m 26.03m 5.7m 1x2 #2a2c2e
+w 26.48m 0.5m 27.37m 2.5m 1x2 #2a2c2e
+w 26.48m 3.8m 27.37m 5.7m 1x2 #2a2c2e
+w 27.64m 0.5m 28.54m 2.5m 1x2 #2a2c2e
+w 27.64m 3.8m 28.54m 5.7m 1x2 #2a2c2e
+b 0m 6.75m 10.50m 7.35m .22 #6d3a30
+b 11.67m 6.7m 19.75m 7.2m .24 #80493a
+b 19.75m 6.8m 28.90m 7.3m .2 #8d5742
+b 0m 3.0m 10.50m 3.2m .1 #c4b59c
+b 19.75m 3.0m 28.90m 3.2m .14 #c4b59c
+nn 0.18m 3.25m 3.23m 4.25m .12 .03 .5 .55 #26282a
+e 0.18m 3.23m 3.1m 3.25m 0 .58 #3a3c3e
+nn 11.85m 3.25m 16.25m 4.25m .12 .03 .5 .55 #26282a
+e 11.85m 16.25m 3.1m 3.25m 0 .58 #3a3c3e
+nn 26.12m 3.25m 28.81m 4.25m .12 .03 .5 .55 #26282a
+e 26.12m 28.81m 3.1m 3.25m 0 .58 #3a3c3e
+F Lofts on the alley | 4250.85 3340.45 15.6 | 39.1886 -106.8168 15 0 | brick #86483a | -14.2m 14.2m free 2413.0 | 7.35m | cap 0 nopaint
+e 0.00m 8.85m 0m 7.2m 0 .06 #a3664c brick
+e 8.85m 15.48m 0m 7.2m 0 .12 #985843 brick
+m 15.48m 0m 17.87m 7.35m board #4a4d50
+b 0m 6.8m 28.4m 7.35m .2 #6d3a30
+m 2.83m .02m 8.14m 2.35m board #6b6258
+b 2.83m 0.6m 8.14m 0.63m .03 #4f483f
+b 2.83m 1.18m 8.14m 1.21m .03 #4f483f
+b 2.83m 1.76m 8.14m 1.79m .03 #4f483f
+m 9.47m .02m 15.48m 2.35m board #6b6258
+b 9.47m 0.6m 15.48m 0.63m .03 #4f483f
+b 9.47m 1.18m 15.48m 1.21m .03 #4f483f
+b 9.47m 1.76m 15.48m 1.79m .03 #4f483f
+m 18.49m .02m 24.51m 2.35m board #6b6258
+b 18.49m 0.6m 24.51m 0.63m .03 #4f483f
+b 18.49m 1.18m 24.51m 1.21m .03 #4f483f
+b 18.49m 1.76m 24.51m 1.79m .03 #4f483f
+w 3.80m 3.8m 4.51m 5.7m 1x2 #2a2c2e
+w 4.69m 3.8m 5.40m 5.7m 1x2 #2a2c2e
+w 5.57m 3.8m 6.28m 5.7m 1x2 #2a2c2e
+w 6.46m 3.8m 7.17m 5.7m 1x2 #2a2c2e
+w 10.53m 3.8m 11.24m 5.8m 1x2 #2a2c2e A
+w 11.41m 3.8m 12.12m 5.8m 1x2 #2a2c2e A
+w 12.30m 3.8m 13.01m 5.8m 1x2 #2a2c2e A
+w 13.18m 3.8m 13.89m 5.8m 1x2 #2a2c2e A
+w 19.73m 3.7m 20.61m 5.8m 1x2 #2a2c2e
+w 20.88m 3.7m 21.76m 5.8m 1x2 #2a2c2e
+w 22.12m 3.7m 23.00m 5.8m 1x2 #2a2c2e
+w 23.27m 3.7m 24.15m 5.8m 1x2 #2a2c2e
+w 26.01m 3.7m 26.90m 5.8m 1x2 #2a2c2e
+d 0.62m 0m 1.42m 2.2m 1x1 #4a3a30
+d 15.84m 0m 16.63m 2.2m 1x1 #4a3a30
+d 16.81m 0m 17.61m 2.2m 1x1 #4a3a30
+d 24.95m 0m 25.75m 2.2m 1x1 #4a3a30
+d 26.01m 0m 26.81m 2.2m 1x1 #4a3a30
+
+% Wheeler Square: from the photos in case 0016.2017.AHPC (315 E Hyman)
+F Wheeler Square arches | 3992.2 3427.7 285.6 | 39.1896 -106.8203 105 0 | brick #b8623e | -4.3m 4.3m free 2413.5 | 4.3m | cap 0 nopaint
+b 0m 4.05m 8.6m 4.3m .12 #3a3634
+b 0m 3.8m 8.6m 4.05m .06 #a65637
+w 0.50m .1m 2.40m 3.1m 1x1 #3c2a22 A
+nn 0.50m .15m 2.40m 1.1m .16 .04 .02 .06 #23272a
+w 3.35m .1m 5.25m 3.1m 1x1 #3c2a22 A
+nn 3.35m .15m 5.25m 1.1m .16 .04 .02 .06 #23272a
+w 6.20m .1m 8.10m 3.1m 1x1 #3c2a22 A
+nn 6.20m .15m 8.10m 1.1m .16 .04 .02 .06 #23272a
