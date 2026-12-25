@@ -18,12 +18,12 @@ const state = {
   mem: null,
   stPtr: 0,
   renderer: null,
-  presetId: 2,
-  viewMode: 0,
+  presetId: 3,
+  viewMode: 1,
   mode: 0,
   sculptOp: 0,
   falloff: 0,
-  radius: 1.15,
+  radius: 0.45,
   strength: 0.35,
   invert: false,
   taubinIters: 3,
@@ -34,10 +34,10 @@ const state = {
   eraseScatter: false,
   spacing: 0.40,
   maxSlope: 50,
-  mirrorMask: 0,
+  mirrorMask: 1,
   wireframe: false,
   strokeSeed: 1,
-  cam: { yaw: 0.62, pitch: 0.56, dist: 12.4, target: [0, 0.4, 0] },
+  cam: { yaw: 0.24, pitch: 0.08, dist: 6.4, target: [0, 0.42, 0] },
   hoverHit: { hit: false, pos: [0, 0, 0], nrm: [0, 1, 0] },
   draggingBrush: false,
   draggingOrbit: false,
@@ -77,7 +77,7 @@ function buildOverlayLines(v) {
   };
 
   // Subtle floor reference grid
-  const y0 = state.presetId === 1 ? -2.6 : -0.02;
+  const y0 = state.presetId === 1 ? -2.6 : state.presetId === 3 ? -1.78 : -0.02;
   for (let i = -6; i <= 6; i++) {
     const c = i === 0 ? 0.24 : 0.14;
     const al = i === 0 ? 0.45 : 0.22;
@@ -248,8 +248,9 @@ function exportOBJ() {
     const a = v.idx[t * 3] + 1, b = v.idx[t * 3 + 1] + 1, c = v.idx[t * 3 + 2] + 1;
     txt += `f ${a}//${a} ${b}//${b} ${c}//${c}\n`;
   }
-  downloadBlob(new Blob([txt], { type: "text/plain" }), "flint_polybrush_sculpt.obj");
-  $("status").textContent = `Exported flint_polybrush_sculpt.obj (${v.nv} verts, ${v.nt} tris)`;
+  const baseName = state.presetId === 3 ? "joe_higan_bust" : "flint_polybrush_sculpt";
+  downloadBlob(new Blob([txt], { type: "text/plain" }), `${baseName}.obj`);
+  $("status").textContent = `Exported ${baseName}.obj (${v.nv} verts, ${v.nt} tris)`;
 }
 
 function exportGLB() {
@@ -317,8 +318,9 @@ function exportGLB() {
   const binChunkOff = 20 + jsonPadLen;
   dv.setUint32(binChunkOff, binPadLen, true); dv.setUint32(binChunkOff + 4, 0x004E4942, true);
   bytes.set(bin, binChunkOff + 8);
-  downloadBlob(new Blob([glb], { type: "model/gltf-binary" }), "flint_polybrush_sculpt.glb");
-  $("status").textContent = `Exported flint_polybrush_sculpt.glb (${(totalLen / 1024).toFixed(1)} KiB, ${v.ni} scatter nodes)`;
+  const baseName = state.presetId === 3 ? "joe_higan_bust" : "flint_polybrush_sculpt";
+  downloadBlob(new Blob([glb], { type: "model/gltf-binary" }), `${baseName}.glb`);
+  $("status").textContent = `Exported ${baseName}.glb (${(totalLen / 1024).toFixed(1)} KiB, ${v.ni} scatter nodes)`;
 }
 
 function downloadBlob(blob, filename) {
@@ -424,11 +426,23 @@ function bindUI() {
   $("preset-select").onchange = (e) => {
     state.presetId = Number(e.target.value);
     state.wasm.exports.pb_init_preset(state.stPtr, state.presetId);
-    state.cam = state.presetId === 1
-      ? { yaw: 0.65, pitch: 0.32, dist: 7.4, target: [0, 0, 0] }
-      : { yaw: 0.62, pitch: 0.56, dist: 12.4, target: [0, 0.4, 0] };
+    if (state.presetId === 3) {
+      state.cam = { yaw: 0.24, pitch: 0.08, dist: 6.4, target: [0, 0.42, 0] };
+      state.viewMode = 1; $("view-select").value = "1";
+      state.radius = 0.45; $("sl-radius").value = "0.45"; $("val-radius").textContent = "0.45m";
+      state.mirrorMask = 1; $("btn-sym-x").classList.add("active-ok"); $("btn-sym-z").classList.remove("active-ok");
+    } else if (state.presetId === 1) {
+      state.cam = { yaw: 0.65, pitch: 0.32, dist: 7.4, target: [0, 0, 0] };
+      state.viewMode = 3; $("view-select").value = "3";
+      state.radius = 0.85; $("sl-radius").value = "0.85"; $("val-radius").textContent = "0.85m";
+    } else {
+      state.cam = { yaw: 0.62, pitch: 0.56, dist: 12.4, target: [0, 0.4, 0] };
+      state.viewMode = 0; $("view-select").value = "0";
+      state.radius = 1.15; $("sl-radius").value = "1.15"; $("val-radius").textContent = "1.15m";
+    }
     syncGPU();
-    $("status").textContent = `Loaded preset ${state.presetId + 1} in Pure-Mojo WASM`;
+    const pNames = ["Alpine Terrain", "Clay Sculpt Sphere", "Volcanic Crater Island", "Joe Higan 3D Bust"];
+    $("status").textContent = `Loaded ${pNames[state.presetId] || "Preset"} in Pure-Mojo WASM`;
   };
   $("view-select").onchange = (e) => { state.viewMode = Number(e.target.value); };
   $("chk-wire").onchange = (e) => { state.wireframe = e.target.checked; syncLinesOnly(); };
@@ -559,6 +573,7 @@ async function boot() {
 
   instance.exports.pb_init_preset(state.stPtr, state.presetId);
   bindUI();
+  $("btn-sym-x").classList.toggle("active-ok", !!(state.mirrorMask & 1));
   syncGPU();
   $("status").textContent = `Ready · ${backend} · Pure-Mojo WASM32 (${(wasmBytes.byteLength / 1024).toFixed(1)} KiB) · Left-drag mesh to sculpt/paint/scatter`;
 

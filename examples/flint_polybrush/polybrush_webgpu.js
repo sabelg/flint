@@ -75,37 +75,38 @@ fn fs_main(f: VOut) -> @location(0) vec4<f32> {
   let ws = max(w0 + w1 + w2 + w3, 1e-4);
   w0 /= ws; w1 /= ws; w2 /= ws; w3 /= ws;
 
-  var albedo = (cGrass * w0 + cRock * w1 + cClay * w2 + cSnow * w3) * f.col.rgb;
+  var vColLin = pow(max(f.col.rgb, vec3<f32>(0.0)), vec3<f32>(2.2));
+  var albedo = (cGrass * w0 + cRock * w1 + cClay * w2 + cSnow * w3) * vColLin;
   var rough = 0.82 * w0 + 0.58 * w1 + 0.70 * w2 + 0.34 * w3;
 
   if (viewMode == 1) {
-    albedo = f.col.rgb;
-    rough = 0.55;
+    albedo = vColLin;
+    rough = 0.58;
   } else if (viewMode == 2) {
-    albedo = vec3<f32>(0.22, 0.82, 0.34) * f.splat.x
-           + vec3<f32>(0.42, 0.50, 0.64) * f.splat.y
-           + vec3<f32>(0.94, 0.44, 0.18) * f.splat.z
-           + vec3<f32>(0.76, 0.94, 1.00) * f.splat.w;
+    albedo = vec3<f32>(0.05, 0.64, 0.10) * f.splat.x
+           + vec3<f32>(0.15, 0.22, 0.37) * f.splat.y
+           + vec3<f32>(0.86, 0.16, 0.03) * f.splat.z
+           + vec3<f32>(0.54, 0.86, 1.00) * f.splat.w;
     rough = 0.60;
   } else if (viewMode == 3) {
-    albedo = vec3<f32>(0.76, 0.52, 0.42);
+    albedo = vec3<f32>(0.54, 0.24, 0.15);
     rough = 0.38;
   }
 
-  let L1 = normalize(vec3<f32>(0.62, 0.88, 0.54));
-  let L2 = normalize(vec3<f32>(-0.72, 0.42, -0.58));
+  let L1 = normalize(vec3<f32>(0.52, 0.72, 0.78));
+  let L2 = normalize(vec3<f32>(-0.74, 0.36, -0.56));
   let H1 = normalize(L1 + V);
   let H2 = normalize(L2 + V);
-  let shin = mix(84.0, 10.0, rough);
+  let shin = mix(64.0, 10.0, rough);
   let ndl1 = max(dot(N, L1), 0.0);
   let ndl2 = max(dot(N, L2), 0.0);
-  let spec1 = pow(max(dot(N, H1), 0.0), shin) * mix(0.45, 0.06, rough);
-  let spec2 = pow(max(dot(N, H2), 0.0), shin * 0.6) * 0.12;
-  let hemi = mix(vec3<f32>(0.10, 0.14, 0.21), vec3<f32>(0.27, 0.34, 0.44), N.y * 0.5 + 0.5);
-  var col = albedo * (hemi + vec3<f32>(1.0, 0.97, 0.92) * ndl1 * 0.92 + vec3<f32>(0.42, 0.64, 0.94) * ndl2 * 0.34)
+  let spec1 = pow(max(dot(N, H1), 0.0), shin) * mix(0.28, 0.04, rough);
+  let spec2 = pow(max(dot(N, H2), 0.0), shin * 0.6) * 0.07;
+  let hemi = mix(vec3<f32>(0.06, 0.08, 0.12), vec3<f32>(0.22, 0.25, 0.30), N.y * 0.5 + 0.5);
+  var col = albedo * (hemi + vec3<f32>(1.04, 0.99, 0.94) * ndl1 * 1.12 + vec3<f32>(0.36, 0.54, 0.86) * ndl2 * 0.32)
           + vec3<f32>(1.0) * (spec1 + spec2);
-  let rim = pow(1.0 - max(dot(N, V), 0.0), 3.4) * 0.18;
-  col += vec3<f32>(0.36, 0.76, 1.0) * rim;
+  let rim = pow(1.0 - max(dot(N, V), 0.0), 3.8) * 0.11;
+  col += vec3<f32>(0.32, 0.68, 0.98) * rim * (0.25 + 0.75 * max(albedo.r, max(albedo.g, albedo.b)));
 
   // Subtle soft highlight inside live brush radius
   if (u.params.y > 0.5) {
@@ -113,11 +114,11 @@ fn fs_main(f: VOut) -> @location(0) vec4<f32> {
     let r = max(u.params.z, 0.05);
     if (d < r) {
       let edge = smoothstep(r * 0.88, r, d);
-      col += vec3<f32>(0.10, 0.38, 0.55) * (0.14 + 0.55 * edge);
+      col += vec3<f32>(0.08, 0.32, 0.48) * (0.10 + 0.45 * edge);
     }
   }
 
-  col = col / (col + vec3<f32>(0.68));
+  col = col / (col + vec3<f32>(0.78));
   col = pow(max(col, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
   return vec4<f32>(col, 1.0);
 }
@@ -236,33 +237,34 @@ void main() {
   float w3 = max(0.0, h3 - (mx - contrast)) * step(0.001, vSplat.w);
   float ws = max(w0 + w1 + w2 + w3, 1e-4);
   w0 /= ws; w1 /= ws; w2 /= ws; w3 /= ws;
-  vec3 albedo = (cGrass * w0 + cRock * w1 + cClay * w2 + cSnow * w3) * vCol.rgb;
+  vec3 vColLin = pow(max(vCol.rgb, vec3(0.0)), vec3(2.2));
+  vec3 albedo = (cGrass * w0 + cRock * w1 + cClay * w2 + cSnow * w3) * vColLin;
   float rough = 0.82 * w0 + 0.58 * w1 + 0.70 * w2 + 0.34 * w3;
-  if (viewMode == 1) { albedo = vCol.rgb; rough = 0.55; }
+  if (viewMode == 1) { albedo = vColLin; rough = 0.58; }
   else if (viewMode == 2) {
-    albedo = vec3(0.22, 0.82, 0.34) * vSplat.x + vec3(0.42, 0.50, 0.64) * vSplat.y
-           + vec3(0.94, 0.44, 0.18) * vSplat.z + vec3(0.76, 0.94, 1.00) * vSplat.w;
+    albedo = vec3(0.05, 0.64, 0.10) * vSplat.x + vec3(0.15, 0.22, 0.37) * vSplat.y
+           + vec3(0.86, 0.16, 0.03) * vSplat.z + vec3(0.54, 0.86, 1.00) * vSplat.w;
     rough = 0.60;
-  } else if (viewMode == 3) { albedo = vec3(0.76, 0.52, 0.42); rough = 0.38; }
-  vec3 L1 = normalize(vec3(0.62, 0.88, 0.54));
-  vec3 L2 = normalize(vec3(-0.72, 0.42, -0.58));
-  float shin = mix(84.0, 10.0, rough);
+  } else if (viewMode == 3) { albedo = vec3(0.54, 0.24, 0.15); rough = 0.38; }
+  vec3 L1 = normalize(vec3(0.52, 0.72, 0.78));
+  vec3 L2 = normalize(vec3(-0.74, 0.36, -0.56));
+  float shin = mix(64.0, 10.0, rough);
   float ndl1 = max(dot(N, L1), 0.0);
   float ndl2 = max(dot(N, L2), 0.0);
-  float spec1 = pow(max(dot(N, normalize(L1 + V)), 0.0), shin) * mix(0.45, 0.06, rough);
-  float spec2 = pow(max(dot(N, normalize(L2 + V)), 0.0), shin * 0.6) * 0.12;
-  vec3 hemi = mix(vec3(0.10, 0.14, 0.21), vec3(0.27, 0.34, 0.44), N.y * 0.5 + 0.5);
-  vec3 col = albedo * (hemi + vec3(1.0, 0.97, 0.92) * ndl1 * 0.92 + vec3(0.42, 0.64, 0.94) * ndl2 * 0.34) + vec3(spec1 + spec2);
-  col += vec3(0.36, 0.76, 1.0) * pow(1.0 - max(dot(N, V), 0.0), 3.4) * 0.18;
+  float spec1 = pow(max(dot(N, normalize(L1 + V)), 0.0), shin) * mix(0.28, 0.04, rough);
+  float spec2 = pow(max(dot(N, normalize(L2 + V)), 0.0), shin * 0.6) * 0.07;
+  vec3 hemi = mix(vec3(0.06, 0.08, 0.12), vec3(0.22, 0.25, 0.30), N.y * 0.5 + 0.5);
+  vec3 col = albedo * (hemi + vec3(1.04, 0.99, 0.94) * ndl1 * 1.12 + vec3(0.36, 0.54, 0.86) * ndl2 * 0.32) + vec3(spec1 + spec2);
+  col += vec3(0.32, 0.68, 0.98) * pow(1.0 - max(dot(N, V), 0.0), 3.8) * 0.11 * (0.25 + 0.75 * max(albedo.r, max(albedo.g, albedo.b)));
   if (uParams.y > 0.5) {
     float d = length(vPos - uBrushPos.xyz);
     float r = max(uParams.z, 0.05);
     if (d < r) {
       float edge = smoothstep(r * 0.88, r, d);
-      col += vec3(0.10, 0.38, 0.55) * (0.14 + 0.55 * edge);
+      col += vec3(0.08, 0.32, 0.48) * (0.10 + 0.45 * edge);
     }
   }
-  col = col / (col + vec3(0.68));
+  col = col / (col + vec3(0.78));
   col = pow(max(col, vec3(0.0)), vec3(1.0 / 2.2));
   oCol = vec4(col, 1.0);
 }`;
