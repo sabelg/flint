@@ -91,7 +91,7 @@ struct ClipTextEncoder(Movable):
             var scores = List[Float32](length=CLIP_TOKENS, fill=0)
             for head in range(_HEADS):
                 for i in range(CLIP_TOKENS):
-                    var peak = -Float32.MAX
+                    var peak = -Float32.max
                     # Causal mask: token i attends to tokens 0..i.
                     for j in range(i + 1):
                         var dot: Float32 = 0

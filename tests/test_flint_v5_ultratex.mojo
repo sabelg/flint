@@ -1,4 +1,6 @@
 """Native UltraTex regressions with an independent FLUX.2 velocity fixture."""
+from std.math import sqrt
+from flint.ml.ultratex_gpu_vae import _group_partials, _group_scales, _multiply
 from std.memory import bitcast
 from std.testing import assert_equal, assert_true
 from flint.assets.model import NativeMesh
@@ -230,37 +232,36 @@ def _test_released_gpu_merge(root: String) raises:
     if file_size(path) <= 0:
         return
     var gpu = UltraTexGpu()
-    if gpu.ctx.target.is_nvidia_gpu():
-        var base = SafeTensorWeights(path, 32 << 30, private_mapping=True)
-        var adapter = SafeTensorWeights(
-            root + "/flux2/lora/dit_lora.safetensors", 2 << 30
-        )
-        var key = "double_blocks.0.img_attn.qkv"
-        var id = gpu.adapted_weight_id(base, adapter, key, 12288, 4096, 64)
-        assert_equal(
-            gpu.adapted_weight_id(base, adapter, key, 12288, 4096, 64), id
-        )
-        var sample = gpu.weights[id].create_sub_buffer[DType.bfloat16](0, 1024)
-        # BF16 bit patterns from the official CUDA high-precision PEFT merge.
-        # These coordinates distinguish TF32 rank products from IEEE FP32.
-        var pos = [161, 186, 289, 387, 519, 545, 565, 592, 696, 917]
-        var expected = [
-            48221,
-            47813,
-            47168,
-            14448,
-            14688,
-            14950,
-            47990,
-            15443,
-            15318,
-            48035,
-        ]
-        with sample.map_to_host() as host:
-            for i in range(len(pos)):
-                assert_equal(
-                    Int(bitcast[DType.uint16](host[pos[i]])), expected[i]
-                )
+    var base = SafeTensorWeights(path, 32 << 30, private_mapping=True)
+    var adapter = SafeTensorWeights(
+        root + "/flux2/lora/dit_lora.safetensors", 2 << 30
+    )
+    var key = "double_blocks.0.img_attn.qkv"
+    var id = gpu.adapted_weight_id(base, adapter, key, 12288, 4096, 64)
+    assert_equal(
+        gpu.adapted_weight_id(base, adapter, key, 12288, 4096, 64), id
+    )
+    var sample = gpu.weights[id].create_sub_buffer[DType.bfloat16](0, 1024)
+    # BF16 bit patterns from the official CUDA high-precision PEFT merge.
+    # These coordinates distinguish TF32 rank products from IEEE FP32.
+    var pos = [161, 186, 289, 387, 519, 545, 565, 592, 696, 917]
+    var expected = [
+        48221,
+        47813,
+        47168,
+        14448,
+        14688,
+        14950,
+        47990,
+        15443,
+        15318,
+        48035,
+    ]
+    with sample.map_to_host() as host:
+        for i in range(len(pos)):
+            assert_equal(
+                Int(bitcast[DType.uint16](host[pos[i]])), expected[i]
+            )
 
 
 def _test_seed() raises:
@@ -281,7 +282,7 @@ def _test_seed() raises:
         assert_equal(noise.f[at[i]], expected[i])
 
 
-def _test_device_blocks(ctx: DeviceContext) raises:
+def _test_device_blocks(ctx: DeviceContext[]) raises:
     var x = Tensor.zeros([33, 128])
     var m = Tensor.zeros([1, 384])
     for i in range(len(x.f)):
@@ -322,7 +323,7 @@ def _test_device_blocks(ctx: DeviceContext) raises:
         assert_equal(result.f[pos[i]], expected[i])
 
 
-def _test_gpu_projection(ctx: DeviceContext) raises:
+def _test_gpu_projection(ctx: DeviceContext[]) raises:
     var m = 37
     var n = 96
     var k = 64
@@ -356,6 +357,64 @@ def _test_gpu_projection(ctx: DeviceContext) raises:
                 assert_equal(host[r * n + col], Float32(expected))
 
 
+def _test_vae_group_stats(ctx: DeviceContext[]) raises:
+    # One complete 512-element piece and one tail, with a large shared DC offset.
+    comptime pixels = 259
+    comptime channels = 64
+    var x = ctx.enqueue_create_buffer[DType.float32](pixels * channels)
+    var partials = ctx.enqueue_create_buffer[DType.float32](2 * 32 * 2)
+    var stats = ctx.enqueue_create_buffer[DType.float32](64)
+    with x.map_to_host() as host:
+        for i in range(pixels * channels):
+            host[i] = Float32(8192 + (i % channels) // 2) + Float32(0.25 if i % 2 else -0.25)
+    ctx.enqueue_function[_group_partials](
+        x.unsafe_ptr(), partials.unsafe_ptr(), Int32(pixels), Int32(channels), Int32(2),
+        grid_dim=(2, 32), block_dim=128,
+    )
+    ctx.enqueue_function[_group_scales](
+        partials.unsafe_ptr(), stats.unsafe_ptr(), Int32(2), Int64(2 * pixels),
+        grid_dim=32, block_dim=32,
+    )
+    with stats.map_to_host() as host:
+        for group in range(32):
+            assert_equal(host[group], Float32(8192 + group))
+            assert_true(abs(host[group + 32] - 1 / sqrt(Float32(0.062501))) < 0.00001)
+
+
+def _test_vae_conv[reflect: Bool](ctx: DeviceContext[]) raises:
+    # An asymmetric 3x3 filter exposes tap order, packed channel padding and corner handling.
+    comptime side = 4
+    var x = ctx.enqueue_create_buffer[DType.float32](16)
+    var w = ctx.enqueue_create_buffer[DType.float32](9 * 8)
+    var bias = ctx.enqueue_create_buffer[DType.float32](1)
+    var result = ctx.enqueue_create_buffer[DType.float32](4)
+    with x.map_to_host() as host:
+        for i in range(16):
+            host[i] = Float32(i + 1)
+    with w.map_to_host() as host:
+        for i in range(9 * 8):
+            host[i] = Float32(i // 8 + 1) if i % 8 == 0 else Float32(100)
+    with bias.map_to_host() as host:
+        host[0] = 0.5
+    ctx.enqueue_function[_multiply[True, True, reflect]](
+        x.unsafe_ptr(), w.unsafe_ptr(), result.unsafe_ptr(), bias.unsafe_ptr(),
+        Int32(4), Int32(1), Int32(1), Int32(side), Int32(side), Int32(3), Int32(2),
+        Int32(0), grid_dim=1, block_dim=128,
+    )
+    with result.map_to_host() as host:
+        for i in range(4):
+            var expected = Float32(0.5)
+            for tap in range(9):
+                var y = 2 * (i // 2) + tap // 3
+                var xcoord = 2 * (i % 2) + tap % 3
+                comptime if reflect:
+                    y = 2 if y == side else y
+                    xcoord = 2 if xcoord == side else xcoord
+                if y < side and xcoord < side:
+                    expected += Float32((tap + 1) * (1 + y * side + xcoord))
+            assert_equal(host[i], expected)
+
+
 def _test_gpu_sparse() raises:
     var x = Tensor.zeros([937, 3 * 2 * 128])
     for i in range(len(x.f)):
@@ -364,41 +423,43 @@ def _test_gpu_sparse() raises:
         v = (v ^ (v >> 16)) * 0x45D9F3B
         x.f[i] = Float32(Int((v ^ (v >> 16)) % 127) - 63) / 32
     var ctx = DeviceContext()
-    if ctx.target.is_nvidia_gpu():
-        _test_device_blocks(ctx)
-        _test_gpu_projection(ctx)
-        var result = gpu_sparse_attention(ctx, x, 2, 3)
-        # Official Triton SLA, including an incomplete final query and key block.
-        var at = [
-            0,
-            6,
-            127,
-            128,
-            4095,
-            32768,
-            32769,
-            64000,
-            65535,
-            131072,
-            193001,
-            239871,
-        ]
-        var expected: List[Float32] = [
-            0.1455078125,
-            -0.18359375,
-            0.23828125,
-            -0.283203125,
-            0.0177001953125,
-            0.27734375,
-            0.2099609375,
-            0.1279296875,
-            0.16796875,
-            0.134765625,
-            0.08740234375,
-            -0.059814453125,
-        ]
-        for i in range(len(at)):
-            assert_true(abs(result.f[at[i]] - expected[i]) < 0.0001)
+    _test_vae_group_stats(ctx)
+    _test_vae_conv[False](ctx)
+    _test_vae_conv[True](ctx)
+    _test_device_blocks(ctx)
+    _test_gpu_projection(ctx)
+    var result = gpu_sparse_attention(ctx, x, 2, 3)
+    # Official Triton SLA, including an incomplete final query and key block.
+    var at = [
+        0,
+        6,
+        127,
+        128,
+        4095,
+        32768,
+        32769,
+        64000,
+        65535,
+        131072,
+        193001,
+        239871,
+    ]
+    var expected: List[Float32] = [
+        0.1455078125,
+        -0.18359375,
+        0.23828125,
+        -0.283203125,
+        0.0177001953125,
+        0.27734375,
+        0.2099609375,
+        0.1279296875,
+        0.16796875,
+        0.134765625,
+        0.08740234375,
+        -0.059814453125,
+    ]
+    for i in range(len(at)):
+        assert_true(abs(result.f[at[i]] - expected[i]) < 0.0001)
 
 
 def main() raises:

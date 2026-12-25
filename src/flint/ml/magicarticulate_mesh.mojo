@@ -327,7 +327,7 @@ def watertight_soup(v: List[Float32], f: List[Int], octree_depth: Int = 7) -> Li
 
 
 def sample_soup(soup: List[Float32], count: Int, mut rng: UrRng, mut xyz: List[Float32], mut nrm: List[Float32]):
-    """trimesh `sample_surface`: triangles chosen by area, uniform barycentric points, each with its
+    """`trimesh` `sample_surface`: triangles chosen by area, uniform barycentric points, each with its
     triangle's unit normal."""
     var nt = len(soup) // 9
     var cum = List[Float64](length=nt, fill=0.0)

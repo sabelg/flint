@@ -271,17 +271,17 @@ def main() raises:
     if not p_ov:
         raise Error("override.json not loaded")
     var s_ov = _as_str(p_ov.value()[unsafe_offset=0].bytes)
-    if s_ov.find('"flpk"') < 0 or s_ov.find('"loose"') >= 0:
+    if s_ov.find('"flpk"').or_else(-1) < 0 or s_ov.find('"loose"').or_else(-1) >= 0:
         raise Error("expected .flpk priority over loose FS, got: " + s_ov)
 
     var h_pk = srv.load_raw("data/pack_only.json")
     var p_pk = srv.raws.get_ptr(h_pk)
-    if not p_pk or _as_str(p_pk.value()[unsafe_offset=0].bytes).find('"pack_only"') < 0:
+    if not p_pk or _as_str(p_pk.value()[unsafe_offset=0].bytes).find('"pack_only"').or_else(-1) < 0:
         raise Error("pack_only.json mismatch")
 
     var h_ls = srv.load_raw("data/loose_only.json")
     var p_ls = srv.raws.get_ptr(h_ls)
-    if not p_ls or _as_str(p_ls.value()[unsafe_offset=0].bytes).find('"loose_only"') < 0:
+    if not p_ls or _as_str(p_ls.value()[unsafe_offset=0].bytes).find('"loose_only"').or_else(-1) < 0:
         raise Error("loose_only.json fallback failed")
 
     var h_miss = srv.load_raw("data/does_not_exist.json")
@@ -540,6 +540,17 @@ test_f28_test_harness_game_package_and_checks() {
         fail_test "t1_m3_f28_test_harness_game_package_and_checks" "clean-dir ./run.sh --headless-smoke failed (rc=$run_rc): $run_out"
         return
     fi
+
+    # The smoke path need not load optional async bindings. Check every shipped
+    # runtime in the relocated bundle without the developer toolchain on PATH.
+    local runtime deps
+    for runtime in "$clean_th"/lib/*.so; do
+        if ! deps="$(run_in_clean_env "$clean_th" env LC_ALL=C LD_LIBRARY_PATH="$clean_th/lib" ldd "$runtime" 2>&1)" ||
+            [[ "$deps" == *"not found"* ]]; then
+            fail_test "t1_m3_f28_test_harness_game_package_and_checks" "unresolved dependencies for ${runtime##*/}: $deps"
+            return
+        fi
+    done
 
     # Verify documented golden-image & input-replay entry points in test_harness_game/run.sh
     local has_golden=0 has_replay=0

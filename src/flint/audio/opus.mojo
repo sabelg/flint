@@ -448,7 +448,7 @@ struct OpusRangeDecoder(Copyable, Movable):
         var idx = n - 1 - self.end_offs
         self.end_offs += 1
         if self.ptr_addr != 0:
-            return Int(Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=self.ptr_addr)[unsafe_offset=idx])
+            return Int(Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=self.ptr_addr)[unsafe_offset=idx])
         return Int(self.owned_buf[idx])
 
     def decode_raw_bits(mut self, bits: Int) -> UInt32:
@@ -515,7 +515,7 @@ struct OpusRangeDecoder(Copyable, Movable):
     def _read_byte(mut self) -> Int:
         if self.ptr_addr != 0:
             if self.pos < self.ptr_len:
-                var b = Int(Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=self.ptr_addr)[unsafe_offset=self.pos])
+                var b = Int(Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=self.ptr_addr)[unsafe_offset=self.pos])
                 self.pos += 1
                 return b
             return 0

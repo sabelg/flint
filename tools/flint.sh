@@ -9,7 +9,7 @@ MOJO_BIN=""
 FLINT_FORCE_BUILD="${FLINT_FORCE_BUILD:-0}"
 FLINT_BUILD_JOBS="${FLINT_BUILD_JOBS:-1}"
 
-# Resolve Mojo 1.2 toolchain in current shell (never inside $(...) so exports persist)
+# Resolve Mojo 1.3 toolchain in current shell (never inside $(...) so exports persist)
 resolve_mojo() {
     if [[ -n "${MOJO:-}" && -x "${MOJO}" ]]; then
         MOJO_BIN="${MOJO}"
@@ -40,7 +40,7 @@ resolve_mojo() {
         MOJO_BIN="$(command -v mojo)"
         return
     fi
-    echo "[Flint] ERROR: Mojo 1.2 compiler not found. Run 'pixi install' or set MOJO=/path/to/mojo." >&2
+    echo "[Flint] ERROR: Mojo 1.3 compiler not found. Run 'pixi install' or set MOJO=/path/to/mojo." >&2
     exit 1
 }
 
@@ -193,8 +193,8 @@ validate_project_flint_version() {
 }
 
 _flint_has_mojopkgs() {
-    # Mojo 1.2 can only import precompiled packages directly from an import
-    # root. A nested flint/core.mojoc cannot satisfy an import of flint.core.
+    # Enable the whole-engine cache only when a root package is present.
+    # The independently built subsystem layers cover a subset of Flint.
     local pkgs="${ROOT}/build/pkgs"
     [[ ! -f "$pkgs/flint/__init__.mojo" ]] || return 1
     [[ ( -f "$pkgs/flint.mojoc" && -s "$pkgs/flint.mojoc" ) ||
@@ -337,9 +337,9 @@ _compute_flint_build_stamp() {
     fi
     local mojo_ver="${MOJO_VER_CACHED:-}"
     if [[ -z "$mojo_ver" && -n "${MOJO_BIN:-}" ]]; then
-        mojo_ver="$("$MOJO_BIN" --version 2>/dev/null | awk '{print $2}' || echo "1.2.0")"
+        mojo_ver="$("$MOJO_BIN" --version 2>/dev/null | awk '{print $2}' || echo "1.3.0")"
     fi
-    [[ -z "$mojo_ver" ]] && mojo_ver="1.2.0"
+    [[ -z "$mojo_ver" ]] && mojo_ver="1.3.0"
     printf '%s mojo %s' "$commit" "$mojo_ver"
 }
 
@@ -351,8 +351,7 @@ _build_flint_elf_note_obj() {
     [[ "$(uname -s 2>/dev/null || echo Linux)" == "Linux" ]] || return 1
     [[ "${FLINT_EMBED_ELF_NOTE:-1}" != "0" ]] || return 1
     command -v as >/dev/null 2>&1 || return 1
-    local stamp
-    stamp="$(_compute_flint_build_stamp)"
+    local stamp="$2"
     local desc_len=$(( ${#stamp} + 1 ))
     local asm_file="${out_obj}.s"
     cat > "$asm_file" <<EOF
@@ -379,8 +378,7 @@ _build_flint_pe_stamp_obj() {
     local out_obj="$1"
     [[ "${FLINT_EMBED_ELF_NOTE:-1}" != "0" ]] || return 1
     command -v as >/dev/null 2>&1 || return 1
-    local stamp
-    stamp="$(_compute_flint_build_stamp)"
+    local stamp="$2"
     local asm_file="${out_obj}.s"
     cat > "$asm_file" <<EOF
 .section .flntstmp,"dr"
@@ -516,17 +514,24 @@ compile_mojo() {
     fi
     local host_uname
     host_uname="$(uname -s 2>/dev/null || echo Linux)"
+    # The Studio project loader enforces the linked revision. Record the
+    # pre-build value even if HEAD moves during a long compiler run.
+    local build_stamp linked_stamp=""
+    build_stamp="$(_compute_flint_build_stamp)"
     local note_obj="${stage_dir}/flint_stamp_note.o"
     if [[ "$host_uname" == "Linux" ]]; then
-        if _build_flint_elf_note_obj "$note_obj"; then
+        if _build_flint_elf_note_obj "$note_obj" "$build_stamp"; then
+            linked_stamp="$build_stamp"
             linker_args+=("-Xlinker" "$note_obj")
         fi
     elif [[ "$host_uname" == "Darwin" && "${FLINT_EMBED_ELF_NOTE:-1}" != "0" ]]; then
         local macho_stamp_file="${stage_dir}/flint_stamp.bin"
-        printf '%s\0' "$(_compute_flint_build_stamp)" > "$macho_stamp_file"
+        printf '%s\0' "$build_stamp" > "$macho_stamp_file"
+        linked_stamp="$build_stamp"
         linker_args+=("-Xlinker" "-sectcreate" "-Xlinker" "__DATA" "-Xlinker" "__flint_stamp" "-Xlinker" "$macho_stamp_file")
     elif [[ "$host_uname" == MINGW* || "$host_uname" == MSYS* || "$host_uname" == CYGWIN* ]]; then
-        if _build_flint_pe_stamp_obj "$note_obj"; then
+        if _build_flint_pe_stamp_obj "$note_obj" "$build_stamp"; then
+            linked_stamp="$build_stamp"
             linker_args+=("-Xlinker" "$note_obj")
         fi
     fi
@@ -571,6 +576,11 @@ compile_mojo() {
     mv -f "$tmp" "$out"
     mv -f "$opt_tmp" "${out}.opt"
     rm -rf "$stage_dir"
+    # A live sketch's .next.so is renamed immediately after compilation. Its
+    # temporary wrapper and dependencies cannot be reused for a later build.
+    if [[ "$skip_fresh" == 1 ]]; then
+        return 0
+    fi
     if [[ "${FLINT_NAIVE_FRESHNESS:-0}" != "1" ]] && command -v python3 >/dev/null 2>&1 && [[ -f "${ROOT}/tools/flint_import_graph.py" ]]; then
         local wm_args=(
             "${ROOT}/tools/flint_import_graph.py"
@@ -584,6 +594,10 @@ compile_mojo() {
             wm_args+=("-I" "${ROOT}/tests")
         elif [[ -n "$extra_inc" && -d "$extra_inc" ]]; then
             wm_args+=("-I" "$extra_inc")
+        fi
+        if [[ -n "$linked_stamp" && ( "$src" == examples/studio/main.mojo || "$src" == "${ROOT}/examples/studio/main.mojo" ) ]]; then
+            local studio_commit="${linked_stamp%% *}"
+            wm_args+=("--linked-commit" "${studio_commit%+dirty}")
         fi
         local wm_extra
         for wm_extra in "${pre_incs[@]}" "${post_incs[@]}"; do
@@ -634,7 +648,7 @@ try:
     manifest = json.loads((pkg_root / "manifest.json").read_text(encoding="utf-8"))
 except Exception:
     sys.exit(1)
-if manifest.get("mojo_version") != mojo_ver:
+if manifest.get("manifest_version") != 4 or manifest.get("mojo_version") != mojo_ver:
     sys.exit(1)
 rec = (manifest.get("layers") or {}).get(f"flint/{layer}")
 if not isinstance(rec, dict):
@@ -701,10 +715,12 @@ cmd_pkg_cache() {
 
     local mojo_sub="precompile"
     local ext="mojoc"
+    local package_flags=(--namespace flint --Werror)
     if ! "$MOJO_BIN" precompile --help >/dev/null 2>&1; then
         if "$MOJO_BIN" package --help >/dev/null 2>&1; then
             mojo_sub="package"
             ext="mojopkg"
+            package_flags=(--Werror)
         else
             echo "[Flint PkgCache] ERROR: Installed mojo binary supports neither 'precompile' nor 'package'." >&2
             return 1
@@ -795,6 +811,8 @@ except Exception as err:
     sys.stderr.write(f"[Flint PkgCache] ERROR: corrupt manifest.json: {err}\n")
     sys.exit(1)
 
+if strict and manifest.get("manifest_version") != 4:
+    sys.exit("[Flint PkgCache] Rebuild the package cache for the current namespace format.")
 if strict and manifest.get("mojo_version") != mojo_ver:
     sys.stderr.write(
         f"[Flint PkgCache] ERROR: manifest mojo_version mismatch ({manifest.get('mojo_version')!r} != {mojo_ver!r}).\n"
@@ -862,7 +880,7 @@ try:
     manifest = json.loads((pkg_root / "manifest.json").read_text(encoding="utf-8"))
 except Exception:
     sys.exit(0)
-if manifest.get("mojo_version") != mojo_ver:
+if manifest.get("manifest_version") != 4 or manifest.get("mojo_version") != mojo_ver:
     sys.exit(0)
 entry_map = manifest.get("layers") or {}
 def sha256_file(p: pathlib.Path) -> str:
@@ -932,14 +950,15 @@ PY
                     rel_f="${f#${src_dir}/}"
                     mkdir -p "${lstage}/$(dirname "$rel_f")"
                     ln -sf "$f" "${lstage}/${rel_f}"
-                done < <(find "$src_dir" -type f -name '*.mojo' ! -name '*wasm*' ! -name 'build_stamp.mojo' -print0)
+                done < <(find "$src_dir" -type f -name '*.mojo' ! -name 'build_stamp.mojo' -print0)
                 if [[ ! -e "${lstage}/__init__.mojo" ]]; then
                     printf '"""Flint precompiled %s layer package."""\n' "$layer" > "${lstage}/__init__.mojo"
                 fi
-                local tmp_pkg="${ns_root}/.${layer}.tmp.${ext}"
+                # Mojo derives the module name from the output basename.
+                local tmp_pkg="${status_dir}/${layer}.${ext}"
                 rm -f "$tmp_pkg"
                 echo "[Flint PkgCache] Precompiling layer 'flint/${layer}' -> build/pkgs/flint/${layer}.${ext} ..."
-                if "$MOJO_BIN" "$mojo_sub" "$lstage" -I "${ROOT}/src" -o "$tmp_pkg" >"${stage_root}/${layer}.log" 2>&1 && [[ -s "$tmp_pkg" ]]; then
+                if "$MOJO_BIN" "$mojo_sub" "$lstage" "${package_flags[@]}" -I "${ROOT}/src" -o "$tmp_pkg" >"${stage_root}/${layer}.log" 2>&1 && [[ -s "$tmp_pkg" ]]; then
                     mv -f "$tmp_pkg" "$out_pkg"
                     if [[ "$ext" != "mojopkg" ]]; then
                         ln -sf "${layer}.${ext}" "$out_alias"
@@ -1006,7 +1025,7 @@ manifest_path = pkg_root / "manifest.json"
 if manifest_path.is_file():
     try:
         prev = json.loads(manifest_path.read_text(encoding="utf-8"))
-        if prev.get("mojo_version") == mojo_ver and isinstance(prev.get("layers"), dict):
+        if prev.get("manifest_version") == 4 and prev.get("mojo_version") == mojo_ver and isinstance(prev.get("layers"), dict):
             entries.update(prev["layers"])
     except Exception:
         pass
@@ -1027,7 +1046,7 @@ for layer in layers:
             }
             break
 manifest_path.write_text(
-    json.dumps({"manifest_version": 3, "mojo_version": mojo_ver, "namespace": "flint", "layers": entries}, indent=2) + "\n",
+    json.dumps({"manifest_version": 4, "mojo_version": mojo_ver, "namespace": "flint", "layers": entries}, indent=2) + "\n",
     encoding="utf-8",
 )
 PY
@@ -1058,7 +1077,7 @@ write_build_stamp() {
         fi
     fi
     local mojo_ver
-    mojo_ver="$("$mojo_bin" --version 2>/dev/null | awk '{print $2}' || echo "1.2.0")"
+    mojo_ver="$("$mojo_bin" --version 2>/dev/null | awk '{print $2}' || echo "1.3.0")"
     if [[ "$dirty" == "True" ]]; then
         export FLINT_BUILD_STAMP="${commit}+dirty mojo ${mojo_ver}"
     else
@@ -1740,6 +1759,20 @@ cmd_test() {
                 ;;
         esac
     fi
+    if [[ ("$sub" == "--list-studio-suites" || "$sub" == "studio") && ( -n "${FLINT_STUDIO_SHARDS:-}" || -n "${FLINT_STUDIO_SHARD:-}" ) ]]; then
+        local shard="${FLINT_STUDIO_SHARD:-}" count="${FLINT_STUDIO_SHARDS:-}"
+        if [[ ! "$shard" =~ ^(0|[1-9][0-9]*)$ || ! "$count" =~ ^[1-9][0-9]*$ ]] ||
+           (( shard >= count || count > ${#STUDIO_TEST_SUITES[@]} )); then
+            echo "[Flint] Invalid Studio shard $shard of $count" >&2
+            return 2
+        fi
+        local -a subset=()
+        local index
+        for ((index=shard; index<${#STUDIO_TEST_SUITES[@]}; index+=count)); do
+            subset+=("${STUDIO_TEST_SUITES[index]}")
+        done
+        STUDIO_TEST_SUITES=("${subset[@]}")
+    fi
     if [[ "$sub" == "--list-studio-suites" ]]; then
         printf '%s\n' "${STUDIO_TEST_SUITES[@]}"
         return 0
@@ -2242,17 +2275,17 @@ cmd_doctor() {
         return $?
     fi
     echo "============================================================"
-    echo " FLINT ENGINE ENVIRONMENT DOCTOR (Pure Mojo 1.2)"
+    echo " FLINT ENGINE ENVIRONMENT DOCTOR (Pure Mojo 1.3)"
     echo "============================================================"
 
-    # 1. Mojo 1.2 Compiler
+    # 1. Mojo 1.3 Compiler
     resolve_mojo
     local mojo_ver
     mojo_ver="$("$MOJO_BIN" --version 2>/dev/null || echo "unknown")"
-    if [[ "$mojo_ver" == *"1.2"* ]]; then
-        echo "  [OK]   Mojo 1.2 toolchain : ${MOJO_BIN} (${mojo_ver})"
+    if [[ "$mojo_ver" == *"1.3"* ]]; then
+        echo "  [OK]   Mojo 1.3 toolchain : ${MOJO_BIN} (${mojo_ver})"
     else
-        echo "  [WARN] Mojo toolchain     : ${MOJO_BIN} (${mojo_ver} — expected 1.2.x)"
+        echo "  [WARN] Mojo toolchain     : ${MOJO_BIN} (${mojo_ver} — expected 1.3.x)"
     fi
 
     # 2. Vulkan Loader & ICDs
@@ -3255,7 +3288,15 @@ cmd_package() {
     fi
 
     local so_name
-    for so_name in libKGENCompilerRTShared.so libMSupportGlobals.so libAsyncRTRuntimeGlobals.so libAsyncRTMojoBindings.so; do
+    # Mojo 1.3 links LLVM support through KGEN and both driver libraries through
+    # the async bindings. Keep these in the runtime allowlist, even for games
+    # that load the async bindings only after startup.
+    local runtime_libs=(
+        libKGENCompilerRTShared.so libMSupportGlobals.so libLLVMSupport.so
+        libAsyncRTRuntimeGlobals.so libAsyncRTMojoBindings.so
+        libMDriver.so libMDriverCompilation.so
+    )
+    for so_name in "${runtime_libs[@]}"; do
         local so_src=""
         if [[ -n "$mojo_lib_dir" && -f "${mojo_lib_dir}/${so_name}" ]]; then
             so_src="${mojo_lib_dir}/${so_name}"
@@ -3610,7 +3651,7 @@ WSL_README
         git_commit="$(git rev-parse --short HEAD)"
     fi
     local mojo_ver
-    mojo_ver="$("$MOJO_BIN" --version 2>/dev/null | awk '{print $2}' || echo "1.2.0")"
+    mojo_ver="$("$MOJO_BIN" --version 2>/dev/null | awk '{print $2}' || echo "1.3.0")"
     local bin_sha="unknown"
     local sha_target="${out_dir}/bin/${proj_name}"
     [[ -f "${out_dir}/bin/${proj_name}.exe" ]] && sha_target="${out_dir}/bin/${proj_name}.exe"
@@ -4116,7 +4157,7 @@ def flint_engine_ecs_world_new() abi("C") -> Int:
     if raw == 0:
         return 0
     var ptr = Pointer[World, MutAnyOrigin](unsafe_from_address=raw)
-    __get_address_as_uninit_lvalue(ptr._mlir_value) = World()
+    ptr.unsafe_write(World())
     return raw
 
 
@@ -4126,7 +4167,7 @@ def flint_engine_ecs_world_free(world_handle: Int) abi("C") -> Int32:
     if world_handle == 0:
         return Int32(0)
     var ptr = Pointer[World, MutAnyOrigin](unsafe_from_address=world_handle)
-    var owned = __get_address_as_owned_value(ptr._mlir_value)
+    var owned = ptr.unsafe_take_pointee()
     _ = owned^
     external_call["free", NoneType](world_handle)
     return Int32(1)
@@ -4137,8 +4178,8 @@ def flint_engine_math_quat_mul(a_ptr: Int, b_ptr: Int, out_ptr: Int) abi("C") ->
     """Multiplies two `[x, y, z, w]` `Float32` quaternions and writes `[x, y, z, w]` to `out_ptr`."""
     if a_ptr == 0 or b_ptr == 0 or out_ptr == 0:
         return Int32(0)
-    var a = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=a_ptr)
-    var b = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=b_ptr)
+    var a = Pointer[Float32, ImmAnyOrigin](unsafe_from_address=a_ptr)
+    var b = Pointer[Float32, ImmAnyOrigin](unsafe_from_address=b_ptr)
     var out = Pointer[Float32, MutAnyOrigin](unsafe_from_address=out_ptr)
     var qa = Quat(a[unsafe_offset=0], a[unsafe_offset=1], a[unsafe_offset=2], a[unsafe_offset=3])
     var qb = Quat(b[unsafe_offset=0], b[unsafe_offset=1], b[unsafe_offset=2], b[unsafe_offset=3])
@@ -4155,7 +4196,7 @@ def flint_engine_log_info(msg_ptr: Int, msg_len: Int32) abi("C") -> Int32:
     """Logs a UTF-8 message slice of length `msg_len` (or NUL-terminated if `msg_len < 0`) via `flint.core.log`."""
     if msg_ptr == 0:
         return Int32(0)
-    var src = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=msg_ptr)
+    var src = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=msg_ptr)
     var n = Int(msg_len)
     if n < 0:
         n = 0
@@ -5151,7 +5192,7 @@ case "$subcmd" in
             python3 "${ROOT}/tools/flint_cli.py" help --format flint-sh
             exit $?
         fi
-        echo "Flint Engine v5 CLI (Pure Mojo 1.2)"
+        echo "Flint Engine v5 CLI (Pure Mojo 1.3)"
         echo "Usage: bash tools/flint.sh <command>"
         ;;
     *)
@@ -5159,7 +5200,7 @@ case "$subcmd" in
         if command -v python3 >/dev/null 2>&1 && [[ -f "${ROOT}/tools/flint_cli.py" ]]; then
             python3 "${ROOT}/tools/flint_cli.py" help --format flint-sh >&2
         else
-            echo "Flint Engine v5 CLI (Pure Mojo 1.2)" >&2
+            echo "Flint Engine v5 CLI (Pure Mojo 1.3)" >&2
             echo "Usage: bash tools/flint.sh <command>" >&2
         fi
         exit 2

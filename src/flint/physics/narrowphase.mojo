@@ -1857,7 +1857,7 @@ struct SupportShape(Copyable, ImplicitlyCopyable, Movable):
         if self.kind == SUPPORT_SHAPE_HULL:
             if self.hull_ptr == 0:
                 return False
-            ref h = Pointer[ConvexHull, origin=ImmutAnyOrigin](unsafe_from_address=self.hull_ptr)[unsafe_offset=0]
+            ref h = Pointer[ConvexHull, origin=ImmAnyOrigin](unsafe_from_address=self.hull_ptr)[unsafe_offset=0]
             return len(h.vertices) > 0
         return True
 
@@ -1872,7 +1872,7 @@ struct SupportShape(Copyable, ImplicitlyCopyable, Movable):
         if self.kind == SUPPORT_SHAPE_TRIANGLE:
             return max(self.p0.length(), max(self.p1.length(), self.p2.length())) + self.radius
         if self.kind == SUPPORT_SHAPE_HULL and self.hull_ptr != 0:
-            ref h = Pointer[ConvexHull, origin=ImmutAnyOrigin](unsafe_from_address=self.hull_ptr)[unsafe_offset=0]
+            ref h = Pointer[ConvexHull, origin=ImmAnyOrigin](unsafe_from_address=self.hull_ptr)[unsafe_offset=0]
             var r2 = Float32(0.0)
             for i in range(len(h.vertices)):
                 var l2 = h.vertices[i].length_squared()
@@ -1912,7 +1912,7 @@ struct SupportShape(Copyable, ImplicitlyCopyable, Movable):
                 best = self.p2
             return pos + rot.rotate(best)
         if self.kind == SUPPORT_SHAPE_HULL and self.hull_ptr != 0:
-            ref h = Pointer[ConvexHull, origin=ImmutAnyOrigin](unsafe_from_address=self.hull_ptr)[unsafe_offset=0]
+            ref h = Pointer[ConvexHull, origin=ImmAnyOrigin](unsafe_from_address=self.hull_ptr)[unsafe_offset=0]
             return h.support_hill_climb(dir, pos, rot, hint)
         return pos
 
@@ -2010,7 +2010,7 @@ struct SupportShape(Copyable, ImplicitlyCopyable, Movable):
                 out_pts[2] = w1
             return (3, UInt32(7))
         if self.kind == SUPPORT_SHAPE_HULL and self.hull_ptr != 0:
-            ref h = Pointer[ConvexHull, origin=ImmutAnyOrigin](unsafe_from_address=self.hull_ptr)[unsafe_offset=0]
+            ref h = Pointer[ConvexHull, origin=ImmAnyOrigin](unsafe_from_address=self.hull_ptr)[unsafe_offset=0]
             var local_dir = rot.conjugate().rotate(world_dir)
             if h.has_topology:
                 var fi = h.best_face_in_dir(local_dir)

@@ -1,22 +1,17 @@
 """GPU building blocks for the TRELLIS Text XL port.
 
-TRELLIS runs its transformer and convolution torsos in float16. Activations stay on
-the device as float32 `Rows` holding fp16-rounded values. Linears and submanifold
-sparse convolutions use fp16 tensor cores with float32 accumulation, on resident
-weights in the checkpoint's [out, taps, in] layout; dense products stage 64 x 64 tiles
-through shared memory (`_dense_mma`) and stay bit-identical to the one-warp-per-tile
-kernel. Norms, modulation, gating, activations, attention and sparse up/downsampling
-are small fused kernels; `full_attention` can run on tensor cores instead (opt-in).
+Resident weights use checkpoint layout [out, taps, in]. Dense projections stage
+64 x 64 tiles in workgroup memory. Sparse convolutions use a packed neighbor
+table. Both accumulate FP16 inputs in FP32. Activations stay on the device
+as FP32 Rows holding FP16-rounded values.
 """
 from std.ffi import external_call
 from std.math import exp, sqrt, tanh
 from std.memory import stack_allocation
 from max.gpu import barrier, block_idx, global_idx, thread_idx
-from max.gpu.compute.mma import mma
 from max.gpu.host import DeviceBuffer, DeviceContext
 from max.gpu.memory import AddressSpace
-from max.gpu.primitives.warp import shuffle_xor
-from std.utils import StaticTuple
+from flint.ml.attention_tile import attention_tile
 from flint.ml.gen3d_gpu import (
     Gen3dGpuRuntime,
     _g3d_bias_half_kernel,
@@ -92,7 +87,7 @@ def _norm(
 ):
     """Row LayerNorm (float32 statistics, fp16 output), optional affine, optional
     `h * (1 + mod[scale]) + mod[shift]` modulation, then an optional activation."""
-    var sh = stack_allocation[_LN, Float32, address_space=AddressSpace.SHARED]()
+    var sh = stack_allocation[_LN, Float32, address_space=AddressSpace.shared]()
     var t = Int(thread_idx.x)
     var nn = Int(cols)
     var base = Int(block_idx.x) * nn
@@ -146,7 +141,7 @@ comptime _GN_CHUNKS: Int = 256
 
 def _group_partials(x: FP, part: FP, rows: Int32, cols: Int32, groups: Int32):
     """Block (group, chunk): float32 sum and sum of squares of one group over a row chunk."""
-    var sh = stack_allocation[2 * _LN, Float32, address_space=AddressSpace.SHARED]()
+    var sh = stack_allocation[2 * _LN, Float32, address_space=AddressSpace.shared]()
     var t = Int(thread_idx.x)
     var g = Int(block_idx.x) // _GN_CHUNKS
     var chunk = Int(block_idx.x) % _GN_CHUNKS
@@ -157,9 +152,10 @@ def _group_partials(x: FP, part: FP, rows: Int32, cols: Int32, groups: Int32):
     var count = max(0, r1 - r0) * cpg
     var s: Float32 = 0
     var q: Float32 = 0
+    var origin = x.unsafe_load(g * cpg) if count > 0 else Float32(0)
     var e = t
     while e < count:
-        var v = x.unsafe_load((r0 + e // cpg) * Int(cols) + g * cpg + e % cpg)
+        var v = x.unsafe_load((r0 + e // cpg) * Int(cols) + g * cpg + e % cpg) - origin
         s += v
         q += v * v
         e += _LN
@@ -178,21 +174,21 @@ def _group_partials(x: FP, part: FP, rows: Int32, cols: Int32, groups: Int32):
         part.unsafe_store(2 * Int(block_idx.x) + 1, sh[unsafe_offset=_LN])
 
 
-def _group_stats(part: FP, stats: FP, rows: Int32, cols: Int32, groups: Int32, eps: Float32):
-    """One thread per group: mean and 1/std from the chunk partials, combined in float64."""
+def _group_stats(x: FP, part: FP, stats: FP, rows: Int32, cols: Int32, groups: Int32, eps: Float32):
+    """One thread per group: mean and 1/std from the chunk partials, combined in float32."""
     var g = Int(global_idx.x)
     if g >= Int(groups):
         return
-    var s: Float64 = 0
-    var q: Float64 = 0
+    var s: Float32 = 0
+    var q: Float32 = 0
     for c in range(_GN_CHUNKS):
-        s += Float64(part.unsafe_load(2 * (g * _GN_CHUNKS + c)))
-        q += Float64(part.unsafe_load(2 * (g * _GN_CHUNKS + c) + 1))
-    var n = Float64(Int(rows) * (Int(cols) // Int(groups)))
+        s += Float32(part.unsafe_load(2 * (g * _GN_CHUNKS + c)))
+        q += Float32(part.unsafe_load(2 * (g * _GN_CHUNKS + c) + 1))
+    var n = Float32(Int(rows) * (Int(cols) // Int(groups)))
     var mean = s / n
     var var_ = max(q / n - mean * mean, 0)
-    stats.unsafe_store(2 * g, Float32(mean))
-    stats.unsafe_store(2 * g + 1, Float32(1 / (var_ + Float64(eps)) ** 0.5))
+    stats.unsafe_store(2 * g, mean + x.unsafe_load(g * (Int(cols) // Int(groups))))
+    stats.unsafe_store(2 * g + 1, Float32(1 / (var_ + Float32(eps)) ** 0.5))
 
 
 def _group_apply(x: FP, o: FP, stats: FP, gain: FP, bias: FP, n: Int32, cols: Int32, groups: Int32, act: Int32):
@@ -202,107 +198,6 @@ def _group_apply(x: FP, o: FP, stats: FP, gain: FP, bias: FP, n: Int32, cols: In
         var g = c // (Int(cols) // Int(groups))
         var y = (x.unsafe_load(i) - stats.unsafe_load(2 * g)) * stats.unsafe_load(2 * g + 1)
         o.unsafe_store(i, _act(half(y * gain.unsafe_load(c) + bias.unsafe_load(c)), act))
-
-
-def _mma_attention[D: Int](
-    qsrc: FP, kvsrc: FP, dst: FP,
-    rows: Int32, keys: Int32, heads: Int32, q_stride: Int32, q_off: Int32,
-    kv_stride: Int32, k_off: Int32, v_off: Int32, scale: Float32,
-):
-    """softmax(scale q k^T) v over all `keys` on fp16 tensor cores (m16n8k16, float32
-    accumulation), one warp per 16 query rows of one head, 64 keys per step. Q, K and V
-    hold fp16-rounded values, so their fp16 copies are exact; the probabilities enter the
-    P.V product as an fp16 high part plus an fp16 remainder, which keeps it at about
-    float32 precision. Output fp16-rounded, [rows, heads * D]."""
-    comptime KC = D // 16
-    comptime NT = D // 8
-    var thread = Int(global_idx.x)
-    var lane = thread % 32
-    var group = lane // 4
-    var pair = (lane % 4) * 2
-    var h = thread // 32 % Int(heads)
-    var row = (thread // 32 // Int(heads)) * 16
-    if row >= Int(rows):
-        return
-    var qa = StaticTuple[SIMD[DType.float16, 8], KC](fill=0)
-    comptime for inner in range(KC):
-        comptime for j in range(8):
-            var r = row + group + 8 * ((j // 2) % 2)
-            if r < Int(rows):
-                qa[inner][j] = Float16(
-                    qsrc.unsafe_load(r * Int(q_stride) + Int(q_off) + h * D + inner * 16 + pair + j % 2 + 8 * (j // 4))
-                )
-    var sums = StaticTuple[SIMD[DType.float32, 4], NT](fill=0)
-    var peak = SIMD[DType.float32, 2](-Float32.MAX)
-    var mass = SIMD[DType.float32, 2](0)
-    var first = 0
-    while first < Int(keys):
-        var prob = StaticTuple[SIMD[DType.float32, 4], 8](fill=0)
-        var next_peak = peak
-        comptime for col in range(8):
-            var kr = first + col * 8 + group
-            comptime for inner in range(KC):
-                var kb = SIMD[DType.float16, 4](0)
-                if kr < Int(keys):
-                    comptime for j in range(4):
-                        kb[j] = Float16(
-                            kvsrc.unsafe_load(
-                                kr * Int(kv_stride) + Int(k_off) + h * D + inner * 16 + pair + j % 2 + 8 * (j // 2)
-                            )
-                        )
-                var prev = prob[col]
-                mma(prob[col], qa[inner], kb, prev)
-            comptime for j in range(4):
-                var score = prob[col][j] * scale
-                if first + col * 8 + pair + j % 2 >= Int(keys):
-                    score = -Float32.MAX
-                prob[col][j] = score
-                next_peak[j // 2] = max(next_peak[j // 2], score)
-        comptime for hf in range(2):
-            var v = next_peak[hf]
-            v = max(v, shuffle_xor(v, UInt32(1)))
-            next_peak[hf] = max(v, shuffle_xor(v, UInt32(2)))
-        var alpha = SIMD[DType.float32, 2](0)
-        comptime for hf in range(2):
-            alpha[hf] = exp(peak[hf] - next_peak[hf])
-        peak = next_peak
-        var local_mass = SIMD[DType.float32, 2](0)
-        comptime for col in range(8):
-            comptime for j in range(4):
-                var p = exp(prob[col][j] - peak[j // 2])
-                prob[col][j] = p
-                local_mass[j // 2] += p
-        comptime for hf in range(2):
-            var v = local_mass[hf]
-            v += shuffle_xor(v, UInt32(1))
-            v += shuffle_xor(v, UInt32(2))
-            mass[hf] = mass[hf] * alpha[hf] + v
-        comptime for col in range(NT):
-            var tile = SIMD[DType.float32, 4](0)
-            comptime for inner in range(4):
-                var hi = SIMD[DType.float16, 8](0)
-                var lo = SIMD[DType.float16, 8](0)
-                var vb = SIMD[DType.float16, 4](0)
-                comptime for j in range(8):
-                    var p = prob[inner * 2 + j // 4][j % 4]
-                    hi[j] = Float16(p)
-                    lo[j] = Float16(p - Float32(hi[j]))
-                comptime for j in range(4):
-                    var r = first + inner * 16 + pair + j % 2 + 8 * (j // 2)
-                    if r < Int(keys):
-                        vb[j] = Float16(kvsrc.unsafe_load(r * Int(kv_stride) + Int(v_off) + h * D + col * 8 + group))
-                var prev = tile
-                mma(tile, hi, vb, prev)
-                prev = tile
-                mma(tile, lo, vb, prev)
-            comptime for j in range(4):
-                sums[col][j] = sums[col][j] * alpha[j // 2] + tile[j]
-        first += 64
-    comptime for col in range(NT):
-        comptime for j in range(4):
-            var r = row + group + 8 * (j // 2)
-            if r < Int(rows):
-                dst.unsafe_store((r * Int(heads) + h) * D + col * 8 + pair + j % 2, half(sums[col][j] / mass[j // 2]))
 
 
 # ---------------------------------------------------------------- host side
@@ -331,7 +226,7 @@ struct TrellisGpu(Movable):
     """Resident fp16 weights, float32 vectors and index tables on one MAX device,
     sharing `Gen3dGpuRuntime` and consolidated `flint.ml.gen3d_gpu` kernels."""
 
-    var ctx: DeviceContext
+    var ctx: DeviceContext[]
     var rt: Gen3dGpuRuntime
     var names: Dict[String, Int]
     var kernels: List[DeviceBuffer[DType.float16]]
@@ -343,8 +238,8 @@ struct TrellisGpu(Movable):
     var scratch: DeviceBuffer[DType.float16]
     var scratch_size: Int
     var keep: List[DeviceBuffer[DType.float32]]
-    var tensor_core_attention: Bool  # `full_attention` on fp16 tensor cores (head size 80)
-    var tiled_products: Bool  # dense products through `_g3d_dense_mma_f16_kernel` (bit-identical, faster)
+    var tensor_core_attention: Bool  # opt into streamed attention for 80-channel heads
+    var tiled_products: Bool  # use workgroup tiles for dense products
 
     def __init__(out self) raises:
         self.ctx = DeviceContext()
@@ -359,9 +254,7 @@ struct TrellisGpu(Movable):
         self.scratch = self.ctx.enqueue_create_buffer[DType.float16](1)
         self.scratch_size = 1
         self.keep = List[DeviceBuffer[DType.float32]]()
-        # Off by default: the tensor-core kernel is about 8x faster, but its fp16 roundings
-        # differ from the float32 kernel's in a few output elements, and 25 guided steps
-        # amplify that into a visibly different sample for the same seed.
+        # Keep the default reduction order for reproducible seeded samples.
         self.tensor_core_attention = False
         self.tiled_products = True
 
@@ -552,7 +445,6 @@ struct TrellisGpu(Movable):
                 block_dim=128,
             )
         else:
-            var warps = ((outs + 15) // 16) * (co // 8)
             var address = Int(self.dummy.unsafe_ptr())
             if taps == 27:
                 address = Int(self.tables[map].unsafe_ptr())
@@ -565,7 +457,7 @@ struct TrellisGpu(Movable):
                 Int32(ci),
                 Int32(co),
                 Int32(taps),
-                grid_dim=(warps + 3) // 4,
+                grid_dim=(outs * co + 127) // 128,
                 block_dim=128,
             )
         var m = outs * co
@@ -578,13 +470,13 @@ struct TrellisGpu(Movable):
     def linear(
         mut self, weights: SafeTensorWeights, x: Rows, key: String, co: Int, pointwise: Bool = False
     ) raises -> Rows:
-        """fp16 `x @ W^T + b` for a [co, ci] weight, or a [co,1,1,1,ci] one when `pointwise`."""
+        """`fp16` `x @ W^T + b` for a [co, ci] weight, or a [co,1,1,1,ci] one when `pointwise`."""
         return self._product(weights, x, key, co, 1, -1, pointwise)
 
     def conv(
         mut self, weights: SafeTensorWeights, x: Rows, key: String, co: Int, map: Int, out_rows: Int = -1
     ) raises -> Rows:
-        """fp16 3x3x3 submanifold convolution over the neighbour table `map` ([out_rows, 27]
+        """`fp16` 3x3x3 submanifold convolution over the neighbour table `map` ([out_rows, 27]
         rows of `x`, -1 when empty; `out_rows` defaults to the rows of `x`)."""
         return self._product(weights, x, key, co, 27, map, False, out_rows)
 
@@ -618,7 +510,7 @@ struct TrellisGpu(Movable):
         self.ctx.enqueue_function[_unary](_fp(x.address()), Int32(n), Int32(act), grid_dim=(n + _EW - 1) // _EW, block_dim=_EW)
 
     def add(mut self, mut x: Rows, h: Rows, mod: Int = 0, gate: Int = -1) raises:
-        """x = half(x + h), or half(x + half(h * mod[gate])) with a modulation row."""
+        """`x` = half(x + h), or half(x + half(h * mod[gate])) with a modulation row."""
         var n = x.count()
         var m = _fp(mod) if mod != 0 else _fp(x.address())
         self.ctx.enqueue_function[_gate](
@@ -681,8 +573,10 @@ struct TrellisGpu(Movable):
         mut self, x: Rows, groups: Int, eps: Float32, gain: Int, bias: Int, act: Int = ACT_NONE
     ) raises -> Rows:
         """GroupNorm over all rows (float32 statistics, fp16 output) and an optional activation."""
-        if x.cols % groups != 0:
-            raise Error("GroupNorm channels must divide into groups")
+        if groups <= 0 or x.cols % groups != 0:
+            raise Error("GroupNorm needs a positive group count that divides the channel count")
+        if x.count() == 0:
+            return self.empty(x.rows, x.cols)
         var part = self.empty(groups * _GN_CHUNKS, 2)
         var stats = self.empty(groups, 2)
         self.ctx.enqueue_function[_group_partials](
@@ -690,7 +584,7 @@ struct TrellisGpu(Movable):
             grid_dim=groups * _GN_CHUNKS, block_dim=_LN,
         )
         self.ctx.enqueue_function[_group_stats](
-            _fp(part.address()), _fp(stats.address()), Int32(x.rows), Int32(x.cols), Int32(groups), eps,
+            _fp(x.address()), _fp(part.address()), _fp(stats.address()), Int32(x.rows), Int32(x.cols), Int32(groups), eps,
             grid_dim=1, block_dim=max(32, groups),
         )
         var out = self.empty(x.rows, x.cols)
@@ -704,7 +598,7 @@ struct TrellisGpu(Movable):
         return out^
 
     def dense32(mut self, x: Rows, weight: Int, bias: Int, co: Int) raises -> Rows:
-        """float32 linear on resident vectors `weight` [co, x.cols] and `bias` [co],
+        """`float32` linear on resident vectors `weight` [co, x.cols] and `bias` [co],
         forwarded directly onto `Gen3dGpuRuntime` (#084)."""
         var out = self.empty(x.rows, co)
         self.rt.f32_dense_ptr_dev(
@@ -764,9 +658,7 @@ struct TrellisGpu(Movable):
     def full_attention(
         mut self, q: Rows, q_off: Int, kv: Rows, k_off: Int, v_off: Int, heads: Int, dim: Int
     ) raises -> Rows:
-        """`attention` with every query row seeing all rows of `kv`. Head size 80 runs on fp16
-        tensor cores (`_mma_attention`) unless `tensor_core_attention` is off; other sizes use
-        the float32 segment kernel."""
+        """Use a streamed full-attention tile for the optional 80-channel fast path."""
         if dim != 80 or not self.tensor_core_attention:
             var seg = self.full_segments(q.rows, kv.rows)
             var out = self.attention(q, q_off, kv, k_off, v_off, heads, dim, seg)
@@ -774,14 +666,14 @@ struct TrellisGpu(Movable):
             self.release_tables(seg)
             return out^
         var out = self.empty(q.rows, heads * dim)
-        var warps = ((q.rows + 15) // 16) * heads
-        self.ctx.enqueue_function[_mma_attention[80]](
-            _fp(q.address()), _fp(kv.address()), _fp(out.address()),
-            Int32(q.rows), Int32(kv.rows), Int32(heads), Int32(q.cols), Int32(q_off),
-            Int32(kv.cols), Int32(k_off), Int32(v_off), Float32(1) / sqrt(Float32(dim)),
-            grid_dim=(warps + 3) // 4, block_dim=128,
+        self.ctx.enqueue_function[attention_tile[80, DType.float32, False]](
+            _fp(q.address()), _fp(kv.address()), _fp(out.address()), self.dummy.unsafe_ptr(),
+            Int32(kv.rows), Int32(heads), Int32(q.cols), Int32(q_off), Int32(kv.cols),
+            Int32(k_off), Int32(v_off), Float32(1) / sqrt(Float32(dim)), Int32(0), Int32(0),
+            grid_dim=q.rows * heads, block_dim=128,
         )
         return out^
+
 
     def full_segments(mut self, rows: Int, keys: Int) raises -> Int:
         var seg = List[Int32](capacity=2 * rows)

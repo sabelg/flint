@@ -615,7 +615,7 @@ from flint.render.aaa_raster_fallbacks import (
     AaaRasterFallbacks,
     blend_accum_offset,
     blend_composite_shader,
-    fallback_active,
+    screen_space_fallback_active,
     raster_fallback_history_words,
 )
 from flint.render.aaa_rt_shadow import (
@@ -2313,7 +2313,7 @@ struct FlintAaaVulkanRenderer(Movable):
     var blend_img_bound_view: Int
     var nrc_desc_pool: Int
     var nrc_desc_sets: List[Int]
-    var nrc_max_ctx: Optional[DeviceContext]
+    var nrc_max_ctx: Optional[DeviceContext[]]
     var nrc_queries_buf: Optional[SharedGpuBuffer]
     var nrc_train_buf: Optional[SharedGpuBuffer]
     var nrc_radiance_buf: Optional[SharedGpuBuffer]
@@ -6056,7 +6056,8 @@ struct FlintAaaVulkanRenderer(Movable):
         # 6. Flint v10 Live Non-RT `SdfGiVolume` (`FLSD`) 5-Cone AO + 1-Bounce GI Pass
         if (not ctx.use_rt_frame) and self.sdf_gi_vol_enabled and len(self.sdf_gi_vol_words) > 0 and not self.furnace_white_dome:
             if self.layout_sdf_gi_vol < 0:
-                _ = self._build_buffer_layouts(ctx.max_pix, ctx.need_bet_f_hist, self.enable_path_tracer)
+                if not self._build_buffer_layouts(ctx.max_pix, ctx.need_bet_f_hist, self.enable_path_tracer):
+                    return False
             var need_hb = self.history_layout.total_bytes()
             if self.layout_sdf_gi_vol >= 0 and self.buf_history.size < need_hb:
                 _ = self._grow_storage_buffer(need_hb, BIND_AAA_HISTORY, 0, False, True)
@@ -6648,7 +6649,8 @@ struct FlintAaaVulkanRenderer(Movable):
 
         if len(self.frame_translucent_tris) > 0 and not self.furnace_white_dome and self._ensure_kbuf_tri_pipelines():
             if self.layout_kbuf_oit == 0:
-                _ = self._build_buffer_layouts(ctx.max_pix, ctx.need_bet_f_hist, self.enable_path_tracer)
+                if not self._build_buffer_layouts(ctx.max_pix, ctx.need_bet_f_hist, self.enable_path_tracer):
+                    return False
             var need_ps_bytes = self.post_scratch_layout.total_bytes()
             if self.layout_kbuf_oit > 0 and self.buf_post_scratch.size < need_ps_bytes:
                 var nb_ps = self.vk.create_buffer_device_local(need_ps_bytes)
@@ -8558,7 +8560,7 @@ struct FlintAaaVulkanRenderer(Movable):
             PIPELINE_TRANSFER,
             Int(ACCESS_TRANSFER_WRITE),
             PIPELINE_ALL_COMMANDS,
-            Int(ACCESS_MEMORY_READ | ACCESS_SHADER_READ | ACCESS_INDIRECT_READ | ACCESS_AS_READ_KHR),
+            Int(ACCESS_MEMORY_READ | ACCESS_SHADER_READ | ACCESS_INDIRECT_READ),
         )
         var f = self.vk.submit(0)
         if f != 0:
@@ -8608,7 +8610,8 @@ struct FlintAaaVulkanRenderer(Movable):
         if binding == BIND_AAA_HISTORY:
             new_cap = needed_bytes
         new_cap = (new_cap + 65535) & ~65535
-        var new_buf = self.vk.create_buffer_device_local(new_cap, usage=BUFFER_USAGE | extra_usage, bda=bda)
+        var usage = extra_usage if self.vk.has_ray_query else extra_usage & ~BUFFER_USAGE_AS_BUILD_INPUT_KHR
+        var new_buf = self.vk.create_buffer_device_local(new_cap, usage=BUFFER_USAGE | usage, bda=bda)
         if new_buf.vk_buffer == 0:
             return False
         if old_valid and old_size > 0:
@@ -8630,7 +8633,7 @@ struct FlintAaaVulkanRenderer(Movable):
                 PIPELINE_TRANSFER,
                 Int(ACCESS_TRANSFER_WRITE),
                 PIPELINE_ALL_COMMANDS,
-                Int(ACCESS_MEMORY_READ | ACCESS_SHADER_READ | ACCESS_INDIRECT_READ | ACCESS_AS_READ_KHR),
+                Int(ACCESS_MEMORY_READ | ACCESS_SHADER_READ | ACCESS_INDIRECT_READ),
             )
             var f = self.vk.submit(0)
             if f == 0 or not self.vk.wait(f):
@@ -8877,9 +8880,10 @@ struct FlintAaaVulkanRenderer(Movable):
 
         # Allocate true DEVICE_LOCAL Storage Buffers (`cpu_address == 0` where VRAM-only exists)
         var max_pix = max(self.output_w * self.output_h, self.render_w * self.render_h)
-        var bda_flags = BUFFER_USAGE_DEVICE_ADDRESS | BUFFER_USAGE_AS_BUILD_INPUT_KHR
-        self.buf_vertices = self.vk.create_buffer_device_local(2 * 1024 * 1024, usage=BUFFER_USAGE | BUFFER_USAGE_AS_BUILD_INPUT_KHR, bda=True)
-        self.buf_indices = self.vk.create_buffer_device_local(2 * 1024 * 1024, usage=BUFFER_USAGE | BUFFER_USAGE_INDEX | BUFFER_USAGE_AS_BUILD_INPUT_KHR, bda=True)
+        var as_input = BUFFER_USAGE_AS_BUILD_INPUT_KHR if self.vk.has_ray_query else UInt32(0)
+        var bda_flags = BUFFER_USAGE_DEVICE_ADDRESS | as_input
+        self.buf_vertices = self.vk.create_buffer_device_local(2 * 1024 * 1024, usage=BUFFER_USAGE | as_input, bda=True)
+        self.buf_indices = self.vk.create_buffer_device_local(2 * 1024 * 1024, usage=BUFFER_USAGE | BUFFER_USAGE_INDEX | as_input, bda=True)
         self.buf_meshlets = self.vk.create_buffer_device_local(1 * 1024 * 1024)
         self.buf_materials = self.vk.create_buffer_device_local(256 * AAA_MATERIAL_WORDS * 4)
         self.image_history_valid = False
@@ -12551,7 +12555,7 @@ struct FlintAaaVulkanRenderer(Movable):
                     PIPELINE_TRANSFER,
                     Int(ACCESS_TRANSFER_WRITE),
                     PIPELINE_ALL_COMMANDS,
-                    Int(ACCESS_MEMORY_READ | ACCESS_SHADER_READ | ACCESS_INDIRECT_READ | ACCESS_AS_READ_KHR),
+                    Int(ACCESS_MEMORY_READ | ACCESS_SHADER_READ | ACCESS_INDIRECT_READ),
                 )
             if need_blas:
                 var v_addr = self.vk.buffer_device_address(self.buf_vertices)
@@ -12973,7 +12977,7 @@ struct FlintAaaVulkanRenderer(Movable):
                 PIPELINE_TRANSFER,
                 Int(ACCESS_TRANSFER_WRITE),
                 PIPELINE_ALL_COMMANDS,
-                Int(ACCESS_MEMORY_READ | ACCESS_SHADER_READ | ACCESS_INDIRECT_READ | ACCESS_AS_READ_KHR),
+                Int(ACCESS_MEMORY_READ | ACCESS_SHADER_READ | ACCESS_INDIRECT_READ),
             )
             if need_blas:
                 var v_addr = self.vk.buffer_device_address(self.buf_vertices)
@@ -14853,6 +14857,7 @@ struct FlintAaaVulkanRenderer(Movable):
 
     def _build_buffer_layouts(mut self, max_pix: Int, include_bet_f: Bool, include_pt: Bool = False) -> Bool:
         """Build and bounds-check centralized `GpuBufferLayout` maps for `buf_post_scratch` and `buf_history`."""
+        self.history_layout_sig = UInt64(0)
         var ps = GpuBufferLayout("buf_post_scratch")
         var hi = GpuBufferLayout("buf_history")
         try:
@@ -14874,8 +14879,8 @@ struct FlintAaaVulkanRenderer(Movable):
             # v37 VRAM diet: modularize `buf_history` so unused SpecReblur/Froxel/RTShadow/RasterFallback/SVGF/SotaGI/Clouds/SotaML
             # regions are only reserved when active (reallocated lazily on demand via `_ensure_history_layout_current`)!
             var need_raster_fb = (
-                (fallback_active(self.raster_fallbacks.gtao_mode, self.vk.has_ray_query) and self.raster_fallbacks.gtao_strength > Float32(0.0))
-                or (fallback_active(self.raster_fallbacks.ssr_mode, self.vk.has_ray_query) and self.raster_fallbacks.ssr_intensity > Float32(0.0))
+                (screen_space_fallback_active(self.raster_fallbacks.gtao_mode, self.vk.has_ray_query, max_pix, self.vk.max_buffer) and self.raster_fallbacks.gtao_strength > Float32(0.0))
+                or (screen_space_fallback_active(self.raster_fallbacks.ssr_mode, self.vk.has_ray_query, max_pix, self.vk.max_buffer) and self.raster_fallbacks.ssr_intensity > Float32(0.0))
             )
             var need_rt_shadow_reg = self.enable_rt_shadows
             var need_froxel_reg = self.enable_froxel_fog or self.enable_gpu_rain
@@ -15023,6 +15028,8 @@ struct FlintAaaVulkanRenderer(Movable):
             if not need_raster_fb and self.raster_fallbacks.frame_blend_draws:
                 self.layout_blend_accum = hi.reserve("blend_accum", 2 * max_pix)
             hi.assert_no_overlaps()
+            if self.vk.max_buffer > 0 and max(hi.total_bytes(), ps.total_bytes()) > self.vk.max_buffer:
+                return False
             if fx_base != self.layout_image_effects_history:
                 self.image_history_valid = False
             self.layout_image_effects_history = fx_base
@@ -15035,8 +15042,8 @@ struct FlintAaaVulkanRenderer(Movable):
     def _compute_history_layout_sig(self, max_pix: Int, include_bet_f: Bool, include_pt: Bool) -> UInt64:
         var sig = UInt64(max_pix)
         var need_raster_fb = (
-            (fallback_active(self.raster_fallbacks.gtao_mode, self.vk.has_ray_query) and self.raster_fallbacks.gtao_strength > Float32(0.0))
-            or (fallback_active(self.raster_fallbacks.ssr_mode, self.vk.has_ray_query) and self.raster_fallbacks.ssr_intensity > Float32(0.0))
+            (screen_space_fallback_active(self.raster_fallbacks.gtao_mode, self.vk.has_ray_query, max_pix, self.vk.max_buffer) and self.raster_fallbacks.gtao_strength > Float32(0.0))
+            or (screen_space_fallback_active(self.raster_fallbacks.ssr_mode, self.vk.has_ray_query, max_pix, self.vk.max_buffer) and self.raster_fallbacks.ssr_intensity > Float32(0.0))
         )
         var need_svgf_reg = (
             self.enable_rt_gi
@@ -15274,7 +15281,8 @@ struct FlintAaaVulkanRenderer(Movable):
             return False
         self._retire_pending_frame()
         self._wait_all_in_flight()
-        var bda_flags = BUFFER_USAGE_DEVICE_ADDRESS | BUFFER_USAGE_AS_BUILD_INPUT_KHR
+        var as_input = BUFFER_USAGE_AS_BUILD_INPUT_KHR if self.vk.has_ray_query else UInt32(0)
+        var bda_flags = BUFFER_USAGE_DEVICE_ADDRESS | as_input
         if grow_inst:
             var new_inst = min(Int(AAA_MAX_PACKED_INSTANCES), max(self.max_instances * 2, capped_inst))
             var new_r_inst = List[GpuBuffer]()
@@ -16646,7 +16654,7 @@ struct FlintAaaVulkanRenderer(Movable):
         )
         self.caustics_rt_frames_executed += 1
 
-    def attach_max_context(mut self, ctx: DeviceContext):
+    def attach_max_context(mut self, ctx: DeviceContext[]):
         """Attach an existing persistent MAX GPU `DeviceContext` for zero-copy TC-NRC execution."""
         self.nrc_max_ctx = ctx
         if self.nrc_cache:
@@ -18582,6 +18590,7 @@ struct FlintAaaVulkanRenderer(Movable):
         )
         if need_bet_f_hist:
             if not self._ensure_bet_f_history_capacity(max_pix_frame):
+                need_bet_f_hist = False
                 want_restir_di_live = False
                 want_restir_gi_live = False
                 want_neural_nrc_live = False
@@ -18590,7 +18599,8 @@ struct FlintAaaVulkanRenderer(Movable):
                 want_2dgs_live = False
                 want_caustics_rt_live = False
                 want_weather_surface_live = False
-        _ = self._ensure_history_layout_current(max_pix_frame, need_bet_f_hist, run_pathtrace)
+        if not self._ensure_history_layout_current(max_pix_frame, need_bet_f_hist, run_pathtrace):
+            return False
         if want_restir_gi_live or want_neural_nrc_live:
             if not self._ensure_restir_gi_nrc_resources(max_pix_frame, want_neural_nrc_live):
                 want_restir_gi_live = False
@@ -19594,8 +19604,8 @@ struct FlintAaaVulkanRenderer(Movable):
             vis_slot,
             PIPELINE_TRANSFER,
             Int(ACCESS_TRANSFER_WRITE),
-            PIPELINE_AS_BUILD_KHR | PIPELINE_DRAW_INDIRECT | PIPELINE_VERTEX_SHADER | PIPELINE_FRAGMENT_SHADER | PIPELINE_COMPUTE,
-            Int(ACCESS_TRANSFER_READ | ACCESS_INDIRECT_READ | ACCESS_SHADER_READ | ACCESS_AS_READ_KHR),
+            PIPELINE_DRAW_INDIRECT | PIPELINE_VERTEX_SHADER | PIPELINE_FRAGMENT_SHADER | PIPELINE_COMPUTE | PIPELINE_TRANSFER | (PIPELINE_AS_BUILD_KHR if self.vk.has_ray_query else 0),
+            Int(ACCESS_TRANSFER_READ | ACCESS_INDIRECT_READ | ACCESS_SHADER_READ) | (Int(ACCESS_AS_READ_KHR) if self.vk.has_ray_query else 0),
         )
 
         # Execute any deferred DQ/LBS/CoR/wide-joint/extra4/CPU-exact skinning + BLAS refits inline with ONE batched barrier (#005)!
@@ -19962,9 +19972,10 @@ struct FlintAaaVulkanRenderer(Movable):
             enable_ml_image_post=want_ml_post_live,
         )
 
+        var frame_context = _RgFrameExecCtx(Int(Pointer(to=self)), Int(Pointer(to=prof_pairs)))
         var state_ptr = self.rg_frame_state.unsafe_ptr()
         ref ctx = state_ptr[]
-        ctx = _RgFrameExecCtx(Int(Pointer(to=self)), Int(Pointer(to=prof_pairs)))
+        ctx = frame_context^
         ctx.cur_slot = cur_slot
         ctx.vis_slot = vis_slot
         ctx.cmd_b = cur_slot
@@ -20622,15 +20633,15 @@ struct FlintAaaVulkanRenderer(Movable):
                                 zid = self.gpu_profiler_zone_ids[zname]
                             except:
                                 zid = ZONE_GPU_RASTER
-                        elif pp[0].find("Bloom") >= 0:
+                        elif pp[0].find("Bloom").or_else(-1) >= 0:
                             zid = ZONE_GPU_BLOOM
-                        elif pp[0].find("Particle") >= 0 or pp[0].find("Vfx") >= 0 or pp[0].find("3DGS") >= 0:
+                        elif pp[0].find("Particle").or_else(-1) >= 0 or pp[0].find("Vfx").or_else(-1) >= 0 or pp[0].find("3DGS").or_else(-1) >= 0:
                             zid = ZONE_GPU_PARTICLES
-                        elif pp[0].find("TSR") >= 0 or pp[0].find("FXAA") >= 0 or pp[0].find("ReBLUR") >= 0 or pp[0].find("SVGF") >= 0:
+                        elif pp[0].find("TSR").or_else(-1) >= 0 or pp[0].find("FXAA").or_else(-1) >= 0 or pp[0].find("ReBLUR").or_else(-1) >= 0 or pp[0].find("SVGF").or_else(-1) >= 0:
                             zid = ZONE_GPU_SMOOTH
-                        elif pp[0].find("Sky") >= 0 or pp[0].find("Atmosphere") >= 0 or pp[0].find("Froxel") >= 0 or pp[0].find("Cloud") >= 0:
+                        elif pp[0].find("Sky").or_else(-1) >= 0 or pp[0].find("Atmosphere").or_else(-1) >= 0 or pp[0].find("Froxel").or_else(-1) >= 0 or pp[0].find("Cloud").or_else(-1) >= 0:
                             zid = ZONE_GPU_BACKDROP
-                        elif pp[0].find("Tonemap") >= 0 or pp[0].find("Display") >= 0 or pp[0].find("UI") >= 0 or pp[0].find("OIT") >= 0:
+                        elif pp[0].find("Tonemap").or_else(-1) >= 0 or pp[0].find("Display").or_else(-1) >= 0 or pp[0].find("UI").or_else(-1) >= 0 or pp[0].find("OIT").or_else(-1) >= 0:
                             zid = ZONE_GPU_COMPOSE
                         self.gpu_profiler.record_gpu_ns(
                             zid, eff_frame_idx, start_ns, end_ns, cpu_ref_t, base_gpu_ns
@@ -20970,7 +20981,7 @@ struct FlintAaaVulkanRenderer(Movable):
                 PIPELINE_TRANSFER,
                 Int(ACCESS_TRANSFER_WRITE),
                 PIPELINE_ALL_COMMANDS,
-                Int(ACCESS_MEMORY_READ | ACCESS_SHADER_READ | ACCESS_INDIRECT_READ | ACCESS_AS_READ_KHR),
+                Int(ACCESS_MEMORY_READ | ACCESS_SHADER_READ | ACCESS_INDIRECT_READ),
             )
         var blas = VulkanAccelStruct()
         var scratch = GpuBuffer()
@@ -21074,7 +21085,7 @@ struct FlintAaaVulkanRenderer(Movable):
         self.vsm.invalidate_all()
 
     def free_mesh(mut self, mesh_id: Int) -> Bool:
-        """v5 compatibility alias for `remove_mesh`."""
+        """`v5` compatibility alias for `remove_mesh`."""
         return self.remove_mesh(mesh_id)
 
     def remove_mesh(mut self, mesh_id: Int) -> Bool:
@@ -21878,7 +21889,7 @@ struct FlintAaaVulkanRenderer(Movable):
                 clear_u2=bitcast[DType.uint32](bg.z), clear_u3=bitcast[DType.uint32](Float32(1)), depth_store=False)
             self.vk.set_viewport_and_scissor(cmd, 0, 0, w, h)
             if self.solid_background.x < 0:
-                self.push_scratch[13] = UInt32.MAX
+                self.push_scratch[13] = UInt32.max
                 self.vk.bind_graphics_pipeline(cmd, self.pipe_camera_raster, self.pipe_layout, self.desc_set, self.push_scratch)
                 self.vk.draw(cmd, 3)
             var previous_mat = -1

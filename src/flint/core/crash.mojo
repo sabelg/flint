@@ -318,9 +318,13 @@ def set_crash_cvars(text: String):
 # ---------------------------------------------------------------------------
 
 
+def _crash_bytes(address: Int) -> Pointer[UInt8, origin=MutAnyOrigin]:
+    return Pointer[UInt8, origin=MutAnyOrigin](unsafe_from_address=address)
+
+
 def _crash_open_rdonly(path_ptr: Int) -> Int:
     comptime if _CRASH_IS_MACOS:
-        return Int(external_call["open", Int32](path_ptr, Int32(0), Int32(0)))
+        return Int(external_call["open", Int32, num_fixed_args=2](_crash_bytes(path_ptr), Int32(0), Int32(0)))
     else:
         return sys(SYS_OPENAT, AT_FDCWD, path_ptr, O_READ)
 
@@ -328,7 +332,7 @@ def _crash_open_rdonly(path_ptr: Int) -> Int:
 def _crash_open_wronly_trunc(path_ptr: Int, mode: Int) -> Int:
     comptime if _CRASH_IS_MACOS:
         # Darwin: O_WRONLY (0x1) | O_CREAT (0x0200) | O_TRUNC (0x0400) = 0x0601
-        return Int(external_call["open", Int32](path_ptr, Int32(0x0601), Int32(mode)))
+        return Int(external_call["open", Int32, num_fixed_args=2](_crash_bytes(path_ptr), Int32(0x0601), Int32(mode)))
     else:
         return sys(SYS_OPENAT, AT_FDCWD, path_ptr, O_WRONLY_CREATE_TRUNC, mode)
 
@@ -336,21 +340,21 @@ def _crash_open_wronly_trunc(path_ptr: Int, mode: Int) -> Int:
 def _crash_open_wronly_append(path_ptr: Int, mode: Int) -> Int:
     comptime if _CRASH_IS_MACOS:
         # Darwin: O_WRONLY (0x1) | O_CREAT (0x0200) | O_APPEND (0x0008) = 0x0209
-        return Int(external_call["open", Int32](path_ptr, Int32(0x0209), Int32(mode)))
+        return Int(external_call["open", Int32, num_fixed_args=2](_crash_bytes(path_ptr), Int32(0x0209), Int32(mode)))
     else:
         return sys(SYS_OPENAT, AT_FDCWD, path_ptr, O_WRONLY_CREATE_APPEND, mode)
 
 
 def _crash_read(fd: Int, buf: Int, count: Int) -> Int:
     comptime if _CRASH_IS_MACOS:
-        return Int(external_call["read", Int64](Int32(fd), buf, Int64(count)))
+        return Int(external_call["read", Int64](Int32(fd), _crash_bytes(buf), Int64(count)))
     else:
         return sys(SYS_READ, fd, buf, count)
 
 
 def _crash_write(fd: Int, buf: Int, count: Int) -> Int:
     comptime if _CRASH_IS_MACOS:
-        return Int(external_call["write", Int64](Int32(fd), buf, Int64(count)))
+        return Int(external_call["write", Int64](Int32(fd), _crash_bytes(buf), Int64(count)))
     else:
         return sys(SYS_WRITE, fd, buf, count)
 
@@ -364,7 +368,7 @@ def _crash_close(fd: Int) -> Int:
 
 def _crash_mkdir(path_ptr: Int, mode: Int) -> Bool:
     comptime if _CRASH_IS_MACOS:
-        var rc = Int(external_call["mkdir", Int32](path_ptr, UInt16(mode)))
+        var rc = Int(external_call["mkdir", Int32](_crash_bytes(path_ptr), UInt16(mode)))
         return rc == 0 or last_errno() == Int32(17)  # EEXIST
     else:
         var result = sys(SYS_MKDIRAT, AT_FDCWD, path_ptr, mode)
@@ -373,7 +377,7 @@ def _crash_mkdir(path_ptr: Int, mode: Int) -> Bool:
 
 def _crash_link(src_ptr: Int, dst_ptr: Int) -> Int:
     comptime if _CRASH_IS_MACOS:
-        return Int(external_call["link", Int32](src_ptr, dst_ptr))
+        return Int(external_call["link", Int32](_crash_bytes(src_ptr), _crash_bytes(dst_ptr)))
     else:
         return sys(SYS_LINKAT, AT_FDCWD, src_ptr, AT_FDCWD, dst_ptr, 0)
 
@@ -395,7 +399,8 @@ def _crash_gettid() -> Int:
 
 def _crash_nanosleep(ts_ptr: Int) -> Int:
     comptime if _CRASH_IS_MACOS:
-        return Int(external_call["nanosleep", Int32](ts_ptr, Int(0)))
+        var ts = Pointer[Int64, origin=MutAnyOrigin](unsafe_from_address=ts_ptr)
+        return Int(external_call["nanosleep", Int32](ts, Int(0)))
     else:
         return sys(SYS_NANOSLEEP, ts_ptr, 0)
 
@@ -1365,7 +1370,7 @@ def _infer_load_base_from_maps(lines: List[String], binary_path: String) -> UInt
         if not in_maps:
             continue
         var matches = binary_path.byte_length() > 0 and (
-            line.find(binary_path) >= 0 or (base_name.byte_length() > 0 and line.find(base_name) >= 0)
+            line.find(binary_path).or_else(-1) >= 0 or (base_name.byte_length() > 0 and line.find(base_name).or_else(-1) >= 0)
         )
         if not matches:
             continue
@@ -1374,7 +1379,7 @@ def _infer_load_base_from_maps(lines: List[String], binary_path: String) -> UInt
         if len(parts) < 3:
             continue
         var range_str = String(parts[0])
-        var dash = range_str.find("-")
+        var dash = range_str.find("-").or_else(-1)
         if dash <= 0:
             continue
         var start_s = String(range_str[byte=:dash])

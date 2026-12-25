@@ -137,17 +137,17 @@ def parse_compiler_output(
         var sev = 0
         var at = -1
         var word_len = 0
-        var k_err = l.find(": error: ")
+        var k_err = l.find(": error: ").or_else(-1)
         if k_err > 0:
             at = k_err
             sev = DIAG_ERROR
             word_len = 9
-        var k_warn = l.find(": warning: ")
+        var k_warn = l.find(": warning: ").or_else(-1)
         if k_warn > 0 and (at < 0 or k_warn < at):
             at = k_warn
             sev = DIAG_WARNING
             word_len = 11
-        var k_note = l.find(": note: ")
+        var k_note = l.find(": note: ").or_else(-1)
         if k_note > 0 and (at < 0 or k_note < at):
             at = k_note
             sev = DIAG_INFO
@@ -183,9 +183,11 @@ def parse_compiler_output(
             path += (":" if k > 0 else "") + String(parts[k])
         if not path.startswith("/") and base_dir.byte_length() > 0:
             if base_dir.endswith("/"):
-                path = base_dir + path
+                var updated_path = base_dir + path
+                path = updated_path^
             else:
-                path = base_dir + "/" + path
+                var updated_path = base_dir + "/" + path
+                path = updated_path^
         var msg = String(l[byte=at + word_len : l.byte_length()])
         out.append(Diagnostic(source, sev, path, line, col, msg))
     return out^
@@ -215,7 +217,7 @@ struct ProblemFilter(Copyable, Movable):
         if self.this_file_only and current_file.byte_length() > 0 and d.path != current_file:
             return False
         if self.query.byte_length() > 0:
-            if _lower_ascii(d.format_row()).find(_lower_ascii(self.query)) < 0:
+            if _lower_ascii(d.format_row()).find(_lower_ascii(self.query)).or_else(-1) < 0:
                 return False
         return True
 
@@ -572,6 +574,6 @@ struct SymbolIndex(Movable):
         for i in range(len(self.entries)):
             if len(out) >= cap:
                 break
-            if q.byte_length() == 0 or _lower_ascii(self.entries[i].name).find(q) >= 0:
+            if q.byte_length() == 0 or _lower_ascii(self.entries[i].name).find(q).or_else(-1) >= 0:
                 out.append(self.entries[i].copy())
         return out^

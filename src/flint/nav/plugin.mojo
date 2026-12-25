@@ -176,18 +176,18 @@ struct NavPluginStateResource(Resource, Movable):
             _ = cache_set_opt.value()[unsafe_offset=0].seed_from_nav_set(self.nav_set)
         return self.nav_set.count()
 
-    def primary_navmesh_ptr(self) -> Pointer[NavMesh, ImmutAnyOrigin]:
+    def primary_navmesh_ptr(self) -> Pointer[NavMesh, ImmAnyOrigin]:
         """Returns a zero-copy pointer to `nav_set.meshes[0]` when multi-radius mode is active,
         falling back to single-radius `self.navmesh` (`#087`)."""
         if self.nav_set.count() > 0:
-            return Pointer[NavMesh, ImmutAnyOrigin](
+            return Pointer[NavMesh, ImmAnyOrigin](
                 unsafe_from_address=Int(Pointer(to=self.nav_set.meshes[0]))
             )
-        return Pointer[NavMesh, ImmutAnyOrigin](
+        return Pointer[NavMesh, ImmAnyOrigin](
             unsafe_from_address=Int(Pointer(to=self.navmesh))
         )
 
-    def primary_navmesh(self) -> ref [ImmutAnyOrigin] NavMesh:
+    def primary_navmesh(self) -> ref [ImmAnyOrigin] NavMesh:
         """Returns a zero-copy reference to `nav_set.meshes[0]` when multi-radius mode is active,
         falling back to single-radius `self.navmesh` (`#087`)."""
         return self.primary_navmesh_ptr()[unsafe_offset=0]
@@ -650,11 +650,11 @@ def _build_physics_world_from_ecs(mut world: World) -> PhysicsWorld:
     pw.begin_body_batch()
     var w_addr = Int(Pointer(to=world))
 
-    def _visit_col(e: Entity, col_ptr: Pointer[ColliderComponent, MutAnyOrigin]) capturing:
+    def _visit_col(e: Entity, col_ptr: Pointer[ColliderComponent, MutAnyOrigin]) {ref}:
         ref col = col_ptr[unsafe_offset=0]
         if col.is_trigger:
             return
-        ref w_ro = Pointer[World, ImmutAnyOrigin](unsafe_from_address=w_addr)[unsafe_offset=0]
+        ref w_ro = Pointer[World, ImmAnyOrigin](unsafe_from_address=w_addr)[unsafe_offset=0]
         var rb_opt = w_ro.get_ptr[RigidBodyComponent](e)
         if rb_opt:
             ref rb = rb_opt.value()[unsafe_offset=0]
@@ -687,7 +687,7 @@ def _build_physics_world_from_ecs(mut world: World) -> PhysicsWorld:
         elif col.shape == BODY_SHAPE_BOX:
             _ = pw.add_box(w_pos, col.half_extents, Float32(0.0), w_rot)
 
-    _ = world.for_each1[ColliderComponent, _visit_col](read_only=True)
+    _ = world.for_each1[ColliderComponent](_visit_col, read_only=True)
     _ = w_addr
     pw.end_body_batch()
     return pw^
@@ -759,7 +759,7 @@ def _sys_nav_crowd_step(
         var found_bake = False
         var bake_cfg = NavMeshConfig()
 
-        def _visit_nm_bake(_e: Entity, nm_ptr: Pointer[NavMeshComponent, MutAnyOrigin]) capturing:
+        def _visit_nm_bake(_e: Entity, nm_ptr: Pointer[NavMeshComponent, MutAnyOrigin]) {ref}:
             if found_bake:
                 return
             ref nmc = nm_ptr[unsafe_offset=0]
@@ -767,7 +767,7 @@ def _sys_nav_crowd_step(
                 bake_cfg = nmc.to_config()
                 found_bake = True
 
-        _ = world.for_each1[NavMeshComponent, _visit_nm_bake](read_only=True)
+        _ = world.for_each1[NavMeshComponent](_visit_nm_bake, read_only=True)
         if found_bake:
             var pw_opt = resources.get_ptr[PhysicsWorld]()
             if pw_opt:
@@ -883,11 +883,11 @@ def _sys_nav_crowd_step(
                 else:
                     state.navmesh.remove_obstacle(oid)
 
-        def _visit_obs(oe: Entity, oc_ptr: Pointer[NavObstacleComponent, MutAnyOrigin]) capturing:
+        def _visit_obs(oe: Entity, oc_ptr: Pointer[NavObstacleComponent, MutAnyOrigin]) {ref}:
             ref oc = oc_ptr[unsafe_offset=0]
             if not oc.active:
                 return
-            ref w_ro = world_ptr[unsafe_offset=0]
+            ref w_ro = world
             var bits = oe.to_bits()
             var opos = Vec3()
             var orot = Quat.identity()
@@ -958,7 +958,7 @@ def _sys_nav_crowd_step(
                         state.navmesh.update_obstacle(obs)
                     state.entity_obstacle_cache[bits] = obs
 
-        _ = world.for_each1[NavObstacleComponent, _visit_obs]()
+        _ = world.for_each1[NavObstacleComponent](_visit_obs)
 
     # 3. Contour-tracked obstacle dirty sync & budgeted streaming tile rebuild (`#087`):
     #    `_rebuild_tile_item` carves obstacles directly into voxel contours, so no post-rebuild
@@ -1073,9 +1073,9 @@ def _sys_nav_crowd_step(
             return nm.upsert_off_mesh_link(link.copy())
         return cur_slot
 
-    def _visit_om(e: Entity, om_ptr: Pointer[OffMeshLinkComponent, MutAnyOrigin]) capturing:
+    def _visit_om(e: Entity, om_ptr: Pointer[OffMeshLinkComponent, MutAnyOrigin]) {ref}:
         ref om = om_ptr[unsafe_offset=0]
-        ref w_ro = world_ptr[unsafe_offset=0]
+        ref w_ro = world
         var bits = e.to_bits()
         var base_pos = Vec3()
         var gt_opt = w_ro.get_ptr[GlobalTransform](e)
@@ -1122,7 +1122,7 @@ def _sys_nav_crowd_step(
                 om.enabled = state.navmesh.off_mesh_links[slot].enabled
         om.registered_slot = slot
 
-    _ = world.for_each1[OffMeshLinkComponent, _visit_om]()
+    _ = world.for_each1[OffMeshLinkComponent](_visit_om)
 
     var dt = Float32(1.0 / 60.0)
     var fix_opt = resources.get_ptr[FixedTime]()
@@ -1134,11 +1134,11 @@ def _sys_nav_crowd_step(
         e: Entity,
         ac_ptr: Pointer[NavAgentComponent, MutAnyOrigin],
         lt_ptr: Pointer[LocalTransform, MutAnyOrigin],
-    ) capturing:
+    ) {ref}:
         ref ac = ac_ptr[unsafe_offset=0]
         if not ac.enabled:
             return
-        ref w_ro = world_ptr[unsafe_offset=0]
+        ref w_ro = world
         var bits = e.to_bits()
         var pos = lt_ptr[unsafe_offset=0].translation
         var gt_opt = w_ro.get_ptr[GlobalTransform](e)
@@ -1190,15 +1190,15 @@ def _sys_nav_crowd_step(
                     else:
                         state.bridge.set_goal(ac.bridge_idx, state.crowd, state.navmesh, ac.goal)
 
-    _ = world.for_each2[NavAgentComponent, LocalTransform, _visit_ag_sync]()
+    _ = world.for_each2[NavAgentComponent, LocalTransform](_visit_ag_sync)
 
     # Unify NavPathFollowerComponent entities directly into the same CrowdNavBridge + NavMeshSet!
     def _visit_pf_sync(
         e: Entity,
         pf_ptr: Pointer[NavPathFollowerComponent, MutAnyOrigin],
         lt_ptr: Pointer[LocalTransform, MutAnyOrigin],
-    ) capturing:
-        ref w_ro = world_ptr[unsafe_offset=0]
+    ) {ref}:
+        ref w_ro = world
         # Skip if already driven by an enabled NavAgentComponent on the same entity
         var existing_ac = w_ro.get_ptr[NavAgentComponent](e)
         if existing_ac and existing_ac.value()[unsafe_offset=0].enabled:
@@ -1265,7 +1265,7 @@ def _sys_nav_crowd_step(
                     state.bridge.set_goal(pf.bridge_idx, state.crowd, state.navmesh, pf.goal)
                 pf.goal_applied = True
 
-    _ = world.for_each2[NavPathFollowerComponent, LocalTransform, _visit_pf_sync]()
+    _ = world.for_each2[NavPathFollowerComponent, LocalTransform](_visit_pf_sync)
 
     if state.bridge.agent_count() > 0:
         if use_set:
@@ -1277,14 +1277,14 @@ def _sys_nav_crowd_step(
             e: Entity,
             ac_ptr: Pointer[NavAgentComponent, MutAnyOrigin],
             lt_ptr: Pointer[LocalTransform, MutAnyOrigin],
-        ) capturing:
+        ) {ref}:
             ref ac = ac_ptr[unsafe_offset=0]
             if not ac.enabled:
                 return
             var aid = ac.agent_id
             if aid < 0 or aid >= state.crowd.count:
                 return
-            ref w_ro = world_ptr[unsafe_offset=0]
+            ref w_ro = world
             if not w_ro.has[Parent](e):
                 var new_pos = state.crowd.agent_position(aid)
                 lt_ptr[unsafe_offset=0].translation = new_pos
@@ -1292,14 +1292,14 @@ def _sys_nav_crowd_step(
                 if gt_mut:
                     gt_mut.value()[unsafe_offset=0].translation = new_pos
 
-        _ = world.for_each2[NavAgentComponent, LocalTransform, _visit_ag_wb]()
+        _ = world.for_each2[NavAgentComponent, LocalTransform](_visit_ag_wb)
 
         def _visit_pf_wb(
             e: Entity,
             pf_ptr: Pointer[NavPathFollowerComponent, MutAnyOrigin],
             lt_ptr: Pointer[LocalTransform, MutAnyOrigin],
-        ) capturing:
-            ref w_ro = world_ptr[unsafe_offset=0]
+        ) {ref}:
+            ref w_ro = world
             var existing_ac = w_ro.get_ptr[NavAgentComponent](e)
             if existing_ac and existing_ac.value()[unsafe_offset=0].enabled:
                 return
@@ -1344,7 +1344,7 @@ def _sys_nav_crowd_step(
                 if gt_mut:
                     gt_mut.value()[unsafe_offset=0].translation = new_pos
 
-        _ = world.for_each2[NavPathFollowerComponent, LocalTransform, _visit_pf_wb]()
+        _ = world.for_each2[NavPathFollowerComponent, LocalTransform](_visit_pf_wb)
 
 
 def _sys_nav_debug_extract(
@@ -1364,7 +1364,7 @@ def _sys_nav_debug_extract(
     var should_draw = state.draw_debug
     var found_nm = False
 
-    def _visit_nm_dbg(_e: Entity, nm_ptr: Pointer[NavMeshComponent, MutAnyOrigin]) capturing:
+    def _visit_nm_dbg(_e: Entity, nm_ptr: Pointer[NavMeshComponent, MutAnyOrigin]) {ref}:
         if found_nm:
             return
         ref nmc = nm_ptr[unsafe_offset=0]
@@ -1372,7 +1372,7 @@ def _sys_nav_debug_extract(
             should_draw = should_draw and nmc.draw_debug
             found_nm = True
 
-    _ = world.for_each1[NavMeshComponent, _visit_nm_dbg](read_only=True)
+    _ = world.for_each1[NavMeshComponent](_visit_nm_dbg, read_only=True)
     if not should_draw:
         return
 

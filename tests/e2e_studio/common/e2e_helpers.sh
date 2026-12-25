@@ -55,7 +55,7 @@ resolve_mojo_env() {
         return 0
     fi
 
-    echo "[e2e_studio] ERROR: Mojo 1.2 compiler not found (checked MOJO, .pixi/envs/default, turbomojo, PATH)." >&2
+    echo "[e2e_studio] ERROR: Mojo 1.3 compiler not found (checked MOJO, .pixi/envs/default, turbomojo, PATH)." >&2
     return 1
 }
 
@@ -63,6 +63,16 @@ _is_bin_fresh() {
     local bin_path="$1"
     local entry_src="$2"
     [[ -x "$bin_path" ]] || return 1
+    # Use the same options and transitive source hashes as the SDK build.
+    # A newer unrelated module must not trigger a second full Studio build
+    # inside a timed test. Run-local binaries have no SDK sidecars.
+    if [[ -f "${bin_path}.opt" && -f "${bin_path}.deps.sha256" ]]; then
+        (
+            FLINT_LIB_ONLY=1 source "${ROOT}/tools/flint.sh"
+            is_binary_fresh "$entry_src" "$bin_path" __DEFAULT_TESTS__ -O3
+        )
+        return $?
+    fi
     [[ ! "$entry_src" -nt "$bin_path" ]] || return 1
     local newer_src
     newer_src="$(find "${ROOT}/src/flint" -type f -name '*.mojo' ! -name 'build_stamp.mojo' -newer "$bin_path" -print -quit 2>/dev/null || true)"

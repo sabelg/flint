@@ -288,6 +288,7 @@ comptime TYPE_CALIBRATED_TIMESTAMP_INFO: UInt32 = 1000184000
 comptime DEVICE_TYPE_INTEGRATED: UInt32 = 1
 comptime DEVICE_TYPE_DISCRETE: UInt32 = 2
 comptime DEVICE_TYPE_VIRTUAL: UInt32 = 3
+comptime DEVICE_TYPE_CPU: UInt32 = 4
 comptime QUEUE_GRAPHICS: UInt32 = 1
 comptime QUEUE_COMPUTE: UInt32 = 2
 comptime QUEUE_TRANSFER: UInt32 = 4
@@ -635,27 +636,6 @@ struct VulkanMemBlock(Movable):
         if self.ctrl_ptr != 0:
             _vk_ctrl_ptr(self.ctrl_ptr)[unsafe_offset=0].ref_count += 1
 
-    def __moveinit__(out self, deinit existing: Self):
-        self.memory = existing.memory
-        self.memory_type_index = existing.memory_type_index
-        self.size_bytes = existing.size_bytes
-        self.mapped_ptr = existing.mapped_ptr
-        self.bda = existing.bda
-        self.is_optimal_image = existing.is_optimal_image
-        self.unit_bytes = existing.unit_bytes
-        self.allocator = existing.allocator^
-        self.live_allocs = existing.live_allocs
-        self.device = existing.device
-        self.fn_free_memory = existing.fn_free_memory
-        self.ctrl_ptr = existing.ctrl_ptr
-        existing.memory = 0
-        existing.mapped_ptr = 0
-        existing.size_bytes = 0
-        existing.live_allocs = 0
-        existing.device = 0
-        existing.fn_free_memory = 0
-        existing.ctrl_ptr = 0
-
     def __deinit__(deinit self):
         if self.ctrl_ptr != 0:
             _vk_ctrl_release_mem_block(self.ctrl_ptr, self.memory)
@@ -698,7 +678,7 @@ def _vk_ctrl_destroy_mem_blocks(mut ctrl: _VkDeviceControlBlock):
     for addr in ctrl.mem_blocks:
         if addr != 0:
             var p = _vk_block_ptr(addr)
-            var blk = __get_address_as_owned_value(p._mlir_value)
+            var blk = p.unsafe_take_pointee()
             if blk.memory != 0 and ctrl.device != 0 and ctrl.fn_free_memory != 0:
                 _ = call3(ctrl.fn_free_memory, ctrl.device, blk.memory, 0)
             blk.memory = 0
@@ -753,7 +733,7 @@ def _vk_ctrl_subfree(mut ctrl: _VkDeviceControlBlock, vk_memory: Int, block_idx:
                 if has_other_warm:
                     ctrl.mem_blocks[block_idx] = 0
                     var p = _vk_block_ptr(addr)
-                    var owned_blk = __get_address_as_owned_value(p._mlir_value)
+                    var owned_blk = p.unsafe_take_pointee()
                     if owned_blk.memory != 0 and ctrl.device != 0 and ctrl.fn_free_memory != 0:
                         _ = call3(ctrl.fn_free_memory, ctrl.device, owned_blk.memory, 0)
                     owned_blk.memory = 0
@@ -772,7 +752,7 @@ def _vk_ctrl_free_block(ctrl_addr: Int):
     if ctrl_addr == 0:
         return
     var p = _vk_ctrl_ptr(ctrl_addr)
-    var ctrl = __get_address_as_owned_value(p._mlir_value)
+    var ctrl = p.unsafe_take_pointee()
     _vk_ctrl_destroy_mem_blocks(ctrl)
     _ = ctrl^
     external_call["free", NoneType](ctrl_addr)
@@ -880,30 +860,6 @@ struct VulkanImage(Movable):
         self.memory_bytes = 0
         self.ctrl_ptr = 0
 
-    def __moveinit__(out self, deinit existing: Self):
-        self.image = existing.image
-        self.view = existing.view
-        self.memory = existing.memory
-        self.memory_offset = existing.memory_offset
-        self.suballoc_block = existing.suballoc_block
-        self.suballoc_meta = existing.suballoc_meta
-        self.format = existing.format
-        self.width = existing.width
-        self.height = existing.height
-        self.mip_levels = existing.mip_levels
-        self.layers = existing.layers
-        self.layout = existing.layout
-        self.memory_bytes = existing.memory_bytes
-        self.ctrl_ptr = existing.ctrl_ptr
-        existing.image = 0
-        existing.view = 0
-        existing.memory = 0
-        existing.memory_offset = 0
-        existing.suballoc_block = -1
-        existing.suballoc_meta = OA_UNUSED
-        existing.memory_bytes = 0
-        existing.ctrl_ptr = 0
-
     def __deinit__(deinit self):
         if self.ctrl_ptr != 0:
             _vk_ctrl_release_image(
@@ -928,15 +884,6 @@ struct VulkanAccelStruct(Movable):
         self.buffer = GpuBuffer()
         self.device_address = 0
         self.ctrl_ptr = 0
-
-    def __moveinit__(out self, deinit existing: Self):
-        self.handle = existing.handle
-        self.device_address = existing.device_address
-        self.ctrl_ptr = existing.ctrl_ptr
-        existing.handle = 0
-        existing.device_address = 0
-        existing.ctrl_ptr = 0
-        self.buffer = existing.buffer^
 
     def __deinit__(deinit self):
         if self.ctrl_ptr != 0:
@@ -966,25 +913,6 @@ struct SwapchainHandle(Movable):
         self.present_mode = PRESENT_FIFO
         self.image_count = 0
         self.is_hdr = False
-
-    def __moveinit__(out self, deinit existing: Self):
-        self.surface = existing.surface
-        self.swapchain = existing.swapchain
-        self.vk_swapchain = existing.vk_swapchain
-        self.width = existing.width
-        self.height = existing.height
-        self.format = existing.format
-        self.color_space = existing.color_space
-        self.present_mode = existing.present_mode
-        self.image_count = existing.image_count
-        self.is_hdr = existing.is_hdr
-        existing.surface = 0
-        existing.swapchain = 0
-        existing.vk_swapchain = 0
-        existing.width = 0
-        existing.height = 0
-        existing.image_count = 0
-        existing.is_hdr = False
 
     def __deinit__(deinit self):
         pass
@@ -1558,54 +1486,6 @@ struct CommandRecorder(Movable):
         self.recorded_commands = 0
         self.barrier_batches_flushed = 0
         self.total_barriers_flushed = 0
-
-    def __moveinit__(out self, deinit existing: Self):
-        self.cmd_buffer = existing.cmd_buffer
-        self.queue_family = existing.queue_family
-        self.has_sync2 = existing.has_sync2
-        self.is_secondary = existing.is_secondary
-        self.arena = existing.arena
-        self.arena_capacity = existing.arena_capacity
-        self.arena_used = existing.arena_used
-        self.fn_begin_commands = existing.fn_begin_commands
-        self.fn_end_commands = existing.fn_end_commands
-        self.fn_reset_commands = existing.fn_reset_commands
-        self.fn_cmd_execute_commands = existing.fn_cmd_execute_commands
-        self.fn_bind_pipeline = existing.fn_bind_pipeline
-        self.fn_bind_descriptor_sets = existing.fn_bind_descriptor_sets
-        self.fn_push_constants = existing.fn_push_constants
-        self.fn_dispatch = existing.fn_dispatch
-        self.fn_dispatch_indirect = existing.fn_dispatch_indirect
-        self.fn_pipeline_barrier = existing.fn_pipeline_barrier
-        self.fn_pipeline_barrier2 = existing.fn_pipeline_barrier2
-        self.fn_copy_buffer = existing.fn_copy_buffer
-        self.fn_cmd_fill_buffer = existing.fn_cmd_fill_buffer
-        self.fn_cmd_draw = existing.fn_cmd_draw
-        self.fn_cmd_draw_indexed = existing.fn_cmd_draw_indexed
-        self.fn_cmd_bind_index_buffer = existing.fn_cmd_bind_index_buffer
-        self.fn_cmd_bind_vertex_buffers = existing.fn_cmd_bind_vertex_buffers
-        self.fn_cmd_set_viewport = existing.fn_cmd_set_viewport
-        self.fn_cmd_set_scissor = existing.fn_cmd_set_scissor
-        self.fn_reset_command_pool = existing.fn_reset_command_pool
-        self.fn_begin_rendering = existing.fn_begin_rendering
-        self.fn_end_rendering = existing.fn_end_rendering
-        self.fn_draw_indirect = existing.fn_draw_indirect
-        self.fn_draw_indexed_indirect = existing.fn_draw_indexed_indirect
-        self.fn_draw_indexed_indirect_count = existing.fn_draw_indexed_indirect_count
-        self.fn_draw_indirect_count = existing.fn_draw_indirect_count
-        self.fn_write_timestamp = existing.fn_write_timestamp
-        self.fn_copy_buffer_to_image = existing.fn_copy_buffer_to_image
-        self.query_pool = existing.query_pool
-        self.overflow_slabs = existing.overflow_slabs^
-        self.overflow_allocs = existing.overflow_allocs
-        self.batch = existing.batch^
-        self.recorded_commands = existing.recorded_commands
-        self.barrier_batches_flushed = existing.barrier_batches_flushed
-        self.total_barriers_flushed = existing.total_barriers_flushed
-        existing.arena = 0
-        existing.arena_capacity = 0
-        existing.arena_used = 0
-        existing.cmd_buffer = 0
 
     def _free_overflow_slabs(mut self):
         for i in range(len(self.overflow_slabs)):
@@ -2895,217 +2775,6 @@ struct VulkanGpu(Movable):
         self.recorder_pool = List[CommandRecorder]()
         self.secondary_recorder_pool = List[CommandRecorder]()
 
-    def __moveinit__(out self, deinit existing: Self):
-        self.library = existing.library
-        self.instance = existing.instance
-        self.physical = existing.physical
-        self.device = existing.device
-        self.queue = existing.queue
-        self.family = existing.family
-        self.messenger = existing.messenger
-        self.messages = existing.messages
-        self.arena = existing.arena
-        self.arena_used = existing.arena_used
-        self.device_type = existing.device_type
-        self.memory_properties = existing.memory_properties
-        self.timestamp_period = existing.timestamp_period
-        self.timestamps = existing.timestamps
-        self.max_buffer = existing.max_buffer
-        self.buffer_image_granularity = existing.buffer_image_granularity
-        self.has_external_memory_fd = existing.has_external_memory_fd
-        self.has_external_semaphore_fd = existing.has_external_semaphore_fd
-        self.has_dma_buf = existing.has_dma_buf
-        self.has_calibration = existing.has_calibration
-        self.has_swapchain = existing.has_swapchain
-        self.has_display_timing = existing.has_display_timing
-        self.capture_display_timing = existing.capture_display_timing
-        self.has_wayland_surface = existing.has_wayland_surface
-        self.has_xcb_surface = existing.has_xcb_surface
-        self.has_xlib_surface = existing.has_xlib_surface
-        self.has_win32_surface = existing.has_win32_surface
-        self.has_metal_surface = existing.has_metal_surface
-        self.has_android_surface = existing.has_android_surface
-        self.has_swapchain_colorspace = existing.has_swapchain_colorspace
-        self.has_display_surface = existing.has_display_surface
-        self.display = existing.display
-        self.api_version = existing.api_version
-        self.has_vulkan_13 = existing.has_vulkan_13
-        self.has_dynamic_rendering = existing.has_dynamic_rendering
-        self.has_descriptor_indexing = existing.has_descriptor_indexing
-        self.has_sync2 = existing.has_sync2
-        self.has_bda = existing.has_bda
-        self.has_draw_indirect_count = existing.has_draw_indirect_count
-        self.has_clip_distance = existing.has_clip_distance
-        self.has_draw_indirect_first_instance = existing.has_draw_indirect_first_instance
-        self.has_storage_read_without_format = existing.has_storage_read_without_format
-        self.has_storage_write_without_format = existing.has_storage_write_without_format
-        self.has_storage_image_uab = existing.has_storage_image_uab
-        self.has_ray_query = existing.has_ray_query
-        self.has_hdr_metadata = existing.has_hdr_metadata
-        self.has_device_fault = existing.has_device_fault
-        self.has_portability_enumeration = existing.has_portability_enumeration
-        self.has_portability_subset = existing.has_portability_subset
-        self.has_etc2 = existing.has_etc2
-        self.has_astc = existing.has_astc
-        self.has_bc = existing.has_bc
-        self.has_float16 = existing.has_float16
-        self.has_int16 = existing.has_int16
-        self.has_16bit_storage = existing.has_16bit_storage
-        self.has_subgroup_size_control = existing.has_subgroup_size_control
-        self.has_compute_full_subgroups = existing.has_compute_full_subgroups
-        self.is_uma = existing.is_uma
-        self.timeline = existing.timeline
-        self.side_family = existing.side_family
-        self.side_index = existing.side_index
-        self.side_queue = existing.side_queue
-        self.side_timeline = existing.side_timeline
-        self.side_next = existing.side_next
-        self.side_pool = existing.side_pool
-        self.transfer_family = existing.transfer_family
-        self.transfer_index = existing.transfer_index
-        self.transfer_queue = existing.transfer_queue
-        self.transfer_timeline = existing.transfer_timeline
-        self.pending_transfer_wait_value = existing.pending_transfer_wait_value
-        self.transfer_next = existing.transfer_next
-        self.transfer_pool = existing.transfer_pool
-        self.next_signal = existing.next_signal
-        self.command_pool = existing.command_pool
-        self.query_pool = existing.query_pool
-        self.descriptor_layout = existing.descriptor_layout
-        self.pipeline_layout = existing.pipeline_layout
-        self.pipeline_cache = existing.pipeline_cache
-        self.pso_cache_dirty = existing.pso_cache_dirty
-        self.initial_pso_cache_bytes = existing.initial_pso_cache_bytes
-        self.descriptor_pool = existing.descriptor_pool
-        self.layout_bindings = existing.layout_bindings
-        self.surface = existing.surface
-        self.swapchain = existing.swapchain
-        self.swapchain_width = existing.swapchain_width
-        self.swapchain_height = existing.swapchain_height
-        self.swapchain_format = existing.swapchain_format
-        self.swapchain_color_space = existing.swapchain_color_space
-        self.swapchain_present_mode = existing.swapchain_present_mode
-        self.swapchain_usage_flags = existing.swapchain_usage_flags
-        self.swapchain_has_storage = existing.swapchain_has_storage
-        self.swapchain_has_color_attachment = existing.swapchain_has_color_attachment
-        self.swapchain_out_of_date = existing.swapchain_out_of_date
-        self.is_hdr = existing.is_hdr
-        self.presented = existing.presented
-        self.skipped = existing.skipped
-        self.proc_instance = existing.proc_instance
-        self.proc_device = existing.proc_device
-        self.fn_create_buffer = existing.fn_create_buffer
-        self.fn_destroy_buffer = existing.fn_destroy_buffer
-        self.fn_get_buffer_requirements = existing.fn_get_buffer_requirements
-        self.fn_allocate_memory = existing.fn_allocate_memory
-        self.fn_free_memory = existing.fn_free_memory
-        self.fn_bind_buffer_memory = existing.fn_bind_buffer_memory
-        self.fn_map_memory = existing.fn_map_memory
-        self.fn_get_memory_fd = existing.fn_get_memory_fd
-        self.fn_get_semaphore_fd = existing.fn_get_semaphore_fd
-        self.fn_signal_semaphore = existing.fn_signal_semaphore
-        self.fn_begin_commands = existing.fn_begin_commands
-        self.fn_end_commands = existing.fn_end_commands
-        self.fn_reset_commands = existing.fn_reset_commands
-        self.fn_cmd_execute_commands = existing.fn_cmd_execute_commands
-        self.fn_bind_pipeline = existing.fn_bind_pipeline
-        self.fn_bind_descriptor_sets = existing.fn_bind_descriptor_sets
-        self.fn_push_constants = existing.fn_push_constants
-        self.fn_dispatch = existing.fn_dispatch
-        self.fn_dispatch_indirect = existing.fn_dispatch_indirect
-        self.fn_copy_buffer = existing.fn_copy_buffer
-        self.fn_cmd_fill_buffer = existing.fn_cmd_fill_buffer
-        self.fn_cmd_draw = existing.fn_cmd_draw
-        self.fn_cmd_draw_indexed = existing.fn_cmd_draw_indexed
-        self.fn_cmd_bind_index_buffer = existing.fn_cmd_bind_index_buffer
-        self.fn_cmd_bind_vertex_buffers = existing.fn_cmd_bind_vertex_buffers
-        self.fn_cmd_set_viewport = existing.fn_cmd_set_viewport
-        self.fn_cmd_set_scissor = existing.fn_cmd_set_scissor
-        self.fn_reset_command_pool = existing.fn_reset_command_pool
-        self.fn_begin_rendering = existing.fn_begin_rendering
-        self.fn_end_rendering = existing.fn_end_rendering
-        self.fn_draw_indirect = existing.fn_draw_indirect
-        self.fn_draw_indexed_indirect = existing.fn_draw_indexed_indirect
-        self.fn_draw_indexed_indirect_count = existing.fn_draw_indexed_indirect_count
-        self.fn_draw_indirect_count = existing.fn_draw_indirect_count
-        self.fn_pipeline_barrier = existing.fn_pipeline_barrier
-        self.fn_write_timestamp = existing.fn_write_timestamp
-        self.fn_copy_buffer_to_image = existing.fn_copy_buffer_to_image
-        self.fn_reset_query_pool = existing.fn_reset_query_pool
-        self.fn_get_query_results = existing.fn_get_query_results
-        self.fn_queue_submit = existing.fn_queue_submit
-        self.fn_queue_submit2 = existing.fn_queue_submit2
-        self.fn_pipeline_barrier2 = existing.fn_pipeline_barrier2
-        self.fn_set_hdr_metadata = existing.fn_set_hdr_metadata
-        self.fn_get_device_fault_info = existing.fn_get_device_fault_info
-        self.fn_wait_semaphores = existing.fn_wait_semaphores
-        self.fn_update_descriptors = existing.fn_update_descriptors
-        self.fn_calibrate = existing.fn_calibrate
-        self.sync2_submits_count = existing.sync2_submits_count
-        self.batched_barriers_flushed = existing.batched_barriers_flushed
-        self.hdr_metadata = existing.hdr_metadata
-        self.barrier_batch = existing.barrier_batch^
-        self.worker_cmd_pools = existing.worker_cmd_pools^
-        self.worker_cmd_buffers = existing.worker_cmd_buffers^
-        self.worker_secondary_cmd_buffers = existing.worker_secondary_cmd_buffers^
-        self.recorder_pool = existing.recorder_pool^
-        self.secondary_recorder_pool = existing.secondary_recorder_pool^
-        self.device_call_cache_device = existing.device_call_cache_device
-        self.ctrl_ptr = existing.ctrl_ptr
-
-        existing.library = 0
-        existing.instance = 0
-        existing.physical = 0
-        existing.device = 0
-        existing.queue = 0
-        existing.messenger = 0
-        existing.messages = 0
-        existing.arena = 0
-        existing.arena_used = 0
-        existing.memory_properties = 0
-        existing.display = 0
-        existing.timeline = 0
-        existing.side_queue = 0
-        existing.side_timeline = 0
-        existing.side_pool = 0
-        existing.transfer_queue = 0
-        existing.transfer_timeline = 0
-        existing.transfer_pool = 0
-        existing.command_pool = 0
-        existing.query_pool = 0
-        existing.descriptor_layout = 0
-        existing.pipeline_layout = 0
-        existing.pipeline_cache = 0
-        existing.pso_cache_dirty = False
-        existing.initial_pso_cache_bytes = 0
-        existing.descriptor_pool = 0
-        existing.surface = 0
-        existing.swapchain = 0
-        existing.proc_instance = 0
-        existing.proc_device = 0
-        existing.device_call_cache_device = 0
-        existing.ctrl_ptr = 0
-
-        self.device_name = existing.device_name^
-        self.command_buffers = existing.command_buffers^
-        self.side_pools = existing.side_pools^
-        self.pipelines = existing.pipelines^
-        self.images = existing.images^
-        self.image_views = existing.image_views^
-        self.swapchain_image_layouts = existing.swapchain_image_layouts^
-        self.acquire_semaphores = existing.acquire_semaphores^
-        self.finished_semaphores = existing.finished_semaphores^
-        self.error = existing.error^
-        self.device_call_cache = existing.device_call_cache^
-        self.overflow_slabs = existing.overflow_slabs^
-        self.aliased_heaps = existing.aliased_heaps^
-        self.robust = existing.robust^
-        self.breadcrumb_buf = existing.breadcrumb_buf^
-        self.last_gpu_breadcrumb_word = existing.last_gpu_breadcrumb_word
-        self.gpu_breadcrumbs_recorded = existing.gpu_breadcrumbs_recorded
-        existing.last_gpu_breadcrumb_word = 0
-        existing.gpu_breadcrumbs_recorded = 0
-
     def __deinit__(deinit self):
         self.close()
 
@@ -4207,7 +3876,7 @@ struct VulkanGpu(Movable):
             self.has_device_fault = True
             self.robust.has_device_fault = True
         var want_rt = (
-            self.device_type != 4
+            self.device_type != DEVICE_TYPE_CPU
             and "VK_KHR_acceleration_structure" in offered
             and "VK_KHR_ray_query" in offered
             and "VK_KHR_deferred_host_operations" in offered
@@ -4544,7 +4213,7 @@ struct VulkanGpu(Movable):
         self.device = get64(slot)
         var c_raw = external_call["calloc", Int](Int(1), max(128, size_of[_VkDeviceControlBlock]()))
         var c_p = _vk_ctrl_ptr(c_raw)
-        __get_address_as_uninit_lvalue(c_p._mlir_value) = _VkDeviceControlBlock(self.device)
+        c_p.unsafe_write(_VkDeviceControlBlock(self.device))
         self.ctrl_ptr = c_raw
         var get_queue = self.device_call("vkGetDeviceQueue")
         _ = call4(get_queue, self.device, Int(self.family), 0, slot)
@@ -4764,7 +4433,7 @@ struct VulkanGpu(Movable):
             if wait_semaphore != 0:
                 ws.append(VkSubmit2SemaphoreDesc(wait_semaphore, wait_value, wait_stage, 0))
             var ss = List[VkSubmit2SemaphoreDesc]()
-            ss.append(VkSubmit2SemaphoreDesc(self.transfer_timeline, value, PIPELINE_TRANSFER, 0))
+            ss.append(VkSubmit2SemaphoreDesc(self.transfer_timeline, value, PIPELINE_ALL_COMMANDS, 0))
             if not self._queue_submit2_impl(self.transfer_queue, self.command_buffers[frame], ws, ss, "vkQueueSubmit2(transfer)"):
                 return 0
             self.transfer_next += 1
@@ -4991,12 +4660,8 @@ struct VulkanGpu(Movable):
         var value = self.side_next if is_side else self.next_signal
         var tl_sem = self.side_timeline if is_side else self.timeline
         var sigs = extra_signals.copy()
-        var sig_stage = (
-            PIPELINE_COMPUTE | PIPELINE_TRANSFER
-            if is_side
-            else PIPELINE_COMPUTE | PIPELINE_TRANSFER | PIPELINE_COLOR_ATTACHMENT_OUTPUT
-        )
-        sigs.append(VkSubmit2SemaphoreDesc(tl_sem, value, sig_stage, 0))
+        # A host wait on this value permits recycling every submitted command buffer.
+        sigs.append(VkSubmit2SemaphoreDesc(tl_sem, value, PIPELINE_ALL_COMMANDS, 0))
         if not self.submit_cmd_buffers2(cmd_buffers, waits, sigs, use_side_queue=is_side):
             return 0
         if is_side:
@@ -5043,7 +4708,7 @@ struct VulkanGpu(Movable):
             if wait_semaphore != 0:
                 ws.append(VkSubmit2SemaphoreDesc(wait_semaphore, wait_value, wait_stage, 0))
             var ss = List[VkSubmit2SemaphoreDesc]()
-            ss.append(VkSubmit2SemaphoreDesc(self.side_timeline, value, PIPELINE_COMPUTE | PIPELINE_TRANSFER, 0))
+            ss.append(VkSubmit2SemaphoreDesc(self.side_timeline, value, PIPELINE_ALL_COMMANDS, 0))
             if not self._queue_submit2_impl(self.side_queue, self.command_buffers[frame], ws, ss, "vkQueueSubmit2(side)"):
                 return 0
             self.side_next += 1
@@ -5141,7 +4806,7 @@ struct VulkanGpu(Movable):
             var ss = List[VkSubmit2SemaphoreDesc]()
             ss.append(
                 VkSubmit2SemaphoreDesc(
-                    self.timeline, value, PIPELINE_COMPUTE | PIPELINE_TRANSFER | PIPELINE_COLOR_ATTACHMENT_OUTPUT, 0
+                    self.timeline, value, PIPELINE_ALL_COMMANDS, 0
                 )
             )
             if not self._queue_submit2_impl(self.queue, self.command_buffers[frame], ws, ss, "vkQueueSubmit2(wait)"):
@@ -5401,7 +5066,7 @@ struct VulkanGpu(Movable):
                 if blk_mem != 0:
                     var raw = external_call["calloc", Int](Int(1), max(64, size_of[VulkanMemBlock]()))
                     var p = _vk_block_ptr(raw)
-                    __get_address_as_uninit_lvalue(p._mlir_value) = VulkanMemBlock(
+                    p.unsafe_write(VulkanMemBlock(
                         blk_mem,
                         type_index,
                         blk_size,
@@ -5412,7 +5077,7 @@ struct VulkanGpu(Movable):
                         self.ctrl_ptr,
                         is_optimal_image,
                         unit_bytes,
-                    )
+                    ))
                     var bi = -1
                     for slot_i in range(len(blocks)):
                         if blocks[slot_i] == 0:
@@ -5745,7 +5410,7 @@ struct VulkanGpu(Movable):
         put32(props2, TYPE_PHYSICAL_DEVICE_PROPERTIES_2)
         put64(props2 + 8, id_props)
         _ = call2(fn_props2, self.physical, props2)
-        var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=id_props + 16)
+        var p = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=id_props + 16)
         for i in range(16):
             out.append(p[unsafe_offset=i])
         self.reset_to(saved)
@@ -6174,7 +5839,7 @@ struct VulkanGpu(Movable):
                 )
             var ss = List[VkSubmit2SemaphoreDesc]()
             var ext_sig_stage = PIPELINE_COMPUTE | PIPELINE_TRANSFER | PIPELINE_COLOR_ATTACHMENT_OUTPUT
-            ss.append(VkSubmit2SemaphoreDesc(self.timeline, value, ext_sig_stage, 0))
+            ss.append(VkSubmit2SemaphoreDesc(self.timeline, value, PIPELINE_ALL_COMMANDS, 0))
             if signal_semaphore != 0:
                 ss.append(VkSubmit2SemaphoreDesc(signal_semaphore, signal_value, ext_sig_stage, 0))
             if not self._queue_submit2_impl(
@@ -6485,7 +6150,7 @@ struct VulkanGpu(Movable):
             var ss = List[VkSubmit2SemaphoreDesc]()
             ss.append(
                 VkSubmit2SemaphoreDesc(
-                    self.timeline, value, PIPELINE_COMPUTE | PIPELINE_TRANSFER | PIPELINE_COLOR_ATTACHMENT_OUTPUT, 0
+                    self.timeline, value, PIPELINE_ALL_COMMANDS, 0
                 )
             )
             if not self._queue_submit2_impl(self.queue, self.command_buffers[frame], ws, ss, "vkQueueSubmit2"):
@@ -6528,7 +6193,10 @@ struct VulkanGpu(Movable):
         put32(info + 20, 1)
         put64(info + 24, semaphores)
         put64(info + 32, values)
-        var result = call3(self.fn_wait_semaphores, self.device, info, WAIT_TIMEOUT_NS)
+        # Software Vulkan can JIT an entire pipeline on the first submission.
+        # Keep this wait bounded even when the driver's shader cache is cold.
+        var timeout_ns: Int = 30_000_000_000 if self.device_type == DEVICE_TYPE_CPU else WAIT_TIMEOUT_NS
+        var result = call3(self.fn_wait_semaphores, self.device, info, timeout_ns)
         if result == TIMEOUT:
             return self.fail("fence wait timed out")
         return self.check(result, "vkWaitSemaphores")
@@ -7219,7 +6887,7 @@ struct VulkanGpu(Movable):
             ws.append(VkSubmit2SemaphoreDesc(extra_wait_sem, extra_wait_val, extra_wait_stage, 0))
         var ss = List[VkSubmit2SemaphoreDesc]()
         var pres_sig_stage = PIPELINE_COLOR_ATTACHMENT_OUTPUT | PIPELINE_TRANSFER | PIPELINE_COMPUTE
-        ss.append(VkSubmit2SemaphoreDesc(self.timeline, value, pres_sig_stage, 0))
+        ss.append(VkSubmit2SemaphoreDesc(self.timeline, value, PIPELINE_ALL_COMMANDS, 0))
         ss.append(VkSubmit2SemaphoreDesc(self.finished_semaphores[image], UInt64(0), pres_sig_stage, 0))
         if not self.submit_cmd_buffers2(cmd_buffers, ws, ss, use_side_queue=False):
             return 0
@@ -8266,7 +7934,7 @@ struct VulkanGpu(Movable):
         - bindings `storage_count .. storage_count + single_sampler_count - 1`: Combined Image Samplers (VisBuffer, Depth, VSM, Cubemap, LUT)
         - binding `storage_count + single_sampler_count`: Bindless `sampler2D[max_bindless_textures]` (`PARTIALLY_BOUND | UPDATE_AFTER_BIND`)
         - next binding (if `has_tlas`): `VkAccelerationStructureKHR`
-        - next `storage_image_count` bindings: `DESCRIPTOR_STORAGE_IMAGE` (`PARTIALLY_BOUND | UPDATE_AFTER_BIND`)
+        - next `storage_image_count` bindings: `DESCRIPTOR_STORAGE_IMAGE` (`PARTIALLY_BOUND | UPDATE_AFTER_BIND`).
         """
         self.rewind()
         var total_bindings = (

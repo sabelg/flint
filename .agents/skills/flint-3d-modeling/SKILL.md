@@ -1,6 +1,6 @@
 ---
 name: flint-3d-modeling
-description: Phased, verification-driven workflow for building parametric, modular, and AI-refined 3D game assets in 100% Pure Mojo 1.2 for Flint Engine v5 (`model_recipe`, `sdf`, `subd`, `arch_kit`, `part_mating`, `retopo_bake`, `miku`, `direct3d_v3`, `qa_score`).
+description: Phased, verification-driven workflow for building parametric, modular, and AI-refined 3D game assets in 100% Pure Mojo 1.3 for Flint Engine v5 (`model_recipe`, `sdf`, `subd`, `arch_kit`, `part_mating`, `retopo_bake`, `miku`, `direct3d_v3`, `qa_score`).
 ---
 
 # Flint 3D Asset Authoring Workflow (3-Phase Verified Loop)

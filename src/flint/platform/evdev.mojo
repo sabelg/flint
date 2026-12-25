@@ -5,6 +5,7 @@ Eliminates legacy `/dev/input/js*` uncalibrated trigger bugs by reading exact ke
 DualSense (`0..255`) unpressed triggers always read `0.0`, while opening event nodes
 `O_RDWR | O_NONBLOCK` to upload 48-byte `ff_effect` rumble envelopes via `EVIOCSFF`.
 """
+from std.sys.info import CompilationTarget
 from std.collections import List
 from std.ffi import external_call
 from std.math import abs, isfinite, sqrt
@@ -288,39 +289,6 @@ struct EvdevGamepad(Movable):
         self.dev_major = -1
         self.dev_minor = -1
         self.paused = False
-
-    def __moveinit__(out self, deinit existing: Self):
-        self.fd = existing.fd
-        self.writable = existing.writable
-        self.connected = existing.connected
-        self.path = existing.path^
-        self.name = existing.name^
-        self.bustype = existing.bustype
-        self.vendor_id = existing.vendor_id
-        self.product_id = existing.product_id
-        self.version = existing.version
-        self.is_sony = existing.is_sony
-        self.ff_effect_id = existing.ff_effect_id
-        self.abs_info = existing.abs_info^
-        self.axes = existing.axes^
-        self.down = existing.down^
-        self.pressed = existing.pressed^
-        self.released = existing.released^
-        self.press_count = existing.press_count^
-        self.released_first = existing.released_first^
-        self.events_processed = existing.events_processed
-        self.device_gen = existing.device_gen
-        self.dev_major = existing.dev_major
-        self.dev_minor = existing.dev_minor
-        self.paused = existing.paused
-        existing.fd = -1
-        existing.writable = False
-        existing.connected = False
-        existing.ff_effect_id = -1
-        existing.device_gen = 0
-        existing.dev_major = -1
-        existing.dev_minor = -1
-        existing.paused = False
 
     def __deinit__(deinit self):
         self.close()
@@ -784,33 +752,19 @@ struct EvdevHub(Movable):
             _ = self.enable_hotplug()
 
     def enable_hotplug(mut self) -> Bool:
-        if self.inotify_fd >= 0:
-            return True
-        self.inotify_fd = external_call["inotify_init1", Int32](IN_NONBLOCK_CLOEXEC)
-        if self.inotify_fd >= 0:
-            var dir_path = String("/dev/input")
-            self.watch_wd = external_call["inotify_add_watch", Int32](
-                self.inotify_fd,
-                dir_path.as_c_string_span(),
-                IN_CREATE | IN_DELETE | IN_ATTRIB,
-            )
-            return True
+        comptime if CompilationTarget.is_linux():
+            if self.inotify_fd >= 0:
+                return True
+            self.inotify_fd = external_call["inotify_init1", Int32](IN_NONBLOCK_CLOEXEC)
+            if self.inotify_fd >= 0:
+                var dir_path = String("/dev/input")
+                self.watch_wd = external_call["inotify_add_watch", Int32](
+                    self.inotify_fd,
+                    dir_path.as_c_string_span(),
+                    IN_CREATE | IN_DELETE | IN_ATTRIB,
+                )
+                return True
         return False
-
-    def __moveinit__(out self, deinit existing: Self):
-        self.pads = existing.pads^
-        self.companion_nodes = existing.companion_nodes^
-        self.synced_gen = existing.synced_gen^
-        self.last_flushed_low = existing.last_flushed_low^
-        self.last_flushed_high = existing.last_flushed_high^
-        self.haptic_flush_count = existing.haptic_flush_count
-        self.haptic_stop_count = existing.haptic_stop_count
-        self.inotify_fd = existing.inotify_fd
-        self.watch_wd = existing.watch_wd
-        self.scanned_once = existing.scanned_once
-        existing.inotify_fd = Int32(-1)
-        existing.watch_wd = Int32(-1)
-        existing.scanned_once = False
 
     def __deinit__(deinit self):
         self.close()

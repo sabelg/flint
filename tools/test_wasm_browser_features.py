@@ -234,11 +234,13 @@ def exercise(directory, browser, direct_available):
             if self.path == "/edited/pcg.wasm":
                 time.sleep(.15)
             return super().do_GET()
-    for x,name in [(-1,"west"),(1,"east")]:
+    # Keep the streamed triangles outside the background quad at z=0 (x=-1.5..1.5).
+    pick_tiles = [(-2,"west"),(2,"east")]
+    for x,name in pick_tiles:
         (directory/(name+".b3dm")).write_bytes(building(x,name))
     (directory/"tileset.json").write_text(json.dumps({"asset":{"version":"1.0"},"root":{
         "refine":"ADD","children":[{"boundingVolume":{"sphere":[x,0,0,1]},"content":{"uri":n+".b3dm"}}
-                                   for x,n in [(-1,"west"),(1,"east")]]}}))
+                                   for x,n in pick_tiles]}}))
     children = []
     for x, label in ((0,"first"),(-40,"left"),(40,"right")):
         name = f"priority-{label}.b3dm"

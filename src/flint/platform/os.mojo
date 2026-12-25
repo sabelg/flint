@@ -5,6 +5,7 @@ No third-party compatibility library is linked into the game.
 """
 from std.ffi import external_call, _Global
 from std.math import isfinite
+from std.sys import inlined_assembly
 from std.sys.defines import is_defined
 from std.sys.info import CompilationTarget
 from std.time import monotonic
@@ -145,7 +146,7 @@ def _win32_proc(slot: Int) -> Int:
         var tbl = _WIN32_OS_PROCS_GLOBAL.get_or_create_ptr()[unsafe_offset=0]
         if tbl == 0:
             return 0
-        return Pointer[Int, origin=ImmutAnyOrigin](unsafe_from_address=tbl)[unsafe_offset=slot]
+        return Pointer[Int, origin=ImmAnyOrigin](unsafe_from_address=tbl)[unsafe_offset=slot]
     except:
         return 0
 
@@ -561,16 +562,17 @@ def set_signal_action(signal: Int32, action: Int, previous: Int = 0) -> Int32:
         _ = previous
         return Int32(0)
     else:
-        return external_call["sigaction", Int32](
-            signal, Pointer[UInt8, MutAnyOrigin](unsafe_from_address=action),
-            Pointer[UInt8, MutAnyOrigin](unsafe_from_address=previous),
-        )
+        # POSIX accepts NULL for either address. Keep the two machine words
+        # nullable at the FFI boundary, including query-only calls.
+        return external_call["sigaction", Int32](signal, action, previous)
 
 
 comptime QuitSignalHandler = def(Int32) abi("C") thin -> None
-comptime _SA_RESTART: Int = 0x10000000
-comptime _SA_RESETHAND: Int = 0x80000000
-comptime _SIGACTION_WORDS: Int = 19  # glibc struct sigaction: 152 bytes; sa_flags at byte 136
+# libc's 64-bit sigaction layout: Darwin uses a 32-bit mask, glibc a 128-byte mask.
+comptime _SIGACTION_WORDS: Int = 2 if CompilationTarget.is_macos() else 19
+comptime _SIGACTION_FLAGS_OFFSET: Int = 12 if CompilationTarget.is_macos() else 136
+comptime _SA_RESTART: UInt32 = 0x0002 if CompilationTarget.is_macos() else 0x10000000
+comptime _SA_RESETHAND: UInt32 = 0x0004 if CompilationTarget.is_macos() else 0x80000000
 
 
 def _quit_signal_handler(signal: Int32) abi("C"):
@@ -608,7 +610,8 @@ def install_quit_signal_handlers() -> Bool:
     else:
         var action = List[Int](length=_SIGACTION_WORDS, fill=0)
         Pointer[QuitSignalHandler, origin=MutAnyOrigin](unsafe_from_address=Int(action.unsafe_ptr()))[unsafe_offset=0] = _quit_signal_handler
-        action[17] = _SA_RESTART | _SA_RESETHAND
+        var flags = action.unsafe_ptr().unsafe_bitcast[UInt32]()
+        flags[unsafe_offset=_SIGACTION_FLAGS_OFFSET // 4] = _SA_RESTART | _SA_RESETHAND
         var ok = True
         var signals = _quit_signals()
         for sig in signals:
@@ -635,6 +638,14 @@ def quit_signal_received() -> Int:
         return 0
 
 
+# Numeric values consumed by open(2) differ between Darwin and Linux.
+comptime _POSIX_O_CREAT: Int32 = 0x200 if CompilationTarget.is_macos() else 64
+comptime _POSIX_O_TRUNC: Int32 = 0x400 if CompilationTarget.is_macos() else 512
+comptime _POSIX_O_APPEND: Int32 = 8 if CompilationTarget.is_macos() else 1024
+comptime _POSIX_O_EXCL: Int32 = 0x800 if CompilationTarget.is_macos() else 128
+comptime _POSIX_AT_FDCWD: Int32 = -2 if CompilationTarget.is_macos() else -100
+
+
 def open_path_fd(var path: String, flags: Int32, mode: Int32 = 0) -> Int:
     comptime if _IS_WINDOWS:
         var write_mode = (Int(flags) & (1 | 2 | 64 | 512)) != 0
@@ -648,6 +659,9 @@ def open_path_fd(var path: String, flags: Int32, mode: Int32 = 0) -> Int:
         if fd < 0:
             _ = os_win32_close_handle(h)
         return fd
+    elif CompilationTarget.is_macos():
+        # Apple arm64 passes the optional mode on the stack.
+        return Int(external_call["open", Int32, num_fixed_args=2](path.as_c_string_span(), flags, mode))
     else:
         # openat(AT_FDCWD) also coexists with stdlib's variadic declaration of open.
         return Int(external_call["openat", Int32](Int32(-100), path.as_c_string_span(), flags, mode))
@@ -716,7 +730,7 @@ def os_pread(fd: Int, dst_ptr: Int, count: Int, offset: Int) -> Int:
 
 
 def open_write(path: String) -> Int:
-    return open_path_fd(path, Int32(1 | 64 | 512), 438)
+    return open_path_fd(path, Int32(1) | _POSIX_O_CREAT | _POSIX_O_TRUNC, 438)
 
 
 def append_bytes(path: String, mut data: List[UInt8]) -> Bool:
@@ -757,7 +771,7 @@ def append_bytes(path: String, mut data: List[UInt8]) -> Bool:
                 _ = Pointer(to=fn_close).unsafe_bitcast[CloseFn]()[unsafe_offset=0](h)
         return ok
     else:
-        var fd = open_path_fd(path, Int32(1 | 64 | 1024), 438)
+        var fd = open_path_fd(path, Int32(1) | _POSIX_O_CREAT | _POSIX_O_APPEND, 438)
         if fd < 0:
             return False
         var offset = 0
@@ -810,7 +824,7 @@ def make_dirs(path: String) -> Bool:
             var owned = String(unsafe_from_utf8=prefix)
             if owned == "/":
                 continue
-            var result = external_call["mkdirat", Int32](Int32(-100), owned.as_c_string_span(), Int32(511))
+            var result = external_call["mkdirat", Int32](_POSIX_AT_FDCWD, owned.as_c_string_span(), Int32(511))
             if result != 0:
                 if Int(last_errno()) != 17:  # EEXIST
                     return False
@@ -860,7 +874,7 @@ def remove_file(path: String) -> Bool:
 
 
 def fsync_path(path: String, directory: Bool) -> Bool:
-    """fsync(2) on a file or (O_DIRECTORY) a directory, so its entries are on disk."""
+    """`fsync`(2) on a file or (O_DIRECTORY) a directory, so its entries are on disk."""
     comptime if _IS_WINDOWS:
         if directory:
             return True  # NTFS MoveFileExW(MOVEFILE_WRITE_THROUGH) commits directory metadata atomically
@@ -991,12 +1005,12 @@ def file_mode(path: String) -> Int:
         var mode: UInt32
         comptime if CompilationTarget.is_macos():
             mode = UInt32(
-                Pointer[UInt16, ImmutAnyOrigin](
+                Pointer[UInt16, ImmAnyOrigin](
                     unsafe_from_address=Int(buf.unsafe_ptr()) + abi.stat_mode_offset
                 )[unsafe_offset=0]
             )
         else:
-            mode = Pointer[UInt32, ImmutAnyOrigin](
+            mode = Pointer[UInt32, ImmAnyOrigin](
                 unsafe_from_address=Int(buf.unsafe_ptr()) + abi.stat_mode_offset
             )[unsafe_offset=0]
         _ = len(buf)
@@ -1083,7 +1097,7 @@ def _write_synced_fd(fd: Int, mut data: List[UInt8], fault: Int, sync: Bool) -> 
 
 
 def durable_rename(source: String, destination: String, sync: Bool = True) -> Bool:
-    """rename(2), then fsync the directory: the rename is only durable once
+    """`rename`(2), then fsync the directory: the rename is only durable once
     the directory is. Source and destination share a directory."""
     if not rename_file(source, destination):
         _ = remove_file(source)
@@ -1115,7 +1129,7 @@ def write_file_durable(
         var attempt = 0
         while True:
             var stage = prefix + String(attempt) + ".tmp"
-            var fd = open_path_fd(stage, Int32(1 | 64 | 128), mode)  # O_WRONLY | O_CREAT | O_EXCL
+            var fd = open_path_fd(stage, Int32(1) | _POSIX_O_CREAT | _POSIX_O_EXCL, mode)  # O_WRONLY | O_CREAT | O_EXCL
             if fd >= 0:
                 # O_CREAT applies the umask; restore the exact bits of the file being replaced.
                 if exists and external_call["fchmod", Int32](Int32(fd), UInt32(existing_mode)) != 0:
@@ -1151,6 +1165,17 @@ def player_save_directory_for(game_id: String) -> String:
             clean.append(b)
     var name = String(unsafe_from_utf8=clean) if len(clean) > 0 else String("default")
     return player_save_directory() + "/" + name
+
+
+def close_inherited_fds():
+    """Close descriptors above stderr in a forked child before exec."""
+    comptime if CompilationTarget.is_linux():
+        if external_call["close_range", Int32](UInt32(3), UInt32(0xFFFFFFFF), UInt32(0)) == Int32(0):
+            return
+    comptime if CompilationTarget.is_linux() or CompilationTarget.is_macos():
+        var limit = external_call["getdtablesize", Int32]()
+        for fd in range(3, Int(limit)):
+            _ = external_call["close", Int32](Int32(fd))
 
 
 def close_fd(fd: Int):
@@ -1336,9 +1361,9 @@ def _win32_spawn_process_w(
         if ok == Int32(0):
             _ = len(pi)
             return (False, UInt64(0), UInt64(0), UInt32(0))
-        var h_proc = Pointer[UInt64, ImmutAnyOrigin](unsafe_from_address=Int(pi.unsafe_ptr()))[unsafe_offset=0]
-        var h_thr = Pointer[UInt64, ImmutAnyOrigin](unsafe_from_address=Int(pi.unsafe_ptr()) + 8)[unsafe_offset=0]
-        var pid = Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=Int(pi.unsafe_ptr()) + 16)[unsafe_offset=0]
+        var h_proc = Pointer[UInt64, ImmAnyOrigin](unsafe_from_address=Int(pi.unsafe_ptr()))[unsafe_offset=0]
+        var h_thr = Pointer[UInt64, ImmAnyOrigin](unsafe_from_address=Int(pi.unsafe_ptr()) + 8)[unsafe_offset=0]
+        var pid = Pointer[UInt32, ImmAnyOrigin](unsafe_from_address=Int(pi.unsafe_ptr()) + 16)[unsafe_offset=0]
         _ = len(pi)
         return (True, h_proc, h_thr, pid)
     else:
@@ -1431,7 +1456,7 @@ def _posix_open_exclusive_nofollow_mode600(path: String) -> Int32:
         comptime if CompilationTarget.is_macos():
             # Darwin: O_WRONLY(1) | O_CREAT(0x200) | O_EXCL(0x800) | O_NOFOLLOW(0x100)
             comptime _FLAGS_MAC: Int32 = 1 | 0x200 | 0x800 | 0x100
-            var fd = external_call["open", Int32](pbuf.unsafe_ptr(), _FLAGS_MAC, Int32(0o600))
+            var fd = external_call["open", Int32, num_fixed_args=2](pbuf.unsafe_ptr(), _FLAGS_MAC, Int32(0o600))
             _ = len(pbuf)
             return fd
         else:
@@ -1547,8 +1572,7 @@ def run_process_stdout_to_file(
                 _ = external_call["close", Int32](out_fd)
             if null_w_fd > Int32(2):
                 _ = external_call["close", Int32](null_w_fd)
-            comptime if CompilationTarget.is_linux():
-                _ = external_call["close_range", Int32](UInt32(3), UInt32(0xFFFFFFFF), UInt32(0))
+            close_inherited_fds()
             _ = external_call["execv", Int32](arg_buf.unsafe_ptr(), ptrs.unsafe_ptr())
             external_call["_exit", NoneType](Int32(127))
 
@@ -1704,8 +1728,7 @@ def run_process_redirected(
                             _ = external_call["close", Int32](err_null)
                 if out_fd > Int32(2):
                     _ = external_call["close", Int32](out_fd)
-            comptime if CompilationTarget.is_linux():
-                _ = external_call["close_range", Int32](UInt32(3), UInt32(0xFFFFFFFF), UInt32(0))
+            close_inherited_fds()
             _ = external_call["execv", Int32](arg_buf.unsafe_ptr(), ptrs.unsafe_ptr())
             external_call["_exit", NoneType](Int32(127))
 
@@ -2233,19 +2256,19 @@ def _fstat_regular_size(fd: Int) -> Int:
         var mode: UInt32
         comptime if CompilationTarget.is_macos():
             mode = UInt32(
-                Pointer[UInt16, ImmutAnyOrigin](
+                Pointer[UInt16, ImmAnyOrigin](
                     unsafe_from_address=Int(buf.unsafe_ptr()) + abi.stat_mode_offset
                 )[unsafe_offset=0]
             )
         else:
-            mode = Pointer[UInt32, ImmutAnyOrigin](
+            mode = Pointer[UInt32, ImmAnyOrigin](
                 unsafe_from_address=Int(buf.unsafe_ptr()) + abi.stat_mode_offset
             )[unsafe_offset=0]
         if (mode & S_IFMT) != S_IFREG:
             _ = len(buf)
             return -1
         var size = Int(
-            Pointer[Int64, origin=ImmutAnyOrigin](
+            Pointer[Int64, origin=ImmAnyOrigin](
                 unsafe_from_address=Int(buf.unsafe_ptr()) + abi.stat_size_offset
             )[unsafe_offset=0]
         )
@@ -2286,18 +2309,18 @@ def _stat_read_mode(buf: List[UInt8], abi: TargetOsAbiLayout) -> UInt32:
     """Reads `st_mode` from a `stat`/`lstat` buffer using `abi.stat_mode_offset` and target width."""
     comptime if CompilationTarget.is_macos():
         return UInt32(
-            Pointer[UInt16, ImmutAnyOrigin](
+            Pointer[UInt16, ImmAnyOrigin](
                 unsafe_from_address=Int(buf.unsafe_ptr()) + abi.stat_mode_offset
             )[unsafe_offset=0]
         )
     elif _IS_WINDOWS:
         return UInt32(
-            Pointer[UInt16, ImmutAnyOrigin](
+            Pointer[UInt16, ImmAnyOrigin](
                 unsafe_from_address=Int(buf.unsafe_ptr()) + abi.stat_mode_offset
             )[unsafe_offset=0]
         )
     else:
-        return Pointer[UInt32, ImmutAnyOrigin](
+        return Pointer[UInt32, ImmAnyOrigin](
             unsafe_from_address=Int(buf.unsafe_ptr()) + abi.stat_mode_offset
         )[unsafe_offset=0]
 
@@ -2654,9 +2677,9 @@ def file_stamp(path: String) -> Tuple[Int, Int]:
         if external_call["stat", Int32](owned.as_c_string_span(), buffer.unsafe_ptr()) != 0:
             return (-1, 0)
         var base = Int(buffer.unsafe_ptr())
-        var size = Int(Pointer[Int64, origin=ImmutAnyOrigin](unsafe_from_address=base + abi.stat_size_offset)[unsafe_offset=0])
-        var mtime_sec = Int(Pointer[Int64, origin=ImmutAnyOrigin](unsafe_from_address=base + abi.stat_mtime_sec_offset)[unsafe_offset=0])
-        var mtime_nsec = Int(Pointer[Int64, origin=ImmutAnyOrigin](unsafe_from_address=base + abi.stat_mtime_nsec_offset)[unsafe_offset=0]) if abi.stat_mtime_nsec_offset > 0 else 0
+        var size = Int(Pointer[Int64, origin=ImmAnyOrigin](unsafe_from_address=base + abi.stat_size_offset)[unsafe_offset=0])
+        var mtime_sec = Int(Pointer[Int64, origin=ImmAnyOrigin](unsafe_from_address=base + abi.stat_mtime_sec_offset)[unsafe_offset=0])
+        var mtime_nsec = Int(Pointer[Int64, origin=ImmAnyOrigin](unsafe_from_address=base + abi.stat_mtime_nsec_offset)[unsafe_offset=0]) if abi.stat_mtime_nsec_offset > 0 else 0
         var mtime = mtime_sec * 1000000000 + mtime_nsec
         _ = buffer^
         return (size, mtime)
@@ -2752,13 +2775,6 @@ struct OsDirStream(Movable):
         self.entries = entries^
         self.cursor = 0
 
-    def __moveinit__(out self, deinit existing: Self):
-        self.valid = existing.valid
-        self.entries = existing.entries^
-        self.cursor = existing.cursor
-        existing.valid = False
-        existing.cursor = 0
-
     def is_open(self) -> Bool:
         return self.valid
 
@@ -2839,11 +2855,24 @@ def read_at(path: String, offset: Int, count: Int) -> List[UInt8]:
         return data^
 
 
+def libc_errno() -> Int32:
+    """Read the calling thread's C errno immediately, using the target libc ABI."""
+    comptime if CompilationTarget.is_macos():
+        return external_call["__error", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0]
+    elif is_defined["__ANDROID__"]() or is_defined["FLINT_TARGET_ANDROID"]():
+        return external_call["__errno", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0]
+    elif CompilationTarget.is_linux():
+        return external_call["__errno_location", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0]
+    else:
+        return external_call["_errno", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0]
+
+
 def last_errno() -> Int32:
     """This thread's errno across Linux glibc, Android Bionic, macOS/iOS Darwin, and Windows UCRT."""
     comptime if CompilationTarget.is_macos():
-        return external_call["__error", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0]
+        return libc_errno()
     elif CompilationTarget.is_linux():
+        var saved_errno = libc_errno()
         var abi = current_os_abi_layout()
         if abi.errno_symbol_id == ERRNO_SYM_BIONIC:
             var libc = dl_open("libc.so")
@@ -2858,9 +2887,9 @@ def last_errno() -> Int32:
                 else:
                     _ = dl_close(libc)
             return Int32(0)
-        return external_call["__errno_location", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0]
+        return saved_errno
     else:
-        var err = external_call["_errno", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0]
+        var err = libc_errno()
         if err != Int32(0):
             return err
         return Int32(external_call["GetLastError", UInt32]())
@@ -3244,11 +3273,11 @@ def os_wait_on_address(addr: Int, compare_val: UInt32, timeout_ms: Int = -1) -> 
         return rc == 0
     else:
         # macOS/iOS fallback: check value and yield briefly if still equal.
-        var cur = Pointer[UInt32, origin=ImmutAnyOrigin](unsafe_from_address=addr)[unsafe_offset=0]
+        var cur = Pointer[UInt32, origin=ImmAnyOrigin](unsafe_from_address=addr)[unsafe_offset=0]
         if cur != compare_val:
             return True
         os_sleep_ms(1 if timeout_ms < 0 else min(1, timeout_ms))
-        return Pointer[UInt32, origin=ImmutAnyOrigin](unsafe_from_address=addr)[unsafe_offset=0] != compare_val
+        return Pointer[UInt32, origin=ImmAnyOrigin](unsafe_from_address=addr)[unsafe_offset=0] != compare_val
 
 
 def os_wake_address_single(addr: Int) -> Bool:
@@ -3518,6 +3547,31 @@ def process_peak_rss_bytes() -> UInt64:
 # D3: Non-Blocking POSIX IPv4 UDP Datagram Sockets & Deterministic Lockstep Peer
 # ==============================================================================
 
+def _darwin_arm64_fcntl(fd: Int32, cmd: Int32, arg: Int) -> Int32:
+    """Calls variadic Darwin `fcntl(fd, cmd, ...)` with 3rd arg on stack per arm64-apple-darwin ABI."""
+    comptime if CompilationTarget.is_macos() and not CompilationTarget.is_x86():
+        var lib = dl_open("/usr/lib/libSystem.B.dylib")
+        if lib == 0:
+            return -1
+        var fn_addr = dl_sym(lib, "fcntl")
+        if fn_addr == 0:
+            _ = dl_close(lib)
+            return -1
+        var res = inlined_assembly[
+            "mov x0, $1\nmov x1, $2\nsub sp, sp, #16\nstr $3, [sp]\nblr $4\nadd sp, sp, #16\nmov $0, x0",
+            Int64,
+            constraints="=&r,r,r,r,r,~{x0},~{x1},~{x2},~{x3},~{x4},~{x5},~{x6},~{x7},~{x8},~{x9},~{x10},~{x11},~{x12},~{x13},~{x14},~{x15},~{x16},~{x17},~{lr},~{memory},~{cc}",
+            has_side_effect=True,
+        ](Int64(fd), Int64(cmd), Int64(arg), fn_addr)
+        _ = dl_close(lib)
+        return Int32(res)
+    else:
+        _ = fd
+        _ = cmd
+        _ = arg
+        return -1
+
+
 comptime _AF_INET: Int32 = 2
 comptime _SOCK_DGRAM_NONBLOCK: Int32 = 2 | 2048  # SOCK_DGRAM (2) | SOCK_NONBLOCK (04000)
 
@@ -3525,8 +3579,11 @@ comptime _SOCK_DGRAM_NONBLOCK: Int32 = 2 | 2048  # SOCK_DGRAM (2) | SOCK_NONBLOC
 def _fill_sockaddr_in(mut addr: List[UInt8], ip_a: Int, ip_b: Int, ip_c: Int, ip_d: Int, port: Int):
     for i in range(16):
         addr[i] = 0
-    addr[0] = UInt8(_AF_INET & 255)
-    addr[1] = UInt8((_AF_INET >> 8) & 255)
+    comptime if CompilationTarget.is_macos():
+        addr[0] = 16  # sin_len
+        addr[1] = UInt8(_AF_INET)
+    else:
+        addr[0] = UInt8(_AF_INET)
     addr[2] = UInt8((port >> 8) & 255)
     addr[3] = UInt8(port & 255)
     addr[4] = UInt8(ip_a & 255)
@@ -3543,11 +3600,24 @@ def udp_open_nonblocking(bind_port: Int = 0, loopback_only: Bool = False) -> Tup
         _ = loopback_only
         return (-1, 0)
     else:
-        var fd = Int(external_call["socket", Int32](_AF_INET, _SOCK_DGRAM_NONBLOCK, Int32(0)))
+        comptime socket_type: Int32 = 2 if CompilationTarget.is_macos() else _SOCK_DGRAM_NONBLOCK
+        var fd = Int(external_call["socket", Int32](_AF_INET, socket_type, Int32(0)))
         if fd < 0:
             return (-1, 0)
+        comptime if CompilationTarget.is_macos():
+            # Set O_NONBLOCK on the newly opened descriptor (Darwin has no SOCK_NONBLOCK).
+            var rc: Int32
+            comptime if CompilationTarget.is_x86():
+                rc = external_call["fcntl", Int32](Int32(fd), Int32(4), Int32(4))
+            else:
+                rc = _darwin_arm64_fcntl(Int32(fd), 4, 4)
+            if rc < 0:
+                close_fd(fd)
+                return (-1, 0)
+        comptime sol_socket: Int32 = 0xffff if CompilationTarget.is_macos() else 1
+        comptime so_reuseaddr: Int32 = 4 if CompilationTarget.is_macos() else 2
         var opt_buf = List[Int32](length=1, fill=1)
-        _ = external_call["setsockopt", Int32](Int32(fd), Int32(1), Int32(2), opt_buf.unsafe_ptr(), UInt32(4))
+        _ = external_call["setsockopt", Int32](Int32(fd), sol_socket, so_reuseaddr, opt_buf.unsafe_ptr(), UInt32(4))
         _ = len(opt_buf)
         var addr = List[UInt8](length=16, fill=0)
         if loopback_only:
@@ -3589,7 +3659,7 @@ def udp_send_ipv4(fd: Int, ip_a: Int, ip_b: Int, ip_c: Int, ip_d: Int, port: Int
                 Int32(fd),
                 payload.unsafe_ptr(),
                 Int64(n_bytes),
-                Int32(0x4000),  # MSG_NOSIGNAL
+                Int32(0x80000 if CompilationTarget.is_macos() else 0x4000),  # MSG_NOSIGNAL
                 addr.unsafe_ptr(),
                 UInt32(16),
             )
@@ -3614,7 +3684,7 @@ def udp_recv_nonblocking(fd: Int, max_bytes: Int = 512) -> List[UInt8]:
                 Int32(fd),
                 buf.unsafe_ptr(),
                 Int64(max_bytes),
-                Int32(0x40),  # MSG_DONTWAIT
+                Int32(0x80 if CompilationTarget.is_macos() else 0x40),  # MSG_DONTWAIT
                 src_addr.unsafe_ptr(),
                 addr_len_buf.unsafe_ptr(),
             )
@@ -3678,24 +3748,6 @@ struct LockstepPeer(Movable):
         self.local_ticks = List[Int]()
         self.local_hashes = List[UInt64]()
         self.remote_frames = List[LockstepFrame]()
-
-    def __moveinit__(out self, deinit existing: Self):
-        self.fd = existing.fd
-        self.local_port = existing.local_port
-        self.peer_ip_a = existing.peer_ip_a
-        self.peer_ip_b = existing.peer_ip_b
-        self.peer_ip_c = existing.peer_ip_c
-        self.peer_ip_d = existing.peer_ip_d
-        self.peer_port = existing.peer_port
-        self.packets_sent = existing.packets_sent
-        self.packets_received = existing.packets_received
-        self.desync_detected = existing.desync_detected
-        self.desync_tick = existing.desync_tick
-        self.local_ticks = existing.local_ticks^
-        self.local_hashes = existing.local_hashes^
-        self.remote_frames = existing.remote_frames^
-        existing.fd = -1
-        existing.local_port = 0
 
     def __deinit__(deinit self):
         self.close()
@@ -3862,20 +3914,6 @@ struct LinuxGamepad(Movable):
         self.buttons = List[Bool](length=GAMEPAD_MAX_BUTTONS, fill=False)
         self.prev_buttons = List[Bool](length=GAMEPAD_MAX_BUTTONS, fill=False)
         self.events_processed = 0
-
-    def __moveinit__(out self, deinit existing: Self):
-        self.fd = existing.fd
-        self.device_index = existing.device_index
-        self.connected = existing.connected
-        self.deadzone = existing.deadzone
-        self.curve_power = existing.curve_power
-        self.axes = existing.axes^
-        self.buttons = existing.buttons^
-        self.prev_buttons = existing.prev_buttons^
-        self.events_processed = existing.events_processed
-        existing.fd = -1
-        existing.device_index = -1
-        existing.connected = False
 
     def __deinit__(deinit self):
         self.close()
@@ -4056,24 +4094,6 @@ struct RollbackPeer(Movable):
         self.rollback_from_tick = -1
         self.desync_detected = False
         self.desync_tick = -1
-
-    def __moveinit__(out self, deinit existing: Self):
-        self.fd = existing.fd
-        self.local_port = existing.local_port
-        self.local_slot = existing.local_slot
-        self.player_count = existing.player_count
-        self.endpoints = existing.endpoints^
-        self.history = existing.history^
-        self.last_confirmed_input = existing.last_confirmed_input^
-        self.snapshots = existing.snapshots^
-        self.packets_sent = existing.packets_sent
-        self.packets_received = existing.packets_received
-        self.rollbacks_triggered = existing.rollbacks_triggered
-        self.rollback_from_tick = existing.rollback_from_tick
-        self.desync_detected = existing.desync_detected
-        self.desync_tick = existing.desync_tick
-        existing.fd = -1
-        existing.local_port = 0
 
     def __deinit__(deinit self):
         self.close()

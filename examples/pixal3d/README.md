@@ -1,6 +1,6 @@
 # Pixal3D in Flint
 
-Flint generates a static PBR GLB from one alpha-cutout PNG. The Mojo runtime uses the single-view structure, low-resolution shape, high-resolution shape, and texture checkpoints from Tencent ARC. DINOv3 and Neighborhood Attention Filtering supply camera-aligned features. All four flow stages and both sparse decoders run locally. The GPU kernels require an NVIDIA GPU with BF16 tensor cores. The reference run used a GB10 with 121 GiB of unified memory.
+Flint generates a static PBR GLB from one alpha-cutout PNG. The Mojo runtime uses the single-view structure, low-resolution shape, high-resolution shape, and texture checkpoints from Tencent ARC. DINOv3 and Neighborhood Attention Filtering supply camera-aligned features. All four flow stages and both sparse decoders run locally. The GPU paths use MAX Mojo with FP16/BF16 storage and FP32 accumulation. The reference run used a GB10 with 121 GiB of unified memory.
 
 ## Prepare the weights
 

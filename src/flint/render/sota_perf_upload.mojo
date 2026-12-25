@@ -383,13 +383,13 @@ def _clusterize_indices_flat(mesh: NativeMesh) -> List[Int]:
 
 
 def _prep_worker(ctx_addr: Int, job: Int):
-    var c = Pointer[_PrepCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)
-    var model = Pointer[NativeModel, ImmutAnyOrigin](unsafe_from_address=c[].model)
-    var kinds = Pointer[List[Int], ImmutAnyOrigin](unsafe_from_address=c[].kinds)
-    var items = Pointer[List[Int], ImmutAnyOrigin](unsafe_from_address=c[].items)
+    var c = Pointer[_PrepCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)
+    var model = Pointer[NativeModel, ImmAnyOrigin](unsafe_from_address=c[].model)
+    var kinds = Pointer[List[Int], ImmAnyOrigin](unsafe_from_address=c[].kinds)
+    var items = Pointer[List[Int], ImmAnyOrigin](unsafe_from_address=c[].items)
     var prep = Pointer[SotaPreparedModel, MutAnyOrigin](unsafe_from_address=c[].prep)
     var hits = Pointer[List[Int], MutAnyOrigin](unsafe_from_address=c[].hits)
-    var cache_dir = Pointer[String, ImmutAnyOrigin](unsafe_from_address=c[].cache_dir)
+    var cache_dir = Pointer[String, ImmAnyOrigin](unsafe_from_address=c[].cache_dir)
     var k = kinds[][job]
     var i = items[][job]
     if k == SOTA_PREP_DAG:
@@ -434,7 +434,7 @@ def sota_upload_worker_count() -> Int:
 
 
 def sota_upload_parallel_enabled() -> Bool:
-    """cvar `r.sota_perf.parallel_upload` (`FLINT_SOTA_PARALLEL_UPLOAD=0` turns the prepass off)."""
+    """`cvar` `r.sota_perf.parallel_upload` (`FLINT_SOTA_PARALLEL_UPLOAD=0` turns the prepass off)."""
     return env_now("FLINT_SOTA_PARALLEL_UPLOAD") != "0"
 
 

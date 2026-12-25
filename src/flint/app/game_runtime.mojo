@@ -712,9 +712,9 @@ def _consume_lifecycle_transition(
     lc: LifecycleEvent,
     mut st: GamePresentStateResource,
     mut renderer: ScalableRenderer,
-    audio_opt: Optional[Pointer[AudioServer, ImmutAnyOrigin]],
+    audio_opt: Optional[Pointer[AudioServer, ImmAnyOrigin]],
 ):
-    """Backward-compatible overload for callers passing `Optional[Pointer[AudioServer, ImmutAnyOrigin]]`."""
+    """Backward-compatible overload for callers passing `Optional[Pointer[AudioServer, ImmAnyOrigin]]`."""
     var mut_opt = Optional[Pointer[AudioServer, MutAnyOrigin]](None)
     if audio_opt:
         mut_opt = Pointer[AudioServer, MutAnyOrigin](unsafe_from_address=Int(audio_opt.value()))
@@ -1084,8 +1084,8 @@ def sync_renderer_cvars(
         st.applied_ssr = ssr_on
         if renderer.uses_vulkan():
             ref gpu = renderer.gpu_slot[0]
-            gpu.enable_rt_reflections = ssr_on
-            gpu.enable_spec_reblur = ssr_on
+            gpu.enable_rt_reflections = ssr_on and gpu.vk.has_ray_query
+            gpu.enable_spec_reblur = gpu.enable_rt_reflections
     var h_gi = cvars.find_handle("r.gi_bounces")
     if h_gi.valid():
         var bounces = max(0, min(4, cvars.get_int(h_gi)))
@@ -1096,10 +1096,10 @@ def sync_renderer_cvars(
         if renderer.uses_vulkan():
             ref gpu = renderer.gpu_slot[0]
             gpu.gi_bounces = bounces
-            gpu.enable_rt_gi = bounces > 0
-            gpu.enable_restir_gi = bounces > 0
+            gpu.enable_rt_gi = bounces > 0 and gpu.vk.has_ray_query
+            gpu.enable_restir_gi = gpu.enable_rt_gi
         if rw_opt:
-            rw_opt.value()[unsafe_offset=0].enable_restir_gi = bounces > 0
+            rw_opt.value()[unsafe_offset=0].enable_restir_gi = bounces > 0 and renderer.uses_vulkan() and renderer.gpu_slot[0].vk.has_ray_query
     var h_an = cvars.find_handle("r.anisotropy")
     if h_an.valid():
         var want_aniso = max(1, min(16, cvars.get_int(h_an)))

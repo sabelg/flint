@@ -159,7 +159,7 @@ def parse_model_recipe(source: String) raises -> ModelRecipe:
     for raw in source.split("\n"):
         line_no += 1
         var line = String(raw)
-        var comment = line.find("#")
+        var comment = line.find("#").or_else(-1)
         if comment >= 0:
             line = String(raw[byte=0:comment])
         var words = List[String]()
@@ -170,7 +170,7 @@ def parse_model_recipe(source: String) raises -> ModelRecipe:
                 if words[0] == "param":
                     if len(words) < 4 or words[2] != "=":
                         raise Error("param NAME = EXPR")
-                    var eq = line.find("=")
+                    var eq = line.find("=").or_else(-1)
                     var expr = String(line[byte=eq + 1:line.byte_length()])
                     recipe.set_param(words[1], expr)
                 else:

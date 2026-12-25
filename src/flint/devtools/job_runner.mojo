@@ -12,6 +12,7 @@ from std.sys.info import CompilationTarget
 from std.time import perf_counter_ns
 from flint.devtools.problems import DIAG_SRC_BUILD, Diagnostic, parse_compiler_output
 from flint.platform.os import (
+    set_signal_action,
     OsBackgroundJob,
     _current_process_id,
     close_fd,
@@ -85,7 +86,7 @@ def child_exec_prelude(p: ChildExecPrelude, new_group: Bool = True):
         _ = external_call["prctl", Int32](_PR_SET_PDEATHSIG, UInt64(9), UInt64(0), UInt64(0), UInt64(0))
         if external_call["getppid", Int32]() != p.parent_pid:
             external_call["_exit", NoneType](Int32(127))  # parent already gone: PDEATHSIG would never fire
-        _ = external_call["sigaction", Int32](_SIGPIPE, p.sigdfl.unsafe_ptr(), p.sigold.unsafe_ptr())
+        _ = set_signal_action(_SIGPIPE, Int(p.sigdfl.unsafe_ptr()), Int(p.sigold.unsafe_ptr()))
 
 
 def signal_process_group(pid: Int32, sig: Int32):
@@ -511,14 +512,22 @@ struct JobRunner(Movable):
         return True
 
     def prune_finished(mut self, keep: Int = MAX_FINISHED_JOBS):
-        """Bounds the job list: keeps the `keep` newest finished jobs, every running or still reaping
-        one, and `last_completed_id` (for `latest_diagnostics`)."""
-        var finished = 0
+        """Keep active and reaping jobs plus up to `keep` finished jobs, including the
+        latest completion for diagnostics. A zero limit still preserves that completion."""
+        if len(self.jobs) <= keep:
+            return
+        # Jobs are stored in launch order. The last one to finish might be
+        # older than every other retained job, so reserve its slot first.
+        var latest = self.find_index(self.last_completed_id)
+        var remaining = keep
+        if latest >= 0 and self.jobs[latest].is_finished() and not self.jobs[latest].is_reaping():
+            remaining -= 1
         var i = len(self.jobs) - 1
         while i >= 0:
-            if self.jobs[i].is_finished() and not self.jobs[i].is_reaping():
-                finished += 1
-                if finished > keep and self.jobs[i].id != self.last_completed_id:
+            if i != latest and self.jobs[i].is_finished() and not self.jobs[i].is_reaping():
+                if remaining > 0:
+                    remaining -= 1
+                else:
                     _ = self.jobs.pop(i)
             i -= 1
 

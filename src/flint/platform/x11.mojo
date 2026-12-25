@@ -5,6 +5,7 @@ Speaks the binary X11R6 protocol directly to `/tmp/.X11-unix/X<N>` using standar
 GLX, or C/C++ wrapper libraries are linked.
 """
 from std.ffi import external_call
+from std.sys.info import CompilationTarget
 from flint.platform.input import InputState, layout_shortcut_code
 from flint.platform.traits import WindowBackend
 from flint.platform.evdev import EvdevHub
@@ -12,7 +13,11 @@ from flint.platform.dynlib import dl_open, dl_sym, dl_close
 from flint.platform.vulkan import VulkanGpu, SwapchainHandle
 from flint.platform.xkb import x11_keysym_to_codepoint
 from flint.core.utf8 import encode_codepoint
-from flint.platform.os import env_value, env_now, env_flag, read_bytes, close_fd, get_time
+from flint.platform.os import libc_errno, env_value, env_now, env_flag, read_bytes, close_fd, get_time
+
+comptime _MSG_NOSIGNAL: Int32 = 0x80000 if CompilationTarget.is_macos() else 0x4000
+comptime _MSG_DONTWAIT: Int32 = 0x80 if CompilationTarget.is_macos() else 0x40
+comptime _EAGAIN: Int = 35 if CompilationTarget.is_macos() else 11
 
 comptime X11_RELEASE_HELD: Int = -1
 comptime X11_ATOM_RESOURCE_MANAGER: Int = 23  # predefined XA_RESOURCE_MANAGER
@@ -713,122 +718,6 @@ struct X11Window(WindowBackend):
         self.window_x = 0
         self.window_y = 0
 
-    def __moveinit__(out self, deinit existing: Self):
-        self.fd = existing.fd
-        self.width = existing.width
-        self.height = existing.height
-        self.logical_width = existing.logical_width
-        self.logical_height = existing.logical_height
-        self.close_requested = existing.close_requested
-        self.focused = existing.focused
-        self.fullscreen = existing.fullscreen
-        self.pointer_locked = existing.pointer_locked
-        self.rid_base = existing.rid_base
-        self.rid_mask = existing.rid_mask
-        self.next_rid = existing.next_rid
-        self.req_seq = existing.req_seq
-        self.root_window = existing.root_window
-        self.root_visual = existing.root_visual
-        self.root_depth = existing.root_depth
-        self.black_pixel = existing.black_pixel
-        self.screen_width = existing.screen_width
-        self.screen_height = existing.screen_height
-        self.max_req_words = existing.max_req_words
-        self.window_id = existing.window_id
-        self.gc_id = existing.gc_id
-        self.wm_protocols = existing.wm_protocols
-        self.wm_delete_window = existing.wm_delete_window
-        self.net_wm_state = existing.net_wm_state
-        self.net_wm_state_fullscreen = existing.net_wm_state_fullscreen
-        self.incoming = existing.incoming^
-        self.band_buf = existing.band_buf^
-        self.scaled_buf = existing.scaled_buf^
-        self.x_map = existing.x_map^
-        self.x_map_src = existing.x_map_src
-        self.x_map_dst = existing.x_map_dst
-        self.last_present_at = existing.last_present_at
-        self.uncapped = existing.uncapped
-        self.last_error = existing.last_error^
-        self.pending_mouse_x = existing.pending_mouse_x
-        self.pending_mouse_y = existing.pending_mouse_y
-        self.has_pending_mouse = existing.has_pending_mouse
-        self.last_mouse_x = existing.last_mouse_x
-        self.last_mouse_y = existing.last_mouse_y
-        self.has_last_mouse = existing.has_last_mouse
-        self.pending_rel_x = existing.pending_rel_x
-        self.pending_rel_y = existing.pending_rel_y
-        self.pending_buttons = existing.pending_buttons^
-        self.pending_button_down = existing.pending_button_down^
-        self.pending_wheel = existing.pending_wheel
-        self.pending_keys = existing.pending_keys^
-        self.pending_key_down = existing.pending_key_down^
-        self.shm_available = existing.shm_available
-        self.shm_disabled = existing.shm_disabled
-        self.shm_opcode = existing.shm_opcode
-        self.shm_first_event = existing.shm_first_event
-        self.shm_id = existing.shm_id
-        self.shm_addr = existing.shm_addr
-        self.shm_size = existing.shm_size
-        self.shm_seg = existing.shm_seg
-        self.shm_w = existing.shm_w
-        self.shm_h = existing.shm_h
-        self.shm_slot = existing.shm_slot
-        self.shm_busy0 = existing.shm_busy0
-        self.shm_busy1 = existing.shm_busy1
-        self.xi_opcode = existing.xi_opcode
-        self.xi_raw_active = existing.xi_raw_active
-        self.blank_pixmap = existing.blank_pixmap
-        self.blank_cursor = existing.blank_cursor
-        self.min_keycode = existing.min_keycode
-        self.max_keycode = existing.max_keycode
-        self.keysyms_per_keycode = existing.keysyms_per_keycode
-        self.keymap = existing.keymap^
-        self.pending_text_utf8 = existing.pending_text_utf8^
-        self.atom_clipboard = existing.atom_clipboard
-        self.atom_utf8_string = existing.atom_utf8_string
-        self.atom_targets = existing.atom_targets
-        self.atom_flint_clip = existing.atom_flint_clip
-        self.atom_incr = existing.atom_incr
-        self.clipboard_text = existing.clipboard_text^
-        self.clipboard_owned = existing.clipboard_owned
-        self.selection_notify_arrived = existing.selection_notify_arrived
-        self.selection_notify_prop = existing.selection_notify_prop
-        self.xcb_lib = existing.xcb_lib
-        self.xcb_conn = existing.xcb_conn
-        self.xcb_disconnect = existing.xcb_disconnect
-        self.gpu_swapchain = existing.gpu_swapchain
-        self.evdev = existing.evdev^
-        self.pointer_presence = existing.pointer_presence
-        self.layout_dirty = existing.layout_dirty
-        self.screen_width_mm = existing.screen_width_mm
-        self.screen_height_mm = existing.screen_height_mm
-        self.dpi = existing.dpi
-        self.dpi_scale = existing.dpi_scale
-        self.dpi_source = existing.dpi_source^
-        self.resources_dirty = existing.resources_dirty
-        self.randr_available = existing.randr_available
-        self.randr_opcode = existing.randr_opcode
-        self.randr_first_event = existing.randr_first_event
-        self.randr_dirty = existing.randr_dirty
-        self.randr_modes = existing.randr_modes^
-        self.randr_outputs = existing.randr_outputs^
-        self.refresh_hz = existing.refresh_hz
-        self.window_x = existing.window_x
-        self.window_y = existing.window_y
-        existing.fd = -1
-        existing.window_id = 0
-        existing.gc_id = 0
-        existing.shm_id = -1
-        existing.shm_addr = 0
-        existing.shm_size = 0
-        existing.shm_seg = 0
-        existing.blank_pixmap = 0
-        existing.blank_cursor = 0
-        existing.xcb_lib = 0
-        existing.xcb_conn = 0
-        existing.xcb_disconnect = 0
-        existing.gpu_swapchain = 0
-
     def __deinit__(deinit self):
         self.close()
 
@@ -860,18 +749,17 @@ struct X11Window(WindowBackend):
                     Int32(self.fd),
                     ptr,
                     Int64(length - offset),
-                    Int32(0x4000),  # MSG_NOSIGNAL
+                    _MSG_NOSIGNAL,
                 )
             )
             if count > 0:
                 offset += count
                 continue
             if count < 0:
-                var err_ptr = external_call["__errno_location", Pointer[Int32, origin=MutAnyOrigin]]()
-                var err = Int(err_ptr[unsafe_offset=0])
+                var err = Int(libc_errno())
                 if err == 4:  # EINTR
                     continue
-                if err == 11:  # EAGAIN / EWOULDBLOCK
+                if err == _EAGAIN:
                     _ = self.wait_io(4, 50)
                     continue
             self.close_requested = True
@@ -935,9 +823,8 @@ struct X11Window(WindowBackend):
                     self.incoming.append(tmp[i])
                 continue
             if n < 0:
-                var err_ptr = external_call["__errno_location", Pointer[Int32, origin=MutAnyOrigin]]()
-                var err = Int(err_ptr[unsafe_offset=0])
-                if err == 4 or err == 11:
+                var err = Int(libc_errno())
+                if err == 4 or err == _EAGAIN:
                     continue
             if n == 0:
                 self.close_requested = True
@@ -1471,7 +1358,7 @@ struct X11Window(WindowBackend):
                     Int32(self.fd),
                     buffer.unsafe_ptr(),
                     Int64(len(buffer)),
-                    Int32(64),  # MSG_DONTWAIT
+                    _MSG_DONTWAIT,
                 )
             )
             if count > 0:

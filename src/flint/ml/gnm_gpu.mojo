@@ -345,7 +345,7 @@ def _gnm_basis_adjoint_kernel(
 
 
 def _upload_f32(
-    ctx: DeviceContext, src: List[Float32]
+    ctx: DeviceContext[], src: List[Float32]
 ) raises -> DeviceBuffer[DType.float32]:
     var n = len(src)
     var alloc_n = n if n > 0 else 1
@@ -363,7 +363,7 @@ def _upload_f32(
 
 
 def _upload_i32(
-    ctx: DeviceContext, src: List[Int32]
+    ctx: DeviceContext[], src: List[Int32]
 ) raises -> DeviceBuffer[DType.int32]:
     var n = len(src)
     var alloc_n = n if n > 0 else 1
@@ -383,7 +383,7 @@ def _upload_i32(
 struct GnmGpuBackend(Movable):
     """Persistent MAX GPU executor with resident GNM model buffers & batched workspaces."""
 
-    var ctx: DeviceContext
+    var ctx: DeviceContext[]
     var num_vertices: Int
     var id_dim: Int
     var expr_dim: Int
@@ -420,7 +420,7 @@ struct GnmGpuBackend(Movable):
 
     def __init__(
         out self,
-        ctx: DeviceContext,
+        ctx: DeviceContext[],
         num_vertices: Int,
         id_dim: Int,
         expr_dim: Int,

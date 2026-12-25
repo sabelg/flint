@@ -172,7 +172,7 @@ struct _PbrWeatherCtx(Movable):
 
 
 def _pbr_weather_row_worker(ctx_addr: Int, y: Int):
-    var ctx = Pointer[_PbrWeatherCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)
+    var ctx = Pointer[_PbrWeatherCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)
     var w = ctx[].w
     var h = ctx[].h
     var w_wear = ctx[].w_wear
@@ -183,10 +183,10 @@ def _pbr_weather_row_worker(ctx_addr: Int, y: Int):
     var w_dust = ctx[].w_dust
     var seed = ctx[].seed
 
-    var src_alb = Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=ctx[].src_albedo)
-    var src_h = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=ctx[].src_heights)
-    var src_orm = Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=ctx[].src_orm)
-    var src_aux = Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=ctx[].src_aux)
+    var src_alb = Pointer[UInt32, ImmAnyOrigin](unsafe_from_address=ctx[].src_albedo)
+    var src_h = Pointer[Float32, ImmAnyOrigin](unsafe_from_address=ctx[].src_heights)
+    var src_orm = Pointer[UInt32, ImmAnyOrigin](unsafe_from_address=ctx[].src_orm)
+    var src_aux = Pointer[UInt32, ImmAnyOrigin](unsafe_from_address=ctx[].src_aux)
 
     var out_alb = Pointer[UInt32, MutAnyOrigin](unsafe_from_address=ctx[].out_albedo)
     var out_ah = Pointer[Float32, MutAnyOrigin](unsafe_from_address=ctx[].out_albedo_heights)

@@ -290,7 +290,7 @@ struct UltraTexVAE(Movable):
     var host_stalls: Int
 
     def __init__(out self, base_path: String, decoder_path: String, use_gpu: Bool = False) raises:
-        """`use_gpu` (or FLINT_ULTRATEX_GPU=1) runs the convolutions and attention on an NVIDIA GPU."""
+        """`use_gpu` (or FLINT_ULTRATEX_GPU=1) runs the convolutions and attention on a MAX accelerator."""
         self = Self(
             SafeTensorWeights(base_path, 1 << 30),
             SafeTensorWeights(decoder_path, 1 << 30),
@@ -318,8 +318,7 @@ struct UltraTexVAE(Movable):
         self.host_stalls = 0
         if use_gpu:
             var device = UltraTexVaeGpu()
-            if device.ctx.target.is_nvidia_gpu():
-                self.gpu.append(device^)
+            self.gpu.append(device^)
         self.pool = JobPool()
         _ = self.pool.start(default_worker_count())
 

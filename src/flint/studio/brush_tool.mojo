@@ -356,7 +356,7 @@ struct BrushToolState(Movable, Resource):
 
     def ensure_persistent_gpu_sdf(
         mut self,
-        ctx: DeviceContext,
+        ctx: DeviceContext[],
         bmin: Vec3,
         bmax: Vec3,
         vk_opt: Optional[Pointer[VulkanGpu, MutAnyOrigin]] = None,
@@ -404,7 +404,7 @@ struct BrushToolState(Movable, Resource):
 
     def apply_persistent_gpu_sdf_strokes(
         mut self,
-        ctx: DeviceContext,
+        ctx: DeviceContext[],
         start_op_idx: Int,
         bmin: Vec3,
         bmax: Vec3,

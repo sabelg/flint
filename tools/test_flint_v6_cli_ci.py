@@ -28,6 +28,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -41,6 +42,19 @@ import gen_sketch_bridge
 
 
 class TestFlintV6ImportGraphAndCiPlan(unittest.TestCase):
+    def test_package_cache_tracks_native_wasm_worklet(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            audio = root / "src" / "flint" / "audio"
+            audio.mkdir(parents=True)
+            worklet = audio / "wasm_worklet.mojo"
+            worklet.write_text("comptime FRAMES = 128\n")
+            before = flint_import_graph.compute_layer_closures_batch(root, ["audio"])["audio"]
+            worklet.write_text("comptime FRAMES = 256\n")
+            after = flint_import_graph.compute_layer_closures_batch(root, ["audio"])["audio"]
+            self.assertNotEqual(before["exact_source_sha256"], after["exact_source_sha256"])
+            self.assertNotEqual(before["source_sha256"], after["source_sha256"])
+
     def test_package_import_root_matches_shell(self):
         with tempfile.TemporaryDirectory(prefix="flint-pkg-root-") as tmp:
             root = Path(tmp)
@@ -125,6 +139,36 @@ class TestFlintV6ImportGraphAndCiPlan(unittest.TestCase):
             fresh5, _, trigger5 = flint_import_graph.check_binary_fresh(entry, out_bin, [src], root=base)
             self.assertFalse(fresh5, "SHA-256 manifest MUST detect content change even with older mtime")
             self.assertEqual(trigger5, dep_b.resolve())
+
+    def test_studio_cache_requires_matching_linked_revision(self):
+        with tempfile.TemporaryDirectory(prefix="flint-studio-pin-") as tmp:
+            root = Path(tmp)
+            entry = root / "examples" / "studio" / "main.mojo"
+            entry.parent.mkdir(parents=True)
+            entry.write_text("def main(): pass\n", encoding="utf-8")
+            binary = root / "flint-studio"
+            binary.write_bytes(b"fixture")
+            includes = [entry.parent]
+
+            def fresh():
+                return flint_import_graph.check_binary_fresh(entry, binary, includes, root=root)[0]
+
+            with mock.patch.object(flint_import_graph, "_studio_revision", return_value="abc12345"):
+                self.assertFalse(fresh(), "a recent mtime does not verify a Studio pin")
+                flint_import_graph.write_hash_manifest(entry, binary, includes, root=root)
+                self.assertFalse(fresh(), "rewriting a manifest cannot establish the linked revision")
+                flint_import_graph.write_hash_manifest(
+                    entry, binary, includes, root=root, linked_commit="f00f00f0"
+                )
+                self.assertFalse(fresh(), "unchanged sources from a different revision")
+                manifest = flint_import_graph.write_hash_manifest(
+                    entry, binary, includes, root=root, linked_commit="abc12345"
+                )
+                self.assertTrue(fresh())
+                saved = json.loads(manifest.read_text(encoding="utf-8"))
+                del saved["studio_commit"]
+                manifest.write_text(json.dumps(saved), encoding="utf-8")
+                self.assertFalse(fresh(), "legacy manifest without a Studio pin")
 
     def test_ci_plan_narrow_impact_and_budget(self):
         plan = flint_import_graph.compute_ci_plan(
@@ -216,6 +260,22 @@ class TestFlintV6PublishAndTemplates(unittest.TestCase):
                 rep = flint_cli.publish_project(target, project_dir=proj, out_dir=base / f"dry-{target}", dry_run=True)
                 self.assertTrue(rep["ok"])
                 self.assertFalse(rep["manifest"]["binary_staged"])
+
+    def test_macos_publish_compiles_game_and_gameplay_for_metal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            proj = base / "demo-game"
+            flint_cli.scaffold_project(proj, template="studio-game", sdk_root=ROOT)
+            with mock.patch.object(sys, "platform", "darwin"), mock.patch.object(
+                flint_cli.platform, "machine", return_value="arm64"
+            ):
+                result = flint_cli.publish_project(
+                    "macos", project_dir=proj, out_dir=base / "out", dry_run=True, root=ROOT
+                )
+            builds = [cmd for cmd in result["commands"] if cmd[1:2] == ["build"]]
+            self.assertEqual(len(builds), 2)
+            for cmd in builds:
+                self.assertEqual(cmd[cmd.index("--target-accelerator") + 1], "apple-m1")
 
     def test_publish_native_linux_routes_through_flint_sh_package(self):
         with tempfile.TemporaryDirectory(prefix="flint-pub-route-") as tmp:
@@ -356,7 +416,7 @@ class TestFlintV6PublishAndTemplates(unittest.TestCase):
         doc = subprocess.run(["bash", str(TOOLS / "flint.sh"), "doctor"], cwd=str(ROOT), capture_output=True, text=True, check=False)
         self.assertEqual(doc.returncode, 0, doc.stderr)
         self.assertIn("FLINT ENGINE ENVIRONMENT DOCTOR", doc.stdout)
-        self.assertIn("[OK]   Mojo 1.2 toolchain", doc.stdout)
+        self.assertIn("[OK]   Mojo 1.3 toolchain", doc.stdout)
 
     def test_flint_fuzz_cli_dry_run_and_qualify_flip_pair(self):
         proc = subprocess.run(
@@ -511,7 +571,7 @@ class TestFlintV6PublishAndTemplates(unittest.TestCase):
         pixi_toml = (ROOT / "pixi.toml").read_text(encoding="utf-8")
         self.assertIn("osx-arm64", pixi_toml)
         ci_yml = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-        self.assertIn("runs-on: macos-14", ci_yml)
+        self.assertIn("runs-on: macos-15", ci_yml)
         self.assertIn("runs-on: windows-latest", ci_yml)
         self.assertNotIn("skipped Mojo compile step", ci_yml)
         self.assertIn("refusing silent skip", ci_yml)
@@ -709,12 +769,21 @@ class TestFlintV6PublishAndTemplates(unittest.TestCase):
             sg_res = subprocess.run(
                 [sys.executable, str(TOOLS / "flint_cli.py"), "run", "--fast", "--project", str(studio_proj), "--", "--headless-smoke"],
                 cwd=str(ROOT),
-                env=mp_env,
+                env=dict(mp_env, XDG_STATE_HOME=str(base / "studio-state")),
                 capture_output=True,
                 text=True,
                 check=False,
             )
-            self.assertEqual(sg_res.returncode, 0, f"studio-game compile+smoke failed:\n{sg_res.stdout}\n{sg_res.stderr}")
+            if sg_res.returncode:
+                diagnostics = sg_res.stdout + "\n" + sg_res.stderr
+                for report in (base / "studio-state").glob("*/crashes/*/crash.txt"):
+                    trace = subprocess.run(
+                        [sys.executable, str(TOOLS / "flint_cli.py"), "crash", "symbolize",
+                         str(report), "--binary", str(studio_proj / "build/smoke-studio-game")],
+                        capture_output=True, text=True, check=False,
+                    )
+                    diagnostics += "\n" + trace.stdout + trace.stderr
+                self.fail(f"studio-game compile+smoke failed ({sg_res.returncode}):\n{diagnostics}")
 
     def test_v10_unified_multi_os_shipping_incremental_engine_so_and_ci_parity(self):
         # 1. `engine-so` registered in COMMAND_REGISTRY & delegated to tools/flint.sh
@@ -773,6 +842,24 @@ class TestFlintV6PublishAndTemplates(unittest.TestCase):
         self.assertIn("flint_speech_cancel", js_src)
         self.assertIn("window.speechSynthesis", js_src)
 
+    def test_studio_shards_partition_the_full_suite(self):
+        def suites(**env):
+            result = subprocess.run(
+                ["bash", "tools/ci.sh", "--list"], cwd=ROOT, text=True,
+                env={**os.environ, "FLINT_STUDIO_SHARD": "", "FLINT_STUDIO_SHARDS": "", **env},
+                capture_output=True, check=True,
+            )
+            return result.stdout.split("Studio suites (headless, -O1):\n")[1].splitlines()
+
+        full = suites()
+        groups = [suites(FLINT_STUDIO_SHARD=str(i), FLINT_STUDIO_SHARDS="3") for i in range(3)]
+        self.assertTrue(all(groups))
+        self.assertCountEqual(full, [line for group in groups for line in group])
+        self.assertEqual(sum("studio_profile_compare" in line for line in groups[0]), 1)
+        for shard, count in [("3", "3"), ("-1", "3"), ("0", "0"), ("x", "2"), ("0", ""), ("", "3")]:
+            with self.subTest(shard=shard, count=count), self.assertRaises(subprocess.CalledProcessError):
+                suites(FLINT_STUDIO_SHARD=shard, FLINT_STUDIO_SHARDS=count)
+
     def test_v11b_fail_closed_impacted_labs_engine_so_crash_dxf_macos_release(self):
         # 1. Fail-closed PR CI `--impacted-labs` in gate_verify.mojo & Lavapipe render lab in ci.sh
         gv_src = (TOOLS / "gate_verify.mojo").read_text(encoding="utf-8")
@@ -780,7 +867,8 @@ class TestFlintV6PublishAndTemplates(unittest.TestCase):
         self.assertIn("_parse_impacted_lab_tokens", gv_src)
         self.assertIn("checked == 0 perf metrics", gv_src)
         ci_sh_src = (TOOLS / "ci.sh").read_text(encoding="utf-8")
-        self.assertIn("lab render --fast", ci_sh_src)
+        self.assertIn('if [[ "$_lname" == "render" ]]', ci_sh_src)
+        self.assertIn('bash tools/flint.sh lab "$_lname"', ci_sh_src)
         self.assertIn("VK_ICD_FILENAMES", ci_sh_src)
 
         # 2. Real C-ABI `libflint_engine.so` exports & strict `pkg-cache --verify` in tools/flint.sh
@@ -927,10 +1015,11 @@ class TestFlintV6PublishAndTemplates(unittest.TestCase):
                 self.assertGreater(len(buf.raw[:slen].decode("utf-8", "replace").strip()), 0)
                 self.assertTrue((ROOT / "build" / ".flint_engine_shim" / "flint_engine_shim.mojo").is_file())
 
-        # 2. Parallel `FLINT_CI_JOBS` lab execution in `tools/ci.sh --pr-fast`
+        # 2. Build labs in parallel, then time them in isolation.
         ci_sh_src = (TOOLS / "ci.sh").read_text(encoding="utf-8")
         self.assertIn("FLINT_CI_JOBS", ci_sh_src)
         self.assertIn("_lab_pids", ci_sh_src)
+        self.assertLess(ci_sh_src.index('wait "$_lpid"'), ci_sh_src.index('bash tools/flint.sh lab "$_lname"'))
         self.assertIn("wait -n", ci_sh_src)
         self.assertIn("FAIL lab_${_lname}", ci_sh_src)
 
@@ -2608,7 +2697,7 @@ class TestFlintV20BFailClosedPackagingMultiFileKitsAndFuzzSeeds(unittest.TestCas
             self.assertIn("from flint.platform.ios_window import run_ios_application_main", ipa_shim_txt)
             self.assertIn("from main import main as _flint_user_main", ipa_shim_txt)
 
-            # Compile both auto-generated shims with real Mojo 1.2 --Werror
+            # Compile both auto-generated shims with real Mojo 1.3 --Werror
             mojo_bin, mojo_env = flint_cli._resolve_mojo_env(ROOT)
             if mojo_bin:
                 host_so = base / "libstd_android.so"
@@ -2969,7 +3058,7 @@ class TestFlintV34CrossOsCiAndMobileScaffolds(unittest.TestCase):
             self.assertEqual(jobs["wasm-browser-e2e"]["runs-on"], "ubuntu-24.04")
             self.assertEqual(jobs["wasm-browser-e2e"]["permissions"], {"contents": "read"})
             self.assertIn("macos-cross-verify", jobs)
-            self.assertEqual(jobs["macos-cross-verify"]["runs-on"], "macos-14")
+            self.assertEqual(jobs["macos-cross-verify"]["runs-on"], "macos-15")
             self.assertEqual(jobs["macos-cross-verify"]["permissions"], {"contents": "read"})
             self.assertIn("windows-x64-verify", jobs)
             self.assertEqual(jobs["windows-x64-verify"]["runs-on"], "windows-latest")

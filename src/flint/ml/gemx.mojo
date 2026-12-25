@@ -599,7 +599,7 @@ def motion_attention_bias(frames: Int) -> List[Float32]:
 
 
 def gaussian_kernel(sigma: Float64, radius: Int) -> List[Float32]:
-    """scipy `_gaussian_kernel1d(sigma, 0, radius)` in double, then float32."""
+    """`scipy` `_gaussian_kernel1d(sigma, 0, radius)` in double, then float32."""
     var w = List[Float64]()
     var total = 0.0
     for x in range(-radius, radius + 1):

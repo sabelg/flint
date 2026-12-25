@@ -45,7 +45,7 @@ FLINT_ULTRATEX_GPU=1 FLINT_ULTRATEX_PROGRESS=1 pixi run ./build/ultratex/texture
 
 The last three arguments select pixels per view, denoising steps per material and the seed. Their defaults match the original release at 2048, 25 and 42. Use 512 for a smaller six-view render. The input must have one static indexed triangle mesh with vertex normals. An alpha channel in the reference isolates the object. The six views occupy a single atlas three tiles wide and two high. The material stores roughness in green and metallic in blue. Hidden surfaces can inherit a neighboring projection.
 
-Set `FLINT_ULTRATEX_GPU=1` on NVIDIA to use native Mojo tensor-core projections, sparse attention, VAE convolutions and dense VAE attention. The denoiser keeps BF16 activations on the device across transformer blocks. CPU inference remains available. Each material uses its own LoRA adapter and the same initial noise. The implementation supports tiles from 16 through 2048 pixels in multiples of 16. Larger tiles increase memory use and runtime.
+Set `FLINT_ULTRATEX_GPU=1` to run projections, sparse attention, VAE convolutions and dense VAE attention on the selected MAX GPU. The denoiser keeps BF16 activations on the device across transformer blocks. CPU inference remains available. Each material uses its own LoRA adapter and the same initial noise. The implementation supports tiles from 16 through 2048 pixels in multiples of 16. Larger tiles increase memory use and runtime.
 
 ## Inspect individual material views
 
@@ -60,7 +60,7 @@ done
 pixi run ./build/ultratex/mesh bake refined.glb flux2.png textured.glb flux2_mr.png
 ```
 
-After the seed, `views` accepts a positive context file, a float32 noise file, and a view size. Use `-` for either optional file. Each context has shape `[512, 12288]`. The noise has shape `[6 * (view_size / 16)^2, 128]` in atlas row order. NVIDIA inference uses the CUDA Philox seed and launch geometry of the current GPU. A saved noise tensor reproduces a trial across machines. Supply the full-resolution normal atlas when evaluating a smaller view size so Flint computes the foreground mask from the original alpha channel.
+After the seed, `views` accepts a positive context file, a float32 noise file, and a view size. Use `-` for either optional file. Each context has shape `[512, 12288]`. The noise has shape `[6 * (view_size / 16)^2, 128]` in atlas row order. NVIDIA inference uses the current GPU’s launch geometry for Philox noise. Other devices use the reference H100 geometry. Supply a saved noise tensor to share identical starting values across devices. Supply the full-resolution normal atlas when evaluating a smaller view size so Flint computes the foreground mask from the original alpha channel.
 
 ## Verify
 

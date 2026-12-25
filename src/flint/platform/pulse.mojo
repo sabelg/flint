@@ -5,7 +5,7 @@ desktop's chosen output and shares it with other programs. libpulse is not used.
 All protocol integers are big-endian. Version 13 fixes the stream request layout.
 """
 from std.ffi import external_call
-from flint.platform.os import close_fd, env_now, env_value, read_bytes, EINTR
+from flint.platform.os import libc_errno, close_fd, env_now, env_value, read_bytes, EINTR
 
 comptime PROTOCOL_VERSION: UInt32 = 13
 comptime COMMAND_CHANNEL: UInt32 = 0xFFFFFFFF
@@ -360,28 +360,6 @@ struct PulseClient(Movable):
         self.rt_error_code = PULSE_ERR_NONE
         self.error = ""
 
-    def __moveinit__(out self, deinit existing: Self):
-        self.fd = existing.fd
-        self.channel = existing.channel
-        self.requested_bytes = existing.requested_bytes
-        self.next_tag = existing.next_tag
-        self.incoming = existing.incoming^
-        self.incoming_head = existing.incoming_head
-        self.incoming_len = existing.incoming_len
-        self.recv_buf = existing.recv_buf^
-        self.frame_payload = existing.frame_payload^
-        self.frame_payload_len = existing.frame_payload_len
-        self.pending_out = existing.pending_out^
-        self.pending_out_head = existing.pending_out_head
-        self.pending_out_len = existing.pending_out_len
-        self.poll_fd_buf = existing.poll_fd_buf^
-        self.underflows = existing.underflows
-        self.rt_error_code = existing.rt_error_code
-        self.error = existing.error^
-        existing.fd = -1
-        existing.channel = 0
-        existing.requested_bytes = 0
-
     def __deinit__(deinit self):
         self.close()
 
@@ -476,7 +454,7 @@ struct PulseClient(Movable):
                 continue
             if count == 0:
                 return -1
-            var error = external_call["__errno_location", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0]
+            var error = libc_errno()
             if error == EINTR:
                 continue
             if error == EAGAIN and sent == 0:
@@ -499,7 +477,7 @@ struct PulseClient(Movable):
                 if eagain_retries >= 2:
                     _pulse_sleep_ns(SEND_ALL_BACKOFF_NS)
             elif pr < 0:
-                var poll_err = external_call["__errno_location", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0]
+                var poll_err = libc_errno()
                 if poll_err != EINTR:
                     return -1
                 _pulse_sleep_ns(SEND_ALL_BACKOFF_NS)
@@ -535,7 +513,7 @@ struct PulseClient(Movable):
                 _ = self.fail_rt(PULSE_ERR_DISCONNECTED)
                 return
             if count < 0:
-                var error = external_call["__errno_location", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0]
+                var error = libc_errno()
                 if error == EINTR:
                     continue
                 return
@@ -762,7 +740,7 @@ struct PulseClient(Movable):
             if count > 0:
                 self.pending_out_head += count
             else:
-                var error = external_call["__errno_location", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0]
+                var error = libc_errno()
                 if error == EINTR:
                     continue
                 if error == EAGAIN:

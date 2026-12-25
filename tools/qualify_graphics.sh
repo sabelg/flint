@@ -31,7 +31,7 @@ build_flip_verifier() {
     local src_out="$1"
     local bin_out="$2"
     cat > "$src_out" <<'MOJO'
-"""Pure-Mojo 1.2 perceptual LDR+HDR FLIP & NBV Asset Certification verifier for `tools/qualify_graphics.sh`."""
+"""Pure-Mojo 1.3 perceptual LDR+HDR FLIP & NBV Asset Certification verifier for `tools/qualify_graphics.sh`."""
 from std.collections import List
 from std.math import isfinite, pow
 from std.sys import argv

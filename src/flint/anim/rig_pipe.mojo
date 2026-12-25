@@ -713,11 +713,11 @@ def _auto_generate_reeb_ik_chains(mut rig: FrigRigDef):
     for i in range(nj):
         var p = Vec3()
         var cur = i
-        var guard = 0
-        while cur >= 0 and cur < nj and guard < nj:
+        var iteration_guard = 0
+        while cur >= 0 and cur < nj and iteration_guard < nj:
             p = p + rig.joints[cur].translation
             cur = rig.joints[cur].parent_index
-            guard += 1
+            iteration_guard += 1
         j_world[i] = p
 
     var y_min = j_world[0].y
@@ -761,11 +761,11 @@ def _auto_generate_reeb_ik_chains(mut rig: FrigRigDef):
 
         var chain = List[Int]()
         var cur = ji
-        var guard = 0
-        while cur >= 0 and cur < nj and guard < nj:
+        var iteration_guard = 0
+        while cur >= 0 and cur < nj and iteration_guard < nj:
             chain.append(cur)
             cur = best_child[cur]
-            guard += 1
+            iteration_guard += 1
         var clen = len(chain)
         if clen < 2:
             continue
@@ -851,12 +851,12 @@ def _rig_is_descendant(rig: FrigRigDef, anc: Int, desc: Int) -> Bool:
     if anc < 0 or anc >= nj or desc < 0 or desc >= nj or anc == desc:
         return False
     var cur = rig.joints[desc].parent_index
-    var guard = 0
-    while cur >= 0 and cur < nj and guard < nj:
+    var iteration_guard = 0
+    while cur >= 0 and cur < nj and iteration_guard < nj:
         if cur == anc:
             return True
         cur = rig.joints[cur].parent_index
-        guard += 1
+        iteration_guard += 1
     return False
 
 
@@ -1228,8 +1228,8 @@ def calibrate_anatomical_dof_limits(mut rig: FrigRigDef) -> Int:
         var walk_start = head_o if head_o >= 0 else (neck_o if neck_o >= 0 else chest_o)
         if walk_start >= 0 and hips_o >= 0:
             var cur = rig.joints[walk_start].parent_index
-            var guard = 0
-            while cur >= 0 and cur < nj and cur != hips_o and guard < nj:
+            var iteration_guard = 0
+            while cur >= 0 and cur < nj and cur != hips_o and iteration_guard < nj:
                 if cur != spine_o and cur != chest_o and cur != neck_o and not rig.joints[cur].is_hinge and rig.joints[cur].parent_index >= 0:
                     var tw = _local_bone_axis_for_joint(rig, cur, orig_to_rsk, world_p, world_r)
                     rig.joints[cur].set_dof_limits(
@@ -1237,7 +1237,7 @@ def calibrate_anatomical_dof_limits(mut rig: FrigRigDef) -> Int:
                     )
                     calibrated += 1
                 cur = rig.joints[cur].parent_index
-                guard += 1
+                iteration_guard += 1
 
     return calibrated
 
@@ -1430,10 +1430,10 @@ def extract_rig_pipe_from_native_model(
         j_world.append(wp)
         var imm_p = node_parent[nid] if (nid >= 0 and nid < n_nodes) else -1
         var pn = imm_p
-        var guard = 0
-        while pn >= 0 and pn < n_nodes and node_to_joint[pn] < 0 and guard < n_nodes:
+        var iteration_guard = 0
+        while pn >= 0 and pn < n_nodes and node_to_joint[pn] < 0 and iteration_guard < n_nodes:
             pn = node_parent[pn]
-            guard += 1
+            iteration_guard += 1
         var pj = node_to_joint[pn] if (pn >= 0 and pn < n_nodes) else -1
         j_par.append(pj)
         j_direct_par.append(pj >= 0 and pn == imm_p)

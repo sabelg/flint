@@ -37,7 +37,7 @@ struct ResidentRunStats(Copyable, Movable):
 
 
 struct UltraTexGpu(Movable):
-    var ctx: DeviceContext
+    var ctx: DeviceContext[]
     var rt: Gen3dGpuRuntime
     var weights: List[DeviceBuffer[DType.bfloat16]]
     var names: Dict[String, Int]
@@ -52,7 +52,7 @@ struct UltraTexGpu(Movable):
     def __init__(out self) raises:
         self = Self(DeviceContext())
 
-    def __init__(out self, ctx: DeviceContext) raises:
+    def __init__(out self, ctx: DeviceContext[]) raises:
         self.ctx = ctx
         self.rt = Gen3dGpuRuntime.from_context(ctx, use_tensor_cores=True)
         self.weights = List[DeviceBuffer[DType.bfloat16]]()
@@ -139,7 +139,6 @@ struct UltraTexGpu(Movable):
             adapter.tensor(prefix + "B.default.weight", [co, rank])
         )
         var id = self.weight_id(base, key, co, k)
-        var warps = ((co + 15) // 16) * ((k + 7) // 8)
         self.ctx.enqueue_function[_g3d_adapter_merge_bf16_kernel](
             down.unsafe_ptr(),
             up.unsafe_ptr(),
@@ -147,7 +146,7 @@ struct UltraTexGpu(Movable):
             Int32(co),
             Int32(k),
             Int32(rank),
-            grid_dim=(warps + 3) // 4,
+            grid_dim=(co * k + 127) // 128,
             block_dim=128,
         )
         return id
@@ -174,7 +173,6 @@ struct UltraTexGpu(Movable):
                 co % 32 == 0
                 and k % 32 == 0
                 and nrows >= 32
-                and self.ctx.target.is_nvidia_gpu()
             ):
                 self.ctx.enqueue_function[_project_tiled[DType.float32]](
                     self.input.unsafe_ptr(),
@@ -224,7 +222,6 @@ struct UltraTexGpu(Movable):
             co % 32 == 0
             and k % 32 == 0
             and rows >= 32
-            and self.ctx.target.is_nvidia_gpu()
         ):
             self.ctx.enqueue_function[_project_tiled[DType.bfloat16]](
                 src_dev.unsafe_ptr(),

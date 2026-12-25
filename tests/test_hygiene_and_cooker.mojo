@@ -231,10 +231,10 @@ def test_f01_hygiene_env_and_paths(tmp_root: String, repo_root: String) raises:
     assert_equal(_read_text(grep_out).byte_length(), 0)
 
     # Preserve non-leak math locals and binary magic constants
-    assert_true(_read_text(repo_root + "/src/flint/physics/narrowphase.mojo").find("sd_pt") >= 0)
-    assert_true(_read_text(repo_root + "/src/flint/render/ui_overlay.mojo").find("sd_line") >= 0)
-    assert_true(_read_text(repo_root + "/src/flint/core/anchor.mojo").find("SDSAFE1") >= 0)
-    assert_true(_read_text(repo_root + "/src/flint/core/replay.mojo").find("SDRP") >= 0)
+    assert_true(_read_text(repo_root + "/src/flint/physics/narrowphase.mojo").find("sd_pt").or_else(-1) >= 0)
+    assert_true(_read_text(repo_root + "/src/flint/render/ui_overlay.mojo").find("sd_line").or_else(-1) >= 0)
+    assert_true(_read_text(repo_root + "/src/flint/core/anchor.mojo").find("SDSAFE1").or_else(-1) >= 0)
+    assert_true(_read_text(repo_root + "/src/flint/core/replay.mojo").find("SDRP").or_else(-1) >= 0)
 
     # Active constants & cvar table hygiene
     assert_equal(ANIM_GRAPH_PATH, "assets/anim/default.json")
@@ -242,8 +242,8 @@ def test_f01_hygiene_env_and_paths(tmp_root: String, repo_root: String) raises:
     for i in range(CVAR_COUNT):
         var e = cvar_entry(i)
         assert_true(e.name.byte_length() > 0)
-        assert_equal(e.help.find("Maroon"), -1)
-        assert_equal(e.help.find("SD_LOG"), -1)
+        assert_equal(e.help.find("Maroon").or_else(-1), -1)
+        assert_equal(e.help.find("SD_LOG").or_else(-1), -1)
 
     var prev_home = _env_present("HOME")
     var prev_xdg_state = _env_present("XDG_STATE_HOME")
@@ -265,7 +265,7 @@ def test_f01_hygiene_env_and_paths(tmp_root: String, repo_root: String) raises:
 
         var st_home = state_directory()
         assert_equal(st_home, tmp_root + "/home/.local/state/flint")
-        assert_equal(st_home.find("sharddepth"), -1)
+        assert_equal(st_home.find("sharddepth").or_else(-1), -1)
         assert_equal(player_save_directory(), tmp_root + "/home/.local/share/flint")
 
         _setenv("XDG_STATE_HOME", tmp_root + "/xdg_state")
@@ -292,7 +292,7 @@ def test_f01_hygiene_env_and_paths(tmp_root: String, repo_root: String) raises:
         var lp = log_path()
         assert_equal(lp, tmp_root + "/log_xdg/test_app_log/logs/test_app_log.log")
         assert_true(file_size(lp) > 0)
-        assert_true(_read_text(lp).find("hello_hygiene_marker") >= 0)
+        assert_true(_read_text(lp).find("hello_hygiene_marker").or_else(-1) >= 0)
         anchor_shutdown()
     finally:
         anchor_shutdown()
@@ -314,7 +314,7 @@ def test_f02_extended_zero_leak_gate(tmp_root: String, repo_root: String) raises
         verify_out,
     )
     assert_equal(rc_real, 0)
-    assert_true(_read_text(verify_out).find("[PASS]") >= 0)
+    assert_true(_read_text(verify_out).find("[PASS]").or_else(-1) >= 0)
 
     var fake_repo = tmp_root + "/fake_repo"
     assert_true(make_dirs(fake_repo + "/tools"))
@@ -369,7 +369,7 @@ def test_f02_extended_zero_leak_gate(tmp_root: String, repo_root: String) raises
             fail_out,
         )
         assert_true(rc_leak != 0)
-        assert_true(_read_text(fail_out).find("[FAIL]") >= 0)
+        assert_true(_read_text(fail_out).find("[FAIL]").or_else(-1) >= 0)
 
     # Allowed math locals must NOT fail the zero-leak gate
     assert_true(_write_text(leak_target, "def f():\n    var sd_pt = 0.0\n    var sd_line = 0.0\n"))
@@ -393,13 +393,13 @@ def test_f03_flint_new_crash_handler_and_logs(tmp_root: String, repo_root: Strin
     assert_equal(rc_new, 0)
 
     var main_src = _read_text(proj + "/src/main.mojo")
-    assert_true(main_src.find("start_log(cfg.app_name)") >= 0)
-    assert_true(main_src.find("enable_crash_handler=True") >= 0)
-    assert_true(main_src.find("flush_log()") >= 0)
-    assert_equal(main_src.find("sharddepth"), -1)
-    assert_equal(main_src.find("SD_"), -1)
-    assert_equal(main_src.find("Maroon"), -1)
-    assert_equal(main_src.find("deepsong"), -1)
+    assert_true(main_src.find("start_log(cfg.app_name)").or_else(-1) >= 0)
+    assert_true(main_src.find("enable_crash_handler=True").or_else(-1) >= 0)
+    assert_true(main_src.find("flush_log()").or_else(-1) >= 0)
+    assert_equal(main_src.find("sharddepth").or_else(-1), -1)
+    assert_equal(main_src.find("SD_").or_else(-1), -1)
+    assert_equal(main_src.find("Maroon").or_else(-1), -1)
+    assert_equal(main_src.find("deepsong").or_else(-1), -1)
 
     var game_xdg = tmp_root + "/game_xdg_state"
     var smoke_out = tmp_root + "/f03_smoke.out"
@@ -471,15 +471,15 @@ def test_f03_flint_new_crash_handler_and_logs(tmp_root: String, repo_root: Strin
     )
     assert_true(rc_crash != 0)
     var crash_stderr = _read_text(crash_out_path)
-    assert_true(crash_stderr.find("FLINT_CRASH ") >= 0)
-    assert_equal(crash_stderr.find("SHARDDEPTH_CRASH"), -1)
+    assert_true(crash_stderr.find("FLINT_CRASH ").or_else(-1) >= 0)
+    assert_equal(crash_stderr.find("SHARDDEPTH_CRASH").or_else(-1), -1)
 
     var crashes_dir = crash_xdg + "/crash_probe_app/crashes"
     var crash_entries = list_directory(crashes_dir)
     assert_true(len(crash_entries) >= 1)
     var report_txt = _read_text(crashes_dir + "/" + crash_entries[0] + "/crash.txt")
     assert_true(report_txt.startswith("Flint crash report"))
-    assert_equal(report_txt.find("Sharddepth crash report"), -1)
+    assert_equal(report_txt.find("Sharddepth crash report").or_else(-1), -1)
 
 
 def test_f04_f05_cook_workspace_extensions_cache_and_package(tmp_root: String, repo_root: String) raises:
@@ -708,7 +708,7 @@ def test_f04_f05_cook_workspace_extensions_cache_and_package(tmp_root: String, r
     )
     assert_true(file_size(pkg_dist + "/assets.flpk") > 64)
     assert_true(file_size(pkg_dist + "/assets/readme.txt") > 0)
-    assert_true(_read_text(pkg1_out).find("cooked=4, cache_hits=0") >= 0)
+    assert_true(_read_text(pkg1_out).find("cooked=4, cache_hits=0").or_else(-1) >= 0)
     assert_true(len(list_directory(pkg_proj + "/build/cook_cache")) > 0)
 
     var inspect_out = tmp_root + "/f04_inspect.out"
@@ -722,10 +722,10 @@ def test_f04_f05_cook_workspace_extensions_cache_and_package(tmp_root: String, r
         0,
     )
     var inspect_txt = _read_text(inspect_out)
-    assert_true(inspect_txt.find("main.flscn") >= 0)
-    assert_true(inspect_txt.find("data.json") >= 0)
-    assert_true(inspect_txt.find("mat.flmat") >= 0)
-    assert_true(inspect_txt.find("icon.png") >= 0)
+    assert_true(inspect_txt.find("main.flscn").or_else(-1) >= 0)
+    assert_true(inspect_txt.find("data.json").or_else(-1) >= 0)
+    assert_true(inspect_txt.find("mat.flmat").or_else(-1) >= 0)
+    assert_true(inspect_txt.find("icon.png").or_else(-1) >= 0)
 
     # Second run into same dist -> 100% cache hit
     var pkg2_out = tmp_root + "/f04_pkg2.out"
@@ -741,7 +741,7 @@ def test_f04_f05_cook_workspace_extensions_cache_and_package(tmp_root: String, r
         ),
         0,
     )
-    assert_true(_read_text(pkg2_out).find("cooked=0, cache_hits=4") >= 0)
+    assert_true(_read_text(pkg2_out).find("cooked=0, cache_hits=4").or_else(-1) >= 0)
 
     # Edit 1 asset -> only 1 recooked, 3 cache hits, updated payload in assets.flpk
     var data_v2 = String('{"hp":250,"speed":7.0}')
@@ -759,7 +759,7 @@ def test_f04_f05_cook_workspace_extensions_cache_and_package(tmp_root: String, r
         ),
         0,
     )
-    assert_true(_read_text(pkg3_out).find("cooked=1, cache_hits=3") >= 0)
+    assert_true(_read_text(pkg3_out).find("cooked=1, cache_hits=3").or_else(-1) >= 0)
 
     var srv_pkg = AssetServer(enable_watcher=False)
     assert_true(srv_pkg.mount_flpk(pkg_dist + "/assets.flpk"))
@@ -1185,7 +1185,7 @@ def test_f16_build_stamp_freshness_invalidation(tmp_root: String, repo_root: Str
 
     var b2_out = tmp_root + "/f16_b2.out"
     assert_equal(_run_sh(build_cmd, b2_out), 0)
-    assert_true(_read_text(b2_out).find("[Flint] Up-to-date: build/flint-spark") >= 0)
+    assert_true(_read_text(b2_out).find("[Flint] Up-to-date: build/flint-spark").or_else(-1) >= 0)
 
     var m2_bin_out = tmp_root + "/f16_m2_bin.out"
     assert_equal(_run_sh("stat -c '%y' " + _sh_quote(bin_path), m2_bin_out), 0)
@@ -1195,7 +1195,7 @@ def test_f16_build_stamp_freshness_invalidation(tmp_root: String, repo_root: Str
     assert_true(_write_text(fake_repo + "/notes.txt", "dirty\n"))
     var b3a_out = tmp_root + "/f16_b3a.out"
     assert_equal(_run_sh(build_cmd, b3a_out), 0)
-    assert_true(_read_text(b3a_out).find("[Flint] Up-to-date: build/flint-spark") >= 0)
+    assert_true(_read_text(b3a_out).find("[Flint] Up-to-date: build/flint-spark").or_else(-1) >= 0)
 
     # Case 3b: Forced release/dirty stamp (FLINT_STAMP_DIRTY=1 FLINT_FORCE_BUILD=1) -> embeds "<sha1>+dirty"
     var b3_out = tmp_root + "/f16_b3.out"
@@ -1214,7 +1214,7 @@ def test_f16_build_stamp_freshness_invalidation(tmp_root: String, repo_root: Str
         + " build spark"
     )
     assert_equal(_run_sh(build_cmd_dirty, b3_out), 0)
-    assert_equal(_read_text(b3_out).find("Up-to-date"), -1)
+    assert_equal(_read_text(b3_out).find("Up-to-date").or_else(-1), -1)
     assert_true(file_size(stamp_path) < 0)
 
     var r3_out = tmp_root + "/f16_r3.out"
@@ -1251,7 +1251,7 @@ def test_f16_build_stamp_freshness_invalidation(tmp_root: String, repo_root: Str
 
     var b4_out = tmp_root + "/f16_b4.out"
     assert_equal(_run_sh(build_cmd, b4_out), 0)
-    assert_equal(_read_text(b4_out).find("Up-to-date"), -1)
+    assert_equal(_read_text(b4_out).find("Up-to-date").or_else(-1), -1)
     assert_equal(String(_read_text(opt_path).strip()), opt_orig)
     assert_true(file_size(stamp_path) < 0)
 
@@ -1304,8 +1304,8 @@ def test_v16b_fuzz_seeds_qualify_sha256_and_no_legacy_stamp(tmp_root: String, re
 
     # 2. tools/qualify_graphics.sh uses _resolve_module_parts (never nonexistent _resolve_module)
     var q_src = _read_text(repo_root + "/tools/qualify_graphics.sh")
-    assert_true(q_src.find("_resolve_module_parts") >= 0)
-    assert_equal(q_src.find("resolver._resolve_module("), -1)
+    assert_true(q_src.find("_resolve_module_parts").or_else(-1) >= 0)
+    assert_equal(q_src.find("resolver._resolve_module(").or_else(-1), -1)
 
     # Verify _compute_flip_source_sha256 runs cleanly without hitting the exception fallback
     var sha_out = tmp_root + "/v16b_qualify_sha.out"
@@ -1319,22 +1319,22 @@ def test_v16b_fuzz_seeds_qualify_sha256_and_no_legacy_stamp(tmp_root: String, re
     )
     assert_equal(sha_rc, 0)
     var sha_txt = String(_read_text(sha_out).strip())
-    assert_equal(sha_txt.find("fallback"), -1)
+    assert_equal(sha_txt.find("fallback").or_else(-1), -1)
     assert_equal(sha_txt.byte_length(), 64)
 
     # 3. E2E runners & E2E suites no longer reference deleted legacy build_stamp.mojo (#027)
     var c3d_src = _read_text(repo_root + "/tests/e2e_creative_3d/run_all.sh")
     var st_src = _read_text(repo_root + "/tests/e2e_studio/run_studio_e2e.sh")
-    assert_equal(c3d_src.find("build_stamp.mojo"), -1)
-    assert_equal(st_src.find("build_stamp.mojo"), -1)
+    assert_equal(c3d_src.find("build_stamp.mojo").or_else(-1), -1)
+    assert_equal(st_src.find("build_stamp.mojo").or_else(-1), -1)
     for e2e_path in [
         String("/tests/e2e/tier1_coverage/test_t1_m5_compat_gate.mojo"),
         String("/tests/e2e/tier2_boundary/test_t2_m5_compat_gate.mojo"),
         String("/tests/e2e/tier3_cross_feature/test_t3_platform_assets.mojo"),
     ]:
         var esrc = _read_text(repo_root + e2e_path)
-        assert_equal(esrc.find("from flint.core.build_stamp"), -1)
-        assert_true(esrc.find("from flint.core.build_info import") >= 0)
+        assert_equal(esrc.find("from flint.core.build_stamp").or_else(-1), -1)
+        assert_true(esrc.find("from flint.core.build_info import").or_else(-1) >= 0)
 
 
 def main() raises:

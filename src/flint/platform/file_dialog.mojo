@@ -550,7 +550,7 @@ def _fd_objc_nsstr_utf8(fn_sel: Int, fn_msg: Int, ns_obj: UInt64) -> String:
     if cptr == 0:
         return String()
     var bytes = List[UInt8]()
-    var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=cptr)
+    var p = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=cptr)
     var idx = 0
     while idx < 32768:
         var b = p[unsafe_offset=idx]

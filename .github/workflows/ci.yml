@@ -26,9 +26,9 @@ permissions:
 
 jobs:
   pr-fast-gate:
-    name: PR Fast Honest Gate (<15m, ci-plan + fuzz + FLIP + parity)
+    name: PR verification (ci-plan, fuzz, FLIP and impacted suites)
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 360
     env:
       FLINT_CI_JOBS: "4"
       FLINT_USE_MOJOPKG: "1"
@@ -52,11 +52,23 @@ jobs:
           restore-keys: |
             pixi-${{ runner.os }}-${{ runner.arch }}-
 
+      - &native-cpu-cache
+        name: Identify the CPU used by the native Mojo compiler
+        id: native-cpu
+        shell: bash
+        run: |
+          # Mojo defaults to the host CPU. X64 runners can expose different instructions.
+          cpu=$(LC_ALL=C lscpu)
+          fields=$(awk -F: '/^(Vendor ID|Model name|CPU family|Model|Stepping|Flags):/ {print}' <<< "$cpu")
+          grep -q '^Flags:' <<< "$fields"
+          signature=$(sha256sum <<< "$fields")
+          echo "signature=${signature%% *}" >> "$GITHUB_OUTPUT"
+
       - name: Cache incremental Flint build artifacts & .mojoc layers
+        id: native-build
         uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: |
-            build/pkgs
             build/v5
             build/studio-tests
             build/flint-studio
@@ -72,23 +84,89 @@ jobs:
             build/*.opt
             build/graphics-qualification/flint-flip-check
             build/graphics-qualification/flint-flip-check.sha256
-          key: flint-v7-cache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pixi.lock', 'src/flint/**/*.mojo', 'tools/qualify_graphics.sh', 'tools/fuzz_tool.mojo', 'tools/gate_verify.mojo') }}
+          key: flint-v7-cache-${{ runner.os }}-${{ runner.arch }}-${{ steps.native-cpu.outputs.signature }}-${{ hashFiles('pixi.lock', 'src/flint/**/*.mojo', 'tools/qualify_graphics.sh', 'tools/fuzz_tool.mojo', 'tools/gate_verify.mojo', 'examples/**/*.mojo', 'tests/**/*.mojo', 'tools/flint.sh', 'tools/flint_cli.py', '.github/scripts/headless-linux/mojo') }}
           restore-keys: |
-            flint-v7-cache-${{ runner.os }}-${{ runner.arch }}-
+            flint-v7-cache-${{ runner.os }}-${{ runner.arch }}-${{ steps.native-cpu.outputs.signature }}-
 
-      - name: Install Mojo 1.2 toolchain
+      - name: Install Mojo 1.3 toolchain
         run: pixi install
+
+      - &headless-linux-compiler
+        name: Select a compile target for embedded GPU kernels on CPU runners
+        run: |
+          prefix="$GITHUB_WORKSPACE/.pixi/envs/default"
+          {
+            echo "MOJO=$GITHUB_WORKSPACE/.github/scripts/headless-linux/mojo"
+            echo "MOJO_PREFIX=$prefix"
+            echo "MODULAR_HOME=$prefix/share/max"
+            echo "LD_LIBRARY_PATH=$prefix/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          } >> "$GITHUB_ENV"
 
       - name: Install lavapipe (software Vulkan) & chrpath
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1 chrpath binutils
 
-      - name: Run <15m PR Fast Gate (ci-plan, bridge parity, fuzz, FLIP, impacted tests)
+      - name: Restore compiled Mojo layers
+        id: fast-layers
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: build/pkgs
+          key: flint-fast-layers-${{ runner.os }}-${{ runner.arch }}-${{ steps.native-cpu.outputs.signature }}-${{ hashFiles('pixi.lock', 'src/flint/**/*.mojo', 'tools/flint.sh', 'tools/flint_import_graph.py', '.github/scripts/headless-linux/mojo') }}
+          restore-keys: |
+            flint-fast-layers-${{ runner.os }}-${{ runner.arch }}-${{ steps.native-cpu.outputs.signature }}-
+
+      - name: Build and verify missing Mojo layers
+        if: steps.fast-layers.outputs.cache-hit != 'true'
+        run: bash tools/flint.sh pkg-cache --strict && bash tools/flint.sh pkg-cache --verify --strict
+
+      - name: Save verified layers before native smoke tests
+        if: steps.fast-layers.outputs.cache-hit != 'true'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: build/pkgs
+          key: ${{ steps.fast-layers.outputs.cache-primary-key }}
+
+      - name: Restore the native Spark renderer
+        id: spark-cache
+        if: steps.native-build.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: &spark-cache-paths |
+            build/flint-spark
+            build/flint-spark.opt
+            build/flint-spark.deps.sha256
+          key: flint-spark-${{ runner.os }}-${{ runner.arch }}-${{ steps.native-cpu.outputs.signature }}-${{ hashFiles('pixi.lock', 'src/flint/**/*.mojo', 'examples/minimal_spark/**/*.mojo', 'tools/flint.sh', 'tools/flint_import_graph.py', '.github/scripts/headless-linux/mojo') }}
+
+      - name: Build Spark before rendering the candidate
+        run: bash tools/flint.sh build spark
+
+      - name: Save the compiled renderer before running the suites
+        if: steps.native-build.outputs.cache-hit != 'true' && steps.spark-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: *spark-cache-paths
+          key: ${{ steps.spark-cache.outputs.cache-primary-key }}
+
+      - name: Run PR verification for the planned build
+        env:
+          NATIVE_CACHE_HIT: ${{ steps.native-build.outputs.cache-hit }}
         run: |
-          BASE_REF="HEAD~1"
-          if [ -n "${GITHUB_BASE_REF:-}" ] && git rev-parse --verify "origin/${GITHUB_BASE_REF}" >/dev/null 2>&1; then
-            BASE_REF="origin/${GITHUB_BASE_REF}"
+          base="HEAD~1"
+          if [[ -n "${GITHUB_BASE_REF:-}" ]]; then
+            base="origin/$GITHUB_BASE_REF"
           fi
-          bash tools/ci.sh --pr-fast --base "$BASE_REF"
+          plan=$(python3 tools/flint_cli.py ci-plan --base "$base" --json)
+          if jq -e '.full_rebuild or (.within_15m_budget == false)' <<< "$plan" >/dev/null; then
+            mode="full build"
+            minutes=330
+          elif [[ "$NATIVE_CACHE_HIT" == true ]]; then
+            mode="incremental build"
+            minutes=15
+          else
+            mode="cold incremental build"
+            minutes=90
+          fi
+          echo "Verifying $mode against $base (limit ${minutes}m)"
+          timeout --kill-after=30s "${minutes}m" bash tools/ci.sh --pr-fast --base "$base"
 
       - name: Upload PR-fast CI logs
         if: always()
@@ -124,6 +202,8 @@ jobs:
           restore-keys: |
             pixi-${{ runner.os }}-${{ runner.arch }}-
 
+      - *native-cpu-cache
+
       - name: Cache precompiled Flint .mojopkg layers & .deps.sha256
         uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
@@ -133,13 +213,15 @@ jobs:
             build/v5
             build/*.deps.sha256
             build/*.opt
-          key: flint-mojopkg-cpu-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pixi.lock', 'src/flint/**/*.mojo') }}
+          key: flint-mojopkg-cpu-${{ runner.os }}-${{ runner.arch }}-${{ steps.native-cpu.outputs.signature }}-${{ hashFiles('pixi.lock', 'src/flint/**/*.mojo') }}
           restore-keys: |
-            flint-mojopkg-cpu-${{ runner.os }}-${{ runner.arch }}-
-            flint-mojopkg-${{ runner.os }}-${{ runner.arch }}-
+            flint-mojopkg-cpu-${{ runner.os }}-${{ runner.arch }}-${{ steps.native-cpu.outputs.signature }}-
+            flint-mojopkg-${{ runner.os }}-${{ runner.arch }}-${{ steps.native-cpu.outputs.signature }}-
 
-      - name: Install Mojo 1.2 toolchain
+      - name: Install Mojo 1.3 toolchain
         run: pixi install
+
+      - *headless-linux-compiler
 
       # Mesa lavapipe: a CPU Vulkan driver, so test_flint and test_e2e (which need a Vulkan
       # device) run here too. Without it tools/ci.sh only builds those two.
@@ -167,14 +249,20 @@ jobs:
           if-no-files-found: ignore
 
   studio:
-    name: Studio suites (tools/ci.sh --studio)
+    name: Studio suites (tools/ci.sh --studio, group ${{ matrix.group }})
     if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci-full')
     # The Studio editor-model suites (-O1, headless, including test_studio_agent_hardening)
     # and the profile-compare CLI test. Each suite imports the whole editor, so they build in
     # parallel with the CPU job.
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [1, 2, 3]
+    timeout-minutes: 300
     env:
+      FLINT_STUDIO_SHARD: ${{ strategy.job-index }}
+      FLINT_STUDIO_SHARDS: ${{ strategy.job-total }}
       FLINT_CI_JOBS: "4"
       FLINT_USE_MOJOPKG: "1"
       FLINT_STRICT_GOLDEN: "1"
@@ -195,6 +283,8 @@ jobs:
           restore-keys: |
             pixi-${{ runner.os }}-${{ runner.arch }}-
 
+      - *native-cpu-cache
+
       - name: Cache precompiled Flint .mojopkg layers & .deps.sha256
         uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
@@ -204,13 +294,15 @@ jobs:
             build/studio-tests
             build/*.deps.sha256
             build/*.opt
-          key: flint-mojopkg-studio-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pixi.lock', 'src/flint/**/*.mojo') }}
+          key: flint-mojopkg-studio-${{ runner.os }}-${{ runner.arch }}-${{ steps.native-cpu.outputs.signature }}-${{ matrix.group }}-${{ hashFiles('pixi.lock', 'src/flint/**/*.mojo', 'tests/**/*.mojo') }}
           restore-keys: |
-            flint-mojopkg-studio-${{ runner.os }}-${{ runner.arch }}-
-            flint-mojopkg-${{ runner.os }}-${{ runner.arch }}-
+            flint-mojopkg-studio-${{ runner.os }}-${{ runner.arch }}-${{ steps.native-cpu.outputs.signature }}-${{ matrix.group }}-
+            flint-mojopkg-${{ runner.os }}-${{ runner.arch }}-${{ steps.native-cpu.outputs.signature }}-
 
-      - name: Install Mojo 1.2 toolchain
+      - name: Install Mojo 1.3 toolchain
         run: pixi install
+
+      - *headless-linux-compiler
 
       - name: Run Studio suites (headless, -O1)
         run: bash tools/ci.sh --studio
@@ -219,7 +311,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: ci-logs-studio
+          name: ci-logs-studio-${{ matrix.group }}
           path: build/ci-logs/
           if-no-files-found: ignore
 
@@ -250,6 +342,8 @@ jobs:
           restore-keys: |
             pixi-${{ runner.os }}-${{ runner.arch }}-
 
+      - *native-cpu-cache
+
       - name: Cache precompiled Flint .mojopkg layers & .deps.sha256
         uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
@@ -260,13 +354,15 @@ jobs:
             build/flint-studio.opt
             build/flint-studio.deps.sha256
             build/*.deps.sha256
-          key: flint-mojopkg-e2e-studio-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pixi.lock', 'src/flint/**/*.mojo') }}
+          key: flint-mojopkg-e2e-studio-${{ runner.os }}-${{ runner.arch }}-${{ steps.native-cpu.outputs.signature }}-${{ hashFiles('pixi.lock', 'src/flint/**/*.mojo') }}
           restore-keys: |
-            flint-mojopkg-e2e-studio-${{ runner.os }}-${{ runner.arch }}-
-            flint-mojopkg-${{ runner.os }}-${{ runner.arch }}-
+            flint-mojopkg-e2e-studio-${{ runner.os }}-${{ runner.arch }}-${{ steps.native-cpu.outputs.signature }}-
+            flint-mojopkg-${{ runner.os }}-${{ runner.arch }}-${{ steps.native-cpu.outputs.signature }}-
 
-      - name: Install Mojo 1.2 toolchain
+      - name: Install Mojo 1.3 toolchain
         run: pixi install
+
+      - *headless-linux-compiler
 
       - name: Install lavapipe (software Vulkan)
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
@@ -302,6 +398,8 @@ jobs:
           restore-keys: |
             pixi-${{ runner.os }}-${{ runner.arch }}-
 
+      - *native-cpu-cache
+
       - name: Cache precompiled Flint .mojopkg layers & .deps.sha256
         uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
@@ -310,13 +408,15 @@ jobs:
             build/pkgs/.deps.sha256
             build/*.deps.sha256
             build/*.opt
-          key: flint-mojopkg-e2e-creative-3d-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pixi.lock', 'src/flint/**/*.mojo') }}
+          key: flint-mojopkg-e2e-creative-3d-${{ runner.os }}-${{ runner.arch }}-${{ steps.native-cpu.outputs.signature }}-${{ hashFiles('pixi.lock', 'src/flint/**/*.mojo') }}
           restore-keys: |
-            flint-mojopkg-e2e-creative-3d-${{ runner.os }}-${{ runner.arch }}-
-            flint-mojopkg-${{ runner.os }}-${{ runner.arch }}-
+            flint-mojopkg-e2e-creative-3d-${{ runner.os }}-${{ runner.arch }}-${{ steps.native-cpu.outputs.signature }}-
+            flint-mojopkg-${{ runner.os }}-${{ runner.arch }}-${{ steps.native-cpu.outputs.signature }}-
 
-      - name: Install Mojo 1.2 toolchain
+      - name: Install Mojo 1.3 toolchain
         run: pixi install
+
+      - *headless-linux-compiler
 
       - name: Install lavapipe (software Vulkan)
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
@@ -338,7 +438,7 @@ jobs:
             python3 tools/test_model_workshop.py
           fi
           if [ -f tools/test_render_sequence.py ]; then
-            pixi run mojo build tools/render_sequence.mojo -o build/flint-render-sequence \
+            "$MOJO" build tools/render_sequence.mojo -o build/flint-render-sequence \
               -I src -O3 --fp-mode contract=off --Werror
             python3 tools/test_render_sequence.py
           fi
@@ -346,9 +446,24 @@ jobs:
   tools-web-cli:
     name: Tools, WebGPU & CLI Publish (Python + JS lint)
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    # CLI checks can take an hour before the five native template builds start.
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - uses: prefix-dev/setup-pixi@ba3bb36eb2066252b2363392b7739741bb777659 # v0.8.1
+        with:
+          run-install: false
+      - name: Install the locked Mojo toolchain for CLI integration tests
+        run: pixi install --locked
+
+      - *headless-linux-compiler
+
+      - name: Install Linux CLI packaging and symbolization tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends chrpath llvm
+          echo "LLVM_SYMBOLIZER_PATH=$(command -v llvm-symbolizer)" >> "$GITHUB_ENV"
 
       - name: Run WebGPU, Publish, Bridge Parity, API Docs & CLI Python suites
         run: |
@@ -392,7 +507,7 @@ jobs:
           restore-keys: |
             pixi-${{ runner.os }}-${{ runner.arch }}-
 
-      - name: Install Mojo 1.2 toolchain
+      - name: Install Mojo 1.3 toolchain
         run: pixi install
 
       - name: Setup Android SDK build-tools (aapt2, zipalign, apksigner) & Android NDK
@@ -536,9 +651,15 @@ jobs:
           python3 -c 'import json, sys; sys.path.insert(0, "tools"); import flint_pkg; print("[android-apk-verify] SDK/NDK readiness:", json.dumps(flint_pkg.detect_android_sdk(), indent=2))'
 
   macos-smoke:
-    name: macOS 14 (arm64) Native Mojo & Platform Compile Smoke
-    runs-on: macos-14
-    timeout-minutes: 30
+    name: macOS 15 (arm64) native ${{ matrix.suite }}
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [spark, studio, subsystems, jit, platform, package, ml]
+    env:
+      FLINT_NO_BUILD_STAMP_MOJO: "1"
+    runs-on: macos-15
+    timeout-minutes: ${{ (matrix.suite == 'studio' || matrix.suite == 'subsystems' || matrix.suite == 'package') && 90 || 30 }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
@@ -556,7 +677,7 @@ jobs:
           restore-keys: |
             pixi-${{ runner.os }}-${{ runner.arch }}-
 
-      - name: Install Mojo 1.2 toolchain via Pixi (macOS arm64)
+      - name: Install Mojo 1.3 toolchain via Pixi (macOS arm64)
         run: pixi install
 
       - name: Install MoltenVK & Vulkan loader (macOS arm64)
@@ -575,28 +696,57 @@ jobs:
           python3 tools/flint_cli.py new /tmp/flint-macos-smoke --template plugin-kit --json
           python3 tools/flint_cli.py test --project /tmp/flint-macos-smoke --dry-run --json
 
-      - name: Native Mojo macOS engine modules (minimal_spark, CocoaWindow, MacOsAudioUnitSink, MoltenVK attach_macos_surface) compile + smoke
+      - name: Prepare native build directory
         run: |
           if ! pixi run which mojo >/dev/null 2>&1; then
             echo "[macOS Smoke] ERROR: Mojo toolchain missing after pixi install; refusing silent skip." >&2
             exit 1
           fi
           mkdir -p build
-          export FLINT_NO_BUILD_STAMP_MOJO=1
-          # Compile real flagship minimal_spark & Flint Studio on macOS arm64 under --Werror
-          pixi run mojo build examples/minimal_spark/main.mojo -I src -I tests -O1 --fp-mode contract=off --Werror -o build/flint-spark-macos
+      - name: Render a headless Spark frame
+        if: matrix.suite == 'spark'
+        run: |
+          pixi run mojo build --target-accelerator apple-m1 examples/minimal_spark/main.mojo -I src -I tests -O1 --fp-mode contract=off --Werror -o build/flint-spark-macos
           FLINT_HEADLESS=1 ./build/flint-spark-macos --headless-smoke --out build/flint_spark_macos_smoke.png
           test -s build/flint_spark_macos_smoke.png
-          pixi run mojo build examples/studio/main.mojo -I src -I tests -O1 --fp-mode contract=off --Werror -o build/flint-studio-macos
+      - name: Compile model regressions for Apple Metal
+        if: matrix.suite == 'ml'
+        run: |
+          for model in trellis_text pixal3d ultratex; do
+            pixi run mojo build --target-accelerator apple-m1 "tests/test_flint_v5_${model}.mojo" -I src -I tests -O3 --fp-mode contract=off --Werror -o "build/test_${model}_metal"
+          done
+      - name: Run model regressions on an available Metal device
+        if: matrix.suite == 'ml'
+        run: |
+          device=$(swift -e 'import Metal; print(MTLCreateSystemDefaultDevice() != nil)')
+          if [[ "$device" == true ]]; then
+            export FLINT_ML_GPU=1 FLINT_ULTRATEX_GPU=1
+            for model in trellis_text pixal3d ultratex; do "build/test_${model}_metal"; done
+          else
+            echo 'Metal compile checks passed. This runner exposes no Metal device for inference.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Build and launch Studio headless
+        if: matrix.suite == 'studio'
+        run: |
+          pixi run mojo build --target-accelerator apple-m1 examples/studio/main.mojo -I src -I tests -O1 --fp-mode contract=off --Werror -o build/flint-studio-macos
           test -s build/flint-studio-macos
           FLINT_HEADLESS=1 ./build/flint-studio-macos --headless-smoke
-          # Compile and run real subsystem suite (AudioServer, JobPool, Input, UI, Platforms)
-          pixi run mojo build tests/test_flint_v5_audio_ui_input.mojo -I src -I tests -O1 --fp-mode contract=off --Werror -o build/test_macos_smoke
+
+      - name: Run audio, UI and input regressions
+        if: matrix.suite == 'subsystems'
+        run: |
+          pixi run mojo build --target-accelerator apple-m1 tests/test_flint_v5_audio_ui_input.mojo -I src -I tests -O1 --fp-mode contract=off --Werror -o build/test_macos_smoke
           FLINT_HEADLESS=1 ./build/test_macos_smoke
-          # Compile and run Apple Silicon ARM64 Pure-Mojo Wasm 2.0 W^X JIT Differential Suite (-O3 --Werror)
-          pixi run mojo build tests/test_flint_v6_wasm_jit.mojo -I src -I tests -O3 --fp-mode contract=off --Werror -o build/flint-v6-wasm-jit-macos
+
+      - name: Run JIT differential suite
+        if: matrix.suite == 'jit'
+        run: |
+          pixi run mojo build --target-accelerator apple-m1 tests/test_flint_v6_wasm_jit.mojo -I src -I tests -O3 --fp-mode contract=off --Werror -o build/flint-v6-wasm-jit-macos
           ./build/flint-v6-wasm-jit-macos
-          # Exercise live CocoaWindow + MacOsAudioUnitSink + MoltenVK attach_macos_surface + SwapchainSurface on macOS
+
+      - name: Exercise Cocoa, CoreAudio and a live MoltenVK swapchain
+        if: matrix.suite == 'platform'
+        run: |
           cat << 'EOF' > build/macos_platform_compile_smoke.mojo
           from flint.app.game_runtime import GamePresentPlugin, game_present_backend_for_target
           from flint.app.window_plugin import WindowPlugin
@@ -607,8 +757,11 @@ jobs:
           from flint.platform.ios_window import IosWindow
           from flint.platform.vulkan import VulkanGpu
           from flint.render.swapchain_surface import SwapchainSurface, SURFACE_COCOA_METAL, SURFACE_IOS
+          from test_flint_v5_platform_lifecycle import test_quit_signal_flag
           def main() raises:
-              var pool = JobPool(worker_count=2)
+              var pool = JobPool()
+              if not pool.start(2):
+                  raise Error("Could not start the native worker pool")
               var audio = AudioServer(sample_rate=48000)
               var ca_devs = enumerate_coreaudio_output_devices()
               var ca_sink = MacOsAudioUnitSink()
@@ -617,7 +770,7 @@ jobs:
               var cw = CocoaWindow()
               var cw_init = cw.initialize(320, 240, "Flint macOS Smoke")
               var vk = VulkanGpu()
-              var vk_ok = vk.initialize(enable_swapchain=True)
+              var vk_ok = vk.initialize()
               var sc_ok = False
               if vk_ok and cw_init and cw.ca_metal_layer != 0:
                   var sc = vk.attach_macos_surface(cw.ca_metal_layer, width=320, height=240)
@@ -634,13 +787,13 @@ jobs:
                   "ca_devs=", len(ca_devs),
                   "ca_opened=", ca_opened,
                   "ca_buf_cfg=", ca_buf_configured,
-                  SURFACE_COCOA_METAL, SURFACE_IOS, pool.worker_count, audio.sample_rate,
+                  SURFACE_COCOA_METAL, SURFACE_IOS, pool.workers, audio.sample_rate,
               )
               var vk_err = vk.error
               ca_sink.close()
               cw.shutdown()
-              vk.shutdown()
-              pool.shutdown()
+              vk.close()
+              pool.stop()
               _ = audio^
               _ = iw^
               _ = ss^
@@ -653,26 +806,53 @@ jobs:
               if len(ca_devs) > 0 and ca_devs[0].device_id != 0:
                   if not ca_opened or not ca_buf_configured:
                       raise Error("[macOS Live Smoke] ERROR: CoreAudio MacOsAudioUnitSink open or buffer_frame_size_configured failed")
+              test_quit_signal_flag()
           EOF
-          pixi run mojo build build/macos_platform_compile_smoke.mojo -I src -I tests -O1 --fp-mode contract=off --Werror -o build/macos_platform_compile_smoke
+          pixi run mojo build --target-accelerator apple-m1 build/macos_platform_compile_smoke.mojo -I src -I tests -O1 --fp-mode contract=off --Werror -o build/macos_platform_compile_smoke
           ./build/macos_platform_compile_smoke
-          # Out-of-root studio-game scaffold -> build -> publish macos (.app/.dmg) -> --headless-smoke from /tmp
+
+      - name: Publish and launch a standalone game bundle
+        if: matrix.suite == 'package'
+        run: |
           rm -rf /tmp/flint-macos-studio-game /tmp/flint-macos-studio-pub
           python3 tools/flint_cli.py new /tmp/flint-macos-studio-game --template studio-game --json
           mkdir -p /tmp/flint-macos-studio-game/build/macos
-          pixi run mojo build /tmp/flint-macos-studio-game/src/main.mojo \
+          # Pin a fresh test key in the host before building its loadable plugin.
+          seed_file=$(mktemp "$RUNNER_TEMP/flint-plugin-seed.XXXXXX")
+          trap 'rm -f "$seed_file"' EXIT
+          pubkey=$(PYTHONPATH=tools python3 - "$seed_file" <<'PYKEY'
+          import secrets, sys
+          from pathlib import Path
+          from flint_cli import _ed25519_public_key
+          seed = secrets.token_bytes(32)
+          Path(sys.argv[1]).write_bytes(seed)
+          print(_ed25519_public_key(seed).hex())
+          PYKEY
+          )
+          # The publisher looks up the prebuilt host by its underscored project slug.
+          pixi run mojo build -D "FLINT_EMBEDDED_PLUGIN_PUBKEY=$pubkey" --target-accelerator apple-m1 /tmp/flint-macos-studio-game/src/main.mojo \
             -I src -I /tmp/flint-macos-studio-game/src -I /tmp/flint-macos-studio-game/.flint/packages \
-            -O1 --fp-mode contract=off --Werror -o /tmp/flint-macos-studio-game/build/macos/flint-macos-studio-game
+            -O1 --fp-mode contract=off --Werror -o /tmp/flint-macos-studio-game/build/macos/flint_macos_studio_game
           python3 tools/flint_cli.py publish macos --project /tmp/flint-macos-studio-game --out /tmp/flint-macos-studio-pub --json
           APP_BIN="$(find /tmp/flint-macos-studio-pub -path '*.app/Contents/MacOS/*' -type f | head -n 1)"
           test -x "$APP_BIN"
+          # Sign the staged bytes after the publisher has rewritten Mach-O load paths.
+          PYTHONPATH=tools python3 - "$seed_file" "$(dirname "$APP_BIN")/../Frameworks/gameplay.dylib" <<'PYSIGN'
+          import hashlib, sys
+          from pathlib import Path
+          from flint_cli import _ed25519_sign
+          plugin = Path(sys.argv[2])
+          digest = hashlib.sha256(plugin.read_bytes()).digest()
+          signature = _ed25519_sign(Path(sys.argv[1]).read_bytes(), digest)
+          Path(str(plugin) + ".sig").write_text("ed25519:" + signature.hex() + "\n")
+          PYSIGN
           (cd /tmp && FLINT_HEADLESS=1 "$APP_BIN" --headless-smoke)
 
       - name: Upload macOS smoke artifacts
-        if: always()
+        if: always() && (matrix.suite == 'spark' || matrix.suite == 'studio')
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: macos-smoke-artifacts
+          name: macos-smoke-artifacts-${{ matrix.suite }}
           path: |
             build/flint_spark_macos_smoke.png
             build/flint-studio-macos
@@ -699,31 +879,10 @@ jobs:
           restore-keys: |
             pixi-${{ runner.os }}-${{ runner.arch }}-
 
-      - name: Resolve Mojo 1.2 toolchain via native Windows SDK or Pixi win-64
+      - name: Resolve Mojo 1.3 toolchain via native Windows SDK or Pixi win-64
         id: mojo
         shell: pwsh
-        run: |
-          # pixi.toml pins linux-64 / linux-aarch64 / osx-arm64 until Modular publishes win-64 packages.
-          # Use preinstalled native Mojo SDK (`FLINT_MOJO_BIN` or `mojo` on PATH) when present, or run
-          # `pixi install` only when `pixi.toml` explicitly enables `win-64` in `platforms = [...]`.
-          $mojoBin = $env:FLINT_MOJO_BIN
-          if (-not $mojoBin -and (Get-Command mojo -ErrorAction SilentlyContinue)) {
-            $mojoBin = (Get-Command mojo).Source
-          }
-          $pixiHasWin64 = Select-String -Path pixi.toml -Pattern '^\s*platforms\s*=.*win-64' -Quiet
-          if (-not $mojoBin -and $pixiHasWin64) {
-            pixi install
-            $mojoBin = (pixi run where.exe mojo 2>$null | Select-Object -First 1)
-          }
-          if ($mojoBin) {
-            Write-Host "[Windows Smoke] Using native Mojo SDK: $mojoBin"
-            "FLINT_MOJO_BIN=$mojoBin" | Out-File -FilePath $env:GITHUB_ENV -Append
-            "mojo_bin=$mojoBin" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-            "has_native_mojo=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          } else {
-            Write-Host "[Windows Smoke] Native win-64 Mojo toolchain not present (pixi.toml omits win-64 and FLINT_MOJO_BIN/mojo unavailable); running Windows Python/CLI/packaging verification."
-            "has_native_mojo=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          }
+        run: ./.github/scripts/resolve-windows-mojo.ps1
 
       - name: Verify CLI, bridge parity, templates, packaging & import graph on Windows
         shell: pwsh
@@ -747,9 +906,6 @@ jobs:
           $mojoCmd = $env:FLINT_MOJO_BIN
           if (-not $mojoCmd) {
             $mojoCmd = "${{ steps.mojo.outputs.mojo_bin }}"
-          }
-          if (-not $mojoCmd -and (Get-Command mojo -ErrorAction SilentlyContinue)) {
-            $mojoCmd = (Get-Command mojo).Source
           }
           if (-not $mojoCmd) {
             Write-Error "[Windows Smoke] ERROR: Mojo toolchain missing after has_native_mojo=true; refusing silent skip."
@@ -802,7 +958,9 @@ jobs:
           )
           from flint.render.swapchain_surface import SwapchainSurface, SURFACE_WIN32
           def main() raises:
-              var pool = JobPool(worker_count=2)
+              var pool = JobPool()
+              if not pool.start(2):
+                  raise Error("Could not start the native worker pool")
               var audio = AudioServer(sample_rate=48000)
               var ww = Win32Window()
               var win_ok = ww.initialize(320, 240, "Flint Win32 Smoke")
@@ -829,7 +987,7 @@ jobs:
                   "[Windows Live Smoke]",
                   game_present_backend_for_target(),
                   SURFACE_WIN32,
-                  pool.worker_count,
+                  pool.workers,
                   audio.sample_rate,
                   "win_ok=", win_ok,
                   "win_fb=", win_fb[0], "x", win_fb[1],
@@ -843,7 +1001,7 @@ jobs:
               )
               wasapi.close()
               winmm.close()
-              pool.shutdown()
+              pool.stop()
               _ = audio^
               _ = ww^
               _ = ss^
@@ -915,7 +1073,7 @@ jobs:
           restore-keys: |
             pixi-${{ runner.os }}-${{ runner.arch }}-
 
-      - name: Install Mojo 1.2 toolchain (aarch64)
+      - name: Install Mojo 1.3 toolchain (aarch64)
         run: pixi install
 
       - name: Build & run ARM64 Pure-Mojo Wasm 2.0 W^X JIT suite (-O3 --Werror)
@@ -953,7 +1111,7 @@ jobs:
           restore-keys: |
             pixi-${{ runner.os }}-${{ runner.arch }}-
 
-      - name: Install Mojo 1.2 toolchain
+      - name: Install Mojo 1.3 toolchain
         shell: bash
         run: |
           set -euo pipefail
@@ -988,9 +1146,9 @@ jobs:
           python3 tools/test_wasm_browser_features.py --live
 
   macos-cross-verify:
-    name: macOS 14 (arm64) Cross-Verify (Wasm JIT, Studio i18n, Swift & Mobile Scaffolds)
+    name: macOS 15 (arm64) Cross-Verify (Wasm JIT, Studio i18n, Swift & Mobile Scaffolds)
     if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci-full')
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 30
     permissions:
       contents: read
@@ -1011,7 +1169,7 @@ jobs:
           restore-keys: |
             pixi-${{ runner.os }}-${{ runner.arch }}-
 
-      - name: Install Mojo 1.2 toolchain via Pixi (macOS arm64)
+      - name: Install Mojo 1.3 toolchain via Pixi (macOS arm64)
         shell: bash
         run: |
           set -euo pipefail
@@ -1030,9 +1188,10 @@ jobs:
           set -euo pipefail
           mkdir -p build
           export FLINT_NO_BUILD_STAMP_MOJO=1
-          pixi run mojo build tests/test_flint_v6_wasm_jit.mojo -I src -I tests -O3 --fp-mode contract=off --Werror -o build/flint-v6-wasm-jit-macos-xverify
+          # The hosted M1 VM cannot auto-detect a Metal compilation target.
+          pixi run mojo build --target-accelerator apple-m1 tests/test_flint_v6_wasm_jit.mojo -I src -I tests -O3 --fp-mode contract=off --Werror -o build/flint-v6-wasm-jit-macos-xverify
           ./build/flint-v6-wasm-jit-macos-xverify
-          pixi run mojo build tests/test_flint_v6_w2_studio_ui_i18n.mojo -I src -I tests -O1 --fp-mode contract=off --Werror -o build/flint-v6-studio-ui-i18n-macos
+          pixi run mojo build --target-accelerator apple-m1 tests/test_flint_v6_w2_studio_ui_i18n.mojo -I src -I tests -O1 --fp-mode contract=off --Werror -o build/flint-v6-studio-ui-i18n-macos
           ./build/flint-v6-studio-ui-i18n-macos
 
   windows-x64-verify:
@@ -1065,28 +1224,10 @@ jobs:
           python tools/verify_mobile_scaffolds.py
           python -c "from pathlib import Path; s = Path('tests/test_flint_v6_wasm_jit.mojo').read_text(encoding='utf-8'); assert 'jit_compile_x86_64_win64' in s, 'Missing jit_compile_x86_64_win64 test coverage'; print('[windows-x64-verify] jit_compile_x86_64_win64 coverage confirmed')"
 
-      - name: Resolve Mojo 1.2 toolchain via native Windows SDK or Pixi win-64
+      - name: Resolve Mojo 1.3 toolchain via native Windows SDK or Pixi win-64
         id: mojo
         shell: pwsh
-        run: |
-          $mojoBin = $env:FLINT_MOJO_BIN
-          if (-not $mojoBin -and (Get-Command mojo -ErrorAction SilentlyContinue)) {
-            $mojoBin = (Get-Command mojo).Source
-          }
-          $pixiHasWin64 = Select-String -Path pixi.toml -Pattern '^\s*platforms\s*=.*win-64' -Quiet
-          if (-not $mojoBin -and $pixiHasWin64) {
-            pixi install
-            $mojoBin = (pixi run where.exe mojo 2>$null | Select-Object -First 1)
-          }
-          if ($mojoBin) {
-            Write-Host "[windows-x64-verify] Using native Mojo SDK: $mojoBin"
-            "FLINT_MOJO_BIN=$mojoBin" | Out-File -FilePath $env:GITHUB_ENV -Append
-            "mojo_bin=$mojoBin" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-            "has_native_mojo=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          } else {
-            Write-Host "[windows-x64-verify] Native win-64 Mojo toolchain not present; mobile scaffold & Win64 ABI static checks completed."
-            "has_native_mojo=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          }
+        run: ./.github/scripts/resolve-windows-mojo.ps1
 
       - name: Compile & run Win64 Wasm JIT suite (`jit_compile_x86_64_win64`) under --Werror
         if: steps.mojo.outputs.has_native_mojo == 'true'
@@ -1121,7 +1262,7 @@ jobs:
           restore-keys: |
             pixi-${{ runner.os }}-${{ runner.arch }}-
 
-      - name: Install Mojo 1.2 toolchain
+      - name: Install Mojo 1.3 toolchain
         run: pixi install
 
       - name: Run 2,000-iteration Pure-Mojo Fuzz Soak across all 10 targets (including wasm)
@@ -1154,7 +1295,7 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
-      - name: Install Mojo 1.2 toolchain
+      - name: Install Mojo 1.3 toolchain
         run: pixi install
 
       - name: Environment report

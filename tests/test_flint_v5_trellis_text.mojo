@@ -2,6 +2,8 @@
 tables, FlexiCubes extraction, the Gaussian head and colour baking, mesh clean-up and the
 reference renderer. The full pipeline is checked by examples/trellis_text."""
 
+from flint.platform.os import env_now
+from flint.ml.trellis_gpu import TrellisGpu
 from std.math import sqrt
 from std.testing import assert_almost_equal, assert_equal, assert_true
 from flint.ml.tensor import DT_I32, Tensor
@@ -300,7 +302,32 @@ def test_transfer_colors_facing() raises:
     assert_equal(target.colors[2], 0)
 
 
+def test_device_attention() raises:
+    # Packed Q/K/V with distinct offsets, two heads, and a final partial key tile.
+    var gpu = TrellisGpu()
+    var empty = gpu.empty(0, 80)
+    var normalized = gpu.group_norm(empty, 8, 1e-6, -1, -1)
+    assert_equal(normalized.count(), 0)
+    var q = Tensor.zeros([3, 161])
+    var kv = Tensor.zeros([69, 322])
+    for i in range(len(q.f)):
+        q.f[i] = Float32(i % 11 - 5) / 8
+    for i in range(len(kv.f)):
+        kv.f[i] = Float32(i % 17 - 8) / 8
+    var query = gpu.upload(q)
+    var keys = gpu.upload(kv)
+    var baseline = gpu.full_attention(query, 1, keys, 1, 162, 2, 80)
+    var expected = gpu.download(baseline)
+    gpu.tensor_core_attention = True
+    var tiled = gpu.full_attention(query, 1, keys, 1, 162, 2, 80)
+    var actual = gpu.download(tiled)
+    for i in range(len(expected.f)):
+        assert_true(abs(actual.f[i] - expected.f[i]) <= 0.0005)
+
+
 def main() raises:
+    if env_now("FLINT_ML_GPU") == "1":
+        test_device_attention()
     test_torch_noise()
     test_schedule()
     test_downsample()

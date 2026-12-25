@@ -4,7 +4,6 @@ from std.ffi import external_call
 from std.math import cos, exp, fma, isfinite, log, sin, sqrt
 from max.gpu.host import DeviceAttribute, DeviceContext
 from max.gpu import global_idx
-from std.sys._assembly import inlined_assembly
 from flint.assets.image import NativeImage
 from flint.ml.gen3d_gpu_runtime import DeviceActHandle, Gen3dGpuRuntime
 from flint.ml.gpu import FP
@@ -100,15 +99,14 @@ def scatter_dit_tokens_to_vae_views_dev(
     out.dtype = DT_F32
 
     if rt.has_gpu() and fg_bf16_ptr != 0 and total_elems > 0:
+        var has_bg = len(bg_tile.f) >= tile_tokens * channels
+        var bg_dev = DeviceActHandle()
+        if has_bg:
+            bg_dev = rt.upload_ptr_f32(bg_tile.fptr(), tile_tokens, channels)
         ref gm = rt.gpu.value()
         var dst_slot = gm.alloc_bytes(total_elems * 4)
         var dst_addr = Int(gm.ptr_bytes(dst_slot))
-        var has_bg = len(bg_tile.f) >= tile_tokens * channels
-        var bg_dev = DeviceActHandle()
-        var bg_addr = dst_addr
-        if has_bg:
-            bg_dev = rt.upload_ptr_f32(bg_tile.fptr(), tile_tokens, channels)
-            bg_addr = rt.device_ptr(bg_dev)
+        var bg_addr = rt.device_ptr(bg_dev) if has_bg else dst_addr
         gm.ctx.enqueue_function[_fill_vae_views_from_bg_gpu_kernel](
             FP(unsafe_from_address=bg_addr),
             FP(unsafe_from_address=dst_addr),
@@ -653,7 +651,7 @@ def _philox(thread: Int, counter: Int, seed: UInt32) -> SIMD[DType.uint32, 4]:
     return SIMD[DType.uint32, 4](x, y, z, w)
 
 
-def _cuda_noise(
+def _device_noise(
     dest: Pointer[Float32, MutAnyOrigin],
     length: Int32,
     stride: Int32,
@@ -672,26 +670,11 @@ def _cuda_noise(
             comptime circle = Float32(1.4629180792671596e-9)
             var u = fma(Float32(words[pair * 2]), unit, unit * 0.5)
             var phi = fma(Float32(words[pair * 2 + 1]), circle, circle * 0.5)
-            var radius = inlined_assembly[
-                "sqrt.rn.f32 $0, $1;",
-                Float32,
-                constraints="=f,f",
-                has_side_effect=False,
-            ](-2 * Float32(log(Float64(u))))
-            var sn = inlined_assembly[
-                "sin.approx.f32 $0, $1;",
-                Float32,
-                constraints="=f,f",
-                has_side_effect=False,
-            ](phi)
+            var radius = sqrt(-2 * log(u))
+            var sn = sin(phi)
             dest.unsafe_store(pos, Float32(BFloat16(sn * radius)))
             if pos + Int(stride) < Int(length):
-                var cs = inlined_assembly[
-                    "cos.approx.f32 $0, $1;",
-                    Float32,
-                    constraints="=f,f",
-                    has_side_effect=False,
-                ](phi)
+                var cs = cos(phi)
                 dest.unsafe_store(
                     pos + Int(stride), Float32(BFloat16(cs * radius))
                 )
@@ -719,29 +702,26 @@ def ultratex_noise(
     var result = Tensor.zeros([n, 128])
     if env_now("FLINT_ULTRATEX_GPU") == "1":
         var ctx = DeviceContext()
-        if ctx.target.is_nvidia_gpu():
-            if threads == 0:
-                var sms = ctx.get_attribute(
-                    DeviceAttribute.MULTIPROCESSOR_COUNT
-                )
-                var resident = ctx.get_attribute(
-                    DeviceAttribute.MAX_THREADS_PER_MULTIPROCESSOR
-                )
+        if threads == 0:
+            threads = 132 * 2048
+            if ctx.target.is_nvidia_gpu():
+                var sms = ctx.device().get_attribute(DeviceAttribute.MULTIPROCESSOR_COUNT)
+                var resident = ctx.device().get_attribute(DeviceAttribute.MAX_THREADS_PER_MULTIPROCESSOR)
                 threads = sms * (resident // 256) * 256
-            threads = min(threads, ((count + 255) // 256) * 256)
-            var buf = ctx.enqueue_create_buffer[DType.float32](count)
-            ctx.enqueue_function[_cuda_noise](
-                buf.unsafe_ptr(),
-                Int32(count),
-                Int32(threads),
-                seed,
-                grid_dim=threads // 256,
-                block_dim=256,
-            )
-            with buf.map_to_host() as host:
-                for i in range(count):
-                    result.f[i] = host[i]
-            return result^
+        threads = min(threads, ((count + 255) // 256) * 256)
+        var buf = ctx.enqueue_create_buffer[DType.float32](count)
+        ctx.enqueue_function[_device_noise](
+            buf.unsafe_ptr(),
+            Int32(count),
+            Int32(threads),
+            seed,
+            grid_dim=threads // 256,
+            block_dim=256,
+        )
+        with buf.map_to_host() as host:
+            for i in range(count):
+                result.f[i] = host[i]
+        return result^
     if threads == 0:
         # CPU-only runs use the launch geometry of the upstream H100.
         threads = 132 * 2048

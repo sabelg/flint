@@ -42,7 +42,10 @@ V5_EXCLUDE=()   # v5 suite basenames that must not run here (none today)
 
 # Studio group: STUDIO_TEST_SUITES from tools/flint.sh (built at -O1 by `flint.sh test studio
 # --build-only`) plus the profile-compare CLI test. Run headless like the CPU suites.
-STUDIO_SUITES=("studio_profile_compare  tests/test_studio_profile_compare.sh")
+STUDIO_SUITES=()
+if [[ -z "${FLINT_STUDIO_SHARDS:-}" || "${FLINT_STUDIO_SHARD:-}" == 0 ]]; then
+    STUDIO_SUITES+=("studio_profile_compare  tests/test_studio_profile_compare.sh")
+fi
 mapfile -t _studio_names < <(bash "${ROOT}/tools/flint.sh" test --list-studio-suites)
 if [[ "${#_studio_names[@]}" -eq 0 ]]; then
     echo "[CI] ERROR: failed to query STUDIO_TEST_SUITES from tools/flint.sh" >&2
@@ -169,14 +172,20 @@ if [[ "$pr_fast" -eq 1 ]]; then
             _flip_cand="${ROOT}/build/shots/pr_fast_spark.png"
             mkdir -p "${ROOT}/build/shots"
             stamp "Rendering real Lavapipe candidate frame -> ${_flip_cand#${ROOT}/}"
+            _spark_env=(env -u WAYLAND_DISPLAY -u DISPLAY VK_ICD_FILENAMES="$_flip_lvp" VK_DRIVER_FILES="$_flip_lvp" FLINT_HEADLESS=1)
+            _spark_cmd=("${ROOT}/build/flint-spark" --shots --profiler-sample-us 91 205 --out "$_flip_cand")
             if bash "${ROOT}/tools/flint.sh" build spark > "$LOG_DIR/flip_render_build.log" 2>&1 \
-                && env -u WAYLAND_DISPLAY -u DISPLAY VK_ICD_FILENAMES="$_flip_lvp" VK_DRIVER_FILES="$_flip_lvp" FLINT_HEADLESS=1 \
-                    "${ROOT}/build/flint-spark" --shots --profiler-sample-us 91 205 --out "$_flip_cand" > "$LOG_DIR/flip_render.log" 2>&1 \
+                && "${_spark_env[@]}" "${_spark_cmd[@]}" > "$LOG_DIR/flip_render.log" 2>&1 \
                 && [[ -f "$_flip_cand" ]]; then
                 export FLINT_PR_FLIP_CANDIDATE="$_flip_cand"
             else
                 if [[ "${FLINT_STRICT_GOLDEN:-0}" == "1" ]]; then
                     cat "$LOG_DIR/flip_render_build.log" "$LOG_DIR/flip_render.log" 2>/dev/null || true
+                    if [[ -x "${_spark_cmd[0]}" && -f "$LOG_DIR/flip_render.log" ]] && command -v gdb >/dev/null; then
+                        "${_spark_env[@]}" gdb -nx -batch -ex run -ex 'bt 20' --args "${_spark_cmd[@]}" \
+                            > "$LOG_DIR/flip_backtrace.log" 2>&1 || true
+                        tail -n 25 "$LOG_DIR/flip_backtrace.log"
+                    fi
                     stamp "FAIL: Lavapipe candidate render failed with FLINT_STRICT_GOLDEN=1 (refusing WARN+SKIP downgrade)"
                     exit 1
                 fi
@@ -231,25 +240,17 @@ if [[ "$pr_fast" -eq 1 ]]; then
             _labs_to_run+=("$_lab")
         done
         if [[ "${#_labs_to_run[@]}" -gt 0 ]]; then
-            stamp "Running ${#_labs_to_run[@]} impacted EngineBenchSuite lab(s) in parallel (FLINT_CI_JOBS=${_lab_jobs}): ${_labs_to_run[*]}"
+            # Use the same optimization level as the full gate. Finish all builds
+            # before timing any lab so compilers don't compete with the samples.
+            stamp "Building impacted labs (-O3, ${_lab_jobs} jobs): ${_labs_to_run[*]}"
+            mkdir -p "${ROOT}/build/labs"
             _lab_pids=()
-            _lab_names=()
             _lab_active=0
             for _lab in "${_labs_to_run[@]}"; do
                 rm -f "${ROOT}/build/labs/lab_${_lab}_perf.csv"
-                if [[ "$_lab" == "render" ]]; then
-                    if [[ -n "$_lab_lvp" ]]; then
-                        env -u WAYLAND_DISPLAY -u DISPLAY VK_ICD_FILENAMES="$_lab_lvp" VK_DRIVER_FILES="$_lab_lvp" FLINT_HEADLESS=1 \
-                            bash tools/flint.sh lab render --fast > "$LOG_DIR/lab_render.log" 2>&1 &
-                    else
-                        env -u WAYLAND_DISPLAY -u DISPLAY FLINT_HEADLESS=1 \
-                            bash tools/flint.sh lab render --fast > "$LOG_DIR/lab_render.log" 2>&1 &
-                    fi
-                else
-                    bash tools/flint.sh lab "$_lab" --fast > "$LOG_DIR/lab_${_lab}.log" 2>&1 &
-                fi
+                bash tools/flint.sh compile-one "${ROOT}/labs/lab_${_lab}.mojo" \
+                    "${ROOT}/build/labs/flint-lab-${_lab}" -O3 > "$LOG_DIR/lab_${_lab}.log" 2>&1 &
                 _lab_pids+=("$!")
-                _lab_names+=("$_lab")
                 _lab_active=$(( _lab_active + 1 ))
                 if (( _lab_active >= _lab_jobs )); then
                     wait -n || true
@@ -259,8 +260,27 @@ if [[ "$pr_fast" -eq 1 ]]; then
             _lab_fail=0
             for _idx in "${!_lab_pids[@]}"; do
                 _lpid="${_lab_pids[$_idx]}"
-                _lname="${_lab_names[$_idx]}"
+                _lname="${_labs_to_run[$_idx]}"
                 if ! wait "$_lpid"; then
+                    tail -n 30 "$LOG_DIR/lab_${_lname}.log" || true
+                    stamp "FAIL build lab_${_lname}"
+                    _lab_fail=1
+                fi
+            done
+            if (( _lab_fail != 0 )); then
+                exit 1
+            fi
+            for _lname in "${_labs_to_run[@]}"; do
+                stamp "Measuring lab_${_lname}"
+                _lab_cmd=(bash tools/flint.sh lab "$_lname")
+                if [[ "$_lname" == "render" ]]; then
+                    _lab_env=(env -u WAYLAND_DISPLAY -u DISPLAY FLINT_HEADLESS=1)
+                    if [[ -n "$_lab_lvp" ]]; then
+                        _lab_env+=(VK_ICD_FILENAMES="$_lab_lvp" VK_DRIVER_FILES="$_lab_lvp")
+                    fi
+                    _lab_cmd=("${_lab_env[@]}" "${_lab_cmd[@]}")
+                fi
+                if ! "${_lab_cmd[@]}" >> "$LOG_DIR/lab_${_lname}.log" 2>&1; then
                     tail -n 30 "$LOG_DIR/lab_${_lname}.log" || true
                     stamp "FAIL lab_${_lname}"
                     _lab_fail=1

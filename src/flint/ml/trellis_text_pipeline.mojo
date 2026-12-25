@@ -15,9 +15,8 @@ CLIP ViT-L/14 matches best to the prompt (`flint.ml.trellis_clip`). It runs stag
 stage over all seeds, so the text is encoded once and each network's weights are
 loaded onto the GPU once.
 
-`fast_attention` runs the flows' attention on fp16 tensor cores (TrellisGpu
-`tensor_core_attention`): much faster, but a seed no longer reproduces the default
-float32-attention sample exactly.
+`fast_attention` selects streamed MAX workgroup attention for 80-channel heads.
+Its FP32 reductions can produce a different sample for the same seed.
 
 `model_dir` is a TRELLIS-text-xlarge checkout (MIT): `ckpts/` with both text flows,
 `shared/ckpts/` with the TRELLIS-image-large structure and mesh decoders, and `clip/`
@@ -345,7 +344,7 @@ def generate_trellis_text_best(
     var result = TrellisBestOf()
     result.seeds = seeds.copy()
     var mesh_decoder = TrellisMeshDecoder(root + "shared/ckpts/slat_dec_mesh_swin8_B_64l8m256c_fp16.safetensors")
-    var best_score = -Float32.MAX
+    var best_score = -Float32.max
     for i in range(n_seeds):
         if coords[i].shape[0] == 0:
             result.scores.append(-1)

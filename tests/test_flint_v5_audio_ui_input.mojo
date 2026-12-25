@@ -21,7 +21,7 @@ from std.atomic import Atomic, Ordering
 from std.collections import List
 from std.ffi import external_call
 from std.math import sin, cos, sqrt, log10, abs, isnan, isinf
-from std.sys.info import size_of
+from std.sys.info import CompilationTarget, size_of
 from std.testing import assert_true, assert_equal, assert_false
 from flint.core.math import Vec3
 from flint.core.jobs import JobPool
@@ -243,7 +243,11 @@ from flint.audio.speech import (
     SPEECH_PRIO_NORMAL,
     SPEECH_PRIO_HIGH,
     SPEECH_PRIO_CRITICAL,
+    SPEECH_ROUTE_ATSPI2,
     SPEECH_ROUTE_FORMANT,
+    SPEECH_ROUTE_NSACCESSIBILITY,
+    SPEECH_ROUTE_UIA,
+    _SPEECH_IS_WINDOWS,
     _build_dbus_hello_frame,
     _build_atspi2_announcement_frame,
     _dbus_hex_uid,
@@ -590,6 +594,8 @@ from flint.input.input_map import (
 )
 from flint.input.plugin import InputPlugin, InputStateResource
 from flint.net import NetTransport, UdpSocket
+from flint.net.socket_udp import DARWIN_F_SETFL, DARWIN_O_NONBLOCK
+from flint.net.ws_transport import _ws_darwin_fcntl
 from flint.platform.logind import (
     LOGIND_EVENT_PAUSE_DEVICE,
     LOGIND_EVENT_RESUME_DEVICE,
@@ -1767,7 +1773,10 @@ def _sample_de_xkb_keymap() -> String:
 
 
 def _count_open_fds() -> Int:
-    return len(list_directory("/proc/self/fd"))
+    comptime if CompilationTarget.is_macos():
+        return len(list_directory("/dev/fd"))
+    else:
+        return len(list_directory("/proc/self/fd"))
 
 
 def _send_fds_msg(sock_fd: Int, data: List[UInt8], fds: List[Int32]) -> Bool:
@@ -1926,6 +1935,11 @@ def test_f23_wayland_desktop_parity() raises:
     xkb_edge.set_modifiers(XKB_MOD_SHIFT, 0, 0, 0)
     assert_equal(xkb_edge.translate_key_to_utf8(16), "Q")
 
+    comptime if CompilationTarget.is_linux():
+        _test_linux_wayland_socket_protocol()
+
+
+def _test_linux_wayland_socket_protocol() raises:
     # 3. WaylandWindow protocol injection over real AF_UNIX socketpair:
     #    fractional scale, SSD configure, XKB memfd SCM_RIGHTS, clipboard, DnD
     var sv = List[Int32](length=2, fill=-1)
@@ -2860,6 +2874,16 @@ def test_f23_wayland_desktop_parity() raises:
     assert_equal(_count_open_fds(), fds_dnd_before)
 
 
+def _test_nonblocking_socketpair(mut fds: List[Int32]) raises:
+    comptime if CompilationTarget.is_macos():
+        assert_equal(external_call["socketpair", Int32](Int32(1), Int32(1), Int32(0), Int(fds.unsafe_ptr())), Int32(0))
+        for i in range(2):
+            # Darwin applies O_NONBLOCK via fcntl after socketpair.
+            assert_equal(_ws_darwin_fcntl(fds[i], DARWIN_F_SETFL, Int(DARWIN_O_NONBLOCK)), Int32(0))
+    else:
+        assert_equal(external_call["socketpair", Int32](Int32(1), Int32(1 | 0x800), Int32(0), Int(fds.unsafe_ptr())), Int32(0))
+
+
 def test_f24_x11_desktop_parity() raises:
     var x11 = X11Window()
 
@@ -2976,7 +3000,7 @@ def test_f24_x11_desktop_parity() raises:
 
     # 5. Regression: wire MappingNotify (byte 4 == 1, byte 1 == 0) + PutImage alpha normalization over socketpair
     var xsv = List[Int32](length=2, fill=-1)
-    assert_equal(external_call["socketpair", Int32](Int32(1), Int32(1 | 0x800), Int32(0), Int(xsv.unsafe_ptr())), Int32(0))
+    _test_nonblocking_socketpair(xsv)
     var x_wire = X11Window()
     x_wire.uncapped = True
     x_wire.fd = Int(xsv[0])
@@ -3011,7 +3035,7 @@ def test_f24_x11_desktop_parity() raises:
     x_wire.process_events()
     assert_equal(x_wire.keymap[0], 122)  # refreshed via GetKeyboardMapping!
     var req_buf = List[UInt8](length=64, fill=0)
-    var n_gkm = Int(external_call["recv", Int64](xsv[1], req_buf.unsafe_ptr(), Int64(64), Int32(64)))
+    var n_gkm = Int(external_call["recv", Int64](xsv[1], req_buf.unsafe_ptr(), Int64(len(req_buf)), Int32(0)))
     assert_true(n_gkm >= 8)
     assert_equal(Int(req_buf[0]), 101)  # GetKeyboardMapping opcode
 
@@ -3019,7 +3043,7 @@ def test_f24_x11_desktop_parity() raises:
     var px = List[UInt32](length=4, fill=UInt32(0x00112233))
     x_wire.present(px, 4, 1)
     var put_buf = List[UInt8](length=64, fill=0)
-    var n_put = Int(external_call["recv", Int64](xsv[1], put_buf.unsafe_ptr(), Int64(64), Int32(64)))
+    var n_put = Int(external_call["recv", Int64](xsv[1], put_buf.unsafe_ptr(), Int64(len(put_buf)), Int32(0)))
     assert_equal(n_put, 24 + 16)
     assert_equal(Int(put_buf[0]), 72)  # PutImage
     assert_equal(x11_get32(put_buf, 24), Int(0xFF112233))
@@ -3059,7 +3083,7 @@ def test_f24_x11_desktop_parity() raises:
 
     # 6a. Same-batch [MappingNotify, KeyPress] -> inline refresh yields 'a' (97), NOT stale 'q' (113)
     var sv6a = List[Int32](length=2, fill=-1)
-    assert_equal(external_call["socketpair", Int32](Int32(1), Int32(1 | 0x800), Int32(0), Int(sv6a.unsafe_ptr())), Int32(0))
+    _test_nonblocking_socketpair(sv6a)
     var xb = X11Window()
     xb.fd = Int(sv6a[0])
     xb.min_keycode = 24; xb.max_keycode = 25; xb.keysyms_per_keycode = 2
@@ -3078,7 +3102,7 @@ def test_f24_x11_desktop_parity() raises:
 
     # 6b. MappingNotify + 16B partial KeyPress (remaining 16B + GetKeyboardMapping reply on server_fd)
     var sv6b = List[Int32](length=2, fill=-1)
-    assert_equal(external_call["socketpair", Int32](Int32(1), Int32(1 | 0x800), Int32(0), Int(sv6b.unsafe_ptr())), Int32(0))
+    _test_nonblocking_socketpair(sv6b)
     var xs = X11Window()
     xs.fd = Int(sv6b[0])
     xs.min_keycode = 24; xs.max_keycode = 25; xs.keysyms_per_keycode = 2
@@ -3101,7 +3125,7 @@ def test_f24_x11_desktop_parity() raises:
 
     # 6c. Direct _wait_reply() via intern_atom() with 16B partial KeyPress already in incoming
     var sv6c = List[Int32](length=2, fill=-1)
-    assert_equal(external_call["socketpair", Int32](Int32(1), Int32(1 | 0x800), Int32(0), Int(sv6c.unsafe_ptr())), Int32(0))
+    _test_nonblocking_socketpair(sv6c)
     var xi = X11Window()
     xi.fd = Int(sv6c[0])
     xi.min_keycode = 24; xi.max_keycode = 25; xi.keysyms_per_keycode = 2
@@ -3128,7 +3152,7 @@ def test_f24_x11_desktop_parity() raises:
 
     # 6d. X11Window.close() after peer close_fd without initialize() (MSG_NOSIGNAL / no SIGPIPE)
     var sv6d = List[Int32](length=2, fill=-1)
-    assert_equal(external_call["socketpair", Int32](Int32(1), Int32(1 | 0x800), Int32(0), Int(sv6d.unsafe_ptr())), Int32(0))
+    _test_nonblocking_socketpair(sv6d)
     var xd = X11Window()
     xd.fd = Int(sv6d[0])
     xd.window_id = 0x300001
@@ -5281,8 +5305,9 @@ def test_w1c_platform_os_haptics_and_desktop_cutover() raises:
     assert_true(th != UInt64(0), "os_spawn_thread must spawn a thread cleanly")
     assert_true(os_join_thread(th), "os_join_thread must join cleanly")
     assert_equal(flag[0], Int32(0x1C77))
-    assert_true(is_directory("/tmp"))
-    assert_false(is_symlink("/tmp"))
+    assert_true(is_directory("/tmp", follow_symlinks=True))
+    assert_true(is_directory("."))
+    assert_false(is_symlink("."))
     _ = last_errno()
 
     # 2. WaylandWindow ephemeral proxy release via wl_display.delete_id & destroy_shared
@@ -5425,7 +5450,7 @@ def test_v7_cross_os_swapchain_mobile_cursor_and_os_cutover() raises:
     var mem = os_virtual_alloc(4096)
     assert_true(mem != 0)
     Pointer[UInt32, origin=MutAnyOrigin](unsafe_from_address=mem)[unsafe_offset=0] = UInt32(0xCAFEBABE)
-    assert_equal(Pointer[UInt32, origin=ImmutAnyOrigin](unsafe_from_address=mem)[unsafe_offset=0], UInt32(0xCAFEBABE))
+    assert_equal(Pointer[UInt32, origin=ImmAnyOrigin](unsafe_from_address=mem)[unsafe_offset=0], UInt32(0xCAFEBABE))
     assert_true(os_wake_address_single(mem))
     assert_true(os_wake_address_all(mem))
     assert_true(os_virtual_free(mem, 4096))
@@ -5570,10 +5595,10 @@ def test_v8_cross_os_kms_mobile_hidraw_input_and_speech() raises:
     Pointer[Int32, origin=MutAnyOrigin](unsafe_from_address=Int(act_addr) + ANATIVE_ACTIVITY_OFF_SDK_VERSION)[unsafe_offset=0] = Int32(34)
     Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=Int(act_addr) + ANATIVE_ACTIVITY_OFF_ASSET_MANAGER)[unsafe_offset=0] = UInt64(0x2222)
     ANativeActivity_onCreate(act_addr, UInt64(0), 0)
-    var fn_pause = Pointer[UInt64, origin=ImmutAnyOrigin](unsafe_from_address=Int(cbs_addr) + ANATIVE_CB_OFF_PAUSE)[unsafe_offset=0]
-    var fn_rect = Pointer[UInt64, origin=ImmutAnyOrigin](unsafe_from_address=Int(cbs_addr) + ANATIVE_CB_OFF_CONTENT_RECT)[unsafe_offset=0]
-    var fn_win_cr = Pointer[UInt64, origin=ImmutAnyOrigin](unsafe_from_address=Int(cbs_addr) + ANATIVE_CB_OFF_WINDOW_CREATED)[unsafe_offset=0]
-    var fn_lowmem = Pointer[UInt64, origin=ImmutAnyOrigin](unsafe_from_address=Int(cbs_addr) + ANATIVE_CB_OFF_LOW_MEMORY)[unsafe_offset=0]
+    var fn_pause = Pointer[UInt64, origin=ImmAnyOrigin](unsafe_from_address=Int(cbs_addr) + ANATIVE_CB_OFF_PAUSE)[unsafe_offset=0]
+    var fn_rect = Pointer[UInt64, origin=ImmAnyOrigin](unsafe_from_address=Int(cbs_addr) + ANATIVE_CB_OFF_CONTENT_RECT)[unsafe_offset=0]
+    var fn_win_cr = Pointer[UInt64, origin=ImmAnyOrigin](unsafe_from_address=Int(cbs_addr) + ANATIVE_CB_OFF_WINDOW_CREATED)[unsafe_offset=0]
+    var fn_lowmem = Pointer[UInt64, origin=ImmAnyOrigin](unsafe_from_address=Int(cbs_addr) + ANATIVE_CB_OFF_LOW_MEMORY)[unsafe_offset=0]
     assert_true(fn_pause != 0 and fn_rect != 0 and fn_win_cr != 0 and fn_lowmem != 0)
     # Invoke wired callbacks directly like Android runtime does
     comptime Cb1 = def(UInt64) thin abi("C") -> None
@@ -5835,15 +5860,22 @@ def test_v9_cross_os_audio_ios_xkb_window_facade_and_kit_plugins() raises:
     assert_false(aa.is_open())
     assert_false(aa.open(sample_rate=48000, channels=2))  # libaaudio.so absent on desktop Linux
     aa.close()
-    assert_false(configure_ios_audio_session())
-    assert_false(set_audio_session_active(True))
+    comptime if CompilationTarget.is_macos():
+        # AVAudioSession can be present on macOS. Check rejection of an invalid
+        # category, then exercise activation and release any acquired session.
+        assert_false(configure_ios_audio_session(category="FlintInvalidAudioCategory"))
+        if configure_ios_audio_session() and set_audio_session_active(True):
+            assert_true(set_audio_session_active(False))
+    else:
+        assert_false(configure_ios_audio_session())
+        assert_false(set_audio_session_active(True))
 
     # 3. AudioServer.pause_all() / resume_all() wired inside _consume_lifecycle_transition
     var srv_lc = AudioServer(48000, 128)
     var st_lc = GamePresentStateResource()
     var ren_lc = ScalableRenderer(RENDER_TIER_0_HEADLESS_SIMD, 64, 64)
-    var srv_ptr = Optional[Pointer[AudioServer, ImmutAnyOrigin]](
-        Pointer[AudioServer, ImmutAnyOrigin](unsafe_from_address=Int(Pointer(to=srv_lc)))
+    var srv_ptr = Optional[Pointer[AudioServer, ImmAnyOrigin]](
+        Pointer[AudioServer, ImmAnyOrigin](unsafe_from_address=Int(Pointer(to=srv_lc)))
     )
     assert_false(st_lc.audio_paused)
     _consume_lifecycle_transition(LifecycleEvent(LIFECYCLE_PAUSE, 0, 64, 64, 0), st_lc, ren_lc, srv_ptr)
@@ -6087,7 +6119,7 @@ def test_v10_kms_x11_os_wasapi_hidraw_speech_cvars_cutover() raises:
     var mapping = os_mmap_file(mm_path, writable=False)
     assert_true(mapping.valid())
     assert_equal(mapping.size, len(payload_bytes))
-    var ptr_u8 = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=mapping.addr)
+    var ptr_u8 = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=mapping.addr)
     assert_equal(ptr_u8[unsafe_offset=0], UInt8(70))   # 'F'
     assert_equal(ptr_u8[unsafe_offset=16], UInt8(75))  # 'K'
     _ = os_munmap_file(mapping)
@@ -6280,7 +6312,7 @@ def test_v11b_kms_atomic_x11_pacing_audio_mobile_speech_switch() raises:
     assert_equal(x11_pacing_remaining_ms(1.000, 1.010, 100.0), 0)
     assert_equal(x11_pacing_remaining_ms(1.000, 1.020, 100.0), 0)
     var xsv = List[Int32](length=2, fill=-1)
-    assert_equal(external_call["socketpair", Int32](Int32(1), Int32(1 | 0x800), Int32(0), Int(xsv.unsafe_ptr())), Int32(0))
+    _test_nonblocking_socketpair(xsv)
     var xw = X11Window()
     xw.fd = Int(xsv[0])
     xw.window_id = 10
@@ -6578,10 +6610,20 @@ def test_v12b_macos_hidraw_speech_motionkit_switch_and_safearea() raises:
     assert_true(utt_id > 0)
     # Same focus on next frame deduplicates (no spam)
     assert_equal(narrate_ui_focus(sq_def, ui_ctx, role="button"), 0)
-    # Polling with allow_atspi2=True gracefully falls back to FormantTTS when AT-SPI2/D-Bus is absent
+    # Only the offline fallback returns PCM. A native announcement has no clip.
     var pol = sq_def.poll_and_sync(is_audio_playing=False)
     assert_true(pol[0])
-    assert_true(pol[1].valid or sq_def.queue.last_route() == SPEECH_ROUTE_FORMANT)
+    var route = sq_def.queue.last_route()
+    assert_equal(pol[1].valid, route == SPEECH_ROUTE_FORMANT)
+    if not pol[1].valid:
+        comptime if CompilationTarget.is_linux():
+            assert_equal(route, SPEECH_ROUTE_ATSPI2)
+        elif CompilationTarget.is_macos():
+            assert_equal(route, SPEECH_ROUTE_NSACCESSIBILITY)
+        elif _SPEECH_IS_WINDOWS:
+            assert_equal(route, SPEECH_ROUTE_UIA)
+        else:
+            raise Error("Expected offline speech on a platform without native announcements")
     ui_ctx.end_frame()
 
     # 5. MotionKit `is_settled()`, disabled/popup gating & `glass_any_unsettled` idle-sleep scheduling
@@ -6654,7 +6696,7 @@ def _mock_jni_get_env(vm: UInt64, env_out: Int, ver: Int32) abi("C") -> Int32:
 def _mock_jni_attach(vm: UInt64, env_out: Int, args: Int) abi("C") -> Int32:
     _ = args
     # Convention for this mock: vm + 8 holds the mock JNIEnv* address, vm + 16 is attach counter
-    var env_ptr = Pointer[UInt64, origin=ImmutAnyOrigin](unsafe_from_address=Int(vm) + 8)[unsafe_offset=0]
+    var env_ptr = Pointer[UInt64, origin=ImmAnyOrigin](unsafe_from_address=Int(vm) + 8)[unsafe_offset=0]
     Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=env_out)[unsafe_offset=0] = env_ptr
     var cnt_p = Pointer[Int64, origin=MutAnyOrigin](unsafe_from_address=Int(vm) + 16)
     cnt_p[unsafe_offset=0] = cnt_p[unsafe_offset=0] + Int64(1)
@@ -6677,7 +6719,7 @@ def _mock_jni_get_mid(env: UInt64, cls: UInt64, name_p: Int, sig_p: Int) abi("C"
     _ = sig_p
     if cls == 0 or name_p == 0:
         return UInt64(0)
-    var b0 = Int(Pointer[UInt8, origin=ImmutAnyOrigin](unsafe_from_address=name_p)[unsafe_offset=0])
+    var b0 = Int(Pointer[UInt8, origin=ImmAnyOrigin](unsafe_from_address=name_p)[unsafe_offset=0])
     return UInt64(0x2000 + b0)
 
 
@@ -6727,6 +6769,16 @@ def _mock_jni_exc_check(env: UInt64) abi("C") -> UInt8:
 
 def _v13b_fn_addr[F: AnyType](f: F) -> UInt64:
     return Pointer(to=f).unsafe_bitcast[UInt64]()[unsafe_offset=0]
+
+
+def _v13b_text_sel(name_p: Int) abi("C") -> Int:
+    return 1 if _cstr_eq(name_p, "UTF8String") else 0
+
+
+def _v13b_text_msg(receiver: UInt64, selector: Int) abi("C") -> Int:
+    if selector != 1 or receiver == 0:
+        return 0
+    return Int(receiver)
 
 
 def test_v13b_cvars_archive_console_shift_hud_a11y_mobile_ime_promotion_and_unrender() raises:
@@ -6928,13 +6980,22 @@ def test_v13b_cvars_archive_console_shift_hud_a11y_mobile_ime_promotion_and_unre
     assert_equal(_ios_imp_is_secure_text_entry(UInt64(1), 0), UInt8(0))
     iw.set_virtual_keyboard(True, VKB_TYPE_PASSWORD)
     assert_equal(_ios_imp_is_secure_text_entry(UInt64(1), 0), UInt8(1))
-    # Deliver UTF-8 text & deleteBackward through ObjC UIKeyInput IMPs
-    var sample_txt = String("hi!")
+    # macOS loads libobjc even without UIKit. Mock UTF8String dispatch
+    # so objc_msgSend never receives the raw bytes as an NSString.
+    var sample_txt = String("hi!é")
+    ios_bridge_bind_objc_runtime(
+        Int(_v13b_fn_addr(_v13b_text_sel)), Int(_v13b_fn_addr(_v13b_text_msg)), 0, iw.backing_scale
+    )
     _ios_imp_insert_text(UInt64(1), 0, UInt64(Int(sample_txt.as_c_string_span().ptr())))
-    _ = sample_txt.byte_length()
+    var objc_text = iw.drain_text_input()
+    # Exercise the host fallback separately, with runtime dispatch disabled.
+    ios_bridge_bind_objc_runtime(0, 0, 0, iw.backing_scale)
+    _ios_imp_insert_text(UInt64(1), 0, UInt64(Int(sample_txt.as_c_string_span().ptr())))
+    ios_bridge_bind_objc_runtime(iw.fn_sel_reg, iw.fn_msg_send, iw.fn_msg_send_stret, iw.backing_scale)
     _ios_imp_delete_backward(UInt64(1), 0)
     _ios_imp_delete_backward(UInt64(1), 0)
-    assert_equal(iw.drain_text_input(), "hi!")
+    assert_equal(objc_text, sample_txt)
+    assert_equal(iw.drain_text_input(), sample_txt)
     assert_equal(iw.drain_delete_backward_count(), 2)
 
     # CADisplayLink ProMotion 60-120 Hz pacing & thermal throttling step-down
@@ -7601,13 +7662,13 @@ def _v20b_android_worker_main(ctx: Int) abi("C"):
     if ctx == 0:
         return
     var p = Pointer[Atomic[Int64], origin=MutAnyOrigin](unsafe_from_address=ctx)
-    _ = p[unsafe_offset=0].fetch_add[ordering=Ordering.RELEASE](Int64(1))
+    _ = p[unsafe_offset=0].fetch_add[ordering=Ordering.release](Int64(1))
     # Wait cleanly until onDestroy sets cancel flag (capped so test never hangs)
     var spins = 0
     while not android_worker_cancel_requested() and spins < 200:
         os_sleep_ms(1)
         spins += 1
-    _ = p[unsafe_offset=1].fetch_add[ordering=Ordering.RELEASE](Int64(1))
+    _ = p[unsafe_offset=1].fetch_add[ordering=Ordering.release](Int64(1))
 
 
 def _v20b_ios_main_entry(ctx: Int) abi("C"):
@@ -7648,7 +7709,7 @@ def test_v20b_mobile_trampolines_and_gamepad_metadata() raises:
     for _ in range(200):
         var started = Pointer[Atomic[Int64], origin=MutAnyOrigin](
             unsafe_from_address=Int(worker_counters.unsafe_ptr())
-        )[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()
+        )[unsafe_offset=0].load[ordering=Ordering.acquire]()
         if started > 0:
             break
         os_sleep_ms(1)
@@ -7658,13 +7719,13 @@ def test_v20b_mobile_trampolines_and_gamepad_metadata() raises:
     assert_equal(
         Pointer[Atomic[Int64], origin=MutAnyOrigin](
             unsafe_from_address=Int(worker_counters.unsafe_ptr())
-        )[unsafe_offset=0].load[ordering=Ordering.ACQUIRE](),
+        )[unsafe_offset=0].load[ordering=Ordering.acquire](),
         Int64(1),
     )
 
     # Invoke the registered ANativeActivityCallbacks.onDestroy pointer -> signals cancel & joins cleanly!
     var on_destroy_addr = Int(
-        Pointer[UInt64, origin=ImmutAnyOrigin](
+        Pointer[UInt64, origin=ImmAnyOrigin](
             unsafe_from_address=Int(fake_cb.unsafe_ptr()) + ANATIVE_CB_OFF_DESTROY
         )[unsafe_offset=0]
     )
@@ -7678,7 +7739,7 @@ def test_v20b_mobile_trampolines_and_gamepad_metadata() raises:
     assert_equal(
         Pointer[Atomic[Int64], origin=MutAnyOrigin](
             unsafe_from_address=Int(worker_counters.unsafe_ptr()) + 8
-        )[unsafe_offset=0].load[ordering=Ordering.ACQUIRE](),
+        )[unsafe_offset=0].load[ordering=Ordering.acquire](),
         Int64(1),
     )
     assert_false(android_join_worker_thread())  # idempotent after clean join
@@ -7774,7 +7835,7 @@ def _cstr_eq(ptr: Int, target: String) -> Bool:
     if ptr == 0:
         return False
     var tb = target.as_bytes()
-    var p = Pointer[UInt8, origin=ImmutAnyOrigin](unsafe_from_address=ptr)
+    var p = Pointer[UInt8, origin=ImmAnyOrigin](unsafe_from_address=ptr)
     for i in range(len(tb)):
         if p[unsafe_offset=i] != tb[i]:
             return False
@@ -7834,7 +7895,7 @@ def _v21b_jni_call_static_obj_a(env: UInt64, cls: UInt64, mid: UInt64, args_p: I
     _ = env
     _ = cls
     if mid == UInt64(0x2101) and args_p != 0:
-        var dev_id = Int(Pointer[Int64, origin=ImmutAnyOrigin](unsafe_from_address=args_p)[unsafe_offset=0])
+        var dev_id = Int(Pointer[Int64, origin=ImmAnyOrigin](unsafe_from_address=args_p)[unsafe_offset=0])
         if dev_id == 101:
             return UInt64(0xA101)
         if dev_id == 202:
@@ -8183,7 +8244,9 @@ def main() raises:
     test_vulkan_suballocator_and_alsa_fallback()
     print("[PASS] (f) Vulkan OffsetAllocator 64MiB Sub-Allocator Block Reuse & ALSA/AudioServer Fallback")
     test_f23_wayland_desktop_parity()
-    print("[PASS] (g) F23 Wayland Fractional Scale, SSD, DataDevice Clipboard/DnD, XKB Memfd & Bridge FD Routing")
+    print("[PASS] (g) XKB keymap translation")
+    comptime if CompilationTarget.is_linux():
+        print("[PASS] F23 Wayland Fractional Scale, SSD, DataDevice Clipboard/DnD, XKB Memfd & Bridge FD Routing")
     test_f24_x11_desktop_parity()
     print("[PASS] (h) F24 X11 MIT-SHM Completion, XI_RawMotion FP3232, GetKeyboardMapping UTF-8 & CLIPBOARD")
     test_f25_evdev_hub_integration()

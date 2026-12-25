@@ -370,13 +370,13 @@ def parse_3dtiles_tileset_uris(json_text: String) -> List[String]:
 
 
 def _find_tag_inner(xml: String, open_prefix: String, close_tag: String, start_pos: Int) -> Tuple[Bool, String, Int]:
-    var p = xml.find(open_prefix, start_pos)
+    var p = xml.find(open_prefix, start_pos).or_else(-1)
     if p < 0:
         return (False, "", start_pos)
-    var gt = xml.find(">", p + open_prefix.byte_length())
+    var gt = xml.find(">", p + open_prefix.byte_length()).or_else(-1)
     if gt < 0:
         return (False, "", start_pos)
-    var c = xml.find(close_tag, gt + 1)
+    var c = xml.find(close_tag, gt + 1).or_else(-1)
     if c < 0:
         return (False, "", start_pos)
     var inner = String(xml[byte=gt + 1 : c])
@@ -2281,7 +2281,7 @@ def _subtree_total_nodes(levels: Int, scheme: Int) -> Int:
 
 
 def _replace_substr(s: String, needle: String, repl: String) -> String:
-    var idx = s.find(needle)
+    var idx = s.find(needle).or_else(-1)
     if idx < 0:
         return s
     var nlen = needle.byte_length()
@@ -2289,7 +2289,7 @@ def _replace_substr(s: String, needle: String, repl: String) -> String:
     var cur = 0
     var total = s.byte_length()
     while cur < total:
-        var pos = s.find(needle, cur)
+        var pos = s.find(needle, cur).or_else(-1)
         if pos < 0:
             out += String(s[byte=cur:total])
             break
@@ -3012,7 +3012,7 @@ struct HttpRangeRequest(Copyable, Movable):
         var stripped = String(url[byte=8:url.byte_length()]) if self.is_https else (
             String(url[byte=7:url.byte_length()]) if url.startswith("http://") else url
         )
-        var slash = stripped.find("/")
+        var slash = stripped.find("/").or_else(-1)
         if slash >= 0:
             self.host = String(stripped[byte=0:slash])
             self.path = String(stripped[byte=slash:stripped.byte_length()])

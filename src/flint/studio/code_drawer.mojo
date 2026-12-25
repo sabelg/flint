@@ -65,7 +65,7 @@ from flint.devtools.problems import (
     scope_breadcrumbs,
 )
 from flint.platform.input import InputState
-from flint.platform.os import file_stamp, get_time, is_symlink, last_errno, read_bytes, real_path, write_file_durable
+from flint.platform.os import close_inherited_fds, file_stamp, get_time, is_symlink, last_errno, read_bytes, real_path, write_file_durable
 from flint.render.font import SdfFont
 from flint.ui.flexbox_dock import RectF
 from flint.ui.draw_list import UI_FLAG_BORDER, UI_FLAG_TOP_BEVEL, UiDrawList
@@ -700,9 +700,9 @@ struct LspClient(Movable):
             for i in range(hdr_end):
                 hdr_bytes.append(self.rx_buffer[i])
             var hdr_str = String(unsafe_from_utf8=hdr_bytes)
-            var cl_pos = hdr_str.find("Content-Length:")
+            var cl_pos = hdr_str.find("Content-Length:").or_else(-1)
             if cl_pos < 0:
-                cl_pos = hdr_str.find("content-length:")
+                cl_pos = hdr_str.find("content-length:").or_else(-1)
             if cl_pos < 0:
                 break
             var num_start = cl_pos + 15
@@ -1335,7 +1335,7 @@ struct CodeDrawer(Movable):
             child_exec_prelude(prelude, new_group=True)
             _ = external_call["dup2", Int32](in_pipe[0], Int32(0))
             _ = external_call["dup2", Int32](out_pipe[1], Int32(1))
-            _ = external_call["close_range", Int32](UInt32(3), UInt32(0xFFFFFFFF), UInt32(0))
+            close_inherited_fds()
             _ = external_call["execvp", Int32](prog.unsafe_ptr(), argv.unsafe_ptr())
             external_call["_exit", NoneType](Int32(127))
         _ = prog[0]

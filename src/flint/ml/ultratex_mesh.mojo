@@ -208,7 +208,7 @@ struct UltraTexProjector(Movable):
             var normal = (b - a).cross(c - a)
             normal = normal * (1 / max(Float32(1e-30), normal.length()))
             var best = 0
-            var score = -Float32.MAX
+            var score = -Float32.max
             for tile in range(6):
                 var p = self.project(center, tile)
                 var depth = self.depth[

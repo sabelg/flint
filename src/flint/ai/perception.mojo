@@ -323,17 +323,13 @@ struct PerceptionSystem(Copyable, Movable):
         var near2_8 = _PERC_F8(near_r2)
         var cos8 = _PERC_F8(cos_half)
         var eps8 = _PERC_F8(1.0e-10)
-        var px_ptr = self._soa_x.unsafe_ptr()
-        var py_ptr = self._soa_y.unsafe_ptr()
-        var pz_ptr = self._soa_z.unsafe_ptr()
-        var pa_ptr = self._soa_active.unsafe_ptr()
 
         var g = 0
         while g < n_stim:
-            var dx = px_ptr.unsafe_load[width=_PERC_LANES](g) - ex8
-            var dy = py_ptr.unsafe_load[width=_PERC_LANES](g) - ey8
-            var dz = pz_ptr.unsafe_load[width=_PERC_LANES](g) - ez8
-            var act = pa_ptr.unsafe_load[width=_PERC_LANES](g)
+            var dx = self._soa_x.unsafe_ptr().unsafe_load[width=_PERC_LANES](g) - ex8
+            var dy = self._soa_y.unsafe_ptr().unsafe_load[width=_PERC_LANES](g) - ey8
+            var dz = self._soa_z.unsafe_ptr().unsafe_load[width=_PERC_LANES](g) - ez8
+            var act = self._soa_active.unsafe_ptr().unsafe_load[width=_PERC_LANES](g)
             var d2 = dx * dx + dy * dy + dz * dz
             var dist8 = sqrt(max(d2, eps8))
             var dot8 = dx * fx8 + dy * fy8 + dz * fz8
@@ -513,8 +509,8 @@ struct _PerceptionParallelShared(Copyable, ImplicitlyCopyable, Movable):
 def _run_perception_parallel_job(context: Int, job_idx: Int):
     ref sh = Pointer[_PerceptionParallelShared, MutAnyOrigin](unsafe_from_address=context)[unsafe_offset=0]
     ref sys = Pointer[PerceptionSystem, MutAnyOrigin](unsafe_from_address=sh.sys_addr)[unsafe_offset=0]
-    ref world = Pointer[PhysicsWorld, ImmutAnyOrigin](unsafe_from_address=sh.world_addr)[unsafe_offset=0]
-    ref active = Pointer[List[Int], ImmutAnyOrigin](unsafe_from_address=sh.active_addr)[unsafe_offset=0]
+    ref world = Pointer[PhysicsWorld, ImmAnyOrigin](unsafe_from_address=sh.world_addr)[unsafe_offset=0]
+    ref active = Pointer[List[Int], ImmAnyOrigin](unsafe_from_address=sh.active_addr)[unsafe_offset=0]
     ref job_events = Pointer[List[List[PerceptionEvent]], MutAnyOrigin](unsafe_from_address=sh.events_addr)[unsafe_offset=0]
     comptime _PERC_PER_JOB: Int = 4
     var first = job_idx * _PERC_PER_JOB

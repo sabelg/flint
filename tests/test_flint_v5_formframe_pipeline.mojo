@@ -141,7 +141,7 @@ def test_retopo_and_bake() raises:
             + res.mesh.weights[v * 4 + 3]
         )
         assert_true(abs(s - Float32(1.0)) < Float32(0.01))
-    assert_true(res.to_json(compact=False).find("\"out_faces\"") >= 0)
+    assert_true(res.to_json(compact=False).find("\"out_faces\"").or_else(-1) >= 0)
 
     # 1c. High-to-low ray-cage baking (Normal + Albedo + AO)
     var low_quad = _make_skinned_grid(1, 1, 0.0, 0.0, False)
@@ -154,7 +154,7 @@ def test_retopo_and_bake() raises:
     assert_true(Int(baked.albedo_rgba[mid]) > 180)
     assert_true(Int(baked.albedo_rgba[mid + 1]) < 90)
     assert_true(Int(baked.normal_rgba[mid + 2]) > 160)
-    assert_true(baked.to_json().find("\"hit_rate\"") >= 0)
+    assert_true(baked.to_json().find("\"hit_rate\"").or_else(-1) >= 0)
 
 
 def test_apparel_weight_transfer_and_rigid_attach() raises:
@@ -210,13 +210,13 @@ def test_qa_score_and_suggested_patches() raises:
     var ok_rep = score_silhouette_masks(act_same, ref_mask, w, h, rois)
     assert_true(ok_rep.passed)
     assert_true(ok_rep.global_silhouette.iou_pct > Float32(99.9))
-    assert_true(ok_rep.to_json(compact=True).find("\"pass\":true") >= 0)
+    assert_true(ok_rep.to_json(compact=True).find("\"pass\":true").or_else(-1) >= 0)
 
     var bad_rep = score_silhouette_masks(act_bad, ref_mask, w, h, rois)
     assert_false(bad_rep.passed)
     assert_true(bad_rep.global_silhouette.shift_x_px > Float32(3.5))
     assert_true(len(bad_rep.suggested_patches) >= 2)
-    assert_true(bad_rep.to_json(compact=True).find("suggested_patches") >= 0)
+    assert_true(bad_rep.to_json(compact=True).find("suggested_patches").or_else(-1) >= 0)
 
     var heat = render_silhouette_diff_heatmap(act_bad, ref_mask, w, h)
     # Pixel (9, 9) is in ref only -> Red (231, 76, 60)
@@ -382,8 +382,8 @@ def test_agent_batch_sha256_and_presets() raises:
     assert_equal(r1.levels, 4)
     assert_equal(r1.cache_hits, 0)
     assert_equal(r1.skipped_steps, 0)
-    assert_true(r1.receipts[1].output.find("retopo(hero_hi.glb)") >= 0)
-    assert_true(r1.to_json(compact=True).find("\"ok\":true") >= 0)
+    assert_true(r1.receipts[1].output.find("retopo(hero_hi.glb)").or_else(-1) >= 0)
+    assert_true(r1.to_json(compact=True).find("\"ok\":true").or_else(-1) >= 0)
 
     # Second identical run hits SHA-256 cache for all 4 steps!
     var r2 = pipe.run(_mock_batch_exec)

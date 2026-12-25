@@ -338,11 +338,11 @@ struct _LaplacianSmoothCtx(Copyable, Movable):
 
 def _laplacian_smooth_chunk_worker(ctx_addr: Int, chunk_idx: Int):
     """Bit-deterministic per-vertex-chunk stencil worker for `_laplacian_smooth_weights` (#052)."""
-    ref ctx = Pointer[_LaplacianSmoothCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
-    var off = Pointer[Int, ImmutAnyOrigin](unsafe_from_address=ctx.off_addr)
-    var adj = Pointer[Int, ImmutAnyOrigin](unsafe_from_address=ctx.adj_addr)
-    var adj_w = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=ctx.adj_w_addr)
-    var src = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=ctx.src_addr)
+    ref ctx = Pointer[_LaplacianSmoothCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    var off = Pointer[Int, ImmAnyOrigin](unsafe_from_address=ctx.off_addr)
+    var adj = Pointer[Int, ImmAnyOrigin](unsafe_from_address=ctx.adj_addr)
+    var adj_w = Pointer[Float32, ImmAnyOrigin](unsafe_from_address=ctx.adj_w_addr)
+    var src = Pointer[Float32, ImmAnyOrigin](unsafe_from_address=ctx.src_addr)
     var dst = Pointer[Float32, MutAnyOrigin](unsafe_from_address=ctx.dst_addr)
     var nb = ctx.nb
     var alpha = ctx.alpha
@@ -563,15 +563,15 @@ struct _GeodesicBoneDijkstraCtx(Copyable, Movable):
 
 def _geodesic_dijkstra_bone_worker(ctx_addr: Int, bi: Int):
     """Per-bone CSR 26-neighbor binary-heap Dijkstra with thread-local `dist` + `MinHeap` scratch (#052)."""
-    ref c = Pointer[_GeodesicBoneDijkstraCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
-    ref bones = Pointer[List[RigBoneSegment], ImmutAnyOrigin](unsafe_from_address=c.bones_addr)[unsafe_offset=0]
-    ref vox_x = Pointer[List[Int], ImmutAnyOrigin](unsafe_from_address=c.vox_x_addr)[unsafe_offset=0]
-    ref vox_y = Pointer[List[Int], ImmutAnyOrigin](unsafe_from_address=c.vox_y_addr)[unsafe_offset=0]
-    ref vox_z = Pointer[List[Int], ImmutAnyOrigin](unsafe_from_address=c.vox_z_addr)[unsafe_offset=0]
-    ref csr_off = Pointer[List[Int], ImmutAnyOrigin](unsafe_from_address=c.csr_off_addr)[unsafe_offset=0]
-    ref csr_nbr = Pointer[List[Int], ImmutAnyOrigin](unsafe_from_address=c.csr_nbr_addr)[unsafe_offset=0]
-    ref csr_cost = Pointer[List[Float32], ImmutAnyOrigin](unsafe_from_address=c.csr_cost_addr)[unsafe_offset=0]
-    ref vert_vox = Pointer[List[Int], ImmutAnyOrigin](unsafe_from_address=c.vert_vox_addr)[unsafe_offset=0]
+    ref c = Pointer[_GeodesicBoneDijkstraCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    ref bones = Pointer[List[RigBoneSegment], ImmAnyOrigin](unsafe_from_address=c.bones_addr)[unsafe_offset=0]
+    ref vox_x = Pointer[List[Int], ImmAnyOrigin](unsafe_from_address=c.vox_x_addr)[unsafe_offset=0]
+    ref vox_y = Pointer[List[Int], ImmAnyOrigin](unsafe_from_address=c.vox_y_addr)[unsafe_offset=0]
+    ref vox_z = Pointer[List[Int], ImmAnyOrigin](unsafe_from_address=c.vox_z_addr)[unsafe_offset=0]
+    ref csr_off = Pointer[List[Int], ImmAnyOrigin](unsafe_from_address=c.csr_off_addr)[unsafe_offset=0]
+    ref csr_nbr = Pointer[List[Int], ImmAnyOrigin](unsafe_from_address=c.csr_nbr_addr)[unsafe_offset=0]
+    ref csr_cost = Pointer[List[Float32], ImmAnyOrigin](unsafe_from_address=c.csr_cost_addr)[unsafe_offset=0]
+    ref vert_vox = Pointer[List[Int], ImmAnyOrigin](unsafe_from_address=c.vert_vox_addr)[unsafe_offset=0]
     var vert_dists_ptr = Pointer[Float32, MutAnyOrigin](unsafe_from_address=c.vert_dists_addr)
 
     var n_occ = c.n_occ
@@ -660,15 +660,15 @@ struct _WindingOpenFillCtx(Copyable, Movable):
 def _winding_open_fill_worker(ctx_addr: Int, chunk_idx: Int):
     """Parallel open-mesh solid-angle winding evaluation chunk worker (#052).
     Evaluates `WindingBvh.eval_winding` on disjoint candidate voxels with bit-identical results."""
-    ref ctx = Pointer[_WindingOpenFillCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    ref ctx = Pointer[_WindingOpenFillCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
     var start = chunk_idx * ctx.chunk_size
     if start >= ctx.n_cand:
         return
     var end = min(ctx.n_cand, start + ctx.chunk_size)
-    ref bvh = Pointer[WindingBvh, ImmutAnyOrigin](unsafe_from_address=ctx.bvh_addr)[unsafe_offset=0]
-    var vx_ptr = Pointer[Int, ImmutAnyOrigin](unsafe_from_address=ctx.cand_vx_addr)
-    var vy_ptr = Pointer[Int, ImmutAnyOrigin](unsafe_from_address=ctx.cand_vy_addr)
-    var vz_ptr = Pointer[Int, ImmutAnyOrigin](unsafe_from_address=ctx.cand_vz_addr)
+    ref bvh = Pointer[WindingBvh, ImmAnyOrigin](unsafe_from_address=ctx.bvh_addr)[unsafe_offset=0]
+    var vx_ptr = Pointer[Int, ImmAnyOrigin](unsafe_from_address=ctx.cand_vx_addr)
+    var vy_ptr = Pointer[Int, ImmAnyOrigin](unsafe_from_address=ctx.cand_vy_addr)
+    var vz_ptr = Pointer[Int, ImmAnyOrigin](unsafe_from_address=ctx.cand_vz_addr)
     var inside_ptr = Pointer[UInt8, MutAnyOrigin](unsafe_from_address=ctx.inside_addr)
     var vs = ctx.vs
     for k in range(start, end):
@@ -1485,12 +1485,12 @@ struct _FitInteriorCtx(Copyable, Movable):
 
 def _fit_interior_endpoint_worker(ctx_addr: Int, ep_idx: Int):
     """Per-endpoint interior winding & centroid query worker for `fit_skeleton_to_mesh_interior` (#052)."""
-    ref ctx = Pointer[_FitInteriorCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
-    ref positions = Pointer[List[Float32], ImmutAnyOrigin](unsafe_from_address=ctx.positions_addr)[unsafe_offset=0]
-    ref wbvh = Pointer[WindingBvh, ImmutAnyOrigin](unsafe_from_address=ctx.wbvh_addr)[unsafe_offset=0]
-    ref grid = Pointer[_InteriorPointGrid, ImmutAnyOrigin](unsafe_from_address=ctx.grid_addr)[unsafe_offset=0]
-    var in_pts = Pointer[Vec3, ImmutAnyOrigin](unsafe_from_address=ctx.in_pts_addr)
-    var in_sr = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=ctx.in_sr_addr)
+    ref ctx = Pointer[_FitInteriorCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    ref positions = Pointer[List[Float32], ImmAnyOrigin](unsafe_from_address=ctx.positions_addr)[unsafe_offset=0]
+    ref wbvh = Pointer[WindingBvh, ImmAnyOrigin](unsafe_from_address=ctx.wbvh_addr)[unsafe_offset=0]
+    ref grid = Pointer[_InteriorPointGrid, ImmAnyOrigin](unsafe_from_address=ctx.grid_addr)[unsafe_offset=0]
+    var in_pts = Pointer[Vec3, ImmAnyOrigin](unsafe_from_address=ctx.in_pts_addr)
+    var in_sr = Pointer[Float32, ImmAnyOrigin](unsafe_from_address=ctx.in_sr_addr)
     var out_pts = Pointer[Vec3, MutAnyOrigin](unsafe_from_address=ctx.out_pts_addr)
     var out_changed = Pointer[UInt8, MutAnyOrigin](unsafe_from_address=ctx.out_changed_addr)
     var res = _fit_interior_point(

@@ -327,7 +327,7 @@ def _trim_ws_str(s: String) -> String:
 
 
 def _extract_query_param(path: String, key: String) -> String:
-    var qpos = path.find("?")
+    var qpos = path.find("?").or_else(-1)
     if qpos < 0:
         return String()
     var bs = path.as_bytes()
@@ -395,7 +395,7 @@ def ws_parse_handshake_request(raw: List[UInt8]) -> WsHandshakeRequest:
 
         if line_idx == 0:
             # GET /path?room=... HTTP/1.1
-            var sp1 = line.find(" ")
+            var sp1 = line.find(" ").or_else(-1)
             if sp1 >= 0:
                 var rest_bytes = List[UInt8]()
                 var lbs = line.as_bytes()
@@ -406,7 +406,7 @@ def ws_parse_handshake_request(raw: List[UInt8]) -> WsHandshakeRequest:
                 req.path = String(unsafe_from_utf8=rest_bytes)
                 req.room_code = _extract_query_param(req.path, "room")
         else:
-            var colon = line.find(":")
+            var colon = line.find(":").or_else(-1)
             if colon > 0:
                 var lbs = line.as_bytes()
                 var kb = List[UInt8](capacity=colon)
@@ -1696,11 +1696,11 @@ struct WebBridgeGateway[U: NetTransport & Deinitable](Movable):
 
     @staticmethod
     def _is_join_text(txt: String) -> Bool:
-        return txt.find('"type":"join"') >= 0 or txt.find('"type": "join"') >= 0
+        return txt.find('"type":"join"').or_else(-1) >= 0 or txt.find('"type": "join"').or_else(-1) >= 0
 
     @staticmethod
     def _extract_room_from_json(txt: String) -> String:
-        var pos = txt.find('"room"')
+        var pos = txt.find('"room"').or_else(-1)
         if pos < 0:
             return String()
         var b = txt.as_bytes()
@@ -1764,7 +1764,7 @@ struct WebBridgeGateway[U: NetTransport & Deinitable](Movable):
 
     @staticmethod
     def _is_sdp_offer_text(txt: String) -> Bool:
-        return txt.find('"type":"offer"') >= 0 or txt.find('"type": "offer"') >= 0
+        return txt.find('"type":"offer"').or_else(-1) >= 0 or txt.find('"type": "offer"').or_else(-1) >= 0
 
     def _find_or_create_rtc_session(mut self, sender: NetEndpoint) -> Int:
         """Looks up or creates an isolated per-endpoint DTLS 1.2 + SCTP/DCEP session
@@ -2003,7 +2003,7 @@ struct WebBridgeGateway[U: NetTransport & Deinitable](Movable):
             var payload_src_ptr = v.data_ptr
             var payload_len = v.length
             if v.length >= 4:
-                var bp = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=v.data_ptr)
+                var bp = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=v.data_ptr)
                 if bp[unsafe_offset=0] == UInt8(0xFE) and bp[unsafe_offset=1] == UInt8(0xED):
                     dst_peer = Int(bp[unsafe_offset=2])
                     payload_src_ptr = v.data_ptr + 3
@@ -2069,7 +2069,7 @@ struct WebBridgeGateway[U: NetTransport & Deinitable](Movable):
                                     moved += 1
                                     relayed_peer = True
                     # Direct WebRTC gateway SDP answer with live a=fingerprint / a=ice-ufrag
-                    if (not relayed_peer) or txt.find('"target":"gateway"') >= 0:
+                    if (not relayed_peer) or txt.find('"target":"gateway"').or_else(-1) >= 0:
                         var udp_port = Int(self.udp.local_endpoint().port)
                         var ans = self.rtc_session.build_sdp_answer_json(
                             txt, "127.0.0.1", udp_port if udp_port > 0 else 7777
@@ -2095,7 +2095,7 @@ struct WebBridgeGateway[U: NetTransport & Deinitable](Movable):
             var v = self.udp_views[i]
             if v.length <= 0 or v.data_ptr == 0:
                 continue
-            var p0 = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=v.data_ptr)
+            var p0 = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=v.data_ptr)
             # 3a. RFC 5389 STUN Binding Request
             if v.length >= STUN_HEADER_BYTES and (p0[unsafe_offset=0] & UInt8(0xC0)) == 0:
                 var cookie_be = (
@@ -2146,7 +2146,7 @@ struct WebBridgeGateway[U: NetTransport & Deinitable](Movable):
                     continue
                 if hdr.dst_peer == 255 or hdr.dst_peer == self.rtc_sessions[r].bridge_peer_id:
                     var rpay = List[UInt8](capacity=payload_len)
-                    var rp = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=payload_ptr)
+                    var rp = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=payload_ptr)
                     for k in range(payload_len):
                         rpay.append(rp[unsafe_offset=k])
                     var ch_id = self.rtc_sessions[r].bridge_channel_id

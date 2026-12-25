@@ -30,7 +30,8 @@ def _fmt_f3(v: Float32) -> String:
     var frac = a % 1000
     var fs = String(frac)
     while fs.byte_length() < 3:
-        fs = "0" + fs
+        var updated_fs = "0" + fs
+        fs = updated_fs^
     return ("-" if neg else "") + String(whole) + "." + fs
 
 

@@ -203,10 +203,10 @@ def _macos_au_pull_into_f32(state_ptr: Int, dst_ptr: Int, frames: Int):
     var w_ptr = Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=state_ptr + 0)
     var r_ptr = Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=state_ptr + 4)
     var u_ptr = Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=state_ptr + 12)
-    var ring_f32 = Pointer[Float32, origin=ImmutAnyOrigin](unsafe_from_address=state_ptr + _MACOS_AU_RING_HDR_BYTES)
+    var ring_f32 = Pointer[Float32, origin=ImmAnyOrigin](unsafe_from_address=state_ptr + _MACOS_AU_RING_HDR_BYTES)
     var out_f32 = Pointer[Float32, origin=MutAnyOrigin](unsafe_from_address=dst_ptr)
-    var w = Int(w_ptr[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
-    var r = Int(r_ptr[unsafe_offset=0].load[ordering=Ordering.RELAXED]())
+    var w = Int(w_ptr[unsafe_offset=0].load[ordering=Ordering.acquire]())
+    var r = Int(r_ptr[unsafe_offset=0].load[ordering=Ordering.relaxed]())
     var avail = w - r
     if avail < 0:
         avail = 0
@@ -220,7 +220,7 @@ def _macos_au_pull_into_f32(state_ptr: Int, dst_ptr: Int, frames: Int):
             out_f32[unsafe_offset=f * 2] = 0.0
             out_f32[unsafe_offset=f * 2 + 1] = 0.0
         _ = u_ptr[unsafe_offset=0].fetch_add(Int32(1))
-    r_ptr[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int32(r + take))
+    r_ptr[unsafe_offset=0].store[ordering=Ordering.release](Int32(r + take))
 
 
 def _macos_au_render_callback(
@@ -239,10 +239,10 @@ def _macos_au_render_callback(
         return 0
     # 64-bit AudioBufferList: mNumberBuffers (u32 @0), pad (u32 @4),
     # mBuffers[0]: mNumberChannels (u32 @8), mDataByteSize (u32 @12), mData (void* @16)
-    var n_bufs = Pointer[UInt32, origin=ImmutAnyOrigin](unsafe_from_address=io_data)[unsafe_offset=0]
+    var n_bufs = Pointer[UInt32, origin=ImmAnyOrigin](unsafe_from_address=io_data)[unsafe_offset=0]
     if n_bufs == 0:
         return 0
-    var data_ptr = Pointer[Int, origin=ImmutAnyOrigin](unsafe_from_address=io_data + 16)[unsafe_offset=0]
+    var data_ptr = Pointer[Int, origin=ImmAnyOrigin](unsafe_from_address=io_data + 16)[unsafe_offset=0]
     if data_ptr == 0:
         return 0
     _macos_au_pull_into_f32(ref_con, data_ptr, Int(in_number_frames))
@@ -295,6 +295,18 @@ def macos_parse_coreaudio_device_id(device_id: String) -> UInt32:
     return UInt32(val)
 
 
+def _macos_default_output_device(fn_data: Int) -> UInt32:
+    comptime PropDataFn = def(UInt32, Int, UInt32, Int, Int, Int) thin abi("C") -> Int32
+    var addr = macos_pack_audio_object_property_address(K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE)
+    var device = UInt32(0)
+    var size = UInt32(4)
+    var rc = Pointer(to=fn_data).unsafe_bitcast[PropDataFn]()[unsafe_offset=0](
+        K_AUDIO_OBJECT_SYSTEM_OBJECT, Int(addr.unsafe_ptr()), 0, 0, Int(Pointer(to=size)), Int(Pointer(to=device))
+    )
+    _ = len(addr)
+    return device if rc == 0 and size == 4 else UInt32(0)
+
+
 def _macos_read_device_name(
     ca_fn_data: Int,
     cf_fn_get_cstr: Int,
@@ -319,7 +331,7 @@ def _macos_read_device_name(
             did, Int(addr_name.unsafe_ptr()), 0, 0, Int(Pointer(to=sz)), Int(Pointer(to=cf_str))
         )
         _ = len(addr_name)
-        if rc != 0 or cf_str == 0:
+        if rc != 0 or sz != 8 or cf_str == 0:
             return String()
         var buf = List[UInt8](length=256, fill=0)
         var ok = Pointer(to=cf_fn_get_cstr).unsafe_bitcast[CfGetCStrFn]()[unsafe_offset=0](
@@ -357,22 +369,7 @@ def enumerate_coreaudio_output_devices() -> List[MacOsAudioDeviceDesc]:
             if fn_size != 0 and fn_data != 0:
                 comptime PropSizeFn = def(UInt32, Int, UInt32, Int, Int) thin abi("C") -> Int32
                 comptime PropDataFn = def(UInt32, Int, UInt32, Int, Int, Int) thin abi("C") -> Int32
-                var addr_def = macos_pack_audio_object_property_address(
-                    K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE,
-                    K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
-                    0,
-                )
-                var def_id: UInt32 = 0
-                var def_sz: UInt32 = 4
-                _ = Pointer(to=fn_data).unsafe_bitcast[PropDataFn]()[unsafe_offset=0](
-                    K_AUDIO_OBJECT_SYSTEM_OBJECT,
-                    Int(addr_def.unsafe_ptr()),
-                    0,
-                    0,
-                    Int(Pointer(to=def_sz)),
-                    Int(Pointer(to=def_id)),
-                )
-                _ = len(addr_def)
+                var def_id = _macos_default_output_device(fn_data)
                 var addr_devs = macos_pack_audio_object_property_address(
                     K_AUDIO_HARDWARE_PROPERTY_DEVICES,
                     K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
@@ -402,7 +399,7 @@ def enumerate_coreaudio_output_devices() -> List[MacOsAudioDeviceDesc]:
                             K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT,
                             0,
                         )
-                        for i in range(count):
+                        for i in range(min(count, Int(read_sz // 4))):
                             var did = dev_ids[i]
                             var s_sz: UInt32 = 0
                             if Pointer(to=fn_size).unsafe_bitcast[PropSizeFn]()[unsafe_offset=0](
@@ -490,39 +487,6 @@ struct MacOsAudioUnitSink(AudioBackend):
         self.voices = List[_MacSynthVoice](length=MACOS_AUDIO_MAX_VOICES, fill=_MacSynthVoice())
         self.voice_cursor = 0
         self.mix_scratch_lr = List[Float32]()
-
-    def __moveinit__(out self, deinit existing: Self):
-        self.sample_rate = existing.sample_rate
-        self.channels = existing.channels
-        self.quantum_frames = existing.quantum_frames
-        self.active_flag = existing.active_flag
-        self.toolbox_lib = existing.toolbox_lib
-        self.coreaudio_lib = existing.coreaudio_lib
-        self.audio_unit = existing.audio_unit
-        self.ring_state_ptr = existing.ring_state_ptr
-        self.hotplug_listener_registered = existing.hotplug_listener_registered
-        self.last_hotplug_gen = existing.last_hotplug_gen
-        self.frames_written = existing.frames_written
-        self.device_id = existing.device_id^
-        self.selected_hal_device_id = existing.selected_hal_device_id
-        self.uses_hal_output = existing.uses_hal_output
-        self.buffer_frame_size_configured = existing.buffer_frame_size_configured
-        self.mixed_blocks = existing.mixed_blocks
-        self.drone_level = existing.drone_level
-        self.drone_gain = existing.drone_gain
-        self.drone_phase = existing.drone_phase
-        self.voices = existing.voices^
-        self.voice_cursor = existing.voice_cursor
-        self.mix_scratch_lr = existing.mix_scratch_lr^
-        existing.active_flag = False
-        existing.toolbox_lib = 0
-        existing.coreaudio_lib = 0
-        existing.audio_unit = 0
-        existing.ring_state_ptr = 0
-        existing.hotplug_listener_registered = False
-        existing.selected_hal_device_id = UInt32(0)
-        existing.uses_hal_output = False
-        existing.buffer_frame_size_configured = False
 
     def __deinit__(deinit self):
         self.close()
@@ -631,8 +595,8 @@ struct MacOsAudioUnitSink(AudioBackend):
             return 0
         var w_ptr = Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=self.ring_state_ptr + 0)
         var r_ptr = Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=self.ring_state_ptr + 4)
-        var w = Int(w_ptr[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
-        var r = Int(r_ptr[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
+        var w = Int(w_ptr[unsafe_offset=0].load[ordering=Ordering.acquire]())
+        var r = Int(r_ptr[unsafe_offset=0].load[ordering=Ordering.acquire]())
         return max(0, MACOS_AU_RING_FRAMES - (w - r))
 
     def push_quantum_gated(mut self, samples_lr: List[Float32], frames: Int) -> Int:
@@ -659,8 +623,8 @@ struct MacOsAudioUnitSink(AudioBackend):
         var ring_f32 = Pointer[Float32, origin=MutAnyOrigin](
             unsafe_from_address=self.ring_state_ptr + _MACOS_AU_RING_HDR_BYTES
         )
-        var w = Int(w_ptr[unsafe_offset=0].load[ordering=Ordering.RELAXED]())
-        var r = Int(r_ptr[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
+        var w = Int(w_ptr[unsafe_offset=0].load[ordering=Ordering.relaxed]())
+        var r = Int(r_ptr[unsafe_offset=0].load[ordering=Ordering.acquire]())
         var free_frames = MACOS_AU_RING_FRAMES - (w - r)
         if free_frames <= 0:
             return 0
@@ -671,7 +635,7 @@ struct MacOsAudioUnitSink(AudioBackend):
             var rv = samples_lr[f * 2 + 1]
             ring_f32[unsafe_offset=slot] = max(Float32(-1.0), min(Float32(1.0), l)) if isfinite(l) else Float32(0.0)
             ring_f32[unsafe_offset=slot + 1] = max(Float32(-1.0), min(Float32(1.0), rv)) if isfinite(rv) else Float32(0.0)
-        w_ptr[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int32(w + put))
+        w_ptr[unsafe_offset=0].store[ordering=Ordering.release](Int32(w + put))
         self.frames_written += UInt64(put)
         return put
 
@@ -689,7 +653,7 @@ struct MacOsAudioUnitSink(AudioBackend):
         return Int(
             Pointer[Atomic[Int32], origin=MutAnyOrigin](
                 unsafe_from_address=self.ring_state_ptr + 12
-            )[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()
+            )[unsafe_offset=0].load[ordering=Ordering.acquire]()
         )
 
     def hotplug_changed(self) -> Bool:
@@ -697,14 +661,14 @@ struct MacOsAudioUnitSink(AudioBackend):
             return False
         var gen = Pointer[Atomic[Int32], origin=MutAnyOrigin](
             unsafe_from_address=self.ring_state_ptr + 8
-        )[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()
+        )[unsafe_offset=0].load[ordering=Ordering.acquire]()
         return gen != self.last_hotplug_gen
 
     def acknowledge_hotplug(mut self):
         if self.ring_state_ptr != 0:
             self.last_hotplug_gen = Pointer[Atomic[Int32], origin=MutAnyOrigin](
                 unsafe_from_address=self.ring_state_ptr + 8
-            )[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()
+            )[unsafe_offset=0].load[ordering=Ordering.acquire]()
 
     def open(mut self, sample_rate: Int = 48000, quantum_frames: Int = 256, device_id: String = "") -> Bool:
         self.close()
@@ -775,22 +739,7 @@ struct MacOsAudioUnitSink(AudioBackend):
             if target_dev == UInt32(0) and self.coreaudio_lib != 0:
                 var fn_ca_data = dl_sym(self.coreaudio_lib, "AudioObjectGetPropertyData")
                 if fn_ca_data != 0:
-                    comptime PropDataFn = def(UInt32, Int, UInt32, Int, Int, Int) thin abi("C") -> Int32
-                    var addr_def = macos_pack_audio_object_property_address(
-                        K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE,
-                        K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
-                        0,
-                    )
-                    var def_sz: UInt32 = 4
-                    _ = Pointer(to=fn_ca_data).unsafe_bitcast[PropDataFn]()[unsafe_offset=0](
-                        K_AUDIO_OBJECT_SYSTEM_OBJECT,
-                        Int(addr_def.unsafe_ptr()),
-                        0,
-                        0,
-                        Int(Pointer(to=def_sz)),
-                        Int(Pointer(to=target_dev)),
-                    )
-                    _ = len(addr_def)
+                    target_dev = _macos_default_output_device(fn_ca_data)
             if using_hal:
                 var enable_out: UInt32 = 1
                 var disable_in: UInt32 = 0

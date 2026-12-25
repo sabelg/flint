@@ -54,7 +54,18 @@ from flint.platform.traits import (
     LIFECYCLE_SURFACE_RESTORED,
 )
 from flint.platform.evdev import EvdevHub
-from flint.platform.os import set_signal_action, open_path_fd, env_value, env_flag, close_fd, get_time, list_directory, last_errno
+from flint.platform.os import (
+    os_virtual_alloc,
+    os_virtual_free,
+    set_signal_action,
+    open_path_fd,
+    env_value,
+    env_flag,
+    close_fd,
+    get_time,
+    list_directory,
+    last_errno,
+)
 from flint.platform.wayland import evdev_key
 from flint.platform.logind import (
     LogindSession,
@@ -796,7 +807,7 @@ def _rescue_base_raw() -> Int:
     return Int(
         Pointer[Atomic[Int64], origin=MutAnyOrigin](unsafe_from_address=ctrl)[
             unsafe_offset=0
-        ].load[ordering=Ordering.ACQUIRE]()
+        ].load[ordering=Ordering.acquire]()
     )
 
 
@@ -884,18 +895,15 @@ def install_rescue() -> Bool:
         return False
     var pid = Int(sys(SYS_GETPID))
     var base_ptr = Pointer[Atomic[Int64], origin=MutAnyOrigin](unsafe_from_address=ctrl)
-    var existing = Int(base_ptr[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
+    var existing = Int(base_ptr[unsafe_offset=0].load[ordering=Ordering.acquire]())
     if existing != 0:
         var magic = Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=existing + R_MAGIC)[unsafe_offset=0]
         var owner = Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=existing + R_PID)[unsafe_offset=0]
         if magic == KMS_MAGIC and owner == pid:
             return True
-    # Dynamic OS anonymous mmap (no fixed virtual address)
-    var mapped = external_call["mmap", Int](Int(0), KMS_RESCUE_BYTES, Int32(3), Int32(0x22), Int32(-1), Int(0))
-    if mapped == 0 or mapped == -1:
+    var mapped = os_virtual_alloc(KMS_RESCUE_BYTES)
+    if mapped == 0:
         return False
-    for offset in range(0, KMS_RESCUE_BYTES, 8):
-        Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=mapped + offset)[unsafe_offset=0] = 0
     Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=mapped + R_TTY_FD)[unsafe_offset=0] = -1
     Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=mapped + R_DRM_FD)[unsafe_offset=0] = -1
     Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=mapped + R_OLD_KD_MODE)[unsafe_offset=0] = -1
@@ -904,9 +912,9 @@ def install_rescue() -> Bool:
     Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=mapped + R_MAGIC)[unsafe_offset=0] = KMS_MAGIC
     var expected = Int64(existing)
     if not base_ptr[unsafe_offset=0].compare_exchange[
-        failure_ordering=Ordering.RELAXED, success_ordering=Ordering.SEQUENTIAL
+        failure_ordering=Ordering.relaxed, success_ordering=Ordering.sequential
     ](expected, Int64(mapped)):
-        _ = external_call["munmap", Int32](mapped, Int(KMS_RESCUE_BYTES))
+        _ = os_virtual_free(mapped, KMS_RESCUE_BYTES)
     return rescue_ready()
 
 

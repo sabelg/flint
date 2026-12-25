@@ -2,7 +2,6 @@
 from std.ffi import external_call
 from std.math import exp, sqrt
 from max.gpu import global_idx
-from max.gpu.compute.mma import mma
 from max.gpu.host import DeviceContext
 from flint.core.jobs import JobPool, default_worker_count
 from flint.ml.hi3d_sparse import SparseGrid
@@ -21,39 +20,21 @@ def _sparse_product(
     outputs: Int32,
     taps: Int32,
 ):
-    var thread = Int(global_idx.x)
-    var lane = thread % 32
-    var groups = Int(outputs) // 8
-    var row = 16 * (thread // 32 // groups)
-    var col = 8 * (thread // 32 % groups)
-    if row >= Int(rows):
+    var i = Int(global_idx.x)
+    var ci = Int(inputs)
+    var co = Int(outputs)
+    if i >= Int(rows) * co:
         return
-    var group = lane // 4
-    var pair = 2 * (lane % 4)
-    var sums = SIMD[DType.float32, 4](0)
+    var row = i // co
+    var col = i % co
+    var sum = Float32(0)
     for tap in range(Int(taps)):
-        var src = SIMD[DType.int32, 2](-1)
-        comptime for half in range(2):
-            var r = row + group + 8 * half
-            if r < Int(rows):
-                src[half] = neighbors.unsafe_load(r * 27 + tap) if taps == 27 else Int32(r)
-        for first in range(0, Int(inputs), 16):
-            var a = SIMD[DType.float16, 8](0)
-            var b = SIMD[DType.float16, 4](0)
-            comptime for j in range(8):
-                var r = Int(src[(j // 2) % 2])
-                if r >= 0:
-                    a[j] = x.unsafe_load(r * Int(inputs) + first + pair + j % 2 + 8 * (j // 4))
-            comptime for j in range(4):
-                b[j] = w.unsafe_load(
-                    ((col + group) * Int(taps) + tap) * Int(inputs) + first + pair + j % 2 + 8 * (j // 2)
-                )
-            var previous = sums
-            mma(sums, a, b, previous)
-    comptime for j in range(4):
-        var r = row + group + 8 * (j // 2)
-        if r < Int(rows):
-            result.unsafe_store(r * Int(outputs) + col + pair + j % 2, sums[j])
+        var src = Int(neighbors.unsafe_load(row * Int(taps) + tap)) if taps != 1 else row
+        if src >= 0:
+            var base = (col * Int(taps) + tap) * ci
+            for k in range(ci):
+                sum += Float32(x.unsafe_load(src * ci + k)) * Float32(w.unsafe_load(base + k))
+    result.unsafe_store(i, sum)
 
 
 def _neighbors(grid: SparseGrid) -> List[Int32]:
@@ -74,7 +55,7 @@ def _neighbors(grid: SparseGrid) -> List[Int32]:
 
 
 def _product(
-    ctx: DeviceContext,
+    ctx: DeviceContext[],
     weights: SafeTensorWeights,
     key: String,
     x: Tensor,
@@ -110,7 +91,6 @@ def _product(
     var dm = ctx.enqueue_create_buffer[DType.int32](count)
     ctx.enqueue_copy(dm, map)
     var dy = ctx.enqueue_create_buffer[DType.float32](rows * co)
-    var warps = ((rows + 15) // 16) * (co // 8)
     ctx.enqueue_function[_sparse_product](
         dx.unsafe_ptr(),
         dk.unsafe_ptr(),
@@ -120,7 +100,7 @@ def _product(
         Int32(ci),
         Int32(co),
         Int32(taps),
-        grid_dim=(warps + 3) // 4,
+        grid_dim=(rows * co + 127) // 128,
         block_dim=128,
     )
     var h = Tensor.zeros([rows, co])

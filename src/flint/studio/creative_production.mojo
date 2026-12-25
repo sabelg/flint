@@ -29,7 +29,8 @@ def _resolve(
         for i in range(len(d.nodes[node].children)):
             var child = _resolve(d, d.nodes[node].children[i], outputs)
             if kind == 5:
-                child = json_quote(d.nodes[node].keys[i]) + ":" + child
+                var updated_child = json_quote(d.nodes[node].keys[i]) + ":" + child
+                child = updated_child^
             parts.append(child^)
         return (
             ("{" if kind == 5 else "[")

@@ -2871,7 +2871,7 @@ def _mod_jit_host_call_cb(ctx_addr: Int, import_idx: Int, vstack_sp: Int) abi("C
     var host_fuel = Int(ctx.fuel)
     var trap: Int
     if ctx.exposed_tids_addr != 0:
-        ref tids = Pointer[List[Int], ImmutAnyOrigin](unsafe_from_address=ctx.exposed_tids_addr)[unsafe_offset=0]
+        ref tids = Pointer[List[Int], ImmAnyOrigin](unsafe_from_address=ctx.exposed_tids_addr)[unsafe_offset=0]
         trap = vm._invoke_wasm_host(imp.host_id, tmp_stack, Int(ctx.host_handle), tids, host_fuel)
     else:
         trap = vm._invoke_wasm_host(imp.host_id, tmp_stack, Int(ctx.host_handle), List[Int](), host_fuel)
@@ -3850,7 +3850,7 @@ struct ModSandboxVm(Copyable, Movable):
             var ptr = self._get_pod_field_ptr(world, ent, ch, foff, 4, exposed_tids, False, POD_FIELD_F32)
             if ptr == 0:
                 return TRAP_BOUNDS
-            var val = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=ptr)[unsafe_offset=0]
+            var val = Pointer[Float32, ImmAnyOrigin](unsafe_from_address=ptr)[unsafe_offset=0]
             stack.append(WasmVal.f32(val))
             return TRAP_NONE
 
@@ -3885,7 +3885,7 @@ struct ModSandboxVm(Copyable, Movable):
             var ptr = self._get_pod_field_ptr(world, ent, ch, foff, 4, exposed_tids, False, POD_FIELD_INT)
             if ptr == 0:
                 return TRAP_BOUNDS
-            var val = Pointer[Int32, ImmutAnyOrigin](unsafe_from_address=ptr)[unsafe_offset=0]
+            var val = Pointer[Int32, ImmAnyOrigin](unsafe_from_address=ptr)[unsafe_offset=0]
             stack.append(WasmVal.i32(val))
             return TRAP_NONE
 
@@ -6117,7 +6117,7 @@ struct WasmI32Scope(Movable):
         self._index = i
         self._ready = len(vm.last_results) == 1 and not vm.last_trap_msg.byte_length()
 
-    def memory(mut self) -> Span[UInt8, origin_of(self._vm.memory)]:
+    def memory(mut self) -> Span[UInt8, origin_of(self._vm.memory[0])]:
         return Span(self._vm.memory)
 
     def uses_row_limits(self) -> Bool:

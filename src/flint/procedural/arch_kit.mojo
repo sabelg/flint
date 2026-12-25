@@ -575,7 +575,7 @@ def bake_cyber_billboard_512(variant: Int) -> List[UInt32]:
       - `4`: `KBM CYBER-OPTICS` (`光脳` + Concentric Bionic Iris & HUD Reticle)
       - `5`: `SYNTH-COLA 2099` (`サ` + Effervescent Neon Bottle & Fizz Bubbles)
       - `6`: `HELIX BIOTECH` (`新光` + Intertwining DNA Double-Helix)
-      - `7`: `DRAGON EXPRESS` (`東電` + S-Curve Cyber-Dragon & Lantern Crest)
+      - `7`: `DRAGON EXPRESS` (`東電` + S-Curve Cyber-Dragon & Lantern Crest).
     """
     comptime DIM: Int = 512
     var v_id = variant & 7

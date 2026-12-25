@@ -145,37 +145,10 @@ struct Jpeg420EncoderContext(Copyable, Movable):
         var chr_spatial = List[Float32](length=64, fill=Float32(1.0))
         self.lum_qtbl_zz = List[UInt8](length=64, fill=1)
         self.chr_qtbl_zz = List[UInt8](length=64, fill=1)
-
-        for k in range(64):
-            var sp = _zigzag_idx(k)
-            var ql = max(1, min(255, (std_lum_q[sp] * q_scale + 50) // 100))
-            var qc = max(1, min(255, (std_chr_q[sp] * q_scale + 50) // 100))
-            lum_spatial[sp] = Float32(1.0) / Float32(ql)
-            chr_spatial[sp] = Float32(1.0) / Float32(qc)
-            self.lum_qtbl_zz[k] = UInt8(ql)
-            self.chr_qtbl_zz[k] = UInt8(qc)
-
         self.inv_q_lum_rows = List[SIMD[DType.float32, 8]](capacity=8)
         self.inv_q_chr_rows = List[SIMD[DType.float32, 8]](capacity=8)
-        for v in range(8):
-            var rl = SIMD[DType.float32, 8](0.0)
-            var rc = SIMD[DType.float32, 8](0.0)
-            for u in range(8):
-                rl[u] = lum_spatial[v * 8 + u]
-                rc[u] = chr_spatial[v * 8 + u]
-            self.inv_q_lum_rows.append(rl)
-            self.inv_q_chr_rows.append(rc)
-
-        # Separable FDCT cosine table `C[u * 8 + x]` and transposed vectors `cos_col_vecs[x][u] = C[u, x]`
         self.cos_scalar = List[Float32](length=64, fill=Float32(0.0))
         self.cos_col_vecs = List[SIMD[DType.float32, 8]](length=8, fill=SIMD[DType.float32, 8](0.0))
-        var inv_sqrt2 = Float32(1.0) / sqrt(Float32(2.0))
-        for u in range(8):
-            var cu = inv_sqrt2 if u == 0 else Float32(1.0)
-            for x in range(8):
-                var c = Float32(0.5) * cu * cos((Float32(2 * x + 1) * Float32(u) * Float32(3.1415926535)) / Float32(16.0))
-                self.cos_scalar[u * 8 + x] = c
-                self.cos_col_vecs[x][u] = c
 
         # ITU-T.81 Annex K.3 Luminance DC & AC Huffman tables
         var dc0_counts: Array[Int, 16] = [0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0]
@@ -232,6 +205,34 @@ struct Jpeg420EncoderContext(Copyable, Movable):
         _append_dht(self.dht_bytes, 0x10, ac0_counts, ac0_syms)
         _append_dht(self.dht_bytes, 0x01, dc1_counts, dc1_syms)
         _append_dht(self.dht_bytes, 0x11, ac1_counts, ac1_syms)
+
+        # Populate the tables only after all owned buffers have been initialized.
+        for k in range(64):
+            var sp = _zigzag_idx(k)
+            var ql = max(1, min(255, (std_lum_q[sp] * q_scale + 50) // 100))
+            var qc = max(1, min(255, (std_chr_q[sp] * q_scale + 50) // 100))
+            lum_spatial[sp] = Float32(1.0) / Float32(ql)
+            chr_spatial[sp] = Float32(1.0) / Float32(qc)
+            self.lum_qtbl_zz[k] = UInt8(ql)
+            self.chr_qtbl_zz[k] = UInt8(qc)
+
+        for v in range(8):
+            var rl = SIMD[DType.float32, 8](0.0)
+            var rc = SIMD[DType.float32, 8](0.0)
+            for u in range(8):
+                rl[u] = lum_spatial[v * 8 + u]
+                rc[u] = chr_spatial[v * 8 + u]
+            self.inv_q_lum_rows.append(rl)
+            self.inv_q_chr_rows.append(rc)
+
+        # Separable FDCT cosine table `C[u * 8 + x]` and transposed vectors `cos_col_vecs[x][u] = C[u, x]`
+        var inv_sqrt2 = Float32(1.0) / sqrt(Float32(2.0))
+        for u in range(8):
+            var cu = inv_sqrt2 if u == 0 else Float32(1.0)
+            for x in range(8):
+                var c = Float32(0.5) * cu * cos((Float32(2 * x + 1) * Float32(u) * Float32(3.1415926535)) / Float32(16.0))
+                self.cos_scalar[u * 8 + x] = c
+                self.cos_col_vecs[x][u] = c
 
     @always_inline
     def _encode_block(
@@ -313,7 +314,7 @@ struct Jpeg420EncoderContext(Copyable, Movable):
         var stride = src_stride if src_stride > 0 else width
         if w < 2 or h < 2 or w > 65535 or h > 65535 or stride < w:
             return empty^
-        if stride > Int.MAX // h or len(pixels) < (h - 1) * stride + w:
+        if stride > Int.max // h or len(pixels) < (h - 1) * stride + w:
             return empty^
 
         var hdr = List[UInt8](capacity=max(1024, (w * h) // 16 + 768))
@@ -805,7 +806,7 @@ def encode_mp4_video_argb(
         return empty^
     var w = width & (~1)
     var h = height & (~1)
-    if w < 2 or h < 2 or w > 65535 or h > 65535 or width > Int.MAX // height:
+    if w < 2 or h < 2 or w > 65535 or h > 65535 or width > Int.max // height:
         return empty^
     var expected_px = width * height
     for fi in range(n_frames):
@@ -4443,9 +4444,9 @@ struct _H264IdrSliceJobCtx(Movable):
 
 def _h264_idr_slice_worker(ctx_addr: Int, s_idx: Int):
     ref ctx = Pointer[_H264IdrSliceJobCtx, MutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
-    ref y_full = Pointer[List[UInt8], ImmutAnyOrigin](unsafe_from_address=ctx.y_addr)[unsafe_offset=0]
-    ref cb_full = Pointer[List[UInt8], ImmutAnyOrigin](unsafe_from_address=ctx.cb_addr)[unsafe_offset=0]
-    ref cr_full = Pointer[List[UInt8], ImmutAnyOrigin](unsafe_from_address=ctx.cr_addr)[unsafe_offset=0]
+    ref y_full = Pointer[List[UInt8], ImmAnyOrigin](unsafe_from_address=ctx.y_addr)[unsafe_offset=0]
+    ref cb_full = Pointer[List[UInt8], ImmAnyOrigin](unsafe_from_address=ctx.cb_addr)[unsafe_offset=0]
+    ref cr_full = Pointer[List[UInt8], ImmAnyOrigin](unsafe_from_address=ctx.cr_addr)[unsafe_offset=0]
     var mby0 = ctx.slice_mby0[s_idx]
     var mby1 = ctx.slice_mby1[s_idx]
     var s_mb_h = mby1 - mby0
@@ -4603,12 +4604,12 @@ struct _H264PSliceJobCtx(Movable):
 
 def _h264_p_slice_worker(ctx_addr: Int, s_idx: Int):
     ref ctx = Pointer[_H264PSliceJobCtx, MutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
-    ref y_full = Pointer[List[UInt8], ImmutAnyOrigin](unsafe_from_address=ctx.y_addr)[unsafe_offset=0]
-    ref cb_full = Pointer[List[UInt8], ImmutAnyOrigin](unsafe_from_address=ctx.cb_addr)[unsafe_offset=0]
-    ref cr_full = Pointer[List[UInt8], ImmutAnyOrigin](unsafe_from_address=ctx.cr_addr)[unsafe_offset=0]
-    ref ref_y = Pointer[List[UInt8], ImmutAnyOrigin](unsafe_from_address=ctx.ref_y_addr)[unsafe_offset=0]
-    ref ref_cb = Pointer[List[UInt8], ImmutAnyOrigin](unsafe_from_address=ctx.ref_cb_addr)[unsafe_offset=0]
-    ref ref_cr = Pointer[List[UInt8], ImmutAnyOrigin](unsafe_from_address=ctx.ref_cr_addr)[unsafe_offset=0]
+    ref y_full = Pointer[List[UInt8], ImmAnyOrigin](unsafe_from_address=ctx.y_addr)[unsafe_offset=0]
+    ref cb_full = Pointer[List[UInt8], ImmAnyOrigin](unsafe_from_address=ctx.cb_addr)[unsafe_offset=0]
+    ref cr_full = Pointer[List[UInt8], ImmAnyOrigin](unsafe_from_address=ctx.cr_addr)[unsafe_offset=0]
+    ref ref_y = Pointer[List[UInt8], ImmAnyOrigin](unsafe_from_address=ctx.ref_y_addr)[unsafe_offset=0]
+    ref ref_cb = Pointer[List[UInt8], ImmAnyOrigin](unsafe_from_address=ctx.ref_cb_addr)[unsafe_offset=0]
+    ref ref_cr = Pointer[List[UInt8], ImmAnyOrigin](unsafe_from_address=ctx.ref_cr_addr)[unsafe_offset=0]
 
     var mby0 = ctx.slice_mby0[s_idx]
     var mby1 = ctx.slice_mby1[s_idx]
@@ -6153,7 +6154,7 @@ def _write_fd_ptr_all(fd: Int, data_ptr: Int, length: Int) -> Bool:
     if fd < 0 or length < 0:
         return False
     var off = 0
-    var base = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=data_ptr)
+    var base = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=data_ptr)
     while off < length:
         var written = Int(
             external_call["write", Int64](

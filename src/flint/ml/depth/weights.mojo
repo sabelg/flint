@@ -121,7 +121,7 @@ struct Weights(Movable):
         if e.dtype == "F32":
             return Tensor.borrowed(e.shape.copy(), e.addr)
         var out = List[Float32](length=n, fill=0.0)
-        var ph = Pointer[UInt16, ImmutAnyOrigin](unsafe_from_address=e.addr)
+        var ph = Pointer[UInt16, ImmAnyOrigin](unsafe_from_address=e.addr)
         if e.dtype == "BF16":
             for i in range(n):
                 out[i] = f32_from_bits(UInt32(ph.unsafe_offset(i).unsafe_load[alignment=1]()) << 16)

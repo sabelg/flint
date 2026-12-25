@@ -208,23 +208,23 @@ def main() raises:
     # 1. ABI v99 & ABI v1 mismatch rejection
     if host.load_or_reload("${so_v99}", w, r) or host.is_loaded():
         raise Error("guest_v99.so was not rejected")
-    if host.last_error.byte_length() == 0 or host.last_error.find("mismatch") < 0:
+    if host.last_error.byte_length() == 0 or host.last_error.find("mismatch").or_else(-1) < 0:
         raise Error("guest_v99.so error did not report ABI mismatch: " + host.last_error)
 
     if host.load_or_reload("${so_v1}", w, r) or host.is_loaded():
         raise Error("guest_v1.so was not rejected")
-    if host.last_error.byte_length() == 0 or host.last_error.find("mismatch") < 0:
+    if host.last_error.byte_length() == 0 or host.last_error.find("mismatch").or_else(-1) < 0:
         raise Error("guest_v1.so error did not report ABI mismatch: " + host.last_error)
 
     # 2. Missing required entrypoints (no on_step / no api_version)
     if host.load_or_reload("${so_no_step}", w, r) or host.is_loaded():
         raise Error("guest_no_step.so was not rejected")
-    if host.last_error.byte_length() == 0 or host.last_error.find("missing required plugin entrypoints") < 0:
+    if host.last_error.byte_length() == 0 or host.last_error.find("missing required plugin entrypoints").or_else(-1) < 0:
         raise Error("guest_no_step.so error did not report missing entrypoints: " + host.last_error)
 
     if host.load_or_reload("${so_no_ver}", w, r) or host.is_loaded():
         raise Error("guest_no_ver.so was not rejected")
-    if host.last_error.byte_length() == 0 or host.last_error.find("missing required plugin entrypoints") < 0:
+    if host.last_error.byte_length() == 0 or host.last_error.find("missing required plugin entrypoints").or_else(-1) < 0:
         raise Error("guest_no_ver.so error did not report missing entrypoints: " + host.last_error)
 
     # 3. FlintPluginApiV2 magic & struct_size corruption checks
@@ -668,7 +668,7 @@ test_f25_bt_json_and_game_flow_boundary() {
     cat >"$probe_src" <<MOJO
 from std.math import isfinite
 from flint.ai import BT_SUCCESS, BehaviorTree, Blackboard, BtExecutionState
-from flint.app import GameStateMachine, GameTimer, SaveSlotStore, Tween
+from flint.app.flow import GameStateMachine, GameTimer, SaveSlotStore, Tween
 
 def main() raises:
     # 1. Corrupt BT JSON must fail cleanly and preserve existing valid tree
@@ -712,8 +712,9 @@ def main() raises:
         raise Error("Tween corrupted state under negative/NaN dt")
 MOJO
 
-    if ! "$MOJO_BIN" build -I "${ROOT}/src" "${E2E_MOJO_OPT:--O3}" --fp-mode contract=off --Werror "$probe_src" -o "$probe_bin" >/dev/null 2>&1; then
-        fail_test "t2_m2_f25_bt_json_and_game_flow_boundary" "M5 BehaviorTree.load_json / GameFlow boundary contract pending"
+    if ! "$MOJO_BIN" build -I "${ROOT}/src" "${E2E_MOJO_OPT:--O3}" --fp-mode contract=off --Werror "$probe_src" -o "$probe_bin" >"$TMPD/bt_flow_build.log" 2>&1; then
+        tail -n 20 "$TMPD/bt_flow_build.log" >&2
+        fail_test "t2_m2_f25_bt_json_and_game_flow_boundary" "BehaviorTree and GameFlow probe failed to compile"
         return
     fi
 

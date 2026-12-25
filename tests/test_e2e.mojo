@@ -43,7 +43,7 @@ import e2e.tier5_adversarial.test_t5_physics_anim_platform as t5_phys_anim
 def main() raises:
     print("============================================================")
     print("FLINT ENGINE COMPREHENSIVE E2E TEST SUITE (TIERS 1 - 5)")
-    print("Pure Mojo 1.2 Opaque-Box Requirement Verification")
+    print("Pure Mojo Opaque-Box Requirement Verification")
     print("============================================================")
 
     var ctx = TestContext()

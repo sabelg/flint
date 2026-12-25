@@ -497,11 +497,11 @@ def pose_position(pose: Pose, parents: List[Int], node: Int) -> Vec3:
     """A node's model-space position in a pose (bones unscaled)."""
     var position = Vec3()
     var current = node
-    var guard = 0
-    while current >= 0 and current < pose.count() and guard < 128:
+    var iteration_guard = 0
+    while current >= 0 and current < pose.count() and iteration_guard < 128:
         position = pose.t[current] + pose.r[current].rotate(position)
         current = parents[current] if current < len(parents) else -1
-        guard += 1
+        iteration_guard += 1
     return position
 
 

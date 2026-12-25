@@ -122,7 +122,7 @@ def parse_creative_options(options_json: String) -> List[CreativeOptionField]:
             out.append(CreativeOptionField(k, CREATIVE_OPT_BOOL, "", Float32(0.0), doc.nodes[ch].boolean, False, Float32(0.0), Float32(1.0), ""))
         elif ck == 2:
             var fv = Float32(doc.nodes[ch].number)
-            var is_i = doc.nodes[ch].text.find(".") < 0 and doc.nodes[ch].text.find("e") < 0 and doc.nodes[ch].text.find("E") < 0
+            var is_i = doc.nodes[ch].text.find(".").or_else(-1) < 0 and doc.nodes[ch].text.find("e").or_else(-1) < 0 and doc.nodes[ch].text.find("E").or_else(-1) < 0
             var bnd = _creative_num_bounds(k, fv)
             out.append(CreativeOptionField(k, CREATIVE_OPT_NUM, "", fv, False, is_i, bnd[0], bnd[1], ""))
         elif ck == 3:

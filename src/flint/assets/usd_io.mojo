@@ -414,11 +414,11 @@ def export_usda(
 
 
 def _extract_quoted_str(line: String) -> String:
-    var first = line.find('"')
+    var first = line.find('"').or_else(-1)
     if first < 0:
         return String()
     var rest = String(line[byte=first + 1:line.byte_length()])
-    var second = rest.find('"')
+    var second = rest.find('"').or_else(-1)
     if second < 0:
         return String()
     return String(rest[byte=0:second])
@@ -478,7 +478,7 @@ def _split_lines_usd(text: String) -> List[String]:
 def import_usda(text: String) -> UsdScene:
     """Parse a `#usda 1.0` ASCII layer into `UsdScene` (`NativeModel`, `FlmatAsset`, `UsdCamera`, `UsdSkeletonData`)."""
     var scene = UsdScene()
-    if text.find("#usda") < 0:
+    if text.find("#usda").or_else(-1) < 0:
         return scene^
     scene.valid = True
     scene.format_tag = "usda"
@@ -500,7 +500,7 @@ def import_usda(text: String) -> UsdScene:
             if ua.byte_length() > 0:
                 scene.up_axis = ua
         elif trimmed.startswith("metersPerUnit"):
-            var eq = trimmed.find("=")
+            var eq = trimmed.find("=").or_else(-1)
             if eq >= 0:
                 var fs = _extract_floats(String(trimmed[byte=eq + 1:trimmed.byte_length()]))
                 if len(fs) > 0:
@@ -552,13 +552,13 @@ def import_usda(text: String) -> UsdScene:
             mode = 4
             cur_skel = UsdSkeletonData(_extract_quoted_str(trimmed))
         elif mode == 1:
-            var eq = trimmed.find("=")
+            var eq = trimmed.find("=").or_else(-1)
             if eq < 0:
                 continue
             var rhs = String(trimmed[byte=eq + 1:trimmed.byte_length()])
-            if trimmed.find("faceVertexCounts") >= 0:
+            if trimmed.find("faceVertexCounts").or_else(-1) >= 0:
                 cur_counts = _extract_ints(rhs)
-            elif trimmed.find("faceVertexIndices") >= 0:
+            elif trimmed.find("faceVertexIndices").or_else(-1) >= 0:
                 var cur_raw_idx = _extract_ints(rhs)
                 # Triangulate polygons (fan) using faceVertexCounts if present
                 cur_mesh.indices = List[Int]()
@@ -575,51 +575,51 @@ def import_usda(text: String) -> UsdScene:
                 else:
                     for i in range(len(cur_raw_idx)):
                         cur_mesh.indices.append(cur_raw_idx[i])
-            elif trimmed.find("point3f[] points") >= 0:
+            elif trimmed.find("point3f[] points").or_else(-1) >= 0:
                 cur_mesh.positions = _extract_floats(rhs)
-            elif trimmed.find("normal3f[] normals") >= 0:
+            elif trimmed.find("normal3f[] normals").or_else(-1) >= 0:
                 cur_mesh.normals = _extract_floats(rhs)
-            elif trimmed.find("primvars:st") >= 0:
+            elif trimmed.find("primvars:st").or_else(-1) >= 0:
                 cur_mesh.texcoords = _extract_floats(rhs)
-            elif trimmed.find("material:binding") >= 0:
-                var slash = rhs.rfind("/")
-                var gt = rhs.rfind(">")
+            elif trimmed.find("material:binding").or_else(-1) >= 0:
+                var slash = rhs.rfind("/").or_else(-1)
+                var gt = rhs.rfind(">").or_else(-1)
                 if slash >= 0 and gt > slash:
                     cur_mesh.material_name = String(rhs[byte=slash + 1:gt])
         elif mode == 2:
             if trimmed.startswith("def Shader "):
                 cur_shader_name = _extract_quoted_str(trimmed)
                 continue
-            var eq = trimmed.find("=")
+            var eq = trimmed.find("=").or_else(-1)
             if eq < 0:
                 continue
             var rhs = String(trimmed[byte=eq + 1:trimmed.byte_length()])
-            if trimmed.find("inputs:diffuseColor") >= 0 and trimmed.find(".connect") < 0:
+            if trimmed.find("inputs:diffuseColor").or_else(-1) >= 0 and trimmed.find(".connect").or_else(-1) < 0:
                 var fs = _extract_floats(rhs)
                 if len(fs) >= 3:
                     cur_mat.base_color = Vec3(fs[0], fs[1], fs[2])
-            elif trimmed.find("inputs:roughness") >= 0 and trimmed.find(".connect") < 0:
+            elif trimmed.find("inputs:roughness").or_else(-1) >= 0 and trimmed.find(".connect").or_else(-1) < 0:
                 var fs = _extract_floats(rhs)
                 if len(fs) >= 1:
                     cur_mat.roughness = fs[0]
-            elif trimmed.find("inputs:metallic") >= 0 and trimmed.find(".connect") < 0:
+            elif trimmed.find("inputs:metallic").or_else(-1) >= 0 and trimmed.find(".connect").or_else(-1) < 0:
                 var fs = _extract_floats(rhs)
                 if len(fs) >= 1:
                     cur_mat.metallic = fs[0]
-            elif trimmed.find("inputs:opacity") >= 0 and trimmed.find(".connect") < 0:
+            elif trimmed.find("inputs:opacity").or_else(-1) >= 0 and trimmed.find(".connect").or_else(-1) < 0:
                 var fs = _extract_floats(rhs)
                 if len(fs) >= 1:
                     cur_mat.opacity = fs[0]
-            elif trimmed.find("inputs:emissiveColor") >= 0 and trimmed.find(".connect") < 0:
+            elif trimmed.find("inputs:emissiveColor").or_else(-1) >= 0 and trimmed.find(".connect").or_else(-1) < 0:
                 var fs = _extract_floats(rhs)
                 if len(fs) >= 3:
                     cur_mat.emissive = Vec3(fs[0], fs[1], fs[2])
-            elif trimmed.find("inputs:file") >= 0:
-                var at0 = rhs.find("@")
+            elif trimmed.find("inputs:file").or_else(-1) >= 0:
+                var at0 = rhs.find("@").or_else(-1)
                 var path_val = String()
                 if at0 >= 0:
                     var rest = String(rhs[byte=at0 + 1:rhs.byte_length()])
-                    var at1 = rest.find("@")
+                    var at1 = rest.find("@").or_else(-1)
                     if at1 > 0:
                         path_val = String(rest[byte=0:at1])
                 if path_val.byte_length() == 0:
@@ -627,42 +627,42 @@ def import_usda(text: String) -> UsdScene:
                 if path_val.byte_length() > 0:
                     var tref = AssetRef.from_path(path_val, ASSET_KIND_TEXTURE)
                     var sn = cur_shader_name.lower()
-                    if sn.find("normal") >= 0 or sn.find("bump") >= 0:
+                    if sn.find("normal").or_else(-1) >= 0 or sn.find("bump").or_else(-1) >= 0:
                         cur_mat.normal_tex = tref^
-                    elif sn.find("orm") >= 0 or sn.find("rough") >= 0 or sn.find("metal") >= 0 or sn.find("occl") >= 0:
+                    elif sn.find("orm").or_else(-1) >= 0 or sn.find("rough").or_else(-1) >= 0 or sn.find("metal").or_else(-1) >= 0 or sn.find("occl").or_else(-1) >= 0:
                         cur_mat.orm_tex = tref^
-                    elif sn.find("emiss") >= 0:
+                    elif sn.find("emiss").or_else(-1) >= 0:
                         cur_mat.emissive_tex = tref^
                     else:
                         cur_mat.albedo_tex = tref^
         elif mode == 3:
-            var eq = trimmed.find("=")
+            var eq = trimmed.find("=").or_else(-1)
             if eq < 0:
                 continue
             var rhs = String(trimmed[byte=eq + 1:trimmed.byte_length()])
-            if trimmed.find("xformOp:translate") >= 0:
+            if trimmed.find("xformOp:translate").or_else(-1) >= 0:
                 var fs = _extract_floats(rhs)
                 if len(fs) >= 3:
                     cur_cam.position = Vec3(fs[0], fs[1], fs[2])
-            elif trimmed.find("focalLength") >= 0:
+            elif trimmed.find("focalLength").or_else(-1) >= 0:
                 var fs = _extract_floats(rhs)
                 if len(fs) >= 1:
                     cur_cam.focal_length_mm = fs[0]
-            elif trimmed.find("horizontalAperture") >= 0:
+            elif trimmed.find("horizontalAperture").or_else(-1) >= 0:
                 var fs = _extract_floats(rhs)
                 if len(fs) >= 1:
                     cur_cam.horizontal_aperture_mm = fs[0]
-            elif trimmed.find("clippingRange") >= 0:
+            elif trimmed.find("clippingRange").or_else(-1) >= 0:
                 var fs = _extract_floats(rhs)
                 if len(fs) >= 2:
                     cur_cam.near_clip = fs[0]
                     cur_cam.far_clip = fs[1]
         elif mode == 4:
-            var eq = trimmed.find("=")
+            var eq = trimmed.find("=").or_else(-1)
             if eq < 0:
                 continue
             var rhs = String(trimmed[byte=eq + 1:trimmed.byte_length()])
-            if trimmed.find("uniform token[] joints") >= 0:
+            if trimmed.find("uniform token[] joints").or_else(-1) >= 0:
                 var b = rhs.as_bytes()
                 var bi = 0
                 while bi < len(b):
@@ -673,7 +673,7 @@ def import_usda(text: String) -> UsdScene:
                             bi += 1
                         cur_skel.joints.append(String(rhs[byte=js:bi]))
                     bi += 1
-            elif trimmed.find("bindTransforms") >= 0:
+            elif trimmed.find("bindTransforms").or_else(-1) >= 0:
                 var fs = _extract_floats(rhs)
                 var nj = len(fs) // 16
                 for ji in range(nj):
@@ -2430,7 +2430,7 @@ def _crate_decode_tables(
                     var vt = Int(def_rep & _CRATE_PAYLOAD_MASK)
                     if vt >= 0 and vt < len(tokens):
                         var raw_ref = tokens[vt]
-                        var slash = raw_ref.rfind("/")
+                        var slash = raw_ref.rfind("/").or_else(-1)
                         if slash >= 0 and slash + 1 < raw_ref.byte_length():
                             var tail_ref = String(raw_ref[byte=slash + 1:raw_ref.byte_length()])
                             raw_ref = tail_ref
@@ -2575,13 +2575,13 @@ def _crate_decode_tables(
         var mati = m_opt.value()
         var tref = AssetRef.from_path(f_opt.value(), ASSET_KIND_TEXTURE)
         var sname = path_to_shader_name.get(spid, String("AlbedoTex")).lower()
-        if sname.find("normal") >= 0 or sname.find("bump") >= 0:
+        if sname.find("normal").or_else(-1) >= 0 or sname.find("bump").or_else(-1) >= 0:
             if scene.materials[mati].normal_tex.rel_path.byte_length() == 0:
                 scene.materials[mati].normal_tex = tref^
-        elif sname.find("orm") >= 0 or sname.find("rough") >= 0 or sname.find("metal") >= 0 or sname.find("occl") >= 0:
+        elif sname.find("orm").or_else(-1) >= 0 or sname.find("rough").or_else(-1) >= 0 or sname.find("metal").or_else(-1) >= 0 or sname.find("occl").or_else(-1) >= 0:
             if scene.materials[mati].orm_tex.rel_path.byte_length() == 0:
                 scene.materials[mati].orm_tex = tref^
-        elif sname.find("emiss") >= 0:
+        elif sname.find("emiss").or_else(-1) >= 0:
             if scene.materials[mati].emissive_tex.rel_path.byte_length() == 0:
                 scene.materials[mati].emissive_tex = tref^
         else:
@@ -2795,8 +2795,8 @@ def import_usdc(data: List[UInt8]) -> UsdScene:
 
 
 def _usdz_basename(path: String) -> String:
-    var slash = path.rfind("/")
-    var bslash = path.rfind("\\")
+    var slash = path.rfind("/").or_else(-1)
+    var bslash = path.rfind("\\").or_else(-1)
     var cut = max(slash, bslash)
     if cut >= 0 and cut + 1 < path.byte_length():
         return String(path[byte=cut + 1:path.byte_length()])
@@ -2933,9 +2933,9 @@ def import_usdz(data: List[UInt8]) -> UsdScene:
 
     # Walk all sequential Local File Headers (`PK\x03\x04`) with hard entry & size caps
     var cur = 0
-    var guard = 0
-    while cur + 30 <= n and _r_u32(data, cur) == UInt32(0x04034B50) and guard < USD_MAX_ZIP_ENTRIES:
-        guard += 1
+    var iteration_guard = 0
+    while cur + 30 <= n and _r_u32(data, cur) == UInt32(0x04034B50) and iteration_guard < USD_MAX_ZIP_ENTRIES:
+        iteration_guard += 1
         var comp_method = _r_u16(data, cur + 8)
         var comp_size_u = _r_u32(data, cur + 18)
         var uncomp_size_u = _r_u32(data, cur + 22)

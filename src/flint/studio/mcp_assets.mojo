@@ -802,7 +802,7 @@ def dispatch_mcp_assets_tool(
                 wrote_step = write_file_durable(safe_out, sbuf)
             except e:
                 return (True, True, '{"ok":false,"error":' + json_quote(String(e)) + "}")
-        var has_nauo = step_out.find("NEXT_ASSEMBLY_USAGE_OCCURRENCE") >= 0
+        var has_nauo = step_out.find("NEXT_ASSEMBLY_USAGE_OCCURRENCE").or_else(-1) >= 0
         var preview_len = min(256, step_out.byte_length())
         var out_asm = (
             '{"ok":' + ("true" if step_out.byte_length() > 64 else "false")
@@ -2558,7 +2558,7 @@ def dispatch_mcp_assets_io_tool(
             if target.byte_length() > 0:
                 if profile.byte_length() > 0:
                     return (True, True, '{"ok":false,"error":"cannot specify both profile and target"}', no_async^)
-                if _has_forbidden_path_bytes(target) or target.startswith("-") or target.startswith("/") or target.find("..") >= 0:
+                if _has_forbidden_path_bytes(target) or target.startswith("-") or target.startswith("/") or target.find("..").or_else(-1) >= 0:
                     return (True, True, '{"ok":false,"error":"invalid target"}', no_async^)
                 var is_shorthand = (
                     target == "spark"

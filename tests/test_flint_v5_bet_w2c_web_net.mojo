@@ -94,9 +94,9 @@ def test_authentic_surface_shader_wgsl_glsl_caching() raises:
     var sh_id = ren.register_surface_shader(shader)
     assert_true(sh_id >= 0)
     var web_src = ren.get_surface_shader_web_sources(sh_id)
-    assert_true(web_src[0].find("flint_eval_surface") >= 0)
-    assert_true(web_src[1].find("fn flint_eval_surface") >= 0)
-    assert_true(web_src[1].find("flint_audio") >= 0)
+    assert_true(web_src[0].find("flint_eval_surface").or_else(-1) >= 0)
+    assert_true(web_src[1].find("fn flint_eval_surface").or_else(-1) >= 0)
+    assert_true(web_src[1].find("flint_audio").or_else(-1) >= 0)
 
     # Raw SPIR-V shader registration (without GLSL/WGSL) keeps empty web sources so downgrade stays accurate
     var raw_spv = shader.compile_spirv(enable_ray_query=False, use_tile_list=True)
@@ -258,8 +258,8 @@ def test_web_bridge_gateway_all_five_fixes() raises:
     assert_equal(roster_dec.status, 0)
     assert_equal(roster_dec.opcode, WS_OP_TEXT)
     var roster_txt = String(unsafe_from_utf8=roster_dec.payload)
-    assert_true(roster_txt.find('"type":"roster"') >= 0)
-    assert_true(roster_txt.find('"peers":10') >= 0)
+    assert_true(roster_txt.find('"type":"roster"').or_else(-1) >= 0)
+    assert_true(roster_txt.find('"peers":10').or_else(-1) >= 0)
 
     # Bug 5: Fragmented WS_OP_CONT multi-frame reassembly (binary payload split into 2 frames!)
     var p_part1 = List[UInt8]()

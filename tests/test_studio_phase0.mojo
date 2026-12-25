@@ -163,7 +163,7 @@ def test_mcp_build_rejects_foreign_compiler() raises:
         '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"code.build_hot_reload","arguments":{"entry_path":"tests/test_studio_phase0.mojo","compiler":"/usr/bin/env"}}}',
         studio, assets, pool,
     )
-    assert_true(r.find("other executables are not allowed") >= 0, "non-mojo compiler must be refused: " + r)
+    assert_true(r.find("other executables are not allowed").or_else(-1) >= 0, "non-mojo compiler must be refused: " + r)
 
 
 def main() raises:

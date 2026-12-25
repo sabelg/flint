@@ -79,7 +79,7 @@ def _offset(name: String) -> Vec3:
         return Vec3(side * (Float32(0.12) if name.endswith("Arm") and not name.endswith("ForeArm") else Float32(0.25)), 0.0, 0.0)
     if name.endswith("Hand"):
         return Vec3(side * 0.25, 0.0, 0.0)
-    if name.find("Hand") >= 0:
+    if name.find("Hand").or_else(-1) >= 0:
         return Vec3(side * 0.03, 0.0, 0.0)
     if name.endswith("UpLeg"):
         return Vec3(side * 0.1, -0.05, 0.0)
@@ -335,9 +335,9 @@ def test_tools(ws: String) raises:
     var tl = mcp.handle_jsonrpc('{"jsonrpc":"2.0","id":2,"method":"tools/list"}', studio, assets, pool)
     var n_anim = 0
     for t in ["anim.auto_rig", "anim.job_status", "anim.inspect_rig", "anim.move_joint", "anim.edit_weights", "anim.retarget_clip", "anim.preview_clip", "anim.attach_prop", "anim.list_sockets"]:
-        if tl.find('"name":"' + t + '"') >= 0:
+        if tl.find('"name":"' + t + '"').or_else(-1) >= 0:
             n_anim += 1
-    check(n_anim == 9 and tl.find('"name":"anim.rotate_joint"') >= 0, "tools/list advertises the 10 anim.* tools (incl. anim.rotate_joint)")
+    check(n_anim == 9 and tl.find('"name":"anim.rotate_joint"').or_else(-1) >= 0, "tools/list advertises the 10 anim.* tools (incl. anim.rotate_joint)")
 
     # inspect
     var ins = call(mcp, studio, assets, pool, "anim.inspect_rig", '{"glb":"rig.glb"}')
@@ -345,7 +345,7 @@ def test_tools(ws: String) raises:
     check(field(ins, "joint_count") == 52.0, "52 joints")
     check(field(ins, "unweighted_verts") == 0.0, "no unweighted vertices")
     check(field(ins, "asymmetry.max") < 1e-4, "symmetric rig (asymmetry " + String(field(ins, "asymmetry.max")) + ")")
-    check(ins.find('"name":"mixamorig:LeftForeArm"') >= 0 and ins.find('"world_pos"') < 0, "joint list with names")
+    check(ins.find('"name":"mixamorig:LeftForeArm"').or_else(-1) >= 0 and ins.find('"world_pos"').or_else(-1) < 0, "joint list with names")
 
     # move joint (children kept) -> mesh unchanged at rest, joint moved, asymmetry appears
     var mv = call(mcp, studio, assets, pool, "anim.move_joint", '{"glb":"rig.glb","joint":"LeftForeArm","delta":[0.03,0.02,0],"keep_children":true,"output_glb":"rig_moved.glb"}')
@@ -397,7 +397,7 @@ def test_tools(ws: String) raises:
     check(ok(r4) and spn >= 0 and rot_angle_deg(rl.nodes[spn].base_rotation, Quat(0.258819, 0, 0, 0.9659258)) < 0.05, "local_rotation sets the rest rotation")
     check(max_rest_diff(a, rl) < 1e-4, "rest mesh unchanged (local rotation)")
     var r5 = call(mcp, studio, assets, pool, "anim.rotate_joint", '{"glb":"rig.glb","joint":"Head"}')
-    check(not ok(r5) and r5.find("axis") >= 0, "rotate_joint without a rotation rejected")
+    check(not ok(r5) and r5.find("axis").or_else(-1) >= 0, "rotate_joint without a rotation rejected")
 
     # edit weights: every op
     var w1 = call(mcp, studio, assets, pool, "anim.edit_weights", '{"glb":"rig.glb","op":"smooth","strength":0.6,"iterations":2,"output_glb":"rig_w.glb"}')
@@ -425,11 +425,12 @@ def test_tools(ws: String) raises:
     check(worst_sum < 1e-4, "weight rows sum to 1 (worst " + String(worst_sum) + ")")
     _ = mirrored^
     var bad = call(mcp, studio, assets, pool, "anim.edit_weights", '{"glb":"rig.glb","op":"set","joint":"NoSuchJoint","strength":1}')
-    check(not ok(bad) and bad.find("NoSuchJoint") >= 0, "unknown joint rejected")
+    check(not ok(bad) and bad.find("NoSuchJoint").or_else(-1) >= 0, "unknown joint rejected")
 
     # retarget
     var rt = call(mcp, studio, assets, pool, "anim.retarget_clip", '{"rig_glb":"rig.glb","clip":"walk.bvh","name":"walk","root_motion":"keep","output_glb":"rig_walk.glb"}')
-    check(ok(rt) and field(rt, "frames") == 24.0, "retarget 24 frames, duration " + String(field(rt, "duration")) + ", feet " + String(rt[byte = rt.find('"feet"') : min(rt.byte_length(), rt.find('"feet"') + 90)]))
+    var feet_at = rt.find('"feet"').or_else(0)
+    check(ok(rt) and field(rt, "frames") == 24.0, "retarget 24 frames, duration " + String(field(rt, "duration")) + ", feet " + String(rt[byte = feet_at : min(rt.byte_length(), feet_at + 90)]))
     var rt2 = call(mcp, studio, assets, pool, "anim.retarget_clip", '{"rig_glb":"rig_walk.glb","clip":"walk.bvh","name":"walk_in_place","root_motion":"in_place"}')
     check(ok(rt2) and field(rt2, "animations") == 2.0, "in-place clip added next to the first")
     var wk = rig_load(ws + "/rig_walk.glb")
@@ -444,7 +445,7 @@ def test_tools(ws: String) raises:
                 else:
                     still = abs(z_last - ch.values[2])
     check(moved > 0.3 and still < 1e-6, "root motion kept (" + String(moved) + " m) / pinned in place")
-    check(rt.find('"role_map":{"style":"mixamorig","mapped":21') >= 0 and field(rt, "quality.lock_phases") >= 0, "role map + quality reported")
+    check(rt.find('"role_map":{"style":"mixamorig","mapped":21').or_else(-1) >= 0 and field(rt, "quality.lock_phases") >= 0, "role map + quality reported")
     # the same rig without the prefix (Mixamo export) and with UniRig's bone_N names
     for variant in range(2):
         var plain = build_rig()
@@ -457,7 +458,7 @@ def test_tools(ws: String) raises:
         check(write_bytes(ws + "/" + fname, pb), "wrote " + fname)
         var rp = call(mcp, studio, assets, pool, "anim.retarget_clip", '{"rig_glb":"' + fname + '","clip":"walk.bvh","name":"walk"}')
         var style = String("mixamo") if variant == 0 else String("unirig")
-        check(ok(rp) and field(rp, "frames") == 24.0 and rp.find('"style":"' + style + '","mapped":21') >= 0,
+        check(ok(rp) and field(rp, "frames") == 24.0 and rp.find('"style":"' + style + '","mapped":21').or_else(-1) >= 0,
               fname + " retargets with a " + style + " role map: " + rp[byte = 0 : min(rp.byte_length(), 400)])
         var pm = rig_load(ws + "/" + fname)
         check(len(pm.animations) == 1 and len(pm.animations[0].channels) > 20, fname + " animation channels "
@@ -477,7 +478,7 @@ def test_tools(ws: String) raises:
 
     # preview
     var pv = call(mcp, studio, assets, pool, "anim.preview_clip", '{"glb":"rig_walk.glb","animation":"walk","times":[0,0.2,0.4,0.6],"size":128,"yaw":30,"out_dir":"preview"}')
-    check(ok(pv) and pv.find("frame_003.png") >= 0 and pv.find("frame_sheet.png") >= 0, "preview wrote 4 frames + sheet")
+    check(ok(pv) and pv.find("frame_003.png").or_else(-1) >= 0 and pv.find("frame_sheet.png").or_else(-1) >= 0, "preview wrote 4 frames + sheet")
     check(file_size(ws + "/preview/frame_002.png") > 200, "frame PNG has content")
     var pv2 = call(mcp, studio, assets, pool, "anim.preview_clip", '{"glb":"rig.glb","size":96,"out_dir":"preview_rest","heatmap_joint":"LeftForeArm"}')
     check(ok(pv2) and file_size(ws + "/preview_rest/frame_000.png") > 200, "rest-pose heatmap preview")
@@ -503,9 +504,9 @@ def test_tools(ws: String) raises:
 
     # props & sockets
     var ap = call(mcp, studio, assets, pool, "anim.attach_prop", '{"rig_glb":"rig_walk.glb","prop_glb":"sword.glb","bone":"mixamorig:RightHand","socket":"hand_r","offset":{"pos":[0.05,0,0],"rot":[0,0,0,1],"scale":[1,1,1]},"output_glb":"rig_sword.glb"}')
-    check(ok(ap) and ap.find('"bone":"mixamorig:RightHand"') >= 0, "attach_prop ok")
+    check(ok(ap) and ap.find('"bone":"mixamorig:RightHand"').or_else(-1) >= 0, "attach_prop ok")
     var ls = call(mcp, studio, assets, pool, "anim.list_sockets", '{"glb":"rig_sword.glb"}')
-    check(ok(ls) and field(ls, "count") == 1.0 and ls.find("PROP_hand_r_0") >= 0, "list_sockets finds the socket and its prop")
+    check(ok(ls) and field(ls, "count") == 1.0 and ls.find("PROP_hand_r_0").or_else(-1) >= 0, "list_sockets finds the socket and its prop")
     var sw = rig_load(ws + "/rig_sword.glb")
     var sks = rig_skeleton(sw)
     var hand = sks.world[sks.find("RightHand")]
@@ -524,7 +525,7 @@ def test_tools(ws: String) raises:
     check(ok(u1) and Int(field(u1, "revision")) == rev0 + 1, "edit bumps revision to " + String(Int(field(u1, "revision"))))
     check(not same_file(ws + "/rig_undo.glb", ws + "/rig_orig_copy.glb"), "file changed")
     var ur = mcp.handle_jsonrpc('{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"studio.undo_redo","arguments":{"action":"undo"}}}', studio, assets, pool)
-    check(ur.find("error") < 0 or ur.find('"ok":true') >= 0, "studio.undo_redo undo")
+    check(ur.find("error").or_else(-1) < 0 or ur.find('"ok":true').or_else(-1) >= 0, "studio.undo_redo undo")
     check(same_file(ws + "/rig_undo.glb", ws + "/rig_orig_copy.glb"), "undo restored the original bytes")
     _ = mcp.handle_jsonrpc('{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"studio.undo_redo","arguments":{"action":"redo"}}}', studio, assets, pool)
     check(not same_file(ws + "/rig_undo.glb", ws + "/rig_orig_copy.glb"), "redo re-applied the edit")
@@ -568,10 +569,10 @@ def test_tools(ws: String) raises:
         var st = String()
         for _ in range(6000):
             st = call(mcp, studio, assets, pool, "anim.job_status", '{"job_id":' + String(jid) + "}")
-            if st.find('"state":"done"') >= 0:
+            if st.find('"state":"done"').or_else(-1) >= 0:
                 break
             _ = external_call_sleep()
-        check(st.find('"state":"done"') >= 0 and ok(st) and field(st, "joints") == 52.0, "async job finished: " + String(st[byte = 0 : min(200, st.byte_length())]))
+        check(st.find('"state":"done"').or_else(-1) >= 0 and ok(st) and field(st, "joints") == 52.0, "async job finished: " + String(st[byte = 0 : min(200, st.byte_length())]))
         check(file_size(ws + "/auto_async.glb") > 0, "async output written on poll")
     else:
         print("    skip: anim.auto_rig (no Make-It-Animatable graphs at " + mia + ")")

@@ -30,7 +30,7 @@ def _digit(c: UInt8) -> Int:
 
 def decode_gltf_data_uri(uri: String) raises -> List[UInt8]:
     """Decodes a `data:...;base64,...` glTF resource URI."""
-    var start = uri.find(",")
+    var start = uri.find(",").or_else(-1)
     if start < 0 or not String(uri[byte=0:start]).endswith(";base64"):
         raise Error("Expected a base64 glTF data URI")
     var data = uri.as_bytes()
@@ -66,7 +66,7 @@ def decode_gltf_data_uri(uri: String) raises -> List[UInt8]:
 
 def resolve_gltf_relative_confined(uri: String, base: String) raises -> ConfinedPath:
     """Validates and confines a model-relative glTF resource URI beneath `base` without reading it."""
-    if not uri or uri.startswith("/") or uri.find(":") >= 0 or uri.find("?") >= 0 or uri.find("#") >= 0:
+    if not uri or uri.startswith("/") or uri.find(":").or_else(-1) >= 0 or uri.find("?").or_else(-1) >= 0 or uri.find("#").or_else(-1) >= 0:
         raise Error("Expected a model-relative glTF resource URI: " + uri)
     var s = uri.as_bytes()
     var path = List[UInt8](capacity=len(s))

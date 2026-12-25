@@ -365,8 +365,8 @@ def _diff_audio_grad_gpu_kernel(
         lg[AP_SCRAPE_GAIN] += dL_dsc * sc_env / max(Float32(1.0e-4), scrape_g)
 
     # Shared-memory reduction across 128 threads for loss + all 40 parameter gradients
-    var sh_loss = stack_allocation[_AUDIO_GPU_BLK, Float32, address_space=AddressSpace.SHARED]()
-    var sh_grad = stack_allocation[_AUDIO_GPU_BLK * AUDIO_GENOME_DIM, Float32, address_space=AddressSpace.SHARED]()
+    var sh_loss = stack_allocation[_AUDIO_GPU_BLK, Float32, address_space=AddressSpace.shared]()
+    var sh_grad = stack_allocation[_AUDIO_GPU_BLK * AUDIO_GENOME_DIM, Float32, address_space=AddressSpace.shared]()
     sh_loss[unsafe_offset=tid] = local_loss
     comptime for k in range(AUDIO_GENOME_DIM):
         sh_grad[unsafe_offset=k * _AUDIO_GPU_BLK + tid] = lg[k]
@@ -709,7 +709,7 @@ def synthesize_modal_ddsp_waveform(
 
 
 def fit_modal_audio_gpu(
-    mut ctx: DeviceContext,
+    mut ctx: DeviceContext[],
     target_waveform: List[Float32],
     sample_rate: Float32 = 48000.0,
     num_starts: Int = 16,

@@ -843,7 +843,7 @@ def main() raises:
     if len(ents2) != 1:
         raise Error("expected 1 entity after v2 reload")
     var out_str = sc2.save_flscn_string(w2, reg)
-    if out_str.find("UnknownCustomAi") < 0 or out_str.find("rogue") < 0 or out_str.find("12.5") < 0:
+    if out_str.find("UnknownCustomAi").or_else(-1) < 0 or out_str.find("rogue").or_else(-1) < 0 or out_str.find("12.5").or_else(-1) < 0:
         raise Error("unknown component opaque blob lost during round-trip: " + out_str)
 MOJO
     if ! "$MOJO_BIN" build -I "${ROOT}/src" "${E2E_MOJO_OPT:--O3}" --fp-mode contract=off --Werror "$scene_probe_src" -o "$scene_probe_bin" >/dev/null 2>&1; then

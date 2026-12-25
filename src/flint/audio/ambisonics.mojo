@@ -195,7 +195,7 @@ struct FoaRotator(Copyable, ImplicitlyCopyable, Movable):
         In Ambisonic axes `(X=front, Y=left, Z=up)`:
           - yaw rotates around Z (X, Y)
           - pitch rotates around Y (X, Z)
-          - roll rotates around X (Y, Z)
+          - roll rotates around X (Y, Z).
         """
         var y = _fin_f32(yaw_rad, 0.0)
         var p = _fin_f32(pitch_rad, 0.0)
@@ -1215,7 +1215,7 @@ def encode_sofa_hdf5_bytes(
     out.append(UInt8(8))  # sizeof_size
     out.append(UInt8(0))  # flags
     _sofa_put_u64_le(out, UInt64(0))  # base_addr
-    _sofa_put_u64_le(out, UInt64.MAX)  # superblock ext undef
+    _sofa_put_u64_le(out, UInt64.max)  # superblock ext undef
     var eof_patch_off = len(out)
     _sofa_put_u64_le(out, UInt64(0))  # eof_addr placeholder
     _sofa_put_u64_le(out, UInt64(48))  # root group OHDR at offset 48
@@ -1463,9 +1463,6 @@ struct HrirBinauralDecoder(Copyable, Movable):
         self.fft_block_size = HRIR_TAPS
         self.sh_conv_l = List[PartitionedConvolver](capacity=HOA_CHANNELS)
         self.sh_conv_r = List[PartitionedConvolver](capacity=HOA_CHANNELS)
-        for _ in range(HOA_CHANNELS):
-            self.sh_conv_l.append(PartitionedConvolver(block_size=HRIR_TAPS))
-            self.sh_conv_r.append(PartitionedConvolver(block_size=HRIR_TAPS))
         self.fft_in_buf = List[Float32](length=HRIR_TAPS, fill=Float32(0.0))
         self.fft_out_l = List[Float32](length=HRIR_TAPS, fill=Float32(0.0))
         self.fft_out_r = List[Float32](length=HRIR_TAPS, fill=Float32(0.0))
@@ -1481,6 +1478,9 @@ struct HrirBinauralDecoder(Copyable, Movable):
         self.scratch_hl = List[Float32](length=HRIR_TAPS, fill=Float32(0.0))
         self.scratch_hr = List[Float32](length=HRIR_TAPS, fill=Float32(0.0))
 
+        for _ in range(HOA_CHANNELS):
+            self.sh_conv_l.append(PartitionedConvolver(block_size=HRIR_TAPS))
+            self.sh_conv_r.append(PartitionedConvolver(block_size=HRIR_TAPS))
         # Populate built-in KEMAR/SOFA spherical HRIR bank
         var tmp_l = List[Float32](length=HRIR_TAPS, fill=Float32(0.0))
         var tmp_r = List[Float32](length=HRIR_TAPS, fill=Float32(0.0))

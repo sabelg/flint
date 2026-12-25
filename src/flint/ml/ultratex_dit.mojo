@@ -190,8 +190,8 @@ struct _HeadWork(Movable):
 
 
 def _head_worker(address: Int, lane: Int):
-    ref spec = Pointer[_HeadWork, ImmutAnyOrigin](unsafe_from_address=address)[]
-    var src = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=spec.packed)
+    ref spec = Pointer[_HeadWork, ImmAnyOrigin](unsafe_from_address=address)[]
+    var src = Pointer[Float32, ImmAnyOrigin](unsafe_from_address=spec.packed)
     var dst = Pointer[Float32, MutAnyOrigin](unsafe_from_address=spec.output)
     var d = spec.width // spec.heads
     var n = spec.rows
@@ -296,7 +296,7 @@ struct UltraTexDiT(Movable):
         self.pool = JobPool()
         _ = self.pool.start(default_worker_count())
 
-    def _ctx(self) -> DeviceContext:
+    def _ctx(self) -> DeviceContext[]:
         return self.rt.gpu.value().ctx
 
     def load_adapter(mut self, path: String) raises:
@@ -387,11 +387,10 @@ struct UltraTexDiT(Movable):
                 for i in range(len(up_t.f)):
                     var bits = bitcast[DType.uint32](up_t.f[i])
                     hu[i] = bitcast[DType.float32]((bits + 4095 + ((bits >> 13) & 1)) & 0xFFFFE000)
-            var warps = ((co + 15) // 16) * ((k + 7) // 8)
             device.enqueue_function[_g3d_adapter_merge_bf16_kernel](
                 down.unsafe_ptr(), up.unsafe_ptr(), buf.unsafe_ptr(),
                 Int32(co), Int32(k), Int32(self.rank),
-                grid_dim=(warps + 3) // 4, block_dim=128,
+                grid_dim=(co * k + 127) // 128, block_dim=128,
             )
             var id = len(self.adapt_weights)
             self.adapt_weights.append(buf^)
@@ -444,7 +443,6 @@ struct UltraTexDiT(Movable):
             self.bf16
             and d == 128
             and self.rt.has_gpu()
-            and self._ctx().target.is_nvidia_gpu()
         ):
             return gpu_sparse_attention(self._ctx(), qkv, self.heads, keep)
         # Parallelize independent heads. Bound simultaneous Q/K/V scratch at
@@ -497,7 +495,7 @@ struct UltraTexDiT(Movable):
         var device = self._ctx()
         var w_addr = Int(self.adapt_weights[id].unsafe_ptr()) if adapt else Int(self.base_weights[id].unsafe_ptr())
         var dst = DeviceRows.empty(device, x.rows, co)
-        if x.rows >= 32 and co % 32 == 0 and x.cols % 32 == 0 and device.target.is_nvidia_gpu():
+        if x.rows >= 32 and co % 32 == 0 and x.cols % 32 == 0:
             device.enqueue_function[_project_tiled[DType.bfloat16]](
                 x.buf.unsafe_ptr(),
                 Pointer[BFloat16, MutAnyOrigin](unsafe_from_address=w_addr),
@@ -576,7 +574,6 @@ struct UltraTexDiT(Movable):
             self.bf16
             and d == 128
             and self.rt.has_gpu()
-            and self._ctx().target.is_nvidia_gpu()
             and self.context_width % 32 == 0
         )
 
@@ -811,8 +808,9 @@ struct UltraTexDiT(Movable):
         for s in range(n_steps):
             var t = Float32(1.0) - Float32(s) * dt
             var vel = self.velocity_device(cur, image_ids, ctx, t)
+            var velocity_ptr = vel.buf.unsafe_ptr()
             device.enqueue_function[_g3d_euler_cfg_step_bf16_kernel](
-                cur.buf.unsafe_ptr(), vel.buf.unsafe_ptr(), vel.buf.unsafe_ptr(),
+                cur.buf.unsafe_ptr(), velocity_ptr, velocity_ptr,
                 Int32(total), Float32(1.0), -dt, Int32(0),
                 grid_dim=(total + 255) // 256, block_dim=256,
             )

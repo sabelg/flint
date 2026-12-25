@@ -38,7 +38,7 @@ def flux2_subject_prompt(prompt: String) -> String:
 
 
 def flux2_empirical_mu(image_seq_len: Int, steps: Int) -> Float64:
-    """diffusers' `compute_empirical_mu` for FLUX.2."""
+    """`diffusers`' `compute_empirical_mu` for FLUX.2."""
     var a1 = 8.73809524e-05
     var b1 = 1.89833333
     var a2 = 0.00016927
@@ -69,7 +69,7 @@ def flux2_sigmas(steps: Int, image_seq_len: Int) raises -> List[Float32]:
 
 
 def flux2_noise(side: Int, seed: UInt32) raises -> Tensor:
-    """torch.randn(1, 128, side/16, side/16) on the CPU generator, packed to [tokens, 128]."""
+    """`torch.randn`(1, 128, side/16, side/16) on the CPU generator, packed to [tokens, 128]."""
     var n = side // 16
     var rng = TorchCpuRandom(seed)
     var flat = rng.randn(128 * n * n)

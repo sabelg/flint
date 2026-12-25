@@ -554,20 +554,76 @@ def test_t5_d01_mcp_and_overlays(mut ctx: TestContext) raises:
 
 def run_all(mut ctx: TestContext) raises:
     ctx.start_suite("T5_Physics_Anim_Platform")
-    try: test_t5_p01_bvh8_coplanar_edge_symmetry(ctx); ctx.record_pass("test_t5_p01_bvh8_coplanar_edge_symmetry") except e: ctx.record_fail("test_t5_p01_bvh8_coplanar_edge_symmetry", String(e))
-    try: test_t5_p02_bvh8_sweep_overlap_and_parallel(ctx); ctx.record_pass("test_t5_p02_bvh8_sweep_overlap_and_parallel") except e: ctx.record_fail("test_t5_p02_bvh8_sweep_overlap_and_parallel", String(e))
-    try: test_t5_p03_box_box_15_axis_sat(ctx); ctx.record_pass("test_t5_p03_box_box_15_axis_sat") except e: ctx.record_fail("test_t5_p03_box_box_15_axis_sat", String(e))
-    try: test_t5_p04_gjk_epa_accuracy(ctx); ctx.record_pass("test_t5_p04_gjk_epa_accuracy") except e: ctx.record_fail("test_t5_p04_gjk_epa_accuracy", String(e))
-    try: test_t5_p05_vehicle_brake_dt0_pacejka(ctx); ctx.record_pass("test_t5_p05_vehicle_brake_dt0_pacejka") except e: ctx.record_fail("test_t5_p05_vehicle_brake_dt0_pacejka", String(e))
-    try: test_t5_p06_solver_serial_parallel_parity(ctx); ctx.record_pass("test_t5_p06_solver_serial_parallel_parity") except e: ctx.record_fail("test_t5_p06_solver_serial_parallel_parity", String(e))
-    try: test_t5_a01_skeleton_instance_reverse_hierarchy(ctx); ctx.record_pass("test_t5_a01_skeleton_instance_reverse_hierarchy") except e: ctx.record_fail("test_t5_a01_skeleton_instance_reverse_hierarchy", String(e))
-    try: test_t5_a02_blendspace2d_and_motion_wrap(ctx); ctx.record_pass("test_t5_a02_blendspace2d_and_motion_wrap") except e: ctx.record_fail("test_t5_a02_blendspace2d_and_motion_wrap", String(e))
-    try: test_t5_c01_ecs_despawn_state_transition_leak(ctx); ctx.record_pass("test_t5_c01_ecs_despawn_state_transition_leak") except e: ctx.record_fail("test_t5_c01_ecs_despawn_state_transition_leak", String(e))
-    try: test_t5_c02_ecs_multichunk_jobpool_fabrik(ctx); ctx.record_pass("test_t5_c02_ecs_multichunk_jobpool_fabrik") except e: ctx.record_fail("test_t5_c02_ecs_multichunk_jobpool_fabrik", String(e))
-    try: test_t5_pl01_itd_delay_line_ramp(ctx); ctx.record_pass("test_t5_pl01_itd_delay_line_ramp") except e: ctx.record_fail("test_t5_pl01_itd_delay_line_ramp", String(e))
-    try: test_t5_pl02_audio_synths_spsc_and_mix(ctx); ctx.record_pass("test_t5_pl02_audio_synths_spsc_and_mix") except e: ctx.record_fail("test_t5_pl02_audio_synths_spsc_and_mix", String(e))
-    try: test_t5_pl03_input_diagonal_toggle_mash_and_x11_symmetry(ctx); ctx.record_pass("test_t5_pl03_input_diagonal_toggle_mash_and_x11_symmetry") except e: ctx.record_fail("test_t5_pl03_input_diagonal_toggle_mash_and_x11_symmetry", String(e))
-    try: test_t5_d01_mcp_and_overlays(ctx); ctx.record_pass("test_t5_d01_mcp_and_overlays") except e: ctx.record_fail("test_t5_d01_mcp_and_overlays", String(e))
+    try:
+        test_t5_p01_bvh8_coplanar_edge_symmetry(ctx)
+        ctx.record_pass("test_t5_p01_bvh8_coplanar_edge_symmetry")
+    except e:
+        ctx.record_fail("test_t5_p01_bvh8_coplanar_edge_symmetry", String(e))
+    try:
+        test_t5_p02_bvh8_sweep_overlap_and_parallel(ctx)
+        ctx.record_pass("test_t5_p02_bvh8_sweep_overlap_and_parallel")
+    except e:
+        ctx.record_fail("test_t5_p02_bvh8_sweep_overlap_and_parallel", String(e))
+    try:
+        test_t5_p03_box_box_15_axis_sat(ctx)
+        ctx.record_pass("test_t5_p03_box_box_15_axis_sat")
+    except e:
+        ctx.record_fail("test_t5_p03_box_box_15_axis_sat", String(e))
+    try:
+        test_t5_p04_gjk_epa_accuracy(ctx)
+        ctx.record_pass("test_t5_p04_gjk_epa_accuracy")
+    except e:
+        ctx.record_fail("test_t5_p04_gjk_epa_accuracy", String(e))
+    try:
+        test_t5_p05_vehicle_brake_dt0_pacejka(ctx)
+        ctx.record_pass("test_t5_p05_vehicle_brake_dt0_pacejka")
+    except e:
+        ctx.record_fail("test_t5_p05_vehicle_brake_dt0_pacejka", String(e))
+    try:
+        test_t5_p06_solver_serial_parallel_parity(ctx)
+        ctx.record_pass("test_t5_p06_solver_serial_parallel_parity")
+    except e:
+        ctx.record_fail("test_t5_p06_solver_serial_parallel_parity", String(e))
+    try:
+        test_t5_a01_skeleton_instance_reverse_hierarchy(ctx)
+        ctx.record_pass("test_t5_a01_skeleton_instance_reverse_hierarchy")
+    except e:
+        ctx.record_fail("test_t5_a01_skeleton_instance_reverse_hierarchy", String(e))
+    try:
+        test_t5_a02_blendspace2d_and_motion_wrap(ctx)
+        ctx.record_pass("test_t5_a02_blendspace2d_and_motion_wrap")
+    except e:
+        ctx.record_fail("test_t5_a02_blendspace2d_and_motion_wrap", String(e))
+    try:
+        test_t5_c01_ecs_despawn_state_transition_leak(ctx)
+        ctx.record_pass("test_t5_c01_ecs_despawn_state_transition_leak")
+    except e:
+        ctx.record_fail("test_t5_c01_ecs_despawn_state_transition_leak", String(e))
+    try:
+        test_t5_c02_ecs_multichunk_jobpool_fabrik(ctx)
+        ctx.record_pass("test_t5_c02_ecs_multichunk_jobpool_fabrik")
+    except e:
+        ctx.record_fail("test_t5_c02_ecs_multichunk_jobpool_fabrik", String(e))
+    try:
+        test_t5_pl01_itd_delay_line_ramp(ctx)
+        ctx.record_pass("test_t5_pl01_itd_delay_line_ramp")
+    except e:
+        ctx.record_fail("test_t5_pl01_itd_delay_line_ramp", String(e))
+    try:
+        test_t5_pl02_audio_synths_spsc_and_mix(ctx)
+        ctx.record_pass("test_t5_pl02_audio_synths_spsc_and_mix")
+    except e:
+        ctx.record_fail("test_t5_pl02_audio_synths_spsc_and_mix", String(e))
+    try:
+        test_t5_pl03_input_diagonal_toggle_mash_and_x11_symmetry(ctx)
+        ctx.record_pass("test_t5_pl03_input_diagonal_toggle_mash_and_x11_symmetry")
+    except e:
+        ctx.record_fail("test_t5_pl03_input_diagonal_toggle_mash_and_x11_symmetry", String(e))
+    try:
+        test_t5_d01_mcp_and_overlays(ctx)
+        ctx.record_pass("test_t5_d01_mcp_and_overlays")
+    except e:
+        ctx.record_fail("test_t5_d01_mcp_and_overlays", String(e))
 
 
 def main() raises:

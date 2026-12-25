@@ -8,7 +8,7 @@ See the LICENSE file in the root of this repository for full license terms.
 Third-Party Attributions & Architectural Inspirations
 ===============================================================================
 
-Flint Engine is written in 100% Pure Mojo 1.2 with zero bundled C/C++ wrapper
+Flint Engine is written in 100% Pure Mojo 1.3 with zero bundled C/C++ wrapper
 libraries. Certain subsystems adapt published algorithms or architectures from
 upstream open-source projects, all of which are credited below and detailed in
 `licenses/README.md`:

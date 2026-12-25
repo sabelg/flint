@@ -589,7 +589,7 @@ def moge_geometry(raw: MogeRaw, apply_mask: Bool = True, force_projection: Bool 
             g.depth[i] *= s
     g.normal = raw.normal.copy()
     if apply_mask and has_mask:
-        var inf = Float32.MAX * 2
+        var inf = Float32.max * 2
         for i in range(n):
             if not g.mask[i]:
                 g.points[3 * i] = inf

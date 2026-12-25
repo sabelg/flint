@@ -65,7 +65,7 @@ def classify_udp_datagram(first_byte: UInt8) -> Int:
 
 @always_inline
 def _r_load_u16_le(base: Int, off: Int) -> UInt16:
-    var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=base + off)
+    var p = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=base + off)
     return UInt16(p[unsafe_offset=0]) | (UInt16(p[unsafe_offset=1]) << 8)
 
 
@@ -78,7 +78,7 @@ def _r_store_u16_le(base: Int, off: Int, val: UInt16):
 
 @always_inline
 def _r_load_u32_le(base: Int, off: Int) -> UInt32:
-    return Pointer[UInt32, ImmutAnyOrigin](
+    return Pointer[UInt32, ImmAnyOrigin](
         unsafe_from_address=base + off
     ).unsafe_load[alignment=1]()
 
@@ -92,7 +92,7 @@ def _r_store_u32_le(base: Int, off: Int, val: UInt32):
 
 @always_inline
 def _r_load_u64_le(base: Int, off: Int) -> UInt64:
-    return Pointer[UInt64, ImmutAnyOrigin](
+    return Pointer[UInt64, ImmAnyOrigin](
         unsafe_from_address=base + off
     ).unsafe_load[alignment=1]()
 
@@ -181,7 +181,7 @@ struct RelayForwardHeader(Copyable, ImplicitlyCopyable, Movable):
         if magic != RELAY_WIRE_MAGIC:
             return (False, Self())
         var tok = _r_load_u64_le(data_ptr, 4)
-        var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=data_ptr)
+        var p = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=data_ptr)
         var src_p = Int(p[unsafe_offset=12])
         var dst_p = Int(p[unsafe_offset=13])
         var flags = p[unsafe_offset=14]
@@ -470,7 +470,7 @@ struct RelayServer(Movable):
                 var view = self._rx_views[i]
                 # RFC 5389 STUN Binding Request dispatch (dual-port reflexive endpoint discovery)
                 if view.length >= STUN_HEADER_BYTES and view.data_ptr != 0:
-                    var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=view.data_ptr)
+                    var p = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=view.data_ptr)
                     var cookie_be = (
                         (UInt32(p[unsafe_offset=4]) << 24)
                         | (UInt32(p[unsafe_offset=5]) << 16)
@@ -496,7 +496,7 @@ struct RelayServer(Movable):
                         continue
                 # RFC 7983 DTLS/SCTP UDP packet demux (content types 20..63, >= 13-byte DTLS header)
                 if view.length >= 13 and view.data_ptr != 0:
-                    var p_dtls = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=view.data_ptr)
+                    var p_dtls = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=view.data_ptr)
                     if classify_udp_datagram(p_dtls[unsafe_offset=0]) == UDP_DEMUX_DTLS:
                         var rec = List[UInt8](capacity=view.length)
                         for b in range(view.length):
@@ -864,7 +864,7 @@ struct NATPunchProbe(Copyable, Movable):
             return False
         # Intercept RFC 5389 STUN Binding Response to feed `NatTypeDetector`
         if view.length >= STUN_HEADER_BYTES:
-            var sp = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=view.data_ptr)
+            var sp = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=view.data_ptr)
             var cookie_be = (
                 (UInt32(sp[unsafe_offset=4]) << 24)
                 | (UInt32(sp[unsafe_offset=5]) << 16)
@@ -894,7 +894,7 @@ struct NATPunchProbe(Copyable, Movable):
         var tok = _r_load_u64_le(view.data_ptr, 4)
         if tok != self.session_token:
             return False
-        var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=view.data_ptr)
+        var p = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=view.data_ptr)
         var kind = p[unsafe_offset=12]
         var src_p = Int(p[unsafe_offset=13])
         var dst_p = Int(p[unsafe_offset=14])

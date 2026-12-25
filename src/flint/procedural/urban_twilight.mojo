@@ -242,9 +242,9 @@ def _triangulate_polygon_earclip(ring: List[Vec2]) -> List[Int]:
     for i in range(n):
         poly.append(i)
 
-    var guard = n * n + 8
-    while len(poly) > 3 and guard > 0:
-        guard -= 1
+    var iteration_guard = n * n + 8
+    while len(poly) > 3 and iteration_guard > 0:
+        iteration_guard -= 1
         var m = len(poly)
         var clipped = False
         for i in range(m):

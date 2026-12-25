@@ -162,18 +162,18 @@ def rasterize_capsule_chain(
 def mask_iou(a: List[UInt8], b: List[UInt8]) -> Float32:
     var n = min(len(a), len(b))
     var inter = 0
-    var union = 0
+    var union_count = 0
     for i in range(n):
         var va = a[i] != UInt8(0)
         var vb = b[i] != UInt8(0)
         if va and vb:
             inter += 1
-            union += 1
+            union_count += 1
         elif va or vb:
-            union += 1
-    if union == 0:
+            union_count += 1
+    if union_count == 0:
         return Float32(1.0)
-    return Float32(inter) / Float32(union)
+    return Float32(inter) / Float32(union_count)
 
 
 def calibrate_panel_camera(
@@ -321,10 +321,10 @@ def fit_chain_to_silhouette(
     var step = Float32(20.0)
     for _ in range(max(1, iters)):
         var improved = True
-        var guard = 0
-        while improved and guard < 8:
+        var iteration_guard = 0
+        while improved and iteration_guard < 8:
             improved = False
-            guard += 1
+            iteration_guard += 1
             for j in range(len(angles)):
                 for sgn in range(2):
                     var d = -step if sgn == 0 else step

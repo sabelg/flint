@@ -913,10 +913,10 @@ def exploded_assembly_to_deck(assembly: ExplodedAssembly) -> ExplainerDeck:
 
         var low_n = p.name.lower()
         var is_rot = (
-            low_n.find("rotor") >= 0
-            or low_n.find("shaft") >= 0
-            or low_n.find("gear") >= 0
-            or low_n.find("fan") >= 0
+            low_n.find("rotor").or_else(-1) >= 0
+            or low_n.find("shaft").or_else(-1) >= 0
+            or low_n.find("gear").or_else(-1) >= 0
+            or low_n.find("fan").or_else(-1) >= 0
         )
         if is_rot:
             d.kinematics.append(
@@ -1193,11 +1193,11 @@ def meshes_to_exploded_assembly(
             stage = i
         var low_name = pname.lower()
         var is_shell = (
-            low_name.find("housing") >= 0
-            or low_name.find("shell") >= 0
-            or low_name.find("casing") >= 0
-            or low_name.find("cover") >= 0
-            or low_name.find("shroud") >= 0
+            low_name.find("housing").or_else(-1) >= 0
+            or low_name.find("shell").or_else(-1) >= 0
+            or low_name.find("casing").or_else(-1) >= 0
+            or low_name.find("cover").or_else(-1) >= 0
+            or low_name.find("shroud").or_else(-1) >= 0
             or (n >= 3 and volumes[i] >= max_vol * Float32(0.75) and stage == 0)
         )
         var mag = asm_diag * Float32(0.45) * explode_scale * (Float32(0.7) + Float32(0.6) * norm_r)
