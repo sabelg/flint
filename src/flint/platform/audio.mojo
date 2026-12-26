@@ -4,12 +4,15 @@ The decoder handles uncompressed RIFF/WAVE PCM without external codecs. Playback
 uses the documented ALSA kernel interface directly; no audio client library is
 loaded or linked. Failure to open or configure a device leaves the game silent.
 """
-from std.atomic import Atomic
-from std.ffi import external_call
-from std.math import floor, cos, abs, isfinite, sqrt
+from std.atomic import Atomic, Ordering
+from std.ffi import external_call, _Global
+from std.math import floor, cos, sin, abs, isfinite, sqrt
+from std.sys.defines import is_defined
+from std.sys.info import CompilationTarget
 from flint.core.math import Vec3
-from flint.platform.os import read_bytes, close_fd, env_value
-from flint.platform.pulse import PulseClient
+from flint.platform.dynlib import dl_close, dl_open, dl_sym
+from flint.platform.os import libc_errno, read_bytes, close_fd, env_value
+from flint.platform.pulse import PulseClient, PulseCaptureClient
 from flint.platform.dsp import (
     StereoReverbFDN,
     compute_spatial_3d,
@@ -150,31 +153,160 @@ comptime SNDRV_PCM_IOCTL_HW_PARAMS: UInt64 = 0xC2604111
 comptime SNDRV_PCM_IOCTL_SW_PARAMS: UInt64 = 0xC0884113
 comptime SNDRV_PCM_IOCTL_PREPARE: UInt64 = 0x4140
 comptime SNDRV_PCM_IOCTL_DROP: UInt64 = 0x4143
+comptime SNDRV_PCM_IOCTL_RESUME: UInt64 = 0x4147
 comptime SNDRV_PCM_IOCTL_WRITEI_FRAMES: UInt64 = 0x40184150
+comptime SNDRV_PCM_IOCTL_READI_FRAMES: UInt64 = 0x80184151
+
+comptime SNDRV_PCM_FORMAT_S16_LE: Int = 2
+comptime SNDRV_PCM_FORMAT_S32_LE: Int = 10
+
+comptime _ALSA_FD_FMT_SLOTS: Int = 4096
+comptime _ALSA_FD_FMT_KEY: StaticString = "FLINT_ALSA_FD_FMT"
+comptime _ALSA_CONV_CHUNK_FRAMES: Int = 512
 
 
-def _alsa_configure_fd(fd: Int, rate: Int, preferred_period: Int, mut out_period: Int, mut out_buffer: Int) -> Bool:
-    """Configures an open ALSA playback fd for stereo S16_LE RW_INTERLEAVED at `rate` Hz."""
+def _alsa_fd_fmt_on_exit(ptr: Int):
+    if ptr != 0:
+        external_call["free", NoneType](ptr)
+
+
+def _init_alsa_fd_fmt_table() -> Int:
+    var tbl = external_call["calloc", Int](Int(_ALSA_FD_FMT_SLOTS), Int(4))
+    if tbl != 0:
+        _ = external_call["__cxa_atexit", Int32](_alsa_fd_fmt_on_exit, tbl, Int(0))
+    return tbl
+
+
+comptime _ALSA_FD_FMT_GLOBAL = _Global["FLINT_ALSA_FD_FMT", _init_alsa_fd_fmt_table]
+
+
+@always_inline
+def _alsa_fd_fmt_table_addr() -> Int:
+    var slot = external_call["KGEN_CompilerRT_GetGlobalOrNull", Int](
+        Int(_ALSA_FD_FMT_KEY.unsafe_ptr()), _ALSA_FD_FMT_KEY.byte_length()
+    )
+    if slot == 0:
+        return 0
+    return Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=slot)[unsafe_offset=0]
+
+
+@always_inline
+def _alsa_fd_fmt_table_addr_or_create() -> Int:
+    try:
+        return _ALSA_FD_FMT_GLOBAL.get_or_create_ptr()[unsafe_offset=0]
+    except:
+        return 0
+
+
+def _alsa_set_fd_format(fd: Int, pcm_format: Int):
+    if fd < 0 or fd >= _ALSA_FD_FMT_SLOTS:
+        return
+    var tbl = _alsa_fd_fmt_table_addr_or_create()
+    if tbl == 0:
+        return
+    Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=tbl + fd * 4)[unsafe_offset=0].store[
+        ordering=Ordering.release
+    ](Int32(pcm_format))
+
+
+def _alsa_clear_fd_format(fd: Int):
+    if fd < 0 or fd >= _ALSA_FD_FMT_SLOTS:
+        return
+    var tbl = _alsa_fd_fmt_table_addr()
+    if tbl == 0:
+        return
+    Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=tbl + fd * 4)[unsafe_offset=0].store[
+        ordering=Ordering.release
+    ](Int32(0))
+
+
+def alsa_fd_format(fd: Int) -> Int:
+    """Returns the negotiated ALSA PCM format (`SNDRV_PCM_FORMAT_S16_LE` or `SNDRV_PCM_FORMAT_S32_LE`) for `fd`."""
+    if fd < 0 or fd >= _ALSA_FD_FMT_SLOTS:
+        return SNDRV_PCM_FORMAT_S16_LE
+    var tbl = _alsa_fd_fmt_table_addr()
+    if tbl == 0:
+        return SNDRV_PCM_FORMAT_S16_LE
+    var v = Int(
+        Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=tbl + fd * 4)[unsafe_offset=0].load[
+            ordering=Ordering.acquire
+        ]()
+    )
+    return v if v != 0 else SNDRV_PCM_FORMAT_S16_LE
+
+
+@always_inline
+def s16_to_s32_sample(sample: Int16) -> Int32:
+    """Widens one signed 16-bit PCM sample to signed 32-bit little-endian PCM."""
+    return Int32(UInt32(Int32(sample)) << 16)
+
+
+@always_inline
+def f32_to_s32_sample(sample: Float32) -> Int32:
+    """Converts one normalized `[-1.0, 1.0]` Float32 sample to signed 32-bit PCM."""
+    if not isfinite(sample):
+        return Int32(0)
+    var clamped = max(Float64(-1.0), min(Float64(1.0), Float64(sample)))
+    return Int32(Int(clamped * Float64(2147483647.0)))
+
+
+def convert_s16_to_s32(src_ptr: Int, dst_ptr: Int, sample_count: Int):
+    """Converts `sample_count` interleaved `Int16` samples at `src_ptr` into `Int32` at `dst_ptr`."""
+    if src_ptr == 0 or dst_ptr == 0 or sample_count <= 0:
+        return
+    var src = Pointer[Int16, origin=MutAnyOrigin](unsafe_from_address=src_ptr)
+    var dst = Pointer[Int32, origin=MutAnyOrigin](unsafe_from_address=dst_ptr)
+    for i in range(sample_count):
+        dst[unsafe_offset=i] = s16_to_s32_sample(src[unsafe_offset=i])
+
+
+def convert_f32_to_s32(src_ptr: Int, dst_ptr: Int, sample_count: Int):
+    """Converts `sample_count` interleaved `Float32` samples at `src_ptr` into `Int32` at `dst_ptr`."""
+    if src_ptr == 0 or dst_ptr == 0 or sample_count <= 0:
+        return
+    var src = Pointer[Float32, origin=MutAnyOrigin](unsafe_from_address=src_ptr)
+    var dst = Pointer[Int32, origin=MutAnyOrigin](unsafe_from_address=dst_ptr)
+    for i in range(sample_count):
+        dst[unsafe_offset=i] = f32_to_s32_sample(src[unsafe_offset=i])
+
+
+def convert_f32_to_s16(src_ptr: Int, dst_ptr: Int, sample_count: Int):
+    """Converts `sample_count` interleaved `Float32` samples at `src_ptr` into `Int16` at `dst_ptr`."""
+    if src_ptr == 0 or dst_ptr == 0 or sample_count <= 0:
+        return
+    var src = Pointer[Float32, origin=MutAnyOrigin](unsafe_from_address=src_ptr)
+    var dst = Pointer[Int16, origin=MutAnyOrigin](unsafe_from_address=dst_ptr)
+    for i in range(sample_count):
+        var x = src[unsafe_offset=i]
+        if not isfinite(x):
+            dst[unsafe_offset=i] = Int16(0)
+        else:
+            var clamped = max(Float32(-1.0), min(Float32(1.0), x))
+            dst[unsafe_offset=i] = Int16(Int(clamped * Float32(32767.0)))
+
+
+def _alsa_try_hw_params(
+    fd: Int,
+    rate: Int,
+    p_min: Int,
+    p_max: Int,
+    b_min: Int,
+    b_max: Int,
+    pcm_format: Int,
+    mut out_period: Int,
+    mut out_buffer: Int,
+) -> Bool:
+    """Attempts `HW_REFINE` + `HW_PARAMS` for stereo RW_INTERLEAVED with `pcm_format`."""
     var params = List[UInt8](length=608, fill=0)
-    for mask in range(3):
-        for word in range(8):
-            audio_put32(params, 4 + mask * 32 + word * 4, Int(0xFFFFFFFF))
     for interval in range(12):
         var at = 260 + interval * 12
         audio_put32(params, at, 0)
         audio_put32(params, at + 4, Int(0xFFFFFFFF))
-    # RW interleaved (1 << 3), S16_LE (1 << 2), standard subformat (1)
-    for mask in range(3):
-        for word in range(8):
-            audio_put32(params, 4 + mask * 32 + word * 4, 0)
+    # RW interleaved (1 << 3), format mask (1 << pcm_format), standard subformat (1)
     audio_put32(params, 4, 1 << 3)
-    audio_put32(params, 4 + 32, 1 << 2)
+    audio_put32(params, 4 + 32, 1 << pcm_format)
     audio_put32(params, 4 + 64, 1)
 
-    var p_min = max(64, preferred_period)
-    var p_max = max(p_min, 1024)
-    var b_min = p_min * 4
-    var b_max = p_max * 4
     # Parameter 10: channels = 2
     var at_ch = 260 + (10 - 8) * 12
     audio_put32(params, at_ch, 2)
@@ -205,6 +337,26 @@ def _alsa_configure_fd(fd: Int, rate: Int, preferred_period: Int, mut out_period
     var bf = wav_u32(params, at_bs)
     if pf < 64 or pf > 32768 or bf < pf:
         return False
+    out_period = pf
+    out_buffer = bf
+    return True
+
+
+def _alsa_configure_fd(fd: Int, rate: Int, preferred_period: Int, mut out_period: Int, mut out_buffer: Int) -> Bool:
+    """Configures an open ALSA playback fd for stereo RW_INTERLEAVED at `rate` Hz,
+    trying `S16_LE` first and falling back to `S32_LE` when hardware rejects `S16_LE`."""
+    var p_min = max(64, preferred_period)
+    var p_max = max(p_min, 1024)
+    var b_min = p_min * 4
+    var b_max = p_max * 4
+    var pf = 0
+    var bf = 0
+    var negotiated_fmt = SNDRV_PCM_FORMAT_S16_LE
+    if not _alsa_try_hw_params(fd, rate, p_min, p_max, b_min, b_max, SNDRV_PCM_FORMAT_S16_LE, pf, bf):
+        negotiated_fmt = SNDRV_PCM_FORMAT_S32_LE
+        if not _alsa_try_hw_params(fd, rate, p_min, p_max, b_min, b_max, SNDRV_PCM_FORMAT_S32_LE, pf, bf):
+            _alsa_clear_fd_format(fd)
+            return False
 
     var software = List[UInt8](length=136, fill=0)
     audio_put32(software, 4, 1)  # period_step
@@ -214,9 +366,13 @@ def _alsa_configure_fd(fd: Int, rate: Int, preferred_period: Int, mut out_period
     audio_put64(software, 40, UInt64(bf))  # stop_threshold
     audio_put64(software, 64, UInt64(0x4000000000000000))  # boundary
     if external_call["ioctl", Int32](Int32(fd), SNDRV_PCM_IOCTL_SW_PARAMS, software.unsafe_ptr()) != 0:
+        _alsa_clear_fd_format(fd)
         return False
-    if external_call["ioctl", Int32](Int32(fd), SNDRV_PCM_IOCTL_PREPARE, params.unsafe_ptr()) != 0:
+    var dummy = UInt8(0)
+    if external_call["ioctl", Int32](Int32(fd), SNDRV_PCM_IOCTL_PREPARE, Pointer(to=dummy)) != 0:
+        _alsa_clear_fd_format(fd)
         return False
+    _alsa_set_fd_format(fd, negotiated_fmt)
     out_period = pf
     out_buffer = bf
     return True
@@ -247,30 +403,111 @@ def alsa_open_pcm(rate: Int, preferred_period: Int, mut out_period: Int, mut out
     return -1
 
 
-def alsa_write_interleaved(fd: Int, pcm_ptr: Int, frames: Int, mut xruns: Int) -> Int:
-    """Non-blocking `SNDRV_PCM_IOCTL_WRITEI_FRAMES` write.
-    Returns frames written (>0), 0 on EAGAIN/EPIPE-recovered, or -1 on fatal error."""
-    if fd < 0 or frames <= 0:
-        return -1
+def _alsa_write_raw_frames(fd: Int, buf_ptr: Int, frames: Int, mut xruns: Int) -> Int:
+    """Submits one raw `SNDRV_PCM_IOCTL_WRITEI_FRAMES` write in the fd's negotiated format.
+    Returns frames written (>0), 0 on EAGAIN/EPIPE/ESTRPIPE-recovered, or -1 on fatal error."""
     var transfer = Array[UInt64, 3](fill=0)
-    transfer[1] = UInt64(pcm_ptr)
+    transfer[1] = UInt64(buf_ptr)
     transfer[2] = UInt64(frames)
     var rc = external_call["ioctl", Int32](Int32(fd), SNDRV_PCM_IOCTL_WRITEI_FRAMES, Pointer(to=transfer))
     var written = Int(transfer[0])
     if rc == 0 and written > 0:
         return min(frames, written)
-    var err = Int(external_call["__errno_location", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0])
+    var err = Int(libc_errno())
     if err == 11 or err == 4:  # EAGAIN / EINTR
         return 0
     if err == 32:  # EPIPE underrun -> prepare and retry
         xruns += 1
         _ = external_call["ioctl", Int32](Int32(fd), SNDRV_PCM_IOCTL_PREPARE, Pointer(to=transfer))
         return 0
+    if err == 86:  # ESTRPIPE suspend -> resume or re-prepare and retry cleanly
+        xruns += 1
+        var resume_rc = external_call["ioctl", Int32](Int32(fd), SNDRV_PCM_IOCTL_RESUME, Pointer(to=transfer))
+        if resume_rc != 0:
+            var resume_err = Int(libc_errno())
+            if resume_err != 11 and resume_err != 4:
+                _ = external_call["ioctl", Int32](Int32(fd), SNDRV_PCM_IOCTL_PREPARE, Pointer(to=transfer))
+        return 0
     return -1
+
+
+def alsa_write_interleaved(fd: Int, pcm_ptr: Int, frames: Int, mut xruns: Int) -> Int:
+    """Non-blocking `SNDRV_PCM_IOCTL_WRITEI_FRAMES` write for stereo interleaved `Int16` PCM.
+    Automatically converts `S16_LE` -> `S32_LE` using a zero-alloc stack buffer when `S32_LE`
+    was negotiated for `fd`.
+    Returns frames written (>0), 0 on EAGAIN/EPIPE/ESTRPIPE-recovered, or -1 on fatal error."""
+    if fd < 0 or pcm_ptr == 0 or frames <= 0:
+        return -1
+    if alsa_fd_format(fd) != SNDRV_PCM_FORMAT_S32_LE:
+        return _alsa_write_raw_frames(fd, pcm_ptr, frames, xruns)
+    var s32_chunk = Array[Int32, _ALSA_CONV_CHUNK_FRAMES * 2](fill=0)
+    var total_written = 0
+    while total_written < frames:
+        var chunk = min(frames - total_written, _ALSA_CONV_CHUNK_FRAMES)
+        var src_addr = pcm_ptr + total_written * 4
+        var dst_addr = Int(Pointer(to=s32_chunk))
+        convert_s16_to_s32(src_addr, dst_addr, chunk * 2)
+        var rc = _alsa_write_raw_frames(fd, dst_addr, chunk, xruns)
+        _ = s32_chunk[0]
+        if rc > 0:
+            total_written += rc
+            if rc < chunk:
+                break
+        elif rc == 0:
+            break
+        else:
+            return -1
+    return total_written
+
+
+def alsa_write_interleaved_f32(fd: Int, pcm_f32_ptr: Int, frames: Int, mut xruns: Int) -> Int:
+    """Non-blocking `SNDRV_PCM_IOCTL_WRITEI_FRAMES` write for stereo interleaved `Float32` PCM.
+    Converts directly to the fd's negotiated format (`S32_LE` or `S16_LE`) using a zero-alloc
+    stack buffer.
+    Returns frames written (>0), 0 on EAGAIN/EPIPE/ESTRPIPE-recovered, or -1 on fatal error."""
+    if fd < 0 or pcm_f32_ptr == 0 or frames <= 0:
+        return -1
+    var total_written = 0
+    if alsa_fd_format(fd) == SNDRV_PCM_FORMAT_S32_LE:
+        var s32_chunk = Array[Int32, _ALSA_CONV_CHUNK_FRAMES * 2](fill=0)
+        while total_written < frames:
+            var chunk = min(frames - total_written, _ALSA_CONV_CHUNK_FRAMES)
+            var src_addr = pcm_f32_ptr + total_written * 8
+            var dst_addr = Int(Pointer(to=s32_chunk))
+            convert_f32_to_s32(src_addr, dst_addr, chunk * 2)
+            var rc = _alsa_write_raw_frames(fd, dst_addr, chunk, xruns)
+            _ = s32_chunk[0]
+            if rc > 0:
+                total_written += rc
+                if rc < chunk:
+                    break
+            elif rc == 0:
+                break
+            else:
+                return -1
+    else:
+        var s16_chunk = Array[Int16, _ALSA_CONV_CHUNK_FRAMES * 2](fill=0)
+        while total_written < frames:
+            var chunk = min(frames - total_written, _ALSA_CONV_CHUNK_FRAMES)
+            var src_addr = pcm_f32_ptr + total_written * 8
+            var dst_addr = Int(Pointer(to=s16_chunk))
+            convert_f32_to_s16(src_addr, dst_addr, chunk * 2)
+            var rc = _alsa_write_raw_frames(fd, dst_addr, chunk, xruns)
+            _ = s16_chunk[0]
+            if rc > 0:
+                total_written += rc
+                if rc < chunk:
+                    break
+            elif rc == 0:
+                break
+            else:
+                return -1
+    return total_written
 
 
 def alsa_close_pcm(fd: Int):
     if fd >= 0:
+        _alsa_clear_fd_format(fd)
         var dummy = UInt8(0)
         _ = external_call["ioctl", Int32](Int32(fd), SNDRV_PCM_IOCTL_DROP, Pointer(to=dummy))
         close_fd(fd)
@@ -404,6 +641,17 @@ struct AudioSpscQueue(Movable):
         var t = Int(self._tail_ptr()[unsafe_offset=0].load())
         return ((h + 1) % self.capacity) == t
 
+    @always_inline
+    def readable_frames(self) -> Int:
+        var h = Int(self._head_ptr()[unsafe_offset=0].load())
+        var t = Int(self._tail_ptr()[unsafe_offset=0].load())
+        return (h - t + self.capacity) % self.capacity
+
+    @always_inline
+    def writable_frames(self) -> Int:
+        """Returns how many commands can be pushed before hitting ring backpressure."""
+        return max(0, (self.capacity - 1) - self.readable_frames())
+
     def push(mut self, cmd: AudioCommand) -> Bool:
         var h = Int(self._head_ptr()[unsafe_offset=0].load())
         var t = Int(self._tail_ptr()[unsafe_offset=0].load())
@@ -488,7 +736,9 @@ struct NativeAudio(Movable):
     var output_rate: Int
     var period_frames: Int
     var buffer_frames: Int
+    var alsa_format: Int
     var pending: List[Int16]
+    var alsa_s32_buf: List[Int32]
     var pulse: PulseClient
     var frames_submitted: UInt64
     var xruns: Int
@@ -552,7 +802,9 @@ struct NativeAudio(Movable):
         self.output_rate = 48000
         self.period_frames = 1024
         self.buffer_frames = 4096
+        self.alsa_format = SNDRV_PCM_FORMAT_S16_LE
         self.pending = List[Int16]()
+        self.alsa_s32_buf = List[Int32]()
         self.pulse = PulseClient()
         self.frames_submitted = 0
         self.xruns = 0
@@ -562,51 +814,6 @@ struct NativeAudio(Movable):
         self.events_dropped = 0
         self.voices_stolen = 0
         self.bank_limited = 0
-
-    def __moveinit__(out self, deinit existing: Self):
-        self.clips = existing.clips^
-        self.voices = existing.voices^
-        self.music = existing.music^
-        self.music_loaded = existing.music_loaded
-        self.music_position = existing.music_position
-        self.music_pitch = existing.music_pitch
-        self.music_volume = existing.music_volume
-        self.music_pitch_follow = existing.music_pitch_follow
-        self.fd = existing.fd
-        self.ready = existing.ready
-        self.output_rate = existing.output_rate
-        self.period_frames = existing.period_frames
-        self.buffer_frames = existing.buffer_frames
-        self.pending = existing.pending^
-        self.pulse = existing.pulse^
-        self.frames_submitted = existing.frames_submitted
-        self.xruns = existing.xruns
-        self.last_error = existing.last_error^
-        self.next_order = existing.next_order
-        self.events_accepted = existing.events_accepted
-        self.events_dropped = existing.events_dropped
-        self.voices_stolen = existing.voices_stolen
-        self.bank_limited = existing.bank_limited
-        self.bus_volume = existing.bus_volume^
-        self.mono = existing.mono
-        self.output_name = existing.output_name^
-        self.drone_clip = existing.drone_clip
-        self.drone_level = existing.drone_level
-        self.drone_gain = existing.drone_gain
-        self.drone_phase = existing.drone_phase
-        self.drone_low = existing.drone_low
-        self.drone_low_r = existing.drone_low_r
-        self.reverb = existing.reverb^
-        self.reverb_enabled = existing.reverb_enabled
-        self.speech_duck = existing.speech_duck
-        self.hrtf_enabled = existing.hrtf_enabled
-        self.vacuum_mix = existing.vacuum_mix
-        self.queue = existing.queue^
-        self.listener_pos = existing.listener_pos
-        self.mix_buf = existing.mix_buf^
-        self.rev_send_buf = existing.rev_send_buf^
-        existing.fd = -1
-        existing.ready = False
 
     def __deinit__(deinit self):
         self.close()
@@ -660,50 +867,21 @@ struct NativeAudio(Movable):
                     self.listener_pos = Vec3(cmd.pos_x, cmd.pos_y, cmd.pos_z)
 
     def errno(self) -> Int:
-        var pointer = external_call["__errno_location", Pointer[Int32, origin=MutAnyOrigin]]()
-        return Int(pointer[unsafe_offset=0])
+        return Int(libc_errno())
 
     def configure_device(mut self) -> Bool:
-        # Linux UAPI struct snd_pcm_hw_params, 608 bytes on 64-bit Linux.
-        var params = List[UInt8](length=608, fill=0)
-        for mask in range(3):
-            for word in range(8):
-                audio_put32(params, 4 + mask * 32 + word * 4, Int(0xFFFFFFFF))
-        for interval in range(12):
-            var at = 260 + interval * 12
-            audio_put32(params, at, 0)
-            audio_put32(params, at + 4, Int(0xFFFFFFFF))
-            # No integer flag here: time intervals are fractional. A 1024-frame
-            # period at 48 kHz lasts 21333.33 microseconds.
-        # RW interleaved, signed 16-bit little endian, standard subformat.
-        for mask in range(3):
-            for word in range(8):
-                audio_put32(params, 4 + mask * 32 + word * 4, 0)
-        audio_put32(params, 4, 1 << 3)
-        audio_put32(params, 4 + 32, 1 << 2)
-        audio_put32(params, 4 + 64, 1)
-        # Exact stereo, 48 kHz, 1024-frame periods, and a four-period buffer.
-        for index in range(4):
-            var parameter = 10 if index == 0 else (11 if index == 1 else (13 if index == 2 else 17))
-            var value = 2 if index == 0 else (48000 if index == 1 else (1024 if index == 2 else 4096))
-            var at = 260 + (parameter - 8) * 12
-            audio_put32(params, at, value)
-            audio_put32(params, at + 4, value)
-            audio_put32(params, at + 8, 4)
-        audio_put32(params, 512, 0x000FFFFF)
-        var result = external_call["ioctl", Int32](Int32(self.fd), UInt64(0xC2604110), params.unsafe_ptr())
-        if result != 0:
-            self.last_error = "PCM HW_REFINE errno " + String(self.errno())
-            return False
-        result = external_call["ioctl", Int32](Int32(self.fd), UInt64(0xC2604111), params.unsafe_ptr())
-        if result != 0:
-            self.last_error = "PCM HW_PARAMS errno " + String(self.errno())
-            return False
-        self.period_frames = wav_u32(params, 260 + (13 - 8) * 12)
-        self.buffer_frames = wav_u32(params, 260 + (17 - 8) * 12)
-        if self.period_frames < 64 or self.period_frames > 32768 or self.buffer_frames < self.period_frames:
-            self.last_error = "PCM returned invalid period or buffer size"
-            return False
+        # Try S16_LE first; fall back to S32_LE if rejected by modern HDA/USB DAC hardware.
+        var pf = 0
+        var bf = 0
+        var negotiated_fmt = SNDRV_PCM_FORMAT_S16_LE
+        if not _alsa_try_hw_params(self.fd, self.output_rate, 1024, 1024, 4096, 4096, SNDRV_PCM_FORMAT_S16_LE, pf, bf):
+            negotiated_fmt = SNDRV_PCM_FORMAT_S32_LE
+            if not _alsa_try_hw_params(self.fd, self.output_rate, 1024, 1024, 4096, 4096, SNDRV_PCM_FORMAT_S32_LE, pf, bf):
+                self.last_error = "PCM HW_PARAMS errno " + String(self.errno())
+                _alsa_clear_fd_format(self.fd)
+                return False
+        self.period_frames = pf
+        self.buffer_frames = bf
 
         # Linux UAPI struct snd_pcm_sw_params, 136 bytes on 64-bit Linux.
         var software = List[UInt8](length=136, fill=0)
@@ -713,21 +891,28 @@ struct NativeAudio(Movable):
         audio_put64(software, 32, UInt64(self.period_frames))  # start_threshold
         audio_put64(software, 40, UInt64(self.buffer_frames))  # stop_threshold
         audio_put64(software, 64, UInt64(0x4000000000000000))  # boundary
-        result = external_call["ioctl", Int32](Int32(self.fd), UInt64(0xC0884113), software.unsafe_ptr())
+        var result = external_call["ioctl", Int32](Int32(self.fd), SNDRV_PCM_IOCTL_SW_PARAMS, software.unsafe_ptr())
         if result != 0:
             self.last_error = "PCM SW_PARAMS errno " + String(self.errno())
+            _alsa_clear_fd_format(self.fd)
             return False
-        result = external_call["ioctl", Int32](Int32(self.fd), UInt64(0x4140), params.unsafe_ptr())
+        var dummy = UInt8(0)
+        result = external_call["ioctl", Int32](Int32(self.fd), SNDRV_PCM_IOCTL_PREPARE, Pointer(to=dummy))
         if result != 0:
             self.last_error = "PCM PREPARE errno " + String(self.errno())
+            _alsa_clear_fd_format(self.fd)
             return False
+        self.alsa_format = negotiated_fmt
+        _alsa_set_fd_format(self.fd, negotiated_fmt)
         return True
 
     def open_device(mut self, path: String) -> Bool:
         if self.fd >= 0:
+            _alsa_clear_fd_format(self.fd)
             close_fd(self.fd)
         self.fd = -1
         self.ready = False
+        self.alsa_format = SNDRV_PCM_FORMAT_S16_LE
         self.pending.clear()
         var owned = path
         self.fd = Int(external_call["openat", Int32](Int32(-100), owned.as_c_string_span(), Int32(1 | 2048), Int32(0)))
@@ -735,6 +920,7 @@ struct NativeAudio(Movable):
             self.last_error = "cannot open " + path + " errno " + String(self.errno())
             return False
         if not self.configure_device():
+            _alsa_clear_fd_format(self.fd)
             close_fd(self.fd)
             self.fd = -1
             return False
@@ -763,12 +949,15 @@ struct NativeAudio(Movable):
     def close(mut self):
         self.pulse.close()
         if self.fd >= 0:
-            var unused = List[UInt8](length=1, fill=0)
-            _ = external_call["ioctl", Int32](Int32(self.fd), UInt64(0x4143), unused.unsafe_ptr())  # DROP
+            _alsa_clear_fd_format(self.fd)
+            var unused = UInt8(0)
+            _ = external_call["ioctl", Int32](Int32(self.fd), SNDRV_PCM_IOCTL_DROP, Pointer(to=unused))  # DROP
             close_fd(self.fd)
         self.fd = -1
         self.ready = False
+        self.alsa_format = SNDRV_PCM_FORMAT_S16_LE
         self.pending.clear()
+        self.alsa_s32_buf.clear()
         for index in range(len(self.voices)):
             self.voices[index].active = False
 
@@ -1267,12 +1456,19 @@ struct NativeAudio(Movable):
     def submit_pending(mut self):
         if not self.ready or len(self.pending) == 0:
             return
-        var frames = len(self.pending) // 2
-        var transfer = List[UInt8](length=24, fill=0)
-        audio_put64(transfer, 8, UInt64(self.pending.unsafe_ptr()))
-        audio_put64(transfer, 16, UInt64(frames))
-        var result = external_call["ioctl", Int32](Int32(self.fd), UInt64(0x40184150), transfer.unsafe_ptr())
-        var written = audio_i64(transfer, 0)
+        var sample_count = len(self.pending)
+        var frames = sample_count // 2
+        var transfer = Array[UInt64, 3](fill=0)
+        if self.alsa_format == SNDRV_PCM_FORMAT_S32_LE:
+            if len(self.alsa_s32_buf) < sample_count:
+                self.alsa_s32_buf.resize(sample_count, Int32(0))
+            convert_s16_to_s32(Int(self.pending.unsafe_ptr()), Int(self.alsa_s32_buf.unsafe_ptr()), sample_count)
+            transfer[1] = UInt64(Int(self.alsa_s32_buf.unsafe_ptr()))
+        else:
+            transfer[1] = UInt64(Int(self.pending.unsafe_ptr()))
+        transfer[2] = UInt64(frames)
+        var result = external_call["ioctl", Int32](Int32(self.fd), SNDRV_PCM_IOCTL_WRITEI_FRAMES, Pointer(to=transfer))
+        var written = Int(transfer[0])
         if result == 0 and written > 0:
             var consumed = min(frames, written)
             self.frames_submitted += UInt64(consumed)
@@ -1286,11 +1482,19 @@ struct NativeAudio(Movable):
                 self.pending = remaining^
             return
         var error = self.errno()
-        if error == 11:  # EAGAIN: keep the exact mixed block for the next update.
+        if error == 11 or error == 4:  # EAGAIN / EINTR: keep the exact mixed block for the next update.
             return
         if error == 32:  # EPIPE: recover from an underrun and resubmit later.
             self.xruns += 1
-            _ = external_call["ioctl", Int32](Int32(self.fd), UInt64(0x4140), transfer.unsafe_ptr())
+            _ = external_call["ioctl", Int32](Int32(self.fd), SNDRV_PCM_IOCTL_PREPARE, Pointer(to=transfer))
+            return
+        if error == 86:  # ESTRPIPE: recover from suspend via resume/prepare and resubmit later.
+            self.xruns += 1
+            var resume_rc = external_call["ioctl", Int32](Int32(self.fd), SNDRV_PCM_IOCTL_RESUME, Pointer(to=transfer))
+            if resume_rc != 0:
+                var resume_err = self.errno()
+                if resume_err != 11 and resume_err != 4:
+                    _ = external_call["ioctl", Int32](Int32(self.fd), SNDRV_PCM_IOCTL_PREPARE, Pointer(to=transfer))
             return
         self.last_error = "PCM WRITEI_FRAMES errno " + String(error)
         self.ready = False
@@ -1324,3 +1528,846 @@ struct NativeAudio(Movable):
         if len(self.pending) == 0:
             self.pending = self.mix_stereo(self.period_frames)
         self.submit_pending()
+
+
+# ==============================================================================
+# Pure-Mojo OS Microphone Capture (PulseAudio / ALSA Capture / Headless Loopback)
+# ==============================================================================
+
+comptime CAPTURE_BACKEND_NONE: Int = 0
+comptime CAPTURE_BACKEND_PULSE: Int = 1
+comptime CAPTURE_BACKEND_ALSA: Int = 2
+comptime CAPTURE_BACKEND_LOOPBACK: Int = 3
+comptime CAPTURE_LOOPBACK_CAP: Int = 32768
+
+
+def _alsa_try_capture_hw_params(
+    fd: Int,
+    rate: Int,
+    channels: Int,
+    p_min: Int,
+    p_max: Int,
+    b_min: Int,
+    b_max: Int,
+    pcm_format: Int,
+    mut out_period: Int,
+    mut out_buffer: Int,
+) -> Bool:
+    var params = List[UInt8](length=608, fill=0)
+    for interval in range(12):
+        var at = 260 + interval * 12
+        audio_put32(params, at, 0)
+        audio_put32(params, at + 4, Int(0xFFFFFFFF))
+    audio_put32(params, 4, 1 << 3)              # RW_INTERLEAVED
+    audio_put32(params, 4 + 32, 1 << pcm_format)
+    audio_put32(params, 4 + 64, 1)              # standard subformat
+    var at_ch = 260 + (10 - 8) * 12
+    audio_put32(params, at_ch, channels)
+    audio_put32(params, at_ch + 4, channels)
+    audio_put32(params, at_ch + 8, 4)
+    var at_sr = 260 + (11 - 8) * 12
+    audio_put32(params, at_sr, rate)
+    audio_put32(params, at_sr + 4, rate)
+    audio_put32(params, at_sr + 8, 4)
+    var at_ps = 260 + (13 - 8) * 12
+    audio_put32(params, at_ps, p_min)
+    audio_put32(params, at_ps + 4, p_max)
+    audio_put32(params, at_ps + 8, 4)
+    var at_bs = 260 + (17 - 8) * 12
+    audio_put32(params, at_bs, b_min)
+    audio_put32(params, at_bs + 4, b_max)
+    audio_put32(params, at_bs + 8, 4)
+    audio_put32(params, 512, 0x000FFFFF)
+    if external_call["ioctl", Int32](Int32(fd), SNDRV_PCM_IOCTL_HW_REFINE, params.unsafe_ptr()) != 0:
+        return False
+    if external_call["ioctl", Int32](Int32(fd), SNDRV_PCM_IOCTL_HW_PARAMS, params.unsafe_ptr()) != 0:
+        return False
+    var pf = wav_u32(params, at_ps)
+    var bf = wav_u32(params, at_bs)
+    if pf < 64 or pf > 32768 or bf < pf:
+        return False
+    out_period = pf
+    out_buffer = bf
+    return True
+
+
+def alsa_open_capture_pcm(
+    rate: Int,
+    channels: Int,
+    preferred_period: Int,
+    mut out_period: Int,
+    mut out_buffer: Int,
+) -> Int:
+    """Opens the first available Linux ALSA capture node (`/dev/snd/pcmC*D*c`, zero libasound)."""
+    var ch = max(1, min(2, channels))
+    var p_min = max(64, preferred_period)
+    var p_max = max(p_min, 1024)
+    var b_min = p_min * 4
+    var b_max = p_max * 4
+    for card in range(4):
+        for dev in range(4):
+            var path = "/dev/snd/pcmC" + String(card) + "D" + String(dev) + "c"
+            # O_RDONLY(0) | O_NONBLOCK(2048) | O_CLOEXEC(0x80000)
+            var fd = Int(external_call["openat", Int32](Int32(-100), path.as_c_string_span(), Int32(2048 | 0x80000), Int32(0)))
+            if fd < 0:
+                continue
+            var pf = 0
+            var bf = 0
+            if _alsa_try_capture_hw_params(fd, rate, ch, p_min, p_max, b_min, b_max, SNDRV_PCM_FORMAT_S16_LE, pf, bf):
+                var sw = List[UInt8](length=136, fill=0)
+                audio_put32(sw, 4, 1)
+                audio_put64(sw, 16, UInt64(pf))
+                audio_put64(sw, 24, 1)
+                audio_put64(sw, 32, UInt64(1))
+                audio_put64(sw, 40, UInt64(bf))
+                audio_put64(sw, 64, UInt64(0x4000000000000000))
+                var dummy = UInt8(0)
+                if (
+                    external_call["ioctl", Int32](Int32(fd), SNDRV_PCM_IOCTL_SW_PARAMS, sw.unsafe_ptr()) == 0
+                    and external_call["ioctl", Int32](Int32(fd), SNDRV_PCM_IOCTL_PREPARE, Pointer(to=dummy)) == 0
+                ):
+                    out_period = pf
+                    out_buffer = bf
+                    return fd
+            close_fd(fd)
+    return -1
+
+
+def alsa_read_interleaved(fd: Int, pcm_ptr: Int, frames: Int, mut xruns: Int) -> Int:
+    """Non-blocking `SNDRV_PCM_IOCTL_READI_FRAMES` read for S16_LE capture PCM."""
+    if fd < 0 or pcm_ptr == 0 or frames <= 0:
+        return -1
+    var transfer = Array[UInt64, 3](fill=0)
+    transfer[1] = UInt64(pcm_ptr)
+    transfer[2] = UInt64(frames)
+    var rc = external_call["ioctl", Int32](Int32(fd), SNDRV_PCM_IOCTL_READI_FRAMES, Pointer(to=transfer))
+    var nread = Int(transfer[0])
+    if rc == 0 and nread > 0:
+        return min(frames, nread)
+    var err = Int(libc_errno())
+    if err == 11 or err == 4:  # EAGAIN / EINTR
+        return 0
+    if err == 32:  # EPIPE overrun
+        xruns += 1
+        _ = external_call["ioctl", Int32](Int32(fd), SNDRV_PCM_IOCTL_PREPARE, Pointer(to=transfer))
+        return 0
+    return -1
+
+
+struct AudioCaptureBackend(Movable):
+    """Unified Pure-Mojo microphone capture interface (PulseAudio/PipeWire, ALSA capture, or headless loopback)."""
+
+    var kind: Int
+    var sample_rate: Int
+    var channels: Int
+    var frame_samples: Int
+    var pulse: PulseCaptureClient
+    var alsa_fd: Int
+    var alsa_period: Int
+    var alsa_buffer: Int
+    var xruns: Int
+    var loopback_ring: List[Int16]
+    var lb_read: Int
+    var lb_write: Int
+    var lb_count: Int
+    var alsa_scratch: List[Int16]
+    var muted: Bool
+
+    def __init__(out self, sample_rate: Int = 16000, channels: Int = 1, frame_samples: Int = 320):
+        self.kind = CAPTURE_BACKEND_NONE
+        self.sample_rate = max(8000, min(96000, sample_rate))
+        self.channels = max(1, min(2, channels))
+        self.frame_samples = max(64, min(4096, frame_samples))
+        self.pulse = PulseCaptureClient()
+        self.alsa_fd = -1
+        self.alsa_period = 0
+        self.alsa_buffer = 0
+        self.xruns = 0
+        self.loopback_ring = List[Int16](length=CAPTURE_LOOPBACK_CAP, fill=Int16(0))
+        self.lb_read = 0
+        self.lb_write = 0
+        self.lb_count = 0
+        self.alsa_scratch = List[Int16](length=4096, fill=Int16(0))
+        self.muted = False
+
+    def __deinit__(deinit self):
+        self.close()
+
+    def is_open(self) -> Bool:
+        return self.kind != CAPTURE_BACKEND_NONE
+
+    def close(mut self):
+        if self.kind == CAPTURE_BACKEND_PULSE:
+            self.pulse.close()
+        if self.alsa_fd >= 0:
+            close_fd(self.alsa_fd)
+            self.alsa_fd = -1
+        self.kind = CAPTURE_BACKEND_NONE
+        self.lb_read = 0
+        self.lb_write = 0
+        self.lb_count = 0
+
+    def open_system(mut self, rate: Int = 16000, channels: Int = 1, frame_samples: Int = 320, source: String = "") -> Bool:
+        """Opens PulseAudio/PipeWire capture first, falling back to direct Linux ALSA capture."""
+        self.close()
+        self.sample_rate = max(8000, min(96000, rate))
+        self.channels = max(1, min(2, channels))
+        self.frame_samples = max(64, min(4096, frame_samples))
+        if self.pulse.connect(self.sample_rate, self.channels, self.frame_samples, source):
+            self.kind = CAPTURE_BACKEND_PULSE
+            return True
+        var pf = 0
+        var bf = 0
+        var fd = alsa_open_capture_pcm(self.sample_rate, self.channels, self.frame_samples, pf, bf)
+        if fd >= 0:
+            self.alsa_fd = fd
+            self.alsa_period = pf
+            self.alsa_buffer = bf
+            self.kind = CAPTURE_BACKEND_ALSA
+            return True
+        return False
+
+    def open_loopback(mut self, rate: Int = 16000, channels: Int = 1, frame_samples: Int = 320):
+        """Opens a deterministic headless synthetic/loopback microphone ring for offline testing."""
+        self.close()
+        self.sample_rate = max(8000, min(96000, rate))
+        self.channels = max(1, min(2, channels))
+        self.frame_samples = max(64, min(4096, frame_samples))
+        self.kind = CAPTURE_BACKEND_LOOPBACK
+
+    def push_loopback_pcm(mut self, samples: List[Int16]):
+        """Injects mono `Int16` microphone samples into the loopback capture ring."""
+        for i in range(len(samples)):
+            self.loopback_ring[self.lb_write] = samples[i]
+            self.lb_write = (self.lb_write + 1) % CAPTURE_LOOPBACK_CAP
+            if self.lb_count < CAPTURE_LOOPBACK_CAP:
+                self.lb_count += 1
+            else:
+                self.lb_read = (self.lb_read + 1) % CAPTURE_LOOPBACK_CAP
+
+    def push_loopback_sine(mut self, freq_hz: Float32, amplitude: Float32, num_samples: Int, phase0: Float32 = 0.0):
+        """Generates a deterministic sine-wave speech test signal directly into the loopback ring."""
+        var sr_f = Float32(max(1, self.sample_rate))
+        var amp = max(Float32(0.0), min(Float32(1.0), amplitude))
+        for i in range(max(0, num_samples)):
+            var s = sin(Float32(6.2831853) * freq_hz * Float32(i) / sr_f + phase0) * amp
+            var q = Int16(Int(max(Float32(-1.0), min(Float32(1.0), s)) * Float32(32767.0)))
+            self.loopback_ring[self.lb_write] = q
+            self.lb_write = (self.lb_write + 1) % CAPTURE_LOOPBACK_CAP
+            if self.lb_count < CAPTURE_LOOPBACK_CAP:
+                self.lb_count += 1
+            else:
+                self.lb_read = (self.lb_read + 1) % CAPTURE_LOOPBACK_CAP
+
+    def available_samples(mut self) -> Int:
+        if self.kind == CAPTURE_BACKEND_LOOPBACK:
+            return self.lb_count
+        if self.kind == CAPTURE_BACKEND_PULSE:
+            self.pulse.pump()
+            return self.pulse.available_samples()
+        if self.kind == CAPTURE_BACKEND_ALSA:
+            return self.frame_samples
+        return 0
+
+    def read_frame(mut self, mut out_pcm: List[Int16], count: Int = -1) -> Int:
+        """Reads up to `count` mono `Int16` samples into `out_pcm` (zero-filled if muted)."""
+        var want = self.frame_samples if count <= 0 else count
+        out_pcm.clear()
+        if self.kind == CAPTURE_BACKEND_NONE or want <= 0:
+            return 0
+        if self.kind == CAPTURE_BACKEND_LOOPBACK:
+            var take = min(want, self.lb_count)
+            for _ in range(take):
+                var s = Int16(0) if self.muted else self.loopback_ring[self.lb_read]
+                out_pcm.append(s)
+                self.lb_read = (self.lb_read + 1) % CAPTURE_LOOPBACK_CAP
+            self.lb_count -= take
+            return take
+        if self.kind == CAPTURE_BACKEND_PULSE:
+            var got = self.pulse.read_samples(out_pcm, want)
+            if self.muted:
+                for i in range(len(out_pcm)):
+                    out_pcm[i] = Int16(0)
+            return got
+        if self.kind == CAPTURE_BACKEND_ALSA and self.alsa_fd >= 0:
+            var n_want = min(want, len(self.alsa_scratch) // max(1, self.channels))
+            var got = alsa_read_interleaved(
+                self.alsa_fd, Int(self.alsa_scratch.unsafe_ptr()), n_want, self.xruns
+            )
+            if got <= 0:
+                return 0
+            for i in range(got):
+                var s = self.alsa_scratch[i * self.channels]
+                out_pcm.append(Int16(0) if self.muted else s)
+            return got
+        return 0
+
+
+# ==============================================================================
+# Pure-Mojo Android AAudio (`libaaudio.so`, NDK API 26+) Output Backend
+# ==============================================================================
+
+comptime AAUDIO_OK: Int32 = 0
+comptime AAUDIO_DIRECTION_OUTPUT: Int32 = 0
+comptime AAUDIO_DIRECTION_INPUT: Int32 = 1
+comptime AAUDIO_FORMAT_PCM_I16: Int32 = 1
+comptime AAUDIO_FORMAT_PCM_FLOAT: Int32 = 2
+comptime AAUDIO_SHARING_MODE_EXCLUSIVE: Int32 = 0
+comptime AAUDIO_SHARING_MODE_SHARED: Int32 = 1
+comptime AAUDIO_PERFORMANCE_MODE_NONE: Int32 = 10
+comptime AAUDIO_PERFORMANCE_MODE_POWER_SAVING: Int32 = 11
+comptime AAUDIO_PERFORMANCE_MODE_LOW_LATENCY: Int32 = 12
+comptime AAUDIO_STREAM_STATE_UNINITIALIZED: Int32 = 0
+comptime AAUDIO_STREAM_STATE_OPEN: Int32 = 2
+comptime AAUDIO_STREAM_STATE_STARTED: Int32 = 4
+comptime AAUDIO_STREAM_STATE_PAUSED: Int32 = 6
+comptime AAUDIO_STREAM_STATE_STOPPED: Int32 = 10
+comptime AAUDIO_STREAM_STATE_CLOSED: Int32 = 13
+
+
+struct AAudioStreamBuilder(Movable):
+    """Pure-Mojo `libaaudio.so` `AAudioStreamBuilder` wrapper (zero C/C++ glue)."""
+    var lib: Int
+    var builder_ptr: UInt64
+    var direction: Int32
+    var sample_rate: Int32
+    var channel_count: Int32
+    var pcm_format: Int32
+    var sharing_mode: Int32
+    var performance_mode: Int32
+    var frames_per_burst: Int32
+    var fn_create_builder: Int
+    var fn_set_direction: Int
+    var fn_set_sample_rate: Int
+    var fn_set_channel_count: Int
+    var fn_set_format: Int
+    var fn_set_sharing_mode: Int
+    var fn_set_perf_mode: Int
+    var fn_set_frames_cb: Int
+    var fn_open_stream: Int
+    var fn_delete_builder: Int
+    var last_error: String
+
+    def __init__(out self):
+        self.lib = 0
+        self.builder_ptr = 0
+        self.direction = AAUDIO_DIRECTION_OUTPUT
+        self.sample_rate = 48000
+        self.channel_count = 2
+        self.pcm_format = AAUDIO_FORMAT_PCM_FLOAT
+        self.sharing_mode = AAUDIO_SHARING_MODE_SHARED
+        self.performance_mode = AAUDIO_PERFORMANCE_MODE_LOW_LATENCY
+        self.frames_per_burst = 256
+        self.fn_create_builder = 0
+        self.fn_set_direction = 0
+        self.fn_set_sample_rate = 0
+        self.fn_set_channel_count = 0
+        self.fn_set_format = 0
+        self.fn_set_sharing_mode = 0
+        self.fn_set_perf_mode = 0
+        self.fn_set_frames_cb = 0
+        self.fn_open_stream = 0
+        self.fn_delete_builder = 0
+        self.last_error = ""
+
+    def __deinit__(deinit self):
+        self.destroy()
+
+    def load_library(mut self) -> Bool:
+        if self.lib != 0:
+            return True
+        comptime if CompilationTarget.is_linux():
+            self.lib = dl_open("libaaudio.so")
+            if self.lib == 0:
+                self.last_error = "libaaudio.so unavailable"
+                return False
+            self.fn_create_builder = dl_sym(self.lib, "AAudio_createStreamBuilder")
+            self.fn_set_direction = dl_sym(self.lib, "AAudioStreamBuilder_setDirection")
+            self.fn_set_sample_rate = dl_sym(self.lib, "AAudioStreamBuilder_setSampleRate")
+            self.fn_set_channel_count = dl_sym(self.lib, "AAudioStreamBuilder_setChannelCount")
+            self.fn_set_format = dl_sym(self.lib, "AAudioStreamBuilder_setFormat")
+            self.fn_set_sharing_mode = dl_sym(self.lib, "AAudioStreamBuilder_setSharingMode")
+            self.fn_set_perf_mode = dl_sym(self.lib, "AAudioStreamBuilder_setPerformanceMode")
+            self.fn_set_frames_cb = dl_sym(self.lib, "AAudioStreamBuilder_setFramesPerDataCallback")
+            self.fn_open_stream = dl_sym(self.lib, "AAudioStreamBuilder_openStream")
+            self.fn_delete_builder = dl_sym(self.lib, "AAudioStreamBuilder_delete")
+            if self.fn_create_builder == 0 or self.fn_open_stream == 0 or self.fn_delete_builder == 0:
+                self.last_error = "libaaudio.so missing required AAudioStreamBuilder symbols"
+                _ = dl_close(self.lib)
+                self.lib = 0
+                return False
+            return True
+        else:
+            self.last_error = "libaaudio.so only supported on Android/Linux"
+            return False
+
+    def create(mut self) -> Bool:
+        if self.builder_ptr != 0:
+            return True
+        if not self.load_library():
+            return False
+        var out_ptr = UInt64(0)
+        comptime CreateFn = def(Int) thin abi("C") -> Int32
+        var rc = Pointer(to=self.fn_create_builder).unsafe_bitcast[CreateFn]()[unsafe_offset=0](
+            Int(Pointer(to=out_ptr))
+        )
+        if rc != AAUDIO_OK or out_ptr == 0:
+            self.last_error = "AAudio_createStreamBuilder failed (" + String(Int(rc)) + ")"
+            return False
+        self.builder_ptr = out_ptr
+        self._apply_config()
+        return True
+
+    def _set_i32(self, fn_addr: Int, value: Int32):
+        if self.builder_ptr == 0 or fn_addr == 0:
+            return
+        comptime SetI32Fn = def(UInt64, Int32) thin abi("C") -> None
+        Pointer(to=fn_addr).unsafe_bitcast[SetI32Fn]()[unsafe_offset=0](self.builder_ptr, value)
+
+    def _apply_config(self):
+        self._set_i32(self.fn_set_direction, self.direction)
+        self._set_i32(self.fn_set_sample_rate, self.sample_rate)
+        self._set_i32(self.fn_set_channel_count, self.channel_count)
+        self._set_i32(self.fn_set_format, self.pcm_format)
+        self._set_i32(self.fn_set_sharing_mode, self.sharing_mode)
+        self._set_i32(self.fn_set_perf_mode, self.performance_mode)
+        if self.frames_per_burst > 0:
+            self._set_i32(self.fn_set_frames_cb, self.frames_per_burst)
+
+    def configure(
+        mut self,
+        sample_rate: Int = 48000,
+        channel_count: Int = 2,
+        pcm_format: Int32 = AAUDIO_FORMAT_PCM_FLOAT,
+        sharing_mode: Int32 = AAUDIO_SHARING_MODE_SHARED,
+        performance_mode: Int32 = AAUDIO_PERFORMANCE_MODE_LOW_LATENCY,
+        frames_per_burst: Int = 256,
+        direction: Int32 = AAUDIO_DIRECTION_OUTPUT,
+    ):
+        self.direction = direction
+        self.sample_rate = Int32(max(8000, min(192000, sample_rate)))
+        self.channel_count = Int32(max(1, min(8, channel_count)))
+        self.pcm_format = pcm_format
+        self.sharing_mode = sharing_mode
+        self.performance_mode = performance_mode
+        self.frames_per_burst = Int32(max(32, min(4096, frames_per_burst)))
+        if self.builder_ptr != 0:
+            self._apply_config()
+
+    def open_stream(mut self) -> UInt64:
+        if self.builder_ptr == 0 and not self.create():
+            return UInt64(0)
+        var stream_ptr = UInt64(0)
+        comptime OpenFn = def(UInt64, Int) thin abi("C") -> Int32
+        var rc = Pointer(to=self.fn_open_stream).unsafe_bitcast[OpenFn]()[unsafe_offset=0](
+            self.builder_ptr, Int(Pointer(to=stream_ptr))
+        )
+        if rc != AAUDIO_OK or stream_ptr == 0:
+            self.last_error = "AAudioStreamBuilder_openStream failed (" + String(Int(rc)) + ")"
+            return UInt64(0)
+        return stream_ptr
+
+    def destroy(mut self):
+        if self.builder_ptr != 0 and self.fn_delete_builder != 0:
+            comptime DelFn = def(UInt64) thin abi("C") -> Int32
+            _ = Pointer(to=self.fn_delete_builder).unsafe_bitcast[DelFn]()[unsafe_offset=0](self.builder_ptr)
+        self.builder_ptr = 0
+        if self.lib != 0:
+            _ = dl_close(self.lib)
+            self.lib = 0
+
+
+struct AAudioBackend(Movable):
+    """Pure-Mojo Android `libaaudio.so` low-latency PCM output backend."""
+    var lib: Int
+    var stream_ptr: UInt64
+    var sample_rate: Int
+    var channels: Int
+    var pcm_format: Int32
+    var frames_per_burst: Int
+    var paused: Bool
+    var active_flag: Bool
+    var frames_written: UInt64
+    var fn_request_start: Int
+    var fn_request_pause: Int
+    var fn_request_flush: Int
+    var fn_request_stop: Int
+    var fn_close: Int
+    var fn_write: Int
+    var fn_get_sample_rate: Int
+    var fn_get_channels: Int
+    var fn_get_burst: Int
+    var fn_get_xruns: Int
+    var fn_get_state: Int
+    var last_error: String
+
+    def __init__(out self):
+        self.lib = 0
+        self.stream_ptr = 0
+        self.sample_rate = 48000
+        self.channels = 2
+        self.pcm_format = AAUDIO_FORMAT_PCM_FLOAT
+        self.frames_per_burst = 256
+        self.paused = False
+        self.active_flag = False
+        self.frames_written = 0
+        self.fn_request_start = 0
+        self.fn_request_pause = 0
+        self.fn_request_flush = 0
+        self.fn_request_stop = 0
+        self.fn_close = 0
+        self.fn_write = 0
+        self.fn_get_sample_rate = 0
+        self.fn_get_channels = 0
+        self.fn_get_burst = 0
+        self.fn_get_xruns = 0
+        self.fn_get_state = 0
+        self.last_error = ""
+
+    def __deinit__(deinit self):
+        self.close()
+
+    def is_open(self) -> Bool:
+        return self.active_flag and self.stream_ptr != 0
+
+    def open(
+        mut self,
+        sample_rate: Int = 48000,
+        channels: Int = 2,
+        frames_per_burst: Int = 256,
+        use_float: Bool = True,
+        exclusive: Bool = False,
+    ) -> Bool:
+        self.close()
+        var builder = AAudioStreamBuilder()
+        var fmt = AAUDIO_FORMAT_PCM_FLOAT if use_float else AAUDIO_FORMAT_PCM_I16
+        var share = AAUDIO_SHARING_MODE_EXCLUSIVE if exclusive else AAUDIO_SHARING_MODE_SHARED
+        builder.configure(
+            sample_rate=sample_rate,
+            channel_count=channels,
+            pcm_format=fmt,
+            sharing_mode=share,
+            performance_mode=AAUDIO_PERFORMANCE_MODE_LOW_LATENCY,
+            frames_per_burst=frames_per_burst,
+        )
+        var st = builder.open_stream()
+        if st == 0:
+            self.last_error = builder.last_error
+            builder.destroy()
+            return False
+        comptime if CompilationTarget.is_linux():
+            self.lib = dl_open("libaaudio.so")
+        builder.destroy()
+        if self.lib == 0:
+            self.last_error = "libaaudio.so handle unavailable after open"
+            return False
+        self.stream_ptr = st
+        self.fn_request_start = dl_sym(self.lib, "AAudioStream_requestStart")
+        self.fn_request_pause = dl_sym(self.lib, "AAudioStream_requestPause")
+        self.fn_request_flush = dl_sym(self.lib, "AAudioStream_requestFlush")
+        self.fn_request_stop = dl_sym(self.lib, "AAudioStream_requestStop")
+        self.fn_close = dl_sym(self.lib, "AAudioStream_close")
+        self.fn_write = dl_sym(self.lib, "AAudioStream_write")
+        self.fn_get_sample_rate = dl_sym(self.lib, "AAudioStream_getSampleRate")
+        self.fn_get_channels = dl_sym(self.lib, "AAudioStream_getChannelCount")
+        self.fn_get_burst = dl_sym(self.lib, "AAudioStream_getFramesPerBurst")
+        self.fn_get_xruns = dl_sym(self.lib, "AAudioStream_getXRunCount")
+        self.fn_get_state = dl_sym(self.lib, "AAudioStream_getState")
+        comptime GetI32Fn = def(UInt64) thin abi("C") -> Int32
+        if self.fn_get_sample_rate != 0:
+            var sr = Int(Pointer(to=self.fn_get_sample_rate).unsafe_bitcast[GetI32Fn]()[unsafe_offset=0](self.stream_ptr))
+            if sr > 0:
+                self.sample_rate = sr
+        else:
+            self.sample_rate = sample_rate
+        if self.fn_get_channels != 0:
+            var ch = Int(Pointer(to=self.fn_get_channels).unsafe_bitcast[GetI32Fn]()[unsafe_offset=0](self.stream_ptr))
+            if ch > 0:
+                self.channels = ch
+        else:
+            self.channels = channels
+        if self.fn_get_burst != 0:
+            var bp = Int(Pointer(to=self.fn_get_burst).unsafe_bitcast[GetI32Fn]()[unsafe_offset=0](self.stream_ptr))
+            if bp > 0:
+                self.frames_per_burst = bp
+        else:
+            self.frames_per_burst = frames_per_burst
+        self.pcm_format = fmt
+        self.paused = False
+        self.active_flag = True
+        return self.start()
+
+    def _call_stream_op(self, fn_addr: Int) -> Bool:
+        if self.stream_ptr == 0 or fn_addr == 0:
+            return False
+        comptime OpFn = def(UInt64) thin abi("C") -> Int32
+        return Pointer(to=fn_addr).unsafe_bitcast[OpFn]()[unsafe_offset=0](self.stream_ptr) == AAUDIO_OK
+
+    def start(mut self) -> Bool:
+        if self._call_stream_op(self.fn_request_start):
+            self.paused = False
+            return True
+        return False
+
+    def pause(mut self) -> Bool:
+        self.paused = True
+        var ok = self._call_stream_op(self.fn_request_pause)
+        _ = self._call_stream_op(self.fn_request_flush)
+        return ok
+
+    def resume(mut self) -> Bool:
+        return self.start()
+
+    def write_pcm_f32(mut self, samples: List[Float32], frames: Int, timeout_ns: Int64 = 10_000_000) -> Int:
+        if not self.is_open() or self.fn_write == 0 or frames <= 0 or len(samples) < frames * self.channels:
+            return -1
+        comptime WriteFn = def(UInt64, Int, Int32, Int64) thin abi("C") -> Int32
+        var rc = Int(
+            Pointer(to=self.fn_write).unsafe_bitcast[WriteFn]()[unsafe_offset=0](
+                self.stream_ptr, Int(samples.unsafe_ptr()), Int32(frames), timeout_ns
+            )
+        )
+        _ = len(samples)
+        if rc > 0:
+            self.frames_written += UInt64(rc)
+        return rc
+
+    def write_pcm_i16(mut self, samples: List[Int16], frames: Int, timeout_ns: Int64 = 10_000_000) -> Int:
+        if not self.is_open() or self.fn_write == 0 or frames <= 0 or len(samples) < frames * self.channels:
+            return -1
+        comptime WriteFn = def(UInt64, Int, Int32, Int64) thin abi("C") -> Int32
+        var rc = Int(
+            Pointer(to=self.fn_write).unsafe_bitcast[WriteFn]()[unsafe_offset=0](
+                self.stream_ptr, Int(samples.unsafe_ptr()), Int32(frames), timeout_ns
+            )
+        )
+        _ = len(samples)
+        if rc > 0:
+            self.frames_written += UInt64(rc)
+        return rc
+
+    def xrun_count(self) -> Int:
+        if self.stream_ptr == 0 or self.fn_get_xruns == 0:
+            return 0
+        comptime GetI32Fn = def(UInt64) thin abi("C") -> Int32
+        return max(0, Int(Pointer(to=self.fn_get_xruns).unsafe_bitcast[GetI32Fn]()[unsafe_offset=0](self.stream_ptr)))
+
+    def stream_state(self) -> Int32:
+        if self.stream_ptr == 0 or self.fn_get_state == 0:
+            return AAUDIO_STREAM_STATE_CLOSED
+        comptime GetI32Fn = def(UInt64) thin abi("C") -> Int32
+        return Pointer(to=self.fn_get_state).unsafe_bitcast[GetI32Fn]()[unsafe_offset=0](self.stream_ptr)
+
+    def close(mut self):
+        if self.stream_ptr != 0:
+            _ = self._call_stream_op(self.fn_request_stop)
+            _ = self._call_stream_op(self.fn_close)
+            self.stream_ptr = 0
+        if self.lib != 0:
+            _ = dl_close(self.lib)
+            self.lib = 0
+        self.active_flag = False
+        self.paused = False
+
+
+# ==============================================================================
+# Pure-Mojo Darwin iOS `AVAudioSession` Lifecycle & Category Hooks
+# ==============================================================================
+
+comptime AV_AUDIO_SESSION_CATEGORY_AMBIENT: String = "AVAudioSessionCategoryAmbient"
+comptime AV_AUDIO_SESSION_CATEGORY_SOLO_AMBIENT: String = "AVAudioSessionCategorySoloAmbient"
+comptime AV_AUDIO_SESSION_CATEGORY_PLAYBACK: String = "AVAudioSessionCategoryPlayback"
+comptime AV_AUDIO_SESSION_CATEGORY_PLAY_AND_RECORD: String = "AVAudioSessionCategoryPlayAndRecord"
+
+comptime AV_AUDIO_SESSION_OPTION_MIX_WITH_OTHERS: Int = 1
+comptime AV_AUDIO_SESSION_OPTION_DUCK_OTHERS: Int = 2
+comptime AV_AUDIO_SESSION_SET_ACTIVE_NOTIFY_OTHERS: Int = 1
+
+
+def _darwin_objc_sel(fn_sel_reg: Int, name: String) -> Int:
+    var owned = name
+    comptime SelFn = def(Int) thin abi("C") -> Int
+    var s = Pointer(to=fn_sel_reg).unsafe_bitcast[SelFn]()[unsafe_offset=0](
+        Int(owned.as_c_string_span().ptr())
+    )
+    _ = owned.byte_length()
+    return s
+
+
+def _darwin_objc_cls(fn_get_cls: Int, name: String) -> UInt64:
+    var owned = name
+    comptime ClsFn = def(Int) thin abi("C") -> UInt64
+    var c = Pointer(to=fn_get_cls).unsafe_bitcast[ClsFn]()[unsafe_offset=0](
+        Int(owned.as_c_string_span().ptr())
+    )
+    _ = owned.byte_length()
+    return c
+
+
+comptime _IS_APPLE_AUDIO_TARGET: Bool = (
+    CompilationTarget.is_macos()
+    or is_defined["TARGET_OS_IPHONE"]()
+    or is_defined["FLINT_TARGET_IOS"]()
+    or is_defined["__APPLE__"]()
+)
+
+
+def configure_ios_audio_session(
+    category: String = AV_AUDIO_SESSION_CATEGORY_PLAYBACK,
+    options: Int = AV_AUDIO_SESSION_OPTION_MIX_WITH_OTHERS,
+    preferred_sample_rate: Float64 = 48000.0,
+    preferred_io_buffer_sec: Float64 = 0.005333,
+) -> Bool:
+    """Configures Darwin iOS `AVAudioSession.sharedInstance` category, options, sample rate & I/O buffer duration.
+    Returns `False` gracefully on non-iOS hosts where `AVAudioSession` is absent."""
+    comptime if _IS_APPLE_AUDIO_TARGET:
+        var objc = dl_open("/usr/lib/libobjc.A.dylib")
+        if objc == 0:
+            return False
+        var avfaudio = dl_open("/System/Library/Frameworks/AVFAudio.framework/AVFAudio")
+        if avfaudio == 0:
+            avfaudio = dl_open("/System/Library/Frameworks/AVFoundation.framework/AVFoundation")
+        var fn_cls = dl_sym(objc, "objc_getClass")
+        var fn_sel = dl_sym(objc, "sel_registerName")
+        var fn_msg = dl_sym(objc, "objc_msgSend")
+        var ok = False
+        if fn_cls != 0 and fn_sel != 0 and fn_msg != 0:
+            var av_cls = _darwin_objc_cls(fn_cls, "AVAudioSession")
+            var ns_cls = _darwin_objc_cls(fn_cls, "NSString")
+            if av_cls != 0 and ns_cls != 0:
+                comptime Msg0Fn = def(UInt64, Int) thin abi("C") -> UInt64
+                var session = Pointer(to=fn_msg).unsafe_bitcast[Msg0Fn]()[unsafe_offset=0](
+                    av_cls, _darwin_objc_sel(fn_sel, "sharedInstance")
+                )
+                if session != 0:
+                    var cat_owned = category
+                    comptime StrFn = def(UInt64, Int, Int) thin abi("C") -> UInt64
+                    var ns_cat = Pointer(to=fn_msg).unsafe_bitcast[StrFn]()[unsafe_offset=0](
+                        ns_cls,
+                        _darwin_objc_sel(fn_sel, "stringWithUTF8String:"),
+                        Int(cat_owned.as_c_string_span().ptr()),
+                    )
+                    _ = cat_owned.byte_length()
+                    var err_out = UInt64(0)
+                    if ns_cat != 0:
+                        comptime SetCatFn = def(UInt64, Int, UInt64, UInt64, Int) thin abi("C") -> UInt8
+                        ok = Pointer(to=fn_msg).unsafe_bitcast[SetCatFn]()[unsafe_offset=0](
+                            session,
+                            _darwin_objc_sel(fn_sel, "setCategory:withOptions:error:"),
+                            ns_cat,
+                            UInt64(max(0, options)),
+                            Int(Pointer(to=err_out)),
+                        ) != UInt8(0)
+                    comptime SetF64ErrFn = def(UInt64, Int, Float64, Int) thin abi("C") -> UInt8
+                    if preferred_sample_rate >= Float64(8000.0):
+                        _ = Pointer(to=fn_msg).unsafe_bitcast[SetF64ErrFn]()[unsafe_offset=0](
+                            session,
+                            _darwin_objc_sel(fn_sel, "setPreferredSampleRate:error:"),
+                            preferred_sample_rate,
+                            Int(Pointer(to=err_out)),
+                        )
+                    if preferred_io_buffer_sec > Float64(0.0):
+                        _ = Pointer(to=fn_msg).unsafe_bitcast[SetF64ErrFn]()[unsafe_offset=0](
+                            session,
+                            _darwin_objc_sel(fn_sel, "setPreferredIOBufferDuration:error:"),
+                            preferred_io_buffer_sec,
+                            Int(Pointer(to=err_out)),
+                        )
+        if avfaudio != 0:
+            _ = dl_close(avfaudio)
+        _ = dl_close(objc)
+        return ok
+    else:
+        _ = category
+        _ = options
+        _ = preferred_sample_rate
+        _ = preferred_io_buffer_sec
+        return False
+
+
+def set_audio_session_active(active: Bool, notify_others_on_deactivation: Bool = True) -> Bool:
+    """Activates or deactivates Darwin iOS `AVAudioSession.sharedInstance` on lifecycle pause/resume."""
+    comptime if _IS_APPLE_AUDIO_TARGET:
+        var objc = dl_open("/usr/lib/libobjc.A.dylib")
+        if objc == 0:
+            return False
+        var avfaudio = dl_open("/System/Library/Frameworks/AVFAudio.framework/AVFAudio")
+        if avfaudio == 0:
+            avfaudio = dl_open("/System/Library/Frameworks/AVFoundation.framework/AVFoundation")
+        var fn_cls = dl_sym(objc, "objc_getClass")
+        var fn_sel = dl_sym(objc, "sel_registerName")
+        var fn_msg = dl_sym(objc, "objc_msgSend")
+        var ok = False
+        if fn_cls != 0 and fn_sel != 0 and fn_msg != 0:
+            var av_cls = _darwin_objc_cls(fn_cls, "AVAudioSession")
+            if av_cls != 0:
+                comptime Msg0Fn = def(UInt64, Int) thin abi("C") -> UInt64
+                var session = Pointer(to=fn_msg).unsafe_bitcast[Msg0Fn]()[unsafe_offset=0](
+                    av_cls, _darwin_objc_sel(fn_sel, "sharedInstance")
+                )
+                if session != 0:
+                    var err_out = UInt64(0)
+                    var opts = UInt64(AV_AUDIO_SESSION_SET_ACTIVE_NOTIFY_OTHERS) if (not active and notify_others_on_deactivation) else UInt64(0)
+                    comptime SetActFn = def(UInt64, Int, UInt8, UInt64, Int) thin abi("C") -> UInt8
+                    ok = Pointer(to=fn_msg).unsafe_bitcast[SetActFn]()[unsafe_offset=0](
+                        session,
+                        _darwin_objc_sel(fn_sel, "setActive:withOptions:error:"),
+                        UInt8(1) if active else UInt8(0),
+                        opts,
+                        Int(Pointer(to=err_out)),
+                    ) != UInt8(0)
+        if avfaudio != 0:
+            _ = dl_close(avfaudio)
+        _ = dl_close(objc)
+        return ok
+    else:
+        _ = active
+        _ = notify_others_on_deactivation
+        return False
+
+
+# ==============================================================================
+# CoreAudio Output Buffer Frame Size & SPSC Ring Backpressure Gating
+# ==============================================================================
+
+comptime K_AUDIO_DEVICE_PROPERTY_BUFFER_FRAME_SIZE: UInt32 = 0x6673697A  # 'fsiz'
+comptime K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT: UInt32 = 0x6F757470       # 'outp'
+comptime K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN: UInt32 = 0
+
+
+def configure_coreaudio_buffer_frame_size(device_id: UInt32, buffer_frames: UInt32) -> Bool:
+    """Sets `kAudioDevicePropertyBufferFrameSize` (`'fsiz'`) on a macOS CoreAudio output device
+    via `AudioObjectSetPropertyData` so the HAL callback quantum matches the engine's mix block.
+    Returns `False` gracefully on non-macOS hosts or when `device_id == 0`."""
+    if device_id == UInt32(0) or buffer_frames < UInt32(32) or buffer_frames > UInt32(8192):
+        return False
+    comptime if CompilationTarget.is_macos():
+        var ca = dl_open("/System/Library/Frameworks/CoreAudio.framework/CoreAudio")
+        if ca == 0:
+            return False
+        var fn_set = dl_sym(ca, "AudioObjectSetPropertyData")
+        var ok = False
+        if fn_set != 0:
+            var addr = Array[UInt32, 3](fill=UInt32(0))
+            addr[0] = K_AUDIO_DEVICE_PROPERTY_BUFFER_FRAME_SIZE
+            addr[1] = K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT
+            addr[2] = K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN
+            var frames_val = buffer_frames
+            comptime SetPropFn = def(UInt32, Int, UInt32, Int, UInt32, Int) thin abi("C") -> Int32
+            var status = Pointer(to=fn_set).unsafe_bitcast[SetPropFn]()[unsafe_offset=0](
+                device_id,
+                Int(Pointer(to=addr)),
+                UInt32(0),
+                0,
+                UInt32(4),
+                Int(Pointer(to=frames_val)),
+            )
+            _ = addr[0]
+            ok = status == Int32(0)
+        _ = dl_close(ca)
+        return ok
+    else:
+        return False
+
+
+# `CoreAudioOutputRing` retired in v15-E (#061): CoreAudio SPSC output is unified on `MacOsAudioUnitSink` (`flint.platform.macos_audio`).

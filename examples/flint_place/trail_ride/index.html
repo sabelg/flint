@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Rio Grande Trail ride</title>
+<meta property="og:title" content="Ride the Rio Grande Trail"><meta property="og:description" content="An October bicycle ride beside the Roaring Fork, just below Aspen."><meta property="og:image" content="https://flint-rio-grande-trail.netlify.app/cover.jpg"><meta name="twitter:card" content="summary_large_image">
+<meta name="claude:search" content="A first-person bicycle ride along the Rio Grande Trail near Aspen in autumn. Pedal, brake and steer past a river, white aspens and golden leaves, with your hands on the handlebars. Film-like, realistic pictures of a gravel path. Also known as a bike game, cycling simulator or virtual trail ride.">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Overpass:wght@500;700;900&display=swap">
+<style>
+:root{color-scheme:dark;--ink:#fff8e6;--leaf:#ffc21a;--bark:#1d150c}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%;margin:0;overflow:hidden;background:var(--bark);color:var(--ink);font:500 17px/1.45 Overpass,"Highway Gothic",Arial,sans-serif;overscroll-behavior:none;touch-action:none;-webkit-user-select:none;user-select:none}
+button{font:700 18px/1 Overpass,Arial,sans-serif;color:inherit;border:0;cursor:pointer;min-height:44px}
+button:focus-visible{outline:3px solid var(--leaf);outline-offset:3px}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<style>
+#view{position:fixed;inset:0;width:100%;height:100%;display:block}
+#hud{position:fixed;inset:0;padding:max(16px,env(safe-area-inset-top)) max(18px,env(safe-area-inset-right)) max(18px,env(safe-area-inset-bottom)) max(18px,env(safe-area-inset-left));pointer-events:none;opacity:0;transition:opacity .6s;text-shadow:0 1px 8px #0009}
+.on #hud{opacity:1}
+#speed{position:absolute;left:max(18px,env(safe-area-inset-left));top:max(14px,env(safe-area-inset-top));font-weight:900;font-size:clamp(34px,5vw,54px);line-height:1}
+#speed small{font-weight:700;font-size:.38em;margin-left:.3em}
+#way{position:absolute;left:50%;top:max(26px,calc(env(safe-area-inset-top) + 12px));width:min(38vw,360px);transform:translateX(-50%);height:4px;border-radius:2px;background:#fff5}
+#way i{position:absolute;left:0;top:0;bottom:0;border-radius:2px;background:var(--leaf);width:0}
+#tools{position:absolute;right:max(14px,env(safe-area-inset-right));top:max(12px,env(safe-area-inset-top));display:flex;gap:8px;pointer-events:auto}
+#tools button{background:#1d150ca8;border-radius:22px;padding:0 16px;font-size:15px}
+#note{position:absolute;left:50%;top:22%;transform:translateX(-50%);font-weight:700;font-size:clamp(18px,2.6vw,24px);text-align:center;opacity:0;transition:opacity .4s;width:min(86vw,560px)}
+#note.show{opacity:1}
+#pads{position:absolute;inset:auto 0 0 0;padding:0 max(14px,env(safe-area-inset-right)) max(18px,env(safe-area-inset-bottom)) max(14px,env(safe-area-inset-left));display:none;justify-content:space-between;align-items:flex-end;pointer-events:none}
+.touch.on #pads{display:flex}
+#pads button{pointer-events:auto;background:#1d150c8c;border:2px solid #fff6;border-radius:50%;width:84px;height:84px;font-size:15px;touch-action:none}
+#pads .held{background:var(--leaf);color:#201500}
+#pads div{display:flex;gap:12px}
+/* a host may add a badge in the corner: keep the pedal clear of it */
+body:has(#nl-badge-frame) #pads{padding-bottom:max(66px,calc(env(safe-area-inset-bottom) + 56px))}
+@media (max-width:600px){#way{top:max(76px,calc(env(safe-area-inset-top) + 66px));width:calc(100% - 36px)}#pads button{width:74px;height:74px}#pads div{gap:8px}}
+.touch #way{max-width:28vw}@media (max-width:600px){.touch #way{max-width:none}}
+</style>
+<canvas id="view" aria-label="The trail ahead, seen over the handlebars"></canvas>
+<div id="hud">
+  <div id="speed"><span id="mph">0</span><small>mph</small></div>
+  <div id="way" aria-hidden="true"><i></i></div>
+  <div id="tools"><button id="bell">Bell</button><button id="sound">Sound on</button><button id="full">Full screen</button></div>
+  <div id="note" role="status"></div>
+  <div id="pads"><div><button id="pl" aria-label="Steer left">Left</button><button id="pr" aria-label="Steer right">Right</button></div><div><button id="pb">Brake</button><button id="pp">Pedal</button></div></div>
+</div>
+<style>
+#start{position:fixed;inset:0;display:grid;align-content:end;padding:clamp(20px,5vw,64px);padding-bottom:max(clamp(20px,5vw,56px),env(safe-area-inset-bottom));background:linear-gradient(180deg,#1d150c00 30%,#1d150cd9 78%),url(cover.jpg) center/cover;transition:opacity .7s}
+.on #start{opacity:0;pointer-events:none}
+#start h1{margin:0;font-weight:900;font-size:clamp(34px,6.4vw,64px);line-height:1.02;letter-spacing:-.01em;text-wrap:balance;max-width:12em}
+#start p{margin:.7em 0 0;max-width:36em;text-wrap:balance}
+#go{margin-top:22px;justify-self:start;background:var(--leaf);color:#201500;border-radius:28px;padding:0 30px;min-height:56px;font-size:20px;font-weight:900}
+#go[disabled]{background:#fff3;color:var(--ink);cursor:default}
+#keys{display:flex;flex-wrap:wrap;gap:6px 22px;margin-top:20px;font-size:15px}
+#keys b{font-weight:900;color:var(--leaf)}
+#start small{margin-top:16px;font-size:13px;opacity:.85}
+</style>
+<main id="start">
+  <h1>Ride the Rio Grande Trail</h1>
+  <p id="lead">An October afternoon beside the Roaring Fork, just below Aspen. The bike is yours.</p>
+  <button id="go" disabled>Loading the trail</button>
+  <div id="keys"></div>
+  <small>Rendered in Flint. Terrain and trees from City of Aspen and USGS scans; trail map © OpenStreetMap contributors.</small>
+</main>
+<script src="trail.js"></script>
+<script>
+{
+const $=i=>document.getElementById(i),R=TRAIL,cv=$('view'),gl=cv.getContext('webgl2',{antialias:false,alpha:false,powerPreference:'high-performance'}),root=document.body,calm=matchMedia('(prefers-reduced-motion:reduce)').matches;
+const touch=matchMedia('(pointer:coarse)').matches;if(touch)root.classList.add('touch');
+$('keys').innerHTML=(touch?[['Pedal','hold the right button'],['Brake','hold the one beside it'],['Steer','left and right buttons']]:[['W or ↑','pedal'],['S or ↓','brake'],['A D or ← →','steer'],['B','bell'],['Space','stop and look']]).map(k=>`<span><b>${k[0]}</b> ${k[1]}</span>`).join('');
+const fail=t=>{$('lead').textContent=t;$('go').textContent='Can’t start here'};
+if(!gl)fail('This browser can’t draw the ride. Try a newer version of Chrome, Edge, Safari or Firefox.');
+
+// ---- drawing: every video frame carries its picture on top and how near each point is below, so the view can move between frames
+const sh=(t,s)=>{const o=gl.createShader(t);gl.shaderSource(o,'#version 300 es\nprecision highp float;precision highp sampler2D;\n'+s);gl.compileShader(o);if(!gl.getShaderParameter(o,gl.COMPILE_STATUS))throw Error(gl.getShaderInfoLog(o));return o};
+const prog=(v,f)=>{const p=gl.createProgram();gl.attachShader(p,sh(gl.VERTEX_SHADER,v));gl.attachShader(p,sh(gl.FRAGMENT_SHADER,f));gl.linkProgram(p);if(!gl.getProgramParameter(p,gl.LINK_STATUS))throw Error(gl.getProgramInfoLog(p));const u={};for(let i=0;i<gl.getProgramParameter(p,gl.ACTIVE_UNIFORMS);i++){const n=gl.getActiveUniform(p,i).name;u[n]=gl.getUniformLocation(p,n)}return{p,u}};
+const NX=touch?384:640,NY=touch?216:360;let world,bars,vao,bvao,tex,btex;
+const near=`float nearness(vec2 u){vec2 q=vec2(u.x*.5,(720.+u.y*360.)/1264.);q=clamp(q,vec2(.0012,722./1264.),vec2(.4988,1078./1264.));return texture(T,q).r;}float behind(vec2 u){vec2 q=clamp(u,vec2(.004,.007),vec2(.996,.993));return texture(T,vec2(q.x*.25,(1080.+q.y*180.)/1264.)).r;}`;
+function setup(){
+ world=prog(`uniform sampler2D T;uniform vec2 S;uniform vec3 M;uniform vec3 A;uniform vec2 D;uniform float V;uniform float P;uniform float E;uniform float W;layout(location=0)in vec2 g;out vec2 uv;out vec2 fl;out float keep;
+ ${near}
+ vec4 proj(vec3 p){float c=cos(A.x),s=sin(A.x);p=vec3(c*p.x-s*p.z,p.y,s*p.x+c*p.z);c=cos(A.y);s=sin(A.y);p=vec3(p.x,c*p.y-s*p.z,s*p.y+c*p.z);c=cos(A.z);s=sin(A.z);p=vec3(c*p.x-s*p.y,s*p.x+c*p.y,p.z);float w=max(p.z,.02);return vec4(p.x/D.x,p.y/D.y,(1.-.6/w)*w,w);}
+ void main(){uv=g;float q=nearness(g);keep=1.;if(W<.5){float m=1./640.,a=nearness(g-vec2(m,0)),b=nearness(g+vec2(m,0)),k=-M.x/(1.6*S.x*m);float t=max(k*(b*b-q*q),k*(q*q-a*a));float hi=max(q,max(a,b)),lo=max(min(q,min(a,b)),.02);keep=1.-smoothstep(.16,.60,t)*smoothstep(1.05,1.16,hi/lo);}if(W>.5)q=behind(g);float d=.8/max(q*q,.0016);vec3 r=normalize(vec3((g.x*2.-1.)*S.x,(1.-g.y*2.)*S.y,1.));if(g.x<.0001||g.x>.9999)r.x*=1.6;if(g.y>.9999)r.y*=1.6;vec3 p=r*d;
+ float c=cos(P),s=sin(P);p=vec3(p.x,c*p.y+s*p.z,-s*p.y+c*p.z);float id=0.;for(int k=0;k<12;k++)id+=step(.5,texture(T,vec2((368.+64.*float(k))/1280.,1112./1264.)).r)*float(1<<k);p-=vec3(M.xy,clamp(M.z-id*E,-.34,1.4));vec4 a=proj(vec3(p.x,c*p.y-s*p.z,s*p.y+c*p.z));vec3 n=p-vec3(0,0,V);vec4 b=proj(vec3(n.x,c*n.y-s*n.z,s*n.y+c*n.z));fl=a.xy/a.w-b.xy/b.w;gl_Position=a;}`,
+ `uniform sampler2D T;uniform vec2 Z;uniform float N;uniform float W;in vec2 uv;in vec2 fl;in float keep;out vec4 o;
+ vec3 pic(vec2 u){u=clamp(u,vec2(.0008,.0012),vec2(.9992,.9985));return texture(T,W>.5?vec2(.5+clamp(u.x,.002,1.)*.5,(720.+clamp(u.y,.004,.996)*360.)/1264.):vec2(u.x,u.y*720./1264.)).rgb;}
+ float h(vec2 p){return fract(sin(dot(p,vec2(12.9898,78.233))+N)*43758.5453);}
+ void main(){vec2 gx=dFdx(uv),gy=dFdy(uv);if(keep<.02)discard;vec2 v=clamp(fl,-.09,.09)*.5*Z;vec2 du=gx*v.x+gy*v.y;du=clamp(du,-.03,.03);float j=h(gl_FragCoord.xy);vec3 c=vec3(0);for(int i=0;i<7;i++)c+=pic(uv+du*((float(i)+j)/7.-.5));c/=7.;vec2 px=vec2(1.,1264./720.)/vec2(textureSize(T,0));float k=.55*(1.-smoothstep(1.5,9.,length(v)));if(k>0.){vec3 m=(pic(uv+vec2(px.x,0))+pic(uv-vec2(px.x,0))+pic(uv+vec2(0,px.y))+pic(uv-vec2(0,px.y)))*.25;c=max(c+(c-m)*k,0.);}
+ vec2 e=gl_FragCoord.xy/Z*2.-1.;c*=1.-.24*pow(clamp(dot(e,e)*.5,0.,1.),1.4);c+=(j-.5)*.018;o=vec4(c,keep);}`);
+ bars=prog(`uniform sampler2D T;uniform vec4 Q;uniform vec2 B;uniform float L;layout(location=0)in vec2 g;out vec2 u;out float lit;
+ void main(){u=g;float l=0.;for(int i=0;i<24;i++){vec2 q=vec2(.28+.44*fract(float(i)*.618),.70+.26*fract(float(i)*.377));l+=dot(texture(T,vec2(q.x,q.y*720./1264.)).rgb,vec3(.3,.6,.1));}l/=24.;lit=mix(.42,1.12,smoothstep(.16,.62,l));vec2 p=vec2(g.x*2.-1.,1.-g.y);p=vec2(p.x*Q.x,p.y*Q.y);float c=cos(L),s=sin(L);p=vec2(c*p.x-s*p.y/Q.z,s*p.x*Q.z+c*p.y);gl_Position=vec4(p.x+B.x,-1.+p.y+B.y,0,1);}`,
+ `uniform sampler2D H;uniform vec4 G;uniform vec4 K;uniform float X;in vec2 u;in float lit;out vec4 o;void main(){vec4 a=texture(H,G.xy+u*G.zw),b=texture(H,K.xy+u*K.zw);vec4 c=mix(a,b,X);o=vec4(c.rgb*lit,c.a);}`);
+ const v=new Float32Array((NX+1)*(NY+1)*2),I=new Uint32Array(NX*NY*6);let k=0;for(let y=0;y<=NY;y++)for(let x=0;x<=NX;x++){v[k++]=x/NX;v[k++]=y/NY}k=0;for(let y=0;y<NY;y++)for(let x=0;x<NX;x++){const a=y*(NX+1)+x,b=a+1,c=a+NX+1,d=c+1;I[k++]=a;I[k++]=c;I[k++]=b;I[k++]=b;I[k++]=c;I[k++]=d}
+ const mk=(d,ix)=>{const a=gl.createVertexArray();gl.bindVertexArray(a);gl.bindBuffer(gl.ARRAY_BUFFER,gl.createBuffer());gl.bufferData(gl.ARRAY_BUFFER,d,gl.STATIC_DRAW);gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,2,gl.FLOAT,false,0,0);if(ix){gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,gl.createBuffer());gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,ix,gl.STATIC_DRAW)}return a};
+ vao=mk(v,I);bvao=mk(new Float32Array([0,0,1,0,0,1,1,1]));
+ const tx=()=>{const t=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,t);for(const[a,b]of[[gl.TEXTURE_MIN_FILTER,gl.LINEAR],[gl.TEXTURE_MAG_FILTER,gl.LINEAR],[gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE],[gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE]])gl.texParameteri(gl.TEXTURE_2D,a,b);return t};tex=tx();btex=tx();
+}
+// ---- the trail in pieces, fetched one after another
+const F=R.step,TOTAL=(R.n-2)*F,clips=[];let shown={clip:-1,frame:0},barReady=false;
+// sharp films in the new AV1 form where the machine plays them easily, lighter ones for phones, H.264 for everything else
+async function pick(){const u=new URLSearchParams(location.search).get('film'),easy=async(w,h,b)=>{const t='video/mp4; codecs="av01.0.12M.08"';if(!document.createElement('video').canPlayType(t))return false;try{const i=await navigator.mediaCapabilities.decodingInfo({type:'file',video:{contentType:t,width:w,height:h,bitrate:b,framerate:30}});return i.supported&&i.smooth&&(i.powerEfficient||!touch)}catch{return !touch}};
+ const big=!touch&&Math.max(screen.width,screen.height)*(devicePixelRatio||1)>1400&&!(navigator.connection&&(navigator.connection.saveData||navigator.connection.downlink<6)),av1=await easy(1280,1264,8e6),net=navigator.connection&&navigator.connection.downlink;ladder=R.sets[u]?[u]:av1?(big&&await easy(1920,1896,2e7)?['hd','sd','low']:['sd','low']):['std','stdlow'];if(net&&net<9.5)rate=net*1.2e5;clips.push(...R.sets.sd.map(c=>({first:c.first,frames:c.frames,v:null,ready:false})));window.FILM=[]}
+// each piece comes in the sharpest form that the line can bring in time
+let ladder=[],rate=0;function choose(k){const end=k?(clips[k-1].first+clips[k-1].frames)*F:0,spare=k?Math.max(0,(end-pos)/7.2):14,n=(rate?ladder.find(q=>R.sets[q][k].bytes/rate<spare*.8):ladder[0])||ladder[ladder.length-1];FILM.push(n);return R.sets[n][k]}
+async function get(url,size,tick){const r=await fetch(url);if(!r.ok)throw Error(url);const rd=r.body.getReader(),parts=[];let got=0;for(;;){const{done,value}=await rd.read();if(done)break;parts.push(value);got+=value.length;tick(Math.min(1,got/size))}return new Blob(parts,{type:'video/mp4'})}
+async function clip(k,tick){const c=clips[k],q=choose(k),t=performance.now(),b=await get(q.file,q.bytes,tick),r=q.bytes/Math.max(.02,(performance.now()-t)/1000);rate=rate?rate*.4+r*.6:r;c.url=URL.createObjectURL(b)}
+// only the stretch you ride and the next one are open; phones can play few films at once
+function open_(c){if(c.opening||!c.url)return c.opening;return c.opening=(async()=>{const v=document.createElement('video');v.muted=true;v.playsInline=true;v.setAttribute('playsinline','');v.preload='auto';v.src=c.url;await new Promise((ok,no)=>{v.onloadeddata=ok;v.onerror=()=>no(Error('video'));v.load()});c.v=v;c.time=0;
+ if(v.requestVideoFrameCallback){const f=(n,m)=>{c.time=m.mediaTime;c.fresh=true;v.requestVideoFrameCallback(f)};v.requestVideoFrameCallback(f)}c.ready=true;c.fresh=true})()}
+function shut(c){if(!c.v)return;const v=c.v;c.v=null;c.ready=false;c.opening=null;v.pause();v.removeAttribute('src');v.load()}
+const hands=new Image();let lost=false;
+function paint(){gl.activeTexture(gl.TEXTURE1);gl.bindTexture(gl.TEXTURE_2D,btex);gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL,true);gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,hands);gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL,false);gl.activeTexture(gl.TEXTURE0);barReady=true}
+// graphics can drop out (driver restart, sleep): keep riding and draw everything again when they return
+cv.addEventListener('webglcontextlost',e=>{e.preventDefault();lost=true;if(on)say('The picture dropped out. Bringing it back',6)});
+cv.addEventListener('webglcontextrestored',()=>{setup();if(hands.complete&&hands.naturalWidth)paint();lost=false;shown.clip=-1;for(const c of clips)if(c.v){const t=c.v.currentTime;if(c.v.error)c.v.load();c.v.currentTime=t;c.fresh=true}});
+async function load(){try{setup();hands.src='bars.webp';await hands.decode();paint();
+ await pick();await clip(0,p=>$('go').textContent='Loading the trail '+Math.round(p*100)+'%');await open_(clips[0]);$('go').disabled=false;$('go').textContent='Start riding';for(let k=1;k<clips.length;k++)await clip(k,()=>0)}catch(e){console.error(e);if($('go').disabled)fail('The trail could not be loaded. Check your connection and reload the page.')}}
+// ---- the bike
+const key={},hold={l:0,r:0,p:0,b:0};let on=false,pos=0,v=0,x=0,psi=0,bar=0,lean=0,crank=0,bump=0,last=0,done=false,noteT=0;
+const map={KeyW:'p',ArrowUp:'p',KeyS:'b',ArrowDown:'b',Space:'b',KeyA:'l',ArrowLeft:'l',KeyD:'r',ArrowRight:'r'};
+addEventListener('keydown',e=>{const k=map[e.code];if(k&&on){key[k]=1;e.preventDefault()}if(e.code==='KeyB'&&on&&!e.repeat)ding();if(e.code==='Enter'&&!on&&!$('go').disabled&&document.activeElement!==$('go'))begin()});
+addEventListener('keyup',e=>{const k=map[e.code];if(k)key[k]=0});addEventListener('blur',()=>{for(const k in key)key[k]=0;for(const k in hold)hold[k]=0});
+for(const[i,k]of[['pl','l'],['pr','r'],['pb','b'],['pp','p']]){const b=$(i),s=n=>e=>{hold[k]=n;b.classList.toggle('held',!!n);if(n)try{b.setPointerCapture(e.pointerId)}catch{}e.preventDefault()};b.addEventListener('pointerdown',s(1));for(const t of['pointerup','pointercancel','lostpointercapture'])b.addEventListener(t,s(0));b.addEventListener('contextmenu',e=>e.preventDefault())}
+const say=(t,s=3.2)=>{$('note').textContent=t;$('note').classList.add('show');noteT=s};
+const at=(A,p)=>{const f=Math.min(R.n-1.001,Math.max(0,p/F)),i=Math.floor(f);return A[i]+(A[i+1]-A[i])*(f-i)};
+const rough=()=>x<-.70||x>.46;
+function ride(dt){const inp=k=>Math.min(1,(key[k]||0)+hold[k]),pedal=inp('p')*(done?0:1),brake=Math.max(inp('b'),done?.55:0),st=inp('r')-inp('l');
+ v+=(pedal*2.5*Math.max(0,1-v/8.6)-(v>.02?.10+.0085*v*v:0)-9.8*at(R.slope,pos)*Math.min(1,v)*.8-brake*4.6)*dt;v=Math.max(0,v);if(rough()&&v>2.4)v-=1.6*dt;
+ const want=st*.34/(1+v*.16);bar+=(want-bar)*Math.min(1,dt*6.5);psi+=(bar*v*.62-at(R.curv,pos)*v*.55-psi*(st?1.0:2.1)-(st?0:x*.05*Math.min(v,4)))*dt;psi=Math.max(-.20,Math.min(.20,psi));x+=Math.sin(psi)*v*dt;
+ const lim=x<0?.86:.62;if(Math.abs(x)>lim){x=lim*Math.sign(x);if(psi*x>0)psi*=.3}if(rough()&&v>2&&noteT<=0&&!done)say('Loose gravel at the edge',1.4);
+ const L=Math.max(-.16,Math.min(.16,-bar*v*.16));lean+=(L-lean)*Math.min(1,dt*4);crank+=(pedal?1:0)*(1.1+v*.55)*dt*2*Math.PI*.55;pos=Math.min(TOTAL,pos+v*dt);
+ if(!done&&pos>TOTAL-9){done=true;say('End of the ride',4)}if(done&&v<.05&&!$('again')){const b=document.createElement('button');b.id='again';b.textContent='Ride it again';b.style.cssText='position:absolute;left:50%;top:44%;transform:translate(-50%,-50%);background:var(--leaf);color:#201500;border-radius:28px;padding:0 30px;min-height:56px;font-size:20px;font-weight:900;pointer-events:auto';b.onclick=()=>{b.remove();pos=v=x=psi=0;done=false;shown.clip=-1};$('hud').append(b);b.focus()}
+ return{pedal,brake}}
+const lead=R.lead||0;
+function drive(c){const V=c.v,f=pos/F-c.first,now=V.currentTime,err=f/R.fps-now;
+ if(Math.abs(err)>.6){V.currentTime=Math.max(0,f/R.fps);c.fresh=true}else{const rate=v/(F*R.fps)+err*5;if(rate<.07){if(!V.paused)V.pause();if(v<.03&&Math.abs(err)>.03&&!V.seeking)V.currentTime=Math.max(0,f/R.fps)}else{const pr=Math.min(4,Math.max(.0625,rate));if(Math.abs(pr/V.playbackRate-1)>.04)V.playbackRate=pr;if(V.paused&&!V.ended)V.play().catch(()=>0)}}
+ if(!V.requestVideoFrameCallback){c.fresh=true;c.time=now}}
+function film(){let k=0;while(k<clips.length-1&&pos/F>=clips[k+1].first+lead)k++;if(clips[k].ready)clips.forEach((o,j)=>{if(j<k||j>k+1)shut(o)});for(const j of[k,k+1])if(clips[j])open_(clips[j])?.catch(()=>0);
+ if(!clips[k].ready){k=Math.max(0,shown.clip);if(!clips[k].ready)return;const e=(clips[k].first+clips[k].frames-3)*F;if(pos>e+6)return;if(pos>e){pos=e;v=0;say('Loading the next stretch',.6)}}
+ // the next piece starts running a little early, so the hand-over is invisible
+ const c=clips[k],n=clips[k+1],V=c.v,early=n&&n.ready&&pos/F>=n.first;clips.forEach(o=>{if(o!==c&&!(early&&o===n)&&o.v&&!o.v.paused)o.v.pause()});drive(c);if(early)drive(n);
+ if((c.fresh||shown.clip!==k)&&V.readyState>=2){gl.bindTexture(gl.TEXTURE_2D,tex);gl.texImage2D(gl.TEXTURE_2D,0,gl.RGB,gl.RGB,gl.UNSIGNED_BYTE,V);c.fresh=false;shown={clip:k,frame:c.first+Math.round(c.time*R.fps-.02)}}}
+let fine=1,slow=0;
+function draw(t,dt,act){if(on&&!document.hidden){slow=slow*.96+dt*.04;if(slow>.027&&fine>.5){fine*=.8;slow=0}}const r=Math.min(devicePixelRatio||1,1.5)*fine,w=Math.round(cv.clientWidth*r),h=Math.round(cv.clientHeight*r);if(cv.width!==w||cv.height!==h){cv.width=w;cv.height=h}
+ if(shown.clip<0)return;const as=w/h,sv=Math.tan(R.fov*Math.PI/360),sh_=sv*16/9;let dv=as<1?.45:.405,dh=dv*as;if(dh>.72){dh=.72;dv=dh/as}
+ const q=calm?0:1,shake=q*Math.min(1,v/5)*(rough()?2.2:1);bump=bump*.8+(Math.random()-.5)*.2*shake;const by=.007*Math.sin(crank)*(act.pedal?1:.2)*q+.010*bump,sw=.012*Math.sin(crank*.5)*(act.pedal?1:.15)*q;
+ gl.viewport(0,0,w,h);gl.clearColor(.1,.08,.05,1);gl.clearDepth(1);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);gl.enable(gl.DEPTH_TEST);gl.disable(gl.BLEND);gl.useProgram(world.p);gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,tex);let u=world.u;gl.uniform1i(u.T,0);gl.uniform2f(u.S,sh_,sv);gl.uniform3f(u.M,x*.62+sw,by,pos);gl.uniform1f(u.E,F);gl.uniform3f(u.A,psi*.85,.014*bump-.004*act.brake*v*q,lean*.8);gl.uniform2f(u.D,dh,dv);gl.uniform1f(u.V,v*(q?.016:.004));gl.uniform1f(u.P,-.07);gl.uniform2f(u.Z,w,h);gl.uniform1f(u.N,t%7);gl.bindVertexArray(vao);for(const k of[1,0]){gl.uniform1f(u.W,k);gl.drawElements(gl.TRIANGLES,NX*NY*6,gl.UNSIGNED_INT,0);if(k){gl.clear(gl.DEPTH_BUFFER_BIT);gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA)}}
+ if(barReady){const B=R.bars,ang=Math.max(-B.max,Math.min(B.max,bar*57.3+sw*60)),f=(ang+B.max)/(2*B.max)*(B.n-1),i=Math.min(B.n-2,Math.floor(f)),cell=j=>[((j%B.cols)*(B.cw+8)+4)/B.w,(Math.floor(j/B.cols)*(B.ch+4)+2)/B.h,B.cw/B.w,B.ch/B.h];const qx=(sh_/dh),sc=Math.min(1,1.42/qx);gl.disable(gl.DEPTH_TEST);gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);gl.useProgram(bars.p);u=bars.u;gl.uniform1i(u.T,0);gl.activeTexture(gl.TEXTURE1);gl.bindTexture(gl.TEXTURE_2D,btex);gl.uniform1i(u.H,1);gl.uniform4f(u.Q,qx*sc,2*B.high*(sv/dv)*sc,as,0);gl.uniform2f(u.B,sw*.5,-.012-by*2-Math.abs(lean)*.12);gl.uniform1f(u.L,-lean*.35);gl.uniform4f(u.G,...cell(i));gl.uniform4f(u.K,...cell(i+1));gl.uniform1f(u.X,f-i);gl.bindVertexArray(bvao);gl.drawArrays(gl.TRIANGLE_STRIP,0,4)}}
+// ---- sound: tyres on gravel, the freewheel, wind and the river on the left
+let ac,S;function noise(n){const b=ac.createBuffer(1,ac.sampleRate*3,ac.sampleRate),d=b.getChannelData(0);let l=0;for(let i=0;i<d.length;i++){const w=Math.random()*2-1;l=n?.97*l+.03*w:0;d[i]=n?l*7:w*(Math.random()<.18?1:.35)}const s=ac.createBufferSource();s.buffer=b;s.loop=true;s.start(0,Math.random()*2);return s}
+// single stones popping under the tyre
+function crunch(){const b=ac.createBuffer(1,ac.sampleRate*4,ac.sampleRate),d=b.getChannelData(0),sr=ac.sampleRate;for(let k=0;k<520;k++){let i=Math.floor(Math.random()*(d.length-900)),a=.25+.75*Math.random()**3,f=1400+Math.random()*4200,q=60+Math.random()*160;for(let j=0;j<700;j++)d[i+j]+=a*Math.exp(-j/q)*Math.sin(6.283*f*j/sr+k)*(.6+.8*Math.random())}const s=ac.createBufferSource();s.buffer=b;s.loop=true;s.start(0,Math.random()*3);return s}
+function sounds(){try{ac=new(window.AudioContext||webkitAudioContext)();const main=ac.createGain();main.gain.value=.9;const cp=ac.createDynamicsCompressor();cp.threshold.value=-16;cp.ratio.value=5;cp.attack.value=.004;cp.release.value=.2;main.connect(cp);cp.connect(ac.destination);const ch=(src,type,f,q,pan)=>{const g=ac.createGain(),b=ac.createBiquadFilter();g.gain.value=0;b.type=type;b.frequency.value=f;b.Q.value=q;src.connect(b);b.connect(g);if(pan&&ac.createStereoPanner){const p=ac.createStereoPanner();p.pan.value=pan;g.connect(p);p.connect(main)}else g.connect(main);return{g:g.gain,f:b.frequency}};
+ S={main,gravel:ch(noise(0),'bandpass',1500,.6),grit:ch(crunch(),'highpass',1500,.4),low:ch(noise(1),'lowpass',240,.4),wind:ch(noise(1),'bandpass',520,.35),river:ch(noise(0),'lowpass',1300,.2,-.65),click:0}}catch{S=null}}
+function ding(){if(!S)return;const t=ac.currentTime;for(const[k,w]of[[0,1],[.16,.8]])for(const[f,a]of[[2093,.16],[4720,.06],[6270,.03]]){const o=ac.createOscillator(),g=ac.createGain();o.frequency.value=f;g.gain.setValueAtTime(a*w,t+k);g.gain.exponentialRampToValueAtTime(.0004,t+k+1.5);o.connect(g);g.connect(S.main);o.start(t+k);o.stop(t+k+1.6)}}
+function hear(dt,act){if(!S)return;const t=ac.currentTime,e=rough()?1.7:1,s=(p,a)=>p.setTargetAtTime(a,t,.09);s(S.gravel.g,.085*Math.pow(v,.75)*e);s(S.gravel.f,900+v*170);s(S.grit.g,.036*Math.pow(v,.8)*e);s(S.low.g,.018*Math.pow(v,.8)*e);s(S.wind.g,.004+.0011*v*v);s(S.river.g,.17*Math.max(.10,Math.min(1,(R.river??150)-pos>0?1:1-(pos-(R.river??150))/60)));
+ if(v>.6&&!act.pedal){S.click+=v*dt*8.5;while(S.click>1){S.click-=1;const o=ac.createOscillator(),g=ac.createGain();o.type='square';o.frequency.value=3300+Math.random()*500;g.gain.setValueAtTime(.030,t);g.gain.exponentialRampToValueAtTime(.0002,t+.012);o.connect(g);g.connect(S.main);o.start(t);o.stop(t+.014)}}}
+$('sound').onclick=e=>{if(!S)return;const m=S.main.gain.value>.01;S.main.gain.value=m?0:.8;e.target.textContent=m?'Sound off':'Sound on'};$('bell').onclick=ding;
+$('full').onclick=()=>{const d=document.documentElement;document.fullscreenElement?document.exitFullscreen():(d.requestFullscreen||d.webkitRequestFullscreen||(()=>0)).call(d)?.catch?.(()=>0)};if(!document.documentElement.requestFullscreen&&!document.documentElement.webkitRequestFullscreen)$('full').remove();
+function begin(){on=true;root.classList.add('on');$('go').blur();sounds();for(const c of clips)if(c.v)c.v.play().then(()=>c.v.pause()).catch(()=>0);say(touch?'Hold Pedal to ride':'Hold W or ↑ to pedal',4)}
+$('go').onclick=begin;document.addEventListener('visibilitychange',()=>{if(ac)document.hidden?ac.suspend():ac.resume()});
+function loop(t){requestAnimationFrame(loop);const dt=Math.min(.3,(t-last)/1000||.016);last=t;if(!clips.length||(!clips[0].ready&&shown.clip<0&&!on)||lost)return;let act={pedal:0,brake:0};if(on){const n=Math.ceil(dt/.034);for(let i=0;i<n;i++)act=ride(dt/n)}film();draw(t/1000,dt,act);if(on){hear(dt,act);$('mph').textContent=Math.round(v*2.237);$('way').firstElementChild.style.width=100*pos/TOTAL+'%'}if(noteT>0&&(noteT-=dt)<=0)$('note').classList.remove('show')}
+window.RIDE={get loaded(){return clips.filter(c=>c.url).length},get s(){return{pos,v,x,psi,bar,frame:shown.frame,clip:shown.clip}},set(p,o={}){pos=p;v=o.v??0;x=o.x??0;psi=o.psi??0;bar=o.bar??0},key};
+if(gl){load();requestAnimationFrame(loop)}
+}
+</script>
+</body>
+</html>

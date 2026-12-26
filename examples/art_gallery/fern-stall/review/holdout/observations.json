@@ -1,0 +1,6 @@
+{
+  "origin":"Second authored Flint render staged from the original prop positions. Bounds marked on the aisle image, independently of the reconstructed layout.",
+  "image":"aisle.webp","camera":{"eye":[7.9,2.05,-0.85],"target":[5.1,1.45,-3.65]},
+  "minIoU":0.85,"maxCentreErrorPx":4,
+  "objects":[{"id":"crate-2","boundsPx":[475,281,574,348]},{"id":"lantern-2","boundsPx":[348,95,394,182]},{"id":"herbarium-stock","boundsPx":[365,282,444,388]}]
+}

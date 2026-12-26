@@ -87,6 +87,7 @@ from flint.studio.agent_panel import (
     PANEL_ACT_APPROVE,
     PANEL_ACT_RUN_PROMPT,
     PANEL_ACT_SELECT_OR_SPAWN_ROLE,
+    PANEL_ACT_STEER,
 )
 from flint.studio.agent_theatre_3d import (
     emit_agent_viewport_3d_overlays,
@@ -670,7 +671,7 @@ def test_devtools_harvest_and_code_drawer() raises:
     assert_true(ddoc.reject_hunk(1))
     assert_equal(ddoc.pending_count(), 0)
     var mat = ddoc.materialized_text()
-    assert_true(mat.find("9.5") >= 0 and mat.find("8.0") >= 0 and mat.find("12.0") < 0)
+    assert_true(mat.find("9.5").or_else(-1) >= 0 and mat.find("8.0").or_else(-1) >= 0 and mat.find("12.0").or_else(-1) < 0)
 
     # C. ProblemStore + parse_compiler_output
     var raw_err = String("src/gameplay.mojo:14:9: error: use of unknown declaration 'vel'\nsrc/gameplay.mojo:20:5: warning: unused variable 'tmp'\n")
@@ -686,13 +687,13 @@ def test_devtools_harvest_and_code_drawer() raises:
     acp.start_headless(cwd=".", now_sec=1.0)
     assert_equal(acp.state, ACP_STARTING)
     var out0 = acp.take_outbound_log()
-    assert_true(len(out0) >= 1 and out0[0].find("initialize") >= 0)
+    assert_true(len(out0) >= 1 and out0[0].find("initialize").or_else(-1) >= 0)
 
     # Respond to initialize (id=1), then session/new (id=2), then thought + plan + prompt done (id=3)
     acp.feed_bytes(_str_to_bytes('{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\n'))
     acp.pump(now_sec=1.1)
     var out1 = acp.take_outbound_log()
-    assert_true(len(out1) >= 1 and out1[0].find("session/new") >= 0)
+    assert_true(len(out1) >= 1 and out1[0].find("session/new").or_else(-1) >= 0)
 
     acp.feed_bytes(_str_to_bytes('{"jsonrpc":"2.0","id":2,"result":{"sessionId":"sess-det-1"}}\n'))
     acp.pump(now_sec=1.2)
@@ -700,7 +701,7 @@ def test_devtools_harvest_and_code_drawer() raises:
 
     assert_true(acp.send_prompt("Spawn a torch", now_sec=1.3))
     var out2 = acp.take_outbound_log()
-    assert_true(len(out2) >= 1 and out2[0].find("session/prompt") >= 0)
+    assert_true(len(out2) >= 1 and out2[0].find("session/prompt").or_else(-1) >= 0)
 
     acp.feed_bytes(_str_to_bytes(
         '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-det-1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Checking lighting"}}}}\n'
@@ -785,9 +786,9 @@ def test_mcp_v2_hooks_gate_and_new_tools() raises:
 
     # Verify tools/list advertises the 3 new tools
     var list_resp = mcp.handle_jsonrpc('{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}', studio, assets, pool)
-    assert_true(list_resp.find("code.build_hot_reload") >= 0)
-    assert_true(list_resp.find("code.diagnostics") >= 0)
-    assert_true(list_resp.find("nav.bake") >= 0)
+    assert_true(list_resp.find("code.build_hot_reload").or_else(-1) >= 0)
+    assert_true(list_resp.find("code.diagnostics").or_else(-1) >= 0)
+    assert_true(list_resp.find("nav.bake").or_else(-1) >= 0)
 
     # Seed a diagnostic & query code.diagnostics (non-mutating)
     var seed_d = parse_compiler_output("src/hero.mojo:7:3: error: bad call\n", source=DIAG_SRC_BUILD)
@@ -796,7 +797,7 @@ def test_mcp_v2_hooks_gate_and_new_tools() raises:
         '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"code.diagnostics","arguments":{"max_items":10}}}',
         studio, assets, pool,
     )
-    assert_true(diag_resp.find("hero.mojo") >= 0)
+    assert_true(diag_resp.find("hero.mojo").or_else(-1) >= 0)
 
     # Enable MCP_GATE_MUTATING: nav.bake must be blocked until allow_tool_once
     mcp.set_gate_mode(MCP_GATE_MUTATING)
@@ -805,7 +806,7 @@ def test_mcp_v2_hooks_gate_and_new_tools() raises:
         '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"nav.bake","arguments":{}}}',
         studio, assets, pool,
     )
-    assert_true(nav_blocked.find("approval") >= 0 or nav_blocked.find("blocked") >= 0 or nav_blocked.find("error") >= 0)
+    assert_true(nav_blocked.find("approval").or_else(-1) >= 0 or nav_blocked.find("blocked").or_else(-1) >= 0 or nav_blocked.find("error").or_else(-1) >= 0)
     var evs_blocked = mcp.take_tool_events()
     assert_equal(len(evs_blocked), 1)
     assert_equal(evs_blocked[0].tool_name, "nav.bake")
@@ -817,7 +818,7 @@ def test_mcp_v2_hooks_gate_and_new_tools() raises:
         '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"nav.bake","arguments":{}}}',
         studio, assets, pool,
     )
-    assert_true(nav_ok.find("polygon_count") >= 0)
+    assert_true(nav_ok.find("polygon_count").or_else(-1) >= 0)
     var evs_ok = mcp.take_tool_events()
     assert_equal(len(evs_ok), 1)
     assert_true(evs_ok[0].ok and (not evs_ok[0].blocked_by_gate))
@@ -853,7 +854,10 @@ def test_mcp_v2_hooks_gate_and_new_tools() raises:
     cleanup.append("--")
     cleanup.append(project)
     assert_equal(run_process_redirected(cleanup), 0)
-    assert_true(built.find('"compiled":true') >= 0 and built.find('"reloaded":true') >= 0, built)
+    # MCP v2 returns the tool result as JSON text inside `content`, so its quotes arrive escaped.
+    var compiled = built.find('"compiled":true').or_else(-1) >= 0 or built.find('\\"compiled\\":true').or_else(-1) >= 0
+    var reloaded = built.find('"reloaded":true').or_else(-1) >= 0 or built.find('\\"reloaded\\":true').or_else(-1) >= 0
+    assert_true(compiled and reloaded, built)
 
     assets.close()
     studio.shutdown()
@@ -957,9 +961,10 @@ def test_agent_bus_theatre_3d_and_panel() raises:
     _ = panel.render_and_update(dl_p, bus, theme, 0, font, 0.0, 0.0, 360.0, 680.0, inp_p, Float32(1.0 / 60.0), Float32(1.0))
     assert_true(dl_p.count() > 20)
 
-    # Click through panel coordinates to verify role selection & Approve while approval is pending
+    # Click through panel coordinates to verify role selection, Approve, and Steer while busy
     var saw_role = False
     var saw_approve = False
+    var saw_steer = False
     for py in range(12, 460, 10):
         for px in range(12, 348, 18):
             var dl_c = UiDrawList()
@@ -974,12 +979,15 @@ def test_agent_bus_theatre_3d_and_panel() raises:
                     saw_role = True
                 elif k == PANEL_ACT_APPROVE:
                     saw_approve = True
-    assert_true(saw_role and saw_approve)
+                elif k == PANEL_ACT_STEER:
+                    saw_steer = True
+    assert_true(saw_role and saw_approve and saw_steer)
     var res_ap = bus.resolve_approval(appr_id, True)
     assert_true(res_ap[0] and bus.pending_approval_count() == 0)
 
     # End turn so session is idle, then verify Run prompt button emits PANEL_ACT_RUN_PROMPT
     bus.end_turn(aid, "end_turn", now_sec=1.5)
+    panel.set_prompt_text("Light the courtyard")
     var saw_run = False
     for py in range(100, 220, 8):
         for px in range(250, 355, 10):

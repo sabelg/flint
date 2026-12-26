@@ -1,0 +1,14 @@
+{
+  "hdri": "examples/prisma/studio.hdr",
+  "rotation": 43, "gain": 0.93, "floor":[0.345,0.35,0.364], "floor_rough":0.48, "ev":-0.94,
+  "floor_radius": 385, "sweep": {"angle":29,"start":270,"radius":250},
+  "f_stop": 24, "denoise":true, "bounces":9,
+  "lights": [
+    {"pos":[-430,440,280],"target":[0,130,0],"size":[320,510],"radiance":[4.5,4.3,4]},
+    {"pos":[340,270,-310],"target":[0,135,0],"size":[155,480],"radiance":[3.3,3.45,3.6]}
+  ],
+  "textures": {
+    "chrome":{"pattern":"brushed"},"brass":{"pattern":"brushed"},"brush":{"pattern":"brushed"},
+    "walnut":{"pattern":"wood"},"porcelain":{"pattern":"glaze"},"enamel":{"pattern":"glaze"}
+  }
+}

@@ -59,7 +59,7 @@ from flint.render.aaa_gi_svgf import (
 from flint.render.aaa_post_tsr import (
     AAA_DISPLAY_LINEAR_SRGB,
     aaa_display_tonemap_shader,
-    aaa_tsr_v3_resolve_shader,
+    aaa_tsr_v4_image_resolve_shader,
 )
 from flint.render.aaa_render_graph import (
     AaaRenderGraph,
@@ -71,7 +71,7 @@ from flint.render.aaa_render_graph import (
     RgResourceAccess,
 )
 from flint.render.aaa_renderer import FlintAaaVulkanRenderer
-from flint.render.aaa_skinning_rt import AAA_SKIN_PREV_POS_BASE, DualQuat
+from flint.render.aaa_skinning_rt import DualQuat
 from flint.render.aaa_visbuffer import (
     AAA_MAX_PACKED_INSTANCES,
     hiz_depth_downsample_shader,
@@ -403,7 +403,7 @@ def test_t5_ui_overlay_shader_and_glyph_render(mut ctx: TestContext) raises:
         "aaa_deferred_shade_class_shader validates",
     )
     ctx.assert_true(validate_spirv_module(aaa_shade_sky_shader()).valid, "aaa_shade_sky_shader validates")
-    ctx.assert_true(validate_spirv_module(aaa_tsr_v3_resolve_shader()).valid, "aaa_tsr_v3_resolve_shader validates")
+    ctx.assert_true(validate_spirv_module(aaa_tsr_v4_image_resolve_shader()).valid, "aaa_tsr_v4_image_resolve_shader validates")
     ctx.assert_true(validate_spirv_module(aaa_display_tonemap_shader()).valid, "aaa_display_tonemap_shader validates")
     ctx.assert_true(validate_spirv_module(froxel_inject_and_reproject_shader()).valid, "froxel_inject_and_reproject_shader validates")
     ctx.assert_true(validate_spirv_module(froxel_raymarch_integrate_shader()).valid, "froxel_raymarch_integrate_shader validates")
@@ -517,7 +517,7 @@ def test_t5_skinned_prev_pos_offset(mut ctx: TestContext) raises:
     var sk_entry = ren.add_skinned_mesh(sk_m, j_pack, j_w, 0)
 
     # Read back DEVICE_LOCAL buf_skinning via HOST_CACHED staging copy (zero raw .cpu_address dereference!)
-    var skin_off_bytes = (AAA_SKIN_PREV_POS_BASE + sk_entry.skin_bind_first_slot * 3) * 4
+    var skin_off_bytes = (ren.skin_layout.prev_pos_base + sk_entry.skin_bind_first_slot * 3) * 4
     var skin_floats = _readback_dev_floats(ren, 0, skin_off_bytes, 4)
     var at_bind0_x = skin_floats[0]
 
@@ -600,17 +600,61 @@ def test_t5_restir_rand1_and_vsm_oversubscription(mut ctx: TestContext) raises:
 
 def run_all(mut ctx: TestContext) raises:
     ctx.start_suite("T5_Render_Assets")
-    try: test_t5_cooked_model_preserves_extensions(ctx); ctx.record_pass("test_t5_cooked_model_preserves_extensions") except e: ctx.record_fail("test_t5_cooked_model_preserves_extensions", String(e))
-    try: test_t5_glb_writer_roundtrips_extensions(ctx); ctx.record_pass("test_t5_glb_writer_roundtrips_extensions") except e: ctx.record_fail("test_t5_glb_writer_roundtrips_extensions", String(e))
-    try: test_t5_glb_unaligned_accessor_and_extensions(ctx); ctx.record_pass("test_t5_glb_unaligned_accessor_and_extensions") except e: ctx.record_fail("test_t5_glb_unaligned_accessor_and_extensions", String(e))
-    try: test_t5_vfs_mmap_alignment_and_corrupt_reject(ctx); ctx.record_pass("test_t5_vfs_mmap_alignment_and_corrupt_reject") except e: ctx.record_fail("test_t5_vfs_mmap_alignment_and_corrupt_reject", String(e))
-    try: test_t5_qem_preserves_extensions_and_bc_non4x4(ctx); ctx.record_pass("test_t5_qem_preserves_extensions_and_bc_non4x4") except e: ctx.record_fail("test_t5_qem_preserves_extensions_and_bc_non4x4", String(e))
-    try: test_t5_ui_overlay_shader_and_glyph_render(ctx); ctx.record_pass("test_t5_ui_overlay_shader_and_glyph_render") except e: ctx.record_fail("test_t5_ui_overlay_shader_and_glyph_render", String(e))
-    try: test_t5_ui_scratch_overflow_guard(ctx); ctx.record_pass("test_t5_ui_scratch_overflow_guard") except e: ctx.record_fail("test_t5_ui_scratch_overflow_guard", String(e))
-    try: test_t5_renderer_1024_instances_and_materials(ctx); ctx.record_pass("test_t5_renderer_1024_instances_and_materials") except e: ctx.record_fail("test_t5_renderer_1024_instances_and_materials", String(e))
-    try: test_t5_skinned_prev_pos_offset(ctx); ctx.record_pass("test_t5_skinned_prev_pos_offset") except e: ctx.record_fail("test_t5_skinned_prev_pos_offset", String(e))
-    try: test_t5_render_graph_budget_and_multireader_barriers(ctx); ctx.record_pass("test_t5_render_graph_budget_and_multireader_barriers") except e: ctx.record_fail("test_t5_render_graph_budget_and_multireader_barriers", String(e))
-    try: test_t5_restir_rand1_and_vsm_oversubscription(ctx); ctx.record_pass("test_t5_restir_rand1_and_vsm_oversubscription") except e: ctx.record_fail("test_t5_restir_rand1_and_vsm_oversubscription", String(e))
+    try:
+        test_t5_cooked_model_preserves_extensions(ctx)
+        ctx.record_pass("test_t5_cooked_model_preserves_extensions")
+    except e:
+        ctx.record_fail("test_t5_cooked_model_preserves_extensions", String(e))
+    try:
+        test_t5_glb_writer_roundtrips_extensions(ctx)
+        ctx.record_pass("test_t5_glb_writer_roundtrips_extensions")
+    except e:
+        ctx.record_fail("test_t5_glb_writer_roundtrips_extensions", String(e))
+    try:
+        test_t5_glb_unaligned_accessor_and_extensions(ctx)
+        ctx.record_pass("test_t5_glb_unaligned_accessor_and_extensions")
+    except e:
+        ctx.record_fail("test_t5_glb_unaligned_accessor_and_extensions", String(e))
+    try:
+        test_t5_vfs_mmap_alignment_and_corrupt_reject(ctx)
+        ctx.record_pass("test_t5_vfs_mmap_alignment_and_corrupt_reject")
+    except e:
+        ctx.record_fail("test_t5_vfs_mmap_alignment_and_corrupt_reject", String(e))
+    try:
+        test_t5_qem_preserves_extensions_and_bc_non4x4(ctx)
+        ctx.record_pass("test_t5_qem_preserves_extensions_and_bc_non4x4")
+    except e:
+        ctx.record_fail("test_t5_qem_preserves_extensions_and_bc_non4x4", String(e))
+    try:
+        test_t5_ui_overlay_shader_and_glyph_render(ctx)
+        ctx.record_pass("test_t5_ui_overlay_shader_and_glyph_render")
+    except e:
+        ctx.record_fail("test_t5_ui_overlay_shader_and_glyph_render", String(e))
+    try:
+        test_t5_ui_scratch_overflow_guard(ctx)
+        ctx.record_pass("test_t5_ui_scratch_overflow_guard")
+    except e:
+        ctx.record_fail("test_t5_ui_scratch_overflow_guard", String(e))
+    try:
+        test_t5_renderer_1024_instances_and_materials(ctx)
+        ctx.record_pass("test_t5_renderer_1024_instances_and_materials")
+    except e:
+        ctx.record_fail("test_t5_renderer_1024_instances_and_materials", String(e))
+    try:
+        test_t5_skinned_prev_pos_offset(ctx)
+        ctx.record_pass("test_t5_skinned_prev_pos_offset")
+    except e:
+        ctx.record_fail("test_t5_skinned_prev_pos_offset", String(e))
+    try:
+        test_t5_render_graph_budget_and_multireader_barriers(ctx)
+        ctx.record_pass("test_t5_render_graph_budget_and_multireader_barriers")
+    except e:
+        ctx.record_fail("test_t5_render_graph_budget_and_multireader_barriers", String(e))
+    try:
+        test_t5_restir_rand1_and_vsm_oversubscription(ctx)
+        ctx.record_pass("test_t5_restir_rand1_and_vsm_oversubscription")
+    except e:
+        ctx.record_fail("test_t5_restir_rand1_and_vsm_oversubscription", String(e))
 
 
 def main() raises:

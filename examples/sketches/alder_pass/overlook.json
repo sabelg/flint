@@ -1,0 +1,14 @@
+{
+  "scene": "overlook.glb",
+  "sequence": "overlook.flseq",
+  "width": 1920,
+  "height": 1080,
+  "mood": "overcast_studio",
+  "exposure": 1.88,
+  "sun": [
+    -68,
+    28,
+    3.8
+  ],
+  "environment": "../three_rivers/materials/river-light.hdr"
+}

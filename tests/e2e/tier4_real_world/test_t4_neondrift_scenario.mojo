@@ -103,7 +103,11 @@ def test_t4_neondrift_full_race_slice(mut ctx: TestContext) raises:
     _ = app.world.insert[LocalTransform](road_e, LocalTransform(Vec3(0.0, -0.5, 0.0)))
     _ = app.world.insert[GlobalTransform](road_e, GlobalTransform())
     _ = app.world.insert[PrevGlobalTransform](road_e, PrevGlobalTransform())
-    _ = app.world.insert[RigidBodyComponent](road_e, RigidBodyComponent.static_body())
+    # The 180-tick course is calibrated at unit road grip. The wheel solver
+    # now reads this coefficient from the surface hit by each suspension ray.
+    var road_body = RigidBodyComponent.static_body()
+    road_body.friction = 1.0
+    _ = app.world.insert[RigidBodyComponent](road_e, road_body)
     _ = app.world.insert[ColliderComponent](road_e, ColliderComponent.box(Vec3(40.0, 0.5, 200.0)))
     _ = app.world.insert[MeshRendererComponent](road_e, MeshRendererComponent(mesh_road, mat_asphalt))
 
@@ -272,7 +276,11 @@ def test_t4_neondrift_full_race_slice(mut ctx: TestContext) raises:
 
 def run_all(mut ctx: TestContext) raises:
     ctx.start_suite("T4_RealWorld_NeonDrift")
-    try: test_t4_neondrift_full_race_slice(ctx); ctx.record_pass("test_t4_neondrift_full_race_slice") except e: ctx.record_fail("test_t4_neondrift_full_race_slice", String(e))
+    try:
+        test_t4_neondrift_full_race_slice(ctx)
+        ctx.record_pass("test_t4_neondrift_full_race_slice")
+    except e:
+        ctx.record_fail("test_t4_neondrift_full_race_slice", String(e))
 
 
 def main() raises:

@@ -1,0 +1,81 @@
+{
+  "units": "metres",
+  "origin": "floor; Y up; pivots at base centres",
+  "scale_assumption": "Seated plush height 0.32 m; all dimensions are estimates",
+  "source": "Meta SAM 3D Objects notebook, shutterstock_stylish_kidsroom_1640806567",
+  "horizontal_fov_estimate_deg": 46.81,
+  "props": [
+    {
+      "id": "chair",
+      "source_mask": 13,
+      "near": "chair.glb",
+      "far": "chair-lod1.glb",
+      "position_m": [
+        -0.82436,
+        0.0,
+        0.09902
+      ],
+      "size_m": [
+        0.835515,
+        0.72,
+        0.70106
+      ],
+      "support": "floor",
+      "lod_distance_m": 2.6
+    },
+    {
+      "id": "plush",
+      "source_mask": 14,
+      "near": "plush.glb",
+      "far": "plush-lod1.glb",
+      "position_m": [
+        -0.66993,
+        0.37872,
+        0.11902
+      ],
+      "size_m": [
+        0.271408,
+        0.32,
+        0.217384
+      ],
+      "support": "chair",
+      "lod_distance_m": 1.7
+    },
+    {
+      "id": "table",
+      "source_mask": 20,
+      "near": "table.glb",
+      "far": "table-lod1.glb",
+      "position_m": [
+        0.08038,
+        0.0,
+        -0.22194
+      ],
+      "size_m": [
+        0.626754,
+        0.46,
+        0.559022
+      ],
+      "support": "floor",
+      "lod_distance_m": 2.4
+    },
+    {
+      "id": "plant",
+      "source_mask": 12,
+      "near": "plant.glb",
+      "far": "plant-lod1.glb",
+      "position_m": [
+        0.00616,
+        0.45894,
+        -0.21194
+      ],
+      "size_m": [
+        0.233529,
+        0.29,
+        0.222843
+      ],
+      "support": "table",
+      "lod_distance_m": 1.6
+    }
+  ]
+}

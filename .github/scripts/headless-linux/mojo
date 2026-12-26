@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+
+# Lavapipe renders the Vulkan frame. Mojo still needs a concrete architecture
+# for embedded MAX kernels even when the test does not execute those kernels.
+if [ "${1:-}" = build ]; then
+    shift
+    exec "$MOJO_PREFIX/bin/mojo" build --target-accelerator sm_80 "$@"
+fi
+exec "$MOJO_PREFIX/bin/mojo" "$@"

@@ -1,0 +1,373 @@
+"""Resident BF16 denoiser projections on a MAX device, delegated onto `Gen3dGpuRuntime` & `flint.ml.gen3d_gpu`."""
+from std.math import exp, tanh
+from std.ffi import external_call
+from std.memory import bitcast
+from max.gpu.host import DeviceBuffer, DeviceContext, HostBuffer
+from flint.platform.max_context import open_max_context
+from flint.ml.gen3d_gpu import (
+    Gen3dGpuRuntime,
+    _g3d_adapter_merge_bf16_kernel,
+    _g3d_euler_cfg_step_bf16_kernel,
+    _project_tiled,
+)
+from flint.ml.gpu import TC_ACT_GELU, TC_ACT_NONE, TC_ACT_SILU
+from flint.ml.tensor import Tensor, dequantize_matmul_cpu
+from flint.ml.safetensors import SafeTensorWeights
+
+comptime ACT_NONE: Int = 0
+comptime ACT_GELU: Int = 1
+comptime ACT_SILU: Int = 2
+
+
+@fieldwise_init
+struct ResidentBlockSpec(Copyable, Movable):
+    """One linear/activation/residual stage executed strictly on-device without host sync."""
+    var key: String
+    var out_cols: Int
+    var act_kind: Int
+    var residual: Bool
+
+
+@fieldwise_init
+struct ResidentRunStats(Copyable, Movable):
+    var blocks_executed: Int
+    var host_uploads: Int
+    var host_downloads: Int
+    var host_syncs: Int
+    var used_gpu: Bool
+
+
+struct UltraTexGpu(Movable):
+    var ctx: DeviceContext[]
+    var rt: Gen3dGpuRuntime
+    var weights: List[DeviceBuffer[DType.bfloat16]]
+    var names: Dict[String, Int]
+
+    var host_input: HostBuffer[DType.bfloat16]
+    var host_output: HostBuffer[DType.float32]
+    var input: DeviceBuffer[DType.bfloat16]
+    var output: DeviceBuffer[DType.float32]
+    var input_capacity: Int
+    var output_capacity: Int
+
+    def __init__(out self) raises:
+        self = Self(open_max_context())
+
+    def __init__(out self, ctx: DeviceContext[]) raises:
+        self.ctx = ctx
+        self.rt = Gen3dGpuRuntime.from_context(ctx, use_tensor_cores=True)
+        self.weights = List[DeviceBuffer[DType.bfloat16]]()
+        self.names = Dict[String, Int]()
+        self.input_capacity = 1
+        self.output_capacity = 1
+        self.host_input = self.ctx.enqueue_create_host_buffer[DType.bfloat16](1)
+        self.host_output = self.ctx.enqueue_create_host_buffer[DType.float32](1)
+        self.input = self.ctx.enqueue_create_buffer[DType.bfloat16](1)
+        self.output = self.ctx.enqueue_create_buffer[DType.float32](1)
+
+    def _reserve(mut self, input_size: Int, output_size: Int) raises:
+        if input_size > self.input_capacity:
+            self.input_capacity = input_size
+            self.host_input = self.ctx.enqueue_create_host_buffer[
+                DType.bfloat16
+            ](input_size)
+            self.input = self.ctx.enqueue_create_buffer[DType.bfloat16](
+                input_size
+            )
+        if output_size > self.output_capacity:
+            self.output_capacity = output_size
+            self.host_output = self.ctx.enqueue_create_host_buffer[
+                DType.float32
+            ](output_size)
+            self.output = self.ctx.enqueue_create_buffer[DType.float32](
+                output_size
+            )
+
+    def weight_id(
+        mut self, weights: SafeTensorWeights, key: String, co: Int, k: Int
+    ) raises -> Int:
+        var id = self.names.get(key, -1)
+        if id < 0:
+            var offset, dtype = weights.storage(key + ".weight", [co, k])
+            var buffer = self.ctx.enqueue_create_buffer[DType.bfloat16](co * k)
+            var host = self.ctx.enqueue_create_host_buffer[DType.bfloat16](
+                co * k
+            )
+            if dtype == "BF16":
+                _ = external_call["memcpy", Int](
+                    Int(host.unsafe_ptr()),
+                    weights.address() + offset,
+                    2 * co * k,
+                )
+            else:
+                var w = weights.tensor(key + ".weight", [co, k])
+                for i in range(len(w.f)):
+                    host[i] = BFloat16(w.f[i])
+            self.ctx.enqueue_copy(buffer, host)
+            self.ctx.synchronize()
+            id = len(self.weights)
+            self.weights.append(buffer^)
+            self.names[key] = id
+        return id
+
+    def _adapter_matrix(self, x: Tensor) raises -> DeviceBuffer[DType.float32]:
+        var buf = self.ctx.enqueue_create_buffer[DType.float32](len(x.f))
+        with buf.map_to_host() as host:
+            for i in range(len(x.f)):
+                var bits = bitcast[DType.uint32](x.f[i])
+                host[i] = bitcast[DType.float32](
+                    (bits + 4095 + ((bits >> 13) & 1)) & 0xFFFFE000
+                )
+        return buf^
+
+    def adapted_weight_id(
+        mut self,
+        base: SafeTensorWeights,
+        adapter: SafeTensorWeights,
+        key: String,
+        co: Int,
+        k: Int,
+        rank: Int,
+    ) raises -> Int:
+        var existing = self.names.get(key, -1)
+        if existing >= 0:
+            return existing
+        var prefix = "base_model.model." + key + ".lora_"
+        var down = self._adapter_matrix(
+            adapter.tensor(prefix + "A.default.weight", [rank, k])
+        )
+        var up = self._adapter_matrix(
+            adapter.tensor(prefix + "B.default.weight", [co, rank])
+        )
+        var id = self.weight_id(base, key, co, k)
+        self.ctx.enqueue_function[_g3d_adapter_merge_bf16_kernel](
+            down.unsafe_ptr(),
+            up.unsafe_ptr(),
+            self.weights[id].unsafe_ptr(),
+            Int32(co),
+            Int32(k),
+            Int32(rank),
+            grid_dim=(co * k + 127) // 128,
+            block_dim=128,
+        )
+        return id
+
+    def linear(
+        mut self, weights: SafeTensorWeights, x: Tensor, key: String, co: Int
+    ) raises -> Tensor:
+        var k = x.shape[1]
+        var rows = x.shape[0]
+        var id = self.weight_id(weights, key, co, k)
+        var result = Tensor.zeros([rows, co])
+        # Keep temporary device activation memory bounded even for 2K view grids.
+        var batch = min(rows, 512)
+        self._reserve(batch * k, batch * co)
+        for first in range(0, rows, batch):
+            var nrows = min(batch, rows - first)
+            for i in range(nrows * k):
+                self.host_input[i] = BFloat16(x.f[first * k + i])
+            self.ctx.enqueue_copy(
+                self.input.create_sub_buffer[DType.bfloat16](0, nrows * k),
+                self.host_input.create_sub_buffer[DType.bfloat16](0, nrows * k),
+            )
+            if (
+                co % 32 == 0
+                and k % 32 == 0
+                and nrows >= 32
+            ):
+                self.ctx.enqueue_function[_project_tiled[DType.float32]](
+                    self.input.unsafe_ptr(),
+                    self.weights[id].unsafe_ptr(),
+                    self.output.unsafe_ptr(),
+                    Int32(nrows),
+                    Int32(k),
+                    Int32(co),
+                    grid_dim=((co + 63) // 64, (nrows + 63) // 64),
+                    block_dim=128,
+                )
+            else:
+                self.rt.bf16_linear_ptr_dev(
+                    Int(self.input.unsafe_ptr()),
+                    Int(self.weights[id].unsafe_ptr()),
+                    Int(self.output.unsafe_ptr()),
+                    nrows,
+                    k,
+                    co,
+                    dst_f32=True,
+                )
+            self.ctx.enqueue_copy(
+                self.host_output.create_sub_buffer[DType.float32](
+                    0, nrows * co
+                ),
+                self.output.create_sub_buffer[DType.float32](0, nrows * co),
+            )
+            self.ctx.synchronize()
+            _ = external_call["memcpy", Int](
+                result.fptr() + first * co * 4,
+                Int(self.host_output.unsafe_ptr()),
+                nrows * co * 4,
+            )
+        return result^
+
+    def _launch_bf16_proj(
+        mut self,
+        src_dev: DeviceBuffer[DType.bfloat16],
+        w_id: Int,
+        dst_dev: DeviceBuffer[DType.bfloat16],
+        rows: Int,
+        k: Int,
+        co: Int,
+    ) raises:
+        """Device-to-device BF16 projection with zero host copies or synchronization."""
+        if (
+            co % 32 == 0
+            and k % 32 == 0
+            and rows >= 32
+        ):
+            self.ctx.enqueue_function[_project_tiled[DType.bfloat16]](
+                src_dev.unsafe_ptr(),
+                self.weights[w_id].unsafe_ptr(),
+                dst_dev.unsafe_ptr(),
+                Int32(rows),
+                Int32(k),
+                Int32(co),
+                grid_dim=((co + 63) // 64, (rows + 63) // 64),
+                block_dim=128,
+            )
+        else:
+            self.rt.bf16_linear_ptr_dev(
+                Int(src_dev.unsafe_ptr()),
+                Int(self.weights[w_id].unsafe_ptr()),
+                Int(dst_dev.unsafe_ptr()),
+                rows,
+                k,
+                co,
+                dst_f32=False,
+            )
+
+    def run_blocks_resident(
+        mut self,
+        weights: SafeTensorWeights,
+        x: Tensor,
+        specs: List[ResidentBlockSpec],
+    ) raises -> Tuple[Tensor, ResidentRunStats]:
+        """Execute a chain of BF16 linear+activation+residual blocks strictly GPU-resident.
+
+        Uploads `x` once, ping-pongs device BF16 buffers across all blocks with ZERO per-block
+        host copies or `ctx.synchronize()` calls, and downloads the final activation once.
+        """
+        var rows = x.shape[0]
+        var cur_cols = x.shape[1]
+        if len(specs) == 0:
+            return (x.to_f32(), ResidentRunStats(0, 0, 0, 0, True))
+        # Pre-upload any uncached weights before entering the resident chain.
+        var w_ids = List[Int](capacity=len(specs))
+        var max_elems = rows * cur_cols
+        var prev_c = cur_cols
+        for i in range(len(specs)):
+            var co = specs[i].out_cols
+            w_ids.append(self.weight_id(weights, specs[i].key, co, prev_c))
+            if rows * co > max_elems:
+                max_elems = rows * co
+            prev_c = co
+        # Allocate ping-pong device buffers and upload input once.
+        var buf_a = self.ctx.enqueue_create_buffer[DType.bfloat16](max_elems)
+        var buf_b = self.ctx.enqueue_create_buffer[DType.bfloat16](max_elems)
+        var h_in = self.ctx.enqueue_create_host_buffer[DType.bfloat16](rows * cur_cols)
+        for i in range(rows * cur_cols):
+            h_in[i] = BFloat16(x.fget(i))
+        self.ctx.enqueue_copy(
+            buf_a.create_sub_buffer[DType.bfloat16](0, rows * cur_cols),
+            h_in.create_sub_buffer[DType.bfloat16](0, rows * cur_cols),
+        )
+        var cur_in_a = True
+        for i in range(len(specs)):
+            var co = specs[i].out_cols
+            var has_res = specs[i].residual and co == cur_cols
+            var am = TC_ACT_GELU if specs[i].act_kind == ACT_GELU else (TC_ACT_SILU if specs[i].act_kind == ACT_SILU else TC_ACT_NONE)
+            if cur_in_a:
+                self._launch_bf16_proj(buf_a, w_ids[i], buf_b, rows, cur_cols, co)
+                if specs[i].act_kind != ACT_NONE or has_res:
+                    self.rt.bf16_activate_ptr_dev(Int(buf_b.unsafe_ptr()), Int(buf_a.unsafe_ptr()), rows * co, am, has_res)
+            else:
+                self._launch_bf16_proj(buf_b, w_ids[i], buf_a, rows, cur_cols, co)
+                if specs[i].act_kind != ACT_NONE or has_res:
+                    self.rt.bf16_activate_ptr_dev(Int(buf_a.unsafe_ptr()), Int(buf_b.unsafe_ptr()), rows * co, am, has_res)
+            cur_in_a = not cur_in_a
+            cur_cols = co
+        var final_elems = rows * cur_cols
+        var h_out = self.ctx.enqueue_create_host_buffer[DType.bfloat16](final_elems)
+        if cur_in_a:
+            self.ctx.enqueue_copy(
+                h_out.create_sub_buffer[DType.bfloat16](0, final_elems),
+                buf_a.create_sub_buffer[DType.bfloat16](0, final_elems),
+            )
+        else:
+            self.ctx.enqueue_copy(
+                h_out.create_sub_buffer[DType.bfloat16](0, final_elems),
+                buf_b.create_sub_buffer[DType.bfloat16](0, final_elems),
+            )
+        self.ctx.synchronize()
+        var out = Tensor.zeros([rows, cur_cols])
+        for i in range(final_elems):
+            out.f[i] = Float32(h_out[i])
+        return (out^, ResidentRunStats(len(specs), 1, 1, 1, True))
+
+    def silu_bf16_inplace(
+        mut self,
+        buf: DeviceBuffer[DType.bfloat16],
+        total_elems: Int,
+    ) raises:
+        """Apply in-place BF16 SiLU strictly on-device via `Gen3dGpuRuntime`."""
+        self.rt.bf16_activate_ptr_dev(Int(buf.unsafe_ptr()), Int(buf.unsafe_ptr()), total_elems, TC_ACT_SILU, False)
+
+    def euler_cfg_step_dev(
+        self,
+        target_dev: DeviceBuffer[DType.bfloat16],
+        vel_u_dev: DeviceBuffer[DType.bfloat16],
+        vel_p_dev: DeviceBuffer[DType.bfloat16],
+        total_elems: Int,
+        guidance: Float32,
+        dt: Float32,
+        has_cfg: Bool,
+    ) raises:
+        """Update `target_dev` in-place on GPU with one Euler (+ optional CFG) diffusion step."""
+        if total_elems <= 0:
+            return
+        self.ctx.enqueue_function[_g3d_euler_cfg_step_bf16_kernel](
+            target_dev.unsafe_ptr(),
+            vel_u_dev.unsafe_ptr(),
+            vel_p_dev.unsafe_ptr(),
+            Int32(total_elems),
+            guidance,
+            dt,
+            Int32(1 if has_cfg else 0),
+            grid_dim=(total_elems + 127) // 128,
+            block_dim=128,
+        )
+
+
+def run_blocks_resident_cpu(
+    weights: SafeTensorWeights,
+    x: Tensor,
+    specs: List[ResidentBlockSpec],
+) raises -> Tuple[Tensor, ResidentRunStats]:
+    """Deterministic CPU mirror of `UltraTexGpu.run_blocks_resident` using compact weights."""
+    var cur = x.to_f32()
+    for i in range(len(specs)):
+        var co = specs[i].out_cols
+        var k = cur.shape[1]
+        var w = weights.tensor_compact(specs[i].key + ".weight", [co, k], borrowed=True)
+        var nxt = dequantize_matmul_cpu(cur, w, trans_b=True)
+        var add_res = specs[i].residual and co == k
+        for idx in range(len(nxt.f)):
+            var v = Float32(BFloat16(nxt.f[idx]))
+            if specs[i].act_kind == ACT_GELU:
+                v = v * Float32(0.5) * (Float32(1.0) + tanh(Float32(0.7978845608) * (v + Float32(0.044715) * v * v * v)))
+            elif specs[i].act_kind == ACT_SILU:
+                v = v / (Float32(1.0) + exp(-v))
+            if add_res:
+                v += Float32(BFloat16(cur.f[idx]))
+            nxt.f[idx] = Float32(BFloat16(v))
+        cur = nxt^
+    return (cur^, ResidentRunStats(len(specs), 1, 1, 1, False))

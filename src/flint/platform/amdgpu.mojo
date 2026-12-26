@@ -7,8 +7,11 @@ used. Struct sizes and ioctl numbers match the kernel's amdgpu_drm.h.
 from std.ffi import external_call
 from std.sys.info import size_of
 from std.time import monotonic
+from flint.core.offset_allocator import OffsetAllocation, OffsetAllocator
 from flint.platform.amd_isa import ISA_GFX12, ISA_GFX103
 from flint.platform.os import close_fd, env_value, last_errno, read_stream
+
+comptime AMD_VA_UNIT_BYTES: UInt64 = 0x200000  # 2 MiB VA allocation unit for OffsetAllocator
 
 comptime IOCTL_PRIME_HANDLE_TO_FD: UInt64 = 0xC00C642D
 comptime PRIME_FLAGS: UInt32 = 0x80002  # DRM_CLOEXEC | DRM_RDWR
@@ -124,6 +127,8 @@ struct _GpuBufferControl:
     var amd_gpu_address: UInt64
     var amd_cpu_address: Int
     var amd_size: Int
+    var amd_va_offset: UInt32
+    var amd_va_metadata: UInt32
 
 
 @always_inline
@@ -180,32 +185,6 @@ struct GpuBuffer(Movable):
         self.vram = False
         self.state_ptr = 0
 
-    def __moveinit__(out self, deinit existing: Self):
-        self.handle = existing.handle
-        self.size = existing.size
-        self.gpu_address = existing.gpu_address
-        self.cpu_address = existing.cpu_address
-        self.vk_buffer = existing.vk_buffer
-        self.vk_memory = existing.vk_memory
-        self.vk_memory_offset = existing.vk_memory_offset
-        self.vk_suballoc_block = existing.vk_suballoc_block
-        self.vk_suballoc_meta = existing.vk_suballoc_meta
-        self.tag = existing.tag
-        self.vram = existing.vram
-        self.state_ptr = existing.state_ptr
-        existing.handle = 0
-        existing.size = 0
-        existing.gpu_address = 0
-        existing.cpu_address = 0
-        existing.vk_buffer = 0
-        existing.vk_memory = 0
-        existing.vk_memory_offset = 0
-        existing.vk_suballoc_block = -1
-        existing.vk_suballoc_meta = 0xFFFFFFFF
-        existing.tag = -1
-        existing.vram = False
-        existing.state_ptr = 0
-
     def __deinit__(deinit self):
         if self.state_ptr == 0:
             return
@@ -254,13 +233,16 @@ struct AmdGpu(Movable):
     var active_compute_units: UInt32
     var va_start: UInt64
     var va_end: UInt64
+    var va_base: UInt64
     var next_va: UInt64
+    var va_allocator: OffsetAllocator
     var ib_start_alignment: Int
     var ib_size_alignment: Int
     var compute_rings: UInt32
     var error: String
     var timed_out: Bool  # the last failed wait ran out of time; the GPU may be hung
     var lost: Bool  # a submission was refused because a reset made the context unusable
+    var recoveries: Int
     var minor: Int
     var ctrl_ptr: Int
 
@@ -274,39 +256,18 @@ struct AmdGpu(Movable):
         self.active_compute_units = 0
         self.va_start = 0
         self.va_end = 0
+        self.va_base = 0
         self.next_va = 0
+        self.va_allocator = OffsetAllocator(UInt32(32768), max_allocations=4096)
         self.ib_start_alignment = 256
         self.ib_size_alignment = 256
         self.compute_rings = 0
         self.error = ""
         self.timed_out = False
         self.lost = False
+        self.recoveries = 0
         self.minor = -1
         self.ctrl_ptr = 0
-
-    def __moveinit__(out self, deinit existing: Self):
-        self.fd = existing.fd
-        self.context = existing.context
-        self.device_id = existing.device_id
-        self.family = existing.family
-        self.shader_engines = existing.shader_engines
-        self.clock_khz = existing.clock_khz
-        self.active_compute_units = existing.active_compute_units
-        self.va_start = existing.va_start
-        self.va_end = existing.va_end
-        self.next_va = existing.next_va
-        self.ib_start_alignment = existing.ib_start_alignment
-        self.ib_size_alignment = existing.ib_size_alignment
-        self.compute_rings = existing.compute_rings
-        self.error = existing.error^
-        self.timed_out = existing.timed_out
-        self.lost = existing.lost
-        self.minor = existing.minor
-        self.ctrl_ptr = existing.ctrl_ptr
-        existing.fd = -1
-        existing.context = 0
-        existing.minor = -1
-        existing.ctrl_ptr = 0
 
     def __deinit__(deinit self):
         if self.ctrl_ptr != 0:
@@ -417,14 +378,53 @@ struct AmdGpu(Movable):
         self.compute_rings = info[6]
         return self.compute_rings != 0 or self.fail("no compute queue available")
 
+    def _reset_va_allocator(mut self):
+        """Initializes `OffsetAllocator` over `[va_base, va_end)` in 2 MiB units (up to 64 GiB)."""
+        self.va_base = (max(self.va_start, UInt64(0x1000000)) + (AMD_VA_UNIT_BYTES - 1)) & ~(AMD_VA_UNIT_BYTES - 1)
+        self.next_va = self.va_base
+        var span = (self.va_end - self.va_base) if self.va_end > self.va_base else (UInt64(64) * 1024 * 1024 * 1024)
+        var units = max(UInt64(1), min(UInt64(32768), span // AMD_VA_UNIT_BYTES))
+        self.va_allocator = OffsetAllocator(UInt32(units), max_allocations=4096)
+
     def create_context(mut self) -> Bool:
         var args = List[UInt64](length=2, fill=0)
         args[0] = CTX_OP_ALLOC
         if gpu_ioctl(self.fd, IOCTL_CTX, args) != 0:
             return self.fail("context allocation failed")
         self.context = UInt32(args[0] & 0xFFFFFFFF)
-        # Leave the kernel's reserved low range and start on a 2 MiB boundary.
-        self.next_va = (max(self.va_start, UInt64(0x1000000)) + 0x1FFFFF) & ~UInt64(0x1FFFFF)
+        # Leave the kernel's reserved low range and manage VA space via `OffsetAllocator`.
+        self._reset_va_allocator()
+        return True
+
+    def recover_from_loss(mut self) -> Bool:
+        """Recovers `AmdGpu` after `self.lost` or `self.timed_out` by recreating the DRM context
+        (re-opening the render node if the fd was invalidated by a full GPU reset)."""
+        if not self.lost and not self.timed_out and self.context != 0 and self.fd >= 0:
+            return True
+        var saved_minor = self.minor
+        if self.fd >= 0:
+            self.free_context()
+            if self.create_context():
+                self.lost = False
+                self.timed_out = False
+                self.error = ""
+                self.recoveries += 1
+                return True
+        self.close()
+        var reopened = self.open_node(saved_minor) if saved_minor >= 0 else self.open_device()
+        if not reopened:
+            if saved_minor >= 0 and not self.open_device():
+                return False
+            elif saved_minor < 0:
+                return False
+        if not self.query_compute_alignment():
+            return False
+        if not self.create_context():
+            return False
+        self.lost = False
+        self.timed_out = False
+        self.error = ""
+        self.recoveries += 1
         return True
 
     def query_state(self) -> GpuState:
@@ -489,20 +489,47 @@ struct AmdGpu(Movable):
             self.context = 0
             self.minor = -1
 
+    def _gem_close(self, handle: UInt32):
+        if self.fd < 0 or handle == 0:
+            return
+        var close_args = List[UInt64](length=1, fill=0)
+        close_args[0] = UInt64(handle)
+        _ = gpu_ioctl(self.fd, IOCTL_GEM_CLOSE, close_args)
+
+    def _gem_va_unmap(self, handle: UInt32, address: UInt64, size: Int):
+        if self.fd < 0 or handle == 0 or size <= 0:
+            return
+        var va = List[UInt64](length=8, fill=0)
+        va[0] = UInt64(handle)
+        va[1] = UInt64(VA_OP_UNMAP)
+        va[2] = address
+        va[4] = UInt64(size)
+        _ = gpu_ioctl(self.fd, IOCTL_GEM_VA, va)
+
     def create_buffer(mut self, size: Int, domain: UInt64, flags: UInt32) -> GpuBuffer:
-        """Allocate, map for the GPU, and map for the CPU. Size 0 reports failure."""
+        """Allocate, map for the GPU (`OffsetAllocator` VA), and map for the CPU. Cleans up on any error."""
+        if size <= 0 or self.fd < 0:
+            _ = self.fail("invalid buffer allocation request")
+            return GpuBuffer()
         var rounded = (size + 4095) & ~4095
+        var va_units = UInt32(max(UInt64(1), (UInt64(rounded) + AMD_VA_UNIT_BYTES - 1) // AMD_VA_UNIT_BYTES))
+        var va_alloc = self.va_allocator.allocate(va_units)
+        if not va_alloc.ok():
+            _ = self.fail("GPU VA space exhausted")
+            return GpuBuffer()
+        var address = self.va_base + UInt64(va_alloc.offset) * AMD_VA_UNIT_BYTES
+
         var create = List[UInt64](length=4, fill=0)
         create[0] = UInt64(rounded)
         create[1] = 4096
         create[2] = domain
         create[3] = GEM_CREATE_CPU_ACCESS
         if gpu_ioctl(self.fd, IOCTL_GEM_CREATE, create) != 0:
+            self.va_allocator.free(va_alloc)
             _ = self.fail("buffer allocation failed")
             return GpuBuffer()
         var handle = UInt32(create[0] & 0xFFFFFFFF)
 
-        var address = self.next_va
         var va = List[UInt64](length=8, fill=0)
         va[0] = UInt64(handle)
         va[1] = UInt64(VA_OP_MAP) | (UInt64(flags) << 32)
@@ -510,22 +537,32 @@ struct AmdGpu(Movable):
         va[3] = 0
         va[4] = UInt64(rounded)
         if gpu_ioctl(self.fd, IOCTL_GEM_VA, va) != 0:
+            self._gem_close(handle)
+            self.va_allocator.free(va_alloc)
             _ = self.fail("GPU address mapping failed")
             return GpuBuffer()
-        self.next_va = (address + UInt64(rounded) + 0x1FFFFF) & ~UInt64(0x1FFFFF)
 
         var map_request = List[UInt64](length=1, fill=0)
         map_request[0] = UInt64(handle)
         if gpu_ioctl(self.fd, IOCTL_GEM_MMAP, map_request) != 0:
+            self._gem_va_unmap(handle, address, rounded)
+            self._gem_close(handle)
+            self.va_allocator.free(va_alloc)
             _ = self.fail("CPU mapping lookup failed")
             return GpuBuffer()
         var cpu = external_call["mmap", Int](Int(0), Int(rounded), Int32(3), Int32(1), Int32(self.fd), Int(map_request[0]))
         if cpu == -1:
+            self._gem_va_unmap(handle, address, rounded)
+            self._gem_close(handle)
+            self.va_allocator.free(va_alloc)
             _ = self.fail("CPU mapping failed")
             return GpuBuffer()
+        var end_va = address + UInt64(va_units) * AMD_VA_UNIT_BYTES
+        if end_va > self.next_va:
+            self.next_va = end_va
         var out = GpuBuffer(handle, rounded, address, cpu)
         if self.ctrl_ptr != 0:
-            var st_raw = external_call["calloc", Int](Int(1), max(128, size_of[_GpuBufferControl]()))
+            var st_raw = external_call["calloc", Int](Int(1), max(160, size_of[_GpuBufferControl]()))
             ref st = _buf_ctrl_ptr(st_raw)[unsafe_offset=0]
             st.ref_count = 1
             st.destroyed = False
@@ -535,13 +572,15 @@ struct AmdGpu(Movable):
             st.amd_gpu_address = address
             st.amd_cpu_address = cpu
             st.amd_size = rounded
+            st.amd_va_offset = va_alloc.offset
+            st.amd_va_metadata = va_alloc.metadata
             ref actrl = _amd_ctrl_ptr(self.ctrl_ptr)[unsafe_offset=0]
             actrl.ref_count += 1
             out.state_ptr = st_raw
         return out^
 
     def destroy_buffer(mut self, buffer: GpuBuffer):
-        """Release a buffer the GPU has finished with. The empty value is ignored."""
+        """Release a buffer the GPU has finished with and return its VA range to `va_allocator`."""
         if buffer.size == 0:
             return
         if buffer.state_ptr != 0:
@@ -549,6 +588,9 @@ struct AmdGpu(Movable):
             if st.destroyed:
                 return
             st.destroyed = True
+            if st.amd_va_metadata != 0xFFFFFFFF:
+                self.va_allocator.free(OffsetAllocation(st.amd_va_offset, st.amd_va_metadata))
+                st.amd_va_metadata = 0xFFFFFFFF
         _amd_release_buffer_handles(self.fd, buffer.handle, buffer.gpu_address, buffer.cpu_address, buffer.size)
 
     def export_buffer(mut self, buffer: GpuBuffer) -> Int:

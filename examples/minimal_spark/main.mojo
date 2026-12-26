@@ -11,8 +11,9 @@ Rebased onto the unified Engine v5 spine:
   - Interactive window (`WASD`/Arrows orbit, `~` Console, `F2` Profiler, `F3` Memory, `Esc` quit)
     plus `--shots` headless PNG capture (`build/shots/flint_spark.png`).
 """
-from std.math import cos, max, min, sin
+from std.math import cos, max, min, pi, sin
 from std.sys import argv
+from std.sys.info import CompilationTarget
 from flint.app import (
     AppConfig,
     EngineApp,
@@ -20,18 +21,23 @@ from flint.app import (
     Resource,
     Resources,
     STAGE_LAST,
+    STAGE_POST_UPDATE,
     STAGE_PRE_UPDATE,
     STAGE_UPDATE,
 )
+from flint.app.game_runtime import emit_dev_overlays_ui_primitives, pump_dev_overlays_input
 from flint.app.window_plugin import WindowPlugin, WindowStateResource
 from flint.assets.image import write_png
+from flint.assets.json import parse_json
 from flint.assets.mesh_builder import MeshBuilder
 from flint.assets.model import NativeMesh
 from flint.audio.plugin import AudioEmitterComponent, AudioListenerComponent, AudioPlugin
 from flint.audio.server import AudioServer, BUS_AMBIENCE
 from flint.core.jobs import JobPool
 from flint.core.math import Quat, Vec3
-from flint.devtools.overlays import FlintDevOverlays
+from flint.core.memory import MEM_TAGS, mem_tag_key
+from flint.devtools.overlays import FlintDevOverlays, MemoryPanelSample
+from flint.devtools.tweaks import TweakPanel
 from flint.ecs import (
     Component,
     Entity,
@@ -43,7 +49,7 @@ from flint.ecs import (
 from flint.input.input_map import ACTION_BOOL, InputContext, InputMap
 from flint.input.plugin import InputPlugin, InputStateResource
 from flint.platform.kms import on_virtual_console
-from flint.platform.os import env_flag, env_value, get_time, make_dirs, parent_directory
+from flint.platform.os import env_flag, env_value, get_time, make_dirs, parent_directory, read_bytes
 from flint.render.material_graph import MaterialAsset
 from flint.render.plugin import (
     CameraComponent,
@@ -98,11 +104,14 @@ struct SparkAppState(Resource, Movable):
     var camera_entity: Entity
     var crystal_entity: Entity
     var shot_written: Bool
-    var last_sim_us: Int
-    var last_render_us: Int
-    var overlays: FlintDevOverlays
+    var sample_tick_us: Int
+    var sample_render_us: Int
+    var burst_left: Float32
 
-    def __init__(out self, headless_shots: Bool, shot_out_path: String = "build/shots/flint_spark.png"):
+    def __init__(
+        out self, headless_shots: Bool, shot_out_path: String = "build/shots/flint_spark.png",
+        sample_tick_us: Int = -1, sample_render_us: Int = -1,
+    ):
         self.headless_shots = headless_shots
         self.shot_out_path = shot_out_path
         self.sim_time = Float32(0.0)
@@ -112,12 +121,35 @@ struct SparkAppState(Resource, Movable):
         self.camera_entity = Entity()
         self.crystal_entity = Entity()
         self.shot_written = False
-        self.last_sim_us = 1
-        self.last_render_us = 1
-        self.overlays = FlintDevOverlays()
-        self.overlays.active_backend_name = "TIER0-SIMD"
-        self.overlays.show_profiler = True
-        self.overlays.show_memory = True
+        self.sample_tick_us = sample_tick_us
+        self.sample_render_us = sample_render_us
+        self.burst_left = Float32(0.0)
+
+
+def _setup_spark_overlays(mut app: EngineApp, headless_shots: Bool, sample_path: String) raises:
+    var ov = FlintDevOverlays()
+    ov.active_backend_name = "TIER0-SIMD"
+    ov.show_profiler = True
+    ov.show_memory = True
+    if sample_path:
+        ov.memory_sample = _read_memory_sample(sample_path)
+    # F6: the live tweak panel. Headless shots never read it, so they stay golden.
+    var tw = TweakPanel(path="build/minimal_spark_tweaks.cfg")
+    _ = tw.number("camera.distance", 10.5, 4.0, 30.0, 0.25)
+    _ = tw.toggle("camera.auto_orbit", False)
+    _ = tw.number("camera.orbit_speed", 0.4, -2.0, 2.0, 0.05)
+    _ = tw.action("camera.reset_view")
+    _ = tw.number("sparks.speed", 1.0, 0.0, 4.0, 0.05)
+    _ = tw.toggle("sparks.paused", False)
+    _ = tw.action("sparks.burst")
+    _ = tw.number("crystal.bob", 0.18, 0.0, 1.0, 0.01)
+    _ = tw.number("crystal.spin", 0.85, 0.0, 6.0, 0.05)
+    _ = tw.number("lighting.sun_heading", 42.5, 0.0, 360.0, 1.0)
+    _ = tw.number("lighting.sun_height", 49.5, 5.0, 90.0, 0.5)
+    if not headless_shots:
+        _ = tw.load()
+    app.insert_resource[FlintDevOverlays](ov^)
+    app.insert_resource[TweakPanel](tw^)
 
 
 def _srgb_hex_to_linear_vec3(rgb_hex: UInt32) -> Vec3:
@@ -209,7 +241,7 @@ def _step_spark_kernel(
     lt_ptr: Pointer[LocalTransform, MutAnyOrigin],
     ctx_addr: Int,
 ):
-    var ctx = Pointer[SparkSimCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    var ctx = Pointer[SparkSimCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
     ref orb = orb_ptr[unsafe_offset=0]
     ref lt = lt_ptr[unsafe_offset=0]
     var a = orb.angle + orb.speed * ctx.dt
@@ -266,13 +298,13 @@ def _sys_spark_update(
 
     if not state.headless_shots:
         if in_opt and imap_opt:
-            ref input_state = in_opt.value()[unsafe_offset=0].input
             ref imap = imap_opt.value()[unsafe_offset=0]
             if imap.just_pressed("quit"):
                 if win_opt:
                     win_opt.value()[unsafe_offset=0].request_close()
                 return
-            if not state.overlays.handle_input(input_state):
+            var overlay_used = pump_dev_overlays_input(resources)
+            if not overlay_used:
                 if imap.is_down("orbit_left"):
                     state.yaw -= Float32(1.4) * dt
                 if imap.is_down("orbit_right"):
@@ -283,11 +315,34 @@ def _sys_spark_update(
                     state.pitch = max(Float32(-0.2), state.pitch - Float32(1.0) * dt)
 
     var step_dt = dt
+    var bob = Float32(0.18)
+    var spin = Float32(0.85)
+    var tw_opt = resources.get_ptr_mut[TweakPanel]()
     if state.headless_shots:
         state.sim_time = Float32(1.35)
         step_dt = Float32(0.75)
+    elif tw_opt:
+        ref tw = tw_opt.value()[unsafe_offset=0]
+        if tw.fired("camera.reset_view"):
+            state.yaw = Float32(0.68)
+            state.pitch = Float32(0.36)
+        if tw.fired("sparks.burst"):
+            state.burst_left = Float32(1.2)
+        if tw.on("camera.auto_orbit"):
+            state.yaw += tw.get("camera.orbit_speed") * dt
+        state.dist = tw.get("camera.distance")
+        bob = tw.get("crystal.bob")
+        spin = tw.get("crystal.spin")
+        var speed = tw.get("sparks.speed")
+        if state.burst_left > 0:
+            state.burst_left -= dt
+            speed *= Float32(4.0)
+        if tw.on("sparks.paused"):
+            speed = Float32(0.0)
+        step_dt = dt * speed
+        state.sim_time += step_dt
     else:
-        state.sim_time += dt
+        state.sim_time += step_dt
 
     var t0 = get_time()
     var sim_ctx = SparkSimCtx(state.sim_time, step_dt)
@@ -297,8 +352,8 @@ def _sys_spark_update(
 
     var cry_lt_opt = world.get_ptr_mut[LocalTransform](state.crystal_entity)
     if cry_lt_opt:
-        var bob_y = Float32(0.65) + Float32(0.18) * sin(state.sim_time * Float32(2.1))
-        var spin_a = state.sim_time * Float32(0.85)
+        var bob_y = Float32(0.65) + bob * sin(state.sim_time * Float32(2.1))
+        var spin_a = state.sim_time * spin
         ref cry_lt = cry_lt_opt.value()[unsafe_offset=0]
         cry_lt.translation = Vec3(0.0, bob_y, 0.0)
         cry_lt.rotation = Quat(0.0, -sin(spin_a * Float32(0.5)), 0.0, cos(spin_a * Float32(0.5)))
@@ -340,11 +395,37 @@ def _sys_spark_update(
 
     var rw_opt = resources.get_ptr_mut[RenderWorld]()
     if rw_opt:
-        rw_opt.value()[unsafe_offset=0].sun_dir = Vec3(0.48, 0.76, 0.44).normalized()
+        if state.headless_shots or not tw_opt:
+            rw_opt.value()[unsafe_offset=0].sun_dir = Vec3(0.48, 0.76, 0.44).normalized()
+        else:
+            ref tw = tw_opt.value()[unsafe_offset=0]
+            var heading = tw.get("lighting.sun_heading") * Float32(pi / 180.0)
+            var height = tw.get("lighting.sun_height") * Float32(pi / 180.0)
+            rw_opt.value()[unsafe_offset=0].sun_dir = Vec3(
+                cos(heading) * cos(height), sin(height), sin(heading) * cos(height)
+            ).normalized()
 
-    state.last_sim_us = max(1, Int((get_time() - t0) * 1_000_000.0))
-    state.overlays.tick_us = state.last_sim_us
-    state.overlays.fps = max(1, Int(Float32(1.0) / max(Float32(0.001), dt)))
+    var ov_opt = resources.get_ptr_mut[FlintDevOverlays]()
+    if ov_opt:
+        ref ov = ov_opt.value()[unsafe_offset=0]
+        ov.tick_us = (
+            state.sample_tick_us if state.sample_tick_us >= 0
+            else max(1, Int((get_time() - t0) * 1_000_000.0))
+        )
+        ov.fps = max(1, Int(Float32(1.0) / max(Float32(0.001), dt)))
+
+
+def _sys_spark_emit_dev_overlays(
+    _world_ptr: Pointer[World, MutAnyOrigin],
+    res_ptr: Pointer[Resources, MutAnyOrigin],
+    _pool_ptr: Pointer[JobPool, MutAnyOrigin],
+    _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
+    _ctx: Int,
+):
+    ref resources = res_ptr[unsafe_offset=0]
+    var st_opt = resources.get_ptr[SparkAppState]()
+    if st_opt and not st_opt.value()[unsafe_offset=0].headless_shots:
+        _ = emit_dev_overlays_ui_primitives(resources)
 
 
 def _sys_spark_present_or_shot(
@@ -375,17 +456,24 @@ def _sys_spark_present_or_shot(
             2,
         )
     else:
-        renderer.cpu_canvas.draw_panel(14, 8, 864, 30, 0x101824, 0xF49E38)
+        renderer.cpu_canvas.draw_panel(14, 8, 1000, 30, 0x101824, 0xF49E38)
         renderer.cpu_canvas.draw_text(
             24,
             15,
-            "FLINT ENGINE  |  WASD ORBIT  |  [~] CONSOLE  [F2] PROFILER  [F3] MEMORY",
+            "FLINT ENGINE  |  WASD ORBIT  |  [~] CONSOLE  [F2] PROFILER  [F3] MEMORY  [F6] TWEAKS",
             0xFFE082,
             2,
         )
 
-    state.overlays.render_us = max(1, Int((get_time() - t_ren) * 1_000_000.0) + 120)
-    state.overlays.render(renderer.cpu_canvas)
+    var ov_opt = resources.get_ptr_mut[FlintDevOverlays]()
+    if ov_opt:
+        ref ov = ov_opt.value()[unsafe_offset=0]
+        ov.render_us = (
+            state.sample_render_us if state.sample_render_us >= 0
+            else max(1, Int((get_time() - t_ren) * 1_000_000.0) + 120)
+        )
+        if state.headless_shots:
+            ov.render(renderer.cpu_canvas)
 
     if state.headless_shots:
         if not state.shot_written:
@@ -404,12 +492,7 @@ def _sys_spark_present_or_shot(
         var win_opt = resources.get_ptr_mut[WindowStateResource]()
         if win_opt:
             ref win_res = win_opt.value()[unsafe_offset=0]
-            if len(win_res.windows) > 0:
-                win_res.windows[0].present(
-                    renderer.cpu_canvas.pixels,
-                    renderer.width,
-                    renderer.height,
-                )
+            win_res.present_pixels(renderer.cpu_canvas.pixels, renderer.width, renderer.height)
 
 
 def _setup_spark_input(mut app: EngineApp):
@@ -580,10 +663,37 @@ def _populate_spark_scene(mut app: EngineApp, headless_shots: Bool):
     )
 
 
-def main():
+def _read_memory_sample(path: String) raises -> MemoryPanelSample:
+    var doc = parse_json(read_bytes(path))
+    if not doc.valid:
+        raise Error("Invalid memory sample JSON: " + path)
+    var values = Array[Int, 4](fill=0)
+    var keys = ["live_kib", "peak_kib", "vram_kib", "rss_mib"]
+    for i in range(4):
+        values[i] = doc.integer(doc.object_get(doc.root, keys[i]))
+        if values[i] < 0:
+            raise Error("Invalid memory sample field: " + keys[i])
+    var tags_node = doc.object_get(doc.root, "tags_kib")
+    if tags_node < 0 or doc.nodes[tags_node].kind != 5:
+        raise Error("Expected tags_kib object in memory sample")
+    var tags = Array[Int, MEM_TAGS](fill=0)
+    for tag in range(MEM_TAGS):
+        var node = doc.object_get(tags_node, mem_tag_key(tag))
+        if node >= 0:
+            var kib = doc.integer(node)
+            if kib < 0 or kib > Int.max // 1024:
+                raise Error("Invalid memory sample for " + mem_tag_key(tag))
+            tags[tag] = kib * 1024
+    return MemoryPanelSample(values[0], values[1], values[2], values[3], tags^)
+
+
+def main() raises:
     var headless_shots = False
     var headless_smoke = False
     var out_png = String("")
+    var sample_tick_us = -1
+    var sample_render_us = -1
+    var memory_sample_path = String()
     var args = argv()
     var ai = 1
     while ai < len(args):
@@ -592,12 +702,29 @@ def main():
             headless_shots = True
         elif a == "--headless-smoke":
             headless_smoke = True
+        elif a == "--memory-sample":
+            if ai + 1 >= len(args):
+                raise Error("--memory-sample needs a JSON file")
+            ai += 1
+            memory_sample_path = String(args[ai])
+        elif a == "--profiler-sample-us":
+            if ai + 2 >= len(args):
+                raise Error("--profiler-sample-us needs tick and render microseconds")
+            sample_tick_us = Int(String(args[ai + 1]))
+            sample_render_us = Int(String(args[ai + 2]))
+            if min(sample_tick_us, sample_render_us) < 0 or max(sample_tick_us, sample_render_us) > 2147483647:
+                raise Error("profiler samples must be nonnegative 32-bit microseconds")
+            ai += 2
         elif a == "--out" and ai + 1 < len(args):
             out_png = String(args[ai + 1])
             ai += 1
         ai += 1
 
     var is_headless_run = headless_shots or headless_smoke
+    if memory_sample_path and not is_headless_run:
+        raise Error("--memory-sample requires a headless capture")
+    if sample_tick_us >= 0 and not is_headless_run:
+        raise Error("--profiler-sample-us requires a headless capture")
     var target_png = out_png
     if target_png.byte_length() == 0:
         target_png = "/tmp/flint_spark_smoke.png" if (headless_smoke and not headless_shots) else "build/shots/flint_spark.png"
@@ -605,7 +732,8 @@ def main():
     var no_display = (
         env_flag("FLINT_HEADLESS")
         or (
-            env_value("FLINT_BACKEND").byte_length() == 0
+            CompilationTarget.is_linux()
+            and env_value("FLINT_BACKEND").byte_length() == 0
             and env_value("WAYLAND_DISPLAY").byte_length() == 0
             and env_value("DISPLAY").byte_length() == 0
             and not on_virtual_console()
@@ -627,10 +755,14 @@ def main():
 
     _ = app.register_component[SparkOrbitComponent]()
     _ = app.register_component[CrystalSatComponent]()
-    app.insert_resource[SparkAppState](SparkAppState(is_headless_run, target_png))
+    app.insert_resource[SparkAppState](
+        SparkAppState(is_headless_run, target_png, sample_tick_us, sample_render_us)
+    )
+    _setup_spark_overlays(app, is_headless_run, memory_sample_path)
 
     _ = app.add_system(STAGE_PRE_UPDATE, "spark.pre_resize", _sys_spark_pre_resize, exclusive=True)
     _ = app.add_system(STAGE_UPDATE, "spark.update", _sys_spark_update, exclusive=True)
+    _ = app.add_system(STAGE_POST_UPDATE, "spark.dev_overlays_emit", _sys_spark_emit_dev_overlays, exclusive=True)
     _ = app.add_system(STAGE_LAST, "spark.present_or_shot", _sys_spark_present_or_shot, exclusive=True)
 
     _setup_spark_input(app)
@@ -647,7 +779,7 @@ def main():
     if win_opt:
         win_open = win_opt.value()[unsafe_offset=0].is_open()
     if not win_open:
-        print("[Flint] No Wayland display found. Run with '--shots' for headless PNG output.")
+        print("[Flint] Could not open a window. Run with '--shots' for headless PNG output.")
         app.shutdown()
         return
 

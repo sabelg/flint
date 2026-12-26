@@ -13,12 +13,21 @@ Upgrades in Flint v4 (100% backward-compatible with `NeonDrift` & v3 callers):
 4. `bake_clip_features` automatic indexer extracting local-frame trajectory, foot,
    and root/hip linear & angular velocity features from `NativeModel` animations.
 """
-from std.collections import List
+from std.collections import Dict, List
 from std.math import sqrt, min, max, abs, floor, isfinite
 from flint.core.detmath import det_sin, det_cos, det_atan2, PI
-from flint.core.math import Vec3
+from flint.core.math import Vec3, Quat
 from flint.assets.model import NativeModel
+from flint.anim.mm_controller import MmController, MmInput, MotionMatchFootLock
+from flint.anim.mm_database import MmDatabase, MmSearchScratch, MM_FPS, mm_fk_velocity
+from flint.anim.mm_springs import mm_quat_inv_mul_vec, mm_quat_yaw
 from flint.anim.pose import Pose, SkeletonInstance, sample_pose, det_quat_to_scaled_angle
+from flint.ecs.world import Component, STORAGE_TABLE, comp_hash64
+from flint.physics.character import CharacterController
+from flint.physics.world import PhysicsWorld
+
+comptime MM_BACKEND_LMM: Int = 1
+comptime MM_BACKEND_MM_DB: Int = 2
 
 comptime STANCE_ANY: Int = -1
 comptime STANCE_GROUND: Int = 0
@@ -141,6 +150,15 @@ struct MotionFrame(Copyable, ImplicitlyCopyable, Movable):
         self.feature = feature
 
 
+@fieldwise_init
+struct _ClipFrameSpan(Copyable, ImplicitlyCopyable, Movable):
+    var start_idx: Int
+    var count: Int
+    var first_time: Float32
+    var inv_dt: Float32
+    var uniform: Bool
+
+
 struct MotionDatabase(Copyable, Movable):
     var frames: List[MotionFrame]
     var weight_pos: Float32
@@ -150,18 +168,15 @@ struct MotionDatabase(Copyable, Movable):
     var weight_ang_vel: Float32
     var stance_mismatch_cost: Float32
 
-    # Finalized Z-Score + SIMD8 SoA + 64-Frame AABB acceleration structures
+    # Finalized Z-Score normalization parameters (SIMD8 SoA + 16/64 AABB live strictly in `self.mm_db`)
     var is_finalized: Bool
-    var padded_count: Int
     var means: List[Float32]
     var stds: List[Float32]
     var scales: List[Float32]
-    var soa_features: List[Float32]
-    var chunk_mins: List[Float32]
-    var chunk_maxs: List[Float32]
-    var chunk_starts: List[Int]
-    var chunk_ends: List[Int]
-    var chunk_stance_masks: List[UInt32]
+    # O(1) indexed clip-time continuation lookup (clip_index -> frame span)
+    var clip_spans: Dict[Int, _ClipFrameSpan]
+    # Single-path unified backing `MmDatabase` holding canonical pose/feature/SIMD8 SoA/16+64 AABB tables
+    var mm_db: MmDatabase
 
     def __init__(out self):
         self.frames = List[MotionFrame]()
@@ -172,16 +187,110 @@ struct MotionDatabase(Copyable, Movable):
         self.weight_ang_vel = 0.50
         self.stance_mismatch_cost = 100.0
         self.is_finalized = False
-        self.padded_count = 0
         self.means = List[Float32]()
         self.stds = List[Float32]()
         self.scales = List[Float32]()
-        self.soa_features = List[Float32]()
-        self.chunk_mins = List[Float32]()
-        self.chunk_maxs = List[Float32]()
-        self.chunk_starts = List[Int]()
-        self.chunk_ends = List[Int]()
-        self.chunk_stance_masks = List[UInt32]()
+        self.clip_spans = Dict[Int, _ClipFrameSpan]()
+        self.mm_db = MmDatabase()
+
+    def as_mm_database(self) -> ref [self.mm_db] MmDatabase:
+        """Returns the unified backing `MmDatabase` sharing this database's feature & AABB schema."""
+        return self.mm_db
+
+    @staticmethod
+    def from_mm_database(db: MmDatabase, stance_tag: Int = STANCE_GROUND) -> MotionDatabase:
+        """Builds a unified `MotionDatabase` directly from an `MmDatabase` (preserving poses,
+        contacts, and ranges inside `self.mm_db` while projecting every frame into the 33-ch schema)."""
+        var out = MotionDatabase()
+        var src = db.copy()
+        src.resolve_bones()
+        var nf = src.nframes
+        var nb = src.nbones
+        if nf <= 0:
+            out.mm_db = src^
+            return out^
+        if nb <= 0:
+            if src.nfeatures == MM_DIM and len(src.features) >= nf * MM_DIM:
+                for f in range(nf):
+                    var base = f * MM_DIM
+                    var raw = Array[Float32, MM_DIM](fill=Float32(0.0))
+                    for d in range(MM_DIM):
+                        var sc = src.features_scale[d] if d < len(src.features_scale) else Float32(1.0)
+                        var of = src.features_offset[d] if d < len(src.features_offset) else Float32(0.0)
+                        raw[d] = src.features[base + d] * sc + of
+                    var feat = MotionFeature()
+                    feat.traj_pos_200 = Vec3(raw[0], raw[1], raw[2])
+                    feat.traj_pos_400 = Vec3(raw[3], raw[4], raw[5])
+                    feat.traj_pos_800 = Vec3(raw[6], raw[7], raw[8])
+                    feat.traj_facing_200 = det_atan2(raw[10], raw[9])
+                    feat.traj_facing_400 = det_atan2(raw[12], raw[11])
+                    feat.traj_facing_800 = det_atan2(raw[14], raw[13])
+                    feat.left_foot_pos = Vec3(raw[15], raw[16], raw[17])
+                    feat.left_foot_vel = Vec3(raw[18], raw[19], raw[20])
+                    feat.right_foot_pos = Vec3(raw[21], raw[22], raw[23])
+                    feat.right_foot_vel = Vec3(raw[24], raw[25], raw[26])
+                    feat.hip_vel = Vec3(raw[27], raw[28], raw[29])
+                    feat.ang_vel = Vec3(raw[30], raw[31], raw[32])
+                    feat.stance_tag = src.frame_stances[f] if f < len(src.frame_stances) else stance_tag
+                    var ci = src.frame_clip_indices[f] if f < len(src.frame_clip_indices) else 0
+                    var si = src.frame_source_indices[f] if f < len(src.frame_source_indices) else f
+                    var ts = src.frame_times[f] if f < len(src.frame_times) else Float32(f) / MM_FPS
+                    out.add_frame(ci, si, ts, feat)
+                out.mm_db = src^
+                out.finalize_and_normalize()
+            else:
+                out.mm_db = src^
+            return out^
+        var step200 = max(1, Int(Float32(0.2) * MM_FPS + Float32(0.5)))
+        var step400 = max(1, Int(Float32(0.4) * MM_FPS + Float32(0.5)))
+        var step800 = max(1, Int(Float32(0.8) * MM_FPS + Float32(0.5)))
+        for f in range(nf):
+            var r = src.range_of(f)
+            var clip_i = r if r >= 0 else 0
+            var r_start = src.range_starts[r] if r >= 0 else 0
+            var rel_f = f - r_start
+            var t_s = Float32(rel_f) / MM_FPS
+            var b = f * nb
+            var root_p = src.pos[b]
+            var root_r = src.rot[b]
+            var root_yaw = mm_quat_yaw(root_r)
+
+            var feat = MotionFeature()
+            feat.stance_tag = (
+                src.frame_stances[f]
+                if (f < len(src.frame_stances) and src.frame_stances[f] >= 0)
+                else stance_tag
+            )
+            if src.bone_left_foot >= 0 and src.bone_left_foot < nb:
+                var gl = mm_fk_velocity(src.pos, src.vel, src.rot, src.ang, b, src.parents, src.bone_left_foot)
+                feat.left_foot_pos = mm_quat_inv_mul_vec(root_r, gl[0] - root_p)
+                feat.left_foot_vel = mm_quat_inv_mul_vec(root_r, gl[1])
+            if src.bone_right_foot >= 0 and src.bone_right_foot < nb:
+                var gr = mm_fk_velocity(src.pos, src.vel, src.rot, src.ang, b, src.parents, src.bone_right_foot)
+                feat.right_foot_pos = mm_quat_inv_mul_vec(root_r, gr[0] - root_p)
+                feat.right_foot_vel = mm_quat_inv_mul_vec(root_r, gr[1])
+            if src.bone_hips >= 0 and src.bone_hips < nb:
+                var gh = mm_fk_velocity(src.pos, src.vel, src.rot, src.ang, b, src.parents, src.bone_hips)
+                feat.hip_vel = mm_quat_inv_mul_vec(root_r, gh[1])
+                feat.ang_vel = mm_quat_inv_mul_vec(root_r, gh[3])
+            else:
+                feat.hip_vel = mm_quat_inv_mul_vec(root_r, src.vel[b])
+                feat.ang_vel = mm_quat_inv_mul_vec(root_r, src.ang[b])
+
+            var f200 = src.trajectory_index_clamp(f, step200)
+            var f400 = src.trajectory_index_clamp(f, step400)
+            var f800 = src.trajectory_index_clamp(f, step800)
+            feat.traj_pos_200 = mm_quat_inv_mul_vec(root_r, src.pos[f200 * nb] - root_p)
+            feat.traj_pos_400 = mm_quat_inv_mul_vec(root_r, src.pos[f400 * nb] - root_p)
+            feat.traj_pos_800 = mm_quat_inv_mul_vec(root_r, src.pos[f800 * nb] - root_p)
+            feat.traj_facing_200 = _wrap_signed_angle(mm_quat_yaw(src.rot[f200 * nb]) - root_yaw)
+            feat.traj_facing_400 = _wrap_signed_angle(mm_quat_yaw(src.rot[f400 * nb]) - root_yaw)
+            feat.traj_facing_800 = _wrap_signed_angle(mm_quat_yaw(src.rot[f800 * nb]) - root_yaw)
+            out.add_frame(clip_i, rel_f, t_s, feat)
+
+        out.mm_db = src^
+        out.finalize_and_normalize()
+        return out^
 
     def add_frame(mut self, clip: Int, frame: Int, time_s: Float32, feature: MotionFeature):
         var clean = feature
@@ -204,7 +313,9 @@ struct MotionDatabase(Copyable, Movable):
         return len(self.frames)
 
     def chunk_count(self) -> Int:
-        return len(self.chunk_starts)
+        if not self.is_finalized:
+            return 0
+        return self.mm_db.lr_chunk_count()
 
     def _channel_weights(self, mut w_out: Array[Float32, MM_DIM]):
         for d in range(9):
@@ -231,9 +342,8 @@ struct MotionDatabase(Copyable, Movable):
         var n = len(self.frames)
         if n == 0:
             self.is_finalized = False
-            self.padded_count = 0
-            self.chunk_starts.clear()
-            self.chunk_ends.clear()
+            self.mm_db.nframes = 0
+            self.mm_db.build_bounds()
             return
 
         self.means = List[Float32](length=MM_DIM, fill=0.0)
@@ -302,59 +412,101 @@ struct MotionDatabase(Copyable, Movable):
             var sc64 = sqrt(max(0.0, Float64(w_chan[d]))) / max(0.05, stds64[d])
             self.scales[d] = Float32(sc64) if isfinite(sc64) else Float32(1.0)
 
-        # Pack transposed 8-wide SIMD SoA layout: `[num_groups][MM_DIM][8]`
-        var num_groups = (n + MM_LANES - 1) // MM_LANES
-        self.padded_count = num_groups * MM_LANES
-        self.soa_features = List[Float32](length=num_groups * MM_DIM * MM_LANES, fill=0.0)
+        # Build O(1) indexed clip-time continuation table for contiguous clips
+        self.clip_spans.clear()
+        var i_span = 0
+        while i_span < n:
+            var c_id = self.frames[i_span].clip_index
+            var start_i = i_span
+            while i_span < n and self.frames[i_span].clip_index == c_id:
+                i_span += 1
+            var cnt = i_span - start_i
+            if c_id in self.clip_spans:
+                # Non-contiguous clip segments: mark non-uniform so binary/fallback handles it
+                try:
+                    var prev_sp = self.clip_spans[c_id]
+                    prev_sp.uniform = False
+                    self.clip_spans[c_id] = prev_sp
+                except:
+                    pass
+            else:
+                var t0 = self.frames[start_i].time_seconds
+                var inv_dt = Float32(0.0)
+                var is_unif = cnt >= 2
+                if cnt >= 2:
+                    var dt0 = self.frames[start_i + 1].time_seconds - t0
+                    if dt0 > Float32(1.0e-5):
+                        inv_dt = Float32(1.0) / dt0
+                        for k in range(start_i + 1, start_i + cnt):
+                            var expected = t0 + Float32(k - start_i) * dt0
+                            if abs(self.frames[k].time_seconds - expected) > dt0 * Float32(0.25):
+                                is_unif = False
+                                break
+                    else:
+                        is_unif = False
+                self.clip_spans[c_id] = _ClipFrameSpan(start_i, cnt, t0, inv_dt, is_unif)
 
-        for g in range(num_groups):
-            var g_frame0 = g * MM_LANES
-            var g_soa_base = g * MM_DIM * MM_LANES
-            for lane in range(MM_LANES):
-                var frame_i = g_frame0 + lane
-                if frame_i < n:
-                    var raw_base = frame_i * MM_DIM
-                    for d in range(MM_DIM):
-                        var z = (raw_flat[raw_base + d] - self.means[d]) * self.scales[d]
-                        self.soa_features[g_soa_base + d * MM_LANES + lane] = z
-                else:
-                    # Replicate last valid frame in tail lanes (masked out during reduction)
-                    var raw_base = (n - 1) * MM_DIM
-                    for d in range(MM_DIM):
-                        var z = (raw_flat[raw_base + d] - self.means[d]) * self.scales[d]
-                        self.soa_features[g_soa_base + d * MM_LANES + lane] = z
-
-        # Build 64-frame AABB `(min, max)` chunk headers + stance bitmasks
-        var num_chunks = (n + MM_CHUNK_SIZE - 1) // MM_CHUNK_SIZE
-        self.chunk_mins = List[Float32](length=num_chunks * MM_DIM, fill=Float32(1.0e30))
-        self.chunk_maxs = List[Float32](length=num_chunks * MM_DIM, fill=Float32(-1.0e30))
-        self.chunk_starts = List[Int](capacity=num_chunks)
-        self.chunk_ends = List[Int](capacity=num_chunks)
-        self.chunk_stance_masks = List[UInt32](length=num_chunks, fill=0)
-
-        for c in range(num_chunks):
-            var c_start = c * MM_CHUNK_SIZE
-            var c_end = min(n, c_start + MM_CHUNK_SIZE)
-            self.chunk_starts.append(c_start)
-            self.chunk_ends.append(c_end)
-            var c_base = c * MM_DIM
-            var mask = UInt32(0)
-            for i in range(c_start, c_end):
-                var tag = self.frames[i].feature.stance_tag
-                if tag >= 0 and tag < 32:
-                    mask |= UInt32(1) << UInt32(tag)
-                var g = i // MM_LANES
-                var lane = i & (MM_LANES - 1)
-                var g_soa_base = g * MM_DIM * MM_LANES
-                for d in range(MM_DIM):
-                    var val = self.soa_features[g_soa_base + d * MM_LANES + lane]
-                    if val < self.chunk_mins[c_base + d]:
-                        self.chunk_mins[c_base + d] = val
-                    if val > self.chunk_maxs[c_base + d]:
-                        self.chunk_maxs[c_base + d] = val
-            self.chunk_stance_masks[c] = mask
+        # Synchronize the canonical unified `MmDatabase` feature & 2-level AABB table
+        var mm_feats = List[Float32](length=n * MM_DIM, fill=Float32(0.0))
+        var mm_clips = List[Int](capacity=n)
+        var mm_srcs = List[Int](capacity=n)
+        var mm_times = List[Float32](capacity=n)
+        var mm_stances = List[Int](capacity=n)
+        var mm_offset = List[Float32](capacity=MM_DIM)
+        var mm_scale = List[Float32](capacity=MM_DIM)
+        for d in range(MM_DIM):
+            mm_offset.append(self.means[d])
+            mm_scale.append(Float32(1.0) / max(Float32(1.0e-6), self.scales[d]))
+        for i in range(n):
+            var raw_base = i * MM_DIM
+            var dst_base = i * MM_DIM
+            for d in range(MM_DIM):
+                mm_feats[dst_base + d] = (raw_flat[raw_base + d] - self.means[d]) * self.scales[d]
+            mm_clips.append(self.frames[i].clip_index)
+            mm_srcs.append(self.frames[i].frame_index)
+            mm_times.append(self.frames[i].time_seconds)
+            mm_stances.append(self.frames[i].feature.stance_tag)
+        self.mm_db.sync_unified_features(
+            n,
+            MM_DIM,
+            mm_feats^,
+            mm_offset^,
+            mm_scale^,
+            mm_clips^,
+            mm_srcs^,
+            mm_times^,
+            mm_stances^,
+        )
 
         self.is_finalized = True
+
+    def query_unified_mm_db(
+        self,
+        query: MotionFeature,
+        cur_clip: Int = -1,
+        cur_time: Float32 = 0.0,
+        continuing_bias: Float32 = 0.08,
+        exclude_window: Float32 = 0.12,
+    ) -> Tuple[Int, Float32]:
+        """Delegates query evaluation directly to the embedded unified `MmDatabase` AABB index
+        using stack-allocated zero-heap-alloc query normalization."""
+        if not self.is_finalized or self.mm_db.nframes == 0:
+            return (-1, Float32(1.0e30))
+        var q_norm = Array[Float32, MM_DIM](fill=0.0)
+        self._normalize_query(query, q_norm)
+        var q_ptr = rebind[Pointer[Float32, ImmAnyOrigin]](Pointer(to=q_norm[0]))
+        var cont_idx = self.continuation_frame(cur_clip, cur_time, exclude_window)
+        return self.mm_db.search_unified_ptr(
+            q_ptr,
+            MM_DIM,
+            query.stance_tag,
+            cont_idx,
+            continuing_bias,
+            cur_clip,
+            cur_time,
+            exclude_window,
+            self.stance_mismatch_cost,
+        )
 
     @always_inline
     def _normalize_query(self, query: MotionFeature, mut q_norm: Array[Float32, MM_DIM]):
@@ -363,25 +515,21 @@ struct MotionDatabase(Copyable, Movable):
         for d in range(MM_DIM):
             q_norm[d] = (raw[d] - self.means[d]) * self.scales[d]
 
-    @always_inline
-    def _chunk_lower_bound(self, chunk_idx: Int, q_norm: Array[Float32, MM_DIM], query_stance: Int) -> Float32:
-        var lb = Float32(0.0)
-        if query_stance >= 0 and query_stance < 32:
-            var bit = UInt32(1) << UInt32(query_stance)
-            if (self.chunk_stance_masks[chunk_idx] & bit) == UInt32(0):
-                lb += self.stance_mismatch_cost
-        var c_base = chunk_idx * MM_DIM
-        var min_ptr = self.chunk_mins.unsafe_ptr()
-        var max_ptr = self.chunk_maxs.unsafe_ptr()
+    def normalize_query_into(self, query: MotionFeature, mut scratch: MmSearchScratch):
+        """Zero-allocation 33-channel query normalization into a reusable `MmSearchScratch`."""
+        scratch.ensure(MM_DIM)
+        var raw = Array[Float32, MM_DIM](fill=0.0)
+        _extract_raw_channels(query, raw)
         for d in range(MM_DIM):
-            var qv = q_norm[d]
-            var lo = min_ptr[unsafe_offset=c_base + d]
-            var hi = max_ptr[unsafe_offset=c_base + d]
-            var below = lo - qv
-            var above = qv - hi
-            var excess = max(Float32(0.0), max(below, above))
-            lb += excess * excess
-        return lb
+            scratch.q_norm[d] = (raw[d] - self.means[d]) * self.scales[d]
+
+    def _normalize_query_list(self, query: MotionFeature) -> List[Float32]:
+        var q_norm = Array[Float32, MM_DIM](fill=0.0)
+        self._normalize_query(query, q_norm)
+        var q_list = List[Float32](capacity=MM_DIM)
+        for d in range(MM_DIM):
+            q_list.append(q_norm[d])
+        return q_list^
 
     def raw_cost_terms(self, f: MotionFeature, query: MotionFeature) -> Array[Float32, 6]:
         var d_p200 = (f.traj_pos_200 - query.traj_pos_200).length_squared()
@@ -411,110 +559,39 @@ struct MotionDatabase(Copyable, Movable):
         var terms = self.raw_cost_terms(f, query)
         return terms[0] + terms[1] + terms[2] + terms[3] + terms[4] + terms[5]
 
-    def _eval_chunk_simd8(
-        self,
-        chunk_idx: Int,
-        q_norm: Array[Float32, MM_DIM],
-        query_stance: Int,
-        cur_clip: Int,
-        cur_time: Float32,
-        cont_idx: Int,
-        continuing_bias: Float32,
-        exclude_window: Float32,
-        mut best_idx: Int,
-        mut best_cost: Float32,
-    ):
-        var c_start = self.chunk_starts[chunk_idx]
-        var c_end = self.chunk_ends[chunk_idx]
-        var g_start = c_start // MM_LANES
-        var g_end = (c_end + MM_LANES - 1) // MM_LANES
-        var soa_ptr = self.soa_features.unsafe_ptr()
-
-        for g in range(g_start, g_end):
-            var g_soa_base = g * MM_DIM * MM_LANES
-            var acc = MM_F8(0.0)
-            for d in range(MM_DIM):
-                var col = soa_ptr.unsafe_load[width=MM_LANES](g_soa_base + d * MM_LANES)
-                var diff = col - MM_F8(q_norm[d])
-                acc += diff * diff
-
-            var frame0 = g * MM_LANES
-            comptime for lane in range(MM_LANES):
-                var idx = frame0 + lane
-                if idx >= c_start and idx < c_end:
-                    if not self.excludes_frame(idx, cur_clip, cur_time, cont_idx, exclude_window):
-                        var cost = acc[lane]
-                        if query_stance >= 0 and self.frames[idx].feature.stance_tag != query_stance:
-                            cost += self.stance_mismatch_cost
-                        if idx == cont_idx:
-                            cost -= continuing_bias
-                        if cost < best_cost:
-                            best_cost = cost
-                            best_idx = idx
-
     def count_pruned_chunks(self, query: MotionFeature) -> Int:
-        """Returns how many 64-frame chunks AABB branch-and-bound prunes for `query`."""
-        if not self.is_finalized or len(self.chunk_starts) <= 1:
+        """Returns how many 64-frame chunks unified `MmDatabase` AABB branch-and-bound prunes."""
+        if not self.is_finalized or self.mm_db.lr_chunk_count() <= 1:
             return 0
         var q_norm = Array[Float32, MM_DIM](fill=0.0)
         self._normalize_query(query, q_norm)
-
-        # Find chunk with smallest lower bound first so upper bound tightens immediately
-        var num_chunks = len(self.chunk_starts)
-        var seed_chunk = 0
-        var min_lb = self._chunk_lower_bound(0, q_norm, query.stance_tag)
-        for c in range(1, num_chunks):
-            var lb = self._chunk_lower_bound(c, q_norm, query.stance_tag)
-            if lb < min_lb:
-                min_lb = lb
-                seed_chunk = c
-
-        var best_idx = 0
-        var best_cost = Float32(1.0e30)
-        self._eval_chunk_simd8(seed_chunk, q_norm, query.stance_tag, -1, 0.0, -1, 0.0, 0.0, best_idx, best_cost)
-
-        var pruned = 0
-        for c in range(num_chunks):
-            if c == seed_chunk:
-                continue
-            var lb = self._chunk_lower_bound(c, q_norm, query.stance_tag)
-            if lb >= best_cost:
-                pruned += 1
-            else:
-                self._eval_chunk_simd8(c, q_norm, query.stance_tag, -1, 0.0, -1, 0.0, 0.0, best_idx, best_cost)
-        return pruned
+        var q_ptr = rebind[Pointer[Float32, ImmAnyOrigin]](Pointer(to=q_norm[0]))
+        return self.mm_db.count_pruned_lr_chunks_ptr(q_ptr, MM_DIM, query.stance_tag, self.stance_mismatch_cost)
 
     def find_best_match(self, query: MotionFeature) -> Tuple[Int, Float32, Float32]:
-        """Finds closest feature match in database. Returns `(clip_index, time_seconds, cost)`."""
+        """Finds closest feature match via zero-alloc unified SIMD8 `MmDatabase.search_unified_ptr`.
+        Returns `(clip_index, time_seconds, cost)`."""
         var n = len(self.frames)
         if n == 0:
             return (-1, Float32(0.0), Float32(1.0e30))
 
-        if self.is_finalized and len(self.chunk_starts) > 0:
+        if self.is_finalized and self.mm_db.nframes == n:
             var q_norm = Array[Float32, MM_DIM](fill=0.0)
             self._normalize_query(query, q_norm)
-
-            var num_chunks = len(self.chunk_starts)
-            var seed_chunk = 0
-            var min_lb = self._chunk_lower_bound(0, q_norm, query.stance_tag)
-            for c in range(1, num_chunks):
-                var lb = self._chunk_lower_bound(c, q_norm, query.stance_tag)
-                if lb < min_lb:
-                    min_lb = lb
-                    seed_chunk = c
-
-            var best_idx = 0
-            var best_cost = Float32(1.0e30)
-            self._eval_chunk_simd8(seed_chunk, q_norm, query.stance_tag, -1, 0.0, -1, 0.0, 0.0, best_idx, best_cost)
-
-            for c in range(num_chunks):
-                if c == seed_chunk:
-                    continue
-                if self._chunk_lower_bound(c, q_norm, query.stance_tag) >= best_cost:
-                    continue
-                self._eval_chunk_simd8(c, q_norm, query.stance_tag, -1, 0.0, -1, 0.0, 0.0, best_idx, best_cost)
-
-            return (self.frames[best_idx].clip_index, self.frames[best_idx].time_seconds, best_cost)
+            var q_ptr = rebind[Pointer[Float32, ImmAnyOrigin]](Pointer(to=q_norm[0]))
+            var res = self.mm_db.search_unified_ptr(
+                q_ptr,
+                MM_DIM,
+                query_stance=query.stance_tag,
+                cont_idx=-1,
+                continuing_bias=Float32(0.0),
+                cur_clip=-1,
+                cur_time=Float32(0.0),
+                exclude_window=Float32(0.0),
+                stance_mismatch_cost=self.stance_mismatch_cost,
+            )
+            var best_idx = res[0] if (res[0] >= 0 and res[0] < n) else 0
+            return (self.frames[best_idx].clip_index, self.frames[best_idx].time_seconds, res[1])
 
         var best_clip = self.frames[0].clip_index
         var best_time = self.frames[0].time_seconds
@@ -528,15 +605,36 @@ struct MotionDatabase(Copyable, Movable):
         return (best_clip, best_time, best_cost)
 
     def continuation_frame(self, cur_clip: Int, cur_time: Float32, exclude_window: Float32) -> Int:
+        """O(1) indexed clip-time continuation lookup when finalized (with O(log N)/fallback)."""
+        if cur_clip < 0 or len(self.frames) == 0:
+            return -1
+        var nearest_dt = max(Float32(0.05), exclude_window)
+        if self.is_finalized and cur_clip in self.clip_spans:
+            try:
+                var sp = self.clip_spans[cur_clip]
+                if sp.uniform and sp.count > 0 and sp.inv_dt > Float32(0.0):
+                    var est = Int(floor((cur_time - sp.first_time) * sp.inv_dt + Float32(0.5)))
+                    var clamped = max(0, min(sp.count - 1, est))
+                    var best_idx = -1
+                    var best_dt = nearest_dt
+                    var lo = max(0, clamped - 2)
+                    var hi = min(sp.count - 1, clamped + 2)
+                    for offset in range(lo, hi + 1):
+                        var idx = sp.start_idx + offset
+                        var d_abs = abs(self.frames[idx].time_seconds - cur_time)
+                        if d_abs <= best_dt:
+                            best_dt = d_abs
+                            best_idx = idx
+                    return best_idx
+            except:
+                pass
         var cont_idx = -1
-        if cur_clip >= 0:
-            var nearest_dt = max(Float32(0.05), exclude_window)
-            for i in range(len(self.frames)):
-                if self.frames[i].clip_index == cur_clip:
-                    var dt_abs = abs(self.frames[i].time_seconds - cur_time)
-                    if dt_abs <= nearest_dt:
-                        nearest_dt = dt_abs
-                        cont_idx = i
+        for i in range(len(self.frames)):
+            if self.frames[i].clip_index == cur_clip:
+                var dt_abs = abs(self.frames[i].time_seconds - cur_time)
+                if dt_abs <= nearest_dt:
+                    nearest_dt = dt_abs
+                    cont_idx = i
         return cont_idx
 
     def excludes_frame(self, idx: Int, cur_clip: Int, cur_time: Float32, cont_idx: Int, window: Float32) -> Bool:
@@ -566,35 +664,23 @@ struct MotionDatabase(Copyable, Movable):
 
         var cont_idx = self.continuation_frame(cur_clip, cur_time, exclude_window)
 
-        if self.is_finalized and len(self.chunk_starts) > 0:
+        if self.is_finalized and self.mm_db.nframes == n:
             var q_norm = Array[Float32, MM_DIM](fill=0.0)
             self._normalize_query(query, q_norm)
-
-            var num_chunks = len(self.chunk_starts)
-            var seed_chunk = (cont_idx // MM_CHUNK_SIZE) if cont_idx >= 0 else 0
-            var best_idx = -1
-            var best_cost = Float32(1.0e30)
-
-            self._eval_chunk_simd8(
-                seed_chunk, q_norm, query.stance_tag,
-                cur_clip, cur_time, cont_idx, continuing_bias, exclude_window,
-                best_idx, best_cost,
+            var q_ptr = rebind[Pointer[Float32, ImmAnyOrigin]](Pointer(to=q_norm[0]))
+            var res = self.mm_db.search_unified_ptr(
+                q_ptr,
+                MM_DIM,
+                query_stance=query.stance_tag,
+                cont_idx=cont_idx,
+                continuing_bias=continuing_bias,
+                cur_clip=cur_clip,
+                cur_time=cur_time,
+                exclude_window=exclude_window,
+                stance_mismatch_cost=self.stance_mismatch_cost,
             )
-
-            var bias_allowance = max(Float32(0.0), continuing_bias) if cont_idx >= 0 else Float32(0.0)
-            for c in range(num_chunks):
-                if c == seed_chunk:
-                    continue
-                if self._chunk_lower_bound(c, q_norm, query.stance_tag) - bias_allowance >= best_cost:
-                    continue
-                self._eval_chunk_simd8(
-                    c, q_norm, query.stance_tag,
-                    cur_clip, cur_time, cont_idx, continuing_bias, exclude_window,
-                    best_idx, best_cost,
-                )
-
-            if best_idx >= 0:
-                return best_idx
+            if res[0] >= 0:
+                return res[0]
             return cont_idx if cont_idx >= 0 else 0
 
         var best_idx = -1
@@ -766,3 +852,239 @@ struct MotionDatabase(Copyable, Movable):
                     feat.traj_facing_800 = rel_yaw
 
             self.add_frame(clip_index, k, t0, feat)
+
+
+# =========================================================================
+# Unified ECS `MotionMatchingComponent` (One-Path `MmController` / `MmDatabase`)
+# =========================================================================
+
+
+struct MotionMatchingComponent(Component, Copyable, Movable):
+    """Unified one-path ECS Motion Matching component (#048) driven exclusively by
+    `MmController` + `MmDatabase` (`MM_BACKEND_MM_DB` default, or `MM_BACKEND_LMM` with
+    `LmmNetworks`), featuring KCC clamping, terrain-raycast foot locking, and spatial
+    foot-stride warping directly on `MmController`."""
+    comptime COMPONENT_ID: UInt64 = comp_hash64("flint.anim.MotionMatchingComponent")
+    comptime STORAGE_MODE: Int = STORAGE_TABLE
+
+    var backend: Int
+    var lmm_controllers: List[MmController]  # 0 or 1 active MmController (+ optional LmmNetworks)
+    var lmm_bone_to_node: List[Int]          # maps MmDatabase bone index -> NativeModel node index
+    var stance_tag: Int
+    var stance_mismatch_cost: Float32
+    var desired_vel_world: Vec3
+    var desired_facing_rad: Float32
+    var ground_y_model: Float32
+    var clamp_to_kcc: Bool
+    var apply_stride_warp: Bool
+    var enabled: Bool
+    var last_contacts: Array[Bool, 2]
+    var last_leg_ground_y: Array[Float32, 2]
+
+    def __init__(out self):
+        self.backend = MM_BACKEND_MM_DB
+        self.lmm_controllers = List[MmController]()
+        self.lmm_bone_to_node = List[Int]()
+        self.stance_tag = STANCE_GROUND
+        self.stance_mismatch_cost = Float32(100.0)
+        self.desired_vel_world = Vec3()
+        self.desired_facing_rad = Float32(0.0)
+        self.ground_y_model = Float32(0.0)
+        self.clamp_to_kcc = True
+        self.apply_stride_warp = True
+        self.enabled = True
+        self.last_contacts = [False, False]
+        self.last_leg_ground_y = [Float32(0.0), Float32(0.0)]
+
+    def __init__(out self, *, copy: Self):
+        self.backend = copy.backend
+        self.lmm_controllers = copy.lmm_controllers.copy()
+        self.lmm_bone_to_node = copy.lmm_bone_to_node.copy()
+        self.stance_tag = copy.stance_tag
+        self.stance_mismatch_cost = copy.stance_mismatch_cost
+        self.desired_vel_world = copy.desired_vel_world
+        self.desired_facing_rad = copy.desired_facing_rad
+        self.ground_y_model = copy.ground_y_model
+        self.clamp_to_kcc = copy.clamp_to_kcc
+        self.apply_stride_warp = copy.apply_stride_warp
+        self.enabled = copy.enabled
+        self.last_contacts = copy.last_contacts.copy()
+        self.last_leg_ground_y = copy.last_leg_ground_y.copy()
+
+    def attach_mm_controller(
+        mut self,
+        var ctrl: MmController,
+        var bone_to_node: List[Int],
+        use_lmm: Bool = True,
+    ):
+        """Attaches an `MmController` (with or without `LmmNetworks`) as the unified backend."""
+        ctrl.lmm_enabled = use_lmm and ctrl.has_networks()
+        if ctrl.query_stance < 0 and len(ctrl.db.frame_stances) == ctrl.db.nframes and ctrl.db.nframes > 0:
+            ctrl.query_stance = self.stance_tag
+        self.lmm_controllers.clear()
+        self.lmm_controllers.append(ctrl^)
+        self.lmm_bone_to_node = bone_to_node^
+        self.backend = MM_BACKEND_LMM if (use_lmm and self.lmm_controllers[0].has_networks()) else MM_BACKEND_MM_DB
+
+    def set_stance(mut self, stance: Int):
+        """Sets discrete `stance_tag` / `query_stance` on the attached `MmController`."""
+        self.stance_tag = stance
+        if len(self.lmm_controllers) > 0:
+            self.lmm_controllers[0].query_stance = stance
+
+    def has_mm_controller(self) -> Bool:
+        return len(self.lmm_controllers) > 0
+
+    def _build_mm_input(self, mc: MmController, eff_vel_world: Vec3) -> MmInput:
+        """Builds an `MmInput` with `camera_azimuth=0` and explicit `strafe=True` + world `look`
+        derived from `desired_facing_rad` so world velocity is NEVER double-rotated."""
+        var des_spd = sqrt(eff_vel_world.x * eff_vel_world.x + eff_vel_world.z * eff_vel_world.z)
+        var move_v = Vec3()
+        var walk_flag = True
+        if des_spd > Float32(1.0e-4):
+            walk_flag = des_spd <= (mc.cfg.walk_fwrd_speed + mc.cfg.run_fwrd_speed) * Float32(0.5)
+            var ref_spd = max(
+                Float32(0.25),
+                mc.cfg.walk_fwrd_speed if walk_flag else mc.cfg.run_fwrd_speed,
+            )
+            move_v = Vec3(eff_vel_world.x / ref_spd, Float32(0.0), eff_vel_world.z / ref_spd)
+            var ml = move_v.length()
+            if ml > Float32(1.0):
+                move_v = move_v * (Float32(1.0) / ml)
+        var look_v = Vec3(det_sin(self.desired_facing_rad), Float32(0.0), det_cos(self.desired_facing_rad))
+        return MmInput(move_v, look_v, walk_flag, True, Float32(0.0))
+
+    def _apply_mm_pose_and_contacts(
+        mut self,
+        mut skel: SkeletonInstance,
+        model: NativeModel,
+        dt: Float32,
+        eff_vel_world: Vec3,
+        root_pos_world: Vec3,
+        root_rot_world: Quat,
+        phys_addr: Int,
+        ignore_body_id: Int,
+    ):
+        var res = self.lmm_controllers[0].apply_pose_and_contacts(
+            skel,
+            model,
+            self.lmm_bone_to_node,
+            dt,
+            eff_vel_world,
+            root_pos_world,
+            root_rot_world,
+            self.ground_y_model,
+            self.clamp_to_kcc,
+            self.apply_stride_warp,
+            phys_addr,
+            ignore_body_id,
+        )
+        self.last_contacts = res[0].copy()
+        self.last_leg_ground_y = res[1].copy()
+
+    def step_mm_controller(
+        mut self,
+        mut skel: SkeletonInstance,
+        model: NativeModel,
+        dt: Float32,
+        out_root_pos: Vec3,
+        out_root_rot: Quat = Quat.identity(),
+        kcc_addr: Int = 0,
+        phys_addr: Int = 0,
+        ignore_body_id: Int = -1,
+    ) -> Tuple[Bool, Vec3, Quat]:
+        """Advances the unified `MmController`/`LmmNetworks` backend with:
+        - `camera_azimuth=0` + explicit `strafe=True`/`look` from `desired_facing_rad` (no double rotation),
+        - `MmController.update_kcc` clamping `sim_position`/`sim_rotation` to `CharacterController` when present,
+        - `mc.curr_contacts[0..1]` routed into world-space terrain-raycast foot locking + spatial stride warping.
+        Returns `(ok, sim_position, sim_rotation)`."""
+        if len(self.lmm_controllers) == 0:
+            return (False, Vec3(), Quat.identity())
+        if (
+            self.lmm_controllers[0].query_stance < 0
+            and self.lmm_controllers[0].db.nframes > 0
+            and len(self.lmm_controllers[0].db.frame_stances) == self.lmm_controllers[0].db.nframes
+        ):
+            self.lmm_controllers[0].query_stance = self.stance_tag
+        if self.stance_mismatch_cost > Float32(0.0):
+            self.lmm_controllers[0].cfg.stance_mismatch_cost = self.stance_mismatch_cost
+        # Preserve player stick intent (`desired_vel_world`) for `_build_mm_input` / trajectory prediction!
+        # Reserve `kcc.velocity` strictly for stride-warp scaling and root clamping.
+        var inp = self._build_mm_input(self.lmm_controllers[0], self.desired_vel_world)
+        var stride_vel = self.desired_vel_world
+        if self.clamp_to_kcc and kcc_addr != 0:
+            ref kcc = Pointer[CharacterController, ImmAnyOrigin](unsafe_from_address=kcc_addr)[unsafe_offset=0]
+            var kcc_h = Vec3(kcc.velocity.x, Float32(0.0), kcc.velocity.z)
+            if kcc_h.length_squared() > Float32(1.0e-4):
+                stride_vel = kcc_h
+            self.lmm_controllers[0].update_kcc(inp, kcc, dt)
+        else:
+            self.lmm_controllers[0].update(inp, dt)
+        var out_p = (
+            self.lmm_controllers[0].out.pos[0]
+            if self.lmm_controllers[0].out.count() > 0
+            else self.lmm_controllers[0].sim_position
+        )
+        var out_r = (
+            self.lmm_controllers[0].out.rot[0]
+            if self.lmm_controllers[0].out.count() > 0
+            else self.lmm_controllers[0].sim_rotation
+        )
+        var eff_root_p = (
+            self.lmm_controllers[0].sim_position
+            if (self.clamp_to_kcc and kcc_addr != 0)
+            else out_root_pos
+        )
+        var eff_root_r = (
+            self.lmm_controllers[0].sim_rotation
+            if (self.clamp_to_kcc and kcc_addr != 0)
+            else out_root_rot
+        )
+        self._apply_mm_pose_and_contacts(
+            skel, model, dt, stride_vel, eff_root_p, eff_root_r, phys_addr, ignore_body_id
+        )
+        return (True, out_p, out_r)
+
+    def step_mm_controller_kcc(
+        mut self,
+        mut skel: SkeletonInstance,
+        model: NativeModel,
+        mut kcc: CharacterController,
+        mut physics: PhysicsWorld,
+        dt: Float32,
+        ignore_body_id: Int = -1,
+    ) -> Tuple[Bool, Vec3, Quat]:
+        """Standalone KCC-coupled step invoking `MmController.update_kcc(inp, kcc, physics, dt)` directly,
+        preserving inertialized root offsets (`mc.out - mc.sim`), world-space terrain-raycast foot locking,
+        and spatial stride warping."""
+        if len(self.lmm_controllers) == 0:
+            return (False, Vec3(), Quat.identity())
+        if (
+            self.lmm_controllers[0].query_stance < 0
+            and self.lmm_controllers[0].db.nframes > 0
+            and len(self.lmm_controllers[0].db.frame_stances) == self.lmm_controllers[0].db.nframes
+        ):
+            self.lmm_controllers[0].query_stance = self.stance_tag
+        if self.stance_mismatch_cost > Float32(0.0):
+            self.lmm_controllers[0].cfg.stance_mismatch_cost = self.stance_mismatch_cost
+        var inp = self._build_mm_input(self.lmm_controllers[0], self.desired_vel_world)
+        self.lmm_controllers[0].update_kcc(inp, kcc, physics, dt)
+        var out_p = (
+            self.lmm_controllers[0].out.pos[0]
+            if self.lmm_controllers[0].out.count() > 0
+            else self.lmm_controllers[0].sim_position
+        )
+        var out_r = (
+            self.lmm_controllers[0].out.rot[0]
+            if self.lmm_controllers[0].out.count() > 0
+            else self.lmm_controllers[0].sim_rotation
+        )
+        var sim_p = self.lmm_controllers[0].sim_position
+        var sim_r = self.lmm_controllers[0].sim_rotation
+        var eff_vel = Vec3(kcc.velocity.x, Float32(0.0), kcc.velocity.z)
+        if eff_vel.length_squared() <= Float32(1.0e-4):
+            eff_vel = self.desired_vel_world
+        self._apply_mm_pose_and_contacts(
+            skel, model, dt, eff_vel, sim_p, sim_r, Int(Pointer(to=physics)), ignore_body_id
+        )
+        return (True, out_p, out_r)

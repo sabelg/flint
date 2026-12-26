@@ -1,0 +1,274 @@
+* {
+  box-sizing: border-box;
+}
+[hidden] {
+  display: none !important;
+}
+:root {
+  color-scheme: dark;
+  --edge: #344148;
+  --mint: #93f5cf;
+  --panel: #192126;
+}
+body {
+  margin: 0;
+  background: #101920;
+  color: #e8eef2;
+  font:
+    13px/1.45 system-ui,
+    sans-serif;
+  height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  font-variant-numeric: tabular-nums;
+}
+header,
+footer,
+.row,
+form,
+label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+header,
+footer {
+  background: var(--panel);
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--edge);
+}
+header b {
+  white-space: nowrap;
+}
+i {
+  color: var(--mint);
+  padding: 0 4px;
+}
+h1 {
+  font: inherit;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  margin: 0 auto 0 7px;
+}
+button,
+select,
+input {
+  border-radius: 6px;
+  border: 1px solid #48565e;
+  background: #263239;
+  color: inherit;
+  padding: 6px 8px;
+  font: inherit;
+  cursor: pointer;
+  max-width: 100%;
+}
+button:hover,
+button[aria-pressed="true"] {
+  color: #132826;
+  background: var(--mint);
+}
+input[type="number"] {
+  width: 92px;
+}
+input[type="checkbox"] {
+  accent-color: var(--mint);
+  margin: 0;
+}
+label,
+form {
+  justify-content: space-between;
+  margin: 9px 0;
+}
+label select {
+  max-width: 166px;
+}
+.row {
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+main {
+  min-height: 0;
+  flex: 1;
+  display: flex;
+  position: relative;
+}
+aside {
+  background: var(--panel);
+  padding: 6px 14px 14px;
+  width: 300px;
+  overflow: auto;
+  scrollbar-width: thin;
+  border-right: 1px solid var(--edge);
+}
+#viewport {
+  flex: 1;
+  min-width: 0;
+  position: relative;
+  overflow: hidden;
+}
+#view {
+  display: block;
+  outline: none;
+  width: 100%;
+  height: 100%;
+  cursor: crosshair;
+}
+footer {
+  border-top: 1px solid var(--edge);
+  font-size: 12px;
+  color: #c3d1d3;
+  justify-content: space-between;
+}
+small,
+#mapDatum,
+output {
+  display: block;
+  font-size: 12px;
+  color: #bbcbcf;
+  white-space: pre-line;
+  margin: 6px 0;
+}
+#mapCoord,
+#metrics,
+#cursor {
+  color: var(--mint);
+  white-space: pre-line;
+  font-size: 12px;
+}
+#mapCoord {
+  margin: 12px 0;
+  padding: 10px;
+  border: 1px solid #395052;
+  border-radius: 6px;
+  background: #10191e;
+}
+summary {
+  cursor: pointer;
+  font-weight: 600;
+  padding: 11px 0;
+}
+details {
+  border-top: 1px solid var(--edge);
+}
+details[open] {
+  padding-bottom: 10px;
+}
+.badge,
+#alert {
+  color: #ffcf82;
+  font-size: 12px;
+}
+#note {
+  color: #e8c88e;
+}
+#legend {
+  height: 7px;
+  border-radius: 5px;
+}
+#chart {
+  width: 100%;
+  height: 112px;
+  background: #111b21;
+  border-radius: 5px;
+  display: block;
+  cursor: crosshair;
+}
+a {
+  color: var(--mint);
+}
+#download {
+  margin-top: 6px;
+}
+#tags,
+#mapScale,
+#progress,
+#north,
+#alert {
+  position: absolute;
+  pointer-events: none;
+}
+#tags {
+  inset: 0;
+  overflow: hidden;
+}
+#tags span {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  padding: 1px 5px;
+  font-size: 12px;
+  font-weight: 650;
+  border-radius: 4px;
+  white-space: nowrap;
+  background: #101920ec;
+  color: #fff5bd;
+  border: 1px solid #f2d7928a;
+}
+#mapScale {
+  white-space: nowrap;
+  right: 16px;
+  bottom: 12px;
+  background: #101920cc;
+  text-align: center;
+  border-bottom: 2px solid #b9eee1;
+  font-size: 12px;
+}
+#progress,
+#alert {
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  background: #101b21eb;
+  border: 1px solid #42535d;
+  padding: 8px 14px;
+  border-radius: 7px;
+  text-align: center;
+}
+#alert {
+  top: auto;
+  bottom: 12px;
+  max-width: 66%;
+  padding: 5px 10px;
+}
+#north {
+  pointer-events: auto;
+  top: 13px;
+  right: 14px;
+  border-radius: 50%;
+  width: 44px;
+  height: 44px;
+  background: #15232bee;
+  color: var(--mint);
+}
+#profile {
+  margin-top: 10px;
+}
+#support {
+  color: #ffda9d;
+}
+@media (max-width: 790px) {
+  aside {
+    position: absolute;
+    inset: 0 auto 0 0;
+    max-width: 84vw;
+    z-index: 3;
+  }
+  h1,
+  header b,
+  .badge,
+  #grid {
+    display: none;
+  }
+  #projection {
+    margin-right: auto;
+  }
+  header {
+    gap: 5px;
+    padding: 6px;
+  }
+  button,
+  select {
+    padding: 5px;
+  }
+}

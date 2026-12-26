@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+"""Compile `examples/nature_villa/nature_villa_wasm.mojo` -> `examples/nature_villa/nature_villa.wasm`
+using Flint Engine v5's freestanding Pure-Mojo WASM32 compiler (`tools/sketch_wasm.py`).
+"""
+
+import argparse
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools"))
+import sketch_wasm  # noqa: E402
+
+VILLA_EXPORTS = (
+    "flint_nv_state_size",
+    "flint_nv_init",
+    "flint_nv_build_mesh",
+    "flint_nv_static_idx_count",
+    "flint_nv_static_pos_ptr",
+    "flint_nv_static_rgba_ptr",
+    "flint_nv_static_norm_ptr",
+    "flint_nv_static_uv_ptr",
+    "flint_nv_static_uv1_ptr",
+    "flint_nv_static_idx_ptr",
+    "flint_nv_gen_texture",
+    "flint_nv_tex_ptr",
+    "flint_nv_step",
+    "flint_nv_walk_to",
+    "flint_nv_set_dusk",
+    "flint_nv_set_style",
+    "flint_nv_preview",
+    "flint_nv_camera_ptr",
+    "flint_nv_lights_ptr",
+    "flint_nv_hud_ptr",
+)
+
+
+def find_mojo() -> str:
+    for cand in (
+        ROOT / ".pixi/envs/default/bin/mojo",
+        Path("/home/user/flint/.pixi/envs/default/bin/mojo"),
+    ):
+        if cand.is_file():
+            return str(cand)
+    found = shutil.which("mojo")
+    if found:
+        return found
+    raise FileNotFoundError("Could not locate `mojo` compiler binary")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Build Pure-Mojo Nature Villa 13 WASM32 binary")
+    parser.add_argument("--simd128", action="store_true", help="Enable WebAssembly SIMD128")
+    parser.add_argument("--out", default=str(Path(__file__).resolve().parent / "nature_villa.wasm"))
+    args = parser.parse_args()
+
+    mojo = find_mojo()
+    source = Path(__file__).resolve().parent / "nature_villa_wasm.mojo"
+    dest = Path(args.out).resolve()
+    dest.parent.mkdir(parents=True, exist_ok=True)
+
+    backend = sketch_wasm.create_wasm_backend(mojo=mojo, simd128=args.simd128, atomics=False)
+    linker_cmd = sketch_wasm.resolve_wasm_linker(mojo)
+
+    with tempfile.TemporaryDirectory(prefix="flint-villa-wasm-") as tmp:
+        work = Path(tmp)
+        obj = sketch_wasm._runtime_object(mojo, backend, work, source, "nature_villa_wasm", VILLA_EXPORTS)
+        math_syms = sketch_wasm.MATH_IMPORTS + sketch_wasm.AUDIO_EXTRA_MATH_IMPORTS
+        allowed = math_syms + [name + "f" for name in math_syms]
+        imports_file = work / "imports"
+        imports_file.write_text("\n".join(allowed) + "\n", encoding="utf-8")
+
+        link_args = [
+            *linker_cmd,
+            "--no-entry",
+            "--gc-sections",
+            "--export-memory",
+            "--export=__heap_base",
+            "-z", "stack-size=65536",
+            *[f"--export={sym}" for sym in VILLA_EXPORTS],
+            "--fatal-warnings",
+            "--strip-debug",
+            "--compress-relocations",
+            f"--allow-undefined-file={imports_file}",
+            str(obj),
+            "-o",
+            str(dest),
+        ]
+        subprocess.run(link_args, check=True)
+
+    size_kb = dest.stat().st_size / 1024.0
+    print(f"[Flint Mojo->WASM] Built {dest} ({size_kb:.1f} KiB, {len(VILLA_EXPORTS)} exports, -O3 --Werror)")
+
+
+if __name__ == "__main__":
+    main()

@@ -14,10 +14,15 @@ from std.collections import List
 from std.math import abs, isfinite
 from flint.assets.json import JsonDocument, parse_json
 from flint.assets.json_write import json_quote
+from flint.ui.draw_list import UiDrawList
 
-# Flexbox Axes & Alignment
+# Flexbox Axes, Wrap & Alignment
 comptime FLEX_ROW: Int = 0
 comptime FLEX_COL: Int = 1
+
+comptime FLEX_NOWRAP: Int = 0
+comptime FLEX_WRAP: Int = 1
+comptime FLEX_WRAP_REVERSE: Int = 2
 
 comptime ALIGN_AUTO: Int = -1
 comptime ALIGN_START: Int = 0
@@ -128,6 +133,7 @@ def _dock_json_int(doc: JsonDocument, node: Int) -> Tuple[Bool, Int]:
 struct FlexStyle(Copyable, ImplicitlyCopyable, Movable):
     """Declarative Flexbox container & item style."""
     var direction: Int
+    var wrap: Int
     var align_items: Int
     var align_self: Int
     var justify_content: Int
@@ -143,11 +149,20 @@ struct FlexStyle(Copyable, ImplicitlyCopyable, Movable):
     var pad_r: Float32
     var pad_b: Float32
     var gap: Float32
+    var cross_gap: Float32  # < 0 inherits `gap` when `wrap != FLEX_NOWRAP`
     var fixed_w: Float32   # <= 0 means auto
     var fixed_h: Float32   # <= 0 means auto
+    var glass_lens: Bool
+    var glass_ior: Float32
+    var glass_dispersion: Float32
+    var glass_blur_px: Float32
+    var glass_smin_k: Float32
+    var glass_tint_rgba: UInt32
+    var glass_radius_px: Float32
 
     def __init__(out self, direction: Int = FLEX_COL):
         self.direction = direction
+        self.wrap = FLEX_NOWRAP
         self.align_items = ALIGN_STRETCH
         self.align_self = ALIGN_AUTO
         self.justify_content = JUSTIFY_START
@@ -163,8 +178,43 @@ struct FlexStyle(Copyable, ImplicitlyCopyable, Movable):
         self.pad_r = 0.0
         self.pad_b = 0.0
         self.gap = 0.0
+        self.cross_gap = -1.0
         self.fixed_w = 0.0
         self.fixed_h = 0.0
+        self.glass_lens = False
+        self.glass_ior = Float32(1.50)
+        self.glass_dispersion = Float32(0.048)
+        self.glass_blur_px = Float32(8.0)
+        self.glass_smin_k = Float32(0.0)
+        self.glass_tint_rgba = UInt32(0x4C161C26)
+        self.glass_radius_px = Float32(12.0)
+
+    def with_wrap(self, wrap: Int = FLEX_WRAP, cross_gap: Float32 = -1.0) -> Self:
+        """Enables CSS `flex-wrap` (`FLEX_WRAP` / `FLEX_WRAP_REVERSE`) with optional cross-axis line gap."""
+        var out = self
+        out.wrap = wrap
+        out.cross_gap = cross_gap if isfinite(cross_gap) else Float32(-1.0)
+        return out
+
+    def with_glass(
+        self,
+        tint_rgba: UInt32 = 0x5C161C26,
+        radius_px: Float32 = 12.0,
+        ior: Float32 = 1.50,
+        dispersion: Float32 = 0.048,
+        blur_px: Float32 = 8.0,
+        smin_k: Float32 = 0.0,
+    ) -> Self:
+        """Enables GPU `PRIM_GLASS_LENS` optical surface metadata on this `FlexStyle`."""
+        var out = self
+        out.glass_lens = True
+        out.glass_tint_rgba = tint_rgba
+        out.glass_radius_px = max(Float32(0.0), radius_px) if isfinite(radius_px) else Float32(12.0)
+        out.glass_ior = max(Float32(1.0), min(Float32(2.5), ior)) if isfinite(ior) else Float32(1.50)
+        out.glass_dispersion = max(Float32(0.0), min(Float32(1.0), dispersion)) if isfinite(dispersion) else Float32(0.048)
+        out.glass_blur_px = max(Float32(0.0), min(Float32(64.0), blur_px)) if isfinite(blur_px) else Float32(8.0)
+        out.glass_smin_k = max(Float32(0.0), min(Float32(64.0), smin_k)) if isfinite(smin_k) else Float32(0.0)
+        return out
 
     @staticmethod
     def row(gap: Float32 = 4.0, pad: Float32 = 0.0, align_items: Int = ALIGN_CENTER) -> Self:
@@ -199,6 +249,7 @@ def _sanitize_flex_style(st: FlexStyle) -> FlexStyle:
     out.pad_r = max(Float32(0.0), st.pad_r) if isfinite(st.pad_r) else Float32(0.0)
     out.pad_b = max(Float32(0.0), st.pad_b) if isfinite(st.pad_b) else Float32(0.0)
     out.gap = max(Float32(0.0), st.gap) if isfinite(st.gap) else Float32(0.0)
+    out.cross_gap = st.cross_gap if isfinite(st.cross_gap) else Float32(-1.0)
     out.fixed_w = st.fixed_w if isfinite(st.fixed_w) else Float32(0.0)
     out.fixed_h = st.fixed_h if isfinite(st.fixed_h) else Float32(0.0)
     return out
@@ -242,6 +293,32 @@ struct FlexTree(Copyable, Movable):
             self.nodes[parent].children.append(idx)
         return idx
 
+    def emit_glass_backdrops(self, mut dl: UiDrawList) -> Int:
+        """Emits GPU `PRIM_GLASS_LENS` primitives for every laid-out `FlexNode` with `glass_lens=True`."""
+        var emitted = 0
+        for i in range(len(self.nodes)):
+            ref st = self.nodes[i].style
+            if not st.glass_lens:
+                continue
+            var r = self.nodes[i].rect
+            if r.w <= Float32(0.0) or r.h <= Float32(0.0):
+                continue
+            dl.add_glass_lens(
+                r.x,
+                r.y,
+                r.w,
+                r.h,
+                st.glass_tint_rgba,
+                UInt32(0x99EBF6FF),
+                st.glass_radius_px,
+                st.glass_ior,
+                st.glass_dispersion,
+                st.glass_blur_px,
+                st.glass_smin_k,
+            )
+            emitted += 1
+        return emitted
+
     def _measure_single_node(mut self, idx: Int):
         var n_ch = len(self.nodes[idx].children)
         var st = _sanitize_flex_style(self.nodes[idx].style)
@@ -283,6 +360,176 @@ struct FlexTree(Copyable, Movable):
         self.nodes[idx].measured_w = max(min_w, min(max_w, w))
         self.nodes[idx].measured_h = max(min_h, min(max_h, h))
 
+    def _solve_wrapped_node(mut self, idx: Int, st: FlexStyle, inner: RectF):
+        """Multi-line CSS `flex-wrap` (`FLEX_WRAP` / `FLEX_WRAP_REVERSE`) line breaker & solver."""
+        var n_ch = len(self.nodes[idx].children)
+        var is_row = st.direction == FLEX_ROW
+        var main_avail = inner.w if is_row else inner.h
+        var cross_avail = inner.h if is_row else inner.w
+        var main_gap = max(Float32(0.0), st.gap)
+        var line_gap = st.cross_gap if st.cross_gap >= Float32(0.0) else main_gap
+
+        var base_m = List[Float32](length=n_ch, fill=0.0)
+        var min_m = List[Float32](length=n_ch, fill=0.0)
+        var max_m = List[Float32](length=n_ch, fill=0.0)
+        var pref_c = List[Float32](length=n_ch, fill=0.0)
+        var grow_m = List[Float32](length=n_ch, fill=0.0)
+        var shrink_m = List[Float32](length=n_ch, fill=1.0)
+
+        for i in range(n_ch):
+            var c = self.nodes[idx].children[i]
+            var cst = _sanitize_flex_style(self.nodes[c].style)
+            var mn = max(Float32(0.0), cst.min_w if is_row else cst.min_h)
+            var mx = max(mn, cst.max_w if is_row else cst.max_h)
+            var pref: Float32
+            if cst.basis >= Float32(0.0):
+                pref = cst.basis
+            elif is_row and cst.fixed_w > Float32(0.0):
+                pref = cst.fixed_w
+            elif (not is_row) and cst.fixed_h > Float32(0.0):
+                pref = cst.fixed_h
+            else:
+                var mm = self.nodes[c].measured_w if is_row else self.nodes[c].measured_h
+                pref = mm if isfinite(mm) else Float32(0.0)
+            base_m[i] = max(mn, min(mx, pref))
+            min_m[i] = mn
+            max_m[i] = mx
+            grow_m[i] = max(Float32(0.0), cst.grow)
+            shrink_m[i] = max(Float32(0.0), cst.shrink)
+            var pc: Float32
+            if is_row and cst.fixed_h > Float32(0.0):
+                pc = cst.fixed_h
+            elif (not is_row) and cst.fixed_w > Float32(0.0):
+                pc = cst.fixed_w
+            else:
+                pc = self.nodes[c].measured_h if is_row else self.nodes[c].measured_w
+            var mnc = max(Float32(0.0), cst.min_h if is_row else cst.min_w)
+            var mxc = max(mnc, cst.max_h if is_row else cst.max_w)
+            pref_c[i] = max(mnc, min(mxc, pc if isfinite(pc) else Float32(0.0)))
+
+        # Break children greedily into wrapped flex lines
+        var line_starts = List[Int]()
+        var line_ends = List[Int]()
+        var line_cross = List[Float32]()
+        var i = 0
+        while i < n_ch:
+            var ls = i
+            var used = base_m[i]
+            var max_c = pref_c[i]
+            i += 1
+            while i < n_ch:
+                var add_w = main_gap + base_m[i]
+                if used + add_w > main_avail + Float32(1.0e-3):
+                    break
+                used += add_w
+                if pref_c[i] > max_c:
+                    max_c = pref_c[i]
+                i += 1
+            line_starts.append(ls)
+            line_ends.append(i)
+            line_cross.append(max_c)
+
+        var n_lines = len(line_starts)
+        var total_cross = Float32(0.0)
+        for li in range(n_lines):
+            total_cross += line_cross[li]
+        if n_lines > 1:
+            total_cross += Float32(n_lines - 1) * line_gap
+
+        var cross_cursor = (inner.y if is_row else inner.x)
+        if st.wrap == FLEX_WRAP_REVERSE:
+            cross_cursor = (inner.y + max(Float32(0.0), cross_avail - total_cross)) if is_row else (inner.x + max(Float32(0.0), cross_avail - total_cross))
+
+        for line_ord in range(n_lines):
+            var li = (n_lines - 1 - line_ord) if st.wrap == FLEX_WRAP_REVERSE else line_ord
+            var ls = line_starts[li]
+            var le = line_ends[li]
+            var count = le - ls
+            var lc_sz = line_cross[li]
+            var gaps_w = Float32(max(0, count - 1)) * main_gap
+            var avail_line = max(Float32(0.0), main_avail - gaps_w)
+
+            var line_sizes = List[Float32](length=count, fill=0.0)
+            var sum_base = Float32(0.0)
+            var sum_grow = Float32(0.0)
+            for k in range(count):
+                line_sizes[k] = base_m[ls + k]
+                sum_base += base_m[ls + k]
+                sum_grow += max(Float32(0.0), grow_m[ls + k])
+
+            if avail_line > sum_base and sum_grow > Float32(1.0e-6):
+                var free_sp = avail_line - sum_base
+                for k in range(count):
+                    var g = max(Float32(0.0), grow_m[ls + k])
+                    if g > Float32(0.0):
+                        line_sizes[k] = min(max_m[ls + k], line_sizes[k] + free_sp * (g / sum_grow))
+            elif sum_base > avail_line and sum_base > Float32(1.0e-6):
+                # Shrink proportionally to `cst.shrink * base_m[i]` while clamping at `min_m[i]`.
+                var frozen = List[Bool](length=count, fill=False)
+                for _iter in range(count):
+                    var cur_sum = Float32(0.0)
+                    var sum_sw = Float32(0.0)
+                    for k in range(count):
+                        cur_sum += line_sizes[k]
+                        if not frozen[k]:
+                            var sw = shrink_m[ls + k] * max(Float32(1.0), base_m[ls + k])
+                            if sw > Float32(0.0) and line_sizes[k] > min_m[ls + k] + Float32(1.0e-5):
+                                sum_sw += sw
+                            else:
+                                frozen[k] = True
+                    var overflow = cur_sum - avail_line
+                    if overflow <= Float32(1.0e-4) or sum_sw <= Float32(1.0e-6):
+                        break
+                    var any_clamped = False
+                    for k in range(count):
+                        if frozen[k]:
+                            continue
+                        var sw = shrink_m[ls + k] * max(Float32(1.0), base_m[ls + k])
+                        var target = line_sizes[k] - overflow * (sw / sum_sw)
+                        if target <= min_m[ls + k]:
+                            line_sizes[k] = min_m[ls + k]
+                            frozen[k] = True
+                            any_clamped = True
+                        else:
+                            line_sizes[k] = target
+                    if not any_clamped:
+                        break
+                for k in range(count):
+                    line_sizes[k] = max(min_m[ls + k], line_sizes[k])
+
+            var used_m = Float32(0.0)
+            for k in range(count):
+                used_m += line_sizes[k]
+            var leftover = max(Float32(0.0), avail_line - used_m)
+            var start_off = Float32(0.0)
+            var extra_gap = Float32(0.0)
+            if st.justify_content == JUSTIFY_CENTER:
+                start_off = leftover * Float32(0.5)
+            elif st.justify_content == JUSTIFY_END:
+                start_off = leftover
+            elif st.justify_content == JUSTIFY_SPACE_BETWEEN and count > 1:
+                extra_gap = leftover / Float32(count - 1)
+
+            var cursor_m = (inner.x if is_row else inner.y) + start_off
+            for k in range(count):
+                var ci = ls + k
+                var c = self.nodes[idx].children[ci]
+                var cst = _sanitize_flex_style(self.nodes[c].style)
+                var align = cst.align_self if cst.align_self != ALIGN_AUTO else st.align_items
+                var sm = max(min_m[ci], line_sizes[k])
+                var sc = lc_sz if (align == ALIGN_STRETCH and ((is_row and cst.fixed_h <= Float32(0.0)) or ((not is_row) and cst.fixed_w <= Float32(0.0)))) else min(lc_sz, pref_c[ci])
+                var off_c = Float32(0.0)
+                if align == ALIGN_CENTER:
+                    off_c = max(Float32(0.0), (lc_sz - sc) * Float32(0.5))
+                elif align == ALIGN_END:
+                    off_c = max(Float32(0.0), lc_sz - sc)
+                if is_row:
+                    self.nodes[c].rect = RectF(cursor_m, cross_cursor + off_c, sm, sc)
+                else:
+                    self.nodes[c].rect = RectF(cross_cursor + off_c, cursor_m, sc, sm)
+                cursor_m += sm + main_gap + extra_gap
+            cross_cursor += lc_sz + line_gap
+
     def _solve_single_node(mut self, idx: Int):
         var n_ch = len(self.nodes[idx].children)
         if n_ch == 0:
@@ -291,6 +538,9 @@ struct FlexTree(Copyable, Movable):
         var st = _sanitize_flex_style(self.nodes[idx].style)
         var outer = self.nodes[idx].rect
         var inner = outer.inset(st.pad_l, st.pad_t, st.pad_r, st.pad_b)
+        if st.wrap == FLEX_WRAP or st.wrap == FLEX_WRAP_REVERSE:
+            self._solve_wrapped_node(idx, st, inner)
+            return
         var is_row = st.direction == FLEX_ROW
 
         var main_avail = inner.w if is_row else inner.h
@@ -567,6 +817,7 @@ struct DockSpace(Copyable, Movable):
     var hovered_splitter_node: Int
     var header_height: Float32
     var min_ratio: Float32
+    var min_panel_px: Float32  # logical-px floor for either side of a split (on top of `min_ratio`)
     var dock_style_v2: Bool
     var collapsed_nodes: List[Bool]
 
@@ -577,6 +828,7 @@ struct DockSpace(Copyable, Movable):
         self.hovered_splitter_node = -1
         self.header_height = 24.0
         self.min_ratio = 0.08
+        self.min_panel_px = 32.0
         self.dock_style_v2 = False
         self.collapsed_nodes = List[Bool]()
 
@@ -688,10 +940,29 @@ struct DockSpace(Copyable, Movable):
         return max(mr, min(Float32(1.0) - mr, ratio))
 
     @always_inline
+    def _clamp_ratio_px(self, ratio: Float32, extent: Float32) -> Float32:
+        """`_clamp_ratio` plus the `min_panel_px` floor for a split `extent` px long (a ratio alone
+        lets a panel shrink to a sliver in a small window)."""
+        var r = self._clamp_ratio(ratio)
+        if not isfinite(extent) or extent <= Float32(0.0) or not isfinite(self.min_panel_px) or self.min_panel_px <= Float32(0.0):
+            return r
+        var mr = min(Float32(0.49), self.min_panel_px / extent)
+        return max(mr, min(Float32(1.0) - mr, r))
+
+    @always_inline
     def _is_collapsed_leaf(self, node_id: Int) -> Bool:
-        if (not self.dock_style_v2) or node_id < 0 or node_id >= len(self.nodes):
+        return (
+            self.dock_style_v2
+            and node_id >= 0
+            and node_id < len(self.nodes)
+            and self.nodes[node_id].kind == DOCK_TABS
+            and self.is_node_collapsed(node_id)
+        )
+
+    def split_has_collapsed_child(self, node_id: Int) -> Bool:
+        if node_id < 0 or node_id >= len(self.nodes):
             return False
-        return self.nodes[node_id].kind == DOCK_TABS and self.is_node_collapsed(node_id)
+        return self._is_collapsed_leaf(self.nodes[node_id].child_a) or self._is_collapsed_leaf(self.nodes[node_id].child_b)
 
     @always_inline
     def is_split_collapsed(self, node_id: Int) -> Bool:
@@ -701,36 +972,27 @@ struct DockSpace(Copyable, Movable):
         var k = self.nodes[node_id].kind
         if k != DOCK_SPLIT_H and k != DOCK_SPLIT_V:
             return False
-        return self._is_collapsed_leaf(self.nodes[node_id].child_a) or self._is_collapsed_leaf(self.nodes[node_id].child_b)
+        return self.split_has_collapsed_child(node_id)
 
     @always_inline
     def split_seam_pos(self, node_id: Int) -> Float32:
-        """Returns the solved seam coordinate (`x` for `DOCK_SPLIT_H`, `y` for `DOCK_SPLIT_V`),
-        accounting for collapse-reclaimed `DOCK_TABS` leaves without mutating stored `ratio`."""
+        """Compatibility alias of `split_seam` (solved seam incl. collapse & px floor)."""
+        return self.split_seam(node_id)
+
+    def split_seam(self, node_id: Int) -> Float32:
+        """Solved seam position of split `node_id` (x for `DOCK_SPLIT_H`, y for `DOCK_SPLIT_V`): where
+        its second child starts, which differs from `ratio` when a side is collapsed or px-floored."""
         if node_id < 0 or node_id >= len(self.nodes):
             return Float32(0.0)
         var k = self.nodes[node_id].kind
         var r = self.nodes[node_id].rect
-        var ca = self.nodes[node_id].child_a
+        var ratio = self.nodes[node_id].ratio
         var cb = self.nodes[node_id].child_b
-        var safe_hh = max(Float32(0.0), self.header_height) if isfinite(self.header_height) else Float32(24.0)
+        var has_b = cb >= 0 and cb < len(self.nodes)
         if k == DOCK_SPLIT_H:
-            var col_a = self._is_collapsed_leaf(ca)
-            var col_b = self._is_collapsed_leaf(cb)
-            var rail_w = max(safe_hh, Float32(32.0))
-            if col_a and not col_b:
-                return r.x + min(r.w, rail_w)
-            if col_b and not col_a:
-                return r.x + max(Float32(0.0), r.w - min(r.w, rail_w))
-            return r.x + r.w * self._clamp_ratio(self.nodes[node_id].ratio)
-        elif k == DOCK_SPLIT_V:
-            var col_a = self._is_collapsed_leaf(ca)
-            var col_b = self._is_collapsed_leaf(cb)
-            if col_a and not col_b:
-                return r.y + min(r.h, safe_hh)
-            if col_b and not col_a:
-                return r.y + max(Float32(0.0), r.h - min(r.h, safe_hh))
-            return r.y + r.h * self._clamp_ratio(self.nodes[node_id].ratio)
+            return self.nodes[cb].rect.x if has_b else r.x + r.w * ratio
+        if k == DOCK_SPLIT_V:
+            return self.nodes[cb].rect.y if has_b else r.y + r.h * ratio
         return Float32(0.0)
 
     def solve_layout(mut self, root_rect: RectF):
@@ -743,7 +1005,6 @@ struct DockSpace(Copyable, Movable):
             max(Float32(0.0), root_rect.h) if isfinite(root_rect.h) else Float32(0.0),
         )
         var safe_hh = max(Float32(0.0), self.header_height) if isfinite(self.header_height) else Float32(24.0)
-        var rail_w = max(safe_hh, Float32(32.0))
         var visited = List[Bool](length=len(self.nodes), fill=False)
         var stack_id = List[Int]()
         var stack_rect = List[RectF]()
@@ -762,17 +1023,16 @@ struct DockSpace(Copyable, Movable):
                 self.nodes[node_id].ratio = r
                 var ca = self.nodes[node_id].child_a
                 var cb = self.nodes[node_id].child_b
+                var wa = rect.w * self._clamp_ratio_px(r, rect.w)
+                if not isfinite(wa):
+                    wa = Float32(0.0)
+                # A collapsed panel keeps only its header strip; its sibling takes the rest.
                 var col_a = self._is_collapsed_leaf(ca)
                 var col_b = self._is_collapsed_leaf(cb)
-                var wa: Float32
                 if col_a and not col_b:
-                    wa = min(rect.w, rail_w)
+                    wa = min(safe_hh, rect.w)
                 elif col_b and not col_a:
-                    wa = max(Float32(0.0), rect.w - min(rect.w, rail_w))
-                else:
-                    wa = rect.w * r
-                    if not isfinite(wa):
-                        wa = Float32(0.0)
+                    wa = max(Float32(0.0), rect.w - min(safe_hh, rect.w))
                 var wb = max(Float32(0.0), rect.w - wa)
                 var xb_f64 = Float64(rect.x) + Float64(wa)
                 var xb = Float32(max(-3.4028234e38, min(3.4028234e38, xb_f64)))
@@ -783,17 +1043,15 @@ struct DockSpace(Copyable, Movable):
                 self.nodes[node_id].ratio = r
                 var ca = self.nodes[node_id].child_a
                 var cb = self.nodes[node_id].child_b
+                var ha = rect.h * self._clamp_ratio_px(r, rect.h)
+                if not isfinite(ha):
+                    ha = Float32(0.0)
                 var col_a = self._is_collapsed_leaf(ca)
                 var col_b = self._is_collapsed_leaf(cb)
-                var ha: Float32
                 if col_a and not col_b:
-                    ha = min(rect.h, safe_hh)
+                    ha = min(safe_hh, rect.h)
                 elif col_b and not col_a:
-                    ha = max(Float32(0.0), rect.h - min(rect.h, safe_hh))
-                else:
-                    ha = rect.h * r
-                    if not isfinite(ha):
-                        ha = Float32(0.0)
+                    ha = max(Float32(0.0), rect.h - min(safe_hh, rect.h))
                 var hb = max(Float32(0.0), rect.h - ha)
                 var yb_f64 = Float64(rect.y) + Float64(ha)
                 var yb = Float32(max(-3.4028234e38, min(3.4028234e38, yb_f64)))
@@ -837,13 +1095,15 @@ struct DockSpace(Copyable, Movable):
             if self.is_split_collapsed(i):
                 continue
             var r = self.nodes[i].rect
+            if (k == DOCK_SPLIT_H or k == DOCK_SPLIT_V) and self.split_has_collapsed_child(i):
+                continue  # a collapsed side has no size to drag
             if k == DOCK_SPLIT_H:
-                var seam_x = self.split_seam_pos(i)
+                var seam_x = self.split_seam(i)
                 if my >= r.y and my <= r.bottom() and abs(mx - seam_x) <= hit_half:
                     self.hovered_splitter_node = i
                     break
             elif k == DOCK_SPLIT_V:
-                var seam_y = self.split_seam_pos(i)
+                var seam_y = self.split_seam(i)
                 if mx >= r.x and mx <= r.right() and abs(my - seam_y) <= hit_half:
                     self.hovered_splitter_node = i
                     break
@@ -861,14 +1121,14 @@ struct DockSpace(Copyable, Movable):
                 var nr = (mx - r.x) / r.w
                 if not isfinite(nr):
                     return False
-                self.nodes[dn].ratio = self._clamp_ratio(nr)
+                self.nodes[dn].ratio = self._clamp_ratio_px(nr, r.w)
                 self.solve_layout(root_rect)
                 return True
             elif self.nodes[dn].kind == DOCK_SPLIT_V and r.h > Float32(1.0):
                 var nr = (my - r.y) / r.h
                 if not isfinite(nr):
                     return False
-                self.nodes[dn].ratio = self._clamp_ratio(nr)
+                self.nodes[dn].ratio = self._clamp_ratio_px(nr, r.h)
                 self.solve_layout(root_rect)
                 return True
         return False
@@ -917,7 +1177,8 @@ struct DockSpace(Copyable, Movable):
         var frac = scaled % 1000000
         var digits = String(frac)
         while digits.byte_length() < 6:
-            digits = "0" + digits
+            var updated_digits = "0" + digits
+            digits = updated_digits^
         return "0." + digits
 
     def save_json(self) -> String:

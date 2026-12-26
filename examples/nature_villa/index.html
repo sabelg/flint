@@ -1,0 +1,1401 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>Nature Villa 13 · Flint Pure-Mojo WASM + WebGPU</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%231c1b18'/%3E%3Ctext x='16' y='21' text-anchor='middle' font-family='Georgia,serif' font-size='15' fill='%23efd193'%3E13%3C/text%3E%3C/svg%3E" />
+  <style>
+    :root {
+      --glass: rgba(22, 28, 24, 0.94);
+      --glass-strong: rgba(21, 27, 23, 0.97);
+      --border: rgba(255, 245, 226, 0.16);
+      --gold: #f7d897;
+      --gold-ink: #1e1a12;
+      --text: #f7f3eb;
+      --muted: rgba(242, 236, 224, 0.68);
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; -webkit-user-select: none; }
+    html, body {
+      width: 100%; height: 100%; overflow: hidden; background: #14181f;
+      color: var(--text); font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    #stage { position: relative; width: 100vw; height: 100vh; height: 100dvh; overflow: hidden; }
+    #gpu-canvas { touch-action: none; }
+    #gpu-canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; cursor: grab; }
+    #gpu-canvas:active { cursor: grabbing; }
+
+    /* Top-left Architectural Location Pill */
+    .top-left {
+      position: absolute; top: 18px; left: 18px; z-index: 10;
+      display: flex; flex-direction: column; gap: 8px; pointer-events: none;
+    }
+    .loc-pill {
+      pointer-events: auto; cursor: pointer;
+      display: flex; align-items: center; gap: 12px;
+      padding: 10px 18px 10px 12px; border-radius: 16px;
+      background: var(--glass); border: 1px solid var(--border);
+      backdrop-filter: blur(14px); box-shadow: 0 10px 30px rgba(0, 0, 0, 0.28);
+    }
+    .badge-13 {
+      width: 34px; height: 34px; border-radius: 50%;
+      border: 1px solid rgba(240, 211, 150, 0.55);
+      display: flex; align-items: center; justify-content: center;
+      font-family: Georgia, "Times New Roman", serif; font-size: 15px; color: var(--gold);
+    }
+    .loc-meta { display: flex; flex-direction: column; gap: 2px; }
+    .loc-kicker { font-size: 9px; letter-spacing: 0.18em; color: var(--gold); font-weight: 600; text-transform: uppercase; }
+    .loc-title { font-family: Georgia, "Times New Roman", serif; font-size: 19px; color: var(--text); font-weight: 400; line-height: 1.1; }
+    .engine-pill {
+      align-self: flex-start;
+      padding: 5px 11px; border-radius: 10px; font-size: 10px;
+      font-family: "JetBrains Mono", ui-monospace, monospace;
+      background: rgba(16, 18, 22, 0.72); border: 1px solid rgba(240, 211, 150, 0.26);
+      color: #d8e7ef; backdrop-filter: blur(10px);
+    }
+    .engine-pill b { color: var(--gold); }
+
+    /* Top-right Action Bar (Walk to | Styles | Floor plan | Gallery | Dusk) */
+    .top-right {
+      position: absolute; top: 18px; right: 18px; z-index: 10;
+      display: flex; align-items: center; gap: 6px; padding: 5px;
+      border-radius: 16px; background: var(--glass); border: 1px solid var(--border);
+      backdrop-filter: blur(14px); box-shadow: 0 10px 30px rgba(0, 0, 0, 0.28);
+    }
+    .nav-btn {
+      cursor: pointer; border: none; background: transparent; color: var(--text);
+      padding: 8px 13px; border-radius: 11px; font-size: 12px; font-weight: 500;
+      display: inline-flex; align-items: center; gap: 6px; transition: background 0.15s, color 0.15s;
+    }
+    .nav-btn:hover { background: rgba(255, 255, 255, 0.10); }
+    .nav-btn.primary { background: var(--gold); color: var(--gold-ink); font-weight: 600; }
+    .nav-btn.primary:hover { background: #f6dfad; }
+    .nav-btn.active { background: rgba(240, 211, 150, 0.22); color: var(--gold); }
+    .icon-btn { padding: 8px 10px; font-size: 14px; }
+
+    /* Right Floating Floor Selector (Terrace / First / Ground / Outside) */
+    .floor-rail {
+      position: absolute; right: 18px; top: 50%; transform: translateY(-50%); z-index: 10;
+      display: flex; flex-direction: column; gap: 4px; padding: 6px;
+      border-radius: 16px; background: var(--glass); border: 1px solid var(--border);
+      backdrop-filter: blur(14px); box-shadow: 0 10px 30px rgba(0, 0, 0, 0.28);
+    }
+    .floor-btn {
+      cursor: pointer; border: none; background: transparent; color: var(--muted);
+      padding: 8px 14px; border-radius: 10px; font-size: 12px; font-weight: 500;
+      text-align: left; display: flex; align-items: center; gap: 8px; transition: 0.15s;
+    }
+    .floor-btn::before {
+      content: ""; width: 5px; height: 5px; border-radius: 50%; background: rgba(255,255,255,0.28);
+    }
+    .floor-btn:hover { color: var(--text); background: rgba(255, 255, 255, 0.08); }
+    .floor-btn.active { background: var(--gold); color: var(--gold-ink); font-weight: 600; }
+    .floor-btn.active::before { background: var(--gold-ink); }
+
+    /* Bottom Center Walk Inside CTA + Controls Bar */
+    .bottom-dock {
+      position: absolute; bottom: 18px; left: 50%; transform: translateX(-50%); z-index: 10;
+      display: flex; flex-direction: column; align-items: center; gap: 10px; pointer-events: none;
+    }
+    .walk-cta {
+      pointer-events: auto; cursor: pointer; border: none;
+      padding: 12px 26px; border-radius: 999px;
+      background: var(--gold); color: var(--gold-ink);
+      font-size: 14px; font-weight: 600; letter-spacing: 0.01em;
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.34); transition: transform 0.14s, background 0.14s;
+    }
+    .walk-cta:hover { transform: translateY(-1px); background: #f8e2b2; }
+    .walk-cta.hidden { display: none; }
+    .controls-bar {
+      pointer-events: auto;
+      display: flex; align-items: center; gap: 14px; padding: 7px 14px; border-radius: 12px;
+      background: var(--glass); border: 1px solid var(--border); backdrop-filter: blur(12px);
+      font-size: 11px; color: var(--muted); white-space: nowrap;
+    }
+    .key {
+      display: inline-block; padding: 2px 6px; border-radius: 5px; font-size: 10px;
+      background: rgba(255, 255, 255, 0.10); border: 1px solid rgba(255, 255, 255, 0.16);
+      color: var(--text); font-family: "JetBrains Mono", monospace;
+    }
+
+    /* Glassmorphic Drawers (Walk to, Styles, Floor plans, Gallery) */
+    .drawer {
+      position: absolute; top: 72px; right: 18px; z-index: 15;
+      width: min(350px, calc(100vw - 36px)); max-height: calc(100vh - 150px); overflow-y: auto;
+      padding: 16px; border-radius: 18px;
+      background: var(--glass-strong); border: 1px solid var(--border);
+      backdrop-filter: blur(18px); box-shadow: 0 18px 48px rgba(0, 0, 0, 0.48);
+      display: none;
+    }
+    .drawer.open { display: block; }
+    .drawer h3 {
+      font-family: Georgia, serif; font-size: 16px; font-weight: 400; color: var(--gold);
+      margin-bottom: 10px; display: flex; justify-content: space-between; align-items: center;
+    }
+    .drawer-close {
+      cursor: pointer; border: none; background: transparent; color: var(--muted); font-size: 16px;
+    }
+    .room-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+    .room-item {
+      cursor: pointer; border: 1px solid rgba(255,255,255,0.10); border-radius: 10px;
+      background: rgba(255,255,255,0.04); padding: 9px 10px; text-align: left; color: var(--text);
+      transition: 0.14s;
+    }
+    .room-item:hover { background: rgba(240, 211, 150, 0.16); border-color: rgba(240, 211, 150, 0.45); }
+    .room-item.active { background: rgba(240, 211, 150, 0.24); border-color: var(--gold); }
+    .room-item span { display: block; font-size: 9px; color: var(--gold); text-transform: uppercase; letter-spacing: 0.1em; }
+    .room-item strong { font-size: 12px; font-weight: 500; }
+
+    .style-card {
+      cursor: pointer; display: flex; align-items: center; justify-content: space-between;
+      padding: 10px 12px; border-radius: 12px; margin-bottom: 8px;
+      border: 1px solid rgba(255,255,255,0.10); background: rgba(255,255,255,0.04);
+      color: var(--text); width: 100%; transition: 0.14s;
+    }
+    .style-card:hover { background: rgba(255,255,255,0.09); }
+    .style-card.active { border-color: var(--gold); background: rgba(240, 211, 150, 0.16); }
+    .swatches { display: flex; gap: 4px; }
+    .swatch { width: 16px; height: 16px; border-radius: 50%; border: 1px solid rgba(255,255,255,0.3); }
+
+    #plan-svg { width: 100%; height: 240px; border-radius: 12px; background: rgba(12, 14, 16, 0.7); border: 1px solid var(--border); }
+    .plan-pin { cursor: pointer; }
+    .plan-pin circle { fill: var(--gold); stroke: #1a1814; stroke-width: 1.5; }
+    .plan-pin text { fill: #1a1814; font-size: 8px; font-weight: 700; text-anchor: middle; dominant-baseline: central; pointer-events: none; }
+
+    #error-banner {
+      display: none; position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+      z-index: 30; padding: 18px 24px; border-radius: 14px;
+      background: rgba(65, 16, 20, 0.92); border: 1px solid #ff6b7a; color: #ffd4d8; font-size: 13px;
+    }
+    /* Progressive Stream Progress Overlay */
+    #stream-overlay {
+      position: absolute; inset: 0; z-index: 25;
+      display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px;
+      background: radial-gradient(circle at 50% 42%, rgba(28, 32, 42, 0.94), rgba(14, 16, 22, 0.98));
+      transition: opacity 0.35s ease; pointer-events: auto;
+    }
+    #stream-overlay.done { opacity: 0; pointer-events: none; }
+    .stream-title { font-family: Georgia, serif; font-size: 24px; color: var(--gold); letter-spacing: 0.04em; }
+    .stream-bar-wrap { width: min(300px, 76vw); height: 5px; border-radius: 99px; background: rgba(255,255,255,0.12); overflow: hidden; }
+    .stream-bar-fill { width: 8%; height: 100%; background: linear-gradient(90deg, #d79c5b, #f5dca0); transition: width 0.14s ease-out; }
+    .stream-status { font-size: 11px; color: var(--muted); font-family: "JetBrains Mono", monospace; }
+
+    /* Mobile Touch Thumb-Walk Pad */
+    .touch-pad {
+      display: none; position: absolute; left: 18px; bottom: 24px; z-index: 12;
+      width: 112px; height: 112px; border-radius: 50%;
+      background: rgba(20, 22, 26, 0.56); border: 1px solid rgba(240, 211, 150, 0.35);
+      backdrop-filter: blur(10px); touch-action: none;
+    }
+    .touch-knob {
+      position: absolute; left: 50%; top: 50%; width: 42px; height: 42px;
+      margin: -21px 0 0 -21px; border-radius: 50%;
+      background: rgba(240, 211, 150, 0.85); box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
+      pointer-events: none;
+    }
+    @media (pointer: coarse), (max-width: 760px) {
+      .touch-pad { display: block; }
+      .controls-bar { display: none; }
+      .top-right { top: auto; bottom: 18px; right: 14px; }
+      .bottom-dock { bottom: 82px; }
+      .floor-rail { right: 12px; }
+    }
+    body.hud-hidden .top-left, body.hud-hidden .top-right, body.hud-hidden .floor-rail, body.hud-hidden .bottom-dock, body.hud-hidden .drawer, body.hud-hidden .touch-pad {
+      opacity: 0; pointer-events: none;
+    }
+    #stage { height: 100dvh; }
+    button { font: inherit; color: inherit; cursor: pointer; }
+    button:focus-visible, .plan-pin:focus-visible { outline: 2px solid #fee3aa; outline-offset: 2px; }
+    .loc-pill { text-align: left; font: inherit; }
+    .loc-title { font: 26px/1.12 Georgia, serif; letter-spacing: -1px; }
+    .loc-kicker { margin-bottom: 4px; font: 600 10px/1.2 sans-serif; letter-spacing: .15em; }
+    .badge-13 { width: 43px; height: 43px; font-size: 22px; }
+    .top-left { align-items: start; }
+    .top-left, .top-right { top: max(env(safe-area-inset-top), 2.45vw, 18px); }
+    .top-left { left: max(2.45vw, 18px); }
+    .top-right, .floor-rail { right: max(2.45vw, 18px); }
+    .top-right { gap: 4px; }
+    .top-right, .floor-rail, .loc-pill, .controls-bar { box-shadow: 0 5px 24px #0a120f2b; }
+    .nav-btn, .floor-btn { min-height: 40px; }
+    .nav-btn { gap: 8px; font: 500 14px/1.25 sans-serif; }
+    .nav-btn.primary { font-weight: 650; }
+    .icon-btn { width: 43px; justify-content: center; }
+    .floor-btn { padding-inline: 12px; font: 600 12px/1.25 sans-serif; }
+    .floor-rail { gap: 1px; }
+    .bottom-dock { bottom: max(2.45vw, 18px); gap: 14px; }
+    .walk-cta { display: flex; align-items: center; gap: 15px; height: 52px; font: 600 15px sans-serif; }
+    .controls-bar { gap: 18px; min-height: 46px; color: var(--text); font: 12px sans-serif; border-radius: 16px; }
+    .controls-bar span, .controls-bar button, #show-controls {
+      display: inline-flex; align-items: center; gap: 7px;
+    }
+    .controls-bar button, #show-controls {
+      justify-content: center; color: inherit; border: 0; background: none; height: 30px; width: 29px; border-radius: 6px;
+    }
+    .controls-bar button:hover { background: #ffffff21; }
+    .controls-bar .keys, .controls-bar .tools { gap: 3px; }
+    .controls-bar .tools { padding-left: 9px; border-left: 1px solid var(--border); }
+    .controls-bar .key { width: auto; height: 26px; font: 11px sans-serif; padding: 0 6px; background: #ffffff0f; border: 1px solid var(--border); }
+    #show-controls { display: none; position: absolute; bottom: 22px; right: 20px; background: var(--glass); width: 40px; height: 40px; border-radius: 50%; }
+    body.hud-hidden #show-controls { display: flex; }
+    body.hud-hidden :is(.top-left,.top-right,.drawer,.floor-rail,.bottom-dock,.touch-pad) { visibility: hidden; }
+    body.clean-view #show-controls { display: none; }
+    .drawer { top: 50%; left: 50%; right: auto; transform: translate(-50%, -50%); padding: 22px;
+      width: min(650px, 92vw); max-height: min(80dvh, 760px); background: var(--glass-strong); }
+    .drawer h3 { color: var(--text); font-size: 27px; margin-bottom: 16px; }
+    .drawer h4 { font-size: 10px; letter-spacing: .16em; color: var(--gold); margin: 17px 0 8px; }
+    .drawer-close { background: #ffffff0e; width: 32px; height: 32px; border-radius: 50%; }
+    .room-grid { grid-template-columns: repeat(3,minmax(0,1fr)); gap: 8px; }
+    .room-item { display: flex; align-items: center; gap: 8px; min-height: 40px; }
+    .room-item span { margin: 0; }
+    #drawer-styles, #drawer-help { width: min(435px,92vw); }
+    #drawer-help p { line-height: 1.65; margin: 12px 0; font-size: 14px; }
+    #plan-svg { height: min(355px, 46dvh); }
+    .plan-pin.active circle { fill: var(--text); stroke: var(--gold); }
+    .plan-pin text { font-size: .68px; }
+    .plan-pin circle { stroke-width: .085; }
+    #plan-floors { display: flex; gap: 5px; margin: 0 0 12px; }
+    #plan-floors button { flex: 1; padding: 7px 2px; font-size: 12px; color: inherit; border: 1px solid var(--border); border-radius: 8px; background: #ffffff0a; }
+    #plan-floors .selected { color: var(--gold-ink); background: var(--gold); }
+    #plan-list { margin-top: 10px; }
+    #scrim { position: absolute; inset: 0; z-index: 14; background: #050b0959; }
+    body.capturing #scrim { background: #101713; }
+    .drawer { scrollbar-color: #727970 transparent; scrollbar-width: thin; }
+    #drawer-gallery { width: min(850px, 94vw); }
+    @media (min-width: 761px) {
+      #drawer-gallery { width: min(850px, 94vw, max(560px, 119dvh - 128px)); max-height: 92dvh; }
+    }
+    #gallery-views { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: 9px; }
+    #gallery-views button { position: relative; border: 0; border-radius: 13px; padding: 0; background: #262c27; overflow: hidden; }
+    #gallery-views canvas { display: block; width: 100%; height: auto; }
+    #gallery-views span { position: absolute; bottom: 0; left: 0; right: 0; text-align: left; font-size: 13px;
+      padding: 24px 10px 10px; background: linear-gradient(transparent, #070907d1); }
+    #gallery-views button:hover { outline: 1px solid var(--gold); }
+    @media (pointer: coarse), (max-width: 760px) {
+      .touch-pad { display: block; width: 84px; height: 84px; left: 14px; bottom: calc(86px + env(safe-area-inset-bottom)); }
+      .touch-knob { width: 32px; height: 32px; margin: -16px 0 0 -16px; }
+      .controls-bar { display: none; }
+      .top-left { left: 12px; top: max(12px,env(safe-area-inset-top)); }
+      .top-right, .bottom-dock { right: auto; left: 50%; transform: translateX(-50%); }
+      .top-right { top: auto; bottom: calc(12px + env(safe-area-inset-bottom)); white-space: nowrap; gap: 0; }
+      .nav-btn { padding: 8px 11px; font-size: 13px; gap: 5px; }
+      .icon-btn { width: 40px; }
+      .loc-title { font-size: 21px; }
+      .loc-kicker { font-size: 8px; }
+      .loc-pill { padding: 9px 14px 9px 10px; gap: 9px; }
+      .badge-13 { width: 34px; height: 34px; font-size: 18px; }
+      .bottom-dock { bottom: calc(100px + env(safe-area-inset-bottom)); }
+      .walk-cta { height: 44px; padding: 0 18px; white-space: nowrap; font-size: 13px; gap: 8px; }
+      .floor-rail { right: 9px; padding: 4px; }
+      .floor-btn { font-size: 11px; padding: 6px 8px; gap: 5px; }
+      .room-grid, #gallery-views { grid-template-columns: repeat(2,minmax(0,1fr)); }
+      .drawer { padding: 14px; max-height: 84dvh; }
+      .room-item { padding: 7px 6px; }
+      .engine-pill { white-space: normal; max-width: calc(100vw - 24px); }
+    }
+    @media (max-width: 760px) and (orientation: portrait) {
+      .floor-rail { flex-direction: row-reverse; top: calc(83px + env(safe-area-inset-top)); left: 12px;
+        right: auto; transform: none; padding: 3px; gap: 2px; }
+      .floor-btn { min-height: 34px; padding: 6px 11px; }
+      .floor-btn::before { display: none; }
+    }
+    @media (max-width: 374px) {
+      .nav-btn { padding-inline: 7px; }
+      .touch-pad { width: 64px; height: 64px; left: 9px; }
+      .walk-cta { padding: 0 14px; }
+    }
+    @media (max-height: 505px) {
+      .floor-rail { right: 8px; }
+      .touch-pad { bottom: 18px; }
+      .bottom-dock { bottom: 78px; }
+      .floor-btn { min-height: 33px; }
+    }
+    /* Netlify adds a 194 × 64 badge after load. Keep its hit area clear. */
+    body:has(#nl-badge-frame) #show-controls { bottom: 72px; }
+    @media (max-width: 940px) {
+      body:has(#nl-badge-frame) :is(.top-right, .bottom-dock, .touch-pad) {
+        margin-bottom: 56px;
+      }
+    }
+    @media (max-width: 1280px) and (max-height: 840px) {
+      body:has(#nl-badge-frame) .drawer {
+        top: calc(50% - 32px);
+        max-height: calc(100dvh - 92px);
+      }
+    }
+  </style>
+</head>
+<body>
+  <div id="stage">
+    <canvas id="gpu-canvas" aria-label="Villa walkthrough. Drag to look and use W A S D to move." tabindex="0"></canvas>
+
+    <div class="top-left">
+      <button class="loc-pill" aria-label="Return to street view" id="btn-home" title="Return to street view">
+        <div class="badge-13">13</div>
+        <div class="loc-meta">
+          <div class="loc-kicker" id="loc-kicker">EXTERIOR · FREE WALK</div>
+          <div class="loc-title" id="loc-title">Street view</div>
+        </div>
+      </button>
+      <div hidden class="engine-pill" id="engine-pill">
+        <b>FLINT v5</b> · MOJO WASM + WEBGPU · Loading…
+      </div>
+    </div>
+
+    <div class="top-right">
+      <button class="nav-btn primary" id="btn-walkto" data-icon="route" title="Walk to (M)">Walk to</button>
+      <button class="nav-btn" id="btn-styles" data-icon="styles" title="Styles (T)">Styles</button>
+      <button class="nav-btn icon-btn" id="btn-plan" title="Floor plans (P)" aria-label="Floor plans" data-icon="plan"></button>
+      <button class="nav-btn icon-btn" id="btn-gallery" title="Gallery (G)" aria-label="Gallery" data-icon="gallery"></button>
+      <button class="nav-btn icon-btn" id="btn-dusk" title="Dusk (N)" aria-label="Dusk" data-icon="moon"></button>
+    </div>
+
+    <div class="floor-rail" id="floor-rail">
+      <button class="floor-btn" data-floor="3">Terrace</button>
+      <button class="floor-btn" data-floor="2">First</button>
+      <button class="floor-btn" data-floor="1">Ground</button>
+      <button class="floor-btn active" data-floor="0">Outside</button>
+    </div>
+
+    <div class="bottom-dock">
+      <button class="walk-cta" id="btn-walk-inside">Walk inside <span id="walk-arrow"></span></button>
+      <div class="controls-bar">
+        <span><span class="keys">
+          <button class="key" data-key="KeyW" aria-label="Walk forward">W</button>
+          <button class="key" data-key="KeyA" aria-label="Move left">A</button>
+          <button class="key" data-key="KeyS" aria-label="Step back">S</button>
+          <button class="key" data-key="KeyD" aria-label="Move right">D</button>
+        </span>Move</span>
+        <span data-icon="mouse">Drag to look</span>
+        <span><span class="key">Shift</span> Faster</span>
+        <span class="tools">
+          <button id="btn-lock" data-icon="lock" aria-label="Mouse look" title="Mouse look (L)"></button>
+          <button id="btn-hide" data-icon="hide" aria-label="Hide controls" title="Hide controls (H)"></button>
+          <button id="btn-full" data-icon="full" aria-label="Fullscreen" title="Fullscreen (F)"></button>
+          <button id="btn-help" data-icon="help" aria-label="Help" title="Controls (?)"></button>
+        </span>
+      </div>
+    </div>
+    <button id="show-controls" data-icon="show" aria-label="Show controls"></button>
+    <div id="scrim" hidden></div>
+    <div class="drawer" id="drawer-gallery">
+      <h3>Gallery <button class="drawer-close" data-close>✕</button></h3>
+      <div id="gallery-views"></div>
+    </div>
+    <div class="drawer" id="drawer-help">
+      <h3>Explore the villa <button class="drawer-close" data-close>✕</button></h3>
+      <p>Walk with W A S D or the arrow keys. Hold Shift to move faster. Drag to turn and scroll to zoom.</p>
+      <p>Use M for rooms, P for floor plans and G for the gallery. Choose a gallery view to go there. Press N for dusk or T to change finishes.</p>
+      <p>Press L for mouse look, H to hide controls, F for fullscreen or Escape to return.</p>
+    </div>
+
+    <div class="drawer" id="drawer-walkto">
+      <h3>Walk to <button class="drawer-close" data-close>✕</button></h3>
+      <div id="room-list"></div>
+    </div>
+
+    <div class="drawer" id="drawer-styles">
+      <h3>Material Palette <button class="drawer-close" data-close>✕</button></h3>
+      <div id="style-list"></div>
+    </div>
+
+    <div class="drawer" id="drawer-plan">
+      <h3>Floor plans <button class="drawer-close" data-close>✕</button></h3>
+      <div id="plan-floors"></div>
+      <svg id="plan-svg" aria-label="Floor plan"></svg>
+      <div class="room-grid" id="plan-list"></div>
+    </div>
+
+    <div class="touch-pad" id="touch-pad" aria-label="Touch walk stick">
+      <div class="touch-knob" id="touch-knob"></div>
+    </div>
+
+    <div id="stream-overlay">
+      <div class="badge-13" style="width:46px;height:46px;font-size:20px;">13</div>
+      <div class="stream-title">Nature Villa 13</div>
+      <div class="stream-bar-wrap"><div class="stream-bar-fill" id="stream-bar-fill"></div></div>
+      <div class="stream-status" id="stream-status">Streaming Pure-Mojo WASM…</div>
+    </div>
+
+    <div id="error-banner"></div>
+  </div>
+
+  <!-- Flint Engine v5 Thin WebGPU v37 Executor + Progressive Streamer + WASM Math Bridge (zero Three.js!) -->
+  <script src="./tools/sketch_wasm_math.js?v=37"></script>
+  <script src="./tools/sketch_stream.js?v=37"></script>
+  <script src="./tools/sketch_meshlets.js?v=37"></script>
+  <script src="./tools/sketch_megabuffer.js?v=37"></script>
+  <script src="./tools/sketch_visbuffer.js?v=37"></script>
+  <script src="./tools/sketch_webgpu.js?v=37"></script>
+
+  <script type="module">
+    const params = new URLSearchParams(location.search);
+    let gpuCanvas = document.getElementById("gpu-canvas");
+    const errBox = document.getElementById("error-banner");
+    const enginePill = document.getElementById("engine-pill");
+    enginePill.hidden = !params.has("stats");
+    const locKicker = document.getElementById("loc-kicker");
+    const locTitle = document.getElementById("loc-title");
+    const walkInsideBtn = document.getElementById("btn-walk-inside");
+    const duskBtn = document.getElementById("btn-dusk");
+
+    const symbols = {
+      route: '<circle cx="5" cy="6" r="3"/><circle cx="19" cy="18" r="3"/><path d="M8 6h9a3 3 0 0 1 0 6H7a3 3 0 0 0 0 6h9"/>',
+      styles: '<rect x="3" y="2" width="7" height="20" rx="3"/><path d="m10 9 4-4q1-1 2 0l3 3q1 1 0 2L9 21m7-6h4q2 0 2 2v3q0 2-2 2H7M6.5 18h.1"/>',
+      plan: '<path d="M3 5 9 2l6 3 6-3v17l-6 3-6-3-6 3Zm6-3v17m6-14v17"/>',
+      gallery: '<rect x="6" y="3" width="15" height="15" rx="3"/><circle cx="11" cy="8" r="1.3"/><path d="m7 17 7-7 7 6M2 7v11q0 4 4 4h10"/>',
+      moon: '<path d="M20.7 14.4A9 9 0 0 1 9.6 3.3a9 9 0 1 0 11.1 11.1Z"/>',
+      sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1"/>',
+      arrow: '<path d="M4 12h16m-7-7 7 7-7 7"/>',
+      mouse: '<rect x="6" y="2" width="12" height="20" rx="6"/><path d="M12 6v4"/>',
+      lock: '<path d="M3 9V4h5m8 0h5v5M3 15v5h5m8 0h5v-5"/><circle cx="12" cy="12" r="2"/>',
+      hide: '<path d="M3 3 21 21M9 5q8-2 13 7l-3 4M6 6q-3 2-4 6 6 10 15 6M9 9a4 4 0 0 0 6 6"/>',
+      show: '<path d="M2 12q10-16 20 0-10 16-20 0"/><circle cx="12" cy="12" r="3"/>',
+      full: '<path d="M4 9V4h5m6 0h5v5M4 15v5h5m6 0h5v-5"/>',
+      help: '<circle cx="12" cy="12" r="9"/><path d="M9 9a3 3 0 1 1 5 2l-2 2v1m0 3h.1"/>',
+    };
+    const icon = name => `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${symbols[name]}</svg>`;
+    for (const item of document.querySelectorAll("[data-icon]")) {
+      item.insertAdjacentHTML("afterbegin", icon(item.dataset.icon));
+    }
+    function setLightButton(dusk) {
+      const label = dusk ? "Daylight" : "Dusk";
+      duskBtn.innerHTML = icon(dusk ? "sun" : "moon");
+      duskBtn.title = label + " (N)";
+      duskBtn.setAttribute("aria-label", label);
+      duskBtn.setAttribute("aria-pressed", String(dusk));
+    }
+
+    document.getElementById("walk-arrow").innerHTML = icon("arrow");
+    if (params.has("clean")) document.body.classList.add("hud-hidden", "clean-view");
+
+    const FLOOR_NAMES = ["EXTERIOR", "GROUND FLOOR", "FIRST FLOOR", "ROOF TERRACE"];
+    const FLOOR_DEFAULT_ROOM = [0, 3, 7, 10];
+
+    // Camera X/Z matches the Mojo waypoints. A separate pin can identify
+    // the subject when several viewpoints share the same passage.
+    const ROOMS = [
+      { id: 0,  name: "Street view",      floor: 0, x:  7.72, z: 21.44 },
+      { id: 1,  name: "Entry Courtyard",  floor: 0, x:  2.20, z:  9.20 },
+      { id: 2,  name: "Entry Portico",    floor: 1, x:  1.65, z:  5.40 },
+      { id: 3,  name: "Living Room",      floor: 1, x:  0.75, z:  0.46, pin: [-1.88, 0.30] },
+      { id: 4,  name: "Stone Lounge",     floor: 1, x: -0.47, z:  2.73 },
+      { id: 5,  name: "Dining Gallery",   floor: 1, x:  0.84, z: -0.22, pin: [-1.62, -2.88] },
+      { id: 6,  name: "Stair Atrium",     floor: 1, x:  3.25, z:  1.83 },
+      { id: 7,  name: "Arch Study",       floor: 2, x:  0.23, z:  2.27, pin: [-2.54, 3.87] },
+      { id: 8,  name: "Master Suite",     floor: 2, x:  0.90, z: -1.30, pin: [-1.85, -2.34] },
+      { id: 9,  name: "First Balcony",    floor: 2, x:  1.55, z:  3.84 },
+      { id: 10, name: "Roof Pavilion",    floor: 3, x:  1.35, z:  1.55 },
+      { id: 11, name: "Terrace Overlook", floor: 3, x: -1.15, z:  3.17 },
+    ];
+
+    const STYLES = [
+      {
+        id: 0, name: "Atelier", desc: "Terracotta brick · Teak · Bone stucco",
+        swatches: ["#b85838", "#8b4b24", "#e8e3d8", "#2d2f33"],
+        brick: [1.02, 0.81, 0.89], stucco: [1.10, 1.07, 1.04], timber: [1.04, 0.96, 0.90],
+        stone: [1.00, 0.98, 0.94], fabric: [0.84, 0.80, 0.73], steel: [0.037, 0.041, 0.044],
+      },
+      {
+        id: 1, name: "Honey Oak", desc: "Warm sandstone · Golden oak · Cream linen",
+        swatches: ["#d29a62", "#c4843d", "#f4eedf", "#403830"],
+        brick: [1.22, 1.18, 0.96], stucco: [1.08, 1.04, 0.95], timber: [1.32, 1.24, 0.98],
+        stone: [1.08, 1.02, 0.90], fabric: [0.92, 0.88, 0.78], steel: [0.16, 0.14, 0.12],
+      },
+      {
+        id: 2, name: "Mineral", desc: "Charcoal slate · Pale ash · Limestone",
+        swatches: ["#5a6068", "#9ea29e", "#dfe4e8", "#1f2329"],
+        brick: [0.58, 0.78, 0.92], stucco: [0.94, 0.97, 1.02], timber: [0.78, 0.88, 0.96],
+        stone: [0.88, 0.92, 0.98], fabric: [0.76, 0.79, 0.82], steel: [0.06, 0.07, 0.08],
+      },
+      {
+        id: 3, name: "Sienna", desc: "Kiln clay · Dark walnut · Warm ochre",
+        swatches: ["#943822", "#542c16", "#dfd1bc", "#261d19"],
+        brick: [0.92, 0.74, 0.66], stucco: [0.96, 0.90, 0.80], timber: [0.68, 0.56, 0.48],
+        stone: [0.92, 0.84, 0.74], fabric: [0.78, 0.70, 0.60], steel: [0.08, 0.06, 0.06],
+      },
+    ];
+
+    function showError(msg) {
+      errBox.style.display = "block";
+      errBox.textContent = msg;
+    }
+
+    function packSkyRgbU32(rgb) {
+      const r = Math.max(0, Math.min(255, Math.round(Math.sqrt(Math.max(0, rgb[0])) * 255)));
+      const g = Math.max(0, Math.min(255, Math.round(Math.sqrt(Math.max(0, rgb[1])) * 255)));
+      const b = Math.max(0, Math.min(255, Math.round(Math.sqrt(Math.max(0, rgb[2])) * 255)));
+      return ((0xff << 24) | (r << 16) | (g << 8) | b) >>> 0;
+    }
+
+    function lerp3(a, b, t) {
+      return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+    }
+
+    const streamOverlay = document.getElementById("stream-overlay");
+    const streamBarFill = document.getElementById("stream-bar-fill");
+    const streamStatus = document.getElementById("stream-status");
+
+    function updateStreamProgress(pct, label) {
+      if (streamBarFill) streamBarFill.style.width = `${Math.max(4, Math.min(100, pct))}%`;
+      if (streamStatus && label) streamStatus.textContent = label;
+    }
+
+    function hideStreamOverlay() {
+      if (streamOverlay) streamOverlay.classList.add("done");
+    }
+
+    // Keep the floor plan, camera and geometry available without WebGPU.
+    function startCanvas2DFallback(W, statePtr, mem, wasmKb, loadMs, geometry, setupUiAndControls) {
+      const ctx2d = gpuCanvas.getContext("2d", { alpha: false, willReadFrequently: true });
+      if (!ctx2d) {
+        showError("Neither WebGPU nor 2D canvas is available in this browser.");
+        return;
+      }
+      const buf = mem.buffer;
+      const cameraBuf = new Float32Array(buf, W.flint_nv_camera_ptr(statePtr) >>> 0, 32);
+      const hudState = new Float32Array(buf, W.flint_nv_hud_ptr(statePtr) >>> 0, 16);
+      // The CPU path reuses projected triangles while the camera is stationary.
+      const MESH_PALETTE = [
+        [182, 86, 56], [234, 229, 218], [148, 86, 44], [52, 56, 62],
+        [184, 176, 162], [74, 78, 84], [218, 208, 192], [146, 184, 198],
+        [98, 72, 52], [68, 114, 62], [108, 152, 74], [255, 224, 154], [192, 112, 72],
+      ];
+      const tris = [];
+      for (let mid = 0; mid < geometry.length; mid++) {
+        const src = geometry[mid].source;
+        const pos = src.positions, nrm = src.normals, idx = src.indices;
+        // Stride dense leaf cards cleanly for ultra-smooth software FPS
+        const stride = (mid === 9 || mid === 10) ? 12 : 3;
+        for (let t = 0; t + 2 < idx.length; t += stride) {
+          const i0 = idx[t] * 3, i1 = idx[t + 1] * 3, i2 = idx[t + 2] * 3;
+          tris.push({
+            mid,
+            x0: pos[i0], y0: pos[i0 + 1], z0: pos[i0 + 2],
+            x1: pos[i1], y1: pos[i1 + 1], z1: pos[i1 + 2],
+            x2: pos[i2], y2: pos[i2 + 1], z2: pos[i2 + 2],
+            nx: nrm[i0], ny: nrm[i0 + 1], nz: nrm[i0 + 2],
+          });
+        }
+      }
+      const ctrl = setupUiAndControls(hudState);
+      hideStreamOverlay();
+      let prevNow = performance.now(), fpsSmooth = 60, frameCount = 0;
+      const projBuf = [];
+
+      globalThis.__FLINT_VILLA__ = {
+        goRoom: ctrl.goRoom,
+        setDusk: ctrl.setDusk,
+        setStyle: ctrl.setStyle,
+        getTelemetry: () => ({
+          engine: "Pure-Mojo-WASM32+Canvas2D-Fallback",
+          wasmKb, loadMs, totalTris: tris.length, frameCount, fps: fpsSmooth,
+          duskMix: hudState[5], room: ROOMS[ctrl.getActiveRoom()]?.name,
+        }),
+      };
+
+      function tick2D(now) {
+        const dt = Math.min(0.05, Math.max(0.001, (now - prevNow) / 1000));
+        prevNow = now;
+        fpsSmooth = fpsSmooth * 0.9 + (1 / dt) * 0.1;
+        const inp = ctrl.sampleInput();
+        const rw = gpuCanvas.width, rh = gpuCanvas.height;
+        let aspect = rw / Math.max(1, rh);
+        W.flint_nv_step(statePtr, dt, inp.moveFwd, inp.moveRight, inp.sprint, inp.lookDx, inp.lookDy, inp.zoomDelta, aspect);
+        if (!ctrl.needsRender(inp, frameCount)) {
+          requestAnimationFrame(tick2D);
+          return;
+        }
+        aspect = ctrl.preview(aspect);
+        const dm = hudState[5];
+
+        // Sky gradient
+        const grad = ctx2d.createLinearGradient(0, 0, 0, rh);
+        grad.addColorStop(0, dm > 0.5 ? "#0b1228" : "#4478b5");
+        grad.addColorStop(0.65, dm > 0.5 ? "#382c42" : "#b8d2e8");
+        grad.addColorStop(1, dm > 0.5 ? "#1b1d24" : "#6c737c");
+        ctx2d.fillStyle = grad;
+        ctx2d.fillRect(0, 0, rw, rh);
+
+        const m = cameraBuf;
+        const hw = rw * 0.5, hh = rh * 0.5;
+        projBuf.length = 0;
+        for (let i = 0; i < tris.length; i++) {
+          const tr = tris[i];
+          const w0 = m[3] * tr.x0 + m[7] * tr.y0 + m[11] * tr.z0 + m[15];
+          const w1 = m[3] * tr.x1 + m[7] * tr.y1 + m[11] * tr.z1 + m[15];
+          const w2 = m[3] * tr.x2 + m[7] * tr.y2 + m[11] * tr.z2 + m[15];
+          if (w0 <= 0.25 || w1 <= 0.25 || w2 <= 0.25) continue;
+          const sx0 = hw + ((m[0] * tr.x0 + m[4] * tr.y0 + m[8] * tr.z0 + m[12]) / w0) * hw;
+          const sy0 = hh - ((m[1] * tr.x0 + m[5] * tr.y0 + m[9] * tr.z0 + m[13]) / w0) * hh;
+          const sx1 = hw + ((m[0] * tr.x1 + m[4] * tr.y1 + m[8] * tr.z1 + m[12]) / w1) * hw;
+          const sy1 = hh - ((m[1] * tr.x1 + m[5] * tr.y1 + m[9] * tr.z1 + m[13]) / w1) * hh;
+          const sx2 = hw + ((m[0] * tr.x2 + m[4] * tr.y2 + m[8] * tr.z2 + m[12]) / w2) * hw;
+          const sy2 = hh - ((m[1] * tr.x2 + m[5] * tr.y2 + m[9] * tr.z2 + m[13]) / w2) * hh;
+          if (Math.max(sx0,sx1,sx2) < 0 || Math.min(sx0,sx1,sx2) > rw ||
+              Math.max(sy0,sy1,sy2) < 0 || Math.min(sy0,sy1,sy2) > rh) continue;
+          if (tr.mid !== 7 && tr.mid !== 9 && tr.mid !== 10 &&
+              (sx1-sx0)*(sy2-sy0) >= (sx2-sx0)*(sy1-sy0)) continue;
+          const ndl = Math.max(0, tr.nx * -0.54 + tr.ny * 0.68 + tr.nz * 0.49);
+          const lit = (tr.mid === 11) ? 1.25 : ((0.42 + ndl * 0.68) * (1.0 - dm * 0.48));
+          projBuf.push({ z: (w0 + w1 + w2) * 0.333, sx0, sy0, sx1, sy1, sx2, sy2, mid: tr.mid, lit });
+        }
+        projBuf.sort((a, b) => b.z - a.z);
+        for (let i = 0; i < projBuf.length; i++) {
+          const p = projBuf[i];
+          const base = MESH_PALETTE[p.mid] || MESH_PALETTE[1];
+          const r = Math.min(255, Math.round(base[0] * p.lit));
+          const g = Math.min(255, Math.round(base[1] * p.lit));
+          const b = Math.min(255, Math.round(base[2] * p.lit));
+          ctx2d.fillStyle = p.mid === 7 ? `rgba(${r},${g},${b},0.35)` : `rgb(${r},${g},${b})`;
+          ctx2d.beginPath();
+          ctx2d.moveTo(p.sx0, p.sy0);
+          ctx2d.lineTo(p.sx1, p.sy1);
+          ctx2d.lineTo(p.sx2, p.sy2);
+          ctx2d.closePath();
+          ctx2d.fill();
+        }
+        ctrl.finishFrame();
+        ctrl.syncTick();
+        if ((frameCount & 7) === 0) {
+          if (!enginePill.hidden) enginePill.innerHTML = `<b>FLINT v5</b> · MOJO WASM (${wasmKb} KB) · CANVAS2D FALLBACK · ${Math.round(fpsSmooth)} FPS`;
+        }
+        frameCount++;
+        requestAnimationFrame(tick2D);
+      }
+      requestAnimationFrame(tick2D);
+    }
+
+    async function boot() {
+      const tLoad0 = performance.now();
+      const force2D = params.get("fallback") === "2d";
+      // Supersample fine ironwork and cutout foliage on low-DPI desktops.
+      // Cap the pixel count so a high-DPI screen cannot multiply it unchecked.
+      function resizeCanvas() {
+        const w = Math.max(1, gpuCanvas.clientWidth), h = Math.max(1, gpuCanvas.clientHeight);
+        const scale = force2D ? 1 : Math.min(2, Math.max(1.65, devicePixelRatio || 1),
+          Math.sqrt(3600000 / (w*h)), 8192 / Math.max(w,h));
+        const width = Math.max(1, Math.round(w * scale));
+        const height = Math.max(1, Math.round(h * scale));
+        if (gpuCanvas.width !== width) gpuCanvas.width = width;
+        if (gpuCanvas.height !== height) gpuCanvas.height = height;
+      }
+      // A phone can rotate while the WASM and GPU are still loading.
+      window.addEventListener("resize", resizeCanvas);
+      resizeCanvas();
+
+      // 1. Progressive Priority Stream Loader: Tier 0 WASM + GPU -> Tier 1 PBR+GI Textures -> Tier 2 3D Geometry!
+      let wasmBytesLen = 0;
+      let W = null, mem = null, statePtr = 0, renderer = null;
+      const geometry = [];
+      let totalTris = 0;
+
+      const stream = new globalThis.FlintStreamLoader({
+        concurrency: 2,
+        onProgress: ({ percent, label }) => updateStreamProgress(percent, label),
+      });
+
+      stream.add({
+        id: "wasm-core",
+        label: "Streaming Pure-Mojo WASM core…",
+        priority: 0,
+        weight: 3,
+        run: async () => {
+          const wasmUrl = "./nature_villa.wasm?v=37";
+          const loaded = await globalThis.FlintStreamLoader.loadWasm(wasmUrl, {
+            env: globalThis.flintWasmMathImports(),
+          });
+          wasmBytesLen = loaded.byteLength;
+          if (!wasmBytesLen && wasmUrl.startsWith("data:")) {
+            const payload = wasmUrl.slice(wasmUrl.indexOf(",")+1);
+            wasmBytesLen = payload.length * 3 / 4 - (payload.endsWith("==") ? 2 : payload.endsWith("=") ? 1 : 0);
+          } else if (!wasmUrl.startsWith("data:")) {
+            // A CDN can compress the stream or omit Content-Length entirely.
+            const resource = performance.getEntriesByName(new URL(wasmUrl, document.baseURI).href, "resource").at(-1);
+            wasmBytesLen = resource?.decodedBodySize || wasmBytesLen;
+          }
+          W = loaded.instance.exports;
+          mem = W.memory;
+          const heapBase = (typeof W.__heap_base === "object" ? W.__heap_base.value : W.__heap_base) >>> 0;
+          statePtr = ((heapBase + 63) & ~63) >>> 0;
+          const stateSize = W.flint_nv_state_size() >>> 0;
+          const needBytes = statePtr + stateSize + 65536;
+          if (mem.buffer.byteLength < needBytes) {
+            mem.grow(Math.ceil((needBytes - mem.buffer.byteLength) / 65536));
+          }
+          W.flint_nv_init(statePtr);
+          return true;
+        },
+      });
+
+      stream.add({
+        id: "webgpu-init",
+        label: "Initializing Flint WebGPU v37 (GTAO + Alpha Shadows)…",
+        priority: 0,
+        weight: 2,
+        run: async () => {
+          if (!force2D && navigator.gpu && typeof globalThis.createFlintWebGPURenderer === "function") {
+            try {
+              renderer = await globalThis.createFlintWebGPURenderer(gpuCanvas, {
+                preferredBackend: "webgpu",
+                profile: params.has("stats"),
+                presentation: params.get("presentation") === "latest" ? "latest" : "direct",
+                shadowCache: true,
+              });
+            } catch (error) {
+              console.warn("Flint WebGPU initialization failed", error);
+              renderer = null;
+            }
+            if (!renderer) {
+              // A canvas that acquired a WebGPU context cannot switch to 2D.
+              const fresh = gpuCanvas.cloneNode(false);
+              gpuCanvas.replaceWith(fresh);
+              gpuCanvas = fresh;
+            }
+          }
+          return Boolean(renderer);
+        },
+      });
+
+      stream.add({
+        id: "pbr-textures-gi",
+        label: "Preparing brick, timber, stone, linen and planting…",
+        priority: 1,
+        weight: 3,
+        run: async () => {
+          if (!renderer) return false;
+          const buf = mem.buffer;
+          const texPtr = W.flint_nv_tex_ptr(statePtr) >>> 0;
+          // Six PBR triplets, the secondary-UV lightmap, then bark and linen.
+          for (let tid = 0; tid < 25; tid++) {
+            const dim = W.flint_nv_gen_texture(statePtr, tid);
+            const rgba = new Uint8Array(buf, texPtr, dim * dim * 4).slice();
+            renderer.uploadTexture(tid + 1, dim, dim, rgba);
+          }
+          return true;
+        },
+      });
+
+      stream.add({
+        id: "villa-geometry",
+        label: "Building 3-story villa & botanical leaf cards in Mojo…",
+        priority: 2,
+        weight: 3,
+        run: async () => {
+          const buf = mem.buffer;
+          const stPosPtr = W.flint_nv_static_pos_ptr(statePtr) >>> 0;
+          const stNormPtr = W.flint_nv_static_norm_ptr(statePtr) >>> 0;
+          const stUvPtr = W.flint_nv_static_uv_ptr(statePtr) >>> 0;
+          const stUv1Ptr = typeof W.flint_nv_static_uv1_ptr === "function" ? (W.flint_nv_static_uv1_ptr(statePtr) >>> 0) : 0;
+          const stIdxPtr = W.flint_nv_static_idx_ptr(statePtr) >>> 0;
+          for (let mid = 0; mid < 13; mid++) {
+            const vCount = W.flint_nv_build_mesh(statePtr, mid);
+            if (vCount <= 0) throw new Error("Villa mesh is empty or exceeds staging capacity");
+            const iCount = W.flint_nv_static_idx_count(statePtr);
+            totalTris += Math.floor(iCount / 3);
+            const source = {
+              positions: new Float32Array(buf, stPosPtr, vCount * 3).slice(),
+              normals: new Float32Array(buf, stNormPtr, vCount * 3).slice(),
+              colors: new Uint8Array(buf, W.flint_nv_static_rgba_ptr(statePtr), vCount * 4).slice(),
+              uvs: new Float32Array(buf, stUvPtr, vCount * 2).slice(),
+              indices: new Uint32Array(buf, stIdxPtr, iCount).slice(),
+            };
+            if (stUv1Ptr) {
+              source.uvs1 = new Float32Array(buf, stUv1Ptr, vCount * 2).slice();
+            }
+            const m = { source, topologyRevision: 1, uploadRevision: 1 };
+            geometry.push(m);
+            if (renderer) renderer.uploadMesh(mid, m);
+          }
+          return totalTris;
+        },
+      });
+
+      await stream.runAll();
+      const wasmKb = Math.round(wasmBytesLen / 1024);
+      const loadMs = Math.round(performance.now() - tLoad0);
+
+      // Shared UI + Desktop + Mobile Touch Controls binder (used by both WebGPU & Canvas2D fallback!)
+      let activeStyle = Math.max(0, Math.min(3, parseInt(params.get("style") || "0", 10) || 0));
+      let isDusk = params.get("dusk") === "1";
+      let activeRoom = Math.max(0, Math.min(ROOMS.length - 1, parseInt(params.get("room") || "0", 10) || 0));
+      W.flint_nv_set_style(statePtr, activeStyle);
+      W.flint_nv_set_dusk(statePtr, isDusk ? 1.0 : 0.0, 1);
+      if (activeRoom > 0) W.flint_nv_walk_to(statePtr, activeRoom, 1);
+      W.flint_nv_step(statePtr, 0, 0, 0, 0, 0, 0, 0, gpuCanvas.width / gpuCanvas.height);
+
+      function setupUiAndControls(hudStateRef) {
+        const roomListEl = document.getElementById("room-list");
+        const styleListEl = document.getElementById("style-list");
+        const planSvg = document.getElementById("plan-svg");
+        const drawers = {
+          walkto: document.getElementById("drawer-walkto"),
+          styles: document.getElementById("drawer-styles"),
+          plan: document.getElementById("drawer-plan"),
+          gallery: document.getElementById("drawer-gallery"),
+          help: document.getElementById("drawer-help"),
+        };
+        const gallery = document.getElementById("gallery-views");
+        const scrim = document.getElementById("scrim");
+        let galleryQueue = [];
+        let pendingPhotos = 0;
+        let settle = 0;
+        let lastWidth, lastHeight;
+        const lastHud = new Float32Array(10);
+        // A stationary architectural view should stop submitting GPU work.
+        // Keep sampling the Mojo camera so input and interrupted walks wake it.
+        function needsRender(input, frameCount) {
+          const changed = lastWidth !== gpuCanvas.width || lastHeight !== gpuCanvas.height ||
+            input.zoomDelta || galleryQueue.length || photoTarget ||
+            lastHud.some((value, i) => value !== hudStateRef[i]);
+          lastWidth = gpuCanvas.width;
+          lastHeight = gpuCanvas.height;
+          lastHud.set(hudStateRef.subarray(0, 10));
+          settle = changed ? 0 : settle + 1;
+          return params.has("stats") || frameCount < 12 || settle <= 4;
+        }
+        let openDrawer = "";
+        let opener;
+        let selectedFloor = 0;
+
+        function prepareGallery() {
+          gallery.replaceChildren();
+          galleryQueue = [0, 1, 3, 4, 5, 7, 8, 10, 11].map(id => {
+            const tile = document.createElement("button");
+            const canvas = document.createElement("canvas");
+            canvas.width = 576;
+            canvas.height = 384;
+            const label = document.createElement("span");
+            label.textContent = ROOMS[id].name;
+            tile.append(canvas, label);
+            tile.addEventListener("click", () => goRoom(id, true));
+            gallery.append(tile);
+            return { id, canvas };
+          });
+          document.body.classList.add("capturing");
+        }
+
+        // Only the projection changes for each thumbnail. The visitor keeps
+        // their position, room, zoom and current material palette.
+        function preview(aspect) {
+          const shot = galleryQueue[0];
+          if (!shot) return aspect;
+          const ratio = shot.canvas.width / shot.canvas.height;
+          W.flint_nv_preview(statePtr, shot.id, ratio);
+          return ratio;
+        }
+        // A WebGPU swapchain texture belongs to the compositor. Render gallery
+        // views to their own color target and read it only while the gallery opens.
+        let photoTarget;
+        function target() {
+          if (!galleryQueue.length || !renderer) return null;
+          if (!photoTarget) {
+            const { width, height } = galleryQueue[0].canvas;
+            photoTarget = renderer.device.createTexture({
+              label: "villa gallery", size: [width, height], format: renderer.capabilities.preferredFormat,
+              usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+            });
+          }
+          return photoTarget;
+        }
+        function finishFrame(photo) {
+          const shot = galleryQueue.shift();
+          if (shot) {
+            if (renderer) {
+              pendingPhotos++;
+              photo.then(pixels => {
+                const { width, height } = shot.canvas;
+                const ctx = shot.canvas.getContext("2d", { alpha: false, willReadFrequently: true });
+                ctx.putImageData(new ImageData(pixels, width, height), 0, 0);
+              }).catch(error => {
+                shot.canvas.hidden = true;
+                console.warn("Gallery render failed", error);
+              }).finally(() => {
+                pendingPhotos--;
+                if (!pendingPhotos && !galleryQueue.length) document.body.classList.remove("capturing");
+              });
+            } else {
+              shot.canvas.getContext("2d", { alpha: false, willReadFrequently: true })
+                .drawImage(gpuCanvas, 0, 0, shot.canvas.width, shot.canvas.height);
+            }
+          }
+          if (!galleryQueue.length) {
+            photoTarget?.destroy();
+            photoTarget = null;
+            if (!pendingPhotos) document.body.classList.remove("capturing");
+          }
+        }
+        function toggleDrawer(name) {
+          if (openDrawer === name) name = "";
+          if (!openDrawer && name) opener = document.activeElement;
+          openDrawer = name;
+          galleryQueue = [];
+          document.body.classList.remove("capturing");
+          scrim.hidden = !name;
+          if (name && document.pointerLockElement) document.exitPointerLock();
+          if (name === "gallery") prepareGallery();
+          if (name === "plan") {
+            selectedFloor = Math.round(hudStateRef[7]);
+            renderPlanSvg();
+          }
+          for (const [k, el] of Object.entries(drawers)) {
+            el.classList.toggle("open", k === name);
+            document.getElementById("btn-" + k)?.setAttribute("aria-expanded", String(k === name));
+          }
+          if (name) drawers[name].querySelector("button")?.focus();
+          else opener?.focus();
+        }
+        scrim.addEventListener("click", () => toggleDrawer(""));
+        document.querySelectorAll("[data-close]").forEach(b => b.addEventListener("click", () => toggleDrawer("")));
+
+        function goRoom(rid, instant = false) {
+          if (!Number.isInteger(rid) || !ROOMS[rid]) return;
+          if (openDrawer) toggleDrawer("");
+          activeRoom = rid;
+          const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
+          const changeLevel = Math.max(1, Math.round(hudStateRef[7])) !== Math.max(1, ROOMS[rid].floor);
+          W.flint_nv_walk_to(statePtr, rid, instant || reduced || changeLevel ? 1 : 0);
+          renderRoomsUi();
+        }
+        function setDusk(on) {
+          isDusk = Boolean(on);
+          W.flint_nv_set_dusk(statePtr, isDusk ? 1.0 : 0.0, 0);
+          duskBtn.classList.toggle("active", isDusk);
+          setLightButton(isDusk);
+        }
+        function setStyle(sid) {
+          activeStyle = Math.min(STYLES.length-1, Math.max(0, Math.trunc(sid) || 0));
+          W.flint_nv_set_style(statePtr, activeStyle);
+          renderStylesUi();
+        }
+        function renderRoomsUi() {
+          roomListEl.replaceChildren();
+          for (let floor = 0; floor < FLOOR_NAMES.length; ++floor) {
+            const heading = document.createElement("h4");
+            heading.textContent = FLOOR_NAMES[floor];
+            const list = document.createElement("div");
+            list.className = "room-grid";
+            for (const room of ROOMS.filter(r => r.floor === floor)) list.append(roomButton(room));
+            roomListEl.append(heading, list);
+          }
+        }
+        function roomButton(room) {
+          const button = document.createElement("button");
+          button.className = "room-item" + (room.id === activeRoom ? " active" : "");
+          button.innerHTML = `<span>${String(room.id + 1).padStart(2, "0")}</span><strong>${room.name}</strong>`;
+          button.addEventListener("click", () => goRoom(room.id));
+          return button;
+        }
+        function renderStylesUi() {
+          styleListEl.innerHTML = "";
+          for (const s of STYLES) {
+            const b = document.createElement("button");
+            b.className = "style-card" + (s.id === activeStyle ? " active" : "");
+            b.innerHTML = `
+              <div style="text-align:left">
+                <div style="font-size:13px;font-weight:600">${s.name}</div>
+                <div style="font-size:10px;color:var(--muted);margin-top:2px">${s.desc}</div>
+              </div>
+              <div class="swatches">${s.swatches.map((c) => `<span class="swatch" style="background:${c}"></span>`).join("")}</div>
+            `;
+            b.addEventListener("click", () => setStyle(s.id));
+            styleListEl.appendChild(b);
+          }
+        }
+        function renderPlanSvg() {
+          const exterior = selectedFloor === 0;
+          const selectors = document.getElementById("plan-floors");
+          selectors.replaceChildren();
+          for (const [i, title] of ["Outside", "Ground", "First", "Terrace"].entries()) {
+            const tab = document.createElement("button");
+            tab.textContent = title;
+            tab.classList.toggle("selected", i === selectedFloor);
+            tab.addEventListener("click", () => { selectedFloor = i; renderPlanSvg(); });
+            selectors.append(tab);
+          }
+          const rooms = ROOMS.filter(r => r.floor === selectedFloor);
+          document.getElementById("plan-list").replaceChildren(...rooms.map(roomButton));
+          planSvg.setAttribute("viewBox", exterior ? "-14 -7 28 31" : "-7 -6.3 14 13");
+          // Draw in world metres. The numbered markers point at the rooms,
+          // leaving the small live camera dot free to move independently.
+          const box = (x,z,w,h) => `M${x} ${z}h${w}v${h}h${-w}Z`;
+          const repeat = (n, make) => Array.from({length:n}, (_,i) => make(i)).join(" ");
+          const stairs = box(2.5,-4.12,1.5,3.63) +
+            repeat(14, i => `M2.5 ${-3.88+i*.24}h1.5`) + "M3.25 -1V-3.75m-.21 .32l.21 -.32 .21 .32";
+          const cabinetry = box(-3.58,-4.9,4.16,.71) + repeat(6, i => `M${i*.6-2.97} -4.9v.71`);
+          const dining = box(-2.84,-3.5,2.46,1.27) + repeat(3, i =>
+            box(i*.81-2.67,-3.96,.53,.46) + box(i*.81-2.67,-2.23,.53,.46));
+          const lounge = box(-4.54,-.45,.94,2.97) + box(-3.55,3,3.05,.96) +
+            box(-3.15,1.16,1.26,.97) + box(-1.86,1.16,.69,.97) +
+            "M-4.54 .54h.94M-4.54 1.53h.94M-2.54 3v.96M-1.52 3v.96";
+          const suite = box(-2.9,-3.5,2.1,2.03) + box(-2.78,-3.4,.85,.5) + box(-1.78,-3.4,.85,.5) +
+            box(-3.65,-3.38,.58,.62) + box(-.63,-3.38,.58,.62) + "M-2.9 -2.76h2.1";
+          const pavilion = box(-3.8,-2.3,3.2,.95) + box(-2.95,-.78,1.5,.85) + box(.12,3.48,3.98,.18);
+          const details = [
+            box(-5.1,-5.1,10.2,10.2) + "M-9 7.5H1.12M4.3 7.5H7V-4M-14 9.8H14M-14 22H14M.5 6.12h2.1M.5 5.69h2.1",
+            stairs + cabinetry + dining + lounge + "M1.05 5.15v-1.1M1.05 4.05A1.1 1.1 0 0 1 2.15 5.15",
+            stairs + suite + box(-4.6,-1.1,4.35,4.42) + box(-3.5,3.74,2,.53) +
+              "M-4.6 -1.1l4.35 4.42M-.25 -1.1l-4.35 4.42M-4.6 4.52h7.25",
+            stairs + pavilion + repeat(13, i => `M${-.40-i*.30} -3.2v4.4`),
+          ];
+          const walls = ["", "M1.85 -5V.7", "M1.85 -5V.7M-.3 3.3H1.08M1.87 3.3H5", "M.1 3.5H4.1"];
+          const plants = [
+            [[-9.6,10.3,2.45],[9.55,9.19,2.25],[-6.36,5,1.32],[4.58,7.66,.96],[12.4,1.4,1.74]],
+            [[-4.1,2.92,.33],[-4.1,-.92,.33],[.46,3.51,.32]],
+            [[-3.7,4.84,.28],[-3.1,4.84,.28],[-2.5,4.84,.28],[-1.9,4.84,.28],[-1.3,4.84,.28]],
+            [[-4.15,-1.6,.5],[.16,-1.78,.54],[1.11,-1.74,.36]],
+          ];
+          const garden = plants[selectedFloor].map(([x,z,r]) =>
+            `<circle cx="${x}" cy="${z}" r="${r}"/><circle cx="${x}" cy="${z}" r="${r*.5}"/>`).join("");
+          const sameLevel = selectedFloor === Math.round(hudStateRef[7]);
+          planSvg.innerHTML = `<rect x="-5.2" y="-5.2" width="10.4" height="10.4" fill="#bd885829" stroke="#efd09e" stroke-width=".12"/>
+            <path d="${walls[selectedFloor]}" stroke="#efd09e" fill="none" stroke-width=".12"/>
+            <path d="${details[selectedFloor]}" stroke="#dfc6a6" fill="none" stroke-width="${exterior ? .115 : .054}"/>
+            <g fill="#728b532f" stroke="#95a975" stroke-width="${exterior ? .10 : .045}">${garden}</g>
+            <circle id="plan-player" cx="${hudStateRef[0]}" cy="${hudStateRef[2]}" r="${exterior ? .45 : .22}"
+              fill="#7ddbd4" stroke="#0e1b18" stroke-width=".06" opacity="${sameLevel ? 1 : 0}"/>`;
+          for (const r of rooms) {
+            const g = document.createElementNS("http://www.w3.org/2000/svg", "g");
+            g.setAttribute("class", "plan-pin" + (r.id === activeRoom ? " active" : ""));
+            const [x,z] = r.pin || [r.x,r.z];
+            g.setAttribute("transform", `translate(${x},${z}) scale(${exterior ? 2.2 : 1})`);
+            g.setAttribute("role", "button");
+            g.setAttribute("tabindex", "0");
+            g.setAttribute("aria-label", r.name);
+            g.innerHTML = `<circle r=".56"/><text>${r.id+1}</text><title>${r.name}</title>`;
+            g.addEventListener("click", () => goRoom(r.id));
+            g.addEventListener("keydown", e => { if (e.key === "Enter" || e.key === " ") goRoom(r.id); });
+            planSvg.append(g);
+          }
+        }
+        function syncUiState() {
+          const fl = Math.round(hudStateRef[7] || 0);
+          if (hudStateRef[9] === 0 && activeRoom !== hudStateRef[8]) {
+            activeRoom = hudStateRef[8];
+            renderRoomsUi();
+          }
+          const rm = ROOMS[activeRoom] || ROOMS[0];
+          locKicker.textContent = `${FLOOR_NAMES[fl]} · ${hudStateRef[9] > 0.5 ? "WALKING" : "FREE WALK"}`;
+          locTitle.textContent = rm.name;
+          walkInsideBtn.classList.toggle("hidden", fl !== 0);
+          document.querySelectorAll(".floor-btn").forEach((b) => {
+            b.classList.toggle("active", parseInt(b.dataset.floor, 10) === fl);
+          });
+        }
+        renderRoomsUi();
+        renderStylesUi();
+        renderPlanSvg();
+        duskBtn.classList.toggle("active", isDusk);
+        setLightButton(isDusk);
+
+        document.getElementById("btn-home").addEventListener("click", () => goRoom(0, false));
+        document.getElementById("btn-walk-inside").addEventListener("click", () => goRoom(3, false));
+        document.getElementById("btn-walkto").addEventListener("click", () => toggleDrawer("walkto"));
+        document.getElementById("btn-styles").addEventListener("click", () => toggleDrawer("styles"));
+        document.getElementById("btn-plan").addEventListener("click", () => toggleDrawer("plan"));
+        document.getElementById("btn-gallery").addEventListener("click", () => toggleDrawer("gallery"));
+        duskBtn.addEventListener("click", () => setDusk(!isDusk));
+        document.querySelectorAll(".floor-btn").forEach((b) => {
+          b.addEventListener("click", () => goRoom(FLOOR_DEFAULT_ROOM[Number(b.dataset.floor)], true));
+        });
+
+        const keys = new Set();
+        let dragging = false, lastX = 0, lastY = 0;
+        let lookDx = 0, lookDy = 0, zoomDelta = 0;
+        let touchFwd = 0, touchRight = 0;
+        let touchLookId = null, touchLastX = 0, touchLastY = 0, pinchDist = 0;
+
+        window.addEventListener("keydown", (e) => {
+          const k = e.code;
+          if (e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
+          if (k === "Escape") toggleDrawer("");
+          if (k === "KeyF") fullscreen();
+          if (e.key === "?") toggleDrawer("help");
+          if (!openDrawer) keys.add(k);
+          if (k === "KeyN") setDusk(!isDusk);
+          if (k === "KeyT") toggleDrawer("styles");
+          if (k === "KeyM") toggleDrawer("walkto");
+          if (k === "KeyP") toggleDrawer("plan");
+          if (k === "KeyG") toggleDrawer("gallery");
+          if (k === "KeyH") document.body.classList.toggle("hud-hidden");
+          if (k === "KeyL" && gpuCanvas.requestPointerLock) {
+            try { gpuCanvas.requestPointerLock(); } catch {}
+          }
+        });
+        window.addEventListener("keyup", (e) => keys.delete(e.code));
+        window.addEventListener("blur", () => { keys.clear(); dragging = false; });
+        const fullscreen = async () => {
+          if (document.fullscreenElement) await document.exitFullscreen();
+          else if (document.fullscreenEnabled) await document.documentElement.requestFullscreen();
+        };
+        document.getElementById("btn-full").hidden = !document.fullscreenEnabled;
+        document.getElementById("btn-full").addEventListener("click", fullscreen);
+        document.getElementById("btn-lock").addEventListener("click", () => gpuCanvas.requestPointerLock?.());
+        document.getElementById("btn-help").addEventListener("click", () => toggleDrawer("help"));
+        document.getElementById("btn-hide").addEventListener("click", () => document.body.classList.add("hud-hidden"));
+        document.getElementById("show-controls").addEventListener("click", () => document.body.classList.remove("hud-hidden"));
+        for (const button of document.querySelectorAll("[data-key]")) {
+          button.addEventListener("pointerdown", event => {
+            button.setPointerCapture(event.pointerId);
+            keys.add(button.dataset.key);
+          });
+          button.addEventListener("lostpointercapture", () => keys.delete(button.dataset.key));
+        }
+        gpuCanvas.addEventListener("mousedown", (e) => { dragging = true; lastX = e.clientX; lastY = e.clientY; });
+        window.addEventListener("mouseup", () => { dragging = false; });
+        window.addEventListener("mousemove", (e) => {
+          if (document.pointerLockElement === gpuCanvas) {
+            lookDx -= e.movementX * 0.0026; lookDy -= e.movementY * 0.0022;
+          } else if (dragging) {
+            lookDx -= (e.clientX - lastX) * 0.0034; lookDy -= (e.clientY - lastY) * 0.0028;
+            lastX = e.clientX; lastY = e.clientY;
+          }
+        });
+        gpuCanvas.addEventListener("wheel", (e) => { zoomDelta += Math.sign(e.deltaY); }, { passive: true });
+
+        // Mobile Touch Look-Drag + 2-Finger Pinch-Zoom
+        gpuCanvas.addEventListener("touchstart", (e) => {
+          if (e.targetTouches.length === 1) {
+            const t = e.targetTouches[0];
+            touchLookId = t.identifier; touchLastX = t.clientX; touchLastY = t.clientY;
+          } else if (e.targetTouches.length === 2) {
+            touchLookId = null;
+            const dx = e.targetTouches[0].clientX - e.targetTouches[1].clientX;
+            const dy = e.targetTouches[0].clientY - e.targetTouches[1].clientY;
+            pinchDist = Math.hypot(dx, dy);
+          }
+        }, { passive: true });
+        gpuCanvas.addEventListener("touchmove", (e) => {
+          if (e.targetTouches.length === 1 && touchLookId !== null) {
+            const t = e.targetTouches[0];
+            lookDx -= (t.clientX - touchLastX) * 0.0042;
+            lookDy -= (t.clientY - touchLastY) * 0.0036;
+            touchLastX = t.clientX; touchLastY = t.clientY;
+          } else if (e.targetTouches.length === 2) {
+            const dx = e.targetTouches[0].clientX - e.targetTouches[1].clientX;
+            const dy = e.targetTouches[0].clientY - e.targetTouches[1].clientY;
+            const d = Math.hypot(dx, dy);
+            if (pinchDist > 0) zoomDelta += (pinchDist - d) * 0.035;
+            pinchDist = d;
+          }
+        }, { passive: true });
+        for (const event of ["touchend", "touchcancel"]) {
+          gpuCanvas.addEventListener(event, () => { touchLookId = null; pinchDist = 0; }, { passive: true });
+        }
+
+        // On-Screen Mobile Thumb Walk Pad
+        const touchPad = document.getElementById("touch-pad");
+        const touchKnob = document.getElementById("touch-knob");
+        if (touchPad && touchKnob) {
+          const updatePad = (clientX, clientY) => {
+            const r = touchPad.getBoundingClientRect();
+            const cx = r.left + r.width * 0.5, cy = r.top + r.height * 0.5;
+            const maxR = r.width * 0.36;
+            let dx = clientX - cx, dy = clientY - cy;
+            const dist = Math.hypot(dx, dy);
+            if (dist > maxR) { dx = (dx / dist) * maxR; dy = (dy / dist) * maxR; }
+            touchKnob.style.transform = `translate(${dx.toFixed(1)}px, ${dy.toFixed(1)}px)`;
+            touchRight = dx / maxR;
+            touchFwd = -dy / maxR;
+          };
+          touchPad.addEventListener("pointerdown", e => {
+            touchPad.setPointerCapture(e.pointerId);
+            updatePad(e.clientX, e.clientY);
+          });
+          touchPad.addEventListener("pointermove", e => {
+            if (touchPad.hasPointerCapture(e.pointerId)) updatePad(e.clientX, e.clientY);
+          });
+          touchPad.addEventListener("lostpointercapture", () => {
+            touchFwd = touchRight = 0;
+            touchKnob.style.transform = "translate(0px, 0px)";
+          });
+        }
+
+        return {
+          goRoom, setDusk, setStyle, preview, target, finishFrame, needsRender,
+          getActiveRoom: () => activeRoom,
+          sampleInput: () => {
+            if (openDrawer) return {moveFwd:0, moveRight:0, sprint:0, lookDx:0, lookDy:0, zoomDelta:0};
+            const kFwd = (keys.has("KeyW") || keys.has("ArrowUp") ? 1 : 0) - (keys.has("KeyS") || keys.has("ArrowDown") ? 1 : 0);
+            const kRight = (keys.has("KeyD") || keys.has("ArrowRight") ? 1 : 0) - (keys.has("KeyA") || keys.has("ArrowLeft") ? 1 : 0);
+            const out = {
+              moveFwd: Math.max(-1, Math.min(1, kFwd + touchFwd)),
+              moveRight: Math.max(-1, Math.min(1, kRight + touchRight)),
+              sprint: (keys.has("ShiftLeft") || keys.has("ShiftRight")) ? 1 : 0,
+              lookDx, lookDy, zoomDelta,
+            };
+            lookDx = 0; lookDy = 0; zoomDelta = 0;
+            return out;
+          },
+          syncTick: () => {
+            const pp = document.getElementById("plan-player");
+            if (pp) {
+              pp.setAttribute("cx", hudStateRef[0].toFixed(2));
+              pp.setAttribute("cy", hudStateRef[2].toFixed(2));
+              pp.setAttribute("opacity", selectedFloor === Math.round(hudStateRef[7]) ? "1" : "0");
+            }
+            syncUiState();
+          },
+        };
+      }
+
+      // Automatic non-WebGPU Canvas2D software fallback!
+      if (!renderer) {
+        startCanvas2DFallback(W, statePtr, mem, wasmKb, loadMs, geometry, setupUiAndControls);
+        return;
+      }
+
+      renderer.device.lost?.then(info => {
+        if (info.reason !== "destroyed") showError("Graphics connection lost. Reload to restart the tour.");
+      });
+      // 5. Bind zero-copy views for Mojo's camera, 28 clustered dusk lights & HUD state
+      const buf = mem.buffer;
+      const cameraBuf = new Float32Array(buf, W.flint_nv_camera_ptr(statePtr) >>> 0, 32);
+      const viewProjView = new Float32Array(buf, W.flint_nv_camera_ptr(statePtr) >>> 0, 16);
+      const lightRows = new Float32Array(buf, W.flint_nv_lights_ptr(statePtr) >>> 0, 28 * 16);
+      const hudState = new Float32Array(buf, W.flint_nv_hud_ptr(statePtr) >>> 0, 16);
+      const identityMat = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+      const ctrl = setupUiAndControls(hudState);
+      hideStreamOverlay();
+
+      let prevNow = performance.now();
+      let fpsSmooth = 60.0;
+      let frameCount = 0;
+      let retryFrame = false;
+      const gtaoEnabled = params.get("gtao") !== "0";
+
+      globalThis.__FLINT_VILLA__ = {
+        goRoom: ctrl.goRoom,
+        setDusk: ctrl.setDusk,
+        setStyle: ctrl.setStyle,
+        getTelemetry: () => {
+          const st = renderer.getStats?.() || {};
+          return {
+            engine: "Pure-Mojo-WASM32+WebGPU-ArchViz",
+            wasmKb,
+            loadMs,
+            totalTris,
+            frameCount,
+            fps: fpsSmooth,
+            gpuFrameMs: st.gpuFrameMs,
+            presentation: renderer.presentation?.getStats() ?? null,
+            cpuSubmitMs: st.cpuSubmitMs,
+            gtao: gtaoEnabled,
+            alphaCutoutShadows: Boolean(renderer.capabilities?.alphaCutoutShadows),
+            duskMix: hudState[5],
+            style: STYLES[activeStyle].name,
+            room: ROOMS[activeRoom]?.name,
+          };
+        },
+      };
+
+      function tick(now) {
+        const dt = Math.min(0.05, Math.max(0.001, (now - prevNow) / 1000));
+        prevNow = now;
+        fpsSmooth = fpsSmooth * 0.92 + (1.0 / dt) * 0.08;
+
+        const inp = ctrl.sampleInput();
+        const rw = gpuCanvas.width;
+        const rh = gpuCanvas.height;
+        let aspect = rw / Math.max(1, rh);
+
+        W.flint_nv_step(statePtr, dt, inp.moveFwd, inp.moveRight, inp.sprint, inp.lookDx, inp.lookDy, inp.zoomDelta, aspect);
+        if (!ctrl.needsRender(inp, frameCount) && !retryFrame) return;
+        aspect = ctrl.preview(aspect);
+
+        const dm = hudState[5]; // 0=Daylight, 1=Dusk
+        const stStyle = STYLES[activeStyle];
+
+        // Dynamic Daylight <-> Dusk atmospheric lighting, Half-Res Compute GTAO & AgX exposure grading!
+        renderer.setStylizedPost({
+          exposure: 1.88 + dm * 0.15,
+          bloomStrength: 0.025 + dm * 0.17,
+          gtaoStrength: gtaoEnabled ? (0.84 - dm * 0.17) : 0.0,
+          gtaoRadius: 15.0,
+          lutStrength: 0.0,
+          inkStrength: 0.0,
+          kuwaharaStrength: 0.0,
+          hatchStrength: 0.0,
+        });
+
+        const skyZenith = lerp3([0.256, 0.496, 0.82], [0.052, 0.106, 0.219], dm);
+        const skyHorizon = lerp3([0.78, 0.90, 1.00], [0.245, 0.235, 0.305], dm);
+        const skyPacked = [packSkyRgbU32(skyZenith), packSkyRgbU32(skyHorizon)];
+        const sunDir = lerp3([0.60, 0.85, 0.86], [-0.72, 0.18, -0.66], dm);
+        const sunCol = lerp3([6.68, 6.07, 5.52], [0.52, 0.46, 0.62], dm);
+        const envVal = [0.56 - dm * 0.14, 1.02 - dm * 0.18];
+        const leafBounce = lerp3([0.023, 0.021, 0.009], [0.003, 0.004, 0.001], dm);
+        const emBoost = 2.15 + dm * 4.3;
+        const giStrength = 0.17 - dm * 0.017; // UV1 Baked GI bounce (stronger in daylight, subtle warm glow at dusk!)
+
+        // Each draw uses the material maps generated by the Mojo module.
+        // Texture slots: Brick=1..3, Timber=4..6, Stucco=7..9, Stone=10..12, Asphalt=13..15, Foliage=16..18, GI=19, Bark=20..22, Linen=23..25
+        const draws = [
+          { id: 0,  handle: 1,  matrix: identityMat, color: stStyle.brick,  surface: [0.85, 0.0, 1.0, 0.0], coat: [0.0, 0.2], emission: [0,0,0], maps: [1, 2, 3, 19], lightmapIntensity: giStrength, uvMask: 8, doubleSided: false },
+          { id: 1,  handle: 2,  matrix: identityMat, color: stStyle.stucco, surface: [0.88, 0.0, 1.0, 0.0], coat: [0.0, 0.2], emission: [0,0,0], maps: [7, 8, 9, 19], lightmapIntensity: giStrength * 1.12, uvMask: 8, doubleSided: false },
+          { id: 2,  handle: 3,  matrix: identityMat, color: stStyle.timber, surface: [0.58, 0.0, 1.0, 0.0], coat: [0.22, 0.25], emission: [0,0,0], maps: [4, 5, 6, 19], lightmapIntensity: giStrength * 0.90, uvMask: 8, doubleSided: false },
+          { id: 3,  handle: 4,  matrix: identityMat, color: stStyle.steel,  surface: [0.34, 0.78, 1.0, 0.0], coat: [0.25, 0.2], emission: [0,0,0], maps: [0, 0, 0, 0], doubleSided: false },
+          { id: 4,  handle: 5,  matrix: identityMat, color: stStyle.stone,  surface: [0.88, 0.0, 1.0, 0.0], coat: [0.0, 0.2], emission: [0,0,0], maps: [10, 11, 12, 19], lightmapIntensity: giStrength, uvMask: 8, doubleSided: false },
+          { id: 5,  handle: 6,  matrix: identityMat, color: [1.24, 1.16, 1.06], surface: [0.85, 0.0, 1.0, 0.0], coat: [0.05, 0.4], emission: [0,0,0], maps: [13, 14, 15, 0], doubleSided: false },
+          { id: 6,  handle: 7,  matrix: identityMat, color: stStyle.fabric, surface: [0.92, 0.0, 1.0, 0.35], coat: [0.0, 0.3], emission: [0,0,0], maps: [23, 24, 25, 19], lightmapIntensity: giStrength * 1.15, translucency: 0.35, uvMask: 8, doubleSided: false },
+          { id: 8,  handle: 8,  matrix: identityMat, color: [1.02, 0.96, 0.89], surface: [0.92, 0.0, 1.0, 0.0], coat: [0.0, 0.2], emission: [0,0,0], maps: [20, 21, 22, 0], doubleSided: false },
+          // Alpha-Cutout Botanical Leaf-Card Foliage & Cascading Vines (casts dappled shadows + backlit solar scatter!)
+          { id: 9,  handle: 9,  matrix: identityMat, color: [0.44, 0.31, 0.24], surface: [0.99, 0.0, 1.0, 0.24], specular: 0.23, coat: [0.0, 0.2], emission: leafBounce, maps: [16, 17, 18, 0], alphaCutoff: 0.44, translucency: 0.24, doubleSided: true },
+          { id: 10, handle: 10, matrix: identityMat, color: [0.92, 0.58, 0.36], surface: [0.92, 0.0, 1.0, 0.32], specular: 0.26, coat: [0.0, 0.2], emission: leafBounce, maps: [16, 17, 18, 0], alphaCutoff: 0.44, translucency: 0.32, doubleSided: true },
+          { id: 11, handle: 11, matrix: identityMat, color: [1.0, 0.88, 0.65], surface: [0.2, 0.0, 1.0, 0.0], coat: [0.0, 0.2], emission: [1.0 * emBoost, 0.76 * emBoost, 0.42 * emBoost], maps: [0, 0, 0, 0], doubleSided: false },
+          { id: 12, handle: 12, matrix: identityMat, color: [0.76, 0.44, 0.28], surface: [0.42, 0.12, 1.0, 0.0], coat: [0.4, 0.15], emission: [0,0,0], maps: [0, 0, 0, 0], doubleSided: false },
+          // Translucent Architectural Glazing with Grazing Fresnel Sky Reflections
+          { id: 7,  handle: 13, matrix: identityMat, color: [0.29, 0.25, 0.22], surface: [0.04, 0.12, 0.22, 0.0], opacity: 0.097, glassReflect: 0.21, coat: [1.0, 0.04], emission: [0.02, 0.03, 0.04], maps: [0, 0, 0, 0], doubleSided: true, transparent: true, blend: true },
+        ];
+
+        const outputTexture = ctrl.target();
+        const view = {
+          outputTexture,
+          width: outputTexture?.width ?? rw, height: outputTexture?.height ?? rh,
+          viewProj: viewProjView,
+          eye: [cameraBuf[16], cameraBuf[17], cameraBuf[18]],
+          forward: [cameraBuf[19], cameraBuf[20], cameraBuf[21]],
+          right: [cameraBuf[22], cameraBuf[23], cameraBuf[24]],
+          up: [cameraBuf[25], cameraBuf[26], cameraBuf[27]],
+          tanHalfFov: cameraBuf[28],
+          aspect, halfHeight: 0,
+          time: cameraBuf[30],
+          frame: {
+            sun: sunDir,
+            sunlight: sunCol,
+            sky: skyPacked,
+            environment: envVal,
+            fogDensity: 0.00083 + dm * 0.001,
+            lights: lightRows,
+          },
+          draws,
+          geometry,
+          lightRows,
+        };
+        const photo = outputTexture ? renderer.captureFrame(view) : null;
+        if (outputTexture && !photo) return; // Retry this thumbnail once a staging buffer is free.
+        if (!outputTexture) {
+          // Keep sampling input and retry a blocked view even if the camera settles.
+          retryFrame = renderer.renderFrame(view) === null;
+          if (retryFrame) return;
+        }
+        ctrl.finishFrame(photo);
+        ctrl.syncTick();
+        if ((frameCount & 7) === 0) {
+          const st = renderer.getStats?.() || {};
+          const gpuStr = Number.isFinite(st.gpuFrameMs) ? `${st.gpuFrameMs.toFixed(2)} ms GPU` : `${(st.cpuSubmitMs || 0).toFixed(2)} ms CPU`;
+          if (!enginePill.hidden) enginePill.innerHTML = `<b>FLINT v5</b> · MOJO WASM (${wasmKb} KB) · ${Math.round(fpsSmooth)} FPS · ${gpuStr} · GTAO+GI+LEAF SHADOWS`;
+        }
+
+        frameCount++;
+      }
+
+      renderer.startFrameLoop(tick);
+    }
+
+    boot().catch((err) => {
+      console.error(err);
+      showError(`Init error: ${err?.message || err}`);
+    });
+  </script>
+</body>
+</html>

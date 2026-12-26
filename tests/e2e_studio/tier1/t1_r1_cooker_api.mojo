@@ -200,7 +200,7 @@ def main() raises:
     var flushed = flush_log()
     var lpath = log_path()
     var ltext = read_text(lpath)
-    var log_ok = started and flushed >= 1 and lpath.endswith("/logs/r1_custom_app.log") and ltext.find("hello_r1_api") >= 0
+    var log_ok = started and flushed >= 1 and lpath.endswith("/logs/r1_custom_app.log") and ltext.find("hello_r1_api").or_else(-1) >= 0
     _ = runner.check("t1_api_start_log_uses_app_name", log_ok, "log_path=" + lpath)
 
     pool.stop()

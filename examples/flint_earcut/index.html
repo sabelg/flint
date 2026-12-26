@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Flint Earcut — Pure-Mojo 1.3 WASM + WebGPU Z-Order Polygon Triangulator &amp; 3D Extruder</title>
+  <style>
+    :root {
+      --bg: #070b14;
+      --panel: #0e1626;
+      --panel-2: #152136;
+      --border: #233550;
+      --text: #eef3fc;
+      --muted: #8fa4c2;
+      --accent: #38bdf8;
+      --emerald: #34d399;
+      --rose: #fb7185;
+      --gold: #fbbf24;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%; height: 100%;
+      background: var(--bg); color: var(--text);
+      font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-size: 12.5px; overflow: hidden;
+    }
+    .shell { display: grid; grid-template-rows: 50px 1fr 28px; width: 100vw; height: 100vh; }
+    header {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 0 16px; gap: 10px;
+      background: linear-gradient(180deg, #121d31 0%, #0d1524 100%);
+      border-bottom: 1px solid var(--border);
+    }
+    .brand { display: flex; align-items: center; gap: 9px; font-weight: 700; font-size: 14px; white-space: nowrap; }
+    .dot {
+      width: 9px; height: 9px; border-radius: 50%;
+      background: linear-gradient(135deg, var(--accent), var(--gold));
+      box-shadow: 0 0 10px rgba(56, 189, 248, 0.8);
+    }
+    .pill {
+      font-size: 10px; font-weight: 600; padding: 2px 8px; border-radius: 999px;
+      background: rgba(56, 189, 248, 0.14); color: var(--accent);
+      border: 1px solid rgba(56, 189, 248, 0.34);
+    }
+    .row { display: flex; align-items: center; gap: 6px; }
+    button {
+      font: inherit; font-size: 11.5px; white-space: nowrap;
+      color: var(--text); background: var(--panel-2);
+      border: 1px solid var(--border); border-radius: 7px;
+      padding: 5px 10px; cursor: pointer;
+      transition: background 0.14s ease, border-color 0.14s ease;
+    }
+    button:hover { background: #1c2c47; border-color: #3d5c86; }
+    button.active { background: rgba(56, 189, 248, 0.20); border-color: var(--accent); color: #f0f9ff; font-weight: 600; }
+    .btn-primary { background: linear-gradient(135deg, #0284c7, #0ea5e9); border-color: #38bdf8; color: #fff; font-weight: 600; }
+
+    .workspace { display: grid; grid-template-columns: 372px 1fr; min-height: 0; }
+    aside {
+      background: var(--panel); border-right: 1px solid var(--border);
+      padding: 11px 12px; overflow-y: auto;
+      display: flex; flex-direction: column; gap: 10px;
+    }
+    .card {
+      background: #0b1220; border: 1px solid var(--border);
+      border-radius: 9px; padding: 9px 11px;
+      display: flex; flex-direction: column; gap: 7px;
+    }
+    .card-title { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em; color: var(--accent); }
+    #blueprint-2d {
+      width: 100%; height: 228px; display: block;
+      border: 1px solid #1e324d; border-radius: 7px; cursor: crosshair;
+    }
+    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; }
+    .grid-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 5px; }
+    .chk-row { display: flex; align-items: center; justify-content: space-between; font-size: 11.5px; cursor: pointer; }
+    .chk-row input { accent-color: var(--accent); width: 13px; height: 13px; }
+    .slider-grp { display: flex; flex-direction: column; gap: 3px; }
+    .slider-hdr { display: flex; justify-content: space-between; font-size: 11.5px; color: var(--muted); }
+    .slider-hdr strong { color: var(--text); font-variant-numeric: tabular-nums; }
+    input[type="range"] { width: 100%; accent-color: var(--accent); }
+
+    .metric-row {
+      display: flex; justify-content: space-between; align-items: center;
+      font-size: 11.5px; padding: 2px 0; border-bottom: 1px solid rgba(35, 53, 80, 0.55);
+    }
+    .metric-row:last-child { border-bottom: none; }
+    .metric-row span { color: var(--muted); }
+    .metric-row strong { font-variant-numeric: tabular-nums; }
+
+    .stage { position: relative; min-width: 0; min-height: 0; overflow: hidden; }
+    #viewport { width: 100%; height: 100%; display: block; cursor: grab; }
+    #viewport:active { cursor: grabbing; }
+
+    .hud-bottom {
+      position: absolute; left: 14px; bottom: 12px;
+      max-width: calc(100% - 220px);
+      display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+      background: rgba(9, 15, 27, 0.86);
+      border: 1px solid rgba(56, 189, 248, 0.28);
+      backdrop-filter: blur(8px);
+      border-radius: 9px; padding: 6px 12px;
+      font-size: 11.5px; pointer-events: none;
+    }
+
+    .modal {
+      position: fixed; inset: 0; background: rgba(4, 8, 16, 0.78);
+      display: none; align-items: center; justify-content: center; z-index: 40; padding: 20px;
+    }
+    .modal.open { display: flex; }
+    .modal-box {
+      width: min(520px, 100%); background: var(--panel); border: 1px solid #355078;
+      border-radius: 12px; padding: 16px; display: flex; flex-direction: column; gap: 10px;
+    }
+    textarea {
+      width: 100%; height: 150px; background: #08101c; color: #d6eaff;
+      border: 1px solid var(--border); border-radius: 7px; padding: 8px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px;
+    }
+
+    footer {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 0 205px 0 14px;
+      background: #090f1a; border-top: 1px solid var(--border);
+      font-size: 11px; color: var(--muted); gap: 12px;
+      white-space: nowrap; overflow: hidden;
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <header>
+      <div class="brand">
+        <span class="dot"></span>
+        <span>Flint Earcut</span>
+        <span class="pill">Mojo WASM 21.6 KiB · WebGPU</span>
+      </div>
+
+      <div class="row">
+        <button class="active" data-preset="0">BIM Floorplate</button>
+        <button data-preset="1">24-Tooth Gear</button>
+        <button data-preset="2">Archipelago</button>
+        <button data-preset="3">City Block</button>
+        <button data-preset="4">Glyph "B"</button>
+      </div>
+
+      <div class="row">
+        <button id="btn-geojson" class="btn-primary">Paste GeoJSON</button>
+      </div>
+    </header>
+
+    <div class="workspace">
+      <aside>
+        <div class="card">
+          <div class="card-title">Interactive 2D Blueprint (Z-Order + Hole Bridges)</div>
+          <canvas id="blueprint-2d"></canvas>
+          <div class="grid-3">
+            <label class="chk-row"><span>Z-Curve</span><input id="chk-zorder" type="checkbox" checked /></label>
+            <label class="chk-row"><span>Bridges</span><input id="chk-bridges" type="checkbox" checked /></label>
+            <label class="chk-row"><span>Edges</span><input id="chk-triwire" type="checkbox" checked /></label>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">Ear-Clipping Scrubber &amp; 3D Extrusion</div>
+          <div class="slider-grp">
+            <div class="slider-hdr"><span>Ear-Clip Progress</span><strong id="lbl-step">100%</strong></div>
+            <input id="sl-step" type="range" min="4" max="100" step="2" value="100" />
+          </div>
+          <div class="slider-grp">
+            <div class="slider-hdr"><span>3D Extrusion Height</span><strong id="lbl-extrude">0.85 m</strong></div>
+            <input id="sl-extrude" type="range" min="0.10" max="2.40" step="0.05" value="0.85" />
+          </div>
+          <div class="grid-3">
+            <button class="active" data-cmode="0">Ear Order</button>
+            <button data-cmode="1">Arch Teal</button>
+            <button data-cmode="2">Z-Heat</button>
+          </div>
+          <div class="grid-3">
+            <label class="chk-row"><span>Play Clip</span><input id="chk-anim" type="checkbox" /></label>
+            <label class="chk-row"><span>Wire 3D</span><input id="chk-wire3d" type="checkbox" /></label>
+            <label class="chk-row"><span>Turntable</span><input id="chk-turn" type="checkbox" /></label>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">Exact Area Deviation &amp; Geometry Stats</div>
+          <div class="metric-row"><span>Area Deviation</span><strong style="color:var(--emerald)" id="m-dev">—</strong></div>
+          <div class="metric-row"><span>Poly / Tri Area</span><strong id="m-area">—</strong></div>
+          <div class="metric-row"><span>Rings &amp; Verts</span><strong id="m-verts">—</strong></div>
+          <div class="metric-row"><span>Clipped Ears</span><strong style="color:var(--accent)" id="m-tris">—</strong></div>
+          <div class="metric-row"><span>Eberly Bridges</span><strong style="color:var(--gold)" id="m-bridges">—</strong></div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">Export 3D Extruded Solid / Triangles</div>
+          <div class="grid-3">
+            <button id="btn-exp-glb" class="btn-primary">GLB 2.0</button>
+            <button id="btn-exp-obj">OBJ</button>
+            <button id="btn-exp-json">Tris JSON</button>
+          </div>
+        </div>
+      </aside>
+
+      <div class="stage">
+        <canvas id="viewport"></canvas>
+        <div class="hud-bottom">
+          <strong style="color:var(--accent)" id="hud-mode">BIM Floorplate</strong>
+          <span style="color:var(--border)">|</span>
+          <span id="hud-geo">—</span>
+          <span style="color:var(--border)">|</span>
+          <span style="color:var(--emerald)" id="hud-dev">Deviation 0.000000</span>
+          <span style="color:var(--border)">|</span>
+          <span id="hud-fps">60 FPS</span>
+        </div>
+      </div>
+    </div>
+
+    <footer>
+      <span id="status-msg">Initializing Pure-Mojo 1.3 WASM + WebGPU...</span>
+      <span>100% Pure-Mojo 1.3 WASM (21.6 KiB) · WebGPU 4× MSAA · Zero Three.js</span>
+    </footer>
+  </div>
+
+  <div class="modal" id="geo-modal">
+    <div class="modal-box">
+      <div style="display:flex;justify-content:space-between;align-items:center;">
+        <strong style="font-size:14px;">Paste GeoJSON Polygon (Outer Ring + Optional Holes)</strong>
+        <button id="geo-close">Close ✕</button>
+      </div>
+      <textarea id="geo-txt">{"type":"Polygon","coordinates":[[[0,0],[10,0],[10,8],[6,8],[6,4],[4,4],[4,8],[0,8],[0,0]],[[1.5,1.5],[3.5,1.5],[3.5,3.5],[1.5,3.5],[1.5,1.5]],[[6.5,1.5],[8.5,1.5],[8.5,3.5],[6.5,3.5],[6.5,1.5]]]}</textarea>
+      <div style="display:flex;justify-content:flex-end;">
+        <button id="geo-apply" class="btn-primary">Triangulate &amp; Extrude in WASM</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

@@ -16,9 +16,10 @@ from flint.core.perf_history import PerfTable
 from flint.devtools.mcp_v2 import (
     JSONRPC_INVALID_PARAMS,
     JSONRPC_INVALID_REQUEST,
+    MCP_ERR_UNAUTHORIZED,
     JSONRPC_METHOD_NOT_FOUND,
     JSONRPC_PARSE_ERROR,
-    MCP_PROTOCOL_VERSION,
+    MCP_PROTOCOL_LATEST,
     McpServerV2,
 )
 from flint.lab import EngineBenchSuite, LabCaseResult, compute_latency_percentiles
@@ -228,7 +229,7 @@ def test_t1_studio_scene_save_load_and_asset_browser(tmp_root: String) raises:
     var loaded = FlintStudioState()
     assert_true(loaded.load_scene_file(scene_path))
     assert_equal(loaded.state_hash(), saved_hash)
-    assert_false(loaded.can_undo())
+    assert_true(loaded.can_undo())  # Load is one undoable step (back to the empty world)
     assert_false(loaded.can_redo())
 
     var scanned = loaded.scan_asset_browser(dir_path=scene_dir)
@@ -252,7 +253,7 @@ def test_t1_mcp_v2_protocol_tools_and_auth(tmp_root: String) raises:
 
         var init_req = (
             '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{'
-            '"protocolVersion":"2024-11-05","auth_token":"secret-42",'
+            '"protocolVersion":"2025-06-18","auth_token":"secret-42",'
             '"clientInfo":{"name":"e2e-opaque"}}}'
         )
         var init_resp = mcp.handle_jsonrpc(init_req, studio, assets, pool)
@@ -261,7 +262,7 @@ def test_t1_mcp_v2_protocol_tools_and_auth(tmp_root: String) raises:
         assert_true(mcp.session_authenticated)
         assert_true(mcp.initialized)
         var init_res = init_doc.object_get(init_doc.root, "result")
-        assert_equal(init_doc.text(init_doc.object_get(init_res, "protocolVersion")), MCP_PROTOCOL_VERSION)
+        assert_equal(init_doc.text(init_doc.object_get(init_res, "protocolVersion")), MCP_PROTOCOL_LATEST)
 
         var notif_resp = mcp.handle_jsonrpc('{"jsonrpc":"2.0","method":"notifications/initialized"}', studio, assets, pool)
         assert_equal(notif_resp, "")
@@ -394,7 +395,7 @@ def test_t1_bench_suite_percentiles_and_determinism() raises:
     assert_true(suite.all_passed())
     assert_equal(suite.failed_cases, 0)
     assert_equal(suite.passed_cases, 4)
-    assert_true(suite.summary_report().find("PASS") >= 0)
+    assert_true(suite.summary_report().find("PASS").or_else(-1) >= 0)
     print("[PASS] test_t1_bench_suite_percentiles_and_determinism")
 
 
@@ -461,8 +462,8 @@ def test_t1_bench_suite_golden_flip_and_csv(tmp_root: String) raises:
     assert_true(file_size(csv_path) > 0)
     var csv_bytes = read_bytes(csv_path)
     var csv_str = String(unsafe_from_utf8=csv_bytes)
-    assert_true(csv_str.find("op_p50_ms") >= 0)
-    assert_true(csv_str.find("e2e-t1") >= 0)
+    assert_true(csv_str.find("op_p50_ms").or_else(-1) >= 0)
+    assert_true(csv_str.find("e2e-t1").or_else(-1) >= 0)
     print("[PASS] test_t1_bench_suite_golden_flip_and_csv")
 
 
@@ -549,30 +550,30 @@ def test_t2_mcp_v2_jsonrpc_protocol_and_auth_errors(tmp_root: String) raises:
 
     try:
         var r_parse = mcp.handle_jsonrpc("{bad json", studio, assets, pool)
-        assert_true(r_parse.find(String(JSONRPC_PARSE_ERROR)) >= 0)
-        assert_true(r_parse.find('"id":null') >= 0)
+        assert_true(r_parse.find(String(JSONRPC_PARSE_ERROR)).or_else(-1) >= 0)
+        assert_true(r_parse.find('"id":null').or_else(-1) >= 0)
 
         var r_arr = mcp.handle_jsonrpc("[1,2,3]", studio, assets, pool)
-        assert_true(r_arr.find(String(JSONRPC_PARSE_ERROR)) >= 0)
+        assert_true(r_arr.find(String(JSONRPC_PARSE_ERROR)).or_else(-1) >= 0)
 
         var r_ver = mcp.handle_jsonrpc('{"jsonrpc":"1.0","id":1,"method":"ping"}', studio, assets, pool)
-        assert_true(r_ver.find(String(JSONRPC_INVALID_REQUEST)) >= 0)
+        assert_true(r_ver.find(String(JSONRPC_INVALID_REQUEST)).or_else(-1) >= 0)
 
         var r_nomethod = mcp.handle_jsonrpc('{"jsonrpc":"2.0","id":2}', studio, assets, pool)
-        assert_true(r_nomethod.find(String(JSONRPC_INVALID_REQUEST)) >= 0)
+        assert_true(r_nomethod.find(String(JSONRPC_INVALID_REQUEST)).or_else(-1) >= 0)
 
         var r_unk_method = mcp.handle_jsonrpc('{"jsonrpc":"2.0","id":3,"method":"unknown/op"}', studio, assets, pool)
-        assert_true(r_unk_method.find(String(JSONRPC_METHOD_NOT_FOUND)) >= 0)
+        assert_true(r_unk_method.find(String(JSONRPC_METHOD_NOT_FOUND)).or_else(-1) >= 0)
 
         var r_no_params = mcp.handle_jsonrpc('{"jsonrpc":"2.0","id":4,"method":"tools/call"}', studio, assets, pool)
-        assert_true(r_no_params.find(String(JSONRPC_INVALID_PARAMS)) >= 0)
+        assert_true(r_no_params.find(String(JSONRPC_INVALID_PARAMS)).or_else(-1) >= 0)
 
         var r_no_name = mcp.handle_jsonrpc('{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"arguments":{}}}', studio, assets, pool)
-        assert_true(r_no_name.find(String(JSONRPC_INVALID_PARAMS)) >= 0)
+        assert_true(r_no_name.find(String(JSONRPC_INVALID_PARAMS)).or_else(-1) >= 0)
 
         var auth_mcp = McpServerV2(workspace_root=tmp_root, auth_token="tok-123")
         var r_unauth = auth_mcp.handle_jsonrpc('{"jsonrpc":"2.0","id":6,"method":"tools/list"}', studio, assets, pool)
-        assert_true(r_unauth.find(String(JSONRPC_INVALID_REQUEST)) >= 0)
+        assert_true(r_unauth.find(String(MCP_ERR_UNAUTHORIZED)).or_else(-1) >= 0)
         assert_false(auth_mcp.session_authenticated)
 
         var r_bad_tok = auth_mcp.handle_jsonrpc(
@@ -581,7 +582,7 @@ def test_t2_mcp_v2_jsonrpc_protocol_and_auth_errors(tmp_root: String) raises:
             assets,
             pool,
         )
-        assert_true(r_bad_tok.find(String(JSONRPC_INVALID_REQUEST)) >= 0)
+        assert_true(r_bad_tok.find(String(MCP_ERR_UNAUTHORIZED)).or_else(-1) >= 0)
         assert_false(auth_mcp.session_authenticated)
 
         var r_unauth_notif = auth_mcp.handle_jsonrpc('{"jsonrpc":"2.0","method":"notifications/initialized"}', studio, assets, pool)
@@ -602,6 +603,10 @@ def test_t2_mcp_v2_tool_error_and_sandbox_rejection(tmp_root: String) raises:
     var pool = JobPool()
 
     try:
+        # structuredContent is only sent to clients that negotiate 2025-06-18.
+        _ = mcp.handle_jsonrpc(
+            '{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}', studio, assets, pool
+        )
         var requests = List[String]()
         requests.append('{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bogus.tool","arguments":{}}}')
         requests.append('{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ecs.patch_components","arguments":{"entity_id":999}}}')
@@ -650,7 +655,7 @@ def test_t2_bench_suite_empty_and_budget_failures() raises:
 
     assert_false(suite.all_passed())
     assert_equal(suite.failed_cases, 4)
-    assert_true(suite.summary_report().find("FAIL") >= 0)
+    assert_true(suite.summary_report().find("FAIL").or_else(-1) >= 0)
     print("[PASS] test_t2_bench_suite_empty_and_budget_failures")
 
 
@@ -658,7 +663,7 @@ def test_t2_bench_suite_determinism_mismatch() raises:
     var suite = EngineBenchSuite("fa8_t2_det")
     assert_false(suite.record_determinism_gate("det_mismatch", UInt64(0x1111), UInt64(0x2222)))
     assert_false(suite.results[0].deterministic)
-    assert_true(suite.results[0].summary_line().find("!=") >= 0)
+    assert_true(suite.results[0].summary_line().find("!=").or_else(-1) >= 0)
     assert_false(suite.all_passed())
     print("[PASS] test_t2_bench_suite_determinism_mismatch")
 
@@ -702,7 +707,7 @@ def test_t2_bench_suite_golden_flip_and_size_mismatch_failures(tmp_root: String)
         )
     )
     assert_equal(suite.results[1].flip_score, 1.0)
-    assert_true(suite.results[1].detail.find("size_mismatch") >= 0)
+    assert_true(suite.results[1].detail.find("size_mismatch").or_else(-1) >= 0)
 
     var heat3 = flip_dir + "/heat3.png"
     assert_false(

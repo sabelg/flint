@@ -12,6 +12,8 @@ Verifies:
 """
 from std.ffi import external_call
 from std.testing import assert_equal, assert_true
+from test_glb_rig_roundtrip import test_glb_rig_roundtrip
+from test_sketch_prop_physics import test_sketch_prop_physics
 from flint.core.math import Vec3
 from flint.core.ecs import (
     FLINT_MAGIC, EntityHandle, ArchetypeRegistry, ArchetypeSlots, SimdColumn, run_parallel_ctx,
@@ -23,7 +25,7 @@ from flint.core.offset_allocator import OffsetAllocator
 from flint.render.kernel import Kernel, TARGET_ISA, TARGET_SPIRV
 from flint.render.spirv import SPIRV_MAGIC
 from flint.render.simd_canvas import Camera3D, SimdCanvas
-from flint.render.flip import flip_error_map, flip_mean
+from flint.render.flip import blur_columns, blur_rows, flip_error_map, flip_mean
 from flint.physics.filter import CollisionFilter
 from flint.physics.broadphase import BroadphaseInput, find_pairs
 from flint.core.transform import Quat, trs
@@ -64,7 +66,7 @@ from flint.platform.os import (
     JS_EVENT_BUTTON,
     JS_EVENT_AXIS,
 )
-from flint.platform.speech import (
+from flint.audio.speech import (
     synth_radio_comms_clip,
     VOICE_BRIDGE_FEMALE,
     VOICE_ACE_BARITONE,
@@ -112,10 +114,10 @@ struct DetJobCtx(Copyable, ImplicitlyCopyable, Movable):
 
 
 def det_worker(ctx_addr: Int, chunk: Int):
-    var ctx = Pointer[DetJobCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    var ctx = Pointer[DetJobCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
     var start = chunk * 64
     var end = min(ctx.count, start + 64)
-    var inp = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=ctx.in_addr)
+    var inp = Pointer[Float32, ImmAnyOrigin](unsafe_from_address=ctx.in_addr)
     var outp = Pointer[Float32, MutAnyOrigin](unsafe_from_address=ctx.out_addr)
     for i in range(start, end):
         var v = inp[unsafe_offset=i]
@@ -263,7 +265,38 @@ def test_write_once_dual_gpu_kernel_codegen() raises:
     )
 
 
+def test_flip_convolution() raises:
+    # Compare both axes to a scalar clamped filter, including asymmetric kernels
+    # and filters wider than the image. Each pixel must keep its tap order.
+    var short = List[Float32](length=3, fill=1)
+    assert_equal(len(blur_rows(short, 2, 2, short)), 0)
+    assert_equal(len(blur_columns(short, 2, 2, short)), 0)
+    for width in [1, 3, 8, 16, 37]:
+        var height = 5
+        var src = List[Float32]()
+        for i in range(width * height):
+            src.append(Float32(i * 13 % 31 - 12) / 7.0)
+        for taps in [0, 1, 4, 7, 23]:
+            var kernel = List[Float32]()
+            for i in range(taps):
+                kernel.append(Float32(i * 5 % 17 - 8) / 9.0)
+            var rows = blur_rows(src, width, height, kernel)
+            var cols = blur_columns(src, width, height, kernel)
+            for y in range(height):
+                for x in range(width):
+                    var horizontal = Float32(0)
+                    var vertical = Float32(0)
+                    for k in range(taps):
+                        var dx = min(width - 1, max(0, x + k - taps // 2))
+                        var dy = min(height - 1, max(0, y + k - taps // 2))
+                        horizontal += kernel[k] * src[y * width + dx]
+                        vertical += kernel[k] * src[dy * width + x]
+                    assert_equal(rows[y * width + x], horizontal)
+                    assert_equal(cols[y * width + x], vertical)
+
+
 def test_broadphase_canvas_and_flip() raises:
+    test_sketch_prop_physics()
     var bp = BroadphaseInput()
     var filt = CollisionFilter()
     bp.add(Vec3(0.0, 0.0, 0.0), Vec3(2.0, 2.0, 2.0), True, True, filt)
@@ -292,6 +325,7 @@ def test_broadphase_canvas_and_flip() raises:
 
 
 def test_glb_pbr_and_ttf() raises:
+    test_glb_rig_roundtrip()
     # 1. Build a multi-node curved PBR NativeModel with RGBA texture and round-trip through GLB 2.0
     var model = NativeModel()
     var tex = NativeTexture()
@@ -1055,11 +1089,14 @@ def test_v13_aaa_multilobe_bsdf_and_16k_virtual_shadow_maps() raises:
     assert_true(max_coat > max_matte * Float32(1.45))
 
     # Verify 16k Virtual Shadow Map Demand Paging + PCSS Shadow + 0-Draw Static Frame Cache Hit!
+    # A Halton offset can expose new receiver pages on a stationary camera.
+    # Hold the sample grid fixed and retire each frame before reading its counters.
+    ren.tsr_history_weight = Float32(0.0)
     ren.enable_vsm = True
     ren.vsm.invalidate_all()
     ren.begin_frame(Vec3(0.0, 3.6, -5.2), Vec3(0.0, 0.0, 1.2), fov_y_deg=52.0)
     ren.draw_instance(floor_e.mesh_id, ident)
-    assert_true(ren.render_frame())
+    assert_true(ren.render_frame(capture_readback=True))
     var hdr_unshadowed = ren.readback_resolved_hdr()
     var luma_lit = hdr_unshadowed[79 * 192 + 96].y
 
@@ -1068,7 +1105,7 @@ def test_v13_aaa_multilobe_bsdf_and_16k_virtual_shadow_maps() raises:
     ren.begin_frame(Vec3(0.0, 3.6, -5.2), Vec3(0.0, 0.0, 1.2), fov_y_deg=52.0)
     ren.draw_instance(floor_e.mesh_id, ident)
     ren.draw_instance(sph_e.mesh_id, trs(Vec3(0.0, 2.0, -0.58), Quat(), Vec3(1.25, 1.25, 1.25)), uniform_scale=1.25)
-    assert_true(ren.render_frame())
+    assert_true(ren.render_frame(capture_readback=True))
     _ = ren.vsm.newly_rendered_pages_last_frame
     var hdr_shadowed = ren.readback_resolved_hdr()
     var luma_shad = hdr_shadowed[79 * 192 + 96].y
@@ -1078,7 +1115,7 @@ def test_v13_aaa_multilobe_bsdf_and_16k_virtual_shadow_maps() raises:
     ren.begin_frame(Vec3(0.0, 3.6, -5.2), Vec3(0.0, 0.0, 1.2), fov_y_deg=52.0)
     ren.draw_instance(floor_e.mesh_id, ident)
     ren.draw_instance(sph_e.mesh_id, trs(Vec3(0.0, 2.0, -0.58), Quat(), Vec3(1.25, 1.25, 1.25)), uniform_scale=1.25)
-    assert_true(ren.render_frame())
+    assert_true(ren.render_frame(capture_readback=True))
     assert_equal(ren.vsm.newly_rendered_pages_last_frame, 0)
     assert_true(ren.vsm.cached_hits_last_frame > 0)
 
@@ -1284,6 +1321,13 @@ def test_v14_aaa_ray_query_tlas_bc6h_ibl_surface_cache_gi_and_cornell_flip() rai
     ren.enable_rt_reflections = False
     ren.enable_rt_gi = True
     ren.sun_shadow_softness = Float32(0.0)  # the path-traced reference's sun is a point
+    # The oracle traces one primary ray through each pixel centre. At native
+    # resolution zero history alone still runs FXAA on v37. Disable spatial
+    # reconstruction as well, retaining the two-bounce GI and SVGF resolve.
+    var saved_sharpness = ren.tsr_sharpness
+    ren.tsr_sharpness = Float32(0.0)
+    ren.tsr_history_weight = Float32(0.0)
+    ren.gi_bounces = 2
     ren.gi_rays_per_pixel = 48
     ren.svgf_passes = 2
     ren.ibl_intensity = Float32(0.0)
@@ -1376,6 +1420,8 @@ def test_v14_aaa_ray_query_tlas_bc6h_ibl_surface_cache_gi_and_cornell_flip() rai
 
     # Compare against 256-spp Unbiased Monte-Carlo Path-Traced Cornell Box Ground Truth!
     var mc_px = _render_cornell_mc_reference(cw, ch, 256, c_sun_dir, c_sun_rad)
+    assert_equal(ren.tsr4_bypass_frames, 1, "Cornell reference requires pixel-centre primary samples")
+    ren.tsr_sharpness = saved_sharpness
     var cornell_flip = flip_mean(flip_error_map(vk_px, mc_px, cw, ch))
     assert_true(cornell_flip <= 0.065)
 
@@ -1880,6 +1926,7 @@ def main() raises:
     test_parallel_jobpool_determinism()
     test_offset_allocator_coalescing()
     test_write_once_dual_gpu_kernel_codegen()
+    test_flip_convolution()
     test_broadphase_canvas_and_flip()
     test_glb_pbr_and_ttf()
     test_checkpoint_lz4_roundtrip()

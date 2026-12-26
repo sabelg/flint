@@ -24,6 +24,7 @@ from std.ffi import external_call, _Global
 from std.atomic import Atomic, Ordering
 from std.sys.info import CompilationTarget
 from std.time import monotonic
+from flint.platform.os import os_virtual_alloc, os_virtual_free
 
 comptime ANCHOR_BYTES: Int = STACKS + STACK_SLOTS * STACK_BYTES
 comptime ANCHOR_MAGIC: Int = 0x31454641534453  # "SDSAFE1"
@@ -65,13 +66,16 @@ comptime T_REASON: Int = 5
 comptime T_STATUS: Int = 6
 comptime T_CVARS: Int = 7
 comptime T_BUILD_ID: Int = 8
-comptime TEXT_AREAS: Int = 9
+comptime T_FLIGHT_RECORDER: Int = 9
+comptime TEXT_AREAS: Int = 10
 
 comptime SCRATCH_FRAMES: Int = 16384  # 64 return addresses
 comptime SCRATCH_SIGNAL: Int = 16896  # a struct sigaction and a timespec for the handler
 comptime SCRATCH_PATH: Int = 17408  # 1 KiB
 comptime SCRATCH_PATH2: Int = 18432  # 1 KiB
 comptime SCRATCH_READ: Int = 19456  # 4 KiB
+comptime FLIGHT_RECORDER_OFFSET: Int = 24576  # dedicated 8 KiB profiler flight recorder (24576..32768)
+comptime FLIGHT_RECORDER_BYTES: Int = 8192
 comptime FORMAT_BUFFER: Int = 32768
 comptime FORMAT_BYTES: Int = 65536  # the log's flush buffer (core/log.mojo) follows it
 comptime LOG_RING: Int = 131072
@@ -106,14 +110,14 @@ def _anchor_on_exit(ctrl: Int) abi("C"):
         return
     var base_ptr = Pointer[Atomic[Int64], origin=MutAnyOrigin](unsafe_from_address=ctrl)
     while True:
-        var cur = base_ptr[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()
+        var cur = base_ptr[unsafe_offset=0].load[ordering=Ordering.acquire]()
         if cur == 0:
             break
         var expected = cur
         if base_ptr[unsafe_offset=0].compare_exchange[
-            failure_ordering=Ordering.RELAXED, success_ordering=Ordering.SEQUENTIAL
+            failure_ordering=Ordering.relaxed, success_ordering=Ordering.sequential
         ](expected, Int64(0)):
-            _ = external_call["munmap", Int32](Int(cur), Int(ANCHOR_BYTES))
+            _ = os_virtual_free(Int(cur), Int(ANCHOR_BYTES))
             break
     external_call["free", NoneType](ctrl)
 
@@ -125,7 +129,8 @@ def _init_anchor_ctrl() -> Int:
     var p = Pointer[Int64, origin=MutAnyOrigin](unsafe_from_address=ctrl)
     for i in range(8):
         p[unsafe_offset=i] = 0
-    _ = external_call["__cxa_atexit", Int32](_anchor_on_exit, ctrl, Int(0))
+    comptime if CompilationTarget.is_linux() or CompilationTarget.is_macos():
+        _ = external_call["__cxa_atexit", Int32](_anchor_on_exit, ctrl, Int(0))
     return ctrl
 
 
@@ -156,7 +161,7 @@ def anchor_base() -> Int:
     var ctrl = _anchor_ctrl_addr()
     if ctrl == 0:
         return 0
-    return Int(Pointer[Atomic[Int64], origin=MutAnyOrigin](unsafe_from_address=ctrl)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
+    return Int(Pointer[Atomic[Int64], origin=MutAnyOrigin](unsafe_from_address=ctrl)[unsafe_offset=0].load[ordering=Ordering.acquire]())
 
 
 def text_offset(area: Int) -> Int:
@@ -170,6 +175,10 @@ def text_offset(area: Int) -> Int:
         return base + 1152 + (area - 1) * 512
     if area == T_CVARS:
         return base + 4352
+    if area == T_BUILD_ID:
+        return base + 12544
+    if area == T_FLIGHT_RECORDER:
+        return base + FLIGHT_RECORDER_OFFSET
     return base + 12544
 
 
@@ -182,15 +191,28 @@ def text_capacity(area: Int) -> Int:
         return 640
     if area == T_CVARS:
         return 8192
+    if area == T_BUILD_ID:
+        return 64
+    if area == T_FLIGHT_RECORDER:
+        return FLIGHT_RECORDER_BYTES
     return 64
 
 
 def sys(number: Int, a: Int = 0, b: Int = 0, c: Int = 0, d: Int = 0, e: Int = 0, f: Int = 0) -> Int:
-    """A raw system call. Returns the result, negative errno on failure."""
-    var result = external_call["syscall", Int](number, a, b, c, d, e, f)
-    if result == -1:
-        return -Int(external_call["__errno_location", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0])
-    return result
+    """A raw system call on Linux/POSIX. Returns the result, negative errno on failure."""
+    comptime if CompilationTarget.is_linux():
+        var result = external_call["syscall", Int](number, a, b, c, d, e, f)
+        if result == -1:
+            return -Int(external_call["__errno_location", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0])
+        return result
+    elif CompilationTarget.is_macos():
+        if number == SYS_GETPID:
+            return Int(external_call["getpid", Int32]())
+        return -38  # ENOSYS
+    else:
+        if number == SYS_GETPID:
+            return Int(external_call["_getpid", Int32]())
+        return -38  # ENOSYS
 
 
 def c_string(text: String) -> List[UInt8]:
@@ -262,12 +284,12 @@ def install_anchor() -> Bool:
     if ctrl == 0:
         return False
     var base_ptr = Pointer[Atomic[Int64], origin=MutAnyOrigin](unsafe_from_address=ctrl)
-    var existing = Int(base_ptr[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
+    var existing = Int(base_ptr[unsafe_offset=0].load[ordering=Ordering.acquire]())
     if existing != 0 and load(existing + A_MAGIC) == ANCHOR_MAGIC:
         store(existing + A_PID, sys(SYS_GETPID))
         return True
-    # Dynamic OS anonymous mmap (no fixed address)
-    var mapped = external_call["mmap", Int](Int(0), ANCHOR_BYTES, Int32(3), Int32(0x22), Int32(-1), Int(0))
+    # Dynamic cross-OS anonymous virtual allocation (no fixed address)
+    var mapped = os_virtual_alloc(ANCHOR_BYTES)
     if mapped == 0 or mapped == -1:
         return False
     store(mapped + A_PID, sys(SYS_GETPID))
@@ -281,9 +303,9 @@ def install_anchor() -> Bool:
     store(mapped + A_MAGIC, ANCHOR_MAGIC)
     var expected = Int64(0)
     if not base_ptr[unsafe_offset=0].compare_exchange[
-        failure_ordering=Ordering.RELAXED, success_ordering=Ordering.SEQUENTIAL
+        failure_ordering=Ordering.relaxed, success_ordering=Ordering.sequential
     ](expected, Int64(mapped)):
-        _ = external_call["munmap", Int32](mapped, Int(ANCHOR_BYTES))
+        _ = os_virtual_free(mapped, Int(ANCHOR_BYTES))
     return anchor_ready()
 
 
@@ -294,14 +316,14 @@ def anchor_shutdown():
         return
     var base_ptr = Pointer[Atomic[Int64], origin=MutAnyOrigin](unsafe_from_address=ctrl)
     while True:
-        var cur = base_ptr[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()
+        var cur = base_ptr[unsafe_offset=0].load[ordering=Ordering.acquire]()
         if cur == 0:
             return
         var expected = cur
         if base_ptr[unsafe_offset=0].compare_exchange[
-            failure_ordering=Ordering.RELAXED, success_ordering=Ordering.SEQUENTIAL
+            failure_ordering=Ordering.relaxed, success_ordering=Ordering.sequential
         ](expected, Int64(0)):
-            _ = external_call["munmap", Int32](Int(cur), Int(ANCHOR_BYTES))
+            _ = os_virtual_free(Int(cur), Int(ANCHOR_BYTES))
             return
 
 
@@ -376,7 +398,7 @@ struct RawText:
     def decimal(mut self, value: Int):
         if value < 0:
             self.byte(45)
-            if value == Int.MIN:
+            if value == Int.min:
                 self.text("9223372036854775808")
                 return
             self.decimal(-value)

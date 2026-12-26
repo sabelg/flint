@@ -52,6 +52,7 @@ from flint.render.aaa_npr_vfx import (
 )
 from flint.render.aaa_post_tsr import AAA_DISPLAY_LINEAR_SRGB
 from flint.render.aaa_renderer import FlintAaaVulkanRenderer
+from flint.render.aaa_visbuffer import pack_instance_alpha_cutoff
 from flint.render.aaa_skinning_rt import (
     BoneSmear,
     DualQuat,
@@ -135,6 +136,13 @@ def test_spirv_validation():
 
 
 def test_cpu_reference_evaluators():
+    # Material override and skinning flags occupy the low bits of word 34.
+    for i in range(4097):
+        var cutoff = pack_instance_alpha_cutoff(Float32(i) / 4096)
+        _assert((cutoff & UInt32(0x7FFFF)) == 0, "Alpha threshold must not change the material or skinning")
+        _assert((cutoff >> 19) == UInt32(i), "Preserve every alpha threshold step")
+    _assert(pack_instance_alpha_cutoff(0.5) * UInt32(2) == pack_instance_alpha_cutoff(1.0), "Exact half cutoff")
+    _assert(pack_instance_alpha_cutoff(0.5, 0.4) > pack_instance_alpha_cutoff(1.0), "Reject all below cutoff")
     var cel = AaaCelParams.hair(
         sss_shadow_tint=Vec3(0.50, 0.30, 0.45),
         halo_strength=0.70,
@@ -208,7 +216,7 @@ def test_cpu_reference_evaluators():
 def test_gpu_cel_outlines_smear_and_vfx():
     var w = 160
     var h = 120
-    var ren = FlintAaaVulkanRenderer(width=w, height=h, tsr_scale=1.0)
+    var ren = FlintAaaVulkanRenderer(width=w, height=h, tsr_scale=1.0, env_cube_dim=32)
     if not ren.active:
         print("  [SKIP] Vulkan AAA renderer unavailable on this host")
         return
@@ -225,7 +233,9 @@ def test_gpu_cel_outlines_smear_and_vfx():
     sky_p.horizon_rgb = Vec3(0.75, 0.80, 0.90)
     sky_p.ground_rgb = Vec3(0.55, 0.58, 0.65)
     sky_p.sun_lobe_rgb = Vec3(0.0, 0.0, 0.0)
-    ren.upload_ibl_environment(bake_bc6h_ibl_cubemap_and_sh9(sky_p, base_dim=32, mip_levels=5))
+    # The material and post-process checks use the same authored lighting at every camera angle.
+    ren.sota_atmo.enabled = False
+    ren.upload_ibl_environment(bake_bc6h_ibl_cubemap_and_sh9(sky_p, base_dim=ren.env_cube_dim, mip_levels=ren.env_mip_levels))
     ren.sun_dir = Vec3(0.65, 0.45, -0.61).normalized()
     ren.sun_radiance = Vec3(3.2, 3.1, 3.0)
     ren.ibl_intensity = Float32(0.6)
@@ -425,6 +435,12 @@ def test_gpu_cel_outlines_smear_and_vfx():
     _assert(ren.render_frame(capture_readback=True), "Rendered eroding 3D stylized VFX frame")
     var px_vfx = ren.readback_pixels()
 
+    # A blue pixel counts as a hole only if the same pixel also sees
+    # the blue wall when the flame is absent.
+    ren.begin_frame(cam_pos=Vec3(0.0, 0.0, -2.5), cam_target=Vec3(0.0, 0.0, 0.0), fov_y_deg=45.0)
+    ren.draw_instance(wall_entry.mesh_id, Mat4())
+    _assert(ren.render_frame(capture_readback=True), "Rendered control wall without flame")
+    var px_wall = ren.readback_pixels()
     var flame_px = 0
     var eroded_hole_blue_px = 0
     for y in range(h // 4, (h * 3) // 4):
@@ -433,7 +449,9 @@ def test_gpu_cel_outlines_smear_and_vfx():
             if c.x > Float32(0.65) and c.z < Float32(0.35):
                 flame_px += 1
             elif c.z > Float32(0.22) and c.z > c.x * Float32(2.0):
-                eroded_hole_blue_px += 1
+                var wall = _unpack_rgb(px_wall[y * w + x])
+                if wall.z > Float32(0.22) and wall.z > wall.x * Float32(2.0):
+                    eroded_hole_blue_px += 1
     _assert(flame_px > 25, "Stylized 3D VFX rendered bright warm flame bands (got " + String(flame_px) + ")")
     _assert(
         eroded_hole_blue_px > 25,

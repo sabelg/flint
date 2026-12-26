@@ -281,12 +281,12 @@ def main() raises:
 
     var h_layer = srv1.load_raw("cfg/layer.json")
     var p_layer = srv1.raws.get_ptr(h_layer)
-    if not p_layer or _as_str(p_layer.value()[unsafe_offset=0].bytes).find('"patch"') < 0:
+    if not p_layer or _as_str(p_layer.value()[unsafe_offset=0].bytes).find('"patch"').or_else(-1) < 0:
         raise Error("reverse mount precedence failed (expected patch.flpk to win)")
 
     var h_opt = srv1.load_raw("cfg/optional.json")
     var p_opt = srv1.raws.get_ptr(h_opt)
-    if not p_opt or _as_str(p_opt.value()[unsafe_offset=0].bytes).find('"loose_optional"') < 0:
+    if not p_opt or _as_str(p_opt.value()[unsafe_offset=0].bytes).find('"loose_optional"').or_else(-1) < 0:
         raise Error("loose FS fallback failed for cfg/optional.json")
 
     var h_zero = srv1.load_raw("cfg/zero.json")
@@ -305,11 +305,11 @@ def main() raises:
     if not p_bad:
         raise Error("corrupt chunk payload did not fall back to loose FS")
     var s_bad = _as_str(p_bad.value()[unsafe_offset=0].bytes)
-    if s_bad.find("loose_override_recovery") < 0:
+    if s_bad.find("loose_override_recovery").or_else(-1) < 0:
         raise Error("corrupt chunk returned wrong bytes instead of loose FS fallback: " + s_bad)
     srv2.close()
 MOJO
-    if ! "$MOJO_BIN" build -I "${ROOT}/src" -O3 --fp-mode contract=off --Werror "$probe_src" -o "$probe_bin" >/dev/null 2>&1; then
+    if ! "$MOJO_BIN" build -I "${ROOT}/src" "${E2E_MOJO_OPT:--O3}" --fp-mode contract=off --Werror "$probe_src" -o "$probe_bin" >/dev/null 2>&1; then
         fail_test "t2_m3_f26_vfs_fallback_corrupt_chunk_precedence_and_zero_byte" "failed to compile vfs_neg_probe.mojo"
         return
     fi
@@ -555,7 +555,7 @@ def main() raises:
             raise Error("AssetServer.mount_flpk unexpectedly succeeded on corrupt archive: " + p)
     srv.close()
 MOJO
-    if ! "$MOJO_BIN" build -I "${ROOT}/src" -O3 --fp-mode contract=off --Werror "$probe_src" -o "$probe_bin" >/dev/null 2>&1; then
+    if ! "$MOJO_BIN" build -I "${ROOT}/src" "${E2E_MOJO_OPT:--O3}" --fp-mode contract=off --Werror "$probe_src" -o "$probe_bin" >/dev/null 2>&1; then
         fail_test "t2_m3_f26_corrupt_flpk_header_and_toc_graceful" "failed to compile flpk_corrupt_probe.mojo"
         return
     fi

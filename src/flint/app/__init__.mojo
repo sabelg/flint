@@ -21,18 +21,6 @@ from flint.app.engine_app import (
     EnginePlugin,
     EngineApp,
 )
-from flint.app.flow import (
-    TWEEN_LINEAR,
-    TWEEN_EASE_IN,
-    TWEEN_EASE_OUT,
-    TWEEN_EASE_IN_OUT,
-    GameStateMachine,
-    SaveSlotStore,
-    GameTimer,
-    Tween,
-    GameFlow,
-    SavedSlot,
-)
 from flint.app.hot_reload import (
     FLINT_PLUGIN_API_VERSION,
     FLINT_PLUGIN_API_V2_MAGIC,
@@ -49,5 +37,8 @@ from flint.app.hot_reload import (
     PodFieldDesc,
     PodComponentSchema,
     PodSchemaRegistryResource,
+    HotReloadTrustPolicy,
+    hot_reload_library_sha256,
+    sign_hot_reload_library,
     HotReloadHost,
 )

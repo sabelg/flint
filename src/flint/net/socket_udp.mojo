@@ -16,7 +16,7 @@ from std.hash import Hasher
 from std.sys import inlined_assembly
 from std.sys.info import CompilationTarget
 from flint.platform.dynlib import dl_open, dl_sym, dl_close
-from flint.platform.os import EINTR, close_fd, last_errno
+from flint.platform.os import EINTR, close_fd, last_errno, _darwin_arm64_fcntl
 
 comptime IS_WINDOWS: Bool = (not CompilationTarget.is_linux()) and (not CompilationTarget.is_macos())
 
@@ -75,6 +75,18 @@ comptime _AF_INET6: Int32 = (
     WIN32_AF_INET6 if IS_WINDOWS else (DARWIN_AF_INET6 if CompilationTarget.is_macos() else LINUX_AF_INET6)
 )
 comptime _SOCK_DGRAM: Int32 = 2
+comptime _SOCK_STREAM: Int32 = 1
+comptime OS_AF_INET6: Int32 = _AF_INET6
+comptime OS_SOCK_STREAM: Int32 = _SOCK_STREAM
+comptime OS_SOL_SOCKET: Int32 = (
+    WIN32_SOL_SOCKET if IS_WINDOWS else (DARWIN_SOL_SOCKET if CompilationTarget.is_macos() else LINUX_SOL_SOCKET)
+)
+comptime OS_SO_REUSEADDR: Int32 = (
+    WIN32_SO_REUSEADDR if IS_WINDOWS else (DARWIN_SO_REUSEADDR if CompilationTarget.is_macos() else LINUX_SO_REUSEADDR)
+)
+comptime OS_IPV6_V6ONLY: Int32 = (
+    WIN32_IPV6_V6ONLY if IS_WINDOWS else (DARWIN_IPV6_V6ONLY if CompilationTarget.is_macos() else LINUX_IPV6_V6ONLY)
+)
 comptime _SOCK_DGRAM_NONBLOCK_CLOEXEC: Int32 = 2 | 2048 | 524288
 comptime _SOL_SOCKET: Int32 = (
     WIN32_SOL_SOCKET if IS_WINDOWS else (DARWIN_SOL_SOCKET if CompilationTarget.is_macos() else LINUX_SOL_SOCKET)
@@ -116,7 +128,7 @@ def _store_u16_le(base: Int, off: Int, val: UInt16):
 
 @always_inline
 def _load_u16_le(base: Int, off: Int) -> UInt16:
-    var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=base + off)
+    var p = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=base + off)
     return UInt16(p[unsafe_offset=0]) | (UInt16(p[unsafe_offset=1]) << 8)
 
 
@@ -129,7 +141,7 @@ def _store_u32_le(base: Int, off: Int, val: UInt32):
 
 @always_inline
 def _load_u32_le(base: Int, off: Int) -> UInt32:
-    return Pointer[UInt32, ImmutAnyOrigin](
+    return Pointer[UInt32, ImmAnyOrigin](
         unsafe_from_address=base + off
     ).unsafe_load[alignment=1]()
 
@@ -180,31 +192,6 @@ def _darwin_errno() -> Int32:
         return external_call["__error", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0]
     else:
         return last_errno()
-
-
-def _darwin_arm64_fcntl(fd: Int32, cmd: Int32, arg: Int) -> Int32:
-    """Calls variadic Darwin `fcntl(fd, cmd, ...)` with 3rd arg on stack per arm64-apple-darwin ABI."""
-    comptime if CompilationTarget.is_macos() and not CompilationTarget.is_x86():
-        var lib = dl_open("/usr/lib/libSystem.B.dylib")
-        if lib == 0:
-            return -1
-        var fn_addr = dl_sym(lib, "fcntl")
-        if fn_addr == 0:
-            _ = dl_close(lib)
-            return -1
-        var res = inlined_assembly[
-            "mov x0, $1\nmov x1, $2\nsub sp, sp, #16\nstr $3, [sp]\nblr $4\nadd sp, sp, #16\nmov $0, x0",
-            Int64,
-            constraints="=&r,r,r,r,r,~{x0},~{x1},~{x2},~{x3},~{x4},~{x5},~{x6},~{x7},~{x8},~{x9},~{x10},~{x11},~{x12},~{x13},~{x14},~{x15},~{x16},~{x17},~{lr},~{memory},~{cc}",
-            has_side_effect=True,
-        ](Int64(fd), Int64(cmd), Int64(arg), fn_addr)
-        _ = dl_close(lib)
-        return Int32(res)
-    else:
-        _ = fd
-        _ = cmd
-        _ = arg
-        return -1
 
 
 def _darwin_arm64_ioctl(fd: Int32, request: UInt64, arg_ptr: Int) -> Int32:
@@ -346,7 +333,7 @@ struct NetEndpoint(Copyable, ImplicitlyCopyable, Movable, Equatable, Hashable):
     @staticmethod
     def from_sockaddr_for_os(addr_ptr: Int, os_id: Int) -> Self:
         """Decodes a `sockaddr_in6` (or `sockaddr_in`) for `os_id` (`SOCK_OS_*`) from `addr_ptr`."""
-        var p_in = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=addr_ptr)
+        var p_in = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=addr_ptr)
         var family = (
             Int(p_in[unsafe_offset=1]) if os_id == SOCK_OS_MACOS else Int(_load_u16_le(addr_ptr, 0))
         )
@@ -417,7 +404,7 @@ struct DatagramView(Copyable, ImplicitlyCopyable, Movable):
 
     @always_inline
     def byte_at(self, idx: Int) -> UInt8:
-        return Pointer[UInt8, ImmutAnyOrigin](
+        return Pointer[UInt8, ImmAnyOrigin](
             unsafe_from_address=self.data_ptr
         )[unsafe_offset=idx]
 
@@ -497,29 +484,6 @@ struct UdpSocket(NetTransport):
         self.recvmmsg_calls = 0
         self.wsa_lib = 0
         self.wsa_active = False
-
-    def __moveinit__(out self, deinit existing: Self):
-        self.fd = existing.fd
-        self.bound_endpoint = existing.bound_endpoint
-        self.rx_payloads = existing.rx_payloads^
-        self.rx_addrs = existing.rx_addrs^
-        self.rx_iovecs = existing.rx_iovecs^
-        self.rx_mmsgs = existing.rx_mmsgs^
-        self.tx_payloads = existing.tx_payloads^
-        self.tx_addrs = existing.tx_addrs^
-        self.tx_iovecs = existing.tx_iovecs^
-        self.tx_mmsgs = existing.tx_mmsgs^
-        self.tx_queued = existing.tx_queued
-        self.total_sent_packets = existing.total_sent_packets
-        self.total_recv_packets = existing.total_recv_packets
-        self.sendmmsg_calls = existing.sendmmsg_calls
-        self.recvmmsg_calls = existing.recvmmsg_calls
-        self.wsa_lib = existing.wsa_lib
-        self.wsa_active = existing.wsa_active
-        existing.fd = -1
-        existing.tx_queued = 0
-        existing.wsa_lib = 0
-        existing.wsa_active = False
 
     def __deinit__(deinit self):
         self.close()
@@ -699,7 +663,7 @@ struct UdpSocket(NetTransport):
             endpoint.write_sockaddr_in6_for_os(addr_base, SOCK_OS_MACOS)
             var brc = external_call["bind", Int32](
                 Int32(sfd),
-                Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=addr_base),
+                Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=addr_base),
                 UInt32(_SOCKADDR_IN6_LEN),
             )
             if brc != 0:
@@ -765,7 +729,7 @@ struct UdpSocket(NetTransport):
             endpoint.write_sockaddr_in6(addr_base)
             var brc = external_call["bind", Int32](
                 Int32(sfd),
-                Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=addr_base),
+                Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=addr_base),
                 UInt32(_SOCKADDR_IN6_LEN),
             )
             if brc != 0:
@@ -910,7 +874,7 @@ struct UdpSocket(NetTransport):
                 var p_slot = base_payload + sent_total * UDP_MAX_DATAGRAM_BYTES
                 var a_slot = base_addr + sent_total * _SOCKADDR_STRIDE
                 var v_slot = base_iov + sent_total * _IOVEC_STRIDE
-                var pkt_len = Int32(Pointer[UInt64, ImmutAnyOrigin](unsafe_from_address=v_slot + 8)[unsafe_offset=0])
+                var pkt_len = Int32(Pointer[UInt64, ImmAnyOrigin](unsafe_from_address=v_slot + 8)[unsafe_offset=0])
                 var rc = Pointer(to=fn_sendto).unsafe_bitcast[WinSendToFn]()[unsafe_offset=0](
                     self.fd, p_slot, pkt_len, 0, a_slot, Int32(_SOCKADDR_IN6_LEN)
                 )
@@ -931,14 +895,14 @@ struct UdpSocket(NetTransport):
                 var p_slot = base_payload + sent_total * UDP_MAX_DATAGRAM_BYTES
                 var a_slot = base_addr + sent_total * _SOCKADDR_STRIDE
                 var v_slot = base_iov + sent_total * _IOVEC_STRIDE
-                var pkt_len = Int64(Pointer[UInt64, ImmutAnyOrigin](unsafe_from_address=v_slot + 8)[unsafe_offset=0])
+                var pkt_len = Int64(Pointer[UInt64, ImmAnyOrigin](unsafe_from_address=v_slot + 8)[unsafe_offset=0])
                 var rc = Int(
                     external_call["sendto", Int64](
                         Int32(self.fd),
-                        Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=p_slot),
+                        Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=p_slot),
                         pkt_len,
                         _MSG_DONTWAIT,
-                        Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=a_slot),
+                        Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=a_slot),
                         UInt32(_SOCKADDR_IN6_LEN),
                     )
                 )

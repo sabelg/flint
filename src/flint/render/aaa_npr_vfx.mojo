@@ -791,10 +791,10 @@ def visbuffer_alphamask_vfx_fragment_shader() -> List[UInt32]:
 
     var packed = s.fresh()
     emit(s.code, OP_LOAD, s.type_uint, packed, in_talb[1])
-    var t_alb = s.bit_and(packed, s.uint(0xFF))
+    var t_alb = s.bit_and(packed, s.uint(0xFFFF))
     var raw_alpha_v = s.fvar(s.float(1.0))
     var alpha_v = s.fvar(s.float(1.0))
-    s.begin_if(s.ult(t_alb, s.uint(0xFF)))
+    s.begin_if(s.ult(t_alb, s.uint(UInt32(AAA_MAX_BINDLESS))))
     var rgba = s.sample_bindless_grad(bindless_arr, t_alb, uv_val, ddx_vec, ddy_vec)
     var raw_a = s.extract_f(rgba, 3)
     s.store(raw_alpha_v, raw_a)

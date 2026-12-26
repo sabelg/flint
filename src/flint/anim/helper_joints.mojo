@@ -110,6 +110,23 @@ struct HelperJoints(Copyable, Movable):
     def count(self) -> Int:
         return len(self.joints)
 
+    def add_helper(
+        mut self,
+        node: Int,
+        source: Int,
+        kind: Int = HELPER_HALF,
+        amount: Float32 = 0.5,
+        axis: Vec3 = Vec3(0.0, 1.0, 0.0),
+    ):
+        """Programmatically registers a helper joint without requiring a manifest table."""
+        var j = HelperJoint()
+        j.node = node
+        j.source = source
+        j.kind = kind
+        j.amount = amount
+        j.axis = axis.normalized() if axis.length_squared() > Float32(1.0e-8) else Vec3(0.0, 1.0, 0.0)
+        self.joints.append(j)
+
     def bind(mut self, model: NativeModel, handle: Int, skeleton: List[ManifestBone]):
         """Binds sibling half/distal-twist helpers AND child proximal counter-twist helpers."""
         if handle == self.handle:

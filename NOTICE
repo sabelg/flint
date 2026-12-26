@@ -1,0 +1,94 @@
+Flint Engine
+Copyright (c) Flint Engine Contributors
+
+This product is licensed under the Apache License, Version 2.0 with LLVM Exceptions.
+See the LICENSE file in the root of this repository for full license terms.
+
+===============================================================================
+Third-Party Attributions & Architectural Inspirations
+===============================================================================
+
+Flint Engine is written in 100% Pure Mojo 1.3 with zero bundled C/C++ wrapper
+libraries. Certain subsystems adapt published algorithms or architectures from
+upstream open-source projects, all of which are credited below and detailed in
+`licenses/README.md`:
+
+1. clever-wasm (Apache License, Version 2.0 with LLVM Exceptions)
+   Upstream: https://github.com/cleverlang/clever-wasm
+   Component: `src/flint/wasm_jit/` (`types.mojo`, `exec_mem.mojo`, `arm64.mojo`,
+              `x86_64.mojo`) and W^X JIT integration in `src/flint/app/mod_sandbox.mojo`.
+   Notes: Pure-Mojo native ARM64 and x86_64 WebAssembly 2.0 W^X JIT compiler
+          architecture inspired by `cleverlang/clever-wasm`. No external native
+          libraries or upstream binaries are bundled.
+
+2. NVIDIA MotionBricks (Apache License, Version 2.0)
+   Upstream: https://github.com/NVlabs/motionbricks
+   Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES
+   Component: `src/flint/ml/motionbricks.mojo` (see `licenses/motionbricks-LICENSE.txt`).
+
+3. NVIDIA Kimodo (Apache License, Version 2.0)
+   Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES
+   Component: Native SOMA feature decoding and diffusion sampler
+              (see `licenses/kimodo-LICENSE.txt`).
+
+4. NVIDIA GEM-X & SOMA-X (Apache License, Version 2.0)
+   Upstream: https://github.com/NVlabs/GEM-X, https://huggingface.co/nvidia/soma-x
+   Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES
+   Component: `src/flint/ml/gemx.mojo` (see `licenses/gemx-LICENSE.txt` and
+              `licenses/soma-x-LICENSE.txt`). 6-D rotation decoding follows
+              PyTorch3D (BSD-3-Clause); affine crop arithmetic reproduces
+              OpenCV's `getAffineTransform` / `warpAffine` (Apache-2.0).
+
+5. Microsoft TRELLIS.2 (MIT License)
+   Component: Structure decoder & flow sampler (see `licenses/trellis2-LICENSE.txt`).
+
+6. Hi3D v1.0 & FlexiCubes
+   Upstream: https://github.com/hi3d-official/Hi3Dv1.0
+   Component: 512^3 sparse inference port (see `licenses/hi3d/LICENSE`,
+              `licenses/hi3d/NOTICE`, `licenses/hi3d/AUTHORS`,
+              `licenses/hi3d/THIRD_PARTY_LICENSES.md`, and
+              `licenses/hi3d/FlexiCubes-LICENSE.txt`).
+
+7. UltraTex / SLA / FLUX.2
+   Component: Multi-view inference port (see `licenses/ultratex/LICENSE`,
+              `licenses/ultratex/SLA-LICENSE.txt`, and
+              `licenses/ultratex/FLUX2-LICENSE.md`).
+
+8. Direct3D-V3 (MIT License)
+   Upstream: https://github.com/wushuang98/Direct3D-V3
+   Component: `src/flint/ml/direct3d_v3*.mojo`.
+
+9. VecShape (MIT License)
+   Upstream: https://github.com/DreamTechAI/VecShape
+   Component: `src/flint/ml/vecshape.mojo`.
+
+10. MIKU (Apache License, Version 2.0)
+    Upstream: https://github.com/DreamTechAI/MIKU
+    Component: `src/flint/ml/miku.mojo`.
+
+11. webgpu-virtual-mesh (Apache License, Version 2.0)
+    Upstream: https://github.com/ericflo/webgpu-virtual-mesh
+    Component: `src/flint/assets/virtual_mesh_dag.mojo`,
+               `src/flint/assets/virtual_mesh_pack.mojo`,
+               `src/flint/render/virtual_mesh_stream.mojo`.
+
+12. open-3d-skills (MIT License)
+    Upstream: https://github.com/Moh4696/open-3d-skills
+    Component: `src/flint/studio/render_reel.mojo`,
+               `src/flint/studio/exploded_view.mojo`,
+               `src/flint/studio/motion_prep.mojo`.
+
+13. SmartImposter (MIT License)
+    Upstream: https://github.com/SamG-Coder/SmartImposter
+    Component: `src/flint/render/octa_impostor.mojo`,
+               `src/flint/procedural/fluvial_erosion.mojo`,
+               `src/flint/procedural/forest_succession.mojo`.
+
+14. Forma (Workflow Inspiration)
+    Upstream: https://github.com/wrong-nebula/forma
+    Component: Headless parametric model recipe workflow inspiration
+               (`examples/model/`).
+
+No third-party ML model weights or non-commercial datasets are distributed in
+Flint Engine repositories or SDK release archives. Refer to `licenses/README.md`
+for upstream checkpoint licensing requirements before supplying external weights.

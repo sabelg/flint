@@ -459,12 +459,12 @@ def test_fa3_t1_flanim_ecs_roundtrip_socket_footplant_ragdoll_sm() raises:
 
     rsm.apply_hit_impulse(skel, place, biped, 1, Vec3(15.0, 0.0, 0.0), Vec3(0.0, 1.3, 0.0), go_limp_threshold=100.0, dt=dt)
     assert_equal(rsm.state, RAGDOLL_SM_ACTIVE_PD)
-    rsm.update(wa, skel, place, biped, rest_pose, dt)
+    rsm.update_world(wa, skel, place, biped, rest_pose, dt)
 
     rsm.apply_hit_impulse(skel, place, biped, 1, Vec3(0.0, 15.0, -160.0), Vec3(0.0, 1.35, 0.0), go_limp_threshold=100.0, dt=dt)
     var saw_getup = False
     for _ in range(180):
-        rsm.update(wa, skel, place, biped, rest_pose, dt)
+        rsm.update_world(wa, skel, place, biped, rest_pose, dt)
         if rsm.state == RAGDOLL_SM_GETUP_SUPINE or rsm.state == RAGDOLL_SM_GETUP_PRONE:
             saw_getup = True
         if saw_getup and rsm.state == RAGDOLL_SM_ANIMATED:

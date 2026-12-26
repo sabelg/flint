@@ -30,12 +30,90 @@ The file is the Trace Event format (Perfetto and chrome://tracing open it):
 one `X` event per zone on a thread per lane, and `args.frame` on each frame and
 each GPU pass. Lanes are named by `M` metadata events.
 """
-from std.atomic import Atomic
+from std.atomic import Atomic, Ordering, fence
 from std.ffi import external_call
 from std.math import abs, isfinite, isinf, isnan
 from std.sys.info import CompilationTarget
 from std.sys.intrinsics import llvm_intrinsic
 from std.time import monotonic
+from flint.core.memory import (
+    FLINT_HEAP_MEDIUM_MAX,
+    FlintHeap,
+    MEM_FRAME,
+    _mmap_anon,
+    _munmap_anon,
+    tls_bind_profiler_ring,
+    tls_get_profiler_ring,
+    tls_scratch_alloc,
+    tls_scratch_restore,
+    tls_scratch_save,
+)
+from flint.platform.os import (
+    close_fd,
+    open_write,
+    os_current_thread_id,
+    os_join_thread,
+    os_sleep_ms,
+    os_spawn_thread,
+    os_wait_on_address,
+    os_wake_address_single,
+    os_yield_thread,
+    process_rss_bytes,
+    read_bytes,
+)
+
+
+comptime _PROF_IS_WINDOWS: Bool = (not CompilationTarget.is_linux()) and (not CompilationTarget.is_macos())
+
+
+@always_inline
+def _prof_yield_thread():
+    """Cross-OS thread yield routed through `flint.platform.os.os_yield_thread`."""
+    os_yield_thread()
+
+
+@always_inline
+def _prof_current_tid() -> UInt64:
+    """Cross-OS current thread ID routed through `flint.platform.os.os_current_thread_id`."""
+    return os_current_thread_id()
+
+
+@always_inline
+def _prof_write_fd(fd: Int, addr: Int, count: Int) -> Int:
+    """Cross-OS raw fd write (`_write` on Windows CRT vs `write` on POSIX)."""
+    comptime if _PROF_IS_WINDOWS:
+        return Int(external_call["_write", Int32](Int32(fd), addr, UInt32(count)))
+    else:
+        return Int(
+            external_call["write", Int64](
+                Int32(fd),
+                Pointer[UInt8, origin=MutAnyOrigin](unsafe_from_address=addr),
+                Int64(count),
+            )
+        )
+
+
+def read_proc_statm_rss_mb() -> Float64:
+    """Samples process resident set size (MiB) from `/proc/self/statm` on Linux,
+    falling back to `flint.platform.os.process_rss_bytes()` on other platforms."""
+    comptime if CompilationTarget.is_linux():
+        var raw = read_bytes("/proc/self/statm")
+        if len(raw) > 0:
+            # Format: `<size_pages> <rss_pages> <shared> ...`
+            var text = String(unsafe_from_utf8=raw)
+            var parts = text.split(" ")
+            if len(parts) >= 2:
+                try:
+                    var rss_pages = Int(String(parts[1]).strip())
+                    if rss_pages > 0:
+                        var page_sz = Int(external_call["sysconf", Int64](Int32(30)))  # _SC_PAGESIZE
+                        if page_sz <= 0:
+                            page_sz = 4096
+                        return Float64(rss_pages * page_sz) / 1048576.0
+                except:
+                    pass
+    var rss_bytes = process_rss_bytes()
+    return Float64(rss_bytes) / 1048576.0
 
 comptime ZONE_NONE: Int = -1
 # Whole frame, on the main thread.
@@ -93,18 +171,59 @@ comptime GPU_FRAMES_WORD: Int = 24
 comptime GPU_MISSING_WORD: Int = 25
 comptime FRAME_WORD: Int = 32
 comptime TICK_RATE_WORD: Int = 33
-comptime EVENTS_WORD: Int = 40
+comptime ACTIVE_RINGS_WORD: Int = 40
+comptime GPU_RING_LOCK_WORD: Int = 48
+comptime OVERFLOW_RING_LOCK_WORD: Int = 56
+comptime RINGS_BASE_WORD: Int = 64
+
 comptime EVENT_WORDS: Int = 4
 comptime EVENT_START: Int = 0
 comptime EVENT_END: Int = 1
 comptime EVENT_THREAD: Int = 2
 comptime EVENT_ZONE: Int = 3  # published last, as zone + 1; zero means not ready
-comptime EVENT_CAPACITY: Int = 1 << 16
-comptime BLOCK_WORDS: Int = EVENTS_WORD + EVENT_CAPACITY * EVENT_WORDS
+
+# Per-thread lock-free SPSC trace rings (zero cross-thread HEAD_WORD CAS contention!)
+comptime MAX_RING_SLOTS: Int = 40
+comptime MAIN_RING_SLOT: Int = 0
+comptime GPU_RING_SLOT: Int = 1
+comptime FIRST_WORKER_RING_SLOT: Int = 2
+comptime OVERFLOW_RING_SLOT: Int = MAX_RING_SLOTS - 1
+comptime PER_THREAD_RING_CAP: Int = 4096
+comptime PER_THREAD_RING_MASK: Int = PER_THREAD_RING_CAP - 1
+comptime RING_HDR_WORDS: Int = 16  # 2 cache lines: [head, tid, ...] + [tail, ...]
+comptime RING_HEAD_OFF: Int = 0
+comptime RING_TID_OFF: Int = 1
+comptime RING_TAIL_OFF: Int = 8
+comptime RING_STRIDE_WORDS: Int = RING_HDR_WORDS + PER_THREAD_RING_CAP * EVENT_WORDS
+
+comptime EVENT_CAPACITY: Int = MAX_RING_SLOTS * PER_THREAD_RING_CAP
+comptime EVENTS_WORD: Int = RINGS_BASE_WORD
+comptime BLOCK_WORDS: Int = RINGS_BASE_WORD + MAX_RING_SLOTS * RING_STRIDE_WORDS
+comptime BLOCK_BYTES: Int = BLOCK_WORDS * 8
+
+# Asynchronous Chrome Trace JSON writer ring (8 x 256 KiB buffers + Linux futex wake)
+comptime _PROF_SYS_FUTEX: Int = 202 if CompilationTarget.is_x86() else 98
+comptime _PROF_FUTEX_WAIT_PRIVATE: Int = 128
+comptime _PROF_FUTEX_WAKE_PRIVATE: Int = 129
+comptime _ASYNC_RING_SLOTS: Int = 8
+comptime _ASYNC_SLOT_CAP: Int = 262144  # 256 KiB per async flush chunk
+comptime _ASYNC_META_WORDS: Int = 16
+comptime _ASYNC_W_HEAD: Int = 0
+comptime _ASYNC_W_TAIL: Int = 1
+comptime _ASYNC_W_STOP: Int = 2
+comptime _ASYNC_W_FD: Int = 3
+comptime _ASYNC_W_FLUSHED_CHUNKS: Int = 4
+comptime _ASYNC_W_WRITTEN_BYTES: Int = 5
+comptime _ASYNC_W_FAILED: Int = 6
+comptime _ASYNC_W_EPOCH: Int = 8
+comptime _ASYNC_SLOT_LEN_WORDS: Int = _ASYNC_RING_SLOTS
+comptime _ASYNC_DATA_OFF_BYTES: Int = (_ASYNC_META_WORDS + _ASYNC_SLOT_LEN_WORDS) * 8
+comptime _ASYNC_STATE_BYTES: Int = _ASYNC_DATA_OFF_BYTES + _ASYNC_RING_SLOTS * _ASYNC_SLOT_CAP
 
 # A pthread_t is a user-space address, so it never has this bit.
 comptime GPU_THREAD_TAG: UInt64 = 1 << 62
 comptime GPU_FRAME_MASK: UInt64 = (1 << 62) - 1
+comptime COUNTER_THREAD_TAG: UInt64 = 1 << 61
 
 comptime MAIN_LANE: Int = 0
 comptime GPU_LANE: Int = 1
@@ -309,8 +428,85 @@ struct Profiler(Copyable, Movable):
         return Pointer[Atomic[Int64], origin=MutAnyOrigin](unsafe_from_address=self.address + index * 8)
 
     @always_inline
-    def cell(self, position: Int, field: Int) -> Pointer[UInt64, origin=MutAnyOrigin]:
-        return Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=self.address + (EVENTS_WORD + (position & (EVENT_CAPACITY - 1)) * EVENT_WORDS + field) * 8)
+    def ring_word(self, ring_slot: Int, field_off: Int) -> Pointer[Atomic[Int64], origin=MutAnyOrigin]:
+        return Pointer[Atomic[Int64], origin=MutAnyOrigin](
+            unsafe_from_address=self.address + (RINGS_BASE_WORD + ring_slot * RING_STRIDE_WORDS + field_off) * 8
+        )
+
+    @always_inline
+    def ring_cell(self, ring_slot: Int, position: Int, field: Int) -> Pointer[UInt64, origin=MutAnyOrigin]:
+        var base_word = (
+            RINGS_BASE_WORD
+            + ring_slot * RING_STRIDE_WORDS
+            + RING_HDR_WORDS
+            + (position & PER_THREAD_RING_MASK) * EVENT_WORDS
+            + field
+        )
+        return Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=self.address + base_word * 8)
+
+    @always_inline
+    def _resolve_ring_slot(self, thread: UInt64) -> Int:
+        var cached = tls_get_profiler_ring(self.address)
+        if cached >= 0 and cached < MAX_RING_SLOTS:
+            return cached
+        var active = self.word(ACTIVE_RINGS_WORD)
+        var slot = Int(active[unsafe_offset=0].fetch_add(1))
+        if slot >= OVERFLOW_RING_SLOT:
+            # Overflow threads beyond dedicated SPSC worker slots share OVERFLOW_RING_SLOT under
+            # OVERFLOW_RING_LOCK_WORD (MPSC-safe, never racing on SPSC head/tail or RING_TID_OFF).
+            slot = OVERFLOW_RING_SLOT
+            tls_bind_profiler_ring(self.address, slot)
+            return slot
+        self.ring_word(slot, RING_TID_OFF)[unsafe_offset=0].store[ordering=Ordering.release](Int64(thread))
+        tls_bind_profiler_ring(self.address, slot)
+        return slot
+
+    @always_inline
+    def _publish_to_ring(self, ring_slot: Int, zone: Int, started: UInt64, ended: UInt64, thread: UInt64):
+        """Wait-free single-producer ring append: zero CAS, zero cross-core contention."""
+        var head_w = self.ring_word(ring_slot, RING_HEAD_OFF)
+        var tail_w = self.ring_word(ring_slot, RING_TAIL_OFF)
+        var pos = head_w[unsafe_offset=0].load[ordering=Ordering.relaxed]()
+        var tail = tail_w[unsafe_offset=0].load[ordering=Ordering.acquire]()
+        if Int(pos - tail) >= PER_THREAD_RING_CAP:
+            _ = self.word(DROPPED_WORD)[unsafe_offset=0].fetch_add(1)
+            return
+        self.ring_cell(ring_slot, Int(pos), EVENT_START)[unsafe_offset=0] = started
+        self.ring_cell(ring_slot, Int(pos), EVENT_END)[unsafe_offset=0] = ended
+        self.ring_cell(ring_slot, Int(pos), EVENT_THREAD)[unsafe_offset=0] = thread
+        Pointer[Atomic[Int64], origin=MutAnyOrigin](
+            unsafe_from_address=Int(self.ring_cell(ring_slot, Int(pos), EVENT_ZONE))
+        )[unsafe_offset=0].store[ordering=Ordering.release](Int64(zone + 1))
+        head_w[unsafe_offset=0].store[ordering=Ordering.release](pos + 1)
+
+    @always_inline
+    def _publish_locked_ring(
+        self,
+        lock_word_idx: Int,
+        ring_slot: Int,
+        zone: Int,
+        started: UInt64,
+        ended: UInt64,
+        thread: UInt64,
+    ):
+        """MPSC-safe serialized append for shared GPU or overflow rings."""
+        var lck = self.word(lock_word_idx)
+        while True:
+            var exp = Int64(0)
+            if lck[unsafe_offset=0].compare_exchange[
+                failure_ordering=Ordering.relaxed, success_ordering=Ordering.acquire
+            ](exp, Int64(1)):
+                break
+            _prof_yield_thread()
+        self._publish_to_ring(ring_slot, zone, started, ended, thread)
+        lck[unsafe_offset=0].store[ordering=Ordering.release](Int64(0))
+
+    @always_inline
+    def _publish_cpu_ring(self, ring_slot: Int, zone: Int, started: UInt64, ended: UInt64, thread: UInt64):
+        if ring_slot == OVERFLOW_RING_SLOT:
+            self._publish_locked_ring(OVERFLOW_RING_LOCK_WORD, OVERFLOW_RING_SLOT, zone, started, ended, thread)
+        else:
+            self._publish_to_ring(ring_slot, zone, started, ended, thread)
 
     @always_inline
     def zone(self, zone: Int) -> ProfileScope:
@@ -324,26 +520,52 @@ struct Profiler(Copyable, Movable):
     @always_inline
     def record(self, zone: Int, started: UInt64, ended: UInt64):
         if self.address != 0:
-            self.publish(zone, started, ended, UInt64(external_call["pthread_self", Int]()))
+            var tid = _prof_current_tid()
+            var slot = self._resolve_ring_slot(tid)
+            self._publish_cpu_ring(slot, zone, started, ended, tid)
 
     def publish(self, zone: Int, started: UInt64, ended: UInt64, thread: UInt64):
-        var head = self.word(HEAD_WORD)
-        var position = head[unsafe_offset=0].load()
-        while True:
-            if Int(position) - Int(self.word(TAIL_WORD)[unsafe_offset=0].load()) >= EVENT_CAPACITY:
-                _ = self.word(DROPPED_WORD)[unsafe_offset=0].fetch_add(1)
-                return
-            if head[unsafe_offset=0].compare_exchange(position, position + 1):
-                break
-        self.cell(Int(position), EVENT_START)[unsafe_offset=0] = started
-        self.cell(Int(position), EVENT_END)[unsafe_offset=0] = ended
-        self.cell(Int(position), EVENT_THREAD)[unsafe_offset=0] = thread
-        Pointer[Atomic[Int64], origin=MutAnyOrigin](unsafe_from_address=Int(self.cell(Int(position), EVENT_ZONE)))[unsafe_offset=0].store(Int64(zone + 1))
+        """Publishes a span into the appropriate lock-free SPSC ring (or MPSC-locked GPU/overflow ring)."""
+        if (thread & GPU_THREAD_TAG) != 0:
+            self._publish_locked_ring(GPU_RING_LOCK_WORD, GPU_RING_SLOT, zone, started, ended, thread)
+            return
+        var slot = self._resolve_ring_slot(thread)
+        self._publish_cpu_ring(slot, zone, started, ended, thread)
 
     def record_gpu(self, zone: Int, frame: Int, started: UInt64, ended: UInt64):
         """A GPU span for frame number `frame`, in CPU ticks."""
         if self.address != 0:
             self.publish(zone, started, ended, GPU_THREAD_TAG | UInt64(frame))
+
+    def record_gpu_ns(
+        self,
+        zone: Int,
+        frame: Int,
+        start_ns: UInt64,
+        end_ns: UInt64,
+        cpu_ref_ticks: UInt64,
+        cpu_ref_ns: UInt64,
+    ):
+        """Ingests raw Vulkan `VkQueryPool` nanosecond timestamps mapped onto the CPU tick clock."""
+        if self.address == 0 or end_ns < start_ns:
+            return
+        var tps = self.ticks_per_second()
+        if tps <= 0.0:
+            return
+        var ticks_per_ns = tps * 1.0e-9
+        var d0 = Int64(start_ns) - Int64(cpu_ref_ns)
+        var d1 = Int64(end_ns) - Int64(cpu_ref_ns)
+        var t0 = UInt64(Int64(cpu_ref_ticks) + Int64(Float64(d0) * ticks_per_ns))
+        var t1 = UInt64(Int64(cpu_ref_ticks) + Int64(Float64(d1) * ticks_per_ns))
+        self.record_gpu(zone, frame, t0, t1)
+
+    def record_counter(self, zone: Int, value: Int64):
+        """Records a Chrome Trace `\"ph\":\"C\"` counter sample on this thread's lock-free ring."""
+        if self.address != 0:
+            var ts = profile_ticks()
+            var tid = _prof_current_tid()
+            var slot = self._resolve_ring_slot(tid)
+            self._publish_cpu_ring(slot, zone, ts, UInt64(value), COUNTER_THREAD_TAG)
 
     def ticks_per_second(self) -> Float64:
         return Float64(Int(self.word(TICK_RATE_WORD)[unsafe_offset=0].load())) if self.address != 0 else 0
@@ -422,8 +644,48 @@ def percentile_of(mut values: List[Float32], fraction: Float64) -> Float32:
     return values[idx]
 
 
+def _async_trace_writer_thread(state_addr: Int) abi("C") -> Int:
+    """Background Chrome Trace JSON writer thread: drains lock-free chunks & sleeps on Linux futex."""
+    var words = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=state_addr)
+    var slot_lens = Pointer[Int64, MutAnyOrigin](unsafe_from_address=state_addr + _ASYNC_META_WORDS * 8)
+    var data_base = state_addr + _ASYNC_DATA_OFF_BYTES
+    while True:
+        var tail = words[unsafe_offset=_ASYNC_W_TAIL].load[ordering=Ordering.relaxed]()
+        var head = words[unsafe_offset=_ASYNC_W_HEAD].load[ordering=Ordering.acquire]()
+        if tail < head:
+            var slot = Int(tail) & (_ASYNC_RING_SLOTS - 1)
+            var nbytes = Int(slot_lens[unsafe_offset=slot])
+            var fd = Int(words[unsafe_offset=_ASYNC_W_FD].load[ordering=Ordering.acquire]())
+            var src = data_base + slot * _ASYNC_SLOT_CAP
+            var off = 0
+            while off < nbytes and fd >= 0:
+                var rc = _prof_write_fd(fd, src + off, nbytes - off)
+                if rc <= 0:
+                    words[unsafe_offset=_ASYNC_W_FAILED].store[ordering=Ordering.release](1)
+                    break
+                off += rc
+            _ = words[unsafe_offset=_ASYNC_W_WRITTEN_BYTES].fetch_add(Int64(off))
+            _ = words[unsafe_offset=_ASYNC_W_FLUSHED_CHUNKS].fetch_add(1)
+            words[unsafe_offset=_ASYNC_W_TAIL].store[ordering=Ordering.release](tail + 1)
+            continue
+        if words[unsafe_offset=_ASYNC_W_STOP].load[ordering=Ordering.acquire]() != 0:
+            if (
+                words[unsafe_offset=_ASYNC_W_TAIL].load[ordering=Ordering.relaxed]()
+                >= words[unsafe_offset=_ASYNC_W_HEAD].load[ordering=Ordering.acquire]()
+            ):
+                return 0
+            continue
+        var epoch = Int(words[unsafe_offset=_ASYNC_W_EPOCH].load[ordering=Ordering.acquire]())
+        if (
+            words[unsafe_offset=_ASYNC_W_TAIL].load[ordering=Ordering.relaxed]()
+            == words[unsafe_offset=_ASYNC_W_HEAD].load[ordering=Ordering.acquire]()
+            and words[unsafe_offset=_ASYNC_W_STOP].load[ordering=Ordering.acquire]() == 0
+        ):
+            _ = os_wait_on_address(state_addr + _ASYNC_W_EPOCH * 8, UInt32(epoch & 0xFFFFFFFF))
+
+
 struct ProfileTimeline(Movable):
-    """The main thread's side: turns cells into history, a file and a held frame."""
+    """The main thread's side: drains per-thread lock-free SPSC rings into history, async trace JSON & held frame."""
     var handle: Profiler
     var raw_block: Int
     var active: Bool
@@ -455,7 +717,7 @@ struct ProfileTimeline(Movable):
     var gpu_spans: List[DisplayEvent]
     var gpu_span_frames: List[Int]
     var gpu_span_counts: List[Int]
-    # The file.
+    # The file & asynchronous Chrome Trace JSON background writer.
     var path: String
     var fd: Int
     var buffer: Int
@@ -465,6 +727,13 @@ struct ProfileTimeline(Movable):
     var first_event: Bool
     var zone_text: List[String]
     var custom_zone_names: List[String]
+    var async_flush: Bool
+    var _async_state: Int
+    var _async_thread: UInt64
+    var _async_flushes_done: Int
+    var gpu_spans_ingested: Int
+    var counters_ingested: Int
+    var _heap: FlintHeap
 
     def __init__(out self):
         self.handle = Profiler()
@@ -504,14 +773,43 @@ struct ProfileTimeline(Movable):
         self.first_event = True
         self.zone_text = List[String]()
         self.custom_zone_names = List[String]()
+        self.async_flush = True
+        self._async_state = 0
+        self._async_thread = 0
+        self._async_flushes_done = 0
+        self.gpu_spans_ingested = 0
+        self.counters_ingested = 0
+        self._heap = FlintHeap(default_tag=MEM_FRAME, medium_arena_bytes=FLINT_HEAP_MEDIUM_MAX)
+
+    def _stop_async_writer(mut self):
+        if self._async_state != 0:
+            var words = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=self._async_state)
+            words[unsafe_offset=_ASYNC_W_STOP].store[ordering=Ordering.release](1)
+            _ = words[unsafe_offset=_ASYNC_W_EPOCH].fetch_add(1)
+            _ = os_wake_address_single(self._async_state + _ASYNC_W_EPOCH * 8)
+            if self._async_thread != 0:
+                _ = os_join_thread(self._async_thread)
+                self._async_thread = 0
+            self._async_flushes_done = Int(
+                words[unsafe_offset=_ASYNC_W_FLUSHED_CHUNKS].load[ordering=Ordering.acquire]()
+            )
+            _munmap_anon(self._async_state, _ASYNC_STATE_BYTES)
+            self._async_state = 0
 
     def __deinit__(deinit self):
+        self._stop_async_writer()
         if self.fd >= 0:
-            _ = external_call["close", Int32](Int32(self.fd))
+            close_fd(self.fd)
         if self.buffer != 0:
-            external_call["free", NoneType](self.buffer)
+            _ = self._heap.free(self.buffer)
         if self.raw_block != 0:
-            external_call["free", NoneType](self.raw_block)
+            _munmap_anon(self.raw_block, BLOCK_BYTES)
+
+    def async_flushes_completed(self) -> Int:
+        if self._async_state != 0:
+            var words = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=self._async_state)
+            return Int(words[unsafe_offset=_ASYNC_W_FLUSHED_CHUNKS].load[ordering=Ordering.acquire]())
+        return self._async_flushes_done
 
     def zone_count(self) -> Int:
         return ZONE_COUNT + len(self.custom_zone_names)
@@ -546,23 +844,29 @@ struct ProfileTimeline(Movable):
                 self.zone_text.append("\"name\":\"" + _json_escape_bounded(clean_name, MAX_ZONE_NAME_BYTES) + "\"")
         return zid
 
-    def start(mut self, path: String, overlay: Bool = True) -> Bool:
-        """Allocate everything, measure the clock, open the file.
+    def start(mut self, path: String, overlay: Bool = True, async_flush: Bool = True) -> Bool:
+        """Allocate per-thread SPSC ring block, measure the clock, open the file.
 
         An empty path, or one that cannot be opened, still profiles: the
         overlay and the summary work with no file.
         """
         if self.active:
             return True
+        self.async_flush = async_flush
         if self.raw_block == 0:
-            var memory = external_call["calloc", Int](Int(1), BLOCK_WORDS * 8 + 64)
+            var memory = _mmap_anon(BLOCK_BYTES)
             if memory == 0:
                 return False
             self.raw_block = memory
-            self.handle = Profiler((memory + 63) & ~63)
+            self.handle = Profiler(memory)
+        var main_tid = _prof_current_tid()
+        self.handle.word(ACTIVE_RINGS_WORD)[unsafe_offset=0].store[ordering=Ordering.release](Int64(FIRST_WORKER_RING_SLOT))
+        self.handle.ring_word(MAIN_RING_SLOT, RING_TID_OFF)[unsafe_offset=0].store[ordering=Ordering.release](Int64(main_tid))
+        self.handle.ring_word(GPU_RING_SLOT, RING_TID_OFF)[unsafe_offset=0].store[ordering=Ordering.release](Int64(GPU_THREAD_TAG))
+        tls_bind_profiler_ring(self.handle.address, MAIN_RING_SLOT)
         self.overlay_visible = overlay
         self.lane_threads = List[UInt64](capacity=MAX_LANES)
-        self.lane_threads.append(UInt64(external_call["pthread_self", Int]()))
+        self.lane_threads.append(main_tid)
         self.lane_threads.append(GPU_THREAD_TAG)
         self.lane_cursor = MAIN_LANE
         var zcount = self.zone_count()
@@ -638,29 +942,44 @@ struct ProfileTimeline(Movable):
         self.handle.record(ZONE_PROFILER, ended, profile_ticks())
 
     def take_events(mut self, frame: Int):
-        """Take every published cell, in order, up to the first unfinished one."""
+        """Drains all active per-thread lock-free SPSC trace rings without global CAS contention."""
         var profiler = self.handle.copy()
-        var tail = Int(profiler.word(TAIL_WORD)[unsafe_offset=0].load())
-        var head = Int(profiler.word(HEAD_WORD)[unsafe_offset=0].load())
-        while tail < head:
-            var published = Pointer[Atomic[Int64], origin=MutAnyOrigin](unsafe_from_address=Int(profiler.cell(tail, EVENT_ZONE)))
-            var zone = Int(published[unsafe_offset=0].load()) - 1
-            if zone < 0:
-                break
-            var started = profiler.cell(tail, EVENT_START)[unsafe_offset=0]
-            var ended = profiler.cell(tail, EVENT_END)[unsafe_offset=0]
-            var thread = profiler.cell(tail, EVENT_THREAD)[unsafe_offset=0]
-            published[unsafe_offset=0].store(0)
-            tail += 1
-            self.take_event(zone, started, ended, thread, frame)
-        profiler.word(TAIL_WORD)[unsafe_offset=0].store(Int64(tail))
+        var active_rings = min(
+            MAX_RING_SLOTS,
+            Int(profiler.word(ACTIVE_RINGS_WORD)[unsafe_offset=0].load[ordering=Ordering.acquire]()),
+        )
+        for ring_slot in range(active_rings):
+            var tail_w = profiler.ring_word(ring_slot, RING_TAIL_OFF)
+            var head_w = profiler.ring_word(ring_slot, RING_HEAD_OFF)
+            var tail = Int(tail_w[unsafe_offset=0].load[ordering=Ordering.relaxed]())
+            var head = Int(head_w[unsafe_offset=0].load[ordering=Ordering.acquire]())
+            while tail < head:
+                var published = Pointer[Atomic[Int64], origin=MutAnyOrigin](
+                    unsafe_from_address=Int(profiler.ring_cell(ring_slot, tail, EVENT_ZONE))
+                )
+                var zone = Int(published[unsafe_offset=0].load[ordering=Ordering.acquire]()) - 1
+                if zone < 0:
+                    break
+                var started = profiler.ring_cell(ring_slot, tail, EVENT_START)[unsafe_offset=0]
+                var ended = profiler.ring_cell(ring_slot, tail, EVENT_END)[unsafe_offset=0]
+                var thread = profiler.ring_cell(ring_slot, tail, EVENT_THREAD)[unsafe_offset=0]
+                published[unsafe_offset=0].store[ordering=Ordering.relaxed](0)
+                tail += 1
+                self.take_event(zone, started, ended, thread, frame)
+            tail_w[unsafe_offset=0].store[ordering=Ordering.release](Int64(tail))
 
     def take_event(mut self, zone: Int, started: UInt64, ended: UInt64, thread: UInt64, frame: Int):
         self.events_total += 1
+        if (thread & COUNTER_THREAD_TAG) != 0:
+            self.counters_ingested += 1
+            if self.fd >= 0:
+                self.write_counter(zone, started, Int64(ended))
+            return
         var event_frame = frame
         var lane = GPU_LANE
         if (thread & GPU_THREAD_TAG) != 0:
             event_frame = Int(thread & GPU_FRAME_MASK)
+            self.gpu_spans_ingested += 1
             self.keep_gpu_span(zone, event_frame, started, ended)
         else:
             lane = self.lane_of(thread)
@@ -704,26 +1023,37 @@ struct ProfileTimeline(Movable):
         self.candidate_ms = total_ms
         self.candidate.clear()
         self.display_events_in_frame = len(self.frame_events)
-        var stacks = List[UInt64](length=MAX_LANES * MAX_DEPTH, fill=0)
-        var depths = List[Int](length=MAX_LANES, fill=0)
+        var mark = tls_scratch_save()
+        var stacks_addr = tls_scratch_alloc(MAX_LANES * MAX_DEPTH * 8, 16)
+        var depths_addr = tls_scratch_alloc(MAX_LANES * 8, 16)
+        if stacks_addr == 0 or depths_addr == 0:
+            tls_scratch_restore(mark)
+            return
+        var stacks = Pointer[UInt64, MutAnyOrigin](unsafe_from_address=stacks_addr)
+        var depths = Pointer[Int64, MutAnyOrigin](unsafe_from_address=depths_addr)
+        for i in range(MAX_LANES * MAX_DEPTH):
+            stacks[unsafe_offset=i] = 0
+        for i in range(MAX_LANES):
+            depths[unsafe_offset=i] = 0
         var index = len(self.frame_events)
         while index > 0 and len(self.candidate) < MAX_DISPLAY_EVENTS:
             index -= 1
             ref event = self.frame_events[index]
             if Int64(event.ended - self.frame_started) < 0 or event.zone == ZONE_FRAME:
                 continue
-            var depth = depths[event.lane]
+            var depth = Int(depths[unsafe_offset=event.lane])
             # Going backwards in time, a zone that starts after this one ends is
             # a sibling or a sibling's child, not a parent.
-            while depth > 0 and Int64(stacks[event.lane * MAX_DEPTH + depth - 1] - event.ended) >= 0:
+            while depth > 0 and Int64(stacks[unsafe_offset=event.lane * MAX_DEPTH + depth - 1] - event.ended) >= 0:
                 depth -= 1
             var clamped_start = event.started if Int64(event.started - self.frame_started) >= 0 else self.frame_started
             var start_ms = self.to_ms(clamped_start - self.frame_started)
             self.candidate.append(DisplayEvent(event.zone, event.lane, depth, start_ms, self.to_ms(event.ended - self.frame_started)))
             if depth < MAX_DEPTH:
-                stacks[event.lane * MAX_DEPTH + depth] = event.started
+                stacks[unsafe_offset=event.lane * MAX_DEPTH + depth] = event.started
                 depth += 1
-            depths[event.lane] = depth
+            depths[unsafe_offset=event.lane] = Int64(depth)
+        tls_scratch_restore(mark)
 
     def show_held_frame(mut self):
         swap(self.display, self.candidate)
@@ -768,7 +1098,7 @@ struct ProfileTimeline(Movable):
         return len(self.lane_threads)
 
     def finish(mut self):
-        """Take what is left, end the file. GPU spans must already be recorded."""
+        """Take what is left, flush & join async trace writer, end the file."""
         if not self.active:
             return
         self.take_events(self.frame)
@@ -777,14 +1107,17 @@ struct ProfileTimeline(Movable):
         if self.fd >= 0:
             self.append_text("\n]\n")
             self.flush_file()
-            _ = external_call["close", Int32](Int32(self.fd))
+            self._stop_async_writer()
+            close_fd(self.fd)
             self.fd = -1
+        else:
+            self._stop_async_writer()
         if self.buffer != 0:
-            external_call["free", NoneType](self.buffer)
+            _ = self._heap.free(self.buffer)
             self.buffer = 0
 
     def report(mut self):
-        """Print key=value lines: per-frame cost of every zone that ran."""
+        """Print key=value lines: per-frame cost of every zone that ran plus `memory_rss_mb=`."""
         print("profile_frames=" + String(self.frame))
         print("profile_events=" + String(self.events_total))
         print("profile_dropped=" + String(self.handle.dropped()))
@@ -792,6 +1125,7 @@ struct ProfileTimeline(Movable):
         print("profile_gpu_missing=" + String(self.handle.gpu_missing()))
         print("profile_threads=" + String(len(self.lane_threads)))
         print("profile_ticks_per_second=" + String(Int(self.ticks_per_second())))
+        print("memory_rss_mb=" + report_ms(Float32(read_proc_statm_rss_mb())))
         if self.path.byte_length() > 0:
             print("profile_file=" + self.path + " bytes=" + String(self.file_bytes) + (" FULL" if self.file_full else ""))
         var frames = min(self.frame, HISTORY_FRAMES)
@@ -814,14 +1148,75 @@ struct ProfileTimeline(Movable):
                 + " max=" + report_ms(worst)
             )
 
+    def format_flight_recorder(self, max_frames: Int = 30) -> String:
+        """Formats the last `max_frames` (default 30) profiled frames and RSS memory for crash reports."""
+        var n_frames = min(max(0, max_frames), min(self.frame, HISTORY_FRAMES))
+        var out = String("flight_recorder_frames=") + String(n_frames)
+        out += " total_frames=" + String(self.frame)
+        out += " memory_rss_mb=" + report_ms(Float32(read_proc_statm_rss_mb())) + "\n"
+        var zcount = self.zone_count()
+        for k in range(n_frames):
+            var fnum = self.frame - n_frames + k
+            var slot = fnum % HISTORY_FRAMES
+            var frame_ms = self.history[ZONE_FRAME * HISTORY_FRAMES + slot] if len(self.history) > ZONE_FRAME * HISTORY_FRAMES + slot else Float32(0.0)
+            out += "  frame=" + String(fnum) + " total_ms=" + report_ms(frame_ms)
+            for z in range(1, zcount):
+                var idx = z * HISTORY_FRAMES + slot
+                if idx < len(self.history):
+                    var zm = self.history[idx]
+                    if zm > Float32(0.0):
+                        out += " " + self.zone_label(z) + "=" + report_ms(zm)
+            out += "\n"
+        return out^
+
+    def export_remote_telemetry_json(self, max_frames: Int = 30) -> String:
+        """Exports a remote JSON telemetry snapshot (frames, per-zone ms, RSS MB)
+        for TCP/WebSocket profiler streamers."""
+        var n_frames = min(max(0, max_frames), min(self.frame, HISTORY_FRAMES))
+        var zcount = self.zone_count()
+        var out = String('{"schema":"flint.profiler.telemetry.v1"')
+        out += ',"total_frames":' + String(self.frame)
+        out += ',"memory_rss_mb":' + report_ms(Float32(read_proc_statm_rss_mb()))
+        out += ',"zones":['
+        for z in range(zcount):
+            if z > 0:
+                out += ","
+            out += '"' + _json_escape_bounded(self.zone_label(z), MAX_ZONE_NAME_BYTES) + '"'
+        out += '],"frames":['
+        for k in range(n_frames):
+            if k > 0:
+                out += ","
+            var fnum = self.frame - n_frames + k
+            var slot = fnum % HISTORY_FRAMES
+            var frame_ms = (
+                self.history[ZONE_FRAME * HISTORY_FRAMES + slot]
+                if len(self.history) > ZONE_FRAME * HISTORY_FRAMES + slot
+                else Float32(0.0)
+            )
+            out += '{"frame":' + String(fnum) + ',"total_ms":' + report_ms(frame_ms) + ',"zones":{'
+            var first_z = True
+            for z in range(1, zcount):
+                var idx = z * HISTORY_FRAMES + slot
+                if idx < len(self.history):
+                    var zm = self.history[idx]
+                    if zm > Float32(0.0):
+                        if not first_z:
+                            out += ","
+                        out += '"' + _json_escape_bounded(self.zone_label(z), MAX_ZONE_NAME_BYTES) + '":' + report_ms(zm)
+                        first_z = False
+            out += "}}"
+        out += "]}"
+        return out^
+
     # ---- the file ----
 
     def open_file(mut self, path: String):
+        self._stop_async_writer()
         if self.fd >= 0:
-            _ = external_call["close", Int32](Int32(self.fd))
+            close_fd(self.fd)
             self.fd = -1
         if self.buffer != 0:
-            external_call["free", NoneType](self.buffer)
+            _ = self._heap.free(self.buffer)
             self.buffer = 0
         self.buffer_used = 0
         self.file_bytes = 0
@@ -830,20 +1225,32 @@ struct ProfileTimeline(Movable):
         self.path = path
         if path.byte_length() == 0:
             return
-        var owned = path
-        # O_WRONLY | O_CREAT | O_TRUNC via openat(AT_FDCWD=-100) so we never collide with stdlib `open`.
-        self.fd = Int(external_call["openat", Int32](Int32(-100), owned.as_c_string_span(), Int32(1 | 64 | 512), Int32(438)))
+        self.fd = open_write(path)
         if self.fd < 0:
             print("PROFILE_FILE_FAILED " + path)
             self.path = String()
             return
-        self.buffer = external_call["malloc", Int](FILE_BUFFER_BYTES)
+        self.buffer = self._heap.alloc(FILE_BUFFER_BYTES, MEM_FRAME)
         if self.buffer == 0:
             print("PROFILE_FILE_FAILED " + path)
-            _ = external_call["close", Int32](Int32(self.fd))
+            close_fd(self.fd)
             self.fd = -1
             self.path = String()
             return
+        if self.async_flush:
+            var st = _mmap_anon(_ASYNC_STATE_BYTES)
+            if st != 0:
+                var words = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=st)
+                words[unsafe_offset=_ASYNC_W_FD].store[ordering=Ordering.release](Int64(self.fd))
+                comptime WriterFn = def(Int) thin abi("C") -> Int
+                var wfn: WriterFn = _async_trace_writer_thread
+                var entry_addr = Pointer(to=wfn).unsafe_bitcast[Int]()[unsafe_offset=0]
+                var tid = os_spawn_thread(entry_addr, st)
+                if tid != 0:
+                    self._async_state = st
+                    self._async_thread = tid
+                else:
+                    _munmap_anon(st, _ASYNC_STATE_BYTES)
         var zcount = self.zone_count()
         self.zone_text = List[String](capacity=zcount)
         for zone in range(zcount):
@@ -930,6 +1337,21 @@ struct ProfileTimeline(Movable):
             self.append_byte(125)
         self.append_byte(125)
 
+    def write_counter(mut self, zone: Int, ts: UInt64, value: Int64):
+        if self.fd < 0 or self.buffer == 0:
+            return
+        self.start_entry()
+        if self.fd < 0 or self.buffer == 0:
+            return
+        self.append_text("{\"ph\":\"C\",\"pid\":1,")
+        self.append_string(zone)
+        self.append_text(",\"ts\":")
+        var ts_ticks = (ts - self.origin) if Int64(ts - self.origin) >= 0 else UInt64(0)
+        self.append_microseconds(ts_ticks)
+        self.append_text(",\"args\":{\"value\":")
+        self.append_number(Int(value))
+        self.append_text("}}")
+
     @always_inline
     def append_byte(mut self, value: UInt8):
         if not self._ensure_buffer_space(1):
@@ -1004,20 +1426,55 @@ struct ProfileTimeline(Movable):
             # Stay valid JSON: the closing bracket still fits, and the rest is dropped.
             self.file_full = True
             print("PROFILE_FILE_FULL " + self.path)
+            self._stop_async_writer()
             var closing = "\n]\n"
-            _ = external_call["write", Int64](Int32(self.fd), closing.as_bytes().unsafe_ptr(), Int64(3))
-            _ = external_call["close", Int32](Int32(self.fd))
+            _ = _prof_write_fd(self.fd, Int(closing.as_bytes().unsafe_ptr()), 3)
+            close_fd(self.fd)
             self.fd = -1
+            self.buffer_used = 0
+            return
+        if self._async_state != 0:
+            var words = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=self._async_state)
+            var slot_lens = Pointer[Int64, MutAnyOrigin](unsafe_from_address=self._async_state + _ASYNC_META_WORDS * 8)
+            var data_base = self._async_state + _ASYNC_DATA_OFF_BYTES
+            var off = 0
+            while off < self.buffer_used:
+                var chunk = min(self.buffer_used - off, _ASYNC_SLOT_CAP)
+                var head = words[unsafe_offset=_ASYNC_W_HEAD].load[ordering=Ordering.relaxed]()
+                while Int(head - words[unsafe_offset=_ASYNC_W_TAIL].load[ordering=Ordering.acquire]()) >= _ASYNC_RING_SLOTS:
+                    _prof_yield_thread()
+                var slot = Int(head) & (_ASYNC_RING_SLOTS - 1)
+                _ = external_call["memcpy", Int](data_base + slot * _ASYNC_SLOT_CAP, self.buffer + off, chunk)
+                slot_lens[unsafe_offset=slot] = Int64(chunk)
+                words[unsafe_offset=_ASYNC_W_HEAD].store[ordering=Ordering.release](head + 1)
+                _ = words[unsafe_offset=_ASYNC_W_EPOCH].fetch_add(1)
+                _ = os_wake_address_single(self._async_state + _ASYNC_W_EPOCH * 8)
+                off += chunk
+            self.file_bytes += self.buffer_used
             self.buffer_used = 0
             return
         var offset = 0
         while offset < self.buffer_used:
-            var count = Int(external_call["write", Int64](Int32(self.fd), Pointer[UInt8, origin=MutAnyOrigin](unsafe_from_address=self.buffer + offset), Int64(self.buffer_used - offset)))
+            var count = _prof_write_fd(self.fd, self.buffer + offset, self.buffer_used - offset)
             if count <= 0:
                 print("PROFILE_FILE_FAILED " + self.path)
-                _ = external_call["close", Int32](Int32(self.fd))
+                close_fd(self.fd)
                 self.fd = -1
                 break
             offset += count
         self.file_bytes += offset
         self.buffer_used = 0
+
+
+def format_remote_telemetry_tcp_frame(json_payload: String) -> List[UInt8]:
+    """Frames a remote telemetry JSON snapshot with a 4-byte big-endian length prefix for TCP streaming."""
+    var pb = json_payload.as_bytes()
+    var n = len(pb)
+    var out = List[UInt8](capacity=4 + n)
+    out.append(UInt8((n >> 24) & 0xFF))
+    out.append(UInt8((n >> 16) & 0xFF))
+    out.append(UInt8((n >> 8) & 0xFF))
+    out.append(UInt8(n & 0xFF))
+    for i in range(n):
+        out.append(pb[i])
+    return out^

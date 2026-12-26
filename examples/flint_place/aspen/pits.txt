@@ -1,0 +1,2 @@
+% x0 z0 x1 z1 : building pits in the City's ground of 2024 that are closed now
+3284 2594 3316 2632 % West Smuggler Street, two new houses

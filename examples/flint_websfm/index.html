@@ -1,0 +1,618 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Flint WebSfM — Pure-Mojo WASM + WebGPU Browser Photogrammetry</title>
+  <style>
+    :root {
+      --bg: #080d14;
+      --panel: #0f1724;
+      --panel-2: #141f30;
+      --border: #223249;
+      --text: #e6edf7;
+      --muted: #8ea1bc;
+      --accent: #38bdf8;
+      --accent-2: #34d399;
+      --amber: #fbbf24;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-size: 13px;
+      overflow: hidden;
+    }
+    .shell {
+      display: grid;
+      grid-template-rows: 52px 1fr 28px;
+      grid-template-columns: 296px 1fr;
+      width: 100vw;
+      height: 100vh;
+    }
+    header {
+      grid-column: 1 / -1;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 16px;
+      background: linear-gradient(180deg, #111b2b 0%, #0d1522 100%);
+      border-bottom: 1px solid var(--border);
+      gap: 12px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+      font-size: 14px;
+      white-space: nowrap;
+    }
+    .brand-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: linear-gradient(135deg, var(--accent), var(--accent-2));
+      box-shadow: 0 0 10px rgba(56, 189, 248, 0.7);
+    }
+    .pill-tag {
+      font-size: 10px;
+      font-weight: 600;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: rgba(56, 189, 248, 0.14);
+      color: var(--accent);
+      border: 1px solid rgba(56, 189, 248, 0.32);
+    }
+    .nav-tabs, .dataset-group {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    button {
+      font: inherit;
+      font-size: 12px;
+      white-space: nowrap;
+      color: var(--text);
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 5px 9px;
+      cursor: pointer;
+      transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+    }
+    button:hover { border-color: #3a5478; background: #1a2840; }
+    button.active {
+      background: rgba(56, 189, 248, 0.16);
+      border-color: var(--accent);
+      color: #eef9ff;
+      font-weight: 600;
+    }
+    button.primary {
+      background: linear-gradient(135deg, #0284c7, #0ea5e9);
+      border-color: #38bdf8;
+      color: #fff;
+      font-weight: 600;
+    }
+    button.primary:hover { filter: brightness(1.08); }
+    button.upload-btn {
+      background: rgba(52, 211, 153, 0.14);
+      border-color: rgba(52, 211, 153, 0.45);
+      color: #a7f3d0;
+      font-weight: 600;
+    }
+
+    aside {
+      background: var(--panel);
+      border-right: 1px solid var(--border);
+      padding: 12px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .sec-title {
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--muted);
+      margin-bottom: 6px;
+    }
+    .card {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 10px;
+    }
+    .stage-list { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+    .stage-card {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 7px 9px;
+      border-radius: 7px;
+      background: rgba(8, 13, 20, 0.65);
+      border: 1px solid var(--border);
+      cursor: pointer;
+      transition: border-color 0.14s ease;
+    }
+    .stage-card:hover { border-color: var(--accent); }
+    .stage-card.done { border-color: rgba(52, 211, 153, 0.42); }
+    .stage-left { display: flex; align-items: center; gap: 8px; }
+    .stage-dot {
+      width: 8px; height: 8px; border-radius: 50%;
+      background: #475569;
+    }
+    .stage-card.done .stage-dot { background: var(--accent-2); box-shadow: 0 0 8px rgba(52, 211, 153, 0.7); }
+    .stage-name { font-weight: 600; font-size: 12px; }
+    .stage-sub { font-size: 10px; color: var(--muted); }
+    .stage-ms { font-size: 11px; color: var(--accent); font-variant-numeric: tabular-nums; }
+
+    .kv-grid {
+      display: grid;
+      grid-template-columns: 1fr auto;
+      gap: 5px 8px;
+      font-size: 12px;
+    }
+    .kv-k { color: var(--muted); }
+    .kv-v { font-weight: 600; font-variant-numeric: tabular-nums; text-align: right; }
+
+    .btn-row { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+    .btn-row-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 6px; }
+    .control-line {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-top: 8px;
+      gap: 8px;
+      font-size: 12px;
+    }
+    .control-line input[type="range"] { flex: 1; accent-color: var(--accent); }
+    .checks { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 8px; }
+    .checks label { display: flex; align-items: center; gap: 5px; color: var(--muted); cursor: pointer; font-size: 12px; }
+    .checks input { accent-color: var(--accent); }
+
+    main {
+      position: relative;
+      overflow: hidden;
+      background: var(--bg);
+    }
+    .tab-panel {
+      display: none;
+      width: 100%;
+      height: 100%;
+      position: relative;
+    }
+    .tab-panel.active { display: block; }
+
+    #viewport-3d {
+      width: 100%;
+      height: 100%;
+      display: block;
+      cursor: grab;
+    }
+    #viewport-3d:active { cursor: grabbing; }
+
+    .hud-bottom-left {
+      position: absolute;
+      left: 14px;
+      bottom: 14px;
+      max-width: calc(100% - 210px);
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 10px;
+      padding: 7px 12px;
+      border-radius: 8px;
+      background: rgba(11, 17, 28, 0.86);
+      border: 1px solid rgba(56, 189, 248, 0.28);
+      backdrop-filter: blur(8px);
+      font-size: 11px;
+      font-variant-numeric: tabular-nums;
+      pointer-events: none;
+    }
+    .hud-sep { color: #3b5170; }
+    .hud-hi { color: var(--accent); font-weight: 600; }
+    .hud-ok { color: var(--accent-2); font-weight: 600; }
+
+    .panel-scroll {
+      width: 100%;
+      height: 100%;
+      overflow-y: auto;
+      padding: 18px 22px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    .panel-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+    .panel-header h2 { font-size: 16px; font-weight: 700; }
+    .pair-controls { display: flex; align-items: center; gap: 8px; }
+    select {
+      background: var(--panel-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 5px 8px;
+      font: inherit;
+    }
+    .matches-layout {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+      gap: 16px;
+      align-items: start;
+    }
+    .canvas-card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .canvas-card canvas {
+      width: 100%;
+      height: auto;
+      border-radius: 6px;
+      border: 1px solid #1e2d44;
+      background: #0b111c;
+    }
+    .dem-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 18px;
+      max-width: 980px;
+    }
+    .colorbar {
+      height: 12px;
+      border-radius: 6px;
+      background: linear-gradient(90deg, #163b96 0%, #1b9aaa 28%, #34d399 52%, #f59e0b 76%, #dc4c3a 100%);
+      border: 1px solid var(--border);
+    }
+    .colorbar-labels {
+      display: flex;
+      justify-content: space-between;
+      font-size: 11px;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+    .report-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 16px;
+      max-width: 1000px;
+    }
+    .report-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12.5px;
+    }
+    .report-table td {
+      padding: 7px 4px;
+      border-bottom: 1px solid rgba(34, 50, 73, 0.7);
+    }
+    .report-table td:first-child { color: var(--muted); }
+    .report-table td:last-child { text-align: right; font-weight: 600; font-variant-numeric: tabular-nums; }
+
+    footer {
+      grid-column: 1 / -1;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 228px 0 14px;
+      background: #0b111c;
+      border-top: 1px solid var(--border);
+      font-size: 11px;
+      color: var(--muted);
+      gap: 12px;
+      white-space: nowrap;
+      overflow: hidden;
+    }
+    #status-bar {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <header>
+      <div class="brand">
+        <span class="brand-dot"></span>
+        <span>Flint WebSfM</span>
+        <span class="pill-tag">Mojo WASM · WebGPU</span>
+      </div>
+
+      <div class="nav-tabs" role="tablist">
+        <button class="active" data-tab="3d">3D Model</button>
+        <button data-tab="matches">Matches</button>
+        <button data-tab="dem">DEM &amp; Orthophoto</button>
+        <button data-tab="report">Quality Report</button>
+      </div>
+
+      <div class="dataset-group">
+        <button class="active" data-dataset="0">Drone Park &amp; Villa</button>
+        <button data-dataset="1">Heritage Courtyard</button>
+        <button class="upload-btn" id="btn-upload">Upload Photos</button>
+        <input id="photo-upload" type="file" accept="image/*" multiple hidden />
+      </div>
+    </header>
+
+    <aside>
+      <div class="card">
+        <div class="sec-title">Client-Side SfM Pipeline</div>
+        <button class="primary" id="btn-run-all" style="width:100%;">Run Full 5-Stage Pipeline</button>
+        <div class="stage-list">
+          <div class="stage-card" data-stage="1">
+            <div class="stage-left">
+              <span class="stage-dot"></span>
+              <div>
+                <div class="stage-name">1. Feature Extraction</div>
+                <div class="stage-sub">Harris Corners + 16-D Patch Desc</div>
+              </div>
+            </div>
+            <span class="stage-ms" id="stage1-ms">—</span>
+          </div>
+          <div class="stage-card" data-stage="2">
+            <div class="stage-left">
+              <span class="stage-dot"></span>
+              <div>
+                <div class="stage-name">2. Match &amp; RANSAC</div>
+                <div class="stage-sub">Lowe Ratio + Match Graph</div>
+              </div>
+            </div>
+            <span class="stage-ms" id="stage2-ms">—</span>
+          </div>
+          <div class="stage-card" data-stage="3">
+            <div class="stage-left">
+              <span class="stage-dot"></span>
+              <div>
+                <div class="stage-name">3. Triangulate &amp; LM BA</div>
+                <div class="stage-sub">Damped Levenberg-Marquardt</div>
+              </div>
+            </div>
+            <span class="stage-ms" id="stage3-ms">—</span>
+          </div>
+          <div class="stage-card" data-stage="4">
+            <div class="stage-left">
+              <span class="stage-dot"></span>
+              <div>
+                <div class="stage-name">4. Dense MVS &amp; Mesh</div>
+                <div class="stage-sub">Cloud + 32k Textured Mesh + DEM</div>
+              </div>
+            </div>
+            <span class="stage-ms" id="stage4-ms">—</span>
+          </div>
+          <div class="stage-card" data-stage="5">
+            <div class="stage-left">
+              <span class="stage-dot"></span>
+              <div>
+                <div class="stage-name">5. Sim(3) RTK / GCP Georef</div>
+                <div class="stage-sub">7-DOF Horn/Umeyama + Checkpoints</div>
+              </div>
+            </div>
+            <span class="stage-ms" id="stage5-ms">—</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="sec-title">Reconstruction Summary</div>
+        <div class="kv-grid">
+          <span class="kv-k">Registered Views</span><span class="kv-v" id="stat-views">—</span>
+          <span class="kv-k">Keypoints / Matches</span><span class="kv-v" id="stat-kps">—</span>
+          <span class="kv-k">Sparse / Dense Pts</span><span class="kv-v" id="stat-dense">—</span>
+          <span class="kv-k">BA Reproj RMSE</span><span class="kv-v" id="stat-ba" style="color:var(--accent-2)">—</span>
+          <span class="kv-k">GCP / Chk RMSE</span><span class="kv-v" id="stat-gcp" style="color:var(--warn)">—</span>
+          <span class="kv-k">2-Run Repeatability</span><span class="kv-v" id="stat-repeat" style="color:var(--accent-2)">0.000 mm</span>
+          <span class="kv-k">Total WASM Time</span><span class="kv-v" id="stat-time">—</span>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="sec-title">3D Viewport Display</div>
+        <div class="btn-row-3">
+          <button class="active" id="btn-cloud-mesh">3D Mesh</button>
+          <button id="btn-cloud-dense">Dense MVS</button>
+          <button id="btn-cloud-sparse">Sparse BA</button>
+        </div>
+        <div class="btn-row" style="margin-top:6px;">
+          <button class="active" id="btn-col-rgb">RGB Albedo</button>
+          <button id="btn-col-elev">Elevation</button>
+        </div>
+        <div class="control-line">
+          <span class="kv-k">Point Size</span>
+          <input type="range" id="pt-size-slider" min="2.0" max="9.5" step="0.5" value="4.6" />
+          <span class="kv-v" id="pt-size-val">4.6 px</span>
+        </div>
+        <div class="checks" style="display:grid;grid-template-columns:1fr 1fr;gap:4px 8px;">
+          <label><input type="checkbox" id="chk-frustums" checked /> Cameras</label>
+          <label><input type="checkbox" id="chk-gcps" checked /> GCP / Chk</label>
+          <label><input type="checkbox" id="chk-grid" checked /> Grid</label>
+          <label><input type="checkbox" id="chk-turntable" checked /> Turntable</label>
+        </div>
+        <div class="btn-row" style="margin-top:8px;">
+          <button id="btn-reset-cam">Reset Camera</button>
+          <button id="btn-repeat-check" style="border-color:rgba(52,211,153,0.45);color:var(--accent-2);">2-Run Check</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="sec-title">Export 3D Mesh / Cloud</div>
+        <div class="btn-row-3">
+          <button id="btn-exp-ply">PLY</button>
+          <button id="btn-exp-obj">OBJ</button>
+          <button id="btn-exp-glb">GLB</button>
+        </div>
+      </div>
+    </aside>
+
+    <main>
+      <section class="tab-panel active" id="panel-3d">
+        <canvas id="viewport-3d"></canvas>
+        <div class="hud-bottom-left">
+          <span class="hud-hi" id="hud-pts">—</span>
+          <span class="hud-sep">·</span>
+          <span id="hud-cams">—</span>
+          <span class="hud-sep">·</span>
+          <span class="hud-ok" id="hud-rmse">—</span>
+          <span class="hud-sep">·</span>
+          <span id="hud-fps">60 FPS</span>
+        </div>
+      </section>
+
+      <section class="tab-panel" id="panel-matches">
+        <div class="panel-scroll">
+          <div class="panel-header">
+            <div>
+              <h2>Feature Correspondences &amp; Camera Match Graph</h2>
+              <div style="color:var(--muted);margin-top:3px;" id="pair-match-count">RANSAC geometric inliers</div>
+            </div>
+            <div class="pair-controls">
+              <label for="pair-a" style="color:var(--muted);">View A:</label>
+              <select id="pair-a"></select>
+              <label for="pair-b" style="color:var(--muted);">View B:</label>
+              <select id="pair-b"></select>
+            </div>
+          </div>
+          <div class="matches-layout">
+            <div class="canvas-card">
+              <div class="sec-title" style="margin:0;">Stereo Pair (Amber = Harris Keypoints · Green = Verified Inliers)</div>
+              <canvas id="matches-pair-canvas"></canvas>
+            </div>
+            <div class="canvas-card">
+              <div class="sec-title" style="margin:0;">Camera Match Graph (Edge Width ∝ Inliers)</div>
+              <canvas id="match-graph-canvas"></canvas>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="tab-panel" id="panel-dem">
+        <div class="panel-scroll">
+          <div class="panel-header">
+            <div>
+              <h2>Digital Elevation Model (DEM) &amp; True Orthophoto</h2>
+              <div style="color:var(--muted);margin-top:3px;">128×128 gridded from dense MVS fusion in Pure-Mojo WASM</div>
+            </div>
+          </div>
+          <div class="dem-grid">
+            <div class="canvas-card">
+              <div class="sec-title" style="margin:0;">Hypsometric DEM Hillshade</div>
+              <canvas id="dem-canvas"></canvas>
+              <div class="colorbar"></div>
+              <div class="colorbar-labels">
+                <span id="dem-min-lbl">—</span>
+                <span id="dem-mid-lbl">—</span>
+                <span id="dem-max-lbl">—</span>
+              </div>
+            </div>
+            <div class="canvas-card">
+              <div class="sec-title" style="margin:0;">True Orthophoto + Calibrated Camera Footprint</div>
+              <canvas id="ortho-canvas"></canvas>
+              <div style="font-size:11px;color:var(--muted);">Cyan dots show top-down orbital camera stations; grid lines mark 5 m metric intervals.</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="tab-panel" id="panel-report">
+        <div class="panel-scroll">
+          <div class="panel-header">
+            <div>
+              <h2>Photogrammetry Quality &amp; Bundle Adjustment Report</h2>
+              <div style="color:var(--muted);margin-top:3px;">100% local client-side execution · Zero photos leave your browser</div>
+            </div>
+          </div>
+          <div class="report-grid">
+            <div class="canvas-card">
+              <div class="sec-title" style="margin:0;">Reconstruction Metrics</div>
+              <table class="report-table">
+                <tr><td>Active Dataset</td><td id="qr-dataset">—</td></tr>
+                <tr><td>Camera Registration</td><td id="qr-views">—</td></tr>
+                <tr><td>Feature Extraction</td><td id="qr-kps">—</td></tr>
+                <tr><td>Geometric Verification</td><td id="qr-matches">—</td></tr>
+                <tr><td>Sparse Structure</td><td id="qr-sparse">—</td></tr>
+                <tr><td>Dense MVS &amp; GIS</td><td id="qr-dense">—</td></tr>
+                <tr><td>Elevation Span</td><td id="qr-elev">—</td></tr>
+                <tr><td>Nominal Footprint / GSD</td><td id="qr-gsd">—</td></tr>
+              </table>
+            </div>
+            <div class="canvas-card">
+              <div class="sec-title" style="margin:0;">Bundle Adjustment &amp; Stage Timings</div>
+              <table class="report-table">
+                <tr><td>Initial Reprojection RMSE</td><td id="qr-rmse-init">—</td></tr>
+                <tr><td>Post-BA Reprojection RMSE</td><td id="qr-rmse-final" style="color:var(--accent-2)">—</td></tr>
+                <tr><td>LM Residual Improvement</td><td id="qr-rmse-gain" style="color:var(--accent)">—</td></tr>
+                <tr><td>Stage 1: Harris + 16-D Desc</td><td id="qr-t1">—</td></tr>
+                <tr><td>Stage 2: Lowe + RANSAC</td><td id="qr-t2">—</td></tr>
+                <tr><td>Stage 3: Triangulate + LM BA</td><td id="qr-t3">—</td></tr>
+                <tr><td>Stage 4: Dense MVS + Mesh/DEM</td><td id="qr-t4">—</td></tr>
+                <tr><td>Stage 5: Sim(3) RTK / GCP Georef</td><td id="qr-t5">—</td></tr>
+                <tr><td>Sim(3) Scale · GCP / Chk RMSE</td><td id="qr-gcp" style="color:var(--warn)">—</td></tr>
+                <tr><td>2-Run Deterministic Repeatability</td><td id="qr-repeat" style="color:var(--accent-2)">0.000 mm</td></tr>
+                <tr><td>Total Pipeline Latency</td><td id="qr-ttotal">—</td></tr>
+              </table>
+            </div>
+          </div>
+
+          <div class="canvas-card" style="margin-top:16px;">
+            <div class="sec-title" style="margin:0;">arXiv:2612.31255 Benchmark Parity — Browser Photogrammetry vs Desktop Suites</div>
+            <table class="report-table" style="margin-top:6px;">
+              <tr style="color:var(--accent);font-weight:700;">
+                <td>Engine / Runtime</td>
+                <td style="text-align:left;color:var(--accent);">Georeferencing &amp; Products</td>
+                <td style="text-align:right;color:var(--accent);">Repeatability</td>
+                <td style="text-align:right;color:var(--accent);">Runtime Footprint</td>
+              </tr>
+              <tr>
+                <td style="color:var(--accent-2);font-weight:700;">Flint WebSfM (Mojo 1.3 WASM + WebGPU)</td>
+                <td style="text-align:left;color:var(--text);">7-DOF Sim(3) RTK/GCP · 3D Mesh · DEM · Ortho · GLB</td>
+                <td style="text-align:right;color:var(--accent-2);">0.000 mm (exact)</td>
+                <td style="text-align:right;color:var(--accent-2);">24.4 KiB WASM · Zero Upload</td>
+              </tr>
+              <tr>
+                <td>WebSfM 1.0.0 (arXiv:2612.31255, Rust)</td>
+                <td style="text-align:left;color:var(--muted);">RTK/GCP · Textured Mesh · DEM · Ortho · ETH3D</td>
+                <td style="text-align:right;color:var(--text);">0.02 mm (ETH3D)</td>
+                <td style="text-align:right;color:var(--muted);">Multi-MB Rust WASM · Zero Upload</td>
+              </tr>
+              <tr>
+                <td>Agisoft Metashape (Desktop)</td>
+                <td style="text-align:left;color:var(--muted);">Full Photogrammetry + RTK/GCP + Mesh + GIS</td>
+                <td style="text-align:right;color:var(--muted);">~0.8 mm ref</td>
+                <td style="text-align:right;color:var(--muted);">Commercial Desktop Install</td>
+              </tr>
+              <tr>
+                <td>COLMAP / OpenDroneMap</td>
+                <td style="text-align:left;color:var(--muted);">CLI / Docker C++ + CUDA + Multi-Tool Stack</td>
+                <td style="text-align:right;color:var(--muted);">Non-deterministic</td>
+                <td style="text-align:right;color:var(--muted);">GB Native / Container Stack</td>
+              </tr>
+            </table>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <span id="status-bar">Ready.</span>
+      <span style="flex-shrink:0;">Mojo 1.3 WASM (24.4 KiB) · WebGPU 4× MSAA · Zero Upload</span>
+    </footer>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

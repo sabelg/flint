@@ -30,7 +30,29 @@ from std.ffi import external_call
 from std.sys.info import CompilationTarget
 from flint.core.crash import install_thread_stack
 from flint.core.detmath import set_sim_float_mode
+from flint.core.memory import (
+    MEM_FRAME,
+    MemCharge,
+    SlabAllocatorView,
+    SlabPageAllocator,
+    _mmap_anon,
+    _munmap_anon,
+    tls_bind_worker_slot,
+    tls_get_worker_slot,
+    tls_scratch_reset,
+    tls_scratch_sync_epoch,
+)
 from flint.core.profiler import Profiler, ZONE_NONE
+from flint.platform.os import (
+    os_current_thread_id,
+    os_join_thread,
+    os_sleep_ms,
+    os_spawn_thread,
+    os_wait_on_address,
+    os_wake_address_all,
+    os_wake_address_single,
+    os_yield_thread,
+)
 
 comptime JobBody = def(Int, Int) thin -> None
 comptime NO_JOB: Int = -1
@@ -49,9 +71,13 @@ comptime PROFILER_WORD: Int = STOP_WORD + 1  # shares a line with a word that ne
 comptime WORKERS_WORD: Int = STOP_WORD + 2
 comptime START_GATE_WORD: Int = STOP_WORD + 3
 comptime MAIN_TID_WORD: Int = STOP_WORD + 4
+comptime SLOT_EXHAUSTIONS_WORD: Int = STOP_WORD + 5
+comptime DEP_SLAB_CTRL_WORD: Int = STOP_WORD + 6
+comptime WAIT_PARKS_WORD: Int = STOP_WORD + 7
 comptime COMPLETED_WORD: Int = CACHE_LINE_WORDS * 4
 comptime HELPED_WORD: Int = CACHE_LINE_WORDS * 5
-comptime THREADS_WORD: Int = CACHE_LINE_WORDS * 6
+comptime SCRATCH_EPOCH_WORD: Int = CACHE_LINE_WORDS * 6
+comptime THREADS_WORD: Int = CACHE_LINE_WORDS * 7
 comptime MAX_WORKERS: Int = 32
 comptime WORKER_BOOT_WORDS: Int = 2
 comptime WORKER_BOOT_WORD: Int = THREADS_WORD + MAX_WORKERS
@@ -88,6 +114,7 @@ comptime SLOT_GENERATION: Int = 3
 comptime SLOT_STATE: Int = 4
 comptime SLOT_ZONE: Int = 5
 comptime SLOT_PRIORITY: Int = 6
+comptime SLOT_WAITERS: Int = 7
 # Second line: the words threads fight over.
 comptime SLOT_TICKET: Int = CACHE_LINE_WORDS
 comptime SLOT_FINISHED: Int = CACHE_LINE_WORDS + 1
@@ -108,16 +135,36 @@ comptime _DEP_OVERFLOW_WORDS: Int = 2 + _DEP_OVERFLOW_CAP
 comptime STATE_FREE: Int = 0
 comptime STATE_BUILDING: Int = 1
 comptime STATE_LIVE: Int = 2
+comptime STATE_COMPLETING: Int = 3
 
 comptime MAX_CHUNKS: Int = 1048575
 comptime TICKET_GENERATIONS: Int = 0x7FFFFF  # keeps the ticket word positive
 comptime SPINS_BEFORE_SLEEP: Int = 64  # low-latency yielding before sleeping on futex
+comptime WAIT_SPINS_BEFORE_PARK: Int = 32  # short spin-yield before futex parking in wait()
+comptime _SERIAL_SLOT_STALL_SWEEPS: Int = 2
+comptime _ALL_IDLE_SLOT_STALL_SWEEPS: Int = 4
+comptime _MAX_SLOT_STALL_SWEEPS: Int = 2048
 comptime WORKER_STACK_BYTES: Int = 8 << 20  # a simulation tick needs the main thread's stack
 
 comptime SYS_FUTEX: Int = 202 if CompilationTarget.is_x86() else 98
 comptime FUTEX_WAIT_PRIVATE: Int = 128
 comptime FUTEX_WAKE_PRIVATE: Int = 129
 comptime FUTEX_WAKE_EVERYONE: Int = 0x7FFFFFFF
+
+
+comptime _IS_WINDOWS: Bool = (not CompilationTarget.is_linux()) and (not CompilationTarget.is_macos())
+
+
+@always_inline
+def _os_yield_thread():
+    """Cross-OS cooperative thread yield routed through `flint.platform.os.os_yield_thread`."""
+    os_yield_thread()
+
+
+@always_inline
+def _os_current_tid() -> UInt64:
+    """Cross-OS current thread identifier routed through `flint.platform.os.os_current_thread_id`."""
+    return os_current_thread_id()
 
 
 def job_slot(handle: Int) -> Int:
@@ -138,9 +185,10 @@ def job_worker(boot_ptr: Int) abi("C") -> Int:
     var boot = Pointer[Int64, origin=MutAnyOrigin](unsafe_from_address=boot_ptr)
     var pool_addr = Int(boot[unsafe_offset=0])
     var worker_slot = Int(boot[unsafe_offset=1])
+    tls_bind_worker_slot(pool_addr, worker_slot)
     var pool = _JobPoolRef(pool_addr, worker_slot)
-    while pool.word(START_GATE_WORD)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]() == 0 and not pool.stopping():
-        _ = external_call["sched_yield", Int32]()
+    while pool.word(START_GATE_WORD)[unsafe_offset=0].load[ordering=Ordering.acquire]() == 0 and not pool.stopping():
+        _os_yield_thread()
     var spins = 0
     while True:
         if pool.help():
@@ -150,7 +198,7 @@ def job_worker(boot_ptr: Int) abi("C") -> Int:
             return 0
         spins += 1
         if spins < SPINS_BEFORE_SLEEP:
-            _ = external_call["sched_yield", Int32]()
+            _os_yield_thread()
         else:
             pool.sleep()
             spins = 0
@@ -176,11 +224,11 @@ struct _JobPoolRef(Copyable, Movable):
 
     @always_inline
     def worker_count(self) -> Int:
-        return Int(self.word(WORKERS_WORD)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
+        return Int(self.word(WORKERS_WORD)[unsafe_offset=0].load[ordering=Ordering.acquire]())
 
     @always_inline
     def stopping(self) -> Bool:
-        return self.word(STOP_WORD)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]() != 0
+        return self.word(STOP_WORD)[unsafe_offset=0].load[ordering=Ordering.acquire]() != 0
 
     @always_inline
     def _clamp_prio(self, prio: Int) -> Int:
@@ -194,23 +242,52 @@ struct _JobPoolRef(Copyable, Movable):
     def resolve_owner_slot(self) -> Int:
         if self.owner_slot >= 0:
             return self.owner_slot
-        var self_tid = Int64(external_call["pthread_self", UInt64]())
+        var tls_slot = tls_get_worker_slot(self.address)
+        if tls_slot >= 0:
+            return tls_slot
+        var self_tid = Int64(_os_current_tid())
         var main_word = self.word(MAIN_TID_WORD)
-        var tid = main_word[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()
+        var tid = main_word[unsafe_offset=0].load[ordering=Ordering.acquire]()
         if tid == 0:
             var expected = Int64(0)
             if main_word[unsafe_offset=0].compare_exchange[
-                failure_ordering=Ordering.ACQUIRE, success_ordering=Ordering.SEQUENTIAL
+                failure_ordering=Ordering.acquire, success_ordering=Ordering.sequential
             ](expected, self_tid):
+                tls_bind_worker_slot(self.address, 0)
                 return 0
             tid = expected
         if tid == self_tid:
+            tls_bind_worker_slot(self.address, 0)
             return 0
         var n_workers = self.worker_count()
         for index in range(n_workers):
-            if self.word(THREADS_WORD + index)[unsafe_offset=0].load[ordering=Ordering.RELAXED]() == self_tid:
+            if self.word(THREADS_WORD + index)[unsafe_offset=0].load[ordering=Ordering.relaxed]() == self_tid:
+                tls_bind_worker_slot(self.address, index + 1)
                 return index + 1
         return -1
+
+    @always_inline
+    def alloc_dep_overflow(self) -> Int:
+        var ctrl = Int(self.word(DEP_SLAB_CTRL_WORD)[unsafe_offset=0].load[ordering=Ordering.acquire]())
+        if ctrl == 0:
+            return 0
+        return SlabAllocatorView(ctrl).alloc(_DEP_OVERFLOW_WORDS * 8)
+
+    @always_inline
+    def free_dep_overflow(self, blk_addr: Int):
+        if blk_addr == 0:
+            return
+        var ctrl = Int(self.word(DEP_SLAB_CTRL_WORD)[unsafe_offset=0].load[ordering=Ordering.acquire]())
+        if ctrl != 0:
+            _ = SlabAllocatorView(ctrl).free(blk_addr)
+
+    @always_inline
+    def slot_done_addr(self, slot: Int) -> Int:
+        return self.address + (SLOTS_WORD + slot * SLOT_WORDS + SLOT_DONE) * 8
+
+    @always_inline
+    def futex_wake_slot(self, slot: Int):
+        _ = os_wake_address_all(self.slot_done_addr(slot))
 
     # ---- Per-worker 64B-aligned Chase-Lev lock-free work-stealing deques ----
 
@@ -221,45 +298,45 @@ struct _JobPoolRef(Copyable, Movable):
 
     @always_inline
     def push_bottom(self, slot: Int, prio: Int, handle: Int) -> Bool:
-        var b = self.deque_word(slot, prio, DEQUE_BOTTOM_OFF)[unsafe_offset=0].load[ordering=Ordering.RELAXED]()
-        var t = self.deque_word(slot, prio, DEQUE_TOP_OFF)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()
+        var b = self.deque_word(slot, prio, DEQUE_BOTTOM_OFF)[unsafe_offset=0].load[ordering=Ordering.relaxed]()
+        var t = self.deque_word(slot, prio, DEQUE_TOP_OFF)[unsafe_offset=0].load[ordering=Ordering.acquire]()
         if b - t >= Int64(DEQUE_CAP):
             return False
-        self.deque_word(slot, prio, DEQUE_BUF_OFF + (Int(b) & DEQUE_MASK))[unsafe_offset=0].store[ordering=Ordering.RELAXED](Int64(handle))
-        self.deque_word(slot, prio, DEQUE_BOTTOM_OFF)[unsafe_offset=0].store[ordering=Ordering.RELEASE](b + 1)
+        self.deque_word(slot, prio, DEQUE_BUF_OFF + (Int(b) & DEQUE_MASK))[unsafe_offset=0].store[ordering=Ordering.relaxed](Int64(handle))
+        self.deque_word(slot, prio, DEQUE_BOTTOM_OFF)[unsafe_offset=0].store[ordering=Ordering.release](b + 1)
         return True
 
     @always_inline
     def pop_bottom(self, slot: Int, prio: Int) -> Int:
-        var b = self.deque_word(slot, prio, DEQUE_BOTTOM_OFF)[unsafe_offset=0].load[ordering=Ordering.RELAXED]() - 1
-        self.deque_word(slot, prio, DEQUE_BOTTOM_OFF)[unsafe_offset=0].store[ordering=Ordering.RELAXED](b)
-        fence[Ordering.SEQUENTIAL]()
-        var t = self.deque_word(slot, prio, DEQUE_TOP_OFF)[unsafe_offset=0].load[ordering=Ordering.RELAXED]()
+        var b = self.deque_word(slot, prio, DEQUE_BOTTOM_OFF)[unsafe_offset=0].load[ordering=Ordering.relaxed]() - 1
+        self.deque_word(slot, prio, DEQUE_BOTTOM_OFF)[unsafe_offset=0].store[ordering=Ordering.relaxed](b)
+        fence[Ordering.sequential]()
+        var t = self.deque_word(slot, prio, DEQUE_TOP_OFF)[unsafe_offset=0].load[ordering=Ordering.relaxed]()
         if t <= b:
-            var item = Int(self.deque_word(slot, prio, DEQUE_BUF_OFF + (Int(b) & DEQUE_MASK))[unsafe_offset=0].load[ordering=Ordering.RELAXED]())
+            var item = Int(self.deque_word(slot, prio, DEQUE_BUF_OFF + (Int(b) & DEQUE_MASK))[unsafe_offset=0].load[ordering=Ordering.relaxed]())
             if t == b:
                 var expected = t
                 if not self.deque_word(slot, prio, DEQUE_TOP_OFF)[unsafe_offset=0].compare_exchange[
-                    failure_ordering=Ordering.RELAXED, success_ordering=Ordering.SEQUENTIAL
+                    failure_ordering=Ordering.relaxed, success_ordering=Ordering.sequential
                 ](expected, t + 1):
                     item = NO_JOB
-                self.deque_word(slot, prio, DEQUE_BOTTOM_OFF)[unsafe_offset=0].store[ordering=Ordering.RELAXED](b + 1)
+                self.deque_word(slot, prio, DEQUE_BOTTOM_OFF)[unsafe_offset=0].store[ordering=Ordering.relaxed](b + 1)
             return item
-        self.deque_word(slot, prio, DEQUE_BOTTOM_OFF)[unsafe_offset=0].store[ordering=Ordering.RELAXED](b + 1)
+        self.deque_word(slot, prio, DEQUE_BOTTOM_OFF)[unsafe_offset=0].store[ordering=Ordering.relaxed](b + 1)
         return NO_JOB
 
     @always_inline
     def steal(self, slot: Int, prio: Int) -> Int:
         while True:
-            var t = self.deque_word(slot, prio, DEQUE_TOP_OFF)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()
-            fence[Ordering.SEQUENTIAL]()
-            var b = self.deque_word(slot, prio, DEQUE_BOTTOM_OFF)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()
+            var t = self.deque_word(slot, prio, DEQUE_TOP_OFF)[unsafe_offset=0].load[ordering=Ordering.acquire]()
+            fence[Ordering.sequential]()
+            var b = self.deque_word(slot, prio, DEQUE_BOTTOM_OFF)[unsafe_offset=0].load[ordering=Ordering.acquire]()
             if t >= b:
                 return NO_JOB
-            var item = Int(self.deque_word(slot, prio, DEQUE_BUF_OFF + (Int(t) & DEQUE_MASK))[unsafe_offset=0].load[ordering=Ordering.RELAXED]())
+            var item = Int(self.deque_word(slot, prio, DEQUE_BUF_OFF + (Int(t) & DEQUE_MASK))[unsafe_offset=0].load[ordering=Ordering.relaxed]())
             var expected = t
             if self.deque_word(slot, prio, DEQUE_TOP_OFF)[unsafe_offset=0].compare_exchange[
-                failure_ordering=Ordering.RELAXED, success_ordering=Ordering.SEQUENTIAL
+                failure_ordering=Ordering.relaxed, success_ordering=Ordering.sequential
             ](expected, t + 1):
                 return item
 
@@ -285,42 +362,42 @@ struct _JobPoolRef(Copyable, Movable):
 
     def push_global(self, prio: Int, handle: Int) -> Bool:
         var head = self.global_push_word(prio)
-        var position = Int(head[unsafe_offset=0].load[ordering=Ordering.RELAXED]())
+        var position = Int(head[unsafe_offset=0].load[ordering=Ordering.relaxed]())
         while True:
-            var sequence = Int(self.global_cell_sequence(prio, position)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
+            var sequence = Int(self.global_cell_sequence(prio, position)[unsafe_offset=0].load[ordering=Ordering.acquire]())
             if sequence == position:
                 var expected = Int64(position)
                 if head[unsafe_offset=0].compare_exchange[
-                    failure_ordering=Ordering.RELAXED, success_ordering=Ordering.SEQUENTIAL
+                    failure_ordering=Ordering.relaxed, success_ordering=Ordering.sequential
                 ](expected, Int64(position + 1)):
                     break
-                position = Int(head[unsafe_offset=0].load[ordering=Ordering.RELAXED]())
+                position = Int(head[unsafe_offset=0].load[ordering=Ordering.relaxed]())
             elif sequence < position:
                 return False
             else:
-                position = Int(head[unsafe_offset=0].load[ordering=Ordering.RELAXED]())
-        self.global_cell_value(prio, position)[unsafe_offset=0].store[ordering=Ordering.RELAXED](Int64(handle))
-        self.global_cell_sequence(prio, position)[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int64(position + 1))
+                position = Int(head[unsafe_offset=0].load[ordering=Ordering.relaxed]())
+        self.global_cell_value(prio, position)[unsafe_offset=0].store[ordering=Ordering.relaxed](Int64(handle))
+        self.global_cell_sequence(prio, position)[unsafe_offset=0].store[ordering=Ordering.release](Int64(position + 1))
         return True
 
     def pop_global(self, prio: Int) -> Int:
         var tail = self.global_pop_word(prio)
-        var position = Int(tail[unsafe_offset=0].load[ordering=Ordering.RELAXED]())
+        var position = Int(tail[unsafe_offset=0].load[ordering=Ordering.relaxed]())
         while True:
-            var sequence = Int(self.global_cell_sequence(prio, position)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
+            var sequence = Int(self.global_cell_sequence(prio, position)[unsafe_offset=0].load[ordering=Ordering.acquire]())
             if sequence == position + 1:
                 var expected = Int64(position)
                 if tail[unsafe_offset=0].compare_exchange[
-                    failure_ordering=Ordering.RELAXED, success_ordering=Ordering.SEQUENTIAL
+                    failure_ordering=Ordering.relaxed, success_ordering=Ordering.sequential
                 ](expected, Int64(position + 1)):
                     break
-                position = Int(tail[unsafe_offset=0].load[ordering=Ordering.RELAXED]())
+                position = Int(tail[unsafe_offset=0].load[ordering=Ordering.relaxed]())
             elif sequence <= position:
                 return NO_JOB
             else:
-                position = Int(tail[unsafe_offset=0].load[ordering=Ordering.RELAXED]())
-        var handle = Int(self.global_cell_value(prio, position)[unsafe_offset=0].load[ordering=Ordering.RELAXED]())
-        self.global_cell_sequence(prio, position)[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int64(position + GLOBAL_RING_CELLS))
+                position = Int(tail[unsafe_offset=0].load[ordering=Ordering.relaxed]())
+        var handle = Int(self.global_cell_value(prio, position)[unsafe_offset=0].load[ordering=Ordering.relaxed]())
+        self.global_cell_sequence(prio, position)[unsafe_offset=0].store[ordering=Ordering.release](Int64(position + GLOBAL_RING_CELLS))
         return handle
 
     # ---- unified priority scheduling ----
@@ -336,7 +413,7 @@ struct _JobPoolRef(Copyable, Movable):
         if not pushed:
             return False
         _ = self.word(EPOCH_WORD)[unsafe_offset=0].fetch_add(1)
-        if self.word(SLEEPERS_WORD)[unsafe_offset=0].load[ordering=Ordering.SEQUENTIAL]() > 0:
+        if self.word(SLEEPERS_WORD)[unsafe_offset=0].load[ordering=Ordering.sequential]() > 0:
             self.futex_wake(wake)
         return True
 
@@ -366,27 +443,30 @@ struct _JobPoolRef(Copyable, Movable):
     def has_any_work(self) -> Bool:
         var total_slots = self.worker_count() + 1
         for prio in range(JOB_PRIO_COUNT):
-            if self.global_push_word(prio)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]() != self.global_pop_word(prio)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]():
+            if self.global_push_word(prio)[unsafe_offset=0].load[ordering=Ordering.acquire]() != self.global_pop_word(prio)[unsafe_offset=0].load[ordering=Ordering.acquire]():
                 return True
             for slot in range(total_slots):
-                var b = self.deque_word(slot, prio, DEQUE_BOTTOM_OFF)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()
-                var t = self.deque_word(slot, prio, DEQUE_TOP_OFF)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()
+                var b = self.deque_word(slot, prio, DEQUE_BOTTOM_OFF)[unsafe_offset=0].load[ordering=Ordering.acquire]()
+                var t = self.deque_word(slot, prio, DEQUE_TOP_OFF)[unsafe_offset=0].load[ordering=Ordering.acquire]()
                 if b > t:
                     return True
         return False
 
     def sleep(self):
-        """Block until a push. Sleepers rises with seq_cst before checking all queues."""
+        """Block until a push using cross-OS `flint.platform.os.os_wait_on_address`."""
         _ = self.word(SLEEPERS_WORD)[unsafe_offset=0].fetch_add(1)
-        fence[Ordering.SEQUENTIAL]()
-        var epoch = Int(self.word(EPOCH_WORD)[unsafe_offset=0].load[ordering=Ordering.SEQUENTIAL]())
+        fence[Ordering.sequential]()
+        var epoch = Int(self.word(EPOCH_WORD)[unsafe_offset=0].load[ordering=Ordering.sequential]())
         var empty = not self.has_any_work()
         if empty and not self.stopping():
-            _ = external_call["syscall", Int](SYS_FUTEX, self.address + EPOCH_WORD * 8, FUTEX_WAIT_PRIVATE, epoch & 0xFFFFFFFF, Int(0), Int(0), Int(0))
+            _ = os_wait_on_address(self.address + EPOCH_WORD * 8, UInt32(epoch & 0xFFFFFFFF))
         _ = self.word(SLEEPERS_WORD)[unsafe_offset=0].fetch_sub(1)
 
     def futex_wake(self, count: Int):
-        _ = external_call["syscall", Int](SYS_FUTEX, self.address + EPOCH_WORD * 8, FUTEX_WAKE_PRIVATE, count, Int(0), Int(0), Int(0))
+        if count <= 1:
+            _ = os_wake_address_single(self.address + EPOCH_WORD * 8)
+        else:
+            _ = os_wake_address_all(self.address + EPOCH_WORD * 8)
 
     # ---- execution & completion ----
 
@@ -400,10 +480,12 @@ struct _JobPoolRef(Copyable, Movable):
 
     def claim(self, job: Int) -> Int:
         """Take the job's next chunk, or -1 when none remain or the handle is stale."""
+        if job == NO_JOB:
+            return -1
         var ticket_word = self.slot_word(job_slot(job), SLOT_TICKET)
         var generation = job_generation(job) & TICKET_GENERATIONS
         while True:
-            var ticket = ticket_word[unsafe_offset=0].load()
+            var ticket = ticket_word[unsafe_offset=0].load[ordering=Ordering.acquire]()
             if (Int(ticket) >> 40) != generation:
                 return -1
             var next = Int(ticket) & MAX_CHUNKS
@@ -415,12 +497,17 @@ struct _JobPoolRef(Copyable, Movable):
 
     def work_on(self, job: Int, spread: Bool) -> Bool:
         """Run the job's chunks until none are left to claim. False if there were none."""
+        if job == NO_JOB:
+            return False
         set_sim_float_mode()
+        var scratch_ep = self.word(SCRATCH_EPOCH_WORD)[unsafe_offset=0].load[ordering=Ordering.acquire]()
+        if scratch_ep > 0:
+            _ = tls_scratch_sync_epoch(scratch_ep)
         var chunk = self.claim(job)
         if chunk < 0:
             return False
         var slot = job_slot(job)
-        var prio = Int(self.slot_word(slot, SLOT_PRIORITY)[unsafe_offset=0].load[ordering=Ordering.RELAXED]())
+        var prio = Int(self.slot_word(slot, SLOT_PRIORITY)[unsafe_offset=0].load[ordering=Ordering.relaxed]())
         if spread and chunk + 1 < Int(self.slot_word(slot, SLOT_CHUNKS)[unsafe_offset=0].load()):
             _ = self.push_ready(job, prio, 1)
         var body = Pointer[JobBody, origin=MutAnyOrigin](unsafe_from_address=self.address + (SLOTS_WORD + slot * SLOT_WORDS + SLOT_BODY) * 8)[unsafe_offset=0]
@@ -441,32 +528,44 @@ struct _JobPoolRef(Copyable, Movable):
 
     def release(self, job: Int):
         """Remove one reason the job could not run."""
+        if job == NO_JOB:
+            return
         var slot = job_slot(job)
         if self.slot_word(slot, SLOT_PENDING)[unsafe_offset=0].fetch_sub(1) != 1:
             return
-        var chunks = Int(self.slot_word(slot, SLOT_CHUNKS)[unsafe_offset=0].load())
+        var chunks = Int(self.slot_word(slot, SLOT_CHUNKS)[unsafe_offset=0].load[ordering=Ordering.acquire]())
         if chunks == 0:
             self.complete(job)
             return
         var generation = job_generation(job) & TICKET_GENERATIONS
-        self.slot_word(slot, SLOT_TICKET)[unsafe_offset=0].store(Int64((generation << 40) | (chunks << 20)))
-        var prio = Int(self.slot_word(slot, SLOT_PRIORITY)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
+        self.slot_word(slot, SLOT_TICKET)[unsafe_offset=0].store[ordering=Ordering.release](Int64((generation << 40) | (chunks << 20)))
+        var prio = Int(self.slot_word(slot, SLOT_PRIORITY)[unsafe_offset=0].load[ordering=Ordering.acquire]())
         if not self.push_ready(job, prio, chunks):
             _ = self.work_on(job, False)
 
     def complete(self, job: Int):
-        """The job is over: publish that, then let its dependents go."""
+        """The job is over: snapshot & release dependents and account completion BEFORE
+        publishing SLOT_DONE / STATE_FREE so wait() callers never observe partial teardown."""
+        if job == NO_JOB:
+            return
         var slot = job_slot(job)
+        var gen = Int64(job_generation(job))
+        var inline_deps = Array[Int, MAX_DEPENDENTS](fill=NO_JOB)
         self.lock(slot)
-        self.slot_word(slot, SLOT_DONE)[unsafe_offset=0].store(Int64(job_generation(job)))
-        var count = Int(self.slot_word(slot, SLOT_DEPENDENT_COUNT)[unsafe_offset=0].load())
-        var ov_head = Int(self.slot_word(slot, SLOT_DEP_OVERFLOW_HEAD)[unsafe_offset=0].load())
-        self.slot_word(slot, SLOT_DEP_OVERFLOW_HEAD)[unsafe_offset=0].store(0)
-        self.slot_word(slot, SLOT_DEP_OVERFLOW_TAIL)[unsafe_offset=0].store(0)
-        self.unlock(slot)
+        # Transition to STATE_COMPLETING under lock so concurrent depend() sees this job
+        # is already closing and skips adding new dependents, without publishing SLOT_DONE yet.
+        self.slot_word(slot, SLOT_STATE)[unsafe_offset=0].store[ordering=Ordering.release](Int64(STATE_COMPLETING))
+        var count = Int(self.slot_word(slot, SLOT_DEPENDENT_COUNT)[unsafe_offset=0].load[ordering=Ordering.acquire]())
         var inline_count = min(count, MAX_DEPENDENTS)
         for index in range(inline_count):
-            self.release(Int(self.slot_word(slot, SLOT_DEPENDENTS + index)[unsafe_offset=0].load()))
+            inline_deps[index] = Int(self.slot_word(slot, SLOT_DEPENDENTS + index)[unsafe_offset=0].load[ordering=Ordering.relaxed]())
+        var ov_head = Int(self.slot_word(slot, SLOT_DEP_OVERFLOW_HEAD)[unsafe_offset=0].load[ordering=Ordering.acquire]())
+        self.slot_word(slot, SLOT_DEP_OVERFLOW_HEAD)[unsafe_offset=0].store[ordering=Ordering.relaxed](0)
+        self.slot_word(slot, SLOT_DEP_OVERFLOW_TAIL)[unsafe_offset=0].store[ordering=Ordering.relaxed](0)
+        self.slot_word(slot, SLOT_DEPENDENT_COUNT)[unsafe_offset=0].store[ordering=Ordering.relaxed](0)
+        self.unlock(slot)
+        for index in range(inline_count):
+            self.release(inline_deps[index])
         var cur = ov_head
         while cur != 0:
             var blk = Pointer[Int64, origin=MutAnyOrigin](unsafe_from_address=cur)
@@ -474,39 +573,53 @@ struct _JobPoolRef(Copyable, Movable):
             var b_cnt = Int(blk[unsafe_offset=1])
             for idx in range(b_cnt):
                 self.release(Int(blk[unsafe_offset=2 + idx]))
-            external_call["free", NoneType](cur)
+            self.free_dep_overflow(cur)
             cur = nxt
         _ = self.word(COMPLETED_WORD)[unsafe_offset=0].fetch_add(1)
-        self.slot_word(slot, SLOT_STATE)[unsafe_offset=0].store(Int64(STATE_FREE))
+        # Publish SLOT_DONE (RELEASE) strictly AFTER dependents are released and COMPLETED_WORD
+        # is incremented, wake any futex-parked wait() callers, then free the slot (RELEASE).
+        self.slot_word(slot, SLOT_DONE)[unsafe_offset=0].store[ordering=Ordering.release](gen)
+        fence[Ordering.sequential]()
+        if self.slot_word(slot, SLOT_WAITERS)[unsafe_offset=0].load[ordering=Ordering.sequential]() > 0:
+            self.futex_wake_slot(slot)
+        self.slot_word(slot, SLOT_STATE)[unsafe_offset=0].store[ordering=Ordering.release](Int64(STATE_FREE))
 
     def lock(self, slot: Int):
         """Held for a few instructions around one job's dependent list."""
         var word = self.slot_word(slot, SLOT_LOCK)
         while True:
             var free = Int64(0)
-            if word[unsafe_offset=0].compare_exchange(free, 1):
+            if word[unsafe_offset=0].compare_exchange[
+                failure_ordering=Ordering.relaxed, success_ordering=Ordering.acquire
+            ](free, 1):
                 return
-            _ = external_call["sched_yield", Int32]()
+            _os_yield_thread()
 
     def unlock(self, slot: Int):
-        self.slot_word(slot, SLOT_LOCK)[unsafe_offset=0].store(0)
+        self.slot_word(slot, SLOT_LOCK)[unsafe_offset=0].store[ordering=Ordering.release](0)
 
 
 struct JobPool(Movable):
-    """Owns shared memory and worker threads for lock-free work-stealing job graphs."""
+    """Owns shared memory, Pure-Mojo slab overflow allocator, and worker threads."""
     var address: Int
     var block: Int
     var workers: Int
+    var dep_slab: SlabPageAllocator
+    var pool_charge: MemCharge
 
     def __init__(out self):
         self.address = 0
         self.block = 0
         self.workers = 0
+        self.dep_slab = SlabPageAllocator(MEM_FRAME)
+        self.pool_charge = MemCharge()
 
     def __init__(out self, *, deinit move: Self):
         self.address = move.address
         self.block = move.block
         self.workers = move.workers
+        self.dep_slab = move.dep_slab^
+        self.pool_charge = move.pool_charge^
 
     def __deinit__(deinit self):
         self.stop()
@@ -532,68 +645,93 @@ struct JobPool(Movable):
         """Make the shared memory. Safe to repeat; a pool with no workers still runs jobs."""
         if self.address != 0:
             return True
-        var memory = external_call["calloc", Int](Int(1), POOL_WORDS * 8 + 64)
+        var memory = _mmap_anon(POOL_WORDS * 8)
         if memory == 0:
             return False
         self.block = memory
-        self.address = (memory + 63) & ~63
+        self.address = memory
+        self.pool_charge = MemCharge(MEM_FRAME, POOL_WORDS * 8, 1)
+        if self.dep_slab.ctrl_addr == 0:
+            self.dep_slab = SlabPageAllocator(MEM_FRAME)
+        self.word(DEP_SLAB_CTRL_WORD)[unsafe_offset=0].store[ordering=Ordering.release](Int64(self.dep_slab.ctrl_addr))
+        var self_tid = Int64(_os_current_tid())
+        self.word(MAIN_TID_WORD)[unsafe_offset=0].store[ordering=Ordering.release](self_tid)
+        tls_bind_worker_slot(self.address, 0)
         var r = self._ref()
         for prio in range(JOB_PRIO_COUNT):
             for cell in range(GLOBAL_RING_CELLS):
-                r.global_cell_sequence(prio, cell)[unsafe_offset=0].store[ordering=Ordering.RELAXED](Int64(cell))
+                r.global_cell_sequence(prio, cell)[unsafe_offset=0].store[ordering=Ordering.relaxed](Int64(cell))
         return True
 
     def start(mut self, workers: Int) -> Bool:
-        """Start the worker threads once. Zero workers is a valid, serial pool."""
+        """Start the worker threads once using cross-OS `os_spawn_thread`. Zero workers is a valid, serial pool."""
         if not self.allocate() or self.workers != 0:
             return False
-        self.word(START_GATE_WORD)[unsafe_offset=0].store[ordering=Ordering.RELEASE](0)
-        var attribute_words = List[UInt64](length=8, fill=0)  # pthread_attr_t: 56 bytes
-        var attributes = Int(attribute_words.unsafe_ptr())
-        _ = external_call["pthread_attr_init", Int32](attributes)
-        _ = external_call["pthread_attr_setstacksize", Int32](attributes, UInt64(WORKER_STACK_BYTES))
+        self.word(START_GATE_WORD)[unsafe_offset=0].store[ordering=Ordering.release](0)
+        comptime WorkerFn = def(Int) thin abi("C") -> Int
+        var worker_fn: WorkerFn = job_worker
+        var entry_addr = Pointer(to=worker_fn).unsafe_bitcast[Int]()[unsafe_offset=0]
         var target = min(workers, MAX_WORKERS)
         for idx in range(target):
             var boot_addr = self.address + (WORKER_BOOT_WORD + idx * WORKER_BOOT_WORDS) * 8
             var boot = Pointer[Int64, origin=MutAnyOrigin](unsafe_from_address=boot_addr)
             boot[unsafe_offset=0] = Int64(self.address)
             boot[unsafe_offset=1] = Int64(idx + 1)
-            var handle = UInt64(0)
-            var code = external_call["pthread_create", Int32](Pointer(to=handle), attributes, job_worker, boot_addr)
-            if code != 0:
+            var handle = os_spawn_thread(entry_addr, boot_addr)
+            if handle == UInt64(0):
                 break
-            self.word(THREADS_WORD + self.workers)[unsafe_offset=0].store[ordering=Ordering.RELAXED](Int64(handle))
+            self.word(THREADS_WORD + self.workers)[unsafe_offset=0].store[ordering=Ordering.relaxed](Int64(handle))
             self.workers += 1
-        _ = external_call["pthread_attr_destroy", Int32](attributes)
-        _ = attribute_words^
-        self.word(WORKERS_WORD)[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int64(self.workers))
-        self.word(START_GATE_WORD)[unsafe_offset=0].store[ordering=Ordering.RELEASE](1)
+        self.word(WORKERS_WORD)[unsafe_offset=0].store[ordering=Ordering.release](Int64(self.workers))
+        self.word(START_GATE_WORD)[unsafe_offset=0].store[ordering=Ordering.release](1)
         return True
 
     def stop(mut self):
         """Finish every thread and release the memory. Idempotent. All jobs must be finished."""
         if self.address == 0:
             return
-        self.word(STOP_WORD)[unsafe_offset=0].store[ordering=Ordering.RELEASE](1)
+        self.word(STOP_WORD)[unsafe_offset=0].store[ordering=Ordering.release](1)
         _ = self.word(EPOCH_WORD)[unsafe_offset=0].fetch_add(1)
-        self._ref().futex_wake(FUTEX_WAKE_EVERYONE)
+        var r = self._ref()
+        r.futex_wake(FUTEX_WAKE_EVERYONE)
+        for slot in range(JOB_SLOTS):
+            if self.slot_word(slot, SLOT_WAITERS)[unsafe_offset=0].load[ordering=Ordering.acquire]() > 0:
+                r.futex_wake_slot(slot)
         for index in range(self.workers):
             var handle = UInt64(self.word(THREADS_WORD + index)[unsafe_offset=0].load())
             if handle != 0:
-                _ = external_call["pthread_join", Int32](handle, Int(0))
+                _ = os_join_thread(handle)
         for slot in range(JOB_SLOTS):
             var ov = Int(self.slot_word(slot, SLOT_DEP_OVERFLOW_HEAD)[unsafe_offset=0].load())
             while ov != 0:
                 var nxt = Int(Pointer[Int64, origin=MutAnyOrigin](unsafe_from_address=ov)[unsafe_offset=0])
-                external_call["free", NoneType](ov)
+                r.free_dep_overflow(ov)
                 ov = nxt
             self.slot_word(slot, SLOT_DEP_OVERFLOW_HEAD)[unsafe_offset=0].store(0)
             self.slot_word(slot, SLOT_DEP_OVERFLOW_TAIL)[unsafe_offset=0].store(0)
+        self.dep_slab.release()
+        self.pool_charge.release()
         if self.block != 0:
-            external_call["free", NoneType](self.block)
+            _munmap_anon(self.block, POOL_WORDS * 8)
         self.address = 0
         self.block = 0
         self.workers = 0
+
+    def barrier_reset_scratch(self) -> Int64:
+        """Advances the `JobPool` scratch barrier epoch and resets the calling thread's TLS
+        `ScratchArena`. Workers observe the new epoch and auto-reset their TLS `ScratchArena`
+        before executing their next job."""
+        if self.address == 0:
+            tls_scratch_reset()
+            return 0
+        var next_ep = self.word(SCRATCH_EPOCH_WORD)[unsafe_offset=0].fetch_add(1) + 1
+        _ = tls_scratch_sync_epoch(next_ep)
+        return next_ep
+
+    def scratch_epoch(self) -> Int64:
+        if self.address == 0:
+            return 0
+        return self.word(SCRATCH_EPOCH_WORD)[unsafe_offset=0].load[ordering=Ordering.acquire]()
 
     def stopping(self) -> Bool:
         if self.address == 0:
@@ -608,7 +746,7 @@ struct JobPool(Movable):
     def jobs_completed(self) -> Int:
         if self.address == 0:
             return 0
-        return Int(self.word(COMPLETED_WORD)[unsafe_offset=0].load())
+        return Int(self.word(COMPLETED_WORD)[unsafe_offset=0].load[ordering=Ordering.acquire]())
 
     def jobs_helped(self) -> Int:
         """How many times a thread inside `wait` ran a job it was not waiting for."""
@@ -616,23 +754,81 @@ struct JobPool(Movable):
             return 0
         return Int(self.word(HELPED_WORD)[unsafe_offset=0].load())
 
+    def slot_exhaustions(self) -> Int:
+        """Number of times `create` hit the bounded guard because all `JOB_SLOTS` were occupied."""
+        if self.address == 0:
+            return 0
+        return Int(self.word(SLOT_EXHAUSTIONS_WORD)[unsafe_offset=0].load())
+
+    def wait_parks(self) -> Int:
+        """Number of times `wait()` parked on Linux `SYS_FUTEX` instead of spinning."""
+        if self.address == 0:
+            return 0
+        return Int(self.word(WAIT_PARKS_WORD)[unsafe_offset=0].load[ordering=Ordering.acquire]())
+
     # ---- building the graph ----
 
     def create(self, run: JobBody, context: Int, chunks: Int = 1, zone: Int = ZONE_NONE) -> Int:
-        """Reserve a job. It cannot run until `submit`, so dependencies can be added."""
+        """Reserve a job. It cannot run until `submit`, so dependencies can be added.
+
+        Returns `NO_JOB` (with a diagnostic and incremented `slot_exhaustions()`) if all
+        `JOB_SLOTS` (1024) are occupied and no ready work is draining slots.
+        """
         if self.address == 0:
             return NO_JOB
         var r = self._ref()
         var slot = 0
         var tries = 0
+        var last_completed = self.word(COMPLETED_WORD)[unsafe_offset=0].load[ordering=Ordering.acquire]()
+        var stalled_sweeps = 0
+        var all_idle_sweeps = 0
         while True:
             slot = Int(self.word(NEXT_SLOT_WORD)[unsafe_offset=0].fetch_add(1)) & (JOB_SLOTS - 1)
-            var state = self.slot_word(slot, SLOT_STATE)[unsafe_offset=0].load()
-            if state == Int64(STATE_FREE) and self.slot_word(slot, SLOT_STATE)[unsafe_offset=0].compare_exchange(state, Int64(STATE_BUILDING)):
+            var state = self.slot_word(slot, SLOT_STATE)[unsafe_offset=0].load[ordering=Ordering.acquire]()
+            if state == Int64(STATE_FREE) and self.slot_word(slot, SLOT_STATE)[unsafe_offset=0].compare_exchange[
+                failure_ordering=Ordering.relaxed, success_ordering=Ordering.sequential
+            ](state, Int64(STATE_BUILDING)):
                 break
             tries += 1
-            if tries % JOB_SLOTS == 0 and not r.help():
-                _ = external_call["sched_yield", Int32]()
+            if tries % JOB_SLOTS == 0:
+                if r.stopping():
+                    _ = self.word(SLOT_EXHAUSTIONS_WORD)[unsafe_offset=0].fetch_add(1)
+                    return NO_JOB
+                if r.help():
+                    stalled_sweeps = 0
+                    all_idle_sweeps = 0
+                    last_completed = self.word(COMPLETED_WORD)[unsafe_offset=0].load[ordering=Ordering.acquire]()
+                    continue
+                var cur_completed = self.word(COMPLETED_WORD)[unsafe_offset=0].load[ordering=Ordering.acquire]()
+                if cur_completed != last_completed:
+                    last_completed = cur_completed
+                    stalled_sweeps = 0
+                    all_idle_sweeps = 0
+                else:
+                    stalled_sweeps += 1
+                    var n_workers = r.worker_count()
+                    var exhausted = False
+                    if n_workers == 0:
+                        exhausted = stalled_sweeps >= _SERIAL_SLOT_STALL_SWEEPS
+                    else:
+                        var sleepers = Int(self.word(SLEEPERS_WORD)[unsafe_offset=0].load[ordering=Ordering.sequential]())
+                        if sleepers >= n_workers and not r.has_any_work():
+                            all_idle_sweeps += 1
+                        else:
+                            all_idle_sweeps = 0
+                        exhausted = (
+                            all_idle_sweeps >= _ALL_IDLE_SLOT_STALL_SWEEPS
+                            or stalled_sweeps >= _MAX_SLOT_STALL_SWEEPS
+                        )
+                    if exhausted:
+                        _ = self.word(SLOT_EXHAUSTIONS_WORD)[unsafe_offset=0].fetch_add(1)
+                        print(
+                            "[Flint JobPool] ERROR: all",
+                            JOB_SLOTS,
+                            "job slots exhausted with no ready work progressing; returning NO_JOB",
+                        )
+                        return NO_JOB
+                _os_yield_thread()
         var generation = Int(self.slot_word(slot, SLOT_GENERATION)[unsafe_offset=0].load()) + 1
         self.slot_word(slot, SLOT_GENERATION)[unsafe_offset=0].store(Int64(generation))
         var body = Pointer[JobBody, origin=MutAnyOrigin](unsafe_from_address=self.address + (SLOTS_WORD + slot * SLOT_WORDS + SLOT_BODY) * 8)
@@ -645,37 +841,55 @@ struct JobPool(Movable):
         self.slot_word(slot, SLOT_DEPENDENT_COUNT)[unsafe_offset=0].store(0)
         self.slot_word(slot, SLOT_DEP_OVERFLOW_HEAD)[unsafe_offset=0].store(0)
         self.slot_word(slot, SLOT_DEP_OVERFLOW_TAIL)[unsafe_offset=0].store(0)
-        self.slot_word(slot, SLOT_PENDING)[unsafe_offset=0].store(1)  # held until submit
-        self.slot_word(slot, SLOT_STATE)[unsafe_offset=0].store(Int64(STATE_LIVE))
+        self.slot_word(slot, SLOT_PENDING)[unsafe_offset=0].store[ordering=Ordering.release](1)  # held until submit
+        self.slot_word(slot, SLOT_STATE)[unsafe_offset=0].store[ordering=Ordering.release](Int64(STATE_LIVE))
         return (generation << SLOT_BITS) | slot
 
     def depend(self, job: Int, prerequisite: Int):
-        """Make `job`, not yet submitted, wait for `prerequisite`, in any state."""
+        """Make `job`, not yet submitted, wait for `prerequisite`, in any state.
+        Uses Pure-Mojo `SlabPageAllocator` outside the slot spinlock (zero libc `malloc` under lock)."""
         if self.address == 0 or job == NO_JOB or prerequisite == NO_JOB:
             return
         var r = self._ref()
         var slot = job_slot(prerequisite)
-        r.lock(slot)
-        if Int(self.slot_word(slot, SLOT_DONE)[unsafe_offset=0].load()) >= job_generation(prerequisite):
-            r.unlock(slot)
-            return
-        _ = self.slot_word(job_slot(job), SLOT_PENDING)[unsafe_offset=0].fetch_add(1)
-        var count = Int(self.slot_word(slot, SLOT_DEPENDENT_COUNT)[unsafe_offset=0].load())
-        if count < MAX_DEPENDENTS:
-            self.slot_word(slot, SLOT_DEPENDENTS + count)[unsafe_offset=0].store(Int64(job))
-        else:
+        var req_gen = job_generation(prerequisite)
+        var prealloc_blk = 0
+        while True:
+            r.lock(slot)
+            var done_gen = Int(self.slot_word(slot, SLOT_DONE)[unsafe_offset=0].load[ordering=Ordering.acquire]())
+            var cur_gen = Int(self.slot_word(slot, SLOT_GENERATION)[unsafe_offset=0].load[ordering=Ordering.acquire]())
+            var cur_state = Int(self.slot_word(slot, SLOT_STATE)[unsafe_offset=0].load[ordering=Ordering.acquire]())
+            if done_gen >= req_gen or cur_gen != req_gen or cur_state != STATE_LIVE:
+                r.unlock(slot)
+                if prealloc_blk != 0:
+                    r.free_dep_overflow(prealloc_blk)
+                return
+            var count = Int(self.slot_word(slot, SLOT_DEPENDENT_COUNT)[unsafe_offset=0].load())
+            if count < MAX_DEPENDENTS:
+                _ = self.slot_word(job_slot(job), SLOT_PENDING)[unsafe_offset=0].fetch_add(1)
+                self.slot_word(slot, SLOT_DEPENDENTS + count)[unsafe_offset=0].store(Int64(job))
+                self.slot_word(slot, SLOT_DEPENDENT_COUNT)[unsafe_offset=0].store(Int64(count + 1))
+                r.unlock(slot)
+                if prealloc_blk != 0:
+                    r.free_dep_overflow(prealloc_blk)
+                return
             var tail = Int(self.slot_word(slot, SLOT_DEP_OVERFLOW_TAIL)[unsafe_offset=0].load())
             var need_new = tail == 0
             if not need_new:
                 var tblk = Pointer[Int64, origin=MutAnyOrigin](unsafe_from_address=tail)
                 if Int(tblk[unsafe_offset=1]) >= _DEP_OVERFLOW_CAP:
                     need_new = True
+            if need_new and prealloc_blk == 0:
+                r.unlock(slot)
+                prealloc_blk = r.alloc_dep_overflow()
+                if prealloc_blk == 0:
+                    print("JOB_GRAPH_ERROR out of slab memory allocating dependent overflow block")
+                    return
+                continue
+            _ = self.slot_word(job_slot(job), SLOT_PENDING)[unsafe_offset=0].fetch_add(1)
             if need_new:
-                var new_blk = external_call["malloc", Int](_DEP_OVERFLOW_WORDS * 8)
-                if new_blk == 0:
-                    r.unlock(slot)
-                    print("JOB_GRAPH_ERROR out of memory allocating dependent overflow block")
-                    external_call["abort", NoneType]()
+                var new_blk = prealloc_blk
+                prealloc_blk = 0
                 var nblk = Pointer[Int64, origin=MutAnyOrigin](unsafe_from_address=new_blk)
                 nblk[unsafe_offset=0] = 0
                 nblk[unsafe_offset=1] = 0
@@ -689,8 +903,11 @@ struct JobPool(Movable):
             var b_cnt = Int(wblk[unsafe_offset=1])
             wblk[unsafe_offset=2 + b_cnt] = Int64(job)
             wblk[unsafe_offset=1] = Int64(b_cnt + 1)
-        self.slot_word(slot, SLOT_DEPENDENT_COUNT)[unsafe_offset=0].store(Int64(count + 1))
-        r.unlock(slot)
+            self.slot_word(slot, SLOT_DEPENDENT_COUNT)[unsafe_offset=0].store(Int64(count + 1))
+            r.unlock(slot)
+            if prealloc_blk != 0:
+                r.free_dep_overflow(prealloc_blk)
+            return
 
     def submit(self, job: Int, priority: Int = JOB_PRIO_NORMAL):
         """Let the job go: it runs once everything it depends on has finished."""
@@ -698,7 +915,7 @@ struct JobPool(Movable):
             return
         var r = self._ref()
         var prio = r._clamp_prio(priority)
-        self.slot_word(job_slot(job), SLOT_PRIORITY)[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int64(prio))
+        self.slot_word(job_slot(job), SLOT_PRIORITY)[unsafe_offset=0].store[ordering=Ordering.release](Int64(prio))
         r.release(job)
 
     def run(self, body: JobBody, context: Int, chunks: Int = 1, zone: Int = ZONE_NONE):
@@ -711,12 +928,17 @@ struct JobPool(Movable):
                 body(context, chunk)
             return
         var job = self.create(body, context, chunks, zone)
+        if job == NO_JOB:
+            set_sim_float_mode()
+            for chunk in range(chunks):
+                body(context, chunk)
+            return
         self.submit(job)
         self.wait(job)
 
     def rouse(self):
         """Wake every sleeping worker ahead of known work."""
-        if self.allocated() and self.word(SLEEPERS_WORD)[unsafe_offset=0].load[ordering=Ordering.SEQUENTIAL]() > 0:
+        if self.allocated() and self.word(SLEEPERS_WORD)[unsafe_offset=0].load[ordering=Ordering.sequential]() > 0:
             _ = self.word(EPOCH_WORD)[unsafe_offset=0].fetch_add(1)
             self._ref().futex_wake(FUTEX_WAKE_EVERYONE)
 
@@ -732,31 +954,51 @@ struct JobPool(Movable):
         var last = NO_JOB
         for _ in range(count):
             var job = self.create(body, context, 1, zone)
+            if job == NO_JOB:
+                return last
             self.depend(job, last)
             self.submit(job)
             last = job
         return last
 
     def wait(self, job: Int):
-        """Return when the job is finished, running ready jobs in the meantime."""
+        """Return when the job is finished, running ready jobs in the meantime and parking on
+        Linux `SYS_FUTEX` (`FUTEX_WAIT_PRIVATE`) after a short spin burst when no work is ready."""
         set_sim_float_mode()
         if self.address == 0 or job == NO_JOB:
             return
         var r = self._ref()
+        var slot = job_slot(job)
+        var req_gen = job_generation(job)
+        var idle_spins = 0
         while not self.finished(job):
             if r.work_on(job, False):
+                idle_spins = 0
                 continue
             var handle = r.pop_next_job()
             if handle != NO_JOB:
+                idle_spins = 0
                 if r.work_on(handle, True) and handle != job:
                     _ = self.word(HELPED_WORD)[unsafe_offset=0].fetch_add(1)
-            else:
-                _ = external_call["sched_yield", Int32]()
+                continue
+            idle_spins += 1
+            if idle_spins < WAIT_SPINS_BEFORE_PARK or r.worker_count() <= 0 or r.stopping():
+                _os_yield_thread()
+                continue
+            # Short spin exhausted with active workers and no ready work: park on SLOT_DONE via cross-OS wait.
+            _ = self.slot_word(slot, SLOT_WAITERS)[unsafe_offset=0].fetch_add(1)
+            fence[Ordering.sequential]()
+            var done_gen = Int(self.slot_word(slot, SLOT_DONE)[unsafe_offset=0].load[ordering=Ordering.acquire]())
+            if done_gen < req_gen and not r.has_any_work() and not r.stopping():
+                _ = self.word(WAIT_PARKS_WORD)[unsafe_offset=0].fetch_add(1)
+                _ = os_wait_on_address(r.slot_done_addr(slot), UInt32(done_gen & 0xFFFFFFFF), 2)
+            _ = self.slot_word(slot, SLOT_WAITERS)[unsafe_offset=0].fetch_sub(1)
+            idle_spins = 0
 
     def finished(self, job: Int) -> Bool:
         if self.address == 0 or job == NO_JOB:
             return True
-        return Int(self.slot_word(job_slot(job), SLOT_DONE)[unsafe_offset=0].load()) >= job_generation(job)
+        return Int(self.slot_word(job_slot(job), SLOT_DONE)[unsafe_offset=0].load[ordering=Ordering.acquire]()) >= job_generation(job)
 
     def help(self) -> Bool:
         """Run one ready job if there is one."""
@@ -805,16 +1047,20 @@ struct JobPool(Movable):
         self._ref().futex_wake(count)
 
     def current_thread_index(self) -> Int:
-        """Returns 0 on the calling thread, or 1..workers for pool worker threads."""
+        """O(1) TLS lookup returning 0 on the calling/main thread, or 1..workers for pool worker threads."""
         if self.address == 0:
             return 0
-        var n_workers = Int(self.word(WORKERS_WORD)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
+        var tls_slot = tls_get_worker_slot(self.address)
+        if tls_slot >= 0:
+            return tls_slot
+        var n_workers = Int(self.word(WORKERS_WORD)[unsafe_offset=0].load[ordering=Ordering.acquire]())
         if n_workers <= 0:
             return 0
-        var self_tid = external_call["pthread_self", UInt64]()
+        var self_tid = _os_current_tid()
         for index in range(n_workers):
             var handle = UInt64(self.word(THREADS_WORD + index)[unsafe_offset=0].load())
             if handle == self_tid:
+                tls_bind_worker_slot(self.address, index + 1)
                 return index + 1
         return 0
 
@@ -900,7 +1146,15 @@ def _run_affine_task(context: Int, chunk: Int):
 
 def default_worker_count() -> Int:
     """One worker per physical core, leaving one for the main thread."""
-    var logical = Int(external_call["sysconf", Int64](Int32(84)))  # _SC_NPROCESSORS_ONLN
+    var logical: Int
+    comptime if _IS_WINDOWS:
+        logical = Int(external_call["GetActiveProcessorCount", UInt32](UInt16(0xFFFF)))
+        if logical <= 0:
+            logical = 4
+    elif CompilationTarget.is_macos():
+        logical = Int(external_call["sysconf", Int64](Int32(58)))  # _SC_NPROCESSORS_ONLN on macOS
+    else:
+        logical = Int(external_call["sysconf", Int64](Int32(84)))  # _SC_NPROCESSORS_ONLN on Linux
     return max(0, min(31, logical // 2 - 1))
 
 
@@ -934,3 +1188,20 @@ def run_jobs_affine(pool_address: Int, body: JobBody, context: Int, chunks: Int,
     set_sim_float_mode()
     for chunk in range(chunks):
         body(context, chunk)
+
+
+def run_parallel_ctx[CtxType: Movable](
+    mut pool: JobPool,
+    job_count: Int,
+    mut ctx: CtxType,
+    worker_fn: JobBody,
+):
+    """Dispatches `job_count` parallel jobs while anchoring `ctx` alive across the worker barrier.
+
+    Prevents Mojo's eager ASAP value destruction from freeing stack context structs
+    before worker threads finish reading `ctx_addr`.
+    """
+    var ctx_addr = Int(Pointer(to=ctx))
+    run_jobs_affine(Int(Pointer(to=pool)), worker_fn, ctx_addr, job_count)
+    var keep_alive_anchor = Int(Pointer(to=ctx))
+    _ = keep_alive_anchor

@@ -22,8 +22,10 @@ Threading contract (lock-free, single producer / single consumer per channel):
 from std.atomic import Atomic
 from std.collections import List
 from std.ffi import external_call
-from flint.assets.flpk_v3 import AUDIO_STREAM_PAGE_BYTES, crc64_ecma_ptr, _ptr_u64
-from flint.platform.os import open_read, close_fd, file_size
+from std.sys.defines import is_defined
+from std.sys.info import CompilationTarget
+from flint.core.memory import MEM_AUDIO, global_flint_heap
+from flint.platform.os import open_read, close_fd, file_size, os_sleep_ms
 from flint.audio.qoa import (
     QOA_MAGIC,
     QOA_SLICE_LEN,
@@ -33,8 +35,18 @@ from flint.audio.qoa import (
     _qoa_dequant,
     _clamp_i16,
 )
+from flint.audio.opus import (
+    FLOPUS_MAGIC,
+    FlpkVerifiedReader,
+    OpusStreamCursor,
+    _flpk_pread_raw,
+    probe_flopus_header_bytes,
+    probe_opus_region_fd,
+)
+from flint.audio.vorbis import VorbisStreamCursor, probe_vorbis_region_fd
 
 comptime STREAM_MAX_CHANNELS: Int = 16
+comptime STREAM_MAX_RING_CHANS: Int = 8
 comptime STREAM_RING_FRAMES: Int = 16384
 comptime STREAM_RING_MASK: Int = STREAM_RING_FRAMES - 1
 comptime STREAM_CHUNK_FRAMES: Int = 2048
@@ -44,6 +56,8 @@ comptime STREAM_MARGIN_FRAMES: Int = 8
 comptime STREAM_FMT_NONE: Int = 0
 comptime STREAM_FMT_WAV16: Int = 1
 comptime STREAM_FMT_QOA: Int = 2
+comptime STREAM_FMT_VORBIS: Int = 3
+comptime STREAM_FMT_OPUS: Int = 4
 
 comptime STREAM_STATE_FREE: Int64 = 0
 comptime STREAM_STATE_CLAIMED: Int64 = 1
@@ -59,11 +73,52 @@ comptime _SC_OWNER_GEN: Int = 32
 comptime _SC_TOTAL: Int = 40
 comptime _SC_RING: Int = 48
 comptime _SC_LOOP: Int = 56
-comptime STREAM_CTRL_STRIDE: Int = 64
+comptime _SC_CHANNELS: Int = 64
+comptime _SC_RING_CH: Int = 72
+comptime STREAM_CTRL_STRIDE: Int = 128
+
+
+def audio_heap_calloc(nbytes: Int) -> Int:
+    """Allocates and zero-initializes `nbytes` from the shared process-wide `global_flint_heap()`
+    tagged `MEM_AUDIO` (`#020`), 64-byte aligned: moving the engine structs in uses AVX-512 stores on CPUs that have
+    them, and those fault on less."""
+    if nbytes <= 0:
+        return 0
+    var heap_opt = global_flint_heap()
+    if not heap_opt:
+        return 0
+    var ptr = heap_opt.value()[unsafe_offset=0].alloc_aligned(nbytes, 64, MEM_AUDIO)
+    if ptr != 0:
+        var qwords = nbytes // 8
+        var p64 = Pointer[UInt64, MutAnyOrigin](unsafe_from_address=ptr)
+        for i in range(qwords):
+            p64[unsafe_offset=i] = UInt64(0)
+        var p8 = Pointer[UInt8, MutAnyOrigin](unsafe_from_address=ptr)
+        for i in range(qwords * 8, nbytes):
+            p8[unsafe_offset=i] = UInt8(0)
+    return ptr
+
+
+def audio_heap_free(addr: Int):
+    """Frees a buffer previously allocated via `audio_heap_calloc` back to `global_flint_heap()` (`#020`)."""
+    if addr == 0:
+        return
+    var heap_opt = global_flint_heap()
+    if heap_opt:
+        _ = heap_opt.value()[unsafe_offset=0].free_aligned(addr)
+
+
+def audio_heap_live_bytes() -> Int:
+    """Returns current live bytes allocated in the shared process-wide `global_flint_heap()` (`#020`)."""
+    var heap_opt = global_flint_heap()
+    if heap_opt:
+        return heap_opt.value()[unsafe_offset=0].live_bytes()
+    return 0
 
 
 @always_inline
 def stream_ctrl_atomic(ctrl_base: Int, ch: Int, off: Int) -> Pointer[Atomic[Int64], MutAnyOrigin]:
+    # Control block is 128B per channel (`STREAM_CTRL_STRIDE`) with 8B-aligned Int64 atomic slots.
     return Pointer[Atomic[Int64], MutAnyOrigin](
         unsafe_from_address=ctrl_base + ch * STREAM_CTRL_STRIDE + off
     )
@@ -71,17 +126,48 @@ def stream_ctrl_atomic(ctrl_base: Int, ch: Int, off: Int) -> Pointer[Atomic[Int6
 
 @always_inline
 def stream_load(ctrl_base: Int, ch: Int, off: Int) -> Int64:
+    """Guarded atomic load of an 8-byte-aligned control-block slot."""
+    if ctrl_base == 0 or ch < 0 or ch >= STREAM_MAX_CHANNELS or off < 0 or off + 8 > STREAM_CTRL_STRIDE or (off & 7) != 0:
+        return Int64(0)
     return stream_ctrl_atomic(ctrl_base, ch, off)[unsafe_offset=0].load()
 
 
 @always_inline
 def stream_store(ctrl_base: Int, ch: Int, off: Int, v: Int64):
+    """Guarded atomic store of an 8-byte-aligned control-block slot."""
+    if ctrl_base == 0 or ch < 0 or ch >= STREAM_MAX_CHANNELS or off < 0 or off + 8 > STREAM_CTRL_STRIDE or (off & 7) != 0:
+        return
     stream_ctrl_atomic(ctrl_base, ch, off)[unsafe_offset=0].store(v)
 
 
 @always_inline
+def stream_ring_channel_sample(ctrl_base: Int, ch: Int, idx: Int, chan: Int) -> Float32:
+    """Consumer-side read of multi-channel (1/2/4/6-ch) decoded stream frame `idx`, channel `chan`."""
+    if idx < 0 or chan < 0:
+        return 0.0
+    var total = Int(stream_load(ctrl_base, ch, _SC_TOTAL))
+    var looping = stream_load(ctrl_base, ch, _SC_LOOP) != 0
+    if not looping and idx >= total:
+        return 0.0
+    var wp = Int(stream_load(ctrl_base, ch, _SC_WRITE))
+    if idx >= wp or idx < wp - STREAM_RING_FRAMES:
+        return 0.0
+    var ring = Int(stream_load(ctrl_base, ch, _SC_RING))
+    if ring == 0:
+        return 0.0
+    var rch = Int(stream_load(ctrl_base, ch, _SC_RING_CH))
+    if rch < 2:
+        rch = 2
+    if chan >= rch:
+        return 0.0
+    return Pointer[Float32, MutAnyOrigin](unsafe_from_address=ring)[
+        unsafe_offset=(idx & STREAM_RING_MASK) * rch + chan
+    ]
+
+
+@always_inline
 def stream_ring_sample(ctrl_base: Int, ch: Int, idx: Int, lr: Int) -> Float32:
-    """Consumer-side read of decoded stream frame `idx` (0 if not yet produced / out of range)."""
+    """Consumer-side stereo read of decoded stream frame `idx` (downmixes 4/6-ch surround cleanly)."""
     if idx < 0:
         return 0.0
     var total = Int(stream_load(ctrl_base, ch, _SC_TOTAL))
@@ -94,9 +180,34 @@ def stream_ring_sample(ctrl_base: Int, ch: Int, idx: Int, lr: Int) -> Float32:
     var ring = Int(stream_load(ctrl_base, ch, _SC_RING))
     if ring == 0:
         return 0.0
-    return Pointer[Float32, MutAnyOrigin](unsafe_from_address=ring)[
-        unsafe_offset=(idx & STREAM_RING_MASK) * 2 + lr
-    ]
+    var rch = Int(stream_load(ctrl_base, ch, _SC_RING_CH))
+    if rch <= 2:
+        var stride = 2 if rch < 2 else rch
+        return Pointer[Float32, MutAnyOrigin](unsafe_from_address=ring)[
+            unsafe_offset=(idx & STREAM_RING_MASK) * stride + lr
+        ]
+    var base = (idx & STREAM_RING_MASK) * rch
+    var ptr = Pointer[Float32, MutAnyOrigin](unsafe_from_address=ring)
+    if rch == 3:
+        # 3.0 (FL, C, FR) -> stereo
+        var fl_or_fr = ptr[unsafe_offset=base + (0 if lr == 0 else 2)]
+        var center = ptr[unsafe_offset=base + 1] * Float32(0.70710678)
+        return (fl_or_fr + center) * Float32(0.70710678)
+    if rch == 4:
+        # Quad (FL, FR, RL, RR) -> stereo
+        return ptr[unsafe_offset=base + lr] + ptr[unsafe_offset=base + 2 + lr] * Float32(0.70710678)
+    if rch >= 7:
+        # 6.1/7.1 Vorbis/RFC 7845 channel layout: FL, C, FR, SL, SR, RL, RR [, LFE]
+        var fl_or_fr = ptr[unsafe_offset=base + (0 if lr == 0 else 2)]
+        var center = ptr[unsafe_offset=base + 1] * Float32(0.70710678)
+        var side = ptr[unsafe_offset=base + (3 if lr == 0 else 4)] * Float32(0.5)
+        var rear = ptr[unsafe_offset=base + (5 if lr == 0 else (6 if rch >= 7 else 5))] * Float32(0.5)
+        return (fl_or_fr + center + side + rear) * Float32(0.70710678)
+    # 5.0/5.1 Vorbis/RFC 7845 channel layout: FL, C, FR, RL, RR [, LFE]
+    var fl_or_fr = ptr[unsafe_offset=base + (0 if lr == 0 else 2)]
+    var center = ptr[unsafe_offset=base + 1] * Float32(0.70710678)
+    var rear = ptr[unsafe_offset=base + (3 if lr == 0 else 4)] * Float32(0.70710678)
+    return (fl_or_fr + center + rear) * Float32(0.70710678)
 
 
 @always_inline
@@ -135,6 +246,8 @@ struct StreamSourceInfo(Copyable, Movable):
     var region_start: Int
     var checksums_offset: Int
     var archive_key: String
+    var loop_start: Int
+    var loop_length: Int
 
     def __init__(out self):
         self.valid = False
@@ -150,26 +263,55 @@ struct StreamSourceInfo(Copyable, Movable):
         self.region_start = 0
         self.checksums_offset = -1
         self.archive_key = ""
+        self.loop_start = -1
+        self.loop_length = -1
+
+
+def _dup_fd_cloexec(src_fd: Int) -> Int:
+    if src_fd < 0:
+        return -1
+    comptime if CompilationTarget.is_linux():
+        return Int(external_call["fcntl", Int32](Int32(src_fd), Int32(1030), Int32(0)))
+    elif CompilationTarget.is_macos() or is_defined["TARGET_OS_IPHONE"]() or is_defined["FLINT_TARGET_IOS"]():
+        return Int(external_call["fcntl", Int32](Int32(src_fd), Int32(67), Int32(0)))
+    elif is_defined["_WIN32"]() or is_defined["WIN32"]() or is_defined["FLINT_TARGET_WINDOWS"]():
+        # Windows ONLY: Win32 DuplicateHandle(..., bInheritHandle=0, DUPLICATE_SAME_ACCESS=2) +
+        # _open_osfhandle(..., _O_RDONLY | _O_BINARY | _O_NOINHERIT) for true CLOEXEC semantics,
+        # falling back to CRT _dup() if the handle duplication path is unavailable.
+        var src_h = external_call["_get_osfhandle", Int](Int32(src_fd))
+        if src_h != -1 and src_h != 0:
+            var proc = external_call["GetCurrentProcess", UInt64]()
+            var dup_h: UInt64 = 0
+            var ok = external_call["DuplicateHandle", Int32](
+                proc,
+                UInt64(src_h),
+                proc,
+                Pointer(to=dup_h),
+                UInt32(0),
+                Int32(0),  # bInheritHandle = FALSE (CLOEXEC)
+                UInt32(2),  # DUPLICATE_SAME_ACCESS
+            )
+            if ok != 0 and dup_h != 0:
+                # _O_RDONLY (0x0000) | _O_BINARY (0x8000) | _O_NOINHERIT (0x0080)
+                var new_fd = Int(external_call["_open_osfhandle", Int32](Int(dup_h), Int32(0x8080)))
+                if new_fd >= 0:
+                    return new_fd
+                _ = external_call["CloseHandle", Int32](dup_h)
+        return Int(external_call["_dup", Int32](Int32(src_fd)))
+    elif is_defined["__wasm__"]() or is_defined["__wasm32__"]() or is_defined["__wasm64__"]():
+        # WASM has no OS fd duplication syscall
+        return -1
+    else:
+        # Generic POSIX / BSD fallback: dup + F_SETFD(FD_CLOEXEC)
+        var new_fd = Int(external_call["dup", Int32](Int32(src_fd)))
+        if new_fd >= 0:
+            _ = external_call["fcntl", Int32](Int32(new_fd), Int32(2), Int32(1))
+        return new_fd
 
 
 def _pread_fd(fd: Int, dst_addr: Int, count: Int, offset: Int) -> Int:
-    """Reads up to `count` bytes at `offset`; returns bytes read (short only at EOF)."""
-    var done = 0
-    while done < count:
-        var got = Int(
-            external_call["pread", Int64](
-                Int32(fd), dst_addr + done, Int64(count - done), Int64(offset + done)
-            )
-        )
-        if got < 0:
-            var err = Int(external_call["__errno_location", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0])
-            if err == 4:
-                continue
-            return done
-        if got == 0:
-            return done
-        done += got
-    return done
+    """Delegates positioned read to unified `FlpkVerifiedReader` (`_flpk_pread_raw`, POSIX `pread` + non-POSIX `lseek`+`read` fallback, `#058`)."""
+    return _flpk_pread_raw(fd, dst_addr, count, offset)
 
 
 @always_inline
@@ -201,7 +343,8 @@ def probe_stream_source(path: String) -> StreamSourceInfo:
 
 
 def probe_stream_region(
-    path: String, fd: Int, start: Int, size: Int, cooked_pcm_magic: UInt32 = 0,
+    path: String, fd: Int, start: Int, size: Int, cooked_pcm_magic: UInt32 = 0, checksums_offset: Int = -1,
+    cooked_pcm_reader_version: Int = 2,
 ) -> StreamSourceInfo:
     """Read only a stream header within a validated byte range of an open file."""
     var info = StreamSourceInfo()
@@ -210,16 +353,21 @@ def probe_stream_region(
     info.path = path
     info.file_bytes = start + size
     info.region_start = start
-    var hdr = List[UInt8](length=16, fill=0)
-    if _pread_fd(fd, Int(hdr.unsafe_ptr()), 16, start) < 16:
+    var header_bytes = min(size, 20)
+    var hdr = List[UInt8](length=header_bytes, fill=0)
+    if _pread_fd(fd, Int(hdr.unsafe_ptr()), header_bytes, start) < header_bytes:
         return info^
     if cooked_pcm_magic != 0 and UInt32(_le32(hdr, 0)) == cooked_pcm_magic:
-        var channels = _le32(hdr, 4)
-        var rate = _le32(hdr, 8)
-        var samples = _le32(hdr, 12)
+        # Match decode_audio_pcm_slab: FAUD, version, minimum reader, channels, rate, count.
+        if size < 20 or _le16(hdr, 4) == 0 or _le16(hdr, 6) == 0 or _le16(hdr, 6) > cooked_pcm_reader_version:
+            return info^
+        var channels = _le32(hdr, 8)
+        var rate = _le32(hdr, 12)
+        var samples = _le32(hdr, 16)
         if (
             channels < 1 or channels > 8 or rate < 1 or rate > 768000
-            or samples < channels or samples % channels != 0 or samples > (size - 16) // 2
+            or samples < channels or samples % channels != 0
+            or samples > 536_870_912 or samples > (size - 20) // 2
         ):
             return info^
         info.valid = True
@@ -228,7 +376,7 @@ def probe_stream_region(
         info.sample_rate = rate
         info.total_frames = samples // channels
         info.block_align = channels * 2
-        info.data_offset = start + 16
+        info.data_offset = start + 20
         return info^
     if UInt32(_be32(hdr, 0)) == QOA_MAGIC:
         var total = _be32(hdr, 4)
@@ -244,6 +392,44 @@ def probe_stream_region(
         info.data_offset = start + 8
         return info^
 
+    # Pure-Mojo RFC 6716 Opus stream container ("FLOP") via unified CRC-64 region probe
+    if hdr[0] == 70 and hdr[1] == 76 and hdr[2] == 79 and hdr[3] == 80:
+        var op = probe_opus_region_fd(fd, start, start + size, checksums_offset)
+        if op[0] and op[1] >= 1 and op[1] <= 2 and op[2] > 0 and op[3] > 0:
+            info.valid = True
+            info.format = STREAM_FMT_OPUS
+            info.channels = op[1]
+            info.sample_rate = op[2]
+            info.total_frames = op[3]
+            info.data_offset = start
+            info.checksums_offset = checksums_offset
+        return info^
+
+    # Ogg container ("OggS"): check RFC 7845 OggOpus (`OpusHead` family 0 & 1, 1..8 ch) first, then Ogg Vorbis
+    if hdr[0] == 79 and hdr[1] == 103 and hdr[2] == 103 and hdr[3] == 83:
+        var op = probe_opus_region_fd(fd, start, start + size, checksums_offset)
+        if op[0] and op[1] >= 1 and op[1] <= 8 and op[2] > 0 and op[3] > 0:
+            info.valid = True
+            info.format = STREAM_FMT_OPUS
+            info.channels = op[1]
+            info.sample_rate = op[2]
+            info.total_frames = op[3]
+            info.data_offset = start
+            info.checksums_offset = checksums_offset
+            return info^
+        var vp = probe_vorbis_region_fd(fd, start, start + size, checksums_offset)
+        if vp[0] and vp[1] >= 1 and vp[1] <= 6 and vp[2] > 0 and vp[3] > 0:
+            info.valid = True
+            info.format = STREAM_FMT_VORBIS
+            info.channels = vp[1]
+            info.sample_rate = vp[2]
+            info.total_frames = vp[3]
+            info.data_offset = start
+            info.checksums_offset = checksums_offset
+            info.loop_start = vp[4]
+            info.loop_length = vp[5]
+        return info^
+
     # RIFF/WAVE
     if not (hdr[0] == 82 and hdr[1] == 73 and hdr[2] == 70 and hdr[3] == 70
             and hdr[8] == 87 and hdr[9] == 65 and hdr[10] == 86 and hdr[11] == 69):
@@ -256,9 +442,9 @@ def probe_stream_region(
     var bits = 0
     var align = 0
     var chunk = List[UInt8](length=40, fill=0)
-    var guard = 0
-    while off + 8 <= size and guard < 256:
-        guard += 1
+    var iteration_guard = 0
+    while off + 8 <= size and iteration_guard < 256:
+        iteration_guard += 1
         if _pread_fd(fd, Int(chunk.unsafe_ptr()), 8, start + off) < 8:
             break
         var csize = _le32(chunk, 4)
@@ -297,6 +483,8 @@ struct _StreamProducer(Movable):
     var format: Int
     var channels: Int
     var total_frames: Int
+    var loop_start: Int
+    var loop_length: Int
     var data_offset: Int
     var block_align: Int
     var file_bytes: Int
@@ -307,14 +495,20 @@ struct _StreamProducer(Movable):
     var qoa_cached_len: Int
     var region_start: Int
     var checksums_offset: Int
-    var cached_page: Int
-    var page_buffer: List[UInt8]
+    var reader: FlpkVerifiedReader
+    var ring_channels: Int
+    var vorbis_cursor: VorbisStreamCursor
+    var vorbis_scratch: List[Float32]
+    var opus_cursor: OpusStreamCursor
+    var opus_scratch: List[Float32]
 
     def __init__(out self):
         self.fd = -1
         self.format = STREAM_FMT_NONE
         self.channels = 0
         self.total_frames = 0
+        self.loop_start = -1
+        self.loop_length = -1
         self.data_offset = 0
         self.block_align = 0
         self.file_bytes = 0
@@ -325,36 +519,16 @@ struct _StreamProducer(Movable):
         self.qoa_cached_len = 0
         self.region_start = 0
         self.checksums_offset = -1
-        self.cached_page = -1
-        self.page_buffer = List[UInt8]()
+        self.reader = FlpkVerifiedReader()
+        self.ring_channels = 2
+        self.vorbis_cursor = VorbisStreamCursor()
+        self.vorbis_scratch = List[Float32]()
+        self.opus_cursor = OpusStreamCursor()
+        self.opus_scratch = List[Float32]()
 
     def read_samples(mut self, dest: Int, count: Int, offset: Int) -> Int:
-        if offset < self.region_start or count < 0 or offset > self.file_bytes - count:
-            return 0
-        if self.checksums_offset < 0:
-            return _pread_fd(self.fd, dest, count, offset)
-        var done = 0
-        while done < count:
-            var rel = offset + done - self.region_start
-            var index = rel // AUDIO_STREAM_PAGE_BYTES
-            var base = self.region_start + index * AUDIO_STREAM_PAGE_BYTES
-            var size = min(AUDIO_STREAM_PAGE_BYTES, self.file_bytes - base)
-            if self.cached_page != index:
-                self.cached_page = -1
-                var expected = Array[UInt8, 8](fill=0)
-                var addr = Int(self.page_buffer.unsafe_ptr())
-                if (
-                    _pread_fd(self.fd, Int(Pointer(to=expected)), 8, self.checksums_offset + index * 8) != 8
-                    or _pread_fd(self.fd, addr, size, base) != size
-                    or crc64_ecma_ptr(addr, size, 0) != _ptr_u64(Int(Pointer(to=expected)), 0)
-                ):
-                    return done
-                self.cached_page = index
-            var page_pos = rel % AUDIO_STREAM_PAGE_BYTES
-            var take = min(count - done, size - page_pos)
-            _ = external_call["memcpy", Int](dest + done, Int(self.page_buffer.unsafe_ptr()) + page_pos, take)
-            done += take
-        return done
+        """Delegates `.flpk` CRC-64 verified reads to single canonical `FlpkVerifiedReader` (`#058`)."""
+        return self.reader.read_verified(dest, count, offset)
 
 
 struct AudioStreamPool(Movable):
@@ -365,8 +539,8 @@ struct AudioStreamPool(Movable):
     var chunks_read: Int
 
     def __init__(out self):
-        self.ctrl_addr = external_call["calloc", Int](Int(1), STREAM_MAX_CHANNELS * STREAM_CTRL_STRIDE + 64)
-        self.running_addr = external_call["calloc", Int](Int(1), 64)
+        self.ctrl_addr = audio_heap_calloc(STREAM_MAX_CHANNELS * STREAM_CTRL_STRIDE + 64)
+        self.running_addr = audio_heap_calloc(64)
         self.producers = List[_StreamProducer]()
         for _ in range(STREAM_MAX_CHANNELS):
             self.producers.append(_StreamProducer())
@@ -380,13 +554,13 @@ struct AudioStreamPool(Movable):
             if self.ctrl_addr != 0:
                 var ring = Int(stream_load(self.ctrl_addr, c, _SC_RING))
                 if ring != 0:
-                    external_call["free", NoneType](ring)
+                    audio_heap_free(ring)
                     stream_store(self.ctrl_addr, c, _SC_RING, 0)
         if self.ctrl_addr != 0:
-            external_call["free", NoneType](self.ctrl_addr)
+            audio_heap_free(self.ctrl_addr)
             self.ctrl_addr = 0
         if self.running_addr != 0:
-            external_call["free", NoneType](self.running_addr)
+            audio_heap_free(self.running_addr)
             self.running_addr = 0
 
     @always_inline
@@ -415,32 +589,34 @@ struct AudioStreamPool(Movable):
             return -1
         stream_store(self.ctrl_addr, ch, _SC_STATE, STREAM_STATE_CLAIMED)
         var fd = (
-            Int(external_call["fcntl", Int32](Int32(info.archive_fd), Int32(1030), Int32(0)))
+            _dup_fd_cloexec(info.archive_fd)
             if info.archive_fd >= 0 else open_read(info.path)
         )
         if fd < 0:
             stream_store(self.ctrl_addr, ch, _SC_STATE, STREAM_STATE_FREE)
             return -1
         if stream_load(self.ctrl_addr, ch, _SC_RING) == 0:
-            var ring = external_call["calloc", Int](Int(1), STREAM_RING_FRAMES * 2 * 4)
+            var ring = audio_heap_calloc(STREAM_RING_FRAMES * STREAM_MAX_RING_CHANS * 4)
             if ring == 0:
                 close_fd(fd)
                 stream_store(self.ctrl_addr, ch, _SC_STATE, STREAM_STATE_FREE)
                 return -1
             stream_store(self.ctrl_addr, ch, _SC_RING, Int64(ring))
+        var rch = max(2, min(STREAM_MAX_RING_CHANS, info.channels))
         ref p = self.producers[ch]
         p.fd = fd
         p.format = info.format
         p.channels = info.channels
+        p.ring_channels = rch
         p.total_frames = info.total_frames
+        p.loop_start = info.loop_start
+        p.loop_length = info.loop_length
         p.data_offset = info.data_offset
         p.block_align = info.block_align
         p.file_bytes = info.file_bytes
         p.region_start = info.region_start
         p.checksums_offset = info.checksums_offset
-        p.cached_page = -1
-        if info.checksums_offset >= 0 and len(p.page_buffer) < AUDIO_STREAM_PAGE_BYTES:
-            p.page_buffer.resize(AUDIO_STREAM_PAGE_BYTES, 0)
+        p.reader.bind(fd, info.region_start, info.file_bytes, info.checksums_offset, info.path)
         p.looping = looping
         p.qoa_cached_frame = -1
         p.qoa_cached_len = 0
@@ -448,6 +624,24 @@ struct AudioStreamPool(Movable):
             var need = STREAM_CHUNK_FRAMES * info.block_align
             if len(p.byte_buf) < need:
                 p.byte_buf.resize(need, 0)
+        elif info.format == STREAM_FMT_VORBIS:
+            if not p.vorbis_cursor.open_region(fd, info.region_start, info.file_bytes, info.checksums_offset):
+                close_fd(fd)
+                p.fd = -1
+                stream_store(self.ctrl_addr, ch, _SC_STATE, STREAM_STATE_FREE)
+                return -1
+            var need_v = STREAM_CHUNK_FRAMES * max(1, info.channels)
+            if len(p.vorbis_scratch) < need_v:
+                p.vorbis_scratch.resize(need_v, Float32(0.0))
+        elif info.format == STREAM_FMT_OPUS:
+            if not p.opus_cursor.open_region(fd, info.region_start, info.file_bytes, info.checksums_offset):
+                close_fd(fd)
+                p.fd = -1
+                stream_store(self.ctrl_addr, ch, _SC_STATE, STREAM_STATE_FREE)
+                return -1
+            var need_o = STREAM_CHUNK_FRAMES * max(2, info.channels)
+            if len(p.opus_scratch) < need_o:
+                p.opus_scratch.resize(need_o, Float32(0.0))
         else:
             var need_b = qoa_full_frame_bytes(info.channels)
             if len(p.byte_buf) < need_b:
@@ -462,12 +656,14 @@ struct AudioStreamPool(Movable):
         stream_store(self.ctrl_addr, ch, _SC_OWNER_GEN, Int64(owner_gen))
         stream_store(self.ctrl_addr, ch, _SC_TOTAL, Int64(info.total_frames))
         stream_store(self.ctrl_addr, ch, _SC_LOOP, Int64(1) if looping else Int64(0))
+        stream_store(self.ctrl_addr, ch, _SC_CHANNELS, Int64(info.channels))
+        stream_store(self.ctrl_addr, ch, _SC_RING_CH, Int64(rch))
         # Synchronous prefill so the first quantum never underruns.
-        var guard = 0
-        while guard < 8 and Int(stream_load(self.ctrl_addr, ch, _SC_WRITE)) < first + STREAM_PREFILL_FRAMES:
+        var iteration_guard = 0
+        while iteration_guard < 8 and Int(stream_load(self.ctrl_addr, ch, _SC_WRITE)) < first + STREAM_PREFILL_FRAMES:
             if not self._service_channel(ch):
                 break
-            guard += 1
+            iteration_guard += 1
         stream_store(self.ctrl_addr, ch, _SC_STATE, STREAM_STATE_ARMED)
         return ch
 
@@ -520,23 +716,44 @@ struct AudioStreamPool(Movable):
         if ring == 0:
             return False
         var produced = 0
+        var l_start = self.producers[ch].loop_start
+        var l_len = self.producers[ch].loop_length
+        var has_subloop = looping and l_start >= 0 and l_len > 0 and l_start + l_len <= total
+        var l_end = l_start + l_len if has_subloop else total
         while produced < n:
             var s = wp + produced
-            var f = s % total if looping else s
+            var f: Int
+            var end_frame: Int
+            if has_subloop:
+                if s < l_start:
+                    f = s
+                    end_frame = l_end
+                else:
+                    f = l_start + ((s - l_start) % l_len)
+                    end_frame = l_end
+            else:
+                f = s % total if looping else s
+                end_frame = total
             if f >= total:
                 break
-            var run = min(n - produced, total - f)
+            var run = min(n - produced, max(1, end_frame - f))
             var got: Int
             if fmt == STREAM_FMT_WAV16:
                 got = self._produce_wav(ch, ring, s, f, run)
+            elif fmt == STREAM_FMT_VORBIS:
+                got = self._produce_vorbis(ch, ring, s, f, run)
+            elif fmt == STREAM_FMT_OPUS:
+                got = self._produce_opus(ch, ring, s, f, run)
             else:
                 got = self._produce_qoa(ch, ring, s, f, run)
             if got <= 0:
                 # Unreadable region: fill silence so playback keeps its clock.
+                var rch = max(2, self.producers[ch].ring_channels)
+                var rptr = Pointer[Float32, MutAnyOrigin](unsafe_from_address=ring)
                 for k in range(run):
-                    var slot = ((s + k) & STREAM_RING_MASK) * 2
-                    Pointer[Float32, MutAnyOrigin](unsafe_from_address=ring)[unsafe_offset=slot] = 0.0
-                    Pointer[Float32, MutAnyOrigin](unsafe_from_address=ring)[unsafe_offset=slot + 1] = 0.0
+                    var slot = ((s + k) & STREAM_RING_MASK) * rch
+                    for cc in range(rch):
+                        rptr[unsafe_offset=slot + cc] = 0.0
                 got = run
             produced += got
         self.chunks_read += 1
@@ -552,15 +769,82 @@ struct AudioStreamPool(Movable):
         var got_f = got_b // p.block_align
         var rptr = Pointer[Float32, MutAnyOrigin](unsafe_from_address=ring)
         var inv = Float32(1.0 / 32768.0)
+        var rch = max(2, p.ring_channels)
+        var src_ch = p.channels
         for k in range(got_f):
             var bo = k * p.block_align
-            var l = Int16(Int(p.byte_buf[bo]) | (Int(p.byte_buf[bo + 1]) << 8))
-            var r = l
-            if p.channels > 1:
-                r = Int16(Int(p.byte_buf[bo + 2]) | (Int(p.byte_buf[bo + 3]) << 8))
-            var slot = ((s + k) & STREAM_RING_MASK) * 2
-            rptr[unsafe_offset=slot] = Float32(l) * inv
-            rptr[unsafe_offset=slot + 1] = Float32(r) * inv
+            var slot = ((s + k) & STREAM_RING_MASK) * rch
+            if src_ch == 1:
+                var mono = Float32(Int16(Int(p.byte_buf[bo]) | (Int(p.byte_buf[bo + 1]) << 8))) * inv
+                rptr[unsafe_offset=slot + 0] = mono
+                rptr[unsafe_offset=slot + 1] = mono
+            else:
+                var copy_c = min(src_ch, rch)
+                for cc in range(copy_c):
+                    var off = bo + cc * 2
+                    var smp = Int16(Int(p.byte_buf[off]) | (Int(p.byte_buf[off + 1]) << 8))
+                    rptr[unsafe_offset=slot + cc] = Float32(smp) * inv
+                for cc in range(copy_c, rch):
+                    rptr[unsafe_offset=slot + cc] = 0.0
+        return got_f
+
+    def _produce_vorbis(mut self, ch: Int, ring: Int, s: Int, f: Int, run: Int) -> Int:
+        ref p = self.producers[ch]
+        if not p.vorbis_cursor.valid:
+            return 0
+        if p.vorbis_cursor.cur_frame != f:
+            if not p.vorbis_cursor.seek_frame(f):
+                return 0
+        var want_f = min(run, STREAM_CHUNK_FRAMES)
+        var got_f = p.vorbis_cursor.read_frames(p.vorbis_scratch, want_f)
+        if got_f <= 0:
+            return 0
+        var rptr = Pointer[Float32, MutAnyOrigin](unsafe_from_address=ring)
+        var rch = max(2, p.ring_channels)
+        var src_ch = p.channels
+        for k in range(got_f):
+            var slot = ((s + k) & STREAM_RING_MASK) * rch
+            var sb = k * src_ch
+            if src_ch == 1:
+                var v = p.vorbis_scratch[sb]
+                rptr[unsafe_offset=slot + 0] = v
+                rptr[unsafe_offset=slot + 1] = v
+            else:
+                var copy_c = min(src_ch, rch)
+                for cc in range(copy_c):
+                    rptr[unsafe_offset=slot + cc] = p.vorbis_scratch[sb + cc]
+                for cc in range(copy_c, rch):
+                    rptr[unsafe_offset=slot + cc] = 0.0
+        return got_f
+
+    def _produce_opus(mut self, ch: Int, ring: Int, s: Int, f: Int, run: Int) -> Int:
+        ref p = self.producers[ch]
+        if not p.opus_cursor.valid:
+            return 0
+        if p.opus_cursor.cur_frame != f:
+            p.opus_cursor.seek_frame(f)
+        var want_f = min(run, STREAM_CHUNK_FRAMES)
+        var got_f = p.opus_cursor.read_frames(p.opus_scratch, want_f)
+        if got_f <= 0:
+            return 0
+        var rptr = Pointer[Float32, MutAnyOrigin](unsafe_from_address=ring)
+        var rch = max(2, p.ring_channels)
+        var src_ch = max(1, min(8, p.channels))
+        for k in range(got_f):
+            var slot = ((s + k) & STREAM_RING_MASK) * rch
+            var sb = k * src_ch
+            if src_ch == 1:
+                var v = p.opus_scratch[sb]
+                rptr[unsafe_offset=slot + 0] = v
+                rptr[unsafe_offset=slot + 1] = v
+                for cc in range(2, rch):
+                    rptr[unsafe_offset=slot + cc] = 0.0
+            else:
+                var copy_c = min(src_ch, rch)
+                for cc in range(copy_c):
+                    rptr[unsafe_offset=slot + cc] = p.opus_scratch[sb + cc]
+                for cc in range(copy_c, rch):
+                    rptr[unsafe_offset=slot + cc] = 0.0
         return got_f
 
     def _load_qoa_frame(mut self, ch: Int, qf: Int) -> Bool:
@@ -631,15 +915,22 @@ struct AudioStreamPool(Movable):
             return 0
         var cnt = min(run, avail)
         var c = p.channels
+        var rch = max(2, p.ring_channels)
         var rptr = Pointer[Float32, MutAnyOrigin](unsafe_from_address=ring)
         var inv = Float32(1.0 / 32768.0)
         for k in range(cnt):
             var base = (within + k) * c
-            var l = p.qoa_cache[base]
-            var r = p.qoa_cache[base + 1] if c > 1 else l
-            var slot = ((s + k) & STREAM_RING_MASK) * 2
-            rptr[unsafe_offset=slot] = Float32(l) * inv
-            rptr[unsafe_offset=slot + 1] = Float32(r) * inv
+            var slot = ((s + k) & STREAM_RING_MASK) * rch
+            if c == 1:
+                var mono = Float32(p.qoa_cache[base]) * inv
+                rptr[unsafe_offset=slot + 0] = mono
+                rptr[unsafe_offset=slot + 1] = mono
+            else:
+                var copy_c = min(c, rch)
+                for cc in range(copy_c):
+                    rptr[unsafe_offset=slot + cc] = Float32(p.qoa_cache[base + cc]) * inv
+                for cc in range(copy_c, rch):
+                    rptr[unsafe_offset=slot + cc] = 0.0
         return cnt
 
 
@@ -655,8 +946,5 @@ def _audio_stream_thread_entry(pool_addr: Int) abi("C") -> Int:
     while running[unsafe_offset=0].load() != 0:
         var did = pool.service_all()
         if not did:
-            var ts = Array[Int64, 2](fill=0)
-            ts[1] = 2_000_000  # 2 ms idle poll
-            _ = external_call["nanosleep", Int32](Pointer(to=ts), Int(0))
-            _ = ts[1]
+            os_sleep_ms(2)
     return 0

@@ -135,6 +135,25 @@ struct BitWriterMark(Copyable, ImplicitlyCopyable, Movable):
     var total_bits: Int
 
 
+def unpack_quat_smallest_three(packed: UInt32) -> Quat:
+    """Decodes a 32-bit BCC smallest-three packed quaternion back into a unit `Quat`."""
+    comptime SUBLATTICE_SIZE: UInt32 = 812 * 812 * 812
+    var max_idx = Int(packed & 3)
+    var code30 = packed >> 2
+    var parity = 0
+    var rem = code30
+    if rem >= SUBLATTICE_SIZE:
+        parity = 1
+        rem -= SUBLATTICE_SIZE
+        if rem >= SUBLATTICE_SIZE:
+            rem = 0
+    var i2 = Int(rem % 812)
+    var q01 = rem // 812
+    var i1 = Int(q01 % 812)
+    var i0 = Int(q01 // 812)
+    return _decode_bcc_quat32(max_idx, parity, i0, i1, i2)
+
+
 def pack_quat_smallest_three(q_in: Quat) -> UInt32:
     """Packs a quaternion into a 32-bit Smallest-Three codeword (`2` index bits + `30`-bit BCC lattice).
 
@@ -236,7 +255,7 @@ def pack_quat_smallest_three(q_in: Quat) -> UInt32:
         var hi1 = min(max_coord, lo1 + 1)
         var hi2 = min(max_coord, lo2 + 1)
 
-        for corner in range(8):
+        comptime for corner in range(8):
             var i0 = hi0 if (corner & 1) != 0 else lo0
             var i1 = hi1 if (corner & 2) != 0 else lo1
             var i2 = hi2 if (corner & 4) != 0 else lo2
@@ -553,7 +572,7 @@ struct BitReader(Copyable, Movable):
     @always_inline
     def _byte_at(self, idx: Int) -> UInt8:
         if self.raw_addr != 0:
-            return Pointer[UInt8, ImmutAnyOrigin](
+            return Pointer[UInt8, ImmAnyOrigin](
                 unsafe_from_address=self.raw_addr
             )[unsafe_offset=idx]
         return self.data[idx]

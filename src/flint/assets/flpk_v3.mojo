@@ -16,9 +16,11 @@ Implements:
      - Streamable `BC7`/`BC5`/`BC6H` mip sub-chunks (`sub_id = 0` mip-tail + `sub_id = 1..15` high-res mips)
      - `sub_id = 16` (`SUB_ID_BVH8_COLLIDER`) pre-built `Bvh8MeshCollider` static collider slab.
 """
+from std.collections import Dict
 from std.ffi import external_call
 from std.math import isfinite
 from std.memory import bitcast
+from std.sys.info import CompilationTarget
 from flint.core.lz4 import address_of, lz4_compress, lz4_decompress_into
 from flint.core.math import Vec3
 from flint.core.serial import float32_bits, float32_from_bits, fnv64
@@ -31,8 +33,24 @@ from flint.assets.meshlet import (
     MeshLodSlice,
     MeshletCluster,
 )
+from flint.net.crypto import AeadKey, aead_open, aead_seal, constant_time_eq, sha256
+from flint.net.kex import ed25519_public_key, ed25519_sign, ed25519_verify, fill_secure_random
 from flint.physics.bvh import Bvh8MeshCollider, Bvh8Node, MeshTriangle
-from flint.platform.os import close_fd, file_stamp, open_read, read_bytes, write_bytes, write_file_durable
+from flint.platform.os import (
+    OsFileMapping,
+    _fstat_regular_size,
+    close_fd,
+    open_read,
+    open_write,
+    os_mmap_file,
+    os_munmap_file,
+    read_bytes,
+    rename_file,
+    write_bytes,
+    write_file_durable,
+)
+
+comptime _FLPK_IS_WINDOWS: Bool = (not CompilationTarget.is_linux()) and (not CompilationTarget.is_macos())
 
 # ============================================================================
 # 1. Constants & Asset Kinds
@@ -51,9 +69,21 @@ comptime FLPK_MAX_UNCOMPRESSED_BYTES: UInt64 = 1_073_741_824  # 1 GiB
 comptime FLPK_EMPTY_SLOT_SENTINEL: UInt32 = 0xFFFFFFFF
 
 comptime FLPK_FLAG_PAGE_ALIGNED: UInt32 = 1 << 0
+comptime FLPK_FLAG_WIDE_STR_POOL: UInt32 = 1 << 1
+comptime FLPK_FLAG_TOMBSTONE: UInt32 = 1 << 2
+comptime FLPK_FLAG_SIGNED_ED25519: UInt32 = 1 << 3
+comptime FLPK_FLAG_ENCRYPTED_CHUNKS: UInt32 = 1 << 4
+comptime FLPK_MAX_PATH_BYTES: Int = 65535
 
 comptime CHUNK_COMP_NONE: UInt8 = 0
 comptime CHUNK_COMP_LZ4: UInt8 = 1
+comptime CHUNK_COMP_DELTA_PATCH: UInt8 = 2
+comptime CHUNK_COMP_CHACHA20_POLY1305: UInt8 = 3
+comptime CHUNK_COMP_TOMBSTONE: UInt8 = 0xFF
+
+comptime FLPK_SIG_MAGIC: UInt32 = 0x31474953    # "SIG1"
+comptime FLPK_SIG_TRAILER_BYTES: Int = 104      # magic(4) + ver(4) + pubkey(32) + sig(64)
+comptime FLPK_DELTA_MAGIC: UInt32 = 0x544C4446  # "FDLT"
 
 comptime ASSET_KIND_RAW: UInt8 = 0
 comptime ASSET_KIND_MESH: UInt8 = 1
@@ -66,15 +96,21 @@ comptime TEX_FMT_BC7_SRGB: UInt8 = 1
 comptime TEX_FMT_BC7_UNORM: UInt8 = 2
 comptime TEX_FMT_BC5_UNORM: UInt8 = 3
 comptime TEX_FMT_BC6H_UFLOAT: UInt8 = 4
+comptime TEX_FMT_ASTC_4x4_SRGB: UInt8 = 5
+comptime TEX_FMT_ASTC_4x4_UNORM: UInt8 = 6
+comptime TEX_FMT_ETC2_RGBA8_SRGB: UInt8 = 7
+comptime TEX_FMT_ETC2_RGBA8_UNORM: UInt8 = 8
 
 comptime SUB_ID_PRIMARY_OR_TAIL: UInt16 = 0
 comptime SUB_ID_MIP_BASE: UInt16 = 1           # sub_id 1..15 -> high-res mips 0..14
 comptime SUB_ID_BVH8_COLLIDER: UInt16 = 16
+comptime SUB_ID_MODEL_SOURCE: UInt16 = 21  # Exact editable .flmodel recipe.
 comptime SUB_ID_FONT_OUTLINES: UInt16 = 20
 comptime SUB_ID_AUDIO_PAGE_HASHES: UInt16 = 19
 comptime AUDIO_STREAM_PAGE_BYTES: Int = 65536
 comptime SUB_ID_RIG: UInt16 = 17
-comptime SUB_ID_ANIMATED_GLB: UInt16 = 18  # Skin weights, motion channels, and authored clip events.
+comptime SUB_ID_SOURCE_GLB: UInt16 = 18  # Original authored scene, node hierarchy, materials, and clips.
+comptime SUB_ID_ANIMATED_GLB: UInt16 = SUB_ID_SOURCE_GLB
 
 comptime COOKED_MESH_SLAB_MAGIC: UInt32 = 0x48534D46  # "FMSH"
 comptime COOKED_TEX_SLAB_MAGIC: UInt32 = 0x58455446   # "FTEX"
@@ -133,7 +169,7 @@ def crc64_ecma_ptr(addr: Int, length: Int, seed: UInt64 = 0) -> UInt64:
         tbl[n] = c
 
     var crc = ~seed
-    var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=addr)
+    var p = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=addr)
     for i in range(length):
         var b = UInt64(p[unsafe_offset=i])
         var hi_nib = Int(((crc >> 60) ^ (b >> 4)) & 0xF)
@@ -179,18 +215,18 @@ def _write_u64_at(mut out: List[UInt8], at: Int, v: UInt64):
 
 @always_inline
 def _ptr_u8(addr: Int, off: Int) -> UInt8:
-    return Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=addr)[unsafe_offset=off]
+    return Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=addr)[unsafe_offset=off]
 
 
 @always_inline
 def _ptr_u16(addr: Int, off: Int) -> UInt16:
-    var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=addr)
+    var p = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=addr)
     return UInt16(p[unsafe_offset=off]) | (UInt16(p[unsafe_offset=off + 1]) << 8)
 
 
 @always_inline
 def _ptr_u32(addr: Int, off: Int) -> UInt32:
-    var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=addr)
+    var p = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=addr)
     return (
         UInt32(p[unsafe_offset=off])
         | (UInt32(p[unsafe_offset=off + 1]) << 8)
@@ -627,6 +663,11 @@ struct FlpkBuildChunk(Copyable, Movable):
         self.compression = compression
         self.raw_payload = raw_payload^
 
+    @staticmethod
+    def tombstone(uuid: AssetUuid, rel_path: String, sub_id: UInt16 = 0, asset_kind: UInt8 = ASSET_KIND_RAW) -> Self:
+        """Creates a VFS delta tombstone chunk that shadows/deletes an asset from lower-priority mounts."""
+        return Self(uuid, rel_path, sub_id, asset_kind, List[UInt8](), CHUNK_COMP_TOMBSTONE)
+
 
 @fieldwise_init
 struct FlpkZeroCopySlice(Copyable, ImplicitlyCopyable, Movable):
@@ -671,32 +712,84 @@ def _range_within(offset: Int, length: Int, total_size: Int) -> Bool:
 
 def encode_flpk_v3(chunks: List[FlpkBuildChunk], page_align: Bool = True) -> List[UInt8]:
     """Packs `chunks` into a zero-parse `.flpk` v3 image with O(1) Robin-Hood UUID & Path tables,
-    64B/4096B aligned payload slabs, optional LZ4 compression, and ECMA-182 CRC64 checksums."""
+    64B/4096B aligned payload slabs, optional LZ4 compression, and ECMA-182 CRC64 checksums.
+    Returns an empty list if limits (`FLPK_MAX_ENTRIES`, `FLPK_MAX_HASH_CAP`, string pool) are exceeded."""
     var n = len(chunks)
+    if UInt64(n) > FLPK_MAX_ENTRIES:
+        return List[UInt8]()
     var hcap = 0 if n == 0 else 16
     while n > 0 and hcap < max(16, n * 2):
+        if UInt64(hcap) > FLPK_MAX_HASH_CAP // 2:
+            return List[UInt8]()
         hcap <<= 1
+    if UInt64(hcap) > FLPK_MAX_HASH_CAP:
+        return List[UInt8]()
     var hmask = (hcap - 1) if hcap > 0 else 0
 
-    # Prepare stored payloads & string pool
+    # Measure deduplicated string pool to decide between classic compact v3 (<= 1 MiB) and wide mode.
+    var seen_paths = Dict[String, UInt32]()
+    var compact_bytes = 0
+    var wide_bytes = 0
+    var max_path_len = 0
+    for i in range(n):
+        ref p = chunks[i].rel_path
+        var plen = p.byte_length()
+        if plen > FLPK_MAX_PATH_BYTES:
+            return List[UInt8]()
+        if plen > max_path_len:
+            max_path_len = plen
+        if not seen_paths.get(p):
+            seen_paths[p] = UInt32(0)
+            compact_bytes += plen
+            wide_bytes += 4 + plen
+
+    var wide_str = (compact_bytes > 0xFFFFF) or (max_path_len > 4095)
+    if wide_str and UInt64(wide_bytes) > UInt64(0xFFFFFFFF):
+        return List[UInt8]()
+
+    # Prepare stored payloads & deduplicated string pool
     var stored_slabs = List[List[UInt8]](capacity=n)
     var comp_modes = List[UInt8](capacity=n)
-    var str_pool = List[UInt8]()
+    var str_pool = List[UInt8](capacity=wide_bytes if wide_str else compact_bytes)
     var str_packed = List[UInt32](capacity=n)
+    var path_offsets = Dict[String, UInt32]()
 
     for i in range(n):
         ref ch = chunks[i]
-        var p_off = len(str_pool)
-        var pb = ch.rel_path.as_bytes()
-        var p_len = min(4095, len(pb))
-        if p_off + p_len <= 0xFFFFF:
-            for k in range(p_len):
-                str_pool.append(pb[k])
-            str_packed.append(UInt32(p_off & 0xFFFFF) | (UInt32(p_len & 0xFFF) << 20))
+        var cached_off = path_offsets.get(ch.rel_path)
+        if cached_off:
+            str_packed.append(cached_off.value())
         else:
-            str_packed.append(0)
+            var p_off = len(str_pool)
+            var pb = ch.rel_path.as_bytes()
+            var p_len = len(pb)
+            var packed: UInt32
+            if wide_str:
+                if UInt64(p_off) + UInt64(4 + p_len) > UInt64(0xFFFFFFFF):
+                    return List[UInt8]()
+                _put_u32_le(str_pool, UInt32(p_len))
+                for k in range(p_len):
+                    str_pool.append(pb[k])
+                packed = UInt32(p_off)
+            else:
+                if p_off + p_len > 0xFFFFF or p_len > 4095:
+                    return List[UInt8]()
+                for k in range(p_len):
+                    str_pool.append(pb[k])
+                packed = UInt32(p_off & 0xFFFFF) | (UInt32(p_len & 0xFFF) << 20)
+            path_offsets[ch.rel_path] = packed
+            str_packed.append(packed)
 
-        if ch.compression == CHUNK_COMP_LZ4 and len(ch.raw_payload) >= 64:
+        if ch.compression == CHUNK_COMP_TOMBSTONE:
+            stored_slabs.append(List[UInt8]())
+            comp_modes.append(CHUNK_COMP_TOMBSTONE)
+        elif ch.compression == CHUNK_COMP_DELTA_PATCH:
+            stored_slabs.append(ch.raw_payload.copy())
+            comp_modes.append(CHUNK_COMP_DELTA_PATCH)
+        elif ch.compression == CHUNK_COMP_CHACHA20_POLY1305:
+            stored_slabs.append(ch.raw_payload.copy())
+            comp_modes.append(CHUNK_COMP_CHACHA20_POLY1305)
+        elif ch.compression == CHUNK_COMP_LZ4 and len(ch.raw_payload) >= 64:
             var lz = lz4_compress(ch.raw_payload)
             if len(lz) > 0 and len(lz) < len(ch.raw_payload):
                 stored_slabs.append(lz^)
@@ -781,10 +874,13 @@ def encode_flpk_v3(chunks: List[FlpkBuildChunk], page_align: Bool = True) -> Lis
             pk_psl += 1
 
     # Emit header [0..64] (with placeholder toc_crc64 at [56..64])
+    var hdr_flags = (FLPK_FLAG_PAGE_ALIGNED if page_align else UInt32(0)) | (
+        FLPK_FLAG_WIDE_STR_POOL if wide_str else UInt32(0)
+    )
     var out = List[UInt8](capacity=total_bytes)
     _put_u32_le(out, FLPK_V3_MAGIC)
     _put_u32_le(out, FLPK_V3_VERSION)
-    _put_u32_le(out, FLPK_FLAG_PAGE_ALIGNED if page_align else UInt32(0))
+    _put_u32_le(out, hdr_flags)
     _put_u32_le(out, UInt32(n))
     _put_u64_le(out, UInt64(toc_off))
     _put_u64_le(out, UInt64(uuid_tbl_off))
@@ -849,16 +945,391 @@ def encode_flpk_v3(chunks: List[FlpkBuildChunk], page_align: Bool = True) -> Lis
     return out^
 
 
-def write_flpk_v3(output_path: String, chunks: List[FlpkBuildChunk], page_align: Bool = True) -> Bool:
+def write_flpk_v3(
+    output_path: String,
+    chunks: List[FlpkBuildChunk],
+    page_align: Bool = True,
+    sync: Bool = True,
+) -> Bool:
+    """Encodes and atomically writes `.flpk` v3 archive via temp-file + `fsync` + `rename`."""
     var img = encode_flpk_v3(chunks, page_align)
-    return write_bytes(output_path, img)
+    if len(img) < FLPK_HEADER_BYTES:
+        return False
+    return write_file_durable(output_path, img, sync=sync)
+
+
+def _crc64_ecma_slice(buf: List[UInt8], n: Int, init: UInt64 = 0) -> UInt64:
+    """ASAP-safe ECMA-182 CRC64 over the first `n` bytes of `buf` (borrows `buf` across the call)."""
+    if n <= 0 or len(buf) == 0:
+        return init
+    var count = min(n, len(buf))
+    var res = crc64_ecma_ptr(Int(buf.unsafe_ptr()), count, init)
+    _ = len(buf)
+    return res
+
+
+@always_inline
+def _flpk_write_fd(fd: Int, addr: Int, count: Int) -> Int:
+    comptime if _FLPK_IS_WINDOWS:
+        return Int(external_call["_write", Int32](Int32(fd), addr, UInt32(count)))
+    else:
+        return Int(
+            external_call["write", Int64](
+                Int32(fd),
+                Pointer[UInt8, origin=MutAnyOrigin](unsafe_from_address=addr),
+                Int64(count),
+            )
+        )
+
+
+def _stream_write_all(fd: Int, buf: List[UInt8]) -> Bool:
+    var n = len(buf)
+    var off = 0
+    while off < n:
+        var wrote = _flpk_write_fd(fd, Int(buf.unsafe_ptr()) + off, n - off)
+        if wrote <= 0:
+            return False
+        off += wrote
+    return True
+
+
+def _stream_write_zeros(fd: Int, count: Int) -> Bool:
+    if count <= 0:
+        return True
+    var chunk_sz = min(count, 4096)
+    var zeros = List[UInt8](length=chunk_sz, fill=UInt8(0))
+    var left = count
+    while left > 0:
+        var n = min(left, chunk_sz)
+        var off = 0
+        while off < n:
+            var wrote = _flpk_write_fd(fd, Int(zeros.unsafe_ptr()) + off, n - off)
+            if wrote <= 0:
+                return False
+            off += wrote
+        left -= n
+    return True
+
+
+@fieldwise_init
+struct _FlpkStreamEntryMeta(Copyable, Movable):
+    var uuid: AssetUuid
+    var rel_path: String
+    var sub_id: UInt16
+    var asset_kind: UInt8
+    var compression: UInt8
+    var payload_offset: UInt64
+    var compressed_bytes: UInt64
+    var uncompressed_bytes: UInt64
+    var payload_crc64: UInt64
+
+
+struct FlpkStreamWriter(Movable):
+    """Streaming `.flpk` v3 archive writer that writes chunk payloads directly to disk without
+    holding the entire archive in RAM, supporting delta VFS tombstones (`add_tombstone`)."""
+    var output_path: String
+    var stage_path: String
+    var fd: Int
+    var page_align: Bool
+    var cur_off: Int
+    var entries: List[_FlpkStreamEntryMeta]
+    var has_tombstone: Bool
+    var failed: Bool
+
+    def __init__(out self, output_path: String, page_align: Bool = True):
+        self.output_path = output_path
+        self.stage_path = output_path + ".stream.tmp"
+        self.page_align = page_align
+        self.cur_off = 0
+        self.entries = List[_FlpkStreamEntryMeta]()
+        self.has_tombstone = False
+        self.failed = False
+        self.fd = open_write(self.stage_path)
+        if self.fd < 0:
+            self.failed = True
+            return
+        # Reserve 64-byte header placeholder at offset 0.
+        if not _stream_write_zeros(self.fd, FLPK_HEADER_BYTES):
+            self.failed = True
+            close_fd(self.fd)
+            self.fd = -1
+            return
+        self.cur_off = FLPK_HEADER_BYTES
+
+    def __deinit__(deinit self):
+        if self.fd >= 0:
+            close_fd(self.fd)
+
+    def add_chunk(
+        mut self,
+        uuid: AssetUuid,
+        rel_path: String,
+        sub_id: UInt16,
+        asset_kind: UInt8,
+        raw_payload: List[UInt8],
+        compression: UInt8 = CHUNK_COMP_NONE,
+    ) -> Bool:
+        """Streams one payload chunk directly to disk (optionally LZ4-compressed) and records TOC metadata."""
+        if self.failed or self.fd < 0 or rel_path.byte_length() > FLPK_MAX_PATH_BYTES:
+            return False
+        if compression == CHUNK_COMP_TOMBSTONE:
+            return self.add_tombstone(uuid, rel_path, sub_id, asset_kind)
+        var stored: List[UInt8]
+        var comp_mode = CHUNK_COMP_NONE
+        if compression == CHUNK_COMP_DELTA_PATCH or compression == CHUNK_COMP_CHACHA20_POLY1305:
+            stored = raw_payload.copy()
+            comp_mode = compression
+        elif compression == CHUNK_COMP_LZ4 and len(raw_payload) >= 64:
+            var lz = lz4_compress(raw_payload)
+            if len(lz) > 0 and len(lz) < len(raw_payload):
+                stored = lz^
+                comp_mode = CHUNK_COMP_LZ4
+            else:
+                stored = raw_payload.copy()
+        else:
+            stored = raw_payload.copy()
+
+        var align = 4096 if (self.page_align and len(stored) >= 4096) else 64
+        var next_off = _align_up(self.cur_off, align)
+        if not _stream_write_zeros(self.fd, next_off - self.cur_off):
+            self.failed = True
+            return False
+        self.cur_off = next_off
+        if len(stored) > 0 and not _stream_write_all(self.fd, stored):
+            self.failed = True
+            return False
+        var crc = crc64_ecma(stored) if len(stored) > 0 else UInt64(0)
+        self.entries.append(
+            _FlpkStreamEntryMeta(
+                uuid,
+                rel_path,
+                sub_id,
+                asset_kind,
+                comp_mode,
+                UInt64(self.cur_off),
+                UInt64(len(stored)),
+                UInt64(len(raw_payload)),
+                crc,
+            )
+        )
+        self.cur_off += len(stored)
+        return True
+
+    def add_tombstone(
+        mut self,
+        uuid: AssetUuid,
+        rel_path: String,
+        sub_id: UInt16 = 0,
+        asset_kind: UInt8 = ASSET_KIND_RAW,
+    ) -> Bool:
+        """Adds a zero-byte VFS tombstone entry shadowing `(uuid, rel_path, sub_id)` in lower-priority mounts."""
+        if self.failed or self.fd < 0 or rel_path.byte_length() > FLPK_MAX_PATH_BYTES:
+            return False
+        self.has_tombstone = True
+        self.entries.append(
+            _FlpkStreamEntryMeta(
+                uuid,
+                rel_path,
+                sub_id,
+                asset_kind,
+                CHUNK_COMP_TOMBSTONE,
+                UInt64(FLPK_HEADER_BYTES),
+                UInt64(0),
+                UInt64(0),
+                UInt64(0),
+            )
+        )
+        return True
+
+    def finish(mut self, sync: Bool = True) -> Bool:
+        """Appends TOC, Robin-Hood tables, and string pool at the tail, patches the 64B header +
+        CRC64 at offset 0, optionally fsyncs, and atomically renames into `output_path`."""
+        if self.failed or self.fd < 0:
+            return False
+        var n = len(self.entries)
+        var hcap = 0 if n == 0 else 16
+        while n > 0 and hcap < max(16, n * 2):
+            if UInt64(hcap) > FLPK_MAX_HASH_CAP // 2:
+                self.failed = True
+                return False
+            hcap <<= 1
+        var hmask = (hcap - 1) if hcap > 0 else 0
+
+        # Measure and build deduplicated string pool
+        var seen_paths = Dict[String, UInt32]()
+        var compact_bytes = 0
+        var max_path_len = 0
+        for i in range(n):
+            ref p = self.entries[i].rel_path
+            var plen = p.byte_length()
+            if plen > max_path_len:
+                max_path_len = plen
+            if not seen_paths.get(p):
+                seen_paths[p] = UInt32(0)
+                compact_bytes += plen
+        var wide_str = (compact_bytes > 0xFFFFF) or (max_path_len > 4095)
+        var str_pool = List[UInt8]()
+        var str_packed = List[UInt32](capacity=n)
+        var path_offsets = Dict[String, UInt32]()
+        for i in range(n):
+            ref p = self.entries[i].rel_path
+            var cached = path_offsets.get(p)
+            if cached:
+                str_packed.append(cached.value())
+            else:
+                var p_off = len(str_pool)
+                var pb = p.as_bytes()
+                var p_len = len(pb)
+                var packed: UInt32
+                if wide_str:
+                    _put_u32_le(str_pool, UInt32(p_len))
+                    for k in range(p_len):
+                        str_pool.append(pb[k])
+                    packed = UInt32(p_off)
+                else:
+                    for k in range(p_len):
+                        str_pool.append(pb[k])
+                    packed = UInt32(p_off & 0xFFFFF) | (UInt32(p_len & 0xFFF) << 20)
+                path_offsets[p] = packed
+                str_packed.append(packed)
+
+        # Build Robin-Hood UUID & Path tables
+        var u_hi = List[UInt64](length=hcap, fill=0)
+        var u_lo = List[UInt64](length=hcap, fill=0)
+        var u_toc = List[UInt32](length=hcap, fill=FLPK_EMPTY_SLOT_SENTINEL)
+        var u_psl = List[UInt32](length=hcap, fill=0)
+        var u_sub = List[UInt16](length=hcap, fill=0)
+
+        var p_fnv = List[UInt64](length=hcap, fill=0)
+        var p_toc = List[UInt32](length=hcap, fill=FLPK_EMPTY_SLOT_SENTINEL)
+        var p_psl = List[UInt16](length=hcap, fill=0)
+        var p_sub = List[UInt16](length=hcap, fill=0)
+
+        for i in range(n):
+            ref e = self.entries[i]
+            var ins_hi = e.uuid.hi; var ins_lo = e.uuid.lo
+            var ins_toc = UInt32(i); var ins_sub = e.sub_id; var ins_psl = UInt32(1)
+            var slot = Int(_robin_uuid_hash(e.uuid, e.sub_id)) & hmask
+            for _ in range(hcap):
+                if u_psl[slot] == 0:
+                    u_hi[slot] = ins_hi; u_lo[slot] = ins_lo; u_toc[slot] = ins_toc; u_psl[slot] = ins_psl; u_sub[slot] = ins_sub
+                    break
+                if u_psl[slot] < ins_psl:
+                    var th = u_hi[slot]; var tl = u_lo[slot]; var tt = u_toc[slot]; var tp = u_psl[slot]; var ts = u_sub[slot]
+                    u_hi[slot] = ins_hi; u_lo[slot] = ins_lo; u_toc[slot] = ins_toc; u_psl[slot] = ins_psl; u_sub[slot] = ins_sub
+                    ins_hi = th; ins_lo = tl; ins_toc = tt; ins_psl = tp; ins_sub = ts
+                slot = (slot + 1) & hmask
+                ins_psl += 1
+
+            var pk_fnv = fnv64_str(e.rel_path)
+            var pk_toc = UInt32(i); var pk_sub = e.sub_id; var pk_psl = UInt16(1)
+            var pslot = Int(_robin_path_hash(pk_fnv, pk_sub)) & hmask
+            for _ in range(hcap):
+                if p_psl[pslot] == 0:
+                    p_fnv[pslot] = pk_fnv; p_toc[pslot] = pk_toc; p_psl[pslot] = pk_psl; p_sub[pslot] = pk_sub
+                    break
+                if p_psl[pslot] < pk_psl:
+                    var tf = p_fnv[pslot]; var tt = p_toc[pslot]; var tp = p_psl[pslot]; var ts = p_sub[pslot]
+                    p_fnv[pslot] = pk_fnv; p_toc[pslot] = pk_toc; p_psl[pslot] = pk_psl; p_sub[pslot] = pk_sub
+                    pk_fnv = tf; pk_toc = tt; pk_psl = tp; pk_sub = ts
+                pslot = (pslot + 1) & hmask
+                pk_psl += 1
+
+        # Align tail metadata to 64 bytes
+        var toc_off = _align_up(self.cur_off, 64)
+        if not _stream_write_zeros(self.fd, toc_off - self.cur_off):
+            self.failed = True
+            return False
+        self.cur_off = toc_off
+
+        var uuid_tbl_off = toc_off + n * FLPK_TOC_ENTRY_BYTES
+        var path_tbl_off = uuid_tbl_off + hcap * FLPK_UUID_SLOT_BYTES
+        var str_pool_off = path_tbl_off + hcap * FLPK_PATH_SLOT_BYTES
+        var meta_end = _align_up(str_pool_off + len(str_pool), 64)
+
+        var meta_buf = List[UInt8](capacity=meta_end - toc_off)
+        for i in range(n):
+            ref e = self.entries[i]
+            _put_u64_le(meta_buf, e.uuid.hi)
+            _put_u64_le(meta_buf, e.uuid.lo)
+            _put_u64_le(meta_buf, fnv64_str(e.rel_path))
+            _put_u64_le(meta_buf, e.payload_offset)
+            _put_u64_le(meta_buf, e.compressed_bytes)
+            _put_u64_le(meta_buf, e.uncompressed_bytes)
+            _put_u64_le(meta_buf, e.payload_crc64)
+            _put_u16_le(meta_buf, e.sub_id)
+            meta_buf.append(e.asset_kind)
+            meta_buf.append(e.compression)
+            _put_u32_le(meta_buf, str_packed[i])
+        for s in range(hcap):
+            _put_u64_le(meta_buf, u_hi[s])
+            _put_u64_le(meta_buf, u_lo[s])
+            _put_u32_le(meta_buf, u_toc[s])
+            _put_u32_le(meta_buf, u_psl[s])
+            _put_u16_le(meta_buf, u_sub[s])
+            _put_u16_le(meta_buf, 0)
+            _put_u32_le(meta_buf, 0)
+        for s in range(hcap):
+            _put_u64_le(meta_buf, p_fnv[s])
+            _put_u32_le(meta_buf, p_toc[s])
+            _put_u16_le(meta_buf, p_psl[s])
+            _put_u16_le(meta_buf, p_sub[s])
+        for b in str_pool:
+            meta_buf.append(b)
+        while len(meta_buf) < meta_end - toc_off:
+            meta_buf.append(0)
+
+        if len(meta_buf) > 0 and not _stream_write_all(self.fd, meta_buf):
+            self.failed = True
+            return False
+
+        var hdr_flags: UInt32 = (FLPK_FLAG_PAGE_ALIGNED if self.page_align else UInt32(0))
+        if wide_str:
+            hdr_flags |= FLPK_FLAG_WIDE_STR_POOL
+        if self.has_tombstone:
+            hdr_flags |= FLPK_FLAG_TOMBSTONE
+        var hdr_buf = List[UInt8](capacity=FLPK_HEADER_BYTES)
+        _put_u32_le(hdr_buf, FLPK_V3_MAGIC)
+        _put_u32_le(hdr_buf, FLPK_V3_VERSION)
+        _put_u32_le(hdr_buf, hdr_flags)
+        _put_u32_le(hdr_buf, UInt32(n))
+        _put_u64_le(hdr_buf, UInt64(toc_off))
+        _put_u64_le(hdr_buf, UInt64(uuid_tbl_off))
+        _put_u64_le(hdr_buf, UInt64(path_tbl_off))
+        _put_u32_le(hdr_buf, UInt32(hcap))
+        _put_u32_le(hdr_buf, UInt32(len(str_pool)))
+        _put_u64_le(hdr_buf, UInt64(meta_end))
+        _put_u64_le(hdr_buf, 0)  # placeholder toc_crc64
+
+        var hdr_crc = _crc64_ecma_slice(hdr_buf, 56, 0)
+        var meta_crc = _crc64_ecma_slice(meta_buf, len(meta_buf), hdr_crc) if len(meta_buf) > 0 else hdr_crc
+        _write_u64_at(hdr_buf, 56, meta_crc)
+
+        # Seek back to offset 0 and patch header
+        var seek_res: Int64
+        comptime if _FLPK_IS_WINDOWS:
+            seek_res = external_call["_lseeki64", Int64](Int32(self.fd), Int64(0), Int32(0))
+        else:
+            seek_res = external_call["lseek", Int64](Int32(self.fd), Int64(0), Int32(0))
+        if seek_res != 0 or not _stream_write_all(self.fd, hdr_buf):
+            self.failed = True
+            return False
+        if sync:
+            comptime if _FLPK_IS_WINDOWS:
+                _ = external_call["_commit", Int32](Int32(self.fd))
+            else:
+                _ = external_call["fsync", Int32](Int32(self.fd))
+        close_fd(self.fd)
+        self.fd = -1
+        return rename_file(self.stage_path, self.output_path)
 
 
 struct FlpkV3MappedArchive(Movable):
-    """Persistent `mmap`-backed `.flpk` v3 archive with O(1) Robin-Hood UUID & Path-FNV64 lookup,
+    """Persistent zero-copy `os_mmap_file`-backed `.flpk` v3 archive with O(1) Robin-Hood UUID & Path-FNV64 lookup,
     hostile-input bounds/overflow verification, and zero per-read `mmap`/`munmap` allocations."""
     var path: String
     var fd: Int
+    var mapping: OsFileMapping
     var addr: Int
     var size: Int
     var entry_count: Int
@@ -869,6 +1340,7 @@ struct FlpkV3MappedArchive(Movable):
     def __init__(out self):
         self.path = String()
         self.fd = -1
+        self.mapping = OsFileMapping()
         self.addr = 0
         self.size = 0
         self.entry_count = 0
@@ -879,6 +1351,7 @@ struct FlpkV3MappedArchive(Movable):
     def __init__(out self, *, deinit move: Self):
         self.path = move.path^
         self.fd = move.fd
+        self.mapping = move.mapping
         self.addr = move.addr
         self.size = move.size
         self.entry_count = move.entry_count
@@ -887,15 +1360,16 @@ struct FlpkV3MappedArchive(Movable):
         self.error_note = move.error_note^
 
     def __deinit__(deinit self):
-        if self.addr != 0 and self.size > 0:
-            _ = external_call["munmap", Int32](Int(self.addr), Int64(self.size))
+        if self.mapping.valid():
+            var m = self.mapping
+            _ = os_munmap_file(m)
         if self.fd >= 0:
             close_fd(self.fd)
 
     def close(mut self):
-        if self.addr != 0 and self.size > 0:
-            _ = external_call["munmap", Int32](Int(self.addr), Int64(self.size))
-            self.addr = 0
+        if self.mapping.valid():
+            _ = os_munmap_file(self.mapping)
+        self.addr = 0
         if self.fd >= 0:
             close_fd(self.fd)
             self.fd = -1
@@ -907,25 +1381,28 @@ struct FlpkV3MappedArchive(Movable):
     def open(pack_path: String) -> Self:
         var arch = Self()
         arch.path = pack_path
-        var st = file_stamp(pack_path)
-        if st[0] < FLPK_HEADER_BYTES:
-            arch.error_note = "file missing or smaller than 64B FlpkV3Header"
-            return arch^
-        arch.size = st[0]
         arch.fd = open_read(pack_path)
         if arch.fd < 0:
-            arch.size = 0
             arch.error_note = "open_read failed"
             return arch^
-        # PROT_READ = 1, MAP_PRIVATE = 2
-        var ptr = external_call["mmap", Int](Int(0), Int64(arch.size), Int32(1), Int32(2), Int32(arch.fd), Int64(0))
-        if ptr == 0 or ptr == -1:
+        var fsize = _fstat_regular_size(arch.fd)
+        if fsize < FLPK_HEADER_BYTES:
+            close_fd(arch.fd)
+            arch.fd = -1
+            arch.error_note = "file missing, non-regular, or smaller than 64B FlpkV3Header"
+            return arch^
+        var mapping = os_mmap_file(pack_path, writable=False)
+        if not mapping.valid() or mapping.size < FLPK_HEADER_BYTES:
+            if mapping.valid():
+                _ = os_munmap_file(mapping)
             close_fd(arch.fd)
             arch.fd = -1
             arch.size = 0
-            arch.error_note = "mmap failed"
+            arch.error_note = "os_mmap_file failed"
             return arch^
-        arch.addr = ptr
+        arch.mapping = mapping
+        arch.addr = mapping.addr
+        arch.size = mapping.size
         arch._validate_mapped_header()
         if not arch.valid:
             var saved_note = arch.error_note
@@ -1025,7 +1502,8 @@ struct FlpkV3MappedArchive(Movable):
             return
 
         var c0 = crc64_ecma_ptr(self.addr, 56, 0)
-        var calc_crc = crc64_ecma_ptr(self.addr + 64, Int(meta_end - UInt64(64)), c0)
+        var crc_start = Int(h.toc_offset)
+        var calc_crc = crc64_ecma_ptr(self.addr + crc_start, Int(meta_end - h.toc_offset), c0) if meta_end > h.toc_offset else c0
         if calc_crc != h.toc_crc64:
             self.error_note = "TOC ECMA-182 CRC64 mismatch"
             return
@@ -1047,18 +1525,37 @@ struct FlpkV3MappedArchive(Movable):
             if u_bytes > FLPK_MAX_UNCOMPRESSED_BYTES:
                 self.error_note = "TOC entry uncompressed_bytes exceeds 1 GiB limit"
                 return
-            if comp != CHUNK_COMP_NONE and comp != CHUNK_COMP_LZ4:
+            if (
+                comp != CHUNK_COMP_NONE
+                and comp != CHUNK_COMP_LZ4
+                and comp != CHUNK_COMP_DELTA_PATCH
+                and comp != CHUNK_COMP_CHACHA20_POLY1305
+                and comp != CHUNK_COMP_TOMBSTONE
+            ):
                 self.error_note = "TOC entry has unknown compression mode"
                 return
             if comp == CHUNK_COMP_NONE and c_bytes != u_bytes:
                 self.error_note = "CHUNK_COMP_NONE entry has mismatched compressed/uncompressed sizes"
                 return
-
-            var s_off = UInt64(p_str & 0xFFFFF)
-            var s_len = UInt64((p_str >> 20) & 0xFFF)
-            if not _range_within_u64(s_off, s_len, str_bytes):
-                self.error_note = "TOC entry string pool slice out of bounds"
+            if comp == CHUNK_COMP_TOMBSTONE and (c_bytes != 0 or u_bytes != 0):
+                self.error_note = "CHUNK_COMP_TOMBSTONE entry must have zero payload size"
                 return
+
+            if (h.flags & FLPK_FLAG_WIDE_STR_POOL) != 0:
+                var w_off = UInt64(p_str)
+                if not _range_within_u64(w_off, 4, str_bytes):
+                    self.error_note = "TOC entry wide string pool header out of bounds"
+                    return
+                var w_len = UInt64(_ptr_u32(self.addr + Int(str_off + w_off), 0))
+                if not _range_within_u64(w_off + 4, w_len, str_bytes):
+                    self.error_note = "TOC entry wide string pool slice out of bounds"
+                    return
+            else:
+                var s_off = UInt64(p_str & 0xFFFFF)
+                var s_len = UInt64((p_str >> 20) & 0xFFF)
+                if not _range_within_u64(s_off, s_len, str_bytes):
+                    self.error_note = "TOC entry string pool slice out of bounds"
+                    return
 
         # Validate every Robin-Hood UUID & Path hash slot index (< entry_count or empty 0xFFFFFFFF)!
         var hcap = Int(hcap_u64)
@@ -1121,13 +1618,22 @@ struct FlpkV3MappedArchive(Movable):
         if not self.valid or self.addr == 0 or toc_idx < 0 or toc_idx >= self.entry_count:
             return String()
         var e = self.toc_entry(toc_idx)
-        var off = UInt64(e.path_str_offset & 0xFFFFF)
-        var slen = UInt64((e.path_str_offset >> 20) & 0xFFF)
         var str_bytes = UInt64(self.header.string_pool_bytes)
-        if slen == 0 or not _range_within_u64(off, slen, str_bytes):
-            return String()
         var str_pool_off = self.header.path_table_offset + UInt64(self.header.hash_table_capacity) * UInt64(FLPK_PATH_SLOT_BYTES)
         if not _range_within_u64(str_pool_off, str_bytes, UInt64(self.size)):
+            return String()
+        var off: UInt64
+        var slen: UInt64
+        if (self.header.flags & FLPK_FLAG_WIDE_STR_POOL) != 0:
+            var hdr_off = UInt64(e.path_str_offset)
+            if not _range_within_u64(hdr_off, 4, str_bytes):
+                return String()
+            slen = UInt64(_ptr_u32(self.addr + Int(str_pool_off + hdr_off), 0))
+            off = hdr_off + 4
+        else:
+            off = UInt64(e.path_str_offset & 0xFFFFF)
+            slen = UInt64((e.path_str_offset >> 20) & 0xFFF)
+        if slen == 0 or not _range_within_u64(off, slen, str_bytes):
             return String()
         var str_base = self.addr + Int(str_pool_off + off)
         var n_len = Int(slen)
@@ -1135,6 +1641,13 @@ struct FlpkV3MappedArchive(Movable):
         for i in range(n_len):
             b.append(_ptr_u8(str_base, i))
         return String(unsafe_from_utf8=b)
+
+    def entry_is_tombstone(self, toc_idx: Int) -> Bool:
+        """Returns True if TOC entry `toc_idx` is a VFS delta tombstone."""
+        if not self.valid or toc_idx < 0 or toc_idx >= self.entry_count:
+            return False
+        var e_base = self.addr + Int(self.header.toc_offset) + toc_idx * FLPK_TOC_ENTRY_BYTES
+        return _ptr_u8(e_base, 59) == CHUNK_COMP_TOMBSTONE
 
     def find_by_uuid(self, uuid: AssetUuid, sub_id: UInt16 = 0) -> Int:
         """O(1) Robin-Hood lookup in the mapped UUID table; returns `toc_idx` or `-1`."""
@@ -1164,8 +1677,43 @@ struct FlpkV3MappedArchive(Movable):
             psl += 1
         return -1
 
+    def _entry_path_equals(self, toc_idx: Int, rel_path: String) -> Bool:
+        """Zero-allocation byte-exact comparison of TOC entry's string-pool path against `rel_path`."""
+        if not self.valid or self.addr == 0 or toc_idx < 0 or toc_idx >= self.entry_count:
+            return False
+        var e = self.toc_entry(toc_idx)
+        var str_bytes = UInt64(self.header.string_pool_bytes)
+        var str_pool_off = self.header.path_table_offset + UInt64(self.header.hash_table_capacity) * UInt64(FLPK_PATH_SLOT_BYTES)
+        if not _range_within_u64(str_pool_off, str_bytes, UInt64(self.size)):
+            return False
+        var off: UInt64
+        var slen: UInt64
+        if (self.header.flags & FLPK_FLAG_WIDE_STR_POOL) != 0:
+            var hdr_off = UInt64(e.path_str_offset)
+            if not _range_within_u64(hdr_off, 4, str_bytes):
+                return False
+            slen = UInt64(_ptr_u32(self.addr + Int(str_pool_off + hdr_off), 0))
+            off = hdr_off + 4
+        else:
+            off = UInt64(e.path_str_offset & 0xFFFFF)
+            slen = UInt64((e.path_str_offset >> 20) & 0xFFF)
+        var target = rel_path.as_bytes()
+        var target_len = len(target)
+        if Int(slen) != target_len:
+            return False
+        if target_len == 0:
+            return True
+        if not _range_within_u64(off, slen, str_bytes):
+            return False
+        var str_base = self.addr + Int(str_pool_off + off)
+        for i in range(target_len):
+            if _ptr_u8(str_base, i) != target[i]:
+                return False
+        return True
+
     def find_by_path(self, rel_path: String, sub_id: UInt16 = 0) -> Int:
-        """O(1) Robin-Hood lookup in the mapped Path-FNV64 table; returns `toc_idx` or `-1`."""
+        """O(1) Robin-Hood lookup in the mapped Path-FNV64 table with byte-exact string-pool
+        verification (immune to 64-bit FNV hash collisions); returns `toc_idx` or `-1`."""
         if not self.valid or self.addr == 0 or self.entry_count <= 0:
             return -1
         var hcap = Int(self.header.hash_table_capacity)
@@ -1186,9 +1734,9 @@ struct FlpkV3MappedArchive(Movable):
                 return -1
             if _ptr_u64(s_addr, 0) == fnv and _ptr_u16(s_addr, 14) == sub_id:
                 var raw_idx = _ptr_u32(s_addr, 8)
-                if raw_idx == FLPK_EMPTY_SLOT_SENTINEL or Int(raw_idx) >= self.entry_count:
-                    return -1
-                return Int(raw_idx)
+                if raw_idx != FLPK_EMPTY_SLOT_SENTINEL and Int(raw_idx) < self.entry_count:
+                    if self._entry_path_equals(Int(raw_idx), rel_path):
+                        return Int(raw_idx)
             slot = (slot + 1) & hmask
             psl += 1
         return -1
@@ -1276,16 +1824,78 @@ struct FlpkV3MappedArchive(Movable):
     def read_by_path(self, rel_path: String, sub_id: UInt16 = 0, verify_crc: Bool = True) -> Tuple[Bool, List[UInt8]]:
         return self.read_payload_by_toc(self.find_by_path(rel_path, sub_id), verify_crc)
 
+    def read_encrypted_entry_bytes(
+        self,
+        toc_idx: Int,
+        key32: List[UInt8],
+        verify_crc: Bool = True,
+    ) -> Tuple[Bool, List[UInt8]]:
+        """Reads and decrypts a `CHUNK_COMP_CHACHA20_POLY1305` chunk via ChaCha20-Poly1305 AEAD."""
+        if not self.valid or self.addr == 0 or toc_idx < 0 or toc_idx >= self.entry_count:
+            return (False, List[UInt8]())
+        var e = self.toc_entry(toc_idx)
+        if e.compression != CHUNK_COMP_CHACHA20_POLY1305:
+            return self.read_payload_by_toc(toc_idx, verify_crc)
+        var off = Int(e.payload_offset)
+        var csz = Int(e.compressed_bytes)
+        if not _range_within_u64(e.payload_offset, e.compressed_bytes, UInt64(self.size)):
+            return (False, List[UInt8]())
+        if verify_crc and crc64_ecma_ptr(self.addr + off, csz, 0) != e.payload_crc64:
+            return (False, List[UInt8]())
+        var ct = List[UInt8](capacity=csz)
+        ct.resize(unsafe_uninit_length=csz)
+        if csz > 0:
+            _ = external_call["memcpy", Int](Int(ct.unsafe_ptr()), self.addr + off, Int64(csz))
+        return flpk_decrypt_chunk_chacha20(key32, e.uuid, e.sub_id, ct)
+
+    def read_delta_entry_bytes(
+        self,
+        toc_idx: Int,
+        base_bytes: List[UInt8],
+        verify_crc: Bool = True,
+    ) -> Tuple[Bool, List[UInt8]]:
+        """Reads and applies a `CHUNK_COMP_DELTA_PATCH` binary delta chunk onto `base_bytes`."""
+        if not self.valid or self.addr == 0 or toc_idx < 0 or toc_idx >= self.entry_count:
+            return (False, List[UInt8]())
+        var e = self.toc_entry(toc_idx)
+        if e.compression != CHUNK_COMP_DELTA_PATCH:
+            return self.read_payload_by_toc(toc_idx, verify_crc)
+        var off = Int(e.payload_offset)
+        var csz = Int(e.compressed_bytes)
+        if not _range_within_u64(e.payload_offset, e.compressed_bytes, UInt64(self.size)):
+            return (False, List[UInt8]())
+        if verify_crc and crc64_ecma_ptr(self.addr + off, csz, 0) != e.payload_crc64:
+            return (False, List[UInt8]())
+        var patch = List[UInt8](capacity=csz)
+        patch.resize(unsafe_uninit_length=csz)
+        if csz > 0:
+            _ = external_call["memcpy", Int](Int(patch.unsafe_ptr()), self.addr + off, Int64(csz))
+        return flpk_apply_delta_patch(base_bytes, patch)
+
 
 # ============================================================================
 # 7. `CookedMeshSlabHeader` (`AaaGeometryPool`), Texture Mip Slabs & `Bvh8` Slab
 # ============================================================================
 
+comptime COOKED_MESH_SLAB_VERSION: UInt16 = 2
+comptime COOKED_MESH_SLAB_MIN_READER: UInt16 = 1
+comptime COOKED_TEX_SLAB_VERSION: UInt16 = 2
+comptime COOKED_TEX_SLAB_MIN_READER: UInt16 = 1
+comptime COOKED_BVH8_SLAB_VERSION: UInt16 = 2
+comptime COOKED_BVH8_SLAB_MIN_READER: UInt16 = 1
+comptime COOKED_AUD_SLAB_VERSION: UInt16 = 2
+comptime COOKED_AUD_SLAB_MIN_READER: UInt16 = 1
+comptime COOKED_RIG_SLAB_VERSION: UInt16 = 2
+comptime COOKED_RIG_SLAB_MIN_READER: UInt16 = 1
+
+
 @fieldwise_init
 struct CookedMeshSlabHeader(Copyable, ImplicitlyCopyable, Movable):
-    """64-byte header for pre-built `AaaGeometryPool` slabs (`vertex_words`, `index_words`, `meshlet_words` + QEM `LOD0..3`)."""
+    """64-byte header for pre-built `AaaGeometryPool` slabs (`vertex_words`, `index_words`, `meshlet_words` + QEM `LOD0..3`)
+    with `(version, min_reader_version)` packed into `[4..8]`."""
     var magic: UInt32
-    var version: UInt32
+    var version: UInt16
+    var min_reader_version: UInt16
     var mesh_count: UInt32
     var meshlet_cluster_count: UInt32
     var vertex_word_count: UInt32
@@ -1301,7 +1911,8 @@ struct CookedMeshSlabHeader(Copyable, ImplicitlyCopyable, Movable):
 
     def __init__(out self):
         self.magic = COOKED_MESH_SLAB_MAGIC
-        self.version = 1
+        self.version = COOKED_MESH_SLAB_VERSION
+        self.min_reader_version = COOKED_MESH_SLAB_MIN_READER
         self.mesh_count = 0
         self.meshlet_cluster_count = 0
         self.vertex_word_count = 0
@@ -1316,7 +1927,11 @@ struct CookedMeshSlabHeader(Copyable, ImplicitlyCopyable, Movable):
         self.reserved1 = 0
 
 
-def encode_cooked_mesh_slab(pool: AaaGeometryPool) -> List[UInt8]:
+def encode_cooked_mesh_slab(
+    pool: AaaGeometryPool,
+    version: UInt16 = COOKED_MESH_SLAB_VERSION,
+    min_reader_version: UInt16 = COOKED_MESH_SLAB_MIN_READER,
+) -> List[UInt8]:
     """Serializes a pre-cooked `AaaGeometryPool` (`LOD 0..3` QEM meshlets + GPU SSBO words) into an aligned binary slab."""
     var max_lods = 1
     var cx = Float32(0.0); var cy = Float32(0.0); var cz = Float32(0.0); var rad = Float32(0.0)
@@ -1338,7 +1953,8 @@ def encode_cooked_mesh_slab(pool: AaaGeometryPool) -> List[UInt8]:
     var out = List[UInt8](capacity=est)
     # 64-byte CookedMeshSlabHeader
     _put_u32_le(out, COOKED_MESH_SLAB_MAGIC)
-    _put_u32_le(out, 1)
+    _put_u16_le(out, version)
+    _put_u16_le(out, min_reader_version)
     _put_u32_le(out, UInt32(len(pool.meshes)))
     _put_u32_le(out, UInt32(len(pool.meshlets)))
     _put_u32_le(out, UInt32(len(pool.vertex_words)))
@@ -1409,8 +2025,14 @@ def decode_cooked_mesh_slab_ptr_into(
     if addr == 0 or size < 64:
         return (False, hdr)
     hdr.magic = _ptr_u32(addr, 0)
-    hdr.version = _ptr_u32(addr, 4)
-    if hdr.magic != COOKED_MESH_SLAB_MAGIC or hdr.version != 1:
+    hdr.version = _ptr_u16(addr, 4)
+    var raw_min_rv = _ptr_u16(addr, 6)
+    hdr.min_reader_version = raw_min_rv if raw_min_rv > 0 else UInt16(1)
+    if (
+        hdr.magic != COOKED_MESH_SLAB_MAGIC
+        or hdr.version == 0
+        or hdr.min_reader_version > COOKED_MESH_SLAB_VERSION
+    ):
         return (False, hdr)
     hdr.mesh_count = _ptr_u32(addr, 8)
     hdr.meshlet_cluster_count = _ptr_u32(addr, 12)
@@ -1547,15 +2169,16 @@ def decode_cooked_mesh_slab(data: List[UInt8]) -> Tuple[Bool, CookedMeshSlabHead
 
 @fieldwise_init
 struct CookedTextureTailHeader(Copyable, Movable):
-    """Header stored in `sub_id = 0` texture tail chunk alongside packed tail mip bytes."""
+    """Header stored in `sub_id = 0` texture tail chunk alongside packed tail mip bytes,
+    carrying `(version, min_reader_version)` in bytes `[17..20]`."""
     var magic: UInt32
     var width: UInt32
     var height: UInt32
     var mip_count: UInt16
     var tail_first_mip: UInt16
     var tex_format: UInt8
-    var pad0: UInt8
-    var pad1: UInt16
+    var version: UInt8
+    var min_reader_version: UInt16
     var mip_sizes: Array[UInt32, 16]
 
     def __init__(out self):
@@ -1565,8 +2188,8 @@ struct CookedTextureTailHeader(Copyable, Movable):
         self.mip_count = 0
         self.tail_first_mip = 0
         self.tex_format = TEX_FMT_BC7_SRGB
-        self.pad0 = 0
-        self.pad1 = 0
+        self.version = UInt8(COOKED_TEX_SLAB_VERSION)
+        self.min_reader_version = COOKED_TEX_SLAB_MIN_READER
         self.mip_sizes = Array[UInt32, 16](fill=0)
 
 
@@ -1576,6 +2199,8 @@ def encode_texture_tail_slab(
     tex_format: UInt8,
     tail_first_mip: Int,
     all_mips: List[List[UInt8]],
+    version: UInt16 = COOKED_TEX_SLAB_VERSION,
+    min_reader_version: UInt16 = COOKED_TEX_SLAB_MIN_READER,
 ) -> List[UInt8]:
     var mcnt = min(16, len(all_mips))
     var tf = max(0, min(max(0, mcnt - 1), tail_first_mip))
@@ -1586,8 +2211,8 @@ def encode_texture_tail_slab(
     _put_u16_le(out, UInt16(mcnt))
     _put_u16_le(out, UInt16(tf))
     out.append(tex_format)
-    out.append(0)
-    _put_u16_le(out, 0)
+    out.append(UInt8(min(255, Int(version))))
+    _put_u16_le(out, min_reader_version)
     for m in range(16):
         var sz = len(all_mips[m]) if m < mcnt else 0
         _put_u32_le(out, UInt32(sz))
@@ -1611,6 +2236,13 @@ def decode_texture_tail_slab(data: List[UInt8]) -> Tuple[Bool, CookedTextureTail
     hdr.mip_count = _ptr_u16(addr, 12)
     hdr.tail_first_mip = _ptr_u16(addr, 14)
     hdr.tex_format = _ptr_u8(addr, 16)
+    var raw_ver = _ptr_u8(addr, 17)
+    var raw_min_rv = _ptr_u16(addr, 18)
+    hdr.version = raw_ver if raw_ver > 0 else UInt8(1)
+    hdr.min_reader_version = raw_min_rv if raw_min_rv > 0 else UInt16(1)
+    if hdr.min_reader_version > COOKED_TEX_SLAB_VERSION:
+        _ = len(data)
+        return (False, hdr^, mips^)
     for m in range(16):
         hdr.mip_sizes[m] = _ptr_u32(addr, 20 + m * 4)
     var mcnt = Int(hdr.mip_count)
@@ -1633,12 +2265,18 @@ def decode_texture_tail_slab(data: List[UInt8]) -> Tuple[Bool, CookedTextureTail
     return (True, hdr^, mips^)
 
 
-def encode_bvh8_collider_slab(col: Bvh8MeshCollider) -> List[UInt8]:
-    """Serializes pre-built `Bvh8MeshCollider` (`sub_id = 16`) for zero-SAH-rebuild static mesh loading."""
+def encode_bvh8_collider_slab(
+    col: Bvh8MeshCollider,
+    version: UInt16 = COOKED_BVH8_SLAB_VERSION,
+    min_reader_version: UInt16 = COOKED_BVH8_SLAB_MIN_READER,
+) -> List[UInt8]:
+    """Serializes pre-built `Bvh8MeshCollider` (`sub_id = 16`) with `(version, min_reader_version)` header."""
     var n_tri = len(col.triangles)
     var n_nodes = len(col.nodes)
-    var out = List[UInt8](capacity=16 + n_tri * 52 + n_nodes * 256)
+    var out = List[UInt8](capacity=20 + n_tri * 52 + n_nodes * 256)
     _put_u32_le(out, COOKED_BVH8_SLAB_MAGIC)
+    _put_u16_le(out, version)
+    _put_u16_le(out, min_reader_version)
     _put_u32_le(out, UInt32(n_tri))
     _put_u32_le(out, UInt32(n_nodes))
     _put_u32_le(out, bitcast[DType.uint32](Int32(col.root_node)))
@@ -1669,22 +2307,27 @@ def encode_bvh8_collider_slab(col: Bvh8MeshCollider) -> List[UInt8]:
 
 def decode_bvh8_collider_slab(data: List[UInt8]) -> Tuple[Bool, Bvh8MeshCollider]:
     var col = Bvh8MeshCollider()
-    if len(data) < 16:
+    if len(data) < 20:
         return (False, col^)
     var addr = address_of(data)
     if _ptr_u32(addr, 0) != COOKED_BVH8_SLAB_MAGIC:
         return (False, col^)
-    var n_tri_u64 = UInt64(_ptr_u32(addr, 4))
-    var n_nodes_u64 = UInt64(_ptr_u32(addr, 8))
-    col.root_node = Int(bitcast[DType.int32](_ptr_u32(addr, 12)))
+    var ver = _ptr_u16(addr, 4)
+    var min_rv = _ptr_u16(addr, 6)
+    if ver == 0 or min_rv == 0 or min_rv > COOKED_BVH8_SLAB_VERSION:
+        _ = len(data)
+        return (False, col^)
+    var n_tri_u64 = UInt64(_ptr_u32(addr, 8))
+    var n_nodes_u64 = UInt64(_ptr_u32(addr, 12))
+    col.root_node = Int(bitcast[DType.int32](_ptr_u32(addr, 16)))
     if n_tri_u64 > 16_777_216 or n_nodes_u64 > 16_777_216:
         return (False, col^)
-    var needed_bvh = UInt64(16) + n_tri_u64 * 52 + n_nodes_u64 * 256
+    var needed_bvh = UInt64(20) + n_tri_u64 * 52 + n_nodes_u64 * 256
     if needed_bvh > UInt64(len(data)):
         return (False, col^)
     var n_tri = Int(n_tri_u64)
     var n_nodes = Int(n_nodes_u64)
-    var cur = 16
+    var cur = 20
     col.triangles.reserve(n_tri)
     for _ in range(n_tri):
         var v0 = Vec3(float32_from_bits(_ptr_u32(addr, cur)), float32_from_bits(_ptr_u32(addr, cur + 4)), float32_from_bits(_ptr_u32(addr, cur + 8))); cur += 12
@@ -1777,9 +2420,17 @@ def encode_audio_page_hashes(data: List[UInt8]) -> List[UInt8]:
     return out^
 
 
-def encode_audio_pcm_slab(channels: Int, sample_rate: Int, samples: List[Int16]) -> List[UInt8]:
-    var out = List[UInt8](capacity=16 + len(samples) * 2)
+def encode_audio_pcm_slab(
+    channels: Int,
+    sample_rate: Int,
+    samples: List[Int16],
+    version: UInt16 = COOKED_AUD_SLAB_VERSION,
+    min_reader_version: UInt16 = COOKED_AUD_SLAB_MIN_READER,
+) -> List[UInt8]:
+    var out = List[UInt8](capacity=20 + len(samples) * 2)
     _put_u32_le(out, COOKED_AUD_SLAB_MAGIC)
+    _put_u16_le(out, version)
+    _put_u16_le(out, min_reader_version)
     _put_u32_le(out, UInt32(max(1, channels)))
     _put_u32_le(out, UInt32(max(1, sample_rate)))
     _put_u32_le(out, UInt32(len(samples)))
@@ -1790,14 +2441,19 @@ def encode_audio_pcm_slab(channels: Int, sample_rate: Int, samples: List[Int16])
 
 
 def decode_audio_pcm_slab(data: List[UInt8]) -> Tuple[Bool, Int, Int, List[Int16]]:
-    if len(data) < 16:
+    if len(data) < 20:
         return (False, 0, 0, List[Int16]())
     var addr = address_of(data)
     if _ptr_u32(addr, 0) != COOKED_AUD_SLAB_MAGIC:
         return (False, 0, 0, List[Int16]())
-    var ch = Int(_ptr_u32(addr, 4))
-    var sr = Int(_ptr_u32(addr, 8))
-    var cnt_u64 = UInt64(_ptr_u32(addr, 12))
+    var ver = _ptr_u16(addr, 4)
+    var min_rv = _ptr_u16(addr, 6)
+    if ver == 0 or min_rv == 0 or min_rv > COOKED_AUD_SLAB_VERSION:
+        _ = len(data)
+        return (False, 0, 0, List[Int16]())
+    var ch = Int(_ptr_u32(addr, 8))
+    var sr = Int(_ptr_u32(addr, 12))
+    var cnt_u64 = UInt64(_ptr_u32(addr, 16))
     if (
         ch <= 0
         or ch > 8
@@ -1805,7 +2461,7 @@ def decode_audio_pcm_slab(data: List[UInt8]) -> Tuple[Bool, Int, Int, List[Int16
         or sr > 768_000
         or cnt_u64 == 0
         or cnt_u64 > 536_870_912
-        or UInt64(16) + cnt_u64 * 2 > UInt64(len(data))
+        or UInt64(20) + cnt_u64 * 2 > UInt64(len(data))
     ):
         return (False, 0, 0, List[Int16]())
     var cnt = Int(cnt_u64)
@@ -1813,14 +2469,19 @@ def decode_audio_pcm_slab(data: List[UInt8]) -> Tuple[Bool, Int, Int, List[Int16
         return (False, 0, 0, List[Int16]())
     var pcm = List[Int16](capacity=cnt)
     for i in range(cnt):
-        var u = _ptr_u16(addr, 16 + i * 2)
+        var u = _ptr_u16(addr, 20 + i * 2)
         pcm.append(Int16(u))
     _ = len(data)
     return (True, ch, sr, pcm^)
 
 
-def encode_cooked_rig_slab(rig_bytes: List[UInt8]) -> List[UInt8]:
-    """Wraps or validates a `'FRIG'` (`COOKED_RIG_SLAB_MAGIC`) binary rig slab (`sub_id = 17`)."""
+def encode_cooked_rig_slab(
+    rig_bytes: List[UInt8],
+    version: UInt16 = COOKED_RIG_SLAB_VERSION,
+    min_reader_version: UInt16 = COOKED_RIG_SLAB_MIN_READER,
+) -> List[UInt8]:
+    """Wraps or validates a `'FRIG'` (`COOKED_RIG_SLAB_MAGIC`) binary rig slab (`sub_id = 17`)
+    with `(version, min_reader_version)` packed into `[4..8]`."""
     if len(rig_bytes) >= 12:
         var addr = address_of(rig_bytes)
         var magic = _ptr_u32(addr, 0)
@@ -1829,7 +2490,8 @@ def encode_cooked_rig_slab(rig_bytes: List[UInt8]) -> List[UInt8]:
             return rig_bytes.copy()
     var out = List[UInt8](capacity=12 + len(rig_bytes))
     _put_u32_le(out, COOKED_RIG_SLAB_MAGIC)
-    _put_u32_le(out, UInt32(1))
+    _put_u16_le(out, version)
+    _put_u16_le(out, min_reader_version)
     _put_u32_le(out, UInt32(len(rig_bytes)))
     for b in rig_bytes:
         out.append(b)
@@ -1842,9 +2504,339 @@ def decode_cooked_rig_slab(data: List[UInt8]) -> Tuple[Bool, List[UInt8]]:
         return (False, List[UInt8]())
     var addr = address_of(data)
     var magic = _ptr_u32(addr, 0)
-    var ver = _ptr_u32(addr, 4)
+    var ver = _ptr_u16(addr, 4)
+    var raw_min_rv = _ptr_u16(addr, 6)
+    var min_rv = raw_min_rv if raw_min_rv > 0 else UInt16(1)
     var plen = Int(_ptr_u32(addr, 8))
     _ = len(data)
-    if magic != COOKED_RIG_SLAB_MAGIC or ver < 1 or plen < 0 or 12 + plen > len(data):
+    if (
+        magic != COOKED_RIG_SLAB_MAGIC
+        or ver == 0
+        or min_rv > COOKED_RIG_SLAB_VERSION
+        or plen < 0
+        or 12 + plen > len(data)
+    ):
         return (False, List[UInt8]())
     return (True, data.copy())
+
+
+# ============================================================================
+# 9. `.flpk` v3 Security (Ed25519 Signing, ChaCha20-Poly1305 AEAD & Binary Delta)
+# ============================================================================
+
+
+def _flpk_aead_key_from_bytes(key32: List[UInt8]) -> Tuple[Bool, AeadKey]:
+    if len(key32) != 32:
+        return (False, AeadKey())
+    return (True, AeadKey.from_bytes(key32))
+
+
+def _flpk_chunk_aad(uuid: AssetUuid, sub_id: UInt16, nonce12: List[UInt8]) -> List[UInt8]:
+    var aad = List[UInt8](capacity=30)
+    _put_u64_le(aad, uuid.hi)
+    _put_u64_le(aad, uuid.lo)
+    _put_u16_le(aad, sub_id)
+    for i in range(min(12, len(nonce12))):
+        aad.append(nonce12[i])
+    return aad^
+
+
+def _flpk_unpack_nonce12(nonce12: List[UInt8]) -> Tuple[UInt32, UInt64]:
+    var salt = (
+        UInt32(nonce12[0])
+        | (UInt32(nonce12[1]) << 8)
+        | (UInt32(nonce12[2]) << 16)
+        | (UInt32(nonce12[3]) << 24)
+    )
+    var n64 = UInt64(0)
+    for i in range(8):
+        n64 |= UInt64(nonce12[4 + i]) << UInt64(i * 8)
+    return (salt, n64)
+
+
+def flpk_encrypt_chunk_chacha20(
+    key32: List[UInt8],
+    uuid: AssetUuid,
+    sub_id: UInt16,
+    plaintext: List[UInt8],
+) -> List[UInt8]:
+    """Encrypts a `.flpk` v3 chunk payload using pure-Mojo ChaCha20-Poly1305 AEAD with a fresh
+    12-byte OS CSPRNG nonce prepended (`[nonce12 | ciphertext | tag16]`) and `(uuid, sub_id, nonce12)` AAD."""
+    var kr = _flpk_aead_key_from_bytes(key32)
+    if not kr[0]:
+        return List[UInt8]()
+    var nonce12 = List[UInt8]()
+    if not fill_secure_random(nonce12, 12) or len(nonce12) != 12:
+        return List[UInt8]()
+    var nparts = _flpk_unpack_nonce12(nonce12)
+    var aad = _flpk_chunk_aad(uuid, sub_id, nonce12)
+    var out = List[UInt8](capacity=12 + len(plaintext) + 16)
+    for i in range(12):
+        out.append(nonce12[i])
+    aead_seal(kr[1], nparts[1], aad, plaintext, out, nparts[0])
+    return out^
+
+
+def flpk_decrypt_chunk_chacha20(
+    key32: List[UInt8],
+    uuid: AssetUuid,
+    sub_id: UInt16,
+    ciphertext_and_tag: List[UInt8],
+) -> Tuple[Bool, List[UInt8]]:
+    """Authenticates and decrypts a `CHUNK_COMP_CHACHA20_POLY1305` `.flpk` v3 chunk (`[nonce12 | ct | tag16]`)."""
+    var kr = _flpk_aead_key_from_bytes(key32)
+    if not kr[0] or len(ciphertext_and_tag) < 28:
+        return (False, List[UInt8]())
+    var nonce12 = List[UInt8](capacity=12)
+    for i in range(12):
+        nonce12.append(ciphertext_and_tag[i])
+    var ct_tag = List[UInt8](capacity=len(ciphertext_and_tag) - 12)
+    for i in range(12, len(ciphertext_and_tag)):
+        ct_tag.append(ciphertext_and_tag[i])
+    var nparts = _flpk_unpack_nonce12(nonce12)
+    var aad = _flpk_chunk_aad(uuid, sub_id, nonce12)
+    var pt = List[UInt8]()
+    var ok = aead_open(kr[1], nparts[1], aad, ct_tag, pt, nparts[0])
+    if not ok:
+        return (False, List[UInt8]())
+    return (True, pt^)
+
+
+def _patch_u32_le(mut buf: List[UInt8], off: Int, v: UInt32):
+    buf[off + 0] = UInt8(v & UInt32(0xFF))
+    buf[off + 1] = UInt8((v >> 8) & UInt32(0xFF))
+    buf[off + 2] = UInt8((v >> 16) & UInt32(0xFF))
+    buf[off + 3] = UInt8((v >> 24) & UInt32(0xFF))
+
+
+def _patch_u64_le(mut buf: List[UInt8], off: Int, v: UInt64):
+    for i in range(8):
+        buf[off + i] = UInt8((v >> UInt64(i * 8)) & UInt64(0xFF))
+
+
+def flpk_sign_archive_ed25519(
+    archive_bytes: List[UInt8],
+    ed25519_seed32: List[UInt8],
+) -> List[UInt8]:
+    """Signs a `.flpk` v3 archive's manifest/TOC/payloads with pure-Mojo Ed25519, sets
+    `FLPK_FLAG_SIGNED_ED25519` (updating header `toc_crc64`), and appends a 104B `SIG1` trailer."""
+    if len(archive_bytes) < FLPK_HEADER_BYTES or len(ed25519_seed32) != 32:
+        return List[UInt8]()
+    var pub = ed25519_public_key(ed25519_seed32)
+    if len(pub) != 32:
+        return List[UInt8]()
+
+    var body = List[UInt8](capacity=len(archive_bytes))
+    for i in range(len(archive_bytes)):
+        body.append(archive_bytes[i])
+
+    # Set FLPK_FLAG_SIGNED_ED25519 in the 64-byte FLPK v3 header and refresh toc_crc64.
+    var baddr = address_of(body)
+    var h_magic = _ptr_u32(baddr, 0)
+    var h_ver = _ptr_u32(baddr, 4)
+    if h_magic == FLPK_V3_MAGIC and h_ver == FLPK_V3_VERSION:
+        var h_flags = _ptr_u32(baddr, 8) | FLPK_FLAG_SIGNED_ED25519
+        var h_toc_off = _ptr_u64(baddr, 16)
+        var h_path_off = _ptr_u64(baddr, 32)
+        var h_hcap = UInt64(_ptr_u32(baddr, 40))
+        var h_str_bytes = UInt64(_ptr_u32(baddr, 44))
+        _ = len(body)
+        _patch_u32_le(body, 8, h_flags)
+        var body_len_u = UInt64(len(body))
+        if h_hcap <= FLPK_MAX_HASH_CAP and h_toc_off >= UInt64(FLPK_HEADER_BYTES):
+            var path_bytes = h_hcap * UInt64(FLPK_PATH_SLOT_BYTES)
+            if _range_within_u64(h_path_off, path_bytes, body_len_u):
+                var str_off = h_path_off + path_bytes
+                if _range_within_u64(str_off, h_str_bytes, body_len_u):
+                    var str_end = str_off + h_str_bytes
+                    var pad64 = (UInt64(64) - (str_end & UInt64(63))) & UInt64(63)
+                    if _range_within_u64(str_end, pad64, body_len_u):
+                        var meta_end = str_end + pad64
+                        if meta_end >= h_toc_off and meta_end <= body_len_u:
+                            var baddr2 = address_of(body)
+                            var c0 = crc64_ecma_ptr(baddr2, 56, 0)
+                            var new_crc = (
+                                crc64_ecma_ptr(baddr2 + Int(h_toc_off), Int(meta_end - h_toc_off), c0)
+                                if meta_end > h_toc_off
+                                else c0
+                            )
+                            _ = len(body)
+                            _patch_u64_le(body, 56, new_crc)
+    else:
+        _ = len(body)
+
+    var digest = sha256(body)
+    var sig = ed25519_sign(ed25519_seed32, digest)
+    if len(sig) != 64:
+        return List[UInt8]()
+    var out = List[UInt8](capacity=len(body) + FLPK_SIG_TRAILER_BYTES)
+    for i in range(len(body)):
+        out.append(body[i])
+    _put_u32_le(out, FLPK_SIG_MAGIC)
+    _put_u32_le(out, UInt32(1))
+    for i in range(32):
+        out.append(pub[i])
+    for i in range(64):
+        out.append(sig[i])
+    return out^
+
+
+def flpk_verify_archive_ed25519(
+    signed_bytes: List[UInt8],
+    expected_pub32: List[UInt8],
+) -> Bool:
+    """Verifies a signed `.flpk` v3 archive's Ed25519 `SIG1` trailer against mandatory pinned `expected_pub32`.
+    Fails closed whenever `len(expected_pub32) != 32` — never trusts an attacker-embedded trailer pubkey."""
+    if len(expected_pub32) != 32:
+        return False
+    var n = len(signed_bytes)
+    if n < FLPK_HEADER_BYTES + FLPK_SIG_TRAILER_BYTES:
+        return False
+    var tr_off = n - FLPK_SIG_TRAILER_BYTES
+    var base_addr = address_of(signed_bytes)
+    var magic = _ptr_u32(base_addr, tr_off)
+    var ver = _ptr_u32(base_addr, tr_off + 4)
+    _ = len(signed_bytes)
+    if magic != FLPK_SIG_MAGIC or ver != UInt32(1):
+        return False
+    var pub = List[UInt8](capacity=32)
+    for i in range(32):
+        pub.append(signed_bytes[tr_off + 8 + i])
+    if not constant_time_eq(pub, expected_pub32):
+        return False
+    var sig = List[UInt8](capacity=64)
+    for i in range(64):
+        sig.append(signed_bytes[tr_off + 40 + i])
+    var body = List[UInt8](capacity=tr_off)
+    for i in range(tr_off):
+        body.append(signed_bytes[i])
+    var digest = sha256(body)
+    return ed25519_verify(expected_pub32, digest, sig)
+
+
+def flpk_encode_delta_patch(base_bytes: List[UInt8], target_bytes: List[UInt8]) -> List[UInt8]:
+    """Encodes a deterministic binary delta patch (`CHUNK_COMP_DELTA_PATCH`, magic `FDLT`) from `base_bytes` to `target_bytes`."""
+    var out = List[UInt8](capacity=28 + len(target_bytes) // 2 + 16)
+    var base_crc = crc64_ecma(base_bytes)
+    var tgt_crc = crc64_ecma(target_bytes)
+    _put_u32_le(out, FLPK_DELTA_MAGIC)
+    _put_u32_le(out, UInt32(len(target_bytes)))
+    _put_u64_le(out, base_crc)
+    _put_u64_le(out, tgt_crc)
+
+    # Index 4-byte fingerprints in base_bytes for fast COPY matching
+    var bn = len(base_bytes)
+    var tn = len(target_bytes)
+    var index = Dict[UInt32, Int]()
+    var bi = 0
+    while bi + 4 <= bn:
+        var k4 = (
+            UInt32(base_bytes[bi])
+            | (UInt32(base_bytes[bi + 1]) << 8)
+            | (UInt32(base_bytes[bi + 2]) << 16)
+            | (UInt32(base_bytes[bi + 3]) << 24)
+        )
+        if k4 not in index:
+            index[k4] = bi
+        bi += 1
+
+    var lit_buf = List[UInt8]()
+    var ti = 0
+    while ti < tn:
+        var best_off = -1
+        var best_len = 0
+        if ti + 4 <= tn and bn >= 4:
+            var k4 = (
+                UInt32(target_bytes[ti])
+                | (UInt32(target_bytes[ti + 1]) << 8)
+                | (UInt32(target_bytes[ti + 2]) << 16)
+                | (UInt32(target_bytes[ti + 3]) << 24)
+            )
+            if k4 in index:
+                try:
+                    var cand = index[k4]
+                    var mlen = 0
+                    while cand + mlen < bn and ti + mlen < tn and base_bytes[cand + mlen] == target_bytes[ti + mlen]:
+                        mlen += 1
+                    if mlen >= 10:  # Profitable over 9-byte COPY op header
+                        best_off = cand
+                        best_len = mlen
+                except:
+                    pass
+        if best_off >= 0:
+            if len(lit_buf) > 0:
+                out.append(UInt8(2))  # OP_INSERT
+                _put_u32_le(out, UInt32(len(lit_buf)))
+                for li in range(len(lit_buf)):
+                    out.append(lit_buf[li])
+                lit_buf.clear()
+            out.append(UInt8(1))  # OP_COPY
+            _put_u32_le(out, UInt32(best_off))
+            _put_u32_le(out, UInt32(best_len))
+            ti += best_len
+        else:
+            lit_buf.append(target_bytes[ti])
+            ti += 1
+
+    if len(lit_buf) > 0:
+        out.append(UInt8(2))  # OP_INSERT
+        _put_u32_le(out, UInt32(len(lit_buf)))
+        for li in range(len(lit_buf)):
+            out.append(lit_buf[li])
+    out.append(UInt8(0))  # OP_END
+    return out^
+
+
+def flpk_apply_delta_patch(base_bytes: List[UInt8], patch_bytes: List[UInt8]) -> Tuple[Bool, List[UInt8]]:
+    """Applies a `CHUNK_COMP_DELTA_PATCH` (`FDLT`) delta patch to `base_bytes`, verifying base & target CRC64."""
+    var pn = len(patch_bytes)
+    if pn < 25:
+        return (False, List[UInt8]())
+    var paddr = address_of(patch_bytes)
+    var magic = _ptr_u32(paddr, 0)
+    var tgt_len = Int(_ptr_u32(paddr, 4))
+    var exp_base_crc = _ptr_u64(paddr, 8)
+    var exp_tgt_crc = _ptr_u64(paddr, 16)
+    _ = len(patch_bytes)
+    if magic != FLPK_DELTA_MAGIC or tgt_len < 0 or UInt64(tgt_len) > FLPK_MAX_UNCOMPRESSED_BYTES:
+        return (False, List[UInt8]())
+    if crc64_ecma(base_bytes) != exp_base_crc:
+        return (False, List[UInt8]())
+
+    var init_cap = min(tgt_len, max(max(len(base_bytes) * 2, len(patch_bytes) * 16), 65536))
+    var out = List[UInt8](capacity=init_cap)
+    var bn = len(base_bytes)
+    var pos = 24
+    while pos < pn:
+        var op = patch_bytes[pos]
+        pos += 1
+        if op == UInt8(0):  # OP_END
+            break
+        elif op == UInt8(1):  # OP_COPY
+            if pos + 8 > pn:
+                return (False, List[UInt8]())
+            var off = Int(_ptr_u32(address_of(patch_bytes), pos))
+            var clen = Int(_ptr_u32(address_of(patch_bytes), pos + 4))
+            _ = len(patch_bytes)
+            pos += 8
+            if off < 0 or clen < 0 or off > bn or clen > bn - off or clen > tgt_len - len(out):
+                return (False, List[UInt8]())
+            for k in range(clen):
+                out.append(base_bytes[off + k])
+        elif op == UInt8(2):  # OP_INSERT
+            if pos + 4 > pn:
+                return (False, List[UInt8]())
+            var ilen = Int(_ptr_u32(address_of(patch_bytes), pos))
+            _ = len(patch_bytes)
+            pos += 4
+            if ilen < 0 or ilen > pn - pos or ilen > tgt_len - len(out):
+                return (False, List[UInt8]())
+            for k in range(ilen):
+                out.append(patch_bytes[pos + k])
+            pos += ilen
+        else:
+            return (False, List[UInt8]())
+
+    if len(out) != tgt_len or crc64_ecma(out) != exp_tgt_crc:
+        return (False, List[UInt8]())
+    return (True, out^)

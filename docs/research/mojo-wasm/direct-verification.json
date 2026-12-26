@@ -1,0 +1,137 @@
+{
+  "host": "Linux aarch64",
+  "date": "2026-12-13",
+  "upstreamRevision": "83397341b85f8cdef2a9770f47b7a42aeb239a2b",
+  "patchSha256": "cc75dd221eaf30f9bf8227ca242b350eb385657c98c5f17bb62f93bb3492c347",
+  "build": "Mojo --target-triple wasm32-unknown-unknown --emit object, followed by LLD. Scalar world and audio, scalar and SIMD terrain.",
+  "modules": {
+    "direct-runtime/direct/audio.wasm": {
+      "bytes": 44638,
+      "sha256": "a21c37b2eaeac2f11ea07341999319363578d78ea37da496452c7eae8be63a9c"
+    },
+    "direct-runtime/direct/pcg_runtime.wasm": {
+      "bytes": 27595,
+      "sha256": "8f79143480445bd504c2a4d76d466f24679090c3db2c5ed5ea533954feb35978"
+    },
+    "direct-runtime/direct/world_runtime.wasm": {
+      "bytes": 29212,
+      "sha256": "a9206db58758718235bf2b1a0009b5dcc23b56f30d0976a743618be1e6786c2c"
+    },
+    "direct-simd/pcg_runtime.wasm": {
+      "bytes": 28879,
+      "sha256": "52e5fe42f2c334b904117b89546b107e9e08a95bff0c39f8e37216cfc45fa4b4"
+    },
+    "direct-simd/world_runtime.wasm": {
+      "bytes": 29425,
+      "sha256": "299b67c0f83b35fae2d44c92b0f730a326144b00df2e659dfadf709122a1bf61"
+    },
+    "direct-probe/probe.wasm": {
+      "bytes": 617,
+      "sha256": "325b23a15197200168b5ea271bd77030b4690ac325d72c201fac935906d885dd"
+    }
+  },
+  "browsers": {
+    "chrome": {
+      "userAgent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/157.0.0.0 Safari/537.36",
+      "corpus": {
+        "cases": 212,
+        "mismatches": {
+          "scalarSimd": 0,
+          "simdBounded": 0
+        },
+        "sha256": "75002339159032036c4704dd38ce84378a1d36d01d80a1fd03331bce77254c11"
+      },
+      "physics": {
+        "ticks": 120,
+        "lastHash": "cfad3b3b97940280",
+        "terrain": "6fc68e89c604ea68"
+      },
+      "offlineStereoPcm": {
+        "framesPerChannel": 4096,
+        "hashes": [
+          "b3b4e89449d004f89c2898b2594ba1c2a55e857adf12b4368d3f4405047a6103",
+          "b5a572c9d2d4a1d5f4a200ce7da58c21801d7f8f9fd8f91d44ad76b9a90e4659"
+        ]
+      },
+      "abi": {
+        "checkedBoundsTrap": true,
+        "trapped": true,
+        "scalar": -32,
+        "pointerBytes": 4,
+        "packetBytes": 40,
+        "alignment": 8,
+        "itemsOffset": 8,
+        "result": "1099511627818"
+      },
+      "sameSourceSimdMedianMs": {
+        "rows64": {
+          "pinned": 0.11250000074505806,
+          "direct": 0.1875
+        },
+        "cook64": {
+          "pinned": 1.03125,
+          "direct": 1.006249999627471
+        }
+      }
+    },
+    "firefox": {
+      "userAgent": "Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:161.0) Gecko/20100101 Firefox/161.0",
+      "corpus": {
+        "cases": 212,
+        "mismatches": {
+          "scalarSimd": 0,
+          "simdBounded": 0
+        },
+        "sha256": "75002339159032036c4704dd38ce84378a1d36d01d80a1fd03331bce77254c11"
+      },
+      "physics": {
+        "ticks": 120,
+        "lastHash": "cfad3b3b97940280",
+        "terrain": "6fc68e89c604ea68"
+      },
+      "offlineStereoPcm": {
+        "framesPerChannel": 4096,
+        "hashes": [
+          "b3b4e89449d004f89c2898b2594ba1c2a55e857adf12b4368d3f4405047a6103",
+          "b5a572c9d2d4a1d5f4a200ce7da58c21801d7f8f9fd8f91d44ad76b9a90e4659"
+        ]
+      },
+      "abi": {
+        "checkedBoundsTrap": true,
+        "trapped": true,
+        "scalar": -32,
+        "pointerBytes": 4,
+        "packetBytes": 40,
+        "alignment": 8,
+        "itemsOffset": 8,
+        "result": "1099511627818"
+      },
+      "sameSourceSimdMedianMs": {
+        "rows64": {
+          "pinned": 0.25,
+          "direct": 0.375
+        },
+        "cook64": {
+          "pinned": 2.75,
+          "direct": 2.375
+        }
+      }
+    }
+  },
+  "chromeViewer": {
+    "terrainReload": "matched baseline in browser",
+    "livePatternEdit": {
+      "pcmSha256": "bf08bf1ee6daf97cee92310c9e105af096675059123b15997914bc5ba5f4f218",
+      "frames": [
+        14017,
+        22209
+      ],
+      "firstAudibleSamples": [
+        14018,
+        22210
+      ],
+      "identicalPcmSamples": 32768
+    }
+  },
+  "timingMethod": "One local launch per browser using the same bounded terrain source and SIMD enabled on both SDKs. Each value is the median of batch-average milliseconds, 30 measured rounds after warmup. Timings exclude worker handoff and rendering."
+}

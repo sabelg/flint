@@ -10,8 +10,7 @@
 from std.ffi import external_call
 from std.testing import assert_equal, assert_true
 
-from flint.app import GameFlow
-from flint.app.flow import SaveSlotStore
+from flint.app.flow import GameFlow, SaveSlotStore
 from flint.app.game_runtime import register_builtin_primitives
 from flint.app.settings import GameSettings, QUALITY_LOW
 from flint.assets.asset_ref import AssetUuid
@@ -86,7 +85,7 @@ def test_versioned_saves() raises:
     assert_true(got.found)
     assert_equal(got.version, 4)
     assert_equal(got.label, "Chapter 2")
-    assert_true(got.payload.find('"level"') >= 0 and got.payload.find("72") >= 0, got.payload)
+    assert_true(got.payload.find('"level"').or_else(-1) >= 0 and got.payload.find("72").or_else(-1) >= 0, got.payload)
     assert_true(got.saved_unix > 0)
     assert_true(store.save_versioned("slot_2", "not json at all", 1))
     assert_equal(store.load_versioned("slot_2").payload, "not json at all", "non-JSON payloads survive as text")
@@ -159,7 +158,7 @@ def test_settings_round_trip_and_bindings() raises:
     ctx2.bind_key("jump", 32)
     imap2.add_context(ctx2^)
     assert_true(s.load_bindings(imap2))
-    assert_true(imap2.save_json().find("74") >= 0, "the rebinding survives a restart")
+    assert_true(imap2.save_json().find("74").or_else(-1) >= 0, "the rebinding survives a restart")
 
 
 def test_builtin_primitives() raises:

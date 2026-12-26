@@ -4,16 +4,45 @@ No libwayland, XKB, EGL, OpenGL, or native compatibility shim is used. The one
 exception is FLINT_PRESENT=swapchain, where the Vulkan driver needs libwayland objects
 for this window: see platform/wayland_bridge.mojo. All this code runs the same then.
 """
+from std.sys.info import CompilationTarget
 from std.ffi import external_call
-from flint.platform.input import InputState
-from flint.platform.traits import WindowBackend
-from flint.input.evdev import EvdevHub
+from std.math import isfinite
+from std.memory import stack_allocation
+from flint.platform.input import InputState, layout_shortcut_code
+from flint.platform.traits import (
+    WindowBackend,
+    LifecycleEvent,
+    LIFECYCLE_NONE,
+    LIFECYCLE_PAUSE,
+    LIFECYCLE_RESUME,
+    SafeAreaInsets,
+    ThermalPowerState,
+    VKB_TYPE_TEXT,
+)
+from flint.platform.evdev import EvdevHub
 from flint.platform.wayland_bridge import WaylandBridge
 from flint.platform.x11 import X11Window
 from flint.platform.xkb import XkbKeymap
+from flint.platform.text_input_v3 import (
+    TextInputV3State,
+    TI3_MANAGER_GET_TEXT_INPUT,
+    TI3_CHANGE_CAUSE_OTHER,
+    TI3_REQ_COMMIT,
+    TI3_REQ_DESTROY,
+    TI3_REQ_DISABLE,
+    TI3_REQ_ENABLE,
+    TI3_REQ_SET_SURROUNDING_TEXT,
+    TI3_REQ_SET_TEXT_CHANGE_CAUSE,
+    TI3_REQ_SET_CONTENT_TYPE,
+    TI3_REQ_SET_CURSOR_RECTANGLE,
+    ti3_cursor_rect_from_framebuffer,
+    ti3_pack_set_surrounding_text,
+    ti3_pack_set_text_change_cause,
+    ti3_pack_set_content_type,
+)
 from flint.platform.kms import KmsWindow, on_virtual_console, fit_rect
 from flint.platform.vulkan import VulkanGpu, SwapchainHandle
-from flint.platform.os import env_value, env_flag, close_fd, get_time, last_errno, EINTR
+from flint.platform.os import libc_errno, env_value, env_flag, close_fd, get_time, last_errno, EINTR
 
 # Held in the pending key and button queues: everything held is released here.
 comptime RELEASE_HELD: Int = -1
@@ -212,6 +241,22 @@ def evdev_key(key: Int) -> Int:
     for index in range(26):
         if key == letters[index]:
             return 65 + index
+    # Keypad (GLFW slots): KP_0..KP_9 = 320..329, KP_DECIMAL 330, KP_DIVIDE 331, KP_MULTIPLY 332,
+    # KP_SUBTRACT 333, KP_ADD 334 (KP_ENTER stays Enter, 257).
+    var keypad = [82, 79, 80, 81, 75, 76, 77, 71, 72, 73]
+    for index in range(10):
+        if key == keypad[index]:
+            return 320 + index
+    if key == 83:
+        return 330
+    if key == 98:
+        return 331
+    if key == 55:
+        return 332
+    if key == 74:
+        return 333
+    if key == 78:
+        return 334
     var digits = [11, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     for index in range(10):
         if key == digits[index]:
@@ -295,6 +340,44 @@ def evdev_key(key: Int) -> Int:
     return -1
 
 
+def wayland_layout_key_map(keymap: XkbKeymap) -> List[Int]:
+    """For `InputState.set_layout_key_map`: each physical GLFW code -> the code its unshifted
+    symbol on this keymap names (`layout_shortcut_code`), identity for every other key."""
+    var out = List[Int](capacity=KEY_CODES)
+    for code in range(KEY_CODES):
+        out.append(code)
+    for evdev_code in range(256):
+        var physical = evdev_key(evdev_code)
+        if physical < 0 or physical >= KEY_CODES:
+            continue
+        out[physical] = layout_shortcut_code(physical, keymap.base_codepoint(evdev_code))
+    return out^
+
+
+# wp_cursor_shape_device_v1::shape (wayland-protocols cursor-shape-v1)
+comptime CURSOR_SHAPE_DEFAULT: Int = 1
+comptime CURSOR_SHAPE_CONTEXT_MENU: Int = 2
+comptime CURSOR_SHAPE_HELP: Int = 3
+comptime CURSOR_SHAPE_POINTER: Int = 4
+comptime CURSOR_SHAPE_PROGRESS: Int = 5
+comptime CURSOR_SHAPE_WAIT: Int = 6
+comptime CURSOR_SHAPE_CELL: Int = 7
+comptime CURSOR_SHAPE_CROSSHAIR: Int = 8
+comptime CURSOR_SHAPE_TEXT: Int = 9
+comptime CURSOR_SHAPE_VERTICAL_TEXT: Int = 10
+comptime CURSOR_SHAPE_ALIAS: Int = 11
+comptime CURSOR_SHAPE_COPY: Int = 12
+comptime CURSOR_SHAPE_MOVE: Int = 13
+comptime CURSOR_SHAPE_NO_DROP: Int = 14
+comptime CURSOR_SHAPE_NOT_ALLOWED: Int = 15
+comptime CURSOR_SHAPE_GRAB: Int = 16
+comptime CURSOR_SHAPE_GRABBING: Int = 17
+comptime CURSOR_SHAPE_EW_RESIZE: Int = 27
+comptime CURSOR_SHAPE_NS_RESIZE: Int = 28
+comptime CURSOR_SHAPE_NESW_RESIZE: Int = 29
+comptime CURSOR_SHAPE_NWSE_RESIZE: Int = 30
+
+
 struct WaylandWindow(WindowBackend):
     var fd: Int
     var bridge: WaylandBridge
@@ -333,6 +416,10 @@ struct WaylandWindow(WindowBackend):
     var relative_manager: Int
     var relative_pointer: Int
     var locked_pointer: Int
+    var cursor_shape_manager: Int
+    var cursor_shape_device: Int
+    var current_cursor_shape: Int
+    var cursor_restore_count: Int
     var pointer_locked: Bool
     var pending_relative_x: Float32
     var pending_relative_y: Float32
@@ -412,6 +499,33 @@ struct WaylandWindow(WindowBackend):
     var xkb_keymap: XkbKeymap
     var pending_text_utf8: String
     var evdev: EvdevHub
+    # Pointer enter (1) / leave (2) since the last poll, 0 for neither.
+    var pointer_presence: Int
+    # `wl_keyboard.repeat_info` (rate, delay) and the press whose text repeats.
+    var repeat_rate: Int
+    var repeat_delay: Int
+    var repeat_info_dirty: Bool
+    var pending_repeat_key: Int
+    var pending_repeat_text: String
+    # The keymap or its active group changed: rebuild the input's layout shortcut table.
+    var layout_dirty: Bool
+    # IME: `zwp_text_input_manager_v3` and the seat's text_input (0 when the compositor lacks it).
+    var text_input_manager: Int
+    var text_input: Int
+    var ti3: TextInputV3State
+    # What the app asked for (`set_text_input`): a text field has keyboard focus, and its caret
+    # rectangle in framebuffer pixels.
+    var text_input_wanted: Bool
+    var text_input_rect_x: Float32
+    var text_input_rect_y: Float32
+    var text_input_rect_w: Float32
+    var text_input_rect_h: Float32
+    # Preallocated socket/event scratch buffers (zero per-frame heap allocations in poll/receive)
+    var recv_buf: List[UInt8]
+    var recv_iov: List[UInt8]
+    var recv_ctrl: List[UInt8]
+    var recv_msg: List[UInt8]
+    var recv_pkt: List[UInt8]
 
     def __init__(out self):
         self.fd = -1
@@ -451,6 +565,10 @@ struct WaylandWindow(WindowBackend):
         self.relative_manager = 0
         self.relative_pointer = 0
         self.locked_pointer = 0
+        self.cursor_shape_manager = 0
+        self.cursor_shape_device = 0
+        self.current_cursor_shape = CURSOR_SHAPE_DEFAULT
+        self.cursor_restore_count = 0
         self.pointer_locked = False
         self.pending_relative_x = 0
         self.pending_relative_y = 0
@@ -529,145 +647,26 @@ struct WaylandWindow(WindowBackend):
         self.xkb_keymap = XkbKeymap()
         self.pending_text_utf8 = ""
         self.evdev = EvdevHub(enable_hotplug=False)
-
-    def __moveinit__(out self, deinit existing: Self):
-        self.fd = existing.fd
-        self.bridge = existing.bridge^
-        self.wants_bridge = existing.wants_bridge
-        self.width = existing.width
-        self.height = existing.height
-        self.close_requested = existing.close_requested
-        self.configured = existing.configured
-        self.focused = existing.focused
-        self.fullscreen = existing.fullscreen
-        self.maximized = existing.maximized
-        self.next_id = existing.next_id
-        self.registry = existing.registry
-        self.presentation = existing.presentation
-        self.feedback_ids = existing.feedback_ids^
-        self.feedback_free = existing.feedback_free^
-        self.presented_ns = existing.presented_ns^
-        self.feedback_requested = existing.feedback_requested
-        self.feedback_discarded = existing.feedback_discarded
-        self.feedback_refresh_ns = existing.feedback_refresh_ns
-        self.compositor = existing.compositor
-        self.compositor_name = existing.compositor_name
-        self.shm = existing.shm
-        self.shm_name = existing.shm_name
-        self.dmabuf = existing.dmabuf
-        self.buffer_releases = existing.buffer_releases
-        self.commits = existing.commits
-        self.viewporter = existing.viewporter
-        self.viewport = existing.viewport
-        self.viewport_width = existing.viewport_width
-        self.viewport_height = existing.viewport_height
-        self.pointer_constraints = existing.pointer_constraints
-        self.relative_manager = existing.relative_manager
-        self.relative_pointer = existing.relative_pointer
-        self.locked_pointer = existing.locked_pointer
-        self.pointer_locked = existing.pointer_locked
-        self.pending_relative_x = existing.pending_relative_x
-        self.pending_relative_y = existing.pending_relative_y
-        self.wm_base = existing.wm_base
-        self.wm_name = existing.wm_name
-        self.seat = existing.seat
-        self.seat_name = existing.seat_name
-        self.seat_version = existing.seat_version
-        self.seat_capabilities = existing.seat_capabilities
-        self.surface = existing.surface
-        self.xdg_surface = existing.xdg_surface
-        self.toplevel = existing.toplevel
-        self.pointer = existing.pointer
-        self.pointer_enter_serial = existing.pointer_enter_serial
-        self.keyboard = existing.keyboard
-        self.incoming = existing.incoming^
-        self.pending_fds = existing.pending_fds^
-        self.awaiting_syncs = existing.awaiting_syncs^
-        self.done_callbacks = existing.done_callbacks^
-        self.protocol_errors = existing.protocol_errors
-        self.dmabuf_objects = existing.dmabuf_objects^
-        self.buffer_rejected = existing.buffer_rejected
-        self.last_error = existing.last_error^
-        self.shared_fd = existing.shared_fd
-        self.shared_size = existing.shared_size
-        self.pool = existing.pool
-        self.buffers = existing.buffers^
-        self.buffer_busy = existing.buffer_busy^
-        self.buffer_width = existing.buffer_width
-        self.buffer_height = existing.buffer_height
-        self.frame_callback = existing.frame_callback
-        self.frame_requested_at = existing.frame_requested_at
-        self.pending_mouse_x = existing.pending_mouse_x
-        self.pending_mouse_y = existing.pending_mouse_y
-        self.pending_buttons = existing.pending_buttons^
-        self.pending_button_down = existing.pending_button_down^
-        self.pending_wheel = existing.pending_wheel
-        self.pending_keys = existing.pending_keys^
-        self.pending_key_down = existing.pending_key_down^
-        self.x11 = existing.x11^
-        self.using_x11 = existing.using_x11
-        self.kms = existing.kms^
-        self.using_kms = existing.using_kms
-        self.wants_kms_vulkan = existing.wants_kms_vulkan
-        self.wants_gpu_fullscreen = existing.wants_gpu_fullscreen
-        self.swapchain = existing.swapchain^
-        self.gpu_width = existing.gpu_width
-        self.gpu_height = existing.gpu_height
-        self.window_title = existing.window_title^
-        self.logical_width = existing.logical_width
-        self.logical_height = existing.logical_height
-        self.fractional_scale_manager = existing.fractional_scale_manager
-        self.fractional_scale = existing.fractional_scale
-        self.fractional_scale_num = existing.fractional_scale_num
-        self.preferred_buffer_scale = existing.preferred_buffer_scale
-        self.applied_buffer_scale = existing.applied_buffer_scale
-        self.scale_changed = existing.scale_changed
-        self.decoration_manager = existing.decoration_manager
-        self.toplevel_decoration = existing.toplevel_decoration
-        self.decoration_mode = existing.decoration_mode
-        self.data_device_manager = existing.data_device_manager
-        self.data_device_version = existing.data_device_version
-        self.data_device = existing.data_device
-        self.last_input_serial = existing.last_input_serial
-        self.clipboard_source = existing.clipboard_source
-        self.clipboard_text = existing.clipboard_text^
-        self.clipboard_owned = existing.clipboard_owned
-        self.selection_offer_id = existing.selection_offer_id
-        self.offer_ids = existing.offer_ids^
-        self.offer_mimes = existing.offer_mimes^
-        self.dnd_offer_id = existing.dnd_offer_id
-        self.dnd_serial = existing.dnd_serial
-        self.dnd_x = existing.dnd_x
-        self.dnd_y = existing.dnd_y
-        self.pending_dropped_files = existing.pending_dropped_files^
-        self.xkb_keymap = existing.xkb_keymap^
-        self.pending_text_utf8 = existing.pending_text_utf8^
-        self.evdev = existing.evdev^
-        self.outputs = existing.outputs^
-        self.fullscreen_output = existing.fullscreen_output
-        self.current_output = existing.current_output
-        existing.fd = -1
-        existing.shared_fd = -1
-        existing.shared_size = 0
-        existing.using_x11 = False
-        existing.using_kms = False
-        existing.gpu_width = 0
-        existing.gpu_height = 0
-        existing.toplevel = 0
-        existing.xdg_surface = 0
-        existing.surface = 0
-        existing.pointer = 0
-        existing.keyboard = 0
-        existing.seat = 0
-        existing.wm_base = 0
-        existing.pool = 0
-        existing.viewport = 0
-        existing.fractional_scale = 0
-        existing.toplevel_decoration = 0
-        existing.data_device = 0
-        existing.clipboard_source = 0
-        existing.selection_offer_id = 0
-        existing.dnd_offer_id = 0
+        self.pointer_presence = 0
+        self.repeat_rate = 25
+        self.repeat_delay = 600
+        self.repeat_info_dirty = True
+        self.pending_repeat_key = -1
+        self.pending_repeat_text = ""
+        self.layout_dirty = True
+        self.text_input_manager = 0
+        self.text_input = 0
+        self.ti3 = TextInputV3State()
+        self.text_input_wanted = False
+        self.text_input_rect_x = 0
+        self.text_input_rect_y = 0
+        self.text_input_rect_w = 1
+        self.text_input_rect_h = 1
+        self.recv_buf = List[UInt8](length=16384, fill=0)
+        self.recv_iov = List[UInt8](length=16, fill=0)
+        self.recv_ctrl = List[UInt8](length=272, fill=0)
+        self.recv_msg = List[UInt8](length=56, fill=0)
+        self.recv_pkt = List[UInt8](capacity=256)
 
     def __deinit__(deinit self):
         self.close()
@@ -755,6 +754,11 @@ struct WaylandWindow(WindowBackend):
         self.next_id += 1
         return result
 
+    def _release_ephemeral_id(mut self, id: Int):
+        """Releases a tracked ephemeral proxy ID in `WaylandBridge` so `tracked_proxies` stays bounded."""
+        if id > 0:
+            _ = self.bridge.release_id(id)
+
     def write_all(mut self, mut data: List[UInt8]) -> Bool:
         if self.bridge.active():
             var sent = self.bridge.write_all(Int(data.unsafe_ptr()), len(data))
@@ -764,7 +768,26 @@ struct WaylandWindow(WindowBackend):
         var offset = 0
         while offset < len(data):
             var count = Int(external_call["write", Int64](Int32(self.fd), data.unsafe_ptr().unsafe_offset(offset), Int64(len(data) - offset)))
-            if count <= 0:
+            if count < 0:
+                var err = last_errno()
+                if err == EINTR:
+                    continue
+                if err == 11:  # EAGAIN / EWOULDBLOCK: wait briefly for POLLOUT instead of disconnecting
+                    var pfd = stack_allocation[8, UInt8]()
+                    pfd[unsafe_offset=0] = UInt8(self.fd & 255)
+                    pfd[unsafe_offset=1] = UInt8((self.fd >> 8) & 255)
+                    pfd[unsafe_offset=2] = UInt8((self.fd >> 16) & 255)
+                    pfd[unsafe_offset=3] = UInt8((self.fd >> 24) & 255)
+                    pfd[unsafe_offset=4] = UInt8(4)  # POLLOUT
+                    pfd[unsafe_offset=5] = 0
+                    pfd[unsafe_offset=6] = 0
+                    pfd[unsafe_offset=7] = 0
+                    var pr = external_call["poll", Int32](pfd, UInt64(1), Int32(50))
+                    if pr > 0:
+                        continue
+                self.close_requested = True
+                return False
+            if count == 0:
                 self.close_requested = True
                 return False
             offset += count
@@ -811,8 +834,7 @@ struct WaylandWindow(WindowBackend):
         if count != len(data):
             var error_number = 0
             if count < 0:
-                var errno_pointer = external_call["__errno_location", Pointer[Int32, origin=MutAnyOrigin]]()
-                error_number = Int(errno_pointer[unsafe_offset=0])
+                error_number = Int(libc_errno())
             self.last_error = "sendmsg returned " + String(count) + " errno " + String(error_number) + " for " + String(len(data)) + " bytes"
             self.close_requested = True
             return False
@@ -821,10 +843,25 @@ struct WaylandWindow(WindowBackend):
     def wait_socket(self, timeout_ms: Int) -> Bool:
         if self.bridge.active():
             return self.bridge.wait(timeout_ms)
-        var descriptor = List[UInt8](length=8, fill=0)
-        wl_put32(descriptor, 0, self.fd)
-        wl_put16(descriptor, 4, 1)
-        return external_call["poll", Int32](descriptor.unsafe_ptr(), UInt64(1), Int32(timeout_ms)) > 0
+        var pfd = stack_allocation[8, UInt8]()
+        pfd[unsafe_offset=0] = UInt8(self.fd & 255)
+        pfd[unsafe_offset=1] = UInt8((self.fd >> 8) & 255)
+        pfd[unsafe_offset=2] = UInt8((self.fd >> 16) & 255)
+        pfd[unsafe_offset=3] = UInt8((self.fd >> 24) & 255)
+        pfd[unsafe_offset=4] = UInt8(1)  # POLLIN
+        pfd[unsafe_offset=5] = 0
+        pfd[unsafe_offset=6] = 0
+        pfd[unsafe_offset=7] = 0
+        var deadline = get_time() + Float64(max(0, timeout_ms)) * 0.001
+        while True:
+            var rem_ms = 0 if timeout_ms <= 0 else max(0, Int((deadline - get_time()) * 1000.0 + 0.5))
+            var res = external_call["poll", Int32](pfd, UInt64(1), Int32(rem_ms))
+            if res > 0:
+                return True
+            if res == 0:
+                return False
+            if last_errno() != EINTR or timeout_ms <= 0 or get_time() >= deadline:
+                return False
 
     def connect_socket(mut self) -> Bool:
         # A compositor disconnect must surface as a write error, not kill the game.
@@ -975,10 +1012,13 @@ struct WaylandWindow(WindowBackend):
         if self.fd < 0 or offer_id == 0 or mime.byte_length() == 0:
             return ""
         var pipe_fds = List[Int32](length=2, fill=-1)
-        if external_call["pipe2", Int32](pipe_fds.unsafe_ptr(), Int32(0x80800)) != 0:  # O_NONBLOCK | O_CLOEXEC
-            if external_call["pipe", Int32](pipe_fds.unsafe_ptr()) != 0:
-                return ""
-            _ = external_call["fcntl", Int32](pipe_fds[0], Int32(4), Int32(0x800))
+        comptime if CompilationTarget.is_linux():
+            if external_call["pipe2", Int32](pipe_fds.unsafe_ptr(), Int32(0x80800)) != 0:  # O_NONBLOCK | O_CLOEXEC
+                if external_call["pipe", Int32](pipe_fds.unsafe_ptr()) != 0:
+                    return ""
+                _ = external_call["fcntl", Int32](pipe_fds[0], Int32(4), Int32(0x800))
+        else:
+            return ""
         var read_fd = Int(pipe_fds[0])
         var write_fd = Int(pipe_fds[1])
 
@@ -1033,6 +1073,109 @@ struct WaylandWindow(WindowBackend):
         wl_append32(body, self.seat)
         _ = self.request(self.data_device_manager, 1, body)  # get_data_device
 
+    def ensure_text_input(mut self):
+        """One `zwp_text_input_v3` for the seat, once both globals are bound."""
+        if self.text_input != 0 or self.text_input_manager == 0 or self.seat == 0:
+            return
+        self.text_input = self.allocate_id()
+        var body = List[UInt8]()
+        wl_append32(body, self.text_input)
+        wl_append32(body, self.seat)
+        _ = self.request(self.text_input_manager, TI3_MANAGER_GET_TEXT_INPUT, body)
+
+    def supports_text_input_protocol(self) -> Bool:
+        """The compositor offers `zwp_text_input_v3` (IME composition); False on X11 / KMS."""
+        return (not self.using_x11) and (not self.using_kms) and self.text_input != 0
+
+    def set_text_input(mut self, wanted: Bool, x: Float32 = 0.0, y: Float32 = 0.0, w: Float32 = 1.0, h: Float32 = 1.0):
+        """A text field has keyboard focus (`wanted`) with its caret at `x, y, w, h` in framebuffer
+        pixels: enables the IME for the surface and keeps its candidate window at the caret.
+        Disables it when no field wants text. A no-op without `zwp_text_input_v3`."""
+        self.text_input_wanted = wanted
+        if wanted:
+            self.text_input_rect_x = x if isfinite(x) else Float32(0.0)
+            self.text_input_rect_y = y if isfinite(y) else Float32(0.0)
+            self.text_input_rect_w = w if (isfinite(w) and w > Float32(0.0)) else Float32(1.0)
+            self.text_input_rect_h = h if (isfinite(h) and h > Float32(0.0)) else Float32(1.0)
+        self.sync_text_input()
+
+    def _text_input_surface_rect(self) -> Tuple[Int, Int, Int, Int]:
+        var surface_w = self.viewport_width if self.viewport_width > 0 else self.width
+        var surface_h = self.viewport_height if self.viewport_height > 0 else self.height
+        var target_w: Int
+        var target_h: Int
+        if self.gpu_width > 0 and self.gpu_height > 0:
+            target_w = self.gpu_width
+            target_h = self.gpu_height
+        else:
+            var fb = self.framebuffer_size()
+            target_w = fb[0]
+            target_h = fb[1]
+        return ti3_cursor_rect_from_framebuffer(
+            self.text_input_rect_x, self.text_input_rect_y, self.text_input_rect_w, self.text_input_rect_h,
+            target_w, target_h, surface_w, surface_h,
+        )
+
+    def set_text_input_surrounding(
+        mut self,
+        text: String,
+        cursor_byte: Int,
+        anchor_byte: Int,
+        cause: Int = TI3_CHANGE_CAUSE_OTHER,
+    ):
+        """Updates `zwp_text_input_v3` surrounding text and text change cause for the focused field."""
+        self.ti3.set_surrounding_text(text, cursor_byte, anchor_byte, cause)
+        self.sync_text_input()
+
+    def set_text_input_content_type(mut self, hint: Int, purpose: Int):
+        """Updates semantic `zwp_text_input_v3.set_content_type(hint, purpose)`."""
+        self.ti3.set_content_type(hint, purpose)
+        self.sync_text_input()
+
+    def sync_text_input(mut self):
+        """Sends enable / disable / set_surrounding_text / set_text_change_cause / set_content_type /
+        set_cursor_rectangle + commit when the wanted state changed."""
+        if self.text_input == 0 or self.fd < 0 or self.using_x11 or self.using_kms:
+            return
+        var want = self.text_input_wanted and self.ti3.entered_surface != 0
+        if want:
+            var r = self._text_input_surface_rect()
+            var first = not self.ti3.enabled
+            var rect_dirty = self.ti3.rect_changed(r[0], r[1], r[2], r[3])
+            if not first and not rect_dirty and not self.ti3.surrounding_dirty and not self.ti3.content_type_dirty:
+                return
+            if first:
+                _ = self.empty_request(self.text_input, TI3_REQ_ENABLE)
+                self.ti3.enabled = True
+            if first or self.ti3.surrounding_dirty:
+                var sur_body = ti3_pack_set_surrounding_text(
+                    self.ti3.surrounding_text, self.ti3.surrounding_cursor, self.ti3.surrounding_anchor
+                )
+                _ = self.request(self.text_input, TI3_REQ_SET_SURROUNDING_TEXT, sur_body)
+                var cause_body = ti3_pack_set_text_change_cause(self.ti3.text_change_cause)
+                _ = self.request(self.text_input, TI3_REQ_SET_TEXT_CHANGE_CAUSE, cause_body)
+            if first or self.ti3.content_type_dirty:
+                var ct = ti3_pack_set_content_type(self.ti3.content_hint, self.ti3.content_purpose)
+                _ = self.request(self.text_input, TI3_REQ_SET_CONTENT_TYPE, ct)
+            if first or rect_dirty:
+                var body = List[UInt8]()
+                wl_append32(body, r[0])
+                wl_append32(body, r[1])
+                wl_append32(body, r[2])
+                wl_append32(body, r[3])
+                _ = self.request(self.text_input, TI3_REQ_SET_CURSOR_RECTANGLE, body)
+                self.ti3.note_rect(r[0], r[1], r[2], r[3])
+            _ = self.empty_request(self.text_input, TI3_REQ_COMMIT)
+            self.ti3.commit_count += 1
+            self.ti3.clear_outgoing_dirty()
+        elif self.ti3.enabled:
+            _ = self.empty_request(self.text_input, TI3_REQ_DISABLE)
+            _ = self.empty_request(self.text_input, TI3_REQ_COMMIT)
+            self.ti3.commit_count += 1
+            self.ti3.enabled = False
+            self.ti3.forget_rect()
+            self.ti3.clear_outgoing_dirty()
+
     def receive(mut self):
         if self.bridge.active():
             self.bridge.read_into(self.incoming, self.pending_fds)
@@ -1042,22 +1185,26 @@ struct WaylandWindow(WindowBackend):
             return
         if self.fd < 0:
             return
-        var buffer = List[UInt8](length=16384, fill=0)
-        var iov = List[UInt8](length=16, fill=0)
-        var control = List[UInt8](length=272, fill=0)
-        var msg = List[UInt8](length=56, fill=0)
+        if len(self.recv_buf) < 16384:
+            self.recv_buf.resize(16384, 0)
+        if len(self.recv_iov) < 16:
+            self.recv_iov.resize(16, 0)
+        if len(self.recv_ctrl) < 272:
+            self.recv_ctrl.resize(272, 0)
+        if len(self.recv_msg) < 56:
+            self.recv_msg.resize(56, 0)
         for _ in range(128):
-            for k in range(len(control)):
-                control[k] = 0
-            for k in range(len(msg)):
-                msg[k] = 0
-            wl_put64(iov, 0, UInt64(buffer.unsafe_ptr()))
-            wl_put64(iov, 8, UInt64(len(buffer)))
-            wl_put64(msg, 16, UInt64(iov.unsafe_ptr()))
-            wl_put64(msg, 24, 1)
-            wl_put64(msg, 32, UInt64(control.unsafe_ptr()))
-            wl_put64(msg, 40, UInt64(len(control)))
-            var count = Int(external_call["recvmsg", Int64](Int32(self.fd), msg.unsafe_ptr(), Int32(64)))  # MSG_DONTWAIT
+            for k in range(len(self.recv_ctrl)):
+                self.recv_ctrl[k] = 0
+            for k in range(len(self.recv_msg)):
+                self.recv_msg[k] = 0
+            wl_put64(self.recv_iov, 0, UInt64(self.recv_buf.unsafe_ptr()))
+            wl_put64(self.recv_iov, 8, UInt64(len(self.recv_buf)))
+            wl_put64(self.recv_msg, 16, UInt64(self.recv_iov.unsafe_ptr()))
+            wl_put64(self.recv_msg, 24, 1)
+            wl_put64(self.recv_msg, 32, UInt64(self.recv_ctrl.unsafe_ptr()))
+            wl_put64(self.recv_msg, 40, UInt64(len(self.recv_ctrl)))
+            var count = Int(external_call["recvmsg", Int64](Int32(self.fd), self.recv_msg.unsafe_ptr(), Int32(64)))  # MSG_DONTWAIT
             if count == 0:
                 self.close_requested = True
                 break
@@ -1065,56 +1212,94 @@ struct WaylandWindow(WindowBackend):
                 if last_errno() == EINTR:
                     continue
                 break
-            for index in range(count):
-                self.incoming.append(buffer[index])
+            var old_len = len(self.incoming)
+            self.incoming.resize(old_len + count, 0)
+            _ = external_call["memcpy", Int](
+                Int(self.incoming.unsafe_ptr().unsafe_offset(old_len)),
+                Int(self.recv_buf.unsafe_ptr()),
+                count,
+            )
             var ctrl_len = 0
             for idx in range(8):
-                ctrl_len |= Int(msg[40 + idx]) << (idx * 8)
+                ctrl_len |= Int(self.recv_msg[40 + idx]) << (idx * 8)
             var off = 0
-            while off + 16 <= ctrl_len and off + 16 <= len(control):
+            while off + 16 <= ctrl_len and off + 16 <= len(self.recv_ctrl):
                 var cmsg_len = 0
                 for idx in range(8):
-                    cmsg_len |= Int(control[off + idx]) << (idx * 8)
-                if cmsg_len < 16 or off + cmsg_len > len(control):
+                    cmsg_len |= Int(self.recv_ctrl[off + idx]) << (idx * 8)
+                if cmsg_len < 16 or off + cmsg_len > len(self.recv_ctrl):
                     break
-                if wl_get32(control, off + 8) == 1 and wl_get32(control, off + 12) == 1:  # SOL_SOCKET, SCM_RIGHTS
+                if wl_get32(self.recv_ctrl, off + 8) == 1 and wl_get32(self.recv_ctrl, off + 12) == 1:  # SOL_SOCKET, SCM_RIGHTS
                     var n_fds = (cmsg_len - 16) // 4
                     for idx in range(n_fds):
-                        self.pending_fds.append(wl_get32(control, off + 16 + idx * 4))
+                        self.pending_fds.append(wl_get32(self.recv_ctrl, off + 16 + idx * 4))
                 off += (cmsg_len + 7) & ~7
-            if count < len(buffer) and ctrl_len == 0:
+            if count < len(self.recv_buf) and ctrl_len == 0:
                 break
-        _ = len(buffer)
-        _ = len(iov)
-        _ = len(control)
-        _ = len(msg)
         self.handle_incoming()
 
     def handle_incoming(mut self):
+        var pkt = self.recv_pkt^
+        self.recv_pkt = List[UInt8]()
+        var proto_err = False
         while len(self.incoming) >= 8:
-            var object = wl_get32(self.incoming, 0)
-            var header = wl_get32(self.incoming, 4)
-            var opcode = header & 65535
-            var size = header >> 16
-            if size < 8 or (size & 3) != 0:
-                self.protocol_errors += 1
-                self.last_error = "invalid event header"
-                self.close_requested = True
+            var buf = self.incoming^
+            self.incoming = List[UInt8]()
+            var total = len(buf)
+            var read_pos = 0
+            while read_pos + 8 <= total:
+                var object = wl_get32(buf, read_pos)
+                var header = wl_get32(buf, read_pos + 4)
+                var opcode = header & 65535
+                var size = header >> 16
+                if size < 8 or (size & 3) != 0:
+                    self.protocol_errors += 1
+                    self.last_error = "invalid event header"
+                    self.close_requested = True
+                    proto_err = True
+                    break
+                if read_pos + size > total:
+                    break
+                pkt.resize(size, 0)
+                _ = external_call["memcpy", Int](
+                    Int(pkt.unsafe_ptr()),
+                    Int(buf.unsafe_ptr().unsafe_offset(read_pos)),
+                    size,
+                )
+                read_pos += size
+                self.handle_event(pkt, object, opcode, size)
+            if proto_err:
                 self.incoming.clear()
-                return
-            if len(self.incoming) < size:
                 break
-            var pkt = List[UInt8](length=size, fill=0)
-            for i in range(size):
-                pkt[i] = self.incoming[i]
-            var rem = len(self.incoming) - size
-            if rem == 0:
-                self.incoming.clear()
-            else:
-                for i in range(rem):
-                    self.incoming[i] = self.incoming[size + i]
-                self.incoming.resize(rem, 0)
-            self.handle_event(pkt, object, opcode, size)
+            if read_pos < total:
+                var rem = total - read_pos
+                if len(self.incoming) == 0:
+                    if read_pos > 0:
+                        _ = external_call["memmove", Int](
+                            Int(buf.unsafe_ptr()),
+                            Int(buf.unsafe_ptr().unsafe_offset(read_pos)),
+                            rem,
+                        )
+                    buf.resize(rem, 0)
+                    self.incoming = buf^
+                    break
+                else:
+                    var extra = len(self.incoming)
+                    var merged = List[UInt8](length=rem + extra, fill=0)
+                    _ = external_call["memcpy", Int](
+                        Int(merged.unsafe_ptr()),
+                        Int(buf.unsafe_ptr().unsafe_offset(read_pos)),
+                        rem,
+                    )
+                    _ = external_call["memcpy", Int](
+                        Int(merged.unsafe_ptr().unsafe_offset(rem)),
+                        Int(self.incoming.unsafe_ptr()),
+                        extra,
+                    )
+                    self.incoming = merged^
+            if len(self.incoming) < 8:
+                break
+        self.recv_pkt = pkt^
 
     def handle_event(mut self, pkt: List[UInt8], object: Int, opcode: Int, size: Int):
         if object == 1 and opcode == 0:
@@ -1137,10 +1322,13 @@ struct WaylandWindow(WindowBackend):
                 self.close_requested = True
             return
         if object == 1 and opcode == 1:
-            if size >= 12 and self.feedback_ids:
+            if size >= 12:
                 var id = wl_get32(pkt, 8)
-                if id in self.feedback_ids and id not in self.feedback_free:
-                    self.feedback_free.append(id)
+                if self.feedback_ids and id in self.feedback_ids:
+                    if id not in self.feedback_free:
+                        self.feedback_free.append(id)
+                else:
+                    self._release_ephemeral_id(id)
             return
         if self.feedback_ids and object in self.feedback_ids:
             if opcode == 1 and size >= 36:  # wp_presentation_feedback.presented
@@ -1183,6 +1371,9 @@ struct WaylandWindow(WindowBackend):
                 self.pointer_constraints = self.bind_global(name, interface, 1)
             elif interface == "zwp_relative_pointer_manager_v1" and self.relative_manager == 0:
                 self.relative_manager = self.bind_global(name, interface, 1)
+            elif interface == "wp_cursor_shape_manager_v1" and self.cursor_shape_manager == 0:
+                self.cursor_shape_manager = self.bind_global(name, interface, 1)
+                self.ensure_cursor_shape_device()
             elif interface == "xdg_wm_base" and self.wm_base == 0:
                 self.wm_name = name
                 self.wm_base = self.bind_global(name, interface, 1)
@@ -1191,6 +1382,7 @@ struct WaylandWindow(WindowBackend):
                 self.seat_version = min(version, 5)
                 self.seat = self.bind_global(name, interface, self.seat_version)
                 self.ensure_data_device()
+                self.ensure_text_input()
             elif interface == "wp_fractional_scale_manager_v1" and self.fractional_scale_manager == 0:
                 self.fractional_scale_manager = self.bind_global(name, interface, 1)
             elif interface == "zxdg_decoration_manager_v1" and self.decoration_manager == 0:
@@ -1199,6 +1391,9 @@ struct WaylandWindow(WindowBackend):
                 self.data_device_version = min(version, 3)
                 self.data_device_manager = self.bind_global(name, interface, self.data_device_version)
                 self.ensure_data_device()
+            elif interface == "zwp_text_input_manager_v3" and self.text_input_manager == 0:
+                self.text_input_manager = self.bind_global(name, interface, 1)
+                self.ensure_text_input()
             elif interface == "wl_output":
                 var info = WaylandOutputInfo()
                 info.global_name = name
@@ -1276,6 +1471,11 @@ struct WaylandWindow(WindowBackend):
         if object == self.toplevel and opcode == 1:
             self.close_requested = True
             return
+        if object == self.text_input and self.text_input != 0:
+            self.ti3.handle_event(pkt, opcode, size)
+            if opcode == 0:  # enter: a field may already want text
+                self.sync_text_input()
+            return
         if object == self.seat and opcode == 0:
             self.seat_capabilities = wl_get32(pkt, 8)
             self.create_input_devices()
@@ -1295,11 +1495,20 @@ struct WaylandWindow(WindowBackend):
             if opcode == 0 and size >= 16:
                 self.pointer_enter_serial = wl_get32(pkt, 8)
                 self.last_input_serial = self.pointer_enter_serial
+                if size >= 24:  # enter(serial, surface, x, y): a position, not a motion
+                    self.pending_mouse_x = wl_fixed(wl_gets32(pkt, 16))
+                    self.pending_mouse_y = wl_fixed(wl_gets32(pkt, 20))
+                self.pointer_presence = 1
                 if self.pointer_locked:
                     self.hide_cursor()
+                else:
+                    _ = self.restore_cursor()
             elif opcode == 1:
                 self.pending_buttons.append(RELEASE_HELD)
                 self.pending_button_down.append(False)
+                self.pending_mouse_x = -1
+                self.pending_mouse_y = -1
+                self.pointer_presence = 2
             elif opcode == 2 and size >= 20:
                 self.pending_mouse_x = wl_fixed(wl_gets32(pkt, 12))
                 self.pending_mouse_y = wl_fixed(wl_gets32(pkt, 16))
@@ -1333,8 +1542,10 @@ struct WaylandWindow(WindowBackend):
                             bytes.append(b)
                         _ = external_call["munmap", Int32](mapped, Int64(ksz))
                         _ = self.xkb_keymap.parse(String(unsafe_from_utf8=bytes))
+                        self.layout_dirty = True
                 elif fmt == 0:
                     self.xkb_keymap.reset_us_fallback()
+                    self.layout_dirty = True
                 if kfd >= 0:
                     close_fd(kfd)
             elif opcode == 1:
@@ -1343,6 +1554,7 @@ struct WaylandWindow(WindowBackend):
                 self.focused = True
             elif opcode == 2:
                 self.focused = False
+                self.xkb_keymap.reset_compose()
                 self.pending_keys.append(RELEASE_HELD)
                 self.pending_key_down.append(False)
             elif opcode == 3 and size >= 24:
@@ -1353,17 +1565,27 @@ struct WaylandWindow(WindowBackend):
                 if key >= 0:
                     self.pending_keys.append(key)
                     self.pending_key_down.append(is_pressed)
-                if is_pressed:
-                    var utf8 = self.xkb_keymap.translate_key_to_utf8(evdev_code)
+                if is_pressed and not (self.ti3.enabled and self.ti3.preedit.byte_length() > 0):
+                    var utf8 = self.xkb_keymap.translate_key_composed(evdev_code)
                     if utf8.byte_length() > 0:
                         self.pending_text_utf8 += utf8
+                    if key >= 0:
+                        self.pending_repeat_key = key
+                        self.pending_repeat_text = utf8
             elif opcode == 4 and size >= 28:  # modifiers(serial, depressed, latched, locked, group)
+                var group_before = self.xkb_keymap.active_group
                 self.xkb_keymap.set_modifiers(
                     wl_get32(pkt, 12),
                     wl_get32(pkt, 16),
                     wl_get32(pkt, 20),
                     wl_get32(pkt, 24),
                 )
+                if self.xkb_keymap.active_group != group_before:
+                    self.layout_dirty = True
+            elif opcode == 5 and size >= 16:  # repeat_info(rate, delay), wl_seat v4+
+                self.repeat_rate = max(0, wl_gets32(pkt, 8))
+                self.repeat_delay = max(0, wl_gets32(pkt, 12))
+                self.repeat_info_dirty = True
             return
         if object == self.data_device and self.data_device != 0:
             if opcode == 0 and size >= 12:  # data_offer(new_id)
@@ -1457,6 +1679,7 @@ struct WaylandWindow(WindowBackend):
                     self.buffer_releases += 1
             return
         if object == self.frame_callback and opcode == 0:
+            self._release_ephemeral_id(object)
             self.frame_callback = 0
             return
         # Only awaited syncs are kept. Frame callbacks replaced before they fired, which
@@ -1466,6 +1689,7 @@ struct WaylandWindow(WindowBackend):
                 if self.awaiting_syncs[index] == object:
                     _ = self.awaiting_syncs.pop(index)
                     self.done_callbacks.append(object)
+                    self._release_ephemeral_id(object)
                     return
 
     def create_input_devices(mut self):
@@ -1476,6 +1700,7 @@ struct WaylandWindow(WindowBackend):
             var body = List[UInt8]()
             wl_append32(body, self.pointer)
             _ = self.request(self.seat, 0, body)
+            self.ensure_cursor_shape_device()
         if (self.seat_capabilities & 2) != 0 and self.keyboard == 0:
             self.keyboard = self.allocate_id()
             if self.bridge.active():
@@ -1685,6 +1910,9 @@ struct WaylandWindow(WindowBackend):
             prefer_hdr10=prefer_hdr10,
         )
         if self.swapchain.swapchain != 0:
+            # Vulkan swapchain now owns Wayland surface pacing; clear any prior SHM frame callback so
+            # `wait_for_frame()` never stalls waiting on an unissued SHM commit.
+            self.frame_callback = 0
             self.gpu_width = self.swapchain.width
             self.gpu_height = self.swapchain.height
             self.fit_swapchain_to_window()
@@ -1715,7 +1943,11 @@ struct WaylandWindow(WindowBackend):
 
     def presents_on_gpu(self) -> Bool:
         """True once a Vulkan swapchain owns presentation on KMS, Wayland, or X11 (present() is then a no-op)."""
-        return (self.using_kms and self.kms.for_vulkan and len(self.kms.fb_ids) == 0) or self.swapchain.vk_swapchain != 0
+        return (
+            (self.using_kms and self.kms.for_vulkan and len(self.kms.fb_ids) == 0)
+            or (self.using_x11 and self.x11.gpu_swapchain != 0)
+            or self.swapchain.vk_swapchain != 0
+        )
 
     def start_kms(mut self, width: Int, height: Int) -> Bool:
         """Draw straight to the display through DRM/KMS (platform/kms.mojo)."""
@@ -1732,14 +1964,25 @@ struct WaylandWindow(WindowBackend):
 
     def wait_for_frame(mut self, max_wait_ms: Int = 20):
         """Paces the render loop against a pending `wl_surface.frame` callback via `poll()`
-        so fast GPU renderers never busy-spin or discard frames between compositor VSyncs."""
+        so fast GPU renderers never busy-spin or discard frames between compositor VSyncs.
+        When a Vulkan swapchain owns GPU presentation (`presents_on_gpu()`), drains pending
+        Wayland events without blocking on SHM frame callbacks (Vulkan WSI paces presentation)."""
         if self.using_kms:
             self.kms.wait_for_frame(max_wait_ms)
+            return
+        if self.presents_on_gpu():
+            if not self.using_x11 and self.fd >= 0:
+                self.receive()
+            self.frame_callback = 0
             return
         if self.using_x11 or self.fd < 0 or self.frame_callback == 0 or max_wait_ms <= 0:
             return
         self.receive()
         if self.frame_callback == 0 or self.close_requested:
+            return
+        if get_time() - self.frame_requested_at >= 0.25:
+            # Compositor withheld callback (e.g. minimized/occluded surface); avoid stalling every frame.
+            self.frame_callback = 0
             return
         var deadline = get_time() + Float64(max_wait_ms) * 0.001
         while self.frame_callback != 0 and not self.close_requested:
@@ -1755,6 +1998,7 @@ struct WaylandWindow(WindowBackend):
         if self.using_kms:
             self.kms.poll(input)
             self.close_requested = self.kms.close_requested
+            input.tick_key_repeat(get_time())  # evdev repeats (value 2) are dropped; synthesize them
             return
         if self.using_x11:
             self.x11.poll(input)
@@ -1770,24 +2014,17 @@ struct WaylandWindow(WindowBackend):
         self.receive()
         if self.gpu_width > 0:
             self.fit_swapchain_to_window()
+        if self.pointer_presence == 2 and self.pending_mouse_x < 0:
+            input.pointer_left()
         if self.pending_mouse_x >= 0 and self.pending_mouse_y >= 0:
-            var mx = self.pending_mouse_x
-            var my = self.pending_mouse_y
-            # Pointer positions are surface-local: the viewport's size once one is set.
-            var surface_w = self.viewport_width if self.viewport_width > 0 else self.width
-            var surface_h = self.viewport_height if self.viewport_height > 0 else self.height
-            if surface_w > 0 and surface_w != self.logical_width:
-                mx = mx * Float32(self.logical_width) / Float32(surface_w)
-            if surface_h > 0 and surface_h != self.logical_height:
-                my = my * Float32(self.logical_height) / Float32(surface_h)
-            if not self.pointer_locked:
-                input.move_mouse(mx, my)
+            var mapped = self.map_pointer(self.pending_mouse_x, self.pending_mouse_y)
+            if self.pointer_presence == 1 or self.pointer_locked:
+                input.pointer_entered(mapped[0], mapped[1])
             else:
-                input.last_mouse_x = mx
-                input.last_mouse_y = my
-                input.has_mouse_position = True
+                input.move_mouse(mapped[0], mapped[1])
             self.pending_mouse_x = -1
             self.pending_mouse_y = -1
+        self.pointer_presence = 0
         for index in range(len(self.pending_buttons)):
             if self.pending_buttons[index] == RELEASE_HELD:
                 for button in range(MOUSE_BUTTONS):
@@ -1802,6 +2039,12 @@ struct WaylandWindow(WindowBackend):
         self.pending_relative_y = 0
         input.wheel += self.pending_wheel
         self.pending_wheel = 0
+        if self.layout_dirty:
+            self.layout_dirty = False
+            input.set_layout_key_map(wayland_layout_key_map(self.xkb_keymap))
+        if self.repeat_info_dirty:
+            self.repeat_info_dirty = False
+            input.set_repeat_info(self.repeat_rate, self.repeat_delay)
         for index in range(len(self.pending_keys)):
             if self.pending_keys[index] == RELEASE_HELD:
                 input.release_held()  # package 3.15: past the key map and any toggle latch
@@ -1812,17 +2055,63 @@ struct WaylandWindow(WindowBackend):
         if self.pending_text_utf8.byte_length() > 0:
             input.push_text_utf8(self.pending_text_utf8)
             self.pending_text_utf8 = ""
+        if self.pending_repeat_key >= 0:
+            input.set_repeat_text(self.pending_repeat_key, self.pending_repeat_text)
+            self.pending_repeat_key = -1
+            self.pending_repeat_text = ""
+        # Wayland leaves key repeat to the client (`wl_keyboard.repeat_info`).
+        input.tick_key_repeat(get_time())
         for p in self.pending_dropped_files:
             input.push_dropped_file(p)
         self.pending_dropped_files.clear()
+        if self.ti3.has_output():
+            self.ti3.flush_into(input)
+
+    def map_pointer(self, surface_x: Float32, surface_y: Float32) -> Tuple[Float32, Float32]:
+        """Surface-local pointer coordinates (compositor logical pixels over the surface, or over the
+        viewport destination once one is set) in the pixels the app draws: the attached swapchain's
+        size when a zero-copy swapchain is stretched over the window, else `framebuffer_size()`,
+        which is what `WindowStateResource.width/height` and every renderer resize use."""
+        var surface_w = self.viewport_width if self.viewport_width > 0 else self.width
+        var surface_h = self.viewport_height if self.viewport_height > 0 else self.height
+        var target_w: Int
+        var target_h: Int
+        if self.gpu_width > 0 and self.gpu_height > 0:
+            target_w = self.gpu_width
+            target_h = self.gpu_height
+        else:
+            var fb = self.framebuffer_size()
+            target_w = fb[0]
+            target_h = fb[1]
+        var mx = surface_x
+        var my = surface_y
+        if surface_w > 0 and surface_w != target_w:
+            mx = mx * Float32(target_w) / Float32(surface_w)
+        if surface_h > 0 and surface_h != target_h:
+            my = my * Float32(target_h) / Float32(surface_h)
+        return (mx, my)
+
+    def wait_events(mut self, timeout_ms: Int) -> Bool:
+        """Blocks up to `timeout_ms` for window input (or any compositor event), for throttling an
+        unfocused or hidden window without a busy loop. True when something arrived."""
+        if timeout_ms <= 0:
+            return False
+        if self.using_x11:
+            return self.x11.wait_io(1, timeout_ms)
+        if self.using_kms or self.fd < 0:
+            _ = external_call["usleep", Int32](UInt32(min(timeout_ms, 1000) * 1000))
+            return False
+        return self.wait_socket(timeout_ms)
 
     def destroy_shared(mut self):
         for buffer in self.buffers:
             _ = self.empty_request(buffer, 0)
+            self._release_ephemeral_id(buffer)
         self.buffers.clear()
         self.buffer_busy.clear()
         if self.pool > 0:
             _ = self.empty_request(self.pool, 1)
+            self._release_ephemeral_id(self.pool)
             self.pool = 0
         close_fd(self.shared_fd)
         self.shared_fd = -1
@@ -1832,8 +2121,12 @@ struct WaylandWindow(WindowBackend):
 
     def create_shared(mut self, width: Int, height: Int) -> Bool:
         self.destroy_shared()
-        var name = "flint-framebuffer"
-        self.shared_fd = Int(external_call["memfd_create", Int32](name.as_c_string_span(), UInt32(1)))
+        comptime if CompilationTarget.is_linux():
+            var name = "flint-framebuffer"
+            self.shared_fd = Int(external_call["memfd_create", Int32](name.as_c_string_span(), UInt32(1)))
+        else:
+            self.last_error = "Wayland shared buffers require Linux"
+            return False
         if self.shared_fd < 0:
             self.last_error = "memfd_create failed"
             return False
@@ -1852,7 +2145,8 @@ struct WaylandWindow(WindowBackend):
         for index in range(len(body)):
             data[8 + index] = body[index]
         if not self.send_with_fd(data, self.shared_fd):
-            self.last_error = "shared-memory pool request failed: " + self.last_error
+            var updated_last_error = "shared-memory pool request failed: " + self.last_error
+            self.last_error = updated_last_error^
             return False
         var frame_size = width * height * 4
         for index in range(2):
@@ -1890,7 +2184,7 @@ struct WaylandWindow(WindowBackend):
             var idx = 0
             while idx + 8 <= n_px:
                 var p_addr = base_addr + idx * 4
-                var v = Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=p_addr).unsafe_load[width=8, alignment=4]()
+                var v = Pointer[UInt32, ImmAnyOrigin](unsafe_from_address=p_addr).unsafe_load[width=8, alignment=4]()
                 Pointer[UInt32, MutAnyOrigin](unsafe_from_address=p_addr).unsafe_store[alignment=4](v | alpha_v)
                 idx += 8
             while idx < n_px:
@@ -1940,18 +2234,21 @@ struct WaylandWindow(WindowBackend):
         var tgt_h = source_height
         if self.viewporter == 0:
             var fb = self.framebuffer_size()
-            tgt_w = fb[0]
-            tgt_h = fb[1]
             var target_bscale = max(1, self.preferred_buffer_scale)
+            tgt_w = max(target_bscale, ((fb[0] + target_bscale - 1) // target_bscale) * target_bscale)
+            tgt_h = max(target_bscale, ((fb[1] + target_bscale - 1) // target_bscale) * target_bscale)
             if self.applied_buffer_scale != target_bscale:
                 var bs_body = List[UInt8]()
                 wl_append32(bs_body, target_bscale)
                 _ = self.request(self.surface, 8, bs_body)  # wl_surface.set_buffer_scale
                 self.applied_buffer_scale = target_bscale
+        else:
+            self.set_viewport_destination(self.width, self.height)
         if self.shared_fd < 0 or self.buffer_width != tgt_w or self.buffer_height != tgt_h:
             if not self.create_shared(tgt_w, tgt_h):
                 self.protocol_errors += 1
-                self.last_error = "shared-memory allocation failed: " + self.last_error
+                var updated_last_error = "shared-memory allocation failed: " + self.last_error
+                self.last_error = updated_last_error^
                 return
         var selected = -1
         for index in range(len(self.buffer_busy)):
@@ -1984,7 +2281,7 @@ struct WaylandWindow(WindowBackend):
         self.set_viewport_destination(self.width, self.height)
 
     def set_viewport_destination(mut self, width: Int, height: Int):
-        """wp_viewport.set_destination: the surface's size on screen, whatever its buffers'
+        """`wp_viewport.set_destination`: the surface's size on screen, whatever its buffers'
         size (the compositor scales them on the GPU). Applies at the surface's next commit."""
         if self.viewporter == 0 or width <= 0 or height <= 0:
             return
@@ -2039,6 +2336,8 @@ struct WaylandWindow(WindowBackend):
         wl_append32(body, self.width)
         wl_append32(body, self.height)
         _ = self.request(self.surface, 2, body)
+        if self.frame_callback > 0:
+            self._release_ephemeral_id(self.frame_callback)
         self.frame_callback = self.allocate_id()
         self.frame_requested_at = get_time()
         body = List[UInt8]()
@@ -2078,9 +2377,44 @@ struct WaylandWindow(WindowBackend):
         if not self.request(params, 3, body):  # create_immed
             return -1
         _ = self.empty_request(params, 0)
+        self._release_ephemeral_id(params)
         self.buffers.append(buffer)
         self.buffer_busy.append(False)
         return len(self.buffers) - 1
+
+    def ensure_cursor_shape_device(mut self):
+        """Creates a `wp_cursor_shape_device_v1` for `self.pointer` when `wp_cursor_shape_manager_v1` is bound."""
+        if self.fd < 0 or self.cursor_shape_manager == 0 or self.pointer == 0 or self.cursor_shape_device != 0:
+            return
+        self.cursor_shape_device = self.allocate_id()
+        var body = List[UInt8]()
+        wl_append32(body, self.cursor_shape_device)
+        wl_append32(body, self.pointer)
+        _ = self.request(self.cursor_shape_manager, 1, body)  # get_pointer(id, pointer)
+
+    def set_cursor_shape(mut self, shape: Int = CURSOR_SHAPE_DEFAULT) -> Bool:
+        """Sets the pointer cursor shape via `wp_cursor_shape_device_v1.set_shape(serial, shape)`."""
+        self.current_cursor_shape = shape if shape > 0 else CURSOR_SHAPE_DEFAULT
+        if self.using_kms:
+            self.kms.cursor_visible = True
+            self.cursor_restore_count += 1
+            return True
+        if self.fd < 0 or self.pointer == 0:
+            return False
+        self.ensure_cursor_shape_device()
+        if self.cursor_shape_device == 0 or self.pointer_enter_serial == 0:
+            return False
+        var body = List[UInt8]()
+        wl_append32(body, self.pointer_enter_serial)
+        wl_append32(body, self.current_cursor_shape)
+        var ok = self.request(self.cursor_shape_device, 1, body)  # set_shape(serial, shape)
+        if ok:
+            self.cursor_restore_count += 1
+        return ok
+
+    def restore_cursor(mut self) -> Bool:
+        """Restores the visible cursor after unlocking pointer lock (via `wp_cursor_shape_manager_v1`)."""
+        return self.set_cursor_shape(self.current_cursor_shape)
 
     def set_pointer_lock(mut self, active: Bool):
         """Hold the cursor still and read relative motion while active.
@@ -2090,6 +2424,9 @@ struct WaylandWindow(WindowBackend):
         """
         if self.using_kms:
             self.kms.set_pointer_lock(active)
+            if not active:
+                self.kms.cursor_visible = True
+                self.cursor_restore_count += 1
             self.pointer_locked = active
             return
         if self.fd < 0 or self.pointer == 0 or self.surface == 0 or self.pointer_constraints == 0 or self.relative_manager == 0:
@@ -2112,9 +2449,12 @@ struct WaylandWindow(WindowBackend):
             self.pointer_locked = True
             self.hide_cursor()
         elif not active and self.locked_pointer != 0:
-            _ = self.empty_request(self.locked_pointer, 0)
+            var old_locked = self.locked_pointer
+            _ = self.empty_request(old_locked, 0)
+            self._release_ephemeral_id(old_locked)
             self.locked_pointer = 0
             self.pointer_locked = False
+            _ = self.restore_cursor()
 
     def hide_cursor(mut self):
         if self.using_kms:
@@ -2254,7 +2594,9 @@ struct WaylandWindow(WindowBackend):
         if self.fd < 0 or self.data_device_manager == 0 or self.data_device == 0:
             return
         if self.clipboard_source != 0:
-            _ = self.empty_request(self.clipboard_source, 1)  # destroy old source
+            var old_src = self.clipboard_source
+            _ = self.empty_request(old_src, 1)  # destroy old source
+            self._release_ephemeral_id(old_src)
             self.clipboard_source = 0
         self.clipboard_source = self.allocate_id()
         if self.bridge.active():
@@ -2335,6 +2677,10 @@ struct WaylandWindow(WindowBackend):
         self.using_x11 = False
         self.destroy_shared()
         if self.fd >= 0:
+            if self.text_input > 0:
+                _ = self.empty_request(self.text_input, TI3_REQ_DESTROY)
+            if self.text_input_manager > 0:
+                _ = self.empty_request(self.text_input_manager, 0)
             if self.toplevel_decoration > 0:
                 _ = self.empty_request(self.toplevel_decoration, 0)
             if self.fractional_scale > 0:
@@ -2353,6 +2699,10 @@ struct WaylandWindow(WindowBackend):
                 _ = self.empty_request(self.xdg_surface, 0)
             if self.surface > 0:
                 _ = self.empty_request(self.surface, 0)
+            if self.cursor_shape_device > 0:
+                _ = self.empty_request(self.cursor_shape_device, 0)
+            if self.cursor_shape_manager > 0:
+                _ = self.empty_request(self.cursor_shape_manager, 0)
             if self.pointer > 0:
                 _ = self.empty_request(self.pointer, 1)
             if self.keyboard > 0:
@@ -2381,6 +2731,9 @@ struct WaylandWindow(WindowBackend):
         self.viewport_height = 0
         self.fractional_scale = 0
         self.toplevel_decoration = 0
+        self.text_input = 0
+        self.text_input_manager = 0
+        self.ti3 = TextInputV3State()
         self.data_device = 0
         self.clipboard_source = 0
         self.clipboard_owned = False
@@ -2391,7 +2744,14 @@ struct WaylandWindow(WindowBackend):
         self.toplevel = 0
         self.xdg_surface = 0
         self.surface = 0
+        self.cursor_shape_device = 0
+        self.cursor_shape_manager = 0
         self.pointer = 0
         self.keyboard = 0
         self.seat = 0
         self.wm_base = 0
+
+    def poll_lifecycle_event(mut self) -> LifecycleEvent:
+        if self.using_kms:
+            return self.kms.poll_lifecycle_event()
+        return LifecycleEvent()

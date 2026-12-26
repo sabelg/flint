@@ -1,0 +1,27 @@
+<!doctype html><meta charset="utf-8"><title>Mojo direct wasm32 ABI probe</title>
+<script>
+async function start() {
+  const {instance}=await WebAssembly.instantiateStreaming(fetch("probe.wasm"),{});
+  const ex=instance.exports, addr=Number(ex.__heap_base.value);
+  ex.memory.grow(1);
+  const view=new DataView(ex.memory.buffer);
+  if(ex.scale(-7,5)!==-32 || ex.pointer_size()!==4 || ex.packet_size()!==40 ||
+     ex.packet_alignment()!==8 || ex.items_offset()!==8) throw Error("Unexpected target layout");
+  view.setInt32(addr,37,true);
+  view.setUint8(addr+8,2);
+  view.setBigInt64(addr+32,1n<<40n,true);
+  if (ex.update_packet(addr,3n)!==addr || view.getBigInt64(addr+32,true)!==(1n<<40n)+42n)
+    throw Error("Pointer or i64 round trip failed");
+  let trapped=false;
+  try { ex.update_packet(ex.memory.buffer.byteLength,0n); }
+  catch (error) { trapped=error instanceof WebAssembly.RuntimeError; }
+  if (!trapped || ex.update_packet(0,0n)!==0) throw Error("Invalid pointer checks");
+  let checkedBoundsTrap=false;
+  try { ex.checked_item(2); }
+  catch (error) { checkedBoundsTrap=error instanceof WebAssembly.RuntimeError; }
+  if (!checkedBoundsTrap || ex.checked_item(1)!==23) throw Error("Mojo Array bounds check failed");
+  return {checkedBoundsTrap,trapped,browser:navigator.userAgent,scalar:ex.scale(-7,5),pointerBytes:ex.pointer_size(),
+    packetBytes:ex.packet_size(),alignment:ex.packet_alignment(),itemsOffset:ex.items_offset(),
+    result:view.getBigInt64(addr+32,true).toString()};
+}
+</script>

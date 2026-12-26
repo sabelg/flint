@@ -10,9 +10,11 @@ Implements:
 """
 from std.math import floor, isfinite, max, min, sqrt
 from std.memory import bitcast
+from flint.core.detsort import MinHeap, f64_to_sortable_u64
 from flint.core.math import Vec3
 from flint.assets.model import NativeMesh
 from flint.assets.bc_compress import f32_to_uf16_bits
+from flint.render.sota_perf_sort import sota_stable_order
 
 comptime MESHLET_MAX_VERTS: Int = 64
 comptime MESHLET_MAX_TRIS: Int = 124
@@ -230,16 +232,245 @@ def optimize_vertex_cache_forsyth(indices: List[Int], vertex_count: Int, cache_s
 
 
 # ============================================================================
-# 2. Spatial SAH / Morton-Axis Triangle Clustering for Tight Meshlet Bounds
+# 2. Canonical Morton-Seeded Adjacency Clusterizer (`<=64v / <=124t`)
 # ============================================================================
 
-def _spatial_sort_triangles_sah(mesh: NativeMesh, in_indices: List[Int]) -> List[Int]:
-    """Spatially orders triangles via 30-bit 3D Morton (`Z-order`) centroids + SAH bucket grouping
-    before intra-cluster Forsyth cache ordering so meshlets have minimal bounding-sphere radii."""
+@always_inline
+def _ml_pos(mesh: NativeMesh, v: Int) -> Vec3:
+    return Vec3(mesh.positions[v * 3], mesh.positions[v * 3 + 1], mesh.positions[v * 3 + 2])
+
+
+@always_inline
+def _ml_part1by2(x_in: Int) -> Int:
+    var x = max(0, min(1023, x_in))
+    x = (x | (x << 16)) & 0x030000FF
+    x = (x | (x << 8)) & 0x0300F00F
+    x = (x | (x << 4)) & 0x030C30C3
+    x = (x | (x << 2)) & 0x09249249
+    return x
+
+
+def _ml_morton_keys(points: List[Vec3]) -> List[Int]:
+    var keys = List[Int](capacity=len(points))
+    if len(points) == 0:
+        return keys^
+    var lo = points[0]
+    var hi = points[0]
+    for p in points:
+        lo = Vec3(min(lo.x, p.x), min(lo.y, p.y), min(lo.z, p.z))
+        hi = Vec3(max(hi.x, p.x), max(hi.y, p.y), max(hi.z, p.z))
+    var ext = max(Float32(1e-6), max(hi.x - lo.x, max(hi.y - lo.y, hi.z - lo.z)))
+    var s = Float32(1023.0) / ext
+    for p in points:
+        var qx = Int((p.x - lo.x) * s)
+        var qy = Int((p.y - lo.y) * s)
+        var qz = Int((p.z - lo.z) * s)
+        keys.append(_ml_part1by2(qx) | (_ml_part1by2(qy) << 1) | (_ml_part1by2(qz) << 2))
+    return keys^
+
+
+@always_inline
+def _ml_edge_key(a: Int, b: Int, n: Int) -> Int:
+    return min(a, b) * n + max(a, b)
+
+
+def weld_positions(mesh: NativeMesh) -> Tuple[List[Int], Int]:
+    """Topology id per wedge: wedges with bit-identical positions share an id."""
+    var n = mesh.vertex_count()
+    var keys = List[Int](capacity=n)
+    for v in range(n):
+        var bx = Int(bitcast[DType.uint32](mesh.positions[v * 3]))
+        var by = Int(bitcast[DType.uint32](mesh.positions[v * 3 + 1]))
+        var bz = Int(bitcast[DType.uint32](mesh.positions[v * 3 + 2]))
+        var h = (bx * 73856093) ^ (by * 19349663) ^ (bz * 83492791)
+        keys.append(h & 0x3FFFFFFFFFFFFFFF)
+    var order = sota_stable_order(keys)
+    var pid = List[Int](length=n, fill=-1)
+    var next_id = 0
+    var i = 0
+    while i < n:
+        var j = i
+        while j < n and keys[order[j]] == keys[order[i]]:
+            j += 1
+        for a in range(i, j):
+            var va = order[a]
+            if pid[va] >= 0:
+                continue
+            pid[va] = next_id
+            for b in range(a + 1, j):
+                var vb = order[b]
+                if (
+                    pid[vb] < 0
+                    and mesh.positions[va * 3] == mesh.positions[vb * 3]
+                    and mesh.positions[va * 3 + 1] == mesh.positions[vb * 3 + 1]
+                    and mesh.positions[va * 3 + 2] == mesh.positions[vb * 3 + 2]
+                ):
+                    pid[vb] = next_id
+            next_id += 1
+        i = j
+    return (pid^, next_id)
+
+
+def clusterize_triangles(
+    mesh: NativeMesh,
+    pid: List[Int],
+    n_pid: Int,
+    tris: List[Int],
+    mut vstamp: List[Int],
+    mut stamp_base: Int,
+) -> List[List[Int]]:
+    """Single canonical Morton-seeded adjacency-driven `<=64v / <=124t` clusterizer shared by
+    `sota_geometry_cluster_dag`, `AaaGeometryPool`, `PackedMeshletBuffer`, and `virtual_mesh_pack`."""
+    var out = List[List[Int]]()
+    var nt = len(tris) // 3
+    if nt == 0:
+        return out^
+    var ekeys = List[Int](capacity=nt * 3)
+    for t in range(nt):
+        for k in range(3):
+            var a = pid[tris[t * 3 + k]]
+            var b = pid[tris[t * 3 + (k + 1) % 3]]
+            ekeys.append(_ml_edge_key(a, b, n_pid))
+    var eorder = sota_stable_order(ekeys)
+    var adj_cnt = List[Int](length=nt + 1, fill=0)
+    var i = 0
+    var ne = len(ekeys)
+    # Bound non-manifold edge clique fan-out: full clique for manifold/low-valence edges (<= 8),
+    # linear chain for stacked/degenerate non-manifold edges (> 8) so adjacency stays strictly O(N).
+    while i < ne:
+        var j = i
+        while j < ne and ekeys[eorder[j]] == ekeys[eorder[i]]:
+            j += 1
+        var run_len = j - i
+        if run_len >= 2:
+            if run_len <= 8:
+                for a in range(i, j):
+                    adj_cnt[eorder[a] // 3] += run_len - 1
+            else:
+                for a in range(i, j):
+                    var ta = eorder[a] // 3
+                    if a > i:
+                        adj_cnt[ta] += 1
+                    if a + 1 < j:
+                        adj_cnt[ta] += 1
+        i = j
+    var adj_off = List[Int](length=nt + 1, fill=0)
+    for t in range(nt):
+        adj_off[t + 1] = adj_off[t] + adj_cnt[t]
+    var adj = List[Int](length=adj_off[nt], fill=0)
+    var fillp = adj_off.copy()
+    i = 0
+    while i < ne:
+        var j = i
+        while j < ne and ekeys[eorder[j]] == ekeys[eorder[i]]:
+            j += 1
+        var run_len = j - i
+        if run_len >= 2:
+            if run_len <= 8:
+                for a in range(i, j):
+                    var ta = eorder[a] // 3
+                    for b in range(i, j):
+                        if a != b:
+                            adj[fillp[ta]] = eorder[b] // 3
+                            fillp[ta] += 1
+            else:
+                for a in range(i, j):
+                    var ta = eorder[a] // 3
+                    if a > i:
+                        adj[fillp[ta]] = eorder[a - 1] // 3
+                        fillp[ta] += 1
+                    if a + 1 < j:
+                        adj[fillp[ta]] = eorder[a + 1] // 3
+                        fillp[ta] += 1
+        i = j
+
+    var cents = List[Vec3](capacity=nt)
+    for t in range(nt):
+        cents.append(
+            (_ml_pos(mesh, tris[t * 3]) + _ml_pos(mesh, tris[t * 3 + 1]) + _ml_pos(mesh, tris[t * 3 + 2]))
+            * Float32(1.0 / 3.0)
+        )
+    var morder = sota_stable_order(_ml_morton_keys(cents))
+    var assigned = List[Bool](length=nt, fill=False)
+    var fstamp = List[Int](length=nt, fill=0)
+    var cursor = 0
+    var frontier = List[Int]()
+    while True:
+        while cursor < nt and assigned[morder[cursor]]:
+            cursor += 1
+        if cursor >= nt:
+            break
+        stamp_base += 1
+        var cid = stamp_base
+        var ctris = List[Int]()
+        var nverts = 0
+        var csum = Vec3()
+        frontier.clear()
+        var seed = morder[cursor]
+        frontier.append(seed)
+        fstamp[seed] = cid
+        while len(ctris) // 3 < MESHLET_MAX_TRIS:
+            var best = -1
+            var best_new = 4
+            var best_d = Float32(1e30)
+            var cc = csum * (Float32(1.0) / Float32(max(1, len(ctris) // 3)))
+            var w = 0
+            for fi in range(len(frontier)):
+                var t = frontier[fi]
+                if assigned[t]:
+                    continue
+                frontier[w] = t
+                w += 1
+                var nn = 0
+                for k in range(3):
+                    var v = tris[t * 3 + k]
+                    if vstamp[v] != cid:
+                        nn += 1
+                var d = (cents[t] - cc).length_squared() if len(ctris) > 0 else Float32(0.0)
+                if nn < best_new or (nn == best_new and d < best_d):
+                    best = t
+                    best_new = nn
+                    best_d = d
+            while len(frontier) > w:
+                _ = frontier.pop()
+            if best < 0:
+                if len(ctris) // 3 >= MESHLET_MAX_TRIS // 2:
+                    break
+                var c2 = cursor
+                while c2 < nt and assigned[morder[c2]]:
+                    c2 += 1
+                if c2 >= nt:
+                    break
+                best = morder[c2]
+                best_new = 0
+                for k in range(3):
+                    if vstamp[tris[best * 3 + k]] != cid:
+                        best_new += 1
+            if nverts + best_new > MESHLET_MAX_VERTS:
+                break
+            assigned[best] = True
+            for k in range(3):
+                var v = tris[best * 3 + k]
+                if vstamp[v] != cid:
+                    vstamp[v] = cid
+                    nverts += 1
+                ctris.append(v)
+            csum = csum + cents[best]
+            for a in range(adj_off[best], adj_off[best + 1]):
+                var nb = adj[a]
+                if not assigned[nb] and fstamp[nb] != cid:
+                    fstamp[nb] = cid
+                    frontier.append(nb)
+        out.append(ctris^)
+    return out^
+
+
+def _clusterize_valid_mesh_tris(mesh: NativeMesh, in_indices: List[Int]) -> List[List[Int]]:
+    """Filters invalid/non-finite triangles and partitions them via canonical `clusterize_triangles`."""
     var v_count = mesh.vertex_count()
     var raw_tris = len(in_indices) // 3
     if v_count <= 0 or raw_tris <= 0 or len(mesh.positions) < v_count * 3:
-        return List[Int]()
+        return List[List[Int]]()
     var valid_indices = List[Int](capacity=raw_tris * 3)
     for ti in range(raw_tris):
         var a = in_indices[ti * 3]; var b = in_indices[ti * 3 + 1]; var c = in_indices[ti * 3 + 2]
@@ -254,95 +485,12 @@ def _spatial_sort_triangles_sah(mesh: NativeMesh, in_indices: List[Int]) -> List
         valid_indices.append(a)
         valid_indices.append(b)
         valid_indices.append(c)
-    var n_tris = len(valid_indices) // 3
-    if n_tris == 0:
-        return List[Int]()
-    if n_tris <= MESHLET_MAX_TRIS:
-        return optimize_vertex_cache_forsyth(valid_indices, v_count)
-
-    var bmin = Vec3(1e9, 1e9, 1e9)
-    var bmax = Vec3(-1e9, -1e9, -1e9)
-    var centroids = List[Vec3](capacity=n_tris)
-    for ti in range(n_tris):
-        var a = valid_indices[ti * 3]; var b = valid_indices[ti * 3 + 1]; var c = valid_indices[ti * 3 + 2]
-        var p0 = Vec3(mesh.positions[a * 3], mesh.positions[a * 3 + 1], mesh.positions[a * 3 + 2])
-        var p1 = Vec3(mesh.positions[b * 3], mesh.positions[b * 3 + 1], mesh.positions[b * 3 + 2])
-        var p2 = Vec3(mesh.positions[c * 3], mesh.positions[c * 3 + 1], mesh.positions[c * 3 + 2])
-        var cen = (p0 + p1 + p2) * Float32(0.33333334)
-        centroids.append(cen)
-        if cen.x < bmin.x: bmin.x = cen.x
-        if cen.y < bmin.y: bmin.y = cen.y
-        if cen.z < bmin.z: bmin.z = cen.z
-        if cen.x > bmax.x: bmax.x = cen.x
-        if cen.y > bmax.y: bmax.y = cen.y
-        if cen.z > bmax.z: bmax.z = cen.z
-
-    var sx64 = 1023.0 / max(1.0e-5, Float64(bmax.x) - Float64(bmin.x))
-    var sy64 = 1023.0 / max(1.0e-5, Float64(bmax.y) - Float64(bmin.y))
-    var sz64 = 1023.0 / max(1.0e-5, Float64(bmax.z) - Float64(bmin.z))
-
-    var keys = List[UInt32](length=n_tris, fill=0)
-    var order = List[Int](length=n_tris, fill=0)
-    for ti in range(n_tris):
-        var c = centroids[ti]
-        var fx64 = (Float64(c.x) - Float64(bmin.x)) * sx64
-        var fy64 = (Float64(c.y) - Float64(bmin.y)) * sy64
-        var fz64 = (Float64(c.z) - Float64(bmin.z)) * sz64
-        var qx = UInt32(max(0, min(1023, Int(max(0.0, min(1023.0, fx64))) if isfinite(fx64) else 0)))
-        var qy = UInt32(max(0, min(1023, Int(max(0.0, min(1023.0, fy64))) if isfinite(fy64) else 0)))
-        var qz = UInt32(max(0, min(1023, Int(max(0.0, min(1023.0, fz64))) if isfinite(fz64) else 0)))
-        # Expand 10 bits -> 30-bit 3D Morton code
-        qx = (qx | (qx << 16)) & 0x030000FF
-        qx = (qx | (qx << 8)) & 0x0300F00F
-        qx = (qx | (qx << 4)) & 0x030C30C3
-        qx = (qx | (qx << 2)) & 0x09249249
-        qy = (qy | (qy << 16)) & 0x030000FF
-        qy = (qy | (qy << 8)) & 0x0300F00F
-        qy = (qy | (qy << 4)) & 0x030C30C3
-        qy = (qy | (qy << 2)) & 0x09249249
-        qz = (qz | (qz << 16)) & 0x030000FF
-        qz = (qz | (qz << 8)) & 0x0300F00F
-        qz = (qz | (qz << 4)) & 0x030C30C3
-        qz = (qz | (qz << 2)) & 0x09249249
-        keys[ti] = qx | (qy << 1) | (qz << 2)
-        order[ti] = ti
-
-    # 3-pass 10-bit LSD radix sort on 30-bit Morton keys (`O(N)` deterministic!)
-    var tmp_order = List[Int](length=n_tris, fill=0)
-    for pass_i in range(3):
-        var shift = UInt32(pass_i * 10)
-        var counts = List[Int](length=1025, fill=0)
-        for i in range(n_tris):
-            var bucket = Int((keys[order[i]] >> shift) & 1023)
-            counts[bucket + 1] += 1
-        for b in range(1, 1025):
-            counts[b] += counts[b - 1]
-        for i in range(n_tris):
-            var idx = order[i]
-            var bucket = Int((keys[idx] >> shift) & 1023)
-            tmp_order[counts[bucket]] = idx
-            counts[bucket] += 1
-        for i in range(n_tris):
-            order[i] = tmp_order[i]
-
-    # Optimize intra-region vertex cache locality on spatial chunks of 248 triangles
-    var out = List[Int](capacity=n_tris * 3)
-    var chunk_tris = MESHLET_MAX_TRIS * 2
-    var start = 0
-    var vc = mesh.vertex_count()
-    while start < n_tris:
-        var end = min(n_tris, start + chunk_tris)
-        var sub_idx = List[Int](capacity=(end - start) * 3)
-        for k in range(start, end):
-            var ti = order[k]
-            sub_idx.append(valid_indices[ti * 3])
-            sub_idx.append(valid_indices[ti * 3 + 1])
-            sub_idx.append(valid_indices[ti * 3 + 2])
-        var opt_sub = optimize_vertex_cache_forsyth(sub_idx, vc)
-        for v in opt_sub:
-            out.append(v)
-        start = end
-    return out^
+    if len(valid_indices) < 3:
+        return List[List[Int]]()
+    var welded = weld_positions(mesh)
+    var vstamp = List[Int](length=v_count, fill=0)
+    var stamp_base = 0
+    return clusterize_triangles(mesh, welded[0], welded[1], valid_indices, vstamp, stamp_base)
 
 
 # ============================================================================
@@ -461,9 +609,15 @@ def _eval_qem_pair(
     return (total_c, p_opt, t_opt)
 
 
+@fieldwise_init
+struct _QemHeapRef(Copyable, ImplicitlyCopyable, Movable):
+    var cid: Int
+    var gen: Int
+
+
 struct _IndexedQemMinHeap(Movable):
-    """Indexed binary min-heap of candidate edge collapses with per-vertex generation stamps
-    and `O(1)` open-addressed edge lookup for in-place priority updates in `O(log E)`."""
+    """QEM candidate edge-collapse priority queue backed by `flint.core.detsort.MinHeap[]`
+    with lazy generation stamps and `O(1)` open-addressed edge lookup."""
     var c_ra: List[Int]
     var c_rb: List[Int]
     var c_ver_a: List[Int]
@@ -473,8 +627,8 @@ struct _IndexedQemMinHeap(Movable):
     var c_py: List[Float32]
     var c_pz: List[Float32]
     var c_t: List[Float32]
-    var heap: List[Int]
-    var heap_pos: List[Int]
+    var c_entry_gen: List[Int]
+    var pq: MinHeap[UInt64, _QemHeapRef]
     var map_keys: List[UInt64]
     var map_cids: List[Int]
     var map_mask: Int
@@ -491,59 +645,15 @@ struct _IndexedQemMinHeap(Movable):
         self.c_py = List[Float32](capacity=cap * 2)
         self.c_pz = List[Float32](capacity=cap * 2)
         self.c_t = List[Float32](capacity=cap * 2)
-        self.heap = List[Int](capacity=cap * 2)
-        self.heap_pos = List[Int](capacity=cap * 2)
+        self.c_entry_gen = List[Int](capacity=cap * 2)
+        self.pq = MinHeap[UInt64, _QemHeapRef](capacity=cap * 2)
         self.map_keys = List[UInt64](length=hcap, fill=UInt64(0xFFFFFFFFFFFFFFFF))
         self.map_cids = List[Int](length=hcap, fill=-1)
         self.map_mask = hcap - 1
 
     @always_inline
     def size(self) -> Int:
-        return len(self.heap)
-
-    @always_inline
-    def _less(self, cid_a: Int, cid_b: Int) -> Bool:
-        var ca = self.c_cost[cid_a]
-        var cb = self.c_cost[cid_b]
-        if ca != cb:
-            return ca < cb
-        return cid_a < cid_b
-
-    @always_inline
-    def _swap_heap(mut self, i: Int, j: Int):
-        var ci = self.heap[i]
-        var cj = self.heap[j]
-        self.heap[i] = cj
-        self.heap[j] = ci
-        self.heap_pos[cj] = i
-        self.heap_pos[ci] = j
-
-    def _sift_up(mut self, start_idx: Int):
-        var idx = start_idx
-        while idx > 0:
-            var parent = (idx - 1) >> 1
-            if self._less(self.heap[idx], self.heap[parent]):
-                self._swap_heap(idx, parent)
-                idx = parent
-            else:
-                break
-
-    def _sift_down(mut self, start_idx: Int):
-        var n = len(self.heap)
-        var idx = start_idx
-        while True:
-            var left = (idx << 1) + 1
-            if left >= n:
-                break
-            var smallest = left
-            var right = left + 1
-            if right < n and self._less(self.heap[right], self.heap[left]):
-                smallest = right
-            if self._less(self.heap[smallest], self.heap[idx]):
-                self._swap_heap(idx, smallest)
-                idx = smallest
-            else:
-                break
+        return len(self.pq)
 
     def push_or_update(
         mut self,
@@ -584,6 +694,7 @@ struct _IndexedQemMinHeap(Movable):
             slot = (slot + 1) & self.map_mask
             probe += 1
 
+        var sort_key = f64_to_sortable_u64(cost)
         if existing_cid >= 0:
             self.c_ver_a[existing_cid] = va
             self.c_ver_b[existing_cid] = vb
@@ -592,15 +703,9 @@ struct _IndexedQemMinHeap(Movable):
             self.c_py[existing_cid] = pt.y
             self.c_pz[existing_cid] = pt.z
             self.c_t[existing_cid] = tp
-            var hp = self.heap_pos[existing_cid]
-            if hp >= 0:
-                self._sift_up(hp)
-                self._sift_down(self.heap_pos[existing_cid])
-            else:
-                var new_hp = len(self.heap)
-                self.heap.append(existing_cid)
-                self.heap_pos[existing_cid] = new_hp
-                self._sift_up(new_hp)
+            var next_gen = self.c_entry_gen[existing_cid] + 1
+            self.c_entry_gen[existing_cid] = next_gen
+            self.pq.push(sort_key, _QemHeapRef(existing_cid, next_gen))
             return
 
         var cid = len(self.c_ra)
@@ -613,26 +718,19 @@ struct _IndexedQemMinHeap(Movable):
         self.c_py.append(pt.y)
         self.c_pz.append(pt.z)
         self.c_t.append(tp)
-        var hp = len(self.heap)
-        self.heap.append(cid)
-        self.heap_pos.append(hp)
+        self.c_entry_gen.append(1)
         if insert_slot >= 0:
             self.map_keys[insert_slot] = key
             self.map_cids[insert_slot] = cid
-        self._sift_up(hp)
+        self.pq.push(sort_key, _QemHeapRef(cid, 1))
 
     def pop_min(mut self) -> Int:
-        var n = len(self.heap)
-        if n <= 0:
-            return -1
-        var top_cid = self.heap[0]
-        var last_cid = self.heap.pop()
-        self.heap_pos[top_cid] = -1
-        if n > 1:
-            self.heap[0] = last_cid
-            self.heap_pos[last_cid] = 0
-            self._sift_down(0)
-        return top_cid
+        while len(self.pq) > 0:
+            var item = self.pq.pop().value
+            if item.gen == self.c_entry_gen[item.cid]:
+                self.c_entry_gen[item.cid] = item.gen + 1
+                return item.cid
+        return -1
 
 
 @always_inline
@@ -1069,6 +1167,36 @@ def simplify_mesh_qem(mesh: NativeMesh, target_tris: Int, lock_boundaries: Bool 
     var new_v_uv = mesh.texcoords.copy()
     var new_v_uv1 = mesh.texcoords1.copy()
     var new_v_col = mesh.colors.copy()
+    var morph_cnt = mesh.morph_count if mesh.morph_count > 0 else 0
+    var has_morph_pos = morph_cnt > 0 and len(mesh.morph_positions) >= morph_cnt * v_count * 3
+    var has_morph_nrm = morph_cnt > 0 and len(mesh.morph_normals) >= morph_cnt * v_count * 3
+    var has_morph_tang = morph_cnt > 0 and len(mesh.morph_tangents) >= morph_cnt * v_count * 3
+    var new_morph_pos = mesh.morph_positions.copy() if has_morph_pos else List[Float32]()
+    var new_morph_nrm = mesh.morph_normals.copy() if has_morph_nrm else List[Float32]()
+    var new_morph_tang = mesh.morph_tangents.copy() if has_morph_tang else List[Float32]()
+    # Spatial-representative morph position deltas prevent UV-seam cracking across collapsed seam wedges!
+    var rep_morph_pos = List[Float32]()
+    if has_morph_pos:
+        rep_morph_pos = List[Float32](length=morph_cnt * unique_p * 3, fill=Float32(0.0))
+        var rep_morph_cnt = List[Int](length=unique_p, fill=0)
+        for vi in range(v_count):
+            var r = pos_rep[vi]
+            rep_morph_cnt[r] += 1
+            for mt in range(morph_cnt):
+                var src_b = mt * v_count * 3 + vi * 3
+                var dst_b = mt * unique_p * 3 + r * 3
+                rep_morph_pos[dst_b + 0] += mesh.morph_positions[src_b + 0]
+                rep_morph_pos[dst_b + 1] += mesh.morph_positions[src_b + 1]
+                rep_morph_pos[dst_b + 2] += mesh.morph_positions[src_b + 2]
+        for r in range(unique_p):
+            var cnt_r = rep_morph_cnt[r]
+            if cnt_r > 1:
+                var inv_c = Float32(1.0) / Float32(cnt_r)
+                for mt in range(morph_cnt):
+                    var dst_b = mt * unique_p * 3 + r * 3
+                    rep_morph_pos[dst_b + 0] *= inv_c
+                    rep_morph_pos[dst_b + 1] *= inv_c
+                    rep_morph_pos[dst_b + 2] *= inv_c
     var wedge_parent = List[Int](length=v_count, fill=0)
     for vi in range(v_count):
         wedge_parent[vi] = vi
@@ -1221,13 +1349,77 @@ def simplify_mesh_qem(mesh: NativeMesh, target_tris: Int, lock_boundaries: Bool 
                     if has_uv1:
                         new_v_uv1[va * 2] = new_v_uv1[va * 2] * (Float32(1.0) - best_t) + new_v_uv1[vb * 2] * best_t
                         new_v_uv1[va * 2 + 1] = new_v_uv1[va * 2 + 1] * (Float32(1.0) - best_t) + new_v_uv1[vb * 2 + 1] * best_t
+                    if has_morph_pos or has_morph_nrm or has_morph_tang:
+                        var omt_m = Float32(1.0) - best_t
+                        var stride_m = v_count * 3
+                        for mt in range(morph_cnt):
+                            var base_m = mt * stride_m
+                            if has_morph_pos:
+                                for c in range(3):
+                                    new_morph_pos[base_m + va * 3 + c] = (
+                                        new_morph_pos[base_m + va * 3 + c] * omt_m
+                                        + new_morph_pos[base_m + vb * 3 + c] * best_t
+                                    )
+                            if has_morph_nrm:
+                                for c in range(3):
+                                    new_morph_nrm[base_m + va * 3 + c] = (
+                                        new_morph_nrm[base_m + va * 3 + c] * omt_m
+                                        + new_morph_nrm[base_m + vb * 3 + c] * best_t
+                                    )
+                            if has_morph_tang:
+                                for c in range(3):
+                                    new_morph_tang[base_m + va * 3 + c] = (
+                                        new_morph_tang[base_m + va * 3 + c] * omt_m
+                                        + new_morph_tang[base_m + vb * 3 + c] * best_t
+                                    )
                     wedge_parent[vb] = va
+                elif has_morph_pos or has_morph_nrm or has_morph_tang:
+                    # Seam vertices stay split for UVs/colors, but blend morph deltas on BOTH sides
+                    # so collapsed seam wedges never drift apart when morph weights are active.
+                    var omt_s = Float32(1.0) - best_t
+                    var stride_s = v_count * 3
+                    for mt in range(morph_cnt):
+                        var base_m = mt * stride_s
+                        if has_morph_pos:
+                            for c in range(3):
+                                var mv = (
+                                    new_morph_pos[base_m + va * 3 + c] * omt_s
+                                    + new_morph_pos[base_m + vb * 3 + c] * best_t
+                                )
+                                new_morph_pos[base_m + va * 3 + c] = mv
+                                new_morph_pos[base_m + vb * 3 + c] = mv
+                        if has_morph_nrm:
+                            for c in range(3):
+                                var mv = (
+                                    new_morph_nrm[base_m + va * 3 + c] * omt_s
+                                    + new_morph_nrm[base_m + vb * 3 + c] * best_t
+                                )
+                                new_morph_nrm[base_m + va * 3 + c] = mv
+                                new_morph_nrm[base_m + vb * 3 + c] = mv
+                        if has_morph_tang:
+                            for c in range(3):
+                                var mv = (
+                                    new_morph_tang[base_m + va * 3 + c] * omt_s
+                                    + new_morph_tang[base_m + vb * 3 + c] * best_t
+                                )
+                                new_morph_tang[base_m + va * 3 + c] = mv
+                                new_morph_tang[base_m + vb * 3 + c] = mv
             tri_alive[ti] = False
             live_tris -= 1
 
-        # Merge `rb -> ra` (including top-4 merged & renormalized skin influences across spatial seam wedges)
+        # Merge `rb -> ra` (including top-4 skin influences and spatial-rep morph position deltas across seams)
         if has_skin_pair:
             _blend_skin_reps_top4_in_place(rep_joints, rep_weights, ra, rb, best_t)
+        if has_morph_pos:
+            var omt_rp = Float32(1.0) - best_t
+            var stride_rp = unique_p * 3
+            for mt in range(morph_cnt):
+                var base_rp = mt * stride_rp
+                for c in range(3):
+                    rep_morph_pos[base_rp + ra * 3 + c] = (
+                        rep_morph_pos[base_rp + ra * 3 + c] * omt_rp
+                        + rep_morph_pos[base_rp + rb * 3 + c] * best_t
+                    )
         rep_parent[rb] = ra
         rep_pos[ra] = best_pt
         quadrics[ra] = quadrics[ra] + quadrics[rb]
@@ -1325,6 +1517,8 @@ def simplify_mesh_qem(mesh: NativeMesh, target_tris: Int, lock_boundaries: Bool 
     # Compact surviving triangles & used vertices into a clean NativeMesh
     var remap = List[Int](length=v_count, fill=-1)
     var out_mesh = NativeMesh()
+    out_mesh.name = mesh.name
+    out_mesh.material_name = mesh.material_name
     out_mesh.base_color = mesh.base_color
     out_mesh.roughness = mesh.roughness
     out_mesh.metallic = mesh.metallic
@@ -1332,6 +1526,9 @@ def simplify_mesh_qem(mesh: NativeMesh, target_tris: Int, lock_boundaries: Bool 
     out_mesh.normal_orm_texture = mesh.normal_orm_texture
     out_mesh.orm_texture = mesh.orm_texture
     out_mesh.occlusion_texture = mesh.occlusion_texture
+    out_mesh.base_texcoord = mesh.base_texcoord
+    out_mesh.normal_texcoord = mesh.normal_texcoord
+    out_mesh.metal_rough_texcoord = mesh.metal_rough_texcoord
     out_mesh.occlusion_texcoord = mesh.occlusion_texcoord
     out_mesh.occlusion_strength = mesh.occlusion_strength
     out_mesh.emissive_texture = mesh.emissive_texture
@@ -1340,12 +1537,33 @@ def simplify_mesh_qem(mesh: NativeMesh, target_tris: Int, lock_boundaries: Bool 
     out_mesh.emissive_strength = mesh.emissive_strength
     out_mesh.clearcoat = mesh.clearcoat
     out_mesh.clearcoat_roughness = mesh.clearcoat_roughness
+    out_mesh.clearcoat_texture = mesh.clearcoat_texture
+    out_mesh.clearcoat_roughness_texture = mesh.clearcoat_roughness_texture
+    out_mesh.clearcoat_normal_texture = mesh.clearcoat_normal_texture
     out_mesh.specular_factor = mesh.specular_factor
+    out_mesh.specular_color_factor = mesh.specular_color_factor
+    out_mesh.specular_texture = mesh.specular_texture
+    out_mesh.specular_color_texture = mesh.specular_color_texture
     out_mesh.iridescence = mesh.iridescence
     out_mesh.iridescence_thickness_nm = mesh.iridescence_thickness_nm
     out_mesh.iridescence_ior = mesh.iridescence_ior
+    out_mesh.iridescence_texture = mesh.iridescence_texture
+    out_mesh.iridescence_thickness_texture = mesh.iridescence_thickness_texture
     out_mesh.sheen_color = mesh.sheen_color
     out_mesh.sheen_roughness = mesh.sheen_roughness
+    out_mesh.sheen_color_texture = mesh.sheen_color_texture
+    out_mesh.sheen_roughness_texture = mesh.sheen_roughness_texture
+    out_mesh.transmission_factor = mesh.transmission_factor
+    out_mesh.transmission_texture = mesh.transmission_texture
+    out_mesh.ior = mesh.ior
+    out_mesh.volume_thickness = mesh.volume_thickness
+    out_mesh.thickness_texture = mesh.thickness_texture
+    out_mesh.volume_attenuation_distance = mesh.volume_attenuation_distance
+    out_mesh.volume_attenuation_color = mesh.volume_attenuation_color
+    out_mesh.anisotropy_strength = mesh.anisotropy_strength
+    out_mesh.anisotropy_rotation = mesh.anisotropy_rotation
+    out_mesh.anisotropy_texture = mesh.anisotropy_texture
+    out_mesh.unlit = mesh.unlit
     out_mesh.skin = mesh.skin
     out_mesh.alpha_cutoff = mesh.alpha_cutoff
     out_mesh.alpha_mode = mesh.alpha_mode
@@ -1414,6 +1632,49 @@ def simplify_mesh_qem(mesh: NativeMesh, target_tris: Int, lock_boundaries: Bool 
                 if old_v < len(mesh.ao):
                     out_mesh.ao.append(mesh.ao[old_v])
             out_mesh.indices.append(remap[old_v])
+
+    # Compact interpolated morph targets onto surviving vertices in exact `out_mesh` vertex order
+    if morph_cnt > 0 and (has_morph_pos or has_morph_nrm or has_morph_tang):
+        var out_vc = len(out_mesh.positions) // 3
+        var out_to_old = List[Int](length=out_vc, fill=0)
+        for old_v in range(v_count):
+            var nv = remap[old_v]
+            if nv >= 0 and nv < out_vc:
+                out_to_old[nv] = old_v
+        out_mesh.morph_count = morph_cnt
+        out_mesh.morph_names = mesh.morph_names.copy()
+        var stride_src = v_count * 3
+        if has_morph_pos:
+            out_mesh.morph_positions = List[Float32](capacity=morph_cnt * out_vc * 3)
+            var stride_rp = unique_p * 3
+            for mt in range(morph_cnt):
+                var base_rp = mt * stride_rp
+                for nv in range(out_vc):
+                    var ov = out_to_old[nv]
+                    var r_m = pos_rep[ov]
+                    while rep_parent[r_m] != r_m:
+                        r_m = rep_parent[r_m]
+                    out_mesh.morph_positions.append(rep_morph_pos[base_rp + r_m * 3])
+                    out_mesh.morph_positions.append(rep_morph_pos[base_rp + r_m * 3 + 1])
+                    out_mesh.morph_positions.append(rep_morph_pos[base_rp + r_m * 3 + 2])
+        if has_morph_nrm:
+            out_mesh.morph_normals = List[Float32](capacity=morph_cnt * out_vc * 3)
+            for mt in range(morph_cnt):
+                var base_m = mt * stride_src
+                for nv in range(out_vc):
+                    var ov = out_to_old[nv]
+                    out_mesh.morph_normals.append(new_morph_nrm[base_m + ov * 3])
+                    out_mesh.morph_normals.append(new_morph_nrm[base_m + ov * 3 + 1])
+                    out_mesh.morph_normals.append(new_morph_nrm[base_m + ov * 3 + 2])
+        if has_morph_tang:
+            out_mesh.morph_tangents = List[Float32](capacity=morph_cnt * out_vc * 3)
+            for mt in range(morph_cnt):
+                var base_m = mt * stride_src
+                for nv in range(out_vc):
+                    var ov = out_to_old[nv]
+                    out_mesh.morph_tangents.append(new_morph_tang[base_m + ov * 3])
+                    out_mesh.morph_tangents.append(new_morph_tang[base_m + ov * 3 + 1])
+                    out_mesh.morph_tangents.append(new_morph_tang[base_m + ov * 3 + 2])
 
     return (out_mesh^, max(Float32(0.0005), max_err))
 
@@ -1493,6 +1754,12 @@ struct GeomMeshSpan(Copyable, ImplicitlyCopyable, Movable):
     var index_count: Int
     var first_meshlet: Int
     var meshlet_count: Int
+    var packed_first_meshlet: Int
+    var packed_meshlet_count: Int
+    var packed_first_vert: Int
+    var packed_vert_count: Int
+    var packed_first_mi: Int
+    var packed_mi_count: Int
     var live: Bool
 
     def __init__(out self):
@@ -1502,7 +1769,22 @@ struct GeomMeshSpan(Copyable, ImplicitlyCopyable, Movable):
         self.index_count = 0
         self.first_meshlet = 0
         self.meshlet_count = 0
+        self.packed_first_meshlet = 0
+        self.packed_meshlet_count = 0
+        self.packed_first_vert = 0
+        self.packed_vert_count = 0
+        self.packed_first_mi = 0
+        self.packed_mi_count = 0
         self.live = False
+
+
+def _vertex_color_ao(mesh: NativeMesh, vi: Int, has_vcol: Bool, ao_u6: UInt32) -> UInt32:
+    var r8 = UInt32(mesh.colors[vi * 4 + 0]) if has_vcol else UInt32(255)
+    var g8 = UInt32(mesh.colors[vi * 4 + 1]) if has_vcol else UInt32(255)
+    var b8 = UInt32(mesh.colors[vi * 4 + 2]) if has_vcol else UInt32(255)
+    if (r8 | g8 | b8) == UInt32(0):
+        b8 = UInt32(1)
+    return (ao_u6 << 2) | (r8 << 8) | (g8 << 16) | (b8 << 24)
 
 
 struct AaaGeometryPool(Movable):
@@ -1516,25 +1798,41 @@ struct AaaGeometryPool(Movable):
     var meshlet_words: List[UInt32]
     var meshlets: List[MeshletCluster]
     var meshes: List[CookedMeshEntry]
+    var packed_meshlets: PackedMeshletBuffer
+    # Optional CPU-only metadata in packed vertex order. The 12-byte GPU
+    # position/normal/UV stream has no space for authored color and AO.
+    var packed_vertex_meta: List[UInt32]
     var mesh_spans: List[GeomMeshSpan]  # per mesh_id; shorter than `meshes` for pools filled by hand
     var free_vertices: GeomFreeList  # in vertices
     var free_indices: GeomFreeList  # in index words (multiples of 3)
     var free_meshlets: GeomFreeList  # in meshlets
+    var free_packed_verts: GeomFreeList  # in packed quantized vertices (12 B each)
+    var free_packed_mi: GeomFreeList  # in packed micro-index bytes (3 B/tri)
     var last_written: GeomMeshSpan  # ranges written by the last append (what the GPU must upload)
     var relocated_meshes: Int
+    var packed_primary: Bool  # True -> 12 B/vert + 3 B/tri `PackedMeshletBuffer` is primary; defer 48 B/vert until RT/skin/VAT demand (#065)
+    var packed_primary_deferred_bytes: Int
+    var unpacked_materialized: Bool
 
-    def __init__(out self):
+    def __init__(out self, packed_primary: Bool = False):
         self.vertex_words = List[UInt32]()
         self.index_words = List[UInt32]()
         self.meshlet_words = List[UInt32]()
         self.meshlets = List[MeshletCluster]()
         self.meshes = List[CookedMeshEntry]()
+        self.packed_meshlets = PackedMeshletBuffer()
+        self.packed_vertex_meta = List[UInt32]()
         self.mesh_spans = List[GeomMeshSpan]()
         self.free_vertices = GeomFreeList()
         self.free_indices = GeomFreeList()
         self.free_meshlets = GeomFreeList()
+        self.free_packed_verts = GeomFreeList()
+        self.free_packed_mi = GeomFreeList()
         self.last_written = GeomMeshSpan()
         self.relocated_meshes = 0
+        self.packed_primary = packed_primary
+        self.packed_primary_deferred_bytes = 0
+        self.unpacked_materialized = not packed_primary
 
     def is_mesh_live(self, mesh_id: Int) -> Bool:
         if mesh_id < 0 or mesh_id >= len(self.meshes):
@@ -1553,8 +1851,17 @@ struct AaaGeometryPool(Movable):
     def free_vertex_count(self) -> Int:
         return self.free_vertices.total()
 
-    def _record_span(mut self, mesh_id: Int, v0: Int, i0: Int, m0: Int):
-        """Records the tail ranges appended since lengths `(v0 vertices, i0 index words, m0 meshlets)`."""
+    def _record_span(
+        mut self,
+        mesh_id: Int,
+        v0: Int,
+        i0: Int,
+        m0: Int,
+        pm0: Int = 0,
+        pv0: Int = 0,
+        pi0: Int = 0,
+    ):
+        """Records the tail ranges appended since lengths `(v0, i0, m0)` + packed meshlet offsets `(pm0, pv0, pi0)`."""
         var sp = GeomMeshSpan()
         sp.first_vertex = v0
         sp.vertex_count = self.total_vertices() - v0
@@ -1562,6 +1869,12 @@ struct AaaGeometryPool(Movable):
         sp.index_count = len(self.index_words) - i0
         sp.first_meshlet = m0
         sp.meshlet_count = len(self.meshlets) - m0
+        sp.packed_first_meshlet = pm0
+        sp.packed_meshlet_count = max(0, len(self.packed_meshlets.meshlets) - pm0)
+        sp.packed_first_vert = pv0
+        sp.packed_vert_count = max(0, len(self.packed_meshlets.local_vertex_remap) - pv0)
+        sp.packed_first_mi = pi0
+        sp.packed_mi_count = max(0, len(self.packed_meshlets.micro_indices) - pi0)
         sp.live = True
         while len(self.mesh_spans) < mesh_id:
             self.mesh_spans.append(GeomMeshSpan())  # hand-filled meshes before this one
@@ -1572,7 +1885,7 @@ struct AaaGeometryPool(Movable):
         self.last_written = sp
 
     def remove_mesh(mut self, mesh_id: Int) -> Bool:
-        """Frees the mesh's vertex, index and meshlet ranges for reuse and empties its entry.
+        """Frees the mesh's vertex, index, meshlet and packed-meshlet ranges for reuse and empties its entry.
         The caller must make sure no in-flight GPU frame still reads those ranges (the renderer defers
         this call until the frames that drew the mesh retire)."""
         if mesh_id < 0 or mesh_id >= len(self.mesh_spans) or not self.mesh_spans[mesh_id].live:
@@ -1581,6 +1894,10 @@ struct AaaGeometryPool(Movable):
         self.free_vertices.free(sp.first_vertex, sp.vertex_count)
         self.free_indices.free(sp.first_index, sp.index_count)
         self.free_meshlets.free(sp.first_meshlet, sp.meshlet_count)
+        if sp.packed_vert_count > 0:
+            self.free_packed_verts.free(sp.packed_first_vert, sp.packed_vert_count)
+        if sp.packed_mi_count > 0:
+            self.free_packed_mi.free(sp.packed_first_mi, sp.packed_mi_count)
         self.mesh_spans[mesh_id].live = False
         # Free runs at the end of an array shrink the array instead.
         var v_end = self.free_vertices.trim_tail(self.total_vertices())
@@ -1594,6 +1911,15 @@ struct AaaGeometryPool(Movable):
             while len(self.meshlets) > m_end:
                 _ = self.meshlets.pop()
             self.meshlet_words.resize(m_end * AAA_MESHLET_WORDS, 0)
+            while len(self.packed_meshlets.meshlets) > m_end:
+                _ = self.packed_meshlets.meshlets.pop()
+        var pv_end = self.free_packed_verts.trim_tail(len(self.packed_meshlets.local_vertex_remap))
+        if pv_end < len(self.packed_meshlets.local_vertex_remap):
+            self.packed_meshlets.local_vertex_remap.resize(pv_end, UInt32(0))
+            self.packed_meshlets.quantized_vertices.resize(pv_end * 12, UInt8(0))
+        var pi_end = self.free_packed_mi.trim_tail(len(self.packed_meshlets.micro_indices))
+        if pi_end < len(self.packed_meshlets.micro_indices):
+            self.packed_meshlets.micro_indices.resize(pi_end, UInt8(0))
         var empty = CookedMeshEntry()
         empty.mesh_id = mesh_id
         empty.material_id = self.meshes[mesh_id].material_id
@@ -1602,10 +1928,10 @@ struct AaaGeometryPool(Movable):
         return True
 
     def append_mesh_reusing(mut self, mesh: NativeMesh, material_id: Int, build_lods: Bool = False) -> CookedMeshEntry:
-        """As `append_mesh`, then moves each of the mesh's three ranges into a freed range that fits.
+        """As `append_mesh`, then moves each of the mesh's standard & packed-meshlet ranges into a freed range that fits.
         `last_written` says where the data ended up (upload exactly those ranges)."""
         var entry = self.append_mesh(mesh, material_id, build_lods)
-        if entry.vertex_count <= 0 or entry.mesh_id >= len(self.mesh_spans):
+        if entry.meshlet_count <= 0 or entry.mesh_id >= len(self.mesh_spans):
             return entry^
         var sp = self.mesh_spans[entry.mesh_id]
         var moved = False
@@ -1635,11 +1961,51 @@ struct AaaGeometryPool(Movable):
             entry.first_index = entry.first_index - sp.first_index + dst_i
             sp.first_index = dst_i
             moved = True
-        # Meshlets: copy clusters and words, rebase the entry's LOD slices, shrink the tail.
+        # Packed quantized vertices (`12 B/vert`): recycle freed packed vertex spans and rebase `ml.vertex_offset`.
+        if sp.packed_vert_count > 0 and sp.packed_first_meshlet + sp.packed_meshlet_count <= len(self.packed_meshlets.meshlets):
+            var dst_pv = self.free_packed_verts.alloc(sp.packed_vert_count)
+            if dst_pv >= 0:
+                for k in range(sp.packed_vert_count):
+                    self.packed_meshlets.local_vertex_remap[dst_pv + k] = self.packed_meshlets.local_vertex_remap[sp.packed_first_vert + k]
+                if len(self.packed_vertex_meta) > 0:
+                    for k in range(sp.packed_vert_count):
+                        self.packed_vertex_meta[dst_pv + k] = self.packed_vertex_meta[sp.packed_first_vert + k]
+                    self.packed_vertex_meta.resize(sp.packed_first_vert, UInt32(0))
+                var src_qb = sp.packed_first_vert * 12
+                var dst_qb = dst_pv * 12
+                for k in range(sp.packed_vert_count * 12):
+                    self.packed_meshlets.quantized_vertices[dst_qb + k] = self.packed_meshlets.quantized_vertices[src_qb + k]
+                var dpv = dst_pv - sp.packed_first_vert
+                for pm in range(sp.packed_first_meshlet, sp.packed_first_meshlet + sp.packed_meshlet_count):
+                    self.packed_meshlets.meshlets[pm].vertex_offset += dpv
+                self.packed_meshlets.local_vertex_remap.resize(sp.packed_first_vert, UInt32(0))
+                self.packed_meshlets.quantized_vertices.resize(src_qb, UInt8(0))
+                sp.packed_first_vert = dst_pv
+                moved = True
+        # Packed micro-indices (`3 B/tri`): recycle freed micro-index spans and rebase `ml.micro_index_offset`.
+        if sp.packed_mi_count > 0 and sp.packed_first_meshlet + sp.packed_meshlet_count <= len(self.packed_meshlets.meshlets):
+            var dst_pi = self.free_packed_mi.alloc(sp.packed_mi_count)
+            if dst_pi >= 0:
+                for k in range(sp.packed_mi_count):
+                    self.packed_meshlets.micro_indices[dst_pi + k] = self.packed_meshlets.micro_indices[sp.packed_first_mi + k]
+                var dpi = dst_pi - sp.packed_first_mi
+                for pm in range(sp.packed_first_meshlet, sp.packed_first_meshlet + sp.packed_meshlet_count):
+                    self.packed_meshlets.meshlets[pm].micro_index_offset += dpi
+                self.packed_meshlets.micro_indices.resize(sp.packed_first_mi, UInt8(0))
+                sp.packed_first_mi = dst_pi
+                moved = True
+        # Meshlets: copy clusters, words & aligned `packed_meshlets.meshlets`, rebase entry LOD slices, shrink tail.
         var dst_m = self.free_meshlets.alloc(sp.meshlet_count)
         if dst_m >= 0:
+            var sync_packed_ml = (
+                sp.packed_first_meshlet == sp.first_meshlet
+                and sp.packed_meshlet_count == sp.meshlet_count
+                and sp.packed_first_meshlet + sp.packed_meshlet_count <= len(self.packed_meshlets.meshlets)
+            )
             for k in range(sp.meshlet_count):
                 self.meshlets[dst_m + k] = self.meshlets[sp.first_meshlet + k].copy()
+                if sync_packed_ml:
+                    self.packed_meshlets.meshlets[dst_m + k] = self.packed_meshlets.meshlets[sp.packed_first_meshlet + k].copy()
                 for w in range(AAA_MESHLET_WORDS):
                     self.meshlet_words[(dst_m + k) * AAA_MESHLET_WORDS + w] = self.meshlet_words[
                         (sp.first_meshlet + k) * AAA_MESHLET_WORDS + w
@@ -1647,6 +2013,10 @@ struct AaaGeometryPool(Movable):
             while len(self.meshlets) > sp.first_meshlet:
                 _ = self.meshlets.pop()
             self.meshlet_words.resize(sp.first_meshlet * AAA_MESHLET_WORDS, 0)
+            if sync_packed_ml:
+                while len(self.packed_meshlets.meshlets) > sp.packed_first_meshlet:
+                    _ = self.packed_meshlets.meshlets.pop()
+                sp.packed_first_meshlet = dst_m
             var dm = dst_m - sp.first_meshlet
             entry.first_meshlet += dm
             for l in range(entry.lod_count):
@@ -1670,25 +2040,17 @@ struct AaaGeometryPool(Movable):
     def total_meshlets(self) -> Int:
         return len(self.meshlets)
 
-    def _append_single_lod_geometry_ex(
+    def append_vertices_only(
         mut self,
         mesh: NativeMesh,
-        mesh_id: Int,
-        material_id: Int,
-        lod_level: Int,
-        self_err: Float32,
-        parent_err: Float32,
-        is_splat: Bool,
-        splat_weights_u24: List[UInt32],
-    ) -> Tuple[Int, Int, Int, Int, Int, Int, Vec3, Float32]:
-        """Appends one LOD level's vertices, spatially/Forsyth-ordered indices, and 64v/124t meshlets.
-        Packs `vertex_words[11]` = `sign_neg | (is_splat << 1) | (ao_u6 << 2) | (splat_u24 << 8)`."""
+        is_splat: Bool = False,
+        splat_weights_u24: List[UInt32] = List[UInt32](),
+    ) -> Tuple[Int, Int, Vec3, Float32]:
+        """Appends vertex attributes (position, normal, tangent, UV, AO/splat) once and returns
+        `(base_v, v_count, bounds_center, bounds_radius)`."""
         var v_count = len(mesh.positions) // 3
-        var opt_indices = _spatial_sort_triangles_sah(mesh, mesh.indices)
-        var raw_tris = len(opt_indices) // 3
         var base_v = self.total_vertices()
-        var base_idx = len(self.index_words)
-        var base_ml = len(self.meshlets)
+        var raw_tris = len(mesh.indices) // 3
 
         var tan_u = List[Vec3](length=v_count, fill=Vec3(0.0, 0.0, 0.0))
         var tan_v = List[Vec3](length=v_count, fill=Vec3(0.0, 0.0, 0.0))
@@ -1698,9 +2060,9 @@ struct AaaGeometryPool(Movable):
         var has_vcol = len(mesh.colors) >= v_count * 4
 
         for ti in range(raw_tris):
-            var i0 = opt_indices[ti * 3 + 0]
-            var i1 = opt_indices[ti * 3 + 1]
-            var i2 = opt_indices[ti * 3 + 2]
+            var i0 = mesh.indices[ti * 3 + 0]
+            var i1 = mesh.indices[ti * 3 + 1]
+            var i2 = mesh.indices[ti * 3 + 2]
             if i0 < 0 or i1 < 0 or i2 < 0 or i0 >= v_count or i1 >= v_count or i2 >= v_count:
                 continue
             var p0 = Vec3(mesh.positions[i0 * 3], mesh.positions[i0 * 3 + 1], mesh.positions[i0 * 3 + 2])
@@ -1782,12 +2144,7 @@ struct AaaGeometryPool(Movable):
                 var sw24 = (splat_weights_u24[vi] & UInt32(0xFFFFFF)) if vi < len(splat_weights_u24) else UInt32(0)
                 packed_meta = sign_neg | UInt32(2) | (ao_u6 << 2) | (sw24 << 8)
             else:
-                var r8 = UInt32(mesh.colors[vi * 4 + 0]) if has_vcol else UInt32(255)
-                var g8 = UInt32(mesh.colors[vi * 4 + 1]) if has_vcol else UInt32(255)
-                var b8 = UInt32(mesh.colors[vi * 4 + 2]) if has_vcol else UInt32(255)
-                if (r8 | g8 | b8) == UInt32(0):
-                    b8 = UInt32(1)
-                packed_meta = sign_neg | (ao_u6 << 2) | (r8 << 8) | (g8 << 16) | (b8 << 24)
+                packed_meta = sign_neg | _vertex_color_ao(mesh, vi, has_vcol, ao_u6)
 
             self.vertex_words.append(bitcast[DType.uint32](px))
             self.vertex_words.append(bitcast[DType.uint32](py))
@@ -1802,38 +2159,6 @@ struct AaaGeometryPool(Movable):
             self.vertex_words.append(bitcast[DType.uint32](v0))
             self.vertex_words.append(packed_meta)
 
-        var cur_tris = List[Int]()
-        var cur_verts = List[Int]()
-        for ti in range(raw_tris):
-            var a = opt_indices[ti * 3 + 0]
-            var b = opt_indices[ti * 3 + 1]
-            var c = opt_indices[ti * 3 + 2]
-            if a < 0 or b < 0 or c < 0 or a >= v_count or b >= v_count or c >= v_count:
-                continue
-            var new_v = 0
-            var seen_a = False; var seen_b = False; var seen_c = False
-            for cv in cur_verts:
-                if cv == a: seen_a = True
-                if cv == b: seen_b = True
-                if cv == c: seen_c = True
-            if not seen_a: new_v += 1
-            if not seen_b and b != a: new_v += 1
-            if not seen_c and c != a and c != b: new_v += 1
-
-            if len(cur_tris) >= MESHLET_MAX_TRIS or (len(cur_verts) + new_v > MESHLET_MAX_VERTS and len(cur_tris) > 0):
-                self._emit_meshlet(mesh, opt_indices, base_v, mesh_id, material_id, mesh.double_sided, lod_level, self_err, parent_err, cur_tris)
-                cur_tris.clear()
-                cur_verts.clear()
-                seen_a = False; seen_b = False; seen_c = False
-
-            if not seen_a: cur_verts.append(a)
-            if not seen_b and b != a: cur_verts.append(b)
-            if not seen_c and c != a and c != b: cur_verts.append(c)
-            cur_tris.append(ti)
-
-        if len(cur_tris) > 0:
-            self._emit_meshlet(mesh, opt_indices, base_v, mesh_id, material_id, mesh.double_sided, lod_level, self_err, parent_err, cur_tris)
-
         var mesh_c = (bmin + bmax) * Float32(0.5)
         var max_r2 = Float32(0.0001)
         for vi in range(v_count):
@@ -1841,16 +2166,322 @@ struct AaaGeometryPool(Movable):
             var d2 = (vp - mesh_c).length_squared()
             if d2 > max_r2:
                 max_r2 = d2
+        return (base_v, v_count, mesh_c, sqrt(max_r2))
+
+    def append_packed_clusters(mut self, mesh: NativeMesh, clusters: List[List[Int]]):
+        """Appends canonical `12 B/vert + 3 B/tri` quantized meshlets into `self.packed_meshlets`."""
+        var sub = pack_clusterized_meshlets(mesh, clusters)
+        var v_base = len(self.packed_meshlets.local_vertex_remap)
+        var mi_base = len(self.packed_meshlets.micro_indices)
+        var has_vcol = len(mesh.colors) >= mesh.vertex_count() * 4
+        comptime WHITE_AO = UInt32(0xFFFFFFFC)
+        for i in range(len(sub.local_vertex_remap)):
+            var vi = Int(sub.local_vertex_remap[i])
+            self.packed_meshlets.local_vertex_remap.append(sub.local_vertex_remap[i])
+            var meta = WHITE_AO
+            if self.packed_primary:
+                var ao = (UInt32(mesh.ao[vi]) >> 2) if vi < len(mesh.ao) else UInt32(63)
+                meta = _vertex_color_ao(mesh, vi, has_vcol, ao)
+            if meta != WHITE_AO and len(self.packed_vertex_meta) == 0:
+                self.packed_vertex_meta.resize(v_base + i, WHITE_AO)
+            if meta != WHITE_AO or len(self.packed_vertex_meta) > 0:
+                self.packed_vertex_meta.append(meta)
+        for i in range(len(sub.quantized_vertices)):
+            self.packed_meshlets.quantized_vertices.append(sub.quantized_vertices[i])
+        for i in range(len(sub.micro_indices)):
+            self.packed_meshlets.micro_indices.append(sub.micro_indices[i])
+        for i in range(len(sub.meshlets)):
+            var ml = sub.meshlets[i].copy()
+            ml.vertex_offset += v_base
+            ml.micro_index_offset += mi_base
+            self.packed_meshlets.meshlets.append(ml^)
+
+    def export_packed_meshlet_gpu_words(self) -> Tuple[List[UInt32], List[UInt32], List[UInt32]]:
+        """Exports `self.packed_meshlets` into GPU SSBO word streams for SPIR-V vertex-pull unpacking:
+        - `meta_words` (8 words/meshlet): `[aabb_min.xyz, ext.xyz, vertex_offset, (mi_byte_off<<8)|tri_cnt]`
+        - `vtx_words` (3 words/vert = 12 B/vert): `[q_xy, q_z|oct_n, f16_uv]`
+        - `idx_words` (`UInt8` micro-indices packed 4 bytes/word = 3 B/tri)."""
+        return export_packed_meshlet_buffer_gpu_words(self.packed_meshlets)
+
+    def export_packed_meshlet_span_gpu_words(
+        self, sp: GeomMeshSpan
+    ) -> Tuple[List[UInt32], List[UInt32], List[UInt32], Int, Int, Int]:
+        """Incremental export of ONLY the `sp` (`last_written`) packed-meshlet span to GPU word streams (#065).
+        Returns `(meta_w, vtx_w, idx_w, meta_word_off, vtx_word_off, idx_word_off)` so the renderer copies
+        only newly appended/relocated slices instead of repacking the entire scene."""
+        var pm0 = max(0, sp.packed_first_meshlet)
+        var pm1 = min(len(self.packed_meshlets.meshlets), pm0 + max(0, sp.packed_meshlet_count))
+        var meta = List[UInt32](capacity=max(0, pm1 - pm0) * PACKED_MESHLET_GPU_META_WORDS)
+        for mi in range(pm0, pm1):
+            ref ml = self.packed_meshlets.meshlets[mi]
+            var ext = ml.aabb_max - ml.aabb_min
+            meta.append(bitcast[DType.uint32](ml.aabb_min.x))
+            meta.append(bitcast[DType.uint32](ml.aabb_min.y))
+            meta.append(bitcast[DType.uint32](ml.aabb_min.z))
+            meta.append(bitcast[DType.uint32](ext.x))
+            meta.append(bitcast[DType.uint32](ext.y))
+            meta.append(bitcast[DType.uint32](ext.z))
+            meta.append(UInt32(ml.vertex_offset))
+            meta.append((UInt32(ml.micro_index_offset) << UInt32(8)) | UInt32(ml.tri_count & 0xFF))
+
+        var pv0 = max(0, sp.packed_first_vert)
+        var pv_max = len(self.packed_meshlets.quantized_vertices) // PACKED_VERTEX_BYTES
+        var pv1 = min(pv_max, pv0 + max(0, sp.packed_vert_count))
+        var vtx = List[UInt32](capacity=max(0, pv1 - pv0) * PACKED_MESHLET_GPU_VERTEX_WORDS)
+        for vi in range(pv0, pv1):
+            var bo = vi * PACKED_VERTEX_BYTES
+            for k in range(3):
+                var o = bo + k * 4
+                var b0 = UInt32(self.packed_meshlets.quantized_vertices[o])
+                var b1 = UInt32(self.packed_meshlets.quantized_vertices[o + 1])
+                var b2 = UInt32(self.packed_meshlets.quantized_vertices[o + 2])
+                var b3 = UInt32(self.packed_meshlets.quantized_vertices[o + 3])
+                vtx.append(b0 | (b1 << UInt32(8)) | (b2 << UInt32(16)) | (b3 << UInt32(24)))
+
+        var pi0 = max(0, sp.packed_first_mi)
+        var pi1 = min(len(self.packed_meshlets.micro_indices), pi0 + max(0, sp.packed_mi_count))
+        var w_start = pi0 // 4
+        var w_end = (pi1 + 3) // 4
+        var nb_i = len(self.packed_meshlets.micro_indices)
+        var idx = List[UInt32](capacity=max(0, w_end - w_start))
+        for wi in range(w_start, w_end):
+            var o = wi * 4
+            var b0 = UInt32(self.packed_meshlets.micro_indices[o]) if o < nb_i else UInt32(0)
+            var b1 = UInt32(self.packed_meshlets.micro_indices[o + 1]) if o + 1 < nb_i else UInt32(0)
+            var b2 = UInt32(self.packed_meshlets.micro_indices[o + 2]) if o + 2 < nb_i else UInt32(0)
+            var b3 = UInt32(self.packed_meshlets.micro_indices[o + 3]) if o + 3 < nb_i else UInt32(0)
+            idx.append(b0 | (b1 << UInt32(8)) | (b2 << UInt32(16)) | (b3 << UInt32(24)))
+
+        return (meta^, vtx^, idx^, pm0 * PACKED_MESHLET_GPU_META_WORDS, pv0 * PACKED_MESHLET_GPU_VERTEX_WORDS, w_start)
+
+    def _materialize_packed_meshlet_into_unpacked(mut self, mi: Int) -> Tuple[Int, Int]:
+        """Appends one `PackedMeshlet` (`mi`) into 48 B/vert `vertex_words` + `index_words` and patches
+        `self.meshlets[mi].first_tri` / `self.meshlet_words`. Returns `(verts_added, indices_added)`."""
+        ref pml = self.packed_meshlets.meshlets[mi]
+        var base_v = self.total_vertices()
+        var base_i = len(self.index_words)
+        var base_t = base_i // 3
+        var pos_list = unpack_packed_meshlet_positions(self.packed_meshlets, mi)
+        var v_off = pml.vertex_offset * PACKED_VERTEX_BYTES
+        for li in range(len(pos_list)):
+            var p = pos_list[li]
+            var o = v_off + li * PACKED_VERTEX_BYTES
+            var ox_u = Int(self.packed_meshlets.quantized_vertices[o + 6])
+            var oy_u = Int(self.packed_meshlets.quantized_vertices[o + 7])
+            var sx = Float32(ox_u - 256 if ox_u >= 128 else ox_u) / Float32(127.0)
+            var sy = Float32(oy_u - 256 if oy_u >= 128 else oy_u) / Float32(127.0)
+            var sz = Float32(1.0) - abs(sx) - abs(sy)
+            var nx = sx
+            var ny = sy
+            if sz < Float32(0.0):
+                nx = (Float32(1.0) - abs(sy)) * (Float32(1.0) if sx >= Float32(0.0) else Float32(-1.0))
+                ny = (Float32(1.0) - abs(sx)) * (Float32(1.0) if sy >= Float32(0.0) else Float32(-1.0))
+            var n = Vec3(nx, ny, sz).normalized()
+            var hu = UInt16(
+                Int(self.packed_meshlets.quantized_vertices[o + 8])
+                | (Int(self.packed_meshlets.quantized_vertices[o + 9]) << 8)
+            )
+            var hv = UInt16(
+                Int(self.packed_meshlets.quantized_vertices[o + 10])
+                | (Int(self.packed_meshlets.quantized_vertices[o + 11]) << 8)
+            )
+            var u0 = Float32(bitcast[DType.float16](hu))
+            var v0 = Float32(bitcast[DType.float16](hv))
+            var ref_up = Vec3(0.0, 1.0, 0.0) if abs(n.y) < Float32(0.95) else Vec3(1.0, 0.0, 0.0)
+            var tang = ref_up.cross(n).normalized()
+            var v_idx = pml.vertex_offset + li
+            var meta = self.packed_vertex_meta[v_idx] if v_idx < len(self.packed_vertex_meta) else UInt32(0xFFFFFFFC)
+            self.vertex_words.append(bitcast[DType.uint32](p.x))
+            self.vertex_words.append(bitcast[DType.uint32](p.y))
+            self.vertex_words.append(bitcast[DType.uint32](p.z))
+            self.vertex_words.append(bitcast[DType.uint32](n.x))
+            self.vertex_words.append(bitcast[DType.uint32](n.y))
+            self.vertex_words.append(bitcast[DType.uint32](n.z))
+            self.vertex_words.append(bitcast[DType.uint32](tang.x))
+            self.vertex_words.append(bitcast[DType.uint32](tang.y))
+            self.vertex_words.append(bitcast[DType.uint32](tang.z))
+            self.vertex_words.append(bitcast[DType.uint32](u0))
+            self.vertex_words.append(bitcast[DType.uint32](v0))
+            self.vertex_words.append(meta)
+        var mi_off = pml.micro_index_offset
+        for c_i in range(pml.tri_count * 3):
+            var lv = Int(self.packed_meshlets.micro_indices[mi_off + c_i])
+            self.index_words.append(UInt32(base_v + lv))
+        if mi < len(self.meshlets):
+            self.meshlets[mi].first_tri = base_t
+            self.meshlet_words[mi * AAA_MESHLET_WORDS + 8] = UInt32(base_t)
+        return (len(pos_list), pml.tri_count * 3)
+
+    def materialize_unpacked_vertices(mut self) -> Int:
+        """Lazily demand-materializes `48 B/vert` `vertex_words` + `index_words` from primary
+        `PackedMeshletBuffer` for deferred meshes when RT BLAS, skinning, or VAT requires uncompressed
+        vertices (#065). Preserves already-materialized spans/BLAS offsets and updates `meshes` +
+        `mesh_spans` cleanly. Returns total unpacked vertices in the pool."""
+        if self.unpacked_materialized and len(self.vertex_words) > 0:
+            return self.total_vertices()
+        var nm = len(self.packed_meshlets.meshlets)
+        if nm == 0:
+            self.unpacked_materialized = True
+            return self.total_vertices()
+        if len(self.mesh_spans) > 0:
+            for mid in range(len(self.mesh_spans)):
+                var sp = self.mesh_spans[mid]
+                if (not sp.live) or sp.vertex_count > 0 or sp.packed_meshlet_count <= 0:
+                    continue
+                var m_first_v = self.total_vertices()
+                var m_first_i = len(self.index_words)
+                var pm0 = max(0, sp.packed_first_meshlet)
+                var pm1 = min(nm, sp.packed_first_meshlet + sp.packed_meshlet_count)
+                for mi in range(pm0, pm1):
+                    _ = self._materialize_packed_meshlet_into_unpacked(mi)
+                var added_v = self.total_vertices() - m_first_v
+                var added_i = len(self.index_words) - m_first_i
+                sp.first_vertex = m_first_v
+                sp.vertex_count = added_v
+                sp.first_index = m_first_i
+                sp.index_count = added_i
+                self.mesh_spans[mid] = sp
+                if mid < len(self.meshes):
+                    self.meshes[mid].first_vertex = m_first_v
+                    self.meshes[mid].vertex_count = added_v
+                    self.meshes[mid].first_index = m_first_i
+        else:
+            self.vertex_words.clear()
+            self.index_words.clear()
+            for mi in range(nm):
+                _ = self._materialize_packed_meshlet_into_unpacked(mi)
+        self.unpacked_materialized = True
+        return self.total_vertices()
+
+    def _append_single_lod_geometry_ex(
+        mut self,
+        mesh: NativeMesh,
+        mesh_id: Int,
+        material_id: Int,
+        lod_level: Int,
+        self_err: Float32,
+        parent_err: Float32,
+        is_splat: Bool,
+        splat_weights_u24: List[UInt32],
+    ) -> Tuple[Int, Int, Int, Int, Int, Int, Vec3, Float32]:
+        """Appends one LOD level's canonical `clusterize_triangles` + Forsyth `64v/124t` meshlets
+        into `PackedMeshletBuffer` (`12 B/vert + 3 B/tri`, primary when `self.packed_primary` is True,
+        deferring `48 B/vert` `vertex_words` until RT BLAS/skin/VAT demand, #065)."""
+        var base_idx = len(self.index_words)
+        var base_ml = len(self.meshlets)
+        var v_count = len(mesh.positions) // 3
+        var base_v = self.total_vertices()
+        var mesh_c = Vec3(0.0, 0.0, 0.0)
+        var mesh_r = Float32(0.01)
+        var defer_48b = self.packed_primary and (not is_splat)
+        if defer_48b:
+            var bmin = Vec3(1e9, 1e9, 1e9)
+            var bmax = Vec3(-1e9, -1e9, -1e9)
+            for vi in range(v_count):
+                var vp = Vec3(mesh.positions[vi * 3], mesh.positions[vi * 3 + 1], mesh.positions[vi * 3 + 2])
+                bmin = Vec3(min(bmin.x, vp.x), min(bmin.y, vp.y), min(bmin.z, vp.z))
+                bmax = Vec3(max(bmax.x, vp.x), max(bmax.y, vp.y), max(bmax.z, vp.z))
+            if v_count > 0:
+                mesh_c = (bmin + bmax) * Float32(0.5)
+                var max_r2 = Float32(0.0001)
+                for vi in range(v_count):
+                    var vp = Vec3(mesh.positions[vi * 3], mesh.positions[vi * 3 + 1], mesh.positions[vi * 3 + 2])
+                    var d2 = (vp - mesh_c).length_squared()
+                    if d2 > max_r2:
+                        max_r2 = d2
+                mesh_r = sqrt(max_r2)
+            self.packed_primary_deferred_bytes += v_count * AAA_VERTEX_BYTES
+            self.unpacked_materialized = False
+        else:
+            var v_info = self.append_vertices_only(mesh, is_splat, splat_weights_u24)
+            base_v = v_info[0]
+            v_count = v_info[1]
+            mesh_c = v_info[2]
+            mesh_r = v_info[3]
+
+        var clusters = _clusterize_valid_mesh_tris(mesh, mesh.indices)
+        var opt_clusters = List[List[Int]](capacity=len(clusters))
+        for ci in range(len(clusters)):
+            var c_opt = optimize_vertex_cache_forsyth(clusters[ci], v_count)
+            if len(c_opt) >= 3:
+                opt_clusters.append(c_opt^)
+        # Pack canonical post-Forsyth triangle order into `PackedMeshletBuffer` so `gl_PrimitiveID`
+        # matches `self.meshlets` 1:1 on first cook with ZERO CPU repack!
+        self.append_packed_clusters(mesh, opt_clusters)
+
+        var tri_total_packed = 0
+        for ci in range(len(opt_clusters)):
+            ref c_opt = opt_clusters[ci]
+            var cnt = len(c_opt) // 3
+            if cnt <= 0:
+                continue
+            tri_total_packed += cnt
+            if defer_48b:
+                var pm_idx = base_ml + ci
+                var c_center = mesh_c
+                var c_rad = mesh_r
+                var c_axis = Vec3(0.0, 1.0, 0.0)
+                var c_sin = Float32(2.0)
+                if pm_idx < len(self.packed_meshlets.meshlets):
+                    c_center = self.packed_meshlets.meshlets[pm_idx].center
+                    c_rad = self.packed_meshlets.meshlets[pm_idx].radius
+                    c_axis = self.packed_meshlets.meshlets[pm_idx].cone_axis
+                    c_sin = Float32(2.0) if mesh.double_sided else self.packed_meshlets.meshlets[pm_idx].cone_sin
+                var ml_c = MeshletCluster()
+                ml_c.center = c_center
+                ml_c.radius = c_rad
+                ml_c.cone_axis = c_axis
+                ml_c.cone_sin = c_sin
+                ml_c.first_tri = 0
+                ml_c.tri_count = cnt
+                ml_c.mesh_id = mesh_id
+                ml_c.material_id = material_id
+                ml_c.lod_level = lod_level
+                ml_c.self_error = self_err
+                ml_c.parent_error = parent_err
+                self.meshlets.append(ml_c^)
+                var s_u16 = UInt32(f32_to_uf16_bits(self_err)) & 0xFFFF
+                var p_u16 = UInt32(f32_to_uf16_bits(parent_err)) & 0xFFFF
+                self.meshlet_words.append(bitcast[DType.uint32](c_center.x))
+                self.meshlet_words.append(bitcast[DType.uint32](c_center.y))
+                self.meshlet_words.append(bitcast[DType.uint32](c_center.z))
+                self.meshlet_words.append(bitcast[DType.uint32](c_rad))
+                self.meshlet_words.append(bitcast[DType.uint32](c_axis.x))
+                self.meshlet_words.append(bitcast[DType.uint32](c_axis.y))
+                self.meshlet_words.append(bitcast[DType.uint32](c_axis.z))
+                self.meshlet_words.append(bitcast[DType.uint32](c_sin))
+                self.meshlet_words.append(UInt32(0))
+                self.meshlet_words.append(UInt32(cnt))
+                self.meshlet_words.append(s_u16 | (p_u16 << UInt32(16)))
+                self.meshlet_words.append(UInt32(material_id))
+            else:
+                var tl = List[Int](capacity=cnt)
+                for ti in range(cnt):
+                    tl.append(ti)
+                self._emit_meshlet(
+                    mesh,
+                    c_opt,
+                    base_v,
+                    mesh_id,
+                    material_id,
+                    mesh.double_sided,
+                    lod_level,
+                    self_err,
+                    parent_err,
+                    tl,
+                )
 
         return (
             base_v,
-            v_count,
+            # Report the resident 48-byte stream, as the DAG cooker does. A
+            # source count here makes the renderer build BLASes from empty spans.
+            0 if defer_48b else v_count,
             base_idx,
-            (len(self.index_words) - base_idx) // 3,
+            tri_total_packed if defer_48b else ((len(self.index_words) - base_idx) // 3),
             base_ml,
             len(self.meshlets) - base_ml,
             mesh_c,
-            sqrt(max_r2),
+            mesh_r,
         )
 
     def _append_single_lod_geometry(
@@ -1915,6 +2546,9 @@ struct AaaGeometryPool(Movable):
         var span_v0 = self.total_vertices()
         var span_i0 = len(self.index_words)
         var span_m0 = len(self.meshlets)
+        var span_pm0 = len(self.packed_meshlets.meshlets)
+        var span_pv0 = len(self.packed_meshlets.local_vertex_remap)
+        var span_pi0 = len(self.packed_meshlets.micro_indices)
 
         if not build_lods or raw_tris < 32:
             var s0 = self._append_single_lod_geometry_ex(
@@ -1934,7 +2568,7 @@ struct AaaGeometryPool(Movable):
             entry.bounds_center = s0[6]
             entry.bounds_radius = s0[7]
             self.meshes.append(entry.copy())
-            self._record_span(mesh_id, span_v0, span_i0, span_m0)
+            self._record_span(mesh_id, span_v0, span_i0, span_m0, span_pm0, span_pv0, span_pi0)
             return entry^
 
         # Build continuous QEM `LOD 0..3` chain (`100% -> 50% -> 25% -> 12.5%`) with strictly monotonic errors!
@@ -2008,7 +2642,7 @@ struct AaaGeometryPool(Movable):
         entry.meshlet_count = len(self.meshlets) - first_ml_all
         entry.lod_count = n_lods
         self.meshes.append(entry.copy())
-        self._record_span(mesh_id, span_v0, span_i0, span_m0)
+        self._record_span(mesh_id, span_v0, span_i0, span_m0, span_pm0, span_pv0, span_pi0)
         return entry^
 
     def _emit_meshlet(
@@ -2164,3 +2798,429 @@ def cull_meshlet_cpu_reference(
     if vy - ml.radius * sec_y > max(Float32(0.0), vz) * tan_half_fov_y:
         return False
     return True
+
+
+# ---------------------------------------------------------------------------
+# Adjacency-Seeded <=64v/124t Packed GPU Meshlets (3 B/tri uint8 micro-indices + 12 B/vert quantized)
+# ---------------------------------------------------------------------------
+
+comptime PACKED_MESHLET_MAX_VERTS: Int = 64
+comptime PACKED_MESHLET_MAX_TRIS: Int = 124
+comptime PACKED_VERTEX_BYTES: Int = 12  # 6B quant16 pos + 2B oct snorm8 normal + 4B f16 UV
+
+
+struct PackedMeshlet(Copyable, Movable):
+    """Nanite/meshoptimizer-parity compact GPU meshlet (`<=64v / <=124t`)."""
+
+    var vertex_offset: Int
+    var vertex_count: Int
+    var micro_index_offset: Int
+    var tri_count: Int
+    var aabb_min: Vec3
+    var aabb_max: Vec3
+    var center: Vec3
+    var radius: Float32
+    var cone_axis: Vec3
+    var cone_sin: Float32
+
+    def __init__(out self):
+        self.vertex_offset = 0
+        self.vertex_count = 0
+        self.micro_index_offset = 0
+        self.tri_count = 0
+        self.aabb_min = Vec3()
+        self.aabb_max = Vec3()
+        self.center = Vec3()
+        self.radius = Float32(0.0)
+        self.cone_axis = Vec3(0.0, 0.0, 1.0)
+        self.cone_sin = Float32(2.0)
+
+
+struct PackedMeshletBuffer(Copyable, Movable):
+    """Packed GPU meshlet payload: `uint32` remap + `uint8` micro-indices (`3 B/tri`) + `12 B/vert` attrs."""
+
+    var meshlets: List[PackedMeshlet]
+    var local_vertex_remap: List[UInt32]
+    var micro_indices: List[UInt8]
+    var quantized_vertices: List[UInt8]
+
+    def __init__(out self):
+        self.meshlets = List[PackedMeshlet]()
+        self.local_vertex_remap = List[UInt32]()
+        self.micro_indices = List[UInt8]()
+        self.quantized_vertices = List[UInt8]()
+
+    def total_payload_bytes(self) -> Int:
+        return len(self.micro_indices) + len(self.quantized_vertices)
+
+
+@always_inline
+def _pack_oct_snorm8(n_in: Vec3) -> Tuple[UInt8, UInt8]:
+    var ln = sqrt(n_in.x * n_in.x + n_in.y * n_in.y + n_in.z * n_in.z)
+    var nx = n_in.x / ln if ln > Float32(1.0e-7) else Float32(0.0)
+    var ny = n_in.y / ln if ln > Float32(1.0e-7) else Float32(1.0)
+    var nz = n_in.z / ln if ln > Float32(1.0e-7) else Float32(0.0)
+    var inv_l1 = Float32(1.0) / max(Float32(1.0e-7), abs(nx) + abs(ny) + abs(nz))
+    var ox = nx * inv_l1
+    var oy = ny * inv_l1
+    if nz < Float32(0.0):
+        var tx = (Float32(1.0) - abs(oy)) * (Float32(1.0) if ox >= Float32(0.0) else Float32(-1.0))
+        var ty = (Float32(1.0) - abs(ox)) * (Float32(1.0) if oy >= Float32(0.0) else Float32(-1.0))
+        ox = tx; oy = ty
+    var qx = max(-127, min(127, Int(ox * Float32(127.0))))
+    var qy = max(-127, min(127, Int(oy * Float32(127.0))))
+    return (UInt8(qx & 0xFF), UInt8(qy & 0xFF))
+
+
+def _pack_f16_le(v: Float32) -> Tuple[UInt8, UInt8]:
+    var h = Float16(v)
+    var bits = bitcast[DType.uint16, 1](SIMD[DType.float16, 1](h))[0]
+    return (UInt8(bits & UInt16(0xFF)), UInt8((bits >> UInt16(8)) & UInt16(0xFF)))
+
+
+def _pack_single_cluster_into_buffer(
+    mesh: NativeMesh,
+    cur_verts: List[Int],
+    cur_tri_indices: List[Int],
+    vert_in_cur: List[Int],
+    has_n: Bool,
+    has_uv: Bool,
+    mut out: PackedMeshletBuffer,
+):
+    """Packs one cluster's global vertices & triangle indices into canonical `12 B/vert + 3 B/tri` layout."""
+    var ml = PackedMeshlet()
+    ml.vertex_offset = len(out.local_vertex_remap)
+    ml.vertex_count = len(cur_verts)
+    ml.micro_index_offset = len(out.micro_indices)
+    ml.tri_count = len(cur_tri_indices) // 3
+
+    var bmin = Vec3(1.0e9, 1.0e9, 1.0e9)
+    var bmax = Vec3(-1.0e9, -1.0e9, -1.0e9)
+    for li in range(len(cur_verts)):
+        var gv = cur_verts[li]
+        var p = Vec3(mesh.positions[gv * 3], mesh.positions[gv * 3 + 1], mesh.positions[gv * 3 + 2])
+        bmin = Vec3(min(bmin.x, p.x), min(bmin.y, p.y), min(bmin.z, p.z))
+        bmax = Vec3(max(bmax.x, p.x), max(bmax.y, p.y), max(bmax.z, p.z))
+        out.local_vertex_remap.append(UInt32(gv))
+    ml.aabb_min = bmin
+    ml.aabb_max = bmax
+    ml.center = (bmin + bmax) * Float32(0.5)
+    var r2 = Float32(0.0)
+    for li in range(len(cur_verts)):
+        var gv = cur_verts[li]
+        var p = Vec3(mesh.positions[gv * 3], mesh.positions[gv * 3 + 1], mesh.positions[gv * 3 + 2])
+        r2 = max(r2, (p - ml.center).length_squared())
+    ml.radius = max(Float32(1.0e-5), sqrt(r2))
+
+    var ext = bmax - bmin
+    var inv_x = Float32(65535.0) / max(Float32(1.0e-6), ext.x)
+    var inv_y = Float32(65535.0) / max(Float32(1.0e-6), ext.y)
+    var inv_z = Float32(65535.0) / max(Float32(1.0e-6), ext.z)
+
+    for li in range(len(cur_verts)):
+        var gv = cur_verts[li]
+        var p = Vec3(mesh.positions[gv * 3], mesh.positions[gv * 3 + 1], mesh.positions[gv * 3 + 2])
+        var qx = UInt16(max(0, min(65535, Int((p.x - bmin.x) * inv_x + Float32(0.5)))))
+        var qy = UInt16(max(0, min(65535, Int((p.y - bmin.y) * inv_y + Float32(0.5)))))
+        var qz = UInt16(max(0, min(65535, Int((p.z - bmin.z) * inv_z + Float32(0.5)))))
+        out.quantized_vertices.append(UInt8(qx & UInt16(0xFF)))
+        out.quantized_vertices.append(UInt8((qx >> UInt16(8)) & UInt16(0xFF)))
+        out.quantized_vertices.append(UInt8(qy & UInt16(0xFF)))
+        out.quantized_vertices.append(UInt8((qy >> UInt16(8)) & UInt16(0xFF)))
+        out.quantized_vertices.append(UInt8(qz & UInt16(0xFF)))
+        out.quantized_vertices.append(UInt8((qz >> UInt16(8)) & UInt16(0xFF)))
+        var nrm = Vec3(mesh.normals[gv * 3], mesh.normals[gv * 3 + 1], mesh.normals[gv * 3 + 2]) if has_n else Vec3(0.0, 1.0, 0.0)
+        var oct = _pack_oct_snorm8(nrm)
+        out.quantized_vertices.append(oct[0])
+        out.quantized_vertices.append(oct[1])
+        var u = mesh.texcoords[gv * 2] if has_uv else Float32(0.0)
+        var v = mesh.texcoords[gv * 2 + 1] if has_uv else Float32(0.0)
+        var hu = _pack_f16_le(u)
+        var hv = _pack_f16_le(v)
+        out.quantized_vertices.append(hu[0]); out.quantized_vertices.append(hu[1])
+        out.quantized_vertices.append(hv[0]); out.quantized_vertices.append(hv[1])
+
+    var nt = len(cur_tri_indices) // 3
+    var tri_normals = List[Vec3](capacity=nt)
+    var n_sum = Vec3(0.0, 0.0, 0.0)
+    for ti in range(nt):
+        var i0 = cur_tri_indices[ti * 3]
+        var i1 = cur_tri_indices[ti * 3 + 1]
+        var i2 = cur_tri_indices[ti * 3 + 2]
+        out.micro_indices.append(UInt8(vert_in_cur[i0]))
+        out.micro_indices.append(UInt8(vert_in_cur[i1]))
+        out.micro_indices.append(UInt8(vert_in_cur[i2]))
+        var p0 = Vec3(mesh.positions[i0 * 3], mesh.positions[i0 * 3 + 1], mesh.positions[i0 * 3 + 2])
+        var p1 = Vec3(mesh.positions[i1 * 3], mesh.positions[i1 * 3 + 1], mesh.positions[i1 * 3 + 2])
+        var p2 = Vec3(mesh.positions[i2 * 3], mesh.positions[i2 * 3 + 1], mesh.positions[i2 * 3 + 2])
+        var cr = (p1 - p0).cross(p2 - p0)
+        var tn = cr.normalized() if cr.length_squared() > Float32(1.0e-12) else Vec3(0.0, 1.0, 0.0)
+        tri_normals.append(tn)
+        n_sum = n_sum + tn
+    if n_sum.length_squared() > Float32(1.0e-6):
+        var axis = n_sum.normalized()
+        var mindp = Float32(1.0)
+        for ti in range(nt):
+            mindp = min(mindp, axis.dot(tri_normals[ti]))
+        ml.cone_axis = axis
+        ml.cone_sin = sqrt(max(Float32(0.0), Float32(1.0) - mindp * mindp)) if mindp > Float32(0.0) else Float32(2.0)
+    out.meshlets.append(ml^)
+
+
+def pack_clusterized_meshlets(
+    mesh: NativeMesh,
+    clusters: List[List[Int]],
+    max_verts: Int = PACKED_MESHLET_MAX_VERTS,
+    max_tris: Int = PACKED_MESHLET_MAX_TRIS,
+) -> PackedMeshletBuffer:
+    """Packs canonical `sota_geometry_cluster_dag.clusterize_triangles` clusters into `PackedMeshletBuffer`
+    (`12 B/vert` quantized attributes + `3 B/tri` uint8 micro-indices), respecting `max_verts`/`max_tris`."""
+    var out = PackedMeshletBuffer()
+    var vc = mesh.vertex_count()
+    if vc == 0 or len(clusters) == 0:
+        return out^
+    var mv = max(3, min(255, max_verts))
+    var mt = max(1, max_tris)
+    var has_n = len(mesh.normals) >= vc * 3
+    var has_uv = len(mesh.texcoords) >= vc * 2
+    var vert_in_cur = List[Int](length=vc, fill=-1)
+    var cur_verts = List[Int](capacity=mv)
+    var cur_tris = List[Int](capacity=mt * 3)
+
+    for ci in range(len(clusters)):
+        ref ctris = clusters[ci]
+        var cnt = len(ctris) // 3
+        for ti in range(cnt):
+            var i0 = ctris[ti * 3]
+            var i1 = ctris[ti * 3 + 1]
+            var i2 = ctris[ti * 3 + 2]
+            if i0 < 0 or i0 >= vc or i1 < 0 or i1 >= vc or i2 < 0 or i2 >= vc:
+                continue
+            var extra = 0
+            if vert_in_cur[i0] < 0:
+                extra += 1
+            if i1 != i0 and vert_in_cur[i1] < 0:
+                extra += 1
+            if i2 != i0 and i2 != i1 and vert_in_cur[i2] < 0:
+                extra += 1
+            if len(cur_tris) // 3 >= mt or len(cur_verts) + extra > mv:
+                if len(cur_tris) > 0:
+                    _pack_single_cluster_into_buffer(mesh, cur_verts, cur_tris, vert_in_cur, has_n, has_uv, out)
+                    for li in range(len(cur_verts)):
+                        vert_in_cur[cur_verts[li]] = -1
+                    cur_verts.clear()
+                    cur_tris.clear()
+            for gv in [i0, i1, i2]:
+                if vert_in_cur[gv] < 0:
+                    vert_in_cur[gv] = len(cur_verts)
+                    cur_verts.append(gv)
+            cur_tris.append(i0); cur_tris.append(i1); cur_tris.append(i2)
+        if len(cur_tris) > 0:
+            _pack_single_cluster_into_buffer(mesh, cur_verts, cur_tris, vert_in_cur, has_n, has_uv, out)
+            for li in range(len(cur_verts)):
+                vert_in_cur[cur_verts[li]] = -1
+            cur_verts.clear()
+            cur_tris.clear()
+    return out^
+
+
+comptime PACKED_MESHLET_GPU_META_WORDS: Int = 8
+comptime PACKED_MESHLET_GPU_VERTEX_WORDS: Int = 3  # 12 B/vert = 3 x UInt32
+
+
+def export_packed_meshlet_buffer_gpu_words(
+    buf: PackedMeshletBuffer,
+) -> Tuple[List[UInt32], List[UInt32], List[UInt32]]:
+    """Packs `PackedMeshletBuffer` into 32-bit GPU SSBO word streams for SPIR-V vertex-pull unpacking:
+    - `meta_words` (8 words/meshlet):
+      `[0..2]` `aabb_min.xyz`, `[3..5]` `aabb_extent.xyz`,
+      `[6]` `vertex_offset`, `[7]` `(micro_index_offset << 8) | (tri_count & 0xFF)`.
+    - `vtx_words` (3 words/vert = 12 B/vert):
+      `[0]` `(qy << 16) | qx`, `[1]` `(oct_ny << 24) | (oct_nx << 16) | qz`, `[2]` `(f16_v << 16) | f16_u`.
+    - `idx_words` (`UInt8` micro-indices packed little-endian 4 bytes per `UInt32`)."""
+    var nm = len(buf.meshlets)
+    var meta = List[UInt32](capacity=nm * PACKED_MESHLET_GPU_META_WORDS)
+    for mi in range(nm):
+        ref ml = buf.meshlets[mi]
+        var ext = ml.aabb_max - ml.aabb_min
+        meta.append(bitcast[DType.uint32](ml.aabb_min.x))
+        meta.append(bitcast[DType.uint32](ml.aabb_min.y))
+        meta.append(bitcast[DType.uint32](ml.aabb_min.z))
+        meta.append(bitcast[DType.uint32](ext.x))
+        meta.append(bitcast[DType.uint32](ext.y))
+        meta.append(bitcast[DType.uint32](ext.z))
+        meta.append(UInt32(ml.vertex_offset))
+        meta.append((UInt32(ml.micro_index_offset) << UInt32(8)) | UInt32(ml.tri_count & 0xFF))
+
+    var nb_v = len(buf.quantized_vertices)
+    var nv_words = (nb_v + 3) // 4
+    var vtx = List[UInt32](capacity=nv_words)
+    for wi in range(nv_words):
+        var o = wi * 4
+        var b0 = UInt32(buf.quantized_vertices[o]) if o < nb_v else UInt32(0)
+        var b1 = UInt32(buf.quantized_vertices[o + 1]) if o + 1 < nb_v else UInt32(0)
+        var b2 = UInt32(buf.quantized_vertices[o + 2]) if o + 2 < nb_v else UInt32(0)
+        var b3 = UInt32(buf.quantized_vertices[o + 3]) if o + 3 < nb_v else UInt32(0)
+        vtx.append(b0 | (b1 << UInt32(8)) | (b2 << UInt32(16)) | (b3 << UInt32(24)))
+
+    var nb_i = len(buf.micro_indices)
+    var ni_words = (nb_i + 3) // 4
+    var idx = List[UInt32](capacity=ni_words)
+    for wi in range(ni_words):
+        var o = wi * 4
+        var b0 = UInt32(buf.micro_indices[o]) if o < nb_i else UInt32(0)
+        var b1 = UInt32(buf.micro_indices[o + 1]) if o + 1 < nb_i else UInt32(0)
+        var b2 = UInt32(buf.micro_indices[o + 2]) if o + 2 < nb_i else UInt32(0)
+        var b3 = UInt32(buf.micro_indices[o + 3]) if o + 3 < nb_i else UInt32(0)
+        idx.append(b0 | (b1 << UInt32(8)) | (b2 << UInt32(16)) | (b3 << UInt32(24)))
+    return (meta^, vtx^, idx^)
+
+
+def unpack_packed_meshlet_positions(buf: PackedMeshletBuffer, meshlet_idx: Int) -> List[Vec3]:
+    """Dequantize local vertex positions of one `PackedMeshlet` for verification."""
+    var out = List[Vec3]()
+    if meshlet_idx < 0 or meshlet_idx >= len(buf.meshlets):
+        return out^
+    ref ml = buf.meshlets[meshlet_idx]
+    var ext = ml.aabb_max - ml.aabb_min
+    var sx = ext.x / Float32(65535.0)
+    var sy = ext.y / Float32(65535.0)
+    var sz = ext.z / Float32(65535.0)
+    var base = ml.vertex_offset * PACKED_VERTEX_BYTES
+    for i in range(ml.vertex_count):
+        var o = base + i * PACKED_VERTEX_BYTES
+        var qx = Int(buf.quantized_vertices[o]) | (Int(buf.quantized_vertices[o + 1]) << 8)
+        var qy = Int(buf.quantized_vertices[o + 2]) | (Int(buf.quantized_vertices[o + 3]) << 8)
+        var qz = Int(buf.quantized_vertices[o + 4]) | (Int(buf.quantized_vertices[o + 5]) << 8)
+        out.append(Vec3(ml.aabb_min.x + Float32(qx) * sx, ml.aabb_min.y + Float32(qy) * sy, ml.aabb_min.z + Float32(qz) * sz))
+    return out^
+
+
+comptime FLVM_PAGE_HEADER_WORDS: Int = 8  # [0..2]=aabb_min, [3..5]=aabb_ext, [6]=vtx_word_off, [7]=mi_byte_off
+
+
+def pack_flvm_page_words(
+    mesh: NativeMesh,
+    quant_verts_in: List[UInt8] = List[UInt8](),
+    micro_idx_in: List[UInt8] = List[UInt8](),
+) -> Tuple[List[UInt32], Int, Int]:
+    """Packs a streamed `FLVM` cluster into the exact GPU page-pool ABI consumed by
+    `visbuffer_packed_meshlet_vertex_shader` (`aaa_visbuffer.mojo`, #003/#065):
+      - `words[0..2]` = `aabb_min.xyz` (f32 bits)
+      - `words[3..5]` = `aabb_ext.xyz` (f32 bits)
+      - `words[6]`    = `vtx_word_off` (`8 + mi_words`, word offset from page base to 12 B/vert stream)
+      - `words[7]`    = `mi_byte_off` (`32`, byte offset from page base to 3 B/tri micro-index stream)
+      - `words[8 .. 8 + mi_words)`: little-endian packed `UInt8` micro-indices
+      - `words[8 + mi_words ..]`: `3 UInt32/vert` quantized vertex stream (`12 B/vert`).
+    Returns `(page_words, tri_count, vert_count)`."""
+    var words = List[UInt32]()
+    var vc = mesh.vertex_count()
+    var tc = len(mesh.indices) // 3
+    if vc <= 0 or tc <= 0:
+        return (words^, 0, 0)
+
+    var aabb_min = Vec3(1e30, 1e30, 1e30)
+    var aabb_max = Vec3(-1e30, -1e30, -1e30)
+    var qv: List[UInt8]
+    var mi: List[UInt8]
+    var out_tris: Int
+    var out_verts: Int
+
+    if len(quant_verts_in) >= PACKED_VERTEX_BYTES and len(micro_idx_in) >= 3 and vc <= 255:
+        for vi in range(vc):
+            var px = mesh.positions[vi * 3 + 0]
+            var py = mesh.positions[vi * 3 + 1]
+            var pz = mesh.positions[vi * 3 + 2]
+            aabb_min = Vec3(min(aabb_min.x, px), min(aabb_min.y, py), min(aabb_min.z, pz))
+            aabb_max = Vec3(max(aabb_max.x, px), max(aabb_max.y, py), max(aabb_max.z, pz))
+        qv = quant_verts_in.copy()
+        mi = micro_idx_in.copy()
+        out_verts = len(qv) // PACKED_VERTEX_BYTES
+        out_tris = len(mi) // 3
+    else:
+        var clusters = List[List[Int]](capacity=1)
+        clusters.append(mesh.indices.copy())
+        var pbuf = pack_clusterized_meshlets(mesh, clusters, max_verts=255, max_tris=255)
+        if len(pbuf.meshlets) == 0:
+            return (words^, 0, 0)
+        ref ml = pbuf.meshlets[0]
+        aabb_min = ml.aabb_min
+        aabb_max = ml.aabb_max
+        out_verts = ml.vertex_count
+        out_tris = ml.tri_count
+        var v_b0 = ml.vertex_offset * PACKED_VERTEX_BYTES
+        var v_b1 = min(len(pbuf.quantized_vertices), v_b0 + ml.vertex_count * PACKED_VERTEX_BYTES)
+        qv = List[UInt8](capacity=max(0, v_b1 - v_b0))
+        for bi in range(v_b0, v_b1):
+            qv.append(pbuf.quantized_vertices[bi])
+        var m_b0 = ml.micro_index_offset
+        var m_b1 = min(len(pbuf.micro_indices), m_b0 + ml.tri_count * 3)
+        mi = List[UInt8](capacity=max(0, m_b1 - m_b0))
+        for bi in range(m_b0, m_b1):
+            mi.append(pbuf.micro_indices[bi])
+
+    var ext = aabb_max - aabb_min
+    var nb_i = len(mi)
+    var mi_words = (nb_i + 3) // 4
+    var nb_v = len(qv)
+    var vtx_words = (nb_v + 3) // 4
+    var mi_byte_off = FLVM_PAGE_HEADER_WORDS * 4
+    var vtx_word_off = FLVM_PAGE_HEADER_WORDS + mi_words
+
+    words = List[UInt32](capacity=FLVM_PAGE_HEADER_WORDS + mi_words + vtx_words)
+    words.append(bitcast[DType.uint32](aabb_min.x))
+    words.append(bitcast[DType.uint32](aabb_min.y))
+    words.append(bitcast[DType.uint32](aabb_min.z))
+    words.append(bitcast[DType.uint32](ext.x))
+    words.append(bitcast[DType.uint32](ext.y))
+    words.append(bitcast[DType.uint32](ext.z))
+    words.append(UInt32(vtx_word_off))
+    words.append(UInt32(mi_byte_off))
+    for wi in range(mi_words):
+        var o = wi * 4
+        var b0 = UInt32(mi[o]) if o < nb_i else UInt32(0)
+        var b1 = UInt32(mi[o + 1]) if o + 1 < nb_i else UInt32(0)
+        var b2 = UInt32(mi[o + 2]) if o + 2 < nb_i else UInt32(0)
+        var b3 = UInt32(mi[o + 3]) if o + 3 < nb_i else UInt32(0)
+        words.append(b0 | (b1 << UInt32(8)) | (b2 << UInt32(16)) | (b3 << UInt32(24)))
+    for wi in range(vtx_words):
+        var o = wi * 4
+        var b0 = UInt32(qv[o]) if o < nb_v else UInt32(0)
+        var b1 = UInt32(qv[o + 1]) if o + 1 < nb_v else UInt32(0)
+        var b2 = UInt32(qv[o + 2]) if o + 2 < nb_v else UInt32(0)
+        var b3 = UInt32(qv[o + 3]) if o + 3 < nb_v else UInt32(0)
+        words.append(b0 | (b1 << UInt32(8)) | (b2 << UInt32(16)) | (b3 << UInt32(24)))
+    return (words^, out_tris, out_verts)
+
+
+def unpack_flvm_page_corner_positions(page_words: List[UInt32], tri_count: Int) -> List[Vec3]:
+    """CPU reference decoder mirroring `visbuffer_packed_meshlet_vertex_shader` (`aaa_visbuffer.mojo`)
+    1:1: reads the 8-word page header + micro-indices + quantized vertices to decode corner positions."""
+    var out = List[Vec3]()
+    if len(page_words) < FLVM_PAGE_HEADER_WORDS or tri_count <= 0:
+        return out^
+    var min_x = bitcast[DType.float32](page_words[0])
+    var min_y = bitcast[DType.float32](page_words[1])
+    var min_z = bitcast[DType.float32](page_words[2])
+    var ext_x = bitcast[DType.float32](page_words[3])
+    var ext_y = bitcast[DType.float32](page_words[4])
+    var ext_z = bitcast[DType.float32](page_words[5])
+    var v_off = Int(page_words[6])
+    var mi_off = Int(page_words[7])
+    var inv16 = Float32(1.0 / 65535.0)
+    for corner_idx in range(tri_count * 3):
+        var bpos = mi_off + corner_idx
+        var wi = bpos >> 2
+        if wi < 0 or wi >= len(page_words):
+            break
+        var lv = Int((page_words[wi] >> UInt32((bpos & 3) * 8)) & UInt32(0xFF))
+        var vw = v_off + lv * 3
+        if vw + 1 >= len(page_words):
+            break
+        var fw0 = page_words[vw]
+        var fw1 = page_words[vw + 1]
+        var px = Float32(Int(fw0 & UInt32(0xFFFF))) * inv16 * ext_x + min_x
+        var py = Float32(Int(fw0 >> UInt32(16))) * inv16 * ext_y + min_y
+        var pz = Float32(Int(fw1 & UInt32(0xFFFF))) * inv16 * ext_z + min_z
+        out.append(Vec3(px, py, pz))
+    return out^

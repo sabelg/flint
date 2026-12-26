@@ -8,6 +8,7 @@ from std.collections import List
 from std.ffi import external_call
 from std.math import abs, max, sqrt
 from flint.anim.animator import Animator
+from flint.anim.inertialize import halflife_to_bollo_duration
 from flint.anim.correctives import RbfPoseDriver
 from flint.anim.flanim_ecs import solve_foot_plant_world
 from flint.anim.graph import AnimGraphDef, Condition, OP_GT, StateDef
@@ -559,17 +560,24 @@ def test_t3_anim_pose_slerp(mut ctx: TestContext) raises:
 
     anim.set(0, Float32(1.0))
     var mid_y = Float32(0.0)
-    for f in range(18):
+    var duration = halflife_to_bollo_duration(g.default_blend)
+    var blend_ticks = Int(duration / dt) + 1
+    var prev_y = skel.pose.r[0].y
+    for tick in range(1, blend_ticks + 1):
         anim.update(model, 0, dt)
         skel.apply_pose(anim.pose, model)
-        if f == 5:
-            mid_y = skel.pose.r[0].y
+        var y = skel.pose.r[0].y
+        ctx.assert_true(y >= prev_y - 1.0e-5, "Pelvis rotation progresses toward the Run pose")
+        prev_y = y
+        if tick == blend_ticks // 2:
+            mid_y = y
 
     var p_check = Pose(2)
     p_check.assign(anim.pose)
     blend_into(p_check, anim.pose, Float32(0.5))
     ctx.assert_equal(anim.state, 0, "Animator completes transition to Run")
-    ctx.assert_true(mid_y > Float32(0.02) and mid_y < Float32(0.38), "crossfade blends intermediate Pelvis rotation")
+    ctx.assert_approx(mid_y, 0.19509, 0.02, "Pelvis is near half the 45-degree turn at mid-blend")
+    ctx.assert_approx(skel.pose.r[0].y, 0.3826834, 0.001, "Pelvis reaches the authored Run rotation")
     ctx.assert_approx(_quat_norm_sq(skel.pose.r[0]), 1.0, 0.001, "blended skeleton rotation stays normalized")
 
 
@@ -671,21 +679,81 @@ def test_t3_trail_braking_weight_transfer(mut ctx: TestContext) raises:
 def run_all(mut ctx: TestContext) raises:
     ctx.start_suite("T3_CrossFeature_PhysicsAnim")
 
-    try: test_t3_broadphase_to_solver_candidates(ctx); ctx.record_pass("test_t3_broadphase_to_solver_candidates") except e: ctx.record_fail("test_t3_broadphase_to_solver_candidates", String(e))
-    try: test_t3_ik_foot_placement_surface_normal(ctx); ctx.record_pass("test_t3_ik_foot_placement_surface_normal") except e: ctx.record_fail("test_t3_ik_foot_placement_surface_normal", String(e))
-    try: test_t3_aim_head_tracking(ctx); ctx.record_pass("test_t3_aim_head_tracking") except e: ctx.record_fail("test_t3_aim_head_tracking", String(e))
-    try: test_t3_pacejka_to_wheel_impulse(ctx); ctx.record_pass("test_t3_pacejka_to_wheel_impulse") except e: ctx.record_fail("test_t3_pacejka_to_wheel_impulse", String(e))
-    try: test_t3_impact_velocity_to_audio_resonance(ctx); ctx.record_pass("test_t3_impact_velocity_to_audio_resonance") except e: ctx.record_fail("test_t3_impact_velocity_to_audio_resonance", String(e))
-    try: test_t3_moving_body_doppler_audio(ctx); ctx.record_pass("test_t3_moving_body_doppler_audio") except e: ctx.record_fail("test_t3_moving_body_doppler_audio", String(e))
-    try: test_t3_collision_filtering_ragdoll(ctx); ctx.record_pass("test_t3_collision_filtering_ragdoll") except e: ctx.record_fail("test_t3_collision_filtering_ragdoll", String(e))
-    try: test_t3_rodrigues_joint_lever_arm(ctx); ctx.record_pass("test_t3_rodrigues_joint_lever_arm") except e: ctx.record_fail("test_t3_rodrigues_joint_lever_arm", String(e))
-    try: test_t3_suspension_compression_load(ctx); ctx.record_pass("test_t3_suspension_compression_load") except e: ctx.record_fail("test_t3_suspension_compression_load", String(e))
-    try: test_t3_replay_physics_snapshot(ctx); ctx.record_pass("test_t3_replay_physics_snapshot") except e: ctx.record_fail("test_t3_replay_physics_snapshot", String(e))
-    try: test_t3_acceleration_filtering_svf(ctx); ctx.record_pass("test_t3_acceleration_filtering_svf") except e: ctx.record_fail("test_t3_acceleration_filtering_svf", String(e))
-    try: test_t3_anim_pose_slerp(ctx); ctx.record_pass("test_t3_anim_pose_slerp") except e: ctx.record_fail("test_t3_anim_pose_slerp", String(e))
-    try: test_t3_simultaneous_ik_and_aim(ctx); ctx.record_pass("test_t3_simultaneous_ik_and_aim") except e: ctx.record_fail("test_t3_simultaneous_ik_and_aim", String(e))
-    try: test_t3_aero_drag_decay(ctx); ctx.record_pass("test_t3_aero_drag_decay") except e: ctx.record_fail("test_t3_aero_drag_decay", String(e))
-    try: test_t3_trail_braking_weight_transfer(ctx); ctx.record_pass("test_t3_trail_braking_weight_transfer") except e: ctx.record_fail("test_t3_trail_braking_weight_transfer", String(e))
+    try:
+        test_t3_broadphase_to_solver_candidates(ctx)
+        ctx.record_pass("test_t3_broadphase_to_solver_candidates")
+    except e:
+        ctx.record_fail("test_t3_broadphase_to_solver_candidates", String(e))
+    try:
+        test_t3_ik_foot_placement_surface_normal(ctx)
+        ctx.record_pass("test_t3_ik_foot_placement_surface_normal")
+    except e:
+        ctx.record_fail("test_t3_ik_foot_placement_surface_normal", String(e))
+    try:
+        test_t3_aim_head_tracking(ctx)
+        ctx.record_pass("test_t3_aim_head_tracking")
+    except e:
+        ctx.record_fail("test_t3_aim_head_tracking", String(e))
+    try:
+        test_t3_pacejka_to_wheel_impulse(ctx)
+        ctx.record_pass("test_t3_pacejka_to_wheel_impulse")
+    except e:
+        ctx.record_fail("test_t3_pacejka_to_wheel_impulse", String(e))
+    try:
+        test_t3_impact_velocity_to_audio_resonance(ctx)
+        ctx.record_pass("test_t3_impact_velocity_to_audio_resonance")
+    except e:
+        ctx.record_fail("test_t3_impact_velocity_to_audio_resonance", String(e))
+    try:
+        test_t3_moving_body_doppler_audio(ctx)
+        ctx.record_pass("test_t3_moving_body_doppler_audio")
+    except e:
+        ctx.record_fail("test_t3_moving_body_doppler_audio", String(e))
+    try:
+        test_t3_collision_filtering_ragdoll(ctx)
+        ctx.record_pass("test_t3_collision_filtering_ragdoll")
+    except e:
+        ctx.record_fail("test_t3_collision_filtering_ragdoll", String(e))
+    try:
+        test_t3_rodrigues_joint_lever_arm(ctx)
+        ctx.record_pass("test_t3_rodrigues_joint_lever_arm")
+    except e:
+        ctx.record_fail("test_t3_rodrigues_joint_lever_arm", String(e))
+    try:
+        test_t3_suspension_compression_load(ctx)
+        ctx.record_pass("test_t3_suspension_compression_load")
+    except e:
+        ctx.record_fail("test_t3_suspension_compression_load", String(e))
+    try:
+        test_t3_replay_physics_snapshot(ctx)
+        ctx.record_pass("test_t3_replay_physics_snapshot")
+    except e:
+        ctx.record_fail("test_t3_replay_physics_snapshot", String(e))
+    try:
+        test_t3_acceleration_filtering_svf(ctx)
+        ctx.record_pass("test_t3_acceleration_filtering_svf")
+    except e:
+        ctx.record_fail("test_t3_acceleration_filtering_svf", String(e))
+    try:
+        test_t3_anim_pose_slerp(ctx)
+        ctx.record_pass("test_t3_anim_pose_slerp")
+    except e:
+        ctx.record_fail("test_t3_anim_pose_slerp", String(e))
+    try:
+        test_t3_simultaneous_ik_and_aim(ctx)
+        ctx.record_pass("test_t3_simultaneous_ik_and_aim")
+    except e:
+        ctx.record_fail("test_t3_simultaneous_ik_and_aim", String(e))
+    try:
+        test_t3_aero_drag_decay(ctx)
+        ctx.record_pass("test_t3_aero_drag_decay")
+    except e:
+        ctx.record_fail("test_t3_aero_drag_decay", String(e))
+    try:
+        test_t3_trail_braking_weight_transfer(ctx)
+        ctx.record_pass("test_t3_trail_braking_weight_transfer")
+    except e:
+        ctx.record_fail("test_t3_trail_braking_weight_transfer", String(e))
 
 
 def main() raises:

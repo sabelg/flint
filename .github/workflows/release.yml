@@ -1,0 +1,549 @@
+name: Release Flint Engine v5 SDK
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "SemVer release version (e.g. v5.0.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  build-sdk:
+    name: Build Linux ${{ matrix.arch }} SDK tarball
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - uses: prefix-dev/setup-pixi@ba3bb36eb2066252b2363392b7739741bb777659 # v0.8.1
+        with:
+          run-install: false
+
+      - name: Cache pixi environment
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            .pixi
+            ~/.cache/rattler
+          key: pixi-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('pixi.toml', 'pixi.lock') }}
+          restore-keys: |
+            pixi-${{ runner.os }}-${{ matrix.arch }}-
+
+      - name: Install Mojo 1.3 toolchain
+        run: pixi install
+
+      - name: Install system build dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1 chrpath
+
+      - name: Determine release version
+        id: meta
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            VER="${{ inputs.version }}"
+          else
+            VER="${GITHUB_REF_NAME}"
+          fi
+          VER="${VER#v}"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Build precompiled Flint SDK binaries (--Werror)
+        run: |
+          mkdir -p build/release-bin
+          bash tools/flint.sh build studio
+          if [[ -x build/flint-studio ]]; then
+            cp build/flint-studio build/release-bin/flint-studio
+          fi
+          pixi run mojo build tools/gate_verify.mojo -o build/release-bin/flint-verify \
+            -I src -O3 --fp-mode contract=off --Werror
+
+      - name: Run standalone pre-release gate & smoke tests
+        run: |
+          bash tools/sync_from_deepsong.sh --verify
+          bash tools/flint.sh test --check-orphans
+          python3 tools/test_flint_pkg.py
+          python3 tools/test_flint_bench.py
+          python3 tools/test_web_dx_publish.py
+          bash tools/flint.sh build cycles -j 2
+          build/flint-cycles-test
+          bash tools/flint.sh build unit -j 3
+          build/flint-hygiene-cooker-test
+          build/flint-embedded-ide-test
+          build/flint-v6-wasm-jit-test
+          for c in /usr/share/vulkan/icd.d/lvp_icd.json /usr/share/vulkan/icd.d/lvp_icd.x86_64.json /usr/share/vulkan/icd.d/lvp_icd.aarch64.json /etc/vulkan/icd.d/lvp_icd.json; do
+            if [[ -f "$c" ]]; then
+              export VK_ICD_FILENAMES="$c" VK_DRIVER_FILES="$c"
+              break
+            fi
+          done
+          FLINT_HEADLESS=1 build/flint-test
+
+      - name: Package SDK tarball
+        env:
+          SDK_VERSION: ${{ steps.meta.outputs.version }}
+          SDK_ARCH: ${{ matrix.arch }}
+        run: |
+          STAGE="build/flint-sdk-${SDK_VERSION}-linux-${SDK_ARCH}"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE/bin" "$STAGE/src" "$STAGE/tools" "$STAGE/examples/sketches/learn"
+          cp -R src/flint "$STAGE/src/flint"
+          cp -R tools/* "$STAGE/tools/"
+          cp -R examples/sketch_host "$STAGE/examples/sketch_host"
+          cp -R examples/studio "$STAGE/examples/studio"
+          if [[ -f examples/sketches/learn/first_cube.mojo ]]; then
+            cp examples/sketches/learn/first_cube.mojo "$STAGE/examples/sketches/learn/"
+          fi
+          if [[ -f pixi.toml ]]; then cp pixi.toml "$STAGE/"; fi
+          if [[ -f pixi.lock ]]; then cp pixi.lock "$STAGE/"; fi
+          if [[ -d build/release-bin ]]; then
+            cp -a build/release-bin/* "$STAGE/bin/" 2>/dev/null || true
+          fi
+          cat > "$STAGE/bin/flint" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+          exec python3 "$HERE/tools/flint_cli.py" "$@"
+          EOF
+          chmod +x "$STAGE/bin/flint"
+          "$STAGE/bin/flint" version
+          for doc in LICENSE NOTICE SECURITY.md README.md CHANGELOG.md; do
+            if [[ -f "$doc" ]]; then cp "$doc" "$STAGE/"; fi
+          done
+          if [[ -d licenses ]]; then
+            cp -R licenses "$STAGE/licenses"
+          fi
+          python3 - "$STAGE/sdk-manifest.json" "$SDK_VERSION" "$SDK_ARCH" <<'PYEOF'
+          import json, sys
+          from pathlib import Path
+          out, ver, arch = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+          out.write_text(json.dumps({
+              "name": "flint-sdk",
+              "version": ver,
+              "os": "linux",
+              "arch": arch,
+              "entrypoint": "bin/flint",
+              "include_dir": "src",
+              "license": "Apache-2.0 WITH LLVM-exception",
+          }, indent=2) + "\n", encoding="utf-8")
+          PYEOF
+          mkdir -p dist
+          SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct 2>/dev/null || echo 1700000000)}"
+          TARBALL="dist/flint-sdk-${SDK_VERSION}-linux-${SDK_ARCH}.tar.gz"
+          tar --sort=name --mtime="@${SOURCE_DATE_EPOCH:-1700000000}" --owner=0 --group=0 --numeric-owner \
+            -C build -cf - "flint-sdk-${SDK_VERSION}-linux-${SDK_ARCH}" | gzip -n > "$TARBALL"
+          cp "$TARBALL" "dist/flint-sdk-latest-linux-${SDK_ARCH}.tar.gz"
+          (
+            cd dist
+            sha256sum "flint-sdk-${SDK_VERSION}-linux-${SDK_ARCH}.tar.gz" > "flint-sdk-${SDK_VERSION}-linux-${SDK_ARCH}.tar.gz.sha256"
+            sha256sum "flint-sdk-latest-linux-${SDK_ARCH}.tar.gz" > "flint-sdk-latest-linux-${SDK_ARCH}.tar.gz.sha256"
+          )
+
+      - name: Package IDE Companion .vsix (zero-npm stdlib packager)
+        if: matrix.arch == 'x86_64'
+        env:
+          SDK_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          VSIX_OUT="dist/flint-engine-companion-${SDK_VERSION}.vsix"
+          python3 tools/flint_cli.py vsix --version "${SDK_VERSION}" --out "$VSIX_OUT" --json
+          (cd dist && sha256sum "flint-engine-companion-${SDK_VERSION}.vsix" > "flint-engine-companion-${SDK_VERSION}.vsix.sha256")
+
+      - name: Upload SDK tarball artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: flint-sdk-linux-${{ matrix.arch }}
+          path: dist/
+
+  build-sdk-macos:
+    name: Build macOS darwin-arm64 SDK tarball
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - uses: prefix-dev/setup-pixi@ba3bb36eb2066252b2363392b7739741bb777659 # v0.8.1
+        with:
+          run-install: false
+
+      - name: Cache pixi environment (macOS arm64)
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            .pixi
+            ~/Library/Caches/rattler/cache
+          key: pixi-${{ runner.os }}-arm64-${{ hashFiles('pixi.toml', 'pixi.lock') }}
+          restore-keys: |
+            pixi-${{ runner.os }}-arm64-
+
+      - name: Install Mojo 1.3 toolchain, MoltenVK & gnu-tar
+        run: |
+          pixi install
+          brew install molten-vk vulkan-loader gnu-tar
+          BREW_PREFIX="$(brew --prefix)"
+          echo "VK_ICD_FILENAMES=${BREW_PREFIX}/etc/vulkan/icd.d/MoltenVK_icd.json" >> "$GITHUB_ENV"
+          echo "VK_DRIVER_FILES=${BREW_PREFIX}/etc/vulkan/icd.d/MoltenVK_icd.json" >> "$GITHUB_ENV"
+          echo "DYLD_FALLBACK_LIBRARY_PATH=${BREW_PREFIX}/lib:${DYLD_FALLBACK_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+
+      - name: Determine release version
+        id: meta
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            VER="${{ inputs.version }}"
+          else
+            VER="${GITHUB_REF_NAME}"
+          fi
+          VER="${VER#v}"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Build & smoke precompiled macOS SDK binaries (--Werror)
+        run: |
+          mkdir -p build/release-bin
+          export FLINT_NO_BUILD_STAMP_MOJO=1
+          # The hosted M1 VM cannot auto-detect a Metal compilation target.
+          pixi run mojo build --target-accelerator apple-m1 examples/studio/main.mojo -I src -I tests -O3 --fp-mode contract=off --Werror -o build/release-bin/flint-studio
+          FLINT_HEADLESS=1 ./build/release-bin/flint-studio --headless-smoke
+          pixi run mojo build --target-accelerator apple-m1 tools/gate_verify.mojo -I src -O3 --fp-mode contract=off --Werror -o build/release-bin/flint-verify
+          # Verify ARM64 macOS Pure-Mojo Wasm 2.0 W^X JIT suite (-O3 --Werror)
+          pixi run mojo build --target-accelerator apple-m1 tests/test_flint_v6_wasm_jit.mojo -I src -I tests -O3 --fp-mode contract=off --Werror -o build/flint-v6-wasm-jit-macos
+          ./build/flint-v6-wasm-jit-macos
+
+      - name: Sign & optionally notarize macOS SDK binaries (Developer ID)
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_NOTARY_PROFILE: ${{ secrets.APPLE_NOTARY_PROFILE }}
+        run: |
+          if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
+            for bin in build/release-bin/*; do
+              [[ -f "$bin" ]] || continue
+              codesign --force --timestamp --options runtime --sign "$APPLE_SIGNING_IDENTITY" "$bin"
+            done
+            if [[ -n "${APPLE_NOTARY_PROFILE:-}" ]]; then
+              ditto -c -k --keepParent build/release-bin build/macos-release-bin-notary.zip
+              xcrun notarytool submit build/macos-release-bin-notary.zip --keychain-profile "$APPLE_NOTARY_PROFILE" --wait
+            fi
+          else
+            echo "[macOS Release] APPLE_SIGNING_IDENTITY secret not set; skipping Developer ID codesign (refusing silent ad-hoc signing)."
+          fi
+
+      - name: Package macOS darwin-arm64 SDK tarball
+        env:
+          SDK_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          STAGE="build/flint-sdk-${SDK_VERSION}-darwin-arm64"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE/bin" "$STAGE/src" "$STAGE/tools" "$STAGE/examples/sketches/learn"
+          cp -R src/flint "$STAGE/src/flint"
+          cp -R tools/* "$STAGE/tools/"
+          cp -R examples/sketch_host "$STAGE/examples/sketch_host"
+          cp -R examples/studio "$STAGE/examples/studio"
+          if [[ -f examples/sketches/learn/first_cube.mojo ]]; then
+            cp examples/sketches/learn/first_cube.mojo "$STAGE/examples/sketches/learn/"
+          fi
+          if [[ -f pixi.toml ]]; then cp pixi.toml "$STAGE/"; fi
+          if [[ -f pixi.lock ]]; then cp pixi.lock "$STAGE/"; fi
+          cp -a build/release-bin/* "$STAGE/bin/"
+          cat > "$STAGE/bin/flint" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+          exec python3 "$HERE/tools/flint_cli.py" "$@"
+          EOF
+          chmod +x "$STAGE/bin/flint"
+          "$STAGE/bin/flint" version
+          for doc in LICENSE NOTICE SECURITY.md README.md CHANGELOG.md; do
+            if [[ -f "$doc" ]]; then cp "$doc" "$STAGE/"; fi
+          done
+          if [[ -d licenses ]]; then
+            cp -R licenses "$STAGE/licenses"
+          fi
+          python3 - "$STAGE/sdk-manifest.json" "$SDK_VERSION" <<'PYEOF'
+          import json, sys
+          from pathlib import Path
+          out, ver = Path(sys.argv[1]), sys.argv[2]
+          out.write_text(json.dumps({
+              "name": "flint-sdk",
+              "version": ver,
+              "os": "darwin",
+              "arch": "arm64",
+              "entrypoint": "bin/flint",
+              "include_dir": "src",
+              "license": "Apache-2.0 WITH LLVM-exception",
+          }, indent=2) + "\n", encoding="utf-8")
+          PYEOF
+          mkdir -p dist
+          SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct 2>/dev/null || echo 1700000000)}"
+          TARBALL="dist/flint-sdk-${SDK_VERSION}-darwin-arm64.tar.gz"
+          gtar --sort=name --mtime="@${SOURCE_DATE_EPOCH:-1700000000}" --owner=0 --group=0 --numeric-owner \
+            -C build -cf - "flint-sdk-${SDK_VERSION}-darwin-arm64" | gzip -n > "$TARBALL"
+          cp "$TARBALL" "dist/flint-sdk-latest-darwin-arm64.tar.gz"
+          (
+            cd dist
+            shasum -a 256 "flint-sdk-${SDK_VERSION}-darwin-arm64.tar.gz" > "flint-sdk-${SDK_VERSION}-darwin-arm64.tar.gz.sha256"
+            shasum -a 256 "flint-sdk-latest-darwin-arm64.tar.gz" > "flint-sdk-latest-darwin-arm64.tar.gz.sha256"
+          )
+
+      - name: Upload macOS SDK tarball artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: flint-sdk-darwin-arm64
+          path: dist/
+
+  build-sdk-windows:
+    name: Build Windows x86_64 SDK package
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Determine release version
+        id: meta
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $ver = "${{ inputs.version }}"
+          } else {
+            $ver = "${{ github.ref_name }}"
+          }
+          $ver = $ver.TrimStart("v")
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "tag=v$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Resolve native Windows Mojo SDK (or pixi win-64 when available)
+        id: mojo
+        shell: pwsh
+        run: ./.github/scripts/resolve-windows-mojo.ps1
+
+      - name: Build Windows binaries when native Mojo SDK is present
+        if: steps.mojo.outputs.has_native_mojo == 'true'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path build/release-bin | Out-Null
+          $env:FLINT_NO_BUILD_STAMP_MOJO = "1"
+          & "${{ steps.mojo.outputs.mojo_bin }}" build examples/studio/main.mojo -I src -I tests -O3 --fp-mode contract=off --Werror -o build/release-bin/flint-studio.exe
+          & "${{ steps.mojo.outputs.mojo_bin }}" build tools/gate_verify.mojo -I src -O3 --fp-mode contract=off --Werror -o build/release-bin/flint-verify.exe
+
+      - name: Sign Windows SDK binaries when WINDOWS_SIGN_CERT is configured
+        if: steps.mojo.outputs.has_native_mojo == 'true'
+        env:
+          WINDOWS_SIGN_CERT: ${{ secrets.WINDOWS_SIGN_CERT }}
+          WINDOWS_SIGN_PASSWORD: ${{ secrets.WINDOWS_SIGN_PASSWORD }}
+          WINDOWS_TIMESTAMP_URL: ${{ vars.WINDOWS_TIMESTAMP_URL || 'http://timestamp.digicert.com' }}
+        shell: pwsh
+        run: |
+          if (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_CERT)) {
+            $signtool = Get-Command signtool.exe -ErrorAction SilentlyContinue
+            if (-not $signtool) {
+              Write-Error "[Windows Release] WINDOWS_SIGN_CERT is set but signtool.exe is missing."
+              exit 1
+            }
+            $signArgs = @("sign", "/fd", "SHA256", "/tr", $env:WINDOWS_TIMESTAMP_URL, "/td", "SHA256", "/f", $env:WINDOWS_SIGN_CERT)
+            if (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_PASSWORD)) {
+              $signArgs += @("/p", $env:WINDOWS_SIGN_PASSWORD)
+            }
+            foreach ($exe in (Get-ChildItem build/release-bin/*.exe -ErrorAction SilentlyContinue)) {
+              & $signtool.Source @($signArgs + @($exe.FullName))
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+          } else {
+            Write-Host "[Windows Release] WINDOWS_SIGN_CERT secret not set; skipping Authenticode signing."
+          }
+
+      - name: Package Windows x86_64 SDK zip
+        env:
+          SDK_VERSION: ${{ steps.meta.outputs.version }}
+        shell: pwsh
+        run: |
+          $stage = "build/flint-sdk-$env:SDK_VERSION-windows-x86_64"
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Force -Path "$stage/bin", "$stage/src", "$stage/tools", "$stage/examples/sketches/learn" | Out-Null
+          Copy-Item -Recurse src/flint "$stage/src/flint"
+          Copy-Item -Recurse tools/* "$stage/tools/"
+          Copy-Item -Recurse examples/sketch_host "$stage/examples/sketch_host"
+          Copy-Item -Recurse examples/studio "$stage/examples/studio"
+          if (Test-Path examples/sketches/learn/first_cube.mojo) {
+            Copy-Item examples/sketches/learn/first_cube.mojo "$stage/examples/sketches/learn/"
+          }
+          if (Test-Path pixi.toml) { Copy-Item pixi.toml "$stage/" }
+          if (Test-Path pixi.lock) { Copy-Item pixi.lock "$stage/" }
+          if (Test-Path build/release-bin) {
+            Copy-Item build/release-bin/* "$stage/bin/" -ErrorAction SilentlyContinue
+          }
+          @"
+          @echo off
+          setlocal
+          set HERE=%~dp0..
+          python "%HERE%\tools\flint_cli.py" %*
+          "@ | Set-Content -Path "$stage/bin/flint.cmd" -Encoding ASCII
+          & "$stage/bin/flint.cmd" version
+          foreach ($doc in @("LICENSE", "NOTICE", "SECURITY.md", "README.md", "CHANGELOG.md")) {
+            if (Test-Path $doc) { Copy-Item $doc "$stage/" }
+          }
+          if (Test-Path licenses) {
+            Copy-Item -Recurse licenses "$stage/licenses"
+          }
+          python -c "import json, pathlib, sys; pathlib.Path(sys.argv[1]).write_text(json.dumps({'name':'flint-sdk','version':sys.argv[2],'os':'windows','arch':'x86_64','entrypoint':'bin/flint.cmd','include_dir':'src','license':'Apache-2.0 WITH LLVM-exception'}, indent=2)+'\n', encoding='utf-8')" "$stage/sdk-manifest.json" "$env:SDK_VERSION"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $zip = "dist/flint-sdk-$env:SDK_VERSION-windows-x86_64.zip"
+          $zipLatest = "dist/flint-sdk-latest-windows-x86_64.zip"
+          Compress-Archive -Path $stage -DestinationPath $zip -Force
+          Copy-Item $zip $zipLatest -Force
+          $h1 = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          $h2 = (Get-FileHash $zipLatest -Algorithm SHA256).Hash.ToLower()
+          "$h1  flint-sdk-$env:SDK_VERSION-windows-x86_64.zip" | Set-Content -Path "$zip.sha256" -Encoding ASCII
+          "$h2  flint-sdk-latest-windows-x86_64.zip" | Set-Content -Path "$zipLatest.sha256" -Encoding ASCII
+          Copy-Item tools/install.ps1 dist/install.ps1 -Force
+          $installSmoke = Join-Path $env:RUNNER_TEMP "flint-install-ps1-smoke"
+          pwsh -File tools/install.ps1 -ArchivePath $zip -Sha256Path "$zip.sha256" -InstallDir $installSmoke -NoPathUpdate
+          & (Join-Path $installSmoke "bin\flint.cmd") version
+
+      - name: Upload Windows SDK zip artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: flint-sdk-windows-x86_64
+          path: dist/
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-sdk, build-sdk-macos, build-sdk-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download SDK artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SPDX 2.3 & CycloneDX 1.5 SBOM manifests
+        run: |
+          python3 - "${GITHUB_REF_NAME}" <<'PYEOF'
+          import datetime, hashlib, json, os, sys
+          from pathlib import Path
+
+          tag = sys.argv[1]
+          ver = tag.lstrip("v")
+          assets_dir = Path("release-assets")
+          created = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          repo = os.environ.get("GITHUB_REPOSITORY", "flint-engine/flint")
+
+          archive_files = sorted(
+              p for p in assets_dir.iterdir()
+              if p.is_file() and (p.name.endswith(".tar.gz") or p.name.endswith(".zip") or p.name.endswith(".vsix"))
+          )
+
+          def sha256_hex(path: Path) -> str:
+              h = hashlib.sha256()
+              with path.open("rb") as fh:
+                  for chunk in iter(lambda: fh.read(65536), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          spdx_pkgs = []
+          spdx_describes = []
+          spdx_relationships = []
+          cdx_components = []
+          for idx, f in enumerate(archive_files, start=1):
+              digest = sha256_hex(f)
+              spdx_id = f"SPDXRef-Package-{idx}"
+              spdx_describes.append(spdx_id)
+              spdx_relationships.append({
+                  "spdxElementId": "SPDXRef-DOCUMENT",
+                  "relationshipType": "DESCRIBES",
+                  "relatedSpdxElement": spdx_id,
+              })
+              spdx_pkgs.append({
+                  "name": f.name,
+                  "SPDXID": spdx_id,
+                  "versionInfo": ver,
+                  "downloadLocation": f"https://github.com/{repo}/releases/download/{tag}/{f.name}",
+                  "filesAnalyzed": False,
+                  "licenseConcluded": "Apache-2.0 WITH LLVM-exception",
+                  "licenseDeclared": "Apache-2.0 WITH LLVM-exception",
+                  "copyrightText": "NOASSERTION",
+                  "checksums": [{"algorithm": "SHA256", "checksumValue": digest}],
+              })
+              cdx_components.append({
+                  "type": "application",
+                  "name": f.name,
+                  "version": ver,
+                  "licenses": [{"expression": "Apache-2.0 WITH LLVM-exception"}],
+                  "hashes": [{"alg": "SHA-256", "content": digest}],
+              })
+
+          spdx = {
+              "spdxVersion": "SPDX-2.3",
+              "dataLicense": "CC0-1.0",
+              "SPDXID": "SPDXRef-DOCUMENT",
+              "name": f"flint-engine-{ver}",
+              "documentNamespace": f"https://github.com/{repo}/releases/tag/{tag}#spdx",
+              "creationInfo": {
+                  "created": created,
+                  "creators": ["Tool: flint-release-sbom-generator"],
+              },
+              "documentDescribes": spdx_describes,
+              "packages": spdx_pkgs,
+              "relationships": spdx_relationships,
+          }
+          cdx = {
+              "bomFormat": "CycloneDX",
+              "specVersion": "1.5",
+              "version": 1,
+              "metadata": {
+                  "timestamp": created,
+                  "component": {
+                      "type": "application",
+                      "name": "flint-sdk",
+                      "version": ver,
+                      "licenses": [{"expression": "Apache-2.0 WITH LLVM-exception"}],
+                  },
+              },
+              "components": cdx_components,
+          }
+
+          (assets_dir / f"flint-sdk-{ver}.spdx.json").write_text(json.dumps(spdx, indent=2) + "\n", encoding="utf-8")
+          (assets_dir / f"flint-sdk-{ver}.cdx.json").write_text(json.dumps(cdx, indent=2) + "\n", encoding="utf-8")
+          PYEOF
+
+      - name: Consolidate SHA256SUMS
+        run: |
+          cd release-assets
+          sha256sum *.spdx.json *.cdx.json >> SHA256SUMS.sbom.sha256
+          cat *.sha256 > SHA256SUMS.txt
+          rm -f SHA256SUMS.sbom.sha256
+          ls -lh
+
+      - name: Attest SLSA Build Provenance for SDK Release Artifacts
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        with:
+          subject-path: |
+            release-assets/*.tar.gz
+            release-assets/*.zip
+            release-assets/*.vsix
+            release-assets/*.spdx.json
+            release-assets/*.cdx.json
+            release-assets/SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" release-assets/* \
+            --title "Flint Engine ${GITHUB_REF_NAME}" \
+            --generate-notes

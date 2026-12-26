@@ -96,7 +96,7 @@ comptime SURFACE_VERSION: Int = 4
 
 
 def raw(address: Int) -> Pointer[UInt8, origin=MutAnyOrigin]:
-    """external_call fixes a symbol's signature program-wide, and the rest of the
+    """`external_call` fixes a symbol's signature program-wide, and the rest of the
     engine passes these as pointers."""
     return Pointer[UInt8, origin=MutAnyOrigin](unsafe_from_address=address)
 
@@ -125,6 +125,14 @@ def set_owned(state: Int, id: Int):
     if id < MAX_OWNED_ID:
         var pointer = Pointer[UInt8, origin=MutAnyOrigin](unsafe_from_address=word(state, WORD_OWNED) + id // 8)
         pointer[unsafe_offset=0] = pointer[unsafe_offset=0] | (UInt8(1) << UInt8(id % 8))
+
+
+def clear_owned(state: Int, id: Int):
+    if state != 0 and id >= 0 and id < MAX_OWNED_ID:
+        var owned_base = word(state, WORD_OWNED)
+        if owned_base != 0:
+            var pointer = Pointer[UInt8, origin=MutAnyOrigin](unsafe_from_address=owned_base + id // 8)
+            pointer[unsafe_offset=0] = pointer[unsafe_offset=0] & ~(UInt8(1) << UInt8(id % 8))
 
 
 def is_server_offer(state: Int, id: Int) -> Bool:
@@ -275,7 +283,7 @@ def _lib_event_has_fd(iface: Int, opcode: Int) -> Bool:
 def _wire_name_eq(addr: Int, name_len: Int, target: String) -> Bool:
     if name_len != target.byte_length():
         return False
-    var ptr = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=addr)
+    var ptr = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=addr)
     var tbytes = target.as_bytes()
     for i in range(name_len):
         if ptr[unsafe_offset=i] != tbytes[i]:
@@ -341,7 +349,7 @@ def _track_outgoing_request(state: Int, msg: Int, obj: Int, op: Int, size: Int):
 
 
 def receive_some(fd: Int, buffer: Int, capacity: Int, fds: Int, mut fd_count: Int, scratch: Int) -> Int:
-    """recvmsg without waiting using pre-allocated `scratch`. Passed descriptors join the end of `fds`."""
+    """`recvmsg` without waiting using pre-allocated `scratch`. Passed descriptors join the end of `fds`."""
     var iov = scratch
     var message = iov + 16
     var control = message + 56
@@ -366,7 +374,7 @@ def receive_some(fd: Int, buffer: Int, capacity: Int, fds: Int, mut fd_count: In
 
 
 def send_some(fd: Int, buffer: Int, size: Int, fds: Int, fd_count: Int, scratch: Int) -> Bool:
-    """sendmsg all of `size` using pre-allocated `scratch`, with the descriptors on its first byte."""
+    """`sendmsg` all of `size` using pre-allocated `scratch`, with the descriptors on its first byte."""
     var iov = scratch
     var message = iov + 16
     var control = message + 56
@@ -592,7 +600,7 @@ def take_incoming(state: Int) -> Bool:
 
 
 def take_outgoing(state: Int):
-    """libwayland to the compositor: every whole request, in order, descriptors with it."""
+    """`libwayland` to the compositor: every whole request, in order, descriptors with it."""
     var buffer = word(state, WORD_OUT)
     var fds = word(state, WORD_OUT_FDS)
     var io_scratch = word(state, WORD_IO_SCRATCH)
@@ -666,6 +674,9 @@ struct WaylandBridge(Movable):
     var compositor_interface: Int
     var surface_interface: Int
     var error: String
+    var tracked_proxies: List[Int]
+    var tracked_proxy_ids: List[Int]
+    var destroyed_proxy_count: Int
 
     def __init__(out self):
         self.state = 0
@@ -683,37 +694,9 @@ struct WaylandBridge(Movable):
         self.compositor_interface = 0
         self.surface_interface = 0
         self.error = ""
-
-    def __moveinit__(out self, deinit existing: Self):
-        self.state = existing.state
-        self.library = existing.library
-        self.display = existing.display
-        self.surface_proxy = existing.surface_proxy
-        self.compositor_proxy = existing.compositor_proxy
-        self.fn_flush = existing.fn_flush
-        self.fn_proxy_create = existing.fn_proxy_create
-        self.fn_proxy_id = existing.fn_proxy_id
-        self.fn_constructor = existing.fn_constructor
-        self.fn_disconnect = existing.fn_disconnect
-        self.fn_proxy_destroy = existing.fn_proxy_destroy
-        self.callback_interface = existing.callback_interface
-        self.compositor_interface = existing.compositor_interface
-        self.surface_interface = existing.surface_interface
-        self.error = existing.error^
-        existing.state = 0
-        existing.library = 0
-        existing.display = 0
-        existing.surface_proxy = 0
-        existing.compositor_proxy = 0
-        existing.fn_flush = 0
-        existing.fn_proxy_create = 0
-        existing.fn_proxy_id = 0
-        existing.fn_constructor = 0
-        existing.fn_disconnect = 0
-        existing.fn_proxy_destroy = 0
-        existing.callback_interface = 0
-        existing.compositor_interface = 0
-        existing.surface_interface = 0
+        self.tracked_proxies = List[Int]()
+        self.tracked_proxy_ids = List[Int]()
+        self.destroyed_proxy_count = 0
 
     def __deinit__(deinit self):
         self.stop()
@@ -840,9 +823,85 @@ struct WaylandBridge(Movable):
         take_outgoing(self.state)
         unlock(self.state)
 
-    def allocate_id(self) -> Int:
+    def _destroy_proxy_ptr(mut self, proxy: Int):
+        if proxy == 0:
+            return
+        if self.fn_proxy_destroy != 0:
+            _ = call1(self.fn_proxy_destroy, proxy)
+        self.destroyed_proxy_count += 1
+
+    def track_proxy(mut self, id: Int, proxy: Int):
+        """Records a libwayland `wl_proxy*` + object ID so teardown/reconnect destroys every proxy cleanly."""
+        if proxy == 0:
+            return
+        for i in range(len(self.tracked_proxies)):
+            if self.tracked_proxies[i] == proxy:
+                self.tracked_proxy_ids[i] = id
+                return
+        self.tracked_proxies.append(proxy)
+        self.tracked_proxy_ids.append(id)
+
+    def tracked_proxy_count(self) -> Int:
+        return len(self.tracked_proxies)
+
+    def release_id(mut self, id: Int) -> Bool:
+        """Destroys the tracked `wl_proxy*` associated with `id` and clears its owned-ID bit."""
+        if id <= 0:
+            return False
+        if self.state != 0:
+            lock(self.state)
+            clear_owned(self.state, id)
+            unlock(self.state)
+        for i in range(len(self.tracked_proxy_ids)):
+            if self.tracked_proxy_ids[i] == id:
+                var proxy = self.tracked_proxies[i]
+                var last = len(self.tracked_proxies) - 1
+                if i != last:
+                    self.tracked_proxies[i] = self.tracked_proxies[last]
+                    self.tracked_proxy_ids[i] = self.tracked_proxy_ids[last]
+                _ = self.tracked_proxies.pop()
+                _ = self.tracked_proxy_ids.pop()
+                if proxy == self.surface_proxy:
+                    self.surface_proxy = 0
+                if proxy == self.compositor_proxy:
+                    self.compositor_proxy = 0
+                self._destroy_proxy_ptr(proxy)
+                return True
+        return False
+
+    def destroy_all_proxies(mut self) -> Int:
+        """Destroys every tracked `wl_proxy*` in reverse creation order (surface -> children -> compositor)."""
+        var destroyed = 0
+        while len(self.tracked_proxies) > 0:
+            var proxy = self.tracked_proxies.pop()
+            var oid = self.tracked_proxy_ids.pop()
+            if self.state != 0 and oid > 0:
+                lock(self.state)
+                clear_owned(self.state, oid)
+                unlock(self.state)
+            if proxy == self.surface_proxy:
+                self.surface_proxy = 0
+            if proxy == self.compositor_proxy:
+                self.compositor_proxy = 0
+            self._destroy_proxy_ptr(proxy)
+            destroyed += 1
+        if self.surface_proxy != 0:
+            var sp = self.surface_proxy
+            self.surface_proxy = 0
+            self._destroy_proxy_ptr(sp)
+            destroyed += 1
+        if self.compositor_proxy != 0:
+            var cp = self.compositor_proxy
+            self.compositor_proxy = 0
+            self._destroy_proxy_ptr(cp)
+            destroyed += 1
+        return destroyed
+
+    def allocate_id(mut self) -> Int:
         self.push_out()
-        var id = self.proxy_id(self.create_proxy(self.callback_interface))
+        var proxy = self.create_proxy(self.callback_interface)
+        var id = self.proxy_id(proxy)
+        self.track_proxy(id, proxy)
         lock(self.state)
         set_owned(self.state, id)
         unlock(self.state)
@@ -853,13 +912,14 @@ struct WaylandBridge(Movable):
         self.push_out()
         self.compositor_proxy = self.create_proxy(self.compositor_interface)
         var id = self.proxy_id(self.compositor_proxy)
+        self.track_proxy(id, self.compositor_proxy)
         lock(self.state)
         set_owned(self.state, id)
         unlock(self.state)
         return id
 
     def create_surface(mut self) -> Int:
-        """wl_compositor.create_surface through libwayland, so the driver has a real proxy."""
+        """`wl_compositor.create_surface` through libwayland, so the driver has a real proxy."""
         var arguments = external_call["calloc", Int](Int(2), Int(8))
         self.surface_proxy = self.construct(self.compositor_proxy, 0, arguments, self.surface_interface, SURFACE_VERSION)
         external_call["free", NoneType](arguments)
@@ -867,6 +927,7 @@ struct WaylandBridge(Movable):
             self.error = "wl_compositor.create_surface failed"
             return 0
         var id = self.proxy_id(self.surface_proxy)
+        self.track_proxy(id, self.surface_proxy)
         lock(self.state)
         set_owned(self.state, id)
         unlock(self.state)
@@ -945,7 +1006,8 @@ struct WaylandBridge(Movable):
         return word(self.state, WORD_FAILED) != 0
 
     def stop(mut self):
-        """Stop the thread and let go of the library's connection. The socket stays ours."""
+        """Stop the thread, destroy all tracked `wl_proxy` objects, and disconnect libwayland."""
+        _ = self.destroy_all_proxies()
         if self.state != 0:
             self.push_out()
             _stop_ptr(self.state)[unsafe_offset=0].store(1)

@@ -1,0 +1,112 @@
+{
+  "hdri": "examples/prisma/studio.hdr",
+  "rotation": 113,
+  "gain": 1.1,
+  "floor": [
+    0.4,
+    0.33,
+    0.27
+  ],
+  "floor_rough": 0.48,
+  "ev": -0.88,
+  "floor_radius": 420,
+  "f_stop": 13,
+  "denoise": true,
+  "bounces": 9,
+  "lights": [
+    {
+      "pos": [
+        -240,
+        155,
+        130
+      ],
+      "target": [
+        0,
+        65,
+        80
+      ],
+      "size": [
+        105,
+        211
+      ],
+      "radiance": [
+        4.9,
+        4.5,
+        4.3
+      ]
+    },
+    {
+      "pos": [
+        142,
+        187,
+        152
+      ],
+      "target": [
+        0,
+        67,
+        70
+      ],
+      "size": [
+        56,
+        116
+      ],
+      "radiance": [
+        3.8,
+        3.5,
+        3.38
+      ]
+    },
+    {
+      "pos": [
+        120,
+        221,
+        -120
+      ],
+      "target": [
+        0,
+        85,
+        60
+      ],
+      "size": [
+        100,
+        226
+      ],
+      "radiance": [
+        3.7,
+        3.6,
+        3.5
+      ]
+    }
+  ],
+  "textures": {
+    "chrome": {
+      "pattern": "brushed"
+    },
+    "brass": {
+      "pattern": "brushed"
+    },
+    "brush": {
+      "pattern": "brushed"
+    },
+    "walnut": {
+      "pattern": "wood"
+    },
+    "porcelain": {
+      "pattern": "glaze"
+    },
+    "enamel": {
+      "pattern": "glaze"
+    },
+    "ivory": {
+      "color": "examples/prisma/takes/dial.ppm",
+      "scale_mm": 46
+    },
+    "crema": {
+      "pattern": "foam"
+    },
+    "extract": {
+      "pattern": "liquid"
+    }
+  },
+  "marble": true
+}

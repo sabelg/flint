@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Aspen Square · Walking test</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#172125;color:#fffaf0;font:15px/1.45 system-ui,sans-serif}
+iframe{position:fixed;inset:0;width:100%;height:100%;border:0}
+main{position:fixed;bottom:max(16px,env(safe-area-inset-bottom));left:50%;transform:translateX(-50%);width:min(456px,94%);background:#182220f5;padding:18px 20px;border-radius:14px;box-shadow:0 8px 48px #13181848}
+h1{font:normal 26px Georgia,serif;margin:0}p{margin:10px 0}button,a{font:inherit;font-weight:600;color:#d4c39e}
+button{border:0;background:#e6d5ab;color:#252e30;border-radius:8px;padding:10px 16px;margin-right:12px}
+button:disabled{opacity:.6}a{display:inline-block;padding:8px}
+table{font-size:clamp(12px,3.4vw,14px);width:100%;text-align:right;border-collapse:collapse;font-variant-numeric:tabular-nums}
+td,th{padding:5px}td:first-child,th:first-child{text-align:left}tr{border-bottom:1px solid #52605f}
+main.running{width:auto;min-width:210px;padding:8px 14px;pointer-events:none}
+.running>:not(#status){display:none}.running p{margin:0}
+main{max-height:calc(100dvh - 32px);overflow-y:auto}
+#result:not(:empty){margin-bottom:12px}#result:not(:empty)+p{display:none}
+@media(pointer:coarse),(max-width:760px){
+  main{bottom:max(64px,env(safe-area-inset-bottom));max-height:calc(100dvh - 76px - env(safe-area-inset-top))}
+}
+@media(max-height:500px){
+  main{font-size:14px;padding:10px 16px}
+  h1{font-size:20px;line-height:1.1}p{margin:5px 0}
+  td,th{padding:2px 5px}#result:not(:empty){margin-bottom:7px}
+  button{padding:9px 14px}
+}
+</style></head>
+<body>
+<iframe id="hotel" title="Aspen Square walkthrough" src="index.html?fixed&day"></iframe>
+<main>
+<h1>Walking test</h1>
+<p id="status" role="status">Loading the hotel…</p>
+<div id="result"></div>
+<p>Four short walks and turns at fixed quality. Leave this window visible and keep the device in one orientation. Results stay on this device.</p>
+<label style="display:block;margin-bottom:10px"><input id="soak" type="checkbox"> Repeat for about a minute to check sustained performance</label>
+<button disabled id="run">Start test</button><a href="index.html?fixed&day">Explore</a><a id="save" hidden download="aspen-walking.json" style="display:none">Save data</a>
+</main>
+<script>
+const frame=document.querySelector('iframe'),panel=document.querySelector('main');
+const run=document.querySelector('#run'),label=document.querySelector('#status'),result=document.querySelector('#result'),save=document.querySelector('#save');
+// A fast-refresh browser may run two callbacks for one new scene frame.
+async function next(){
+  const previous=app.delivery.frames;
+  for(let i=0;i<120;i++){
+    await new Promise(r=>requestAnimationFrame(r));
+    if(invalid||document.hidden)throw Error('View changed. Restart the test.');
+    if(app.delivery.frames!==previous)return app.delivery.time;
+  }
+  throw Error('No new rendered frames. Restart the test.');
+}
+let world,app,invalid=false;
+function cancel(){if(run.disabled)invalid=true}
+document.addEventListener('visibilitychange',cancel);
+window.addEventListener('resize',cancel);
+async function init(){
+  if(location.protocol==='file:')throw Error('Open this test over HTTP or HTTPS.');
+  world=frame.contentWindow;
+  for(let i=0;i<1200&&!world.hotel;i++)await new Promise(r=>setTimeout(r,100));
+  app=world.hotel;
+  if(!app)throw Error('Hotel unavailable. Check WebGPU or WebGL 2 and the network.');
+  run.disabled=false;
+  label.textContent=app.backend+' · Ready for a walk through the entrance, corridor, suite 215 and courtyard.';
+}
+const key=(key,pressed)=>world.dispatchEvent(new world.KeyboardEvent(pressed?'keydown':'keyup',{key}));
+const release=()=>{for(const k of ['w','ArrowLeft','ArrowRight'])key(k,false)};
+const pct=(a,q)=>a.slice().sort((x,y)=>x-y)[Math.ceil(a.length*q)-1];
+async function measure(){
+  invalid=false;run.disabled=true;panel.className='running';result.textContent='';save.style.display='none';
+  if(save.href)URL.revokeObjectURL(save.href);
+  const dimensions=[app.gl.drawingBufferWidth,app.gl.drawingBufferHeight],rows=[];
+  const repeats=document.querySelector('#soak').checked?9:1;
+  const started=performance.now();
+  const routes=[[0,'Entrance'],[3,'Corridor'],[215,'Suite 215'],[2,'Courtyard']];
+  for(let round=1;round<=repeats;round++)for(const [id,name] of routes){
+    label.textContent=name+' · '+(rows.length+1)+' of '+(routes.length*repeats);
+    if(id>=100)app.visit(id);else app.go(id);
+    if(!await app.detailReady())throw Error('A room detail download failed.');
+    for(let i=0;i<10;i++)await next();
+    const intervals=[],start=app.pos.slice();
+    const counters=()=>({queueFull:app.gpuStats?.backpressure||0,recovered:app.gpuStats?.recovered||0,
+      workerHits:app.delivery.visibilityAhead?.hits||0,workerMisses:app.delivery.visibilityAhead?.misses||0,
+      viewHits:app.delivery.uploads.viewHits,viewTests:app.delivery.uploads.viewTests,
+      uploadBytes:app.delivery.uploads.changedBytes,writes:app.delivery.uploads.writes});
+    let before;
+    key('w',true);key('ArrowRight',true);
+    let t=await next();
+    for(let i=0;i<100;i++){
+      if(i===38){key('ArrowRight',false);key('ArrowLeft',true)}
+      if(i===81){key('ArrowLeft',false);key('ArrowRight',true)}
+      const now=await next();
+      if(i===9)before=counters();
+      if(i>=10)intervals.push(now-t);
+      t=now;
+      if(invalid||document.hidden)throw Error('View changed. Restart the test.');
+      const r=app.rendering;
+      if(r.mode!=='fixed'||r.reused||r.width!==dimensions[0]||r.height!==dimensions[1]||app.gl.isContextLost())
+        throw Error('Graphics settings changed. Restart the test.');
+    }
+    release();
+    const delta=counters();
+    for(const key in delta)delta[key]-=before[key];
+    rows.push({name,id,round,dimensions,intervals,median:pct(intervals,.5),p95:pct(intervals,.95),p99:pct(intervals,.99),
+      over25ms:intervals.filter(t=>t>25).length,over50ms:intervals.filter(t=>t>50).length,
+      over100ms:intervals.filter(t=>t>100).length,worstMs:Math.max(...intervals),
+      ...delta,observedCallbackHz:app.delivery.clock.hz,
+      renderedFPS:1000*intervals.length/intervals.reduce((a,b)=>a+b),
+      displacement:Math.hypot(...app.pos.map((x,i)=>x-start[i]))});
+  }
+  label.textContent=app.backend+' · '+dimensions.join(' × ')+' · Target 60 FPS. p95 and p99 show slower frame times in ms. Late counts frames over 25 ms.';
+  const summary=routes.map(([id,name])=>{
+    const walks=rows.filter(r=>r.id===id),all=walks.flatMap(r=>r.intervals);
+    return {name,renderedFPS:1000*all.length/all.reduce((a,b)=>a+b),p95:pct(all,.95),p99:pct(all,.99),
+      over25ms:all.filter(t=>t>25).length,firstFPS:walks[0].renderedFPS,lastFPS:walks.at(-1).renderedFPS};
+  });
+  if(repeats>1)label.textContent+=' Showing all nine rounds. Save data for each round.';
+  result.innerHTML='<table><tr><th>Walk</th><th>FPS</th><th>p95</th><th>p99</th><th>Late</th></tr>'+
+    summary.map(r=>'<tr><td>'+r.name+'</td><td>'+r.renderedFPS.toFixed(1)+'</td><td>'+r.p95.toFixed(1)+'</td><td>'+r.p99.toFixed(1)+'</td><td>'+r.over25ms+'</td></tr>').join('')+'</table>';
+  const data={backend:app.backend,rendererRevision:'v37-visibility-1',browser:navigator.userAgent,
+    instanceMode:app.delivery.uploads.instanceMode||'packed',repeats,elapsedMs:performance.now()-started,summary,
+    orientation:innerWidth>innerHeight?'landscape':'portrait',workerEnabled:!!app.delivery.visibilityAhead&&!app.delivery.visibilityAhead.disabled,queueLimit:app.gl.limit,peakInflight:app.gpuStats?.peakInflight,preset:app.compact?'smooth':'high',quality:'fixed',unit:'ms',metric:'animation timestamp interval between rendered frames',targetFPS:60,devicePixelRatio,viewport:[innerWidth,innerHeight],rows,stream:app.roomStream?.stats};
+  save.href=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}));save.hidden=false;save.style.display='inline-block';
+}
+run.onclick=()=>measure().catch(e=>{label.textContent=e.message}).finally(()=>{
+  release();run.disabled=false;run.textContent='Run again';panel.className='';
+});
+init().catch(e=>{label.textContent=e.message});
+</script></body></html>

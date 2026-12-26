@@ -48,9 +48,9 @@ def to_fx(value: Float32) -> Int64:
         return 0
     var scaled = Float64(value) * 65536.0  # det: exact (a Float32 times 2^16 fits a Float64); rounded to an integer below
     if scaled >= 9223372036854774784.0:
-        return Int64.MAX
+        return Int64.max
     if scaled <= -9223372036854774784.0:
-        return Int64.MIN
+        return Int64.min
     if scaled >= 0:
         return Int64(scaled + 0.5)
     return -Int64(-scaled + 0.5)
@@ -67,7 +67,7 @@ def fx_div(a: Int64, b: Int64) -> Int64:
 
 
 def isqrt(value: Int64) -> Int64:
-    """floor(sqrt(value)) for value >= 0, by the bit-by-bit method."""
+    """`floor`(sqrt(value)) for value >= 0, by the bit-by-bit method."""
     if value <= 0:
         return 0
     var n = value

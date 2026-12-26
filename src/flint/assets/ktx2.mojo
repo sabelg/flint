@@ -1,6 +1,7 @@
 """Pure-Mojo KTX2 container parser, RFC 8878 Zstandard, BasisLZ/ETC1S, UASTC & BCn texture decoder (`ktx2.mojo`)."""
 from std.math import isfinite, isnan, max, min, sqrt
 from std.memory import bitcast
+from std.sys.info import CompilationTarget
 from flint.assets.bc_compress import (
     _bc7_anchor2,
     _bc7_part2_mask,
@@ -8,9 +9,12 @@ from flint.assets.bc_compress import (
     _bc7_weight3,
     _bc7_weight4,
     _decode_bc4_channel,
+    _encode_bc7_tile_at,
+    encode_bc7_rgba_simd,
     uf16_bits_to_f32,
 )
 from flint.assets.image import NativeImage, inflate_zlib
+from flint.core.jobs import JobPool, run_parallel_ctx
 
 # KTX2 Supercompression schemes
 comptime KTX2_SC_NONE: Int = 0
@@ -18,10 +22,12 @@ comptime KTX2_SC_BASIS_LZ: Int = 1
 comptime KTX2_SC_ZSTD: Int = 2
 comptime KTX2_SC_ZLIB: Int = 3
 
-# Khronos DFD color models
+# Khronos DFD color models & transfer functions
 comptime DFD_MODEL_RGBSDA: Int = 1
 comptime DFD_MODEL_ETC1S: Int = 163
 comptime DFD_MODEL_UASTC: Int = 166
+comptime DFD_TRANSFER_LINEAR: Int = 1
+comptime DFD_TRANSFER_SRGB: Int = 2
 
 # Common VkFormat values
 comptime VK_FORMAT_R8_UNORM: Int = 9
@@ -50,8 +56,68 @@ comptime VK_FORMAT_BC4_UNORM: Int = 139
 comptime VK_FORMAT_BC4_SNORM: Int = 140
 comptime VK_FORMAT_BC5_UNORM: Int = 141
 comptime VK_FORMAT_BC5_SNORM: Int = 142
+comptime VK_FORMAT_BC6H_UFLOAT_BLOCK: Int = 143
+comptime VK_FORMAT_BC6H_SFLOAT_BLOCK: Int = 144
 comptime VK_FORMAT_BC7_UNORM: Int = 145
 comptime VK_FORMAT_BC7_SRGB: Int = 146
+comptime VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK: Int = 147
+comptime VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK: Int = 148
+comptime VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK: Int = 151
+comptime VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK: Int = 152
+comptime VK_FORMAT_ASTC_4x4_UNORM_BLOCK: Int = 157
+comptime VK_FORMAT_ASTC_4x4_SRGB_BLOCK: Int = 158
+
+comptime KTX2_TARGET_NATIVE: Int = 0
+comptime KTX2_TARGET_BC7: Int = 1
+comptime KTX2_TARGET_RGBA8: Int = 2
+comptime KTX2_TARGET_ASTC_4X4: Int = 3
+comptime KTX2_TARGET_ETC2: Int = 4
+
+
+def default_ktx2_gpu_target() -> Int:
+    """Platform-aware default `KTX2_TARGET_*` transcode format (#066).
+
+    Selects `KTX2_TARGET_BC7` on desktop x86/Linux/macOS Vulkan targets and
+    `KTX2_TARGET_ASTC_4X4` on mobile/non-desktop ARM targets.
+    """
+    comptime if CompilationTarget.is_x86() or CompilationTarget.is_linux() or CompilationTarget.is_macos():
+        return KTX2_TARGET_BC7
+    else:
+        return KTX2_TARGET_ASTC_4X4
+
+
+def select_ktx2_gpu_target(
+    supports_bc: Bool = True,
+    supports_astc: Bool = False,
+    supports_etc2: Bool = False,
+    target_hint: String = "",
+) -> Int:
+    """Capability- and platform-aware `KTX2_TARGET_*` selector (#066).
+
+    Honors explicit `target_hint` (`"bc7"`, `"astc"`, `"etc2"`, `"rgba8"`, `"mobile"`, `"desktop"`)
+    and falls back to GPU feature flags (`BC7 -> ASTC 4x4 -> ETC2 -> RGBA8`).
+    """
+    if target_hint == "bc7" or target_hint == "BC7" or target_hint == "desktop":
+        return KTX2_TARGET_BC7
+    if target_hint == "astc" or target_hint == "astc_4x4" or target_hint == "ASTC":
+        return KTX2_TARGET_ASTC_4X4
+    if target_hint == "etc2" or target_hint == "ETC2":
+        return KTX2_TARGET_ETC2
+    if target_hint == "rgba8" or target_hint == "RGBA8":
+        return KTX2_TARGET_RGBA8
+    if target_hint == "mobile" or target_hint == "android" or target_hint == "ios":
+        if supports_astc:
+            return KTX2_TARGET_ASTC_4X4
+        if supports_etc2:
+            return KTX2_TARGET_ETC2
+        return KTX2_TARGET_ASTC_4X4
+    if supports_bc:
+        return KTX2_TARGET_BC7
+    if supports_astc:
+        return KTX2_TARGET_ASTC_4X4
+    if supports_etc2:
+        return KTX2_TARGET_ETC2
+    return KTX2_TARGET_RGBA8
 
 
 @always_inline
@@ -171,7 +237,7 @@ struct _ZstdFwdBits(Copyable, Movable):
         if self.bit_pos + count > total_bits:
             self.valid = False
             return 0
-        var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=self.ptr)
+        var p = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=self.ptr)
         var res = 0
         for i in range(count):
             var bp = self.bit_pos + i
@@ -203,7 +269,7 @@ struct _ZstdRevBits(Copyable, Movable):
         self.valid = False
         if start < 0 or end <= start or end > len(data):
             return
-        var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=self.ptr)
+        var p = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=self.ptr)
         var last_b = Int(p[unsafe_offset=end - 1])
         if last_b == 0:
             return
@@ -222,7 +288,7 @@ struct _ZstdRevBits(Copyable, Movable):
         if self.bits_consumed + count > self.total_bits:
             self.valid = False
             return 0
-        var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=self.ptr)
+        var p = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=self.ptr)
         var res = 0
         # Read `count` bits MSB-first from the end of the stream (after sentinel)
         var base_bit = self.total_bits - self.bits_consumed
@@ -1710,7 +1776,7 @@ struct _BasisLzBits(Copyable, Movable):
 
     @always_inline
     def _refill(mut self):
-        var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=self.ptr)
+        var p = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=self.ptr)
         while self.bit_cnt <= 56 and self.pos_bytes < self.end_bytes:
             self.buf |= UInt64(p[unsafe_offset=self.pos_bytes]) << UInt64(self.bit_cnt)
             self.pos_bytes += 1
@@ -2040,11 +2106,22 @@ def _ktx2_expected_mip_bytes(mw: Int, mh: Int, vk_format: Int, dfd_color_model: 
         or vk_format == VK_FORMAT_BC3_SRGB
         or vk_format == VK_FORMAT_BC5_UNORM
         or vk_format == VK_FORMAT_BC5_SNORM
+        or vk_format == VK_FORMAT_BC6H_UFLOAT_BLOCK
+        or vk_format == VK_FORMAT_BC6H_SFLOAT_BLOCK
         or vk_format == VK_FORMAT_BC7_UNORM
         or vk_format == VK_FORMAT_BC7_SRGB
+        or vk_format == VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK
+        or vk_format == VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK
+        or vk_format == VK_FORMAT_ASTC_4x4_UNORM_BLOCK
+        or vk_format == VK_FORMAT_ASTC_4x4_SRGB_BLOCK
     ):
         bytes = blocks_n * 16
-    elif vk_format == VK_FORMAT_BC4_UNORM or vk_format == VK_FORMAT_BC4_SNORM:
+    elif (
+        vk_format == VK_FORMAT_BC4_UNORM
+        or vk_format == VK_FORMAT_BC4_SNORM
+        or vk_format == VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK
+        or vk_format == VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK
+    ):
         bytes = blocks_n * 8
     if bytes <= 0 or bytes > 268_435_456:
         return -1
@@ -2290,6 +2367,24 @@ def decode_ktx2(data: List[UInt8], maximum_size: Int = 4096) -> NativeImage:
             if len(payload) < blocks_n * 16:
                 return img^
             pixels = _decode_bc7_full(payload, mw, mh)
+        elif vk_format == VK_FORMAT_ASTC_4x4_UNORM_BLOCK or vk_format == VK_FORMAT_ASTC_4x4_SRGB_BLOCK:
+            if len(payload) < blocks_n * 16:
+                return img^
+            pixels = _decode_astc_4x4_blocks(payload, mw, mh)
+        elif (
+            vk_format == VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK
+            or vk_format == VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK
+            or vk_format == VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK
+            or vk_format == VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK
+        ):
+            var has_alpha = (
+                vk_format == VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK
+                or vk_format == VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK
+            )
+            var bsz = 16 if has_alpha else 8
+            if len(payload) < blocks_n * bsz:
+                return img^
+            pixels = _decode_etc2_blocks(payload, mw, mh, has_alpha)
         else:
             return img^
 
@@ -2304,3 +2399,952 @@ def decode_ktx2(data: List[UInt8], maximum_size: Int = 4096) -> NativeImage:
     img.height = mh
     img.pixels = pixels^
     return img^
+
+
+# ---------------------------------------------------------------------------
+# Zero-Decompression GPU Mip-Chain Passthrough & UASTC/ETC1S -> BC7 Transcoder
+# ---------------------------------------------------------------------------
+
+
+struct GpuTextureMip(Copyable, Movable):
+    """Single mip level carrying raw GPU-ready bytes (BCn/ASTC/ETC2/FP16/FP32/RGBA8)."""
+
+    var width: Int
+    var height: Int
+    var data: List[UInt8]
+
+    def __init__(out self, width: Int = 0, height: Int = 0):
+        self.width = width
+        self.height = height
+        self.data = List[UInt8]()
+
+
+struct DecodedGpuTexture(Copyable, Movable):
+    """GPU-ready KTX2 mip-chain with zero-decompression passthrough for native formats."""
+
+    var valid: Bool
+    var vk_format: Int
+    var width: Int
+    var height: Int
+    var is_compressed: Bool
+    var is_hdr: Bool
+    var passthrough: Bool
+    var transcoded_from_dfd: Int
+    var mips: List[GpuTextureMip]
+
+    def __init__(out self):
+        self.valid = False
+        self.vk_format = 0
+        self.width = 0
+        self.height = 0
+        self.is_compressed = False
+        self.is_hdr = False
+        self.passthrough = False
+        self.transcoded_from_dfd = 0
+        self.mips = List[GpuTextureMip]()
+
+
+def _is_gpu_compressed_vk_format(vk_format: Int) -> Bool:
+    return (
+        (vk_format >= VK_FORMAT_BC1_RGB_UNORM and vk_format <= VK_FORMAT_BC7_SRGB)
+        or vk_format == VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK
+        or vk_format == VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK
+        or vk_format == VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK
+        or vk_format == VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK
+        or vk_format == VK_FORMAT_ASTC_4x4_UNORM_BLOCK
+        or vk_format == VK_FORMAT_ASTC_4x4_SRGB_BLOCK
+    )
+
+
+def _is_hdr_vk_format(vk_format: Int) -> Bool:
+    return (
+        vk_format == VK_FORMAT_R16G16B16A16_SFLOAT
+        or vk_format == VK_FORMAT_R32G32B32A32_SFLOAT
+        or vk_format == VK_FORMAT_BC6H_UFLOAT_BLOCK
+        or vk_format == VK_FORMAT_BC6H_SFLOAT_BLOCK
+    )
+
+
+def _argb_to_rgba_bytes(pixels: List[UInt32]) -> List[UInt8]:
+    var out = List[UInt8](capacity=len(pixels) * 4)
+    for i in range(len(pixels)):
+        var p = pixels[i]
+        out.append(UInt8((p >> 16) & 0xFF))
+        out.append(UInt8((p >> 8) & 0xFF))
+        out.append(UInt8(p & 0xFF))
+        out.append(UInt8((p >> 24) & 0xFF))
+    return out^
+
+
+# ---------------------------------------------------------------------------
+# Pure-Mojo ASTC 4x4 LDR & ETC2/EAC RGBA8 Block Encoders & Decoders
+# ---------------------------------------------------------------------------
+
+
+@always_inline
+def _clamp_u8(v: Int) -> Int:
+    if v < 0:
+        return 0
+    if v > 255:
+        return 255
+    return v
+
+
+@always_inline
+def _set_bit_128(mut lo: UInt64, mut hi: UInt64, bit_idx: Int, bit_val: Int):
+    if bit_val == 0:
+        return
+    if bit_idx < 64:
+        lo |= UInt64(1) << UInt64(bit_idx)
+    else:
+        hi |= UInt64(1) << UInt64(bit_idx - 64)
+
+
+@always_inline
+def _get_bit_128(lo: UInt64, hi: UInt64, bit_idx: Int) -> Int:
+    if bit_idx < 64:
+        return Int((lo >> UInt64(bit_idx)) & UInt64(1))
+    return Int((hi >> UInt64(bit_idx - 64)) & UInt64(1))
+
+
+def _write_u64_le_at(mut out: List[UInt8], off: Int, v: UInt64):
+    for i in range(8):
+        out[off + i] = UInt8((v >> UInt64(i * 8)) & UInt64(0xFF))
+
+
+def _write_u64_be_at(mut out: List[UInt8], off: Int, v: UInt64):
+    for i in range(8):
+        out[off + i] = UInt8((v >> UInt64((7 - i) * 8)) & UInt64(0xFF))
+
+
+def _read_u64_be_at(data: List[UInt8], off: Int) -> UInt64:
+    var v: UInt64 = 0
+    for i in range(8):
+        v = (v << 8) | UInt64(data[off + i])
+    return v
+
+
+def encode_astc_4x4_rgba(pixels_argb: List[UInt32], width: Int, height: Int) -> List[UInt8]:
+    """Encodes `0xAARRGGBB` pixels into spec-compliant `VK_FORMAT_ASTC_4x4_UNORM_BLOCK` (16 B/block).
+
+    Uses Khronos ASTC 2D LDR Void-Extent blocks for constant 4x4 tiles and 1-partition
+    CEM=12 (RGBA Direct, 8-bit full-precision endpoints, 4x4 2-bit weights) for textured tiles.
+    """
+    if width <= 0 or height <= 0 or len(pixels_argb) < width * height:
+        return List[UInt8]()
+    var bw = max(1, (width + 3) // 4)
+    var bh = max(1, (height + 3) // 4)
+    var out = List[UInt8](length=bw * bh * 16, fill=0)
+
+    # ASTC 2-bit weight quantization levels in [0..64]: 0, 21, 43, 64
+    var w_levels = [0, 21, 43, 64]
+
+    for by in range(bh):
+        for bx in range(bw):
+            var r_blk = List[Int](length=16, fill=0)
+            var g_blk = List[Int](length=16, fill=0)
+            var b_blk = List[Int](length=16, fill=0)
+            var a_blk = List[Int](length=16, fill=0)
+            var first_p: UInt32 = 0
+            var is_const = True
+            var min_r = 255; var min_g = 255; var min_b = 255; var min_a = 255
+            var max_r = 0; var max_g = 0; var max_b = 0; var max_a = 0
+
+            for ty in range(4):
+                var sy = min(height - 1, by * 4 + ty)
+                for tx in range(4):
+                    var sx = min(width - 1, bx * 4 + tx)
+                    var p = pixels_argb[sy * width + sx]
+                    var idx = ty * 4 + tx
+                    if idx == 0:
+                        first_p = p
+                    elif p != first_p:
+                        is_const = False
+                    var r = Int((p >> 16) & 0xFF)
+                    var g = Int((p >> 8) & 0xFF)
+                    var b = Int(p & 0xFF)
+                    var a = Int((p >> 24) & 0xFF)
+                    r_blk[idx] = r; g_blk[idx] = g; b_blk[idx] = b; a_blk[idx] = a
+                    if r < min_r: min_r = r
+                    if g < min_g: min_g = g
+                    if b < min_b: min_b = b
+                    if a < min_a: min_a = a
+                    if r > max_r: max_r = r
+                    if g > max_g: max_g = g
+                    if b > max_b: max_b = b
+                    if a > max_a: max_a = a
+
+            var boff = (by * bw + bx) * 16
+            if is_const:
+                # Khronos ASTC 2D LDR Void-Extent block:
+                # bits[8:0] = 0b111111100 (0x1FC), bit[9] = 0 (LDR), bits[63:10] = all 1s
+                var lo64: UInt64 = UInt64(0xFFFFFFFFFFFFFDFC)
+                var r16 = UInt64((min_r << 8) | min_r)
+                var g16 = UInt64((min_g << 8) | min_g)
+                var b16 = UInt64((min_b << 8) | min_b)
+                var a16 = UInt64((min_a << 8) | min_a)
+                var hi64: UInt64 = r16 | (g16 << 16) | (b16 << 32) | (a16 << 48)
+                _write_u64_le_at(out, boff, lo64)
+                _write_u64_le_at(out, boff + 8, hi64)
+                continue
+
+            # 1-partition 4x4 block, 2-bit weight grid (R=2, H=0, D=0, B=0->W=4, A=2->H=4):
+            # block_mode = (2 << 5) | (1 << 2) = 0x044; part_count-1 = 0; CEM = 12 (RGBA direct).
+            var lo64: UInt64 = UInt64(0x044) | (UInt64(12) << 13)
+            var hi64: UInt64 = 0
+
+            # 8 full 8-bit endpoint integers starting at bit 17: [r0, r1, g0, g1, b0, b1, a0, a1]
+            var ep = [min_r, max_r, min_g, max_g, min_b, max_b, min_a, max_a]
+            for ei in range(8):
+                var v = ep[ei] & 0xFF
+                var base_bit = 17 + ei * 8
+                for bi in range(8):
+                    _set_bit_128(lo64, hi64, base_bit + bi, (v >> bi) & 1)
+
+            # Best 2-bit interpolation weight per texel (stored bit-reversed from bit 127 down to 96)
+            for t in range(16):
+                var best_w = 0
+                var best_err = 1 << 30
+                for wi in range(4):
+                    var w = w_levels[wi]
+                    var iw = 64 - w
+                    var rr = (min_r * iw + max_r * w + 32) >> 6
+                    var gg = (min_g * iw + max_g * w + 32) >> 6
+                    var bb = (min_b * iw + max_b * w + 32) >> 6
+                    var aa = (min_a * iw + max_a * w + 32) >> 6
+                    var dr = r_blk[t] - rr
+                    var dg = g_blk[t] - gg
+                    var db = b_blk[t] - bb
+                    var da = a_blk[t] - aa
+                    var err = dr * dr + dg * dg + db * db + da * da
+                    if err < best_err:
+                        best_err = err
+                        best_w = wi
+                var wb0 = best_w & 1
+                var wb1 = (best_w >> 1) & 1
+                _set_bit_128(lo64, hi64, 127 - (t * 2), wb0)
+                _set_bit_128(lo64, hi64, 127 - (t * 2 + 1), wb1)
+
+            _write_u64_le_at(out, boff, lo64)
+            _write_u64_le_at(out, boff + 8, hi64)
+    return out^
+
+
+def _decode_astc_4x4_blocks(payload: List[UInt8], width: Int, height: Int) -> List[UInt32]:
+    """Decodes ASTC 4x4 LDR blocks (Void-Extent & 1-partition CEM=12 2-bit weight blocks) to `0xAARRGGBB`."""
+    var bw = max(1, (width + 3) // 4)
+    var bh = max(1, (height + 3) // 4)
+    var pixels = List[UInt32](length=width * height, fill=0xFF000000)
+    var w_levels = [0, 21, 43, 64]
+
+    for by in range(bh):
+        for bx in range(bw):
+            var boff = (by * bw + bx) * 16
+            var lo64 = _u64_le(payload, boff)
+            var hi64 = _u64_le(payload, boff + 8)
+            var mode9 = Int(lo64 & UInt64(0x1FF))
+            if mode9 == 0x1FC:
+                # Void-Extent LDR block
+                var r = UInt32((hi64 >> 8) & 0xFF)
+                var g = UInt32((hi64 >> 24) & 0xFF)
+                var b = UInt32((hi64 >> 40) & 0xFF)
+                var a = UInt32((hi64 >> 56) & 0xFF)
+                var argb = (a << 24) | (r << 16) | (g << 8) | b
+                for ty in range(4):
+                    var py = by * 4 + ty
+                    if py >= height:
+                        continue
+                    for tx in range(4):
+                        var px = bx * 4 + tx
+                        if px < width:
+                            pixels[py * width + px] = argb
+                continue
+
+            # 1-partition CEM=12 8-bit endpoints + 2-bit reversed weights
+            var ep = List[Int](length=8, fill=0)
+            for ei in range(8):
+                var v = 0
+                var base_bit = 17 + ei * 8
+                for bi in range(8):
+                    v |= _get_bit_128(lo64, hi64, base_bit + bi) << bi
+                ep[ei] = v
+            var r0 = ep[0]; var r1 = ep[1]
+            var g0 = ep[2]; var g1 = ep[3]
+            var b0 = ep[4]; var b1 = ep[5]
+            var a0 = ep[6]; var a1 = ep[7]
+
+            for ty in range(4):
+                var py = by * 4 + ty
+                if py >= height:
+                    continue
+                for tx in range(4):
+                    var px = bx * 4 + tx
+                    if px >= width:
+                        continue
+                    var t = ty * 4 + tx
+                    var wb0 = _get_bit_128(lo64, hi64, 127 - (t * 2))
+                    var wb1 = _get_bit_128(lo64, hi64, 127 - (t * 2 + 1))
+                    var wi = wb0 | (wb1 << 1)
+                    var w = w_levels[wi]
+                    var iw = 64 - w
+                    var r = UInt32(_clamp_u8((r0 * iw + r1 * w + 32) >> 6))
+                    var g = UInt32(_clamp_u8((g0 * iw + g1 * w + 32) >> 6))
+                    var b = UInt32(_clamp_u8((b0 * iw + b1 * w + 32) >> 6))
+                    var a = UInt32(_clamp_u8((a0 * iw + a1 * w + 32) >> 6))
+                    pixels[py * width + px] = (a << 24) | (r << 16) | (g << 8) | b
+    return pixels^
+
+
+@always_inline
+def _etc2_rgb_modifier(tbl: Int, idx: Int) -> Int:
+    # Khronos ETC1/ETC2 modifier tables (indexed by pixel code 0..3 -> +small, +large, -small, -large)
+    var small = 2
+    var large = 8
+    if tbl == 1:
+        small = 5; large = 17
+    elif tbl == 2:
+        small = 9; large = 29
+    elif tbl == 3:
+        small = 13; large = 42
+    elif tbl == 4:
+        small = 18; large = 60
+    elif tbl == 5:
+        small = 24; large = 80
+    elif tbl == 6:
+        small = 33; large = 106
+    elif tbl == 7:
+        small = 47; large = 183
+    if idx == 0:
+        return small
+    if idx == 1:
+        return large
+    if idx == 2:
+        return -small
+    return -large
+
+
+@always_inline
+def _eac_alpha_modifier(tbl: Int, idx: Int) -> Int:
+    # Khronos EAC alpha modifier table 0: [-3, -6, -9, -15, 2, 5, 8, 14]
+    # Table 13: [-1, -2, -3, -10, 0, 1, 2, 9]
+    if tbl == 13:
+        if idx == 0: return -1
+        if idx == 1: return -2
+        if idx == 2: return -3
+        if idx == 3: return -10
+        if idx == 4: return 0
+        if idx == 5: return 1
+        if idx == 6: return 2
+        return 9
+    if idx == 0: return -3
+    if idx == 1: return -6
+    if idx == 2: return -9
+    if idx == 3: return -15
+    if idx == 4: return 2
+    if idx == 5: return 5
+    if idx == 6: return 8
+    return 14
+
+
+def encode_etc2_rgba(pixels_argb: List[UInt32], width: Int, height: Int) -> List[UInt8]:
+    """Encodes `0xAARRGGBB` pixels into spec-compliant `VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK` (16 B/block).
+
+    Each 16-byte block consists of an 8-byte EAC Alpha block (bytes 0..7) followed by an 8-byte
+    ETC1/ETC2 Individual/Differential RGB block (bytes 8..15, column-major texel order `p = x*4 + y`).
+    """
+    if width <= 0 or height <= 0 or len(pixels_argb) < width * height:
+        return List[UInt8]()
+    var bw = max(1, (width + 3) // 4)
+    var bh = max(1, (height + 3) // 4)
+    var out = List[UInt8](length=bw * bh * 16, fill=0)
+
+    for by in range(bh):
+        for bx in range(bw):
+            # Extract 4x4 texels in ETC2 column-major order p = x*4 + y
+            var r_col = List[Int](length=16, fill=0)
+            var g_col = List[Int](length=16, fill=0)
+            var b_col = List[Int](length=16, fill=0)
+            var a_col = List[Int](length=16, fill=0)
+            var min_a = 255; var max_a = 0
+
+            for tx in range(4):
+                var sx = min(width - 1, bx * 4 + tx)
+                for ty in range(4):
+                    var sy = min(height - 1, by * 4 + ty)
+                    var p = pixels_argb[sy * width + sx]
+                    var idx = tx * 4 + ty
+                    r_col[idx] = Int((p >> 16) & 0xFF)
+                    g_col[idx] = Int((p >> 8) & 0xFF)
+                    b_col[idx] = Int(p & 0xFF)
+                    var a = Int((p >> 24) & 0xFF)
+                    a_col[idx] = a
+                    if a < min_a: min_a = a
+                    if a > max_a: max_a = a
+
+            var boff = (by * bw + bx) * 16
+
+            # 1. Encode 8-byte EAC Alpha block (bytes 0..7, big-endian)
+            var alpha_word: UInt64
+            if min_a == max_a:
+                # Constant alpha: base = min_a, multiplier = 0, table = 13 (idx 4 has mod 0)
+                alpha_word = (UInt64(min_a) << 56) | (UInt64(13) << 48)
+                for p in range(16):
+                    alpha_word |= UInt64(4) << UInt64(45 - p * 3)
+            else:
+                var base_a = (min_a + max_a) // 2
+                var span = max(1, max_a - min_a)
+                var best_mult = max(1, min(15, (span + 15) // 29))
+                var best_tbl = 0
+                var best_err = 1 << 30
+                var best_idxs = List[Int](length=16, fill=0)
+                for cand_m in range(max(1, best_mult - 1), min(15, best_mult + 2) + 1):
+                    var err_sum = 0
+                    var tmp_idxs = List[Int](length=16, fill=0)
+                    for p in range(16):
+                        var bi = 0
+                        var be = 1 << 30
+                        for mi in range(8):
+                            var pred = _clamp_u8(base_a + cand_m * _eac_alpha_modifier(0, mi))
+                            var d = a_col[p] - pred
+                            var e = d * d
+                            if e < be:
+                                be = e; bi = mi
+                        tmp_idxs[p] = bi
+                        err_sum += be
+                    if err_sum < best_err:
+                        best_err = err_sum
+                        best_mult = cand_m
+                        best_tbl = 0
+                        best_idxs = tmp_idxs.copy()
+                alpha_word = (UInt64(base_a) << 56) | (UInt64((best_mult << 4) | best_tbl) << 48)
+                for p in range(16):
+                    alpha_word |= UInt64(best_idxs[p] & 7) << UInt64(45 - p * 3)
+            _write_u64_be_at(out, boff, alpha_word)
+
+            # 2. Encode 8-byte ETC2 RGB block (bytes 8..15, flip=0 -> left 2x4 p=0..7, right 2x4 p=8..15)
+            var r1_s = 0; var g1_s = 0; var b1_s = 0
+            var r2_s = 0; var g2_s = 0; var b2_s = 0
+            for p in range(8):
+                r1_s += r_col[p]; g1_s += g_col[p]; b1_s += b_col[p]
+                r2_s += r_col[p + 8]; g2_s += g_col[p + 8]; b2_s += b_col[p + 8]
+            var r1_avg = (r1_s + 4) >> 3; var g1_avg = (g1_s + 4) >> 3; var b1_avg = (b1_s + 4) >> 3
+            var r2_avg = (r2_s + 4) >> 3; var g2_avg = (g2_s + 4) >> 3; var b2_avg = (b2_s + 4) >> 3
+
+            # Try Differential mode (5-bit base + signed 3-bit delta in [-4..+3])
+            var r1_5 = min(31, (r1_avg * 31 + 127) // 255)
+            var g1_5 = min(31, (g1_avg * 31 + 127) // 255)
+            var b1_5 = min(31, (b1_avg * 31 + 127) // 255)
+            var r2_5 = min(31, (r2_avg * 31 + 127) // 255)
+            var g2_5 = min(31, (g2_avg * 31 + 127) // 255)
+            var b2_5 = min(31, (b2_avg * 31 + 127) // 255)
+            var dr = r2_5 - r1_5
+            var dg = g2_5 - g1_5
+            var db = b2_5 - b1_5
+            var use_diff = (dr >= -4 and dr <= 3) and (dg >= -4 and dg <= 3) and (db >= -4 and db <= 3)
+
+            var br1: Int; var bg1: Int; var bb1: Int
+            var br2: Int; var bg2: Int; var bb2: Int
+            var rgb_word: UInt64
+            if use_diff:
+                br1 = (r1_5 << 3) | (r1_5 >> 2)
+                bg1 = (g1_5 << 3) | (g1_5 >> 2)
+                bb1 = (b1_5 << 3) | (b1_5 >> 2)
+                br2 = (r2_5 << 3) | (r2_5 >> 2)
+                bg2 = (g2_5 << 3) | (g2_5 >> 2)
+                bb2 = (b2_5 << 3) | (b2_5 >> 2)
+                rgb_word = (
+                    (UInt64(r1_5 & 0x1F) << 59)
+                    | (UInt64(dr & 0x7) << 56)
+                    | (UInt64(g1_5 & 0x1F) << 51)
+                    | (UInt64(dg & 0x7) << 48)
+                    | (UInt64(b1_5 & 0x1F) << 43)
+                    | (UInt64(db & 0x7) << 40)
+                    | (UInt64(1) << 33)  # diff = 1, flip = 0
+                )
+            else:
+                var r1_4 = min(15, (r1_avg * 15 + 127) // 255)
+                var g1_4 = min(15, (g1_avg * 15 + 127) // 255)
+                var b1_4 = min(15, (b1_avg * 15 + 127) // 255)
+                var r2_4 = min(15, (r2_avg * 15 + 127) // 255)
+                var g2_4 = min(15, (g2_avg * 15 + 127) // 255)
+                var b2_4 = min(15, (b2_avg * 15 + 127) // 255)
+                br1 = (r1_4 << 4) | r1_4
+                bg1 = (g1_4 << 4) | g1_4
+                bb1 = (b1_4 << 4) | b1_4
+                br2 = (r2_4 << 4) | r2_4
+                bg2 = (g2_4 << 4) | g2_4
+                bb2 = (b2_4 << 4) | b2_4
+                rgb_word = (
+                    (UInt64(r1_4 & 0xF) << 60)
+                    | (UInt64(r2_4 & 0xF) << 56)
+                    | (UInt64(g1_4 & 0xF) << 52)
+                    | (UInt64(g2_4 & 0xF) << 48)
+                    | (UInt64(b1_4 & 0xF) << 44)
+                    | (UInt64(b2_4 & 0xF) << 40)
+                )  # diff = 0, flip = 0
+
+            # Pick optimal modifier table & pixel codes for each 2x4 subblock
+            var cw = [0, 0]
+            var pix_codes = List[Int](length=16, fill=0)
+            for sb in range(2):
+                var br = br1 if sb == 0 else br2
+                var bg = bg1 if sb == 0 else bg2
+                var bb = bb1 if sb == 0 else bb2
+                var p0 = sb * 8
+                var best_tbl = 0
+                var best_err = 1 << 30
+                var best_sc = List[Int](length=8, fill=0)
+                for tbl in range(8):
+                    var err_sum = 0
+                    var tmp_sc = List[Int](length=8, fill=0)
+                    for k in range(8):
+                        var p = p0 + k
+                        var bc = 0
+                        var be = 1 << 30
+                        for ci in range(4):
+                            var m = _etc2_rgb_modifier(tbl, ci)
+                            var er = r_col[p] - _clamp_u8(br + m)
+                            var eg = g_col[p] - _clamp_u8(bg + m)
+                            var eb = b_col[p] - _clamp_u8(bb + m)
+                            var e = er * er + eg * eg + eb * eb
+                            if e < be:
+                                be = e; bc = ci
+                        tmp_sc[k] = bc
+                        err_sum += be
+                    if err_sum < best_err:
+                        best_err = err_sum
+                        best_tbl = tbl
+                        best_sc = tmp_sc.copy()
+                cw[sb] = best_tbl
+                for k in range(8):
+                    pix_codes[p0 + k] = best_sc[k]
+
+            rgb_word |= (UInt64(cw[0] & 7) << 37) | (UInt64(cw[1] & 7) << 34)
+            var msb_bits: UInt64 = 0
+            var lsb_bits: UInt64 = 0
+            for p in range(16):
+                var code = pix_codes[p]
+                lsb_bits |= UInt64(code & 1) << UInt64(p)
+                msb_bits |= UInt64((code >> 1) & 1) << UInt64(p)
+            rgb_word |= (msb_bits << 16) | lsb_bits
+            _write_u64_be_at(out, boff + 8, rgb_word)
+    return out^
+
+
+def _decode_etc2_blocks(payload: List[UInt8], width: Int, height: Int, has_alpha: Bool) -> List[UInt32]:
+    """Decodes ETC2 RGB8 / RGBA8 (EAC alpha + Individual/Differential RGB) blocks to `0xAARRGGBB`."""
+    var bw = max(1, (width + 3) // 4)
+    var bh = max(1, (height + 3) // 4)
+    var bsz = 16 if has_alpha else 8
+    var pixels = List[UInt32](length=width * height, fill=0xFF000000)
+
+    for by in range(bh):
+        for bx in range(bw):
+            var boff = (by * bw + bx) * bsz
+            var a_vals = List[Int](length=16, fill=255)
+            if has_alpha:
+                var aw = _read_u64_be_at(payload, boff)
+                var base_a = Int((aw >> 56) & 0xFF)
+                var mult = Int((aw >> 52) & 0xF)
+                var atbl = Int((aw >> 48) & 0xF)
+                for p in range(16):
+                    var aidx = Int((aw >> UInt64(45 - p * 3)) & 7)
+                    a_vals[p] = _clamp_u8(base_a + mult * _eac_alpha_modifier(atbl, aidx))
+
+            var rw = _read_u64_be_at(payload, boff + (8 if has_alpha else 0))
+            var diff = Int((rw >> 33) & 1)
+            var flip = Int((rw >> 32) & 1)
+            var cw1 = Int((rw >> 37) & 7)
+            var cw2 = Int((rw >> 34) & 7)
+            var br1: Int; var bg1: Int; var bb1: Int
+            var br2: Int; var bg2: Int; var bb2: Int
+            if diff != 0:
+                var r1_5 = Int((rw >> 59) & 0x1F)
+                var dr = Int((rw >> 56) & 0x7)
+                if dr >= 4: dr -= 8
+                var g1_5 = Int((rw >> 51) & 0x1F)
+                var dg = Int((rw >> 48) & 0x7)
+                if dg >= 4: dg -= 8
+                var b1_5 = Int((rw >> 43) & 0x1F)
+                var db = Int((rw >> 40) & 0x7)
+                if db >= 4: db -= 8
+                var r2_5 = max(0, min(31, r1_5 + dr))
+                var g2_5 = max(0, min(31, g1_5 + dg))
+                var b2_5 = max(0, min(31, b1_5 + db))
+                br1 = (r1_5 << 3) | (r1_5 >> 2)
+                bg1 = (g1_5 << 3) | (g1_5 >> 2)
+                bb1 = (b1_5 << 3) | (b1_5 >> 2)
+                br2 = (r2_5 << 3) | (r2_5 >> 2)
+                bg2 = (g2_5 << 3) | (g2_5 >> 2)
+                bb2 = (b2_5 << 3) | (b2_5 >> 2)
+            else:
+                var r1_4 = Int((rw >> 60) & 0xF); var r2_4 = Int((rw >> 56) & 0xF)
+                var g1_4 = Int((rw >> 52) & 0xF); var g2_4 = Int((rw >> 48) & 0xF)
+                var b1_4 = Int((rw >> 44) & 0xF); var b2_4 = Int((rw >> 40) & 0xF)
+                br1 = (r1_4 << 4) | r1_4; br2 = (r2_4 << 4) | r2_4
+                bg1 = (g1_4 << 4) | g1_4; bg2 = (g2_4 << 4) | g2_4
+                bb1 = (b1_4 << 4) | b1_4; bb2 = (b2_4 << 4) | b2_4
+
+            for tx in range(4):
+                var px = bx * 4 + tx
+                if px >= width:
+                    continue
+                for ty in range(4):
+                    var py = by * 4 + ty
+                    if py >= height:
+                        continue
+                    var p = tx * 4 + ty
+                    var is_sb2 = (ty >= 2) if flip != 0 else (tx >= 2)
+                    var br = br2 if is_sb2 else br1
+                    var bg = bg2 if is_sb2 else bg1
+                    var bb = bb2 if is_sb2 else bb1
+                    var cw_t = cw2 if is_sb2 else cw1
+                    var lsb = Int((rw >> UInt64(p)) & 1)
+                    var msb = Int((rw >> UInt64(16 + p)) & 1)
+                    var m = _etc2_rgb_modifier(cw_t, (msb << 1) | lsb)
+                    var r = UInt32(_clamp_u8(br + m))
+                    var g = UInt32(_clamp_u8(bg + m))
+                    var b = UInt32(_clamp_u8(bb + m))
+                    var a = UInt32(a_vals[p])
+                    pixels[py * width + px] = (a << 24) | (r << 16) | (g << 8) | b
+    return pixels^
+
+
+@always_inline
+def _is_srgb_vk_format(vk_format: Int) -> Bool:
+    return (
+        vk_format == VK_FORMAT_R8_SRGB
+        or vk_format == VK_FORMAT_R8G8_SRGB
+        or vk_format == VK_FORMAT_R8G8B8_SRGB
+        or vk_format == VK_FORMAT_B8G8R8_SRGB
+        or vk_format == VK_FORMAT_R8G8B8A8_SRGB
+        or vk_format == VK_FORMAT_B8G8R8A8_SRGB
+        or vk_format == VK_FORMAT_BC1_RGB_SRGB
+        or vk_format == VK_FORMAT_BC1_RGBA_SRGB
+        or vk_format == VK_FORMAT_BC2_SRGB
+        or vk_format == VK_FORMAT_BC3_SRGB
+        or vk_format == VK_FORMAT_BC7_SRGB
+        or vk_format == VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK
+        or vk_format == VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK
+        or vk_format == VK_FORMAT_ASTC_4x4_SRGB_BLOCK
+    )
+
+
+@fieldwise_init
+struct _UastcToBc7ParallelCtx(Copyable, ImplicitlyCopyable, Movable):
+    var blocks_ptr: Int
+    var dst_ptr: Int
+    var bw: Int
+    var bh: Int
+    var rows_per_job: Int
+    var is_srgb: Bool
+    var error_flag_ptr: Int
+
+
+def _uastc_to_bc7_block_worker(ctx_addr: Int, job_idx: Int):
+    """Block-level parallel UASTC -> BC7 transcoder worker (zero full-mip RGBA8 staging buffer)."""
+    ref ctx = Pointer[_UastcToBc7ParallelCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    var by0 = job_idx * ctx.rows_per_job
+    var by1 = min(ctx.bh, by0 + ctx.rows_per_job)
+    var src_p = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=ctx.blocks_ptr)
+    var single_blk = List[UInt8](length=16, fill=UInt8(0))
+    for by in range(by0, by1):
+        for bx in range(ctx.bw):
+            var bidx = by * ctx.bw + bx
+            var boff = bidx * 16
+            for k in range(16):
+                single_blk[k] = src_p[unsafe_offset=boff + k]
+            var dec = _decode_uastc_blocks(single_blk, 4, 4)
+            if not dec[0] or len(dec[1]) < 16:
+                Pointer[Int, MutAnyOrigin](unsafe_from_address=ctx.error_flag_ptr)[unsafe_offset=0] = 1
+                return
+            var bp = _encode_bc7_tile_at(Int(dec[1].unsafe_ptr()), 4, 4, 0, 0, True)
+            bp.write_at(ctx.dst_ptr + boff)
+            var keep_tile = Int(dec[1].unsafe_ptr())
+            _ = keep_tile
+
+
+def _transcode_uastc_to_bc7_parallel(
+    blocks: List[UInt8],
+    mw: Int,
+    mh: Int,
+    is_srgb: Bool,
+    mut pool: JobPool,
+) -> Tuple[Bool, List[UInt8]]:
+    """Block-level parallel UASTC -> BC7 (UNORM or sRGB) transcoder across `JobPool` workers (#066)."""
+    var bw = max(1, (mw + 3) // 4)
+    var bh = max(1, (mh + 3) // 4)
+    var total_bytes = bw * bh * 16
+    if len(blocks) < total_bytes:
+        return (False, List[UInt8]())
+    var out = List[UInt8](length=total_bytes, fill=UInt8(0))
+    var err_flag = List[Int](length=1, fill=0)
+
+    var jobs = min(bh, max(1, min(16, (bh + 1) // 2)))
+    var rows_per_job = (bh + jobs - 1) // jobs
+    var actual_jobs = (bh + rows_per_job - 1) // rows_per_job
+    var ctx = _UastcToBc7ParallelCtx(
+        Int(blocks.unsafe_ptr()),
+        Int(out.unsafe_ptr()),
+        bw,
+        bh,
+        rows_per_job,
+        is_srgb,
+        Int(err_flag.unsafe_ptr()),
+    )
+    run_parallel_ctx(pool, actual_jobs, ctx, _uastc_to_bc7_block_worker)
+    var keep_src = Int(blocks.unsafe_ptr())
+    var keep_dst = Int(out.unsafe_ptr())
+    var failed = err_flag[0] != 0
+    _ = keep_src
+    _ = keep_dst
+    if failed:
+        return (False, List[UInt8]())
+    return (True, out^)
+
+
+def _transcode_pixels_to_target(
+    pixels_argb: List[UInt32],
+    mw: Int,
+    mh: Int,
+    vk_format: Int,
+    mut pool: JobPool,
+) -> List[UInt8]:
+    if vk_format == VK_FORMAT_BC7_UNORM or vk_format == VK_FORMAT_BC7_SRGB:
+        return encode_bc7_rgba_simd(pixels_argb, mw, mh, pool, True)
+    if vk_format == VK_FORMAT_ASTC_4x4_UNORM_BLOCK or vk_format == VK_FORMAT_ASTC_4x4_SRGB_BLOCK:
+        return encode_astc_4x4_rgba(pixels_argb, mw, mh)
+    if vk_format == VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK or vk_format == VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK:
+        return encode_etc2_rgba(pixels_argb, mw, mh)
+    return _argb_to_rgba_bytes(pixels_argb)
+
+
+def decode_ktx2_gpu(data: List[UInt8], target: Int = KTX2_TARGET_BC7) -> DecodedGpuTexture:
+    """Decode KTX2 directly into a GPU mip-chain without RGBA8 CPU round-tripping.
+
+    - Native GPU formats (BC1-BC7, BC6H, ASTC 4x4, ETC2, FP16/FP32 HDR, RGBA8) pass
+      all mip blocks straight through (`passthrough=True`, zero pixel decompression).
+    - Universal formats (UASTC, BasisLZ/ETC1S) transcode every mip level directly into
+      BC7 (`encode_bc7_rgba_simd` + `JobPool`), ASTC 4x4 (`KTX2_TARGET_ASTC_4X4`),
+      ETC2 RGBA8 (`KTX2_TARGET_ETC2`), or RGBA8 (`KTX2_TARGET_RGBA8`).
+    """
+    var serial_pool = JobPool()
+    return decode_ktx2_gpu_with_pool(data, target, serial_pool)
+
+
+def decode_ktx2_gpu_with_pool(
+    data: List[UInt8],
+    target: Int,
+    mut pool: JobPool,
+) -> DecodedGpuTexture:
+    """Decode KTX2 directly into a GPU mip-chain, routing BC7 transcoding through `encode_bc7_rgba_simd` + `JobPool`."""
+    var tex = DecodedGpuTexture()
+    if len(data) < 80 or not is_ktx2_magic(data):
+        return tex^
+
+    var vk_format = _u32_le(data, 12)
+    var pixel_width = _u32_le(data, 20)
+    var pixel_height = _u32_le(data, 24)
+    var pixel_depth = _u32_le(data, 28)
+    var level_count = max(1, _u32_le(data, 40))
+    var supercompression = _u32_le(data, 44)
+    var dfd_off = _u32_le(data, 48)
+    var dfd_len = _u32_le(data, 52)
+    var sgd_off_u64 = _u64_le(data, 64)
+    var sgd_len_u64 = _u64_le(data, 72)
+    if sgd_off_u64 > UInt64(len(data)) or sgd_len_u64 > UInt64(len(data)) - sgd_off_u64:
+        return tex^
+    var sgd_off = Int(sgd_off_u64)
+    var sgd_len = Int(sgd_len_u64)
+
+    if pixel_width <= 0 or pixel_height <= 0 or pixel_width > 16384 or pixel_height > 16384:
+        return tex^
+    if pixel_depth > 1 or level_count > 16 or 80 + level_count * 24 > len(data):
+        return tex^
+
+    var dfd_color_model = 0
+    var dfd_transfer = DFD_TRANSFER_LINEAR
+    if dfd_len >= 16 and dfd_off >= 80 and dfd_off + dfd_len <= len(data):
+        dfd_color_model = Int(data[dfd_off + 12])
+        dfd_transfer = Int(data[dfd_off + 14])
+    var is_srgb_dfd = dfd_transfer == DFD_TRANSFER_SRGB
+
+    var is_universal_uastc = dfd_color_model == DFD_MODEL_UASTC and vk_format == 0
+    var is_universal_etc1s = supercompression == KTX2_SC_BASIS_LZ or dfd_color_model == DFD_MODEL_ETC1S
+    var is_passthrough = (not is_universal_uastc) and (not is_universal_etc1s) and vk_format != 0
+
+    tex.width = pixel_width
+    tex.height = pixel_height
+    tex.passthrough = is_passthrough
+    if is_passthrough:
+        tex.vk_format = vk_format
+        tex.is_compressed = _is_gpu_compressed_vk_format(vk_format)
+        tex.is_hdr = _is_hdr_vk_format(vk_format)
+    else:
+        tex.transcoded_from_dfd = DFD_MODEL_UASTC if is_universal_uastc else DFD_MODEL_ETC1S
+        var resolved_target = default_ktx2_gpu_target() if target == KTX2_TARGET_NATIVE else target
+        if resolved_target == KTX2_TARGET_BC7:
+            tex.vk_format = VK_FORMAT_BC7_SRGB if is_srgb_dfd else VK_FORMAT_BC7_UNORM
+            tex.is_compressed = True
+        elif resolved_target == KTX2_TARGET_ASTC_4X4:
+            tex.vk_format = VK_FORMAT_ASTC_4x4_SRGB_BLOCK if is_srgb_dfd else VK_FORMAT_ASTC_4x4_UNORM_BLOCK
+            tex.is_compressed = True
+        elif resolved_target == KTX2_TARGET_ETC2:
+            tex.vk_format = VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK if is_srgb_dfd else VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK
+            tex.is_compressed = True
+        else:
+            tex.vk_format = VK_FORMAT_R8G8B8A8_SRGB if is_srgb_dfd else VK_FORMAT_R8G8B8A8_UNORM
+            tex.is_compressed = False
+
+    for lvl in range(level_count):
+        var lvl_off = 80 + lvl * 24
+        var b_off_u64 = _u64_le(data, lvl_off)
+        var b_len_u64 = _u64_le(data, lvl_off + 8)
+        var uncomp_u64 = _u64_le(data, lvl_off + 16)
+        if b_off_u64 > UInt64(len(data)) or b_len_u64 > UInt64(len(data)) - b_off_u64 or b_len_u64 == 0:
+            return DecodedGpuTexture()
+        var mip_off = Int(b_off_u64)
+        var mip_len = Int(b_len_u64)
+        var uncomp_len = Int(uncomp_u64)
+        var mw = max(1, pixel_width >> lvl)
+        var mh = max(1, pixel_height >> lvl)
+
+        var mip = GpuTextureMip(mw, mh)
+        if is_universal_etc1s:
+            var blz = _decode_basislz_mip(data, sgd_off, sgd_len, lvl, level_count, mip_off, mip_len, mw, mh)
+            if not blz[0]:
+                return DecodedGpuTexture()
+            mip.data = _transcode_pixels_to_target(blz[1], mw, mh, tex.vk_format, pool)
+        else:
+            var expected = _ktx2_expected_mip_bytes(mw, mh, vk_format, dfd_color_model)
+            if expected <= 0:
+                return DecodedGpuTexture()
+            var payload = List[UInt8]()
+            if supercompression == KTX2_SC_NONE:
+                if mip_len < expected:
+                    return DecodedGpuTexture()
+                payload.reserve(expected)
+                for i in range(expected):
+                    payload.append(data[mip_off + i])
+            elif supercompression == KTX2_SC_ZLIB:
+                payload = inflate_zlib(data, mip_off, uncomp_len, mip_len)
+                if len(payload) != expected:
+                    return DecodedGpuTexture()
+            elif supercompression == KTX2_SC_ZSTD:
+                var zr = decompress_zstd(data, mip_off, mip_len, uncomp_len)
+                if not zr[0] or len(zr[1]) != expected:
+                    return DecodedGpuTexture()
+                payload = zr[1].copy()
+            else:
+                return DecodedGpuTexture()
+
+            if is_passthrough:
+                # Zero-decompression GPU block passthrough!
+                mip.data = payload^
+            elif is_universal_uastc:
+                if tex.vk_format == VK_FORMAT_BC7_UNORM or tex.vk_format == VK_FORMAT_BC7_SRGB:
+                    var bres = _transcode_uastc_to_bc7_parallel(payload, mw, mh, is_srgb_dfd, pool)
+                    if not bres[0]:
+                        return DecodedGpuTexture()
+                    mip.data = bres[1].copy()
+                else:
+                    var ures = _decode_uastc_blocks(payload, mw, mh)
+                    if not ures[0]:
+                        return DecodedGpuTexture()
+                    mip.data = _transcode_pixels_to_target(ures[1], mw, mh, tex.vk_format, pool)
+            else:
+                return DecodedGpuTexture()
+        tex.mips.append(mip^)
+
+    tex.valid = len(tex.mips) == level_count
+    return tex^
+
+
+def _append_u32_le(mut out: List[UInt8], v: Int):
+    var u = UInt32(v)
+    out.append(UInt8(u & UInt32(0xFF)))
+    out.append(UInt8((u >> UInt32(8)) & UInt32(0xFF)))
+    out.append(UInt8((u >> UInt32(16)) & UInt32(0xFF)))
+    out.append(UInt8((u >> UInt32(24)) & UInt32(0xFF)))
+
+
+def _append_u64_le(mut out: List[UInt8], v: Int):
+    var u = UInt64(v)
+    for s in range(8):
+        out.append(UInt8((u >> UInt64(s * 8)) & UInt64(0xFF)))
+
+
+def encode_ktx2_gpu(
+    vk_format: Int,
+    width: Int,
+    height: Int,
+    mips: List[List[UInt8]],
+    dfd_color_model: Int = DFD_MODEL_RGBSDA,
+    dfd_transfer: Int = 0,
+) -> List[UInt8]:
+    """Build a spec-compliant uncompressed KTX2 container carrying a full GPU mip-chain."""
+    var out = List[UInt8]()
+    var n_mips = len(mips)
+    if width <= 0 or height <= 0 or n_mips == 0:
+        return out^
+    # 12-byte KTX2 identifier
+    var magic = [0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A]
+    for b in magic:
+        out.append(UInt8(b))
+    var dfd_off = 80 + n_mips * 24
+    var dfd_len = 28
+    var data_start = dfd_off + dfd_len
+    while data_start % 16 != 0:
+        data_start += 1
+    _append_u32_le(out, vk_format)
+    _append_u32_le(out, 1)  # typeSize
+    _append_u32_le(out, width)
+    _append_u32_le(out, height)
+    _append_u32_le(out, 0)  # pixelDepth
+    _append_u32_le(out, 0)  # layerCount
+    _append_u32_le(out, 1)  # faceCount
+    _append_u32_le(out, n_mips)
+    _append_u32_le(out, KTX2_SC_NONE)
+    _append_u32_le(out, dfd_off)
+    _append_u32_le(out, dfd_len)
+    _append_u32_le(out, 0)  # kvdByteOffset
+    _append_u32_le(out, 0)  # kvdByteLength
+    _append_u64_le(out, 0)  # sgdByteOffset
+    _append_u64_le(out, 0)  # sgdByteLength
+
+    # Compute mip offsets (standard KTX2 places smallest mip first or level 0..N-1 sequentially)
+    var cur = data_start
+    var offsets = List[Int](capacity=n_mips)
+    for i in range(n_mips):
+        while cur % 16 != 0:
+            cur += 1
+        offsets.append(cur)
+        cur += len(mips[i])
+
+    for i in range(n_mips):
+        _append_u64_le(out, offsets[i])
+        _append_u64_le(out, len(mips[i]))
+        _append_u64_le(out, len(mips[i]))
+
+    # Minimal 28-byte Khronos DFD block
+    _append_u32_le(out, dfd_len)  # totalSize
+    _append_u32_le(out, 0)  # vendorId / descriptorType
+    _append_u32_le(out, (2 << 0) | (24 << 16))  # version=2, descriptorBlockSize=24
+    out.append(UInt8(dfd_color_model & 0xFF))  # +12 colorModel
+    out.append(UInt8(1))  # colorPrimaries BT.709
+    var eff_transfer = (
+        dfd_transfer
+        if dfd_transfer > 0
+        else (DFD_TRANSFER_SRGB if _is_srgb_vk_format(vk_format) else DFD_TRANSFER_LINEAR)
+    )
+    out.append(UInt8(eff_transfer & 0xFF))  # transferFunction (1=linear, 2=sRGB)
+    out.append(UInt8(0))  # flags
+    for _ in range(12):
+        out.append(UInt8(0))
+
+    for i in range(n_mips):
+        while len(out) < offsets[i]:
+            out.append(UInt8(0))
+        for b in range(len(mips[i])):
+            out.append(mips[i][b])
+    return out^

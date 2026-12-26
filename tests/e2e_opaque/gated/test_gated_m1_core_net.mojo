@@ -395,7 +395,7 @@ struct M1LinearStepper(PredictionStepper):
     ):
         _ = input_seq
         _ = tick
-        ref cmd = Pointer[PhysicsRollbackInput, ImmutAnyOrigin](
+        ref cmd = Pointer[PhysicsRollbackInput, ImmAnyOrigin](
             unsafe_from_address=input_ptr
         )[unsafe_offset=0]
         state.vel = Vec3(cmd.impulse_x, cmd.impulse_y, cmd.impulse_z)

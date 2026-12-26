@@ -35,6 +35,37 @@ struct ContactPoint(Copyable, ImplicitlyCopyable, Movable):
         self.id = id
 
 
+struct NarrowphaseScratch(Copyable, Movable):
+    """Caller-reused narrowphase scratch buffers eliminating per-query heap `List` allocations
+    across `Bvh8MeshCollider`, `HeightfieldCollider`, compound child AABBs, and GJK loops (#038)."""
+    var cand_tris: List[Int]
+    var tri_ids: List[Int]
+    var cands: List[ContactPoint]
+    var tmp_cands: List[ContactPoint]
+    var b_lo: List[Vec3]
+    var b_hi: List[Vec3]
+    var hint_a: Int
+    var hint_b: Int
+
+    def __init__(out self):
+        self.cand_tris = List[Int](capacity=64)
+        self.tri_ids = List[Int](capacity=64)
+        self.cands = List[ContactPoint](capacity=64)
+        self.tmp_cands = List[ContactPoint](capacity=32)
+        self.b_lo = List[Vec3](capacity=16)
+        self.b_hi = List[Vec3](capacity=16)
+        self.hint_a = 0
+        self.hint_b = 0
+
+    def clear(mut self):
+        self.cand_tris.clear()
+        self.tri_ids.clear()
+        self.cands.clear()
+        self.tmp_cands.clear()
+        self.b_lo.clear()
+        self.b_hi.clear()
+
+
 struct ContactManifold(Copyable, ImplicitlyCopyable, Movable):
     var count: Int
     var p0: ContactPoint
@@ -528,6 +559,8 @@ def collide_capsule_box(
 # =========================================================================
 
 def get_box_axes(rot: Quat) -> Tuple[Vec3, Vec3, Vec3]:
+    if rot.x == 0 and rot.y == 0 and rot.z == 0 and rot.w == 1:
+        return (Vec3(1, 0, 0), Vec3(0, 1, 0), Vec3(0, 0, 1))
     var u0 = rot.rotate(Vec3(1, 0, 0)).normalized()
     var u1 = rot.rotate(Vec3(0, 1, 0)).normalized()
     var u2 = rot.rotate(Vec3(0, 0, 1)).normalized()
@@ -673,6 +706,61 @@ def _box_face_quad_topo(
     return quad^
 
 
+def _box_face_quad_topo_stack(
+    pos: Vec3,
+    axes: Tuple[Vec3, Vec3, Vec3],
+    half: Vec3,
+    dir: Vec3,
+    mut dst: Array[_TopoClipVert, 16],
+) -> Int:
+    """Zero-alloc stack version writing the 4 vertices of the incident box face into `dst`."""
+    var u0 = axes[0]; var u1 = axes[1]; var u2 = axes[2]
+    var d0 = abs(u0.dot(dir))
+    var d1 = abs(u1.dot(dir))
+    var d2 = abs(u2.dot(dir))
+    var best_k = 0
+    var best_d = d0
+    if d1 > best_d:
+        best_k = 1
+        best_d = d1
+    if d2 > best_d:
+        best_k = 2
+
+    var n_ax: Vec3; var n_h: Float32
+    var t0: Vec3; var h0: Float32
+    var t1: Vec3; var h1: Float32
+    var sign_bit: UInt8
+    if best_k == 0:
+        var pos_s = u0.dot(dir) >= 0.0
+        var s = Float32(1.0) if pos_s else Float32(-1.0)
+        sign_bit = UInt8(0) if pos_s else UInt8(1)
+        n_ax = u0 * s; n_h = half.x
+        t0 = u1; h0 = half.y
+        t1 = u2; h1 = half.z
+    elif best_k == 1:
+        var pos_s = u1.dot(dir) >= 0.0
+        var s = Float32(1.0) if pos_s else Float32(-1.0)
+        sign_bit = UInt8(0) if pos_s else UInt8(1)
+        n_ax = u1 * s; n_h = half.y
+        t0 = u0; h0 = half.x
+        t1 = u2; h1 = half.z
+    else:
+        var pos_s = u2.dot(dir) >= 0.0
+        var s = Float32(1.0) if pos_s else Float32(-1.0)
+        sign_bit = UInt8(0) if pos_s else UInt8(1)
+        n_ax = u2 * s; n_h = half.z
+        t0 = u0; h0 = half.x
+        t1 = u1; h1 = half.y
+
+    var base_e = UInt8((best_k * 2 + Int(sign_bit)) * 4 + 16)
+    var c = pos + n_ax * n_h
+    dst[0] = _TopoClipVert(c + t0 * h0 + t1 * h1, base_e + 3, base_e + 0)
+    dst[1] = _TopoClipVert(c - t0 * h0 + t1 * h1, base_e + 0, base_e + 1)
+    dst[2] = _TopoClipVert(c - t0 * h0 - t1 * h1, base_e + 1, base_e + 2)
+    dst[3] = _TopoClipVert(c + t0 * h0 - t1 * h1, base_e + 2, base_e + 3)
+    return 4
+
+
 def collide_box_box(
     pos_a: Vec3,
     rot_a: Quat,
@@ -683,9 +771,18 @@ def collide_box_box(
     body_a: Int = 0,
     body_b: Int = 1,
 ) -> ContactManifold:
+    """Zero-allocation 15-axis SAT + stack Sutherland-Hodgman topological face clipping."""
+    return _collide_box_axes(
+        pos_a, get_box_axes(rot_a), half_a, pos_b, get_box_axes(rot_b), half_b, body_a, body_b,
+    )
+
+
+def _collide_box_axes(
+    pos_a: Vec3, a_axes: Tuple[Vec3, Vec3, Vec3], half_a: Vec3,
+    pos_b: Vec3, b_axes: Tuple[Vec3, Vec3, Vec3], half_b: Vec3,
+    body_a: Int, body_b: Int,
+) -> ContactManifold:
     var m = ContactManifold(body_a, body_b)
-    var a_axes = get_box_axes(rot_a)
-    var b_axes = get_box_axes(rot_b)
 
     var u0 = a_axes[0]; var u1 = a_axes[1]; var u2 = a_axes[2]
     var v0 = b_axes[0]; var v1 = b_axes[1]; var v2 = b_axes[2]
@@ -756,14 +853,14 @@ def collide_box_box(
         best_normal = v2 if dp.dot(v2) >= 0.0 else -v2
         best_axis_idx = 5
 
-    # 3. Test 9 edge-edge cross axes u_i x v_j (6..14)
-    var u_list = [u0, u1, u2]
-    var v_list = [v0, v1, v2]
+    # 3. Test 9 edge-edge cross axes u_i x v_j (6..14) using stack-only arrays
+    var u_arr: Array[Vec3, 3] = [u0, u1, u2]
+    var v_arr: Array[Vec3, 3] = [v0, v1, v2]
     var best_edge_i = 0
     var best_edge_j = 0
     for ei in range(3):
         for ej in range(3):
-            var raw_axis = u_list[ei].cross(v_list[ej])
+            var raw_axis = u_arr[ei].cross(v_arr[ej])
             var len2 = raw_axis.length_squared()
             if len2 <= Float32(1.0e-6):
                 continue
@@ -781,7 +878,7 @@ def collide_box_box(
                 best_edge_i = ei
                 best_edge_j = ej
 
-    # 4. Generate contact manifold with deterministic topological feature IDs
+    # 4. Generate contact manifold with deterministic topological feature IDs (zero heap alloc)
     if best_axis_idx < 6:
         var ref_is_a = best_axis_idx < 3
         var ref_pos = pos_a if ref_is_a else pos_b
@@ -806,23 +903,27 @@ def collide_box_box(
         var t1 = ref_axes[2] if local_idx != 2 else ref_axes[1]
         var h1 = ref_half.z if local_idx != 2 else ref_half.y
 
-        var poly = _box_face_quad_topo(inc_pos, inc_axes, inc_half, -ref_n)
-        poly = _clip_poly_topo(poly, ref_face_c + t0 * h0, t0, UInt8(1))
-        poly = _clip_poly_topo(poly, ref_face_c - t0 * h0, -t0, UInt8(2))
-        poly = _clip_poly_topo(poly, ref_face_c + t1 * h1, t1, UInt8(3))
-        poly = _clip_poly_topo(poly, ref_face_c - t1 * h1, -t1, UInt8(4))
+        var clip0 = Array[_TopoClipVert, 16](fill=_TopoClipVert(Vec3(), 0, 0))
+        var clip1 = Array[_TopoClipVert, 16](fill=_TopoClipVert(Vec3(), 0, 0))
+        var pn = _box_face_quad_topo_stack(inc_pos, inc_axes, inc_half, -ref_n, clip0)
+        pn = _clip_poly_topo_stack(clip0, pn, ref_face_c + t0 * h0, t0, UInt8(1), clip1)
+        pn = _clip_poly_topo_stack(clip1, pn, ref_face_c - t0 * h0, -t0, UInt8(2), clip0)
+        pn = _clip_poly_topo_stack(clip0, pn, ref_face_c + t1 * h1, t1, UInt8(3), clip1)
+        pn = _clip_poly_topo_stack(clip1, pn, ref_face_c - t1 * h1, -t1, UInt8(4), clip0)
 
-        var cands = List[ContactPoint](capacity=len(poly))
-        for k in range(len(poly)):
-            var cv = poly[k]
+        var cands = Array[ContactPoint, 16](fill=ContactPoint())
+        var n_cands = 0
+        for k in range(pn):
+            var cv = clip0[k]
             var pen = -(cv.p - ref_face_c).dot(ref_n)
-            if pen > Float32(-1.0e-4):
+            if pen > Float32(-1.0e-4) and n_cands < 16:
                 var depth = max(Float32(0.0), pen)
                 var contact_pt = cv.p + ref_n * (depth * Float32(0.5))
                 var feat_id = (ref_face_id << 16) | (UInt32(cv.edge_in) << 8) | UInt32(cv.edge_out)
-                cands.append(ContactPoint(contact_pt, best_normal, depth, feat_id))
+                cands[n_cands] = ContactPoint(contact_pt, best_normal, depth, feat_id)
+                n_cands += 1
 
-        reduce_manifold_candidates(m, cands)
+        _reduce_manifold_candidates_stack(m, cands, n_cands)
 
         if m.count == 0:
             var sa_off = (
@@ -833,20 +934,20 @@ def collide_box_box(
             var c_pt = pos_a + sa_off - best_normal * (min_overlap * Float32(0.5))
             m.add_point(c_pt, best_normal, min_overlap, ref_face_id << 16)
     else:
-        var ha_arr = [half_a.x, half_a.y, half_a.z]
-        var hb_arr = [half_b.x, half_b.y, half_b.z]
+        var ha_arr: Array[Float32, 3] = [half_a.x, half_a.y, half_a.z]
+        var hb_arr: Array[Float32, 3] = [half_b.x, half_b.y, half_b.z]
         var pa_mid = pos_a
         for k in range(3):
             if k != best_edge_i:
-                var s = ha_arr[k] if u_list[k].dot(best_normal) >= 0.0 else -ha_arr[k]
-                pa_mid = pa_mid + u_list[k] * s
+                var s = ha_arr[k] if u_arr[k].dot(best_normal) >= 0.0 else -ha_arr[k]
+                pa_mid = pa_mid + u_arr[k] * s
         var pb_mid = pos_b
         for k in range(3):
             if k != best_edge_j:
-                var s = hb_arr[k] if v_list[k].dot(-best_normal) >= 0.0 else -hb_arr[k]
-                pb_mid = pb_mid + v_list[k] * s
-        var ea_dir = u_list[best_edge_i] * ha_arr[best_edge_i]
-        var eb_dir = v_list[best_edge_j] * hb_arr[best_edge_j]
+                var s = hb_arr[k] if v_arr[k].dot(-best_normal) >= 0.0 else -hb_arr[k]
+                pb_mid = pb_mid + v_arr[k] * s
+        var ea_dir = u_arr[best_edge_i] * ha_arr[best_edge_i]
+        var eb_dir = v_arr[best_edge_j] * hb_arr[best_edge_j]
         var cps = closest_points_segments(pa_mid - ea_dir, pa_mid + ea_dir, pb_mid - eb_dir, pb_mid + eb_dir)
         var edge_feat = (UInt32(13 + best_axis_idx - 6) << 16) | (UInt32(best_edge_i + 1) << 8) | UInt32(best_edge_j + 1)
         m.add_point((cps[0] + cps[1]) * Float32(0.5), best_normal, min_overlap, edge_feat)
@@ -1007,6 +1108,9 @@ def _quickhull_core(pts: List[Vec3], weld_eps: Float32) -> Tuple[List[Vec3], Lis
             faces[best_f].assign_point(p_i, max_sd)
 
     # Horizon-ridge expansion loop
+    var horizon_a = List[Int]()
+    var horizon_b = List[Int]()
+    var orphans = List[Int]()
     var max_iters = n_pts * 2 + 8
     for _ in range(max_iters):
         var best_f = -1
@@ -1027,9 +1131,9 @@ def _quickhull_core(pts: List[Vec3], weld_eps: Float32) -> Tuple[List[Vec3], Lis
         var eye = pts[eye_idx]
 
         # Collect visible conflict faces and horizon ridge edges
-        var horizon_a = List[Int]()
-        var horizon_b = List[Int]()
-        var orphans = List[Int]()
+        horizon_a.clear()
+        horizon_b.clear()
+        orphans.clear()
         var vis_eps = max(Float32(1.0e-6), eps * Float32(0.05))
 
         for f_i in range(len(faces)):
@@ -1042,7 +1146,7 @@ def _quickhull_core(pts: List[Vec3], weld_eps: Float32) -> Tuple[List[Vec3], Lis
                     var op = faces[f_i].outside[oi]
                     if not on_hull[op]:
                         orphans.append(op)
-                var fe = [
+                var fe: Array[Tuple[Int, Int], 3] = [
                     (faces[f_i].i0, faces[f_i].i1),
                     (faces[f_i].i1, faces[f_i].i2),
                     (faces[f_i].i2, faces[f_i].i0),
@@ -1090,7 +1194,7 @@ def _quickhull_core(pts: List[Vec3], weld_eps: Float32) -> Tuple[List[Vec3], Lis
     for f_i in range(len(faces)):
         if not faces[f_i].alive:
             continue
-        var tri_v = [faces[f_i].i0, faces[f_i].i1, faces[f_i].i2]
+        var tri_v: Array[Int, 3] = [faces[f_i].i0, faces[f_i].i1, faces[f_i].i2]
         for k in range(3):
             var orig = tri_v[k]
             if remap[orig] < 0:
@@ -1107,25 +1211,339 @@ def _quickhull_core(pts: List[Vec3], weld_eps: Float32) -> Tuple[List[Vec3], Lis
     return (out_v^, out_idx^)
 
 
+@fieldwise_init
+struct HullFace(Copyable, ImplicitlyCopyable, Movable):
+    """Persistent merged convex polygonal face on a `ConvexHull`."""
+    var normal: Vec3
+    var offset: Float32      # plane equation: normal . x = offset
+    var vert_start: Int      # start index into ConvexHull.face_verts
+    var vert_count: Int      # number of CCW boundary vertices (>= 3)
+    var face_id: UInt32      # stable topological face identifier
+
+
+@fieldwise_init
+struct HullHalfEdge(Copyable, ImplicitlyCopyable, Movable):
+    """Persistent half-edge topology record on a `ConvexHull`."""
+    var origin: Int          # vertex index at start of half-edge
+    var dest: Int            # vertex index at end of half-edge
+    var face: Int            # owning HullFace index
+    var next: Int            # next half-edge around owning face
+    var twin: Int            # opposite half-edge on adjacent face (-1 if unmatched)
+    var edge_id: UInt32      # stable topological edge identifier
+
+
 struct ConvexHull(Copyable, Movable):
-    """Convex polyhedron defined by vertex cloud and optional outward CCW triangle faces."""
+    """Convex polyhedron defined by vertex cloud, outward CCW triangle faces, and
+    pre-baked persistent polygonal face / half-edge adjacency topology."""
     var vertices: List[Vec3]
     var indices: List[Int32]
+    var faces: List[HullFace]
+    var face_verts: List[Int]
+    var half_edges: List[HullHalfEdge]
+    var vert_adj_start: List[Int]
+    var vert_adj_count: List[Int]
+    var vert_neighbors: List[Int]
+    var has_topology: Bool
 
     def __init__(out self):
         self.vertices = List[Vec3]()
         self.indices = List[Int32]()
+        self.faces = List[HullFace]()
+        self.face_verts = List[Int]()
+        self.half_edges = List[HullHalfEdge]()
+        self.vert_adj_start = List[Int]()
+        self.vert_adj_count = List[Int]()
+        self.vert_neighbors = List[Int]()
+        self.has_topology = False
 
     def __init__(out self, vertices: List[Vec3]):
         self.vertices = vertices.copy()
         self.indices = List[Int32]()
+        self.faces = List[HullFace]()
+        self.face_verts = List[Int]()
+        self.half_edges = List[HullHalfEdge]()
+        self.vert_adj_start = List[Int]()
+        self.vert_adj_count = List[Int]()
+        self.vert_neighbors = List[Int]()
+        self.has_topology = False
 
     def __init__(out self, vertices: List[Vec3], indices: List[Int32]):
         self.vertices = vertices.copy()
         self.indices = indices.copy()
+        self.faces = List[HullFace]()
+        self.face_verts = List[Int]()
+        self.half_edges = List[HullHalfEdge]()
+        self.vert_adj_start = List[Int]()
+        self.vert_adj_count = List[Int]()
+        self.vert_neighbors = List[Int]()
+        self.has_topology = False
+        if len(self.vertices) >= 4 and len(self.indices) >= 12:
+            self.build_topology()
+
+    def build_topology(mut self):
+        """Merges coplanar Quickhull triangles into convex polygonal `HullFace`s with
+        persistent `HullHalfEdge` adjacency and CSR vertex-neighbor lists for O(1)-amortized
+        hill-climbing `support_hill_climb`."""
+        self.faces.clear()
+        self.face_verts.clear()
+        self.half_edges.clear()
+        self.vert_adj_start.clear()
+        self.vert_adj_count.clear()
+        self.vert_neighbors.clear()
+        self.has_topology = False
+
+        var nv = len(self.vertices)
+        var n_tris = len(self.indices) // 3
+        if nv < 4 or n_tris < 4:
+            return
+
+        # Compute centroid for consistent outward normal orientation
+        var center = Vec3()
+        for i in range(nv):
+            center = center + self.vertices[i]
+        center = center * (Float32(1.0) / Float32(nv))
+
+        # Gather valid triangle normals & offsets
+        var tri_n = List[Vec3](capacity=n_tris)
+        var tri_d = List[Float32](capacity=n_tris)
+        var tri_valid = List[Bool](length=n_tris, fill=False)
+        for t in range(n_tris):
+            var i0 = Int(self.indices[t * 3])
+            var i1 = Int(self.indices[t * 3 + 1])
+            var i2 = Int(self.indices[t * 3 + 2])
+            if i0 < 0 or i0 >= nv or i1 < 0 or i1 >= nv or i2 < 0 or i2 >= nv:
+                tri_n.append(Vec3(0, 1, 0))
+                tri_d.append(0.0)
+                continue
+            var n = (self.vertices[i1] - self.vertices[i0]).cross(self.vertices[i2] - self.vertices[i0])
+            var l2 = n.length_squared()
+            if l2 <= Float32(1.0e-12):
+                tri_n.append(Vec3(0, 1, 0))
+                tri_d.append(0.0)
+                continue
+            n = n * (Float32(1.0) / sqrt(l2))
+            if n.dot(self.vertices[i0] - center) < Float32(0.0):
+                n = -n
+            tri_n.append(n)
+            tri_d.append(n.dot(self.vertices[i0]))
+            tri_valid[t] = True
+
+        # Group coplanar triangles into merged polygonal faces
+        var tri_group = List[Int](length=n_tris, fill=-1)
+        var n_groups = 0
+        for t in range(n_tris):
+            if not tri_valid[t] or tri_group[t] >= 0:
+                continue
+            var gid = n_groups
+            n_groups += 1
+            tri_group[t] = gid
+            var gn = tri_n[t]
+            var gd = tri_d[t]
+            for u in range(t + 1, n_tris):
+                if not tri_valid[u] or tri_group[u] >= 0:
+                    continue
+                if gn.dot(tri_n[u]) > Float32(0.999) and abs(gd - tri_d[u]) < Float32(1.0e-3):
+                    tri_group[u] = gid
+
+        var raw_ids = List[Int]()
+        var us = List[Float32]()
+        var vs = List[Float32]()
+        var ord_idx = List[Int]()
+        var lower = List[Int]()
+        var upper = List[Int]()
+        var loop = List[Int]()
+
+        # For each coplanar group, project vertices onto face plane & order CCW convex hull
+        for gid in range(n_groups):
+            var gn = Vec3(0, 1, 0)
+            var gd = Float32(0.0)
+            raw_ids.clear()
+            for t in range(n_tris):
+                if tri_group[t] != gid:
+                    continue
+                if len(raw_ids) == 0:
+                    gn = tri_n[t]
+                    gd = tri_d[t]
+                for c in range(3):
+                    var vi = Int(self.indices[t * 3 + c])
+                    var seen = False
+                    for k in range(len(raw_ids)):
+                        if raw_ids[k] == vi:
+                            seen = True
+                            break
+                    if not seen:
+                        raw_ids.append(vi)
+            if len(raw_ids) < 3:
+                continue
+
+            # Sort raw_ids into CCW convex polygon around gn using 2D monotone chain
+            var basis = _plane_basis(gn)
+            var u_ax = basis[0]
+            var v_ax = basis[1]
+            var ref_o = self.vertices[raw_ids[0]]
+            var count = len(raw_ids)
+            us.clear()
+            vs.clear()
+            ord_idx.clear()
+            for k in range(count):
+                var d = self.vertices[raw_ids[k]] - ref_o
+                us.append(d.dot(u_ax))
+                vs.append(d.dot(v_ax))
+                ord_idx.append(k)
+            for i in range(1, count):
+                var key = ord_idx[i]
+                var j = i - 1
+                while j >= 0 and (
+                    us[ord_idx[j]] > us[key]
+                    or (us[ord_idx[j]] == us[key] and vs[ord_idx[j]] > vs[key])
+                ):
+                    ord_idx[j + 1] = ord_idx[j]
+                    j -= 1
+                ord_idx[j + 1] = key
+
+            lower.clear()
+            for k in range(count):
+                var idx = ord_idx[k]
+                while len(lower) >= 2:
+                    var a = lower[len(lower) - 2]
+                    var b = lower[len(lower) - 1]
+                    var cross2 = (us[b] - us[a]) * (vs[idx] - vs[a]) - (vs[b] - vs[a]) * (us[idx] - us[a])
+                    if cross2 <= Float32(1.0e-7):
+                        _ = lower.pop()
+                    else:
+                        break
+                lower.append(idx)
+            upper.clear()
+            for rev in range(count - 1, -1, -1):
+                var idx = ord_idx[rev]
+                while len(upper) >= 2:
+                    var a = upper[len(upper) - 2]
+                    var b = upper[len(upper) - 1]
+                    var cross2 = (us[b] - us[a]) * (vs[idx] - vs[a]) - (vs[b] - vs[a]) * (us[idx] - us[a])
+                    if cross2 <= Float32(1.0e-7):
+                        _ = upper.pop()
+                    else:
+                        break
+                upper.append(idx)
+
+            loop.clear()
+            for k in range(len(lower) - 1):
+                loop.append(raw_ids[lower[k]])
+            for k in range(len(upper) - 1):
+                loop.append(raw_ids[upper[k]])
+            if len(loop) < 3:
+                continue
+
+            # Ensure loop winding matches outward gn
+            var e0 = self.vertices[loop[1]] - self.vertices[loop[0]]
+            var e1 = self.vertices[loop[2]] - self.vertices[loop[0]]
+            if e0.cross(e1).dot(gn) < Float32(0.0):
+                var n_l = len(loop)
+                for k in range(n_l // 2):
+                    var tmp = loop[k]
+                    loop[k] = loop[n_l - 1 - k]
+                    loop[n_l - 1 - k] = tmp
+
+            var f_idx = len(self.faces)
+            var v_start = len(self.face_verts)
+            var v_cnt = len(loop)
+            for k in range(v_cnt):
+                self.face_verts.append(loop[k])
+            self.faces.append(HullFace(gn, gd, v_start, v_cnt, UInt32(f_idx + 1)))
+
+            var he_base = len(self.half_edges)
+            for k in range(v_cnt):
+                var orig = loop[k]
+                var dst = loop[(k + 1) % v_cnt]
+                var nxt = he_base + ((k + 1) % v_cnt)
+                self.half_edges.append(HullHalfEdge(orig, dst, f_idx, nxt, -1, UInt32(he_base + k + 1)))
+
+        # Link half-edge twins
+        var n_he = len(self.half_edges)
+        for i in range(n_he):
+            if self.half_edges[i].twin >= 0:
+                continue
+            var oi = self.half_edges[i].origin
+            var di = self.half_edges[i].dest
+            for j in range(i + 1, n_he):
+                if self.half_edges[j].origin == di and self.half_edges[j].dest == oi:
+                    self.half_edges[i].twin = j
+                    self.half_edges[j].twin = i
+                    var shared_eid = self.half_edges[i].edge_id
+                    self.half_edges[j].edge_id = shared_eid
+                    break
+
+        # Build CSR vertex-neighbor adjacency for O(1)-amortized hill-climbing support
+        var adj_lists = List[List[Int]](capacity=nv)
+        for _ in range(nv):
+            adj_lists.append(List[Int]())
+        for i in range(n_he):
+            var a = self.half_edges[i].origin
+            var b = self.half_edges[i].dest
+            var dup_a = False
+            for k in range(len(adj_lists[a])):
+                if adj_lists[a][k] == b:
+                    dup_a = True
+                    break
+            if not dup_a:
+                adj_lists[a].append(b)
+            var dup_b = False
+            for k in range(len(adj_lists[b])):
+                if adj_lists[b][k] == a:
+                    dup_b = True
+                    break
+            if not dup_b:
+                adj_lists[b].append(a)
+        for v in range(nv):
+            self.vert_adj_start.append(len(self.vert_neighbors))
+            self.vert_adj_count.append(len(adj_lists[v]))
+            for k in range(len(adj_lists[v])):
+                self.vert_neighbors.append(adj_lists[v][k])
+
+        self.has_topology = len(self.faces) >= 4
+
+    def support_hill_climb(self, dir: Vec3, pos: Vec3, rot: Quat, mut hint_vert: Int) -> Vec3:
+        """O(1)-amortized hill-climbing support vertex query over persistent hull vertex adjacency."""
+        var nv = len(self.vertices)
+        if nv == 0:
+            return pos
+        var inv_rot = rot.conjugate()
+        var local_dir = inv_rot.rotate(dir)
+        if not self.has_topology or nv <= 16:
+            var best_i = 0
+            var best_dot = self.vertices[0].dot(local_dir)
+            for i in range(1, nv):
+                var d = self.vertices[i].dot(local_dir)
+                if d > best_dot:
+                    best_dot = d
+                    best_i = i
+            hint_vert = best_i
+            return pos + rot.rotate(self.vertices[best_i])
+        var cur = hint_vert if (hint_vert >= 0 and hint_vert < nv) else 0
+        var cur_dot = self.vertices[cur].dot(local_dir)
+        for _ in range(nv):
+            var start = self.vert_adj_start[cur]
+            var cnt = self.vert_adj_count[cur]
+            var next_v = cur
+            var next_dot = cur_dot
+            for k in range(cnt):
+                var nb = self.vert_neighbors[start + k]
+                var d = self.vertices[nb].dot(local_dir)
+                if d > next_dot + Float32(1.0e-6):
+                    next_dot = d
+                    next_v = nb
+            if next_v == cur:
+                break
+            cur = next_v
+            cur_dot = next_dot
+        hint_vert = cur
+        return pos + rot.rotate(self.vertices[cur])
 
     def support(self, dir: Vec3, pos: Vec3, rot: Quat) -> Vec3:
         """Finds supporting vertex in direction dir (world space)."""
+        if self.has_topology and len(self.vertices) > 16:
+            var hint = 0
+            return self.support_hill_climb(dir, pos, rot, hint)
         var inv_rot = rot.conjugate()
         var local_dir = inv_rot.rotate(dir)
         var best_dot = Float32(-1.0e30)
@@ -1136,6 +1554,28 @@ struct ConvexHull(Copyable, Movable):
                 best_dot = d
                 best_v = self.vertices[i]
         return pos + rot.rotate(best_v)
+
+    def best_face_in_dir(self, local_dir: Vec3) -> Int:
+        """Returns index of the merged `HullFace` whose outward normal best aligns with `local_dir`."""
+        var best_idx = -1
+        var best_dot = Float32(-1.0e30)
+        for i in range(len(self.faces)):
+            var d = self.faces[i].normal.dot(local_dir)
+            if d > best_dot:
+                best_dot = d
+                best_idx = i
+        return best_idx
+
+    def face_polygon_world(self, face_idx: Int, pos: Vec3, rot: Quat) -> List[Vec3]:
+        """Returns the world-space CCW vertex polygon for persistent face `face_idx`."""
+        var out = List[Vec3]()
+        if face_idx < 0 or face_idx >= len(self.faces):
+            return out^
+        var f = self.faces[face_idx]
+        for k in range(f.vert_count):
+            var vi = self.face_verts[f.vert_start + k]
+            out.append(pos + rot.rotate(self.vertices[vi]))
+        return out^
 
     @staticmethod
     def build_quickhull(
@@ -1345,6 +1785,489 @@ struct _EpaTri(Copyable, ImplicitlyCopyable, Movable):
     var alive: Bool
 
 
+comptime SUPPORT_SHAPE_POINT: Int = 0
+comptime SUPPORT_SHAPE_SEGMENT: Int = 1
+comptime SUPPORT_SHAPE_CAPSULE: Int = 2
+comptime SUPPORT_SHAPE_BOX: Int = 3
+comptime SUPPORT_SHAPE_TRIANGLE: Int = 4
+comptime SUPPORT_SHAPE_HULL: Int = 5
+
+
+@fieldwise_init
+struct SupportShape(Copyable, ImplicitlyCopyable, Movable):
+    """Stack-only convex support proxy (point/sphere, segment, capsule, OBB, triangle, or
+    non-owning `ConvexHull` view) for zero-allocation GJK/EPA narrowphase and RCA CCD."""
+    var kind: Int
+    var p0: Vec3
+    var p1: Vec3
+    var p2: Vec3
+    var radius: Float32
+    var hull_ptr: Int
+
+    @staticmethod
+    @always_inline
+    def point(offset: Vec3 = Vec3()) -> Self:
+        return Self(SUPPORT_SHAPE_POINT, offset, Vec3(), Vec3(), Float32(0.0), 0)
+
+    @staticmethod
+    @always_inline
+    def sphere(radius: Float32, offset: Vec3 = Vec3()) -> Self:
+        return Self(SUPPORT_SHAPE_POINT, offset, Vec3(), Vec3(), max(Float32(0.0), radius), 0)
+
+    @staticmethod
+    @always_inline
+    def segment(a: Vec3, b: Vec3) -> Self:
+        return Self(SUPPORT_SHAPE_SEGMENT, a, b, Vec3(), Float32(0.0), 0)
+
+    @staticmethod
+    @always_inline
+    def capsule(half_height: Float32, radius: Float32) -> Self:
+        var hh = max(Float32(0.0), half_height)
+        return Self(
+            SUPPORT_SHAPE_CAPSULE,
+            Vec3(0.0, -hh, 0.0),
+            Vec3(0.0, hh, 0.0),
+            Vec3(),
+            max(Float32(0.0), radius),
+            0,
+        )
+
+    @staticmethod
+    @always_inline
+    def capsule_endpoints(a: Vec3, b: Vec3, radius: Float32) -> Self:
+        return Self(SUPPORT_SHAPE_CAPSULE, a, b, Vec3(), max(Float32(0.0), radius), 0)
+
+    @staticmethod
+    @always_inline
+    def box(half_extents: Vec3) -> Self:
+        return Self(SUPPORT_SHAPE_BOX, half_extents, Vec3(), Vec3(), Float32(0.0), 0)
+
+    @staticmethod
+    @always_inline
+    def triangle(v0: Vec3, v1: Vec3, v2: Vec3) -> Self:
+        return Self(SUPPORT_SHAPE_TRIANGLE, v0, v1, v2, Float32(0.0), 0)
+
+    @staticmethod
+    @always_inline
+    def hull(h: ConvexHull) -> Self:
+        return Self(SUPPORT_SHAPE_HULL, Vec3(), Vec3(), Vec3(), Float32(0.0), Int(Pointer(to=h)))
+
+    @always_inline
+    def is_valid(self) -> Bool:
+        if self.kind == SUPPORT_SHAPE_HULL:
+            if self.hull_ptr == 0:
+                return False
+            ref h = Pointer[ConvexHull, origin=ImmAnyOrigin](unsafe_from_address=self.hull_ptr)[unsafe_offset=0]
+            return len(h.vertices) > 0
+        return True
+
+    @always_inline
+    def max_radius(self) -> Float32:
+        if self.kind == SUPPORT_SHAPE_POINT:
+            return self.p0.length() + self.radius
+        if self.kind == SUPPORT_SHAPE_SEGMENT or self.kind == SUPPORT_SHAPE_CAPSULE:
+            return max(self.p0.length(), self.p1.length()) + self.radius
+        if self.kind == SUPPORT_SHAPE_BOX:
+            return self.p0.length() + self.radius
+        if self.kind == SUPPORT_SHAPE_TRIANGLE:
+            return max(self.p0.length(), max(self.p1.length(), self.p2.length())) + self.radius
+        if self.kind == SUPPORT_SHAPE_HULL and self.hull_ptr != 0:
+            ref h = Pointer[ConvexHull, origin=ImmAnyOrigin](unsafe_from_address=self.hull_ptr)[unsafe_offset=0]
+            var r2 = Float32(0.0)
+            for i in range(len(h.vertices)):
+                var l2 = h.vertices[i].length_squared()
+                if l2 > r2:
+                    r2 = l2
+            return sqrt(r2) + self.radius
+        return self.radius
+
+    @always_inline
+    def support_core_world(self, dir: Vec3, pos: Vec3, rot: Quat, mut hint: Int) -> Vec3:
+        """World-space support point of the un-inflated core geometry with persisted hill-climb hint."""
+        if self.kind == SUPPORT_SHAPE_POINT:
+            return pos + rot.rotate(self.p0)
+        if self.kind == SUPPORT_SHAPE_SEGMENT or self.kind == SUPPORT_SHAPE_CAPSULE:
+            var ld = rot.conjugate().rotate(dir)
+            var best = self.p0 if self.p0.dot(ld) >= self.p1.dot(ld) else self.p1
+            return pos + rot.rotate(best)
+        if self.kind == SUPPORT_SHAPE_BOX:
+            var ld = rot.conjugate().rotate(dir)
+            var local = Vec3(
+                self.p0.x if ld.x >= Float32(0.0) else -self.p0.x,
+                self.p0.y if ld.y >= Float32(0.0) else -self.p0.y,
+                self.p0.z if ld.z >= Float32(0.0) else -self.p0.z,
+            )
+            return pos + rot.rotate(local)
+        if self.kind == SUPPORT_SHAPE_TRIANGLE:
+            var ld = rot.conjugate().rotate(dir)
+            var d0 = self.p0.dot(ld)
+            var d1 = self.p1.dot(ld)
+            var d2 = self.p2.dot(ld)
+            var best = self.p0
+            var bd = d0
+            if d1 > bd:
+                bd = d1
+                best = self.p1
+            if d2 > bd:
+                best = self.p2
+            return pos + rot.rotate(best)
+        if self.kind == SUPPORT_SHAPE_HULL and self.hull_ptr != 0:
+            ref h = Pointer[ConvexHull, origin=ImmAnyOrigin](unsafe_from_address=self.hull_ptr)[unsafe_offset=0]
+            return h.support_hill_climb(dir, pos, rot, hint)
+        return pos
+
+    @always_inline
+    def support_world(self, dir: Vec3, pos: Vec3, rot: Quat, mut hint: Int, use_margin: Bool = True) -> Vec3:
+        var core = self.support_core_world(dir, pos, rot, hint)
+        if use_margin and self.radius > Float32(0.0):
+            var l2 = dir.length_squared()
+            if l2 > Float32(1.0e-12):
+                return core + dir * (self.radius / sqrt(l2))
+        return core
+
+    def extract_feature_poly_stack(
+        self,
+        pos: Vec3,
+        rot: Quat,
+        world_dir: Vec3,
+        mut out_pts: Array[Vec3, 16],
+    ) -> Tuple[Int, UInt32]:
+        """Stack-only extraction of up to 16 CCW world-space supporting feature vertices + face ID."""
+        if self.kind == SUPPORT_SHAPE_POINT:
+            out_pts[0] = pos + rot.rotate(self.p0)
+            return (1, UInt32(1))
+        if self.kind == SUPPORT_SHAPE_SEGMENT or self.kind == SUPPORT_SHAPE_CAPSULE:
+            var ld = rot.conjugate().rotate(world_dir)
+            var d0 = self.p0.dot(ld)
+            var d1 = self.p1.dot(ld)
+            var seg_len = (self.p1 - self.p0).length()
+            var tol = max(Float32(1.5e-3), seg_len * Float32(2.0e-3))
+            if abs(d0 - d1) <= tol:
+                out_pts[0] = pos + rot.rotate(self.p0)
+                out_pts[1] = pos + rot.rotate(self.p1)
+                return (2, UInt32(2))
+            out_pts[0] = pos + rot.rotate(self.p0 if d0 > d1 else self.p1)
+            return (1, UInt32(2))
+        if self.kind == SUPPORT_SHAPE_BOX:
+            var ld = rot.conjugate().rotate(world_dir)
+            var ax = abs(ld.x)
+            var ay = abs(ld.y)
+            var az = abs(ld.z)
+            var h = self.p0
+            var fid: UInt32
+            if ax >= ay and ax >= az:
+                if ld.x >= Float32(0.0):
+                    fid = UInt32(1)
+                    out_pts[0] = pos + rot.rotate(Vec3(h.x, -h.y, -h.z))
+                    out_pts[1] = pos + rot.rotate(Vec3(h.x, h.y, -h.z))
+                    out_pts[2] = pos + rot.rotate(Vec3(h.x, h.y, h.z))
+                    out_pts[3] = pos + rot.rotate(Vec3(h.x, -h.y, h.z))
+                else:
+                    fid = UInt32(2)
+                    out_pts[0] = pos + rot.rotate(Vec3(-h.x, -h.y, -h.z))
+                    out_pts[1] = pos + rot.rotate(Vec3(-h.x, -h.y, h.z))
+                    out_pts[2] = pos + rot.rotate(Vec3(-h.x, h.y, h.z))
+                    out_pts[3] = pos + rot.rotate(Vec3(-h.x, h.y, -h.z))
+            elif ay >= az:
+                if ld.y >= Float32(0.0):
+                    fid = UInt32(3)
+                    out_pts[0] = pos + rot.rotate(Vec3(-h.x, h.y, -h.z))
+                    out_pts[1] = pos + rot.rotate(Vec3(-h.x, h.y, h.z))
+                    out_pts[2] = pos + rot.rotate(Vec3(h.x, h.y, h.z))
+                    out_pts[3] = pos + rot.rotate(Vec3(h.x, h.y, -h.z))
+                else:
+                    fid = UInt32(4)
+                    out_pts[0] = pos + rot.rotate(Vec3(-h.x, -h.y, -h.z))
+                    out_pts[1] = pos + rot.rotate(Vec3(h.x, -h.y, -h.z))
+                    out_pts[2] = pos + rot.rotate(Vec3(h.x, -h.y, h.z))
+                    out_pts[3] = pos + rot.rotate(Vec3(-h.x, -h.y, h.z))
+            else:
+                if ld.z >= Float32(0.0):
+                    fid = UInt32(5)
+                    out_pts[0] = pos + rot.rotate(Vec3(-h.x, -h.y, h.z))
+                    out_pts[1] = pos + rot.rotate(Vec3(h.x, -h.y, h.z))
+                    out_pts[2] = pos + rot.rotate(Vec3(h.x, h.y, h.z))
+                    out_pts[3] = pos + rot.rotate(Vec3(-h.x, h.y, h.z))
+                else:
+                    fid = UInt32(6)
+                    out_pts[0] = pos + rot.rotate(Vec3(-h.x, -h.y, -h.z))
+                    out_pts[1] = pos + rot.rotate(Vec3(-h.x, h.y, -h.z))
+                    out_pts[2] = pos + rot.rotate(Vec3(h.x, h.y, -h.z))
+                    out_pts[3] = pos + rot.rotate(Vec3(h.x, -h.y, -h.z))
+            return (4, fid)
+        if self.kind == SUPPORT_SHAPE_TRIANGLE:
+            var w0 = pos + rot.rotate(self.p0)
+            var w1 = pos + rot.rotate(self.p1)
+            var w2 = pos + rot.rotate(self.p2)
+            var tn = (w1 - w0).cross(w2 - w0)
+            if tn.dot(world_dir) >= Float32(0.0):
+                out_pts[0] = w0
+                out_pts[1] = w1
+                out_pts[2] = w2
+            else:
+                out_pts[0] = w0
+                out_pts[1] = w2
+                out_pts[2] = w1
+            return (3, UInt32(7))
+        if self.kind == SUPPORT_SHAPE_HULL and self.hull_ptr != 0:
+            ref h = Pointer[ConvexHull, origin=ImmAnyOrigin](unsafe_from_address=self.hull_ptr)[unsafe_offset=0]
+            var local_dir = rot.conjugate().rotate(world_dir)
+            if h.has_topology:
+                var fi = h.best_face_in_dir(local_dir)
+                if fi >= 0 and h.faces[fi].normal.dot(local_dir) > Float32(0.8):
+                    var face = h.faces[fi]
+                    var cnt = min(16, face.vert_count)
+                    for k in range(cnt):
+                        out_pts[k] = pos + rot.rotate(h.vertices[h.face_verts[face.vert_start + k]])
+                    return (cnt, face.face_id)
+            return (_support_feature_polygon_stack(h, pos, rot, world_dir, out_pts), UInt32(0))
+        return (0, UInt32(0))
+
+
+def _support_minkowski_support(
+    a: SupportShape, pos_a: Vec3, rot_a: Quat, mut hint_a: Int,
+    b: SupportShape, pos_b: Vec3, rot_b: Quat, mut hint_b: Int,
+    dir: Vec3, use_margin: Bool = True,
+) -> _MinkowskiPt:
+    var sa = a.support_world(dir, pos_a, rot_a, hint_a, use_margin)
+    var sb = b.support_world(-dir, pos_b, rot_b, hint_b, use_margin)
+    return _MinkowskiPt(sa - sb, sa, sb)
+
+
+def _make_epa_tri_stack(
+    verts: Array[_MinkowskiPt, 40], i0: Int, i1: Int, i2: Int, interior: Vec3
+) -> _EpaTri:
+    var a = verts[i0].v
+    var b = verts[i1].v
+    var c = verts[i2].v
+    var raw_n = (b - a).cross(c - a)
+    var len2 = raw_n.length_squared()
+    var n = raw_n * (Float32(1.0) / sqrt(len2)) if len2 > Float32(1.0e-12) else Vec3(0, 1, 0)
+    var idx1 = i1
+    var idx2 = i2
+    if n.dot(a - interior) < Float32(0.0):
+        n = -n
+        idx1 = i2
+        idx2 = i1
+    var dist = n.dot(a)
+    if dist < Float32(0.0):
+        dist = Float32(0.0)
+    return _EpaTri(i0, idx1, idx2, n, dist, True)
+
+
+def _clip_poly_topo_stack(
+    src: Array[_TopoClipVert, 16],
+    src_len: Int,
+    plane_pt: Vec3,
+    plane_n: Vec3,
+    clip_edge_id: UInt8,
+    mut dst: Array[_TopoClipVert, 16],
+) -> Int:
+    """Zero-alloc stack Sutherland-Hodgman clip against `dot(p - plane_pt, plane_n) <= 0`."""
+    if src_len == 0:
+        return 0
+    var out_n = 0
+    for i in range(src_len):
+        var a = src[i]
+        var b = src[(i + 1) % src_len]
+        var da = (a.p - plane_pt).dot(plane_n)
+        var db = (b.p - plane_pt).dot(plane_n)
+        var in_a = da <= Float32(1.0e-5)
+        var in_b = db <= Float32(1.0e-5)
+        if in_a and in_b:
+            if out_n < 16:
+                dst[out_n] = b
+                out_n += 1
+        elif in_a and not in_b:
+            var denom = da - db
+            var t = da / denom if abs(denom) > Float32(1.0e-9) else Float32(0.0)
+            var p = a.p + (b.p - a.p) * max(Float32(0.0), min(Float32(1.0), t))
+            if out_n < 16:
+                dst[out_n] = _TopoClipVert(p, a.edge_out, clip_edge_id)
+                out_n += 1
+        elif not in_a and in_b:
+            var denom = da - db
+            var t = da / denom if abs(denom) > Float32(1.0e-9) else Float32(0.0)
+            var p = a.p + (b.p - a.p) * max(Float32(0.0), min(Float32(1.0), t))
+            if out_n < 16:
+                dst[out_n] = _TopoClipVert(p, clip_edge_id, b.edge_in)
+                out_n += 1
+            if out_n < 16:
+                dst[out_n] = b
+                out_n += 1
+    return out_n
+
+
+def _support_feature_polygon_stack(
+    hull: ConvexHull, pos: Vec3, rot: Quat, world_dir: Vec3,
+    mut out_pts: Array[Vec3, 16],
+) -> Int:
+    """Zero-alloc stack extraction of supporting vertex/edge/CCW polygon (up to 16 verts)."""
+    var local_dir = rot.conjugate().rotate(world_dir)
+    var max_d = Float32(-1.0e30)
+    var min_d = Float32(1.0e30)
+    for i in range(len(hull.vertices)):
+        var d = hull.vertices[i].dot(local_dir)
+        if d > max_d:
+            max_d = d
+        if d < min_d:
+            min_d = d
+    var tol = max(Float32(1.5e-3), (max_d - min_d) * Float32(2.0e-3))
+
+    var raw = Array[Vec3, 16](fill=Vec3())
+    var n_pts = 0
+    for i in range(len(hull.vertices)):
+        if max_d - hull.vertices[i].dot(local_dir) <= tol:
+            var wp = pos + rot.rotate(hull.vertices[i])
+            var dup = False
+            for j in range(n_pts):
+                if (wp - raw[j]).length_squared() < Float32(1.0e-8):
+                    dup = True
+                    break
+            if not dup and n_pts < 16:
+                raw[n_pts] = wp
+                n_pts += 1
+
+    if n_pts <= 2:
+        for k in range(n_pts):
+            out_pts[k] = raw[k]
+        return n_pts
+
+    var basis = _plane_basis(world_dir)
+    var t1 = basis[0]
+    var t2 = basis[1]
+    var ux = Array[Float32, 16](fill=Float32(0.0))
+    var uy = Array[Float32, 16](fill=Float32(0.0))
+    var order = Array[Int, 16](fill=0)
+    for i in range(n_pts):
+        ux[i] = raw[i].dot(t1)
+        uy[i] = raw[i].dot(t2)
+        order[i] = i
+
+    for i in range(1, n_pts):
+        var key = order[i]
+        var j = i - 1
+        while j >= 0 and (
+            ux[order[j]] > ux[key] or (ux[order[j]] == ux[key] and uy[order[j]] > uy[key])
+        ):
+            order[j + 1] = order[j]
+            j -= 1
+        order[j + 1] = key
+
+    var lower = Array[Int, 16](fill=0)
+    var n_lo = 0
+    for idx in range(n_pts):
+        var p = order[idx]
+        while n_lo >= 2:
+            var a = lower[n_lo - 2]
+            var b = lower[n_lo - 1]
+            var cross_z = (ux[b] - ux[a]) * (uy[p] - uy[a]) - (uy[b] - uy[a]) * (ux[p] - ux[a])
+            if cross_z <= Float32(1.0e-7):
+                n_lo -= 1
+            else:
+                break
+        lower[n_lo] = p
+        n_lo += 1
+
+    var upper = Array[Int, 16](fill=0)
+    var n_hi = 0
+    var r_idx = n_pts - 1
+    while r_idx >= 0:
+        var p = order[r_idx]
+        while n_hi >= 2:
+            var a = upper[n_hi - 2]
+            var b = upper[n_hi - 1]
+            var cross_z = (ux[b] - ux[a]) * (uy[p] - uy[a]) - (uy[b] - uy[a]) * (ux[p] - ux[a])
+            if cross_z <= Float32(1.0e-7):
+                n_hi -= 1
+            else:
+                break
+        upper[n_hi] = p
+        n_hi += 1
+        r_idx -= 1
+
+    if n_lo + n_hi - 2 < 3:
+        out_pts[0] = raw[order[0]]
+        out_pts[1] = raw[order[n_pts - 1]]
+        return 2
+
+    var out_n = 0
+    for k in range(n_lo - 1):
+        if out_n < 16:
+            out_pts[out_n] = raw[lower[k]]
+            out_n += 1
+    for k in range(n_hi - 1):
+        if out_n < 16:
+            out_pts[out_n] = raw[upper[k]]
+            out_n += 1
+    return out_n
+
+
+def _reduce_manifold_candidates_stack(
+    mut m: ContactManifold, cands: Array[ContactPoint, 16], n_cands: Int
+):
+    """Zero-alloc stack 4-point manifold reduction (deepest + farthest + max-area quad)."""
+    if n_cands <= 0:
+        return
+    # Clipping walks the polygon, not penetration depth. Keep the deepest
+    # point first even when all candidates fit, preserving tie order.
+    var i0 = 0
+    for i in range(1, n_cands):
+        if cands[i].depth > cands[i0].depth:
+            i0 = i
+    if n_cands <= 4:
+        m.add_point(cands[i0].point, cands[i0].normal, cands[i0].depth, cands[i0].id)
+        for i in range(n_cands):
+            if i != i0:
+                m.add_point(cands[i].point, cands[i].normal, cands[i].depth, cands[i].id)
+        return
+
+    var i1 = 0
+    var max_d2 = Float32(-1.0)
+    for i in range(n_cands):
+        var d2 = (cands[i].point - cands[i0].point).length_squared()
+        if d2 > max_d2:
+            max_d2 = d2
+            i1 = i
+
+    var nrm = cands[i0].normal
+    var e01 = cands[i1].point - cands[i0].point
+    var i2 = i0
+    var max_a2 = Float32(-1.0)
+    for i in range(n_cands):
+        if i == i0 or i == i1:
+            continue
+        var area = abs(e01.cross(cands[i].point - cands[i0].point).dot(nrm))
+        if area > max_a2:
+            max_a2 = area
+            i2 = i
+
+    var i3 = i0
+    var max_a3 = Float32(-1.0)
+    var p0 = cands[i0].point
+    var p1 = cands[i1].point
+    var p2 = cands[i2].point
+    for i in range(n_cands):
+        if i == i0 or i == i1 or i == i2:
+            continue
+        var p = cands[i].point
+        var a0 = abs((p1 - p0).cross(p - p0).dot(nrm))
+        var a1 = abs((p2 - p1).cross(p - p1).dot(nrm))
+        var a2 = abs((p0 - p2).cross(p - p2).dot(nrm))
+        var best_a = max(a0, max(a1, a2))
+        if best_a > max_a3:
+            max_a3 = best_a
+            i3 = i
+
+    m.add_point(cands[i0].point, cands[i0].normal, cands[i0].depth, cands[i0].id)
+    if i1 != i0:
+        m.add_point(cands[i1].point, cands[i1].normal, cands[i1].depth, cands[i1].id)
+    if i2 != i0 and i2 != i1:
+        m.add_point(cands[i2].point, cands[i2].normal, cands[i2].depth, cands[i2].id)
+    if i3 != i0 and i3 != i1 and i3 != i2:
+        m.add_point(cands[i3].point, cands[i3].normal, cands[i3].depth, cands[i3].id)
+
+
 def _support_minkowski_pt(
     hull_a: ConvexHull, pos_a: Vec3, rot_a: Quat,
     hull_b: ConvexHull, pos_b: Vec3, rot_b: Quat,
@@ -1513,51 +2436,67 @@ def _support_feature_polygon(
     return hull2d^
 
 
-def collide_convex_convex(
-    hull_a: ConvexHull, pos_a: Vec3, rot_a: Quat,
-    hull_b: ConvexHull, pos_b: Vec3, rot_b: Quat,
+def collide_support_support(
+    shape_a: SupportShape, pos_a: Vec3, rot_a: Quat,
+    shape_b: SupportShape, pos_b: Vec3, rot_b: Quat,
+    mut hint_a: Int,
+    mut hint_b: Int,
     body_a: Int = 0, body_b: Int = 1,
+    speculative_dist: Float32 = 0.0,
 ) -> ContactManifold:
+    """Zero-allocation stack-only GJK + EPA + persistent feature clipping between any two
+    `SupportShape`s (`Point`, `Segment`, `Capsule`, `Box`, `Triangle`, `ConvexHull`) with
+    persisted hill-climbing vertex hints `hint_a`/`hint_b`."""
     var m = ContactManifold(body_a, body_b)
-    if len(hull_a.vertices) == 0 or len(hull_b.vertices) == 0:
+    if not shape_a.is_valid() or not shape_b.is_valid():
         return m^
 
-    # 1. GJK Intersection test
+    # 1. Stack-only GJK Intersection test with persisted hill-climb hints
     var dir = Vec3(0, 1, 0)
     var diff = pos_b - pos_a
-    if diff.length_squared() > 1.0e-6:
+    if diff.length_squared() > Float32(1.0e-6):
         dir = diff.normalized()
 
-    var a = _support_minkowski_pt(hull_a, pos_a, rot_a, hull_b, pos_b, rot_b, dir)
-    if a.v.dot(dir) < 0.0:
+    var a = _support_minkowski_support(shape_a, pos_a, rot_a, hint_a, shape_b, pos_b, rot_b, hint_b, dir)
+    if a.v.dot(dir) < Float32(0.0):
+        if speculative_dist > Float32(0.0):
+            var gjk = gjk_distance_support(shape_a, pos_a, rot_a, shape_b, pos_b, rot_b, hint_a, hint_b)
+            if not gjk.overlapping and gjk.distance < speculative_dist:
+                var cp = (gjk.point_a + gjk.point_b) * Float32(0.5)
+                m.add_point(cp, gjk.normal_a_to_b, -gjk.distance, 3)
         return m^
 
-    var simplex = List[_MinkowskiPt]()
-    simplex.append(a)
+    var simplex = Array[_MinkowskiPt, 4](fill=a)
+    var slen = 1
     dir = -a.v
 
     var enclosed = False
     for _ in range(48):
-        if dir.length_squared() < 1.0e-10:
+        if dir.length_squared() < Float32(1.0e-10):
             dir = Vec3(0, 1, 0)
-        var p = _support_minkowski_pt(hull_a, pos_a, rot_a, hull_b, pos_b, rot_b, dir)
-        if p.v.dot(dir) < 0.0:
+        var p = _support_minkowski_support(shape_a, pos_a, rot_a, hint_a, shape_b, pos_b, rot_b, hint_b, dir)
+        if p.v.dot(dir) < Float32(0.0):
+            if speculative_dist > Float32(0.0):
+                var gjk = gjk_distance_support(shape_a, pos_a, rot_a, shape_b, pos_b, rot_b, hint_a, hint_b)
+                if not gjk.overlapping and gjk.distance < speculative_dist:
+                    var cp = (gjk.point_a + gjk.point_b) * Float32(0.5)
+                    m.add_point(cp, gjk.normal_a_to_b, -gjk.distance, 3)
             return m^
-        simplex.append(p)
+        simplex[slen] = p
+        slen += 1
 
-        var slen = len(simplex)
         if slen == 2:
             var sa_pt = simplex[1]
             var sb_pt = simplex[0]
             var ab = sb_pt.v - sa_pt.v
             var ao = -sa_pt.v
-            if ab.dot(ao) > 0.0:
+            if ab.dot(ao) > Float32(0.0):
                 dir = ab.cross(ao).cross(ab)
                 if dir.length_squared() < Float32(1.0e-10):
                     dir = _same_dir_perp(ab)
             else:
                 simplex[0] = sa_pt
-                _ = simplex.pop()
+                slen = 1
                 dir = ao
         elif slen == 3:
             var sa_pt = simplex[2]
@@ -1567,35 +2506,33 @@ def collide_convex_convex(
             var ac = sc_pt.v - sa_pt.v
             var ao = -sa_pt.v
             var abc = ab.cross(ac)
-            if abc.cross(ac).dot(ao) > 0.0:
-                if ac.dot(ao) > 0.0:
+            if abc.cross(ac).dot(ao) > Float32(0.0):
+                if ac.dot(ao) > Float32(0.0):
                     simplex[0] = sc_pt
                     simplex[1] = sa_pt
-                    _ = simplex.pop()
+                    slen = 2
                     dir = ac.cross(ao).cross(ac)
-                elif ab.dot(ao) > 0.0:
+                elif ab.dot(ao) > Float32(0.0):
                     simplex[0] = sb_pt
                     simplex[1] = sa_pt
-                    _ = simplex.pop()
+                    slen = 2
                     dir = ab.cross(ao).cross(ab)
                 else:
                     simplex[0] = sa_pt
-                    _ = simplex.pop()
-                    _ = simplex.pop()
+                    slen = 1
                     dir = ao
-            elif ab.cross(abc).dot(ao) > 0.0:
-                if ab.dot(ao) > 0.0:
+            elif ab.cross(abc).dot(ao) > Float32(0.0):
+                if ab.dot(ao) > Float32(0.0):
                     simplex[0] = sb_pt
                     simplex[1] = sa_pt
-                    _ = simplex.pop()
+                    slen = 2
                     dir = ab.cross(ao).cross(ab)
                 else:
                     simplex[0] = sa_pt
-                    _ = simplex.pop()
-                    _ = simplex.pop()
+                    slen = 1
                     dir = ao
             else:
-                if abc.dot(ao) > 0.0:
+                if abc.dot(ao) > Float32(0.0):
                     dir = abc
                 else:
                     simplex[0] = sb_pt
@@ -1612,57 +2549,69 @@ def collide_convex_convex(
             var ao = -sa_pt.v
 
             var n_abc = ab.cross(ac)
-            if n_abc.dot(ad) > 0.0:
+            if n_abc.dot(ad) > Float32(0.0):
                 n_abc = -n_abc
             var n_acd = ac.cross(ad)
-            if n_acd.dot(ab) > 0.0:
+            if n_acd.dot(ab) > Float32(0.0):
                 n_acd = -n_acd
             var n_adb = ad.cross(ab)
-            if n_adb.dot(ac) > 0.0:
+            if n_adb.dot(ac) > Float32(0.0):
                 n_adb = -n_adb
 
-            if n_abc.dot(ao) > 0.0:
+            if n_abc.dot(ao) > Float32(0.0):
                 simplex[0] = sc_pt
                 simplex[1] = sb_pt
                 simplex[2] = sa_pt
-                _ = simplex.pop()
+                slen = 3
                 dir = n_abc
-            elif n_acd.dot(ao) > 0.0:
+            elif n_acd.dot(ao) > Float32(0.0):
                 simplex[0] = sd_pt
                 simplex[1] = sc_pt
                 simplex[2] = sa_pt
-                _ = simplex.pop()
+                slen = 3
                 dir = n_acd
-            elif n_adb.dot(ao) > 0.0:
+            elif n_adb.dot(ao) > Float32(0.0):
                 simplex[0] = sb_pt
                 simplex[1] = sd_pt
                 simplex[2] = sa_pt
-                _ = simplex.pop()
+                slen = 3
                 dir = n_adb
             else:
                 enclosed = True
                 break
 
     if not enclosed:
+        if speculative_dist > Float32(0.0):
+            var gjk = gjk_distance_support(shape_a, pos_a, rot_a, shape_b, pos_b, rot_b, hint_a, hint_b)
+            if not gjk.overlapping and gjk.distance < speculative_dist:
+                var cp = (gjk.point_a + gjk.point_b) * Float32(0.5)
+                m.add_point(cp, gjk.normal_a_to_b, -gjk.distance, 3)
         return m^
 
-    # 2. EPA (Expanding Polytope Algorithm) for true penetration depth & separating normal
-    var verts = List[_MinkowskiPt]()
-    for i in range(4):
-        verts.append(simplex[i])
+    # 2. Stack-only EPA (Expanding Polytope Algorithm) — zero heap allocations
+    var verts = Array[_MinkowskiPt, 40](fill=simplex[0])
+    verts[0] = simplex[0]
+    verts[1] = simplex[1]
+    verts[2] = simplex[2]
+    verts[3] = simplex[3]
+    var n_verts = 4
 
     var interior = (verts[0].v + verts[1].v + verts[2].v + verts[3].v) * Float32(0.25)
-    var faces = List[_EpaTri]()
-    faces.append(_make_epa_tri(verts, 0, 1, 2, interior))
-    faces.append(_make_epa_tri(verts, 0, 2, 3, interior))
-    faces.append(_make_epa_tri(verts, 0, 3, 1, interior))
-    faces.append(_make_epa_tri(verts, 1, 3, 2, interior))
+    var faces = Array[_EpaTri, 96](fill=_EpaTri(0, 0, 0, Vec3(0, 1, 0), Float32(0.0), False))
+    faces[0] = _make_epa_tri_stack(verts, 0, 1, 2, interior)
+    faces[1] = _make_epa_tri_stack(verts, 0, 2, 3, interior)
+    faces[2] = _make_epa_tri_stack(verts, 0, 3, 1, interior)
+    faces[3] = _make_epa_tri_stack(verts, 1, 3, 2, interior)
+    var n_faces = 4
+
+    var edge_a = Array[Int, 64](fill=-1)
+    var edge_b = Array[Int, 64](fill=-1)
 
     var best_face_idx = 0
     for _ in range(32):
         best_face_idx = -1
         var min_dist = Float32(1.0e30)
-        for f_i in range(len(faces)):
+        for f_i in range(n_faces):
             if faces[f_i].alive and faces[f_i].dist < min_dist:
                 min_dist = faces[f_i].dist
                 best_face_idx = f_i
@@ -1671,41 +2620,42 @@ def collide_convex_convex(
 
         var best_n = faces[best_face_idx].n
         var best_d = faces[best_face_idx].dist
-        var sp = _support_minkowski_pt(hull_a, pos_a, rot_a, hull_b, pos_b, rot_b, best_n)
+        var sp = _support_minkowski_support(shape_a, pos_a, rot_a, hint_a, shape_b, pos_b, rot_b, hint_b, best_n)
         var d_new = best_n.dot(sp.v)
-        if d_new - best_d < Float32(1.0e-4):
+        if d_new - best_d < Float32(1.0e-4) or n_verts >= 40:
             break
 
-        var edge_a = List[Int]()
-        var edge_b = List[Int]()
-        for f_i in range(len(faces)):
+        var n_edges = 0
+        for f_i in range(n_faces):
             if not faces[f_i].alive:
                 continue
             var f = faces[f_i]
             if f.n.dot(sp.v - verts[f.i0].v) > Float32(1.0e-6):
                 faces[f_i].alive = False
-                var tri_edges = [(f.i0, f.i1), (f.i1, f.i2), (f.i2, f.i0)]
                 for ei in range(3):
-                    var ea = tri_edges[ei][0]
-                    var eb = tri_edges[ei][1]
+                    var ea = f.i0 if ei == 0 else (f.i1 if ei == 1 else f.i2)
+                    var eb = f.i1 if ei == 0 else (f.i2 if ei == 1 else f.i0)
                     var rev_idx = -1
-                    for k in range(len(edge_a)):
+                    for k in range(n_edges):
                         if edge_a[k] == eb and edge_b[k] == ea:
                             rev_idx = k
                             break
                     if rev_idx >= 0:
                         edge_a[rev_idx] = -1
                         edge_b[rev_idx] = -1
-                    else:
-                        edge_a.append(ea)
-                        edge_b.append(eb)
+                    elif n_edges < 64:
+                        edge_a[n_edges] = ea
+                        edge_b[n_edges] = eb
+                        n_edges += 1
 
-        var new_v_idx = len(verts)
-        verts.append(sp)
+        var new_v_idx = n_verts
+        verts[n_verts] = sp
+        n_verts += 1
         var added = 0
-        for k in range(len(edge_a)):
-            if edge_a[k] >= 0:
-                faces.append(_make_epa_tri(verts, edge_a[k], edge_b[k], new_v_idx, interior))
+        for k in range(n_edges):
+            if edge_a[k] >= 0 and n_faces < 96:
+                faces[n_faces] = _make_epa_tri_stack(verts, edge_a[k], edge_b[k], new_v_idx, interior)
+                n_faces += 1
                 added += 1
         if added == 0:
             break
@@ -1722,14 +2672,16 @@ def collide_convex_convex(
     var pt_b = verts[bf.i0].sb * bcoords[0] + verts[bf.i1].sb * bcoords[1] + verts[bf.i2].sb * bcoords[2]
     var epa_pt = (pt_a + pt_b) * Float32(0.5)
 
-    # 3. Reference / Incident Feature Identification + Sutherland-Hodgman Clipping + 4-Point Reduction
-    var feat_a = _support_feature_polygon(hull_a, pos_a, rot_a, normal)
-    var feat_b = _support_feature_polygon(hull_b, pos_b, rot_b, -normal)
+    # 3. Stack-only Feature Polygon Extraction + Sutherland-Hodgman Clipping + 4-Point Reduction
+    var feat_a = Array[Vec3, 16](fill=Vec3())
+    var feat_b = Array[Vec3, 16](fill=Vec3())
+    var res_a = shape_a.extract_feature_poly_stack(pos_a, rot_a, normal, feat_a)
+    var res_b = shape_b.extract_feature_poly_stack(pos_b, rot_b, -normal, feat_b)
+    var na = res_a[0]
+    var face_id_a = res_a[1]
+    var nb = res_b[0]
+    var face_id_b = res_b[1]
 
-    var na = len(feat_a)
-    var nb = len(feat_b)
-
-    # Polygon face (>= 3) vs Polygon face (>= 3) or Edge (2)
     if (na >= 3 and nb >= 2) or (nb >= 3 and na >= 2):
         var ref_is_a = True
         if na < 3:
@@ -1740,55 +2692,69 @@ def collide_convex_convex(
             if abs(nb_plane.dot(normal)) > abs(na_plane.dot(normal)) + Float32(1.0e-3):
                 ref_is_a = False
 
-        ref ref_poly = feat_a if ref_is_a else feat_b
-        ref inc_src = feat_b if ref_is_a else feat_a
+        var ref_len = na if ref_is_a else nb
+        var inc_len = nb if ref_is_a else na
         var ref_n = normal if ref_is_a else -normal
-        # Compute exact geometric normal of reference polygon oriented along ref_n
-        var rp0 = ref_poly[0]
-        var rp1 = ref_poly[1]
-        var rp2 = ref_poly[2]
+        var rp0 = feat_a[0] if ref_is_a else feat_b[0]
+        var rp1 = feat_a[1] if ref_is_a else feat_b[1]
+        var rp2 = feat_a[2] if ref_is_a else feat_b[2]
         var geom_n = (rp1 - rp0).cross(rp2 - rp0).normalized()
         if geom_n.dot(ref_n) < Float32(0.0):
             geom_n = -geom_n
         if geom_n.length_squared() < Float32(0.5):
             geom_n = ref_n
 
-        var ref_origin = ref_poly[0]
-        var clipped = List[_TopoClipVert](capacity=len(inc_src))
-        for i in range(len(inc_src)):
-            var prev_e = UInt8((i + len(inc_src) - 1) % len(inc_src) + 1)
+        var ref_origin = rp0
+        var clip_buf0 = Array[_TopoClipVert, 16](fill=_TopoClipVert(Vec3(), 0, 0))
+        var clip_buf1 = Array[_TopoClipVert, 16](fill=_TopoClipVert(Vec3(), 0, 0))
+        var clip_len = inc_len
+        for i in range(inc_len):
+            var prev_e = UInt8((i + inc_len - 1) % inc_len + 1)
             var next_e = UInt8(i + 1)
-            clipped.append(_TopoClipVert(inc_src[i], prev_e, next_e))
+            var iv = feat_b[i] if ref_is_a else feat_a[i]
+            clip_buf0[i] = _TopoClipVert(iv, prev_e, next_e)
 
-        var ref_len = len(ref_poly)
+        var use_buf0 = True
         for e_i in range(ref_len):
-            var va = ref_poly[e_i]
-            var vb = ref_poly[(e_i + 1) % ref_len]
-            # Outward edge plane normal for CCW polygon around ref_n: (vb - va) x geom_n
+            var va = feat_a[e_i] if ref_is_a else feat_b[e_i]
+            var vb = feat_a[(e_i + 1) % ref_len] if ref_is_a else feat_b[(e_i + 1) % ref_len]
             var side_n = (vb - va).cross(geom_n)
             var sl2 = side_n.length_squared()
             if sl2 > Float32(1.0e-10):
                 side_n = side_n * (Float32(1.0) / sqrt(sl2))
-                clipped = _clip_poly_topo(clipped, va, side_n, UInt8(e_i + 32))
-                if len(clipped) == 0:
+                if use_buf0:
+                    clip_len = _clip_poly_topo_stack(clip_buf0, clip_len, va, side_n, UInt8(e_i + 32), clip_buf1)
+                else:
+                    clip_len = _clip_poly_topo_stack(clip_buf1, clip_len, va, side_n, UInt8(e_i + 32), clip_buf0)
+                use_buf0 = not use_buf0
+                if clip_len == 0:
                     break
 
-        var cands = List[ContactPoint](capacity=len(clipped))
-        var ref_face_tag = UInt32(1 if ref_is_a else 2)
-        for k in range(len(clipped)):
-            var cv = clipped[k]
+        var cands = Array[ContactPoint, 16](fill=ContactPoint())
+        var n_cands = 0
+        var ref_face_tag = (face_id_a if ref_is_a else face_id_b)
+        var inc_face_tag = (face_id_b if ref_is_a else face_id_a)
+        if ref_face_tag == 0:
+            ref_face_tag = UInt32(1 if ref_is_a else 2)
+        for k in range(clip_len):
+            var cv = clip_buf0[k] if use_buf0 else clip_buf1[k]
             var pen = -(cv.p - ref_origin).dot(geom_n)
-            if pen > Float32(-1.0e-4):
+            if pen > Float32(-1.0e-4) and n_cands < 16:
                 var d_pt = max(Float32(0.0), pen)
                 var c_pt = cv.p + geom_n * (d_pt * Float32(0.5))
-                var fid = (ref_face_tag << 16) | (UInt32(cv.edge_in) << 8) | UInt32(cv.edge_out)
-                cands.append(ContactPoint(c_pt, normal, d_pt, fid))
+                var fid = (
+                    ((ref_face_tag & UInt32(0xFF)) << 24)
+                    | ((inc_face_tag & UInt32(0xFF)) << 16)
+                    | (UInt32(cv.edge_in) << 8)
+                    | UInt32(cv.edge_out)
+                )
+                cands[n_cands] = ContactPoint(c_pt, normal, d_pt, fid)
+                n_cands += 1
 
-        reduce_manifold_candidates(m, cands)
+        _reduce_manifold_candidates_stack(m, cands, n_cands)
         if m.count > 0:
             return m^
     elif na == 2 and nb == 2:
-        # Edge vs Edge: check parallel edges for 2-point segment clip, else closest points
         var ea = feat_a[1] - feat_a[0]
         var eb = feat_b[1] - feat_b[0]
         var la = ea.length()
@@ -1813,3 +2779,408 @@ def collide_convex_convex(
 
     m.add_point(epa_pt, normal, depth, 0)
     return m^
+
+
+def collide_convex_convex_cached(
+    hull_a: ConvexHull, pos_a: Vec3, rot_a: Quat,
+    hull_b: ConvexHull, pos_b: Vec3, rot_b: Quat,
+    mut hint_a: Int,
+    mut hint_b: Int,
+    body_a: Int = 0, body_b: Int = 1,
+    speculative_dist: Float32 = 0.0,
+) -> ContactManifold:
+    """Zero-allocation ConvexHull vs ConvexHull narrowphase persisting GJK hill-climbing hints."""
+    if len(hull_a.vertices) == 0 or len(hull_b.vertices) == 0:
+        return ContactManifold(body_a, body_b)
+    var sa = SupportShape.hull(hull_a)
+    var sb = SupportShape.hull(hull_b)
+    var m = collide_support_support(sa, pos_a, rot_a, sb, pos_b, rot_b, hint_a, hint_b, body_a, body_b, speculative_dist)
+    _ = len(hull_a.vertices)
+    _ = len(hull_b.vertices)
+    return m^
+
+
+def collide_convex_convex(
+    hull_a: ConvexHull, pos_a: Vec3, rot_a: Quat,
+    hull_b: ConvexHull, pos_b: Vec3, rot_b: Quat,
+    body_a: Int = 0, body_b: Int = 1,
+) -> ContactManifold:
+    var hint_a = 0
+    var hint_b = 0
+    return collide_convex_convex_cached(hull_a, pos_a, rot_a, hull_b, pos_b, rot_b, hint_a, hint_b, body_a, body_b)
+
+
+@fieldwise_init
+struct GjkDistanceResult(Copyable, ImplicitlyCopyable, Movable):
+    """Result of zero-allocation GJK closest-point distance query between two convex shapes."""
+    var overlapping: Bool
+    var distance: Float32
+    var point_a: Vec3
+    var point_b: Vec3
+    var normal_a_to_b: Vec3
+
+
+def _gjk_tri_closest_origin(
+    a: _MinkowskiPt, b: _MinkowskiPt, c: _MinkowskiPt,
+) -> Tuple[Vec3, Vec3, Vec3, Int, _MinkowskiPt, _MinkowskiPt, _MinkowskiPt]:
+    var ab = b.v - a.v
+    var ac = c.v - a.v
+    var ap = -a.v
+    var d1 = ab.dot(ap)
+    var d2 = ac.dot(ap)
+    if d1 <= Float32(0.0) and d2 <= Float32(0.0):
+        return (a.v, a.sa, a.sb, 1, a, a, a)
+    var bp = -b.v
+    var d3 = ab.dot(bp)
+    var d4 = ac.dot(bp)
+    if d3 >= Float32(0.0) and d4 <= d3:
+        return (b.v, b.sa, b.sb, 1, b, b, b)
+    var vc = d1 * d4 - d3 * d2
+    if vc <= Float32(0.0) and d1 >= Float32(0.0) and d3 <= Float32(0.0):
+        var v = d1 / max(Float32(1.0e-12), d1 - d3)
+        var om = Float32(1.0) - v
+        return (a.v * om + b.v * v, a.sa * om + b.sa * v, a.sb * om + b.sb * v, 2, a, b, a)
+    var cp = -c.v
+    var d5 = ab.dot(cp)
+    var d6 = ac.dot(cp)
+    if d6 >= Float32(0.0) and d5 <= d6:
+        return (c.v, c.sa, c.sb, 1, c, c, c)
+    var vb = d5 * d2 - d1 * d6
+    if vb <= Float32(0.0) and d2 >= Float32(0.0) and d6 <= Float32(0.0):
+        var w = d2 / max(Float32(1.0e-12), d2 - d6)
+        var om = Float32(1.0) - w
+        return (a.v * om + c.v * w, a.sa * om + c.sa * w, a.sb * om + c.sb * w, 2, a, c, a)
+    var va = d3 * d6 - d5 * d4
+    if va <= Float32(0.0) and (d4 - d3) >= Float32(0.0) and (d5 - d6) >= Float32(0.0):
+        var w = (d4 - d3) / max(Float32(1.0e-12), (d4 - d3) + (d5 - d6))
+        var om = Float32(1.0) - w
+        return (b.v * om + c.v * w, b.sa * om + c.sa * w, b.sb * om + c.sb * w, 2, b, c, a)
+    var denom = Float32(1.0) / max(Float32(1.0e-12), va + vb + vc)
+    var v = vb * denom
+    var w = vc * denom
+    var u = Float32(1.0) - v - w
+    return (
+        a.v * u + b.v * v + c.v * w,
+        a.sa * u + b.sa * v + c.sa * w,
+        a.sb * u + b.sb * v + c.sb * w,
+        3, a, b, c,
+    )
+
+
+def gjk_distance_support(
+    shape_a: SupportShape, pos_a: Vec3, rot_a: Quat,
+    shape_b: SupportShape, pos_b: Vec3, rot_b: Quat,
+    mut hint_a: Int,
+    mut hint_b: Int,
+    use_margin: Bool = True,
+) -> GjkDistanceResult:
+    """Zero-allocation GJK closest-point distance solver between two stack-only `SupportShape`s
+    with persisted hill-climbing vertex hints `hint_a`/`hint_b`."""
+    if not shape_a.is_valid() or not shape_b.is_valid():
+        return GjkDistanceResult(False, Float32(1.0e30), pos_a, pos_b, Vec3(1, 0, 0))
+    var dir = pos_b - pos_a
+    if dir.length_squared() < Float32(1.0e-8):
+        dir = Vec3(1.0, 0.0, 0.0)
+    var sa0 = shape_a.support_world(dir, pos_a, rot_a, hint_a, use_margin)
+    var sb0 = shape_b.support_world(-dir, pos_b, rot_b, hint_b, use_margin)
+    var s0 = _MinkowskiPt(sb0 - sa0, sa0, sb0)
+    var s1 = s0
+    var s2 = s0
+    var s3 = s0
+    var n = 1
+    var v = s0.v
+    var ca = sa0
+    var cb = sb0
+
+    for _ in range(32):
+        var d2 = v.length_squared()
+        if d2 <= Float32(1.0e-10):
+            return GjkDistanceResult(True, Float32(0.0), ca, cb, Vec3(0, 1, 0))
+        var sa = shape_a.support_world(v, pos_a, rot_a, hint_a, use_margin)
+        var sb = shape_b.support_world(-v, pos_b, rot_b, hint_b, use_margin)
+        var w = sb - sa
+        var gap = d2 - v.dot(w)
+        if gap <= Float32(1.0e-6) * max(Float32(1.0), d2):
+            var dist = sqrt(d2)
+            var nrm = (cb - ca) * (Float32(1.0) / max(Float32(1.0e-8), dist))
+            return GjkDistanceResult(False, dist, ca, cb, nrm)
+        var dup = False
+        if (s0.v - w).length_squared() < Float32(1.0e-10):
+            dup = True
+        elif n >= 2 and (s1.v - w).length_squared() < Float32(1.0e-10):
+            dup = True
+        elif n >= 3 and (s2.v - w).length_squared() < Float32(1.0e-10):
+            dup = True
+        if dup:
+            var dist = sqrt(d2)
+            var nrm = (cb - ca) * (Float32(1.0) / max(Float32(1.0e-8), dist))
+            return GjkDistanceResult(False, dist, ca, cb, nrm)
+
+        var nw = _MinkowskiPt(w, sa, sb)
+        if n == 1:
+            s1 = nw
+            n = 2
+        elif n == 2:
+            s2 = nw
+            n = 3
+        else:
+            s3 = nw
+            n = 4
+
+        if n == 2:
+            var ab = s1.v - s0.v
+            var l2 = ab.length_squared()
+            if l2 < Float32(1.0e-12):
+                n = 1
+                v = s0.v; ca = s0.sa; cb = s0.sb
+            else:
+                var t = (-s0.v).dot(ab) / l2
+                if t <= Float32(0.0):
+                    n = 1; v = s0.v; ca = s0.sa; cb = s0.sb
+                elif t >= Float32(1.0):
+                    s0 = s1; n = 1; v = s0.v; ca = s0.sa; cb = s0.sb
+                else:
+                    var om = Float32(1.0) - t
+                    v = s0.v * om + s1.v * t
+                    ca = s0.sa * om + s1.sa * t
+                    cb = s0.sb * om + s1.sb * t
+        elif n == 3:
+            var r = _gjk_tri_closest_origin(s0, s1, s2)
+            v = r[0]; ca = r[1]; cb = r[2]; n = r[3]
+            s0 = r[4]; s1 = r[5]; s2 = r[6]
+        else:
+            # Tetrahedron Voronoi reduction (zero heap alloc)
+            var outside_any = False
+            var best_d2 = Float32(1.0e38)
+            var best_v = s0.v; var best_ca = s0.sa; var best_cb = s0.sb
+            var best_n = 1; var b0 = s0; var b1 = s0; var b2 = s0
+            for fi in range(4):
+                var a_p = s0; var b_p = s1; var c_p = s2; var opp = s3
+                if fi == 1:
+                    a_p = s0; b_p = s2; c_p = s3; opp = s1
+                elif fi == 2:
+                    a_p = s0; b_p = s3; c_p = s1; opp = s2
+                elif fi == 3:
+                    a_p = s1; b_p = s3; c_p = s2; opp = s0
+                var fn_v = (b_p.v - a_p.v).cross(c_p.v - a_p.v)
+                if fn_v.dot(opp.v - a_p.v) > Float32(0.0):
+                    fn_v = -fn_v
+                if (-a_p.v).dot(fn_v) >= Float32(-1.0e-7):
+                    outside_any = True
+                    var tr = _gjk_tri_closest_origin(a_p, b_p, c_p)
+                    var td2 = tr[0].length_squared()
+                    if td2 < best_d2:
+                        best_d2 = td2
+                        best_v = tr[0]; best_ca = tr[1]; best_cb = tr[2]
+                        best_n = tr[3]; b0 = tr[4]; b1 = tr[5]; b2 = tr[6]
+            if not outside_any:
+                return GjkDistanceResult(True, Float32(0.0), s3.sa, s3.sb, Vec3(0, 1, 0))
+            v = best_v; ca = best_ca; cb = best_cb; n = best_n
+            s0 = b0; s1 = b1; s2 = b2
+
+    var dist_final = v.length()
+    var nrm_final = (cb - ca) * (Float32(1.0) / max(Float32(1.0e-8), dist_final)) if dist_final > Float32(1.0e-6) else Vec3(0, 1, 0)
+    return GjkDistanceResult(dist_final <= Float32(1.0e-5), dist_final, ca, cb, nrm_final)
+
+
+def gjk_distance_convex_convex_cached(
+    hull_a: ConvexHull, pos_a: Vec3, rot_a: Quat,
+    hull_b: ConvexHull, pos_b: Vec3, rot_b: Quat,
+    mut hint_a: Int,
+    mut hint_b: Int,
+) -> GjkDistanceResult:
+    """Zero-allocation GJK closest-point distance solver persisting `hint_a`/`hint_b`."""
+    if len(hull_a.vertices) == 0 or len(hull_b.vertices) == 0:
+        return GjkDistanceResult(False, Float32(1.0e30), pos_a, pos_b, Vec3(1, 0, 0))
+    var r = gjk_distance_support(
+        SupportShape.hull(hull_a), pos_a, rot_a,
+        SupportShape.hull(hull_b), pos_b, rot_b,
+        hint_a, hint_b,
+    )
+    _ = len(hull_a.vertices)
+    _ = len(hull_b.vertices)
+    return r
+
+
+def gjk_distance_convex_convex(
+    hull_a: ConvexHull, pos_a: Vec3, rot_a: Quat,
+    hull_b: ConvexHull, pos_b: Vec3, rot_b: Quat,
+) -> GjkDistanceResult:
+    """Zero-allocation GJK closest-point distance solver between two `ConvexHull`s."""
+    var hint_a = 0
+    var hint_b = 0
+    return gjk_distance_convex_convex_cached(hull_a, pos_a, rot_a, hull_b, pos_b, rot_b, hint_a, hint_b)
+
+
+def collide_convex_sphere_cached(
+    hull: ConvexHull, pos_h: Vec3, rot_h: Quat,
+    center_s: Vec3, radius_s: Float32,
+    mut hint_a: Int,
+    body_a: Int = 0, body_b: Int = 1,
+    speculative_dist: Float32 = 0.0,
+) -> ContactManifold:
+    """Zero-allocation ConvexHull vs Sphere narrowphase persisting hull hill-climbing `hint_a`."""
+    var m = ContactManifold(body_a, body_b)
+    if len(hull.vertices) == 0 or radius_s <= Float32(0.0):
+        return m^
+    var pad = max(Float32(0.0), speculative_dist)
+    var hint_b = 0
+    var gjk = gjk_distance_support(
+        SupportShape.hull(hull), pos_h, rot_h,
+        SupportShape.point(), center_s, Quat(),
+        hint_a, hint_b,
+    )
+    _ = len(hull.vertices)
+    if not gjk.overlapping:
+        if gjk.distance < radius_s + pad:
+            var n = gjk.normal_a_to_b
+            var depth = radius_s - gjk.distance
+            var cp = gjk.point_a + n * (depth * Float32(0.5))
+            m.add_point(cp, n, depth, 1)
+        return m^
+    # Sphere center is inside the hull: find shallowest merged face plane
+    var inv_r = rot_h.conjugate()
+    var local_c = inv_r.rotate(center_s - pos_h)
+    if hull.has_topology and len(hull.faces) > 0:
+        var best_sep = Float32(-1.0e30)
+        var best_n = Vec3(0, 1, 0)
+        var best_fid = UInt32(1)
+        for fi in range(len(hull.faces)):
+            var f = hull.faces[fi]
+            var sd = f.normal.dot(local_c) - f.offset
+            if sd > best_sep:
+                best_sep = sd
+                best_n = f.normal
+                best_fid = f.face_id
+        var wn = rot_h.rotate(best_n).normalized()
+        var depth = radius_s - best_sep
+        if depth > -pad:
+            m.add_point(center_s - wn * (radius_s - depth * Float32(0.5)), wn, depth, best_fid)
+        return m^
+    var wn = (center_s - pos_h).normalized()
+    if wn.length_squared() < Float32(0.5):
+        wn = Vec3(0, 1, 0)
+    m.add_point(center_s, wn, radius_s, 1)
+    return m^
+
+
+def collide_convex_sphere(
+    hull: ConvexHull, pos_h: Vec3, rot_h: Quat,
+    center_s: Vec3, radius_s: Float32,
+    body_a: Int = 0, body_b: Int = 1,
+    speculative_dist: Float32 = 0.0,
+) -> ContactManifold:
+    """Zero-allocation ConvexHull vs Sphere narrowphase using stack `SupportShape.point()`."""
+    var hint_a = 0
+    return collide_convex_sphere_cached(hull, pos_h, rot_h, center_s, radius_s, hint_a, body_a, body_b, speculative_dist)
+
+
+def collide_convex_capsule_cached(
+    hull: ConvexHull, pos_h: Vec3, rot_h: Quat,
+    cap_a: Vec3, cap_b: Vec3, radius_c: Float32,
+    mut hint_a: Int,
+    mut hint_b: Int,
+    body_a: Int = 0, body_b: Int = 1,
+    speculative_dist: Float32 = 0.0,
+) -> ContactManifold:
+    """Zero-allocation ConvexHull vs Capsule narrowphase persisting `hint_a`/`hint_b`."""
+    var m = ContactManifold(body_a, body_b)
+    if len(hull.vertices) == 0 or radius_c <= Float32(0.0):
+        return m^
+    var pad = max(Float32(0.0), speculative_dist)
+    var mid = (cap_a + cap_b) * Float32(0.5)
+    var seg = SupportShape.segment(cap_a - mid, cap_b - mid)
+    var sh_hull = SupportShape.hull(hull)
+    var gjk = gjk_distance_support(sh_hull, pos_h, rot_h, seg, mid, Quat(), hint_a, hint_b)
+    if not gjk.overlapping:
+        _ = len(hull.vertices)
+        if gjk.distance < radius_c + pad:
+            var n = gjk.normal_a_to_b
+            var depth = radius_c - gjk.distance
+            var cp = gjk.point_a + n * (depth * Float32(0.5))
+            m.add_point(cp, n, depth, 2)
+        return m^
+    var m_epa = collide_support_support(sh_hull, pos_h, rot_h, seg, mid, Quat(), hint_a, hint_b, body_a, body_b)
+    _ = len(hull.vertices)
+    if m_epa.has_collision:
+        for pi in range(m_epa.count):
+            var cp = m_epa.get_point(pi)
+            m.add_point(cp.point, cp.normal, cp.depth + radius_c, cp.id)
+    return m^
+
+
+def collide_convex_capsule(
+    hull: ConvexHull, pos_h: Vec3, rot_h: Quat,
+    cap_a: Vec3, cap_b: Vec3, radius_c: Float32,
+    body_a: Int = 0, body_b: Int = 1,
+    speculative_dist: Float32 = 0.0,
+) -> ContactManifold:
+    """Zero-allocation ConvexHull vs Capsule narrowphase using stack `SupportShape.segment()`."""
+    var hint_a = 0
+    var hint_b = 0
+    return collide_convex_capsule_cached(hull, pos_h, rot_h, cap_a, cap_b, radius_c, hint_a, hint_b, body_a, body_b, speculative_dist)
+
+
+def collide_convex_box_cached(
+    hull: ConvexHull, pos_h: Vec3, rot_h: Quat,
+    pos_b: Vec3, rot_b: Quat, half_b: Vec3,
+    mut hint_a: Int,
+    mut hint_b: Int,
+    body_a: Int = 0, body_b: Int = 1,
+    speculative_dist: Float32 = 0.0,
+) -> ContactManifold:
+    """Zero-allocation ConvexHull vs oriented Box narrowphase persisting `hint_a`/`hint_b`."""
+    if len(hull.vertices) == 0:
+        return ContactManifold(body_a, body_b)
+    var m = collide_support_support(
+        SupportShape.hull(hull), pos_h, rot_h,
+        SupportShape.box(half_b), pos_b, rot_b,
+        hint_a, hint_b, body_a, body_b, speculative_dist,
+    )
+    _ = len(hull.vertices)
+    return m^
+
+
+def collide_convex_box(
+    hull: ConvexHull, pos_h: Vec3, rot_h: Quat,
+    pos_b: Vec3, rot_b: Quat, half_b: Vec3,
+    body_a: Int = 0, body_b: Int = 1,
+    speculative_dist: Float32 = 0.0,
+) -> ContactManifold:
+    """Zero-allocation ConvexHull vs oriented Box narrowphase using stack `SupportShape.box()`
+    with persistent 6-face box topology and optional speculative distance margin."""
+    var hint_a = 0
+    var hint_b = 0
+    return collide_convex_box_cached(hull, pos_h, rot_h, pos_b, rot_b, half_b, hint_a, hint_b, body_a, body_b, speculative_dist)
+
+
+def collide_convex_triangle_cached(
+    hull: ConvexHull, pos_h: Vec3, rot_h: Quat,
+    v0: Vec3, v1: Vec3, v2: Vec3,
+    mut hint_a: Int,
+    mut hint_b: Int,
+    body_a: Int = 0, body_b: Int = 1,
+    speculative_dist: Float32 = 0.0,
+) -> ContactManifold:
+    """Zero-allocation ConvexHull vs Triangle narrowphase persisting `hint_a`/`hint_b` across mesh loops."""
+    if len(hull.vertices) == 0:
+        return ContactManifold(body_a, body_b)
+    var m = collide_support_support(
+        SupportShape.hull(hull), pos_h, rot_h,
+        SupportShape.triangle(v0, v1, v2), Vec3(), Quat(),
+        hint_a, hint_b, body_a, body_b, speculative_dist,
+    )
+    _ = len(hull.vertices)
+    return m^
+
+
+def collide_convex_triangle(
+    hull: ConvexHull, pos_h: Vec3, rot_h: Quat,
+    v0: Vec3, v1: Vec3, v2: Vec3,
+    body_a: Int = 0, body_b: Int = 1,
+    speculative_dist: Float32 = 0.0,
+) -> ContactManifold:
+    """Zero-allocation ConvexHull vs world-space Triangle narrowphase using stack `SupportShape.triangle()`."""
+    var hint_a = 0
+    var hint_b = 0
+    return collide_convex_triangle_cached(hull, pos_h, rot_h, v0, v1, v2, hint_a, hint_b, body_a, body_b, speculative_dist)

@@ -14,7 +14,7 @@ from flint.core.math import Vec3
 from flint.render.spirv import AaaSpirvModule
 from flint.render.aaa_visbuffer import emit_vec3_dot, emit_vec3_normalize
 
-# Enterprise Material SSBO layout: 24 x UInt32 (96 bytes) per material
+# Enterprise Material SSBO layout: 28 x UInt32 (112 bytes, 16-byte aligned) per material
 # [0..2]:   base_color linear RGB (Float32)
 # [3]:      specular_factor (Float32, KHR_materials_specular 0.0..1.0, default 1.0)
 # [4]:      roughness (Float32, 0.04..1.0)
@@ -25,19 +25,28 @@ from flint.render.aaa_visbuffer import emit_vec3_dot, emit_vec3_normalize
 # [11]:     detail_uv_scale (Float32, e.g. 12.0)
 # [12]:     detail_normal_strength (Float32, 0.0..1.0)
 # [13]:     iridescence (Float32, 0.0..1.0)
-# [14]:     iridescence_thickness_nm (Float32, e.g. 380.0)
+# [14]:     iridescence_thickness_nm (Float32 >= 0.0, e.g. 380.0; negative -Float32(custom_shader_id + 1) encodes SurfaceShader ID)
 # [15]:     iridescence_ior (Float32, e.g. 1.65)
 # [16..18]: sheen_color (Float32 RGB)
 # [19]:     sheen_roughness (Float32)
 # [20..22]: subsurface_color (Float32 RGB)
-# [23]:     packed_tex_ids:
-#             bits 0..7   = albedo BC7 bindless index (0xFF = none)
-#             bits 8..15  = normal BC5 bindless index (0xFF = none)
-#             bits 16..23 = orm BC7 bindless index (0xFF = none)
-#             bits 24..29 = detail normal BC5 / 4x4 interior room atlas bindless index (0x3F = none)
+# [23]:     legacy_packed_tex_ids_and_flags (backward-compatible 8-bit slots + feature flags):
+#             bits 0..7   = albedo BC7 bindless index if < 255 else 0xFF
+#             bits 8..15  = normal BC5 bindless index if < 255 else 0xFF
+#             bits 16..23 = orm BC7 bindless index if < 255 else 0xFF
+#             bits 24..29 = detail normal BC5 / 4x4 interior room atlas bindless index if < 63 else 0x3F
 #             bit  30     = interior_parallax_enabled (0x40000000 = AAA_MAT_INTERIOR_PARALLAX)
-#             bit  31     = subsurface_enabled (0x80000000)
-comptime AAA_MATERIAL_WORDS: Int = 24
+#             bit  31     = subsurface_enabled (0x80000000 = AAA_MAT_SSS_BIT)
+# [24]:     packed_tex_alb_nrm_u16 (full 16-bit bindless IDs across 0..4095; 0xFFFF = unbound):
+#             bits 0..15  = albedo bindless index (0..4095, 0xFFFF = none)
+#             bits 16..31 = normal bindless index (0..4095, 0xFFFF = none)
+# [25]:     packed_tex_orm_det_u16 (full 16-bit bindless IDs across 0..4095; 0xFFFF = unbound):
+#             bits 0..15  = orm bindless index (0..4095, 0xFFFF = none)
+#             bits 16..31 = detail normal / room atlas bindless index (0..4095, 0xFFFF = none)
+# [26..27]: reserved (0) — 16-byte GPU alignment & future expansion
+comptime AAA_MATERIAL_WORDS: Int = 28
+comptime AAA_MAT_TEX_NONE_U16: UInt32 = 0xFFFF
+comptime AAA_MAT_MAX_TEX_ID: Int = 4096
 comptime AAA_MAT_DET_NONE: UInt32 = 0x3F
 comptime AAA_MAT_INTERIOR_PARALLAX: UInt32 = 0x40000000
 comptime AAA_MAT_SSS_BIT: UInt32 = 0x80000000
@@ -86,11 +95,18 @@ struct AaaMaterial(Copyable, Movable):
     var normal_tex: Int
     var orm_tex: Int
     var detail_normal_tex: Int
+    var height_tex: Int
+    var bent_normal_tex: Int
+    var aux_tex: Int
+    var weather_mask_tex: Int
     var interior_parallax_enabled: Bool
     var road_wetness_mode: Bool
     var alpha_cutoff: Float32
     var unlit: Bool
     var two_sided_foliage: Bool
+    var custom_shader_id: Int
+    var anisotropy: Float32  # 0..1, how far brushing stretches the highlight (path tracer only)
+    var anisotropy_angle: Float32  # radians from the u direction of the texture coordinates to the brushing
 
     def __init__(
         out self,
@@ -119,29 +135,70 @@ struct AaaMaterial(Copyable, Movable):
         self.normal_tex = -1
         self.orm_tex = -1
         self.detail_normal_tex = -1
+        self.height_tex = -1
+        self.bent_normal_tex = -1
+        self.aux_tex = -1
+        self.weather_mask_tex = -1
         self.interior_parallax_enabled = False
         self.road_wetness_mode = False
         self.alpha_cutoff = Float32(0.0)
         self.unlit = False
         self.two_sided_foliage = False
+        self.custom_shader_id = -1
+        self.anisotropy = Float32(0.0)
+        self.anisotropy_angle = Float32(0.0)
 
     @always_inline
     def is_alpha_masked(self) -> Bool:
         return self.alpha_cutoff > Float32(0)
 
     def append_words(self, mut out: List[UInt32]):
-        var t_alb = UInt32(self.albedo_tex & 0xFF) if self.albedo_tex >= 0 else UInt32(0xFF)
-        var t_nrm = UInt32(self.normal_tex & 0xFF) if self.normal_tex >= 0 else UInt32(0xFF)
-        var t_orm = UInt32(self.orm_tex & 0xFF) if self.orm_tex >= 0 else UInt32(0xFF)
+        var t_alb = (
+            UInt32(self.albedo_tex)
+            if (self.albedo_tex >= 0 and self.albedo_tex < 255)
+            else UInt32(0xFF)
+        )
+        var t_nrm = (
+            UInt32(self.normal_tex)
+            if (self.normal_tex >= 0 and self.normal_tex < 255)
+            else UInt32(0xFF)
+        )
+        var t_orm = (
+            UInt32(self.orm_tex)
+            if (self.orm_tex >= 0 and self.orm_tex < 255)
+            else UInt32(0xFF)
+        )
         var t_det = (
-            UInt32(min(62, self.detail_normal_tex))
-            if self.detail_normal_tex >= 0
+            UInt32(self.detail_normal_tex)
+            if (self.detail_normal_tex >= 0 and self.detail_normal_tex < Int(AAA_MAT_DET_NONE))
             else AAA_MAT_DET_NONE
+        )
+        var t_alb16 = (
+            UInt32(self.albedo_tex)
+            if (self.albedo_tex >= 0 and self.albedo_tex < AAA_MAT_MAX_TEX_ID)
+            else AAA_MAT_TEX_NONE_U16
+        )
+        var t_nrm16 = (
+            UInt32(self.normal_tex)
+            if (self.normal_tex >= 0 and self.normal_tex < AAA_MAT_MAX_TEX_ID)
+            else AAA_MAT_TEX_NONE_U16
+        )
+        var t_orm16 = (
+            UInt32(self.orm_tex)
+            if (self.orm_tex >= 0 and self.orm_tex < AAA_MAT_MAX_TEX_ID)
+            else AAA_MAT_TEX_NONE_U16
+        )
+        var t_det16 = (
+            UInt32(self.detail_normal_tex)
+            if (self.detail_normal_tex >= 0 and self.detail_normal_tex < AAA_MAT_MAX_TEX_ID)
+            else AAA_MAT_TEX_NONE_U16
         )
         var sss_amt = _fin_clamp_bsdf(self.subsurface_amount, Float32(0.0), Float32(1.0), Float32(0.0))
         var int_bit = AAA_MAT_INTERIOR_PARALLAX if self.interior_parallax_enabled else UInt32(0)
         var sss_bit = AAA_MAT_SSS_BIT if sss_amt > Float32(0.001) else UInt32(0)
         var packed_tex = t_alb | (t_nrm << 8) | (t_orm << 16) | (t_det << 24) | int_bit | sss_bit
+        var packed_alb_nrm_u16 = t_alb16 | (t_nrm16 << 16)
+        var packed_orm_det_u16 = t_orm16 | (t_det16 << 16)
 
         var bc = _fin_vec3_bsdf(self.base_color, Vec3(0.8, 0.8, 0.8))
         var em = _fin_vec3_bsdf(self.emissive, Vec3(0.0, 0.0, 0.0))
@@ -180,7 +237,12 @@ struct AaaMaterial(Copyable, Movable):
         out.append(bitcast[DType.uint32](encoded_det_scale))
         out.append(bitcast[DType.uint32](_fin_clamp_bsdf(self.detail_normal_strength, Float32(0.0), Float32(10.0), Float32(0.0))))
         out.append(bitcast[DType.uint32](_fin_clamp_bsdf(self.iridescence, Float32(0.0), Float32(1.0), Float32(0.0))))
-        out.append(bitcast[DType.uint32](_fin_f32_bsdf(self.iridescence_thickness_nm, Float32(380.0))))
+        var enc_w14 = (
+            -Float32(self.custom_shader_id + 1)
+            if self.custom_shader_id >= 0
+            else max(Float32(0.0), _fin_f32_bsdf(self.iridescence_thickness_nm, Float32(380.0)))
+        )
+        out.append(bitcast[DType.uint32](enc_w14))
         out.append(bitcast[DType.uint32](_fin_f32_bsdf(self.iridescence_ior, Float32(1.65))))
         out.append(bitcast[DType.uint32](sh_c.x))
         out.append(bitcast[DType.uint32](sh_c.y))
@@ -189,7 +251,69 @@ struct AaaMaterial(Copyable, Movable):
         out.append(bitcast[DType.uint32](_fin_f32_bsdf(sss_c.x * sss_amt, Float32(0.0))))
         out.append(bitcast[DType.uint32](_fin_f32_bsdf(sss_c.y * sss_amt, Float32(0.0))))
         out.append(bitcast[DType.uint32](_fin_f32_bsdf(sss_c.z * sss_amt, Float32(0.0))))
+        var t_hgt16 = (
+            UInt32(self.height_tex)
+            if (self.height_tex >= 0 and self.height_tex < AAA_MAT_MAX_TEX_ID)
+            else AAA_MAT_TEX_NONE_U16
+        )
+        var t_bn16 = (
+            UInt32(self.bent_normal_tex)
+            if (self.bent_normal_tex >= 0 and self.bent_normal_tex < AAA_MAT_MAX_TEX_ID)
+            else AAA_MAT_TEX_NONE_U16
+        )
+        var t_aux16 = (
+            UInt32(self.aux_tex)
+            if (self.aux_tex >= 0 and self.aux_tex < AAA_MAT_MAX_TEX_ID)
+            else AAA_MAT_TEX_NONE_U16
+        )
+        var t_wm16 = (
+            UInt32(self.weather_mask_tex)
+            if (self.weather_mask_tex >= 0 and self.weather_mask_tex < AAA_MAT_MAX_TEX_ID)
+            else AAA_MAT_TEX_NONE_U16
+        )
+        var packed_hgt_bn_u16 = t_hgt16 | (t_bn16 << 16)
+        var packed_aux_wm_u16 = t_aux16 | (t_wm16 << 16)
+
         out.append(packed_tex)
+        out.append(packed_alb_nrm_u16)
+        out.append(packed_orm_det_u16)
+        out.append(packed_hgt_bn_u16)
+        out.append(packed_aux_wm_u16)
+
+
+def decode_material_tex_ids_cpu(words: List[UInt32], offset: Int = 0) -> Tuple[Int, Int, Int, Int]:
+    """Decodes 16-bit `(albedo_tex, normal_tex, orm_tex, detail_normal_tex)` from packed `AaaMaterial` words
+    (returning `-1` for unbound `0xFFFF` slots)."""
+    if offset < 0 or offset + AAA_MATERIAL_WORDS > len(words):
+        return (-1, -1, -1, -1)
+    var w24 = words[offset + 24]
+    var w25 = words[offset + 25]
+    var t_alb = w24 & UInt32(0xFFFF)
+    var t_nrm = (w24 >> UInt32(16)) & UInt32(0xFFFF)
+    var t_orm = w25 & UInt32(0xFFFF)
+    var t_det = (w25 >> UInt32(16)) & UInt32(0xFFFF)
+    return (
+        Int(t_alb) if t_alb < UInt32(AAA_MAT_MAX_TEX_ID) else -1,
+        Int(t_nrm) if t_nrm < UInt32(AAA_MAT_MAX_TEX_ID) else -1,
+        Int(t_orm) if t_orm < UInt32(AAA_MAT_MAX_TEX_ID) else -1,
+        Int(t_det) if t_det < UInt32(AAA_MAT_MAX_TEX_ID) else -1,
+    )
+
+
+def emit_decode_material_tex_ids(
+    mut s: AaaSpirvModule,
+    b_materials: UInt32,
+    m_base: UInt32,
+) -> Tuple[UInt32, UInt32, UInt32, UInt32]:
+    """SPIR-V decoder for 16-bit `(t_alb, t_nrm, t_orm, t_det)` bindless texture slots (`0..4095`, `0xFFFF = unbound`)."""
+    var w24 = s.load_word(b_materials, s.iadd(m_base, s.uint(24)))
+    var w25 = s.load_word(b_materials, s.iadd(m_base, s.uint(25)))
+    var mask16 = s.uint(0xFFFF)
+    var t_alb = s.bit_and(w24, mask16)
+    var t_nrm = s.bit_and(s.shr(w24, s.uint(16)), mask16)
+    var t_orm = s.bit_and(w25, mask16)
+    var t_det = s.bit_and(s.shr(w25, s.uint(16)), mask16)
+    return (t_alb, t_nrm, t_orm, t_det)
 
 
 def reoriented_normal_blend_cpu(n_macro: Vec3, n_detail: Vec3, strength: Float32) -> Vec3:
@@ -268,6 +392,240 @@ def emit_iridescence_f0(
     )
 
 
+def emit_bsdf_eval_ggx_smith_spv(
+    mut s: AaaSpirvModule,
+    ndotv: UInt32,
+    ndotl: UInt32,
+    ndoth: UInt32,
+    alpha: UInt32,
+) -> Tuple[UInt32, UInt32, UInt32]:
+    """Unified SPIR-V Trowbridge-Reitz GGX NDF + Height-Correlated Smith G2 visibility + G1(v).
+    Shared by `aaa_bsdf.mojo`, `sota_mat_core.mojo`, and `aaa_pathtrace.mojo`.
+    Returns `(d_ggx, vis_smith, g1_v)`."""
+    var a2 = s.fmul(alpha, alpha)
+    var d_denom = s.fma(s.fmul(ndoth, ndoth), s.fsub(a2, s.float(1.0)), s.float(1.0))
+    var d_ggx = s.fdiv(a2, s.nmax(s.float(1e-6), s.fmul(s.float(3.14159265), s.fmul(d_denom, d_denom))))
+    var sq_v = s.fsqrt(s.fma(s.fmul(ndotv, ndotv), s.fsub(s.float(1.0), a2), a2))
+    var sq_l = s.fsqrt(s.fma(s.fmul(ndotl, ndotl), s.fsub(s.float(1.0), a2), a2))
+    var gv = s.fmul(ndotl, sq_v)
+    var gl = s.fmul(ndotv, sq_l)
+    var vis_smith = s.fdiv(s.float(0.5), s.nmax(s.float(1e-5), s.fadd(gv, gl)))
+    var g1_v = s.fdiv(s.fmul(s.float(2.0), ndotv), s.nmax(s.float(1e-4), s.fadd(ndotv, sq_v)))
+    return (d_ggx, vis_smith, g1_v)
+
+
+def emit_ggx_stretched(
+    mut s: AaaSpirvModule,
+    n: Tuple[UInt32, UInt32, UInt32],
+    frame: List[UInt32],
+    v: Tuple[UInt32, UInt32, UInt32],
+    l: Tuple[UInt32, UInt32, UInt32],
+) -> List[UInt32]:
+    """GGX with one width along and one across the brushing. `frame` holds tangent, bitangent and both widths.
+    Returns `[D, height-correlated visibility, G1(v)]`, like `emit_bsdf_eval_ggx_smith_spv`."""
+    var h = emit_vec3_normalize(s, s.fadd(v[0], l[0]), s.fadd(v[1], l[1]), s.fadd(v[2], l[2]))
+
+    def local(mut s: AaaSpirvModule, n: Tuple[UInt32, UInt32, UInt32], f: List[UInt32], w: Tuple[UInt32, UInt32, UInt32]) -> Tuple[UInt32, UInt32, UInt32]:
+        return (
+            emit_vec3_dot(s, w[0], w[1], w[2], f[0], f[1], f[2]),
+            emit_vec3_dot(s, w[0], w[1], w[2], f[3], f[4], f[5]),
+            emit_vec3_dot(s, w[0], w[1], w[2], n[0], n[1], n[2]),
+        )
+
+    def stretched(mut s: AaaSpirvModule, f: List[UInt32], w: Tuple[UInt32, UInt32, UInt32], z: UInt32) -> UInt32:
+        var x = s.fmul(w[0], f[6])
+        var y = s.fmul(w[1], f[7])
+        return s.fsqrt(s.fma(x, x, s.fma(y, y, s.fmul(z, z))))
+
+    var hl = local(s, n, frame, h)
+    var vl = local(s, n, frame, v)
+    var ll = local(s, n, frame, l)
+    var nv = s.nmax(s.float(1.0e-4), vl[2])
+    var nl = s.nmax(s.float(1.0e-4), ll[2])
+    var x = s.fdiv(hl[0], frame[6])
+    var y = s.fdiv(hl[1], frame[7])
+    var t = s.fma(x, x, s.fma(y, y, s.fmul(hl[2], hl[2])))
+    var area = s.fmul(s.float(3.14159265), s.fmul(frame[6], frame[7]))
+    var d = s.fdiv(s.float(1.0), s.nmax(s.float(1.0e-9), s.fmul(area, s.fmul(t, t))))
+    var sv = stretched(s, frame, vl, nv)
+    var sl = stretched(s, frame, ll, nl)
+    var vis = s.fdiv(s.float(0.5), s.nmax(s.float(1.0e-5), s.fma(nl, sv, s.fmul(nv, sl))))
+    var g1 = s.fdiv(s.fmul(s.float(2.0), nv), s.nmax(s.float(1.0e-4), s.fadd(nv, sv)))
+    return [d, vis, g1]
+
+
+def emit_bsdf_pdf_spv(
+    mut s: AaaSpirvModule,
+    ndotl: UInt32,
+    ndotv: UInt32,
+    ndoth: UInt32,
+    rough: UInt32,
+    p_spec: UInt32,
+    cc_weight: UInt32,
+    cc_rough: UInt32,
+    stretched: List[UInt32] = List[UInt32](),
+) -> UInt32:
+    """Unified SPIR-V multi-lobe BSDF mixture PDF (GGX-VNDF specular + clearcoat GGX + cosine diffuse).
+    `stretched` replaces the base highlight by the result of `emit_ggx_stretched`.
+    Shared by `aaa_bsdf.mojo`, `sota_mat_core.mojo`, and `aaa_pathtrace.mojo`."""
+    var alpha = s.nmax(s.float(0.004), s.fmul(rough, rough))
+    var ggx = emit_bsdf_eval_ggx_smith_spv(s, ndotv, s.nmax(s.float(1e-4), ndotl), ndoth, alpha)
+    var base_dg = s.fmul(stretched[0], stretched[2]) if len(stretched) == 3 else s.fmul(ggx[0], ggx[2])
+    var pdf_spec = s.fdiv(base_dg, s.nmax(s.float(1e-4), s.fmul(s.float(4.0), ndotv)))
+    var pdf_diff = s.fmul(s.nmax(s.float(0.0), ndotl), s.float(0.318309886))
+    var base_pdf = s.fma(p_spec, pdf_spec, s.fmul(s.fsub(s.float(1.0), p_spec), pdf_diff))
+    var cc_a = s.nmax(s.float(0.004), s.fmul(cc_rough, cc_rough))
+    var cc_ggx = emit_bsdf_eval_ggx_smith_spv(s, ndotv, s.nmax(s.float(1e-4), ndotl), ndoth, cc_a)
+    var pdf_cc = s.fdiv(s.fmul(cc_ggx[0], cc_ggx[2]), s.nmax(s.float(1e-4), s.fmul(s.float(4.0), ndotv)))
+    var w_cc = s.fmul(s.nclamp(cc_weight, s.float(0.0), s.float(1.0)), s.float(0.25))
+    return s.nmax(s.float(1e-6), s.fma(w_cc, pdf_cc, s.fmul(s.fsub(s.float(1.0), w_cc), base_pdf)))
+
+
+def emit_bsdf_sample_spv(
+    mut s: AaaSpirvModule,
+    nx: UInt32,
+    ny: UInt32,
+    nz: UInt32,
+    vx: UInt32,
+    vy: UInt32,
+    vz: UInt32,
+    rough: UInt32,
+    p_spec: UInt32,
+    u_lobe: UInt32,
+    u1: UInt32,
+    u2: UInt32,
+    frame: List[UInt32] = List[UInt32](),
+) -> Tuple[UInt32, UInt32, UInt32, UInt32, UInt32]:
+    """Unified SPIR-V Dupuy-Benyoub 2023 Spherical-Cap GGX-VNDF / Cosine-Diffuse Lobe Sampler.
+    Shared by `aaa_bsdf.mojo`, `sota_mat_core.mojo`, and `aaa_pathtrace.mojo`.
+    Returns `(lx, ly, lz, pdf, is_spec_bool)`."""
+    # Orthonormal Duff basis around N
+    var sign_z = s.select_f(s.fge(nz, s.float(0.0)), s.float(1.0), s.float(-1.0))
+    var a_b = s.fdiv(s.float(-1.0), s.fadd(sign_z, nz))
+    var b_b = s.fmul(s.fmul(nx, ny), a_b)
+    var tx = s.fadd(s.float(1.0), s.fmul(s.fmul(sign_z, s.fmul(nx, nx)), a_b))
+    var ty = s.fmul(sign_z, b_b)
+    var tz = s.fmul(s.fneg(sign_z), nx)
+    var bx = b_b
+    var by = s.fadd(sign_z, s.fmul(s.fmul(ny, ny), a_b))
+    var bz = s.fneg(ny)
+    if len(frame) == 8:
+        tx = frame[0]; ty = frame[1]; tz = frame[2]
+        bx = frame[3]; by = frame[4]; bz = frame[5]
+
+    var sample_spec = s.flt(u_lobe, p_spec)
+    var out_lx = s.fvar(nx)
+    var out_ly = s.fvar(ny)
+    var out_lz = s.fvar(nz)
+
+    var phi = s.fmul(u2, s.float(6.283185307))
+    var cp = s.fcos(phi)
+    var sp = s.fsin(phi)
+
+    s.begin_if(sample_spec)
+    var alpha = s.nmax(s.float(0.004), s.fmul(rough, rough))
+    var alpha_t = frame[6] if len(frame) == 8 else alpha
+    var alpha_b = frame[7] if len(frame) == 8 else alpha
+    var v_tx = emit_vec3_dot(s, vx, vy, vz, tx, ty, tz)
+    var v_ty = emit_vec3_dot(s, vx, vy, vz, bx, by, bz)
+    var v_tz = s.nmax(s.float(1e-4), emit_vec3_dot(s, vx, vy, vz, nx, ny, nz))
+    var vh = emit_vec3_normalize(s, s.fmul(alpha_t, v_tx), s.fmul(alpha_b, v_ty), v_tz)
+    var z_cap = s.fma(s.fsub(s.float(1.0), u1), s.fadd(s.float(1.0), vh[2]), s.fneg(vh[2]))
+    var sin_t = s.fsqrt(s.nmax(s.float(0.0), s.fsub(s.float(1.0), s.fmul(z_cap, z_cap))))
+    var cx = s.fadd(s.fmul(sin_t, cp), vh[0])
+    var cy = s.fadd(s.fmul(sin_t, sp), vh[1])
+    var cz = s.fadd(z_cap, vh[2])
+    var hl = emit_vec3_normalize(s, s.fmul(alpha_t, cx), s.fmul(alpha_b, cy), s.nmax(s.float(1e-4), cz))
+    var hw_x = s.fma(tx, hl[0], s.fma(bx, hl[1], s.fmul(nx, hl[2])))
+    var hw_y = s.fma(ty, hl[0], s.fma(by, hl[1], s.fmul(ny, hl[2])))
+    var hw_z = s.fma(tz, hl[0], s.fma(bz, hl[1], s.fmul(nz, hl[2])))
+    var vdh = s.nmax(s.float(0.0), emit_vec3_dot(s, vx, vy, vz, hw_x, hw_y, hw_z))
+    var two_vdh = s.fmul(s.float(2.0), vdh)
+    var refl = emit_vec3_normalize(
+        s,
+        s.fsub(s.fmul(two_vdh, hw_x), vx),
+        s.fsub(s.fmul(two_vdh, hw_y), vy),
+        s.fsub(s.fmul(two_vdh, hw_z), vz),
+    )
+    s.store(out_lx, refl[0])
+    s.store(out_ly, refl[1])
+    s.store(out_lz, refl[2])
+    s.begin_else()
+    var r_d = s.fsqrt(s.nmax(s.float(0.0), u1))
+    var z_d = s.fsqrt(s.nmax(s.float(0.0), s.fsub(s.float(1.0), u1)))
+    var dl = emit_vec3_normalize(
+        s,
+        s.fma(tx, s.fmul(r_d, cp), s.fma(bx, s.fmul(r_d, sp), s.fmul(nx, z_d))),
+        s.fma(ty, s.fmul(r_d, cp), s.fma(by, s.fmul(r_d, sp), s.fmul(ny, z_d))),
+        s.fma(tz, s.fmul(r_d, cp), s.fma(bz, s.fmul(r_d, sp), s.fmul(nz, z_d))),
+    )
+    s.store(out_lx, dl[0])
+    s.store(out_ly, dl[1])
+    s.store(out_lz, dl[2])
+    s.end_if()
+
+    var lx_o = s.load_f(out_lx)
+    var ly_o = s.load_f(out_ly)
+    var lz_o = s.load_f(out_lz)
+    var h_o = emit_vec3_normalize(s, s.fadd(vx, lx_o), s.fadd(vy, ly_o), s.fadd(vz, lz_o))
+    var ndotl_o = s.nmax(s.float(0.0), emit_vec3_dot(s, nx, ny, nz, lx_o, ly_o, lz_o))
+    var ndotv_o = s.nmax(s.float(1e-4), emit_vec3_dot(s, nx, ny, nz, vx, vy, vz))
+    var ndoth_o = s.nmax(s.float(0.0), emit_vec3_dot(s, nx, ny, nz, h_o[0], h_o[1], h_o[2]))
+    var pdf_o = emit_bsdf_pdf_spv(s, ndotl_o, ndotv_o, ndoth_o, rough, p_spec, s.float(0.0), s.float(0.08))
+    return (lx_o, ly_o, lz_o, pdf_o, sample_spec)
+
+
+def emit_bsdf_eval_spv(
+    mut s: AaaSpirvModule,
+    nx: UInt32,
+    ny: UInt32,
+    nz: UInt32,
+    vx: UInt32,
+    vy: UInt32,
+    vz: UInt32,
+    lx: UInt32,
+    ly: UInt32,
+    lz: UInt32,
+    alb_r: UInt32,
+    alb_g: UInt32,
+    alb_b: UInt32,
+    f0_r: UInt32,
+    f0_g: UInt32,
+    f0_b: UInt32,
+    f90: UInt32,
+    roughness: UInt32,
+    metallic: UInt32,
+    clearcoat: UInt32,
+    clearcoat_rough: UInt32,
+    sheen_r: UInt32,
+    sheen_g: UInt32,
+    sheen_b: UInt32,
+    sheen_rough: UInt32,
+    sss_r: UInt32,
+    sss_g: UInt32,
+    sss_b: UInt32,
+    lut_a: UInt32,
+    lut_b: UInt32,
+    enable_clearcoat: Bool = True,
+    enable_sheen: Bool = True,
+    enable_sss: Bool = True,
+    stretched: List[UInt32] = List[UInt32](),
+) -> Tuple[UInt32, UInt32, UInt32]:
+    """Unified SPIR-V multi-lobe BSDF evaluation (`f(v, l) * NdotL`) across GGX + Multi-Scatter +
+    Clearcoat + Charlie Sheen + Burley Wrap SSS."""
+    return emit_direct_multilobe_bsdf(
+        s, nx, ny, nz, vx, vy, vz, lx, ly, lz,
+        alb_r, alb_g, alb_b, f0_r, f0_g, f0_b, f90,
+        roughness, metallic, clearcoat, clearcoat_rough,
+        sheen_r, sheen_g, sheen_b, sheen_rough,
+        sss_r, sss_g, sss_b, lut_a, lut_b,
+        enable_clearcoat=enable_clearcoat,
+        enable_sheen=enable_sheen,
+        enable_sss=enable_sss,
+        stretched=stretched,
+    )
+
+
 def emit_direct_multilobe_bsdf(
     mut s: AaaSpirvModule,
     nx: UInt32,
@@ -302,6 +660,7 @@ def emit_direct_multilobe_bsdf(
     enable_clearcoat: Bool = True,
     enable_sheen: Bool = True,
     enable_sss: Bool = True,
+    stretched: List[UInt32] = List[UInt32](),
 ) -> Tuple[UInt32, UInt32, UInt32]:
     """SPIR-V direct sun illumination across GGX + Multi-Scatter + Clearcoat + Charlie Sheen + Burley Wrap SSS!"""
     var h = emit_vec3_normalize(s, s.fadd(vx, lx), s.fadd(vy, ly), s.fadd(vz, lz))
@@ -313,13 +672,9 @@ def emit_direct_multilobe_bsdf(
 
     # 1. Trowbridge-Reitz GGX D + Height-Correlated Smith G2 + Schlick Fresnel + Kulla-Conty Multi-Scatter
     var alpha = s.nmax(s.float(0.002), s.fmul(roughness, roughness))
-    var a2 = s.fmul(alpha, alpha)
-    var d_denom = s.fma(s.fmul(ndoth, ndoth), s.fsub(a2, s.float(1.0)), s.float(1.0))
-    var d_ggx = s.fdiv(a2, s.nmax(s.float(1e-6), s.fmul(s.float(3.14159265), s.fmul(d_denom, d_denom))))
-
-    var gv = s.fmul(ndotl, s.fsqrt(s.fma(s.fmul(ndotv, ndotv), s.fsub(s.float(1.0), a2), a2)))
-    var gl = s.fmul(ndotv, s.fsqrt(s.fma(s.fmul(ndotl, ndotl), s.fsub(s.float(1.0), a2), a2)))
-    var vis_smith = s.fdiv(s.float(0.5), s.nmax(s.float(1e-5), s.fadd(gv, gl)))
+    var ggx_lobe = emit_bsdf_eval_ggx_smith_spv(s, ndotv, ndotl, ndoth, alpha)
+    var d_ggx = stretched[0] if len(stretched) == 3 else ggx_lobe[0]
+    var vis_smith = stretched[1] if len(stretched) == 3 else ggx_lobe[1]
 
     var omv = s.fsub(s.float(1.0), vdoth)
     var omv2 = s.fmul(omv, omv)

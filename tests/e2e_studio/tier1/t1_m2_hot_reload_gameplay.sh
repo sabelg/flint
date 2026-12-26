@@ -136,7 +136,7 @@ def _guest_src(rate: String) -> String:
     s += "def flint_plugin_on_load(api_ptr: Int, _world_ptr: Int, res_ptr: Int, is_reload: Int32) abi(\"C\") -> Int32:\n"
     s += "    if api_ptr == 0:\n"
     s += "        return -2\n"
-    s += "    var api = Pointer[FlintPluginApiV2, ImmutAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]\n"
+    s += "    var api = Pointer[FlintPluginApiV2, ImmAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]\n"
     s += "    if not api.is_valid():\n"
     s += "        return -2\n"
     s += "    var schema = PodComponentSchema(\"HostSwapEnergy\", 4, 4)\n"
@@ -156,7 +156,7 @@ def _guest_src(rate: String) -> String:
     s += "def flint_plugin_on_step(api_ptr: Int, _world_ptr: Int, res_ptr: Int, _dt: Float32) abi(\"C\") -> Int32:\n"
     s += "    if api_ptr == 0:\n"
     s += "        return -2\n"
-    s += "    var api = Pointer[FlintPluginApiV2, ImmutAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]\n"
+    s += "    var api = Pointer[FlintPluginApiV2, ImmAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]\n"
     s += "    if not api.is_valid():\n"
     s += "        return -2\n"
     s += "    var rptr = api.get_resource_ptr(res_ptr, COUNTER_RES_ID)\n"
@@ -202,7 +202,7 @@ def main() raises:
     if host.last_reload_ms >= 300.0 or host.step(world, resources, Float32(0.5)) != 10:
         raise Error("v1 timing or step mismatch")
     var rptr1 = resources.get_raw_ptr(UInt64(0xE4E2670000000011))
-    if rptr1 == 0 or Pointer[Int64, ImmutAnyOrigin](unsafe_from_address=rptr1)[unsafe_offset=0] != 15:
+    if rptr1 == 0 or Pointer[Int64, ImmAnyOrigin](unsafe_from_address=rptr1)[unsafe_offset=0] != 15:
         raise Error("v1 guest resource state mismatch (expected 15)")
 
     if not host.load_or_reload(so2, world, resources):
@@ -212,13 +212,13 @@ def main() raises:
     if host.step(world, resources, Float32(0.5)) != 100:
         raise Error("v2 step behavior not updated")
     var rptr2 = resources.get_raw_ptr(UInt64(0xE4E2670000000011))
-    if rptr2 == 0 or Pointer[Int64, ImmutAnyOrigin](unsafe_from_address=rptr2)[unsafe_offset=0] != 115:
+    if rptr2 == 0 or Pointer[Int64, ImmAnyOrigin](unsafe_from_address=rptr2)[unsafe_offset=0] != 115:
         raise Error("v2 reload did not preserve resource counter + apply +100 step delta (expected 115)")
     if not host.unload(world, resources):
         raise Error("unload failed")
 MOJO
 
-    if ! "$MOJO_BIN" build -I "${ROOT}/src" -O3 --fp-mode contract=off --Werror "$probe_src" -o "$probe_bin" >"$probe_log" 2>&1; then
+    if ! "$MOJO_BIN" build -I "${ROOT}/src" "${E2E_MOJO_OPT:--O3}" --fp-mode contract=off --Werror "$probe_src" -o "$probe_bin" >"$probe_log" 2>&1; then
         fail_test "t1_m2_f22_hot_reload_host_v2_swap_preserves_state" "M5 FlintPluginApiV2/PodComponentSchema contract pending"
         return
     fi
@@ -267,10 +267,10 @@ from flint.studio import (
 from flint.ui.context import UI_KEY_DELETE
 from flint.ui.draw_list import UiDrawList
 
-def _run_pie_hr(so_v1: String, so_v2: String) raises:
+def _run_pie_hr(project_root: String, so_v1: String, so_v2: String) raises:
     if Int(FLINT_PLUGIN_API_VERSION) != 2:
         raise Error("FLINT_PLUGIN_API_VERSION must be 2")
-    var studio = FlintStudioState(headless=True, render_tier=RENDER_TIER_0_HEADLESS_SIMD, width=160, height=120)
+    var studio = FlintStudioState(headless=True, render_tier=RENDER_TIER_0_HEADLESS_SIMD, width=160, height=120, project_root=project_root)
     var eid = studio.spawn_entity("ReflectionTarget")
     if not studio.is_alive_id(eid):
         raise Error("spawn_entity failed")
@@ -303,22 +303,22 @@ def _run_pie_hr(so_v1: String, so_v2: String) raises:
     if not studio.pie_play() or studio.pie.mode != PIE_PLAYING:
         raise Error("pie_play failed")
     if not studio.load_gameplay_plugin(so_v1):
-        raise Error("Studio PIE load v1 .so failed")
+        raise Error("Studio PIE load v1 .so failed: " + studio.hot_reload_host.last_error)
     _ = studio.step_pie_frame(Float32(1.0 / 60.0))
     _ = studio.step_pie_frame(Float32(1.0 / 60.0))
     var r_v1 = studio.app.resources.get_raw_ptr(UInt64(0xE4E26700000000A1))
-    if r_v1 == 0 or Pointer[Int64, ImmutAnyOrigin](unsafe_from_address=r_v1)[unsafe_offset=0] != 12:
+    if r_v1 == 0 or Pointer[Int64, ImmAnyOrigin](unsafe_from_address=r_v1)[unsafe_offset=0] != 12:
         raise Error("v1 Studio PIE step behavior did not run (expected counter 12)")
 
     # Swap to v2 on the SAME FlintStudioState while PIE stays active
     if not studio.reload_gameplay_plugin(so_v2):
-        raise Error("Studio PIE hot-reload v2 .so failed")
+        raise Error("Studio PIE hot-reload v2 .so failed: " + studio.hot_reload_host.last_error)
     if studio.pie.mode != PIE_PLAYING or not studio.is_alive_id(eid):
         raise Error("Studio PIE exited or entity lost on hot-reload")
     _ = studio.step_pie_frame(Float32(1.0 / 60.0))
     _ = studio.step_pie_frame(Float32(1.0 / 60.0))
     var r_v2 = studio.app.resources.get_raw_ptr(UInt64(0xE4E26700000000A1))
-    if r_v2 == 0 or Pointer[Int64, ImmutAnyOrigin](unsafe_from_address=r_v2)[unsafe_offset=0] != 212:
+    if r_v2 == 0 or Pointer[Int64, ImmAnyOrigin](unsafe_from_address=r_v2)[unsafe_offset=0] != 212:
         raise Error("v2 Studio PIE reload did not preserve state & apply +100 step delta (expected 212)")
 
     if not studio.pie_stop() or not studio.is_alive_id(eid):
@@ -384,16 +384,16 @@ def main() raises:
         raise Error("usage: studio_probes <pie_hr|input_map> ...")
     var mode = String(args[1])
     if mode == "pie_hr":
-        if len(args) < 4:
-            raise Error("usage: studio_probes pie_hr <so_v1> <so_v2>")
-        _run_pie_hr(String(args[2]), String(args[3]))
+        if len(args) < 5:
+            raise Error("usage: studio_probes pie_hr <project_root> <so_v1> <so_v2>")
+        _run_pie_hr(String(args[2]), String(args[3]), String(args[4]))
     elif mode == "input_map":
         _run_input_map()
     else:
         raise Error("unknown studio_probes mode: " + mode)
 MOJO
 
-    if "$MOJO_BIN" build -I "${ROOT}/src" -O3 --fp-mode contract=off --Werror "$probe_src" -o "$STUDIO_PROBES_BIN" >"$STUDIO_PROBES_LOG" 2>&1; then
+    if "$MOJO_BIN" build -I "${ROOT}/src" "${E2E_MOJO_OPT:--O3}" --fp-mode contract=off --Werror "$probe_src" -o "$STUDIO_PROBES_BIN" >"$STUDIO_PROBES_LOG" 2>&1; then
         STUDIO_PROBES_STATE=1
         return 0
     fi
@@ -407,8 +407,10 @@ MOJO
 test_f22_studio_pie_hot_reload_without_restart() {
     local guest_v1="${TMPD}/pie_hr_v1.mojo"
     local guest_v2="${TMPD}/pie_hr_v2.mojo"
-    local so_v1="${TMPD}/pie_hr_v1.so"
-    local so_v2="${TMPD}/pie_hr_v2.so"
+    # Use the same project-scoped plugin directory as Studio.
+    mkdir -p "${TMPD}/plugins"
+    local so_v1="${TMPD}/plugins/pie_hr_v1.so"
+    local so_v2="${TMPD}/plugins/pie_hr_v2.so"
     local probe_log="${TMPD}/studio_pie_hr_probe.compile.log"
 
     cat >"$guest_v1" <<'MOJO'
@@ -425,7 +427,7 @@ def flint_plugin_api_version() abi("C") -> UInt32:
 def flint_plugin_on_load(api_ptr: Int, _world_ptr: Int, res_ptr: Int, is_reload: Int32) abi("C") -> Int32:
     if api_ptr == 0:
         return -2
-    var api = Pointer[FlintPluginApiV2, ImmutAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]
+    var api = Pointer[FlintPluginApiV2, ImmAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]
     if not api.is_valid():
         return -2
     if is_reload == 0:
@@ -442,7 +444,7 @@ def flint_plugin_on_load(api_ptr: Int, _world_ptr: Int, res_ptr: Int, is_reload:
 def flint_plugin_on_step(api_ptr: Int, _world_ptr: Int, res_ptr: Int, _dt: Float32) abi("C") -> Int32:
     if api_ptr == 0:
         return -2
-    var api = Pointer[FlintPluginApiV2, ImmutAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]
+    var api = Pointer[FlintPluginApiV2, ImmAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]
     if not api.is_valid():
         return -2
     var rptr = api.get_resource_ptr(res_ptr, PIE_CTR_ID)
@@ -470,7 +472,7 @@ def flint_plugin_api_version() abi("C") -> UInt32:
 def flint_plugin_on_load(api_ptr: Int, _world_ptr: Int, res_ptr: Int, is_reload: Int32) abi("C") -> Int32:
     if api_ptr == 0:
         return -2
-    var api = Pointer[FlintPluginApiV2, ImmutAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]
+    var api = Pointer[FlintPluginApiV2, ImmAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]
     if not api.is_valid():
         return -2
     if is_reload == 0:
@@ -487,7 +489,7 @@ def flint_plugin_on_load(api_ptr: Int, _world_ptr: Int, res_ptr: Int, is_reload:
 def flint_plugin_on_step(api_ptr: Int, _world_ptr: Int, res_ptr: Int, _dt: Float32) abi("C") -> Int32:
     if api_ptr == 0:
         return -2
-    var api = Pointer[FlintPluginApiV2, ImmutAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]
+    var api = Pointer[FlintPluginApiV2, ImmAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]
     if not api.is_valid():
         return -2
     var rptr = api.get_resource_ptr(res_ptr, PIE_CTR_ID)
@@ -515,7 +517,7 @@ MOJO
     fi
 
     local run_out="" run_rc=0
-    run_out="$(FLINT_STATE_DIR="${TMPD}/flint_state" XDG_STATE_HOME="${TMPD}/xdg_state" "$STUDIO_PROBES_BIN" pie_hr "$so_v1" "$so_v2" 2>&1)" || run_rc=$?
+    run_out="$(FLINT_STATE_DIR="${TMPD}/flint_state" XDG_STATE_HOME="${TMPD}/xdg_state" "$STUDIO_PROBES_BIN" pie_hr "$TMPD" "$so_v1" "$so_v2" 2>&1)" || run_rc=$?
     if [[ "$run_rc" -ne 0 ]]; then
         fail_test "t1_m2_f22_studio_pie_hot_reload_without_restart" "probe failed (rc=$run_rc): ${run_out}"
         return
@@ -604,7 +606,7 @@ def main() raises:
         )
 MOJO
 
-    if ! "$MOJO_BIN" build -I "${ROOT}/src" -O3 --fp-mode contract=off --Werror "$probe_src" -o "$probe_bin" >"$probe_log" 2>&1; then
+    if ! "$MOJO_BIN" build -I "${ROOT}/src" "${E2E_MOJO_OPT:--O3}" --fp-mode contract=off --Werror "$probe_src" -o "$probe_bin" >"$probe_log" 2>&1; then
         fail_test "t1_m2_f24_entity_from_body_and_on_enter_exit" "M5 entity_from_body / OnEnter / OnExit contract pending"
         return
     fi
@@ -712,7 +714,7 @@ def main() raises:
         raise Error("reloaded BehaviorTreeComponent reactive abort failed")
 MOJO
 
-    if ! "$MOJO_BIN" build -I "${ROOT}/src" -O3 --fp-mode contract=off --Werror "$probe_src" -o "$probe_bin" >"$probe_log" 2>&1; then
+    if ! "$MOJO_BIN" build -I "${ROOT}/src" "${E2E_MOJO_OPT:--O3}" --fp-mode contract=off --Werror "$probe_src" -o "$probe_bin" >"$probe_log" 2>&1; then
         fail_test "t1_m2_f25_bt_component_json_roundtrip" "M5 BehaviorTreeComponent / BT JSON roundtrip contract pending"
         return
     fi
@@ -758,15 +760,8 @@ test_f25_game_flow_fsm_scene_save_timers_tweens() {
 
     cat >"$probe_src" <<MOJO
 from std.math import abs
-from flint.app import (
-    AppConfig,
-    EngineApp,
-    GameFlow,
-    GameStateMachine,
-    GameTimer,
-    SaveSlotStore,
-    Tween,
-)
+from flint.app import AppConfig, EngineApp
+from flint.app.flow import GameFlow, GameStateMachine, GameTimer, SaveSlotStore, Tween
 from flint.scene import ComponentRegistry, Scene
 from flint.scene.transform_hierarchy import LocalTransform, TransformPlugin
 from flint.core.math import Vec3
@@ -824,7 +819,7 @@ def main() raises:
     if len(slots) != 1 or slots[0] != "slot_1":
         raise Error("SaveSlotStore.list_slots mismatch")
     var loaded_payload = store.load_slot("slot_1")
-    if loaded_payload.find("420") < 0 or not store.delete_slot("slot_1"):
+    if loaded_payload.find("420").or_else(-1) < 0 or not store.delete_slot("slot_1"):
         raise Error("SaveSlotStore load/delete failed")
 
     # 4. Timers & Tweens
@@ -847,8 +842,8 @@ def main() raises:
         raise Error("Tween interpolation/clamping failed")
 MOJO
 
-    if ! "$MOJO_BIN" build -I "${ROOT}/src" -O3 --fp-mode contract=off --Werror "$probe_src" -o "$probe_bin" >"$probe_log" 2>&1; then
-        fail_test "t1_m2_f25_game_flow_fsm_scene_save_timers_tweens" "M5 GameFlow FSM/scene/save/timer/tween contract pending"
+    if ! "$MOJO_BIN" build -I "${ROOT}/src" "${E2E_MOJO_OPT:--O3}" --fp-mode contract=off --Werror "$probe_src" -o "$probe_bin" >"$probe_log" 2>&1; then
+        fail_test "t1_m2_f25_game_flow_fsm_scene_save_timers_tweens" "GameFlow probe compilation failed: $(tail -n 12 "$probe_log")"
         return
     fi
 

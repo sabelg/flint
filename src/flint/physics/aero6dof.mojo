@@ -785,6 +785,40 @@ def eval_aero6dof_forces(
     return (f_non_grav_w, tau_total_b)
 
 
+def step_aero6dof_substep(
+    mut state: Aero6DofState,
+    cfg: Aero6DofConfig,
+    ctrl: Aero6DofControls,
+    h: Float32,
+) -> Tuple[Vec3, Vec3]:
+    """Single substep: evaluates aerodynamic forces/torques ONCE (updating `morph_u` & `fuel_mass`
+    exactly once), advances `state` by `h`, and returns `(f_non_grav_world, tau_total_body)`."""
+    var grav = _aero_f32_safe(ctrl.gravity, Float32(9.81))
+    var ft = eval_aero6dof_forces(state, cfg, ctrl, h)
+    var f_non_grav_w = _aero_vec3_safe(ft[0])
+    var tau_total_b = _aero_vec3_safe(ft[1])
+
+    # 7. True Newtonian translational integration: a = F / m(t)
+    var inv_m = Float32(1.0) / max(Float32(10.0), _aero_f32_safe(state.current_mass, Float32(1000.0)))
+    var accel_w = f_non_grav_w * inv_m + Vec3(0.0, -grav, 0.0)
+    var next_vel = state.linear_vel + accel_w * h
+    if isfinite(next_vel.x) and isfinite(next_vel.y) and isfinite(next_vel.z):
+        state.linear_vel = next_vel
+    var next_pos = state.pos + state.linear_vel * h
+    if isfinite(next_pos.x) and isfinite(next_pos.y) and isfinite(next_pos.z):
+        state.pos = next_pos
+
+    # 8. Implicit Newton-Raphson gyroscopic + external moment integration & detmath SO(3) attitude update
+    var wb = state.rot.conjugate().rotate(state.angular_vel)
+    var wb_next = _solve_implicit_euler_rotation(wb, state.current_inertia, tau_total_b, h)
+    var next_ang = state.rot.rotate(wb_next)
+    if isfinite(next_ang.x) and isfinite(next_ang.y) and isfinite(next_ang.z):
+        state.angular_vel = next_ang
+    var next_rot = (Quat.from_scaled_angle(state.angular_vel * h) * state.rot).normalized()
+    state.rot = _aero_quat_safe(next_rot)
+    return (f_non_grav_w, tau_total_b)
+
+
 def step_aero6dof(
     mut state: Aero6DofState,
     cfg: Aero6DofConfig,
@@ -834,31 +868,9 @@ def step_aero6dof(
     var safe_dt = min(dt, Float32(1.0))
     var steps = max(1, min(64, substeps))
     var h = safe_dt / Float32(steps)
-    var grav = _aero_f32_safe(ctrl.gravity, Float32(9.81))
 
     for _ in range(steps):
-        var ft = eval_aero6dof_forces(state, cfg, ctrl, h)
-        var f_non_grav_w = _aero_vec3_safe(ft[0])
-        var tau_total_b = _aero_vec3_safe(ft[1])
-
-        # 7. True Newtonian translational integration: a = F / m(t)
-        var inv_m = Float32(1.0) / max(Float32(10.0), _aero_f32_safe(state.current_mass, Float32(1000.0)))
-        var accel_w = f_non_grav_w * inv_m + Vec3(0.0, -grav, 0.0)
-        var next_vel = state.linear_vel + accel_w * h
-        if isfinite(next_vel.x) and isfinite(next_vel.y) and isfinite(next_vel.z):
-            state.linear_vel = next_vel
-        var next_pos = state.pos + state.linear_vel * h
-        if isfinite(next_pos.x) and isfinite(next_pos.y) and isfinite(next_pos.z):
-            state.pos = next_pos
-
-        # 8. Implicit Newton-Raphson gyroscopic + external moment integration & detmath SO(3) attitude update
-        var wb = state.rot.conjugate().rotate(state.angular_vel)
-        var wb_next = _solve_implicit_euler_rotation(wb, state.current_inertia, tau_total_b, h)
-        var next_ang = state.rot.rotate(wb_next)
-        if isfinite(next_ang.x) and isfinite(next_ang.y) and isfinite(next_ang.z):
-            state.angular_vel = next_ang
-        var next_rot = (Quat.from_scaled_angle(state.angular_vel * h) * state.rot).normalized()
-        state.rot = _aero_quat_safe(next_rot)
+        _ = step_aero6dof_substep(state, cfg, ctrl, h)
 
 
 # =========================================================================

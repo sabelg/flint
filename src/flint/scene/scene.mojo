@@ -28,6 +28,18 @@ from flint.assets.flpk_v3 import ASSET_KIND_AUDIO, ASSET_KIND_MESH, ASSET_KIND_R
 from flint.core.detsort import stable_order
 from flint.core.lz4 import lz4_pack, lz4_unpack
 from flint.core.math import Vec3
+from flint.core.schema import (
+    CKPT_TYPE_BYTES,
+    CKPT_TYPE_I64,
+    CKPT_TYPE_STRING,
+    CKPT_V2_MAGIC,
+    EntityComponentUnknownMap,
+    SchemaTlvReader,
+    SchemaTlvWriter,
+    TypeTreeSchema,
+    UnknownFieldBag,
+    schema_tag,
+)
 from flint.core.serial import BlobWriter, BlobReader, fourcc
 from flint.core.transform import Quat
 from flint.assets.json import JsonDocument, parse_json
@@ -46,6 +58,7 @@ from flint.ecs.world import (
 from flint.scene.transform_hierarchy import (
     SerializableComponent,
     LocalTransform,
+    Children,
     GlobalTransform,
     PrevGlobalTransform,
     Parent,
@@ -263,7 +276,7 @@ struct UnknownComponentsComponent(Component):
 
 
 def _unknown_bin_write(comp_addr: Int, writer_addr: Int):
-    ref comp = Pointer[UnknownComponentsComponent, ImmutAnyOrigin](unsafe_from_address=comp_addr)[unsafe_offset=0]
+    ref comp = Pointer[UnknownComponentsComponent, ImmAnyOrigin](unsafe_from_address=comp_addr)[unsafe_offset=0]
     ref out = Pointer[BlobWriter, MutAnyOrigin](unsafe_from_address=writer_addr)[unsafe_offset=0]
     out.begin(UnknownComponentsComponent.SCHEMA_FOURCC, UnknownComponentsComponent.SCHEMA_VERSION)
     comp.write_bin(out)
@@ -277,7 +290,7 @@ def _unknown_bin_read(comp_addr: Int, reader_addr: Int) -> Bool:
         var val = UnknownComponentsComponent.read_bin(reader, ver)
         reader.leave()
         var dst = Pointer[UnknownComponentsComponent, MutAnyOrigin](unsafe_from_address=comp_addr)
-        __get_address_as_uninit_lvalue(dst._mlir_value) = val^
+        dst.unsafe_write(val^)
         return True
     except:
         return False
@@ -386,7 +399,7 @@ def _noop_remove(_w: Int, _e: Entity) -> Bool:
 
 
 def _pod_read_u8(base_ptr: Int, offset: Int) -> UInt8:
-    return Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=base_ptr + offset)[unsafe_offset=0]
+    return Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=base_ptr + offset)[unsafe_offset=0]
 
 
 def _pod_write_u8(base_ptr: Int, offset: Int, val: UInt8):
@@ -394,7 +407,7 @@ def _pod_write_u8(base_ptr: Int, offset: Int, val: UInt8):
 
 
 def _pod_read_u32(base_ptr: Int, offset: Int) -> UInt32:
-    var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=base_ptr + offset)
+    var p = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=base_ptr + offset)
     return (
         UInt32(p[unsafe_offset=0])
         | (UInt32(p[unsafe_offset=1]) << 8)
@@ -452,7 +465,7 @@ def _pod_write_json(schema: PodComponentSchema, base_ptr: Int) -> String:
     if len(schema.fields) == 0:
         var raw = List[UInt8](length=max(0, schema.byte_size), fill=0)
         if schema.byte_size > 0 and base_ptr != 0:
-            var src = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=base_ptr)
+            var src = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=base_ptr)
             for bi in range(schema.byte_size):
                 raw[bi] = src[unsafe_offset=bi]
         return "{\"__raw_hex__\": " + json_quote(_bytes_to_hex(raw)) + "}"
@@ -541,7 +554,7 @@ def _pod_read_json(
 
 
 def _serializable_bin_write[C: SerializableComponent](comp_addr: Int, writer_addr: Int):
-    ref comp = Pointer[C, ImmutAnyOrigin](unsafe_from_address=comp_addr)[unsafe_offset=0]
+    ref comp = Pointer[C, ImmAnyOrigin](unsafe_from_address=comp_addr)[unsafe_offset=0]
     ref out = Pointer[BlobWriter, MutAnyOrigin](unsafe_from_address=writer_addr)[unsafe_offset=0]
     out.begin(C.SCHEMA_FOURCC, C.SCHEMA_VERSION)
     comp.write_bin(out)
@@ -555,7 +568,7 @@ def _serializable_bin_read[C: SerializableComponent](comp_addr: Int, reader_addr
         var val = C.read_bin(reader, ver)
         reader.leave()
         var dst = Pointer[C, MutAnyOrigin](unsafe_from_address=comp_addr)
-        __get_address_as_uninit_lvalue(dst._mlir_value) = val^
+        dst.unsafe_write(val^)
         return True
     except:
         return False
@@ -564,7 +577,7 @@ def _serializable_bin_read[C: SerializableComponent](comp_addr: Int, reader_addr
 def _codec_register_world[C: SerializableComponent](world_addr: Int) -> Int:
     ref world = Pointer[World, MutAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
     var tid = world.register_component[C]()
-    comptime is_triv = C.__copy_ctor_is_trivial and C.__move_ctor_is_trivial and C.__del__is_trivial
+    comptime is_triv = C.__unsafe_is_trivially_copyable and C.__unsafe_is_trivially_movable and C.__unsafe_is_trivially_deinitable
     if not is_triv and tid >= 0 and not world.components[tid].has_custom_bin:
         world.set_component_binary_hooks(
             tid, _serializable_bin_write[C], _serializable_bin_read[C]
@@ -573,12 +586,12 @@ def _codec_register_world[C: SerializableComponent](world_addr: Int) -> Int:
 
 
 def _codec_has[C: SerializableComponent](world_addr: Int, entity: Entity) -> Bool:
-    ref world = Pointer[World, ImmutAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
+    ref world = Pointer[World, ImmAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
     return world.has[C](entity)
 
 
 def _codec_write_bin[C: SerializableComponent](world_addr: Int, entity: Entity, writer_addr: Int) -> Bool:
-    ref world = Pointer[World, ImmutAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
+    ref world = Pointer[World, ImmAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
     var ptr_opt = world.get_ptr[C](entity)
     if not ptr_opt:
         return False
@@ -604,7 +617,7 @@ def _codec_read_bin[C: SerializableComponent](
 
 
 def _codec_write_json[C: SerializableComponent](world_addr: Int, entity: Entity, str_out_addr: Int) -> Bool:
-    ref world = Pointer[World, ImmutAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
+    ref world = Pointer[World, ImmAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
     var ptr_opt = world.get_ptr[C](entity)
     if not ptr_opt:
         return False
@@ -617,7 +630,7 @@ def _codec_read_json[C: SerializableComponent](
     world_addr: Int, entity: Entity, doc_addr: Int, node: Int
 ) -> Bool:
     ref world = Pointer[World, MutAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
-    ref doc = Pointer[JsonDocument, ImmutAnyOrigin](unsafe_from_address=doc_addr)[unsafe_offset=0]
+    ref doc = Pointer[JsonDocument, ImmAnyOrigin](unsafe_from_address=doc_addr)[unsafe_offset=0]
     try:
         var val = C.read_json(doc, node)
         return world.insert[C](entity, val^)
@@ -790,7 +803,7 @@ struct ComponentCodecEntry(Copyable, Movable):
     var pod_schema_idx: Int
 
 
-struct ComponentRegistry(Movable):
+struct ComponentRegistry(Copyable, Movable):
     """Type-erased registry of `SerializableComponent` and runtime POD binary & JSON codecs."""
     var entries: List[ComponentCodecEntry]
     var pod_schemas: List[PodComponentSchema]
@@ -798,6 +811,10 @@ struct ComponentRegistry(Movable):
     def __init__(out self):
         self.entries = List[ComponentCodecEntry]()
         self.pod_schemas = List[PodComponentSchema]()
+
+    def __init__(out self, *, copy: Self):
+        self.entries = copy.entries.copy()
+        self.pod_schemas = copy.pod_schemas.copy()
 
     @staticmethod
     def with_builtins() -> Self:
@@ -1239,6 +1256,7 @@ struct Prefab(Copyable, Movable):
         library: List[Prefab] = List[Prefab](),
         overrides: List[PrefabOverride] = List[PrefabOverride](),
         root_parent: Entity = NULL_ENTITY,
+        prefab_ref: AssetRef = AssetRef(),
     ) raises -> List[Entity]:
         var active_stack = List[String]()
         self._validate_no_cycles(library, active_stack, 0)
@@ -1246,7 +1264,7 @@ struct Prefab(Copyable, Movable):
         var rollback_list = List[Entity]()
         try:
             return self._instantiate_impl(
-                world, registry, library, overrides, root_parent, 0, rollback_list
+                world, registry, library, overrides, root_parent, 0, rollback_list, prefab_ref
             )
         except err:
             for i in range(len(rollback_list) - 1, -1, -1):
@@ -1263,10 +1281,13 @@ struct Prefab(Copyable, Movable):
         root_parent: Entity,
         depth: Int,
         mut rollback_list: List[Entity],
+        prefab_ref: AssetRef = AssetRef(),
     ) raises -> List[Entity]:
         if depth > MAX_PREFAB_NEST_DEPTH:
             raise Error("nested prefab recursion exceeded MAX_PREFAB_NEST_DEPTH")
 
+        _ = world.register_component[PrefabInstanceComponent]()
+        var eff_ref = prefab_ref.copy() if prefab_ref.rel_path.byte_length() > 0 else AssetRef.from_path(self.name)
         var spawned = List[Entity](capacity=len(self.nodes))
         var spawned_names = List[String](capacity=len(self.nodes))
         for i in range(len(self.nodes)):
@@ -1281,6 +1302,12 @@ struct Prefab(Copyable, Movable):
                     e,
                     self.nodes[i].schema_names[c],
                     self.nodes[i].json_payloads[c],
+                )
+            # Stamp live `PrefabInstanceComponent` on every spawned entity so `.flscn` saves preserve
+            # the `.flprefab` asset link, node slot, and sparse per-instance overrides!
+            if not world.has[PrefabInstanceComponent](e):
+                _ = world.insert[PrefabInstanceComponent](
+                    e, PrefabInstanceComponent(self.name, eff_ref.copy(), i)
                 )
 
         # Wire internal hierarchy + optional attachment to root_parent
@@ -1345,8 +1372,69 @@ struct Prefab(Copyable, Movable):
                         break
             if target_e.valid():
                 _apply_json_component_str(world, registry, target_e, ov.schema_name, ov.json_payload)
+                var pf_opt = world.get_ptr_mut[PrefabInstanceComponent](target_e)
+                if pf_opt:
+                    pf_opt.value()[unsafe_offset=0].overrides.append(ov.copy())
 
         return spawned^
+
+    def propagate_to_world(
+        self, mut world: World, registry: ComponentRegistry
+    ) raises -> Int:
+        """Live-propagates base prefab component updates to all matching `PrefabInstanceComponent`
+        entities in `world`, while re-applying each entity's preserved `overrides` on top!"""
+        var pf_tid = world.find_component_by_hash(PrefabInstanceComponent.COMPONENT_ID)
+        if pf_tid < 0:
+            return 0
+        # Traverse matching archetypes directly via `comp_to_archetypes` instead of allocating a
+        # full-world `query_entities` vector, collecting only entities belonging to `self.name`.
+        var match_ents = List[Entity]()
+        var match_slots = List[Int]()
+        var match_ovs = List[List[PrefabOverride]]()
+        if pf_tid < len(world.comp_to_archetypes):
+            ref cand_archs = world.comp_to_archetypes[pf_tid]
+            for ai in range(len(cand_archs)):
+                ref arch = world.archetypes[cand_archs[ai]]
+                var col_idx = arch.col_index(pf_tid)
+                if col_idx < 0:
+                    continue
+                for ch in range(len(arch.chunks)):
+                    ref chunk = arch.chunks[ch]
+                    if chunk.count <= 0:
+                        continue
+                    var pf_col = Pointer[PrefabInstanceComponent, ImmAnyOrigin](
+                        unsafe_from_address=chunk.column_ptr(col_idx)
+                    )
+                    for r in range(chunk.count):
+                        ref pfc = pf_col[unsafe_offset=r]
+                        if pfc.prefab_name != self.name:
+                            continue
+                        var nslot = pfc.node_slot
+                        if nslot < 0 or nslot >= len(self.nodes):
+                            continue
+                        match_ents.append(chunk.entities[r])
+                        match_slots.append(nslot)
+                        match_ovs.append(pfc.overrides.copy())
+                    chunk.keep_alive()
+        var updated = 0
+        for mi in range(len(match_ents)):
+            var e = match_ents[mi]
+            var nslot = match_slots[mi]
+            ref saved_ovs = match_ovs[mi]
+            for c in range(len(self.nodes[nslot].schema_names)):
+                _apply_json_component_str(
+                    world,
+                    registry,
+                    e,
+                    self.nodes[nslot].schema_names[c],
+                    self.nodes[nslot].json_payloads[c],
+                )
+            for oi in range(len(saved_ovs)):
+                _apply_json_component_str(
+                    world, registry, e, saved_ovs[oi].schema_name, saved_ovs[oi].json_payload
+                )
+            updated += 1
+        return updated
 
 
 def prefab_to_json(prefab: Prefab) -> String:
@@ -1635,18 +1723,115 @@ def _collect_sorted_world_entities(world: World) -> List[Entity]:
     return out^
 
 
+def duplicate_entities(mut world: World, registry: ComponentRegistry, sources: List[Entity]) -> List[Entity]:
+    """Copies `sources` with every registered component (through the registry's binary codecs, so a
+    newly registered component type is copied without touching this code) plus unknown components.
+    References inside the set (parent links, slot-hooked fields such as bone sockets) point at the
+    copies; references to entities outside the set keep pointing at the originals, and a source whose
+    parent is outside the set is parented to that same parent. Returns the copies in `sources` order,
+    or an empty list (and a world without any partial copy) when a component fails to round-trip."""
+    var n = len(sources)
+    var out = List[Entity](capacity=n)
+    if n == 0:
+        return out^
+    var max_idx = len(world.entities)
+    var ent_to_slot = List[Int](length=max(1, max_idx), fill=-1)
+    for k in range(n):
+        if not world.is_alive(sources[k]) or ent_to_slot[Int(sources[k].index)] >= 0:
+            return out^  # dead or repeated source
+        ent_to_slot[Int(sources[k].index)] = k
+    # Live entities outside the set get slots after the copies that resolve back to themselves.
+    var outside = List[Entity]()
+    for idx in range(max_idx):
+        if world.entities[idx].alive and ent_to_slot[idx] < 0:
+            ent_to_slot[idx] = n + len(outside)
+            outside.append(Entity(UInt32(idx), world.entities[idx].generation))
+    var sorted_codecs = registry.sorted_entry_indices()
+    var blobs = List[List[UInt8]](capacity=n)
+    var counts = List[Int](capacity=n)
+    for k in range(n):
+        var w = BlobWriter()
+        var c = 0
+        for ci in range(len(sorted_codecs)):
+            var cidx = sorted_codecs[ci]
+            if registry.has_on_entity(cidx, world, sources[k]):
+                if not registry.write_entity_bin_slots(cidx, world, sources[k], ent_to_slot, w):
+                    return out^
+                c += 1
+        var data = List[UInt8]()
+        swap(data, w.data)
+        blobs.append(data^)
+        counts.append(c)
+    registry.ensure_registered_in_world(world)
+    for _ in range(n):
+        out.append(world.spawn_empty())
+    var ok = True
+    for k in range(n):
+        if not ok:
+            break
+        var r = BlobReader(blobs[k].copy())
+        for _ in range(counts[k]):
+            var cidx = registry.find_by_fourcc(r.peek_tag())
+            if cidx < 0 or not registry.read_entity_bin(cidx, world, out[k], r) or r.failed:
+                ok = False
+                break
+        if ok:
+            var unk_opt = world.get_ptr[UnknownComponentsComponent](sources[k])
+            if unk_opt:
+                var unk = unk_opt.value()[unsafe_offset=0].copy()
+                _ = world.insert[UnknownComponentsComponent](out[k], unk^)
+    if not ok:
+        for k in range(n):
+            _ = world.despawn(out[k])
+        return List[Entity]()
+    for k in range(n):
+        var p_opt = world.get_ptr[Parent](sources[k])
+        if not p_opt:
+            continue
+        var pe = p_opt.value()[unsafe_offset=0].entity
+        if not world.is_alive(pe):
+            continue
+        var ps = ent_to_slot[Int(pe.index)] if Int(pe.index) < len(ent_to_slot) else -1
+        var target = out[ps] if ps >= 0 and ps < n else pe
+        _ = set_parent(world, out[k], target)
+    var spawned = out.copy()
+    for oi in range(len(outside)):
+        spawned.append(outside[oi])
+    for ci in range(len(registry.entries)):
+        if registry.entries[ci].has_slot_hooks:
+            for k in range(n):
+                if registry.has_on_entity(ci, world, out[k]):
+                    registry.resolve_entity_slots(ci, world, out[k], spawned)
+    return out^
+
+
 struct Scene(Movable):
     """Flint v5 Scene container supporting `.flscn` JSON, `.flscnb` LZ4 binary, and PIE snapshots."""
     var name: String
     var pie_snapshot: List[UInt8]
     var has_pie_snapshot: Bool
     var migrations: SceneMigrationRegistry
+    var preserved_unknown_fields: UnknownFieldBag
+    var component_unknown_fields: EntityComponentUnknownMap
 
     def __init__(out self, name: String = "UntitledScene"):
         self.name = name
         self.pie_snapshot = List[UInt8]()
         self.has_pie_snapshot = False
         self.migrations = SceneMigrationRegistry()
+        self.preserved_unknown_fields = UnknownFieldBag()
+        self.component_unknown_fields = EntityComponentUnknownMap()
+
+    def set_component_unknown_fields(mut self, entity: Entity, comp_hash: UInt64, bag: UnknownFieldBag):
+        """Attaches a preserved `UnknownFieldBag` to `(entity, comp_hash)` on this `Scene` (#023)."""
+        self.component_unknown_fields.set(entity.to_bits(), comp_hash, bag)
+
+    def get_component_unknown_fields(self, entity: Entity, comp_hash: UInt64) -> UnknownFieldBag:
+        """Returns the preserved `UnknownFieldBag` stored on this `Scene` for `(entity, comp_hash)` (#023)."""
+        return self.component_unknown_fields.get(entity.to_bits(), comp_hash)
+
+    def component_unknown_field_count(self) -> Int:
+        return self.component_unknown_fields.count()
 
     # ---- Instant Play-In-Editor (PIE) World Snapshot / Restore (<0.2 ms) ----
 
@@ -1759,7 +1944,7 @@ struct Scene(Movable):
 
     def save_flscn_file(self, path: String, world: World, registry: ComponentRegistry) raises -> Bool:
         var data = self.save_flscn_bytes(world, registry)
-        return write_file_durable(path, data)
+        return write_file_durable(path, data)  # tmp + fsync + rename: a crash never leaves half a scene
 
     def load_flscn_bytes(
         mut self,
@@ -1767,10 +1952,11 @@ struct Scene(Movable):
         registry: ComponentRegistry,
         data: List[UInt8],
         clear_existing: Bool = True,
+        resolve_slots: Bool = True,
     ) raises -> List[Entity]:
-        """Parses `.flscn` JSON and populates `world`, running `self.migrations` when `version < SCENE_SCHEMA_VERSION`."""
+        """Parses `.flscn` JSON in a single pass and populates `world`, running `self.migrations` when `version < SCENE_SCHEMA_VERSION`."""
         var mig = self.migrations.copy()
-        return self._load_flscn_bytes_impl(world, registry, data, clear_existing, mig)
+        return self._load_flscn_bytes_impl(world, registry, data, clear_existing, mig, resolve_slots)
 
     def load_flscn_bytes_with_migrations(
         mut self,
@@ -1779,9 +1965,10 @@ struct Scene(Movable):
         data: List[UInt8],
         migrations: SceneMigrationRegistry,
         clear_existing: Bool = True,
+        resolve_slots: Bool = True,
     ) raises -> List[Entity]:
-        """Parses `.flscn` JSON using an explicit `SceneMigrationRegistry`."""
-        return self._load_flscn_bytes_impl(world, registry, data, clear_existing, migrations)
+        """Parses `.flscn` JSON in a single pass using an explicit `SceneMigrationRegistry`."""
+        return self._load_flscn_bytes_impl(world, registry, data, clear_existing, migrations, resolve_slots)
 
     def _load_flscn_bytes_impl(
         mut self,
@@ -1790,6 +1977,7 @@ struct Scene(Movable):
         data: List[UInt8],
         clear_existing: Bool,
         migrations: SceneMigrationRegistry,
+        resolve_slots: Bool = True,
     ) raises -> List[Entity]:
         """Parses `.flscn` JSON and populates `world`, reconstructing components and hierarchy."""
         var doc = parse_json(data)
@@ -1871,53 +2059,36 @@ struct Scene(Movable):
                 if not set_parent(staging, spawned[i], spawned[p]):
                     raise Error("cycle or invalid parent in .flscn scene")
 
-        for ci in range(len(registry.entries)):
-            if registry.entries[ci].has_slot_hooks:
-                for i in range(count):
-                    if registry.has_on_entity(ci, staging, spawned[i]):
-                        registry.resolve_entity_slots(ci, staging, spawned[i], spawned)
-
         registry.ensure_registered_in_world(world)
         if clear_existing:
+            if resolve_slots:
+                for ci in range(len(registry.entries)):
+                    if registry.entries[ci].has_slot_hooks:
+                        for i in range(count):
+                            if registry.has_on_entity(ci, staging, spawned[i]):
+                                registry.resolve_entity_slots(ci, staging, spawned[i], spawned)
             var snap = staging.snapshot_blob()
             world.restore_blob(snap)
             self.name = new_name
             return spawned^
 
-        var live_spawned = List[Entity](capacity=count)
-        for _ in range(count):
-            live_spawned.append(world.spawn_empty())
+        # Single-pass merge from validated staging World into live `world` (zero JSON re-decoding).
+        var live_spawned = world.merge_from_staged(staging, spawned)
         for i in range(count):
-            var enode = doc.at(ents_arr, i)
-            var comps_obj = doc.object_get(enode, "components")
-            if comps_obj >= 0 and doc.nodes[comps_obj].kind == 5:
-                var num_keys = len(doc.nodes[comps_obj].keys)
-                for k in range(num_keys):
-                    var sname = doc.nodes[comps_obj].keys[k]
-                    var cnode = doc.nodes[comps_obj].children[k]
-                    if sname == String(_SCENE_UNKNOWN_BIN_KEY):
-                        _parse_unknown_bin_json(doc, cnode, world, live_spawned[i])
-                        continue
-                    var cidx = registry.find_by_name(sname)
-                    if cidx >= 0:
-                        _ = registry.read_entity_json(cidx, world, live_spawned[i], doc, cnode)
-                    else:
-                        var unk_ptr = world.get_ptr_mut[UnknownComponentsComponent](live_spawned[i])
-                        if unk_ptr:
-                            unk_ptr.value()[unsafe_offset=0].add_json(sname, json_text(doc, cnode))
-                        else:
-                            var unk = UnknownComponentsComponent()
-                            unk.add_json(sname, json_text(doc, cnode))
-                            _ = world.insert[UnknownComponentsComponent](live_spawned[i], unk^)
+            if world.has[Parent](live_spawned[i]):
+                _ = world.remove[Parent](live_spawned[i])
+            if world.has[Children](live_spawned[i]):
+                _ = world.remove[Children](live_spawned[i])
         for i in range(count):
             var p = parent_slots[i]
             if p >= 0 and p < count:
                 _ = set_parent(world, live_spawned[i], live_spawned[p])
-        for ci in range(len(registry.entries)):
-            if registry.entries[ci].has_slot_hooks:
-                for i in range(count):
-                    if registry.has_on_entity(ci, world, live_spawned[i]):
-                        registry.resolve_entity_slots(ci, world, live_spawned[i], live_spawned)
+        if resolve_slots:
+            for ci in range(len(registry.entries)):
+                if registry.entries[ci].has_slot_hooks:
+                    for i in range(count):
+                        if registry.has_on_entity(ci, world, live_spawned[i]):
+                            registry.resolve_entity_slots(ci, world, live_spawned[i], live_spawned)
         self.name = new_name
         return live_spawned^
 
@@ -1948,29 +2119,30 @@ struct Scene(Movable):
 
     # ---- .flscnb LZ4 Binary Format (BlobWriter + lz4_pack) ----
 
-    def save_flscnb_bytes(self, world: World, registry: ComponentRegistry) -> List[UInt8]:
-        """Serializes `world` into versioned `BlobWriter` chunks and compresses with `lz4_pack`."""
-        return self.save_flscnb_entities(world, registry, _collect_sorted_world_entities(world))
-
-    def save_flscnb_entities(
-        self, world: World, registry: ComponentRegistry, selection: List[Entity],
+    def _encode_flscnb_entities_raw(
+        self,
+        world: World,
+        registry: ComponentRegistry,
+        selection: List[Entity],
+        mut out_ents: List[Entity],
     ) -> List[UInt8]:
-        """Serialize live selected entities and their intra-selection hierarchy in selection order."""
+        """Encodes live selected entities and their intra-selection hierarchy into raw `FSCN`
+        `BlobWriter` bytes (never wrapped in an `FCK2` TLV envelope or LZ4 frame)."""
         var ent_to_slot = List[Int](length=max(1, len(world.entities)), fill=-1)
-        var ents = List[Entity](capacity=len(selection))
+        out_ents = List[Entity](capacity=len(selection))
         for entity in selection:
             if world.is_alive(entity) and ent_to_slot[Int(entity.index)] < 0:
-                ent_to_slot[Int(entity.index)] = len(ents)
-                ents.append(entity)
+                ent_to_slot[Int(entity.index)] = len(out_ents)
+                out_ents.append(entity)
 
         var sorted_codecs = registry.sorted_entry_indices()
         var writer = BlobWriter()
         writer.begin(SCENE_BIN_MAGIC, SCENE_SCHEMA_VERSION)
         writer.text(self.name)
-        writer.integer(len(ents))
+        writer.integer(len(out_ents))
 
-        for slot in range(len(ents)):
-            var e = ents[slot]
+        for slot in range(len(out_ents)):
+            var e = out_ents[slot]
             var parent_slot = -1
             var p_opt = world.get_ptr[Parent](e)
             if p_opt:
@@ -2014,11 +2186,139 @@ struct Scene(Movable):
                     writer.end()
 
         writer.end()
-        return lz4_pack(writer.data)
+        return writer.data.copy()
+
+    def save_flscnb_bytes(self, world: World, registry: ComponentRegistry) -> List[UInt8]:
+        """Serializes `world` into versioned `BlobWriter` chunks (or single-envelope `SchemaTlv`
+        when `world.schema_registry`, `component_unknown_fields`, or `preserved_unknown_fields`
+        is non-empty) and compresses with `lz4_pack`."""
+        return self.save_flscnb_entities(world, registry, _collect_sorted_world_entities(world))
+
+    def save_flscnb_entities(
+        self, world: World, registry: ComponentRegistry, selection: List[Entity],
+    ) -> List[UInt8]:
+        """Serialize live selected entities and their intra-selection hierarchy in selection order.
+        Automatically upgrades to the single-envelope `SchemaTlv` container whenever
+        `world.schema_registry`, `component_unknown_fields`, or `preserved_unknown_fields` is active."""
+        if (
+            world.schema_registry.count() > 0
+            or world.component_unknown_fields.count() > 0
+            or self.component_unknown_fields.count() > 0
+            or self.preserved_unknown_fields.count() > 0
+        ):
+            return self.save_flscnb_tlv_entities(world, registry, selection)
+        var ents = List[Entity]()
+        var raw = self._encode_flscnb_entities_raw(world, registry, selection, ents)
+        return lz4_pack(raw)
+
+    def save_flscnb_tlv_entities(
+        self,
+        world: World,
+        registry: ComponentRegistry,
+        selection: List[Entity],
+        extra_unknown: UnknownFieldBag = UnknownFieldBag(),
+    ) -> List[UInt8]:
+        """Serializes `selection` into a single LZ4-packed `SchemaTlv` (`FCK2`) `.flscnb` container
+        with embedded `TypeTreeSchema`, raw `FSCN` payload, and `STLV` schema columns (#022/#023)."""
+        comptime TAG_SCENE_NAME = schema_tag["scene_name"]()
+        comptime TAG_ENTITY_CNT = schema_tag["entity_count"]()
+        comptime TAG_FLSCNB_BLOB = schema_tag["flscnb_blob"]()
+        comptime TAG_SCHEMA_TLV_COLS = schema_tag["schema_tlv_columns"]()
+        var ents = List[Entity]()
+        var inner_raw = self._encode_flscnb_entities_raw(world, registry, selection, ents)
+        var tt = TypeTreeSchema("FlintSceneBinary", schema_version=SCENE_SCHEMA_VERSION, min_reader_version=1)
+        tt.add_field_comptime["scene_name"](CKPT_TYPE_STRING, 1)
+        tt.add_field_comptime["entity_count"](CKPT_TYPE_I64, 1)
+        tt.add_field_comptime["flscnb_blob"](CKPT_TYPE_BYTES, 1)
+        tt.add_field_comptime["schema_tlv_columns"](CKPT_TYPE_BYTES, 2)
+        var tlv = SchemaTlvWriter(SCENE_SCHEMA_VERSION)
+        tlv.write_type_tree(tt)
+        tlv.write_string(TAG_SCENE_NAME, self.name)
+        tlv.write_int(TAG_ENTITY_CNT, len(ents))
+        tlv.write_bytes(TAG_FLSCNB_BLOB, inner_raw)
+
+        # Serialize all `world.schema_registry` components as self-describing TLV columns (#023).
+        if world.schema_registry.count() > 0 and len(ents) > 0:
+            var col_writer = BlobWriter()
+            col_writer.begin(fourcc("STLV"), 1)
+            var active_hashes = List[UInt64]()
+            var active_tids = List[Int]()
+            for ci in range(len(world.schema_registry.codecs)):
+                var chash = world.schema_registry.codecs[ci].type_hash
+                var tid = world.find_component_by_hash(chash)
+                if tid < 0:
+                    continue
+                var any_ent = False
+                for slot in range(len(ents)):
+                    if world.has_by_type_id(ents[slot], tid):
+                        any_ent = True
+                        break
+                if any_ent:
+                    active_hashes.append(chash)
+                    active_tids.append(tid)
+            col_writer.u32(UInt32(len(active_hashes)))
+            for ai in range(len(active_hashes)):
+                var chash = active_hashes[ai]
+                var tid = active_tids[ai]
+                var slots = List[Int]()
+                var payloads = List[List[UInt8]]()
+                for slot in range(len(ents)):
+                    var ptr = world.get_raw_ptr(ents[slot], tid)
+                    if ptr == 0:
+                        continue
+                    try:
+                        var row_unk = world.get_component_unknown_fields(ents[slot], chash)
+                        var scene_unk = self.component_unknown_fields.get(ents[slot].to_bits(), chash)
+                        if scene_unk.count() > 0:
+                            row_unk.merge_from(scene_unk)
+                        var encoded = world.schema_registry.encode_raw_by_hash(chash, ptr, row_unk)
+                        slots.append(slot)
+                        payloads.append(encoded^)
+                    except:
+                        pass
+                col_writer.u64(chash)
+                col_writer.text(world.schema_registry.schema_name_by_hash(chash))
+                col_writer.u32(UInt32(len(slots)))
+                for si in range(len(slots)):
+                    col_writer.u32(UInt32(slots[si]))
+                    var plen = len(payloads[si])
+                    col_writer.u32(UInt32(plen))
+                    if plen > 0:
+                        col_writer.write_bytes_raw(Int(payloads[si].unsafe_ptr()), plen)
+            col_writer.end()
+            if len(active_hashes) > 0:
+                tlv.write_bytes(TAG_SCHEMA_TLV_COLS, col_writer.data)
+
+        if self.preserved_unknown_fields.count() > 0:
+            tlv.write_unknown_bag(self.preserved_unknown_fields)
+        if extra_unknown.count() > 0:
+            tlv.write_unknown_bag(extra_unknown)
+        return lz4_pack(tlv.finish())
+
+    def save_flscnb_tlv_bytes(
+        self,
+        world: World,
+        registry: ComponentRegistry,
+        extra_unknown: UnknownFieldBag = UnknownFieldBag(),
+    ) -> List[UInt8]:
+        """Serializes `world` into an LZ4-packed `SchemaTlv` `.flscnb` container with embedded
+        `TypeTreeSchema` and direct `SchemaRegistry` TLV component columns (#023)."""
+        return self.save_flscnb_tlv_entities(
+            world, registry, _collect_sorted_world_entities(world), extra_unknown
+        )
 
     def save_flscnb_file(self, path: String, world: World, registry: ComponentRegistry) -> Bool:
-        var packed = self.save_flscnb_bytes(world, registry)
-        return write_file_durable(path, packed)
+        var packed = (
+            self.save_flscnb_tlv_bytes(world, registry)
+            if (
+                world.schema_registry.count() > 0
+                or world.component_unknown_fields.count() > 0
+                or self.component_unknown_fields.count() > 0
+                or self.preserved_unknown_fields.count() > 0
+            )
+            else self.save_flscnb_bytes(world, registry)
+        )
+        return write_file_durable(path, packed)  # tmp + fsync + rename: a crash never leaves half a scene
 
     def load_flscnb_bytes(
         mut self,
@@ -2026,16 +2326,49 @@ struct Scene(Movable):
         registry: ComponentRegistry,
         packed: List[UInt8],
         clear_existing: Bool = True,
+        resolve_slots: Bool = True,
+        reader_version: Int = SCENE_SCHEMA_VERSION,
     ) raises -> List[Entity]:
-        """Decompresses and validates `.flscnb` LZ4 binary scene into `world`."""
+        """Decompresses and validates `.flscnb` LZ4 binary scene (supporting both `SchemaTlv` + `TypeTreeSchema`
+        with lossless `UnknownFieldBag` preservation and raw `FLSB` blobs) in a single pass into `world`."""
         var raw = lz4_unpack(packed)
         if len(raw) == 0:
             raise Error("corrupted or invalid LZ4 frame in .flscnb")
-        var raw_backup = List[UInt8]()
-        if not clear_existing:
-            raw_backup = raw.copy()
+        var captured_unknown = UnknownFieldBag()
+        var schema_tlv_cols_raw = List[UInt8]()
+        var is_tlv = (
+            len(raw) >= 4
+            and (
+                UInt32(raw[0])
+                | (UInt32(raw[1]) << 8)
+                | (UInt32(raw[2]) << 16)
+                | (UInt32(raw[3]) << 24)
+            )
+            == CKPT_V2_MAGIC
+        )
+        if is_tlv:
+            comptime TAG_SCENE_NAME = schema_tag["scene_name"]()
+            comptime TAG_ENTITY_CNT = schema_tag["entity_count"]()
+            comptime TAG_FLSCNB_BLOB = schema_tag["flscnb_blob"]()
+            comptime TAG_SCHEMA_TLV_COLS = schema_tag["schema_tlv_columns"]()
+            var tlv = SchemaTlvReader(raw^)
+            tlv.validate_reader_version(reader_version, "Scene.load_flscnb_bytes")
+            _ = tlv.read_string(TAG_SCENE_NAME, "")
+            _ = tlv.read_int(TAG_ENTITY_CNT, 0)
+            var inner = tlv.read_bytes(TAG_FLSCNB_BLOB)
+            if len(inner) == 0:
+                raise Error("missing flscnb_blob payload in .flscnb TLV envelope")
+            if tlv.has_field(TAG_SCHEMA_TLV_COLS):
+                schema_tlv_cols_raw = tlv.read_bytes(TAG_SCHEMA_TLV_COLS)
+            captured_unknown = tlv.extract_unknown_fields()
+            raw = inner^
         var reader = BlobReader(raw^)
-        _ = reader.enter(SCENE_BIN_MAGIC, SCENE_SCHEMA_VERSION)
+        var version = reader.enter(SCENE_BIN_MAGIC, SCENE_SCHEMA_VERSION)
+        # v1 (pre unknown-component blobs) wrote entity references as raw handles, not scene slots;
+        # v2 adds UKJS / unknown FourCC blobs and slot-relative references. Anything else is refused.
+        if version != 1 and version != SCENE_SCHEMA_VERSION:
+            raise Error(".flscnb version " + String(version) + " is not supported by this build")
+        var legacy_v1 = version == 1
         var new_name = reader.text()
         var count = reader.integer()
         if (
@@ -2068,6 +2401,8 @@ struct Scene(Movable):
             for _ in range(num_comps):
                 var tag = reader.peek_tag()
                 var cidx = registry.find_by_fourcc(tag)
+                if cidx < 0 and legacy_v1:
+                    raise Error("unregistered component FourCC in v1 .flscnb")
                 if cidx < 0:
                     if tag == SCENE_UNKNOWN_JSON_FOURCC:
                         var jver = reader.enter(SCENE_UNKNOWN_JSON_FOURCC, 1)
@@ -2118,69 +2453,85 @@ struct Scene(Movable):
                 if not set_parent(staging, spawned[slot], spawned[p]):
                     raise Error("cycle or invalid parent in .flscnb")
 
-        for ci in range(len(registry.entries)):
-            if registry.entries[ci].has_slot_hooks:
-                for slot in range(count):
-                    if registry.has_on_entity(ci, staging, spawned[slot]):
-                        registry.resolve_entity_slots(ci, staging, spawned[slot], spawned)
-
         registry.ensure_registered_in_world(world)
+        var final_spawned: List[Entity]
         if clear_existing:
+            if resolve_slots and not legacy_v1:
+                for ci in range(len(registry.entries)):
+                    if registry.entries[ci].has_slot_hooks:
+                        for slot in range(count):
+                            if registry.has_on_entity(ci, staging, spawned[slot]):
+                                registry.resolve_entity_slots(ci, staging, spawned[slot], spawned)
             var snap = staging.snapshot_blob()
             world.restore_blob(snap)
-            self.name = new_name
-            return spawned^
+            final_spawned = spawned^
+        else:
+            # Single-pass merge from validated staging World into live `world` (zero BlobReader re-decoding).
+            var live_spawned = world.merge_from_staged(staging, spawned)
+            for slot in range(count):
+                if world.has[Parent](live_spawned[slot]):
+                    _ = world.remove[Parent](live_spawned[slot])
+                if world.has[Children](live_spawned[slot]):
+                    _ = world.remove[Children](live_spawned[slot])
+            for slot in range(count):
+                var p = parent_slots[slot]
+                if p >= 0 and p < count:
+                    _ = set_parent(world, live_spawned[slot], live_spawned[p])
+            if resolve_slots and not legacy_v1:
+                for ci in range(len(registry.entries)):
+                    if registry.entries[ci].has_slot_hooks:
+                        for slot in range(count):
+                            if registry.has_on_entity(ci, world, live_spawned[slot]):
+                                registry.resolve_entity_slots(ci, world, live_spawned[slot], live_spawned)
+            final_spawned = live_spawned^
 
-        var reader2 = BlobReader(raw_backup^)
-        _ = reader2.enter(SCENE_BIN_MAGIC, SCENE_SCHEMA_VERSION)
-        _ = reader2.text()
-        _ = reader2.integer()
-        var live_spawned = List[Entity](capacity=count)
-        for _ in range(count):
-            live_spawned.append(world.spawn_empty())
-        for slot in range(count):
-            _ = reader2.integer()
-            var num_comps = reader2.integer()
-            for _ in range(num_comps):
-                var tag = reader2.peek_tag()
-                var cidx = registry.find_by_fourcc(tag)
-                if cidx >= 0:
-                    _ = registry.read_entity_bin(cidx, world, live_spawned[slot], reader2)
-                elif tag == SCENE_UNKNOWN_JSON_FOURCC:
-                    _ = reader2.enter(SCENE_UNKNOWN_JSON_FOURCC, 1)
-                    var nj = Int(reader2.u32())
-                    for _ in range(nj):
-                        var jn = reader2.text()
-                        var jp = reader2.text()
-                        var unk_ptr = world.get_ptr_mut[UnknownComponentsComponent](live_spawned[slot])
-                        if unk_ptr:
-                            unk_ptr.value()[unsafe_offset=0].add_json(jn, jp)
-                        else:
-                            var unk = UnknownComponentsComponent()
-                            unk.add_json(jn, jp)
-                            _ = world.insert[UnknownComponentsComponent](live_spawned[slot], unk^)
-                    reader2.leave()
-                else:
-                    var raw_blob = reader2.read_raw_blob()
-                    var unk_ptr = world.get_ptr_mut[UnknownComponentsComponent](live_spawned[slot])
-                    if unk_ptr:
-                        unk_ptr.value()[unsafe_offset=0].add_bin(raw_blob[0], raw_blob[1], raw_blob[2].copy())
-                    else:
-                        var unk = UnknownComponentsComponent()
-                        unk.add_bin(raw_blob[0], raw_blob[1], raw_blob[2].copy())
-                        _ = world.insert[UnknownComponentsComponent](live_spawned[slot], unk^)
-        reader2.leave()
-        for slot in range(count):
-            var p = parent_slots[slot]
-            if p >= 0 and p < count:
-                _ = set_parent(world, live_spawned[slot], live_spawned[p])
-        for ci in range(len(registry.entries)):
-            if registry.entries[ci].has_slot_hooks:
-                for slot in range(count):
-                    if registry.has_on_entity(ci, world, live_spawned[slot]):
-                        registry.resolve_entity_slots(ci, world, live_spawned[slot], live_spawned)
+        # Apply SchemaRegistry TLV component columns (`TAG_SCHEMA_TLV_COLS`, #023) onto `final_spawned`.
+        if clear_existing:
+            self.component_unknown_fields.clear()
+        if len(schema_tlv_cols_raw) > 0:
+            var col_reader = BlobReader(schema_tlv_cols_raw^)
+            var cver = col_reader.enter(fourcc("STLV"), 1)
+            if cver != 1 or col_reader.failed:
+                raise Error("corrupted STLV schema column block in .flscnb")
+            var num_cols = Int(col_reader.u32())
+            if col_reader.failed or num_cols < 0 or num_cols > 65536:
+                raise Error("invalid STLV column count in .flscnb")
+            for _ in range(num_cols):
+                var chash = col_reader.u64()
+                var _sname = col_reader.text()
+                var n_entries = Int(col_reader.u32())
+                if col_reader.failed or n_entries < 0 or n_entries > count:
+                    raise Error("corrupted STLV column header in .flscnb")
+                for _ in range(n_entries):
+                    var slot = Int(col_reader.u32())
+                    var plen = Int(col_reader.u32())
+                    if (
+                        col_reader.failed
+                        or slot < 0
+                        or slot >= len(final_spawned)
+                        or plen < 0
+                        or plen > max(0, col_reader.limit() - col_reader.offset)
+                    ):
+                        raise Error("corrupted STLV component entry in .flscnb")
+                    var pbuf = List[UInt8](length=plen, fill=0)
+                    if plen > 0:
+                        if not col_reader.read_bytes_raw(Int(pbuf.unsafe_ptr()), plen):
+                            raise Error("truncated STLV component payload in .flscnb")
+                    var row_unk = UnknownFieldBag()
+                    if world.insert_schema_tlv_raw(
+                        final_spawned[slot], chash, pbuf, row_unk
+                    ):
+                        if row_unk.count() > 0:
+                            self.component_unknown_fields.set(
+                                final_spawned[slot].to_bits(), chash, row_unk
+                            )
+            col_reader.leave()
+            if col_reader.failed:
+                raise Error("truncated STLV column tail in .flscnb")
+
         self.name = new_name
-        return live_spawned^
+        self.preserved_unknown_fields = captured_unknown^
+        return final_spawned^
 
     def load_flscnb_file(
         mut self,

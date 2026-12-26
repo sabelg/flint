@@ -8,7 +8,7 @@ from flint.anim.pose import SkeletonInstance
 from flint.assets.mesh_builder import MeshBuilder
 from flint.assets.model import NativeModel, NativeNode
 from flint.audio import AudioCmd, AudioMpscRing, AudioServer, BUS_SFX
-from flint.core.cvars import CVAR_COUNT, CVAR_DEBUG_DRAW, CVAR_DEBUG_RANGE, ConsoleVars
+from flint.core.cvars import CVAR_COUNT, CVAR_DEBUG_DRAW, CVAR_DEBUG_RANGE, CVarRegistry, ConsoleVars
 from flint.core.ik import fabrik
 from flint.core.jobs import JobPool
 from flint.core.math import Vec3
@@ -425,7 +425,9 @@ def test_t5_pl03_input_diagonal_toggle_mash_and_x11_symmetry(mut ctx: TestContex
     x11.incoming[0] = 3; x11.incoming[1] = 25; x11_put32(x11.incoming, 4, 12345)
     x11.incoming[32] = 2; x11.incoming[33] = 25; x11_put32(x11.incoming, 36, 12345)
     x11.process_events()
-    ctx.assert_equal(len(x11.pending_keys), 0, "X11 filters synthetic KeyRelease+KeyPress auto-repeat")
+    # A server auto-repeat pair collapses to one key-down (a repeat), never a release.
+    ctx.assert_equal(len(x11.pending_keys), 1, "X11 collapses synthetic KeyRelease+KeyPress auto-repeat to one press")
+    ctx.assert_true(len(x11.pending_key_down) == 1 and x11.pending_key_down[0], "X11 auto-repeat keeps the key held")
 
 
 def test_t5_d01_mcp_and_overlays(mut ctx: TestContext) raises:
@@ -509,7 +511,9 @@ def test_t5_d01_mcp_and_overlays(mut ctx: TestContext) raises:
     ctx.cleanup_artifact(sock_path)
 
     # 4. FlintDevOverlays GPU inspector sync + interactive CVar sliders
+    var cvars = CVarRegistry()
     var ov = FlintDevOverlays()
+    ov.bind_cvars(cvars)
     var inp = InputState()
     inp.begin_frame(); inp.set_key(KEY_GRAVE, True)
     ctx.assert_true(ov.handle_input(inp), "grave opens console")
@@ -522,17 +526,17 @@ def test_t5_d01_mcp_and_overlays(mut ctx: TestContext) raises:
     _ = ov.handle_input(inp)
     ctx.assert_true(ov.show_profiler and ov.show_gpu_inspector and ov.show_cvars, "F2/F4/F5 toggle overlays when console closed")
 
-    var init_draw = ov.cvars.get(CVAR_DEBUG_DRAW)
+    var init_draw = cvars.get(CVAR_DEBUG_DRAW)
     inp.begin_frame(); inp.set_key(KEY_ENTER, True)
     ctx.assert_false(ov.handle_input(inp), "F5 slider interaction must not swallow game input")
-    ctx.assert_true(ov.cvars.get(CVAR_DEBUG_DRAW) != init_draw, "ENTER toggles selected debug.draw CVar flag")
-    var init_range = ov.cvars.get(CVAR_DEBUG_RANGE)
+    ctx.assert_true(cvars.get(CVAR_DEBUG_DRAW) != init_draw, "ENTER toggles selected debug.draw CVar flag")
+    var init_range = cvars.get(CVAR_DEBUG_RANGE)
     inp.begin_frame(); inp.set_key(KEY_DOWN, True); inp.set_key(KEY_RIGHT, True)
     _ = ov.handle_input(inp)
-    ctx.assert_approx(ov.cvars.get(CVAR_DEBUG_RANGE), init_range + Float32(5.0), Float32(0.01), "DOWN+RIGHT increments debug.range CVar by 5")
+    ctx.assert_approx(cvars.get(CVAR_DEBUG_RANGE), init_range + Float32(5.0), Float32(0.01), "DOWN+RIGHT increments debug.range CVar by 5")
     inp.begin_frame(); inp.set_key(KEY_LEFT, True)
     _ = ov.handle_input(inp)
-    ctx.assert_approx(ov.cvars.get(CVAR_DEBUG_RANGE), init_range, Float32(0.01), "LEFT decrements debug.range CVar back")
+    ctx.assert_approx(cvars.get(CVAR_DEBUG_RANGE), init_range, Float32(0.01), "LEFT decrements debug.range CVar back")
 
     var canvas = SimdCanvas(900, 600)
     canvas.clear()
@@ -550,20 +554,76 @@ def test_t5_d01_mcp_and_overlays(mut ctx: TestContext) raises:
 
 def run_all(mut ctx: TestContext) raises:
     ctx.start_suite("T5_Physics_Anim_Platform")
-    try: test_t5_p01_bvh8_coplanar_edge_symmetry(ctx); ctx.record_pass("test_t5_p01_bvh8_coplanar_edge_symmetry") except e: ctx.record_fail("test_t5_p01_bvh8_coplanar_edge_symmetry", String(e))
-    try: test_t5_p02_bvh8_sweep_overlap_and_parallel(ctx); ctx.record_pass("test_t5_p02_bvh8_sweep_overlap_and_parallel") except e: ctx.record_fail("test_t5_p02_bvh8_sweep_overlap_and_parallel", String(e))
-    try: test_t5_p03_box_box_15_axis_sat(ctx); ctx.record_pass("test_t5_p03_box_box_15_axis_sat") except e: ctx.record_fail("test_t5_p03_box_box_15_axis_sat", String(e))
-    try: test_t5_p04_gjk_epa_accuracy(ctx); ctx.record_pass("test_t5_p04_gjk_epa_accuracy") except e: ctx.record_fail("test_t5_p04_gjk_epa_accuracy", String(e))
-    try: test_t5_p05_vehicle_brake_dt0_pacejka(ctx); ctx.record_pass("test_t5_p05_vehicle_brake_dt0_pacejka") except e: ctx.record_fail("test_t5_p05_vehicle_brake_dt0_pacejka", String(e))
-    try: test_t5_p06_solver_serial_parallel_parity(ctx); ctx.record_pass("test_t5_p06_solver_serial_parallel_parity") except e: ctx.record_fail("test_t5_p06_solver_serial_parallel_parity", String(e))
-    try: test_t5_a01_skeleton_instance_reverse_hierarchy(ctx); ctx.record_pass("test_t5_a01_skeleton_instance_reverse_hierarchy") except e: ctx.record_fail("test_t5_a01_skeleton_instance_reverse_hierarchy", String(e))
-    try: test_t5_a02_blendspace2d_and_motion_wrap(ctx); ctx.record_pass("test_t5_a02_blendspace2d_and_motion_wrap") except e: ctx.record_fail("test_t5_a02_blendspace2d_and_motion_wrap", String(e))
-    try: test_t5_c01_ecs_despawn_state_transition_leak(ctx); ctx.record_pass("test_t5_c01_ecs_despawn_state_transition_leak") except e: ctx.record_fail("test_t5_c01_ecs_despawn_state_transition_leak", String(e))
-    try: test_t5_c02_ecs_multichunk_jobpool_fabrik(ctx); ctx.record_pass("test_t5_c02_ecs_multichunk_jobpool_fabrik") except e: ctx.record_fail("test_t5_c02_ecs_multichunk_jobpool_fabrik", String(e))
-    try: test_t5_pl01_itd_delay_line_ramp(ctx); ctx.record_pass("test_t5_pl01_itd_delay_line_ramp") except e: ctx.record_fail("test_t5_pl01_itd_delay_line_ramp", String(e))
-    try: test_t5_pl02_audio_synths_spsc_and_mix(ctx); ctx.record_pass("test_t5_pl02_audio_synths_spsc_and_mix") except e: ctx.record_fail("test_t5_pl02_audio_synths_spsc_and_mix", String(e))
-    try: test_t5_pl03_input_diagonal_toggle_mash_and_x11_symmetry(ctx); ctx.record_pass("test_t5_pl03_input_diagonal_toggle_mash_and_x11_symmetry") except e: ctx.record_fail("test_t5_pl03_input_diagonal_toggle_mash_and_x11_symmetry", String(e))
-    try: test_t5_d01_mcp_and_overlays(ctx); ctx.record_pass("test_t5_d01_mcp_and_overlays") except e: ctx.record_fail("test_t5_d01_mcp_and_overlays", String(e))
+    try:
+        test_t5_p01_bvh8_coplanar_edge_symmetry(ctx)
+        ctx.record_pass("test_t5_p01_bvh8_coplanar_edge_symmetry")
+    except e:
+        ctx.record_fail("test_t5_p01_bvh8_coplanar_edge_symmetry", String(e))
+    try:
+        test_t5_p02_bvh8_sweep_overlap_and_parallel(ctx)
+        ctx.record_pass("test_t5_p02_bvh8_sweep_overlap_and_parallel")
+    except e:
+        ctx.record_fail("test_t5_p02_bvh8_sweep_overlap_and_parallel", String(e))
+    try:
+        test_t5_p03_box_box_15_axis_sat(ctx)
+        ctx.record_pass("test_t5_p03_box_box_15_axis_sat")
+    except e:
+        ctx.record_fail("test_t5_p03_box_box_15_axis_sat", String(e))
+    try:
+        test_t5_p04_gjk_epa_accuracy(ctx)
+        ctx.record_pass("test_t5_p04_gjk_epa_accuracy")
+    except e:
+        ctx.record_fail("test_t5_p04_gjk_epa_accuracy", String(e))
+    try:
+        test_t5_p05_vehicle_brake_dt0_pacejka(ctx)
+        ctx.record_pass("test_t5_p05_vehicle_brake_dt0_pacejka")
+    except e:
+        ctx.record_fail("test_t5_p05_vehicle_brake_dt0_pacejka", String(e))
+    try:
+        test_t5_p06_solver_serial_parallel_parity(ctx)
+        ctx.record_pass("test_t5_p06_solver_serial_parallel_parity")
+    except e:
+        ctx.record_fail("test_t5_p06_solver_serial_parallel_parity", String(e))
+    try:
+        test_t5_a01_skeleton_instance_reverse_hierarchy(ctx)
+        ctx.record_pass("test_t5_a01_skeleton_instance_reverse_hierarchy")
+    except e:
+        ctx.record_fail("test_t5_a01_skeleton_instance_reverse_hierarchy", String(e))
+    try:
+        test_t5_a02_blendspace2d_and_motion_wrap(ctx)
+        ctx.record_pass("test_t5_a02_blendspace2d_and_motion_wrap")
+    except e:
+        ctx.record_fail("test_t5_a02_blendspace2d_and_motion_wrap", String(e))
+    try:
+        test_t5_c01_ecs_despawn_state_transition_leak(ctx)
+        ctx.record_pass("test_t5_c01_ecs_despawn_state_transition_leak")
+    except e:
+        ctx.record_fail("test_t5_c01_ecs_despawn_state_transition_leak", String(e))
+    try:
+        test_t5_c02_ecs_multichunk_jobpool_fabrik(ctx)
+        ctx.record_pass("test_t5_c02_ecs_multichunk_jobpool_fabrik")
+    except e:
+        ctx.record_fail("test_t5_c02_ecs_multichunk_jobpool_fabrik", String(e))
+    try:
+        test_t5_pl01_itd_delay_line_ramp(ctx)
+        ctx.record_pass("test_t5_pl01_itd_delay_line_ramp")
+    except e:
+        ctx.record_fail("test_t5_pl01_itd_delay_line_ramp", String(e))
+    try:
+        test_t5_pl02_audio_synths_spsc_and_mix(ctx)
+        ctx.record_pass("test_t5_pl02_audio_synths_spsc_and_mix")
+    except e:
+        ctx.record_fail("test_t5_pl02_audio_synths_spsc_and_mix", String(e))
+    try:
+        test_t5_pl03_input_diagonal_toggle_mash_and_x11_symmetry(ctx)
+        ctx.record_pass("test_t5_pl03_input_diagonal_toggle_mash_and_x11_symmetry")
+    except e:
+        ctx.record_fail("test_t5_pl03_input_diagonal_toggle_mash_and_x11_symmetry", String(e))
+    try:
+        test_t5_d01_mcp_and_overlays(ctx)
+        ctx.record_pass("test_t5_d01_mcp_and_overlays")
+    except e:
+        ctx.record_fail("test_t5_d01_mcp_and_overlays", String(e))
 
 
 def main() raises:

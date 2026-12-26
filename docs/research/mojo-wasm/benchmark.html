@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>Flint Mojo terrain research</title><h1>Flint Mojo terrain research</h1>
+<button id="run">Measure terrain generation</button>
+<pre id="result"></pre>
+<script src="sketch_wasm_math.js"></script>
+<script>
+async function loadVariant(name, legacyMath = false) {
+  const bytes = await (await fetch(name + ".wasm")).arrayBuffer();
+  const memory = new WebAssembly.Memory({initial:64, maximum:128});
+  const env = {memory, ...flintWasmMathImports()};
+  if (legacyMath) { env.fminf = Math.abs; env.fmaxf = Math.abs; }
+  const {instance} = await WebAssembly.instantiate(bytes, {env});
+  const ex = instance.exports, ptr = Math.ceil(Number(ex.__heap_base.value)/64)*64;
+  if (ptr+ex.flint_pcg_world_size() > memory.buffer.byteLength) throw Error("Insufficient benchmark memory");
+  return {name, ex, ptr, memory, wasmBytes:bytes.byteLength};
+}
+
+function configure(v, seed, res, params = {}) {
+  v.ex.flint_pcg_init(v.ptr, seed);
+  for (const [id,value] of Object.entries({1:res,...params}))
+    if (v.ex.flint_pcg_set_param(v.ptr,Number(id),value) !== 0) throw Error("Invalid parameter " + id);
+}
+
+async function fingerprint(v, res) {
+  const {ex,ptr,memory} = v;
+  ex.flint_pcg_cook(ptr);
+  const fields = [
+    [ex.flint_pcg_rows(ptr,0,0),res*res*4],
+    [ex.flint_pcg_vertex_ptr(ptr),ex.flint_pcg_vertex_count(ptr)*48],
+    [ex.flint_pcg_index_ptr(ptr),ex.flint_pcg_index_count(ptr)*4],
+    [ex.flint_pcg_instance_ptr(ptr),ex.flint_pcg_instance_count(ptr)*48],
+    [ex.flint_pcg_river_spline_ptr(ptr),64*16], [ex.flint_pcg_road_spline_ptr(ptr),64*16],
+  ];
+  const hashes = await Promise.all(fields.map(([offset,size]) =>
+    crypto.subtle.digest("SHA-256",new Uint8Array(memory.buffer,offset,size))));
+  return [ex.flint_pcg_world_hash(ptr).toString(16), ...hashes.map(hex)].join("/");
+}
+function hex(buffer) {
+  return Array.from(new Uint8Array(buffer), b=>b.toString(16).padStart(2,"0")).join("");
+}
+async function runBenchmark() {
+  const variants = [];
+  for (const name of ["scalar","simd","bounded"]) variants.push(await loadVariant(name));
+  const legacy = await loadVariant("simd",true);
+  const output = {browser:navigator.userAgent, stateBytes:variants[0].ex.flint_pcg_world_size(),
+    binaryBytes:Object.fromEntries(variants.map(v=>[v.name,v.wasmBytes])), parity:[], timings:{}, cases:0};
+  const cases = [];
+  for (const res of [8,31,32,63,64]) for (let biome=0;biome<4;biome++)
+    for (const [world,river,road] of [[64,4.5,2.6],[16,16,10],[256,.26,.26],[64,0,0],[87,8,0.25],[32,0.25,7.9]])
+      cases.push({res, params:{2:world,7:river,9:road,13:biome},seed:(cases.length+13)*101});
+  // Exercise the exact activation cutoffs and deterministic randomized recipes.
+  const originalCases=cases.length;
+  for (const width of [.24999998,.25,.25000003,1,7.9999995,8,15.999999])
+    for (const depth of [.049999997,.05,.050000004,3])
+      cases.push({res:63,params:{7:width,8:depth,9:width},seed:555});
+  let state=72415;
+  const random=()=>{state=(Math.imul(1664525,state)+1013904223)>>>0;return state/4294967296;};
+  for(let i=0;i<64;i++) cases.push({res:8+Math.floor(random()*57),seed:Math.floor(random()*1e7),
+    params:{2:16+random()*240,6:random(),7:random()*16,8:random()*6,9:random()*10,13:i%4}});
+  const fingerprints=variants.map(()=>[]);
+  const mismatches={scalarSimd:0,simdBounded:0};
+  let firstMismatch;
+  for (const {res,params,seed} of cases) {
+    const values=[];
+    for (const [i,v] of variants.entries()) {
+      configure(v,seed,res,params);
+      const value=await fingerprint(v,res);
+      values.push(value);
+      fingerprints[i].push(value);
+    }
+    if(values[0]!==values[1]) mismatches.scalarSimd++;
+    if(values[1]!==values[2]) mismatches.simdBounded++;
+    if(new Set(values).size>1 && !firstMismatch) firstMismatch={res,params,seed};
+  }
+  output.cases=cases.length;
+  output.mismatches=mismatches;
+  if(firstMismatch) output.firstMismatch=firstMismatch;
+  for (const values of fingerprints)
+    output.parity.push(hex(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(values.join("\n")))));
+  const golden="a89cd46ba7e69063192be1378c353f04873278d205ec75d741cd7a88019566d7";
+  output.originalDigest=hex(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(fingerprints[2].slice(0,originalCases).join("\n"))));
+  if (output.originalDigest!==golden || firstMismatch) throw Error("Terrain regression "+JSON.stringify({firstMismatch,output}));
+  const rowDigests=[];
+  for(const v of [variants[1],legacy]) {
+    configure(v,888,64);
+    const addr=v.ex.flint_pcg_rows(v.ptr,0,64);
+    rowDigests.push(hex(await crypto.subtle.digest("SHA-256",new Uint8Array(v.memory.buffer,addr,64*64*4))));
+  }
+  output.rowBytesMatchLegacyMath=rowDigests[0]===rowDigests[1];
+  // Time identical predictable work. Rotate the variant tested first each round.
+  for(const scenario of ["rows64","cook32","cook64","cook64Wide","cook64Off"]) {
+    const samples=variants.map(()=>[]);
+    const res=scenario==="cook32"?32:64;
+    const params=scenario==="cook64Wide"?{2:16,7:16,9:10}:scenario==="cook64Off"?{7:0,9:0}:{};
+    const batch=8;
+    for(let round=0;round<36;round++) {
+      for(let offset=0;offset<variants.length;offset++) {
+        const i=(offset+round)%variants.length,v=variants[i];
+        configure(v,1000+round,res,params);
+        const start=performance.now();
+        if(scenario==="rows64") for(let rep=0;rep<batch;rep++) v.ex.flint_pcg_rows(v.ptr,0,res);
+        else for(let rep=0;rep<batch;rep++) v.ex.flint_pcg_cook(v.ptr);
+        if(round>=6) samples[i].push((performance.now()-start)/batch);
+      }
+    }
+    output.timings[scenario]=Object.fromEntries(variants.map((v,i)=>{
+      const t=samples[i].sort((a,b)=>a-b);
+      return [v.name,{median:(t[14]+t[15])/2,p95:t[28]}];
+    }));
+  }
+  return output;
+}
+async function start() {
+  const button=document.getElementById("run"),result=document.getElementById("result");
+  button.disabled=true;result.textContent="Running…";
+  try {const report=await runBenchmark(); result.textContent=JSON.stringify(report,null,2); return report;}
+  finally {button.disabled=false;}
+}
+document.getElementById("run").onclick=()=>start().catch(e=>document.getElementById("result").textContent=String(e));
+</script></html>

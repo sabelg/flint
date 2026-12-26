@@ -1,0 +1,4 @@
+#!/bin/sh
+set -eu
+cd "${FLINT_MODULAR_SOURCE:?Set FLINT_MODULAR_SOURCE to the patched Modular checkout}"
+exec ./bazelw run //Mojo:mojo -- "$@"

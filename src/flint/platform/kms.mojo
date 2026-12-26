@@ -23,9 +23,10 @@ The console is always given back. The VT is put in KD_GRAPHICS so the text
 console stops drawing over the frames; on `close()`, at process exit
 (`atexit`), on SIGINT/SIGTERM/SIGHUP/SIGQUIT and on a crash (SIGSEGV, SIGABRT,
 ...) the previous CRTC is restored, DRM master is dropped and the VT keyboard
-mode, termios and KD_TEXT mode are put back. Mojo has no globals and a signal
-handler gets no pointer, so that state lives in one page at a fixed address,
-`KMS_RESCUE`, like the crash anchor (core/anchor.mojo).
+mode, termios and KD_TEXT mode are put back. Mojo has no global variables and
+a signal handler gets no pointer, so that state lives in a dynamically mapped
+anonymous page published through a lock-free `FLINT_KMS_RESCUE_CTRL` global
+control block, like the crash anchor (`core/anchor.mojo`).
 
 Ctrl+C quits (the TTY no longer turns it into SIGINT); so does a SIGINT or
 SIGTERM sent from elsewhere, through `close_requested`. A second signal
@@ -40,15 +41,44 @@ connector for a swapchain (`VulkanGpu.attach_surface(drm_fd=..., drm_connector=.
 VK_EXT_acquire_drm_display). `present()` then does nothing; `start_cpu_present()`
 falls back to the CPU path when Vulkan cannot have the display.
 """
-from std.ffi import external_call
+from std.ffi import external_call, _Global
+from std.atomic import Atomic, Ordering
 from flint.platform.input import InputState
-from flint.platform.traits import WindowBackend
-from flint.input.evdev import EvdevHub
-from flint.platform.os import set_signal_action, open_path_fd, env_value, env_flag, close_fd, get_time, list_directory, last_errno
+from flint.platform.traits import (
+    WindowBackend,
+    LifecycleEvent,
+    LIFECYCLE_NONE,
+    LIFECYCLE_PAUSE,
+    LIFECYCLE_RESUME,
+    LIFECYCLE_SURFACE_LOST,
+    LIFECYCLE_SURFACE_RESTORED,
+)
+from flint.platform.evdev import EvdevHub
+from flint.platform.os import (
+    os_virtual_alloc,
+    os_virtual_free,
+    set_signal_action,
+    open_path_fd,
+    env_value,
+    env_flag,
+    close_fd,
+    get_time,
+    list_directory,
+    last_errno,
+)
 from flint.platform.wayland import evdev_key
-from flint.platform.logind import LogindSession, device_numbers
+from flint.platform.logind import (
+    LogindSession,
+    LogindDeviceEvent,
+    LOGIND_EVENT_NONE,
+    LOGIND_EVENT_PAUSE_DEVICE,
+    LOGIND_EVENT_RESUME_DEVICE,
+    DRM_MAJOR_DEFAULT,
+    device_numbers,
+    drm_device_numbers,
+)
 from flint.platform.vulkan import VulkanGpu, SwapchainHandle
-from flint.core.anchor import sys, IS_X86, SYS_GETPID, SYS_MSYNC
+from flint.core.anchor import sys, IS_X86, SYS_GETPID
 
 comptime SYS_IOCTL: Int = 16 if IS_X86 else 29
 
@@ -79,14 +109,45 @@ comptime DRM_PAGE_FLIP_BYTES: Int = 24
 comptime DRM_CREATE_DUMB_BYTES: Int = 32
 comptime DRM_MAP_DUMB_BYTES: Int = 16
 comptime DRM_GET_CAP_BYTES: Int = 16
+comptime DRM_GET_PROP_BYTES: Int = 64
+comptime DRM_SET_PROP_BYTES: Int = 16
+comptime DRM_GET_BLOB_BYTES: Int = 16
+comptime DRM_CREATE_BLOB_BYTES: Int = 16
+comptime DRM_DESTROY_BLOB_BYTES: Int = 4
+comptime DRM_HDR_OUTPUT_METADATA_BYTES: Int = 32
+comptime DRM_SET_CLIENT_CAP_BYTES: Int = 16
+comptime DRM_OBJ_GETPROPS_BYTES: Int = 32
+comptime DRM_OBJ_SETPROP_BYTES: Int = 24
+comptime DRM_MODE_ATOMIC_BYTES: Int = 56
+comptime DRM_MODE_CURSOR2_BYTES: Int = 36
+comptime DRM_PLANE_RES_BYTES: Int = 16
+comptime DRM_PLANE_BYTES: Int = 32
 
 comptime DRM_IOCTL_SET_MASTER: Int = 0x641E
 comptime DRM_IOCTL_DROP_MASTER: Int = 0x641F
 comptime DRM_CAP_DUMB_BUFFER: Int = 0x1
+comptime DRM_CLIENT_CAP_UNIVERSAL_PLANES: Int = 2
+comptime DRM_CLIENT_CAP_ATOMIC: Int = 3
+comptime DRM_MODE_OBJECT_CRTC: Int = 0xCCCCCCCC
+comptime DRM_MODE_OBJECT_CONNECTOR: Int = 0xC0C0C0C0
+comptime DRM_MODE_OBJECT_PLANE: Int = 0xEEEEEEEE
+comptime DRM_PLANE_TYPE_OVERLAY: Int = 0
+comptime DRM_PLANE_TYPE_PRIMARY: Int = 1
+comptime DRM_PLANE_TYPE_CURSOR: Int = 2
+comptime DRM_MODE_ATOMIC_TEST_ONLY: Int = 0x0100
+comptime DRM_MODE_ATOMIC_NONBLOCK: Int = 0x0200
+comptime DRM_MODE_ATOMIC_ALLOW_MODESET: Int = 0x0400
+comptime DRM_MODE_CURSOR_BO: Int = 0x01
+comptime DRM_MODE_CURSOR_MOVE: Int = 0x02
 comptime DRM_MODE_CONNECTED: Int = 1
 comptime DRM_MODE_TYPE_PREFERRED: Int = 1 << 3
 comptime DRM_MODE_PAGE_FLIP_EVENT: Int = 0x01
 comptime DRM_EVENT_FLIP_COMPLETE: Int = 0x02
+comptime DRM_HDR_METADATA_TYPE1: UInt32 = 0
+comptime DRM_EOTF_SDR: UInt8 = 0
+comptime DRM_EOTF_SMPTE_ST2084: UInt8 = 2
+comptime DRM_EOTF_BT2100_HLG: UInt8 = 3
+comptime DRM_COLORSPACE_BT2020_RGB: Int = 9
 
 
 def drm_ioctl_get_cap() -> Int:
@@ -111,6 +172,185 @@ def drm_ioctl_get_encoder() -> Int:
 
 def drm_ioctl_get_connector() -> Int:
     return drm_iowr(0xA7, DRM_CONNECTOR_BYTES)
+
+
+def drm_ioctl_get_property() -> Int:
+    return drm_iowr(0xAA, DRM_GET_PROP_BYTES)
+
+
+def drm_ioctl_set_connector_property() -> Int:
+    return drm_iowr(0xAB, DRM_SET_PROP_BYTES)
+
+
+def drm_ioctl_get_prop_blob() -> Int:
+    return drm_iowr(0xAC, DRM_GET_BLOB_BYTES)
+
+
+def drm_ioctl_create_prop_blob() -> Int:
+    return drm_iowr(0xBD, DRM_CREATE_BLOB_BYTES)
+
+
+def drm_ioctl_destroy_prop_blob() -> Int:
+    return drm_iowr(0xBE, DRM_DESTROY_BLOB_BYTES)
+
+
+def drm_ioctl_set_client_cap() -> Int:
+    return drm_iowr(0x0D, DRM_SET_CLIENT_CAP_BYTES)
+
+
+def drm_ioctl_obj_get_properties() -> Int:
+    return drm_iowr(0xB9, DRM_OBJ_GETPROPS_BYTES)
+
+
+def drm_ioctl_obj_set_property() -> Int:
+    return drm_iowr(0xBA, DRM_OBJ_SETPROP_BYTES)
+
+
+def drm_ioctl_mode_cursor2() -> Int:
+    return drm_iowr(0xBB, DRM_MODE_CURSOR2_BYTES)
+
+
+def drm_ioctl_mode_atomic() -> Int:
+    return drm_iowr(0xBC, DRM_MODE_ATOMIC_BYTES)
+
+
+def drm_ioctl_get_plane_resources() -> Int:
+    return drm_iowr(0xB5, DRM_PLANE_RES_BYTES)
+
+
+def drm_ioctl_get_plane() -> Int:
+    return drm_iowr(0xB6, DRM_PLANE_BYTES)
+
+
+@fieldwise_init
+struct KmsOutputInfo(Copyable, Movable):
+    """Enumerated connected DRM/KMS monitor output (connector + encoder + CRTC + preferred mode)."""
+    var connector_id: Int
+    var encoder_id: Int
+    var crtc_id: Int
+    var crtc_index: Int
+    var width: Int
+    var height: Int
+    var refresh_hz: Float32
+    var mode: KmsMode
+
+    def __init__(out self):
+        self.connector_id = 0
+        self.encoder_id = 0
+        self.crtc_id = 0
+        self.crtc_index = -1
+        self.width = 0
+        self.height = 0
+        self.refresh_hz = Float32(60.0)
+        self.mode = KmsMode()
+
+
+def pack_drm_get_plane_res(plane_id_ptr: Int, count_planes: Int) -> List[UInt8]:
+    """Packs 16-byte Linux uapi `struct drm_mode_get_plane_res`."""
+    var buf = List[UInt8](length=DRM_PLANE_RES_BYTES, fill=0)
+    kput64(buf, 0, plane_id_ptr)
+    kput32(buf, 8, count_planes)
+    return buf^
+
+
+def pack_drm_get_plane(plane_id: Int, format_type_ptr: Int = 0, count_format_types: Int = 0) -> List[UInt8]:
+    """Packs 32-byte Linux uapi `struct drm_mode_get_plane`."""
+    var buf = List[UInt8](length=DRM_PLANE_BYTES, fill=0)
+    kput32(buf, 0, plane_id)
+    kput32(buf, 20, count_format_types)
+    kput64(buf, 24, format_type_ptr)
+    return buf^
+
+
+def pack_drm_set_client_cap(capability: Int, value: Int) -> List[UInt8]:
+    """Packs 16-byte Linux uapi `struct drm_set_client_cap`."""
+    var buf = List[UInt8](length=DRM_SET_CLIENT_CAP_BYTES, fill=0)
+    kput64(buf, 0, capability)
+    kput64(buf, 8, value)
+    return buf^
+
+
+def pack_drm_mode_cursor2(
+    flags: Int,
+    crtc_id: Int,
+    x: Int,
+    y: Int,
+    width: Int,
+    height: Int,
+    handle: Int,
+    hot_x: Int = 0,
+    hot_y: Int = 0,
+) -> List[UInt8]:
+    """Packs 36-byte Linux uapi `struct drm_mode_cursor2` for `DRM_IOCTL_MODE_CURSOR2`."""
+    var buf = List[UInt8](length=DRM_MODE_CURSOR2_BYTES, fill=0)
+    kput32(buf, 0, flags)
+    kput32(buf, 4, crtc_id)
+    kput32(buf, 8, x)
+    kput32(buf, 12, y)
+    kput32(buf, 16, width)
+    kput32(buf, 20, height)
+    kput32(buf, 24, handle)
+    kput32(buf, 28, hot_x)
+    kput32(buf, 32, hot_y)
+    return buf^
+
+
+def pack_drm_atomic_req(
+    flags: Int,
+    count_objs: Int,
+    objs_ptr: Int,
+    count_props_ptr: Int,
+    props_ptr: Int,
+    prop_values_ptr: Int,
+    user_data: Int = 0,
+) -> List[UInt8]:
+    """Packs 56-byte Linux uapi `struct drm_mode_atomic` for `DRM_IOCTL_MODE_ATOMIC`."""
+    var buf = List[UInt8](length=DRM_MODE_ATOMIC_BYTES, fill=0)
+    kput32(buf, 0, flags)
+    kput32(buf, 4, count_objs)
+    kput64(buf, 8, objs_ptr)
+    kput64(buf, 16, count_props_ptr)
+    kput64(buf, 24, props_ptr)
+    kput64(buf, 32, prop_values_ptr)
+    kput64(buf, 40, 0)  # reserved
+    kput64(buf, 48, user_data)
+    return buf^
+
+
+def pack_drm_hdr_output_metadata(
+    eotf: UInt8 = DRM_EOTF_SMPTE_ST2084,
+    max_luminance_nits: Float32 = 1000.0,
+    min_luminance_nits: Float32 = 0.005,
+    max_cll_nits: Float32 = 1000.0,
+    max_fall_nits: Float32 = 400.0,
+    bt2020_primaries: Bool = True,
+) -> List[UInt8]:
+    """Packs 32-byte Linux uapi `struct hdr_output_metadata` (CTA-861.3 Static Metadata Type 1)."""
+    var buf = List[UInt8](length=DRM_HDR_OUTPUT_METADATA_BYTES, fill=0)
+    kput32(buf, 0, Int(DRM_HDR_METADATA_TYPE1))
+    buf[4] = eotf
+    buf[5] = UInt8(0)  # metadata_type = Static Metadata Type 1
+    # Display primaries (in 0.00002 units: 50000 * chromaticity).
+    if bt2020_primaries:
+        # Rec. 2020: R(0.708, 0.292), G(0.170, 0.797), B(0.131, 0.046), D65(0.3127, 0.3290)
+        kput16(buf, 6, 35400); kput16(buf, 8, 14600)
+        kput16(buf, 10, 8500); kput16(buf, 12, 39850)
+        kput16(buf, 14, 6550); kput16(buf, 16, 2300)
+    else:
+        # Rec. 709 / sRGB: R(0.64, 0.33), G(0.30, 0.60), B(0.15, 0.06), D65(0.3127, 0.3290)
+        kput16(buf, 6, 32000); kput16(buf, 8, 16500)
+        kput16(buf, 10, 15000); kput16(buf, 12, 30000)
+        kput16(buf, 14, 7500); kput16(buf, 16, 3000)
+    kput16(buf, 18, 15635); kput16(buf, 20, 16450)
+    var max_master = max(1, min(65535, Int(max_luminance_nits + Float32(0.5))))
+    var min_master = max(0, min(65535, Int(min_luminance_nits * Float32(10000.0) + Float32(0.5))))
+    var max_cll = max(0, min(65535, Int(max_cll_nits + Float32(0.5))))
+    var max_fall = max(0, min(65535, Int(max_fall_nits + Float32(0.5))))
+    kput16(buf, 22, max_master)
+    kput16(buf, 24, min_master)
+    kput16(buf, 26, max_cll)
+    kput16(buf, 28, max_fall)
+    return buf^
 
 
 def drm_ioctl_add_fb() -> Int:
@@ -151,6 +391,27 @@ comptime K_MEDIUMRAW: Int = 2
 comptime TCGETS: Int = 0x5401
 comptime TCSETS: Int = 0x5402
 comptime TERMIOS_BYTES: Int = 64  # struct termios is 36 bytes; room to spare
+comptime VT_GETMODE: Int = 0x5601
+comptime VT_SETMODE: Int = 0x5602
+comptime VT_RELDISP: Int = 0x5605
+comptime VT_AUTO: Int = 0x00
+comptime VT_PROCESS: Int = 0x01
+comptime VT_ACKACQ: Int = 0x02
+comptime VT_MODE_BYTES: Int = 8  # struct vt_mode: u8 mode, u8 waitv, s16 relsig, s16 acqsig, s16 frsig
+comptime KMS_SIGUSR1: Int = 10
+comptime KMS_SIGUSR2: Int = 12
+comptime HW_CURSOR_DIM: Int = 64
+
+
+def pack_vt_mode(mode: Int, relsig: Int = 0, acqsig: Int = 0, waitv: Int = 0, frsig: Int = 0) -> List[UInt8]:
+    """Packs 8-byte Linux `struct vt_mode` for `VT_SETMODE` (`VT_PROCESS` / `VT_AUTO`)."""
+    var buf = List[UInt8](length=VT_MODE_BYTES, fill=0)
+    buf[0] = UInt8(mode & 0xFF)
+    buf[1] = UInt8(waitv & 0xFF)
+    kput16(buf, 2, relsig)
+    kput16(buf, 4, acqsig)
+    kput16(buf, 6, frsig)
+    return buf^
 
 comptime EV_SYN: Int = 0
 comptime EV_KEY: Int = 1
@@ -376,6 +637,25 @@ def fit_rect(source_width: Int, source_height: Int, target_width: Int, target_he
     return ((target_width - w) // 2, (target_height - h) // 2, w, h)
 
 
+def kms_pointer_axis(pos: Float32, delta: Float32, extent: Int) -> Float32:
+    """One pointer axis after a relative evdev motion: framebuffer pixels (one count is one pixel,
+    like an unaccelerated compositor pointer), clamped to `[0, extent - 1]`."""
+    var hi = Float32(max(0, extent - 1))
+    var p = pos + delta if (delta == delta) else pos  # NaN guard
+    return max(Float32(0.0), min(hi, p))
+
+
+def kms_pointer_rescale(pos: Float32, old_extent: Int, new_extent: Int) -> Float32:
+    """Keeps the pointer at the same place on screen when the framebuffer changes size
+    (a Vulkan swapchain taking the display at another mode, or giving it back)."""
+    if new_extent <= 0:
+        return Float32(0.0)
+    if old_extent <= 0:
+        return Float32(new_extent) * Float32(0.5)
+    var p = pos * Float32(new_extent) / Float32(old_extent)
+    return max(Float32(0.0), min(Float32(new_extent - 1), p))
+
+
 def possible_crtc_ids(possible_mask: Int, crtc_ids: List[Int]) -> List[Int]:
     """An encoder's `possible_crtcs` bitmask indexes the resources' CRTC list."""
     var result = List[Int]()
@@ -453,13 +733,9 @@ def bit_set(bits: List[UInt8], index: Int) -> Bool:
 # The rescue page: what a signal handler or atexit needs to give the console back
 # ---------------------------------------------------------------------------
 
-# 38-bit ARM64-safe candidate slots (< 2^38 = 256 GiB, valid on both 39-bit ARM64 VA and 48-bit x86-64 VA).
-comptime KMS_RESCUE_SLOT0: Int = 0x0000003D5A000000
-comptime KMS_RESCUE_SLOT1: Int = 0x0000002D5A000000
-comptime KMS_RESCUE_SLOT2: Int = 0x0000001D5A000000
-comptime KMS_RESCUE: Int = KMS_RESCUE_SLOT0
 comptime KMS_RESCUE_BYTES: Int = 4096
 comptime KMS_MAGIC: Int = 0x31534D4B544C46  # "FLTKMS1"
+comptime _KMS_RESCUE_CTRL_KEY: StaticString = "FLINT_KMS_RESCUE_CTRL"
 comptime R_MAGIC: Int = 0
 comptime R_PID: Int = 8
 comptime R_TTY_FD: Int = 16
@@ -472,8 +748,12 @@ comptime R_STOP: Int = 64  # termination signals received
 comptime R_TERMIOS_SAVED: Int = 72
 comptime R_HANDLERS: Int = 80
 comptime R_CONNECTOR: Int = 96  # u32, the connector list SETCRTC points at
+comptime R_VT_MODE_SAVED: Int = 104  # 1 when R_SAVED_VT_MODE holds the previous struct vt_mode
+comptime R_VT_RELEASE_REQ: Int = 112  # 1 when SIGUSR1 (VT_PROCESS release) arrived
+comptime R_VT_ACQUIRE_REQ: Int = 120  # 1 when SIGUSR2 (VT_PROCESS acquire) arrived
 comptime R_SAVED_CRTC: Int = 128  # DRM_CRTC_BYTES
 comptime R_SAVED_TERMIOS: Int = 256  # TERMIOS_BYTES
+comptime R_SAVED_VT_MODE: Int = 320  # VT_MODE_BYTES (8 bytes)
 comptime R_OLD_ACTIONS: Int = 512  # one struct sigaction (152 bytes) per signal slot
 comptime SIGACTION_BYTES: Int = 152
 comptime R_ZERO_ACTION: Int = 2560  # a zeroed struct sigaction: SIG_DFL
@@ -484,24 +764,62 @@ comptime KmsSignalHandler = def(Int32, Int, Int) abi("C") thin -> None
 comptime KmsExitHandler = def() abi("C") thin -> None
 
 
-def _rescue_slot_addr(index: Int) -> Int:
-    if index == 0:
-        return KMS_RESCUE_SLOT0
-    if index == 1:
-        return KMS_RESCUE_SLOT1
-    return KMS_RESCUE_SLOT2
+# Control block layout (64B aligned, process-immortal so signal handlers and
+# atexit teardown can never hit a use-after-free):
+#   slot 0 (offset 0): base address of dynamically mapped rescue page (0 = unmapped)
+def _init_kms_rescue_ctrl() -> Int:
+    var ctrl = external_call["aligned_alloc", Int](Int(64), Int(64))
+    if ctrl == 0:
+        return 0
+    var p = Pointer[Int64, origin=MutAnyOrigin](unsafe_from_address=ctrl)
+    for i in range(8):
+        p[unsafe_offset=i] = 0
+    return ctrl
+
+
+comptime _KMS_RESCUE_GLOBAL = _Global["FLINT_KMS_RESCUE_CTRL", _init_kms_rescue_ctrl]
+
+
+@always_inline
+def _kms_rescue_ctrl_addr() -> Int:
+    var slot = external_call["KGEN_CompilerRT_GetGlobalOrNull", Int](
+        Int(_KMS_RESCUE_CTRL_KEY.unsafe_ptr()), _KMS_RESCUE_CTRL_KEY.byte_length()
+    )
+    if slot == 0:
+        return 0
+    return Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=slot)[unsafe_offset=0]
+
+
+@always_inline
+def _kms_rescue_ctrl_addr_or_create() -> Int:
+    try:
+        return _KMS_RESCUE_GLOBAL.get_or_create_ptr()[unsafe_offset=0]
+    except:
+        return 0
+
+
+@always_inline
+def _rescue_base_raw() -> Int:
+    """Async-signal-safe, zero-alloc base address of the rescue page, or 0 if uninstalled."""
+    var ctrl = _kms_rescue_ctrl_addr()
+    if ctrl == 0:
+        return 0
+    return Int(
+        Pointer[Atomic[Int64], origin=MutAnyOrigin](unsafe_from_address=ctrl)[
+            unsafe_offset=0
+        ].load[ordering=Ordering.acquire]()
+    )
 
 
 def _rescue_base() -> Int:
-    """Async-signal-safe lookup of the active rescue page among 38-bit ARM64-safe slots."""
-    var pid = Int(sys(SYS_GETPID))
-    for i in range(3):
-        var addr = _rescue_slot_addr(i)
-        if sys(SYS_MSYNC, addr, KMS_RESCUE_BYTES, 1) == 0:
-            var magic = Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=addr + R_MAGIC)[unsafe_offset=0]
-            var owner = Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=addr + R_PID)[unsafe_offset=0]
-            if magic == KMS_MAGIC and owner == pid:
-                return addr
+    """Async-signal-safe lookup of the active rescue page for this process."""
+    var addr = _rescue_base_raw()
+    if addr == 0:
+        return 0
+    var magic = Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=addr + R_MAGIC)[unsafe_offset=0]
+    var owner = Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=addr + R_PID)[unsafe_offset=0]
+    if magic == KMS_MAGIC and owner == Int(sys(SYS_GETPID)):
+        return addr
     return 0
 
 
@@ -569,34 +887,35 @@ def rescue_ready() -> Bool:
 
 
 def install_rescue() -> Bool:
+    """Map the console rescue page dynamically for this process. Safe to repeat and to race."""
     if rescue_ready():
         return True
-    var pid = Int(sys(SYS_GETPID))
-    var chosen = 0
-    for i in range(3):
-        var candidate = _rescue_slot_addr(i)
-        # MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE (38-bit ARM64-safe)
-        var mapped = external_call["mmap", Int](candidate, KMS_RESCUE_BYTES, Int32(3), Int32(0x22 | 0x100000), Int32(-1), Int(0))
-        if mapped == candidate:
-            chosen = candidate
-            break
-        # Handle fork of a process that already mapped this slot with KMS_MAGIC
-        if sys(SYS_MSYNC, candidate, KMS_RESCUE_BYTES, 1) == 0:
-            var magic = Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=candidate + R_MAGIC)[unsafe_offset=0]
-            if magic == KMS_MAGIC:
-                chosen = candidate
-                break
-    if chosen == 0:
+    var ctrl = _kms_rescue_ctrl_addr_or_create()
+    if ctrl == 0:
         return False
-    for offset in range(0, KMS_RESCUE_BYTES, 8):
-        Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=chosen + offset)[unsafe_offset=0] = 0
-    Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=chosen + R_TTY_FD)[unsafe_offset=0] = -1
-    Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=chosen + R_DRM_FD)[unsafe_offset=0] = -1
-    Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=chosen + R_OLD_KD_MODE)[unsafe_offset=0] = -1
-    Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=chosen + R_OLD_KB_MODE)[unsafe_offset=0] = -1
-    Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=chosen + R_PID)[unsafe_offset=0] = pid
-    Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=chosen + R_MAGIC)[unsafe_offset=0] = KMS_MAGIC
-    return True
+    var pid = Int(sys(SYS_GETPID))
+    var base_ptr = Pointer[Atomic[Int64], origin=MutAnyOrigin](unsafe_from_address=ctrl)
+    var existing = Int(base_ptr[unsafe_offset=0].load[ordering=Ordering.acquire]())
+    if existing != 0:
+        var magic = Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=existing + R_MAGIC)[unsafe_offset=0]
+        var owner = Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=existing + R_PID)[unsafe_offset=0]
+        if magic == KMS_MAGIC and owner == pid:
+            return True
+    var mapped = os_virtual_alloc(KMS_RESCUE_BYTES)
+    if mapped == 0:
+        return False
+    Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=mapped + R_TTY_FD)[unsafe_offset=0] = -1
+    Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=mapped + R_DRM_FD)[unsafe_offset=0] = -1
+    Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=mapped + R_OLD_KD_MODE)[unsafe_offset=0] = -1
+    Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=mapped + R_OLD_KB_MODE)[unsafe_offset=0] = -1
+    Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=mapped + R_PID)[unsafe_offset=0] = pid
+    Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=mapped + R_MAGIC)[unsafe_offset=0] = KMS_MAGIC
+    var expected = Int64(existing)
+    if not base_ptr[unsafe_offset=0].compare_exchange[
+        failure_ordering=Ordering.relaxed, success_ordering=Ordering.sequential
+    ](expected, Int64(mapped)):
+        _ = os_virtual_free(mapped, KMS_RESCUE_BYTES)
+    return rescue_ready()
 
 
 def kms_restore_console():
@@ -614,6 +933,8 @@ def kms_restore_console():
         _ = sys(SYS_IOCTL, drm, DRM_IOCTL_DROP_MASTER, Int(0))
     var tty = Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=base + R_TTY_FD)[unsafe_offset=0]
     if tty >= 0:
+        if Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=base + R_VT_MODE_SAVED)[unsafe_offset=0] == 1:
+            _ = sys(SYS_IOCTL, tty, VT_SETMODE, base + R_SAVED_VT_MODE)
         if Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=base + R_TERMIOS_SAVED)[unsafe_offset=0] == 1:
             _ = sys(SYS_IOCTL, tty, TCSETS, base + R_SAVED_TERMIOS)
         var kb = Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=base + R_OLD_KB_MODE)[unsafe_offset=0]
@@ -621,6 +942,20 @@ def kms_restore_console():
             _ = sys(SYS_IOCTL, tty, KDSKBMODE, Int(kb))
         var kd = Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=base + R_OLD_KD_MODE)[unsafe_offset=0]
         _ = sys(SYS_IOCTL, tty, KDSETMODE, Int(kd if kd >= 0 else KD_TEXT))
+
+
+def kms_on_vt_signal(signal: Int32, info: Int, context: Int) abi("C"):
+    """Async-signal-safe `VT_PROCESS` handler for `SIGUSR1` (release) and `SIGUSR2` (acquire)."""
+    _ = info
+    _ = context
+    var base = _rescue_base()
+    if base == 0:
+        return
+    var num = Int(signal)
+    if num == KMS_SIGUSR1:
+        Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=base + R_VT_RELEASE_REQ)[unsafe_offset=0] = 1
+    elif num == KMS_SIGUSR2:
+        Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=base + R_VT_ACQUIRE_REQ)[unsafe_offset=0] = 1
 
 
 def kms_on_signal(signal: Int32, info: Int, context: Int) abi("C"):
@@ -742,12 +1077,24 @@ struct KmsWindow(WindowBackend):
     var input_is_keyboard: List[Bool]
     var logind: LogindSession
     var using_logind: Bool
+    var drm_via_logind: Bool
+    var drm_major: Int
+    var drm_minor: Int
+    var session_paused: Bool
+    var vt_switch_count: Int
+    var input_majors: List[Int]
+    var input_minors: List[Int]
+    var evdev_majors: List[Int]
+    var evdev_minors: List[Int]
+    var evdev_paused: Bool
+    var lifecycle_queue: List[LifecycleEvent]
     var input_note: String
     var cursor_x: Float32
     var cursor_y: Float32
     var pending_rel_x: Float32
     var pending_rel_y: Float32
     var pending_moved: Bool
+    var pointer_rebased: Bool  # the framebuffer changed size: report the position without a delta
     var pending_wheel: Float32
     var pending_keys: List[Int]
     var pending_key_down: List[Bool]
@@ -758,6 +1105,43 @@ struct KmsWindow(WindowBackend):
     var last_error: String
     var clipboard_text: String
     var evdev: EvdevHub
+    var edid_bytes: List[UInt8]
+    var colorspace_prop_id: Int
+    var hdr_metadata_prop_id: Int
+    var hdr_metadata_blob_id: Int
+    var vrr_capable: Bool
+    var atomic_enabled: Bool
+    var vrr_enabled: Bool
+    var vrr_prop_id: Int
+    var hw_cursor_handle: Int
+    var hw_cursor_map: Int
+    var hw_cursor_size: Int
+    var hw_cursor_pitch: Int
+    var hw_cursor_w: Int
+    var hw_cursor_h: Int
+    var hw_cursor_active: Bool
+    var hw_cursor_shown: Bool
+    var hw_cursor_last_x: Int
+    var hw_cursor_last_y: Int
+    var vt_process_active: Bool
+    var crtc_index: Int
+    var primary_plane_id: Int
+    var cursor_plane_id: Int
+    var prop_plane_fb_id: Int
+    var prop_plane_crtc_id: Int
+    var prop_plane_src_x: Int
+    var prop_plane_src_y: Int
+    var prop_plane_src_w: Int
+    var prop_plane_src_h: Int
+    var prop_plane_crtc_x: Int
+    var prop_plane_crtc_y: Int
+    var prop_plane_crtc_w: Int
+    var prop_plane_crtc_h: Int
+    var prop_crtc_active: Int
+    var prop_crtc_mode_id: Int
+    var prop_conn_crtc_id: Int
+    var mode_blob_id: Int
+    var atomic_flips: Int
 
     def __init__(out self):
         self.drm_fd = -1
@@ -795,12 +1179,24 @@ struct KmsWindow(WindowBackend):
         self.input_is_keyboard = List[Bool]()
         self.logind = LogindSession()
         self.using_logind = False
+        self.drm_via_logind = False
+        self.drm_major = -1
+        self.drm_minor = -1
+        self.session_paused = False
+        self.vt_switch_count = 0
+        self.input_majors = List[Int]()
+        self.input_minors = List[Int]()
+        self.evdev_majors = List[Int]()
+        self.evdev_minors = List[Int]()
+        self.evdev_paused = False
+        self.lifecycle_queue = List[LifecycleEvent]()
         self.input_note = ""
         self.cursor_x = 0
         self.cursor_y = 0
         self.pending_rel_x = 0
         self.pending_rel_y = 0
         self.pending_moved = False
+        self.pointer_rebased = False
         self.pending_wheel = 0
         self.pending_keys = List[Int]()
         self.pending_key_down = List[Bool]()
@@ -811,65 +1207,145 @@ struct KmsWindow(WindowBackend):
         self.last_error = ""
         self.clipboard_text = ""
         self.evdev = EvdevHub(enable_hotplug=False)
+        self.edid_bytes = List[UInt8]()
+        self.colorspace_prop_id = 0
+        self.hdr_metadata_prop_id = 0
+        self.hdr_metadata_blob_id = 0
+        self.vrr_capable = False
+        self.atomic_enabled = False
+        self.vrr_enabled = False
+        self.vrr_prop_id = 0
+        self.hw_cursor_handle = 0
+        self.hw_cursor_map = 0
+        self.hw_cursor_size = 0
+        self.hw_cursor_pitch = 0
+        self.hw_cursor_w = 0
+        self.hw_cursor_h = 0
+        self.hw_cursor_active = False
+        self.hw_cursor_shown = False
+        self.hw_cursor_last_x = -1
+        self.hw_cursor_last_y = -1
+        self.vt_process_active = False
+        self.crtc_index = -1
+        self.primary_plane_id = 0
+        self.cursor_plane_id = 0
+        self.prop_plane_fb_id = 0
+        self.prop_plane_crtc_id = 0
+        self.prop_plane_src_x = 0
+        self.prop_plane_src_y = 0
+        self.prop_plane_src_w = 0
+        self.prop_plane_src_h = 0
+        self.prop_plane_crtc_x = 0
+        self.prop_plane_crtc_y = 0
+        self.prop_plane_crtc_w = 0
+        self.prop_plane_crtc_h = 0
+        self.prop_crtc_active = 0
+        self.prop_crtc_mode_id = 0
+        self.prop_conn_crtc_id = 0
+        self.mode_blob_id = 0
+        self.atomic_flips = 0
 
-    def __moveinit__(out self, deinit existing: Self):
-        self.drm_fd = existing.drm_fd
-        self.tty_fd = existing.tty_fd
-        self.card_path = existing.card_path^
-        self.connector_id = existing.connector_id
-        self.encoder_id = existing.encoder_id
-        self.crtc_id = existing.crtc_id
-        self.mode = existing.mode^
-        self.width = existing.width
-        self.height = existing.height
-        self.logical_width = existing.logical_width
-        self.logical_height = existing.logical_height
-        self.close_requested = existing.close_requested
-        self.focused = existing.focused
-        self.fullscreen = existing.fullscreen
-        self.pointer_locked = existing.pointer_locked
-        self.cursor_visible = existing.cursor_visible
-        self.handles = existing.handles^
-        self.fb_ids = existing.fb_ids^
-        self.maps = existing.maps^
-        self.pitch = existing.pitch
-        self.buffer_size = existing.buffer_size
-        self.front = existing.front
-        self.flip_pending = existing.flip_pending
-        self.flips = existing.flips
-        self.last_flip_at = existing.last_flip_at
-        self.uncapped = existing.uncapped
-        self.x_map = existing.x_map^
-        self.x_map_source = existing.x_map_source
-        self.x_map_target = existing.x_map_target
-        self.keyboard_from_tty = existing.keyboard_from_tty
-        self.decoder = existing.decoder^
-        self.input_fds = existing.input_fds^
-        self.input_is_keyboard = existing.input_is_keyboard^
-        self.logind = existing.logind^
-        self.using_logind = existing.using_logind
-        self.input_note = existing.input_note^
-        self.cursor_x = existing.cursor_x
-        self.cursor_y = existing.cursor_y
-        self.pending_rel_x = existing.pending_rel_x
-        self.pending_rel_y = existing.pending_rel_y
-        self.pending_moved = existing.pending_moved
-        self.pending_wheel = existing.pending_wheel
-        self.pending_keys = existing.pending_keys^
-        self.pending_key_down = existing.pending_key_down^
-        self.pending_buttons = existing.pending_buttons^
-        self.pending_button_down = existing.pending_button_down^
-        self.ctrl_down = existing.ctrl_down
-        self.for_vulkan = existing.for_vulkan
-        self.last_error = existing.last_error^
-        self.clipboard_text = existing.clipboard_text^
-        self.evdev = existing.evdev^
-        existing.drm_fd = -1
-        existing.tty_fd = -1
-        existing.using_logind = False
-        existing.flip_pending = False
-        existing.buffer_size = 0
-        existing.for_vulkan = False
+    def __init__(out self, *, deinit move: Self):
+        self.drm_fd = move.drm_fd
+        self.tty_fd = move.tty_fd
+        self.card_path = move.card_path^
+        self.connector_id = move.connector_id
+        self.encoder_id = move.encoder_id
+        self.crtc_id = move.crtc_id
+        self.mode = move.mode^
+        self.width = move.width
+        self.height = move.height
+        self.logical_width = move.logical_width
+        self.logical_height = move.logical_height
+        self.close_requested = move.close_requested
+        self.focused = move.focused
+        self.fullscreen = move.fullscreen
+        self.pointer_locked = move.pointer_locked
+        self.cursor_visible = move.cursor_visible
+        self.handles = move.handles^
+        self.fb_ids = move.fb_ids^
+        self.maps = move.maps^
+        self.pitch = move.pitch
+        self.buffer_size = move.buffer_size
+        self.front = move.front
+        self.flip_pending = move.flip_pending
+        self.flips = move.flips
+        self.last_flip_at = move.last_flip_at
+        self.uncapped = move.uncapped
+        self.x_map = move.x_map^
+        self.x_map_source = move.x_map_source
+        self.x_map_target = move.x_map_target
+        self.keyboard_from_tty = move.keyboard_from_tty
+        self.decoder = move.decoder^
+        self.input_fds = move.input_fds^
+        self.input_is_keyboard = move.input_is_keyboard^
+        self.logind = move.logind^
+        self.using_logind = move.using_logind
+        self.drm_via_logind = move.drm_via_logind
+        self.drm_major = move.drm_major
+        self.drm_minor = move.drm_minor
+        self.session_paused = move.session_paused
+        self.vt_switch_count = move.vt_switch_count
+        self.input_majors = move.input_majors^
+        self.input_minors = move.input_minors^
+        self.evdev_majors = move.evdev_majors^
+        self.evdev_minors = move.evdev_minors^
+        self.evdev_paused = move.evdev_paused
+        self.lifecycle_queue = move.lifecycle_queue^
+        self.input_note = move.input_note^
+        self.cursor_x = move.cursor_x
+        self.cursor_y = move.cursor_y
+        self.pending_rel_x = move.pending_rel_x
+        self.pending_rel_y = move.pending_rel_y
+        self.pending_moved = move.pending_moved
+        self.pointer_rebased = move.pointer_rebased
+        self.pending_wheel = move.pending_wheel
+        self.pending_keys = move.pending_keys^
+        self.pending_key_down = move.pending_key_down^
+        self.pending_buttons = move.pending_buttons^
+        self.pending_button_down = move.pending_button_down^
+        self.ctrl_down = move.ctrl_down
+        self.for_vulkan = move.for_vulkan
+        self.last_error = move.last_error^
+        self.clipboard_text = move.clipboard_text^
+        self.evdev = move.evdev^
+        self.edid_bytes = move.edid_bytes^
+        self.colorspace_prop_id = move.colorspace_prop_id
+        self.hdr_metadata_prop_id = move.hdr_metadata_prop_id
+        self.hdr_metadata_blob_id = move.hdr_metadata_blob_id
+        self.vrr_capable = move.vrr_capable
+        self.atomic_enabled = move.atomic_enabled
+        self.vrr_enabled = move.vrr_enabled
+        self.vrr_prop_id = move.vrr_prop_id
+        self.hw_cursor_handle = move.hw_cursor_handle
+        self.hw_cursor_map = move.hw_cursor_map
+        self.hw_cursor_size = move.hw_cursor_size
+        self.hw_cursor_pitch = move.hw_cursor_pitch
+        self.hw_cursor_w = move.hw_cursor_w
+        self.hw_cursor_h = move.hw_cursor_h
+        self.hw_cursor_active = move.hw_cursor_active
+        self.hw_cursor_shown = move.hw_cursor_shown
+        self.hw_cursor_last_x = move.hw_cursor_last_x
+        self.hw_cursor_last_y = move.hw_cursor_last_y
+        self.vt_process_active = move.vt_process_active
+        self.crtc_index = move.crtc_index
+        self.primary_plane_id = move.primary_plane_id
+        self.cursor_plane_id = move.cursor_plane_id
+        self.prop_plane_fb_id = move.prop_plane_fb_id
+        self.prop_plane_crtc_id = move.prop_plane_crtc_id
+        self.prop_plane_src_x = move.prop_plane_src_x
+        self.prop_plane_src_y = move.prop_plane_src_y
+        self.prop_plane_src_w = move.prop_plane_src_w
+        self.prop_plane_src_h = move.prop_plane_src_h
+        self.prop_plane_crtc_x = move.prop_plane_crtc_x
+        self.prop_plane_crtc_y = move.prop_plane_crtc_y
+        self.prop_plane_crtc_w = move.prop_plane_crtc_w
+        self.prop_plane_crtc_h = move.prop_plane_crtc_h
+        self.prop_crtc_active = move.prop_crtc_active
+        self.prop_crtc_mode_id = move.prop_crtc_mode_id
+        self.prop_conn_crtc_id = move.prop_conn_crtc_id
+        self.mode_blob_id = move.mode_blob_id
+        self.atomic_flips = move.atomic_flips
 
     def __deinit__(deinit self):
         self.close()
@@ -888,8 +1364,8 @@ struct KmsWindow(WindowBackend):
 
     def start_cpu_present(mut self) -> Bool:
         """Leave GPU mode: make the CPU buffers and light the screen with them, for when
-        Vulkan could not take the display."""
-        if self.drm_fd < 0:
+        Vulkan could not take the display. Refuses to modeset while `session_paused` is True."""
+        if self.drm_fd < 0 or self.session_paused:
             return False
         if len(self.fb_ids) == 2:
             self.for_vulkan = False
@@ -938,24 +1414,52 @@ struct KmsWindow(WindowBackend):
         self.destroy_buffers()
         self.for_vulkan = True
         self.flip_pending = False
-        self.width = sc.width
-        self.height = sc.height
+        self.resize_pointer_space(sc.width, sc.height)
+        if not self.atomic_enabled:
+            _ = self.enable_atomic_modeset()
+        if self.vrr_capable and not self.vrr_enabled and not env_flag("FLINT_KMS_NO_VRR"):
+            _ = self.set_vrr_enabled(True)
+        if self.hw_cursor_handle == 0:
+            _ = self.create_hw_cursor()
+        self.sync_hardware_cursor()
         return sc^
 
     def detach_vulkan(mut self, mut vk: VulkanGpu) -> Bool:
         """Take the screen back from a swapchain made by attach_vulkan: close it, let Vulkan
         release the display, and present CPU frames again at this window's KMS mode (for a
-        game switching to a CPU-drawn view). attach_vulkan may be called again later."""
+        game switching to a CPU-drawn view). While `session_paused` is True (VT switched away),
+        defers `start_cpu_present()` until DRM master resumes."""
         vk.close_swapchain()
         vk.release_display()
+        if self.session_paused:
+            self.for_vulkan = False
+            self.flip_pending = False
+            self.resize_pointer_space(self.mode.hdisplay, self.mode.vdisplay)
+            return False
         if self.drm_fd < 0:
             return False
         if len(self.fb_ids) == 2:
             return True
-        self.width = self.mode.hdisplay
-        self.height = self.mode.vdisplay
+        self.resize_pointer_space(self.mode.hdisplay, self.mode.vdisplay)
         self.for_vulkan = True  # start_cpu_present: make the buffers and set our mode
         return self.start_cpu_present()
+
+    def resize_pointer_space(mut self, width: Int, height: Int):
+        """The framebuffer becomes `width x height`: the pointer keeps its place on screen."""
+        self.cursor_x = kms_pointer_rescale(self.cursor_x, self.width, width)
+        self.cursor_y = kms_pointer_rescale(self.cursor_y, self.height, height)
+        self.width = width
+        self.height = height
+        self.pointer_rebased = True
+
+    def apply_relative_motion(mut self, dx: Float32, dy: Float32):
+        """Relative evdev motion: accumulated for a locked pointer's delta, and moves the
+        framebuffer-pixel cursor (clamped to the framebuffer) for an unlocked one."""
+        self.pending_rel_x += dx
+        self.pending_rel_y += dy
+        self.cursor_x = kms_pointer_axis(self.cursor_x, dx, self.width)
+        self.cursor_y = kms_pointer_axis(self.cursor_y, dy, self.height)
+        self.pending_moved = True
 
     def set_title(mut self, title: String):
         """No window title on a bare display."""
@@ -1079,13 +1583,646 @@ struct KmsWindow(WindowBackend):
             return (-1, 0)
         return (kget32(buf, 8), kget32(buf, 12))
 
-    def choose_output(mut self, fd: Int) -> Bool:
-        """The first connected connector with a mode, an encoder and a CRTC."""
+    def _read_prop_name(self, fd: Int, prop_id: Int) -> String:
+        """Queries a DRM property name via `DRM_IOCTL_MODE_GETPROPERTY`."""
+        var prop = List[UInt8](length=DRM_GET_PROP_BYTES, fill=0)
+        kput32(prop, 16, prop_id)
+        if not drm_ioctl(fd, drm_ioctl_get_property(), prop):
+            return ""
+        var chars = List[UInt8]()
+        for i in range(32):
+            var b = prop[24 + i]
+            if b == 0:
+                break
+            chars.append(b)
+        return String(unsafe_from_utf8=chars)
+
+    def _read_prop_blob(self, fd: Int, blob_id: Int) -> List[UInt8]:
+        """Reads a DRM property blob (e.g. connector `EDID`) via `DRM_IOCTL_MODE_GETPROPBLOB`."""
+        if blob_id <= 0:
+            return List[UInt8]()
+        var req = List[UInt8](length=DRM_GET_BLOB_BYTES, fill=0)
+        kput32(req, 0, blob_id)
+        if not drm_ioctl(fd, drm_ioctl_get_prop_blob(), req):
+            return List[UInt8]()
+        var length = kget32(req, 4)
+        if length <= 0 or length > 65536:
+            return List[UInt8]()
+        var data = List[UInt8](length=length, fill=0)
+        kput32(req, 0, blob_id)
+        kput32(req, 4, length)
+        kput64(req, 8, Int(data.unsafe_ptr()))
+        if not drm_ioctl(fd, drm_ioctl_get_prop_blob(), req):
+            return List[UInt8]()
+        return data^
+
+    def read_connector_edid_and_hdr_props(mut self, fd: Int, connector: Int) -> Bool:
+        """Reads connector properties via `DRM_IOCTL_MODE_GETCONNECTOR` + `GETPROPERTY` + `GETPROPBLOB`,
+        populating `self.edid_bytes`, `self.colorspace_prop_id`, `self.hdr_metadata_prop_id`, and `self.vrr_capable`."""
+        self.edid_bytes.clear()
+        self.colorspace_prop_id = 0
+        self.hdr_metadata_prop_id = 0
+        self.vrr_capable = False
+        if fd < 0 or connector <= 0:
+            return False
+        var buf = List[UInt8](length=DRM_CONNECTOR_BYTES, fill=0)
+        kput32(buf, 48, connector)
+        if not drm_ioctl(fd, drm_ioctl_get_connector(), buf):
+            return False
+        var count_props = kget32(buf, 36)
+        if count_props <= 0 or count_props > 256:
+            return False
+        var prop_buf = List[UInt8](length=count_props * 4, fill=0)
+        var value_buf = List[UInt8](length=count_props * 8, fill=0)
+        var call = List[UInt8](length=DRM_CONNECTOR_BYTES, fill=0)
+        kput64(call, 16, Int(prop_buf.unsafe_ptr()))
+        kput64(call, 24, Int(value_buf.unsafe_ptr()))
+        kput32(call, 36, count_props)
+        kput32(call, 48, connector)
+        if not drm_ioctl(fd, drm_ioctl_get_connector(), call):
+            _ = prop_buf^
+            _ = value_buf^
+            return False
+        var n_props = min(count_props, kget32(call, 36))
+        for i in range(n_props):
+            var pid = kget32(prop_buf, i * 4)
+            var pval = kget64(value_buf, i * 8)
+            var pname = self._read_prop_name(fd, pid)
+            if pname == "EDID" and pval > 0:
+                self.edid_bytes = self._read_prop_blob(fd, pval)
+            elif pname == "Colorspace":
+                self.colorspace_prop_id = pid
+            elif pname == "HDR_OUTPUT_METADATA":
+                self.hdr_metadata_prop_id = pid
+            elif pname == "vrr_capable":
+                self.vrr_capable = pval != 0
+        _ = prop_buf^
+        _ = value_buf^
+        return len(self.edid_bytes) >= 128
+
+    def set_hdr_output_metadata(
+        mut self,
+        eotf: UInt8 = DRM_EOTF_SMPTE_ST2084,
+        max_luminance_nits: Float32 = 1000.0,
+        min_luminance_nits: Float32 = 0.005,
+        max_cll_nits: Float32 = 1000.0,
+        max_fall_nits: Float32 = 400.0,
+        colorspace_value: Int = DRM_COLORSPACE_BT2020_RGB,
+    ) -> Bool:
+        """Uploads a DRM `HDR_OUTPUT_METADATA` property blob and sets `Colorspace` + `HDR_OUTPUT_METADATA` on the connector."""
+        if self.drm_fd < 0 or self.connector_id <= 0 or self.hdr_metadata_prop_id <= 0:
+            return False
+        var payload = pack_drm_hdr_output_metadata(
+            eotf=eotf,
+            max_luminance_nits=max_luminance_nits,
+            min_luminance_nits=min_luminance_nits,
+            max_cll_nits=max_cll_nits,
+            max_fall_nits=max_fall_nits,
+            bt2020_primaries=(colorspace_value == DRM_COLORSPACE_BT2020_RGB),
+        )
+        var create = List[UInt8](length=DRM_CREATE_BLOB_BYTES, fill=0)
+        kput64(create, 0, Int(payload.unsafe_ptr()))
+        kput32(create, 8, len(payload))
+        var created = drm_ioctl(self.drm_fd, drm_ioctl_create_prop_blob(), create)
+        _ = payload^
+        if not created:
+            return False
+        var new_blob = kget32(create, 12)
+        if new_blob <= 0:
+            return False
+        if self.colorspace_prop_id > 0:
+            var set_cs = List[UInt8](length=DRM_SET_PROP_BYTES, fill=0)
+            kput64(set_cs, 0, colorspace_value)
+            kput32(set_cs, 8, self.colorspace_prop_id)
+            kput32(set_cs, 12, self.connector_id)
+            _ = drm_ioctl(self.drm_fd, drm_ioctl_set_connector_property(), set_cs)
+        var set_hdr = List[UInt8](length=DRM_SET_PROP_BYTES, fill=0)
+        kput64(set_hdr, 0, new_blob)
+        kput32(set_hdr, 8, self.hdr_metadata_prop_id)
+        kput32(set_hdr, 12, self.connector_id)
+        var ok = drm_ioctl(self.drm_fd, drm_ioctl_set_connector_property(), set_hdr)
+        if ok:
+            if self.hdr_metadata_blob_id > 0:
+                var old_blob = List[UInt8](length=DRM_DESTROY_BLOB_BYTES, fill=0)
+                kput32(old_blob, 0, self.hdr_metadata_blob_id)
+                _ = drm_ioctl(self.drm_fd, drm_ioctl_destroy_prop_blob(), old_blob)
+            self.hdr_metadata_blob_id = new_blob
+            return True
+        var drop_blob = List[UInt8](length=DRM_DESTROY_BLOB_BYTES, fill=0)
+        kput32(drop_blob, 0, new_blob)
+        _ = drm_ioctl(self.drm_fd, drm_ioctl_destroy_prop_blob(), drop_blob)
+        return False
+
+    def enable_atomic_modeset(mut self) -> Bool:
+        """Enables DRM universal planes + atomic modesetting client capabilities on `self.drm_fd`
+        and discovers primary/cursor planes and atomic property IDs."""
+        if self.drm_fd < 0 or self.session_paused:
+            return False
+        var planes = pack_drm_set_client_cap(DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1)
+        _ = drm_ioctl(self.drm_fd, drm_ioctl_set_client_cap(), planes)
+        var atomic = pack_drm_set_client_cap(DRM_CLIENT_CAP_ATOMIC, 1)
+        var ok = drm_ioctl(self.drm_fd, drm_ioctl_set_client_cap(), atomic)
+        self.atomic_enabled = ok
+        if ok:
+            _ = self.discover_atomic_planes()
+        return ok
+
+    def has_atomic_primary_plane(self) -> Bool:
+        return (
+            self.primary_plane_id > 0
+            and self.prop_plane_fb_id > 0
+            and self.prop_plane_crtc_id > 0
+            and self.prop_plane_src_x > 0
+            and self.prop_plane_src_y > 0
+            and self.prop_plane_src_w > 0
+            and self.prop_plane_src_h > 0
+            and self.prop_plane_crtc_x > 0
+            and self.prop_plane_crtc_y > 0
+            and self.prop_plane_crtc_w > 0
+            and self.prop_plane_crtc_h > 0
+        )
+
+    def discover_atomic_planes(mut self) -> Bool:
+        """Discovers primary & cursor planes via `DRM_IOCTL_MODE_GETPLANERESOURCES` / `GETPLANE`
+        and resolves plane (`FB_ID`, `CRTC_ID`, `SRC_*`, `CRTC_*`), CRTC (`ACTIVE`, `MODE_ID`,
+        `VRR_ENABLED`), and connector (`CRTC_ID`) atomic property IDs."""
+        self.primary_plane_id = 0
+        self.cursor_plane_id = 0
+        self.prop_plane_fb_id = 0
+        self.prop_plane_crtc_id = 0
+        self.prop_plane_src_x = 0
+        self.prop_plane_src_y = 0
+        self.prop_plane_src_w = 0
+        self.prop_plane_src_h = 0
+        self.prop_plane_crtc_x = 0
+        self.prop_plane_crtc_y = 0
+        self.prop_plane_crtc_w = 0
+        self.prop_plane_crtc_h = 0
+        self.prop_crtc_active = 0
+        self.prop_crtc_mode_id = 0
+        self.prop_conn_crtc_id = 0
+        if self.drm_fd < 0 or self.crtc_id <= 0:
+            return False
+
+        # 1. Discover CRTC properties (`ACTIVE`, `MODE_ID`, `VRR_ENABLED`)
+        var crtc_probe = List[UInt8](length=DRM_OBJ_GETPROPS_BYTES, fill=0)
+        kput32(crtc_probe, 20, self.crtc_id)
+        kput32(crtc_probe, 24, DRM_MODE_OBJECT_CRTC)
+        if drm_ioctl(self.drm_fd, drm_ioctl_obj_get_properties(), crtc_probe):
+            var cnt = kget32(crtc_probe, 16)
+            if cnt > 0 and cnt <= 256:
+                var props = List[UInt8](length=cnt * 4, fill=0)
+                var vals = List[UInt8](length=cnt * 8, fill=0)
+                var req = List[UInt8](length=DRM_OBJ_GETPROPS_BYTES, fill=0)
+                kput64(req, 0, Int(props.unsafe_ptr()))
+                kput64(req, 8, Int(vals.unsafe_ptr()))
+                kput32(req, 16, cnt)
+                kput32(req, 20, self.crtc_id)
+                kput32(req, 24, DRM_MODE_OBJECT_CRTC)
+                if drm_ioctl(self.drm_fd, drm_ioctl_obj_get_properties(), req):
+                    var n = min(cnt, kget32(req, 16))
+                    for i in range(n):
+                        var pid = kget32(props, i * 4)
+                        var pname = self._read_prop_name(self.drm_fd, pid)
+                        if pname == "ACTIVE":
+                            self.prop_crtc_active = pid
+                        elif pname == "MODE_ID":
+                            self.prop_crtc_mode_id = pid
+                        elif pname == "VRR_ENABLED":
+                            self.vrr_prop_id = pid
+                            self.vrr_enabled = kget64(vals, i * 8) != 0
+                _ = props^
+                _ = vals^
+
+        # 2. Discover Connector `CRTC_ID` property
+        if self.connector_id > 0:
+            var conn_probe = List[UInt8](length=DRM_OBJ_GETPROPS_BYTES, fill=0)
+            kput32(conn_probe, 20, self.connector_id)
+            kput32(conn_probe, 24, DRM_MODE_OBJECT_CONNECTOR)
+            if drm_ioctl(self.drm_fd, drm_ioctl_obj_get_properties(), conn_probe):
+                var cnt = kget32(conn_probe, 16)
+                if cnt > 0 and cnt <= 256:
+                    var props = List[UInt8](length=cnt * 4, fill=0)
+                    var vals = List[UInt8](length=cnt * 8, fill=0)
+                    var req = List[UInt8](length=DRM_OBJ_GETPROPS_BYTES, fill=0)
+                    kput64(req, 0, Int(props.unsafe_ptr()))
+                    kput64(req, 8, Int(vals.unsafe_ptr()))
+                    kput32(req, 16, cnt)
+                    kput32(req, 20, self.connector_id)
+                    kput32(req, 24, DRM_MODE_OBJECT_CONNECTOR)
+                    if drm_ioctl(self.drm_fd, drm_ioctl_obj_get_properties(), req):
+                        var n = min(cnt, kget32(req, 16))
+                        for i in range(n):
+                            var pid = kget32(props, i * 4)
+                            if self._read_prop_name(self.drm_fd, pid) == "CRTC_ID":
+                                self.prop_conn_crtc_id = pid
+                                break
+                    _ = props^
+                    _ = vals^
+
+        # 3. Enumerate planes via `DRM_IOCTL_MODE_GETPLANERESOURCES`
+        var pres = pack_drm_get_plane_res(0, 0)
+        if not drm_ioctl(self.drm_fd, drm_ioctl_get_plane_resources(), pres):
+            return False
+        var n_planes = kget32(pres, 8)
+        if n_planes <= 0 or n_planes > 256:
+            return False
+        var plane_ids_buf = List[UInt8](length=n_planes * 4, fill=0)
+        var pres2 = pack_drm_get_plane_res(Int(plane_ids_buf.unsafe_ptr()), n_planes)
+        if not drm_ioctl(self.drm_fd, drm_ioctl_get_plane_resources(), pres2):
+            _ = plane_ids_buf^
+            return False
+        var actual_planes = min(n_planes, kget32(pres2, 8))
+        var crtc_mask = (1 << self.crtc_index) if (self.crtc_index >= 0 and self.crtc_index < 32) else 0
+
+        for idx in range(actual_planes):
+            var plane_id = kget32(plane_ids_buf, idx * 4)
+            if plane_id <= 0:
+                continue
+            var pinfo = pack_drm_get_plane(plane_id)
+            if not drm_ioctl(self.drm_fd, drm_ioctl_get_plane(), pinfo):
+                continue
+            var possible_crtcs = kget32(pinfo, 12)
+            if crtc_mask != 0 and (possible_crtcs & crtc_mask) == 0:
+                continue
+
+            var pprobe = List[UInt8](length=DRM_OBJ_GETPROPS_BYTES, fill=0)
+            kput32(pprobe, 20, plane_id)
+            kput32(pprobe, 24, DRM_MODE_OBJECT_PLANE)
+            if not drm_ioctl(self.drm_fd, drm_ioctl_obj_get_properties(), pprobe):
+                continue
+            var pcnt = kget32(pprobe, 16)
+            if pcnt <= 0 or pcnt > 256:
+                continue
+            var pprops = List[UInt8](length=pcnt * 4, fill=0)
+            var pvals = List[UInt8](length=pcnt * 8, fill=0)
+            var preq = List[UInt8](length=DRM_OBJ_GETPROPS_BYTES, fill=0)
+            kput64(preq, 0, Int(pprops.unsafe_ptr()))
+            kput64(preq, 8, Int(pvals.unsafe_ptr()))
+            kput32(preq, 16, pcnt)
+            kput32(preq, 20, plane_id)
+            kput32(preq, 24, DRM_MODE_OBJECT_PLANE)
+            if drm_ioctl(self.drm_fd, drm_ioctl_obj_get_properties(), preq):
+                var pn = min(pcnt, kget32(preq, 16))
+                var ptype = -1
+                var p_fb = 0
+                var p_crtc = 0
+                var p_sx = 0
+                var p_sy = 0
+                var p_sw = 0
+                var p_sh = 0
+                var p_cx = 0
+                var p_cy = 0
+                var p_cw = 0
+                var p_ch = 0
+                for j in range(pn):
+                    var pid = kget32(pprops, j * 4)
+                    var pval = kget64(pvals, j * 8)
+                    var pname = self._read_prop_name(self.drm_fd, pid)
+                    if pname == "type":
+                        ptype = pval
+                    elif pname == "FB_ID":
+                        p_fb = pid
+                    elif pname == "CRTC_ID":
+                        p_crtc = pid
+                    elif pname == "SRC_X":
+                        p_sx = pid
+                    elif pname == "SRC_Y":
+                        p_sy = pid
+                    elif pname == "SRC_W":
+                        p_sw = pid
+                    elif pname == "SRC_H":
+                        p_sh = pid
+                    elif pname == "CRTC_X":
+                        p_cx = pid
+                    elif pname == "CRTC_Y":
+                        p_cy = pid
+                    elif pname == "CRTC_W":
+                        p_cw = pid
+                    elif pname == "CRTC_H":
+                        p_ch = pid
+                if ptype == DRM_PLANE_TYPE_PRIMARY and self.primary_plane_id == 0:
+                    self.primary_plane_id = plane_id
+                    self.prop_plane_fb_id = p_fb
+                    self.prop_plane_crtc_id = p_crtc
+                    self.prop_plane_src_x = p_sx
+                    self.prop_plane_src_y = p_sy
+                    self.prop_plane_src_w = p_sw
+                    self.prop_plane_src_h = p_sh
+                    self.prop_plane_crtc_x = p_cx
+                    self.prop_plane_crtc_y = p_cy
+                    self.prop_plane_crtc_w = p_cw
+                    self.prop_plane_crtc_h = p_ch
+                elif ptype == DRM_PLANE_TYPE_CURSOR and self.cursor_plane_id == 0:
+                    self.cursor_plane_id = plane_id
+            _ = pprops^
+            _ = pvals^
+        _ = plane_ids_buf^
+        return self.has_atomic_primary_plane()
+
+    def _ensure_mode_blob(mut self) -> Int:
+        if self.mode_blob_id > 0:
+            return self.mode_blob_id
+        if self.drm_fd < 0 or len(self.mode.raw) != DRM_MODEINFO_BYTES:
+            return 0
+        var create = List[UInt8](length=DRM_CREATE_BLOB_BYTES, fill=0)
+        kput64(create, 0, Int(self.mode.raw.unsafe_ptr()))
+        kput32(create, 8, DRM_MODEINFO_BYTES)
+        if not drm_ioctl(self.drm_fd, drm_ioctl_create_prop_blob(), create):
+            return 0
+        self.mode_blob_id = kget32(create, 12)
+        return self.mode_blob_id
+
+    def atomic_commit_fb(
+        mut self,
+        fb_id: Int,
+        allow_modeset: Bool = False,
+        request_flip_event: Bool = True,
+        user_data: Int = 0,
+    ) -> Bool:
+        """Executes a `DRM_IOCTL_MODE_ATOMIC` commit binding `fb_id` to `self.primary_plane_id`
+        (`FB_ID`, `CRTC_ID`, `SRC_*`, `CRTC_*`) with `DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_PAGE_FLIP_EVENT`
+        (or `DRM_MODE_ATOMIC_ALLOW_MODESET` during initial modeset)."""
+        if self.drm_fd < 0 or self.session_paused or fb_id <= 0 or not self.has_atomic_primary_plane():
+            return False
+        var objs = List[UInt32](capacity=3)
+        var counts = List[UInt32](capacity=3)
+        var props = List[UInt32](capacity=14)
+        var vals = List[UInt64](capacity=14)
+        var flags: Int
+        if allow_modeset:
+            flags = DRM_MODE_ATOMIC_ALLOW_MODESET
+            if self.prop_conn_crtc_id > 0 and self.connector_id > 0:
+                objs.append(UInt32(self.connector_id))
+                counts.append(UInt32(1))
+                props.append(UInt32(self.prop_conn_crtc_id))
+                vals.append(UInt64(self.crtc_id))
+            var mblob = self._ensure_mode_blob()
+            if self.prop_crtc_active > 0 and self.prop_crtc_mode_id > 0 and mblob > 0:
+                objs.append(UInt32(self.crtc_id))
+                counts.append(UInt32(2))
+                props.append(UInt32(self.prop_crtc_active))
+                vals.append(UInt64(1))
+                props.append(UInt32(self.prop_crtc_mode_id))
+                vals.append(UInt64(mblob))
+        else:
+            flags = DRM_MODE_ATOMIC_NONBLOCK
+            if request_flip_event:
+                flags |= DRM_MODE_PAGE_FLIP_EVENT
+
+        objs.append(UInt32(self.primary_plane_id))
+        counts.append(UInt32(10))
+        props.append(UInt32(self.prop_plane_fb_id));   vals.append(UInt64(fb_id))
+        props.append(UInt32(self.prop_plane_crtc_id)); vals.append(UInt64(self.crtc_id))
+        props.append(UInt32(self.prop_plane_src_x));   vals.append(UInt64(0))
+        props.append(UInt32(self.prop_plane_src_y));   vals.append(UInt64(0))
+        props.append(UInt32(self.prop_plane_src_w));   vals.append(UInt64(self.width) << UInt64(16))
+        props.append(UInt32(self.prop_plane_src_h));   vals.append(UInt64(self.height) << UInt64(16))
+        props.append(UInt32(self.prop_plane_crtc_x));  vals.append(UInt64(0))
+        props.append(UInt32(self.prop_plane_crtc_y));  vals.append(UInt64(0))
+        props.append(UInt32(self.prop_plane_crtc_w));  vals.append(UInt64(self.width))
+        props.append(UInt32(self.prop_plane_crtc_h));  vals.append(UInt64(self.height))
+
+        var req = pack_drm_atomic_req(
+            flags,
+            len(objs),
+            Int(objs.unsafe_ptr()),
+            Int(counts.unsafe_ptr()),
+            Int(props.unsafe_ptr()),
+            Int(vals.unsafe_ptr()),
+            user_data,
+        )
+        var ok = drm_ioctl(self.drm_fd, drm_ioctl_mode_atomic(), req)
+        _ = objs^
+        _ = counts^
+        _ = props^
+        _ = vals^
+        if ok:
+            self.atomic_flips += 1
+        return ok
+
+    def query_crtc_vrr_prop(mut self) -> Int:
+        """Discovers the CRTC `VRR_ENABLED` property ID via `DRM_IOCTL_MODE_OBJ_GETPROPERTIES`."""
+        if self.drm_fd < 0 or self.crtc_id <= 0:
+            return self.vrr_prop_id
+        var probe = List[UInt8](length=DRM_OBJ_GETPROPS_BYTES, fill=0)
+        kput32(probe, 20, self.crtc_id)
+        kput32(probe, 24, DRM_MODE_OBJECT_CRTC)
+        if not drm_ioctl(self.drm_fd, drm_ioctl_obj_get_properties(), probe):
+            return self.vrr_prop_id
+        var count = kget32(probe, 16)
+        if count <= 0 or count > 256:
+            return self.vrr_prop_id
+        var props = List[UInt8](length=count * 4, fill=0)
+        var vals = List[UInt8](length=count * 8, fill=0)
+        var req = List[UInt8](length=DRM_OBJ_GETPROPS_BYTES, fill=0)
+        kput64(req, 0, Int(props.unsafe_ptr()))
+        kput64(req, 8, Int(vals.unsafe_ptr()))
+        kput32(req, 16, count)
+        kput32(req, 20, self.crtc_id)
+        kput32(req, 24, DRM_MODE_OBJECT_CRTC)
+        if drm_ioctl(self.drm_fd, drm_ioctl_obj_get_properties(), req):
+            var n = min(count, kget32(req, 16))
+            for i in range(n):
+                var pid = kget32(props, i * 4)
+                if self._read_prop_name(self.drm_fd, pid) == "VRR_ENABLED":
+                    self.vrr_prop_id = pid
+                    self.vrr_enabled = kget64(vals, i * 8) != 0
+                    break
+        _ = props^
+        _ = vals^
+        return self.vrr_prop_id
+
+    def atomic_commit_property(
+        mut self,
+        obj_id: Int,
+        prop_id: Int,
+        value: Int,
+        flags: Int = DRM_MODE_ATOMIC_NONBLOCK,
+    ) -> Bool:
+        """Commits a single DRM atomic property update via `DRM_IOCTL_MODE_ATOMIC` (or falls back to `OBJ_SETPROPERTY`)."""
+        if self.drm_fd < 0 or self.session_paused or obj_id <= 0 or prop_id <= 0:
+            return False
+        if self.atomic_enabled:
+            var objs = List[UInt32](length=1, fill=UInt32(obj_id))
+            var counts = List[UInt32](length=1, fill=UInt32(1))
+            var props = List[UInt32](length=1, fill=UInt32(prop_id))
+            var vals = List[UInt64](length=1, fill=UInt64(value))
+            var req = pack_drm_atomic_req(
+                flags,
+                1,
+                Int(objs.unsafe_ptr()),
+                Int(counts.unsafe_ptr()),
+                Int(props.unsafe_ptr()),
+                Int(vals.unsafe_ptr()),
+            )
+            var ok = drm_ioctl(self.drm_fd, drm_ioctl_mode_atomic(), req)
+            _ = objs^
+            _ = counts^
+            _ = props^
+            _ = vals^
+            return ok
+        var legacy = List[UInt8](length=DRM_OBJ_SETPROP_BYTES, fill=0)
+        kput64(legacy, 0, value)
+        kput32(legacy, 8, prop_id)
+        kput32(legacy, 12, obj_id)
+        kput32(legacy, 16, DRM_MODE_OBJECT_CRTC)
+        return drm_ioctl(self.drm_fd, drm_ioctl_obj_set_property(), legacy)
+
+    def set_vrr_enabled(mut self, enabled: Bool) -> Bool:
+        """Toggles Variable Refresh Rate (`VRR_ENABLED`) on the active CRTC via atomic/object property ioctl."""
+        if not self.vrr_capable and enabled:
+            return False
+        if self.drm_fd < 0 or self.session_paused or self.crtc_id <= 0:
+            return False
+        if self.vrr_prop_id <= 0:
+            _ = self.query_crtc_vrr_prop()
+        if self.vrr_prop_id <= 0:
+            return False
+        var ok = self.atomic_commit_property(
+            self.crtc_id, self.vrr_prop_id, 1 if enabled else 0, DRM_MODE_ATOMIC_ALLOW_MODESET
+        )
+        if ok:
+            self.vrr_enabled = enabled
+        return ok
+
+    def set_hardware_cursor(
+        mut self,
+        bo_handle: Int,
+        width: Int,
+        height: Int,
+        x: Int,
+        y: Int,
+        hot_x: Int = 0,
+        hot_y: Int = 0,
+        move_only: Bool = False,
+    ) -> Bool:
+        """Sets or moves the DRM hardware cursor plane via `DRM_IOCTL_MODE_CURSOR2` (with hotspot support)."""
+        if self.drm_fd < 0 or self.session_paused or self.crtc_id <= 0:
+            return False
+        var flags = DRM_MODE_CURSOR_MOVE if move_only else (DRM_MODE_CURSOR_BO | DRM_MODE_CURSOR_MOVE)
+        var req = pack_drm_mode_cursor2(flags, self.crtc_id, x, y, width, height, bo_handle, hot_x, hot_y)
+        var ok = drm_ioctl(self.drm_fd, drm_ioctl_mode_cursor2(), req)
+        if ok:
+            if not move_only:
+                self.hw_cursor_handle = bo_handle
+                self.hw_cursor_w = width
+                self.hw_cursor_h = height
+            self.hw_cursor_active = bo_handle != 0
+            self.hw_cursor_shown = bo_handle != 0
+            if bo_handle != 0:
+                self.hw_cursor_last_x = x
+                self.hw_cursor_last_y = y
+        return ok
+
+    def create_hw_cursor(mut self) -> Bool:
+        """Allocates a 64x64 ARGB8888 dumb BO, rasterizes an arrow pointer, and binds it via `set_hardware_cursor`."""
+        if self.drm_fd < 0 or self.session_paused or self.crtc_id <= 0:
+            return False
+        if self.hw_cursor_handle != 0:
+            return True
+        var create = List[UInt8](length=DRM_CREATE_DUMB_BYTES, fill=0)
+        kput32(create, 0, HW_CURSOR_DIM)
+        kput32(create, 4, HW_CURSOR_DIM)
+        kput32(create, 8, 32)
+        if not drm_ioctl(self.drm_fd, drm_ioctl_create_dumb(), create):
+            return False
+        var handle = kget32(create, 16)
+        var pitch = kget32(create, 20)
+        var size = kget64(create, 24)
+        var map_req = List[UInt8](length=DRM_MAP_DUMB_BYTES, fill=0)
+        kput32(map_req, 0, handle)
+        if not drm_ioctl(self.drm_fd, drm_ioctl_map_dumb(), map_req):
+            var drop = List[UInt8](length=4, fill=0)
+            kput32(drop, 0, handle)
+            _ = drm_ioctl(self.drm_fd, drm_ioctl_destroy_dumb(), drop)
+            return False
+        var addr = external_call["mmap", Int](Int(0), size, Int32(3), Int32(1), Int32(self.drm_fd), kget64(map_req, 8))
+        if addr == -1 or addr == 0:
+            var drop = List[UInt8](length=4, fill=0)
+            kput32(drop, 0, handle)
+            _ = drm_ioctl(self.drm_fd, drm_ioctl_destroy_dumb(), drop)
+            return False
+        _ = external_call["memset", Int](addr, Int32(0), size)
+        # Rasterize a crisp 20px premultiplied ARGB8888 arrow with dark outline (hotspot 0, 0).
+        var arrow_h = 20
+        for dy in range(arrow_h):
+            var span = (dy * 2) // 3 + 1
+            for dx in range(span):
+                if dx >= HW_CURSOR_DIM or dy >= HW_CURSOR_DIM:
+                    continue
+                var edge = dx == 0 or dx == span - 1 or dy == arrow_h - 1
+                var px = UInt32(0xFF101010) if edge else UInt32(0xFFF2F5F8)
+                Pointer[UInt32, origin=MutAnyOrigin](unsafe_from_address=addr + dy * pitch + dx * 4)[unsafe_offset=0] = px
+        self.hw_cursor_handle = handle
+        self.hw_cursor_map = addr
+        self.hw_cursor_size = size
+        self.hw_cursor_pitch = pitch
+        self.hw_cursor_w = HW_CURSOR_DIM
+        self.hw_cursor_h = HW_CURSOR_DIM
+        var want_show = not self.pointer_locked and self.cursor_visible
+        if want_show:
+            var ok = self.set_hardware_cursor(
+                handle, HW_CURSOR_DIM, HW_CURSOR_DIM, Int(self.cursor_x), Int(self.cursor_y), 0, 0, False
+            )
+            if not ok:
+                self.destroy_hw_cursor()
+                return False
+        return True
+
+    def sync_hardware_cursor(mut self):
+        """Synchronizes DRM hardware cursor plane visibility and position (works in both CPU KMS and KMS-Vulkan)."""
+        if self.drm_fd < 0 or self.session_paused or self.crtc_id <= 0 or self.hw_cursor_handle == 0:
+            return
+        var want_show = not self.pointer_locked and self.cursor_visible
+        if not want_show:
+            if self.hw_cursor_shown:
+                _ = self.set_hardware_cursor(0, 0, 0, 0, 0, 0, 0, False)
+                self.hw_cursor_shown = False
+                self.hw_cursor_active = False
+            return
+        var ix = Int(self.cursor_x)
+        var iy = Int(self.cursor_y)
+        if not self.hw_cursor_shown:
+            _ = self.set_hardware_cursor(
+                self.hw_cursor_handle, self.hw_cursor_w, self.hw_cursor_h, ix, iy, 0, 0, False
+            )
+        elif ix != self.hw_cursor_last_x or iy != self.hw_cursor_last_y:
+            _ = self.set_hardware_cursor(
+                self.hw_cursor_handle, self.hw_cursor_w, self.hw_cursor_h, ix, iy, 0, 0, True
+            )
+
+    def destroy_hw_cursor(mut self):
+        """Hides and frees the 64x64 ARGB8888 hardware cursor dumb BO."""
+        if self.drm_fd >= 0 and self.crtc_id > 0 and self.hw_cursor_shown:
+            _ = self.set_hardware_cursor(0, 0, 0, 0, 0, 0, 0, False)
+        if self.hw_cursor_map != 0 and self.hw_cursor_size > 0:
+            _ = external_call["munmap", Int32](self.hw_cursor_map, self.hw_cursor_size)
+        if self.drm_fd >= 0 and self.hw_cursor_handle != 0:
+            var drop = List[UInt8](length=4, fill=0)
+            kput32(drop, 0, self.hw_cursor_handle)
+            _ = drm_ioctl(self.drm_fd, drm_ioctl_destroy_dumb(), drop)
+        self.hw_cursor_handle = 0
+        self.hw_cursor_map = 0
+        self.hw_cursor_size = 0
+        self.hw_cursor_pitch = 0
+        self.hw_cursor_w = 0
+        self.hw_cursor_h = 0
+        self.hw_cursor_active = False
+        self.hw_cursor_shown = False
+        self.hw_cursor_last_x = -1
+        self.hw_cursor_last_y = -1
+
+    def list_connected_outputs(self, fd: Int) -> List[KmsOutputInfo]:
+        """Enumerates all connected DRM/KMS connectors that have a valid mode and usable CRTC."""
+        var results = List[KmsOutputInfo]()
+        if fd < 0:
+            return results^
         var crtcs = List[Int]()
         var connectors = List[Int]()
         if not self.get_resources(fd, crtcs, connectors):
-            self.last_error = "no KMS resources (is modesetting enabled for this driver?)"
-            return False
+            return results^
+        var override = env_value("FLINT_KMS_MODE")  # e.g. 1280x720
         for connector in connectors:
             var modes = List[KmsMode]()
             var encoders = List[Int]()
@@ -1093,16 +2230,14 @@ struct KmsWindow(WindowBackend):
             if state[0] != DRM_MODE_CONNECTED or len(modes) == 0:
                 continue
             var chosen = pick_mode(modes)
-            var override = env_value("FLINT_KMS_MODE")  # e.g. 1280x720
             if override.byte_length() > 0:
                 var matched = -1
                 for index in range(len(modes)):
                     if String(modes[index].hdisplay) + "x" + String(modes[index].vdisplay) == override:
                         if matched < 0 or modes[index].refresh_hz() > modes[matched].refresh_hz() + 0.5:
-                            matched = index  # the fastest refresh at that size, not the first listed
+                            matched = index
                 if matched >= 0:
                     chosen = matched
-            # The encoder and CRTC already lit, then any free pairing.
             var crtc = 0
             var encoder = 0
             if state[1] != 0:
@@ -1122,15 +2257,63 @@ struct KmsWindow(WindowBackend):
                         break
             if crtc == 0:
                 continue
-            self.connector_id = connector
-            self.encoder_id = encoder
-            self.crtc_id = crtc
-            self.mode = modes[chosen].copy()
-            self.width = self.mode.hdisplay
-            self.height = self.mode.vdisplay
-            return True
-        self.last_error = "no connected display with a usable CRTC"
-        return False
+            var cidx = -1
+            for ci in range(len(crtcs)):
+                if crtcs[ci] == crtc:
+                    cidx = ci
+                    break
+            var m = modes[chosen].copy()
+            results.append(
+                KmsOutputInfo(
+                    connector,
+                    encoder,
+                    crtc,
+                    cidx,
+                    m.hdisplay,
+                    m.vdisplay,
+                    Float32(m.refresh_hz()),
+                    m^,
+                )
+            )
+        return results^
+
+    def list_connected_outputs(self) -> List[KmsOutputInfo]:
+        """Enumerates all connected outputs on the currently opened `drm_fd`."""
+        return self.list_connected_outputs(self.drm_fd)
+
+    def choose_output(mut self, fd: Int, preferred_index: Int = 0) -> Bool:
+        """Selects the `preferred_index`-th connected connector (or `FLINT_KMS_OUTPUT` env override),
+        falling back to the first connected display with a usable CRTC."""
+        var outputs = self.list_connected_outputs(fd)
+        if len(outputs) == 0:
+            self.last_error = "no connected display with a usable CRTC"
+            return False
+        var idx = preferred_index
+        if idx == 0:
+            var env_idx = env_value("FLINT_KMS_OUTPUT")
+            if env_idx.byte_length() > 0:
+                var parsed = 0
+                var ok = True
+                var eb = env_idx.as_bytes()
+                for i in range(len(eb)):
+                    if eb[i] >= 48 and eb[i] <= 57:
+                        parsed = parsed * 10 + Int(eb[i] - 48)
+                    else:
+                        ok = False
+                        break
+                if ok:
+                    idx = parsed
+        if idx < 0 or idx >= len(outputs):
+            idx = 0
+        self.connector_id = outputs[idx].connector_id
+        self.encoder_id = outputs[idx].encoder_id
+        self.crtc_id = outputs[idx].crtc_id
+        self.crtc_index = outputs[idx].crtc_index
+        self.mode = outputs[idx].mode.copy()
+        self.width = self.mode.hdisplay
+        self.height = self.mode.vdisplay
+        _ = self.read_connector_edid_and_hdr_props(fd, self.connector_id)
+        return True
 
     # -- buffers --------------------------------------------------------------
 
@@ -1188,6 +2371,9 @@ struct KmsWindow(WindowBackend):
         self.handles.clear()
 
     def set_crtc(mut self, buffer: Int) -> Bool:
+        if self.atomic_enabled and self.has_atomic_primary_plane():
+            if self.atomic_commit_fb(self.fb_ids[buffer], allow_modeset=True, request_flip_event=False):
+                return True
         var connectors = List[UInt8](length=4, fill=0)
         kput32(connectors, 0, self.connector_id)
         var crtc = List[UInt8](length=DRM_CRTC_BYTES, fill=0)
@@ -1223,23 +2409,32 @@ struct KmsWindow(WindowBackend):
     # -- console --------------------------------------------------------------
 
     def save_console(mut self):
-        """Remember the VT's display mode, keyboard mode and termios before anything changes them."""
+        """Remember the VT's display mode, keyboard mode, VT mode, and termios before anything changes them."""
         self.tty_fd = open_controlling_vt()
         rstore(R_TTY_FD, self.tty_fd)
         if self.tty_fd < 0:
             return
         rstore(R_OLD_KD_MODE, ioctl_read_int(self.tty_fd, KDGETMODE))
         rstore(R_OLD_KB_MODE, ioctl_read_int(self.tty_fd, KDGKBMODE))
+        var vtm = List[UInt8](length=VT_MODE_BYTES, fill=0)
+        if drm_ioctl(self.tty_fd, VT_GETMODE, vtm):
+            for index in range(VT_MODE_BYTES):
+                rstore_byte(R_SAVED_VT_MODE + index, vtm[index])
+            rstore(R_VT_MODE_SAVED, 1)
         var termios = List[UInt8](length=TERMIOS_BYTES, fill=0)
         if drm_ioctl(self.tty_fd, TCGETS, termios):
             for index in range(TERMIOS_BYTES):
                 rstore_byte(R_SAVED_TERMIOS + index, termios[index])
             rstore(R_TERMIOS_SAVED, 1)
+        rstore(R_VT_RELEASE_REQ, 0)
+        rstore(R_VT_ACQUIRE_REQ, 0)
         rstore(R_ACTIVE, 1)
 
     def claim_console(mut self):
         """KD_GRAPHICS so the text console stops drawing; raw key codes from the VT unless
-        the keyboard comes from evdev (always the case under logind, which turns it off)."""
+        the keyboard comes from evdev (always the case under logind, which turns it off).
+        When running without logind, installs `VT_SETMODE` (`VT_PROCESS`) with `SIGUSR1`/`SIGUSR2`
+        so Ctrl+Alt+Fn VT switches drop/re-acquire DRM master cleanly via `VT_RELDISP`."""
         if self.tty_fd < 0:
             return
         var termios = List[UInt8](length=TERMIOS_BYTES, fill=0)
@@ -1262,7 +2457,78 @@ struct KmsWindow(WindowBackend):
         elif not self.using_logind:
             # evdev keyboards are readable: keep the VT from also turning them into text.
             _ = ioctl_value(self.tty_fd, KDSKBMODE, 0x04)  # K_OFF
+        if not self.using_logind:
+            var action = List[Int](length=19, fill=0)
+            Pointer[KmsSignalHandler, origin=MutAnyOrigin](unsafe_from_address=Int(action.unsafe_ptr()))[unsafe_offset=0] = kms_on_vt_signal
+            action[17] = SA_SIGINFO | SA_ONSTACK
+            var sig1_ok = set_signal_action(Int32(KMS_SIGUSR1), Int(action.unsafe_ptr()), Int(0)) == 0
+            var sig2_ok = set_signal_action(Int32(KMS_SIGUSR2), Int(action.unsafe_ptr()), Int(0)) == 0
+            _ = action^
+            if sig1_ok and sig2_ok:
+                var vtm = pack_vt_mode(VT_PROCESS, KMS_SIGUSR1, KMS_SIGUSR2)
+                if drm_ioctl(self.tty_fd, VT_SETMODE, vtm):
+                    self.vt_process_active = True
         _ = ioctl_value(self.tty_fd, KDSETMODE, KD_GRAPHICS)
+
+    def _pause_session_devices(mut self):
+        """Symmetrically hides HW cursor, pauses evdev devices, and drops DRM master on VT pause."""
+        if self.hw_cursor_shown:
+            if self.drm_fd >= 0:
+                _ = self.set_hardware_cursor(0, 0, 0, 0, 0, 0, 0, False)
+            self.hw_cursor_shown = False
+            self.hw_cursor_active = False
+        if self.drm_fd >= 0:
+            _ = ioctl_value(self.drm_fd, DRM_IOCTL_DROP_MASTER, 0)
+        if not self.session_paused:
+            self.vt_switch_count += 1
+        self.session_paused = True
+        self.focused = False
+        self.flip_pending = False
+        if not self.evdev_paused:
+            if len(self.evdev_majors) == 0:
+                self.evdev.close()
+            else:
+                for i in range(min(len(self.evdev_majors), len(self.evdev_minors))):
+                    _ = self.evdev.pause_device(self.evdev_majors[i], self.evdev_minors[i])
+            self.evdev_paused = True
+
+    def _resume_session_devices(mut self):
+        """Symmetrically re-acquires DRM master, resumes evdev, restores VRR, modeset & HW cursor on VT resume."""
+        if self.drm_fd >= 0:
+            _ = ioctl_value(self.drm_fd, DRM_IOCTL_SET_MASTER, 0)
+        self.session_paused = False
+        self.focused = True
+        if self.evdev_paused:
+            self.evdev_paused = False
+            if len(self.evdev_majors) == 0 and not self.using_logind:
+                _ = self.evdev.discover_initial()
+        if self.vrr_capable and self.vrr_enabled:
+            _ = self.set_vrr_enabled(True)
+        if not self.for_vulkan and self.drm_fd >= 0:
+            if len(self.fb_ids) == 2:
+                _ = self.set_crtc(self.front)
+            elif self.crtc_id > 0 and self.connector_id > 0:
+                _ = self.start_cpu_present()
+        self.sync_hardware_cursor()
+
+    def handle_vt_signals(mut self):
+        """Processes pending `VT_PROCESS` release (`SIGUSR1`) and acquire (`SIGUSR2`) VT switches."""
+        if self.using_logind or not rescue_ready():
+            return
+        if rload(R_VT_RELEASE_REQ) != 0:
+            rstore(R_VT_RELEASE_REQ, 0)
+            self._pause_session_devices()
+            if self.tty_fd >= 0:
+                _ = ioctl_value(self.tty_fd, VT_RELDISP, 1)
+            self._push_lifecycle(LIFECYCLE_PAUSE, self.width, self.height, KMS_SIGUSR1)
+            self._push_lifecycle(LIFECYCLE_SURFACE_LOST, 0, 0, KMS_SIGUSR1)
+        if rload(R_VT_ACQUIRE_REQ) != 0:
+            rstore(R_VT_ACQUIRE_REQ, 0)
+            if self.tty_fd >= 0:
+                _ = ioctl_value(self.tty_fd, VT_RELDISP, VT_ACKACQ)
+            self._resume_session_devices()
+            self._push_lifecycle(LIFECYCLE_RESUME, self.width, self.height, KMS_SIGUSR2)
+            self._push_lifecycle(LIFECYCLE_SURFACE_RESTORED, self.width, self.height, KMS_SIGUSR2)
 
     def keep_input_device(mut self, fd: Int) -> Bool:
         """Keep a mouse or keyboard; close anything else. True when kept."""
@@ -1302,7 +2568,7 @@ struct KmsWindow(WindowBackend):
             if len(denied) > 0:
                 self.input_note = "no access to " + String(len(denied)) + " input devices (FLINT_KMS_NO_LOGIND is set)"
             return
-        if not self.logind.take_control():
+        if not self.logind.controlled and not self.logind.take_control():
             self.input_note = "mouse unavailable: /dev/input is not readable and logind refused (" + self.logind.last_error + "); run from the text console you logged in on, or join the input group"
             self.logind.close()
             return
@@ -1314,10 +2580,72 @@ struct KmsWindow(WindowBackend):
                 continue
             var fd = self.logind.take_device(numbers[0], numbers[1])
             if fd >= 0 and self.keep_input_device(fd):
+                self.input_majors.append(numbers[0])
+                self.input_minors.append(numbers[1])
                 kept += 1
+            elif fd >= 0 and self.evdev.adopt_fd(fd, "/dev/input/" + name, numbers[0], numbers[1]):
+                self.evdev_majors.append(numbers[0])
+                self.evdev_minors.append(numbers[1])
+                kept += 1
+            elif fd >= 0:
+                close_fd(fd)
+                _ = self.logind.release_device(numbers[0], numbers[1])
         self.input_note = "input via logind: " + String(kept) + " devices"
 
     # -- lifecycle --------------------------------------------------------------
+
+    def _push_lifecycle(mut self, kind: Int, w: Int = 0, h: Int = 0, reason: Int = 0):
+        self.lifecycle_queue.append(LifecycleEvent(kind, 0, w, h, reason))
+
+    def handle_logind_event(mut self, ev: LogindDeviceEvent):
+        """Arbitrates `PauseDevice`/`ResumeDevice` VT-switch events from `LogindSession`."""
+        if ev.kind == LOGIND_EVENT_PAUSE_DEVICE:
+            var is_drm = (
+                (self.drm_major >= 0 and ev.major == self.drm_major and ev.minor == self.drm_minor)
+                or ev.major == DRM_MAJOR_DEFAULT
+            )
+            if is_drm:
+                self._pause_session_devices()
+                self._push_lifecycle(LIFECYCLE_PAUSE, self.width, self.height, ev.major)
+                self._push_lifecycle(LIFECYCLE_SURFACE_LOST, 0, 0, ev.minor)
+            else:
+                for i in range(min(len(self.input_majors), len(self.input_fds))):
+                    if self.input_majors[i] == ev.major and self.input_minors[i] == ev.minor:
+                        if self.input_fds[i] >= 0:
+                            close_fd(self.input_fds[i])
+                            self.input_fds[i] = -1
+                        break
+                _ = self.evdev.pause_device(ev.major, ev.minor)
+        elif ev.kind == LOGIND_EVENT_RESUME_DEVICE:
+            var is_drm = (
+                (self.drm_major >= 0 and ev.major == self.drm_major and ev.minor == self.drm_minor)
+                or ev.major == DRM_MAJOR_DEFAULT
+            )
+            if is_drm:
+                if ev.fd >= 0 and ev.fd != self.drm_fd:
+                    if self.drm_fd >= 0:
+                        close_fd(self.drm_fd)
+                    self.drm_fd = ev.fd
+                    if rescue_ready():
+                        rstore(R_DRM_FD, self.drm_fd)
+                self._resume_session_devices()
+                self._push_lifecycle(LIFECYCLE_RESUME, self.width, self.height, ev.major)
+                self._push_lifecycle(LIFECYCLE_SURFACE_RESTORED, self.width, self.height, ev.minor)
+            elif ev.fd >= 0:
+                # Re-adopt resumed evdev input or gamepad device fd if we track this major:minor
+                var matched = False
+                for i in range(min(len(self.input_majors), len(self.input_fds))):
+                    if self.input_majors[i] == ev.major and self.input_minors[i] == ev.minor:
+                        if self.input_fds[i] != ev.fd:
+                            if self.input_fds[i] >= 0:
+                                close_fd(self.input_fds[i])
+                            self.input_fds[i] = ev.fd
+                        matched = True
+                        break
+                if not matched:
+                    matched = self.evdev.resume_device(ev.major, ev.minor, ev.fd)
+                if not matched:
+                    close_fd(ev.fd)
 
     def initialize(mut self, width: Int, height: Int) -> Bool:
         if env_flag("FLINT_HEADLESS"):
@@ -1330,11 +2658,26 @@ struct KmsWindow(WindowBackend):
         if not install_rescue():
             self.last_error = "could not map the console rescue page"
             return False
+        # Attempt systemd-logind session control before opening `/dev/dri/card*` so unprivileged
+        # seats acquire DRM master via `TakeDevice(226, minor)` with clean rootless/non-logind fallback.
+        if not env_flag("FLINT_KMS_NO_LOGIND"):
+            if self.logind.take_control():
+                self.using_logind = True
+            else:
+                self.logind.close()
         var opened = False
         var errors = String("")
         for candidate in self.card_candidates():
             var path = candidate
-            var fd = open_path_fd(path, Int32(O_RDWR_CLOEXEC))
+            var nums = drm_device_numbers(path)
+            var fd = -1
+            var via_logind = False
+            if self.using_logind and nums[0] >= 0:
+                fd = self.logind.take_device(nums[0], nums[1])
+                if fd >= 0:
+                    via_logind = True
+            if fd < 0:
+                fd = open_path_fd(path, Int32(O_RDWR_CLOEXEC))
             if fd < 0:
                 errors += path + ": cannot open (errno " + String(Int(last_errno())) + "); "
                 continue
@@ -1343,19 +2686,29 @@ struct KmsWindow(WindowBackend):
             if not drm_ioctl(fd, drm_ioctl_get_cap(), cap) or kget64(cap, 8) == 0:
                 errors += path + ": no dumb buffers; "
                 close_fd(fd)
+                if via_logind:
+                    _ = self.logind.release_device(nums[0], nums[1])
                 continue
             if not self.choose_output(fd):
                 errors += path + ": " + self.last_error + "; "
                 close_fd(fd)
+                if via_logind:
+                    _ = self.logind.release_device(nums[0], nums[1])
                 continue
-            # The first opener of a card is its master already; this checks it.
-            if not ioctl_value(fd, DRM_IOCTL_SET_MASTER, 0):
+            # logind's TakeDevice already grants DRM master; direct open verifies SET_MASTER.
+            if not via_logind and not ioctl_value(fd, DRM_IOCTL_SET_MASTER, 0):
                 errors += path + ": DRM master is held by another client (a display server on this GPU?); "
                 close_fd(fd)
                 continue
             self.drm_fd = fd
             self.card_path = path
+            self.drm_via_logind = via_logind
+            self.drm_major = nums[0]
+            self.drm_minor = nums[1]
             opened = True
+            # The pointer lives in framebuffer pixels (the mode), centred to start.
+            self.cursor_x = Float32(max(1, self.width)) * 0.5
+            self.cursor_y = Float32(max(1, self.height)) * 0.5
             break
         if not opened:
             self.last_error = "KMS unavailable: " + errors
@@ -1372,6 +2725,11 @@ struct KmsWindow(WindowBackend):
         _ = self.evdev.discover_initial()
         if self.input_note.byte_length() > 0:
             print("FLINT_KMS_INPUT " + self.input_note)
+        # Enable DRM atomic modesetting, VRR (when panel advertises vrr_capable), and 64x64 ARGB hardware cursor.
+        _ = self.enable_atomic_modeset()
+        if self.vrr_capable and not env_flag("FLINT_KMS_NO_VRR"):
+            _ = self.set_vrr_enabled(True)
+        _ = self.create_hw_cursor()
         if self.for_vulkan:
             # Vulkan takes the connector itself; the first modeset is its swapchain's.
             self.last_flip_at = get_time()
@@ -1383,6 +2741,7 @@ struct KmsWindow(WindowBackend):
             self.last_error = "DRM_IOCTL_MODE_SETCRTC failed (errno " + String(Int(last_errno())) + ")"
             self.close()
             return False
+        self.sync_hardware_cursor()
         self.front = 0
         self.last_flip_at = get_time()
         return True
@@ -1391,6 +2750,17 @@ struct KmsWindow(WindowBackend):
         var had_console_or_drm = self.drm_fd >= 0 or self.tty_fd >= 0
         if self.drm_fd >= 0:
             self.wait_flip(100)
+            self.destroy_hw_cursor()
+            if self.hdr_metadata_blob_id > 0:
+                var drop_blob = List[UInt8](length=DRM_DESTROY_BLOB_BYTES, fill=0)
+                kput32(drop_blob, 0, self.hdr_metadata_blob_id)
+                _ = drm_ioctl(self.drm_fd, drm_ioctl_destroy_prop_blob(), drop_blob)
+                self.hdr_metadata_blob_id = 0
+            if self.mode_blob_id > 0:
+                var drop_mblob = List[UInt8](length=DRM_DESTROY_BLOB_BYTES, fill=0)
+                kput32(drop_mblob, 0, self.mode_blob_id)
+                _ = drm_ioctl(self.drm_fd, drm_ioctl_destroy_prop_blob(), drop_mblob)
+                self.mode_blob_id = 0
         if had_console_or_drm:
             kms_restore_console()
         self.destroy_buffers()
@@ -1399,8 +2769,24 @@ struct KmsWindow(WindowBackend):
             close_fd(fd)
         self.input_fds.clear()
         self.input_is_keyboard.clear()
+        if self.using_logind:
+            for i in range(min(len(self.input_majors), len(self.input_minors))):
+                _ = self.logind.release_device(self.input_majors[i], self.input_minors[i])
+            for i in range(min(len(self.evdev_majors), len(self.evdev_minors))):
+                _ = self.logind.release_device(self.evdev_majors[i], self.evdev_minors[i])
+            if self.drm_via_logind and self.drm_major >= 0 and self.drm_minor >= 0:
+                _ = self.logind.release_device(self.drm_major, self.drm_minor)
+        self.input_majors.clear()
+        self.input_minors.clear()
+        self.evdev_majors.clear()
+        self.evdev_minors.clear()
+        self.evdev_paused = False
         self.logind.close()  # logind also puts the VT back when control is released
         self.using_logind = False
+        self.drm_via_logind = False
+        self.drm_major = -1
+        self.drm_minor = -1
+        self.session_paused = False
         close_fd(self.drm_fd)
         self.drm_fd = -1
         close_fd(self.tty_fd)
@@ -1410,6 +2796,10 @@ struct KmsWindow(WindowBackend):
             rstore(R_TTY_FD, -1)
             rstore(R_CRTC_SAVED, 0)
             rstore(R_TERMIOS_SAVED, 0)
+            rstore(R_VT_MODE_SAVED, 0)
+            rstore(R_VT_RELEASE_REQ, 0)
+            rstore(R_VT_ACQUIRE_REQ, 0)
+        self.vt_process_active = False
         self.flip_pending = False
 
     # -- presenting --------------------------------------------------------------
@@ -1483,6 +2873,8 @@ struct KmsWindow(WindowBackend):
 
     def draw_cursor(mut self, source_width: Int, source_height: Int, buffer: Int):
         """A small arrow at the pointer, since a bare display has no cursor of its own."""
+        if self.hw_cursor_active and self.hw_cursor_shown:
+            return
         if self.pointer_locked or not self.cursor_visible or len(self.input_fds) == 0:
             return
         var has_mouse = False
@@ -1492,8 +2884,9 @@ struct KmsWindow(WindowBackend):
         if not has_mouse:
             return
         var rect = fit_rect(source_width, source_height, self.width, self.height)
-        var px = rect[0] + Int(self.cursor_x * Float32(rect[2]) / Float32(max(1, self.logical_width)))
-        var py = rect[1] + Int(self.cursor_y * Float32(rect[3]) / Float32(max(1, self.logical_height)))
+        # The pointer is in framebuffer pixels (`framebuffer_size()`, the mode's), so it is a screen pixel.
+        var px = Int(self.cursor_x)
+        var py = Int(self.cursor_y)
         var base = self.maps[buffer]
         var size = max(12, self.height // 60)
         for dy in range(size):
@@ -1507,6 +2900,9 @@ struct KmsWindow(WindowBackend):
                 Pointer[UInt32, origin=MutAnyOrigin](unsafe_from_address=base + y * self.pitch + x * 4)[unsafe_offset=0] = UInt32(0x101010) if edge else UInt32(0xF2F5F8)
 
     def present(mut self, mut pixels: List[UInt32], source_width: Int, source_height: Int):
+        if self.session_paused:
+            return
+        self.sync_hardware_cursor()
         if len(self.fb_ids) != 2:
             if kms_stop_requested():
                 self.close_requested = True
@@ -1528,16 +2924,27 @@ struct KmsWindow(WindowBackend):
         var back = 1 - self.front
         self.blit(pixels, source_width, source_height, back)
         self.draw_cursor(source_width, source_height, back)
-        var flip = List[UInt8](length=DRM_PAGE_FLIP_BYTES, fill=0)
-        kput32(flip, 0, self.crtc_id)
-        kput32(flip, 4, self.fb_ids[back])
-        kput32(flip, 8, DRM_MODE_PAGE_FLIP_EVENT)
-        kput64(flip, 16, self.flips + 1)
-        if drm_ioctl(self.drm_fd, drm_ioctl_page_flip(), flip):
-            self.flip_pending = True
-        elif not self.set_crtc(back):
-            self.last_error = "page flip and SETCRTC both failed (errno " + String(Int(last_errno())) + ")"
-            return
+        var flipped = False
+        if self.atomic_enabled and self.has_atomic_primary_plane():
+            if self.atomic_commit_fb(
+                self.fb_ids[back],
+                allow_modeset=False,
+                request_flip_event=True,
+                user_data=self.flips + 1,
+            ):
+                self.flip_pending = True
+                flipped = True
+        if not flipped:
+            var flip = List[UInt8](length=DRM_PAGE_FLIP_BYTES, fill=0)
+            kput32(flip, 0, self.crtc_id)
+            kput32(flip, 4, self.fb_ids[back])
+            kput32(flip, 8, DRM_MODE_PAGE_FLIP_EVENT)
+            kput64(flip, 16, self.flips + 1)
+            if drm_ioctl(self.drm_fd, drm_ioctl_page_flip(), flip):
+                self.flip_pending = True
+            elif not self.set_crtc(back):
+                self.last_error = "page flip and SETCRTC both failed (errno " + String(Int(last_errno())) + ")"
+                return
         self.front = back
         self.flips += 1
         self.last_flip_at = get_time()
@@ -1574,8 +2981,9 @@ struct KmsWindow(WindowBackend):
 
     def read_evdev(mut self):
         var buf = List[UInt8](length=INPUT_EVENT_BYTES * 64, fill=0)
-        var mouse_scale_x = Float32(self.logical_width) / Float32(max(1, fit_rect(self.logical_width, self.logical_height, self.width, self.height)[2]))
         for device in range(len(self.input_fds)):
+            if self.input_fds[device] < 0:
+                continue
             while True:
                 var count = Int(external_call["read", Int64](Int32(self.input_fds[device]), buf.unsafe_ptr(), Int64(len(buf))))
                 if count <= 0:
@@ -1587,13 +2995,9 @@ struct KmsWindow(WindowBackend):
                     var value = events[index + 2]
                     if kind == EV_REL:
                         if code == REL_X:
-                            self.pending_rel_x += Float32(value)
-                            self.cursor_x = max(Float32(0), min(Float32(self.logical_width - 1), self.cursor_x + Float32(value) * mouse_scale_x))
-                            self.pending_moved = True
+                            self.apply_relative_motion(Float32(value), Float32(0.0))
                         elif code == REL_Y:
-                            self.pending_rel_y += Float32(value)
-                            self.cursor_y = max(Float32(0), min(Float32(self.logical_height - 1), self.cursor_y + Float32(value) * mouse_scale_x))
-                            self.pending_moved = True
+                            self.apply_relative_motion(Float32(0.0), Float32(value))
                         elif code == REL_WHEEL:
                             self.pending_wheel += Float32(value)
                     elif kind == EV_KEY and value != 2:
@@ -1604,6 +3008,17 @@ struct KmsWindow(WindowBackend):
                             self.queue_key(code, value != 0)
 
     def poll(mut self, mut input: InputState):
+        if self.using_logind:
+            self.logind.drain()
+            while True:
+                var ev = self.logind.pop_device_event()
+                if ev.kind == LOGIND_EVENT_NONE:
+                    break
+                self.handle_logind_event(ev)
+        else:
+            self.handle_vt_signals()
+        if self.session_paused:
+            return
         self.evdev.poll(input)
         if not self.active():
             return
@@ -1613,14 +3028,16 @@ struct KmsWindow(WindowBackend):
             self.read_drm_events()
         self.read_tty()
         self.read_evdev()
-        if self.using_logind:
-            self.logind.drain()
+        if self.pointer_rebased and not self.pointer_locked:
+            input.pointer_entered(self.cursor_x, self.cursor_y)
+        self.pointer_rebased = False
         if self.pending_moved:
             if self.pointer_locked:
                 input.add_mouse_delta(self.pending_rel_x, self.pending_rel_y)
             else:
                 input.move_mouse(self.cursor_x, self.cursor_y)
             self.pending_moved = False
+        self.sync_hardware_cursor()
         self.pending_rel_x = 0
         self.pending_rel_y = 0
         for index in range(len(self.pending_buttons)):
@@ -1643,9 +3060,11 @@ struct KmsWindow(WindowBackend):
         self.pointer_locked = active
         self.pending_rel_x = 0
         self.pending_rel_y = 0
+        self.sync_hardware_cursor()
 
     def hide_cursor(mut self):
         self.cursor_visible = False
+        self.sync_hardware_cursor()
 
     def toggle_fullscreen(mut self):
         """Always fullscreen: there is nothing else on a bare display."""
@@ -1672,6 +3091,16 @@ struct KmsWindow(WindowBackend):
 
     def clipboard_set(mut self, text: String):
         self.clipboard_text = text
+
+    def poll_lifecycle_event(mut self) -> LifecycleEvent:
+        if len(self.lifecycle_queue) == 0:
+            return LifecycleEvent()
+        var ev = self.lifecycle_queue[0]
+        var rest = List[LifecycleEvent](capacity=max(0, len(self.lifecycle_queue) - 1))
+        for i in range(1, len(self.lifecycle_queue)):
+            rest.append(self.lifecycle_queue[i])
+        self.lifecycle_queue = rest^
+        return ev
 
     def shutdown(mut self):
         self.close()

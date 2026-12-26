@@ -1,0 +1,459 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" /><meta
+    name="viewport"
+    content="width=device-width,initial-scale=1"
+  />
+  <title>Flint Studio</title
+  ><link rel="stylesheet" href="/workspace/editor.css" /><link
+    rel="icon"
+    href="data:,"
+  />
+  <script src="/library/math.js"></script>
+  <script src="/library/walk.js?v=1"></script>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "/three/build/three.module.js",
+        "three/addons/": "/three/examples/jsm/"
+      }
+    }
+  </script>
+  <body>
+    <header>
+      <b class="brand"><i>F</i> FLINT</b>
+      <select id="space" title="Workspace">
+        <option>Edit</option>
+        <option>Reality Capture</option>
+        <option>Terrain</option>
+        <option>Architecture</option>
+        <option>Automotive</option>
+        <option>Materials</option>
+        <option>Animation</option>
+        <option>Rendering</option>
+      </select>
+      <button id="projects">Projects</button
+      ><button id="undo" title="Undo · Ctrl/⌘ Z">↶</button
+      ><button id="redo" title="Redo · Ctrl/⌘ Shift Z">↷</button>
+      <div class="spacer"></div>
+      <button id="capture">Capture</button
+      ><a href="/native" target="_blank" rel="noopener">Native ↗</a>
+      <button id="save" class="primary">Save version</button
+      ><button
+        id="publish"
+        title="Save a version and send the GLB to native Assets. Native placement currently shows the first mesh."
+      >
+        To Assets</button
+      ><button id="export">GLB ↓</button>
+    </header>
+    <main id="desk">
+      <aside id="tree">
+        <div class="bar">
+          Scene
+          <button id="duplicate" title="Duplicate selection · Ctrl/⌘ D">
+            <svg
+              width="17"
+              height="17"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.6"
+            >
+              <path d="M8 8h12v12H8z M5 16H3V3h13v2" />
+            </svg>
+          </button>
+        </div>
+        <input id="search" placeholder="Find in scene" type="search" />
+        <div id="nodes"></div>
+        <div id="leftGrip" class="grip"></div>
+      </aside>
+      <section id="stage">
+        <div class="bar" id="tools">
+          <button id="left" title="Scene panel">
+            <svg
+              width="17"
+              height="17"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.6"
+            >
+              <path d="M3 4h18v16H3zM9 4v16" />
+            </svg>
+          </button>
+          <button data-mode="translate" title="Move · W">Move</button
+          ><button data-mode="rotate" title="Rotate · E">Rotate</button
+          ><button data-mode="scale" title="Scale · R">Scale</button>
+          <select id="coords">
+            <option>World</option>
+            <option>Local</option>
+          </select>
+          <button id="snap" title="Snap by 0.25 units, 15 degrees or 0.1 scale">
+            Snap
+          </button>
+          <div class="spacer"></div>
+          <select id="camera" title="Camera">
+            <option>Perspective</option>
+            <option>Orthographic</option>
+            <option>Top</option>
+            <option>Front</option>
+            <option>Side</option>
+            <option>Isometric</option>
+          </select>
+          <button
+            id="frame"
+            title="Frame selection · F, entire scene · Shift F"
+          >
+            Frame</button
+          ><button
+            id="fly"
+            aria-pressed="false"
+            title="Look with mouse drag and fly with WASD, Q/E. Escape exits."
+          >
+            Fly
+          </button>
+          <button id="focus" title="Viewport only · Tab">
+            <svg
+              width="17"
+              height="17"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.6"
+            >
+              <path d="M3 9V3h6M15 3h6v6M21 15v6h-6M9 21H3v-6" />
+            </svg></button
+          ><button id="right" title="Inspector">
+            <svg
+              width="17"
+              height="17"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.6"
+            >
+              <path d="M3 4h18v16H3zM15 4v16" />
+            </svg>
+          </button>
+        </div>
+        <div id="view">
+          <canvas id="canvas" tabindex="0" aria-label="Scene viewport"></canvas>
+          <div id="world" hidden>
+            <nav class="hud">
+              <button id="worldProjects" title="Projects">
+                Flint / Projects
+              </button>
+              <select id="flow" aria-label="Workflow">
+                <option>Explore</option>
+                <option>Capture</option>
+                <option>Edit</option>
+                <option>Survey</option>
+              </select>
+              <select id="displayMode" aria-label="Visualization">
+                <option>Reality</option>
+                <option>Immersive</option>
+                <option>Survey</option>
+              </select>
+              <select id="travel" aria-label="Movement">
+                <option>Walk</option>
+                <option>Fly</option>
+                <option>Orbit</option>
+              </select>
+              <select id="landmark" aria-label="Go to"></select>
+              <button id="mapKey" title="Navigation map (M)">Map</button
+              ><button id="homeKey" title="Reset (R)">Reset</button
+              ><button id="mouseKey">Lock mouse</button>
+              <button id="moreKey" aria-expanded="false">Options</button>
+            </nav>
+            <section id="worldOptions" hidden>
+              <div id="sourceTools"></div>
+              <label
+                >Speed (m/s)<input
+                  id="pace"
+                  type="number"
+                  min=".4"
+                  max="10"
+                  step=".1"
+                  value="2.47"
+              /></label>
+              <label
+                >Look sensitivity<input
+                  id="sensitivity"
+                  type="range"
+                  min=".25"
+                  max="2.5"
+                  step=".05"
+                  value="1"
+              /></label>
+              <label
+                >Field of view<input
+                  id="fieldAngle"
+                  type="range"
+                  min="40"
+                  max="95"
+                  value="68"
+              /></label>
+              <div id="additions" hidden>
+                <strong>Generated · local variant</strong>
+                <label
+                  >Show additions<input type="checkbox" id="generated" checked
+                /></label>
+                <select
+                  id="component"
+                  aria-label="Generated component"
+                ></select>
+                <label
+                  >Visible<input type="checkbox" id="included" checked
+                /></label>
+                <label
+                  >East offset (m)<input
+                    type="number"
+                    id="east"
+                    min="-20"
+                    max="20"
+                    value="0"
+                    step=".1"
+                /></label>
+                <label
+                  >North offset (m)<input
+                    type="number"
+                    id="north"
+                    min="-20"
+                    max="20"
+                    value="0"
+                    step=".1"
+                /></label>
+                <label
+                  >Size<input
+                    id="factor"
+                    type="range"
+                    min=".5"
+                    max="1.6"
+                    step=".02"
+                    value="1"
+                /></label>
+                <button id="restoreItem">Restore item</button
+                ><small id="provenance"></small>
+              </div>
+              <small
+                >WASD move · Shift sprint · Space jump · F walk / fly · Q/E down
+                / up · M map · R reset · Esc release</small
+              >
+            </section>
+            <canvas id="radar" width="260" height="400" hidden></canvas>
+            <div id="stick"></div>
+            <div id="cue" role="status"></div>
+            <div id="generatedTag" hidden>
+              Generated additions on · excluded from Survey
+            </div>
+          </div>
+
+          <div id="terrainBar" hidden>
+            <button id="enterWorld">Explore</button
+            ><select id="variants" aria-label="Reconstruction version"></select>
+            <select id="layer" aria-label="Capture layer"></select>
+            <select id="interaction" aria-label="Interaction mode">
+              <option>Explore</option>
+              <option>Edit</option>
+              <option>Walk</option>
+              <option>Fly</option>
+              <option>Survey</option>
+            </select>
+            <button id="walkGround" aria-pressed="false">Walk</button>
+            <button id="contours">Contours</button>
+            <button id="footprint" hidden>Coverage</button>
+            <button id="aerial">Aerial</button>
+          </div>
+          <div id="label"></div>
+          <div id="loading">Opening Studio…</div>
+        </div>
+      </section>
+      <aside id="inspector">
+        <div class="bar">Inspector</div>
+        <details id="cameraPanel" hidden open>
+          <summary>Capture cameras</summary>
+          <select id="places" hidden aria-label="Inspection viewpoint"></select>
+          <select id="shot" aria-label="Registered camera"></select>
+          <a id="original" target="_blank" rel="noopener" hidden
+            >Original photo ↗</a
+          >
+          <small id="jobNote"></small>
+        </details>
+        <div id="properties"></div>
+        <details open id="lighting">
+          <summary>Viewport</summary>
+          <label
+            >Quality<select id="quality">
+              <option>Performance</option>
+              <option>Balanced</option>
+              <option selected>High</option>
+              <option>Ultra</option>
+            </select></label
+          >
+          <label
+            >Exposure<input
+              id="exposure"
+              type="range"
+              min="0.2"
+              max="2.5"
+              step=".05"
+              value="1"
+          /></label>
+          <label
+            >Environment<select id="environment">
+              <option>Daylight</option>
+              <option>Workshop</option>
+            </select></label
+          >
+          <label>Shadows<input id="shadows" type="checkbox" checked /></label>
+          <div id="stats"></div>
+        </details>
+        <details id="motion">
+          <summary>Animation</summary>
+          <button id="key">Add camera key</button><button id="play">Play</button
+          ><button id="resetKeys">Clear</button><small id="keys"></small>
+        </details>
+        <details id="output">
+          <summary>Still render</summary>
+          <select id="resolution">
+            <option>1080p</option>
+            <option>4K</option>
+            <option>Custom</option>
+          </select>
+          <div id="dimensions" hidden>
+            <input
+              aria-label="Width"
+              type="number"
+              id="width"
+              value="1920"
+            /><input
+              aria-label="Height"
+              type="number"
+              id="height"
+              value="1080"
+            />
+          </div>
+          <button id="render">Save PNG</button>
+        </details>
+        <div id="versions"></div>
+        <div id="rightGrip" class="grip"></div>
+      </aside>
+      <section id="shelf">
+        <div id="bottomGrip" class="grip"></div>
+        <nav id="tabs">
+          <button data-panel="library">Projects</button
+          ><button data-panel="reality">Reality capture</button
+          ><button data-panel="saved">Versions</button><span id="jobs"></span>
+          <div class="spacer"></div>
+          <button id="hide">⌄</button>
+        </nav>
+        <div id="library"></div>
+        <div id="saved" hidden></div>
+        <div id="reality" hidden>
+          <div>
+            <select id="flight" aria-label="Flight"></select
+            ><input
+              id="files"
+              type="file"
+              multiple
+              hidden
+              accept=".mp4,.mov,.m4v,.mkv,.jpg,.jpeg,.png,.tif,.tiff,.srt,.gpx,.txt,.json"
+            />
+            <input
+              id="projectName"
+              maxlength="80"
+              aria-label="Project name"
+              placeholder="Project name"
+            />
+            <button id="choose">Import files</button>
+            <input
+              hidden
+              id="folderFiles"
+              type="file"
+              multiple
+              webkitdirectory
+            />
+            <button id="pickFolder">Select folder</button>
+            <select id="captureQuality" aria-label="Reconstruction quality">
+              <option>Preview</option>
+              <option selected>Balanced</option>
+              <option>Ultra</option>
+            </select>
+            <button id="extend" hidden>Continue in new capture</button
+            ><button id="build" class="primary">Reconstruct</button
+            ><button id="cancel" hidden>Cancel</button
+            ><progress id="progress" hidden></progress>
+            <div id="transferOptions">
+              <select id="inbox" aria-label="Private server folder"></select>
+              <button id="server">Import from server</button>
+              <span>or drop files here</span>
+              <details>
+                <summary>Advanced</summary>
+                <label
+                  >Concurrent files
+                  <input
+                    id="concurrency"
+                    type="number"
+                    min="1"
+                    max="4"
+                    step="1"
+                    value="2"
+                /></label>
+                <p>
+                  Preview builds estimated terrain. Balanced and Ultra also
+                  request a textured 3D surface. Ultra keeps original photo
+                  sizes for undistortion. Features and depth maps are scaled by
+                  ODX. Video frames are selected adaptively. Use unique
+                  filenames across sessions.
+                </p>
+              </details>
+            </div>
+            <div id="msg" role="status"></div>
+            <div id="detail"></div>
+            <div id="links"></div>
+            <details id="savedFiles">
+              <summary>Source files</summary>
+              <pre id="names"></pre>
+            </details>
+          </div>
+        </div>
+      </section>
+    </main>
+    <footer>
+      <button id="bottom">
+        <svg
+          width="17"
+          height="17"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.6"
+        >
+          <path d="M3 4h18v16H3zM3 14h18" />
+        </svg>
+        Assets</button
+      ><span id="status">Ready</span>
+      <div class="spacer"></div>
+      <span id="backend"></span>
+    </footer>
+    <dialog id="tour">
+      <div class="bar">
+        <strong id="tourTitle"></strong>
+        <div class="spacer"></div>
+        <button id="closeTour">Back to editor</button>
+      </div>
+      <iframe
+        title="Original interactive Flint scene"
+        allow="fullscreen"
+        id="tourView"
+      ></iframe>
+    </dialog>
+    <dialog id="menu">
+      <button id="frameAll">Frame scene</button
+      ><button id="copy">Duplicate</button
+      ><button id="hideObject">Hide selection</button
+      ><button id="restore">Show all</button>
+    </dialog>
+    <script type="module" src="/workspace/editor.js?startup=4"></script>
+  </body>
+</html>
