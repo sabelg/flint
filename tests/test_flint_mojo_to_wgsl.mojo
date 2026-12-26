@@ -1594,6 +1594,48 @@ def cs_caustics(gid: UVec3 @builtin(global_invocation_id)):
     )
 
 
+def test_bitcast_compound_assign_exponent_and_range_step() raises:
+    var src = String(
+"""@storage(0, 0, read_write)
+var out_buf: Array[Vec4]
+
+@compute(4, 1, 1)
+def cs_main(g: UVec3 @builtin(global_invocation_id)):
+    var bits = g.x
+    bits |= 4u
+    var rest = bits
+    rest &= rest - 1u
+    var turns = bits
+    turns <<= 1u
+    var tiny = 1e-20 * 2.0
+    var y = 0.0
+    for k in range(0, 8, 2):
+        y += f32(k)
+    for k in range(8, 0, -3):
+        y += f32(k)
+    out_buf[g.x] = Vec4(tiny, bitcast[Float32](rest), y, f32(turns))
+"""
+    )
+    for level in range(4):
+        var r = compile_mojo_shader_to_wgsl(src, level)
+        assert_true(r.ok)
+        assert_true("bitcast<f32>(rest)" in r.wgsl)
+        assert_true("var bits = " in r.wgsl)
+        assert_true("var rest = " in r.wgsl)
+        assert_true("var turns = " in r.wgsl)
+        assert_true("1e-20 * 2.0" in r.wgsl)
+        assert_true("k < 8i; k += 2i" in r.wgsl)
+        assert_true("k > 0i; k -= 3i" in r.wgsl)
+
+    var unsupported = [String("x if x > 1.0 else 1.0"), String("7 // 2"), String("x ** 2.0")]
+    for i in range(len(unsupported)):
+        var bad = String("@compute(4, 1, 1)\ndef cs_main(g: UVec3 @builtin(global_invocation_id)):\n    var x = f32(g.x)\n    var y = ") + unsupported[i] + "\n"
+        var r = compile_mojo_shader_to_wgsl(bad, 3)
+        assert_true(not r.ok)
+        assert_true(r.errors[0].startswith("Line 4: "))
+    print("[PASS] bitcast[T] + compound assignment + exponents + range step + unsupported syntax named by line")
+
+
 def _write_text_file(path: String, s: String) -> Bool:
     var sb = s.as_bytes()
     var out = List[UInt8](capacity=len(sb))
@@ -2546,6 +2588,7 @@ def main() raises:
     test_18_typed_ast_methods_generics_nested_structs_and_source_map()
     test_19_typed_host_bindings_ts_and_mojo()
     test_20_mesh_3d_subgroups_and_storage_texture()
+    test_bitcast_compound_assign_exponent_and_range_step()
     test_21_real_vulkan_hardware_spv_execution()
     test_22_unified_ssa_ir_gvn_dce_uniformity_and_multi_inline()
     test_23_spirv_matrix_subgroups_storage_tex_and_switch()

@@ -479,6 +479,15 @@ def _rewrite_expr_identifiers(expr: String) -> String:
             while i < n and _is_ident_char(b[i]):
                 tok += chr(Int(b[i]))
                 i += 1
+            if tok == "bitcast" and i < n and b[i] == UInt8(91):
+                # Mojo `bitcast[T](x)` -> WGSL `bitcast<T>(x)`
+                var close = i + 1
+                while close < n and b[close] != UInt8(93):
+                    close += 1
+                if close < n:
+                    out += "bitcast<" + _map_mojo_type(_slice_bytes(expr, i + 1, close)) + ">"
+                    i = close + 1
+                    continue
             if tok == "True":
                 out += "true"
             elif tok == "False":
@@ -942,6 +951,45 @@ def _detect_call_graph_recursion(lines: List[String], mut errors: List[String]):
 # ============================================================================
 
 
+def _starts_with_compound_assign(code: String, name: String) -> Bool:
+    """True for `name op= ...` with any WGSL compound operator (`+ - * / % & | ^ << >>`)."""
+    if not code.startswith(name):
+        return False
+    var rest = _strip(_slice_bytes(code, name.byte_length(), code.byte_length()))
+    if rest.startswith("<<=") or rest.startswith(">>="):
+        return True
+    var b = rest.as_bytes()
+    if len(b) < 2 or b[1] != UInt8(61):
+        return False
+    var c = b[0]
+    return (
+        c == UInt8(43) or c == UInt8(45) or c == UInt8(42) or c == UInt8(47)
+        or c == UInt8(37) or c == UInt8(38) or c == UInt8(124) or c == UInt8(94)
+    )
+
+
+def _unsupported_syntax(line: String) -> String:
+    """Name the Mojo syntax in `line` that has no translation yet, or return an empty string."""
+    var t = _strip(line)
+    if t.find("//").or_else(-1) >= 0:
+        return String("floor division `//` is not supported; use `/` on integers or `floor(a / b)` on floats")
+    if t.find("**").or_else(-1) >= 0:
+        return String("power operator `**` is not supported; use `pow(a, b)`")
+    var body = t
+    if body.startswith("comptime "):
+        body = _strip(_slice_bytes(body, 9, body.byte_length()))
+    if body.startswith("if "):
+        body = _slice_bytes(body, 3, body.byte_length())
+    if _contains_ident(body, "if"):
+        return String("conditional expression `a if c else b` is not supported; use `select(b, a, c)`")
+    if t.startswith("comptime for "):
+        var at = t.find(" in range(").or_else(-1)
+        var rp = _find_matching_paren(t, at + 9) if at >= 0 else -1
+        if rp > 0 and len(_split_top_level(_slice_bytes(t, at + 10, rp), UInt8(44))) > 2:
+            return String("`comptime for` with a range step is not supported")
+    return String("")
+
+
 def _is_digit(c: UInt8) -> Bool:
     return c >= UInt8(48) and c <= UInt8(57)
 
@@ -1070,6 +1118,11 @@ def _fold_const_binary_pass(expr: String, high_prec: Bool) -> Tuple[String, Bool
     var i = 0
     while i < n:
         if _is_digit(b[i]):
+            # The exponent of `1e-20` is not a literal of its own
+            if i >= 3 and (b[i - 1] == UInt8(45) or b[i - 1] == UInt8(43)) and (b[i - 2] == UInt8(101) or b[i - 2] == UInt8(69)) and (_is_digit(b[i - 3]) or b[i - 3] == UInt8(46)):
+                while i < n and _is_digit(b[i]):
+                    i += 1
+                continue
             # Ensure start of numeric literal (not part of ident or after '.')
             if i > 0 and (_is_ident_char(b[i - 1]) or b[i - 1] == UInt8(46)):
                 i += 1
@@ -2005,10 +2058,14 @@ def _extract_loop_mutated_vars(loop_lines: List[String], loop_var: String) -> Li
                 var b = t.as_bytes()
                 var prev_c = b[eq - 1]
                 var next_c = b[eq + 1] if (eq + 1 < len(b)) else UInt8(0)
-                if next_c != UInt8(61) and prev_c != UInt8(33) and prev_c != UInt8(60) and prev_c != UInt8(62):
+                var is_shift = eq >= 2 and (prev_c == UInt8(60) or prev_c == UInt8(62)) and b[eq - 2] == prev_c
+                if is_shift or (next_c != UInt8(61) and prev_c != UInt8(33) and prev_c != UInt8(60) and prev_c != UInt8(62)):
                     var raw_l = _strip(_slice_bytes(t, 0, eq))
-                    if raw_l.endswith("+") or raw_l.endswith("-") or raw_l.endswith("*") or raw_l.endswith("/"):
-                        raw_l = _strip(_slice_bytes(raw_l, 0, raw_l.byte_length() - 1))
+                    var rb = raw_l.as_bytes()
+                    var cut = len(rb)
+                    while cut > 0 and not _is_ident_char(rb[cut - 1]) and rb[cut - 1] != UInt8(93):
+                        cut -= 1
+                    raw_l = _slice_bytes(raw_l, 0, cut)
                     var dot = raw_l.find(".").or_else(-1)
                     lhs = _strip(_slice_bytes(raw_l, 0, dot)) if dot > 0 else raw_l
         if lhs.byte_length() > 0:
@@ -2506,7 +2563,7 @@ def _apply_wgsl_ssa_let_and_dce_pass(
                     muts += 1  # uninitialized `var out: VOut;` must stay `var`
                 elif _contains_ident(_slice_bytes(t, eq + 1, t.byte_length()), vn):
                     reads += 1
-            elif t.startswith(vn + " =") or t.startswith(vn + "+=") or t.startswith(vn + " +=") or t.startswith(vn + "-=") or t.startswith(vn + " -=") or t.startswith(vn + "*=") or t.startswith(vn + " *=") or t.startswith(vn + "/=") or t.startswith(vn + " /=") or t.startswith(vn + ".") or t.startswith(vn + "["):
+            elif t.startswith(vn + " =") or _starts_with_compound_assign(t, vn) or t.startswith(vn + ".") or t.startswith(vn + "["):
                 muts += 1
                 var eq = t.find("=").or_else(-1)
                 if eq > 0 and _contains_ident(_slice_bytes(t, eq + 1, t.byte_length()), vn):
@@ -4295,6 +4352,12 @@ def compile_mojo_shader_to_wgsl(mojo_src: String, opt_level: Int = 3) -> MojoWgs
     var lines = joined_pair[0].copy()
     var line_nos = joined_pair[1].copy()
 
+    # Name unsupported syntax by its line instead of emitting WGSL that the browser rejects
+    for ui in range(len(lines)):
+        var why = _unsupported_syntax(lines[ui])
+        if why.byte_length() > 0:
+            res.errors.append("Line " + String(line_nos[ui]) + ": " + why)
+
     # Pillar 1: Expand `comptime for <var> in range(<N>):` unrolled loops
     var expanded_pair = _expand_comptime_for_loops(lines, line_nos, res.unrolled_loops)
     lines = expanded_pair[0].copy()
@@ -4774,7 +4837,18 @@ def compile_mojo_shader_to_wgsl(mojo_src: String, opt_level: Int = 3) -> MojoWgs
                         end_e = _rewrite_mut_pointer_expr(_rewrite_expr_identifiers(p1), cur_mut_params, fn_mut_names, fn_mut_indices)
                     var start_wg = _format_wgsl_i32_bound(start_e)
                     var end_wg = _format_wgsl_i32_bound(end_e)
-                    out += _indent_str(depth) + "for (var " + ivar + ": i32 = " + start_wg + "; " + ivar + " < " + end_wg + "; " + ivar + "++) {\n"
+                    var cmp = String(" < ")
+                    var advance = ivar + "++"
+                    if len(parts) >= 3:
+                        var step = _try_parse_int(_apply_comptime_folding(parts[2], ct_num_names, ct_num_raw))
+                        if not step[0] or step[1] == 0:
+                            res.errors.append("Line " + String(lno) + ": the step of `range(start, end, step)` must be a constant integer other than 0")
+                        elif step[1] < 0:
+                            cmp = String(" > ")
+                            advance = ivar + " -= " + String(-step[1]) + "i"
+                        else:
+                            advance = ivar + " += " + String(step[1]) + "i"
+                    out += _indent_str(depth) + "for (var " + ivar + ": i32 = " + start_wg + "; " + ivar + cmp + end_wg + "; " + advance + ") {\n"
                     block_indents.append(indent)
                     block_kinds.append("for")
                     continue
