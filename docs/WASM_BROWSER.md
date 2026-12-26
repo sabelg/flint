@@ -18,6 +18,21 @@ python3 -m http.server --directory build/web 8000
 
 Open `http://localhost:8000`. Omit `--simd128` for a scalar build. HTTPS or localhost enables the browser storage and audio worklet APIs.
 
+## Build a web project with one command
+
+```bash
+flint web build examples/flint_web_starter   # writes examples/flint_web_starter/dist
+flint web dev examples/flint_web_starter     # serves it on localhost:8000 and rebuilds after changes
+```
+
+A project is a folder with `app.mojo` for calculations, `shaders/*.mojo` for graphics, and the page itself. Either Mojo part may be left out. The output folder works on any static web host:
+
+- `app.wasm` has the functions of `app.mojo` marked with `@export("name")` and `abi("C")`. It may use `String`, `List`, `Dict` and functions such as `sin`, which come from the page's `Math`.
+- `flint_app.js` has the shaders as WGSL and the code that connects the parts. `load()` returns your functions with `alloc`, `free` and typed views of memory. `createRenderPipeline`, `createComputePipeline`, `createBindGroup` and `writeUniforms` use the names from the Mojo shaders. `writeUniforms` accepts numbers and vectors; write matrices and arrays into the buffer yourself.
+- Everything else is copied, except `.mojo` files, hidden files and folders named `dist`.
+
+The first build also compiles the shader compiler, which takes about half a minute. The WASM build needs `llc`, `opt` and `wasm-ld`. The build reports what the shader compiler finds, but not every mistake: a misspelled function name first shows as an error in the browser.
+
 ## Build a module that uses strings and lists
 
 `compile_library` in `tools/sketch_wasm.py` builds Mojo code that uses `String`, `List` or `Dict` into one `.wasm` without host imports. It links the heap in `src/flint/wasm/heap_runtime.mojo`, which grows memory on demand. Mark each entry point with `@export` and `abi("C")`. The page passes data in through `flint_heap_alloc` and `flint_heap_free`, and reads `memory.buffer` again after each call. The code sees `FLINT_NO_FILES` defined, and printed text is discarded.

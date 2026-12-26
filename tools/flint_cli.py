@@ -1175,6 +1175,7 @@ COMMAND_REGISTRY: Tuple[Dict[str, str], ...] = (
     {"name": "studies", "handler": "native", "category": "Creative & Procedural Tools", "usage": "studies <list|bake|qa|wind-check|export-glsl>", "summary": "Microstructure PBR, SDF sculpt QA & wind Jacobian"},
     {"name": "visualize", "handler": "native", "category": "Creative & Procedural Tools", "usage": "visualize <presets|route|qa|export-html>", "summary": "3D CAD cutaways, QA gate & offline HTML5 explainers"},
     {"name": "cad", "handler": "native", "category": "Creative & Procedural Tools", "usage": "cad <presets|measure|validate|boolean|export-step|v6|mcp>", "summary": "Exact B-Rep solids, v6 NURBS/GCS/AP242/GPU CLI, MCP server & STEP export"},
+    {"name": "web", "handler": "native", "category": "Creative & Procedural Tools", "usage": "web <build|dev> <project> [--out DIR] [--port N]", "summary": "Mojo web project to WASM, WGSL shaders & the JavaScript that connects them"},
     {"name": "dxf", "handler": "native", "category": "Creative & Procedural Tools", "usage": "dxf <inspect|export|diff|extrude|viewer|ortho>", "summary": "ASCII DXF inspect/diff, B-Rep extrude, orthographic projection & CAD HTML viewer"},
     {"name": "unrender", "handler": "native", "category": "Creative & Procedural Tools", "usage": "unrender <camera|residuals|walk-clearance|fit|certify> [options]", "summary": "Inverse-rendering camera VP solver, residuals, walk-clearance, PBR fit & asset certification"},
     {"name": "rig", "handler": "native", "category": "Creative & Procedural Tools", "usage": "rig <spec|eval|inertia|contact-sheet>", "summary": "Rig-Pipe DSL, SDLS/FABRIK IK, inertia & contact sheet"},
@@ -5853,6 +5854,14 @@ def _cmd_bench3d(argv: Sequence[str]) -> int:
     )
 
 
+def _cmd_web(argv: Sequence[str]) -> int:
+    """Builds a Mojo web project: `app.mojo` to WASM, `shaders/*.mojo` to WGSL, and the module that connects them."""
+    import flint_web
+
+    mojo_bin, mojo_env = _resolve_mojo_env(ROOT)
+    return flint_web.main(argv, mojo=mojo_bin, env=mojo_env)
+
+
 def _cmd_dxf(argv: Sequence[str]) -> int:
     """Pure-Mojo ASCII DXF Inspector, Revision Diff + Revision Clouds, B-Rep Extruder, Orthographic Projection & Offline CAD HTML Viewer."""
     return _run_mojo_tool(
@@ -8241,6 +8250,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _cmd_bench3d(rest)
         if sub == "dxf":
             return _cmd_dxf(rest)
+        if sub == "web":
+            return _cmd_web(rest)
         if sub == "unrender":
             return _cmd_unrender(rest)
         if sub == "video":

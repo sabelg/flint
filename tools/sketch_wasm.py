@@ -1545,12 +1545,12 @@ def compile_pcg_runtime(mojo, source: Path, destination: Path, *, simd128: bool 
 
 
 def compile_library(mojo, source: Path, destination: Path, exports, *, simd128: bool = True,
-                    stack_size: int = 1 << 22) -> Path:
+                    stack_size: int = 1 << 22, host_math: bool = False) -> Path:
     """Builds a Mojo module that uses `String` and `List` into one `.wasm` without host imports.
 
     Links `flint.wasm.heap_runtime` for memory. Its `flint_heap_alloc` and `flint_heap_free` exports
     let the page pass data in. Memory grows on demand, so the page must read `memory.buffer` again
-    after each call.
+    after each call. With `host_math`, functions such as `sin` may be imported from the page's `Math`.
     """
     destination = Path(destination).resolve()
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -1562,9 +1562,13 @@ def compile_library(mojo, source: Path, destination: Path, exports, *, simd128: 
         heap = _runtime_object(mojo, backend, work, ROOT / "src/flint/wasm/heap_runtime.mojo", "heap", HEAP_EXPORTS)
         libc = work / "libc.o"
         backend.object(Path(__file__).with_name("wasm_libc.ll").read_text(encoding="utf-8"), libc)
+        math = [name + suffix for name in MATH_IMPORTS + AUDIO_EXTRA_MATH_IMPORTS for suffix in ("", "f")]
+        imports = work / "imports"
+        imports.write_text("\n".join(math if host_math else []) + "\n", encoding="utf-8")
         subprocess.run([
             *resolve_wasm_linker(mojo), "--no-entry", "--gc-sections", "--export-memory", "--stack-first",
             "-z", f"stack-size={int(stack_size)}", *[f"--export={sym}" for sym in (*exports, *HEAP_EXPORTS[:2])],
+            f"--allow-undefined-file={imports}",
             "--fatal-warnings", "--strip-debug", str(obj), str(heap), str(libc), "-o", str(destination),
         ], check=True)
     return destination

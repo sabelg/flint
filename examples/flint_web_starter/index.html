@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Flint web starter</title>
+  <style>
+    html, body { margin: 0; height: 100%; background: #05070d; color: #cfd8e6; font: 14px system-ui, sans-serif; }
+    canvas { width: 100%; height: 100%; display: block; }
+    p { position: fixed; left: 16px; bottom: 12px; margin: 0; }
+  </style>
+</head>
+<body>
+  <canvas></canvas>
+  <p></p>
+  <script type="module">
+    import { load, shaders, createRenderPipeline, createUniformBuffer, createBindGroup, writeUniforms } from "./flint_app.js";
+
+    const COUNT = 6000;
+    const note = document.querySelector("p"), canvas = document.querySelector("canvas");
+    try {
+      const adapter = await navigator.gpu?.requestAdapter();
+      if (!adapter) throw new Error("This browser has no WebGPU");
+      const [device, app] = await Promise.all([adapter.requestDevice(), load()]);
+      const context = canvas.getContext("webgpu"), format = navigator.gpu.getPreferredCanvasFormat();
+      context.configure({ device, format, alphaMode: "opaque" });
+
+      const points = app.alloc(COUNT * 16);
+      app.points_init(points, COUNT);
+
+      const add = { srcFactor: "one", dstFactor: "one" };
+      const pipeline = await createRenderPipeline(device, shaders.points, format, {
+        target: { blend: { color: add, alpha: add } }, primitive: { topology: "triangle-strip" },
+      });
+      const view = createUniformBuffer(device, shaders.points, "view");
+      const buffer = device.createBuffer({ size: COUNT * 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+      const group = createBindGroup(device, pipeline, shaders.points, { view, points: buffer });
+
+      let last = performance.now();
+      const frame = (now) => {
+        const ratio = Math.min(devicePixelRatio, 2);
+        canvas.width = Math.max(1, canvas.clientWidth * ratio);
+        canvas.height = Math.max(1, canvas.clientHeight * ratio);
+        const start = performance.now();
+        app.points_step(points, COUNT, Math.max(0, Math.min(0.05, (now - last) / 1000)));
+        const ms = performance.now() - start;
+        last = now;
+        device.queue.writeBuffer(buffer, 0, app.f32(points, COUNT * 4));
+        writeUniforms(device, view, shaders.points, "view", { aspect: canvas.width / canvas.height, time: now / 1000 });
+        const encoder = device.createCommandEncoder();
+        const pass = encoder.beginRenderPass({
+          colorAttachments: [{ view: context.getCurrentTexture().createView(), loadOp: "clear", storeOp: "store", clearValue: [0.02, 0.03, 0.05, 1] }],
+        });
+        pass.setPipeline(pipeline);
+        pass.setBindGroup(0, group);
+        pass.draw(4, COUNT);
+        pass.end();
+        device.queue.submit([encoder.finish()]);
+        if (Math.floor(now / 500) !== Math.floor((now - 17) / 500)) note.textContent = `${COUNT} points moved by Mojo in ${ms.toFixed(2)} ms`;
+        requestAnimationFrame(frame);
+      };
+      requestAnimationFrame(frame);
+    } catch (error) {
+      note.textContent = error.message;
+    }
+  </script>
+</body>
+</html>
