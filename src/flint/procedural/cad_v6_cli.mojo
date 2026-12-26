@@ -2526,13 +2526,15 @@ def _cmd_mojo_wgsl(extra_arg: String = "") -> String:
         src = s
         preset = extra_arg
 
-    var r = compile_mojo_shader_to_wgsl(src)
-    var r_comp = compile_mojo_shader_to_wgsl(sample_mojo_compute_particle_shader())
+    var r = compile_mojo_shader_to_wgsl(src, 3)
+    var r_comp = compile_mojo_shader_to_wgsl(sample_mojo_compute_particle_shader(), 3)
     var ok = r.ok and r_comp.ok
     var errors = 0 if ok else max(1, len(r.errors))
     return (
         '{"command": "mojo-wgsl", "preset": '
         + json_quote(preset)
+        + ', "opt_level": '
+        + String(r.opt_level)
         + ', "lines_in": '
         + String(r.lines_in)
         + ', "lines_out": '
@@ -2543,6 +2545,14 @@ def _cmd_mojo_wgsl(extra_arg: String = "") -> String:
         + String(r.structs_emitted)
         + ', "uniforms": '
         + String(r.uniforms_emitted)
+        + ', "licm_hoisted": '
+        + String(r.licm_hoisted)
+        + ', "pruned": '
+        + String(r.dead_branches_pruned)
+        + ', "strength_opts": '
+        + String(r.strength_reductions)
+        + ', "alu_savings_pct": '
+        + _json_f64(r.est_alu_savings_pct)
         + ', "wgsl_bytes": '
         + String(r.wgsl.byte_length())
         + ', "compute_ok": '
