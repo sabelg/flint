@@ -308,8 +308,8 @@ def test_cad_v6_cli_all_subcommands() raises:
     assert_true('"missing_tiles": 0' in mfp_json)
     assert_true('"label_overlaps": 0' in mfp_json)
 
-    # 36. mojo-wgsl (Pure-Mojo 1.3 GPU shader source -> validated WebGPU WGSL + SPIR-V parity + bundle emission)
-    var mw_json = run_cad_v6_command("mojo-wgsl", "--opt 3 --check-spirv --out /tmp/flint_v6_cli_test.wgsl --emit-layout /tmp/flint_v6_cli_layout.json")
+    # 36. mojo-wgsl (Pure-Mojo 1.3 GPU shader source -> validated WebGPU WGSL + SPIR-V .spv binary + bundle emission)
+    var mw_json = run_cad_v6_command("mojo-wgsl", "--opt 3 --check-spirv --out /tmp/flint_v6_cli_test.wgsl --emit-layout /tmp/flint_v6_cli_layout.json --emit-spirv /tmp/flint_v6_cli_test.spv")
     _assert_cmd_ok("mojo-wgsl", mw_json)
     assert_true('"entry_points": 2' in mw_json)
     assert_true('"compute_ok": true' in mw_json)
@@ -317,6 +317,9 @@ def test_cad_v6_cli_all_subcommands() raises:
     assert_true('"parity_ok": true' in mw_json)
     assert_true('"wgsl_written": true' in mw_json)
     assert_true('"layout_written": true' in mw_json)
+    assert_true('"spv_written": true' in mw_json)
+    assert_true('"fma_fused": 3' in mw_json)
+    assert_true('"dead_consts_pruned": 1' in mw_json)
 
     # 37. Unknown command fails cleanly
     var bad_json = run_cad_v6_command("nonexistent-subcmd")

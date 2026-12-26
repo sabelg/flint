@@ -14,6 +14,12 @@ Tests:
   6. Pillar 3: Multi-line statements, `elif`/`while`, `Float16` (`enable f16;`), `Mat3`/`Mat4`, `Texture2D`/`Sampler`,
      `@workgroup` (`var<workgroup>` + `workgroupBarrier()`), `atomicAdd`, `subgroupAdd`/`subgroupShuffle` (`enable subgroups;`).
   7. Pillar 3: `std140`/`std430` struct alignment analyzer (`@align(16)`, `Vec3` trap detection) & `bind_group_json`.
+  8. SPIR-V cross-target parity and shader bundle I/O.
+  9. Round 1 refinements: post-strength constant folding, single-atom paren cleanup, `/ 16.0` & `/ 32.0`,
+     clean `for`-loop integer literal bounds, and `-O3` type-safe scalar `fma(a, b, c)` fusion.
+  10. Round 2 refinements: Pass 8 dead `const` elimination, algebraic identity simplifications
+      (`pow(x, 1.0|0.0)`, `x * 1.0`, `1.0 * x`, `x +/- 0.0` with boundary guards), and `std140`
+      `"auto_pack"` field reordering JSON suggestions.
 """
 
 from std.testing import assert_equal, assert_true
@@ -152,13 +158,13 @@ def fs_main(uv: Vec2 @location(0)) -> Vec4 @location(0):
     assert_true(not ("fn unused_dead_helper(" in r3.wgsl))
     assert_true("fn sq_add(" in r0.wgsl)
 
-    # Algebraic rewrites
-    assert_true("((x) * (x) * (x))" in r3.wgsl)
-    assert_true("(((x) * (x)) * ((x) * (x)))" in r3.wgsl)
+    # Algebraic rewrites (with post-strength constant folding & single-atom paren cleanup)
+    assert_true("(x * x * x)" in r3.wgsl)
+    assert_true("((x * x) * (x * x))" in r3.wgsl)
     assert_true("sqrt(x)" in r3.wgsl)
     assert_true("inverseSqrt(x + 0.1)" in r3.wgsl)
-    assert_true("dot(v, v) < ((rad) * (rad))" in r3.wgsl)
-    assert_true("dot(v, v) < ((0.5) * (0.5))" in r3.wgsl)
+    assert_true("dot(v, v) < (rad * rad)" in r3.wgsl)
+    assert_true("dot(v, v) < 0.25" in r3.wgsl)
     assert_true("length(v) < rad + 1.0" in r3.wgsl)  # unsafe complex RHS kept untouched
     assert_true("uv.x * 0.5 + uv.y * 0.25 + uv.x * 0.125" in r3.wgsl)
     assert_true("uv.x / 2.05" in r3.wgsl)  # non-pow2 prefix not corrupted
@@ -430,6 +436,204 @@ def test_8_spirv_cross_target_parity_and_bundle_io() raises:
     )
 
 
+def test_9_post_strength_folding_clean_loops_and_fma() raises:
+    var src = String(
+"""struct Params:
+    n_iters: Int32
+    scale: Float32
+    pad0: Float32
+    pad1: Float32
+
+@uniform(0, 0)
+var prm: Params
+
+@fragment
+def fs_main(uv: Vec2 @location(0)) -> Vec4 @location(0):
+    var pos = Vec3(uv.x, uv.y, 0.5)
+    var inv_r = 1.0 / (uv.x + 1.0)
+    var sq = pow(inv_r, 2.0)
+    var tau = (2.0 * 3.14159)
+    var acc = uv.x / 16.0 + uv.y / 32.0 + sq + tau
+    if length(pos) > 1.35:
+        acc += 1.0
+    for i in range(48):
+        acc += Float32(i) * 0.01
+    for j in range(-1, 2):
+        acc += Float32(j) * 0.1
+    for k in range(prm.n_iters):
+        acc += Float32(k) * 0.001
+    var s_fma = 0.25 + 0.75 * uv.x
+    var prec_guard = 0.25 + 0.75 * uv.x * uv.y
+    var sub_guard = uv.y - 0.25 + 0.75 * uv.x
+    var v_tint = Vec3(0.2, 0.4, 0.6) * (0.1 + 0.9 * prm.scale)
+    var v_no_fma = v_tint * 0.5 + Vec3(0.5, 0.5, 0.5)
+    return Vec4(acc + s_fma + prec_guard + sub_guard, v_no_fma.x, v_no_fma.y, 1.0)
+"""
+    )
+    var r = compile_mojo_shader_to_wgsl(src, 3)
+    assert_true(r.ok)
+    assert_equal(len(r.errors), 0)
+
+    # 1. Post-strength constant folding, / 16.0 & / 32.0, single-atom paren cleanup
+    assert_true("dot(pos, pos) > 1.8225" in r.wgsl)
+    assert_true("uv.x * 0.0625 + uv.y * 0.03125" in r.wgsl)
+    assert_true("(inv_r * inv_r)" in r.wgsl)
+    assert_true(not ("((inv_r) * (inv_r))" in r.wgsl))
+    assert_true("= 6.28318;" in r.wgsl)
+
+    # 2. Clean WGSL for-loop integer literal bounds
+    assert_true("for (var i: i32 = 0i; i < 48i; i++)" in r.wgsl)
+    assert_true("for (var j: i32 = -1i; j < 2i; j++)" in r.wgsl)
+    assert_true("for (var k: i32 = 0i; k < i32(prm.n_iters); k++)" in r.wgsl)
+    assert_true(not ("i32(0i)" in r.wgsl))
+    assert_true(not ("i32(48)" in r.wgsl))
+    assert_true(not ("i32(-1)" in r.wgsl))
+    assert_true(not ("i32(2)" in r.wgsl))
+
+    # 3. Type-safe scalar fma() fusion + precedence & sign guards
+    assert_true("fma(0.75, uv.x, 0.25)" in r.wgsl)
+    assert_true("fma(0.9, prm.scale, 0.1)" in r.wgsl)
+    assert_true("0.25 + 0.75 * uv.x * uv.y" in r.wgsl)  # followed by `*`, must NOT fuse
+    assert_true("uv.y - 0.25 + 0.75 * uv.x" in r.wgsl)  # preceded by `-`, must NOT fuse
+    assert_equal(r.fma_fused, 2)
+
+    # 4. Preset 01 PBR Raymarcher -O0 vs -O3 verification
+    var p0 = compile_mojo_shader_to_wgsl(sample_mojo_pbr_raymarch_shader(), 0)
+    var p3 = compile_mojo_shader_to_wgsl(sample_mojo_pbr_raymarch_shader(), 3)
+    assert_true(p0.ok)
+    assert_true(p3.ok)
+    assert_equal(len(p3.errors), 0)
+    assert_equal(p0.fma_fused, 0)
+    assert_true(not ("fma(" in p0.wgsl))
+    assert_true("for (var i: i32 = 0i; i < 48i; i++)" in p3.wgsl)
+    assert_true(not ("i32(0i)" in p3.wgsl))
+    assert_true(not ("i32(48)" in p3.wgsl))
+    assert_true(p3.fma_fused >= 2)
+    assert_true("fma(0.25, inv_len, 0.85)" in p3.wgsl)
+    assert_true("fma(0.5, n.y, 0.5)" in p3.wgsl)
+    assert_true("fma(0.92, diff, 0.18)" in p3.wgsl)
+    print(
+        "[PASS] Test 9 Post-Strength Folding + Clean Loops + FMA Fusion | custom_fma=", r.fma_fused,
+        "preset01_fma=", p3.fma_fused,
+        "preset01_alu=", p0.est_alu_unopt, "->", p3.est_alu_opt,
+        "(saved", p3.est_alu_savings_pct, "%)",
+    )
+
+
+def test_10_dead_consts_identities_and_auto_pack() raises:
+    # 1. Preset 01 `-O0` vs `-O3`: dead `const ENABLE_DEBUG_HEATMAP` eliminated in `-O3`, preserved in `-O0`
+    var p0 = compile_mojo_shader_to_wgsl(sample_mojo_pbr_raymarch_shader(), 0)
+    var p3 = compile_mojo_shader_to_wgsl(sample_mojo_pbr_raymarch_shader(), 3)
+    assert_true(p0.ok)
+    assert_true(p3.ok)
+    assert_equal(len(p3.errors), 0)
+    assert_equal(p0.dead_consts_pruned, 0)
+    assert_true("const ENABLE_DEBUG_HEATMAP" in p0.wgsl)
+    assert_true(p3.dead_consts_pruned >= 1)
+    assert_true(not ("const ENABLE_DEBUG_HEATMAP" in p3.wgsl))
+    assert_true(not ('"auto_pack"' in p3.bind_group_json))  # Clean 16-byte Uniforms has zero padding!
+
+    # 2. Custom shader: dead consts (pruned) + live const (kept) + identity simplifications + guards + auto_pack JSON
+    var src = String(
+"""comptime ENABLE_DEBUG_HEATMAP: Bool = False
+comptime STEPS: Int = 48
+comptime LIVE_TINT = Vec3(0.25, 0.5, 0.75)
+
+struct TrappedUniform:
+    scale: Float32
+    pos: Vec3
+    uv: Vec2
+    m3: Mat3
+
+struct TrappedPair:
+    scale: Float32
+    pos: Vec3
+
+struct CleanPacked:
+    pos: Vec3
+    scale: Float32
+
+@uniform(0, 0)
+var trapped: TrappedUniform
+
+@uniform(0, 1)
+var pair_u: TrappedPair
+
+@uniform(0, 2)
+var clean_u: CleanPacked
+
+@fragment
+def fs_main(uv: Vec2 @location(0)) -> Vec4 @location(0):
+    var x = uv.x + clean_u.scale
+    var y = uv.y + pair_u.scale
+    var p1 = pow(x, 1.0)
+    var p0 = pow(x, 0.0)
+    var m_r = x * 1.0
+    var m_l = 1.0 * x
+    var a0 = x + 0.0
+    var s0 = x - 0.0
+    var g_dec = 0.1 * x
+    var g_num = 21.0 * x
+    var g_add = x + 0.05
+    var g_prec = x + 0.0 * y
+    var g_div = y / 1.0 * x
+    var acc: Float32 = 0.0
+    for i in range(STEPS):
+        acc += Float32(i) * 0.01
+    if ENABLE_DEBUG_HEATMAP:
+        acc = 99.0
+    var col = LIVE_TINT + trapped.m3 * (trapped.pos * trapped.scale + pair_u.pos + clean_u.pos)
+    var sum_v = p1 + p0 + m_r + m_l + a0 + s0 + g_dec + g_num + g_add + g_prec + g_div + acc + trapped.uv.x
+    return Vec4(col.x + sum_v, col.y, col.z, 1.0)
+"""
+    )
+    var r = compile_mojo_shader_to_wgsl(src, 3)
+    assert_true(r.ok)
+    assert_equal(len(r.errors), 0)
+
+    # Pass 8: Dead consts pruned, live const preserved
+    assert_equal(r.dead_consts_pruned, 2)
+    assert_true(not ("const ENABLE_DEBUG_HEATMAP" in r.wgsl))
+    assert_true(not ("const STEPS" in r.wgsl))
+    assert_true("const LIVE_TINT =" in r.wgsl)
+
+    # Identity simplifications fired cleanly
+    assert_true("let p1 = x;" in r.wgsl)
+    assert_true("let p0 = 1.0;" in r.wgsl)
+    assert_true("let m_r = x;" in r.wgsl)
+    assert_true("let m_l = x;" in r.wgsl)
+    assert_true("let a0 = x;" in r.wgsl)
+    assert_true("let s0 = x;" in r.wgsl)
+    assert_true(not ("pow(" in r.wgsl))
+
+    # Boundary & precedence guards preserved unsafe expressions intact
+    assert_true("let g_dec = 0.1 * x;" in r.wgsl)
+    assert_true("let g_num = 21.0 * x;" in r.wgsl)
+    assert_true("let g_add = x + 0.05;" in r.wgsl)
+    assert_true("let g_prec = x + 0.0 * y;" in r.wgsl)
+    assert_true("let g_div = y / 1.0 * x;" in r.wgsl)
+
+    # std140 auto_pack JSON suggestions on padded @uniform structs
+    var js = r.bind_group_json
+    assert_true(
+        '"auto_pack": {"packed_size_bytes": 80, "bytes_saved": 16, "suggested_order": ["m3", "pos", "scale", "uv"]}'
+        in js
+    )
+    assert_true(
+        '"auto_pack": {"packed_size_bytes": 16, "bytes_saved": 16, "suggested_order": ["pos", "scale"]}'
+        in js
+    )
+    # CleanPacked (`pos: Vec3; scale: Float32`) has 0 padding and no auto_pack entry
+    assert_true('"name": "clean_u", "space": "uniform", "type": "CleanPacked", "struct_size_bytes": 16, "fields": [{"name": "pos", "type": "vec3<f32>", "offset": 0, "size": 12, "align": 16}, {"name": "scale", "type": "f32", "offset": 12, "size": 4, "align": 4}]}' in js)
+    print(
+        "[PASS] Test 10 Dead Const Elim + Identity Opts + std140 Auto-Pack | preset01_dead_consts=",
+        p3.dead_consts_pruned,
+        "custom_dead_consts=", r.dead_consts_pruned,
+        "strength_opts=", r.strength_reductions,
+        "trapped_saved=16B pair_saved=16B",
+    )
+
+
 def main() raises:
     print("=== Flint Pure-Mojo -> WGSL Optimizing Shader Compiler Verification ===")
     test_1_mojo_pbr_raymarch_o0_vs_o3()
@@ -440,4 +644,6 @@ def main() raises:
     test_6_webgpu_features_multiline_control_flow()
     test_7_std140_alignment_and_bind_group_json()
     test_8_spirv_cross_target_parity_and_bundle_io()
-    print("=== ALL 8 PURE-MOJO -> WGSL & SPIR-V PARITY TESTS PASSED (ZERO WARNINGS) ===")
+    test_9_post_strength_folding_clean_loops_and_fma()
+    test_10_dead_consts_identities_and_auto_pack()
+    print("=== ALL 10 PURE-MOJO -> WGSL & SPIR-V PARITY TESTS PASSED (ZERO WARNINGS) ===")

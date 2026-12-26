@@ -142,6 +142,7 @@ from flint.render.mojo_shader_bundle import (
     format_bundle_parity_json,
     verify_wgsl_spirv_cross_target_parity,
     write_shader_bundle_files,
+    write_spirv_binary_file,
 )
 from flint.render.mojo_to_wgsl import (
     compile_mojo_shader_to_wgsl,
@@ -2538,6 +2539,7 @@ def _cmd_mojo_wgsl(extra_arg: String = "") -> String:
     var opt_level: Int = 3
     var out_wgsl_path = String("")
     var out_layout_path = String("")
+    var out_spirv_path = String("")
     var src_arg = String("")
 
     var toks = _split_ws_tokens(extra_arg)
@@ -2560,6 +2562,9 @@ def _cmd_mojo_wgsl(extra_arg: String = "") -> String:
             ti += 2
         elif tok == "--emit-layout" and ti + 1 < len(toks):
             out_layout_path = toks[ti + 1]
+            ti += 2
+        elif tok == "--emit-spirv" and ti + 1 < len(toks):
+            out_spirv_path = toks[ti + 1]
             ti += 2
         elif tok == "--check-spirv":
             ti += 1
@@ -2589,10 +2594,15 @@ def _cmd_mojo_wgsl(extra_arg: String = "") -> String:
     var write_res = write_shader_bundle_files(out_wgsl_path, out_layout_path, r.wgsl, r.bind_group_json)
     var wgsl_written = write_res[0]
     var layout_written = write_res[1]
+    var spv_written = False
+    if out_spirv_path.byte_length() > 0:
+        spv_written = write_spirv_binary_file(out_spirv_path, parity.primary_spirv_words)
     var write_ok = True
     if out_wgsl_path.byte_length() > 0 and not wgsl_written:
         write_ok = False
     if out_layout_path.byte_length() > 0 and not layout_written:
+        write_ok = False
+    if out_spirv_path.byte_length() > 0 and not spv_written:
         write_ok = False
     var ok = r.ok and r_comp.ok and parity.parity_ok and write_ok
     var errors = 0 if ok else max(1, len(r.errors))
@@ -2619,6 +2629,10 @@ def _cmd_mojo_wgsl(extra_arg: String = "") -> String:
         + String(r.unrolled_loops)
         + ', "dead_fns_pruned": '
         + String(r.dead_fns_pruned)
+        + ', "dead_consts_pruned": '
+        + String(r.dead_consts_pruned)
+        + ', "fma_fused": '
+        + String(r.fma_fused)
         + ', "pruned": '
         + String(r.dead_branches_pruned)
         + ', "strength_opts": '
@@ -2637,6 +2651,8 @@ def _cmd_mojo_wgsl(extra_arg: String = "") -> String:
         + _json_bool(wgsl_written)
         + ', "layout_written": '
         + _json_bool(layout_written)
+        + ', "spv_written": '
+        + _json_bool(spv_written)
         + ', "errors": '
         + String(errors)
         + ', "ok": '
