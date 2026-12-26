@@ -7,7 +7,7 @@ Verifies all 7 EngineApp plugins (`WindowPlugin`, `InputPlugin`, `PhysicsPlugin`
      (headless mode opens zero OS display/evdev FDs).
   3. `PhysicsPlugin`: real gravity & floor collision, `TriggerVolume` & `PhysicsEvent`
      frame-swap delivery, `CharacterControllerComponent`, `VehicleComponent`,
-     `Aero6DofComponent`, `ClothMeshComponent`, teleport sync, and despawn cleanup.
+     `Aero6DofComponent`, `TearableClothComponent`, teleport sync, and despawn cleanup.
   4. `AnimPlugin`: `AnimAssetCache` model + graph evaluation, `FootPlantSolver`,
      `RagdollStateMachine` (`step_world=False` two-way coupling without double-stepping
      `PhysicsWorld`), and `BoneSocketComponent` kinematic physics sync.
@@ -25,7 +25,7 @@ from std.collections import List
 from std.ffi import external_call
 from std.math import abs, isfinite, sin
 from std.memory import bitcast
-from std.testing import assert_equal, assert_true
+from std.testing import assert_equal, assert_false, assert_true
 
 from flint.ai import (
     AiPlugin,
@@ -78,9 +78,6 @@ from flint.anim.sync import ClipInfo
 from flint.app import (
     AppConfig,
     EngineApp,
-    GameFlow,
-    GameStateMachine,
-    GameTimer,
     STAGE_FIRST,
     STAGE_FIXED_UPDATE,
     STAGE_LAST,
@@ -89,6 +86,11 @@ from flint.app import (
     STAGE_SHUTDOWN,
     STAGE_STARTUP,
     STAGE_UPDATE,
+)
+from flint.app.flow import (
+    GameFlow,
+    GameStateMachine,
+    GameTimer,
     SaveSlotStore,
     Tween,
 )
@@ -99,12 +101,11 @@ from flint.assets import (
     ASSET_KIND_MESH,
     ASSET_KIND_RAW,
     ASSET_KIND_TEXTURE,
-    AssetPlugin,
     AssetRef,
-    AssetServer,
     AssetUuid,
-    SceneAssetResolver,
 )
+from flint.assets.asset_plugin import AssetPlugin, SceneAssetResolver
+from flint.assets.server import AssetServer
 from flint.assets.cooker_v2 import cook_workspace
 from flint.assets.flmat import FlmatAsset, load_flmat_bytes, save_flmat_file
 from flint.assets.flpk_v3 import (
@@ -172,6 +173,7 @@ from flint.net.plugin import (
     NetworkIdentityComponent,
     PredictionResource,
     ReplicationComponent,
+    ReplicationGraphResource,
     RollbackInputComponent,
     RollbackSessionResource,
     register_net_codecs,
@@ -184,7 +186,6 @@ from flint.physics.joints import JOINT_WELD
 from flint.physics.plugin import (
     Aero6DofComponent,
     CharacterControllerComponent,
-    ClothMeshComponent,
     ColliderComponent,
     JointComponent,
     OnEnter,
@@ -193,6 +194,7 @@ from flint.physics.plugin import (
     PhysicsPlugin,
     PhysicsSyncStateResource,
     RigidBodyComponent,
+    TearableClothComponent,
     TriggerEventsResource,
     VehicleComponent,
     entity_from_body,
@@ -208,7 +210,8 @@ from flint.physics.world import (
     PhysicsWorld,
     TRIGGER_ENTER,
 )
-from flint.physics.xpbd import ParticleMesh, RigidAttachment
+from flint.physics.xpbd import RigidAttachment
+from flint.physics.xpbd_tear import TearableCloth
 from flint.render.material_graph import MaterialAsset
 from flint.render.plugin import (
     CameraComponent,
@@ -448,14 +451,14 @@ def test_physics_plugin_gravity_triggers_events_kcc_vehicle_aero_cloth() raises:
     )
     _ = app.world.insert[Aero6DofComponent](aero_e, aero_comp)
 
-    # ClothMesh entity
+    # TearableCloth entity
     var cloth_e = app.world.spawn()
-    var pm = ParticleMesh()
-    var p0 = pm.add_particle(Vec3(3.0, 3.0, 3.0), mass=0.0)
-    var p1 = pm.add_particle(Vec3(3.0, 2.0, 3.0), mass=0.5)
-    pm.add_link(p0, p1)
-    pm.pin(p0, Vec3(3.0, 3.0, 3.0))
-    _ = app.world.insert[ClothMeshComponent](cloth_e, ClothMeshComponent(pm^))
+    var tc = TearableCloth()
+    var p0 = tc.add_particle(Vec3(3.0, 3.0, 3.0), Float32(0.0))
+    var p1 = tc.add_particle(Vec3(3.0, 2.0, 3.0), Float32(2.0))
+    tc.add_edge(p0, p1)
+    tc.add_anchor(p0, Vec3(3.0, 3.0, 3.0))
+    _ = app.world.insert[TearableClothComponent](cloth_e, TearableClothComponent(tc^))
 
     var pev_cursor = 0
     var tev_cursor = 0
@@ -487,7 +490,7 @@ def test_physics_plugin_gravity_triggers_events_kcc_vehicle_aero_cloth() raises:
     var aero_pos = app.world.get[LocalTransform](aero_e).translation
     assert_true(aero_pos.z > Float32(20.0))
 
-    var cloth_y = app.world.get_ptr[ClothMeshComponent](cloth_e).value()[unsafe_offset=0].mesh.position[1].y
+    var cloth_y = app.world.get_ptr[TearableClothComponent](cloth_e).value()[unsafe_offset=0].cloth.position[1].y
     assert_true(cloth_y < Float32(2.9))
 
     # Despawn dynamic box and verify body count drops on next step
@@ -743,6 +746,7 @@ def test_net_plugin_virtual_sim_replication() raises:
     server_app.step_one_frame(Float32(0.20))
     assert_equal(net_clock.packets_sent - hitch_start, UInt64(1))
 
+    assert_true(1 in server_app.resources.get_ptr[ReplicationGraphResource]().value()[].graph.entities)
     # Server despawn -> DIRTY_DESTROY -> client despawn
     assert_true(server_app.world.despawn(srv_e))
     for _ in range(10):
@@ -750,7 +754,7 @@ def test_net_plugin_virtual_sim_replication() raises:
         sim.advance_ms(Float64(dt) * 1000.0)
         client_app.step_one_frame(dt)
 
-    assert_true(not server_app.resources.get_ptr[NetReplicationResource]().value()[unsafe_offset=0].replicator.entities[1].active)
+    assert_false(1 in server_app.resources.get_ptr[ReplicationGraphResource]().value()[].graph.entities)
     assert_true(not client_app.resources.get_ptr[NetReplicationResource]().value()[unsafe_offset=0].receiver.entities[1].active)
     assert_true(not client_app.world.is_alive(cli_e))
 
@@ -776,12 +780,14 @@ def test_snapshot_blob_and_component_registry_all_schemas() raises:
     car.setup_four_wheel_car()
     _ = w.insert[VehicleComponent](e, VehicleComponent(car^, throttle=0.75))
     _ = w.insert[Aero6DofComponent](e, Aero6DofComponent(Aero6DofState(Vec3(0.0, 100.0, 0.0), Vec3(0.0, 0.0, 50.0))))
-    var pm = ParticleMesh()
-    var p0 = pm.add_particle(Vec3(0.0, 2.0, 0.0), 1.0)
-    var p1 = pm.add_particle(Vec3(1.0, 2.0, 0.0), 1.0)
-    pm.add_link(p0, p1)
-    var atts: List[RigidAttachment] = [RigidAttachment(p0, -1, Vec3(0.1, 0.2, 0.3))]
-    _ = w.insert[ClothMeshComponent](e, ClothMeshComponent(pm^, atts^, wind=Vec3(1.0, 0.0, 0.0)))
+    var tc = TearableCloth()
+    var p0 = tc.add_particle(Vec3(0.0, 2.0, 0.0), Float32(1.0))
+    var p1 = tc.add_particle(Vec3(1.0, 2.0, 0.0), Float32(1.0))
+    tc.add_edge(p0, p1)
+    tc.rigid_attachments.append(RigidAttachment(p0, -1, Vec3(0.1, 0.2, 0.3)))
+    var tc_comp = TearableClothComponent(tc^)
+    tc_comp.wind = Vec3(1.0, 0.0, 0.0)
+    _ = w.insert[TearableClothComponent](e, tc_comp^)
 
     _ = w.insert[SkeletonComponent](e, SkeletonComponent(UInt64(77), SkeletonInstance(3)))
     var ac = AnimatorComponent(UInt64(88), apply_root_motion=True, enable_foot_plant=True)
@@ -819,8 +825,8 @@ def test_snapshot_blob_and_component_registry_all_schemas() raises:
     assert_true(w2.has[RigidBodyComponent](e))
     assert_equal(len(w2.get_ptr[ColliderComponent](e).value()[unsafe_offset=0].points), 4)
     assert_true(abs(w2.get_ptr[VehicleComponent](e).value()[unsafe_offset=0].throttle - Float32(0.75)) < Float32(1.0e-5))
-    assert_equal(w2.get_ptr[ClothMeshComponent](e).value()[unsafe_offset=0].mesh.count(), 2)
-    assert_equal(len(w2.get_ptr[ClothMeshComponent](e).value()[unsafe_offset=0].attachments), 1)
+    assert_equal(w2.get_ptr[TearableClothComponent](e).value()[unsafe_offset=0].cloth.vertex_count(), 2)
+    assert_equal(len(w2.get_ptr[TearableClothComponent](e).value()[unsafe_offset=0].cloth.rigid_attachments), 1)
     assert_equal(w2.get_ptr[BoneSocketComponent](e).value()[unsafe_offset=0].attachment.name, "SwordSocket")
     assert_equal(w2.get_ptr[AudioEmitterComponent](e).value()[unsafe_offset=0].asset_path, "sfx/boom.qoa")
     assert_equal(w2.get_ptr[NetworkIdentityComponent](e).value()[unsafe_offset=0].net_id, 42)
@@ -907,6 +913,9 @@ def test_plugin_idempotency_transform_ticks_and_generic_ids() raises:
     app.add_plugin(AudioPlugin(headless=True))
     app.add_plugin(RenderPlugin(tier=RENDER_TIER_0_HEADLESS_SIMD, width=64, height=64))
     app.add_plugin(NetPlugin())
+    var registered_counts = List[Int]()
+    for index in range(len(app.schedule.stages)):
+        registered_counts.append(len(app.schedule.stages[index].systems))
 
     app.add_plugin(WindowPlugin(headless=True))
     app.add_plugin(InputPlugin())
@@ -918,11 +927,28 @@ def test_plugin_idempotency_transform_ticks_and_generic_ids() raises:
     app.startup()
 
     assert_equal(len(app.schedule.stages[STAGE_FIRST].systems), 3)
-    assert_equal(len(app.schedule.stages[STAGE_PRE_UPDATE].systems), 2)
-    assert_equal(len(app.schedule.stages[STAGE_FIXED_UPDATE].systems), 3)
-    assert_equal(len(app.schedule.stages[STAGE_UPDATE].systems), 4)
-    assert_equal(len(app.schedule.stages[STAGE_POST_UPDATE].systems), 2)
-    assert_equal(len(app.schedule.stages[STAGE_LAST].systems), 2)
+    assert_equal(len(app.schedule.stages[STAGE_PRE_UPDATE].systems), 3)
+    assert_true(app.has_system(STAGE_PRE_UPDATE, "flint.physics.pre_sync"))
+    assert_true(app.has_system(STAGE_PRE_UPDATE, "flint.anim.ragdoll_cleanup"))
+    assert_true(app.has_system(STAGE_PRE_UPDATE, "flint.audio.voice_tap_pump"))
+    for index in range(len(registered_counts)):
+        assert_equal(len(app.schedule.stages[index].systems), registered_counts[index])
+    assert_equal(len(app.schedule.stages[STAGE_FIXED_UPDATE].systems), 6)
+    assert_true(app.has_system(STAGE_FIXED_UPDATE, "flint.scene.snapshot_prev_transforms"))
+    assert_true(app.has_system(STAGE_FIXED_UPDATE, "flint.physics.destruction"))
+    assert_true(app.has_system(STAGE_FIXED_UPDATE, "flint.anim.ragdoll_pd_fixed"))
+    assert_true(app.has_system(STAGE_FIXED_UPDATE, "flint.net.rollback_driver"))
+    assert_true(app.has_system(STAGE_UPDATE, "flint.anim.facial"))
+    assert_true(app.has_system(STAGE_UPDATE, "flint.anim.secondary_motion"))
+    assert_true(app.has_system(STAGE_UPDATE, "flint.anim.neural_motion"))
+    assert_true(app.has_system(STAGE_UPDATE, "flint.anim.post_ik_deformation"))
+    assert_equal(len(app.schedule.stages[STAGE_UPDATE].systems), 14)
+    assert_true(app.has_system(STAGE_UPDATE, "flint.anim.modular_apparel"))
+    assert_true(app.has_system(STAGE_UPDATE, "flint.anim.flrig_v2_runtime"))
+    assert_equal(len(app.schedule.stages[STAGE_POST_UPDATE].systems), 3)
+    assert_true(app.has_system(STAGE_POST_UPDATE, "flint.physics.render_sync"))
+    assert_true(app.has_system(STAGE_LAST, "flint.audio.music_director"))
+    assert_equal(len(app.schedule.stages[STAGE_LAST].systems), 3)
     assert_equal(len(app.schedule.stages[STAGE_SHUTDOWN].systems), 5)
 
     # 3. Between-frame and due_steps=0 TransformPlugin propagation
@@ -965,11 +991,11 @@ def test_physics_non_rb_despawn_and_snapshot_restore() raises:
     _ = app.world.insert[Aero6DofComponent](aero_e, Aero6DofComponent())
 
     var cloth_e = app.world.spawn()
-    var pm = ParticleMesh()
-    var p0 = pm.add_particle(Vec3(0.0, 3.0, 0.0), 0.0)
-    var p1 = pm.add_particle(Vec3(1.0, 3.0, 0.0), 0.5)
-    pm.add_link(p0, p1)
-    _ = app.world.insert[ClothMeshComponent](cloth_e, ClothMeshComponent(pm^))
+    var tc = TearableCloth()
+    var p0 = tc.add_particle(Vec3(0.0, 3.0, 0.0), Float32(0.0))
+    var p1 = tc.add_particle(Vec3(1.0, 3.0, 0.0), Float32(2.0))
+    tc.add_edge(p0, p1)
+    _ = app.world.insert[TearableClothComponent](cloth_e, TearableClothComponent(tc^))
 
     var trig_e = app.world.spawn()
     _ = app.world.insert[LocalTransform](trig_e, LocalTransform(Vec3(0.0, 1.0, 0.0)))
@@ -999,7 +1025,7 @@ def test_physics_non_rb_despawn_and_snapshot_restore() raises:
     ref pw = app.resources.get_ptr[PhysicsWorld]().value()[unsafe_offset=0]
     assert_true(not pw.vehicles[0].active)
     assert_true(not pw.aero_bodies[0].active)
-    assert_true(not pw.xpbd_meshes[0].active)
+    assert_true(not pw.tear_cloths[0].active)
     assert_true(not pw.triggers[0].active)
     assert_true(pw.joints[0].broken)
     assert_true(pw.six_dof_joints[0].broken)
@@ -2511,7 +2537,7 @@ def test_physics_collider_update_and_joint_rb_replace() raises:
     app.shutdown()
 
 
-def test_net_plugin_before_transform_plugin_zero_lag() raises:
+def test_net_plugin_before_transform_plugin_zero_lag(use_graph: Bool) raises:
     var sim = VirtualNetSim(
         seed=0x2244668811335577,
         one_way_latency_ms=5.0,
@@ -2531,6 +2557,7 @@ def test_net_plugin_before_transform_plugin_zero_lag() raises:
     srv_app.add_plugin(TransformPlugin())
     srv_app.startup()
     assert_equal(len(srv_app.schedule.stages[STAGE_POST_UPDATE].systems), 2)
+    srv_app.resources.get_ptr_mut[NetConfigResource]().value()[].use_replication_graph = use_graph
     srv_app.resources.get_ptr_mut[NetConfigResource]().value()[unsafe_offset=0].mode = NET_MODE_VIRTUAL
     srv_app.resources.get_ptr_mut[NetTransportResource]().value()[unsafe_offset=0].attach_virtual_hub(srv_hub^)
 
@@ -2539,6 +2566,7 @@ def test_net_plugin_before_transform_plugin_zero_lag() raises:
     cli_app.add_plugin(TransformPlugin())
     cli_app.startup()
     assert_equal(len(cli_app.schedule.stages[STAGE_POST_UPDATE].systems), 2)
+    cli_app.resources.get_ptr_mut[NetConfigResource]().value()[].use_replication_graph = use_graph
     cli_app.resources.get_ptr_mut[NetConfigResource]().value()[unsafe_offset=0].mode = NET_MODE_VIRTUAL
     cli_app.resources.get_ptr_mut[NetTransportResource]().value()[unsafe_offset=0].attach_virtual_hub(cli_hub^)
 
@@ -2564,14 +2592,16 @@ def test_net_plugin_before_transform_plugin_zero_lag() raises:
     srv_app.world.get_ptr_mut[LocalTransform](srv_e).value()[unsafe_offset=0].translation.x = Float32(50.0)
     srv_app.step_one_frame(dt)
     assert_true(abs(srv_app.world.get[GlobalTransform](srv_e).translation.x - Float32(50.0)) < Float32(1.0e-4))
-    ref srv_rep = srv_app.resources.get_ptr[NetReplicationResource]().value()[unsafe_offset=0].replicator
-    var found_slot = -1
-    for i in range(len(srv_rep.entities)):
-        if srv_rep.entities[i].active and srv_rep.entities[i].net_id == 10:
-            found_slot = i
-            break
-    assert_true(found_slot >= 0)
-    assert_true(abs(srv_rep.entities[found_slot].pos.x - Float32(50.0)) < Float32(1.0e-4))
+    var captured_x: Float32
+    if use_graph:
+        ref graph = srv_app.resources.get_ptr[ReplicationGraphResource]().value()[].graph
+        assert_true(10 in graph.entities)
+        captured_x = graph.entities[10].pos.x
+    else:
+        ref replicator = srv_app.resources.get_ptr[NetReplicationResource]().value()[].replicator
+        assert_true(replicator.entities[10].active)
+        captured_x = replicator.entities[10].pos.x
+    assert_true(abs(captured_x - Float32(50.0)) < Float32(1.0e-4))
 
     for _ in range(5):
         srv_app.step_one_frame(dt)
@@ -4856,7 +4886,8 @@ def main() raises:
     print("[PASS] test_physics_collider_update_and_joint_rb_replace")
     passed += 1
 
-    test_net_plugin_before_transform_plugin_zero_lag()
+    test_net_plugin_before_transform_plugin_zero_lag(use_graph=True)
+    test_net_plugin_before_transform_plugin_zero_lag(use_graph=False)
     print("[PASS] test_net_plugin_before_transform_plugin_zero_lag")
     passed += 1
 

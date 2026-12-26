@@ -16,7 +16,7 @@ from std.hash import Hasher
 from std.sys import inlined_assembly
 from std.sys.info import CompilationTarget
 from flint.platform.dynlib import dl_open, dl_sym, dl_close
-from flint.platform.os import EINTR, close_fd, last_errno
+from flint.platform.os import EINTR, close_fd, last_errno, _darwin_arm64_fcntl
 
 comptime IS_WINDOWS: Bool = (not CompilationTarget.is_linux()) and (not CompilationTarget.is_macos())
 
@@ -75,6 +75,18 @@ comptime _AF_INET6: Int32 = (
     WIN32_AF_INET6 if IS_WINDOWS else (DARWIN_AF_INET6 if CompilationTarget.is_macos() else LINUX_AF_INET6)
 )
 comptime _SOCK_DGRAM: Int32 = 2
+comptime _SOCK_STREAM: Int32 = 1
+comptime OS_AF_INET6: Int32 = _AF_INET6
+comptime OS_SOCK_STREAM: Int32 = _SOCK_STREAM
+comptime OS_SOL_SOCKET: Int32 = (
+    WIN32_SOL_SOCKET if IS_WINDOWS else (DARWIN_SOL_SOCKET if CompilationTarget.is_macos() else LINUX_SOL_SOCKET)
+)
+comptime OS_SO_REUSEADDR: Int32 = (
+    WIN32_SO_REUSEADDR if IS_WINDOWS else (DARWIN_SO_REUSEADDR if CompilationTarget.is_macos() else LINUX_SO_REUSEADDR)
+)
+comptime OS_IPV6_V6ONLY: Int32 = (
+    WIN32_IPV6_V6ONLY if IS_WINDOWS else (DARWIN_IPV6_V6ONLY if CompilationTarget.is_macos() else LINUX_IPV6_V6ONLY)
+)
 comptime _SOCK_DGRAM_NONBLOCK_CLOEXEC: Int32 = 2 | 2048 | 524288
 comptime _SOL_SOCKET: Int32 = (
     WIN32_SOL_SOCKET if IS_WINDOWS else (DARWIN_SOL_SOCKET if CompilationTarget.is_macos() else LINUX_SOL_SOCKET)
@@ -180,31 +192,6 @@ def _darwin_errno() -> Int32:
         return external_call["__error", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0]
     else:
         return last_errno()
-
-
-def _darwin_arm64_fcntl(fd: Int32, cmd: Int32, arg: Int) -> Int32:
-    """Calls variadic Darwin `fcntl(fd, cmd, ...)` with 3rd arg on stack per arm64-apple-darwin ABI."""
-    comptime if CompilationTarget.is_macos() and not CompilationTarget.is_x86():
-        var lib = dl_open("/usr/lib/libSystem.B.dylib")
-        if lib == 0:
-            return -1
-        var fn_addr = dl_sym(lib, "fcntl")
-        if fn_addr == 0:
-            _ = dl_close(lib)
-            return -1
-        var res = inlined_assembly[
-            "mov x0, $1\nmov x1, $2\nsub sp, sp, #16\nstr $3, [sp]\nblr $4\nadd sp, sp, #16\nmov $0, x0",
-            Int64,
-            constraints="=&r,r,r,r,r,~{x0},~{x1},~{x2},~{x3},~{x4},~{x5},~{x6},~{x7},~{x8},~{x9},~{x10},~{x11},~{x12},~{x13},~{x14},~{x15},~{x16},~{x17},~{lr},~{memory},~{cc}",
-            has_side_effect=True,
-        ](Int64(fd), Int64(cmd), Int64(arg), fn_addr)
-        _ = dl_close(lib)
-        return Int32(res)
-    else:
-        _ = fd
-        _ = cmd
-        _ = arg
-        return -1
 
 
 def _darwin_arm64_ioctl(fd: Int32, request: UInt64, arg_ptr: Int) -> Int32:

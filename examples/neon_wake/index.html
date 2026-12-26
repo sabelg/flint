@@ -1,0 +1,700 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Flint Neon Wake — Pure Mojo WASM + WebGPU Dogfight</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%23020810'/%3E%3Cpolygon points='16,3 28,25 16,20 4,25' fill='%2319ebff'/%3E%3C/svg%3E" />
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; -webkit-user-select: none; }
+    html, body {
+      width: 100%; height: 100%; overflow: hidden;
+      background: #020810; color: #dffaff;
+      font-family: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, monospace;
+    }
+    #stage { position: relative; width: 100vw; height: 100vh; overflow: hidden; }
+    #gpu-canvas, #hud-canvas {
+      position: absolute; inset: 0; width: 100%; height: 100%; display: block;
+    }
+    #gpu-canvas { z-index: 1; }
+    #hud-canvas { pointer-events: none; z-index: 10; transform: translateZ(0); }
+    #overlay {
+      position: absolute; inset: 0; z-index: 20;
+      display: flex; flex-direction: column; align-items: center; justify-content: center;
+      background: radial-gradient(circle at 50% 42%, rgba(4, 24, 38, 0.62), rgba(2, 8, 16, 0.88));
+      backdrop-filter: blur(6px);
+      transition: opacity 0.35s ease;
+    }
+    #overlay.hidden { opacity: 0; pointer-events: none; }
+    .panel {
+      width: min(580px, 92vw);
+      padding: 32px 34px;
+      border: 1px solid rgba(56, 238, 255, 0.5);
+      background: rgba(3, 14, 24, 0.86);
+      box-shadow: 0 0 48px rgba(0, 224, 255, 0.18), inset 0 0 24px rgba(0, 200, 255, 0.08);
+      text-align: center;
+    }
+    .kicker { font-size: 11px; letter-spacing: 0.22em; color: #4ff6ff; margin-bottom: 10px; }
+    h1 {
+      font-size: clamp(28px, 5vw, 44px); font-weight: 800; letter-spacing: 0.14em;
+      color: #ffffff; text-shadow: 0 0 22px rgba(46, 242, 255, 0.75);
+      margin-bottom: 10px;
+    }
+    .sub { font-size: 13px; color: #9de8f5; line-height: 1.55; margin-bottom: 22px; }
+    .grid-specs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 24px; }
+    .spec {
+      padding: 8px 6px; border: 1px solid rgba(72, 226, 255, 0.25);
+      background: rgba(8, 28, 42, 0.65); font-size: 10px; color: #bcefff;
+    }
+    .spec strong { display: block; font-size: 12px; color: #59fbff; margin-bottom: 2px; }
+    .btn-row { display: flex; gap: 12px; justify-content: center; flex-wrap: wrap; }
+    button {
+      cursor: pointer; font-family: inherit; font-weight: 700; letter-spacing: 0.14em;
+      padding: 13px 26px; font-size: 13px; border: 1px solid #3bf5ff;
+      background: linear-gradient(135deg, rgba(16, 180, 210, 0.35), rgba(14, 110, 155, 0.55));
+      color: #ffffff; box-shadow: 0 0 22px rgba(42, 238, 255, 0.3);
+      transition: transform 0.12s ease, box-shadow 0.12s ease, background 0.12s ease;
+    }
+    button:hover {
+      transform: translateY(-1px);
+      background: linear-gradient(135deg, rgba(32, 224, 255, 0.55), rgba(20, 145, 195, 0.72));
+      box-shadow: 0 0 32px rgba(59, 245, 255, 0.55);
+    }
+    button.secondary {
+      border-color: rgba(255, 186, 66, 0.65); color: #ffe29e;
+      background: rgba(66, 42, 8, 0.42); box-shadow: none;
+    }
+    .controls-hint { margin-top: 18px; font-size: 11px; color: rgba(160, 226, 240, 0.78); line-height: 1.65; }
+    #error-box {
+      display: none; margin-top: 14px; padding: 10px; border: 1px solid #ff4d6d;
+      background: rgba(65, 8, 20, 0.8); color: #ff9eb0; font-size: 12px;
+    }
+    #touch-controls { display: none; position: absolute; inset: 0; z-index: 15; pointer-events: none; }
+    .touch-btn {
+      pointer-events: auto; position: absolute; bottom: 26px;
+      width: 72px; height: 72px; border-radius: 50%;
+      border: 1px solid rgba(59, 245, 255, 0.65); background: rgba(6, 26, 40, 0.6);
+      color: #7df9ff; font-size: 11px; font-weight: 700;
+      display: flex; align-items: center; justify-content: center;
+    }
+    #btn-touch-boost { right: 22px; }
+    #btn-touch-shield { right: 106px; border-color: rgba(255, 196, 72, 0.75); color: #ffdb7d; }
+    @media (pointer: coarse) { #touch-controls { display: block; } }
+  </style>
+</head>
+<body>
+  <div id="stage">
+    <canvas id="gpu-canvas"></canvas>
+    <canvas id="hud-canvas"></canvas>
+
+    <div id="touch-controls">
+      <div id="btn-touch-shield" class="touch-btn">SHIELD</div>
+      <div id="btn-touch-boost" class="touch-btn">BOOST</div>
+    </div>
+
+    <div id="overlay">
+      <div class="panel">
+        <div class="kicker">FLINT ENGINE v5 · 100% PURE MOJO → WASM + WEBGPU v37</div>
+        <h1>NEON WAKE</h1>
+        <p class="sub">
+          12-pilot real-time TRON fighter-jet dogfight. All 3D procedural megacity geometry,
+          gull-wing interceptors, 6-DoF physics, AI aces, and banked 3D light-wake ribbons run
+          inside compiled Pure-Mojo WebAssembly (`neon_wake.wasm`) feeding Flint WebGPU.
+        </p>
+        <div class="grid-specs">
+          <div class="spec"><strong>Pure Mojo 1.2</strong>39 KB WASM32+SIMD</div>
+          <div class="spec"><strong>WebGPU v37</strong>SPD Bloom · 20 Lights</div>
+          <div class="spec"><strong>12 Pilots</strong>WS Multiplayer + AI</div>
+        </div>
+        <div class="btn-row">
+          <button id="btn-launch">LAUNCH SORTIE</button>
+          <button id="btn-autopilot" class="secondary">SPECTATE AI ACE</button>
+        </div>
+        <div class="controls-hint">
+          <b>WASD / Arrows / Mouse</b> Steer &amp; Pitch &nbsp;·&nbsp; <b>Shift / Space</b> Boost<br />
+          <b>E / Right-Click</b> Phase Shield &nbsp;·&nbsp; <b>C</b> Camera &nbsp;·&nbsp; <b>P</b> Autopilot &nbsp;·&nbsp; <b>M</b> Mute
+        </div>
+        <div id="error-box"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Flint Engine v5 Thin WebGPU Executor + WASM Math Bridge (zero Three.js!) -->
+  <script src="/tools/sketch_wasm_math.js"></script>
+  <script src="/tools/sketch_meshlets.js"></script>
+  <script src="/tools/sketch_megabuffer.js"></script>
+  <script src="/tools/sketch_visbuffer.js"></script>
+  <script src="/tools/sketch_webgpu.js"></script>
+
+  <script type="module">
+    import { NeonWakeAudio, NeonWakeHUD, PILOT_ROSTER } from "./neon_wake_hud.js";
+
+    const params = new URLSearchParams(location.search);
+    const isDemoMode = params.get("demo") === "1";
+
+    const gpuCanvas = document.getElementById("gpu-canvas");
+    const hudCanvas = document.getElementById("hud-canvas");
+    const overlay = document.getElementById("overlay");
+    const errorBox = document.getElementById("error-box");
+
+    const hud = new NeonWakeHUD(hudCanvas);
+    const audio = new NeonWakeAudio();
+
+    function showError(msg) {
+      errorBox.style.display = "block";
+      errorBox.textContent = msg;
+    }
+
+    function packSkyRgbU32(rgb) {
+      const r = Math.max(0, Math.min(255, Math.round(Math.sqrt(Math.max(0, rgb[0])) * 255)));
+      const g = Math.max(0, Math.min(255, Math.round(Math.sqrt(Math.max(0, rgb[1])) * 255)));
+      const b = Math.max(0, Math.min(255, Math.round(Math.sqrt(Math.max(0, rgb[2])) * 255)));
+      return ((0xff << 24) | (r << 16) | (g << 8) | b) >>> 0;
+    }
+
+    async function boot() {
+      if (!navigator.gpu || typeof globalThis.createFlintWebGPURenderer !== "function") {
+        showError("WebGPU is required for Flint Neon Wake. Open in Chrome/Edge with WebGPU enabled.");
+        return;
+      }
+
+      // 1. Load & instantiate compiled Pure-Mojo `neon_wake.wasm` (39 KB, -O3 --Werror)
+      const wasmResp = await fetch("./neon_wake.wasm");
+      if (!wasmResp.ok) throw new Error(`Failed to fetch neon_wake.wasm (${wasmResp.status})`);
+      const wasmBytes = await wasmResp.arrayBuffer();
+      const wasmKb = Math.round(wasmBytes.byteLength / 1024);
+      const { instance } = await WebAssembly.instantiate(wasmBytes, {
+        env: globalThis.flintWasmMathImports(),
+      });
+      const W = instance.exports;
+      const mem = W.memory;
+      const heapBase = (typeof W.__heap_base === "object" ? W.__heap_base.value : W.__heap_base) >>> 0;
+      const statePtr = ((heapBase + 63) & ~63) >>> 0;
+      const stateSize = W.flint_nw_state_size() >>> 0;
+      const needBytes = statePtr + stateSize + 65536;
+      if (mem.buffer.byteLength < needBytes) {
+        const extraPages = Math.ceil((needBytes - mem.buffer.byteLength) / 65536);
+        mem.grow(extraPages);
+      }
+
+      // Initialize Mojo world, 90+ megacity towers & 12-pilot pre-warmed dogfight!
+      const buildingCount = W.flint_nw_init(statePtr, 77123, isDemoMode ? 1 : 0);
+
+      // 2. Initialize Flint WebGPU v37 Renderer
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      let viewW = window.innerWidth || 1280;
+      let viewH = window.innerHeight || 720;
+      gpuCanvas.width = Math.round(viewW * dpr);
+      gpuCanvas.height = Math.round(viewH * dpr);
+      hud.resize(viewW, viewH, dpr);
+
+      const renderer = await globalThis.createFlintWebGPURenderer(gpuCanvas, {
+        preferredBackend: "webgpu",
+        profile: true,
+        shadowCache: true,
+      });
+      if (!renderer) {
+        showError("Flint WebGPU renderer failed to initialize.");
+        return;
+      }
+      renderer.setStylizedPost({
+        exposure: 1.72,
+        bloomStrength: 0.54,
+        lutStrength: 0.0,
+        inkStrength: 0.0,
+        kuwaharaStrength: 0.0,
+        hatchStrength: 0.0,
+      });
+
+      // Register custom animated TRON Energy-Grid WGSL shaders directly on Flint WebGPU!
+      const RIBBON_GRID_WGSL = `
+fn flint_eval_surface(inp: FlintSurfaceIn) -> FlintSurfaceOut {
+  var o = flint_default_surface_out();
+  let u = clamp(inp.uv.x, 0.0, 1.0);
+  let v = clamp(inp.uv.y, 0.0, 1.0);
+  let col = inp.color;
+  let edge = abs(v * 2.0 - 1.0);
+  let rail = smoothstep(0.84, 0.99, edge);
+
+  // Anti-aliased holographic TRON energy grid + racing plasma chevrons
+  let flow_u = u * 44.0 - inp.time * 5.2;
+  let gx = abs(fract(flow_u) - 0.5);
+  let gy = abs(fract(v * 5.0 + 0.5) - 0.5);
+  let diag = abs(fract(u * 22.0 + v * 2.0 - inp.time * 2.6) - 0.5);
+  let grid_x = 1.0 - smoothstep(0.025, 0.085, gx);
+  let grid_y = 1.0 - smoothstep(0.035, 0.110, gy);
+  let grid_d = (1.0 - smoothstep(0.015, 0.055, diag)) * 0.35;
+  let grid = max(max(grid_x * 0.85, grid_y * 0.65), grid_d);
+
+  // Grazing Fresnel glass/plasma sheen + traveling harmonic surge wave
+  let ndv = abs(dot(normalize(inp.normal), normalize(inp.view_dir)));
+  let fresnel = pow(clamp(1.0 - ndv, 0.0, 1.0), 1.85);
+  let surge = 0.78 + 0.34 * sin(u * 24.0 - inp.time * 10.5);
+  let tail_fade = smoothstep(0.0, 0.24, u);
+
+  o.base_color = col * 0.25;
+  o.roughness = 0.08;
+  o.metallic = 0.0;
+  o.emissive = (col * (1.25 + grid * 2.55 + fresnel * 1.45 + rail * 4.20) + vec3<f32>(rail * 1.25 + grid_x * 0.28)) * surge * tail_fade;
+  o.opacity = clamp((0.18 + 0.22 * fresnel + 0.38 * grid + 0.82 * rail) * tail_fade, 0.0, 0.98);
+  return o;
+}
+`;
+      const TWIN_WAKE_WGSL = `
+fn flint_eval_surface(inp: FlintSurfaceIn) -> FlintSurfaceOut {
+  var o = flint_default_surface_out();
+  let u = clamp(inp.uv.x, 0.0, 1.0);
+  let v = clamp(inp.uv.y, 0.0, 1.0);
+  let core = 1.0 - abs(v * 2.0 - 1.0);
+  let core_hot = pow(clamp(core, 0.0, 1.0), 1.55);
+  let pulse = 0.86 + 0.22 * sin(u * 28.0 - inp.time * 22.0);
+  let fade = pow(u, 1.35);
+  let col = inp.color;
+
+  o.base_color = col * 0.3;
+  o.roughness = 0.06;
+  o.metallic = 0.0;
+  o.emissive = (col * (2.6 + core_hot * 3.8) + vec3<f32>(core_hot * 2.2)) * pulse * fade;
+  o.opacity = clamp((0.28 + 0.72 * core_hot) * fade, 0.0, 0.98);
+  return o;
+}
+`;
+      await renderer.registerCustomShader(0, RIBBON_GRID_WGSL, "neon_ribbon_grid");
+      await renderer.registerCustomShader(1, TWIN_WAKE_WGSL, "neon_twin_wake");
+
+      // 3. Upload all 12 static 3D meshes generated inside Pure-Mojo WASM linear memory!
+      const buf = mem.buffer;
+      const stPosPtr = W.flint_nw_static_pos_ptr(statePtr) >>> 0;
+      const stNormPtr = W.flint_nw_static_norm_ptr(statePtr) >>> 0;
+      const stUvPtr = W.flint_nw_static_uv_ptr(statePtr) >>> 0;
+      const stIdxPtr = W.flint_nw_static_idx_ptr(statePtr) >>> 0;
+
+      const geometry = [];
+      for (let meshId = 0; meshId < 12; meshId++) {
+        const vCount = W.flint_nw_build_mesh(statePtr, meshId);
+        const iCount = W.flint_nw_static_idx_count(statePtr);
+        // Copy out of shared staging buffer into dedicated mesh record for static upload
+        const m = {
+          source: {
+            positions: new Float32Array(buf, stPosPtr, vCount * 3).slice(),
+            normals: new Float32Array(buf, stNormPtr, vCount * 3).slice(),
+            uvs: new Float32Array(buf, stUvPtr, vCount * 2).slice(),
+            indices: new Uint32Array(buf, stIdxPtr, iCount).slice(),
+          },
+          topologyRevision: 1,
+          uploadRevision: 1,
+        };
+        geometry.push(m);
+        renderer.uploadMesh(meshId, m);
+      }
+
+      // 4. Bind ZERO-COPY mutable TypedArray views directly onto Mojo's 12 dynamic ribbon meshes!
+      const RIBBON_VERTS = 96 * 4; // 384
+      const RIBBON_IDXS = 95 * 3 * 6; // 1710
+      const ribPosBase = W.flint_nw_ribbon_pos_ptr(statePtr) >>> 0;
+      const ribNormBase = W.flint_nw_ribbon_norm_ptr(statePtr) >>> 0;
+      const ribUvBase = W.flint_nw_ribbon_uv_ptr(statePtr) >>> 0;
+      const ribColBase = W.flint_nw_ribbon_col_ptr(statePtr) >>> 0;
+      const ribIdxBase = W.flint_nw_ribbon_idx_ptr(statePtr) >>> 0;
+
+      const ribbonMeshIds = [];
+      for (let slot = 0; slot < 12; slot++) {
+        const meshId = geometry.length;
+        const m = {
+          source: {
+            positions: new Float32Array(buf, ribPosBase + slot * RIBBON_VERTS * 3 * 4, RIBBON_VERTS * 3),
+            normals: new Float32Array(buf, ribNormBase + slot * RIBBON_VERTS * 3 * 4, RIBBON_VERTS * 3),
+            uvs: new Float32Array(buf, ribUvBase + slot * RIBBON_VERTS * 2 * 4, RIBBON_VERTS * 2),
+            colors: new Uint8Array(buf, ribColBase + slot * RIBBON_VERTS * 4, RIBBON_VERTS * 4),
+            indices: new Uint32Array(buf, ribIdxBase + slot * RIBBON_IDXS * 4, RIBBON_IDXS),
+          },
+          mutable: true,
+          topologyRevision: 1,
+          uploadRevision: 1,
+        };
+        geometry.push(m);
+        renderer.uploadMesh(meshId, m);
+        ribbonMeshIds.push(meshId);
+      }
+
+      // 5. Bind ZERO-COPY views for Mojo's per-frame matrices, 20 lights, camera & HUD tables!
+      const jetMatsBase = W.flint_nw_jet_mats_ptr(statePtr) >>> 0;
+      const thrustMatsBase = W.flint_nw_thrust_mats_ptr(statePtr) >>> 0;
+      const shockMatsBase = W.flint_nw_shock_mats_ptr(statePtr) >>> 0;
+      const jetMats = Array.from({ length: 12 }, (_, i) => new Float32Array(buf, jetMatsBase + i * 64, 16));
+      const thrustMats = Array.from({ length: 12 }, (_, i) => new Float32Array(buf, thrustMatsBase + i * 64, 16));
+      const shockMats = Array.from({ length: 8 }, (_, i) => new Float32Array(buf, shockMatsBase + i * 64, 16));
+      const shockInfo = new Float32Array(buf, W.flint_nw_shock_info_ptr(statePtr) >>> 0, 8 * 4);
+      const ribbonActive = new Int32Array(buf, W.flint_nw_ribbon_active_ptr(statePtr) >>> 0, 12);
+      const lightRows = new Float32Array(buf, W.flint_nw_lights_ptr(statePtr) >>> 0, 20 * 16);
+      const cameraBuf = new Float32Array(buf, W.flint_nw_camera_ptr(statePtr) >>> 0, 32);
+      const viewProjView = new Float32Array(buf, W.flint_nw_camera_ptr(statePtr) >>> 0, 16);
+
+      const wasmViews = {
+        buildingCount,
+        cameraBuf,
+        pilotHud: new Float32Array(buf, W.flint_nw_pilot_hud_ptr(statePtr) >>> 0, 12 * 16),
+        radarBuildings: new Float32Array(buf, W.flint_nw_radar_buildings_ptr(statePtr) >>> 0, 160 * 4),
+        radarTrails: new Float32Array(buf, W.flint_nw_radar_trails_ptr(statePtr) >>> 0, 12 * 96 * 2),
+        radarTrailCounts: new Int32Array(buf, W.flint_nw_radar_trail_counts_ptr(statePtr) >>> 0, 12),
+        killFeed: new Int32Array(buf, W.flint_nw_kill_feed_ptr(statePtr) >>> 0, 5 * 4),
+        callsigns: PILOT_ROSTER.map((p) => p.callsign),
+      };
+
+      // 6. Optional 12-player WebSocket bridge -> feeds remote poses straight into Mojo WASM!
+      // Auto-connects on localhost/LAN dev server, or via ?ws=wss://your-multiplayer-host/ws on static CDN!
+      let ws = null;
+      let wsConnected = false;
+      let wsPlayerCount = 1;
+      let lastWsSend = 0;
+      const customWs = params.get("ws");
+      const isLocalHost = location.hostname === "127.0.0.1" || location.hostname === "localhost";
+      const wsTarget = customWs || (isLocalHost ? `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}/ws` : "");
+      if (wsTarget) {
+        try {
+          ws = new WebSocket(wsTarget);
+          ws.addEventListener("open", () => {
+            wsConnected = true;
+            ws.send(JSON.stringify({ type: "hello", callsign: wasmViews.callsigns[0] }));
+          });
+          ws.addEventListener("close", () => {
+            wsConnected = false; wsPlayerCount = 1;
+            for (let s = 1; s < 12; s++) W.flint_nw_set_remote_pilot(statePtr, s, 0, 0, 0, 0, 0, 0, 0, 80, 0);
+          });
+          ws.addEventListener("error", () => { wsConnected = false; });
+          ws.addEventListener("message", (ev) => {
+            try {
+              const msg = JSON.parse(ev.data);
+              if (msg.type === "welcome") {
+                wsPlayerCount = msg.humans || 1;
+              } else if (msg.type === "snapshot" && Array.isArray(msg.players)) {
+                wsPlayerCount = msg.humans || 1;
+                const seen = new Set();
+                for (const rp of msg.players) {
+                  if (rp.slot === msg.yourSlot) continue;
+                  const slot = Math.max(1, Math.min(11, rp.slot | 0));
+                  seen.add(slot);
+                  if (rp.callsign) wasmViews.callsigns[slot] = rp.callsign;
+                  const nFlags = (rp.boosting ? 1 : 0) | (rp.shield ? 2 : 0);
+                  W.flint_nw_set_remote_pilot(
+                    statePtr, slot, 1,
+                    rp.x || 0, rp.y || 18, rp.z || 0,
+                    rp.yaw || 0, rp.pitch || 0, rp.roll || 0, rp.speed || 80, nFlags,
+                  );
+                }
+                for (let s = 1; s < 12; s++) {
+                  if (!seen.has(s)) W.flint_nw_set_remote_pilot(statePtr, s, 0, 0, 0, 0, 0, 0, 0, 80, 0);
+                }
+              }
+            } catch {}
+          });
+        } catch {}
+      }
+
+      // 7. Input handling (Keyboard + Pointer-Lock / Drag Mouse + Touch)
+      const keys = new Set();
+      let pointerActive = false;
+      let mouseSteerX = 0, mouseSteerY = 0;
+      let pendingShield = false;
+      let autopilot = isDemoMode;
+      let camMode = 0;
+      let started = isDemoMode;
+      if (isDemoMode) overlay.classList.add("hidden");
+
+      function launchGame(aiMode) {
+        autopilot = aiMode;
+        W.flint_nw_set_mode(statePtr, autopilot ? 1 : 0, -1);
+        started = true;
+        overlay.classList.add("hidden");
+        audio.unlock();
+        if (!autopilot && gpuCanvas.requestPointerLock) {
+          try { gpuCanvas.requestPointerLock(); } catch {}
+        }
+      }
+      document.getElementById("btn-launch").addEventListener("click", () => launchGame(false));
+      document.getElementById("btn-autopilot").addEventListener("click", () => launchGame(true));
+
+      window.addEventListener("keydown", (e) => {
+        const k = e.code;
+        keys.add(k);
+        if (!started && (k === "Space" || k === "Enter")) { launchGame(false); return; }
+        if (k === "KeyE") pendingShield = true;
+        if (k === "KeyC") { camMode = W.flint_nw_set_mode(statePtr, -1, (camMode + 1) % 3); }
+        if (k === "KeyP") {
+          autopilot = !autopilot;
+          W.flint_nw_set_mode(statePtr, autopilot ? 1 : 0, -1);
+          hud.triggerFlash("#3bf5ff", autopilot ? "AUTOPILOT ENGAGED" : "MANUAL FLIGHT");
+        }
+        if (k === "KeyR") W.flint_nw_respawn_local(statePtr);
+        if (k === "KeyM") audio.muted = !audio.muted;
+      });
+      window.addEventListener("keyup", (e) => keys.delete(e.code));
+
+      gpuCanvas.addEventListener("mousedown", (e) => {
+        if (!started) return;
+        audio.unlock();
+        if (e.button === 2) pendingShield = true;
+        else if (e.button === 0 && !autopilot && document.pointerLockElement !== gpuCanvas) {
+          try { gpuCanvas.requestPointerLock?.(); } catch {}
+        }
+      });
+      gpuCanvas.addEventListener("contextmenu", (e) => e.preventDefault());
+      document.addEventListener("pointerlockchange", () => {
+        pointerActive = document.pointerLockElement === gpuCanvas;
+        if (!pointerActive) { mouseSteerX = 0; mouseSteerY = 0; }
+      });
+      window.addEventListener("mousemove", (e) => {
+        if (!started || autopilot) return;
+        if (pointerActive) {
+          mouseSteerX = Math.max(-1, Math.min(1, mouseSteerX + e.movementX * 0.0045));
+          mouseSteerY = Math.max(-1, Math.min(1, mouseSteerY - e.movementY * 0.0045));
+        } else if (e.buttons & 1) {
+          mouseSteerX = ((e.clientX / viewW) - 0.5) * 2.0;
+          mouseSteerY = -((e.clientY / viewH) - 0.5) * 2.0;
+        }
+      });
+
+      let touchDragId = null, touchOrigin = [0, 0];
+      gpuCanvas.addEventListener("touchstart", (e) => {
+        if (!started) return;
+        audio.unlock();
+        for (const t of e.changedTouches) {
+          if (touchDragId === null && t.clientX < viewW * 0.65) {
+            touchDragId = t.identifier; touchOrigin = [t.clientX, t.clientY];
+          }
+        }
+      }, { passive: true });
+      gpuCanvas.addEventListener("touchmove", (e) => {
+        for (const t of e.changedTouches) {
+          if (t.identifier === touchDragId) {
+            mouseSteerX = Math.max(-1, Math.min(1, (t.clientX - touchOrigin[0]) / 70));
+            mouseSteerY = Math.max(-1, Math.min(1, -(t.clientY - touchOrigin[1]) / 70));
+          }
+        }
+      }, { passive: true });
+      gpuCanvas.addEventListener("touchend", (e) => {
+        for (const t of e.changedTouches) {
+          if (t.identifier === touchDragId) { touchDragId = null; mouseSteerX = 0; mouseSteerY = 0; }
+        }
+      });
+      document.getElementById("btn-touch-boost").addEventListener("touchstart", () => keys.add("ShiftLeft"), { passive: true });
+      document.getElementById("btn-touch-boost").addEventListener("touchend", () => keys.delete("ShiftLeft"));
+      document.getElementById("btn-touch-shield").addEventListener("touchstart", () => { pendingShield = true; }, { passive: true });
+
+      window.addEventListener("resize", () => {
+        viewW = window.innerWidth || 1280;
+        viewH = window.innerHeight || 720;
+        const curDpr = Math.min(2, window.devicePixelRatio || 1);
+        gpuCanvas.width = Math.round(viewW * curDpr);
+        gpuCanvas.height = Math.round(viewH * curDpr);
+        hud.resize(viewW, viewH, curDpr);
+      });
+
+      // 8. Static WebGPU Material Descriptors for Mojo's 6 Megacity Meshes (IDs 0..5)
+      const identityMat = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+      const skyPacked = [
+        packSkyRgbU32([0.008, 0.032, 0.048]),
+        packSkyRgbU32([0.068, 0.300, 0.360]),
+      ];
+      const staticDraws = [
+        { id: 0, handle: 1, matrix: identityMat, color: [0.018, 0.042, 0.056], surface: [0.11, 0.65, 1.0, 0.0], coat: [0.95, 0.06], emission: [0.002, 0.010, 0.015], maps: [0, 0, 0, 0], doubleSided: false },
+        { id: 1, handle: 2, matrix: identityMat, color: [0.18, 0.90, 1.0], surface: [0.15, 0.1, 1.0, 0.0], coat: [0.0, 0.2], emission: [0.22, 1.55, 1.95], maps: [0, 0, 0, 0], doubleSided: false },
+        { id: 2, handle: 3, matrix: identityMat, color: [0.022, 0.046, 0.064], surface: [0.22, 0.72, 1.0, 0.0], coat: [0.75, 0.12], emission: [0.004, 0.016, 0.024], maps: [0, 0, 0, 0], doubleSided: false },
+        { id: 3, handle: 4, matrix: identityMat, color: [0.16, 0.92, 1.0], surface: [0.14, 0.1, 1.0, 0.0], coat: [0.0, 0.2], emission: [0.22, 2.25, 2.85], maps: [0, 0, 0, 0], doubleSided: false },
+        { id: 4, handle: 5, matrix: identityMat, color: [0.68, 0.96, 1.0], surface: [0.12, 0.1, 1.0, 0.0], coat: [0.0, 0.2], emission: [1.15, 2.65, 3.25], maps: [0, 0, 0, 0], doubleSided: false },
+        { id: 5, handle: 6, matrix: identityMat, color: [0.45, 0.92, 1.0], surface: [0.15, 0.2, 1.0, 0.0], coat: [0.0, 0.2], emission: [0.55, 2.15, 2.75], maps: [0, 0, 0, 0], doubleSided: false },
+      ];
+
+      let prevNow = performance.now();
+      let fpsSmooth = 60.0;
+      let mojoMsSmooth = 0.05;
+      let frameCount = 0;
+
+      globalThis.__FLINT_NEON_WAKE__ = {
+        wasmKb,
+        getTelemetry: () => {
+          const st = renderer.getStats?.() || {};
+          let remoteHumans = 0;
+          for (let i = 1; i < 12; i++) {
+            if (wasmViews.pilotHud[i * 16] > 0.5 && wasmViews.pilotHud[i * 16 + 15] > 0.5) remoteHumans++;
+          }
+          return {
+            engine: "Pure-Mojo-WASM32+WebGPU",
+            wasmKb,
+            frameCount,
+            fps: fpsSmooth,
+            mojoStepMs: mojoMsSmooth,
+            gpuFrameMs: st.gpuFrameMs,
+            cpuSubmitMs: st.cpuSubmitMs,
+            transparentDraws: st.transparentDraws,
+            wsConnected,
+            wsPlayerCount,
+            remoteHumans,
+          };
+        },
+      };
+
+      function tick(now) {
+        const dt = Math.min(0.05, Math.max(0.001, (now - prevNow) / 1000));
+        prevNow = now;
+        fpsSmooth = fpsSmooth * 0.92 + (1.0 / dt) * 0.08;
+
+        const keyYaw = (keys.has("KeyD") || keys.has("ArrowRight") ? 1 : 0) - (keys.has("KeyA") || keys.has("ArrowLeft") ? 1 : 0);
+        const keyPitch = (keys.has("KeyW") || keys.has("ArrowUp") ? 1 : 0) - (keys.has("KeyS") || keys.has("ArrowDown") ? 1 : 0);
+        if (pointerActive) {
+          mouseSteerX *= Math.exp(-dt * 4.5);
+          mouseSteerY *= Math.exp(-dt * 4.5);
+        }
+        const yawIn = Math.max(-1, Math.min(1, keyYaw + mouseSteerX));
+        const pitchIn = Math.max(-1, Math.min(1, keyPitch + mouseSteerY));
+        const inFlags =
+          (keys.has("ShiftLeft") || keys.has("ShiftRight") || keys.has("Space") ? 1 : 0) |
+          (keys.has("ControlLeft") || keys.has("KeyX") ? 2 : 0) |
+          (pendingShield ? 4 : 0);
+        pendingShield = false;
+
+        const rw = gpuCanvas.width;
+        const rh = gpuCanvas.height;
+        const aspect = rw / Math.max(1, rh);
+
+        // Run entire 12-pilot flight sim, AI, collisions, matrices, lights & 3D ribbon geometry in PURE MOJO WASM!
+        if (!started) W.flint_nw_set_mode(statePtr, 1, -1);
+        const tMojo0 = performance.now();
+        const evPacked = W.flint_nw_step(statePtr, dt, yawIn, pitchIn, inFlags, aspect);
+        const mojoMs = performance.now() - tMojo0;
+        mojoMsSmooth = mojoMsSmooth * 0.9 + mojoMs * 0.1;
+        if (!started) W.flint_nw_set_mode(statePtr, autopilot ? 1 : 0, -1);
+
+        // Handle gameplay audio/flash events returned by Mojo
+        const evType = evPacked & 0xFF;
+        const evVictim = (evPacked >> 8) & 0xFF;
+        if (evType === 1) audio.playShield();
+        else if (evType === 2) {
+          hud.triggerFlash("#29ff88", `TAKEDOWN: ${wasmViews.callsigns[evVictim] || "RIVAL"}`);
+          audio.playKill(true);
+        } else if (evType === 3) {
+          hud.triggerFlash("#ff2952");
+          audio.playKill(false);
+        }
+
+        const ph = wasmViews.pilotHud;
+        audio.updateEngine((ph[7] / 10.0 - 55) / 68, ph[10] > 0.5, ph[0] > 0.5 && started);
+
+        // Stream local player pose over WebSocket at 30 Hz
+        const simTime = cameraBuf[30];
+        if (wsConnected && ws && ws.readyState === 1 && (simTime - lastWsSend) >= 1 / 30) {
+          lastWsSend = simTime;
+          ws.send(JSON.stringify({
+            type: "state",
+            x: Math.round(ph[1] * 100) / 100,
+            y: Math.round(ph[2] * 100) / 100,
+            z: Math.round(ph[3] * 100) / 100,
+            yaw: Math.round(ph[4] * 1000) / 1000,
+            pitch: Math.round(ph[5] * 1000) / 1000,
+            roll: Math.round(ph[6] * 1000) / 1000,
+            speed: Math.round((ph[7] / 10.0) * 10) / 10,
+            boosting: ph[10] > 0.5,
+            shield: ph[11] > 0.0,
+          }));
+        }
+
+        // Assemble draw list referencing Mojo's zero-copy matrices & mutable ribbon meshes!
+        const draws = staticDraws.slice();
+        let nextHandle = 20;
+
+        for (let i = 0; i < 12; i++) {
+          const ho = i * 16;
+          const col = PILOT_ROSTER[i].color;
+          if (ph[ho] > 0.5) {
+            const boosting = ph[ho + 10] > 0.5;
+            const shielded = ph[ho + 11] > 0.0;
+            draws.push({ id: 6, handle: nextHandle++, matrix: jetMats[i], color: [0.055, 0.075, 0.115], surface: [0.18, 0.88, 1.0, 0.0], coat: [0.95, 0.06], emission: [col[0] * 0.08, col[1] * 0.08, col[2] * 0.08], maps: [0, 0, 0, 0], doubleSided: false });
+            draws.push({ id: 7, handle: nextHandle++, matrix: jetMats[i], color: col, surface: [0.12, 0.1, 1.0, 0.0], coat: [0.0, 0.2], emission: [col[0] * 3.6, col[1] * 3.6, col[2] * 3.6], maps: [0, 0, 0, 0], doubleSided: false });
+            draws.push({ id: 8, handle: nextHandle++, matrix: jetMats[i], color: [0.22, 0.78, 0.95], surface: [0.06, 0.15, 0.78, 0.0], coat: [1.0, 0.04], emission: [0.12, 0.45, 0.65], maps: [0, 0, 0, 0], doubleSided: false, transparent: true, blend: true });
+            const tb = boosting ? 6.5 : 3.8;
+            draws.push({ id: 9, handle: nextHandle++, matrix: thrustMats[i], color: [1.0, 0.95, 0.85], surface: [0.1, 0.0, 1.0, 0.0], coat: [0.0, 0.2], emission: [col[0] * tb + 0.9, col[1] * tb + 0.7, col[2] * tb + 0.5], maps: [0, 0, 0, 0], doubleSided: false });
+            if (shielded) {
+              draws.push({ id: 10, handle: nextHandle++, matrix: jetMats[i], color: [0.22, 0.94, 1.0], surface: [0.08, 0.1, 0.44, 0.0], opacity: 0.44, coat: [0.9, 0.05], emission: [0.22, 1.95, 2.55], maps: [0, 0, 0, 0], doubleSided: false, transparent: true, blend: true });
+            }
+          }
+
+          if (ribbonActive[i]) {
+            const ribId = ribbonMeshIds[i];
+            geometry[ribId].uploadRevision++;
+            draws.push({
+              id: ribId, handle: nextHandle++, matrix: identityMat,
+              color: col,
+              surface: i === 0 ? [0.06, 0.02, 0.96, 0.0] : [0.08, 0.04, 0.92, 0.0],
+              opacity: i === 0 ? 0.96 : 0.92,
+              coat: [0.0, 0.2],
+              emission: i === 0 ? [1.05, 4.35, 5.45] : [col[0] * 3.8, col[1] * 3.8, col[2] * 3.8],
+              maps: [0, 0, 0, 0],
+              customShaderId: i === 0 ? 1 : 0,
+              doubleSided: true, transparent: true, blend: true,
+            });
+          }
+        }
+
+        const shockCount = W.flint_nw_shock_count(statePtr);
+        for (let e = 0; e < shockCount; e++) {
+          const io = e * 4;
+          const r = shockInfo[io], g = shockInfo[io + 1], b = shockInfo[io + 2], fade = shockInfo[io + 3];
+          draws.push({
+            id: 11, handle: nextHandle++, matrix: shockMats[e],
+            color: [r, g, b], surface: [0.1, 0.0, fade, 0.0], opacity: fade,
+            coat: [0, 0.2], emission: [r * 6.0 * fade, g * 6.0 * fade, b * 6.0 * fade],
+            maps: [0, 0, 0, 0], doubleSided: true, transparent: true, blend: true,
+          });
+        }
+
+        const tCpu0 = performance.now();
+        renderer.renderFrame({
+          width: rw, height: rh,
+          viewProj: viewProjView,
+          eye: [cameraBuf[16], cameraBuf[17], cameraBuf[18]],
+          forward: [cameraBuf[19], cameraBuf[20], cameraBuf[21]],
+          right: [cameraBuf[22], cameraBuf[23], cameraBuf[24]],
+          up: [cameraBuf[25], cameraBuf[26], cameraBuf[27]],
+          tanHalfFov: cameraBuf[28],
+          aspect, halfHeight: 0,
+          time: simTime,
+          frame: {
+            sun: [-0.22, -0.72, -0.66],
+            sunlight: [0.32, 0.78, 0.98],
+            sky: skyPacked,
+            environment: [0.85, 1.05],
+            fogDensity: 0.00205,
+            lights: lightRows,
+          },
+          draws,
+          geometry,
+          lightRows,
+        });
+        const cpuMs = performance.now() - tCpu0;
+        const st = renderer.getStats?.() || {};
+
+        hud.render(wasmViews, viewProjView, {
+          fps: fpsSmooth,
+          mojoMs: mojoMsSmooth,
+          wasmKb,
+          gpuMs: Number.isFinite(st.gpuFrameMs) ? st.gpuFrameMs : NaN,
+          cpuMs: Number.isFinite(st.cpuSubmitMs) ? st.cpuSubmitMs : cpuMs,
+          wsConnected,
+          wsPlayerCount,
+          killFeedCount: W.flint_nw_kill_feed_count(statePtr),
+        }, dt);
+
+        frameCount++;
+        requestAnimationFrame(tick);
+      }
+
+      requestAnimationFrame(tick);
+    }
+
+    boot().catch((err) => {
+      console.error(err);
+      showError(`Init error: ${err?.message || err}`);
+    });
+  </script>
+</body>
+</html>

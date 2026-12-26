@@ -315,7 +315,7 @@ with McpStdioClient([studio_bin, "--project", proj, "--mcp-stdio"], cwd=proj, fr
 
     c.call_tool("ecs.spawn_entity", {"name": "ShippedActor", "position": [0.0, 2.0, 0.0], "mass": 1.0})
     c.call_tool("scene.save", {"path": "assets/main.flscn"})
-    c.call_tool("project.package", {"output_dir": "dist/p4_pkg"})
+    c.call_tool("project.package", {"output_dir": "dist/p4_pkg"}, timeout=900.0)
 PY
     )" || py_rc=$?
     if [[ "$py_rc" -ne 0 ]]; then
@@ -362,6 +362,18 @@ PY
         return
     fi
 
+    # Replacing the sidecar must fail before loading the gameplay plugin.
+    local sig="$reloc/lib/gameplay.so.sig" reject_rc=0 reject_out
+    if [[ ! -s "$sig" ]]; then
+        fail_test "${FUNCNAME[0]}" "missing packaged gameplay signature"
+        return
+    fi
+    printf '%0128d\n' 0 > "$sig"
+    reject_out="$(FLINT_STATE_DIR="${TMPD}/p4_run_state" XDG_STATE_HOME="${TMPD}/p4_run_xdg" run_in_clean_env "$reloc" ./run.sh --headless-smoke 2>&1)" || reject_rc=$?
+    if [[ "$reject_rc" -eq 0 || "$reject_out" != *"Ed25519 signature verification failed"* ]]; then
+        fail_test "${FUNCNAME[0]}" "tampered gameplay signature was not rejected as expected (rc=$reject_rc): $reject_out"
+        return
+    fi
     pass_test "t3_pair4_mcp_project_package_scene_save_and_clean_harness"
 }
 

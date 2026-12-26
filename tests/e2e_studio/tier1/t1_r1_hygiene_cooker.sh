@@ -118,7 +118,14 @@ PY
 # ---------------------------------------------------------------------------
 test_f01_zero_leaks() {
     local matches imp_matches
-    matches="$(grep -rnE "Maroon|maroon|MAROON|deepsong|Deepsong|DEEPSONG|sharddepth|Sharddepth|SHARDDEPTH|SD_[A-Z0-9_]+" "${ROOT}/src/flint/" || true)"
+    # Match a legacy environment variable at an identifier boundary. USD asset
+    # limits contain the same letters, but are unrelated to the game.
+    local leaks='Maroon|maroon|MAROON|deepsong|Deepsong|DEEPSONG|sharddepth|Sharddepth|SHARDDEPTH|(^|[^[:alnum:]_])SD_[A-Z0-9_]+'
+    if ! grep -Eq "$leaks" <<< 'getenv("SD_LOG")' || grep -Eq "$leaks" <<< 'USD_MAX_FILE_BYTES'; then
+        fail_test "t1_r1_f01_zero_game_leaks_in_src_flint" "legacy environment variable detection failed"
+        return
+    fi
+    matches="$(grep -rnE "$leaks" "${ROOT}/src/flint/" || true)"
     imp_matches="$(grep -rnE "^from (gameplay|world)(\.| )" "${ROOT}/src/flint/" || true)"
     if [[ -z "$matches" && -z "$imp_matches" ]]; then
         pass_test "t1_r1_f01_zero_game_leaks_in_src_flint"
@@ -157,7 +164,9 @@ test_f02_sync_verify_and_gate() {
     done
 
     # Ensure cmd_gate invokes cmd_sync --verify
-    if ! sed -n '/^cmd_gate()/,/^}/p' "${ROOT}/tools/flint.sh" | grep -q "cmd_sync --verify"; then
+    local cmd_gate_body
+    cmd_gate_body="$(sed -n '/^cmd_gate()/,/^}/p' "${ROOT}/tools/flint.sh")"
+    if ! grep -Fq "cmd_sync --verify" <<<"$cmd_gate_body"; then
         fail_test "t1_r1_f02_sync_verify_and_gate_leak_check" "tools/flint.sh cmd_gate does not invoke cmd_sync --verify"
         return
     fi
@@ -317,7 +326,7 @@ def main() raises:
     _ = flush_log()
     external_call["abort", NoneType]()
 MOJO
-    if ! "$MOJO_BIN" build -I "${ROOT}/src" -O3 --fp-mode contract=off --Werror "$probe_src" -o "$probe_bin" >/dev/null 2>&1; then
+    if ! "$MOJO_BIN" build -I "${ROOT}/src" "${E2E_MOJO_OPT:--O3}" --fp-mode contract=off --Werror "$probe_src" -o "$probe_bin" >/dev/null 2>&1; then
         fail_test "t1_r1_f03_new_logs_and_crash_handler" "failed to compile EngineApp crash probe"
         return
     fi
@@ -351,6 +360,11 @@ MOJO
 # ---------------------------------------------------------------------------
 # Case 4 (F04 / Bug #6a): flint.sh package uses cook_workspace + incremental cache + clean-env run.sh
 # ---------------------------------------------------------------------------
+cook_cache_manifest() {
+    # Hits promote the LRU timestamp. Check the identity and actual bytes of each bundle.
+    find "$1" -name '*.flcook' -type f -exec stat -c '%n:%i' {} + -exec sha256sum {} + | LC_ALL=C sort
+}
+
 test_f04_package_cook_and_cache() {
     local proj="${TMPD}/pkg_proj"
     if ! bash "${ROOT}/tools/flint.sh" new "$proj" >/dev/null 2>&1; then
@@ -419,18 +433,17 @@ MOJO
     fi
 
     local stats_before stats_after
-    stats_before="$(find "${proj}/build" -name '*.flcook' -exec stat -c '%n:%i:%Y' {} + 2>/dev/null | LC_ALL=C sort || true)"
+    stats_before="$(cook_cache_manifest "${proj}/build")"
     if [[ -z "$stats_before" ]]; then
         fail_test "t1_r1_f04_package_uses_cook_and_cache" "flint.sh package did not populate project cook cache (*.flcook) under ${proj}/build"
         return
     fi
 
-    sleep 1
     if ! pkg_out="$(cd "$proj" && bash "${ROOT}/tools/flint.sh" package --out "$dist2" 2>&1)"; then
         fail_test "t1_r1_f04_package_uses_cook_and_cache" "second flint.sh package failed: $pkg_out"
         return
     fi
-    stats_after="$(find "${proj}/build" -name '*.flcook' -exec stat -c '%n:%i:%Y' {} + 2>/dev/null | LC_ALL=C sort || true)"
+    stats_after="$(cook_cache_manifest "${proj}/build")"
     if [[ "$stats_before" != "$stats_after" ]]; then
         fail_test "t1_r1_f04_package_uses_cook_and_cache" "cook cache .flcook file(s) changed on unchanged second package"
         return
@@ -441,6 +454,10 @@ MOJO
     fi
     if ! validate_flpk_v3 "${dist2}/assets.flpk" "sub/tex.png" "sub/sfx.wav" "sub/mesh.glb" "sub/main.flscn" "sub/wood.flmat" "sub/config.json"; then
         fail_test "t1_r1_f04_package_uses_cook_and_cache" "dist2/assets.flpk validation failed"
+        return
+    fi
+    if ! cmp -s "${dist1}/assets.flpk" "${dist2}/assets.flpk"; then
+        fail_test "t1_r1_f04_package_uses_cook_and_cache" "cache hits produced a different asset pack"
         return
     fi
 
@@ -543,7 +560,12 @@ test_r1_pack_cli_raw_inspect_help() {
         fail_test "t1_r1_pack_cli_raw_inspect_help" "raw flpk validation failed"
         return
     fi
-    if ! "$pack_bin" --inspect "$raw_flpk" | grep -Fq "sample.json"; then
+    local raw_inspect
+    if ! raw_inspect="$("$pack_bin" --inspect "$raw_flpk" 2>&1)"; then
+        fail_test "t1_r1_pack_cli_raw_inspect_help" "flint-pack --inspect failed: $raw_inspect"
+        return
+    fi
+    if ! grep -Fq "sample.json" <<<"$raw_inspect"; then
         fail_test "t1_r1_pack_cli_raw_inspect_help" "--inspect missing sample.json"
         return
     fi

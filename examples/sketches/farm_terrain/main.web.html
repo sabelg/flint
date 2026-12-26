@@ -1,0 +1,82 @@
+<style>
+:root {color-scheme:dark; --paper:#edf0de;--sage:#d3e494;--leaf:#2b3830;--line:#4a574d}
+*{box-sizing:border-box}body{margin:0;background:#1a2420;color:var(--paper);font-family:"DM Sans",system-ui,sans-serif}
+body>h1,body>footer{display:none}body>canvas{position:absolute;inset:74px 0 0 264px;width:calc(100% - 264px);height:calc(100% - 74px);touch-action:none}
+#farm{color:var(--paper)}#farm header{position:absolute;inset:0 0 auto;height:74px;display:flex;align-items:center;justify-content:space-between;background:#1c2923;padding:0 24px;border-bottom:1px solid var(--line)}
+#farm h2{font:500 31px/1.1 Georgia,serif;letter-spacing:-.04em;margin:0}#farm header small{color:#b6c6b5}
+#farm aside{position:absolute;top:74px;left:0;bottom:0;width:264px;overflow:auto;background:#202d26;padding:20px 17px}
+#farm fieldset{border:0;border-bottom:1px solid var(--line);margin:0 0 16px;padding:0 0 15px}#farm legend,#farm .label{font:600 11px/1.4 monospace;text-transform:uppercase;letter-spacing:.10em;color:#c3cfb6;margin-bottom:8px}
+#farm button,#farm select{font:inherit;font-size:14px;border:1px solid var(--line);border-radius:5px;color:var(--paper);background:#29362e;padding:7px 10px;cursor:pointer}
+#farm button[aria-pressed=true],#farm button.primary{color:#1b2919;background:var(--sage);border-color:var(--sage)}
+#farm button:focus-visible,#farm select:focus-visible{outline:2px solid var(--sage);outline-offset:2px}#farm .choices{display:flex;flex-wrap:wrap;gap:5px}
+#farm select{width:100%;margin:2px 0 8px}#farm p{font-size:13px;line-height:1.45;margin:6px 0;color:#ced7c8}#farm .status{display:block;font-size:14px;margin:2px 0 10px}#farm .key{display:grid;grid-template-columns:12px 1fr;gap:5px;align-items:center;font-size:12px;margin:6px 1px}#farm .swatch{width:9px;height:9px;border-radius:2px}
+#farm #legend{margin-top:9px}#farm #controls{display:none}#farm .switch{display:flex;align-items:center;gap:5px;font-size:13px;margin-top:9px}#farm input{accent-color:var(--sage)}#error:not(:empty){z-index:15}
+@media(max-width:700px){#farm header{height:62px;padding:0 12px}#farm h2{font-size:27px}#farm header small{display:none}#farm #controls{display:block}body>canvas{inset:62px 0 0;width:100%;height:calc(100% - 62px)}#farm aside{display:none;top:auto;bottom:0;width:100%;height:43dvh;padding:12px 16px;border-top:1px solid var(--line)}#farm aside.open{display:block}body:has(#farm aside.open)>canvas{height:calc(57dvh - 62px)}}
+</style>
+<div id="farm">
+<header><h2>Farm terrain</h2><small>Flint · Aerial field study</small><button id="controls" aria-expanded="false" aria-controls="tools">Field controls</button></header>
+<aside id="tools">
+<fieldset><legend>Map layer</legend><div class="choices"><button data-layer="photo" aria-pressed="true">Aerial</button><button data-layer="land" aria-pressed="false">Land use</button><button data-layer="support" aria-pressed="false">Height support</button></div><div id="legend"></div></fieldset>
+<fieldset><legend>View</legend><div class="choices"><button data-view="orbit" aria-pressed="true">Perspective</button><button data-view="plan" aria-pressed="false">Overhead</button></div><label class="switch"><input type="checkbox" id="cover"> Show canopy proxies</label></fieldset>
+<fieldset><legend>Simulate field work</legend><select id="plot" aria-label="Working plot"><option value="1">Narrow clearing</option><option value="2">Upper clearing</option><option value="3">Red clearing</option></select><button id="focus">Frame plot</button><span class="status" id="status" role="status"></span><button class="primary" id="work"></button> <button id="restore">Reset plot</button><p>Trial plots follow visible open ground. Row spacing is illustrative.</p></fieldset>
+<p>Heights use a local field plane and an uncalibrated scale. The site spans 100 model units. Drag to orbit and pinch or scroll to zoom.</p>
+</aside></div>
+<script>
+window.flintPresentation={
+  maxPixelRatio:matchMedia("(pointer:coarse)").matches?1.25:2,
+  mount({canvas,scene,setView}){
+    const el=id=>document.getElementById(id);
+    const palette=["#716f60","#c6a76a","#d69961","#bd7252","#796149","#415e3c","#cecebf"];
+    const labels=["Other ground","Narrow clearing","Upper clearing","Red clearing","Access corridor","Tree or shrub cover","Visible roofs"];
+    const stateNames=["Unworked","Tilled","Sown"];
+    let layer="photo",view="orbit",dirty=true,focused=false;
+    const centers=[[0,0],[27.71,-13.01],[15.66,-17.49],[-4.66,-4.20]];
+    let fields=[0,0,0,0];
+    try{const saved=JSON.parse(localStorage.getItem("flint-farm-plots-v1"));if(Array.isArray(saved)&&saved.length===4&&saved.every(v=>Number.isInteger(v)&&v>=0&&v<=2))fields=saved}catch{}
+    function refresh(){
+      const v=fields[Number(el("plot").value)];el("status").textContent=stateNames[v];
+      el("work").textContent=["Till plot","Sow rows","Clear rows"][v];el("restore").disabled=v===0;dirty=true;
+    }
+    function save(v){fields[Number(el("plot").value)]=v;try{localStorage.setItem("flint-farm-plots-v1",JSON.stringify(fields))}catch{}refresh()}
+    el("work").onclick=()=>{save((fields[Number(el("plot").value)]+1)%3);setLayer("photo")};
+    el("restore").onclick=()=>save(0);el("plot").onchange=()=>{refresh();if(focused)frame()};
+    el("focus").onclick=()=>{focused=!focused;frame()};
+    function frame(){
+      const aspect=canvas.clientWidth/Math.max(1,canvas.clientHeight);
+      const d=Math.max(1,1.4/aspect);
+      const [x,z]=centers[focused?Number(el("plot").value):0];
+      const range=d*(focused ? .32 : 1);
+      const eye=view==="plan"?[x,100*range,z+.08]:[x+15*range,83*range,z+66*range];
+      setView(eye,[x,0,z],{minDistance:8,maxDistance:260*d});
+      el("focus").textContent=focused?"Show whole site":"Frame plot";dirty=true;
+    }
+    function pressed(q,key,v){for(const b of document.querySelectorAll(q))b.setAttribute("aria-pressed",String(b.dataset[key]===v))}
+    function setLayer(v){
+      layer=v;pressed("[data-layer]","layer",v);
+      const keys=v==="land"?labels.map((n,i)=>[n,palette[i]]):v==="support"?[["Nearby agreeing height samples","#99c878"],["Interpolated height","#987762"]]:[];
+      el("legend").replaceChildren(...keys.map(([n,c])=>{let row=document.createElement("div");row.className="key";let sw=document.createElement("i");sw.className="swatch";sw.style.background=c;row.append(sw,n);return row}));dirty=true;
+    }
+    for(const b of document.querySelectorAll("[data-layer]"))b.onclick=()=>setLayer(b.dataset.layer);
+    for(const b of document.querySelectorAll("[data-view]"))b.onclick=()=>{view=b.dataset.view;pressed("[data-view]","view",view);frame()};
+    el("controls").onclick=()=>{const on=el("tools").classList.toggle("open");el("controls").setAttribute("aria-expanded",String(on))};
+    el("cover").onchange=()=>{dirty=true};
+    function rgb(hex){return [1,3,5].map(i=>(parseInt(hex.slice(i,i+2),16)/255)**2.2)}
+    const colors=palette.map(rgb),supported=rgb("#99c878"),estimated=rgb("#987762"),furrow=rgb("#5c3828"),bed=rgb("#925c3d"),crop=rgb("#80a750");
+    const plain=[0,0,0,0];
+    const ids=new Map();
+    for(let i=0;i<28;i++){const handle=scene.find("Ground "+i);if(handle>=0)ids.set(handle,i)}
+    const canopy=scene.find("Cover proxies");
+    new ResizeObserver(frame).observe(canvas);refresh();frame();
+    return {orbitPrimary:true,needsRender(){return dirty},update(){dirty=false},draw(draw,handle){
+      if(handle===canopy)return el("cover").checked?draw:null;
+      const code=ids.get(handle);if(code===undefined)return draw;
+      const land=Math.floor(code/4),near=(code&2)!==0,row=(code&1)!==0;
+      let color;
+      if(layer==="land")color=colors[land];
+      else if(layer==="support")color=near?supported:estimated;
+      else if(land>=1&&land<=3&&fields[land])color=fields[land]===2&&row?crop:row?furrow:bed;
+      return color?{...draw,maps:plain,color}:draw;
+    }};
+  }
+};
+</script>

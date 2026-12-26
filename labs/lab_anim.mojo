@@ -132,7 +132,7 @@ def _run_anim_ai_snapshot_hash() -> UInt64:
     skel.reset_to_rest(model)
     rsm.apply_hit_impulse(skel, place, model, 1, Vec3(0.0, 20.0, -180.0), Vec3(0.0, 1.35, 0.0), go_limp_threshold=100.0, dt=dt)
     for _ in range(150):
-        rsm.update(world, skel, place, model, rest_pose, dt)
+        rsm.update_world(world, skel, place, model, rest_pose, dt)
         if rsm.state == RAGDOLL_SM_ANIMATED:
             break
 
@@ -269,7 +269,7 @@ def main() raises:
     var rsm_samples = List[Float64](capacity=150)
     for _ in range(150):
         var tr0 = monotonic()
-        rsm.update(world, skel, place, model, rest_pose, dt)
+        rsm.update_world(world, skel, place, model, rest_pose, dt)
         rsm_samples.append(Float64(monotonic() - tr0) / 1.0e6)
         if rsm.state == RAGDOLL_SM_ANIMATED:
             break

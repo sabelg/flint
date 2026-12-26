@@ -28,6 +28,7 @@ from flint.anim.graph import (
     BlendSample2DDef,
     BlendSpaceDef,
     BlendSpace2DDef,
+    BlendNodeDef,
     StateDef,
     LayerDef,
     TransitionDef,
@@ -62,7 +63,7 @@ from flint.physics.shapes_v5 import (
 )
 
 comptime FLANIM_FOURCC: UInt32 = fourcc("FLAN")
-comptime FLANIM_VERSION: Int = 2
+comptime FLANIM_VERSION: Int = 3
 
 comptime RAGDOLL_SM_ANIMATED: Int = 0
 comptime RAGDOLL_SM_ACTIVE_PD: Int = 1
@@ -236,6 +237,52 @@ def serialize_flanim(graph: AnimGraphDef, mut w: BlobWriter):
     w.u32(UInt32(len(graph.clip_names)))
     for name in graph.clip_names:
         w.text(name)
+
+    # .flanim v3 payload: HSM state metadata, layer blend_node/inertialize,
+    # directed transition metadata/conditions, and composable BlendNodeDef arena.
+    w.boolean(graph.inertialize_morphs)
+    for i in range(len(graph.states)):
+        ref st = graph.states[i]
+        w.integer(st.blend_node)
+        w.integer(st.parent_state)
+        w.integer(st.initial_substate)
+        w.boolean(st.is_composite)
+    for i in range(len(graph.layers)):
+        ref ly = graph.layers[i]
+        w.integer(ly.blend_node)
+        w.boolean(ly.inertialize_on_toggle)
+    for i in range(len(graph.transitions)):
+        ref tr = graph.transitions[i]
+        w.boolean(tr.is_directed)
+        w.boolean(tr.has_exit_time)
+        w.f32(tr.exit_time)
+        w.boolean(tr.can_interrupt)
+        w.integer(tr.priority)
+        w.f32(tr.duration)
+        _write_conditions(tr.conditions, w)
+    w.u32(UInt32(len(graph.blend_nodes)))
+    for i in range(len(graph.blend_nodes)):
+        ref bn = graph.blend_nodes[i]
+        w.text(bn.name)
+        w.integer(bn.kind)
+        w.integer(bn.clip)
+        w.integer(bn.blend_1d)
+        w.integer(bn.blend_2d)
+        w.integer(bn.child_a)
+        w.integer(bn.child_b)
+        w.integer(bn.mask)
+        w.f32(bn.weight)
+        w.integer(bn.weight_param)
+        w.f32(bn.rate)
+        w.integer(bn.time_param)
+        w.f32(bn.reference_time)
+        w.boolean(bn.loop)
+    # Trailing v3 extension: sub-SM range per blend_node + per-transition blend_mode
+    for i in range(len(graph.blend_nodes)):
+        w.integer(graph.blend_nodes[i].sub_state_start)
+        w.integer(graph.blend_nodes[i].sub_state_count)
+    for i in range(len(graph.transitions)):
+        w.integer(graph.transitions[i].blend_mode)
     w.end()
 
 
@@ -398,6 +445,59 @@ def deserialize_flanim(mut r: BlobReader) raises -> AnimGraphDef:
         var count = _checked_flanim_count(r, 4, "clip name")
         for _ in range(count):
             out.clip_names.append(r.text())
+    if version >= 3:
+        out.inertialize_morphs = r.boolean()
+        if r.failed:
+            raise Error("corrupted .flanim v3 header payload")
+        for i in range(len(out.states)):
+            out.states[i].blend_node = r.integer()
+            out.states[i].parent_state = r.integer()
+            out.states[i].initial_substate = r.integer()
+            out.states[i].is_composite = r.boolean()
+            if r.failed:
+                raise Error("corrupted .flanim v3 state hsm payload")
+        for i in range(len(out.layers)):
+            out.layers[i].blend_node = r.integer()
+            out.layers[i].inertialize_on_toggle = r.boolean()
+            if r.failed:
+                raise Error("corrupted .flanim v3 layer payload")
+        for i in range(len(out.transitions)):
+            out.transitions[i].is_directed = r.boolean()
+            out.transitions[i].has_exit_time = r.boolean()
+            out.transitions[i].exit_time = r.f32()
+            out.transitions[i].can_interrupt = r.boolean()
+            out.transitions[i].priority = r.integer()
+            out.transitions[i].duration = r.f32()
+            if r.failed:
+                raise Error("corrupted .flanim v3 transition payload")
+            out.transitions[i].conditions = _read_conditions(r, version)
+        var n_bn = _checked_flanim_count(r, 48, "blend_node")
+        for _ in range(n_bn):
+            var bn = BlendNodeDef()
+            bn.name = r.text()
+            bn.kind = r.integer()
+            bn.clip = r.integer()
+            bn.blend_1d = r.integer()
+            bn.blend_2d = r.integer()
+            bn.child_a = r.integer()
+            bn.child_b = r.integer()
+            bn.mask = r.integer()
+            bn.weight = r.f32()
+            bn.weight_param = r.integer()
+            bn.rate = r.f32()
+            bn.time_param = r.integer()
+            bn.reference_time = r.f32()
+            bn.loop = r.boolean()
+            if r.failed:
+                raise Error("corrupted .flanim v3 blend_node payload")
+            out.blend_nodes.append(bn^)
+        var ext_bytes = len(out.blend_nodes) * 16 + len(out.transitions) * 8
+        if ext_bytes > 0 and r.offset + ext_bytes <= r.limit():
+            for i in range(len(out.blend_nodes)):
+                out.blend_nodes[i].sub_state_start = r.integer()
+                out.blend_nodes[i].sub_state_count = r.integer()
+            for i in range(len(out.transitions)):
+                out.transitions[i].blend_mode = r.integer()
     r.leave()
     if r.failed:
         raise Error("corrupted .flanim payload")
@@ -651,6 +751,8 @@ struct RagdollStateMachine(Copyable, Movable):
     var recovery_count: Int
     var world_ragdoll_slot: Int
     var _world_dirty: Bool
+    var balance_collapse_delay: Float32
+    var balance_lost_timer: Float32
     var scratch_pose: Pose
     var scratch_ahead: Pose
 
@@ -676,6 +778,8 @@ struct RagdollStateMachine(Copyable, Movable):
         self.recovery_count = 0
         self.world_ragdoll_slot = -1
         self._world_dirty = False
+        self.balance_collapse_delay = Float32(0.15)
+        self.balance_lost_timer = Float32(0.0)
         self.scratch_pose = Pose()
         self.scratch_ahead = Pose()
 
@@ -883,99 +987,6 @@ struct RagdollStateMachine(Copyable, Movable):
         self.recovery_count += 1
         self.state = RAGDOLL_SM_GETUP_SUPINE if supine else RAGDOLL_SM_GETUP_PRONE
 
-    def update(
-        mut self,
-        world: PhysicsWorld,
-        mut skel: SkeletonInstance,
-        mut placement: Placement,
-        model: NativeModel,
-        anim_pose: Pose,
-        dt: Float32,
-        auto_recover: Bool = True,
-        substeps: Int = 4,
-    ):
-        """Advances the ragdoll state machine one tick and writes the resulting pose to `skel`."""
-        skel.ensure_topology(model)
-        if skel.node_count > 0:
-            skel.snapshot_prev_matrices()
-
-        if self.state == RAGDOLL_SM_ANIMATED:
-            if anim_pose.count() == len(model.nodes):
-                self.scratch_pose.assign(anim_pose)
-            else:
-                self.scratch_pose.rest(model)
-            self.scratch_ahead.assign(self.scratch_pose)
-            self.inertial.apply(self.scratch_pose, self.scratch_ahead, False, self.getup_halflife, dt)
-            skel.apply_pose(self.scratch_pose, model)
-            return
-
-        if self.state == RAGDOLL_SM_ACTIVE_PD:
-            self.sync_physics_environment(world)
-            if anim_pose.count() == len(model.nodes):
-                self.ragdoll.set_target_pose(anim_pose, placement.yaw * DEG)
-            self.ragdoll.step(dt, substeps)
-            self.ragdoll.write_to_skeleton(skel, model, placement)
-            self.active_pd_timer += max(Float32(0.0), dt)
-            if auto_recover and self.active_pd_timer >= self.active_pd_duration:
-                # Re-root smoothly from Active-PD pose back onto `anim_pose` via Inertializer
-                if anim_pose.count() == len(model.nodes):
-                    self.scratch_pose.assign(anim_pose)
-                else:
-                    self.scratch_pose.assign(self.ragdoll.rest_pose)
-                var root_pos = placement.position
-                var root_yaw_rad = placement.yaw * DEG
-                var pelvis_before = self.ragdoll.pelvis_world_position()
-                self.ragdoll.begin_recovery(root_pos, root_yaw_rad, self.inertial, self.scratch_pose, self.authored_floor_y)
-                placement.position = root_pos
-                placement.yaw = root_yaw_rad / DEG
-                skel.pose.resize(len(model.nodes))
-                for idx in range(min(skel.pose.count(), len(self.inertial.out_t))):
-                    skel.pose.t[idx] = self.inertial.out_t[idx]
-                    skel.pose.r[idx] = self.inertial.out_r[idx]
-                    skel.pose.s[idx] = self.inertial.out_s[idx]
-                skel.update_matrices(model)
-                var pelvis_node = self.ragdoll.limbs[0].bone_node
-                self.last_pelvis_snap_m = (placement.to_world(skel.global_position(pelvis_node)) - pelvis_before).length()
-                self.state = RAGDOLL_SM_ANIMATED
-            return
-
-        if self.state == RAGDOLL_SM_LIMP:
-            self.sync_physics_environment(world)
-            self.ragdoll.step(dt, substeps)
-            self.ragdoll.write_to_skeleton(skel, model, placement)
-            self.limp_timer += max(Float32(0.0), dt)
-            if auto_recover and self.limp_timer >= self.min_limp_time and self.ragdoll.settled():
-                self.begin_getup(skel, placement, model, anim_pose)
-            return
-
-        # RAGDOLL_SM_GETUP_SUPINE or RAGDOLL_SM_GETUP_PRONE
-        var is_sup = self.state == RAGDOLL_SM_GETUP_SUPINE
-        var clip_idx = self.supine_getup_clip if is_sup else self.prone_getup_clip
-        self.getup_time += max(Float32(0.0), dt)
-
-        if clip_idx >= 0 and clip_idx < len(model.animations):
-            var dur = max(Float32(0.01), model.animations[clip_idx].duration)
-            var t_clamped = min(dur, self.getup_time)
-            var t_ahead = min(dur, t_clamped + max(Float32(0.001), dt))
-            sample_pose(model, clip_idx, t_clamped, self.scratch_pose)
-            sample_pose(model, clip_idx, t_ahead, self.scratch_ahead)
-        elif anim_pose.count() == len(model.nodes):
-            self.scratch_pose.assign(anim_pose)
-            self.scratch_ahead.assign(anim_pose)
-        else:
-            self.scratch_pose.rest(model)
-            self.scratch_ahead.rest(model)
-
-        self.inertial.apply(self.scratch_pose, self.scratch_ahead, False, self.getup_halflife, dt)
-        skel.apply_pose(self.scratch_pose, model)
-
-        if self.getup_time >= self.getup_duration:
-            if anim_pose.count() == len(model.nodes):
-                self.scratch_pose.assign(anim_pose)
-                self.scratch_ahead.assign(anim_pose)
-                self.inertial.apply(self.scratch_pose, self.scratch_ahead, True, self.getup_halflife, max(Float32(0.001), dt))
-            self.state = RAGDOLL_SM_ANIMATED
-
     def attach_to_world(mut self, mut world: PhysicsWorld) -> Int:
         """Registers or syncs `self.ragdoll` into `world` as hosted capsule bodies + `SixDofMotorJoint`s."""
         if self.world_ragdoll_slot >= 0 and self.world_ragdoll_slot < len(world.ragdolls):
@@ -991,13 +1002,32 @@ struct RagdollStateMachine(Copyable, Movable):
         if len(self.ragdoll.limbs) == 0:
             return
         var pelvis_w = self.ragdoll.pelvis_world_position()
-        var floor_hit = world.raycast(
-            pelvis_w + Vec3(0.0, 0.85, 0.0),
-            Vec3(0.0, -1.0, 0.0),
-            Float32(12.0),
-            self.filter,
-            self.ignore_body_id,
-        )
+        var origin = pelvis_w + Vec3(0.0, 0.85, 0.0)
+        var dir = Vec3(0.0, -1.0, 0.0)
+        var has_own = self.world_ragdoll_slot >= 0 and self.world_ragdoll_slot < len(world.ragdolls)
+        if has_own:
+            ref own_ids = world.ragdolls[self.world_ragdoll_slot].limb_body_ids
+            var hits = world.raycast_all(origin, dir, Float32(12.0), self.filter, self.ignore_body_id)
+            for hi in range(len(hits)):
+                ref h = hits[hi]
+                if not h.hit or h.normal.y <= Float32(0.2):
+                    continue
+                var is_self_limb = False
+                for li in range(len(own_ids)):
+                    if own_ids[li] == h.body_id:
+                        is_self_limb = True
+                        break
+                if is_self_limb:
+                    continue
+                var plane_off = h.normal.dot(h.point)
+                var fric = Float32(0.6)
+                if h.body_slot >= 0 and h.body_slot < len(world.bodies):
+                    fric = world.bodies[h.body_slot].friction
+                self.ragdoll.set_surface_plane(h.normal, plane_off, fric)
+                return
+            self.ragdoll.has_floor = False
+            return
+        var floor_hit = world.raycast(origin, dir, Float32(12.0), self.filter, self.ignore_body_id)
         if floor_hit.hit and floor_hit.normal.y > Float32(0.2):
             var plane_off = floor_hit.normal.dot(floor_hit.point)
             var fric = Float32(0.6)
@@ -1070,11 +1100,31 @@ struct RagdollStateMachine(Copyable, Movable):
             if step_world:
                 world.step(dt)
 
-            self.ragdoll = world.ragdoll_state(self.world_ragdoll_slot)
+            world.sync_ragdoll_states_into(self.world_ragdoll_slot, self.ragdoll)
             self.ragdoll.write_to_skeleton(skel, model, placement)
 
             if self.state == RAGDOLL_SM_ACTIVE_PD:
                 self.active_pd_timer += max(Float32(0.0), dt)
+                if self.ragdoll.use_physical_balance:
+                    self._sync_floor_plane_from_world(world)
+                    if self.ragdoll.evaluate_balance_state():
+                        self.balance_lost_timer += max(Float32(0.0), dt)
+                        if self.balance_lost_timer >= self.balance_collapse_delay:
+                            self.ragdoll.go_limp()
+                            var empty_t = List[Quat]()
+                            world.set_ragdoll_targets(
+                                self.world_ragdoll_slot,
+                                empty_t,
+                                self.ragdoll.target_root_world_rot,
+                                Float32(0.0),
+                                True,
+                            )
+                            self.state = RAGDOLL_SM_LIMP
+                            self.limp_timer = Float32(0.0)
+                            self.balance_lost_timer = Float32(0.0)
+                            return
+                    else:
+                        self.balance_lost_timer = Float32(0.0)
                 if auto_recover and self.active_pd_timer >= self.active_pd_duration:
                     world.set_ragdoll_active(self.world_ragdoll_slot, False)
                     self._sync_floor_plane_from_world(world)

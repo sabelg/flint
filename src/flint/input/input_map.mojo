@@ -14,8 +14,8 @@ Features:
 """
 from std.collections import List
 from std.math import sqrt, abs, isfinite
-from flint.assets.json import parse_json
-from flint.assets.json_write import json_quote
+from flint.core.json import parse_json
+from flint.core.json_write import json_quote
 from flint.app.engine_app import Resource
 from flint.ecs.world import comp_hash64
 from flint.platform.input import (
@@ -46,6 +46,9 @@ from flint.platform.input import (
     PAD_AXIS_RT,
     PAD_AXIS_DPAD_X,
     PAD_AXIS_DPAD_Y,
+    MAX_PADS,
+    VENDOR_ID_NINTENDO,
+    VENDOR_ID_SONY,
 )
 
 # Action Kinds
@@ -53,11 +56,18 @@ comptime ACTION_BOOL: Int = 0
 comptime ACTION_AXIS1D: Int = 1
 comptime ACTION_AXIS2D: Int = 2
 
+# Action Trigger Modes
+comptime TRIGGER_PRESSED: Int = 0
+comptime TRIGGER_HOLD: Int = 1
+comptime TRIGGER_TAP: Int = 2
+comptime TRIGGER_DOUBLE_TAP: Int = 3
+
 # Modifier Chord Bitmask
 comptime MOD_NONE: Int = 0
 comptime MOD_CTRL: Int = 1 << 0
 comptime MOD_SHIFT: Int = 1 << 1
 comptime MOD_ALT: Int = 1 << 2
+comptime MOD_SUPER: Int = 1 << 3
 
 # Binding Source Kinds
 comptime BIND_KEY: Int = 0
@@ -76,19 +86,80 @@ comptime DEADZONE_AXIAL: Int = 1
 comptime INPUT_DEV_KBM: Int = 0
 comptime INPUT_DEV_XBOX: Int = 1
 comptime INPUT_DEV_SONY: Int = 2
+comptime INPUT_DEV_SWITCH: Int = 3
 
 # Modifier keycodes in InputState
 comptime _KEY_LSHIFT: Int = 340
 comptime _KEY_LCTRL: Int = 341
 comptime _KEY_LALT: Int = 342
+comptime _KEY_LSUPER: Int = 343
 comptime _KEY_RSHIFT: Int = 344
 comptime _KEY_RCTRL: Int = 345
 comptime _KEY_RALT: Int = 346
+comptime _KEY_RSUPER: Int = 347
 
 
 @always_inline
-def _popcount3(m: Int) -> Int:
-    return (m & 1) + ((m >> 1) & 1) + ((m >> 2) & 1)
+def _popcount4(m: Int) -> Int:
+    return (m & 1) + ((m >> 1) & 1) + ((m >> 2) & 1) + ((m >> 3) & 1)
+
+
+struct ActionChord(Copyable, Movable):
+    """Multi-key / multi-gamepad-button / multi-action simultaneous chord."""
+    var output_action: String
+    var required_actions: List[String]
+    var required_keys: List[Int]
+    var required_pad_buttons: List[Int]
+    var required_modifiers: Int
+    var pad_slot: Int
+    var context_name: String
+    var consume_input: Bool
+
+    def __init__(
+        out self,
+        output_action: String,
+        required_actions: List[String] = List[String](),
+        required_keys: List[Int] = List[Int](),
+        required_pad_buttons: List[Int] = List[Int](),
+        required_modifiers: Int = MOD_NONE,
+        pad_slot: Int = -1,
+        context_name: String = "",
+        consume_input: Bool = False,
+    ):
+        self.output_action = output_action
+        self.required_actions = required_actions.copy()
+        self.required_keys = required_keys.copy()
+        self.required_pad_buttons = required_pad_buttons.copy()
+        self.required_modifiers = required_modifiers
+        self.pad_slot = pad_slot
+        self.context_name = context_name
+        self.consume_input = consume_input
+
+
+struct InputCombo(Copyable, Movable):
+    """Sequential timed input combo (e.g. `Down -> Right -> Attack`) firing `output_action`."""
+    var name: String
+    var output_action: String
+    var steps: List[String]
+    var max_gap_sec: Float32
+    var cursor: Int
+    var last_step_time: Float64
+    var triggered: Bool
+
+    def __init__(
+        out self,
+        name: String,
+        output_action: String,
+        steps: List[String],
+        max_gap_sec: Float32 = 0.45,
+    ):
+        self.name = name
+        self.output_action = output_action
+        self.steps = steps.copy()
+        self.max_gap_sec = max(Float32(0.02), max_gap_sec) if isfinite(max_gap_sec) else Float32(0.45)
+        self.cursor = 0
+        self.last_step_time = -1000.0
+        self.triggered = False
 
 
 @always_inline
@@ -196,6 +267,7 @@ struct InputBinding(Copyable, ImplicitlyCopyable, Movable):
     var scale_y: Float32
     var consume_input: Bool
     var curve: AxisCurve
+    var pad_slot: Int      # -1 = inherit InputMap.pad_slot; 0..MAX_PADS-1 = explicit player pad slot
 
     def __init__(
         out self,
@@ -208,6 +280,7 @@ struct InputBinding(Copyable, ImplicitlyCopyable, Movable):
         consume_input: Bool = True,
         curve: AxisCurve = AxisCurve(),
         action_index: Int = -1,
+        pad_slot: Int = -1,
     ):
         self.action_name = action_name
         self.action_index = action_index
@@ -218,19 +291,29 @@ struct InputBinding(Copyable, ImplicitlyCopyable, Movable):
         self.scale_y = scale_y
         self.consume_input = consume_input
         self.curve = curve
+        self.pad_slot = pad_slot
 
 
 struct InputContext(Copyable, Movable):
-    """Named input mapping layer with stack priority and optional lower-context blocking."""
+    """Named input mapping layer with stack priority and optional lower-context blocking.
+
+    `strict_modifiers`: an unmodified key binding (`MOD_NONE`) only fires while Ctrl and Alt are
+    up, so `Ctrl+X` never also triggers a plain `X` action (editor-style hotkeys). Shift stays
+    tolerated. Off by default: games commonly hold Ctrl (crouch) or Alt while pressing movement keys.
+    """
     var name: String
     var priority: Int
     var blocks_lower_all: Bool
+    var strict_modifiers: Bool
     var bindings: List[InputBinding]
 
-    def __init__(out self, name: String, priority: Int = 0, blocks_lower_all: Bool = False):
+    def __init__(
+        out self, name: String, priority: Int = 0, blocks_lower_all: Bool = False, strict_modifiers: Bool = False
+    ):
         self.name = name
         self.priority = priority
         self.blocks_lower_all = blocks_lower_all
+        self.strict_modifiers = strict_modifiers
         self.bindings = List[InputBinding]()
 
     def bind_key(
@@ -258,14 +341,27 @@ struct InputContext(Copyable, Movable):
         scale_x: Float32 = 1.0,
         scale_y: Float32 = 0.0,
         consume: Bool = True,
+        pad_slot: Int = -1,
     ):
-        self.bindings.append(InputBinding(action, BIND_PAD_BUTTON, pad_btn, MOD_NONE, scale_x, scale_y, consume))
+        self.bindings.append(InputBinding(action, BIND_PAD_BUTTON, pad_btn, MOD_NONE, scale_x, scale_y, consume, AxisCurve(), -1, pad_slot))
 
-    def bind_pad_axis_1d(mut self, action: String, pad_axis: Int, curve: AxisCurve = AxisCurve(DEADZONE_AXIAL, 0.05, 0.98)):
-        self.bindings.append(InputBinding(action, BIND_PAD_AXIS_1D, pad_axis, MOD_NONE, 1.0, 0.0, True, curve))
+    def bind_pad_axis_1d(
+        mut self,
+        action: String,
+        pad_axis: Int,
+        curve: AxisCurve = AxisCurve(DEADZONE_AXIAL, 0.05, 0.98),
+        pad_slot: Int = -1,
+    ):
+        self.bindings.append(InputBinding(action, BIND_PAD_AXIS_1D, pad_axis, MOD_NONE, 1.0, 0.0, True, curve, -1, pad_slot))
 
-    def bind_pad_stick_2d(mut self, action: String, stick_idx: Int = 0, curve: AxisCurve = AxisCurve()):
-        self.bindings.append(InputBinding(action, BIND_PAD_STICK_2D, stick_idx, MOD_NONE, 1.0, 1.0, True, curve))
+    def bind_pad_stick_2d(
+        mut self,
+        action: String,
+        stick_idx: Int = 0,
+        curve: AxisCurve = AxisCurve(),
+        pad_slot: Int = -1,
+    ):
+        self.bindings.append(InputBinding(action, BIND_PAD_STICK_2D, stick_idx, MOD_NONE, 1.0, 1.0, True, curve, -1, pad_slot))
 
 
 struct ActionState(Copyable, Movable):
@@ -278,6 +374,16 @@ struct ActionState(Copyable, Movable):
     var value_y: Float32
     var last_pressed_time: Float64
     var has_unconsumed_press: Bool
+    var hold_duration: Float32
+    var hold_threshold: Float32
+    var tap_max_duration: Float32
+    var double_tap_window: Float32
+    var last_tap_time: Float64
+    var hold_triggered: Bool
+    var hold_fired_this_press: Bool
+    var tap_triggered: Bool
+    var double_tap_triggered: Bool
+    var _pulse_only: Bool
 
     def __init__(out self, name: String, kind: Int = ACTION_BOOL):
         self.name = name
@@ -289,15 +395,54 @@ struct ActionState(Copyable, Movable):
         self.value_y = 0.0
         self.last_pressed_time = -1000.0
         self.has_unconsumed_press = False
+        self.hold_duration = 0.0
+        self.hold_threshold = 0.40
+        self.tap_max_duration = 0.25
+        self.double_tap_window = 0.35
+        self.last_tap_time = -1000.0
+        self.hold_triggered = False
+        self.hold_fired_this_press = False
+        self.tap_triggered = False
+        self.double_tap_triggered = False
+        self._pulse_only = False
 
 
-@fieldwise_init
 struct InputPromptGlyph(Copyable, ImplicitlyCopyable, Movable):
-    """Device-adaptive UI prompt glyph descriptor."""
+    """Device-adaptive UI prompt glyph descriptor carrying `BIND_*` source kind (#108)."""
     var device_kind: Int
     var label: String
     var symbol_id: Int
     var color_rgba8: UInt32
+    var source_kind: Int
+
+    def __init__(
+        out self,
+        device_kind: Int = INPUT_DEV_KBM,
+        label: String = "?",
+        symbol_id: Int = -1,
+        color_rgba8: UInt32 = UInt32(0xFF8892A0),
+        source_kind: Int = -1,
+    ):
+        self.device_kind = device_kind
+        self.label = label
+        self.symbol_id = symbol_id
+        self.color_rgba8 = color_rgba8
+        self.source_kind = source_kind
+
+
+def mouse_button_label(code: Int) -> String:
+    """Display label for `BIND_MOUSE_BUTTON` codes (`0=LMB, 1=RMB, 2=MMB, 3=MB4, 4=MB5`)."""
+    if code == 0:
+        return "LMB"
+    if code == 1:
+        return "RMB"
+    if code == 2:
+        return "MMB"
+    if code == 3:
+        return "MB4"
+    if code == 4:
+        return "MB5"
+    return "M" + String(code + 1)
 
 
 def _keycode_display_name(key: Int) -> String:
@@ -326,7 +471,42 @@ def _keycode_display_name(key: Int) -> String:
     return "Key" + String(key)
 
 
-def _pad_control_display(ctrl: Int, sony: Bool) -> Tuple[String, UInt32]:
+def _pad_control_display_for_device(ctrl: Int, device_kind: Int) -> Tuple[String, UInt32]:
+    if device_kind == INPUT_DEV_SWITCH:
+        if ctrl == PAD_A:
+            return ("B", UInt32(0xFF464ED6))
+        if ctrl == PAD_B:
+            return ("A", UInt32(0xFF54B056))
+        if ctrl == PAD_X:
+            return ("Y", UInt32(0xFF3AB5E8))
+        if ctrl == PAD_Y:
+            return ("X", UInt32(0xFFD87F3F))
+        if ctrl == PAD_LB:
+            return ("L", UInt32(0xFFD0D6E0))
+        if ctrl == PAD_RB:
+            return ("R", UInt32(0xFFD0D6E0))
+        if ctrl == PAD_LT:
+            return ("ZL", UInt32(0xFFD0D6E0))
+        if ctrl == PAD_RT:
+            return ("ZR", UInt32(0xFFD0D6E0))
+        if ctrl == PAD_START:
+            return ("+", UInt32(0xFFD0D6E0))
+        if ctrl == PAD_BACK:
+            return ("-", UInt32(0xFFD0D6E0))
+        if ctrl == PAD_LEFT_STICK:
+            return ("LS", UInt32(0xFFD0D6E0))
+        if ctrl == PAD_RIGHT_STICK:
+            return ("RS", UInt32(0xFFD0D6E0))
+        if ctrl == PAD_UP:
+            return ("D-Up", UInt32(0xFFD0D6E0))
+        if ctrl == PAD_DOWN:
+            return ("D-Down", UInt32(0xFFD0D6E0))
+        if ctrl == PAD_LEFT:
+            return ("D-Left", UInt32(0xFFD0D6E0))
+        if ctrl == PAD_RIGHT:
+            return ("D-Right", UInt32(0xFFD0D6E0))
+        return ("Pad" + String(ctrl), UInt32(0xFFD0D6E0))
+    var sony = device_kind == INPUT_DEV_SONY
     if ctrl == PAD_A:
         return ("Cross" if sony else "A", UInt32(0xFFFFAA84) if sony else UInt32(0xFF54B056))
     if ctrl == PAD_B:
@@ -347,7 +527,39 @@ def _pad_control_display(ctrl: Int, sony: Bool) -> Tuple[String, UInt32]:
         return ("Options" if sony else "Menu", UInt32(0xFFD0D6E0))
     if ctrl == PAD_BACK:
         return ("Create" if sony else "View", UInt32(0xFFD0D6E0))
+    if ctrl == PAD_LEFT_STICK:
+        return ("L3" if sony else "LS", UInt32(0xFFD0D6E0))
+    if ctrl == PAD_RIGHT_STICK:
+        return ("R3" if sony else "RS", UInt32(0xFFD0D6E0))
     return ("Pad" + String(ctrl), UInt32(0xFFD0D6E0))
+
+
+def _pad_control_display(ctrl: Int, sony: Bool) -> Tuple[String, UInt32]:
+    return _pad_control_display_for_device(ctrl, INPUT_DEV_SONY if sony else INPUT_DEV_XBOX)
+
+
+def _pad_axis_display_for_device(axis: Int, device_kind: Int) -> Tuple[String, UInt32]:
+    if axis == PAD_AXIS_LT:
+        return _pad_control_display_for_device(PAD_LT, device_kind)
+    if axis == PAD_AXIS_RT:
+        return _pad_control_display_for_device(PAD_RT, device_kind)
+    if axis == PAD_AXIS_LEFT_X or axis == PAD_AXIS_LEFT_Y:
+        return ("L Stick", UInt32(0xFFD0D6E0))
+    if axis == PAD_AXIS_RIGHT_X or axis == PAD_AXIS_RIGHT_Y:
+        return ("R Stick", UInt32(0xFFD0D6E0))
+    if axis == PAD_AXIS_DPAD_X or axis == PAD_AXIS_DPAD_Y:
+        return ("D-Pad", UInt32(0xFFD0D6E0))
+    return ("Axis" + String(axis), UInt32(0xFFD0D6E0))
+
+
+def _pad_stick_display(stick_idx: Int) -> Tuple[String, UInt32]:
+    if stick_idx == 0:
+        return ("L Stick", UInt32(0xFFD0D6E0))
+    if stick_idx == 1:
+        return ("R Stick", UInt32(0xFFD0D6E0))
+    if stick_idx == 2:
+        return ("D-Pad", UInt32(0xFFD0D6E0))
+    return ("Stick" + String(stick_idx), UInt32(0xFFD0D6E0))
 
 
 struct InputMap(Resource, Copyable, Movable):
@@ -362,6 +574,9 @@ struct InputMap(Resource, Copyable, Movable):
     var coyote_consumed: Bool
     var active_device: Int
     var pad_slot: Int
+    var revision: UInt64
+    var chords: List[ActionChord]
+    var combos: List[InputCombo]
 
     def __init__(out self):
         self.actions = List[ActionState]()
@@ -373,13 +588,18 @@ struct InputMap(Resource, Copyable, Movable):
         self.coyote_consumed = False
         self.active_device = INPUT_DEV_KBM
         self.pad_slot = 0
+        self.revision = UInt64(1)
+        self.chords = List[ActionChord]()
+        self.combos = List[InputCombo]()
 
     # ---- Action & Context Registration ----
 
     def register_action(mut self, name: String, kind: Int = ACTION_BOOL) -> Int:
         for i in range(len(self.actions)):
             if self.actions[i].name == name:
-                self.actions[i].kind = kind
+                if self.actions[i].kind != kind:
+                    self.actions[i].kind = kind
+                    self.revision += 1
                 return i
         var idx = len(self.actions)
         self.actions.append(ActionState(name, kind))
@@ -387,6 +607,7 @@ struct InputMap(Resource, Copyable, Movable):
             for bi in range(len(self.contexts[ci].bindings)):
                 if self.contexts[ci].bindings[bi].action_name == name:
                     self.contexts[ci].bindings[bi].action_index = idx
+        self.revision += 1
         return idx
 
     def _action_index(self, name: String) -> Int:
@@ -401,6 +622,7 @@ struct InputMap(Resource, Copyable, Movable):
 
     def add_context(mut self, var ctx: InputContext):
         self._resolve_context_bindings(ctx)
+        self.revision += 1
         for i in range(len(self.contexts)):
             if self.contexts[i].name == ctx.name:
                 self.contexts[i] = ctx^
@@ -419,17 +641,20 @@ struct InputMap(Resource, Copyable, Movable):
                 _ = self.active_stack.pop(i)
                 break
         self.active_stack.append(name)
+        self.revision += 1
 
     def pop_context(mut self, name: String = "") -> Bool:
         if len(self.active_stack) == 0:
             return False
         if name.byte_length() == 0:
             _ = self.active_stack.pop()
+            self.revision += 1
             return True
         var idx = len(self.active_stack) - 1
         while idx >= 0:
             if self.active_stack[idx] == name:
                 _ = self.active_stack.pop(idx)
+                self.revision += 1
                 return True
             idx -= 1
         return False
@@ -442,10 +667,12 @@ struct InputMap(Resource, Copyable, Movable):
             if self.contexts[ci].bindings[bi].action_name == action_name and self.contexts[ci].bindings[bi].source_kind == BIND_KEY:
                 self.contexts[ci].bindings[bi].code = new_key
                 self.contexts[ci].bindings[bi].modifiers = new_modifiers
+                self.revision += 1
                 return True
         self.contexts[ci].bind_key(action_name, new_key, new_modifiers)
         var last_bi = len(self.contexts[ci].bindings) - 1
         self.contexts[ci].bindings[last_bi].action_index = self._action_index(action_name)
+        self.revision += 1
         return True
 
     def rebind_pad_button(mut self, context_name: String, action_name: String, new_pad_btn: Int) -> Bool:
@@ -455,11 +682,140 @@ struct InputMap(Resource, Copyable, Movable):
         for bi in range(len(self.contexts[ci].bindings)):
             if self.contexts[ci].bindings[bi].action_name == action_name and self.contexts[ci].bindings[bi].source_kind == BIND_PAD_BUTTON:
                 self.contexts[ci].bindings[bi].code = new_pad_btn
+                self.revision += 1
                 return True
         self.contexts[ci].bind_pad_button(action_name, new_pad_btn)
         var last_bi = len(self.contexts[ci].bindings) - 1
         self.contexts[ci].bindings[last_bi].action_index = self._action_index(action_name)
+        self.revision += 1
         return True
+
+    def rebind_mouse_button(mut self, context_name: String, action_name: String, new_mouse_btn: Int) -> Bool:
+        """Rebinds (or adds) a mouse-button binding for `action_name` in `context_name`."""
+        var ci = self._context_index(context_name)
+        if ci < 0 or new_mouse_btn < 0 or new_mouse_btn >= 8:
+            return False
+        for bi in range(len(self.contexts[ci].bindings)):
+            if self.contexts[ci].bindings[bi].action_name == action_name and self.contexts[ci].bindings[bi].source_kind == BIND_MOUSE_BUTTON:
+                self.contexts[ci].bindings[bi].code = new_mouse_btn
+                self.revision += 1
+                return True
+        self.contexts[ci].bind_mouse_button(action_name, new_mouse_btn)
+        var last_bi = len(self.contexts[ci].bindings) - 1
+        self.contexts[ci].bindings[last_bi].action_index = self._action_index(action_name)
+        self.revision += 1
+        return True
+
+    def rebind_pad_axis(
+        mut self,
+        context_name: String,
+        action_name: String,
+        new_axis: Int,
+        scale: Float32 = 1.0,
+        curve: AxisCurve = AxisCurve(),
+    ) -> Bool:
+        """Rebinds (or adds) a 1D gamepad axis binding for `action_name` in `context_name`."""
+        var ci = self._context_index(context_name)
+        if ci < 0 or new_axis < 0 or new_axis >= 8:
+            return False
+        for bi in range(len(self.contexts[ci].bindings)):
+            if self.contexts[ci].bindings[bi].action_name == action_name and self.contexts[ci].bindings[bi].source_kind == BIND_PAD_AXIS_1D:
+                self.contexts[ci].bindings[bi].code = new_axis
+                self.contexts[ci].bindings[bi].scale_x = scale
+                self.contexts[ci].bindings[bi].curve = curve
+                self.revision += 1
+                return True
+        self.contexts[ci].bind_pad_axis_1d(action_name, new_axis, curve)
+        var last_bi = len(self.contexts[ci].bindings) - 1
+        self.contexts[ci].bindings[last_bi].scale_x = scale
+        self.contexts[ci].bindings[last_bi].action_index = self._action_index(action_name)
+        self.revision += 1
+        return True
+
+    def rebind_pad_stick(
+        mut self,
+        context_name: String,
+        action_name: String,
+        new_stick_idx: Int,
+        curve: AxisCurve = AxisCurve(),
+    ) -> Bool:
+        """Rebinds (or adds) a 2D gamepad stick binding (`0=L, 1=R, 2=DPad`) in `context_name`."""
+        var ci = self._context_index(context_name)
+        if ci < 0 or new_stick_idx < 0 or new_stick_idx > 2:
+            return False
+        for bi in range(len(self.contexts[ci].bindings)):
+            if self.contexts[ci].bindings[bi].action_name == action_name and self.contexts[ci].bindings[bi].source_kind == BIND_PAD_STICK_2D:
+                self.contexts[ci].bindings[bi].code = new_stick_idx
+                self.contexts[ci].bindings[bi].curve = curve
+                self.revision += 1
+                return True
+        self.contexts[ci].bind_pad_stick_2d(action_name, new_stick_idx, curve)
+        var last_bi = len(self.contexts[ci].bindings) - 1
+        self.contexts[ci].bindings[last_bi].action_index = self._action_index(action_name)
+        self.revision += 1
+        return True
+
+    def register_chord(mut self, var chord: ActionChord):
+        """Registers a simultaneous multi-key/gamepad/action `ActionChord` (auto-registers output action)."""
+        _ = self.register_action(chord.output_action, ACTION_BOOL)
+        self.chords.append(chord^)
+        self.revision += 1
+
+    def register_combo(
+        mut self,
+        name: String,
+        output_action: String,
+        steps: List[String],
+        max_gap_sec: Float32 = 0.45,
+    ):
+        """Registers a sequential timed `InputCombo` (auto-registers `output_action`)."""
+        _ = self.register_action(output_action, ACTION_BOOL)
+        self.combos.append(InputCombo(name, output_action, steps, max_gap_sec))
+        self.revision += 1
+
+    def combo_triggered(self, name: String) -> Bool:
+        """True on the frame sequential combo `name` completes."""
+        for i in range(len(self.combos)):
+            if self.combos[i].name == name:
+                return self.combos[i].triggered
+        return False
+
+    def combo_progress(self, name: String) -> Int:
+        """Returns the number of matched steps currently buffered for combo `name`."""
+        for i in range(len(self.combos)):
+            if self.combos[i].name == name:
+                return self.combos[i].cursor
+        return 0
+
+    def set_pad_slot(mut self, slot: Int):
+        """Sets the default gamepad slot (`0..MAX_PADS-1`) used by bindings with `pad_slot < 0`."""
+        var next_slot = max(0, min(MAX_PADS - 1, slot))
+        if next_slot != self.pad_slot:
+            self.pad_slot = next_slot
+            self.revision += 1
+
+    def configure_action_triggers(
+        mut self,
+        action_name: String,
+        hold_threshold: Float32 = 0.40,
+        tap_max_duration: Float32 = 0.25,
+        double_tap_window: Float32 = 0.35,
+    ) -> Bool:
+        """Configures hold, tap, and double-tap timing windows (in seconds) for `action_name`."""
+        var i = self._action_index(action_name)
+        if i < 0:
+            return False
+        self.actions[i].hold_threshold = max(Float32(0.01), hold_threshold) if isfinite(hold_threshold) else Float32(0.40)
+        self.actions[i].tap_max_duration = max(Float32(0.01), tap_max_duration) if isfinite(tap_max_duration) else Float32(0.25)
+        self.actions[i].double_tap_window = max(Float32(0.02), double_tap_window) if isfinite(double_tap_window) else Float32(0.35)
+        return True
+
+    def update_for_player(mut self, input: InputState, dt: Float32, player_idx: Int):
+        """Evaluates this `InputMap` bound to the pad slot assigned to `player_idx` via `InputState.route_player_to_pad`."""
+        var mapped_slot = input.pad_slot_for_player(player_idx)
+        if mapped_slot >= 0:
+            self.pad_slot = mapped_slot
+        self.update(input, dt)
 
     # ---- Evaluation ----
 
@@ -470,6 +826,7 @@ struct InputMap(Resource, Copyable, Movable):
             self.last_grounded_time = self.elapsed_time
 
         # Detect active device for prompt glyphs
+        var prev_device = self.active_device
         var pad_act = input.any_pad_pressed()
         if not pad_act and self.pad_slot >= 0 and self.pad_slot < len(input.pads):
             for ax in range(6):
@@ -479,15 +836,27 @@ struct InputMap(Resource, Copyable, Movable):
                 elif ax != PAD_AXIS_LT and ax != PAD_AXIS_RT and abs(v) > Float32(0.25):
                     pad_act = True
         if pad_act:
-            self.active_device = INPUT_DEV_SONY if input.pad_is_sony() else INPUT_DEV_XBOX
+            var vid = input.pad_vendor_id(self.pad_slot)
+            if vid == UInt16(0):
+                vid = input.pad_vendor_id(-1)
+            if vid == VENDOR_ID_NINTENDO or input.pad_is_switch(self.pad_slot):
+                self.active_device = INPUT_DEV_SWITCH
+            elif vid == VENDOR_ID_SONY or input.pad_is_sony():
+                self.active_device = INPUT_DEV_SONY
+            else:
+                self.active_device = INPUT_DEV_XBOX
         elif input.any_key_pressed() or input.mouse_pressed(0) or input.mouse_pressed(1) or abs(input.mouse_delta_x()) + abs(input.mouse_delta_y()) > Float32(1.0):
             self.active_device = INPUT_DEV_KBM
+        if self.active_device != prev_device:
+            self.revision += 1
 
         # Snapshot previous Bool states & clear frame accumulators
         var prev_down = List[Bool](length=len(self.actions), fill=False)
+        var mash_repressed = List[Bool](length=len(self.actions), fill=False)
         var unbounded_axis = List[Bool](length=len(self.actions), fill=False)
         for i in range(len(self.actions)):
-            prev_down[i] = self.actions[i].down
+            prev_down[i] = False if self.actions[i]._pulse_only else self.actions[i].down
+            self.actions[i]._pulse_only = False
             self.actions[i].down = False
             self.actions[i].pressed = False
             self.actions[i].released = False
@@ -502,13 +871,15 @@ struct InputMap(Resource, Copyable, Movable):
             cur_mods |= MOD_SHIFT
         if input.key_down(_KEY_LALT) or input.key_down(_KEY_RALT):
             cur_mods |= MOD_ALT
+        if input.key_down(_KEY_LSUPER) or input.key_down(_KEY_RSUPER):
+            cur_mods |= MOD_SUPER
 
-        # Consumed physical inputs across priority-sorted contexts
+        # Consumed physical inputs across priority-sorted contexts (per pad slot for multi-player!)
         var consumed_keys = Array[Bool, 512](fill=False)
         var consumed_mouse = Array[Bool, 8](fill=False)
-        var consumed_pad_btns = Array[Bool, PAD_CONTROLS](fill=False)
-        var consumed_pad_axes = Array[Bool, 8](fill=False)
-        var consumed_sticks = Array[Bool, 3](fill=False)
+        var consumed_pad_btns = Array[Bool, MAX_PADS * PAD_CONTROLS](fill=False)
+        var consumed_pad_axes = Array[Bool, MAX_PADS * 8](fill=False)
+        var consumed_sticks = Array[Bool, MAX_PADS * 3](fill=False)
 
         # Sort active contexts descending by (priority, stack_pos)
         var ordered_ctx = List[Int]()
@@ -527,24 +898,22 @@ struct InputMap(Resource, Copyable, Movable):
                 j -= 1
             ordered_ctx[j + 1] = key_ci
 
+        var unblocked_contexts = List[String]()
+        var any_blocks_lower = False
         for oci in range(len(ordered_ctx)):
             var ci = ordered_ctx[oci]
             ref ctx = self.contexts[ci]
+            unblocked_contexts.append(ctx.name)
 
-            # Evaluate modifier chords in descending popcount specificity (3 -> 2 -> 1 -> 0)
-            # so e.g. Ctrl+Shift+Z is never stolen by Ctrl+Z regardless of registration order.
-            for pass_idx in range(4):
-                var target_pop = 3 - pass_idx
+            # Evaluate modifier chords in descending popcount specificity (4 -> 3 -> 2 -> 1 -> 0)
+            # so e.g. Ctrl+Shift+Super+Z is never stolen by Ctrl+Z regardless of registration order.
+            for pass_idx in range(5):
+                var target_pop = 4 - pass_idx
                 for bi in range(len(ctx.bindings)):
                     ref b = ctx.bindings[bi]
                     var mod_pop = 0
                     if b.source_kind == BIND_KEY and b.modifiers != MOD_NONE:
-                        var m = b.modifiers
-                        while m != 0:
-                            mod_pop += m & 1
-                            m >>= 1
-                        if mod_pop > 3:
-                            mod_pop = 3
+                        mod_pop = _popcount4(b.modifiers)
                     if mod_pop != target_pop:
                         continue
 
@@ -562,8 +931,19 @@ struct InputMap(Resource, Copyable, Movable):
                         # unmodified bindings still work unless the key itself was consumed by a chord!
                         if b.modifiers != MOD_NONE and (cur_mods & b.modifiers) != b.modifiers:
                             continue
+                        # Strict contexts: a plain-key binding never fires under Ctrl/Alt/Super
+                        # (modifier keys bound as actions themselves are exempt).
+                        if (
+                            ctx.strict_modifiers
+                            and b.modifiers == MOD_NONE
+                            and (cur_mods & (MOD_CTRL | MOD_ALT | MOD_SUPER)) != 0
+                            and (k < _KEY_LSHIFT or k > _KEY_RSUPER)
+                        ):
+                            continue
                         if input.key_down(k):
                             self.actions[ai].down = True
+                            if k < len(input.mash_keys) and input.mash_keys[k] and input.key_pressed(k):
+                                mash_repressed[ai] = True
                             self.actions[ai].value_x += b.scale_x
                             self.actions[ai].value_y += b.scale_y
                             if b.consume_input:
@@ -600,61 +980,158 @@ struct InputMap(Resource, Copyable, Movable):
 
                     elif b.source_kind == BIND_PAD_BUTTON:
                         var pb = b.code
-                        if pb >= 0 and pb < PAD_CONTROLS and not consumed_pad_btns[pb] and input.gamepad_down(self.pad_slot, pb):
-                            self.actions[ai].down = True
-                            self.actions[ai].value_x += b.scale_x
-                            self.actions[ai].value_y += b.scale_y
-                            if b.consume_input:
-                                consumed_pad_btns[pb] = True
+                        var slot = b.pad_slot if (b.pad_slot >= 0 and b.pad_slot < MAX_PADS) else self.pad_slot
+                        if slot >= 0 and slot < MAX_PADS and pb >= 0 and pb < PAD_CONTROLS:
+                            var cidx = slot * PAD_CONTROLS + pb
+                            if not consumed_pad_btns[cidx] and input.gamepad_down(slot, pb):
+                                self.actions[ai].down = True
+                                if pb < len(input.mash_pads) and input.mash_pads[pb] and input.gamepad_pressed(slot, pb):
+                                    mash_repressed[ai] = True
+                                self.actions[ai].value_x += b.scale_x
+                                self.actions[ai].value_y += b.scale_y
+                                if b.consume_input:
+                                    consumed_pad_btns[cidx] = True
 
                     elif b.source_kind == BIND_PAD_AXIS_1D:
                         var ax = b.code
-                        if ax >= 0 and ax < 8 and not consumed_pad_axes[ax]:
-                            var raw = input.gamepad_axis(self.pad_slot, ax)
-                            var ev = b.curve.eval_1d(raw) * b.scale_x
-                            if abs(ev) > Float32(1.0e-5):
-                                self.actions[ai].value_x += ev
-                                if ev > Float32(0.25):
-                                    self.actions[ai].down = True
-                                if b.consume_input:
-                                    consumed_pad_axes[ax] = True
+                        var slot = b.pad_slot if (b.pad_slot >= 0 and b.pad_slot < MAX_PADS) else self.pad_slot
+                        if slot >= 0 and slot < MAX_PADS and ax >= 0 and ax < 8:
+                            var cidx = slot * 8 + ax
+                            if not consumed_pad_axes[cidx]:
+                                var raw = input.gamepad_axis(slot, ax)
+                                var ev = b.curve.eval_1d(raw) * b.scale_x
+                                if abs(ev) > Float32(1.0e-5):
+                                    self.actions[ai].value_x += ev
+                                    if ev > Float32(0.25):
+                                        self.actions[ai].down = True
+                                    if b.consume_input:
+                                        consumed_pad_axes[cidx] = True
 
                     elif b.source_kind == BIND_PAD_STICK_2D:
                         var st_idx = b.code
-                        if st_idx >= 0 and st_idx < 3 and not consumed_sticks[st_idx]:
-                            var rx: Float32
-                            var ry: Float32
-                            if st_idx == 0:
-                                rx = input.gamepad_axis(self.pad_slot, PAD_AXIS_LEFT_X)
-                                ry = input.gamepad_axis(self.pad_slot, PAD_AXIS_LEFT_Y)
-                            elif st_idx == 1:
-                                rx = input.gamepad_axis(self.pad_slot, PAD_AXIS_RIGHT_X)
-                                ry = input.gamepad_axis(self.pad_slot, PAD_AXIS_RIGHT_Y)
-                            else:
-                                rx = input.gamepad_axis(self.pad_slot, PAD_AXIS_DPAD_X)
-                                ry = input.gamepad_axis(self.pad_slot, PAD_AXIS_DPAD_Y)
-                            var curved = b.curve.eval_2d(rx, ry)
-                            if abs(curved[0]) + abs(curved[1]) > Float32(1.0e-5):
-                                self.actions[ai].value_x += curved[0]
-                                self.actions[ai].value_y += curved[1]
-                                if b.consume_input:
-                                    consumed_sticks[st_idx] = True
+                        var slot = b.pad_slot if (b.pad_slot >= 0 and b.pad_slot < MAX_PADS) else self.pad_slot
+                        if slot >= 0 and slot < MAX_PADS and st_idx >= 0 and st_idx < 3:
+                            var cidx = slot * 3 + st_idx
+                            if not consumed_sticks[cidx]:
+                                var rx: Float32
+                                var ry: Float32
+                                if st_idx == 0:
+                                    rx = input.gamepad_axis(slot, PAD_AXIS_LEFT_X)
+                                    ry = input.gamepad_axis(slot, PAD_AXIS_LEFT_Y)
+                                elif st_idx == 1:
+                                    rx = input.gamepad_axis(slot, PAD_AXIS_RIGHT_X)
+                                    ry = input.gamepad_axis(slot, PAD_AXIS_RIGHT_Y)
+                                else:
+                                    rx = input.gamepad_axis(slot, PAD_AXIS_DPAD_X)
+                                    ry = input.gamepad_axis(slot, PAD_AXIS_DPAD_Y)
+                                var curved = b.curve.eval_2d(rx, ry)
+                                if abs(curved[0]) + abs(curved[1]) > Float32(1.0e-5):
+                                    self.actions[ai].value_x += curved[0]
+                                    self.actions[ai].value_y += curved[1]
+                                    if b.consume_input:
+                                        consumed_sticks[cidx] = True
 
             if ctx.blocks_lower_all:
+                any_blocks_lower = True
                 break
 
-        # Finalize edges, clamping, and jump-buffer timestamps
+        # Evaluate multi-key / multi-gamepad / multi-action simultaneous chords
+        # respecting active context priority, `blocks_lower_all`, and consumed physical inputs!
+        for chi in range(len(self.chords)):
+            ref ch = self.chords[chi]
+            var out_ai = self._action_index(ch.output_action)
+            if out_ai < 0:
+                continue
+            var has_reqs = (
+                len(ch.required_actions) > 0
+                or len(ch.required_keys) > 0
+                or len(ch.required_pad_buttons) > 0
+            )
+            if not has_reqs:
+                continue
+            if ch.context_name.byte_length() > 0:
+                var ctx_allowed = False
+                for uci in range(len(unblocked_contexts)):
+                    if unblocked_contexts[uci] == ch.context_name:
+                        ctx_allowed = True
+                        break
+                if not ctx_allowed:
+                    continue
+            elif any_blocks_lower and len(ch.required_actions) == 0:
+                # Global raw physical chords must not bypass a modal `blocks_lower_all` context.
+                continue
+            var ok = (cur_mods & ch.required_modifiers) == ch.required_modifiers
+            if ok:
+                for ki in range(len(ch.required_keys)):
+                    var rk = ch.required_keys[ki]
+                    if rk < 0 or rk >= 512 or consumed_keys[rk] or not input.key_down(rk):
+                        ok = False
+                        break
+            if ok:
+                var slot = ch.pad_slot if (ch.pad_slot >= 0 and ch.pad_slot < MAX_PADS) else self.pad_slot
+                for pi in range(len(ch.required_pad_buttons)):
+                    var rpb = ch.required_pad_buttons[pi]
+                    if slot < 0 or slot >= MAX_PADS or rpb < 0 or rpb >= PAD_CONTROLS:
+                        ok = False
+                        break
+                    var cidx = slot * PAD_CONTROLS + rpb
+                    if consumed_pad_btns[cidx] or not input.gamepad_down(slot, rpb):
+                        ok = False
+                        break
+            if ok:
+                for ai_req in range(len(ch.required_actions)):
+                    var req_idx = self._action_index(ch.required_actions[ai_req])
+                    if req_idx < 0 or not self.actions[req_idx].down:
+                        ok = False
+                        break
+            if ok:
+                self.actions[out_ai].down = True
+                if ch.consume_input:
+                    for ki in range(len(ch.required_keys)):
+                        var rk = ch.required_keys[ki]
+                        if rk >= 0 and rk < 512:
+                            consumed_keys[rk] = True
+                    var slot = ch.pad_slot if (ch.pad_slot >= 0 and ch.pad_slot < MAX_PADS) else self.pad_slot
+                    if slot >= 0 and slot < MAX_PADS:
+                        for pi in range(len(ch.required_pad_buttons)):
+                            var rpb = ch.required_pad_buttons[pi]
+                            if rpb >= 0 and rpb < PAD_CONTROLS:
+                                consumed_pad_btns[slot * PAD_CONTROLS + rpb] = True
+
+        # Finalize edges, hold/tap/double-tap triggers, clamping, and jump-buffer timestamps
         for i in range(len(self.actions)):
+            self.actions[i].hold_triggered = False
+            self.actions[i].tap_triggered = False
+            self.actions[i].double_tap_triggered = False
             var k = self.actions[i].kind
             if k == ACTION_BOOL:
                 var now_d = self.actions[i].down
                 var was_d = prev_down[i]
-                if now_d and not was_d:
+                if (now_d and not was_d) or mash_repressed[i]:
                     self.actions[i].pressed = True
                     self.actions[i].last_pressed_time = self.elapsed_time
                     self.actions[i].has_unconsumed_press = True
+                    self.actions[i].hold_duration = Float32(0.0)
+                    self.actions[i].hold_fired_this_press = False
+                elif now_d and was_d:
+                    self.actions[i].hold_duration += safe_dt
+                    if (
+                        not self.actions[i].hold_fired_this_press
+                        and self.actions[i].hold_duration + Float32(1.0e-5) >= self.actions[i].hold_threshold
+                    ):
+                        self.actions[i].hold_triggered = True
+                        self.actions[i].hold_fired_this_press = True
                 elif (not now_d) and was_d:
                     self.actions[i].released = True
+                    if self.actions[i].hold_duration <= self.actions[i].tap_max_duration + Float32(1.0e-5):
+                        self.actions[i].tap_triggered = True
+                        if (self.elapsed_time - self.actions[i].last_tap_time) <= Float64(self.actions[i].double_tap_window) + 1.0e-5:
+                            self.actions[i].double_tap_triggered = True
+                            self.actions[i].last_tap_time = -1000.0
+                        else:
+                            self.actions[i].last_tap_time = self.elapsed_time
+                    self.actions[i].hold_duration = Float32(0.0)
+                    self.actions[i].hold_fired_this_press = False
                 self.actions[i].value_x = Float32(1.0) if now_d else Float32(0.0)
             elif k == ACTION_AXIS1D:
                 if not isfinite(self.actions[i].value_x):
@@ -687,6 +1164,45 @@ struct InputMap(Resource, Copyable, Movable):
                         self.actions[i].value_x = vx * inv
                         self.actions[i].value_y = vy * inv
 
+        # Evaluate sequential timed input combos (after action `pressed` edges are finalized)
+        for cbi in range(len(self.combos)):
+            self.combos[cbi].triggered = False
+            var n_steps = len(self.combos[cbi].steps)
+            if n_steps == 0:
+                continue
+            if self.combos[cbi].cursor > 0:
+                if (self.elapsed_time - self.combos[cbi].last_step_time) > Float64(self.combos[cbi].max_gap_sec) + 1.0e-6:
+                    self.combos[cbi].cursor = 0
+            var expected_name = self.combos[cbi].steps[self.combos[cbi].cursor]
+            var expected_idx = self._action_index(expected_name)
+            var out_ai = self._action_index(self.combos[cbi].output_action)
+            if expected_idx >= 0 and self.actions[expected_idx].pressed:
+                self.combos[cbi].cursor += 1
+                self.combos[cbi].last_step_time = self.elapsed_time
+                if self.combos[cbi].cursor >= n_steps:
+                    self.combos[cbi].triggered = True
+                    self.combos[cbi].cursor = 0
+                    if out_ai >= 0:
+                        self.actions[out_ai].down = True
+                        self.actions[out_ai].pressed = True
+                        self.actions[out_ai]._pulse_only = True
+                        self.actions[out_ai].last_pressed_time = self.elapsed_time
+                        self.actions[out_ai].has_unconsumed_press = True
+                        self.actions[out_ai].value_x = Float32(1.0)
+            elif self.combos[cbi].cursor > 0:
+                var any_other_pressed = False
+                for ai in range(len(self.actions)):
+                    if ai != out_ai and self.actions[ai].kind == ACTION_BOOL and self.actions[ai].pressed:
+                        any_other_pressed = True
+                        break
+                if any_other_pressed:
+                    var first_idx = self._action_index(self.combos[cbi].steps[0])
+                    if first_idx >= 0 and self.actions[first_idx].pressed:
+                        self.combos[cbi].cursor = 1
+                        self.combos[cbi].last_step_time = self.elapsed_time
+                    else:
+                        self.combos[cbi].cursor = 0
+
     # ---- Queries, Jump Buffer (`120 ms`) & Coyote Time (`100 ms`) ----
 
     def is_down(self, action_name: String) -> Bool:
@@ -700,6 +1216,29 @@ struct InputMap(Resource, Copyable, Movable):
     def just_released(self, action_name: String) -> Bool:
         var i = self._action_index(action_name)
         return i >= 0 and self.actions[i].released
+
+    def just_held(self, action_name: String) -> Bool:
+        """True on the frame an action crosses its configured `hold_threshold`."""
+        var i = self._action_index(action_name)
+        return i >= 0 and self.actions[i].hold_triggered
+
+    def is_held_for(self, action_name: String, threshold_sec: Float32) -> Bool:
+        var i = self._action_index(action_name)
+        return i >= 0 and self.actions[i].down and self.actions[i].hold_duration + Float32(1.0e-5) >= threshold_sec
+
+    def just_tapped(self, action_name: String) -> Bool:
+        """True on release when the button was held for `<= tap_max_duration`."""
+        var i = self._action_index(action_name)
+        return i >= 0 and self.actions[i].tap_triggered
+
+    def just_double_tapped(self, action_name: String) -> Bool:
+        """True on the second tap release within `double_tap_window`."""
+        var i = self._action_index(action_name)
+        return i >= 0 and self.actions[i].double_tap_triggered
+
+    def action_hold_duration(self, action_name: String) -> Float32:
+        var i = self._action_index(action_name)
+        return self.actions[i].hold_duration if i >= 0 else Float32(0.0)
 
     def axis_1d(self, action_name: String) -> Float32:
         var i = self._action_index(action_name)
@@ -742,9 +1281,47 @@ struct InputMap(Resource, Copyable, Movable):
 
     # ---- Dynamic Prompt Glyph Lookup ----
 
+    def _glyph_for_binding(self, b: InputBinding, want_pad: Bool) -> Tuple[Bool, InputPromptGlyph]:
+        if want_pad:
+            if b.source_kind == BIND_PAD_BUTTON:
+                var pd = _pad_control_display_for_device(b.code, self.active_device)
+                return (True, InputPromptGlyph(self.active_device, pd[0], b.code, pd[1], BIND_PAD_BUTTON))
+            if b.source_kind == BIND_PAD_AXIS_1D:
+                var ad = _pad_axis_display_for_device(b.code, self.active_device)
+                return (True, InputPromptGlyph(self.active_device, ad[0], b.code, ad[1], BIND_PAD_AXIS_1D))
+            if b.source_kind == BIND_PAD_STICK_2D:
+                var sd = _pad_stick_display(b.code)
+                return (True, InputPromptGlyph(self.active_device, sd[0], b.code, sd[1], BIND_PAD_STICK_2D))
+            return (False, InputPromptGlyph(self.active_device, "?", -1, UInt32(0xFF8892A0), -1))
+        if b.source_kind == BIND_KEY:
+            var prefix = String()
+            if (b.modifiers & MOD_CTRL) != 0:
+                prefix += "Ctrl+"
+            if (b.modifiers & MOD_SHIFT) != 0:
+                prefix += "Shift+"
+            if (b.modifiers & MOD_ALT) != 0:
+                prefix += "Alt+"
+            if (b.modifiers & MOD_SUPER) != 0:
+                prefix += "Super+"
+            return (
+                True,
+                InputPromptGlyph(INPUT_DEV_KBM, prefix + _keycode_display_name(b.code), b.code, UInt32(0xFFE6EAF0), BIND_KEY),
+            )
+        if b.source_kind == BIND_MOUSE_BUTTON:
+            return (
+                True,
+                InputPromptGlyph(
+                    INPUT_DEV_KBM, mouse_button_label(b.code), b.code, UInt32(0xFFE6EAF0), BIND_MOUSE_BUTTON
+                ),
+            )
+        if b.source_kind == BIND_MOUSE_DELTA_2D:
+            return (True, InputPromptGlyph(INPUT_DEV_KBM, "Mouse", b.code, UInt32(0xFFE6EAF0), BIND_MOUSE_DELTA_2D))
+        if b.source_kind == BIND_MOUSE_WHEEL_1D:
+            return (True, InputPromptGlyph(INPUT_DEV_KBM, "Scroll", b.code, UInt32(0xFFE6EAF0), BIND_MOUSE_WHEEL_1D))
+        return (False, InputPromptGlyph(self.active_device, "?", -1, UInt32(0xFF8892A0), -1))
+
     def prompt_glyph_for(self, action_name: String) -> InputPromptGlyph:
         var want_pad = self.active_device != INPUT_DEV_KBM
-        var sony = self.active_device == INPUT_DEV_SONY
 
         var s_idx = len(self.active_stack) - 1
         while s_idx >= 0:
@@ -754,37 +1331,19 @@ struct InputMap(Resource, Copyable, Movable):
                     ref b = self.contexts[ci].bindings[bi]
                     if b.action_name != action_name:
                         continue
-                    if want_pad and b.source_kind == BIND_PAD_BUTTON:
-                        var pd = _pad_control_display(b.code, sony)
-                        return InputPromptGlyph(self.active_device, pd[0], b.code, pd[1])
-                    if (not want_pad) and b.source_kind == BIND_KEY:
-                        var prefix = String()
-                        if (b.modifiers & MOD_CTRL) != 0:
-                            prefix += "Ctrl+"
-                        if (b.modifiers & MOD_SHIFT) != 0:
-                            prefix += "Shift+"
-                        if (b.modifiers & MOD_ALT) != 0:
-                            prefix += "Alt+"
-                        return InputPromptGlyph(INPUT_DEV_KBM, prefix + _keycode_display_name(b.code), b.code, UInt32(0xFFE6EAF0))
+                    var res = self._glyph_for_binding(b, want_pad)
+                    if res[0]:
+                        return res[1]
             s_idx -= 1
 
-        # Fallback: search any binding matching action_name
+        # Fallback: search any binding matching action_name (strictly gated by active device class)
         for ci in range(len(self.contexts)):
             for bi in range(len(self.contexts[ci].bindings)):
                 ref b = self.contexts[ci].bindings[bi]
                 if b.action_name == action_name:
-                    if b.source_kind == BIND_PAD_BUTTON:
-                        var pd = _pad_control_display(b.code, sony)
-                        return InputPromptGlyph(self.active_device, pd[0], b.code, pd[1])
-                    if b.source_kind == BIND_KEY:
-                        var prefix = String()
-                        if (b.modifiers & MOD_CTRL) != 0:
-                            prefix += "Ctrl+"
-                        if (b.modifiers & MOD_SHIFT) != 0:
-                            prefix += "Shift+"
-                        if (b.modifiers & MOD_ALT) != 0:
-                            prefix += "Alt+"
-                        return InputPromptGlyph(INPUT_DEV_KBM, prefix + _keycode_display_name(b.code), b.code, UInt32(0xFFE6EAF0))
+                    var res = self._glyph_for_binding(b, want_pad)
+                    if res[0]:
+                        return res[1]
         return InputPromptGlyph(self.active_device, "?", -1, UInt32(0xFF8892A0))
 
     # ---- Deterministic Lockstep / Replay Tick Serialization ----
@@ -894,6 +1453,7 @@ struct InputMap(Resource, Copyable, Movable):
             out += '{"name": ' + json_quote(c.name)
             out += ', "priority": ' + String(c.priority)
             out += ', "blocks_lower_all": ' + ("true" if c.blocks_lower_all else "false")
+            out += ', "strict_modifiers": ' + ("true" if c.strict_modifiers else "false")
             out += ', "bindings": ['
             for bi in range(len(c.bindings)):
                 if bi > 0:
@@ -911,6 +1471,9 @@ struct InputMap(Resource, Copyable, Movable):
                 out += ', "dz_out": ' + Self._fmt_f(b.curve.outer_deadzone)
                 out += ', "exp": ' + Self._fmt_f(b.curve.exponent)
                 out += ', "sens": ' + Self._fmt_f(b.curve.sensitivity)
+                out += ', "invert_x": ' + ("true" if b.curve.invert_x else "false")
+                out += ', "invert_y": ' + ("true" if b.curve.invert_y else "false")
+                out += ', "pad_slot": ' + String(b.pad_slot)
                 out += "}"
             out += "]}"
         out += "]}"
@@ -946,7 +1509,8 @@ struct InputMap(Resource, Copyable, Movable):
             var c_name = doc.text(doc.object_get(co, "name"), "")
             var c_pri = doc.integer(doc.object_get(co, "priority"), 0)
             var c_blk = doc.boolean(doc.object_get(co, "blocks_lower_all"), False)
-            var ctx = InputContext(c_name, c_pri, c_blk)
+            var c_strict = doc.boolean(doc.object_get(co, "strict_modifiers"), False)
+            var ctx = InputContext(c_name, c_pri, c_blk, c_strict)
             var b_arr = doc.object_get(co, "bindings")
             if b_arr >= 0:
                 for bi in range(doc.array_size(b_arr)):
@@ -966,14 +1530,19 @@ struct InputMap(Resource, Copyable, Movable):
                     var dz_out = Float32(doc.number(doc.object_get(bo, "dz_out"), 0.98))
                     var exp_v = Float32(doc.number(doc.object_get(bo, "exp"), 1.0))
                     var sens_v = Float32(doc.number(doc.object_get(bo, "sens"), 1.0))
+                    var inv_x = doc.boolean(doc.object_get(bo, "invert_x"), False)
+                    var inv_y = doc.boolean(doc.object_get(bo, "invert_y"), False)
                     var curve = AxisCurve(
                         doc.integer(doc.object_get(bo, "dz_mode"), DEADZONE_SCALED_RADIAL),
                         dz_in if isfinite(dz_in) else Float32(0.12),
                         dz_out if isfinite(dz_out) else Float32(0.98),
                         exp_v if isfinite(exp_v) else Float32(1.0),
                         sens_v if isfinite(sens_v) else Float32(1.0),
+                        inv_x,
+                        inv_y,
                     )
-                    ctx.bindings.append(InputBinding(act, sk, cd, md, sx, sy, cs, curve))
+                    var pslot = doc.integer(doc.object_get(bo, "pad_slot"), -1)
+                    ctx.bindings.append(InputBinding(act, sk, cd, md, sx, sy, cs, curve, -1, pslot))
             self.add_context(ctx^)
 
         if stk_arr >= 0:
@@ -981,4 +1550,5 @@ struct InputMap(Resource, Copyable, Movable):
                 var sn = doc.text(doc.at(stk_arr, si), "")
                 if sn.byte_length() > 0:
                     self.push_context(sn)
+        self.revision += 1
         return True

@@ -16,7 +16,7 @@ from flint.assets.json import parse_json
 from flint.assets.mesh_builder import MeshBuilder
 from flint.assets.meshlet import AaaGeometryPool
 from flint.assets.model import NativeAnimation, NativeModel, NativeNode
-from flint.core.console import DevConsole
+from flint.core.console import DevConsole, LINE_BYTES
 from flint.core.cvars import ConsoleVars
 from flint.core.jobs import JobPool
 from flint.core.math import Vec3
@@ -562,9 +562,9 @@ def test_b_f11_deadzone_exact_boundary(mut ctx: TestContext) raises:
 def test_b_f11_console_max_length(mut ctx: TestContext) raises:
     var c = DevConsole()
     var cvars = ConsoleVars()
-    for _ in range(120):
+    for _ in range(LINE_BYTES + 24):
         c.key(65, cvars)
-    ctx.assert_true(c.line.byte_length() <= 96, "DevConsole enforces line buffer length")
+    ctx.assert_equal(c.line.byte_length(), LINE_BYTES, "DevConsole fills the line and rejects excess input")
 
 
 def test_b_f11_console_backspace_empty(mut ctx: TestContext) raises:

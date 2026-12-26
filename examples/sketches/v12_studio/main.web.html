@@ -1,0 +1,283 @@
+<style>
+  :root {
+    color-scheme: dark;
+    --ink: #f1eeec;
+    --muted: #aaa9a7;
+    --line: #ffffff21;
+    --accent: #ff533d;
+    --panel: rgba(23,23,24,.92);
+    --mono: "IBM Plex Mono","SFMono-Regular",Consolas,monospace;
+  }
+  body { background: #131416; color: var(--ink); font-family: "Barlow",Arial,sans-serif; }
+  body > h1, body > footer { display:none; }
+  body > canvas { outline-offset: -3px; }
+  #error:not(:empty) { z-index:9; padding:15px; background:#222; border-radius:8px; }
+  #v12-ui { position:absolute; inset:0; pointer-events:none; }
+  #v12-ui button, #v12-ui select, #v12-ui input { pointer-events:auto; }
+  #v12-ui button {
+    color:var(--ink); font: inherit; padding:0; border:0; background:none;
+    border-radius:3px; cursor:pointer;
+  }
+  #v12-ui :focus-visible { outline:2px solid #ff937a; outline-offset:3px; }
+  .v-brand { position:absolute; top:24px; left:26px; display:flex; align-items:center; gap:12px; }
+  .v-brand h2 { margin:0; font-size:23px; font-weight:750; line-height:1; letter-spacing:.13em; }
+  .v-brand h2 i { color:var(--accent); font-style:normal; font-weight:650; letter-spacing:.035em; }
+  .v-brand p { margin:6px 0 0; font:10px var(--mono); color:var(--muted); letter-spacing:.055em; }
+  .v-roundel {
+    width:36px; height:36px; border:1px solid #c5c4c0; border-radius:50%;
+    background: radial-gradient(circle,#ed4f36 0 9%,#252627 10% 20%,transparent 21% 54%,#1c1c1d 55% 60%,transparent 61%),
+      repeating-conic-gradient(from 3deg,transparent 0 27deg,#b3b4b2 28deg 30deg);
+  }
+  .v-inspector, .v-gauge, .v-deck {
+    border:1px solid var(--line); background:var(--panel); border-radius:7px;
+    box-shadow:0 8px 30px #0002; pointer-events:auto;
+  }
+  .v-inspector { position:absolute; top:90px; left:26px; width:161px; padding:14px 10px 10px; }
+  .v-label { display:block; color:var(--muted); font:9px/1.3 var(--mono); letter-spacing:.14em; text-transform:uppercase; }
+  .v-inspector .v-label { margin:0 6px 8px; }
+  .v-section + .v-section { margin-top:11px; padding-top:12px; border-top:1px solid var(--line); }
+  .v-list, .v-cams { display:grid; gap:2px; }
+  #v12-ui .v-choice { padding:0 8px; display:flex; align-items:center; gap:9px; text-align:left; height:32px; font-size:12px; color:#cfcecc; }
+  #v12-ui .v-choice:hover, #v12-ui .v-rate:hover { background:#ffffff13; }
+  #v12-ui .v-choice[aria-pressed="true"] { background:#ffffff0c; color:#fff; box-shadow:inset 2px 0 var(--accent); }
+  .v-choice kbd { margin-left:auto; border:1px solid var(--line); border-radius:3px; min-width:15px; text-align:center; font:9px/14px var(--mono); color:#aaa9a7; }
+  .v-cams { grid-template-columns:1fr 1fr; }
+  .v-cams .v-choice { justify-content:flex-start; }
+  #v-part { width:100%; height:32px; color:var(--ink); background:#232425; border:1px solid var(--line); border-radius:3px; padding:0 5px; font:12px Arial,sans-serif; }
+  .v-gauge { position:absolute; top:20px; right:26px; width:148px; padding:10px 12px; }
+  .v-dial { position:relative; width:100%; height:98px; }
+  .v-dial canvas { display:block; position:absolute; inset:0; width:100%; height:100%; pointer-events:none; }
+  .v-rpm { position:absolute; text-align:center; bottom:0; left:0; right:0; font:600 21px/1 var(--mono); font-variant-numeric:tabular-nums; }
+  .v-rpm small { display:block; color:var(--muted); font:8px var(--mono); letter-spacing:.12em; margin-top:3px; }
+  .v-readings { display:flex; justify-content:space-between; align-items:center; border-top:1px solid var(--line); margin-top:13px; padding-top:9px; }
+  .v-readings output { font:12px var(--mono); }
+  .v-deck { position:absolute; bottom:max(24px,env(safe-area-inset-bottom)); left:50%; transform:translateX(-50%); padding:9px; display:flex; gap:15px; align-items:center; }
+  #v12-ui .v-ignition { min-width:115px; height:36px; color:#fff; background:#bc362b; border:1px solid #f36a54; font-size:12px; display:flex; gap:9px; justify-content:center; align-items:center; padding:0 12px; }
+  #v12-ui .v-ignition:hover { background:#d44838; }
+  .v-ignition i { display:inline-block; border-style:solid; border-width:4px 0 4px 6px; border-color:transparent transparent transparent #fff; }
+  .v-ignition[aria-pressed="true"] i { border:0; height:7px; width:7px; background:#fff; }
+  .v-throttle { display:grid; grid-template-columns:auto auto; min-width:158px; column-gap:6px; align-items:center; }
+  .v-throttle output { font:10px var(--mono); text-align:right; color:#d5d4d1; }
+  #v-throttle { grid-column:span 2; accent-color:var(--accent); width:100%; height:17px; margin:0; cursor:pointer; }
+  #v12-ui .v-rate { font:11px var(--mono); white-space:nowrap; border:1px solid var(--line); padding:8px; }
+  #v12-ui .v-rate[aria-pressed="true"] { background:#4a2a23; border-color:#a94a3a; }
+  #v12-ui .v-mobile { display:none; }
+  .v-hint { position:absolute; bottom:26px; left:26px; color:#b8b6b3; font:10px var(--mono); }
+  @media(max-width:900px) { .v-hint { display:none; } .v-inspector { left:16px; } }
+  @media(max-width:700px), (max-height:440px) {
+    .v-brand { left:15px; top:calc(15px + env(safe-area-inset-top)); gap:8px; }
+    .v-brand h2 { font-size:19px; } .v-brand p { font-size:9px; margin-top:4px; }
+    .v-roundel { width:28px; height:28px; }
+    .v-gauge { top:calc(12px + env(safe-area-inset-top)); right:12px; width:88px; padding:6px 8px; }
+    .v-dial { height:60px; } .v-rpm { font-size:13px; } .v-rpm small { font-size:6px; margin:0; }
+    .v-readings { margin-top:7px; padding-top:5px; } .v-readings .v-label { font-size:7px; } .v-readings output { font-size:9px; }
+    #v12-ui .v-mobile { display:block; position:absolute; top:calc(63px + env(safe-area-inset-top)); left:15px; min-height:40px; background:var(--panel); padding:0 13px; border:1px solid var(--line); font:12px Arial,sans-serif; }
+    .v-inspector { display:none; left:15px; top:calc(108px + env(safe-area-inset-top)); max-height:calc(100% - 192px); overflow:auto; padding-top:10px; z-index:1; }
+    .v-inspector.open { display:block; } #v12-ui .v-choice { min-height:40px; }
+    .v-deck { bottom:max(12px,env(safe-area-inset-bottom)); max-width:calc(100% - 20px); width:max-content; gap:10px; padding:6px; }
+    #v12-ui .v-ignition { min-width:100px; height:42px; padding:0 8px; }
+    .v-throttle { min-width:0; width:clamp(88px,30vw,150px); } #v-throttle { height:22px; }
+    #v12-ui .v-rate { min-height:42px; padding:0 7px; }
+  }
+  @media(max-height:450px) and (orientation:landscape) {
+    .v-brand { top:10px; } .v-gauge { top:7px; } .v-deck { bottom:6px; }
+    #v12-ui .v-mobile { top:51px; } .v-inspector { top:95px; max-height:calc(100% - 111px); }
+  }
+</style>
+<div id="v12-ui">
+  <header class="v-brand">
+    <span class="v-roundel" aria-hidden="true"></span>
+    <div><h2>FLINT <i>V12</i></h2><p>65° V12 · Four-stroke</p></div>
+  </header>
+  <button class="v-mobile" id="v-menu" aria-controls="v-inspector" aria-expanded="false">Inspect ▾</button>
+  <aside class="v-inspector" id="v-inspector" aria-label="Engine inspector">
+    <div class="v-section"><span class="v-label">Assembly</span><div class="v-list" role="group" aria-label="Assembly view">
+      <button class="v-choice" data-mode="assembled" aria-pressed="true">Assembled <kbd>1</kbd></button>
+      <button class="v-choice" data-mode="exploded" aria-pressed="false">Exploded <kbd>2</kbd></button>
+      <button class="v-choice" data-mode="cutaway" aria-pressed="false">Cutaway <kbd>3</kbd></button>
+      <button class="v-choice" data-mode="xray" aria-pressed="false">X-ray <kbd>4</kbd></button>
+      <button class="v-choice" data-mode="wire" aria-pressed="false">Wireframe <kbd>5</kbd></button>
+    </div></div>
+    <div class="v-section"><span class="v-label">Camera</span><div class="v-cams" role="group" aria-label="Camera presets">
+      <button class="v-choice" data-camera="hero" aria-pressed="true">Hero</button>
+      <button class="v-choice" data-camera="front" aria-pressed="false">Front</button>
+      <button class="v-choice" data-camera="side" aria-pressed="false">Side</button>
+      <button class="v-choice" data-camera="top" aria-pressed="false">Top</button>
+    </div></div>
+    <div class="v-section"><label class="v-label" for="v-part">Isolate system</label><select id="v-part">
+      <option value="all">All systems</option><option value="mechanism">Rotating assembly</option><option value="head">Cylinder heads</option><option value="block">Block</option>
+      <option value="cover">Cam covers</option><option value="intake">Intake</option><option value="exhaust">Exhaust</option><option value="drive">Accessory drive</option>
+    </select></div>
+  </aside>
+  <aside class="v-gauge" aria-label="Engine telemetry">
+    <div class="v-dial"><canvas id="v-tach" width="248" height="196" aria-hidden="true"></canvas>
+      <div class="v-rpm"><output id="v-rpm" aria-label="Engine RPM">0</output><small>RPM</small></div>
+    </div>
+    <div class="v-readings"><span class="v-label">Crank</span><output id="v-angle" aria-label="Crank angle">0°</output></div>
+  </aside>
+  <div class="v-hint">Drag to orbit · Scroll to zoom</div>
+  <section class="v-deck" aria-label="Engine controls">
+    <button class="v-ignition" id="v-start" aria-pressed="false"><i aria-hidden="true"></i><span>Start engine</span></button>
+    <label class="v-throttle" for="v-throttle"><span class="v-label">Throttle</span><output id="v-demand">1,200 RPM</output>
+      <input type="range" min="900" max="7800" step="100" value="1200" id="v-throttle" data-flint-control="1"></label>
+    <button id="v-slow" class="v-rate" aria-pressed="false" aria-label="Slow motion">Slow ×0.01</button>
+  </section>
+</div>
+<script>
+window.flintPresentation = {
+  studioLighting: true,
+  mount({scene, canvas, control, read, resume, setView}) {
+    const ui = document.querySelector("#v12-ui");
+    const find = (selector) => ui.querySelector(selector);
+    const modes = [...ui.querySelectorAll("[data-mode]")];
+    const cameras = [...ui.querySelectorAll("[data-camera]")];
+    const menu = find("#v-menu"), inspector = find("#v-inspector");
+    const ignition = find("#v-start"), throttle = find("#v-throttle"), slow = find("#v-slow");
+    const dial = find("#v-tach").getContext("2d");
+    const rpmLabel = find("#v-rpm"), angleLabel = find("#v-angle");
+    const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
+    const lens = new ResizeObserver(() => aim());
+    if (!control || !read) throw Error("The V12 model controls could not load.");
+    let mode = "assembled", camera = "hero";
+    let running = false, slowed = false, expansion = 0, previous = null, dirty = true;
+    let nextTelemetry = 0, displayedRpm = -1, displayedAngle = -1;
+    const offsets = {
+      mechanism:[0,0,0], stand:[0,0,0], block:[.45,.24,0],
+      head:[1.05,.7,0], cover:[1.55,1.2,0], intake:[.1,1.95,-.28],
+      exhaust:[1.63,.16,-.1], drive:[.22,.12,1.25]
+    };
+    const views = {hero:[-5.6,2.85,6.6], front:[0,1.1,7.5], side:[-7.8,1.1,.04], top:[-.01,8,.12]};
+    const matrices = new Map();
+    const ghost = new Float32Array([.43,.35,.065,0]);
+    const ghostColor = new Float32Array([.22,.41,.53]);
+    const black = new Float32Array(3);
+    const wireInk = new Float32Array([.12,.26,.31]);
+    const pressed = (button, active) => button.setAttribute("aria-pressed", String(active));
+    const format = new Intl.NumberFormat("en-US");
+
+    canvas.setAttribute("aria-label", "Flint V12. Drag to rotate, pinch or scroll to zoom. Use the arrow keys to orbit.");
+    function aim() {
+      const aspect = canvas.clientWidth / Math.max(1, canvas.clientHeight);
+      const spread = mode === "exploded";
+      const center = [0,spread ? 2.27 : 1.65,0];
+      // The vertical field of view stays fixed when the phone rotates.
+      const factor = Math.max(1.075, 1.15/aspect) * (spread ? 1.52 : 1);
+      setView(views[camera].map((v,i) => v*factor + center[i]), center);
+      cameras.forEach(button => pressed(button, button.dataset.camera === camera));
+    }
+    function selectMode(next) {
+      const resize = (mode === "exploded") !== (next === "exploded");
+      mode = next;
+      scene.group("cutaway shell").visible = next !== "cutaway";
+      dirty = true;
+      modes.forEach(button => pressed(button, button.dataset.mode === next));
+      if (resize) aim();
+    }
+    const closeInspector = () => {
+      inspector.classList.remove("open");
+      menu.setAttribute("aria-expanded","false");
+    };
+    menu.onclick = () => menu.setAttribute("aria-expanded",String(inspector.classList.toggle("open")));
+    modes.forEach(button => button.onclick = () => { selectMode(button.dataset.mode); closeInspector(); });
+    cameras.forEach(button => button.onclick = () => { camera = button.dataset.camera; aim(); closeInspector(); });
+    find("#v-part").onchange = ({target}) => {
+      for (const {value} of target.options) {
+        if (value !== "all") scene.group(value).visible = target.value === "all" || target.value === value;
+      }
+      closeInspector();
+    };
+    ignition.onclick = () => {
+      running = !running;
+      dirty = true;
+      if (running) resume();
+      control(0, Number(running));
+      pressed(ignition,running);
+      ignition.querySelector("span").textContent = running ? "Stop engine" : "Start engine";
+    };
+    throttle.oninput = () => {
+      find("#v-demand").textContent = format.format(Number(throttle.value)) + " RPM";
+      throttle.setAttribute("aria-valuetext", throttle.value + " revolutions per minute");
+    };
+    slow.onclick = () => {
+      slowed = !slowed;
+      control(2, slowed ? .01 : 1);
+      pressed(slow,slowed);
+    };
+    document.addEventListener("keydown", event => {
+      if (event.defaultPrevented && event.code !== "Space") return;
+      if (event.target.matches("input,select,button") || event.altKey || event.ctrlKey || event.metaKey || event.repeat) return;
+      const key = Number(event.key);
+      if (key >= 1 && key <= modes.length) modes[key-1].click();
+      else if (event.code === "Space") { event.preventDefault(); ignition.click(); }
+      else if (event.code === "Escape") closeInspector();
+    });
+    canvas.addEventListener("pointerdown", closeInspector);
+    canvas.addEventListener("pointermove", e => {
+      if (e.buttons) cameras.forEach(button => pressed(button,false));
+    });
+    function paintDial(rpm) {
+      // Values around the arc are thousands of crankshaft revolutions per minute.
+      const max = 8000, from = .84*Math.PI, arc = 1.32*Math.PI;
+      const cx = 124, cy = 117;
+      dial.clearRect(0,0,248,196);
+      function line(a, r0, r1, color, width) {
+        dial.strokeStyle = color; dial.lineWidth = width;
+        dial.beginPath(); dial.moveTo(cx+r0*Math.cos(a),cy+r0*Math.sin(a));
+        dial.lineTo(cx+r1*Math.cos(a),cy+r1*Math.sin(a)); dial.stroke();
+      }
+      for (let i=0; i<=40; i++) {
+        const a = from+arc*i/40, major = i%5 === 0;
+        line(a,major ? 89 : 95,100, i>=34 ? "#f26450" : (major ? "#c8c8c6" : "#636464"),major ? 2.4 : 1.2);
+        if (major) {
+          dial.font = "16px monospace"; dial.fillStyle = i>=34 ? "#f26450" : "#d4d1cd";
+          dial.textAlign = "center"; dial.textBaseline = "middle";
+          dial.fillText(String(i/5),cx+74*Math.cos(a),cy+74*Math.sin(a));
+        }
+      }
+      line(from + arc*Math.min(Math.max(rpm/max,0),1),10,85,"#ff5c42",3);
+      dial.fillStyle="#d75944"; dial.beginPath(); dial.arc(cx,cy,7,0,2*Math.PI); dial.fill();
+    }
+    lens.observe(canvas);
+    aim();
+    return {
+      orbitPrimary: true,
+      needsRender() {
+        return dirty || running || read(0) > 0 || displayedRpm !== 0 || expansion !== Number(mode === "exploded");
+      },
+      update(now) {
+        dirty = false;
+        const target = Number(mode === "exploded");
+        const delta = previous == null ? 0 : Math.min(.25,(now-previous)/1000);
+        previous = now;
+        expansion = reducedMotion.matches ? target : target+(expansion-target)*Math.exp(-7*delta);
+        if (Math.abs(target-expansion)<.001) expansion = target;
+        if (now < nextTelemetry) return;
+        nextTelemetry = now + 75;
+        const rpm = Math.max(0,Math.round(read(0)));
+        const angle = (Math.round(read(1))%720+720)%720;
+        if (rpm !== displayedRpm) {
+          paintDial(rpm); rpmLabel.textContent=format.format(rpm); displayedRpm=rpm;
+        }
+        if (angle !== displayedAngle) { angleLabel.textContent=angle+"°"; displayedAngle=angle; }
+      },
+      draw(draw, handle) {
+        const group = draw.names.find(name => Object.hasOwn(offsets, name));
+        if (!group || group === "stand") return draw;
+        const bank = draw.names.includes("left bank") ? -1 : Number(draw.names.includes("right bank"));
+        if (mode === "wire") return {...draw,wire:true,emission:wireInk};
+        if (mode === "xray" && group !== "mechanism")
+          return {...draw, color:ghostColor, emission:black, blend:1, surface:ghost};
+        const offset = offsets[group];
+        if (expansion === 0 || !offset || group === "mechanism") return draw;
+        let matrix = matrices.get(handle);
+        if (!matrix) { matrix = new Float32Array(16); matrices.set(handle,matrix); }
+        matrix.set(draw.matrix);
+        matrix[12] += bank*offset[0]*expansion;
+        matrix[13] += offset[1]*expansion;
+        matrix[14] += offset[2]*expansion;
+        return {...draw, matrix};
+      }
+    };
+  }
+};
+</script>

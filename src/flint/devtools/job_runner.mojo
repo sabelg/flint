@@ -2,14 +2,24 @@
 
 Runs build, gameplay `.so` compilation, cook, test, and shell commands without
 stalling Studio's render loop. Streams combined stdout/stderr incrementally,
-tracks elapsed duration & exit codes, supports safe cancellation (`SIGTERM`/`SIGKILL`),
+tracks elapsed duration & exit codes, supports safe cancellation (`SIGTERM` to the whole process group, polled `SIGKILL` after a grace period),
 and parses Mojo compiler diagnostics automatically via `flint.devtools.problems`.
 """
 from std.collections import List
 from std.ffi import external_call
 from std.math import max
+from std.sys.info import CompilationTarget
+from std.time import perf_counter_ns
 from flint.devtools.problems import DIAG_SRC_BUILD, Diagnostic, parse_compiler_output
-from flint.platform.os import close_fd, get_time, last_errno
+from flint.platform.os import (
+    OsBackgroundJob,
+    _current_process_id,
+    close_fd,
+    get_time,
+    last_errno,
+    read_bytes,
+    remove_file,
+)
 
 comptime JOB_IDLE: Int = 0
 comptime JOB_RUNNING: Int = 1
@@ -30,6 +40,14 @@ comptime _EAGAIN: Int32 = 11
 comptime _ECHILD: Int32 = 10
 comptime _SIGTERM: Int32 = 15
 comptime _SIGKILL: Int32 = 9
+comptime _SIGPIPE: Int32 = 13
+comptime _PR_SET_PDEATHSIG: Int32 = 1
+
+comptime JOB_CANCEL_GRACE_SEC: Float64 = 0.4
+"""After SIGTERM a cancelled job's process group gets this long before SIGKILL. The wait is
+polled (`JobRunner.poll_all`), never slept on the UI thread."""
+comptime MAX_FINISHED_JOBS: Int = 16
+"""Finished jobs kept by `JobRunner`; older ones are pruned by `poll_all`."""
 
 
 def _c_bytes(s: String) -> List[UInt8]:
@@ -41,17 +59,81 @@ def _c_bytes(s: String) -> List[UInt8]:
     return out^
 
 
+struct ChildExecPrelude(Movable):
+    """Everything a forked child needs before `exec`, allocated in the parent: between `fork` and
+    `exec` only async-signal-safe calls are allowed (another thread may hold the allocator lock)."""
+    var parent_pid: Int32
+    var sigdfl: List[UInt64]
+    """Zeroed `struct sigaction` = `SIG_DFL`, used to reset SIGPIPE (an ignored signal stays ignored
+    across `exec`, and Studio ignores SIGPIPE)."""
+    var sigold: List[UInt64]
+    """Scratch for the previous action (same `sigaction` FFI signature as the rest of the engine)."""
+
+    def __init__(out self):
+        self.parent_pid = Int32(_current_process_id())
+        self.sigdfl = List[UInt64](length=24, fill=0)
+        self.sigold = List[UInt64](length=24, fill=0)
+
+
+def child_exec_prelude(p: ChildExecPrelude, new_group: Bool = True):
+    """Runs in the forked child only. Puts the child in its own process group (so cancel / stop
+    can signal the whole tree with `kill(-pgid)`), asks the kernel to SIGKILL it if Studio dies,
+    and restores default SIGPIPE. Allocation-free."""
+    comptime if CompilationTarget.is_linux():
+        if new_group:
+            _ = external_call["setpgid", Int32](Int32(0), Int32(0))
+        _ = external_call["prctl", Int32](_PR_SET_PDEATHSIG, UInt64(9), UInt64(0), UInt64(0), UInt64(0))
+        if external_call["getppid", Int32]() != p.parent_pid:
+            external_call["_exit", NoneType](Int32(127))  # parent already gone: PDEATHSIG would never fire
+        _ = external_call["sigaction", Int32](_SIGPIPE, p.sigdfl.unsafe_ptr(), p.sigold.unsafe_ptr())
+
+
+def signal_process_group(pid: Int32, sig: Int32):
+    """Signals `pid`'s whole process group (the child leads its own group), falling back to the
+    single process when the group is already gone."""
+    comptime if CompilationTarget.is_linux():
+        if pid <= 0:
+            return
+        if external_call["kill", Int32](-pid, sig) != 0:
+            _ = external_call["kill", Int32](pid, sig)
+
+
+def reap_child(pid: Int32, block: Bool = False) -> Tuple[Bool, Int]:
+    """`waitpid(pid)` without blocking (unless `block`). Returns `(reaped, exit_code)`; `exit_code` is
+    0..255, 128+signal, or -1 when the status is unknown (ECHILD: someone else reaped it). An
+    unknown status is never reported as success."""
+    comptime if CompilationTarget.is_linux():
+        if pid <= 0:
+            return (True, -1)
+        while True:
+            var st = Int32(0)
+            var r = external_call["waitpid", Int32](pid, Pointer(to=st), Int32(0 if block else 1))
+            if r == pid:
+                var wst = Int(st)
+                return (True, ((wst >> 8) & 255) if (wst & 127) == 0 else (128 + (wst & 127)))
+            if r < 0:
+                if last_errno() == _EINTR:
+                    continue
+                return (True, -1)  # ECHILD or worse: the child is gone, its status unknown
+            return (False, -1)
+    else:
+        return (True, -1)
+
+
 def _set_fd_nonblock_cloexec(fd: Int32):
-    if fd < 0:
-        return
-    _ = external_call["fcntl", Int32](fd, Int32(2), Int32(1))
-    var fl = external_call["fcntl", Int32](fd, Int32(3), Int32(0))
-    if fl >= 0:
-        _ = external_call["fcntl", Int32](fd, Int32(4), fl | _O_NONBLOCK)
+    comptime if CompilationTarget.is_linux():
+        if fd < 0:
+            return
+        _ = external_call["fcntl", Int32](fd, Int32(2), Int32(1))
+        var fl = external_call["fcntl", Int32](fd, Int32(3), Int32(0))
+        if fl >= 0:
+            _ = external_call["fcntl", Int32](fd, Int32(4), fl | _O_NONBLOCK)
 
 
 struct BackgroundJob(Movable):
-    """Single non-blocking subprocess job with streaming output and parsed diagnostics."""
+    """Cross-platform non-blocking subprocess job delegating to `flint.platform.os.OsBackgroundJob`
+    (`#030`), with streaming output, parsed diagnostics, and non-blocking process-group cancel/reap."""
+    var os_job: OsBackgroundJob
     var id: Int
     var kind: Int
     var title: String
@@ -68,6 +150,10 @@ struct BackgroundJob(Movable):
     var output_bytes: List[UInt8]
     var streamed_line_cursor: Int
     var diagnostics: List[Diagnostic]
+    var kill_deadline_sec: Float64
+    """While > 0 the job was cancelled and its group gets SIGKILL at this time unless reaped first."""
+    var _log_path: String
+    var _log_read_offset: Int
 
     def __init__(
         out self,
@@ -77,6 +163,7 @@ struct BackgroundJob(Movable):
         cwd: String = ".",
         max_output_bytes: Int = DEFAULT_JOB_OUTPUT_LIMIT,
     ):
+        self.os_job = OsBackgroundJob()
         self.id = id
         self.kind = kind
         self.title = title
@@ -93,9 +180,27 @@ struct BackgroundJob(Movable):
         self.output_bytes = List[UInt8]()
         self.streamed_line_cursor = 0
         self.diagnostics = List[Diagnostic]()
+        self.kill_deadline_sec = 0.0
+        self._log_path = String("")
+        self._log_read_offset = 0
+
+    def _cleanup_log(mut self):
+        if self._log_path.byte_length() > 0:
+            _ = remove_file(self._log_path)
+            self._log_path = String("")
+        self._log_read_offset = 0
 
     def __deinit__(deinit self):
-        self.cancel()
+        # Last chance to reap: no grace period here, the process group is killed outright.
+        if self.pid > 0:
+            self.os_job.pid = -1
+            self.os_job.running = False
+            signal_process_group(self.pid, _SIGKILL)
+            _ = reap_child(self.pid, block=True)
+        if self.pipe_fd >= 0:
+            close_fd(Int(self.pipe_fd))
+        if self._log_path.byte_length() > 0:
+            _ = remove_file(self._log_path)
 
     def is_running(self) -> Bool:
         return self.state == JOB_RUNNING
@@ -131,6 +236,13 @@ struct BackgroundJob(Movable):
 
     def start_argv(mut self, argv: List[String], cwd: String = "", now_sec: Float64 = -1.0) -> Bool:
         self.cancel()
+        if self.pid > 0:  # a previous run is still being reaped: finish it now
+            self.os_job.pid = -1
+            self.os_job.running = False
+            signal_process_group(self.pid, _SIGKILL)
+            _ = reap_child(self.pid, block=True)
+            self.pid = -1
+        self._cleanup_log()
         if len(argv) == 0:
             return False
         if cwd.byte_length() > 0:
@@ -143,47 +255,26 @@ struct BackgroundJob(Movable):
             disp += argv[i]
         self.command_display = disp
 
-        var fds = List[Int32](length=2, fill=-1)
-        if external_call["pipe", Int32](fds.unsafe_ptr()) != 0:
+        var log_p = (
+            "/tmp/flint_bgjob_"
+            + String(Int(_current_process_id()))
+            + "_"
+            + String(self.id)
+            + "_"
+            + String(perf_counter_ns())
+            + ".log"
+        )
+        if not self.os_job.start(argv, self.cwd, log_p):
+            _ = remove_file(log_p)
             return False
-        var rd = fds[0]
-        var wr = fds[1]
-
-        var args = List[List[UInt8]](capacity=len(argv))
-        for i in range(len(argv)):
-            args.append(_c_bytes(argv[i]))
-        var ptrs = List[Int](length=len(args) + 1, fill=0)
-        for i in range(len(args)):
-            ptrs[i] = Int(args[i].unsafe_ptr())
-        var dir_c = _c_bytes(self.cwd)
-
-        var pid = external_call["fork", Int32]()
-        if pid == 0:
-            var devnull = external_call["openat", Int32](
-                Int32(-100), _c_bytes("/dev/null").unsafe_ptr(), Int32(0), Int32(0)
-            )
-            if devnull >= 0:
-                _ = external_call["dup2", Int32](devnull, Int32(0))
-            _ = external_call["dup2", Int32](wr, Int32(1))
-            _ = external_call["dup2", Int32](wr, Int32(2))
-            _ = external_call["close_range", Int32](UInt32(3), UInt32(0xFFFFFFFF), UInt32(0))
-            if self.cwd.byte_length() > 0:
-                _ = external_call["chdir", Int32](dir_c.unsafe_ptr())
-            _ = external_call["execvp", Int32](args[0].unsafe_ptr(), ptrs.unsafe_ptr())
-            external_call["_exit", NoneType](Int32(127))
-
-        _ = len(args)
-        _ = ptrs[0]
-        _ = dir_c[0]
-
-        close_fd(Int(wr))
-        if pid < 0:
-            close_fd(Int(rd))
-            return False
-
-        _set_fd_nonblock_cloexec(rd)
-        self.pid = pid
-        self.pipe_fd = rd
+        comptime if CompilationTarget.is_linux():
+            if self.os_job.pid > 0:
+                # Also set the group from the parent, so a cancel right after fork cannot miss it.
+                _ = external_call["setpgid", Int32](self.os_job.pid, self.os_job.pid)
+        self._log_path = log_p
+        self._log_read_offset = 0
+        self.pid = self.os_job.pid
+        self.pipe_fd = -1
         self.state = JOB_RUNNING
         self.exit_code = -1
         self.started_sec = now_sec if now_sec >= 0.0 else get_time()
@@ -192,6 +283,7 @@ struct BackgroundJob(Movable):
         self.output_bytes.clear()
         self.streamed_line_cursor = 0
         self.diagnostics.clear()
+        self.kill_deadline_sec = 0.0
         return True
 
     def start_shell(mut self, shell_cmd: String, cwd: String = "", now_sec: Float64 = -1.0) -> Bool:
@@ -205,54 +297,60 @@ struct BackgroundJob(Movable):
         return ok
 
     def _drain_pipe(mut self) -> Bool:
-        if self.pipe_fd < 0:
+        if self._log_path.byte_length() == 0:
             return False
-        var got_any = False
-        var scratch = List[UInt8](length=16384, fill=0)
-        for _ in range(32):
-            var n = Int(external_call["read", Int64](self.pipe_fd, scratch.unsafe_ptr(), Int64(16384)))
-            if n > 0:
-                self._append_bytes(scratch, n)
-                got_any = True
-                continue
-            if n == 0:
-                close_fd(Int(self.pipe_fd))
-                self.pipe_fd = -1
-                break
-            var err = last_errno()
-            if err == _EINTR:
-                continue
-            if err == _EAGAIN:
-                break
-            close_fd(Int(self.pipe_fd))
-            self.pipe_fd = -1
-            break
-        return got_any
+        var raw = read_bytes(self._log_path)
+        var total = len(raw)
+        if total <= self._log_read_offset:
+            return False
+        var delta_len = total - self._log_read_offset
+        var delta = List[UInt8](capacity=delta_len)
+        for i in range(self._log_read_offset, total):
+            delta.append(raw[i])
+        self._log_read_offset = total
+        self._append_bytes(delta, delta_len)
+        return True
 
     def poll(mut self, now_sec: Float64 = -1.0) -> Bool:
         """Drains output and checks process exit. Returns True if output arrived or state changed."""
+        if self.state == JOB_CANCELLED:
+            self._reap_cancelled(now_sec)
+            return False
         if self.state != JOB_RUNNING:
             return False
         var changed = self._drain_pipe()
-        if self.pid > 0:
-            var st = Int32(0)
-            var r = external_call["waitpid", Int32](self.pid, Pointer(to=st), Int32(1))
-            if r == self.pid or (r < 0 and last_errno() == _ECHILD):
-                _ = self._drain_pipe()
-                if self.pipe_fd >= 0:
-                    close_fd(Int(self.pipe_fd))
-                    self.pipe_fd = -1
-                var wst = Int(st)
-                if r == self.pid:
-                    self.exit_code = ((wst >> 8) & 255) if (wst & 127) == 0 else (128 + (wst & 127))
-                else:
-                    self.exit_code = 0
-                self.pid = -1
-                self.finished_sec = now_sec if now_sec >= 0.0 else get_time()
-                self.state = JOB_SUCCEEDED if self.exit_code == 0 else JOB_FAILED
-                self.diagnostics = parse_compiler_output(self.output_text(), self.cwd, DIAG_SRC_BUILD)
-                changed = True
+        var ex = self.os_job.poll_exit()
+        if ex[0]:
+            _ = self._drain_pipe()
+            self._cleanup_log()
+            self.exit_code = Int(ex[1])
+            self.pid = -1
+            self.finished_sec = now_sec if now_sec >= 0.0 else get_time()
+            # exit_code -1 = status unknown (ECHILD): a failure, never a success.
+            self.state = JOB_SUCCEEDED if self.exit_code == 0 else JOB_FAILED
+            self.diagnostics = parse_compiler_output(self.output_text(), self.cwd, DIAG_SRC_BUILD)
+            changed = True
         return changed
+
+    def _reap_cancelled(mut self, now_sec: Float64 = -1.0):
+        """Non-blocking second half of `cancel`: reap the group, SIGKILL it once the grace ends."""
+        if self.pid <= 0:
+            self.kill_deadline_sec = 0.0
+            return
+        var rr = reap_child(self.pid)
+        if rr[0]:
+            self.pid = -1
+            self.kill_deadline_sec = 0.0
+            self._cleanup_log()
+            return
+        var t = now_sec if now_sec >= 0.0 else get_time()
+        if self.kill_deadline_sec > 0.0 and t >= self.kill_deadline_sec:
+            signal_process_group(self.pid, _SIGKILL)
+            self.kill_deadline_sec = -1.0  # SIGKILL sent; later polls keep reaping
+
+    def is_reaping(self) -> Bool:
+        """True while a cancelled job's processes have not been reaped yet."""
+        return self.pid > 0 and self.state == JOB_CANCELLED
 
     def take_new_lines(mut self) -> List[String]:
         """Returns complete output lines received since the previous `take_new_lines()` call."""
@@ -282,28 +380,28 @@ struct BackgroundJob(Movable):
             self.streamed_line_cursor = n
         return out^
 
-    def cancel(mut self):
-        if self.pid > 0:
-            _ = external_call["kill", Int32](self.pid, _SIGTERM)
-            var exited = False
-            for _ in range(20):
-                var st = Int32(0)
-                var r = external_call["waitpid", Int32](self.pid, Pointer(to=st), Int32(1))
-                if r == self.pid or (r < 0 and last_errno() == _ECHILD):
-                    exited = True
-                    break
-                _ = external_call["usleep", Int32](UInt32(10000))
-            if not exited:
-                _ = external_call["kill", Int32](self.pid, _SIGKILL)
-                var st = Int32(0)
-                _ = external_call["waitpid", Int32](self.pid, Pointer(to=st), Int32(0))
-            self.pid = -1
-            if self.state == JOB_RUNNING:
-                self.state = JOB_CANCELLED
-                self.finished_sec = get_time()
+    def cancel(mut self, now_sec: Float64 = -1.0):
+        """Asks the job's whole process group to stop (SIGTERM) and returns at once. Later `poll()`
+        calls reap it and send SIGKILL once `JOB_CANCEL_GRACE_SEC` has passed."""
+        if self.state == JOB_RUNNING:
+            var t = now_sec if now_sec >= 0.0 else get_time()
+            self.state = JOB_CANCELLED
+            self.finished_sec = t
+            comptime if CompilationTarget.is_linux():
+                if self.pid > 0:
+                    self.os_job.pid = -1
+                    self.os_job.running = False
+                    signal_process_group(self.pid, _SIGTERM)
+                    self.kill_deadline_sec = t + JOB_CANCEL_GRACE_SEC
+                    self._reap_cancelled(t)
+            else:
+                self.os_job.cancel()
+                self.pid = -1
         if self.pipe_fd >= 0:
             close_fd(Int(self.pipe_fd))
             self.pipe_fd = -1
+        if self.pid <= 0:
+            self._cleanup_log()
 
     def feed_mock_output(mut self, text: String, finish_exit_code: Int = -999, now_sec: Float64 = 0.0):
         """Injects synthetic output and optional completion status for deterministic headless tests."""
@@ -404,8 +502,38 @@ struct JobRunner(Movable):
         self.jobs.append(job^)
         return jid
 
+    def remove(mut self, job_id: Int) -> Bool:
+        """Drops a finished job once its result was harvested. A running or reaping job stays."""
+        var idx = self.find_index(job_id)
+        if idx < 0 or self.jobs[idx].is_running() or self.jobs[idx].is_reaping():
+            return False
+        _ = self.jobs.pop(idx)
+        return True
+
+    def prune_finished(mut self, keep: Int = MAX_FINISHED_JOBS):
+        """Keep active and reaping jobs plus up to `keep` finished jobs, including the
+        latest completion for diagnostics. A zero limit still preserves that completion."""
+        if len(self.jobs) <= keep:
+            return
+        # Jobs are stored in launch order. The last one to finish might be
+        # older than every other retained job, so reserve its slot first.
+        var latest = self.find_index(self.last_completed_id)
+        var remaining = keep
+        if latest >= 0 and self.jobs[latest].is_finished() and not self.jobs[latest].is_reaping():
+            remaining -= 1
+        var i = len(self.jobs) - 1
+        while i >= 0:
+            if i != latest and self.jobs[i].is_finished() and not self.jobs[i].is_reaping():
+                if remaining > 0:
+                    remaining -= 1
+                else:
+                    _ = self.jobs.pop(i)
+            i -= 1
+
     def poll_all(mut self, now_sec: Float64 = -1.0) -> List[Int]:
-        """Polls all running jobs and returns IDs of jobs that finished on this tick."""
+        """Polls all jobs (reaping cancelled ones) and returns IDs of jobs that finished on this
+        tick. Finished jobs beyond `MAX_FINISHED_JOBS` from earlier ticks are pruned first."""
+        self.prune_finished()
         var newly_done = List[Int]()
         for i in range(len(self.jobs)):
             var was_running = self.jobs[i].is_running()
@@ -425,6 +553,13 @@ struct JobRunner(Movable):
     def cancel_all(mut self):
         for i in range(len(self.jobs)):
             self.jobs[i].cancel()
+
+    def reaping_count(self) -> Int:
+        var n = 0
+        for i in range(len(self.jobs)):
+            if self.jobs[i].is_reaping():
+                n += 1
+        return n
 
     def active_count(self) -> Int:
         var n = 0

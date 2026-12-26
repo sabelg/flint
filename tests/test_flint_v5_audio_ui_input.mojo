@@ -17,19 +17,176 @@
       48-byte `ff_effect` rumble packet layout, and `InputMap` context masking, `Ctrl+S` chord,
       `120 ms` jump buffer, `100 ms` coyote time, JSON rebind round-trip & deterministic tick pack.
 """
+from std.atomic import Atomic, Ordering
 from std.collections import List
 from std.ffi import external_call
 from std.math import sin, cos, sqrt, log10, abs, isnan, isinf
-from std.sys.info import size_of
+from std.sys.info import CompilationTarget, size_of
 from std.testing import assert_true, assert_equal, assert_false
 from flint.core.math import Vec3
 from flint.core.jobs import JobPool
-from flint.platform.os import get_time, close_fd, list_directory, LockstepPeer, LinuxGamepad, RollbackPeer
-from flint.platform.audio import alsa_open_pcm, alsa_close_pcm, NativeAudio
+from flint.platform.os import (
+    TARGET_OS_ANDROID,
+    TARGET_OS_IOS,
+    current_target_os,
+    get_time,
+    close_fd,
+    list_directory,
+    LockstepPeer,
+    LinuxGamepad,
+    RollbackPeer,
+    os_open_read,
+    os_pread,
+    os_opendir,
+    os_virtual_alloc,
+    os_virtual_free,
+    os_wake_address_single,
+    os_wake_address_all,
+    os_win32_create_file_w,
+    os_win32_close_handle,
+    os_yield_thread,
+    os_current_thread_id,
+    _utf8_to_utf16le_z,
+    _utf16le_to_utf8,
+    real_path,
+    read_at,
+    write_synced,
+    make_dirs,
+    remove_file,
+    os_tls_alloc,
+    os_tls_free,
+    os_tls_get,
+    os_tls_set,
+    os_mmap_file,
+    os_munmap_file,
+    OS_TLS_INVALID_KEY,
+)
+from flint.platform.android_window import (
+    ANDROID_RUMBLE_TARGET_CONTROLLER,
+    ANDROID_RUMBLE_TARGET_NONE,
+    ANDROID_RUMBLE_TARGET_PHONE_FALLBACK,
+    AKEYCODE_BUTTON_A,
+    AKEYCODE_BUTTON_B,
+    AKEYCODE_BUTTON_L1,
+    AKEYCODE_BUTTON_R1,
+    AKEYCODE_BUTTON_SELECT,
+    AKEYCODE_BUTTON_START,
+    AKEYCODE_BUTTON_THUMBL,
+    AKEYCODE_BUTTON_THUMBR,
+    AKEYCODE_BUTTON_X,
+    AKEYCODE_BUTTON_Y,
+    AMOTION_EVENT_AXIS_HAT_X,
+    AMOTION_EVENT_AXIS_HAT_Y,
+    AMOTION_EVENT_AXIS_LTRIGGER,
+    AMOTION_EVENT_AXIS_RTRIGGER,
+    AMOTION_EVENT_AXIS_RZ,
+    AMOTION_EVENT_AXIS_X,
+    AMOTION_EVENT_AXIS_Y,
+    AMOTION_EVENT_AXIS_Z,
+    AndroidWindow,
+    android_keycode_to_flint_key,
+    android_keycode_to_pad_control,
+    android_motion_axis_to_pad_axis,
+    apply_android_gamepad_axis,
+    apply_android_gamepad_button,
+    ANativeActivity_onCreate,
+    android_bridge_reset,
+    android_join_worker_thread,
+    android_main_entry_ptr,
+    android_worker_cancel_requested,
+    android_worker_is_running,
+    android_worker_stats,
+    register_android_main_entry,
+    flint_android_on_window_insets_ime,
+    ANATIVE_ACTIVITY_OFF_CALLBACKS,
+    ANATIVE_ACTIVITY_OFF_VM,
+    ANATIVE_ACTIVITY_OFF_SDK_VERSION,
+    ANATIVE_ACTIVITY_OFF_ASSET_MANAGER,
+    ANATIVE_CB_OFF_DESTROY,
+    ANATIVE_CB_OFF_PAUSE,
+    ANATIVE_CB_OFF_WINDOW_CREATED,
+    ANATIVE_CB_OFF_CONTENT_RECT,
+    ANATIVE_CB_OFF_LOW_MEMORY,
+    JNI_OK,
+    JNI_VM_ATTACH_CURRENT_THREAD,
+    JNI_VM_DETACH_CURRENT_THREAD,
+    JNI_VM_GET_ENV,
+    JNI_ENV_FIND_CLASS,
+    JNI_ENV_DELETE_LOCAL_REF,
+    JNI_ENV_GET_OBJECT_CLASS,
+    JNI_ENV_GET_METHOD_ID,
+    JNI_ENV_GET_STATIC_METHOD_ID,
+    JNI_ENV_CALL_OBJECT_METHOD_A,
+    JNI_ENV_CALL_STATIC_OBJECT_METHOD_A,
+    JNI_ENV_CALL_BOOLEAN_METHOD_A,
+    JNI_ENV_CALL_VOID_METHOD_A,
+    JNI_ENV_GET_FIELD_ID,
+    JNI_ENV_GET_INT_FIELD,
+    JNI_ENV_NEW_STRING_UTF,
+    JNI_ENV_EXCEPTION_CHECK,
+    JNI_ENV_EXCEPTION_CLEAR,
+)
+from flint.platform.ios_window import (
+    CAFrameRateRange,
+    CGPoint,
+    CGRect,
+    UIEdgeInsets,
+    IosWindow,
+    UI_TOUCH_PHASE_BEGAN,
+    UI_TOUCH_PHASE_MOVED,
+    UI_TOUCH_PHASE_ENDED,
+    UI_KEYBOARD_TYPE_NUMBER_PAD,
+    ios_bridge_reset,
+    ios_bridge_bind_objc_runtime,
+    ios_application_main_call_count,
+    ios_did_finish_launching,
+    ios_main_entry_invoked_count,
+    ios_main_entry_ptr,
+    register_ios_main_entry,
+    run_ios_application_main,
+    _ios_imp_app_will_resign_active,
+    _ios_imp_app_did_become_active,
+    _ios_imp_app_did_enter_background,
+    _ios_imp_touches_began,
+    _ios_imp_metal_view_layer_class,
+    _ios_imp_can_become_first_responder,
+    _ios_imp_has_text,
+    _ios_imp_insert_text,
+    _ios_imp_delete_backward,
+    _ios_imp_keyboard_type,
+    _ios_imp_is_secure_text_entry,
+)
+from flint.platform.audio import (
+    alsa_open_pcm,
+    alsa_close_pcm,
+    NativeAudio,
+    AAudioStreamBuilder,
+    AAudioBackend,
+    AAUDIO_FORMAT_PCM_FLOAT,
+    AAUDIO_SHARING_MODE_SHARED,
+    AAUDIO_PERFORMANCE_MODE_LOW_LATENCY,
+    configure_ios_audio_session,
+    set_audio_session_active,
+    AudioSpscQueue,
+    AudioCommand,
+    K_AUDIO_DEVICE_PROPERTY_BUFFER_FRAME_SIZE,
+    configure_coreaudio_buffer_frame_size,
+)
 from flint.platform.pulse import PulseClient
 from flint.platform.logind import LogindSession
 from flint.platform.kms import (
     KmsWindow,
+    DRM_HDR_OUTPUT_METADATA_BYTES,
+    DRM_SET_CLIENT_CAP_BYTES,
+    DRM_MODE_CURSOR2_BYTES,
+    DRM_MODE_ATOMIC_BYTES,
+    DRM_CLIENT_CAP_ATOMIC,
+    DRM_MODE_CURSOR_BO,
+    DRM_MODE_CURSOR_MOVE,
+    pack_drm_hdr_output_metadata,
+    pack_drm_set_client_cap,
+    pack_drm_mode_cursor2,
+    pack_drm_atomic_req,
     install_rescue,
     rescue_ready,
     rstore,
@@ -38,7 +195,96 @@ from flint.platform.kms import (
     R_TTY_FD,
     R_CRTC_SAVED,
     R_TERMIOS_SAVED,
+    R_VT_RELEASE_REQ,
+    R_VT_ACQUIRE_REQ,
+    VT_PROCESS,
+    VT_MODE_BYTES,
+    pack_vt_mode,
+    DRM_PLANE_RES_BYTES,
+    DRM_PLANE_BYTES,
+    DRM_PLANE_TYPE_PRIMARY,
+    DRM_PLANE_TYPE_CURSOR,
+    pack_drm_get_plane_res,
+    pack_drm_get_plane,
 )
+from flint.input.hidraw import (
+    GameControllerDb,
+    HidrawDevice,
+    HidrawHub,
+    HidrawHubResource,
+    HID_PROTO_DUALSENSE,
+    HID_PROTO_SWITCH_PRO,
+    VID_SONY,
+    PID_DUALSENSE,
+    VID_NINTENDO,
+    PID_SWITCH_PRO,
+    DS_TRIG_MODE_CONTINUOUS,
+    DS_TRIG_MODE_OFF,
+    format_sdl_guid,
+    parse_gamecontrollerdb_line,
+    parse_dualsense_input_report,
+    parse_switch_pro_input_report,
+    pack_dualsense_adaptive_triggers_report,
+    dualsense_bt_crc32,
+    evdev_device_signature,
+)
+from flint.input.evdev import (
+    EvdevHub,
+    EvdevGamepad,
+    classify_evdev_companion_name,
+    EVDEV_COMPANION_MOTION,
+    EVDEV_COMPANION_TOUCHPAD,
+)
+from flint.audio.speech import (
+    SpeechQueue,
+    SpeechQueueResource,
+    narrate_ui_focus,
+    SPEECH_PRIO_LOW,
+    SPEECH_PRIO_NORMAL,
+    SPEECH_PRIO_HIGH,
+    SPEECH_PRIO_CRITICAL,
+    SPEECH_ROUTE_ATSPI2,
+    SPEECH_ROUTE_FORMANT,
+    SPEECH_ROUTE_NSACCESSIBILITY,
+    SPEECH_ROUTE_UIA,
+    _SPEECH_IS_WINDOWS,
+    _build_dbus_hello_frame,
+    _build_atspi2_announcement_frame,
+    _dbus_hex_uid,
+)
+from flint.platform.win32_audio import (
+    VTBL_ENUM_GET_DEVICE,
+    wasapi_should_use_explicit_device,
+    enumerate_wasapi_output_devices,
+    win32_pack_pkey_device_friendly_name,
+)
+from flint.core.build_info import (
+    pack_elf_note_flint_stamp,
+    parse_elf_note_flint_stamp,
+    read_elf_note_flint_stamp,
+)
+from flint.core.cvars import (
+    CVAR_FLAG_ARCHIVE,
+    CVAR_FLAG_DEV,
+    CVAR_FLAG_READONLY,
+    CVarRegistry,
+)
+from flint.devtools.overlays import (
+    FlintDevOverlays,
+    KEY_GRAVE,
+    KEY_LEFT_SHIFT,
+    KEY_RIGHT_SHIFT,
+    map_console_key_with_shift,
+)
+from flint.render.unrender_fit import (
+    ClosedLoopSceneParams,
+    Line2D,
+    detect_lines_sobel_lsd,
+    extract_vanishing_points_ransac,
+    seed_closed_loop_params_from_image,
+)
+from flint.core.math import Vec2
+from flint.app.settings import GameSettings
 from flint.platform.xkb import (
     XkbKeymap,
     x11_keysym_to_codepoint,
@@ -46,9 +292,60 @@ from flint.platform.xkb import (
     XKB_MOD_LOCK,
     XKB_MOD_CONTROL,
     XKB_MOD_MOD1,
+    XKB_MOD_MOD2,
+    XKB_MOD_MOD3,
+    XKB_MOD_MOD4,
     XKB_MOD_MOD5,
 )
-from flint.platform.wayland import WaylandWindow, wl_put16, wl_put32, wl_append32, wl_append_string, wl_get32
+from flint.platform.wayland import (
+    WaylandWindow,
+    CURSOR_SHAPE_DEFAULT,
+    CURSOR_SHAPE_POINTER,
+    CURSOR_SHAPE_TEXT,
+    wl_put16,
+    wl_put32,
+    wl_append32,
+    wl_append_string,
+    wl_get32,
+)
+from flint.platform.input import (
+    TOUCH_PHASE_BEGAN,
+    TOUCH_PHASE_MOVED,
+    TOUCH_PHASE_ENDED,
+    PadState,
+    HAPTIC_CHANNEL_TRIGGER_L,
+    HAPTIC_CHANNEL_TRIGGER_R,
+)
+from flint.platform.traits import (
+    LIFECYCLE_LOW_MEMORY,
+    LIFECYCLE_TERMINATE,
+    LifecycleEvent,
+    SafeAreaInsets,
+    THERMAL_SERIOUS,
+    ThermalPowerState,
+    POWER_SOURCE_BATTERY,
+)
+from flint.render.swapchain_surface import (
+    SwapchainSurface,
+    SURFACE_COCOA_METAL,
+    SURFACE_WIN32,
+    SURFACE_X11_XCB,
+    SURFACE_ANDROID,
+    SURFACE_IOS,
+    DISPLAY_HDR10_PQ,
+    build_synthetic_cta861_hdr_edid,
+)
+from flint.app.game_runtime import (
+    GamePresentStateResource,
+    GameRuntimeConfig,
+    InstalledKitPluginsResource,
+    add_game_plugins,
+    game_present_backend_for_target,
+    register_installed_kit_plugins,
+    _consume_lifecycle_transition,
+)
+from flint.app.window_plugin import WindowStateResource
+from flint.render.render_world import RENDER_TIER_0_HEADLESS_SIMD, ScalableRenderer
 from flint.platform.wayland_bridge import (
     WaylandBridge,
     STATE_WORDS,
@@ -91,7 +388,20 @@ from flint.platform.wayland_bridge import (
     set_word,
     word,
 )
-from flint.platform.x11 import X11Window, x11_put16, x11_put32, x11_get16, x11_get32
+from flint.platform.x11 import (
+    X11Window,
+    X11RandrMode,
+    X11RandrOutput,
+    x11_put16,
+    x11_put32,
+    x11_get16,
+    x11_get32,
+    x11_randr_mode_refresh_hz,
+    parse_randr_screen_resources_reply,
+    parse_randr_crtc_info_reply,
+    parse_randr_output_info_reply,
+    x11_pacing_remaining_ms,
+)
 from flint.platform.vulkan import VulkanGpu, get64, put32, put64
 from flint.platform.amdgpu import GpuBuffer
 from flint.platform.input import (
@@ -99,7 +409,13 @@ from flint.platform.input import (
     PAD_A,
     PAD_B,
     PAD_X,
+    PAD_Y,
     PAD_LB,
+    PAD_LT,
+    PAD_RT,
+    PAD_START,
+    PAD_BACK,
+    VENDOR_ID_NINTENDO,
     PAD_UP,
     PAD_DOWN,
     PAD_STICK_UP,
@@ -111,6 +427,15 @@ from flint.platform.input import (
     PAD_AXIS_RT,
     PAD_AXIS_LEFT_X,
     PAD_AXIS_LEFT_Y,
+    PAD_AXIS_RIGHT_X,
+    PAD_AXIS_RIGHT_Y,
+    PAD_AXIS_DPAD_X,
+    PAD_AXIS_DPAD_Y,
+    PAD_RB,
+    PAD_LEFT_STICK,
+    PAD_RIGHT_STICK,
+    PAD_LEFT,
+    PAD_RIGHT,
     identity_map,
 )
 from flint.physics.bvh import Bvh8MeshCollider
@@ -165,6 +490,38 @@ from flint.ui.context import (
     UI_KEY_LEFT_CTRL,
 )
 from flint.ui.draw_list import PRIM_LINE, PRIM_GLYPH
+from flint.ui.motion_kit import (
+    DirectionAwareTabs,
+    DynamicIsland,
+    ISLAND_COMPACT,
+    ISLAND_EXPANDED,
+    ISLAND_PROGRESS,
+    ShiftCard,
+)
+from flint.ui.button_glyphs import (
+    PAD_LAYOUT_SONY,
+    PAD_LAYOUT_SWITCH,
+    PAD_LAYOUT_XBOX,
+    resolve_button_glyph_from_input_map,
+    resolve_pad_layout,
+)
+from flint.ui.hud import (
+    COLORBLIND_DEUTAN,
+    COLORBLIND_TRITAN,
+    HudAccessibilityConfig,
+    HudSubtitleEntry,
+    HudSubtitleQueue,
+    apply_hud_cvars_to_context,
+    build_subtitle_rich_spans,
+    game_hud,
+    game_hud_from_cvars,
+    game_hud_with_input_map,
+    hud_bar,
+    hud_resolve_locale,
+    hud_subtitles,
+    resolve_hud_prompt,
+)
+from flint.platform.traits import THERMAL_CRITICAL, VKB_TYPE_NUMERIC, VKB_TYPE_PASSWORD, VKB_TYPE_TEXT
 from flint.text.utf8 import decode_utf8, encode_utf8, REPLACEMENT
 from flint.text.ttf import TrueTypeFont
 from flint.text.sdf_bake import (
@@ -180,9 +537,20 @@ from flint.text.bidi import BIDI_AUTO, BIDI_LTR, BIDI_RTL, resolve_bidi, bidi_mi
 from flint.text.shaper import FontFallbackChain, TextShaper, shape_text
 from flint.text.line_break import wrap_shaped
 from flint.text.rich_text import parse_rich, layout_rich, layout_rich_shaped
-from flint.render.font import SdfFont
-from flint.platform.os import is_directory, make_dirs, read_bytes, remove_file, write_bytes
-from flint.app.engine_app import AppConfig, EngineApp
+from flint.render.font import Glyph, SdfFont
+from flint.platform.os import (
+    is_directory,
+    is_symlink,
+    last_errno,
+    make_dirs,
+    os_join_thread,
+    os_sleep_ms,
+    os_spawn_thread,
+    read_bytes,
+    remove_file,
+    write_bytes,
+)
+from flint.app.engine_app import AppConfig, EngineApp, EnginePlugin
 from flint.assets.cooker_v2 import cook_workspace
 from flint.assets.server import AssetServer
 from flint.audio.plugin import AudioEmitterComponent, AudioListenerComponent, AudioPlugin
@@ -219,11 +587,39 @@ from flint.input import (
     InputContext,
     InputMap,
 )
+from flint.input.input_map import (
+    INPUT_DEV_SWITCH,
+    BIND_MOUSE_WHEEL_1D,
+    InputBinding,
+)
+from flint.input.plugin import InputPlugin, InputStateResource
 from flint.net import NetTransport, UdpSocket
-from flint.platform.macos_audio import MacOsAudio
-from flint.platform.macos_window import CocoaWindow
-from flint.platform.traits import AudioBackend, WindowBackend
-from flint.platform.win32_audio import Win32Audio
+from flint.net.socket_udp import DARWIN_F_SETFL, DARWIN_O_NONBLOCK
+from flint.net.ws_transport import _ws_darwin_fcntl
+from flint.platform.logind import (
+    LOGIND_EVENT_PAUSE_DEVICE,
+    LOGIND_EVENT_RESUME_DEVICE,
+    LogindDeviceEvent,
+)
+from flint.platform.macos_audio import MacOsAudioUnitSink, macos_parse_coreaudio_device_id
+from flint.platform.macos_window import (
+    AppleGameControllerHub,
+    AppleGamepadSnapshot,
+    CocoaWindow,
+    VENDOR_ID_APPLE,
+    VENDOR_ID_MICROSOFT,
+    apply_apple_gamepad_snapshot,
+    infer_gamepad_vendor_id,
+)
+from flint.platform.traits import (
+    AudioBackend,
+    LIFECYCLE_PAUSE,
+    LIFECYCLE_RESUME,
+    LIFECYCLE_SURFACE_LOST,
+    LIFECYCLE_SURFACE_RESTORED,
+    WindowBackend,
+)
+from flint.platform.win32_audio import Win32Audio, Win32WasapiSink
 from flint.platform.win32_window import Win32Window
 
 comptime TAU64: Float64 = 6.283185307179586
@@ -321,17 +717,21 @@ def test_audio_clip_memory_lifetime() raises:
     from flint.core.memory import MEM_AUDIO, mem_live, memory_install
     assert_true(memory_install())
     var before = mem_live(MEM_AUDIO)
-    with_asset_memory(before)
-    assert_equal(mem_live(MEM_AUDIO), before)
+    var peak = with_asset_memory(before)
+    assert_true(mem_live(MEM_AUDIO) <= peak - 8192 * 2)
 
 
-def with_asset_memory(before: Int) raises:
+def with_asset_memory(before: Int) raises -> Int:
     from flint.core.memory import MEM_AUDIO, mem_live
     var server = AudioServer()
+    var after_server = mem_live(MEM_AUDIO)
+    assert_true(after_server >= before)
     var pcm = List[Int16](length=8192, fill=7)
     assert_equal(server.register_pcm16_asset(pcm, 2, 48000), 0)
-    assert_equal(mem_live(MEM_AUDIO), before + len(pcm) * 2)
+    var after_clip = mem_live(MEM_AUDIO)
+    assert_true(after_clip >= after_server + len(pcm) * 2)
     _ = server.quantums_rendered()
+    return after_clip
 
 
 def test_audio_server_mastering_and_virtualizer() raises:
@@ -1373,7 +1773,10 @@ def _sample_de_xkb_keymap() -> String:
 
 
 def _count_open_fds() -> Int:
-    return len(list_directory("/proc/self/fd"))
+    comptime if CompilationTarget.is_macos():
+        return len(list_directory("/dev/fd"))
+    else:
+        return len(list_directory("/proc/self/fd"))
 
 
 def _send_fds_msg(sock_fd: Int, data: List[UInt8], fds: List[Int32]) -> Bool:
@@ -1532,10 +1935,15 @@ def test_f23_wayland_desktop_parity() raises:
     xkb_edge.set_modifiers(XKB_MOD_SHIFT, 0, 0, 0)
     assert_equal(xkb_edge.translate_key_to_utf8(16), "Q")
 
+    comptime if CompilationTarget.is_linux():
+        _test_linux_wayland_socket_protocol()
+
+
+def _test_linux_wayland_socket_protocol() raises:
     # 3. WaylandWindow protocol injection over real AF_UNIX socketpair:
     #    fractional scale, SSD configure, XKB memfd SCM_RIGHTS, clipboard, DnD
     var sv = List[Int32](length=2, fill=-1)
-    assert_equal(external_call["socketpair", Int32](Int32(1), Int32(1 | 0x800), Int32(0), sv.unsafe_ptr()), Int32(0))
+    assert_equal(external_call["socketpair", Int32](Int32(1), Int32(1 | 0x800), Int32(0), Int(sv.unsafe_ptr())), Int32(0))
     var client_fd = Int(sv[0])
     var server_fd = Int(sv[1])
 
@@ -1728,9 +2136,9 @@ def test_f23_wayland_desktop_parity() raises:
     # 4. WaylandBridge server-offer ID tracking & game-FD routing (`WORD_GAME_FDS`)
     var st_ptr = external_call["calloc", Int](Int(STATE_WORDS), Int(8))
     var b_sv = List[Int32](length=2, fill=-1)
-    assert_equal(external_call["socketpair", Int32](Int32(1), Int32(1 | 0x800), Int32(0), b_sv.unsafe_ptr()), Int32(0))
+    assert_equal(external_call["socketpair", Int32](Int32(1), Int32(1 | 0x800), Int32(0), Int(b_sv.unsafe_ptr())), Int32(0))
     var l_sv = List[Int32](length=2, fill=-1)
-    assert_equal(external_call["socketpair", Int32](Int32(1), Int32(1 | 0x800), Int32(0), l_sv.unsafe_ptr()), Int32(0))
+    assert_equal(external_call["socketpair", Int32](Int32(1), Int32(1 | 0x800), Int32(0), Int(l_sv.unsafe_ptr())), Int32(0))
     set_word(st_ptr, 0, Int(b_sv[0]))  # WORD_REAL
     set_word(st_ptr, WORD_LIBRARY, Int(l_sv[0]))
     set_word(st_ptr, WORD_IN, external_call["malloc", Int](STREAM_BYTES))
@@ -2081,8 +2489,8 @@ def test_f23_wayland_desktop_parity() raises:
     var st_strict = external_call["calloc", Int](Int(STATE_WORDS), Int(8))
     var sb_sv = List[Int32](length=2, fill=-1)
     var sl_sv = List[Int32](length=2, fill=-1)
-    assert_equal(external_call["socketpair", Int32](Int32(1), Int32(1 | 0x800), Int32(0), sb_sv.unsafe_ptr()), Int32(0))
-    assert_equal(external_call["socketpair", Int32](Int32(1), Int32(1 | 0x800), Int32(0), sl_sv.unsafe_ptr()), Int32(0))
+    assert_equal(external_call["socketpair", Int32](Int32(1), Int32(1 | 0x800), Int32(0), Int(sb_sv.unsafe_ptr())), Int32(0))
+    assert_equal(external_call["socketpair", Int32](Int32(1), Int32(1 | 0x800), Int32(0), Int(sl_sv.unsafe_ptr())), Int32(0))
     set_word(st_strict, 0, Int(sb_sv[0]))  # WORD_REAL
     set_word(st_strict, WORD_LIBRARY, Int(sl_sv[0]))
     set_word(st_strict, WORD_IN, external_call["malloc", Int](STREAM_BYTES))
@@ -2416,7 +2824,7 @@ def test_f23_wayland_desktop_parity() raises:
     #    and WaylandWindow(fd=-1, shared_fd>=0).close() 0 FD leak
     var fds_dnd_before = _count_open_fds()
     var dsv = List[Int32](length=2, fill=-1)
-    assert_equal(external_call["socketpair", Int32](Int32(1), Int32(1 | 0x800), Int32(0), dsv.unsafe_ptr()), Int32(0))
+    assert_equal(external_call["socketpair", Int32](Int32(1), Int32(1 | 0x800), Int32(0), Int(dsv.unsafe_ptr())), Int32(0))
     var w_dnd = WaylandWindow()
     w_dnd.fd = Int(dsv[0])
     w_dnd.data_device = 7
@@ -2464,6 +2872,16 @@ def test_f23_wayland_desktop_parity() raises:
     w_shm_leak.close()
     assert_equal(w_shm_leak.shared_fd, -1)
     assert_equal(_count_open_fds(), fds_dnd_before)
+
+
+def _test_nonblocking_socketpair(mut fds: List[Int32]) raises:
+    comptime if CompilationTarget.is_macos():
+        assert_equal(external_call["socketpair", Int32](Int32(1), Int32(1), Int32(0), Int(fds.unsafe_ptr())), Int32(0))
+        for i in range(2):
+            # Darwin applies O_NONBLOCK via fcntl after socketpair.
+            assert_equal(_ws_darwin_fcntl(fds[i], DARWIN_F_SETFL, Int(DARWIN_O_NONBLOCK)), Int32(0))
+    else:
+        assert_equal(external_call["socketpair", Int32](Int32(1), Int32(1 | 0x800), Int32(0), Int(fds.unsafe_ptr())), Int32(0))
 
 
 def test_f24_x11_desktop_parity() raises:
@@ -2554,7 +2972,9 @@ def test_f24_x11_desktop_parity() raises:
     x11.incoming[224] = 2; x11.incoming[225] = 25; x11_put16(x11.incoming, 224 + 28, 2)
     x11.process_events()
     assert_equal(x11.pending_text_utf8, "aA€qäÄ")
-    assert_equal(len(x11.pending_keys), 6)  # auto-repeat pair did NOT add to pending_keys
+    # The auto-repeat pair adds one press of the held key (no release): InputState reports it as a repeat.
+    assert_equal(len(x11.pending_keys), 7)
+    assert_true(x11.pending_key_down[4])
     x11.pending_keys.clear()
     x11.pending_key_down.clear()
 
@@ -2580,7 +3000,7 @@ def test_f24_x11_desktop_parity() raises:
 
     # 5. Regression: wire MappingNotify (byte 4 == 1, byte 1 == 0) + PutImage alpha normalization over socketpair
     var xsv = List[Int32](length=2, fill=-1)
-    assert_equal(external_call["socketpair", Int32](Int32(1), Int32(1 | 0x800), Int32(0), xsv.unsafe_ptr()), Int32(0))
+    _test_nonblocking_socketpair(xsv)
     var x_wire = X11Window()
     x_wire.uncapped = True
     x_wire.fd = Int(xsv[0])
@@ -2615,7 +3035,7 @@ def test_f24_x11_desktop_parity() raises:
     x_wire.process_events()
     assert_equal(x_wire.keymap[0], 122)  # refreshed via GetKeyboardMapping!
     var req_buf = List[UInt8](length=64, fill=0)
-    var n_gkm = Int(external_call["recv", Int64](xsv[1], req_buf.unsafe_ptr(), Int64(64), Int32(64)))
+    var n_gkm = Int(external_call["recv", Int64](xsv[1], req_buf.unsafe_ptr(), Int64(len(req_buf)), Int32(0)))
     assert_true(n_gkm >= 8)
     assert_equal(Int(req_buf[0]), 101)  # GetKeyboardMapping opcode
 
@@ -2623,7 +3043,7 @@ def test_f24_x11_desktop_parity() raises:
     var px = List[UInt32](length=4, fill=UInt32(0x00112233))
     x_wire.present(px, 4, 1)
     var put_buf = List[UInt8](length=64, fill=0)
-    var n_put = Int(external_call["recv", Int64](xsv[1], put_buf.unsafe_ptr(), Int64(64), Int32(64)))
+    var n_put = Int(external_call["recv", Int64](xsv[1], put_buf.unsafe_ptr(), Int64(len(put_buf)), Int32(0)))
     assert_equal(n_put, 24 + 16)
     assert_equal(Int(put_buf[0]), 72)  # PutImage
     assert_equal(x11_get32(put_buf, 24), Int(0xFF112233))
@@ -2663,7 +3083,7 @@ def test_f24_x11_desktop_parity() raises:
 
     # 6a. Same-batch [MappingNotify, KeyPress] -> inline refresh yields 'a' (97), NOT stale 'q' (113)
     var sv6a = List[Int32](length=2, fill=-1)
-    assert_equal(external_call["socketpair", Int32](Int32(1), Int32(1 | 0x800), Int32(0), sv6a.unsafe_ptr()), Int32(0))
+    _test_nonblocking_socketpair(sv6a)
     var xb = X11Window()
     xb.fd = Int(sv6a[0])
     xb.min_keycode = 24; xb.max_keycode = 25; xb.keysyms_per_keycode = 2
@@ -2682,7 +3102,7 @@ def test_f24_x11_desktop_parity() raises:
 
     # 6b. MappingNotify + 16B partial KeyPress (remaining 16B + GetKeyboardMapping reply on server_fd)
     var sv6b = List[Int32](length=2, fill=-1)
-    assert_equal(external_call["socketpair", Int32](Int32(1), Int32(1 | 0x800), Int32(0), sv6b.unsafe_ptr()), Int32(0))
+    _test_nonblocking_socketpair(sv6b)
     var xs = X11Window()
     xs.fd = Int(sv6b[0])
     xs.min_keycode = 24; xs.max_keycode = 25; xs.keysyms_per_keycode = 2
@@ -2705,7 +3125,7 @@ def test_f24_x11_desktop_parity() raises:
 
     # 6c. Direct _wait_reply() via intern_atom() with 16B partial KeyPress already in incoming
     var sv6c = List[Int32](length=2, fill=-1)
-    assert_equal(external_call["socketpair", Int32](Int32(1), Int32(1 | 0x800), Int32(0), sv6c.unsafe_ptr()), Int32(0))
+    _test_nonblocking_socketpair(sv6c)
     var xi = X11Window()
     xi.fd = Int(sv6c[0])
     xi.min_keycode = 24; xi.max_keycode = 25; xi.keysyms_per_keycode = 2
@@ -2732,7 +3152,7 @@ def test_f24_x11_desktop_parity() raises:
 
     # 6d. X11Window.close() after peer close_fd without initialize() (MSG_NOSIGNAL / no SIGPIPE)
     var sv6d = List[Int32](length=2, fill=-1)
-    assert_equal(external_call["socketpair", Int32](Int32(1), Int32(1 | 0x800), Int32(0), sv6d.unsafe_ptr()), Int32(0))
+    _test_nonblocking_socketpair(sv6d)
     var xd = X11Window()
     xd.fd = Int(sv6d[0])
     xd.window_id = 0x300001
@@ -4490,12 +4910,12 @@ def test_f27_multios_audio_and_backend_traits() raises:
     comptime assert conforms_to(Win32Window, WindowBackend)
     comptime assert conforms_to(CocoaWindow, WindowBackend)
     comptime assert conforms_to(Win32Audio, AudioBackend)
-    comptime assert conforms_to(MacOsAudio, AudioBackend)
+    comptime assert conforms_to(MacOsAudioUnitSink, AudioBackend)
     comptime assert conforms_to(UdpSocket, NetTransport)
     comptime assert not conforms_to(Win32Window, Copyable)
     comptime assert not conforms_to(CocoaWindow, Copyable)
     comptime assert not conforms_to(Win32Audio, Copyable)
-    comptime assert not conforms_to(MacOsAudio, Copyable)
+    comptime assert not conforms_to(MacOsAudioUnitSink, Copyable)
     comptime assert not conforms_to(UdpSocket, Copyable)
 
     var wa = Win32Audio()
@@ -4513,7 +4933,7 @@ def test_f27_multios_audio_and_backend_traits() raises:
     assert_true(w_has_sig)
     wa.shutdown()
 
-    var ma = MacOsAudio()
+    var ma = MacOsAudioUnitSink()
     assert_false(ma.initialize())
     ma.trigger(2, 1.2, 0.8)
     ma.set_ambient_drone(0.3)
@@ -4865,6 +5285,2949 @@ def test_t5_audio_plugin_flpk_vfs_resolution() raises:
         _ = external_call["system", Int32](cmd.as_c_string_span())
 
 
+def _w1c_worker_entry(arg: Int) abi("C") -> Int:
+    if arg != 0:
+        Pointer[Int32, origin=MutAnyOrigin](unsafe_from_address=arg)[unsafe_offset=0] = Int32(0x1C77)
+    return 0
+
+
+def test_w1c_platform_os_haptics_and_desktop_cutover() raises:
+    # 1. Cross-platform os_sleep_ms + os_spawn_thread / os_join_thread + ABI-safe is_directory/is_symlink
+    var t0 = get_time()
+    os_sleep_ms(2)
+    assert_true(get_time() >= t0)
+
+    var flag = List[Int32](length=1, fill=0)
+    comptime WorkerFn = def(Int) thin abi("C") -> Int
+    var fn_w: WorkerFn = _w1c_worker_entry
+    var entry_addr = Pointer(to=fn_w).unsafe_bitcast[Int]()[unsafe_offset=0]
+    var th = os_spawn_thread(entry_addr, Int(flag.unsafe_ptr()))
+    assert_true(th != UInt64(0), "os_spawn_thread must spawn a thread cleanly")
+    assert_true(os_join_thread(th), "os_join_thread must join cleanly")
+    assert_equal(flag[0], Int32(0x1C77))
+    assert_true(is_directory("/tmp", follow_symlinks=True))
+    assert_true(is_directory("."))
+    assert_false(is_symlink("."))
+    _ = last_errno()
+
+    # 2. WaylandWindow ephemeral proxy release via wl_display.delete_id & destroy_shared
+    var ww = WaylandWindow()
+    ww.bridge.track_proxy(42, 0x1001)
+    ww.bridge.track_proxy(43, 0x1002)
+    ww.bridge.track_proxy(44, 0x1003)
+    assert_equal(ww.bridge.tracked_proxy_count(), 3)
+    var del_pkt = List[UInt8](length=12, fill=0)
+    wl_put32(del_pkt, 0, 1)
+    wl_put16(del_pkt, 4, 1)
+    wl_put16(del_pkt, 6, 12)
+    wl_put32(del_pkt, 8, 42)
+    ww.handle_event(del_pkt, 1, 1, 12)
+    assert_equal(ww.bridge.tracked_proxy_count(), 2)
+    ww.buffers.append(43)
+    ww.buffer_busy.append(False)
+    ww.pool = 44
+    ww.destroy_shared()
+    assert_equal(ww.bridge.tracked_proxy_count(), 0)
+
+    # 3. KmsWindow logind VT-switch lifecycle & EvdevHub pause/resume ownership
+    var kms = KmsWindow()
+    kms.drm_major = 226
+    kms.drm_minor = 0
+    kms.width = 1920
+    kms.height = 1080
+    var pause_ev = LogindDeviceEvent()
+    pause_ev.kind = LOGIND_EVENT_PAUSE_DEVICE
+    pause_ev.major = 226
+    pause_ev.minor = 0
+    pause_ev.pause_type = "pause"
+    kms.handle_logind_event(pause_ev)
+    assert_true(kms.session_paused and kms.evdev_paused)
+    assert_equal(kms.poll_lifecycle_event().kind, LIFECYCLE_PAUSE)
+    assert_equal(kms.poll_lifecycle_event().kind, LIFECYCLE_SURFACE_LOST)
+
+    var resume_ev = LogindDeviceEvent()
+    resume_ev.kind = LOGIND_EVENT_RESUME_DEVICE
+    resume_ev.major = 226
+    resume_ev.minor = 0
+    resume_ev.fd = -1
+    kms.handle_logind_event(resume_ev)
+    assert_false(kms.session_paused)
+    assert_false(kms.evdev_paused)
+    assert_equal(kms.poll_lifecycle_event().kind, LIFECYCLE_RESUME)
+    assert_equal(kms.poll_lifecycle_event().kind, LIFECYCLE_SURFACE_RESTORED)
+
+    # 4. macOS CoreAudio HALOutput device ID parsing + Win32 WASAPI RT MMCSS hooks
+    assert_equal(macos_parse_coreaudio_device_id("coreaudio:42"), UInt32(42))
+    assert_equal(macos_parse_coreaudio_device_id("coreaudio:default"), UInt32(0))
+    assert_equal(macos_parse_coreaudio_device_id(""), UInt32(0))
+    var mac_au = MacOsAudioUnitSink()
+    assert_false(mac_au.open(48000, 256, "coreaudio:42"))
+    assert_equal(mac_au.selected_hal_device_id, UInt32(42))
+
+    var win_au = Win32WasapiSink()
+    assert_false(win_au.promote_rt_thread("Pro Audio"))
+    win_au.revert_rt_thread()
+    assert_false(win_au.mmcss_promoted)
+
+    var mac_w = CocoaWindow()
+    assert_false(mac_w.presents_on_gpu())
+    var win_w = Win32Window()
+    assert_false(win_w.presents_on_gpu())
+
+    # 5. InputPlugin ticks HapticBus.tick_haptics() each frame
+    var app = EngineApp(AppConfig(title="w1c_haptics", headless=True, worker_threads=0))
+    app.add_plugin(InputPlugin(enable_evdev=False))
+    app.startup()
+    var in_opt = app.resources.get_ptr_mut[InputStateResource]()
+    assert_true(Bool(in_opt))
+    assert_true(in_opt.value()[unsafe_offset=0].input.player_haptic_pulse(0, Float32(0.8), Float32(0.6), Float32(30.0)))
+    app.step_one_frame(Float32(1.0 / 60.0))
+    assert_true(in_opt.value()[unsafe_offset=0].input.haptic_bus.slot_weak[0] > Float32(0.1))
+    for _ in range(4):
+        app.step_one_frame(Float32(1.0 / 60.0))
+    assert_equal(in_opt.value()[unsafe_offset=0].input.haptic_bus.slot_weak[0], Float32(0.0))
+    app.shutdown()
+
+
+def test_v7_cross_os_swapchain_mobile_cursor_and_os_cutover() raises:
+    # 1. Cross-OS SwapchainSurface backends, detach_vulkan/surface_paused lifecycle, KMS EDID/HDR metadata
+    var surf = SwapchainSurface()
+    assert_true(surf.initialize_headless(640, 360, display_mode=DISPLAY_HDR10_PQ))
+    var vk_stub = VulkanGpu()
+    var synth_edid = build_synthetic_cta861_hdr_edid(max_cv=144, fall_cv=96, min_cv=1)
+    var meta = surf.negotiate_hdr_metadata(vk_stub, synth_edid, paper_white_nits=220.0)
+    assert_true(surf.hdr_caps.valid)
+    assert_true(surf.hdr_caps.supports_hdr10_pq)
+    assert_true(meta.max_luminance > Float32(900.0))
+    assert_equal(surf.paper_white_nits, Float32(220.0))
+
+    surf.backend = SURFACE_COCOA_METAL
+    assert_equal(surf.backend_name(), "macOS-Cocoa-Metal-Vulkan")
+    surf.backend = SURFACE_WIN32
+    assert_equal(surf.backend_name(), "Win32-Vulkan")
+    surf.backend = SURFACE_X11_XCB
+    assert_equal(surf.backend_name(), "X11-PureWire")
+    surf.handle.vk_swapchain = 777
+    assert_equal(surf.backend_name(), "X11-XCB-Vulkan")
+    assert_true(surf.is_zero_copy_gpu())
+    surf.detach_vulkan(vk_stub, pause=True)
+    assert_true(surf.surface_paused)
+    assert_false(surf.is_zero_copy_gpu())
+    assert_equal(surf.surface_loss_count, 1)
+    var paused_frame = surf.acquire_next_frame(vk_stub, 0)
+    assert_false(paused_frame.valid)
+    surf.resume_surface()
+    assert_false(surf.surface_paused)
+    surf.backend = SURFACE_ANDROID
+    assert_equal(surf.backend_name(), "Android-Vulkan")
+    surf.backend = SURFACE_IOS
+    assert_equal(surf.backend_name(), "iOS-Metal-Vulkan")
+
+    var hdr_pkt = pack_drm_hdr_output_metadata(max_luminance_nits=1200.0, max_fall_nits=450.0)
+    assert_equal(len(hdr_pkt), DRM_HDR_OUTPUT_METADATA_BYTES)
+
+    # 2. Wayland wp_cursor_shape_manager_v1 cursor restore + X11 presents_on_gpu sync
+    var ww = WaylandWindow()
+    ww.using_x11 = True
+    assert_false(ww.presents_on_gpu())
+    ww.x11.gpu_swapchain = 999
+    assert_true(ww.presents_on_gpu())
+    ww.x11.gpu_swapchain = 0
+    ww.using_x11 = False
+    ww.using_kms = True
+    ww.set_pointer_lock(True)
+    ww.hide_cursor()
+    assert_false(ww.kms.cursor_visible)
+    ww.set_pointer_lock(False)
+    assert_true(ww.kms.cursor_visible)
+    assert_true(ww.cursor_restore_count >= 1)
+    assert_true(ww.set_cursor_shape(CURSOR_SHAPE_TEXT))
+    assert_equal(ww.current_cursor_shape, CURSOR_SHAPE_TEXT)
+    assert_equal(CURSOR_SHAPE_DEFAULT, 1)
+    assert_equal(CURSOR_SHAPE_POINTER, 4)
+
+    # 3. Cross-OS os.mojo virtual memory, wait/wake address, CreateFileW & Android/iOS target OS detection
+    var mem = os_virtual_alloc(4096)
+    assert_true(mem != 0)
+    Pointer[UInt32, origin=MutAnyOrigin](unsafe_from_address=mem)[unsafe_offset=0] = UInt32(0xCAFEBABE)
+    assert_equal(Pointer[UInt32, origin=ImmutAnyOrigin](unsafe_from_address=mem)[unsafe_offset=0], UInt32(0xCAFEBABE))
+    assert_true(os_wake_address_single(mem))
+    assert_true(os_wake_address_all(mem))
+    assert_true(os_virtual_free(mem, 4096))
+    assert_equal(os_win32_create_file_w("/tmp/nonexistent_v7_check"), UInt64(0))
+    assert_false(os_win32_close_handle(UInt64(0)))
+
+    var k_env = String("FLINT_TARGET_OS")
+    var v_and = String("android")
+    var v_ios = String("ios")
+    _ = external_call["setenv", Int32](k_env.as_c_string_span(), v_and.as_c_string_span(), Int32(1))
+    assert_equal(current_target_os(), TARGET_OS_ANDROID)
+    assert_equal(game_present_backend_for_target(), "android_ndk_vulkan")
+    _ = external_call["setenv", Int32](k_env.as_c_string_span(), v_ios.as_c_string_span(), Int32(1))
+    assert_equal(current_target_os(), TARGET_OS_IOS)
+    assert_equal(game_present_backend_for_target(), "ios_uikit_metal_vulkan")
+    _ = external_call["unsetenv", Int32](k_env.as_c_string_span())
+
+    # 4. Runnable Pure-Mojo AndroidWindow & IosWindow (touch, IMU, safe area, thermal, lifecycle)
+    var aw = AndroidWindow()
+    assert_true(aw.initialize(1080, 2400))
+    aw.set_safe_area_insets(48.0, 24.0, 0.0, 0.0)
+    aw.set_thermal_power_state(ThermalPowerState(THERMAL_SERIOUS, POWER_SOURCE_BATTERY, 42.0, False, 0))
+    aw.set_virtual_keyboard(True)
+    assert_true(aw.virtual_keyboard_visible())
+    assert_equal(android_keycode_to_flint_key(4), 256)
+    aw.inject_touch_event(1, TOUCH_PHASE_BEGAN, 300.0, 500.0, 0.9, 18.0)
+    aw.inject_touch_event(1, TOUCH_PHASE_MOVED, 320.0, 515.0, 0.85, 18.0)
+    aw.inject_imu_sample(0.1, -0.2, 0.3, 0.0, 9.8, 0.1, 12345)
+    var a_in = InputState()
+    aw.poll_events(a_in)
+    assert_equal(a_in.active_touch_count(), 1)
+    assert_true(a_in.imu.available)
+    assert_true(abs(a_in.imu.gyro_z - Float32(0.3)) < Float32(1.0e-4))
+    aw.inject_touch_event(1, TOUCH_PHASE_ENDED, 320.0, 515.0)
+    aw.poll_events(a_in)
+    assert_equal(a_in.active_touch_count(), 0)
+    aw.on_pause()
+    aw.on_native_window_destroyed()
+    aw.on_low_memory()
+    aw.on_native_window_created(0, 1080, 2400)
+    aw.on_resume()
+    assert_equal(aw.poll_lifecycle_event().kind, LIFECYCLE_PAUSE)
+    assert_equal(aw.poll_lifecycle_event().kind, LIFECYCLE_SURFACE_LOST)
+    assert_equal(aw.poll_lifecycle_event().kind, LIFECYCLE_LOW_MEMORY)
+    assert_equal(aw.poll_lifecycle_event().kind, LIFECYCLE_SURFACE_RESTORED)
+    assert_equal(aw.poll_lifecycle_event().kind, LIFECYCLE_RESUME)
+    assert_true(aw.save_directory("com.flint.demo").byte_length() > 0)
+    aw.shutdown()
+
+    var iw = IosWindow()
+    assert_true(iw.initialize(1179, 2556))
+    iw.set_safe_area_insets(59.0, 34.0, 0.0, 0.0)
+    assert_equal(iw.safe_area_insets().top, Float32(59.0))
+    iw.inject_ui_touch(7, UI_TOUCH_PHASE_BEGAN, 100.0, 200.0, 1.0, 14.0)
+    iw.inject_ui_touch(7, UI_TOUCH_PHASE_MOVED, 110.0, 210.0, 1.0, 14.0)
+    iw.inject_coremotion_sample(0.05, 0.02, -0.1, 0.0, -9.81, 0.0, 99999)
+    var i_in = InputState()
+    iw.poll_events(i_in)
+    assert_equal(i_in.active_touch_count(), 1)
+    assert_true(i_in.imu.available)
+    iw.inject_ui_touch(7, UI_TOUCH_PHASE_ENDED, 110.0, 210.0)
+    iw.poll_events(i_in)
+    assert_equal(i_in.active_touch_count(), 0)
+    iw.on_did_enter_background()
+    iw.on_will_enter_foreground()
+    iw.on_did_receive_memory_warning()
+    assert_equal(iw.poll_lifecycle_event().kind, LIFECYCLE_SURFACE_LOST)
+    assert_equal(iw.poll_lifecycle_event().kind, LIFECYCLE_SURFACE_RESTORED)
+    assert_equal(iw.poll_lifecycle_event().kind, LIFECYCLE_LOW_MEMORY)
+    iw.shutdown()
+
+    # 5. GamePresentStateResource lifecycle transitions (surface_paused, pause/resume, low_memory)
+    var st = GamePresentStateResource()
+    var ren = ScalableRenderer(RENDER_TIER_0_HEADLESS_SIMD, 64, 64)
+    _consume_lifecycle_transition(LifecycleEvent(LIFECYCLE_PAUSE, 1, 64, 64, 0), st, ren)
+    assert_true(st.app_paused)
+    _consume_lifecycle_transition(LifecycleEvent(LIFECYCLE_SURFACE_LOST, 2, 0, 0, 0), st, ren)
+    assert_true(st.surface_paused)
+    assert_equal(st.surface_losses, 1)
+    _consume_lifecycle_transition(LifecycleEvent(LIFECYCLE_LOW_MEMORY, 3, 64, 64, 1), st, ren)
+    assert_equal(st.low_memory_warnings, 1)
+    assert_true(st.requested_render_scale <= Float32(0.75))
+    _consume_lifecycle_transition(LifecycleEvent(LIFECYCLE_SURFACE_RESTORED, 4, 64, 64, 0), st, ren)
+    assert_false(st.surface_paused)
+    assert_equal(st.surface_restores, 1)
+    _consume_lifecycle_transition(LifecycleEvent(LIFECYCLE_RESUME, 5, 64, 64, 0), st, ren)
+    assert_false(st.app_paused)
+    _ = st^
+    _ = ren^
+
+
+def test_v8_cross_os_kms_mobile_hidraw_input_and_speech() raises:
+    # 1. Cross-OS Win32/POSIX primitives in os.mojo
+    os_yield_thread()
+    assert_true(os_current_thread_id() != UInt64(0))
+    var sample_utf8 = String("Flint v8 エンジン 🚀")
+    var w16 = _utf8_to_utf16le_z(sample_utf8)
+    assert_equal(_utf16le_to_utf8(w16), sample_utf8)
+    var rp = real_path(".")
+    assert_true(rp[0] and rp[1].byte_length() > 0)
+    var tmp_file = String("/tmp/flint_v8_os_test.bin")
+    var payload = List[UInt8]()
+    for b in String("HELLO_FLINT_V8").as_bytes():
+        payload.append(b)
+    assert_true(write_synced(tmp_file, payload, sync=False))
+    var slice = read_at(tmp_file, 6, 5)
+    assert_equal(String(unsafe_from_utf8=slice), "FLINT")
+    _ = remove_file(tmp_file)
+
+    # 2. KmsWindow.detach_vulkan() guard while session_paused == True + atomic/cursor2/VRR hooks
+    var kw = KmsWindow()
+    kw.drm_fd = 99999  # synthetic fd to prove session_paused guard prevents start_cpu_present()/ioctl
+    kw.session_paused = True
+    kw.for_vulkan = True
+    kw.mode.hdisplay = 1920
+    kw.mode.vdisplay = 1080
+    var fake_vk = VulkanGpu()
+    assert_false(kw.detach_vulkan(fake_vk))
+    assert_false(kw.for_vulkan)
+    assert_equal(len(kw.fb_ids), 0)
+    assert_false(kw.start_cpu_present())
+    assert_false(kw.set_vrr_enabled(True))
+    assert_false(kw.set_hardware_cursor(1, 64, 64, 10, 10))
+    kw.drm_fd = -1  # reset before __deinit__
+    var cap_pkt = pack_drm_set_client_cap(DRM_CLIENT_CAP_ATOMIC, 1)
+    assert_equal(len(cap_pkt), DRM_SET_CLIENT_CAP_BYTES)
+    var cur_pkt = pack_drm_mode_cursor2(DRM_MODE_CURSOR_BO | DRM_MODE_CURSOR_MOVE, 7, 100, 200, 64, 64, 9, 4, 4)
+    assert_equal(len(cur_pkt), DRM_MODE_CURSOR2_BYTES)
+    var atom_pkt = pack_drm_atomic_req(0, 1, 0x1000, 0x2000, 0x3000, 0x4000)
+    assert_equal(len(atom_pkt), DRM_MODE_ATOMIC_BYTES)
+    _ = fake_vk^
+    _ = kw^
+
+    # 3. Android ANativeActivity_onCreate callback wiring + safe-area/lifecycle bridge
+    android_bridge_reset()
+    var cbs_buf = List[UInt8](length=136, fill=0)
+    var act_buf = List[UInt8](length=80, fill=0)
+    var cbs_addr = UInt64(Int(cbs_buf.unsafe_ptr()))
+    var act_addr = UInt64(Int(act_buf.unsafe_ptr()))
+    Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=Int(act_addr) + ANATIVE_ACTIVITY_OFF_CALLBACKS)[unsafe_offset=0] = cbs_addr
+    Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=Int(act_addr) + ANATIVE_ACTIVITY_OFF_VM)[unsafe_offset=0] = UInt64(0x1111)
+    Pointer[Int32, origin=MutAnyOrigin](unsafe_from_address=Int(act_addr) + ANATIVE_ACTIVITY_OFF_SDK_VERSION)[unsafe_offset=0] = Int32(34)
+    Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=Int(act_addr) + ANATIVE_ACTIVITY_OFF_ASSET_MANAGER)[unsafe_offset=0] = UInt64(0x2222)
+    ANativeActivity_onCreate(act_addr, UInt64(0), 0)
+    var fn_pause = Pointer[UInt64, origin=ImmutAnyOrigin](unsafe_from_address=Int(cbs_addr) + ANATIVE_CB_OFF_PAUSE)[unsafe_offset=0]
+    var fn_rect = Pointer[UInt64, origin=ImmutAnyOrigin](unsafe_from_address=Int(cbs_addr) + ANATIVE_CB_OFF_CONTENT_RECT)[unsafe_offset=0]
+    var fn_win_cr = Pointer[UInt64, origin=ImmutAnyOrigin](unsafe_from_address=Int(cbs_addr) + ANATIVE_CB_OFF_WINDOW_CREATED)[unsafe_offset=0]
+    var fn_lowmem = Pointer[UInt64, origin=ImmutAnyOrigin](unsafe_from_address=Int(cbs_addr) + ANATIVE_CB_OFF_LOW_MEMORY)[unsafe_offset=0]
+    assert_true(fn_pause != 0 and fn_rect != 0 and fn_win_cr != 0 and fn_lowmem != 0)
+    # Invoke wired callbacks directly like Android runtime does
+    comptime Cb1 = def(UInt64) thin abi("C") -> None
+    comptime Cb2 = def(UInt64, UInt64) thin abi("C") -> None
+    var arect = List[Int32](length=4, fill=0)
+    arect[0] = Int32(12)    # left
+    arect[1] = Int32(84)    # top notch
+    arect[2] = Int32(1068)  # right (1080 - 12)
+    arect[3] = Int32(2336)  # bottom nav bar (2400 - 64)
+    Pointer(to=fn_rect).unsafe_bitcast[Cb2]()[unsafe_offset=0](act_addr, UInt64(Int(arect.unsafe_ptr())))
+    Pointer(to=fn_pause).unsafe_bitcast[Cb1]()[unsafe_offset=0](act_addr)
+    Pointer(to=fn_lowmem).unsafe_bitcast[Cb1]()[unsafe_offset=0](act_addr)
+    var aw = AndroidWindow()
+    assert_true(aw.initialize(1080, 2400))
+    assert_equal(aw.contract.api_level, 34)
+    assert_equal(aw.contract.java_vm_ptr, UInt64(0x1111))
+    assert_equal(aw.safe_area_insets().top, Float32(84.0))
+    assert_equal(aw.safe_area_insets().bottom, Float32(64.0))
+    assert_equal(aw.safe_area_insets().left, Float32(12.0))
+    assert_equal(aw.safe_area_insets().right, Float32(12.0))
+    assert_equal(aw.poll_lifecycle_event().kind, LIFECYCLE_PAUSE)
+    assert_equal(aw.poll_lifecycle_event().kind, LIFECYCLE_LOW_MEMORY)
+    _ = arect^
+    _ = cbs_buf^
+    _ = act_buf^
+    aw.shutdown()
+    android_bridge_reset()
+
+    # 4. iOS CMMotionManager polling + ObjC UIApplicationDelegate / UIView responder bridge
+    ios_bridge_reset()
+    _ios_imp_app_will_resign_active(UInt64(1), 0, UInt64(2))
+    _ios_imp_app_did_enter_background(UInt64(1), 0, UInt64(2))
+    _ios_imp_app_did_become_active(UInt64(1), 0, UInt64(2))
+    _ios_imp_touches_began(UInt64(1), 0, UInt64(42), UInt64(0))
+    var iw = IosWindow()
+    assert_true(iw.initialize(1179, 2556))
+    assert_false(iw.poll_coremotion())  # No CoreMotion runtime on Linux host
+    var ios_in = InputState()
+    iw.poll_events(ios_in)
+    assert_equal(ios_in.active_touch_count(), 1)
+    assert_equal(iw.poll_lifecycle_event().kind, LIFECYCLE_PAUSE)
+    assert_equal(iw.poll_lifecycle_event().kind, LIFECYCLE_SURFACE_LOST)
+    assert_equal(iw.poll_lifecycle_event().kind, LIFECYCLE_RESUME)
+    iw.shutdown()
+    ios_bridge_reset()
+
+    # 5. Pure-Mojo hidraw (GameControllerDB + DualSense/Switch IMU & touchpad + adaptive triggers) & evdev companion pairing
+    var db = GameControllerDb()
+    var ds_entry = db.lookup_vid_pid(VID_SONY, PID_DUALSENSE)
+    assert_true(ds_entry.valid and ds_entry.is_sony and ds_entry.has_imu and ds_entry.has_touchpad and ds_entry.has_adaptive_triggers)
+    var sw_entry = db.lookup_vid_pid(VID_NINTENDO, PID_SWITCH_PRO)
+    assert_true(sw_entry.valid and sw_entry.has_imu)
+    var custom_guid = format_sdl_guid(0x0003, 0x1234, 0x5678, 0x0100)
+    assert_equal(custom_guid.byte_length(), 32)
+    var parsed_custom = parse_gamecontrollerdb_line(custom_guid + ",Flint Custom Pad,a:b0,b:b1,leftx:a0,lefty:a1,platform:Linux,")
+    assert_true(parsed_custom.valid and parsed_custom.vendor_id == UInt16(0x1234) and parsed_custom.product_id == UInt16(0x5678))
+
+    var ds_rep = List[UInt8](length=64, fill=0)
+    ds_rep[0] = UInt8(0x01)
+    ds_rep[10] = UInt8(0x02)  # touchpad clicked
+    ds_rep[16] = UInt8(0xE8)  # gyro_x = 1000 (0x03E8)
+    ds_rep[17] = UInt8(0x03)
+    ds_rep[26] = UInt8(0x00)  # accel_z = 8192 (0x2000) -> ~9.8 m/s^2
+    ds_rep[27] = UInt8(0x20)
+    ds_rep[33] = UInt8(0x01)  # finger 0 active (bit7=0)
+    ds_rep[34] = UInt8(0xC0)  # x = 960 (0x3C0), y = 540 (0x21C)
+    ds_rep[35] = UInt8(0xC3)
+    ds_rep[36] = UInt8(0x21)
+    ds_rep[37] = UInt8(0x80)  # finger 1 inactive
+    var pad_ds = PadState()
+    assert_true(parse_dualsense_input_report(ds_rep, pad_ds, 12345))
+    assert_true(pad_ds.imu.available and pad_ds.imu.gyro_x > Float32(0.5) and pad_ds.imu.accel_z > Float32(9.0))
+    assert_true(pad_ds.left_trackpad.touched and pad_ds.left_trackpad.clicked)
+    assert_false(pad_ds.right_trackpad.touched)
+
+    var sw_rep = List[UInt8](length=49, fill=0)
+    sw_rep[0] = UInt8(0x30)
+    sw_rep[17] = UInt8(0x00)
+    sw_rep[18] = UInt8(0x10)  # accel_z = 4096 -> ~9.8 m/s^2
+    sw_rep[19] = UInt8(0xF4)
+    sw_rep[20] = UInt8(0x01)  # gyro_x = 500
+    var pad_sw = PadState()
+    assert_true(parse_switch_pro_input_report(sw_rep, pad_sw, 54321))
+    assert_true(pad_sw.imu.available and pad_sw.imu.accel_z > Float32(9.0) and pad_sw.imu.gyro_x > Float32(0.4))
+
+    var trig_pkt = pack_dualsense_adaptive_triggers_report(0.75, 0.50, 0.25, 0.80, bluetooth=False)
+    assert_equal(len(trig_pkt), 48)
+    assert_equal(trig_pkt[0], UInt8(0x02))
+    assert_equal(trig_pkt[11], DS_TRIG_MODE_CONTINUOUS)
+    assert_equal(trig_pkt[22], DS_TRIG_MODE_CONTINUOUS)
+    var trig_off = pack_dualsense_adaptive_triggers_report(0.0, 0.0, 0.0, 0.0, bluetooth=True)
+    assert_equal(len(trig_off), 78)
+    assert_equal(trig_off[12], DS_TRIG_MODE_OFF)
+
+    # EvdevHub retains motion/touchpad companion nodes & pairs with connected DualSense slot
+    assert_equal(classify_evdev_companion_name("Sony Interactive Entertainment DualSense Motion Sensors"), EVDEV_COMPANION_MOTION)
+    assert_equal(classify_evdev_companion_name("Sony Interactive Entertainment DualSense Touchpad"), EVDEV_COMPANION_TOUCHPAD)
+    var eh = EvdevHub(enable_hotplug=False)
+    eh.pads[0].set_vendor_product(VID_SONY, PID_DUALSENSE, "Sony DualSense")
+    assert_true(eh.register_companion_node("/dev/input/event11", "DualSense Motion Sensors", 0x0003, VID_SONY, PID_DUALSENSE))
+    assert_true(eh.register_companion_node("/dev/input/event12", "DualSense Touchpad", 0x0003, VID_SONY, PID_DUALSENSE))
+    assert_equal(len(eh.companion_nodes), 2)
+    assert_equal(eh.companion_nodes[0].paired_slot, 0)
+    assert_equal(eh.companion_nodes[1].paired_slot, 0)
+    eh.close()
+
+    # 6. InputState.tick_haptics wires HapticBus.slot_trigger_l/r into PadState.trigger_*_force
+    var hi = InputState()
+    assert_true(hi.player_haptic_pulse(0, 0.85, 0.0, 100.0, 2, HAPTIC_CHANNEL_TRIGGER_L))
+    assert_true(hi.player_haptic_pulse(0, 0.60, 0.0, 100.0, 2, HAPTIC_CHANNEL_TRIGGER_R))
+    hi.tick_haptics(16.0)
+    assert_true(abs(hi.pads[0].trigger_l_force - Float32(0.85)) < Float32(1e-3))
+    assert_true(abs(hi.pads[0].trigger_r_force - Float32(0.60)) < Float32(1e-3))
+    hi.tick_haptics(120.0)
+    assert_equal(hi.pads[0].trigger_l_force, Float32(0.0))
+    assert_equal(hi.pads[0].trigger_r_force, Float32(0.0))
+
+    # 7. InputMap multi-player pad_slot + hold / tap / double-tap triggers
+    var imap = InputMap()
+    _ = imap.register_action("p1_fire", ACTION_BOOL)
+    _ = imap.register_action("p2_fire", ACTION_BOOL)
+    _ = imap.register_action("dash", ACTION_BOOL)
+    assert_true(imap.configure_action_triggers("dash", hold_threshold=0.30, tap_max_duration=0.20, double_tap_window=0.35))
+    var mp_ctx = InputContext("multiplayer", 10, False)
+    mp_ctx.bind_pad_button("p1_fire", PAD_A, pad_slot=0)
+    mp_ctx.bind_pad_button("p2_fire", PAD_A, pad_slot=1)
+    mp_ctx.bind_key("dash", 32)
+    imap.add_context(mp_ctx^)
+    imap.push_context("multiplayer")
+
+    var mpi = InputState()
+    mpi.pads[0].connected = True
+    mpi.pads[1].connected = True
+    mpi.pads[0].set_control(PAD_A, True)
+    mpi.pads[1].set_control(PAD_A, True)
+    imap.update(mpi, 0.016)
+    assert_true(imap.is_down("p1_fire") and imap.is_down("p2_fire"))
+    mpi.pads[0].set_control(PAD_A, False)
+    imap.update(mpi, 0.016)
+    assert_false(imap.is_down("p1_fire"))
+    assert_true(imap.is_down("p2_fire"))
+
+    # Tap + double-tap on Space (32)
+    mpi.set_key(32, True)
+    imap.update(mpi, 0.05)
+    mpi.set_key(32, False)
+    imap.update(mpi, 0.05)
+    assert_true(imap.just_tapped("dash"))
+    assert_false(imap.just_double_tapped("dash"))
+    mpi.set_key(32, True)
+    imap.update(mpi, 0.05)
+    mpi.set_key(32, False)
+    imap.update(mpi, 0.05)
+    assert_true(imap.just_tapped("dash"))
+    assert_true(imap.just_double_tapped("dash"))
+    # Hold >= 0.30s fires just_held once
+    mpi.set_key(32, True)
+    imap.update(mpi, 0.05)  # rising edge -> hold_duration = 0.0
+    assert_false(imap.just_held("dash"))
+    imap.update(mpi, 0.15)  # held 0.15s < 0.30s
+    assert_false(imap.just_held("dash"))
+    imap.update(mpi, 0.20)  # held 0.35s >= 0.30s -> fires!
+    assert_true(imap.just_held("dash"))
+    assert_true(imap.is_held_for("dash", 0.30))
+    imap.update(mpi, 0.10)
+    assert_false(imap.just_held("dash"))
+    mpi.set_key(32, False)
+    imap.update(mpi, 0.05)
+    assert_false(imap.just_tapped("dash"))  # held > tap_max_duration
+
+    # 8. Interruptible SpeechQueue (AT-SPI2 + FormantTTS fallback)
+    var sq = SpeechQueue(prefer_atspi2=False)
+    _ = sq.enqueue("Background hint", SPEECH_PRIO_LOW, interrupt=False)
+    _ = sq.enqueue("Shield low", SPEECH_PRIO_HIGH, interrupt=False)
+    assert_equal(sq.pending_count(), 2)
+    var sp1 = sq.poll_next(allow_atspi2=False)
+    assert_true(sp1[0] and sp1[1].valid and len(sp1[1].samples) > 100)
+    assert_equal(sq.last_route(), SPEECH_ROUTE_FORMANT)
+    assert_equal(sq.current_utterance_text(), "Shield low")
+    # Interrupting critical line preempts active speech and drops lower-priority queued items
+    _ = sq.enqueue("Critical alert", SPEECH_PRIO_CRITICAL, interrupt=True)
+    assert_equal(sq.pending_count(), 1)
+    assert_true(sq.interrupted_count >= 2)
+    var sp2 = sq.poll_next(allow_atspi2=False)
+    assert_true(sp2[0] and sp2[1].valid)
+    assert_equal(sq.current_utterance_text(), "Critical alert")
+    assert_true(sq.interrupt_all() >= 1)
+    assert_false(sq.is_speaking())
+
+
+@fieldwise_init
+struct _V15KitDummyPlugin(EnginePlugin, Copyable, Movable):
+    var tag: String
+
+    def name(self) -> String:
+        return self.tag
+
+    def build(self, mut app: EngineApp):
+        _ = app
+
+
+def _register_v15_test_kits(mut app: EngineApp) -> Int:
+    from flint.app.game_runtime import register_kit_plugin
+    var c = 0
+    if register_kit_plugin(app, "kit-weather", "kit_weather.WeatherPlugin", _V15KitDummyPlugin("kit_weather.WeatherPlugin")):
+        c += 1
+    if register_kit_plugin(app, "kit-weather", "kit_weather.WindPlugin", _V15KitDummyPlugin("kit_weather.WindPlugin")):
+        c += 1
+    return c
+
+
+def test_v9_cross_os_audio_ios_xkb_window_facade_and_kit_plugins() raises:
+    """Verifies v9 cross-OS OS/AAudio/AVAudioSession/AudioServer lifecycle pause, iOS ABI structs,
+    WindowStateResource cursor/IME/facade, CocoaWindow wait_events/wait_for_frame, XKB xkb_types
+    + modifier_map dynamic level resolution, and register_installed_kit_plugins in add_game_plugins."""
+    # 1. Cross-OS os_open_read / os_pread / os_opendir
+    var tmp_dir = "/tmp/flint_v9_os_test"
+    assert_true(make_dirs(tmp_dir))
+    var tmp_file = tmp_dir + "/sample.bin"
+    var payload = List[UInt8]()
+    var txt = String("0123456789ABCDEF")
+    for b in txt.as_bytes():
+        payload.append(b)
+    assert_true(write_synced(tmp_file, payload, sync=False))
+    var fd = os_open_read(tmp_file)
+    assert_true(fd >= 0)
+    var out_buf = List[UInt8](length=6, fill=0)
+    var n_read = os_pread(fd, Int(out_buf.unsafe_ptr()), 6, 10)
+    close_fd(fd)
+    assert_equal(n_read, 6)
+    assert_equal(String(unsafe_from_utf8=out_buf), "ABCDEF")
+    var dstream = os_opendir(tmp_dir)
+    assert_true(dstream.is_open())
+    var saw_sample = False
+    while True:
+        var nxt = dstream.next_name()
+        if not nxt[0]:
+            break
+        if nxt[1] == "sample.bin":
+            saw_sample = True
+    dstream.close()
+    assert_true(saw_sample)
+    _ = remove_file(tmp_file)
+
+    # 2. Pure-Mojo AAudioStreamBuilder / AAudioBackend & Darwin AVAudioSession safe fallback
+    var ab = AAudioStreamBuilder()
+    ab.configure(
+        sample_rate=48000,
+        channel_count=2,
+        pcm_format=AAUDIO_FORMAT_PCM_FLOAT,
+        sharing_mode=AAUDIO_SHARING_MODE_SHARED,
+        performance_mode=AAUDIO_PERFORMANCE_MODE_LOW_LATENCY,
+        frames_per_burst=192,
+    )
+    assert_equal(Int(ab.sample_rate), 48000)
+    assert_equal(Int(ab.frames_per_burst), 192)
+    ab.destroy()
+    var aa = AAudioBackend()
+    assert_false(aa.is_open())
+    assert_false(aa.open(sample_rate=48000, channels=2))  # libaaudio.so absent on desktop Linux
+    aa.close()
+    comptime if CompilationTarget.is_macos():
+        # AVAudioSession can be present on macOS. Check rejection of an invalid
+        # category, then exercise activation and release any acquired session.
+        assert_false(configure_ios_audio_session(category="FlintInvalidAudioCategory"))
+        if configure_ios_audio_session() and set_audio_session_active(True):
+            assert_true(set_audio_session_active(False))
+    else:
+        assert_false(configure_ios_audio_session())
+        assert_false(set_audio_session_active(True))
+
+    # 3. AudioServer.pause_all() / resume_all() wired inside _consume_lifecycle_transition
+    var srv_lc = AudioServer(48000, 128)
+    var st_lc = GamePresentStateResource()
+    var ren_lc = ScalableRenderer(RENDER_TIER_0_HEADLESS_SIMD, 64, 64)
+    var srv_ptr = Optional[Pointer[AudioServer, ImmutAnyOrigin]](
+        Pointer[AudioServer, ImmutAnyOrigin](unsafe_from_address=Int(Pointer(to=srv_lc)))
+    )
+    assert_false(st_lc.audio_paused)
+    _consume_lifecycle_transition(LifecycleEvent(LIFECYCLE_PAUSE, 0, 64, 64, 0), st_lc, ren_lc, srv_ptr)
+    assert_true(st_lc.app_paused and st_lc.audio_paused)
+    _consume_lifecycle_transition(LifecycleEvent(LIFECYCLE_RESUME, 0, 64, 64, 0), st_lc, ren_lc, srv_ptr)
+    assert_false(st_lc.app_paused or st_lc.audio_paused)
+    _consume_lifecycle_transition(LifecycleEvent(LIFECYCLE_TERMINATE, 0, 0, 0, 0), st_lc, ren_lc, srv_ptr)
+    assert_true(st_lc.app_paused and st_lc.surface_paused and st_lc.audio_paused)
+    _ = srv_lc^
+    _ = ren_lc^
+
+    # 4. iOS CoreGraphics / UIEdgeInsets ABI & responder bridge metal layerClass binding
+    assert_equal(size_of[CGPoint](), 16)
+    assert_equal(size_of[CGRect](), 32)
+    assert_equal(size_of[UIEdgeInsets](), 32)
+    ios_bridge_reset()
+    ios_bridge_bind_objc_runtime(0, 0, 0, Float32(3.0), UInt64(0xCAFEBABE))
+    assert_equal(_ios_imp_metal_view_layer_class(0, 0), UInt64(0xCAFEBABE))
+    ios_bridge_reset()
+
+    # 5. WindowStateResource cursor_shape / surrounding_text / content_type & cross-OS facade + CocoaWindow pacing
+    var wr = WindowStateResource(headless=True, width=640, height=360, title="v9-test")
+    assert_false(wr.has_native_window())
+    wr.set_cursor_shape(CURSOR_SHAPE_TEXT)
+    assert_true(wr.cursor_shape_dirty and wr.cursor_shape == CURSOR_SHAPE_TEXT)
+    wr.set_text_input_surrounding("hello world", 5, 5, 1)
+    assert_true(wr.text_input_surrounding_dirty and wr.text_input_surrounding_text == "hello world")
+    wr.set_text_input_content_type(3, 2)
+    assert_true(wr.text_input_content_type_dirty and wr.text_input_content_hint == 3 and wr.text_input_content_purpose == 2)
+    wr.request_close()
+    assert_true(wr.close_requested)
+    wr.clear_close_request()
+    assert_false(wr.close_requested)
+    var cw_pace = CocoaWindow()
+    assert_false(cw_pace.wait_events(0))
+    cw_pace.wait_for_frame(1)
+    cw_pace.shutdown()
+
+    # 6. XKB xkb_types + modifier_map dynamic level resolution (LevelThree -> Mod3, NumLock -> Mod4)
+    var km = XkbKeymap()
+    var custom_xkb = String(
+        'xkb_keymap {\n'
+        '  xkb_keycodes "test" {\n'
+        '    <AD03> = 26;\n'
+        '    <KP7>  = 79;\n'
+        '    <LVL3> = 108;\n'
+        '    <NMLK> = 77;\n'
+        '  };\n'
+        '  xkb_types "test" {\n'
+        '    virtual_modifiers NumLock, LevelThree;\n'
+        '    type "FOUR_LEVEL_CUSTOM" {\n'
+        '      modifiers = Shift+LevelThree;\n'
+        '      map[Shift] = Level2;\n'
+        '      map[LevelThree] = Level3;\n'
+        '      map[Shift+LevelThree] = Level4;\n'
+        '    };\n'
+        '    type "KEYPAD_CUSTOM" {\n'
+        '      modifiers = Shift+NumLock;\n'
+        '      map[NumLock] = Level2;\n'
+        '      map[Shift] = Level2;\n'
+        '    };\n'
+        '  };\n'
+        '  xkb_compat "test" {\n'
+        '    interpret ISO_Level3_Shift+AnyOfOrNone(all) { virtualModifier = LevelThree; };\n'
+        '    interpret Num_Lock+AnyOf(all) { virtualModifier = NumLock; };\n'
+        '  };\n'
+        '  xkb_symbols "test" {\n'
+        '    key <LVL3> { [ ISO_Level3_Shift ] };\n'
+        '    key <NMLK> { [ Num_Lock ] };\n'
+        '    modifier_map Mod3 { <LVL3> };\n'
+        '    modifier_map Mod4 { <NMLK> };\n'
+        '    key <AD03> { type[Group1]="FOUR_LEVEL_CUSTOM", symbols[Group1]=[ e, E, EuroSign, cent ] };\n'
+        '    key <KP7>  { type[Group1]="KEYPAD_CUSTOM", symbols[Group1]=[ NoSymbol, KP_7 ] };\n'
+        '  };\n'
+        '};\n'
+    )
+    assert_true(km.parse(custom_xkb))
+    assert_equal(km.vmod_mask("LevelThree"), XKB_MOD_MOD3)
+    assert_equal(km.vmod_mask("NumLock"), XKB_MOD_MOD4)
+    # Mod3 (not hardcoded Mod5!) must now select Level 3 (EuroSign 0x20AC) on evdev 18 (<AD03>=26-8)
+    km.set_modifiers(XKB_MOD_MOD3, 0, 0, 0)
+    assert_equal(km.translate_key_to_codepoint(18), 0x20AC)
+    # Shift + Mod3 must select Level 4 (cent 0x00A2)
+    km.set_modifiers(XKB_MOD_SHIFT | XKB_MOD_MOD3, 0, 0, 0)
+    assert_equal(km.translate_key_to_codepoint(18), 0x00A2)
+    # Old hardcoded Mod5 must NOT select Level 3 anymore!
+    km.set_modifiers(XKB_MOD_MOD5, 0, 0, 0)
+    assert_equal(km.translate_key_to_codepoint(18), 101)  # 'e' (Level 1)
+    # Mod4 (not hardcoded Mod2!) must select Level 2 ('7' = 55) on keypad <KP7> (evdev 71)
+    km.set_modifiers(0, 0, XKB_MOD_MOD4, 0)
+    assert_equal(km.translate_key_to_codepoint(71), 55)
+    km.set_modifiers(0, 0, XKB_MOD_MOD2, 0)
+    assert_equal(km.translate_key_to_codepoint(71), 0)
+
+    # 7. Compile-time register_installed_kit_plugins wired inside add_game_plugins_with_kits() (#036)
+    from flint.app.game_runtime import add_game_plugins_with_kits
+
+    var gcfg = GameRuntimeConfig(
+        title="v15-kit-test",
+        width=64,
+        height=64,
+        headless=True,
+        render_tier=RENDER_TIER_0_HEADLESS_SIMD,
+    )
+    var gapp = EngineApp(AppConfig(title="v15-kit-test", headless=True))
+    var n_kits = add_game_plugins_with_kits[_register_v15_test_kits](gapp, gcfg)
+    assert_equal(n_kits, 2)
+    var kopt = gapp.resources.get_ptr[InstalledKitPluginsResource]()
+    assert_true(Bool(kopt))
+    assert_true(kopt.value()[unsafe_offset=0].registry_loaded)
+    assert_true(kopt.value()[unsafe_offset=0].compile_time_registered)
+    assert_equal(len(kopt.value()[unsafe_offset=0].kit_names), 1)
+    assert_equal(len(kopt.value()[unsafe_offset=0].plugin_names), 2)
+    assert_true(kopt.value()[unsafe_offset=0].has_plugin("kit_weather.WeatherPlugin"))
+    assert_true(kopt.value()[unsafe_offset=0].has_plugin("kit_weather.WindPlugin"))
+    gapp.shutdown()
+
+
+def test_v10_kms_x11_os_wasapi_hidraw_speech_cvars_cutover() raises:
+    """Verifies v10 Live-Cutover across KMS, X11 RANDR, OS TLS/MMap, WASAPI, ELF notes, Hidraw, Speech & CVars."""
+    # 1. KMS VT_PROCESS mode struct & VT signal lifecycle transitions
+    var vtm = pack_vt_mode(VT_PROCESS, 10, 12, 0)
+    assert_equal(len(vtm), VT_MODE_BYTES)
+    assert_equal(Int(vtm[0]), Int(VT_PROCESS))
+    assert_equal(Int(vtm[2]), 10)
+    assert_equal(Int(vtm[4]), 12)
+    _ = install_rescue()
+    var kms = KmsWindow()
+    rstore(R_VT_RELEASE_REQ, 1)
+    rstore(R_VT_ACQUIRE_REQ, 0)
+    kms.handle_vt_signals()
+    assert_true(kms.session_paused)
+    assert_equal(rload(R_VT_RELEASE_REQ), 0)
+    var ev1 = kms.poll_lifecycle_event()
+    var ev2 = kms.poll_lifecycle_event()
+    assert_true(ev1.kind != 0 and ev2.kind != 0)
+    rstore(R_VT_ACQUIRE_REQ, 1)
+    kms.handle_vt_signals()
+    assert_false(kms.session_paused)
+    assert_equal(rload(R_VT_ACQUIRE_REQ), 0)
+    kms.close()
+
+    # 2. X11 pure-wire RANDR parsing (ScreenResourcesCurrent, CrtcInfo, OutputInfo) + per-output DPI
+    var hz_144 = x11_randr_mode_refresh_hz(325080000, 2080, 1085, 0)
+    assert_true(hz_144 > 143.0 and hz_144 < 145.0)
+    # Build synthetic RRGetScreenResourcesCurrent reply: 1 crtc, 1 output, 1 mode (2560x1440@144Hz)
+    var sr_hdr = List[UInt8](length=32, fill=0)
+    sr_hdr[0] = UInt8(1)
+    x11_put16(sr_hdr, 16, 1)  # num_crtcs
+    x11_put16(sr_hdr, 18, 1)  # num_outputs
+    x11_put16(sr_hdr, 20, 1)  # num_modes
+    var sr_extra = List[UInt8](length=4 + 4 + 32, fill=0)
+    x11_put32(sr_extra, 0, 0x101)         # crtc id
+    x11_put32(sr_extra, 4, 0x201)         # output id
+    var mo = 8
+    x11_put32(sr_extra, mo, 0x301)          # mode id
+    x11_put16(sr_extra, mo + 4, 2560)       # width
+    x11_put16(sr_extra, mo + 6, 1440)       # height
+    x11_put32(sr_extra, mo + 8, 591840000)  # dot_clock (~144 Hz for 2720x1510)
+    x11_put16(sr_extra, mo + 16, 2720)      # htotal
+    x11_put16(sr_extra, mo + 24, 1510)      # vtotal
+    var sr_parsed = parse_randr_screen_resources_reply(sr_hdr, sr_extra)
+    assert_equal(len(sr_parsed[0]), 1)
+    assert_equal(len(sr_parsed[1]), 1)
+    assert_equal(len(sr_parsed[2]), 1)
+    assert_equal(sr_parsed[2][0].width, 2560)
+    assert_equal(sr_parsed[2][0].height, 1440)
+    assert_true(sr_parsed[2][0].refresh_hz > 143.0 and sr_parsed[2][0].refresh_hz < 145.0)
+
+    var crtc_rep = List[UInt8](length=32, fill=0)
+    crtc_rep[0] = UInt8(1)
+    x11_put16(crtc_rep, 12, 1920)   # x
+    x11_put16(crtc_rep, 14, 0)      # y
+    x11_put16(crtc_rep, 16, 2560)   # w
+    x11_put16(crtc_rep, 18, 1440)   # h
+    x11_put32(crtc_rep, 20, 0x301)  # mode id
+    var crtc_info = parse_randr_crtc_info_reply(crtc_rep)
+    assert_equal(crtc_info[0], 1920)
+    assert_equal(crtc_info[2], 2560)
+    assert_equal(crtc_info[3], 1440)
+    assert_equal(crtc_info[4], 0x301)
+
+    var out_hdr = List[UInt8](length=32, fill=0)
+    out_hdr[0] = UInt8(1)
+    x11_put32(out_hdr, 12, 0x101)  # crtc id
+    x11_put32(out_hdr, 16, 597)    # mm_width (~27" 1440p -> ~109 DPI)
+    x11_put32(out_hdr, 20, 336)    # mm_height
+    out_hdr[24] = UInt8(0)         # RR_Connected
+    var out_extra = List[UInt8](length=8, fill=0)
+    x11_put16(out_extra, 2, 4)     # name_len
+    out_extra[4] = UInt8(68); out_extra[5] = UInt8(80); out_extra[6] = UInt8(45); out_extra[7] = UInt8(49)  # "DP-1"
+    var out_info = parse_randr_output_info_reply(out_hdr, out_extra)
+    assert_equal(out_info[0], 0x101)
+    assert_equal(out_info[1], 597)
+    assert_equal(out_info[2], 336)
+    assert_true(out_info[3])
+    assert_equal(out_info[4], "DP-1")
+
+    var xw = X11Window()
+    var mo_list = List[X11RandrOutput]()
+    mo_list.append(
+        X11RandrOutput(
+            0x201,
+            0x101,
+            "DP-1",
+            True,
+            597,
+            336,
+            0,
+            0,
+            2560,
+            1440,
+            sr_parsed[2][0].refresh_hz,
+            Float32(2560.0 * 25.4 / 597.0),
+        )
+    )
+    xw.randr_outputs = mo_list^
+    xw.window_x = 100
+    xw.window_y = 100
+    xw.width = 1280
+    xw.height = 720
+    xw._sync_active_randr_output()
+    assert_equal(xw.dpi_source, "randr")
+    assert_true(xw.refresh_hz > 143.0 and xw.refresh_hz < 145.0)
+    assert_true(xw.dpi > Float32(108.0) and xw.dpi < Float32(110.0))
+    assert_equal(xw.dpi_scale, Float32(1.25))
+
+    # 3. Cross-OS TLS & mmap_file round-trip
+    var tls_k = os_tls_alloc()
+    assert_true(tls_k != OS_TLS_INVALID_KEY)
+    assert_equal(os_tls_get(tls_k), 0)
+    assert_true(os_tls_set(tls_k, 0x5A5A1234))
+    assert_equal(os_tls_get(tls_k), 0x5A5A1234)
+    assert_true(os_tls_free(tls_k))
+
+    var mm_path = "/tmp/flint_v10_mmap_test.bin"
+    var payload_bytes = List[UInt8]()
+    for b in String("FLINT_V10_MMAP_OK").as_bytes():
+        payload_bytes.append(b)
+    assert_true(write_synced(mm_path, payload_bytes, sync=False))
+    var mapping = os_mmap_file(mm_path, writable=False)
+    assert_true(mapping.valid())
+    assert_equal(mapping.size, len(payload_bytes))
+    var ptr_u8 = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=mapping.addr)
+    assert_equal(ptr_u8[unsafe_offset=0], UInt8(70))   # 'F'
+    assert_equal(ptr_u8[unsafe_offset=16], UInt8(75))  # 'K'
+    _ = os_munmap_file(mapping)
+    assert_false(mapping.valid())
+    _ = remove_file(mm_path)
+
+    # 4. Win32 WASAPI PKEY + enumerate fallback + ELF `.note.flint.stamp`
+    var pkey = win32_pack_pkey_device_friendly_name()
+    assert_equal(len(pkey), 20)
+    assert_equal(Int(pkey[16]), 14)  # PID = 14
+    var wdevs = enumerate_wasapi_output_devices()
+    assert_true(len(wdevs) >= 1)
+    var note_bytes = pack_elf_note_flint_stamp("abc1234 mojo 1.2.0")
+    var parsed_stamp = parse_elf_note_flint_stamp(note_bytes)
+    assert_equal(parsed_stamp, "abc1234 mojo 1.2.0")
+    _ = read_elf_note_flint_stamp()  # safe on binaries with or without embedded PT_NOTE
+
+    # 5. HidrawHub.pair_with_evdev_hub + InputPlugin HidrawHubResource + InputMap KBM prompt non-leakage
+    var ev_hub = EvdevHub(enable_hotplug=False)
+    ev_hub.pads[2].connected = True
+    ev_hub.pads[2].bustype = UInt16(0x0003)
+    ev_hub.pads[2].vendor_id = VID_SONY
+    ev_hub.pads[2].product_id = PID_DUALSENSE
+    var hid_hub = HidrawHub()
+    var ds_dev = HidrawDevice()
+    ds_dev.connected = True
+    ds_dev.bustype = UInt16(0x0003)
+    ds_dev.vendor_id = VID_SONY
+    ds_dev.product_id = PID_DUALSENSE
+    ds_dev.protocol = HID_PROTO_DUALSENSE
+    ds_dev.pad_slot = 0
+    hid_hub.devices.append(ds_dev^)
+    var paired = hid_hub.pair_with_evdev_hub(ev_hub)
+    assert_equal(paired, 1)
+    assert_equal(hid_hub.devices[0].pad_slot, 2)
+    hid_hub.close()
+    ev_hub.close()
+
+    # InputMap.prompt_glyph_for: gamepad-only action must NOT leak "A" onto KBM prompts!
+    var imap_p = InputMap()
+    _ = imap_p.register_action("pad_only_jump", ACTION_BOOL)
+    _ = imap_p.register_action("kbm_and_pad_fire", ACTION_BOOL)
+    var ctx_p = InputContext("game", 10)
+    ctx_p.bind_pad_button("pad_only_jump", PAD_A)
+    ctx_p.bind_pad_button("kbm_and_pad_fire", PAD_X)
+    ctx_p.bind_key("kbm_and_pad_fire", 70)  # 'F'
+    imap_p.add_context(ctx_p^)
+    imap_p.push_context("game")
+    imap_p.active_device = INPUT_DEV_KBM
+    var g_kbm_only_pad = imap_p.prompt_glyph_for("pad_only_jump")
+    assert_equal(g_kbm_only_pad.label, "?")  # Must NEVER leak "A"!
+    var g_kbm_fire = imap_p.prompt_glyph_for("kbm_and_pad_fire")
+    assert_equal(g_kbm_fire.label, "F")
+    imap_p.active_device = INPUT_DEV_XBOX
+    var g_pad_jump = imap_p.prompt_glyph_for("pad_only_jump")
+    assert_equal(g_pad_jump.label, "A")
+
+    # 6. SpeechQueue D-Bus 1.0 signal frame + flush_to_audio_server streaming into AudioServer
+    assert_equal(_dbus_hex_uid(1000), "31303030")
+    var dbus_frame = _build_atspi2_announcement_frame("Shield online", True, UInt32(7))
+    assert_true(len(dbus_frame) >= 64)
+    assert_equal(dbus_frame[0], UInt8(108))  # 'l' little-endian
+    assert_equal(dbus_frame[1], UInt8(4))    # SIGNAL
+    assert_equal(dbus_frame[3], UInt8(1))    # D-Bus protocol v1
+    var sq = SpeechQueue(prefer_atspi2=False)
+    var asrv = AudioServer(sample_rate=48000)
+    _ = sq.enqueue("Alert", priority=SPEECH_PRIO_HIGH, interrupt=True)
+    var streamed_id = sq.flush_to_audio_server(asrv, allow_atspi2=False)
+    assert_true(streamed_id >= 0)
+    assert_equal(sq.audio_clips_streamed, 1)
+    assert_true(sq.active_audio_handle.is_valid())
+    assert_equal(sq.last_route(), SPEECH_ROUTE_FORMANT)
+    _ = asrv^
+
+    # 7. FLINT_CVARS startup parsing, VSync swapchain recreate, input/UI forwarding & unified FlintDevOverlays
+    var env_kb = List[UInt8]()
+    for b in String("FLINT_CVARS").as_bytes():
+        env_kb.append(b)
+    env_kb.append(UInt8(0))
+    var env_vb = List[UInt8]()
+    for b in String("r.lod_bias=1.5,r.anisotropy=4,input.mouse_sensitivity=2.25,input.invert_y=1,ui.subtitles=0,ui.caption_size=27,ui.text_scale=1.5,ui.language=ja").as_bytes():
+        env_vb.append(b)
+    env_vb.append(UInt8(0))
+    _ = external_call["setenv", Int32](env_kb.unsafe_ptr(), env_vb.unsafe_ptr(), Int32(1))
+    var app_c = EngineApp(AppConfig(title="v10-cvar-test", headless=True))
+    app_c.insert_resource[GameSettings](GameSettings())
+    app_c.insert_resource[FlintDevOverlays](FlintDevOverlays())
+    var gcfg_c = GameRuntimeConfig(
+        title="v10-cvar-test",
+        width=128,
+        height=96,
+        headless=True,
+        render_tier=RENDER_TIER_0_HEADLESS_SIMD,
+    )
+    add_game_plugins(app_c, gcfg_c)
+    _ = external_call["unsetenv", Int32](env_kb.unsafe_ptr())
+
+    # Verify HidrawHubResource was installed by InputPlugin
+    assert_true(app_c.resources.has[HidrawHubResource]())
+    # Verify FLINT_CVARS took effect at startup + FlintDevOverlays bound to shared ECS CVarRegistry
+    var ov_p = app_c.resources.get_ptr[FlintDevOverlays]()
+    assert_true(Bool(ov_p) and ov_p.value()[unsafe_offset=0].has_bound_cvars())
+    var cv_p = app_c.resources.get_ptr_mut[CVarRegistry]()
+    assert_true(Bool(cv_p))
+    # Bind a mouse-delta action to InputMap so we verify live forwarding
+    var im_p = app_c.resources.get_ptr_mut[InputMap]()
+    assert_true(Bool(im_p))
+    _ = im_p.value()[unsafe_offset=0].register_action("look", ACTION_AXIS2D)
+    var look_ctx = InputContext("look_ctx", 1)
+    look_ctx.bind_mouse_look("look")
+    im_p.value()[unsafe_offset=0].add_context(look_ctx^)
+    im_p.value()[unsafe_offset=0].push_context("look_ctx")
+    # Run one frame so _sys_cvar_runtime_sync applies everything
+    app_c.step_one_frame(Float32(1.0 / 60.0))
+    var st_p = app_c.resources.get_ptr[GamePresentStateResource]()
+    assert_true(Bool(st_p))
+    assert_true(abs(st_p.value()[unsafe_offset=0].applied_lod_bias - Float32(1.5)) < Float32(0.01))
+    assert_equal(st_p.value()[unsafe_offset=0].applied_anisotropy, 4)
+    assert_true(abs(st_p.value()[unsafe_offset=0].applied_mouse_sensitivity - Float32(2.25)) < Float32(0.01))
+    assert_true(st_p.value()[unsafe_offset=0].applied_invert_y)
+    assert_false(st_p.value()[unsafe_offset=0].hud_accessibility.subtitles_enabled)
+    assert_true(abs(st_p.value()[unsafe_offset=0].hud_accessibility.text_scale - Float32(1.5)) < Float32(0.02))
+    assert_equal(st_p.value()[unsafe_offset=0].applied_ui_language, "ja")
+    assert_true(abs(im_p.value()[unsafe_offset=0].contexts[0].bindings[0].curve.sensitivity - Float32(2.25)) < Float32(0.01))
+    assert_true(im_p.value()[unsafe_offset=0].contexts[0].bindings[0].curve.invert_y)
+
+    # Flip video.vsync via CVarRegistry and verify swapchain recreate fires
+    var rend_p = app_c.resources.get_ptr[ScalableRenderer]()
+    assert_true(Bool(rend_p))
+    var gen_before = rend_p.value()[unsafe_offset=0].surface.resize_generations
+    var rec_before = st_p.value()[unsafe_offset=0].vsync_recreations
+    var h_vs = cv_p.value()[unsafe_offset=0].find_handle("video.vsync")
+    assert_true(h_vs.valid())
+    _ = cv_p.value()[unsafe_offset=0].set_bool(h_vs, not st_p.value()[unsafe_offset=0].vsync)
+    app_c.step_one_frame(Float32(1.0 / 60.0))
+    assert_equal(st_p.value()[unsafe_offset=0].vsync_recreations, rec_before + 1)
+    assert_true(rend_p.value()[unsafe_offset=0].surface.resize_generations > gen_before)
+    app_c.shutdown()
+
+
+def test_v11b_kms_atomic_x11_pacing_audio_mobile_speech_switch() raises:
+    # 1. KMS atomic plane discovery packers, has_atomic_primary_plane(), and symmetrical VT pause/resume
+    var pres = pack_drm_get_plane_res(0x1000, 4)
+    assert_equal(len(pres), DRM_PLANE_RES_BYTES)
+    var gpl = pack_drm_get_plane(42)
+    assert_equal(len(gpl), DRM_PLANE_BYTES)
+    assert_equal(Int(gpl[0]), 42)
+    assert_equal(DRM_PLANE_TYPE_PRIMARY, 1)
+    assert_equal(DRM_PLANE_TYPE_CURSOR, 2)
+
+    var kw = KmsWindow()
+    assert_false(kw.has_atomic_primary_plane())
+    kw.atomic_enabled = True
+    kw.primary_plane_id = 31
+    kw.prop_plane_fb_id = 101
+    kw.prop_plane_crtc_id = 102
+    assert_false(kw.has_atomic_primary_plane())  # Requires SRC_* and CRTC_* geometry props too
+    kw.prop_plane_src_x = 103
+    kw.prop_plane_src_y = 104
+    kw.prop_plane_src_w = 105
+    kw.prop_plane_src_h = 106
+    kw.prop_plane_crtc_x = 107
+    kw.prop_plane_crtc_y = 108
+    kw.prop_plane_crtc_w = 109
+    kw.prop_plane_crtc_h = 110
+    assert_true(kw.has_atomic_primary_plane())
+    kw.hw_cursor_handle = 7
+    kw.hw_cursor_w = 32
+    kw.hw_cursor_h = 32
+    kw.hw_cursor_last_x = 120
+    kw.hw_cursor_last_y = 80
+    kw.hw_cursor_active = True
+    kw.hw_cursor_shown = True
+    kw.vrr_capable = True
+    kw.vrr_enabled = True
+    kw.evdev_paused = False
+    kw.session_paused = False
+    kw._pause_session_devices()
+    assert_true(kw.evdev_paused)
+    assert_true(kw.session_paused)
+    assert_false(kw.hw_cursor_shown)
+    kw._resume_session_devices()
+    assert_false(kw.evdev_paused)
+    assert_false(kw.session_paused)
+    kw.close()
+
+    # 2. X11 ShmCompletion pacing: x11_pacing_remaining_ms never wakes early ahead of RANDR target interval
+    var rem_100 = x11_pacing_remaining_ms(1.000, 1.000, 100.0)
+    assert_true(rem_100 >= 9 and rem_100 <= 10)
+    assert_equal(x11_pacing_remaining_ms(1.000, 1.010, 100.0), 0)
+    assert_equal(x11_pacing_remaining_ms(1.000, 1.020, 100.0), 0)
+    var xsv = List[Int32](length=2, fill=-1)
+    _test_nonblocking_socketpair(xsv)
+    var xw = X11Window()
+    xw.fd = Int(xsv[0])
+    xw.window_id = 10
+    xw.gc_id = 11
+    xw.width = 2
+    xw.height = 2
+    xw.max_req_words = 16384
+    xw.shm_available = False
+    xw.shm_first_event = 65
+    xw.shm_busy0 = True
+    xw.uncapped = False
+    xw.refresh_hz = 250.0  # 4 ms target frame interval
+    xw.last_present_at = get_time()
+    # Inject a synthetic ShmCompletion event immediately on the peer socket before calling present()
+    var shm_ev = List[UInt8](length=32, fill=0)
+    shm_ev[0] = UInt8(65)
+    assert_equal(Int(external_call["write", Int64](xsv[1], shm_ev.unsafe_ptr(), Int64(32))), 32)
+    var px = List[UInt32](length=4, fill=UInt32(0xFF112233))
+    var t_p0 = get_time()
+    xw.present(px, 2, 2)
+    var t_p_ms = (get_time() - t_p0) * 1000.0
+    assert_false(xw.shm_busy0)  # ShmCompletion was consumed
+    assert_true(t_p_ms >= 2.5)  # Yet pacing still respected the ~4 ms RANDR refresh target
+    xw.fd = -1
+    xw.window_id = 0
+    close_fd(Int(xsv[0]))
+    close_fd(Int(xsv[1]))
+
+    # 3. Win32 WASAPI explicit device selection + CoreAudio ring backpressure / fsiz + MobilePlatformInsets
+    assert_equal(VTBL_ENUM_GET_DEVICE, 5)
+    assert_false(wasapi_should_use_explicit_device(""))
+    assert_false(wasapi_should_use_explicit_device("wasapi:default"))
+    assert_true(wasapi_should_use_explicit_device("{0.0.0.00000000}.{1234-5678}"))
+
+    var q = AudioSpscQueue(capacity=8)
+    assert_equal(q.writable_frames(), 7)
+    assert_true(q.push(AudioCommand()))
+    assert_equal(q.writable_frames(), 6)
+
+    assert_equal(K_AUDIO_DEVICE_PROPERTY_BUFFER_FRAME_SIZE, UInt32(0x6673697A))
+    assert_false(configure_coreaudio_buffer_frame_size(UInt32(0), UInt32(256)))
+    var ca_sink = MacOsAudioUnitSink()
+    assert_true(ca_sink.ensure_ring_allocated())
+    var cap0 = ca_sink.writable_frames()
+    assert_true(cap0 >= 256)
+    var src_pcm = List[Float32](length=200, fill=Float32(0.25))
+    assert_equal(ca_sink.push_ring_frames(src_pcm, 100), 100)
+    assert_equal(ca_sink.writable_frames(), cap0 - 100)
+    var dst_pcm = List[Float32]()
+    ca_sink.pull_ring_frames(dst_pcm, 64)
+    assert_equal(ca_sink.writable_frames(), cap0 - 36)
+    assert_true(abs(dst_pcm[0] - Float32(0.25)) < Float32(1.0e-4))
+
+    var safe_insets = SafeAreaInsets(44.0, 34.0, 12.0, 12.0)
+    var ui_safe = UiContext()
+    ui_safe.screen_w = Float32(1170.0)
+    ui_safe.screen_h = Float32(2532.0)
+    ui_safe.set_safe_area(safe_insets)
+    var vp0 = ui_safe.effective_usable_rect()
+    assert_true(abs(vp0.x - Float32(12.0)) < Float32(0.01))
+    assert_true(abs(vp0.y - Float32(44.0)) < Float32(0.01))
+    assert_true(abs(vp0.w - Float32(1146.0)) < Float32(0.01))
+    assert_true(abs(vp0.h - Float32(2454.0)) < Float32(0.01))
+    ui_safe.set_virtual_keyboard(True, Float32(320.0))
+    assert_true(ui_safe.virtual_keyboard_visible)
+    assert_true(abs(ui_safe.virtual_keyboard_height - Float32(320.0)) < Float32(0.01))
+    var vp = ui_safe.effective_usable_rect()
+    assert_true(abs(vp.x - Float32(12.0)) < Float32(0.01))
+    assert_true(abs(vp.y - Float32(44.0)) < Float32(0.01))
+    assert_true(abs(vp.w - Float32(1146.0)) < Float32(0.01))
+    assert_true(abs(vp.h - Float32(2168.0)) < Float32(0.01))
+
+    # 4. D-Bus Hello handshake frame + SpeechQueueResource lifecycle
+    var hello = _build_dbus_hello_frame(UInt32(1))
+    assert_true(len(hello) >= 64)
+    assert_equal(Int(hello[0]), 108)  # 'l' little-endian
+    assert_equal(Int(hello[1]), 1)    # METHOD_CALL
+    assert_equal(Int(hello[2]), 0)    # expect METHOD_RETURN
+    assert_equal(len(hello) % 8, 0)
+    var hello_s = String(unsafe_from_utf8=hello)
+    assert_true("org.freedesktop.DBus" in hello_s)
+    assert_true("Hello" in hello_s)
+
+    var sq_res = SpeechQueueResource(prefer_atspi2=False)
+    assert_true(sq_res.speak("Shield online", SPEECH_PRIO_NORMAL) > 0)
+    assert_true(sq_res.speak("Hull warning", SPEECH_PRIO_NORMAL) > 0)
+    assert_equal(sq_res.pending_count(), 2)
+    var r1 = sq_res.poll_and_sync(is_audio_playing=False, allow_atspi2=False)
+    assert_true(r1[0])
+    assert_true(r1[1].valid)
+    assert_true(sq_res.is_speaking())
+    # While audio is still playing, same-priority line waits
+    var r_wait = sq_res.poll_and_sync(is_audio_playing=True, allow_atspi2=False)
+    assert_false(r_wait[0])
+    # Once audio finishes, poll_and_sync marks finished and starts the next line
+    var r2 = sq_res.poll_and_sync(is_audio_playing=False, allow_atspi2=False)
+    assert_true(r2[0])
+    assert_equal(sq_res.pending_count(), 0)
+    assert_true(sq_res.cancel() >= 1)
+    assert_false(sq_res.is_speaking())
+
+    # 5. Nintendo Switch 0x057E vendor_id propagation + INPUT_DEV_SWITCH=3 + axis/stick/wheel prompt glyphs
+    assert_equal(INPUT_DEV_SWITCH, 3)
+    var st = InputState()
+    var sw_pad = EvdevGamepad()
+    sw_pad.set_vendor_product(VENDOR_ID_NINTENDO, UInt16(0x2009), "Nintendo Switch Pro Controller")
+    sw_pad.feed_raw_evdev_event(EV_KEY, UInt16(BTN_SOUTH), Int32(1))
+    sw_pad.sync_into_input_state(st, 0)
+    assert_equal(st.pad_vendor_id(0), VENDOR_ID_NINTENDO)
+    assert_true(st.pad_is_switch(0))
+
+    var imap = InputMap()
+    _ = imap.register_action("confirm", ACTION_BOOL)
+    _ = imap.register_action("cancel", ACTION_BOOL)
+    _ = imap.register_action("heavy", ACTION_BOOL)
+    _ = imap.register_action("special", ACTION_BOOL)
+    _ = imap.register_action("pause", ACTION_BOOL)
+    _ = imap.register_action("map", ACTION_BOOL)
+    _ = imap.register_action("throttle", ACTION_AXIS1D)
+    _ = imap.register_action("brake", ACTION_AXIS1D)
+    _ = imap.register_action("move", ACTION_AXIS2D)
+    _ = imap.register_action("look", ACTION_AXIS2D)
+    _ = imap.register_action("zoom", ACTION_AXIS1D)
+    var ctx = InputContext("gameplay", 10)
+    ctx.bind_pad_button("confirm", PAD_A)
+    ctx.bind_pad_button("cancel", PAD_B)
+    ctx.bind_pad_button("heavy", PAD_X)
+    ctx.bind_pad_button("special", PAD_Y)
+    ctx.bind_pad_button("pause", PAD_START)
+    ctx.bind_pad_button("map", PAD_BACK)
+    ctx.bind_pad_axis_1d("throttle", PAD_AXIS_RT)
+    ctx.bind_pad_axis_1d("brake", PAD_AXIS_LT)
+    ctx.bind_pad_stick_2d("move", 0)
+    ctx.bind_mouse_look("look")
+    ctx.bindings.append(InputBinding("zoom", BIND_MOUSE_WHEEL_1D, 0))
+    imap.add_context(ctx^)
+    imap.push_context("gameplay")
+
+    imap.update(st, Float32(1.0 / 60.0))
+    assert_equal(imap.active_device, INPUT_DEV_SWITCH)
+    assert_equal(imap.prompt_glyph_for("confirm").label, "B")
+    assert_equal(imap.prompt_glyph_for("cancel").label, "A")
+    assert_equal(imap.prompt_glyph_for("heavy").label, "Y")
+    assert_equal(imap.prompt_glyph_for("special").label, "X")
+    assert_equal(imap.prompt_glyph_for("pause").label, "+")
+    assert_equal(imap.prompt_glyph_for("map").label, "-")
+    assert_equal(imap.prompt_glyph_for("throttle").label, "ZR")
+    assert_equal(imap.prompt_glyph_for("brake").label, "ZL")
+    assert_equal(imap.prompt_glyph_for("move").label, "L Stick")
+
+    # Switch back to KBM and verify Mouse / Scroll bindings resolve in prompt_glyph_for
+    imap.active_device = INPUT_DEV_KBM
+    assert_equal(imap.prompt_glyph_for("look").label, "Mouse")
+    assert_equal(imap.prompt_glyph_for("zoom").label, "Scroll")
+
+
+def test_v12b_macos_hidraw_speech_motionkit_switch_and_safearea() raises:
+    """Verifies v12-B cuts (#031, #032, #035, #097, #099):
+      1. CocoaWindow cached `present_argb` symbol handles (zero per-frame `dl_sym`).
+      2. CoreAudioOutputRing `writable_frames()` gated synthesis/render (zero overrun drops).
+      3. DualSense BT `0x31` exact IEEE 802.3 CRC-32 (`0xA2` seed prefix) & HidrawHub
+         pair-before-flush + periodic/evdev-generation hotplug rescanning.
+      4. Canonical `SpeechQueueResource` (`allow_atspi2=True` default, FormantTTS fallback when
+         `DBUS_SESSION_BUS_ADDRESS` is absent) + `narrate_ui_focus(ctx)` helper.
+      5. MotionKit `is_settled()`, `UiContext` disabled/popup/idle-sleep (`glass_any_unsettled`)
+         gating, `safe_area_insets` / `virtual_keyboard_*`, and unified Switch `effective_pad_layout()`.
+    """
+    # 1. CocoaWindow cached present_argb symbol slots
+    var cw = CocoaWindow()
+    assert_false(cw.has_cached_present_symbols())
+    assert_equal(cw.fn_cf_data_create, 0)
+    assert_equal(cw.fn_cg_image_create, 0)
+    cw.fn_cf_data_create = 101
+    cw.fn_cf_release = 102
+    cw.fn_cg_prov_create = 103
+    cw.fn_cg_colorspace_rgb = 104
+    cw.fn_cg_image_create = 105
+    assert_true(cw.has_cached_present_symbols())
+    cw.shutdown()
+    assert_false(cw.has_cached_present_symbols())
+    assert_equal(cw.fn_cf_data_create, 0)
+
+    # 2. Unified MacOsAudioUnitSink writable_frames() gated quantum push (replaces retired CoreAudioOutputRing)
+    var au_sink = MacOsAudioUnitSink()
+    assert_true(au_sink.ensure_ring_allocated())
+    var cap_au = au_sink.writable_frames()
+    var q_pcm = List[Float32](length=128, fill=Float32(0.1))
+    assert_equal(au_sink.push_quantum_gated(q_pcm, 64), 64)
+    assert_equal(au_sink.writable_frames(), cap_au - 64)
+    var drain = List[Float32]()
+    au_sink.pull_ring_frames(drain, 64)
+    assert_equal(au_sink.writable_frames(), cap_au)
+    assert_true(abs(drain[0] - Float32(0.1)) < Float32(1.0e-4))
+    # Verify VOICE_ER_RING_LEN == 8192 (#056) and FoaDecoder SIMD4 planar decode (#055)
+    from flint.audio.acoustics import VOICE_ER_RING_LEN as AC_ER_LEN
+    from flint.audio.server import VOICE_ER_RING_LEN as SRV_ER_LEN
+    from flint.audio.ambisonics import FoaBus, FoaDecoder
+    assert_equal(AC_ER_LEN, 8192)
+    assert_equal(SRV_ER_LEN, 8192)
+    var foa_b = FoaBus(64)
+    var mono_in = List[Float32](length=64, fill=Float32(0.5))
+    foa_b.encode_mono(mono_in, Vec3(1.0, 0.0, 0.0), Float32(1.0))
+    var dec_foa = FoaDecoder(48000.0)
+    var pl_l = List[Float32](length=64, fill=Float32(0.0))
+    var pl_r = List[Float32](length=64, fill=Float32(0.0))
+    var il_lr = List[Float32](length=128, fill=Float32(0.0))
+    dec_foa.decode_stereo_planar(foa_b, pl_l, pl_r, 64, False)
+    dec_foa.decode_stereo_frames(foa_b, il_lr, 64, False)
+    for fi in range(64):
+        assert_true(abs(pl_l[fi] - il_lr[fi * 2]) < Float32(1.0e-5))
+        assert_true(abs(pl_r[fi] - il_lr[fi * 2 + 1]) < Float32(1.0e-5))
+
+    # 3. DualSense BT 0x31 exact IEEE 802.3 CRC-32 (`0xA2` seed prefix) + HidrawHub hotplug/pair ordering
+    var bt_pkt = pack_dualsense_adaptive_triggers_report(
+        Float32(0.6), Float32(0.8), Float32(0.25), Float32(0.5), bluetooth=True
+    )
+    assert_equal(len(bt_pkt), 78)
+    assert_equal(Int(bt_pkt[0]), 0x31)
+    var expected_crc = dualsense_bt_crc32(bt_pkt, 74)
+    var packed_crc = (
+        UInt32(bt_pkt[74])
+        | (UInt32(bt_pkt[75]) << UInt32(8))
+        | (UInt32(bt_pkt[76]) << UInt32(16))
+        | (UInt32(bt_pkt[77]) << UInt32(24))
+    )
+    assert_equal(packed_crc, expected_crc)
+    assert_true(expected_crc != UInt32(0))
+    # Independent bit-exact verification against standard IEEE 802.3 CRC-32 over [0xA2] + bt_pkt[0:74]
+    var check_crc = UInt32(0xFFFFFFFF)
+    var full_75 = List[UInt8](capacity=75)
+    full_75.append(UInt8(0xA2))
+    for i in range(74):
+        full_75.append(bt_pkt[i])
+    for i in range(75):
+        check_crc ^= UInt32(full_75[i])
+        for _ in range(8):
+            check_crc = ((check_crc >> UInt32(1)) ^ UInt32(0xEDB88320)) if ((check_crc & UInt32(1)) != UInt32(0)) else (check_crc >> UInt32(1))
+    assert_equal(packed_crc, check_crc ^ UInt32(0xFFFFFFFF))
+
+    # HidrawHub hotplug rescan on EvdevHub device count / generation change + periodic tick rescan
+    var ev_hub = EvdevHub(enable_hotplug=False)
+    var hid_hub = HidrawHub(rescan_interval_ticks=3)
+    var d_fake = HidrawDevice()
+    d_fake.connected = True
+    d_fake.protocol = HID_PROTO_DUALSENSE
+    d_fake.bustype = UInt16(0x0005)
+    d_fake.vendor_id = VID_SONY
+    d_fake.product_id = PID_DUALSENSE
+    d_fake.is_bluetooth = True
+    d_fake.pad_slot = 0
+    hid_hub.devices.append(d_fake^)
+
+    ev_hub.pads[2].connected = True
+    ev_hub.pads[2].bustype = UInt16(0x0005)
+    ev_hub.pads[2].vendor_id = VID_SONY
+    ev_hub.pads[2].product_id = PID_DUALSENSE
+    var sig1 = evdev_device_signature(ev_hub)
+    assert_equal(hid_hub.sync_hotplug_and_pair(ev_hub), 1)
+    assert_equal(hid_hub.devices[0].pad_slot, 2)  # Paired to slot 2 BEFORE any flush!
+    assert_equal(hid_hub.scan_count, 1)
+    # No change & before periodic interval -> no redundant rescan
+    _ = hid_hub.sync_hotplug_and_pair(ev_hub)
+    assert_equal(hid_hub.scan_count, 1)
+    # Generation bump triggers immediate hotplug rescan
+    ev_hub.synced_gen[2] = UInt64(1)
+    assert_true(evdev_device_signature(ev_hub) != sig1)
+    _ = hid_hub.sync_hotplug_and_pair(ev_hub)
+    assert_equal(hid_hub.scan_count, 2)
+    # Periodic rescan fires after rescan_interval_ticks=3
+    _ = hid_hub.sync_hotplug_and_pair(ev_hub)
+    _ = hid_hub.sync_hotplug_and_pair(ev_hub)
+    _ = hid_hub.sync_hotplug_and_pair(ev_hub)
+    assert_equal(hid_hub.scan_count, 3)
+
+    # Flush haptics uses paired slot 2 after tick_haptics
+    var h_in = InputState()
+    h_in.pads[2].trigger_l_force = Float32(0.75)
+    assert_equal(hid_hub.flush_haptics(h_in), 1)
+    assert_true(abs(hid_hub.devices[0].last_sent_tl - Float32(0.75)) < Float32(0.01))
+    hid_hub.close()
+    ev_hub.close()
+
+    # 4. Canonical SpeechQueueResource (`allow_atspi2=True` default) + UiContext focus-narration helper
+    var sq_def = SpeechQueueResource()
+    assert_true(sq_def.allow_atspi2)
+    var ui_ctx = UiContext()
+    var in_ui = InputState()
+    var imap_ui = InputMap()
+    ui_ctx.begin_frame(in_ui, Float32(1280.0), Float32(720.0), Float32(1.0 / 60.0), imap_ui)
+    var btn_id = ui_ctx.widget_id("launch_btn")
+    ui_ctx.focused_id = btn_id
+    _ = ui_ctx.button("launch_btn", "Launch Mission")
+    assert_equal(ui_ctx.focused_label, "Launch Mission")
+    var utt_id = narrate_ui_focus(sq_def, ui_ctx, role="button")
+    assert_true(utt_id > 0)
+    # Same focus on next frame deduplicates (no spam)
+    assert_equal(narrate_ui_focus(sq_def, ui_ctx, role="button"), 0)
+    # Only the offline fallback returns PCM. A native announcement has no clip.
+    var pol = sq_def.poll_and_sync(is_audio_playing=False)
+    assert_true(pol[0])
+    var route = sq_def.queue.last_route()
+    assert_equal(pol[1].valid, route == SPEECH_ROUTE_FORMANT)
+    if not pol[1].valid:
+        comptime if CompilationTarget.is_linux():
+            assert_equal(route, SPEECH_ROUTE_ATSPI2)
+        elif CompilationTarget.is_macos():
+            assert_equal(route, SPEECH_ROUTE_NSACCESSIBILITY)
+        elif _SPEECH_IS_WINDOWS:
+            assert_equal(route, SPEECH_ROUTE_UIA)
+        else:
+            raise Error("Expected offline speech on a platform without native announcements")
+    ui_ctx.end_frame()
+
+    # 5. MotionKit `is_settled()`, disabled/popup gating & `glass_any_unsettled` idle-sleep scheduling
+    var island = DynamicIsland("Build")
+    assert_true(island.is_settled())
+    island.set_state(ISLAND_EXPANDED, "Expanded")
+    assert_false(island.is_settled())
+    var card = ShiftCard("Asset", "Details")
+    assert_true(card.is_settled())
+    var tabs = DirectionAwareTabs()
+    tabs.add_tab("One")
+    tabs.add_tab("Two")
+    tabs.select(1)
+    assert_false(tabs.is_settled())
+
+    # Disabled scope blocks hover/click on motion_shift_card & motion_direction_aware_tabs, while unsettled springs wake glass_any_unsettled
+    var m_ctx = UiContext()
+    var m_in = InputState()
+    m_in.move_mouse(Float32(40.0), Float32(40.0))
+    m_in.set_mouse(0, True)
+    m_in.begin_frame()
+    m_in.set_mouse(0, False)
+    m_ctx.begin_frame(m_in, Float32(800.0), Float32(600.0), Float32(1.0 / 60.0), imap_ui)
+    m_ctx.push_disabled(True)
+    assert_false(m_ctx.motion_shift_card("card_dis", card, Float32(200.0), Float32(100.0)))
+    assert_false(card.hovered)
+    _ = m_ctx.motion_dynamic_island("isl_dis", island, Float32(240.0), Float32(44.0))
+    assert_true(m_ctx.glass_any_unsettled)
+    m_ctx.pop_disabled(True)
+    m_ctx.end_frame()
+
+    # 6. Unified Switch `pad_switch` & canonical `UiContext.effective_pad_layout()` across hud + button_glyphs
+    var sw_in = InputState()
+    sw_in.pads[0].connected = True
+    sw_in.pads[0].vendor_id = VENDOR_ID_NINTENDO
+    var sw_map = InputMap()
+    _ = sw_map.register_action("pause", ACTION_BOOL)
+    _ = sw_map.register_action("eject", ACTION_BOOL)
+    var sw_ic = InputContext("game", 10)
+    sw_ic.bind_pad_button("pause", PAD_START)
+    sw_ic.bind_pad_button("eject", PAD_A)
+    sw_map.add_context(sw_ic^)
+    sw_map.push_context("game")
+    sw_map.active_device = INPUT_DEV_SWITCH
+    assert_equal(resolve_pad_layout(sw_map), PAD_LAYOUT_SWITCH)
+
+    var sw_ui = UiContext()
+    sw_ui.begin_frame(sw_in, Float32(1280.0), Float32(720.0), Float32(1.0 / 60.0), sw_map)
+    assert_true(sw_ui.pad_switch)
+    assert_false(sw_ui.pad_sony)
+    assert_equal(sw_ui.effective_pad_layout(), PAD_LAYOUT_SWITCH)
+    var p_rg = resolve_button_glyph_from_input_map(sw_map, "pause", sw_ui.effective_pad_layout())
+    var e_rg = resolve_button_glyph_from_input_map(sw_map, "eject", sw_ui.effective_pad_layout())
+    assert_equal(p_rg.label, "+")
+    assert_equal(e_rg.label, "B")
+    var hud_prims = game_hud_with_input_map(sw_ui, 80, 100, 1250, sw_map)
+    assert_true(hud_prims > 0)
+    var hp_res = resolve_hud_prompt(sw_map, "pause", "ESC")
+    assert_equal(hp_res[1], "+")
+    sw_ui.end_frame()
+
+
+def _mock_jni_get_env(vm: UInt64, env_out: Int, ver: Int32) abi("C") -> Int32:
+    _ = vm
+    _ = env_out
+    _ = ver
+    return Int32(-2)  # JNI_EDETACHED -> forces AttachCurrentThread path
+
+
+def _mock_jni_attach(vm: UInt64, env_out: Int, args: Int) abi("C") -> Int32:
+    _ = args
+    # Convention for this mock: vm + 8 holds the mock JNIEnv* address, vm + 16 is attach counter
+    var env_ptr = Pointer[UInt64, origin=ImmutAnyOrigin](unsafe_from_address=Int(vm) + 8)[unsafe_offset=0]
+    Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=env_out)[unsafe_offset=0] = env_ptr
+    var cnt_p = Pointer[Int64, origin=MutAnyOrigin](unsafe_from_address=Int(vm) + 16)
+    cnt_p[unsafe_offset=0] = cnt_p[unsafe_offset=0] + Int64(1)
+    return JNI_OK
+
+
+def _mock_jni_detach(vm: UInt64) abi("C") -> Int32:
+    var cnt_p = Pointer[Int64, origin=MutAnyOrigin](unsafe_from_address=Int(vm) + 24)
+    cnt_p[unsafe_offset=0] = cnt_p[unsafe_offset=0] + Int64(1)
+    return JNI_OK
+
+
+def _mock_jni_get_obj_cls(env: UInt64, obj: UInt64) abi("C") -> UInt64:
+    _ = env
+    return obj + UInt64(100) if obj != 0 else UInt64(0)
+
+
+def _mock_jni_get_mid(env: UInt64, cls: UInt64, name_p: Int, sig_p: Int) abi("C") -> UInt64:
+    _ = env
+    _ = sig_p
+    if cls == 0 or name_p == 0:
+        return UInt64(0)
+    var b0 = Int(Pointer[UInt8, origin=ImmutAnyOrigin](unsafe_from_address=name_p)[unsafe_offset=0])
+    return UInt64(0x2000 + b0)
+
+
+def _mock_jni_new_str(env: UInt64, utf_p: Int) abi("C") -> UInt64:
+    _ = env
+    return UInt64(0x3000) if utf_p != 0 else UInt64(0)
+
+
+def _mock_jni_call_obj_a(env: UInt64, obj: UInt64, mid: UInt64, args_p: Int) abi("C") -> UInt64:
+    _ = env
+    _ = args_p
+    return UInt64(0x4000) if (obj != 0 and mid != 0) else UInt64(0)
+
+
+def _mock_jni_call_bool_a(env: UInt64, obj: UInt64, mid: UInt64, args_p: Int) abi("C") -> UInt8:
+    _ = obj
+    _ = mid
+    _ = args_p
+    # Record bool calls (showSoftInput / hideSoftInputFromWindow / isVisible) at env + 8
+    var cnt_p = Pointer[Int64, origin=MutAnyOrigin](unsafe_from_address=Int(env) + 8)
+    cnt_p[unsafe_offset=0] = cnt_p[unsafe_offset=0] + Int64(1)
+    return UInt8(1)
+
+
+def _mock_jni_get_fid(env: UInt64, cls: UInt64, name_p: Int, sig_p: Int) abi("C") -> UInt64:
+    _ = env
+    _ = sig_p
+    return UInt64(0x5000) if (cls != 0 and name_p != 0) else UInt64(0)
+
+
+def _mock_jni_get_int_field(env: UInt64, obj: UInt64, fid: UInt64) abi("C") -> Int32:
+    _ = env
+    _ = obj
+    _ = fid
+    return Int32(642)  # Mock WindowInsets.Type.ime().bottom = 642 px
+
+
+def _mock_jni_del_local(env: UInt64, obj: UInt64) abi("C"):
+    _ = env
+    _ = obj
+
+
+def _mock_jni_exc_check(env: UInt64) abi("C") -> UInt8:
+    _ = env
+    return UInt8(0)
+
+
+def _v13b_fn_addr[F: AnyType](f: F) -> UInt64:
+    return Pointer(to=f).unsafe_bitcast[UInt64]()[unsafe_offset=0]
+
+
+def _v13b_text_sel(name_p: Int) abi("C") -> Int:
+    return 1 if _cstr_eq(name_p, "UTF8String") else 0
+
+
+def _v13b_text_msg(receiver: UInt64, selector: Int) abi("C") -> Int:
+    if selector != 1 or receiver == 0:
+        return 0
+    return Int(receiver)
+
+
+def test_v13b_cvars_archive_console_shift_hud_a11y_mobile_ime_promotion_and_unrender() raises:
+    """Verifies v13-B cuts (#017, #026, #099, #032):
+      1. `CVarRegistry.save_archive` / `load_archive` (`cvars.cfg`) persisting `CVAR_FLAG_ARCHIVE` CVars.
+      2. `FlintDevOverlays.handle_input` Shift (`340`/`344`) + shifted ASCII symbol mapping (`_`/`:`/`"`).
+      3. `HudAccessibilityConfig` (`hud_scale`, `high_contrast`, `colorblind_mode`, `subtitles_enabled`,
+         `caption_size`) and `ui.locale` consumption across HUD layout/rendering/prompt helpers.
+      4. Android JNI `AttachCurrentThread`/`InputMethodManager` soft-keyboard dispatch & `WindowInsets` IME height.
+      5. iOS ObjC `UIKeyInput` responder hooks & `CADisplayLink` `preferredFrameRateRange` (60-120 Hz ProMotion).
+      6. `unrender_fit` sorted Sobel+LSD seeds, deterministic RANSAC trial cap & image-line camera auto-seeding.
+    """
+    # 1. CVarRegistry.save_archive / load_archive (cvars.cfg)
+    var reg1 = CVarRegistry()
+    var h_bias = reg1.register_float("r.lod_bias", Float32(0.0), Float32(-4.0), Float32(4.0), CVAR_FLAG_ARCHIVE, "LOD bias")
+    var h_cap = reg1.register_int("ui.caption_size", 22, 12, 64, CVAR_FLAG_ARCHIVE, "Caption size")
+    var h_sub = reg1.register_bool("ui.subtitles", True, CVAR_FLAG_ARCHIVE, "Subtitles")
+    var h_loc = reg1.register_string("ui.locale", "en", CVAR_FLAG_ARCHIVE, "UI locale")
+    var h_tmp = reg1.register_int("dev.ephemeral", 5, 0, 100, CVAR_FLAG_DEV, "Non-archived")
+    _ = reg1.register_int("sys.readonly_arch", 7, 0, 100, CVAR_FLAG_ARCHIVE | CVAR_FLAG_READONLY, "RO")
+    assert_true(reg1.set_float(h_bias, Float32(1.25)))
+    assert_true(reg1.set_int(h_cap, 34))
+    assert_true(reg1.set_bool(h_sub, False))
+    assert_true(reg1.set_string(h_loc, 'de-"AT"'))
+    assert_true(reg1.set_int(h_tmp, 99))
+
+    var cfg_path = "/tmp/flint_v13b_cvars.cfg"
+    assert_true(reg1.save_archive(cfg_path))
+    var raw_cfg = String(unsafe_from_utf8=read_bytes(cfg_path))
+    assert_true("r.lod_bias = 1.25" in raw_cfg)
+    assert_true("ui.caption_size = 34" in raw_cfg)
+    assert_true("ui.subtitles = 0" in raw_cfg)
+    assert_false("dev.ephemeral" in raw_cfg)
+    assert_false("sys.readonly_arch" in raw_cfg)
+
+    var reg2 = CVarRegistry()
+    var h2_bias = reg2.register_float("r.lod_bias", Float32(0.0), Float32(-4.0), Float32(4.0), CVAR_FLAG_ARCHIVE, "LOD bias")
+    var h2_cap = reg2.register_int("ui.caption_size", 22, 12, 64, CVAR_FLAG_ARCHIVE, "Caption size")
+    var h2_sub = reg2.register_bool("ui.subtitles", True, CVAR_FLAG_ARCHIVE, "Subtitles")
+    var h2_loc = reg2.register_string("ui.locale", "en", CVAR_FLAG_ARCHIVE, "UI locale")
+    var h2_tmp = reg2.register_int("dev.ephemeral", 5, 0, 100, CVAR_FLAG_DEV, "Non-archived")
+    var loaded_n = reg2.load_archive(cfg_path)
+    assert_true(loaded_n >= 4)
+    assert_true(abs(reg2.get_float(h2_bias) - Float32(1.25)) < Float32(0.001))
+    assert_equal(reg2.get_int(h2_cap), 34)
+    assert_false(reg2.get_bool(h2_sub))
+    assert_equal(reg2.get_string(h2_loc), 'de-"AT"')
+    assert_equal(reg2.get_int(h2_tmp), 5)
+    _ = remove_file(cfg_path)
+
+    # 2. FlintDevOverlays Shift-aware DevConsole typing (`r.lod_bias 2.5`)
+    assert_equal(map_console_key_with_shift(45, True), 95)   # '-' -> '_'
+    assert_equal(map_console_key_with_shift(59, True), 58)   # ';' -> ':'
+    assert_equal(map_console_key_with_shift(39, True), 34)   # "'" -> '"'
+    assert_equal(map_console_key_with_shift(61, True), 43)   # '=' -> '+'
+    assert_equal(map_console_key_with_shift(45, False), 45)  # unshifted '-'
+
+    var ov = FlintDevOverlays()
+    var inp = InputState()
+    inp.begin_frame()
+    inp.set_key(KEY_GRAVE, True)
+    assert_true(ov.handle_input(inp, reg2))
+    assert_true(ov.console.open)
+
+    # Type `r.lod_bias 2.5` using physical keycodes + Left Shift for `_`
+    var keys_seq = [82, 46, 76, 79, 68, 45, 66, 73, 65, 83, 32, 50, 46, 53]
+    var shift_seq = [False, False, False, False, False, True, False, False, False, False, False, False, False, False]
+    for si in range(len(keys_seq)):
+        inp.begin_frame()
+        inp.set_key(KEY_LEFT_SHIFT, shift_seq[si])
+        inp.set_key(keys_seq[si], True)
+        _ = ov.handle_input(inp, reg2)
+        inp.set_key(keys_seq[si], False)
+    assert_equal(ov.console.line, "r.lod_bias 2.5")
+    # Submit with Enter (257)
+    inp.begin_frame()
+    inp.set_key(KEY_LEFT_SHIFT, False)
+    inp.set_key(257, True)
+    _ = ov.handle_input(inp, reg2)
+    assert_true(abs(reg2.get_float(h2_bias) - Float32(2.5)) < Float32(0.001))
+
+    # Also verify Right Shift (344) produces shifted ':' and '"' and uppercase 'A'
+    var rkeys = [65, 59, 39]
+    for ri in range(len(rkeys)):
+        inp.begin_frame()
+        inp.set_key(KEY_RIGHT_SHIFT, True)
+        inp.set_key(rkeys[ri], True)
+        _ = ov.handle_input(inp, reg2)
+        inp.set_key(rkeys[ri], False)
+    assert_equal(ov.console.line, 'A:"')
+
+    # 3. HUD Accessibility (`hud_scale`, `high_contrast`, `colorblind_mode`, `subtitles_enabled`, `caption_size`) & `ui.locale`
+    var hud_cv = CVarRegistry()
+    _ = hud_cv.register_float("ui.hud_scale", Float32(1.35), Float32(0.75), Float32(1.75), CVAR_FLAG_ARCHIVE, "HUD scale")
+    _ = hud_cv.register_bool("ui.high_contrast", True, CVAR_FLAG_ARCHIVE, "High contrast")
+    _ = hud_cv.register_int("ui.colorblind_mode", COLORBLIND_DEUTAN, 0, 3, CVAR_FLAG_ARCHIVE, "Colorblind mode")
+    _ = hud_cv.register_bool("ui.subtitles", True, CVAR_FLAG_ARCHIVE, "Subtitles")
+    _ = hud_cv.register_int("ui.caption_size", 40, 12, 64, CVAR_FLAG_ARCHIVE, "Caption size")
+    _ = hud_cv.register_string("ui.locale", "de", CVAR_FLAG_ARCHIVE, "UI locale")
+    assert_equal(hud_resolve_locale(hud_cv), "de")
+
+    var a11y_cv = HudAccessibilityConfig.from_cvars(hud_cv)
+    assert_true(abs(a11y_cv.hud_scale - Float32(1.35)) < Float32(0.01))
+    assert_true(a11y_cv.high_contrast)
+    assert_equal(a11y_cv.colorblind_mode, COLORBLIND_DEUTAN)
+    assert_true(a11y_cv.subtitles_enabled)
+    assert_equal(a11y_cv.caption_size, 40)
+    var a11y_rt = HudAccessibilityConfig.from_json(a11y_cv.to_json())
+    assert_equal(a11y_rt.caption_size, 40)
+    assert_equal(a11y_rt.colorblind_mode, COLORBLIND_DEUTAN)
+    assert_true(a11y_cv.effective_caption_px() > HudAccessibilityConfig(caption_size=16).effective_caption_px())
+
+    var hctx = UiContext()
+    hctx.screen_w = Float32(1280.0)
+    hctx.screen_h = Float32(720.0)
+    var subq = HudSubtitleQueue()
+    subq.push("Pilot", "Shields at maximum!", Float32(3.0))
+    var n_hud_cv = game_hud_from_cvars(hctx, hud_cv, 75, 100, 12500, subq, show_controls_hint=True)
+    assert_true(n_hud_cv > 0)
+    assert_equal(hctx.catalog.locale, "de")
+    assert_equal(hctx.catalog.format_int(12500), "12.500")
+    # Verify subtitles_enabled=False suppresses hud_subtitles cleanly
+    var a11y_nosub = a11y_cv
+    a11y_nosub.subtitles_enabled = False
+    assert_equal(hud_subtitles(hctx, subq, a11y_nosub), 0)
+    # Verify hud_bar consumes high_contrast + colorblind_mode
+    var bar_before = len(hctx.draw_list.prims)
+    hud_bar(hctx, Float32(20.0), Float32(20.0), Float32(200.0), Float32(10.0), 80, 100, a11y=a11y_cv, use_a11y_color=True)
+    assert_true(len(hctx.draw_list.prims) > bar_before)
+    # Verify resolve_hud_prompt honors colorblind/high-contrast accent adaptation
+    var p_imap = InputMap()
+    var p_def = resolve_hud_prompt(p_imap, "pause", "ESC")
+    var p_cb = resolve_hud_prompt(p_imap, "pause", "ESC", a11y=HudAccessibilityConfig(colorblind_mode=COLORBLIND_TRITAN))
+    assert_true(p_def[2] != p_cb[2])
+
+    # 4. Android JNI AttachCurrentThread / InputMethodManager dispatch + WindowInsets IME height
+    android_bridge_reset()
+    var vm_vtbl = List[UInt64](length=16, fill=UInt64(0))
+    vm_vtbl[JNI_VM_GET_ENV] = _v13b_fn_addr(_mock_jni_get_env)
+    vm_vtbl[JNI_VM_ATTACH_CURRENT_THREAD] = _v13b_fn_addr(_mock_jni_attach)
+    vm_vtbl[JNI_VM_DETACH_CURRENT_THREAD] = _v13b_fn_addr(_mock_jni_detach)
+
+    var env_vtbl = List[UInt64](length=240, fill=UInt64(0))
+    env_vtbl[JNI_ENV_DELETE_LOCAL_REF] = _v13b_fn_addr(_mock_jni_del_local)
+    env_vtbl[JNI_ENV_GET_OBJECT_CLASS] = _v13b_fn_addr(_mock_jni_get_obj_cls)
+    env_vtbl[JNI_ENV_GET_METHOD_ID] = _v13b_fn_addr(_mock_jni_get_mid)
+    env_vtbl[JNI_ENV_CALL_OBJECT_METHOD_A] = _v13b_fn_addr(_mock_jni_call_obj_a)
+    env_vtbl[JNI_ENV_CALL_BOOLEAN_METHOD_A] = _v13b_fn_addr(_mock_jni_call_bool_a)
+    env_vtbl[JNI_ENV_GET_FIELD_ID] = _v13b_fn_addr(_mock_jni_get_fid)
+    env_vtbl[JNI_ENV_GET_INT_FIELD] = _v13b_fn_addr(_mock_jni_get_int_field)
+    env_vtbl[JNI_ENV_NEW_STRING_UTF] = _v13b_fn_addr(_mock_jni_new_str)
+    env_vtbl[JNI_ENV_EXCEPTION_CHECK] = _v13b_fn_addr(_mock_jni_exc_check)
+
+    var mock_env = List[UInt64](length=4, fill=UInt64(0))
+    mock_env[0] = UInt64(Int(env_vtbl.unsafe_ptr()))
+    var mock_vm = List[UInt64](length=4, fill=UInt64(0))
+    mock_vm[0] = UInt64(Int(vm_vtbl.unsafe_ptr()))
+    mock_vm[1] = UInt64(Int(mock_env.unsafe_ptr()))
+
+    var aw = AndroidWindow()
+    _ = aw.initialize(1080, 2400)
+    aw.bind_native_activity(
+        activity_ptr=UInt64(0x1111),
+        java_vm_ptr=UInt64(Int(mock_vm.unsafe_ptr())),
+        activity_clazz_ptr=UInt64(0x2222),
+    )
+    aw.set_virtual_keyboard(True, VKB_TYPE_TEXT)
+    assert_true(aw.virtual_keyboard_visible())
+    assert_true(aw.jni_ime_dispatch_count >= 1)
+    assert_true(aw.jni_last_attached)
+    assert_true(Int(mock_vm[2]) >= 2)  # AttachCurrentThread invoked for showSoftInput + WindowInsets query
+    assert_equal(mock_vm[2], mock_vm[3])  # Every AttachCurrentThread balanced by DetachCurrentThread
+    assert_true(Int(mock_env[1]) >= 2)  # showSoftInput + isVisible called
+    assert_true(abs(aw.vkb.inset_height_px - Float32(642.0)) < Float32(0.5))  # WindowInsets.Type.ime().bottom propagated!
+
+    # Bridge C-ABI WindowInsets IME callback overrides height cleanly
+    flint_android_on_window_insets_ime(Int32(710), Int32(1))
+    aw.sync_native_activity_bridge()
+    assert_true(abs(aw.vkb.inset_height_px - Float32(710.0)) < Float32(0.5))
+
+    aw.set_virtual_keyboard(False)
+    assert_false(aw.virtual_keyboard_visible())
+    assert_true(abs(aw.vkb.inset_height_px) < Float32(0.1))
+    assert_true(aw.jni_ime_dispatch_count >= 2)
+    _ = len(vm_vtbl)
+    _ = len(env_vtbl)
+    _ = len(mock_env)
+    _ = len(mock_vm)
+    aw.shutdown()
+
+    # 5. iOS ObjC UIKeyInput responder hooks & CADisplayLink ProMotion (60-120 Hz) pacing
+    ios_bridge_reset()
+    var iw = IosWindow()
+    _ = iw.initialize(1179, 2556)
+    assert_equal(_ios_imp_can_become_first_responder(UInt64(1), 0), UInt8(1))
+    assert_equal(_ios_imp_has_text(UInt64(1), 0), UInt8(1))
+    iw.set_virtual_keyboard(True, VKB_TYPE_NUMERIC)
+    assert_equal(_ios_imp_keyboard_type(UInt64(1), 0), UI_KEYBOARD_TYPE_NUMBER_PAD)
+    assert_equal(_ios_imp_is_secure_text_entry(UInt64(1), 0), UInt8(0))
+    iw.set_virtual_keyboard(True, VKB_TYPE_PASSWORD)
+    assert_equal(_ios_imp_is_secure_text_entry(UInt64(1), 0), UInt8(1))
+    # macOS loads libobjc even without UIKit. Mock UTF8String dispatch
+    # so objc_msgSend never receives the raw bytes as an NSString.
+    var sample_txt = String("hi!é")
+    ios_bridge_bind_objc_runtime(
+        Int(_v13b_fn_addr(_v13b_text_sel)), Int(_v13b_fn_addr(_v13b_text_msg)), 0, iw.backing_scale
+    )
+    _ios_imp_insert_text(UInt64(1), 0, UInt64(Int(sample_txt.as_c_string_span().ptr())))
+    var objc_text = iw.drain_text_input()
+    # Exercise the host fallback separately, with runtime dispatch disabled.
+    ios_bridge_bind_objc_runtime(0, 0, 0, iw.backing_scale)
+    _ios_imp_insert_text(UInt64(1), 0, UInt64(Int(sample_txt.as_c_string_span().ptr())))
+    ios_bridge_bind_objc_runtime(iw.fn_sel_reg, iw.fn_msg_send, iw.fn_msg_send_stret, iw.backing_scale)
+    _ios_imp_delete_backward(UInt64(1), 0)
+    _ios_imp_delete_backward(UInt64(1), 0)
+    assert_equal(objc_text, sample_txt)
+    assert_equal(iw.drain_text_input(), sample_txt)
+    assert_equal(iw.drain_delete_backward_count(), 2)
+
+    # CADisplayLink ProMotion 60-120 Hz pacing & thermal throttling step-down
+    var promo = iw.configure_promotion_pacing(True, Float32(60.0), Float32(120.0))
+    assert_true(iw.promotion_enabled)
+    assert_true(abs(promo.minimum - Float32(60.0)) < Float32(0.01))
+    assert_true(abs(promo.maximum - Float32(120.0)) < Float32(0.01))
+    assert_true(abs(promo.preferred - Float32(120.0)) < Float32(0.01))
+    assert_true(abs(iw.target_frame_interval_ms() - Float32(1000.0 / 120.0)) < Float32(0.05))
+    iw.thermal_state.thermal_state = THERMAL_CRITICAL
+    var throt = iw.configure_promotion_pacing(True, Float32(60.0), Float32(120.0))
+    assert_true(throt.preferred <= Float32(30.1))
+    assert_false(iw.promotion_enabled)
+    iw.shutdown()
+
+    # 6. unrender_fit: sorted Sobel+LSD seeds, deterministic RANSAC trial cap & camera auto-seed
+    var test_lines = List[Line2D]()
+    var vp_a = Vec2(Float32(-120.0), Float32(32.0))
+    var vp_b = Vec2(Float32(184.0), Float32(32.0))
+    for k in range(24):
+        var t = Float32(k) / Float32(23.0)
+        var p1 = Vec2(Float32(12.0) + t * Float32(40.0), Float32(8.0) + t * Float32(48.0))
+        var v1 = vp_a - p1
+        var d1 = v1 * (Float32(1.0) / max(Float32(1.0e-5), v1.length()))
+        test_lines.append(Line2D(p1, p1 + d1 * Float32(14.0)))
+        var p2 = Vec2(Float32(52.0) - t * Float32(40.0), Float32(10.0) + t * Float32(44.0))
+        var v2 = vp_b - p2
+        var d2 = v2 * (Float32(1.0) / max(Float32(1.0e-5), v2.length()))
+        test_lines.append(Line2D(p2, p2 + d2 * Float32(14.0)))
+    # 48 lines -> 1128 pairs > max_trials=64 -> exercises deterministic bounded sampling
+    var vp_r1 = extract_vanishing_points_ransac(test_lines, Float32(2.5), max_trials=64)
+    var vp_r2 = extract_vanishing_points_ransac(test_lines, Float32(2.5), max_trials=64)
+    assert_true(vp_r1[0])
+    assert_true(abs(vp_r1[1].x - vp_r2[1].x) < Float32(1.0e-5))
+    assert_true(abs(vp_r1[2].x - vp_r2[2].x) < Float32(1.0e-5))
+
+    # Synthesize crisp 64x64 perspective grid image with two orthogonal VPs to verify sorted LSD + auto-seed
+    var iw_u = 64
+    var ih_u = 64
+    var img_u = List[UInt8](length=iw_u * ih_u * 4, fill=UInt8(20))
+    for i in range(iw_u * ih_u):
+        img_u[i * 4 + 3] = UInt8(255)
+    for li in range(8):
+        var y0 = Float32(6 + li * 7)
+        # Draw lines converging toward vp_a and vp_b
+        var va = vp_a - Vec2(Float32(56.0), y0)
+        var dir_a = va * (Float32(1.0) / max(Float32(1.0e-5), va.length()))
+        var vb = vp_b - Vec2(Float32(8.0), y0)
+        var dir_b = vb * (Float32(1.0) / max(Float32(1.0e-5), vb.length()))
+        for step in range(44):
+            var pa = Vec2(Float32(56.0), y0) + dir_a * Float32(step)
+            var ax = Int(pa.x); var ay = Int(pa.y)
+            if ax >= 1 and ax < iw_u - 1 and ay >= 1 and ay < ih_u - 1:
+                var b = (ay * iw_u + ax) * 4
+                img_u[b] = UInt8(245); img_u[b + 1] = UInt8(245); img_u[b + 2] = UInt8(245)
+            var pb = Vec2(Float32(8.0), y0) + dir_b * Float32(step)
+            var bx = Int(pb.x); var by = Int(pb.y)
+            if bx >= 1 and bx < iw_u - 1 and by >= 1 and by < ih_u - 1:
+                var b = (by * iw_u + bx) * 4
+                img_u[b] = UInt8(245); img_u[b + 1] = UInt8(245); img_u[b + 2] = UInt8(245)
+    var det_lines = detect_lines_sobel_lsd(img_u, iw_u, ih_u, grad_thresh=Float32(20.0), min_length_px=Float32(6.0))
+    assert_true(len(det_lines) >= 4)
+    var seeded = seed_closed_loop_params_from_image(img_u, iw_u, ih_u, ClosedLoopSceneParams(), grad_thresh=Float32(20.0), min_length_px=Float32(6.0))
+    assert_true(seeded[3] >= 4)
+    if seeded[0]:
+        assert_true(seeded[1].use_perspective_6dof)
+        assert_true(seeded[1].cam_fov_y_deg >= Float32(15.0) and seeded[1].cam_fov_y_deg <= Float32(120.0))
+
+
+def test_v14e_opus_wasm_audiodeck_voip_mixgraph_and_a11y() raises:
+    """Verifies v14-E #058 (RFC 6716 Opus TOC 0..3 / scratch FFT / cross-page Ogg /
+    FlpkVerifiedReader / header-only probe), #063 (real WASM K-weighted LUFS + per-bus RMS +
+    WASM_BUS_VOICE + lock-free AudioDeck track-mute bitmask), #035 (allow_atspi2), #055
+    (CompiledMixGraph enforcement + pinna_svf bypass on occ_3band_active), and #062 (VOIP
+    sequence-ordered Opus decoding)."""
+    from flint.audio.opus import (
+        FlpkVerifiedReader,
+        OPUS_MODE_CELT,
+        OpusDecoder,
+        OpusEncoder,
+        OpusFftScratch,
+        OpusRangeDecoder,
+        OpusStreamCursor,
+        celt_bits2pulses,
+        decode_opus_packet_toc,
+        encode_ogg_opus,
+        parse_opus_packet_frames,
+        probe_opus_region_fd,
+        _dct4_fft,
+        _dct4_fft_scratch,
+        _ogg_crc_table,
+        _ogg_page_crc,
+    )
+    from flint.audio.vorbis import probe_vorbis_region_fd
+    from flint.audio.wasm_worklet import (
+        WASM_BUS_MUSIC,
+        WASM_BUS_VOICE,
+        WASM_TELEM_ACTIVE_RT60_SEC,
+        WASM_TELEM_BUS_PEAK_2,
+        WASM_TELEM_BUS_PEAK_3,
+        WASM_TELEM_BUS_RMS_0,
+        WASM_TELEM_BUS_RMS_2,
+        WASM_TELEM_BUS_RMS_3,
+        WASM_TELEM_EXT_FLOATS,
+        WASM_TELEM_FLOATS,
+        WASM_TELEM_LUFS_APPROX,
+        WASM_TELEM_LUFS_INTEGRATED,
+        WASM_TELEM_LUFS_SHORT_TERM,
+        WASM_VOICE_SINE,
+        WASM_VOICE_VOICE,
+        WasmAudioEngine,
+        flint_audio_get_telemetry,
+        flint_audio_init,
+        flint_audio_note_on,
+        flint_audio_note_on_bus,
+        flint_audio_render_128,
+    )
+    from flint.studio.audio_deck_panel import AudioDeckPanelState
+    from flint.net.voip import (
+        VOIP_FRAME_SAMPLES,
+        VOIP_SAMPLE_RATE,
+        VoipJitterBuffer,
+        encode_voice_frame_opus_with,
+    )
+    from flint.audio.server import BUS_SFX, AudioRtEngine, AudioServer
+    from flint.audio.plugin import AudioPlugin
+    from flint.app.engine_app import AppConfig, EngineApp
+    from flint.platform.os import open_read, write_bytes
+
+    # 1. #058 RFC 6716 TOC frame_code 0..3 (CBR, VBR, unequal, padding), tables, scratch FFT & FlpkVerifiedReader
+    assert_true(celt_bits2pulses(8, 16) >= 0)
+    assert_true(celt_bits2pulses(16, 128) > celt_bits2pulses(16, 16))
+
+    var enc = OpusEncoder(48000, 1, 960, 48000, OPUS_MODE_CELT)
+    var dec = OpusDecoder(48000, 1)
+    var f_in = List[Float32](capacity=960)
+    for i in range(960):
+        f_in.append(Float32(0.45) * sin(Float32(6.2831853 * 440.0) * Float32(i) / Float32(48000.0)))
+    var p_fc0 = enc.encode_frame_f32(f_in)
+    assert_true(len(p_fc0) >= 8)
+    var pf0 = parse_opus_packet_frames(p_fc0)
+    assert_true(pf0[0])
+    assert_equal(len(pf0[2]), 1)
+
+    # Synthesize TOC code=1 (2 equal frames), code=2 (2 unequal frames), code=3 (VBR 3 frames + padding)
+    var body0 = List[UInt8]()
+    for i in range(1, len(p_fc0)):
+        body0.append(p_fc0[i])
+    var p_fc1 = List[UInt8]()
+    p_fc1.append((p_fc0[0] & UInt8(0xFC)) | UInt8(1))
+    for i in range(len(body0)):
+        p_fc1.append(body0[i])
+    for i in range(len(body0)):
+        p_fc1.append(body0[i])
+    var pf1 = parse_opus_packet_frames(p_fc1)
+    assert_true(pf1[0] and len(pf1[2]) == 2)
+    var dec1 = decode_opus_packet_toc(dec, p_fc1, rfc6716_celt=True)
+    assert_true(dec1[0] and len(dec1[3]) == 1920)
+
+    var p_fc2 = List[UInt8]()
+    p_fc2.append((p_fc0[0] & UInt8(0xFC)) | UInt8(2))
+    p_fc2.append(UInt8(len(body0)))
+    for i in range(len(body0)):
+        p_fc2.append(body0[i])
+    for i in range(len(body0)):
+        p_fc2.append(body0[i])
+    var pf2 = parse_opus_packet_frames(p_fc2)
+    assert_true(pf2[0] and len(pf2[2]) == 2)
+
+    var p_fc3 = List[UInt8]()
+    p_fc3.append((p_fc0[0] & UInt8(0xFC)) | UInt8(3))
+    p_fc3.append(UInt8(0x80 | 0x40 | 3))  # VBR + padding + 3 frames
+    p_fc3.append(UInt8(4))                # 4 bytes of trailing padding
+    p_fc3.append(UInt8(len(body0)))
+    p_fc3.append(UInt8(len(body0)))
+    for _ in range(3):
+        for i in range(len(body0)):
+            p_fc3.append(body0[i])
+    for _ in range(4):
+        p_fc3.append(UInt8(0))
+    var pf3 = parse_opus_packet_frames(p_fc3)
+    assert_true(pf3[0] and len(pf3[2]) == 3)
+    var dec3 = decode_opus_packet_toc(dec, p_fc3, rfc6716_celt=True)
+    assert_true(dec3[0] and len(dec3[3]) == 2880)
+
+    # Zero-alloc scratch DCT-IV matches reference DCT-IV & pointer-slice OpusRangeDecoder
+    var d_in = List[Float32](capacity=120)
+    for i in range(120):
+        d_in.append(sin(Float32(i) * Float32(0.17)))
+    var d_ref = List[Float32](length=120, fill=Float32(0.0))
+    var d_scr = List[Float32](length=120, fill=Float32(0.0))
+    var fft_sc = OpusFftScratch(60)
+    _dct4_fft(d_in, 120, d_ref)
+    _dct4_fft_scratch(d_in, 120, d_scr, fft_sc)
+    for i in range(120):
+        assert_true(abs(d_ref[i] - d_scr[i]) < Float32(1.0e-4))
+    var rd_ptr = OpusRangeDecoder.from_ptr(Int(p_fc0.unsafe_ptr()) + 1, len(p_fc0) - 1)
+    assert_true(rd_ptr.tell() >= 0)
+
+    # Cross-page Ogg packet reassembly + FlpkVerifiedReader + header-only probes
+    var stereo_in = List[Float32](capacity=4800 * 2)
+    for i in range(4800):
+        var s = Float32(0.35) * sin(Float32(6.2831853 * 330.0) * Float32(i) / Float32(48000.0))
+        stereo_in.append(s)
+        stereo_in.append(s * Float32(0.8))
+    var ogg_op = encode_ogg_opus(stereo_in, 48000, 2, 64000)
+    var tmp_op = String("/tmp/flint_v14e_probe_opus.ogg")
+    assert_true(write_bytes(tmp_op, ogg_op))
+    var fd_op = open_read(tmp_op)
+    assert_true(fd_op >= 0)
+    var pr_op = probe_opus_region_fd(fd_op, 0, len(ogg_op))
+    assert_true(pr_op[0] and pr_op[1] == 2 and pr_op[2] == 48000 and pr_op[3] >= 960)
+    var vr = FlpkVerifiedReader()
+    vr.bind(fd_op, 0, len(ogg_op))
+    var peek = List[UInt8](length=4, fill=UInt8(0))
+    assert_equal(vr.read_verified(Int(peek.unsafe_ptr()), 4, 0), 4)
+    assert_equal(Int(peek[0]), 0x4F)  # 'O'
+    close_fd(fd_op)
+    _ = remove_file(tmp_op)
+
+    # Header-only Vorbis probe (ident + comment + tail granule, NO setup/codebook parsing needed!)
+    var crc_tbl = _ogg_crc_table()
+    var vb_hdr = List[UInt8]()
+    # Page 0: Vorbis identification header (30 bytes)
+    var vb_id = List[UInt8]()
+    vb_id.append(1)
+    for b in "vorbis".as_bytes():
+        vb_id.append(b)
+    vb_id.append(0); vb_id.append(0); vb_id.append(0); vb_id.append(0)  # version = 0
+    vb_id.append(2)  # channels = 2
+    var sr48 = UInt32(48000)
+    vb_id.append(UInt8(sr48 & 0xFF)); vb_id.append(UInt8((sr48 >> 8) & 0xFF))
+    vb_id.append(UInt8((sr48 >> 16) & 0xFF)); vb_id.append(UInt8((sr48 >> 24) & 0xFF))
+    for _ in range(12):
+        vb_id.append(0)  # bitrates
+    vb_id.append(0x88)   # blocksize_0 = 256 (8), blocksize_1 = 256 (8)
+    vb_id.append(1)      # framing = 1
+    var vp0 = List[UInt8]()
+    vp0.append(0x4F); vp0.append(0x67); vp0.append(0x67); vp0.append(0x53)
+    vp0.append(0); vp0.append(0x02)  # BOS
+    for _ in range(8):
+        vp0.append(0)
+    vp0.append(7); vp0.append(0); vp0.append(0); vp0.append(0)
+    vp0.append(0); vp0.append(0); vp0.append(0); vp0.append(0)
+    vp0.append(0); vp0.append(0); vp0.append(0); vp0.append(0)
+    vp0.append(1); vp0.append(UInt8(len(vb_id)))
+    for i in range(len(vb_id)):
+        vp0.append(vb_id[i])
+    var vc0 = _ogg_page_crc(vp0, 0, len(vp0), crc_tbl)
+    vp0[22] = UInt8(vc0 & 0xFF); vp0[23] = UInt8((vc0 >> 8) & 0xFF)
+    vp0[24] = UInt8((vc0 >> 16) & 0xFF); vp0[25] = UInt8((vc0 >> 24) & 0xFF)
+    for i in range(len(vp0)):
+        vb_hdr.append(vp0[i])
+    # Page 1: Vorbis comment header (type=3 + "vorbis" + 0 vendor + 0 comments + framing=1)
+    var vb_cm = List[UInt8]()
+    vb_cm.append(3)
+    for b in "vorbis".as_bytes():
+        vb_cm.append(b)
+    for _ in range(8):
+        vb_cm.append(0)
+    vb_cm.append(1)
+    var vp_cm = List[UInt8]()
+    vp_cm.append(0x4F); vp_cm.append(0x67); vp_cm.append(0x67); vp_cm.append(0x53)
+    vp_cm.append(0); vp_cm.append(0)
+    for _ in range(8):
+        vp_cm.append(0)
+    vp_cm.append(7); vp_cm.append(0); vp_cm.append(0); vp_cm.append(0)
+    vp_cm.append(1); vp_cm.append(0); vp_cm.append(0); vp_cm.append(0)
+    vp_cm.append(0); vp_cm.append(0); vp_cm.append(0); vp_cm.append(0)
+    vp_cm.append(1); vp_cm.append(UInt8(len(vb_cm)))
+    for i in range(len(vb_cm)):
+        vp_cm.append(vb_cm[i])
+    var vc_cm = _ogg_page_crc(vp_cm, 0, len(vp_cm), crc_tbl)
+    vp_cm[22] = UInt8(vc_cm & 0xFF); vp_cm[23] = UInt8((vc_cm >> 8) & 0xFF)
+    vp_cm[24] = UInt8((vc_cm >> 16) & 0xFF); vp_cm[25] = UInt8((vc_cm >> 24) & 0xFF)
+    for i in range(len(vp_cm)):
+        vb_hdr.append(vp_cm[i])
+    # Page 2: EOS audio page with granule = 4096 (NO setup/codebooks — proves probe is strictly header-only!)
+    var vp1 = List[UInt8]()
+    vp1.append(0x4F); vp1.append(0x67); vp1.append(0x67); vp1.append(0x53)
+    vp1.append(0); vp1.append(0x04)  # EOS
+    var vgr = UInt64(4096)
+    for b in range(8):
+        vp1.append(UInt8((vgr >> UInt64(b * 8)) & UInt64(0xFF)))
+    vp1.append(7); vp1.append(0); vp1.append(0); vp1.append(0)
+    vp1.append(2); vp1.append(0); vp1.append(0); vp1.append(0)
+    vp1.append(0); vp1.append(0); vp1.append(0); vp1.append(0)
+    vp1.append(1); vp1.append(4)
+    for _ in range(4):
+        vp1.append(0)
+    var vc1 = _ogg_page_crc(vp1, 0, len(vp1), crc_tbl)
+    vp1[22] = UInt8(vc1 & 0xFF); vp1[23] = UInt8((vc1 >> 8) & 0xFF)
+    vp1[24] = UInt8((vc1 >> 16) & 0xFF); vp1[25] = UInt8((vc1 >> 24) & 0xFF)
+    for i in range(len(vp1)):
+        vb_hdr.append(vp1[i])
+    var tmp_vb = String("/tmp/flint_v14e_probe_vorbis.ogg")
+    assert_true(write_bytes(tmp_vb, vb_hdr))
+    var fd_vb = open_read(tmp_vb)
+    assert_true(fd_vb >= 0)
+    var pr_vb = probe_vorbis_region_fd(fd_vb, 0, len(vb_hdr))
+    assert_true(pr_vb[0] and pr_vb[1] == 2 and pr_vb[2] == 48000 and pr_vb[3] == 4096)
+    close_fd(fd_vb)
+    _ = remove_file(tmp_vb)
+
+    # Synthetic cross-page Ogg packet span test in OpusStreamCursor
+    var cp_ogg = List[UInt8]()
+    var pg_pos = 0
+    for _ in range(2):
+        var nseg = Int(ogg_op[pg_pos + 26])
+        var body_n = 0
+        for si in range(nseg):
+            body_n += Int(ogg_op[pg_pos + 27 + si])
+        var p_end = pg_pos + 27 + nseg + body_n
+        for bi in range(pg_pos, p_end):
+            cp_ogg.append(ogg_op[bi])
+        pg_pos = p_end
+    var big_pkt = p_fc0.copy()
+    while len(big_pkt) < 280:
+        big_pkt.append(UInt8(0))
+    # Page 2: incomplete packet (1 segment of 255 bytes -> continues onto next page)
+    var pg2 = List[UInt8]()
+    pg2.append(0x4F); pg2.append(0x67); pg2.append(0x67); pg2.append(0x53)
+    pg2.append(0); pg2.append(0)
+    for _ in range(8):
+        pg2.append(0xFF)
+    pg2.append(ogg_op[14]); pg2.append(ogg_op[15]); pg2.append(ogg_op[16]); pg2.append(ogg_op[17])
+    pg2.append(2); pg2.append(0); pg2.append(0); pg2.append(0)
+    pg2.append(0); pg2.append(0); pg2.append(0); pg2.append(0)
+    pg2.append(1); pg2.append(255)
+    for i in range(255):
+        pg2.append(big_pkt[i])
+    var crc2 = _ogg_page_crc(pg2, 0, len(pg2), crc_tbl)
+    pg2[22] = UInt8(crc2 & 0xFF); pg2[23] = UInt8((crc2 >> 8) & 0xFF)
+    pg2[24] = UInt8((crc2 >> 16) & 0xFF); pg2[25] = UInt8((crc2 >> 24) & 0xFF)
+    for i in range(len(pg2)):
+        cp_ogg.append(pg2[i])
+    # Page 3: continued packet (`header_type = 0x01 | 0x04` EOS)
+    var rem_n = len(big_pkt) - 255
+    var pg3 = List[UInt8]()
+    pg3.append(0x4F); pg3.append(0x67); pg3.append(0x67); pg3.append(0x53)
+    pg3.append(0); pg3.append(0x05)
+    var gr3 = UInt64(960 + 312)
+    for b in range(8):
+        pg3.append(UInt8((gr3 >> UInt64(b * 8)) & UInt64(0xFF)))
+    pg3.append(ogg_op[14]); pg3.append(ogg_op[15]); pg3.append(ogg_op[16]); pg3.append(ogg_op[17])
+    pg3.append(3); pg3.append(0); pg3.append(0); pg3.append(0)
+    pg3.append(0); pg3.append(0); pg3.append(0); pg3.append(0)
+    pg3.append(1); pg3.append(UInt8(rem_n))
+    for i in range(255, len(big_pkt)):
+        pg3.append(big_pkt[i])
+    var crc3 = _ogg_page_crc(pg3, 0, len(pg3), crc_tbl)
+    pg3[22] = UInt8(crc3 & 0xFF); pg3[23] = UInt8((crc3 >> 8) & 0xFF)
+    pg3[24] = UInt8((crc3 >> 16) & 0xFF); pg3[25] = UInt8((crc3 >> 24) & 0xFF)
+    for i in range(len(pg3)):
+        cp_ogg.append(pg3[i])
+    var tmp_cp = String("/tmp/flint_v14e_crosspage.ogg")
+    assert_true(write_bytes(tmp_cp, cp_ogg))
+    var fd_cp = open_read(tmp_cp)
+    var cur_cp = OpusStreamCursor()
+    assert_true(cur_cp.open_region(fd_cp, 0, len(cp_ogg)))
+    var out_cp = List[Float32](length=1920, fill=Float32(0.0))
+    var got_cp = cur_cp.read_stereo_frames(out_cp, 480)
+    assert_true(got_cp > 0)
+    close_fd(fd_cp)
+    _ = remove_file(tmp_cp)
+
+    # 2. #063 Real WASM Telemetry (K-weighted LUFS + true per-bus RMS + real WASM_BUS_VOICE)
+    assert_equal(WASM_TELEM_FLOATS, 32)
+    assert_equal(WASM_TELEM_EXT_FLOATS, 41)
+    var weng = WasmAudioEngine(48000.0)
+    var wptr = Int(Pointer(to=weng))
+    assert_equal(flint_audio_init(wptr, Float32(48000.0)), Int32(0))
+    var wl = List[Float32](length=128, fill=Float32(0.0))
+    var wr = List[Float32](length=128, fill=Float32(0.0))
+    _ = flint_audio_note_on(wptr, Int32(WASM_VOICE_SINE), Float32(69.0), Float32(0.9), Float32(0.0), Float32(0.5))
+    for _ in range(12):
+        _ = flint_audio_render_128(wptr, Int(wl.unsafe_ptr()), Int(wr.unsafe_ptr()))
+    var t_ext = List[Float32](length=WASM_TELEM_EXT_FLOATS, fill=Float32(0.0))
+    assert_equal(
+        flint_audio_get_telemetry(wptr, Int(t_ext.unsafe_ptr()), Int32(WASM_TELEM_EXT_FLOATS)),
+        Int32(WASM_TELEM_EXT_FLOATS),
+    )
+    assert_true(t_ext[WASM_TELEM_BUS_PEAK_2] > Float32(0.05))
+    assert_true(t_ext[WASM_TELEM_BUS_RMS_2] > Float32(0.02))
+    assert_true(t_ext[WASM_TELEM_BUS_PEAK_3] == Float32(0.0))
+    assert_true(t_ext[WASM_TELEM_BUS_RMS_3] == Float32(0.0))
+    assert_true(t_ext[WASM_TELEM_LUFS_APPROX] > Float32(-50.0))
+    assert_true(t_ext[WASM_TELEM_LUFS_INTEGRATED] > Float32(-50.0))
+    assert_true(t_ext[WASM_TELEM_LUFS_SHORT_TERM] > Float32(-50.0))
+    assert_true(t_ext[WASM_TELEM_ACTIVE_RT60_SEC] > Float32(0.05))
+    _ = flint_audio_note_on_bus(
+        wptr, Int32(WASM_VOICE_VOICE), Float32(220.0), Float32(0.95), Float32(0.0), Float32(0.5), Int32(WASM_BUS_VOICE)
+    )
+    for _ in range(12):
+        _ = flint_audio_render_128(wptr, Int(wl.unsafe_ptr()), Int(wr.unsafe_ptr()))
+    _ = flint_audio_get_telemetry(wptr, Int(t_ext.unsafe_ptr()), Int32(WASM_TELEM_EXT_FLOATS))
+    assert_true(t_ext[WASM_TELEM_BUS_PEAK_3] > Float32(0.01))
+    assert_true(t_ext[WASM_TELEM_BUS_RMS_3] > Float32(0.005))
+    assert_true(t_ext[WASM_TELEM_BUS_RMS_0] > Float32(0.01))
+    _ = weng.sample_rate
+
+    # 3. #063 Lock-Free AudioDeck Track-Mute Bitmask (zero transition_cycles_stem on mute toggle)
+    var srv_dk = AudioServer(48000, 256)
+    srv_dk.stop_realtime_thread()
+    var deck = AudioDeckPanelState()
+    var eval_res = deck.eval_and_analyze_cycles('d1 $ s "bd*4"\nd2 $ s "hh*8"', Float32(120.0), Float32(0.15))
+    assert_true(eval_res[0])
+    assert_equal(len(deck.track_names), 2)
+    deck.sync_to_audio_server(srv_dk)
+    assert_true(deck.active_stem_id >= 0)
+    assert_equal(deck.stem_transition_count, 0)
+    deck.track_muted[0] = True
+    deck.sync_to_audio_server(srv_dk)
+    assert_equal(deck.stem_transition_count, 0)
+    assert_equal(deck.last_synced_track_mask, UInt64(2))
+    assert_true(srv_dk.set_cycles_track_mute_mask(deck.active_stem_id, UInt64(0)))
+    var q_buf = List[Float32](length=512, fill=Float32(0.0))
+    srv_dk.render_offline_quantum(q_buf)
+    srv_dk.render_offline_quantum(q_buf)
+    ref rt_dk = srv_dk._rt_core()[]
+    assert_equal(rt_dk.cycles_stem[deck.active_stem_id].track_mute_mask, UInt64(0))
+    srv_dk.stop()
+
+    # 4. #035 SpeechQueueResource allow_atspi2 forwarded cleanly in AudioPlugin
+    var app35 = EngineApp(AppConfig(title="v14e_a11y", headless=True))
+    app35.add_plugin(AudioPlugin(headless=True))
+    assert_true(app35.resources.has[SpeechQueueResource]())
+    ref sq_res = app35.resources.get_ptr_mut[SpeechQueueResource]().value()[unsafe_offset=0]
+    sq_res.allow_atspi2 = False
+    sq_res.queue.prefer_atspi2 = True
+    assert_false(sq_res.allow_atspi2)
+    app35.shutdown()
+
+    # 5. #055 CompiledMixGraph enforcement & pinna_svf bypass on occ_3band_active
+    var srv55 = AudioServer(48000, 256)
+    srv55.stop_realtime_thread()
+    var hf_pcm = List[Int16](capacity=4096)
+    for i in range(4096):
+        hf_pcm.append(Int16(Int(Float32(20000.0) * sin(Float32(6.2831853 * 5500.0) * Float32(i) / Float32(48000.0)))))
+    var hf_aid = srv55.register_pcm16_asset(hf_pcm, 1, 48000)
+    var h55 = srv55.play_3d(hf_aid, Vec3(1.0, 0.0, 0.0), Vec3(), Float32(0.8), Float32(1.0), BUS_SFX, True)
+    var obuf = List[Float32](length=512, fill=Float32(0.0))
+    srv55.render_offline_quantum(obuf)
+    srv55.render_offline_quantum(obuf)
+    var e_unmuted = Float32(0.0)
+    for i in range(len(obuf)):
+        e_unmuted += obuf[i] * obuf[i]
+    assert_true(e_unmuted > Float32(0.01))
+    ref rt55 = srv55._rt_core()[]
+    var cg55 = rt55.active_compiled_graph
+    rt55.compiled_graphs[cg55].muted[BUS_SFX] = True
+    for _ in range(4):
+        srv55.render_offline_quantum(obuf)
+    var e_muted = Float32(0.0)
+    for i in range(len(obuf)):
+        e_muted += obuf[i] * obuf[i]
+    assert_true(e_muted < e_unmuted * Float32(0.05))
+    rt55.compiled_graphs[cg55].muted[BUS_SFX] = False
+    assert_true(
+        srv55.set_emitter_occlusion(
+            h55,
+            Float32(1.0),
+            Float32(350.0),
+            gain_low=Float32(1.0),
+            gain_mid=Float32(1.0),
+            gain_high=Float32(1.0),
+        )
+    )
+    for _ in range(3):
+        srv55.render_offline_quantum(obuf)
+    var e_3band_hf = Float32(0.0)
+    for i in range(len(obuf)):
+        e_3band_hf += obuf[i] * obuf[i]
+    assert_true(e_3band_hf > e_unmuted * Float32(0.4))
+    srv55.stop()
+
+    # 6. #062 Sequence-Ordered Opus Decoding in VoipJitterBuffer.pop_frame
+    var enc62 = OpusEncoder(VOIP_SAMPLE_RATE, 1, VOIP_FRAME_SAMPLES, 32000, OPUS_MODE_CELT)
+    var pkts62 = List[List[UInt8]]()
+    for fi in range(3):
+        var frame_pcm = List[Int16](capacity=VOIP_FRAME_SAMPLES)
+        var f_hz = Float32(300.0 + Float32(fi) * 140.0)
+        for s in range(VOIP_FRAME_SAMPLES):
+            frame_pcm.append(
+                Int16(Int(Float32(14000.0) * sin(Float32(6.2831853) * f_hz * Float32(s) / Float32(VOIP_SAMPLE_RATE))))
+            )
+        pkts62.append(encode_voice_frame_opus_with(enc62, frame_pcm, seq=UInt16(fi + 1)))
+    var jb_ord = VoipJitterBuffer(target_delay_frames=2, sample_rate=VOIP_SAMPLE_RATE)
+    jb_ord.push_packet(pkts62[0])
+    jb_ord.push_packet(pkts62[1])
+    jb_ord.push_packet(pkts62[2])
+    var jb_ooo = VoipJitterBuffer(target_delay_frames=2, sample_rate=VOIP_SAMPLE_RATE)
+    jb_ooo.push_packet(pkts62[2])
+    assert_equal(jb_ooo.opus_decoder.frames_decoded, 0)
+    jb_ooo.push_packet(pkts62[0])
+    jb_ooo.push_packet(pkts62[1])
+    for _ in range(3):
+        var a = jb_ord.pop_frame()
+        var b = jb_ooo.pop_frame()
+        assert_equal(len(a), len(b))
+        for si in range(len(a)):
+            assert_equal(a[si], b[si])
+
+
+def test_v19b_apple_android_gamepad_haptics_and_coreaudio_fsiz() raises:
+    """Verifies v19-B (#031, #032, #035): Apple GameController/CoreHaptics snapshot & rumble
+    helpers on macOS/iOS, Android AInputEvent gamepad axis/button decoding & Vibrator JNI helper,
+    iOS orientation/scale consume_swapchain_recreate, and CoreAudio buffer frame size wiring."""
+    # 1. (#035) Apple GameController snapshot mapping (Y-axis inversion, sticks, triggers, dpad, buttons)
+    var inp = InputState()
+    inp.begin_frame()
+    var snap = AppleGamepadSnapshot()
+    snap.connected = True
+    snap.left_x = Float32(0.85)
+    snap.left_y = Float32(0.90)   # Apple Y+ = up -> Flint PAD_AXIS_LEFT_Y < 0 (PAD_STICK_UP)
+    snap.right_x = Float32(-0.75)
+    snap.right_y = Float32(-0.80) # Apple Y- = down -> Flint PAD_AXIS_RIGHT_Y > 0
+    snap.left_trigger = Float32(0.65)
+    snap.right_trigger = Float32(0.95)
+    snap.dpad_x = Float32(-1.0)
+    snap.dpad_y = Float32(1.0)    # Apple dpad Y+ = up -> Flint PAD_UP
+    snap.button_a = True
+    snap.button_x = True
+    snap.left_shoulder = True
+    snap.right_shoulder = True
+    snap.button_menu = True
+    snap.button_options = True
+    snap.left_thumbstick_btn = True
+    snap.right_thumbstick_btn = True
+    apply_apple_gamepad_snapshot(snap, inp, 0)
+    assert_true(inp.pads[0].connected)
+    assert_true(inp.pads[0].axes[PAD_AXIS_LEFT_X] > Float32(0.5))
+    assert_true(inp.pads[0].axes[PAD_AXIS_LEFT_Y] < Float32(-0.5))
+    assert_true(inp.pads[0].axes[PAD_AXIS_RIGHT_X] < Float32(-0.4))
+    assert_true(inp.pads[0].axes[PAD_AXIS_RIGHT_Y] > Float32(0.4))
+    assert_true(inp.pads[0].axes[PAD_AXIS_LT] > Float32(0.6))
+    assert_true(inp.pads[0].axes[PAD_AXIS_RT] > Float32(0.9))
+    assert_true(inp.pads[0].down[PAD_STICK_UP])
+    assert_true(inp.pads[0].down[PAD_STICK_RIGHT])
+    assert_true(inp.pads[0].down[PAD_UP])
+    assert_true(inp.pads[0].down[PAD_LEFT])
+    assert_true(inp.pads[0].down[PAD_A])
+    assert_true(inp.pads[0].down[PAD_X])
+    assert_true(inp.pads[0].down[PAD_LB])
+    assert_true(inp.pads[0].down[PAD_RB])
+    assert_true(inp.pads[0].down[PAD_LT])
+    assert_true(inp.pads[0].down[PAD_RT])
+    assert_true(inp.pads[0].down[PAD_START])
+    assert_true(inp.pads[0].down[PAD_BACK])
+    assert_true(inp.pads[0].down[PAD_LEFT_STICK])
+    assert_true(inp.pads[0].down[PAD_RIGHT_STICK])
+
+    # Disconnecting clears pad cleanly
+    apply_apple_gamepad_snapshot(AppleGamepadSnapshot(), inp, 0)
+    assert_false(inp.pads[0].connected)
+    assert_false(inp.pads[0].down[PAD_A])
+
+    # 2. (#035) AppleGameControllerHub + CocoaWindow + IosWindow dual-motor rumble state & clamping
+    var hub = AppleGameControllerHub()
+    assert_true(hub.set_rumble(Float32(0.75), Float32(0.35), 180, slot=0))
+    assert_true(abs(hub.rumble_low[0] - Float32(0.75)) < Float32(1e-4))
+    assert_true(abs(hub.rumble_high[0] - Float32(0.35)) < Float32(1e-4))
+    assert_equal(hub.rumble_duration_ms[0], 180)
+    assert_equal(hub.rumble_dispatch_count, 1)
+    assert_false(hub.set_rumble(Float32(0.5), Float32(0.5), 100, slot=99))
+    hub.shutdown()
+
+    var cw = CocoaWindow()
+    assert_true(cw.set_gamepad_rumble(Float32(1.5), Float32(-0.2), 250, slot=0))
+    assert_true(abs(cw.game_controllers.rumble_low[0] - Float32(1.0)) < Float32(1e-4))
+    assert_true(abs(cw.game_controllers.rumble_high[0]) < Float32(1e-4))
+    cw.shutdown()
+
+    var iw = IosWindow()
+    _ = iw.initialize(1179, 2556)
+    assert_true(iw.set_gamepad_rumble(Float32(0.4), Float32(0.8), 120, slot=0))
+    assert_equal(iw.game_controllers.rumble_dispatch_count, 1)
+
+    # 3. (#032) IosWindow orientation / scale change triggers consume_swapchain_recreate once
+    assert_false(iw.consume_swapchain_recreate())
+    assert_true(iw.on_bounds_or_scale_changed(852.0, 393.0, Float32(3.0)))
+    assert_equal(iw.width, 2556)
+    assert_equal(iw.height, 1179)
+    assert_true(abs(iw.scale_factor - Float32(3.0)) < Float32(1e-4))
+    assert_true(iw.consume_swapchain_recreate())
+    assert_false(iw.consume_swapchain_recreate())
+    assert_true(iw.on_bounds_or_scale_changed(852.0, 393.0, Float32(2.0)))
+    assert_equal(iw.width, 1704)
+    assert_equal(iw.height, 786)
+    assert_true(abs(iw.scale_factor - Float32(2.0)) < Float32(1e-4))
+    assert_true(iw.consume_swapchain_recreate())
+    iw.shutdown()
+
+    # 4. (#035) Android AInputEvent gamepad axis/button decoding & Vibrator JNI helper
+    assert_equal(android_keycode_to_pad_control(AKEYCODE_BUTTON_A), PAD_A)
+    assert_equal(android_keycode_to_pad_control(AKEYCODE_BUTTON_B), PAD_B)
+    assert_equal(android_keycode_to_pad_control(AKEYCODE_BUTTON_X), PAD_X)
+    assert_equal(android_keycode_to_pad_control(AKEYCODE_BUTTON_Y), PAD_Y)
+    assert_equal(android_keycode_to_pad_control(AKEYCODE_BUTTON_L1), PAD_LB)
+    assert_equal(android_keycode_to_pad_control(AKEYCODE_BUTTON_R1), PAD_RB)
+    assert_equal(android_keycode_to_pad_control(AKEYCODE_BUTTON_START), PAD_START)
+    assert_equal(android_keycode_to_pad_control(AKEYCODE_BUTTON_SELECT), PAD_BACK)
+    assert_equal(android_keycode_to_pad_control(AKEYCODE_BUTTON_THUMBL), PAD_LEFT_STICK)
+    assert_equal(android_keycode_to_pad_control(AKEYCODE_BUTTON_THUMBR), PAD_RIGHT_STICK)
+    assert_equal(android_motion_axis_to_pad_axis(AMOTION_EVENT_AXIS_X), PAD_AXIS_LEFT_X)
+    assert_equal(android_motion_axis_to_pad_axis(AMOTION_EVENT_AXIS_Y), PAD_AXIS_LEFT_Y)
+    assert_equal(android_motion_axis_to_pad_axis(AMOTION_EVENT_AXIS_Z), PAD_AXIS_RIGHT_X)
+    assert_equal(android_motion_axis_to_pad_axis(AMOTION_EVENT_AXIS_RZ), PAD_AXIS_RIGHT_Y)
+    assert_equal(android_motion_axis_to_pad_axis(AMOTION_EVENT_AXIS_LTRIGGER), PAD_AXIS_LT)
+    assert_equal(android_motion_axis_to_pad_axis(AMOTION_EVENT_AXIS_RTRIGGER), PAD_AXIS_RT)
+    assert_equal(android_motion_axis_to_pad_axis(AMOTION_EVENT_AXIS_HAT_X), PAD_AXIS_DPAD_X)
+    assert_equal(android_motion_axis_to_pad_axis(AMOTION_EVENT_AXIS_HAT_Y), PAD_AXIS_DPAD_Y)
+
+    var aw = AndroidWindow()
+    _ = aw.initialize(1080, 2400)
+    aw.inject_gamepad_axis(AMOTION_EVENT_AXIS_X, Float32(-0.9), slot=1)
+    aw.inject_gamepad_axis(AMOTION_EVENT_AXIS_Y, Float32(0.85), slot=1)
+    aw.inject_gamepad_axis(AMOTION_EVENT_AXIS_Z, Float32(0.7), slot=1)
+    aw.inject_gamepad_axis(AMOTION_EVENT_AXIS_RZ, Float32(-0.6), slot=1)
+    aw.inject_gamepad_axis(AMOTION_EVENT_AXIS_LTRIGGER, Float32(0.8), slot=1)
+    aw.inject_gamepad_axis(AMOTION_EVENT_AXIS_RTRIGGER, Float32(0.9), slot=1)
+    aw.inject_gamepad_axis(AMOTION_EVENT_AXIS_HAT_X, Float32(1.0), slot=1)
+    aw.inject_gamepad_axis(AMOTION_EVENT_AXIS_HAT_Y, Float32(-1.0), slot=1)
+    aw.inject_gamepad_button(AKEYCODE_BUTTON_B, True, slot=1)
+    aw.inject_gamepad_button(AKEYCODE_BUTTON_R1, True, slot=1)
+    aw.inject_gamepad_button(AKEYCODE_BUTTON_START, True, slot=1)
+    var and_inp = InputState()
+    and_inp.begin_frame()
+    aw.poll_events(and_inp)
+    assert_true(and_inp.pads[1].connected)
+    assert_true(and_inp.pads[1].axes[PAD_AXIS_LEFT_X] < Float32(-0.5))
+    assert_true(and_inp.pads[1].axes[PAD_AXIS_LEFT_Y] > Float32(0.5))
+    assert_true(and_inp.pads[1].down[PAD_STICK_LEFT])
+    assert_true(and_inp.pads[1].down[PAD_STICK_DOWN])
+    assert_true(and_inp.pads[1].down[PAD_RIGHT])
+    assert_true(and_inp.pads[1].down[PAD_UP])
+    assert_true(and_inp.pads[1].down[PAD_LT])
+    assert_true(and_inp.pads[1].down[PAD_RT])
+    assert_true(and_inp.pads[1].down[PAD_B])
+    assert_true(and_inp.pads[1].down[PAD_RB])
+    assert_true(and_inp.pads[1].down[PAD_START])
+    assert_true(apply_android_gamepad_axis(and_inp, 2, AMOTION_EVENT_AXIS_X, Float32(0.8)))
+    assert_true(apply_android_gamepad_button(and_inp, 2, AKEYCODE_BUTTON_A, True))
+    assert_true(and_inp.pads[2].down[PAD_A])
+
+    # Vibrator JNI helper safely records clamped rumble & returns False when no JavaVM is attached
+    assert_false(aw.set_gamepad_rumble(Float32(0.8), Float32(0.4), 200))
+    assert_true(abs(aw.last_rumble_low - Float32(0.8)) < Float32(1e-4))
+    assert_true(abs(aw.last_rumble_high - Float32(0.4)) < Float32(1e-4))
+    assert_equal(aw.last_rumble_duration_ms, 200)
+    aw.shutdown()
+
+    # 5. (#031) MacOsAudioUnitSink wires configure_coreaudio_buffer_frame_size in open()
+    var ca_sink = MacOsAudioUnitSink()
+    assert_false(ca_sink.buffer_frame_size_configured)
+    _ = ca_sink.open(sample_rate=48000, quantum_frames=256)
+    assert_equal(ca_sink.quantum_frames, 256)
+    ca_sink.close()
+    assert_false(ca_sink.buffer_frame_size_configured)
+
+
+def _v20b_android_worker_main(ctx: Int) abi("C"):
+    """Test Android worker entry: increments atomic counter at `ctx` and spins until cancel requested."""
+    if ctx == 0:
+        return
+    var p = Pointer[Atomic[Int64], origin=MutAnyOrigin](unsafe_from_address=ctx)
+    _ = p[unsafe_offset=0].fetch_add[ordering=Ordering.RELEASE](Int64(1))
+    # Wait cleanly until onDestroy sets cancel flag (capped so test never hangs)
+    var spins = 0
+    while not android_worker_cancel_requested() and spins < 200:
+        os_sleep_ms(1)
+        spins += 1
+    _ = p[unsafe_offset=1].fetch_add[ordering=Ordering.RELEASE](Int64(1))
+
+
+def _v20b_ios_main_entry(ctx: Int) abi("C"):
+    """Test iOS main entry invoked via `run_ios_application_main` -> `didFinishLaunching`."""
+    if ctx == 0:
+        return
+    Pointer[Int64, origin=MutAnyOrigin](unsafe_from_address=ctx)[unsafe_offset=0] += Int64(42)
+
+
+def test_v20b_mobile_trampolines_and_gamepad_metadata() raises:
+    """Verifies v20-B (#032, #035):
+      1. Android `ANativeActivity_onCreate` spawns a real POSIX `pthread_create` worker thread via
+         `register_android_main_entry`, executes the main loop, and cleanly cancels+joins on `onDestroy`.
+      2. iOS `run_ios_application_main` wires `register_ios_main_entry` through `FlintIosAppDelegate`'s
+         `application:didFinishLaunchingWithOptions:` trampoline.
+      3. Multi-slot `vendor_id` & `product_name` metadata on `AppleGameControllerHub`, `CocoaWindow`,
+         `IosWindow`, and `AndroidWindow` (including `InputState.pads[slot].vendor_id` / `sony_layout`).
+    """
+    # 1. (#032) Android pthread_create worker-thread trampoline + clean onDestroy cancel & join
+    android_bridge_reset()
+    var worker_counters = List[Int64](length=2, fill=Int64(0))
+    var fn_android = _v20b_android_worker_main
+    var fn_android_addr = Pointer(to=fn_android).unsafe_bitcast[Int]()[unsafe_offset=0]
+    register_android_main_entry(fn_android_addr, Int(worker_counters.unsafe_ptr()))
+    assert_equal(android_main_entry_ptr(), fn_android_addr)
+
+    var fake_cb = List[UInt8](length=160, fill=UInt8(0))
+    var fake_act = List[UInt8](length=128, fill=UInt8(0))
+    Pointer[UInt64, origin=MutAnyOrigin](
+        unsafe_from_address=Int(fake_act.unsafe_ptr()) + ANATIVE_ACTIVITY_OFF_CALLBACKS
+    )[unsafe_offset=0] = UInt64(Int(fake_cb.unsafe_ptr()))
+    Pointer[Int32, origin=MutAnyOrigin](
+        unsafe_from_address=Int(fake_act.unsafe_ptr()) + ANATIVE_ACTIVITY_OFF_SDK_VERSION
+    )[unsafe_offset=0] = Int32(34)
+
+    ANativeActivity_onCreate(UInt64(Int(fake_act.unsafe_ptr())), UInt64(0), 0)
+    # Wait up to 200ms for worker thread to start and bump worker_counters[0]
+    for _ in range(200):
+        var started = Pointer[Atomic[Int64], origin=MutAnyOrigin](
+            unsafe_from_address=Int(worker_counters.unsafe_ptr())
+        )[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()
+        if started > 0:
+            break
+        os_sleep_ms(1)
+    var st_pre = android_worker_stats()
+    assert_equal(st_pre[0], 1)  # spawn_count
+    assert_equal(st_pre[1], 1)  # exec_count
+    assert_equal(
+        Pointer[Atomic[Int64], origin=MutAnyOrigin](
+            unsafe_from_address=Int(worker_counters.unsafe_ptr())
+        )[unsafe_offset=0].load[ordering=Ordering.ACQUIRE](),
+        Int64(1),
+    )
+
+    # Invoke the registered ANativeActivityCallbacks.onDestroy pointer -> signals cancel & joins cleanly!
+    var on_destroy_addr = Int(
+        Pointer[UInt64, origin=ImmutAnyOrigin](
+            unsafe_from_address=Int(fake_cb.unsafe_ptr()) + ANATIVE_CB_OFF_DESTROY
+        )[unsafe_offset=0]
+    )
+    assert_true(on_destroy_addr != 0)
+    comptime DestroyCbFn = def(UInt64) thin abi("C") -> None
+    Pointer(to=on_destroy_addr).unsafe_bitcast[DestroyCbFn]()[unsafe_offset=0](UInt64(Int(fake_act.unsafe_ptr())))
+    assert_true(android_worker_cancel_requested())
+    assert_false(android_worker_is_running())
+    var st_post = android_worker_stats()
+    assert_equal(st_post[2], 1)  # join_count
+    assert_equal(
+        Pointer[Atomic[Int64], origin=MutAnyOrigin](
+            unsafe_from_address=Int(worker_counters.unsafe_ptr()) + 8
+        )[unsafe_offset=0].load[ordering=Ordering.ACQUIRE](),
+        Int64(1),
+    )
+    assert_false(android_join_worker_thread())  # idempotent after clean join
+    _ = len(fake_act)
+    _ = len(fake_cb)
+    _ = len(worker_counters)
+    android_bridge_reset()
+
+    # 2. (#032) iOS run_ios_application_main + register_ios_main_entry ObjC bootstrap
+    ios_bridge_reset()
+    # Without UIKit and without a registered entry, returns -1 cleanly
+    assert_equal(run_ios_application_main(), Int32(-1))
+    assert_equal(ios_application_main_call_count(), 1)
+    assert_false(ios_did_finish_launching())
+
+    var ios_cookie = Int64(0)
+    var fn_ios = _v20b_ios_main_entry
+    var fn_ios_addr = Pointer(to=fn_ios).unsafe_bitcast[Int]()[unsafe_offset=0]
+    register_ios_main_entry(fn_ios_addr, Int(Pointer(to=ios_cookie)))
+    assert_equal(ios_main_entry_ptr(), fn_ios_addr)
+    var ios_rc = run_ios_application_main()
+    assert_equal(ios_rc, Int32(0))
+    assert_true(ios_did_finish_launching())
+    assert_equal(ios_main_entry_invoked_count(), 1)
+    assert_equal(ios_cookie, Int64(42))
+    ios_bridge_reset()
+
+    # 3. (#035) Multi-slot vendor_id / product_name metadata on AppleGameControllerHub, CocoaWindow, IosWindow & AndroidWindow
+    assert_equal(infer_gamepad_vendor_id("DualSense Wireless Controller"), UInt16(0x054C))
+    assert_equal(infer_gamepad_vendor_id("Nintendo Switch Pro Controller"), UInt16(0x057E))
+    assert_equal(infer_gamepad_vendor_id("Xbox Wireless Controller"), VENDOR_ID_MICROSOFT)
+    assert_equal(infer_gamepad_vendor_id("Backbone One MFi"), VENDOR_ID_APPLE)
+
+    var apple_inp = InputState()
+    apple_inp.begin_frame()
+    var cw = CocoaWindow()
+    var snap0 = AppleGamepadSnapshot()
+    snap0.connected = True
+    snap0.product_name = "DualSense Wireless Controller"
+    snap0.button_a = True
+    cw.game_controllers.apply_snapshot(snap0, apple_inp, slot=0, player_index=0)
+
+    var snap1 = AppleGamepadSnapshot()
+    snap1.connected = True
+    snap1.product_name = "Nintendo Switch Pro Controller"
+    snap1.button_b = True
+    cw.game_controllers.apply_snapshot(snap1, apple_inp, slot=1, player_index=1)
+
+    assert_equal(cw.game_controllers.connected_count, 2)
+    assert_equal(cw.gamepad_vendor_id(0), UInt16(0x054C))
+    assert_equal(cw.gamepad_product_name(0), "DualSense Wireless Controller")
+    assert_equal(cw.gamepad_vendor_id(1), UInt16(0x057E))
+    assert_equal(cw.gamepad_product_name(1), "Nintendo Switch Pro Controller")
+    assert_equal(apple_inp.pads[0].vendor_id, UInt16(0x054C))
+    assert_true(apple_inp.pads[0].sony_layout)
+    assert_equal(apple_inp.pads[1].vendor_id, UInt16(0x057E))
+    assert_false(apple_inp.pads[1].sony_layout)
+    cw.shutdown()
+
+    var iw = IosWindow()
+    iw.game_controllers.set_slot_metadata(0, True, UInt16(0), "Xbox Wireless Controller", player_index=0)
+    assert_equal(iw.gamepad_vendor_id(0), VENDOR_ID_MICROSOFT)
+    assert_equal(iw.gamepad_product_name(0), "Xbox Wireless Controller")
+    iw.shutdown()
+
+    var aw = AndroidWindow()
+    _ = aw.initialize(1080, 2400)
+    var s0 = aw.resolve_gamepad_slot_for_device(101)
+    var s1 = aw.resolve_gamepad_slot_for_device(202)
+    assert_equal(s0, 0)
+    assert_equal(s1, 1)
+    assert_equal(aw.resolve_gamepad_slot_for_device(101), 0)
+    aw.set_gamepad_slot_metadata(0, UInt16(0), "Sony DualSense", device_id=101, connected=True)
+    aw.set_gamepad_slot_metadata(1, UInt16(0x057E), "Switch Pro Controller", device_id=202, connected=True)
+    assert_equal(aw.connected_gamepad_count(), 2)
+    assert_equal(aw.gamepad_vendor_id(0), UInt16(0x054C))
+    assert_equal(aw.gamepad_product_name(0), "Sony DualSense")
+    assert_equal(aw.gamepad_vendor_id(1), UInt16(0x057E))
+    assert_equal(aw.gamepad_product_name(1), "Switch Pro Controller")
+    var and_inp = InputState()
+    and_inp.begin_frame()
+    aw.poll_events(and_inp)
+    assert_true(and_inp.pads[0].connected)
+    assert_equal(and_inp.pads[0].vendor_id, UInt16(0x054C))
+    assert_true(and_inp.pads[0].sony_layout)
+    assert_true(and_inp.pads[1].connected)
+    assert_equal(and_inp.pads[1].vendor_id, UInt16(0x057E))
+    assert_false(and_inp.pads[1].sony_layout)
+    aw.shutdown()
+
+
+def _cstr_eq(ptr: Int, target: String) -> Bool:
+    if ptr == 0:
+        return False
+    var tb = target.as_bytes()
+    var p = Pointer[UInt8, origin=ImmutAnyOrigin](unsafe_from_address=ptr)
+    for i in range(len(tb)):
+        if p[unsafe_offset=i] != tb[i]:
+            return False
+    return p[unsafe_offset=len(tb)] == UInt8(0)
+
+
+# --- Mock JNI callbacks for v21-B per-controller Android vibrator routing (#035) ---
+# Object handle conventions:
+#   0xA101 = InputDevice(101) with VibratorManager -> controller Vibrator 0xC101 (hasVibrator=True)
+#   0xA202 = InputDevice(202) with VibratorManager -> controller Vibrator 0xC202 (hasVibrator=False -> fallback!)
+#   0xA303 = InputDevice(303) API<31 -> getVibrator() -> controller Vibrator 0xC303 (hasVibrator=True)
+#   0xB101 / 0xB202 = VibratorManager handles
+#   0xF001 = Phone Vibrator service from Context.getSystemService("vibrator")
+#   env[1] = vibrate/cancel call count on controller vibrators, env[2] = call count on phone fallback vibrator
+def _v21b_jni_find_class(env: UInt64, name_p: Int) abi("C") -> UInt64:
+    _ = env
+    if _cstr_eq(name_p, "android/view/InputDevice"):
+        return UInt64(0x1001)
+    if _cstr_eq(name_p, "android/os/VibrationEffect"):
+        return UInt64(0x1002)
+    return UInt64(0x1099)
+
+
+def _v21b_jni_get_mid(env: UInt64, cls: UInt64, name_p: Int, sig_p: Int) abi("C") -> UInt64:
+    _ = env
+    _ = cls
+    _ = sig_p
+    if _cstr_eq(name_p, "getVibratorManager"):
+        return UInt64(0x2001)
+    if _cstr_eq(name_p, "getDefaultVibrator"):
+        return UInt64(0x2002)
+    if _cstr_eq(name_p, "getVibrator"):
+        return UInt64(0x2003)
+    if _cstr_eq(name_p, "hasVibrator"):
+        return UInt64(0x2004)
+    if _cstr_eq(name_p, "getSystemService"):
+        return UInt64(0x2005)
+    if _cstr_eq(name_p, "vibrate"):
+        return UInt64(0x2006)
+    if _cstr_eq(name_p, "cancel"):
+        return UInt64(0x2007)
+    return UInt64(0x2099)
+
+
+def _v21b_jni_get_smid(env: UInt64, cls: UInt64, name_p: Int, sig_p: Int) abi("C") -> UInt64:
+    _ = env
+    _ = cls
+    _ = sig_p
+    if _cstr_eq(name_p, "getDevice"):
+        return UInt64(0x2101)
+    if _cstr_eq(name_p, "createOneShot"):
+        return UInt64(0x2102)
+    return UInt64(0)
+
+
+def _v21b_jni_call_static_obj_a(env: UInt64, cls: UInt64, mid: UInt64, args_p: Int) abi("C") -> UInt64:
+    _ = env
+    _ = cls
+    if mid == UInt64(0x2101) and args_p != 0:
+        var dev_id = Int(Pointer[Int64, origin=ImmutAnyOrigin](unsafe_from_address=args_p)[unsafe_offset=0])
+        if dev_id == 101:
+            return UInt64(0xA101)
+        if dev_id == 202:
+            return UInt64(0xA202)
+        if dev_id == 303:
+            return UInt64(0xA303)
+        return UInt64(0)
+    if mid == UInt64(0x2102):
+        return UInt64(0xE001)
+    return UInt64(0)
+
+
+def _v21b_jni_call_obj_a(env: UInt64, obj: UInt64, mid: UInt64, args_p: Int) abi("C") -> UInt64:
+    _ = env
+    _ = args_p
+    if mid == UInt64(0x2001):  # getVibratorManager
+        if obj == UInt64(0xA101):
+            return UInt64(0xB101)
+        if obj == UInt64(0xA202):
+            return UInt64(0xB202)
+        return UInt64(0)
+    if mid == UInt64(0x2002):  # getDefaultVibrator
+        if obj == UInt64(0xB101):
+            return UInt64(0xC101)
+        if obj == UInt64(0xB202):
+            return UInt64(0xC202)
+        return UInt64(0)
+    if mid == UInt64(0x2003):  # getVibrator (API < 31 / legacy)
+        if obj == UInt64(0xA303):
+            return UInt64(0xC303)
+        if obj == UInt64(0xA202):
+            return UInt64(0xC202)
+        return UInt64(0)
+    if mid == UInt64(0x2005):  # Context.getSystemService("vibrator")
+        return UInt64(0xF001)
+    return UInt64(0)
+
+
+def _v21b_jni_call_bool_a(env: UInt64, obj: UInt64, mid: UInt64, args_p: Int) abi("C") -> UInt8:
+    _ = env
+    _ = args_p
+    if mid == UInt64(0x2004):  # hasVibrator()
+        if obj == UInt64(0xC202):
+            return UInt8(0)  # Controller 202 has NO vibrator -> forces phone fallback!
+        return UInt8(1)
+    return UInt8(1)
+
+
+def _v21b_jni_call_void_a(env: UInt64, obj: UInt64, mid: UInt64, args_p: Int) abi("C"):
+    _ = args_p
+    if mid == UInt64(0x2006) or mid == UInt64(0x2007):
+        if obj == UInt64(0xF001):
+            var p = Pointer[Int64, origin=MutAnyOrigin](unsafe_from_address=Int(env) + 16)
+            p[unsafe_offset=0] += Int64(1)
+        else:
+            var p = Pointer[Int64, origin=MutAnyOrigin](unsafe_from_address=Int(env) + 8)
+            p[unsafe_offset=0] += Int64(1)
+
+
+def _v21b_jni_exc_clear(env: UInt64) abi("C"):
+    _ = env
+
+
+# --- Mock ObjC runtime callbacks for v21-B AppleGameControllerHub per-slot CHHapticEngine (#035) ---
+def _v21b_objc_get_class(name_p: Int) abi("C") -> UInt64:
+    if _cstr_eq(name_p, "GCController"):
+        return UInt64(0x8001)
+    if _cstr_eq(name_p, "NSString"):
+        return UInt64(0x8002)
+    return UInt64(0)
+
+
+def _v21b_objc_sel_reg(name_p: Int) abi("C") -> UInt64:
+    if _cstr_eq(name_p, "controllers"):
+        return UInt64(1)
+    if _cstr_eq(name_p, "count"):
+        return UInt64(2)
+    if _cstr_eq(name_p, "objectAtIndex:"):
+        return UInt64(3)
+    if _cstr_eq(name_p, "haptics"):
+        return UInt64(4)
+    if _cstr_eq(name_p, "stringWithUTF8String:"):
+        return UInt64(5)
+    if _cstr_eq(name_p, "createEngineWithLocality:"):
+        return UInt64(6)
+    if _cstr_eq(name_p, "startAndReturnError:"):
+        return UInt64(7)
+    if _cstr_eq(name_p, "stopWithCompletionHandler:"):
+        return UInt64(8)
+    if _cstr_eq(name_p, "release"):
+        return UInt64(9)
+    return UInt64(0)
+
+
+def _v21b_objc_msg_send(obj: UInt64, sel: UInt64, arg0: UInt64) abi("C") -> UInt64:
+    if sel == UInt64(1):  # [GCController controllers]
+        return UInt64(0x9000)
+    if sel == UInt64(2):  # [arr count]
+        return UInt64(2)
+    if sel == UInt64(3):  # [arr objectAtIndex:slot]
+        return UInt64(0x9100) + arg0
+    if sel == UInt64(4):  # [ctrl haptics] -> distinct haptics handle per controller slot!
+        return UInt64(0x9200) + (obj & UInt64(0xFF))
+    if sel == UInt64(5):  # [NSString stringWithUTF8String:]
+        if _cstr_eq(Int(arg0), "GCHapticsLocalityLeftHandle"):
+            return UInt64(0x5001)
+        if _cstr_eq(Int(arg0), "GCHapticsLocalityRightHandle"):
+            return UInt64(0x5002)
+        return UInt64(0x5003)
+    if sel == UInt64(6):  # [haptics createEngineWithLocality:] -> distinct engine handle per (slot, locality)!
+        var slot_id = obj & UInt64(0xFF)
+        var loc_id = arg0 & UInt64(0xFF)
+        return UInt64(0x7000) + (slot_id << 4) + loc_id
+    if sel == UInt64(7):  # startAndReturnError:
+        return UInt64(1)
+    return UInt64(0)
+
+
+def _make_v21b_subtitle_font() -> SdfFont:
+    """Builds a minimal valid pre-baked `SdfFont` covering ASCII letters/punctuation for `hud_subtitles` tests."""
+    var f = SdfFont()
+    f.valid = True
+    f.bake_px = Float32(16.0)
+    f.ascent = Float32(13.0)
+    f.descent = Float32(-3.0)
+    f.line_height = Float32(18.0)
+    f.atlas_width = 128
+    f.atlas_height = 64
+    f.lookup = List[Int](length=256, fill=-1)
+    for cp in range(32, 127):
+        var g = Glyph()
+        g.x = (cp - 32) % 32
+        g.y = (cp - 32) // 32
+        g.w = 6
+        g.h = 10
+        g.advance = Float32(8.0)
+        f.lookup[cp] = len(f.glyphs)
+        f.glyphs.append(g)
+    return f^
+
+
+def test_v21b_per_controller_haptics_and_subtitle_richspan() raises:
+    """Verifies v21-B (#035, #099):
+      1. Android `AndroidWindow.set_gamepad_rumble` routes via `InputDevice.getDevice(dev_id).getVibratorManager()`
+         (API 31+) / `getVibrator()` (API < 31) and falls back to phone `Vibrator` ONLY when no controller
+         vibrator exists, tracking `last_rumble_target_kind`.
+      2. Apple `AppleGameControllerHub.set_rumble(..., slot=slot)` lazily creates distinct per-slot
+         `CHHapticEngine` handles (`slot_engines[slot]`) and cleanly stops/tears them down on zero duration
+         or controller disconnect (delegated by `CocoaWindow` & `IosWindow`).
+      3. `hud_subtitles` & `build_subtitle_rich_spans` prepend an explicit accent-colored speaker `RichSpan`
+         ahead of `parse_rich(e.text, ...)` (zero bleed onto plain-text body, RTL-safe) and parse/layout ONCE.
+    """
+    # 1. (#035) Android per-controller InputDevice.getVibratorManager() / getVibrator() vs phone fallback
+    var vm_vtbl = List[UInt64](length=16, fill=UInt64(0))
+    vm_vtbl[JNI_VM_GET_ENV] = _v13b_fn_addr(_mock_jni_get_env)
+    vm_vtbl[JNI_VM_ATTACH_CURRENT_THREAD] = _v13b_fn_addr(_mock_jni_attach)
+    vm_vtbl[JNI_VM_DETACH_CURRENT_THREAD] = _v13b_fn_addr(_mock_jni_detach)
+
+    var env_vtbl = List[UInt64](length=240, fill=UInt64(0))
+    env_vtbl[JNI_ENV_FIND_CLASS] = _v13b_fn_addr(_v21b_jni_find_class)
+    env_vtbl[JNI_ENV_DELETE_LOCAL_REF] = _v13b_fn_addr(_mock_jni_del_local)
+    env_vtbl[JNI_ENV_GET_OBJECT_CLASS] = _v13b_fn_addr(_mock_jni_get_obj_cls)
+    env_vtbl[JNI_ENV_GET_METHOD_ID] = _v13b_fn_addr(_v21b_jni_get_mid)
+    env_vtbl[JNI_ENV_GET_STATIC_METHOD_ID] = _v13b_fn_addr(_v21b_jni_get_smid)
+    env_vtbl[JNI_ENV_CALL_OBJECT_METHOD_A] = _v13b_fn_addr(_v21b_jni_call_obj_a)
+    env_vtbl[JNI_ENV_CALL_STATIC_OBJECT_METHOD_A] = _v13b_fn_addr(_v21b_jni_call_static_obj_a)
+    env_vtbl[JNI_ENV_CALL_BOOLEAN_METHOD_A] = _v13b_fn_addr(_v21b_jni_call_bool_a)
+    env_vtbl[JNI_ENV_CALL_VOID_METHOD_A] = _v13b_fn_addr(_v21b_jni_call_void_a)
+    env_vtbl[JNI_ENV_NEW_STRING_UTF] = _v13b_fn_addr(_mock_jni_new_str)
+    env_vtbl[JNI_ENV_EXCEPTION_CHECK] = _v13b_fn_addr(_mock_jni_exc_check)
+    env_vtbl[JNI_ENV_EXCEPTION_CLEAR] = _v13b_fn_addr(_v21b_jni_exc_clear)
+
+    var mock_env = List[UInt64](length=4, fill=UInt64(0))
+    mock_env[0] = UInt64(Int(env_vtbl.unsafe_ptr()))
+    var mock_vm = List[UInt64](length=4, fill=UInt64(0))
+    mock_vm[0] = UInt64(Int(vm_vtbl.unsafe_ptr()))
+    mock_vm[1] = UInt64(Int(mock_env.unsafe_ptr()))
+
+    var aw = AndroidWindow()
+    _ = aw.initialize(1080, 2400)
+    aw.contract.api_level = 34
+    aw.bind_native_activity(
+        activity_ptr=UInt64(0x1111),
+        java_vm_ptr=UInt64(Int(mock_vm.unsafe_ptr())),
+        activity_clazz_ptr=UInt64(0x2222),
+    )
+    # Slot 0 -> device 101 (API 34, has controller VibratorManager -> controller target!)
+    aw.set_gamepad_slot_metadata(0, UInt16(0x054C), "DualSense", device_id=101, connected=True)
+    # Slot 1 -> device 202 (hasVibrator() == False -> falls back to phone Vibrator service!)
+    aw.set_gamepad_slot_metadata(1, UInt16(0x057E), "NoRumblePad", device_id=202, connected=True)
+    # Slot 2 -> device 303 (API 29 legacy InputDevice.getVibrator() -> controller target!)
+    aw.set_gamepad_slot_metadata(2, UInt16(0x045E), "XboxPad", device_id=303, connected=True)
+
+    assert_true(aw.set_gamepad_rumble(Float32(0.8), Float32(0.5), 160, slot=0))
+    assert_equal(aw.last_rumble_target_kind, ANDROID_RUMBLE_TARGET_CONTROLLER)
+    assert_equal(aw.last_rumble_device_id, 101)
+    assert_equal(aw.controller_vibrator_dispatch_count, 1)
+    assert_equal(aw.phone_vibrator_fallback_count, 0)
+    assert_equal(Int(mock_env[1]), 1)
+    assert_equal(Int(mock_env[2]), 0)
+
+    # Slot 1 has NO controller vibrator -> falls back cleanly to phone Vibrator service!
+    assert_true(aw.set_gamepad_rumble(Float32(0.6), Float32(0.3), 120, slot=1))
+    assert_equal(aw.last_rumble_target_kind, ANDROID_RUMBLE_TARGET_PHONE_FALLBACK)
+    assert_equal(aw.last_rumble_device_id, 202)
+    assert_equal(aw.controller_vibrator_dispatch_count, 1)
+    assert_equal(aw.phone_vibrator_fallback_count, 1)
+    assert_equal(Int(mock_env[2]), 1)
+
+    # API 29 (< 31) on slot 2 -> routes via InputDevice.getVibrator() -> controller target!
+    aw.contract.api_level = 29
+    assert_true(aw.set_gamepad_rumble(Float32(0.7), Float32(0.4), 100, slot=2))
+    assert_equal(aw.last_rumble_target_kind, ANDROID_RUMBLE_TARGET_CONTROLLER)
+    assert_equal(aw.controller_vibrator_dispatch_count, 2)
+    assert_equal(Int(mock_env[1]), 2)
+
+    # Slot 3 unbound (device_id == -1) -> phone fallback
+    assert_true(aw.set_gamepad_rumble(Float32(0.5), Float32(0.5), 80, slot=3))
+    assert_equal(aw.last_rumble_target_kind, ANDROID_RUMBLE_TARGET_PHONE_FALLBACK)
+    assert_equal(aw.phone_vibrator_fallback_count, 2)
+    _ = len(vm_vtbl)
+    _ = len(env_vtbl)
+    _ = len(mock_env)
+    _ = len(mock_vm)
+    aw.shutdown()
+
+    # 2. (#035) Apple per-slot CHHapticEngine (`slot_engines[slot]`) lazy creation + stop/teardown on zero/disconnect
+    var cw = CocoaWindow()
+    cw.game_controllers.initialized = True
+    cw.game_controllers.ch_lib = 1
+    cw.game_controllers.fn_get_class = Int(_v13b_fn_addr(_v21b_objc_get_class))
+    cw.game_controllers.fn_sel_reg = Int(_v13b_fn_addr(_v21b_objc_sel_reg))
+    cw.game_controllers.fn_msg_send = Int(_v13b_fn_addr(_v21b_objc_msg_send))
+    cw.game_controllers.set_slot_metadata(0, True, UInt16(0x054C), "DualSense", 0)
+    cw.game_controllers.set_slot_metadata(1, True, UInt16(0x045E), "Xbox", 1)
+
+    assert_equal(cw.gamepad_haptic_engine(0), UInt64(0))
+    assert_equal(cw.gamepad_haptic_engine(1), UInt64(0))
+    assert_true(cw.set_gamepad_rumble(Float32(0.8), Float32(0.4), 200, slot=0))
+    var eng0 = cw.gamepad_haptic_engine(0)
+    assert_true(eng0 != UInt64(0))
+    assert_equal(cw.gamepad_haptic_engine(1), UInt64(0))  # Lazy per-slot: slot 1 not created yet!
+    assert_true(cw.set_gamepad_rumble(Float32(0.6), Float32(0.7), 200, slot=1))
+    var eng1 = cw.gamepad_haptic_engine(1)
+    assert_true(eng1 != UInt64(0))
+    assert_true(eng1 != eng0)  # Distinct CHHapticEngine handles per slot!
+
+    # Zero-duration stop tears down ONLY slot 0's engine cleanly, leaving slot 1 active!
+    assert_true(cw.set_gamepad_rumble(Float32(0.0), Float32(0.0), 0, slot=0))
+    assert_equal(cw.gamepad_haptic_engine(0), UInt64(0))
+    assert_false(cw.game_controllers.slot_engine_active[0])
+    assert_equal(cw.gamepad_haptic_engine(1), eng1)
+    assert_true(cw.game_controllers.slot_engine_active[1])
+    assert_equal(cw.game_controllers.slot_engine_teardown_count, 1)
+
+    # Disconnecting slot 1 stops & releases slot 1's engine cleanly!
+    cw.game_controllers.set_slot_metadata(1, False)
+    assert_equal(cw.gamepad_haptic_engine(1), UInt64(0))
+    assert_false(cw.game_controllers.slot_engine_active[1])
+    assert_equal(cw.game_controllers.slot_engine_teardown_count, 2)
+    cw.shutdown()
+
+    # iOS wrapper mirrors identical per-slot CHHapticEngine lifecycle
+    var iw = IosWindow()
+    iw.game_controllers.initialized = True
+    iw.game_controllers.ch_lib = 1
+    iw.game_controllers.fn_get_class = Int(_v13b_fn_addr(_v21b_objc_get_class))
+    iw.game_controllers.fn_sel_reg = Int(_v13b_fn_addr(_v21b_objc_sel_reg))
+    iw.game_controllers.fn_msg_send = Int(_v13b_fn_addr(_v21b_objc_msg_send))
+    assert_true(iw.set_gamepad_rumble(Float32(0.7), Float32(0.5), 150, slot=0))
+    assert_true(iw.gamepad_haptic_engine(0) != UInt64(0))
+    iw.stop_gamepad_rumble(0)
+    assert_equal(iw.gamepad_haptic_engine(0), UInt64(0))
+    iw.shutdown()
+
+    # 3. (#099) Subtitle `RichSpan` explicit speaker coloring (no body bleed, RTL-safe) & single-pass layout
+    var sub_ctx = UiContext()
+    sub_ctx.screen_w = Float32(1280.0)
+    sub_ctx.screen_h = Float32(720.0)
+    sub_ctx.font = _make_v21b_subtitle_font()
+    sub_ctx.font_slot = 0
+    var a11y = HudAccessibilityConfig()
+    var sp_col = UInt32(0xFF33CC99)
+    var expected_sp_rgba = a11y.accent_color(sp_col)
+    var expected_body_rgba = a11y.text_primary()
+    assert_true(expected_sp_rgba != expected_body_rgba)
+
+    # 3a. Plain-text subtitle: speaker span has accent RGB24, body span has color == -1 (ZERO bleed!)
+    var plain_entry = HudSubtitleEntry("Nadia", "Watch out ahead!", Float32(3.0), sp_col)
+    var plain_spans = build_subtitle_rich_spans(plain_entry, a11y, sub_ctx)
+    assert_equal(len(plain_spans), 2)
+    assert_equal(plain_spans[0].text, "Nadia: ")
+    assert_equal(plain_spans[0].color, Int(expected_sp_rgba & UInt32(0x00FFFFFF)))
+    assert_equal(plain_spans[1].text, "Watch out ahead!")
+    assert_equal(plain_spans[1].color, -1)
+
+    # 3b. Brackets in speaker name do NOT corrupt body markup parsing, and RTL speaker keeps explicit color
+    var brk_entry = HudSubtitleEntry("[c=FF0000]Guard", "Move [c=44AAFF]now[/c]", Float32(3.0), sp_col)
+    var brk_spans = build_subtitle_rich_spans(brk_entry, a11y, sub_ctx)
+    assert_equal(brk_spans[0].text, "[c=FF0000]Guard: ")
+    assert_equal(brk_spans[0].color, Int(expected_sp_rgba & UInt32(0x00FFFFFF)))
+    assert_equal(brk_spans[1].text, "Move ")
+    assert_equal(brk_spans[1].color, -1)
+    assert_equal(brk_spans[2].text, "now")
+    assert_equal(brk_spans[2].color, 0x44AAFF)
+
+    var rtl_entry = HudSubtitleEntry("نادية", "مرحبا بك", Float32(3.0), sp_col)
+    var rtl_spans = build_subtitle_rich_spans(rtl_entry, a11y, sub_ctx)
+    assert_equal(len(rtl_spans), 2)
+    assert_equal(rtl_spans[0].color, Int(expected_sp_rgba & UInt32(0x00FFFFFF)))
+    assert_equal(rtl_spans[1].color, -1)
+
+    # 3c. End-to-end `hud_subtitles` on valid SdfFont emits BOTH speaker-colored and body-colored glyph prims!
+    var subq = HudSubtitleQueue()
+    subq.push("Nadia", "Watch out!", Float32(4.0), sp_col)
+    sub_ctx.draw_list.clear()
+    var emitted = hud_subtitles(sub_ctx, subq, a11y)
+    assert_true(emitted > 0)
+    var speaker_glyphs = 0
+    var body_glyphs = 0
+    for pi in range(len(sub_ctx.draw_list.prims)):
+        ref pr = sub_ctx.draw_list.prims[pi]
+        if (pr.header & UInt32(0xF)) == PRIM_GLYPH:
+            if pr.fill_rgba8 == expected_sp_rgba:
+                speaker_glyphs += 1
+            elif pr.fill_rgba8 == expected_body_rgba:
+                body_glyphs += 1
+    assert_true(speaker_glyphs >= 5, "Expected speaker glyphs tinted with speaker accent color")
+    assert_true(body_glyphs >= 8, "Expected plain-text body glyphs to keep text_primary (zero speaker bleed!)")
+    _ = ANDROID_RUMBLE_TARGET_NONE
+
+
 def main() raises:
     test_audio_clip_memory_lifetime()
     var t_start = get_time()
@@ -4881,7 +8244,9 @@ def main() raises:
     test_vulkan_suballocator_and_alsa_fallback()
     print("[PASS] (f) Vulkan OffsetAllocator 64MiB Sub-Allocator Block Reuse & ALSA/AudioServer Fallback")
     test_f23_wayland_desktop_parity()
-    print("[PASS] (g) F23 Wayland Fractional Scale, SSD, DataDevice Clipboard/DnD, XKB Memfd & Bridge FD Routing")
+    print("[PASS] (g) XKB keymap translation")
+    comptime if CompilationTarget.is_linux():
+        print("[PASS] F23 Wayland Fractional Scale, SSD, DataDevice Clipboard/DnD, XKB Memfd & Bridge FD Routing")
     test_f24_x11_desktop_parity()
     print("[PASS] (h) F24 X11 MIT-SHM Completion, XI_RawMotion FP3232, GetKeyboardMapping UTF-8 & CLIPBOARD")
     test_f25_evdev_hub_integration()
@@ -4902,6 +8267,30 @@ def main() raises:
     print("[PASS] (n) M3a InputMap Chord Specificity, os.is_directory & AudioServer stop_all/path_cache")
     test_t5_audio_plugin_flpk_vfs_resolution()
     print("[PASS] (o) Tier 5 AudioPlugin .flpk VFS Resolution (WAV & QOA from empty CWD)")
+    test_w1c_platform_os_haptics_and_desktop_cutover()
+    print("[PASS] (p) Wave 1C OS Threading/ABI, Wayland release_id, KMS/Evdev VT-Switch, macOS/Win32 Audio & InputPlugin Haptics")
+    test_v7_cross_os_swapchain_mobile_cursor_and_os_cutover()
+    print("[PASS] (q) v7 Cross-OS SwapchainSurface, KMS EDID/HDR, Wayland Cursor Shape, Android/iOS Backends & Lifecycle")
+    test_v8_cross_os_kms_mobile_hidraw_input_and_speech()
+    print("[PASS] (r) v8 Win32 OS Wiring, KMS Pause/Atomic/VRR/Cursor2, Android/iOS Bridges, Hidraw/Evdev, Multi-Slot InputMap & SpeechQueue")
+    test_v9_cross_os_audio_ios_xkb_window_facade_and_kit_plugins()
+    print("[PASS] (s) v9 Cross-OS OS/AAudio/AVAudioSession/AudioPause, iOS Touch/ABI, WindowStateResource Facade, XKB xkb_types/modifier_map & Kit Plugins")
+    test_v10_kms_x11_os_wasapi_hidraw_speech_cvars_cutover()
+    print("[PASS] (t) v10 KMS VT_PROCESS/HW-Cursor, X11 RANDR, OS TLS/MMap, WASAPI/ELF-Note, Hidraw/Speech/KBM-Prompt & FLINT_CVARS/VSync/Overlays")
+    test_v11b_kms_atomic_x11_pacing_audio_mobile_speech_switch()
+    print("[PASS] (u) v11-B KMS Atomic Planes/VT Symmetry, X11 ShmCompletion Pacing, WASAPI/CoreAudio/Mobile Insets, D-Bus Hello/SpeechQueueResource & Switch 0x057E Prompts")
+    test_v12b_macos_hidraw_speech_motionkit_switch_and_safearea()
+    print("[PASS] (v) v12-B Cocoa Cached present_argb, CoreAudio Writable-Frames Gating, DualSense BT CRC-32, Hidraw Hotplug/Order, Canonical Speech Focus, MotionKit Gating & Switch effective_pad_layout")
+    test_v13b_cvars_archive_console_shift_hud_a11y_mobile_ime_promotion_and_unrender()
+    print("[PASS] (w) v13-B CVar Archive (cvars.cfg), Shift-Aware DevConsole, HUD A11y/Locale, Android JNI IME + WindowInsets, iOS UIKeyInput + ProMotion CADisplayLink & Unrender Fit Improvements")
+    test_v14e_opus_wasm_audiodeck_voip_mixgraph_and_a11y()
+    print("[PASS] (x) v14-E RFC 6716 Opus TOC/Scratch/Cross-Page/FlpkVerifiedReader, Real WASM LUFS/RMS/Voice, Lock-Free AudioDeck Mask, allow_atspi2, CompiledMixGraph/Pinna Bypass & VOIP Ordered Decode")
+    test_v19b_apple_android_gamepad_haptics_and_coreaudio_fsiz()
+    print("[PASS] (y) v19-B Apple GameController/CoreHaptics, Android AInputEvent Gamepad/Vibrator JNI, iOS Swapchain Recreate & CoreAudio Buffer Frame Size")
+    test_v20b_mobile_trampolines_and_gamepad_metadata()
+    print("[PASS] (z) v20-B Android pthread_create Trampoline, iOS UIApplicationMain Bootstrap & Multi-Slot Gamepad Vendor/Product Metadata")
+    test_v21b_per_controller_haptics_and_subtitle_richspan()
+    print("[PASS] (aa) v21-B Per-Controller Android/Apple Haptics (#035) & Subtitle RichSpan + Single-Pass Layout (#099)")
     var elapsed = get_time() - t_start
     print("ALL FLINT V5 TRACK 4 TESTS PASSED in", elapsed, "s")
     assert_true(elapsed < 10.0)

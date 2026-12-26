@@ -2,7 +2,8 @@
 from std.math import isfinite
 from flint.render.font import SdfFont
 from flint.ui.draw_list import UiDrawList, PRIM_GLYPH
-from flint.studio.ide_grid import IdeGrid, DEFAULT_BG
+from flint.studio.ide_grid import IdeGrid, DEFAULT_BG, WIDE_CONTINUATION
+from flint.studio.ide_pty import IdePty
 
 comptime HEADER = 40
 comptime CW = 9
@@ -150,22 +151,24 @@ def draw_workspace(
         var x = 0
         var top = Float32(HEADER + y * CH)
         while x < grid.cols:
-            var bg = grid.cells[y * grid.cols + x].bg
+            var bg = grid.cell(y, x).bg
             var start = x
             x += 1
-            while x < grid.cols and grid.cells[y * grid.cols + x].bg == bg:
+            while x < grid.cols and grid.cell(y, x).bg == bg:
                 x += 1
             if bg != DEFAULT_BG:
                 has_content = True
                 ui.add_rect(Float32(start * CW), top, Float32((x - start) * CW), CH, ui_color(bg))
         for col in range(grid.cols):
-            var cell = grid.cells[y * grid.cols + col]
+            var cell = grid.cell(y, col)
             var i = y * grid.cols + col
-            if cell.code > 32 or (i < len(marks) and marks[i]):
+            var tail = grid.mark(y, col)
+            if i < len(marks):
+                tail += marks[i]
+            # `WIDE_CONTINUATION` (code 0) is the right half of a wide glyph: nothing to draw.
+            if cell.code > 32 or (cell.code != WIDE_CONTINUATION and tail):
                 has_content = True
-                var cluster = String(chr(cell.code))
-                if i < len(marks):
-                    cluster += marks[i]
+                var cluster = String(chr(cell.code)) + tail
                 ui.add_text(
                     slot,
                     font,
@@ -199,6 +202,259 @@ def draw_workspace(
         )
 
 
+def strip_ansi_escapes(s: String) -> String:
+    """Strips ANSI CSI/OSC/ESC control sequences so raw escape bytes never appear in scrollback text."""
+    var b = s.as_bytes()
+    var n = len(b)
+    var out = List[UInt8](capacity=n)
+    var i = 0
+    while i < n:
+        var c = b[i]
+        if c == 0x1B:
+            i += 1
+            if i < n and b[i] == UInt8(91):  # '['
+                i += 1
+                while i < n and not (b[i] >= 0x40 and b[i] <= 0x7E):
+                    i += 1
+                if i < n:
+                    i += 1
+            elif i < n and b[i] == UInt8(93):  # ']'
+                i += 1
+                while i < n and b[i] != 0x07:
+                    if b[i] == 0x1B and i + 1 < n and b[i + 1] == UInt8(92):  # '\\'
+                        i += 1
+                        break
+                    i += 1
+                if i < n:
+                    i += 1
+            elif i < n:
+                i += 1
+        elif c >= 0x20 or c == 0x09:
+            out.append(c)
+            i += 1
+        else:
+            i += 1
+    return String(unsafe_from_utf8=out) if len(out) > 0 else String("")
+
+
+comptime IDE_TERM_CELL_W: Float32 = Float32(7.2)
+comptime IDE_TERM_PAD_X: Float32 = Float32(16.0)
+comptime IDE_TERM_LINE_H: Float32 = Float32(16.0)
+
+
+def ide_terminal_cols(width_px: Float32, min_cols: Int = 20) -> Int:
+    """Computes PTY/grid column count matching `draw_dockable_terminal_grid_ui` (`cell_w=7.2px`, `pad_x=16px`)."""
+    return max(min_cols, Int((width_px - IDE_TERM_PAD_X) / IDE_TERM_CELL_W))
+
+
+def draw_dockable_terminal_grid_ui(
+    mut ui: UiDrawList,
+    font_slot: Int,
+    font: SdfFont,
+    pty: IdePty,
+    grid: IdeGrid,
+    x: Float32,
+    y: Float32,
+    w: Float32,
+    h: Float32,
+    status: String = "",
+    focused: Bool = False,
+) -> Tuple[Float32, Float32, Float32, Float32]:
+    """Non-blocking GPU SDF `UiDrawList` dockable terminal backed by ANSI-parsed `IdeGrid`
+    (with scrollback fallback when scrolled up). Returns the real caret `(cx, cy, cw, ch)`."""
+    if w < Float32(64.0) or h < Float32(40.0):
+        return (x + Float32(8.0), y + Float32(26.0), Float32(2.0), Float32(14.0))
+    comptime OBS_L0: UInt32 = 0x0D1014
+    comptime OBS_L1: UInt32 = 0x161A20
+    comptime OBS_BORDER: UInt32 = 0x2C3440
+    comptime OBS_EMBER: UInt32 = 0xF59B4C
+    comptime OBS_TXT_PRI: UInt32 = 0xEEF2F7
+    comptime OBS_TXT_SEC: UInt32 = 0xA9B4C4
+    ui.push_clip(Int(x), Int(y), Int(x + w), Int(y + h))
+    var hdr_h = Float32(22.0)
+    ui.add_rect(x, y, w, h, ui_color(OBS_L0))
+    ui.add_rect(x, y, w, hdr_h, ui_color(OBS_L1))
+    ui.add_rect(x, y + hdr_h - Float32(1.0), w, Float32(1.0), ui_color(OBS_EMBER if focused else OBS_BORDER))
+
+    var title = String("Terminal PTY")
+    if status.byte_length() > 0:
+        title += " · " + status
+    elif pty.fd >= 0:
+        title += " · active (" + String(pty.scrollback_count()) + " lines)"
+    else:
+        title += " · idle"
+    if focused:
+        title += " · FOCUSED"
+    if font.valid:
+        ui.add_text(font_slot, font, title, x + Float32(8.0), y + Float32(15.0), Float32(11.0), ui_color(OBS_TXT_PRI))
+    else:
+        ui.add_rect(x + Float32(8.0), y + Float32(6.0), min(w - Float32(16.0), Float32(92.0)), Float32(8.0), ui_color(OBS_TXT_SEC))
+
+    var body_y = y + hdr_h + Float32(4.0)
+    var body_h = max(Float32(16.0), h - hdr_h - Float32(8.0))
+    var line_h = IDE_TERM_LINE_H
+    var cell_w = IDE_TERM_CELL_W
+    var vis_rows = max(1, Int(body_h / line_h))
+    var caret_x = x + Float32(8.0)
+    var caret_y = body_y + Float32(2.0)
+
+    var use_grid = (pty.scroll_offset == 0) and (grid.rows > 0) and (grid.cols > 0)
+    if use_grid:
+        var draw_rows = min(vis_rows, grid.rows)
+        var start_row = max(0, grid.rows - draw_rows)
+        if grid.y < draw_rows:
+            start_row = 0
+        var any_cell = False
+        var max_vis_cols = ide_terminal_cols(w, min_cols=1)
+        var draw_cols = min(grid.cols, max_vis_cols)
+        for r in range(draw_rows):
+            var gr = start_row + r
+            var ly = body_y + Float32(r) * line_h
+            # 1. Batched ANSI cell background spans
+            var bx = 0
+            while bx < draw_cols:
+                var bg = grid.cell(gr, bx).bg
+                var bstart = bx
+                bx += 1
+                while bx < draw_cols and grid.cell(gr, bx).bg == bg:
+                    bx += 1
+                if bg != DEFAULT_BG:
+                    any_cell = True
+                    ui.add_rect(
+                        x + Float32(8.0) + Float32(bstart) * cell_w,
+                        ly,
+                        Float32(bx - bstart) * cell_w,
+                        line_h,
+                        ui_color(bg),
+                    )
+            # 2. Batched same-(fg, underline) text runs skipping WIDE_CONTINUATION cells
+            var c = 0
+            while c < draw_cols:
+                var cell = grid.cell(gr, c)
+                if cell.code == WIDE_CONTINUATION:
+                    c += 1
+                    continue
+                var mark0 = grid.mark(gr, c)
+                var is_vis0 = (cell.code > 32) or (mark0.byte_length() > 0) or cell.underline
+                if not is_vis0:
+                    c += 1
+                    continue
+                var run_start = c
+                var run_fg = cell.fg
+                var run_ul = cell.underline
+                var run_txt = String("")
+                var run_cols = 0
+                while c < draw_cols:
+                    var cur = grid.cell(gr, c)
+                    if cur.code == WIDE_CONTINUATION:
+                        c += 1
+                        break
+                    if cur.fg != run_fg or cur.underline != run_ul:
+                        break
+                    var mk = grid.mark(gr, c)
+                    var cur_vis = (cur.code > 32) or (mk.byte_length() > 0) or cur.underline
+                    if not cur_vis:
+                        # Keep a single interior space only if next cell continues the same (fg, underline) run
+                        if c + 1 < draw_cols:
+                            var nxt = grid.cell(gr, c + 1)
+                            var nxt_mk = grid.mark(gr, c + 1)
+                            var nxt_vis = (nxt.code != WIDE_CONTINUATION) and (
+                                (nxt.code > 32) or (nxt_mk.byte_length() > 0) or nxt.underline
+                            )
+                            if nxt_vis and nxt.fg == run_fg and nxt.underline == run_ul:
+                                run_txt += " "
+                                run_cols += 1
+                                c += 1
+                                continue
+                        break
+                    var ch_code = cur.code if cur.code >= 32 else 32
+                    run_txt += String(chr(ch_code)) + mk
+                    run_cols += 1
+                    c += 1
+                    # Flush run right after a wide character whose trailing cell is WIDE_CONTINUATION
+                    if c < draw_cols and grid.cell(gr, c).code == WIDE_CONTINUATION:
+                        run_cols += 1
+                        c += 1
+                        break
+                if run_cols > 0:
+                    any_cell = True
+                    var rx = x + Float32(8.0) + Float32(run_start) * cell_w
+                    if font.valid:
+                        ui.add_text(font_slot, font, run_txt, rx, ly + Float32(12.0), Float32(11.5), ui_color(run_fg))
+                    else:
+                        var rw = min(w - Float32(16.0), Float32(max(1, run_cols)) * cell_w)
+                        ui.add_rect(rx, ly + Float32(4.0), rw, Float32(7.0), ui_color(run_fg))
+                    if run_ul:
+                        ui.add_rect(rx, ly + Float32(14.0), Float32(max(1, run_cols)) * cell_w, Float32(1.0), ui_color(run_fg))
+        if not any_cell:
+            var lines = pty.visible_scrollback_lines(vis_rows)
+            if len(lines) == 0:
+                var empty_msg = status if status.byte_length() > 0 else String("Dockable PTY ready (click to focus).")
+                if font.valid:
+                    ui.add_text(font_slot, font, empty_msg, x + Float32(8.0), body_y + Float32(12.0), Float32(11.0), ui_color(OBS_TXT_SEC))
+                else:
+                    ui.add_rect(x + Float32(8.0), body_y + Float32(4.0), min(w - Float32(16.0), Float32(110.0)), Float32(7.0), ui_color(OBS_TXT_SEC))
+            else:
+                for i in range(len(lines)):
+                    var clean = strip_ansi_escapes(lines[i])
+                    var ly = body_y + Float32(i) * line_h
+                    if font.valid:
+                        ui.add_text(font_slot, font, clean, x + Float32(8.0), ly + Float32(12.0), Float32(11.5), ui_color(OBS_TXT_PRI))
+                    else:
+                        var rw = min(w - Float32(16.0), Float32(max(4, clean.byte_length())) * Float32(6.0))
+                        ui.add_rect(x + Float32(8.0), ly + Float32(4.0), rw, Float32(7.0), ui_color(OBS_TXT_PRI))
+                var last_clean = strip_ansi_escapes(lines[len(lines) - 1])
+                caret_x = min(x + w - Float32(12.0), x + Float32(8.0) + Float32(last_clean.byte_length()) * cell_w)
+                caret_y = body_y + Float32(min(max(0, len(lines) - 1), vis_rows - 1)) * line_h + Float32(2.0)
+        else:
+            var cur_r = max(0, min(draw_rows - 1, grid.y - start_row))
+            var cur_c = max(0, min(grid.cols - 1, grid.x))
+            caret_x = min(x + w - Float32(12.0), x + Float32(8.0) + Float32(cur_c) * cell_w)
+            caret_y = body_y + Float32(cur_r) * line_h + Float32(2.0)
+    else:
+        var lines = pty.visible_scrollback_lines(vis_rows)
+        if len(lines) == 0:
+            var empty_msg = status if status.byte_length() > 0 else String("Dockable PTY ready (click to focus).")
+            if font.valid:
+                ui.add_text(font_slot, font, empty_msg, x + Float32(8.0), body_y + Float32(12.0), Float32(11.0), ui_color(OBS_TXT_SEC))
+            else:
+                ui.add_rect(x + Float32(8.0), body_y + Float32(4.0), min(w - Float32(16.0), Float32(110.0)), Float32(7.0), ui_color(OBS_TXT_SEC))
+        else:
+            for i in range(len(lines)):
+                var clean = strip_ansi_escapes(lines[i])
+                var ly = body_y + Float32(i) * line_h
+                if font.valid:
+                    ui.add_text(font_slot, font, clean, x + Float32(8.0), ly + Float32(12.0), Float32(11.5), ui_color(OBS_TXT_PRI))
+                else:
+                    var rw = min(w - Float32(16.0), Float32(max(4, clean.byte_length())) * Float32(6.0))
+                    ui.add_rect(x + Float32(8.0), ly + Float32(4.0), rw, Float32(7.0), ui_color(OBS_TXT_PRI))
+            var last_clean = strip_ansi_escapes(lines[len(lines) - 1])
+            caret_x = min(x + w - Float32(12.0), x + Float32(8.0) + Float32(last_clean.byte_length()) * cell_w)
+            caret_y = body_y + Float32(min(max(0, len(lines) - 1), vis_rows - 1)) * line_h + Float32(2.0)
+
+    if focused:
+        ui.add_rect(caret_x, caret_y, Float32(7.0), Float32(12.0), ui_color(OBS_EMBER))
+    ui.pop_clip()
+    return (caret_x, caret_y, Float32(7.0), Float32(14.0))
+
+
+def draw_dockable_terminal_ui(
+    mut ui: UiDrawList,
+    font_slot: Int,
+    font: SdfFont,
+    pty: IdePty,
+    x: Float32,
+    y: Float32,
+    w: Float32,
+    h: Float32,
+    status: String = "",
+    focused: Bool = False,
+):
+    """Non-blocking GPU SDF `UiDrawList` dockable terminal driven by `IdePty.visible_scrollback_lines`."""
+    var empty_grid = IdeGrid()
+    _ = draw_dockable_terminal_grid_ui(ui, font_slot, font, pty, empty_grid, x, y, w, h, status, focused)
+
+
 def raster_workspace(
     mut pixels: List[UInt32],
     mut font: SdfFont,
@@ -222,6 +478,9 @@ def raster_workspace(
         if c.code > 126:
             _ = font.ensure(c.code)
     for text in marks:
+        if text:
+            font.ensure_text(text)
+    for text in grid.marks:
         if text:
             font.ensure_text(text)
     for tab in tabs:

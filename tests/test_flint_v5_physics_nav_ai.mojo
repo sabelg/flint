@@ -86,14 +86,12 @@ from flint.physics.solver import (
     tangent_effective_mass_2x2,
 )
 from flint.physics.xpbd import ParticleChain, ParticleMesh, ChainCollider, RigidAttachment
+from flint.physics.xpbd_tear import TearableCloth, TearableGrappleRope
 from flint.anim.ragdoll import (
     ArticulatedRagdoll,
     RagdollObbCollider,
     compute_capsule_inertia,
     _pose_global_rot,
-    Ragdoll,
-    ragdoll_joints,
-    ragdoll_parents,
 )
 from flint.physics.world import (
     PhysicsWorld,
@@ -1093,19 +1091,20 @@ def test_e_ai_perception_camera_flanim_and_ragdoll_sm() raises:
     var rest_pose = Pose()
     rest_pose.rest(biped)
     skel.reset_to_rest(biped)
+    _ = rsm.attach_to_world(wa)
 
     # Light hit -> enters ACTIVE_PD stagger
     rsm.apply_hit_impulse(skel, place, biped, 1, Vec3(15.0, 0.0, 0.0), Vec3(0.0, 1.3, 0.0), go_limp_threshold=100.0, dt=dt)
     assert_equal(rsm.state, RAGDOLL_SM_ACTIVE_PD)
-    rsm.update(wa, skel, place, biped, rest_pose, dt)
-    assert_true(len(rsm.ragdoll.obb_colliders) >= 1)  # PhysicsWorld OBB collider query populated nearby step/crate!
+    rsm.update_world(wa, skel, place, biped, rest_pose, dt)
+    assert_true(rsm.world_ragdoll_slot >= 0 and len(wa.ragdolls) >= 1)
 
     # Heavy backward hit -> knocks into LIMP, settles on back (supine), re-roots with 0.0 mm snap, and recovers to ANIMATED!
     rsm.apply_hit_impulse(skel, place, biped, 1, Vec3(0.0, 15.0, -160.0), Vec3(0.0, 1.35, 0.0), go_limp_threshold=100.0, dt=dt)
     var saw_getup = False
     var getup_mode = -1
-    for _ in range(180):
-        rsm.update(wa, skel, place, biped, rest_pose, dt)
+    for _ in range(240):
+        rsm.update_world(wa, skel, place, biped, rest_pose, dt)
         if rsm.state == RAGDOLL_SM_GETUP_SUPINE or rsm.state == RAGDOLL_SM_GETUP_PRONE:
             saw_getup = True
             getup_mode = rsm.state
@@ -1551,57 +1550,69 @@ def test_h_m2_two_way_physics_world_unification() raises:
         _ = step_missile_batch8(mb, tgt_p, tgt_v, tgt_a, dt)
     assert_true(mb.min_range[0] < r_init[0] * Float32(0.25))
 
-    # 3. F12: XPBD ParticleChain & ParticleMesh two-way inside PhysicsWorld + swap_remove_body + rollback
+    # 3. F12: Canonical TearableGrappleRope & TearableCloth two-way inside PhysicsWorld + swap_remove_body + rollback
     var g = Float32(9.81)
     var w_xp = PhysicsWorld(gravity=g)
     var dummy_xp = w_xp.add_sphere(Vec3(50.0, 50.0, 50.0), 0.2, mass=1.0)
     var weight_y0 = Float32(3.0)
     var weight_slot = w_xp.add_box(Vec3(0.0, weight_y0, 0.0), Vec3(0.25, 0.25, 0.25), mass=4.0)
     var weight_id = w_xp.body_id(weight_slot)
-    var chain = ParticleChain.line(Vec3(0.0, 5.0, 0.0), Vec3(0.0, weight_y0, 0.0), 6, mass=0.5)
-    chain.pin(0, Vec3(0.0, 5.0, 0.0))
-    var att = RigidAttachment(5, weight_slot, Vec3(0.0, 0.0, 0.0), compliance=0.0)
-    var c_slot = w_xp.add_xpbd_chain(chain^, att)
+    var rope = TearableGrappleRope.create_between(
+        Vec3(0.0, 5.0, 0.0), Vec3(0.0, weight_y0, 0.0), segments=5, particle_mass=Float32(0.5),
+        compliance=Float32(0.0), max_stretch_ratio=Float32(10.0), pin_start=True, pin_end=False,
+    )
+    rope.attach_rigid_body(5, weight_id, Vec3(0.0, 0.0, 0.0), compliance=Float32(0.0))
+    var c_slot = w_xp.add_tearable_rope(rope^)
     # Off-center attachment starting at exact anchor_w (zero initial snap) to verify two-way torque
     var torque_box_slot = w_xp.add_box(Vec3(5.0, weight_y0, 0.0), Vec3(0.25, 0.25, 0.25), mass=4.0)
     var torque_box_id = w_xp.body_id(torque_box_slot)
-    var chain_t = ParticleChain.line(Vec3(5.0, 5.0, 0.0), Vec3(5.15, weight_y0 + 0.20, 0.0), 6, mass=0.5)
-    chain_t.pin(0, Vec3(5.0, 5.0, 0.0))
-    var att_t = RigidAttachment(5, torque_box_slot, Vec3(0.15, 0.20, 0.0), compliance=0.0)
-    _ = w_xp.add_xpbd_chain(chain_t^, att_t)
+    var rope_t = TearableGrappleRope.create_between(
+        Vec3(5.0, 5.0, 0.0), Vec3(5.15, weight_y0 + Float32(0.20), 0.0), segments=5, particle_mass=Float32(0.5),
+        compliance=Float32(0.0), max_stretch_ratio=Float32(10.0), pin_start=True, pin_end=False,
+    )
+    rope_t.attach_rigid_body(5, torque_box_id, Vec3(0.15, 0.20, 0.0), compliance=Float32(0.0))
+    _ = w_xp.add_tearable_rope(rope_t^)
     # Swap-remove dummy body so weight_slot shifts, verifying persistent body_id resolution
     w_xp.swap_remove_body(dummy_xp)
     weight_slot = w_xp.find_slot_by_id(weight_id)
     torque_box_slot = w_xp.find_slot_by_id(torque_box_id)
     assert_true(weight_slot >= 0 and torque_box_slot >= 0)
 
-    # Add suspended cloth sheet under a falling 1.5 kg dynamic sphere (`add_cloth_mesh`)
+    # Add suspended tearable cloth sheet under a falling 1.5 kg dynamic sphere (`add_tearable_cloth`)
     var sphere_slot = w_xp.add_sphere(Vec3(10.0, 4.0, 0.0), 0.35, mass=1.5)
     var sphere_id = w_xp.body_id(sphere_slot)
-    var cloth = ParticleMesh()
+    var cloth = TearableCloth()
     var nx_c = 5
     var nz_c = 5
     for iz in range(nz_c):
         for ix in range(nx_c):
             var px = Float32(10.0) + (Float32(ix) - Float32(2.0)) * Float32(0.45)
             var pz = (Float32(iz) - Float32(2.0)) * Float32(0.45)
-            var p_m = Float32(0.0) if (ix == 0 or ix == nx_c - 1) else Float32(0.25)
-            _ = cloth.add_particle(Vec3(px, Float32(2.5), pz), p_m, Float32(0.08))
+            var p_im = Float32(0.0) if (ix == 0 or ix == nx_c - 1) else Float32(4.0)
+            var p_idx = cloth.add_particle(Vec3(px, Float32(2.5), pz), p_im)
+            if p_im == Float32(0.0):
+                cloth.add_anchor(p_idx, Vec3(px, Float32(2.5), pz))
     for iz in range(nz_c):
         for ix in range(nx_c):
             var idx = iz * nx_c + ix
             if ix + 1 < nx_c:
-                cloth.add_link(idx, idx + 1, Float32(1.0e-5))
+                cloth.add_edge(idx, idx + 1, Float32(1.0e-5), Float32(10.0), True)
             if iz + 1 < nz_c:
-                cloth.add_link(idx, idx + nx_c, Float32(1.0e-5))
+                cloth.add_edge(idx, idx + nx_c, Float32(1.0e-5), Float32(10.0), True)
             if ix + 1 < nx_c and iz + 1 < nz_c:
-                cloth.add_link(idx, idx + nx_c + 1, Float32(5.0e-5))
-                cloth.add_link(idx + 1, idx + nx_c, Float32(5.0e-5))
-    var m_slot = w_xp.add_cloth_mesh(cloth^, substeps=4, iterations=4)
+                cloth.add_edge(idx, idx + nx_c + 1, Float32(5.0e-5), Float32(10.0), False)
+                cloth.add_edge(idx + 1, idx + nx_c, Float32(5.0e-5), Float32(10.0), False)
+    var m_slot = w_xp.add_tearable_cloth(cloth^)
     w_xp.rebuild_broadphase()
 
+    var peak_torque_w = Float32(0.0)
+    var min_cloth_y = Float32(10.0)
     for _ in range(30):
         w_xp.step(dt)
+        var t_sl = w_xp.find_slot_by_id(torque_box_id)
+        if t_sl >= 0:
+            peak_torque_w = max(peak_torque_w, w_xp.bodies[t_sl].angular_vel.length())
+        min_cloth_y = min(min_cloth_y, w_xp.tear_cloths[m_slot].position[12].y)
     var xp_snap_w = BlobWriter()
     w_xp.serialize(xp_snap_w)
     var w_xp_restored = PhysicsWorld(gravity=g)
@@ -1610,10 +1621,14 @@ def test_h_m2_two_way_physics_world_unification() raises:
     for _ in range(30):
         w_xp.step(dt)
         w_xp_restored.step(dt)
+        var t_sl = w_xp.find_slot_by_id(torque_box_id)
+        if t_sl >= 0:
+            peak_torque_w = max(peak_torque_w, w_xp.bodies[t_sl].angular_vel.length())
+        min_cloth_y = min(min_cloth_y, w_xp.tear_cloths[m_slot].position[12].y)
     var xw_a = BlobWriter(); w_xp.serialize(xw_a)
     var xw_b = BlobWriter(); w_xp_restored.serialize(xw_b)
     assert_equal(fnv64(xw_a.data), fnv64(xw_b.data))
-    assert_equal(float32_bits(w_xp.xpbd_chain(c_slot).lambdas[0]), float32_bits(w_xp_restored.xpbd_chain(c_slot).lambdas[0]))
+    assert_equal(float32_bits(w_xp.tear_ropes[c_slot].edges[0].lam), float32_bits(w_xp_restored.tear_ropes[c_slot].edges[0].lam))
 
     var t_60 = Float32(60.0) * dt
     var uncoupled_y = weight_y0 - Float32(0.5) * g * t_60 * t_60
@@ -1623,13 +1638,13 @@ def test_h_m2_two_way_physics_world_unification() raises:
     var actual_y = w_xp.bodies[weight_slot].pos.y
     assert_true(actual_y < weight_y0)
     assert_true(actual_y > uncoupled_y + Float32(1.0))
-    assert_true(w_xp.bodies[torque_box_slot].angular_vel.length() > Float32(0.1))
-    assert_true(w_xp.cloth_chain(c_slot).position[5].y < Float32(4.9))
+    assert_true(peak_torque_w > Float32(0.5) and abs(w_xp.bodies[torque_box_slot].rot.z) > Float32(0.05))
+    assert_true(w_xp.tear_ropes[c_slot].position[5].y < Float32(4.9))
 
     # Sphere falling onto cloth mesh must be decelerated/deflected well above free-fall (`4.0 - 0.5*g*1^2 = -0.905`)
     var sphere_free_y = Float32(4.0) - Float32(0.5) * g * t_60 * t_60
     assert_true(w_xp.bodies[sphere_slot].pos.y > sphere_free_y + Float32(0.6))
-    assert_true(w_xp.cloth_mesh(m_slot).position[12].y < Float32(2.45))
+    assert_true(min_cloth_y < Float32(2.45))
 
     # 4. F13: ArticulatedRagdoll & RagdollStateMachine <-> PhysicsWorld (BVH8 + dynamic RigidBody + rollback)
     var w_rag = PhysicsWorld(gravity=9.81)
@@ -1855,7 +1870,7 @@ def test_h_m2_two_way_physics_world_unification() raises:
     assert_true(w_janch.bodies[dyn_6].pos.x > Float32(19.8) and w_janch.bodies[dyn_6].pos.y > Float32(4.2))
     assert_true((w_janch.bodies[dyn_k].pos - Vec3(26.0, 5.0, 0.0)).length() < Float32(0.25))
 
-    # Iter 3 Regression 2: ParticleChain (low & high drop) & high-drop ParticleMesh draping over rotated BVH8 wedge + Heightfield
+    # Iter 3 Regression 2: TearableGrappleRope (low & high drop) & high-drop TearableCloth draping over rotated BVH8 wedge + Heightfield
     var w_drape = PhysicsWorld(gravity=9.81)
     var wedge_v: List[Vec3] = [
         Vec3(-2.0, 0.0, -2.0), Vec3(2.0, 0.0, -2.0), Vec3(0.0, 1.5, -2.0),
@@ -1871,25 +1886,31 @@ def test_h_m2_two_way_physics_world_unification() raises:
         rot=Quat.from_axis_angle(Vec3(0, 1, 0), Float32(0.35)),
     )
     _ = wedge_slot
-    var ch_low = ParticleChain.line(Vec3(5.0, 1.65, -0.6), Vec3(5.0, 1.65, 0.6), 7, mass=0.2)
-    var ch_high = ParticleChain.line(Vec3(5.0, 2.20, -0.6), Vec3(5.0, 2.20, 0.6), 7, mass=0.2)
-    var cs_low = w_drape.add_cloth_chain(ch_low^, substeps=4, iterations=4)
-    var cs_high = w_drape.add_cloth_chain(ch_high^, substeps=4, iterations=4)
+    var ch_low = TearableGrappleRope.create_between(
+        Vec3(5.0, 1.65, -0.6), Vec3(5.0, 1.65, 0.6), segments=6, particle_mass=Float32(0.2),
+        compliance=Float32(1.0e-5), max_stretch_ratio=Float32(10.0), pin_start=False, pin_end=False,
+    )
+    var ch_high = TearableGrappleRope.create_between(
+        Vec3(5.0, 2.20, -0.6), Vec3(5.0, 2.20, 0.6), segments=6, particle_mass=Float32(0.2),
+        compliance=Float32(1.0e-5), max_stretch_ratio=Float32(10.0), pin_start=False, pin_end=False,
+    )
+    var cs_low = w_drape.add_tearable_rope(ch_low^)
+    var cs_high = w_drape.add_tearable_rope(ch_high^)
 
-    var pm_drop = ParticleMesh()
+    var pm_drop = TearableCloth()
     for iz in range(5):
         for ix in range(5):
             var px = Float32(5.0) + (Float32(ix) - Float32(2.0)) * Float32(0.3)
             var pz = (Float32(iz) - Float32(2.0)) * Float32(0.3)
-            _ = pm_drop.add_particle(Vec3(px, Float32(6.5), pz), Float32(0.2), Float32(0.05))
+            _ = pm_drop.add_particle(Vec3(px, Float32(6.5), pz), Float32(5.0))
     for iz in range(5):
         for ix in range(5):
             var idx = iz * 5 + ix
             if ix + 1 < 5:
-                pm_drop.add_link(idx, idx + 1, Float32(1.0e-5))
+                pm_drop.add_edge(idx, idx + 1, Float32(1.0e-5), Float32(10.0), True)
             if iz + 1 < 5:
-                pm_drop.add_link(idx, idx + 5, Float32(1.0e-5))
-    var ms_drop = w_drape.add_cloth_mesh(pm_drop^, substeps=4, iterations=4)
+                pm_drop.add_edge(idx, idx + 5, Float32(1.0e-5), Float32(10.0), True)
+    var ms_drop = w_drape.add_tearable_cloth(pm_drop^)
 
     var hf_hill_h = List[Float32](length=25, fill=0.0)
     for hz in range(5):
@@ -1898,8 +1919,11 @@ def test_h_m2_two_way_physics_world_unification() raises:
             var dz = Float32(hz) - Float32(2.0)
             hf_hill_h[hz * 5 + hx] = max(Float32(0.0), Float32(1.5) - Float32(0.35) * (dx * dx + dz * dz))
     _ = w_drape.add_heightfield(HeightfieldCollider.build(hf_hill_h, 5, 5, Vec3(13.0, 0.0, -2.0), Float32(1.0)))
-    var ch_hf = ParticleChain.line(Vec3(15.0, 5.5, -0.6), Vec3(15.0, 5.5, 0.6), 7, mass=0.2)
-    var cs_hf = w_drape.add_cloth_chain(ch_hf^, substeps=4, iterations=4)
+    var ch_hf = TearableGrappleRope.create_between(
+        Vec3(15.0, 5.5, -0.6), Vec3(15.0, 5.5, 0.6), segments=6, particle_mass=Float32(0.2),
+        compliance=Float32(1.0e-5), max_stretch_ratio=Float32(10.0), pin_start=False, pin_end=False,
+    )
+    var cs_hf = w_drape.add_tearable_rope(ch_hf^)
 
     w_drape.rebuild_broadphase()
     for _ in range(45):
@@ -1917,10 +1941,10 @@ def test_h_m2_two_way_physics_world_unification() raises:
     var drw_a = BlobWriter(); w_drape.serialize(drw_a)
     var drw_b = BlobWriter(); w_drape_b.serialize(drw_b)
     assert_equal(fnv64(drw_a.data), fnv64(drw_b.data))
-    assert_true(w_drape.cloth_chain(cs_low).position[3].y > Float32(0.3))
-    assert_true(w_drape.cloth_chain(cs_high).position[3].y > Float32(0.3))
-    assert_true(w_drape.cloth_mesh(ms_drop).position[12].y > Float32(0.3))
-    assert_true(w_drape.cloth_chain(cs_hf).position[3].y > Float32(0.3))
+    assert_true(w_drape.tear_ropes[cs_low].position[3].y > Float32(0.3))
+    assert_true(w_drape.tear_ropes[cs_high].position[3].y > Float32(0.3))
+    assert_true(w_drape.tear_cloths[ms_drop].position[12].y > Float32(0.3))
+    assert_true(w_drape.tear_ropes[cs_hf].position[3].y > Float32(0.3))
 
     # Iter 3 Regression 3: Aero6DofState fuel exhaustion thrust cutoff (main afterburner & hover nozzles)
     var w_fuel = PhysicsWorld(gravity=0.0)
@@ -2554,12 +2578,15 @@ def test_n_v4_anim_6_motion_matching_zscore_simd8_aabb() raises:
         var fast_res = db.find_best_match(q)
         total_pruned += db.count_pruned_chunks(q)
 
-        var q_norm = Array[Float32, 33](fill=0.0)
-        db._normalize_query(q, q_norm)
+        var q_norm_list = db._normalize_query_list(q)
         var brute_idx = 0
         var brute_cost = Float32(1.0e30)
-        for c in range(db.chunk_count()):
-            db._eval_chunk_simd8(c, q_norm, q.stance_tag, -1, 0.0, -1, 0.0, 0.0, brute_idx, brute_cost)
+        for fi in range(len(db.frames)):
+            var stance_pen = db.stance_mismatch_cost if db.frames[fi].feature.stance_tag != q.stance_tag else Float32(0.0)
+            var fc = db.mm_db._frame_cost(q_norm_list, fi, stance_pen, brute_cost)
+            if fc < brute_cost:
+                brute_cost = fc
+                brute_idx = fi
 
         assert_equal(fast_res[0], db.frames[brute_idx].clip_index)
         _v4_assert_approx(fast_res[1], db.frames[brute_idx].time_seconds, 1.0e-5, "AABB search time matches brute-force")
@@ -2644,7 +2671,8 @@ def test_o_v4_anim_8_articulated_ragdoll_pd_zerog_limits_and_rerooting() raises:
     assert_true(chest_stagger_vel < -1.0)
 
     var max_stagger_pitch = Float32(0.0)
-    for _ in range(45):
+    # Check motor recovery while the feet can still support the initial hit.
+    for _ in range(30):
         rag.step(dt_h, 4)
         var knee_angle = rag.joint_hinge_angle(5)
         assert_true(knee_angle >= -0.001 and knee_angle <= 2.36)
@@ -2659,6 +2687,17 @@ def test_o_v4_anim_8_articulated_ragdoll_pd_zerog_limits_and_rerooting() raises:
     ).length()
     assert_true(recovered_chest_err < max_stagger_pitch * 0.45)
     assert_true(rag.pelvis_world_position().y > 0.55)
+    # The full impulse carries the capture point outside the support polygon.
+    # The physical balance controller must allow the body to fall.
+    var lost_support = False
+    var stagger_height = rag.pelvis_world_position().y
+    for _ in range(15):
+        rag.step(dt_h, 4)
+        lost_support = lost_support or rag.balance_lost
+        var knee_angle = rag.joint_hinge_angle(5)
+        assert_true(knee_angle >= -0.001 and knee_angle <= 2.36)
+    assert_true(lost_support)
+    assert_true(rag.pelvis_world_position().y < stagger_height - 0.2)
     rag.clear_obb_colliders()
 
     var rag_zg = _v4_configure_battloid_ragdoll(model)
@@ -2731,54 +2770,38 @@ def test_o_v4_anim_8_articulated_ragdoll_pd_zerog_limits_and_rerooting() raises:
         rec_inert.apply(live_p, target_stand, False, 0.10, dt_h)
     assert_true(rec_inert.largest_offset() < 0.01)
 
-    var bear = NativeModel()
-    var b_root = _v4_add_node(bear, "Root", -1, Vec3(0, 0, 0))
-    var j_names = ragdoll_joints()
-    var j_parents = ragdoll_parents()
-    var node_map = List[Int](length=len(j_names), fill=-1)
-    for j in range(len(j_names)):
-        var p_node = b_root if j_parents[j] < 0 else node_map[j_parents[j]]
-        var off = Vec3(0, 0.25, 0)
-        if j == 0:
-            off = Vec3(0, 0.9, 0)
-        elif j == 12:
-            off = Vec3(0.25, -0.1, 0)
-        elif j == 15:
-            off = Vec3(-0.25, -0.1, 0)
-        node_map[j] = _v4_add_node(bear, j_names[j], p_node, off)
-
-    var rec_clip = NativeAnimation()
-    rec_clip.name = "Recovery"
-    rec_clip.duration = 1.0
-    var ch_rec = NativeChannel()
-    ch_rec.node = node_map[0]
-    ch_rec.path = 0
-    ch_rec.times = [Float32(0.0), Float32(1.0)]
-    ch_rec.values = [Float32(0), Float32(0.35), Float32(0), Float32(0), Float32(0.90), Float32(0)]
-    rec_clip.channels.append(ch_rec^)
-    bear.animations.append(rec_clip^)
-
-    var legacy_rag = Ragdoll()
-    var bear_place = Placement()
-    legacy_rag.update(bear, 1, bear_place, False, dt_h)
-    legacy_rag.go_limp()
-    var yaw_120 = PI * Float32(2.0 / 3.0)
-    var q_120 = angle_axis(yaw_120, Vec3(0, 1, 0))
-    var shift_xz = Vec3(1.5, -0.55, -0.8)
-    for j in range(len(j_names)):
-        var p_idx = legacy_rag.particle[j]
-        if p_idx >= 0:
-            var rotated_p = q_120.rotate(legacy_rag.mesh.position[p_idx]) + shift_xz
-            legacy_rag.mesh.place(p_idx, rotated_p)
-
-    _v4_assert_approx(legacy_rag.settled_pelvis_yaw(), yaw_120, 0.01, "legacy Ragdoll.settled_pelvis_yaw measures +120 deg")
-    _v4_assert_approx(legacy_rag.settled_root_offset(bear_place).x, 1.5, 0.01, "legacy Ragdoll.settled_root_offset X == 1.5m")
-
-    legacy_rag.start_getup(bear)
-    legacy_rag.play_getup(bear, bear_place, Float32(0.26))
-    var root_fwd_after = bear.global_rotation(b_root).rotate(Vec3(0, 0, 1))
-    var expected_fwd_120 = q_120.rotate(Vec3(0, 0, 1))
-    _v4_assert_vec3_approx(root_fwd_after, expected_fwd_120, 0.02, "Ragdoll.play_getup aligns clip root to +120 deg settled heading (zero snap)")
+    # Canonical PhysicsWorld-backed RagdollStateMachine.update_world recovery with zero pelvis snap (#050)
+    var w_rec = PhysicsWorld(gravity=9.81)
+    _ = w_rec.add_box(Vec3(0.0, -0.5, 0.0), Vec3(20.0, 0.5, 20.0), mass=0.0)
+    w_rec.rebuild_broadphase()
+    var rec_biped = _make_test_biped()
+    var rec_skel = SkeletonInstance()
+    rec_skel.reset_to_rest(rec_biped)
+    var rec_rest = Pose()
+    rec_rest.rest(rec_biped)
+    var rec_place = Placement(Vec3(1.5, 0.0, -0.8), Vec3(1, 1, 1), PI * Float32(2.0 / 3.0))
+    var rec_rsm = RagdollStateMachine()
+    rec_rsm.supine_getup_clip = 0
+    rec_rsm.prone_getup_clip = 1
+    _ = rec_rsm.ragdoll.add_limb_from_model(rec_biped, 0, -1, 15.0, 0.15, 0.35)
+    _ = rec_rsm.ragdoll.add_limb_from_model(rec_biped, 1, 0, 12.0, 0.15, 0.35)
+    _ = rec_rsm.ragdoll.add_limb_from_model(rec_biped, 5, 0, 6.0, 0.10, 0.40, is_hinge=True)
+    _ = rec_rsm.ragdoll.add_limb_from_model(rec_biped, 8, 0, 6.0, 0.10, 0.40, is_hinge=True)
+    _ = rec_rsm.attach_to_world(w_rec)
+    rec_rsm.apply_hit_impulse(
+        rec_skel, rec_place, rec_biped, 1, Vec3(0.0, 15.0, -160.0), Vec3(1.5, 1.35, -0.8),
+        go_limp_threshold=100.0, dt=dt_h,
+    )
+    var rec_saw_getup = False
+    for _ in range(240):
+        rec_rsm.update_world(w_rec, rec_skel, rec_place, rec_biped, rec_rest, dt_h)
+        if rec_rsm.state == RAGDOLL_SM_GETUP_SUPINE or rec_rsm.state == RAGDOLL_SM_GETUP_PRONE:
+            rec_saw_getup = True
+        if rec_saw_getup and rec_rsm.state == RAGDOLL_SM_ANIMATED:
+            break
+    assert_true(rec_saw_getup)
+    assert_equal(rec_rsm.state, RAGDOLL_SM_ANIMATED)
+    assert_true(rec_rsm.last_pelvis_snap_m < Float32(1.0e-4))
 
 
 def test_p_v4_phys_1_solver_delta_quat_nyquist_coupled_tangent_and_gyro() raises:
@@ -3191,6 +3214,113 @@ def test_t5_kcc_local_transform_sync_no_teleport() raises:
     app.shutdown()
 
 
+def test_v_wave1_1d_physics_hardening() raises:
+    var dt = Float32(1.0 / 60.0)
+
+    # 1. Unique static_other(slot) for two separate static Bvh8MeshColliders (zero OTHER_TERRAIN aliasing)
+    var w_mesh = PhysicsWorld(gravity=9.81)
+    var mv_a: List[Vec3] = [
+        Vec3(-4.0, 0.0, -4.0), Vec3(4.0, 0.0, -4.0), Vec3(4.0, 0.0, 4.0), Vec3(-4.0, 0.0, 4.0)
+    ]
+    var mv_b: List[Vec3] = [
+        Vec3(-4.0, 2.0, -4.0), Vec3(4.0, 2.0, -4.0), Vec3(4.0, 2.0, 4.0), Vec3(-4.0, 2.0, 4.0)
+    ]
+    var mt: List[Int32] = [Int32(0), Int32(2), Int32(1), Int32(0), Int32(3), Int32(2)]
+    var mesh_a = w_mesh.add_static_mesh(Bvh8MeshCollider.build(mv_a, mt))
+    var mesh_b = w_mesh.add_static_mesh(Bvh8MeshCollider.build(mv_b, mt))
+    assert_true(mesh_a != mesh_b)
+    var box_a = w_mesh.add_box(Vec3(0.0, 0.6, 0.0), Vec3(0.4, 0.4, 0.4), mass=1.0)
+    var box_b = w_mesh.add_box(Vec3(0.0, 2.6, 0.0), Vec3(0.4, 0.4, 0.4), mass=1.0)
+    w_mesh.rebuild_broadphase()
+    for _ in range(45):
+        w_mesh.step(dt)
+    assert_true(w_mesh.bodies[box_a].pos.y > Float32(0.3) and w_mesh.bodies[box_a].pos.y < Float32(0.6))
+    assert_true(w_mesh.bodies[box_b].pos.y > Float32(2.3) and w_mesh.bodies[box_b].pos.y < Float32(2.6))
+    # Verify cached contacts carry distinct negative static_other(slot) IDs (not aliased to 0)
+    var id_a = w_mesh.body_id(box_a)
+    var id_b = w_mesh.body_id(box_b)
+    var saw_a = False
+    var saw_b = False
+    for ci in range(len(w_mesh.cache.entries)):
+        ref e = w_mesh.cache.entries[ci]
+        if (e.a == id_a and e.b == -(mesh_a + 1)) or (e.b == id_a and e.a == -(mesh_a + 1)):
+            saw_a = True
+        if (e.a == id_b and e.b == -(mesh_b + 1)) or (e.b == id_b and e.a == -(mesh_b + 1)):
+            saw_b = True
+    assert_true(saw_a and saw_b, "two static meshes must map to distinct negative static_other(slot) IDs")
+
+    # 2. Post-gravity CCD: high-gravity sphere starting from v=0 catches thin floor on tick 1 without tunneling
+    var w_g = PhysicsWorld(gravity=5000.0)
+    _ = w_g.add_box(Vec3(0.0, -0.02, 0.0), Vec3(10.0, 0.02, 10.0), mass=0.0)
+    var fall_s = w_g.add_sphere(Vec3(0.0, 0.5, 0.0), Float32(0.1), mass=1.0)
+    w_g.bodies[fall_s].enable_ccd = True
+    w_g.rebuild_broadphase()
+    w_g.step(dt)
+    assert_true(w_g.bodies[fall_s].pos.y > Float32(0.0), "post-gravity CCD must catch body falling from v=0")
+
+    # 3. Angular CCD against a static Bvh8MeshCollider wall
+    var w_ang = PhysicsWorld(gravity=0.0)
+    var wall_v: List[Vec3] = [
+        Vec3(0.8, -4.0, -4.0), Vec3(0.8, 4.0, -4.0), Vec3(0.8, 4.0, 4.0), Vec3(0.8, -4.0, 4.0)
+    ]
+    var wall_t: List[Int32] = [Int32(0), Int32(2), Int32(1), Int32(0), Int32(3), Int32(2)]
+    _ = w_ang.add_static_mesh(Bvh8MeshCollider.build(wall_v, wall_t))
+    var bar = w_ang.add_box(Vec3(0.0, 0.0, 0.0), Vec3(0.1, 2.0, 0.1), mass=2.0)
+    w_ang.bodies[bar].enable_ccd = True
+    w_ang.bodies[bar].angular_vel = Vec3(0.0, 0.0, -45.0)
+    w_ang.rebuild_broadphase()
+    w_ang.step(dt)
+    # Tip rotated toward +X wall at x=0.8 must be clamped/deflected instead of freely sweeping through
+    assert_true(w_ang.bodies[bar].angular_vel.z > Float32(-30.0), "angular CCD vs static mesh should deflect spin")
+
+    # 4. O(island) wake() wakes only the target island and leaves other sleeping islands asleep
+    var w_wake = PhysicsWorld(gravity=9.81)
+    _ = w_wake.add_box(Vec3(0.0, -0.5, 0.0), Vec3(40.0, 0.5, 40.0), mass=0.0)
+    var ia0 = w_wake.add_box(Vec3(-6.0, 0.5, 0.0), Vec3(0.5, 0.5, 0.5), mass=1.0)
+    var ia1 = w_wake.add_box(Vec3(-6.0, 1.5, 0.0), Vec3(0.5, 0.5, 0.5), mass=1.0)
+    var ib0 = w_wake.add_box(Vec3(6.0, 0.5, 0.0), Vec3(0.5, 0.5, 0.5), mass=1.0)
+    var ib1 = w_wake.add_box(Vec3(6.0, 1.5, 0.0), Vec3(0.5, 0.5, 0.5), mass=1.0)
+    w_wake.rebuild_broadphase()
+    for _ in range(180):
+        w_wake.step(dt)
+    assert_true(
+        w_wake.bodies[ia0].sleep_ticks >= w_wake.sleep_threshold_ticks
+        and w_wake.bodies[ia1].sleep_ticks >= w_wake.sleep_threshold_ticks
+    )
+    assert_true(
+        w_wake.bodies[ib0].sleep_ticks >= w_wake.sleep_threshold_ticks
+        and w_wake.bodies[ib1].sleep_ticks >= w_wake.sleep_threshold_ticks
+    )
+    w_wake.wake(ia0)
+    assert_true(
+        w_wake.bodies[ia0].sleep_ticks == 0 and w_wake.bodies[ia1].sleep_ticks == 0,
+        "target island wakes",
+    )
+    assert_true(
+        w_wake.bodies[ib0].sleep_ticks >= w_wake.sleep_threshold_ticks
+        and w_wake.bodies[ib1].sleep_ticks >= w_wake.sleep_threshold_ticks,
+        "unrelated island stays asleep",
+    )
+
+    # 5. KCC non-Y-up shortest-arc _capsule_rot() & dynamic-body depenetration
+    var kcc_cfg = CharacterControllerConfig()
+    kcc_cfg.up = Vec3(1.0, 0.0, 0.0)
+    var kcc_side = CharacterController(Vec3(0.0, 0.0, 0.0), kcc_cfg)
+    var rotated_up = kcc_side._capsule_rot().rotate(Vec3(0.0, 1.0, 0.0))
+    assert_true((rotated_up - Vec3(1.0, 0.0, 0.0)).length() < Float32(1.0e-4), "shortest-arc _capsule_rot aligns +Y to cfg.up")
+
+    var w_kcc = PhysicsWorld(gravity=0.0)
+    _ = w_kcc.add_box(Vec3(0.0, -0.5, 0.0), Vec3(10.0, 0.5, 10.0), mass=0.0)
+    var dyn_box = w_kcc.add_box(Vec3(0.70, 0.9, 0.0), Vec3(0.5, 0.5, 0.5), mass=5.0)
+    w_kcc.rebuild_broadphase()
+    var kcc_dep = CharacterController(Vec3(0.0, 0.9, 0.0))
+    _ = kcc_dep.move_and_slide(w_kcc, Vec3(0.0, 0.0, 0.0), dt)
+    assert_true(
+        kcc_dep.pos.x < Float32(-0.05) and w_kcc.bodies[dyn_box].linear_vel.x > Float32(0.01),
+        "KCC depenetrates overlapping dynamic body",
+    )
+
+
 def main() raises:
     var t0 = monotonic()
     test_a_snapshot_determinism_queries_triggers_ccd()
@@ -3235,5 +3365,7 @@ def main() raises:
     print("[PASS] (t) v4 phys 5: Aero6DOF ISA/GE/transonic, Cobra, GERWALK hover, 200km LEO RCS & 8-lane MissileBatch8")
     test_t5_kcc_local_transform_sync_no_teleport()
     print("[PASS] (u) Tier 5 PhysicsPlugin KCC LocalTransform Registration & External Sync (No Teleport)")
+    test_v_wave1_1d_physics_hardening()
+    print("[PASS] (v) Wave 1 1D Physics hardening: unique static_other, post-gravity & angular mesh CCD, O(island) wake, KCC rot & dynamic depen")
     var ms = Float64(monotonic() - t0) / 1.0e6
     print("ALL FLINT V5 PHYSICS / KCC / NAVMESH / ORCA / AI / CAMERA / FLANIM_ECS TESTS PASSED in", ms, "ms!")

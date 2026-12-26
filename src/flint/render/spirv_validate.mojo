@@ -17,6 +17,7 @@ from flint.render.spirv import (
     CAPABILITY_RAY_QUERY_KHR,
     CAPABILITY_SHADER,
     OP_ACCESS_CHAIN,
+    OP_ATOMIC_COMPARE_EXCHANGE,
     OP_ATOMIC_I_ADD,
     OP_ATOMIC_U_MAX,
     OP_BITCAST,
@@ -51,6 +52,7 @@ from flint.render.spirv import (
     OP_GROUP_NON_UNIFORM_ELECT,
     OP_GROUP_NON_UNIFORM_BALLOT,
     OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT,
+    OP_GROUP_NON_UNIFORM_BITWISE_OR,
     OP_GROUP_NON_UNIFORM_I_ADD,
     OP_GROUP_NON_UNIFORM_F_ADD,
     OP_FUNCTION,
@@ -124,7 +126,9 @@ from flint.render.spirv import (
     OP_U_MOD,
     OP_VARIABLE,
     SPIRV_MAGIC,
+    STORAGE_BUFFER,
     STORAGE_FUNCTION,
+    STORAGE_WORKGROUP,
     CAPABILITY_STORAGE_IMAGE_EXTENDED_FORMATS,
     CAPABILITY_GROUP_NON_UNIFORM_ARITHMETIC,
     CAPABILITY_GROUP_NON_UNIFORM_BALLOT,
@@ -244,8 +248,11 @@ def validate_spirv_module(words: List[UInt32]) -> SpirvValidationReport:
     var id_defined = List[Bool](length=bound, fill=False)
     var id_is_global = List[Bool](length=bound, fill=False)
     var type_kind = List[Int](length=bound, fill=_KIND_NONE)
+    var ptr_storage = List[UInt32](length=bound, fill=0)
     var ptr_pointee = List[Int](length=bound, fill=0)
     var val_type = List[Int](length=bound, fill=0)
+    var const_u32_valid = List[Bool](length=bound, fill=False)
+    var const_u32_val = List[UInt32](length=bound, fill=0)
 
     var forward_refs = List[Int]()
     var has_cap_shader = False
@@ -273,7 +280,7 @@ def validate_spirv_module(words: List[UInt32]) -> SpirvValidationReport:
     var block_cont_target = List[Int]()
     var def_block = List[Int](length=bound, fill=-1)
     var def_ord = List[Int](length=bound, fill=-1)
-    var fn_uses = List[_UseCheck]()
+    var fn_uses = List[_UseCheck](capacity=min(len(words) // 2, 8192))
 
     var cur_block = -1
     var cur_inst_ord = 0
@@ -436,6 +443,7 @@ def validate_spirv_module(words: List[UInt32]) -> SpirvValidationReport:
                                 type_kind[tid] = _KIND_VECTOR
                             elif op == OP_TYPE_POINTER and wc >= 4:
                                 type_kind[tid] = _KIND_PTR
+                                ptr_storage[tid] = words[pos + 2]
                                 ptr_pointee[tid] = Int(words[pos + 3])
                             else:
                                 type_kind[tid] = _KIND_OTHER_TYPE
@@ -475,6 +483,9 @@ def validate_spirv_module(words: List[UInt32]) -> SpirvValidationReport:
                             id_is_global[rid] = True
                             if rtype_ok:
                                 val_type[rid] = rtype
+                                if op == OP_CONSTANT and wc == 4 and type_kind[rtype] == _KIND_INT:
+                                    const_u32_valid[rid] = True
+                                    const_u32_val[rid] = words[pos + 3]
                         if op == OP_VARIABLE and wc >= 4 and words[pos + 3] == STORAGE_FUNCTION:
                             rep.fail("Function storage-class OpVariable cannot appear at module scope")
         else:
@@ -609,6 +620,126 @@ def validate_spirv_module(words: List[UInt32]) -> SpirvValidationReport:
                             timer += 1
                             _ = dfs_node.pop()
                             _ = dfs_edge.pop()
+
+                    # Structured Control Flow Validation:
+                    # 1. Header-dominance (SPIR-V §2.11):
+                    #    - Each reachable merge block has a unique structured header that strictly dominates it.
+                    #    - Each loop header dominates its continue target (and continue != merge) and all back-edges.
+                    # 2. LIFO merge-nesting:
+                    #    - For every inner structured header `h2` nested inside `(h1, m1)`, `h2`'s merge `m2`
+                    #      must remain nested inside `(h1, m1)` (dominated by `h1`, not dominated by `m1`, and
+                    #      not cross-nested where `m1` reaches `m2` without re-entering `h1`).
+                    var merge_owner = List[Int](length=num_b, fill=-1)
+                    var hdr_merge_blk = List[Int](length=num_b, fill=-1)
+                    var active_hdrs = List[Int]()
+                    for h in range(num_b):
+                        if not reachable[h] or block_merge_kind[h] == 0:
+                            continue
+                        active_hdrs.append(h)
+                        var m_opt = label_to_block.get(block_merge_target[h])
+                        if m_opt:
+                            var mb = m_opt.value()
+                            hdr_merge_blk[h] = mb
+                            if merge_owner[mb] != -1 and merge_owner[mb] != h:
+                                rep.fail(
+                                    "merge block " + String(mb) + " targeted by multiple structured headers ("
+                                    + String(merge_owner[mb]) + " and " + String(h) + ")"
+                                )
+                            else:
+                                merge_owner[mb] = h
+                            if reachable[mb]:
+                                var h_dom_m = (h != mb) and (tin[h] < tin[mb]) and (tout[mb] <= tout[h])
+                                if not h_dom_m:
+                                    rep.fail(
+                                        "structured header block " + String(h)
+                                        + " does not dominate merge block " + String(mb)
+                                    )
+                        if block_merge_kind[h] == 2:
+                            var c_opt = label_to_block.get(block_cont_target[h])
+                            if c_opt:
+                                var cb = c_opt.value()
+                                if cb == hdr_merge_blk[h]:
+                                    rep.fail("loop header block " + String(h) + " continue target equals merge block")
+                                if reachable[cb]:
+                                    var h_dom_c = (tin[h] <= tin[cb]) and (tout[cb] <= tout[h])
+                                    if not h_dom_c:
+                                        rep.fail(
+                                            "loop header block " + String(h)
+                                            + " does not dominate continue block " + String(cb)
+                                        )
+                            # Every back-edge `p -> h` (rpo_pos[p] >= rpo_pos[h]) must be dominated by `h`
+                            for p in preds[h]:
+                                if reachable[p] and rpo_pos[p] >= rpo_pos[h]:
+                                    var h_dom_p = (tin[h] <= tin[p]) and (tout[p] <= tout[h])
+                                    if not h_dom_p:
+                                        rep.fail(
+                                            "irreducible loop back-edge " + String(p) + " -> " + String(h)
+                                            + " not dominated by loop header"
+                                        )
+
+                    # Pairwise LIFO construct-nesting validation over all reachable structured headers
+                    for i1 in range(len(active_hdrs)):
+                        var h1 = active_hdrs[i1]
+                        var m1 = hdr_merge_blk[h1]
+                        var m1_reach = m1 >= 0 and reachable[m1]
+                        for i2 in range(len(active_hdrs)):
+                            if i1 == i2:
+                                continue
+                            var h2 = active_hdrs[i2]
+                            # Is `h2` strictly nested inside `h1`'s construct?
+                            var h1_sdom_h2 = (tin[h1] < tin[h2]) and (tout[h2] <= tout[h1])
+                            if not h1_sdom_h2:
+                                continue
+                            var m1_dom_h2 = m1_reach and (tin[m1] <= tin[h2]) and (tout[h2] <= tout[m1])
+                            if m1_dom_h2:
+                                continue
+                            var m2 = hdr_merge_blk[h2]
+                            if m2 < 0 or not reachable[m2]:
+                                continue
+                            var h1_sdom_m2 = (tin[h1] < tin[m2]) and (tout[m2] <= tout[h1])
+                            var m1_dom_m2 = m1_reach and (tin[m1] <= tin[m2]) and (tout[m2] <= tout[m1])
+                            if (not h1_sdom_m2) or m1_dom_m2:
+                                rep.fail(
+                                    "non-LIFO cross-nested merge: header " + String(h2)
+                                    + " (merge " + String(m2) + ") inside header " + String(h1)
+                                    + " (merge " + String(m1) + ")"
+                                )
+
+                    # LIFO merge-stack check in block order for reachable structured constructs
+                    var lifo_hdrs = List[Int]()
+                    var lifo_merges = List[Int]()
+                    for bi in range(num_b):
+                        if not reachable[bi]:
+                            continue
+                        if merge_owner[bi] != -1:
+                            # If `bi` is an active merge target on the stack, it MUST be at the top (LIFO)!
+                            var found_idx = -1
+                            for si in range(len(lifo_merges) - 1, -1, -1):
+                                if lifo_merges[si] == bi:
+                                    found_idx = si
+                                    break
+                            if found_idx >= 0:
+                                if found_idx != len(lifo_merges) - 1:
+                                    rep.fail(
+                                        "LIFO merge-nesting violation: merge block " + String(bi)
+                                        + " closed before inner merge block "
+                                        + String(lifo_merges[len(lifo_merges) - 1])
+                                    )
+                                    # Pop down to found_idx to avoid cascading duplicate errors
+                                    while len(lifo_merges) > found_idx:
+                                        _ = lifo_merges.pop()
+                                        _ = lifo_hdrs.pop()
+                                else:
+                                    _ = lifo_merges.pop()
+                                    _ = lifo_hdrs.pop()
+                        if block_merge_kind[bi] != 0 and hdr_merge_blk[bi] >= 0 and reachable[hdr_merge_blk[bi]]:
+                            lifo_hdrs.append(bi)
+                            lifo_merges.append(hdr_merge_blk[bi])
+                    if len(lifo_merges) > 0:
+                        rep.fail(
+                            "unclosed structured merge block " + String(lifo_merges[len(lifo_merges) - 1])
+                            + " opened by header " + String(lifo_hdrs[len(lifo_hdrs) - 1])
+                        )
 
                     # Verify SSA Dominance for every instruction operand inside the function!
                     for u_chk in fn_uses:
@@ -815,6 +946,34 @@ def validate_spirv_module(words: List[UInt32]) -> SpirvValidationReport:
                 elif op == OP_CONTROL_BARRIER or op == OP_MEMORY_BARRIER:
                     for arg_i in range(1, wc):
                         fn_uses.append(_UseCheck(Int(words[pos + arg_i]), cur_block, cur_inst_ord))
+                    if has_cap_shader:
+                        var mem_scope_id = (
+                            Int(words[pos + 2])
+                            if (op == OP_CONTROL_BARRIER and wc >= 4)
+                            else (Int(words[pos + 1]) if (op == OP_MEMORY_BARRIER and wc >= 3) else 0)
+                        )
+                        var sem_id = (
+                            Int(words[pos + 3])
+                            if (op == OP_CONTROL_BARRIER and wc >= 4)
+                            else (Int(words[pos + 2]) if (op == OP_MEMORY_BARRIER and wc >= 3) else 0)
+                        )
+                        if sem_id > 0 and sem_id < bound and const_u32_valid[sem_id]:
+                            var sem_val = const_u32_val[sem_id]
+                            if (sem_val & 0x200) != 0:
+                                var is_wg = (
+                                    mem_scope_id > 0
+                                    and mem_scope_id < bound
+                                    and const_u32_valid[mem_scope_id]
+                                    and const_u32_val[mem_scope_id] == 2
+                                )
+                                if is_wg:
+                                    rep.fail(
+                                        "Workgroup-scoped barrier cannot set CrossWorkgroupMemory (0x200) in Vulkan Shader module"
+                                    )
+                                else:
+                                    rep.fail(
+                                        "barrier cannot set CrossWorkgroupMemory (0x200) in Vulkan Shader module"
+                                    )
                 else:
                     # Value-producing instructions: word[1] = Result Type, word[2] = Result <id>
                     if wc >= 3:
@@ -885,6 +1044,7 @@ def validate_spirv_module(words: List[UInt32]) -> SpirvValidationReport:
                             op == OP_GROUP_NON_UNIFORM_F_ADD
                             or op == OP_GROUP_NON_UNIFORM_I_ADD
                             or op == OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT
+                            or op == OP_GROUP_NON_UNIFORM_BITWISE_OR
                         ):
                             # word[3] = Scope <id>, word[4] = literal GroupOperation, word[5] = Value <id>, [word[6] = ClusterSize <id>]
                             if not has_cap_subgroup_arithmetic:
@@ -907,6 +1067,81 @@ def validate_spirv_module(words: List[UInt32]) -> SpirvValidationReport:
                                 rep.fail("OpGroupNonUniformElect used without GroupNonUniform capability")
                             if wc >= 4:
                                 fn_uses.append(_UseCheck(Int(words[pos + 3]), cur_block, cur_inst_ord))
+                        elif op == OP_ATOMIC_COMPARE_EXCHANGE:
+                            # OpAtomicCompareExchange: ResultType(1), ResultId(2), Pointer(3), MemoryScope(4), Equal(5), Unequal(6), Value(7), Comparator(8)
+                            if wc != 9:
+                                rep.fail("OpAtomicCompareExchange expects 9 words, got " + String(wc))
+                            for arg_i in range(3, wc):
+                                fn_uses.append(_UseCheck(Int(words[pos + arg_i]), cur_block, cur_inst_ord))
+                            if rtype_ok and type_kind[rtype] != _KIND_INT:
+                                rep.fail("OpAtomicCompareExchange Result Type must be OpTypeInt")
+                            if wc == 9:
+                                var pid = Int(words[pos + 3])
+                                if pid > 0 and pid < bound and id_defined[pid]:
+                                    var pt = val_type[pid]
+                                    if pt <= 0 or pt >= bound or type_kind[pt] != _KIND_PTR:
+                                        rep.fail(
+                                            "OpAtomicCompareExchange Pointer <id> "
+                                            + String(pid)
+                                            + " is not an OpTypePointer"
+                                        )
+                                    else:
+                                        if ptr_storage[pt] != STORAGE_BUFFER and ptr_storage[pt] != STORAGE_WORKGROUP:
+                                            rep.fail(
+                                                "OpAtomicCompareExchange Pointer storage class must be StorageBuffer or Workgroup"
+                                            )
+                                        if ptr_pointee[pt] != rtype:
+                                            rep.fail("OpAtomicCompareExchange pointer pointee type != Result Type")
+                                var eq_sem_id = Int(words[pos + 5])
+                                var neq_sem_id = Int(words[pos + 6])
+                                var val_id = Int(words[pos + 7])
+                                var cmp_id = Int(words[pos + 8])
+                                if val_id > 0 and val_id < bound and id_defined[val_id] and val_type[val_id] != rtype:
+                                    rep.fail("OpAtomicCompareExchange Value type != Result Type")
+                                if cmp_id > 0 and cmp_id < bound and id_defined[cmp_id] and val_type[cmp_id] != rtype:
+                                    rep.fail("OpAtomicCompareExchange Comparator type != Result Type")
+                                var has_eq = eq_sem_id > 0 and eq_sem_id < bound and const_u32_valid[eq_sem_id]
+                                var has_neq = neq_sem_id > 0 and neq_sem_id < bound and const_u32_valid[neq_sem_id]
+                                if has_eq:
+                                    var eq_sem = const_u32_val[eq_sem_id]
+                                    var eq_ord = eq_sem & UInt32(0x1E)
+                                    if eq_ord != 0 and (eq_ord & (eq_ord - 1)) != 0:
+                                        rep.fail("OpAtomicCompareExchange Equal MemorySemantics has multiple ordering bits")
+                                    if has_cap_shader and (eq_sem & UInt32(0x200)) != 0:
+                                        rep.fail(
+                                            "OpAtomicCompareExchange Equal MemorySemantics cannot set CrossWorkgroupMemory (0x200)"
+                                        )
+                                    if has_cap_shader and (eq_sem & UInt32(0x10)) != 0:
+                                        rep.fail(
+                                            "OpAtomicCompareExchange Equal MemorySemantics cannot set SequentiallyConsistent (0x10) in Shader"
+                                        )
+                                if has_neq:
+                                    var neq_sem = const_u32_val[neq_sem_id]
+                                    var neq_ord = neq_sem & UInt32(0x1E)
+                                    if neq_ord != 0 and (neq_ord & (neq_ord - 1)) != 0:
+                                        rep.fail("OpAtomicCompareExchange Unequal MemorySemantics has multiple ordering bits")
+                                    if (neq_sem & UInt32(0x4)) != 0 or (neq_sem & UInt32(0x8)) != 0:
+                                        rep.fail(
+                                            "OpAtomicCompareExchange Unequal MemorySemantics cannot contain Release (0x4) or AcquireRelease (0x8)"
+                                        )
+                                    if has_cap_shader and (neq_sem & UInt32(0x10)) != 0:
+                                        rep.fail(
+                                            "OpAtomicCompareExchange Unequal MemorySemantics cannot contain SequentiallyConsistent (0x10)"
+                                        )
+                                    if has_cap_shader and (neq_sem & UInt32(0x200)) != 0:
+                                        rep.fail(
+                                            "OpAtomicCompareExchange Unequal MemorySemantics cannot set CrossWorkgroupMemory (0x200)"
+                                        )
+                                    if has_eq:
+                                        var eq_sem = const_u32_val[eq_sem_id]
+                                        if (neq_sem & UInt32(0x2)) != 0 and (eq_sem & UInt32(0x1A)) == 0:
+                                            rep.fail(
+                                                "OpAtomicCompareExchange Unequal Acquire semantics cannot exceed Equal semantics"
+                                            )
+                                        if (neq_sem & UInt32(0x10)) != 0 and (eq_sem & UInt32(0x10)) == 0:
+                                            rep.fail(
+                                                "OpAtomicCompareExchange Unequal SequentiallyConsistent cannot exceed Equal semantics"
+                                            )
                         else:
                             for arg_i in range(3, wc):
                                 fn_uses.append(_UseCheck(Int(words[pos + arg_i]), cur_block, cur_inst_ord))

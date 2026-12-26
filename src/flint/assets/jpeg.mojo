@@ -1,7 +1,8 @@
-"""Native sequential (`SOF0`/`SOF1`) & progressive (`SOF2`) JPEG decoder/encoder & unified PNG/JPEG/KTX2 auto-decoder."""
+"""Native sequential (`SOF0`/`SOF1`) & progressive (`SOF2`) JPEG decoder/encoder & unified PNG/JPEG/KTX2/WebP auto-decoder."""
 from std.math import cos, max, min, sqrt
 from flint.assets.image import NativeImage, decode_png
 from flint.assets.ktx2 import decode_ktx2, is_ktx2_magic
+from flint.assets.webp import decode_webp, is_webp_magic
 
 
 def jpeg_be16(data: List[UInt8], offset: Int) -> Int:
@@ -25,20 +26,26 @@ def jpeg_zigzag(index: Int) -> Int:
     return Int(_ZIGZAG[index])
 
 
+comptime JPEG_HUFF_FAST_BITS = 10
+comptime JPEG_HUFF_FAST_SIZE = 1024  # 1 << 10
+
+
 struct JpegBits(Copyable, Movable):
     var ptr: Int
     var length: Int
     var position: Int
-    var current: Int
-    var remaining: Int
+    var bit_buf: UInt64
+    var bit_count: Int
+    var hit_marker: Bool
     var valid: Bool
 
     def __init__(out self, data: List[UInt8], start: Int):
         self.ptr = Int(data.unsafe_ptr())
         self.length = len(data)
         self.position = start
-        self.current = 0
-        self.remaining = 0
+        self.bit_buf = 0
+        self.bit_count = 0
+        self.hit_marker = False
         self.valid = start >= 0 and start <= self.length and self.ptr != 0
 
     @always_inline
@@ -46,39 +53,64 @@ struct JpegBits(Copyable, Movable):
         var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=self.ptr)
         return Int(p[unsafe_offset=idx])
 
+    @always_inline
+    def refill(mut self):
+        var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=self.ptr)
+        while self.bit_count <= 56:
+            if self.position >= self.length or self.hit_marker:
+                break
+            var b = Int(p[unsafe_offset=self.position])
+            if b == 0xFF:
+                if self.position + 1 >= self.length:
+                    self.hit_marker = True
+                    break
+                var nxt = Int(p[unsafe_offset=self.position + 1])
+                if nxt == 0x00:
+                    self.position += 2
+                    self.bit_buf |= UInt64(0xFF) << UInt64(56 - self.bit_count)
+                    self.bit_count += 8
+                else:
+                    # Real JPEG marker (e.g. RSTm / EOI / SOS): stop without consuming it.
+                    self.hit_marker = True
+                    break
+            else:
+                self.position += 1
+                self.bit_buf |= UInt64(b) << UInt64(56 - self.bit_count)
+                self.bit_count += 8
+
+    @always_inline
     def read_bit(mut self) -> Int:
-        if self.remaining == 0:
-            if self.position >= self.length:
+        if self.bit_count == 0:
+            self.refill()
+            if self.bit_count == 0:
                 self.valid = False
                 return 0
-            var value = self._byte(self.position)
-            self.position += 1
-            if value == 255:
-                if self.position >= self.length:
-                    self.valid = False
-                    return 0
-                var following = self._byte(self.position)
-                self.position += 1
-                while following == 255 and self.position < self.length:
-                    following = self._byte(self.position)
-                    self.position += 1
-                if following != 0:
-                    self.valid = False
-                    return 0
-            self.current = value
-            self.remaining = 8
-        self.remaining -= 1
-        return (self.current >> self.remaining) & 1
+        var b = Int(self.bit_buf >> UInt64(63))
+        self.bit_buf <<= UInt64(1)
+        self.bit_count -= 1
+        return b
 
+    @always_inline
     def read_bits(mut self, count: Int) -> Int:
-        var result = 0
-        for _ in range(count):
-            result = (result << 1) | self.read_bit()
-        return result
+        if count <= 0:
+            return 0
+        if self.bit_count < count:
+            self.refill()
+            if self.bit_count < count:
+                self.valid = False
+                return 0
+        var res = Int(self.bit_buf >> UInt64(64 - count))
+        self.bit_buf <<= UInt64(count)
+        self.bit_count -= count
+        return res
 
     def restart(mut self) -> Bool:
-        self.remaining = 0
-        self.current = 0
+        if self.bit_count >= 8:
+            self.valid = False
+            return False
+        self.bit_buf = 0
+        self.bit_count = 0
+        self.hit_marker = False
         while self.position < self.length and self._byte(self.position) != 255:
             # No unaligned extra bytes allowed; fail unless right at 0xFF
             self.valid = False
@@ -97,46 +129,88 @@ struct JpegBits(Copyable, Movable):
 
 
 struct JpegHuffman(Copyable, Movable):
-    var minimum: List[Int]
-    var maximum: List[Int]
-    var offsets: List[Int]
-    var symbols: List[Int]
+    var minimum: Array[Int, 17]
+    var maximum: Array[Int, 17]
+    var offsets: Array[Int, 17]
+    var symbols: Array[Int, 256]
+    var fast_lut: Array[Int16, JPEG_HUFF_FAST_SIZE]
+    var num_symbols: Int
     var valid: Bool
 
     def __init__(out self):
-        self.minimum = List[Int](length=17, fill=0)
-        self.maximum = List[Int](length=17, fill=-1)
-        self.offsets = List[Int](length=17, fill=0)
-        self.symbols = List[Int]()
+        self.minimum = Array[Int, 17](fill=0)
+        self.maximum = Array[Int, 17](fill=-1)
+        self.offsets = Array[Int, 17](fill=0)
+        self.symbols = Array[Int, 256](fill=0)
+        self.fast_lut = Array[Int16, JPEG_HUFF_FAST_SIZE](fill=0)
+        self.num_symbols = 0
         self.valid = False
 
     def build(mut self, counts: List[Int], mut symbols: List[Int]):
-        self.minimum = List[Int](length=17, fill=0)
-        self.maximum = List[Int](length=17, fill=-1)
-        self.offsets = List[Int](length=17, fill=0)
-        self.symbols = symbols.copy()
+        self.minimum = Array[Int, 17](fill=0)
+        self.maximum = Array[Int, 17](fill=-1)
+        self.offsets = Array[Int, 17](fill=0)
+        self.symbols = Array[Int, 256](fill=0)
+        self.fast_lut = Array[Int16, JPEG_HUFF_FAST_SIZE](fill=0)
+        var n_sym = len(symbols)
+        if n_sym > 256:
+            self.num_symbols = 0
+            self.valid = False
+            return
+        self.num_symbols = n_sym
+        for i in range(n_sym):
+            self.symbols[i] = symbols[i]
         var code = 0
         var offset = 0
         for length in range(1, 17):
+            var c_len = counts[length]
             self.minimum[length] = code
             self.offsets[length] = offset
-            if counts[length] > 0:
-                self.maximum[length] = code + counts[length] - 1
-            code = (code + counts[length]) << 1
-            offset += counts[length]
-        self.valid = offset == len(symbols)
+            if c_len > 0:
+                self.maximum[length] = code + c_len - 1
+                if length <= JPEG_HUFF_FAST_BITS:
+                    var shift = JPEG_HUFF_FAST_BITS - length
+                    var fill_count = 1 << shift
+                    for k in range(c_len):
+                        var sym_idx = offset + k
+                        if sym_idx < n_sym:
+                            var sym = self.symbols[sym_idx] & 0xFF
+                            var entry = Int16((length << 8) | sym)
+                            var base = (code + k) << shift
+                            if base >= 0 and base + fill_count <= JPEG_HUFF_FAST_SIZE:
+                                for f in range(fill_count):
+                                    self.fast_lut[base + f] = entry
+            code = (code + c_len) << 1
+            offset += c_len
+        self.valid = offset == n_sym
 
+    @always_inline
     def decode(self, mut bits: JpegBits) -> Int:
-        var code = 0
-        for length in range(1, 17):
-            code = (code << 1) | bits.read_bit()
-            if not bits.valid:
-                return -1
+        if bits.bit_count < 16:
+            bits.refill()
+        if bits.bit_count == 0:
+            bits.valid = False
+            return -1
+        var peek10 = Int(bits.bit_buf >> UInt64(64 - JPEG_HUFF_FAST_BITS))
+        var entry = Int(self.fast_lut[peek10])
+        if entry != 0:
+            var nbits = entry >> 8
+            if nbits <= bits.bit_count:
+                bits.bit_buf <<= UInt64(nbits)
+                bits.bit_count -= nbits
+                return entry & 0xFF
+            bits.valid = False
+            return -1
+        var max_len = min(16, bits.bit_count)
+        for length in range(JPEG_HUFF_FAST_BITS + 1, max_len + 1):
+            var code = Int(bits.bit_buf >> UInt64(64 - length))
             if self.maximum[length] >= 0 and code >= self.minimum[length] and code <= self.maximum[length]:
                 var index = self.offsets[length] + code - self.minimum[length]
-                if index < 0 or index >= len(self.symbols):
+                if index < 0 or index >= self.num_symbols:
                     bits.valid = False
                     return -1
+                bits.bit_buf <<= UInt64(length)
+                bits.bit_count -= length
                 return self.symbols[index]
         bits.valid = False
         return -1
@@ -173,6 +247,7 @@ struct JpegComponent(Copyable, Movable):
         self.coeffs = List[Int32]()
 
 
+@always_inline
 def jpeg_extend(mut bits: JpegBits, size: Int) -> Int:
     if size == 0:
         return 0
@@ -182,6 +257,7 @@ def jpeg_extend(mut bits: JpegBits, size: Int) -> Int:
     return value
 
 
+@always_inline
 def jpeg_level(value: Float32) -> UInt8:
     var shifted = value + 128.0
     if shifted <= 0:
@@ -191,80 +267,204 @@ def jpeg_level(value: Float32) -> UInt8:
     return UInt8(Int(shifted + 0.5))
 
 
-def jpeg_cosine_factor(index: Int) -> Float32:
-    if index == 0:
-        return 1.0
-    if index == 1:
-        return 0.9807852804032304
-    if index == 2:
-        return 0.9238795325112867
-    if index == 3:
-        return 0.8314696123025452
-    if index == 4:
-        return 0.7071067811865476
-    if index == 5:
-        return 0.5555702330196022
-    if index == 6:
-        return 0.3826834323650898
-    return 0.1950903220161283
+@always_inline
+def _jpeg_clamp_u8(v: Int) -> UInt8:
+    if v <= 0:
+        return UInt8(0)
+    if v >= 255:
+        return UInt8(255)
+    return UInt8(v)
+
+
+@always_inline
+def _jpeg_idct_row_llm(
+    s0: Int, s1: Int, s2: Int, s3: Int, s4: Int, s5: Int, s6: Int, s7: Int
+) -> SIMD[DType.int32, 8]:
+    """1D integer fixed-point Loeffler/LLM butterfly IDCT for one 8-element row (<= 1 LSB error)."""
+    if (s1 | s2 | s3 | s4 | s5 | s6 | s7) == 0:
+        var dc = s0 << 2
+        if dc < -32768:
+            dc = -32768
+        elif dc > 32767:
+            dc = 32767
+        return SIMD[DType.int32, 8](Int32(dc))
+
+    var p1 = (s2 + s6) * 2217
+    var t2 = p1 + s6 * (-7567)
+    var t3 = p1 + s2 * 3135
+    var t0 = (s0 + s4) << 12
+    var t1 = (s0 - s4) << 12
+    var x0 = t0 + t3
+    var x3 = t0 - t3
+    var x1 = t1 + t2
+    var x2 = t1 - t2
+
+    var p3 = s7 + s3
+    var p4 = s5 + s1
+    var op1 = s7 + s1
+    var op2 = s5 + s3
+    var p5 = (p3 + p4) * 4816
+
+    var o0 = s7 * 1223
+    var o1 = s5 * 8410
+    var o2 = s3 * 12586
+    var o3 = s1 * 6149
+    op1 = op1 * (-3685)
+    op2 = op2 * (-10497)
+    p3 = p3 * (-8034) + p5
+    p4 = p4 * (-1597) + p5
+
+    o3 += op1 + p4
+    o2 += op2 + p3
+    o1 += op2 + p4
+    o0 += op1 + p3
+
+    var v0 = (x0 + o3 + 512) >> 10
+    var v1 = (x1 + o2 + 512) >> 10
+    var v2 = (x2 + o1 + 512) >> 10
+    var v3 = (x3 + o0 + 512) >> 10
+    var v4 = (x3 - o0 + 512) >> 10
+    var v5 = (x2 - o1 + 512) >> 10
+    var v6 = (x1 - o2 + 512) >> 10
+    var v7 = (x0 - o3 + 512) >> 10
+    var res = SIMD[DType.int32, 8](
+        Int32(max(-32768, min(32767, v0))),
+        Int32(max(-32768, min(32767, v1))),
+        Int32(max(-32768, min(32767, v2))),
+        Int32(max(-32768, min(32767, v3))),
+        Int32(max(-32768, min(32767, v4))),
+        Int32(max(-32768, min(32767, v5))),
+        Int32(max(-32768, min(32767, v6))),
+        Int32(max(-32768, min(32767, v7))),
+    )
+    return res
+
+
+@always_inline
+def _jpeg_idct_store_i32(
+    coefficients: Array[Int32, 64],
+    mut samples: List[UInt8],
+    stride: Int,
+    block_x: Int,
+    block_y: Int,
+    ac_count: Int,
+):
+    """Separable integer Loeffler/LLM butterfly 8x8 IDCT: zero-row shortcut Pass 1 + SIMD8 Pass 2."""
+    var dst_p = samples.unsafe_ptr()
+    var base = block_y * stride + block_x
+    if ac_count == 0:
+        var dc = ((Int(coefficients[0]) + 4) >> 3) + 128
+        var level = _jpeg_clamp_u8(dc)
+        var v8 = SIMD[DType.uint8, 8](level)
+        dst_p.unsafe_store(base, v8)
+        dst_p.unsafe_store(base + stride, v8)
+        dst_p.unsafe_store(base + stride * 2, v8)
+        dst_p.unsafe_store(base + stride * 3, v8)
+        dst_p.unsafe_store(base + stride * 4, v8)
+        dst_p.unsafe_store(base + stride * 5, v8)
+        dst_p.unsafe_store(base + stride * 6, v8)
+        dst_p.unsafe_store(base + stride * 7, v8)
+        return
+
+    # Pass 1: 8 rows (scalar integer butterfly with zero-AC-row shortcut) -> 8 SIMD8 row vectors
+    var r0 = _jpeg_idct_row_llm(
+        Int(coefficients[0]), Int(coefficients[1]), Int(coefficients[2]), Int(coefficients[3]),
+        Int(coefficients[4]), Int(coefficients[5]), Int(coefficients[6]), Int(coefficients[7]),
+    )
+    var r1 = _jpeg_idct_row_llm(
+        Int(coefficients[8]), Int(coefficients[9]), Int(coefficients[10]), Int(coefficients[11]),
+        Int(coefficients[12]), Int(coefficients[13]), Int(coefficients[14]), Int(coefficients[15]),
+    )
+    var r2 = _jpeg_idct_row_llm(
+        Int(coefficients[16]), Int(coefficients[17]), Int(coefficients[18]), Int(coefficients[19]),
+        Int(coefficients[20]), Int(coefficients[21]), Int(coefficients[22]), Int(coefficients[23]),
+    )
+    var r3 = _jpeg_idct_row_llm(
+        Int(coefficients[24]), Int(coefficients[25]), Int(coefficients[26]), Int(coefficients[27]),
+        Int(coefficients[28]), Int(coefficients[29]), Int(coefficients[30]), Int(coefficients[31]),
+    )
+    var r4 = _jpeg_idct_row_llm(
+        Int(coefficients[32]), Int(coefficients[33]), Int(coefficients[34]), Int(coefficients[35]),
+        Int(coefficients[36]), Int(coefficients[37]), Int(coefficients[38]), Int(coefficients[39]),
+    )
+    var r5 = _jpeg_idct_row_llm(
+        Int(coefficients[40]), Int(coefficients[41]), Int(coefficients[42]), Int(coefficients[43]),
+        Int(coefficients[44]), Int(coefficients[45]), Int(coefficients[46]), Int(coefficients[47]),
+    )
+    var r6 = _jpeg_idct_row_llm(
+        Int(coefficients[48]), Int(coefficients[49]), Int(coefficients[50]), Int(coefficients[51]),
+        Int(coefficients[52]), Int(coefficients[53]), Int(coefficients[54]), Int(coefficients[55]),
+    )
+    var r7 = _jpeg_idct_row_llm(
+        Int(coefficients[56]), Int(coefficients[57]), Int(coefficients[58]), Int(coefficients[59]),
+        Int(coefficients[60]), Int(coefficients[61]), Int(coefficients[62]), Int(coefficients[63]),
+    )
+
+    # Pass 2: all 8 columns simultaneously in SIMD[DType.int32, 8]
+    comptime I8 = SIMD[DType.int32, 8]
+    var p1 = (r2 + r6) * I8(2217)
+    var t2 = p1 + r6 * I8(-7567)
+    var t3 = p1 + r2 * I8(3135)
+    var t0 = (r0 + r4) << I8(12)
+    var t1 = (r0 - r4) << I8(12)
+    var x0 = t0 + t3
+    var x3 = t0 - t3
+    var x1 = t1 + t2
+    var x2 = t1 - t2
+
+    var p3 = r7 + r3
+    var p4 = r5 + r1
+    var op1 = r7 + r1
+    var op2 = r5 + r3
+    var p5 = (p3 + p4) * I8(4816)
+
+    var o0 = r7 * I8(1223)
+    var o1 = r5 * I8(8410)
+    var o2 = r3 * I8(12586)
+    var o3 = r1 * I8(6149)
+    op1 = op1 * I8(-3685)
+    op2 = op2 * I8(-10497)
+    p3 = p3 * I8(-8034) + p5
+    p4 = p4 * I8(-1597) + p5
+
+    o3 = o3 + op1 + p4
+    o2 = o2 + op2 + p3
+    o1 = o1 + op2 + p4
+    o0 = o0 + op1 + p3
+
+    var rnd = I8(65536)
+    var bias = I8(128)
+    var lo0 = I8(0)
+    var hi255 = I8(255)
+    dst_p.unsafe_store(base, (((x0 + o3 + rnd) >> I8(17)) + bias).clamp(lo0, hi255).cast[DType.uint8]())
+    dst_p.unsafe_store(base + stride, (((x1 + o2 + rnd) >> I8(17)) + bias).clamp(lo0, hi255).cast[DType.uint8]())
+    dst_p.unsafe_store(base + stride * 2, (((x2 + o1 + rnd) >> I8(17)) + bias).clamp(lo0, hi255).cast[DType.uint8]())
+    dst_p.unsafe_store(base + stride * 3, (((x3 + o0 + rnd) >> I8(17)) + bias).clamp(lo0, hi255).cast[DType.uint8]())
+    dst_p.unsafe_store(base + stride * 4, (((x3 - o0 + rnd) >> I8(17)) + bias).clamp(lo0, hi255).cast[DType.uint8]())
+    dst_p.unsafe_store(base + stride * 5, (((x2 - o1 + rnd) >> I8(17)) + bias).clamp(lo0, hi255).cast[DType.uint8]())
+    dst_p.unsafe_store(base + stride * 6, (((x1 - o2 + rnd) >> I8(17)) + bias).clamp(lo0, hi255).cast[DType.uint8]())
+    dst_p.unsafe_store(base + stride * 7, (((x0 - o3 + rnd) >> I8(17)) + bias).clamp(lo0, hi255).cast[DType.uint8]())
 
 
 def jpeg_idct_store(mut coefficients: List[Float32], mut samples: List[UInt8], stride: Int, block_x: Int, block_y: Int, mut workspace: List[Float32], ac_count: Int):
-    if ac_count == 0:
-        var level = jpeg_level(coefficients[0] / 8.0)
-        for y in range(8):
-            for x in range(8):
-                samples[(block_y + y) * stride + block_x + x] = level
-        return
-    # Fixed cosine factors keep the hot loop independent of transcendental
-    # functions and external math libraries.
-    for y in range(8):
-        for x in range(8):
-            var total = Float32(0)
-            for u in range(8):
-                var angle = ((2 * x + 1) * u) & 31
-                var sign = Float32(1)
-                var index: Int
-                if angle < 8:
-                    index = angle
-                elif angle < 16:
-                    index = 16 - angle
-                    sign = -1
-                elif angle < 24:
-                    index = angle - 16
-                    sign = -1
-                else:
-                    index = 32 - angle
-                var weight = jpeg_cosine_factor(index) * sign
-                if u == 0:
-                    weight *= Float32(0.7071067811865476)
-                total += coefficients[y * 8 + u] * weight
-            workspace[y * 8 + x] = total
-    for y in range(8):
-        for x in range(8):
-            var total = Float32(0)
-            for v in range(8):
-                var angle = ((2 * y + 1) * v) & 31
-                var sign = Float32(1)
-                var index: Int
-                if angle < 8:
-                    index = angle
-                elif angle < 16:
-                    index = 16 - angle
-                    sign = -1
-                elif angle < 24:
-                    index = angle - 16
-                    sign = -1
-                else:
-                    index = 32 - angle
-                var weight = jpeg_cosine_factor(index) * sign
-                if v == 0:
-                    weight *= Float32(0.7071067811865476)
-                total += workspace[v * 8 + x] * weight
-            samples[(block_y + y) * stride + block_x + x] = jpeg_level(total * 0.25)
+    var ci = Array[Int32, 64](fill=0)
+    for i in range(64):
+        var v = coefficients[i]
+        ci[i] = Int32(Int(v + Float32(0.5)) if v >= Float32(0.0) else -Int(-v + Float32(0.5)))
+    _jpeg_idct_store_i32(ci, samples, stride, block_x, block_y, ac_count)
 
 
-def jpeg_decode_block(mut bits: JpegBits, mut component: JpegComponent, quantization: List[Int], dc: JpegHuffman, ac: JpegHuffman, mut coefficients: List[Float32], mut workspace: List[Float32], block_x: Int, block_y: Int):
+@always_inline
+def _jpeg_decode_block_fast(
+    mut bits: JpegBits,
+    mut component: JpegComponent,
+    quantization: Array[Int32, 64],
+    dc: JpegHuffman,
+    ac: JpegHuffman,
+    mut coefficients: Array[Int32, 64],
+    block_x: Int,
+    block_y: Int,
+):
     for index in range(64):
         coefficients[index] = 0
     var dc_size = dc.decode(bits)
@@ -272,7 +472,7 @@ def jpeg_decode_block(mut bits: JpegBits, mut component: JpegComponent, quantiza
         bits.valid = False
         return
     component.predictor += jpeg_extend(bits, dc_size)
-    coefficients[0] = Float32(component.predictor * quantization[0])
+    coefficients[0] = Int32(component.predictor) * quantization[0]
     var scan = 1
     var ac_count = 0
     while scan < 64 and bits.valid:
@@ -291,13 +491,14 @@ def jpeg_decode_block(mut bits: JpegBits, mut component: JpegComponent, quantiza
             bits.valid = False
             return
         var natural = jpeg_zigzag(scan)
-        coefficients[natural] = Float32(jpeg_extend(bits, size) * quantization[natural])
+        coefficients[natural] = Int32(jpeg_extend(bits, size)) * quantization[natural]
         ac_count += 1
         scan += 1
     if bits.valid:
-        jpeg_idct_store(coefficients, component.samples, component.stride, block_x, block_y, workspace, ac_count)
+        _jpeg_idct_store_i32(coefficients, component.samples, component.stride, block_x, block_y, ac_count)
 
 
+@always_inline
 def jpeg_channel(value: Float32) -> UInt8:
     if value <= 0:
         return 0
@@ -452,6 +653,20 @@ def _jpeg_decode_prog_block(
         eobrun -= 1
 
 
+@always_inline
+def _jpeg_ycbcr_to_argb_deltas(y_s: Int, dr: Int, dg: Int, db: Int) -> UInt32:
+    var r = y_s + dr
+    var g = y_s - dg
+    var b = y_s + db
+    if r < 0: r = 0
+    elif r > 255: r = 255
+    if g < 0: g = 0
+    elif g > 255: g = 255
+    if b < 0: b = 0
+    elif b > 255: b = 255
+    return UInt32(0xFF000000) | (UInt32(r) << 16) | (UInt32(g) << 8) | UInt32(b)
+
+
 def _jpeg_assemble_image(
     mut components: List[JpegComponent],
     width: Int,
@@ -465,24 +680,181 @@ def _jpeg_assemble_image(
     var scale = 1
     while (width + scale - 1) // scale > max_dim or (height + scale - 1) // scale > max_dim:
         scale *= 2
-    image.width = (width + scale - 1) // scale
-    image.height = (height + scale - 1) // scale
-    image.pixels = List[UInt32](length=image.width * image.height, fill=0xFF000000)
-    for y in range(image.height):
-        var source_y = min(height - 1, y * scale)
-        for x in range(image.width):
-            var source_x = min(width - 1, x * scale)
-            if len(components) == 1:
-                var sample = components[0].samples[(source_y * components[0].vertical // maximum_vertical) * components[0].stride + source_x * components[0].horizontal // maximum_horizontal]
-                image.pixels[y * image.width + x] = 0xFF000000 | UInt32(sample) << 16 | UInt32(sample) << 8 | UInt32(sample)
-            else:
-                var y_sample = Float32(components[0].samples[(source_y * components[0].vertical // maximum_vertical) * components[0].stride + source_x * components[0].horizontal // maximum_horizontal])
-                var cb = Float32(components[1].samples[(source_y * components[1].vertical // maximum_vertical) * components[1].stride + source_x * components[1].horizontal // maximum_horizontal]) - 128.0
-                var cr = Float32(components[2].samples[(source_y * components[2].vertical // maximum_vertical) * components[2].stride + source_x * components[2].horizontal // maximum_horizontal]) - 128.0
-                var red = jpeg_channel(y_sample + 1.402 * cr)
-                var green = jpeg_channel(y_sample - 0.344136 * cb - 0.714136 * cr)
-                var blue = jpeg_channel(y_sample + 1.772 * cb)
-                image.pixels[y * image.width + x] = 0xFF000000 | UInt32(red) << 16 | UInt32(green) << 8 | UInt32(blue)
+    var out_w = (width + scale - 1) // scale
+    var out_h = (height + scale - 1) // scale
+    image.width = out_w
+    image.height = out_h
+    image.pixels = List[UInt32](length=out_w * out_h, fill=0xFF000000)
+    var dst_p = image.pixels.unsafe_ptr()
+
+    if len(components) == 1:
+        var s0_p = components[0].samples.unsafe_ptr()
+        var s0_st = components[0].stride
+        if scale == 1:
+            for y in range(out_h):
+                var src_row = y * s0_st
+                var dst_row = y * out_w
+                for x in range(out_w):
+                    var s = UInt32(s0_p[unsafe_offset=src_row + x])
+                    dst_p[unsafe_offset=dst_row + x] = UInt32(0xFF000000) | (s << 16) | (s << 8) | s
+        else:
+            var v0 = components[0].vertical
+            var h0 = components[0].horizontal
+            for y in range(out_h):
+                var sy = min(height - 1, y * scale)
+                var src_row = (sy * v0 // maximum_vertical) * s0_st
+                var dst_row = y * out_w
+                for x in range(out_w):
+                    var sx = min(width - 1, x * scale)
+                    var s = UInt32(s0_p[unsafe_offset=src_row + (sx * h0 // maximum_horizontal)])
+                    dst_p[unsafe_offset=dst_row + x] = UInt32(0xFF000000) | (s << 16) | (s << 8) | s
+        image.valid = True
+        return image^
+
+    var y_p = components[0].samples.unsafe_ptr()
+    var cb_p = components[1].samples.unsafe_ptr()
+    var cr_p = components[2].samples.unsafe_ptr()
+    var y_st = components[0].stride
+    var cb_st = components[1].stride
+    var cr_st = components[2].stride
+    var h0 = components[0].horizontal
+    var v0 = components[0].vertical
+    var h1 = components[1].horizontal
+    var v1 = components[1].vertical
+    var h2 = components[2].horizontal
+    var v2 = components[2].vertical
+
+    if scale == 1 and h0 == 2 and v0 == 2 and h1 == 1 and v1 == 1 and h2 == 1 and v2 == 1 and maximum_horizontal == 2 and maximum_vertical == 2:
+        # Fast path: standard 4:2:0 subsampling (0 divisions, shared chroma deltas across 2x2 block)
+        var pair_w = out_w >> 1
+        var y = 0
+        while y + 1 < out_h:
+            var cy = y >> 1
+            var y_row0 = y * y_st
+            var y_row1 = (y + 1) * y_st
+            var cb_row = cy * cb_st
+            var cr_row = cy * cr_st
+            var d_row0 = y * out_w
+            var d_row1 = (y + 1) * out_w
+            for cx in range(pair_w):
+                var cb = Int(cb_p[unsafe_offset=cb_row + cx]) - 128
+                var cr = Int(cr_p[unsafe_offset=cr_row + cx]) - 128
+                var dr = (91881 * cr + 32768) >> 16
+                var dg = (22554 * cb + 46802 * cr + 32768) >> 16
+                var db = (116130 * cb + 32768) >> 16
+                var x2 = cx << 1
+                dst_p[unsafe_offset=d_row0 + x2] = _jpeg_ycbcr_to_argb_deltas(Int(y_p[unsafe_offset=y_row0 + x2]), dr, dg, db)
+                dst_p[unsafe_offset=d_row0 + x2 + 1] = _jpeg_ycbcr_to_argb_deltas(Int(y_p[unsafe_offset=y_row0 + x2 + 1]), dr, dg, db)
+                dst_p[unsafe_offset=d_row1 + x2] = _jpeg_ycbcr_to_argb_deltas(Int(y_p[unsafe_offset=y_row1 + x2]), dr, dg, db)
+                dst_p[unsafe_offset=d_row1 + x2 + 1] = _jpeg_ycbcr_to_argb_deltas(Int(y_p[unsafe_offset=y_row1 + x2 + 1]), dr, dg, db)
+            if (out_w & 1) != 0:
+                var x = out_w - 1
+                var cx = x >> 1
+                var cb = Int(cb_p[unsafe_offset=cb_row + cx]) - 128
+                var cr = Int(cr_p[unsafe_offset=cr_row + cx]) - 128
+                var dr = (91881 * cr + 32768) >> 16
+                var dg = (22554 * cb + 46802 * cr + 32768) >> 16
+                var db = (116130 * cb + 32768) >> 16
+                dst_p[unsafe_offset=d_row0 + x] = _jpeg_ycbcr_to_argb_deltas(Int(y_p[unsafe_offset=y_row0 + x]), dr, dg, db)
+                dst_p[unsafe_offset=d_row1 + x] = _jpeg_ycbcr_to_argb_deltas(Int(y_p[unsafe_offset=y_row1 + x]), dr, dg, db)
+            y += 2
+        if y < out_h:
+            var cy = y >> 1
+            var y_row0 = y * y_st
+            var cb_row = cy * cb_st
+            var cr_row = cy * cr_st
+            var d_row0 = y * out_w
+            for x in range(out_w):
+                var cx = x >> 1
+                var cb = Int(cb_p[unsafe_offset=cb_row + cx]) - 128
+                var cr = Int(cr_p[unsafe_offset=cr_row + cx]) - 128
+                var dr = (91881 * cr + 32768) >> 16
+                var dg = (22554 * cb + 46802 * cr + 32768) >> 16
+                var db = (116130 * cb + 32768) >> 16
+                dst_p[unsafe_offset=d_row0 + x] = _jpeg_ycbcr_to_argb_deltas(Int(y_p[unsafe_offset=y_row0 + x]), dr, dg, db)
+    elif scale == 1 and h0 == 2 and v0 == 1 and h1 == 1 and v1 == 1 and h2 == 1 and v2 == 1 and maximum_horizontal == 2 and maximum_vertical == 1:
+        # Fast path: 4:2:2 subsampling (0 divisions, shared chroma deltas across 2 horizontal pixels)
+        var pair_w = out_w >> 1
+        for y in range(out_h):
+            var y_row = y * y_st
+            var cb_row = y * cb_st
+            var cr_row = y * cr_st
+            var d_row = y * out_w
+            for cx in range(pair_w):
+                var cb = Int(cb_p[unsafe_offset=cb_row + cx]) - 128
+                var cr = Int(cr_p[unsafe_offset=cr_row + cx]) - 128
+                var dr = (91881 * cr + 32768) >> 16
+                var dg = (22554 * cb + 46802 * cr + 32768) >> 16
+                var db = (116130 * cb + 32768) >> 16
+                var x2 = cx << 1
+                dst_p[unsafe_offset=d_row + x2] = _jpeg_ycbcr_to_argb_deltas(Int(y_p[unsafe_offset=y_row + x2]), dr, dg, db)
+                dst_p[unsafe_offset=d_row + x2 + 1] = _jpeg_ycbcr_to_argb_deltas(Int(y_p[unsafe_offset=y_row + x2 + 1]), dr, dg, db)
+            if (out_w & 1) != 0:
+                var x = out_w - 1
+                var cx = x >> 1
+                var cb = Int(cb_p[unsafe_offset=cb_row + cx]) - 128
+                var cr = Int(cr_p[unsafe_offset=cr_row + cx]) - 128
+                var dr = (91881 * cr + 32768) >> 16
+                var dg = (22554 * cb + 46802 * cr + 32768) >> 16
+                var db = (116130 * cb + 32768) >> 16
+                dst_p[unsafe_offset=d_row + x] = _jpeg_ycbcr_to_argb_deltas(Int(y_p[unsafe_offset=y_row + x]), dr, dg, db)
+    elif scale == 1 and h0 == 1 and v0 == 1 and h1 == 1 and v1 == 1 and h2 == 1 and v2 == 1 and maximum_horizontal == 1 and maximum_vertical == 1:
+        # Fast path: 4:4:4 subsampling (0 divisions, SIMD8 integer fixed-point YCbCr->ARGB)
+        comptime I8 = SIMD[DType.int32, 8]
+        comptime U8V = SIMD[DType.uint32, 8]
+        var c128 = I8(128)
+        var c_r = I8(91881)
+        var c_gb = I8(22554)
+        var c_gr = I8(46802)
+        var c_b = I8(116130)
+        var c_rnd = I8(32768)
+        var c_sh = I8(16)
+        var c_lo = I8(0)
+        var c_hi = I8(255)
+        var c_alpha = U8V(0xFF000000)
+        var simd_end = out_w & ~7
+        for y in range(out_h):
+            var y_row = y * y_st
+            var cb_row = y * cb_st
+            var cr_row = y * cr_st
+            var d_row = y * out_w
+            var x = 0
+            while x < simd_end:
+                var yv = y_p.unsafe_load[width=8](y_row + x).cast[DType.int32]()
+                var cbv = cb_p.unsafe_load[width=8](cb_row + x).cast[DType.int32]() - c128
+                var crv = cr_p.unsafe_load[width=8](cr_row + x).cast[DType.int32]() - c128
+                var rv = (yv + ((c_r * crv + c_rnd) >> c_sh)).clamp(c_lo, c_hi).cast[DType.uint32]()
+                var gv = (yv - ((c_gb * cbv + c_gr * crv + c_rnd) >> c_sh)).clamp(c_lo, c_hi).cast[DType.uint32]()
+                var bv = (yv + ((c_b * cbv + c_rnd) >> c_sh)).clamp(c_lo, c_hi).cast[DType.uint32]()
+                dst_p.unsafe_store(d_row + x, c_alpha | (rv << U8V(16)) | (gv << U8V(8)) | bv)
+                x += 8
+            while x < out_w:
+                var cb = Int(cb_p[unsafe_offset=cb_row + x]) - 128
+                var cr = Int(cr_p[unsafe_offset=cr_row + x]) - 128
+                var dr = (91881 * cr + 32768) >> 16
+                var dg = (22554 * cb + 46802 * cr + 32768) >> 16
+                var db = (116130 * cb + 32768) >> 16
+                dst_p[unsafe_offset=d_row + x] = _jpeg_ycbcr_to_argb_deltas(Int(y_p[unsafe_offset=y_row + x]), dr, dg, db)
+                x += 1
+    else:
+        # Generic fallback: arbitrary sampling factors or downscaled decode
+        for y in range(out_h):
+            var sy = min(height - 1, y * scale)
+            var y_row = (sy * v0 // maximum_vertical) * y_st
+            var cb_row = (sy * v1 // maximum_vertical) * cb_st
+            var cr_row = (sy * v2 // maximum_vertical) * cr_st
+            var d_row = y * out_w
+            for x in range(out_w):
+                var sx = min(width - 1, x * scale)
+                var y_s = Int(y_p[unsafe_offset=y_row + (sx * h0 // maximum_horizontal)])
+                var cb = Int(cb_p[unsafe_offset=cb_row + (sx * h1 // maximum_horizontal)]) - 128
+                var cr = Int(cr_p[unsafe_offset=cr_row + (sx * h2 // maximum_horizontal)]) - 128
+                var dr = (91881 * cr + 32768) >> 16
+                var dg = (22554 * cb + 46802 * cr + 32768) >> 16
+                var db = (116130 * cb + 32768) >> 16
+                dst_p[unsafe_offset=d_row + x] = _jpeg_ycbcr_to_argb_deltas(y_s, dr, dg, db)
+
+    _ = len(components[0].samples)
     image.valid = True
     return image^
 
@@ -494,11 +866,11 @@ def decode_jpeg(data: List[UInt8], maximum_size: Int = 1024) -> NativeImage:
     var width = 0
     var height = 0
     var components = List[JpegComponent]()
-    var quantization = List[List[Int]]()
+    var quantization = List[Array[Int32, 64]]()
     var dc_tables = List[JpegHuffman]()
     var ac_tables = List[JpegHuffman]()
     for _ in range(4):
-        quantization.append(List[Int](length=64, fill=0))
+        quantization.append(Array[Int32, 64](fill=0))
         dc_tables.append(JpegHuffman())
         ac_tables.append(JpegHuffman())
     var maximum_horizontal = 1
@@ -539,10 +911,10 @@ def decode_jpeg(data: List[UInt8], maximum_size: Int = 1024) -> NativeImage:
                 for scan in range(64):
                     var natural = jpeg_zigzag(scan)
                     if precision:
-                        quantization[table][natural] = jpeg_be16(data, position)
+                        quantization[table][natural] = Int32(jpeg_be16(data, position))
                         position += 2
                     else:
-                        quantization[table][natural] = Int(data[position])
+                        quantization[table][natural] = Int32(data[position])
                         position += 1
         elif marker == 196:  # DHT
             var position = start
@@ -701,8 +1073,7 @@ def decode_jpeg(data: List[UInt8], maximum_size: Int = 1024) -> NativeImage:
             if not is_progressive:
                 var mcu_width = (width + maximum_horizontal * 8 - 1) // (maximum_horizontal * 8)
                 var mcu_height = (height + maximum_vertical * 8 - 1) // (maximum_vertical * 8)
-                var coefficients = List[Float32](length=64, fill=0)
-                var workspace = List[Float32](length=64, fill=0)
+                var coefficients = Array[Int32, 64](fill=0)
                 for mcu_y in range(mcu_height):
                     for mcu_x in range(mcu_width):
                         var mcu = mcu_y * mcu_width + mcu_x
@@ -720,7 +1091,7 @@ def decode_jpeg(data: List[UInt8], maximum_size: Int = 1024) -> NativeImage:
                                     var dc_index = components[component_index].dc_table
                                     var ac_index = components[component_index].ac_table
                                     var quantization_index = components[component_index].quantization
-                                    jpeg_decode_block(bits, components[component_index], quantization[quantization_index], dc_tables[dc_index], ac_tables[ac_index], coefficients, workspace, block_x, block_y)
+                                    _jpeg_decode_block_fast(bits, components[component_index], quantization[quantization_index], dc_tables[dc_index], ac_tables[ac_index], coefficients, block_x, block_y)
                                     if not bits.valid:
                                         return image^
                 _ = len(data)
@@ -792,8 +1163,7 @@ def decode_jpeg(data: List[UInt8], maximum_size: Int = 1024) -> NativeImage:
 
     _ = len(data)
     if is_progressive and scan_count > 0 and got_eoi and width > 0 and height > 0:
-        var coefficients = List[Float32](length=64, fill=0)
-        var workspace = List[Float32](length=64, fill=0)
+        var coefficients = Array[Int32, 64](fill=0)
         for ci in range(len(components)):
             if len(components[ci].coeffs) < components[ci].blocks_w * components[ci].blocks_h * 64:
                 return image^
@@ -804,22 +1174,24 @@ def decode_jpeg(data: List[UInt8], maximum_size: Int = 1024) -> NativeImage:
                     var off = (by * components[ci].blocks_w + bx) * 64
                     var ac_count = 0
                     for i in range(64):
-                        var cv = Int(components[ci].coeffs[off + i])
+                        var cv = components[ci].coeffs[off + i]
                         if i > 0 and cv != 0:
                             ac_count += 1
-                        coefficients[i] = Float32(cv * quantization[q_idx][i])
-                    jpeg_idct_store(coefficients, components[ci].samples, components[ci].stride, bx * 8, by * 8, workspace, ac_count)
+                        coefficients[i] = cv * quantization[q_idx][i]
+                    _jpeg_idct_store_i32(coefficients, components[ci].samples, components[ci].stride, bx * 8, by * 8, ac_count)
         return _jpeg_assemble_image(components, width, height, maximum_horizontal, maximum_vertical, maximum_size)
 
     return image^
 
 
 def decode_image_auto(data: List[UInt8], maximum_size: Int = 4096) -> NativeImage:
-    """Automatically decodes an embedded JPEG (`0xFF 0xD8`), KTX2 (`0xAB 'K' 'T' 'X' ...`), or PNG byte stream."""
+    """Automatically decodes an embedded JPEG (`0xFF 0xD8`), KTX2 (`0xAB 'K' 'T' 'X' ...`), WebP (`RIFF....WEBP`), or PNG byte stream."""
     if len(data) >= 2 and Int(data[0]) == 0xFF and Int(data[1]) == 0xD8:
         return decode_jpeg(data, maximum_size)
     if is_ktx2_magic(data):
         return decode_ktx2(data, maximum_size)
+    if is_webp_magic(data):
+        return decode_webp(data, maximum_size)
     return decode_png(data, maximum_size)
 
 

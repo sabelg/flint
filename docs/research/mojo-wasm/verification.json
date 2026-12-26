@@ -1,0 +1,893 @@
+{
+  "date": "2026-12-13",
+  "controls": "Archived pre-change scalar and SIMD terrain binaries. All timings are local desktop measurements.",
+  "sha256": {
+    "scalar.wasm": "0a7d335523457065da33da56f3d06acfdc1dcf89cd4789a27ad39187266a7701",
+    "simd.wasm": "19ca2e8814f16bc54b0dae9949f2e627a00fa445a79ec3b0c1b336d8f607323b",
+    "shipping/bounded.wasm": "b08a244231e6371002735bc37e491ee1518e40c52d2ae337594f7f0f83e8135f",
+    "dual-corpus/bounded.wasm": "b05076b4ea679f5d77c38e05c575d425ea9d0711aec22f0aa13dd0d283e391d8",
+    "direct/probe.o": "5fe99a2ce60fea2126626bd681fb3e60bbe63504348e94c4299a96d449dacf9b",
+    "direct/probe.wasm": "b21c82c4ccb49fa2e1d76b565a330b3069129cf9b27b25f05943a8a3978c322f"
+  },
+  "shippingTerrain": {
+    "chrome": {
+      "browser": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/157.0.0.0 Safari/537.36",
+      "stateBytes": 618160,
+      "binaryBytes": {
+        "scalar": 20315,
+        "simd": 21764,
+        "bounded": 28089
+      },
+      "parity": [
+        "75002339159032036c4704dd38ce84378a1d36d01d80a1fd03331bce77254c11",
+        "75002339159032036c4704dd38ce84378a1d36d01d80a1fd03331bce77254c11",
+        "75002339159032036c4704dd38ce84378a1d36d01d80a1fd03331bce77254c11"
+      ],
+      "timings": {
+        "rows64": {
+          "scalar": {
+            "median": 0.28125,
+            "p95": 0.30000000074505806
+          },
+          "simd": {
+            "median": 0.14999999850988388,
+            "p95": 0.15000000037252903
+          },
+          "bounded": {
+            "median": 0.11250000074505806,
+            "p95": 0.125
+          }
+        },
+        "cook32": {
+          "scalar": {
+            "median": 0.6999999992549419,
+            "p95": 0.900000000372529
+          },
+          "simd": {
+            "median": 0.6687500001862645,
+            "p95": 0.8000000007450581
+          },
+          "bounded": {
+            "median": 0.537499999627471,
+            "p95": 0.8125
+          }
+        },
+        "cook64": {
+          "scalar": {
+            "median": 1.724999999627471,
+            "p95": 3.012499999254942
+          },
+          "simd": {
+            "median": 1.612499998882413,
+            "p95": 3.137500001117587
+          },
+          "bounded": {
+            "median": 1.0625,
+            "p95": 2.599999999627471
+          }
+        },
+        "cook64Wide": {
+          "scalar": {
+            "median": 1.84375,
+            "p95": 3.375
+          },
+          "simd": {
+            "median": 1.650000000372529,
+            "p95": 3.987499998882413
+          },
+          "bounded": {
+            "median": 1.6499999994412065,
+            "p95": 4.025000000372529
+          }
+        },
+        "cook64Off": {
+          "scalar": {
+            "median": 1,
+            "p95": 1.037499999627471
+          },
+          "simd": {
+            "median": 0.8624999988824129,
+            "p95": 0.912499999627471
+          },
+          "bounded": {
+            "median": 0.8250000001862645,
+            "p95": 0.875
+          }
+        }
+      },
+      "cases": 212,
+      "mismatches": {
+        "scalarSimd": 0,
+        "simdBounded": 0
+      },
+      "originalDigest": "a89cd46ba7e69063192be1378c353f04873278d205ec75d741cd7a88019566d7",
+      "rowBytesMatchLegacyMath": false
+    },
+    "firefox": {
+      "browser": "Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:161.0) Gecko/20100101 Firefox/161.0",
+      "stateBytes": 618160,
+      "binaryBytes": {
+        "scalar": 20315,
+        "simd": 21764,
+        "bounded": 28089
+      },
+      "parity": [
+        "75002339159032036c4704dd38ce84378a1d36d01d80a1fd03331bce77254c11",
+        "75002339159032036c4704dd38ce84378a1d36d01d80a1fd03331bce77254c11",
+        "75002339159032036c4704dd38ce84378a1d36d01d80a1fd03331bce77254c11"
+      ],
+      "timings": {
+        "rows64": {
+          "scalar": {
+            "median": 0.75,
+            "p95": 0.75
+          },
+          "simd": {
+            "median": 0.375,
+            "p95": 0.5
+          },
+          "bounded": {
+            "median": 0.25,
+            "p95": 0.375
+          }
+        },
+        "cook32": {
+          "scalar": {
+            "median": 1.75,
+            "p95": 1.75
+          },
+          "simd": {
+            "median": 1.625,
+            "p95": 1.75
+          },
+          "bounded": {
+            "median": 1.375,
+            "p95": 1.5
+          }
+        },
+        "cook64": {
+          "scalar": {
+            "median": 4.25,
+            "p95": 4.25
+          },
+          "simd": {
+            "median": 3.875,
+            "p95": 4
+          },
+          "bounded": {
+            "median": 2.875,
+            "p95": 3.125
+          }
+        },
+        "cook64Wide": {
+          "scalar": {
+            "median": 4.5,
+            "p95": 4.5
+          },
+          "simd": {
+            "median": 4.125,
+            "p95": 4.375
+          },
+          "bounded": {
+            "median": 4.125,
+            "p95": 4.375
+          }
+        },
+        "cook64Off": {
+          "scalar": {
+            "median": 2.625,
+            "p95": 2.875
+          },
+          "simd": {
+            "median": 2.375,
+            "p95": 2.625
+          },
+          "bounded": {
+            "median": 2.375,
+            "p95": 2.5
+          }
+        }
+      },
+      "cases": 212,
+      "mismatches": {
+        "scalarSimd": 0,
+        "simdBounded": 0
+      },
+      "originalDigest": "a89cd46ba7e69063192be1378c353f04873278d205ec75d741cd7a88019566d7",
+      "rowBytesMatchLegacyMath": false
+    }
+  },
+  "exhaustiveCurrentSource": {
+    "chrome": {
+      "browser": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/157.0.0.0 Safari/537.36",
+      "stateBytes": 618160,
+      "binaryBytes": {
+        "scalar": 26153,
+        "simd": 27336,
+        "bounded": 28089
+      },
+      "parity": [
+        "75002339159032036c4704dd38ce84378a1d36d01d80a1fd03331bce77254c11",
+        "75002339159032036c4704dd38ce84378a1d36d01d80a1fd03331bce77254c11",
+        "75002339159032036c4704dd38ce84378a1d36d01d80a1fd03331bce77254c11"
+      ],
+      "timings": {
+        "rows64": {
+          "scalar": {
+            "median": 0.650000000372529,
+            "p95": 0.712500000372529
+          },
+          "simd": {
+            "median": 0.125,
+            "p95": 0.5625
+          },
+          "bounded": {
+            "median": 0.125,
+            "p95": 0.525000000372529
+          }
+        },
+        "cook32": {
+          "scalar": {
+            "median": 0.6875,
+            "p95": 0.9499999992549419
+          },
+          "simd": {
+            "median": 0.65625,
+            "p95": 0.875
+          },
+          "bounded": {
+            "median": 0.525000000372529,
+            "p95": 0.6749999988824129
+          }
+        },
+        "cook64": {
+          "scalar": {
+            "median": 1.71875,
+            "p95": 3.412499999627471
+          },
+          "simd": {
+            "median": 1.5812499998137355,
+            "p95": 3.200000001117587
+          },
+          "bounded": {
+            "median": 1.0750000001862645,
+            "p95": 2.262499999254942
+          }
+        },
+        "cook64Wide": {
+          "scalar": {
+            "median": 1.78125,
+            "p95": 1.862500000745058
+          },
+          "simd": {
+            "median": 1.637499999254942,
+            "p95": 2.700000001117587
+          },
+          "bounded": {
+            "median": 1.6375000001862645,
+            "p95": 1.737500000745058
+          }
+        },
+        "cook64Off": {
+          "scalar": {
+            "median": 1.006249999627471,
+            "p95": 2.0625
+          },
+          "simd": {
+            "median": 0.868750000372529,
+            "p95": 2.150000000372529
+          },
+          "bounded": {
+            "median": 0.868750000372529,
+            "p95": 2.1875
+          }
+        }
+      },
+      "cases": 212,
+      "mismatches": {
+        "scalarSimd": 0,
+        "simdBounded": 0
+      },
+      "originalDigest": "a89cd46ba7e69063192be1378c353f04873278d205ec75d741cd7a88019566d7",
+      "rowBytesMatchLegacyMath": false
+    },
+    "firefox": {
+      "browser": "Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:161.0) Gecko/20100101 Firefox/161.0",
+      "stateBytes": 618160,
+      "binaryBytes": {
+        "scalar": 26153,
+        "simd": 27336,
+        "bounded": 28089
+      },
+      "parity": [
+        "75002339159032036c4704dd38ce84378a1d36d01d80a1fd03331bce77254c11",
+        "75002339159032036c4704dd38ce84378a1d36d01d80a1fd03331bce77254c11",
+        "75002339159032036c4704dd38ce84378a1d36d01d80a1fd03331bce77254c11"
+      ],
+      "timings": {
+        "rows64": {
+          "scalar": {
+            "median": 0.5,
+            "p95": 0.625
+          },
+          "simd": {
+            "median": 0.25,
+            "p95": 0.375
+          },
+          "bounded": {
+            "median": 0.25,
+            "p95": 0.375
+          }
+        },
+        "cook32": {
+          "scalar": {
+            "median": 1.625,
+            "p95": 1.75
+          },
+          "simd": {
+            "median": 1.625,
+            "p95": 1.75
+          },
+          "bounded": {
+            "median": 1.375,
+            "p95": 1.5
+          }
+        },
+        "cook64": {
+          "scalar": {
+            "median": 4,
+            "p95": 4.125
+          },
+          "simd": {
+            "median": 3.75,
+            "p95": 3.875
+          },
+          "bounded": {
+            "median": 2.75,
+            "p95": 2.875
+          }
+        },
+        "cook64Wide": {
+          "scalar": {
+            "median": 4.3125,
+            "p95": 4.5
+          },
+          "simd": {
+            "median": 4,
+            "p95": 4.125
+          },
+          "bounded": {
+            "median": 4,
+            "p95": 4.125
+          }
+        },
+        "cook64Off": {
+          "scalar": {
+            "median": 2.625,
+            "p95": 2.75
+          },
+          "simd": {
+            "median": 2.25,
+            "p95": 2.375
+          },
+          "bounded": {
+            "median": 2.25,
+            "p95": 2.375
+          }
+        }
+      },
+      "cases": 212,
+      "mismatches": {
+        "scalarSimd": 0,
+        "simdBounded": 0
+      },
+      "originalDigest": "a89cd46ba7e69063192be1378c353f04873278d205ec75d741cd7a88019566d7",
+      "rowBytesMatchLegacyMath": false
+    }
+  },
+  "directFrontendTerrain": {
+    "chrome": {
+      "browser": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/157.0.0.0 Safari/537.36",
+      "stateBytes": 618160,
+      "binaryBytes": {
+        "scalar": 20315,
+        "simd": 21764,
+        "bounded": 29018
+      },
+      "parity": [
+        "75002339159032036c4704dd38ce84378a1d36d01d80a1fd03331bce77254c11",
+        "75002339159032036c4704dd38ce84378a1d36d01d80a1fd03331bce77254c11",
+        "75002339159032036c4704dd38ce84378a1d36d01d80a1fd03331bce77254c11"
+      ],
+      "timings": {
+        "rows64": {
+          "scalar": {
+            "median": 0.28749999962747097,
+            "p95": 0.2875000014901161
+          },
+          "simd": {
+            "median": 0.14999999850988388,
+            "p95": 0.15000000037252903
+          },
+          "bounded": {
+            "median": 0.11250000074505806,
+            "p95": 0.125
+          }
+        },
+        "cook32": {
+          "scalar": {
+            "median": 0.6875,
+            "p95": 0.724999999627471
+          },
+          "simd": {
+            "median": 0.650000000372529,
+            "p95": 0.6750000007450581
+          },
+          "bounded": {
+            "median": 0.525000000372529,
+            "p95": 0.5500000007450581
+          }
+        },
+        "cook64": {
+          "scalar": {
+            "median": 1.737499998882413,
+            "p95": 5.087500000372529
+          },
+          "simd": {
+            "median": 1.587500000372529,
+            "p95": 3.099999999627471
+          },
+          "bounded": {
+            "median": 1.050000000745058,
+            "p95": 2.262500001117587
+          }
+        },
+        "cook64Wide": {
+          "scalar": {
+            "median": 1.762500001117587,
+            "p95": 1.837500000372529
+          },
+          "simd": {
+            "median": 1.618750000372529,
+            "p95": 1.662499999627471
+          },
+          "bounded": {
+            "median": 1.612499998882413,
+            "p95": 1.674999998882413
+          }
+        },
+        "cook64Off": {
+          "scalar": {
+            "median": 1,
+            "p95": 1.0375000014901161
+          },
+          "simd": {
+            "median": 0.849999999627471,
+            "p95": 0.912499999627471
+          },
+          "bounded": {
+            "median": 0.8374999994412065,
+            "p95": 0.875
+          }
+        }
+      },
+      "cases": 212,
+      "mismatches": {
+        "scalarSimd": 0,
+        "simdBounded": 0
+      },
+      "originalDigest": "a89cd46ba7e69063192be1378c353f04873278d205ec75d741cd7a88019566d7",
+      "rowBytesMatchLegacyMath": false
+    },
+    "firefox": {
+      "browser": "Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:161.0) Gecko/20100101 Firefox/161.0",
+      "stateBytes": 618160,
+      "binaryBytes": {
+        "scalar": 20315,
+        "simd": 21764,
+        "bounded": 29018
+      },
+      "parity": [
+        "75002339159032036c4704dd38ce84378a1d36d01d80a1fd03331bce77254c11",
+        "75002339159032036c4704dd38ce84378a1d36d01d80a1fd03331bce77254c11",
+        "75002339159032036c4704dd38ce84378a1d36d01d80a1fd03331bce77254c11"
+      ],
+      "timings": {
+        "rows64": {
+          "scalar": {
+            "median": 0.625,
+            "p95": 0.75
+          },
+          "simd": {
+            "median": 0.375,
+            "p95": 0.5
+          },
+          "bounded": {
+            "median": 0.25,
+            "p95": 0.375
+          }
+        },
+        "cook32": {
+          "scalar": {
+            "median": 1.625,
+            "p95": 1.875
+          },
+          "simd": {
+            "median": 1.625,
+            "p95": 1.75
+          },
+          "bounded": {
+            "median": 1.375,
+            "p95": 1.5
+          }
+        },
+        "cook64": {
+          "scalar": {
+            "median": 4.125,
+            "p95": 4.25
+          },
+          "simd": {
+            "median": 3.75,
+            "p95": 4
+          },
+          "bounded": {
+            "median": 2.75,
+            "p95": 2.875
+          }
+        },
+        "cook64Wide": {
+          "scalar": {
+            "median": 4.5,
+            "p95": 4.625
+          },
+          "simd": {
+            "median": 4.125,
+            "p95": 4.25
+          },
+          "bounded": {
+            "median": 4,
+            "p95": 4.125
+          }
+        },
+        "cook64Off": {
+          "scalar": {
+            "median": 2.75,
+            "p95": 2.75
+          },
+          "simd": {
+            "median": 2.375,
+            "p95": 2.5
+          },
+          "bounded": {
+            "median": 2.25,
+            "p95": 2.375
+          }
+        }
+      },
+      "cases": 212,
+      "mismatches": {
+        "scalarSimd": 0,
+        "simdBounded": 0
+      },
+      "originalDigest": "a89cd46ba7e69063192be1378c353f04873278d205ec75d741cd7a88019566d7",
+      "rowBytesMatchLegacyMath": false
+    }
+  },
+  "directObjectProbe": {
+    "chrome": {
+      "trapped": true,
+      "browser": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/157.0.0.0 Safari/537.36",
+      "scalar": -32,
+      "pointerBytes": 4,
+      "packetBytes": 40,
+      "alignment": 8,
+      "itemsOffset": 8,
+      "result": "1099511627818"
+    },
+    "firefox": {
+      "trapped": true,
+      "browser": "Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:161.0) Gecko/20100101 Firefox/161.0",
+      "scalar": -32,
+      "pointerBytes": 4,
+      "packetBytes": 40,
+      "alignment": 8,
+      "itemsOffset": 8,
+      "result": "1099511627818"
+    }
+  },
+  "viewer": {
+    "tiles": {
+      "frames": 120,
+      "requestOrder": [
+        "/priority-first.b3dm",
+        "/priority-right.b3dm",
+        "/priority-left.b3dm"
+      ]
+    },
+    "terrain": {
+      "rejectedAbis": [
+        {
+          "reason": "signature",
+          "message": "Error: WebAssembly.Instance(): Import #22 \"guest\" \"flint_pcg_rows_into\": imported function does not match the expected type"
+        },
+        {
+          "reason": "offset",
+          "message": "Error: Compiled terrain field layout differs"
+        },
+        {
+          "reason": "shared",
+          "message": "Error: WebAssembly.instantiate(): Import #0 \"env\" \"memory\": mismatch in shared state of memory, declared = 1, imported = 0"
+        }
+      ],
+      "worldHash": "53c08a850686f3a7",
+      "before": 8.076470375061035,
+      "after": 10.083137512207031,
+      "cameraFrames": 11,
+      "ballHeight": 6.126773834228516,
+      "timings": {
+        "1": {
+          "firstVisibleMs": 33.79999999701977,
+          "linearMiB": 16.6875,
+          "copyBytes": 778592,
+          "streamMs": 152.5,
+          "tiles": 24,
+          "browserProcessMemory": {
+            "rssMiB": 1637.80078125,
+            "pssMiB": 445.8193359375,
+            "processes": 15
+          },
+          "editToFrameP95Ms": 19,
+          "tilesPerSecond": 157.37704918032787,
+          "phaseMedianMs": {
+            "cookMs": 1.4000000059604645,
+            "packMs": 0.19999998807907104,
+            "coordinatorRoundTripMs": 2.5,
+            "attachMs": 0,
+            "workerReplyMs": 4.899999991059303,
+            "meshInstallMs": 0.20000000298023224
+          }
+        },
+        "2": {
+          "firstVisibleMs": 40.3999999910593,
+          "linearMiB": 16.9375,
+          "copyBytes": 810344,
+          "streamMs": 189.29999999701977,
+          "tiles": 24,
+          "browserProcessMemory": {
+            "rssMiB": 1621.4296875,
+            "pssMiB": 470.1708984375,
+            "processes": 15
+          },
+          "editToFrameP95Ms": 32.599999994039536,
+          "tilesPerSecond": 126.78288431261406,
+          "phaseMedianMs": {
+            "cookMs": 2.7000000029802322,
+            "packMs": 0.20000000298023224,
+            "coordinatorRoundTripMs": 3.2000000029802322,
+            "attachMs": 0,
+            "workerReplyMs": 6.700000002980232,
+            "meshInstallMs": 0.20000000298023224
+          }
+        },
+        "4": {
+          "firstVisibleMs": 41.1000000089407,
+          "linearMiB": 17.1875,
+          "copyBytes": 810344,
+          "streamMs": 153.59999999403954,
+          "tiles": 24,
+          "browserProcessMemory": {
+            "rssMiB": 1689.1796875,
+            "pssMiB": 604.6533203125,
+            "processes": 15
+          },
+          "editToFrameP95Ms": 31.600000008940697,
+          "tilesPerSecond": 156.2500000060633,
+          "phaseMedianMs": {
+            "cookMs": 1.7999999970197678,
+            "packMs": 0.10000000894069672,
+            "coordinatorRoundTripMs": 2.4000000059604645,
+            "attachMs": 0,
+            "workerReplyMs": 5.799999997019768,
+            "meshInstallMs": 0.10000000894069672
+          }
+        }
+      }
+    },
+    "directWasm32": "matched baseline in browser",
+    "rowsMs": {
+      "scalar": {
+        "median": 0.25,
+        "p95": 0.2749999985098839
+      },
+      "simd": {
+        "median": 0.125,
+        "p95": 0.14999999850988388
+      }
+    },
+    "audio": {
+      "pcmSha256": "bf08bf1ee6daf97cee92310c9e105af096675059123b15997914bc5ba5f4f218",
+      "frames": [
+        14017,
+        22209
+      ],
+      "firstAudibleSamples": [
+        14018,
+        22210
+      ],
+      "identicalPcmSamples": 32768
+    },
+    "sdkPhysics": {
+      "ticks": 120,
+      "lastHash": "cfad3b3b97940280",
+      "terrain": "6fc68e89c604ea68"
+    },
+    "meshlets": [
+      {
+        "meanPixelError": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "building": "building-10-11",
+        "cpuGpuMs": [
+          [
+            0.20000000298023224,
+            0.079424
+          ],
+          [
+            0.29999999701976776,
+            0.20848
+          ]
+        ],
+        "clusters": {
+          "visible": 60,
+          "total": 160
+        }
+      },
+      {
+        "meanPixelError": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "building": "building-15-15",
+        "cpuGpuMs": [
+          [
+            0.29999999701976776,
+            0.154176
+          ],
+          [
+            3.0999999940395355,
+            0.18112
+          ]
+        ],
+        "clusters": {
+          "visible": 33,
+          "total": 160
+        }
+      },
+      {
+        "meanPixelError": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "building": "building-25-25",
+        "cpuGpuMs": [
+          [
+            3.7999999970197678,
+            0.14128
+          ],
+          [
+            1.3999999910593033,
+            0.166464
+          ]
+        ],
+        "clusters": {
+          "visible": 43,
+          "total": 160
+        }
+      }
+    ],
+    "renderer": {
+      "backend": "webgpu",
+      "tier": 1,
+      "stats": {
+        "backend": "webgpu",
+        "tier": 1,
+        "features": [
+          "timestamp-query",
+          "texture-compression-bc",
+          "texture-compression-etc2",
+          "float32-filterable",
+          "indirect-first-instance"
+        ],
+        "customPipelines": 1,
+        "bloomMips": 5,
+        "lutSize": 16,
+        "slabTransformsSynced": 0,
+        "drawCalls": 160,
+        "transparentDraws": 0,
+        "computeDispatches": 0,
+        "computeDraws": 0,
+        "mipmappedTextures": 1,
+        "triangles": 10240,
+        "framesRendered": 387,
+        "deviceLost": false,
+        "indirectMeshlets": 160,
+        "cpuSubmitMs": 1.3999999910593033,
+        "gpuFrameMs": 0.166464,
+        "width": 420,
+        "height": 280,
+        "post": {
+          "exposure": 1,
+          "bloomStrength": 0.25,
+          "lutStrength": 0,
+          "inkStrength": 0,
+          "kuwaharaStrength": 0,
+          "hatchStrength": 0
+        }
+      }
+    },
+    "hosted": {
+      "cold": {
+        "hash": "6fc68e89c604ea68",
+        "firstFrameMs": 1030,
+        "htmlTransfer": 789574,
+        "modules": {
+          "d7b0c3448a7b98c30b20890d7a849de779d9a8917b902124f7221a667a09b4d4.wasm": 53955,
+          "d43fce1a9b20ee62e33129af2f4862fb77517991dc2aee0ce13bcada422a2f68.wasm": 32209,
+          "b84b0e050250d6bab961d16df368c050897c7e2d9003dbee808b69f9c3767581.wasm": 28393
+        },
+        "selected": "wasm/b84b0e050250d6bab961d16df368c050897c7e2d9003dbee808b69f9c3767581.wasm",
+        "simd": true
+      },
+      "warm": {
+        "hash": "6fc68e89c604ea68",
+        "firstFrameMs": 466,
+        "htmlTransfer": 0,
+        "modules": {
+          "d7b0c3448a7b98c30b20890d7a849de779d9a8917b902124f7221a667a09b4d4.wasm": 0,
+          "d43fce1a9b20ee62e33129af2f4862fb77517991dc2aee0ce13bcada422a2f68.wasm": 0,
+          "b84b0e050250d6bab961d16df368c050897c7e2d9003dbee808b69f9c3767581.wasm": 0
+        },
+        "selected": "wasm/b84b0e050250d6bab961d16df368c050897c7e2d9003dbee808b69f9c3767581.wasm",
+        "simd": true
+      },
+      "scalar": {
+        "hash": "6fc68e89c604ea68",
+        "firstFrameMs": 1143.5,
+        "htmlTransfer": 789574,
+        "modules": {
+          "d7b0c3448a7b98c30b20890d7a849de779d9a8917b902124f7221a667a09b4d4.wasm": 0,
+          "cef8f2eefa3ff05e2e3cc9e9af566a28d9d56efa70cfef3555f26e6e4d192945.wasm": 32319,
+          "4504699a7b9762bb22d5576a7a6f429114b120a84a24e4d16a8f45c9f337f298.wasm": 26877
+        },
+        "selected": "wasm/4504699a7b9762bb22d5576a7a6f429114b120a84a24e4d16a8f45c9f337f298.wasm",
+        "simd": false
+      },
+      "edited": {
+        "hash": "53c08a850686f3a7",
+        "firstFrameMs": 1006.9000000059605,
+        "htmlTransfer": 789155,
+        "modules": {
+          "d7b0c3448a7b98c30b20890d7a849de779d9a8917b902124f7221a667a09b4d4.wasm": 0,
+          "cef8f2eefa3ff05e2e3cc9e9af566a28d9d56efa70cfef3555f26e6e4d192945.wasm": 0,
+          "552c4e01b501dfe5699a2ee40ee39ef332b6f14882dd706f957ccbf164fd9f89.wasm": 26884
+        },
+        "selected": "wasm/552c4e01b501dfe5699a2ee40ee39ef332b6f14882dd706f957ccbf164fd9f89.wasm",
+        "simd": false
+      }
+    },
+    "offlineFileHash": "6fc68e89c604ea68",
+    "firefoxWorker": {
+      "hashes": [
+        "6fc68e89c604ea68",
+        "6fc68e89c604ea68",
+        "6fc68e89c604ea68"
+      ],
+      "browser": "Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:161.0) Gecko/20100101 Firefox/161.0",
+      "simd": true
+    }
+  }
+}

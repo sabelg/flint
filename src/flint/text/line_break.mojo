@@ -26,9 +26,27 @@ from flint.render.font import SdfFont
 from flint.text.utf8 import decode_utf8
 from flint.text.bidi import (
     BIDI_AUTO,
+    LB_BA,
+    LB_CL,
+    LB_CM,
+    LB_EB,
+    LB_EM,
+    LB_EX,
+    LB_GL,
+    LB_ID,
+    LB_NS,
+    LB_OP,
+    LB_RI,
+    LB_SP,
+    LB_ZW,
+    LB_ZWJ,
     resolve_bidi,
     reorder_line,
     compute_arabic_forms,
+    is_grapheme_boundary,
+    line_break_class,
+    next_grapheme_boundary,
+    prev_grapheme_boundary,
 )
 from flint.text.shaper import (
     FontFallbackChain,
@@ -65,13 +83,30 @@ def is_closing(code: Int) -> Bool:
         return True
     if code == 0x060C or code == 0x061B or code == 0x061F:
         return True
-    return code == 0x3001 or code == 0x3002 or code == 0x300D or code == 0x300F or code == 0xFF09 or code == 0xFF01 or code == 0xFF1F
+    # CJK / Kinsoku line-start forbidden punctuation (CL/EX/NS)
+    if (
+        code == 0x3001 or code == 0x3002 or code == 0x3009 or code == 0x300B
+        or code == 0x300D or code == 0x300F or code == 0x3011 or code == 0x3015
+        or code == 0x3017 or code == 0x3019 or code == 0x301B or code == 0x30FB
+        or code == 0x30FC or code == 0xFF01 or code == 0xFF09 or code == 0xFF0C
+        or code == 0xFF0E or code == 0xFF1A or code == 0xFF1B or code == 0xFF1F
+        or code == 0xFF3D or code == 0xFF5D or code == 0xFF61 or code == 0xFF63
+        or code == 0xFF64
+    ):
+        return True
+    return False
 
 
 def is_opening(code: Int) -> Bool:
     if code == 0x28 or code == 0x5B or code == 0x7B or code == 0xAB or code == 0xBF or code == 0xA1 or code == 0x2018 or code == 0x201C:
         return True
-    return code == 0x300C or code == 0x300E or code == 0xFF08
+    # CJK / Kinsoku line-end forbidden opening brackets (OP)
+    return (
+        code == 0x3008 or code == 0x300A or code == 0x300C or code == 0x300E
+        or code == 0x3010 or code == 0x3014 or code == 0x3016 or code == 0x3018
+        or code == 0x301A or code == 0xFF08 or code == 0xFF3B or code == 0xFF5B
+        or code == 0xFF62
+    )
 
 
 def is_dash(code: Int) -> Bool:
@@ -79,25 +114,53 @@ def is_dash(code: Int) -> Bool:
 
 
 def is_cjk(code: Int) -> Bool:
-    return (code >= 0x3040 and code <= 0x30FF) or (code >= 0x3400 and code <= 0x9FFF) or (code >= 0xAC00 and code <= 0xD7AF) or (code >= 0xF900 and code <= 0xFAFF)
+    return (
+        (code >= 0x1100 and code <= 0x11FF)      # Hangul Jamo
+        or (code >= 0x2E80 and code <= 0x2FDF)   # CJK Radicals
+        or (code >= 0x3040 and code <= 0x31FF)   # Hiragana, Katakana, Bopomofo, Hangul Compat
+        or (code >= 0x3400 and code <= 0x9FFF)   # CJK Unified Ideographs + Ext A
+        or (code >= 0xAC00 and code <= 0xD7AF)   # Hangul Syllables
+        or (code >= 0xF900 and code <= 0xFAFF)   # CJK Compatibility Ideographs
+        or (code >= 0xFF65 and code <= 0xFF9F)   # Halfwidth Katakana
+        or (code >= 0x20000 and code <= 0x2FA1F) # CJK Ext B..F
+    )
 
 
 def break_allowed(before: Int, after: Int) -> Bool:
     """May a line end between `before` and `after`? ('\\n' is handled by
-    the caller as a mandatory break.)"""
-    if is_glue(before) or is_glue(after):
+    the caller as a mandatory break.) Uses UAX #14 bitpacked classes."""
+    var lb_b = line_break_class(before)
+    var lb_a = line_break_class(after)
+    if lb_a == LB_CM or lb_b == LB_ZWJ or lb_a == LB_ZWJ or lb_a == LB_EM:
         return False
-    if is_space(after):
+    if lb_b == LB_GL or lb_a == LB_GL:
+        return False
+    if lb_a == LB_SP:
         return False          # spaces stay with the word before them
-    if is_closing(after) or is_opening(before):
+    if lb_a == LB_CL or lb_a == LB_EX or lb_a == LB_NS or lb_b == LB_OP:
         return False
-    if is_space(before):
+    if lb_b == LB_SP or lb_b == LB_ZW:
         return True
-    if is_dash(before):
-        return not is_dash(after)
-    if is_cjk(before) or is_cjk(after):
+    if lb_b == LB_BA:
+        return lb_a != LB_BA
+    if lb_b == LB_ID or lb_a == LB_ID or lb_b == LB_EB or lb_a == LB_EB:
         return True
     return False
+
+
+def break_allowed_at(codes: List[Int], index: Int) -> Bool:
+    """Context-aware UAX #14 + UAX #29 break opportunity at `index`:
+    NEVER breaks inside an extended grapheme cluster (combining marks, ZWJ emoji,
+    Regional Indicator pairs, Hangul Jamo, or Indic Virama conjunct syllables)."""
+    if index <= 0 or index >= len(codes):
+        return False
+    if not is_grapheme_boundary(codes, index):
+        return False
+    # Look back past any trailing combining marks / ZWJ to find the base of the previous cluster
+    var prev_i = index - 1
+    while prev_i > 0 and line_break_class(codes[prev_i]) == LB_CM:
+        prev_i -= 1
+    return break_allowed(codes[prev_i], codes[index])
 
 
 def run_width(font: SdfFont, codes: List[Int], start: Int, end: Int, px: Float32) -> Float32:
@@ -149,8 +212,9 @@ def _safe_add_f32_lb(a: Float32, b: Float32) -> Float32:
 
 
 def break_items(codes: List[Int], advance: List[Float32], kern_before: List[Float32], max_width: Float32) -> List[TextLine]:
-    """Greedy breaking of items with known widths. `kern_before[i]` is
-    dropped when item i starts a line. `max_width` <= 0 means no limit."""
+    """Greedy grapheme-safe breaking of items with known widths. `kern_before[i]` is
+    dropped when item i starts a line. `max_width` <= 0 means no limit.
+    Strictly preserves UAX #29 extended grapheme cluster boundaries even on emergency word breaks."""
     var lines = List[TextLine]()
     var count = len(codes)
     var start = 0
@@ -159,6 +223,8 @@ def break_items(codes: List[Int], advance: List[Float32], kern_before: List[Floa
         var visible: Float32 = 0    # without trailing spaces
         var last_break = -1         # index where the next line may start
         var last_break_visible: Float32 = 0
+        var last_cluster = start    # latest grapheme-cluster boundary > start
+        var last_cluster_visible: Float32 = 0
         var index = start
         var ended = False
         while index < count:
@@ -168,19 +234,37 @@ def break_items(codes: List[Int], advance: List[Float32], kern_before: List[Floa
                 start = index + 1
                 ended = True
                 break
-            if index > start and break_allowed(codes[index - 1], code):
-                last_break = index
-                last_break_visible = visible
+            if index > start and is_grapheme_boundary(codes, index):
+                last_cluster = index
+                last_cluster_visible = visible
+                if break_allowed_at(codes, index):
+                    last_break = index
+                    last_break_visible = visible
             var step = _safe_add_f32_lb(advance[index], (kern_before[index] if index > start else Float32(0)))
             var next_width = _safe_add_f32_lb(width, step)
             if not is_space(code) and max_width > 0 and next_width > max_width and index > start:
                 if last_break > start:
                     lines.append(TextLine(start, last_break, last_break_visible))
                     start = last_break
-                else:
-                    # One word longer than the line: break it by character.
+                elif is_grapheme_boundary(codes, index):
+                    # Emergency word break strictly at a grapheme-cluster boundary
                     lines.append(TextLine(start, index, visible))
                     start = index
+                elif last_cluster > start:
+                    # Step back to the previous grapheme-cluster boundary so clusters never split
+                    lines.append(TextLine(start, last_cluster, last_cluster_visible))
+                    start = last_cluster
+                else:
+                    # Single grapheme cluster wider than max_width: consume the full cluster
+                    var cl_end = next_grapheme_boundary(codes, start)
+                    var cl_w = width
+                    var ci = index
+                    while ci < cl_end:
+                        var s_i = _safe_add_f32_lb(advance[ci], (kern_before[ci] if ci > start else Float32(0)))
+                        cl_w = _safe_add_f32_lb(cl_w, s_i)
+                        ci += 1
+                    lines.append(TextLine(start, cl_end, cl_w))
+                    start = cl_end
                 ended = True
                 break
             width = next_width
@@ -236,7 +320,8 @@ def wrap_shaped(
         for sr in sruns:
             for g in sr.glyphs:
                 if g.cluster >= 0 and g.cluster < n:
-                    adv[g.cluster] = _safe_add_f32_lb(adv[g.cluster], g.x_advance)
+                    var cl_head = g.cluster if is_grapheme_boundary(codes, g.cluster) else prev_grapheme_boundary(codes, g.cluster)
+                    adv[cl_head] = _safe_add_f32_lb(adv[cl_head], g.x_advance)
 
     var lines = break_items(codes, adv, kern_b, safe_max_w)
     for tl in lines:

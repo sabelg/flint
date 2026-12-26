@@ -7,6 +7,7 @@ Implements Flint Engine v3 botanical assets in 100% pure Mojo:
      - `bake_conifer_needle_sprig_512()`: resinous brown shoot + 6 sub-twigs packed with ~220 individual
        fine pine/spruce needles (`alpha = 255` on needles, `alpha = 0` between needles) + cylindrical normals.
      - `bake_palm_frond_512()`: arched golden-green rachis with 48 individual serrated V-folded leaflets.
+     - `bake_shrub_sprig_512()`: multi-stemmed shrub twig cluster bearing 56 serrated ovate shrub leaves.
      - `bake_fissured_bark_256()`: deeply furrowed longitudinal oak/pine bark ridges + mossy root crevices.
   2. Multi-seed 3D botanical trees (`build_botanical_oak`, `build_botanical_pine`, `build_botanical_palm`,
      `build_urban_ginkgo_tree`) arranging 60–84 curved 3D cross-foil sprig cards (`alpha_mode = 1`,
@@ -17,10 +18,27 @@ Implements Flint Engine v3 botanical assets in 100% pure Mojo:
      - `build_manicured_hedge_and_planter(length, width, height)`
      - `build_flowering_bush(seed, radius)`
 """
-from std.math import cos, floor, isfinite, max, min, sin, sqrt
-from flint.core.math import Vec3
+from std.math import atan2, cos, floor, isfinite, max, min, sin, sqrt
+from flint.core.math import Vec2, Vec3
 from flint.assets.model import NativeMesh
 from flint.assets.mesh_builder import MeshBuilder
+from flint.procedural.biome_scatter import BiomeScatterResult
+from flint.procedural.botany import (
+    BotanySpeciesProfile,
+    SPECIES_FOLIAGE_CONIFER,
+    SPECIES_FOLIAGE_PALM,
+    SPECIES_FOLIAGE_SHRUB,
+    generate_species_tree,
+    species_profile_for_biome_role,
+)
+from flint.procedural.forest_succession import (
+    ForestSuccessionResult,
+    PLANT_LOD_DISSOLVE,
+    PLANT_LOD_IMPOSTOR,
+    PLANT_LOD_MESH,
+    classify_forest_lods,
+)
+from flint.render.octa_impostor import OctaImpostorAtlas, bake_octa_impostor_atlas
 
 comptime _PI_FOL: Float32 = 3.14159265
 comptime _TAU_FOL: Float32 = 6.28318530
@@ -489,6 +507,142 @@ def bake_palm_frond_512() -> Tuple[List[UInt32], List[Vec3]]:
     # Central golden-green palm rachis spine drawn cleanly down the center
     _splat_woody_twig_segment(albedo, normals, DIM, 256.0, 2.0, 260.0, 250.0, 6.2, 3.8, 118, 128, 54)
     _splat_woody_twig_segment(albedo, normals, DIM, 260.0, 250.0, 256.0, 496.0, 3.8, 1.4, 112, 132, 52)
+    return (albedo^, normals^)
+
+
+def _splat_shrub_leaf(
+    mut albedo: List[UInt32],
+    mut normals: List[Vec3],
+    dim: Int,
+    ax: Float32,
+    ay: Float32,
+    dir_x: Float32,
+    dir_y: Float32,
+    leaf_len: Float32,
+    leaf_wid: Float32,
+    hue_var: Float32,
+    sun_var: Float32,
+):
+    """Rasterizes a small serrated ovate shrub leaf (`alpha = 255`) with midrib, veins, and cupped normals."""
+    var side_x = -dir_y
+    var side_y = dir_x
+    var max_r = max(leaf_len, leaf_wid * Float32(0.75)) + Float32(3.0)
+    var cx = ax + dir_x * (leaf_len * Float32(0.5))
+    var cy = ay + dir_y * (leaf_len * Float32(0.5))
+    var x0 = max(2, Int(cx - max_r))
+    var x1 = min(dim - 3, Int(cx + max_r) + 1)
+    var y0 = max(2, Int(cy - max_r))
+    var y1 = min(dim - 3, Int(cy + max_r) + 1)
+    var inv_l = Float32(1.0) / max(Float32(6.0), leaf_len)
+    var half_w_base = leaf_wid * Float32(0.5)
+
+    for py in range(y0, y1 + 1):
+        var fy = Float32(py) + Float32(0.5) - ay
+        for px in range(x0, x1 + 1):
+            var fx = Float32(px) + Float32(0.5) - ax
+            var lv = (fx * dir_x + fy * dir_y) * inv_l
+            if lv < Float32(0.0) or lv > Float32(1.0):
+                continue
+            var lu = fx * side_x + fy * side_y
+            # Ovate envelope (widest at lv ~ 0.38, tapered tip) with fine botanical margin serration
+            var env = sin(sqrt(lv) * _PI_FOL) * (Float32(1.08) - Float32(0.22) * lv)
+            var serrate = Float32(1.0) + Float32(0.09) * sin(lv * Float32(28.0))
+            var hw = half_w_base * env * serrate
+            if abs(lu) <= hw and hw > Float32(0.35):
+                var across = lu / hw
+                var abs_a = abs(across)
+                var midrib = max(Float32(0.0), Float32(1.0) - abs_a * Float32(5.2))
+                var vein_p = sin((lv * Float32(6.5) - abs_a * Float32(2.2)) * _PI_FOL)
+                var vein = max(Float32(0.0), vein_p - Float32(0.70)) * Float32(2.4)
+                var dome = max(Float32(0.0), Float32(1.0) - abs_a * abs_a)
+                var shade = Float32(0.70) + sun_var * Float32(0.38) + dome * Float32(0.14) + lv * Float32(0.12)
+                var cr = Int((Float32(46.0) + hue_var * Float32(24.0) + midrib * Float32(34.0) + vein * Float32(16.0)) * shade)
+                var cg = Int((Float32(124.0) + hue_var * Float32(20.0) + midrib * Float32(28.0) + vein * Float32(14.0)) * shade)
+                var cb = Int((Float32(42.0) + hue_var * Float32(10.0) + midrib * Float32(12.0)) * shade)
+                var curl = across * Float32(0.46)
+                var rib_bump = (Float32(0.18) if across >= Float32(0.0) else Float32(-0.18)) * midrib
+                var tnx = side_x * (curl + rib_bump) + dir_x * ((lv - Float32(0.45)) * Float32(0.24))
+                var tny = -side_y * (curl + rib_bump) - dir_y * ((lv - Float32(0.45)) * Float32(0.24))
+                var tnz = sqrt(max(Float32(0.22), Float32(1.0) - tnx * tnx - tny * tny))
+                var idx = py * dim + px
+                albedo[idx] = _pack_argb_fol(255, cr, cg, cb)
+                normals[idx] = Vec3(tnx, tny, tnz).normalized()
+
+
+def bake_shrub_sprig_512() -> Tuple[List[UInt32], List[Vec3]]:
+    """Bakes a `512x512` alpha-masked multi-stemmed leafy shrub sprig (`SPECIES_FOLIAGE_SHRUB`):
+    forked woody stems bearing 56 serrated ovate shrub leaves (`alpha = 255` on twigs/leaves,
+    `alpha = 0` with solid olive edge-bleed in sky gaps) + coupled `BC5` normals (`#079`)."""
+    comptime DIM: Int = 512
+    var albedo = List[UInt32](length=DIM * DIM, fill=UInt32(0x00305E26))
+    var normals = List[Vec3](length=DIM * DIM, fill=Vec3(0.0, 0.0, 1.0))
+
+    # Multi-stemmed woody shrub cluster (central fork + 6 radiating lateral shoots)
+    _splat_woody_twig_segment(albedo, normals, DIM, 256.0, 6.0, 256.0, 140.0, 5.2, 3.4, 96, 72, 48)
+    _splat_woody_twig_segment(albedo, normals, DIM, 256.0, 140.0, 210.0, 385.0, 3.2, 1.4, 92, 70, 46)
+    _splat_woody_twig_segment(albedo, normals, DIM, 256.0, 140.0, 306.0, 392.0, 3.2, 1.4, 92, 70, 46)
+    _splat_woody_twig_segment(albedo, normals, DIM, 256.0, 82.0, 108.0, 252.0, 3.0, 1.3, 90, 68, 46)
+    _splat_woody_twig_segment(albedo, normals, DIM, 256.0, 88.0, 404.0, 258.0, 3.0, 1.3, 90, 68, 46)
+    _splat_woody_twig_segment(albedo, normals, DIM, 224.0, 240.0, 122.0, 368.0, 2.4, 1.2, 94, 72, 48)
+    _splat_woody_twig_segment(albedo, normals, DIM, 288.0, 246.0, 390.0, 374.0, 2.4, 1.2, 94, 72, 48)
+
+    # 56 dense small serrated shrub leaves (0..27 shaded understory layer, 28..55 sunlit outer rosettes)
+    for li in range(56):
+        var upper = li >= 28
+        var branch_id = li % 7
+        var t_b = _rand01_fol(613, li * 3 + 1) * Float32(0.84) + Float32(0.12)
+        var ax: Float32
+        var ay: Float32
+        var base_ang: Float32
+
+        if branch_id == 0:
+            ax = Float32(256.0)
+            ay = Float32(36.0) + t_b * Float32(110.0)
+            base_ang = Float32(1.5707963) + (Float32(-1.05) if ((li & 1) == 0) else Float32(1.05))
+        elif branch_id == 1:
+            ax = Float32(256.0) - t_b * Float32(46.0)
+            ay = Float32(140.0) + t_b * Float32(245.0)
+            base_ang = Float32(1.76) + (_rand01_fol(613, li * 5) - Float32(0.5)) * Float32(1.45)
+        elif branch_id == 2:
+            ax = Float32(256.0) + t_b * Float32(50.0)
+            ay = Float32(140.0) + t_b * Float32(252.0)
+            base_ang = Float32(1.38) + (_rand01_fol(613, li * 7) - Float32(0.5)) * Float32(1.45)
+        elif branch_id == 3:
+            ax = Float32(256.0) - t_b * Float32(148.0)
+            ay = Float32(82.0) + t_b * Float32(170.0)
+            base_ang = Float32(2.30) + (_rand01_fol(613, li * 11) - Float32(0.5)) * Float32(1.15)
+        elif branch_id == 4:
+            ax = Float32(256.0) + t_b * Float32(148.0)
+            ay = Float32(88.0) + t_b * Float32(170.0)
+            base_ang = Float32(0.84) + (_rand01_fol(613, li * 13) - Float32(0.5)) * Float32(1.15)
+        elif branch_id == 5:
+            ax = Float32(224.0) - t_b * Float32(102.0)
+            ay = Float32(240.0) + t_b * Float32(128.0)
+            base_ang = Float32(2.15) + (_rand01_fol(613, li * 17) - Float32(0.5)) * Float32(1.10)
+        else:
+            ax = Float32(288.0) + t_b * Float32(102.0)
+            ay = Float32(246.0) + t_b * Float32(128.0)
+            base_ang = Float32(0.99) + (_rand01_fol(613, li * 19) - Float32(0.5)) * Float32(1.10)
+
+        var l_len = Float32(42.0) + _rand01_fol(613, li * 23) * Float32(26.0)
+        var l_wid = l_len * (Float32(0.54) + _rand01_fol(613, li * 29) * Float32(0.14))
+        var hue_v = _rand01_fol(613, li * 31)
+        var sun_v = (Float32(0.52) + _rand01_fol(613, li * 37) * Float32(0.48)) if upper else (_rand01_fol(613, li * 37) * Float32(0.36))
+
+        _splat_shrub_leaf(
+            albedo,
+            normals,
+            DIM,
+            ax,
+            ay,
+            cos(base_ang),
+            sin(base_ang),
+            l_len,
+            l_wid,
+            hue_v,
+            sun_v,
+        )
+
     return (albedo^, normals^)
 
 
@@ -1230,3 +1384,960 @@ def build_flowering_bush(seed: Int, radius: Float32 = 0.85) -> NativeMesh:
     var out = mb^.finish()
     out.ensure_bounds()
     return out^
+
+
+# ============================================================================
+# 4. Data-Driven Species Phenotype Tree Synthesis (`BotanySpeciesProfile` -> Sprigs)
+# ============================================================================
+
+
+def _vec3_to_argb_fol(c: Vec3) -> UInt32:
+    var r = max(0, min(255, Int(max(Float32(0.0), min(Float32(1.0), c.x)) * Float32(255.0))))
+    var g = max(0, min(255, Int(max(Float32(0.0), min(Float32(1.0), c.y)) * Float32(255.0))))
+    var b = max(0, min(255, Int(max(Float32(0.0), min(Float32(1.0), c.z)) * Float32(255.0))))
+    return _pack_argb_fol(255, r, g, b)
+
+
+def build_species_foliage_tree(
+    profile: BotanySpeciesProfile,
+    age_years: Float32 = Float32(55.0),
+    seed: Int = 42,
+    light_exposure: Float32 = Float32(1.0),
+) -> Tuple[NativeMesh, NativeMesh]:
+    """Synthesizes `(trunk_mesh, leaf_sprig_mesh)` for any `BotanySpeciesProfile` & age.
+
+    Couples `flint.procedural.botany`'s light-attenuated space-colonization skeleton
+    (with Pivot-Painter wind weights) with `foliage.mojo`'s curved cross-foil sprig cards
+    and spherical-lobe normal transfer across all 8 biomes.
+    """
+    var bot = generate_species_tree(
+        profile,
+        age_years=age_years,
+        root_pos=Vec3(0.0, 0.0, 0.0),
+        seed=UInt32(max(1, seed)),
+        light_exposure=light_exposure,
+    )
+    var trunk_m = bot.mesh.copy()
+    trunk_m.ensure_bounds()
+
+    var mb_leaves = MeshBuilder(
+        base_color=0xFFFFFFFF,
+        roughness=0.52,
+        metallic=0.0,
+        alpha_mode=1,
+        double_sided=True,
+    )
+    var crown_center = Vec3(
+        Float32(0.0),
+        profile.trunk_height_m + profile.crown_height_m * Float32(0.45),
+        Float32(0.0),
+    )
+    var crown_r = max(Float32(0.5), profile.crown_radius_at_age(age_years, light_exposure))
+    var inner_col = _vec3_to_argb_fol(profile.leaf_inner_color)
+    var outer_col = _vec3_to_argb_fol(profile.leaf_outer_color)
+
+    var card_len_mul = Float32(1.35)
+    var card_wid_mul = Float32(1.05)
+    var card_droop = Float32(0.14)
+    if profile.foliage_style == SPECIES_FOLIAGE_CONIFER:
+        card_len_mul = Float32(1.25)
+        card_wid_mul = Float32(0.85)
+        card_droop = Float32(0.18)
+    elif profile.foliage_style == SPECIES_FOLIAGE_PALM:
+        card_len_mul = Float32(2.1)
+        card_wid_mul = Float32(0.75)
+        card_droop = Float32(0.32)
+    elif profile.foliage_style == SPECIES_FOLIAGE_SHRUB:
+        card_len_mul = Float32(0.95)
+        card_wid_mul = Float32(0.85)
+        card_droop = Float32(0.10)
+
+    var n_anchors = len(bot.anchors)
+    for ai in range(n_anchors):
+        var a = bot.anchors[ai]
+        var roll = Float32(ai) * _GOLDEN_ANGLE + _rand01_fol(seed, 700 + ai) * Float32(0.5)
+        var card_l = max(Float32(0.28), a.scale * card_len_mul)
+        var card_w = max(Float32(0.22), a.scale * card_wid_mul)
+        _add_curved_crossfoil_sprig_pair(
+            mb_leaves,
+            a.pos,
+            a.normal,
+            card_l,
+            card_w,
+            card_l * card_droop,
+            a.pos,
+            crown_center,
+            crown_r,
+            roll,
+            normal_transfer=Float32(0.70),
+            inner_col=inner_col,
+            outer_col=outer_col,
+        )
+
+    var leaf_m = mb_leaves^.finish()
+    # Encode per-vertex wind weight into vertex color alpha channel for GPU Pivot-Painter sway
+    var lvc = leaf_m.vertex_count()
+    var inv_h = Float32(1.0) / max(Float32(1.0), profile.trunk_height_m + profile.crown_height_m)
+    for vi in range(lvc):
+        var vy = leaf_m.positions[vi * 3 + 1]
+        var w_wind = max(Float32(0.15), min(Float32(1.0), vy * inv_h))
+        leaf_m.colors[vi * 4 + 3] = UInt8(max(38, min(255, Int(w_wind * Float32(255.0)))))
+    leaf_m.ensure_bounds()
+    return (trunk_m^, leaf_m^)
+
+
+# ---------------------------------------------------------------------------
+# 4. SpeciesAssetCache & EcologyBatchRenderer (Age-Binned Instanced LOD Batches)
+# ---------------------------------------------------------------------------
+
+comptime ECO_AGE_BIN_SAPLING: Int = 0
+comptime ECO_AGE_BIN_MATURE: Int = 1
+comptime ECO_AGE_BIN_ANCIENT: Int = 2
+
+
+def ecology_age_bin(age_years: Float32) -> Int:
+    if age_years < Float32(25.0):
+        return ECO_AGE_BIN_SAPLING
+    if age_years < Float32(75.0):
+        return ECO_AGE_BIN_MATURE
+    return ECO_AGE_BIN_ANCIENT
+
+
+def _age_years_for_bin(age_bin: Int) -> Float32:
+    if age_bin == ECO_AGE_BIN_SAPLING:
+        return Float32(16.0)
+    if age_bin == ECO_AGE_BIN_MATURE:
+        return Float32(55.0)
+    return Float32(115.0)
+
+
+struct SpeciesAgeAsset(Copyable, Movable):
+    """Cached age-binned `(trunk_mesh, leaf_mesh)` + species foliage style + hemi-octahedral impostor atlas."""
+    var biome_name: String
+    var species_role: Int
+    var age_bin: Int
+    var foliage_style: Int
+    var trunk_mesh: NativeMesh
+    var leaf_mesh: NativeMesh
+    var impostor_dim: Int
+    var impostor_grid_n: Int
+    var impostor_cell_res: Int
+    var impostor_radius: Float32
+    var impostor_center: Vec3
+    var impostor_rgba: List[UInt32]
+    var impostor_normal_rgba: List[UInt32]
+    var impostor_depth_rgba: List[UInt32]
+
+    def __init__(out self):
+        self.biome_name = String("temperate")
+        self.species_role = 0
+        self.age_bin = ECO_AGE_BIN_MATURE
+        self.foliage_style = 0
+        self.trunk_mesh = NativeMesh()
+        self.leaf_mesh = NativeMesh()
+        self.impostor_dim = 0
+        self.impostor_grid_n = 8
+        self.impostor_cell_res = 64
+        self.impostor_radius = Float32(1.0)
+        self.impostor_center = Vec3()
+        self.impostor_rgba = List[UInt32]()
+        self.impostor_normal_rgba = List[UInt32]()
+        self.impostor_depth_rgba = List[UInt32]()
+
+    def __init__(out self, *, copy: Self):
+        self.biome_name = copy.biome_name
+        self.species_role = copy.species_role
+        self.age_bin = copy.age_bin
+        self.foliage_style = copy.foliage_style
+        self.trunk_mesh = copy.trunk_mesh.copy()
+        self.leaf_mesh = copy.leaf_mesh.copy()
+        self.impostor_dim = copy.impostor_dim
+        self.impostor_grid_n = copy.impostor_grid_n
+        self.impostor_cell_res = copy.impostor_cell_res
+        self.impostor_radius = copy.impostor_radius
+        self.impostor_center = copy.impostor_center
+        self.impostor_rgba = copy.impostor_rgba.copy()
+        self.impostor_normal_rgba = copy.impostor_normal_rgba.copy()
+        self.impostor_depth_rgba = copy.impostor_depth_rgba.copy()
+
+
+def _pack_normals_to_argb(normals: List[Vec3]) -> List[UInt32]:
+    var out = List[UInt32](capacity=len(normals))
+    for i in range(len(normals)):
+        var n = normals[i]
+        var r = max(0, min(255, Int((n.x * Float32(0.5) + Float32(0.5)) * Float32(255.0) + Float32(0.5))))
+        var g = max(0, min(255, Int((n.y * Float32(0.5) + Float32(0.5)) * Float32(255.0) + Float32(0.5))))
+        var b = max(0, min(255, Int((n.z * Float32(0.5) + Float32(0.5)) * Float32(255.0) + Float32(0.5))))
+        out.append((UInt32(255) << 24) | (UInt32(r) << 16) | (UInt32(g) << 8) | UInt32(b))
+    return out^
+
+
+def _argb_u32_to_rgba8_bytes(argb: List[UInt32]) -> List[UInt8]:
+    """Converts packed `0xAARRGGBB` texels into `[R, G, B, A]` `UInt8` bytes for `bake_octa_impostor_atlas`."""
+    var n = len(argb)
+    var out = List[UInt8](capacity=n * 4)
+    for i in range(n):
+        var px = argb[i]
+        out.append(UInt8((px >> UInt32(16)) & UInt32(0xFF)))
+        out.append(UInt8((px >> UInt32(8)) & UInt32(0xFF)))
+        out.append(UInt8(px & UInt32(0xFF)))
+        out.append(UInt8((px >> UInt32(24)) & UInt32(0xFF)))
+    return out^
+
+
+def _compute_combined_tree_bounds(a: NativeMesh, b: NativeMesh) -> Tuple[Vec3, Vec3, Vec3]:
+    """Computes shared `(min_pt, max_pt, furthest_pt_from_center)` across trunk + leaf submeshes so
+    separate submesh `bake_octa_impostor_atlas` passes share an exact bounding sphere & projection."""
+    var has_any = False
+    var mn = Vec3()
+    var mx = Vec3()
+    var na = len(a.positions) // 3
+    for i in range(na):
+        var p = Vec3(a.positions[i * 3], a.positions[i * 3 + 1], a.positions[i * 3 + 2])
+        if not has_any:
+            mn = p; mx = p; has_any = True
+        else:
+            mn = Vec3(min(mn.x, p.x), min(mn.y, p.y), min(mn.z, p.z))
+            mx = Vec3(max(mx.x, p.x), max(mx.y, p.y), max(mx.z, p.z))
+    var nb = len(b.positions) // 3
+    for i in range(nb):
+        var p = Vec3(b.positions[i * 3], b.positions[i * 3 + 1], b.positions[i * 3 + 2])
+        if not has_any:
+            mn = p; mx = p; has_any = True
+        else:
+            mn = Vec3(min(mn.x, p.x), min(mn.y, p.y), min(mn.z, p.z))
+            mx = Vec3(max(mx.x, p.x), max(mx.y, p.y), max(mx.z, p.z))
+    if not has_any:
+        return (Vec3(), Vec3(), Vec3())
+    var center = (mn + mx) * Float32(0.5)
+    var best_d2 = Float32(-1.0)
+    var far_pt = center
+    for i in range(na):
+        var p = Vec3(a.positions[i * 3], a.positions[i * 3 + 1], a.positions[i * 3 + 2])
+        var d = p - center
+        var d2 = d.x * d.x + d.y * d.y + d.z * d.z
+        if d2 > best_d2:
+            best_d2 = d2; far_pt = p
+    for i in range(nb):
+        var p = Vec3(b.positions[i * 3], b.positions[i * 3 + 1], b.positions[i * 3 + 2])
+        var d = p - center
+        var d2 = d.x * d.x + d.y * d.y + d.z * d.z
+        if d2 > best_d2:
+            best_d2 = d2; far_pt = p
+    return (mn, mx, far_pt)
+
+
+def _append_anchor_bounds_verts(mut mesh: NativeMesh, mn: Vec3, mx: Vec3, far_pt: Vec3):
+    """Appends 3 unindexed anchor vertices (`mn`, `mx`, `far_pt`) so `bake_octa_impostor_atlas` computes
+    the exact shared combined `(center, radius)` without altering any rasterized triangle."""
+    var nv = len(mesh.positions) // 3
+    if nv == 0:
+        return
+    var has_nrm = len(mesh.normals) >= nv * 3
+    var has_uv = len(mesh.texcoords) >= nv * 2
+    var has_col = len(mesh.colors) >= nv * 4
+    var has_tan = len(mesh.tangents) >= nv * 4
+    var pts = [mn, mx, far_pt]
+    for k in range(3):
+        mesh.positions.append(pts[k].x)
+        mesh.positions.append(pts[k].y)
+        mesh.positions.append(pts[k].z)
+        if has_nrm:
+            mesh.normals.append(Float32(0.0))
+            mesh.normals.append(Float32(1.0))
+            mesh.normals.append(Float32(0.0))
+        if has_uv:
+            mesh.texcoords.append(Float32(0.0))
+            mesh.texcoords.append(Float32(0.0))
+        if has_col:
+            mesh.colors.append(UInt8(255))
+            mesh.colors.append(UInt8(255))
+            mesh.colors.append(UInt8(255))
+            mesh.colors.append(UInt8(255))
+        if has_tan:
+            mesh.tangents.append(Float32(1.0))
+            mesh.tangents.append(Float32(0.0))
+            mesh.tangents.append(Float32(0.0))
+            mesh.tangents.append(Float32(1.0))
+
+
+def _composite_octa_impostor_atlases(
+    trunk_octa: OctaImpostorAtlas, leaf_octa: OctaImpostorAtlas
+) -> OctaImpostorAtlas:
+    """Depth-composites separately baked bark `trunk_octa` and alpha-cutout sprig `leaf_octa` sharing
+    the same `(grid_n, cell_res, center, radius)` into one unified `OctaImpostorAtlas` (`#079`)."""
+    var out = OctaImpostorAtlas(leaf_octa.name, leaf_octa.grid_n, leaf_octa.cell_res)
+    out.radius = leaf_octa.radius
+    out.center = leaf_octa.center
+    var n_px = out.atlas_dim * out.atlas_dim
+    var cov_count = 0
+    for i in range(n_px):
+        var dc_t = trunk_octa.depth_cov[i]
+        var dc_l = leaf_octa.depth_cov[i]
+        var cov_t = ((dc_t >> UInt32(24)) & UInt32(0xFF)) >= UInt32(128)
+        var cov_l = ((dc_l >> UInt32(24)) & UInt32(0xFF)) >= UInt32(128)
+        if cov_t and cov_l:
+            cov_count += 1
+            var d_t = (dc_t >> UInt32(16)) & UInt32(0xFF)
+            var d_l = (dc_l >> UInt32(16)) & UInt32(0xFF)
+            if d_t <= d_l:
+                out.albedo_ao[i] = trunk_octa.albedo_ao[i]
+                out.normal_spread[i] = trunk_octa.normal_spread[i]
+                out.depth_cov[i] = dc_t
+            else:
+                out.albedo_ao[i] = leaf_octa.albedo_ao[i]
+                out.normal_spread[i] = leaf_octa.normal_spread[i]
+                out.depth_cov[i] = dc_l
+        elif cov_t:
+            cov_count += 1
+            out.albedo_ao[i] = trunk_octa.albedo_ao[i]
+            out.normal_spread[i] = trunk_octa.normal_spread[i]
+            out.depth_cov[i] = dc_t
+        elif cov_l:
+            cov_count += 1
+            out.albedo_ao[i] = leaf_octa.albedo_ao[i]
+            out.normal_spread[i] = leaf_octa.normal_spread[i]
+            out.depth_cov[i] = dc_l
+        else:
+            # Dilated border texel: preserve valid edge-bleed color & normal with zero coverage alpha
+            if leaf_octa.albedo_ao[i] != UInt32(0) or leaf_octa.normal_spread[i] != UInt32(0):
+                out.albedo_ao[i] = leaf_octa.albedo_ao[i]
+                out.normal_spread[i] = leaf_octa.normal_spread[i]
+                out.depth_cov[i] = dc_l
+            elif trunk_octa.albedo_ao[i] != UInt32(0) or trunk_octa.normal_spread[i] != UInt32(0):
+                out.albedo_ao[i] = trunk_octa.albedo_ao[i]
+                out.normal_spread[i] = trunk_octa.normal_spread[i]
+                out.depth_cov[i] = dc_t
+    out.covered_texels = cov_count
+    return out^
+
+
+struct SpeciesAssetCache(Copyable, Movable):
+    """Deduplicated cache of age-binned botanical species meshes, species-matched 512x512 sprig /
+    256x256 bark albedo + tangent-normal atlases, and separate-submesh octahedral impostor sheets."""
+    var assets: List[SpeciesAgeAsset]
+    var bark_rgba_256: List[UInt32]
+    var bark_normals_256: List[Vec3]
+    var bark_normal_rgba_256: List[UInt32]
+    var oak_sprig_rgba_512: List[UInt32]
+    var oak_sprig_normals_512: List[Vec3]
+    var oak_sprig_normal_rgba_512: List[UInt32]
+    var conifer_sprig_rgba_512: List[UInt32]
+    var conifer_sprig_normals_512: List[Vec3]
+    var conifer_sprig_normal_rgba_512: List[UInt32]
+    var palm_sprig_rgba_512: List[UInt32]
+    var palm_sprig_normals_512: List[Vec3]
+    var palm_sprig_normal_rgba_512: List[UInt32]
+    var shrub_sprig_rgba_512: List[UInt32]
+    var shrub_sprig_normals_512: List[Vec3]
+    var shrub_sprig_normal_rgba_512: List[UInt32]
+    var bark_albedo_u8_256: List[UInt8]
+    var bark_normal_u8_256: List[UInt8]
+    var oak_albedo_u8_512: List[UInt8]
+    var oak_normal_u8_512: List[UInt8]
+    var conifer_albedo_u8_512: List[UInt8]
+    var conifer_normal_u8_512: List[UInt8]
+    var palm_albedo_u8_512: List[UInt8]
+    var palm_normal_u8_512: List[UInt8]
+    var shrub_albedo_u8_512: List[UInt8]
+    var shrub_normal_u8_512: List[UInt8]
+    var atlases_baked: Bool
+
+    def __init__(out self):
+        self.assets = List[SpeciesAgeAsset]()
+        self.bark_rgba_256 = List[UInt32]()
+        self.bark_normals_256 = List[Vec3]()
+        self.bark_normal_rgba_256 = List[UInt32]()
+        self.oak_sprig_rgba_512 = List[UInt32]()
+        self.oak_sprig_normals_512 = List[Vec3]()
+        self.oak_sprig_normal_rgba_512 = List[UInt32]()
+        self.conifer_sprig_rgba_512 = List[UInt32]()
+        self.conifer_sprig_normals_512 = List[Vec3]()
+        self.conifer_sprig_normal_rgba_512 = List[UInt32]()
+        self.palm_sprig_rgba_512 = List[UInt32]()
+        self.palm_sprig_normals_512 = List[Vec3]()
+        self.palm_sprig_normal_rgba_512 = List[UInt32]()
+        self.shrub_sprig_rgba_512 = List[UInt32]()
+        self.shrub_sprig_normals_512 = List[Vec3]()
+        self.shrub_sprig_normal_rgba_512 = List[UInt32]()
+        self.bark_albedo_u8_256 = List[UInt8]()
+        self.bark_normal_u8_256 = List[UInt8]()
+        self.oak_albedo_u8_512 = List[UInt8]()
+        self.oak_normal_u8_512 = List[UInt8]()
+        self.conifer_albedo_u8_512 = List[UInt8]()
+        self.conifer_normal_u8_512 = List[UInt8]()
+        self.palm_albedo_u8_512 = List[UInt8]()
+        self.palm_normal_u8_512 = List[UInt8]()
+        self.shrub_albedo_u8_512 = List[UInt8]()
+        self.shrub_normal_u8_512 = List[UInt8]()
+        self.atlases_baked = False
+
+    def __init__(out self, *, copy: Self):
+        self.assets = copy.assets.copy()
+        self.bark_rgba_256 = copy.bark_rgba_256.copy()
+        self.bark_normals_256 = copy.bark_normals_256.copy()
+        self.bark_normal_rgba_256 = copy.bark_normal_rgba_256.copy()
+        self.oak_sprig_rgba_512 = copy.oak_sprig_rgba_512.copy()
+        self.oak_sprig_normals_512 = copy.oak_sprig_normals_512.copy()
+        self.oak_sprig_normal_rgba_512 = copy.oak_sprig_normal_rgba_512.copy()
+        self.conifer_sprig_rgba_512 = copy.conifer_sprig_rgba_512.copy()
+        self.conifer_sprig_normals_512 = copy.conifer_sprig_normals_512.copy()
+        self.conifer_sprig_normal_rgba_512 = copy.conifer_sprig_normal_rgba_512.copy()
+        self.palm_sprig_rgba_512 = copy.palm_sprig_rgba_512.copy()
+        self.palm_sprig_normals_512 = copy.palm_sprig_normals_512.copy()
+        self.palm_sprig_normal_rgba_512 = copy.palm_sprig_normal_rgba_512.copy()
+        self.shrub_sprig_rgba_512 = copy.shrub_sprig_rgba_512.copy()
+        self.shrub_sprig_normals_512 = copy.shrub_sprig_normals_512.copy()
+        self.shrub_sprig_normal_rgba_512 = copy.shrub_sprig_normal_rgba_512.copy()
+        self.bark_albedo_u8_256 = copy.bark_albedo_u8_256.copy()
+        self.bark_normal_u8_256 = copy.bark_normal_u8_256.copy()
+        self.oak_albedo_u8_512 = copy.oak_albedo_u8_512.copy()
+        self.oak_normal_u8_512 = copy.oak_normal_u8_512.copy()
+        self.conifer_albedo_u8_512 = copy.conifer_albedo_u8_512.copy()
+        self.conifer_normal_u8_512 = copy.conifer_normal_u8_512.copy()
+        self.palm_albedo_u8_512 = copy.palm_albedo_u8_512.copy()
+        self.palm_normal_u8_512 = copy.palm_normal_u8_512.copy()
+        self.shrub_albedo_u8_512 = copy.shrub_albedo_u8_512.copy()
+        self.shrub_normal_u8_512 = copy.shrub_normal_u8_512.copy()
+        self.atlases_baked = copy.atlases_baked
+
+    def ensure_species_atlases(mut self):
+        """Lazily bakes species-matched 512x512 sprig (oak, conifer, palm, shrub) & 256x256 bark
+        albedo + normal atlases once for GPU upload and alpha-cutout octahedral impostor baking."""
+        if self.atlases_baked:
+            return
+        var b = bake_fissured_bark_256()
+        self.bark_rgba_256 = b[0].copy()
+        self.bark_normals_256 = b[1].copy()
+        self.bark_normal_rgba_256 = _pack_normals_to_argb(self.bark_normals_256)
+        self.bark_albedo_u8_256 = _argb_u32_to_rgba8_bytes(self.bark_rgba_256)
+        self.bark_normal_u8_256 = _argb_u32_to_rgba8_bytes(self.bark_normal_rgba_256)
+
+        var o = bake_oak_leaf_sprig_512()
+        self.oak_sprig_rgba_512 = o[0].copy()
+        self.oak_sprig_normals_512 = o[1].copy()
+        self.oak_sprig_normal_rgba_512 = _pack_normals_to_argb(self.oak_sprig_normals_512)
+        self.oak_albedo_u8_512 = _argb_u32_to_rgba8_bytes(self.oak_sprig_rgba_512)
+        self.oak_normal_u8_512 = _argb_u32_to_rgba8_bytes(self.oak_sprig_normal_rgba_512)
+
+        var c = bake_conifer_needle_sprig_512()
+        self.conifer_sprig_rgba_512 = c[0].copy()
+        self.conifer_sprig_normals_512 = c[1].copy()
+        self.conifer_sprig_normal_rgba_512 = _pack_normals_to_argb(self.conifer_sprig_normals_512)
+        self.conifer_albedo_u8_512 = _argb_u32_to_rgba8_bytes(self.conifer_sprig_rgba_512)
+        self.conifer_normal_u8_512 = _argb_u32_to_rgba8_bytes(self.conifer_sprig_normal_rgba_512)
+
+        var p = bake_palm_frond_512()
+        self.palm_sprig_rgba_512 = p[0].copy()
+        self.palm_sprig_normals_512 = p[1].copy()
+        self.palm_sprig_normal_rgba_512 = _pack_normals_to_argb(self.palm_sprig_normals_512)
+        self.palm_albedo_u8_512 = _argb_u32_to_rgba8_bytes(self.palm_sprig_rgba_512)
+        self.palm_normal_u8_512 = _argb_u32_to_rgba8_bytes(self.palm_sprig_normal_rgba_512)
+
+        var sh = bake_shrub_sprig_512()
+        self.shrub_sprig_rgba_512 = sh[0].copy()
+        self.shrub_sprig_normals_512 = sh[1].copy()
+        self.shrub_sprig_normal_rgba_512 = _pack_normals_to_argb(self.shrub_sprig_normals_512)
+        self.shrub_albedo_u8_512 = _argb_u32_to_rgba8_bytes(self.shrub_sprig_rgba_512)
+        self.shrub_normal_u8_512 = _argb_u32_to_rgba8_bytes(self.shrub_sprig_normal_rgba_512)
+        self.atlases_baked = True
+
+    def get_or_build(
+        mut self,
+        biome_name: String,
+        species_role: Int,
+        age_bin: Int,
+        seed: Int = 42,
+        grid_n: Int = 8,
+        cell_res: Int = 64,
+    ) -> Int:
+        var ab = max(ECO_AGE_BIN_SAPLING, min(ECO_AGE_BIN_ANCIENT, age_bin))
+        var eff_grid_n = max(2, min(16, grid_n))
+        var eff_cell_res = max(8, min(128, cell_res))
+        for i in range(len(self.assets)):
+            if (
+                self.assets[i].biome_name == biome_name
+                and self.assets[i].species_role == species_role
+                and self.assets[i].age_bin == ab
+                and self.assets[i].impostor_grid_n == eff_grid_n
+                and self.assets[i].impostor_cell_res == eff_cell_res
+            ):
+                return i
+        self.ensure_species_atlases()
+        var prof = species_profile_for_biome_role(biome_name, species_role)
+        var pair = build_species_foliage_tree(
+            prof,
+            age_years=_age_years_for_bin(ab),
+            seed=seed + species_role * 97 + ab * 31,
+            light_exposure=Float32(0.85) if ab == ECO_AGE_BIN_SAPLING else Float32(1.0),
+        )
+        var asset = SpeciesAgeAsset()
+        asset.biome_name = biome_name
+        asset.species_role = species_role
+        asset.age_bin = ab
+        asset.foliage_style = prof.foliage_style
+        asset.trunk_mesh = pair[0].copy()
+        asset.leaf_mesh = pair[1].copy()
+
+        var imp_name = biome_name + "_r" + String(species_role) + "_a" + String(ab)
+        var has_trunk = asset.trunk_mesh.triangle_count() > 0
+        var has_leaf = asset.leaf_mesh.triangle_count() > 0
+        var bounds = _compute_combined_tree_bounds(asset.trunk_mesh, asset.leaf_mesh)
+        var neutral_col = Vec3(1.0, 1.0, 1.0)
+
+        var octa: OctaImpostorAtlas
+        if has_trunk and has_leaf:
+            var trunk_bake = asset.trunk_mesh.copy()
+            _append_anchor_bounds_verts(trunk_bake, bounds[0], bounds[1], bounds[2])
+            var trunk_octa = bake_octa_impostor_atlas(
+                trunk_bake,
+                grid_n=eff_grid_n,
+                cell_res=eff_cell_res,
+                name=imp_name + "_trunk",
+                base_color=neutral_col,
+                albedo_atlas_rgba=self.bark_albedo_u8_256,
+                atlas_w=256,
+                atlas_h=256,
+                alpha_cutoff=Float32(0.0),
+                normal_atlas_rgba=self.bark_normal_u8_256,
+            )
+            var leaf_bake = asset.leaf_mesh.copy()
+            _append_anchor_bounds_verts(leaf_bake, bounds[0], bounds[1], bounds[2])
+            var leaf_octa: OctaImpostorAtlas
+            if prof.foliage_style == SPECIES_FOLIAGE_CONIFER:
+                leaf_octa = bake_octa_impostor_atlas(
+                    leaf_bake,
+                    grid_n=eff_grid_n,
+                    cell_res=eff_cell_res,
+                    name=imp_name,
+                    base_color=neutral_col,
+                    albedo_atlas_rgba=self.conifer_albedo_u8_512,
+                    atlas_w=512,
+                    atlas_h=512,
+                    alpha_cutoff=Float32(0.35),
+                    normal_atlas_rgba=self.conifer_normal_u8_512,
+                )
+            elif prof.foliage_style == SPECIES_FOLIAGE_PALM:
+                leaf_octa = bake_octa_impostor_atlas(
+                    leaf_bake,
+                    grid_n=eff_grid_n,
+                    cell_res=eff_cell_res,
+                    name=imp_name,
+                    base_color=neutral_col,
+                    albedo_atlas_rgba=self.palm_albedo_u8_512,
+                    atlas_w=512,
+                    atlas_h=512,
+                    alpha_cutoff=Float32(0.35),
+                    normal_atlas_rgba=self.palm_normal_u8_512,
+                )
+            elif prof.foliage_style == SPECIES_FOLIAGE_SHRUB:
+                leaf_octa = bake_octa_impostor_atlas(
+                    leaf_bake,
+                    grid_n=eff_grid_n,
+                    cell_res=eff_cell_res,
+                    name=imp_name,
+                    base_color=neutral_col,
+                    albedo_atlas_rgba=self.shrub_albedo_u8_512,
+                    atlas_w=512,
+                    atlas_h=512,
+                    alpha_cutoff=Float32(0.35),
+                    normal_atlas_rgba=self.shrub_normal_u8_512,
+                )
+            else:
+                leaf_octa = bake_octa_impostor_atlas(
+                    leaf_bake,
+                    grid_n=eff_grid_n,
+                    cell_res=eff_cell_res,
+                    name=imp_name,
+                    base_color=neutral_col,
+                    albedo_atlas_rgba=self.oak_albedo_u8_512,
+                    atlas_w=512,
+                    atlas_h=512,
+                    alpha_cutoff=Float32(0.35),
+                    normal_atlas_rgba=self.oak_normal_u8_512,
+                )
+            octa = _composite_octa_impostor_atlases(trunk_octa, leaf_octa)
+        elif has_trunk:
+            octa = bake_octa_impostor_atlas(
+                asset.trunk_mesh,
+                grid_n=eff_grid_n,
+                cell_res=eff_cell_res,
+                name=imp_name,
+                base_color=neutral_col,
+                albedo_atlas_rgba=self.bark_albedo_u8_256,
+                atlas_w=256,
+                atlas_h=256,
+                alpha_cutoff=Float32(0.0),
+                normal_atlas_rgba=self.bark_normal_u8_256,
+            )
+        elif has_leaf:
+            if prof.foliage_style == SPECIES_FOLIAGE_CONIFER:
+                octa = bake_octa_impostor_atlas(
+                    asset.leaf_mesh,
+                    grid_n=eff_grid_n,
+                    cell_res=eff_cell_res,
+                    name=imp_name,
+                    base_color=neutral_col,
+                    albedo_atlas_rgba=self.conifer_albedo_u8_512,
+                    atlas_w=512,
+                    atlas_h=512,
+                    alpha_cutoff=Float32(0.35),
+                    normal_atlas_rgba=self.conifer_normal_u8_512,
+                )
+            elif prof.foliage_style == SPECIES_FOLIAGE_PALM:
+                octa = bake_octa_impostor_atlas(
+                    asset.leaf_mesh,
+                    grid_n=eff_grid_n,
+                    cell_res=eff_cell_res,
+                    name=imp_name,
+                    base_color=neutral_col,
+                    albedo_atlas_rgba=self.palm_albedo_u8_512,
+                    atlas_w=512,
+                    atlas_h=512,
+                    alpha_cutoff=Float32(0.35),
+                    normal_atlas_rgba=self.palm_normal_u8_512,
+                )
+            elif prof.foliage_style == SPECIES_FOLIAGE_SHRUB:
+                octa = bake_octa_impostor_atlas(
+                    asset.leaf_mesh,
+                    grid_n=eff_grid_n,
+                    cell_res=eff_cell_res,
+                    name=imp_name,
+                    base_color=neutral_col,
+                    albedo_atlas_rgba=self.shrub_albedo_u8_512,
+                    atlas_w=512,
+                    atlas_h=512,
+                    alpha_cutoff=Float32(0.35),
+                    normal_atlas_rgba=self.shrub_normal_u8_512,
+                )
+            else:
+                octa = bake_octa_impostor_atlas(
+                    asset.leaf_mesh,
+                    grid_n=eff_grid_n,
+                    cell_res=eff_cell_res,
+                    name=imp_name,
+                    base_color=neutral_col,
+                    albedo_atlas_rgba=self.oak_albedo_u8_512,
+                    atlas_w=512,
+                    atlas_h=512,
+                    alpha_cutoff=Float32(0.35),
+                    normal_atlas_rgba=self.oak_normal_u8_512,
+                )
+        else:
+            octa = OctaImpostorAtlas(imp_name, eff_grid_n, eff_cell_res)
+
+        asset.impostor_dim = octa.atlas_dim
+        asset.impostor_grid_n = octa.grid_n
+        asset.impostor_cell_res = octa.cell_res
+        asset.impostor_radius = octa.radius
+        asset.impostor_center = octa.center
+        asset.impostor_rgba = octa.albedo_ao.copy()
+        asset.impostor_normal_rgba = octa.normal_spread.copy()
+        asset.impostor_depth_rgba = octa.depth_cov.copy()
+        var idx = len(self.assets)
+        self.assets.append(asset^)
+        return idx
+
+
+struct EcologyInstanceTransform(Copyable, ImplicitlyCopyable, Movable):
+    var x: Float32
+    var y: Float32
+    var z: Float32
+    var scale: Float32
+    var yaw_rad: Float32
+    var species_role: Int
+    var age_years: Float32
+    var tint: Vec3
+    var dissolve_factor: Float32
+
+    def __init__(
+        out self,
+        x: Float32,
+        y: Float32,
+        z: Float32,
+        scale: Float32,
+        yaw_rad: Float32,
+        species_role: Int = 0,
+        age_years: Float32 = Float32(55.0),
+        tint: Vec3 = Vec3(1.0, 1.0, 1.0),
+        dissolve_factor: Float32 = Float32(0.0),
+    ):
+        self.x = x
+        self.y = y
+        self.z = z
+        self.scale = scale
+        self.yaw_rad = yaw_rad
+        self.species_role = species_role
+        self.age_years = age_years
+        self.tint = tint
+        self.dissolve_factor = max(Float32(0.0), min(Float32(1.0), dissolve_factor))
+
+
+def eval_foliage_lod_dither_fade(
+    dissolve_factor: Float32, screen_x: Int, screen_y: Int
+) -> Tuple[Bool, Bool]:
+    """4x4 Bayer ordered dither crossfade for `PLANT_LOD_DISSOLVE` (`0.0 = 100% mesh`, `1.0 = 100% impostor`).
+    Returns `(draw_mesh_pixel, draw_impostor_pixel)` with complementary coverage and zero gaps."""
+    var d = max(Float32(0.0), min(Float32(1.0), dissolve_factor))
+    if d <= Float32(1.0e-5):
+        return (True, False)
+    if d >= Float32(1.0 - 1.0e-5):
+        return (False, True)
+    var bx = ((screen_x % 4) + 4) % 4
+    var by = ((screen_y % 4) + 4) % 4
+    var idx = by * 4 + bx
+    var bayer: Int
+    if idx == 0:
+        bayer = 0
+    elif idx == 1:
+        bayer = 8
+    elif idx == 2:
+        bayer = 2
+    elif idx == 3:
+        bayer = 10
+    elif idx == 4:
+        bayer = 12
+    elif idx == 5:
+        bayer = 4
+    elif idx == 6:
+        bayer = 14
+    elif idx == 7:
+        bayer = 6
+    elif idx == 8:
+        bayer = 3
+    elif idx == 9:
+        bayer = 11
+    elif idx == 10:
+        bayer = 1
+    elif idx == 11:
+        bayer = 9
+    elif idx == 12:
+        bayer = 15
+    elif idx == 13:
+        bayer = 7
+    elif idx == 14:
+        bayer = 13
+    else:
+        bayer = 5
+    var thresh = (Float32(bayer) + Float32(0.5)) * Float32(1.0 / 16.0)
+    var draw_mesh = d < thresh
+    return (draw_mesh, not draw_mesh)
+
+
+def eval_trample_stamp_spatial_offset(
+    base_pos: Vec3,
+    stamp_center: Vec3,
+    radius: Float32,
+    strength: Float32,
+    velocity_xz: Vec2 = Vec2(0.0, 0.0),
+    height_frac: Float32 = Float32(1.0),
+) -> Vec3:
+    """Computes world-space foliage trample displacement for a single `TrampleStamp` using exact
+    3D spatial offset `(base_pos - stamp_center)` (including vertical `dy` separation), smoothstep
+    radial falloff, and velocity-biased outward bend (`height_frac == 0` stays root-pinned)."""
+    var h = max(Float32(0.0), min(Float32(1.0), height_frac))
+    var s = max(Float32(0.0), min(Float32(1.0), strength))
+    var r = max(Float32(0.05), radius)
+    if h <= Float32(1.0e-6) or s <= Float32(1.0e-6):
+        return Vec3(0.0, 0.0, 0.0)
+    var rx = base_pos.x - stamp_center.x
+    var ry = base_pos.y - stamp_center.y
+    var rz = base_pos.z - stamp_center.z
+    var d2 = rx * rx + ry * ry + rz * rz
+    if d2 >= r * r:
+        return Vec3(0.0, 0.0, 0.0)
+    var dist = sqrt(max(Float32(0.0), d2))
+    var t = max(Float32(0.0), min(Float32(1.0), dist / r))
+    var falloff = (Float32(1.0) - t * t * (Float32(3.0) - Float32(2.0) * t)) * s
+    var px = rx + velocity_xz.x * Float32(0.35)
+    var pz = rz + velocity_xz.y * Float32(0.35)
+    var plen = sqrt(px * px + pz * pz)
+    var dir_x = px / plen if plen > Float32(1.0e-5) else Float32(1.0)
+    var dir_z = pz / plen if plen > Float32(1.0e-5) else Float32(0.0)
+    var bend_amt = falloff * r * Float32(0.48) * h
+    return Vec3(dir_x * bend_amt, -falloff * Float32(0.42) * h, dir_z * bend_amt)
+
+
+struct EcologyDrawBatch(Copyable, Movable):
+    """Single instanced draw batch keyed by `(asset_idx, lod_state)` for GPU indirect/instanced submission."""
+    var asset_idx: Int
+    var species_role: Int
+    var age_bin: Int
+    var lod_state: Int
+    var instances: List[EcologyInstanceTransform]
+
+    def __init__(out self, asset_idx: Int = 0, species_role: Int = 0, age_bin: Int = 0, lod_state: Int = PLANT_LOD_MESH):
+        self.asset_idx = asset_idx
+        self.species_role = species_role
+        self.age_bin = age_bin
+        self.lod_state = lod_state
+        self.instances = List[EcologyInstanceTransform]()
+
+    def __init__(out self, *, copy: Self):
+        self.asset_idx = copy.asset_idx
+        self.species_role = copy.species_role
+        self.age_bin = copy.age_bin
+        self.lod_state = copy.lod_state
+        self.instances = copy.instances.copy()
+
+
+struct EcologyBatchRenderer(Copyable, Movable):
+    """Camera-driven ecology LOD classifier & instanced batch generator bridging `ForestSuccessionResult`
+    to `SpeciesAssetCache` meshes/impostors via `classify_forest_lods`."""
+    var cache: SpeciesAssetCache
+    var batches: List[EcologyDrawBatch]
+    var mesh_instance_count: Int
+    var dissolve_instance_count: Int
+    var impostor_instance_count: Int
+    var last_cam_pos: Vec3
+
+    def __init__(out self):
+        self.cache = SpeciesAssetCache()
+        self.batches = List[EcologyDrawBatch]()
+        self.mesh_instance_count = 0
+        self.dissolve_instance_count = 0
+        self.impostor_instance_count = 0
+        self.last_cam_pos = Vec3()
+
+    def __init__(out self, *, copy: Self):
+        self.cache = copy.cache.copy()
+        self.batches = copy.batches.copy()
+        self.mesh_instance_count = copy.mesh_instance_count
+        self.dissolve_instance_count = copy.dissolve_instance_count
+        self.impostor_instance_count = copy.impostor_instance_count
+        self.last_cam_pos = copy.last_cam_pos
+
+    def build_batches(
+        mut self,
+        scatter: BiomeScatterResult,
+        biome_name: String,
+        cam_pos: Vec3,
+        mesh_dist_m: Float32 = Float32(80.0),
+        dissolve_dist_m: Float32 = Float32(120.0),
+        seed: Int = 42,
+        bake_atlases: Bool = False,
+    ) -> Int:
+        """Consumes exclusion-filtered `BiomeScatterResult` instances (retaining `species_role`,
+        `age_years`, and `tint`), classifies camera-distance LODs (`MESH`/`DISSOLVE`/`IMPOSTOR`),
+        populates age-binned `SpeciesAssetCache` meshes/impostors, and emits instanced draw batches."""
+        var md = max(Float32(1.0), mesh_dist_m)
+        var dd = max(md + Float32(1.0), dissolve_dist_m)
+        var md2 = md * md
+        var dd2 = dd * dd
+        self.mesh_instance_count = 0
+        self.dissolve_instance_count = 0
+        self.impostor_instance_count = 0
+        self.last_cam_pos = cam_pos
+        self.batches.clear()
+        if bake_atlases:
+            self.cache.ensure_species_atlases()
+
+        for i in range(len(scatter.instances)):
+            ref inst = scatter.instances[i]
+            var dx = inst.pos.x - cam_pos.x
+            var dy = inst.pos.y - cam_pos.y
+            var dz = inst.pos.z - cam_pos.z
+            var d2 = dx * dx + dy * dy + dz * dz
+            var lod = PLANT_LOD_MESH
+            var dissolve_f = Float32(0.0)
+            if d2 >= dd2:
+                lod = PLANT_LOD_IMPOSTOR
+                dissolve_f = Float32(1.0)
+                self.impostor_instance_count += 1
+            elif d2 >= md2:
+                lod = PLANT_LOD_DISSOLVE
+                var dist = sqrt(max(Float32(0.0), d2))
+                dissolve_f = max(Float32(0.0), min(Float32(1.0), (dist - md) / max(Float32(1.0e-4), dd - md)))
+                self.dissolve_instance_count += 1
+            else:
+                self.mesh_instance_count += 1
+
+            var ab = ecology_age_bin(inst.age_years)
+            var aidx = self.cache.get_or_build(biome_name, inst.species_role, ab, seed)
+            var b_idx = -1
+            for bi in range(len(self.batches)):
+                if self.batches[bi].asset_idx == aidx and self.batches[bi].lod_state == lod:
+                    b_idx = bi
+                    break
+            if b_idx < 0:
+                b_idx = len(self.batches)
+                self.batches.append(EcologyDrawBatch(aidx, inst.species_role, ab, lod))
+            var fwd = inst.rot.rotate(Vec3(0.0, 0.0, 1.0))
+            var yaw = atan2(fwd.x, fwd.z)
+            var sc = max(Float32(0.1), (inst.scale.x + inst.scale.y + inst.scale.z) * Float32(0.33333334))
+            self.batches[b_idx].instances.append(
+                EcologyInstanceTransform(
+                    inst.pos.x,
+                    inst.pos.y,
+                    inst.pos.z,
+                    sc,
+                    yaw,
+                    inst.species_role,
+                    inst.age_years,
+                    inst.tint,
+                    dissolve_f,
+                )
+            )
+        return len(self.batches)
+
+    def build_batches(
+        mut self,
+        mut forest: ForestSuccessionResult,
+        cam_pos: Vec3,
+        mesh_dist_m: Float32 = Float32(80.0),
+        dissolve_dist_m: Float32 = Float32(120.0),
+        seed: Int = 42,
+        bake_atlases: Bool = False,
+    ) -> Int:
+        """Runs `classify_forest_lods`, populates age-binned species assets in `SpeciesAssetCache`,
+        and partitions all plants into instanced `MESH`/`DISSOLVE`/`IMPOSTOR` draw batches."""
+        var md = max(Float32(1.0), mesh_dist_m)
+        var dd = max(md + Float32(1.0), dissolve_dist_m)
+        var lod_counts = classify_forest_lods(forest, cam_pos, md, dd)
+        self.mesh_instance_count = lod_counts[0]
+        self.dissolve_instance_count = lod_counts[1]
+        self.impostor_instance_count = lod_counts[2]
+        self.last_cam_pos = cam_pos
+        self.batches.clear()
+        if bake_atlases:
+            self.cache.ensure_species_atlases()
+
+        var profs = List[BotanySpeciesProfile](capacity=4)
+        for r in range(4):
+            profs.append(species_profile_for_biome_role(forest.biome_name, r))
+
+        for i in range(len(forest.plants)):
+            ref p = forest.plants[i]
+            var ab = ecology_age_bin(p.age_years)
+            var aidx = self.cache.get_or_build(forest.biome_name, p.species_role, ab, seed)
+            var b_idx = -1
+            for bi in range(len(self.batches)):
+                if self.batches[bi].asset_idx == aidx and self.batches[bi].lod_state == p.lod_state:
+                    b_idx = bi
+                    break
+            if b_idx < 0:
+                b_idx = len(self.batches)
+                self.batches.append(EcologyDrawBatch(aidx, p.species_role, ab, p.lod_state))
+            var dissolve_f = Float32(0.0)
+            if p.lod_state == PLANT_LOD_IMPOSTOR:
+                dissolve_f = Float32(1.0)
+            elif p.lod_state == PLANT_LOD_DISSOLVE:
+                var pdx = p.x - cam_pos.x
+                var pdy = p.y - cam_pos.y
+                var pdz = p.z - cam_pos.z
+                var pdist = sqrt(max(Float32(0.0), pdx * pdx + pdy * pdy + pdz * pdz))
+                dissolve_f = max(Float32(0.0), min(Float32(1.0), (pdist - md) / max(Float32(1.0e-4), dd - md)))
+            var role = max(0, min(3, p.species_role))
+            ref prof = profs[role]
+            var light = max(Float32(0.05), min(Float32(1.0), p.light_exposure))
+            var shade_tint = prof.leaf_inner_color * (Float32(1.0) - light) + prof.leaf_outer_color * light
+            self.batches[b_idx].instances.append(
+                EcologyInstanceTransform(
+                    p.x, p.y, p.z, p.scale, p.yaw_rad, p.species_role, p.age_years, shade_tint, dissolve_f
+                )
+            )
+        return len(self.batches)
+
+    def total_instances(self) -> Int:
+        return self.mesh_instance_count + self.dissolve_instance_count + self.impostor_instance_count
+

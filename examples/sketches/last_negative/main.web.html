@@ -1,0 +1,699 @@
+<style>
+body{margin:0;background:#111a20;color:#fff3df}
+body>h1,body>footer{display:none}
+body>canvas:first-of-type{background:linear-gradient(168deg,#54798a,#ddbb87 78%,#83765e);cursor:default}
+#error:not(:empty){position:fixed;z-index:10}
+#negative{--ivory:#f8edcf;--ink:#161d23;--gold:#efb66d;--jade:#a9ecdb;position:fixed;z-index:4;inset:0;pointer-events:none;color:var(--ivory);font:16px/1.4 "Instrument Sans",system-ui,sans-serif}
+#negative [hidden]{display:none!important}
+#negative button,#negative a,#negative input{pointer-events:auto}
+#negative button,#negative .return{font:inherit;color:inherit;cursor:pointer}
+#negative button:focus-visible,#negative a:focus-visible,#negative input:focus-visible{outline:2px solid #bcfff1;outline-offset:5px}
+#negative button:disabled{opacity:.55;cursor:wait}
+#negative .bar{position:absolute;inset:max(16px,env(safe-area-inset-top)) clamp(16px,4vw,65px) auto;display:flex;align-items:center;gap:12px;z-index:3}
+#negative .return,#negative .quiet{display:inline-block;padding:7px 11px;border:1px solid #fff2d738;background:#101a20b8;color:#fff0d4;border-radius:2px;text-decoration:none;font-size:.87rem}
+#negative .spacer{flex:1}
+#negative .wash{position:absolute;inset:0;background:linear-gradient(0deg,#09141bef,transparent 41%),linear-gradient(90deg,#0a151cbb,transparent 54%);transition:opacity .45s}
+#negative[data-phase="1"] .wash{opacity:.38}
+#negative .intro{position:absolute;left:clamp(22px,7vw,104px);bottom:clamp(38px,10vh,130px);width:min(40vw,540px);text-shadow:0 1px 14px #12191d99}
+#negative h2,#negative h3{font-family:"Instrument Serif",Baskerville,"Times New Roman",serif;font-weight:400}
+#negative .intro h2{font-size:clamp(66px,8.3vw,134px);line-height:.82;letter-spacing:-.067em;margin:0}
+#negative .intro h2 em{font-weight:400;letter-spacing:-.077em;color:#f1c084}
+#negative .intro p{max-width:31ch;margin:22px 0;font-size:clamp(1rem,1.35vw,1.16rem);color:#fff1db}
+#negative .action{border:1px solid #eac891;background:var(--ivory);color:#21282a;padding:12px 22px;min-height:45px;font-weight:650;border-radius:2px;box-shadow:0 4px 12px #0b161f39}
+#negative .action:hover{background:#ffefd0}
+#negative .meter,#negative .gauge{font:600 .76rem/1.3 "IBM Plex Mono",ui-monospace,monospace;letter-spacing:.08em;text-transform:uppercase}
+#negative .shot-info{position:absolute;left:clamp(16px,4vw,65px);top:76px;padding:13px 16px;border-left:2px solid var(--gold);background:linear-gradient(90deg,#101a22e8,#101a2299)}
+#negative .shot-info h3{font-size:clamp(26px,3.3vw,46px);line-height:1.03;margin:4px 0}
+#negative .shot-info .count{color:#f5cd96}
+#negative .reticle{position:absolute;transform:translate(-50%,-50%);display:grid;place-items:center;width:84px;height:84px;color:#fff4d6;border:1px solid currentColor;border-radius:50%;box-shadow:0 0 0 1px #27343a66,inset 0 0 0 1px #27343a55}
+#negative .reticle i{width:44%;height:44%;border:2px dashed currentColor;border-radius:50%;transform:scale(var(--spread,1));transition:transform .10s linear}
+#negative .reticle:before,#negative .reticle:after{content:"";position:absolute;background:currentColor;height:1px;width:13px;left:-6px;top:50%}
+#negative .reticle:after{left:auto;right:-6px}
+#negative .locked{color:#99ffe1;border-width:3px}
+#negative .console{pointer-events:auto;position:absolute;bottom:max(20px,env(safe-area-inset-bottom));left:50%;transform:translateX(-50%);width:min(590px,calc(100% - 32px));background:#131e25ef;border:1px solid #c0a47e8a;padding:15px 20px 12px;box-shadow:0 8px 34px #0a131960}
+#negative .controls{display:flex;align-items:center;gap:20px}
+#negative .lens{flex:1;min-width:100px;touch-action:none}
+#negative .meter{display:flex;justify-content:space-between;gap:10px;color:#f8dfb9}
+#negative .track{height:35px;position:relative;margin:2px 0;background:linear-gradient(#bfc9c8,#bfc9c8) center/100% 2px no-repeat}
+#negative .range-zone{position:absolute;top:13px;height:9px;background:#8cc9b2;left:var(--zone);width:17%;border:1px solid #c9f5de}
+#negative input{position:absolute;inset:0;width:100%;margin:0;background:transparent;appearance:none;touch-action:none;cursor:ew-resize}
+#negative input::-webkit-slider-runnable-track{background:transparent;height:20px}
+#negative input::-webkit-slider-thumb{appearance:none;height:20px;width:9px;background:#ffc478;border:1px solid #1d292e;border-radius:1px}
+#negative input::-moz-range-thumb{height:19px;width:9px;background:#ffc478;border:0;border-radius:1px}
+#negative .hint{min-height:1.4em;margin:4px 0 0;color:#e6e3d7;font-size:.91rem}
+#negative .review{position:absolute;inset:0;background:linear-gradient(90deg,#0e1920de,#0e1920ee);display:grid;align-content:center;justify-items:center;gap:10px;text-align:center;padding:60px 18px 15px;overflow:auto;pointer-events:auto}
+#negative .review h3{margin:2px 0;font-size:clamp(38px,5.2vw,74px);line-height:.95;letter-spacing:-.045em}
+#negative .review p{margin:3px 0 8px;max-width:41ch}
+#negative .proofs{display:flex;align-items:center;justify-content:center;gap:clamp(5px,1.5vw,22px);max-width:100%;margin:7px 0}
+#negative .proofs figure{margin:0;max-width:100%;padding:7px 7px 4px;background:#e8dbbc;color:#303d41;box-shadow:0 8px 23px #080e16aa;transform:rotate(-1deg)}
+#negative .proofs figure:nth-child(2){transform:rotate(1.5deg)}
+#negative .proofs img{display:block;width:auto;height:auto;max-width:min(58vw,480px);max-height:34vh}
+#negative .proofs.many img{max-width:min(26vw,290px);max-height:26vh}
+#negative figcaption{font:.75rem/1.6 Georgia,serif;font-style:italic}
+#negative .review .links{display:flex;gap:10px;align-items:center}
+@media(max-width:650px){
+ #negative .intro{left:22px;bottom:max(36px,8vh);width:calc(100% - 44px)}
+ #negative .intro h2{font-size:clamp(60px,15vw,92px)}
+ #negative .intro p{margin:16px 0;max-width:29ch}
+ #negative .wash{background:linear-gradient(0deg,#0a141bf5,transparent 65%)}
+ #negative .bar{inset:12px 15px auto}
+ #negative .shot-info{top:66px;max-width:85%}
+ #negative .reticle{width:62px;height:62px}
+ #negative .console{padding:12px;bottom:13px}
+ #negative .controls{gap:12px}
+ #negative .action{padding:11px 15px}
+ #negative .review p{font-size:.95rem}
+}
+@media(max-height:490px){#negative .intro{bottom:18px}#negative .intro h2{font-size:clamp(38px,10vh,50px)}#negative .intro p{margin:8px 0}#negative .shot-info{top:52px}#negative .review{gap:2px;padding-top:42px}#negative .review h3{font-size:30px}#negative .console{bottom:8px;padding:6px 12px}}
+@media(prefers-reduced-motion:reduce){#negative *{transition:none!important}}
+</style>
+<section id="negative" aria-label="The Last Negative" data-phase="0">
+  <div class="wash"></div>
+  <div class="bar"><a class="return" href="./">Gallery</a><span class="spacer"></span><button class="quiet" id="pause-negative" hidden>Pause</button><button class="quiet" id="sound-negative" aria-pressed="true">Sound on</button></div>
+  <div class="intro"><h2>The Last<br><em>Negative</em></h2>
+    <p>Ione Vale has six glass plates. At sundown, the paper heron will shed its wings. Bring back three photographs of its last display.</p><button class="action" id="begin-negative" disabled>Open the camera</button></div>
+  <div class="shot-info" hidden><span class="meter count"></span><h3></h3><span class="stock"></span></div>
+  <div class="reticle" aria-hidden="true" hidden><i></i></div>
+  <div class="console" hidden><div class="controls"><div class="lens"><label for="lens-focus" class="meter">Lens focus <output id="focus-mark"></output></label><div class="track"><span class="range-zone"></span><input id="lens-focus" type="range" min="0" max="100" value="50" aria-label="Lens focus"></div></div><button id="shutter" class="action">Expose plate</button></div><p class="hint" role="status"></p></div>
+  <div class="review" hidden><div class="gauge"></div><h3></h3><div class="proofs"></div><p></p><div class="links"><button class="action next"></button><button class="quiet save" hidden>Save photographs</button><button class="quiet restart" hidden>Start again</button></div></div>
+</section>
+<script>
+/* Original procedural score and photographic effects for The Last Negative. */
+(() => {
+  "use strict";
+
+  const tones = [146.832, 174.614, 220, 261.626, 329.628];
+  const motion = window.matchMedia("(prefers-reduced-motion: reduce)");
+  let active = false;
+  let muted = false;
+  let sound = null;
+  let overlay = null;
+  let ambienceTimer = 0;
+  let nextAmbience = 0;
+  let ambienceBeat = 0;
+  let mood = 0;
+
+  function seeded(seed) {
+    let state = seed >>> 0;
+    return () => {
+      state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+      return state / 4294967296;
+    };
+  }
+
+  function noiseBuffer(ctx) {
+    const random = seeded(0x496f6e65);
+    const buffer = ctx.createBuffer(1, Math.ceil(ctx.sampleRate * 3.7), ctx.sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < data.length; ++i) data[i] = random() * 2 - 1;
+    return buffer;
+  }
+
+  function glasshouseResponse(ctx) {
+    const random = seeded(0x56616c65);
+    const seconds = 1.15;
+    const buffer = ctx.createBuffer(2, Math.ceil(ctx.sampleRate * seconds), ctx.sampleRate);
+    for (let side = 0; side < 2; ++side) {
+      const data = buffer.getChannelData(side);
+      let dark = 0;
+      for (let i = 0; i < data.length; ++i) {
+        const elapsed = i / ctx.sampleRate;
+        const raw = random() * 2 - 1;
+        dark += .17 * (raw - dark);
+        data[i] = (raw * .1 + dark) * Math.exp(-elapsed * 5.7) * Math.min(1, elapsed * 40);
+      }
+      [23, 41, 67, 103].forEach((ms, n) => {
+        const sample = Math.floor((ms + side * (n % 2 ? -3 : 4)) * ctx.sampleRate / 1000);
+        data[sample] += .52 / (n + 1);
+      });
+    }
+    return buffer;
+  }
+
+  function connectVoice(s, source, filter, envelope, pan, end) {
+    const panner = s.ctx.createStereoPanner ? s.ctx.createStereoPanner() : s.ctx.createGain();
+    if (panner.pan) panner.pan.value = pan;
+    if (filter) {
+      source.connect(filter);
+      filter.connect(envelope);
+    } else {
+      source.connect(envelope);
+    }
+    envelope.connect(panner);
+    panner.connect(s.mix);
+    source.onended = () => {
+      source.disconnect();
+      filter?.disconnect();
+      envelope.disconnect();
+      panner.disconnect();
+    };
+    source.stop(end);
+  }
+
+  function tone(s, when, pitch, duration, level, pan = 0, bend = 1, shape = "sine", attack = .009) {
+    const {ctx} = s;
+    const voice = ctx.createOscillator();
+    voice.type = shape;
+    voice.frequency.setValueAtTime(pitch, when);
+    voice.frequency.exponentialRampToValueAtTime(pitch * bend, when + duration);
+    const envelope = ctx.createGain();
+    envelope.gain.setValueAtTime(.0001, when);
+    envelope.gain.exponentialRampToValueAtTime(level, when + Math.min(attack, duration * .35));
+    envelope.gain.exponentialRampToValueAtTime(.0001, when + duration);
+    voice.start(when);
+    connectVoice(s, voice, null, envelope, pan, when + duration + .015);
+  }
+
+  function friction(s, when, duration, from, to, level, pan, bandwidth = 1, rate = 1) {
+    const {ctx} = s;
+    const voice = ctx.createBufferSource();
+    voice.buffer = s.noise;
+    voice.playbackRate.value = rate;
+    voice.loop = true;
+    const filter = ctx.createBiquadFilter();
+    filter.type = "bandpass";
+    filter.Q.value = bandwidth;
+    filter.frequency.setValueAtTime(from, when);
+    filter.frequency.exponentialRampToValueAtTime(to, when + duration);
+    const envelope = ctx.createGain();
+    envelope.gain.setValueAtTime(.0001, when);
+    envelope.gain.exponentialRampToValueAtTime(level, when + Math.min(.075, duration * .22));
+    envelope.gain.exponentialRampToValueAtTime(.0001, when + duration);
+    voice.start(when, Math.random() * 2);
+    connectVoice(s, voice, filter, envelope, pan, when + duration + .015);
+  }
+
+  function glass(s, when, note, level, pan) {
+    // Three struck partials with different decay, like a small suspended photographic plate.
+    tone(s, when, note, 1.48, level, pan);
+    tone(s, when, note * 2.71, .59, level * .23, pan + .08, .996);
+    tone(s, when + .004, note * 4.13, .24, level * .092, pan - .07, .989);
+  }
+
+  function shutter(s, when, level) {
+    // The spring latch and the return stroke fall on opposite sides of a short silence.
+    friction(s, when, .045, 2900, 840, level, -.12, .62);
+    tone(s, when, 310, .048, level * .34, -.11, .55, "triangle", .001);
+    friction(s, when + .043, .063, 4800, 1300, level * .76, .10, 1.3);
+    tone(s, when + .046, 750, .036, level * .16, .10, .57);
+  }
+
+  function updateGain() {
+    if (!sound) return;
+    const {ctx, master} = sound;
+    const when = ctx.currentTime;
+    master.gain.cancelScheduledValues(when);
+    master.gain.setTargetAtTime(active && !muted && !document.hidden ? .70 : 0, when, .018);
+  }
+
+  function buildSound() {
+    const Audio = window.AudioContext || window.webkitAudioContext;
+    if (!Audio) return null;
+    const ctx = new Audio();
+    try {
+      const mix = ctx.createGain();
+      const master = ctx.createGain();
+      master.gain.value = 0;
+      const room = ctx.createConvolver();
+      room.buffer = glasshouseResponse(ctx);
+      const reflected = ctx.createGain();
+      reflected.gain.value = .20;
+      const limiter = ctx.createDynamicsCompressor();
+      limiter.threshold.value = -12;
+      limiter.ratio.value = 5;
+      mix.connect(limiter);
+      mix.connect(room);
+      room.connect(reflected);
+      reflected.connect(limiter);
+      limiter.connect(master);
+      master.connect(ctx.destination);
+
+      const noise = noiseBuffer(ctx);
+      const wind = ctx.createBufferSource();
+      wind.buffer = noise;
+      wind.loop = true;
+      const reeds = ctx.createBiquadFilter();
+      reeds.type = "bandpass";
+      reeds.frequency.value = 560;
+      reeds.Q.value = .65;
+      const windVolume = ctx.createGain();
+      windVolume.gain.value = .021;
+      const breeze = ctx.createOscillator();
+      breeze.frequency.value = .068;
+      const drift = ctx.createGain();
+      drift.gain.value = 210;
+      breeze.connect(drift);
+      drift.connect(reeds.frequency);
+      wind.connect(reeds);
+      reeds.connect(windVolume);
+      windVolume.connect(mix);
+      breeze.start();
+      wind.start();
+      return {ctx, mix, master, noise};
+    } catch (error) {
+      ctx.close().catch(() => {});
+      throw error;
+    }
+  }
+
+  function atmosphere() {
+    if (!sound || muted || document.hidden || sound.ctx.state !== "running") return;
+    const now = sound.ctx.currentTime;
+    if (now < nextAmbience) return;
+    const beat = ambienceBeat++;
+    nextAmbience = now + [3.7, 4.6, 3.1, 5.3][beat % 4];
+    // Air passing through a loose frame. Distant glass answers every third breath.
+    const side = beat % 2 ? -.66 : .58;
+    const time = now + .015;
+    friction(sound, time, 1.4, 1460, 410, .039 + mood * .01, side, 1.55, .75);
+    tone(sound, time, tones[[0, 2, 1, 2][beat % 4]] / 2, 2.7, .039, -side, 1.008, "sine", .62);
+    if (beat % 3 === 2) glass(sound, time + .5, tones[(beat + mood) % tones.length] * 2, .019, side);
+  }
+
+  function playCue(name, level) {
+    if (!sound || muted || document.hidden || sound.ctx.state === "closed") return;
+    const s = sound;
+    const t = s.ctx.currentTime + .008;
+    const fundamental = tones[Math.min(4, level)];
+    switch (name) {
+      case "wake":
+        friction(s, t, .57, 360, 1740, .13, -.38);
+        glass(s, t + .12, tones[0] * 2, .12, -.24);
+        glass(s, t + .36, tones[2], .075, .31);
+        break;
+      case "focus":
+        for (let i = 0; i < 3; ++i) {
+          const t0 = t + i * .057;
+          friction(s, t0, .043, 1720 + i * 260, 560, .10 - i * .012, -.32 + .14 * i, 1.25);
+        }
+        tone(s, t, fundamental * 1.5, .37, .04, .12, 1.5, "sine", .07);
+        break;
+      case "pulse":
+        friction(s, t, .34, 510, 2650, .13, .46, 1.45);
+        friction(s, t + .085, .32, 1560, 540, .09, -.24, 2.1);
+        glass(s, t + .12, fundamental, .073, .27);
+        break;
+      case "perfect":
+        shutter(s, t, .44);
+        glass(s, t + .068, fundamental * 2, .17, -.24);
+        glass(s, t + .18, fundamental * 3, .10, .28);
+        break;
+      case "miss":
+        shutter(s, t, .30);
+        friction(s, t + .09, .29, 1900, 280, .18, -.36);
+        tone(s, t + .07, 130.8, .29, .095, .13, .73, "triangle");
+        break;
+      case "develop":
+        friction(s, t, .91, 970, 3750, .13, -.54, 1.85, 1.2);
+        friction(s, t + .25, .78, 3370, 710, .11, .52, 2.3);
+        [1, 1.5, 2].forEach((ratio, i) => tone(s, t + .16 * i, fundamental * ratio, 1.25, .065, i * .32 - .32, 1, "sine", .23));
+        break;
+      case "win":
+        [0, 2, 3, 4].forEach((n, i) => glass(s, t + i * .18, tones[n] * 2, .12 - i * .01, -.46 + i * .28));
+        tone(s, t, tones[0], 2.2, .075, -.04, 1, "sine", .22);
+        break;
+      case "loss":
+        friction(s, t, 1.1, 1700, 245, .13, .31, .9, .77);
+        tone(s, t, tones[1], .85, .085, .22, .985, "sine", .08);
+        tone(s, t + .34, tones[0] / 2, 1.75, .085, -.27, .985, "sine", .09);
+        break;
+    }
+  }
+
+  const cueTimes = Object.freeze({wake: 1.15, focus: .54, pulse: .72, perfect: .92, miss: .65, develop: 1.52, win: 1.64, loss: 1.38});
+  const lastCues = new Map();
+  const mothGold = "#ecc785";
+  const blueSilver = "#acccd1";
+  const darkRed = "#b46559";
+
+  function makeOverlay() {
+    const host = document.createElement("div");
+    host.id = "negative-emulsion";
+    host.setAttribute("aria-hidden", "true");
+    host.style.cssText = "position:fixed;inset:0;z-index:2;pointer-events:none;overflow:hidden;contain:strict";
+    const root = host.attachShadow({mode: "closed"});
+    const canvas = document.createElement("canvas");
+    canvas.style.cssText = "display:block;width:100%;height:100%;pointer-events:none";
+    root.appendChild(canvas);
+    document.body.appendChild(host);
+    const g = canvas.getContext("2d", {alpha: true});
+    if (!g) {
+      host.remove();
+      return null;
+    }
+    const random = seeded(0x70617072);
+    const dust = Array.from({length: 17}, () => ({
+      u: random(), v: random(), size: .5 + random() * 1.2, phase: random() * 6.28, speed: .0017 + random() * .003
+    }));
+    return {host, canvas, g, dust, events: [], width: 0, height: 0, frame: 0, last: 0};
+  }
+
+  function resize() {
+    if (!overlay) return;
+    const {host, canvas, g} = overlay;
+    const width = Math.round(host.clientWidth);
+    const height = Math.round(host.clientHeight);
+    if (!width || !height) return;
+    // Constant-cost transparent layer even on large and high-density screens.
+    const scale = Math.min(1.35, window.devicePixelRatio || 1, Math.sqrt(920000 / (width * height)));
+    canvas.width = Math.max(1, Math.round(width * scale));
+    canvas.height = Math.max(1, Math.round(height * scale));
+    g.setTransform(canvas.width / width, 0, 0, canvas.height / height, 0, 0);
+    overlay.width = width;
+    overlay.height = height;
+  }
+
+  function iris(g, width, height, time, color) {
+    const edge = Math.min(width, height);
+    const peel = Math.sin(Math.PI * time) * edge * .065;
+    g.fillStyle = "#111b26";
+    g.strokeStyle = color;
+    g.lineWidth = .85;
+    for (let j = 0; j < 4; ++j) {
+      g.save();
+      g.translate(j & 1 ? width : 0, j & 2 ? height : 0);
+      g.scale(j & 1 ? -1 : 1, j & 2 ? -1 : 1);
+      g.beginPath();
+      g.moveTo(0, height * .42);
+      g.bezierCurveTo(peel * .44, height * .12, width * .105, peel * .42, width * .30, 0);
+      g.lineTo(0, 0);
+      g.closePath();
+      g.globalAlpha = .20 * Math.sin(Math.PI * time);
+      g.fill();
+      g.globalAlpha = .34 * Math.sin(Math.PI * time);
+      g.stroke();
+      g.restore();
+    }
+  }
+
+  function paper(g, width, height, event, t, color) {
+    const unit = Math.min(width, height);
+    const x = width * .5 + unit * .19;
+    const y = height * .427;
+    for (const p of event.grains) {
+      const spread = (.018 + p.speed * .11) * unit * (1 - (1 - t) ** 2);
+      const cx = x + Math.cos(p.angle) * spread;
+      const cy = y + Math.sin(p.angle) * spread + unit * (.08 * t * t - .05 * t);
+      const length = (.003 + p.speed * .008) * unit;
+      g.save();
+      g.translate(cx, cy);
+      g.rotate(p.angle + t * p.spin);
+      g.globalAlpha = Math.sin(Math.PI * t) * (.25 + p.speed * .40);
+      g.fillStyle = p.speed > .46 ? color : "#435769";
+      g.beginPath();
+      g.moveTo(-length, 0);
+      g.lineTo(-length * .12, -length * .22);
+      g.lineTo(length, -length * .44);
+      g.lineTo(length * .17, length * .19);
+      g.closePath();
+      g.fill();
+      g.restore();
+    }
+  }
+
+  function deposit(g, width, height, event, t, color) {
+    const unit = Math.min(width, height);
+    const edge = Math.min(.04 * unit, 27);
+    const amount = Math.sin(Math.PI * t);
+    g.strokeStyle = color;
+    g.lineWidth = .9;
+    for (let i = 0; i < 4; ++i) {
+      g.save();
+      g.translate(i & 1 ? width : 0, i & 2 ? height : 0);
+      g.scale(i & 1 ? -1 : 1, i & 2 ? -1 : 1);
+      // A contact print takes at the paper edges first. Its silver crystals branch inward.
+      g.globalAlpha = .34 * amount;
+      g.beginPath();
+      g.moveTo(edge, edge + unit * .14 * t);
+      g.lineTo(edge, edge);
+      g.lineTo(edge + unit * .19 * t, edge);
+      g.stroke();
+      for (const p of event.grains) {
+        if (p.speed > t) continue;
+        const root = edge + p.speed * unit * .21;
+        const branch = unit * (.004 + .011 * p.speed) * Math.min(1, (t - p.speed) * 5);
+        g.globalAlpha = amount * .43;
+        g.beginPath();
+        g.moveTo(root, edge);
+        g.lineTo(root + branch * .55, edge + branch);
+        g.lineTo(root + branch * 1.1, edge + branch * 1.45);
+        g.moveTo(root + branch * .55, edge + branch);
+        g.lineTo(root + branch * .2, edge + branch * 1.5);
+        g.stroke();
+      }
+      g.restore();
+    }
+  }
+
+  function drawFrame(now) {
+    const v = overlay;
+    if (!v) return;
+    v.frame = 0;
+    if (!active || document.hidden) return;
+    const reduced = motion.matches;
+    if (now - v.last >= 1000 / (reduced ? 15 : 28) || !v.last) {
+      v.last = now;
+      const {width: w, height: h, g} = v;
+      g.clearRect(0, 0, w, h);
+      if (!reduced) {
+        const seconds = now / 1000;
+        g.fillStyle = mothGold;
+        for (const p of v.dust) {
+          const x = (p.u + seconds * p.speed) % 1;
+          const y = (p.v + .018 * Math.sin(seconds * .18 + p.phase) + 1) % 1;
+          g.globalAlpha = .06 + .20 * (.5 + .5 * Math.sin(seconds * .73 + p.phase));
+          g.fillRect(x * w, y * h, p.size, p.size * .72);
+        }
+      }
+      for (let i = v.events.length - 1; i >= 0; --i) {
+        const event = v.events[i];
+        const t = Math.max(0, (now - event.born) / (1000 * cueTimes[event.name]));
+        if (t >= 1) {
+          v.events.splice(i, 1);
+          continue;
+        }
+        const isPlate = event.name === "develop" || event.name === "win" || event.name === "loss";
+        const color = event.name === "miss" || event.name === "loss" ? darkRed :
+          event.name === "focus" || event.name === "develop" ? blueSilver : mothGold;
+        g.save();
+        if (reduced) {
+          if (isPlate || event.name === "perfect" || event.name === "miss") {
+            g.globalAlpha = .16 * Math.sin(t * Math.PI);
+            g.strokeStyle = color;
+            g.lineWidth = 2;
+            g.strokeRect(6, 6, Math.max(0, w - 12), Math.max(0, h - 12));
+          }
+        } else if (isPlate) {
+          deposit(g, w, h, event, t, color);
+        } else {
+          if (event.name !== "pulse") iris(g, w, h, t, color);
+          if (event.name === "perfect" || event.name === "pulse" || event.name === "miss") paper(g, w, h, event, t, color);
+        }
+        g.restore();
+      }
+      g.globalAlpha = 1;
+    }
+    if (!reduced || v.events.length) requestPaint();
+  }
+
+  function requestPaint() {
+    if (overlay && !overlay.frame && !document.hidden) overlay.frame = requestAnimationFrame(drawFrame);
+  }
+
+  function refreshView() {
+    updateGain();
+    if (!overlay) return;
+    if (overlay.frame) cancelAnimationFrame(overlay.frame);
+    overlay.frame = 0;
+    overlay.last = 0;
+    overlay.g.clearRect(0, 0, overlay.width, overlay.height);
+    if (!document.hidden) requestPaint();
+  }
+
+  function start() {
+    if (!active) {
+      active = true;
+      mood = 0;
+      ambienceBeat = 0;
+      nextAmbience = 0;
+      if (document.body) overlay = makeOverlay();
+      resize();
+      window.addEventListener("resize", resize);
+      document.addEventListener("visibilitychange", refreshView);
+      motion.addEventListener?.("change", refreshView);
+      ambienceTimer = window.setInterval(atmosphere, 850);
+      requestPaint();
+    }
+    if (!sound && !muted) {
+      try { sound = buildSound(); } catch { sound = null; }
+    }
+    if (sound && sound.ctx.state !== "running") sound.ctx.resume().catch(() => {});
+    updateGain();
+  }
+
+  function mute(value) {
+    muted = Boolean(value);
+    if (active && !muted) start();
+    else updateGain();
+  }
+
+  function cue(name, level = 0) {
+    if (!active || document.hidden || !Object.hasOwn(cueTimes, name)) return;
+    const now = performance.now();
+    // Multiple state reads in a game frame must not re-trigger one mechanical action.
+    const debounce = name === "pulse" ? 210 : 72;
+    if (now - (lastCues.get(name) ?? -Infinity) < debounce) return;
+    lastCues.set(name, now);
+    const index = Math.max(0, Math.min(4, Math.round(Number(level) || 0)));
+    if (name === "perfect" || name === "develop") mood = index;
+    if (overlay) {
+      const random = seeded(Math.floor(now) + 131 * index);
+      const grains = Array.from({length: name === "pulse" ? 7 : 14}, () => ({
+        angle: random() * Math.PI * 2, speed: random(), spin: random() * 4 - 2
+      }));
+      if (overlay.events.length >= 5) overlay.events.shift();
+      overlay.events.push({name, born: now, grains});
+      requestPaint();
+    }
+    playCue(name, index);
+  }
+
+  function stop() {
+    if (!active) return;
+    active = false;
+    lastCues.clear();
+    window.clearInterval(ambienceTimer);
+    window.removeEventListener("resize", resize);
+    document.removeEventListener("visibilitychange", refreshView);
+    motion.removeEventListener?.("change", refreshView);
+    if (overlay) {
+      cancelAnimationFrame(overlay.frame);
+      overlay.host.remove();
+      overlay = null;
+    }
+    if (sound) {
+      const ending = sound;
+      sound = null;
+      ending.master.gain.cancelScheduledValues(ending.ctx.currentTime);
+      ending.master.gain.setTargetAtTime(0, ending.ctx.currentTime, .012);
+      window.setTimeout(() => ending.ctx.close().catch(() => {}), 75);
+    }
+  }
+
+  window.negativeSensory = Object.freeze({start, mute, cue, stop});
+})();
+
+</script>
+<script>
+window.flintPresentation={
+  retainFrame:true,maxPixelRatio:1.5,atmosphere:{color:[.65,.63,.56],density:.006},
+  mount({canvas,control,read,setView,project,resume}){
+    const root=document.getElementById('negative'), q=s=>root.querySelector(s), audio=window.negativeSensory;
+    const start=q('#begin-negative'), slider=q('#lens-focus'), shutter=q('#shutter'), mute=q('#sound-negative'), pause=q('#pause-negative'), next=q('.next'), retry=q('.restart');
+    const names=['The listening face','An unfolded wing','First flight'];
+    const lore=['Beneath the ivory mask, Ione finds a second eyelid made of tracing paper.','The old flight paths are still there, printed on the underside of every feather.','For an instant its shadow stays on the salt after its feet have left the ground.'];
+    const captions=['Profile study','Pinion study','Flight study'],plates=[];
+    let previous=-1, lastHint='', feedback='', feedbackUntil=0, quiet=false, pendingPrint=null, wasReady=false, readyForShot=false;
+    const eye=[-1.38,1.86,2.23], aim=[-2.63,1.61,.72];
+    const reduced=matchMedia('(prefers-reduced-motion:reduce)').matches;
+    const say=(line)=>{if(lastHint!==line){q('.hint').textContent=line;lastHint=line}};
+    function cues(name,level=0){audio?.cue(name,level)}
+    function reset(){plates.length=0;pendingPrint=null;feedback='';wasReady=false;audio?.start();audio?.mute(quiet);control(0,1);resume();cues('wake');canvas.focus({preventScroll:true})}
+    function adjust(value){
+      if(read(0)!==1)return;
+      const v=Math.min(100,Math.max(0,Math.round(value))),before=Math.abs(read(3)-read(9))<=.085;
+      slider.value=v;control(1,v/100);
+      if(!before&&Math.abs(read(3)-read(9))<=.085)cues('focus')
+    }
+    function dial(e){const b=slider.getBoundingClientRect();adjust(100*(e.clientX-b.left-4)/Math.max(1,b.width-8))}
+    // Use the whole focus strip as a touch target, including its label and end stops.
+    const lens=q('.lens');let dialPointer=null;
+    function turnDial(e){
+      if(read(0)!==1)return;
+      if(e.type==='pointerdown'){
+        const box=lens.getBoundingClientRect();
+        if(dialPointer!==null||e.clientX<box.left||e.clientX>box.right||e.clientY<box.top||e.clientY>box.bottom)return;
+        dialPointer=e.pointerId;slider.focus({preventScroll:true});lens.setPointerCapture(e.pointerId)
+      }else if(e.pointerId!==dialPointer)return;
+      if(e.type!=='pointercancel')dial(e);
+      if(e.type==='pointerup'||e.type==='pointercancel'){dialPointer=null;if(lens.hasPointerCapture(e.pointerId))lens.releasePointerCapture(e.pointerId)}
+      e.preventDefault();e.stopPropagation()
+    }
+    for(const type of ['pointerdown','pointermove','pointerup','pointercancel'])window.addEventListener(type,turnDial,{capture:true,passive:false});
+    q('.save').onclick=async()=>{
+      const print=document.createElement('canvas');print.width=1600;print.height=535;
+      const c=print.getContext('2d');c.fillStyle='#e9ddc1';c.fillRect(0,0,1600,535);c.fillStyle='#263536';c.font='italic 43px Georgia';c.fillText('The Last Negative',42,65);
+      c.font='21px Georgia';c.fillText('Ione Vale    /    Sunprint Atrium',1190,63);
+      await Promise.all(plates.map(async (p,i)=>{const img=new Image();img.src=p.image;await img.decode();const x=42+i*509;c.drawImage(img,x,99,490,345);c.font='italic 25px Georgia';c.fillStyle='#263536';c.fillText(names[i],x,487)}));
+      const link=document.createElement('a');link.download='the-last-negative-contact-sheet.jpg';link.href=print.toDataURL('image/jpeg',.94);document.body.append(link);link.click();link.remove()
+    };
+    function expose(){
+      if(read(0)!==1||!readyForShot)return;
+      const index=read(1);control(2,1);
+      if(read(6)===1){pendingPrint={index,quality:Math.round(read(10))};cues('perfect',read(10)/100)}
+      else{feedback=read(6)===2?'Soft negative. Move the lens into the green band.':'Motion blur. Expose when the viewfinder turns green.';feedbackUntil=performance.now()+2000;cues('miss')}
+    }
+    function proceed(){const p=read(0);if(p===2){if(pendingPrint)return;control(3,1);feedback='';wasReady=false;if(read(0)===3)cues('win');else cues('develop')}else if(p===3||p===4){reset()}else if(p===5){control(4,1);resume()}}
+    function togglePause(){if(read(0)===1||read(0)===5){control(4,1);if(read(0)===1)resume()}}
+    function fillProofs(list){
+      const box=q('.proofs');box.replaceChildren();box.classList.toggle('many',list.length>1);
+      for(const p of list){if(!p)continue;const f=document.createElement('figure'),im=new Image(),c=document.createElement('figcaption');im.src=p.image;im.alt=names[p.index];c.textContent=captions[p.index]+' · '+p.quality+' / 100';f.append(im,c);box.append(f)}
+    }
+    function photograph(){
+      const p=pendingPrint;if(!p)return;
+      const photo=document.createElement('canvas'),ctx=photo.getContext('2d');
+      const side=Math.max(1,Math.min(canvas.width,canvas.height)),w=Math.min(canvas.width,Math.round(side*1.42)),h=Math.min(canvas.height,Math.round(w/1.42));
+      photo.width=480;photo.height=338;
+      ctx.fillStyle='#aaa68c';ctx.fillRect(0,0,480,338);ctx.drawImage(canvas,(canvas.width-w)/2,(canvas.height-h)/2,w,h,0,0,480,338);
+      p.image=photo.toDataURL('image/jpeg',.86);plates[p.index]=p;pendingPrint=null;fillProofs([p]);next.disabled=false
+    }
+    canvas.setAttribute('aria-label','Ione Vale photographing Vellum in the Sunprint Atrium');start.disabled=false;start.onclick=reset;shutter.onclick=expose;slider.oninput=()=>adjust(slider.value);pause.onclick=togglePause;next.onclick=proceed;retry.onclick=reset;
+    mute.onclick=()=>{quiet=!quiet;audio?.mute(quiet);if(!quiet)audio?.start();mute.setAttribute('aria-pressed',String(!quiet));mute.textContent=quiet?'Sound off':'Sound on'};
+    window.addEventListener('keydown',e=>{
+      if(e.ctrlKey||e.metaKey||e.altKey)return;
+      if(e.code==='Escape'){if(!e.repeat)togglePause();return}
+      if(read(0)!==1)return;
+      if(['ArrowLeft','ArrowRight','KeyA','KeyD'].includes(e.code)){e.preventDefault();adjust(read(3)*100+(['ArrowLeft','KeyA'].includes(e.code)?-2:2))}
+      else if(e.code==='Space'&&!e.repeat&&!(e.target instanceof HTMLButtonElement&&e.target!==shutter)){e.preventDefault();expose()}
+    });
+    document.addEventListener('visibilitychange',()=>{if(document.hidden){if(read(0)===1)control(4,1);audio?.mute(true)}else audio?.mute(quiet)});
+    window.addEventListener('pagehide',()=>audio?.stop());
+    function show(p){
+      previous=p;root.dataset.phase=p;q('.intro').hidden=p!==0;q('.review').hidden=p<2;q('.shot-info').hidden=p!==1;q('.console').hidden=p!==1;q('.reticle').hidden=p!==1;pause.hidden=p!==1;
+      if(p===1){
+        q('.count').textContent='Exposure '+(read(1)+1)+' of 3';q('.shot-info h3').textContent=names[read(1)];slider.value=Math.round(read(3)*100);q('.track').style.setProperty('--zone',(read(9)*100-8.5)+'%');lastHint=''
+      }
+      if(p>=2){
+        const i=Math.max(0,read(1)-1),review=q('.review');
+        review.querySelector('h3').textContent=p===2?names[i]:p===3?'The contact sheet':p===4?'Out of glass':'Camera closed';
+        review.querySelector('.gauge').textContent=p===2?'Plate '+(i+1)+' developed':p===3?'Three exposures · '+Math.round(read(7)/3)+' / 100':p===4?'The final exposure':'Paused';
+        review.querySelector('p').textContent=p===2?lore[i]:p===3?'The bird is gone. Three pieces of glass carry the record home.':p===4?'The light held, but the last plate was spent. Ione can try again.':'Your remaining glass plates are safe.';
+        next.textContent=p===2?(read(1)===3?'View contact sheet':'Load next plate'):p===5?'Resume':'Try again';
+        next.disabled=p===2&&!!pendingPrint;retry.hidden=p!==5;q('.save').hidden=p!==3;
+        fillProofs(p===2?(plates[i]?[plates[i]]:[]):p===3||p===4?plates:[]);
+        if(p===4)cues('loss');(next.disabled?canvas:next).focus({preventScroll:true})
+      }else if(p===1){canvas.focus({preventScroll:true})}
+    }
+    return {update(now){
+      const phase=read(0),shot=Math.min(2,Math.max(0,Math.floor(read(1))-(phase===2?1:0))),t=read(4),pose=read(5);
+      if(previous!==phase)show(phase);
+      const portrait=canvas.clientWidth/canvas.clientHeight<.82;
+      const shots=[[[1.1,5.1,3.4],[.80,4.95,-.78]],[[4.6,3.7,5.8],[2.65,3.7,-.37]],[[-1.2,1.45,9.8],[1.65,3.0,-.75]]];
+      let [desired,subject]=phase===0?(portrait?[[-1.22,1.81,2.52],[-2.91,1.46,1.02]]:[[-1.38,1.86,2.23],[-2.63,1.61,.72]]):shots[shot];
+      if(portrait&&phase!==0)desired=[desired[0],desired[1],desired[2]+(shot===2?2.4:1.25)];
+      const amount=reduced?1:.10;
+      for(let i=0;i<3;i++){eye[i]+=(desired[i]-eye[i])*amount;aim[i]+=(subject[i]-aim[i])*amount}
+      setView(eye,aim);
+      if(phase===1){
+        readyForShot=t>.3;
+        q('.stock').textContent=read(2)+' glass plates left';q('#focus-mark').textContent=Math.round(read(3)*100);
+        const locked=Math.abs(read(3)-read(9))<=.085,still=pose>=.70,ret=q('.reticle'),point=project(...subject)||[.5,.5];
+        ret.style.left=(point[0]*100)+'%';ret.style.top=(point[1]*100)+'%';ret.style.setProperty('--spread',String(.78+1.49*pose));ret.classList.toggle('locked',locked&&still);
+        if(locked&&still&&!wasReady)cues('pulse',shot/2);wasReady=locked&&still;
+        say(now<feedbackUntil&&feedback?feedback:!locked?'Slide the lens into the green band.':still?'Hold is steady. Expose now.':'In focus. Wait for the green ring.');
+      }else{readyForShot=false}
+      if(phase===2&&pendingPrint)queueMicrotask(photograph)
+    }}
+  }
+};
+</script>

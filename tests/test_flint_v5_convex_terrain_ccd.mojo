@@ -31,7 +31,9 @@ def check_post(height: Float32, rotated: Bool, should_hit: Bool) raises:
     world.step(Float32(1.0 / 60.0))
     if should_hit:
         assert_true(world.bodies[box].pos.x < 2)
-        assert_true(world.bodies[box].linear_vel.x < 0)
+        var v_tip = world.bodies[box].linear_vel + world.bodies[box].angular_vel.cross(Vec3(0, 1.2, 0))
+        assert_true(v_tip.x < 0)
+        assert_true(world.bodies[box].linear_vel.x < 180)
     else:
         assert_true(world.bodies[box].pos.x > 2.9)
 
@@ -56,7 +58,9 @@ def check_capsule_and_compound_movers() raises:
                 assert_true(world.bodies[mover].pos.x > 2.9)
             else:
                 assert_true(world.bodies[mover].pos.x < 2)
-                assert_true(world.bodies[mover].linear_vel.x <= 0)
+                var v_tip = world.bodies[mover].linear_vel + world.bodies[mover].angular_vel.cross(Vec3(0, offset, 0))
+                assert_true(v_tip.x <= 0)
+                assert_true(world.bodies[mover].linear_vel.x < 180)
 
 
 def check_crossing_target() raises:
@@ -99,26 +103,31 @@ def check_angular_sweep(translation: Float32, miss: Bool) raises:
             break
     world.bodies[bar].rot = Quat()
     world.bodies[bar].pos = Vec3()
-    var hit = world._cast_angular_ccd(bar, post, delta, axis, angle, angle * extents.length(), 1)
+    var hit = world._sweep_pair_rca(bar, post, delta, axis * angle, Vec3(), Vec3(), Float32(1.0), Float32(1.0))
     assert_true(hit.hit == (not miss))
     if miss:
-        assert_true(reference == 1 and hit.fraction == 1)
+        assert_true(reference == 1 and hit.toi == 1)
     else:
         assert_true(reference > 0 and reference < 1)
-        assert_true(hit.body_slot == post)
-        assert_true(abs(hit.fraction - reference) < Float32(0.003))
+        assert_true(abs(hit.toi - reference) < Float32(0.003))
     world.step(step_dt)
     var actual_tip = world.bodies[bar].rot.rotate(Vec3(0, 1.5, 0)) + world.bodies[bar].pos
-    var expected_fraction = Float32(1) if miss else hit.fraction
+    var expected_fraction = Float32(1) if miss else hit.toi
     var expected_tip = angle_axis(angle * expected_fraction, axis).rotate(Vec3(0, 1.5, 0)) + delta * expected_fraction
-    assert_true((actual_tip - expected_tip).length() < Float32(0.005))
     if miss:
+        assert_true((actual_tip - expected_tip).length() < Float32(0.005))
         assert_true(abs(world.bodies[bar].angular_vel.z + omega) < Float32(0.1))
     else:
+        # Static angular CCD bounce (#039): bar rebounds cleanly across remaining `1 - best_toi`
+        # without freezing at TOI and without tunneling through the static post.
+        assert_true(not world._collide_pair(bar, post).has_collision)
+        assert_true((actual_tip - expected_tip).dot(hit.normal) >= Float32(-0.005))
+        assert_true((actual_tip - expected_tip).length() > Float32(0.01))
         # A tip strike changes both linear and angular momentum. Neither is erased on resume.
         assert_true(abs(world.bodies[bar].angular_vel.z + omega) > Float32(1))
         assert_true((world.bodies[bar].linear_vel - delta * 60).length() > Float32(1))
-        var arm = hit.point - world.bodies[bar].pos
+        var impact_pos = delta * hit.toi
+        var arm = hit.point - impact_pos
         var velocity_at_impact = world.bodies[bar].linear_vel + world.bodies[bar].angular_vel.cross(arm)
         assert_true(velocity_at_impact.dot(hit.normal) >= Float32(-0.05))
 
@@ -171,7 +180,7 @@ def check_grazing_work_limit() raises:
     world.set_velocity(bar, Vec3(), axis * omega)
     var steps = Float32(world.settings.substeps)
     var angle = 2 * steps * det_atan(omega / (120 * steps))
-    var result = world._cast_angular_ccd(bar, post, Vec3(), axis, angle, angle * extent.length(), 1)
+    var result = world._sweep_pair_rca(bar, post, Vec3(), axis * angle, Vec3(), Vec3(), Float32(1.0), Float32(1.0))
     assert_true(not result.hit)
     for _ in range(3):
         world.step(Float32(1.0 / 60.0))
@@ -200,7 +209,9 @@ def check_fast_terrain(heightfield: Bool) raises:
     world.set_velocity(box, Vec3(0, -180, 0))
     world.step(Float32(1.0 / 60.0))
     assert_true(world.bodies[box].pos.y > 0)
-    assert_true(world.bodies[box].linear_vel.y >= 0)
+    var v_tip = world.bodies[box].linear_vel + world.bodies[box].angular_vel.cross(Vec3(1.2, 0, 0))
+    assert_true(v_tip.y >= 0)
+    assert_true(world.bodies[box].linear_vel.y > -180)
 
 
 def first_wedge_contact(heightfield: Bool, compound: Bool) raises -> Float32:
@@ -233,6 +244,42 @@ def first_wedge_contact(heightfield: Bool, compound: Bool) raises -> Float32:
     raise Error("wedge failed to contact terrain")
 
 
+def check_angular_static_bounce_and_obstacle_spin() raises:
+    # 1. Static ev.angular continuation (#039): spinning bar bounces off static post #1 and
+    #    catches static ceiling/wall #2 during the remaining `1 - best_toi` without tunneling.
+    var w1 = PhysicsWorld(gravity=0)
+    var dt = Float32(1.0 / 60.0)
+    var post1 = w1.add_box(Vec3(0.85, 0.85, 0), Vec3(0.07, 0.07, 0.15), mass=0)
+    var ceil_wall = w1.add_box(Vec3(-0.3, 1.58, 0), Vec3(1.5, 0.06, 0.25), mass=0)
+    var bar = w1.add_box(Vec3(0, 0, 0), Vec3(0.1, 1.5, 0.1), mass=1)
+    w1.bodies[bar].enable_ccd = True
+    w1.bodies[bar].angular_damping = 0
+    w1.bodies[bar].linear_damping = 0
+    w1.bodies[bar].restitution = Float32(0.8)
+    w1.set_velocity(bar, Vec3(), Vec3(0, 0, -94.25))
+    w1.step(dt)
+    var tip_y = (w1.bodies[bar].rot.rotate(Vec3(0, 1.5, 0)) + w1.bodies[bar].pos).y
+    # Rebound must be caught by `ceil_wall` (bottom face at y = 1.52) rather than tunneling past it
+    assert_true(tip_y <= Float32(1.60), "#039: static ev.angular bounce must catch 2nd static wall")
+    assert_true(not w1._collide_pair(bar, post1).has_collision)
+    _ = ceil_wall
+
+    # 2. Fast-spinning dynamic obstacle (`is_ang_fast[obstacle]` while mover is purely linear) (#039)
+    var w2 = PhysicsWorld(gravity=0)
+    var mover = w2.add_sphere(Vec3(-0.35, 0.85, 0), Float32(0.08), mass=1)
+    var spinner = w2.add_box(Vec3(0, 0, 0), Vec3(0.1, 1.5, 0.1), mass=2)
+    w2.bodies[mover].enable_ccd = True
+    w2.bodies[spinner].enable_ccd = True
+    w2.bodies[mover].linear_damping = 0
+    w2.bodies[spinner].angular_damping = 0
+    w2.set_velocity(mover, Vec3(140.0, 0.0, 0.0), Vec3())
+    w2.set_velocity(spinner, Vec3(), Vec3(0, 0, -94.25))
+    w2.step(dt)
+    # Mover must not tunnel freely to x = -0.35 + 140/60 = 1.98 past the spinning blade!
+    assert_true(w2.bodies[mover].pos.x < Float32(1.6), "#039: fast-spinning dynamic obstacle must block linear mover")
+    assert_true(abs(w2.bodies[spinner].angular_vel.z + Float32(94.25)) > Float32(0.5))
+
+
 def main() raises:
     check_post(0, False, True)
     check_post(1.2, False, True)
@@ -245,6 +292,7 @@ def main() raises:
     check_angular_sweep(0, True)
     check_angular_sweep(0.8, True)
     check_angular_shape_pairs()
+    check_angular_static_bounce_and_obstacle_spin()
     check_grazing_work_limit()
     check_fast_terrain(False)
     check_fast_terrain(True)

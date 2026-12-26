@@ -6,7 +6,18 @@ from flint.platform.traits import WindowBackend
 from flint.render.font import SdfFont
 from flint.studio.ide_grid import IdeGrid
 from flint.studio.ide_pty import IdePty
-from flint.studio.ide_view import HEADER, CW, CH, BACK, raster_workspace, toolbar_hit
+from flint.studio.ide_view import (
+    HEADER,
+    CW,
+    CH,
+    BACK,
+    draw_dockable_terminal_grid_ui,
+    draw_dockable_terminal_ui,
+    raster_workspace,
+    toolbar_hit,
+)
+from flint.ui.draw_list import UiDrawList
+from flint.ui.flexbox_dock import RectF
 
 def special_key(key: Int, modifier: Int) -> String:
     var plain = ["\x1b", "\r", "\t", "\x7f"]
@@ -45,7 +56,9 @@ def special_key(key: Int, modifier: Int) -> String:
 struct EmbeddedIde(Movable):
     var hover: Int
     var visible: Bool
-    var requested: Bool
+    var docked_mode: Bool
+    var terminal_focused: Bool
+    var caret_rect: RectF
     var dirty: Bool
     var pty: IdePty
     var grid: IdeGrid
@@ -59,7 +72,9 @@ struct EmbeddedIde(Movable):
     def __init__(out self):
         self.hover = -1
         self.visible = False
-        self.requested = False
+        self.docked_mode = False
+        self.terminal_focused = False
+        self.caret_rect = RectF(Float32(0.0), Float32(0.0), Float32(2.0), Float32(14.0))
         self.dirty = False
         self.pty = IdePty()
         self.grid = IdeGrid()
@@ -69,6 +84,71 @@ struct EmbeddedIde(Movable):
         self.pixels = List[UInt32]()
         self.width = 0
         self.height = 0
+
+    def start_docked_shell(mut self, cols: Int = 80, rows: Int = 24, shell_path: String = "/bin/bash") -> Bool:
+        """Starts a non-modal dockable GPU-SDF PTY shell via `IdePty.start_shell` backed by `IdeGrid`."""
+        self.docked_mode = True
+        self.status = String("")
+        var c = max(1, cols)
+        var r = max(1, rows)
+        if self.grid.cols != c or self.grid.rows != r:
+            self.grid.resize(c, r)
+        if self.pty.fd >= 0:
+            self.pty.resize(c, r)
+            return True
+        if not self.pty.start_shell(c, r, shell_path):
+            self.status = "Could not spawn dockable shell PTY"
+            return False
+        return True
+
+    def feed_docked_bytes(mut self, data: List[UInt8]) -> Int:
+        """Feeds raw PTY bytes into both `IdeGrid` (ANSI cell decoder) and `IdePty` scrollback."""
+        for i in range(len(data)):
+            self.grid.feed(Int(data[i]))
+        var pushed = self.pty.ingest_output_bytes(data)
+        if len(data) > 0:
+            self.dirty = True
+        return pushed
+
+    def tick_docked(mut self, inp: InputState, cols: Int, rows: Int, focused: Bool) -> Int:
+        """Non-blocking per-frame update for the dockable `UiDrawList` PTY terminal."""
+        var c = max(1, cols)
+        var r = max(1, rows)
+        if self.grid.cols != c or self.grid.rows != r:
+            self.grid.resize(c, r)
+            if self.pty.fd >= 0:
+                self.pty.resize(c, r)
+        var raw = self.pty.poll_nonblocking_bytes(8)
+        for i in range(len(raw)):
+            self.grid.feed(Int(raw[i]))
+        if len(raw) > 0:
+            self.dirty = True
+        if focused and self.pty.fd >= 0:
+            if inp.wheel != Float32(0.0):
+                if inp.wheel > Float32(0.0):
+                    self.pty.scroll_up(3, r)
+                else:
+                    self.pty.scroll_down(3)
+            self.forward(inp, 0, 0)
+        return len(raw)
+
+    def draw_docked_ui(
+        mut self,
+        mut dl: UiDrawList,
+        font_slot: Int,
+        font: SdfFont,
+        x: Float32,
+        y: Float32,
+        w: Float32,
+        h: Float32,
+        focused: Bool = False,
+    ):
+        """Renders the ANSI-parsed `IdeGrid` dockable PTY terminal directly into `UiDrawList`
+        and updates `self.caret_rect` with the real terminal cursor coordinates."""
+        var cr = draw_dockable_terminal_grid_ui(
+            dl, font_slot, font, self.pty, self.grid, x, y, w, h, self.status, focused
+        )
+        self.caret_rect = RectF(cr[0], cr[1], cr[2], cr[3])
 
     def drain(mut self):
         if self.pty.fd < 0:
@@ -89,7 +169,10 @@ struct EmbeddedIde(Movable):
 
     def forward(mut self, inp: InputState, mx: Int, my: Int):
         var ctrl = inp.key_down(341) or inp.key_down(345)
-        var alt = inp.key_down(342) or inp.key_down(346)
+        # Right Alt is AltGr on international layouts (`{ [ @ \\ |` on German, etc.): when it produced text,
+        # forward that text instead of treating it as Meta (which sent ESC+letter and dropped the char).
+        var altgr_text = inp.key_down(346) and inp.text_input_utf8.byte_length() > 0
+        var alt = inp.key_down(342) or (inp.key_down(346) and not altgr_text)
         var shift = inp.key_down(340) or inp.key_down(344)
         var modifier = 1 + Int(shift) + 2 * Int(alt) + 4 * Int(ctrl)
         if ctrl or alt:
@@ -109,7 +192,7 @@ struct EmbeddedIde(Movable):
                 if b >= 32 and b != 127:
                     self.pty.pending.append(b)
         for key in range(256, 302):
-            if inp.key_pressed(key):
+            if inp.key_pressed_or_repeat(key):
                 self.pty.send(special_key(key, modifier))
         if self.grid.mouse and my >= HEADER:
             var pos = (
@@ -137,8 +220,7 @@ struct EmbeddedIde(Movable):
 
     def tick(mut self, inp: InputState, w: Int, h: Int, mx: Int, my: Int, scene_hotkey: Bool = True) -> Bool:
         self.drain()
-        var opening = not self.visible and (self.requested or (scene_hotkey and inp.key_pressed(297)))
-        self.requested = False
+        var opening = not self.visible and (scene_hotkey and inp.key_pressed(297))
         if not self.visible and not opening:
             return False
         var hit = toolbar_hit(mx, my, w, True)
@@ -186,11 +268,9 @@ struct EmbeddedIde(Movable):
         var fb = win.framebuffer_size()
         var w = max(1, fb[0])
         var h = max(1, fb[1])
-        var scale = win.content_scale()
-        if not (scale > Float32(0.0)):
-            scale = Float32(1.0)
-        var mx = Int(inp.last_mouse_x * scale)
-        var my = Int(inp.last_mouse_y * scale)
+        # Pointer positions already arrive in framebuffer pixels (WaylandWindow.map_pointer).
+        var mx = Int(inp.last_mouse_x)
+        var my = Int(inp.last_mouse_y)
         if not self.tick(inp, w, h, mx, my, scene_hotkey):
             return False
         if self.visible:

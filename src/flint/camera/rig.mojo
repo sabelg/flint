@@ -17,6 +17,8 @@ from flint.core.detsort import mix64
 from flint.core.springs import SpringFloat, SpringVec3
 from flint.physics.filter import CollisionFilter, CAT_TERRAIN, CAT_STATIC
 from flint.physics.world import PhysicsWorld
+from flint.camera.physical import PhysicalCameraModel
+from flint.camera.spline_sequencer import DroneSplinePath, evaluate_drone_spline
 
 comptime CAM_MODE_FIRST_PERSON: UInt8 = 0
 comptime CAM_MODE_ORBIT_FOLLOW: UInt8 = 1
@@ -74,6 +76,11 @@ def _look_rotation(forward: Vec3, world_up: Vec3 = Vec3(0.0, 1.0, 0.0)) -> Quat:
         return Quat((up.x + right.y) / s, Float32(0.25) * s, (fwd.y + up.z) / s, (fwd.x - right.z) / s).normalized()
     var s = sqrt(max(Float32(1.0e-6), Float32(1.0) + fwd.z - right.x - up.y)) * Float32(2.0)
     return Quat((fwd.x + right.z) / s, (fwd.y + up.z) / s, Float32(0.25) * s, (right.y - up.x) / s).normalized()
+
+
+def look_rotation(forward: Vec3, world_up: Vec3 = Vec3(0.0, 1.0, 0.0)) -> Quat:
+    """Public camera look-at orientation helper aligning `+Z` forward with `forward`."""
+    return _look_rotation(forward, world_up)
 
 
 @fieldwise_init
@@ -168,11 +175,23 @@ struct CameraRig(Copyable, Movable):
     var spring_arm: SpringArm
     var ignore_body_id: Int
 
-    # Rail Dolly spline state
+    # Rail Dolly & Drone Spline state
     var rail_points: List[Vec3]
     var rail_auto_track: Bool
     var rail_param: SpringFloat
     var rail_halflife: Float32
+    var use_drone_spline: Bool
+    var drone_spline: DroneSplinePath
+    var drone_time_sec: Float32
+    var drone_speed: Float32
+    var drone_looping: Bool
+
+    # Dead-zone & velocity look-ahead framing
+    var dead_zone_radius: Float32
+    var look_ahead_time: Float32
+    var look_ahead_max: Float32
+    var _prev_target: Vec3
+    var _has_prev_target: Bool
 
     # Free-fly state
     var fly_pos: Vec3
@@ -192,6 +211,7 @@ struct CameraRig(Copyable, Movable):
     var world_rot: Quat
     var unshaken_pos: Vec3
     var unshaken_rot: Quat
+    var lens: PhysicalCameraModel
 
     def __init__(out self, mode: UInt8 = CAM_MODE_ORBIT_FOLLOW):
         self.mode = mode
@@ -213,6 +233,17 @@ struct CameraRig(Copyable, Movable):
         self.rail_auto_track = True
         self.rail_param = SpringFloat(0.0)
         self.rail_halflife = 0.15
+        self.use_drone_spline = False
+        self.drone_spline = DroneSplinePath()
+        self.drone_time_sec = 0.0
+        self.drone_speed = 1.0
+        self.drone_looping = True
+
+        self.dead_zone_radius = 0.0
+        self.look_ahead_time = 0.0
+        self.look_ahead_max = 3.0
+        self._prev_target = Vec3()
+        self._has_prev_target = False
 
         self.fly_pos = Vec3(0.0, 2.0, -5.0)
         self.fly_vel = Vec3()
@@ -229,6 +260,20 @@ struct CameraRig(Copyable, Movable):
         self.world_rot = Quat()
         self.unshaken_pos = self.world_pos
         self.unshaken_rot = Quat()
+        self.lens = PhysicalCameraModel()
+
+    def use_lens_fov(mut self):
+        """Vertical FOV from the lens' focal length and sensor height."""
+        self.fov_deg = self.lens.fov_y_deg()
+
+    def set_physical_lens(mut self, lens: PhysicalCameraModel):
+        """Installs a `PhysicalCameraModel` on the rig and synchronizes vertical FOV."""
+        self.lens = lens
+        self.fov_deg = self.lens.fov_y_deg()
+
+    def focus_on(mut self, world_point: Vec3):
+        """Pull focus to a world point (thin-lens focus distance along the optical axis)."""
+        self.lens.focus_distance_m = max(Float32(0.05), (world_point - self.world_pos).dot(self.forward()))
 
     def add_trauma(mut self, amount: Float32):
         if not isfinite(amount):
@@ -244,8 +289,26 @@ struct CameraRig(Copyable, Movable):
 
     def set_rail_waypoints(mut self, pts: List[Vec3]):
         self.rail_points = pts.copy()
+        self.use_drone_spline = False
+
+    def set_drone_spline(
+        mut self,
+        path: DroneSplinePath,
+        speed: Float32 = Float32(1.0),
+        looping: Bool = True,
+    ):
+        """Binds a `DroneSplinePath` directly onto this `CameraRig` (`CAM_MODE_RAIL_DOLLY`) and syncs waypoints."""
+        self.drone_spline = path.copy()
+        self.drone_time_sec = Float32(0.0)
+        self.drone_speed = speed if isfinite(speed) else Float32(1.0)
+        self.drone_looping = looping
+        self.use_drone_spline = len(path.keyframes) > 0
+        self.rail_points.clear()
+        for i in range(len(path.keyframes)):
+            self.rail_points.append(path.keyframes[i].pos)
 
     def _eval_catmull_rom_rail(self, t_norm: Float32) -> Vec3:
+        """Centripetal (`alpha = 0.5`) Barry-Goldman Catmull-Rom rail evaluation (cusp- & loop-free)."""
         var n = len(self.rail_points)
         if n == 0:
             return Vec3()
@@ -259,14 +322,20 @@ struct CameraRig(Copyable, Movable):
         var p1 = self.rail_points[seg]
         var p2 = self.rail_points[seg + 1]
         var p3 = self.rail_points[min(n - 1, seg + 2)]
-        var u2 = u * u
-        var u3 = u2 * u
-        return (
-            p1 * Float32(2.0)
-            + (p2 - p0) * u
-            + (p0 * Float32(2.0) - p1 * Float32(5.0) + p2 * Float32(4.0) - p3) * u2
-            + (-p0 + p1 * Float32(3.0) - p2 * Float32(3.0) + p3) * u3
-        ) * Float32(0.5)
+        var d01 = sqrt(max(Float32(1.0e-6), (p1 - p0).length()))
+        var d12 = sqrt(max(Float32(1.0e-6), (p2 - p1).length()))
+        var d23 = sqrt(max(Float32(1.0e-6), (p3 - p2).length()))
+        var t0 = Float32(0.0)
+        var t1 = t0 + d01
+        var t2 = t1 + d12
+        var t3 = t2 + d23
+        var t = t1 + u * (t2 - t1)
+        var a1 = p0 * ((t1 - t) / max(Float32(1.0e-6), t1 - t0)) + p1 * ((t - t0) / max(Float32(1.0e-6), t1 - t0))
+        var a2 = p1 * ((t2 - t) / max(Float32(1.0e-6), t2 - t1)) + p2 * ((t - t1) / max(Float32(1.0e-6), t2 - t1))
+        var a3 = p2 * ((t3 - t) / max(Float32(1.0e-6), t3 - t2)) + p3 * ((t - t2) / max(Float32(1.0e-6), t3 - t2))
+        var b1 = a1 * ((t2 - t) / max(Float32(1.0e-6), t2 - t0)) + a2 * ((t - t0) / max(Float32(1.0e-6), t2 - t0))
+        var b2 = a2 * ((t3 - t) / max(Float32(1.0e-6), t3 - t1)) + a3 * ((t - t1) / max(Float32(1.0e-6), t3 - t1))
+        return b1 * ((t2 - t) / max(Float32(1.0e-6), t2 - t1)) + b2 * ((t - t1) / max(Float32(1.0e-6), t2 - t1))
 
     def _closest_rail_param(self, target: Vec3) -> Float32:
         var n = len(self.rail_points)
@@ -336,27 +405,59 @@ struct CameraRig(Copyable, Movable):
             self.fly_pos = self.fly_pos + self.fly_vel * safe_dt
             base_pos = self.fly_pos
         elif self.mode == CAM_MODE_RAIL_DOLLY:
-            var look_tgt = safe_target + self.look_offset
-            if not (isfinite(self.pivot_spring.value.x) and isfinite(self.pivot_spring.value.y) and isfinite(self.pivot_spring.value.z)):
-                self.pivot_spring.value = look_tgt
-                self.pivot_spring.velocity = Vec3()
-            if not isfinite(self.rail_param.value):
-                self.rail_param.value = Float32(0.0)
-                self.rail_param.velocity = Float32(0.0)
-            if not self.pivot_initialized:
-                self.pivot_spring.value = look_tgt
-                self.pivot_initialized = True
-            elif safe_dt > Float32(0.0):
-                self.pivot_spring.update(look_tgt, self.follow_halflife, safe_dt)
-            if self.rail_auto_track:
-                var goal_t = self._closest_rail_param(safe_target)
+            if self.use_drone_spline and len(self.drone_spline.keyframes) > 0:
+                var dur = self.drone_spline.duration_sec()
                 if safe_dt > Float32(0.0):
-                    self.rail_param.update(goal_t, self.rail_halflife, safe_dt)
-            base_pos = self._eval_catmull_rom_rail(self.rail_param.value)
-            base_rot = _look_rotation(self.pivot_spring.value - base_pos)
+                    self.drone_time_sec += safe_dt * self.drone_speed
+                    if dur > Float32(1.0e-4):
+                        if self.drone_looping:
+                            while self.drone_time_sec >= dur:
+                                self.drone_time_sec -= dur
+                            while self.drone_time_sec < Float32(0.0):
+                                self.drone_time_sec += dur
+                        else:
+                            self.drone_time_sec = max(Float32(0.0), min(dur, self.drone_time_sec))
+                var ds = evaluate_drone_spline(self.drone_spline, self.drone_time_sec)
+                base_pos = ds.pos
+                var q_look = _look_rotation(ds.forward)
+                var q_roll = Quat.from_axis_angle(
+                    ds.forward, ds.roll_deg * _CAM_DEG_TO_RAD
+                )
+                base_rot = (q_roll * q_look).normalized()
+                self.fov_deg = ds.fov_deg
+            else:
+                var look_tgt = safe_target + self.look_offset
+                if not (isfinite(self.pivot_spring.value.x) and isfinite(self.pivot_spring.value.y) and isfinite(self.pivot_spring.value.z)):
+                    self.pivot_spring.value = look_tgt
+                    self.pivot_spring.velocity = Vec3()
+                if not isfinite(self.rail_param.value):
+                    self.rail_param.value = Float32(0.0)
+                    self.rail_param.velocity = Float32(0.0)
+                if not self.pivot_initialized:
+                    self.pivot_spring.value = look_tgt
+                    self.pivot_initialized = True
+                elif safe_dt > Float32(0.0):
+                    self.pivot_spring.update(look_tgt, self.follow_halflife, safe_dt)
+                if self.rail_auto_track:
+                    var goal_t = self._closest_rail_param(safe_target)
+                    if safe_dt > Float32(0.0):
+                        self.rail_param.update(goal_t, self.rail_halflife, safe_dt)
+                base_pos = self._eval_catmull_rom_rail(self.rail_param.value)
+                base_rot = _look_rotation(self.pivot_spring.value - base_pos)
         else:
-            # CAM_MODE_ORBIT_FOLLOW
-            var goal_pivot = safe_target + self.look_offset
+            # CAM_MODE_ORBIT_FOLLOW with optional velocity look-ahead & dead-zone framing
+            var look_ahead = Vec3()
+            if self._has_prev_target and safe_dt > Float32(1.0e-5) and self.look_ahead_time > Float32(0.0):
+                var t_vel = (safe_target - self._prev_target) * (Float32(1.0) / safe_dt)
+                look_ahead = t_vel * self.look_ahead_time
+                var la_len = look_ahead.length()
+                var max_la = max(Float32(0.0), self.look_ahead_max)
+                if la_len > max_la and la_len > Float32(1.0e-5):
+                    look_ahead = look_ahead * (max_la / la_len)
+            self._prev_target = safe_target
+            self._has_prev_target = True
+
+            var goal_pivot = safe_target + self.look_offset + look_ahead
             if not (isfinite(self.pivot_spring.value.x) and isfinite(self.pivot_spring.value.y) and isfinite(self.pivot_spring.value.z)):
                 self.pivot_spring.value = goal_pivot
                 self.pivot_spring.velocity = Vec3()
@@ -365,7 +466,15 @@ struct CameraRig(Copyable, Movable):
                 self.pivot_spring.velocity = Vec3()
                 self.pivot_initialized = True
             elif safe_dt > Float32(0.0):
-                self.pivot_spring.update(goal_pivot, self.follow_halflife, safe_dt)
+                var eff_goal = goal_pivot
+                if self.dead_zone_radius > Float32(0.0):
+                    var delta = goal_pivot - self.pivot_spring.value
+                    var dist = delta.length()
+                    if dist <= self.dead_zone_radius:
+                        eff_goal = self.pivot_spring.value
+                    else:
+                        eff_goal = self.pivot_spring.value + delta * ((dist - self.dead_zone_radius) / dist)
+                self.pivot_spring.update(eff_goal, self.follow_halflife, safe_dt)
 
             var fwd = Vec3(sy * cp, -sp, cy * cp).normalized()
             base_rot = _look_rotation(fwd)

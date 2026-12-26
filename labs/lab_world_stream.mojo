@@ -2,13 +2,16 @@
 from std.ffi import external_call
 from std.testing import assert_equal, assert_true
 from std.time import monotonic
+from flint.assets.city_gis import (
+    Frustum6, parse_3dtiles_tileset, plan_3dtiles_http_requests, select_3dtiles_sse_culled,
+)
 from flint.assets.cooker_v2 import cook_single_source_bytes
 from flint.assets.flpk_v3 import ASSET_KIND_RAW, AssetMeta, AssetUuid, FlpkBuildChunk, write_flpk_v3
 from flint.assets.server import AssetServer
 from flint.core.math import Vec3
 from flint.core.memory import MEM_ENTITIES, mem_live
 from flint.ecs.world import World
-from flint.lab.bench_suite import compute_latency_percentiles
+from flint.lab.bench_suite import EngineBenchSuite, compute_latency_percentiles
 from flint.platform.os import make_dirs, process_rss_bytes, remove_file
 from flint.scene.scene import ComponentRegistry, Scene
 from flint.scene.transform_hierarchy import LocalTransform, set_parent
@@ -52,6 +55,37 @@ def make_pack(path: String, count: Int) raises:
         data.append(byte)
     add_cooked(chunks, "world/grid.json", data)
     assert_true(write_flpk_v3(path, chunks))
+
+
+def measure_tile_ticks(count: Int) raises -> List[Float64]:
+    """Follow the cell route through a 3D Tiles hierarchy. Plan ranges without network I/O."""
+    var tiles = String('{"asset":{"version":"1.1"},"geometricError":256,"root":{')
+    tiles += '"boundingVolume":{"sphere":[' + String(count * 16) + ',0,0,' + String(count * 16 + 16) + ']},'
+    tiles += '"geometricError":128,"refine":"REPLACE","children":['
+    for i in range(count):
+        if i > 0:
+            tiles += ","
+        tiles += '{"boundingVolume":{"sphere":[' + String(i * 32) + ',0,0,16]},"geometricError":0,'
+        tiles += '"content":{"uri":"https://tiles.invalid/' + String(i) + '.b3dm"}}'
+    tiles += "]}}"
+    var tree = parse_3dtiles_tileset(tiles)
+    assert_true(tree.valid)
+    assert_equal(len(tree.nodes), count + 1)
+    var samples = List[Float64](capacity=2 * count - 1)
+    var fov = Float32(1.0472)
+    for step in range(2 * count - 1):
+        var pos = step if step < count else 2 * (count - 1) - step
+        var focus = Vec3(Float32(pos * 32), 0, 0)
+        var eye = focus + Vec3(0, 0, 64)
+        var start = monotonic()
+        var frustum = Frustum6.from_camera(eye, focus, Vec3(0, 1, 0), fov, Float32(1.0))
+        var visible = select_3dtiles_sse_culled(tree, eye, frustum, fov, 1080)
+        var requests = plan_3dtiles_http_requests(visible, 8, 65536)
+        samples.append(Float64(monotonic() - start) / 1e6)
+        assert_true(frustum.valid)
+        assert_equal(len(requests), 2 if pos == 0 or pos == count - 1 else 3)
+        assert_equal(requests[0 if pos == 0 else 1].node_id, pos + 1)
+    return samples^
 
 
 def main() raises:
@@ -115,3 +149,11 @@ def main() raises:
     _ = remove_file(fresh._save_path(0))
     _ = external_call["rmdir", Int32](saves.as_c_string_span())
     _ = remove_file(pack)
+    var suite = EngineBenchSuite("flint_world_stream")
+    _ = suite.record_samples("world_cell_update", times)
+    _ = suite.record_samples(
+        "r3_3dtiles_stream_tick", measure_tile_ticks(CELLS), budget_p99_ms=8.0,
+        detail="frustum + SSE + range planning",
+    )
+    if not suite.finish_and_export("world_stream"):
+        raise Error("lab_world_stream failed verification gates")
