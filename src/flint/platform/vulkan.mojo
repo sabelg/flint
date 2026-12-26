@@ -5729,6 +5729,25 @@ struct VulkanGpu(Movable):
         self.reset_to(saved)
         return sem
 
+    def create_timeline_semaphore(mut self, initial_value: UInt64 = 0) -> Int:
+        """Create a Vulkan timeline semaphore that stays inside this process."""
+        if self.device == 0:
+            return 0
+        var saved = self.mark()
+        var kind = self.scratch(32)
+        put32(kind, TYPE_SEMAPHORE_TYPE_CREATE_INFO)
+        put64(kind + 8, 0)
+        put32(kind + 16, SEMAPHORE_TIMELINE)
+        put64(kind + 24, Int(initial_value))
+        var info = self.scratch(24)
+        put32(info, TYPE_SEMAPHORE_CREATE_INFO)
+        put64(info + 8, kind)
+        var slot = self.scratch(8)
+        var rc = call4(self.device_call("vkCreateSemaphore"), self.device, info, 0, slot)
+        var sem = get64(slot) if rc == SUCCESS else 0
+        self.reset_to(saved)
+        return sem
+
     def export_timeline_semaphore_fd(mut self, semaphore: Int) -> Int:
         """Export a timeline semaphore as an `OPAQUE_FD` POSIX file descriptor via `vkGetSemaphoreFdKHR`."""
         if not self.has_external_semaphore_fd or self.fn_get_semaphore_fd == 0 or semaphore == 0:

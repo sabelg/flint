@@ -202,7 +202,7 @@ def atelier(mode: Int, origin: Vec3, d: Vec3) -> Vec3:
         var r2 = p.x * p.x + p.z * p.z
         var shadow = bell(p.x / 1.48) * bell(p.z / 0.96)
         var edge = max(abs(p.x) - 0.89, abs(p.z) - 0.39)
-        var contact = (1 - ease(-0.1, 0.3, edge)) * Float32(0.1 if mode == 3 else 0.84)
+        var contact = (1 - ease(-0.1, 0.3, edge)) * (Float32(0.1) if mode == 3 else Float32(0.84))
         if mode != 3:
             ground = ground + tint * (bell((p.x - 0.13) / 1.1) * bell((p.z - 0.64) / 0.39))
             if r2 < 60:
@@ -469,11 +469,13 @@ def radiance(b: FP, var o: Vec3, var d: Vec3, mut rng: UInt32, band: Int) -> Vec
             if selected:
                 var tangent = unit(xyz(b, h.tri + 3))
                 var sheen = bell(tangent.dot(unit(light - d)) / 0.17)
-                return xyz(b, MATERIAL + Int(b[unsafe_offset=39]) * 32) * Float32(
-                    1.24 if visible else 0.69
-                ) + Vec3(1, 0.68, 0.52) * (Float32(0.015 if visible else 0.001) * sheen + 0.026 * rim)
+                var lit = Float32(1.24) if visible else Float32(0.69)
+                var gloss = Float32(0.015) if visible else Float32(0.001)
+                return xyz(b, MATERIAL + Int(b[unsafe_offset=39]) * 32) * lit + Vec3(1, 0.68, 0.52) * (
+                    gloss * sheen + 0.026 * rim
+                )
             return (
-                Vec3(0.48, 0.51, 0.56) * (0.23 + Float32(0.77 if visible else 0.0) * sat(dot_nl))
+                Vec3(0.48, 0.51, 0.56) * (0.23 + (Float32(0.77) if visible else Float32(0.0)) * sat(dot_nl))
                 + Vec3(0.09, 0.09, 0.09) * rim
             )
         var emitter = -1
@@ -623,9 +625,10 @@ def pixel(b: FP, dst: FP, i: Int, w: Int, start: Int, stop: Int):
             v = radiance(b, origin, d, rng, -1)
         if b[unsafe_offset=44] > 0:
             v = vapor(b, origin, d, trace(b, origin, d, FAR, False).dist, v)
-        v = Vec3(min(Float32(10), v.x), min(Float32(10), v.y), min(Float32(10), v.z))
+        var cap = b[unsafe_offset=49]
+        v = Vec3(min(cap, v.x), min(cap, v.y), min(cap, v.z))
         total = total + v
-        var lum = min(Float32(10), luma(v))
+        var lum = min(cap, luma(v))
         moment += lum * lum
     store3(dst, j, total)
     dst[unsafe_offset=j + 3] = moment

@@ -10,6 +10,7 @@ from std.math import exp, sqrt, tanh
 from std.memory import stack_allocation
 from max.gpu import barrier, block_idx, global_idx, thread_idx
 from max.gpu.host import DeviceBuffer, DeviceContext
+from flint.platform.max_context import open_max_context
 from max.gpu.memory import AddressSpace
 from flint.ml.attention_tile import attention_tile
 from flint.ml.gen3d_gpu import (
@@ -242,7 +243,7 @@ struct TrellisGpu(Movable):
     var tiled_products: Bool  # use workgroup tiles for dense products
 
     def __init__(out self) raises:
-        self.ctx = DeviceContext()
+        self.ctx = open_max_context()
         self.rt = Gen3dGpuRuntime.from_context(self.ctx, use_tensor_cores=True)
         self.names = Dict[String, Int]()
         self.kernels = List[DeviceBuffer[DType.float16]]()

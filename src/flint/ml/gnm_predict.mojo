@@ -1,6 +1,6 @@
 """Google GNM Prediction & First-Order Fitter on Mojo MAX (`flint.ml.gnm_predict`).
 
-Clean-room 100% Pure Mojo 1.2 + MAX GPU port of `google/GNM` (`gnm/prediction/`, Apache-2.0):
+Clean-room 100% Pure Mojo 1.3 + MAX GPU port of `google/GNM` (`gnm/prediction/`, Apache-2.0):
   1. **ROI & Uncertainty-Guided Face Tracker** (`FaceRoi`, `UncertaintyRoiTracker`):
      Source <-> ROI 2x3 affine transforms, normalized landmarks/sigmas, and uncertainty-
      weighted temporal ROI tracking across monocular video frames.

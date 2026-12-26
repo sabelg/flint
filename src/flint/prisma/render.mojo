@@ -2,6 +2,7 @@
 from std.math import exp, abs, isfinite
 from max.gpu import global_idx
 from max.gpu.host import DeviceContext
+from flint.platform.max_context import open_max_context
 from flint.assets.image import encode_png, linear_to_srgb_u8
 from flint.ml.depth.export import encode_exr
 from flint.core.math import Vec3
@@ -51,7 +52,7 @@ def render(
     var count = width * width
     var result = List[Float32](length=count * 9, fill=0)
     if gpu:
-        var ctx = DeviceContext()
+        var ctx = open_max_context()
         var host = ctx.enqueue_create_host_buffer[DType.float32](len(data))
         for i in range(len(data)):
             host[i] = data[i]

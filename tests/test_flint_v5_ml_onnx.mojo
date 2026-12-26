@@ -2489,38 +2489,48 @@ def test_v14e_native_fp16_cusurfobject_and_wide_attn() raises:
                         var s_slot = src_imp[1]
                         ref d_img = dst_imp[0]
                         var d_slot = dst_imp[1]
-                        assert_true(s_img.has_surface_object(), "Live GB10 SharedGpuImage src must create hardware CUsurfObject")
-                        assert_true(d_img.has_surface_object(), "Live GB10 SharedGpuImage dst must create hardware CUsurfObject")
-                        assert_equal(om_f16.gpu.value().external_image_surface_handle(s_slot), s_img.surface_object_handle)
-                        assert_equal(om_f16.gpu.value().external_image_surface_handle(d_slot), d_img.surface_object_handle)
+                        if om_f16.gpu.value().ctx.api() == "cuda":
+                            assert_true(s_img.has_surface_object(), "Live NVIDIA SharedGpuImage src must create hardware CUsurfObject")
+                            assert_true(d_img.has_surface_object(), "Live NVIDIA SharedGpuImage dst must create hardware CUsurfObject")
+                            assert_equal(om_f16.gpu.value().external_image_surface_handle(s_slot), s_img.surface_object_handle)
+                            assert_equal(om_f16.gpu.value().external_image_surface_handle(d_slot), d_img.surface_object_handle)
 
-                        var ok_surf = om_f16.gpu.value().run_shared_image_filter_dev(
-                            s_slot, d_slot, SHARED_IMG_FILTER_ACES_TONEMAP, Float32(1.0), True
-                        )
-                        assert_true(ok_surf, "run_shared_image_filter_dev must execute PTX suld.b.2d/sust.b.2d on CUsurfObject")
+                            var ok_surf = om_f16.gpu.value().run_shared_image_filter_dev(
+                                s_slot, d_slot, SHARED_IMG_FILTER_ACES_TONEMAP, Float32(1.0), True
+                            )
+                            assert_true(ok_surf, "run_shared_image_filter_dev must execute PTX suld.b.2d/sust.b.2d on CUsurfObject")
 
-                        assert_true(vk.begin_commands(0))
-                        vk.transition_image(
-                            0, vk_dst, LAYOUT_TRANSFER_SRC,
-                            PIPELINE_ALL_COMMANDS, ACCESS_MEMORY_WRITE,
-                            PIPELINE_TRANSFER, ACCESS_TRANSFER_READ,
-                        )
-                        vk.copy_image_to_buffer(0, vk_dst, stg_dn, iw, ih)
-                        assert_true(vk.submit(0) != 0)
-                        vk.wait_idle()
+                            assert_true(vk.begin_commands(0))
+                            vk.transition_image(
+                                0, vk_dst, LAYOUT_TRANSFER_SRC,
+                                PIPELINE_ALL_COMMANDS, ACCESS_MEMORY_WRITE,
+                                PIPELINE_TRANSFER, ACCESS_TRANSFER_READ,
+                            )
+                            vk.copy_image_to_buffer(0, vk_dst, stg_dn, iw, ih)
+                            assert_true(vk.submit(0) != 0)
+                            vk.wait_idle()
 
-                        var dn_ptr = Pointer[UInt16, MutAnyOrigin](unsafe_from_address=stg_dn.cpu_address)
-                        var c_base = (4 * iw + 4) * 4
-                        var c_r = Float32(bitcast[DType.float16](dn_ptr.unsafe_offset(c_base + 0).unsafe_load()))
-                        var bg_r = Float32(bitcast[DType.float16](dn_ptr.unsafe_offset(0).unsafe_load()))
-                        assert_true(
-                            c_r > Float32(0.6) and c_r < Float32(1.0),
-                            "Live GB10 PTX CUsurfObject ACES tonemap must compress HDR 3.5 -> (0.6, 1.0)",
-                        )
-                        assert_true(
-                            bg_r > Float32(0.2) and bg_r < c_r,
-                            "Live GB10 PTX CUsurfObject ACES tonemap must preserve monotonic luminance",
-                        )
+                            var dn_ptr = Pointer[UInt16, MutAnyOrigin](unsafe_from_address=stg_dn.cpu_address)
+                            var c_base = (4 * iw + 4) * 4
+                            var c_r = Float32(bitcast[DType.float16](dn_ptr.unsafe_offset(c_base + 0).unsafe_load()))
+                            var bg_r = Float32(bitcast[DType.float16](dn_ptr.unsafe_offset(0).unsafe_load()))
+                            assert_true(
+                                c_r > Float32(0.6) and c_r < Float32(1.0),
+                                "Live GB10 PTX CUsurfObject ACES tonemap must compress HDR 3.5 -> (0.6, 1.0)",
+                            )
+                            assert_true(
+                                bg_r > Float32(0.2) and bg_r < c_r,
+                                "Live GB10 PTX CUsurfObject ACES tonemap must preserve monotonic luminance",
+                            )
+                        else:
+                            # Surface kernels are PTX. Elsewhere the filter must decline the image
+                            # pair, never report success over an unwritten one.
+                            assert_true(not s_img.has_surface_object() and not d_img.has_surface_object())
+                            assert_true(
+                                not om_f16.gpu.value().run_shared_image_filter_dev(
+                                    s_slot, d_slot, SHARED_IMG_FILTER_ACES_TONEMAP, Float32(1.0), True
+                                )
+                            )
                         om_f16.gpu.value().unbind_external_image(d_slot)
                         om_f16.gpu.value().unbind_external_image(s_slot)
                     vk.destroy_buffer(stg_dn)

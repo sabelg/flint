@@ -99,3 +99,7 @@ Model weights are obtained separately. The Klein Base 9B checkpoint is subject t
 ## Pascal Editor (Scan-to-BIM & Local-First BIM MCP)
 
 `src/flint/bim/graph.mojo`, `src/flint/bim/scan_to_bim.mojo`, `src/flint/bim/mcp_server.mojo`, and `.agents/skills/flint-scan-to-bim/SKILL.md` are 100% pure-Mojo 1.3 clean-room implementations of a living semantic building graph (43 AECO/MEP/Scan node types), honest provenance tiers (`measured`/`inferred`/`unknown`/`proposed`), attributable reversible scene authority, Scan-to-BIM extraction over MapAnything point clouds, IBC/MEP clash validation, IFC4X3/OBJ export, and a local-first MCP JSON-RPC 2.0 server, inspired by [pascalorg/editor](https://github.com/pascalorg/editor) (MIT License). No TypeScript, React, Three.js, or Node dependencies are bundled.
+
+## Prisma
+
+`src/flint/prisma/`, `examples/prisma/` and the dielectric Fresnel in `src/flint/render/aaa_pathtrace.mojo` are Mojo adaptations of [Mdx2025/prisma-render](https://github.com/Mdx2025/prisma-render), Copyright 2026 MDX, under Apache-2.0. See `prisma-LICENSE.txt` and `prisma-NOTICE.txt`. Flint changed the language, the kernels, the viewer and the file handling. `examples/prisma/studio.hdr` is [Brown Photostudio 02](https://polyhaven.com/a/brown_photostudio_02) by Sergej Majboroda, CC0.

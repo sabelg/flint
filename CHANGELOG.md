@@ -13,6 +13,8 @@ Short hashes point at the commits.
 
 ### Added
 
+- **Examples:** `examples/rio_grande_trail` builds a path-traced bicycle ride along 640 m of trail from
+  open survey data: scene, pictures, and films for the browser player.
 - Flint sketches can export interactive, offline WebGL pages with Mojo WebAssembly behavior. The gallery includes a Hilux diagnostic workshop and an editable Sunset Farm walkthrough with surveyed elevation, building footprints and USDA soil units.
 - **Docs and CI:** getting-started, ECS and gameplay guides, an expanded architecture map, this
   changelog, an API stability policy, `CONTRIBUTING.md`, the CPU-only `tools/ci.sh` and a GitHub

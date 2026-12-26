@@ -236,7 +236,7 @@ def pack_scene(s: Scene, tree: Tree, photo: JsonDocument, depth: Int = 2) raises
         fields(
             photo,
             root,
-            "hdri rotation gain lights floor floor_radius floor_rough sweep marble focal_mm f_stop focus_mm ev bounces textures denoise dispersion backdrop orthographic_mm mask fibers",
+            "clamp hdri rotation gain lights floor floor_radius floor_rough sweep marble focal_mm f_stop focus_mm ev bounces textures denoise dispersion backdrop orthographic_mm mask fibers",
         )
         var glass = photo.object_get(root, "dispersion")
         if glass >= 0:
@@ -284,6 +284,9 @@ def pack_scene(s: Scene, tree: Tree, photo: JsonDocument, depth: Int = 2) raises
         buf[17] = 0
     buf[18] = Float32(Int(flag(photo, root, "marble")))
     buf[19] = opt(photo, root, "gain", 1, 0, 100)
+    # Radiance cap per sample. 0 removes it, for reference images.
+    var cap = opt(photo, root, "clamp", 10, 0, 1000000)
+    buf[49] = cap if cap > 0 else Float32(1e30)
     buf[20] = opt(photo, root, "rotation", 0, -360, 360) * PI / 180
     buf[21] = exp2(opt(photo, root, "ev", 0, -12, 12))
     buf[22] = opt(photo, root, "focus_mm", (s.target - s.eye).length(), 1, 100000)

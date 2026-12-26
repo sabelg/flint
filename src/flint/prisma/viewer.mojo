@@ -15,6 +15,7 @@ from flint.camera.guided_tour import (
 )
 from max.gpu import global_idx
 from max.gpu.host import DeviceContext
+from flint.platform.max_context import open_max_context
 from flint.platform.input import InputState
 from flint.platform.wayland import WaylandWindow
 from flint.core.math import Vec3
@@ -114,7 +115,7 @@ def view(
         _ = route.sample_into(cursor, free_base)
     var current_camera = List[Float32](length=13, fill=0)
     var count = width * width
-    var ctx = DeviceContext()
+    var ctx = open_max_context()
     var host = ctx.enqueue_create_host_buffer[DType.float32](len(data))
     for i in range(len(data)):
         host[i] = data[i]

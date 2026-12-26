@@ -1101,7 +1101,12 @@ def test_pillar8_v8_one_path_cutover() raises:
     assert_equal(upload_q.pending_count(), 0)
     var amd = AmdGpu()
     amd.lost = True
-    assert_false(amd.recover_from_loss(), "v8-A: closed AmdGpu recovery returns False cleanly without crashing")
+    if amd.recover_from_loss():
+        # This machine has an AMD GPU: recovery opens it.
+        assert_true(amd.fd >= 0 and amd.context != 0 and not amd.lost, "v8-A: recovered AmdGpu is open and usable")
+        amd.close()
+    else:
+        assert_true(amd.lost, "v8-A: closed AmdGpu recovery returns False cleanly without crashing")
 
     # 4. ReSTIR GI spatial reuse + visibility, Spec ReBLUR 2D normal+variance, Impostor VisBuffer64, Extended PBR
     _assert_spv_valid(restir_gi_spatiotemporal_nrc_merge_shader(False), "restir_gi_merge(bvh_fallback)")
@@ -1939,8 +1944,9 @@ def test_pillar14_v14_production_cutover() raises:
     if ren.vk.has_ray_query:
         var qsz = bvh14.query_and_cache_blas_scratch_sizes(ren.vk, 0, 64, 32)
         assert_true(qsz[0] > 0 and qsz[1] > 0, "v14 #005: exact vkGetAccelerationStructureBuildSizesKHR > 0")
-        assert_true(bvh14.get_mesh_blas_scratch_size(0, False, 32) >= qsz[0])
-        assert_true(bvh14.get_mesh_blas_scratch_size(0, True, 32) >= qsz[1])
+        # A driver may need far less scratch to refit than to build (RADV does).
+        assert_true(bvh14.get_mesh_blas_scratch_size(0, True, 32) >= qsz[0])
+        assert_true(bvh14.get_mesh_blas_scratch_size(0, False, 32) >= qsz[1])
 
     # #003/#065: Persistent FLVM GPU page-pool SSBO + FLMP compressed round-trip + packed span recycling
     assert_true(ren.ensure_flvm_page_pool_buffers(4, 256), "v14 #003: persistent FLVM GPU page-pool allocated")
@@ -1972,7 +1978,13 @@ def test_pillar14_v14_production_cutover() raises:
     # #083: Live SharedGpuImage OPAQUE_FD post-process hook
     ren.enable_ml_image_filter = True
     _ = ren.run_shared_image_ml_post_pass(32, 32)
-    if ren.vk.has_external_memory_fd:
+    if ren.shared_ml_src_buf:
+        # Every GPU but NVIDIA shares linear buffers instead of the image pair.
+        assert_true(
+            Bool(ren.shared_ml_dst_buf) and ren.shared_ml_src_buf.value().is_zero_copy(),
+            "v14 #083: live zero-copy RGBA32F buffer pair created",
+        )
+    elif ren.vk.has_external_memory_fd:
         assert_true(
             ren.shared_ml_src_img.image != 0 and ren.shared_ml_dst_img.image != 0,
             "v14 #083: live exportable OPAQUE_FD VkImage pair created",
@@ -3420,7 +3432,7 @@ def test_pillar20_v20a_render_9_of_10_and_max_shared_image() raises:
         ren.vk.has_external_memory_fd
         and ren.vk.has_external_semaphore_fd
         and Bool(ren.shared_ml_timeline)
-        and ren.shared_ml_timeline.value().is_gpu_native()
+        and ren.shared_ml_timeline.value().is_synchronized()
     ):
         assert_true(
             ren.render_graph.find_compiled_pass("SharedImageMlUpload") >= 0

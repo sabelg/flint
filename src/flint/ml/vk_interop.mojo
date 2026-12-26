@@ -13,14 +13,16 @@ Pure-Mojo 1.2 implementation with zero C/C++ wrapper libraries:
 - `SharedGpuTimeline`: creates an exportable Vulkan timeline semaphore
   (`VK_KHR_external_semaphore_fd` / `vk.create_exportable_timeline_semaphore`) + CUDA/HIP external
   timeline semaphore async wait/signal (`cuWaitExternalSemaphoresAsync` /
-  `cuSignalExternalSemaphoresAsync`) executing on MAX's real `CUstream`/`hipStream_t`, with a
-  deterministic CPU atomic timeline fallback on unsupported ICDs.
+  `cuSignalExternalSemaphoresAsync`) executing on MAX's real `CUstream`/`hipStream_t`, with
+  a host bridge on the same Vulkan semaphore where the driver cannot import one (ROCm on Linux),
+  and a deterministic CPU counter without Vulkan timelines.
 """
 
 from std.collections import List
 from std.ffi import external_call
 from std.os import getenv
 from max.gpu.host import DeviceBuffer, DeviceContext, HostBuffer
+from flint.platform.max_context import open_max_context
 from flint.ml.gpu import FP, GpuMatmul, max_stream_handle
 from flint.ml.tensor import DT_BF16, DT_F16, DT_F32, DT_I32, DT_I64, DT_I8, dtype_bytes
 from flint.platform.amdgpu import GpuBuffer
@@ -60,9 +62,11 @@ def _interop_dtype_bytes(dtype: Int) -> Int:
     return bpe if bpe > 0 else 4
 comptime INTEROP_MODE_PINNED_STAGING_HOST: Int = 4
 
+comptime _RTLD_NOLOAD: Int32 = 4
 comptime TIMELINE_MODE_CPU_FALLBACK: Int = 0
 comptime TIMELINE_MODE_EXTERNAL_CUDA: Int = 1
 comptime TIMELINE_MODE_EXTERNAL_HIP: Int = 2
+comptime TIMELINE_MODE_HOST_BRIDGE: Int = 3
 
 comptime CU_SUCCESS: Int32 = 0
 comptime CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD: UInt32 = 1
@@ -190,10 +194,16 @@ struct ExternalGpuDriver(Movable):
         """Probe system dynamic libraries for CUDA Driver API or ROCm HIP runtime."""
         var drv = ExternalGpuDriver()
 
-        # 1. Try CUDA Driver API (libcuda.so.1 / libcuda.so)
+        # 1. Try CUDA Driver API (libcuda.so.1 / libcuda.so). The library alone proves
+        #    nothing: it can be installed on a machine whose GPU is from another vendor.
         var lib = dl_open("libcuda.so.1", RTLD_LAZY)
         if lib == 0:
             lib = dl_open("libcuda.so", RTLD_LAZY)
+        if lib != 0:
+            var init = dl_sym(lib, "cuInit")
+            if init == 0 or _call1(init, 0) != CU_SUCCESS:
+                _ = dl_close(lib)
+                lib = 0
         if lib != 0:
             var imp_m = dl_sym(lib, "cuImportExternalMemory")
             var map_m = dl_sym(lib, "cuExternalMemoryGetMappedBuffer")
@@ -224,10 +234,15 @@ struct ExternalGpuDriver(Movable):
                 return drv^
             _ = dl_close(lib)
 
-        # 2. Try ROCm HIP Runtime (libamdhip64.so.6 / libamdhip64.so)
-        lib = dl_open("libamdhip64.so.6", RTLD_LAZY)
-        if lib == 0:
-            lib = dl_open("libamdhip64.so", RTLD_LAZY)
+        # 2. Try ROCm HIP Runtime, starting with the copy MAX already loaded: handles
+        #    and streams belong to one runtime, and several can be installed at once.
+        lib = 0
+        for name in ["libamdhip64.so.7", "libamdhip64.so.6", "libamdhip64.so"]:
+            if lib == 0:
+                lib = dl_open(String(name), RTLD_LAZY | _RTLD_NOLOAD)
+        for name in ["libamdhip64.so.7", "libamdhip64.so.6", "libamdhip64.so"]:
+            if lib == 0:
+                lib = dl_open(String(name), RTLD_LAZY)
         if lib != 0:
             var imp_m = dl_sym(lib, "hipImportExternalMemory")
             var map_m = dl_sym(lib, "hipExternalMemoryGetMappedBuffer")
@@ -341,10 +356,44 @@ struct ExternalGpuDriver(Movable):
             return out^
         return uuid^
 
+    def _hip_pci_matches(self, vk_uuid: List[UInt8]) -> Bool:
+        """Compare PCI addresses on AMD. HIP reports the card's serial as text, while Mesa's RADV fills
+        `deviceUUID` with four little-endian words: PCI domain, bus, device and function."""
+        var fn_pci = dl_sym(self.lib_handle, "hipDeviceGetPCIBusId")
+        if fn_pci == 0 or self.fn_ctx_get_device == 0:
+            return True
+        var dev = List[Int32](length=1, fill=0)
+        if _call1(self.fn_ctx_get_device, Int(dev.unsafe_ptr())) != CU_SUCCESS:
+            return True
+        var text = List[UInt8](length=32, fill=0)
+        var rc = _call3(fn_pci, Int(text.unsafe_ptr()), len(text), Int(dev[0]))
+        _ = dev^
+        if rc != CU_SUCCESS:
+            return True
+        # "domain:bus:device.function" in hexadecimal
+        var words = List[UInt32](length=1, fill=0)
+        for i in range(len(text)):
+            var c = UInt32(text[i])
+            if c == 0:
+                break
+            if c == 58 or c == 46:
+                words.append(0)
+                continue
+            var digit = c - 48 if c < 58 else (c | 32) - 87
+            words[len(words) - 1] = words[len(words) - 1] * 16 + digit
+        if len(words) != 4:
+            return True
+        for i in range(16):
+            if UInt32(vk_uuid[i]) != (words[i // 4] >> UInt32(8 * (i % 4))) & 255:
+                return False
+        return True
+
     def device_uuid_matches(self, vk_uuid: List[UInt8]) -> Bool:
-        """Verify Vulkan `deviceUUID` matches the active CUDA device UUID (True when UUID unavailable)."""
+        """Verify that Vulkan and the active CUDA or HIP context use the same card (True when it cannot be told)."""
         if len(vk_uuid) != 16:
             return True
+        if self.backend_mode == INTEROP_MODE_ZERO_COPY_HIP:
+            return self._hip_pci_matches(vk_uuid)
         var cu_uuid = self.query_cuda_device_uuid()
         if len(cu_uuid) != 16:
             return True
@@ -598,7 +647,7 @@ struct SharedGpuBuffer(Movable):
             buf.stream_handle = max_stream_handle(buf.max_ctx.value())
         elif try_max_gpu:
             try:
-                var ctx = DeviceContext()
+                var ctx = open_max_context()
                 buf.stream_handle = max_stream_handle(ctx)
                 buf.max_ctx = ctx^
                 buf.has_max_ctx = True
@@ -721,7 +770,7 @@ struct SharedGpuBuffer(Movable):
             return buf^
         if try_max_gpu:
             try:
-                var ctx = DeviceContext()
+                var ctx = open_max_context()
                 buf.max_dev_buf = ctx.enqueue_create_buffer[DType.float32](num_floats)
                 buf.max_host_buf = ctx.enqueue_create_host_buffer[DType.float32](num_floats)
                 ctx.synchronize()
@@ -876,7 +925,7 @@ struct SharedGpuBuffer(Movable):
             return buf^
         if try_max_gpu:
             try:
-                var ctx = DeviceContext()
+                var ctx = open_max_context()
                 buf.max_dev_bytes = ctx.enqueue_create_buffer[DType.uint8](total_bytes)
                 buf.max_host_bytes = ctx.enqueue_create_host_buffer[DType.uint8](total_bytes)
                 ctx.synchronize()
@@ -1074,7 +1123,14 @@ struct SharedGpuTimeline(Movable):
     Creates an exportable Vulkan timeline semaphore (`VK_KHR_external_semaphore_fd` / `OPAQUE_FD`)
     and imports it into CUDA/HIP (`cuImportExternalSemaphore` / `hipImportExternalSemaphore`) so
     Vulkan queue submissions and MAX GPU kernels synchronize directly on hardware with zero CPU
-    polling. Automatically falls back to a monotonic CPU counter only on unsupported/software ICDs.
+    polling. A driver that cannot import a timeline semaphore (ROCm on Linux) gets
+    `TIMELINE_MODE_HOST_BRIDGE`: the same Vulkan semaphore, with the CPU waiting on it before MAX
+    work is queued and signalling it once the MAX stream has drained. Every order the native mode
+    guarantees still holds, at the cost of one CPU wait each way. Without any Vulkan semaphore it is
+    a monotonic CPU counter.
+
+    In host-bridge mode submit the Vulkan work that signals a value BEFORE calling `wait_on_max`
+    for it, and call `signal_from_max` before submitting Vulkan work that waits on that value.
     """
 
     var mode: Int
@@ -1136,7 +1192,7 @@ struct SharedGpuTimeline(Movable):
                 # Keep a live persistent DeviceContext on `tl` so `default_stream` is never dangling.
                 if not tl.max_ctx:
                     try:
-                        var ctx = DeviceContext()
+                        var ctx = open_max_context()
                         ctx.synchronize()
                         tl.default_stream = max_stream_handle(ctx)
                         tl.max_ctx = ctx^
@@ -1148,11 +1204,7 @@ struct SharedGpuTimeline(Movable):
                     if fd >= 0:
                         var ok, sem_h = drv.import_fd_semaphore(fd, is_timeline=True)
                         if ok:
-                            tl.vk_semaphore = sem
-                            tl.vk_device = vk.device
-                            tl.vk_fn_signal_semaphore = vk.fn_signal_semaphore
-                            tl.vk_fn_wait_semaphores = vk.fn_wait_semaphores
-                            tl.owns_vk_semaphore = True
+                            tl._adopt_vk_semaphore(vk, sem)
                             tl.mode = (
                                 TIMELINE_MODE_EXTERNAL_CUDA
                                 if drv.backend_mode == INTEROP_MODE_ZERO_COPY_CUDA
@@ -1175,6 +1227,13 @@ struct SharedGpuTimeline(Movable):
         else:
             fail_reason = "VK_KHR_external_semaphore_fd not supported by ICD"
 
+        if not require_gpu_native and tl.max_ctx:
+            var sem = vk.create_timeline_semaphore(initial_value)
+            if sem != 0:
+                tl._adopt_vk_semaphore(vk, sem)
+                tl.mode = TIMELINE_MODE_HOST_BRIDGE
+                return tl^
+
         if require_gpu_native or (_env_requires_gpu() and vk.device_type != 4):
             raise Error(
                 "SharedGpuTimeline.from_vulkan: hardware external timeline semaphore failed on "
@@ -1187,8 +1246,65 @@ struct SharedGpuTimeline(Movable):
         tl.owns_vk_semaphore = False
         return tl^
 
+    def _adopt_vk_semaphore(mut self, vk: VulkanGpu, semaphore: Int):
+        self.vk_semaphore = semaphore
+        self.vk_device = vk.device
+        self.vk_fn_signal_semaphore = vk.fn_signal_semaphore
+        self.vk_fn_wait_semaphores = vk.fn_wait_semaphores
+        self.owns_vk_semaphore = True
+
     def is_gpu_native(self) -> Bool:
+        """True when MAX streams wait on and signal the Vulkan semaphore without the CPU."""
         return self.mode != TIMELINE_MODE_CPU_FALLBACK and self.ext_sem_handle != 0
+
+    def is_synchronized(self) -> Bool:
+        """True when Vulkan and MAX work is really ordered, natively or through the CPU."""
+        return self.vk_semaphore != 0 and (self.is_gpu_native() or self.mode == TIMELINE_MODE_HOST_BRIDGE)
+
+    def _drain_max(mut self, stream: Int) -> Bool:
+        """Wait until all work queued on the MAX stream has finished."""
+        if stream != 0 and stream != self.default_stream:
+            return self.driver.synchronize_stream(stream)
+        if not self.max_ctx:
+            return False
+        try:
+            self.max_ctx.value().synchronize()
+            return True
+        except:
+            return False
+
+    def _host_signal(self, target_value: UInt64) -> Bool:
+        if self.vk_device == 0 or self.vk_semaphore == 0 or self.vk_fn_signal_semaphore == 0:
+            return False
+        var info = List[UInt8](length=32, fill=0)
+        var addr = Int(info.unsafe_ptr())
+        _put_u32(addr, 0, TYPE_SEMAPHORE_SIGNAL_INFO)
+        _put_u64(addr, 16, UInt64(self.vk_semaphore))
+        _put_u64(addr, 24, target_value)
+        var rc = _call2(self.vk_fn_signal_semaphore, self.vk_device, addr)
+        var _ka = Int(Pointer(to=info))
+        _ = _ka
+        return rc == SUCCESS
+
+    def _host_wait(self, target_value: UInt64) -> Bool:
+        if self.vk_device == 0 or self.vk_semaphore == 0 or self.vk_fn_wait_semaphores == 0:
+            return False
+        var sems = List[UInt64](length=1, fill=UInt64(self.vk_semaphore))
+        var vals = List[UInt64](length=1, fill=target_value)
+        var info = List[UInt8](length=40, fill=0)
+        var addr = Int(info.unsafe_ptr())
+        _put_u32(addr, 0, TYPE_SEMAPHORE_WAIT_INFO)
+        _put_u32(addr, 20, UInt32(1))
+        _put_u64(addr, 24, UInt64(Int(sems.unsafe_ptr())))
+        _put_u64(addr, 32, UInt64(Int(vals.unsafe_ptr())))
+        var rc = _call3(self.vk_fn_wait_semaphores, self.vk_device, addr, Int(WAIT_TIMEOUT_NS))
+        var _ka1 = Int(Pointer(to=sems))
+        var _ka2 = Int(Pointer(to=vals))
+        var _ka3 = Int(Pointer(to=info))
+        _ = _ka1
+        _ = _ka2
+        _ = _ka3
+        return rc == SUCCESS
 
     def current_value(self) -> UInt64:
         return self.value
@@ -1202,27 +1318,15 @@ struct SharedGpuTimeline(Movable):
         if target_value > self.value:
             self.value = target_value
         self.signal_count += 1
-        if (
-            self.is_gpu_native()
-            and self.vk_device != 0
-            and self.vk_semaphore != 0
-            and self.vk_fn_signal_semaphore != 0
-        ):
-            var info = List[UInt8](length=32, fill=0)
-            var addr = Int(info.unsafe_ptr())
-            _put_u32(addr, 0, TYPE_SEMAPHORE_SIGNAL_INFO)
-            _put_u64(addr, 16, UInt64(self.vk_semaphore))
-            _put_u64(addr, 24, target_value)
-            _ = _call2(self.vk_fn_signal_semaphore, self.vk_device, addr)
-            var _ka = Int(Pointer(to=info))
-            _ = _ka
+        if self.is_synchronized():
+            _ = self._host_signal(target_value)
 
     def signal_from_vulkan_vk(mut self, mut vk: VulkanGpu, target_value: UInt64) -> Bool:
         """Host-signal the real Vulkan timeline semaphore at `target_value` (or record in CPU mode)."""
         if target_value > self.value:
             self.value = target_value
         self.signal_count += 1
-        if self.is_gpu_native() and self.vk_semaphore != 0:
+        if self.is_synchronized():
             return vk.signal_timeline_semaphore(self.vk_semaphore, target_value)
         return True
 
@@ -1232,6 +1336,8 @@ struct SharedGpuTimeline(Movable):
         if self.is_gpu_native():
             var st = self.default_stream if stream < 0 else stream
             return self.driver.wait_ext_sem(self.ext_sem_handle, target_value, st)
+        if self.mode == TIMELINE_MODE_HOST_BRIDGE:
+            return self._host_wait(target_value)
         return self.value >= target_value
 
     def signal_from_max(mut self, target_value: UInt64, stream: Int = -1) -> Bool:
@@ -1242,39 +1348,23 @@ struct SharedGpuTimeline(Movable):
         if self.is_gpu_native():
             var st = self.default_stream if stream < 0 else stream
             return self.driver.signal_ext_sem(self.ext_sem_handle, target_value, st)
+        if self.mode == TIMELINE_MODE_HOST_BRIDGE:
+            # Signal even after a failed drain: Vulkan work may already be waiting on it.
+            var drained = self._drain_max(self.default_stream if stream < 0 else stream)
+            return self._host_signal(target_value) and drained
         return True
 
     def wait_on_vulkan(mut self, target_value: UInt64) -> Bool:
         """Wait on the real Vulkan timeline semaphore reaching `target_value` (or CPU fallback)."""
         self.wait_count += 1
-        if (
-            self.is_gpu_native()
-            and self.vk_device != 0
-            and self.vk_semaphore != 0
-            and self.vk_fn_wait_semaphores != 0
-        ):
-            var sems = List[UInt64](length=1, fill=UInt64(self.vk_semaphore))
-            var vals = List[UInt64](length=1, fill=target_value)
-            var info = List[UInt8](length=40, fill=0)
-            var addr = Int(info.unsafe_ptr())
-            _put_u32(addr, 0, TYPE_SEMAPHORE_WAIT_INFO)
-            _put_u32(addr, 20, UInt32(1))
-            _put_u64(addr, 24, UInt64(Int(sems.unsafe_ptr())))
-            _put_u64(addr, 32, UInt64(Int(vals.unsafe_ptr())))
-            var rc = _call3(self.vk_fn_wait_semaphores, self.vk_device, addr, Int(WAIT_TIMEOUT_NS))
-            var _ka1 = Int(Pointer(to=sems))
-            var _ka2 = Int(Pointer(to=vals))
-            var _ka3 = Int(Pointer(to=info))
-            _ = _ka1
-            _ = _ka2
-            _ = _ka3
-            return rc == SUCCESS
+        if self.is_synchronized():
+            return self._host_wait(target_value)
         return self.value >= target_value
 
     def wait_on_vulkan_vk(mut self, mut vk: VulkanGpu, target_value: UInt64) -> Bool:
         """Wait on the real Vulkan timeline semaphore reaching `target_value`."""
         self.wait_count += 1
-        if self.is_gpu_native() and self.vk_semaphore != 0:
+        if self.is_synchronized():
             return vk.wait_timeline_semaphore(self.vk_semaphore, target_value)
         return self.value >= target_value
 
@@ -1404,9 +1494,11 @@ struct SharedGpuImage(Movable):
                     var ok_lvl, arr_h = drv.get_mipmapped_array_level(mip_h, 0)
                     if ok_lvl and arr_h != 0:
                         img.level0_array_handle = arr_h
-                        var ok_surf, surf_h = drv.create_surface_object(arr_h)
-                        if ok_surf and surf_h != 0:
-                            img.surface_object_handle = surf_h
+                        # The kernels that read a surface object are PTX (`suld`/`sust`).
+                        if drv.backend_mode == INTEROP_MODE_ZERO_COPY_CUDA:
+                            var ok_surf, surf_h = drv.create_surface_object(arr_h)
+                            if ok_surf and surf_h != 0:
+                                img.surface_object_handle = surf_h
                     img.mode = drv.backend_mode
                     img.driver = drv^
                     return img^

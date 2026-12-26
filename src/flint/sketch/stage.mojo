@@ -86,6 +86,7 @@ from flint.audio.biome_soundscape import BiomeWeatherState
 from flint.audio.server import AudioReactiveTelemetry, AudioServer, BUS_MUSIC
 from flint.assets.server import AssetServer
 from flint.sketch._assets import SketchAssetFiles, packed_entry, packed_model_entry, read_sketch_bytes
+from flint.render.aaa_clustered_lights import AaaClusterLight
 from flint.render.aaa_3dgs import GaussianSplat3D, compute_3dgs_bounds, parse_3dgs_auto
 from flint.render.aaa_bsdf import AAA_MAT_MAX_TEX_ID
 from flint.render.aaa_foliage_field import (
@@ -3852,6 +3853,43 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         ref st = st_opt.value()[]
         return st.objects.append(st.handles, e)
 
+    def area_light(
+        mut self,
+        pos: Vec3,
+        target: Vec3,
+        width: Float32,
+        height: Float32,
+        color: Vec3 = Vec3(1.0, 1.0, 1.0),
+        intensity: Float32 = 5.0,
+        two_sided: Bool = False,
+    ) -> Int:
+        """Adds a rectangular softbox of radiance `color * intensity` facing `target` and returns its index, or
+        -1 for an invalid size or direction. Path-traced glass and metal reflect its shape."""
+        var d = target - pos
+        var bad = not (isfinite(d.x) and isfinite(d.y) and isfinite(d.z) and isfinite(width) and isfinite(height))
+        if bad or not isfinite(intensity) or width <= 0 or height <= 0 or d.length() < Float32(1.0e-5):
+            return -1
+        var state = self.app.resources.get_ptr_mut[RenderPluginStateResource]()
+        if not state:
+            return -1
+        var n = d.normalized()
+        var right = n.cross(Vec3(0.0, 0.0, 1.0) if abs(n.y) > Float32(0.999) else Vec3(0.0, 1.0, 0.0)).normalized()
+        var radiance = _finite_nonneg_v3(color, Vec3(1.0, 1.0, 1.0)) * max(Float32(0.0), intensity)
+        ref lights = state.value()[unsafe_offset=0].stage_lights
+        # right x (n x right) = n, the emitting side
+        lights.append(
+            AaaClusterLight.rect_ltc(
+                pos, right, n.cross(right), width * Float32(0.5), height * Float32(0.5), radiance,
+                range_radius=Float32(1.0e6), two_sided=two_sided,
+            )
+        )
+        return len(lights) - 1
+
+    def clear_area_lights(mut self):
+        var state = self.app.resources.get_ptr_mut[RenderPluginStateResource]()
+        if state:
+            state.value()[unsafe_offset=0].stage_lights.clear()
+
     def water_plane(
         mut self,
         y: Float32 = 0.0,
@@ -4423,6 +4461,7 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         st.camera_explicitly_set = False
         if rs_opt:
             rs_opt.value()[unsafe_offset=0].instance_batches.clear()
+            rs_opt.value()[unsafe_offset=0].stage_lights.clear()
         ren.reset_sketch_resources()
 
     def use_sky_background(mut self):
