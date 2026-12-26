@@ -88,6 +88,12 @@ class FlintWebTests(unittest.TestCase):
         with self.assertRaisesRegex(flint_web.BuildError, "neither"):
             flint_web.build(self.dir, self.dir / "dist", mojo="mojo")
 
+    def test_finds_unknown_calls(self):
+        wgsl = ("enable f16;\n// note(1)\nstruct S { @align(16) a: f32 }\n@compute @workgroup_size(8, 8)\n"
+                "fn cs(@builtin(global_invocation_id) id: vec3<u32>) {\n  let s = S(1.0);\n  if (s.a > 0.0) { helper(vec2<f32>(1.0)); }\n"
+                "  let x = saturatee(mat3x3f() * array<f32, 3>(1, 2, 3)) + textureLoad(t, id.xy, 0) + subgroupAdd(1u);\n}\nfn helper(v: vec2<f32>) {}\n")
+        self.assertEqual(flint_web.unknown_calls(wgsl), ["saturatee"])
+
     def test_copies_the_page_only(self):
         for name in ("index.html", "img/a.svg", "app.mojo", "shaders/x.mojo", ".git/config", "dist/old.js"):
             path = self.dir / name
@@ -127,6 +133,9 @@ class FlintWebTests(unittest.TestCase):
         bad.write_text("@fragment\ndef fs_main() -> Vec4 @location(0):\n    var a = List[Int]()\n    return Vec4(1.0)\n")
         tool = flint_web._report_tool(shutil.which("mojo"), None)
         with self.assertRaisesRegex(flint_web.BuildError, "bad.mojo.*Line 3"):
+            flint_web.compile_shader(tool, bad, 3)
+        bad.write_text("@fragment\ndef fs_main() -> Vec4 @location(0):\n    return Vec4(saturatee(1.0))\n")
+        with self.assertRaisesRegex(flint_web.BuildError, "Line 3: no function is named saturatee"):
             flint_web.compile_shader(tool, bad, 3)
 
 

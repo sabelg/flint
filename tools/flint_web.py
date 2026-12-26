@@ -27,6 +27,21 @@ import sketch_wasm
 
 ROOT = Path(__file__).resolve().parent.parent
 _EXPORT = re.compile(r'^@export\("(\w+)"\)\s*\ndef \w+\((.*?)\)\s*abi\("C"\)(?:\s*->\s*([^:]+))?:', re.M | re.S)
+# What WGSL lets a shader call without defining it: https://www.w3.org/TR/WGSL/#builtin-functions
+_WGSL_CALLS = frozenset("""
+    if for while switch return else case loop
+    bool i32 u32 f32 f16 vec2 vec3 vec4 array atomic ptr sampler sampler_comparison
+    vec2f vec3f vec4f vec2h vec3h vec4h vec2i vec3i vec4i vec2u vec3u vec4u bitcast all any select arrayLength
+    abs acos acosh asin asinh atan atanh atan2 ceil clamp cos cosh countLeadingZeros countOneBits countTrailingZeros
+    cross degrees determinant distance dot dot4U8Packed dot4I8Packed exp exp2 extractBits faceForward firstLeadingBit
+    firstTrailingBit floor fma fract frexp insertBits inverseSqrt ldexp length log log2 max min mix modf normalize pow
+    quantizeToF16 radians reflect refract reverseBits round saturate sign sin sinh smoothstep sqrt step tan tanh
+    transpose trunc dpdx dpdxCoarse dpdxFine dpdy dpdyCoarse dpdyFine fwidth fwidthCoarse fwidthFine
+    pack4x8snorm pack4x8unorm pack4xI8 pack4xU8 pack4xI8Clamp pack4xU8Clamp pack2x16snorm pack2x16unorm pack2x16float
+    unpack4x8snorm unpack4x8unorm unpack4xI8 unpack4xU8 unpack2x16snorm unpack2x16unorm unpack2x16float
+    storageBarrier textureBarrier workgroupBarrier workgroupUniformLoad quadBroadcast quadSwapDiagonal quadSwapX quadSwapY
+""".split())
+_WGSL_CALL_FAMILIES = re.compile(r"(mat[234]x[234][fh]?|texture[A-Z]\w*|atomic[A-Z]\w*|subgroup[A-Z]\w*)$")
 _OUTPUTS = ("app.wasm", "flint_app.js")
 
 
@@ -49,6 +64,21 @@ def _report_tool(mojo: str, env: dict | None) -> Path:
     return binary
 
 
+def unknown_calls(wgsl: str) -> list[str]:
+    """Functions that the WGSL calls and nobody defines, such as misspelled names."""
+    code = re.sub(r"//[^\n]*|/\*.*?\*/|@\w+\s*(?:\([^)]*\))?|\benable\b[^;]*;", " ", wgsl, flags=re.S)
+    known = set(re.findall(r"\b(?:fn|struct|alias)\s+(\w+)", code))
+    calls = dict.fromkeys(re.findall(r"\b([A-Za-z_]\w*)\s*\(", code))
+    return [c for c in calls if c not in known and c not in _WGSL_CALLS and not _WGSL_CALL_FAMILIES.match(c)]
+
+
+def _line_of_call(source: str, name: str) -> str:
+    for number, line in enumerate(source.splitlines(), 1):
+        if re.search(rf"\b{name}\s*\(", line.split("#")[0]):
+            return f"Line {number}: "
+    return ""
+
+
 def compile_shader(tool: Path, path: Path, level: int, env: dict | None = None) -> dict:
     run = subprocess.run([str(tool), str(path), str(level)], env=env, capture_output=True, text=True, check=False)
     if run.returncode != 0:
@@ -56,6 +86,10 @@ def compile_shader(tool: Path, path: Path, level: int, env: dict | None = None) 
     report = json.loads(run.stdout)
     if not report["ok"]:
         raise BuildError("\n".join(f"{path}: {e}" for e in report["errors"] or ["no shader entry point"]))
+    unknown = unknown_calls(report["wgsl"])
+    if unknown:
+        source = path.read_text(encoding="utf-8")
+        raise BuildError("\n".join(f"{path}: {_line_of_call(source, name)}no function is named {name}" for name in unknown))
     entries = {}
     for entry in report["entries"]:
         stage, name = entry.split(":")

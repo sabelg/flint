@@ -31,7 +31,7 @@ A project is a folder with `app.mojo` for calculations, `shaders/*.mojo` for gra
 - `flint_app.js` has the shaders as WGSL and the code that connects the parts. `load()` returns your functions with `alloc`, `free` and typed views of memory. `createRenderPipeline`, `createComputePipeline`, `createBindGroup` and `writeUniforms` use the names from the Mojo shaders. `writeUniforms` accepts numbers and vectors; write matrices and arrays into the buffer yourself.
 - Everything else is copied, except `.mojo` files, hidden files and folders named `dist`.
 
-The first build also compiles the shader compiler, which takes about half a minute. The WASM build needs `llc`, `opt` and `wasm-ld`. The build reports what the shader compiler finds, but not every mistake: a misspelled function name first shows as an error in the browser.
+The first build also compiles the shader compiler, which takes about half a minute. The WASM build needs `llc`, `opt` and `wasm-ld`. The build reports what the shader compiler finds and calls to functions that don't exist. Other mistakes, such as mixed types, first show as an error in the browser.
 
 ## Build a module that uses strings and lists
 
