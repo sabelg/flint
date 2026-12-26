@@ -2389,7 +2389,11 @@ def _parse_plain_assign(code_no_cmt: String) -> Tuple[Bool, String, String]:
     return (True, lhs, rhs)
 
 
-def _expr_has_side_effects(expr: String) -> Bool:
+def _expr_has_side_effects(expr: String, effectful_fns: List[String] = List[String]()) -> Bool:
+    """True if `expr` writes memory, synchronizes, or calls one of `effectful_fns`."""
+    for i in range(len(effectful_fns)):
+        if _contains_ident(expr, effectful_fns[i]):
+            return True
     return (
         expr.find("atomic").or_else(-1) >= 0
         or expr.find("textureStore").or_else(-1) >= 0
@@ -2397,6 +2401,43 @@ def _expr_has_side_effects(expr: String) -> Bool:
         or expr.find("storageBarrier").or_else(-1) >= 0
         or expr.find("&").or_else(-1) >= 0
     )
+
+
+def _leading_ident(code: String) -> String:
+    var b = code.as_bytes()
+    var end = 0
+    while end < len(b) and _is_ident_char(b[end]):
+        end += 1
+    return _slice_bytes(code, 0, end)
+
+
+def _effectful_wgsl_fns(lines: List[String]) -> List[String]:
+    """Names of module functions that write anything but their own locals, directly or through a call."""
+    var found = List[String]()
+    while True:
+        var before = len(found)
+        var fn_name = String("")
+        var local_names = List[String]()
+        for i in range(len(lines)):
+            var t = _strip(_strip_wgsl_line_comment(lines[i])[0])
+            if t.startswith("fn "):
+                fn_name = _leading_ident(_slice_bytes(t, 3, t.byte_length()))
+                local_names = List[String]()
+                continue
+            if fn_name.byte_length() == 0 or t.byte_length() == 0 or _list_has_str(found, fn_name):
+                continue
+            var head = _leading_ident(t)
+            if head == "var" or head == "let" or head == "const":
+                local_names.append(_leading_ident(_strip(_slice_bytes(t, head.byte_length(), t.byte_length()))))
+            var writes = t.startswith("*") or t.startswith("(*")
+            if head.byte_length() > 0 and not _list_has_str(local_names, head):
+                var after = _slice_bytes(t, head.byte_length(), t.byte_length())
+                writes = writes or after.startswith(".") or after.startswith("[") or after.startswith(" =") or _starts_with_compound_assign(t, head)
+            # `&&` is a condition, not an address
+            if writes or _expr_has_side_effects(t.replace("&&", ""), found):
+                found.append(fn_name)
+        if len(found) == before:
+            return found^
 
 
 def _has_addr_of_ident(code: String, ident: String) -> Bool:
@@ -2431,6 +2472,8 @@ def _apply_wgsl_ssa_let_and_dce_pass(
 ) -> String:
     """-O3 Pass 6+7: Eliminate dead stores before overwrite & dead variables after comptime pruning (DCE), and promote single-assignment `var` -> SSA `let`."""
     var lines = _split_lines(wgsl)
+
+    var effectful_fns = _effectful_wgsl_fns(lines)
 
     # Pre-scan local variable names so dead-store-before-overwrite only touches local `var`s
     var local_vars = List[String]()
@@ -2494,7 +2537,7 @@ def _apply_wgsl_ssa_let_and_dce_pass(
                         break
                 if is_local and not _contains_ident(rhs2, target_var):
                     var a1 = _parse_plain_assign(code1)
-                    if a1[0] and a1[1] == target_var and not _expr_has_side_effects(a1[2]):
+                    if a1[0] and a1[1] == target_var and not _expr_has_side_effects(a1[2], effectful_fns):
                         drop_store[i] = True
                         dead_eliminated += 1
                         changed = True
@@ -2507,7 +2550,7 @@ def _apply_wgsl_ssa_let_and_dce_pass(
                             var col1 = lhs1_full.find(":").or_else(-1)
                             var vn1 = _strip(_slice_bytes(lhs1_full, 0, col1)) if col1 > 0 else lhs1_full
                             var rhs1 = _strip(_slice_bytes(code1, eq1 + 1, code1.byte_length() - 1))
-                            if vn1 == target_var and not _expr_has_side_effects(rhs1):
+                            if vn1 == target_var and not _expr_has_side_effects(rhs1, effectful_fns):
                                 var pad1 = _slice_bytes(lines[i], 0, _count_indent(lines[i]))
                                 lines[i] = pad1 + "var " + lhs1_full + " = " + rhs2 + ";" + parts2[1]
                                 drop_store[next_i] = True
@@ -2549,6 +2592,7 @@ def _apply_wgsl_ssa_let_and_dce_pass(
         var vn = var_names[vi]
         var reads = 0
         var muts = 0
+        var keep_for_effect = False
         for i in range(n):
             var raw_no_cmt = lines[i]
             var cpos = raw_no_cmt.find("//").or_else(-1)
@@ -2557,6 +2601,9 @@ def _apply_wgsl_ssa_let_and_dce_pass(
             var t = _strip(raw_no_cmt)
             if not _contains_ident(t, vn):
                 continue
+            var eff_eq = t.find("=").or_else(-1)
+            if eff_eq > 0 and _expr_has_side_effects(_slice_bytes(t, eff_eq + 1, t.byte_length()), effectful_fns):
+                keep_for_effect = True
             if t.startswith("var " + vn + " ") or t.startswith("var " + vn + ":") or t.startswith("var " + vn + "="):
                 var eq = t.find("=").or_else(-1)
                 if eq < 0:
@@ -2575,7 +2622,11 @@ def _apply_wgsl_ssa_let_and_dce_pass(
                 reads += 1
             else:
                 reads += 1
-        if reads == 0:
+        if reads == 0 and keep_for_effect:
+            # Never read, but `x = atomicAdd(...)` must still run
+            if muts == 0:
+                single_assign_vars.append(vn)
+        elif reads == 0:
             if defer_pure_let_dce and muts == 0:
                 single_assign_vars.append(vn)
             else:
@@ -2589,7 +2640,7 @@ def _apply_wgsl_ssa_let_and_dce_pass(
         var drop = False
         for di in range(len(dead_vars)):
             var dv = dead_vars[di]
-            if t.startswith("var " + dv + ":") or t.startswith("var " + dv + " ") or t.startswith("var " + dv + "=") or t.startswith(dv + " ="):
+            if t.startswith("var " + dv + ":") or t.startswith("var " + dv + " ") or t.startswith("var " + dv + "=") or t.startswith(dv + " =") or t.startswith(dv + ".") or t.startswith(dv + "[") or _starts_with_compound_assign(t, dv):
                 drop = True
                 dead_eliminated += 1
                 break

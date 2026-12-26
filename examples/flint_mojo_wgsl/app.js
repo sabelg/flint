@@ -1445,6 +1445,8 @@ function rewriteExpr(expr) {
     texture_sample_compare_level: "textureSampleCompareLevel", texture_sample_level: "textureSampleLevel",
     texture_load: "textureLoad", texture_store: "textureStore", texture_dimensions: "textureDimensions",
   };
+  // Mojo `bitcast[T](x)` -> WGSL `bitcast<T>(x)`
+  expr = expr.replace(/\bbitcast\[([^\]]+)\]/g, (_, ty) => `bitcast<${mapMojoType(ty)}>`);
   return expr.replace(/\b[A-Za-z_][A-Za-z0-9_]*\b/g, (tok, offset, full) => {
     if (offset > 0 && full[offset - 1] === ".") return tok;
     return map[tok] !== undefined ? map[tok] : tok;
@@ -2421,7 +2423,7 @@ function applyLicm(wgsl, stats, srcMap = null) {
           mutated.add(m[1]);
           assignCounts.set(m[1], (assignCounts.get(m[1]) || 0) + 1);
         } else {
-          m = bt.match(/^(\w+)[\s.+\-*/[\]0-9a-zA-Z_]*=(?!=)/);
+          m = bt.match(/^(\w+)[\s.+\-*/%&|^<>[\]0-9a-zA-Z_]*=(?!=)/);
           if (m) {
             mutated.add(m[1]);
             assignCounts.set(m[1], (assignCounts.get(m[1]) || 0) + 1);
@@ -2535,6 +2537,34 @@ function applyTetNormalAndCse(wgsl, stats, srcMap = null) {
   return out.join("\n");
 }
 
+// Every WGSL compound assignment operator without its `=`
+const COMPOUND_OP = "(?:[+\\-*/%&|^]|<<|>>)";
+
+const writesMemory = (code) =>
+  /\b(?:atomicAdd|atomicSub|atomicMin|atomicMax|atomicAnd|atomicOr|atomicXor|atomicExchange|atomicStore|atomicCompareExchangeWeak|textureStore|workgroupBarrier|storageBarrier)\s*\(/.test(code) ||
+  /(?<!&)&\s*[A-Za-z_]/.test(code);
+
+// Names of module functions that write anything but their own locals, directly or through a call.
+function effectfulWgslFns(lines) {
+  const found = new Set();
+  for (;;) {
+    const before = found.size;
+    let fn = "", locals = new Set();
+    for (const l of lines) {
+      const t = l.split("//")[0].trim();
+      const def = t.match(/^fn\s+(\w+)/);
+      if (def) { fn = def[1]; locals = new Set(); continue; }
+      if (!fn || !t || found.has(fn)) continue;
+      const decl = t.match(/^(?:var|let|const)\s+(\w+)/);
+      if (decl) locals.add(decl[1]);
+      const store = t.match(new RegExp(`^(\\w+)\\s*(?:[.[]|${COMPOUND_OP}?=)`));
+      const calls = [...found].some((name) => new RegExp(`\\b${name}\\s*\\(`).test(t));
+      if (/^\(?\*/.test(t) || (store && !locals.has(store[1])) || calls || writesMemory(t)) found.add(fn);
+    }
+    if (found.size === before) return found;
+  }
+}
+
 function applySsaLetAndDce(wgsl, stats, srcMap = null) {
   let lines = wgsl.split("\n");
   let curMap = srcMap ? srcMap.slice() : null;
@@ -2548,9 +2578,9 @@ function applySsaLetAndDce(wgsl, stats, srcMap = null) {
       if (m) localVarDecls.add(m[1]);
     }
   }
+  const effectfulFns = effectfulWgslFns(lines);
   const hasSideEffect = (rhs) =>
-    /\b(?:atomicAdd|atomicSub|atomicMin|atomicMax|atomicExchange|atomicStore|atomicCompareExchangeWeak|textureStore|workgroupBarrier|storageBarrier)\s*\(/.test(rhs) ||
-    /&\s*[A-Za-z_]/.test(rhs);
+    writesMemory(rhs) || [...effectfulFns].some((name) => new RegExp(`\\b${name}\\s*\\(`).test(rhs));
   const removedStores = new Set();
   const pendingStore = new Map();
   for (let li = 0; li < lines.length; li++) {
@@ -2628,12 +2658,14 @@ function applySsaLetAndDce(wgsl, stats, srcMap = null) {
   }
   const dead = new Set(), ssa = new Set();
   for (const vn of decls) {
-    let reads = 0, muts = 0;
+    let reads = 0, muts = 0, keepForEffect = false;
     const re = new RegExp(`\\b${vn}\\b`);
     const addrRe = new RegExp(`&\\s*${vn}\\b`);
     for (const l of lines) {
       const t = l.split("//")[0].trim();
       if (!re.test(t)) continue;
+      // Never read, but `x = atomicAdd(...)` must still run
+      if (t.includes("=") && hasSideEffect(t.slice(t.indexOf("=") + 1))) keepForEffect = true;
       if (addrRe.test(t)) {
         muts++;
         reads++;
@@ -2643,9 +2675,10 @@ function applySsaLetAndDce(wgsl, stats, srcMap = null) {
         const eq = t.indexOf("=");
         if (eq < 0) muts++;
         else if (re.test(t.slice(eq + 1))) reads++;
-      } else if (new RegExp(`^${vn}\\s*(?:[+\\-*/]?=|\\.|\\[)`).test(t)) {
+      } else if (new RegExp(`^${vn}\\s*(?:${COMPOUND_OP}?=|\\.|\\[)`).test(t)) {
         const eq = t.indexOf("=");
-        const isAssign = eq > 0 && t[eq + 1] !== "=" && t[eq - 1] !== "!" && t[eq - 1] !== "<" && t[eq - 1] !== ">";
+        const isShift = /(?:<<|>>)$/.test(t.slice(0, Math.max(eq, 0)));
+        const isAssign = eq > 0 && t[eq + 1] !== "=" && t[eq - 1] !== "!" && (isShift || (t[eq - 1] !== "<" && t[eq - 1] !== ">"));
         const isFieldOrIdxReadOnly = (t.startsWith(`${vn}.`) || t.startsWith(`${vn}[`)) && !isAssign;
         if (isFieldOrIdxReadOnly) reads++;
         else if (isAssign) {
@@ -2658,7 +2691,7 @@ function applySsaLetAndDce(wgsl, stats, srcMap = null) {
         reads++;
       }
     }
-    if (reads === 0) dead.add(vn);
+    if (reads === 0 && !keepForEffect) dead.add(vn);
     else if (muts === 0) ssa.add(vn);
   }
   const out = [];
@@ -2668,7 +2701,7 @@ function applySsaLetAndDce(wgsl, stats, srcMap = null) {
     const t = l.split("//")[0].trim();
     let drop = false;
     for (const dv of dead) {
-      if (new RegExp(`^(?:var\\s+)?${dv}\\b\\s*(?:[:=])`).test(t)) { drop = true; stats.pruned++; break; }
+      if (new RegExp(`^(?:var\\s+)?${dv}\\b\\s*(?:[:.[]|${COMPOUND_OP}?=)`).test(t)) { drop = true; stats.pruned++; break; }
     }
     if (drop) continue;
     let lo = l;
@@ -3607,6 +3640,20 @@ function remapWgslLineToMojo(sourceMap, wgslLine) {
 
 // ── Main Pure Mojo 1.3 -> WGSL Compiler ──────────────────────────────────────
 
+// Names the Mojo syntax in `text` that has no translation yet, or returns "".
+function unsupportedSyntax(text) {
+  if (text.includes("//")) return "floor division `//` is not supported; use `/` on integers or `floor(a / b)` on floats";
+  if (text.includes("**")) return "power operator `**` is not supported; use `pow(a, b)`";
+  if (/\bif\b/.test(text.replace(/^(?:comptime\s+)?if\s/, ""))) return "conditional expression `a if c else b` is not supported; use `select(b, a, c)`";
+  return "";
+}
+
+// Condition and advance part of a WGSL `for` header for `range(...)`; `step` is a constant other than 0.
+function forHeaderTail(name, end, step) {
+  if (step === 1) return `${name} < ${end}; ${name}++`;
+  return step > 0 ? `${name} < ${end}; ${name} += ${step}i` : `${name} > ${end}; ${name} -= ${-step}i`;
+}
+
 function compileMojoToWGSL(src, optLevel = 3) {
   const rawLogical = joinMultilineStatements(src);
   const linked = linkVirtualShaderImports(rawLogical);
@@ -3673,6 +3720,19 @@ function compileMojoToWGSL(src, optLevel = 3) {
 
   // Working queue so `comptime for` can cleanly splice unrolled statements
   const queue = pre.queue.map((l) => ({ ...l }));
+
+  // Name unsupported syntax by its line instead of emitting WGSL that the browser rejects
+  for (const q of queue) {
+    const why = unsupportedSyntax(q.text);
+    if (why) errors.push(`Line ${q.lno}: ${why}`);
+  }
+  const rangeStep = (args, lno) => {
+    if (args.length < 3) return 1;
+    const step = evalComptimeNum(args[2], ctNums);
+    if (Number.isInteger(step) && step !== 0) return step;
+    errors.push(`Line ${lno}: the step of \`range(start, end, step)\` must be a constant integer other than 0`);
+    return 1;
+  };
 
   // Pre-scan function signatures to identify `mut` pointer parameters (`ptr<function, T>`) and user functions
   const fnMutParamIndices = new Map();
@@ -3985,7 +4045,7 @@ function compileMojoToWGSL(src, optLevel = 3) {
         const args = splitTopLevel(cfm[2]);
         const a = args.length >= 2 ? formatI32Bound(lowerExpr(args[0], true)) : "0i";
         const b = args.length >= 2 ? formatI32Bound(lowerExpr(args[1], true)) : formatI32Bound(lowerExpr(args[0], true));
-        emitLine(`${pad}for (var ${loopVar}: i32 = ${a}; ${loopVar} < ${b}; ${loopVar}++) {`, lno);
+        emitLine(`${pad}for (var ${loopVar}: i32 = ${a}; ${forHeaderTail(loopVar, b, rangeStep(args, lno))}) {`, lno);
         const cfLoopNU = exprIsNonUniform(cfm[2]);
         if (inNonUniformBranch || cfLoopNU) nonUniformVars.add(loopVar);
         bInd.push(indent); bKind.push("for"); bNonUniform.push(cfLoopNU); continue;
@@ -4097,7 +4157,7 @@ function compileMojoToWGSL(src, optLevel = 3) {
         const args = splitTopLevel(fm[2]);
         const a = args.length >= 2 ? formatI32Bound(lowerExpr(args[0], true)) : "0i";
         const b = args.length >= 2 ? formatI32Bound(lowerExpr(args[1], true)) : formatI32Bound(lowerExpr(args[0], true));
-        emitLine(`${pad}for (var ${fm[1]}: i32 = ${a}; ${fm[1]} < ${b}; ${fm[1]}++) {`, lno);
+        emitLine(`${pad}for (var ${fm[1]}: i32 = ${a}; ${forHeaderTail(fm[1], b, rangeStep(args, lno))}) {`, lno);
         const fLoopNU = exprIsNonUniform(fm[2]);
         if (inNonUniformBranch || fLoopNU) nonUniformVars.add(fm[1]);
         bInd.push(indent); bKind.push("for"); bNonUniform.push(fLoopNU); continue;

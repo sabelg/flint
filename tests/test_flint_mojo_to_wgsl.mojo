@@ -1608,8 +1608,10 @@ def cs_main(g: UVec3 @builtin(global_invocation_id)):
     var turns = bits
     turns <<= 1u
     var tiny = 1e-20 * 2.0
+    var unread = 0u
     var y = 0.0
     for k in range(0, 8, 2):
+        unread += 1u
         y += f32(k)
     for k in range(8, 0, -3):
         y += f32(k)
@@ -1625,7 +1627,38 @@ def cs_main(g: UVec3 @builtin(global_invocation_id)):
         assert_true("var turns = " in r.wgsl)
         assert_true("1e-20 * 2.0" in r.wgsl)
         assert_true("k < 8i; k += 2i" in r.wgsl)
+        assert_true(("unread" in r.wgsl) == (level < 2))
         assert_true("k > 0i; k -= 3i" in r.wgsl)
+
+    var never_read = String(
+"""@storage(0, 0, read_write)
+var count: Array[AtomicU32]
+
+@storage(0, 1, read_write)
+var written: Array[Vec4]
+
+def put(i: UInt32) -> Float32:
+    written[i] = Vec4(5.0)
+    return 1.0
+
+@compute(4, 1, 1)
+def cs_main(g: UVec3 @builtin(global_invocation_id)):
+    var before = atomic_add(&count[0], 1u)
+    var total = 0u
+    total += atomic_add(&count[1], 1u)
+    var v = Vec4(0.0)
+    v.x = 1.0
+    var done = 0.0
+    done += put(g.x)
+"""
+    )
+    var rn = compile_mojo_shader_to_wgsl(never_read, 3)
+    assert_true(rn.ok)
+    assert_true("atomicAdd(&count[0], 1u)" in rn.wgsl)
+    assert_true("total += atomicAdd(&count[1], 1u)" in rn.wgsl)
+    assert_true("var total = 0u" in rn.wgsl)
+    assert_true(not ("v.x" in rn.wgsl))
+    assert_true("done += put(g.x)" in rn.wgsl)
 
     var unsupported = [String("x if x > 1.0 else 1.0"), String("7 // 2"), String("x ** 2.0")]
     for i in range(len(unsupported)):
