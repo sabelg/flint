@@ -1183,6 +1183,7 @@ def link_mojo_shader_modules(entry_src: String, search_dir: String = "") -> Shad
     # Phase 2: Seed worklist with symbols explicitly imported by entry module
     var work_mods = List[Int]()
     var work_decls = List[Int]()
+    var entry_idents = _extract_referenced_idents(entry_body)
 
     for ii in range(len(entry_imports)):
         var target_idx = entry_targets[ii]
@@ -1204,7 +1205,7 @@ def link_mojo_shader_modules(entry_src: String, search_dir: String = "") -> Shad
                         + entry_imports[ii].module_path
                         + "`"
                     )
-                else:
+                elif _contains_str(entry_idents, sym):  # an import that is never used is dropped
                     _mark_and_enqueue(modules, owner[0], owner[1], work_mods, work_decls)
 
     if len(res.errors) > 0:

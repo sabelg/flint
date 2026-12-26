@@ -2165,6 +2165,15 @@ def fs_main(uv: Vec2 @location(0)) -> Vec4 @location(0):
     assert_equal(len(linked.errors), 0)
     assert_equal(linked.symbols_imported, 4)
     assert_true(linked.symbols_shaken >= 4)
+
+    # An imported function that the shader never uses is left out, one that it uses stays
+    var unused = link_mojo_shader_modules(
+        "from flint.shader.sdf import smin, sd_sphere\n@fragment\ndef fs_main() -> Vec4 @location(0):\n"
+        + "    return Vec4(smin(0.1, 0.2, 0.3))\n"
+    )
+    assert_true(unused.ok)
+    assert_true("def smin(" in unused.linked_mojo)
+    assert_true(not ("def sd_sphere(" in unused.linked_mojo))
     assert_true("def sd_box(" in linked.linked_mojo)
     assert_true("def smin(" in linked.linked_mojo)
     assert_true("def fresnel_schlick(" in linked.linked_mojo)

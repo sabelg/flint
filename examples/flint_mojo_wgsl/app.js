@@ -3251,6 +3251,40 @@ function downloadBinary(bytes, filename, mime = "application/octet-stream") {
   setTimeout(() => URL.revokeObjectURL(a.href), 1500);
 }
 
+// Zip archive without compression. Browsers may hold back a second download from one click, so several files go in one.
+function zipFiles(files) {
+  const encoder = new TextEncoder(), parts = [], directory = [];
+  let offset = 0;
+  for (const { name, bytes } of files) {
+    let crc = ~0;
+    for (const byte of bytes) {
+      crc ^= byte;
+      for (let bit = 0; bit < 8; bit++) crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
+    }
+    const id = encoder.encode(name);
+    // Version 2.0, no flags, stored, 1980-01-01, CRC-32, both sizes, name length, no extra field
+    const fields = new DataView(new ArrayBuffer(26));
+    fields.setUint16(0, 20, true);
+    fields.setUint16(8, 0x21, true);
+    fields.setUint32(10, ~crc >>> 0, true);
+    fields.setUint32(14, bytes.length, true);
+    fields.setUint32(18, bytes.length, true);
+    fields.setUint16(22, id.length, true);
+    parts.push(new Uint8Array([0x50, 0x4b, 3, 4]), fields.buffer, id, bytes);
+    const place = new DataView(new ArrayBuffer(14));
+    place.setUint32(10, offset, true);
+    directory.push(new Uint8Array([0x50, 0x4b, 1, 2, 20, 0]), fields.buffer, place.buffer, id);
+    offset += 30 + id.length + bytes.length;
+  }
+  const end = new DataView(new ArrayBuffer(22));
+  end.setUint32(0, 0x06054b50, true);
+  end.setUint16(8, files.length, true);
+  end.setUint16(10, files.length, true);
+  end.setUint32(12, directory.reduce((n, part) => n + part.byteLength, 0), true);
+  end.setUint32(16, offset, true);
+  return new Blob([...parts, ...directory, end.buffer]);
+}
+
 // ── Editor Line-Number Gutter & Click-to-Jump Diagnostics ────────────────────
 
 let lastGutterLineCount = -1;
@@ -5174,8 +5208,11 @@ async function boot() {
       setStatus("⚠ No SPIR-V: the source has errors");
       return;
     }
-    for (const { stage, bytes } of stages) downloadBinary(bytes, `flint_shader.${stage}.spv`, "application/octet-stream");
-    exportNote(stages.map(({ stage }) => `flint_shader.${stage}.spv`).join(" + "), { byteLength: stages.reduce((n, x) => n + x.bytes.length, 0) }, " · complete SPIR-V 1.5");
+    const files = stages.map(({ stage, bytes }) => ({ name: `flint_shader.${stage}.spv`, bytes }));
+    const names = files.map((file) => file.name).join(" + "), size = files.reduce((n, file) => n + file.bytes.length, 0);
+    if (files.length === 1) downloadBinary(files[0].bytes, names);
+    else downloadBinary(zipFiles(files), "flint_shader_spirv.zip", "application/zip");
+    exportNote(files.length === 1 ? names : `flint_shader_spirv.zip (${names})`, { byteLength: size }, " · complete SPIR-V 1.5");
   };
   document.getElementById("btn-dl-mojo").onclick = () => {
     downloadText(editor.value, "flint_shader.mojo");
