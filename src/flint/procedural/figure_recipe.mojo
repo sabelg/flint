@@ -1359,6 +1359,15 @@ struct _Builder(Movable):
             rings.append(ring)
         for i in range(len(rings)):
             rings[i].chain = Float32(i) / Float32(max(1, len(rings) - 1))
+        # A strap up the body follows its joints by height. A chain that runs down or forward, such as ankle to
+        # toe, has no useful height, so there each ring follows the nearest bone.
+        var bones = self.chain(block)
+        var rising = True
+        for i in range(1, len(bones)):
+            rising = rising and self.recipe.joints[bones[i]].position.y > self.recipe.joints[bones[i - 1]].position.y
+        if not rising:
+            for i in range(len(rings)):
+                rings[i].chain = self.along_bones(bones, rings[i].center)
         _orient(rings, self.recipe.vector(block.text("up")) if block.has("up") else Vec3(0, 0, 1), closed)
         var part = _Part()
         var sides = self.count(block, "sides", 14, 3, 256)
@@ -1366,7 +1375,24 @@ struct _Builder(Movable):
             _loft(part, rings, sides, True)
         else:
             _loft(part, _round_ends(rings, self.option(block, "cap", 0.8)), sides)
-        self.finish(part, block, self.chain(block), len(self.chain(block)) > 1)
+        self.finish(part, block, bones, len(bones) > 1 and rising)
+
+    def along_bones(self, chain: List[Int], p: Vec3) -> Float32:
+        """Where a point lies along a chain of joints: 0 at the first, 1 at the second. The ends reach past the chain."""
+        var best = Float32(1e30)
+        var out = Float32(0)
+        var last = len(chain) - 1
+        for i in range(last):
+            var a = self.recipe.joints[chain[i]].position
+            var bone = self.recipe.joints[chain[i + 1]].position - a
+            var t = (p - a).dot(bone) / max(bone.dot(bone), Float32(1e-9))
+            t = t if i == 0 else max(t, Float32(0))
+            t = t if i == last - 1 else min(t, Float32(1))
+            var gap = (p - a - bone * t).length()
+            if gap < best:
+                best = gap
+                out = Float32(i) + t
+        return out
 
     def base(self, block: FigureBlock) raises -> Vec3:
         return self.recipe.color(block.text("color")).linear() if block.has("color") else FigureColor().linear()
@@ -1746,12 +1772,20 @@ struct _Builder(Movable):
             channel.path = 1
             channels.append(channel^)
         comptime STEPS = 5
-        # Let it settle first. A looping clip also runs once, so that its end meets its start.
+        # Let it settle first. A looping clip then runs until its laps repeat.
         for _ in range(240):
             _set_bodies(chain, roots[0], turns[0], bodies[0], bodies[0], 0)
             chain.step(1.0 / 120.0, roots[0], turns[0], wind)
-        for lap in range(2 if loops else 1):
-            var keep = lap == (1 if loops else 0)
+        # Gusts keep their usual pace, but a loop needs a whole number of them.
+        var slow = Float32(9)
+        var quick = Float32(23)
+        if loops:
+            slow = _TAU * max(Float32(1), Float32(Int(slow * seconds / _TAU + 0.5))) / seconds
+            quick = _TAU * max(Float32(1), Float32(Int(quick * seconds / _TAU + 0.5))) / seconds
+        var laps = 6 if loops else 1
+        var last = List[Quat]()
+        var before = List[Quat]()
+        for lap in range(laps):
             for f in range(len(times)):
                 if f > 0:
                     for k in range(1, STEPS + 1):
@@ -1759,23 +1793,37 @@ struct _Builder(Movable):
                         var root = roots[f - 1] + (roots[f] - roots[f - 1]) * t
                         var turn = turns[f - 1].slerp(turns[f], t)
                         _set_bodies(chain, root, turn, bodies[f - 1], bodies[f], t)
-                        var gust = 1 + 0.35 * sin(9 * (times[f - 1] + (times[f] - times[f - 1]) * t)) + 0.2 * sin(23 * times[f])
+                        var now = times[f - 1] + (times[f] - times[f - 1]) * t
+                        var gust = 1 + 0.35 * sin(slow * now) + 0.2 * sin(quick * now)
                         chain.step((times[f] - times[f - 1]) / STEPS, root, turn, wind * gust)
-                if not keep:
+                if lap < laps - 2:
                     continue
                 var above = turns[f]
                 for i in range(n):
                     var now = chain.world_link_rot(i)
                     var q = above.inverse().multiply(now).normalized()
                     above = now
-                    var have = len(channels[i].values)
-                    if have >= 4 and q.x * channels[i].values[have - 4] + q.y * channels[i].values[have - 3] + q.z * channels[i].values[have - 2] + q.w * channels[i].values[have - 1] < 0:
-                        q = Quat(-q.x, -q.y, -q.z, -q.w)
-                    channels[i].times.append(times[f])
-                    channels[i].values.append(q.x)
-                    channels[i].values.append(q.y)
-                    channels[i].values.append(q.z)
-                    channels[i].values.append(q.w)
+                    if lap == laps - 1:
+                        last.append(q)
+                    else:
+                        before.append(q)
+        # The last lap starts where the one before it ended. Fading from the last into the one before
+        # therefore brings the clip back to exactly its first pose.
+        for f in range(len(times)):
+            var part = Float32(f) / Float32(max(1, len(times) - 1))
+            var fade = part * part * (3 - 2 * part)
+            for i in range(n):
+                var q = last[f * n + i]
+                if loops:
+                    q = q.slerp(before[f * n + i], fade).normalized()
+                var have = len(channels[i].values)
+                if have >= 4 and q.x * channels[i].values[have - 4] + q.y * channels[i].values[have - 3] + q.z * channels[i].values[have - 2] + q.w * channels[i].values[have - 1] < 0:
+                    q = Quat(-q.x, -q.y, -q.z, -q.w)
+                channels[i].times.append(times[f])
+                channels[i].values.append(q.x)
+                channels[i].values.append(q.y)
+                channels[i].values.append(q.z)
+                channels[i].values.append(q.w)
         for channel in channels:
             for v in channel.values:
                 if not isfinite(v):

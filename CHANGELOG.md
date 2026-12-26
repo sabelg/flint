@@ -24,6 +24,8 @@ Short hashes point at the commits.
   is Tavi, a storm kite dancer, in `examples/figure/tavi.flfig`.
 - **Characters:** Vesna, a comet duelist in `examples/figure/vesna.flfig`, struts down a runway that moves at the
   speed of her feet. The figure viewer reads that speed from `pace` in the page settings.
+- **Characters:** looping clips with `spring` rows now end exactly where they began, and a `tube` along a chain
+  that runs down or forward, such as ankle to toe, follows its last joint fully.
 - **Examples:** `examples/flint_place` turns open map data into a town you can cycle, walk, drive and fly
   through in the browser (Mojo WebAssembly physics, hand-written WebGPU). The first town is Aspen; the
   `flint-place` skill explains how to build another.

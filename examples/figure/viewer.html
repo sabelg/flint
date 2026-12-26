@@ -168,8 +168,10 @@ async function start() {
   views.append(...PAGE.clips.map(([text, clip]) => button(text, "clip", clip)), document.createElement("i"), button("Anime", "look", "anime"), button("Clay", "look", "clay"));
   if (PAGE.faces.length) { faces.hidden = false; faces.append(...PAGE.faces.map(name => button(name, "face", name))); }
   const pressed = () => { for (const kind of ["clip", "look", "face"]) document.querySelectorAll(`[data-${kind}]`).forEach(b => b.setAttribute("aria-pressed", b.dataset[kind] === state[kind])); };
-  // How far the runway has moved, in step with the held poses.
-  let walked = 0; const pace = () => (PAGE.pace && PAGE.pace[state.clip] || 0) * (state.look === "anime" ? Math.floor(state.time * 12 + 1e-6) / 12 : state.time);
+  // The anime look holds each pose for a twelfth of a second, as hand-drawn animation does. A page can turn that off for a smooth walk.
+  const held12 = () => state.look === "anime" && PAGE.hold !== false ? Math.floor(state.time * 12 + 1e-6) / 12 : state.time;
+  // How far the runway has moved, in step with the poses.
+  let walked = 0; const pace = () => (PAGE.pace && PAGE.pace[state.clip] || 0) * held12();
   const go = (clip, soft) => { walked = (walked + pace()) % 1.2; state.clip = clip; state.time = 0; state.play = true; state.blend = soft ? 1 : 0; pressed(); };
   document.querySelectorAll("[data-clip]").forEach(b => b.onclick = () => { if (PAGE.shots[b.dataset.clip]) { state.free = false; state.face = ""; } go(b.dataset.clip, !PAGE.shots[b.dataset.clip]); });
   document.querySelectorAll("[data-look]").forEach(b => b.onclick = () => { state.look = state.look === b.dataset.look ? "" : b.dataset.look; pressed(); });
@@ -198,8 +200,7 @@ async function start() {
   }
   function pose(step) {
     const local = nodes.map(n => ({ t: n.translation || [0, 0, 0], r: n.rotation || [0, 0, 0, 1], s: n.scale || [1, 1, 1] }));
-    // The anime look holds each pose for a twelfth of a second, as hand-drawn animation does.
-    const now = state.look === "anime" ? Math.floor(state.time * 12 + 1e-6) / 12 : state.time;
+    const now = held12();
     if (clips[state.clip]) sample(clips[state.clip], now, local, !PAGE.next[state.clip]);
     if (state.face) sample(clips["Face " + state.face], 0, local, true);
     if (state.blend > 0 && held) { state.blend = Math.max(0, state.blend - step / .3); const f = state.blend * state.blend * (3 - 2 * state.blend); local.forEach((n, i) => { const o = held[i]; n.t = n.t.map((v, c) => v + (o.t[c] - v) * f); n.r = slerp(n.r, o.r, f); n.s = n.s.map((v, c) => v + (o.s[c] - v) * f); }); }

@@ -318,9 +318,32 @@ def test_vesna() raises:
     var data = read_bytes("examples/figure/vesna.flfig")
     var figure = build_figure_source(String(from_utf8_lossy=data))
     assert_true(figure.report.ok(), figure.report.to_json())
+    # The tip of the boot follows the toe joint alone, although the chain from ankle to toe runs downhill.
+    ref boot = figure.model.meshes[_find(figure, "Foot.L")]
+    var tip = 0
+    for i in range(boot.vertex_count()):
+        tip = i if boot.positions[3 * i + 2] > boot.positions[3 * tip + 2] else tip
+    var strongest = Float32(0)
+    for k in range(4):
+        strongest = max(strongest, boot.weights[4 * tip + k])
+    assert_true(strongest > 0.99, "the toes do not bend")
     for clip in range(2):
         for low in figure_clip_ground(figure.model, clip):
             assert_true(abs(low) < 0.01, "Vesna's feet leave the ground")
+    # Simulated hair and cloth must end a loop in the pose they began it with, or the clip jumps each time round.
+    for clip in range(2):
+        for channel in figure.model.animations[clip].channels:
+            var width = 4 if channel.path == 1 else 3
+            var n = len(channel.values)
+            var same = Float32(0)
+            var gap = Float32(0)
+            for k in range(width):
+                same += channel.values[k] * channel.values[n - width + k]
+                gap = max(gap, abs(channel.values[k] - channel.values[n - width + k]))
+            if width == 4:
+                assert_true(abs(same) > 0.99999, figure.model.nodes[channel.node].name + " jumps where the loop restarts")
+            else:
+                assert_true(gap < 1e-3, figure.model.nodes[channel.node].name + " jumps where the loop restarts")
     # While a foot carries her it moves back at one speed, the speed in vesna.json, so it does not slide on the runway.
     var toe = -1
     for i in range(len(figure.model.nodes)):
