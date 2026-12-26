@@ -14,6 +14,7 @@ MIT-licensed `juliangarnier/anime` v4 — zero JavaScript/Node deps):
 from std.collections import List
 from std.math import cos, max, min, sin
 
+from flint.app.engine_app import Resource
 from flint.assets.json import JsonDocument
 from flint.assets.json_write import json_quote
 from flint.core.anime import (
@@ -21,7 +22,6 @@ from flint.core.anime import (
     COMP_ADDITIVE,
     COMP_REPLACE,
     MotionPath2D,
-    MotionStudioSession,
     STAGGER_AXIS_BOTH,
     STAGGER_AXIS_X,
     STAGGER_AXIS_Y,
@@ -44,6 +44,23 @@ from flint.studio.studio_app import FlintStudioState
 
 
 comptime _TAU: Float32 = 6.28318530
+
+
+struct MotionStudioSession(Resource, Copyable, Movable):
+    """Live Anime v4 motion timeline state stored as a Flint ECS/Studio `Resource`."""
+
+    comptime RESOURCE_ID: UInt64 = UInt64(0x4D4F5449_4F4E3031)
+
+    var timeline: AnimeTimeline
+    var revision: Int
+
+    def __init__(out self):
+        self.timeline = AnimeTimeline("studio_motion")
+        self.revision = 0
+
+    def __init__(out self, *, copy: Self):
+        self.timeline = copy.timeline.copy()
+        self.revision = copy.revision
 
 
 def _ensure_motion_session(mut studio: FlintStudioState):

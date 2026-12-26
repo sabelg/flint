@@ -7,11 +7,11 @@
 | Metric | Count |
 | --- | ---: |
 | Subpackages (`src/flint/*`) | 34 |
-| Mojo Modules (`.mojo`) | 949 |
-| Documented Modules | 947 / 949 (99.8%) |
-| Public `struct` Types | 2990 |
+| Mojo Modules (`.mojo`) | 950 |
+| Documented Modules | 948 / 950 (99.8%) |
+| Public `struct` Types | 2993 |
 | Public `trait` Interfaces | 28 |
-| Public Top-Level `def` Functions | 6469 |
+| Public Top-Level `def` Functions | 6475 |
 | Public Struct/Trait Methods | 12540 |
 | Public `comptime` Constants | 9536 |
 
@@ -26,7 +26,7 @@
 | [`flint.audio`](#package-flintaudio) | 26 | 100.0% | 151 | 1 | 158 | 540 | `flint.audio` — Flint v5 Real-Time AudioServer, QOA Codec, Disk Streaming, Sound-Design |
 | [`flint.bim`](#package-flintbim) | 5 | 100.0% | 9 | 0 | 18 | 56 | Flint Scan-to-BIM & Local-First BIM MCP Subsystem (`flint.bim`). |
 | [`flint.camera`](#package-flintcamera) | 8 | 100.0% | 17 | 0 | 8 | 34 | Flint v5 Camera Rig Package (`flint.camera`). |
-| [`flint.core`](#package-flintcore) | 31 | 100.0% | 96 | 2 | 435 | 649 | The safety anchor: one fixed-address mapping the log, the crash handler and |
+| [`flint.core`](#package-flintcore) | 31 | 100.0% | 95 | 2 | 435 | 649 | The safety anchor: one fixed-address mapping the log, the crash handler and |
 | [`flint.cycles`](#package-flintcycles) | 4 | 100.0% | 24 | 0 | 33 | 177 | `flint.cycles` — a pure-Mojo live-coding pattern engine in the TidalCycles style. |
 | [`flint.devtools`](#package-flintdevtools) | 15 | 100.0% | 40 | 1 | 87 | 179 | Pure-Mojo 1.2 Agent Client Protocol (ACP v1) client & JSON-RPC 2.0 session runner (`flint.devtools.acp_clie... |
 | [`flint.ecs`](#package-flintecs) | 2 | 100.0% | 16 | 1 | 11 | 29 | `flint.ecs` — Flint v5 Hybrid Archetype + SparseSet ECS v2. |
@@ -41,10 +41,10 @@
 | [`flint.platform`](#package-flintplatform) | 27 | 100.0% | 126 | 2 | 457 | 1424 | Radeon shader assembler and compute command builder. |
 | [`flint.prisma`](#package-flintprisma) | 23 | 100.0% | 31 | 0 | 157 | 18 | Bounded triangle BVH with pre-order skip indices shared by CPU and MAX. |
 | [`flint.procedural`](#package-flintprocedural) | 95 | 100.0% | 416 | 1 | 726 | 524 | Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.proced... |
-| [`flint.render`](#package-flintrender) | 147 | 100.0% | 371 | 3 | 1341 | 1903 | Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`). |
+| [`flint.render`](#package-flintrender) | 148 | 100.0% | 374 | 3 | 1347 | 1903 | Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`). |
 | [`flint.scene`](#package-flintscene) | 5 | 100.0% | 35 | 1 | 18 | 21 | `flint.scene` — Flint v5 Transform Hierarchy, Nested Prefabs & `.flscn`/`.flscnb` Scene Graph. |
 | [`flint.sketch`](#package-flintsketch) | 38 | 100.0% | 43 | 1 | 153 | 63 | `flint.sketch` — High-Level Creative 3D Scene & Sketch API (`Stage3D`, `StageMaterial`, `scatter`, `mat_*`). |
-| [`flint.studio`](#package-flintstudio) | 95 | 98.9% | 237 | 2 | 553 | 740 | Flint v5 Visual Editor (`Flint Studio`): $O(1)$ Async 40-Bit VisBuffer Picking, Analytical 3D Gizmos, |
+| [`flint.studio`](#package-flintstudio) | 95 | 98.9% | 238 | 2 | 553 | 740 | Flint v5 Visual Editor (`Flint Studio`): $O(1)$ Async 40-Bit VisBuffer Picking, Analytical 3D Gizmos, |
 | [`flint.text`](#package-flinttext) | 8 | 100.0% | 30 | 0 | 87 | 145 | Unicode Bidirectional Algorithm (UAX #9) & Arabic Contextual Joining (`flint.text.bidi`). |
 | [`flint.traversal`](#package-flinttraversal) | 3 | 100.0% | 7 | 0 | 2 | 5 | Parkour Traversal Subsystem (`flint.traversal`). |
 | [`flint.ui`](#package-flintui) | 15 | 100.0% | 62 | 0 | 92 | 326 | Flint Engine UI Subpackage (`flint.ui`). Import concrete submodules directly (e.g. `flint.ui.context`, `fli... |
@@ -915,7 +915,7 @@ Virtual Cameras, Priority Blending, Lock-On Framing & Event-Driven Shake (`flint
 
 The safety anchor: one fixed-address mapping the log, the crash handler and
 
-**Stats:** 31 modules (100.0% documented), 96 structs, 2 traits, 435 functions, 649 comptimes.
+**Stats:** 31 modules (100.0% documented), 95 structs, 2 traits, 435 functions, 649 comptimes.
 
 ### `flint.core.anchor` ([`src/flint/core/anchor.mojo`](../src/flint/core/anchor.mojo))
 The safety anchor: one fixed-address mapping the log, the crash handler and
@@ -925,7 +925,7 @@ The safety anchor: one fixed-address mapping the log, the crash handler and
 
 ### `flint.core.anime` ([`src/flint/core/anime.mojo`](../src/flint/core/anime.mojo))
 Clean-Room Pure-Mojo 1.2 Unified Motion, Easing, Stagger, Timeline, FLIP & Path Engine (`flint.core.anime`).
-- **Structs (10):** `SpringSpec` (3m), `EaseSpec` (4m), `StaggerConfig`, `AnimeTrack` (2m), `AnimeTimeline` (5m), `FlipRect`, `FlipLayoutAnimator` (3m), `InertiaDraggable` (3m), `MotionPath2D` (1m), `MotionStudioSession`
+- **Structs (9):** `SpringSpec` (3m), `EaseSpec` (4m), `StaggerConfig`, `AnimeTrack` (2m), `AnimeTimeline` (5m), `FlipRect`, `FlipLayoutAnimator` (3m), `InertiaDraggable` (3m), `MotionPath2D` (1m)
 - **Functions (10):** `EASE_FAM_OUT_DEFAULT`, `eval_cubic_bezier`, `eval_ease`, `parse_ease`, `ease_preset_names`, `compute_stagger`, `resample_polyline`, `morph_polyline`, `slice_drawable_path`, `render_ease_svg`
 - **Comptimes (28):** `EASE_FAM_LINEAR`, `EASE_FAM_QUAD`, `EASE_FAM_CUBIC`, `EASE_FAM_QUART`, `EASE_FAM_QUINT`, `EASE_FAM_SINE`, `EASE_FAM_EXPO`, `EASE_FAM_CIRC`, `EASE_FAM_BACK`, `EASE_FAM_ELASTIC`, `EASE_FAM_BOUNCE`, `EASE_FAM_BEZIER`, `EASE_FAM_SPRING`, `EASE_FAM_STEPS`, `EASE_FAM_IRREGULAR`, `EASE_DIR_IN`, `EASE_DIR_OUT`, `EASE_DIR_IN_OUT`, `EASE_DIR_OUT_IN`, `STAGGER_FROM_FIRST`, `STAGGER_FROM_LAST`, `STAGGER_FROM_CENTER`, `STAGGER_FROM_INDEX`, `STAGGER_AXIS_BOTH`, `STAGGER_AXIS_X`, `STAGGER_AXIS_Y`, `COMP_REPLACE`, `COMP_ADDITIVE`
 
@@ -3407,7 +3407,7 @@ Cached Deterministic Non-Destructive World-Recipe PCG DAG (`flint.procedural.wor
 
 Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`).
 
-**Stats:** 147 modules (100.0% documented), 371 structs, 3 traits, 1341 functions, 1903 comptimes.
+**Stats:** 148 modules (100.0% documented), 374 structs, 3 traits, 1347 functions, 1903 comptimes.
 
 ### `flint.render.aaa_2dgs` ([`src/flint/render/aaa_2dgs.mojo`](../src/flint/render/aaa_2dgs.mojo))
 Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`).
@@ -3759,10 +3759,15 @@ Flint v5 Material Graph, 128-Byte Bindless `MaterialAsset`, OBB Decals, Terrain 
 Headless orthographic model review from the transforms and materials in a GLB.
 - **Functions (3):** `render_model_contact_sheet`, `render_model_material_preview`, `render_part_views`
 
+### `flint.render.mojo_shader_bundle` ([`src/flint/render/mojo_shader_bundle.mojo`](../src/flint/render/mojo_shader_bundle.mojo))
+Flint Pure-Mojo 1.3 Cross-Target Shader Bundle & SPIR-V Parity Verifier (`flint.render.mojo_shader_bundle`).
+- **Structs (1):** `MojoShaderBundleReport`
+- **Functions (5):** `emit_stage_spirv_words`, `verify_wgsl_spirv_cross_target_parity`, `write_spirv_binary_file`, `write_shader_bundle_files`, `format_bundle_parity_json`
+
 ### `flint.render.mojo_to_wgsl` ([`src/flint/render/mojo_to_wgsl.mojo`](../src/flint/render/mojo_to_wgsl.mojo))
 Flint Pure-Mojo to WGSL Optimizing Shader Compiler & Static Safety Validator (`flint.render.mojo_to_wgsl`).
-- **Structs (1):** `MojoWgslCompileResult`
-- **Functions (3):** `compile_mojo_shader_to_wgsl`, `sample_mojo_pbr_raymarch_shader`, `sample_mojo_compute_particle_shader`
+- **Structs (3):** `WgslFieldLayout`, `WgslStructLayout`, `MojoWgslCompileResult`
+- **Functions (4):** `compute_wgsl_struct_layout`, `compile_mojo_shader_to_wgsl`, `sample_mojo_pbr_raymarch_shader`, `sample_mojo_compute_particle_shader`
 
 ### `flint.render.multiview_fit` ([`src/flint/render/multiview_fit.mojo`](../src/flint/render/multiview_fit.mojo))
 Sparse metric reconstruction from calibrated images with named pixel tracks.
@@ -4415,7 +4420,7 @@ OGC 3D Tiles 1.1, Virtual Mesh & Paged Terrain Streaming Helpers (`flint.sketch.
 
 Flint v5 Visual Editor (`Flint Studio`): $O(1)$ Async 40-Bit VisBuffer Picking, Analytical 3D Gizmos,
 
-**Stats:** 95 modules (98.9% documented), 237 structs, 2 traits, 553 functions, 740 comptimes.
+**Stats:** 95 modules (98.9% documented), 238 structs, 2 traits, 553 functions, 740 comptimes.
 
 ### `flint.studio` ([`src/flint/studio/__init__.mojo`](../src/flint/studio/__init__.mojo))
 Flint v5 Visual Editor (`Flint Studio`): $O(1)$ Async 40-Bit VisBuffer Picking, Analytical 3D Gizmos,
@@ -4653,6 +4658,7 @@ Flint Studio MCP v2 ECS & Scene Domain Handlers (`flint.studio.mcp_ecs`).
 
 ### `flint.studio.mcp_motion` ([`src/flint/studio/mcp_motion.mojo`](../src/flint/studio/mcp_motion.mojo))
 Flint Studio MCP v2 Pure-Mojo Unified Motion Engine Handlers (`flint.studio.mcp_motion`).
+- **Structs (1):** `MotionStudioSession`
 - **Functions (2):** `motion_tools_list_json`, `dispatch_mcp_motion_tool`
 
 ### `flint.studio.mcp_runtime` ([`src/flint/studio/mcp_runtime.mojo`](../src/flint/studio/mcp_runtime.mojo))

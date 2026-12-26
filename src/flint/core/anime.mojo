@@ -17,12 +17,10 @@ MIT-licensed `juliangarnier/anime` v4 — zero JavaScript/Node/C++ deps):
   4. `FlipLayoutAnimator`: before/after `FlipRect` delta transitions honoring reduced/instant motion.
   5. `InertiaDraggable`: bounded 2D drag with rubber-band overscroll, flick velocity decay & snapping.
   6. `MotionPath2D`, `morph_polyline`, `slice_drawable_path` & SVG visualization (`render_ease_svg`).
-  7. `MotionStudioSession(Resource)` persisting active timelines inside Flint Studio ECS.
 """
 from std.collections import Dict, List
 from std.math import abs, atan2, cos, exp, floor, max, min, pow, sin, sqrt
 
-from flint.app.engine_app import Resource
 from flint.core.math import Vec2
 
 
@@ -1067,25 +1065,3 @@ def render_ease_svg(title: String, spec: EaseSpec, width: Int = 480, height: Int
     svg += '  <text x="' + _fmt_f2(pad) + '" y="' + String(h - 14) + '" font-family="monospace" font-size="12" fill="#E5E7EB">' + title + "</text>\n"
     svg += "</svg>\n"
     return svg^
-
-
-# ---------------------------------------------------------------------------
-# 7. Persistent Studio Resource (`MotionStudioSession`)
-# ---------------------------------------------------------------------------
-
-
-struct MotionStudioSession(Resource, Copyable, Movable):
-    """Live Anime v4 motion timeline state stored as a Flint ECS/Studio `Resource`."""
-
-    comptime RESOURCE_ID: UInt64 = UInt64(0x4D4F5449_4F4E3031)
-
-    var timeline: AnimeTimeline
-    var revision: Int
-
-    def __init__(out self):
-        self.timeline = AnimeTimeline("studio_motion")
-        self.revision = 0
-
-    def __init__(out self, *, copy: Self):
-        self.timeline = copy.timeline.copy()
-        self.revision = copy.revision
