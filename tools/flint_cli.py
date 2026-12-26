@@ -1175,6 +1175,10 @@ COMMAND_REGISTRY: Tuple[Dict[str, str], ...] = (
     {"name": "studies", "handler": "native", "category": "Creative & Procedural Tools", "usage": "studies <list|bake|qa|wind-check|export-glsl>", "summary": "Microstructure PBR, SDF sculpt QA & wind Jacobian"},
     {"name": "visualize", "handler": "native", "category": "Creative & Procedural Tools", "usage": "visualize <presets|route|qa|export-html>", "summary": "3D CAD cutaways, QA gate & offline HTML5 explainers"},
     {"name": "cad", "handler": "native", "category": "Creative & Procedural Tools", "usage": "cad <presets|measure|validate|boolean|export-step|v6|mcp>", "summary": "Exact B-Rep solids, v6 NURBS/GCS/AP242/GPU CLI, MCP server & STEP export"},
+    {"name": "scan", "handler": "native", "category": "Creative & Procedural Tools", "usage": "scan <demos|inspect|reconstruct>", "summary": "Pure-Mojo Scan-to-CAD Drone Harness (PLY/PCD/GLB -> B-Rep/STEP/DXF)"},
+    {"name": "arch", "handler": "native", "category": "Creative & Procedural Tools", "usage": "arch <zoning|program|axon|bom|verify>", "summary": "Pure-Mojo Architectural Suite (3D zoning, space programming, HLR axon & CSI BOM)"},
+    {"name": "char", "handler": "native", "category": "Creative & Procedural Tools", "usage": "char <groom-presets|groom-bind|wardrobe-demo|fit-capsules|audit-glb>", "summary": "Pure-Mojo Character Groom (.cbhair/.cbbind), Wardrobe Conforming & GLB Conformance Guard"},
+    {"name": "motion", "handler": "native", "category": "Creative & Procedural Tools", "usage": "motion <eases|spring|stagger|timeline|morph>", "summary": "Pure-Mojo Anime v4 Motion Engine (easings, perceptual springs, 2D staggers, additive timelines & morphs)"},
     {"name": "dxf", "handler": "native", "category": "Creative & Procedural Tools", "usage": "dxf <inspect|export|diff|extrude|viewer|ortho>", "summary": "ASCII DXF inspect/diff, B-Rep extrude, orthographic projection & CAD HTML viewer"},
     {"name": "unrender", "handler": "native", "category": "Creative & Procedural Tools", "usage": "unrender <camera|multiview|reconstruct|residuals|walk-clearance|fit|certify> [options]", "summary": "Inverse-rendering camera VP solver, residuals, walk-clearance, PBR fit & asset certification"},
     {"name": "rig", "handler": "native", "category": "Creative & Procedural Tools", "usage": "rig <spec|eval|inertia|contact-sheet>", "summary": "Rig-Pipe DSL, SDLS/FABRIK IK, inertia & contact sheet"},
@@ -5764,6 +5768,79 @@ def _cmd_cad(argv: Sequence[str]) -> int:
     )
 
 
+def _cmd_scan(argv: Sequence[str]) -> int:
+    """Pure-Mojo Scan-to-CAD Drone Harness CLI (`demos`, `inspect`, `reconstruct`)."""
+    return _run_mojo_tool(
+        argv,
+        name="scan",
+        description="Pure-Mojo Scan-to-CAD Drone Harness: PLY/PCD/GLB point-cloud inspection, fitting & STEP/GLB/DXF export.",
+        actions=("demos", "inspect", "reconstruct"),
+        tool_src_name="scan_tool.mojo",
+        bin_name="flint-scan",
+        dep_sources=(
+            ROOT / "src" / "flint" / "assets" / "point_cloud.mojo",
+            ROOT / "src" / "flint" / "procedural" / "scan_cad.mojo",
+            ROOT / "src" / "flint" / "procedural" / "brep.mojo",
+            ROOT / "src" / "flint" / "procedural" / "brep_assembly.mojo",
+            ROOT / "src" / "flint" / "procedural" / "step_export.mojo",
+            ROOT / "src" / "flint" / "procedural" / "dxf.mojo",
+        ),
+    )
+
+
+def _cmd_arch(argv: Sequence[str]) -> int:
+    """Pure-Mojo Architectural Studio CLI (`zoning`, `program`, `axon`, `bom`, `verify`)."""
+    return _run_mojo_tool(
+        argv,
+        name="arch",
+        description="Pure-Mojo Architectural Suite: 3D zoning envelopes, workplace space programming, HLR axon thinline sheets, 1:1 CSI BOM & code checks.",
+        actions=("zoning", "program", "axon", "bom", "verify"),
+        tool_src_name="arch_tool.mojo",
+        bin_name="flint-arch",
+        dep_sources=(
+            ROOT / "src" / "flint" / "procedural" / "arch_studio.mojo",
+            ROOT / "src" / "flint" / "procedural" / "floorplan.mojo",
+            ROOT / "src" / "flint" / "procedural" / "brep.mojo",
+            ROOT / "src" / "flint" / "procedural" / "brep_assembly.mojo",
+            ROOT / "src" / "flint" / "procedural" / "step_export.mojo",
+            ROOT / "src" / "flint" / "procedural" / "dxf.mojo",
+        ),
+    )
+
+
+def _cmd_char(argv: Sequence[str]) -> int:
+    """Pure-Mojo Character Groom, Wardrobe & GLB Conformance CLI."""
+    return _run_mojo_tool(
+        argv,
+        name="char",
+        description="Pure-Mojo Character Studio: .cbhair/.cbbind canonical grooms, Cosserat hair physics, wardrobe conforming, body culling, bone capsules & GLB conformance guard.",
+        actions=("groom-presets", "groom-bind", "wardrobe-demo", "fit-capsules", "audit-glb"),
+        tool_src_name="char_tool.mojo",
+        bin_name="flint-char",
+        dep_sources=(
+            ROOT / "src" / "flint" / "anim" / "groom_v5.mojo",
+            ROOT / "src" / "flint" / "anim" / "wardrobe_fit.mojo",
+            ROOT / "src" / "flint" / "physics" / "bvh.mojo",
+            ROOT / "src" / "flint" / "assets" / "glb_writer.mojo",
+        ),
+    )
+
+
+def _cmd_motion(argv: Sequence[str]) -> int:
+    """Pure-Mojo Anime v4 Unified Motion Engine CLI."""
+    return _run_mojo_tool(
+        argv,
+        name="motion",
+        description="Pure-Mojo Unified Motion Engine: full easings, cubic-bezier, perceptual springs, 1D/2D grid staggers, additive timelines & polyline morphing.",
+        actions=("eases", "spring", "stagger", "timeline", "morph"),
+        tool_src_name="motion_tool.mojo",
+        bin_name="flint-motion",
+        dep_sources=(
+            ROOT / "src" / "flint" / "core" / "anime.mojo",
+        ),
+    )
+
+
 def _cmd_rig(argv: Sequence[str]) -> int:
     """Pure-Mojo headless rigging, kinematics, exact inertia & 8-frame contact-sheet CLI."""
     return _run_mojo_tool(
@@ -8243,6 +8320,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _cmd_visualize(rest)
         if sub == "cad":
             return _cmd_cad(rest)
+        if sub == "scan":
+            return _cmd_scan(rest)
+        if sub == "arch":
+            return _cmd_arch(rest)
+        if sub == "char":
+            return _cmd_char(rest)
+        if sub == "motion":
+            return _cmd_motion(rest)
         if sub == "rig":
             return _cmd_rig(rest)
         if sub == "game":
