@@ -18,6 +18,10 @@ Short hashes point at the commits.
 - **Characters:** `flint figure` builds a rigged, animated GLB from a `.flfig` text recipe: body and limb
   cross-sections, typed hair strands, clothing shells, joints and clips. Review sheets need no GPU. The first
   character is `examples/figure/wren.flfig`; the `flint-figure` skill explains the workflow.
+- **Characters:** recipes can hold expressions, cloth sheets, camera shots and choreography. `spring` rows run
+  hair, sashes and ribbons through Flint's spring solver, `aim` keeps ropes and kite lines attached, and
+  `flint figure faces` and `film` show the result. `--look anime` draws flat tones with ink lines. The example
+  is Tavi, a storm kite dancer, in `examples/figure/tavi.flfig`.
 - **Examples:** `examples/flint_place` turns open map data into a town you can cycle, walk, drive and fly
   through in the browser (Mojo WebAssembly physics, hand-written WebGPU). The first town is Aspen; the
   `flint-place` skill explains how to build another.

@@ -2,8 +2,8 @@
 <html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Wren, a character written as tables</title>
-<meta name="claude:search" content="An interactive 3D character viewer. Wren is a stylised lamplighter in a yellow coat, teal scarf and boots, carrying a glowing lantern. Drag to turn her, zoom in on her face, switch between walking, idling and standing, or view her with anime shading and ink lines or as plain clay. She was modelled in code from tables of numbers with Flint.">
+<title>@@TITLE@@</title>
+<meta name="claude:search" content="@@SEARCH@@">
 <style>
 :root{color-scheme:dark}
 *{box-sizing:border-box}
@@ -13,22 +13,27 @@ canvas:active{cursor:grabbing}
 header{position:fixed;left:max(20px,env(safe-area-inset-left));top:max(18px,env(safe-area-inset-top));max-width:min(19rem,34vw);pointer-events:none}
 @media(max-width:620px){header{max-width:none;right:20px}}
 h1{font:600 1.5rem/1.1 Georgia,serif;margin:0 0 .35rem}
-p{margin:0;color:#c3c9c9;font-size:.92rem}
-nav{position:fixed;left:50%;bottom:max(18px,env(safe-area-inset-bottom));transform:translateX(-50%);display:flex;gap:6px;padding:6px;border-radius:12px;background:#11171cd9}
+p{margin:0;color:#d5d9d9;font-size:.94rem}
+.sky p{transition:opacity .4s}.film header p{opacity:0}
+.sky header{color:#fff;text-shadow:0 1px 10px #262a5ccc}.sky p{color:#fff}
+#bar{position:fixed;inset:auto 0 max(16px,env(safe-area-inset-bottom));display:grid;justify-items:center;gap:8px;padding:0 10px;pointer-events:none}
+nav{display:flex;flex-wrap:wrap;justify-content:center;gap:4px;padding:5px;border-radius:12px;background:#11171ce0;pointer-events:auto}
+nav[hidden]{display:none}
 nav i{width:1px;background:#4a565e;margin:8px 2px}
-button{min-height:44px;padding:0 clamp(.55rem,2.6vw,1rem);border:0;border-radius:8px;background:none;color:inherit;font:inherit;cursor:pointer}
+button{min-height:44px;padding:0 clamp(.5rem,2.4vw,1rem);border:0;border-radius:8px;background:none;color:inherit;font:inherit;cursor:pointer}
 button[aria-pressed=true]{background:#e2ab45;color:#1d1a12}
 button:focus-visible,canvas:focus-visible{outline:2px solid #9fd8d2}
+@media(max-width:430px){nav{gap:1px;padding:4px}button{padding:0 .42rem;font-size:.94rem}}
 #note{position:fixed;inset:0;display:grid;place-items:center;text-align:center;padding:2rem}
 #note[hidden]{display:none}
 </style>
-<canvas id="view" tabindex="0" aria-label="Wren, a lamplighter in a yellow coat. Drag or use the arrow keys to turn her."></canvas>
-<header><h1>Wren</h1><p>A lamplighter written as tables of numbers in Flint. Drag to turn her, scroll or pinch to come closer.</p></header>
-<nav aria-label="View"><button data-clip="Walk">Walk</button><button data-clip="Idle">Idle</button><button data-clip="">Stand</button><i></i><button data-look="anime">Anime</button><button data-look="clay">Clay</button></nav>
-<div id="note" role="status">Loading Wren</div>
+<canvas id="view" tabindex="0" aria-label="@@LABEL@@"></canvas>
+<header><h1>@@NAME@@</h1><p>@@TEXT@@</p></header>
+<div id="bar"><nav id="faces" aria-label="Face" hidden></nav><nav id="views" aria-label="View"></nav></div>
+<div id="note" role="status">Loading @@NAME@@</div>
 <script>
 "use strict";
-const MODEL = "@@MODEL@@";
+const MODEL = "@@MODEL@@", PAGE = @@PAGE@@;
 const canvas = document.getElementById("view"), note = document.getElementById("note");
 const fail = text => { note.hidden = false; note.textContent = text; };
 
@@ -45,9 +50,9 @@ const slerp = (a, b, t) => { let d = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a
 
 const HEAD = "#version 300 es\nprecision highp float;\n";
 const SKIN = `layout(location=0) in vec3 p; layout(location=1) in vec3 n; layout(location=2) in vec4 c; layout(location=3) in uvec4 j; layout(location=4) in vec4 w;
-uniform mat4 bones[64]; mat4 skin(){ return bones[j.x]*w.x+bones[j.y]*w.y+bones[j.z]*w.z+bones[j.w]*w.w; }\n`;
-const SHADOW = `uniform highp sampler2DShadow shade; uniform mat4 sun;
-float lit(vec3 p){ vec3 q=(sun*vec4(p,1)).xyz*.5+.5; if(any(greaterThan(abs(q-.5),vec3(.5)))) return 1.; float s=0.; for(int y=-1;y<=2;y++) for(int x=-1;x<=2;x++) s+=texture(shade,vec3(q.xy+(vec2(x,y)-.5)*1.3/2048.,q.z-.0016)); return s/16.; }
+uniform highp sampler2D bones; mat4 bone(uint i){ int y=int(i); return mat4(texelFetch(bones,ivec2(0,y),0),texelFetch(bones,ivec2(1,y),0),texelFetch(bones,ivec2(2,y),0),texelFetch(bones,ivec2(3,y),0)); } mat4 skin(){ return bone(j.x)*w.x+bone(j.y)*w.y+bone(j.z)*w.z+bone(j.w)*w.w; }\n`;
+const SHADOW = `uniform highp sampler2DShadow shade; uniform mat4 sun; uniform float bias;
+float lit(vec3 p){ vec3 q=(sun*vec4(p,1)).xyz*.5+.5; if(any(greaterThan(abs(q-.5),vec3(.5)))) return 1.; float s=0.; for(int y=-1;y<=2;y++) for(int x=-1;x<=2;x++) s+=texture(shade,vec3(q.xy+(vec2(x,y)-.5)*1.3/2048.,q.z-bias)); return s/16.; }
 vec3 tone(vec3 v){ v=max(v,0.); v=v*(1.+v*.16)/(1.+v*.62); return mix(12.92*v,1.055*pow(max(v,vec3(1e-5)),vec3(1./2.4))-.055,step(.0031308,v)); }\n`;
 
 function program(gl, vs, fs) {
@@ -91,12 +96,12 @@ async function start() {
     const A = prim.attributes; put(0, A.POSITION); put(1, A.NORMAL); put(2, A.COLOR_0); put(3, A.JOINTS_0, true); put(4, A.WEIGHTS_0);
     const index = read(prim.indices); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer()); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, index.data, gl.STATIC_DRAW);
     const m = json.materials[prim.material] || {}, pbr = m.pbrMetallicRoughness || {}, power = m.extensions?.KHR_materials_emissive_strength?.emissiveStrength ?? 1;
-    parts.push({ fine: /^(brow|white)/.test(m.name || ""), vao, count: index.data.length, type: index.type, color: (pbr.baseColorFactor || [1, 1, 1, 1]).slice(0, 3), rough: pbr.roughnessFactor ?? 1, metal: pbr.metallicFactor ?? 1, glow: (m.emissiveFactor || [0, 0, 0]).map(v => v * power) });
+    parts.push({ fine: /^(brow|white|ink|teeth|mouth|tongue)/.test(m.name || ""), vao, count: index.data.length, type: index.type, color: (pbr.baseColorFactor || [1, 1, 1, 1]).slice(0, 3), rough: pbr.roughnessFactor ?? 1, metal: pbr.metallicFactor ?? 1, glow: (m.emissiveFactor || [0, 0, 0]).map(v => v * power) });
   }
   gl.bindVertexArray(null);
 
   const nodes = json.nodes, parent = nodes.map(() => -1); nodes.forEach((n, i) => (n.children || []).forEach(c => parent[c] = i));
-  const skin = json.skins[0], inverse = read(skin.inverseBindMatrices).data, bones = new Float32Array(64 * 16);
+  const skin = json.skins[0], inverse = read(skin.inverseBindMatrices).data, bones = new Float32Array(skin.joints.length * 16);
   const clips = Object.fromEntries((json.animations || []).map(a => [a.name, { tracks: a.channels.map(c => { const s = a.samplers[c.sampler]; return { node: c.target.node, path: c.target.path, t: read(s.input).data, v: read(s.output).data }; }) }]));
   for (const c of Object.values(clips)) c.length = Math.max(...c.tracks.map(k => k.t[k.t.length - 1]));
 
@@ -110,7 +115,7 @@ async function start() {
     vec3 h=normalize(key+v);
     if(anime>.5){
       // Two flat tones. The shadow is a darker, cooler and richer colour, never grey.
-      float on=min(cut(d-.10),smoothstep(.42,.58,hard)); vec3 deep=pow(a,vec3(1.18))*vec3(.40,.33,.50);
+      float wet=step(rough,.2)*(1.-mt); float on=min(cut(d-.10),max(wet,smoothstep(.42,.58,hard))); vec3 deep=pow(a,vec3(1.18))*vec3(.40,.33,.50);
       vec3 flat_=mix(deep,a*1.12,on); float band=cut(dot(n,h)-mix(.985,.90,mt+step(rough,.5)*(1.-mt)*.35))*on*max(mt,step(rough,.5));
       flat_+=band*(a*.9+.10); flat_+=cut(g-.72)*cut(dot(n,normalize(vec3(-key.x,.3,-key.z)))-.35)*(a*.7+.03);
       flat_=min(flat_+glow*.6,1.); o=vec4(mix(12.92*flat_,1.055*pow(max(flat_,vec3(1e-5)),vec3(1./2.4))-.055,step(.0031308,flat_)),1); return; }
@@ -120,61 +125,113 @@ async function start() {
   const ink = program(gl, SKIN + `uniform mat4 view; uniform vec2 line; out vec3 C; void main(){ mat4 m=skin(); vec4 q=view*(m*vec4(p,1)); vec2 e=(view*vec4(mat3(m)*n,0)).xy; q.xy+=normalize(e+1e-6)*line*q.w; q.z+=.0004*q.w; C=c.rgb; gl_Position=q; }`,
     `in vec3 C; uniform vec3 color,glow; uniform float rough,metal; out vec4 o; void main(){ o=vec4(sqrt(color*C*.035+vec3(.004,.002,.004)),1); }`);
   const depth = program(gl, SKIN + `uniform mat4 sun; void main(){ gl_Position=sun*(skin()*vec4(p,1)); }`, `void main(){}`);
+  const FLAT = "vec3 paint(vec3 c){ return mix(12.92*c,1.055*pow(max(c,vec3(1e-5)),vec3(1./2.4))-.055,step(.0031308,c)); }\n";
   const floor = program(gl, `uniform mat4 view; out vec3 P; void main(){ vec2 q=vec2(gl_VertexID&1,gl_VertexID>>1)*2.-1.; P=vec3(q.x*3.,0,q.y*3.); gl_Position=view*vec4(P,1); }`,
-    SHADOW + `in vec3 P; uniform float dusk; out vec4 o; void main(){ float d=length(P.xz), near=smoothstep(2.4,.2,d); vec3 back=vec3(.0123,.0179,.0242); vec3 g=mix(back,vec3(.115,.128,.142),near); g*=mix(1.,.34,(1.-lit(P))*smoothstep(2.4,1.,d)); o=vec4(mix(12.92*g,1.055*pow(g,vec3(1./2.4))-.055,step(.0031308,g)),1); }`);
+    SHADOW + FLAT + `in vec3 P; uniform float open, burst; out vec4 o; void main(){ float d=length(P.xz);
+      if(open>.5){
+        // A round stone roof in flat colours, with a wind rose let into it.
+        float e=fwidth(d), a=atan(P.x,P.z), rose=abs(cos(a*2.)); float on=smoothstep(.4,.6,lit(P));
+        vec3 c=vec3(.86,.55,.36); c=mix(c,vec3(.90,.24,.16),smoothstep(e,-e,abs(d-1.62)-.045)); c=mix(c,vec3(.95,.74,.50),smoothstep(e,-e,d-(.62+.72*pow(rose,14.)))); c=mix(c,vec3(.42,.20,.22),smoothstep(-e,e,d-2.30));
+        c=mix(c*vec3(.40,.33,.62),c,on);
+        float ring=burst<.7?smoothstep(e,-e,abs(d-(.25+burst*3.6))-.10*(1.-burst/.7)):0.; c=mix(c,vec3(1),ring);
+        if(d>2.42) discard; o=vec4(paint(c),1); return; }
+      float near=smoothstep(2.4,.2,d); vec3 g=mix(vec3(.0123,.0179,.0242),vec3(.115,.128,.142),near); g*=mix(1.,.34,(1.-lit(P))*smoothstep(2.4,1.,d)); o=vec4(paint(g),1); }`);
+  // A stormy evening in flat bands of cloud, drawn along the view ray so that it turns with the camera.
+  const sky = program(gl, `out vec2 Q; void main(){ Q=vec2(gl_VertexID&1,gl_VertexID>>1)*2.-1.; gl_Position=vec4(Q,.9999,1); }`,
+    FLAT + `in vec2 Q; uniform vec3 ax,ay,az; uniform float time, under; out vec4 o;
+    float wave(float a,float s,float k){ return .5*sin(a*s+k)+.3*sin(a*s*2.+k*1.7)+.2*sin(a*s*5.+k*.6); }
+    void main(){ vec3 r=normalize(ax*Q.x+ay*(Q.y-under)-az); float a=atan(r.x,r.z), h=r.y;
+      vec3 c=mix(vec3(1.,.50,.27),vec3(.60,.33,.52),smoothstep(-.12,.10,h)); c=mix(c,vec3(.17,.16,.42),smoothstep(.06,.42,h));
+      for(int i=0;i<4;i++){ float f=float(i), y=.30-.115*f+.035*wave(a,2.+f,f*2.1+time*(.03+.02*f)); float e=fwidth(h)*1.5; float body=smoothstep(-e,e,y-h);
+        vec3 tint=mix(vec3(.23,.21,.50),vec3(.98,.48,.33),f/3.); float rim=body*smoothstep(e,-e,(y-h)-.010); c=mix(c,tint,body*.55); c=mix(c,tint*1.35+.06,rim); }
+      o=vec4(paint(min(c,1.)),1); }`);
 
   const map = gl.createTexture(), target = gl.createFramebuffer();
   gl.bindTexture(gl.TEXTURE_2D, map); gl.texStorage2D(gl.TEXTURE_2D, 1, gl.DEPTH_COMPONENT24, 2048, 2048);
   for (const [k, v] of [[gl.TEXTURE_COMPARE_MODE, gl.COMPARE_REF_TO_TEXTURE], [gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
   gl.bindFramebuffer(gl.FRAMEBUFFER, target); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, map, 0); gl.drawBuffers([gl.NONE]); gl.readBuffer(gl.NONE);
-  const key = unit([-.43, .72, .55]), sun = mul(box(1.25, .1, 6), look([key[0] * 3, key[1] * 3 + .8, key[2] * 3], [0, .8, 0]));
+  const key = unit([-.43, .72, .55]), S = PAGE.light, sun = mul(box(S.size, .1, S.size * 2 + 3.5), look([key[0] * (S.size + 1.75), key[1] * (S.size + 1.75) + S.height, key[2] * (S.size + 1.75)], [0, S.height, 0])), bias = .0016 * Math.pow(S.size / 1.25, .5);
+  const poseMap = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, poseMap); gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, 4, skin.joints.length);
+  for (const k of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, k, gl.NEAREST);
 
-  const still = matchMedia("(prefers-reduced-motion: reduce)").matches, state = { yaw: -.45, pitch: .07, near: 0, clip: still ? "" : "Walk", look: "anime", time: 0 };
-  const pressed = () => { document.querySelectorAll("[data-clip]").forEach(b => b.setAttribute("aria-pressed", b.dataset.clip === state.clip)); document.querySelectorAll("[data-look]").forEach(b => b.setAttribute("aria-pressed", b.dataset.look === state.look)); };
-  document.querySelectorAll("[data-clip]").forEach(b => b.onclick = () => { state.clip = b.dataset.clip; state.time = 0; pressed(); });
-  document.querySelectorAll("[data-look]").forEach(b => b.onclick = () => { state.look = state.look === b.dataset.look ? "" : b.dataset.look; pressed(); }); pressed();
+  const still = matchMedia("(prefers-reduced-motion: reduce)").matches, state = { yaw: PAGE.yaw, pitch: PAGE.pitch, near: 0, clip: still ? PAGE.still : PAGE.first, face: "", look: "anime", time: 0, play: !still, free: false, blend: 0 };
+  document.documentElement.classList.toggle("sky", !!PAGE.sky);
+  const button = (text, kind, value) => { const b = document.createElement("button"); b.textContent = text; b.dataset[kind] = value; return b; };
+  const bar = document.getElementById("bar"), views = document.getElementById("views"), faces = document.getElementById("faces");
+  views.append(...PAGE.clips.map(([text, clip]) => button(text, "clip", clip)), document.createElement("i"), button("Anime", "look", "anime"), button("Clay", "look", "clay"));
+  if (PAGE.faces.length) { faces.hidden = false; faces.append(...PAGE.faces.map(name => button(name, "face", name))); }
+  const pressed = () => { for (const kind of ["clip", "look", "face"]) document.querySelectorAll(`[data-${kind}]`).forEach(b => b.setAttribute("aria-pressed", b.dataset[kind] === state[kind])); };
+  const go = (clip, soft) => { state.clip = clip; state.time = 0; state.play = true; state.blend = soft ? 1 : 0; pressed(); };
+  document.querySelectorAll("[data-clip]").forEach(b => b.onclick = () => { if (PAGE.shots[b.dataset.clip]) { state.free = false; state.face = ""; } go(b.dataset.clip, !PAGE.shots[b.dataset.clip]); });
+  document.querySelectorAll("[data-look]").forEach(b => b.onclick = () => { state.look = state.look === b.dataset.look ? "" : b.dataset.look; pressed(); });
+  // A face is easier to see up close, so choosing one also moves the camera in.
+  document.querySelectorAll("[data-face]").forEach(b => b.onclick = () => { state.face = state.face === b.dataset.face ? "" : b.dataset.face; if (state.face) { if (PAGE.shots[state.clip]) go(PAGE.next[state.clip], true); if (!state.free || state.near < .5) Object.assign(state, { free: true, near: .9, yaw: PAGE.faceYaw, pitch: .02 }); } pressed(); });
+  pressed();
   const clamp = (v, a, b) => Math.min(b, Math.max(a, v)), touches = new Map(); let gap = 0;
+  const take = () => { if (!state.free) { state.free = true; if (PAGE.shots[state.clip]) { state.yaw = cam.yaw; state.pitch = clamp(cam.pitch, -.05, 1.2); state.near = cam.span < 1.3 ? .9 : 0; } } };
   canvas.onpointerdown = e => { canvas.setPointerCapture(e.pointerId); touches.set(e.pointerId, [e.clientX, e.clientY]); gap = 0; };
   canvas.onpointerup = canvas.onpointercancel = e => { touches.delete(e.pointerId); gap = 0; };
   canvas.onpointermove = e => {
-    const was = touches.get(e.pointerId); if (!was) return; touches.set(e.pointerId, [e.clientX, e.clientY]);
+    const was = touches.get(e.pointerId); if (!was) return; take(); touches.set(e.pointerId, [e.clientX, e.clientY]);
     if (touches.size === 1) { state.yaw -= (e.clientX - was[0]) * .008; state.pitch = clamp(state.pitch + (e.clientY - was[1]) * .005, -.05, 1.2); }
     else { const [a, b] = [...touches.values()], now = Math.hypot(a[0] - b[0], a[1] - b[1]); if (gap) state.near = clamp(state.near + (now - gap) * .004, 0, 1); gap = now; }
   };
-  canvas.addEventListener("wheel", e => { e.preventDefault(); state.near = clamp(state.near - e.deltaY * .0009, 0, 1); }, { passive: false });
-  canvas.onkeydown = e => { const k = { ArrowLeft: [-.12, 0, 0], ArrowRight: [.12, 0, 0], ArrowUp: [0, .06, 0], ArrowDown: [0, -.06, 0], "+": [0, 0, .08], "=": [0, 0, .08], "-": [0, 0, -.08] }[e.key]; if (!k) return; e.preventDefault(); state.yaw += k[0]; state.pitch = clamp(state.pitch + k[1], -.05, 1.2); state.near = clamp(state.near + k[2], 0, 1); };
+  canvas.addEventListener("wheel", e => { e.preventDefault(); take(); state.near = clamp(state.near - e.deltaY * .0009, 0, 1); }, { passive: false });
+  canvas.onkeydown = e => { const k = { ArrowLeft: [-.12, 0, 0], ArrowRight: [.12, 0, 0], ArrowUp: [0, .06, 0], ArrowDown: [0, -.06, 0], "+": [0, 0, .08], "=": [0, 0, .08], "-": [0, 0, -.08] }[e.key]; if (!k) return; e.preventDefault(); take(); state.yaw += k[0]; state.pitch = clamp(state.pitch + k[1], -.05, 1.2); state.near = clamp(state.near + k[2], 0, 1); };
 
-  function pose() {
-    const local = nodes.map(n => ({ t: n.translation || [0, 0, 0], r: n.rotation || [0, 0, 0, 1], s: n.scale || [1, 1, 1] })), clip = clips[state.clip];
-    if (clip) for (const k of clip.tracks) {
-      // The anime look holds each pose for a twelfth of a second, as hand-drawn animation does.
-      const now = state.look === "anime" ? Math.floor(state.time * 12) / 12 : state.time, t = now % clip.length, w = k.path === "rotation" ? 4 : 3; let i = 0; while (i < k.t.length - 2 && k.t[i + 1] < t) i++;
+  let held = null, cam = { yaw: 0, pitch: 0, height: 1, span: 2, x: 0, z: 0 };
+  function sample(clip, now, local, loops) {
+    for (const k of clip.tracks) {
+      const t = loops ? now % clip.length : Math.min(now, clip.length), w = k.path === "rotation" ? 4 : 3; let i = 0; while (i < k.t.length - 2 && k.t[i + 1] < t) i++;
       const last = Math.min(i + 1, k.t.length - 1), f = last === i ? 0 : clamp((t - k.t[i]) / (k.t[last] - k.t[i]), 0, 1), a = [...k.v.subarray(i * w, i * w + w)], b = [...k.v.subarray(last * w, last * w + w)];
       if (w === 4) local[k.node].r = slerp(a, b, f); else local[k.node][k.path === "scale" ? "s" : "t"] = a.map((v, c) => v + (b[c] - v) * f);
     }
+  }
+  function pose(step) {
+    const local = nodes.map(n => ({ t: n.translation || [0, 0, 0], r: n.rotation || [0, 0, 0, 1], s: n.scale || [1, 1, 1] }));
+    // The anime look holds each pose for a twelfth of a second, as hand-drawn animation does.
+    const now = state.look === "anime" ? Math.floor(state.time * 12 + 1e-6) / 12 : state.time;
+    if (clips[state.clip]) sample(clips[state.clip], now, local, !PAGE.next[state.clip]);
+    if (state.face) sample(clips["Face " + state.face], 0, local, true);
+    if (state.blend > 0 && held) { state.blend = Math.max(0, state.blend - step / .3); const f = state.blend * state.blend * (3 - 2 * state.blend); local.forEach((n, i) => { const o = held[i]; n.t = n.t.map((v, c) => v + (o.t[c] - v) * f); n.r = slerp(n.r, o.r, f); n.s = n.s.map((v, c) => v + (o.s[c] - v) * f); }); }
+    if (state.blend <= 0) held = local;
     const world = [], solve = i => world[i] || (world[i] = parent[i] < 0 ? trs(local[i].t, local[i].r, local[i].s) : mul(solve(parent[i]), trs(local[i].t, local[i].r, local[i].s)));
     skin.joints.forEach((j, i) => bones.set(mul(solve(j), inverse.subarray(i * 16, i * 16 + 16)), i * 16));
+    gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, poseMap); gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 4, skin.joints.length, gl.RGBA, gl.FLOAT, bones); gl.activeTexture(gl.TEXTURE0);
   }
-  const draw = (prog, full, lines) => { gl.uniformMatrix4fv(prog.u("bones"), false, bones); for (const p of parts) { if (lines && p.fine) continue; if (full) { gl.uniform3fv(prog.u("color"), p.color); gl.uniform3fv(prog.u("glow"), p.glow); gl.uniform1f(prog.u("rough"), p.rough); gl.uniform1f(prog.u("metal"), p.metal); } gl.vertexAttrib4f(2, 1, 1, 1, 1); gl.bindVertexArray(p.vao); gl.drawElements(gl.TRIANGLES, p.count, p.type, 0); } gl.bindVertexArray(null); };
+  const draw = (prog, full, lines) => { gl.uniform1i(prog.u("bones"), 1); for (const p of parts) { if (lines && p.fine) continue; if (full) { gl.uniform3fv(prog.u("color"), p.color); gl.uniform3fv(prog.u("glow"), p.glow); gl.uniform1f(prog.u("rough"), p.rough); gl.uniform1f(prog.u("metal"), p.metal); } gl.vertexAttrib4f(2, 1, 1, 1, 1); gl.bindVertexArray(p.vao); gl.drawElements(gl.TRIANGLES, p.count, p.type, 0); } gl.bindVertexArray(null); };
   let before = 0; gl.enable(gl.DEPTH_TEST); gl.clearColor(.114, .141, .169, 1); note.hidden = true;
   requestAnimationFrame(function frame(now) {
     requestAnimationFrame(frame);
-    state.time += Math.min(.05, (now - before) / 1000); before = now; pose();
+    const step = Math.min(.05, (now - before) / 1000); before = now; if (state.play) state.time += step;
+    if (PAGE.next[state.clip] && state.time >= clips[state.clip].length) go(PAGE.next[state.clip], true);
+    pose(step);
     gl.bindFramebuffer(gl.FRAMEBUFFER, target); gl.viewport(0, 0, 2048, 2048); gl.clear(gl.DEPTH_BUFFER_BIT); gl.useProgram(depth.p); gl.uniformMatrix4fv(depth.u("sun"), false, sun); draw(depth, false);
     const dpr = Math.min(devicePixelRatio || 1, 2), w = Math.round(canvas.clientWidth * dpr), h = Math.round(canvas.clientHeight * dpr); if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
     gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, w, h); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-    const ease = state.near * state.near * (3 - 2 * state.near), fov = .5, tall = (2.15 + (.44 - 2.15) * ease) * Math.max(1, .62 * h / w), dist = tall / (2 * Math.tan(fov / 2)), at = [0, .84 + (1.57 - .84) * ease, 0], c = Math.cos(state.pitch);
-    const eye = [Math.sin(state.yaw) * c * dist, at[1] + Math.sin(state.pitch) * dist, Math.cos(state.yaw) * c * dist], view = mul(lens(fov, w / h, .1, 30), look(eye, at));
+    // The camera follows the clip's own shots until someone drags. After the clip it stays on the last one.
+    const rows = PAGE.shots[state.clip] || (!state.free && PAGE.shots[PAGE.first]), F = PAGE.frame, ease = state.near * state.near * (3 - 2 * state.near); let want;
+    if (rows && !state.free) {
+      const t = PAGE.shots[state.clip] ? state.time : 1e9; let i = 0; while (i < rows.length - 2 && rows[i + 1][0] <= t) i++;
+      const a = rows[i], b = rows[i + 1], f = b[0] > a[0] ? clamp((t - a[0]) / (b[0] - a[0]), 0, 1) : 1, m = a.map((v, c) => v + (b[c] - v) * f);
+      want = { yaw: m[1] * Math.PI / 180, pitch: m[2] * Math.PI / 180, height: m[3], span: m[4], x: m[5], z: m[6], fit: 1.06 };
+    } else want = { yaw: state.yaw, pitch: state.pitch, height: F.middle + (F.face - F.middle) * ease, span: F.tall + (F.near - F.tall) * ease, x: (F.x || 0) * ease, z: (F.z || 0) * ease, fit: F.fit };
+    cam = want; document.documentElement.classList.toggle("film", !!PAGE.shots[state.clip] || (!!PAGE.sky && state.free));
+    // Frame her in the part of the window above the buttons.
+    const under = Math.min(.4, (bar.offsetHeight + 24) * dpr / h), fov = .5, tall = want.span * Math.max(1 / (1 - under), want.fit * h / w), dist = tall / (2 * Math.tan(fov / 2)), at = [want.x, want.height, want.z], c = Math.cos(want.pitch);
+    const eye = [at[0] + Math.sin(want.yaw) * c * dist, Math.max(.06, at[1] + Math.sin(want.pitch) * dist), at[2] + Math.cos(want.yaw) * c * dist], camera = look(eye, at), glass = lens(fov, w / h, .1, 60); glass[9] = -under;
+    const view = mul(glass, camera), t2 = Math.tan(fov / 2);
+    if (PAGE.sky) { gl.useProgram(sky.p); gl.uniform3f(sky.u("ax"), camera[0] * t2 * w / h, camera[4] * t2 * w / h, camera[8] * t2 * w / h); gl.uniform3f(sky.u("ay"), camera[1] * t2, camera[5] * t2, camera[9] * t2); gl.uniform3f(sky.u("az"), camera[2], camera[6], camera[10]); gl.uniform1f(sky.u("under"), under); gl.uniform1f(sky.u("time"), still ? 0 : now / 1000); gl.depthMask(false); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4); gl.depthMask(true); }
     gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, map);
-    for (const p of [floor, main]) { gl.useProgram(p.p); gl.uniformMatrix4fv(p.u("view"), false, view); gl.uniformMatrix4fv(p.u("sun"), false, sun); gl.uniform1i(p.u("shade"), 0); }
+    for (const p of [floor, main]) { gl.useProgram(p.p); gl.uniformMatrix4fv(p.u("view"), false, view); gl.uniformMatrix4fv(p.u("sun"), false, sun); gl.uniform1i(p.u("shade"), 0); gl.uniform1f(p.u("bias"), bias); }
     gl.uniform3fv(main.u("eye"), eye); gl.uniform3fv(main.u("key"), key); gl.uniform1f(main.u("clay"), state.look === "clay" ? 1 : 0); gl.uniform1f(main.u("anime"), state.look === "anime" ? 1 : 0); draw(main, true);
     if (state.look === "anime") {
-      const px = (1.1 + 1.5 * ease) * dpr; gl.useProgram(ink.p); gl.uniformMatrix4fv(ink.u("view"), false, view); gl.uniform2f(ink.u("line"), 2 * px / w, 2 * px / h);
+      const px = clamp(3.1 / tall, 1.1, 2.6) * dpr; gl.useProgram(ink.p); gl.uniformMatrix4fv(ink.u("view"), false, view); gl.uniform2f(ink.u("line"), 2 * px / w, 2 * px / h);
       gl.enable(gl.CULL_FACE); gl.cullFace(gl.FRONT); draw(ink, true, true); gl.disable(gl.CULL_FACE);
     }
-    gl.useProgram(floor.p); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    gl.useProgram(floor.p); gl.uniform1f(floor.u("open"), PAGE.sky ? 1 : 0); gl.uniform1f(floor.u("burst"), PAGE.shots[state.clip] && PAGE.burst && state.time >= PAGE.burst ? state.time - PAGE.burst : 9); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   });
 }
-start().catch(e => fail("Wren could not be drawn. " + e.message));
+start().catch(e => fail(PAGE.name + " could not be drawn. " + e.message));
 </script>
 </html>

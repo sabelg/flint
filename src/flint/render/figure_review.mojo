@@ -3,7 +3,7 @@
 `render_figure_sheet` answers "does it look right from every side", `render_figure_view` takes one
 picture, and `render_figure_strip` shows a clip at even times. No GPU or window is used.
 """
-from std.math import cos, floor, isfinite, pi, sin, sqrt, tan
+from std.math import cos, floor, isfinite, pi, pow, sin, sqrt, tan
 from flint.assets.image import encode_png, linear_to_srgb_u8, srgb_u8_to_linear
 from flint.assets.model import NativeModel
 from flint.core.math import Mat4, Vec3
@@ -12,6 +12,9 @@ from flint.render.simd_canvas import SimdCanvas, pack_argb
 comptime _SAMPLES = 2
 comptime _FAR = Float32(1e9)
 comptime _SHADOW_SIZE = 1536
+comptime LOOK_PAINTED = 0
+comptime LOOK_CLAY = 1
+comptime LOOK_ANIME = 2
 
 
 struct FigureView(Copyable, ImplicitlyCopyable, Movable):
@@ -20,12 +23,24 @@ struct FigureView(Copyable, ImplicitlyCopyable, Movable):
     var pitch: Float32
     var low: Float32
     var high: Float32
+    var span: Float32
+    var target: Vec3
 
     def __init__(out self, yaw: Float32, pitch: Float32 = 4, low: Float32 = 0, high: Float32 = 1):
         self.yaw = yaw
         self.pitch = pitch
         self.low = low
         self.high = high
+        self.span = 0
+        self.target = Vec3()
+
+    @staticmethod
+    def shot(yaw: Float32, pitch: Float32, target: Vec3, span: Float32) -> Self:
+        """A fixed camera: it looks at `target` and shows `span` metres from top to bottom."""
+        var view = Self(yaw, pitch)
+        view.span = span
+        view.target = target
+        return view
 
 
 struct _Scene(Movable):
@@ -34,6 +49,7 @@ struct _Scene(Movable):
     var normals: List[Vec3]
     var colors: List[Vec3]
     var finish: List[Vec3]
+    var fine: List[Bool]
     var triangles: List[Int]
     var low: Vec3
     var high: Vec3
@@ -43,6 +59,7 @@ struct _Scene(Movable):
         self.normals = List[Vec3]()
         self.colors = List[Vec3]()
         self.finish = List[Vec3]()
+        self.fine = List[Bool]()
         self.triangles = List[Int]()
         self.low = Vec3(_FAR, _FAR, _FAR)
         self.high = Vec3(-_FAR, -_FAR, -_FAR)
@@ -65,6 +82,8 @@ def _pose(mut model: NativeModel, clip: Int, time: Float32) raises -> _Scene:
     for m in range(len(model.meshes)):
         ref mesh = model.meshes[m]
         var base = len(scene.points)
+        # Eyes and colours named ink... are drawn details already, so they take no line of their own.
+        var fine = (mesh.roughness < 0.2 and mesh.metallic < 0.5) or mesh.material_name.startswith("ink")
         var tint = Vec3(srgb_u8_to_linear(Int((mesh.base_color >> 16) & 255)),
                         srgb_u8_to_linear(Int((mesh.base_color >> 8) & 255)),
                         srgb_u8_to_linear(Int(mesh.base_color & 255)))
@@ -87,6 +106,7 @@ def _pose(mut model: NativeModel, clip: Int, time: Float32) raises -> _Scene:
                 raise Error("the pose moves a vertex of " + mesh.name + " to a point that is not finite")
             scene.points.append(p)
             scene.normals.append(n)
+            scene.fine.append(fine)
             var color = tint
             if len(mesh.colors) == 4 * mesh.vertex_count():
                 color = Vec3(tint.x * Float32(mesh.colors[4 * i]) / 255, tint.y * Float32(mesh.colors[4 * i + 1]) / 255,
@@ -163,7 +183,7 @@ def _toward(yaw: Float32, pitch: Float32) -> Vec3:
     return Vec3(sin(a) * cos(b), sin(b), cos(a) * cos(b))
 
 
-def _draw(mut canvas: SimdCanvas, scene: _Scene, shadow: _Shadow, view: FigureView, left: Int, top: Int, width: Int, height: Int, clay: Bool):
+def _draw(mut canvas: SimdCanvas, scene: _Scene, shadow: _Shadow, view: FigureView, left: Int, top: Int, width: Int, height: Int, look: Int):
     """Draws one cell with a long lens, then shades it from its depth and normals."""
     var w = width * _SAMPLES
     var h = height * _SAMPLES
@@ -171,8 +191,8 @@ def _draw(mut canvas: SimdCanvas, scene: _Scene, shadow: _Shadow, view: FigureVi
     var center = (scene.low + scene.high) * 0.5
     var y0 = scene.low.y + tall * view.low
     var y1 = scene.low.y + tall * view.high
-    var close = view.high - view.low < 0.7
-    var target = Vec3(center.x, (y0 + y1) * 0.5, center.z)
+    var close = view.high - view.low < 0.7 and view.span <= 0
+    var target = Vec3(center.x, (y0 + y1) * 0.5, center.z) if view.span <= 0 else view.target
     if close:
         # Aim at the middle of what is inside the framed band, not of the whole figure.
         var lo = Vec3(_FAR, 0, _FAR)
@@ -187,7 +207,9 @@ def _draw(mut canvas: SimdCanvas, scene: _Scene, shadow: _Shadow, view: FigureVi
     var right = Vec3(0, 1, 0).cross(toward).normalized()
     var up = toward.cross(right)
     var span = (y1 - y0) * (Float32(1.06) if close else Float32(1.12))
-    if not close:
+    if view.span > 0:
+        span = view.span
+    elif not close:
         var side = Float32(0)
         for p in scene.points:
             side = max(side, abs((p - target).dot(right)))
@@ -229,7 +251,7 @@ def _draw(mut canvas: SimdCanvas, scene: _Scene, shadow: _Shadow, view: FigureVi
     var color = List[Vec3](length=w * h, fill=Vec3())
     var key = shadow.toward
     var rim = _toward(view.yaw + 155, 28)
-    var ground = scene.low.y
+    var ground = scene.low.y if view.span <= 0 else Float32(0)
     for y in range(h):
         for x in range(w):
             var i = y * w + x
@@ -261,12 +283,16 @@ def _draw(mut canvas: SimdCanvas, scene: _Scene, shadow: _Shadow, view: FigureVi
                 n = -n
             var albedo = Vec3(0.52, 0.50, 0.47)
             var finish = Vec3(0.75, 0, 0)
-            if not clay:
+            if look != LOOK_CLAY:
                 albedo = scene.colors[a] * k.x + scene.colors[b] * k.y + scene.colors[c] * k.z
                 finish = scene.finish[a]
             # Fade the shadow map out where the light only grazes, which is where it speckles.
             var graze = max(Float32(0), min(Float32(1), (n.dot(key) + 0.02) / 0.22))
-            var lit = shadow.light(p, n, 1.6) * graze * graze * (3 - 2 * graze)
+            var shade = shadow.light(p, n, 1.6)
+            if look == LOOK_ANIME:
+                color[i] = _anime(albedo, finish, n, sees, key, view.yaw, shade)
+                continue
+            var lit = shade * graze * graze * (3 - 2 * graze)
             # Wrapped diffuse keeps cloth and skin from turning hard at the shadow edge.
             var facing = max(Float32(0), (n.dot(key) + 0.12) / 1.12) * lit
             var sky = 0.5 + 0.5 * n.y
@@ -288,16 +314,72 @@ def _draw(mut canvas: SimdCanvas, scene: _Scene, shadow: _Shadow, view: FigureVi
             var hot = min(spec, Float32(6)) * 1.6 + sky_mirror
             var result = Vec3(albedo.x * light.x, albedo.y * light.y, albedo.z * light.z) * (1 - finish.y) + shine * hot
             color[i] = result + albedo * finish.z
+    if look == LOOK_ANIME:
+        _ink(color, depth, owner, scene, w, h, max(1, Int(Float32(h) / 700 + 0.5)))
     for y in range(height):
         for x in range(width):
             var sum = Vec3()
             for j in range(_SAMPLES):
                 for k in range(_SAMPLES):
                     var c = color[(y * _SAMPLES + j) * w + x * _SAMPLES + k]
-                    sum = sum + Vec3(_tone(c.x), _tone(c.y), _tone(c.z))
+                    var drawn = look == LOOK_ANIME and owner[(y * _SAMPLES + j) * w + x * _SAMPLES + k] >= 0
+                    sum = sum + (c if drawn else Vec3(_tone(c.x), _tone(c.y), _tone(c.z)))
             sum = sum * (Float32(1) / (_SAMPLES * _SAMPLES))
             canvas.pixels[(top + y) * canvas.width + left + x] = pack_argb(
                 linear_to_srgb_u8(sum.x), linear_to_srgb_u8(sum.y), linear_to_srgb_u8(sum.z))
+
+
+def _anime(albedo: Vec3, finish: Vec3, n: Vec3, sees: Vec3, key: Vec3, yaw: Float32, shade: Float32) -> Vec3:
+    """Two flat tones with a hard edge. The dark tone is cooler and richer than the light one, never grey."""
+    # Eyes stay clear of the shadow that hair throws on a face.
+    var wet = finish.x < 0.2 and finish.y < 0.5
+    var on = n.dot(key) > 0.10 and (shade > 0.5 or wet)
+    var a = Vec3(max(albedo.x, Float32(1e-5)), max(albedo.y, Float32(1e-5)), max(albedo.z, Float32(1e-5)))
+    var out = a * 1.12 if on else Vec3(pow(a.x, Float32(1.18)) * 0.40, pow(a.y, Float32(1.18)) * 0.33, pow(a.z, Float32(1.18)) * 0.50)
+    var shiny = finish.y > 0.5 or finish.x < 0.5
+    var half = (key + sees).normalized()
+    if on and shiny and n.dot(half) > (Float32(0.90) if finish.y > 0.5 else Float32(0.955)):
+        out = out + a * 0.9 + Vec3(0.10, 0.10, 0.10)
+    if n.dot(sees) < 0.28 and n.dot(_toward(yaw + 155, 24)) > 0.35:
+        out = out + a * 0.7 + Vec3(0.03, 0.03, 0.03)
+    out = out + a * (finish.z * 0.6)
+    return Vec3(min(Float32(1), out.x), min(Float32(1), out.y), min(Float32(1), out.z))
+
+
+def _ink(mut color: List[Vec3], depth: List[Float32], owner: List[Int32], scene: _Scene, w: Int, h: Int, width: Int):
+    """Draws lines where one surface passes in front of another, in a dark shade of the nearer colour."""
+    var source = color.copy()
+    for y in range(h):
+        for x in range(w):
+            var i = y * w + x
+            var here = 1 / depth[i] if owner[i] >= 0 else _FAR
+            var front = -1
+            var nearest = here
+            for dy in range(-width, width + 1):
+                for dx in range(-width, width + 1):
+                    if dx * dx + dy * dy > width * width + 1:
+                        continue
+                    var px = x + dx
+                    var py = y + dy
+                    if px < 0 or py < 0 or px >= w or py >= h:
+                        continue
+                    var j = py * w + px
+                    if owner[j] < 0:
+                        continue
+                    var there = 1 / depth[j]
+                    if there < nearest - 0.007 and not scene.fine[scene.triangles[Int(owner[j])]]:
+                        nearest = there
+                        front = j
+            if front < 0:
+                continue
+            # A sloped surface changes depth too: a line needs a real step, not a steep slope.
+            var back_x = x + (x - front % w)
+            var back_y = y + (y - front // w)
+            if owner[i] >= 0 and back_x >= 0 and back_y >= 0 and back_x < w and back_y < h:
+                var b = back_y * w + back_x
+                if owner[b] >= 0 and 1 / depth[b] - here > (here - nearest) * 0.5:
+                    continue
+            color[i] = source[front] * 0.045 + Vec3(0.004, 0.002, 0.005)
 
 
 def _tone(v: Float32) -> Float32:
@@ -332,7 +414,7 @@ def _check_clip(model: NativeModel, clip: Int) raises:
         raise Error("the figure has " + String(len(model.animations)) + " clips")
 
 
-def render_figure_sheet(mut model: NativeModel, clip: Int = -1, time: Float32 = 0, clay: Bool = False) raises -> List[UInt8]:
+def render_figure_sheet(mut model: NativeModel, clip: Int = -1, time: Float32 = 0, look: Int = LOOK_PAINTED) raises -> List[UInt8]:
     """Front, three-quarter, side and back, with the head from the front, three-quarter and side below."""
     _check_clip(model, clip)
     var scene = _pose(model, clip, time)
@@ -345,12 +427,21 @@ def render_figure_sheet(mut model: NativeModel, clip: Int = -1, time: Float32 = 
     var yaws: List[Float32] = [0, 38, 90, 180]
     var names: List[String] = ["FRONT", "THREE-QUARTER", "LEFT SIDE", "BACK"]
     for i in range(4):
-        _draw(canvas, scene, shadow, FigureView(yaws[i]), i * W, 0, W, H, clay)
+        _draw(canvas, scene, shadow, FigureView(yaws[i]), i * W, 0, W, H, look)
         canvas.draw_text(i * W + 14, 12, names[i], 0xB6C8D2, 1)
     comptime WIDE = W * 4 // 3
     var head_yaws: List[Float32] = [0, 38, 90]
+    # Close views follow a joint named head. Without one they show the top fifth of the figure.
+    var head = -1
+    for i in range(len(model.nodes)):
+        if model.nodes[i].name == "head":
+            head = i
     for i in range(3):
-        _draw(canvas, scene, shadow, FigureView(head_yaws[i], 2, 0.80, 1.005), i * WIDE, H, WIDE, HEAD, clay)
+        var view = FigureView(head_yaws[i], 2, 0.80, 1.005)
+        if head >= 0:
+            var at = model.global_transforms()[head].transform_point(Vec3())
+            view = FigureView.shot(head_yaws[i], 2, Vec3(at.x, at.y + 0.115, at.z), 0.44)
+        _draw(canvas, scene, shadow, view, i * WIDE, H, WIDE, HEAD, look)
     for i in range(1, 4):
         canvas.draw_rect(i * W, 0, 1, H, 0x3A4650)
     for i in range(1, 3):
@@ -360,7 +451,7 @@ def render_figure_sheet(mut model: NativeModel, clip: Int = -1, time: Float32 = 
 
 
 def render_figure_view(mut model: NativeModel, view: FigureView, width: Int = 900, height: Int = 1200, clip: Int = -1,
-                       time: Float32 = 0, clay: Bool = False) raises -> List[UInt8]:
+                       time: Float32 = 0, look: Int = LOOK_PAINTED) raises -> List[UInt8]:
     """One picture. `view.low` and `view.high` crop by height, so 0.8 to 1 is the head."""
     _check_clip(model, clip)
     if width < 64 or height < 64 or width > 4096 or height > 4096:
@@ -370,11 +461,11 @@ def render_figure_view(mut model: NativeModel, view: FigureView, width: Int = 90
     var scene = _pose(model, clip, time)
     var shadow = _Shadow(scene, _toward(view.yaw - 40, 46))
     var canvas = SimdCanvas(width, height)
-    _draw(canvas, scene, shadow, view, 0, 0, width, height, clay)
+    _draw(canvas, scene, shadow, view, 0, 0, width, height, look)
     return encode_png(canvas.pixels, canvas.width, canvas.height)
 
 
-def render_figure_strip(mut model: NativeModel, clip: Int, frames: Int = 6, yaw: Float32 = 60) raises -> List[UInt8]:
+def render_figure_strip(mut model: NativeModel, clip: Int, frames: Int = 6, yaw: Float32 = 60, look: Int = LOOK_PAINTED) raises -> List[UInt8]:
     """A clip at even times, left to right, for checking how the rig bends."""
     if clip < 0:
         raise Error("choose a clip")
@@ -397,7 +488,7 @@ def render_figure_strip(mut model: NativeModel, clip: Int, frames: Int = 6, yaw:
         scenes[f].low = low
         scenes[f].high = high
         var shadow = _Shadow(scenes[f], _toward(-38, 46))
-        _draw(canvas, scenes[f], shadow, FigureView(yaw), f * W, 0, W, H, False)
+        _draw(canvas, scenes[f], shadow, FigureView(yaw), f * W, 0, W, H, look)
     return encode_png(canvas.pixels, canvas.width, canvas.height)
 
 
@@ -410,3 +501,55 @@ def figure_clip_ground(mut model: NativeModel, clip: Int, frames: Int = 12) rais
     for f in range(frames):
         out.append(_pose(model, clip, model.animations[clip].duration * Float32(f) / Float32(frames)).low.y)
     return out^
+
+
+def render_figure_faces(mut model: NativeModel, clips: List[Int], center: Vec3, span: Float32, yaw: Float32 = 18, look: Int = LOOK_ANIME) raises -> List[UInt8]:
+    """The same head once for each clip, for comparing expressions."""
+    if len(clips) == 0 or len(clips) > 12:
+        raise Error("choose 1 to 12 faces")
+    comptime SIZE = 420
+    var across = min(3, len(clips))
+    var down = (len(clips) + across - 1) // across
+    var canvas = SimdCanvas(SIZE * across, SIZE * down)
+    for i in range(len(clips)):
+        _check_clip(model, clips[i])
+        var scene = _pose(model, clips[i], 0)
+        var shadow = _Shadow(scene, _toward(yaw - 40, 46))
+        _draw(canvas, scene, shadow, FigureView.shot(yaw, 2, center, span), i % across * SIZE, i // across * SIZE, SIZE, SIZE, look)
+        canvas.draw_text(i % across * SIZE + 12, i // across * SIZE + 12, model.animations[clips[i]].name.upper(), 0xE8E2D4, 1)
+    return encode_png(canvas.pixels, canvas.width, canvas.height)
+
+
+def shot_at(shots: List[List[Float32]], time: Float32) -> FigureView:
+    """The camera at a time. Rows are time, yaw, pitch, height, span, x and z; two rows at one time make a cut."""
+    var i = 0
+    while i + 1 < len(shots) and shots[i + 1][0] <= time + 1e-4:
+        i += 1
+    ref a = shots[i]
+    if i + 1 >= len(shots) or shots[i + 1][0] <= a[0]:
+        return FigureView.shot(a[1], a[2], Vec3(a[5], a[3], a[6]), a[4])
+    ref b = shots[i + 1]
+    var t = max(Float32(0), min(Float32(1), (time - a[0]) / (b[0] - a[0])))
+    t = t * t * (3 - 2 * t)
+    return FigureView.shot(a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t,
+                           Vec3(a[5] + (b[5] - a[5]) * t, a[3] + (b[3] - a[3]) * t, a[6] + (b[6] - a[6]) * t), a[4] + (b[4] - a[4]) * t)
+
+
+def render_figure_film(mut model: NativeModel, clip: Int, shots: List[List[Float32]], frames: Int = 12, width: Int = 480,
+                       height: Int = 270, look: Int = LOOK_ANIME) raises -> List[UInt8]:
+    """A storyboard: stills at even times, four across, seen through the clip's own camera."""
+    _check_clip(model, clip)
+    if clip < 0 or len(shots) == 0:
+        raise Error("choose a clip that has shots")
+    if frames < 1 or frames > 48 or width < 64 or height < 64 or width > 1920 or height > 1920:
+        raise Error("a storyboard has 1 to 48 frames of 64 to 1920 pixels")
+    var across = min(4, frames)
+    var canvas = SimdCanvas(width * across, height * ((frames + across - 1) // across))
+    for f in range(frames):
+        var time = model.animations[clip].duration * (Float32(f) + 0.5) / Float32(frames)
+        var view = shot_at(shots, time)
+        var scene = _pose(model, clip, time)
+        var shadow = _Shadow(scene, _toward(-38, 46))
+        _draw(canvas, scene, shadow, view, f % across * width, f // across * height, width, height, look)
+        canvas.draw_text(f % across * width + 8, f // across * height + 8, String(Int(time * 100) // 100) + "." + String(Int(time * 10) % 10), 0xE8E2D4, 1)
+    return encode_png(canvas.pixels, canvas.width, canvas.height)

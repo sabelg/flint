@@ -1,0 +1,46 @@
+{
+  "title": "Tavi, storm kite dancer",
+  "name": "Tavi",
+  "text": "Storm kite dancer, modelled in numbers with Flint. Her hair, sash and ribbons run on its physics.",
+  "label": "Tavi, a dancer in a mint jacket flying a large stunt kite. Drag or use the arrow keys to turn her.",
+  "search": "An interactive 3D anime character viewer. Tavi is an original storm kite dancer in a cropped mint jacket and flared indigo trousers. She rides a mint, cream and coral kite down onto a rooftop, lands, spins, strikes a pose and winks. Replay her entrance, try six facial expressions, turn the camera, or view her as plain clay. She was modelled and animated in code with Flint.",
+  "first": "Entrance",
+  "still": "Stance",
+  "clips": [
+    [
+      "Entrance",
+      "Entrance"
+    ],
+    [
+      "Stance",
+      "Stance"
+    ]
+  ],
+  "next": {
+    "Entrance": "Stance"
+  },
+  "faces": [
+    "Calm",
+    "Focus",
+    "Grin",
+    "Wink",
+    "Shout",
+    "Surprise"
+  ],
+  "sky": true,
+  "burst": 1.1,
+  "yaw": -0.3,
+  "pitch": -0.03,
+  "faceYaw": 0.16,
+  "light": {
+    "size": 2.1,
+    "height": 1.35
+  },
+  "frame": {
+    "middle": 1.28,
+    "tall": 3.1,
+    "face": 1.49,
+    "near": 0.52,
+    "fit": 0.92
+  }
+}

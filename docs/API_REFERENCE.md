@@ -9,11 +9,11 @@
 | Subpackages (`src/flint/*`) | 34 |
 | Mojo Modules (`.mojo`) | 950 |
 | Documented Modules | 948 / 950 (99.8%) |
-| Public `struct` Types | 2993 |
+| Public `struct` Types | 2994 |
 | Public `trait` Interfaces | 28 |
-| Public Top-Level `def` Functions | 6475 |
-| Public Struct/Trait Methods | 12540 |
-| Public `comptime` Constants | 9536 |
+| Public Top-Level `def` Functions | 6478 |
+| Public Struct/Trait Methods | 12542 |
+| Public `comptime` Constants | 9540 |
 
 ## Subpackage Index
 
@@ -40,8 +40,8 @@
 | [`flint.physics`](#package-flintphysics) | 36 | 100.0% | 167 | 0 | 206 | 282 | 6-DOF Aerospace, Variable-Geometry Mecha Flight & SIMD8 ZEM-APN Missile Swarm (`aero6dof.mojo`, v4). |
 | [`flint.platform`](#package-flintplatform) | 27 | 100.0% | 126 | 2 | 457 | 1424 | Radeon shader assembler and compute command builder. |
 | [`flint.prisma`](#package-flintprisma) | 23 | 100.0% | 31 | 0 | 157 | 18 | Bounded triangle BVH with pre-order skip indices shared by CPU and MAX. |
-| [`flint.procedural`](#package-flintprocedural) | 95 | 100.0% | 416 | 1 | 726 | 524 | Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.proced... |
-| [`flint.render`](#package-flintrender) | 148 | 100.0% | 374 | 3 | 1347 | 1903 | Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`). |
+| [`flint.procedural`](#package-flintprocedural) | 95 | 100.0% | 417 | 1 | 726 | 525 | Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.proced... |
+| [`flint.render`](#package-flintrender) | 148 | 100.0% | 374 | 3 | 1350 | 1906 | Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`). |
 | [`flint.scene`](#package-flintscene) | 5 | 100.0% | 35 | 1 | 18 | 21 | `flint.scene` — Flint v5 Transform Hierarchy, Nested Prefabs & `.flscn`/`.flscnb` Scene Graph. |
 | [`flint.sketch`](#package-flintsketch) | 38 | 100.0% | 43 | 1 | 153 | 63 | `flint.sketch` — High-Level Creative 3D Scene & Sketch API (`Stage3D`, `StageMaterial`, `scatter`, `mat_*`). |
 | [`flint.studio`](#package-flintstudio) | 95 | 98.9% | 238 | 2 | 553 | 740 | Flint v5 Visual Editor (`Flint Studio`): $O(1)$ Async 40-Bit VisBuffer Picking, Analytical 3D Gizmos, |
@@ -2893,7 +2893,7 @@ Pack a single-file WebGPU viewer from the same scene buffer consumed by MAX.
 
 Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.procedural`).
 
-**Stats:** 95 modules (100.0% documented), 416 structs, 1 traits, 726 functions, 524 comptimes.
+**Stats:** 95 modules (100.0% documented), 417 structs, 1 traits, 726 functions, 525 comptimes.
 
 ### `flint.procedural` ([`src/flint/procedural/__init__.mojo`](../src/flint/procedural/__init__.mojo))
 Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.procedural`).
@@ -3045,8 +3045,9 @@ Solid-Level Chained G2 Rolling-Ball Fillet, Industrial Manufacturing Ops & Param
 
 ### `flint.procedural.figure_recipe` ([`src/flint/procedural/figure_recipe.mojo`](../src/flint/procedural/figure_recipe.mojo))
 Characters from tables: rows of cross-sections, typed hair strands, clothing shells, joints and clips.
-- **Structs (7):** `FigureRow`, `FigureBlock` (2m), `FigureColor` (1m), `FigureJoint`, `FigureReport` (2m), `FigureRecipe` (4m), `Figure`
+- **Structs (8):** `FigureRow`, `FigureBlock` (2m), `FigureColor` (1m), `FigureJoint`, `FigureCollider`, `FigureReport` (2m), `FigureRecipe` (4m), `Figure` (1m)
 - **Functions (3):** `parse_figure_recipe`, `build_figure`, `build_figure_source`
+- **Comptimes (1):** `HIDDEN`
 
 ### `flint.procedural.fillet_rolling_ball` ([`src/flint/procedural/fillet_rolling_ball.mojo`](../src/flint/procedural/fillet_rolling_ball.mojo))
 Class-A Rolling-Ball Fillet Kernel (`flint.procedural.fillet_rolling_ball`).
@@ -3407,7 +3408,7 @@ Cached Deterministic Non-Destructive World-Recipe PCG DAG (`flint.procedural.wor
 
 Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`).
 
-**Stats:** 148 modules (100.0% documented), 374 structs, 3 traits, 1347 functions, 1903 comptimes.
+**Stats:** 148 modules (100.0% documented), 374 structs, 3 traits, 1350 functions, 1906 comptimes.
 
 ### `flint.render.aaa_2dgs` ([`src/flint/render/aaa_2dgs.mojo`](../src/flint/render/aaa_2dgs.mojo))
 Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`).
@@ -3675,8 +3676,9 @@ GPU wind and screen-size LOD for instances of one reference fern.
 
 ### `flint.render.figure_review` ([`src/flint/render/figure_review.mojo`](../src/flint/render/figure_review.mojo))
 CPU review pictures of a rigged character: posed, coloured, shadowed and seen from several sides.
-- **Structs (1):** `FigureView`
-- **Functions (4):** `render_figure_sheet`, `render_figure_view`, `render_figure_strip`, `figure_clip_ground`
+- **Structs (1):** `FigureView` (1m)
+- **Functions (7):** `render_figure_sheet`, `render_figure_view`, `render_figure_strip`, `figure_clip_ground`, `render_figure_faces`, `shot_at`, `render_figure_film`
+- **Comptimes (3):** `LOOK_PAINTED`, `LOOK_CLAY`, `LOOK_ANIME`
 
 ### `flint.render.flip` ([`src/flint/render/flip.mojo`](../src/flint/render/flip.mojo))
 FLIP: a perceptual difference between a rendered frame and its reference.

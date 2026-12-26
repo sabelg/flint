@@ -1,0 +1,836 @@
+# Tavi, a storm kite dancer. An original Flint character.
+# Metres and degrees. +Y is up, she faces +Z, her left side is +X.
+figure Tavi
+param HEAD = 1.05
+
+color skin      #c98a63 rough=0.6
+color blush     #d2694f
+color white     #fbf6ec rough=0.15
+color iris      #e0a021
+color irisdark  #8a4a12
+color pupil     #1a1020
+color glint     #ffffff
+color inkline   #3a1620 rough=0.9
+color inkbrow   #211a45 rough=0.9
+color inkteal   #1f9c93 rough=0.9
+color inklip    #a63a52 rough=0.9
+color teeth     #fffaf0 rough=0.9
+color mouthdark #6d1f2c rough=0.9
+color tongue    #e07a78 rough=0.9
+color hair      #2f2a68 rough=0.42
+color tip       #ff7a63 rough=0.42
+color cream     #fff1d8 rough=0.85
+color mint      #6fd3b8 rough=0.75
+color teal      #2b8f86 rough=0.85
+color indigo    #383679 rough=0.85
+color coral     #ff6b56 rough=0.8
+color lemon     #ffd755 rough=0.7
+color sole      #f2e3c4 rough=0.9
+
+# ---- skeleton: each .L joint also makes its .R twin ----
+joint root        -           0      0      0
+joint hips        root        0      0.930  0
+joint spine       hips        0      1.040  0
+joint chest       spine       0      1.180  0
+joint neck        chest       0      1.410 -0.012
+joint head        neck        0      1.475 -0.002
+joint upperarm.L  chest       0.146  1.332 -0.012
+joint forearm.L   upperarm.L  0.284  1.100 -0.020
+joint hand.L      forearm.L   0.382  0.878  0.004
+joint fingers.L   hand.L      0.412  0.798  0.018
+joint thigh.L     hips        0.086  0.900  0
+joint shin.L      thigh.L     0.098  0.495  0.010
+joint foot.L      shin.L      0.104  0.088 -0.012
+# face: lids turn about the eyes, and only one mouth shows at a time
+joint eye.L       head        0.033*HEAD 1.475+0.104*HEAD -0.002+0.0755*HEAD
+joint lid.L       head        0.033*HEAD 1.475+0.104*HEAD -0.002+0.0755*HEAD
+joint shut.L      head        0.033*HEAD 1.475+0.104*HEAD -0.002+0.0755*HEAD hidden
+joint brow.L      head        0.034*HEAD 1.475+0.142*HEAD -0.002+0.082*HEAD
+joint mouthCalm   head        0*HEAD 1.475+0.05*HEAD -0.002+0.096*HEAD
+joint mouthGrin   head        0*HEAD 1.475+0.05*HEAD -0.002+0.096*HEAD hidden
+joint mouthShout  head        0*HEAD 1.475+0.046*HEAD -0.002+0.096*HEAD hidden
+joint mouthGrit   head        0*HEAD 1.475+0.05*HEAD -0.002+0.096*HEAD hidden
+joint mouthOh     head        0*HEAD 1.475+0.049*HEAD -0.002+0.096*HEAD hidden
+# simulated chains
+joint tail1 head 0 1.668 -0.098
+joint tail2 tail1 0 1.700 -0.190
+joint tail3 tail2 0 1.640 -0.290
+joint tail4 tail3 0 1.510 -0.345
+joint tail5 tail4 0 1.365 -0.365
+joint tail6 tail5 0 1.220 -0.370
+joint tail7 tail6 0 1.080 -0.366
+joint tail8 tail7 0 0.940 -0.356
+joint sashA1      hips        0.118  0.990  0.080
+joint sashA2      sashA1      0.148  0.880  0.112
+joint sashA3      sashA2      0.166  0.760  0.130
+joint sashA4      sashA3      0.176  0.640  0.138
+joint sashB1      hips        0.098  0.990  0.094
+joint sashB2      sashB1      0.100  0.890  0.128
+joint sashB3      sashB2      0.098  0.790  0.146
+joint kite        root        0      2.550 -0.860
+joint line.L      fingers.L   0.400  0.772  0.074
+joint wing.L      kite        0.620  2.790 -0.815
+joint ribbon1.L kite 0.16 1.930 -0.86
+joint ribbon2.L ribbon1.L 0.16 1.780 -0.86
+joint ribbon3.L ribbon2.L 0.16 1.630 -0.86
+joint ribbon4.L ribbon3.L 0.16 1.480 -0.86
+joint ribbon5.L ribbon4.L 0.16 1.330 -0.86
+joint ribbon6.L ribbon5.L 0.16 1.180 -0.86
+joint ribbon7.L ribbon6.L 0.16 1.030 -0.86
+joint ribbon8.L ribbon7.L 0.16 0.880 -0.86
+joint ribbon9.L ribbon8.L 0.16 0.730 -0.86
+joint ribbon10.L ribbon9.L 0.16 0.580 -0.86
+collide head head 0.115
+collide neck chest 0.105
+collide chest hips 0.120
+collide thigh.L shin.L 0.085
+collide upperarm.L forearm.L 0.055
+
+# ---- body ----
+body Torso color=cream joints=hips,spine,chest sides=56 cap=0.1
+  ring 0.830 0.108 0.080 0.098  0      2.3
+  ring 0.900 0.150 0.092 0.120  0      2.3
+  ring 0.980 0.108 0.078 0.086  0      2.2
+  ring 1.050 0.085 0.068 0.065  0      2.1
+  ring 1.140 0.103 0.090 0.077  0      2.2
+  ring 1.215 0.123 0.114 0.086 -0.004  2.3
+  ring 1.290 0.131 0.088 0.086 -0.010  2.3
+  ring 1.312 0.128 0.080 0.084 -0.012  2.2
+body Shoulders color=skin joints=chest,neck sides=56
+  ring 1.270 0.122 0.082 0.078 -0.010  2.2
+  ring 1.318 0.123 0.071 0.079 -0.012  2.2
+  ring 1.345 0.098 0.059 0.068 -0.013  2.1
+  ring 1.368 0.060 0.050 0.056 -0.013
+  ring 1.400 0.045 0.046 0.050 -0.011
+  bumps 0.050 1.352 0.040 0.045,0.006,0.03 0.0030 0,0.4,1
+
+body Neck color=skin joints=neck,head sides=40
+  ring 1.350 0.046 0.044 0.048 -0.012
+  ring 1.420 0.041 0.042 0.045 -0.009
+  ring 1.500 0.044 0.048 0.050  0
+
+# ---- head ----
+body Head color=skin at=head scale=HEAD joint=head sides=144 smooth=11 cap=0.2
+  ring  0.000 0.009 0.015 0.030  0.063
+  ring  0.008 0.021 0.028 0.052  0.057
+  ring  0.026 0.0395 0.046 0.078 0.046  2.05
+  ring  0.048 0.0545 0.060 0.096 0.034  2.05
+  ring  0.075 0.0675 0.072 0.106 0.021  2.1
+  ring  0.105 0.0735 0.082 0.106 0.010  2.1
+  ring  0.135 0.075 0.085 0.106  0.004  2.1
+  ring  0.165 0.073 0.079 0.101  0      2.05
+  ring  0.195 0.061 0.065 0.084 -0.002
+  ring  0.215 0.041 0.045 0.058 -0.004
+  ring  0.226 0.018 0.020 0.026 -0.005
+  bumps 0.033 0.105 0.088 0.025,0.018,0.02 -0.0065
+  bump  0     0.094 0.096 0.0065,0.018,0.02 0.0045 0,0,1
+  bump  0     0.079 0.100 0.0058,0.0060,0.02 0.0078 0,0.55,1
+  bump  0     0.014 0.088 0.013,0.011,0.02 0.0035 0,-0.2,1
+  paints 0.048 0.076 0.074 0.022,0.009,0.05 blush 0
+
+ball Ear.L color=skin at=head scale=HEAD joint=head pos=0.074,0.098,-0.006 size=0.0070,0.026,0.016 turn=8,20,-8 mirror
+  bump 0.006 0.002 0.002 0.004,0.013,0.007 -0.004
+ball Stud.L color=lemon at=head scale=HEAD joint=head pos=0.079,0.076,0.001 size=0.0040 mirror
+tube Earring.L color=lemon at=head scale=HEAD joint=head up=1,0,0 mirror sides=4 smooth=1
+  point 0.080 0.070 0.002 0.0006 0.0006
+  point 0.081 0.052 0.002 0.0100 0.0016
+  point 0.081 0.018 0.002 0.0006 0.0006
+
+ball Eye.L color=white at=head scale=HEAD joint=eye.L pos=0.033,0.104,0.0755 size=0.0216,0.0180,0.0152 turn=0,11,9 sides=112 mirror
+  paint 0 0 0.0152 0.0124,0.0152,0.02 irisdark 0.9
+  paint 0 -0.0008 0.0152 0.0108,0.0134,0.02 iris 0.88
+  paint 0 0.0066 0.0152 0.0108,0.0078,0.02 irisdark 0.2
+  paint 0 0 0.0152 0.0050,0.0072,0.02 pupil 0.88
+  paint 0.0044 0.0058 0.0152 0.0032,0.0036,0.02 glint 0.8
+  paint -0.0044 -0.0070 0.0152 0.0018,0.0020,0.02 glint 0.6
+
+body Lid.L color=skin at=head scale=HEAD joint=lid.L pos=0.033,0.104,0.0755 turn=-14,11,9 sides=72 cap=0 mirror
+  ring 0.0074 0.0213 0.0154
+  ring 0.0098 0.0199 0.0144
+  ring 0.0122 0.0180 0.0130
+  ring 0.0146 0.0153 0.0111
+  ring 0.0166 0.0122 0.0088
+  ring 0.0182 0.0085 0.0062
+  ring 0.0191 0.0052 0.0037
+tube Lash.L color=inkbrow at=head scale=HEAD joint=lid.L mirror
+  point 0.0112 0.1082 0.0793 0.0006
+  point 0.0159 0.1107 0.0855 0.0014
+  point 0.0248 0.1134 0.0887 0.0021
+  point 0.0366 0.1156 0.0877 0.0026
+  point 0.0465 0.1163 0.0823 0.0031
+  point 0.0515 0.1156 0.0755 0.0034
+  point 0.0521 0.1142 0.0692 0.0024
+tube Shut.L color=inkbrow at=head scale=HEAD joint=shut.L mirror sides=10
+  point 0.0135 0.1030 0.0885 0.0010
+  point 0.0220 0.1095 0.0912 0.0024
+  point 0.0340 0.1125 0.0895 0.0030
+  point 0.0455 0.1085 0.0825 0.0025
+  point 0.0560 0.1010 0.0715 0.0009
+tube Flick.L color=inkbrow at=head scale=HEAD joint=lid.L mirror sides=8
+  point 0.0500 0.1120 0.0760 0.0030
+  point 0.0590 0.1185 0.0665 0.0022
+  point 0.0655 0.1260 0.0560 0.0004
+tube Flick2.L color=inkbrow at=head scale=HEAD joint=lid.L mirror sides=8
+  point 0.0520 0.1085 0.0745 0.0022
+  point 0.0600 0.1120 0.0650 0.0014
+  point 0.0650 0.1155 0.0570 0.0004
+tube Liner.L color=inkteal at=head scale=HEAD joint=head mirror sides=8 smooth=5
+  point 0.0290 0.0850 0.0925 0.0004
+  point 0.0400 0.0862 0.0880 0.0013
+  point 0.0500 0.0930 0.0795 0.0019
+  point 0.0590 0.1030 0.0690 0.0016
+  point 0.0650 0.1120 0.0585 0.0004
+
+tube Brow.L color=inkbrow at=head scale=HEAD joint=brow.L mirror
+  point 0.0130 0.1330 0.0925 0.0020 0.0012
+  point 0.0290 0.1400 0.0890 0.0026 0.0014
+  point 0.0450 0.1455 0.0785 0.0019 0.0012
+  point 0.0590 0.1410 0.0640 0.0004 0.0004
+
+sheet LowerLip color=inklip at=head scale=HEAD joint=mouthCalm thick=0.0008 sides=10 smooth=4
+  rib -0.0125 0.0496 0.0945 -0.0125 0.0502 0.0944
+  rib -0.0065 0.0456 0.0958 -0.0065 0.0494 0.0957
+  rib 0.0000 0.0440 0.0962 0.0000 0.0490 0.0962
+  rib 0.0070 0.0458 0.0957 0.0070 0.0492 0.0956
+  rib 0.0135 0.0498 0.0942 0.0135 0.0502 0.0942
+sheet UpperLip color=inklip at=head scale=HEAD joint=mouthCalm thick=0.0008 sides=10 smooth=4
+  rib -0.0130 0.0506 0.0943 -0.0130 0.0512 0.0942
+  rib -0.0050 0.0496 0.0959 -0.0050 0.0532 0.0957
+  rib 0.0000 0.0492 0.0962 0.0000 0.0526 0.0960
+  rib 0.0050 0.0496 0.0959 0.0050 0.0534 0.0957
+  rib 0.0140 0.0512 0.0939 0.0140 0.0520 0.0939
+tube MouthCalm color=inklip at=head scale=HEAD joint=mouthCalm sides=8 smooth=5
+  point -0.0150 0.0510 0.0940 0.0005
+  point -0.0060 0.0494 0.0962 0.0011
+  point 0.0060 0.0494 0.0962 0.0011
+  point 0.0165 0.0528 0.0934 0.0005
+sheet GrinTeeth color=teeth at=head scale=HEAD joint=mouthGrin thick=0.0008 sides=10 smooth=4
+  rib -0.0220 0.0560 0.0903 -0.0220 0.0572 0.0902
+  rib -0.0170 0.0490 0.0930 -0.0170 0.0552 0.0927
+  rib -0.0090 0.0440 0.0953 -0.0090 0.0540 0.0951
+  rib 0.0000 0.0424 0.0962 0.0000 0.0537 0.0960
+  rib 0.0090 0.0440 0.0953 0.0090 0.0540 0.0951
+  rib 0.0170 0.0490 0.0930 0.0170 0.0552 0.0927
+  rib 0.0220 0.0560 0.0903 0.0220 0.0572 0.0902
+tube GrinTop color=inklip at=head scale=HEAD joint=mouthGrin sides=8 smooth=5
+  point -0.0220 0.0572 0.0906 0.0005
+  point -0.0170 0.0552 0.0931 0.0012
+  point -0.0090 0.0540 0.0955 0.0012
+  point 0.0000 0.0537 0.0964 0.0012
+  point 0.0090 0.0540 0.0955 0.0012
+  point 0.0170 0.0552 0.0931 0.0012
+  point 0.0220 0.0572 0.0906 0.0005
+tube GrinLow color=inklip at=head scale=HEAD joint=mouthGrin sides=8 smooth=5
+  point -0.0220 0.0560 0.0907 0.0005
+  point -0.0170 0.0490 0.0934 0.0011
+  point -0.0090 0.0440 0.0957 0.0011
+  point 0.0000 0.0424 0.0966 0.0011
+  point 0.0090 0.0440 0.0957 0.0011
+  point 0.0170 0.0490 0.0934 0.0011
+  point 0.0220 0.0560 0.0907 0.0005
+sheet ShoutInside color=mouthdark at=head scale=HEAD joint=mouthShout thick=0.0008 sides=10 smooth=4
+  rib -0.0165 0.0480 0.0933 -0.0165 0.0500 0.0932
+  rib -0.0135 0.0380 0.0943 -0.0135 0.0560 0.0939
+  rib -0.0075 0.0325 0.0956 -0.0075 0.0588 0.0952
+  rib 0.0000 0.0310 0.0962 0.0000 0.0594 0.0958
+  rib 0.0075 0.0325 0.0956 0.0075 0.0588 0.0952
+  rib 0.0135 0.0380 0.0943 0.0135 0.0560 0.0939
+  rib 0.0165 0.0480 0.0933 0.0165 0.0500 0.0932
+sheet ShoutTeeth color=teeth at=head scale=HEAD joint=mouthShout thick=0.0008 sides=10 smooth=4
+  rib -0.0135 0.0528 0.0948 -0.0135 0.0540 0.0948
+  rib -0.0075 0.0538 0.0962 -0.0075 0.0578 0.0960
+  rib 0.0000 0.0541 0.0968 0.0000 0.0584 0.0966
+  rib 0.0075 0.0538 0.0962 0.0075 0.0578 0.0960
+  rib 0.0135 0.0528 0.0948 0.0135 0.0540 0.0948
+sheet ShoutTongue color=tongue at=head scale=HEAD joint=mouthShout thick=0.0008 sides=10 smooth=4
+  rib -0.0100 0.0342 0.0959 -0.0100 0.0350 0.0959
+  rib -0.0060 0.0334 0.0966 -0.0060 0.0392 0.0966
+  rib 0.0000 0.0322 0.0970 0.0000 0.0402 0.0970
+  rib 0.0060 0.0334 0.0966 0.0060 0.0392 0.0966
+  rib 0.0100 0.0342 0.0959 0.0100 0.0350 0.0959
+tube ShoutTop color=inklip at=head scale=HEAD joint=mouthShout sides=8 smooth=5
+  point -0.0165 0.0500 0.0936 0.0005
+  point -0.0135 0.0560 0.0943 0.0012
+  point -0.0075 0.0588 0.0956 0.0012
+  point 0.0000 0.0594 0.0962 0.0012
+  point 0.0075 0.0588 0.0956 0.0012
+  point 0.0135 0.0560 0.0943 0.0012
+  point 0.0165 0.0500 0.0936 0.0005
+tube ShoutLow color=inklip at=head scale=HEAD joint=mouthShout sides=8 smooth=5
+  point -0.0165 0.0480 0.0937 0.0005
+  point -0.0135 0.0380 0.0947 0.0012
+  point -0.0075 0.0325 0.0960 0.0012
+  point 0.0000 0.0310 0.0966 0.0012
+  point 0.0075 0.0325 0.0960 0.0012
+  point 0.0135 0.0380 0.0947 0.0012
+  point 0.0165 0.0480 0.0937 0.0005
+sheet GritTeeth color=teeth at=head scale=HEAD joint=mouthGrit thick=0.0008 sides=10 smooth=4
+  rib -0.0165 0.0490 0.0932 -0.0165 0.0525 0.0930
+  rib -0.0120 0.0465 0.0947 -0.0120 0.0545 0.0944
+  rib 0.0000 0.0460 0.0962 0.0000 0.0550 0.0959
+  rib 0.0120 0.0465 0.0947 0.0120 0.0545 0.0944
+  rib 0.0165 0.0490 0.0932 0.0165 0.0525 0.0930
+tube GritTop color=inklip at=head scale=HEAD joint=mouthGrit sides=8 smooth=5
+  point -0.0165 0.0525 0.0934 0.0005
+  point -0.0120 0.0545 0.0948 0.0011
+  point 0.0000 0.0550 0.0963 0.0011
+  point 0.0120 0.0545 0.0948 0.0011
+  point 0.0165 0.0525 0.0934 0.0005
+tube GritLow color=inklip at=head scale=HEAD joint=mouthGrit sides=8 smooth=5
+  point -0.0165 0.0490 0.0936 0.0005
+  point -0.0120 0.0465 0.0951 0.0011
+  point 0.0000 0.0460 0.0966 0.0011
+  point 0.0120 0.0465 0.0951 0.0011
+  point 0.0165 0.0490 0.0936 0.0005
+tube GritLine color=inklip at=head scale=HEAD joint=mouthGrit sides=8 smooth=5
+  point -0.0155 0.0508 0.0939 0.0003
+  point 0.0000 0.0504 0.0965 0.0007
+  point 0.0155 0.0508 0.0939 0.0003
+sheet OhInside color=mouthdark at=head scale=HEAD joint=mouthOh thick=0.0008 sides=10 smooth=4
+  rib -0.0075 0.0480 0.0956 -0.0075 0.0500 0.0955
+  rib -0.0055 0.0435 0.0959 -0.0055 0.0545 0.0956
+  rib 0.0000 0.0418 0.0962 0.0000 0.0562 0.0959
+  rib 0.0055 0.0435 0.0959 0.0055 0.0545 0.0956
+  rib 0.0075 0.0480 0.0956 0.0075 0.0500 0.0955
+tube OhTop color=inklip at=head scale=HEAD joint=mouthOh sides=8 smooth=5
+  point -0.0075 0.0500 0.0959 0.0005
+  point -0.0055 0.0545 0.0960 0.0011
+  point 0.0000 0.0562 0.0963 0.0011
+  point 0.0055 0.0545 0.0960 0.0011
+  point 0.0075 0.0500 0.0959 0.0005
+tube OhLow color=inklip at=head scale=HEAD joint=mouthOh sides=8 smooth=5
+  point -0.0075 0.0480 0.0960 0.0005
+  point -0.0055 0.0435 0.0963 0.0011
+  point 0.0000 0.0418 0.0966 0.0011
+  point 0.0055 0.0435 0.0963 0.0011
+  point 0.0075 0.0480 0.0960 0.0005
+
+# ---- hair: swept back into a long tail ----
+body Scalp color=hair at=head scale=HEAD joint=head sides=72
+  ring 0.022 0.030 0.004 0.070 -0.014
+  ring 0.050 0.050 0.004 0.092 -0.012
+  ring 0.085 0.070 0.004 0.110 -0.008
+  ring 0.125 0.0785 0.020 0.114 -0.006
+  ring 0.160 0.0785 0.062 0.111 -0.004
+  ring 0.186 0.071 0.078 0.099 -0.003
+  ring 0.208 0.055 0.063 0.077 -0.003
+  ring 0.226 0.030 0.034 0.042 -0.004
+  ring 0.232 0.012 0.014 0.018 -0.004
+
+hair Swept color=hair at=head scale=HEAD joint=head pos=0,0.135,-0.004 size=0.079,0.099,0.110 fill=4 thick=0.006 taper=0.12 jitter=0.25 width=0.019
+  strand   0,0.052,0.010   0,0.085,0.012 178,0.090,0.010 180,0.055,0.012
+  strand  28,0.046,0.009  40,0.080,0.012 120,0.080,0.011 172,0.050,0.013
+  strand  52,0.026,0.008  72,0.056,0.012 130,0.060,0.011 170,0.045,0.013
+  strand  72,-0.008,0.007 96,0.022,0.012 140,0.038,0.012 170,0.040,0.013
+  strand 100,-0.046,0.006 122,-0.014,0.012 152,0.016,0.012 172,0.034,0.013
+  strand 134,-0.074,0.005 146,-0.036,0.012 162,0.000,0.013 176,0.030,0.013
+  strand 180,-0.082,0.005 180,-0.040,0.012 180,0.000,0.014 180,0.030,0.013
+  strand 226,-0.074,0.005 214,-0.036,0.012 198,0.000,0.013 184,0.030,0.013
+  strand 260,-0.046,0.006 238,-0.014,0.012 208,0.016,0.012 188,0.034,0.013
+  strand 288,-0.008,0.007 264,0.022,0.012 220,0.038,0.012 190,0.040,0.013
+  strand 308,0.026,0.008 288,0.056,0.012 230,0.060,0.011 190,0.045,0.013
+  strand 332,0.046,0.009 320,0.080,0.012 240,0.080,0.011 188,0.050,0.013
+  strand 360,0.052,0.010 360,0.085,0.012 182,0.090,0.010 180,0.055,0.012
+
+tube Lock1 color=hair at=head scale=HEAD joint=head sides=14 smooth=6 up=0,0.35,1
+  point -0.004 0.236 0.020 0.0160 0.0080
+  point -0.036 0.231 0.076 0.0260 0.0100
+  point -0.066 0.190 0.100 0.0280 0.0100
+  point -0.086 0.130 0.082 0.0230 0.0090
+  point -0.090 0.066 0.062 0.0160 0.0080
+  point -0.074 0.004 0.072 0.0010 0.0010
+
+tube Lock2 color=hair at=head scale=HEAD joint=head sides=14 smooth=6 up=0,0.35,1
+  point -0.002 0.238 0.024 0.0140 0.0080
+  point -0.018 0.234 0.086 0.0240 0.0100
+  point -0.038 0.196 0.117 0.0250 0.0100
+  point -0.062 0.150 0.106 0.0170 0.0080
+  point -0.080 0.110 0.084 0.0010 0.0010
+
+tube Lock3 color=hair at=head scale=HEAD joint=head sides=14 smooth=6 up=0,0.35,1
+  point 0.004 0.239 0.022 0.0140 0.0080
+  point 0.020 0.235 0.084 0.0240 0.0100
+  point 0.036 0.200 0.114 0.0240 0.0100
+  point 0.058 0.164 0.106 0.0150 0.0070
+  point 0.076 0.142 0.088 0.0010 0.0010
+
+tube Lock4 color=hair at=head scale=HEAD joint=head sides=14 smooth=6 up=0,0.35,1
+  point 0.010 0.237 0.012 0.0160 0.0080
+  point 0.050 0.224 0.058 0.0260 0.0100
+  point 0.078 0.180 0.078 0.0240 0.0100
+  point 0.090 0.128 0.062 0.0170 0.0080
+  point 0.092 0.066 0.050 0.0100 0.0060
+  point 0.080 0.020 0.056 0.0010 0.0010
+
+tube Lock.L color=hair at=head scale=HEAD joint=head mirror sides=12
+  point 0.074 0.148 0.034 0.0085 0.004
+  point 0.084 0.100 0.036 0.0090 0.004
+  point 0.080 0.050 0.034 0.0070 0.004
+  point 0.070 0.014 0.040 0.0012 0.001
+
+limb Tail color=hair joints=tail1,tail2,tail3,tail4,tail5,tail6,tail7,tail8 sides=30 cap=0.5
+  ring -0.25 0.022 0.022
+  ring 0.25 0.030 0.026
+  ring 1.00 0.050 0.038
+  ring 2.20 0.058 0.042
+  ring 4.00 0.052 0.036
+  ring 5.60 0.038 0.026
+  ring 7.30 0.004 0.004
+limb TailTip color=tip joints=tail1,tail2,tail3,tail4,tail5,tail6,tail7,tail8 sides=30 cap=0.5
+  ring 4.90 0.0465 0.0325
+  ring 5.60 0.0400 0.0280
+  ring 6.50 0.0235 0.0170
+  ring 7.36 0.0050 0.0050
+limb TailTie color=lemon joints=tail1,tail2 sides=28 cap=0.4
+  ring 0.02 0.034 0.031
+  ring 0.30 0.034 0.031
+
+# ---- legs ----
+limb Trouser.L color=indigo joints=thigh.L,shin.L,foot.L mirror sides=44 cap=0.05
+  ring -0.10 0.083 0.088 0.110
+  ring  0.15 0.086 0.089 0.106
+  ring  0.55 0.070 0.075 0.081
+  ring  0.95 0.049 0.054 0.056
+  ring  1.25 0.049 0.051 0.060
+  ring  1.60 0.064 0.066 0.074
+  ring  1.90 0.092 0.094 0.102
+limb Flare.L color=coral joints=thigh.L,shin.L,foot.L mirror sides=44 cap=0.03
+  ring  1.82 0.0870 0.0890 0.0965
+  ring  1.92 0.0965 0.0985 0.1070
+limb Lining.L color=inkbrow joints=thigh.L,shin.L,foot.L mirror sides=44 cap=0.01
+  ring  1.86 0.080 0.082 0.090
+  ring  1.927 0.086 0.088 0.097
+limb Sock.L color=cream joints=shin.L,foot.L mirror sides=32
+  ring 0.84 0.036 0.040 0.044
+  ring 1.02 0.036 0.044 0.046
+body Shoe.L color=cream joint=foot.L pos=0.106,0,0 turn=0,8,0 mirror sides=56
+  ring 0.030 0.033 0.142 0.054 -0.004 2.1
+  ring 0.046 0.034 0.136 0.056 -0.004 2.1
+  ring 0.062 0.032 0.104 0.054 -0.006 2.1
+  ring 0.086 0.032 0.060 0.050 -0.008 2
+  ring 0.116 0.035 0.046 0.047 -0.010 2
+body Sole.L color=coral joint=foot.L pos=0.106,0,0 turn=0,8,0 mirror sides=56 cap=0
+  ring 0.000 0.033 0.138 0.056 -0.004 2.1
+  ring 0.032 0.036 0.147 0.059 -0.004 2.1
+body Seat color=indigo joints=hips,spine sides=56 sway=thigh
+  ring 0.810 0.120 0.088 0.114  0 2.3
+  ring 0.860 0.157 0.101 0.134  0 2.3
+  ring 0.930 0.150 0.096 0.127  0 2.3
+  ring 1.010 0.104 0.080 0.086  0 2.2
+
+# ---- sash ----
+shell Sash color=coral joints=hips,spine over=Torso gap=0.012 thick=0.009 sides=96
+  ring 0.968 0.128 0.089 0.104 0 2.2
+  ring 1.005 0.110 0.085 0.090 0 2.2
+  ring 1.050 0.100 0.080 0.078 0 2.1
+ball Knot color=coral joint=hips pos=0.108,0.996,0.082 size=0.028,0.024,0.022
+limb SashA color=coral joints=sashA1,sashA2,sashA3,sashA4 sides=24 cap=0.2
+  ring 0.0 0.018 0.007
+  ring 1.0 0.034 0.007
+  ring 2.0 0.040 0.007
+  ring 3.4 0.046 0.006
+limb SashB color=coral joints=sashB1,sashB2,sashB3 sides=24 cap=0.2
+  ring 0.0 0.018 0.007
+  ring 1.0 0.032 0.007
+  ring 2.5 0.042 0.006
+
+# ---- wind jacket ----
+shell Jacket color=mint joints=spine,chest over=Torso gap=0.012 thick=0.008 from=36 to=324 folds=7 sides=120
+  ring 1.100 0.116 0.098 0.092  0     2.2 0 0.005
+  ring 1.155 0.122 0.108 0.096  0     2.3 0 0.002
+  ring 1.220 0.138 0.128 0.103 -0.004 2.3
+  ring 1.300 0.148 0.098 0.103 -0.010 2.3
+  ring 1.345 0.124 0.078 0.088 -0.014 2.1
+  ring 1.372 0.090 0.066 0.076 -0.014 2
+shell Hem color=lemon joints=spine,chest over=Torso gap=0.018 thick=0.009 from=35 to=325 folds=7 sides=120
+  ring 1.092 0.118 0.100 0.094 0 2.2 0 0.005
+  ring 1.108 0.119 0.102 0.095 0 2.2 0 0.005
+shell Collar color=teal joints=chest,neck thick=0.008 from=42 to=318 sides=90
+  ring 1.360 0.090 0.074 0.078 -0.012
+  ring 1.400 0.092 0.082 0.086 -0.016
+  ring 1.450 0.108 0.100 0.104 -0.024
+limb Sleeve.L color=mint joints=upperarm.L,forearm.L,hand.L mirror sides=44 cap=0.35
+  ring -0.04 0.041 0.046 0.048
+  ring  0.12 0.051 0.054 0.056
+  ring  0.55 0.045 0.048 0.050
+  ring  1.00 0.045 0.048 0.049
+  ring  1.20 0.060 0.064 0.066
+  ring  1.40 0.086 0.092 0.096
+limb Cuff.L color=lemon joints=upperarm.L,forearm.L,hand.L mirror sides=44 cap=0.08
+  ring 1.37 0.0855 0.0915 0.0955
+  ring 1.44 0.0940 0.1000 0.1050
+limb Hollow.L color=teal joints=upperarm.L,forearm.L,hand.L mirror sides=44 cap=0.02
+  ring 1.40 0.079 0.085 0.089
+  ring 1.447 0.086 0.092 0.097
+
+# ---- arms and hands, closed around the handles ----
+limb Arm.L color=skin joints=forearm.L,hand.L mirror sides=30
+  ring 0.10 0.034 0.036 0.036
+  ring 0.45 0.031 0.033 0.034
+  ring 1.00 0.021 0.025 0.026
+limb Wrap.L color=coral joints=forearm.L,hand.L mirror sides=34 cap=0.2
+  ring 0.52 0.0345 0.0365 0.0375
+  ring 0.92 0.0265 0.0300 0.0310
+limb Palm.L color=skin joints=hand.L,fingers.L mirror sides=32
+  ring -0.10 0.020 0.024 0.024
+  ring  0.45 0.016 0.031 0.031 2.4
+  ring  0.95 0.014 0.033 0.032 2.6
+tube Index.L color=skin joint=fingers.L mirror sides=12
+  point 0.4120 0.8100 0.0450 0.0098
+  point 0.4220 0.7780 0.0450 0.0093
+  point 0.4080 0.7540 0.0450 0.0088
+  point 0.3860 0.7520 0.0450 0.0084
+  point 0.3780 0.7720 0.0450 0.0076
+tube Middle.L color=skin joint=fingers.L mirror sides=12
+  point 0.4120 0.8100 0.0270 0.0098
+  point 0.4220 0.7780 0.0270 0.0093
+  point 0.4080 0.7514 0.0270 0.0088
+  point 0.3860 0.7492 0.0270 0.0084
+  point 0.3780 0.7720 0.0270 0.0076
+tube Ring.L color=skin joint=fingers.L mirror sides=12
+  point 0.4120 0.8100 0.0090 0.0098
+  point 0.4220 0.7780 0.0090 0.0093
+  point 0.4080 0.7540 0.0090 0.0088
+  point 0.3860 0.7520 0.0090 0.0084
+  point 0.3780 0.7720 0.0090 0.0076
+tube Little.L color=skin joint=fingers.L mirror sides=12
+  point 0.4120 0.8100 -0.0080 0.0084
+  point 0.4220 0.7780 -0.0080 0.0080
+  point 0.4080 0.7610 -0.0080 0.0076
+  point 0.3860 0.7594 -0.0080 0.0072
+  point 0.3780 0.7720 -0.0080 0.0066
+tube Thumb.L color=skin joint=hand.L mirror sides=12
+  point 0.392 0.862 0.026 0.0122
+  point 0.386 0.832 0.050 0.0112
+  point 0.382 0.800 0.058 0.0100
+  point 0.384 0.774 0.050 0.0085
+tube Grip.L color=lemon joint=fingers.L mirror sides=14
+  point 0.400 0.772 -0.040 0.0105
+  point 0.400 0.772  0.076 0.0105
+
+# ---- the kite: a swallow with a gust mark on each wing ----
+sheet Wing1.L color=cream at=kite joint=kite thick=0.006 sides=10 smooth=6 mirror
+  rib 0.000 -0.620 0.000 0.000 0.500 0.000 0.03
+  rib 0.180 -0.400 0.020 0.180 0.550 0.020 0.03
+  rib 0.360 -0.250 0.030 0.360 0.560 0.030 0.03
+sheet Wing2.L color=mint at=kite joint=kite thick=0.006 sides=10 smooth=6 mirror
+  rib 0.360 -0.250 0.030 0.360 0.560 0.030 0.03
+  rib 0.620 -0.100 0.020 0.620 0.550 0.020 0.03
+  rib 0.880 0.020 -0.030 0.880 0.480 -0.030 0.03
+sheet Wing3.L color=coral at=kite joint=kite thick=0.006 sides=10 smooth=6 mirror
+  rib 0.880 0.020 -0.030 0.880 0.480 -0.030 0.03
+  rib 1.100 0.080 -0.100 1.100 0.350 -0.100 0.03
+  rib 1.320 0.100 -0.200 1.320 0.140 -0.200 0.03
+tube Edge.L color=indigo at=kite joint=kite sides=10 mirror
+  point 0.000 0.500 0.000 0.012
+  point 0.180 0.550 0.020 0.012
+  point 0.360 0.560 0.030 0.012
+  point 0.620 0.550 0.020 0.012
+  point 0.880 0.480 -0.030 0.012
+  point 1.100 0.350 -0.100 0.012
+  point 1.320 0.140 -0.200 0.012
+tube Spine color=indigo at=kite joint=kite
+  point 0 0.52 0.012 0.013
+  point 0 0 0.02 0.013
+  point 0 -0.66 0.012 0.013
+tube Strut.L color=indigo at=kite joint=kite mirror
+  point 0 0.10 0.02 0.009
+  point 0.62 0.24 0.045 0.009
+  point 1.10 0.24 -0.085 0.009
+
+limb Ribbon.L color=lemon joints=ribbon1.L,ribbon2.L,ribbon3.L,ribbon4.L,ribbon5.L,ribbon6.L,ribbon7.L,ribbon8.L,ribbon9.L,ribbon10.L mirror sides=20 cap=0.2
+  ring -0.20 0.018 0.004
+  ring  1.5 0.040 0.004
+  ring  6.0 0.046 0.004
+  ring  9.9 0.022 0.004
+# The lines join each grip to a wing: `aim` in the clips keeps both ends attached.
+tube Line.L color=indigo joint=line.L mirror sides=6 smooth=2
+  point 0.400 0.772 0.074 0.0032
+  point 0.62 2.79 -0.815 0.0032
+
+# ---- faces ----
+face Calm
+  size mouthCalm 1
+face Focus
+  turn lid.L 13 0 0
+  turn lid.R 13 0 0
+  turn brow.L 0 0 15
+  turn brow.R 0 0 -15
+  move brow.L 0 -0.005 0
+  move brow.R 0 -0.005 0
+face Grit
+  turn lid.L 16 0 0
+  turn lid.R 16 0 0
+  turn brow.L 0 0 18
+  turn brow.R 0 0 -18
+  move brow.L -0.002 -0.007 0.001
+  move brow.R 0.002 -0.007 0.001
+  size mouthCalm 0
+  size mouthGrit 1
+face Shout
+  turn lid.L -9 0 0
+  turn lid.R -9 0 0
+  turn brow.L 0 0 17
+  turn brow.R 0 0 -17
+  size mouthCalm 0
+  size mouthShout 1
+face Grin
+  turn lid.L 6 0 0
+  turn lid.R 6 0 0
+  turn brow.L 0 0 4
+  turn brow.R 0 0 -10
+  move brow.L 0 0.006 0
+  move brow.R 0 -0.002 0
+  size mouthCalm 0
+  size mouthGrin 1
+face Wink
+  turn lid.L 4 0 0
+  size lid.R 0
+  size eye.R 0
+  size shut.R 1
+  move brow.L 0 0.007 0
+  turn brow.R 0 0 -8
+  move brow.R 0 -0.004 0
+  size mouthCalm 0
+  size mouthGrin 1
+face Surprise
+  turn lid.L -12 0 0
+  turn lid.R -12 0 0
+  move brow.L 0 0.011 0
+  move brow.R 0 0.011 0
+  size mouthCalm 0
+  size mouthOh 1
+
+# ---- motion ----
+clip Entrance 6 smooth
+  # She rides the kite down, lands low, spins the wind around her, then plants her feet.
+  move 0     hips 0.35 1.75 -0.10
+  move 0.55  hips 0.18 1.02 -0.04
+  move 1.10  hips 0 -0.36 0
+  move 1.70  hips 0 -0.40 0
+  move 2.35  hips 0 -0.06 0
+  move 3.00  hips 0 -0.17 0
+  move 6     hips 0 -0.17 0
+  key 0      hips -14 24 -6
+  key 0.60   hips -6 12 0
+  key 1.12   hips 16 -16 0
+  key 1.75   hips 18 -16 0
+  key 2.65   hips 0 362 0
+  key 3.05   hips 3 335 -12
+  key 6      hips 3 335 -12
+  key 0      spine -8 0 0
+  key 0.60   spine -6 0 0
+  key 1.12   spine 16 0 0
+  key 1.75   spine 18 0 0
+  key 2.40   spine -10 0 0
+  key 3.05   spine 2 0 11
+  key 4.40   spine 4 0 10
+  key 6      spine 2 0 11
+  key 0      chest -8 0 0
+  key 1.12   chest 12 -8 0
+  key 1.75   chest 12 -8 0
+  key 2.40   chest -12 0 0
+  key 3.05   chest -7 14 7
+  key 6      chest -7 14 7
+  key 0      neck 14 0 0
+  key 1.12   neck -20 10 0
+  key 1.75   neck -22 12 0
+  key 2.40   neck 2 0 0
+  key 3.05   neck 0 6 -3
+  key 6      neck 0 6 -3
+  key 0      head 12 0 0
+  key 1.12   head -14 8 0
+  key 1.75   head -14 8 0
+  key 2.40   head 4 0 0
+  key 3.10   head -4 6 -4
+  key 4.10   head -4 6 -4
+  key 4.30   head 0 4 8
+  key 6      head -4 8 -5
+  # Left arm, then right arm.
+  key 0      upperarm.L 0 0 128
+  key 0.70   upperarm.L 0 0 118
+  key 1.12   upperarm.L 28 0 44
+  key 1.75   upperarm.L 34 0 48
+  key 2.10   upperarm.L 0 0 66
+  key 2.55   upperarm.L 0 0 72
+  key 3.05   upperarm.L -44 0 30
+  key 6      upperarm.L -44 0 30
+  key 0      forearm.L 0 0 14
+  key 1.12   forearm.L -8 0 14
+  key 1.75   forearm.L -8 0 14
+  key 2.40   forearm.L 0 0 6
+  key 3.05   forearm.L -58 0 -8
+  key 6      forearm.L -58 0 -8
+  key 0      upperarm.R 0 0 -128
+  key 0.70   upperarm.R 0 0 -118
+  key 1.12   upperarm.R 24 0 -56
+  key 1.75   upperarm.R 30 0 -60
+  key 2.10   upperarm.R 0 0 -66
+  key 2.55   upperarm.R 0 0 -72
+  key 3.05   upperarm.R 0 0 -112
+  key 6      upperarm.R 0 0 -112
+  key 0      forearm.R 0 0 -14
+  key 1.12   forearm.R 0 0 -10
+  key 1.75   forearm.R 0 0 -10
+  key 2.40   forearm.R 0 0 -6
+  key 3.05   forearm.R 0 0 -24
+  key 6      forearm.R 0 0 -24
+  # Left leg, then right leg.
+  key 0      thigh.L -62 0 4
+  key 0.75   thigh.L -30 0 6
+  key 1.10   thigh.L -92 0 16
+  key 1.75   thigh.L -96 0 16
+  key 2.25   thigh.L -10 0 6
+  key 2.55   thigh.L -46 0 10
+  key 2.95   thigh.L -26 0 29
+  key 6      thigh.L -26 0 29
+  key 0      shin.L 86 0 0
+  key 0.75   shin.L 34 0 0
+  key 1.10   shin.L 92 0 0
+  key 1.75   shin.L 94 0 0
+  key 2.25   shin.L 14 0 0
+  key 2.55   shin.L 70 0 0
+  key 2.95   shin.L 28 0 0
+  key 6      shin.L 28 0 0
+  key 0      foot.L 30 0 0
+  key 0.75   foot.L 24 0 0
+  key 1.10   foot.L -16 0 -16
+  key 1.75   foot.L -16 0 -16
+  key 2.25   foot.L -4 0 -6
+  key 2.95   foot.L -5 0 -17
+  key 6      foot.L -5 0 -17
+  key 0      thigh.R 10 0 -4
+  key 0.75   thigh.R -8 0 -8
+  key 1.10   thigh.R -14 0 -58
+  key 1.75   thigh.R -14 0 -60
+  key 2.25   thigh.R -6 0 -8
+  key 2.95   thigh.R 4 0 -2
+  key 6      thigh.R 4 0 -2
+  key 0      shin.R 34 0 0
+  key 0.75   shin.R 18 0 0
+  key 1.10   shin.R 6 0 0
+  key 1.75   shin.R 6 0 0
+  key 2.25   shin.R 10 0 0
+  key 2.95   shin.R 4 0 0
+  key 6      shin.R 4 0 0
+  key 0      foot.R 34 0 0
+  key 0.75   foot.R 22 0 0
+  key 1.10   foot.R -10 0 56
+  key 1.75   foot.R -10 0 58
+  key 2.25   foot.R -4 0 8
+  key 2.95   foot.R -11 0 14
+  key 6      foot.R -11 0 14
+  # The kite carries her down, sweeps round, and stops behind her like a banner.
+  move 0     kite 0.35 2.15 0.55
+  move 0.60  kite 0.15 1.25 0.45
+  move 1.15  kite 0 0.55 0.10
+  move 1.75  kite -0.55 0.35 0.05
+  move 2.15  kite -0.75 0.60 0.55
+  move 2.60  kite 0.55 0.75 0.25
+  move 3.20  kite 0.04 -0.62 0.05
+  move 4.50  kite 0.05 -0.56 0.05
+  move 6     kite 0.04 -0.62 0.05
+  key 0      kite 38 0 -5
+  key 0.60   kite 30 0 4
+  key 1.15   kite 8 0 -3
+  key 1.75   kite 0 14 20
+  key 2.15   kite -10 0 34
+  key 2.60   kite -8 0 -26
+  key 3.20   kite -4 0 6
+  key 3.50   kite -4 0 -2
+  key 4.50   kite -4 0 3
+  key 6      kite -6 0 0
+  face 0     Focus
+  face 1.05  Grit
+  face 1.95  Shout
+  face 2.95  Grin
+  face 4.20  Wink
+  face 4.95  Grin
+  ground 1.10 6 Shoe.L,Shoe.R,Sole.L,Sole.R
+  spring tail1,tail2,tail3,tail4,tail5,tail6,tail7,tail8 stiff=2.6 drag=0.05 radius=0.045 wind=5.5,0,-2.5
+  spring sashA1,sashA2,sashA3,sashA4 stiff=0.8 drag=0.05 radius=0.022 wind=2.4,0,0
+  spring sashB1,sashB2,sashB3 stiff=0.8 drag=0.05 radius=0.022 wind=2.4,0,0
+  spring ribbon1.L,ribbon2.L,ribbon3.L,ribbon4.L,ribbon5.L,ribbon6.L,ribbon7.L,ribbon8.L,ribbon9.L,ribbon10.L stiff=0 drag=0.05 gravity=-5 radius=0.03 wind=5,0,-2
+  spring ribbon1.R,ribbon2.R,ribbon3.R,ribbon4.R,ribbon5.R,ribbon6.R,ribbon7.R,ribbon8.R,ribbon9.R,ribbon10.R stiff=0 drag=0.055 gravity=-5 radius=0.03 wind=5,0,-2
+  aim line.L wing.L
+  aim line.R wing.R
+  # Camera: time, yaw, pitch, height, span, x, z. Two rows at one time make a cut.
+  shot 0     -24 -12 3.10 4.40 0.15
+  shot 1.00  -14 -4 1.70 3.80
+  shot 1.08  24 1 0.66 1.75
+  shot 1.74  30 1 0.70 1.62
+  shot 1.75  12 -2 1.40 3.70
+  shot 2.70  2 -2 1.36 3.50
+  shot 3.35  -6 -3 1.22 3.05
+  shot 3.85  -8 -3 1.22 2.95
+  shot 3.86  4 0 1.36 0.86 0.02
+  shot 4.90  10 0 1.36 0.78 0.02
+  shot 4.91  -14 -6 1.24 3.20
+  shot 6     -20 -6 1.22 2.95
+
+clip Stance 4
+  # Her last pose from the entrance, breathing while the wind blows.
+  move 0 hips 0 -0.17 0
+  move 2 hips 0 -0.178 0
+  move 4 hips 0 -0.17 0
+  key 0 hips 3 -25 -12
+  key 4 hips 3 -25 -12
+  key 0 spine 2 0 11
+  key 2 spine 4 0 11
+  key 4 spine 2 0 11
+  key 0 chest -7 14 7
+  key 2 chest -4 13 7
+  key 4 chest -7 14 7
+  key 0 neck 0 6 -3
+  key 2 neck -2 6 -3
+  key 4 neck 0 6 -3
+  key 0 head -4 8 -5
+  key 2 head -5 10 -4
+  key 4 head -4 8 -5
+  key 0 upperarm.L -44 0 30
+  key 2 upperarm.L -46 0 32
+  key 4 upperarm.L -44 0 30
+  key 0 forearm.L -58 0 -8
+  key 4 forearm.L -58 0 -8
+  key 0 upperarm.R 0 0 -112
+  key 2 upperarm.R 0 0 -115
+  key 4 upperarm.R 0 0 -112
+  key 0 forearm.R 0 0 -24
+  key 4 forearm.R 0 0 -24
+  key 0 thigh.L -26 0 29
+  key 2 thigh.L -27.5 0 29
+  key 4 thigh.L -26 0 29
+  key 0 shin.L 28 0 0
+  key 2 shin.L 31 0 0
+  key 4 shin.L 28 0 0
+  key 0 foot.L -5 0 -17
+  key 2 foot.L -6.5 0 -17
+  key 4 foot.L -5 0 -17
+  key 0 thigh.R 4 0 -2
+  key 2 thigh.R 2.5 0 -2
+  key 4 thigh.R 4 0 -2
+  key 0 shin.R 4 0 0
+  key 2 shin.R 7 0 0
+  key 4 shin.R 4 0 0
+  key 0 foot.R -11 0 14
+  key 2 foot.R -12.5 0 14
+  key 4 foot.R -11 0 14
+  move 0 kite 0.04 -0.62 0.05
+  move 1 kite 0.07 -0.57 0.05
+  move 2 kite 0.04 -0.62 0.05
+  move 3 kite 0.01 -0.67 0.05
+  move 4 kite 0.04 -0.62 0.05
+  key 0 kite -6 0 0
+  key 1 kite -5 0 3
+  key 2 kite -6 0 0
+  key 3 kite -7 0 -3
+  key 4 kite -6 0 0
+  face 0 Grin
+  ground 0 4 Shoe.L,Shoe.R,Sole.L,Sole.R
+  spring tail1,tail2,tail3,tail4,tail5,tail6,tail7,tail8 stiff=2.6 drag=0.05 radius=0.045 wind=5.5,0,-2.5
+  spring sashA1,sashA2,sashA3,sashA4 stiff=0.8 drag=0.05 radius=0.022 wind=2.4,0,0
+  spring sashB1,sashB2,sashB3 stiff=0.8 drag=0.05 radius=0.022 wind=2.4,0,0
+  spring ribbon1.L,ribbon2.L,ribbon3.L,ribbon4.L,ribbon5.L,ribbon6.L,ribbon7.L,ribbon8.L,ribbon9.L,ribbon10.L stiff=0 drag=0.05 gravity=-5 radius=0.03 wind=5,0,-2
+  spring ribbon1.R,ribbon2.R,ribbon3.R,ribbon4.R,ribbon5.R,ribbon6.R,ribbon7.R,ribbon8.R,ribbon9.R,ribbon10.R stiff=0 drag=0.055 gravity=-5 radius=0.03 wind=5,0,-2
+  aim line.L wing.L
+  aim line.R wing.R

@@ -18,14 +18,23 @@ Units are metres and degrees, +Y is up, the figure faces +Z and its left side is
     ball Eye color=white at=head pos=0.03,0.07,0.08 size=0.014 mirror
     tube Strap color=leather joint=chest
       point X Y Z RADIUS [FLAT]
-    clip Idle 4
+    sheet Sail color=red joint=kite thick=0.004
+      rib AX AY AZ BX BY BZ [BOW]
+    face Grin
+      turn brow.L 0 0 6
+      size mouthGrin 1
+    clip Idle 4 smooth
       key TIME JOINT RX RY RZ
+      face TIME Grin
+      spring tail1,tail2,tail3 stiff=3 wind=0,0,-4
 
 `bump` and `paint` rows sculpt and colour a body, limb or ball. The full guide is in
 `.agents/skills/flint-figure/SKILL.md`.
 """
 from std.collections import Dict
 from std.math import cos, exp, floor, isfinite, pi, pow, sin, sqrt
+from flint.anim.skinning import quat_from_matrix
+from flint.anim.spring_bones import DirectSpringChain
 from flint.assets.image import srgb_u8_to_linear
 from flint.assets.model import NativeAnimation, NativeChannel, NativeMesh, NativeModel, NativeNode, NativeSkin
 from flint.assets.retopo_bake import inspect_mesh_topology
@@ -35,6 +44,9 @@ from flint.procedural.scalar_expr import eval_scalar_expr
 comptime _DEG = Float32(pi / 180.0)
 comptime _TAU = Float32(2.0 * pi)
 comptime _MAX_VERTICES = 2_000_000
+comptime HIDDEN = Float32(0.001)
+comptime _BAKE_RATE = Float32(24)
+comptime _SNAP = Float32(1.0 / 12.0)
 
 
 # ============================================================================
@@ -102,11 +114,25 @@ struct FigureJoint(Copyable, Movable):
     var name: String
     var parent: Int
     var position: Vec3
+    var hidden: Bool
 
-    def __init__(out self, name: String, parent: Int, position: Vec3):
+    def __init__(out self, name: String, parent: Int, position: Vec3, hidden: Bool = False):
         self.name = name
         self.parent = parent
         self.position = position
+        self.hidden = hidden
+
+
+struct FigureCollider(Copyable, Movable):
+    """A capsule between two joints that hair and cloth cannot enter."""
+    var first: Int
+    var second: Int
+    var radius: Float32
+
+    def __init__(out self, first: Int, second: Int, radius: Float32):
+        self.first = first
+        self.second = second
+        self.radius = radius
 
 
 struct FigureReport(Copyable, Movable):
@@ -117,6 +143,10 @@ struct FigureReport(Copyable, Movable):
     var triangles: Int
     var joints: Int
     var clips: Int
+    var clip_names: List[String]
+    var shots: List[String]
+    var shot_clips: List[String]
+    var shot_rows: List[List[List[Float32]]]
     var low: Vec3
     var high: Vec3
     var problems: List[String]
@@ -129,6 +159,10 @@ struct FigureReport(Copyable, Movable):
         self.triangles = 0
         self.joints = 0
         self.clips = 0
+        self.clip_names = List[String]()
+        self.shots = List[String]()
+        self.shot_clips = List[String]()
+        self.shot_rows = List[List[List[Float32]]]()
         self.low = Vec3()
         self.high = Vec3()
         self.problems = List[String]()
@@ -145,6 +179,10 @@ struct FigureReport(Copyable, Movable):
         out += ',"triangles":' + String(self.triangles) + ',"joints":' + String(self.joints)
         out += ',"clips":' + String(self.clips) + ',"height":' + String(self.high.y - self.low.y)
         out += ',"low":' + _json_vec(self.low) + ',"high":' + _json_vec(self.high)
+        out += ',"clip_names":' + _json_list(self.clip_names) + ',"shots":['
+        for i in range(len(self.shots)):
+            out += ("," if i > 0 else "") + self.shots[i]
+        out += "]"
         out += ',"problems":' + _json_list(self.problems) + ',"notes":' + _json_list(self.notes) + "}"
         return out^
 
@@ -174,6 +212,7 @@ struct FigureRecipe(Copyable, Movable):
     var colors: Dict[String, FigureColor]
     var joints: List[FigureJoint]
     var blocks: List[FigureBlock]
+    var colliders: List[FigureCollider]
 
     def __init__(out self):
         self.name = "Figure"
@@ -181,6 +220,7 @@ struct FigureRecipe(Copyable, Movable):
         self.colors = Dict[String, FigureColor]()
         self.joints = List[FigureJoint]()
         self.blocks = List[FigureBlock]()
+        self.colliders = List[FigureCollider]()
 
     def number(self, word: String) raises -> Float32:
         """Evaluates a number, a parameter or an expression without spaces."""
@@ -285,8 +325,12 @@ def _allowed_rows(kind: String) -> String:
         return " bump bumps paint paints "
     if kind == "tube":
         return " point "
+    if kind == "sheet":
+        return " rib paint paints "
+    if kind == "face":
+        return " turn move size "
     if kind == "clip":
-        return " key move "
+        return " key move size face wave spring aim ground plant shot "
     return ""
 
 
@@ -300,6 +344,8 @@ def _allowed_options(kind: String) -> String:
         return common + "size fill width thick taper jitter steps "
     if kind == "ball":
         return common + "size sides "
+    if kind == "sheet":
+        return common + "sides smooth thick "
     if kind == "tube":
         return common + "sides smooth cap closed up "
     return ""
@@ -361,21 +407,36 @@ def _parse_line(mut recipe: FigureRecipe, words: List[String], line: String, lin
         recipe.colors[words[1]] = color^
         return
     if head == "joint":
-        if len(words) != 6:
-            raise Error("joint NAME PARENT X Y Z (use - for no parent)")
+        var hidden = len(words) == 7 and words[6] == "hidden"
+        if len(words) != 6 and not hidden:
+            raise Error("joint NAME PARENT X Y Z [hidden] (use - for no parent)")
         var position = Vec3(recipe.number(words[3]), recipe.number(words[4]), recipe.number(words[5]))
-        _add_joint(recipe, words[1], words[2], position)
+        _add_joint(recipe, words[1], words[2], position, hidden)
         if words[1].endswith(".L"):
-            _add_joint(recipe, _other_side(words[1]), _other_side(words[2]), Vec3(-position.x, position.y, position.z))
+            _add_joint(recipe, _other_side(words[1]), _other_side(words[2]), Vec3(-position.x, position.y, position.z), hidden)
         return
-    if _allowed_rows(head) != "":
+    if head == "collide":
+        if len(words) != 4:
+            raise Error("collide JOINT JOINT RADIUS")
+        var radius = recipe.number(words[3])
+        if radius <= 0:
+            raise Error("a collider's radius must be above zero")
+        recipe.colliders.append(FigureCollider(recipe.joint_index(words[1]), recipe.joint_index(words[2]), radius))
+        if words[1].endswith(".L") or words[2].endswith(".L"):
+            recipe.colliders.append(FigureCollider(recipe.joint_index(_other_side(words[1])), recipe.joint_index(_other_side(words[2])), radius))
+        return
+    # `face NAME` opens a block, while `face TIME NAME` inside a clip is one of its rows.
+    var face_row = head == "face" and len(words) == 3 and len(recipe.blocks) > 0 and recipe.blocks[len(recipe.blocks) - 1].kind == "clip"
+    if _allowed_rows(head) != "" and not face_row:
         if len(words) < 2 or "=" in words[1]:
             raise Error(head + " needs a name")
         var block = FigureBlock(head, words[1], line_no)
         if head == "clip":
-            if len(words) != 3:
-                raise Error("clip NAME SECONDS")
+            if len(words) != 3 and not (len(words) == 4 and words[3] == "smooth"):
+                raise Error("clip NAME SECONDS [smooth]")
             block.options["seconds"] = words[2]
+            if len(words) == 4:
+                block.options["smooth"] = "1"
             recipe.blocks.append(block^)
             return
         var allowed = _allowed_options(head)
@@ -400,14 +461,14 @@ def _parse_line(mut recipe: FigureRecipe, words: List[String], line: String, lin
     last.rows.append(row^)
 
 
-def _add_joint(mut recipe: FigureRecipe, name: String, parent: String, position: Vec3) raises:
+def _add_joint(mut recipe: FigureRecipe, name: String, parent: String, position: Vec3, hidden: Bool) raises:
     for joint in recipe.joints:
         if joint.name == name:
             raise Error("joint '" + name + "' is defined twice")
     var index = -1 if parent == "-" else recipe.joint_index(parent)
     if index < 0 and len(recipe.joints) > 0:
         raise Error("only the first joint can have no parent")
-    recipe.joints.append(FigureJoint(name, index, position))
+    recipe.joints.append(FigureJoint(name, index, position, hidden))
 
 
 # ============================================================================
@@ -645,12 +706,95 @@ def _scaled(ring: _Ring, scale: Float32, offset: Vec3) -> _Ring:
 # 4. Building
 # ============================================================================
 
+struct _Track(Copyable, Movable):
+    """Values for one joint: turns in degrees (path 1), offsets (path 0) or sizes (path 2)."""
+    var joint: Int
+    var path: Int
+    var times: List[Float32]
+    var values: List[Vec3]
+
+    def __init__(out self, joint: Int, path: Int):
+        self.joint = joint
+        self.path = path
+        self.times = List[Float32]()
+        self.values = List[Vec3]()
+
+    def add(mut self, time: Float32, value: Vec3) raises:
+        if len(self.times) > 0 and time <= self.times[len(self.times) - 1]:
+            raise Error("keys for one joint must run forward in time")
+        self.times.append(time)
+        self.values.append(value)
+
+    def sample(self, time: Float32) -> Vec3:
+        """Reads the track through every key, easing in and out without overshoot."""
+        var n = len(self.times)
+        if n == 1 or time <= self.times[0]:
+            return self.values[0]
+        if time >= self.times[n - 1]:
+            return self.values[n - 1]
+        var i = 0
+        while self.times[i + 1] < time:
+            i += 1
+        var h = self.times[i + 1] - self.times[i]
+        var t = (time - self.times[i]) / h
+        var a = self.values[i]
+        var b = self.values[i + 1]
+        var m0 = self.slope(i)
+        var m1 = self.slope(i + 1)
+        var t2 = t * t
+        var t3 = t2 * t
+        return a * (2 * t3 - 3 * t2 + 1) + m0 * (h * (t3 - 2 * t2 + t)) + b * (3 * t2 - 2 * t3) + m1 * (h * (t3 - t2))
+
+    def slope(self, i: Int) -> Vec3:
+        if i == 0 or i == len(self.times) - 1:
+            return Vec3()
+        var h0 = self.times[i] - self.times[i - 1]
+        var h1 = self.times[i + 1] - self.times[i]
+        var a = (self.values[i] - self.values[i - 1]) * (1 / h0)
+        var b = (self.values[i + 1] - self.values[i]) * (1 / h1)
+        return Vec3(_between(a.x, b.x, h0, h1), _between(a.y, b.y, h0, h1), _between(a.z, b.z, h0, h1))
+
+
+def _between(a: Float32, b: Float32, h0: Float32, h1: Float32) -> Float32:
+    """A key's slope: level at a turning point, otherwise a mean that cannot overshoot."""
+    if a * b <= 0:
+        return 0
+    var w0 = 2 * h1 + h0
+    var w1 = h1 + 2 * h0
+    return (w0 + w1) / (w0 / a + w1 / b)
+
+
+struct _Face(Copyable, Movable):
+    """A named set of joint values. Joints that other faces use return to rest."""
+    var name: String
+    var tracks: List[_Track]
+
+    def __init__(out self, name: String):
+        self.name = name
+        self.tracks = List[_Track]()
+
+
+struct _Hold(Copyable, Movable):
+    """A stretch of a clip in which parts rest on the ground, or one part stays where it was."""
+    var start: Float32
+    var stop: Float32
+    var parts: List[Int]
+    var plant: Bool
+
+    def __init__(out self, start: Float32, stop: Float32, var parts: List[Int], plant: Bool):
+        self.start = start
+        self.stop = stop
+        self.parts = parts^
+        self.plant = plant
+
+
 struct _Builder(Movable):
     var recipe: FigureRecipe
     var model: NativeModel
     var report: FigureReport
     var outlines: Dict[String, List[_Ring]]
     var used: List[Bool]
+    var faces: List[_Face]
 
     def __init__(out self, var recipe: FigureRecipe):
         self.used = List[Bool](length=len(recipe.joints), fill=False)
@@ -658,6 +802,7 @@ struct _Builder(Movable):
         self.model = NativeModel()
         self.report = FigureReport()
         self.outlines = Dict[String, List[_Ring]]()
+        self.faces = List[_Face]()
 
     def option(self, block: FigureBlock, key: String, fallback: Float32) raises -> Float32:
         return self.recipe.number(block.text(key)) if block.has(key) else fallback
@@ -944,7 +1089,7 @@ struct _Builder(Movable):
         var upper = chain[0]
         var share = Float32(0)
         for i in range(1, last + 1):
-            var w = _smooth(Float32(i) - blend, Float32(i) + blend, s)
+            var w = _smooth(Float32(i) - blend, Float32(i) + blend, s) if blend >= 0 else max(Float32(0), min(Float32(1), s * Float32(last) - Float32(i - 1)))
             if w > 0:
                 lower = chain[i - 1]
                 upper = chain[i]
@@ -1212,6 +1357,8 @@ struct _Builder(Movable):
             ring.ahead = rows[i][1]
             ring.behind = rows[i][1]
             rings.append(ring)
+        for i in range(len(rings)):
+            rings[i].chain = Float32(i) / Float32(max(1, len(rings) - 1))
         _orient(rings, self.recipe.vector(block.text("up")) if block.has("up") else Vec3(0, 0, 1), closed)
         var part = _Part()
         var sides = self.count(block, "sides", 14, 3, 256)
@@ -1224,55 +1371,534 @@ struct _Builder(Movable):
     def base(self, block: FigureBlock) raises -> Vec3:
         return self.recipe.color(block.text("color")).linear() if block.has("color") else FigureColor().linear()
 
-    def clip(mut self, block: FigureBlock) raises:
-        var animation = NativeAnimation()
-        animation.name = block.name
-        animation.duration = self.recipe.number(block.text("seconds"))
-        if animation.duration <= 0:
-            raise Error("clip " + block.name + " needs a length above zero")
+    def sheet(mut self, block: FigureBlock) raises:
+        """Cloth stretched between two edges. Each rib runs from edge A to edge B; BOW bends its middle outward."""
+        var table = List[List[Float32]]()
+        var along: List[Float32] = [0]
         for row in block.rows:
+            if row.kind != "rib":
+                continue
             try:
-                if len(row.words) != 5:
-                    raise Error(row.kind + " TIME JOINT X Y Z")
-                var time = self.recipe.number(row.words[0])
-                var joint = self.recipe.joint_index(row.words[1])
-                var value = Vec3(self.recipe.number(row.words[2]), self.recipe.number(row.words[3]), self.recipe.number(row.words[4]))
-                if time < 0 or time > animation.duration:
-                    raise Error("the time is outside the clip")
-                var path = 1 if row.kind == "key" else 0
-                var found = -1
-                for c in range(len(animation.channels)):
-                    if animation.channels[c].node == joint and animation.channels[c].path == path:
-                        found = c
-                if found < 0:
-                    var channel = NativeChannel()
-                    channel.node = joint
-                    channel.path = path
-                    animation.channels.append(channel^)
-                    found = len(animation.channels) - 1
-                ref track = animation.channels[found]
-                if len(track.times) > 0 and time <= track.times[len(track.times) - 1]:
-                    raise Error("keys for one joint must run forward in time")
-                track.times.append(time)
-                if path == 1:
-                    var q = _euler(value)
-                    var n = len(track.values)
-                    if n >= 4 and q.x * track.values[n - 4] + q.y * track.values[n - 3] + q.z * track.values[n - 2] + q.w * track.values[n - 1] < 0:
-                        q = Quat(-q.x, -q.y, -q.z, -q.w)
-                    track.values.append(q.x)
-                    track.values.append(q.y)
-                    track.values.append(q.z)
-                    track.values.append(q.w)
-                else:
-                    var rest = self.model.nodes[joint].base_translation + value
-                    track.values.append(rest.x)
-                    track.values.append(rest.y)
-                    track.values.append(rest.z)
+                var r = self.numbers(row, 6, 7, "rib AX AY AZ BX BY BZ [BOW]")
+                if len(r) < 7:
+                    r.append(0)
+                if len(table) > 0:
+                    ref last = table[len(table) - 1]
+                    var a = Vec3(r[0] - last[0], r[1] - last[1], r[2] - last[2]).length()
+                    var b = Vec3(r[3] - last[3], r[4] - last[4], r[5] - last[5]).length()
+                    if a + b < 1e-6:
+                        raise Error("this rib repeats the one before")
+                    along.append(along[len(along) - 1] + (a + b) * 0.5)
+                table.append(r^)
             except e:
                 raise Error("line " + String(row.line) + ": " + String(e))
-        if len(animation.channels) == 0:
+        if len(table) < 2:
+            raise Error("sheet " + block.name + " needs at least two rib rows")
+        var thick = self.option(block, "thick", 0.004)
+        if thick <= 0:
+            raise Error("thick must be above zero")
+        var sides = self.count(block, "sides", 16, 1, 256)
+        var rows = _monotone_columns(table, self.count(block, "smooth", 6, 1, 64), along)
+        var across = sides + 1
+        var middle = List[Vec3]()
+        for r in rows:
+            for k in range(across):
+                var t = Float32(k) / Float32(sides)
+                middle.append(Vec3(r[0] + (r[3] - r[0]) * t, r[1] + (r[4] - r[1]) * t, r[2] + (r[5] - r[2]) * t))
+        # Bow along the flat sheet's own normal, then give it two faces.
+        var count = len(rows)
+        var flat = _grid_normals(middle, count, across)
+        for i in range(count):
+            for k in range(across):
+                var t = Float32(k) / Float32(sides)
+                middle[i * across + k] = middle[i * across + k] + flat[i * across + k] * (rows[i][6] * 4 * t * (1 - t))
+        var normals = _grid_normals(middle, count, across)
+        var part = _Part()
+        for side in range(2):
+            for i in range(len(middle)):
+                _ = part.add(middle[i] + normals[i] * (thick * (Float32(-0.5) if side == 0 else Float32(0.5))),
+                             Float32(i // across) / Float32(max(1, count - 1)))
+        var top = count * across
+        for r in range(count - 1):
+            for k in range(sides):
+                var a = r * across + k
+                part.quad(top + a, top + a + 1, top + a + across + 1, top + a + across)
+                part.quad(a + 1, a, a + across, a + across + 1)
+        var last = (count - 1) * across
+        for k in range(sides):
+            part.quad(k, k + 1, top + k + 1, top + k)
+            part.quad(top + last + k, top + last + k + 1, last + k + 1, last + k)
+        for r in range(count - 1):
+            var a = r * across
+            part.quad(a, top + a, top + a + across, a + across)
+            var b = a + sides
+            part.quad(top + b, b, b + across, top + b + across)
+        self.sculpt(part, block, self.base(block))
+        self.finish(part, block, self.chain(block), len(self.chain(block)) > 1)
+
+    # -- motion ---------------------------------------------------------------
+
+    def vec(self, row: FigureRow, first: Int) raises -> Vec3:
+        return Vec3(self.recipe.number(row.words[first]), self.recipe.number(row.words[first + 1]), self.recipe.number(row.words[first + 2]))
+
+    def rest(self, joint: Int, path: Int) -> Vec3:
+        """The value a joint has when nothing moves it."""
+        if path != 2:
+            return Vec3()
+        return Vec3(HIDDEN, HIDDEN, HIDDEN) if self.recipe.joints[joint].hidden else Vec3(1, 1, 1)
+
+    def size_value(self, word: String) raises -> Vec3:
+        var v = self.recipe.vector(word)
+        if min(v.x, min(v.y, v.z)) < 0:
+            raise Error("a size cannot be below zero")
+        return Vec3(max(v.x, HIDDEN), max(v.y, HIDDEN), max(v.z, HIDDEN))
+
+    def face(mut self, block: FigureBlock) raises:
+        for known in self.faces:
+            if known.name == block.name:
+                raise Error("two faces are named '" + block.name + "'")
+        var face = _Face(block.name)
+        for row in block.rows:
+            try:
+                var path = 1 if row.kind == "turn" else (0 if row.kind == "move" else 2)
+                if len(row.words) != (2 if path == 2 else 4):
+                    raise Error("a face takes turn JOINT RX RY RZ, move JOINT X Y Z and size JOINT S")
+                var track = _Track(self.recipe.joint_index(row.words[0]), path)
+                track.add(0, self.size_value(row.words[1]) if path == 2 else self.vec(row, 1))
+                face.tracks.append(track^)
+            except e:
+                raise Error("line " + String(row.line) + ": " + String(e))
+        self.faces.append(face^)
+
+    def face_value(self, name: String, joint: Int, path: Int) raises -> Vec3:
+        for face in self.faces:
+            if face.name != name:
+                continue
+            for track in face.tracks:
+                if track.joint == joint and track.path == path:
+                    return track.values[0]
+            return self.rest(joint, path)
+        raise Error("there is no face named '" + name + "'")
+
+    def face_channels(self) -> List[Tuple[Int, Int]]:
+        """Every joint and kind of value that any face changes."""
+        var out = List[Tuple[Int, Int]]()
+        for face in self.faces:
+            for track in face.tracks:
+                var found = False
+                for known in out:
+                    if known[0] == track.joint and known[1] == track.path:
+                        found = True
+                if not found:
+                    out.append((track.joint, track.path))
+        return out^
+
+    def export_faces(mut self) raises:
+        """Each face is also a short clip, so that a game or viewer can show it alone."""
+        var channels = self.face_channels()
+        var faces = self.faces.copy()
+        for face in faces:
+            var tracks = List[_Track]()
+            for channel in channels:
+                var track = _Track(channel[0], channel[1])
+                var value = self.face_value(face.name, channel[0], channel[1])
+                track.add(0, value)
+                track.add(1, value)
+                tracks.append(track^)
+            self.model.animations.append(self.bake("Face " + face.name, 1, tracks, False))
+
+    def bake(self, name: String, seconds: Float32, tracks: List[_Track], smooth: Bool) -> NativeAnimation:
+        var animation = NativeAnimation()
+        animation.name = name
+        animation.duration = seconds
+        for track in tracks:
+            var channel = NativeChannel()
+            channel.node = track.joint
+            channel.path = track.path
+            var times = track.times.copy()
+            if smooth and len(times) > 1:
+                times = _even_times(seconds)
+            for time in times:
+                var value = track.sample(time)
+                channel.times.append(time)
+                if track.path == 1:
+                    var q = _euler(value)
+                    var n = len(channel.values)
+                    if n >= 4 and q.x * channel.values[n - 4] + q.y * channel.values[n - 3] + q.z * channel.values[n - 2] + q.w * channel.values[n - 1] < 0:
+                        q = Quat(-q.x, -q.y, -q.z, -q.w)
+                    channel.values.append(q.x)
+                    channel.values.append(q.y)
+                    channel.values.append(q.z)
+                    channel.values.append(q.w)
+                else:
+                    var v = self.model.nodes[track.joint].base_translation + value if track.path == 0 else value
+                    channel.values.append(v.x)
+                    channel.values.append(v.y)
+                    channel.values.append(v.z)
+            animation.channels.append(channel^)
+        return animation^
+
+    def clip(mut self, block: FigureBlock) raises:
+        var seconds = self.recipe.number(block.text("seconds"))
+        if seconds <= 0 or seconds > 120:
+            raise Error("clip " + block.name + " needs a length above zero and up to 120 seconds")
+        var tracks = List[_Track]()
+        var waved = List[Int]()
+        var holds = List[_Hold]()
+        var springs = List[FigureRow]()
+        var aims = List[FigureRow]()
+        var face_times = List[Float32]()
+        var face_names = List[String]()
+        var shots = String("")
+        var shot_rows = List[List[Float32]]()
+        var last_shot = Float32(-1)
+        for row in block.rows:
+            try:
+                if row.kind == "spring":
+                    springs.append(row.copy())
+                    continue
+                if row.kind == "aim":
+                    aims.append(row.copy())
+                    continue
+                if row.kind == "wave":
+                    self.wave(row, seconds, tracks, waved)
+                    continue
+                if len(row.words) == 0:
+                    raise Error(row.kind + " needs a time")
+                var time = self.recipe.number(row.words[0])
+                if time < 0 or time > seconds + 1e-4:
+                    raise Error("the time is outside the clip")
+                if row.kind == "face":
+                    if len(row.words) != 2:
+                        raise Error("face TIME NAME")
+                    if len(face_times) > 0 and time < face_times[len(face_times) - 1] + _SNAP:
+                        raise Error("faces need a twelfth of a second between them")
+                    if len(face_times) == 0 and time > 0:
+                        raise Error("the first face starts at time 0")
+                    if len(self.faces) > 0:
+                        _ = self.face_value(row.words[1], 0, 1)
+                    else:
+                        raise Error("there is no face named '" + row.words[1] + "'")
+                    face_times.append(time)
+                    face_names.append(row.words[1])
+                    continue
+                if row.kind == "ground" or row.kind == "plant":
+                    if len(row.words) != 3:
+                        raise Error(row.kind + " START STOP PART")
+                    var stop = self.recipe.number(row.words[1])
+                    if stop <= time or stop > seconds + 1e-4 or (len(holds) > 0 and time < holds[len(holds) - 1].stop - 1e-4):
+                        raise Error("holds must run forward, without overlap, inside the clip")
+                    var parts = List[Int]()
+                    for name in _split(row.words[2], ","):
+                        parts.append(self.part_index(name))
+                    holds.append(_Hold(time, stop, parts^, row.kind == "plant"))
+                    continue
+                if row.kind == "shot":
+                    var r = self.numbers(row, 5, 7, "shot TIME YAW PITCH HEIGHT SPAN [X] [Z]")
+                    if time < last_shot:
+                        raise Error("shots must run forward in time; two at one time make a cut")
+                    last_shot = time
+                    while len(r) < 7:
+                        r.append(0)
+                    if r[4] <= 0:
+                        raise Error("a shot's span must be above zero")
+                    shots += "," if shots != "" else ""
+                    shots += "["
+                    for i in range(7):
+                        shots += ("," if i > 0 else "") + String(r[i])
+                    shots += "]"
+                    shot_rows.append(r^)
+                    continue
+                var path = 1 if row.kind == "key" else (0 if row.kind == "move" else 2)
+                if len(row.words) != (3 if path == 2 else 5):
+                    raise Error("size TIME JOINT S" if path == 2 else row.kind + " TIME JOINT X Y Z")
+                var joint = self.recipe.joint_index(row.words[1])
+                if joint in waved and path == 1:
+                    raise Error("a wave already turns " + row.words[1])
+                var at = _find_track(tracks, joint, path)
+                tracks[at].add(time, self.size_value(row.words[2]) if path == 2 else self.vec(row, 2))
+            except e:
+                raise Error("line " + String(row.line) + ": " + String(e))
+        if len(face_times) > 0:
+            for channel in self.face_channels():
+                for track in tracks:
+                    if track.joint == channel[0] and track.path == channel[1]:
+                        raise Error("clip " + block.name + " moves " + self.recipe.joints[channel[0]].name + " by hand and with faces")
+                var track = _Track(channel[0], channel[1])
+                for i in range(len(face_times)):
+                    if i > 0:
+                        track.add(face_times[i], self.face_value(face_names[i - 1], channel[0], channel[1]))
+                    track.add(face_times[i] + (_SNAP * 0.98 if i > 0 else Float32(0)), self.face_value(face_names[i], channel[0], channel[1]))
+                tracks.append(track^)
+        if len(tracks) == 0:
             raise Error("clip " + block.name + " has no keys")
-        self.model.animations.append(animation^)
+        var smooth = block.has("smooth")
+        self.model.animations.append(self.bake(block.name, seconds, tracks, smooth))
+        if len(holds) > 0:
+            self.hold(len(self.model.animations) - 1, seconds, holds)
+        for row in springs:
+            try:
+                self.spring(len(self.model.animations) - 1, seconds, row, not smooth)
+            except e:
+                raise Error("line " + String(row.line) + ": " + String(e))
+        for row in aims:
+            try:
+                self.aim(len(self.model.animations) - 1, seconds, row)
+            except e:
+                raise Error("line " + String(row.line) + ": " + String(e))
+        if shots != "":
+            self.report.shots.append('{"clip":"' + _json(block.name) + '","seconds":' + String(seconds) + ',"rows":[' + shots + "]}")
+            self.report.shot_clips.append(block.name)
+            self.report.shot_rows.append(shot_rows^)
+
+    def wave(self, row: FigureRow, seconds: Float32, mut tracks: List[_Track], mut waved: List[Int]) raises:
+        """A ripple along a chain: each joint repeats the one before a little later and wider."""
+        if len(row.words) < 3 or len(row.words) > 5:
+            raise Error("wave JOINT,JOINT,... RX,RY,RZ CYCLES [LAG] [BASE_X,BASE_Y,BASE_Z]")
+        var swing = self.recipe.vector(row.words[1])
+        var cycles = self.recipe.number(row.words[2])
+        var lag = self.recipe.number(row.words[3]) if len(row.words) > 3 else Float32(0.14)
+        var base = self.recipe.vector(row.words[4]) if len(row.words) > 4 else Vec3()
+        var names = _split(row.words[0], ",")
+        for i in range(len(names)):
+            var joint = self.recipe.joint_index(names[i])
+            if joint in waved:
+                raise Error("two waves turn " + names[i])
+            waved.append(joint)
+            var at = _find_track(tracks, joint, 1)
+            if len(tracks[at].times) > 0:
+                raise Error("a key already turns " + names[i])
+            var reach = (Float32(i) + 1) / Float32(len(names))
+            for time in _even_times(seconds):
+                var phase = _TAU * (cycles * time / seconds - lag * Float32(i))
+                var flutter = sin(phase) + 0.22 * sin(2 * phase + 1.1)
+                tracks[at].add(time, base * (Float32(1) if i == 0 else Float32(0.35)) + swing * (flutter * (0.45 + 0.55 * reach)))
+
+    def spring(mut self, index: Int, seconds: Float32, row: FigureRow, loops: Bool) raises:
+        """Simulates hair, ribbons or cloth tails along a chain with Flint's spring solver and keeps the result as keys."""
+        if len(row.words) < 1:
+            raise Error("spring JOINT,JOINT,... [stiff=] [drag=] [gravity=] [radius=] [wind=X,Y,Z]")
+        var stiff = Float32(4)
+        var drag = Float32(0.06)
+        var gravity = Float32(-9.8)
+        var radius = Float32(0.02)
+        var wind = Vec3()
+        for i in range(1, len(row.words)):
+            var pair = _split(row.words[i], "=")
+            if len(pair) != 2:
+                raise Error("'" + row.words[i] + "' should look like stiff=4")
+            if pair[0] == "stiff":
+                stiff = self.recipe.number(pair[1])
+            elif pair[0] == "drag":
+                drag = self.recipe.number(pair[1])
+            elif pair[0] == "gravity":
+                gravity = self.recipe.number(pair[1])
+            elif pair[0] == "radius":
+                radius = self.recipe.number(pair[1])
+            elif pair[0] == "wind":
+                wind = self.recipe.vector(pair[1])
+            else:
+                raise Error("a spring takes stiff, drag, gravity, radius and wind, not '" + pair[0] + "'")
+        var joints = List[Int]()
+        for name in _split(row.words[0], ","):
+            joints.append(self.recipe.joint_index(name))
+        var n = len(joints)
+        var parent = self.recipe.joints[joints[0]].parent
+        if n < 2 or parent < 0:
+            raise Error("a spring needs two or more joints, and the first must have a parent")
+        var offsets = List[Vec3]()
+        for i in range(n):
+            if i > 0 and self.recipe.joints[joints[i]].parent != joints[i - 1]:
+                raise Error("each joint in a spring must be the child of the one before")
+            for channel in self.model.animations[index].channels:
+                if channel.node == joints[i] and channel.path == 1:
+                    raise Error("the clip already turns " + self.recipe.joints[joints[i]].name)
+            if i > 0:
+                offsets.append(self.recipe.joints[joints[i]].position - self.recipe.joints[joints[i - 1]].position)
+        offsets.append(offsets[n - 2])
+        var nodes = self.model.nodes.copy()
+        var times = _even_times(seconds)
+        # Read where the chain hangs from, and where the body is, at every key.
+        var roots = List[Vec3]()
+        var turns = List[Quat]()
+        var bodies = List[List[Vec3]]()
+        for time in times:
+            self.model.sample_clip(index, time)
+            var world = self.model.global_transforms()
+            roots.append(world[joints[0]].transform_point(Vec3()))
+            turns.append(_turn_of(world[parent]))
+            var ends = List[Vec3]()
+            for collider in self.recipe.colliders:
+                ends.append(world[collider.first].transform_point(Vec3()))
+                ends.append(world[collider.second].transform_point(Vec3()))
+            bodies.append(ends^)
+        self.model.nodes = nodes^
+        self.model.active_animation = -1
+        self.model.transforms_revision += 1
+        var chain = DirectSpringChain(offsets, stiffness=stiff, drag=drag, gravity=gravity, link_radius=radius)
+        for collider in self.recipe.colliders:
+            chain.add_capsule_collider(Vec3(), Vec3(), collider.radius)
+        chain.reset(roots[0], turns[0])
+        var channels = List[NativeChannel]()
+        for joint in joints:
+            var channel = NativeChannel()
+            channel.node = joint
+            channel.path = 1
+            channels.append(channel^)
+        comptime STEPS = 5
+        # Let it settle first. A looping clip also runs once, so that its end meets its start.
+        for _ in range(240):
+            _set_bodies(chain, roots[0], turns[0], bodies[0], bodies[0], 0)
+            chain.step(1.0 / 120.0, roots[0], turns[0], wind)
+        for lap in range(2 if loops else 1):
+            var keep = lap == (1 if loops else 0)
+            for f in range(len(times)):
+                if f > 0:
+                    for k in range(1, STEPS + 1):
+                        var t = Float32(k) / STEPS
+                        var root = roots[f - 1] + (roots[f] - roots[f - 1]) * t
+                        var turn = turns[f - 1].slerp(turns[f], t)
+                        _set_bodies(chain, root, turn, bodies[f - 1], bodies[f], t)
+                        var gust = 1 + 0.35 * sin(9 * (times[f - 1] + (times[f] - times[f - 1]) * t)) + 0.2 * sin(23 * times[f])
+                        chain.step((times[f] - times[f - 1]) / STEPS, root, turn, wind * gust)
+                if not keep:
+                    continue
+                var above = turns[f]
+                for i in range(n):
+                    var now = chain.world_link_rot(i)
+                    var q = above.inverse().multiply(now).normalized()
+                    above = now
+                    var have = len(channels[i].values)
+                    if have >= 4 and q.x * channels[i].values[have - 4] + q.y * channels[i].values[have - 3] + q.z * channels[i].values[have - 2] + q.w * channels[i].values[have - 1] < 0:
+                        q = Quat(-q.x, -q.y, -q.z, -q.w)
+                    channels[i].times.append(times[f])
+                    channels[i].values.append(q.x)
+                    channels[i].values.append(q.y)
+                    channels[i].values.append(q.z)
+                    channels[i].values.append(q.w)
+        for channel in channels:
+            for v in channel.values:
+                if not isfinite(v):
+                    raise Error("the spring became unstable; lower stiff or raise drag")
+            self.model.animations[index].channels.append(channel.copy())
+
+    def aim(mut self, index: Int, seconds: Float32, row: FigureRow) raises:
+        """Turns and stretches a joint so that whatever reached the target at rest still reaches it: a kite line, a rope, a bowstring."""
+        if len(row.words) != 2:
+            raise Error("aim JOINT TARGET")
+        var joint = self.recipe.joint_index(row.words[0])
+        var target = self.recipe.joint_index(row.words[1])
+        var reach = self.recipe.joints[target].position - self.recipe.joints[joint].position
+        if reach.length() < 1e-4:
+            raise Error("an aimed joint and its target need some distance between them")
+        var above = target
+        while above >= 0:
+            if above == joint:
+                raise Error("the target of an aim cannot hang from the aimed joint")
+            above = self.recipe.joints[above].parent
+        for channel in self.model.animations[index].channels:
+            if channel.node == joint:
+                raise Error("the clip already moves " + row.words[0])
+        var nodes = self.model.nodes.copy()
+        var turn = NativeChannel()
+        turn.node = joint
+        turn.path = 1
+        var size = NativeChannel()
+        size.node = joint
+        size.path = 2
+        for time in _even_times(seconds):
+            self.model.sample_clip(index, time)
+            self.model.transforms_revision += 1
+            var world = self.model.global_transforms()
+            var parent = self.recipe.joints[joint].parent
+            var hang = Quat() if parent < 0 else _turn_of(world[parent])
+            var now = world[target].transform_point(Vec3()) - world[joint].transform_point(Vec3())
+            var q = hang.inverse().multiply(_between(reach.normalized(), now.normalized())).normalized()
+            var n = len(turn.values)
+            if n >= 4 and q.x * turn.values[n - 4] + q.y * turn.values[n - 3] + q.z * turn.values[n - 2] + q.w * turn.values[n - 1] < 0:
+                q = Quat(-q.x, -q.y, -q.z, -q.w)
+            turn.times.append(time)
+            turn.values.append(q.x)
+            turn.values.append(q.y)
+            turn.values.append(q.z)
+            turn.values.append(q.w)
+            size.times.append(time)
+            for _ in range(3):
+                size.values.append(max(HIDDEN, now.length() / reach.length()))
+        self.model.nodes = nodes^
+        self.model.active_animation = -1
+        self.model.transforms_revision += 1
+        self.model.animations[index].channels.append(turn^)
+        self.model.animations[index].channels.append(size^)
+
+    def part_index(self, name: String) raises -> Int:
+        for i in range(len(self.model.meshes)):
+            if self.model.meshes[i].name == name:
+                return i
+        raise Error("there is no part named '" + name + "'")
+
+    def measure(mut self, parts: List[Int]) -> Tuple[Vec3, Float32]:
+        """The middle and the lowest point of some parts in the current pose."""
+        var world = self.model.global_transforms()
+        var sum = Vec3()
+        var count = 0
+        var low = Float32(1e9)
+        for part in parts:
+            ref mesh = self.model.meshes[part]
+            for i in range(mesh.vertex_count()):
+                var p = Vec3(mesh.positions[3 * i], mesh.positions[3 * i + 1], mesh.positions[3 * i + 2])
+                var moved = Vec3()
+                for k in range(4):
+                    var w = mesh.weights[4 * i + k]
+                    if w > 0:
+                        var joint = Int(mesh.joints[4 * i + k])
+                        moved = moved + world[joint].transform_point(p - self.recipe.joints[joint].position) * w
+                sum = sum + moved
+                count += 1
+                low = min(low, moved.y)
+        return (sum * (1 / Float32(max(1, count))), low)
+
+    def hold(mut self, index: Int, seconds: Float32, holds: List[_Hold]) raises:
+        """Moves the whole figure so that held parts stay on the ground, and planted parts do not slide."""
+        var nodes = self.model.nodes.copy()
+        var channel = NativeChannel()
+        channel.node = 0
+        channel.path = 0
+        var slide = Vec3()
+        var lift = Float32(0)
+        var anchor = Vec3()
+        var active = -1
+        for time in _even_times(seconds):
+            self.model.sample_clip(index, time)
+            self.model.transforms_revision += 1
+            var root = self.model.nodes[0].translation
+            var now = -1
+            for i in range(len(holds)):
+                if time >= holds[i].start - 1e-4 and time <= holds[i].stop + 1e-4:
+                    now = i
+            if now >= 0:
+                var found = self.measure(holds[now].parts)
+                if now != active:
+                    anchor = found[0] + slide
+                if holds[now].plant:
+                    slide = Vec3(anchor.x - found[0].x, 0, anchor.z - found[0].z)
+                lift = -found[1]
+            else:
+                lift *= 0.72
+            active = now
+            channel.times.append(time)
+            channel.values.append(root.x + slide.x)
+            channel.values.append(root.y + lift)
+            channel.values.append(root.z + slide.z)
+        self.model.nodes = nodes^
+        self.model.active_animation = -1
+        self.model.transforms_revision += 1
+        ref animation = self.model.animations[index]
+        for i in range(len(animation.channels)):
+            if animation.channels[i].node == 0 and animation.channels[i].path == 0:
+                animation.channels[i] = channel^
+                return
+        animation.channels.append(channel^)
 
     def skeleton(mut self):
         var skin = NativeSkin()
@@ -1287,6 +1913,9 @@ struct _Builder(Movable):
                 node.translation = p - self.recipe.joints[parent].position
                 self.model.nodes[parent].children.append(i)
             node.base_translation = node.translation
+            if self.recipe.joints[i].hidden:
+                node.scale = Vec3(HIDDEN, HIDDEN, HIDDEN)
+                node.base_scale = node.scale
             self.model.nodes.append(node^)
             skin.joints.append(i)
             var inverse = Mat4()
@@ -1315,11 +1944,10 @@ struct _Builder(Movable):
                     self.ball(block)
                 elif block.kind == "tube":
                     self.tube(block)
-                else:
-                    self.clip(block)
+                elif block.kind == "sheet":
+                    self.sheet(block)
             except e:
-                var text = String(e)
-                raise Error(text if text.startswith("line ") else "line " + String(block.line) + ": " + text)
+                raise Error(_at_line(String(e), block.line))
         if len(self.model.meshes) == 0:
             raise Error("the recipe has no parts")
         var node = NativeNode()
@@ -1330,6 +1958,20 @@ struct _Builder(Movable):
             node.mesh_indices.append(i)
         self.model.roots.append(len(self.model.nodes))
         self.model.nodes.append(node^)
+        # Motion comes last: planted feet are measured on the finished meshes.
+        for block in blocks:
+            try:
+                if block.kind == "face":
+                    self.face(block)
+            except e:
+                raise Error(_at_line(String(e), block.line))
+        for block in blocks:
+            try:
+                if block.kind == "clip":
+                    self.clip(block)
+            except e:
+                raise Error(_at_line(String(e), block.line))
+        self.export_faces()
         self.model.compute_bounds()
         self.check()
 
@@ -1366,10 +2008,80 @@ struct _Builder(Movable):
         self.report.parts = len(self.model.meshes)
         self.report.joints = len(self.recipe.joints)
         self.report.clips = len(self.model.animations)
+        for animation in self.model.animations:
+            self.report.clip_names.append(animation.name)
+
+
+def _at_line(message: String, line: Int) -> String:
+    return message if message.startswith("line ") else "line " + String(line) + ": " + message
 
 
 def _unit_byte(value: Float32) -> UInt8:
     return UInt8(max(Float32(0), min(Float32(255), value * 255 + 0.5)))
+
+
+def _turn_of(m: Mat4) -> Quat:
+    """The rotation in a matrix that also scales evenly."""
+    var clean = Mat4()
+    for c in range(3):
+        var axis = Vec3(m.at(0, c), m.at(1, c), m.at(2, c)).normalized()
+        clean.set(0, c, axis.x)
+        clean.set(1, c, axis.y)
+        clean.set(2, c, axis.z)
+    return quat_from_matrix(clean).normalized()
+
+
+def _between(a: Vec3, b: Vec3) -> Quat:
+    """The shortest turn from one direction to another."""
+    var side = a.cross(b)
+    var w = 1 + a.dot(b)
+    if w < 1e-5:
+        side = a.cross(Vec3(1, 0, 0)) if abs(a.x) < 0.8 else a.cross(Vec3(0, 1, 0))
+        w = 0
+    return Quat(side.x, side.y, side.z, w).normalized()
+
+
+def _set_bodies(mut chain: DirectSpringChain, root: Vec3, turn: Quat, a: List[Vec3], b: List[Vec3], t: Float32):
+    """Places the body's capsules, which the solver keeps relative to the chain's root."""
+    var back = turn.inverse()
+    for i in range(len(chain.capsule_colliders)):
+        chain.capsule_colliders[i].local_a = back.rotate(a[2 * i] + (b[2 * i] - a[2 * i]) * t - root)
+        chain.capsule_colliders[i].local_b = back.rotate(a[2 * i + 1] + (b[2 * i + 1] - a[2 * i + 1]) * t - root)
+
+
+def _find_track(mut tracks: List[_Track], joint: Int, path: Int) -> Int:
+    """The track for a joint, added if it is new."""
+    for i in range(len(tracks)):
+        if tracks[i].joint == joint and tracks[i].path == path:
+            return i
+    tracks.append(_Track(joint, path))
+    return len(tracks) - 1
+
+
+def _even_times(seconds: Float32) -> List[Float32]:
+    var steps = max(1, Int(seconds * _BAKE_RATE + 0.5))
+    var out = List[Float32]()
+    for i in range(steps + 1):
+        out.append(seconds * Float32(i) / Float32(steps))
+    return out^
+
+
+def _grid_normals(points: List[Vec3], rows: Int, across: Int) -> List[Vec3]:
+    """Normals of a grid. Where an edge shrinks to a point, the nearest full row is used."""
+    var out = List[Vec3]()
+    for r in range(rows):
+        for k in range(across):
+            var u = points[r * across + min(across - 1, k + 1)] - points[r * across + max(0, k - 1)]
+            var v = points[min(rows - 1, r + 1) * across + k] - points[max(0, r - 1) * across + k]
+            out.append(u.cross(v).normalized())
+    for i in range(len(out)):
+        if out[i].length_squared() < 0.5:
+            var row = i // across
+            var near = min(rows - 1, row + 1) if row < rows // 2 else max(0, row - 1)
+            out[i] = out[near * across + i % across]
+        if out[i].length_squared() < 0.5:
+            out[i] = Vec3(0, 0, 1)
+    return out^
 
 
 def _noise(seed: Int) -> Float32:
@@ -1451,6 +2163,13 @@ struct Figure(Movable):
     def __init__(out self, var model: NativeModel, var report: FigureReport):
         self.model = model^
         self.report = report^
+
+    def shots(self, clip: String) -> List[List[Float32]]:
+        """The camera rows written in a clip, or none."""
+        for i in range(len(self.report.shot_clips)):
+            if self.report.shot_clips[i] == clip:
+                return self.report.shot_rows[i].copy()
+        return List[List[Float32]]()
 
 
 def build_figure(recipe: FigureRecipe) raises -> Figure:

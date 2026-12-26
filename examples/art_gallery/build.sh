@@ -35,7 +35,11 @@ cp -R "$gallery/thumbs" "$out/"
 cp "$gallery/alder-pass.html" "$out/"
 cp -R "$gallery/yokohama-bay" "$gallery/fern-stall" "$gallery/oxford-district" "$out/"
 python3 tools/flint_cli.py figure build examples/figure/wren.flfig --out "$out/wren.glb"
-python3 examples/figure/package.py "$out/wren.glb" "$out/wren.html" --link wren.glb
+python3 examples/figure/package.py "$out/wren.glb" examples/figure/wren.json "$out/wren.html" --link wren.glb
+tavi_report=$(mktemp)
+python3 tools/flint_cli.py figure build examples/figure/tavi.flfig --out "$out/tavi.glb" > "$tavi_report"
+python3 examples/figure/package.py "$out/tavi.glb" examples/figure/tavi.json "$out/tavi.html" --report "$tavi_report" --link tavi.glb
+rm -f "$tavi_report"
 mkdir -p "$out/films"
 cp "$gallery/films/alder-pass.mp4" "$gallery/films/alder-pass-mobile.mp4" "$out/films/"
 cp "$gallery/scanner.html" "$gallery/acting.html" "$out/"

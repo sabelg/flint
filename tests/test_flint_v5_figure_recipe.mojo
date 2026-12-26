@@ -4,9 +4,12 @@ from std.testing import assert_equal, assert_false, assert_true
 from flint.assets.glb_native import load_native_glb
 from flint.assets.glb_writer import write_native_glb
 from flint.assets.model import NativeMesh
+from flint.core.math import Vec3
 from flint.platform.os import make_dirs, read_bytes
 from flint.procedural.figure_recipe import Figure, build_figure_source
-from flint.render.figure_review import FigureView, figure_clip_ground, render_figure_sheet, render_figure_view
+from flint.render.figure_review import (
+    LOOK_ANIME, FigureView, figure_clip_ground, render_figure_faces, render_figure_film, render_figure_sheet, render_figure_view,
+)
 
 comptime BASE = """figure Test
 param K = 1.5
@@ -199,9 +202,116 @@ def test_errors_name_the_line() raises:
     _expect("limb A joints=arm.L,foot.L\n  ring 0 1\n  ring 1 1\n", "no joint named 'foot.L'")
     _expect("shell A\n  paint 0 0 0 1 red\n", "a shell takes only")
     _expect("shell A over=Coat\n  ring 0 1\n  ring 1 1\n", "written above this shell")
-    _expect("clip A 1\n  key 2 root 0 0 0\n", "line 10: the time is outside the clip")
+    _expect("body A\n  ring 0 1\n  ring 1 1\nclip B 1\n  key 2 root 0 0 0\n", "line 13: the time is outside the clip")
     _expect("body A\n  ring 0 1\n  ring 1 1\nbody A\n  ring 0 1\n  ring 1 1\n", "two parts are named 'A'")
     _expect("", "no parts")
+
+
+comptime ACTOR = """joint lid.L chest 0.05 0.2 0.1
+joint grin chest 0 0.1 0.1 hidden
+joint tail1 chest 0 1.0 -0.08
+joint tail2 tail1 0 0.8 -0.12
+joint tail3 tail2 0 0.6 -0.14
+joint flyer root 0.6 2.0 0
+joint cord hand.L 0.6 1 0
+collide root chest 0.1
+body Trunk color=red joints=root,chest
+  ring 0 0.10 0.08
+  ring 1.1 0.06
+ball Lid.L color=red at=lid.L joint=lid.L size=0.04,0.03,0.03 mirror
+ball Grin color=red at=grin joint=grin size=0.05,0.02,0.02
+ball Flyer color=red at=flyer joint=flyer size=0.05,0.05,0.05
+limb Tail color=red joints=tail1,tail2,tail3
+  ring 0 0.03
+  ring 3 0.02
+sheet Sail color=red joint=flyer at=flyer thick=0.01
+  rib 0 -0.3 0 0 0.3 0 0.05
+  rib 0.5 -0.1 0 0.5 0.2 0
+face Rest
+  turn lid.L 0 0 0
+face Happy
+  turn lid.L 20 0 0
+  size grin 1
+clip Act 1 smooth
+  move 0 chest 0 0 0
+  move 1 chest 0.3 0 0
+  move 0 flyer 0 0 0
+  move 1 flyer -0.4 0.3 0.2
+  key 0 arm.L 0 0 0
+  key 1 arm.L 0 0 40
+  face 0 Rest
+  face 0.5 Happy
+  ground 0 1 Trunk
+  spring tail1,tail2,tail3 stiff=1 drag=0.05 radius=0.03 wind=2,0,0
+  aim cord flyer
+  shot 0 10 5 1 2
+  shot 1 20 5 1 1
+"""
+
+
+def test_faces_physics_and_camera() raises:
+    var figure = _build(ACTOR)
+    assert_true(figure.report.ok(), figure.report.to_json())
+    assert_equal(len(figure.model.animations), 3)
+    assert_equal(figure.model.animations[1].name, "Face Rest")
+    assert_true(_volume(figure.model.meshes[_find(figure, "Sail")]) > 0, "the sheet faces inward")
+    var lid = -1
+    var grin = -1
+    var tail = -1
+    var cord = -1
+    var flyer = -1
+    for i in range(len(figure.model.nodes)):
+        ref name = figure.model.nodes[i].name
+        lid = i if name == "lid.L" else lid
+        grin = i if name == "grin" else grin
+        tail = i if name == "tail3" else tail
+        cord = i if name == "cord" else cord
+        flyer = i if name == "flyer" else flyer
+    assert_true(figure.model.nodes[grin].scale.x < 0.01, "a hidden joint starts closed")
+    figure.model.sample_clip(0, 0.2)
+    assert_true(abs(figure.model.nodes[lid].rotation.x) < 1e-3 and figure.model.nodes[grin].scale.x < 0.01)
+    figure.model.sample_clip(0, 0.9)
+    assert_true(figure.model.nodes[lid].rotation.x > 0.1 and figure.model.nodes[grin].scale.x > 0.99, "the face did not change")
+    # The solver leaves the tail behind the moving chest or blown by the wind, never at rest and never broken.
+    figure.model.transforms_revision += 1
+    var world = figure.model.global_transforms()
+    var tip = world[tail].transform_point(Vec3())
+    assert_true(isfinite(tip.x) and abs(tip.x - 0.27) > 0.005, "the spring did not move the tail")
+    # An aimed joint carries whatever it reached at rest to the target: the cord spans hand to flyer.
+    for time in [Float32(0), Float32(0.5), Float32(1)]:
+        figure.model.sample_clip(0, time)
+        figure.model.transforms_revision += 1
+        world = figure.model.global_transforms()
+        var gap = world[cord].transform_point(Vec3(0, 1, 0)) - world[flyer].transform_point(Vec3())
+        assert_true(gap.length() < 0.01, "the cord left its target")
+    var shots = figure.shots("Act")
+    assert_equal(len(shots), 2)
+    assert_equal(shots[1][1], 20)
+    assert_true(len(render_figure_faces(figure.model, [1, 2], Vec3(0, 1.1, 0), 0.4)) > 1000)
+    assert_true(len(render_figure_film(figure.model, 0, shots, 2, 96, 64, LOOK_ANIME)) > 1000)
+
+
+def test_new_errors_name_the_line() raises:
+    var body = String("body A\n  ring 0 1\n  ring 1 1\n")
+    _expect(body + "clip B 1\n  face 0 Sad\n", "there is no face named 'Sad'")
+    _expect(body + "clip B 1\n  aim root hand.L\n  key 0 chest 0 0 0\n", "cannot hang from the aimed joint")
+    _expect(body + "clip B 1\n  spring arm.L\n  key 0 root 0 0 0\n", "two or more joints")
+    _expect(body + "clip B 1\n  shot 0 0 0 1 0\n", "span must be above zero")
+    _expect(body + "clip B 1\n  ground 0 1 Shoe\n", "no part named 'Shoe'")
+    _expect("collide root chest 0\n" + body, "radius must be above zero")
+
+
+def test_tavi() raises:
+    var data = read_bytes("examples/figure/tavi.flfig")
+    var figure = build_figure_source(String(from_utf8_lossy=data))
+    assert_true(figure.report.ok(), figure.report.to_json())
+    assert_equal(len(figure.shots("Entrance")), 12)
+    for animation in figure.model.animations:
+        for channel in animation.channels:
+            for value in channel.values:
+                assert_true(isfinite(value))
+    for low in figure_clip_ground(figure.model, 1):
+        assert_true(abs(low) < 0.02, "Tavi's feet leave the ground in her stance")
 
 
 def test_wren() raises:
@@ -228,4 +338,7 @@ def main() raises:
     test_review_pictures()
     test_errors_name_the_line()
     test_wren()
-    print("PASS character recipes: 10 checks")
+    test_faces_physics_and_camera()
+    test_new_errors_name_the_line()
+    test_tavi()
+    print("PASS character recipes: 13 checks")
