@@ -1588,6 +1588,7 @@ cmd_pack() {
 # Studio editor-model suites. They each import the whole Studio app, so they build at -O1
 # (an -O3 build of each takes 4-8 min); `FLINT_STUDIO_TEST_OPT=-O3` restores full optimisation.
 STUDIO_TEST_SUITES=(
+    test_capture_quality
     test_creative_mesh_uv
     test_studio_phase0
     test_studio_viewport

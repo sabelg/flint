@@ -7,11 +7,11 @@
 | Metric | Count |
 | --- | ---: |
 | Subpackages (`src/flint/*`) | 34 |
-| Mojo Modules (`.mojo`) | 935 |
-| Documented Modules | 933 / 935 (99.8%) |
+| Mojo Modules (`.mojo`) | 936 |
+| Documented Modules | 934 / 936 (99.8%) |
 | Public `struct` Types | 2933 |
 | Public `trait` Interfaces | 28 |
-| Public Top-Level `def` Functions | 6386 |
+| Public Top-Level `def` Functions | 6388 |
 | Public Struct/Trait Methods | 12457 |
 | Public `comptime` Constants | 9495 |
 
@@ -41,7 +41,7 @@
 | [`flint.platform`](#package-flintplatform) | 27 | 100.0% | 126 | 2 | 457 | 1424 | Radeon shader assembler and compute command builder. |
 | [`flint.prisma`](#package-flintprisma) | 23 | 100.0% | 31 | 0 | 157 | 18 | Bounded triangle BVH with pre-order skip indices shared by CPU and MAX. |
 | [`flint.procedural`](#package-flintprocedural) | 92 | 100.0% | 384 | 1 | 708 | 519 | Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.proced... |
-| [`flint.render`](#package-flintrender) | 144 | 100.0% | 369 | 3 | 1332 | 1903 | Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`). |
+| [`flint.render`](#package-flintrender) | 145 | 100.0% | 369 | 3 | 1334 | 1903 | Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`). |
 | [`flint.scene`](#package-flintscene) | 5 | 100.0% | 35 | 1 | 18 | 21 | `flint.scene` — Flint v5 Transform Hierarchy, Nested Prefabs & `.flscn`/`.flscnb` Scene Graph. |
 | [`flint.sketch`](#package-flintsketch) | 38 | 100.0% | 43 | 1 | 153 | 63 | `flint.sketch` — High-Level Creative 3D Scene & Sketch API (`Stage3D`, `StageMaterial`, `scatter`, `mat_*`). |
 | [`flint.studio`](#package-flintstudio) | 91 | 98.9% | 237 | 2 | 545 | 740 | Flint v5 Visual Editor (`Flint Studio`): $O(1)$ Async 40-Bit VisBuffer Picking, Analytical 3D Gizmos, |
@@ -3368,7 +3368,7 @@ Cached Deterministic Non-Destructive World-Recipe PCG DAG (`flint.procedural.wor
 
 Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`).
 
-**Stats:** 144 modules (100.0% documented), 369 structs, 3 traits, 1332 functions, 1903 comptimes.
+**Stats:** 145 modules (100.0% documented), 369 structs, 3 traits, 1334 functions, 1903 comptimes.
 
 ### `flint.render.aaa_2dgs` ([`src/flint/render/aaa_2dgs.mojo`](../src/flint/render/aaa_2dgs.mojo))
 Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`).
@@ -3596,6 +3596,10 @@ Toroidal Rain-Puddle Ripples & Interactive Snow Weather Surface Clipmap (`flint.
 The view basis a camera builds from its forward direction.
 - **Functions (3):** `view_up_ref`, `view_right`, `view_up`
 - **Comptimes (1):** `VIEW_LEAN`
+
+### `flint.render.capture_quality` ([`src/flint/render/capture_quality.mojo`](../src/flint/render/capture_quality.mojo))
+Resource ceilings for imported textures and offline viewport captures.
+- **Functions (2):** `texture_limit`, `capture_size`
 
 ### `flint.render.city_web_export` ([`src/flint/render/city_web_export.mojo`](../src/flint/render/city_web_export.mojo))
 Cinema-Grade Pure-Mojo WebGL2 300 ES Twilight City Flyover Exporter (`flint.render.city_web_export`).

@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<link rel="icon" href="data:,"><title>Flint Studio · Reality capture</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+*{box-sizing:border-box}body{margin:0;background:#13161a;color:#edf0f2;font:14px/1.5 system-ui,sans-serif;display:flex;flex-direction:column;height:100dvh}
+header{display:flex;gap:16px;align-items:center;padding:10px 18px;border-bottom:1px solid #353a40;background:#1b1f25;flex-wrap:wrap}
+header strong{font-size:17px}small,aside p{color:#acb5c0}small{margin-right:auto;font-size:13px}a{color:#93d8c5;text-decoration:none}a:hover{text-decoration:underline}
+button,select{padding:8px 12px;color:inherit;border:1px solid #454e57;background:#252b32;border-radius:6px;font:inherit;cursor:pointer}
+button:hover{border-color:#a3c7bd}button:disabled{opacity:.45;cursor:default}
+main{flex:auto;display:flex;min-height:0}
+#screen{flex:1;min-width:0;overflow:hidden}aside{width:min(325px,92vw);overflow-y:auto;background:#1b1f25;border-left:1px solid #353a40;padding:21px}
+h1{font:500 27px Georgia,serif;margin:0}aside button,select{width:100%;margin-top:10px}
+p{margin:9px 0 18px}#status:before{content:'●';color:#8ac4b2;margin-right:7px}
+#choose,#toggle{background:#b5edd9;color:#15332a;border-color:transparent;font-weight:600}
+#msg{color:#efce9f;overflow-wrap:anywhere}#detail{overflow-wrap:anywhere}
+progress{width:100%;accent-color:#9ae3c8}hr{border:0;border-top:1px solid #373d44;margin:23px 0}
+#links a{display:inline-block;margin:0 12px 8px 0}kbd{background:#30373e;padding:1px 6px;border-radius:4px}
+@media(max-width:700px){main{flex-direction:column}aside{width:100%;max-height:55vh}}
+
+#links a[href^="/review/"]{display:block;color:#152920;background:#a9e2ce;padding:10px 14px;border-radius:6px;margin:14px 0}
+#links p{font-size:13px;overflow-wrap:anywhere}
+button[hidden]{display:none}
+</style>
+<header><strong>Flint Studio</strong><small id="status">Starting display…</small>
+<a href="/reference/villa" target="_blank" rel="noopener">Nature Villa ↗</a>
+<a href="/reference/aspen?fixed&day" target="_blank" rel="noopener">Aspen Square ↗</a>
+<a href="/example"  target="_blank" rel="noopener">Farm ↗</a>
+<button id="full">Full screen</button><button id="toggle">Hide uploads</button></header>
+<main><div id="screen"></div>
+<aside id="side">
+<h1>Reality capture</h1>
+<p>Add original MP4 or MOV segments, photos and same-name SRT or GPX tracks. Optional files include camera.json and gcp_list.txt. Reselect files to resume.</p>
+<input id="files" type="file" hidden multiple accept=".jpg,.jpeg,.png,.tif,.tiff,.mp4,.mov,.srt,.gpx,.txt,.json">
+<select id="flight" aria-label="Flight"></select>
+<button id="choose">Upload photos or video</button>
+<p id="msg" role="status"></p>
+<progress id="progress" hidden></progress>
+<div id="detail"></div>
+<details id="savedFiles" hidden><summary>Uploaded files</summary><div id="names" style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:130px;overflow:auto"></div></details>
+<button id="build" disabled>Build terrain</button>
+<button id="cancel" hidden>Cancel job</button>
+<div id="links"></div>
+<hr>
+<strong>Open the result</strong>
+<p>When the flight is ready, click the <b>↻</b> refresh icon in Studio’s Assets panel. Click the flight’s GLB once to place it, then press <kbd>F</kbd> to frame it. Scroll out for a wider view.</p>
+<p>ODX processes files on this workstation. Flights without GPS use approximate local coordinates. Ground heights are estimates. Check the model against known distances and elevations before measuring.</p>
+</aside></main>
+<script type="module">
+import RFB from '/core/rfb.js';
+const $=id=>document.getElementById(id);
+let rfb = new RFB($('screen'),'ws://'+location.host+'/live');
+rfb.scaleViewport=true;
+rfb.background='#101317';
+rfb.addEventListener('connect',()=>$('status').textContent='Connected');
+rfb.addEventListener('disconnect',()=>$('status').textContent='Disconnected · Check SSH and reload');
+$('full').onclick=()=>document.fullscreenElement?document.exitFullscreen():$('screen').requestFullscreen();
+$('toggle').onclick=()=>{$('side').hidden=!$('side').hidden;$('toggle').textContent=$('side').hidden?'Uploads':'Hide uploads'};
+import {capture} from '/workspace/capture.js';
+await capture();
+</script></html>

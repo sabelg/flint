@@ -1,5 +1,11 @@
 # Flint Engine v5 — Agent & Developer Guidelines (`AGENTS.md`)
 
+## Project language
+
+Use English for all new engineering work, including identifiers, comments, UI, logs,
+errors, documentation, tests, API and SDK text, prompts, commits and pull requests.
+Preserve localized resources, multilingual fixtures and original source data.
+
 ## 1. Engine Mission & Standalone Architecture
 - **100% Pure Mojo 1.3**: Zero C/C++ wrapper libraries (no SDL, GLFW, OpenGL, shaderc, miniaudio, freetype, ENet, or Box2D/Jolt). Flint talks directly to OS protocols/syscalls (`AF_INET6` `recvmmsg`/`sendmmsg`, Wayland, X11, DRM/KMS, `evdev`, `inotify`, PulseAudio/ALSA) and Vulkan drivers.
 - **100% Standalone Repository & Zero-Warning Gate**:
