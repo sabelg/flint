@@ -20,5 +20,15 @@ _ck.py
 */trim0.json
 */mainroad_fit.json
 */leaves_base.webp
+*/world_first.json
+*/accuracy.json
+*/dated.json
+*/front_parts.json
+*/hidden.json
+*/photo_drop.json
+*/pins.json
+*/porches.json
+*/slope_*.json
+*/why.json
 # small, and nothing in make.sh can rebuild it
 !*/slopetrees.npz

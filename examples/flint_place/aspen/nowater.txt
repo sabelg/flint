@@ -1,0 +1,19 @@
+% nothing wet here: meadows, lawns, greens and covered tanks that OpenStreetMap has as water. x z reach. Seen in the City's 2024 air photo; the City's own map has no water there either.
+336 1193 125 % meadow by the airport
+2325 2988 32 % empty gravel basin
+393 402 40 % field
+3201 980 34 % rough ground
+1099 868 24 % grass
+258 285 22 % grass strip
+2443 3832 14 % water tank with a dome
+2451 3802 14 % water tank with a dome
+1734 3148 14 % dry hollow
+1996 1622 9 % gravel
+3735 2455 11 % reeds
+3753 2448 9 % reeds
+340 1398 11 % island
+3324 1187 9 % shade
+3452 1781 9 % shade
+3984 2537 8 % lawn
+861 1372 12 % golf green
+3455 2403 8 % trees

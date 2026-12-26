@@ -6,7 +6,7 @@ def load(f):
     b = open(f, 'rb').read(); n = struct.unpack_from('<I', b)[0]; p = 4 + n * 8; o = []
     for i in range(n): c = struct.unpack_from('<I', b, 8 + i * 8)[0]; o.append(np.frombuffer(zlib.decompress(b[p:p + c]), 'u1')); p += c
     return o
-N = load(f'{P}/web/near.bin'); road, walk, path = [np.cumsum(N[k].reshape(D, W), axis=1, dtype='u1').astype('f4') * .063 - 128 * .063 for k in (0, 1, 2)]; cov = N[4].reshape(D, W); wall = cov == 13; sd = cv2.distanceTransform(np.uint8(~wall), cv2.DIST_L2, 3)
+N = load(f'{P}/web/near.bin'); road, walk, path = [np.cumsum(N[k].reshape(D, W), axis=1, dtype='u1').astype('f4') * .063 - 128 * .063 for k in (0, 1, 2)]; path = np.maximum(path, np.cumsum(N[5].reshape(D, W), axis=1, dtype='u1').astype('f4') * .063 - 128 * .063); cov = N[4].reshape(D, W); wall = cov == 13; sd = cv2.distanceTransform(np.uint8(~wall), cv2.DIST_L2, 3)
 ph = np.load(f'{P}/photo.npy', mmap_mode='r'); print('photo', ph.shape, ph.dtype)
 ph = cv2.resize(np.asarray(ph)[..., :3], (W, D), interpolation=cv2.INTER_AREA).astype('f4'); hi, lo = ph.max(-1), ph.min(-1); hidden = np.abs(ph - 128).max(-1) < 3; paved = cv2.morphologyEx(np.uint8(((hi - lo) < .12 * hi) & (hi > 92) & ~hidden & (cov == 1)), cv2.MORPH_OPEN, np.ones((3, 3), 'u1')) > 0; paved = cv2.dilate(np.uint8(paved), np.ones((3, 3), 'u1')) > 0; print('paved share of lawns', round(float(paved.sum() / (cov == 1).sum()), 3))
 at = lambda A, q: A[min(D - 1, max(0, int(q[1]))), min(W - 1, max(0, int(q[0])))]; on = lambda q: 8 < q[0] < W - 8 and 8 < q[1] < D - 8

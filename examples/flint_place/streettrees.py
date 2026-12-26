@@ -15,10 +15,13 @@ Z = np.load(f'{P}/raster.npz'); big = (D * 2, W * 2); un = lambda q: np.unpackbi
 if os.path.exists(f'{P}/cityfoot.npy'): bl = np.maximum(bl, np.load(f'{P}/cityfoot.npy'))
 ok = (cp[:, 0] > 3) & (cp[:, 1] > 3) & (cp[:, 0] < W - 3) & (cp[:, 1] < D - 3); cp, kd, dbh = cp[ok], kd[ok], dbh[ok]; H = Z['H']
 low = (k & 7) < 5; dd = cKDTree(X[low]).query(cp)[0]; miss = dd > 1.6; cp, kd, dbh = cp[miss], kd[miss], dbh[miss]; n0 = len(cp)
-dr, (jr, ir) = nd.distance_transform_edt(1 - road, return_indices=True); at = lambda p: (np.clip((p[:, 1] * 2).astype(int), 0, big[0] - 1), np.clip((p[:, 0] * 2).astype(int), 0, big[1] - 1))
-for _ in range(6):  # a trunk stands a little behind the kerb
-    i = at(cp); q = dr[i] / 2; away = cp - np.c_[ir[i], jr[i]] / 2; ln = np.maximum(np.hypot(*away.T), .3)[:, None]; cp = cp + away / ln * np.where((q > 0) & (q < .75), .8 - q, 0)[:, None]
-i = at(cp); db = nd.distance_transform_edt(1 - np.minimum(bl, 1))[i] / 2; ok = (dr[i] / 2 > .4) & (db > .9); way = np.zeros(big, 'u1'); [cv2.polylines(way, [np.int32(np.round(np.array(q['p']) * 32))], False, 1, 5, cv2.LINE_8, 4) for q in T['lanes'] if q['kind'] in ('trail', 'service') and len(q['p']) > 1]; ok &= way[i] == 0
+at = lambda p: (np.clip((p[:, 1] * 2).astype(int), 0, big[0] - 1), np.clip((p[:, 0] * 2).astype(int), 0, big[1] - 1))
+bn = open(f'{P}/web/near.bin', 'rb').read(); nn_ = struct.unpack_from('<I', bn)[0]; pn = 4 + nn_ * 8; NB = []  # the ground as the City draws it today: asphalt, trails, water, houses
+for i_ in range(nn_): c_ = struct.unpack_from('<I', bn, 8 + i_ * 8)[0]; NB.append(np.frombuffer(zlib.decompress(bn[pn:pn + c_]), 'u1')); pn += c_
+rs, ps, ws = [np.cumsum(NB[i_].reshape(D, W), 1, dtype='u1').astype('f4') * .063 - 8.06 for i_ in (0, 2, 5)]; hs = cv2.distanceTransform(np.uint8(NB[4].reshape(D, W) != 13), cv2.DIST_L2, 5); m1 = lambda a, p: nd.map_coordinates(a, [p[:, 1] - .5, p[:, 0] - .5], order=1, mode='nearest'); gz_, gx_ = np.gradient(rs)
+for _ in range(3):  # a trunk stands a little behind the kerb
+    q = m1(rs, cp); g_ = np.c_[m1(gx_, cp), m1(gz_, cp)]; g_ /= np.maximum(np.hypot(*g_.T), .2)[:, None]; cp = cp - g_ * np.where((q > -.6) & (q < 1.8), q + .6, 0)[:, None]
+ok = (m1(rs, cp) < -.35) & (m1(hs, cp) > 1.1) & (m1(ps, cp) < -.3) & (m1(ws, cp) < .1)
 J = json.load(open(f'{P}/web/world.json')); zb = zlib.decompress((lambda b_: b_[4 + struct.unpack_from('<I', b_)[0] * 8:][:struct.unpack_from('<I', b_, 8)[0]])(open(f'{P}/web/props.bin', 'rb').read())); zb = np.frombuffer(zb, '<f4').reshape(-1, 4); ok &= cKDTree(zb[:, :2]).query(cp)[0] > 2.2
 _, ii = np.unique(np.round(cp / .9), axis=0, return_index=True); one = np.zeros(len(cp), bool); one[ii] = True; ok &= one; cp, kd, dbh = cp[ok], kd[ok], dbh[ok]
 hm = nd.maximum_filter(np.where(bl > 0, 0, H), 5)[at(cp)]; hh = np.where(hm > 2, hm, np.clip(2.5 + dbh * .55, 2.5, 16)); hh = np.where(kd >= 16, np.minimum(hh, 6.5), hh); hh = np.where((kd & 7) >= 5, np.minimum(hh, 3.2), hh); hh = np.minimum(hh, np.where((kd & 7) < 2, 33., np.where(kd == 4, 27., 21.)))
@@ -53,6 +56,9 @@ for m_, r_ in ((kd_ < 2, 2.7), ((kd_ >= 2) & (kd_ < 5), 1.35)):
 b_ = open(f'{P}/web/near.bin', 'rb').read(); n_ = struct.unpack_from('<I', b_)[0]; p_ = 4 + n_ * 8; B_ = []
 for i_ in range(n_): c_ = struct.unpack_from('<I', b_, 8 + i_ * 8)[0]; B_.append(np.frombuffer(zlib.decompress(b_[p_:p_ + c_]), 'u1')); p_ += c_
 sd_ = [np.cumsum(B_[i_].reshape(D, W), 1, dtype='u1').astype('f4') * .063 - 8.06 for i_ in (2, 5)]; at_ = lambda a_: a_[X[:, 1].astype(int).clip(0, D - 1), X[:, 0].astype(int).clip(0, W - 1)]; wet_ = (at_(sd_[1]) > .2) | (at_(sd_[0]) > -.25); gone |= wet_  # nor in the river or on a trail
+if os.path.exists(f'{P}/raw/city/v/skitrails.json'):  # nor on a trail that is groomed for skiing, unless the City counts that tree
+    L_ = [np.array(p_)[:, :2] for o_ in json.load(open(f'{P}/raw/city/v/skitrails.json')) if o_['a'].get('difficulty') or o_['a'].get('ski') == 'yes' for p_ in o_['p'] if len(p_) > 1]; S_ = np.concatenate([np.stack([np.interp(np.arange(0, s_[-1], 1.), s_, q_[:, k_]) for k_ in (0, 1)], 1) for q_ in L_ for s_ in [np.r_[0, np.cumsum(np.hypot(*np.diff(q_, axis=0).T))]] if s_[-1] > 2])
+    a_, e_ = TF.transform([q['geometry']['x'] for q in f], [q['geometry']['y'] for q in f]); mine_ = cKDTree(np.c_[(np.array(a_) - C['x0']) * U, D - (np.array(e_) - C['y0']) * U]).query(X)[0] > 1.7; on_ = (cKDTree(S_).query(X)[0] < 2.9) & mine_; gone |= on_; print('trees taken off ski trails', int(on_.sum()))
 X, x, z, h, k = X[~gone], x[~gone], z[~gone], h[~gone], k[~gone]; print('trees that stood inside another, in the water or on a trail', int(gone.sum()), int(wet_.sum()))
 cell = (X[:, 1] // 64).astype(int) * 256 + (X[:, 0] // 64).astype(int); q = np.argsort(cell, kind='stable'); cell = cell[q]; out = [a_.tobytes() for a_ in (x[q], z[q], h[q], k[q], np.searchsorted(cell, np.arange(256 * 128 + 1)).astype('<u4'))]; z_ = [zlib.compress(a_, 9) for a_ in out]; open(F, 'wb').write(struct.pack('<I', len(out)) + b''.join(struct.pack('<II', len(a_), len(c_)) for a_, c_ in zip(out, z_)) + b''.join(z_))
 for g in (f'{P}/web/world.json', f'{P}/world_base.json'): J = json.load(open(g)); J['trees'] = len(X); json.dump(J, open(g, 'w'), separators=(',', ':'))

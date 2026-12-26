@@ -6,3 +6,7 @@ $PY details.py $1
 $PY winter.py $1
 $PY season.py $1 | cut -c1-120
 $PY trails.py $1
+[ -f $1/raw/city/v/skitrails.json ] && $PY skitrails.py $1
+[ -f $1/raw/osm.json ] && $PY lifts.py $1
+[ -f $1/raw/city/v/parkthings.json ] && $PY parkthings.py $1
+[ -f $1/raw/city/v/plow.json ] && $PY plow.py $1

@@ -11,7 +11,7 @@ S0 = f'{P}/signs0.json'; B0 = f'{P}/build0.bin'; BB = f'{P}/web/build.bin'
 if W['extra'].get('facades') is not None and os.path.exists(S0): W['signs'], W['marks'], W['extra']['roof'], W['extra']['balc'] = json.load(open(S0)); shutil.copy(B0, BB)
 else: json.dump([W['signs'], W['marks'], W['extra']['roof'], W['extra']['balc']], open(S0, 'w')); shutil.copy(BB, B0)
 T0 = f'{P}/trim0.json'  # the general porches and carved gables of the old houses
-if os.path.exists(T0): W['extra']['trim'] = json.load(open(T0))
+if W['extra'].get('facades') is not None and os.path.exists(T0): W['extra']['trim'] = json.load(open(T0))
 elif W['extra'].get('trim'): json.dump(W['extra']['trim'], open(T0, 'w'))
 if not os.path.exists(f'{P}/fronts0.bin'): shutil.copy(f'{P}/web/fronts.bin', f'{P}/fronts0.bin')
 def world(la, lo): x, y = transform('EPSG:4326', f"EPSG:{M['crs']}", [lo], [la]); return np.array([(x[0] - M['x0']) * f_, M['deep'] - (y[0] - M['y0']) * f_])
@@ -23,6 +23,7 @@ def heights():
     d = (o[0].astype('u4') | (o[1].astype('u4') << 8)).reshape(W['deep'] // 2, W['wide'] // 2).astype('u2'); d[:, 0] = np.cumsum(d[:, 0], dtype='u2'); return np.cumsum(d, axis=1, dtype='u2') * W['scale'] + W['low']
 import struct, zlib
 HZ = heights(); hz = lambda p: float(HZ[int(p[1] / 2), int(p[0] / 2)])
+PINS = json.load(open(f'{P}/pins_first.json' if 'parts' in sys.argv else f'{P}/pins.json')) if os.path.exists(f'{P}/pins.json') and 'pins' not in sys.argv else {}  # where each front stood when it was approved: a new roof behind it never moves it
 def half(f): return f.w / 2 + (float(f.opt.split('wide')[1].split()[0]) if 'wide' in f.opt else 0)
 class Front:
     def __init__(s, l):
@@ -40,8 +41,9 @@ class Front:
             z = [float(v) for v in s.opt.split('fit')[1].split()[:3]]; full = ext[0][-1] != 'm'; W_ = s.w if full else float(ext[1][:-1]) - float(ext[0][:-1]); m_ = 0 if full else (float(ext[1][:-1]) + float(ext[0][:-1])) / 2; k_ = math.cos(s.pitch); D = W_ / (z[1] - z[0]) * 325.5 * k_; s.head = math.atan2(-s.n[0], s.n[1]); s.cam = s.c + s.n * (D + .16) + s.t * (m_ - ((z[0] + z[1]) / 2 - 640) / 325.5 * D / k_); s.eye = s.foot; s.eye = s.foot - s.at((z[0] + z[1]) / 2, z[2])[1]; print('   camera', s.cam.round(1), 'from the wall', round(D, 1), 'eye', round(s.eye - s.foot, 2))
         lo, hi = -s.w / 2, s.w / 2
         if ext and len(ext) >= 2: z = [(-1, 1)[i] * s.w / 2 if e == 'city' else s.at(e, 480)[0] if not e.endswith('m') else float(e[:-1]) for i, e in enumerate(ext[:2])]; lo, hi = min(z), max(z)
-        s.c = s.c + s.t * (lo + hi) / 2; s.w = hi - lo; T = q[5].split() if len(q) > 5 else ['city']
+        s.c = s.c + s.t * (lo + hi) / 2; s.w = hi - lo; T = q[5].split() if len(q) > 5 else ['city']; s.line = l
         if T[0] != 'city': s.top = s.foot + (float(T[0][:-1]) if T[0].endswith('m') else s.at(640, T[0])[1] if len(T) == 1 else s.at(T[1], T[0])[1])
+        if (z := PINS.get(l)): s.c, s.n, s.t, s.cam = [np.array(v) for v in z[:4]]; s.w, s.foot, s.top, s.eye, s.head = z[4:9]
         print(f'{s.name}: middle {s.c.round(1)}, {s.w:.1f} wide, {s.top - s.foot:.1f} high', 'free' if free else '')
     def at(s, px, py, off=.16):
         """a point of the picture -> metres along the wall from its middle, and up"""
@@ -76,6 +78,17 @@ for l in L:
     elif k == 't': s.parts.append(['t', *s.box(q[:4]), q[4], hexc(q[5]), q[6] if len(q) > 6 else ''] + ([float(q[7])] if len(q) > 7 else []))
     elif k == 'm': s.parts.append(['m', *s.box(q[:4]), K[q[4]], hexc(q[5])])
     else: print('??', l)
+if 'parts' in sys.argv: json.dump({f.line: f.parts for f in out}, open(f'{P}/front_parts.json', 'w')); print('parts of', len(out)); sys.exit()
+# a front that was one piece where the City's walls are several: every part stands on the wall that carries it (slopefronts.py)
+SPLIT = json.load(open(f'{P}/slope_split.json')) if os.path.exists(f'{P}/slope_split.json') and 'pins' not in sys.argv else {}
+if SPLIT:
+    import copy; o_ = []
+    for f in out:
+        if f.line not in SPLIT: o_.append(f); continue
+        for j, g in enumerate(SPLIT[f.line]):
+            n = copy.copy(f); n.name = f'{f.name} {j + 1}'; n.c, n.n, n.t = [np.array(v) for v in g['at']]; n.w, n.top = g['w'], g['top']; n.parts = g['parts']; n.line = f'{f.line} #{j}'; n.opt = ' '.join(w for w in f.opt.split() if w in ('nopaint', 'overpaint')) + ' cap 0'; o_.append(n)
+    print('fronts on several walls', len(SPLIT), '->', len(o_) - len(out) + len(SPLIT)); out = o_
+if 'pins' in sys.argv: json.dump({f.line: [f.c.tolist(), f.n.tolist(), f.t.tolist(), np.array(f.cam).tolist(), float(f.w), float(f.foot), float(f.top), float(f.eye), float(f.head), f.mat] for f in out}, open(f'{P}/pins.json', 'w')); print('pinned', len(out)); sys.exit()
 # where the photograph shows a lower house than the City's map, the house behind the front comes down to it
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
@@ -93,6 +106,9 @@ F0 = f'{P}/fronts0.bin'; bf = open(F0, 'rb').read(); r0, c0 = struct.unpack_from
 def fore(f): return float(f.opt.split('fore')[1].split()[0]) if 'fore' in f.opt else 1.2
 class Before:  # the space in front of a front, for what the map has standing there
     def __init__(s, f, far): s.o, s.c, s.n, s.t, s.w, s.top, s.opt, s.foot = f, f.c + f.n * (far - 1.2), f.n, f.t, half(f) * 2 + .1, f.foot - 1, '', f.foot
+class Skin:  # wall pieces of the true house that would stand through a front that covers them
+    def __init__(s, f): s.o, s.n, s.t, s.w, s.top, s.lid, s.opt, s.foot = f, f.n, f.t, f.w - .56, f.foot - 1, f.top - .05, 'fore 1.9', f.foot; s.c = f.c
+SKIN = set(json.load(open(f'{P}/slope_skin.json'))) if os.path.exists(f'{P}/slope_skin.json') else set()
 def low_part(f, dep, q, new):
     """thin leftovers just outside the box lose what stands higher than the front, or they stand up like blades"""
     pu, po = (q[:, [0, 2]] - f.c) @ f.t, (q[:, [0, 2]] - f.c) @ f.n
@@ -106,7 +122,7 @@ def low_part(f, dep, q, new):
 def cut(poly, f, dep):
     """polygon rows start with x y z; returns (pieces outside the box, piece inside or None)"""
     pl = []; n3, t3 = np.array([f.n[0], 0, f.n[1]]), np.array([f.t[0], 0, f.t[1]]); c3 = np.array([f.c[0], 0, f.c[1]]); hw = half(f) + .25
-    for nn, d in ((-n3, -(n3 @ c3) - fore(f)), (n3, n3 @ c3 - dep), (t3, t3 @ c3 - hw), (-t3, -(t3 @ c3) - hw), (np.array([0, 1., 0]), f.top - .02)): pl.append((nn, d))  # inside: nn.p > d
+    for nn, d in ((-n3, -(n3 @ c3) - fore(f)), (n3, n3 @ c3 - dep), (t3, t3 @ c3 - hw), (-t3, -(t3 @ c3) - hw), (np.array([0, 1., 0]), f.top - .02), *([(np.array([0, -1., 0]), -f.lid)] if hasattr(f, 'lid') else [])): pl.append((nn, d))  # inside: nn.p > d
     out_ = []; cur = poly
     for nn, d in pl:
         s_ = cur[:, :3] @ nn - d
@@ -123,7 +139,7 @@ RZ = np.load(f'{P}/raster.npz') if os.path.exists(f'{P}/raster.npz') else None; 
 def deep(f, dep):
     """how far back the house is as low as its front: the City's height map knows where it steps up"""
     global held
-    if HM is None or dep <= .6: return dep
+    if HM is None or dep <= .6 or 'whole' in f.opt: return dep
     w_ = np.linspace(-f.w / 2 + .7, f.w / 2 - .7, max(3, int(f.w)))
     for o in np.arange(.75, dep, .5):
         q = f.c[None] - f.n * o + f.t * w_[:, None]; j, i = (q[:, 1] * 2).astype(int).clip(0, HM.shape[0] - 1), (q[:, 0] * 2).astype(int).clip(0, HM.shape[1] - 1); h = HM[j, i]; k = h > 2; z = h + GM[j // 2, i // 2]
@@ -132,9 +148,10 @@ def deep(f, dep):
 def boxes():
     for f in out:
         if f.mat < 0: continue
+        if f.line in SKIN: yield Skin(f), .02
         w_ = f.opt.split('cap')[1].split() if 'cap' in f.opt else []; yield f, deep(f, float(w_[0]) if w_ and re.match(r'[0-9.]+$', w_[0]) else 8.)
         if 'clear' in f.opt: far = float(f.opt.split('clear')[1].split()[0]); yield Before(f, far), far - 1.5
-work = {}; nT = 0; BX = [(f, dep) for f, dep in boxes() if dep > 0 and not isinstance(f, Before)]
+work = {}; nT = 0; BX = [(f, dep) for f, dep in boxes() if dep > 0 and not isinstance(f, (Before, Skin))]
 def beyond(m, f):  # how high things stay at a point that another front's box may also cut
     return min([g.top for g, dep in BX if g is not f and abs((m - g.c) @ g.t) < half(g) + .25 and -dep < (m - g.c) @ g.n < fore(g)], default=1e9)
 for f, dep in boxes():
@@ -146,16 +163,18 @@ for f, dep in boxes():
     for k in np.nonzero(m)[0]:
         roof = V['n'][tri[k, 0], 1] > 90; new = []
         for poly in work[k]:
-            if not roof:  # a neighbour's own side wall looks into this box: it stays
+            if roof and isinstance(f, Skin): new.append(poly); continue
+            if not roof and not isinstance(f, Skin):  # a neighbour's own side wall looks into this box: it stays
                 nn = V['n'][tri[k, 0], :3] / 127.; pu, po = (poly[:, [0, 2]] - f.c) @ f.t, (poly[:, [0, 2]] - f.c) @ f.n; nu = nn[0] * f.t[0] + nn[2] * f.t[1]
                 if (pu.min() > half(f) - .35 and nu < -.8) or (pu.max() < -half(f) + .35 and nu > .8): new.append(poly); continue
             o2, ins = cut(poly, f, dep)
             if o2 is None or ins is None or len(ins) < 3:
-                if roof or abs(nu) > .8 or abs(nn[0] * f.n[0] + nn[2] * f.n[1]) > .8: low_part(f, dep, poly, new)
+                if isinstance(f, Skin): new.append(poly)
+                elif roof or abs(nu) > .8 or abs(nn[0] * f.n[0] + nn[2] * f.n[1]) > .8: low_part(f, dep, poly, new)
                 else: new.append(poly)
                 continue
             for q in o2:
-                if len(q) > 2: low_part(f, dep, q, new)
+                if len(q) > 2: (new.append(q) if isinstance(f, Skin) else low_part(f, dep, q, new))
             if roof:
                 g = ins.copy(); g[:, 1] = f.top - .04; add.append((f, 'r', g))
                 for a in range(len(ins)):  # the step up to what stays higher
@@ -166,18 +185,19 @@ for f, dep in boxes():
                         p_, q_ = p.copy(), q.copy(); p_[1], q_[1] = min(p[1], hi_), min(q[1], hi_); add.append((f, 'w', np.array([[p[0], f.top - .05, p[2]], [q[0], f.top - .05, q[2]], q_, p_])))
         work[k] = new
 # the other walls of a house with a built front wear its colour
-PN = W['extra'].setdefault('paint0', len(W['extra']['paint'])); PT = W['extra']['paint'] = W['extra']['paint'][:PN]; KD_ = {0: 0, 1: 3, 2: 3, 3: 1, 11: 4, 12: 5, 13: 6, 4: 6, 9: 6}; hex_ = lambda c: '#%06x' % c; dun = {}; own_n = 0; up_ = (V['q'][:, 0] & 63) < 8
+PN = W['extra'].setdefault('paint0', len(W['extra']['paint'])); PT = W['extra']['paint'] = W['extra']['paint'][:PN]; KD_ = {0: 0, 1: 3, 2: 3, 3: 1, 11: 4, 12: 5, 13: 6, 4: 6, 9: 6}; hex_ = lambda c: '#%06x' % c; dun = {}; own_n = 0; miss_ = 0; up_ = (V['q'][:, 0] & 63) < 8
 lum = lambda c: sum(((c >> k & 255) / 255) ** 2.2 for k in (16, 8, 0)) / 3
 for f in sorted(out, key=lambda f: -f.w):
     if f.mat not in KD_ or 'nopaint' in f.opt: continue
     d = np.hypot(pos[:, 0] - f.c[0], pos[:, 2] - f.c[1]); j_ = np.nonzero(up_ & (np.abs((pos[:, [0, 2]] - f.c) @ f.n) < .7) & (np.abs((pos[:, [0, 2]] - f.c) @ f.t) < f.w / 2 + .5) & (V['n'][:, [0, 2]] @ f.n > 100))[0]
     if not len(j_) or (V['q'][j_[0], 0] >= 64 and (V['q'][j_[0], 1] >= PN or 'overpaint' not in f.opt)): continue
     s_, k_ = V['q'][j_[0], 1], V['q'][j_[0], 0]; m_ = up_ & (V['q'][:, 1] == s_) & (V['q'][:, 0] == k_) & (d < 45); tr = next((p[8] for p in f.parts if p[0] == 'w' and len(p) > 8 and isinstance(p[8], int) and lum(p[8]) > .3), 0xd8d5cb); st_ = KD_[f.mat]; e_ = [hex_(f.col), .2, hex_(tr), 2. if st_ < 3 else 0.]
-    if e_ not in PT:
-        if len(PT) > 255: continue
-        PT.append(e_)
-    V['q'][m_, 0] = 64 | st_; V['q'][m_, 1] = PT.index(e_); own_n += 1
-print('houses that wear the colour of their front', own_n, 'coats', len(PT))
+    rgb_ = lambda h: np.array([int(h[i:i + 2], 16) for i in (1, 3, 5)], float); own_ = [(np.abs(rgb_(q[0]) - rgb_(e_[0])).sum() + np.abs(rgb_(q[2]) - rgb_(e_[2])).sum() * .2, i) for i, q in enumerate(PT) if i >= PN]; bd = min(own_, default=(1e9, 0))
+    if bd[0] < 13 or len(PT) > 255 and bd[0] < 50: at_ = bd[1]  # the table holds 256 coats: nearly the same colour shares one
+    elif len(PT) > 255: miss_ += 1; continue
+    else: at_ = len(PT); PT.append(e_)
+    V['q'][m_, 0] = 64 | st_; V['q'][m_, 1] = at_; own_n += 1
+print('houses that wear the colour of their front', own_n, 'coats', len(PT), 'no room for', miss_)
 changed = [k for k, v in work.items() if not (len(v) == 1 and len(v[0]) == 3 and np.allclose(v[0], ctr[k]))]
 idx = ii.reshape(-1, 3).copy()
 for k in changed:
@@ -187,7 +207,7 @@ Fq = []; cutq = 0
 for q in Q:
     polys = [q]
     for f, dep in boxes():
-        if dep <= 0 or np.hypot(*(q[:, [0, 2]].mean(0) - f.c)) > 70: continue
+        if dep <= 0 or isinstance(f, Skin) or np.hypot(*(q[:, [0, 2]].mean(0) - f.c)) > 70: continue
         new = []
         for poly in polys:
             o2, ins = cut(poly, f, dep)
@@ -213,6 +233,8 @@ FF = f'{P}/web/fronts.bin'; mid_ = Q[:, :, [0, 2]].mean(1); nn_ = Q[:, 0, [3, 5]
 for f in out:
     if f.mat < 0: continue
     d = mid_ - f.c; gone |= (np.abs(d @ f.n) < 1.3) & (np.abs(d @ f.t) < f.w / 2) & (nn_ @ f.n > .8)
+for c_, n_, t_, _, w_, *_ in json.load(open(f'{P}/photo_drop.json')) if os.path.exists(f'{P}/photo_drop.json') else []:  # small photographed walls that the true outline does not have
+    d = mid_ - c_; gone |= (np.abs(d @ np.array(n_)) < .5) & (np.abs(d @ np.array(t_)) < w_ / 2 + .1) & (nn_ @ np.array(n_) > .8)
 rw = Q[~gone].tobytes(); cz = zlib.compress(rw, 9); open(FF, 'wb').write(struct.pack('<III', 1, len(rw), len(cz)) + cz); print('photo walls taken away:', int(gone.sum()), 'of', len(Q), 'triangles')
 # what stood on or before those houses
 def zone(x, z, f, a, b): d = np.array([x, z]) - f.c; return abs(d @ f.t) < f.w / 2 + .4 and a < d @ f.n < b

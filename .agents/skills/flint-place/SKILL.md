@@ -132,6 +132,8 @@ One command: `bash make.sh PLACE [fetch land town trees wasm check pack]`. Run o
 - **WGSL** needs brackets when `&&` and `||` are mixed, or the page does not start.
 - **The City's drawn roofs:** `citymap.py PLACE` reads outlines, 3D roof lines and pavement edges from the City's map server (23 MB, read only, only our window; names, addresses and editors are dropped). `wires.py` cuts each outline into faces along the lines and gives every face a plane, from the heights drawn at its border and from the height map inside it.
 - **Better of two:** `newhouses.py PLACE look` lays old and new against the height map and keeps the one that fits. Houses with a measured front keep their walls. It always starts from `build_first.bin` and `world_first.json`, so it may be repeated. Then `cityground.py`, then `rebuild.sh`.
+- **All of the City's data:** `city.sh PLACE [fetch] [fit]` runs the whole chain. A front that was drawn by hand never changes its look: compare every changed front with the published page, and put the name of any that loses something into `PLACE/slopeskip.txt`.
+- **Old lists:** a map layer can be years behind. The County still lists lifts that are gone. Look for a second source before something is built or taken away.
 - **Roof colour:** two spare bytes of each roof corner hold the colour of the air photo (5 + 6 + 5 bits); 0 means the old palette.
 - **Street edges:** the City's pavement wins near its own lines; our lanes stay where the City drew nothing, and asphalt always stays under the middle line of a street, or cars get stuck.
 - **City alone:** `CITY` in `flint_place.js` leaves out people, cars, buses and what goes with them (`ALIVE` in `scatter.js`, `ALONE` in `life.js`); `?life` brings them back.

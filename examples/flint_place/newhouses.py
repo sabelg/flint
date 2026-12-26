@@ -17,10 +17,13 @@ tri = ii.reshape(-1, 3); T = pos[tri]; X = np.cross(T[:, 1] - T[:, 0], T[:, 2] -
 Z = np.load(f'{P}/raster.npz'); H = Z['H'].astype('f4'); Gd = cv2.resize(Z['G'].astype('f4'), (H.shape[1], H.shape[0]), interpolation=cv2.INTER_LINEAR); photo = np.load(f'{P}/photo.npy', mmap_mode='r'); water = np.unpackbits(Z['water'])[:H.size].reshape(H.shape) > 0; road = np.unpackbits(Z['road'])[:H.size].reshape(H.shape) > 0
 R = [l.split('%')[0].split() for l in open(f'{P}/newhouses.txt')] if os.path.exists(f'{P}/newhouses.txt') else []; R = [r for r in R if r]
 def ruled(kind, x, z): return next((r for r in R if r[0] == kind and math.hypot(float(r[1]) - x, float(r[2]) - z) < float(r[3])), None)
+nf = [0]; PINS = [[*v, k] for k, v in json.load(open(f'{P}/pins_first.json')).items()] if os.path.exists(f'{P}/pins.json') else []
 def facade_spots():
     o = [];
     for l in open(f'{P}/facades.txt') if os.path.exists(f'{P}/facades.txt') else []:
+        if l.startswith('% National Register houses'): break  # those stand on the new walls
         if l.startswith('F '): x_, z_, a_ = map(float, l.split('|')[1].split()); a_ = math.radians(a_); o.append((x_ - math.sin(a_) * 4, z_ + math.cos(a_) * 4))
+    nf[0] = len(o)
     b = open(f'{P}/web/fronts.bin' if not os.path.exists(f'{P}/fronts0.bin') else f'{P}/fronts0.bin', 'rb').read(); r0, c0 = struct.unpack_from('<II', b, 4); Q = np.frombuffer(zlib.decompress(b[12:12 + c0]), '<f4').reshape(-1, 3, 8); m = Q[:, :, [0, 2]].mean(1) - Q[:, 0, [3, 5]] * 3; o += [tuple(v) for v in np.unique(np.round(m / 3) * 3, axis=0)]; print('walls with a photograph', len(m)); o += [(q[1] - q[4] * 4, q[3] - q[5] * 4) for q in W['signs'] if q[0]]; return np.array(o + [(q[1], q[2]) for q in W['marks']] + [(q[1], q[2]) for q in W['extra']['blocks']]) if o else np.zeros((1, 2))
 FA = facade_spots()
 # ---- which triangles belong together: shared corners, then neighbours with the same number (walls and eaves of one house)
@@ -49,8 +52,28 @@ A = H + Gd; ro, _, _ = rough(H); _, gx, gy = rough(A - low); seen = nd.uniform_f
 hard &= ~wet & (np.hypot(gx, gy) / G < 2.2)
 # ---- lay every house against the map
 sl = nd.find_objects(own + 1); piece = set(); shift = {}; gone = set(); again = set(); tall = {}; note = collections.Counter()
-FRONT = set()
-for x_, z_ in FA: j, i = int(z_ / G), int(x_ / G); FRONT |= set(np.unique(own[max(0, j - 3):j + 4, max(0, i - 3):i + 4]).tolist())
+FRONT, PHOTO = set(), set()
+for k_, (x_, z_) in enumerate(FA): j, i = int(z_ / G), int(x_ / G); (FRONT if k_ < nf[0] else PHOTO).update(np.unique(own[max(0, j - 3):j + 4, max(0, i - 3):i + 4]).tolist())
+FRONT |= PHOTO
+# the walls that carry a photograph, as fronts: a new roof keeps them where they are
+def photo_walls():
+    b = open(f'{P}/fronts0.bin' if os.path.exists(f'{P}/fronts0.bin') else f'{P}/web/fronts.bin', 'rb').read(); c0 = struct.unpack_from('<I', b, 8)[0]; Q = np.frombuffer(zlib.decompress(b[12:12 + c0]), '<f4').reshape(-1, 3, 8); k = collections.defaultdict(list); o = []
+    for i, t in enumerate(Q):
+        n = t[0, [3, 5]].astype(float); l = math.hypot(*n)
+        if l < .7: continue
+        n /= l; m = t[:, [0, 2]].mean(0); k[round(math.atan2(n[1], n[0]) / .06), round(float(n @ m) / .6)].append(i)
+    for ix in k.values():
+        T3 = Q[ix]; n = T3[:, 0, [3, 5]].mean(0).astype(float); n /= math.hypot(*n); t = np.array([n[1], -n[0]]); u = T3[:, :, [0, 2]] @ t; d = float(np.median(T3[:, :, [0, 2]] @ n)); od = np.argsort(u.min(1)); runs = []
+        for i in od:
+            if runs and u[i].min() < runs[-1][1] + .4: runs[-1][0].append(i); runs[-1][1] = max(runs[-1][1], u[i].max())
+            else: runs.append([[i], u[i].max()])
+        for r, _ in runs:
+            a, b_ = float(u[r].min()), float(u[r].max()); y = T3[r][:, :, 1] + low
+            if b_ - a > 1.5: c = n * d + t * (a + b_) / 2; o.append([c.tolist(), n.tolist(), t.tolist(), None, b_ - a, float(y.min()), float(np.percentile(y.max(1), 60)), 0, 0, -7, f'photo {len(o)}'])
+    return o
+PHW = photo_walls() if os.path.exists(f'{P}/pins.json') else []
+def covered(f): return any(np.dot(g[1], f[1]) > .9 and abs(np.dot(np.subtract(f[0], g[0]), g[1])) < 1.4 and abs(np.dot(np.subtract(f[0], g[0]), g[2])) < g[4] / 2 for g in PINS)
+PHW = [f for f in PHW if not covered(f)]; NAMEDB = {int(v) for q in [*W['marks'], *W['extra']['blocks']] for v in np.unique(own[max(0, int(q[2] / G) - 3):int(q[2] / G) + 4, max(0, int(q[1] / G) - 3):int(q[1] / G) + 4])} - {-1}; print('photographed walls without a front of ours', len(PHW), 'buildings drawn by hand', len(NAMEDB))
 for k in range(n2):
     s = sl[k] if k < len(sl) else None
     if s is None: continue
@@ -70,6 +93,7 @@ for k in range(n2):
     if (fit > .62 or (np.abs(d - o) < 1.1).mean() > .78) and (front or (np.abs(d - o) > 1.2).sum() * G * G < 60):
         note['fits'] += 1
         if abs(o) > .3 and not front: shift[k] = float(o); note['moved up' if o > 0 else 'moved down'] += 1
+        elif abs(o) > .25: piece.add(k); note['roof levels behind a front'] += 1
     elif front: piece.add(k); note['does not fit, but has a front: kept'] += 1; print('  front, but the roof is off by', round(float(np.abs(d).mean()), 1), 'm at', round(cx), round(cz), round(area), 'm2')
     else: again.add(k); note['built again'] += 1
 print(dict(note)); print('moved: middle', round(float(np.median(list(shift.values()))), 2), 'spread', np.round(np.percentile(list(shift.values()), [2, 10, 50, 90, 98]), 2))
@@ -78,7 +102,7 @@ WNEW, WALLS, wired, wmask, wz, wname = [], [], set(), np.zeros(H.shape, bool), n
 if os.path.exists(f'{P}/raw/city/v/rooflines.json') and 'nowires' not in sys.argv:
     import wires, pickle, subprocess
     if not os.path.exists(f'{P}/wires.pkl') or os.path.getmtime(f'{P}/wires.pkl') < os.path.getmtime('wires.py'): subprocess.run([sys.executable, 'wires.py', P], check=True)
-    WI = [w for w in pickle.load(open(f'{P}/wires.pkl', 'rb')) if w[2]]; RS = []; DZ = .19; area_ = np.bincount(own[own >= 0], minlength=n2); ea, eb = [], []; cw = collections.Counter()
+    WI = [w for w in pickle.load(open(f'{P}/wires.pkl', 'rb')) if w[2]]; RS = []; DZ = .19; area_ = np.bincount(own[own >= 0], minlength=n2); ea, eb = [], []; cw = collections.Counter(); WHY, PIN_, HID = [], {}, []; DROP = []; SLP = {}; SLOPE = None if 'slopes' in sys.argv else set(json.load(open(f'{P}/slope_ok.json'))) if os.path.exists(f'{P}/slope_ok.json') else set()
     def poly_to(m, g, i0, j0, v=1):
         for q in shapely.get_parts(g):
             if q.geom_type == 'Polygon': cv2.fillPoly(m, [np.round((np.array(r.coords)[:, :2] / G - [i0, j0] - .5) * 16).astype('i4') for r in [q.exterior, *q.interiors]], v, shift=4)
@@ -94,19 +118,40 @@ if os.path.exists(f'{P}/raw/city/v/rooflines.json') and 'nowires' not in sys.arg
     see = hard | (seen & (H < 1) & (ro < .3)); photo_ = photo
     for ws, vs in mem.values():
         if not ws: continue
-        if any(v in FRONT for v in vs): cw['has a front'] += len(ws); continue
-        cx, cz = WI[ws[0]][1].centroid.coords[0]
-        if ruled('skip', cx, cz) or ruled('not', cx, cz) or ruled('new', cx, cz) or ruled('gone', cx, cz): cw['by hand'] += 1; continue
+        cx, cz = WI[ws[0]][1].centroid.coords[0]; mine = []; keep_ph = []; why = lambda r: (cw.update({r: len(ws)}), WHY.append((r, [[round(v, 1) for v in WI[w][1].centroid.coords[0]] for w in ws])))
+        if any(v in NAMEDB for v in vs): why('drawn by hand'); continue
+        if ruled('skip', cx, cz) or ruled('not', cx, cz) or ruled('new', cx, cz) or ruled('gone', cx, cz): why('by hand'); continue
         i0, j0 = min(RS[w][0][1].start for w in ws), min(RS[w][0][0].start for w in ws); i1, j1 = max(RS[w][0][1].stop for w in ws), max(RS[w][0][0].stop for w in ws)
         for v in vs: b_ = sl[v]; i0, j0, i1, j1 = min(i0, b_[1].start), min(j0, b_[0].start), max(i1, b_[1].stop), max(j1, b_[0].stop)
         s_ = np.s_[j0:j1, i0:i1]; q = np.zeros((j1 - j0, i1 - i0), 'f4')
         for w in ws: (a, b), t = RS[w]; u_ = np.s_[a.start - j0:a.stop - j0, b.start - i0:b.stop - i0]; q[u_] = np.where(t > 0, t, q[u_])
         old = np.isin(own[s_], vs) & (own[s_] >= 0); new = q > 0; both = old | new; k = both & see[s_]; h = A[s_]; pol = np.zeros(q.shape, 'u1'); [poly_to(pol, WI[w][1], i0, j0) for w in ws]
         iou = (new & (pol > 0)).sum() / max(1, (new | (pol > 0)).sum()); eo = np.minimum(np.abs(np.where(old, ours[s_], Gd[s_]) - h), 3)[k].mean() if k.any() else 9; en = np.minimum(np.abs(np.where(new, q, Gd[s_]) - h), 3)[k].mean() if k.any() else 9; hs_ = k.sum() / max(1, both.sum()); share = (old & new).sum() / max(1, old.sum()) if vs else 1
-        if iou < .8 or share < .5: cw['lines do not fill the outline'] += len(ws); continue
-        if hs_ > .2 and not (en < .5 and en < eo + .03 and (np.abs(np.where(new, q, Gd[s_]) - h) > 1.2)[k].mean() < .12): cw['ours fits better' if en >= eo + .03 else 'older than the height map'] += len(ws); continue
-        if hs_ <= .2 and (iou < .88 or k.sum() > 30 and en > eo + .25): cw['hidden, not sure'] += len(ws); continue
-        cw['taken' if hs_ > .2 else 'taken, under trees'] += len(ws); wired |= set(vs); wmask[s_] |= new; wz[s_] = np.where(new, q, wz[s_])
+        if any(v in FRONT for v in vs):  # a new roof behind an approved front: flat there, and the outline must run along it
+            keep_ph = []; mine = [f for f in PINS if 0 <= (j := int((f[0][1] - f[1][1] * 2.5) / G) - j0) < q.shape[0] and 0 <= (i := int((f[0][0] - f[1][0] * 2.5) / G) - i0) < q.shape[1] and (old | new)[j, i]]
+            ph_ = [f for f in PHW if 0 <= (j := int((f[0][1] - f[1][1] * 1.5) / G) - j0) < q.shape[0] and 0 <= (i := int((f[0][0] - f[1][0] * 1.5) / G) - i0) < q.shape[1] and (old | new)[j, i]]
+            if not mine and not ph_ and any(v in FRONT - PHOTO for v in vs): why('a front we cannot place'); continue
+            U_ = shapely.union_all([WI[w][1].buffer(.05) for w in ws]); fl_ = shapely.union_all([f[0].buffer(.02) for w in ws for f in WI[w][2] if math.hypot(f[1], f[2]) < .09]); bad = ''; slope_ = False; key_ = f'{cx:.1f} {cz:.1f}'
+            for f in mine:
+                c_, n_, t_ = [np.array(v) for v in f[:3]]; us = np.arange(-f[4] / 2 + .3, f[4] / 2 - .2, .5); hit = np.mean([U_.boundary.intersects(shapely.LineString([c_ + t_ * u + n_ * 1.5, c_ + t_ * u - n_ * 1.5])) and not U_.contains(shapely.Point(c_ + t_ * u + n_ * 2)) for u in us]) if len(us) else 0
+                if hit < .7: bad = 'outline not along the front'; continue
+                in_ = [c_ + t_ * u - n_ * o for u in us for o in (1.5, 3., 4.5)]; fs_ = np.mean([fl_.contains(shapely.Point(p)) for p in in_]); tp = [q[j, i] for p in in_[::3] if 0 <= (j := int(p[1] / G) - j0) < q.shape[0] and 0 <= (i := int(p[0] / G) - i0) < q.shape[1] and q[j, i] > 0]
+                if fs_ < .75: bad = bad or 'a sloped roof behind the front'; slope_ = True; continue  # an approved front with a slope behind it stays whole as it is
+                if not tp or np.median(tp) < f[6] - 1.4: bad = bad or 'lower than its front'; continue
+            for f in ph_ if not bad else []:  # a photographed wall must run along the true outline, and not stand up over the roof
+                c_, n_, t_ = [np.array(v) for v in f[:3]]; us = np.arange(-f[4] / 2 + .3, f[4] / 2 - .2, .5); hit = np.mean([U_.boundary.intersects(shapely.LineString([c_ + t_ * u + n_ * 1.8, c_ + t_ * u - n_ * 1.8])) and not U_.contains(shapely.Point(c_ + t_ * u + n_ * 2.2)) for u in us]) if len(us) else 1
+                tp = [q[j, i] for u in us for p in [c_ + t_ * u - n_ * 1.5] if 0 <= (j := int(p[1] / G) - j0) < q.shape[0] and 0 <= (i := int(p[0] / G) - i0) < q.shape[1] and q[j, i] > 0]; big_ = f[4] * (f[6] - f[5]) > 14
+                if hit < .65 or not tp or np.median(tp) < f[6] - 1.6:
+                    if big_: bad = 'a photographed wall that does not fit'; break
+                    DROP.append(f)
+                else: keep_ph.append(f)
+            if (slope_ and bad == 'a sloped roof behind the front' or bad in ('outline not along the front', 'lower than its front')) and (SLOPE is None or key_ in SLOPE):  # its fronts are measured again on the true walls (slopefronts.py)
+                SLP[key_] = [f[10] for f in mine]; mine = []; bad = ''
+            if bad: why(bad); continue
+        if iou < .8 or share < .5: why('lines do not fill the outline'); continue
+        if hs_ > .2 and not (en < .5 and en < eo + .03 and (np.abs(np.where(new, q, Gd[s_]) - h) > 1.2)[k].mean() < .12): why('ours fits better' if en >= eo + .03 else 'older than the height map'); continue
+        if hs_ <= .2 and (iou < .8 or k.sum() > 30 and en > eo + .1 or k.sum() <= 30 and iou < .82): why('hidden, not sure'); HID.append((round(cx), round(cz), round(float(iou), 2), int(k.sum()), round(float(en), 2), round(float(eo), 2), round(float(hs_), 2), len(vs))); continue
+        why('taken behind a photographed wall' if keep_ph else 'taken behind its front' if mine else 'taken' if hs_ > .2 else 'taken, under trees'); PIN_.update({w: mine + keep_ph for w in ws}); wired |= set(vs); wmask[s_] |= new; wz[s_] = np.where(new, q, wz[s_])
         for w in ws:
             (a, b), t = RS[w]; o_ = own[a, b][(t > 0) & np.isin(own[a, b], vs)]; v = int(np.bincount(o_).argmax()) if len(o_) else -1; tv = np.nonzero(tg == v)[0] if v >= 0 else []; mv_ = mat[tri[tv, 0]] if len(tv) else np.array([], int); wl_, rf_ = tv[mv_ < 8] if len(tv) else [], tv[(mv_ >= 8) & (mv_ < 13)] if len(tv) else []
             if len(wl_): c = V['q'][tri[wl_, 0]]; st = int(np.bincount(mat[tri[wl_, 0]]).argmax()); sd = int(np.bincount(c[mat[tri[wl_, 0]] == st, 1]).argmax())
@@ -114,7 +159,7 @@ if os.path.exists(f'{P}/raw/city/v/rooflines.json') and 'nowires' not in sys.arg
             if len(rf_): rs = int(np.bincount(V['q'][tri[rf_, 0], 1]).argmax()); p_ = mat[tri[rf_, 0]]; p_ = p_[p_ < 12]; rk = int(np.bincount(p_).argmax()) if len(p_) else 8 + (sd >> 3) % 4
             else: rs, rk = -1, 8 + (sd >> 3) % 4
             wname.append((w, st, sd, rk, rs, a, b, t))
-    print("the City's drawn roofs:", dict(cw)); again -= wired; gone |= wired
+    json.dump(WHY, open(f'{P}/why.json', 'w')); json.dump(HID, open(f'{P}/hidden.json', 'w')); json.dump(SLP, open(f'{P}/slope_try.json', 'w')); json.dump([f[:7] for f in DROP], open(f'{P}/photo_drop.json', 'w')); print('photographed walls that stand nowhere now', len(DROP)); print('houses with a slope behind an approved front', len(SLP)); print("the City's drawn roofs:", dict(cw)); again -= wired; gone |= wired
 # ---- where a new house goes: hard roofs that no house of ours holds
 hold = np.zeros(n2 + 1, bool); hold[:] = True; hold[list(gone | again)] = False; kept = (own >= 0) & hold[own]; room = ~nd.binary_dilation(kept | wmask, np.ones((3, 3)))
 free = nd.binary_opening(hard & room, np.ones((5, 5))); ix_ = nd.distance_transform_edt(~hard, return_distances=False, return_indices=True); edge = (H > 1.9) & (np.abs(A - A[ix_[0], ix_[1]]) < 1.3) & nd.binary_dilation(hard, np.ones((3, 3)), 3); body = nd.binary_propagation(free, mask=(hard | edge) & room & ~wet); body = nd.binary_closing(body, np.ones((3, 3))) & room; ho, nh = nd.label(~body); sz_ = np.bincount(ho.ravel()); body |= (sz_[ho] < 30) & (ho > 0) & room; Lb, nb = nd.label(body); obs = nd.find_objects(Lb); rng = np.random.default_rng(7)
@@ -303,14 +348,22 @@ for k in range(nb):
     if (Lb[obs[k]] == k + 1).sum() < 90: continue
     m0, n0_ = len(OUTL), len(built); o = house(k)
     if o is not None: cand[k] = (o, OUTL[m0:], built[n0_])
+PORCH = []
 for w, st, sd, rk, rs, a, b, t in wname:
     if rs < 0: px = np.asarray(photo[a, b])[:, :, :3][t > 0].astype('f4'); rs = int(np.argsort(((cm.RC - GAMMA(np.median(px, 0))) ** 2).sum(1))[w % 10])
     def rgb(ps):  # the lit half of the photo inside these faces
         x0, z0, x1, z1 = shapely.union_all(ps).bounds; i0, j0 = max(0, int(x0 / G)), max(0, int(z0 / G)); im = np.asarray(photo[j0:int(z1 / G) + 2, i0:int(x1 / G) + 2])[:, :, :3]; m = np.zeros(im.shape[:2], 'u1'); [poly_to(m, q.buffer(-.4) if q.area > 6 and not q.buffer(-.4).is_empty else q, i0, j0) for q in ps]; return tint(im[m > 0])
-    o = wires.emit(WI[w][2], st, sd, rk, rs, low, DZ, hzG, rgb)
+    def street(x, z, dx, dz):  # is there a street in front?
+        if ruled('porch', x, z): return True
+        for t in np.arange(3, 30, .7):
+            j, i = int((z + dz * t) / G), int((x + dx * t) / G)
+            if not (0 <= j < H.shape[0] and 0 <= i < H.shape[1]) or t > 4 and own[j, i] >= 0: return False
+            if road[j, i]: return True
+        return False
+    o = wires.emit(WI[w][2], st, sd, rk, rs, low, DZ, hzG, rgb, street if sum(f[0].area for f in WI[w][2]) < 480 and not PIN_.get(w) else None, PIN_.get(w) or ())
     if o is None: continue
-    WNEW.append(o[:6]); WALLS += o[6]
-print('buildings from the drawn roofs', len(WNEW), 'triangles', sum(len(o[4]) for o in WNEW), 'outer walls', len(WALLS))
+    WNEW.append(o[:6]); WALLS += o[6]; PORCH.extend(o[7])
+print('buildings from the drawn roofs', len(WNEW), 'triangles', sum(len(o[4]) for o in WNEW), 'outer walls', len(WALLS), 'open porches', len(PORCH)); json.dump([[round(float(v), 2) for v in q] for q in PORCH], open(f'{P}/porches.json', 'w'))
 # a new house only stands if it follows the map clearly better than what was there
 newz = np.zeros(H.shape, 'f4')
 for o, _, _ in cand.values(): p, ix = o[0], o[4]; t = p[ix] + [0, low, 0]; x = np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0]); draw(t[np.abs(x[:, 1]) > .25 * np.linalg.norm(x, axis=1)], range(10 ** 9), newz)
@@ -346,12 +399,12 @@ if len(rt):
             for j in range(i0, i):
                 p, q = e2[i], e2[j]
                 if N3[p] @ N3[q] > .995 and abs((N3[p] * T[rt[q], 0]).sum() - of[p]) < .12: ja.append(p); jb.append(q)
-    nf, lf = connected_components(coo_matrix((np.ones(len(ja)), (ja, jb)), (len(rt),) * 2), directed=False); zf_, wf_ = np.zeros(H.shape, 'f4'), np.full(H.shape, -1, 'i4'); draw(T[rt], lf, zf_, wf_); k = (wf_ >= 0) & hard; dd = (A - zf_)[k]; id_ = wf_[k]; o = np.argsort(id_); fs = np.zeros(nf); cn = np.bincount(id_, minlength=nf); at_ = np.searchsorted(id_[o], np.arange(nf)); mvd = 0; fronted = set()
+    nf, lf = connected_components(coo_matrix((np.ones(len(ja)), (ja, jb)), (len(rt),) * 2), directed=False); zf_, wf_ = np.zeros(H.shape, 'f4'), np.full(H.shape, -1, 'i4'); draw(T[rt], lf, zf_, wf_); k = (wf_ >= 0) & hard; dd = (A - zf_)[k]; id_ = wf_[k]; o = np.argsort(id_); fs = np.zeros(nf); cn = np.bincount(id_, minlength=nf); at_ = np.searchsorted(id_[o], np.arange(nf)); mvd = 0; fronted = set(); lev = np.ones(nf); lev[lf] = N3[:, 1]
     for x_, z_ in FA: j, i = int(z_ / G), int(x_ / G); fronted |= set(np.unique(wf_[max(0, j - 7):j + 8, max(0, i - 7):i + 8]).tolist())
     for f in range(nf):
         if cn[f] < 14: continue
         d = dd[o[at_[f]:at_[f] + cn[f]]]; v = np.median(d)
-        if v < 0 and f in fronted: continue  # a roof never sinks behind its measured front
+        if v < 0 and f in fronted and not (v > -1.3 and lev[f] > .996): continue  # behind its measured front a roof sinks no deeper than a parapet stands, and only a flat one
         if abs(v) > .25 and abs(v) < 10 and np.median(np.abs(d - v)) < .6: fs[f] = v; mvd += 1
     su, sn_ = np.zeros(u.max() + 1), np.zeros(u.max() + 1); np.add.at(su, u[tri[rt].ravel()], np.repeat(fs[lf], 3)); np.add.at(sn_, u[tri[rt].ravel()], 1); d2 = (su / np.maximum(sn_, 1))[u]; ph = np.isin(g, list(piece)); d2 = np.where(ph, np.maximum(d2, gy0 + 2.4 - pos[:, 1]) * (d2 != 0), 0); pos[:, 1] += d2; mv |= d2 != 0; dy = dy + d2; print('pieces of roof behind measured fronts moved', mvd, 'of', nf)
 wl = mat < 8; q = tri[wl[tri[:, 0]]]; onfoot = ~mv; wf = np.zeros(len(V), bool); has = onfoot[q].any(1); wf[q[has].ravel()] = True; k = wf & mv; V['uv'][k, 1] = np.clip(V['uv'][k, 1].astype(float) + dy[k] * 128, 0, 65535); k = wf & wl & (V['q'][:, 3] < 255); V['q'][k, 3] = np.clip(V['q'][k, 3].astype(float) + dy[k] * 8, 4, 254)
@@ -402,10 +455,25 @@ if WALLS:  # what hung on a wall goes to the new wall in the same place
             if r is None: o.append(('old', q))
             elif r: o.append(('new', r))
         return o
-    def f_p(q): r = onto(q[0], q[1], q[2], q[3]); return r if not r else [round(r[0], 2), round(r[1], 2), *q[2:]]
-    def f_g(q): r = onto(q[0], q[1], q[2], q[3]); return r if not r else [round(r[0], 2), round(r[1], 2), q[2], q[3], round(r[2][7], 2), *q[5:]] if r[2][7] - max(r[2][6], r[2][8]) > .7 else False
+    flat_ = list(json.load(open(f'{P}/pins.json')).values()) if os.path.exists(f'{P}/pins.json') else []
+    flat_ += [[*g_['at'], None, g_['w']] for v_ in (json.load(open(f'{P}/slope_split.json')).values() if os.path.exists(f'{P}/slope_split.json') else []) for g_ in v_]
+    def f_p(q):  # our invented porch goes where none is known: not at a real one, nor before a front that was drawn from a photograph
+        r = onto(q[0], q[1], q[2], q[3])
+        if not r or ruled('bare', r[0], r[1]) or any(math.hypot(p[0] - r[0], p[1] - r[1]) < 4.5 for p in PORCH) or any(abs((r[0] - f[0][0]) * f[1][0] + (r[1] - f[0][1]) * f[1][1]) < 2.5 and abs((r[0] - f[0][0]) * f[2][0] + (r[1] - f[0][1]) * f[2][1]) < f[4] / 2 + 1 for f in flat_): return False
+        return [round(r[0], 2), round(r[1], 2), *q[2:]]
+    def f_g(q): r = onto(q[0], q[1], q[2], q[3]); return r if not r else [round(float(r[2][0] + (r[2][2] - r[2][0]) * r[2][10] / r[2][11]), 2), round(float(r[2][1] + (r[2][3] - r[2][1]) * r[2][10] / r[2][11]), 2), round(float(r[2][4]), 2), round(float(r[2][5]), 2), round(r[2][7], 2), round(float(min(w_[10], w_[11] - w_[10])), 2), round(float(w_[7] - max(w_[6], w_[8])), 2), *q[7:]] if (w_ := r[2])[7] - max(w_[6], w_[8]) > .9 and abs(w_[10] - w_[11] / 2) < .22 * w_[11] and w_[11] < 9.5 else False
     def f_b(q): r = onto((q[0] + q[2]) / 2, (q[1] + q[3]) / 2, q[4], q[5], q[6] - 1); return r if not r else [round(q[0] + r[0] - (q[0] + q[2]) / 2, 2), round(q[1] + r[1] - (q[1] + q[3]) / 2, 2), round(q[2] + r[0] - (q[0] + q[2]) / 2, 2), round(q[3] + r[1] - (q[1] + q[3]) / 2, 2), *q[4:]]
-    def f_s(q): r = onto(q[1], q[3], q[4], q[5], None, 2.); return r if not r else [q[0], round(r[0], 2), q[2], round(r[1], 2), *q[4:]]
+    def f_s(q):
+        r = onto(q[1], q[3], q[4], q[5], None, 4.2 if q[0] else 2.)
+        if r is False and q[0]:  # a shop's name never gets lost: the nearest wall that looks the same way, a little along or back
+            b_ = None
+            for i in WT.query_ball_point([q[1], q[3]], 40):
+                w = WA[i]; L = math.hypot(w[2] - w[0], w[3] - w[1]); d = float((q[1] - w[0]) * w[4] + (q[3] - w[1]) * w[5])
+                if L < 2.6 or w[4] * q[4] + w[5] * q[5] < .9 or abs(d) > 7: continue
+                t = float((q[1] - w[0]) * (w[2] - w[0]) + (q[3] - w[1]) * (w[3] - w[1])) / L; m = min(L / 2, q[6] / 2); u = min(max(t, m), L - m); c = abs(u - t) * 1.5 + abs(d)
+                if abs(u - t) < 5 and (b_ is None or c < b_[0]): b_ = (c, w[0] + (w[2] - w[0]) * u / L, w[1] + (w[3] - w[1]) * u / L, w)
+            r = (b_[1], b_[2], b_[3]) if b_ else r
+        return r if not r else [q[0], round(float(r[0]), 2), q[2], round(float(r[1]), 2), *q[4:]]
     KEEP_ = {k: move(v, f_p if k == 'porch' else f_g) for k, v in T_.items()}; KEEP_['balc'] = move(W['extra']['balc'], f_b); KEEP_['signs'] = move(W['signs'], f_s)
     for k in T_: T_[k] = [q for t, q in KEEP_[k] if t == 'old']
     W['extra']['balc'] = [q for t, q in KEEP_['balc'] if t == 'old']; W['signs'] = [q for t, q in KEEP_['signs'] if t == 'old']; print('kept on the new walls', {k: sum(t == 'new' for t, _ in v) for k, v in KEEP_.items()})
@@ -414,7 +482,7 @@ E_ = W['extra']; n0 = len(E_['roof']), len(E_['balc']), len(E_['trim']['porch'])
 E_['roof'] = [[q[0], round(q[1] + lift(q[0], q[2]), 2), *q[2:]] for q in E_['roof'] if not bad[cell(q[0], q[2])]]; E_['balc'] = [q for q in E_['balc'] if not bad[cell((q[0] + q[2]) / 2, (q[1] + q[3]) / 2)]]
 for q in E_['balc']: q[7] = round(max(2.4, q[7] + lift((q[0] + q[2]) / 2, (q[1] + q[3]) / 2)), 2)
 for k in E_['trim']: E_['trim'][k] = [q for q in E_['trim'][k] if not bad[cell(q[0], q[1])]]
-for k, v in E_['trim'].items(): print('  trim', k, v[0])
+for k, v in E_['trim'].items(): print('  trim', k, v[:1])
 for k, v in E_['trim'].items():
     if k != 'porch':
         for q in v: q[4] = round(q[4] + lift(q[0], q[1]), 2)
