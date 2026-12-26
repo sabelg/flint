@@ -1380,6 +1380,10 @@ cmd_build() {
             "tests/test_flint_v6_w5_net_gameplay_ui.mojo -> build/flint-v6-w5-net-gameplay-ui-test"
             "tests/test_flint_v11g_studio_hardening.mojo -> build/flint-v11g-studio-hardening-test"
             "tests/test_flint_v11g_media_and_ui.mojo -> build/flint-v11g-media-and-ui-test"
+            "tests/test_flint_v24_scan_to_cad.mojo -> build/flint-v24-scan-to-cad-test"
+            "tests/test_flint_v24_arch_studio.mojo -> build/flint-v24-arch-studio-test"
+            "tests/test_flint_v24_char_studio.mojo -> build/flint-v24-char-studio-test"
+            "tests/test_flint_v24_anime_motion.mojo -> build/flint-v24-anime-motion-test"
         )
     fi
     if [[ "$target" == "all" || "$target" == "test" || "$target" == "unit" || "$target" == "cad-v6" ]]; then
@@ -1404,6 +1408,7 @@ cmd_build() {
             "${ROOT}/tests/test_flint_saturn_drafting.mojo"
             "${ROOT}/tests/test_flint_orbitscan_metrology.mojo"
             "${ROOT}/tests/test_flint_immersive_map.mojo"
+            "${ROOT}/tests/test_flint_mojo_to_wgsl.mojo"
             "${ROOT}/tools/cad_v6_tool.mojo"
         )
         build_outs+=(
@@ -1427,6 +1432,7 @@ cmd_build() {
             "${ROOT}/build/flint-saturn-drafting-test"
             "${ROOT}/build/flint-orbitscan-metrology-test"
             "${ROOT}/build/flint-immersive-map-test"
+            "${ROOT}/build/flint-mojo-to-wgsl-test"
             "${ROOT}/build/flint-cad-v6"
         )
         build_labels+=(
@@ -1450,11 +1456,8 @@ cmd_build() {
             "tests/test_flint_saturn_drafting.mojo -> build/flint-saturn-drafting-test"
             "tests/test_flint_orbitscan_metrology.mojo -> build/flint-orbitscan-metrology-test"
             "tests/test_flint_immersive_map.mojo -> build/flint-immersive-map-test"
+            "tests/test_flint_mojo_to_wgsl.mojo -> build/flint-mojo-to-wgsl-test"
             "tools/cad_v6_tool.mojo -> build/flint-cad-v6"
-            "tests/test_flint_v24_scan_to_cad.mojo -> build/flint-v24-scan-to-cad-test"
-            "tests/test_flint_v24_arch_studio.mojo -> build/flint-v24-arch-studio-test"
-            "tests/test_flint_v24_char_studio.mojo -> build/flint-v24-char-studio-test"
-            "tests/test_flint_v24_anime_motion.mojo -> build/flint-v24-anime-motion-test"
         )
     fi
     if [[ "$target" == "all" || "$target" == "test" || "$target" == "e2e" ]]; then
@@ -1669,6 +1672,7 @@ CORE_TEST_SUITES=(
     test_flint_v24_arch_studio
     test_flint_v24_char_studio
     test_flint_v24_anime_motion
+    test_flint_mojo_to_wgsl
     test_flint_v11g_studio_hardening
     test_flint_v11g_media_and_ui
     test_e2e
@@ -1902,6 +1906,8 @@ run_cad_v6_suites() {
     "${ROOT}/build/flint-orbitscan-metrology-test"
     echo "[Flint] Running Flint ImmersiveMap Core (PMTiles v3, MVT, Relief & Planner) test suite..."
     "${ROOT}/build/flint-immersive-map-test"
+    echo "[Flint] Running Flint Pure-Mojo -> WGSL Shader Compiler test suite..."
+    "${ROOT}/build/flint-mojo-to-wgsl-test"
     echo "[Flint] Building & smoke-checking Flint v6 Native CAD CLI (tools/cad_v6_tool.mojo -> build/flint-cad-v6 info)..."
     resolve_mojo
     compile_mojo "${ROOT}/tools/cad_v6_tool.mojo" "${ROOT}/build/flint-cad-v6"

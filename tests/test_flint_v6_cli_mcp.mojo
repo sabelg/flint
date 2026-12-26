@@ -37,7 +37,7 @@ def _assert_cmd_ok(cmd: String, json_out: String) raises:
 
 def test_cad_v6_cli_all_subcommands() raises:
     var cmds = cad_v6_supported_commands()
-    assert_equal(len(cmds), 35)
+    assert_equal(len(cmds), 36)
 
     # 1. info (all 14 v6 CAD modules)
     var info_json = run_cad_v6_command("info")
@@ -308,7 +308,13 @@ def test_cad_v6_cli_all_subcommands() raises:
     assert_true('"missing_tiles": 0' in mfp_json)
     assert_true('"label_overlaps": 0' in mfp_json)
 
-    # 36. Unknown command fails cleanly
+    # 36. mojo-wgsl (Pure-Mojo 1.3 GPU shader source -> validated WebGPU WGSL compiler)
+    var mw_json = run_cad_v6_command("mojo-wgsl")
+    _assert_cmd_ok("mojo-wgsl", mw_json)
+    assert_true('"entry_points": 2' in mw_json)
+    assert_true('"compute_ok": true' in mw_json)
+
+    # 37. Unknown command fails cleanly
     var bad_json = run_cad_v6_command("nonexistent-subcmd")
     assert_true('"ok": false' in bad_json)
     assert_true('"errors": 1' in bad_json)

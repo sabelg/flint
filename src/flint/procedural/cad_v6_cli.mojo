@@ -138,6 +138,11 @@ from flint.assets.immersive_map import (
     project_globe_unroll,
     solve_label_collisions,
 )
+from flint.render.mojo_to_wgsl import (
+    compile_mojo_shader_to_wgsl,
+    sample_mojo_compute_particle_shader,
+    sample_mojo_pbr_raymarch_shader,
+)
 from flint.procedural.cad_dsl_gpu import lint_part, preset_steel_flange
 from flint.procedural.cad_nurbs_gpu import (
     ROLLING_BALL_OUT_STRIDE,
@@ -2504,8 +2509,64 @@ def _cmd_map_frame_plan() -> String:
     )
 
 
+def _cmd_mojo_wgsl(extra_arg: String = "") -> String:
+    """Compile Pure-Mojo 1.3 GPU shader source directly into validated WebGPU WGSL."""
+    var src = sample_mojo_pbr_raymarch_shader()
+    var preset = String("raymarch")
+    if extra_arg == "compute":
+        src = sample_mojo_compute_particle_shader()
+        preset = String("compute")
+    elif extra_arg.byte_length() > 0:
+        var rb = read_bytes(extra_arg)
+        if not rb[0]:
+            return '{"command": "mojo-wgsl", "source": ' + json_quote(extra_arg) + ', "error": "file_read_failed", "errors": 1, "ok": false}'
+        var s = String("")
+        for i in range(len(rb[1])):
+            s += chr(Int(rb[1][i]))
+        src = s
+        preset = extra_arg
+
+    var r = compile_mojo_shader_to_wgsl(src, 3)
+    var r_comp = compile_mojo_shader_to_wgsl(sample_mojo_compute_particle_shader(), 3)
+    var ok = r.ok and r_comp.ok
+    var errors = 0 if ok else max(1, len(r.errors))
+    return (
+        '{"command": "mojo-wgsl", "preset": '
+        + json_quote(preset)
+        + ', "opt_level": '
+        + String(r.opt_level)
+        + ', "lines_in": '
+        + String(r.lines_in)
+        + ', "lines_out": '
+        + String(r.lines_out)
+        + ', "entry_points": '
+        + String(len(r.entry_points))
+        + ', "structs": '
+        + String(r.structs_emitted)
+        + ', "uniforms": '
+        + String(r.uniforms_emitted)
+        + ', "licm_hoisted": '
+        + String(r.licm_hoisted)
+        + ', "pruned": '
+        + String(r.dead_branches_pruned)
+        + ', "strength_opts": '
+        + String(r.strength_reductions)
+        + ', "alu_savings_pct": '
+        + _json_f64(r.est_alu_savings_pct)
+        + ', "wgsl_bytes": '
+        + String(r.wgsl.byte_length())
+        + ', "compute_ok": '
+        + _json_bool(r_comp.ok)
+        + ', "errors": '
+        + String(errors)
+        + ', "ok": '
+        + _json_bool(ok)
+        + "}"
+    )
+
+
 def cad_v6_supported_commands() -> List[String]:
-    """Return the canonical list of 35 supported Flint v6 CAD CLI subcommands."""
+    """Return the canonical list of 36 supported Flint v6 CAD CLI subcommands."""
     var cmds = List[String]()
     cmds.append("info")
     cmds.append("gcs-demo")
@@ -2542,6 +2603,7 @@ def cad_v6_supported_commands() -> List[String]:
     cmds.append("orbitscan-printkit")
     cmds.append("map-pmtiles-demo")
     cmds.append("map-frame-plan")
+    cmds.append("mojo-wgsl")
     return cmds^
 
 
@@ -2617,6 +2679,8 @@ def run_cad_v6_command(cmd: String, extra_arg: String = "") raises -> String:
         return _cmd_map_pmtiles_demo()
     if cmd == "map-frame-plan":
         return _cmd_map_frame_plan()
+    if cmd == "mojo-wgsl":
+        return _cmd_mojo_wgsl(extra_arg)
     return (
         '{"command": '
         + json_quote(cmd)
