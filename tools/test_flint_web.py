@@ -4,6 +4,7 @@
 import contextlib
 import io
 import json
+import math
 import shutil
 import subprocess
 import sys
@@ -94,6 +95,11 @@ class FlintWebTests(unittest.TestCase):
                 "  let x = saturatee(mat3x3f() * array<f32, 3>(1, 2, 3)) + textureLoad(t, id.xy, 0) + subgroupAdd(1u);\n}\nfn helper(v: vec2<f32>) {}\n")
         self.assertEqual(flint_web.unknown_calls(wgsl), ["saturatee"])
 
+    def test_finds_reserved_names(self):
+        wgsl = ("struct S { pass: f32, size: f32 }\n@group(0) @binding(0) var smooth: sampler;\nvar<private> ok: f32;\n"
+                "fn f(target: f32) -> f32 {\n  let move = 1.0; // let new\n  switch (1) { default: { } }\n  return move;\n}\n")
+        self.assertEqual(flint_web.reserved_names(wgsl), ["pass", "smooth", "target", "move"])
+
     def test_copies_the_page_only(self):
         for name in ("index.html", "img/a.svg", "app.mojo", "shaders/x.mojo", ".git/config", "dist/old.js"):
             path = self.dir / name
@@ -137,6 +143,52 @@ class FlintWebTests(unittest.TestCase):
         bad.write_text("@fragment\ndef fs_main() -> Vec4 @location(0):\n    return Vec4(saturatee(1.0))\n")
         with self.assertRaisesRegex(flint_web.BuildError, "Line 3: no function is named saturatee"):
             flint_web.compile_shader(tool, bad, 3)
+        bad.write_text("@sampler(0, 0)\nvar smooth: Sampler\n@texture(0, 1)\nvar t: Texture2D\n@fragment\n"
+                       "def fs_main() -> Vec4 @location(0):\n    return textureSample(t, smooth, Vec2(0.5))\n")
+        with self.assertRaisesRegex(flint_web.BuildError, "Line 2: browsers keep the name smooth"):
+            flint_web.compile_shader(tool, bad, 3)
+
+    def test_reads_steps(self):
+        self.assertEqual(flint_web.parse_steps(["p = f32(40)", "move(p, 10, 0.5) * 100", "show(p, 8)", "d = file(a b.bin)"]), [
+            ["alloc", "p", "160"], ["call", "100", "move", "p", "10", "0.5"], ["show", "p", "f32", "8"], ["file", "d", "a b.bin"]])
+        for bad in ("p = move(1)", "show(q, 8)", "move(1", "p = f32(4) * 2", "move() * 0", "p = f32(x)"):
+            with self.subTest(bad), self.assertRaises(flint_web.BuildError):
+                flint_web.parse_steps([bad])
+
+    @unittest.skipUnless(_wasm_tools(), "needs Mojo and the WASM tools")
+    def test_runs_the_starter_without_a_browser(self):
+        mojo = shutil.which("mojo")
+        with contextlib.redirect_stdout(io.StringIO()):
+            loaded, first, _, shown = flint_web.run(STARTER, ["p = f32(40)", "points_init(p, 10)",
+                                                              "points_step(p, 10, 0.5) * 4", "show(p, 6)"], mojo=mojo)
+            with self.assertRaisesRegex(flint_web.BuildError, "nothing"):
+                flint_web.run(STARTER, ["nothing(1)"], mojo=mojo)
+        self.assertEqual(loaded["interpreted"], 0)
+        self.assertTrue(first["native"])
+        # The second point: radius sqrt(1 / 10), turned by the golden angle and by its speed for two seconds
+        speed = 0.25 + 0.6 * (1 - 0.1 ** 0.5)
+        angle = 2.399963 + 2 * speed
+        for got, want in zip(shown["values"][4:6], (0.1 ** 0.5 * math.cos(angle), 0.1 ** 0.5 * math.sin(angle))):
+            self.assertAlmostEqual(got, want, places=5)
+
+    @unittest.skipUnless(_wasm_tools(), "needs Mojo")
+    def test_texture_arrays_and_buffer_lengths(self):
+        shader = self.dir / "layers.mojo"
+        shader.write_text("""@texture(0, 0)
+var pictures: Texture2DArray
+@sampler(0, 1)
+var soft: Sampler
+@storage(0, 2, read)
+var weights: Array[Vec4]
+
+@fragment
+def fs_main(@location(0) uv: Vec2) -> Vec4 @location(0):
+    var last = array_length(weights) - 1u
+    return textureSampleLevel(pictures, soft, uv, 2, 0.0) * weights[last]
+""")
+        wgsl = flint_web.compile_shader(flint_web._report_tool(shutil.which("mojo"), None), shader, 3)["wgsl"]
+        self.assertIn("texture_2d_array<f32>", wgsl)
+        self.assertIn("arrayLength(&weights)", wgsl)
 
 
 if __name__ == "__main__":

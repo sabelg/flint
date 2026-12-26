@@ -400,6 +400,8 @@ def _map_mojo_type_with_ct(t_in: String, ct_num_names: List[String], ct_num_raw:
         return String("texture_2d<f32>")
     if t == "Texture2DU32":
         return String("texture_2d<u32>")
+    if t == "Texture2DArray":
+        return String("texture_2d_array<f32>")
     if t == "TextureDepth2D":
         return String("texture_depth_2d")
     if t == "TextureStorage2D":
@@ -474,6 +476,11 @@ def _rewrite_expr_identifiers(expr: String) -> String:
                     out += "bitcast<" + _map_mojo_type(_slice_bytes(expr, i + 1, close)) + ">"
                     i = close + 1
                     continue
+            if tok == "array_length" and i < n and b[i] == UInt8(40):
+                # Mojo `array_length(items)` -> WGSL `arrayLength(&items)`
+                out += "arrayLength(&"
+                i += 1
+                continue
             if tok == "True":
                 out += "true"
             elif tok == "False":

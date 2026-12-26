@@ -7,6 +7,7 @@ Architecture inspired by `cleverlang/clever-wasm` (Apache License v2.0 with LLVM
   - Register-pinned deterministic fuel metering & zero-overhead `entry_sp` trap unwind
 """
 from std.collections import List
+from std.sys.defines import is_defined
 
 
 # ---------------------------------------------------------------------------
@@ -55,10 +56,12 @@ def jit_valtype_slots(vt: UInt8) -> Int:
     return 2 if vt == WASM_VT_V128 else 1
 
 # Hard runtime limits matching `ModSandboxVm`
-comptime JIT_MAX_CALL_DEPTH: Int = 64
-comptime JIT_VSTACK_SLOTS: Int = 4096
+# Set only by tools that run the developer's own code (`flint web run`), never for other people's mods.
+comptime OWN_WASM: Bool = is_defined["FLINT_OWN_WASM"]()
+comptime JIT_MAX_CALL_DEPTH: Int = 1024 if OWN_WASM else 64
+comptime JIT_VSTACK_SLOTS: Int = 1 << 18 if OWN_WASM else 4096
 comptime JIT_MAX_LOCALS: Int = 256
-comptime JIT_MAX_PARAMS: Int = 32
+comptime JIT_MAX_PARAMS: Int = 64
 comptime JIT_MAX_RESULTS: Int = 16
 
 # Bulk-memory helper opcodes passed to `ctx.mem_bulk_fn`

@@ -31,7 +31,22 @@ A project is a folder with `app.mojo` for calculations, `shaders/*.mojo` for gra
 - `flint_app.js` has the shaders as WGSL and the code that connects the parts. `load()` returns your functions with `alloc`, `free` and typed views of memory. `createRenderPipeline`, `createComputePipeline`, `createBindGroup` and `writeUniforms` use the names from the Mojo shaders. `writeUniforms` accepts numbers and vectors; write matrices and arrays into the buffer yourself.
 - Everything else is copied, except `.mojo` files, hidden files and folders named `dist`.
 
-The first build also compiles the shader compiler, which takes about half a minute. The WASM build needs `llc`, `opt` and `wasm-ld`. The build reports what the shader compiler finds and calls to functions that don't exist. Other mistakes, such as mixed types, first show as an error in the browser.
+The first build also compiles the shader compiler, which takes about half a minute. The WASM build needs `llc`, `opt` and `wasm-ld`. The build reports what the shader compiler finds and calls to functions that don't exist. It also names variables whose name WGSL reserves, such as `smooth`. Other mistakes, such as mixed types, first show as an error in the browser.
+
+## Run app.mojo without a browser
+
+`flint web run` compiles `app.mojo` to WASM, turns that into machine code with Flint's JIT and calls your functions on this computer. Use it to check results and to time a function:
+
+```bash
+flint web run examples/flint_web_starter   # lists the functions
+flint web run examples/flint_web_starter "p = f32(24000)" "points_init(p, 6000)" "points_step(p, 6000, 0.016) * 500" "show(p, 8)"
+```
+
+- `p = f32(24000)` reserves memory for that many numbers (`f32`, `i32`, `u32` or `u8`); `p = file(data.bin)` fills it from a file.
+- `points_step(...) * 500` calls a function 500 times and prints the average time.
+- `show(p, 8)` prints the first numbers.
+
+It runs on x86-64 and ARM64. This build has no SIMD, so a browser can be faster. Shaders don't run here.
 
 ## Build a module that uses strings and lists
 

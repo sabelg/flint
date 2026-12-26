@@ -46,3 +46,24 @@ define double @fmax(double %a, double %b) {
   ret double %y
 }
 declare double @llvm.maximum.f64(double, double)
+
+; fminf and fmaxf: the same for float.
+declare float @llvm.minimum.f32(float, float)
+declare float @llvm.maximum.f32(float, float)
+define float @fminf(float %a, float %b) {
+  %r = call float @llvm.minimum.f32(float %a, float %b)
+  %a_nan = fcmp uno float %a, %a
+  %b_nan = fcmp uno float %b, %b
+  %x = select i1 %b_nan, float %a, float %r
+  %y = select i1 %a_nan, float %b, float %x
+  ret float %y
+}
+
+define float @fmaxf(float %a, float %b) {
+  %r = call float @llvm.maximum.f32(float %a, float %b)
+  %a_nan = fcmp uno float %a, %a
+  %b_nan = fcmp uno float %b, %b
+  %x = select i1 %b_nan, float %a, float %r
+  %y = select i1 %a_nan, float %b, float %x
+  ret float %y
+}

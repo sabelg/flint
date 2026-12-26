@@ -38,6 +38,7 @@ from flint.net.kex import (
     ed25519_sign as _kex_ed25519_sign,
     ed25519_verify as _kex_ed25519_verify,
 )
+from flint.wasm_jit.types import JIT_MAX_CALL_DEPTH, OWN_WASM
 from flint.wasm_jit import (
     JIT_BULK_OP_COPY,
     JIT_BULK_OP_FILL,
@@ -80,7 +81,9 @@ comptime MOD_CAP_ALL: UInt32 = (
 )
 
 comptime MOD_NUM_REGS: Int = 16
-comptime MOD_MAX_FUEL_LIMIT: Int = 10_000_000
+# `-D FLINT_OWN_WASM=1` raises the fuel and memory caps for tools that run the developer's own code
+# (`flint web run`). Never build a program that loads other people's mods with it.
+comptime MOD_MAX_FUEL_LIMIT: Int = 1 << 50 if OWN_WASM else 10_000_000
 comptime MOD_MAX_CODE_LEN: Int = 16384
 comptime MOD_MAX_CONSTS: Int = 4096
 comptime MOD_MAX_EVENTS: Int = 1024
@@ -88,9 +91,9 @@ comptime MOD_MAX_SPAWNS: Int = 256
 comptime MOD_MAX_UI_COMMANDS: Int = 512
 comptime MOD_MAX_LOG_LINES: Int = 512
 comptime MOD_WASM_PAGE_BYTES: Int = 65536
-comptime MOD_MAX_MEMORY_PAGES: Int = 64  # Hard cap: 4 MiB per sandboxed mod
+comptime MOD_MAX_MEMORY_PAGES: Int = 16384 if OWN_WASM else 64  # Hard cap: 4 MiB per sandboxed mod
 comptime MOD_MAX_TABLE_ENTRIES: Int = 16384
-comptime MOD_MAX_CALL_DEPTH: Int = 64
+comptime MOD_MAX_CALL_DEPTH: Int = JIT_MAX_CALL_DEPTH
 comptime MOD_MAX_VALUE_STACK: Int = 4096
 
 comptime FLMOD_MAGIC: UInt32 = 0x444D4C46  # "FLMD" little-endian

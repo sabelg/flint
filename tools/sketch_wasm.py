@@ -40,6 +40,8 @@ SCENE_IMPORTS = (
 ).split()
 MATH_IMPORTS = "sin cos tan asin acos atan atan2 pow exp exp2 expm1 log log2 log10 log1p fmod hypot fmin fmax fma".split()
 AUDIO_EXTRA_MATH_IMPORTS = "sqrt floor ceil fabs copysign trunc round rint".split()
+LINKED_MATH_EXPORTS = tuple(name + suffix for name in MATH_IMPORTS + ["round"] if name not in ("fmin", "fmax")
+                            for suffix in ("", "f"))
 AUDIO_WORKLET_EXPORTS = (
     "flint_audio_engine_size",
     "flint_audio_init",
@@ -1545,12 +1547,13 @@ def compile_pcg_runtime(mojo, source: Path, destination: Path, *, simd128: bool 
 
 
 def compile_library(mojo, source: Path, destination: Path, exports, *, simd128: bool = True,
-                    stack_size: int = 1 << 22, host_math: bool = False) -> Path:
+                    stack_size: int = 1 << 22, math: str = "none") -> Path:
     """Builds a Mojo module that uses `String` and `List` into one `.wasm` without host imports.
 
     Links `flint.wasm.heap_runtime` for memory. Its `flint_heap_alloc` and `flint_heap_free` exports
     let the page pass data in. Memory grows on demand, so the page must read `memory.buffer` again
-    after each call. With `host_math`, functions such as `sin` may be imported from the page's `Math`.
+    after each call. `math` says where functions such as `sin` come from: "host" imports them from the
+    page's `Math`, "linked" adds `flint.wasm.math_runtime` to the module.
     """
     destination = Path(destination).resolve()
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -1562,14 +1565,18 @@ def compile_library(mojo, source: Path, destination: Path, exports, *, simd128: 
         heap = _runtime_object(mojo, backend, work, ROOT / "src/flint/wasm/heap_runtime.mojo", "heap", HEAP_EXPORTS)
         libc = work / "libc.o"
         backend.object(Path(__file__).with_name("wasm_libc.ll").read_text(encoding="utf-8"), libc)
-        math = [name + suffix for name in MATH_IMPORTS + AUDIO_EXTRA_MATH_IMPORTS for suffix in ("", "f")]
+        names = [name + suffix for name in MATH_IMPORTS + AUDIO_EXTRA_MATH_IMPORTS for suffix in ("", "f")]
         imports = work / "imports"
-        imports.write_text("\n".join(math if host_math else []) + "\n", encoding="utf-8")
+        imports.write_text("\n".join(names if math == "host" else []) + "\n", encoding="utf-8")
+        objects = [obj, heap, libc]
+        if math == "linked":
+            objects.append(_runtime_object(mojo, backend, work, ROOT / "src/flint/wasm/math_runtime.mojo", "math",
+                                           LINKED_MATH_EXPORTS))
         subprocess.run([
             *resolve_wasm_linker(mojo), "--no-entry", "--gc-sections", "--export-memory", "--stack-first",
             "-z", f"stack-size={int(stack_size)}", *[f"--export={sym}" for sym in (*exports, *HEAP_EXPORTS[:2])],
             f"--allow-undefined-file={imports}",
-            "--fatal-warnings", "--strip-debug", str(obj), str(heap), str(libc), "-o", str(destination),
+            "--fatal-warnings", "--strip-debug", *map(str, objects), "-o", str(destination),
         ], check=True)
     return destination
 
