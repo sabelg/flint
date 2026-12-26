@@ -308,19 +308,22 @@ def test_cad_v6_cli_all_subcommands() raises:
     assert_true('"missing_tiles": 0' in mfp_json)
     assert_true('"label_overlaps": 0' in mfp_json)
 
-    # 36. mojo-wgsl (Pure-Mojo 1.3 GPU shader source -> validated WebGPU WGSL + SPIR-V .spv binary + bundle/report emission + 4 presets)
+    # 36. mojo-wgsl (Pure-Mojo 1.3 GPU shader source -> validated WebGPU WGSL + full-body SPIR-V .spv binary + host bindings + bundle/report emission + 4 presets)
     var mw_json = run_cad_v6_command(
         "mojo-wgsl",
-        "--opt 3 --check-spirv --out /tmp/flint_v6_cli_test.wgsl --emit-layout /tmp/flint_v6_cli_layout.json --emit-spirv /tmp/flint_v6_cli_test.spv --emit-report /tmp/flint_v6_cli_report.json",
+        "--opt 3 --check-spirv --out /tmp/flint_v6_cli_test.wgsl --emit-layout /tmp/flint_v6_cli_layout.json --emit-spirv /tmp/flint_v6_cli_test.spv --emit-report /tmp/flint_v6_cli_report.json --emit-ts /tmp/flint_v6_cli_bind.ts --emit-mojo-bindings /tmp/flint_v6_cli_bind.mojo",
     )
     _assert_cmd_ok("mojo-wgsl", mw_json)
     assert_true('"entry_points": 2' in mw_json)
     assert_true('"compute_ok": true' in mw_json)
     assert_true('"spirv_valid": true' in mw_json)
+    assert_true('"spirv_full_body": true' in mw_json)
     assert_true('"parity_ok": true' in mw_json)
     assert_true('"wgsl_written": true' in mw_json)
     assert_true('"layout_written": true' in mw_json)
     assert_true('"spv_written": true' in mw_json)
+    assert_true('"ts_written": true' in mw_json)
+    assert_true('"mojo_bindings_written": true' in mw_json)
     assert_true('"report_written": true' in mw_json)
     assert_true('"fma_fused": 3' in mw_json)
     assert_true('"dead_consts_pruned": 1' in mw_json)
@@ -333,6 +336,7 @@ def test_cad_v6_cli_all_subcommands() raises:
     _assert_cmd_ok("mojo-wgsl texture_pbr", mw_tex_json)
     assert_true('"preset": "texture_pbr"' in mw_tex_json)
     assert_true('"spirv_has_image_sampler": true' in mw_tex_json)
+    assert_true('"spirv_full_body": true' in mw_tex_json)
     assert_true('"spirv_valid": true' in mw_tex_json)
     assert_true('"parity_ok": true' in mw_tex_json)
 
@@ -340,6 +344,7 @@ def test_cad_v6_cli_all_subcommands() raises:
     _assert_cmd_ok("mojo-wgsl workgroup_reduce", mw_wg_json)
     assert_true('"preset": "workgroup_reduce"' in mw_wg_json)
     assert_true('"spirv_has_workgroup_mem": true' in mw_wg_json)
+    assert_true('"spirv_full_body": true' in mw_wg_json)
     assert_true('"workgroup_bytes": 256' in mw_wg_json)
     assert_true('"spirv_valid": true' in mw_wg_json)
     assert_true('"parity_ok": true' in mw_wg_json)

@@ -138,6 +138,11 @@ from flint.assets.immersive_map import (
     project_globe_unroll,
     solve_label_collisions,
 )
+from flint.render.mojo_host_bindings import (
+    generate_mojo_host_bindings,
+    generate_ts_host_bindings,
+    write_host_binding_files,
+)
 from flint.render.mojo_shader_bundle import (
     format_bundle_parity_json,
     verify_wgsl_spirv_cross_target_parity,
@@ -2543,6 +2548,8 @@ def _cmd_mojo_wgsl(extra_arg: String = "") -> String:
     var out_layout_path = String("")
     var out_spirv_path = String("")
     var out_report_path = String("")
+    var out_ts_path = String("")
+    var out_mojo_bind_path = String("")
     var src_arg = String("")
 
     var toks = _split_ws_tokens(extra_arg)
@@ -2573,6 +2580,12 @@ def _cmd_mojo_wgsl(extra_arg: String = "") -> String:
             ti += 2
         elif tok == "--emit-report" and ti + 1 < len(toks):
             out_report_path = toks[ti + 1]
+            ti += 2
+        elif tok == "--emit-ts" and ti + 1 < len(toks):
+            out_ts_path = toks[ti + 1]
+            ti += 2
+        elif tok == "--emit-mojo-bindings" and ti + 1 < len(toks):
+            out_mojo_bind_path = toks[ti + 1]
             ti += 2
         elif tok == "--check-spirv":
             ti += 1
@@ -2611,6 +2624,7 @@ def _cmd_mojo_wgsl(extra_arg: String = "") -> String:
         r.primary_uniform_bytes,
         r.uses_texture_sampler,
         r.uses_workgroup_mem,
+        r.wgsl,
     )
     var write_res = write_shader_bundle_files(out_wgsl_path, out_layout_path, r.wgsl, r.bind_group_json)
     var wgsl_written = write_res[0]
@@ -2618,12 +2632,24 @@ def _cmd_mojo_wgsl(extra_arg: String = "") -> String:
     var spv_written = False
     if out_spirv_path.byte_length() > 0:
         spv_written = write_spirv_binary_file(out_spirv_path, parity.primary_spirv_words)
+    var ts_written = False
+    var mojo_bindings_written = False
+    if out_ts_path.byte_length() > 0 or out_mojo_bind_path.byte_length() > 0:
+        var ts_code = generate_ts_host_bindings(r.bind_group_json, preset) if out_ts_path.byte_length() > 0 else String("")
+        var mojo_bind_code = generate_mojo_host_bindings(r.bind_group_json, preset) if out_mojo_bind_path.byte_length() > 0 else String("")
+        var bind_res = write_host_binding_files(out_ts_path, out_mojo_bind_path, ts_code, mojo_bind_code)
+        ts_written = bind_res[0]
+        mojo_bindings_written = bind_res[1]
     var write_ok = True
     if out_wgsl_path.byte_length() > 0 and not wgsl_written:
         write_ok = False
     if out_layout_path.byte_length() > 0 and not layout_written:
         write_ok = False
     if out_spirv_path.byte_length() > 0 and not spv_written:
+        write_ok = False
+    if out_ts_path.byte_length() > 0 and not ts_written:
+        write_ok = False
+    if out_mojo_bind_path.byte_length() > 0 and not mojo_bindings_written:
         write_ok = False
 
     var report_prefix = (
@@ -2669,6 +2695,10 @@ def _cmd_mojo_wgsl(extra_arg: String = "") -> String:
         + String(r.workgroup_bytes)
         + ', "est_occupancy_pct": '
         + _json_f64(r.est_occupancy_pct)
+        + ', "methods_lowered": '
+        + String(r.methods_lowered)
+        + ', "generics_monomorphized": '
+        + String(r.generics_monomorphized)
         + ', "wgsl_bytes": '
         + String(r.wgsl.byte_length())
         + ', "compute_ok": '
@@ -2681,6 +2711,10 @@ def _cmd_mojo_wgsl(extra_arg: String = "") -> String:
         + _json_bool(layout_written)
         + ', "spv_written": '
         + _json_bool(spv_written)
+        + ', "ts_written": '
+        + _json_bool(ts_written)
+        + ', "mojo_bindings_written": '
+        + _json_bool(mojo_bindings_written)
     )
 
     var base_ok = r.ok and r_comp.ok and parity.parity_ok and write_ok

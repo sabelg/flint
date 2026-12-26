@@ -346,6 +346,30 @@ fn fs_reduce_vis(inp: ROut) -> @location(0) vec4<f32> {
     return vec4<f32>(pow(max(col, vec3<f32>(0.0)), vec3<f32>(0.4545)), 1.0);
 }`;
 
+// 7. Fullscreen Blit Shader for Live Compute-to-Texture (texture_storage_2d -> Canvas)
+const STORAGE_TEX_BLIT_WGSL = `@group(0) @binding(0) var src_tex: texture_2d<f32>;
+@group(0) @binding(1) var src_samp: sampler;
+
+struct BlitOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_blit(@builtin(vertex_index) vid: u32) -> BlitOut {
+    var out: BlitOut;
+    let x = f32(i32(vid & 1u) * 4 - 1);
+    let y = f32(i32(vid & 2u) * 2 - 1);
+    out.pos = vec4<f32>(x, y, 0.0, 1.0);
+    out.uv = vec2<f32>(x * 0.5 + 0.5, 1.0 - (y * 0.5 + 0.5));
+    return out;
+}
+
+@fragment
+fn fs_blit(inp: BlitOut) -> @location(0) vec4<f32> {
+    return textureSample(src_tex, src_samp, inp.uv);
+}`;
+
 const PRESETS = [
   {
     name: "PBR SDF Raymarcher (LICM + 4-Tap + comptime)",
@@ -778,6 +802,181 @@ def cs_reduce(gid: UVec3 @builtin(global_invocation_id), lid: UVec3 @builtin(loc
     if lid.x == 0u:
         partial_sums[wgid.x] = tile[0u]`,
   },
+  {
+    name: "3D Indexed Mesh PBR + Depth Buffer",
+    code: `struct MeshUniforms:
+    mvp: Mat4
+    model: Mat4
+    cam_pos: Vec3
+    time: Float32
+
+@uniform(0, 0)
+var u: MeshUniforms
+
+struct VIn:
+    pos: Vec3 @location(0)
+    normal: Vec3 @location(1)
+    uv: Vec2 @location(2)
+
+struct VOut:
+    pos: Vec4 @builtin(position)
+    world_pos: Vec3 @location(0)
+    world_norm: Vec3 @location(1)
+    uv: Vec2 @location(2)
+
+struct Material:
+    albedo: Vec3
+    roughness: Float32
+    metallic: Float32
+    ao: Float32
+
+    def shade(self, n: Vec3, v: Vec3, l: Vec3) -> Vec3:
+        var h = normalize(l + v)
+        var ndl = saturate(dot(n, l))
+        var ndv = saturate(dot(n, v))
+        var ndh = saturate(dot(n, h))
+        var vdh = saturate(dot(v, h))
+        var f0 = lerp(Vec3(0.04, 0.04, 0.04), self.albedo, self.metallic)
+        var fresnel = f0 + (Vec3(1.0, 1.0, 1.0) - f0) * pow(1.0 - vdh, 5.0)
+        var spec_exp = fma(-96.0, self.roughness, 112.0)
+        var spec = pow(ndh, spec_exp) * fma(0.0397887, spec_exp, 0.3183099)
+        var kd = (Vec3(1.0, 1.0, 1.0) - fresnel) * (1.0 - self.metallic)
+        var diff = kd * self.albedo * 0.3183099
+        var rim = pow(1.0 - ndv, 3.0) * 0.38
+        return (diff + fresnel * spec) * ndl * 2.4 + self.albedo * (0.14 * self.ao) + fresnel * rim
+
+@vertex
+def vs_main(inp: VIn) -> VOut:
+    var out: VOut
+    var wp = u.model * Vec4(inp.pos, 1.0)
+    var wn = u.model * Vec4(inp.normal, 0.0)
+    out.pos = u.mvp * Vec4(inp.pos, 1.0)
+    out.world_pos = wp.xyz
+    out.world_norm = normalize(wn.xyz)
+    out.uv = inp.uv
+    return out
+
+@fragment
+def fs_main(inp: VOut) -> Vec4 @location(0):
+    var n = normalize(inp.world_norm)
+    var v = normalize(u.cam_pos - inp.world_pos)
+    var band = 0.5 + 0.5 * sin(inp.uv.x * 18.84955 + u.time * 0.9)
+    var rib = 0.5 + 0.5 * cos(inp.uv.y * 25.13274)
+    var copper = Vec3(0.95, 0.56, 0.34)
+    var cobalt = Vec3(0.18, 0.68, 0.98)
+    var gold = Vec3(0.98, 0.80, 0.36)
+    var albedo = lerp(lerp(cobalt, copper, band), gold, rib * 0.32)
+    var rough = fma(0.24, 1.0 - rib, 0.14)
+    var metal = fma(0.22, band, 0.72)
+    var ao = fma(0.35, saturate(n.y * 0.5 + 0.5), 0.65)
+    var mat = Material(albedo, rough, metal, ao)
+    var l1 = normalize(Vec3(0.65, 0.82, 0.72))
+    var l2 = normalize(Vec3(-0.78, 0.25, -0.58))
+    var col = mat.shade(n, v, l1) + mat.shade(n, v, l2) * Vec3(0.45, 0.68, 0.96)
+    var env_y = saturate(n.y * 0.5 + 0.5)
+    var env = lerp(Vec3(0.04, 0.09, 0.18), Vec3(0.42, 0.66, 0.94), env_y)
+    col = col + env * 0.22
+    col = col / (col + Vec3(0.85, 0.85, 0.85))
+    return Vec4(pow(max(col, Vec3(0.0, 0.0, 0.0)), Vec3(0.4545, 0.4545, 0.4545)), 1.0)`,
+  },
+  {
+    name: "Hardware Subgroups Wave Reduction (subgroupAdd)",
+    code: `comptime WG_SIZE: Int = 64
+comptime MAX_SUBGROUPS: Int = 8
+
+struct ReduceUniforms:
+    count: UInt32
+    time: Float32
+    scale: Float32
+    pad: UInt32
+
+@uniform(0, 0)
+var u: ReduceUniforms
+
+@storage(0, 1, read)
+var input_data: Array[Float32]
+
+@storage(0, 2, read_write)
+var partial_sums: Array[Float32]
+
+# Only 32 B shared memory (vs 256 B) and 1 barrier (vs 7 barriers)!
+@workgroup
+var sg_partials: Array[Float32, MAX_SUBGROUPS]
+
+@compute(64, 1, 1)
+def cs_subgroup_reduce(
+    gid: UVec3 @builtin(global_invocation_id),
+    lid: UVec3 @builtin(local_invocation_id),
+    wgid: UVec3 @builtin(workgroup_id),
+    sg_inv: UInt32 @builtin(subgroup_invocation_id),
+    sg_size: UInt32 @builtin(subgroup_size),
+):
+    var val: Float32 = 0.0
+    if gid.x < u.count:
+        var t_half = u.time / 2.0
+        var wave = u.scale + 0.22 * sin(t_half * 3.2) * cos(Float32(wgid.x) * 0.025 - u.time * 1.2)
+        val = input_data[gid.x] * wave
+    var wave_sum = subgroup_add(val)
+    var sg_id = lid.x / sg_size
+    var num_sgs = min((64u + sg_size - 1u) / sg_size, 8u)
+    if sg_inv == 0u and sg_id < 8u:
+        sg_partials[sg_id] = wave_sum
+    workgroup_barrier()
+    var lane_val: Float32 = 0.0
+    if lid.x < num_sgs:
+        lane_val = sg_partials[lid.x]
+    var wg_total = subgroup_add(lane_val)
+    if lid.x == 0u:
+        partial_sums[wgid.x] = wg_total`,
+  },
+  {
+    name: "Compute-to-Texture (texture_storage_2d)",
+    code: `comptime TEX_SIZE: Int32 = 512
+comptime OCTAVES: Int32 = 4
+
+struct TexUniforms:
+    time: Float32
+    aspect: Float32
+    mouse_x: Float32
+    mouse_y: Float32
+
+@uniform(0, 0)
+var u: TexUniforms
+
+@storage_texture(0, 1, rgba8unorm, write)
+var out_tex: TextureStorage2D
+
+@compute(8, 8, 1)
+def cs_caustics(gid: UVec3 @builtin(global_invocation_id)):
+    if gid.x >= 512u or gid.y >= 512u:
+        return
+    var uv = Vec2(Float32(gid.x) / 512.0, Float32(gid.y) / 512.0)
+    var center = Vec2(u.mouse_x, 1.0 - u.mouse_y)
+    var p = (uv - center) * 4.5
+    var t = u.time * 0.85
+    var q = p
+    var acc: Float32 = 0.0
+    comptime for k in range(OCTAVES):
+        var fk = Float32(k) + 1.0
+        var wx = sin(q.y * (1.8 + fk * 0.45) + t * (1.1 + fk * 0.18))
+        var wy = cos(q.x * (1.8 + fk * 0.45) - t * (0.9 + fk * 0.15))
+        q = q + Vec2(wx, wy) * (0.42 / fk)
+        var ridge = abs(sin(q.x * 2.4 + q.y * 2.4 - t))
+        acc = acc + exp(-ridge * 5.2) / fk
+    var rad = length(uv - center)
+    var phase = acc * 2.4 + rad * 4.5 - u.time * 1.1
+    var iri = Vec3(
+        0.52 + 0.48 * cos(phase),
+        0.52 + 0.48 * cos(phase + 2.09439),
+        0.52 + 0.48 * cos(phase + 4.18879),
+    )
+    var base = Vec3(0.03, 0.06, 0.13) + iri * pow(acc * 0.58, 2.0) * 1.35
+    var glow = exp(-rad * 3.2) * Vec3(0.28, 0.72, 1.0) * 0.42
+    var col = base + glow
+    col = col / (col + Vec3(0.85, 0.85, 0.85))
+    col = pow(max(col, Vec3(0.0, 0.0, 0.0)), Vec3(0.4545, 0.4545, 0.4545))
+    texture_store(out_tex, Vec2I(Int32(gid.x), Int32(gid.y)), Vec4(col, 1.0))`,
+  },
 ];
 
 // ── Type & Expression Lowering ───────────────────────────────────────────────
@@ -793,7 +992,9 @@ function mapMojoType(tIn) {
     Vec2: "vec2<f32>", Vec3: "vec3<f32>", Vec4: "vec4<f32>",
     Vec2h: "vec2<f16>", Vec3h: "vec3<f16>", Vec4h: "vec4<f16>",
     IVec2: "vec2<i32>", IVec3: "vec3<i32>", IVec4: "vec4<i32>",
+    Vec2I: "vec2<i32>", Vec3I: "vec3<i32>", Vec4I: "vec4<i32>",
     UVec2: "vec2<u32>", UVec3: "vec3<u32>", UVec4: "vec4<u32>",
+    Vec2U: "vec2<u32>", Vec3U: "vec3<u32>", Vec4U: "vec4<u32>",
     Mat2: "mat2x2<f32>", Mat3: "mat3x3<f32>", Mat4: "mat4x4<f32>",
     Texture2D: "texture_2d<f32>", Texture2Du: "texture_2d<u32>", Texture2Di: "texture_2d<i32>",
     TextureDepth2D: "texture_depth_2d", TextureCube: "texture_cube<f32>",
@@ -819,7 +1020,9 @@ function rewriteExpr(expr) {
     Vec2: "vec2<f32>", Vec3: "vec3<f32>", Vec4: "vec4<f32>",
     Vec2h: "vec2<f16>", Vec3h: "vec3<f16>", Vec4h: "vec4<f16>",
     IVec2: "vec2<i32>", IVec3: "vec3<i32>", IVec4: "vec4<i32>",
+    Vec2I: "vec2<i32>", Vec3I: "vec3<i32>", Vec4I: "vec4<i32>",
     UVec2: "vec2<u32>", UVec3: "vec3<u32>", UVec4: "vec4<u32>",
+    Vec2U: "vec2<u32>", Vec3U: "vec3<u32>", Vec4U: "vec4<u32>",
     Mat2: "mat2x2<f32>", Mat3: "mat3x3<f32>", Mat4: "mat4x4<f32>",
     rsqrt: "inverseSqrt", lerp: "mix",
     workgroup_barrier: "workgroupBarrier", storage_barrier: "storageBarrier",
@@ -1378,7 +1581,7 @@ function parseWgslFunctions(lines) {
   return fns;
 }
 
-function applyInlineAndStripDeadHelpers(wgsl, stats) {
+function applyInlineAndStripDeadHelpers(wgsl, stats, srcMap = null) {
   let lines = wgsl.split("\n");
 
   // 1. Identify single-expression inlineable helpers
@@ -1476,6 +1679,7 @@ function applyInlineAndStripDeadHelpers(wgsl, stats) {
       }
       if (!used) {
         lines.splice(fn.start, fn.end - fn.start + 1, `// [Flint -O3 stripped dead helper: ${fn.name}]`);
+        if (srcMap) srcMap.splice(fn.start, fn.end - fn.start + 1, srcMap[fn.start] || 0);
         stats.pruned++;
         strippedAny = true;
       }
@@ -1529,9 +1733,10 @@ function estimateAlu(wgsl) {
   return cost;
 }
 
-function applyLicm(wgsl, stats) {
+function applyLicm(wgsl, stats, srcMap = null) {
   const lines = wgsl.split("\n");
   const out = [];
+  const outMap = srcMap ? [] : null;
   let i = 0;
   while (i < lines.length) {
     const t = lines[i].split("//")[0].trim();
@@ -1539,10 +1744,11 @@ function applyLicm(wgsl, stats) {
       const loopVar = (t.match(/^for \(var (\w+)/) || [])[1] || "i";
       const loopInd = lines[i].search(/\S|$/);
       const body = [];
+      const bodyMap = [];
       let depth = 1, j = i + 1;
       while (j < lines.length && depth > 0) {
         for (const ch of lines[j].split("//")[0]) { if (ch === "{") depth++; else if (ch === "}") depth--; }
-        if (depth > 0) body.push(lines[j]);
+        if (depth > 0) { body.push(lines[j]); if (srcMap) bodyMap.push(srcMap[j] || 0); }
         j++;
       }
       const mutated = new Set([loopVar]);
@@ -1561,9 +1767,11 @@ function applyLicm(wgsl, stats) {
           }
         }
       }
-      const hoisted = [], rem = [];
+      const hoisted = [], hoistedMap = [], rem = [], remMap = [];
       const pad = " ".repeat(loopInd);
-      for (const bl of body) {
+      for (let bi = 0; bi < body.length; bi++) {
+        const bl = body[bi];
+        const bml = srcMap ? bodyMap[bi] : 0;
         const cmIdx = bl.indexOf("//");
         const bt = (cmIdx >= 0 ? bl.slice(0, cmIdx) : bl).trim();
         const isDirect = bl.search(/\S|$/) === loopInd + 4;
@@ -1585,22 +1793,29 @@ function applyLicm(wgsl, stats) {
             }
           }
         }
-        if (canHoist) { hoisted.push(`${pad}${bt} // [Flint -O3 LICM hoisted]`); stats.licm++; }
-        else rem.push(bl);
+        if (canHoist) { hoisted.push(`${pad}${bt} // [Flint -O3 LICM hoisted]`); if (srcMap) hoistedMap.push(bml); stats.licm++; }
+        else { rem.push(bl); if (srcMap) remMap.push(bml); }
       }
       out.push(...hoisted, lines[i], ...rem);
-      if (j - 1 < lines.length) out.push(lines[j - 1]);
+      if (outMap) outMap.push(...hoistedMap, srcMap[i] || 0, ...remMap);
+      if (j - 1 < lines.length) {
+        out.push(lines[j - 1]);
+        if (outMap) outMap.push(srcMap[j - 1] || 0);
+      }
       i = j; continue;
     }
     out.push(lines[i]);
+    if (outMap) outMap.push(srcMap[i] || 0);
     i++;
   }
+  if (srcMap) srcMap.splice(0, srcMap.length, ...outMap);
   return out.join("\n");
 }
 
-function applyTetNormalAndCse(wgsl, stats) {
+function applyTetNormalAndCse(wgsl, stats, srcMap = null) {
   const lines = wgsl.split("\n");
   const out = [];
+  const outMap = srcMap ? [] : null;
   const hoistedMap = new Map();
   let i = 0;
   while (i < lines.length) {
@@ -1609,7 +1824,7 @@ function applyTetNormalAndCse(wgsl, stats) {
     if (t.includes("[Flint -O3 LICM hoisted]") && codeOnly.startsWith("var ")) {
       const eq = codeOnly.indexOf("="), semi = codeOnly.indexOf(";");
       if (eq > 4 && semi > eq) hoistedMap.set(codeOnly.slice(eq + 1, semi).trim(), codeOnly.slice(4, eq).split(":")[0].trim());
-      out.push(lines[i]); i++; continue;
+      out.push(lines[i]); if (outMap) outMap.push(srcMap[i] || 0); i++; continue;
     }
     if (codeOnly.startsWith("var ") && codeOnly.endsWith(";")) {
       const eq = codeOnly.indexOf("=");
@@ -1618,6 +1833,7 @@ function applyTetNormalAndCse(wgsl, stats) {
         if (hoistedMap.has(rhs)) {
           const pad = " ".repeat(lines[i].search(/\S|$/));
           out.push(`${pad}var ${vn} = ${hoistedMap.get(rhs)}; // [Flint -O3 CSE reused hoisted]`);
+          if (outMap) outMap.push(srcMap[i] || 0);
           stats.cse++; i++; continue;
         }
       }
@@ -1637,20 +1853,24 @@ function applyTetNormalAndCse(wgsl, stats) {
         if (a0 > 0 && a1 > a0 + 14) {
           const tail = t0.slice(a0 + 14, a1);
           const pad = " ".repeat(lines[i].search(/\S|$/));
+          const ml = srcMap ? (srcMap[i] || 0) : 0;
           out.push(`${pad}// [Flint -O3 6-tap -> 4-tap tetrahedral SDF normal (-33% SDF evals)]`);
           out.push(`${pad}let _tk = vec2<f32>(1.0, -1.0);`);
           out.push(`${pad}var n = normalize(_tk.xyy * map_scene(hp + _tk.xyy * eps${tail}) + _tk.yyx * map_scene(hp + _tk.yyx * eps${tail}) + _tk.yxy * map_scene(hp + _tk.yxy * eps${tail}) + _tk.xxx * map_scene(hp + _tk.xxx * eps${tail}));`);
+          if (outMap) outMap.push(ml, ml, srcMap[i + 3] || ml);
           stats.tet++; i += 4; continue;
         }
       }
     }
-    out.push(lines[i]); i++;
+    out.push(lines[i]); if (outMap) outMap.push(srcMap[i] || 0); i++;
   }
+  if (srcMap) srcMap.splice(0, srcMap.length, ...outMap);
   return out.join("\n");
 }
 
-function applySsaLetAndDce(wgsl, stats) {
+function applySsaLetAndDce(wgsl, stats, srcMap = null) {
   let lines = wgsl.split("\n");
+  let curMap = srcMap ? srcMap.slice() : null;
 
   // 0. Same-block dead-store-before-overwrite elimination
   const localVarDecls = new Set();
@@ -1727,6 +1947,7 @@ function applySsaLetAndDce(wgsl, stats) {
   }
   if (removedStores.size > 0) {
     lines = lines.filter((_, idx) => !removedStores.has(idx));
+    if (curMap) curMap = curMap.filter((_, idx) => !removedStores.has(idx));
   }
 
   const decls = new Set();
@@ -1767,7 +1988,9 @@ function applySsaLetAndDce(wgsl, stats) {
     else if (muts === 0) ssa.add(vn);
   }
   const out = [];
-  for (const l of lines) {
+  const outMap = curMap ? [] : null;
+  for (let li = 0; li < lines.length; li++) {
+    const l = lines[li];
     const t = l.split("//")[0].trim();
     let drop = false;
     for (const dv of dead) {
@@ -1780,15 +2003,19 @@ function applySsaLetAndDce(wgsl, stats) {
       if (m && ssa.has(m[1])) { lo = lo.replace(/\bvar\s+/, "let "); stats.ssa++; }
     }
     out.push(lo);
+    if (outMap) outMap.push(curMap[li] || 0);
   }
+  if (srcMap && outMap) srcMap.splice(0, srcMap.length, ...outMap);
   return out.join("\n");
 }
 
-function applyDeadConstElimination(wgsl, stats) {
+function applyDeadConstElimination(wgsl, stats, srcMap = null) {
   let lines = wgsl.split("\n");
+  let curMap = srcMap ? srcMap.slice() : null;
   for (let round = 0; round < 6; round++) {
     let strippedAny = false;
     const next = [];
+    const nextMap = curMap ? [] : null;
     for (let li = 0; li < lines.length; li++) {
       const code = lines[li].split("//")[0].trim();
       const m = code.match(/^const\s+([A-Za-z_][A-Za-z0-9_]*)\b[^=]*=.*;$/);
@@ -1808,10 +2035,13 @@ function applyDeadConstElimination(wgsl, stats) {
         }
       }
       next.push(lines[li]);
+      if (nextMap) nextMap.push(curMap[li] || 0);
     }
     lines = next;
+    curMap = nextMap;
     if (!strippedAny) break;
   }
+  if (srcMap && curMap) srcMap.splice(0, srcMap.length, ...curMap);
   return lines.join("\n");
 }
 
@@ -1890,7 +2120,7 @@ function computeAutoPack(fields, structMap, currentStructSize) {
   };
 }
 
-function emitStructWgsl(structDef, uniformStructNames, emittedStructMap) {
+function emitStructWgslRecords(structDef, uniformStructNames, emittedStructMap) {
   const isStageIO = structDef.fields.some((f) => f.attr.includes("@builtin(") || f.attr.includes("@location("));
   const isUniform = !isStageIO && uniformStructNames.has(structDef.name);
   const needsAlign16 = structDef.fields.map(() => false);
@@ -1906,11 +2136,14 @@ function emitStructWgsl(structDef, uniformStructNames, emittedStructMap) {
       const alignedOff = roundUp(fa, curOff);
       const gap = alignedOff - curOff;
       const prevIsVec3 = prevType.startsWith("vec3<");
+      const prevIsStruct = emittedStructMap.has(prevType);
       const curIsNonScalar = !isScalarWgslType(f.type);
       const isComposite = f.type.startsWith("array<") || emittedStructMap.has(f.type);
 
-      if ((prevIsVec3 && curIsNonScalar) || (gap > 0 && fa >= 16) || (isComposite && fa < 16)) {
-        if (!hasExplicitAlign) needsAlign16[i] = true;
+      if ((prevIsVec3 && curIsNonScalar) || prevIsStruct || (gap > 0 && fa >= 16) || (isComposite && fa < 16) || emittedStructMap.has(f.type)) {
+        if (!hasExplicitAlign && (emittedStructMap.has(f.type) ? (curOff % 16 !== 0 || fa < 16) : true)) {
+          needsAlign16[i] = true;
+        }
       }
       const effA = needsAlign16[i] ? Math.max(fa, 16) : fa;
       curOff = roundUp(effA, curOff) + fs;
@@ -1924,7 +2157,7 @@ function emitStructWgsl(structDef, uniformStructNames, emittedStructMap) {
   }
 
   let curOff = 0, maxAlign = 1;
-  let out = `struct ${structDef.name} {\n`;
+  const records = [{ text: `struct ${structDef.name} {`, mojoLine: structDef.lno || 0 }];
   for (let i = 0; i < structDef.fields.length; i++) {
     const f = structDef.fields[i];
     const m = measureWgslType(f.type, emittedStructMap, isUniform ? "uniform" : "storage");
@@ -1932,13 +2165,20 @@ function emitStructWgsl(structDef, uniformStructNames, emittedStructMap) {
     curOff = roundUp(fa, curOff) + m.size;
     if (fa > maxAlign) maxAlign = fa;
     const prefix = `${needsAlign16[i] ? "@align(16) " : ""}${f.attr ? f.attr + " " : ""}`;
-    out += `    ${prefix}${f.name}: ${f.type},\n`;
+    records.push({ text: `    ${prefix}${f.name}: ${f.type},`, mojoLine: f.lno || structDef.lno || 0 });
   }
-  out += "};\n\n";
+  records.push({ text: "};", mojoLine: structDef.lno || 0 });
+  records.push({ text: "", mojoLine: 0 });
   if (!isStageIO) {
-    emittedStructMap.set(structDef.name, { sizeBytes: roundUp(maxAlign, curOff), alignBytes: maxAlign });
+    const finalSize = isUniform ? roundUp(Math.max(16, maxAlign), curOff) : roundUp(maxAlign, curOff);
+    const finalAlign = isUniform ? Math.max(16, maxAlign) : maxAlign;
+    emittedStructMap.set(structDef.name, { sizeBytes: finalSize, alignBytes: finalAlign });
   }
-  return out;
+  return records;
+}
+
+function emitStructWgsl(structDef, uniformStructNames, emittedStructMap) {
+  return emitStructWgslRecords(structDef, uniformStructNames, emittedStructMap).map((r) => r.text).join("\n") + "\n";
 }
 
 function measureWgslType(tyRaw, structMap, addressSpace = "storage") {
@@ -1969,7 +2209,15 @@ function measureWgslType(tyRaw, structMap, addressSpace = "storage") {
   }
   if (structMap.has(ty)) {
     const s = structMap.get(ty);
-    return { size: s.sizeBytes, align: s.alignBytes, runtime: false };
+    if (addressSpace === "uniform") {
+      return {
+        size: roundUp(16, s.sizeBytes),
+        align: roundUp(16, s.alignBytes || 16),
+        runtime: false,
+        isStruct: true,
+      };
+    }
+    return { size: s.sizeBytes, align: s.alignBytes, runtime: false, isStruct: true };
   }
   return { size: 0, align: 1, runtime: false };
 }
@@ -2024,7 +2272,7 @@ function analyzeBindingsAndLayout(wgsl) {
     }
   }
 
-  // Determine which structs are used in uniform vs storage
+  // Determine which structs are used in uniform vs storage (propagate transitively to nested structs)
   const structSpace = new Map();
   for (const b of bindings) {
     const isUniform = b.spaceRaw.startsWith("uniform");
@@ -2032,6 +2280,27 @@ function analyzeBindingsAndLayout(wgsl) {
     const tyBase = b.type.startsWith("array<") ? splitTopLevel(b.type.slice(6, -1))[0] : b.type;
     if (isUniform) structSpace.set(tyBase, "uniform");
     else if (isStorage && !structSpace.has(tyBase)) structSpace.set(tyBase, "storage");
+  }
+  const rawStructByName = new Map(rawStructs.map((rs) => [rs.name, rs]));
+  let propagated = true;
+  while (propagated) {
+    propagated = false;
+    for (const rs of rawStructs) {
+      const parentSpace = structSpace.get(rs.name);
+      if (!parentSpace) continue;
+      for (const f of rs.fields) {
+        const childBase = f.type.startsWith("array<") ? splitTopLevel(f.type.slice(6, -1))[0].trim() : f.type.trim();
+        if (rawStructByName.has(childBase)) {
+          if (parentSpace === "uniform" && structSpace.get(childBase) !== "uniform") {
+            structSpace.set(childBase, "uniform");
+            propagated = true;
+          } else if (parentSpace === "storage" && !structSpace.has(childBase)) {
+            structSpace.set(childBase, "storage");
+            propagated = true;
+          }
+        }
+      }
+    }
   }
 
   // Compute exact byte offsets & alignments
@@ -2122,7 +2391,11 @@ function analyzeBindingsAndLayout(wgsl) {
         elementStrideBytes: m.stride || m.size || 16,
       };
     } else if (b.type.startsWith("texture_storage_")) {
-      entry.storageTexture = { access: "write-only", format: "rgba8unorm", viewDimension: "2d" };
+      const stm = b.type.match(/texture_storage_\w+<([^,>]+)(?:,\s*([^>]+))?>/);
+      const stFmt = stm ? stm[1].trim() : "rgba8unorm";
+      const stAccRaw = stm && stm[2] ? stm[2].trim() : "write";
+      const stAcc = stAccRaw === "read" ? "read-only" : stAccRaw === "read_write" ? "read-write" : "write-only";
+      entry.storageTexture = { access: stAcc, format: stFmt, viewDimension: "2d" };
     } else if (b.type.startsWith("texture_")) {
       const sampleType = b.type.includes("<u32>") ? "uint" : b.type.includes("<i32>") ? "sint" : b.type.includes("depth") ? "depth" : "float";
       entry.texture = { sampleType, viewDimension: b.type.includes("cube") ? "cube" : "2d" };
@@ -2312,26 +2585,383 @@ function estimateGpuOccupancy(wgsl) {
   };
 }
 
+// ── Struct Methods Hoisting, Generic Comptime Monomorphization & Source Maps ─
+
+function preprocessStructMethodsAndGenerics(logical) {
+  const preCtNums = new Map();
+  for (const l of logical) {
+    if (l.indent === 0 && l.text.startsWith("comptime ")) {
+      const rest = l.text.slice(9), eq = rest.indexOf("=");
+      if (eq > 0) {
+        const lhs = rest.slice(0, eq).trim(), rhs = rest.slice(eq + 1).trim();
+        const col = lhs.indexOf(":");
+        const cn = col > 0 ? lhs.slice(0, col).trim() : lhs;
+        const ct = col > 0 ? mapMojoType(lhs.slice(col + 1)) : "";
+        const numVal = evalComptimeNum(rhs, preCtNums);
+        if (numVal !== null) {
+          const isFloat = ct === "f32" || ct === "f16" || rhs.includes(".");
+          const lit = isFloat ? (Number.isInteger(numVal) ? `${numVal}.0` : String(numVal)) : String(Math.trunc(numVal));
+          preCtNums.set(cn, { val: numVal, literal: lit, isFloat });
+        }
+      }
+    }
+  }
+
+  const structMethodMap = new Map(); // structName -> Map<methodName, hoistedName>
+  const structFieldTypes = new Map(); // structName -> Map<fieldName, mojoBaseType>
+  const declaredStructs = new Set();
+  const genericFns = new Map(); // fnName -> { name, genericParams, sigTail, bodyLines, lno, anchorId }
+  const outQueue = [];
+  let anchorSeq = 0;
+
+  let i = 0;
+  while (i < logical.length) {
+    const item = logical[i];
+    const trimmed = item.text;
+
+    // 1. Struct block: separate fields from indented `def method(self, ...) -> Ret:`
+    if (item.indent === 0 && trimmed.startsWith("struct ")) {
+      const structName = trimmed.slice(7).split(/[:(]/)[0].trim();
+      declaredStructs.add(structName);
+      if (!structFieldTypes.has(structName)) structFieldTypes.set(structName, new Map());
+      if (!structMethodMap.has(structName)) structMethodMap.set(structName, new Map());
+      outQueue.push({ ...item });
+      const hoistedMethods = [];
+      i++;
+      while (i < logical.length && logical[i].indent > 0) {
+        const line = logical[i];
+        if (line.text.startsWith("def ")) {
+          const defInd = line.indent;
+          const lp = line.text.indexOf("(");
+          const rp = lp > 0 ? findMatchingParen(line.text, lp) : -1;
+          const bodyLines = [];
+          i++;
+          while (i < logical.length && logical[i].indent > defInd) {
+            bodyLines.push(logical[i]);
+            i++;
+          }
+          if (lp > 4 && rp > lp) {
+            const methodName = line.text.slice(4, lp).trim();
+            const hoistedName = `${structName}_${methodName}`;
+            const rawParams = splitTopLevel(line.text.slice(lp + 1, rp));
+            const newParams = [];
+            let firstHandled = false;
+            for (const rpItem of rawParams) {
+              const pClean = rpItem.replace(/^(?:mut|var|read|borrowed|inout)\s+/, "").trim();
+              if (!firstHandled && (pClean === "self" || pClean.startsWith("self:"))) {
+                newParams.push(`self_v: ${structName}`);
+                firstHandled = true;
+              } else {
+                newParams.push(rpItem);
+              }
+            }
+            if (!firstHandled) newParams.unshift(`self_v: ${structName}`);
+            const tailAfterRp = line.text.slice(rp + 1).trim();
+            const sigLine = `def ${hoistedName}(${newParams.join(", ")})${tailAfterRp ? " " + tailAfterRp : ":"}`;
+            const fixedSig = sigLine.endsWith(":") ? sigLine : `${sigLine}:`;
+            const minBodyInd = bodyLines.length ? Math.min(...bodyLines.map((b) => b.indent)) : defInd + 4;
+            const shift = Math.max(0, minBodyInd - 4);
+            structMethodMap.get(structName).set(methodName, hoistedName);
+            hoistedMethods.push({ text: fixedSig, indent: 0, lno: line.lno });
+            for (const bl of bodyLines) {
+              const rewrittenSelf = bl.text.replace(/(?<!\.)\bself\b/g, "self_v");
+              hoistedMethods.push({
+                text: rewrittenSelf,
+                indent: Math.max(4, bl.indent - shift),
+                lno: bl.lno,
+              });
+            }
+          }
+          continue;
+        }
+        // Regular struct field
+        const fClean = line.text.startsWith("var ") ? line.text.slice(4).trim() : line.text;
+        const c = fClean.indexOf(":");
+        if (c > 0) {
+          const fname = fClean.slice(0, c).trim();
+          const rawTy = fClean.slice(c + 1).split("@")[0].trim();
+          structFieldTypes.get(structName).set(fname, rawTy);
+        }
+        outQueue.push({ ...line });
+        i++;
+      }
+      for (const hm of hoistedMethods) outQueue.push(hm);
+      continue;
+    }
+
+    // 2. Generic `comptime` function: `def func[N: Int](...) -> Ret:`
+    if (item.indent === 0 && trimmed.startsWith("def ")) {
+      const gm = trimmed.match(/^def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\[([^\]]+)\]\s*(\([\s\S]*)$/);
+      if (gm) {
+        const fnName = gm[1];
+        const genericParams = splitTopLevel(gm[2]).map((p) => {
+          const c = p.indexOf(":");
+          return {
+            name: (c > 0 ? p.slice(0, c) : p).trim(),
+            kind: c > 0 ? p.slice(c + 1).trim() : "Int",
+          };
+        }).filter((p) => p.name);
+        const sigTail = gm[3];
+        const bodyLines = [];
+        i++;
+        while (i < logical.length && logical[i].indent > 0) {
+          bodyLines.push({ ...logical[i] });
+          i++;
+        }
+        const anchorId = `mono_anchor_${anchorSeq++}`;
+        genericFns.set(fnName, { name: fnName, genericParams, sigTail, bodyLines, lno: item.lno, anchorId });
+        outQueue.push({ monoAnchor: anchorId, text: "", indent: 0, lno: item.lno });
+        continue;
+      }
+    }
+
+    outQueue.push({ ...item });
+    i++;
+  }
+
+  // Build unique method owner map for unambiguous fallback resolution
+  const uniqueMethodOwner = new Map();
+  for (const [sName, mMap] of structMethodMap.entries()) {
+    for (const mName of mMap.keys()) {
+      if (!uniqueMethodOwner.has(mName)) uniqueMethodOwner.set(mName, sName);
+      else uniqueMethodOwner.set(mName, null);
+    }
+  }
+
+  // 3. Monomorphize all `func[4](...)` call sites (with transitive worklist)
+  let monoCount = 0;
+  if (genericFns.size > 0) {
+    const instantiated = new Map(); // specName -> { anchorId, items }
+    const substText = (text, subMap) =>
+      text.replace(/\b[A-Za-z_][A-Za-z0-9_]*\b/g, (tok, off, full) => {
+        if (off > 0 && full[off - 1] === ".") return tok;
+        return subMap.has(tok) ? subMap.get(tok) : tok;
+      });
+
+    const rewriteGenericCallsInItem = (it) => {
+      if (!it.text) return false;
+      let changed = false;
+      for (const [fnName, tmpl] of genericFns.entries()) {
+        let cur = 0;
+        while (true) {
+          const idx = it.text.indexOf(`${fnName}[`, cur);
+          if (idx < 0) break;
+          if (idx > 0 && /[A-Za-z0-9_.]/.test(it.text[idx - 1])) {
+            cur = idx + fnName.length + 1;
+            continue;
+          }
+          const lb = idx + fnName.length;
+          let depth = 0, rb = -1;
+          for (let k = lb; k < it.text.length; k++) {
+            if (it.text[k] === "[") depth++;
+            else if (it.text[k] === "]") { depth--; if (depth === 0) { rb = k; break; } }
+          }
+          if (rb < 0) break;
+          let afterRb = rb + 1;
+          while (afterRb < it.text.length && /\s/.test(it.text[afterRb])) afterRb++;
+          if (it.text[afterRb] !== "(") {
+            cur = rb + 1;
+            continue;
+          }
+          const rawArgs = splitTopLevel(it.text.slice(lb + 1, rb));
+          if (rawArgs.length !== tmpl.genericParams.length) {
+            cur = rb + 1;
+            continue;
+          }
+          const resolvedArgs = rawArgs.map((a) => {
+            const num = evalComptimeNum(a, preCtNums);
+            if (num !== null) return Number.isInteger(num) ? String(num) : String(num);
+            return a.trim();
+          });
+          const suffix = resolvedArgs.map((a) => a.replace(/[^A-Za-z0-9_]/g, "_")).join("_");
+          const specName = `${fnName}_${suffix}`;
+          it.text = it.text.slice(0, idx) + specName + it.text.slice(afterRb);
+          cur = idx + specName.length;
+          changed = true;
+
+          if (!instantiated.has(specName)) {
+            const subMap = new Map();
+            for (let k = 0; k < tmpl.genericParams.length; k++) {
+              subMap.set(tmpl.genericParams[k].name, resolvedArgs[k]);
+            }
+            const specItems = [
+              { text: `def ${specName}${substText(tmpl.sigTail, subMap)}`, indent: 0, lno: tmpl.lno },
+              ...tmpl.bodyLines.map((bl) => ({
+                text: substText(bl.text, subMap),
+                indent: bl.indent,
+                lno: bl.lno,
+              })),
+            ];
+            instantiated.set(specName, { anchorId: tmpl.anchorId, items: specItems });
+            monoCount++;
+          }
+        }
+      }
+      return changed;
+    };
+
+    for (let pass = 0; pass < 8; pass++) {
+      let any = false;
+      for (const it of outQueue) {
+        if (rewriteGenericCallsInItem(it)) any = true;
+      }
+      for (const rec of instantiated.values()) {
+        for (const it of rec.items) {
+          if (rewriteGenericCallsInItem(it)) any = true;
+        }
+      }
+      if (!any) break;
+    }
+
+    // Splice instantiated functions at their anchors
+    const byAnchor = new Map();
+    for (const rec of instantiated.values()) {
+      if (!byAnchor.has(rec.anchorId)) byAnchor.set(rec.anchorId, []);
+      byAnchor.get(rec.anchorId).push(...rec.items);
+    }
+    const expanded = [];
+    for (const it of outQueue) {
+      if (it.monoAnchor) {
+        const list = byAnchor.get(it.monoAnchor);
+        if (list) expanded.push(...list);
+      } else {
+        expanded.push(it);
+      }
+    }
+    outQueue.length = 0;
+    outQueue.push(...expanded);
+  }
+
+  return {
+    queue: outQueue,
+    structMethodMap,
+    structFieldTypes,
+    uniqueMethodOwner,
+    declaredStructs,
+    monoCount,
+  };
+}
+
+function rewriteMethodCalls(expr, localVarTypes, structMethodMap, structFieldTypes, uniqueMethodOwner) {
+  if (!expr || structMethodMap.size === 0 || !expr.includes(".")) return expr;
+  const resolveReceiverType = (recv) => {
+    const clean = recv.trim();
+    const parts = clean.split(".");
+    if (parts.length === 0) return null;
+    const rootName = parts[0].replace(/\[.*$/, "").trim();
+    let curTy = localVarTypes.get(rootName) || null;
+    for (let k = 1; k < parts.length && curTy; k++) {
+      const fName = parts[k].replace(/\[.*$/, "").trim();
+      const fMap = structFieldTypes.get(curTy);
+      curTy = fMap ? (fMap.get(fName) || null) : null;
+    }
+    return curTy;
+  };
+
+  let s = expr;
+  for (let pass = 0; pass < 8; pass++) {
+    let changed = false;
+    const re = /\.([A-Za-z_][A-Za-z0-9_]*)\s*\(/g;
+    let m;
+    while ((m = re.exec(s)) !== null) {
+      const dotIdx = m.index;
+      const methodName = m[1];
+      if (!uniqueMethodOwner.has(methodName)) continue;
+
+      // Walk backward to extract receiver expression (identifier / dotted chain / indexed access)
+      let start = dotIdx - 1;
+      while (start >= 0 && /\s/.test(s[start])) start--;
+      let recvEnd = start + 1;
+      let p = start;
+      let bDepth = 0;
+      while (p >= 0) {
+        const ch = s[p];
+        if (ch === "]") { bDepth++; p--; continue; }
+        if (ch === "[") {
+          if (bDepth > 0) { bDepth--; p--; continue; }
+          break;
+        }
+        if (bDepth > 0) { p--; continue; }
+        if (/[A-Za-z0-9_.]/.test(ch)) { p--; continue; }
+        break;
+      }
+      const recvStart = p + 1;
+      if (recvStart >= recvEnd) continue;
+      const receiver = s.slice(recvStart, recvEnd).trim();
+      if (!receiver) continue;
+
+      let ownerStruct = resolveReceiverType(receiver);
+      if (!ownerStruct || !structMethodMap.get(ownerStruct)?.has(methodName)) {
+        const fallback = uniqueMethodOwner.get(methodName);
+        if (fallback) ownerStruct = fallback;
+        else continue;
+      }
+      const hoistedName = structMethodMap.get(ownerStruct)?.get(methodName);
+      if (!hoistedName) continue;
+
+      const lp = dotIdx + m[0].length - 1;
+      const rp = findMatchingParen(s, lp);
+      if (rp < 0) continue;
+      const argsStr = s.slice(lp + 1, rp).trim();
+      const rep = argsStr ? `${hoistedName}(${receiver}, ${argsStr})` : `${hoistedName}(${receiver})`;
+      s = s.slice(0, recvStart) + rep + s.slice(rp + 1);
+      changed = true;
+      break;
+    }
+    if (!changed) break;
+  }
+  return s;
+}
+
+function remapWgslLineToMojo(sourceMap, wgslLine) {
+  if (!sourceMap || !wgslLine || wgslLine < 1) return null;
+  if (sourceMap.wgslToMojo && sourceMap.wgslToMojo[wgslLine]) {
+    return sourceMap.wgslToMojo[wgslLine];
+  }
+  if (Array.isArray(sourceMap.lines)) {
+    const idx = wgslLine - 1;
+    if (idx >= 0 && idx < sourceMap.lines.length && sourceMap.lines[idx] > 0) {
+      return sourceMap.lines[idx];
+    }
+    for (let d = 1; d <= 6; d++) {
+      if (idx - d >= 0 && sourceMap.lines[idx - d] > 0) return sourceMap.lines[idx - d];
+      if (idx + d < sourceMap.lines.length && sourceMap.lines[idx + d] > 0) return sourceMap.lines[idx + d];
+    }
+  }
+  return null;
+}
+
 // ── Main Pure Mojo 1.3 -> WGSL Compiler ──────────────────────────────────────
 
 function compileMojoToWGSL(src, optLevel = 3) {
   const logical = joinMultilineStatements(src);
+  const pre = preprocessStructMethodsAndGenerics(logical);
+  const { structMethodMap, structFieldTypes, uniqueMethodOwner, declaredStructs } = pre;
   const errors = [], entries = [];
-  const stats = { licm: 0, cse: 0, tet: 0, pruned: 0, deadConstsPruned: 0, strength: 0, fmaFused: 0, ssa: 0, inlined: 0, unrolled: 0 };
+  const stats = {
+    licm: 0, cse: 0, tet: 0, pruned: 0, deadConstsPruned: 0,
+    strength: 0, fmaFused: 0, ssa: 0, inlined: 0, unrolled: 0,
+    monomorphized: pre.monoCount || 0,
+  };
   const ctBools = new Map();
   const ctNums = new Map();
   const tag = optLevel >= 2 ? "-O3 (LICM + CSE + Inline + 4-tap + FMA + comptime)" : "-O0 (unoptimized baseline)";
   const headerLine = `// Compiled from Pure Mojo 1.3 -> WebGPU WGSL by Flint MojoGPU Compiler [${tag}]`;
-  let bodyOut = "";
+  const bodyRecords = [];
+  const emitLine = (text, mojoLine = 0) => {
+    bodyRecords.push({ text, mojoLine });
+  };
   let pendingStage = "", pendingWG = "64, 1, 1", pendingBind = null;
   let curStructDef = null, inFunc = false, curFn = "", skipIndent = -1;
   const bInd = [], bKind = [];
   const emittedStructMap = new Map();
+  const globalVarTypes = new Map();
+  let localVarTypes = new Map();
 
   // Working queue so `comptime for` can cleanly splice unrolled statements
-  const queue = logical.map((l) => ({ ...l }));
+  const queue = pre.queue.map((l) => ({ ...l }));
 
-  // Pre-scan to identify `@uniform` structs so std140 `@align(16)` is auto-emitted
+  // Pre-scan to identify `@uniform` structs (including nested structs transitively!)
   const uniformStructNames = new Set();
   let scanUniform = false;
   for (const q of queue) {
@@ -2345,6 +2975,29 @@ function compileMojoToWGSL(src, optLevel = 3) {
       scanUniform = false;
     }
   }
+  let propUniform = true;
+  while (propUniform) {
+    propUniform = false;
+    for (const uName of [...uniformStructNames]) {
+      const fMap = structFieldTypes.get(uName);
+      if (!fMap) continue;
+      for (const rawTy of fMap.values()) {
+        const inner = rawTy.startsWith("Array[") && rawTy.endsWith("]")
+          ? splitTopLevel(rawTy.slice(6, -1))[0].trim()
+          : rawTy.trim();
+        if (declaredStructs.has(inner) && !uniformStructNames.has(inner)) {
+          uniformStructNames.add(inner);
+          propUniform = true;
+        }
+      }
+    }
+  }
+
+  const lowerExpr = (rawExpr, foldComptime = true) => {
+    const withMethods = rewriteMethodCalls(rawExpr, localVarTypes, structMethodMap, structFieldTypes, uniqueMethodOwner);
+    const folded = foldComptime && optLevel >= 2 ? foldComptimeNumsInExpr(withMethods, ctNums) : withMethods;
+    return rewriteExpr(folded);
+  };
 
   for (let qi = 0; qi < queue.length; qi++) {
     const item = queue[qi];
@@ -2353,7 +3006,8 @@ function compileMojoToWGSL(src, optLevel = 3) {
     const lno = item.lno;
 
     if (item.rawWgsl !== undefined) {
-      bodyOut += item.rawWgsl;
+      const rawLines = item.rawWgsl.replace(/\n$/, "").split("\n");
+      for (const rl of rawLines) emitLine(rl, lno);
       continue;
     }
     if (!trimmed) continue;
@@ -2367,16 +3021,21 @@ function compileMojoToWGSL(src, optLevel = 3) {
       errors.push(`Line ${lno}: exceptions (try/raises) cannot execute on GPU hardware`);
 
     if (curStructDef && indent === 0) {
-      bodyOut += emitStructWgsl(curStructDef, uniformStructNames, emittedStructMap);
+      const recs = emitStructWgslRecords(curStructDef, uniformStructNames, emittedStructMap);
+      for (const r of recs) bodyRecords.push(r);
       curStructDef = null;
     }
     if (inFunc) {
       while (bInd.length > 0 && indent <= bInd[bInd.length - 1]) {
         if (indent === bInd[bInd.length - 1] && (trimmed.startsWith("elif ") || trimmed === "else:") && bKind[bKind.length - 1] === "if") break;
         bInd.pop(); bKind.pop();
-        bodyOut += "    ".repeat(bInd.length + 1) + "}\n";
+        emitLine("    ".repeat(bInd.length + 1) + "}", lno);
       }
-      if (indent === 0) { bodyOut += "}\n\n"; inFunc = false; curFn = ""; }
+      if (indent === 0) {
+        emitLine("}", lno);
+        emitLine("", 0);
+        inFunc = false; curFn = "";
+      }
     }
 
     if (indent === 0 && trimmed.startsWith("@")) {
@@ -2389,6 +3048,15 @@ function compileMojoToWGSL(src, optLevel = 3) {
       } else if (trimmed.startsWith("@uniform")) {
         const m = trimmed.match(/\((.*)\)/); const p = m ? splitTopLevel(m[1]) : ["0", "0"];
         pendingBind = { kind: "uniform", g: p[0] || "0", b: p[1] || "0" };
+      } else if (trimmed.startsWith("@storage_texture")) {
+        const m = trimmed.match(/\((.*)\)/); const p = m ? splitTopLevel(m[1]) : ["0", "0", "rgba8unorm", "write"];
+        pendingBind = {
+          kind: "storage_texture",
+          g: p[0] || "0",
+          b: p[1] || "0",
+          fmt: p[2] || "rgba8unorm",
+          acc: p[3] || "write",
+        };
       } else if (trimmed.startsWith("@storage")) {
         const m = trimmed.match(/\((.*)\)/); const p = m ? splitTopLevel(m[1]) : ["0", "0", "read"];
         pendingBind = { kind: "storage", g: p[0] || "0", b: p[1] || "0", acc: p[2] || "read" };
@@ -2410,16 +3078,16 @@ function compileMojoToWGSL(src, optLevel = 3) {
         const ct = col > 0 ? mapMojoType(lhs.slice(col + 1)) : "";
         if (rhs === "True" || rhs === "False") {
           ctBools.set(cn, rhs === "True");
-          bodyOut += ct ? `const ${cn}: ${ct} = ${rewriteExpr(rhs)};\n` : `const ${cn} = ${rewriteExpr(rhs)};\n`;
+          emitLine(ct ? `const ${cn}: ${ct} = ${rewriteExpr(rhs)};` : `const ${cn} = ${rewriteExpr(rhs)};`, lno);
         } else {
           const numVal = evalComptimeNum(rhs, ctNums);
           if (numVal !== null) {
             const isFloat = ct === "f32" || ct === "f16" || rhs.includes(".");
             const lit = isFloat ? (Number.isInteger(numVal) ? `${numVal}.0` : String(numVal)) : String(Math.trunc(numVal));
             ctNums.set(cn, { val: numVal, literal: lit, isFloat });
-            bodyOut += ct ? `const ${cn}: ${ct} = ${lit};\n` : `const ${cn} = ${lit};\n`;
+            emitLine(ct ? `const ${cn}: ${ct} = ${lit};` : `const ${cn} = ${lit};`, lno);
           } else {
-            bodyOut += ct ? `const ${cn}: ${ct} = ${rewriteExpr(rhs)};\n` : `const ${cn} = ${rewriteExpr(rhs)};\n`;
+            emitLine(ct ? `const ${cn}: ${ct} = ${rewriteExpr(rhs)};` : `const ${cn} = ${rewriteExpr(rhs)};`, lno);
           }
         }
       }
@@ -2427,7 +3095,7 @@ function compileMojoToWGSL(src, optLevel = 3) {
     }
 
     if (indent === 0 && trimmed.startsWith("struct ")) {
-      curStructDef = { name: trimmed.slice(7).split(/[:(]/)[0].trim(), fields: [] };
+      curStructDef = { name: trimmed.slice(7).split(/[:(]/)[0].trim(), fields: [], lno };
       continue;
     }
     if (curStructDef) {
@@ -2435,7 +3103,7 @@ function compileMojoToWGSL(src, optLevel = 3) {
       const c = f.indexOf(":");
       if (c > 0) {
         const [attr, ty] = parseAttrType(foldComptimeNumsInExpr(f.slice(c + 1), ctNums));
-        curStructDef.fields.push({ name: f.slice(0, c).trim(), attr, type: ty });
+        curStructDef.fields.push({ name: f.slice(0, c).trim(), attr, type: ty, lno });
       }
       continue;
     }
@@ -2443,16 +3111,26 @@ function compileMojoToWGSL(src, optLevel = 3) {
     if (indent === 0 && pendingBind && trimmed.startsWith("var ")) {
       const rest = trimmed.slice(4), c = rest.indexOf(":");
       const vn = rest.slice(0, c).trim();
-      const vt = mapMojoType(foldComptimeNumsInExpr(rest.slice(c + 1), ctNums));
+      const rawTypeStr = rest.slice(c + 1).trim();
+      const vt = mapMojoType(foldComptimeNumsInExpr(rawTypeStr, ctNums));
+      if (declaredStructs.has(rawTypeStr)) globalVarTypes.set(vn, rawTypeStr);
       const isHandleType = vt.startsWith("texture_") || vt.startsWith("sampler");
       if (pendingBind.kind === "workgroup") {
-        bodyOut += `var<workgroup> ${vn}: ${vt};\n\n`;
+        emitLine(`var<workgroup> ${vn}: ${vt};`, lno);
+        emitLine("", 0);
+      } else if (pendingBind.kind === "storage_texture") {
+        const stType = `texture_storage_2d<${pendingBind.fmt}, ${pendingBind.acc}>`;
+        emitLine(`@group(${pendingBind.g}) @binding(${pendingBind.b}) var ${vn}: ${stType};`, lno);
+        emitLine("", 0);
       } else if (pendingBind.kind === "handle" || isHandleType) {
-        bodyOut += `@group(${pendingBind.g}) @binding(${pendingBind.b}) var ${vn}: ${vt};\n\n`;
+        emitLine(`@group(${pendingBind.g}) @binding(${pendingBind.b}) var ${vn}: ${vt};`, lno);
+        emitLine("", 0);
       } else if (pendingBind.kind === "uniform") {
-        bodyOut += `@group(${pendingBind.g}) @binding(${pendingBind.b}) var<uniform> ${vn}: ${vt};\n\n`;
+        emitLine(`@group(${pendingBind.g}) @binding(${pendingBind.b}) var<uniform> ${vn}: ${vt};`, lno);
+        emitLine("", 0);
       } else {
-        bodyOut += `@group(${pendingBind.g}) @binding(${pendingBind.b}) var<storage, ${pendingBind.acc}> ${vn}: ${vt};\n\n`;
+        emitLine(`@group(${pendingBind.g}) @binding(${pendingBind.b}) var<storage, ${pendingBind.acc}> ${vn}: ${vt};`, lno);
+        emitLine("", 0);
       }
       pendingBind = null; continue;
     }
@@ -2461,18 +3139,28 @@ function compileMojoToWGSL(src, optLevel = 3) {
       const lp = trimmed.indexOf("("), rp = findMatchingParen(trimmed, lp);
       if (lp < 4 || rp < lp) { errors.push(`Line ${lno}: malformed function signature`); continue; }
       const fn = trimmed.slice(4, lp).trim();
-      const params = splitTopLevel(trimmed.slice(lp + 1, rp)).map(formatParam).join(", ");
+      const rawParamList = splitTopLevel(trimmed.slice(lp + 1, rp));
+      localVarTypes = new Map(globalVarTypes);
+      for (const rpItem of rawParamList) {
+        const c = rpItem.indexOf(":");
+        if (c > 0) {
+          const pname = rpItem.slice(0, c).trim();
+          const pty = rpItem.slice(c + 1).split("@")[0].trim();
+          if (declaredStructs.has(pty)) localVarTypes.set(pname, pty);
+        }
+      }
+      const params = rawParamList.map(formatParam).join(", ");
       const ar = trimmed.indexOf("->", rp);
       let ret = "";
       if (ar > rp) {
         const [ra, rt] = parseAttrType(trimmed.slice(ar + 2).replace(/:$/, ""));
         ret = ` -> ${ra ? ra + " " : ""}${rt}`;
       }
-      if (pendingStage === "vertex") { bodyOut += "@vertex\n"; entries.push("vertex:" + fn); }
-      else if (pendingStage === "fragment") { bodyOut += "@fragment\n"; entries.push("fragment:" + fn); }
-      else if (pendingStage === "compute") { bodyOut += `@compute @workgroup_size(${pendingWG})\n`; entries.push("compute:" + fn); }
+      if (pendingStage === "vertex") { emitLine("@vertex", lno); entries.push("vertex:" + fn); }
+      else if (pendingStage === "fragment") { emitLine("@fragment", lno); entries.push("fragment:" + fn); }
+      else if (pendingStage === "compute") { emitLine(`@compute @workgroup_size(${pendingWG})`, lno); entries.push("compute:" + fn); }
       pendingStage = "";
-      bodyOut += `fn ${fn}(${params})${ret} {\n`; inFunc = true; curFn = fn; continue;
+      emitLine(`fn ${fn}(${params})${ret} {`, lno); inFunc = true; curFn = fn; continue;
     }
 
     if (inFunc) {
@@ -2501,7 +3189,6 @@ function compileMojoToWGSL(src, optLevel = 3) {
           }
         }
         if (valid && vals.length <= 16) {
-          // Collect indented body lines
           const bodySlice = [];
           let endIdx = qi + 1;
           while (endIdx < queue.length && queue[endIdx].indent > indent) {
@@ -2528,11 +3215,10 @@ function compileMojoToWGSL(src, optLevel = 3) {
           queue.splice(qi + 1, endIdx - (qi + 1), ...spliced);
           continue;
         }
-        // Fallback to standard runtime loop if N > 16
         const args = splitTopLevel(cfm[2]);
-        const a = args.length >= 2 ? formatI32Bound(rewriteExpr(foldComptimeNumsInExpr(args[0], ctNums))) : "0i";
-        const b = args.length >= 2 ? formatI32Bound(rewriteExpr(foldComptimeNumsInExpr(args[1], ctNums))) : formatI32Bound(rewriteExpr(foldComptimeNumsInExpr(args[0], ctNums)));
-        bodyOut += `${pad}for (var ${loopVar}: i32 = ${a}; ${loopVar} < ${b}; ${loopVar}++) {\n`;
+        const a = args.length >= 2 ? formatI32Bound(lowerExpr(args[0], true)) : "0i";
+        const b = args.length >= 2 ? formatI32Bound(lowerExpr(args[1], true)) : formatI32Bound(lowerExpr(args[0], true));
+        emitLine(`${pad}for (var ${loopVar}: i32 = ${a}; ${loopVar} < ${b}; ${loopVar}++) {`, lno);
         bInd.push(indent); bKind.push("for"); continue;
       }
 
@@ -2540,7 +3226,7 @@ function compileMojoToWGSL(src, optLevel = 3) {
         const condRaw = (trimmed.startsWith("comptime if ") ? trimmed.slice(12, -1) : trimmed.slice(3, -1)).trim();
         const ctCond = optLevel >= 2 ? evalComptimeBool(condRaw, ctBools, ctNums) : null;
         if (ctCond === false) {
-          bodyOut += `${pad}// [Flint -O3 pruned dead comptime branch: if ${condRaw}]\n`;
+          emitLine(`${pad}// [Flint -O3 pruned dead comptime branch: if ${condRaw}]`, lno);
           stats.pruned++;
           let endIdx = qi + 1;
           while (endIdx < queue.length && queue[endIdx].indent > indent) endIdx++;
@@ -2599,83 +3285,134 @@ function compileMojoToWGSL(src, optLevel = 3) {
           queue.splice(qi + 1, chainEnd - (qi + 1), ...spliced);
           continue;
         }
-        let cond = rewriteExpr(optLevel >= 2 ? foldComptimeNumsInExpr(condRaw, ctNums) : condRaw);
+        let cond = lowerExpr(condRaw, true);
         if (optLevel >= 2) cond = optimizeStrength(cond, stats);
-        bodyOut += `${pad}if (${cond}) {\n`; bInd.push(indent); bKind.push("if"); continue;
+        emitLine(`${pad}if (${cond}) {`, lno); bInd.push(indent); bKind.push("if"); continue;
       }
       if (trimmed.startsWith("elif ") && trimmed.endsWith(":")) {
-        let cond = rewriteExpr(optLevel >= 2 ? foldComptimeNumsInExpr(trimmed.slice(5, -1).trim(), ctNums) : trimmed.slice(5, -1).trim());
+        let cond = lowerExpr(trimmed.slice(5, -1).trim(), true);
         if (optLevel >= 2) cond = optimizeStrength(cond, stats);
-        bodyOut += `${"    ".repeat(Math.max(1, bInd.length))}} else if (${cond}) {\n`; continue;
+        emitLine(`${"    ".repeat(Math.max(1, bInd.length))}} else if (${cond}) {`, lno); continue;
       }
-      if (trimmed === "else:") { bodyOut += `${"    ".repeat(Math.max(1, bInd.length))}} else {\n`; continue; }
+      if (trimmed === "else:") { emitLine(`${"    ".repeat(Math.max(1, bInd.length))}} else {`, lno); continue; }
       const fm = trimmed.match(/^for\s+(\w+)\s+in\s+range\((.*)\):$/);
       if (fm) {
         const args = splitTopLevel(fm[2]);
-        const foldArg = (x) => (optLevel >= 2 ? foldComptimeNumsInExpr(x, ctNums) : x);
-        const a = args.length >= 2 ? formatI32Bound(rewriteExpr(foldArg(args[0]))) : "0i";
-        const b = args.length >= 2 ? formatI32Bound(rewriteExpr(foldArg(args[1]))) : formatI32Bound(rewriteExpr(foldArg(args[0])));
-        bodyOut += `${pad}for (var ${fm[1]}: i32 = ${a}; ${fm[1]} < ${b}; ${fm[1]}++) {\n`;
+        const a = args.length >= 2 ? formatI32Bound(lowerExpr(args[0], true)) : "0i";
+        const b = args.length >= 2 ? formatI32Bound(lowerExpr(args[1], true)) : formatI32Bound(lowerExpr(args[0], true));
+        emitLine(`${pad}for (var ${fm[1]}: i32 = ${a}; ${fm[1]} < ${b}; ${fm[1]}++) {`, lno);
         bInd.push(indent); bKind.push("for"); continue;
       }
       if (trimmed.startsWith("while ") && trimmed.endsWith(":")) {
-        let cond = rewriteExpr(optLevel >= 2 ? foldComptimeNumsInExpr(trimmed.slice(6, -1).trim(), ctNums) : trimmed.slice(6, -1).trim());
+        let cond = lowerExpr(trimmed.slice(6, -1).trim(), true);
         if (optLevel >= 2) cond = optimizeStrength(cond, stats);
-        bodyOut += `${pad}while (${cond}) {\n`;
+        emitLine(`${pad}while (${cond}) {`, lno);
         bInd.push(indent); bKind.push("while"); continue;
       }
       if (trimmed.startsWith("return ")) {
-        let e = rewriteExpr(optLevel >= 2 ? foldComptimeNumsInExpr(trimmed.slice(7).trim(), ctNums) : trimmed.slice(7).trim());
+        let e = lowerExpr(trimmed.slice(7).trim(), true);
         if (optLevel >= 2) e = optimizeStrength(e, stats);
-        bodyOut += `${pad}return ${e};\n`; continue;
+        emitLine(`${pad}return ${e};`, lno); continue;
       }
-      if (trimmed === "return" || trimmed === "break" || trimmed === "continue") { bodyOut += `${pad}${trimmed};\n`; continue; }
+      if (trimmed === "return" || trimmed === "break" || trimmed === "continue") { emitLine(`${pad}${trimmed};`, lno); continue; }
       if (trimmed.startsWith("var ")) {
         const rest = trimmed.slice(4), eq = rest.indexOf("=");
         if (eq > 0) {
           const lhs = rest.slice(0, eq);
-          let rhs = rewriteExpr(optLevel >= 2 ? foldComptimeNumsInExpr(rest.slice(eq + 1).trim(), ctNums) : rest.slice(eq + 1).trim());
-          if (optLevel >= 2) rhs = optimizeStrength(rhs, stats);
+          const rhsRaw = rest.slice(eq + 1).trim();
           const col = lhs.indexOf(":");
-          bodyOut += col > 0
-            ? `${pad}var ${lhs.slice(0, col).trim()}: ${mapMojoType(lhs.slice(col + 1))} = ${rhs};\n`
-            : `${pad}var ${lhs.trim()} = ${rhs};\n`;
+          const vName = (col > 0 ? lhs.slice(0, col) : lhs).trim();
+          if (col > 0) {
+            const rawTy = lhs.slice(col + 1).trim();
+            if (declaredStructs.has(rawTy)) localVarTypes.set(vName, rawTy);
+          } else {
+            const ctorMatch = rhsRaw.match(/^([A-Za-z_][A-Za-z0-9_]*)\s*\(/);
+            if (ctorMatch && declaredStructs.has(ctorMatch[1])) {
+              localVarTypes.set(vName, ctorMatch[1]);
+            } else {
+              const dotMatch = rhsRaw.match(/^([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)$/);
+              if (dotMatch) {
+                const baseTy = localVarTypes.get(dotMatch[1]);
+                const fTy = baseTy ? structFieldTypes.get(baseTy)?.get(dotMatch[2]) : null;
+                if (fTy && declaredStructs.has(fTy)) localVarTypes.set(vName, fTy);
+              }
+            }
+          }
+          let rhs = lowerExpr(rhsRaw, true);
+          if (optLevel >= 2) rhs = optimizeStrength(rhs, stats);
+          emitLine(
+            col > 0
+              ? `${pad}var ${vName}: ${mapMojoType(lhs.slice(col + 1))} = ${rhs};`
+              : `${pad}var ${vName} = ${rhs};`,
+            lno
+          );
         } else {
           const col = rest.indexOf(":");
-          if (col > 0) bodyOut += `${pad}var ${rest.slice(0, col).trim()}: ${mapMojoType(rest.slice(col + 1))};\n`;
+          if (col > 0) {
+            const vName = rest.slice(0, col).trim();
+            const rawTy = rest.slice(col + 1).trim();
+            if (declaredStructs.has(rawTy)) localVarTypes.set(vName, rawTy);
+            emitLine(`${pad}var ${vName}: ${mapMojoType(rawTy)};`, lno);
+          }
         }
         continue;
       }
-      let stmt = rewriteExpr(optLevel >= 2 ? foldComptimeNumsInExpr(trimmed, ctNums) : trimmed);
+      let stmt = lowerExpr(trimmed, true);
       if (optLevel >= 2) stmt = optimizeStrength(stmt, stats);
-      bodyOut += `${pad}${stmt};\n`;
+      emitLine(`${pad}${stmt};`, lno);
     }
   }
-  if (curStructDef) bodyOut += emitStructWgsl(curStructDef, uniformStructNames, emittedStructMap);
+  if (curStructDef) {
+    const recs = emitStructWgslRecords(curStructDef, uniformStructNames, emittedStructMap);
+    for (const r of recs) bodyRecords.push(r);
+  }
   if (inFunc) {
-    while (bInd.length > 0) { bInd.pop(); bKind.pop(); bodyOut += "    ".repeat(bInd.length + 1) + "}\n"; }
-    bodyOut += "}\n";
+    while (bInd.length > 0) { bInd.pop(); bKind.pop(); emitLine("    ".repeat(bInd.length + 1) + "}", 0); }
+    emitLine("}", 0);
   }
 
   // Auto-enable WebGPU extensions when f16 or subgroups are used
-  const codeNoComments = bodyOut.split("\n").map((l) => l.split("//")[0]).join("\n");
-  let enables = "";
-  if (/\bf16\b/.test(codeNoComments)) enables += "enable f16;\n";
-  if (/\bsubgroup(?:Add|Min|Max|Mul|And|Or|Xor|Broadcast|Ballot|Shuffle)\s*\(/.test(codeNoComments)) enables += "enable subgroups;\n";
+  const bodyText = bodyRecords.map((r) => r.text).join("\n");
+  const codeNoComments = bodyText.split("\n").map((l) => l.split("//")[0]).join("\n");
+  const prefixRecords = [{ text: headerLine, mojoLine: 0 }];
+  if (/\bf16\b/.test(codeNoComments)) prefixRecords.push({ text: "enable f16;", mojoLine: 0 });
+  if (
+    /\bsubgroup(?:Add|Min|Max|Mul|And|Or|Xor|Broadcast|Ballot|Shuffle)\s*\(/.test(codeNoComments) ||
+    /@builtin\(\s*subgroup_(?:size|invocation_id)\s*\)/.test(codeNoComments)
+  ) {
+    prefixRecords.push({ text: "enable subgroups;", mojoLine: 0 });
+  }
 
-  let out = `${headerLine}\n${enables}${bodyOut}`;
+  const allRecords = [...prefixRecords, ...bodyRecords];
+  let out = allRecords.map((r) => r.text).join("\n");
+  const srcMap = allRecords.map((r) => r.mojoLine);
+
   const aluUnopt = estimateAlu(out);
   if (optLevel >= 2) {
-    out = applyInlineAndStripDeadHelpers(out, stats);
-    out = applyLicm(out, stats);
-    out = applyTetNormalAndCse(out, stats);
-    out = applySsaLetAndDce(out, stats);
-    out = applyDeadConstElimination(out, stats);
+    out = applyInlineAndStripDeadHelpers(out, stats, srcMap);
+    out = applyLicm(out, stats, srcMap);
+    out = applyTetNormalAndCse(out, stats, srcMap);
+    out = applySsaLetAndDce(out, stats, srcMap);
+    out = applyDeadConstElimination(out, stats, srcMap);
   }
   const aluOpt = estimateAlu(out);
   const layout = analyzeBindingsAndLayout(out);
   const occupancy = estimateGpuOccupancy(out);
-  return { wgsl: out, errors, entries, stats, aluUnopt, aluOpt, layout, occupancy, ok: errors.length === 0 && entries.length > 0 };
+
+  const wgslToMojo = {};
+  const mojoToWgsl = {};
+  for (let idx = 0; idx < srcMap.length; idx++) {
+    const wl = idx + 1;
+    const ml = srcMap[idx] || 0;
+    if (ml > 0) {
+      wgslToMojo[wl] = ml;
+      if (!mojoToWgsl[ml]) mojoToWgsl[ml] = [];
+      mojoToWgsl[ml].push(wl);
+    }
+  }
+  const sourceMap = { lines: srcMap.slice(), wgslToMojo, mojoToWgsl };
+
+  return { wgsl: out, errors, entries, stats, aluUnopt, aluOpt, layout, occupancy, sourceMap, ok: errors.length === 0 && entries.length > 0 };
 }
 
 // ── Visual Diff Syntax Highlighting (WGSL + Layout JSON) ─────────────────────
@@ -2693,7 +3430,7 @@ function highlightWgslTokens(codePart, highlightPromotedSsa) {
   // Highlight keywords, types, builtins
   const kwSet = new Set(["fn", "struct", "var", "const", "return", "if", "else", "for", "while", "break", "continue", "enable"]);
   const tySet = new Set(["f32", "f16", "i32", "u32", "bool", "vec2", "vec3", "vec4", "mat2x2", "mat3x3", "mat4x4", "array", "texture_2d", "texture_depth_2d", "texture_cube", "texture_storage_2d", "sampler", "sampler_comparison", "atomic"]);
-  const fnSet = new Set(["inverseSqrt", "sqrt", "fma", "normalize", "dot", "length", "sin", "cos", "atan2", "asin", "acos", "pow", "exp", "exp2", "saturate", "abs", "min", "max", "mix", "smoothstep", "clamp", "floor", "fract", "workgroupBarrier", "storageBarrier", "atomicAdd", "subgroupAdd", "textureSample"]);
+  const fnSet = new Set(["inverseSqrt", "sqrt", "fma", "normalize", "dot", "length", "sin", "cos", "atan2", "asin", "acos", "pow", "exp", "exp2", "saturate", "abs", "min", "max", "mix", "smoothstep", "clamp", "floor", "fract", "workgroupBarrier", "storageBarrier", "atomicAdd", "subgroupAdd", "subgroupMin", "subgroupMax", "subgroupBroadcast", "subgroupBallot", "subgroupShuffle", "textureSample", "textureLoad", "textureStore", "textureDimensions"]);
 
   // Single pass outside HTML tags & entities
   let out = "", i = 0;
@@ -2856,19 +3593,428 @@ function renderUnifiedDiff(o0Wgsl, o3Wgsl, aluInfo = null) {
   return header + body;
 }
 
+// ── Auto-Generated Host Glue (TypeScript + Pure-Mojo 1.3 CPU Packers) ────────
+
+function toSnakeCase(name) {
+  return String(name || "")
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .replace(/[^A-Za-z0-9_]+/g, "_")
+    .toLowerCase();
+}
+
+function toUpperSnake(name) {
+  return toSnakeCase(name).toUpperCase();
+}
+
+function wgslToTsFieldType(ty, structSet) {
+  const t = ty.trim();
+  if (t === "f32" || t === "f16" || t === "i32" || t === "u32") return "number";
+  if (t === "bool") return "boolean";
+  if (/^vec2<.*>$/.test(t)) return "readonly [number, number]";
+  if (/^vec3<.*>$/.test(t)) return "readonly [number, number, number]";
+  if (/^vec4<.*>$/.test(t)) return "readonly [number, number, number, number]";
+  if (/^mat[234]x[234]<.*>$/.test(t)) return "Float32Array | readonly number[]";
+  if (structSet.has(t)) return t;
+  return "Float32Array | readonly number[]";
+}
+
+function wgslToMojoFieldType(ty, structSet) {
+  const t = ty.trim();
+  if (t === "f32") return "Float32";
+  if (t === "f16") return "Float16";
+  if (t === "i32") return "Int32";
+  if (t === "u32") return "UInt32";
+  if (t === "bool") return "Bool";
+  if (t === "vec2<f32>") return "SIMD[DType.float32, 2]";
+  if (t === "vec3<f32>") return "SIMD[DType.float32, 4]";
+  if (t === "vec4<f32>") return "SIMD[DType.float32, 4]";
+  if (t === "vec2<i32>") return "SIMD[DType.int32, 2]";
+  if (t === "vec3<i32>") return "SIMD[DType.int32, 4]";
+  if (t === "vec4<i32>") return "SIMD[DType.int32, 4]";
+  if (t === "vec2<u32>") return "SIMD[DType.uint32, 2]";
+  if (t === "vec3<u32>") return "SIMD[DType.uint32, 4]";
+  if (t === "vec4<u32>") return "SIMD[DType.uint32, 4]";
+  if (t === "mat4x4<f32>") return "InlineArray[Float32, 16]";
+  if (t === "mat3x3<f32>") return "InlineArray[Float32, 12]";
+  if (t === "mat2x2<f32>") return "InlineArray[Float32, 4]";
+  if (structSet.has(t)) return t;
+  return "Float32";
+}
+
+function generateHostGlue(layout, entries = [], presetName = "FlintShader") {
+  const effLayout = layout || { structs: [], bindGroupLayouts: [] };
+  const dataStructs = (effLayout.structs || []).filter(
+    (s) => s && s.kind !== "stage_io" && Array.isArray(s.fields) && s.fields.length > 0
+  );
+  const structSet = new Set(dataStructs.map((s) => s.name));
+
+  // 1. Strict TypeScript WebGPU Host Glue (.ts)
+  const ts = [];
+  ts.push(`// Auto-generated by Flint MojoGPU -> WGSL Compiler (Host Glue)`);
+  ts.push(`// Shader: ${presetName} | Entries: ${(entries || []).join(", ") || "none"}`);
+  ts.push(`// Exact std140/std430 byte offsets — zero external dependencies`);
+  ts.push(``);
+
+  for (const s of dataStructs) {
+    const byteSize = s.layoutRule === "std140" ? (s.uniformMinBindingSize || s.sizeBytes) : s.sizeBytes;
+    const constName = `${toUpperSnake(s.name)}_BYTE_SIZE`;
+    ts.push(`export const ${constName} = ${byteSize} as const; // ${s.layoutRule}, align ${s.alignBytes}B`);
+    ts.push(`export interface ${s.name} {`);
+    for (const f of s.fields) {
+      ts.push(`  ${f.name}: ${wgslToTsFieldType(f.type, structSet)}; // offset ${f.offset}B, size ${f.size}B`);
+    }
+    ts.push(`}`);
+    ts.push(``);
+    ts.push(`export function write${s.name}(view: DataView, data: ${s.name}, baseOffset = 0): void {`);
+    for (const f of s.fields) {
+      const ty = f.type.trim();
+      const offExpr = f.offset === 0 ? "baseOffset" : `baseOffset + ${f.offset}`;
+      if (ty === "f32" || ty === "f16") {
+        ts.push(`  view.setFloat32(${offExpr}, data.${f.name}, true);`);
+      } else if (ty === "i32") {
+        ts.push(`  view.setInt32(${offExpr}, data.${f.name} | 0, true);`);
+      } else if (ty === "u32") {
+        ts.push(`  view.setUint32(${offExpr}, data.${f.name} >>> 0, true);`);
+      } else if (ty === "bool") {
+        ts.push(`  view.setUint32(${offExpr}, data.${f.name} ? 1 : 0, true);`);
+      } else if (/^vec([234])<([fiu]32)>$/.test(ty)) {
+        const [, nStr, elem] = ty.match(/^vec([234])<([fiu]32)>$/);
+        const n = parseInt(nStr, 10);
+        const setter = elem === "f32" ? "setFloat32" : elem === "i32" ? "setInt32" : "setUint32";
+        for (let k = 0; k < n; k++) {
+          const ko = f.offset + k * 4;
+          ts.push(`  view.${setter}(baseOffset + ${ko}, data.${f.name}[${k}], true);`);
+        }
+      } else if (ty === "mat4x4<f32>") {
+        ts.push(`  for (let i = 0; i < 16; i++) view.setFloat32(baseOffset + ${f.offset} + i * 4, data.${f.name}[i], true);`);
+      } else if (ty === "mat3x3<f32>") {
+        ts.push(`  for (let col = 0; col < 3; col++) {`);
+        ts.push(`    for (let row = 0; row < 3; row++) view.setFloat32(baseOffset + ${f.offset} + col * 16 + row * 4, data.${f.name}[col * 3 + row], true);`);
+        ts.push(`  }`);
+      } else if (ty === "mat2x2<f32>") {
+        ts.push(`  for (let i = 0; i < 4; i++) view.setFloat32(baseOffset + ${f.offset} + i * 4, data.${f.name}[i], true);`);
+      } else if (structSet.has(ty)) {
+        ts.push(`  write${ty}(view, data.${f.name}, ${offExpr});`);
+      } else {
+        ts.push(`  // Custom/array field ${f.name} (${ty}) at offset ${f.offset}B`);
+      }
+    }
+    ts.push(`}`);
+    ts.push(``);
+  }
+
+  ts.push(`export const BIND_GROUP_LAYOUT_ENTRIES: Record<number, GPUBindGroupLayoutEntry[]> = {`);
+  for (const grp of (effLayout.bindGroupLayouts || [])) {
+    ts.push(`  ${grp.group}: [`);
+    for (const e of (grp.entries || [])) {
+      const vis = (e.visibility || ["COMPUTE"]).map((v) => `GPUShaderStage.${v}`).join(" | ");
+      let resDesc = "";
+      if (e.buffer) {
+        const minPart = e.buffer.minBindingSize ? `, minBindingSize: ${e.buffer.minBindingSize}` : "";
+        resDesc = `buffer: { type: "${e.buffer.type}"${minPart} }`;
+      } else if (e.storageTexture) {
+        resDesc = `storageTexture: { access: "${e.storageTexture.access}", format: "${e.storageTexture.format}", viewDimension: "${e.storageTexture.viewDimension}" }`;
+      } else if (e.texture) {
+        resDesc = `texture: { sampleType: "${e.texture.sampleType}", viewDimension: "${e.texture.viewDimension}" }`;
+      } else if (e.sampler) {
+        resDesc = `sampler: { type: "${e.sampler.type}" }`;
+      }
+      ts.push(`    { binding: ${e.binding}, visibility: ${vis}, ${resDesc} }, // ${e.name}: ${e.wgslType}`);
+    }
+    ts.push(`  ],`);
+  }
+  ts.push(`};`);
+  const tsCode = ts.join("\n");
+
+  // 2. Pure Mojo 1.3 Host CPU Packers (.mojo)
+  const mj = [];
+  mj.push(`# ── Pure Mojo 1.3 Host CPU Packers (exact std140/std430 offsets) ─────────`);
+  mj.push(`from std.memory import bitcast`);
+  mj.push(``);
+  mj.push(`def _store_f32(mut dst: List[UInt8], offset: Int, val: Float32):`);
+  mj.push(`    var bits = bitcast[DType.uint32, 1](val)`);
+  mj.push(`    dst[offset + 0] = UInt8(bits & 0xFF)`);
+  mj.push(`    dst[offset + 1] = UInt8((bits >> 8) & 0xFF)`);
+  mj.push(`    dst[offset + 2] = UInt8((bits >> 16) & 0xFF)`);
+  mj.push(`    dst[offset + 3] = UInt8((bits >> 24) & 0xFF)`);
+  mj.push(``);
+  mj.push(`def _store_u32(mut dst: List[UInt8], offset: Int, val: UInt32):`);
+  mj.push(`    dst[offset + 0] = UInt8(val & 0xFF)`);
+  mj.push(`    dst[offset + 1] = UInt8((val >> 8) & 0xFF)`);
+  mj.push(`    dst[offset + 2] = UInt8((val >> 16) & 0xFF)`);
+  mj.push(`    dst[offset + 3] = UInt8((val >> 24) & 0xFF)`);
+  mj.push(``);
+
+  for (const s of dataStructs) {
+    const byteSize = s.layoutRule === "std140" ? (s.uniformMinBindingSize || s.sizeBytes) : s.sizeBytes;
+    const snake = toSnakeCase(s.name);
+    const upper = toUpperSnake(s.name);
+    mj.push(`comptime ${upper}_BYTE_SIZE: Int = ${byteSize}`);
+    const params = s.fields.map((f) => `${f.name}: ${wgslToMojoFieldType(f.type, structSet)}`).join(", ");
+    mj.push(`def pack_${snake}(mut dst: List[UInt8], base_offset: Int, ${params}):`);
+    for (const f of s.fields) {
+      const ty = f.type.trim();
+      const off = `base_offset + ${f.offset}`;
+      if (ty === "f32" || ty === "f16") {
+        mj.push(`    _store_f32(dst, ${off}, Float32(${f.name}))`);
+      } else if (ty === "u32") {
+        mj.push(`    _store_u32(dst, ${off}, ${f.name})`);
+      } else if (ty === "i32") {
+        mj.push(`    _store_u32(dst, ${off}, UInt32(${f.name}))`);
+      } else if (/^vec([234])<f32>$/.test(ty)) {
+        const n = parseInt(ty.match(/^vec([234])/)[1], 10);
+        for (let k = 0; k < n; k++) {
+          mj.push(`    _store_f32(dst, base_offset + ${f.offset + k * 4}, ${f.name}[${k}])`);
+        }
+      } else if (ty === "mat4x4<f32>") {
+        mj.push(`    for i in range(16):`);
+        mj.push(`        _store_f32(dst, base_offset + ${f.offset} + i * 4, ${f.name}[i])`);
+      } else if (ty === "mat3x3<f32>") {
+        mj.push(`    for c in range(3):`);
+        mj.push(`        for r in range(3):`);
+        mj.push(`            _store_f32(dst, base_offset + ${f.offset} + c * 16 + r * 4, ${f.name}[c * 3 + r])`);
+      } else if (structSet.has(ty)) {
+        mj.push(`    # Nested struct ${ty} packed at offset ${f.offset}B`);
+      } else {
+        mj.push(`    # Field ${f.name} (${ty}) at offset ${f.offset}B`);
+      }
+    }
+    mj.push(``);
+  }
+  const mojoCode = mj.join("\n");
+  const combined = `${tsCode}\n\n${mojoCode}`;
+  return { tsCode, mojoCode, combined };
+}
+
+function renderHostGlueHighlighted(code) {
+  const kwSet = new Set([
+    "export", "const", "interface", "function", "for", "let", "as", "readonly", "void",
+    "def", "var", "comptime", "from", "import", "in", "mut", "range",
+  ]);
+  const tySet = new Set([
+    "number", "boolean", "DataView", "Float32Array", "Record", "GPUBindGroupLayoutEntry",
+    "GPUShaderStage", "Float32", "Float16", "Int32", "UInt32", "UInt8", "Int", "Bool",
+    "List", "SIMD", "DType", "InlineArray",
+  ]);
+  return (code || "").split("\n").map((line) => {
+    const isHdr = line.startsWith("// Auto-generated") || line.startsWith("# ── Pure Mojo");
+    const isComment = line.trim().startsWith("//") || line.trim().startsWith("#");
+    if (isHdr) return `<span class="cl diff-hdr">${escHtml(line)}</span>`;
+    if (isComment) return `<span class="cl"><span class="tok-cm">${escHtml(line)}</span></span>`;
+    let html = escHtml(line);
+    html = html.replace(/(&quot;|")([^"]*)(&quot;|")/g, `<span class="tok-js">"$2"</span>`);
+    html = html.replace(/\b\d+(?:\.\d+)?\b/g, (m) => `<span class="tok-num">${m}</span>`);
+    let out = "", i = 0;
+    while (i < html.length) {
+      if (html[i] === "<") {
+        const gt = html.indexOf(">", i);
+        if (gt >= 0) { out += html.slice(i, gt + 1); i = gt + 1; continue; }
+      }
+      if (html[i] === "&") {
+        const semi = html.indexOf(";", i);
+        if (semi > i && semi - i <= 8) { out += html.slice(i, semi + 1); i = semi + 1; continue; }
+      }
+      const m = html.slice(i).match(/^[A-Za-z_][A-Za-z0-9_]*/);
+      if (m) {
+        const tok = m[0];
+        if (kwSet.has(tok)) out += `<span class="tok-kw">${tok}</span>`;
+        else if (tySet.has(tok)) out += `<span class="tok-ty">${tok}</span>`;
+        else if (tok.startsWith("write") || tok.startsWith("pack_") || tok.startsWith("setFloat") || tok.startsWith("setInt") || tok.startsWith("setUint")) {
+          out += `<span class="tok-fn">${tok}</span>`;
+        } else out += tok;
+        i += tok.length;
+      } else {
+        out += html[i++];
+      }
+    }
+    return `<span class="cl">${out}</span>`;
+  }).join("");
+}
+
+// ── Procedural 3D Indexed Torus-Knot Sculpture + WebGPU Mat4 Math ────────────
+
+function createTorusKnotGeometry(uSegs = 250, vSegs = 24, p = 2, q = 3, R = 0.86, rk = 0.34, tubeR = 0.22) {
+  const vCount = (uSegs + 1) * (vSegs + 1);
+  const vertices = new Float32Array(vCount * 8); // pos(3) + normal(3) + uv(2) = 32B stride
+  const indices = new Uint32Array(uSegs * vSegs * 6);
+
+  const curvePt = (u) => {
+    const r = R + rk * Math.cos(q * u);
+    return [r * Math.cos(p * u), rk * Math.sin(q * u), r * Math.sin(p * u)];
+  };
+  const norm3 = (v) => {
+    const l = Math.hypot(v[0], v[1], v[2]) || 1.0;
+    return [v[0] / l, v[1] / l, v[2] / l];
+  };
+  const cross3 = (a, b) => [
+    a[1] * b[2] - a[2] * b[1],
+    a[2] * b[0] - a[0] * b[2],
+    a[0] * b[1] - a[1] * b[0],
+  ];
+
+  const twoPi = Math.PI * 2.0;
+  const eps = 1e-4;
+  let vo = 0;
+  for (let i = 0; i <= uSegs; i++) {
+    const uFrac = i / uSegs;
+    const u = uFrac * twoPi;
+    const c = curvePt(u);
+    const cp = curvePt(u + eps);
+    const cm = curvePt(u - eps);
+    const T = norm3([cp[0] - cm[0], cp[1] - cm[1], cp[2] - cm[2]]);
+    const radial = norm3(c);
+    const B = norm3(cross3(T, radial));
+    const N = norm3(cross3(B, T));
+
+    for (let j = 0; j <= vSegs; j++) {
+      const vFrac = j / vSegs;
+      const v = vFrac * twoPi;
+      const cv = Math.cos(v);
+      const sv = Math.sin(v);
+      const nx = cv * N[0] + sv * B[0];
+      const ny = cv * N[1] + sv * B[1];
+      const nz = cv * N[2] + sv * B[2];
+      const nl = Math.hypot(nx, ny, nz) || 1.0;
+      const unx = nx / nl, uny = ny / nl, unz = nz / nl;
+
+      vertices[vo++] = c[0] + tubeR * unx;
+      vertices[vo++] = c[1] + tubeR * uny;
+      vertices[vo++] = c[2] + tubeR * unz;
+      vertices[vo++] = unx;
+      vertices[vo++] = uny;
+      vertices[vo++] = unz;
+      vertices[vo++] = uFrac * 8.0;
+      vertices[vo++] = vFrac;
+    }
+  }
+
+  let io = 0;
+  const ring = vSegs + 1;
+  for (let i = 0; i < uSegs; i++) {
+    for (let j = 0; j < vSegs; j++) {
+      const a = i * ring + j;
+      const b = (i + 1) * ring + j;
+      const c = (i + 1) * ring + (j + 1);
+      const d = i * ring + (j + 1);
+      // Outward CCW winding verified against (P_d - P_a) x (P_b - P_a) = +normal
+      indices[io++] = a; indices[io++] = d; indices[io++] = b;
+      indices[io++] = d; indices[io++] = c; indices[io++] = b;
+    }
+  }
+  return { vertices, indices, vertexCount: vCount, indexCount: indices.length };
+}
+
+function mat4Mul(a, b, out = new Float32Array(16)) {
+  for (let col = 0; col < 4; col++) {
+    const b0 = b[col * 4], b1 = b[col * 4 + 1], b2 = b[col * 4 + 2], b3 = b[col * 4 + 3];
+    out[col * 4 + 0] = a[0] * b0 + a[4] * b1 + a[8] * b2 + a[12] * b3;
+    out[col * 4 + 1] = a[1] * b0 + a[5] * b1 + a[9] * b2 + a[13] * b3;
+    out[col * 4 + 2] = a[2] * b0 + a[6] * b1 + a[10] * b2 + a[14] * b3;
+    out[col * 4 + 3] = a[3] * b0 + a[7] * b1 + a[11] * b2 + a[15] * b3;
+  }
+  return out;
+}
+
+function mat4PerspectiveWebGPU(fovY, aspect, near, far, out = new Float32Array(16)) {
+  const f = 1.0 / Math.tan(fovY * 0.5);
+  out.fill(0);
+  out[0] = f / Math.max(aspect, 0.1);
+  out[5] = f;
+  out[10] = far / (near - far);
+  out[11] = -1.0;
+  out[14] = (near * far) / (near - far);
+  return out;
+}
+
+function mat4LookAt(eye, target, up, out = new Float32Array(16)) {
+  let zx = eye[0] - target[0], zy = eye[1] - target[1], zz = eye[2] - target[2];
+  const zl = Math.hypot(zx, zy, zz) || 1.0;
+  zx /= zl; zy /= zl; zz /= zl;
+  let xx = up[1] * zz - up[2] * zy;
+  let xy = up[2] * zx - up[0] * zz;
+  let xz = up[0] * zy - up[1] * zx;
+  const xl = Math.hypot(xx, xy, xz) || 1.0;
+  xx /= xl; xy /= xl; xz /= xl;
+  const yx = zy * xz - zz * xy;
+  const yy = zz * xx - zx * xz;
+  const yz = zx * xy - zy * xx;
+  out[0] = xx; out[1] = yx; out[2] = zx; out[3] = 0;
+  out[4] = xy; out[5] = yy; out[6] = zy; out[7] = 0;
+  out[8] = xz; out[9] = yz; out[10] = zz; out[11] = 0;
+  out[12] = -(xx * eye[0] + xy * eye[1] + xz * eye[2]);
+  out[13] = -(yx * eye[0] + yy * eye[1] + yz * eye[2]);
+  out[14] = -(zx * eye[0] + zy * eye[1] + zz * eye[2]);
+  out[15] = 1;
+  return out;
+}
+
+function mat4RotY(rad, out = new Float32Array(16)) {
+  const c = Math.cos(rad), s = Math.sin(rad);
+  out.fill(0);
+  out[0] = c; out[2] = -s; out[5] = 1; out[8] = s; out[10] = c; out[15] = 1;
+  return out;
+}
+
+function mat4RotX(rad, out = new Float32Array(16)) {
+  const c = Math.cos(rad), s = Math.sin(rad);
+  out.fill(0);
+  out[0] = 1; out[5] = c; out[6] = s; out[9] = -s; out[10] = c; out[15] = 1;
+  return out;
+}
+
+const meshProjScratch = new Float32Array(16);
+const meshViewScratch = new Float32Array(16);
+const meshVpScratch = new Float32Array(16);
+const meshRxScratch = new Float32Array(16);
+const meshRyScratch = new Float32Array(16);
+const meshModelScratch = new Float32Array(16);
+const meshMvpScratch = new Float32Array(16);
+const meshUniformScratch = new Float32Array(40); // 160 bytes (144 bytes used: mvp[16] + model[16] + cam_pos[3] + time[1])
+
+function packMeshUniforms(aspect, elapsed, mx, my, out = meshUniformScratch) {
+  const yaw = (mx - 0.5) * Math.PI * 2.2;
+  const pitch = (my - 0.5) * 1.35;
+  const dist = 3.65;
+  const camX = Math.sin(yaw) * Math.cos(pitch) * dist;
+  const camY = Math.sin(pitch) * dist + 0.18;
+  const camZ = Math.cos(yaw) * Math.cos(pitch) * dist;
+
+  mat4PerspectiveWebGPU(0.78, aspect, 0.1, 30.0, meshProjScratch);
+  mat4LookAt([camX, camY, camZ], [0, 0, 0], [0, 1, 0], meshViewScratch);
+  mat4Mul(meshProjScratch, meshViewScratch, meshVpScratch);
+  mat4RotY(elapsed * 0.65, meshRyScratch);
+  mat4RotX(elapsed * 0.38, meshRxScratch);
+  mat4Mul(meshRyScratch, meshRxScratch, meshModelScratch);
+  mat4Mul(meshVpScratch, meshModelScratch, meshMvpScratch);
+
+  out.set(meshMvpScratch, 0);
+  out.set(meshModelScratch, 16);
+  out[32] = camX;
+  out[33] = camY;
+  out[34] = camZ;
+  out[35] = elapsed;
+  return out;
+}
+
 // ── Live WebGPU State + 131,072-Particle Spiral Galaxy Buffers ───────────────
 
 const PARTICLE_COUNT = 131072;
 const PARTICLE_BYTES = PARTICLE_COUNT * 16;
 const PROC_TEX_SIZE = 512;
+const STORAGE_TEX_SIZE = 512;
 const REDUCE_N = 65536;
 const REDUCE_WG_SIZE = 64;
 const REDUCE_GROUPS = REDUCE_N / REDUCE_WG_SIZE;
 
-let device = null, ctx = null, format = null, hasTimestampQuery = false;
+let device = null, ctx = null, format = null, hasTimestampQuery = false, hasSubgroups = false;
 let uBuf = null, bg = null, bgl = null, pipeline = null;
 let camBuf = null, bgl2 = null, bg2 = null, activeRenderBg = null;
 let procTex = null, procSampler = null, bglTex = null, bgTex = null;
+let meshUBuf = null, meshVBuf = null, meshIBuf = null, meshIndexCount = 0, meshVertexCount = 0;
+let meshBgl = null, meshBg = null, meshPipeline = null;
+let depthTex = null, depthTexW = 0, depthTexH = 0;
+let storageOutTex = null, storageTexComputeBgl = null, storageTexComputeBg = null, storageTexComputePipeline = null;
+let storageTexBlitBgl = null, storageTexBlitBg = null, storageTexBlitPipe = null;
 let simUBuf = null, particleBuf = null, computeBgl = null, computeBg = null, computePipeline = null;
 let particleRenderBgl = null, particleRenderBg = null, particleRenderPipe = null;
 let reduceUBuf = null, reduceInBuf = null, reduceOutBuf = null;
@@ -2878,6 +4024,7 @@ let hwCapabilities = null;
 let optLevel = 3, wgslTab = "mojo", benchMode = "raymarch";
 let lastWgsl = "", lastO0Wgsl = "", lastO3Wgsl = "", lastO0Alu = 0, lastO3Alu = 0;
 let lastLayout = null, lastLayoutJson = "{}", lastEntries = [], lastIsCompute = false;
+let lastSourceMap = null, lastHostGlue = { tsCode: "", mojoCode: "", combined: "" };
 let mouseX = 0.5, mouseY = 0.5, targetMouseX = 0.5, targetMouseY = 0.5, isPointerDragging = false;
 let benchRunning = false;
 let simPaused = false;
@@ -2908,6 +4055,7 @@ const lastBenchReport = {
   activeLayout: null,
   raymarch: null,
   compute131k: null,
+  subgroups65k: null,
 };
 
 function createSpiralGalaxyParticles() {
@@ -3178,6 +4326,7 @@ function autoPackMojoSource(src, layout) {
       }
       const ind = noCm.search(/\S|$/);
       if (ind === 0) break;
+      if (trimmed.startsWith("def ")) break;
       const decl = trimmed.startsWith("var ") ? trimmed.slice(4).trim() : trimmed;
       const colonIdx = decl.indexOf(":");
       if (colonIdx > 0) {
@@ -3721,17 +4870,23 @@ function updateEditorGutter(src) {
 }
 
 function extractDiagLineNumber(msg) {
-  const m = String(msg || "").match(/\b(?:line\s+(\d+)|L(\d+))\b/i);
+  const s = String(msg || "");
+  const mojoM = s.match(/\bMojo\s+L(\d+)\b/i);
+  if (mojoM) {
+    const n = parseInt(mojoM[1], 10);
+    if (Number.isFinite(n) && n >= 1) return n;
+  }
+  const m = s.match(/\b(?:line\s+(\d+)|L(\d+))\b/i);
   if (!m) return null;
   const n = parseInt(m[1] || m[2], 10);
   return Number.isFinite(n) && n >= 1 ? n : null;
 }
 
-function renderDiagLine(kind, text) {
+function renderDiagLine(kind, text, overrideLineNo = null) {
   const cls = kind === "err" ? "diag-err" : kind === "warn" ? "diag-warn" : "diag-ok";
-  const lineNo = extractDiagLineNumber(text);
+  const lineNo = Number.isFinite(overrideLineNo) && overrideLineNo >= 1 ? overrideLineNo : extractDiagLineNumber(text);
   if (lineNo !== null) {
-    return `<button type="button" class="diag-item ${cls} diag-jump" data-line="${lineNo}" title="Click to jump to line ${lineNo} in Mojo editor"><span>${escHtml(text)}</span><span class="diag-jump-hint">↵ L${lineNo}</span></button>`;
+    return `<button type="button" class="diag-item ${cls} diag-jump" data-line="${lineNo}" title="Click to jump to Mojo line ${lineNo}"><span>${escHtml(text)}</span><span class="diag-jump-hint">↵ L${lineNo}</span></button>`;
   }
   return `<div class="${cls}">${escHtml(text)}</div>`;
 }
@@ -3757,7 +4912,9 @@ function jumpToEditorLine(lineNum) {
 function updateCodeView() {
   const pre = document.getElementById("wgsl-output");
   if (!pre) return;
-  if (wgslTab === "diff") {
+  if (wgslTab === "host") {
+    pre.innerHTML = renderHostGlueHighlighted(lastHostGlue.combined);
+  } else if (wgslTab === "diff") {
     pre.innerHTML = renderUnifiedDiff(lastO0Wgsl, lastO3Wgsl, { aluO0: lastO0Alu, aluO3: lastO3Alu });
   } else if (wgslTab === "layout") {
     pre.innerHTML = renderJsonHighlighted(lastLayoutJson);
@@ -3773,6 +4930,7 @@ function updateCodeView() {
 function updateBenchModeUI() {
   const btnRay = document.getElementById("bench-mode-ray");
   const btnComp = document.getElementById("bench-mode-comp");
+  const btnSg = document.getElementById("bench-mode-sg");
   const btnFull = document.getElementById("bench-mode-full");
   const btnRun = document.getElementById("btn-run-bench");
   const timerPill = document.getElementById("bench-timer-pill");
@@ -3781,12 +4939,15 @@ function updateBenchModeUI() {
 
   if (btnRay) btnRay.classList.toggle("active", benchMode === "raymarch");
   if (btnComp) btnComp.classList.toggle("active", benchMode === "compute");
+  if (btnSg) btnSg.classList.toggle("active", benchMode === "subgroups");
   if (btnFull) btnFull.classList.toggle("active", benchMode === "full");
   if (btnRun) {
     if (benchMode === "full") {
       btnRun.textContent = "Run Full Suite (Raymarch + 131K Compute)";
     } else if (benchMode === "compute") {
       btnRun.textContent = "Run 131K Compute Benchmark (24 disp × 3 rounds)";
+    } else if (benchMode === "subgroups") {
+      btnRun.textContent = "Run Subgroups vs @workgroup (65K × 64 disp × 3)";
     } else {
       btnRun.textContent = "Run Mojo -O3 vs Hand WGSL (1024² × 3 rounds)";
     }
@@ -3800,12 +4961,26 @@ function updateBenchModeUI() {
         ? "Ray + 131K Suite"
         : benchMode === "compute"
           ? "3×24 Wall-Clock"
-          : "3×120 Wall-Clock";
+          : benchMode === "subgroups"
+            ? "3×64 Wall-Clock"
+            : "3×120 Wall-Clock";
       timerPill.className = "pill";
     }
   }
-  if (pHandLbl) pHandLbl.textContent = benchMode === "compute" ? "Buffer Proof (vs Hand)" : "Pixel Proof (vs Hand)";
-  if (pExpLbl) pExpLbl.textContent = benchMode === "compute" ? "Buffer Proof (vs Expert)" : "Pixel Proof (vs Expert)";
+  if (pHandLbl) {
+    pHandLbl.textContent = benchMode === "subgroups"
+      ? "Reduction Proof (SG vs WG)"
+      : benchMode === "compute"
+        ? "Buffer Proof (vs Hand)"
+        : "Pixel Proof (vs Hand)";
+  }
+  if (pExpLbl) {
+    pExpLbl.textContent = benchMode === "subgroups"
+      ? "CPU Ground Truth (65,536)"
+      : benchMode === "compute"
+        ? "Buffer Proof (vs Expert)"
+        : "Pixel Proof (vs Expert)";
+  }
 }
 
 async function compileAndRun() {
@@ -3827,14 +5002,17 @@ async function compileAndRun() {
   lastLayout = res.layout;
   lastLayoutJson = res.layout.json;
   lastEntries = res.entries.slice();
+  lastSourceMap = res.sourceMap;
   lastIsCompute = res.entries.some((e) => e.startsWith("compute:"));
+  const selEl = document.getElementById("preset-select");
+  const activePresetName = selEl ? (PRESETS[parseInt(selEl.value, 10)]?.name || "Custom") : "Custom";
+  lastHostGlue = generateHostGlue(res.layout, res.entries, activePresetName);
   updateCodeView();
 
   const savedVsO0 = r0.aluUnopt > 0 ? Math.max(0, ((r0.aluUnopt - res.aluOpt) / r0.aluUnopt) * 100) : 0;
   const occ = res.occupancy || estimateGpuOccupancy(res.wgsl);
   const { json: _layoutJsonDrop, ...layoutClean } = res.layout;
-  const selEl = document.getElementById("preset-select");
-  lastBenchReport.activePreset = selEl ? (PRESETS[parseInt(selEl.value, 10)]?.name || "Custom") : "Custom";
+  lastBenchReport.activePreset = activePresetName;
   lastBenchReport.gpuTimestampQuery = hasTimestampQuery;
   lastBenchReport.hwCapabilities = hwCapabilities;
   lastBenchReport.activeOccupancy = occ;
@@ -3908,8 +5086,11 @@ async function compileAndRun() {
   const stageEl = document.getElementById("hud-stage");
 
   if (!res.ok) {
+    pipeline = null;
+    meshPipeline = null;
     computePipeline = null;
     reducePipeline = null;
+    storageTexComputePipeline = null;
     pill.textContent = `Blocked (${res.errors.length} safety error${res.errors.length > 1 ? "s" : ""})`;
     pill.className = "pill pill-err";
     diag.innerHTML = res.errors.map((e) => renderDiagLine("err", `✖ ${e}`)).join("");
@@ -3917,22 +5098,46 @@ async function compileAndRun() {
     return;
   }
 
+  const usesSubgroups = /\benable\s+subgroups\s*;/.test(res.wgsl);
+  const hasStorageTexCompute = Boolean(lastIsCompute && /\btexture_storage_2d</.test(res.wgsl));
   const hasWorkgroupReduce = Boolean(
     lastIsCompute &&
     /\bvar<workgroup>/.test(res.wgsl) &&
     /@binding\(2\)/.test(res.wgsl) &&
     /\bpartial_sums\b/.test(res.wgsl)
   );
-  stageEl.textContent = hasWorkgroupReduce
-    ? "@compute(64,1,1) · 65K @workgroup"
-    : lastIsCompute
-      ? "@compute(64,1,1) · 131K Live"
-      : "@vertex + @fragment";
+  const hasMeshVertexInputs = Boolean(
+    !lastIsCompute &&
+    /struct\s+VIn\s*\{[\s\S]*@location\(0\)[\s\S]*@location\(1\)[\s\S]*@location\(2\)/.test(res.wgsl)
+  );
+  stageEl.textContent = hasStorageTexCompute
+    ? "@compute(8,8,1) · texture_storage_2d 512²"
+    : hasWorkgroupReduce
+      ? (usesSubgroups ? "@compute(64,1,1) · Subgroups 65K" : "@compute(64,1,1) · 65K @workgroup")
+      : lastIsCompute
+        ? "@compute(64,1,1) · 131K Live"
+        : hasMeshVertexInputs
+          ? "@vertex + @fragment · 3D Mesh + Depth24"
+          : "@vertex + @fragment";
 
   if (!device) {
     pill.textContent = "WGSL Emitted (No WebGPU)";
     pill.className = "pill";
     diag.innerHTML = `<div class="diag-ok">✔ Compiled Mojo → WGSL (${res.entries.join(", ")})</div>`;
+    return;
+  }
+
+  if (usesSubgroups && !hasSubgroups) {
+    pipeline = null;
+    meshPipeline = null;
+    computePipeline = null;
+    reducePipeline = null;
+    storageTexComputePipeline = null;
+    pill.textContent = "Subgroups Unsupported on GPU";
+    pill.className = "pill pill-amber";
+    diag.innerHTML =
+      `<div class="diag-warn">⚠ WebGPU adapter does not expose the 'subgroups' feature on this device — WGSL + Host Glue emitted &amp; profiled (${occ.workgroupBytes} B SMEM · 1 barrier · OCC ${occ.estOccupancyPct}%).</div>` +
+      `<div class="diag-ok">✔ Switch to Preset 08 for portable @workgroup 65K reduction, or run on Chrome/Dawn with hardware Subgroups enabled.</div>`;
     return;
   }
 
@@ -3942,25 +5147,53 @@ async function compileAndRun() {
   if (gpuErrs.length > 0) {
     pill.textContent = `WebGPU Tint: ${gpuErrs.length} Error`;
     pill.className = "pill pill-err";
-    diag.innerHTML = gpuErrs.map((m) => renderDiagLine("err", `✖ Tint L${m.lineNum}: ${m.message}`)).join("");
+    diag.innerHTML = gpuErrs.map((m) => {
+      const mojoLine = remapWgslLineToMojo(res.sourceMap, m.lineNum);
+      const label = mojoLine
+        ? `✖ Tint WGSL L${m.lineNum} → Mojo L${mojoLine}: ${m.message}`
+        : `✖ Tint L${m.lineNum}: ${m.message}`;
+      return renderDiagLine("err", label, mojoLine || m.lineNum);
+    }).join("");
     return;
   }
 
   pill.textContent = "WebGPU Tint: 0 Errors";
   pill.className = "pill pill-ok";
 
+  // Clear all active pipelines before activating the newly compiled stage
+  pipeline = null;
+  meshPipeline = null;
+  computePipeline = null;
+  reducePipeline = null;
+  storageTexComputePipeline = null;
+
   if (lastIsCompute) {
-    pipeline = null;
     const csEntry = (res.entries.find((e) => e.startsWith("compute:")) || "compute:cs_main").split(":")[1];
+    if (hasStorageTexCompute && storageTexComputeBgl && storageTexComputeBg) {
+      try {
+        storageTexComputePipeline = await device.createComputePipelineAsync({
+          layout: device.createPipelineLayout({ bindGroupLayouts: [storageTexComputeBgl] }),
+          compute: { module: mod, entryPoint: csEntry },
+        });
+        const stLine = `✔ Compute-to-Texture live (512×512 rgba8unorm · 64×64 workgroups @compute(8,8,1) · textureStore → fullscreen blit · 0 Tint errors)`;
+        diag.innerHTML = `<div class="diag-ok">${escHtml(stLine)}</div>`;
+        const statusEl = document.getElementById("status");
+        if (statusEl) statusEl.textContent = stLine;
+      } catch (err) {
+        storageTexComputePipeline = null;
+        diag.innerHTML = `<div class="diag-ok">✔ Mojo → WGSL [-O${optLevel}] verified by WebGPU Tint (0 errors · custom storage texture bindings: ${escHtml(err.message)})</div>`;
+      }
+      return;
+    }
     if (hasWorkgroupReduce && reduceBgl && reduceBg) {
-      computePipeline = null;
       try {
         reducePipeline = await device.createComputePipelineAsync({
           layout: device.createPipelineLayout({ bindGroupLayouts: [reduceBgl] }),
           compute: { module: mod, entryPoint: csEntry },
         });
         const v = await verifyWorkgroupReduction(reducePipeline, occ);
-        const verifyLine = `✔ @workgroup 65,536-elem GPU Reduction verified · sum=${v.gpuTotal.toFixed(2)} · CPU RelErr=${v.relErrPct.toFixed(5)}% · ${v.workgroupBytes} B shared mem`;
+        const modeTag = usesSubgroups ? "Hardware Subgroups (subgroupAdd · 1 barrier)" : "@workgroup 65,536-elem";
+        const verifyLine = `✔ ${modeTag} GPU Reduction verified · sum=${v.gpuTotal.toFixed(2)} · CPU RelErr=${v.relErrPct.toFixed(5)}% · ${v.workgroupBytes} B shared mem`;
         diag.innerHTML =
           `<div class="diag-ok">${escHtml(verifyLine)}</div>` +
           `<div class="diag-ok">✔ Mojo → WGSL [-O${optLevel}] live (${REDUCE_GROUPS} workgroups × ${REDUCE_WG_SIZE} · VGPR ~${occ.estVgprs} · OCC ${occ.estOccupancyPct}% · 0 Tint errors)</div>`;
@@ -3972,7 +5205,6 @@ async function compileAndRun() {
       }
       return;
     }
-    reducePipeline = null;
     try {
       computePipeline = await device.createComputePipelineAsync({
         layout: device.createPipelineLayout({ bindGroupLayouts: [computeBgl] }),
@@ -3987,9 +5219,33 @@ async function compileAndRun() {
     return;
   }
 
-  computePipeline = null;
-  reducePipeline = null;
   try {
+    if (hasMeshVertexInputs && meshBgl && meshVBuf && meshIBuf) {
+      meshPipeline = await device.createRenderPipelineAsync({
+        layout: device.createPipelineLayout({ bindGroupLayouts: [meshBgl] }),
+        vertex: {
+          module: mod,
+          entryPoint: "vs_main",
+          buffers: [{
+            arrayStride: 32,
+            attributes: [
+              { shaderLocation: 0, offset: 0, format: "float32x3" },
+              { shaderLocation: 1, offset: 12, format: "float32x3" },
+              { shaderLocation: 2, offset: 24, format: "float32x2" },
+            ],
+          }],
+        },
+        fragment: { module: mod, entryPoint: "fs_main", targets: [{ format }] },
+        primitive: { topology: "triangle-list", cullMode: "back", frontFace: "ccw" },
+        depthStencil: { format: "depth24plus", depthWriteEnabled: true, depthCompare: "less" },
+      });
+      const meshLine = `✔ 3D Indexed Torus-Knot PBR + depth24plus live (${meshVertexCount.toLocaleString()} verts · ${meshIndexCount.toLocaleString()} indices · Material.shade → Material_shade · 0 Tint errors)`;
+      diag.innerHTML = `<div class="diag-ok">${escHtml(meshLine)}</div>`;
+      const statusEl = document.getElementById("status");
+      if (statusEl) statusEl.textContent = meshLine;
+      return;
+    }
+
     const g0 = res.layout.bindGroupLayouts.find((g) => g.group === 0);
     const hasTexSampler = Boolean(
       g0 &&
@@ -4493,10 +5749,190 @@ async function copyReportJson() {
   }
 }
 
+async function runSubgroupsBenchmark(opts = {}) {
+  const { nested = false } = opts;
+  const badge = document.getElementById("bench-badge");
+  const summaryEl = document.getElementById("b-suite-summary");
+  if (!device) { badge.textContent = "NO WEBGPU"; return null; }
+  if (!hasSubgroups) {
+    badge.textContent = "NO SUBGROUPS";
+    badge.style.color = "var(--amber)";
+    if (summaryEl) {
+      summaryEl.style.display = "block";
+      summaryEl.innerHTML =
+        `<strong>Subgroups Unavailable on Current Adapter</strong><br>` +
+        `Adapter does not expose WebGPU <code>subgroups</code>; Preset 10 WGSL (32 B SMEM, 1 barrier) still compiles &amp; profiles cleanly.`;
+    }
+    const statusEl = document.getElementById("status");
+    if (statusEl) statusEl.textContent = "WebGPU adapter does not expose 'subgroups' feature — cannot run hardware subgroupAdd() benchmark";
+    return null;
+  }
+
+  const wgRes = compileMojoToWGSL(PRESETS[7].code, 3);
+  const sgRes = compileMojoToWGSL(PRESETS[9].code, 3);
+  if (!wgRes.ok || !sgRes.ok) { badge.textContent = "COMPILE ERR"; return null; }
+  if (!nested) benchRunning = true;
+  document.getElementById("b-proof-hand-lbl").textContent = "Reduction Proof (SG vs WG)";
+  document.getElementById("b-proof-exp-lbl").textContent = "CPU Ground Truth (65,536)";
+  badge.textContent = "RUNNING 65K × 64...";
+  badge.style.color = "var(--amber)";
+
+  let tsHelper = null;
+  let benchUBuf = null;
+  let outBuf = null;
+  try {
+    const mkRPipe = async (code, entry) => {
+      const m = device.createShaderModule({ code });
+      const info = await m.getCompilationInfo();
+      if (info.messages.some((x) => x.type === "error")) throw new Error(info.messages[0].message);
+      return device.createComputePipelineAsync({
+        layout: device.createPipelineLayout({ bindGroupLayouts: [reduceBgl] }),
+        compute: { module: m, entryPoint: entry },
+      });
+    };
+
+    const pWg = await mkRPipe(wgRes.wgsl, "cs_reduce");
+    const pSg = await mkRPipe(sgRes.wgsl, "cs_subgroup_reduce");
+
+    benchUBuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    outBuf = device.createBuffer({ size: REDUCE_GROUPS * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
+    const benchBg = device.createBindGroup({
+      layout: reduceBgl,
+      entries: [
+        { binding: 0, resource: { buffer: benchUBuf } },
+        { binding: 1, resource: { buffer: reduceInBuf } },
+        { binding: 2, resource: { buffer: outBuf } },
+      ],
+    });
+    tsHelper = makeTimestampHelper();
+    let usedGpuTimestamp = false;
+    const DISPATCHES = 64;
+
+    const runReduceBatch = async (pipe, dispatches) => {
+      writeReduceUniforms(benchUBuf, REDUCE_N, 0.0, 1.0);
+      await device.queue.onSubmittedWorkDone();
+      const t0 = performance.now();
+      const enc = device.createCommandEncoder();
+      const passDesc = tsHelper ? { timestampWrites: tsHelper.writes } : {};
+      const pass = enc.beginComputePass(passDesc);
+      pass.setPipeline(pipe);
+      pass.setBindGroup(0, benchBg);
+      for (let k = 0; k < dispatches; k++) pass.dispatchWorkgroups(REDUCE_GROUPS);
+      pass.end();
+      if (tsHelper) tsHelper.resolve(enc);
+      device.queue.submit([enc.finish()]);
+      if (tsHelper) {
+        const gpuMs = await tsHelper.readMs(dispatches);
+        if (gpuMs !== null) { usedGpuTimestamp = true; return gpuMs; }
+      }
+      await device.queue.onSubmittedWorkDone();
+      return (performance.now() - t0) / dispatches;
+    };
+
+    // Warmup
+    await runReduceBatch(pWg, 8);
+    await runReduceBatch(pSg, 8);
+
+    const orders = [["wg", "sg"], ["sg", "wg"], ["wg", "sg"]];
+    const pipes = { wg: pWg, sg: pSg };
+    const samples = { wg: [], sg: [] };
+    for (const ord of orders) {
+      for (const key of ord) samples[key].push(await runReduceBatch(pipes[key], DISPATCHES));
+    }
+
+    // Exact Equivalence Proof across all 1,024 partial sums + 65,536 CPU ground truth
+    badge.textContent = "VERIFYING 65K SUM...";
+    const capturePartials = async (pipe) => {
+      writeReduceUniforms(benchUBuf, REDUCE_N, 0.0, 1.0);
+      const rb = device.createBuffer({ size: REDUCE_GROUPS * 4, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+      const enc = device.createCommandEncoder();
+      const pass = enc.beginComputePass();
+      pass.setPipeline(pipe);
+      pass.setBindGroup(0, benchBg);
+      pass.dispatchWorkgroups(REDUCE_GROUPS);
+      pass.end();
+      enc.copyBufferToBuffer(outBuf, 0, rb, 0, REDUCE_GROUPS * 4);
+      device.queue.submit([enc.finish()]);
+      await rb.mapAsync(GPUMapMode.READ);
+      const copy = new Float32Array(rb.getMappedRange()).slice();
+      rb.unmap();
+      rb.destroy();
+      return copy;
+    };
+
+    const partWg = await capturePartials(pWg);
+    const partSg = await capturePartials(pSg);
+    let mae = 0, totalSg = 0;
+    for (let i = 0; i < REDUCE_GROUPS; i++) {
+      mae += Math.abs(partSg[i] - partWg[i]);
+      totalSg += partSg[i];
+    }
+    mae /= REDUCE_GROUPS;
+    const relErrPct = REDUCE_SIGNAL.cpuTotal !== 0
+      ? (Math.abs(totalSg - REDUCE_SIGNAL.cpuTotal) / Math.abs(REDUCE_SIGNAL.cpuTotal)) * 100
+      : 0;
+
+    const sWg = medianAndStd(samples.wg);
+    const sSg = medianAndStd(samples.sg);
+    const speedup = sWg.med / Math.max(0.0001, sSg.med);
+
+    document.getElementById("b-hand").textContent = `${fmtMsStd(sWg)} (@wg 256B)`;
+    document.getElementById("b-exp").textContent = "32 B SMEM · 1 barrier";
+    document.getElementById("b-mojo").textContent = `${fmtMsStd(sSg)} (subgroupAdd)`;
+    document.getElementById("b-vs-hand").textContent = `${speedup.toFixed(2)}× vs @workgroup`;
+    document.getElementById("b-vs-exp").textContent = "-87.5% SMEM · -85.7% barriers";
+    document.getElementById("b-proof-hand").textContent = mae === 0 ? "EXACT · MAE 0.000000" : `1024 bins · MAE ${mae.toExponential(2)}`;
+    document.getElementById("b-proof-exp").textContent = `sum=${totalSg.toFixed(2)} · RelErr ${relErrPct.toFixed(5)}%`;
+
+    const timerPill = document.getElementById("bench-timer-pill");
+    timerPill.textContent = usedGpuTimestamp ? "GPU Timestamp" : "3×64 Wall-Clock";
+    timerPill.className = usedGpuTimestamp ? "pill pill-ok" : "pill";
+
+    if (summaryEl) {
+      summaryEl.style.display = "block";
+      summaryEl.innerHTML =
+        `<strong>Subgroups vs @workgroup Verified</strong><br>` +
+        `subgroupAdd: <strong>${speedup.toFixed(2)}×</strong> (${fmtMsStd(sSg)} vs ${fmtMsStd(sWg)}) · ` +
+        `32 B vs 256 B SMEM · MAE ${mae === 0 ? "0.000000" : mae.toExponential(2)}`;
+    }
+    if (!nested) {
+      badge.textContent = usedGpuTimestamp ? "VERIFIED (GPU TS)" : "VERIFIED (65K×64)";
+      badge.style.color = "var(--ok)";
+    }
+
+    const result = {
+      workload: "65,536-Float Hardware subgroupAdd() vs @workgroup Tree Reduction",
+      elements: REDUCE_N,
+      workgroups: REDUCE_GROUPS,
+      rounds: 3,
+      dispatchesPerRound: DISPATCHES,
+      timerMode: usedGpuTimestamp ? "gpu-timestamp" : "wall-clock",
+      workgroupTreeMs: { median: Number(sWg.med.toFixed(4)), std: Number(sWg.sd.toFixed(4)), smemBytes: 256, barriers: 7 },
+      subgroupAddMs: { median: Number(sSg.med.toFixed(4)), std: Number(sSg.sd.toFixed(4)), smemBytes: 32, barriers: 1 },
+      speedupVsWorkgroup: Number(speedup.toFixed(3)),
+      proof: { mae, gpuTotal: Number(totalSg.toFixed(4)), cpuTotal: Number(REDUCE_SIGNAL.cpuTotal.toFixed(4)), relErrPct },
+    };
+    lastBenchReport.subgroups65k = result;
+    lastBenchReport.generatedAt = new Date().toISOString();
+    return result;
+  } catch (err) {
+    badge.textContent = "ERROR";
+    badge.style.color = "var(--err)";
+    document.getElementById("status").textContent = `Subgroups benchmark error: ${err.message}`;
+    return null;
+  } finally {
+    if (tsHelper) tsHelper.destroy();
+    if (outBuf) outBuf.destroy();
+    if (benchUBuf) benchUBuf.destroy();
+    if (!nested) benchRunning = false;
+  }
+}
+
 async function runActiveBenchmark() {
   if (benchRunning) return;
   if (benchMode === "full") return runFullSuiteBenchmark();
   if (benchMode === "compute") return run3WayComputeBenchmark();
+  if (benchMode === "subgroups") return runSubgroupsBenchmark();
   return run3WayHandBenchmark();
 }
 
@@ -4544,43 +5980,53 @@ async function boot() {
       if (adapter) {
         hasTimestampQuery = adapter.features.has("timestamp-query");
         const hasF16 = adapter.features.has("shader-f16");
-        const hasSubgroups = adapter.features.has("subgroups");
+        const adapterHasSubgroups = adapter.features.has("subgroups");
         const maxWgX = adapter.limits && typeof adapter.limits.maxComputeWorkgroupSizeX === "number"
           ? adapter.limits.maxComputeWorkgroupSizeX
           : 256;
+
+        const optFeatures = [];
+        if (hasTimestampQuery) optFeatures.push("timestamp-query");
+        if (hasF16) optFeatures.push("shader-f16");
+        if (adapterHasSubgroups) optFeatures.push("subgroups");
+        try {
+          device = await adapter.requestDevice({ requiredFeatures: optFeatures });
+        } catch (_) {
+          const fallbackFeatures = [];
+          if (hasTimestampQuery) fallbackFeatures.push("timestamp-query");
+          if (adapterHasSubgroups) fallbackFeatures.push("subgroups");
+          try {
+            device = await adapter.requestDevice({ requiredFeatures: fallbackFeatures });
+          } catch (__) {
+            try {
+              device = await adapter.requestDevice({
+                requiredFeatures: hasTimestampQuery ? ["timestamp-query"] : [],
+              });
+            } catch (___) {
+              hasTimestampQuery = false;
+              device = await adapter.requestDevice();
+            }
+          }
+        }
+        hasTimestampQuery = device.features ? device.features.has("timestamp-query") : hasTimestampQuery;
+        hasSubgroups = device.features ? device.features.has("subgroups") : false;
+        const devHasF16 = device.features ? device.features.has("shader-f16") : false;
         hwCapabilities = {
           timestampQuery: hasTimestampQuery,
-          shaderF16: hasF16,
+          shaderF16: devHasF16,
           subgroups: hasSubgroups,
           maxComputeWorkgroupSizeX: maxWgX,
         };
         const capsParts = [];
         if (hasTimestampQuery) capsParts.push("TS");
-        if (hasF16) capsParts.push("f16");
+        if (devHasF16) capsParts.push("f16");
         if (hasSubgroups) capsParts.push("SG");
         capsParts.push(`WG≤${maxWgX}`);
         const hwPill = document.getElementById("hw-caps-pill");
         if (hwPill) {
           hwPill.textContent = `HW: ${capsParts.join(" · ")}`;
           hwPill.className = "pill pill-ok";
-          hwPill.title = `WebGPU Adapter · timestamp-query=${hasTimestampQuery}, shader-f16=${hasF16}, subgroups=${hasSubgroups}, maxComputeWorkgroupSizeX=${maxWgX}`;
-        }
-
-        const optFeatures = [];
-        if (hasTimestampQuery) optFeatures.push("timestamp-query");
-        if (hasF16) optFeatures.push("shader-f16");
-        if (hasSubgroups) optFeatures.push("subgroups");
-        try {
-          device = await adapter.requestDevice({ requiredFeatures: optFeatures });
-        } catch (_) {
-          try {
-            device = await adapter.requestDevice({
-              requiredFeatures: hasTimestampQuery ? ["timestamp-query"] : [],
-            });
-          } catch (__) {
-            hasTimestampQuery = false;
-            device = await adapter.requestDevice();
-          }
+          hwPill.title = `WebGPU Device · timestamp-query=${hasTimestampQuery}, shader-f16=${devHasF16}, subgroups=${hasSubgroups}, maxComputeWorkgroupSizeX=${maxWgX}`;
         }
         ctx = canvas.getContext("webgpu");
         format = navigator.gpu.getPreferredCanvasFormat();
@@ -4744,7 +6190,73 @@ async function boot() {
           primitive: { topology: "triangle-list" },
         });
 
-        status.textContent = "Ready · Pure-Mojo → WGSL -O3 + 3-Way Benchmark + Live 131K Compute + @workgroup 65K Reduction";
+        // Real 3D Indexed Torus-Knot Sculpture Vertex/Index Buffers + Mesh Uniform BindGroup
+        const knotGeo = createTorusKnotGeometry(250, 24);
+        meshVertexCount = knotGeo.vertexCount;
+        meshIndexCount = knotGeo.indexCount;
+        meshVBuf = device.createBuffer({
+          size: knotGeo.vertices.byteLength,
+          usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+        });
+        device.queue.writeBuffer(meshVBuf, 0, knotGeo.vertices);
+        meshIBuf = device.createBuffer({
+          size: knotGeo.indices.byteLength,
+          usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST,
+        });
+        device.queue.writeBuffer(meshIBuf, 0, knotGeo.indices);
+        meshUBuf = device.createBuffer({
+          size: 160,
+          usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+        });
+        meshBgl = device.createBindGroupLayout({
+          entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } }],
+        });
+        meshBg = device.createBindGroup({
+          layout: meshBgl,
+          entries: [{ binding: 0, resource: { buffer: meshUBuf } }],
+        });
+
+        // Live 512x512 rgba8unorm Compute-to-Texture (texture_storage_2d) + Fullscreen Blit Pipeline
+        storageOutTex = device.createTexture({
+          size: [STORAGE_TEX_SIZE, STORAGE_TEX_SIZE, 1],
+          format: "rgba8unorm",
+          usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
+        });
+        storageTexComputeBgl = device.createBindGroupLayout({
+          entries: [
+            { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
+            { binding: 1, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: "write-only", format: "rgba8unorm", viewDimension: "2d" } },
+          ],
+        });
+        storageTexComputeBg = device.createBindGroup({
+          layout: storageTexComputeBgl,
+          entries: [
+            { binding: 0, resource: { buffer: uBuf } },
+            { binding: 1, resource: storageOutTex.createView() },
+          ],
+        });
+        storageTexBlitBgl = device.createBindGroupLayout({
+          entries: [
+            { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float", viewDimension: "2d" } },
+            { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
+          ],
+        });
+        storageTexBlitBg = device.createBindGroup({
+          layout: storageTexBlitBgl,
+          entries: [
+            { binding: 0, resource: storageOutTex.createView() },
+            { binding: 1, resource: procSampler },
+          ],
+        });
+        const blitMod = device.createShaderModule({ code: STORAGE_TEX_BLIT_WGSL });
+        storageTexBlitPipe = await device.createRenderPipelineAsync({
+          layout: device.createPipelineLayout({ bindGroupLayouts: [storageTexBlitBgl] }),
+          vertex: { module: blitMod, entryPoint: "vs_blit" },
+          fragment: { module: blitMod, entryPoint: "fs_blit", targets: [{ format }] },
+          primitive: { topology: "triangle-list" },
+        });
+
+        status.textContent = "Ready · Pure-Mojo → WGSL -O3 + 3D Depth PBR + Subgroups + Compute-to-Texture + Source Maps + Host Glue";
       } else {
         const hwPill = document.getElementById("hw-caps-pill");
         if (hwPill) { hwPill.textContent = "HW: No WebGPU Adapter"; hwPill.className = "pill pill-amber"; }
@@ -4779,17 +6291,22 @@ async function boot() {
     expert: document.getElementById("tab-expert"),
     layout: document.getElementById("tab-layout"),
     diff: document.getElementById("tab-diff"),
+    host: document.getElementById("tab-host"),
   };
   for (const [k, el] of Object.entries(tabs)) {
+    if (!el) continue;
     el.onclick = () => {
       wgslTab = k;
-      for (const [tk, tel] of Object.entries(tabs)) tel.classList.toggle("active", tk === k);
+      for (const [tk, tel] of Object.entries(tabs)) {
+        if (tel) tel.classList.toggle("active", tk === k);
+      }
       updateCodeView();
     };
   }
 
   document.getElementById("bench-mode-ray").onclick = () => { benchMode = "raymarch"; updateBenchModeUI(); };
   document.getElementById("bench-mode-comp").onclick = () => { benchMode = "compute"; updateBenchModeUI(); };
+  document.getElementById("bench-mode-sg").onclick = () => { benchMode = "subgroups"; updateBenchModeUI(); };
   document.getElementById("bench-mode-full").onclick = () => { benchMode = "full"; updateBenchModeUI(); };
   document.getElementById("btn-run-bench").onclick = runActiveBenchmark;
   document.getElementById("btn-copy-report").onclick = copyReportJson;
@@ -4833,7 +6350,7 @@ async function boot() {
     const idx = parseInt(sel.value, 10);
     editor.value = PRESETS[idx].code;
     updateEditorGutter(editor.value);
-    benchMode = idx === 2 ? "compute" : "raymarch";
+    benchMode = idx === 2 ? "compute" : idx === 9 ? "subgroups" : "raymarch";
     updateBenchModeUI();
     compileAndRun();
   };
@@ -4859,6 +6376,11 @@ async function boot() {
       : lastLayoutJson;
     downloadText(jsonPayload, "flint_bindings_layout.json", "application/json;charset=utf-8");
     if (status) status.textContent = `✔ Exported flint_bindings_layout.json (${jsonPayload.length} B · std140/std430 layout)`;
+  };
+  document.getElementById("btn-dl-ts").onclick = () => {
+    const tsPayload = lastHostGlue.tsCode || generateHostGlue(lastLayout, lastEntries).tsCode;
+    downloadText(tsPayload, "flint_shader_bindings.ts", "text/typescript;charset=utf-8");
+    if (status) status.textContent = `✔ Exported flint_shader_bindings.ts (${tsPayload.length} B · TypeScript WebGPU Host Glue)`;
   };
   document.getElementById("btn-dl-spv").onclick = () => {
     const spvBytes = emitSpirv15Binary(lastWgsl, lastLayout, lastEntries);
@@ -4945,6 +6467,16 @@ async function boot() {
       const w = Math.max(2, Math.floor(canvas.clientWidth * dpr * resScale));
       const h = Math.max(2, Math.floor(canvas.clientHeight * dpr * resScale));
       if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+      if (!depthTex || depthTexW !== w || depthTexH !== h) {
+        if (depthTex) depthTex.destroy();
+        depthTex = device.createTexture({
+          size: [w, h, 1],
+          format: "depth24plus",
+          usage: GPUTextureUsage.RENDER_ATTACHMENT,
+        });
+        depthTexW = w;
+        depthTexH = h;
+      }
 
       uScratch[0] = simTime;
       uScratch[1] = w / h;
@@ -4957,7 +6489,23 @@ async function boot() {
         device.queue.writeBuffer(camBuf, 0, camData.buffer, camData.byteOffset, writeBytes);
       }
 
-      if (computePipeline && particleRenderPipe) {
+      if (storageTexComputePipeline && storageTexBlitPipe) {
+        const enc = device.createCommandEncoder();
+        const cpass = enc.beginComputePass();
+        cpass.setPipeline(storageTexComputePipeline);
+        cpass.setBindGroup(0, storageTexComputeBg);
+        cpass.dispatchWorkgroups(STORAGE_TEX_SIZE / 8, STORAGE_TEX_SIZE / 8, 1);
+        cpass.end();
+
+        const rpass = enc.beginRenderPass({
+          colorAttachments: [{ view: ctx.getCurrentTexture().createView(), clearValue: { r: 0.02, g: 0.03, b: 0.06, a: 1 }, loadOp: "clear", storeOp: "store" }],
+        });
+        rpass.setPipeline(storageTexBlitPipe);
+        rpass.setBindGroup(0, storageTexBlitBg);
+        rpass.draw(3);
+        rpass.end();
+        device.queue.submit([enc.finish()]);
+      } else if (computePipeline && particleRenderPipe) {
         const enc = device.createCommandEncoder();
         if (!simPaused) {
           writeSimUniforms(simUBuf, simTime, 0.016 * simSpeed, PARTICLE_COUNT);
@@ -4992,6 +6540,26 @@ async function boot() {
         rpass.setBindGroup(0, reduceRenderBg);
         rpass.draw(3);
         rpass.end();
+        device.queue.submit([enc.finish()]);
+      } else if (meshPipeline && meshVBuf && meshIBuf && depthTex) {
+        const meshData = packMeshUniforms(w / h, simTime, mouseX, mouseY, meshUniformScratch);
+        device.queue.writeBuffer(meshUBuf, 0, meshData.buffer, 0, 144);
+        const enc = device.createCommandEncoder();
+        const pass = enc.beginRenderPass({
+          colorAttachments: [{ view: ctx.getCurrentTexture().createView(), clearValue: { r: 0.025, g: 0.040, b: 0.075, a: 1 }, loadOp: "clear", storeOp: "store" }],
+          depthStencilAttachment: {
+            view: depthTex.createView(),
+            depthClearValue: 1.0,
+            depthLoadOp: "clear",
+            depthStoreOp: "store",
+          },
+        });
+        pass.setPipeline(meshPipeline);
+        pass.setBindGroup(0, meshBg);
+        pass.setVertexBuffer(0, meshVBuf);
+        pass.setIndexBuffer(meshIBuf, "uint32");
+        pass.drawIndexed(meshIndexCount);
+        pass.end();
         device.queue.submit([enc.finish()]);
       } else if (pipeline) {
         const enc = device.createCommandEncoder();

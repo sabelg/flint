@@ -36,10 +36,26 @@ Tests:
       matrix with `.spv` magic readback verification.
   16. Round 10 Safety Corpus: Negative safety gate (`List[`, `Dict[`, `UnsafePointer`,
       direct recursion, non-uniform `workgroup_barrier()`) and empty/comment-only edge resilience.
+  17. Full-Body SPIR-V 1.5 lowering & validation across all 4 presets (`spirv_full_body`,
+      `spirv_body_ops >= 50`, `spirv_glsl_ext_ops >= 40` on `raymarch`, `spirv_cfg_blocks >= 10`
+      on `raymarch` & `workgroup_reduce`, 0 validation errors).
+  18. Typed AST + Struct Methods (`Material.shade` -> `Material_shade`) + Generic `comptime`
+      Monomorphization (`scale_sum[4]` -> `scale_sum_4`) + Nested Structs + Source Map JSON round-trip.
+  19. Typed Host Bindings (`.ts` + `.mojo`) via `mojo_host_bindings` for Preset 01 & 48B `CameraParams`
+      (`writeCameraParams`, `pack_camera_params`, exact float offsets `0, 4, 8, 10`).
+  20. Gap 4 WebGPU Features: 3D Indexed Mesh (`@location(0..2)` + `Mat4` + `Material.shade`),
+      Hardware Subgroups (`enable subgroups;`, `subgroupAdd`, `32 B` SMEM), and
+      `texture_storage_2d<rgba8unorm, write>` (`textureStore` + `Vec2I`).
 """
 
 from std.testing import assert_equal, assert_true
 from flint.platform.os import read_bytes
+from flint.render.mojo_host_bindings import (
+    generate_mojo_host_bindings,
+    generate_ts_host_bindings,
+    write_host_binding_files,
+)
+from flint.render.mojo_shader_ast import build_source_map, map_wgsl_line_to_mojo
 from flint.render.mojo_shader_bundle import (
     verify_wgsl_spirv_cross_target_parity,
     write_shader_bundle_files,
@@ -1166,6 +1182,383 @@ def cs_main(
     )
 
 
+def test_17_full_body_spirv_1_5_all_4_presets() raises:
+    var names = List[String]()
+    names.append("raymarch")
+    names.append("compute")
+    names.append("texture_pbr")
+    names.append("workgroup_reduce")
+
+    var srcs = List[String]()
+    srcs.append(sample_mojo_pbr_raymarch_shader())
+    srcs.append(sample_mojo_compute_particle_shader())
+    srcs.append(sample_mojo_texture_pbr_shader())
+    srcs.append(sample_mojo_workgroup_reduce_shader())
+
+    var total_body_ops = 0
+    var total_glsl_ops = 0
+    var total_cfg_blocks = 0
+
+    for i in range(4):
+        var name = names[i]
+        var r = compile_mojo_shader_to_wgsl(srcs[i], 3)
+        assert_true(r.ok)
+        assert_equal(len(r.errors), 0)
+
+        var p = verify_wgsl_spirv_cross_target_parity(
+            r.entry_points,
+            r.uniforms_emitted,
+            r.ok,
+            r.primary_uniform_bytes,
+            r.uses_texture_sampler,
+            r.uses_workgroup_mem,
+            r.wgsl,
+        )
+        assert_true(p.spirv_ok)
+        assert_true(p.spirv_valid)
+        assert_true(p.parity_ok)
+        assert_true(p.spirv_full_body)
+        assert_equal(p.spirv_error.byte_length(), 0)
+        assert_true(p.spirv_body_ops >= 50)
+        assert_true(len(p.primary_spirv_words) >= 5)
+        assert_equal(p.primary_spirv_words[0], UInt32(0x07230203))
+
+        if name == "raymarch":
+            assert_true(p.spirv_glsl_ext_ops >= 40)
+            assert_true(p.spirv_cfg_blocks >= 10)
+        elif name == "workgroup_reduce":
+            assert_true(p.spirv_cfg_blocks >= 10)
+            assert_true(p.spirv_has_workgroup_mem)
+        elif name == "texture_pbr":
+            assert_true(p.spirv_has_image_sampler)
+
+        total_body_ops += p.spirv_body_ops
+        total_glsl_ops += p.spirv_glsl_ext_ops
+        total_cfg_blocks += p.spirv_cfg_blocks
+
+    print(
+        "[PASS] Test 17 Full-Body SPIR-V 1.5 All 4 Presets | full_body=True total_body_ops=",
+        total_body_ops,
+        "total_glsl_ops=", total_glsl_ops,
+        "total_cfg_blocks=", total_cfg_blocks,
+        "validation_errors=0",
+    )
+
+
+def test_18_typed_ast_methods_generics_nested_structs_and_source_map() raises:
+    var src = String(
+"""struct LightData:
+    dir: Vec3
+    intensity: Float32
+
+struct SceneUniforms:
+    light: LightData
+    exposure: Float32
+    pad0: Float32
+    pad1: Float32
+    pad2: Float32
+
+@uniform(0, 0)
+var scene: SceneUniforms
+
+struct Material:
+    albedo: Vec3
+    roughness: Float32
+
+    def shade(self, n: Vec3, l: Vec3) -> Vec3:
+        var ndl = max(dot(n, l), 0.0)
+        var diff = self.albedo * (0.2 + 0.8 * ndl)
+        return diff * (1.0 - self.roughness * 0.25)
+
+def scale_sum[N: Int](x: Float32) -> Float32:
+    var acc: Float32 = 0.0
+    for i in range(N):
+        acc += x * Float32(i + 1) * 0.1
+    return acc
+
+@fragment
+def fs_main(uv: Vec2 @location(0)) -> Vec4 @location(0):
+    var n = normalize(Vec3(uv.x, uv.y, 1.0))
+    var mat = Material(Vec3(0.25, 0.65, 0.92), 0.35)
+    var lit = mat.shade(n, normalize(scene.light.dir)) * scene.light.intensity
+    var boost = scale_sum[4](uv.x)
+    var col = lit * scene.exposure + Vec3(boost, boost * 0.5, 0.0)
+    return Vec4(col, 1.0)
+"""
+    )
+    var r = compile_mojo_shader_to_wgsl(src, 3)
+    assert_true(r.ok)
+    assert_equal(len(r.errors), 0)
+    assert_true(r.methods_lowered >= 1)
+    assert_true(r.generics_monomorphized >= 1)
+    assert_true(r.nested_structs_found >= 1)
+    assert_true("fn Material_shade(" in r.wgsl)
+    assert_true("Material_shade(mat," in r.wgsl)
+    assert_true("fn scale_sum_4(" in r.wgsl)
+    assert_true("scale_sum_4(" in r.wgsl)
+    assert_true("i < 4i;" in r.wgsl)
+
+    # Verify source_map_json and Mojo <-> WGSL line mapping round-trip
+    assert_true('"version": 1' in r.source_map_json)
+    assert_true('"mappings": [' in r.source_map_json)
+    assert_true('"wgsl_line":' in r.source_map_json)
+    assert_true('"mojo_line":' in r.source_map_json)
+    var smap = build_source_map(src, r.wgsl)
+    assert_true(len(smap) >= 10)
+    var fs_wgsl_line = 1
+    var wb = r.wgsl.as_bytes()
+    var fs_pos = r.wgsl.find("fn fs_main(").or_else(-1)
+    assert_true(fs_pos >= 0)
+    for k in range(fs_pos):
+        if wb[k] == UInt8(10):
+            fs_wgsl_line += 1
+    var mapped_mojo = map_wgsl_line_to_mojo(smap, fs_wgsl_line)
+    assert_true(mapped_mojo > 0)
+    print(
+        "[PASS] Test 18 Typed AST + Methods + Generics + Nested Structs + SourceMap | methods=",
+        r.methods_lowered,
+        "generics=", r.generics_monomorphized,
+        "nested=", r.nested_structs_found,
+        "smap_entries=", len(smap),
+        "fs_main_wgsl_line=", fs_wgsl_line, "->mojo_line=", mapped_mojo,
+    )
+
+
+def test_19_typed_host_bindings_ts_and_mojo() raises:
+    # Part A: Preset 01 Raymarcher (16 B Uniforms)
+    var r1 = compile_mojo_shader_to_wgsl(sample_mojo_pbr_raymarch_shader(), 3)
+    assert_true(r1.ok)
+    var ts1 = generate_ts_host_bindings(r1.bind_group_json, "RaymarchShader")
+    var mj1 = generate_mojo_host_bindings(r1.bind_group_json, "raymarch_shader")
+    assert_true("export const UNIFORMS_BYTE_SIZE = 16;" in ts1)
+    assert_true("export function writeUniforms(" in ts1)
+    assert_true("out[0] = data.time;" in ts1)
+    assert_true("out[3] = data.mouse_y;" in ts1)
+    assert_true("RAYMARCH_SHADER_BIND_GROUP_LAYOUT_ENTRIES" in ts1)
+    assert_true("comptime UNIFORMS_BYTE_SIZE: Int = 16" in mj1)
+    assert_true("def pack_uniforms(" in mj1)
+    assert_true("_out_buf[0] = time" in mj1)
+    assert_true("_out_buf[3] = mouse_y" in mj1)
+    assert_true("comptime BINDING_U_GROUP: Int = 0" in mj1)
+    assert_true("comptime BINDING_U_SLOT: Int = 0" in mj1)
+
+    # Part B: 48 B CameraParams with exact std140 float offsets 0, 4, 8, 10
+    var cam_src = String(
+"""struct CameraParams:
+    exposure: Float32
+    sun_dir: Vec3
+    tint_rg: Vec2
+    bias: Float32
+
+@uniform(0, 0)
+var cam: CameraParams
+
+@fragment
+def fs_main(uv: Vec2 @location(0)) -> Vec4 @location(0):
+    var n = normalize(Vec3(uv.x, uv.y, 1.0))
+    var l = max(dot(n, normalize(cam.sun_dir)), 0.0) * cam.exposure + cam.bias
+    return Vec4(l * cam.tint_rg.x, l * cam.tint_rg.y, l, 1.0)
+"""
+    )
+    var rc = compile_mojo_shader_to_wgsl(cam_src, 3)
+    assert_true(rc.ok)
+    assert_equal(rc.primary_uniform_bytes, 48)
+    var ts_c = generate_ts_host_bindings(rc.bind_group_json, "CameraShader")
+    var mj_c = generate_mojo_host_bindings(rc.bind_group_json, "camera_shader")
+
+    assert_true("export const CAMERA_PARAMS_BYTE_SIZE = 48;" in ts_c)
+    assert_true("export const CAMERA_PARAMS_FLOAT_COUNT = 12;" in ts_c)
+    assert_true("export interface CameraParamsData {" in ts_c)
+    assert_true("export function writeCameraParams(" in ts_c)
+    assert_true("out[0] = data.exposure;" in ts_c)
+    assert_true("out[4] = data.sun_dir[0];" in ts_c)
+    assert_true("out[8] = data.tint_rg[0];" in ts_c)
+    assert_true("out[10] = data.bias;" in ts_c)
+
+    assert_true("comptime CAMERA_PARAMS_BYTE_SIZE: Int = 48" in mj_c)
+    assert_true("comptime CAMERA_PARAMS_FLOAT_COUNT: Int = 12" in mj_c)
+    assert_true("def pack_camera_params(" in mj_c)
+    assert_true("_out_buf[0] = exposure" in mj_c)
+    assert_true("_out_buf[4] = sun_dir[0]" in mj_c)
+    assert_true("_out_buf[8] = tint_rg[0]" in mj_c)
+    assert_true("_out_buf[10] = bias" in mj_c)
+
+    var ts_path = String("/tmp/flint_test19_cam.ts")
+    var mj_path = String("/tmp/flint_test19_cam.mojo")
+    var wr = write_host_binding_files(ts_path, mj_path, ts_c, mj_c)
+    assert_true(wr[0])
+    assert_true(wr[1])
+    assert_equal(len(read_bytes(ts_path)), ts_c.byte_length())
+    assert_equal(len(read_bytes(mj_path)), mj_c.byte_length())
+    print(
+        "[PASS] Test 19 Typed Host Bindings (.ts + .mojo) | preset01_ok=True cam48_offsets=0,4,8,10 ts_bytes=",
+        ts_c.byte_length(), "mojo_bytes=", mj_c.byte_length(),
+    )
+
+
+def test_20_mesh_3d_subgroups_and_storage_texture() raises:
+    # Part A: 3D Indexed Mesh (@location(0..2) + Mat4 + struct Material method)
+    var mesh_src = String(
+"""struct MeshUniforms:
+    mvp: Mat4
+    model: Mat4
+    cam_pos: Vec3
+    time: Float32
+
+@uniform(0, 0)
+var u: MeshUniforms
+
+struct VIn:
+    pos: Vec3 @location(0)
+    normal: Vec3 @location(1)
+    uv: Vec2 @location(2)
+
+struct VOut:
+    pos: Vec4 @builtin(position)
+    world_pos: Vec3 @location(0)
+    world_norm: Vec3 @location(1)
+    uv: Vec2 @location(2)
+
+struct Material:
+    albedo: Vec3
+    roughness: Float32
+    metallic: Float32
+    ao: Float32
+
+    def shade(self, n: Vec3, v: Vec3, l: Vec3) -> Vec3:
+        var h = normalize(l + v)
+        var ndl = clamp(dot(n, l), 0.0, 1.0)
+        var ndh = clamp(dot(n, h), 0.0, 1.0)
+        var spec = pow(ndh, 32.0) * (1.0 - self.roughness)
+        return self.albedo * (0.15 * self.ao + 0.85 * ndl) + Vec3(1.0, 0.95, 0.9) * spec * (0.2 + 0.8 * self.metallic)
+
+@vertex
+def vs_main(inp: VIn) -> VOut:
+    var out: VOut
+    var wp = u.model * Vec4(inp.pos, 1.0)
+    var wn = u.model * Vec4(inp.normal, 0.0)
+    out.pos = u.mvp * Vec4(inp.pos, 1.0)
+    out.world_pos = wp.xyz
+    out.world_norm = normalize(wn.xyz)
+    out.uv = inp.uv
+    return out
+
+@fragment
+def fs_main(inp: VOut) -> Vec4 @location(0):
+    var n = normalize(inp.world_norm)
+    var v = normalize(u.cam_pos - inp.world_pos)
+    var mat = Material(Vec3(0.2, 0.65, 0.95), 0.25, 0.8, 0.9)
+    var l = normalize(Vec3(0.6, 0.8, 0.7))
+    var col = mat.shade(n, v, l)
+    return Vec4(col, 1.0)
+"""
+    )
+    var rm = compile_mojo_shader_to_wgsl(mesh_src, 3)
+    assert_true(rm.ok)
+    assert_equal(len(rm.errors), 0)
+    assert_equal(rm.methods_lowered, 1)
+    assert_equal(rm.primary_uniform_bytes, 144)  # 64 + 64 + 12 + 4 = 144 B
+    assert_true("fn Material_shade(" in rm.wgsl)
+    assert_true("@location(0) pos: vec3<f32>," in rm.wgsl)
+    assert_true("@location(1) normal: vec3<f32>," in rm.wgsl)
+    assert_true("@location(2) uv: vec2<f32>," in rm.wgsl)
+    assert_true("mvp: mat4x4<f32>," in rm.wgsl)
+
+    # Part B: Hardware Subgroups Wave Reduction (enable subgroups;, subgroupAdd, 32 B SMEM)
+    var sg_src = String(
+"""comptime MAX_SUBGROUPS: Int = 8
+
+struct ReduceUniforms:
+    count: UInt32
+    time: Float32
+    scale: Float32
+    pad: UInt32
+
+@uniform(0, 0)
+var u: ReduceUniforms
+
+@storage(0, 1, read)
+var input_data: Array[Float32]
+
+@storage(0, 2, read_write)
+var partial_sums: Array[Float32]
+
+@workgroup
+var sg_partials: Array[Float32, MAX_SUBGROUPS]
+
+@compute(64, 1, 1)
+def cs_subgroup_reduce(
+    gid: UVec3 @builtin(global_invocation_id),
+    lid: UVec3 @builtin(local_invocation_id),
+    wgid: UVec3 @builtin(workgroup_id),
+    sg_inv: UInt32 @builtin(subgroup_invocation_id),
+    sg_size: UInt32 @builtin(subgroup_size),
+):
+    var val: Float32 = 0.0
+    if gid.x < u.count:
+        val = input_data[gid.x] * u.scale
+    var wave_sum = subgroup_add(val)
+    var sg_id = lid.x / sg_size
+    var num_sgs = min((64u + sg_size - 1u) / sg_size, 8u)
+    if sg_inv == 0u and sg_id < 8u:
+        sg_partials[sg_id] = wave_sum
+    workgroup_barrier()
+    var lane_val: Float32 = 0.0
+    if lid.x < num_sgs:
+        lane_val = sg_partials[lid.x]
+    var wg_total = subgroup_add(lane_val)
+    if lid.x == 0u:
+        partial_sums[wgid.x] = wg_total
+"""
+    )
+    var rsg = compile_mojo_shader_to_wgsl(sg_src, 3)
+    assert_true(rsg.ok)
+    assert_equal(len(rsg.errors), 0)
+    assert_true("enable subgroups;" in rsg.wgsl)
+    assert_true("subgroupAdd(" in rsg.wgsl)
+    assert_true("@builtin(subgroup_invocation_id) sg_inv: u32" in rsg.wgsl)
+    assert_true("@builtin(subgroup_size) sg_size: u32" in rsg.wgsl)
+    assert_true("var<workgroup> sg_partials: array<f32, 8>;" in rsg.wgsl)
+    assert_equal(rsg.workgroup_bytes, 32)
+    assert_true(rsg.uses_workgroup_mem)
+
+    # Part C: Compute-to-Texture (texture_storage_2d<rgba8unorm, write> + textureStore + Vec2I)
+    var stex_src = String(
+"""struct TexUniforms:
+    time: Float32
+    aspect: Float32
+    mouse_x: Float32
+    mouse_y: Float32
+
+@uniform(0, 0)
+var u: TexUniforms
+
+@storage_texture(0, 1, rgba8unorm, write)
+var out_tex: TextureStorage2D
+
+@compute(8, 8, 1)
+def cs_caustics(gid: UVec3 @builtin(global_invocation_id)):
+    if gid.x >= 512u or gid.y >= 512u:
+        return
+    var uv = Vec2(Float32(gid.x) / 512.0, Float32(gid.y) / 512.0)
+    var c = 0.5 + 0.5 * sin(uv.x * 6.28318 + u.time)
+    texture_store(out_tex, Vec2I(Int32(gid.x), Int32(gid.y)), Vec4(c, uv.y, 0.5, 1.0))
+"""
+    )
+    var rst = compile_mojo_shader_to_wgsl(stex_src, 3)
+    assert_true(rst.ok)
+    assert_equal(len(rst.errors), 0)
+    assert_true("@group(0) @binding(1) var out_tex: texture_storage_2d<rgba8unorm, write>;" in rst.wgsl)
+    assert_true("textureStore(out_tex, vec2<i32>(" in rst.wgsl)
+    assert_true('"space": "storage_texture"' in rst.bind_group_json)
+    assert_true('"type": "texture_storage_2d<rgba8unorm, write>"' in rst.bind_group_json)
+
+    print(
+        "[PASS] Test 20 3D Mesh + Subgroups + Storage Texture | mesh_ubo=", rm.primary_uniform_bytes,
+        "B method=Material_shade | sg_smem=", rsg.workgroup_bytes, "B | storage_tex=rgba8unorm/write",
+    )
+
+
 def main() raises:
     print("=== Flint Pure-Mojo -> WGSL Optimizing Shader Compiler Verification ===")
     test_1_mojo_pbr_raymarch_o0_vs_o3()
@@ -1184,4 +1577,8 @@ def main() raises:
     test_14_nested_loops_shadowing_and_ssa_safety()
     test_15_full_4_preset_cross_target_wgsl_spirv_matrix()
     test_16_negative_safety_corpus_and_edge_resilience()
-    print("=== ALL 16 PURE-MOJO -> WGSL & SPIR-V PARITY TESTS PASSED (ZERO WARNINGS) ===")
+    test_17_full_body_spirv_1_5_all_4_presets()
+    test_18_typed_ast_methods_generics_nested_structs_and_source_map()
+    test_19_typed_host_bindings_ts_and_mojo()
+    test_20_mesh_3d_subgroups_and_storage_texture()
+    print("=== ALL 20 PURE-MOJO -> WGSL & SPIR-V PARITY TESTS PASSED (ZERO WARNINGS) ===")

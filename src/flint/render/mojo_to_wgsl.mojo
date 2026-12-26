@@ -25,6 +25,11 @@ Includes a multi-pass `-O3` Pure-Mojo WGSL Optimizer (`opt_level = 3`, vs `-O0` 
 """
 
 from std.collections import List
+from flint.render.mojo_shader_ast import (
+    build_source_map,
+    format_source_map_json,
+    parse_and_typecheck_mojo_shader,
+)
 from flint.render.shader_transpile import validate_wgsl_source
 
 
@@ -112,6 +117,10 @@ struct MojoWgslCompileResult(Copyable, Movable):
     var est_occupancy_pct: Float64
     var uses_texture_sampler: Bool
     var uses_workgroup_mem: Bool
+    var methods_lowered: Int
+    var generics_monomorphized: Int
+    var nested_structs_found: Int
+    var source_map_json: String
     var ok: Bool
 
     def __init__(out self):
@@ -146,6 +155,10 @@ struct MojoWgslCompileResult(Copyable, Movable):
         self.est_occupancy_pct = 100.0
         self.uses_texture_sampler = False
         self.uses_workgroup_mem = False
+        self.methods_lowered = 0
+        self.generics_monomorphized = 0
+        self.nested_structs_found = 0
+        self.source_map_json = String("[]")
         self.ok = False
 
     def __init__(out self, *, copy: Self):
@@ -180,6 +193,10 @@ struct MojoWgslCompileResult(Copyable, Movable):
         self.est_occupancy_pct = copy.est_occupancy_pct
         self.uses_texture_sampler = copy.uses_texture_sampler
         self.uses_workgroup_mem = copy.uses_workgroup_mem
+        self.methods_lowered = copy.methods_lowered
+        self.generics_monomorphized = copy.generics_monomorphized
+        self.nested_structs_found = copy.nested_structs_found
+        self.source_map_json = copy.source_map_json
         self.ok = copy.ok
 
 
@@ -389,6 +406,8 @@ def _map_mojo_type_with_ct(t_in: String, ct_num_names: List[String], ct_num_raw:
         return String("texture_2d<u32>")
     if t == "TextureDepth2D":
         return String("texture_depth_2d")
+    if t == "TextureStorage2D":
+        return String("texture_storage_2d<rgba8unorm, write>")
     if t == "Sampler":
         return String("sampler")
     if t == "Vec2" or t == "SIMD[DType.float32, 2]":
@@ -397,18 +416,20 @@ def _map_mojo_type_with_ct(t_in: String, ct_num_names: List[String], ct_num_raw:
         return String("vec3<f32>")
     if t == "Vec4" or t == "SIMD[DType.float32, 4]":
         return String("vec4<f32>")
-    if t == "IVec2":
+    if t == "IVec2" or t == "Vec2I":
         return String("vec2<i32>")
-    if t == "IVec3":
+    if t == "IVec3" or t == "Vec3I":
         return String("vec3<i32>")
-    if t == "IVec4":
+    if t == "IVec4" or t == "Vec4I":
         return String("vec4<i32>")
-    if t == "UVec2":
+    if t == "UVec2" or t == "Vec2U":
         return String("vec2<u32>")
-    if t == "UVec3":
+    if t == "UVec3" or t == "Vec3U":
         return String("vec3<u32>")
-    if t == "UVec4":
+    if t == "UVec4" or t == "Vec4U":
         return String("vec4<u32>")
+    if t == "Mat2":
+        return String("mat2x2<f32>")
     if t == "Mat3":
         return String("mat3x3<f32>")
     if t == "Mat4":
@@ -476,18 +497,20 @@ def _rewrite_expr_identifiers(expr: String) -> String:
                 out += "vec3<f32>"
             elif tok == "Vec4":
                 out += "vec4<f32>"
-            elif tok == "IVec2":
+            elif tok == "IVec2" or tok == "Vec2I":
                 out += "vec2<i32>"
-            elif tok == "IVec3":
+            elif tok == "IVec3" or tok == "Vec3I":
                 out += "vec3<i32>"
-            elif tok == "IVec4":
+            elif tok == "IVec4" or tok == "Vec4I":
                 out += "vec4<i32>"
-            elif tok == "UVec2":
+            elif tok == "UVec2" or tok == "Vec2U":
                 out += "vec2<u32>"
-            elif tok == "UVec3":
+            elif tok == "UVec3" or tok == "Vec3U":
                 out += "vec3<u32>"
-            elif tok == "UVec4":
+            elif tok == "UVec4" or tok == "Vec4U":
                 out += "vec4<u32>"
+            elif tok == "Mat2":
+                out += "mat2x2<f32>"
             elif tok == "Mat3":
                 out += "mat3x3<f32>"
             elif tok == "Mat4":
@@ -524,6 +547,8 @@ def _rewrite_expr_identifiers(expr: String) -> String:
                 out += "subgroupMax"
             elif tok == "subgroup_broadcast":
                 out += "subgroupBroadcast"
+            elif tok == "subgroup_ballot":
+                out += "subgroupBallot"
             elif tok == "texture_sample":
                 out += "textureSample"
             elif tok == "texture_sample_level":
@@ -583,6 +608,19 @@ def _parse_binding_decorator(dec: String) -> Tuple[String, String, String]:
     var bnd = parts[1] if len(parts) > 1 else String("0")
     var acc = parts[2] if len(parts) > 2 else String("read")
     return (grp, bnd, acc)
+
+
+def _parse_storage_texture_decorator(dec: String) -> Tuple[String, String, String, String]:
+    var lp = dec.find("(").or_else(-1)
+    var rp = dec.find(")").or_else(-1)
+    if lp < 0 or rp <= lp:
+        return (String("0"), String("0"), String("rgba8unorm"), String("write"))
+    var parts = _split_top_level(_slice_bytes(dec, lp + 1, rp), UInt8(44))
+    var grp = parts[0] if len(parts) > 0 else String("0")
+    var bnd = parts[1] if len(parts) > 1 else String("0")
+    var fmt = parts[2] if len(parts) > 2 else String("rgba8unorm")
+    var acc = parts[3] if len(parts) > 3 else String("write")
+    return (grp, bnd, fmt, acc)
 
 
 def _format_fn_param(param: String) -> String:
@@ -3856,8 +3894,21 @@ def compile_mojo_shader_to_wgsl(mojo_src: String, opt_level: Int = 3) -> MojoWgs
     """Compile Pure-Mojo 1.3 GPU shader code directly into spec-compliant WGSL (`opt_level`: 0=naive, 3=optimized)."""
     var res = MojoWgslCompileResult()
     res.opt_level = opt_level
-    var raw_lines = _split_lines(mojo_src)
-    res.lines_in = len(raw_lines)
+
+    # Typed AST frontend: detect nested structs, hoist struct methods, and monomorphize comptime generics
+    var ast_mod = parse_and_typecheck_mojo_shader(mojo_src)
+    res.methods_lowered = ast_mod.methods_lowered
+    res.generics_monomorphized = ast_mod.generics_monomorphized
+    res.nested_structs_found = ast_mod.nested_structs_found
+
+    res.lines_in = len(_split_lines(mojo_src))
+    var compile_src = mojo_src
+    if (
+        (ast_mod.methods_lowered > 0 or ast_mod.generics_monomorphized > 0)
+        and ast_mod.lowered_mojo.byte_length() > 0
+    ):
+        compile_src = ast_mod.lowered_mojo
+    var raw_lines = _split_lines(compile_src)
 
     # Pillar 3: Join parenthesized multi-line statements before compiling
     var joined_pair = _join_multiline_statements(raw_lines)
@@ -3897,6 +3948,7 @@ def compile_mojo_shader_to_wgsl(mojo_src: String, opt_level: Int = 3) -> MojoWgs
     var pending_group = String("0")
     var pending_binding = String("0")
     var pending_access = String("read")
+    var pending_tex_fmt = String("rgba8unorm")
 
     # Compile-time boolean & numeric symbol tables for `comptime` folding & dead-branch pruning
     var ct_names = List[String]()
@@ -3993,6 +4045,10 @@ def compile_mojo_shader_to_wgsl(mojo_src: String, opt_level: Int = 3) -> MojoWgs
                 var bd = _parse_binding_decorator(trimmed)
                 pending_binding_kind = String("uniform")
                 pending_group = bd[0]; pending_binding = bd[1]
+            elif trimmed.startswith("@storage_texture"):
+                var st = _parse_storage_texture_decorator(trimmed)
+                pending_binding_kind = String("storage_texture")
+                pending_group = st[0]; pending_binding = st[1]; pending_tex_fmt = st[2]; pending_access = st[3]
             elif trimmed.startswith("@storage"):
                 var bd = _parse_binding_decorator(trimmed)
                 pending_binding_kind = String("storage")
@@ -4049,6 +4105,11 @@ def compile_mojo_shader_to_wgsl(mojo_src: String, opt_level: Int = 3) -> MojoWgs
                     out += "@group(" + pending_group + ") @binding(" + pending_binding + ") var<uniform> " + vname + ": " + wg_ty + ";\n\n"
                     res.uniforms_emitted += 1
                     bind_resources.append(_BindResource(pending_group, pending_binding, vname, String("uniform"), wg_ty))
+                elif pending_binding_kind == "storage_texture":
+                    var st_ty = String("texture_storage_2d<") + pending_tex_fmt + ", " + pending_access + ">"
+                    out += "@group(" + pending_group + ") @binding(" + pending_binding + ") var " + vname + ": " + st_ty + ";\n\n"
+                    res.uniforms_emitted += 1
+                    bind_resources.append(_BindResource(pending_group, pending_binding, vname, String("storage_texture"), st_ty))
                 elif pending_binding_kind == "storage":
                     out += "@group(" + pending_group + ") @binding(" + pending_binding + ") var<storage, " + pending_access + "> " + vname + ": " + wg_ty + ";\n\n"
                     res.storage_emitted += 1
@@ -4376,6 +4437,9 @@ def compile_mojo_shader_to_wgsl(mojo_src: String, opt_level: Int = 3) -> MojoWgs
         or _contains_ident(out, "subgroupMin")
         or _contains_ident(out, "subgroupMax")
         or _contains_ident(out, "subgroupBroadcast")
+        or _contains_ident(out, "subgroupBallot")
+        or _contains_ident(out, "subgroup_invocation_id")
+        or _contains_ident(out, "subgroup_size")
     ):
         enables += "enable subgroups;\n"
     if enables.byte_length() > 0:
@@ -4453,6 +4517,7 @@ def compile_mojo_shader_to_wgsl(mojo_src: String, opt_level: Int = 3) -> MojoWgs
         res.errors.append("WGSL validator: " + val.error)
 
     res.ok = len(res.errors) == 0 and len(res.entry_points) > 0
+    res.source_map_json = format_source_map_json(build_source_map(mojo_src, res.wgsl))
     return res^
 
 
