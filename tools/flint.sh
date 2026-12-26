@@ -3443,7 +3443,15 @@ cmd_package() {
     fi
 
     local so_name
-    for so_name in libKGENCompilerRTShared.so libMSupportGlobals.so libAsyncRTRuntimeGlobals.so libAsyncRTMojoBindings.so; do
+    # Mojo 1.3 links LLVM support through KGEN and both driver libraries through
+    # the async bindings. Keep these in the runtime allowlist, even for games
+    # that load the async bindings only after startup.
+    local runtime_libs=(
+        libKGENCompilerRTShared.so libMSupportGlobals.so libLLVMSupport.so
+        libAsyncRTRuntimeGlobals.so libAsyncRTMojoBindings.so
+        libMDriver.so libMDriverCompilation.so
+    )
+    for so_name in "${runtime_libs[@]}"; do
         local so_src=""
         if [[ -n "$mojo_lib_dir" && -f "${mojo_lib_dir}/${so_name}" ]]; then
             so_src="${mojo_lib_dir}/${so_name}"

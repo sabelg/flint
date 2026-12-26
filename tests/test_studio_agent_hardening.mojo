@@ -333,6 +333,32 @@ def test_jobs_exit_echild_prune_and_group_cancel() raises:
     _ = runner.poll_all()
     assert_true(len(runner.jobs) <= MAX_FINISHED_JOBS, "finished jobs must be pruned, have " + String(len(runner.jobs)))
 
+    # An older job can finish last. Its diagnostics must occupy one of
+    # the retained slots even if newer jobs have already completed.
+    var history = JobRunner()
+    var slow = history.add_mock_job(JOB_KIND_TASK, "slow")
+    var first = history.add_mock_job(JOB_KIND_TASK, "first")
+    var second = history.add_mock_job(JOB_KIND_TASK, "second")
+    var active = history.add_mock_job(JOB_KIND_TASK, "active")
+    history.jobs[1].feed_mock_output("", finish_exit_code=0, now_sec=1.0)
+    history.jobs[2].feed_mock_output("", finish_exit_code=0, now_sec=2.0)
+    history.jobs[0].feed_mock_output("main.mojo:42:1: error: build failed\n", finish_exit_code=1, now_sec=3.0)
+    history.last_completed_id = slow
+    history.prune_finished(keep=2)
+    assert_equal(len(history.jobs), 3)
+    assert_equal(history.find_index(first), -1)
+    assert_true(history.find_index(second) >= 0 and history.find_index(active) >= 0)
+    var latest = history.latest_diagnostics()
+    assert_equal(len(latest), 1)
+    assert_equal(latest[0].line, 42)
+    assert_true(history.remove(slow))
+    _ = history.add_mock_job(JOB_KIND_TASK, "still running")
+    var active_idx = history.find_index(active)
+    history.jobs[active_idx].feed_mock_output("", finish_exit_code=0, now_sec=4.0)
+    history.prune_finished(keep=2)
+    assert_equal(len(history.jobs), 3)
+    assert_equal(history.active_count(), 1)
+
     # Cancel a shell that ignores SIGTERM and has a grandchild: cancel returns at once, and the
     # whole group is gone after the grace period (SIGKILL), polled, never slept on.
     var a3 = List[String]()

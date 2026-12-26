@@ -541,6 +541,17 @@ test_f28_test_harness_game_package_and_checks() {
         return
     fi
 
+    # The smoke path need not load optional async bindings. Check every shipped
+    # runtime in the relocated bundle without the developer toolchain on PATH.
+    local runtime deps
+    for runtime in "$clean_th"/lib/*.so; do
+        if ! deps="$(run_in_clean_env "$clean_th" env LC_ALL=C LD_LIBRARY_PATH="$clean_th/lib" ldd "$runtime" 2>&1)" ||
+            [[ "$deps" == *"not found"* ]]; then
+            fail_test "t1_m3_f28_test_harness_game_package_and_checks" "unresolved dependencies for ${runtime##*/}: $deps"
+            return
+        fi
+    done
+
     # Verify documented golden-image & input-replay entry points in test_harness_game/run.sh
     local has_golden=0 has_replay=0
     local check_out
