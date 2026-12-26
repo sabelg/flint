@@ -102,6 +102,7 @@ struct MojoWgslCompileResult(Copyable, Movable):
     var fma_fused: Int
     var layout_warnings: List[String]
     var bind_group_json: String
+    var primary_uniform_bytes: Int
     var est_alu_unopt: Int
     var est_alu_opt: Int
     var est_alu_savings_pct: Float64
@@ -129,6 +130,7 @@ struct MojoWgslCompileResult(Copyable, Movable):
         self.fma_fused = 0
         self.layout_warnings = List[String]()
         self.bind_group_json = String('{"bindings": []}')
+        self.primary_uniform_bytes = 16
         self.est_alu_unopt = 0
         self.est_alu_opt = 0
         self.est_alu_savings_pct = 0.0
@@ -156,6 +158,7 @@ struct MojoWgslCompileResult(Copyable, Movable):
         self.fma_fused = copy.fma_fused
         self.layout_warnings = copy.layout_warnings.copy()
         self.bind_group_json = copy.bind_group_json
+        self.primary_uniform_bytes = copy.primary_uniform_bytes
         self.est_alu_unopt = copy.est_alu_unopt
         self.est_alu_opt = copy.est_alu_opt
         self.est_alu_savings_pct = copy.est_alu_savings_pct
@@ -3648,6 +3651,16 @@ def compile_mojo_shader_to_wgsl(mojo_src: String, opt_level: Int = 3) -> MojoWgs
     res.wgsl = out
     res.lines_out = len(_split_lines(out))
     res.bind_group_json = _build_bind_group_json(bind_resources, struct_layouts)
+    var max_uniform_bytes = 0
+    for bi in range(len(bind_resources)):
+        if bind_resources[bi].space == "uniform":
+            for li in range(len(struct_layouts)):
+                if struct_layouts[li].name == bind_resources[bi].wgsl_type:
+                    if struct_layouts[li].size > max_uniform_bytes:
+                        max_uniform_bytes = struct_layouts[li].size
+                    break
+    if max_uniform_bytes > 0:
+        res.primary_uniform_bytes = max_uniform_bytes
     res.est_alu_opt = _estimate_wgsl_alu_ops(out)
     if res.est_alu_unopt > 0:
         res.est_alu_savings_pct = (Float64(res.est_alu_unopt - res.est_alu_opt) / Float64(res.est_alu_unopt)) * 100.0

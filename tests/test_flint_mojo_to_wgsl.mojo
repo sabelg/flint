@@ -20,6 +20,8 @@ Tests:
   10. Round 2 refinements: Pass 8 dead `const` elimination, algebraic identity simplifications
       (`pow(x, 1.0|0.0)`, `x * 1.0`, `1.0 * x`, `x +/- 0.0` with boundary guards), and `std140`
       `"auto_pack"` field reordering JSON suggestions.
+  11. Round 3 refinements: Exact `std140` `primary_uniform_bytes` propagation into SPIR-V 1.5
+      parity verification and `.spv` binary write/readback validation (48-byte `CameraParams`).
 """
 
 from std.testing import assert_equal, assert_true
@@ -27,6 +29,7 @@ from flint.platform.os import read_bytes
 from flint.render.mojo_shader_bundle import (
     verify_wgsl_spirv_cross_target_parity,
     write_shader_bundle_files,
+    write_spirv_binary_file,
 )
 from flint.render.mojo_to_wgsl import (
     compile_mojo_shader_to_wgsl,
@@ -45,6 +48,7 @@ def test_1_mojo_pbr_raymarch_o0_vs_o3() raises:
     assert_equal(len(r3.errors), 0)
     assert_equal(r3.structs_emitted, 2)
     assert_equal(r3.uniforms_emitted, 1)
+    assert_equal(r3.primary_uniform_bytes, 16)
     assert_equal(len(r3.entry_points), 2)
 
     # Verify -O3 optimizations fired cleanly (inline + prune + LICM + CSE + 4-tap tet normal + pruning + DCE + SSA let)
@@ -276,6 +280,7 @@ def fs_main(
     assert_true('"space": "texture"' in rf.bind_group_json)
     assert_true('"space": "sampler"' in rf.bind_group_json)
     assert_true('"struct_size_bytes": 112' in rf.bind_group_json)  # mat4(64) + mat3(48) = 112
+    assert_equal(rf.primary_uniform_bytes, 112)
 
     # Part B: Compute with @workgroup Array[Float32, 64], workgroup_barrier, AtomicU32, atomic_add, subgroup_add/shuffle
     var comp_src = String(
@@ -316,6 +321,7 @@ def cs_main(
     assert_true("atomicAdd(&counters[0u], 1u)" in rc.wgsl)
     assert_true("subgroupAdd(" in rc.wgsl)
     assert_true("subgroupShuffle(" in rc.wgsl)
+    assert_equal(rc.primary_uniform_bytes, 16)  # default when no @uniform struct bindings exist
     print(
         "[PASS] Test 6 Extended WebGPU Features | f16+tex+samp+elif+while=OK | workgroup+atomic+subgroups=OK"
     )
@@ -357,6 +363,7 @@ def fs_main(uv: Vec2 @location(0)) -> Vec4 @location(0):
     assert_true(res.ok)
     assert_equal(len(res.errors), 0)
     assert_equal(res.uniforms_emitted, 3)
+    assert_equal(res.primary_uniform_bytes, 96)  # largest @uniform struct (TrappedUniform = 96B)
 
     # Verify std140 padding trap warnings fired for TrappedUniform (f32->vec3, vec3->vec2, vec2->mat3) & SmallUniform (size 8 % 16 != 0),
     # and did NOT fire for CleanUniform (vec3 + f32 = 16 bytes)!
@@ -634,6 +641,57 @@ def fs_main(uv: Vec2 @location(0)) -> Vec4 @location(0):
     )
 
 
+def test_11_uniform_bytes_propagation_and_spirv_emit() raises:
+    var src = String(
+"""struct CameraParams:
+    exposure: Float32
+    sun_dir: Vec3
+    tint_rg: Vec2
+    bias: Float32
+
+@uniform(0, 0)
+var cam: CameraParams
+
+@fragment
+def fs_main(uv: Vec2 @location(0)) -> Vec4 @location(0):
+    var n = normalize(Vec3(uv.x, uv.y, 1.0))
+    var l = max(dot(n, normalize(cam.sun_dir)), 0.0) * cam.exposure + cam.bias
+    return Vec4(l * cam.tint_rg.x, l * cam.tint_rg.y, l, 1.0)
+"""
+    )
+    var r = compile_mojo_shader_to_wgsl(src, 3)
+    assert_true(r.ok)
+    assert_equal(len(r.errors), 0)
+    assert_equal(r.primary_uniform_bytes, 48)
+    assert_true(len(r.layout_warnings) >= 2)
+    assert_true('"bytes_saved": 16' in r.bind_group_json)
+
+    var p = verify_wgsl_spirv_cross_target_parity(
+        r.entry_points, r.uniforms_emitted, r.ok, r.primary_uniform_bytes
+    )
+    assert_true(p.spirv_valid)
+    assert_true(p.parity_ok)
+    assert_equal(p.spirv_uniform_bytes, 48)
+    assert_true(len(p.primary_spirv_words) >= 5)
+
+    var spv_path = String("/tmp/flint_test11_48b.spv")
+    assert_true(write_spirv_binary_file(spv_path, p.primary_spirv_words))
+    var spv_raw = read_bytes(spv_path)
+    assert_equal(len(spv_raw), 4 * len(p.primary_spirv_words))
+    assert_equal(spv_raw[0], UInt8(0x03))
+    assert_equal(spv_raw[1], UInt8(0x02))
+    assert_equal(spv_raw[2], UInt8(0x23))
+    assert_equal(spv_raw[3], UInt8(0x07))
+    print(
+        "[PASS] Test 11 Uniform Bytes Propagation + SPIR-V Binary Emit | primary_uniform_bytes=",
+        r.primary_uniform_bytes,
+        "layout_warnings=", len(r.layout_warnings),
+        "spirv_uniform_bytes=", p.spirv_uniform_bytes,
+        "spv_words=", len(p.primary_spirv_words),
+        "spv_bytes=", len(spv_raw),
+    )
+
+
 def main() raises:
     print("=== Flint Pure-Mojo -> WGSL Optimizing Shader Compiler Verification ===")
     test_1_mojo_pbr_raymarch_o0_vs_o3()
@@ -646,4 +704,5 @@ def main() raises:
     test_8_spirv_cross_target_parity_and_bundle_io()
     test_9_post_strength_folding_clean_loops_and_fma()
     test_10_dead_consts_identities_and_auto_pack()
-    print("=== ALL 10 PURE-MOJO -> WGSL & SPIR-V PARITY TESTS PASSED (ZERO WARNINGS) ===")
+    test_11_uniform_bytes_propagation_and_spirv_emit()
+    print("=== ALL 11 PURE-MOJO -> WGSL & SPIR-V PARITY TESTS PASSED (ZERO WARNINGS) ===")

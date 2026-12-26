@@ -2163,7 +2163,7 @@ let simUBuf = null, particleBuf = null, computeBgl = null, computeBg = null, com
 let particleRenderBgl = null, particleRenderBg = null, particleRenderPipe = null;
 let optLevel = 3, wgslTab = "mojo", benchMode = "raymarch";
 let lastWgsl = "", lastO0Wgsl = "", lastO3Wgsl = "", lastO0Alu = 0, lastO3Alu = 0;
-let lastLayoutJson = "{}", lastIsCompute = false;
+let lastLayout = null, lastLayoutJson = "{}", lastIsCompute = false;
 let mouseX = 0.5, mouseY = 0.5, benchRunning = false;
 const startTime = typeof performance !== "undefined" ? performance.now() : 0;
 const lastBenchReport = {
@@ -2221,6 +2221,184 @@ function resetLiveParticles() {
   if (device && particleBuf) {
     device.queue.writeBuffer(particleBuf, 0, INITIAL_PARTICLES);
   }
+}
+
+function packCameraParamsBuffer(layout, elapsed, mx) {
+  const camStruct = layout && Array.isArray(layout.structs)
+    ? layout.structs.find((s) => s.name === "CameraParams" && Array.isArray(s.fields))
+    : null;
+  const floatCount = camStruct
+    ? Math.max(16, Math.ceil((camStruct.sizeBytes || 48) / 4))
+    : 16;
+  const data = new Float32Array(floatCount);
+
+  const exposure = 1.15 + 0.18 * Math.sin(elapsed * 0.9);
+  const sunX = Math.cos(elapsed * 0.75) * 0.72;
+  const sunY = 0.45 + 0.25 * Math.sin(elapsed * 0.55);
+  const sunZ = Math.sin(elapsed * 0.75) * 0.72;
+  const tintR = 0.96;
+  const tintG = 0.72 + 0.18 * Math.cos(elapsed * 0.6);
+  const bias = 0.06 + 0.05 * mx;
+
+  if (camStruct) {
+    for (const f of camStruct.fields) {
+      const idx = Math.floor(f.offset / 4);
+      if (idx < 0 || idx >= data.length) continue;
+      if (f.name === "exposure") {
+        data[idx] = exposure;
+      } else if (f.name === "sun_dir" && idx + 2 < data.length) {
+        data[idx] = sunX;
+        data[idx + 1] = sunY;
+        data[idx + 2] = sunZ;
+      } else if (f.name === "tint_rg" && idx + 1 < data.length) {
+        data[idx] = tintR;
+        data[idx + 1] = tintG;
+      } else if (f.name === "bias") {
+        data[idx] = bias;
+      }
+    }
+  } else {
+    data[0] = exposure;
+    data[4] = sunX;
+    data[5] = sunY;
+    data[6] = sunZ;
+    data[8] = tintR;
+    data[9] = tintG;
+    data[10] = bias;
+  }
+  return data;
+}
+
+function autoPackMojoSource(src, layout) {
+  if (!layout || !Array.isArray(layout.structs)) {
+    return { src, packed: [] };
+  }
+  const targets = layout.structs.filter(
+    (s) => s && s.autoPack && s.autoPack.bytesSaved > 0 && Array.isArray(s.autoPack.suggestedOrder) && s.autoPack.suggestedOrder.length > 0
+  );
+  if (targets.length === 0) {
+    return { src, packed: [] };
+  }
+
+  const targetByName = new Map();
+  for (const s of targets) {
+    const order = s.autoPack.suggestedOrder
+      .map((entry) => {
+        const m = String(entry).trim().match(/^([A-Za-z_][A-Za-z0-9_]*)/);
+        return m ? m[1] : "";
+      })
+      .filter(Boolean);
+    if (order.length > 0) {
+      targetByName.set(s.name, { structInfo: s, order });
+    }
+  }
+
+  const hasCRLF = src.includes("\r\n");
+  const lines = src.replace(/\r\n/g, "\n").split("\n");
+  const packed = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const lineNoComment = lines[i].split("#")[0];
+    if (lineNoComment.search(/\S|$/) !== 0) continue;
+    const sm = lineNoComment.trim().match(/^struct\s+([A-Za-z_][A-Za-z0-9_]*)\b[^:]*:$/);
+    if (!sm) continue;
+    const structName = sm[1];
+    const target = targetByName.get(structName);
+    if (!target) continue;
+
+    const fieldLineIndices = [];
+    const fieldLineByName = new Map();
+    const fieldOriginalOrder = [];
+    let j = i + 1;
+    while (j < lines.length) {
+      const raw = lines[j];
+      const noCm = raw.split("#")[0];
+      const trimmed = noCm.trim();
+      if (!trimmed) {
+        j++;
+        continue;
+      }
+      const ind = noCm.search(/\S|$/);
+      if (ind === 0) break;
+      const decl = trimmed.startsWith("var ") ? trimmed.slice(4).trim() : trimmed;
+      const colonIdx = decl.indexOf(":");
+      if (colonIdx > 0) {
+        const fname = decl.slice(0, colonIdx).trim();
+        if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(fname)) {
+          fieldLineIndices.push(j);
+          fieldLineByName.set(fname, raw);
+          fieldOriginalOrder.push(fname);
+        }
+      }
+      j++;
+    }
+
+    if (fieldLineIndices.length === 0) continue;
+
+    const newFieldLines = [];
+    const used = new Set();
+    for (const fname of target.order) {
+      if (fieldLineByName.has(fname) && !used.has(fname)) {
+        newFieldLines.push(fieldLineByName.get(fname));
+        used.add(fname);
+      }
+    }
+    for (const fname of fieldOriginalOrder) {
+      if (!used.has(fname)) {
+        newFieldLines.push(fieldLineByName.get(fname));
+        used.add(fname);
+      }
+    }
+
+    if (newFieldLines.length === fieldLineIndices.length) {
+      let changed = false;
+      for (let k = 0; k < fieldLineIndices.length; k++) {
+        if (lines[fieldLineIndices[k]] !== newFieldLines[k]) {
+          lines[fieldLineIndices[k]] = newFieldLines[k];
+          changed = true;
+        }
+      }
+      if (changed) {
+        packed.push({
+          name: structName,
+          beforeBytes: target.structInfo.sizeBytes,
+          afterBytes: target.structInfo.autoPack.packedSizeBytes,
+          savedBytes: target.structInfo.autoPack.bytesSaved,
+          order: target.order,
+        });
+      }
+    }
+    i = j - 1;
+  }
+
+  return {
+    src: lines.join(hasCRLF ? "\r\n" : "\n"),
+    packed,
+  };
+}
+
+async function applyAutoPackToEditor() {
+  const editor = document.getElementById("mojo-editor");
+  if (!editor || !lastLayout) return false;
+  const result = autoPackMojoSource(editor.value, lastLayout);
+  if (!result.packed.length || result.src === editor.value) return false;
+
+  editor.value = result.src;
+  await compileAndRun();
+
+  const finalStatus = lastLayout ? lastLayout.status : "std140 OK";
+  const summary = result.packed
+    .map((p) => `${p.name}: ${p.beforeBytes} B → ${p.afterBytes} B (saved ${p.savedBytes} B · ${finalStatus})`)
+    .join("; ");
+  const msg = `✔ Auto-packed ${summary}`;
+
+  const statusEl = document.getElementById("status");
+  if (statusEl) statusEl.textContent = msg;
+  const diagEl = document.getElementById("diag-box");
+  if (diagEl) {
+    diagEl.innerHTML = `<div class="diag-ok">${escHtml(msg)}</div>` + diagEl.innerHTML;
+  }
+  return true;
 }
 
 function downloadText(text, filename) {
@@ -2299,6 +2477,7 @@ async function compileAndRun() {
   lastO3Wgsl = r3.wgsl;
   lastO0Alu = r0.aluUnopt;
   lastO3Alu = r3.aluOpt;
+  lastLayout = res.layout;
   lastLayoutJson = res.layout.json;
   lastIsCompute = res.entries.some((e) => e.startsWith("compute:"));
   updateCodeView();
@@ -2332,8 +2511,39 @@ async function compileAndRun() {
   document.getElementById("st-alu").textContent = optLevel >= 2 ? `-${savedVsO0.toFixed(0)}%` : "0% (-O0)";
 
   const stLayout = document.getElementById("st-layout");
-  stLayout.textContent = res.layout.status;
-  stLayout.style.color = res.layout.warningsCount === 0 ? "var(--ok)" : "var(--amber)";
+  const packableStructs = (res.layout.structs || []).filter(
+    (s) => s && s.autoPack && s.autoPack.bytesSaved > 0
+  );
+  const totalSavedBytes = packableStructs.reduce((acc, s) => acc + s.autoPack.bytesSaved, 0);
+
+  if (stLayout) {
+    stLayout.textContent = res.layout.status;
+    stLayout.style.color = res.layout.warningsCount === 0 ? "var(--ok)" : "var(--amber)";
+    const canClickLayout = res.layout.warningsCount > 0 || totalSavedBytes > 0;
+    stLayout.classList.toggle("clickable", canClickLayout);
+    if (totalSavedBytes > 0) {
+      stLayout.title = `Click to auto-pack struct fields (save ${totalSavedBytes} B)`;
+    } else if (res.layout.warningsCount > 0) {
+      stLayout.title = "Click to inspect std140 warnings in Layout JSON";
+    } else {
+      stLayout.title = "std140 layout verified";
+    }
+  }
+
+  const btnAutoPack = document.getElementById("btn-autopack");
+  if (btnAutoPack) {
+    if (totalSavedBytes > 0) {
+      btnAutoPack.style.display = "";
+      btnAutoPack.textContent = `⚡ Auto-Pack (-${totalSavedBytes} B)`;
+      btnAutoPack.title = packableStructs
+        .map((s) => `${s.name}: ${s.sizeBytes} B → ${s.autoPack.packedSizeBytes} B`)
+        .join(" · ");
+    } else {
+      btnAutoPack.style.display = "none";
+      btnAutoPack.textContent = "Auto-Pack";
+      btnAutoPack.title = "";
+    }
+  }
 
   const diag = document.getElementById("diag-box");
   const pill = document.getElementById("tint-pill");
@@ -2922,7 +3132,7 @@ async function boot() {
 
         // Fragment/raymarch uniform & bind groups (1-binding standard + 2-binding CameraParams std140 demo)
         uBuf = device.createBuffer({ size: 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-        camBuf = device.createBuffer({ size: 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+        camBuf = device.createBuffer({ size: 256, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
         bgl = device.createBindGroupLayout({
           entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } }],
         });
@@ -3035,6 +3245,22 @@ async function boot() {
   document.getElementById("bench-mode-full").onclick = () => { benchMode = "full"; updateBenchModeUI(); };
   document.getElementById("btn-run-bench").onclick = runActiveBenchmark;
   document.getElementById("btn-copy-report").onclick = copyReportJson;
+  const btnAutoPack = document.getElementById("btn-autopack");
+  if (btnAutoPack) btnAutoPack.onclick = applyAutoPackToEditor;
+  const stLayoutEl = document.getElementById("st-layout");
+  if (stLayoutEl) {
+    stLayoutEl.onclick = () => {
+      if (!lastLayout) return;
+      const hasPackable = (lastLayout.structs || []).some(
+        (s) => s && s.autoPack && s.autoPack.bytesSaved > 0
+      );
+      if (hasPackable) {
+        applyAutoPackToEditor();
+      } else if (lastLayout.warningsCount > 0 && tabs.layout) {
+        tabs.layout.click();
+      }
+    };
+  }
 
   editor.value = PRESETS[0].code;
   sel.onchange = () => {
@@ -3066,15 +3292,9 @@ async function boot() {
       const elapsed = (now - startTime) * 0.001;
       device.queue.writeBuffer(uBuf, 0, new Float32Array([elapsed, w / h, mouseX, mouseY]));
       if (camBuf) {
-        const camData = new Float32Array(12);
-        camData[0] = 1.15 + 0.18 * Math.sin(elapsed * 0.9);
-        camData[4] = Math.cos(elapsed * 0.75) * 0.72;
-        camData[5] = 0.45 + 0.25 * Math.sin(elapsed * 0.55);
-        camData[6] = Math.sin(elapsed * 0.75) * 0.72;
-        camData[8] = 0.96;
-        camData[9] = 0.72 + 0.18 * Math.cos(elapsed * 0.6);
-        camData[10] = 0.06 + 0.05 * mouseX;
-        device.queue.writeBuffer(camBuf, 0, camData);
+        const camData = packCameraParamsBuffer(lastLayout, elapsed, mouseX);
+        const payload = camData.byteLength <= camBuf.size ? camData : camData.subarray(0, Math.floor(camBuf.size / 4));
+        device.queue.writeBuffer(camBuf, 0, payload);
       }
 
       if (computePipeline && particleRenderPipe) {

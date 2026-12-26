@@ -2590,7 +2590,7 @@ def _cmd_mojo_wgsl(extra_arg: String = "") -> String:
 
     var r = compile_mojo_shader_to_wgsl(src, opt_level)
     var r_comp = compile_mojo_shader_to_wgsl(sample_mojo_compute_particle_shader(), opt_level)
-    var parity = verify_wgsl_spirv_cross_target_parity(r.entry_points, r.uniforms_emitted, r.ok)
+    var parity = verify_wgsl_spirv_cross_target_parity(r.entry_points, r.uniforms_emitted, r.ok, r.primary_uniform_bytes)
     var write_res = write_shader_bundle_files(out_wgsl_path, out_layout_path, r.wgsl, r.bind_group_json)
     var wgsl_written = write_res[0]
     var layout_written = write_res[1]

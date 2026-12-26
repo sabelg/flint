@@ -11,7 +11,7 @@
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
     html, body { height: 100%; background: var(--bg); color: var(--text); font: 12px/1.4 Inter, system-ui, -apple-system, sans-serif; overflow: hidden; }
-    .shell { display: grid; grid-template-columns: 390px 475px 1fr; grid-template-rows: 48px 1fr 26px; height: 100vh; width: 100vw; }
+    .shell { display: grid; grid-template-columns: 390px 490px 1fr; grid-template-rows: 48px 1fr 26px; height: 100vh; width: 100vw; }
     header { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; padding: 0 14px; background: #0a111d; border-bottom: 1px solid var(--border); gap: 8px; }
     .brand { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 13.5px; }
     .dot { width: 9px; height: 9px; border-radius: 50%; background: linear-gradient(135deg, #ff6b2b, #38bdf8); box-shadow: 0 0 10px rgba(255,107,43,0.75); }
@@ -27,6 +27,10 @@
     button.bench-btn { background: linear-gradient(135deg, #0284c7, #0ea5e9); border-color: #38bdf8; color: #fff; }
     .tab-btn { padding: 4px 6px; font-size: 9.5px; background: #111b2e; border-color: #20314b; white-space: nowrap; }
     .tab-btn.active { background: rgba(56,189,248,0.2); border-color: #38bdf8; color: #fff; }
+    .tab-btn.autopack-btn { background: linear-gradient(135deg, rgba(251,191,36,0.22), rgba(245,158,11,0.34)); border-color: rgba(251,191,36,0.7); color: #fde68a; font-weight: 700; }
+    .tab-btn.autopack-btn:hover { background: linear-gradient(135deg, rgba(251,191,36,0.36), rgba(245,158,11,0.5)); border-color: #fbbf24; color: #fff; }
+    .opt-v.clickable { cursor: pointer; text-decoration: underline dotted rgba(251,191,36,0.7); text-underline-offset: 2px; }
+    .opt-v.clickable:hover { filter: brightness(1.18); }
     .pane { background: var(--panel); border-right: 1px solid var(--border); display: flex; flex-direction: column; overflow: hidden; }
     .pane-head { display: flex; align-items: center; justify-content: space-between; padding: 7px 10px; border-bottom: 1px solid var(--border); background: #0f1829; gap: 6px; }
     .pane-title { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.6px; color: var(--muted); }
@@ -112,13 +116,14 @@
     </section>
 
     <section class="pane">
-      <div class="pane-head">
-        <div style="display:flex;gap:3px;">
+      <div class="pane-head" style="flex-wrap:wrap;gap:4px;">
+        <div style="display:flex;gap:3px;align-items:center;flex-wrap:wrap;">
           <button class="tab-btn active" id="tab-mojo">Mojo WGSL</button>
           <button class="tab-btn" id="tab-hand">Hand WGSL</button>
           <button class="tab-btn" id="tab-expert">Expert WGSL</button>
           <button class="tab-btn" id="tab-layout">Layout JSON</button>
           <button class="tab-btn" id="tab-diff">Diff -O0/-O3</button>
+          <button id="btn-autopack" class="tab-btn autopack-btn" style="display:none">Auto-Pack</button>
         </div>
         <span id="compile-ms" style="font-size:10px;color:var(--ok);font-weight:700;white-space:nowrap;">— ms</span>
       </div>
