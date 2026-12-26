@@ -1,0 +1,403 @@
+# Wren, a lamplighter. Metres and degrees. +Y is up, she faces +Z, her left side is +X.
+figure Wren
+param HEAD = 1.14
+
+color skin    #e2a988 rough=0.55
+color blush   #d9826e
+color lip     #b9584f
+color white   #f4efe6 rough=0.18
+color iris    #3f7f78
+color pupil   #14100f
+color glint   #ffffff
+color hair    #7c3a1f rough=0.42
+color brow    #5a2917 rough=0.6
+color coat    #c9922f rough=0.62
+color lining  #8a5f22 rough=0.8
+color scarf   #2c6d70 rough=0.9
+color shirt   #e6dcc8 rough=0.85
+color cloth   #343a4c rough=0.88
+color boot    #4b2c1e rough=0.45
+color sole    #231a16 rough=0.9
+color brass   #c79a4a rough=0.3 metal=1
+color flame   #ffb347 glow=2.6
+color iron    #2a2c30 rough=0.45 metal=0.8
+
+# ---- skeleton: each .L joint also makes its .R twin ----
+joint hips        -          0      0.900  0
+joint spine       hips       0      1.010  0
+joint chest       spine      0      1.160  0
+joint neck        chest      0      1.372 -0.012
+joint head        neck       0      1.440 -0.004
+joint upperarm.L  chest      0.138  1.292 -0.012
+joint forearm.L   upperarm.L 0.250  1.080 -0.018
+joint hand.L      forearm.L  0.340  0.876  0.012
+joint fingers.L   hand.L     0.372  0.790  0.026
+joint thigh.L     hips       0.080  0.870  0
+joint shin.L      thigh.L    0.088  0.480  0.006
+joint foot.L      shin.L     0.094  0.090 -0.012
+joint lantern     hand.R    -0.376  0.752  0.034
+
+# ---- body under the clothes ----
+body Torso color=shirt joints=hips,spine,chest,neck sides=56
+  ring 0.800 0.118 0.080 0.098  0      2.3
+  ring 0.880 0.142 0.092 0.108  0      2.3
+  ring 0.960 0.122 0.086 0.090  0      2.2
+  ring 1.030 0.106 0.082 0.080  0      2.2
+  ring 1.120 0.120 0.094 0.088  0      2.3
+  ring 1.200 0.134 0.102 0.096 -0.004  2.4
+  ring 1.280 0.140 0.084 0.092 -0.010  2.4
+  ring 1.330 0.104 0.062 0.072 -0.014  2.1
+  ring 1.360 0.056 0.050 0.056 -0.014  2
+
+body Neck color=skin joints=neck,head sides=40
+  ring 1.320 0.052 0.046 0.050 -0.012
+  ring 1.370 0.042 0.040 0.044 -0.010
+  ring 1.420 0.040 0.042 0.044 -0.006
+  ring 1.480 0.044 0.048 0.050  0
+
+# ---- head: written around the head joint and sized by HEAD ----
+body Head color=skin at=head scale=HEAD joint=head sides=144 smooth=11 cap=0.2
+  ring  0.004 0.016 0.024 0.034  0.056
+  ring  0.012 0.030 0.036 0.054  0.051
+  ring  0.027 0.045 0.048 0.078  0.045  2.1
+  ring  0.048 0.058 0.061 0.096  0.034  2.1
+  ring  0.075 0.069 0.073 0.106  0.021  2.1
+  ring  0.105 0.0745 0.083 0.106 0.010  2.1
+  ring  0.135 0.075 0.085 0.106  0.004  2.1
+  ring  0.165 0.073 0.079 0.101  0      2.05
+  ring  0.195 0.061 0.065 0.084 -0.002
+  ring  0.215 0.041 0.045 0.058 -0.004
+  ring  0.226 0.018 0.020 0.026 -0.005
+  bumps 0.032 0.106 0.090  0.023,0.015,0.02  -0.0060
+  bump  0     0.098 0.096  0.0075,0.020,0.02  0.0050  0,0,1
+  bump  0     0.080 0.100  0.0080,0.0080,0.02 0.0095  0,0.35,1
+  bumps 0.0085 0.077 0.097 0.006,0.006,0.02   0.0025
+  bumps 0.043 0.076 0.074  0.022,0.020,0.03   0.0040
+  bump  0     0.0560 0.096 0.020,0.0042,0.02  0.0026  0,0,1
+  bump  0     0.0450 0.095 0.017,0.0052,0.02  0.0032  0,0,1
+  bump  0     0.0170 0.088 0.015,0.012,0.02   0.0040  0,-0.2,1
+  paints 0.043 0.076 0.080 0.026,0.018,0.05 blush 0
+  paint 0     0.0530 0.100 0.0235,0.0058,0.04 lip 0.35
+  paint 0     0.0462 0.100 0.0180,0.0062,0.04 lip 0.35
+
+ball Ear.L color=skin at=head scale=HEAD joint=head pos=0.073,0.098,-0.006 size=0.0065,0.025,0.015 turn=8,18,-8 mirror
+  bump 0.006 0.002 0.002 0.004,0.013,0.007 -0.004
+
+ball Eye.L color=white at=head scale=HEAD joint=head pos=0.0320,0.1050,0.0775 size=0.0195,0.0160,0.0145 turn=0,10,0 sides=96 mirror
+  paint 0 0 0.0145 0.0112,0.0124,0.02 iris 0.85
+  paint 0 0 0.0145 0.0058,0.0066,0.02 pupil 0.8
+  paint 0.0038 0.0040 0.0145 0.0027,0.0029,0.02 glint 0.7
+
+# The upper lid is a cap that hugs the eyeball.
+body Lid.L color=skin at=head scale=HEAD joint=head pos=0.0320,0.1050,0.0775 turn=-17,10,0 sides=72 cap=0 mirror
+  ring 0.0064 0.0194 0.0148
+  ring 0.0082 0.0184 0.0140
+  ring 0.0102 0.0169 0.0129
+  ring 0.0124 0.0147 0.0112
+  ring 0.0145 0.0116 0.0088
+  ring 0.0160 0.0082 0.0062
+  ring 0.0170 0.0045 0.0034
+
+tube Lash.L color=brow at=head scale=HEAD joint=head mirror
+  point 0.0133 0.1118 0.0814 0.0006
+  point 0.0174 0.1135 0.0864 0.0012
+  point 0.0258 0.1149 0.0897 0.0017
+  point 0.0368 0.1153 0.0890 0.0020
+  point 0.0459 0.1143 0.0842 0.0021
+  point 0.0503 0.1126 0.0778 0.0018
+  point 0.0508 0.1110 0.0723 0.0009
+
+tube Brow.L color=brow at=head scale=HEAD joint=head mirror
+  point 0.0150 0.1380 0.0905 0.0020 0.0014
+  point 0.0280 0.1425 0.0890 0.0025 0.0016
+  point 0.0410 0.1410 0.0820 0.0021 0.0014
+  point 0.0530 0.1345 0.0710 0.0009 0.0008
+
+tube Mouth color=brow at=head scale=HEAD joint=head sides=10
+  point -0.0215 0.0540 0.0896 0.0005
+  point -0.0120 0.0503 0.0948 0.0009
+  point  0.0000 0.0503 0.0975 0.0010
+  point  0.0120 0.0503 0.0948 0.0009
+  point  0.0215 0.0540 0.0896 0.0005
+
+# ---- hair ----
+body Scalp color=hair at=head scale=HEAD joint=head sides=64
+  ring 0.060 0.066 0.004 0.108 -0.006
+  ring 0.100 0.076 0.010 0.114 -0.006
+  ring 0.150 0.079 0.052 0.112 -0.004
+  ring 0.178 0.074 0.060 0.102 -0.003
+  ring 0.200 0.064 0.070 0.088 -0.003
+  ring 0.219 0.040 0.044 0.056 -0.005
+  ring 0.227 0.014 0.014 0.018 -0.005
+
+hair Bob color=hair at=head scale=HEAD joint=head pos=0,0.135,-0.004 size=0.078,0.100,0.106 fill=4 thick=0.008 taper=0.22 jitter=0.5 width=0.017
+  strand  42,0.097,0.005  52,0.066,0.013  62,0.020,0.017  66,-0.040,0.016  60,-0.092,0.008
+  strand  70,0.097,0.005  74,0.064,0.014  80,0.015,0.019  82,-0.045,0.019  76,-0.104,0.009
+  strand 100,0.097,0.005 102,0.062,0.015 105,0.012,0.021 106,-0.050,0.021 102,-0.110,0.010
+  strand 130,0.097,0.005 130,0.062,0.015 131,0.010,0.022 132,-0.052,0.022 131,-0.112,0.010
+  strand 160,0.097,0.005 158,0.062,0.015 157,0.010,0.022 157,-0.052,0.022 158,-0.112,0.010
+  strand 200,0.097,0.005 202,0.062,0.015 203,0.010,0.022 203,-0.052,0.022 202,-0.112,0.010
+  strand 230,0.097,0.005 230,0.062,0.015 229,0.010,0.022 228,-0.052,0.022 229,-0.112,0.010
+  strand 260,0.097,0.005 258,0.062,0.015 255,0.012,0.021 254,-0.050,0.021 258,-0.110,0.010
+  strand 290,0.097,0.005 286,0.064,0.014 280,0.015,0.019 278,-0.045,0.019 284,-0.104,0.009
+  strand 318,0.097,0.005 308,0.066,0.013 298,0.020,0.017 294,-0.040,0.016 300,-0.092,0.008
+
+hair Fringe color=hair at=head scale=HEAD joint=head pos=0,0.135,-0.004 size=0.078,0.100,0.106 fill=4 thick=0.006 taper=0.38 jitter=0.4 width=0.013
+  strand  40,0.086,0.006  44,0.066,0.017  54,0.030,0.020  64,-0.020,0.016
+  strand  34,0.085,0.006  30,0.066,0.018  34,0.036,0.018  46,0.004,0.012
+  gap
+  strand  33,0.085,0.006  27,0.070,0.018  21,0.046,0.018  17,0.020,0.009
+  strand  31,0.085,0.006  14,0.072,0.019   2,0.046,0.019  -8,0.018,0.010
+  strand  30,0.086,0.007   4,0.074,0.021 -18,0.044,0.021 -34,0.010,0.012
+  strand  32,0.088,0.008  -8,0.078,0.022 -36,0.044,0.022 -54,-0.010,0.014
+  strand  40,0.090,0.008 -24,0.080,0.021 -52,0.040,0.021 -64,-0.030,0.015
+
+# ---- legs and boots ----
+limb Trouser.L color=cloth joints=thigh.L,shin.L,foot.L mirror sides=36
+  ring -0.08 0.076 0.080 0.092
+  ring  0.20 0.074 0.078 0.084
+  ring  0.60 0.062 0.066 0.068
+  ring  1.00 0.052 0.056 0.054
+  ring  1.30 0.052 0.050 0.062
+  ring  1.52 0.050 0.048 0.056
+
+limb Shaft.L color=boot joints=shin.L,foot.L mirror sides=40
+  ring 0.42 0.060 0.058 0.066
+  ring 0.46 0.060 0.058 0.066
+  ring 0.60 0.054 0.052 0.060
+  ring 0.85 0.043 0.044 0.048
+  ring 1.02 0.043 0.050 0.050
+
+body Shoe.L color=boot joint=foot.L pos=0.097,0,0 turn=0,7,0 mirror sides=56
+  ring 0.016 0.041 0.150 0.062 -0.004 2.3
+  ring 0.036 0.043 0.150 0.064 -0.004 2.3
+  ring 0.058 0.041 0.128 0.063 -0.006 2.2
+  ring 0.080 0.039 0.088 0.058 -0.008 2.1
+  ring 0.110 0.040 0.058 0.052 -0.010 2
+
+body Sole.L color=sole joint=foot.L pos=0.097,0,0 turn=0,7,0 mirror sides=56 cap=0
+  ring 0.000 0.043 0.154 0.066 -0.004 2.3
+  ring 0.018 0.045 0.157 0.068 -0.004 2.3
+
+# ---- coat ----
+shell Coat color=coat joints=hips,spine,chest over=Torso gap=0.010 thick=0.007 from=1.2 to=358.8 folds=9 sway=thigh sides=150
+  ring 0.560 0.232 0.196 0.214 -0.004 2.1 0 0.014
+  ring 0.660 0.208 0.176 0.194 -0.004 2.1 0 0.010
+  ring 0.780 0.180 0.146 0.164 -0.002 2.2 0 0.005
+  ring 0.900 0.156 0.116 0.128  0     2.3 0 0.001
+  ring 1.020 0.126 0.102 0.102  0     2.3
+  ring 1.120 0.138 0.112 0.108  0     2.4
+  ring 1.210 0.152 0.118 0.114 -0.004 2.5
+  ring 1.270 0.162 0.102 0.110 -0.010 2.4
+  ring 1.312 0.144 0.086 0.096 -0.014 2.2
+  ring 1.340 0.110 0.070 0.080 -0.014 2.1
+  ring 1.360 0.074 0.062 0.070 -0.014 2
+
+shell Belt color=boot joints=hips,spine over=Torso gap=0.021 thick=0.006 sides=96
+  ring 1.000 0.134 0.110 0.110 0 2.3
+  ring 1.034 0.134 0.110 0.110 0 2.3
+
+body Buckle color=brass joint=spine pos=0,1.017,0.120 cap=0.1 sides=40
+  ring -0.021 0.021 0.005 0.005 0 7
+  ring  0.021 0.021 0.005 0.005 0 7
+
+limb Sleeve.L color=coat joints=upperarm.L,forearm.L,hand.L mirror sides=44 cap=0.5
+  ring -0.05 0.040 0.046 0.048
+  ring  0.10 0.053 0.058 0.060
+  ring  0.50 0.050 0.052 0.054
+  ring  1.00 0.045 0.047 0.049
+  ring  1.45 0.044 0.046 0.046
+  ring  1.80 0.046 0.048 0.048
+
+limb Cuff.L color=lining joints=forearm.L,hand.L mirror sides=44 cap=0.12
+  ring 0.72 0.050 0.052 0.052
+  ring 0.92 0.052 0.054 0.054
+
+ball ButtonA color=brass joint=chest pos=0.012,1.215,0.126 size=0.010,0.010,0.005
+ball ButtonB color=brass joint=chest pos=0.012,1.135,0.121 size=0.010,0.010,0.005
+ball ButtonC color=brass joint=hips  pos=0.012,0.930,0.122 size=0.010,0.010,0.005
+
+tube Placket color=coat joints=hips,spine,chest sway=thigh sides=20 cap=0.2
+  point 0.010 1.325 0.082 0.017 0.004
+  point 0.010 1.210 0.121 0.017 0.004
+  point 0.010 1.120 0.116 0.017 0.004
+  point 0.010 1.020 0.107 0.017 0.004
+  point 0.010 0.900 0.122 0.017 0.004
+  point 0.010 0.780 0.150 0.017 0.004
+  point 0.010 0.660 0.184 0.017 0.004
+  point 0.010 0.568 0.209 0.017 0.004
+
+# ---- scarf ----
+tube ScarfLow color=scarf joint=chest closed sides=26 up=0,1,0
+  point  0.000 1.352  0.078 0.034 0.030
+  point  0.074 1.362  0.034 0.034 0.030
+  point  0.086 1.372 -0.032 0.032 0.030
+  point  0.000 1.376 -0.088 0.032 0.030
+  point -0.086 1.372 -0.032 0.032 0.030
+  point -0.074 1.362  0.034 0.034 0.030
+tube ScarfHigh color=scarf joint=neck closed sides=26 up=0,1,0
+  point  0.010 1.392  0.070 0.028 0.026
+  point  0.066 1.402  0.024 0.028 0.026
+  point  0.070 1.410 -0.036 0.026 0.024
+  point  0.000 1.412 -0.078 0.026 0.024
+  point -0.070 1.408 -0.036 0.026 0.024
+  point -0.064 1.398  0.024 0.028 0.026
+tube ScarfTail color=scarf joint=chest sides=26 cap=0.2
+  point -0.040 1.352 0.094 0.026 0.018
+  point -0.056 1.290 0.122 0.036 0.014
+  point -0.064 1.190 0.134 0.042 0.012
+  point -0.066 1.080 0.130 0.046 0.011
+
+# ---- hands ----
+limb Palm.L color=skin joints=hand.L,fingers.L mirror sides=32
+  ring -0.30 0.020 0.022 0.022
+  ring  0.00 0.018 0.023 0.023
+  ring  0.45 0.015 0.031 0.031 2.4
+  ring  0.95 0.012 0.034 0.033 2.6
+tube Index.L color=skin joint=fingers.L mirror
+  point 0.371 0.798 0.050 0.0102
+  point 0.378 0.766 0.056 0.0094
+  point 0.374 0.738 0.058 0.0083
+  point 0.362 0.718 0.058 0.0071
+tube Middle.L color=skin joint=fingers.L mirror
+  point 0.373 0.794 0.033 0.0105
+  point 0.382 0.760 0.037 0.0096
+  point 0.378 0.729 0.039 0.0086
+  point 0.365 0.707 0.040 0.0073
+tube Ring.L color=skin joint=fingers.L mirror
+  point 0.372 0.794 0.015 0.0101
+  point 0.380 0.761 0.017 0.0092
+  point 0.375 0.733 0.018 0.0082
+  point 0.362 0.713 0.019 0.0070
+tube Little.L color=skin joint=fingers.L mirror
+  point 0.369 0.798 -0.002 0.0088
+  point 0.375 0.772 -0.003 0.0080
+  point 0.370 0.750 -0.003 0.0072
+  point 0.359 0.735 -0.002 0.0061
+tube Thumb.L color=skin joint=hand.L mirror
+  point 0.348 0.858 0.034 0.0128
+  point 0.348 0.830 0.058 0.0118
+  point 0.348 0.802 0.070 0.0102
+  point 0.346 0.778 0.074 0.0083
+
+# ---- lantern, hanging from the right hand ----
+tube Handle color=iron at=lantern joint=lantern
+  point -0.052 -0.120 0 0.0032
+  point -0.050 -0.050 0 0.0032
+  point -0.022 -0.008 0 0.0036
+  point  0.022 -0.008 0 0.0036
+  point  0.050 -0.050 0 0.0032
+  point  0.052 -0.120 0 0.0032
+body LampRoof color=brass at=lantern joint=lantern sides=40 cap=0.1
+  ring -0.128 0.066 0.066 0.066 0 5
+  ring -0.116 0.062 0.062 0.062 0 5
+  ring -0.088 0.030 0.030 0.030 0 3
+  ring -0.066 0.012 0.012 0.012 0 2
+body LampGlass color=flame at=lantern joint=lantern sides=40 cap=0
+  ring -0.250 0.040 0.040 0.040 0 4
+  ring -0.190 0.044 0.044 0.044 0 4
+  ring -0.126 0.040 0.040 0.040 0 4
+body LampBase color=brass at=lantern joint=lantern sides=40 cap=0.1
+  ring -0.276 0.060 0.060 0.060 0 5
+  ring -0.248 0.056 0.056 0.056 0 5
+tube PostA color=iron at=lantern joint=lantern
+  point 0.046 -0.255 0.046 0.0040
+  point 0.046 -0.122 0.046 0.0040
+tube PostB color=iron at=lantern joint=lantern
+  point -0.046 -0.255 0.046 0.0040
+  point -0.046 -0.122 0.046 0.0040
+tube PostC color=iron at=lantern joint=lantern
+  point 0.046 -0.255 -0.046 0.0040
+  point 0.046 -0.122 -0.046 0.0040
+tube PostD color=iron at=lantern joint=lantern
+  point -0.046 -0.255 -0.046 0.0040
+  point -0.046 -0.122 -0.046 0.0040
+
+# ---- motion ----
+clip Idle 4
+  key 0 spine      0 0 0
+  key 2 spine      1.6 0 0
+  key 4 spine      0 0 0
+  key 0 head       0 0 0
+  key 1.4 head     -2 9 0
+  key 2.8 head     2 -6 2
+  key 4 head       0 0 0
+  key 0 upperarm.L 0 0 -13
+  key 2 upperarm.L 0 0 -11
+  key 4 upperarm.L 0 0 -13
+  key 0 upperarm.R 0 0 7
+  key 2 upperarm.R 0 0 5
+  key 4 upperarm.R 0 0 7
+  key 0 lantern    3 0 -2
+  key 2 lantern    -3 0 2
+  key 4 lantern    3 0 -2
+
+clip Walk 1.1
+  move 0.0000 hips 0 -0.0019 0
+  move 0.0917 hips 0 0.0139 0
+  move 0.1833 hips 0 0.0074 0
+  move 0.2750 hips 0 -0.0019 0
+  move 0.3667 hips 0 -0.0089 0
+  move 0.4583 hips 0 -0.0011 0
+  move 0.5500 hips 0 -0.0019 0
+  move 0.6417 hips 0 0.0139 0
+  move 0.7333 hips 0 0.0074 0
+  move 0.8250 hips 0 -0.0019 0
+  move 0.9167 hips 0 -0.0089 0
+  move 1.0083 hips 0 -0.0011 0
+  move 1.1000 hips 0 -0.0019 0
+  key 0      hips 0 7 0
+  key 0.55   hips 0 -7 0
+  key 1.1    hips 0 7 0
+  key 0      chest 3 -11 0
+  key 0.55   chest 3 11 0
+  key 1.1    chest 3 -11 0
+  key 0      thigh.L -24 0 0
+  key 0.275  thigh.L -2 0 0
+  key 0.55   thigh.L 20 0 0
+  key 0.825  thigh.L -18 0 0
+  key 1.1    thigh.L -24 0 0
+  key 0      shin.L 4 0 0
+  key 0.275  shin.L 5 0 0
+  key 0.42     shin.L 6 0 0
+  key 0.55   shin.L 12 0 0
+  key 0.825  shin.L 46 0 0
+  key 1.1    shin.L 4 0 0
+  key 0      foot.L -10 0 0
+  key 0.275  foot.L -3 0 0
+  key 0.42     foot.L -14 0 0
+  key 0.55   foot.L 14 0 0
+  key 0.825  foot.L -6 0 0
+  key 1.1    foot.L -10 0 0
+  key 0      thigh.R 20 0 0
+  key 0.275  thigh.R -18 0 0
+  key 0.55   thigh.R -24 0 0
+  key 0.825  thigh.R -2 0 0
+  key 1.1    thigh.R 20 0 0
+  key 0      shin.R 12 0 0
+  key 0.275  shin.R 46 0 0
+  key 0.55   shin.R 4 0 0
+  key 0.825  shin.R 5 0 0
+  key 0.97     shin.R 6 0 0
+  key 1.1    shin.R 12 0 0
+  key 0      foot.R 14 0 0
+  key 0.275  foot.R -6 0 0
+  key 0.55   foot.R -10 0 0
+  key 0.825  foot.R -3 0 0
+  key 0.97     foot.R -14 0 0
+  key 1.1    foot.R 14 0 0
+  key 0      upperarm.L 26 0 -15
+  key 0.55   upperarm.L -26 0 -15
+  key 1.1    upperarm.L 26 0 -15
+  key 0      forearm.L -14 0 0
+  key 0.55   forearm.L -34 0 0
+  key 1.1    forearm.L -14 0 0
+  key 0      upperarm.R -16 0 7
+  key 0.55   upperarm.R 10 0 7
+  key 1.1    upperarm.R -16 0 7
+  key 0      forearm.R -18 0 0
+  key 0.55   forearm.R -10 0 0
+  key 1.1    forearm.R -18 0 0
+  key 0      lantern 22 0 0
+  key 0.55   lantern -8 0 0
+  key 1.1    lantern 22 0 0

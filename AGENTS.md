@@ -25,6 +25,7 @@ Preserve localized resources, multilingual fixtures and original source data.
   - `net` & `lab`: Dual-stack IPv6/IPv4-mapped `UdpSocket`, `BitWriter`/`BitReader` (32-bit Smallest-Three `Quat`), `VirtualNetSim`, `NetChannel` (`1180 B` MTU), 4-peer GGPO `RollbackSession`, AOI `SnapshotReplicator`, and `EngineBenchSuite` (`flint.lab`).
 - **Agent Skills (`.agents/skills/`)**:
   - `flint-3d-modeling`: 3-phase verified 3D asset workflow (blockout, `part_mating`, retopo/UV/PBR bake).
+  - `flint-figure`: characters written as cross-section tables, checked from every side after each step (`flint figure`).
   - `flint-unrender`: S0–S5 photo/video-to-code inverse-rendering workflow (`Stage3D`, `unrender_fit`, `qa_score`).
   - `flint-visualize`: 3D mechanical CAD cutaways & Braun/Rams 2D tactile explainers (`flint visualize`).
   - `flint-game-anything`: Dual Human + RL `AgentEnv` verification & AI Practice Arena (`flint game`).
@@ -63,6 +64,7 @@ flint visualize <presets|route|qa|export-html>                      # 3D CAD cut
 flint cad <presets|measure|validate|boolean|export-step>            # Exact B-Rep solids, planar BSP CSG & STEP AP214 export
 flint dxf <inspect|export|diff|extrude|viewer>                      # ASCII DXF inspect/diff, B-Rep extrude & CAD HTML viewer
 flint rig <spec|eval|inertia|contact-sheet>                         # Rig-Pipe DSL, SDLS/FABRIK IK, inertia & 8-frame sheet
+flint figure <check|build|view|strip> RECIPE.flfig                  # Rigged characters from tables, review sheets & GLB
 flint game <list|verify|arena>                                      # Dual Human/RL `AgentEnv` verifier & AI Practice Arena
 flint meshqa <analyze|repair|prompts|scale|auth-test>               # Mesh QA/repair, expert 3D prompts, scale & MCP auth
 flint pbr <list|search|recommend|synth|blend|verify|export-llms>    # 50-material exact-periodic PBR atlas & verifier

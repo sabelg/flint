@@ -15,6 +15,9 @@ Short hashes point at the commits.
 
 - **Examples:** `examples/rio_grande_trail` builds a path-traced bicycle ride along 640 m of trail from
   open survey data: scene, pictures, and films for the browser player.
+- **Characters:** `flint figure` builds a rigged, animated GLB from a `.flfig` text recipe: body and limb
+  cross-sections, typed hair strands, clothing shells, joints and clips. Review sheets need no GPU. The first
+  character is `examples/figure/wren.flfig`; the `flint-figure` skill explains the workflow.
 - **Examples:** `examples/flint_place` turns open map data into a town you can cycle, walk, drive and fly
   through in the browser (Mojo WebAssembly physics, hand-written WebGPU). The first town is Aspen; the
   `flint-place` skill explains how to build another.

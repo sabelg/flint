@@ -1178,6 +1178,7 @@ COMMAND_REGISTRY: Tuple[Dict[str, str], ...] = (
     {"name": "scan", "handler": "native", "category": "Creative & Procedural Tools", "usage": "scan <demos|inspect|reconstruct>", "summary": "Pure-Mojo Scan-to-CAD Drone Harness (PLY/PCD/GLB -> B-Rep/STEP/DXF)"},
     {"name": "arch", "handler": "native", "category": "Creative & Procedural Tools", "usage": "arch <zoning|program|axon|bom|verify>", "summary": "Pure-Mojo Architectural Suite (3D zoning, space programming, HLR axon & CSI BOM)"},
     {"name": "char", "handler": "native", "category": "Creative & Procedural Tools", "usage": "char <groom-presets|groom-bind|wardrobe-demo|fit-capsules|audit-glb>", "summary": "Pure-Mojo Character Groom (.cbhair/.cbbind), Wardrobe Conforming & GLB Conformance Guard"},
+    {"name": "figure", "handler": "native", "category": "Creative & Procedural Tools", "usage": "figure <check|build|view|strip> RECIPE.flfig", "summary": "Rigged characters from cross-section tables, with multi-angle review sheets and GLB export"},
     {"name": "motion", "handler": "native", "category": "Creative & Procedural Tools", "usage": "motion <eases|spring|stagger|timeline|morph>", "summary": "Pure-Mojo Anime v4 Motion Engine (easings, perceptual springs, 2D staggers, additive timelines & morphs)"},
     {"name": "dxf", "handler": "native", "category": "Creative & Procedural Tools", "usage": "dxf <inspect|export|diff|extrude|viewer|ortho>", "summary": "ASCII DXF inspect/diff, B-Rep extrude, orthographic projection & CAD HTML viewer"},
     {"name": "unrender", "handler": "native", "category": "Creative & Procedural Tools", "usage": "unrender <camera|multiview|reconstruct|residuals|walk-clearance|fit|certify> [options]", "summary": "Inverse-rendering camera VP solver, residuals, walk-clearance, PBR fit & asset certification"},
@@ -5788,6 +5789,24 @@ def _cmd_scan(argv: Sequence[str]) -> int:
     )
 
 
+def _cmd_figure(argv: Sequence[str]) -> int:
+    """Character recipe CLI (`check`, `build`, `view`, `strip`)."""
+    return _run_mojo_tool(
+        argv,
+        name="figure",
+        description="Build a rigged character from a .flfig table recipe, review it from every side and export a GLB.",
+        actions=("check", "build", "view", "strip"),
+        tool_src_name="figure_tool.mojo",
+        bin_name="flint-figure",
+        dep_sources=(
+            ROOT / "src" / "flint" / "procedural" / "figure_recipe.mojo",
+            ROOT / "src" / "flint" / "render" / "figure_review.mojo",
+        ),
+        require_path=True,
+        path_help="Character recipe (.flfig).",
+    )
+
+
 def _cmd_arch(argv: Sequence[str]) -> int:
     """Pure-Mojo Architectural Studio CLI (`zoning`, `program`, `axon`, `bom`, `verify`)."""
     return _run_mojo_tool(
@@ -8328,6 +8347,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _cmd_char(rest)
         if sub == "motion":
             return _cmd_motion(rest)
+        if sub == "figure":
+            return _cmd_figure(rest)
         if sub == "rig":
             return _cmd_rig(rest)
         if sub == "game":
