@@ -28,6 +28,7 @@ The first town is Aspen, Colorado, in autumn:
 | `curbside.py` | Puts signs that stand in the road back to the curb, and keeps the middle line of a street clear of houses |
 | `snowdepth.py`, `wintersat.py`, `snowmap.py` | Where winter snow lies deep, and which sunny slopes stay partly bare |
 | `register.py` | Five old houses drawn after their National Register files |
+| `cityregister.py` | 59 old and modern houses drawn on the City's measured walls, after its registers AspenVictorian and AspenModern (looked at, nothing copied) |
 | `cityground.py`, `curbgap.py` | Put the City's street edges, lots, walks and driveways into the ground; open the curb where a driveway crosses |
 | `citywater.py`, `skitrails.py`, `plow.py` | The City's rivers, ponds, footbridges and golf course; groomed ski trails; which streets are ploughed first in winter |
 | `parkthings.py`, `lifts.py` | Park signs with their words, cans, benches, bus stops, mile posts, parking for the disabled; lifts the first bake left out, and their stations |

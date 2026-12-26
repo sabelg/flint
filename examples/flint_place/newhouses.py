@@ -18,12 +18,14 @@ Z = np.load(f'{P}/raster.npz'); H = Z['H'].astype('f4'); Gd = cv2.resize(Z['G'].
 R = [l.split('%')[0].split() for l in open(f'{P}/newhouses.txt')] if os.path.exists(f'{P}/newhouses.txt') else []; R = [r for r in R if r]
 for r in R:  # `box top x z x z ...`: a flat house that was not finished when the heights were measured, corner by corner, up to this height above the sea
     if r[0] == 'box': m_ = np.zeros(H.shape, 'u1'); cv2.fillPoly(m_, [np.round((np.array(r[2:], float).reshape(-1, 2) / G - .5) * 16).astype('i4')], 1, shift=4); H[m_ > 0] = float(r[1]) - Gd[m_ > 0]
+    if r[0] == 'tent':  # `tent eave ridge x z x z x z x z`: a long roof with its ridge down the middle, first corner to second = a gable end
+        q_ = np.array(r[3:11], float).reshape(-1, 2); m_ = np.zeros(H.shape, 'u1'); cv2.fillPoly(m_, [np.round((q_ / G - .5) * 16).astype('i4')], 1, shift=4); zz_, xx_ = np.nonzero(m_); e_ = q_[1] - q_[0]; v_ = (((np.c_[xx_, zz_] + .5) * G - q_[0]) @ e_) / (e_ @ e_); H[zz_, xx_] = float(r[1]) + (float(r[2]) - float(r[1])) * (1 - np.abs(2 * v_ - 1).clip(0, 1)) - Gd[zz_, xx_]
 def ruled(kind, x, z): return next((r for r in R if r[0] == kind and math.hypot(float(r[1]) - x, float(r[2]) - z) < float(r[3])), None)
 nf = [0]; PINS = [[*v, k] for k, v in json.load(open(f'{P}/pins_first.json')).items() if k in set(open(f'{P}/facades.txt', encoding='utf8').read().split('\n'))] if os.path.exists(f'{P}/pins.json') else []
 def facade_spots():
     o = [];
     for l in open(f'{P}/facades.txt') if os.path.exists(f'{P}/facades.txt') else []:
-        if l.startswith('% National Register houses'): break  # those stand on the new walls
+        if l.startswith(('% National Register houses', '% City register')): break  # those stand on the new walls
         if l.startswith('F '): x_, z_, a_ = map(float, l.split('|')[1].split()); a_ = math.radians(a_); o.append((x_ - math.sin(a_) * 4, z_ + math.cos(a_) * 4))
     nf[0] = len(o)
     b = open(f'{P}/web/fronts.bin' if not os.path.exists(f'{P}/fronts0.bin') else f'{P}/fronts0.bin', 'rb').read(); r0, c0 = struct.unpack_from('<II', b, 4); Q = np.frombuffer(zlib.decompress(b[12:12 + c0]), '<f4').reshape(-1, 3, 8); m = Q[:, :, [0, 2]].mean(1) - Q[:, 0, [3, 5]] * 3; o += [tuple(v) for v in np.unique(np.round(m / 3) * 3, axis=0)]; print('walls with a photograph', len(m)); o += [(q[1] - q[4] * 4, q[3] - q[5] * 4) for q in W['signs'] if q[0]]; return np.array(o + [(q[1], q[2]) for q in W['marks']] + [(q[1], q[2]) for q in W['extra']['blocks']]) if o else np.zeros((1, 2))
@@ -365,7 +367,7 @@ for w, st, sd, rk, rs, a, b, t in wname:
     o = wires.emit(WI[w][2], st, sd, rk, rs, low, DZ, hzG, rgb, street if sum(f[0].area for f in WI[w][2]) < 480 and not PIN_.get(w) else None, PIN_.get(w) or ())
     if o is None: continue
     WNEW.append(o[:6]); WALLS += o[6]; PORCH.extend(o[7])
-print('buildings from the drawn roofs', len(WNEW), 'triangles', sum(len(o[4]) for o in WNEW), 'outer walls', len(WALLS), 'open porches', len(PORCH)); json.dump([[round(float(v), 2) for v in q] for q in PORCH], open(f'{P}/porches.json', 'w'))
+json.dump([[round(float(v), 2) for v in q[:9]] for q in WALLS], open(f'{P}/walls.json', 'w')); print('buildings from the drawn roofs', len(WNEW), 'triangles', sum(len(o[4]) for o in WNEW), 'outer walls', len(WALLS), 'open porches', len(PORCH)); json.dump([[round(float(v), 2) for v in q] for q in PORCH], open(f'{P}/porches.json', 'w'))
 # a new house only stands if it follows the map clearly better than what was there
 newz = np.zeros(H.shape, 'f4')
 for o, _, _ in cand.values(): p, ix = o[0], o[4]; t = p[ix] + [0, low, 0]; x = np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0]); draw(t[np.abs(x[:, 1]) > .25 * np.linalg.norm(x, axis=1)], range(10 ** 9), newz)

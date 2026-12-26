@@ -250,9 +250,9 @@ if W['extra'].get('trim'):  # a house with its own porch or gable does not need 
     TR = W['extra']['trim']
     def own(q, kind):
         for f in out:
-            if not any(p[0] in kind for p in f.parts) or q[2] * f.n[0] + q[3] * f.n[1] < .9: continue
+            if not (any(p[0] in kind for p in f.parts) or 'bare' in f.opt) or q[2] * f.n[0] + q[3] * f.n[1] < .9: continue
             d = np.array([q[0], q[1]]) - f.c
-            if abs(d @ f.n) < 1.8 and abs(d @ f.t) < f.w / 2 + .6: return True
+            if abs(d @ f.n) < (3 if 'bare' in f.opt else 1.8) and abs(d @ f.t) < f.w / 2 + (1.4 if 'bare' in f.opt else .6): return True
         return False
     was = len(TR['porch']), len(TR['gable']); TR['porch'] = [q for q in TR['porch'] if not own(q, 'shp')]; TR['gable'] = [q for q in TR['gable'] if not own(q, 'gh')]; print('general porches', was[0], '->', len(TR['porch']), 'gables', was[1], '->', len(TR['gable']))
 W['extra']['balc'] = [q for q in W['extra']['balc'] if not any(zone((q[0] + q[2]) / 2, (q[1] + q[3]) / 2, f, -2.5, 9 if 'clear' in f.opt else 2.5) for f in out)]
