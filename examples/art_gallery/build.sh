@@ -34,6 +34,8 @@ cp "$gallery/index.html" "$gallery/phone-test.html" "$gallery/phone-test.mjs" "$
 cp -R "$gallery/thumbs" "$out/"
 cp "$gallery/alder-pass.html" "$out/"
 cp -R "$gallery/yokohama-bay" "$gallery/fern-stall" "$gallery/oxford-district" "$out/"
+python3 tools/flint_cli.py figure build examples/figure/wren.flfig --out "$out/wren.glb"
+python3 examples/figure/package.py "$out/wren.glb" "$out/wren.html" --link wren.glb
 mkdir -p "$out/films"
 cp "$gallery/films/alder-pass.mp4" "$gallery/films/alder-pass-mobile.mp4" "$out/films/"
 cp "$gallery/scanner.html" "$gallery/acting.html" "$out/"

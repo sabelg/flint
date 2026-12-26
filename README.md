@@ -91,6 +91,8 @@ Use `flint acvd` to remesh a selected GLB primitive, align scans, measure surfac
 
 Use `flint charpipe auto-rig` to compare character bindings and `flint picture-world` to generate and review individual props, projected textures and Gaussian captures. [Offline asset authoring guide](tools/asset_authoring/README.md)
 
+Use `flint figure` to write a rigged character as tables of cross-sections, hair strands and joints, with review pictures from every side. [Wren, a worked example](examples/figure/README.md)
+
 ### Make a first 3D sketch
 
 From the engine checkout, create a spinning cube and open its live window.
