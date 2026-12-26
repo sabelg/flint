@@ -10,3 +10,5 @@ $PY trails.py $1
 [ -f $1/raw/osm.json ] && $PY lifts.py $1
 [ -f $1/raw/city/v/parkthings.json ] && $PY parkthings.py $1
 [ -f $1/raw/city/v/plow.json ] && $PY plow.py $1
+$PY curbside.py $1
+[ -f $1/raw/snow/winter.npz ] && $PY snowmap.py $1

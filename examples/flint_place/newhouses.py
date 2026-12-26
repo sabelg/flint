@@ -1,7 +1,7 @@
 """Houses as the City's height map of 2024 shows them. python newhouses.py PLACE [look]
 The City's 3D buildings are older than its height map. Here every building is laid against the map: roofs move up or down to the measured height,
 houses that stand in the map but not in the 3D model are built from it (roof planes, steps and walls), houses that are gone are taken away.
-PLACE/newhouses.txt: `skip x z reach` leave alone | `gone x z reach` take away | `keep x z reach` never take away | `new x z reach [style]` build again from the map | `not x z reach` nothing stands there (water, tents drawn elsewhere).
+PLACE/newhouses.txt: `skip x z reach` leave alone | `gone x z reach` take away | `keep x z reach` never take away | `new x z reach [style]` build again from the map | `box top x z x z ...` a flat house not finished when the heights were measured | `not x z reach` nothing stands there (water, tents drawn elsewhere).
 Reads PLACE/build_first.bin and world_first.json (kept at the first run), writes build_plain.bin, world_base.json and the houses of the ground map. Then rebuild.sh."""
 import sys, os, json, math, shutil, struct, zlib, collections, numpy as np, cv2, shapely, town_io
 from scipy import ndimage as nd
@@ -16,8 +16,10 @@ for k, q in enumerate(W['tiles']): ii[q[3]:q[3] + q[4]] += q[2]; til[q[3] // 3:(
 tri = ii.reshape(-1, 3); T = pos[tri]; X = np.cross(T[:, 1] - T[:, 0], T[:, 2] - T[:, 0]); ar = np.linalg.norm(X, axis=1) / 2; up = np.abs(X[:, 1]) / (2 * ar + 1e-9); mat = V['q'][:, 0] & 63
 Z = np.load(f'{P}/raster.npz'); H = Z['H'].astype('f4'); Gd = cv2.resize(Z['G'].astype('f4'), (H.shape[1], H.shape[0]), interpolation=cv2.INTER_LINEAR); photo = np.load(f'{P}/photo.npy', mmap_mode='r'); water = np.unpackbits(Z['water'])[:H.size].reshape(H.shape) > 0; road = np.unpackbits(Z['road'])[:H.size].reshape(H.shape) > 0
 R = [l.split('%')[0].split() for l in open(f'{P}/newhouses.txt')] if os.path.exists(f'{P}/newhouses.txt') else []; R = [r for r in R if r]
+for r in R:  # `box top x z x z ...`: a flat house that was not finished when the heights were measured, corner by corner, up to this height above the sea
+    if r[0] == 'box': m_ = np.zeros(H.shape, 'u1'); cv2.fillPoly(m_, [np.round((np.array(r[2:], float).reshape(-1, 2) / G - .5) * 16).astype('i4')], 1, shift=4); H[m_ > 0] = float(r[1]) - Gd[m_ > 0]
 def ruled(kind, x, z): return next((r for r in R if r[0] == kind and math.hypot(float(r[1]) - x, float(r[2]) - z) < float(r[3])), None)
-nf = [0]; PINS = [[*v, k] for k, v in json.load(open(f'{P}/pins_first.json')).items()] if os.path.exists(f'{P}/pins.json') else []
+nf = [0]; PINS = [[*v, k] for k, v in json.load(open(f'{P}/pins_first.json')).items() if k in set(open(f'{P}/facades.txt', encoding='utf8').read().split('\n'))] if os.path.exists(f'{P}/pins.json') else []
 def facade_spots():
     o = [];
     for l in open(f'{P}/facades.txt') if os.path.exists(f'{P}/facades.txt') else []:

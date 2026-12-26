@@ -24,6 +24,9 @@ The first town is Aspen, Colorado, in autumn:
 | `newhouses.py`, `accuracy.py` | Rebuild houses from the drawn roofs and the height map, keep whichever fits the height map better, and list what is still wrong |
 | `years.py`, `dating.py`, `countymap.py`, `oldphotos.py` | Give a house without a photo the look of its time: County building years, condominium papers, and the City's air photos since 1968 for the rest |
 | `slopefronts.py` | Fits hand-drawn fronts to the true walls of a house with a sloped roof; `aspen/slopeskip.txt` names those that stay as they were |
+| `recut.py` | Cuts one flat old roof into the steps the height map shows, behind fronts that stay as they are; `cut`, `open` and `whole` lines in `aspen/newhouses.txt` rule single places |
+| `curbside.py` | Puts signs that stand in the road back to the curb, and keeps the middle line of a street clear of houses |
+| `snowdepth.py`, `wintersat.py`, `snowmap.py` | Where winter snow lies deep, and which sunny slopes stay partly bare |
 | `register.py` | Five old houses drawn after their National Register files |
 | `cityground.py`, `curbgap.py` | Put the City's street edges, lots, walks and driveways into the ground; open the curb where a driveway crosses |
 | `citywater.py`, `skitrails.py`, `plow.py` | The City's rivers, ponds, footbridges and golf course; groomed ski trails; which streets are ploughed first in winter |
@@ -75,6 +78,7 @@ were looked at for colours and shapes; none is copied.
 - Building shapes, roof lines, street edges, lots, walks, driveways, height map and roof colours: City of Aspen GIS, 2004-2024, changed.
 - Some downtown fronts: drawn by hand after files the City published for public hearings.
 - Water, bridges, golf, ski trails, park things and their words, bus stops, parking, snow plan, air photographs 1968-2024: City of Aspen GIS, changed.
+- Winter snow: snow depth from the air, April 2023, City of Aspen GIS; contains modified Copernicus Sentinel data 2019-2026.
 - Building years, condominium plats, mile posts: Pitkin County GIS, changed. Where no photograph shows a house, its wall material is
   typical for its year, not recorded.
 - Machines, chimneys and skylights on the roofs: laser scan 2024, City of Aspen GIS, changed.

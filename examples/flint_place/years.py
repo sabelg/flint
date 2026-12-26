@@ -34,10 +34,16 @@ def found():
     N = [(big[i][1], y, dict(guess=1)) for i, y in year.items()]; both = S + N; TT = STRtree([p for p, _, _ in both]); left = 0
     for q in U_:
         if q[1].area > 70 and any(big[i][0] == q[0] for i in year): continue
-        k = [int(j) for j in TT.query(q[1].buffer(30))]; k = sorted(k, key=lambda j: both[j][0].distance(q[1]))[:1]
-        if k and both[k[0]][0].distance(q[1]) < (30 if q[1].area < 90 else 14): N.append((q[1], both[k[0]][1], dict(of=k[0]))); how['belongs to the house beside it'] += 1
+        k = [int(j) for j in TT.query(q[1].buffer(30 if q[1].area >= 90 else 90))]; k = sorted(k, key=lambda j: both[j][0].distance(q[1]))[:1]
+        if k and both[k[0]][0].distance(q[1]) < (90 if q[1].area < 90 else 14): N.append((q[1], both[k[0]][1], dict(of=k[0]))); how['belongs to the house beside it'] += 1
         else: left += 1
     how['still unknown'] = left; return N
+SEEN = [tuple(map(float, l.split('%')[0].split()[:3])) for l in open(f'{P}/years_seen.txt') if l.split('%')[0].strip()] if os.path.exists(f'{P}/years_seen.txt') else []
+for x_, z_, y_ in SEEN:  # dates read by eye from the air photos
+    k_ = next((k for k, q in enumerate(U_) if q[1].distance(shapely.Point(x_, z_)) < .5), None)
+    if k_ is not None: q = U_.pop(k_); S.append((q[1], int(y_), dict(guess=1))); how['read from the air photos'] += 1
+    else:  # a new house where the County still has the one before it
+        S = [q for q in S if not q[0].contains(shapely.Point(x_, z_))]; S.append((shapely.Point(x_, z_).buffer(5), int(y_), dict(guess=1))); how['new since the County\'s map'] += 1
 kn_ = len(S); new_ = found() if os.path.exists(f'{P}/raw/city/c/condos.json') else []; S += [q for q in new_]; print('years found', dict(how))
 T = STRtree([p for p, _, _ in S]); par = list(range(len(S)))
 def root(i):
