@@ -3,9 +3,11 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <link rel="icon" href="data:," />
   <title>Flint MojoGPU → WGSL Optimizing Compiler &amp; Hand-WGSL Benchmark Studio</title>
   <style>
     :root {
+      color-scheme: dark;
       --bg: #070c15; --panel: #0d1524; --card: #121c2e; --border: #20314b;
       --text: #e2e8f0; --muted: #8ca0bc; --accent: #ff6b2b; --cyan: #38bdf8; --ok: #34d399; --err: #f87171; --amber: #fbbf24;
     }
@@ -82,6 +84,8 @@
     main { position: relative; background: #060a12; overflow: hidden; display: flex; flex-direction: column; }
     #viewport { width: 100%; height: 100%; display: block; cursor: grab; }
     #viewport.dragging { cursor: grabbing; }
+    #viewport { touch-action: none; transition: opacity 0.15s; }
+    #viewport.stale { opacity: 0.3; }
     .canvas-bar { position: absolute; left: 12px; top: 12px; z-index: 5; display: flex; align-items: center; gap: 5px; padding: 5px 8px; border-radius: 7px; background: rgba(10,16,28,0.88); border: 1px solid var(--border); backdrop-filter: blur(8px); }
     .canvas-bar .tab-btn { padding: 4px 8px; font-size: 10px; font-variant-numeric: tabular-nums; }
     .canvas-bar .tab-btn.paused { background: rgba(251,191,36,0.20); border-color: rgba(251,191,36,0.65); color: #fde68a; }
@@ -92,7 +96,36 @@
     .bench-kv { display: grid; grid-template-columns: 1fr auto; gap: 4px 8px; margin-top: 8px; font-variant-numeric: tabular-nums; }
     .bench-divider { grid-column: 1 / -1; height: 1px; background: var(--border); margin: 3px 0; }
     .hud { position: absolute; left: 12px; bottom: 12px; display: flex; align-items: center; gap: 8px; padding: 6px 11px; border-radius: 7px; background: rgba(10,16,28,0.88); border: 1px solid var(--border); font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; pointer-events: none; }
-    footer { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; padding: 0 14px; background: #0a101b; border-top: 1px solid var(--border); font-size: 11px; color: var(--muted); }
+    footer { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; padding: 0 14px; background: #0a101b; border-top: 1px solid var(--border); font-size: 11px; color: var(--muted); gap: 14px; }
+    footer span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    #status { flex-shrink: 0; max-width: 60%; }
+    /* The picture is too narrow for both overlays side by side: move the picture controls down */
+    @media (max-width: 1500px) { .canvas-bar { top: auto; bottom: 52px; } }
+    /* Small windows and phones: the page scrolls, picture first */
+    @media (max-width: 1180px) {
+      html, body { height: auto; overflow: visible; }
+      .shell { grid-template-columns: 1fr 1fr; grid-template-rows: auto; height: auto; width: 100%; }
+      header { order: -2; flex-wrap: wrap; padding: 8px 14px; }
+      .hdr-right { flex-wrap: wrap; }
+      main { order: -1; grid-column: 1 / -1; }
+      #viewport { height: 60vh; min-height: 400px; }
+      .pane { height: 80vh; min-width: 0; }
+      footer { padding: 6px 14px; }
+    }
+    @media (max-width: 760px) {
+      .shell { grid-template-columns: 100%; }
+      .brand { flex-wrap: wrap; }
+      #preset-select { flex: 1 1 100%; min-width: 0; }
+      #viewport { height: 46vh; min-height: 280px; }
+      .canvas-bar { top: 12px; bottom: auto; }
+      .hud { top: calc(max(46vh, 280px) - 46px); bottom: auto; max-width: calc(100% - 24px); white-space: nowrap; }
+      #hud-stage { overflow: hidden; text-overflow: ellipsis; }
+      .bench-card { position: static; width: auto; margin: 10px; }
+      .opt-bar { grid-template-columns: repeat(3, 1fr); }
+      .diff-legend, .gpu-profile-bar { flex-wrap: wrap; }
+      footer { flex-direction: column; align-items: stretch; }
+      #status { max-width: 100%; }
+    }
   </style>
 </head>
 <body>
@@ -126,7 +159,7 @@
         <button class="primary" id="btn-dl-wgsl" title="Download compiled WGSL shader">.WGSL</button>
         <button id="btn-dl-json" title="Download WebGPU BindGroupLayout &amp; std140/std430 JSON">.JSON</button>
         <button id="btn-dl-ts" title="Download auto-generated TypeScript WebGPU host bindings (.ts)">.TS</button>
-        <button id="btn-dl-spv" title="Download SPIR-V 1.5 binary module (.spv)">.SPV</button>
+        <button id="btn-dl-spv" title="Download SPIR-V 1.5 interface module (.spv): bindings and empty entry points, no shader code">.SPV</button>
         <button id="btn-dl-mojo" title="Download Pure Mojo 1.3 shader source">.MOJO</button>
       </div>
     </header>
@@ -202,11 +235,11 @@
           <button class="tab-btn" id="btn-copy-report" title="Copy benchmark + proof + std140 report JSON">Copy JSON</button>
         </div>
         <div class="bench-kv" id="bench-results">
-          <span style="color:var(--muted);">1. Idiomatic Hand WGSL</span><span id="b-hand" style="font-weight:700;">—</span>
-          <span style="color:var(--muted);">2. Expert Hand-Tuned WGSL</span><span id="b-exp" style="font-weight:700;color:var(--cyan);">—</span>
-          <span style="color:var(--muted);">3. Flint Mojo -O3 WGSL</span><span id="b-mojo" style="font-weight:700;color:var(--ok);">—</span>
-          <span style="color:var(--muted);">Mojo -O3 vs Idiomatic Hand</span><span id="b-vs-hand" style="font-weight:700;color:var(--amber);">—</span>
-          <span style="color:var(--muted);">Mojo -O3 vs Expert Hand</span><span id="b-vs-exp" style="font-weight:700;color:var(--ok);">—</span>
+          <span id="b-hand-lbl" style="color:var(--muted);">1. Idiomatic Hand WGSL</span><span id="b-hand" style="font-weight:700;">—</span>
+          <span id="b-exp-lbl" style="color:var(--muted);">2. Expert Hand-Tuned WGSL</span><span id="b-exp" style="font-weight:700;color:var(--cyan);">—</span>
+          <span id="b-mojo-lbl" style="color:var(--muted);">3. Flint Mojo -O3 WGSL</span><span id="b-mojo" style="font-weight:700;color:var(--ok);">—</span>
+          <span id="b-vs-hand-lbl" style="color:var(--muted);">Mojo -O3 vs Idiomatic Hand</span><span id="b-vs-hand" style="font-weight:700;color:var(--amber);">—</span>
+          <span id="b-vs-exp-lbl" style="color:var(--muted);">Mojo -O3 vs Expert Hand</span><span id="b-vs-exp" style="font-weight:700;color:var(--ok);">—</span>
           <div class="bench-divider"></div>
           <span id="b-proof-hand-lbl" style="color:var(--muted);">Pixel Proof (vs Hand)</span><span id="b-proof-hand" style="font-weight:700;color:var(--cyan);">—</span>
           <span id="b-proof-exp-lbl" style="color:var(--muted);">Pixel Proof (vs Expert)</span><span id="b-proof-exp" style="font-weight:700;color:var(--ok);">—</span>

@@ -5073,6 +5073,7 @@ let hwCapabilities = null;
 let optLevel = 3, wgslTab = "mojo", benchMode = "raymarch";
 let lastWgsl = "", lastO0Wgsl = "", lastO3Wgsl = "", lastO0Alu = 0, lastO3Alu = 0;
 let lastLayout = null, lastLayoutJson = "{}", lastEntries = [], lastIsCompute = false;
+let compileRun = 0, livePreset = -1, lastPreset = 0, lastOk = false;
 let lastSourceMap = null, lastHostGlue = { tsCode: "", mojoCode: "", combined: "" };
 let mouseX = 0.5, mouseY = 0.5, targetMouseX = 0.5, targetMouseY = 0.5, isPointerDragging = false;
 let benchRunning = false;
@@ -5662,7 +5663,9 @@ function emitSpirv15Binary(wgsl, layout, entries) {
   const SC_UNIFORM = 2;
   const SC_STORAGE_BUFFER = 12;
   const DEC_BLOCK = 2;
+  const DEC_COL_MAJOR = 5;
   const DEC_ARRAY_STRIDE = 6;
+  const DEC_MATRIX_STRIDE = 7;
   const DEC_NON_WRITABLE = 24;
   const DEC_BINDING = 33;
   const DEC_DESCRIPTOR_SET = 34;
@@ -5794,16 +5797,15 @@ function emitSpirv15Binary(wgsl, layout, entries) {
       pushOp(secTypes, OP_TYPE_FLOAT, id, 16);
       return id;
     }
-    if (ty === "u32" || ty === "atomic<u32>") {
+    if (ty === "atomic<u32>" || ty === "atomic<i32>") return ensureType(ty.slice(7, -1));
+    if (ty === "u32") {
       const id = allocId();
-      typeCache.set("u32", id);
       typeCache.set(ty, id);
       pushOp(secTypes, OP_TYPE_INT, id, 32, 0);
       return id;
     }
-    if (ty === "i32" || ty === "atomic<i32>") {
+    if (ty === "i32") {
       const id = allocId();
-      typeCache.set("i32", id);
       typeCache.set(ty, id);
       pushOp(secTypes, OP_TYPE_INT, id, 32, 1);
       return id;
@@ -5906,6 +5908,11 @@ function emitSpirv15Binary(wgsl, layout, entries) {
       const f = s.fields[i];
       pushOp(secDebug, OP_MEMBER_NAME, sid, i, ...encodeSpirvString(f.name));
       pushOp(secAnnot, OP_MEMBER_DECORATE, sid, i, DEC_OFFSET, f.offset || 0);
+      const mat = f.type.match(/^mat[234]x([234])<(f16|f32)>$/);
+      if (mat) {
+        pushOp(secAnnot, OP_MEMBER_DECORATE, sid, i, DEC_COL_MAJOR);
+        pushOp(secAnnot, OP_MEMBER_DECORATE, sid, i, DEC_MATRIX_STRIDE, (mat[1] === "2" ? 2 : 4) * (mat[2] === "f16" ? 2 : 4));
+      }
     }
   }
 
@@ -6076,6 +6083,12 @@ function jumpToEditorLine(lineNum) {
   if (gutter) gutter.scrollTop = editor.scrollTop;
 }
 
+// The hand-written shaders exist for presets 01 and 03 only
+function handReference(wgsl) {
+  const own = lastIsCompute ? 2 : 0;
+  return lastPreset === own ? wgsl : `// Benchmark reference: hand-written version of preset ${lastIsCompute ? "03" : "01"} (this preset has none of its own)\n${wgsl}`;
+}
+
 function updateCodeView() {
   const pre = document.getElementById("wgsl-output");
   if (!pre) return;
@@ -6086,12 +6099,27 @@ function updateCodeView() {
   } else if (wgslTab === "layout") {
     pre.innerHTML = renderJsonHighlighted(lastLayoutJson);
   } else if (wgslTab === "hand") {
-    pre.innerHTML = renderWgslHighlighted(lastIsCompute ? HAND_COMPUTE_IDIOMATIC : HAND_WGSL_IDIOMATIC, false);
+    pre.innerHTML = renderWgslHighlighted(handReference(lastIsCompute ? HAND_COMPUTE_IDIOMATIC : HAND_WGSL_IDIOMATIC), false);
   } else if (wgslTab === "expert") {
-    pre.innerHTML = renderWgslHighlighted(lastIsCompute ? HAND_COMPUTE_EXPERT : HAND_WGSL_EXPERT, false);
+    pre.innerHTML = renderWgslHighlighted(handReference(lastIsCompute ? HAND_COMPUTE_EXPERT : HAND_WGSL_EXPERT), false);
   } else {
     pre.innerHTML = renderWgslHighlighted(lastWgsl, optLevel >= 2);
   }
+}
+
+function setBenchMode(mode) {
+  if (benchRunning) return;
+  if (mode !== benchMode) {
+    for (const id of ["b-hand", "b-exp", "b-mojo", "b-vs-hand", "b-vs-exp", "b-proof-hand", "b-proof-exp"]) {
+      document.getElementById(id).textContent = "—";
+    }
+    document.getElementById("b-suite-summary").style.display = "none";
+    const badge = document.getElementById("bench-badge");
+    badge.textContent = "READY";
+    badge.style.color = "var(--ok)";
+  }
+  benchMode = mode;
+  updateBenchModeUI();
 }
 
 function updateBenchModeUI() {
@@ -6112,9 +6140,9 @@ function updateBenchModeUI() {
     if (benchMode === "full") {
       btnRun.textContent = "Run Full Suite (Raymarch + 131K Compute)";
     } else if (benchMode === "compute") {
-      btnRun.textContent = "Run 131K Compute Benchmark (24 disp × 3 rounds)";
+      btnRun.textContent = "Run 131K Compute Benchmark (3 rounds)";
     } else if (benchMode === "subgroups") {
-      btnRun.textContent = "Run Subgroups vs @workgroup (65K × 64 disp × 3)";
+      btnRun.textContent = "Run Subgroups vs @workgroup (65K × 3 rounds)";
     } else {
       btnRun.textContent = "Run Mojo -O3 vs Hand WGSL (1024² × 3 rounds)";
     }
@@ -6127,13 +6155,19 @@ function updateBenchModeUI() {
       timerPill.textContent = benchMode === "full"
         ? "Ray + 131K Suite"
         : benchMode === "compute"
-          ? "3×24 Wall-Clock"
+          ? "3-Round Wall-Clock"
           : benchMode === "subgroups"
-            ? "3×64 Wall-Clock"
-            : "3×120 Wall-Clock";
+            ? "3-Round Wall-Clock"
+            : "3-Round Wall-Clock";
       timerPill.className = "pill";
     }
   }
+  const sg = benchMode === "subgroups";
+  document.getElementById("b-hand-lbl").textContent = sg ? "1. @workgroup Tree Reduction" : "1. Idiomatic Hand WGSL";
+  document.getElementById("b-exp-lbl").textContent = sg ? "2. Subgroups Shared Memory" : "2. Expert Hand-Tuned WGSL";
+  document.getElementById("b-mojo-lbl").textContent = sg ? "3. Subgroups Reduction" : "3. Flint Mojo -O3 WGSL";
+  document.getElementById("b-vs-hand-lbl").textContent = sg ? "Subgroups vs @workgroup" : "Mojo -O3 vs Idiomatic Hand";
+  document.getElementById("b-vs-exp-lbl").textContent = sg ? "Memory and Barriers" : "Mojo -O3 vs Expert Hand";
   if (pHandLbl) {
     pHandLbl.textContent = benchMode === "subgroups"
       ? "Reduction Proof (SG vs WG)"
@@ -6150,7 +6184,36 @@ function updateBenchModeUI() {
   }
 }
 
+function setStatus(text) {
+  const el = document.getElementById("status");
+  if (el) el.textContent = text;
+}
+
+function clearPipelines() {
+  pipeline = null;
+  hdrScenePipeline = null;
+  meshPipeline = null;
+  shadowMainPipeline = null;
+  computePipeline = null;
+  reducePipeline = null;
+  storageTexComputePipeline = null;
+  histComputePipeline = null;
+}
+
+// Nothing to draw: dim the last picture while editing, blank it when it belongs to another preset
+function stopPicture(presetIdx) {
+  clearPipelines();
+  document.getElementById("viewport").classList.add("stale");
+  if (presetIdx === livePreset || !device || !ctx) return;
+  const enc = device.createCommandEncoder();
+  enc.beginRenderPass({
+    colorAttachments: [{ view: ctx.getCurrentTexture().createView(), clearValue: { r: 0.024, g: 0.039, b: 0.071, a: 1 }, loadOp: "clear", storeOp: "store" }],
+  }).end();
+  device.queue.submit([enc.finish()]);
+}
+
 async function compileAndRun() {
+  const run = ++compileRun; // a newer call makes this one stop at its next await
   const src = document.getElementById("mojo-editor").value;
   updateEditorGutter(src);
   document.getElementById("mojo-stats").textContent = `${src.split("\n").length} lines`;
@@ -6172,7 +6235,10 @@ async function compileAndRun() {
   lastSourceMap = res.sourceMap;
   lastIsCompute = res.entries.some((e) => e.startsWith("compute:"));
   const selEl = document.getElementById("preset-select");
-  const activePresetName = selEl ? (PRESETS[parseInt(selEl.value, 10)]?.name || "Custom") : "Custom";
+  const presetIdx = selEl ? parseInt(selEl.value, 10) : 0;
+  const activePresetName = PRESETS[presetIdx]?.name || "Custom";
+  lastPreset = presetIdx;
+  lastOk = res.ok;
   lastHostGlue = generateHostGlue(res.layout, res.entries, activePresetName);
   updateCodeView();
 
@@ -6253,18 +6319,14 @@ async function compileAndRun() {
   const stageEl = document.getElementById("hud-stage");
 
   if (!res.ok) {
-    pipeline = null;
-    hdrScenePipeline = null;
-    meshPipeline = null;
-    shadowMainPipeline = null;
-    computePipeline = null;
-    reducePipeline = null;
-    storageTexComputePipeline = null;
-    histComputePipeline = null;
-    pill.textContent = `Blocked (${res.errors.length} safety error${res.errors.length > 1 ? "s" : ""})`;
+    stopPicture(presetIdx);
+    pill.textContent = res.errors.length === 0 ? "Blocked (no entry point)" : `Blocked (${res.errors.length} safety error${res.errors.length > 1 ? "s" : ""})`;
     pill.className = "pill pill-err";
-    diag.innerHTML = res.errors.map((e) => renderDiagLine("err", `✖ ${e}`)).join("");
+    diag.innerHTML = res.errors.length > 0
+      ? res.errors.map((e) => renderDiagLine("err", `✖ ${e}`)).join("")
+      : renderDiagLine("err", "✖ No shader entry point: add an @vertex + @fragment pair or an @compute function");
     stageEl.textContent = "Compile Blocked";
+    setStatus(`Compile blocked · ${activePresetName}`);
     return;
   }
 
@@ -6319,14 +6381,7 @@ async function compileAndRun() {
   }
 
   if (usesSubgroups && !hasSubgroups) {
-    pipeline = null;
-    hdrScenePipeline = null;
-    meshPipeline = null;
-    shadowMainPipeline = null;
-    computePipeline = null;
-    reducePipeline = null;
-    storageTexComputePipeline = null;
-    histComputePipeline = null;
+    stopPicture(presetIdx);
     pill.textContent = "Subgroups Unsupported on GPU";
     pill.className = "pill pill-amber";
     diag.innerHTML =
@@ -6335,8 +6390,11 @@ async function compileAndRun() {
     return;
   }
 
+  device.pushErrorScope("validation"); // Tint errors are shown in the diagnostics box below
   const mod = device.createShaderModule({ code: res.wgsl });
+  device.popErrorScope().catch(() => {});
   const info = await mod.getCompilationInfo();
+  if (run !== compileRun) return;
   const gpuErrs = info.messages.filter((m) => m.type === "error");
   if (gpuErrs.length > 0) {
     pill.textContent = `WebGPU Tint: ${gpuErrs.length} Error`;
@@ -6348,47 +6406,52 @@ async function compileAndRun() {
         : `✖ Tint L${m.lineNum}: ${m.message}`;
       return renderDiagLine("err", label, mojoLine || m.lineNum);
     }).join("");
+    stageEl.textContent = "Compile Blocked";
+    setStatus(`WebGPU rejected the shader · ${activePresetName}`);
+    stopPicture(presetIdx);
     return;
   }
 
+  setStatus(`Ready · ${activePresetName}`);
   pill.textContent = "WebGPU Tint: 0 Errors";
   pill.className = "pill pill-ok";
 
   // Clear all active pipelines before activating the newly compiled stage
-  pipeline = null;
-  hdrScenePipeline = null;
-  meshPipeline = null;
-  shadowMainPipeline = null;
-  computePipeline = null;
-  reducePipeline = null;
-  storageTexComputePipeline = null;
-  histComputePipeline = null;
+  clearPipelines();
+  livePreset = presetIdx;
+  document.getElementById("viewport").classList.remove("stale");
 
   if (lastIsCompute) {
     const csEntry = (res.entries.find((e) => e.startsWith("compute:")) || "compute:cs_main").split(":")[1];
     if (hasStorageTexCompute && storageTexComputeBgl && storageTexComputeBg) {
       try {
-        storageTexComputePipeline = await device.createComputePipelineAsync({
+        const built = await device.createComputePipelineAsync({
           layout: device.createPipelineLayout({ bindGroupLayouts: [storageTexComputeBgl] }),
           compute: { module: mod, entryPoint: csEntry },
         });
+        if (run !== compileRun) return;
+        storageTexComputePipeline = built;
         const stLine = `✔ Compute-to-Texture live (512×512 rgba8unorm · 64×64 workgroups @compute(8,8,1) · textureStore → fullscreen blit · 0 Tint errors)`;
         diag.innerHTML = `<div class="diag-ok">${escHtml(stLine)}</div>`;
         const statusEl = document.getElementById("status");
         if (statusEl) statusEl.textContent = stLine;
       } catch (err) {
-        storageTexComputePipeline = null;
+        if (run !== compileRun) return;
+        stopPicture(presetIdx);
         diag.innerHTML = `<div class="diag-ok">✔ Mojo → WGSL [-O${optLevel}] verified by WebGPU Tint (0 errors · custom storage texture bindings: ${escHtml(err.message)})</div>`;
       }
       return;
     }
     if (hasAtomicHistogram && histComputeBgl && histComputeBg && histIndirectBuf) {
       try {
-        histComputePipeline = await device.createComputePipelineAsync({
+        const built = await device.createComputePipelineAsync({
           layout: device.createPipelineLayout({ bindGroupLayouts: [histComputeBgl] }),
           compute: { module: mod, entryPoint: csEntry },
         });
-        const hv = await verifyAtomicHistogram(histComputePipeline);
+        if (run !== compileRun) return;
+        histComputePipeline = built;
+        const hv = await verifyAtomicHistogram(built);
+        if (run !== compileRun) return;
         const histLine = `✔ atomic<u32> 65,536-sample Indirect Histogram verified · sum(256 bins)=${hv.totalCount} (${hv.lost} lost atomics) · dispatchWorkgroupsIndirect([${HIST_GROUPS},1,1])`;
         diag.innerHTML =
           `<div class="diag-ok">${escHtml(histLine)}</div>` +
@@ -6396,18 +6459,22 @@ async function compileAndRun() {
         const statusEl = document.getElementById("status");
         if (statusEl) statusEl.textContent = histLine;
       } catch (err) {
-        histComputePipeline = null;
+        if (run !== compileRun) return;
+        stopPicture(presetIdx);
         diag.innerHTML = `<div class="diag-ok">✔ Mojo → WGSL [-O${optLevel}] verified by WebGPU Tint (0 errors · custom atomic histogram bindings: ${escHtml(err.message)})</div>`;
       }
       return;
     }
     if (hasWorkgroupReduce && reduceBgl && reduceBg) {
       try {
-        reducePipeline = await device.createComputePipelineAsync({
+        const built = await device.createComputePipelineAsync({
           layout: device.createPipelineLayout({ bindGroupLayouts: [reduceBgl] }),
           compute: { module: mod, entryPoint: csEntry },
         });
-        const v = await verifyWorkgroupReduction(reducePipeline, occ);
+        if (run !== compileRun) return;
+        reducePipeline = built;
+        const v = await verifyWorkgroupReduction(built, occ);
+        if (run !== compileRun) return;
         const modeTag = usesSubgroups ? "Hardware Subgroups (subgroupAdd · 1 barrier)" : "@workgroup 65,536-elem";
         const verifyLine = `✔ ${modeTag} GPU Reduction verified · sum=${v.gpuTotal.toFixed(2)} · CPU RelErr=${v.relErrPct.toFixed(5)}% · ${v.workgroupBytes} B shared mem`;
         diag.innerHTML =
@@ -6416,20 +6483,24 @@ async function compileAndRun() {
         const statusEl = document.getElementById("status");
         if (statusEl) statusEl.textContent = verifyLine;
       } catch (err) {
-        reducePipeline = null;
+        if (run !== compileRun) return;
+        stopPicture(presetIdx);
         diag.innerHTML = `<div class="diag-ok">✔ Mojo → WGSL [-O${optLevel}] verified by WebGPU Tint (0 errors · custom reduction bindings: ${escHtml(err.message)})</div>`;
       }
       return;
     }
     try {
-      computePipeline = await device.createComputePipelineAsync({
+      const built = await device.createComputePipelineAsync({
         layout: device.createPipelineLayout({ bindGroupLayouts: [computeBgl] }),
         compute: { module: mod, entryPoint: csEntry },
       });
+      if (run !== compileRun) return;
+      computePipeline = built;
       resetLiveParticles();
       diag.innerHTML = `<div class="diag-ok">✔ Mojo → WGSL [-O${optLevel}] @compute live (131,072 particles × 16 substeps · ${res.stats.licm} LICM, ${res.stats.inlined} inline, ${res.stats.strength} str, ${res.stats.fmaFused} FMA, -${savedVsO0.toFixed(0)}% ALU · 0 Tint errors)</div>`;
     } catch (err) {
-      computePipeline = null;
+      if (run !== compileRun) return;
+      stopPicture(presetIdx);
       diag.innerHTML = `<div class="diag-ok">✔ Mojo → WGSL [-O${optLevel}] verified by WebGPU Tint (0 errors · custom compute bindings: ${escHtml(err.message)})</div>`;
     }
     return;
@@ -6437,7 +6508,7 @@ async function compileAndRun() {
 
   try {
     if (hasShadowMapScene && shadowMainBgl && shadowSceneVBuf && shadowSceneIBuf && shadowTex) {
-      shadowMainPipeline = await device.createRenderPipelineAsync({
+      const built = await device.createRenderPipelineAsync({
         layout: device.createPipelineLayout({ bindGroupLayouts: [shadowMainBgl] }),
         vertex: {
           module: mod,
@@ -6455,6 +6526,8 @@ async function compileAndRun() {
         primitive: { topology: "triangle-list", cullMode: "back", frontFace: "ccw" },
         depthStencil: { format: "depth24plus", depthWriteEnabled: true, depthCompare: "less" },
       });
+      if (run !== compileRun) return;
+      shadowMainPipeline = built;
       stageEl.textContent = "@vertex + @fragment · 2-Pass ShadowMap PCF";
       const shadowLine = `✔ 2-Pass Shadow Map 3D Scene live (Pass 1: ${SHADOW_MAP_SIZE}×${SHADOW_MAP_SIZE} depth32float + bias → Pass 2: 4-tap textureSampleCompare PCF + switch/case · ${shadowSceneIndexCount.toLocaleString()} indices · 0 Tint errors)`;
       diag.innerHTML = `<div class="diag-ok">${escHtml(shadowLine)}</div>`;
@@ -6464,7 +6537,7 @@ async function compileAndRun() {
     }
 
     if (hasMeshVertexInputs && meshBgl && meshVBuf && meshIBuf) {
-      meshPipeline = await device.createRenderPipelineAsync({
+      const built = await device.createRenderPipelineAsync({
         layout: device.createPipelineLayout({ bindGroupLayouts: [meshBgl] }),
         vertex: {
           module: mod,
@@ -6482,6 +6555,8 @@ async function compileAndRun() {
         primitive: { topology: "triangle-list", cullMode: "back", frontFace: "ccw" },
         depthStencil: { format: "depth24plus", depthWriteEnabled: true, depthCompare: "less" },
       });
+      if (run !== compileRun) return;
+      meshPipeline = built;
       const meshLine = `✔ 3D Indexed Torus-Knot PBR + depth24plus live (${meshVertexCount.toLocaleString()} verts · ${meshIndexCount.toLocaleString()} indices · Material.shade → Material_shade · 0 Tint errors)`;
       diag.innerHTML = `<div class="diag-ok">${escHtml(meshLine)}</div>`;
       const statusEl = document.getElementById("status");
@@ -6490,12 +6565,14 @@ async function compileAndRun() {
     }
 
     if (isHdrBloom && bloomPreHPipe && bloomBlurVPipe && hdrCompositePipe) {
-      hdrScenePipeline = await device.createRenderPipelineAsync({
+      const built = await device.createRenderPipelineAsync({
         layout: device.createPipelineLayout({ bindGroupLayouts: [bgl] }),
         vertex: { module: mod, entryPoint: "vs_main" },
         fragment: { module: mod, entryPoint: "fs_main", targets: [{ format: "rgba16float" }] },
         primitive: { topology: "triangle-list" },
       });
+      if (run !== compileRun) return;
+      hdrScenePipeline = built;
       stageEl.textContent = "@vertex + @fragment · 3-Pass HDR (rgba16float)";
       const hdrLine = `✔ 3-Pass HDR Bloom Render Graph live (Pass 1: rgba16float HDR scene · Pass 2a/2b: half-res 9-tap H/V Gaussian bloom · Pass 3: ACES Filmic composite · ${res.stats.linkedImports} virtual imports · 0 Tint errors)`;
       diag.innerHTML = `<div class="diag-ok">${escHtml(hdrLine)}</div>`;
@@ -6514,14 +6591,19 @@ async function compileAndRun() {
     activeRenderBg = hasTexSampler && bgTex ? bgTex : (hasCamBinding && bg2 ? bg2 : bg);
     const renderBgl = hasTexSampler && bglTex ? bglTex : (hasCamBinding && bgl2 ? bgl2 : bgl);
     stageEl.textContent = hasTexSampler ? "@vertex + @fragment · Tex2D+Sampler" : "@vertex + @fragment";
-    pipeline = await device.createRenderPipelineAsync({
+    const built = await device.createRenderPipelineAsync({
       layout: device.createPipelineLayout({ bindGroupLayouts: [renderBgl] }),
       vertex: { module: mod, entryPoint: "vs_main" },
       fragment: { module: mod, entryPoint: "fs_main", targets: [{ format }] },
       primitive: { topology: "triangle-list" },
     });
+    if (run !== compileRun) return;
+    pipeline = built;
     diag.innerHTML = `<div class="diag-ok">✔ Mojo → WGSL [-O${optLevel}] live (${res.stats.licm} LICM, ${res.stats.cse} CSE, ${res.stats.inlined} inline, ${res.stats.tet} 4-tap, ${res.stats.fmaFused} FMA, ${res.stats.deadConstsPruned} dead const, -${savedVsO0.toFixed(0)}% ALU · 0 Tint errors)</div>`;
   } catch (err) {
+    if (run !== compileRun) return;
+    stopPicture(presetIdx);
+    setStatus(`WebGPU rejected the pipeline · ${activePresetName}`);
     pill.textContent = "Pipeline Error";
     pill.className = "pill pill-err";
     diag.innerHTML = renderDiagLine("err", `✖ ${err.message}`);
@@ -6539,7 +6621,15 @@ function medianAndStd(arr) {
 }
 
 function fmtMsStd({ med, sd }) {
-  return `${med.toFixed(3)} ± ${sd.toFixed(3)} ms`;
+  const digits = med < 0.01 ? 5 : med < 0.1 ? 4 : 3;
+  return `${med.toFixed(digits)} ± ${sd.toFixed(digits)} ms`;
+}
+
+// Browsers round GPU timestamps (Chrome: 65.5 µs steps), so a batch must last much longer than one step.
+// Doubles the repeats until one batch takes about 25 ms; this also brings the GPU up to full clocks.
+async function calibrateRepeats(runBatch, pipe, repeats) {
+  while (repeats < 65536 && (await runBatch(pipe, repeats)) * repeats < 25) repeats *= 2;
+  return repeats;
 }
 
 function makeTimestampHelper() {
@@ -6664,6 +6754,7 @@ async function run3WayHandBenchmark(opts = {}) {
     await runBatch(pHand, 20);
     await runBatch(pExp, 20);
     await runBatch(pMojo, 20);
+    const passes = await calibrateRepeats(runBatch, pMojo, 120);
 
     const orders = [
       ["hand", "exp", "mojo"],
@@ -6673,7 +6764,7 @@ async function run3WayHandBenchmark(opts = {}) {
     const pipes = { hand: pHand, exp: pExp, mojo: pMojo };
     const samples = { hand: [], exp: [], mojo: [] };
     for (const ord of orders) {
-      for (const key of ord) samples[key].push(await runBatch(pipes[key], 120));
+      for (const key of ord) samples[key].push(await runBatch(pipes[key], passes));
     }
 
     // Pixel Equivalence Check (256x256 rgba8unorm)
@@ -6726,22 +6817,22 @@ async function run3WayHandBenchmark(opts = {}) {
     document.getElementById("b-proof-exp").textContent = fmtPixelProof(proofExp);
 
     const timerPill = document.getElementById("bench-timer-pill");
-    timerPill.textContent = usedGpuTimestamp ? "GPU Timestamp" : "3×120 Wall-Clock";
+    timerPill.textContent = usedGpuTimestamp ? "GPU Timestamp" : `3×${passes} Wall-Clock`;
     timerPill.className = usedGpuTimestamp ? "pill pill-ok" : "pill";
 
     if (!nested) {
-      badge.textContent = usedGpuTimestamp ? "VERIFIED (GPU TS)" : "VERIFIED (3×120)";
+      badge.textContent = usedGpuTimestamp ? "VERIFIED (GPU TS)" : `VERIFIED (3×${passes})`;
       badge.style.color = "var(--ok)";
     }
 
     const result = {
       workload: "1024x1024 PBR SDF Raymarcher",
       rounds: 3,
-      passesPerRound: 120,
+      passesPerRound: passes,
       timerMode: usedGpuTimestamp ? "gpu-timestamp" : "wall-clock",
-      handMs: { median: Number(sHand.med.toFixed(4)), std: Number(sHand.sd.toFixed(4)) },
-      expertMs: { median: Number(sExp.med.toFixed(4)), std: Number(sExp.sd.toFixed(4)) },
-      mojoO3Ms: { median: Number(sMojo.med.toFixed(4)), std: Number(sMojo.sd.toFixed(4)) },
+      handMs: { median: Number(sHand.med.toFixed(6)), std: Number(sHand.sd.toFixed(6)) },
+      expertMs: { median: Number(sExp.med.toFixed(6)), std: Number(sExp.sd.toFixed(6)) },
+      mojoO3Ms: { median: Number(sMojo.med.toFixed(6)), std: Number(sMojo.sd.toFixed(6)) },
       speedupVsHand: Number(vsHand.toFixed(3)),
       speedupVsExpert: Number(vsExp.toFixed(3)),
       pixelProof: {
@@ -6775,7 +6866,7 @@ async function run3WayComputeBenchmark(opts = {}) {
   if (!nested) benchRunning = true;
   document.getElementById("b-proof-hand-lbl").textContent = "Buffer Proof (vs Hand)";
   document.getElementById("b-proof-exp-lbl").textContent = "Buffer Proof (vs Expert)";
-  badge.textContent = nested ? "SUITE 2/2: 131K COMPUTE..." : "RUNNING 131K × 24...";
+  badge.textContent = nested ? "SUITE 2/2: 131K COMPUTE..." : "RUNNING 131K × 3...";
   badge.style.color = "var(--amber)";
 
   let tsHelper = null;
@@ -6835,6 +6926,7 @@ async function run3WayComputeBenchmark(opts = {}) {
     await runComputeBatch(pHand, 4);
     await runComputeBatch(pExp, 4);
     await runComputeBatch(pMojo, 4);
+    const dispatches = await calibrateRepeats(runComputeBatch, pMojo, 24);
 
     const orders = [
       ["hand", "exp", "mojo"],
@@ -6844,7 +6936,7 @@ async function run3WayComputeBenchmark(opts = {}) {
     const pipes = { hand: pHand, exp: pExp, mojo: pMojo };
     const samples = { hand: [], exp: [], mojo: [] };
     for (const ord of orders) {
-      for (const key of ord) samples[key].push(await runComputeBatch(pipes[key], 24));
+      for (const key of ord) samples[key].push(await runComputeBatch(pipes[key], dispatches));
     }
 
     // Buffer Equivalence Check (read back 1,024 particle states = 4,096 floats)
@@ -6897,11 +6989,11 @@ async function run3WayComputeBenchmark(opts = {}) {
     document.getElementById("b-proof-exp").textContent = maeExp === 0 ? "EXACT · MAE 0.000000" : `1024 pts · MAE ${maeExp.toExponential(2)}`;
 
     const timerPill = document.getElementById("bench-timer-pill");
-    timerPill.textContent = usedGpuTimestamp ? "GPU Timestamp" : "3×24 Wall-Clock";
+    timerPill.textContent = usedGpuTimestamp ? "GPU Timestamp" : `3×${dispatches} Wall-Clock`;
     timerPill.className = usedGpuTimestamp ? "pill pill-ok" : "pill";
 
     if (!nested) {
-      badge.textContent = usedGpuTimestamp ? "VERIFIED (GPU TS)" : "VERIFIED (131K×24)";
+      badge.textContent = usedGpuTimestamp ? "VERIFIED (GPU TS)" : `VERIFIED (131K×${dispatches})`;
       badge.style.color = "var(--ok)";
     }
 
@@ -6911,11 +7003,11 @@ async function run3WayComputeBenchmark(opts = {}) {
       substeps: 16,
       workgroups: wgCount,
       rounds: 3,
-      dispatchesPerRound: 24,
+      dispatchesPerRound: dispatches,
       timerMode: usedGpuTimestamp ? "gpu-timestamp" : "wall-clock",
-      handMs: { median: Number(sHand.med.toFixed(4)), std: Number(sHand.sd.toFixed(4)) },
-      expertMs: { median: Number(sExp.med.toFixed(4)), std: Number(sExp.sd.toFixed(4)) },
-      mojoO3Ms: { median: Number(sMojo.med.toFixed(4)), std: Number(sMojo.sd.toFixed(4)) },
+      handMs: { median: Number(sHand.med.toFixed(6)), std: Number(sHand.sd.toFixed(6)) },
+      expertMs: { median: Number(sExp.med.toFixed(6)), std: Number(sExp.sd.toFixed(6)) },
+      mojoO3Ms: { median: Number(sMojo.med.toFixed(6)), std: Number(sMojo.sd.toFixed(6)) },
       speedupVsHand: Number(vsHand.toFixed(3)),
       speedupVsExpert: Number(vsExp.toFixed(3)),
       bufferProof: {
@@ -6965,6 +7057,8 @@ async function runFullSuiteBenchmark() {
       }
       badge.textContent = "FULL SUITE VERIFIED";
       badge.style.color = "var(--ok)";
+    } else if (summaryEl) {
+      summaryEl.textContent = "Full Suite stopped: see the status line at the bottom";
     }
   } finally {
     benchRunning = false;
@@ -6995,9 +7089,8 @@ async function copyReportJson() {
       document.body.removeChild(ta);
     }
     if (btn) {
-      const prev = btn.textContent;
       btn.textContent = "Copied!";
-      setTimeout(() => { btn.textContent = prev; }, 1400);
+      setTimeout(() => { btn.textContent = "Copy JSON"; }, 1400);
     }
     const status = document.getElementById("status");
     if (status) status.textContent = "Copied benchmark + equivalence proof + std140 report JSON to clipboard";
@@ -7032,7 +7125,7 @@ async function runSubgroupsBenchmark(opts = {}) {
   if (!nested) benchRunning = true;
   document.getElementById("b-proof-hand-lbl").textContent = "Reduction Proof (SG vs WG)";
   document.getElementById("b-proof-exp-lbl").textContent = "CPU Ground Truth (65,536)";
-  badge.textContent = "RUNNING 65K × 64...";
+  badge.textContent = "RUNNING 65K × 3...";
   badge.style.color = "var(--amber)";
 
   let tsHelper = null;
@@ -7064,7 +7157,6 @@ async function runSubgroupsBenchmark(opts = {}) {
     });
     tsHelper = makeTimestampHelper();
     let usedGpuTimestamp = false;
-    const DISPATCHES = 64;
 
     const runReduceBatch = async (pipe, dispatches) => {
       writeReduceUniforms(benchUBuf, REDUCE_N, 0.0, 1.0);
@@ -7090,12 +7182,13 @@ async function runSubgroupsBenchmark(opts = {}) {
     // Warmup
     await runReduceBatch(pWg, 8);
     await runReduceBatch(pSg, 8);
+    const dispatches = await calibrateRepeats(runReduceBatch, pSg, 64);
 
     const orders = [["wg", "sg"], ["sg", "wg"], ["wg", "sg"]];
     const pipes = { wg: pWg, sg: pSg };
     const samples = { wg: [], sg: [] };
     for (const ord of orders) {
-      for (const key of ord) samples[key].push(await runReduceBatch(pipes[key], DISPATCHES));
+      for (const key of ord) samples[key].push(await runReduceBatch(pipes[key], dispatches));
     }
 
     // Exact Equivalence Proof across all 1,024 partial sums + 65,536 CPU ground truth
@@ -7143,7 +7236,7 @@ async function runSubgroupsBenchmark(opts = {}) {
     document.getElementById("b-proof-exp").textContent = `sum=${totalSg.toFixed(2)} · RelErr ${relErrPct.toFixed(5)}%`;
 
     const timerPill = document.getElementById("bench-timer-pill");
-    timerPill.textContent = usedGpuTimestamp ? "GPU Timestamp" : "3×64 Wall-Clock";
+    timerPill.textContent = usedGpuTimestamp ? "GPU Timestamp" : `3×${dispatches} Wall-Clock`;
     timerPill.className = usedGpuTimestamp ? "pill pill-ok" : "pill";
 
     if (summaryEl) {
@@ -7154,7 +7247,7 @@ async function runSubgroupsBenchmark(opts = {}) {
         `32 B vs 256 B SMEM · MAE ${mae === 0 ? "0.000000" : mae.toExponential(2)}`;
     }
     if (!nested) {
-      badge.textContent = usedGpuTimestamp ? "VERIFIED (GPU TS)" : "VERIFIED (65K×64)";
+      badge.textContent = usedGpuTimestamp ? "VERIFIED (GPU TS)" : `VERIFIED (65K×${dispatches})`;
       badge.style.color = "var(--ok)";
     }
 
@@ -7163,10 +7256,10 @@ async function runSubgroupsBenchmark(opts = {}) {
       elements: REDUCE_N,
       workgroups: REDUCE_GROUPS,
       rounds: 3,
-      dispatchesPerRound: DISPATCHES,
+      dispatchesPerRound: dispatches,
       timerMode: usedGpuTimestamp ? "gpu-timestamp" : "wall-clock",
-      workgroupTreeMs: { median: Number(sWg.med.toFixed(4)), std: Number(sWg.sd.toFixed(4)), smemBytes: 256, barriers: 7 },
-      subgroupAddMs: { median: Number(sSg.med.toFixed(4)), std: Number(sSg.sd.toFixed(4)), smemBytes: 32, barriers: 1 },
+      workgroupTreeMs: { median: Number(sWg.med.toFixed(6)), std: Number(sWg.sd.toFixed(6)), smemBytes: 256, barriers: 7 },
+      subgroupAddMs: { median: Number(sSg.med.toFixed(6)), std: Number(sSg.sd.toFixed(6)), smemBytes: 32, barriers: 1 },
       speedupVsWorkgroup: Number(speedup.toFixed(3)),
       proof: { mae, gpuTotal: Number(totalSg.toFixed(4)), cpuTotal: Number(REDUCE_SIGNAL.cpuTotal.toFixed(4)), relErrPct },
     };
@@ -7192,6 +7285,12 @@ async function runActiveBenchmark() {
   if (benchMode === "compute") return run3WayComputeBenchmark();
   if (benchMode === "subgroups") return runSubgroupsBenchmark();
   return run3WayHandBenchmark();
+}
+
+// Exported sizes are UTF-8 bytes; a source with errors is still exported, but says so
+function exportNote(name, text, extra = "") {
+  const bytes = typeof text === "string" ? new TextEncoder().encode(text).length : text.byteLength;
+  setStatus(`${lastOk ? "✔ Exported" : "⚠ Source has errors · exported"} ${name} (${bytes} B${extra})`);
 }
 
 // ── Studio Boot & Live Frame Loop ────────────────────────────────────────────
@@ -7232,6 +7331,10 @@ async function boot() {
     if (status) status.textContent = "Camera / light orbit smoothly reset to center (0.5, 0.5)";
   });
 
+  const noWebGpu = (why = "") => {
+    setStatus(`No live picture: this browser has no working WebGPU${why ? ` (${why})` : ""} · the Mojo → WGSL compiler still works`);
+    document.getElementById("hud-gpu").textContent = "No WebGPU";
+  };
   if (navigator.gpu) {
     try {
       const adapter = await navigator.gpu.requestAdapter();
@@ -7286,6 +7389,16 @@ async function boot() {
           hwPill.className = "pill pill-ok";
           hwPill.title = `WebGPU Device · timestamp-query=${hasTimestampQuery}, shader-f16=${devHasF16}, subgroups=${hasSubgroups}, maxComputeWorkgroupSizeX=${maxWgX}`;
         }
+        device.addEventListener("uncapturederror", (e) => setStatus(`WebGPU error: ${e.error.message.split("\n")[0]}`));
+        device.lost.then((info) => {
+          device = null;
+          clearPipelines();
+          canvas.classList.add("stale");
+          const pill = document.getElementById("tint-pill");
+          pill.textContent = "GPU Connection Lost";
+          pill.className = "pill pill-err";
+          setStatus(`The graphics device stopped (${info.message || info.reason}) · reload the page to continue`);
+        });
         ctx = canvas.getContext("webgpu");
         format = navigator.gpu.getPreferredCanvasFormat();
         ctx.configure({ device, format, alphaMode: "premultiplied" });
@@ -7689,15 +7802,18 @@ async function boot() {
       } else {
         const hwPill = document.getElementById("hw-caps-pill");
         if (hwPill) { hwPill.textContent = "HW: No WebGPU Adapter"; hwPill.className = "pill pill-amber"; }
+        noWebGpu();
       }
     } catch (e) {
-      status.textContent = `WebGPU init note: ${e.message}`;
+      device = null;
+      noWebGpu(e.message);
       const hwPill = document.getElementById("hw-caps-pill");
       if (hwPill) { hwPill.textContent = "HW: WebGPU Unavailable"; hwPill.className = "pill pill-amber"; }
     }
   } else {
     const hwPill = document.getElementById("hw-caps-pill");
     if (hwPill) { hwPill.textContent = "HW: CPU / No WebGPU"; hwPill.className = "pill pill-amber"; }
+    noWebGpu();
   }
 
   const editor = document.getElementById("mojo-editor");
@@ -7733,10 +7849,10 @@ async function boot() {
     };
   }
 
-  document.getElementById("bench-mode-ray").onclick = () => { benchMode = "raymarch"; updateBenchModeUI(); };
-  document.getElementById("bench-mode-comp").onclick = () => { benchMode = "compute"; updateBenchModeUI(); };
-  document.getElementById("bench-mode-sg").onclick = () => { benchMode = "subgroups"; updateBenchModeUI(); };
-  document.getElementById("bench-mode-full").onclick = () => { benchMode = "full"; updateBenchModeUI(); };
+  document.getElementById("bench-mode-ray").onclick = () => setBenchMode("raymarch");
+  document.getElementById("bench-mode-comp").onclick = () => setBenchMode("compute");
+  document.getElementById("bench-mode-sg").onclick = () => setBenchMode("subgroups");
+  document.getElementById("bench-mode-full").onclick = () => setBenchMode("full");
   document.getElementById("btn-run-bench").onclick = runActiveBenchmark;
   document.getElementById("btn-copy-report").onclick = copyReportJson;
   const btnAutoPack = document.getElementById("btn-autopack");
@@ -7779,8 +7895,7 @@ async function boot() {
     const idx = parseInt(sel.value, 10);
     editor.value = PRESETS[idx].code;
     updateEditorGutter(editor.value);
-    benchMode = idx === 2 ? "compute" : idx === 9 ? "subgroups" : "raymarch";
-    updateBenchModeUI();
+    setBenchMode(idx === 2 ? "compute" : idx === 9 ? "subgroups" : "raymarch");
     compileAndRun();
   };
   let timer = null;
@@ -7791,7 +7906,7 @@ async function boot() {
   };
   document.getElementById("btn-dl-wgsl").onclick = () => {
     downloadText(lastWgsl, `flint_mojo_O${optLevel}.wgsl`);
-    if (status) status.textContent = `✔ Exported flint_mojo_O${optLevel}.wgsl (${lastWgsl.length} B)`;
+    exportNote(`flint_mojo_O${optLevel}.wgsl`, lastWgsl);
   };
   document.getElementById("btn-dl-json").onclick = () => {
     const jsonPayload = lastLayout
@@ -7804,21 +7919,21 @@ async function boot() {
         }, null, 2)
       : lastLayoutJson;
     downloadText(jsonPayload, "flint_bindings_layout.json", "application/json;charset=utf-8");
-    if (status) status.textContent = `✔ Exported flint_bindings_layout.json (${jsonPayload.length} B · std140/std430 layout)`;
+    exportNote("flint_bindings_layout.json", jsonPayload, " · std140/std430 layout");
   };
   document.getElementById("btn-dl-ts").onclick = () => {
     const tsPayload = lastHostGlue.tsCode || generateHostGlue(lastLayout, lastEntries).tsCode;
     downloadText(tsPayload, "flint_shader_bindings.ts", "text/typescript;charset=utf-8");
-    if (status) status.textContent = `✔ Exported flint_shader_bindings.ts (${tsPayload.length} B · TypeScript WebGPU Host Glue)`;
+    exportNote("flint_shader_bindings.ts", tsPayload, " · TypeScript WebGPU Host Glue");
   };
   document.getElementById("btn-dl-spv").onclick = () => {
     const spvBytes = emitSpirv15Binary(lastWgsl, lastLayout, lastEntries);
     downloadBinary(spvBytes, "flint_shader.spv", "application/octet-stream");
-    if (status) status.textContent = `✔ Exported flint_shader.spv (${spvBytes.byteLength} B · SPIR-V 1.5 magic 0x07230203)`;
+    exportNote("flint_shader.spv", spvBytes, " · SPIR-V 1.5 interface only: bindings + empty entry points, no shader code");
   };
   document.getElementById("btn-dl-mojo").onclick = () => {
     downloadText(editor.value, "flint_shader.mojo");
-    if (status) status.textContent = `✔ Exported flint_shader.mojo (${editor.value.length} B)`;
+    exportNote("flint_shader.mojo", editor.value);
   };
 
   // Interactive Canvas Controls (Pause/Play, Speed 1x/2x/0.5x, Resolution Scale 1x/0.5x)
@@ -7870,6 +7985,7 @@ async function boot() {
     if (ae && (ae.id === "mojo-editor" || ae.tagName === "TEXTAREA" || ae.tagName === "INPUT" || ae.tagName === "SELECT")) {
       return;
     }
+    if (ae && ae.tagName === "BUTTON" && ae.matches(":focus-visible")) return; // keyboard users press the button itself
     e.preventDefault();
     togglePlayPause();
   });
