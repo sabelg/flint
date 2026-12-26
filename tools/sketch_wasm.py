@@ -1327,7 +1327,7 @@ def compile_audio_worklet(mojo, source: Path, destination: Path, *, simd128: boo
         subprocess.run(link_args, check=True)
 
 
-def _runtime_object(mojo, backend, work, source, name, exports, *, callback=False, defines=()):
+def _runtime_object(mojo, backend, work, source, name, exports, *, callback=False, defines=(), plain_fma=False):
     source = Path(source).resolve(strict=True)
     ir = work / (name + ".ll")
     obj = work / (name + ".o")
@@ -1358,6 +1358,9 @@ def _runtime_object(mojo, backend, work, source, name, exports, *, callback=Fals
     for sym in exports:
         if not re.search(rf"^\s*define\b[^\n]*@{re.escape(sym)}\(", ir_text, re.MULTILINE):
             raise ValueError(f'{name} must export {sym} with abi("C").')
+    if plain_fma:
+        # WebAssembly has no fused multiply-add, so each one would be a call out of the module.
+        ir_text = ir_text.replace("@llvm.fma.", "@llvm.fmuladd.")
     backend.object(ir_text, obj, callback=callback)
     return obj
 
@@ -1553,7 +1556,9 @@ def compile_library(mojo, source: Path, destination: Path, exports, *, simd128: 
     Links `flint.wasm.heap_runtime` for memory. Its `flint_heap_alloc` and `flint_heap_free` exports
     let the page pass data in. Memory grows on demand, so the page must read `memory.buffer` again
     after each call. `math` says where functions such as `sin` come from: "host" imports them from the
-    page's `Math`, "linked" adds `flint.wasm.math_runtime` to the module.
+    page's `Math`, "linked" adds `flint.wasm.math_runtime` to the module. With "host", a fused
+    multiply-add becomes a multiplication and an addition inside the module, because calling the page
+    for each one is several times slower.
     """
     destination = Path(destination).resolve()
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -1561,7 +1566,7 @@ def compile_library(mojo, source: Path, destination: Path, exports, *, simd128: 
     with tempfile.TemporaryDirectory(prefix="flint-library-wasm-") as tmp:
         work = Path(tmp)
         obj = _runtime_object(mojo, backend, work, source, "library", tuple(exports),
-                              defines=("FLINT_NO_FILES=1",))
+                              defines=("FLINT_NO_FILES=1",), plain_fma=math == "host")
         heap = _runtime_object(mojo, backend, work, ROOT / "src/flint/wasm/heap_runtime.mojo", "heap", HEAP_EXPORTS)
         libc = work / "libc.o"
         backend.object(Path(__file__).with_name("wasm_libc.ll").read_text(encoding="utf-8"), libc)

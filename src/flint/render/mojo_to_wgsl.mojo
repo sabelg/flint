@@ -404,6 +404,10 @@ def _map_mojo_type_with_ct(t_in: String, ct_num_names: List[String], ct_num_raw:
         return String("texture_2d_array<f32>")
     if t == "TextureDepth2D":
         return String("texture_depth_2d")
+    if t == "TextureDepth2DArray":
+        return String("texture_depth_2d_array")
+    if t == "TextureDepthMultisampled2D":
+        return String("texture_depth_multisampled_2d")
     if t == "TextureStorage2D":
         return String("texture_storage_2d<rgba8unorm, write>")
     if t == "Sampler":
@@ -476,6 +480,27 @@ def _rewrite_expr_identifiers(expr: String) -> String:
                     out += "bitcast<" + _map_mojo_type(_slice_bytes(expr, i + 1, close)) + ">"
                     i = close + 1
                     continue
+            if tok == "Array" and i < n and b[i] == UInt8(91):
+                # Mojo `Array[T, N](a, b)` -> WGSL `array<T, N>(a, b)`
+                var open = 0
+                var close = i
+                while close < n:
+                    if b[close] == UInt8(91):
+                        open += 1
+                    elif b[close] == UInt8(93):
+                        open -= 1
+                        if open == 0:
+                            break
+                    close += 1
+                if close < n:
+                    out += _map_mojo_type(_slice_bytes(expr, i - 5, close + 1))
+                    i = close + 1
+                    continue
+            if tok.startswith("atomic") and i + 1 < n and b[i] == UInt8(40) and b[i + 1] != UInt8(38):
+                # Mojo `atomic_add(count, 1)` -> WGSL `atomicAdd(&count, 1)`
+                out += _rewrite_expr_identifiers(tok) + "(&"
+                i += 1
+                continue
             if tok == "array_length" and i < n and b[i] == UInt8(40):
                 # Mojo `array_length(items)` -> WGSL `arrayLength(&items)`
                 out += "arrayLength(&"

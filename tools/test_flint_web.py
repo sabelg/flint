@@ -190,6 +190,44 @@ def fs_main(@location(0) uv: Vec2) -> Vec4 @location(0):
         self.assertIn("texture_2d_array<f32>", wgsl)
         self.assertIn("arrayLength(&weights)", wgsl)
 
+    @unittest.skipUnless(_wasm_tools(), "needs Mojo")
+    def test_depth_pictures_counters_and_lists_in_expressions(self):
+        shader = self.dir / "count.mojo"
+        shader.write_text("""@texture(0, 0)
+var shadows: TextureDepth2DArray
+@texture(0, 1)
+var depth: TextureDepthMultisampled2D
+@sampler(0, 2)
+var near: ComparisonSampler
+@storage(0, 3, read_write)
+var counts: Array[AtomicU32]
+
+@compute(64)
+def main(id: UVec3 @builtin(global_invocation_id)):
+    var step = Array[UInt32, 3](1u, 2u, 4u)[id.x % 3u]
+    var lit = textureSampleCompareLevel(shadows, near, Vec2(0.5), 1, 0.5) + textureLoad(depth, IVec2(id.xy), 0)
+    if lit > 0.5:
+        var _ = atomic_add(counts[step], 1u)
+""")
+        wgsl = flint_web.compile_shader(flint_web._report_tool(shutil.which("mojo"), None), shader, 3)["wgsl"]
+        for text in ("texture_depth_2d_array", "texture_depth_multisampled_2d", "sampler_comparison",
+                     "array<u32, 3>(1u, 2u, 4u)[", "atomicAdd(&counts["):
+            self.assertIn(text, wgsl)
+
+    @unittest.skipUnless(_wasm_tools(), "needs Mojo")
+    def test_multiply_add_stays_in_the_module(self):
+        project = self.dir / "power"
+        project.mkdir()
+        (project / "app.mojo").write_text("""from std.math import exp
+
+
+@export("grow")
+def grow(x: Float64) abi("C") -> Float64:
+    return exp(x).fma(2.0, x)
+""")
+        flint_web.build(project, self.dir / "out", mojo=shutil.which("mojo"))
+        self.assertNotIn(b"\x03fma", (self.dir / "out/app.wasm").read_bytes())
+
 
 if __name__ == "__main__":
     unittest.main()
