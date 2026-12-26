@@ -4230,24 +4230,6 @@ w 10.2m .5m 15.8m 2.9m 5x1 #1c1e20
 w 9.8m T-3.0m 15.8m T-1.0m 5x1 #1c1e20
 w 2.0m T-3.0m 5.0m T-1.2m 3x1 #2c2826
 b -.6m T-.35m 17m T0m 1.0 #2c2826
-F White house with tall window | 3299.01 2625.4 195.6 | 39.1960344 -106.8288885 15 0 | stucco #b9b3a5 | city | city | cap 0
-g -.3m 6.4m T-.8m T2.2m #b9b3a5 stucco #33363c
-e 1.8m 4.4m 0m T.2m 0 .5 #b9b3a5 stucco
-f 2.05m .5m 4.15m 2.9m .52 #1f2a30 glass
-f 2.05m 3.3m 4.15m T-.2m .52 #1f2a30 glass
-b 3.02m .5m 3.14m T-.2m .56 #2a2c30
-b 2.05m T-1.5m 4.15m T-1.4m .56 #2a2c30
-w 8.0m .8m 11.4m 2.6m 4x1 #2a2c30
-w 8.0m T-2.6m 11.4m T-.9m 4x1 #2a2c30
-w 13.0m .8m 15.6m 2.6m 3x1 #2a2c30
-F White house with tall window side | 3288.82 2614.88 195.6 | 39.1960344 -106.8288885 15 0 | stucco #b9b3a5 | city | city | cap 0
-v .6m 0m 4.6m 2.8m 1.2 #2a2c30 plain
-w 1.0m T-2.6m 5.0m T-.9m 4x1 #2a2c30
-F White house with tall window west | 3291.75 2620.25 285.6 | 39.1960344 -106.8288885 15 0 | stucco #b9b3a5 | city | city | cap 0
-w 0.91m .8m 2.11m 2.40m 2x1 #2a2c30
-w 0.91m T-2.25m 2.11m T-.65m 2x1 #2a2c30
-w 3.92m .8m 5.12m 2.40m 2x1 #2a2c30
-w 3.92m T-2.25m 5.12m T-.65m 2x1 #2a2c30
 F Blue-grey house with arches | 3241.41 2642.64 16 | 39.1960344 -106.8288885 195 0 | clap #59656f | city | city | cap 0
 g .6m 5.6m T-1.2m T1.6m #59656f clap #d8d5cb
 w 1.9m T-3.8m 4.3m T-.4m 2x3 #d8d5cb A
