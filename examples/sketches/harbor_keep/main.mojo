@@ -27,7 +27,7 @@ from scene import (
 def _pad4(n: Int) -> String:
     var s = String(n)
     while s.byte_length() < 4:
-        s = "0" + s
+        s = String("0", s)
     return s^
 
 

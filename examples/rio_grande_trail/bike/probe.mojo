@@ -1,4 +1,4 @@
-"""How fast and how good is the trail when drawn live?  probe FOLDER OUT W H MODE"""
+"""How fast and how good is the trail when drawn live? Usage: `probe FOLDER OUT W H MODE`."""
 from std.sys import argv
 from flint.assets.image import write_png
 from flint.core.serial import BlobReader
