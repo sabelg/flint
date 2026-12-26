@@ -104,7 +104,9 @@ from flint.assets.retopo_bake import (
 from flint.assets.uv_unwrap import UnwrapConfig, UvUnwrapConfig, unwrap_mesh, unwrap_mesh_uvs, uv_report, uv_unwrap
 from flint.assets.server import AssetServer
 from flint.assets.watcher import AssetWatcher
-from flint.assets.gltf_resources import embed_gltf, unsupported_required_extension
+from flint.assets.gltf_resources import (
+    embed_gltf, read_gltf_resource, resolve_gltf_relative_confined, unsupported_required_extension,
+)
 from flint.assets.json import parse_json
 from flint.assets.ktx2 import (
     DFD_MODEL_RGBSDA,
@@ -2571,6 +2573,25 @@ def test_pillar11_v11c_usd_ktx2_gltf_depgraph_bake_unrender6dof() raises:
     assert_true(write_file_durable(bin_p, bin_v2, sync=False))
     var ddc_k2 = compute_cook_cache_key(gltf_b, gmeta, gltf_p)
     assert_true(ddc_k1 != ddc_k2)
+    # Import, dependency tracking and cache invalidation must agree on the sidecar.
+    var sidecars = List[String]()
+    var payload = read_gltf_resource("./sub/../box%2Ebin", gltf_dir, sidecars)
+    assert_equal(len(payload), 4)
+    assert_equal(payload[0], UInt8(2))
+    assert_equal(len(sidecars), 1)
+    dg.scan_asset_dependencies(gltf_p, "models/box.gltf")
+    var box_users = dg.dependents_of("models/box.bin")
+    assert_equal(len(box_users), 1)
+    assert_equal(box_users[0], "models/box.gltf")
+    for bad_uri in [String("../box.bin"), String("sub/../../box.bin"),
+                    String("sub/%2e%2e/box.bin"), String("%2Fbox.bin"),
+                    String("sub/../%2e%2e/box.bin")]:
+        var rejected = False
+        try:
+            _ = resolve_gltf_relative_confined(bad_uri, gltf_dir)
+        except:
+            rejected = True
+        assert_true(rejected)
     _ = remove_file(gltf_p)
     _ = remove_file(bin_p)
 

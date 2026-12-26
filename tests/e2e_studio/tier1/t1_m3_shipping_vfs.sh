@@ -599,7 +599,13 @@ MOJO
 
 # Exercise creation, pin validation, Studio scene edits and packaging on one new project.
 scaffold_project="${TMPD}/m3_new_proj"
-if ! bash "${ROOT}/tools/flint.sh" new "$scaffold_project"; then
+if [[ "${1:-}" == --scaffold ]]; then
+    scaffold_project="${2:?missing prebuilt scaffold path}"
+    if [[ ! -x "$scaffold_project/build/m3_new_proj" ]]; then
+        fail_test "t1_m3_f26_new_scaffold_main_flscn_and_config" "missing scaffold executable"
+        print_summary_and_exit
+    fi
+elif ! bash "${ROOT}/tools/flint.sh" new "$scaffold_project"; then
     fail_test "t1_m3_f26_new_scaffold_main_flscn_and_config" "flint.sh new failed"
     print_summary_and_exit
 fi

@@ -520,9 +520,7 @@ from flint.render.aaa_froxel_volumetrics import (
     AAA_FROXEL_Z,
     froxel_inject_and_reproject_shader,
     froxel_ping_word_offset,
-    froxel_pong_word_offset,
     froxel_prefix_integrate_shader,
-    froxel_prefix_lut_word_offset,
     froxel_raymarch_integrate_shader,
 )
 from flint.render.aaa_gpu_particles import (
@@ -2843,6 +2841,7 @@ struct FlintAaaVulkanRenderer(Movable):
     var bulk_materials_dirty: Bool
     var slot_pending_n_inst: List[Int]
     var layout_out_ldr: Int
+    var layout_froxel_base: Int
 
     def __init__(
         out self,
@@ -3747,6 +3746,7 @@ struct FlintAaaVulkanRenderer(Movable):
         self.bulk_materials_dirty = False
         self.slot_pending_n_inst = List[Int]()
         self.layout_out_ldr = 0
+        self.layout_froxel_base = 0
 
         self.active = self._init_vulkan_pipeline()
 
@@ -14893,6 +14893,7 @@ struct FlintAaaVulkanRenderer(Movable):
                 or self.sota_gi.mode == SOTA_GI_MODE_WRC
             )
             var core_hist = max_pix
+            self.layout_froxel_base = froxel_ping_word_offset(max_pix)
             self.layout_out_ldr = 0
             if need_raster_fb:
                 core_hist = rt_shadow_raw_offset(max_pix) + rt_shadow_total_words(max_pix) + raster_fallback_history_words(max_pix)
@@ -14901,8 +14902,14 @@ struct FlintAaaVulkanRenderer(Movable):
                 core_hist = rt_shadow_raw_offset(max_pix) + rt_shadow_total_words(max_pix)
                 self.layout_out_ldr = max_pix * 24
             elif need_froxel_reg:
-                core_hist = rt_shadow_raw_offset(max_pix)
-                self.layout_out_ldr = max_pix * 24
+                # The fixed RT layout leaves 44 words per pixel before fog.
+                # Without GI or reflections we only need the output image.
+                # Pack all three grids after it to fit 128 MiB descriptors.
+                if need_spec_reblur_reg or need_svgf_reg:
+                    self.layout_out_ldr = max_pix * 24
+                else:
+                    self.layout_froxel_base = max_pix
+                core_hist = self.layout_froxel_base + 3 * AAA_FROXEL_GRID_WORDS
             elif need_spec_reblur_reg:
                 core_hist = max_pix * 44
                 self.layout_out_ldr = max_pix * 24
@@ -20026,9 +20033,11 @@ struct FlintAaaVulkanRenderer(Movable):
         ctx.use_prof = use_prof
         ctx.next_q = next_q
         ctx.q_limit = q_limit
-        ctx.frox_in = froxel_ping_word_offset(max_pix) if (self.frame_index & 1) == 0 else froxel_pong_word_offset(max_pix)
-        ctx.frox_out = froxel_pong_word_offset(max_pix) if (self.frame_index & 1) == 0 else froxel_ping_word_offset(max_pix)
-        ctx.frox_prefix = froxel_prefix_lut_word_offset(max_pix)
+        var frox_ping = self.layout_froxel_base
+        var frox_pong = frox_ping + AAA_FROXEL_GRID_WORDS
+        ctx.frox_in = frox_ping if (self.frame_index & 1) == 0 else frox_pong
+        ctx.frox_out = frox_pong if (self.frame_index & 1) == 0 else frox_ping
+        ctx.frox_prefix = frox_pong + AAA_FROXEL_GRID_WORDS
         ctx.spec_in_off = spec_reblur_raw_offset(max_pix)
         ctx.safe_bloom_mip_off = AAA_POST_BLOOM_BASE + max_pix * 8
         ctx.prims_word_offset = prims_word_offset

@@ -157,7 +157,9 @@ def main() raises:
         raise Error("NavPlugin/NavMesh bake & query failed in aux_app")
     aux_app.shutdown()
 
-    var studio = FlintStudioState(headless=True, width=320, height=180, worker_threads=0)
+    var studio = FlintStudioState(
+        headless=True, width=320, height=180, worker_threads=0, project_root=proj_dir
+    )
     studio.look_at(Vec3(-6.5, 4.2, -9.5), Vec3(0.0, 1.0, 0.0))
 
     _ = studio.spawn_entity(

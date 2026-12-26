@@ -64,11 +64,42 @@ def decode_gltf_data_uri(uri: String) raises -> List[UInt8]:
     return out^
 
 
+def _gltf_remove_dot_segments(uri: String) raises -> String:
+    """Reduce literal URI dot segments without ever stepping above the model directory."""
+    if uri.find("..") < 0:
+        return uri
+    var parts = List[String]()
+    var raw = uri.as_bytes()
+    var start = 0
+    for i in range(len(raw) + 1):
+        if i < len(raw) and raw[i] != 47:
+            if raw[i] < 32 or raw[i] == 92 or raw[i] == 127:
+                raise Error("Invalid byte in glTF URI")
+            continue
+        var part = String(uri[byte=start:i])
+        start = i + 1
+        if part == "..":
+            if len(parts) == 0:
+                raise Error("glTF resource outside the model directory")
+            _ = parts.pop()
+        elif part and part != ".":
+            parts.append(part^)
+    var result = String()
+    for part in parts:
+        if result:
+            result += "/"
+        result += part
+    return result^
+
+
 def resolve_gltf_relative_confined(uri: String, base: String) raises -> ConfinedPath:
     """Validates and confines a model-relative glTF resource URI beneath `base` without reading it."""
     if not uri or uri.startswith("/") or uri.find(":") >= 0 or uri.find("?") >= 0 or uri.find("#") >= 0:
         raise Error("Expected a model-relative glTF resource URI: " + uri)
-    var s = uri.as_bytes()
+    # Normalize before decoding. Encoded parent segments still face the
+    # strict filesystem checks, as do absolute paths and symlinks.
+    var normalized = _gltf_remove_dot_segments(uri)
+    var s = normalized.as_bytes()
     var path = List[UInt8](capacity=len(s))
     var i = 0
     while i < len(s):

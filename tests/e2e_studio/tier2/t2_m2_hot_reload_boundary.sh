@@ -668,7 +668,7 @@ test_f25_bt_json_and_game_flow_boundary() {
     cat >"$probe_src" <<MOJO
 from std.math import isfinite
 from flint.ai import BT_SUCCESS, BehaviorTree, Blackboard, BtExecutionState
-from flint.app import GameStateMachine, GameTimer, SaveSlotStore, Tween
+from flint.app.flow import GameStateMachine, GameTimer, SaveSlotStore, Tween
 
 def main() raises:
     # 1. Corrupt BT JSON must fail cleanly and preserve existing valid tree
@@ -712,8 +712,9 @@ def main() raises:
         raise Error("Tween corrupted state under negative/NaN dt")
 MOJO
 
-    if ! "$MOJO_BIN" build -I "${ROOT}/src" "${E2E_MOJO_OPT:--O3}" --fp-mode contract=off --Werror "$probe_src" -o "$probe_bin" >/dev/null 2>&1; then
-        fail_test "t2_m2_f25_bt_json_and_game_flow_boundary" "M5 BehaviorTree.load_json / GameFlow boundary contract pending"
+    if ! "$MOJO_BIN" build -I "${ROOT}/src" "${E2E_MOJO_OPT:--O3}" --fp-mode contract=off --Werror "$probe_src" -o "$probe_bin" >"$TMPD/bt_flow_build.log" 2>&1; then
+        tail -n 20 "$TMPD/bt_flow_build.log" >&2
+        fail_test "t2_m2_f25_bt_json_and_game_flow_boundary" "BehaviorTree and GameFlow probe failed to compile"
         return
     fi
 

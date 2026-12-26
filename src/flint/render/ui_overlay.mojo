@@ -584,9 +584,12 @@ def aaa_ui_overlay_shader(
     var tile_x1 = s.fadd(tile_x0, s.float(16.0))
     var tile_y1 = s.fadd(tile_y0, s.float(16.0))
 
-    # Workgroup Shared Memory for chunked 256-prim binning, rank sort & race-free glass backdrop LDS
+    # Workgroup Shared Memory for chunked 256-prim binning, ordered compaction & race-free glass backdrop LDS
     var shared_cnt = s.workgroup_array_u32(1)
-    var shared_prims = s.workgroup_array_u32(TILE_PRIM_CAP)
+    var hit_masks = s.workgroup_array_u32(TILE_PRIM_CAP // 32)
+    var rect_color = s.workgroup_array_u32(TILE_PRIM_CAP)
+    var rect_lo = s.workgroup_array_u32(TILE_PRIM_CAP)
+    var rect_hi = s.workgroup_array_u32(TILE_PRIM_CAP)
     var ordered_prims = s.workgroup_array_u32(TILE_PRIM_CAP)
     var bg_lds_r = s.workgroup_array_f32(256)
     var bg_lds_g = s.workgroup_array_f32(256)
@@ -609,6 +612,9 @@ def aaa_ui_overlay_shader(
 
     s.begin_if(s.ieq(local_idx, s.uint(0)))
     s.store_workgroup_u32(shared_cnt[0], shared_cnt[1], s.uint(0), s.uint(0))
+    s.end_if()
+    s.begin_if(s.ult(local_idx, s.uint(UInt32(TILE_PRIM_CAP // 32))))
+    s.store_workgroup_u32(hit_masks[0], hit_masks[1], local_idx, s.uint(0))
     s.end_if()
     s.workgroup_barrier()
 
@@ -683,8 +689,39 @@ def aaa_ui_overlay_shader(
         ),
     )
     s.begin_if(s.logical_not(outside))
-    var slot = s.atomic_add_workgroup_u32(shared_cnt[0], shared_cnt[1], s.uint(0), s.uint(1))
-    s.store_workgroup_u32(shared_prims[0], shared_prims[1], slot, cand_p)
+    # Each invocation owns one unique bit. Atomic addition cannot carry
+    # into another bit because a lane contributes at most once per chunk.
+    var mask_word = s.shr(local_idx, s.uint(5))
+    var mask_bit = s.shl(s.uint(1), s.bit_and(local_idx, s.uint(31)))
+    _ = s.atomic_add_workgroup_u32(hit_masks[0], hit_masks[1], mask_word, mask_bit)
+    _ = s.atomic_add_workgroup_u32(shared_cnt[0], shared_cnt[1], s.uint(0), s.uint(1))
+
+    # Cache clipped integer rectangles once per tile. Pixel centers are at
+    # least half a pixel from every edge, so SDF coverage is exactly 0 or 1.
+    # Translucency, rounding, effects, fractional edges and HDR use the SDF.
+    s.store_workgroup_u32(rect_color[0], rect_color[1], local_idx, s.uint(0))
+    var plain = s.logical_and(s.ieq(c_hdr, s.uint(0)), s.ieq(s.bitcast_uint(c_p0), s.uint(0)))
+    var sdr = s.logical_not(s.logical_or(is_hdr10, is_scrgb))
+    s.begin_if(s.logical_and(plain, sdr))
+    var rgba = s.load_word(b_post, s.iadd(base_w, s.uint(10)))
+    var exact = s.ieq(s.shr(rgba, s.uint(24)), s.uint(255))
+    var coords = (rx0, ry0, rx1, ry1)
+    comptime for edge in range(4):
+        var v = coords[edge]
+        var integral = s.ieq(s.bitcast_uint(v), s.bitcast_uint(s.ffloor(v)))
+        var fits = s.logical_and(s.fge(v, s.float(0.0)), s.fge(s.float(65535.0), v))
+        exact = s.logical_and(exact, s.logical_and(integral, fits))
+    var positive = s.logical_and(s.fgt(rx1, rx0), s.fgt(ry1, ry0))
+    s.begin_if(s.logical_and(exact, positive))
+    var lo_x = s.uint_from_float(s.nmax(rx0, ccx0_f))
+    var lo_y = s.uint_from_float(s.nmax(ry0, ccy0_f))
+    var hi_x = s.uint_from_float(s.nmin(rx1, ccx1_f))
+    var hi_y = s.uint_from_float(s.nmin(ry1, ccy1_f))
+    s.store_workgroup_u32(rect_lo[0], rect_lo[1], local_idx, s.bit_or(lo_x, s.shl(lo_y, s.uint(16))))
+    s.store_workgroup_u32(rect_hi[0], rect_hi[1], local_idx, s.bit_or(hi_x, s.shl(hi_y, s.uint(16))))
+    s.store_workgroup_u32(rect_color[0], rect_color[1], local_idx, rgba)
+    s.end_if()
+    s.end_if()
     s.end_if()
     s.end_if()
     s.workgroup_barrier()
@@ -730,21 +767,19 @@ def aaa_ui_overlay_shader(
     s.store(bg_loaded, s.uint(1))
     s.end_if()
 
-    # Parallel rank-sort `shared_prims[0..chunk_hits-1]` back into exact painter's draw order
-    s.begin_if(s.ult(local_idx, chunk_hits))
-    var mine = s.load_workgroup_u32(shared_prims[0], shared_prims[1], local_idx)
-    var rank_var = s.uvar(s.uint(0))
-    var j_var = s.uvar(s.uint(0))
-    s.begin_loop()
-    var j = s.load_u(j_var)
-    s.break_if(s.uge(j, chunk_hits))
-    var other = s.load_workgroup_u32(shared_prims[0], shared_prims[1], j)
-    s.begin_if(s.ult(other, mine))
-    s.store(rank_var, s.iadd(s.load_u(rank_var), s.uint(1)))
-    s.end_if()
-    s.store(j_var, s.iadd(j, s.uint(1)))
-    s.end_loop()
-    s.store_workgroup_u32(ordered_prims[0], ordered_prims[1], s.load_u(rank_var), mine)
+    # Stable prefix rank in eight words instead of scanning up to 256
+    # neighbors for every hit. OpBitCount works without subgroup extensions.
+    var word_idx = s.shr(local_idx, s.uint(5))
+    var lane_bit = s.shl(s.uint(1), s.bit_and(local_idx, s.uint(31)))
+    var own_mask = s.load_workgroup_u32(hit_masks[0], hit_masks[1], word_idx)
+    s.begin_if(s.ine(s.bit_and(own_mask, lane_bit), s.uint(0)))
+    comptime OP_BIT_COUNT: UInt32 = 205
+    var rank = s.unary(OP_BIT_COUNT, s.type_uint, s.bit_and(own_mask, s.isub(lane_bit, s.uint(1))))
+    comptime for wi in range(TILE_PRIM_CAP // 32 - 1):
+        var word = s.load_workgroup_u32(hit_masks[0], hit_masks[1], s.uint(UInt32(wi)))
+        var n = s.unary(OP_BIT_COUNT, s.type_uint, word)
+        rank = s.iadd(rank, s.select_u(s.ult(s.uint(UInt32(wi)), word_idx), n, s.uint(0)))
+    s.store_workgroup_u32(ordered_prims[0], ordered_prims[1], rank, cand_p)
     s.end_if()
     s.workgroup_barrier()
 
@@ -755,6 +790,22 @@ def aaa_ui_overlay_shader(
     s.break_if(s.uge(i, chunk_hits))
 
     var prim_idx = s.load_workgroup_u32(ordered_prims[0], ordered_prims[1], i)
+    # Chunks start on 256-entry boundaries. Keep even speculative SIMD loads
+    # from inactive lanes within the local arrays on software Vulkan.
+    var lane = s.bit_and(prim_idx, s.uint(UInt32(TILE_PRIM_CAP - 1)))
+    var solid = s.load_workgroup_u32(rect_color[0], rect_color[1], lane)
+    s.begin_if(s.ine(solid, s.uint(0)))
+    var lo = s.load_workgroup_u32(rect_lo[0], rect_lo[1], lane)
+    var hi = s.load_workgroup_u32(rect_hi[0], rect_hi[1], lane)
+    var inside_x = s.logical_and(s.uge(gx, s.bit_and(lo, s.uint(65535))), s.ult(gx, s.bit_and(hi, s.uint(65535))))
+    var inside_y = s.logical_and(s.uge(gy, s.shr(lo, s.uint(16))), s.ult(gy, s.shr(hi, s.uint(16))))
+    s.begin_if(s.logical_and(inside_x, inside_y))
+    var rgb = _emit_unpack_flint_argb(s, solid)
+    s.store(accum_r, rgb[0])
+    s.store(accum_g, rgb[1])
+    s.store(accum_b, rgb[2])
+    s.end_if()
+    s.begin_else()
     var pb = s.iadd(prims_off, s.imul(prim_idx, s.uint(16)))
 
     # Scissor clip rect check
@@ -1712,13 +1763,15 @@ def aaa_ui_overlay_shader(
 
     s.end_if()  # in_box
     s.end_if()  # in_clip
+    s.end_if()  # cached solid rectangle or general SDF
 
     s.store(i_var, s.iadd(i, s.uint(1)))
     s.end_loop()
     s.end_if()  # in_screen
 
-    s.workgroup_barrier()
     s.end_if()  # chunk_hits != 0
+    # Even an empty tile must finish reading the count before lane zero resets it.
+    s.workgroup_barrier()
 
     s.store(chunk_base_var, s.iadd(chunk_base, s.uint(UInt32(TILE_PRIM_CAP))))
     s.end_loop()
