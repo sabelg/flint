@@ -4,6 +4,7 @@ Each `.flfig` here is a complete rigged character in one text file: body and lim
 
 - **Wren** (`wren.flfig`) is a lamplighter with a walk and an idle clip.
 - **Tavi** (`tavi.flfig`) is a storm kite dancer with seven expressions and a filmed entrance. Flint's spring solver moves her hair, sash and kite ribbons.
+- **Vesna** (`vesna.flfig`) is a comet duelist with a catwalk strut and a standing pose. Her steps were solved from foot paths, so her feet hold the runway. `pace` in `vesna.json` is the speed of the runway in metres per second.
 
 ```bash
 python3 tools/flint_cli.py figure build examples/figure/wren.flfig --out build/wren.glb --sheet build/wren.png

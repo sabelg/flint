@@ -314,6 +314,26 @@ def test_tavi() raises:
         assert_true(abs(low) < 0.02, "Tavi's feet leave the ground in her stance")
 
 
+def test_vesna() raises:
+    var data = read_bytes("examples/figure/vesna.flfig")
+    var figure = build_figure_source(String(from_utf8_lossy=data))
+    assert_true(figure.report.ok(), figure.report.to_json())
+    for clip in range(2):
+        for low in figure_clip_ground(figure.model, clip):
+            assert_true(abs(low) < 0.01, "Vesna's feet leave the ground")
+    # While a foot carries her it moves back at one speed, the speed in vesna.json, so it does not slide on the runway.
+    var toe = -1
+    for i in range(len(figure.model.nodes)):
+        toe = i if figure.model.nodes[i].name == "toe.L" else toe
+    var at = List[Vec3]()
+    for time in [Float32(0.15), Float32(0.40)]:
+        figure.model.sample_clip(0, time)
+        figure.model.transforms_revision += 1
+        at.append(figure.model.global_transforms()[toe].transform_point(Vec3()))
+    assert_true(abs((at[0].z - at[1].z) / 0.25 - 0.806) < 0.03, "Vesna's foot slides")
+    assert_true(abs(at[0].x - at[1].x) < 0.01 and at[0].x < 0.04, "her steps do not meet the middle line")
+
+
 def test_wren() raises:
     var data = read_bytes("examples/figure/wren.flfig")
     assert_true(len(data) > 0, "run from the repository root")
@@ -341,4 +361,5 @@ def main() raises:
     test_faces_physics_and_camera()
     test_new_errors_name_the_line()
     test_tavi()
-    print("PASS character recipes: 13 checks")
+    test_vesna()
+    print("PASS character recipes: 14 checks")

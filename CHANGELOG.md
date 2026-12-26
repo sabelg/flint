@@ -22,6 +22,8 @@ Short hashes point at the commits.
   hair, sashes and ribbons through Flint's spring solver, `aim` keeps ropes and kite lines attached, and
   `flint figure faces` and `film` show the result. `--look anime` draws flat tones with ink lines. The example
   is Tavi, a storm kite dancer, in `examples/figure/tavi.flfig`.
+- **Characters:** Vesna, a comet duelist in `examples/figure/vesna.flfig`, struts down a runway that moves at the
+  speed of her feet. The figure viewer reads that speed from `pace` in the page settings.
 - **Examples:** `examples/flint_place` turns open map data into a town you can cycle, walk, drive and fly
   through in the browser (Mojo WebAssembly physics, hand-written WebGPU). The first town is Aspen; the
   `flint-place` skill explains how to build another.

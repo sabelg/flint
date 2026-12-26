@@ -1,0 +1,46 @@
+{
+  "title": "Vesna, comet duelist",
+  "name": "Vesna",
+  "text": "Comet duelist, modelled in numbers with Flint. Her hair and coat-tails run on its physics.",
+  "label": "Vesna, a tall duelist with long platinum hair and an emerald corset, walking down a runway. Drag or use the arrow keys to turn her.",
+  "search": "An interactive 3D anime character viewer. Vesna is an original comet duelist with long platinum hair, an emerald corset with split coat-tails, black trousers and ivory heeled boots. She struts down an endless runway at dusk with one hand on her hip. Switch to a standing pose, try six facial expressions, turn the camera, zoom in, or view her as plain clay. She was modelled and animated in code with Flint.",
+  "first": "Walk",
+  "still": "Pose",
+  "clips": [
+    [
+      "Walk",
+      "Walk"
+    ],
+    [
+      "Pose",
+      "Pose"
+    ]
+  ],
+  "next": {},
+  "faces": [
+    "Calm",
+    "Focus",
+    "Grin",
+    "Wink",
+    "Shout",
+    "Surprise"
+  ],
+  "sky": true,
+  "pace": {
+    "Walk": 0.806
+  },
+  "yaw": -0.42,
+  "pitch": 0.03,
+  "faceYaw": -0.22,
+  "light": {
+    "size": 1.5,
+    "height": 0.9
+  },
+  "frame": {
+    "middle": 0.92,
+    "tall": 2.05,
+    "face": 1.585,
+    "near": 0.5,
+    "fit": 0.62
+  }
+}

@@ -23,6 +23,7 @@ nav i{width:1px;background:#4a565e;margin:8px 2px}
 button{min-height:44px;padding:0 clamp(.5rem,2.4vw,1rem);border:0;border-radius:8px;background:none;color:inherit;font:inherit;cursor:pointer}
 button[aria-pressed=true]{background:#e2ab45;color:#1d1a12}
 button:focus-visible,canvas:focus-visible{outline:2px solid #9fd8d2}
+@media(max-width:600px){.sky header p{display:none}}
 @media(max-width:430px){nav{gap:1px;padding:4px}button{padding:0 .42rem;font-size:.94rem}}
 #note{position:fixed;inset:0;display:grid;place-items:center;text-align:center;padding:2rem}
 #note[hidden]{display:none}
@@ -126,8 +127,14 @@ async function start() {
     `in vec3 C; uniform vec3 color,glow; uniform float rough,metal; out vec4 o; void main(){ o=vec4(sqrt(color*C*.035+vec3(.004,.002,.004)),1); }`);
   const depth = program(gl, SKIN + `uniform mat4 sun; void main(){ gl_Position=sun*(skin()*vec4(p,1)); }`, `void main(){}`);
   const FLAT = "vec3 paint(vec3 c){ return mix(12.92*c,1.055*pow(max(c,vec3(1e-5)),vec3(1./2.4))-.055,step(.0031308,c)); }\n";
-  const floor = program(gl, `uniform mat4 view; out vec3 P; void main(){ vec2 q=vec2(gl_VertexID&1,gl_VertexID>>1)*2.-1.; P=vec3(q.x*3.,0,q.y*3.); gl_Position=view*vec4(P,1); }`,
-    SHADOW + FLAT + `in vec3 P; uniform float open, burst; out vec4 o; void main(){ float d=length(P.xz);
+  const floor = program(gl, `uniform mat4 view; uniform float far; out vec3 P; void main(){ vec2 q=vec2(gl_VertexID&1,gl_VertexID>>1)*2.-1.; P=vec3(q.x*3.,0,q.y*far); gl_Position=view*vec4(P,1); }`,
+    SHADOW + FLAT + `in vec3 P; uniform float open, burst, travel; out vec4 o; void main(){ float d=length(P.xz);
+      if(open>1.5){
+        // A long runway that slides under a walking figure at the speed of her feet.
+        float x=abs(P.x), e=fwidth(x), z=P.z+travel, f=fwidth(z); if(x>1.12) discard;
+        float bar=abs(fract(z/1.2-x*.32)-.5)*1.2; vec3 c=mix(vec3(.155,.085,.215),vec3(.225,.125,.290),smoothstep(f,-f,bar-.30)*smoothstep(.55,.0,f));
+        c=mix(c,vec3(.93,.60,.20),smoothstep(e,-e,abs(x-.98)-.030)); c=mix(c,vec3(.070,.035,.110),smoothstep(-e,e,x-1.075));
+        c*=mix(.42,1.,smoothstep(.4,.6,lit(P))); o=vec4(paint(mix(c,vec3(.80,.38,.32),smoothstep(3.5,13.,abs(P.z))*.75)),1); return; }
       if(open>.5){
         // A round stone roof in flat colours, with a wind rose let into it.
         float e=fwidth(d), a=atan(P.x,P.z), rose=abs(cos(a*2.)); float on=smoothstep(.4,.6,lit(P));
@@ -161,7 +168,9 @@ async function start() {
   views.append(...PAGE.clips.map(([text, clip]) => button(text, "clip", clip)), document.createElement("i"), button("Anime", "look", "anime"), button("Clay", "look", "clay"));
   if (PAGE.faces.length) { faces.hidden = false; faces.append(...PAGE.faces.map(name => button(name, "face", name))); }
   const pressed = () => { for (const kind of ["clip", "look", "face"]) document.querySelectorAll(`[data-${kind}]`).forEach(b => b.setAttribute("aria-pressed", b.dataset[kind] === state[kind])); };
-  const go = (clip, soft) => { state.clip = clip; state.time = 0; state.play = true; state.blend = soft ? 1 : 0; pressed(); };
+  // How far the runway has moved, in step with the held poses.
+  let walked = 0; const pace = () => (PAGE.pace && PAGE.pace[state.clip] || 0) * (state.look === "anime" ? Math.floor(state.time * 12 + 1e-6) / 12 : state.time);
+  const go = (clip, soft) => { walked = (walked + pace()) % 1.2; state.clip = clip; state.time = 0; state.play = true; state.blend = soft ? 1 : 0; pressed(); };
   document.querySelectorAll("[data-clip]").forEach(b => b.onclick = () => { if (PAGE.shots[b.dataset.clip]) { state.free = false; state.face = ""; } go(b.dataset.clip, !PAGE.shots[b.dataset.clip]); });
   document.querySelectorAll("[data-look]").forEach(b => b.onclick = () => { state.look = state.look === b.dataset.look ? "" : b.dataset.look; pressed(); });
   // A face is easier to see up close, so choosing one also moves the camera in.
@@ -229,7 +238,7 @@ async function start() {
       const px = clamp(3.1 / tall, 1.1, 2.6) * dpr; gl.useProgram(ink.p); gl.uniformMatrix4fv(ink.u("view"), false, view); gl.uniform2f(ink.u("line"), 2 * px / w, 2 * px / h);
       gl.enable(gl.CULL_FACE); gl.cullFace(gl.FRONT); draw(ink, true, true); gl.disable(gl.CULL_FACE);
     }
-    gl.useProgram(floor.p); gl.uniform1f(floor.u("open"), PAGE.sky ? 1 : 0); gl.uniform1f(floor.u("burst"), PAGE.shots[state.clip] && PAGE.burst && state.time >= PAGE.burst ? state.time - PAGE.burst : 9); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    gl.useProgram(floor.p); gl.uniform1f(floor.u("open"), PAGE.pace ? 2 : PAGE.sky ? 1 : 0); gl.uniform1f(floor.u("far"), PAGE.pace ? 16 : 3); gl.uniform1f(floor.u("travel"), (walked + pace()) % 1.2); gl.uniform1f(floor.u("burst"), PAGE.shots[state.clip] && PAGE.burst && state.time >= PAGE.burst ? state.time - PAGE.burst : 9); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   });
 }
 start().catch(e => fail(PAGE.name + " could not be drawn. " + e.message));

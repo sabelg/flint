@@ -40,6 +40,8 @@ tavi_report=$(mktemp)
 python3 tools/flint_cli.py figure build examples/figure/tavi.flfig --out "$out/tavi.glb" > "$tavi_report"
 python3 examples/figure/package.py "$out/tavi.glb" examples/figure/tavi.json "$out/tavi.html" --report "$tavi_report" --link tavi.glb
 rm -f "$tavi_report"
+python3 tools/flint_cli.py figure build examples/figure/vesna.flfig --out "$out/vesna.glb"
+python3 examples/figure/package.py "$out/vesna.glb" examples/figure/vesna.json "$out/vesna.html" --link vesna.glb
 mkdir -p "$out/films"
 cp "$gallery/films/alder-pass.mp4" "$gallery/films/alder-pass-mobile.mp4" "$out/films/"
 cp "$gallery/scanner.html" "$gallery/acting.html" "$out/"

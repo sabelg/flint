@@ -64,7 +64,7 @@ flint visualize <presets|route|qa|export-html>                      # 3D CAD cut
 flint cad <presets|measure|validate|boolean|export-step>            # Exact B-Rep solids, planar BSP CSG & STEP AP214 export
 flint dxf <inspect|export|diff|extrude|viewer>                      # ASCII DXF inspect/diff, B-Rep extrude & CAD HTML viewer
 flint rig <spec|eval|inertia|contact-sheet>                         # Rig-Pipe DSL, SDLS/FABRIK IK, inertia & 8-frame sheet
-flint figure <check|build|view|strip> RECIPE.flfig                  # Rigged characters from tables, review sheets & GLB
+flint figure <check|build|view|strip|faces|film> RECIPE.flfig       # Rigged characters from tables, review sheets & GLB
 flint game <list|verify|arena>                                      # Dual Human/RL `AgentEnv` verifier & AI Practice Arena
 flint meshqa <analyze|repair|prompts|scale|auth-test>               # Mesh QA/repair, expert 3D prompts, scale & MCP auth
 flint pbr <list|search|recommend|synth|blend|verify|export-llms>    # 50-material exact-periodic PBR atlas & verifier
