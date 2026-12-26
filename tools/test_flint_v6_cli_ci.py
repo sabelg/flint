@@ -842,6 +842,29 @@ class TestFlintV6PublishAndTemplates(unittest.TestCase):
         self.assertIn("flint_speech_cancel", js_src)
         self.assertIn("window.speechSynthesis", js_src)
 
+    def test_cpu_shards_partition_all_suites(self):
+        def suites(index="", count=""):
+            result = subprocess.run(
+                ["bash", "tools/ci.sh", "--no-studio", "--list"],
+                cwd=ROOT, text=True, capture_output=True, check=True,
+                env={**os.environ, "FLINT_CPU_SHARD": index, "FLINT_CPU_SHARDS": count},
+            )
+            cpu = result.stdout.split("Studio suites (headless, -O1):")[0]
+            return [line.strip() for line in cpu.splitlines() if line.startswith("  ")]
+
+        full = suites()
+        groups = [suites(str(i), "7") for i in range(7)]
+        self.assertTrue(all(groups))
+        self.assertCountEqual(full, [name for group in groups for name in group])
+        self.assertIn("tests/test_flint_v6_wasm_jit.mojo", groups[0])
+        self.assertTrue(any(name.startswith("unit_vulkan ") for name in groups[0]))
+        self.assertTrue(any(name.startswith("e2e ") for name in groups[0]))
+        v5 = [str(path.relative_to(ROOT)) for path in (ROOT / "tests").glob("test_flint_v5_*.mojo")]
+        self.assertCountEqual(v5, [name for group in groups[1:] for name in group])
+        for index, count in [("7", "7"), ("-1", "7"), ("0", "1"), ("x", "2"), ("0", ""), ("", "7")]:
+            with self.subTest(index=index, count=count), self.assertRaises(subprocess.CalledProcessError):
+                suites(index, count)
+
     def test_studio_shards_partition_the_full_suite(self):
         def suites(**env):
             result = subprocess.run(
@@ -852,10 +875,15 @@ class TestFlintV6PublishAndTemplates(unittest.TestCase):
             return result.stdout.split("Studio suites (headless, -O1):\n")[1].splitlines()
 
         full = suites()
-        groups = [suites(FLINT_STUDIO_SHARD=str(i), FLINT_STUDIO_SHARDS="3") for i in range(3)]
-        self.assertTrue(all(groups))
-        self.assertCountEqual(full, [line for group in groups for line in group])
-        self.assertEqual(sum("studio_profile_compare" in line for line in groups[0]), 1)
+        for count in (3, 5):
+            with self.subTest(count=count):
+                groups = [
+                    suites(FLINT_STUDIO_SHARD=str(i), FLINT_STUDIO_SHARDS=str(count))
+                    for i in range(count)
+                ]
+                self.assertTrue(all(groups))
+                self.assertCountEqual(full, [line for group in groups for line in group])
+                self.assertEqual(sum("studio_profile_compare" in line for line in groups[0]), 1)
         for shard, count in [("3", "3"), ("-1", "3"), ("0", "0"), ("x", "2"), ("0", ""), ("", "3")]:
             with self.subTest(shard=shard, count=count), self.assertRaises(subprocess.CalledProcessError):
                 suites(FLINT_STUDIO_SHARD=shard, FLINT_STUDIO_SHARDS=count)

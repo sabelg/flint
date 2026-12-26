@@ -23,6 +23,7 @@
 #        FLINT_CI_VULKAN=0    never run the Vulkan suites (build them only)
 #        FLINT_CI_SUITES      space-separated subset of suite names to run (see --list)
 #        FLINT_CI_LIVE_MCP=1  force `tools/flint_bench.py --mode live-mcp` on Lavapipe
+#        FLINT_CPU_SHARD / FLINT_CPU_SHARDS  zero-based group and total for --no-studio
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -67,6 +68,43 @@ VULKAN_SUITES=(
 LVP_ICD_CANDIDATES=(/usr/share/vulkan/icd.d/lvp_icd.json /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
                     /usr/share/vulkan/icd.d/lvp_icd.aarch64.json /etc/vulkan/icd.d/lvp_icd.json)
 
+# Keep the unit, Vulkan and JIT builds together in group zero. Distribute
+# the independent v5 binaries round-robin across the remaining runners.
+# The build and the test runner consume the same selection.
+cpu_shard=-1
+if [[ -n "${FLINT_CPU_SHARD:-}${FLINT_CPU_SHARDS:-}" ]]; then
+    if [[ ! "${FLINT_CPU_SHARD:-}" =~ ^(0|[1-9][0-9]*)$ ||
+          ! "${FLINT_CPU_SHARDS:-}" =~ ^[1-9][0-9]*$ ]] ||
+       (( FLINT_CPU_SHARDS < 2 || FLINT_CPU_SHARD >= FLINT_CPU_SHARDS )); then
+        echo "[CI] Invalid FLINT_CPU_SHARD / FLINT_CPU_SHARDS" >&2
+        exit 2
+    fi
+    cpu_shard=$FLINT_CPU_SHARD
+    if (( cpu_shard > 0 )); then
+        CPU_SUITES=()
+        VULKAN_SUITES=()
+    fi
+fi
+versioned_tests=()
+v5_index=0
+for src in tests/test_flint_v*_*.mojo; do
+    [[ -f "$src" ]] || continue
+    if [[ "$src" == tests/test_flint_v5_* ]]; then
+        if (( cpu_shard >= 0 )); then
+            owner=$((1 + v5_index % (FLINT_CPU_SHARDS - 1)))
+            v5_index=$((v5_index + 1))
+            (( cpu_shard == owner )) || continue
+        fi
+    elif (( cpu_shard > 0 )); then
+        continue
+    fi
+    versioned_tests+=("$src")
+done
+if (( cpu_shard > 0 && ${#versioned_tests[@]} == 0 )); then
+    echo "[CI] CPU shard has no tests" >&2
+    exit 2
+fi
+
 jobs="${FLINT_CI_JOBS:-}"
 build_only=0
 studio=1    # 1: everything, 0: --no-studio, 2: --studio (Studio group only)
@@ -81,14 +119,20 @@ while [[ $# -gt 0 ]]; do
         --pr-fast) pr_fast=1; shift ;;
         --base) pr_base="${2:-HEAD~1}"; shift 2 ;;
         --list)
-            printf 'CPU suites (+ every tests/test_flint_v*_*.mojo):\n'; printf '  %s\n' "${CPU_SUITES[@]}"
-            printf 'Vulkan suites (lavapipe if installed, else build only):\n'; printf '  %s\n' "${VULKAN_SUITES[@]}"
+            printf 'CPU suites:\n'
+            printf '  %s\n' "${CPU_SUITES[@]}" "${versioned_tests[@]}"
+            printf 'Vulkan suites (lavapipe if installed, else build only):\n'
+            if (( ${#VULKAN_SUITES[@]} )); then printf '  %s\n' "${VULKAN_SUITES[@]}"; fi
             printf 'Studio suites (headless, -O1):\n'; printf '  %s\n' "${STUDIO_SUITES[@]}"
             exit 0 ;;
         -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
         *) echo "[CI] Unknown option: $1" >&2; exit 2 ;;
     esac
 done
+if (( cpu_shard >= 0 && (studio != 0 || pr_fast != 0) )); then
+    echo "[CI] CPU shards require --no-studio and cannot use --pr-fast" >&2
+    exit 2
+fi
 if [[ -z "$jobs" ]]; then
     ncpu="$(nproc 2>/dev/null || echo 2)"
     jobs=$(( ncpu / 2 ))
@@ -471,9 +515,19 @@ if [[ "$pr_fast" -eq 1 && "${_full_rb:-0}" == "0" ]]; then
         done
         exit "$_pr_rc"
     ) > "$LOG_DIR/build_pr_fast.log" 2>&1 || { build_fail=1; stamp "FAIL build pr-fast (see build/ci-logs/build_pr_fast.log)"; }
+elif (( cpu_shard > 0 )); then
+    mkdir -p build/v5
+    for src in "${versioned_tests[@]}"; do
+        base="${src##*/}"
+        stamp "Building $base (--Werror, -O3)"
+        bash tools/flint.sh compile-one "$ROOT/$src" "$ROOT/build/v5/${base%.mojo}" -O3 \
+            >> "$LOG_DIR/build_v5.log" 2>&1 || { tail -n 30 "$LOG_DIR/build_v5.log"; exit 1; }
+    done
 elif [[ "$studio" -ne 2 ]]; then
     stamp "Building test binaries (--Werror, ${jobs} parallel v5 jobs)"
-    bash tools/flint.sh build v5 -j "$jobs" > "$LOG_DIR/build_v5.log" 2>&1 || { build_fail=1; stamp "FAIL build v5 (see build/ci-logs/build_v5.log)"; }
+    if (( cpu_shard < 0 )); then
+        bash tools/flint.sh build v5 -j "$jobs" > "$LOG_DIR/build_v5.log" 2>&1 || { build_fail=1; stamp "FAIL build v5 (see build/ci-logs/build_v5.log)"; }
+    fi
     (
         bash tools/flint.sh build unit -j "$jobs" &&
         bash tools/flint.sh build e2e &&
@@ -579,8 +633,7 @@ fi
 all_suites=()
 if [[ "$studio" -ne 2 ]]; then
     all_suites+=("${CPU_SUITES[@]}")
-    for src in tests/test_flint_v*_*.mojo; do
-        [[ -f "$src" ]] || continue
+    for src in "${versioned_tests[@]}"; do
         base="$(basename "$src" .mojo)"
         [[ "$base" == "test_flint_v6_build_dx_ci" ]] && continue
         [[ " ${V5_EXCLUDE[*]-} " == *" ${base} "* ]] && continue
@@ -600,7 +653,7 @@ fi
 if [[ "$studio" -ne 0 ]]; then
     all_suites+=("${STUDIO_SUITES[@]}")
 fi
-if [[ "$studio" -eq 2 ]]; then
+if [[ "$studio" -eq 2 || "$cpu_shard" -gt 0 ]]; then
     :
 elif [[ -n "$lvp_icd" ]]; then
     for e in "${VULKAN_SUITES[@]}"; do all_suites+=("$e"); done

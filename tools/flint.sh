@@ -226,6 +226,7 @@ compute_opt_tag() {
     local opt_tag="${opt}|relinc_v2|werror=${FLINT_WERROR:-1}|fp=${FLINT_DETERMINISTIC_FP:-1}|strip=${FLINT_STRIP_SOURCE_PATHS:-0}|mojopkg=${eff_pkg}|gc=${FLINT_GC_SECTIONS:-1}"
     [[ "$emit_shared" != "1" ]] || opt_tag+="|shared=1"
     [[ "${FLINT_PACKAGE_LINE_TABLES:-0}" != 1 ]] || opt_tag+="|lines=1"
+    [[ -z "${_flint_player_pin:-}" ]] || opt_tag+="|plugin_pubkey=${_flint_player_pin}"
     # Exclude build_stamp.mojo by default so regenerating build provenance does not bust every cached binary.
     if [[ "${FLINT_STAMP_IN_OPT_TAG:-0}" == "1" ]]; then
         local stamp_file="${ROOT}/src/flint/core/build_stamp.mojo"
@@ -508,6 +509,9 @@ compile_mojo() {
     fi
     local debug_args=()
     [[ "${FLINT_PACKAGE_LINE_TABLES:-0}" != 1 ]] || debug_args=(-g1)
+    if [[ -n "${_flint_player_pin:-}" ]]; then
+        debug_args+=(-D "FLINT_EMBEDDED_PLUGIN_PUBKEY=${_flint_player_pin}")
+    fi
     local linker_args=()
     if [[ "${FLINT_GC_SECTIONS:-1}" == "1" ]]; then
         linker_args+=("-Xlinker" "$(_flint_gc_linker_flag)")
@@ -3412,17 +3416,58 @@ cmd_package() {
         line_tables=1
     fi
 
-    echo "[Flint Package] Building ${proj_name} (${src}) ..."
-    mkdir -p "$(dirname "$build_bin")"
-    FLINT_WERROR="$eff_werror" FLINT_DETERMINISTIC_FP="$eff_det_fp" FLINT_STRIP_SOURCE_PATHS="$((1 - line_tables))" FLINT_PACKAGE_LINE_TABLES="$line_tables" FLINT_GC_SECTIONS=1 \
-        compile_mojo "$src" "$build_bin" "$opt" "$extra_inc" || return 1
-
-    cp -f "$build_bin" "${out_dir}/bin/${proj_name}"
-    chmod 0755 "${out_dir}/bin/${proj_name}"
     if ! command -v chrpath >/dev/null 2>&1; then
         echo "[Flint Package] ERROR: 'chrpath' is required to rewrite ELF RUNPATH to '\$ORIGIN/../lib'." >&2
         return 1
     fi
+
+    # Finish every ELF mutation before signing. A packaged player must
+    # authenticate its plugin even when detached from the original project.
+    local gameplay_bundled=0 gp_entry_rel="" player_pin="" player_pkg="${FLINT_USE_MOJOPKG:-1}"
+    if [[ "$mode" == "project" ]]; then
+        gp_entry_rel="$(read_flint_toml_value "${CALLER_PWD}/flint.toml" "project" "gameplay_entry" || true)"
+    fi
+    if [[ -n "$gp_entry_rel" ]]; then
+        local gp_stamp_dirty="${FLINT_STAMP_DIRTY:-0}" gp="$out_dir/lib/gameplay.so"
+        local signer="$ROOT/build/flint-sign-gameplay" signing
+        [[ "${FLINT_GATE_ACTIVE:-0}" == "1" ]] || gp_stamp_dirty="1"
+        # Never sign a previously staged (and potentially modified) library.
+        rm -f -- "$gp.sig" || return 1
+        FLINT_FORCE_BUILD=1 FLINT_STAMP_DIRTY="$gp_stamp_dirty" FLINT_PACKAGE_LINE_TABLES="$line_tables" \
+            cmd_gameplay_so --release --out "$gp" || return 1
+        chrpath -r '$ORIGIN' "$gp" >/dev/null || return 1
+        chmod 0644 "$gp" || return 1
+        if [[ "$line_tables" == 1 ]]; then
+            archive_package_symbols "$gp" "$symbols_dir" shared || return 1
+        elif [[ "$strip_release" == 1 ]]; then
+            if command -v objcopy >/dev/null 2>&1; then
+                objcopy --strip-unneeded "$gp" || return 1
+            elif command -v strip >/dev/null 2>&1; then
+                strip --strip-unneeded "$gp" || return 1
+            fi
+        fi
+        FLINT_USE_MOJOPKG=0 compile_mojo tools/sign_gameplay.mojo "$signer" -O3 || return 1
+        signing="$("$signer" "$gp" "$CALLER_PWD")" || return 1
+        if [[ ! "$signing" =~ ^(bundle|external)[[:space:]]([0-9a-f]{64})$ ]]; then
+            echo "[Flint Package] ERROR: Invalid gameplay signing result." >&2
+            return 1
+        fi
+        player_pin="${BASH_REMATCH[2]}"
+        if [[ "${BASH_REMATCH[1]}" == external ]]; then
+            echo "[Flint Package] Publisher key pinned. Sign the final gameplay library and supply $gp.sig before distribution." >&2
+        fi
+        # The package layer may have already evaluated get_defined_string.
+        player_pkg=0
+        gameplay_bundled=1
+    fi
+
+    echo "[Flint Package] Building ${proj_name} (${src}) ..."
+    mkdir -p "$(dirname "$build_bin")"
+    FLINT_WERROR="$eff_werror" FLINT_DETERMINISTIC_FP="$eff_det_fp" FLINT_STRIP_SOURCE_PATHS="$((1 - line_tables))" FLINT_PACKAGE_LINE_TABLES="$line_tables" FLINT_GC_SECTIONS=1 \
+        _flint_player_pin="$player_pin" FLINT_USE_MOJOPKG="$player_pkg" compile_mojo "$src" "$build_bin" "$opt" "$extra_inc" || return 1
+
+    cp -f "$build_bin" "${out_dir}/bin/${proj_name}"
+    chmod 0755 "${out_dir}/bin/${proj_name}"
     chrpath -r '$ORIGIN/../lib' "${out_dir}/bin/${proj_name}" >/dev/null
     if command -v readelf >/dev/null 2>&1; then
         local rpath_check
@@ -3464,37 +3509,13 @@ cmd_package() {
         fi
     done
 
-    # A project's hot-reload gameplay library ships next to the runtime libraries, so a packaged
-    # game loads the same gameplay code the editor ran.
-    local gameplay_bundled=0 gp_entry_rel=""
-    if [[ "$mode" == "project" ]]; then
-        gp_entry_rel="$(read_flint_toml_value "${CALLER_PWD}/flint.toml" "project" "gameplay_entry" || true)"
-        if [[ -n "$gp_entry_rel" ]]; then
-            local gp_stamp_dirty="${FLINT_STAMP_DIRTY:-0}"
-            [[ "${FLINT_GATE_ACTIVE:-0}" == "1" ]] || gp_stamp_dirty="1"
-            FLINT_STAMP_DIRTY="$gp_stamp_dirty" FLINT_PACKAGE_LINE_TABLES="$line_tables" cmd_gameplay_so --release --out "${out_dir}/lib/gameplay.so" || return 1
-            chrpath -r '$ORIGIN' "${out_dir}/lib/gameplay.so" >/dev/null
-            chmod 0644 "${out_dir}/lib/gameplay.so"
-            gameplay_bundled=1
-        fi
-    fi
-
     if [[ "$line_tables" == 1 ]]; then
         archive_package_symbols "$out_dir/bin/$proj_name" "$symbols_dir" exec || return 1
-        if [[ "$gameplay_bundled" == 1 ]]; then
-            archive_package_symbols "$out_dir/lib/gameplay.so" "$symbols_dir" shared || return 1
-        fi
     elif [[ "$strip_release" == 1 ]]; then
         if command -v objcopy >/dev/null 2>&1; then
             objcopy --strip-all "$out_dir/bin/$proj_name" || return 1
-            if [[ "$gameplay_bundled" == 1 ]]; then
-                objcopy --strip-unneeded "$out_dir/lib/gameplay.so" || return 1
-            fi
         elif command -v strip >/dev/null 2>&1; then
             strip --strip-all "$out_dir/bin/$proj_name" || return 1
-            if [[ "$gameplay_bundled" == 1 ]]; then
-                strip --strip-unneeded "$out_dir/lib/gameplay.so" || return 1
-            fi
         fi
     fi
     report_elf_size_budget "$out_dir/bin/$proj_name" "$max_binary_mb" "$strict_budget" || return 1
@@ -5095,6 +5116,10 @@ cmd_sketch() {
     local host_command=("$host_bin" "${host_args[@]}")
     if (( web_live )); then
         host_command=(python3 "$ROOT/tools/sketch_live.py" "$host_bin" "$so_path" --port "${web_port:-0}")
+    elif (( headless_arg )) && command -v nice >/dev/null 2>&1; then
+        # Software Vulkan can occupy every core while the next guest builds.
+        # Let the compiler run ahead of the headless preview's worker threads.
+        host_command=(nice -n 5 "${host_command[@]}")
     fi
     (cd "$CALLER_PWD" && exec "${host_command[@]}") &
     host_pid=$!
@@ -5115,7 +5140,7 @@ cmd_sketch() {
                 use_inotify=0
                 inotify_pid=0
                 exec 3<&- 2>/dev/null || true
-                sleep 0.25
+                sleep 0.10
                 need_sig_check=1
             else
                 local _ev=""
@@ -5125,7 +5150,7 @@ cmd_sketch() {
                 fi
             fi
         else
-            sleep 0.25
+            sleep 0.10
             need_sig_check=1
         fi
         if [[ "$need_sig_check" -eq 1 ]]; then

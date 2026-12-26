@@ -11,8 +11,9 @@ def check(browser, page):
     with chrome(browser) as api:
         api.call("Page.enable")
         api.call("Page.navigate", url=page)
-        api.evaluate("""
-          (async () => {
+        # Keep the 20-second CDP deadline per interaction. Page startup and
+        # two complete jump animations can together exceed one round trip.
+        helpers = """
             const frame = () => new Promise(requestAnimationFrame);
             const until = async condition => {
               const end = performance.now() + 8000;
@@ -35,11 +36,18 @@ def check(browser, page):
               }
               return false;
             }
+        """
+
+        def exercise(actions):
+            api.evaluate("(async () => {" + helpers + actions + "})()")
+
+        exercise("""
             canvas.focus();
             key('keydown'); key('keyup');
             if (!await seesJump()) throw Error('Jump tap was lost between two render frames');
             await until(() => ui.dataset.pose === 'idle');
-
+        """)
+        exercise("""
             // OS key repeat while the key remains down must not retrigger a landed jump.
             key('keydown');
             if (!await seesJump()) throw Error('Held Space did not start a jump');
@@ -47,11 +55,11 @@ def check(browser, page):
             key('keydown', true);
             if (await seesJump()) throw Error('Held Space retriggered a jump');
             key('keyup');
-
+        """)
+        exercise("""
             ui.querySelector('.add').focus();
             key('keydown'); key('keyup');
             if (await seesJump()) throw Error('A focused form control triggered a jump');
-          })()
         """)
     print("Passed quick Space tap, held Space and focused form control in Maroon's Glade.")
 
