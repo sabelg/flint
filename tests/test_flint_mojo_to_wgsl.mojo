@@ -22,6 +22,13 @@ Tests:
       `"auto_pack"` field reordering JSON suggestions.
   11. Round 3 refinements: Exact `std140` `primary_uniform_bytes` propagation into SPIR-V 1.5
       parity verification and `.spv` binary write/readback validation (48-byte `CameraParams`).
+  12. Rounds 4 & 5: Fast-math hardware rewrites (`clamp->saturate`, `pow(2.0,x)->exp2`,
+      `A/sqrt(B)->(A*inverseSqrt(B))`, `mix(a,b,0/1)`), `comptime` numeric comparison branch
+      folding, dead-store-before-overwrite cleanup, and `sample_mojo_texture_pbr_shader()`.
+  13. Rounds 6 & 7: Built-in `sample_mojo_workgroup_reduce_shader()` (`@workgroup` + `@storage`
+      read/read_write + `workgroupBarrier`), static GPU register pressure (`est_vgprs`),
+      shared memory bytes (`workgroup_bytes`), theoretical occupancy (`est_occupancy_pct`),
+      and feature flags (`uses_texture_sampler`, `uses_workgroup_mem`).
 """
 
 from std.testing import assert_equal, assert_true
@@ -35,6 +42,8 @@ from flint.render.mojo_to_wgsl import (
     compile_mojo_shader_to_wgsl,
     sample_mojo_compute_particle_shader,
     sample_mojo_pbr_raymarch_shader,
+    sample_mojo_texture_pbr_shader,
+    sample_mojo_workgroup_reduce_shader,
 )
 
 
@@ -692,6 +701,216 @@ def fs_main(uv: Vec2 @location(0)) -> Vec4 @location(0):
     )
 
 
+def test_12_fast_math_comptime_branches_dead_stores_and_texture_pbr() raises:
+    # Part A: Fast-math hardware rewrites, comptime numeric comparison branch folding & dead-store cleanup
+    var src = String(
+"""comptime QUALITY: Int = 2
+comptime THRESH: Float32 = 0.75
+
+@fragment
+def fs_main(uv: Vec2 @location(0)) -> Vec4 @location(0):
+    var x = uv.x
+    var y = uv.y
+    var k = 3.5
+    var r2 = x * x + y * y + 0.25
+    var sat_v = clamp(x * 1.5 - 0.2, 0.0, 1.0)
+    var kept_clamp = clamp(y, 0.1, 0.9)
+    var exp_v = pow(2.0, x * 4.0)
+    var inv_gen = k / sqrt(r2)
+    var inv_unit = 1.0 / sqrt(r2)
+    var div_guard = x / k / sqrt(r2)
+    var mix0 = mix(x, y, 0.0)
+    var mix1 = mix(x, y, 1.0)
+    var mix_half = mix(x, y, 0.5)
+    var branch_acc: Float32 = 0.0
+    if QUALITY >= 2:
+        branch_acc += 10.0
+    if QUALITY < 2:
+        branch_acc += 999.0
+    if QUALITY == 2:
+        branch_acc += 1.0
+    else:
+        branch_acc += 888.0
+    if QUALITY != 2:
+        branch_acc += 777.0
+    elif THRESH > 0.5:
+        branch_acc += 2.0
+    var w: Float32 = 0.0
+    if x > 0.5:
+        w = 0.25
+    w = x * 11.0
+    w = y * 7.0
+    var g: Float32 = 0.0
+    if x > 0.5:
+        g = 0.5
+    g = x * 3.0
+    g = g + y
+    var total = sat_v + kept_clamp + exp_v + inv_gen + inv_unit + div_guard + mix0 + mix1 + mix_half + branch_acc + w + g
+    return Vec4(total, sat_v, exp_v, 1.0)
+"""
+    )
+    var r2 = compile_mojo_shader_to_wgsl(src, 2)
+    var r3 = compile_mojo_shader_to_wgsl(src, 3)
+    assert_true(r2.ok)
+    assert_true(r3.ok)
+    assert_equal(len(r2.errors), 0)
+    assert_equal(len(r3.errors), 0)
+
+    # -O2 folds comptime numeric branches, keeps -O3 fast-math off
+    assert_equal(r2.saturate_opts, 0)
+    assert_true(r2.dead_branches_pruned >= 3)
+    assert_true(not ("999.0" in r2.wgsl))
+    assert_true(not ("888.0" in r2.wgsl))
+    assert_true(not ("777.0" in r2.wgsl))
+    assert_true("branch_acc += 10.0;" in r2.wgsl)
+
+    # -O3 Hardware fast-math rewrites
+    assert_equal(r3.saturate_opts, 1)
+    assert_true("saturate(x * 1.5 - 0.2)" in r3.wgsl)
+    assert_true("clamp(y, 0.1, 0.9)" in r3.wgsl)
+    assert_true("exp2(x * 4.0)" in r3.wgsl)
+    assert_true("(k * inverseSqrt(r2))" in r3.wgsl)
+    assert_true("let inv_unit = inverseSqrt(r2);" in r3.wgsl)
+    assert_true("x / k / sqrt(r2)" in r3.wgsl)  # left-associative division safety guard
+    assert_true("let mix0 = x;" in r3.wgsl)
+    assert_true("let mix1 = y;" in r3.wgsl)
+    assert_true("mix(x, y, 0.5)" in r3.wgsl)
+
+    # -O3 comptime numeric branch folding (active branches unwrapped without `if`, dead branches pruned)
+    assert_true("branch_acc += 10.0;" in r3.wgsl)
+    assert_true("branch_acc += 1.0;" in r3.wgsl)
+    assert_true("branch_acc += 2.0;" in r3.wgsl)
+    assert_true(not ("999.0" in r3.wgsl))
+    assert_true(not ("888.0" in r3.wgsl))
+    assert_true(not ("777.0" in r3.wgsl))
+    assert_true(not ("if (QUALITY" in r3.wgsl))
+    assert_true(not ("if (THRESH" in r3.wgsl))
+    assert_true(r3.dead_branches_pruned >= 4)  # 3 dead comptime branches + 1 dead store overwrite!
+
+    # -O3 Trivial same-block dead-store-before-overwrite elimination + self-use guard
+    assert_true(not ("w = x * 11.0;" in r3.wgsl))
+    assert_true("w = y * 7.0;" in r3.wgsl)
+    assert_true("g = x * 3.0;" in r3.wgsl)
+    assert_true("g = g + y;" in r3.wgsl)
+
+    # Part B: Built-in `sample_mojo_texture_pbr_shader()` (Round 5)
+    var tex_src = sample_mojo_texture_pbr_shader()
+    var t0 = compile_mojo_shader_to_wgsl(tex_src, 0)
+    var t3 = compile_mojo_shader_to_wgsl(tex_src, 3)
+    assert_true(t0.ok)
+    assert_true(t3.ok)
+    assert_equal(len(t3.errors), 0)
+    assert_true(t3.uniforms_emitted >= 3)  # @uniform + @texture + @sampler bindings
+    assert_equal(t3.uniforms_emitted, 3)
+    assert_equal(len(t3.entry_points), 2)
+    assert_equal(len(t3.layout_warnings), 0)
+    assert_true("saturate(" in t3.wgsl)
+    assert_true("exp2(" in t3.wgsl)
+    assert_true("textureSample(" in t3.wgsl)
+    assert_true(t3.saturate_opts >= 4)
+    assert_true(t3.dead_branches_pruned >= 1)
+    assert_true(not ("if (QUALITY" in t3.wgsl))
+    assert_true(not ("albedo * 0.5" in t3.wgsl))
+    assert_true(not ("const QUALITY" in t3.wgsl))
+    assert_true(t3.est_alu_opt < t0.est_alu_unopt)
+
+    var tp = verify_wgsl_spirv_cross_target_parity(
+        t3.entry_points, t3.uniforms_emitted, t3.ok, t3.primary_uniform_bytes
+    )
+    assert_true(tp.spirv_valid)
+    assert_true(tp.parity_ok)
+
+    print(
+        "[PASS] Test 12 Fast-Math + Comptime Numeric Branches + Dead-Store DCE + Texture2D PBR | sat=",
+        r3.saturate_opts,
+        "tex_sat=", t3.saturate_opts,
+        "tex_bindings=", t3.uniforms_emitted,
+        "tex_pruned=", t3.dead_branches_pruned,
+        "tex_alu=", t0.est_alu_unopt, "->", t3.est_alu_opt,
+        "(saved", t3.est_alu_savings_pct, "%)",
+    )
+
+
+def test_13_workgroup_reduce_and_gpu_occupancy_profile() raises:
+    # 1. Built-in `@workgroup` parallel tree reduction compute kernel (Round 6)
+    var r = compile_mojo_shader_to_wgsl(sample_mojo_workgroup_reduce_shader(), 3)
+    assert_true(r.ok)
+    assert_equal(len(r.errors), 0)
+    assert_equal(len(r.layout_warnings), 0)
+    assert_equal(r.storage_emitted, 2)
+    assert_equal(r.uniforms_emitted, 3)  # 1 @uniform + 2 @storage bind-group bindings
+    assert_equal(r.primary_uniform_bytes, 16)
+    assert_true("@group(0) @binding(1) var<storage, read> input_data: array<f32>;" in r.wgsl)
+    assert_true("@group(0) @binding(2) var<storage, read_write> partial_sums: array<f32>;" in r.wgsl)
+    assert_true("var<workgroup> tile: array<f32, 64>;" in r.wgsl)
+    assert_true("workgroupBarrier();" in r.wgsl)
+    assert_true("@compute @workgroup_size(64, 1, 1)" in r.wgsl)
+    assert_true("fn cs_reduce(" in r.wgsl)
+    assert_equal(r.workgroup_bytes, 256)
+    assert_true(r.uses_workgroup_mem)
+    assert_true(not r.uses_texture_sampler)
+    assert_true(r.est_vgprs >= 4)
+    assert_true(r.est_occupancy_pct > 0.0)
+    assert_true(r.est_occupancy_pct <= 100.0)
+
+    # Verify SPIR-V cross-target parity on 3-binding compute reduction kernel
+    var rp = verify_wgsl_spirv_cross_target_parity(
+        r.entry_points, r.uniforms_emitted, r.ok, r.primary_uniform_bytes
+    )
+    assert_true(rp.spirv_valid)
+    assert_true(rp.parity_ok)
+
+    # 2. Heavy shared-memory kernel checks exact SMEM-limited occupancy calculation
+    var heavy_smem = String(
+"""@storage(0, 0, read_write)
+var out_buf: Array[Float32]
+
+@workgroup
+var big_tile: Array[Vec4, 1024]
+
+@compute(64, 1, 1)
+def cs_heavy(lid: UVec3 @builtin(local_invocation_id)):
+    big_tile[lid.x] = Vec4(1.0, 2.0, 3.0, 4.0)
+    workgroup_barrier()
+    out_buf[lid.x] = big_tile[lid.x].x
+"""
+    )
+    var rh = compile_mojo_shader_to_wgsl(heavy_smem, 3)
+    assert_true(rh.ok)
+    assert_equal(rh.workgroup_bytes, 16384)  # 1024 * 16B
+    assert_true(rh.uses_workgroup_mem)
+    assert_true(rh.est_occupancy_pct > 12.0 and rh.est_occupancy_pct < 13.0)  # 2/16 = 12.5%
+
+    # 3. Built-in textured PBR shader feature flags (Round 7)
+    var t3 = compile_mojo_shader_to_wgsl(sample_mojo_texture_pbr_shader(), 3)
+    assert_true(t3.ok)
+    assert_true(t3.uses_texture_sampler)
+    assert_true(not t3.uses_workgroup_mem)
+    assert_equal(t3.workgroup_bytes, 0)
+    assert_true(t3.est_vgprs >= 4)
+    assert_true(t3.est_occupancy_pct > 0.0 and t3.est_occupancy_pct <= 100.0)
+
+    # 4. Preset 01 `-O0` vs `-O3`: `-O3` has lower-or-equal VGPR pressure and cleaner occupancy
+    var p0 = compile_mojo_shader_to_wgsl(sample_mojo_pbr_raymarch_shader(), 0)
+    var p3 = compile_mojo_shader_to_wgsl(sample_mojo_pbr_raymarch_shader(), 3)
+    assert_true(p0.ok)
+    assert_true(p3.ok)
+    assert_true(p3.est_vgprs <= p0.est_vgprs)
+    assert_true(p3.est_occupancy_pct >= p0.est_occupancy_pct)
+    assert_true(not p3.uses_texture_sampler)
+    assert_true(not p3.uses_workgroup_mem)
+    assert_equal(p3.workgroup_bytes, 0)
+
+    print(
+        "[PASS] Test 13 Workgroup Reduce + GPU Occupancy Profile | reduce: vgprs=",
+        r.est_vgprs, "smem=", r.workgroup_bytes, "B occ=", r.est_occupancy_pct, "% bindings=", r.uniforms_emitted,
+        "| heavy_smem:", rh.workgroup_bytes, "B occ=", rh.est_occupancy_pct, "%",
+        "| tex_pbr: vgprs=", t3.est_vgprs, "occ=", t3.est_occupancy_pct, "% tex_samp=", t3.uses_texture_sampler,
+        "| preset01 -O0->-O3: vgprs=", p0.est_vgprs, "->", p3.est_vgprs,
+        "occ=", p0.est_occupancy_pct, "%->", p3.est_occupancy_pct, "%",
+    )
+
+
 def main() raises:
     print("=== Flint Pure-Mojo -> WGSL Optimizing Shader Compiler Verification ===")
     test_1_mojo_pbr_raymarch_o0_vs_o3()
@@ -705,4 +924,6 @@ def main() raises:
     test_9_post_strength_folding_clean_loops_and_fma()
     test_10_dead_consts_identities_and_auto_pack()
     test_11_uniform_bytes_propagation_and_spirv_emit()
-    print("=== ALL 11 PURE-MOJO -> WGSL & SPIR-V PARITY TESTS PASSED (ZERO WARNINGS) ===")
+    test_12_fast_math_comptime_branches_dead_stores_and_texture_pbr()
+    test_13_workgroup_reduce_and_gpu_occupancy_profile()
+    print("=== ALL 13 PURE-MOJO -> WGSL & SPIR-V PARITY TESTS PASSED (ZERO WARNINGS) ===")

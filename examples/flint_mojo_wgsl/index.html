@@ -70,6 +70,8 @@
     .opt-stat { background: #121c2e; border: 1px solid var(--border); border-radius: 6px; padding: 5px 6px; min-width: 0; }
     .opt-k { color: var(--muted); font-size: 8.5px; text-transform: uppercase; letter-spacing: 0.35px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .opt-v { font-weight: 700; font-size: 10.5px; font-variant-numeric: tabular-nums; color: var(--ok); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .gpu-profile-bar { border-top: 1px solid var(--border); padding: 5px 8px; background: #0a1220; display: flex; align-items: center; justify-content: space-between; gap: 6px; font-variant-numeric: tabular-nums; }
+    .gpu-profile-bar .pill { font-size: 9.5px; padding: 2px 7px; overflow: hidden; text-overflow: ellipsis; }
     main { position: relative; background: #060a12; overflow: hidden; display: flex; flex-direction: column; }
     #viewport { width: 100%; height: 100%; display: block; }
     .bench-card { position: absolute; right: 12px; top: 12px; width: 364px; padding: 10px 12px; border-radius: 8px; background: rgba(10,16,28,0.93); border: 1px solid var(--border); font-size: 11px; backdrop-filter: blur(8px); }
@@ -100,6 +102,8 @@
           <option value="3">04 · Iridescent Voronoi Crystal</option>
           <option value="4">05 · Safety Gate Demo (Forbidden GPU Code)</option>
           <option value="5">06 · std140 Layout Trap &amp; Auto-Pack Inspector</option>
+          <option value="6">07 · Procedural Texture2D + Sampler PBR Studio</option>
+          <option value="7">08 · Shared-Memory @workgroup 65K Reduction</option>
         </select>
         <button class="primary" id="btn-dl-wgsl">.WGSL</button>
         <button id="btn-dl-mojo">.MOJO</button>
@@ -140,6 +144,10 @@
         <div class="opt-stat"><div class="opt-k">Pruned / Str</div><div class="opt-v" id="st-str">0</div></div>
         <div class="opt-stat"><div class="opt-k">ALU Saved</div><div class="opt-v" id="st-alu" style="color:var(--amber);">0%</div></div>
         <div class="opt-stat"><div class="opt-k">Layout</div><div class="opt-v" id="st-layout" style="color:var(--ok);">std140 OK</div></div>
+      </div>
+      <div class="gpu-profile-bar" id="gpu-profile-bar">
+        <span class="pill" id="st-occ">VGPR ~— · SMEM 0 B · OCC —%</span>
+        <span class="pill" id="hw-caps-pill">HW: Probing WebGPU...</span>
       </div>
     </section>
 
@@ -185,7 +193,7 @@
 
     <footer>
       <span id="status">Booting WebGPU device...</span>
-      <span>Flint MojoGPU → WGSL -O3 · LICM + CSE + Inline + 4-Tap + FMA + std140 Analyzer + Live 131K Compute · Zero External JS</span>
+      <span>Flint MojoGPU → WGSL -O3 · LICM + CSE + Inline + 4-Tap + FMA + std140 + @workgroup 65K + Occupancy Profiler · Zero External JS</span>
     </footer>
   </div>
   <script type="module" src="./app.js"></script>

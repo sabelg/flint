@@ -100,12 +100,18 @@ struct MojoWgslCompileResult(Copyable, Movable):
     var dead_fns_pruned: Int
     var dead_consts_pruned: Int
     var fma_fused: Int
+    var saturate_opts: Int
     var layout_warnings: List[String]
     var bind_group_json: String
     var primary_uniform_bytes: Int
     var est_alu_unopt: Int
     var est_alu_opt: Int
     var est_alu_savings_pct: Float64
+    var est_vgprs: Int
+    var workgroup_bytes: Int
+    var est_occupancy_pct: Float64
+    var uses_texture_sampler: Bool
+    var uses_workgroup_mem: Bool
     var ok: Bool
 
     def __init__(out self):
@@ -128,12 +134,18 @@ struct MojoWgslCompileResult(Copyable, Movable):
         self.dead_fns_pruned = 0
         self.dead_consts_pruned = 0
         self.fma_fused = 0
+        self.saturate_opts = 0
         self.layout_warnings = List[String]()
         self.bind_group_json = String('{"bindings": []}')
         self.primary_uniform_bytes = 16
         self.est_alu_unopt = 0
         self.est_alu_opt = 0
         self.est_alu_savings_pct = 0.0
+        self.est_vgprs = 0
+        self.workgroup_bytes = 0
+        self.est_occupancy_pct = 100.0
+        self.uses_texture_sampler = False
+        self.uses_workgroup_mem = False
         self.ok = False
 
     def __init__(out self, *, copy: Self):
@@ -156,12 +168,18 @@ struct MojoWgslCompileResult(Copyable, Movable):
         self.dead_fns_pruned = copy.dead_fns_pruned
         self.dead_consts_pruned = copy.dead_consts_pruned
         self.fma_fused = copy.fma_fused
+        self.saturate_opts = copy.saturate_opts
         self.layout_warnings = copy.layout_warnings.copy()
         self.bind_group_json = copy.bind_group_json
         self.primary_uniform_bytes = copy.primary_uniform_bytes
         self.est_alu_unopt = copy.est_alu_unopt
         self.est_alu_opt = copy.est_alu_opt
         self.est_alu_savings_pct = copy.est_alu_savings_pct
+        self.est_vgprs = copy.est_vgprs
+        self.workgroup_bytes = copy.workgroup_bytes
+        self.est_occupancy_pct = copy.est_occupancy_pct
+        self.uses_texture_sampler = copy.uses_texture_sampler
+        self.uses_workgroup_mem = copy.uses_workgroup_mem
         self.ok = copy.ok
 
 
@@ -1281,18 +1299,53 @@ def _simplify_identity_ops(expr: String, mut reductions: Int) -> String:
     return s
 
 
-def _optimize_expr_strength(expr: String, mut reductions: Int) -> String:
-    """Apply GPU hardware strength reductions & algebraic identities: `pow(x, 0/1/2/3/4/0.5)`, `1.0 / sqrt(x) -> inverseSqrt(x)`, `length(v) </> r -> dot(v, v) </> r*r`, `/ 2.0|/ 4.0|/ 8.0|/ 16.0|/ 32.0`, `x * 1.0`, `1.0 * x`, `x +/- 0.0`, and post-strength constant folding & paren cleanup."""
+def _optimize_expr_strength(
+    expr: String,
+    mut reductions: Int,
+    mut saturate_opts: Int,
+    opt_level: Int = 3,
+) -> String:
+    """Apply GPU hardware strength reductions & algebraic identities: `mix(a, b, 0.0|1.0)`, `clamp(x, 0.0, 1.0) -> saturate(x)`, `pow(x, 0/1/2/3/4/0.5)`, `pow(2.0, x) -> exp2(x)`, `1.0 / sqrt(x) -> inverseSqrt(x)`, `A / sqrt(B) -> (A * inverseSqrt(B))`, `length(v) </> r -> dot(v, v) </> r*r`, `/ 2.0|/ 4.0|/ 8.0|/ 16.0|/ 32.0`, `x * 1.0`, `1.0 * x`, `x +/- 0.0`, and post-strength constant folding & paren cleanup."""
     var s = expr
 
-    # 1. `pow(ARG, 0.0|1.0|2.0|3.0|4.0|0.5)` -> identity, FMUL chains, or `sqrt(ARG)`
+    # 0. `-O3` Fast-math: `mix(a, b, 0.0) -> a` and `mix(a, b, 1.0) -> b`
+    if opt_level >= 3:
+        var mix_pos = 0
+        while True:
+            var idx = _find_from(s, "mix(", mix_pos)
+            if idx < 0:
+                break
+            var sb = s.as_bytes()
+            if idx > 0 and (_is_ident_char(sb[idx - 1]) or sb[idx - 1] == UInt8(46)):
+                mix_pos = idx + 4
+                continue
+            var lp = idx + 3
+            var rp = _find_matching_paren(s, lp)
+            if rp < 0:
+                break
+            var args = _split_top_level(_slice_bytes(s, lp + 1, rp), UInt8(44))
+            if len(args) == 3:
+                var t_arg = args[2]
+                if t_arg == "0.0" or t_arg == "0.0f":
+                    s = _slice_bytes(s, 0, idx) + "(" + args[0] + ")" + _slice_bytes(s, rp + 1, s.byte_length())
+                    reductions += 1
+                    mix_pos = idx
+                    continue
+                elif t_arg == "1.0" or t_arg == "1.0f":
+                    s = _slice_bytes(s, 0, idx) + "(" + args[1] + ")" + _slice_bytes(s, rp + 1, s.byte_length())
+                    reductions += 1
+                    mix_pos = idx
+                    continue
+            mix_pos = lp + 1
+
+    # 1. `pow(ARG, 0.0|1.0|2.0|3.0|4.0|0.5)` -> identity, FMUL chains, or `sqrt(ARG)`, and `pow(2.0, x) -> exp2(x)` (-O3)
     var pow_pos = 0
     while True:
         var idx = _find_from(s, "pow(", pow_pos)
         if idx < 0:
             break
         var sb = s.as_bytes()
-        if idx > 0 and _is_ident_char(sb[idx - 1]):
+        if idx > 0 and (_is_ident_char(sb[idx - 1]) or sb[idx - 1] == UInt8(46)):
             pow_pos = idx + 4
             continue
         var lp = idx + 3
@@ -1333,20 +1386,153 @@ def _optimize_expr_strength(expr: String, mut reductions: Int) -> String:
                 reductions += 1
                 pow_pos = idx
                 continue
+            elif opt_level >= 3 and (a == "2.0" or a == "2.0f"):
+                s = _slice_bytes(s, 0, idx) + "exp2(" + e + ")" + _slice_bytes(s, rp + 1, s.byte_length())
+                reductions += 1
+                pow_pos = idx
+                continue
         pow_pos = lp + 1
 
-    # 2. `1.0 / sqrt(ARG)` -> `inverseSqrt(ARG)` (1 GPU SFU instruction instead of sqrt + rcp!)
+    # 2. `1.0 / sqrt(B)` -> `inverseSqrt(B)` and `-O3` `A / sqrt(B)` -> `(A * inverseSqrt(B))`
+    var div_pos = 0
     while True:
-        var idx = s.find("1.0 / sqrt(").or_else(-1)
-        if idx < 0:
+        var slash = _find_from(s, "/", div_pos)
+        if slash < 0:
             break
-        var lp = idx + 10
+        var sb = s.as_bytes()
+        var slen = len(sb)
+        if (slash > 0 and sb[slash - 1] == UInt8(47)) or (
+            slash + 1 < slen and (sb[slash + 1] == UInt8(47) or sb[slash + 1] == UInt8(42) or sb[slash + 1] == UInt8(61))
+        ):
+            div_pos = slash + 1
+            continue
+        var rhs_i = slash + 1
+        while rhs_i < slen and (sb[rhs_i] == UInt8(32) or sb[rhs_i] == UInt8(9)):
+            rhs_i += 1
+        if rhs_i + 5 > slen or _slice_bytes(s, rhs_i, rhs_i + 5) != "sqrt(":
+            div_pos = slash + 1
+            continue
+        var lp = rhs_i + 4
         var rp = _find_matching_paren(s, lp)
         if rp < 0:
-            break
-        var arg = _slice_bytes(s, lp + 1, rp)
-        s = _slice_bytes(s, 0, idx) + "inverseSqrt(" + arg + ")" + _slice_bytes(s, rp + 1, s.byte_length())
-        reductions += 1
+            div_pos = slash + 1
+            continue
+        var b_arg = _slice_bytes(s, lp + 1, rp)
+
+        var a_end = slash - 1
+        while a_end >= 0 and (sb[a_end] == UInt8(32) or sb[a_end] == UInt8(9)):
+            a_end -= 1
+        if a_end < 0:
+            div_pos = slash + 1
+            continue
+        var a_start = -1
+        var end_c = sb[a_end]
+        if end_c == UInt8(41):  # ')'
+            var depth = 0
+            var k = a_end
+            while k >= 0:
+                if sb[k] == UInt8(41):
+                    depth += 1
+                elif sb[k] == UInt8(40):
+                    depth -= 1
+                    if depth == 0:
+                        break
+                k -= 1
+            if k >= 0 and depth == 0:
+                a_start = k
+                var f_end = k - 1
+                if f_end >= 0 and sb[f_end] == UInt8(62):  # '>'
+                    var adepth = 0
+                    var ak = f_end
+                    while ak >= 0:
+                        if sb[ak] == UInt8(62):
+                            adepth += 1
+                        elif sb[ak] == UInt8(60):
+                            adepth -= 1
+                            if adepth == 0:
+                                break
+                        ak -= 1
+                    if ak > 0 and adepth == 0 and _is_ident_char(sb[ak - 1]):
+                        f_end = ak - 1
+                if f_end >= 0 and _is_ident_char(sb[f_end]):
+                    var fk = f_end
+                    while fk >= 0 and (_is_ident_char(sb[fk]) or sb[fk] == UInt8(46)):
+                        fk -= 1
+                    a_start = fk + 1
+        elif end_c == UInt8(93):  # ']'
+            var depth = 0
+            var k = a_end
+            while k >= 0:
+                if sb[k] == UInt8(93):
+                    depth += 1
+                elif sb[k] == UInt8(91):
+                    depth -= 1
+                    if depth == 0:
+                        break
+                k -= 1
+            if k > 0 and depth == 0 and _is_ident_char(sb[k - 1]):
+                var fk = k - 1
+                while fk >= 0 and (_is_ident_char(sb[fk]) or sb[fk] == UInt8(46)):
+                    fk -= 1
+                a_start = fk + 1
+        elif _is_ident_char(end_c) or end_c == UInt8(46):
+            var k = a_end
+            while k >= 0 and (_is_ident_char(sb[k]) or sb[k] == UInt8(46)):
+                k -= 1
+            a_start = k + 1
+
+        if a_start < 0 or a_start > a_end:
+            div_pos = slash + 1
+            continue
+
+        # Left-associative division safety guard (`x / A / sqrt(B)` must not reorder)
+        var prev_i = a_start - 1
+        while prev_i >= 0 and (sb[prev_i] == UInt8(32) or sb[prev_i] == UInt8(9)):
+            prev_i -= 1
+        if prev_i >= 0 and sb[prev_i] == UInt8(47):
+            div_pos = slash + 1
+            continue
+
+        var a_tok = _strip(_slice_bytes(s, a_start, a_end + 1))
+        if a_tok == "1.0" or a_tok == "1.0f":
+            s = _slice_bytes(s, 0, a_start) + "inverseSqrt(" + b_arg + ")" + _slice_bytes(s, rp + 1, slen)
+            reductions += 1
+            div_pos = a_start
+            continue
+        elif opt_level >= 3 and a_tok.byte_length() > 0:
+            s = _slice_bytes(s, 0, a_start) + "(" + a_tok + " * inverseSqrt(" + b_arg + "))" + _slice_bytes(s, rp + 1, slen)
+            reductions += 1
+            div_pos = a_start
+            continue
+        div_pos = slash + 1
+
+    # 2b. `-O3` Hardware 0-cycle output modifier: `clamp(x, 0.0, 1.0)` -> `saturate(x)`
+    if opt_level >= 3:
+        var clamp_pos = 0
+        while True:
+            var idx = _find_from(s, "clamp(", clamp_pos)
+            if idx < 0:
+                break
+            var sb = s.as_bytes()
+            if idx > 0 and (_is_ident_char(sb[idx - 1]) or sb[idx - 1] == UInt8(46)):
+                clamp_pos = idx + 6
+                continue
+            var lp = idx + 5
+            var rp = _find_matching_paren(s, lp)
+            if rp < 0:
+                break
+            var args = _split_top_level(_slice_bytes(s, lp + 1, rp), UInt8(44))
+            if len(args) == 3:
+                var x_arg = args[0]
+                var lo_arg = args[1]
+                var hi_arg = args[2]
+                if (lo_arg == "0.0" or lo_arg == "0.0f") and (hi_arg == "1.0" or hi_arg == "1.0f"):
+                    s = _slice_bytes(s, 0, idx) + "saturate(" + x_arg + ")" + _slice_bytes(s, rp + 1, s.byte_length())
+                    saturate_opts += 1
+                    reductions += 1
+                    clamp_pos = idx + 9
+                    continue
+            clamp_pos = lp + 1
 
     # 3. `length(v) <|>|<=|>= r` -> `dot(v, v) <|>|<=|>= ((r) * (r))` (sqrt-free squared-distance check!)
     var len_pos = 0
@@ -1516,6 +1702,7 @@ def _estimate_wgsl_alu_ops(wgsl: String) -> Int:
         if t.find("cos(").or_else(-1) >= 0: line_cost += 6
         if t.find("pow(").or_else(-1) >= 0: line_cost += 8
         if t.find("exp(").or_else(-1) >= 0: line_cost += 6
+        if t.find("exp2(").or_else(-1) >= 0: line_cost += 2
         if t.find("sqrt(").or_else(-1) >= 0: line_cost += 5
         if t.find("inverseSqrt(").or_else(-1) >= 0: line_cost += 2
         if t.find("normalize(").or_else(-1) >= 0: line_cost += 4
@@ -1706,9 +1893,167 @@ def _apply_wgsl_tet_normal_and_cse_pass(wgsl: String, mut tet_count: Int, mut cs
     return joined
 
 
+def _is_plain_ident(s: String) -> Bool:
+    var b = s.as_bytes()
+    var n = len(b)
+    if n == 0 or _is_digit(b[0]):
+        return False
+    for i in range(n):
+        if not _is_ident_char(b[i]):
+            return False
+    return True
+
+
+def _parse_plain_assign(code_no_cmt: String) -> Tuple[Bool, String, String]:
+    """Parse `x = expr;` (plain assignment to simple identifier, excluding compound/comparison/field/index)."""
+    var t = _strip(code_no_cmt)
+    if not t.endswith(";"):
+        return (False, String(""), String(""))
+    if (
+        t.startswith("var ")
+        or t.startswith("let ")
+        or t.startswith("const ")
+        or t.startswith("return ")
+        or t.startswith("if ")
+        or t.startswith("for ")
+        or t.startswith("while ")
+        or t.startswith("else")
+    ):
+        return (False, String(""), String(""))
+    var b = t.as_bytes()
+    var n = len(b)
+    var eq = t.find("=").or_else(-1)
+    if eq <= 0:
+        return (False, String(""), String(""))
+    if eq + 1 < n and b[eq + 1] == UInt8(61):
+        return (False, String(""), String(""))
+    var pc = b[eq - 1]
+    if (
+        pc == UInt8(43)  # +
+        or pc == UInt8(45)  # -
+        or pc == UInt8(42)  # *
+        or pc == UInt8(47)  # /
+        or pc == UInt8(33)  # !
+        or pc == UInt8(60)  # <
+        or pc == UInt8(62)  # >
+        or pc == UInt8(38)  # &
+        or pc == UInt8(124)  # |
+        or pc == UInt8(94)  # ^
+        or pc == UInt8(37)  # %
+    ):
+        return (False, String(""), String(""))
+    var lhs = _strip(_slice_bytes(t, 0, eq))
+    if not _is_plain_ident(lhs):
+        return (False, String(""), String(""))
+    var rhs = _strip(_slice_bytes(t, eq + 1, n - 1))
+    return (True, lhs, rhs)
+
+
+def _expr_has_side_effects(expr: String) -> Bool:
+    return (
+        expr.find("atomic").or_else(-1) >= 0
+        or expr.find("textureStore").or_else(-1) >= 0
+        or expr.find("workgroupBarrier").or_else(-1) >= 0
+        or expr.find("storageBarrier").or_else(-1) >= 0
+    )
+
+
 def _apply_wgsl_ssa_let_and_dce_pass(wgsl: String, mut promoted_let: Int, mut dead_eliminated: Int) -> String:
-    """-O3 Pass 6+7: Eliminate dead variables/stores after comptime pruning (DCE) & promote single-assignment `var` -> SSA `let`."""
+    """-O3 Pass 6+7: Eliminate dead stores before overwrite & dead variables after comptime pruning (DCE), and promote single-assignment `var` -> SSA `let`."""
     var lines = _split_lines(wgsl)
+
+    # Pre-scan local variable names so dead-store-before-overwrite only touches local `var`s
+    var local_vars = List[String]()
+    for i in range(len(lines)):
+        var t = _strip(_strip_wgsl_line_comment(lines[i])[0])
+        if t.startswith("var ") and not t.startswith("var<"):
+            var eq = t.find("=").or_else(-1)
+            var semi = t.find(";").or_else(-1)
+            var end_n = eq if eq > 4 else semi
+            if end_n > 4:
+                var vn = _strip(_slice_bytes(t, 4, end_n))
+                var col = vn.find(":").or_else(-1)
+                if col > 0:
+                    vn = _strip(_slice_bytes(vn, 0, col))
+                if _is_plain_ident(vn):
+                    local_vars.append(vn)
+
+    # Pass 6a: Trivial same-block dead-store-before-overwrite cleanup (fixed-point)
+    for _ in range(8):
+        var cur_n = len(lines)
+        var drop_store = List[Bool]()
+        for _ in range(cur_n):
+            drop_store.append(False)
+        var changed = False
+        var i = 0
+        while i < cur_n:
+            var parts1 = _strip_wgsl_line_comment(lines[i])
+            var code1 = _strip(parts1[0])
+            if code1.byte_length() == 0:
+                i += 1
+                continue
+            var next_i = i + 1
+            while next_i < cur_n:
+                var nc = _strip(_strip_wgsl_line_comment(lines[next_i])[0])
+                if nc.byte_length() > 0:
+                    break
+                next_i += 1
+            if next_i >= cur_n:
+                break
+            if _count_indent(lines[i]) != _count_indent(lines[next_i]):
+                i += 1
+                continue
+            var parts2 = _strip_wgsl_line_comment(lines[next_i])
+            var code2 = _strip(parts2[0])
+            if (
+                code1.find("{").or_else(-1) >= 0
+                or code1.find("}").or_else(-1) >= 0
+                or code2.find("{").or_else(-1) >= 0
+                or code2.find("}").or_else(-1) >= 0
+            ):
+                i += 1
+                continue
+            var a2 = _parse_plain_assign(code2)
+            if a2[0]:
+                var target_var = a2[1]
+                var rhs2 = a2[2]
+                var is_local = False
+                for li in range(len(local_vars)):
+                    if local_vars[li] == target_var:
+                        is_local = True
+                        break
+                if is_local and not _contains_ident(rhs2, target_var):
+                    var a1 = _parse_plain_assign(code1)
+                    if a1[0] and a1[1] == target_var and not _expr_has_side_effects(a1[2]):
+                        drop_store[i] = True
+                        dead_eliminated += 1
+                        changed = True
+                        i = next_i
+                        continue
+                    if code1.startswith("var ") and not code1.startswith("var<") and code1.endswith(";"):
+                        var eq1 = code1.find("=").or_else(-1)
+                        if eq1 > 4:
+                            var lhs1_full = _strip(_slice_bytes(code1, 4, eq1))
+                            var col1 = lhs1_full.find(":").or_else(-1)
+                            var vn1 = _strip(_slice_bytes(lhs1_full, 0, col1)) if col1 > 0 else lhs1_full
+                            var rhs1 = _strip(_slice_bytes(code1, eq1 + 1, code1.byte_length() - 1))
+                            if vn1 == target_var and not _expr_has_side_effects(rhs1):
+                                var pad1 = _slice_bytes(lines[i], 0, _count_indent(lines[i]))
+                                lines[i] = pad1 + "var " + lhs1_full + " = " + rhs2 + ";" + parts2[1]
+                                drop_store[next_i] = True
+                                dead_eliminated += 1
+                                changed = True
+                                i = next_i + 1
+                                continue
+            i += 1
+        if not changed:
+            break
+        var compacted = List[String]()
+        for ci in range(cur_n):
+            if not drop_store[ci]:
+                compacted.append(lines[ci])
+        lines = compacted^
+
     var n = len(lines)
 
     # First identify dead variables (declared `var x`, maybe assigned `x = ...`, never read in any RHS/expr)
@@ -3145,6 +3490,363 @@ def _format_wgsl_i32_bound(expr: String) -> String:
     return "i32(" + t + ")"
 
 
+def _try_parse_ct_int(s: String) -> Tuple[Bool, Int]:
+    var t = _strip(s)
+    if t.byte_length() > 1 and (t.endswith("i") or t.endswith("u")):
+        return _try_parse_int(_slice_bytes(t, 0, t.byte_length() - 1))
+    return _try_parse_int(t)
+
+
+def _strip_outer_parens(s: String) -> String:
+    var cur = _strip(s)
+    while cur.byte_length() >= 2:
+        var b = cur.as_bytes()
+        if b[0] != UInt8(40) or b[len(b) - 1] != UInt8(41):
+            break
+        var rp = _find_matching_paren(cur, 0)
+        if rp != len(b) - 1:
+            break
+        cur = _strip(_slice_bytes(cur, 1, len(b) - 1))
+    return cur
+
+
+def _eval_comptime_condition(
+    cond_raw: String,
+    ct_names: List[String],
+    ct_bools: List[Bool],
+    ct_num_names: List[String],
+    ct_num_raw: List[String],
+) -> Int:
+    """Evaluate a compile-time `if`/`elif` condition: returns 1 (true), 0 (false), or -1 (runtime)."""
+    var c = _strip_outer_parens(cond_raw)
+    if c == "True":
+        return 1
+    if c == "False":
+        return 0
+    for ci in range(len(ct_names)):
+        if c == ct_names[ci]:
+            return 1 if ct_bools[ci] else 0
+        if c == ("not " + ct_names[ci]):
+            return 0 if ct_bools[ci] else 1
+
+    # Top-level numeric comparison: `==`, `!=`, `<=`, `>=`, `<`, `>`
+    var b = c.as_bytes()
+    var n = len(b)
+    var depth = 0
+    var op_pos = -1
+    var op_len = 0
+    var op_str = String("")
+    var op_count = 0
+    var i = 0
+    while i < n:
+        var ch = b[i]
+        if ch == UInt8(40) or ch == UInt8(91):
+            depth += 1
+            i += 1
+            continue
+        if ch == UInt8(41) or ch == UInt8(93):
+            if depth > 0:
+                depth -= 1
+            i += 1
+            continue
+        if depth == 0:
+            if i + 1 < n and ch == UInt8(61) and b[i + 1] == UInt8(61):  # ==
+                op_pos = i; op_len = 2; op_str = String("=="); op_count += 1; i += 2; continue
+            if i + 1 < n and ch == UInt8(33) and b[i + 1] == UInt8(61):  # !=
+                op_pos = i; op_len = 2; op_str = String("!="); op_count += 1; i += 2; continue
+            if i + 1 < n and ch == UInt8(60) and b[i + 1] == UInt8(61):  # <=
+                op_pos = i; op_len = 2; op_str = String("<="); op_count += 1; i += 2; continue
+            if i + 1 < n and ch == UInt8(62) and b[i + 1] == UInt8(61):  # >=
+                op_pos = i; op_len = 2; op_str = String(">="); op_count += 1; i += 2; continue
+            if ch == UInt8(60) and (i + 1 >= n or b[i + 1] != UInt8(60)):  # <
+                op_pos = i; op_len = 1; op_str = String("<"); op_count += 1; i += 1; continue
+            if ch == UInt8(62) and (i + 1 >= n or b[i + 1] != UInt8(62)) and (i == 0 or b[i - 1] != UInt8(45)):  # >
+                op_pos = i; op_len = 1; op_str = String(">"); op_count += 1; i += 1; continue
+        i += 1
+
+    if op_count != 1 or op_pos <= 0:
+        return -1
+
+    var lhs_raw = _strip_outer_parens(_slice_bytes(c, 0, op_pos))
+    var rhs_raw = _strip_outer_parens(_slice_bytes(c, op_pos + op_len, n))
+    var lhs_eval = _strip_outer_parens(_apply_comptime_folding(lhs_raw, ct_num_names, ct_num_raw))
+    var rhs_eval = _strip_outer_parens(_apply_comptime_folding(rhs_raw, ct_num_names, ct_num_raw))
+
+    var ia = _try_parse_ct_int(lhs_eval)
+    var ib = _try_parse_ct_int(rhs_eval)
+    if ia[0] and ib[0]:
+        if op_str == "==": return 1 if ia[1] == ib[1] else 0
+        if op_str == "!=": return 1 if ia[1] != ib[1] else 0
+        if op_str == "<": return 1 if ia[1] < ib[1] else 0
+        if op_str == "<=": return 1 if ia[1] <= ib[1] else 0
+        if op_str == ">": return 1 if ia[1] > ib[1] else 0
+        if op_str == ">=": return 1 if ia[1] >= ib[1] else 0
+
+    var fa = _try_parse_float(lhs_eval)
+    var fb = _try_parse_float(rhs_eval)
+    if fa[0] and fb[0]:
+        if op_str == "==": return 1 if fa[1] == fb[1] else 0
+        if op_str == "!=": return 1 if fa[1] != fb[1] else 0
+        if op_str == "<": return 1 if fa[1] < fb[1] else 0
+        if op_str == "<=": return 1 if fa[1] <= fb[1] else 0
+        if op_str == ">": return 1 if fa[1] > fb[1] else 0
+        if op_str == ">=": return 1 if fa[1] >= fb[1] else 0
+
+    return -1
+
+
+def _wgsl_block_depth(block_kinds: List[String]) -> Int:
+    """Return current WGSL brace indentation depth inside a function (ignoring unwrapped `comptime_true` blocks)."""
+    var d = 1
+    for i in range(len(block_kinds)):
+        if block_kinds[i] != "comptime_true":
+            d += 1
+    return d
+
+
+def _wgsl_workgroup_elem_bytes(ty_in: String) -> Int:
+    """Return WGSL element byte stride for `var<workgroup>` shared memory accounting."""
+    var t = _strip(ty_in)
+    if t == "f32" or t == "i32" or t == "u32" or t == "bool" or t == "atomic<u32>" or t == "atomic<i32>":
+        return 4
+    if t == "f16":
+        return 2
+    if t == "vec2<f16>":
+        return 4
+    if t.startswith("vec2"):
+        return 8
+    if t == "vec3<f16>" or t == "vec4<f16>":
+        return 8
+    if t.startswith("vec3") or t.startswith("vec4"):
+        return 16
+    if t.startswith("mat2x2"):
+        return 16
+    if t.startswith("mat3x3"):
+        return 48
+    if t.startswith("mat4x4"):
+        return 64
+    return 4
+
+
+def _infer_wgsl_decl_vgpr_weight(
+    explicit_ty: String,
+    rhs: String,
+    var_names: List[String],
+    var_weights: List[Int],
+) -> Int:
+    """Infer 32-bit scalar VGPR width (scalar=1, vec2=2, vec3=3, vec4=4, mat3=9, mat4=16) for a local decl."""
+    var t = _strip(explicit_ty)
+    if t.byte_length() > 0:
+        if t.startswith("mat4"):
+            return 16
+        if t.startswith("mat3"):
+            return 9
+        if t.startswith("mat2") or t.startswith("vec4"):
+            return 4
+        if t.startswith("vec3"):
+            return 3
+        if t.startswith("vec2"):
+            return 2
+        if t == "f32" or t == "i32" or t == "u32" or t == "f16" or t == "bool" or t.startswith("atomic"):
+            return 1
+        return 4
+
+    var r = _strip(rhs)
+    if r.byte_length() == 0:
+        return 1
+    if (
+        r.startswith("dot(")
+        or r.startswith("length(")
+        or r.startswith("distance(")
+        or r.startswith("f32(")
+        or r.startswith("i32(")
+        or r.startswith("u32(")
+        or r.startswith("f16(")
+        or r.startswith("bool(")
+        or r.startswith("atomic")
+    ):
+        return 1
+    if r.find("mat4x4").or_else(-1) >= 0:
+        return 16
+    if r.find("mat3x3").or_else(-1) >= 0:
+        return 9
+    if (
+        r.find("vec4<").or_else(-1) >= 0
+        or r.find("vec4(").or_else(-1) >= 0
+        or r.find("textureSample").or_else(-1) >= 0
+        or r.find("textureLoad").or_else(-1) >= 0
+    ):
+        return 4
+    if r.find("vec3<").or_else(-1) >= 0 or r.find("vec3(").or_else(-1) >= 0:
+        return 3
+    if (
+        r.find(".xyy").or_else(-1) >= 0
+        or r.find(".yyx").or_else(-1) >= 0
+        or r.find(".yxy").or_else(-1) >= 0
+        or r.find(".xxx").or_else(-1) >= 0
+        or r.find(".xyz").or_else(-1) >= 0
+    ):
+        return 3
+    if r.find("vec2<").or_else(-1) >= 0 or r.find("vec2(").or_else(-1) >= 0:
+        return 2
+
+    # Propagate inferred vector width from previously-declared locals in non-reduction expressions
+    if (
+        r.find("dot(").or_else(-1) < 0
+        and r.find("length(").or_else(-1) < 0
+        and r.find("distance(").or_else(-1) < 0
+    ):
+        var best_w = 1
+        var rb = r.as_bytes()
+        var rn = len(rb)
+        var i = 0
+        var prev_non_space = UInt8(0)
+        while i < rn:
+            var ch = rb[i]
+            if _is_ident_char(ch) and not _is_digit(ch):
+                var tok = String("")
+                while i < rn and _is_ident_char(rb[i]):
+                    tok += chr(Int(rb[i]))
+                    i += 1
+                var is_scalar_swizzle = False
+                if i + 1 < rn and rb[i] == UInt8(46):
+                    var s_len = 0
+                    var k = i + 1
+                    while k < rn and _is_ident_char(rb[k]):
+                        s_len += 1
+                        k += 1
+                    if s_len == 1:
+                        is_scalar_swizzle = True
+                if prev_non_space != UInt8(46) and not is_scalar_swizzle:
+                    for vi in range(len(var_names)):
+                        if var_names[vi] == tok:
+                            var vw = min(4, var_weights[vi])
+                            if vw > best_w:
+                                best_w = vw
+                            break
+                prev_non_space = UInt8(97)
+            else:
+                if ch != UInt8(32) and ch != UInt8(9):
+                    prev_non_space = ch
+                i += 1
+        if best_w > 1:
+            return best_w
+    return 1
+
+
+def _estimate_wgsl_gpu_profile(wgsl: String) -> Tuple[Int, Int, Float64]:
+    """Estimate `(est_vgprs, workgroup_bytes, est_occupancy_pct)` statically from emitted WGSL."""
+    var lines = _split_lines(wgsl)
+    var workgroup_bytes = 0
+    var max_entry_vgprs = 0
+    var cur_entry_vgprs = 0
+    var pending_entry = False
+    var in_entry = False
+    var brace_depth = 0
+    var var_names = List[String]()
+    var var_weights = List[Int]()
+
+    for i in range(len(lines)):
+        var code = _strip(_strip_wgsl_line_comment(lines[i])[0])
+        if code.byte_length() == 0:
+            continue
+
+        if not in_entry:
+            if code.startswith("var<workgroup>"):
+                var decl = code
+                if decl.endswith(";"):
+                    decl = _strip(_slice_bytes(decl, 0, decl.byte_length() - 1))
+                var colon = decl.find(":").or_else(-1)
+                if colon > 0:
+                    var ty_part = _strip(_slice_bytes(decl, colon + 1, decl.byte_length()))
+                    if ty_part.startswith("array<") and ty_part.endswith(">"):
+                        var inner = _slice_bytes(ty_part, 6, ty_part.byte_length() - 1)
+                        var parts = _split_top_level(inner, UInt8(44))
+                        if len(parts) >= 2:
+                            var eb = _wgsl_workgroup_elem_bytes(parts[0])
+                            var cnt = _try_parse_ct_int(parts[1])
+                            if cnt[0] and cnt[1] > 0:
+                                workgroup_bytes += eb * cnt[1]
+                        elif len(parts) == 1:
+                            workgroup_bytes += _wgsl_workgroup_elem_bytes(parts[0])
+                    else:
+                        workgroup_bytes += _wgsl_workgroup_elem_bytes(ty_part)
+                pending_entry = False
+                continue
+
+            if code.startswith("@vertex") or code.startswith("@fragment") or code.startswith("@compute"):
+                pending_entry = True
+                continue
+
+            if code.startswith("fn ") and code.endswith("{"):
+                if pending_entry:
+                    in_entry = True
+                    brace_depth = 1
+                    cur_entry_vgprs = 0
+                    var_names = List[String]()
+                    var_weights = List[Int]()
+                pending_entry = False
+                continue
+
+            if not code.startswith("@"):
+                pending_entry = False
+            continue
+
+        # Inside an entry-point function: count local `for (var ...)` / `let` / `var` VGPR usage
+        if code.startswith("for (var ") or code.startswith("for (let "):
+            cur_entry_vgprs += 1
+        elif code.startswith("let ") or (code.startswith("var ") and not code.startswith("var<")):
+            var is_let = code.startswith("let ")
+            var body = _strip(_slice_bytes(code, 4, code.byte_length()))
+            if body.endswith(";"):
+                body = _strip(_slice_bytes(body, 0, body.byte_length() - 1))
+            var eq = body.find("=").or_else(-1)
+            var lhs = _strip(_slice_bytes(body, 0, eq)) if eq > 0 else body
+            var rhs = _strip(_slice_bytes(body, eq + 1, body.byte_length())) if eq > 0 else String("")
+            var col = lhs.find(":").or_else(-1)
+            var vn = _strip(_slice_bytes(lhs, 0, col)) if col > 0 else lhs
+            var explicit_ty = _strip(_slice_bytes(lhs, col + 1, lhs.byte_length())) if col > 0 else String("")
+
+            # Pure SSA alias (`let y = x;` referencing an existing live local) coalesces into 0 new VGPRs
+            var coalesced_weight = 0
+            if is_let and explicit_ty.byte_length() == 0 and _is_plain_ident(rhs):
+                for vi in range(len(var_names)):
+                    if var_names[vi] == rhs:
+                        coalesced_weight = var_weights[vi]
+                        break
+            if coalesced_weight > 0:
+                if vn.byte_length() > 0:
+                    var_names.append(vn)
+                    var_weights.append(coalesced_weight)
+            else:
+                var w = _infer_wgsl_decl_vgpr_weight(explicit_ty, rhs, var_names, var_weights)
+                cur_entry_vgprs += w
+                if vn.byte_length() > 0:
+                    var_names.append(vn)
+                    var_weights.append(w)
+
+        var cb = code.as_bytes()
+        for k in range(len(cb)):
+            if cb[k] == UInt8(123):
+                brace_depth += 1
+            elif cb[k] == UInt8(125):
+                brace_depth -= 1
+        if brace_depth <= 0:
+            if cur_entry_vgprs > max_entry_vgprs:
+                max_entry_vgprs = cur_entry_vgprs
+            in_entry = False
+
+    var est_vgprs = max(4, min(128, max_entry_vgprs))
+    var reg_waves = min(16, 256 // max(4, est_vgprs))
+    var reg_occ = (Float64(reg_waves) / 16.0) * 100.0
+    var smem_occ = 100.0
+    if workgroup_bytes > 0:
+        var smem_wgs = min(16, 32768 // max(256, workgroup_bytes))
+        smem_occ = (Float64(smem_wgs) / 16.0) * 100.0
+    var est_occupancy_pct = min(100.0, min(reg_occ, smem_occ))
+    return (est_vgprs, workgroup_bytes, est_occupancy_pct)
+
+
 # ============================================================================
 # Core Compiler: Pure-Mojo GPU Shader Source -> Validated (and -O3 Optimized) WGSL
 # ============================================================================
@@ -3217,6 +3919,7 @@ def compile_mojo_shader_to_wgsl(mojo_src: String, opt_level: Int = 3) -> MojoWgs
     var block_indents = List[Int]()
     var block_kinds = List[String]()
     var skip_until_indent = -1
+    var last_pruned_if_indent = -1
 
     for li in range(len(lines)):
         var raw = lines[li]
@@ -3256,21 +3959,25 @@ def compile_mojo_shader_to_wgsl(mojo_src: String, opt_level: Int = 3) -> MojoWgs
 
         if in_func:
             while len(block_indents) > 0 and indent <= block_indents[len(block_indents) - 1]:
+                var top_ind = block_indents[len(block_indents) - 1]
+                var top_kind = block_kinds[len(block_kinds) - 1]
                 var is_else_chain = (
-                    indent == block_indents[len(block_indents) - 1]
+                    indent == top_ind
                     and (trimmed.startswith("elif ") or trimmed.startswith("else:"))
-                    and block_kinds[len(block_kinds) - 1] == "if"
+                    and (top_kind == "if" or top_kind == "comptime_true")
                 )
                 if is_else_chain:
                     break
                 _ = block_indents.pop()
                 _ = block_kinds.pop()
-                out += _indent_str(len(block_indents) + 1) + "}\n"
+                if top_kind != "comptime_true":
+                    out += _indent_str(_wgsl_block_depth(block_kinds)) + "}\n"
 
             if indent == 0:
                 out += "}\n\n"
                 in_func = False
                 cur_func_name = String("")
+                last_pruned_if_indent = -1
 
         if indent == 0 and trimmed.startswith("@"):
             if trimmed == "@vertex":
@@ -3345,12 +4052,15 @@ def compile_mojo_shader_to_wgsl(mojo_src: String, opt_level: Int = 3) -> MojoWgs
                 elif pending_binding_kind == "storage":
                     out += "@group(" + pending_group + ") @binding(" + pending_binding + ") var<storage, " + pending_access + "> " + vname + ": " + wg_ty + ";\n\n"
                     res.storage_emitted += 1
+                    res.uniforms_emitted += 1
                     bind_resources.append(_BindResource(pending_group, pending_binding, vname, String("storage"), wg_ty))
                 elif pending_binding_kind == "texture":
                     out += "@group(" + pending_group + ") @binding(" + pending_binding + ") var " + vname + ": " + wg_ty + ";\n\n"
+                    res.uniforms_emitted += 1
                     bind_resources.append(_BindResource(pending_group, pending_binding, vname, String("texture"), wg_ty))
                 elif pending_binding_kind == "sampler":
                     out += "@group(" + pending_group + ") @binding(" + pending_binding + ") var " + vname + ": " + wg_ty + ";\n\n"
+                    res.uniforms_emitted += 1
                     bind_resources.append(_BindResource(pending_group, pending_binding, vname, String("sampler"), wg_ty))
                 elif pending_binding_kind == "workgroup":
                     out += "var<workgroup> " + vname + ": " + wg_ty + ";\n\n"
@@ -3438,7 +4148,21 @@ def compile_mojo_shader_to_wgsl(mojo_src: String, opt_level: Int = 3) -> MojoWgs
         if in_func:
             if base_indent == 0:
                 base_indent = indent
-            var depth = len(block_indents) + 1
+            var depth = _wgsl_block_depth(block_kinds)
+
+            var is_promoted_elif = (
+                last_pruned_if_indent >= 0
+                and indent == last_pruned_if_indent
+                and trimmed.startswith("elif ")
+                and trimmed.endswith(":")
+            )
+            var is_promoted_else = (
+                last_pruned_if_indent >= 0
+                and indent == last_pruned_if_indent
+                and trimmed == "else:"
+            )
+            if not is_promoted_elif and not is_promoted_else:
+                last_pruned_if_indent = -1
 
             if cur_func_name.byte_length() > 0 and trimmed.find(cur_func_name + "(").or_else(-1) >= 0:
                 res.errors.append("Line " + String(lno) + ": recursion (`" + cur_func_name + "`) is forbidden in WebGPU WGSL")
@@ -3479,26 +4203,29 @@ def compile_mojo_shader_to_wgsl(mojo_src: String, opt_level: Int = 3) -> MojoWgs
                             out += _indent_str(depth) + "const " + cn + " = " + rhs_emit + ";\n"
                 continue
 
-            # `if cond:` with `-O3` compile-time dead-branch pruning!
-            if trimmed.startswith("if ") and trimmed.endswith(":"):
-                var cond_raw = _strip(_slice_bytes(trimmed, 3, trimmed.byte_length() - 1))
+            # `if cond:` (or `elif` promoted after a pruned-false `if`) with `-O2`/`-O3` compile-time branch folding!
+            if (trimmed.startswith("if ") and trimmed.endswith(":")) or is_promoted_elif:
+                last_pruned_if_indent = -1
+                var prefix_len = 5 if is_promoted_elif else 3
+                var cond_raw = _strip(_slice_bytes(trimmed, prefix_len, trimmed.byte_length() - 1))
                 if opt_level >= 2:
-                    var known_false = cond_raw == "False"
-                    for ci in range(len(ct_names)):
-                        if cond_raw == ct_names[ci] and not ct_bools[ci]:
-                            known_false = True
-                        if cond_raw == ("not " + ct_names[ci]) and ct_bools[ci]:
-                            known_false = True
-                    if known_false:
+                    var ct_eval = _eval_comptime_condition(cond_raw, ct_names, ct_bools, ct_num_names, ct_num_raw)
+                    if ct_eval == 0:
                         out += _indent_str(depth) + "// [Flint -O3 pruned dead comptime branch: if " + cond_raw + "]\n"
                         res.dead_branches_pruned += 1
                         skip_until_indent = indent
+                        last_pruned_if_indent = indent
+                        continue
+                    if ct_eval == 1:
+                        out += _indent_str(depth) + "// [Flint -O3 folded comptime branch: if " + cond_raw + "]\n"
+                        block_indents.append(indent)
+                        block_kinds.append("comptime_true")
                         continue
                 var cond_wg = _rewrite_expr_identifiers(
                     _apply_comptime_folding(cond_raw, ct_num_names, ct_num_raw) if opt_level >= 2 else cond_raw
                 )
                 if opt_level >= 2:
-                    cond_wg = _optimize_expr_strength(cond_wg, res.strength_reductions)
+                    cond_wg = _optimize_expr_strength(cond_wg, res.strength_reductions, res.saturate_opts, opt_level)
                 out += _indent_str(depth) + "if (" + cond_wg + ") {\n"
                 block_indents.append(indent)
                 block_kinds.append("if")
@@ -3506,15 +4233,38 @@ def compile_mojo_shader_to_wgsl(mojo_src: String, opt_level: Int = 3) -> MojoWgs
 
             if trimmed.startswith("elif ") and trimmed.endswith(":"):
                 var cond_raw = _strip(_slice_bytes(trimmed, 5, trimmed.byte_length() - 1))
+                if len(block_kinds) > 0 and block_kinds[len(block_kinds) - 1] == "comptime_true" and block_indents[len(block_indents) - 1] == indent:
+                    out += _indent_str(depth) + "// [Flint -O3 pruned dead comptime branch: elif " + cond_raw + "]\n"
+                    res.dead_branches_pruned += 1
+                    skip_until_indent = indent
+                    continue
+                if opt_level >= 2:
+                    var ct_eval = _eval_comptime_condition(cond_raw, ct_names, ct_bools, ct_num_names, ct_num_raw)
+                    if ct_eval == 0:
+                        out += _indent_str(max(1, depth - 1)) + "// [Flint -O3 pruned dead comptime branch: elif " + cond_raw + "]\n"
+                        res.dead_branches_pruned += 1
+                        skip_until_indent = indent
+                        continue
                 var cond_wg = _rewrite_expr_identifiers(
                     _apply_comptime_folding(cond_raw, ct_num_names, ct_num_raw) if opt_level >= 2 else cond_raw
                 )
                 if opt_level >= 2:
-                    cond_wg = _optimize_expr_strength(cond_wg, res.strength_reductions)
+                    cond_wg = _optimize_expr_strength(cond_wg, res.strength_reductions, res.saturate_opts, opt_level)
                 out += _indent_str(max(1, depth - 1)) + "} else if (" + cond_wg + ") {\n"
                 continue
 
             if trimmed == "else:":
+                if is_promoted_else:
+                    last_pruned_if_indent = -1
+                    out += _indent_str(depth) + "// [Flint -O3 folded comptime else branch]\n"
+                    block_indents.append(indent)
+                    block_kinds.append("comptime_true")
+                    continue
+                if len(block_kinds) > 0 and block_kinds[len(block_kinds) - 1] == "comptime_true" and block_indents[len(block_indents) - 1] == indent:
+                    out += _indent_str(depth) + "// [Flint -O3 pruned dead comptime branch: else]\n"
+                    res.dead_branches_pruned += 1
+                    skip_until_indent = indent
+                    continue
                 out += _indent_str(max(1, depth - 1)) + "} else {\n"
                 continue
 
@@ -3547,7 +4297,7 @@ def compile_mojo_shader_to_wgsl(mojo_src: String, opt_level: Int = 3) -> MojoWgs
                     _apply_comptime_folding(cond_raw, ct_num_names, ct_num_raw) if opt_level >= 2 else cond_raw
                 )
                 if opt_level >= 2:
-                    cond_wg = _optimize_expr_strength(cond_wg, res.strength_reductions)
+                    cond_wg = _optimize_expr_strength(cond_wg, res.strength_reductions, res.saturate_opts, opt_level)
                 out += _indent_str(depth) + "while (" + cond_wg + ") {\n"
                 block_indents.append(indent)
                 block_kinds.append("while")
@@ -3559,7 +4309,7 @@ def compile_mojo_shader_to_wgsl(mojo_src: String, opt_level: Int = 3) -> MojoWgs
                     _apply_comptime_folding(expr_raw, ct_num_names, ct_num_raw) if opt_level >= 2 else expr_raw
                 )
                 if opt_level >= 2:
-                    expr_wg = _optimize_expr_strength(expr_wg, res.strength_reductions)
+                    expr_wg = _optimize_expr_strength(expr_wg, res.strength_reductions, res.saturate_opts, opt_level)
                 out += _indent_str(depth) + "return " + expr_wg + ";\n"
                 continue
             if trimmed == "return" or trimmed == "break" or trimmed == "continue":
@@ -3576,7 +4326,7 @@ def compile_mojo_shader_to_wgsl(mojo_src: String, opt_level: Int = 3) -> MojoWgs
                         _apply_comptime_folding(rhs_raw, ct_num_names, ct_num_raw) if opt_level >= 2 else rhs_raw
                     )
                     if opt_level >= 2:
-                        rhs_wg = _optimize_expr_strength(rhs_wg, res.strength_reductions)
+                        rhs_wg = _optimize_expr_strength(rhs_wg, res.strength_reductions, res.saturate_opts, opt_level)
                     var colon = lhs.find(":").or_else(-1)
                     if colon > 0:
                         var vn = _strip(_slice_bytes(lhs, 0, colon))
@@ -3595,7 +4345,7 @@ def compile_mojo_shader_to_wgsl(mojo_src: String, opt_level: Int = 3) -> MojoWgs
             var stmt_raw = _apply_comptime_folding(trimmed, ct_num_names, ct_num_raw) if opt_level >= 2 else trimmed
             var stmt_wg = _rewrite_expr_identifiers(stmt_raw)
             if opt_level >= 2:
-                stmt_wg = _optimize_expr_strength(stmt_wg, res.strength_reductions)
+                stmt_wg = _optimize_expr_strength(stmt_wg, res.strength_reductions, res.saturate_opts, opt_level)
             out += _indent_str(depth) + stmt_wg + ";\n"
 
     if in_struct:
@@ -3611,8 +4361,9 @@ def compile_mojo_shader_to_wgsl(mojo_src: String, opt_level: Int = 3) -> MojoWgs
     if in_func:
         while len(block_indents) > 0:
             _ = block_indents.pop()
-            _ = block_kinds.pop()
-            out += _indent_str(len(block_indents) + 1) + "}\n"
+            var bk = block_kinds.pop()
+            if bk != "comptime_true":
+                out += _indent_str(_wgsl_block_depth(block_kinds)) + "}\n"
         out += "}\n"
 
     # Prepend header and auto-emit WGSL `enable` directives if f16 / subgroups are used
@@ -3665,7 +4416,39 @@ def compile_mojo_shader_to_wgsl(mojo_src: String, opt_level: Int = 3) -> MojoWgs
     if res.est_alu_unopt > 0:
         res.est_alu_savings_pct = (Float64(res.est_alu_unopt - res.est_alu_opt) / Float64(res.est_alu_unopt)) * 100.0
 
-    var val = validate_wgsl_source(out)
+    var gpu_prof = _estimate_wgsl_gpu_profile(out)
+    res.est_vgprs = gpu_prof[0]
+    res.workgroup_bytes = gpu_prof[1]
+    res.est_occupancy_pct = gpu_prof[2]
+    res.uses_texture_sampler = ("texture_2d<" in out) and ("sampler;" in out)
+    res.uses_workgroup_mem = ("var<workgroup>" in out) or ("workgroupBarrier()" in out)
+
+    # Normalize custom entry-point names for `validate_wgsl_source` (which checks `vs_main`/`fs_main`/`cs_main`
+    # before running GLSL-leak checks) while keeping emitted `out` entry-point names completely intact.
+    var val_src = out
+    for ei in range(len(res.entry_points)):
+        var ep = res.entry_points[ei]
+        var canon_fn = String("")
+        var ename = String("")
+        if ep.startswith("compute:"):
+            ename = _slice_bytes(ep, 8, ep.byte_length())
+            canon_fn = String("cs_main")
+        elif ep.startswith("vertex:"):
+            ename = _slice_bytes(ep, 7, ep.byte_length())
+            canon_fn = String("vs_main")
+        elif ep.startswith("fragment:"):
+            ename = _slice_bytes(ep, 9, ep.byte_length())
+            canon_fn = String("fs_main")
+        if ename.byte_length() > 0 and ename != canon_fn:
+            var pat = "fn " + ename + "("
+            var fpos = val_src.find(pat).or_else(-1)
+            if fpos >= 0:
+                val_src = (
+                    _slice_bytes(val_src, 0, fpos)
+                    + "fn " + canon_fn + "("
+                    + _slice_bytes(val_src, fpos + pat.byte_length(), val_src.byte_length())
+                )
+    var val = validate_wgsl_source(val_src)
     if not val.valid:
         res.errors.append("WGSL validator: " + val.error)
 
@@ -3787,5 +4570,113 @@ def cs_main(gid: UVec3 @builtin(global_invocation_id)):
         py = 0.0
         vy = -vy * 0.78
     pos_vel[idx] = Vec4(pv.x + pv.z * sim.dt, py, pv.z, vy)
+"""
+    )
+
+
+def sample_mojo_texture_pbr_shader() -> String:
+    """Real Pure-Mojo 1.3 vertex + fragment textured PBR shader showcasing Texture2D, Sampler, saturate, exp2 & comptime branch folding."""
+    return String(
+"""comptime QUALITY: Int = 2
+
+struct Uniforms:
+    time: Float32
+    aspect: Float32
+    roughness: Float32
+    exposure: Float32
+
+@uniform(0, 0)
+var u: Uniforms
+
+@texture(0, 1)
+var albedo_tex: Texture2D
+
+@sampler(0, 2)
+var linear_samp: Sampler
+
+struct VOut:
+    pos: Vec4 @builtin(position)
+    uv: Vec2 @location(0)
+
+@vertex
+def vs_main(vid: UInt32 @builtin(vertex_index)) -> VOut:
+    var out: VOut
+    var x = Float32(Int32(vid & 1u) * 4 - 1)
+    var y = Float32(Int32(vid & 2u) * 2 - 1)
+    out.pos = Vec4(x, y, 0.0, 1.0)
+    out.uv = Vec2(x * 0.5 + 0.5, y * 0.5 + 0.5)
+    return out
+
+@fragment
+def fs_main(inp: VOut) -> Vec4 @location(0):
+    var uv = inp.uv
+    var sampled = texture_sample(albedo_tex, linear_samp, uv)
+    var albedo = Vec3(sampled.x, sampled.y, sampled.z)
+    var p = (uv * 2.0 - Vec2(1.0, 1.0)) * Vec2(u.aspect, 1.0)
+    var n = normalize(Vec3(p.x * 0.6, p.y * 0.6, 1.0))
+    var vdir = normalize(Vec3(0.0, 0.0, 1.0))
+    var ldir = normalize(Vec3(cos(u.time * 0.7), 0.75, sin(u.time * 0.7) + 1.2))
+    var hdir = normalize(ldir + vdir)
+    var ndotl = clamp(dot(n, ldir), 0.0, 1.0)
+    var ndoth = clamp(dot(n, hdir), 0.0, 1.0)
+    var vdoth = clamp(dot(vdir, hdir), 0.0, 1.0)
+    var fresnel = 0.04 + 0.96 * pow(2.0, (-5.55473 * vdoth - 6.98316) * vdoth)
+    var spec_pow = pow(2.0, (1.0 - u.roughness) * 6.0)
+    var spec = pow(ndoth, 4.0) * fresnel * (spec_pow * 0.0625)
+    var col = albedo * (0.15 + 0.85 * ndotl) + Vec3(1.0, 0.96, 0.92) * spec
+    if QUALITY >= 2:
+        var rim = clamp(1.0 - dot(n, vdir), 0.0, 1.0)
+        col = col + Vec3(0.22, 0.52, 0.88) * pow(rim, 2.0) * 0.35
+    if QUALITY < 1:
+        col = albedo * 0.5
+    var tone = col * u.exposure
+    tone = tone / (tone + Vec3(1.0, 1.0, 1.0))
+    return Vec4(tone.x, tone.y, tone.z, sampled.w)
+"""
+    )
+
+
+def sample_mojo_workgroup_reduce_shader() -> String:
+    """Real Pure-Mojo 1.3 `@compute` + `@workgroup` shared-memory parallel tree reduction kernel."""
+    return String(
+"""comptime WG_SIZE: Int = 64
+
+struct ReduceUniforms:
+    count: UInt32
+    time: Float32
+    scale: Float32
+    pad: UInt32
+
+@uniform(0, 0)
+var u: ReduceUniforms
+
+@storage(0, 1, read)
+var input_data: Array[Float32]
+
+@storage(0, 2, read_write)
+var partial_sums: Array[Float32]
+
+@workgroup
+var tile: Array[Float32, WG_SIZE]
+
+@compute(64, 1, 1)
+def cs_reduce(
+    gid: UVec3 @builtin(global_invocation_id),
+    lid: UVec3 @builtin(local_invocation_id),
+    wgid: UVec3 @builtin(workgroup_id),
+):
+    var val: Float32 = 0.0
+    if gid.x < u.count:
+        val = input_data[gid.x] * u.scale
+    tile[lid.x] = val
+    workgroup_barrier()
+    var stride: UInt32 = 32u
+    while stride > 0u:
+        if lid.x < stride:
+            tile[lid.x] = tile[lid.x] + tile[lid.x + stride]
+        workgroup_barrier()
+        stride = stride >> 1u
+    if lid.x == 0u:
+        partial_sums[wgid.x] = tile[0u]
 """
     )

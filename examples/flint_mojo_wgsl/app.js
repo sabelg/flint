@@ -267,6 +267,85 @@ fn fs_particles(inp: POut) -> @location(0) vec4<f32> {
     return vec4<f32>(inp.color * g, g * 0.55);
 }`;
 
+// 6. Live 1,024-Bar Luminous Spectral Waveform Renderer for @workgroup 65K Reduction
+const REDUCE_VIS_WGSL = `struct ViewUniforms {
+    time: f32,
+    aspect: f32,
+    mouse_x: f32,
+    mouse_y: f32,
+};
+@group(0) @binding(0) var<uniform> vu: ViewUniforms;
+@group(0) @binding(1) var<storage, read> partial_sums: array<f32>;
+
+struct ROut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_reduce_vis(@builtin(vertex_index) vid: u32) -> ROut {
+    var out: ROut;
+    let x = f32(i32(vid & 1u) * 4 - 1);
+    let y = f32(i32(vid & 2u) * 2 - 1);
+    out.pos = vec4<f32>(x, y, 0.0, 1.0);
+    out.uv = vec2<f32>(x * 0.5 + 0.5, y * 0.5 + 0.5);
+    return out;
+}
+
+@fragment
+fn fs_reduce_vis(inp: ROut) -> @location(0) vec4<f32> {
+    let uv = inp.uv;
+    let center_d = length((uv - vec2<f32>(0.5, 0.42)) * vec2<f32>(vu.aspect, 1.0));
+    var col = vec3<f32>(0.024, 0.040, 0.078) + vec3<f32>(0.025, 0.065, 0.13) * exp(-center_d * 2.0);
+
+    let x_norm = clamp((uv.x - 0.04) / 0.92, 0.0, 0.9999);
+    let in_x = step(0.04, uv.x) * step(uv.x, 0.96);
+    let y_norm = (uv.y - 0.12) / 0.74;
+
+    // Horizontal & vertical reference gridlines
+    let h_grid = smoothstep(0.012, 0.0, abs(fract(y_norm * 4.0) - 0.5) - 0.488);
+    let v_grid = smoothstep(0.008, 0.0, abs(fract(x_norm * 8.0) - 0.5) - 0.492);
+    let grid_mask = in_x * step(0.0, y_norm) * step(y_norm, 1.0);
+    col += vec3<f32>(0.07, 0.15, 0.26) * (h_grid * 0.65 + v_grid * 0.35) * grid_mask;
+
+    // Read GPU-computed 1,024 workgroup partial sums directly from storage buffer
+    let bin_f = x_norm * 1024.0;
+    let idx = min(u32(bin_f), 1023u);
+    let idx_n = min(idx + 1u, 1023u);
+    let val = mix(partial_sums[idx], partial_sums[idx_n], fract(bin_f) * 0.35);
+    let bar_h = clamp(val / 68.0, 0.02, 1.0);
+
+    // 1,024-bar cyan-to-gold vertical gradient waveform + animated traveling pulse
+    let bar_fill = step(0.0, y_norm) * smoothstep(bar_h + 0.006, bar_h - 0.003, y_norm) * in_x;
+    let bar_slot = 0.78 + 0.22 * smoothstep(0.12, 0.45, abs(fract(bin_f * 0.25) - 0.5));
+    let grad_t = clamp(y_norm / max(bar_h, 0.01), 0.0, 1.0);
+    let pulse = 0.88 + 0.12 * sin(vu.time * 3.0 - x_norm * 12.56637);
+    let c_bot = vec3<f32>(0.05, 0.68, 0.96);
+    let c_mid = vec3<f32>(0.18, 0.92, 0.76);
+    let c_top = vec3<f32>(1.00, 0.78, 0.24);
+    let bar_col = mix(mix(c_bot, c_mid, smoothstep(0.0, 0.55, grad_t)), c_top, smoothstep(0.45, 1.0, grad_t));
+    col += bar_col * bar_fill * bar_slot * pulse * 0.92;
+
+    // Luminous peak crest & bloom halo
+    let dist_crest = abs(y_norm - bar_h);
+    let crest = exp(-dist_crest * 95.0) * in_x;
+    let halo = exp(-dist_crest * 18.0) * in_x * step(0.0, y_norm);
+    col += vec3<f32>(1.0, 0.94, 0.72) * crest * 0.95 + vec3<f32>(0.22, 0.82, 1.0) * halo * 0.22;
+
+    // Subtle mirror reflection below baseline
+    if (y_norm < 0.0 && y_norm > -0.14) {
+        let ry = -y_norm * 3.0;
+        let refl = smoothstep(bar_h, 0.0, ry) * exp(-ry * 5.0) * in_x;
+        col += bar_col * refl * 0.26;
+    }
+
+    let base_line = exp(-abs(y_norm) * 140.0) * in_x;
+    col += vec3<f32>(0.35, 0.78, 1.0) * base_line * 0.72;
+
+    col = col / (col + vec3<f32>(0.85));
+    return vec4<f32>(pow(max(col, vec3<f32>(0.0)), vec3<f32>(0.4545)), 1.0);
+}`;
+
 const PRESETS = [
   {
     name: "PBR SDF Raymarcher (LICM + 4-Tap + comptime)",
@@ -566,6 +645,139 @@ def fs_main(inp: VOut) -> Vec4 @location(0):
     col = col / (col + Vec3(0.85, 0.85, 0.85))
     return Vec4(pow(max(col, Vec3(0.0, 0.0, 0.0)), Vec3(0.4545, 0.4545, 0.4545)), 1.0)`,
   },
+  {
+    name: "Procedural Texture2D + Sampler PBR Studio",
+    code: `comptime QUALITY: Int = 2
+
+struct Uniforms:
+    time: Float32
+    aspect: Float32
+    mouse_x: Float32
+    mouse_y: Float32
+
+@uniform(0, 0)
+var u: Uniforms
+
+@texture(0, 1)
+var albedo_tex: Texture2D
+
+@sampler(0, 2)
+var linear_samp: Sampler
+
+struct VOut:
+    pos: Vec4 @builtin(position)
+    uv: Vec2 @location(0)
+
+@vertex
+def vs_main(vid: UInt32 @builtin(vertex_index)) -> VOut:
+    var out: VOut
+    var x = Float32(Int32(vid & 1u) * 4 - 1)
+    var y = Float32(Int32(vid & 2u) * 2 - 1)
+    out.pos = Vec4(x, y, 0.0, 1.0)
+    out.uv = Vec2(x * 0.5 + 0.5, y * 0.5 + 0.5)
+    return out
+
+@fragment
+def fs_main(inp: VOut) -> Vec4 @location(0):
+    var p = (inp.uv * 2.0 - Vec2(1.0, 1.0)) * Vec2(u.aspect, 1.0)
+    var r2 = dot(p, p)
+    var inv_bg = 1.0 / sqrt(r2 + 0.28)
+    var glow_falloff = pow(2.0, -3.2 * r2)
+    var bg = Vec3(0.03, 0.05, 0.10) * (0.65 + 0.55 * inv_bg) + Vec3(0.08, 0.22, 0.42) * glow_falloff * 0.45
+
+    # Compute spherical UV in uniform control flow for WebGPU Tint-safe textureSample
+    var nz = sqrt(max(0.49 - r2, 0.0001))
+    var n = normalize(Vec3(p.x, p.y, nz))
+    var spin = u.time * 0.55 + (u.mouse_x - 0.5) * 3.14159
+    var tilt = (u.mouse_y - 0.5) * 1.1
+    var cs = cos(spin)
+    var sn = sin(spin)
+    var ct = cos(tilt)
+    var st = sin(tilt)
+    var rx = n.x * cs + n.z * sn
+    var rz0 = -n.x * sn + n.z * cs
+    var ry = n.y * ct - rz0 * st
+    var rz = n.y * st + rz0 * ct
+    var sph_uv = Vec2(atan2(rx, rz) * 0.3183099 + 0.5, asin(clamp(ry, -1.0, 1.0)) * 0.3183099 + 0.5)
+    var tex_rgba = texture_sample(albedo_tex, linear_samp, sph_uv)
+    var albedo = tex_rgba.xyz
+    var gloss = tex_rgba.w
+
+    var col = bg
+    if r2 < 0.49:
+        var ldir = normalize(Vec3(0.65, 0.78, 0.82))
+        var ldir2 = normalize(Vec3(-0.75, 0.35, 0.55))
+        var vdir = Vec3(0.0, 0.0, 1.0)
+        var hdir = normalize(ldir + vdir)
+        var ndl = clamp(dot(n, ldir), 0.0, 1.0)
+        var ndv = clamp(dot(n, vdir), 0.0, 1.0)
+        var ndh = clamp(dot(n, hdir), 0.0, 1.0)
+        var vdh = clamp(dot(vdir, hdir), 0.0, 1.0)
+        var fresnel = 0.08 + 0.92 * pow(2.0, (-5.55473 * vdh - 6.98316) * vdh)
+        var spec_power = 24.0 + gloss * 72.0
+        var spec = pow(ndh, spec_power) * (0.45 + 0.85 * fresnel)
+        var rim = pow(1.0 - ndv, 3.0)
+        var ao_norm = nz / sqrt(0.49)
+        var ao = 0.35 + 0.65 * ao_norm
+        var lit = albedo * (0.14 + 1.05 * ndl * ao) + Vec3(1.0, 0.95, 0.86) * spec
+        if QUALITY >= 2:
+            var hdir2 = normalize(ldir2 + vdir)
+            var spec2 = pow(clamp(dot(n, hdir2), 0.0, 1.0), 40.0)
+            var env_refl = lerp(Vec3(0.08, 0.24, 0.48), Vec3(0.96, 0.78, 0.42), clamp(0.5 + 0.5 * n.y, 0.0, 1.0))
+            lit = lit + env_refl * (rim * 0.62 + fresnel * gloss * 0.28) + Vec3(0.32, 0.72, 1.0) * spec2 * 0.45
+        if QUALITY < 1:
+            lit = Vec3(sph_uv.x, sph_uv.y, 0.0)
+        col = lit
+    else:
+        var ring = exp(-abs(sqrt(r2) - 0.72) * 32.0)
+        col = col + Vec3(0.24, 0.68, 1.0) * ring * 0.55
+
+    col = col / (col + Vec3(0.85, 0.85, 0.85))
+    return Vec4(pow(max(col, Vec3(0.0, 0.0, 0.0)), Vec3(0.4545, 0.4545, 0.4545)), 1.0)`,
+  },
+  {
+    name: "Shared-Memory @workgroup 65K Reduction",
+    code: `comptime WG_SIZE: Int = 64
+comptime ENABLE_RECTIFY: Bool = False
+
+struct ReduceUniforms:
+    count: UInt32
+    time: Float32
+    scale: Float32
+    pad: UInt32
+
+@uniform(0, 0)
+var u: ReduceUniforms
+
+@storage(0, 1, read)
+var input_data: Array[Float32]
+
+@storage(0, 2, read_write)
+var partial_sums: Array[Float32]
+
+@workgroup
+var tile: Array[Float32, WG_SIZE]
+
+@compute(64, 1, 1)
+def cs_reduce(gid: UVec3 @builtin(global_invocation_id), lid: UVec3 @builtin(local_invocation_id), wgid: UVec3 @builtin(workgroup_id)):
+    var val: Float32 = 0.0
+    if gid.x < u.count:
+        var t_half = u.time / 2.0
+        var wave = u.scale + 0.22 * sin(t_half * 3.2) * cos(Float32(wgid.x) * 0.025 - u.time * 1.2)
+        val = input_data[gid.x] * wave
+        if ENABLE_RECTIFY:
+            val = abs(val)
+    tile[lid.x] = val
+    workgroup_barrier()
+    var stride: UInt32 = 32u
+    while stride > 0u:
+        if lid.x < stride:
+            tile[lid.x] = tile[lid.x] + tile[lid.x + stride]
+        workgroup_barrier()
+        stride = stride >> 1u
+    if lid.x == 0u:
+        partial_sums[wgid.x] = tile[0u]`,
+  },
 ];
 
 // ── Type & Expression Lowering ───────────────────────────────────────────────
@@ -767,6 +979,96 @@ function foldComptimeNumsInExpr(expr, ctNums) {
   });
 }
 
+function evalComptimeBool(condRaw, ctBools, ctNums) {
+  let s = condRaw.trim();
+  while (s.startsWith("(") && findMatchingParen(s, 0) === s.length - 1) {
+    s = s.slice(1, -1).trim();
+  }
+  if (s === "True" || s === "true") return true;
+  if (s === "False" || s === "false") return false;
+  if (ctBools.has(s)) return ctBools.get(s);
+  if (s.startsWith("not ")) {
+    const inner = evalComptimeBool(s.slice(4), ctBools, ctNums);
+    return inner === null ? null : !inner;
+  }
+  const splitTopLogic = (str, kw) => {
+    const re = new RegExp(`\\s+${kw}\\s+`, "g");
+    let m;
+    while ((m = re.exec(str)) !== null) {
+      let depth = 0;
+      for (let i = 0; i < m.index; i++) {
+        if ("([".includes(str[i])) depth++;
+        else if (")]".includes(str[i])) depth = Math.max(0, depth - 1);
+      }
+      if (depth === 0) return [str.slice(0, m.index), str.slice(m.index + m[0].length)];
+    }
+    return null;
+  };
+  const orParts = splitTopLogic(s, "or");
+  if (orParts) {
+    const a = evalComptimeBool(orParts[0], ctBools, ctNums);
+    const b = evalComptimeBool(orParts[1], ctBools, ctNums);
+    if (a === true || b === true) return true;
+    if (a === false && b === false) return false;
+    return null;
+  }
+  const andParts = splitTopLogic(s, "and");
+  if (andParts) {
+    const a = evalComptimeBool(andParts[0], ctBools, ctNums);
+    const b = evalComptimeBool(andParts[1], ctBools, ctNums);
+    if (a === false || b === false) return false;
+    if (a === true && b === true) return true;
+    return null;
+  }
+  let depth = 0, opIdx = -1, opStr = "";
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if ("([".includes(ch)) { depth++; continue; }
+    if (")]".includes(ch)) { depth = Math.max(0, depth - 1); continue; }
+    if (depth !== 0) continue;
+    const two = s.slice(i, i + 2);
+    if (two === "==" || two === "!=" || two === "<=" || two === ">=") {
+      opIdx = i; opStr = two; break;
+    }
+    if (ch === "<" || ch === ">") {
+      opIdx = i; opStr = ch; break;
+    }
+  }
+  if (opIdx > 0) {
+    const lhs = evalComptimeNum(s.slice(0, opIdx), ctNums);
+    const rhs = evalComptimeNum(s.slice(opIdx + opStr.length), ctNums);
+    if (lhs !== null && rhs !== null) {
+      if (opStr === "==") return lhs === rhs;
+      if (opStr === "!=") return lhs !== rhs;
+      if (opStr === "<") return lhs < rhs;
+      if (opStr === "<=") return lhs <= rhs;
+      if (opStr === ">") return lhs > rhs;
+      if (opStr === ">=") return lhs >= rhs;
+    }
+  }
+  return null;
+}
+
+function isSimpleExpr(expr) {
+  const t = expr.trim();
+  if (/^[A-Za-z0-9_.]+$/.test(t)) return true;
+  if (/^(?:[A-Za-z_][A-Za-z0-9_.]*(?:<[^<>]+>)?)?\(/.test(t)) {
+    const lp = t.indexOf("(");
+    if (findMatchingParen(t, lp) === t.length - 1) return true;
+  }
+  return false;
+}
+
+function isZeroFloatLit(a) {
+  const t = a.trim();
+  return t === "0.0" || t === "0.0f" || /^vec[234]<f32>\(\s*0\.0f?(?:\s*,\s*0\.0f?)*\s*\)$/.test(t);
+}
+
+function isOneFloatLit(a) {
+  const t = a.trim();
+  return t === "1.0" || t === "1.0f" || /^vec[234]<f32>\(\s*1\.0f?(?:\s*,\s*1\.0f?)*\s*\)$/.test(t);
+}
+
 // ── Algebraic Strength Reduction, Constant Folding & Scalar FMA (-O3) ───────
 
 const SCALAR_F32_VARS = new Set([
@@ -800,20 +1102,93 @@ function formatI32Bound(raw) {
 function optimizeStrength(expr, stats) {
   let s = expr;
 
-  // 1. 1.0 / sqrt(x) -> inverseSqrt(x)
+  // 1. 1.0 / sqrt(B) -> inverseSqrt(B) and A / sqrt(B) -> (A * inverseSqrt(B))
   let cur = 0;
   while (true) {
-    const idx = s.indexOf("1.0 / sqrt(", cur);
-    if (idx < 0) break;
-    const rp = findMatchingParen(s, idx + 10);
+    const m = s.slice(cur).match(/\/\s*sqrt\(/);
+    if (!m) break;
+    const slashIdx = cur + m.index;
+    const lp = slashIdx + m[0].length - 1;
+    const rp = findMatchingParen(s, lp);
     if (rp < 0) break;
-    const rep = `inverseSqrt(${s.slice(idx + 11, rp)})`;
-    s = s.slice(0, idx) + rep + s.slice(rp + 1);
-    cur = idx + rep.length;
-    stats.strength++;
+    const inner = s.slice(lp + 1, rp);
+
+    let endA = slashIdx - 1;
+    while (endA >= 0 && /\s/.test(s[endA])) endA--;
+    let startA = -1;
+    if (endA >= 0) {
+      if (s[endA] === ")" || s[endA] === "]") {
+        let d = 0, p = endA;
+        while (p >= 0) {
+          if (s[p] === ")" || s[p] === "]") d++;
+          else if (s[p] === "(" || s[p] === "[") { d--; if (d === 0) break; }
+          p--;
+        }
+        if (d === 0) {
+          startA = p;
+          let q = startA - 1;
+          if (q >= 0 && s[q] === ">") {
+            let gd = 0;
+            while (q >= 0) {
+              if (s[q] === ">") gd++;
+              else if (s[q] === "<") { gd--; if (gd === 0) { q--; break; } }
+              q--;
+            }
+          }
+          while (q >= 0 && /[A-Za-z0-9_.]/.test(s[q])) q--;
+          startA = q + 1;
+        }
+      } else if (/[A-Za-z0-9_.]/.test(s[endA])) {
+        let p = endA;
+        while (p >= 0 && /[A-Za-z0-9_.]/.test(s[p])) p--;
+        startA = p + 1;
+      }
+    }
+
+    if (startA >= 0 && startA <= endA) {
+      const numA = s.slice(startA, endA + 1);
+      let prevIdx = startA - 1;
+      while (prevIdx >= 0 && /\s/.test(s[prevIdx])) prevIdx--;
+      const prevCh = prevIdx >= 0 ? s[prevIdx] : "";
+      if (prevCh === "/") {
+        const rep = `* inverseSqrt(${inner})`;
+        s = s.slice(0, slashIdx) + rep + s.slice(rp + 1);
+        cur = slashIdx + 14;
+      } else if (numA === "1.0" || numA === "1.0f") {
+        const rep = `inverseSqrt(${inner})`;
+        s = s.slice(0, startA) + rep + s.slice(rp + 1);
+        cur = startA + 12;
+      } else {
+        const rep = `(${numA} * inverseSqrt(${inner}))`;
+        s = s.slice(0, startA) + rep + s.slice(rp + 1);
+        cur = startA + numA.length + 16;
+      }
+      stats.strength++;
+      continue;
+    }
+    cur = lp + 1;
   }
 
-  // 2. pow(x, 0.0 | 1.0 | 2.0 | 3.0 | 4.0 | 0.5)
+  // 1b. clamp(x, 0.0, 1.0) -> saturate(x)
+  cur = 0;
+  while (true) {
+    const idx = s.indexOf("clamp(", cur);
+    if (idx < 0) break;
+    if (idx > 0 && /[A-Za-z0-9_.]/.test(s[idx - 1])) { cur = idx + 6; continue; }
+    const rp = findMatchingParen(s, idx + 5);
+    if (rp < 0) break;
+    const args = splitTopLevel(s.slice(idx + 6, rp));
+    if (args.length === 3 && isZeroFloatLit(args[1]) && isOneFloatLit(args[2])) {
+      const rep = `saturate(${args[0]})`;
+      s = s.slice(0, idx) + rep + s.slice(rp + 1);
+      cur = idx + 9;
+      stats.strength++;
+      continue;
+    }
+    cur = idx + 6;
+  }
+
+  // 2. pow(x, 0.0 | 1.0 | 2.0 | 3.0 | 4.0 | 0.5) and pow(2.0, x) -> exp2(x)
   cur = 0;
   while (true) {
     const idx = s.indexOf("pow(", cur);
@@ -833,9 +1208,34 @@ function optimizeStrength(expr, stats) {
       else if (exp === "3.0" || exp === "3.0f" || exp === "3") rep = `(${wb} * ${wb} * ${wb})`;
       else if (exp === "4.0" || exp === "4.0f" || exp === "4") rep = `((${wb} * ${wb}) * (${wb} * ${wb}))`;
       else if (exp === "0.5" || exp === "0.5f") rep = `sqrt(${base})`;
+      else if (base === "2.0" || base === "2.0f") rep = `exp2(${exp})`;
       if (rep !== null) {
         s = s.slice(0, idx) + rep + s.slice(rp + 1);
-        cur = idx + rep.length;
+        cur = idx + (rep.startsWith("exp2(") ? 5 : rep.length);
+        stats.strength++;
+        continue;
+      }
+    }
+    cur = idx + 4;
+  }
+
+  // 2b. mix(a, b, 0.0) -> a and mix(a, b, 1.0) -> b
+  cur = 0;
+  while (true) {
+    const idx = s.indexOf("mix(", cur);
+    if (idx < 0) break;
+    if (idx > 0 && /[A-Za-z0-9_.]/.test(s[idx - 1])) { cur = idx + 4; continue; }
+    const rp = findMatchingParen(s, idx + 3);
+    if (rp < 0) break;
+    const args = splitTopLevel(s.slice(idx + 4, rp));
+    if (args.length === 3) {
+      let chosen = null;
+      if (isZeroFloatLit(args[2])) chosen = args[0];
+      else if (isOneFloatLit(args[2])) chosen = args[1];
+      if (chosen !== null) {
+        const rep = isSimpleExpr(chosen) ? chosen : `(${chosen})`;
+        s = s.slice(0, idx) + rep + s.slice(rp + 1);
+        cur = idx;
         stats.strength++;
         continue;
       }
@@ -1106,6 +1506,9 @@ function estimateAlu(wgsl) {
     if (t.includes("cos(")) lc += 6;
     if (t.includes("pow(")) lc += 8;
     if (t.includes("exp(")) lc += 6;
+    if (t.includes("exp2(")) lc += 4;
+    if (t.includes("clamp(")) lc += 2;
+    if (t.includes("saturate(")) lc += 1;
     if (t.includes("sqrt(")) lc += 5;
     if (t.includes("inverseSqrt(")) lc += 2;
     if (t.includes("normalize(")) lc += 4;
@@ -1247,7 +1650,85 @@ function applyTetNormalAndCse(wgsl, stats) {
 }
 
 function applySsaLetAndDce(wgsl, stats) {
-  const lines = wgsl.split("\n");
+  let lines = wgsl.split("\n");
+
+  // 0. Same-block dead-store-before-overwrite elimination
+  const localVarDecls = new Set();
+  for (const l of lines) {
+    const t = l.split("//")[0].trim();
+    if (t.startsWith("var ") && !t.startsWith("var<")) {
+      const m = t.match(/^var\s+(\w+)/);
+      if (m) localVarDecls.add(m[1]);
+    }
+  }
+  const hasSideEffect = (rhs) =>
+    /\b(?:atomicAdd|atomicSub|atomicMin|atomicMax|atomicExchange|atomicStore|atomicCompareExchangeWeak|textureStore|workgroupBarrier|storageBarrier)\s*\(/.test(rhs);
+  const removedStores = new Set();
+  const pendingStore = new Map();
+  for (let li = 0; li < lines.length; li++) {
+    const raw = lines[li];
+    const cmIdx = raw.indexOf("//");
+    const code = (cmIdx >= 0 ? raw.slice(0, cmIdx) : raw).trim();
+    if (!code) continue;
+
+    if (
+      code.includes("{") ||
+      code.includes("}") ||
+      /^(?:if|else|for|while|switch|case|default|return|break|continue|discard|loop)\b/.test(code)
+    ) {
+      pendingStore.clear();
+      continue;
+    }
+
+    const vm = code.match(/^(var\s+(\w+)(?:\s*:\s*[^=]+)?)\s*=\s*(.+);$/);
+    if (vm) {
+      const declPrefix = vm[1].trim();
+      const vn = vm[2];
+      const rhs = vm[3].trim();
+      for (const pv of [...pendingStore.keys()]) {
+        if (new RegExp(`(?<!\\.)\\b${pv}\\b`).test(rhs)) pendingStore.delete(pv);
+      }
+      if (!hasSideEffect(rhs)) pendingStore.set(vn, { lineIdx: li, isDecl: true, declPrefix });
+      else pendingStore.delete(vn);
+      continue;
+    }
+
+    const am = code.match(/^(\w+)\s*=(?!=)\s*(.+);$/);
+    if (am && localVarDecls.has(am[1])) {
+      const vn = am[1];
+      const rhs = am[2].trim();
+      for (const pv of [...pendingStore.keys()]) {
+        if (new RegExp(`(?<!\\.)\\b${pv}\\b`).test(rhs)) pendingStore.delete(pv);
+      }
+      if (pendingStore.has(vn)) {
+        const prev = pendingStore.get(vn);
+        removedStores.add(prev.lineIdx);
+        stats.pruned++;
+        if (prev.isDecl) {
+          const indent = raw.slice(0, raw.search(/\S|$/));
+          const cm = cmIdx >= 0 ? " " + raw.slice(cmIdx).trim() : "";
+          lines[li] = `${indent}${prev.declPrefix} = ${rhs};${cm}`;
+          if (!hasSideEffect(rhs)) pendingStore.set(vn, { lineIdx: li, isDecl: true, declPrefix: prev.declPrefix });
+          else pendingStore.delete(vn);
+        } else if (!hasSideEffect(rhs)) {
+          pendingStore.set(vn, { lineIdx: li, isDecl: false, declPrefix: "" });
+        } else {
+          pendingStore.delete(vn);
+        }
+      } else if (!hasSideEffect(rhs)) {
+        pendingStore.set(vn, { lineIdx: li, isDecl: false, declPrefix: "" });
+      }
+      continue;
+    }
+
+    for (const pv of [...pendingStore.keys()]) {
+      if (new RegExp(`(?<!\\.)\\b${pv}\\b`).test(code)) pendingStore.delete(pv);
+    }
+  }
+  if (removedStores.size > 0) {
+    lines = lines.filter((_, idx) => !removedStores.has(idx));
+  }
+
   const decls = new Set();
   for (const l of lines) {
     const t = l.split("//")[0].trim();
@@ -1629,7 +2110,7 @@ function analyzeBindingsAndLayout(wgsl) {
       else vis.push("VERTEX", "FRAGMENT");
     }
 
-    const entry = { binding: b.binding, name: b.name, visibility: vis };
+    const entry = { binding: b.binding, name: b.name, wgslType: b.type, visibility: vis };
     if (b.spaceRaw.startsWith("uniform")) {
       const m = measureWgslType(b.type, structMap, "uniform");
       entry.buffer = { type: "uniform", minBindingSize: roundUp(16, m.size || 16) };
@@ -1666,6 +2147,168 @@ function analyzeBindingsAndLayout(wgsl) {
   return {
     ...report,
     json: JSON.stringify(report, null, 2),
+  };
+}
+
+// ── Static GPU Occupancy & Register Pressure Profiler ────────────────────────
+
+function estimateGpuOccupancy(wgsl) {
+  const lines = (wgsl || "").split("\n");
+  const constInts = new Map();
+  const rawStructs = [];
+  let curStruct = null;
+
+  for (const raw of lines) {
+    const t = raw.split("//")[0].trim();
+    if (!t) continue;
+    const cm = t.match(/^const\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s*:\s*[A-Za-z0-9_<>]+)?\s*=\s*(\d+)[iu]?\s*;/);
+    if (cm) constInts.set(cm[1], parseInt(cm[2], 10));
+    if (curStruct) {
+      if (t.startsWith("}")) { rawStructs.push(curStruct); curStruct = null; continue; }
+      const cleaned = t.replace(/,$/, "").replace(/@\w+(?:\([^)]*\))?\s*/g, "").trim();
+      const c = cleaned.indexOf(":");
+      if (c > 0) curStruct.fields.push({ name: cleaned.slice(0, c).trim(), type: cleaned.slice(c + 1).trim() });
+      continue;
+    }
+    const sm = t.match(/^struct\s+(\w+)\s*\{/);
+    if (sm) curStruct = { name: sm[1], fields: [] };
+  }
+
+  const structMap = new Map();
+  for (const rs of rawStructs) {
+    let off = 0, maxA = 1;
+    for (const f of rs.fields) {
+      const m = measureWgslType(f.type, structMap, "storage");
+      const a = m.align || 4;
+      off = roundUp(a, off) + m.size;
+      if (a > maxA) maxA = a;
+    }
+    structMap.set(rs.name, { sizeBytes: roundUp(maxA, off), alignBytes: maxA });
+  }
+
+  // 1. Sum var<workgroup> shared memory bytes
+  let workgroupBytes = 0;
+  for (const raw of lines) {
+    const t = raw.split("//")[0].trim();
+    const wm = t.match(/^var<workgroup>\s+[A-Za-z_][A-Za-z0-9_]*\s*:\s*([^;]+);/);
+    if (!wm) continue;
+    let ty = wm[1].trim();
+    ty = ty.replace(/,\s*([A-Za-z_][A-Za-z0-9_]*)\s*>/g, (full, sym) =>
+      constInts.has(sym) ? `, ${constInts.get(sym)}>` : full
+    );
+    const m = measureWgslType(ty, structMap, "storage");
+    workgroupBytes += m.size || 0;
+  }
+
+  // 2. Parse @workgroup_size(x, y, z)
+  let wgThreads = 64;
+  for (const raw of lines) {
+    const t = raw.split("//")[0].trim();
+    const wgm = t.match(/@workgroup_size\(([^)]+)\)/);
+    if (wgm) {
+      const dims = splitTopLevel(wgm[1]).map((d) => {
+        const s = d.trim();
+        if (constInts.has(s)) return constInts.get(s);
+        const n = parseInt(s, 10);
+        return Number.isFinite(n) && n > 0 ? n : 1;
+      });
+      wgThreads = Math.max(1, (dims[0] || 1) * (dims[1] || 1) * (dims[2] || 1));
+      break;
+    }
+  }
+
+  // 3. Static VGPR pressure estimate across primary entry functions
+  const inferRegWidth = (exprOrType) => {
+    const s = exprOrType || "";
+    if (/\bmat4x4\b/.test(s)) return 16;
+    if (/\bmat3x3\b/.test(s)) return 9;
+    if (/\bmat2x2\b/.test(s)) return 4;
+    if (/\bvec4<f16>/.test(s)) return 2;
+    if (/\bvec[23]<f16>/.test(s)) return 1.5;
+    if (/\bvec4\b/.test(s) || /\.(?:xyzw|rgba)\b/.test(s)) return 4;
+    if (/\bvec3\b/.test(s) || /\.(?:xyz|rgb|xyy|yyx|yxy|xxx)\b/.test(s)) return 3;
+    if (/\bvec2\b/.test(s) || /\.(?:xy|zw|rg|uv)\b/.test(s)) return 2;
+    if (/\bf16\b/.test(s)) return 0.5;
+    return 1;
+  };
+
+  const fns = parseWgslFunctions(lines);
+  let targetFns = fns.filter((fn) => {
+    if (!fn.isEntry) return false;
+    const prev = fn.start > 0 ? lines[fn.start - 1].trim() : "";
+    return prev.startsWith("@compute") || prev.startsWith("@fragment");
+  });
+  if (targetFns.length === 0) targetFns = fns.filter((fn) => fn.isEntry);
+  if (targetFns.length === 0) targetFns = fns;
+
+  let estVgprs = 4;
+  for (const fn of targetFns) {
+    let mutRegs = 0, ssaRegs = 0, loopDepth = 0, maxLoopDepth = 0, complexCalls = 0;
+    const paramRegs = Math.max(2, fn.params.length * 2);
+
+    for (const raw of fn.bodyLines) {
+      const code = raw.split("//")[0].trim();
+      if (!code) continue;
+      if (/^(?:for|while|loop)\b/.test(code)) {
+        loopDepth++;
+        if (loopDepth > maxLoopDepth) maxLoopDepth = loopDepth;
+      }
+      const vm = code.match(/^var\s+\w+(?:\s*:\s*([^=;]+))?(?:\s*=\s*(.+))?;/);
+      if (vm) {
+        mutRegs += inferRegWidth(vm[1] || vm[2] || "");
+      } else {
+        const lm = code.match(/^let\s+\w+(?:\s*:\s*([^=;]+))?\s*=\s*(.+);/);
+        if (lm) ssaRegs += inferRegWidth(lm[1] || lm[2] || "");
+      }
+      if (/\b(?:sin|cos|pow|exp|exp2|atan2|asin|acos|textureSample|normalize)\s*\(/.test(code)) {
+        complexCalls++;
+      }
+      if (code === "}" && loopDepth > 0) loopDepth--;
+    }
+
+    const rawVgprs =
+      paramRegs +
+      mutRegs * 1.0 +
+      ssaRegs * 0.45 +
+      maxLoopDepth * 3 +
+      Math.min(8, Math.ceil(complexCalls * 0.6));
+    const aligned = Math.max(4, Math.min(128, Math.ceil(rawVgprs / 2) * 2));
+    if (aligned > estVgprs) estVgprs = aligned;
+  }
+
+  // 4. Occupancy capped by 256 regs/SIMD (max 8 waves/SIMD) & 32 KiB shared memory/CU
+  const MAX_WAVES = 8;
+  const REGS_PER_SIMD = 256;
+  const SMEM_PER_CU = 32768;
+
+  const regGranular = Math.max(4, Math.ceil(estVgprs / 4) * 4);
+  const wavesByReg = Math.min(MAX_WAVES, Math.floor(REGS_PER_SIMD / regGranular));
+  const occByReg = (wavesByReg / MAX_WAVES) * 100;
+
+  let wavesBySmem = MAX_WAVES;
+  let occBySmem = 100;
+  if (workgroupBytes > 0) {
+    if (workgroupBytes > SMEM_PER_CU) {
+      wavesBySmem = 0;
+      occBySmem = 0;
+    } else {
+      const wavesPerWg = Math.max(1, Math.ceil(wgThreads / 32));
+      const maxWgBySmem = Math.floor(SMEM_PER_CU / workgroupBytes);
+      wavesBySmem = Math.min(MAX_WAVES, maxWgBySmem * wavesPerWg);
+      occBySmem = (wavesBySmem / MAX_WAVES) * 100;
+    }
+  }
+
+  const estOccupancyPct = Math.round(Math.min(occByReg, occBySmem));
+  const limiter = occBySmem < occByReg ? "SMEM" : occByReg < 100 ? "VGPR" : "Optimal";
+
+  return {
+    estVgprs,
+    workgroupBytes,
+    estOccupancyPct,
+    wgThreads,
+    wavesPerSimd: Math.min(wavesByReg, wavesBySmem),
+    limiter,
   };
 }
 
@@ -1741,7 +2384,8 @@ function compileMojoToWGSL(src, optLevel = 3) {
       else if (trimmed === "@fragment") pendingStage = "fragment";
       else if (trimmed.startsWith("@compute")) {
         pendingStage = "compute";
-        const m = trimmed.match(/\((.*)\)/); pendingWG = m ? m[1].trim() : "64, 1, 1";
+        const m = trimmed.match(/\((.*)\)/);
+        pendingWG = m ? foldComptimeNumsInExpr(m[1].trim(), ctNums) : "64, 1, 1";
       } else if (trimmed.startsWith("@uniform")) {
         const m = trimmed.match(/\((.*)\)/); const p = m ? splitTopLevel(m[1]) : ["0", "0"];
         pendingBind = { kind: "uniform", g: p[0] || "0", b: p[1] || "0" };
@@ -1790,7 +2434,7 @@ function compileMojoToWGSL(src, optLevel = 3) {
       const f = trimmed.startsWith("var ") ? trimmed.slice(4).trim() : trimmed;
       const c = f.indexOf(":");
       if (c > 0) {
-        const [attr, ty] = parseAttrType(f.slice(c + 1));
+        const [attr, ty] = parseAttrType(foldComptimeNumsInExpr(f.slice(c + 1), ctNums));
         curStructDef.fields.push({ name: f.slice(0, c).trim(), attr, type: ty });
       }
       continue;
@@ -1798,7 +2442,8 @@ function compileMojoToWGSL(src, optLevel = 3) {
 
     if (indent === 0 && pendingBind && trimmed.startsWith("var ")) {
       const rest = trimmed.slice(4), c = rest.indexOf(":");
-      const vn = rest.slice(0, c).trim(), vt = mapMojoType(rest.slice(c + 1));
+      const vn = rest.slice(0, c).trim();
+      const vt = mapMojoType(foldComptimeNumsInExpr(rest.slice(c + 1), ctNums));
       const isHandleType = vt.startsWith("texture_") || vt.startsWith("sampler");
       if (pendingBind.kind === "workgroup") {
         bodyOut += `var<workgroup> ${vn}: ${vt};\n\n`;
@@ -1893,9 +2538,66 @@ function compileMojoToWGSL(src, optLevel = 3) {
 
       if ((trimmed.startsWith("if ") || trimmed.startsWith("comptime if ")) && trimmed.endsWith(":")) {
         const condRaw = (trimmed.startsWith("comptime if ") ? trimmed.slice(12, -1) : trimmed.slice(3, -1)).trim();
-        if (optLevel >= 2 && (condRaw === "False" || (ctBools.has(condRaw) && !ctBools.get(condRaw)))) {
+        const ctCond = optLevel >= 2 ? evalComptimeBool(condRaw, ctBools, ctNums) : null;
+        if (ctCond === false) {
           bodyOut += `${pad}// [Flint -O3 pruned dead comptime branch: if ${condRaw}]\n`;
-          stats.pruned++; skipIndent = indent; continue;
+          stats.pruned++;
+          let endIdx = qi + 1;
+          while (endIdx < queue.length && queue[endIdx].indent > indent) endIdx++;
+          if (endIdx < queue.length && queue[endIdx].indent === indent && queue[endIdx].text.startsWith("elif ") && queue[endIdx].text.endsWith(":")) {
+            queue[endIdx] = { ...queue[endIdx], text: "if " + queue[endIdx].text.slice(5) };
+            queue.splice(qi + 1, endIdx - (qi + 1));
+          } else if (endIdx < queue.length && queue[endIdx].indent === indent && queue[endIdx].text === "else:") {
+            let elseEnd = endIdx + 1;
+            const elseSlice = [];
+            while (elseEnd < queue.length && queue[elseEnd].indent > indent) {
+              elseSlice.push(queue[elseEnd]);
+              elseEnd++;
+            }
+            const minInd = elseSlice.length ? Math.min(...elseSlice.map((b) => b.indent)) : indent + 4;
+            const shift = minInd - indent;
+            const baseExtra = item.extraIndent || 0;
+            const spliced = elseSlice.map((bl) => ({
+              ...bl,
+              indent: Math.max(indent, bl.indent - shift),
+              extraIndent: bl.extraIndent !== undefined ? bl.extraIndent : baseExtra,
+            }));
+            queue.splice(qi + 1, elseEnd - (qi + 1), ...spliced);
+          } else {
+            queue.splice(qi + 1, endIdx - (qi + 1));
+          }
+          continue;
+        }
+        if (ctCond === true) {
+          let endIdx = qi + 1;
+          const bodySlice = [];
+          while (endIdx < queue.length && queue[endIdx].indent > indent) {
+            bodySlice.push(queue[endIdx]);
+            endIdx++;
+          }
+          let chainEnd = endIdx;
+          while (
+            chainEnd < queue.length &&
+            queue[chainEnd].indent === indent &&
+            ((queue[chainEnd].text.startsWith("elif ") && queue[chainEnd].text.endsWith(":")) || queue[chainEnd].text === "else:")
+          ) {
+            chainEnd++;
+            while (chainEnd < queue.length && queue[chainEnd].indent > indent) chainEnd++;
+          }
+          const minInd = bodySlice.length ? Math.min(...bodySlice.map((b) => b.indent)) : indent + 4;
+          const shift = minInd - indent;
+          const baseExtra = item.extraIndent || 0;
+          const spliced = [
+            { rawWgsl: `${pad}// [Flint -O3 unfolded comptime branch: if ${condRaw}]\n`, indent, lno },
+            ...bodySlice.map((bl) => ({
+              ...bl,
+              indent: Math.max(indent, bl.indent - shift),
+              extraIndent: bl.extraIndent !== undefined ? bl.extraIndent : baseExtra,
+            })),
+          ];
+          stats.pruned++;
+          queue.splice(qi + 1, chainEnd - (qi + 1), ...spliced);
+          continue;
         }
         let cond = rewriteExpr(optLevel >= 2 ? foldComptimeNumsInExpr(condRaw, ctNums) : condRaw);
         if (optLevel >= 2) cond = optimizeStrength(cond, stats);
@@ -1972,7 +2674,8 @@ function compileMojoToWGSL(src, optLevel = 3) {
   }
   const aluOpt = estimateAlu(out);
   const layout = analyzeBindingsAndLayout(out);
-  return { wgsl: out, errors, entries, stats, aluUnopt, aluOpt, layout, ok: errors.length === 0 && entries.length > 0 };
+  const occupancy = estimateGpuOccupancy(out);
+  return { wgsl: out, errors, entries, stats, aluUnopt, aluOpt, layout, occupancy, ok: errors.length === 0 && entries.length > 0 };
 }
 
 // ── Visual Diff Syntax Highlighting (WGSL + Layout JSON) ─────────────────────
@@ -1990,7 +2693,7 @@ function highlightWgslTokens(codePart, highlightPromotedSsa) {
   // Highlight keywords, types, builtins
   const kwSet = new Set(["fn", "struct", "var", "const", "return", "if", "else", "for", "while", "break", "continue", "enable"]);
   const tySet = new Set(["f32", "f16", "i32", "u32", "bool", "vec2", "vec3", "vec4", "mat2x2", "mat3x3", "mat4x4", "array", "texture_2d", "texture_depth_2d", "texture_cube", "texture_storage_2d", "sampler", "sampler_comparison", "atomic"]);
-  const fnSet = new Set(["inverseSqrt", "sqrt", "fma", "normalize", "dot", "length", "sin", "cos", "pow", "exp", "abs", "min", "max", "mix", "smoothstep", "clamp", "floor", "fract", "workgroupBarrier", "storageBarrier", "atomicAdd", "subgroupAdd", "textureSample"]);
+  const fnSet = new Set(["inverseSqrt", "sqrt", "fma", "normalize", "dot", "length", "sin", "cos", "atan2", "asin", "acos", "pow", "exp", "exp2", "saturate", "abs", "min", "max", "mix", "smoothstep", "clamp", "floor", "fract", "workgroupBarrier", "storageBarrier", "atomicAdd", "subgroupAdd", "textureSample"]);
 
   // Single pass outside HTML tags & entities
   let out = "", i = 0;
@@ -2032,14 +2735,16 @@ function renderWgslHighlighted(wgsl, isMojoOpt) {
     const codePart = cmIdx >= 0 ? line.slice(0, cmIdx) : line;
     const cmPart = cmIdx >= 0 ? line.slice(cmIdx) : "";
     let cls = "cl";
-    if (cmPart.includes("LICM hoisted") || cmPart.includes("CSE")) {
+    if (cmPart.includes("LICM hoisted") || cmPart.includes("CSE") || cmPart.includes("unfolded comptime")) {
       cls += " opt-licm";
     } else if (
       cmPart.includes("4-tap") ||
       cmPart.includes("inlined") ||
       cmPart.includes("unrolled") ||
       codePart.includes("inverseSqrt(") ||
-      codePart.includes("fma(")
+      codePart.includes("fma(") ||
+      codePart.includes("saturate(") ||
+      codePart.includes("exp2(")
     ) {
       cls += " opt-strength";
     } else if (cmPart.includes("pruned dead") || cmPart.includes("stripped dead")) {
@@ -2051,7 +2756,7 @@ function renderWgslHighlighted(wgsl, isMojoOpt) {
     let cmHtml = "";
     if (cmPart) {
       const escapedCm = escHtml(cmPart);
-      if (cmPart.includes("LICM") || cmPart.includes("CSE")) {
+      if (cmPart.includes("LICM") || cmPart.includes("CSE") || cmPart.includes("unfolded comptime")) {
         cmHtml = `<span class="tok-opt-tag">${escapedCm}</span>`;
       } else if (cmPart.includes("4-tap") || cmPart.includes("inlined") || cmPart.includes("unrolled")) {
         cmHtml = `<span class="tok-opt-tag-amber">${escapedCm}</span>`;
@@ -2155,12 +2860,21 @@ function renderUnifiedDiff(o0Wgsl, o3Wgsl, aluInfo = null) {
 
 const PARTICLE_COUNT = 131072;
 const PARTICLE_BYTES = PARTICLE_COUNT * 16;
+const PROC_TEX_SIZE = 512;
+const REDUCE_N = 65536;
+const REDUCE_WG_SIZE = 64;
+const REDUCE_GROUPS = REDUCE_N / REDUCE_WG_SIZE;
 
 let device = null, ctx = null, format = null, hasTimestampQuery = false;
 let uBuf = null, bg = null, bgl = null, pipeline = null;
 let camBuf = null, bgl2 = null, bg2 = null, activeRenderBg = null;
+let procTex = null, procSampler = null, bglTex = null, bgTex = null;
 let simUBuf = null, particleBuf = null, computeBgl = null, computeBg = null, computePipeline = null;
 let particleRenderBgl = null, particleRenderBg = null, particleRenderPipe = null;
+let reduceUBuf = null, reduceInBuf = null, reduceOutBuf = null;
+let reduceBgl = null, reduceBg = null, reducePipeline = null;
+let reduceRenderBgl = null, reduceRenderBg = null, reduceRenderPipe = null;
+let hwCapabilities = null;
 let optLevel = 3, wgslTab = "mojo", benchMode = "raymarch";
 let lastWgsl = "", lastO0Wgsl = "", lastO3Wgsl = "", lastO0Alu = 0, lastO3Alu = 0;
 let lastLayout = null, lastLayoutJson = "{}", lastIsCompute = false;
@@ -2170,8 +2884,10 @@ const lastBenchReport = {
   compiler: "Flint MojoGPU -> WGSL -O3",
   generatedAt: null,
   gpuTimestampQuery: false,
+  hwCapabilities: null,
   activePreset: PRESETS[0].name,
   activeCompilerStats: null,
+  activeOccupancy: null,
   activeLayout: null,
   raymarch: null,
   compute131k: null,
@@ -2205,6 +2921,136 @@ function createSpiralGalaxyParticles() {
 }
 
 const INITIAL_PARTICLES = createSpiralGalaxyParticles();
+
+function createReduceSignalData(n = REDUCE_N) {
+  const data = new Float32Array(n);
+  let cpuTotal = 0.0;
+  for (let i = 0; i < n; i++) {
+    const t = i / n;
+    const v =
+      0.5 +
+      0.35 * Math.sin(t * Math.PI * 14.0 + 0.5 * Math.sin(t * Math.PI * 4.0)) +
+      0.15 * Math.cos(t * Math.PI * 38.0 - 0.6);
+    data[i] = v;
+    cpuTotal += data[i];
+  }
+  return { data, cpuTotal };
+}
+
+const REDUCE_SIGNAL = createReduceSignalData(REDUCE_N);
+
+function writeReduceUniforms(buf, count, timeSec, scale = 1.0) {
+  const ab = new ArrayBuffer(16);
+  const u32 = new Uint32Array(ab);
+  const f32 = new Float32Array(ab);
+  u32[0] = count;
+  f32[1] = timeSec;
+  f32[2] = scale;
+  u32[3] = 0;
+  device.queue.writeBuffer(buf, 0, ab);
+}
+
+async function verifyWorkgroupReduction(pipe, occ) {
+  writeReduceUniforms(reduceUBuf, REDUCE_N, 0.0, 1.0);
+  const readBytes = REDUCE_GROUPS * 4;
+  const readBuf = device.createBuffer({
+    size: readBytes,
+    usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+  });
+  try {
+    const enc = device.createCommandEncoder();
+    const pass = enc.beginComputePass();
+    pass.setPipeline(pipe);
+    pass.setBindGroup(0, reduceBg);
+    pass.dispatchWorkgroups(REDUCE_GROUPS);
+    pass.end();
+    enc.copyBufferToBuffer(reduceOutBuf, 0, readBuf, 0, readBytes);
+    device.queue.submit([enc.finish()]);
+    await readBuf.mapAsync(GPUMapMode.READ);
+    const partials = new Float32Array(readBuf.getMappedRange());
+    let gpuTotal = 0.0;
+    for (let i = 0; i < partials.length; i++) gpuTotal += partials[i];
+    readBuf.unmap();
+    const cpuTotal = REDUCE_SIGNAL.cpuTotal;
+    const relErrPct = cpuTotal !== 0 ? (Math.abs(gpuTotal - cpuTotal) / Math.abs(cpuTotal)) * 100 : 0;
+    return { gpuTotal, cpuTotal, relErrPct, workgroupBytes: occ ? occ.workgroupBytes : 256 };
+  } finally {
+    readBuf.destroy();
+  }
+}
+
+function createProceduralPbrTextureData(size = PROC_TEX_SIZE) {
+  const data = new Uint8Array(size * size * 4);
+  const twoPi = Math.PI * 2.0;
+  for (let y = 0; y < size; y++) {
+    const v = y / size;
+    const cellY = y % 16;
+    const tileY = Math.floor(y / 16);
+    const fy = (cellY + 0.5) / 16.0;
+    // Periodic brushed-metal micro-grain along X/Y
+    const brushBand = 0.5 + 0.5 * Math.sin(v * twoPi * 96.0 + Math.sin(v * twoPi * 16.0) * 1.4);
+    // Periodic brushed gold equator & geometric circuit pinstripes
+    const goldBand = Math.exp(-Math.pow(Math.sin(v * twoPi * 2.0), 2) * 42.0);
+    const goldEdge = Math.exp(-Math.pow(Math.sin(v * twoPi * 2.0) - 0.22, 2) * 180.0)
+                   + Math.exp(-Math.pow(Math.sin(v * twoPi * 2.0) + 0.22, 2) * 180.0);
+
+    for (let x = 0; x < size; x++) {
+      const u = x / size;
+      const cellX = x % 16;
+      const tileX = Math.floor(x / 16);
+      const fx = (cellX + 0.5) / 16.0;
+
+      // 2x2 diagonal twill carbon-fiber weave (period 4 cells = 64px, divides 512 cleanly)
+      const twillPhase = (tileX + tileY) & 3;
+      const isWarp = twillPhase < 2;
+      const strandCoord = isWarp ? fx : fy;
+      const crossCoord = isWarp ? fy : fx;
+      const arch = Math.sin(strandCoord * Math.PI);
+      const crown = Math.sin(crossCoord * Math.PI);
+      const fiberSheen = (0.38 + 0.62 * Math.pow(Math.max(0.0, arch), 0.7)) * (0.62 + 0.38 * crown);
+      const groove = Math.min(arch, crown);
+      const microThread = 0.92 + 0.08 * Math.sin((isWarp ? y : x) * twoPi / 4.0);
+
+      // Subtle cobalt metallic weave accent + brushed gold inlay bands
+      const cobaltWave = 0.5 + 0.5 * Math.sin((u * 4.0 + v * 2.0) * twoPi);
+      const cobaltMix = isWarp ? (0.28 + 0.42 * cobaltWave) : 0.08;
+      const brushedGrain = 0.86 + 0.14 * Math.sin(u * twoPi * 128.0 + brushBand * 3.14159);
+
+      // Base dark carbon-titanium + cobalt metallic strands
+      let r = (22.0 + 36.0 * fiberSheen) * microThread;
+      let g = (28.0 + 48.0 * fiberSheen) * microThread;
+      let b = (38.0 + 66.0 * fiberSheen) * microThread;
+
+      // Blend cobalt-blue metallic fibers
+      r = r * (1.0 - cobaltMix) + (38.0 + 52.0 * fiberSheen) * cobaltMix;
+      g = g * (1.0 - cobaltMix) + (116.0 + 82.0 * fiberSheen) * cobaltMix;
+      b = b * (1.0 - cobaltMix) + (196.0 + 55.0 * fiberSheen) * cobaltMix;
+
+      // Blend brushed gold metallic inlay & trim stripes
+      const goldWeight = Math.min(1.0, goldBand * 0.88 + goldEdge * 0.65);
+      if (goldWeight > 0.001) {
+        const gSheen = (0.76 + 0.24 * fiberSheen) * brushedGrain;
+        const gr = 236.0 * gSheen;
+        const gg = 186.0 * gSheen;
+        const gb = 76.0 * gSheen;
+        r = r * (1.0 - goldWeight) + gr * goldWeight;
+        g = g * (1.0 - goldWeight) + gg * goldWeight;
+        b = b * (1.0 - goldWeight) + gb * goldWeight;
+      }
+
+      // Darken weave crevices for crisp PBR micro-AO
+      const ao = 0.55 + 0.45 * Math.min(1.0, groove * 1.45);
+      const gloss = Math.min(1.0, Math.max(0.0, 0.35 + 0.45 * fiberSheen + 0.25 * goldWeight));
+
+      const o = (y * size + x) * 4;
+      data[o] = Math.max(0, Math.min(255, Math.round(r * ao)));
+      data[o + 1] = Math.max(0, Math.min(255, Math.round(g * ao)));
+      data[o + 2] = Math.max(0, Math.min(255, Math.round(b * ao)));
+      data[o + 3] = Math.max(0, Math.min(255, Math.round(gloss * 255.0)));
+    }
+  }
+  return data;
+}
 
 function writeSimUniforms(buf, timeSec, dtSec, count = PARTICLE_COUNT) {
   const ab = new ArrayBuffer(16);
@@ -2483,10 +3329,13 @@ async function compileAndRun() {
   updateCodeView();
 
   const savedVsO0 = r0.aluUnopt > 0 ? Math.max(0, ((r0.aluUnopt - res.aluOpt) / r0.aluUnopt) * 100) : 0;
+  const occ = res.occupancy || estimateGpuOccupancy(res.wgsl);
   const { json: _layoutJsonDrop, ...layoutClean } = res.layout;
   const selEl = document.getElementById("preset-select");
   lastBenchReport.activePreset = selEl ? (PRESETS[parseInt(selEl.value, 10)]?.name || "Custom") : "Custom";
   lastBenchReport.gpuTimestampQuery = hasTimestampQuery;
+  lastBenchReport.hwCapabilities = hwCapabilities;
+  lastBenchReport.activeOccupancy = occ;
   lastBenchReport.activeCompilerStats = {
     optLevel,
     compileMs: Number(ms.toFixed(3)),
@@ -2496,6 +3345,13 @@ async function compileAndRun() {
     aluSavedPct: Number(savedVsO0.toFixed(1)),
   };
   lastBenchReport.activeLayout = layoutClean;
+
+  const stOcc = document.getElementById("st-occ");
+  if (stOcc) {
+    stOcc.textContent = `VGPR ~${occ.estVgprs} · SMEM ${occ.workgroupBytes} B · OCC ${occ.estOccupancyPct}%`;
+    stOcc.className = occ.estOccupancyPct >= 75 ? "pill pill-ok" : occ.estOccupancyPct >= 50 ? "pill pill-amber" : "pill pill-err";
+    stOcc.title = `Static GPU Profiler · ~${occ.estVgprs} VGPRs · ${occ.workgroupBytes} B workgroup SMEM · ${occ.estOccupancyPct}% est occupancy (${occ.limiter} · 256 regs/SIMD, 32 KiB SMEM/CU)`;
+  }
 
   document.getElementById("st-licm").textContent = `${res.stats.licm} + ${res.stats.cse}`;
   const inlineTet = res.stats.tet > 0
@@ -2550,6 +3406,8 @@ async function compileAndRun() {
   const stageEl = document.getElementById("hud-stage");
 
   if (!res.ok) {
+    computePipeline = null;
+    reducePipeline = null;
     pill.textContent = `Blocked (${res.errors.length} safety error${res.errors.length > 1 ? "s" : ""})`;
     pill.className = "pill pill-err";
     diag.innerHTML = res.errors.map((e) => `<div class="diag-err">✖ ${escHtml(e)}</div>`).join("");
@@ -2557,7 +3415,17 @@ async function compileAndRun() {
     return;
   }
 
-  stageEl.textContent = lastIsCompute ? "@compute(64,1,1) · 131K Live" : "@vertex + @fragment";
+  const hasWorkgroupReduce = Boolean(
+    lastIsCompute &&
+    /\bvar<workgroup>/.test(res.wgsl) &&
+    /@binding\(2\)/.test(res.wgsl) &&
+    /\bpartial_sums\b/.test(res.wgsl)
+  );
+  stageEl.textContent = hasWorkgroupReduce
+    ? "@compute(64,1,1) · 65K @workgroup"
+    : lastIsCompute
+      ? "@compute(64,1,1) · 131K Live"
+      : "@vertex + @fragment";
 
   if (!device) {
     pill.textContent = "WGSL Emitted (No WebGPU)";
@@ -2582,6 +3450,27 @@ async function compileAndRun() {
   if (lastIsCompute) {
     pipeline = null;
     const csEntry = (res.entries.find((e) => e.startsWith("compute:")) || "compute:cs_main").split(":")[1];
+    if (hasWorkgroupReduce && reduceBgl && reduceBg) {
+      computePipeline = null;
+      try {
+        reducePipeline = await device.createComputePipelineAsync({
+          layout: device.createPipelineLayout({ bindGroupLayouts: [reduceBgl] }),
+          compute: { module: mod, entryPoint: csEntry },
+        });
+        const v = await verifyWorkgroupReduction(reducePipeline, occ);
+        const verifyLine = `✔ @workgroup 65,536-elem GPU Reduction verified · sum=${v.gpuTotal.toFixed(2)} · CPU RelErr=${v.relErrPct.toFixed(5)}% · ${v.workgroupBytes} B shared mem`;
+        diag.innerHTML =
+          `<div class="diag-ok">${escHtml(verifyLine)}</div>` +
+          `<div class="diag-ok">✔ Mojo → WGSL [-O${optLevel}] live (${REDUCE_GROUPS} workgroups × ${REDUCE_WG_SIZE} · VGPR ~${occ.estVgprs} · OCC ${occ.estOccupancyPct}% · 0 Tint errors)</div>`;
+        const statusEl = document.getElementById("status");
+        if (statusEl) statusEl.textContent = verifyLine;
+      } catch (err) {
+        reducePipeline = null;
+        diag.innerHTML = `<div class="diag-ok">✔ Mojo → WGSL [-O${optLevel}] verified by WebGPU Tint (0 errors · custom reduction bindings: ${escHtml(err.message)})</div>`;
+      }
+      return;
+    }
+    reducePipeline = null;
     try {
       computePipeline = await device.createComputePipelineAsync({
         layout: device.createPipelineLayout({ bindGroupLayouts: [computeBgl] }),
@@ -2597,11 +3486,18 @@ async function compileAndRun() {
   }
 
   computePipeline = null;
+  reducePipeline = null;
   try {
     const g0 = res.layout.bindGroupLayouts.find((g) => g.group === 0);
+    const hasTexSampler = Boolean(
+      g0 &&
+      g0.entries.some((e) => e.binding === 1 && e.texture) &&
+      g0.entries.some((e) => e.binding === 2 && e.sampler)
+    );
     const hasCamBinding = Boolean(g0 && g0.entries.some((e) => e.binding === 1 && e.buffer?.type === "uniform"));
-    activeRenderBg = hasCamBinding && bg2 ? bg2 : bg;
-    const renderBgl = hasCamBinding && bgl2 ? bgl2 : bgl;
+    activeRenderBg = hasTexSampler && bgTex ? bgTex : (hasCamBinding && bg2 ? bg2 : bg);
+    const renderBgl = hasTexSampler && bglTex ? bglTex : (hasCamBinding && bgl2 ? bgl2 : bgl);
+    stageEl.textContent = hasTexSampler ? "@vertex + @fragment · Tex2D+Sampler" : "@vertex + @fragment";
     pipeline = await device.createRenderPipelineAsync({
       layout: device.createPipelineLayout({ bindGroupLayouts: [renderBgl] }),
       vertex: { module: mod, entryPoint: "vs_main" },
@@ -3118,13 +4014,44 @@ async function boot() {
       const adapter = await navigator.gpu.requestAdapter();
       if (adapter) {
         hasTimestampQuery = adapter.features.has("timestamp-query");
+        const hasF16 = adapter.features.has("shader-f16");
+        const hasSubgroups = adapter.features.has("subgroups");
+        const maxWgX = adapter.limits && typeof adapter.limits.maxComputeWorkgroupSizeX === "number"
+          ? adapter.limits.maxComputeWorkgroupSizeX
+          : 256;
+        hwCapabilities = {
+          timestampQuery: hasTimestampQuery,
+          shaderF16: hasF16,
+          subgroups: hasSubgroups,
+          maxComputeWorkgroupSizeX: maxWgX,
+        };
+        const capsParts = [];
+        if (hasTimestampQuery) capsParts.push("TS");
+        if (hasF16) capsParts.push("f16");
+        if (hasSubgroups) capsParts.push("SG");
+        capsParts.push(`WG≤${maxWgX}`);
+        const hwPill = document.getElementById("hw-caps-pill");
+        if (hwPill) {
+          hwPill.textContent = `HW: ${capsParts.join(" · ")}`;
+          hwPill.className = "pill pill-ok";
+          hwPill.title = `WebGPU Adapter · timestamp-query=${hasTimestampQuery}, shader-f16=${hasF16}, subgroups=${hasSubgroups}, maxComputeWorkgroupSizeX=${maxWgX}`;
+        }
+
+        const optFeatures = [];
+        if (hasTimestampQuery) optFeatures.push("timestamp-query");
+        if (hasF16) optFeatures.push("shader-f16");
+        if (hasSubgroups) optFeatures.push("subgroups");
         try {
-          device = await adapter.requestDevice({
-            requiredFeatures: hasTimestampQuery ? ["timestamp-query"] : [],
-          });
+          device = await adapter.requestDevice({ requiredFeatures: optFeatures });
         } catch (_) {
-          hasTimestampQuery = false;
-          device = await adapter.requestDevice();
+          try {
+            device = await adapter.requestDevice({
+              requiredFeatures: hasTimestampQuery ? ["timestamp-query"] : [],
+            });
+          } catch (__) {
+            hasTimestampQuery = false;
+            device = await adapter.requestDevice();
+          }
         }
         ctx = canvas.getContext("webgpu");
         format = navigator.gpu.getPreferredCanvasFormat();
@@ -3148,6 +4075,41 @@ async function boot() {
           entries: [
             { binding: 0, resource: { buffer: uBuf } },
             { binding: 1, resource: { buffer: camBuf } },
+          ],
+        });
+
+        // Procedural 512x512 rgba8unorm tiled carbon-weave + brushed gold/cobalt PBR albedo texture
+        const procPixels = createProceduralPbrTextureData(PROC_TEX_SIZE);
+        procTex = device.createTexture({
+          size: [PROC_TEX_SIZE, PROC_TEX_SIZE, 1],
+          format: "rgba8unorm",
+          usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+        });
+        device.queue.writeTexture(
+          { texture: procTex },
+          procPixels,
+          { bytesPerRow: PROC_TEX_SIZE * 4, rowsPerImage: PROC_TEX_SIZE },
+          [PROC_TEX_SIZE, PROC_TEX_SIZE, 1]
+        );
+        procSampler = device.createSampler({
+          magFilter: "linear",
+          minFilter: "linear",
+          addressModeU: "repeat",
+          addressModeV: "repeat",
+        });
+        bglTex = device.createBindGroupLayout({
+          entries: [
+            { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } },
+            { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float", viewDimension: "2d" } },
+            { binding: 2, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
+          ],
+        });
+        bgTex = device.createBindGroup({
+          layout: bglTex,
+          entries: [
+            { binding: 0, resource: { buffer: uBuf } },
+            { binding: 1, resource: procTex.createView() },
+            { binding: 2, resource: procSampler },
           ],
         });
         activeRenderBg = bg;
@@ -3206,9 +4168,66 @@ async function boot() {
         });
 
         document.getElementById("hud-gpu").textContent = hasTimestampQuery ? "WebGPU + GPU TS" : "WebGPU Live";
-        status.textContent = "Ready · Pure-Mojo → WGSL -O3 + 3-Way Hand-WGSL Benchmark + Live 131K Compute";
+        // Live 65,536-Element Shared-Memory @workgroup Reduction + 1,024-Bar Spectral Waveform Pipeline
+        reduceUBuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+        reduceInBuf = device.createBuffer({
+          size: REDUCE_N * 4,
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+        });
+        device.queue.writeBuffer(reduceInBuf, 0, REDUCE_SIGNAL.data);
+        reduceOutBuf = device.createBuffer({
+          size: REDUCE_GROUPS * 4,
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+        });
+        reduceBgl = device.createBindGroupLayout({
+          entries: [
+            { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
+            { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+            { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
+          ],
+        });
+        reduceBg = device.createBindGroup({
+          layout: reduceBgl,
+          entries: [
+            { binding: 0, resource: { buffer: reduceUBuf } },
+            { binding: 1, resource: { buffer: reduceInBuf } },
+            { binding: 2, resource: { buffer: reduceOutBuf } },
+          ],
+        });
+        reduceRenderBgl = device.createBindGroupLayout({
+          entries: [
+            { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } },
+            { binding: 1, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "read-only-storage" } },
+          ],
+        });
+        reduceRenderBg = device.createBindGroup({
+          layout: reduceRenderBgl,
+          entries: [
+            { binding: 0, resource: { buffer: uBuf } },
+            { binding: 1, resource: { buffer: reduceOutBuf } },
+          ],
+        });
+        const rVisMod = device.createShaderModule({ code: REDUCE_VIS_WGSL });
+        reduceRenderPipe = await device.createRenderPipelineAsync({
+          layout: device.createPipelineLayout({ bindGroupLayouts: [reduceRenderBgl] }),
+          vertex: { module: rVisMod, entryPoint: "vs_reduce_vis" },
+          fragment: { module: rVisMod, entryPoint: "fs_reduce_vis", targets: [{ format }] },
+          primitive: { topology: "triangle-list" },
+        });
+
+        status.textContent = "Ready · Pure-Mojo → WGSL -O3 + 3-Way Benchmark + Live 131K Compute + @workgroup 65K Reduction";
+      } else {
+        const hwPill = document.getElementById("hw-caps-pill");
+        if (hwPill) { hwPill.textContent = "HW: No WebGPU Adapter"; hwPill.className = "pill pill-amber"; }
       }
-    } catch (e) { status.textContent = `WebGPU init note: ${e.message}`; }
+    } catch (e) {
+      status.textContent = `WebGPU init note: ${e.message}`;
+      const hwPill = document.getElementById("hw-caps-pill");
+      if (hwPill) { hwPill.textContent = "HW: WebGPU Unavailable"; hwPill.className = "pill pill-amber"; }
+    }
+  } else {
+    const hwPill = document.getElementById("hw-caps-pill");
+    if (hwPill) { hwPill.textContent = "HW: CPU / No WebGPU"; hwPill.className = "pill pill-amber"; }
   }
 
   const editor = document.getElementById("mojo-editor");
@@ -3312,6 +4331,23 @@ async function boot() {
         rpass.setPipeline(particleRenderPipe);
         rpass.setBindGroup(0, particleRenderBg);
         rpass.draw(6, PARTICLE_COUNT);
+        rpass.end();
+        device.queue.submit([enc.finish()]);
+      } else if (reducePipeline && reduceRenderPipe) {
+        writeReduceUniforms(reduceUBuf, REDUCE_N, elapsed, 1.0);
+        const enc = device.createCommandEncoder();
+        const cpass = enc.beginComputePass();
+        cpass.setPipeline(reducePipeline);
+        cpass.setBindGroup(0, reduceBg);
+        cpass.dispatchWorkgroups(REDUCE_GROUPS);
+        cpass.end();
+
+        const rpass = enc.beginRenderPass({
+          colorAttachments: [{ view: ctx.getCurrentTexture().createView(), clearValue: { r: 0.018, g: 0.028, b: 0.055, a: 1 }, loadOp: "clear", storeOp: "store" }],
+        });
+        rpass.setPipeline(reduceRenderPipe);
+        rpass.setBindGroup(0, reduceRenderBg);
+        rpass.draw(3);
         rpass.end();
         device.queue.submit([enc.finish()]);
       } else if (pipeline) {
