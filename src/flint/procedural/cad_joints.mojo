@@ -88,7 +88,7 @@ struct JointTransform(Copyable, ImplicitlyCopyable, Movable):
         m[6] = self.rx.z
         m[7] = self.ry.z
         m[8] = self.rz.z
-        return m
+        return m^
 
     def orthonormalized(self) -> JointTransform:
         """Gram-Schmidt re-orthonormalize rotation basis to guarantee zero numerical drift."""
