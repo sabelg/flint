@@ -1,0 +1,14 @@
+// Flint Place: the town's real buses on their real lines, by the open timetable (RFTA, GTFS; buses.py made buses.json). Aspen's clock decides which bus is where; when it is night there but day in the picture, the clock is moved into the day.
+export function makeTimetable(J, E) {
+  const lines = J.lines.map(p => { const L = [0]; for (let i = 2; i < p.length; i += 2) L.push(L.at(-1) + Math.hypot(p[i] - p[i - 2], p[i + 1] - p[i - 1])); return { name: 'bus', p, L, len: L.at(-1), bus: 1 } });
+  const runs = J.runs.map(([l, st]) => ({ l: lines[l], st, end: st.at(-1)[1] })), clock = new Intl.DateTimeFormat('en-US', { timeZone: 'America/Denver', weekday: 'short', hour: 'numeric', minute: 'numeric', second: 'numeric', hourCycle: 'h23' });
+  let off = 0, base = 0, day = 0; const sync = () => { const p = Object.fromEntries(clock.formatToParts(new Date()).map(q => [q.type, q.value])); base = +p.hour * 3600 + +p.minute * 60 + +p.second; day = p.weekday === 'Sat' ? 1 : p.weekday === 'Sun' ? 2 : 0 }; sync(); document.addEventListener('visibilitychange', () => { if (!document.hidden) sync() });
+  const now = () => { let t = base, h = t / 3600; if (E.mood.eve > .5) { if (h < 16 || h > 23) t += (16 + h % 7 - h) * 3600 } else if (h < 7 || h > 18.5) t += (7.5 + h % 10 - h) * 3600; return t };
+  // where a run is s seconds after its start: [metres along the line, metres a second]
+  const where = (r, s) => { const S = r.st; if (s <= S[0][2]) return [S[0][0], 0]; for (let i = 1; i < S.length; i++) { if (s < S[i][1]) { const a = S[i - 1], T = Math.max(1, S[i][1] - a[2]), v = (S[i][0] - a[0]) / T; return [a[0] + v * (s - a[2]), v] } if (s <= S[i][2]) return [S[i][0], 0] } return [S.at(-1)[0], 0] };
+  const key = (d, i) => d * 10000 + i, done = new Map(); let list = [], listT = 0;
+  const active = t => { if (Math.abs(t - listT) > 1) { listT = t; list = []; const D = J.days[day]; for (let i = 0; i < D.length; i++) { const s = t - D[i][0]; if (s > -45 && s < runs[D[i][1]].end + 20) list.push(i) } } return list };
+  const trip = i => { const q = J.days[day][i]; return { i, start: q[0], run: runs[q[1]], route: J.routes[q[2]], to: J.heads[q[3]] } };
+  // the next buses at a stop: [route, where to, minutes]
+  const next = (st, n = 3) => { const t = now(), o = []; for (const q of J.days[day]) { const e = runs[q[1]].st.find(e => e[3] === st); if (!e || e === runs[q[1]].st.at(-1)) continue; const m = q[0] + e[2] - t; if (m > -20 && m < 5400) o.push([J.routes[q[2]][1], J.heads[q[3]], Math.max(0, Math.round(m / 60)), t + m]) } o.sort((a, b) => a[3] - b[3]); const seen = new Set(); return o.filter(q => { const k = q[0] + q[1]; if (seen.has(k)) return false; seen.add(k); return true }).slice(0, n) };
+  return { lines, tick(dt) { base += dt; if (base > 86400) sync() }, now, where, active, trip, done, next, stops: J.stops.map(([name, x, z], i) => ({ name, x, z, id: 'b' + i, i })), get day() { return day } } }
