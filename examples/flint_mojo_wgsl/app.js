@@ -2877,8 +2877,25 @@ let reduceRenderBgl = null, reduceRenderBg = null, reduceRenderPipe = null;
 let hwCapabilities = null;
 let optLevel = 3, wgslTab = "mojo", benchMode = "raymarch";
 let lastWgsl = "", lastO0Wgsl = "", lastO3Wgsl = "", lastO0Alu = 0, lastO3Alu = 0;
-let lastLayout = null, lastLayoutJson = "{}", lastIsCompute = false;
-let mouseX = 0.5, mouseY = 0.5, benchRunning = false;
+let lastLayout = null, lastLayoutJson = "{}", lastEntries = [], lastIsCompute = false;
+let mouseX = 0.5, mouseY = 0.5, targetMouseX = 0.5, targetMouseY = 0.5, isPointerDragging = false;
+let benchRunning = false;
+let simPaused = false;
+const SPEED_CYCLE = [1.0, 2.0, 0.5];
+let simSpeedIdx = 0;
+let simSpeed = 1.0;
+let resScale = 1.0;
+let simTime = 0.0;
+
+// Pre-allocated zero-allocation scratch buffers for rAF hot loop
+const uScratch = new Float32Array(16);
+const camScratch = new Float32Array(16);
+const simU32Scratch = new ArrayBuffer(16);
+const simF32View = new Float32Array(simU32Scratch);
+const simU32View = new Uint32Array(simU32Scratch);
+const reduceU32Scratch = new ArrayBuffer(16);
+const reduceF32View = new Float32Array(reduceU32Scratch);
+const reduceU32View = new Uint32Array(reduceU32Scratch);
 const startTime = typeof performance !== "undefined" ? performance.now() : 0;
 const lastBenchReport = {
   compiler: "Flint MojoGPU -> WGSL -O3",
@@ -2940,14 +2957,11 @@ function createReduceSignalData(n = REDUCE_N) {
 const REDUCE_SIGNAL = createReduceSignalData(REDUCE_N);
 
 function writeReduceUniforms(buf, count, timeSec, scale = 1.0) {
-  const ab = new ArrayBuffer(16);
-  const u32 = new Uint32Array(ab);
-  const f32 = new Float32Array(ab);
-  u32[0] = count;
-  f32[1] = timeSec;
-  f32[2] = scale;
-  u32[3] = 0;
-  device.queue.writeBuffer(buf, 0, ab);
+  reduceU32View[0] = count;
+  reduceF32View[1] = timeSec;
+  reduceF32View[2] = scale;
+  reduceU32View[3] = 0;
+  device.queue.writeBuffer(buf, 0, reduceU32Scratch);
 }
 
 async function verifyWorkgroupReduction(pipe, occ) {
@@ -3053,14 +3067,11 @@ function createProceduralPbrTextureData(size = PROC_TEX_SIZE) {
 }
 
 function writeSimUniforms(buf, timeSec, dtSec, count = PARTICLE_COUNT) {
-  const ab = new ArrayBuffer(16);
-  const f32 = new Float32Array(ab);
-  const u32 = new Uint32Array(ab);
-  f32[0] = timeSec;
-  f32[1] = dtSec;
-  u32[2] = count;
-  u32[3] = 0;
-  device.queue.writeBuffer(buf, 0, ab);
+  simF32View[0] = timeSec;
+  simF32View[1] = dtSec;
+  simU32View[2] = count;
+  simU32View[3] = 0;
+  device.queue.writeBuffer(buf, 0, simU32Scratch);
 }
 
 function resetLiveParticles() {
@@ -3069,14 +3080,15 @@ function resetLiveParticles() {
   }
 }
 
-function packCameraParamsBuffer(layout, elapsed, mx) {
+function packCameraParamsBuffer(layout, elapsed, mx, out = camScratch) {
   const camStruct = layout && Array.isArray(layout.structs)
     ? layout.structs.find((s) => s.name === "CameraParams" && Array.isArray(s.fields))
     : null;
   const floatCount = camStruct
     ? Math.max(16, Math.ceil((camStruct.sizeBytes || 48) / 4))
     : 16;
-  const data = new Float32Array(floatCount);
+  const data = out && out.length >= floatCount ? out : new Float32Array(floatCount);
+  data.fill(0);
 
   const exposure = 1.15 + 0.18 * Math.sin(elapsed * 0.9);
   const sunX = Math.cos(elapsed * 0.75) * 0.72;
@@ -3230,6 +3242,7 @@ async function applyAutoPackToEditor() {
   if (!result.packed.length || result.src === editor.value) return false;
 
   editor.value = result.src;
+  updateEditorGutter(editor.value);
   await compileAndRun();
 
   const finalStatus = lastLayout ? lastLayout.status : "std140 OK";
@@ -3247,11 +3260,498 @@ async function applyAutoPackToEditor() {
   return true;
 }
 
-function downloadText(text, filename) {
-  const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
+function downloadText(text, filename, mime = "text/plain;charset=utf-8") {
+  const blob = new Blob([text], { type: mime });
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob); a.download = filename; a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 1500);
+}
+
+function downloadBinary(bytes, filename, mime = "application/octet-stream") {
+  const blob = new Blob([bytes], { type: mime });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob); a.download = filename; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1500);
+}
+
+// ── In-Browser SPIR-V 1.5 Binary Module Emitter ─────────────────────────────
+
+function encodeSpirvString(str) {
+  const bytes = [];
+  for (let i = 0; i < str.length; i++) {
+    const c = str.charCodeAt(i);
+    if (c < 0x80) {
+      bytes.push(c);
+    } else if (c < 0x800) {
+      bytes.push(0xc0 | (c >> 6), 0x80 | (c & 0x3f));
+    } else {
+      bytes.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f));
+    }
+  }
+  bytes.push(0);
+  while (bytes.length % 4 !== 0) bytes.push(0);
+  const words = [];
+  for (let i = 0; i < bytes.length; i += 4) {
+    words.push((bytes[i] | (bytes[i + 1] << 8) | (bytes[i + 2] << 16) | (bytes[i + 3] << 24)) >>> 0);
+  }
+  return words;
+}
+
+function emitSpirv15Binary(wgsl, layout, entries) {
+  const SPV_MAGIC = 0x07230203;
+  const SPV_VERSION_1_5 = 0x00010500;
+  const SPV_GENERATOR_FLINT = 0x464c0001; // Flint MojoGPU Compiler v1
+
+  // SPIR-V 1.5 Opcodes
+  const OP_NAME = 5;
+  const OP_MEMBER_NAME = 6;
+  const OP_EXT_INST_IMPORT = 11;
+  const OP_MEMORY_MODEL = 14;
+  const OP_ENTRY_POINT = 15;
+  const OP_EXECUTION_MODE = 16;
+  const OP_CAPABILITY = 17;
+  const OP_TYPE_VOID = 19;
+  const OP_TYPE_BOOL = 20;
+  const OP_TYPE_INT = 21;
+  const OP_TYPE_FLOAT = 22;
+  const OP_TYPE_VECTOR = 23;
+  const OP_TYPE_MATRIX = 24;
+  const OP_TYPE_IMAGE = 25;
+  const OP_TYPE_SAMPLER = 26;
+  const OP_TYPE_ARRAY = 28;
+  const OP_TYPE_RUNTIME_ARRAY = 29;
+  const OP_TYPE_STRUCT = 30;
+  const OP_TYPE_POINTER = 32;
+  const OP_TYPE_FUNCTION = 33;
+  const OP_CONSTANT = 43;
+  const OP_FUNCTION = 54;
+  const OP_FUNCTION_END = 56;
+  const OP_VARIABLE = 59;
+  const OP_DECORATE = 71;
+  const OP_MEMBER_DECORATE = 72;
+  const OP_LABEL = 248;
+  const OP_RETURN = 253;
+
+  // Enumerations
+  const CAP_SHADER = 1;
+  const CAP_FLOAT16 = 9;
+  const ADDR_LOGICAL = 0;
+  const MEM_GLSL450 = 1;
+  const EXEC_VERTEX = 0;
+  const EXEC_FRAGMENT = 4;
+  const EXEC_GLCOMPUTE = 5;
+  const MODE_ORIGIN_UPPER_LEFT = 7;
+  const MODE_LOCAL_SIZE = 17;
+  const SC_UNIFORM_CONSTANT = 0;
+  const SC_UNIFORM = 2;
+  const SC_STORAGE_BUFFER = 12;
+  const DEC_BLOCK = 2;
+  const DEC_ARRAY_STRIDE = 6;
+  const DEC_NON_WRITABLE = 24;
+  const DEC_BINDING = 33;
+  const DEC_DESCRIPTOR_SET = 34;
+  const DEC_OFFSET = 35;
+
+  const srcWgsl = String(wgsl || "");
+  const effLayout = layout && Array.isArray(layout.bindGroupLayouts)
+    ? layout
+    : analyzeBindingsAndLayout(srcWgsl);
+
+  // Resolve entry points from argument or WGSL text
+  let effEntries = Array.isArray(entries) && entries.length > 0 ? entries.slice() : [];
+  if (effEntries.length === 0) {
+    const lines = srcWgsl.split("\n");
+    for (let i = 0; i < lines.length; i++) {
+      const t = lines[i].split("//")[0].trim();
+      const fnM = t.match(/^fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/);
+      if (!fnM) continue;
+      const prev = i > 0 ? lines[i - 1].split("//")[0].trim() : "";
+      if (prev.startsWith("@vertex")) effEntries.push(`vertex:${fnM[1]}`);
+      else if (prev.startsWith("@fragment")) effEntries.push(`fragment:${fnM[1]}`);
+      else if (prev.startsWith("@compute")) effEntries.push(`compute:${fnM[1]}`);
+    }
+  }
+  if (effEntries.length === 0) effEntries = ["compute:main"];
+
+  // Resolve @workgroup_size(x, y, z) from WGSL
+  let wgX = 64, wgY = 1, wgZ = 1;
+  const constInts = new Map();
+  for (const raw of srcWgsl.split("\n")) {
+    const t = raw.split("//")[0].trim();
+    const cm = t.match(/^const\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s*:\s*[A-Za-z0-9_<>]+)?\s*=\s*(\d+)[iu]?\s*;/);
+    if (cm) constInts.set(cm[1], parseInt(cm[2], 10));
+    const wgm = t.match(/@workgroup_size\(([^)]+)\)/);
+    if (wgm) {
+      const parts = splitTopLevel(wgm[1]).map((p) => {
+        const s = p.trim();
+        if (constInts.has(s)) return constInts.get(s);
+        const n = parseInt(s, 10);
+        return Number.isFinite(n) && n > 0 ? n : 1;
+      });
+      wgX = parts[0] || 64;
+      wgY = parts[1] || 1;
+      wgZ = parts[2] || 1;
+    }
+  }
+
+  let nextId = 1;
+  const allocId = () => nextId++;
+  const pushOp = (sec, opcode, ...operands) => {
+    sec.push((((operands.length + 1) << 16) | opcode) >>> 0);
+    for (let i = 0; i < operands.length; i++) sec.push(operands[i] >>> 0);
+  };
+
+  const secCap = [];
+  const secExt = [];
+  const secMem = [];
+  const secEntry = [];
+  const secExec = [];
+  const secDebug = [];
+  const secAnnot = [];
+  const secTypes = [];
+  const secFuncs = [];
+
+  pushOp(secCap, OP_CAPABILITY, CAP_SHADER);
+  let hasFloat16Cap = false;
+  const ensureFloat16Cap = () => {
+    if (!hasFloat16Cap) {
+      hasFloat16Cap = true;
+      pushOp(secCap, OP_CAPABILITY, CAP_FLOAT16);
+    }
+  };
+  if (/\benable\s+f16\s*;/.test(srcWgsl)) ensureFloat16Cap();
+
+  const glslExtId = allocId();
+  pushOp(secExt, OP_EXT_INST_IMPORT, glslExtId, ...encodeSpirvString("GLSL.std.450"));
+  pushOp(secMem, OP_MEMORY_MODEL, ADDR_LOGICAL, MEM_GLSL450);
+
+  // Deduplicated SPIR-V Type & Constant Cache
+  const typeCache = new Map();
+  const structIdMap = new Map();
+  const constU32Cache = new Map();
+
+  const ensureVoid = () => {
+    if (!typeCache.has("void")) {
+      const id = allocId();
+      typeCache.set("void", id);
+      pushOp(secTypes, OP_TYPE_VOID, id);
+    }
+    return typeCache.get("void");
+  };
+
+  const ensureVoidFnType = () => {
+    if (!typeCache.has("fn:void")) {
+      const voidId = ensureVoid();
+      const id = allocId();
+      typeCache.set("fn:void", id);
+      pushOp(secTypes, OP_TYPE_FUNCTION, id, voidId);
+    }
+    return typeCache.get("fn:void");
+  };
+
+  const ensureU32Const = (val) => {
+    const k = val >>> 0;
+    if (!constU32Cache.has(k)) {
+      const u32Id = ensureType("u32");
+      const id = allocId();
+      constU32Cache.set(k, id);
+      pushOp(secTypes, OP_CONSTANT, u32Id, id, k);
+    }
+    return constU32Cache.get(k);
+  };
+
+  const ensureType = (wgslTypeRaw) => {
+    const ty = String(wgslTypeRaw || "f32").trim();
+    if (typeCache.has(ty)) return typeCache.get(ty);
+    if (structIdMap.has(ty)) return structIdMap.get(ty);
+
+    if (ty === "f32") {
+      const id = allocId();
+      typeCache.set(ty, id);
+      pushOp(secTypes, OP_TYPE_FLOAT, id, 32);
+      return id;
+    }
+    if (ty === "f16") {
+      ensureFloat16Cap();
+      const id = allocId();
+      typeCache.set(ty, id);
+      pushOp(secTypes, OP_TYPE_FLOAT, id, 16);
+      return id;
+    }
+    if (ty === "u32" || ty === "atomic<u32>") {
+      const id = allocId();
+      typeCache.set("u32", id);
+      typeCache.set(ty, id);
+      pushOp(secTypes, OP_TYPE_INT, id, 32, 0);
+      return id;
+    }
+    if (ty === "i32" || ty === "atomic<i32>") {
+      const id = allocId();
+      typeCache.set("i32", id);
+      typeCache.set(ty, id);
+      pushOp(secTypes, OP_TYPE_INT, id, 32, 1);
+      return id;
+    }
+    if (ty === "bool") {
+      const id = allocId();
+      typeCache.set(ty, id);
+      pushOp(secTypes, OP_TYPE_BOOL, id);
+      return id;
+    }
+    const vm = ty.match(/^vec([234])<([^>]+)>$/);
+    if (vm) {
+      const count = parseInt(vm[1], 10);
+      const elemId = ensureType(vm[2]);
+      const id = allocId();
+      typeCache.set(ty, id);
+      pushOp(secTypes, OP_TYPE_VECTOR, id, elemId, count);
+      return id;
+    }
+    const mm = ty.match(/^mat([234])x([234])<([^>]+)>$/);
+    if (mm) {
+      const cols = parseInt(mm[1], 10);
+      const rows = parseInt(mm[2], 10);
+      const colId = ensureType(`vec${rows}<${mm[3]}>`);
+      const id = allocId();
+      typeCache.set(ty, id);
+      pushOp(secTypes, OP_TYPE_MATRIX, id, colId, cols);
+      return id;
+    }
+    if (ty.startsWith("array<") && ty.endsWith(">")) {
+      const parts = splitTopLevel(ty.slice(6, -1));
+      const elemId = ensureType(parts[0] || "f32");
+      if (parts.length >= 2) {
+        const cntSym = parts[1].trim();
+        const cnt = constInts.has(cntSym) ? constInts.get(cntSym) : Math.max(1, parseInt(cntSym, 10) || 1);
+        const lenId = ensureU32Const(cnt);
+        const id = allocId();
+        typeCache.set(ty, id);
+        pushOp(secTypes, OP_TYPE_ARRAY, id, elemId, lenId);
+        return id;
+      }
+      const id = allocId();
+      typeCache.set(ty, id);
+      pushOp(secTypes, OP_TYPE_RUNTIME_ARRAY, id, elemId);
+      return id;
+    }
+    return ensureType("f32");
+  };
+
+  const ensurePtr = (storageClass, pointeeId) => {
+    const key = `ptr:${storageClass}:${pointeeId}`;
+    if (!typeCache.has(key)) {
+      const id = allocId();
+      typeCache.set(key, id);
+      pushOp(secTypes, OP_TYPE_POINTER, id, storageClass, pointeeId);
+    }
+    return typeCache.get(key);
+  };
+
+  const ensureImageType = (sampleType, viewDimension, sampled = 1, imgFormat = 0) => {
+    const key = `img:${sampleType}:${viewDimension}:${sampled}:${imgFormat}`;
+    if (!typeCache.has(key)) {
+      const sampledTy = sampleType === "uint" ? ensureType("u32") : sampleType === "sint" ? ensureType("i32") : ensureType("f32");
+      const dim = viewDimension === "cube" ? 3 : 1; // Dim2D=1, DimCube=3
+      const depth = sampleType === "depth" ? 1 : 0;
+      const id = allocId();
+      typeCache.set(key, id);
+      pushOp(secTypes, OP_TYPE_IMAGE, id, sampledTy, dim, depth, 0, 0, sampled, imgFormat);
+    }
+    return typeCache.get(key);
+  };
+
+  const ensureSamplerType = () => {
+    if (!typeCache.has("sampler")) {
+      const id = allocId();
+      typeCache.set("sampler", id);
+      pushOp(secTypes, OP_TYPE_SAMPLER, id);
+    }
+    return typeCache.get("sampler");
+  };
+
+  // Ensure baseline types (void, fn, f32, vec4<f32>) exist cleanly
+  const voidId = ensureVoid();
+  const fnTypeId = ensureVoidFnType();
+  ensureType("f32");
+  ensureType("vec4<f32>");
+
+  // Emit Block-decorated OpTypeStruct definitions from analyzed layout
+  const blockStructs = new Set();
+  for (const s of (effLayout.structs || [])) {
+    if (!s || s.kind === "stage_io" || !Array.isArray(s.fields) || s.fields.length === 0) continue;
+    const memberIds = s.fields.map((f) => ensureType(f.type));
+    const sid = allocId();
+    structIdMap.set(s.name, sid);
+    blockStructs.add(sid);
+    pushOp(secTypes, OP_TYPE_STRUCT, sid, ...memberIds);
+    pushOp(secDebug, OP_NAME, sid, ...encodeSpirvString(s.name));
+    pushOp(secAnnot, OP_DECORATE, sid, DEC_BLOCK);
+    for (let i = 0; i < s.fields.length; i++) {
+      const f = s.fields[i];
+      pushOp(secDebug, OP_MEMBER_NAME, sid, i, ...encodeSpirvString(f.name));
+      pushOp(secAnnot, OP_MEMBER_DECORATE, sid, i, DEC_OFFSET, f.offset || 0);
+    }
+  }
+
+  // Emit DescriptorSet / Binding variables matching WebGPU BindGroupLayouts
+  for (const grp of (effLayout.bindGroupLayouts || [])) {
+    for (const e of (grp.entries || [])) {
+      let varPtrId = 0;
+      let sc = SC_UNIFORM;
+
+      if (e.buffer && e.buffer.type === "uniform") {
+        sc = SC_UNIFORM;
+        let blkId = structIdMap.get(e.wgslType);
+        if (!blkId) {
+          const v4 = ensureType("vec4<f32>");
+          blkId = allocId();
+          pushOp(secTypes, OP_TYPE_STRUCT, blkId, v4);
+          pushOp(secDebug, OP_NAME, blkId, ...encodeSpirvString(e.wgslType || "UniformBlock"));
+          pushOp(secAnnot, OP_DECORATE, blkId, DEC_BLOCK);
+          pushOp(secAnnot, OP_MEMBER_DECORATE, blkId, 0, DEC_OFFSET, 0);
+        }
+        varPtrId = ensurePtr(SC_UNIFORM, blkId);
+      } else if (e.buffer) {
+        sc = SC_STORAGE_BUFFER;
+        let blkId = structIdMap.get(e.wgslType);
+        if (!blkId) {
+          const stride = e.buffer.elementStrideBytes || 16;
+          let memberTyId;
+          if (e.wgslType && e.wgslType.startsWith("array<") && e.wgslType.endsWith(">")) {
+            const elemTy = splitTopLevel(e.wgslType.slice(6, -1))[0] || "f32";
+            const elemId = ensureType(elemTy);
+            memberTyId = allocId();
+            pushOp(secTypes, OP_TYPE_RUNTIME_ARRAY, memberTyId, elemId);
+            pushOp(secAnnot, OP_DECORATE, memberTyId, DEC_ARRAY_STRIDE, stride);
+          } else {
+            memberTyId = ensureType(e.wgslType || "f32");
+          }
+          blkId = allocId();
+          pushOp(secTypes, OP_TYPE_STRUCT, blkId, memberTyId);
+          pushOp(secDebug, OP_NAME, blkId, ...encodeSpirvString(`${e.name}_block`));
+          pushOp(secDebug, OP_MEMBER_NAME, blkId, 0, ...encodeSpirvString("data"));
+          pushOp(secAnnot, OP_DECORATE, blkId, DEC_BLOCK);
+          pushOp(secAnnot, OP_MEMBER_DECORATE, blkId, 0, DEC_OFFSET, 0);
+        }
+        varPtrId = ensurePtr(SC_STORAGE_BUFFER, blkId);
+      } else if (e.texture) {
+        sc = SC_UNIFORM_CONSTANT;
+        const imgId = ensureImageType(e.texture.sampleType || "float", e.texture.viewDimension || "2d", 1, 0);
+        varPtrId = ensurePtr(SC_UNIFORM_CONSTANT, imgId);
+      } else if (e.sampler) {
+        sc = SC_UNIFORM_CONSTANT;
+        const sampId = ensureSamplerType();
+        varPtrId = ensurePtr(SC_UNIFORM_CONSTANT, sampId);
+      } else if (e.storageTexture) {
+        sc = SC_UNIFORM_CONSTANT;
+        const imgId = ensureImageType("float", e.storageTexture.viewDimension || "2d", 2, 4); // Rgba8=4
+        varPtrId = ensurePtr(SC_UNIFORM_CONSTANT, imgId);
+      } else {
+        continue;
+      }
+
+      const varId = allocId();
+      pushOp(secTypes, OP_VARIABLE, varPtrId, varId, sc);
+      pushOp(secDebug, OP_NAME, varId, ...encodeSpirvString(e.name));
+      pushOp(secAnnot, OP_DECORATE, varId, DEC_DESCRIPTOR_SET, grp.group);
+      pushOp(secAnnot, OP_DECORATE, varId, DEC_BINDING, e.binding);
+      if (e.buffer && e.buffer.type === "read-only-storage") {
+        pushOp(secAnnot, OP_DECORATE, varId, DEC_NON_WRITABLE);
+      }
+    }
+  }
+
+  // Emit OpEntryPoint, OpExecutionMode, and minimal valid OpFunction bodies
+  for (const entrySpec of effEntries) {
+    const colon = entrySpec.indexOf(":");
+    const stage = colon > 0 ? entrySpec.slice(0, colon) : "compute";
+    const name = colon > 0 ? entrySpec.slice(colon + 1) : entrySpec;
+    const execModel = stage === "vertex" ? EXEC_VERTEX : stage === "fragment" ? EXEC_FRAGMENT : EXEC_GLCOMPUTE;
+    const fnId = allocId();
+    const labelId = allocId();
+
+    pushOp(secEntry, OP_ENTRY_POINT, execModel, fnId, ...encodeSpirvString(name));
+    if (execModel === EXEC_FRAGMENT) {
+      pushOp(secExec, OP_EXECUTION_MODE, fnId, MODE_ORIGIN_UPPER_LEFT);
+    } else if (execModel === EXEC_GLCOMPUTE) {
+      pushOp(secExec, OP_EXECUTION_MODE, fnId, MODE_LOCAL_SIZE, wgX, wgY, wgZ);
+    }
+    pushOp(secDebug, OP_NAME, fnId, ...encodeSpirvString(name));
+
+    pushOp(secFuncs, OP_FUNCTION, voidId, fnId, 0, fnTypeId);
+    pushOp(secFuncs, OP_LABEL, labelId);
+    pushOp(secFuncs, OP_RETURN);
+    pushOp(secFuncs, OP_FUNCTION_END);
+  }
+
+  const header = [SPV_MAGIC, SPV_VERSION_1_5, SPV_GENERATOR_FLINT, nextId, 0];
+  const allWords = [
+    ...header,
+    ...secCap,
+    ...secExt,
+    ...secMem,
+    ...secEntry,
+    ...secExec,
+    ...secDebug,
+    ...secAnnot,
+    ...secTypes,
+    ...secFuncs,
+  ];
+  const out = new Uint8Array(allWords.length * 4);
+  const dv = new DataView(out.buffer);
+  for (let i = 0; i < allWords.length; i++) {
+    dv.setUint32(i * 4, allWords[i], true);
+  }
+  return out;
+}
+
+// ── Editor Line-Number Gutter & Click-to-Jump Diagnostics ────────────────────
+
+let lastGutterLineCount = -1;
+
+function updateEditorGutter(src) {
+  const gutter = document.getElementById("editor-gutter");
+  if (!gutter) return;
+  const count = Math.max(1, String(src || "").split("\n").length);
+  if (count === lastGutterLineCount) return;
+  lastGutterLineCount = count;
+  const nums = new Array(count);
+  for (let i = 0; i < count; i++) nums[i] = String(i + 1);
+  gutter.textContent = nums.join("\n") + "\n";
+}
+
+function extractDiagLineNumber(msg) {
+  const m = String(msg || "").match(/\b(?:line\s+(\d+)|L(\d+))\b/i);
+  if (!m) return null;
+  const n = parseInt(m[1] || m[2], 10);
+  return Number.isFinite(n) && n >= 1 ? n : null;
+}
+
+function renderDiagLine(kind, text) {
+  const cls = kind === "err" ? "diag-err" : kind === "warn" ? "diag-warn" : "diag-ok";
+  const lineNo = extractDiagLineNumber(text);
+  if (lineNo !== null) {
+    return `<button type="button" class="diag-item ${cls} diag-jump" data-line="${lineNo}" title="Click to jump to line ${lineNo} in Mojo editor"><span>${escHtml(text)}</span><span class="diag-jump-hint">↵ L${lineNo}</span></button>`;
+  }
+  return `<div class="${cls}">${escHtml(text)}</div>`;
+}
+
+function jumpToEditorLine(lineNum) {
+  const editor = document.getElementById("mojo-editor");
+  if (!editor) return;
+  const lines = (editor.value || "").split("\n");
+  const clamped = Math.max(1, Math.min(lines.length, lineNum));
+  let start = 0;
+  for (let i = 0; i < clamped - 1; i++) {
+    start += lines[i].length + 1;
+  }
+  const end = start + lines[clamped - 1].length;
+  editor.focus();
+  editor.setSelectionRange(start, end);
+  const lineHeight = parseFloat(getComputedStyle(editor).lineHeight) || 15.84;
+  editor.scrollTop = Math.max(0, (clamped - 1) * lineHeight - editor.clientHeight * 0.35);
+  const gutter = document.getElementById("editor-gutter");
+  if (gutter) gutter.scrollTop = editor.scrollTop;
 }
 
 function updateCodeView() {
@@ -3310,6 +3810,7 @@ function updateBenchModeUI() {
 
 async function compileAndRun() {
   const src = document.getElementById("mojo-editor").value;
+  updateEditorGutter(src);
   document.getElementById("mojo-stats").textContent = `${src.split("\n").length} lines`;
   const t0 = performance.now();
   const res = compileMojoToWGSL(src, optLevel);
@@ -3325,6 +3826,7 @@ async function compileAndRun() {
   lastO3Alu = r3.aluOpt;
   lastLayout = res.layout;
   lastLayoutJson = res.layout.json;
+  lastEntries = res.entries.slice();
   lastIsCompute = res.entries.some((e) => e.startsWith("compute:"));
   updateCodeView();
 
@@ -3410,7 +3912,7 @@ async function compileAndRun() {
     reducePipeline = null;
     pill.textContent = `Blocked (${res.errors.length} safety error${res.errors.length > 1 ? "s" : ""})`;
     pill.className = "pill pill-err";
-    diag.innerHTML = res.errors.map((e) => `<div class="diag-err">✖ ${escHtml(e)}</div>`).join("");
+    diag.innerHTML = res.errors.map((e) => renderDiagLine("err", `✖ ${e}`)).join("");
     stageEl.textContent = "Compile Blocked";
     return;
   }
@@ -3440,7 +3942,7 @@ async function compileAndRun() {
   if (gpuErrs.length > 0) {
     pill.textContent = `WebGPU Tint: ${gpuErrs.length} Error`;
     pill.className = "pill pill-err";
-    diag.innerHTML = gpuErrs.map((m) => `<div class="diag-err">✖ Tint L${m.lineNum}: ${escHtml(m.message)}</div>`).join("");
+    diag.innerHTML = gpuErrs.map((m) => renderDiagLine("err", `✖ Tint L${m.lineNum}: ${m.message}`)).join("");
     return;
   }
 
@@ -3508,7 +4010,7 @@ async function compileAndRun() {
   } catch (err) {
     pill.textContent = "Pipeline Error";
     pill.className = "pill pill-err";
-    diag.innerHTML = `<div class="diag-err">✖ ${escHtml(err.message)}</div>`;
+    diag.innerHTML = renderDiagLine("err", `✖ ${err.message}`);
   }
 }
 
@@ -4003,10 +4505,37 @@ async function runActiveBenchmark() {
 async function boot() {
   const status = document.getElementById("status");
   const canvas = document.getElementById("viewport");
-  canvas.addEventListener("pointermove", (e) => {
+  const updateTargetPointer = (e) => {
     const r = canvas.getBoundingClientRect();
-    mouseX = (e.clientX - r.left) / Math.max(1, r.width);
-    mouseY = 1.0 - (e.clientY - r.top) / Math.max(1, r.height);
+    const nx = (e.clientX - r.left) / Math.max(1, r.width);
+    const ny = 1.0 - (e.clientY - r.top) / Math.max(1, r.height);
+    targetMouseX = Math.max(0.0, Math.min(1.0, nx));
+    targetMouseY = Math.max(0.0, Math.min(1.0, ny));
+  };
+  canvas.addEventListener("pointerdown", (e) => {
+    isPointerDragging = true;
+    canvas.classList.add("dragging");
+    if (canvas.setPointerCapture) {
+      try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
+    }
+    updateTargetPointer(e);
+  });
+  canvas.addEventListener("pointermove", (e) => {
+    updateTargetPointer(e);
+  });
+  const endPointerDrag = (e) => {
+    isPointerDragging = false;
+    canvas.classList.remove("dragging");
+    if (canvas.releasePointerCapture && e && e.pointerId !== undefined) {
+      try { canvas.releasePointerCapture(e.pointerId); } catch (_) {}
+    }
+  };
+  canvas.addEventListener("pointerup", endPointerDrag);
+  canvas.addEventListener("pointercancel", endPointerDrag);
+  canvas.addEventListener("dblclick", () => {
+    targetMouseX = 0.5;
+    targetMouseY = 0.5;
+    if (status) status.textContent = "Camera / light orbit smoothly reset to center (0.5, 0.5)";
   });
 
   if (navigator.gpu) {
@@ -4282,48 +4811,162 @@ async function boot() {
   }
 
   editor.value = PRESETS[0].code;
+  updateEditorGutter(editor.value);
+  editor.addEventListener("scroll", () => {
+    const gutter = document.getElementById("editor-gutter");
+    if (gutter) gutter.scrollTop = editor.scrollTop;
+  });
+
+  const diagBox = document.getElementById("diag-box");
+  if (diagBox) {
+    diagBox.addEventListener("click", (e) => {
+      const target = e.target && e.target.closest ? e.target.closest("[data-line]") : null;
+      if (!target) return;
+      const lineNum = parseInt(target.getAttribute("data-line"), 10);
+      if (Number.isFinite(lineNum) && lineNum >= 1) {
+        jumpToEditorLine(lineNum);
+      }
+    });
+  }
+
   sel.onchange = () => {
     const idx = parseInt(sel.value, 10);
     editor.value = PRESETS[idx].code;
+    updateEditorGutter(editor.value);
     benchMode = idx === 2 ? "compute" : "raymarch";
     updateBenchModeUI();
     compileAndRun();
   };
   let timer = null;
-  editor.oninput = () => { clearTimeout(timer); timer = setTimeout(compileAndRun, 140); };
-  document.getElementById("btn-dl-wgsl").onclick = () => downloadText(lastWgsl, `flint_mojo_O${optLevel}.wgsl`);
-  document.getElementById("btn-dl-mojo").onclick = () => downloadText(editor.value, "flint_shader.mojo");
+  editor.oninput = () => {
+    updateEditorGutter(editor.value);
+    clearTimeout(timer);
+    timer = setTimeout(compileAndRun, 140);
+  };
+  document.getElementById("btn-dl-wgsl").onclick = () => {
+    downloadText(lastWgsl, `flint_mojo_O${optLevel}.wgsl`);
+    if (status) status.textContent = `✔ Exported flint_mojo_O${optLevel}.wgsl (${lastWgsl.length} B)`;
+  };
+  document.getElementById("btn-dl-json").onclick = () => {
+    const jsonPayload = lastLayout
+      ? JSON.stringify({
+          status: lastLayout.status,
+          warningsCount: lastLayout.warningsCount,
+          warnings: lastLayout.warnings,
+          bindGroupLayouts: lastLayout.bindGroupLayouts,
+          structs: lastLayout.structs,
+        }, null, 2)
+      : lastLayoutJson;
+    downloadText(jsonPayload, "flint_bindings_layout.json", "application/json;charset=utf-8");
+    if (status) status.textContent = `✔ Exported flint_bindings_layout.json (${jsonPayload.length} B · std140/std430 layout)`;
+  };
+  document.getElementById("btn-dl-spv").onclick = () => {
+    const spvBytes = emitSpirv15Binary(lastWgsl, lastLayout, lastEntries);
+    downloadBinary(spvBytes, "flint_shader.spv", "application/octet-stream");
+    if (status) status.textContent = `✔ Exported flint_shader.spv (${spvBytes.byteLength} B · SPIR-V 1.5 magic 0x07230203)`;
+  };
+  document.getElementById("btn-dl-mojo").onclick = () => {
+    downloadText(editor.value, "flint_shader.mojo");
+    if (status) status.textContent = `✔ Exported flint_shader.mojo (${editor.value.length} B)`;
+  };
+
+  // Interactive Canvas Controls (Pause/Play, Speed 1x/2x/0.5x, Resolution Scale 1x/0.5x)
+  const btnPlayPause = document.getElementById("btn-play-pause");
+  const btnSpeed = document.getElementById("btn-speed");
+  const btnResScale = document.getElementById("btn-res-scale");
+  const syncCanvasControlUI = () => {
+    if (btnPlayPause) {
+      btnPlayPause.textContent = simPaused ? "▶ Play" : "⏸ Pause";
+      btnPlayPause.classList.toggle("paused", simPaused);
+    }
+    if (btnSpeed) {
+      btnSpeed.textContent = `${simSpeed}×`;
+      btnSpeed.classList.toggle("active", simSpeed !== 1.0);
+    }
+    if (btnResScale) {
+      btnResScale.textContent = resScale === 1.0 ? "Res 1×" : "Res 0.5×";
+      btnResScale.classList.toggle("scaled", resScale !== 1.0);
+    }
+  };
+  const togglePlayPause = () => {
+    simPaused = !simPaused;
+    syncCanvasControlUI();
+  };
+  if (btnPlayPause) {
+    btnPlayPause.onclick = () => {
+      togglePlayPause();
+      btnPlayPause.blur();
+    };
+  }
+  if (btnSpeed) {
+    btnSpeed.onclick = () => {
+      simSpeedIdx = (simSpeedIdx + 1) % SPEED_CYCLE.length;
+      simSpeed = SPEED_CYCLE[simSpeedIdx];
+      syncCanvasControlUI();
+      btnSpeed.blur();
+    };
+  }
+  if (btnResScale) {
+    btnResScale.onclick = () => {
+      resScale = resScale === 1.0 ? 0.5 : 1.0;
+      syncCanvasControlUI();
+      btnResScale.blur();
+    };
+  }
+  window.addEventListener("keydown", (e) => {
+    if (e.code !== "Space" && e.key !== " ") return;
+    const ae = document.activeElement;
+    if (ae && (ae.id === "mojo-editor" || ae.tagName === "TEXTAREA" || ae.tagName === "INPUT" || ae.tagName === "SELECT")) {
+      return;
+    }
+    e.preventDefault();
+    togglePlayPause();
+  });
+  syncCanvasControlUI();
 
   updateBenchModeUI();
   await compileAndRun();
 
+  const hudFpsEl = document.getElementById("hud-fps");
   let frames = 0, lastFps = performance.now(), prevFrameTime = performance.now();
   const frame = () => {
     const now = performance.now();
-    const dt = Math.min(0.033, Math.max(0.004, (now - prevFrameTime) * 0.001));
+    const rawDt = Math.min(0.05, Math.max(0.0, (now - prevFrameTime) * 0.001));
     prevFrameTime = now;
+    if (!simPaused) {
+      simTime += rawDt * simSpeed;
+    }
+    const ease = 1.0 - Math.exp(-(isPointerDragging ? 22.0 : 12.0) * Math.max(rawDt, 0.004));
+    mouseX += (targetMouseX - mouseX) * ease;
+    mouseY += (targetMouseY - mouseY) * ease;
 
     if (!benchRunning && device && ctx) {
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const w = Math.max(2, Math.floor(canvas.clientWidth * dpr));
-      const h = Math.max(2, Math.floor(canvas.clientHeight * dpr));
+      const w = Math.max(2, Math.floor(canvas.clientWidth * dpr * resScale));
+      const h = Math.max(2, Math.floor(canvas.clientHeight * dpr * resScale));
       if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
-      const elapsed = (now - startTime) * 0.001;
-      device.queue.writeBuffer(uBuf, 0, new Float32Array([elapsed, w / h, mouseX, mouseY]));
+
+      uScratch[0] = simTime;
+      uScratch[1] = w / h;
+      uScratch[2] = mouseX;
+      uScratch[3] = mouseY;
+      device.queue.writeBuffer(uBuf, 0, uScratch.buffer, 0, 16);
       if (camBuf) {
-        const camData = packCameraParamsBuffer(lastLayout, elapsed, mouseX);
-        const payload = camData.byteLength <= camBuf.size ? camData : camData.subarray(0, Math.floor(camBuf.size / 4));
-        device.queue.writeBuffer(camBuf, 0, payload);
+        const camData = packCameraParamsBuffer(lastLayout, simTime, mouseX, camScratch);
+        const writeBytes = Math.min(camData.byteLength, camBuf.size);
+        device.queue.writeBuffer(camBuf, 0, camData.buffer, camData.byteOffset, writeBytes);
       }
 
       if (computePipeline && particleRenderPipe) {
-        writeSimUniforms(simUBuf, elapsed, 0.016, PARTICLE_COUNT);
         const enc = device.createCommandEncoder();
-        const cpass = enc.beginComputePass();
-        cpass.setPipeline(computePipeline);
-        cpass.setBindGroup(0, computeBg);
-        cpass.dispatchWorkgroups(PARTICLE_COUNT / 64);
-        cpass.end();
+        if (!simPaused) {
+          writeSimUniforms(simUBuf, simTime, 0.016 * simSpeed, PARTICLE_COUNT);
+          const cpass = enc.beginComputePass();
+          cpass.setPipeline(computePipeline);
+          cpass.setBindGroup(0, computeBg);
+          cpass.dispatchWorkgroups(PARTICLE_COUNT / 64);
+          cpass.end();
+        }
 
         const rpass = enc.beginRenderPass({
           colorAttachments: [{ view: ctx.getCurrentTexture().createView(), clearValue: { r: 0.015, g: 0.022, b: 0.045, a: 1 }, loadOp: "clear", storeOp: "store" }],
@@ -4334,7 +4977,7 @@ async function boot() {
         rpass.end();
         device.queue.submit([enc.finish()]);
       } else if (reducePipeline && reduceRenderPipe) {
-        writeReduceUniforms(reduceUBuf, REDUCE_N, elapsed, 1.0);
+        writeReduceUniforms(reduceUBuf, REDUCE_N, simTime, 1.0);
         const enc = device.createCommandEncoder();
         const cpass = enc.beginComputePass();
         cpass.setPipeline(reducePipeline);
@@ -4361,7 +5004,7 @@ async function boot() {
     }
     frames++;
     if (now - lastFps > 500) {
-      document.getElementById("hud-fps").textContent = `${Math.round((frames * 1000) / (now - lastFps))} FPS`;
+      if (hudFpsEl) hudFpsEl.textContent = `${Math.round((frames * 1000) / (now - lastFps))} FPS`;
       frames = 0; lastFps = now;
     }
     requestAnimationFrame(frame);

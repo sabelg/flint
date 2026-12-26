@@ -22,7 +22,7 @@ from std.math import abs, cos, isfinite, max, sin, sqrt
 
 from flint.assets.json_write import json_quote
 from flint.core.math import Vec3
-from flint.platform.os import read_bytes
+from flint.platform.os import read_bytes, write_bytes
 from flint.procedural.brep import BRepFace, NurbsSurface, Vec3d, brep_box
 from flint.procedural.brep_boolean_v6 import (
     BOOL_SUBTRACT,
@@ -148,6 +148,8 @@ from flint.render.mojo_to_wgsl import (
     compile_mojo_shader_to_wgsl,
     sample_mojo_compute_particle_shader,
     sample_mojo_pbr_raymarch_shader,
+    sample_mojo_texture_pbr_shader,
+    sample_mojo_workgroup_reduce_shader,
 )
 from flint.procedural.cad_dsl_gpu import lint_part, preset_steel_flange
 from flint.procedural.cad_nurbs_gpu import (
@@ -2533,20 +2535,23 @@ def _split_ws_tokens(s: String) -> List[String]:
 
 
 def _cmd_mojo_wgsl(extra_arg: String = "") -> String:
-    """Compile Pure-Mojo 1.3 GPU shader source into validated WebGPU WGSL + SPIR-V parity + optional bundle files."""
+    """Compile Pure-Mojo 1.3 GPU shader source into validated WebGPU WGSL + SPIR-V parity + optional bundle/report files."""
     var src: String
     var preset: String
     var opt_level: Int = 3
     var out_wgsl_path = String("")
     var out_layout_path = String("")
     var out_spirv_path = String("")
+    var out_report_path = String("")
     var src_arg = String("")
 
     var toks = _split_ws_tokens(extra_arg)
     var ti = 0
     while ti < len(toks):
         var tok = toks[ti]
-        if tok == "--opt" and ti + 1 < len(toks):
+        if tok == "--list-presets":
+            return '{"command": "mojo-wgsl", "presets": ["raymarch", "compute", "texture_pbr", "workgroup_reduce"], "count": 4, "errors": 0, "ok": true}'
+        elif tok == "--opt" and ti + 1 < len(toks):
             var ov = toks[ti + 1]
             if ov == "0":
                 opt_level = 0
@@ -2566,6 +2571,9 @@ def _cmd_mojo_wgsl(extra_arg: String = "") -> String:
         elif tok == "--emit-spirv" and ti + 1 < len(toks):
             out_spirv_path = toks[ti + 1]
             ti += 2
+        elif tok == "--emit-report" and ti + 1 < len(toks):
+            out_report_path = toks[ti + 1]
+            ti += 2
         elif tok == "--check-spirv":
             ti += 1
         elif tok == "--preset" and ti + 1 < len(toks):
@@ -2578,6 +2586,12 @@ def _cmd_mojo_wgsl(extra_arg: String = "") -> String:
     if src_arg == "compute":
         src = sample_mojo_compute_particle_shader()
         preset = String("compute")
+    elif src_arg == "texture_pbr":
+        src = sample_mojo_texture_pbr_shader()
+        preset = String("texture_pbr")
+    elif src_arg == "workgroup_reduce":
+        src = sample_mojo_workgroup_reduce_shader()
+        preset = String("workgroup_reduce")
     elif src_arg == "raymarch" or src_arg.byte_length() == 0:
         src = sample_mojo_pbr_raymarch_shader()
         preset = String("raymarch")
@@ -2590,7 +2604,14 @@ def _cmd_mojo_wgsl(extra_arg: String = "") -> String:
 
     var r = compile_mojo_shader_to_wgsl(src, opt_level)
     var r_comp = compile_mojo_shader_to_wgsl(sample_mojo_compute_particle_shader(), opt_level)
-    var parity = verify_wgsl_spirv_cross_target_parity(r.entry_points, r.uniforms_emitted, r.ok, r.primary_uniform_bytes)
+    var parity = verify_wgsl_spirv_cross_target_parity(
+        r.entry_points,
+        r.uniforms_emitted,
+        r.ok,
+        r.primary_uniform_bytes,
+        r.uses_texture_sampler,
+        r.uses_workgroup_mem,
+    )
     var write_res = write_shader_bundle_files(out_wgsl_path, out_layout_path, r.wgsl, r.bind_group_json)
     var wgsl_written = write_res[0]
     var layout_written = write_res[1]
@@ -2604,9 +2625,8 @@ def _cmd_mojo_wgsl(extra_arg: String = "") -> String:
         write_ok = False
     if out_spirv_path.byte_length() > 0 and not spv_written:
         write_ok = False
-    var ok = r.ok and r_comp.ok and parity.parity_ok and write_ok
-    var errors = 0 if ok else max(1, len(r.errors))
-    return (
+
+    var report_prefix = (
         '{"command": "mojo-wgsl", "preset": '
         + json_quote(preset)
         + ', "opt_level": '
@@ -2633,6 +2653,8 @@ def _cmd_mojo_wgsl(extra_arg: String = "") -> String:
         + String(r.dead_consts_pruned)
         + ', "fma_fused": '
         + String(r.fma_fused)
+        + ', "saturate_opts": '
+        + String(r.saturate_opts)
         + ', "pruned": '
         + String(r.dead_branches_pruned)
         + ', "strength_opts": '
@@ -2641,6 +2663,12 @@ def _cmd_mojo_wgsl(extra_arg: String = "") -> String:
         + String(len(r.layout_warnings))
         + ', "alu_savings_pct": '
         + _json_f64(r.est_alu_savings_pct)
+        + ', "est_vgprs": '
+        + String(r.est_vgprs)
+        + ', "workgroup_bytes": '
+        + String(r.workgroup_bytes)
+        + ', "est_occupancy_pct": '
+        + _json_f64(r.est_occupancy_pct)
         + ', "wgsl_bytes": '
         + String(r.wgsl.byte_length())
         + ', "compute_ok": '
@@ -2653,10 +2681,44 @@ def _cmd_mojo_wgsl(extra_arg: String = "") -> String:
         + _json_bool(layout_written)
         + ', "spv_written": '
         + _json_bool(spv_written)
+    )
+
+    var base_ok = r.ok and r_comp.ok and parity.parity_ok and write_ok
+    var report_written = False
+    if out_report_path.byte_length() > 0:
+        var base_errors = 0 if base_ok else max(1, len(r.errors))
+        var candidate_report = (
+            report_prefix
+            + ', "report_written": true, "errors": '
+            + String(base_errors)
+            + ', "ok": '
+            + _json_bool(base_ok)
+            + "}"
+        )
+        var raw_rep = candidate_report.as_bytes()
+        var rep_bytes = List[UInt8](capacity=len(raw_rep))
+        for ri in range(len(raw_rep)):
+            rep_bytes.append(raw_rep[ri])
+        report_written = write_bytes(out_report_path, rep_bytes)
+        if report_written:
+            return candidate_report
+        var fail_errors = max(1, len(r.errors))
+        return (
+            report_prefix
+            + ', "report_written": false, "errors": '
+            + String(fail_errors)
+            + ', "ok": false}'
+        )
+
+    var errors = 0 if base_ok else max(1, len(r.errors))
+    return (
+        report_prefix
+        + ', "report_written": '
+        + _json_bool(report_written)
         + ', "errors": '
         + String(errors)
         + ', "ok": '
-        + _json_bool(ok)
+        + _json_bool(base_ok)
         + "}"
     )
 

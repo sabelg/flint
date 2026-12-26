@@ -34,7 +34,9 @@
     .pane { background: var(--panel); border-right: 1px solid var(--border); display: flex; flex-direction: column; overflow: hidden; }
     .pane-head { display: flex; align-items: center; justify-content: space-between; padding: 7px 10px; border-bottom: 1px solid var(--border); background: #0f1829; gap: 6px; }
     .pane-title { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.6px; color: var(--muted); }
-    textarea { flex: 1; width: 100%; background: #070d18; color: #e2e8f0; border: none; padding: 10px 12px; font: 11px/1.44 ui-monospace, SFMono-Regular, Menlo, monospace; resize: none; outline: none; overflow: auto; tab-size: 4; }
+    .editor-wrap { flex: 1; display: flex; min-height: 0; background: #070d18; overflow: hidden; }
+    .editor-gutter { width: 38px; flex-shrink: 0; overflow: hidden; user-select: none; background: #09101d; border-right: 1px solid var(--border); color: #4d6280; text-align: right; padding: 10px 7px 26px 4px; font: 11px/1.44 ui-monospace, SFMono-Regular, Menlo, monospace; font-variant-numeric: tabular-nums; white-space: pre; }
+    textarea { flex: 1; width: 100%; background: #070d18; color: #e2e8f0; border: none; padding: 10px 12px; font: 11px/1.44 ui-monospace, SFMono-Regular, Menlo, monospace; resize: none; outline: none; overflow: auto; tab-size: 4; white-space: pre; }
     pre.wgsl-code-view { flex: 1; width: 100%; background: #070d18; color: #cbd5e1; border: none; padding: 8px 0; font: 11px/1.46 ui-monospace, SFMono-Regular, Menlo, monospace; overflow: auto; tab-size: 4; white-space: pre; user-select: text; }
     .cl { display: block; min-height: 1.46em; padding: 0 12px 0 9px; border-left: 3px solid transparent; }
     .cl.opt-licm { border-left-color: #34d399; background: rgba(52, 211, 153, 0.09); }
@@ -66,6 +68,11 @@
     .diag-box { border-top: 1px solid var(--border); padding: 8px 11px; background: #0a1220; font: 11px/1.4 ui-monospace, Menlo, monospace; max-height: 115px; overflow-y: auto; }
     .diag-ok { color: var(--ok); }
     .diag-err { color: var(--err); }
+    .diag-warn { color: var(--amber); }
+    .diag-item.diag-jump { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; width: 100%; text-align: left; background: transparent; border: 1px solid transparent; border-radius: 4px; padding: 2px 5px; margin: 1px -5px; font: inherit; cursor: pointer; }
+    .diag-item.diag-jump:hover { background: rgba(248, 113, 113, 0.14); border-color: rgba(248, 113, 113, 0.42); }
+    .diag-item.diag-jump.diag-warn:hover { background: rgba(251, 191, 36, 0.14); border-color: rgba(251, 191, 36, 0.42); }
+    .diag-jump-hint { flex-shrink: 0; font-size: 9.5px; opacity: 0.78; padding: 0 4px; border-radius: 3px; background: rgba(255,255,255,0.06); }
     .opt-bar { border-top: 1px solid var(--border); padding: 7px 8px; background: #0c1424; display: grid; grid-template-columns: repeat(5, 1fr); gap: 5px; font-size: 10px; }
     .opt-stat { background: #121c2e; border: 1px solid var(--border); border-radius: 6px; padding: 5px 6px; min-width: 0; }
     .opt-k { color: var(--muted); font-size: 8.5px; text-transform: uppercase; letter-spacing: 0.35px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -73,7 +80,12 @@
     .gpu-profile-bar { border-top: 1px solid var(--border); padding: 5px 8px; background: #0a1220; display: flex; align-items: center; justify-content: space-between; gap: 6px; font-variant-numeric: tabular-nums; }
     .gpu-profile-bar .pill { font-size: 9.5px; padding: 2px 7px; overflow: hidden; text-overflow: ellipsis; }
     main { position: relative; background: #060a12; overflow: hidden; display: flex; flex-direction: column; }
-    #viewport { width: 100%; height: 100%; display: block; }
+    #viewport { width: 100%; height: 100%; display: block; cursor: grab; }
+    #viewport.dragging { cursor: grabbing; }
+    .canvas-bar { position: absolute; left: 12px; top: 12px; z-index: 5; display: flex; align-items: center; gap: 5px; padding: 5px 8px; border-radius: 7px; background: rgba(10,16,28,0.88); border: 1px solid var(--border); backdrop-filter: blur(8px); }
+    .canvas-bar .tab-btn { padding: 4px 8px; font-size: 10px; font-variant-numeric: tabular-nums; }
+    .canvas-bar .tab-btn.paused { background: rgba(251,191,36,0.20); border-color: rgba(251,191,36,0.65); color: #fde68a; }
+    .canvas-bar .tab-btn.scaled { background: rgba(56,189,248,0.22); border-color: #38bdf8; color: #e0f2fe; }
     .bench-card { position: absolute; right: 12px; top: 12px; width: 364px; padding: 10px 12px; border-radius: 8px; background: rgba(10,16,28,0.93); border: 1px solid var(--border); font-size: 11px; backdrop-filter: blur(8px); }
     .bench-mode-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-top: 7px; }
     .bench-mode-group { display: flex; gap: 4px; }
@@ -105,8 +117,10 @@
           <option value="6">07 · Procedural Texture2D + Sampler PBR Studio</option>
           <option value="7">08 · Shared-Memory @workgroup 65K Reduction</option>
         </select>
-        <button class="primary" id="btn-dl-wgsl">.WGSL</button>
-        <button id="btn-dl-mojo">.MOJO</button>
+        <button class="primary" id="btn-dl-wgsl" title="Download compiled WGSL shader">.WGSL</button>
+        <button id="btn-dl-json" title="Download WebGPU BindGroupLayout &amp; std140/std430 JSON">.JSON</button>
+        <button id="btn-dl-spv" title="Download SPIR-V 1.5 binary module (.spv)">.SPV</button>
+        <button id="btn-dl-mojo" title="Download Pure Mojo 1.3 shader source">.MOJO</button>
       </div>
     </header>
 
@@ -115,7 +129,10 @@
         <span class="pane-title">Pure Mojo 1.3 Shader Source</span>
         <span id="mojo-stats" style="font-size:10px;color:#fb923c;font-weight:700;">— lines</span>
       </div>
-      <textarea id="mojo-editor" spellcheck="false"></textarea>
+      <div class="editor-wrap">
+        <div id="editor-gutter" class="editor-gutter" aria-hidden="true"></div>
+        <textarea id="mojo-editor" spellcheck="false" wrap="off"></textarea>
+      </div>
       <div class="diag-box" id="diag-box">Initializing Mojo → WGSL optimizing compiler...</div>
     </section>
 
@@ -153,6 +170,11 @@
 
     <main>
       <canvas id="viewport"></canvas>
+      <div class="canvas-bar">
+        <button class="tab-btn" id="btn-play-pause" title="Pause / Play simulation (Space)">⏸ Pause</button>
+        <button class="tab-btn" id="btn-speed" title="Cycle simulation speed (1× → 2× → 0.5×)">1×</button>
+        <button class="tab-btn" id="btn-res-scale" title="Toggle canvas resolution scale (1× ↔ 0.5×)">Res 1×</button>
+      </div>
       <div class="bench-card">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
           <span style="font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:0.6px;color:var(--muted);">3-Way Interleaved GPU Benchmark</span>

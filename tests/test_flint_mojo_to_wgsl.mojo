@@ -29,6 +29,13 @@ Tests:
       read/read_write + `workgroupBarrier`), static GPU register pressure (`est_vgprs`),
       shared memory bytes (`workgroup_bytes`), theoretical occupancy (`est_occupancy_pct`),
       and feature flags (`uses_texture_sampler`, `uses_workgroup_mem`).
+  14. Round 10 Stress: Nested `for` loops (outer LICM invariant + inner loop-dependent var +
+      shadowed/mutated outer accumulator + pointer-taken `&counters[0u]` atomic) at `-O3`.
+  15. Round 10 Parity Matrix: Full 4-preset (`raymarch`, `compute`, `texture_pbr`,
+      `workgroup_reduce`) `-O0` vs `-O3` WGSL + SPIR-V 1.5 image/sampler & workgroup parity
+      matrix with `.spv` magic readback verification.
+  16. Round 10 Safety Corpus: Negative safety gate (`List[`, `Dict[`, `UnsafePointer`,
+      direct recursion, non-uniform `workgroup_barrier()`) and empty/comment-only edge resilience.
 """
 
 from std.testing import assert_equal, assert_true
@@ -911,6 +918,254 @@ def cs_heavy(lid: UVec3 @builtin(local_invocation_id)):
     )
 
 
+def test_14_nested_loops_shadowing_and_ssa_safety() raises:
+    var src = String(
+"""struct LoopUniforms:
+    time: Float32
+    scale: Float32
+    pad0: Float32
+    pad1: Float32
+
+@uniform(0, 0)
+var u: LoopUniforms
+
+@storage(0, 1, read_write)
+var counters: Array[AtomicU32]
+
+@storage(0, 2, read_write)
+var out_buf: Array[Float32]
+
+@compute(64, 1, 1)
+def cs_main(gid: UVec3 @builtin(global_invocation_id)):
+    var acc: Float32 = 0.0
+    var outer_acc: Float32 = 1.0
+    for i in range(4):
+        var inv_wave = sin(u.time) * u.scale
+        var outer_step = Float32(i) * inv_wave
+        for j in range(4):
+            var inner_dep = cos(Float32(j) + outer_step) * u.scale
+            var local_acc: Float32 = inner_dep + 0.5
+            local_acc += Float32(i) * 0.25
+            acc += local_acc
+        if i > 1:
+            var acc: Float32 = outer_step * 2.0
+            outer_acc += acc
+        outer_acc += outer_step
+    var prev = atomic_add(&counters[0u], 1u)
+    out_buf[gid.x] = acc + outer_acc + Float32(prev)
+"""
+    )
+    var r = compile_mojo_shader_to_wgsl(src, 3)
+    assert_true(r.ok)
+    assert_equal(len(r.errors), 0)
+
+    # Outer loop invariant must hoist before outer `for` loop
+    assert_true(r.licm_hoisted >= 1)
+    assert_true("[Flint -O3 LICM hoisted]" in r.wgsl)
+    var pos_outer_for = r.wgsl.find("for (var i: i32 = 0i; i < 4i; i++)").or_else(-1)
+    var pos_inner_for = r.wgsl.find("for (var j: i32 = 0i; j < 4i; j++)").or_else(-1)
+    var pos_inv_wave = r.wgsl.find("inv_wave").or_else(-1)
+    var pos_inner_dep = r.wgsl.find("inner_dep").or_else(-1)
+    assert_true(pos_outer_for >= 0)
+    assert_true(pos_inner_for > pos_outer_for)
+    assert_true(pos_inv_wave >= 0 and pos_inv_wave < pos_outer_for)
+
+    # Inner loop-dependent var MUST remain inside the inner loop (never illegally hoisted!)
+    assert_true(pos_inner_dep > pos_inner_for)
+    assert_true("inner_dep = cos(" in r.wgsl)
+
+    # Mutated/shadowed accumulators MUST remain `var` (never falsely promoted to `let`)
+    assert_true("var acc: f32 = 0.0;" in r.wgsl)
+    assert_true("var outer_acc: f32 = 1.0;" in r.wgsl)
+    assert_true("var local_acc: f32 =" in r.wgsl)
+    assert_true(not ("let acc" in r.wgsl))
+    assert_true(not ("let outer_acc" in r.wgsl))
+    assert_true(not ("let local_acc" in r.wgsl))
+
+    # Pointer-taken atomic stays valid WGSL
+    assert_true("atomicAdd(&counters[0u], 1u)" in r.wgsl)
+    assert_true("var<storage, read_write> counters: array<atomic<u32>>;" in r.wgsl)
+    print(
+        "[PASS] Test 14 Nested Loops + Shadowing + SSA Safety | licm=", r.licm_hoisted,
+        "outer_for=", pos_outer_for, "inner_for=", pos_inner_for,
+        "inner_dep=", pos_inner_dep,
+    )
+
+
+def test_15_full_4_preset_cross_target_wgsl_spirv_matrix() raises:
+    var names = List[String]()
+    names.append("raymarch")
+    names.append("compute")
+    names.append("texture_pbr")
+    names.append("workgroup_reduce")
+
+    var srcs = List[String]()
+    srcs.append(sample_mojo_pbr_raymarch_shader())
+    srcs.append(sample_mojo_compute_particle_shader())
+    srcs.append(sample_mojo_texture_pbr_shader())
+    srcs.append(sample_mojo_workgroup_reduce_shader())
+
+    var spv_path = String("/tmp/flint_test15.spv")
+    var total_spv_words = 0
+
+    for i in range(4):
+        var name = names[i]
+        var src = srcs[i]
+        var r0 = compile_mojo_shader_to_wgsl(src, 0)
+        var r3 = compile_mojo_shader_to_wgsl(src, 3)
+
+        assert_true(r0.ok)
+        assert_true(r3.ok)
+        assert_equal(len(r3.errors), 0)
+        assert_true(r3.est_alu_opt <= r0.est_alu_opt)
+        assert_true(r3.est_alu_opt <= r0.est_alu_unopt)
+
+        var p = verify_wgsl_spirv_cross_target_parity(
+            r3.entry_points,
+            r3.uniforms_emitted,
+            r3.ok,
+            r3.primary_uniform_bytes,
+            r3.uses_texture_sampler,
+            r3.uses_workgroup_mem,
+        )
+        assert_true(p.spirv_ok)
+        assert_true(p.spirv_valid)
+        assert_true(p.parity_ok)
+        assert_true(len(p.primary_spirv_words) >= 5)
+        total_spv_words += p.spirv_words
+
+        # Write & readback `.spv` binary verifying exact little-endian SPIR-V magic (0x07230203)
+        assert_true(write_spirv_binary_file(spv_path, p.primary_spirv_words))
+        var spv_raw = read_bytes(spv_path)
+        assert_equal(len(spv_raw), 4 * len(p.primary_spirv_words))
+        assert_equal(spv_raw[0], UInt8(0x03))
+        assert_equal(spv_raw[1], UInt8(0x02))
+        assert_equal(spv_raw[2], UInt8(0x23))
+        assert_equal(spv_raw[3], UInt8(0x07))
+
+        if name == "texture_pbr":
+            assert_true(r3.uses_texture_sampler)
+            assert_true(p.spirv_has_image_sampler)
+            assert_true(not p.spirv_has_workgroup_mem)
+        elif name == "workgroup_reduce":
+            assert_true(r3.uses_workgroup_mem)
+            assert_true(p.spirv_has_workgroup_mem)
+            assert_true(not p.spirv_has_image_sampler)
+        else:
+            assert_true(not p.spirv_has_image_sampler)
+            assert_true(not p.spirv_has_workgroup_mem)
+
+    print(
+        "[PASS] Test 15 Full 4-Preset Cross-Target WGSL+SPIR-V Matrix | presets=4 total_spv_words=",
+        total_spv_words,
+        "tex_pbr_img_samp=True wg_reduce_smem=True spv_magic=0x07230203",
+    )
+
+
+def test_16_negative_safety_corpus_and_edge_resilience() raises:
+    # (a1) Heap List[ rejected
+    var bad_list = String(
+"""@fragment
+def fs_main(uv: Vec2 @location(0)) -> Vec4 @location(0):
+    var vals = List[Float32]()
+    return Vec4(uv.x, uv.y, 0.0, 1.0)
+"""
+    )
+    var r_list = compile_mojo_shader_to_wgsl(bad_list, 3)
+    assert_true(not r_list.ok)
+    assert_true(len(r_list.errors) >= 1)
+    assert_true("host heap container" in r_list.errors[0])
+
+    # (a2) Heap Dict[ rejected
+    var bad_dict = String(
+"""@fragment
+def fs_main(uv: Vec2 @location(0)) -> Vec4 @location(0):
+    var table = Dict[Int, Float32]()
+    return Vec4(uv.x, uv.y, 0.0, 1.0)
+"""
+    )
+    var r_dict = compile_mojo_shader_to_wgsl(bad_dict, 3)
+    assert_true(not r_dict.ok)
+    assert_true(len(r_dict.errors) >= 1)
+    assert_true("host heap container" in r_dict.errors[0])
+
+    # (b) UnsafePointer rejected
+    var bad_ptr = String(
+"""@compute(64, 1, 1)
+def cs_main(gid: UVec3 @builtin(global_invocation_id)):
+    var p = UnsafePointer[Float32]()
+"""
+    )
+    var r_ptr = compile_mojo_shader_to_wgsl(bad_ptr, 3)
+    assert_true(not r_ptr.ok)
+    assert_true(len(r_ptr.errors) >= 1)
+    assert_true("raw pointer" in r_ptr.errors[0])
+
+    # (c) Direct recursion rejected
+    var bad_rec = String(
+"""def fib_gpu(n: Float32) -> Float32:
+    if n <= 1.0:
+        return 1.0
+    return fib_gpu(n - 1.0) + 1.0
+
+@fragment
+def fs_main(uv: Vec2 @location(0)) -> Vec4 @location(0):
+    var v = fib_gpu(uv.x)
+    return Vec4(v, v, v, 1.0)
+"""
+    )
+    var r_rec = compile_mojo_shader_to_wgsl(bad_rec, 3)
+    assert_true(not r_rec.ok)
+    var saw_rec = False
+    for ei in range(len(r_rec.errors)):
+        if "recursion" in r_rec.errors[ei]:
+            saw_rec = True
+            break
+    assert_true(saw_rec)
+
+    # (d) Non-uniform workgroup_barrier() inside non-uniform branch rejected
+    var bad_barrier = String(
+"""@storage(0, 0, read_write)
+var data: Array[Float32]
+
+@workgroup
+var shared_buf: Array[Float32, 64]
+
+@compute(64, 1, 1)
+def cs_main(
+    gid: UVec3 @builtin(global_invocation_id),
+    lid: UVec3 @builtin(local_invocation_id),
+):
+    shared_buf[lid.x] = data[gid.x]
+    if lid.x < 32u:
+        workgroup_barrier()
+    data[gid.x] = shared_buf[lid.x]
+"""
+    )
+    var r_bar = compile_mojo_shader_to_wgsl(bad_barrier, 3)
+    assert_true(not r_bar.ok)
+    var saw_unif = False
+    for ei in range(len(r_bar.errors)):
+        if "uniformity" in r_bar.errors[ei]:
+            saw_unif = True
+            break
+    assert_true(saw_unif)
+
+    # (e) Empty & comment-only source handled gracefully without crashing
+    var r_empty = compile_mojo_shader_to_wgsl(String(""), 3)
+    assert_true(not r_empty.ok)
+    assert_equal(len(r_empty.entry_points), 0)
+
+    var comment_only = String("# Flint GPU shader placeholder\n# No entry points declared\n   \n")
+    var r_comment = compile_mojo_shader_to_wgsl(comment_only, 3)
+    assert_true(not r_comment.ok)
+    assert_equal(len(r_comment.entry_points), 0)
+
+    print(
+        "[PASS] Test 16 Negative Safety Corpus + Edge Resilience | list=blocked dict=blocked ptr=blocked rec=blocked barrier=blocked empty+comment=graceful"
+    )
+
+
 def main() raises:
     print("=== Flint Pure-Mojo -> WGSL Optimizing Shader Compiler Verification ===")
     test_1_mojo_pbr_raymarch_o0_vs_o3()
@@ -926,4 +1181,7 @@ def main() raises:
     test_11_uniform_bytes_propagation_and_spirv_emit()
     test_12_fast_math_comptime_branches_dead_stores_and_texture_pbr()
     test_13_workgroup_reduce_and_gpu_occupancy_profile()
-    print("=== ALL 13 PURE-MOJO -> WGSL & SPIR-V PARITY TESTS PASSED (ZERO WARNINGS) ===")
+    test_14_nested_loops_shadowing_and_ssa_safety()
+    test_15_full_4_preset_cross_target_wgsl_spirv_matrix()
+    test_16_negative_safety_corpus_and_edge_resilience()
+    print("=== ALL 16 PURE-MOJO -> WGSL & SPIR-V PARITY TESTS PASSED (ZERO WARNINGS) ===")
