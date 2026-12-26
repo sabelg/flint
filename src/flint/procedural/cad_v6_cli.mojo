@@ -2517,13 +2517,10 @@ def _cmd_mojo_wgsl(extra_arg: String = "") -> String:
         src = sample_mojo_compute_particle_shader()
         preset = String("compute")
     elif extra_arg.byte_length() > 0:
-        var rb = read_bytes(extra_arg)
-        if not rb[0]:
+        var raw = read_bytes(extra_arg)
+        if len(raw) == 0:
             return '{"command": "mojo-wgsl", "source": ' + json_quote(extra_arg) + ', "error": "file_read_failed", "errors": 1, "ok": false}'
-        var s = String("")
-        for i in range(len(rb[1])):
-            s += chr(Int(rb[1][i]))
-        src = s
+        src = String(unsafe_from_utf8=raw)
         preset = extra_arg
 
     var r = compile_mojo_shader_to_wgsl(src, 3)

@@ -30,12 +30,17 @@ def test_1_mojo_pbr_raymarch_o0_vs_o3() raises:
     assert_equal(r3.uniforms_emitted, 1)
     assert_equal(len(r3.entry_points), 2)
 
-    # Verify -O3 optimizations fired cleanly
+    # Verify -O3 optimizations fired cleanly (LICM + CSE + 4-tap tetrahedral normal + pruning + DCE + SSA let)
     assert_true(r3.licm_hoisted >= 2)
-    assert_equal(r3.dead_branches_pruned, 1)
-    assert_true(r3.strength_reductions >= 2)
+    assert_true(r3.dead_branches_pruned >= 3)  # 1 comptime branch + 2 dead `steps_used` stores eliminated!
+    assert_true(r3.strength_reductions >= 10)  # inverseSqrt + pow2 + CSE + SSA `var -> let` promotions!
+    assert_equal(r3.tet_normals_rewritten, 1)
     assert_true("inverseSqrt(" in r3.wgsl)
+    assert_true("let orbit_pos =" in r3.wgsl)
+    assert_true(not ("steps_used" in r3.wgsl))
     assert_true("[Flint -O3 LICM hoisted]" in r3.wgsl)
+    assert_true("[Flint -O3 CSE reused hoisted]" in r3.wgsl)
+    assert_true("[Flint -O3 6-tap -> 4-tap tetrahedral SDF normal" in r3.wgsl)
     assert_true("[Flint -O3 pruned dead comptime branch" in r3.wgsl)
     assert_true("if (ENABLE_DEBUG_HEATMAP)" in r0.wgsl)
     assert_true(not ("if (ENABLE_DEBUG_HEATMAP)" in r3.wgsl))
@@ -43,7 +48,8 @@ def test_1_mojo_pbr_raymarch_o0_vs_o3() raises:
     assert_true(r3.est_alu_savings_pct > 40.0)
     print(
         "[PASS] Test 1 Mojo -> WGSL -O0 vs -O3 | LICM=", r3.licm_hoisted,
-        "pruned=", r3.dead_branches_pruned, "strength=", r3.strength_reductions,
+        "pruned=", r3.dead_branches_pruned, "strength+cse=", r3.strength_reductions,
+        "tet_normal=", r3.tet_normals_rewritten,
         "| ALU:", r0.est_alu_unopt, "->", r3.est_alu_opt, "(saved", r3.est_alu_savings_pct, "%)",
     )
 

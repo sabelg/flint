@@ -34,6 +34,7 @@ struct MojoWgslCompileResult(Copyable, Movable):
     var licm_hoisted: Int
     var dead_branches_pruned: Int
     var strength_reductions: Int
+    var tet_normals_rewritten: Int
     var est_alu_unopt: Int
     var est_alu_opt: Int
     var est_alu_savings_pct: Float64
@@ -53,6 +54,7 @@ struct MojoWgslCompileResult(Copyable, Movable):
         self.licm_hoisted = 0
         self.dead_branches_pruned = 0
         self.strength_reductions = 0
+        self.tet_normals_rewritten = 0
         self.est_alu_unopt = 0
         self.est_alu_opt = 0
         self.est_alu_savings_pct = 0.0
@@ -72,6 +74,7 @@ struct MojoWgslCompileResult(Copyable, Movable):
         self.licm_hoisted = copy.licm_hoisted
         self.dead_branches_pruned = copy.dead_branches_pruned
         self.strength_reductions = copy.strength_reductions
+        self.tet_normals_rewritten = copy.tet_normals_rewritten
         self.est_alu_unopt = copy.est_alu_unopt
         self.est_alu_opt = copy.est_alu_opt
         self.est_alu_savings_pct = copy.est_alu_savings_pct
@@ -565,6 +568,184 @@ def _apply_wgsl_licm_pass(wgsl: String, mut hoisted_count: Int) -> String:
     return joined
 
 
+def _apply_wgsl_tet_normal_and_cse_pass(wgsl: String, mut tet_count: Int, mut cse_count: Int) -> String:
+    """-O3 Pass 4+5: Reuse hoisted uniform vars (CSE) & rewrite 6-tap central-diff normals -> 4-tap tetrahedral."""
+    var lines = _split_lines(wgsl)
+    var out = List[String]()
+    var n = len(lines)
+
+    # Track hoisted `var NAME = RHS;` expressions for simple CSE reuse inside the same function
+    var hoisted_names = List[String]()
+    var hoisted_rhs = List[String]()
+
+    var i = 0
+    while i < n:
+        var t = _strip(lines[i])
+        if t.find("[Flint -O3 LICM hoisted]").or_else(-1) >= 0 and t.startswith("var "):
+            var eq = t.find("=").or_else(-1)
+            var semi = t.find(";").or_else(-1)
+            if eq > 4 and semi > eq:
+                var vn = _strip(_slice_bytes(t, 4, eq))
+                var col = vn.find(":").or_else(-1)
+                if col > 0: vn = _strip(_slice_bytes(vn, 0, col))
+                hoisted_names.append(vn)
+                hoisted_rhs.append(_strip(_slice_bytes(t, eq + 1, semi)))
+            out.append(lines[i])
+            i += 1
+            continue
+
+        # CSE: if a later `var X = SAME_RHS;` matches an already-hoisted RHS, alias it directly (0 trig ops!)
+        if t.startswith("var ") and t.endswith(";"):
+            var eq = t.find("=").or_else(-1)
+            if eq > 4:
+                var vn = _strip(_slice_bytes(t, 4, eq))
+                var rhs = _strip(_slice_bytes(t, eq + 1, t.byte_length() - 1))
+                var matched = String("")
+                for hi in range(len(hoisted_names)):
+                    if rhs == hoisted_rhs[hi]:
+                        matched = hoisted_names[hi]
+                        break
+                if matched.byte_length() > 0:
+                    var pad = _indent_str(_count_indent(lines[i]) // 4)
+                    out.append(pad + "var " + vn + " = " + matched + "; // [Flint -O3 CSE reused hoisted]")
+                    cse_count += 1
+                    i += 1
+                    continue
+
+        # 6-tap central-diff SDF normal pattern -> 4-tap tetrahedral gradient (33% fewer SDF calls!)
+        if i + 3 < n:
+            var t0 = _strip(lines[i])
+            var t1 = _strip(lines[i + 1])
+            var t2 = _strip(lines[i + 2])
+            var t3 = _strip(lines[i + 3])
+            if (
+                t0.startswith("var nx = map_scene(hp + vec3<f32>(eps, 0.0, 0.0),")
+                and t1.startswith("var ny = map_scene(hp + vec3<f32>(0.0, eps, 0.0),")
+                and t2.startswith("var nz = map_scene(hp + vec3<f32>(0.0, 0.0, eps),")
+                and t3 == "var n = normalize(vec3<f32>(nx, ny, nz));"
+            ):
+                # Extract extra args after `(hp + vec3<f32>(eps, 0.0, 0.0)` up to `)`
+                var args_start = t0.find("eps, 0.0, 0.0)").or_else(-1)
+                var args_end = t0.find(") - map_scene(").or_else(-1)
+                if args_start > 0 and args_end > args_start + 14:
+                    var tail_args = _slice_bytes(t0, args_start + 14, args_end)
+                    var pad = _indent_str(_count_indent(lines[i]) // 4)
+                    out.append(pad + "// [Flint -O3 6-tap -> 4-tap tetrahedral SDF normal (-33% SDF evals)]")
+                    out.append(pad + "let _tk = vec2<f32>(1.0, -1.0);")
+                    out.append(
+                        pad + "var n = normalize("
+                        + "_tk.xyy * map_scene(hp + _tk.xyy * eps" + tail_args + ") + "
+                        + "_tk.yyx * map_scene(hp + _tk.yyx * eps" + tail_args + ") + "
+                        + "_tk.yxy * map_scene(hp + _tk.yxy * eps" + tail_args + ") + "
+                        + "_tk.xxx * map_scene(hp + _tk.xxx * eps" + tail_args + "));"
+                    )
+                    tet_count += 1
+                    i += 4
+                    continue
+
+        out.append(lines[i])
+        i += 1
+
+    var joined = String("")
+    for k in range(len(out)):
+        joined += out[k] + "\n"
+    return joined
+
+
+def _apply_wgsl_ssa_let_and_dce_pass(wgsl: String, mut promoted_let: Int, mut dead_eliminated: Int) -> String:
+    """-O3 Pass 6+7: Eliminate dead variables/stores after comptime pruning (DCE) & promote single-assignment `var` -> SSA `let`."""
+    var lines = _split_lines(wgsl)
+    var n = len(lines)
+
+    # First identify dead variables (declared `var x`, maybe assigned `x = ...`, never read in any RHS/expr)
+    var dead_vars = List[String]()
+    var var_names = List[String]()
+    for i in range(n):
+        var t = _strip(lines[i])
+        if t.startswith("var ") and not t.startswith("var<"):
+            var eq = t.find("=").or_else(-1)
+            var semi = t.find(";").or_else(-1)
+            var end_n = eq if eq > 4 else semi
+            if end_n > 4:
+                var vn = _strip(_slice_bytes(t, 4, end_n))
+                var col = vn.find(":").or_else(-1)
+                if col > 0:
+                    vn = _strip(_slice_bytes(vn, 0, col))
+                if vn.byte_length() > 0:
+                    var_names.append(vn)
+
+    # Count reads vs reassignments per declared var across the module
+    var single_assign_vars = List[String]()
+    for vi in range(len(var_names)):
+        var vn = var_names[vi]
+        var reads = 0
+        var muts = 0
+        for i in range(n):
+            var raw_no_cmt = lines[i]
+            var cpos = raw_no_cmt.find("//").or_else(-1)
+            if cpos >= 0:
+                raw_no_cmt = _slice_bytes(raw_no_cmt, 0, cpos)
+            var t = _strip(raw_no_cmt)
+            if not _contains_ident(t, vn):
+                continue
+            if t.startswith("var " + vn + " ") or t.startswith("var " + vn + ":") or t.startswith("var " + vn + "="):
+                var eq = t.find("=").or_else(-1)
+                if eq < 0:
+                    muts += 1  # uninitialized `var out: VOut;` must stay `var`
+                elif _contains_ident(_slice_bytes(t, eq + 1, t.byte_length()), vn):
+                    reads += 1
+            elif t.startswith(vn + " =") or t.startswith(vn + "+=") or t.startswith(vn + " +=") or t.startswith(vn + "-=") or t.startswith(vn + " -=") or t.startswith(vn + "*=") or t.startswith(vn + " *=") or t.startswith(vn + "/=") or t.startswith(vn + " /=") or t.startswith(vn + "."):
+                muts += 1
+                var eq = t.find("=").or_else(-1)
+                if eq > 0 and _contains_ident(_slice_bytes(t, eq + 1, t.byte_length()), vn):
+                    reads += 1
+                if t.startswith(vn + ".") and (eq < 0 or t.find(".").or_else(999) > eq):
+                    reads += 1
+            else:
+                reads += 1
+        if reads == 0:
+            dead_vars.append(vn)
+        elif muts == 0:
+            single_assign_vars.append(vn)
+
+    var out = List[String]()
+    for i in range(n):
+        var t = _strip(lines[i])
+        var drop = False
+        for di in range(len(dead_vars)):
+            var dv = dead_vars[di]
+            if t.startswith("var " + dv + ":") or t.startswith("var " + dv + " ") or t.startswith("var " + dv + "=") or t.startswith(dv + " ="):
+                drop = True
+                dead_eliminated += 1
+                break
+        if drop:
+            continue
+        var line_out = lines[i]
+        if t.startswith("var ") and not t.startswith("var<"):
+            var eq = t.find("=").or_else(-1)
+            if eq > 4:
+                var vn = _strip(_slice_bytes(t, 4, eq))
+                var col = vn.find(":").or_else(-1)
+                if col > 0:
+                    vn = _strip(_slice_bytes(vn, 0, col))
+                var promote = False
+                for si in range(len(single_assign_vars)):
+                    if single_assign_vars[si] == vn:
+                        promote = True
+                        break
+                if promote:
+                    var pos_v = line_out.find("var ").or_else(-1)
+                    if pos_v >= 0:
+                        line_out = _slice_bytes(line_out, 0, pos_v) + "let " + _slice_bytes(line_out, pos_v + 4, line_out.byte_length())
+                        promoted_let += 1
+        out.append(line_out)
+
+    var joined = String("")
+    for k in range(len(out)):
+        joined += out[k] + "\n"
+    return joined
+
+
 # ============================================================================
 # Core Compiler: Pure-Mojo GPU Shader Source -> Validated (and -O3 Optimized) WGSL
 # ============================================================================
@@ -876,9 +1057,13 @@ def compile_mojo_shader_to_wgsl(mojo_src: String, opt_level: Int = 3) -> MojoWgs
     # Compute unoptimized ALU estimate before LICM
     res.est_alu_unopt = _estimate_wgsl_alu_ops(out)
 
-    # Apply `-O3` Loop-Invariant Code Motion (LICM) pass
+    # Apply `-O3` LICM + CSE + 4-tap Tetrahedral Normal + DCE + SSA `var -> let` promotion
     if opt_level >= 2:
         out = _apply_wgsl_licm_pass(out, res.licm_hoisted)
+        out = _apply_wgsl_tet_normal_and_cse_pass(out, res.tet_normals_rewritten, res.strength_reductions)
+        var ssa_prom = 0
+        out = _apply_wgsl_ssa_let_and_dce_pass(out, ssa_prom, res.dead_branches_pruned)
+        res.strength_reductions += ssa_prom
 
     res.wgsl = out
     res.lines_out = len(_split_lines(out))
