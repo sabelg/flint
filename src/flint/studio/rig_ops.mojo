@@ -134,13 +134,13 @@ def mirror_side_name(name: String) -> String:
         ("LEFT", "RIGHT"), ("RIGHT", "LEFT"),
     ]
     for p in pairs:
-        if name.find(p[0]) >= 0:
+        if name.find(p[0]).or_else(-1) >= 0:
             return name.replace(p[0], p[1])
     var suffixes = [("_L", "_R"), ("_R", "_L"), (".L", ".R"), (".R", ".L"), ("_l", "_r"), ("_r", "_l"), (".l", ".r"), (".r", ".l")]
     for s in suffixes:
         if name.endswith(s[0]):
             return String(name[byte = 0 : name.byte_length() - 2]) + s[1]
-        var mid = name.find(s[0] + "_")
+        var mid = name.find(s[0] + "_").or_else(-1)
         if mid >= 0:
             return name.replace(s[0] + "_", s[1] + "_")
     var prefixes = [("L_", "R_"), ("R_", "L_"), ("l_", "r_"), ("r_", "l_")]
@@ -151,7 +151,7 @@ def mirror_side_name(name: String) -> String:
 
 
 def _short_name(name: String) -> String:
-    var c = name.find(":")
+    var c = name.find(":").or_else(-1)
     if c >= 0:
         return String(name[byte = c + 1 : name.byte_length()])
     return name
@@ -246,13 +246,13 @@ def rig_skeleton(mut model: NativeModel) -> RigSkeleton:
         var p = -1
         if n >= 0 and n < len(model.nodes):
             var cur = model.parents[n]
-            var guard = 0
-            while cur >= 0 and guard < 512:
+            var iteration_guard = 0
+            while cur >= 0 and iteration_guard < 512:
                 if sk.node_to_joint[cur] >= 0:
                     p = sk.node_to_joint[cur]
                     break
                 cur = model.parents[cur]
-                guard += 1
+                iteration_guard += 1
         sk.parents.append(p)
     return sk^
 
@@ -1861,7 +1861,8 @@ def render_preview(
         var img = render_rig_frame(model, cam, size, show_skeleton, heat_joint)
         var idx = String(i)
         while idx.byte_length() < 3:
-            idx = "0" + idx
+            var updated_idx = "0" + idx
+            idx = updated_idx^
         var path = out_dir + "/" + prefix + "_" + idx + ".png"
         if not write_png(path, img, size, size, False):
             raise Error("cannot write " + path)

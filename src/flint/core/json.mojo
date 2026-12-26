@@ -113,7 +113,7 @@ struct JsonDocument(Copyable, Movable):
                 acc = acc * UInt64(10) + d
             if neg:
                 if acc == (UInt64(1) << 63):
-                    return Int64.MIN
+                    return Int64.min
                 return -Int64(acc)
             return Int64(acc)
         var num = self.nodes[node].number

@@ -834,11 +834,11 @@ def _evaluate_portal_diffraction_graph(
         if goal_clear[u] and hops[u] >= 2:
             var rev = List[Int](capacity=hops[u])
             var cur = u
-            var guard = 0
-            while cur >= 0 and guard <= hop_limit:
+            var iteration_guard = 0
+            while cur >= 0 and iteration_guard <= hop_limit:
                 rev.append(cur)
                 cur = parent[cur]
-                guard += 1
+                iteration_guard += 1
             var chain = List[Int](capacity=len(rev))
             for k in range(len(rev) - 1, -1, -1):
                 chain.append(rev[k])

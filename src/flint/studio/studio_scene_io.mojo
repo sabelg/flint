@@ -618,7 +618,7 @@ def _write_filter_canon(mut out: BlobWriter, f: CollisionFilter):
 
 
 def _studio_pod_read_u8(base_ptr: Int, offset: Int) -> UInt8:
-    return Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=base_ptr + offset)[unsafe_offset=0]
+    return Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=base_ptr + offset)[unsafe_offset=0]
 
 
 def _studio_pod_write_u8(base_ptr: Int, offset: Int, val: UInt8):
@@ -626,7 +626,7 @@ def _studio_pod_write_u8(base_ptr: Int, offset: Int, val: UInt8):
 
 
 def _studio_pod_read_u32(base_ptr: Int, offset: Int) -> UInt32:
-    var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=base_ptr + offset)
+    var p = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=base_ptr + offset)
     return (
         UInt32(p[unsafe_offset=0])
         | (UInt32(p[unsafe_offset=1]) << 8)

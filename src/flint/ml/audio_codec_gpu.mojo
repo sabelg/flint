@@ -68,8 +68,8 @@ def _gather_gemm_kernel(a: FP, b: FP, c: FP, bias: FP, idx: FP, rmap: FP, m: Int
     Block b covers tile b % tiles and K range [s * kslice, (s + 1) * kslice) with s = b / tiles.
     mode 0 / 2: write c[row(r), col] = acc + bias with row(r) = r / rmap[r];
     mode 1: write the split-K partial c[s, r, col] = acc (see `_splitk_reduce_kernel`)."""
-    var As = stack_allocation[_BK * _BM, Float32, address_space=AddressSpace.SHARED]()
-    var Bs = stack_allocation[_BK * _BN, Float32, address_space=AddressSpace.SHARED]()
+    var As = stack_allocation[_BK * _BM, Float32, address_space=AddressSpace.shared]()
+    var Bs = stack_allocation[_BK * _BN, Float32, address_space=AddressSpace.shared]()
     var t = Int(thread_idx.x)
     var tx = t % 16
     var ty = t // 16
@@ -403,7 +403,7 @@ struct GpuResUnit(Movable):
             self.short[i].reset(gm)
 
     def step(mut self, mut gm: GpuMatmul, x: FP) raises:
-        """x: [t * fin, cin] device rows; the result is `self.b.out`."""
+        """`x`: [t * fin, cin] device rows; the result is `self.b.out`."""
         self.a.load_input(gm, x, True)
         self.a.run(gm)
         self.b.load_input(gm, self.a.out_ptr(gm), True)

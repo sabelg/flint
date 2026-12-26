@@ -99,15 +99,14 @@ def scatter_dit_tokens_to_vae_views_dev(
     out.dtype = DT_F32
 
     if rt.has_gpu() and fg_bf16_ptr != 0 and total_elems > 0:
+        var has_bg = len(bg_tile.f) >= tile_tokens * channels
+        var bg_dev = DeviceActHandle()
+        if has_bg:
+            bg_dev = rt.upload_ptr_f32(bg_tile.fptr(), tile_tokens, channels)
         ref gm = rt.gpu.value()
         var dst_slot = gm.alloc_bytes(total_elems * 4)
         var dst_addr = Int(gm.ptr_bytes(dst_slot))
-        var has_bg = len(bg_tile.f) >= tile_tokens * channels
-        var bg_dev = DeviceActHandle()
-        var bg_addr = dst_addr
-        if has_bg:
-            bg_dev = rt.upload_ptr_f32(bg_tile.fptr(), tile_tokens, channels)
-            bg_addr = rt.device_ptr(bg_dev)
+        var bg_addr = rt.device_ptr(bg_dev) if has_bg else dst_addr
         gm.ctx.enqueue_function[_fill_vae_views_from_bg_gpu_kernel](
             FP(unsafe_from_address=bg_addr),
             FP(unsafe_from_address=dst_addr),
@@ -706,8 +705,8 @@ def ultratex_noise(
         if threads == 0:
             threads = 132 * 2048
             if ctx.target.is_nvidia_gpu():
-                var sms = ctx.get_attribute(DeviceAttribute.MULTIPROCESSOR_COUNT)
-                var resident = ctx.get_attribute(DeviceAttribute.MAX_THREADS_PER_MULTIPROCESSOR)
+                var sms = ctx.device().get_attribute(DeviceAttribute.MULTIPROCESSOR_COUNT)
+                var resident = ctx.device().get_attribute(DeviceAttribute.MAX_THREADS_PER_MULTIPROCESSOR)
                 threads = sms * (resident // 256) * 256
         threads = min(threads, ((count + 255) // 256) * 256)
         var buf = ctx.enqueue_create_buffer[DType.float32](count)

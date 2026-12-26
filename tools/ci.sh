@@ -172,14 +172,20 @@ if [[ "$pr_fast" -eq 1 ]]; then
             _flip_cand="${ROOT}/build/shots/pr_fast_spark.png"
             mkdir -p "${ROOT}/build/shots"
             stamp "Rendering real Lavapipe candidate frame -> ${_flip_cand#${ROOT}/}"
+            _spark_env=(env -u WAYLAND_DISPLAY -u DISPLAY VK_ICD_FILENAMES="$_flip_lvp" VK_DRIVER_FILES="$_flip_lvp" FLINT_HEADLESS=1)
+            _spark_cmd=("${ROOT}/build/flint-spark" --shots --profiler-sample-us 91 205 --out "$_flip_cand")
             if bash "${ROOT}/tools/flint.sh" build spark > "$LOG_DIR/flip_render_build.log" 2>&1 \
-                && env -u WAYLAND_DISPLAY -u DISPLAY VK_ICD_FILENAMES="$_flip_lvp" VK_DRIVER_FILES="$_flip_lvp" FLINT_HEADLESS=1 \
-                    "${ROOT}/build/flint-spark" --shots --profiler-sample-us 91 205 --out "$_flip_cand" > "$LOG_DIR/flip_render.log" 2>&1 \
+                && "${_spark_env[@]}" "${_spark_cmd[@]}" > "$LOG_DIR/flip_render.log" 2>&1 \
                 && [[ -f "$_flip_cand" ]]; then
                 export FLINT_PR_FLIP_CANDIDATE="$_flip_cand"
             else
                 if [[ "${FLINT_STRICT_GOLDEN:-0}" == "1" ]]; then
                     cat "$LOG_DIR/flip_render_build.log" "$LOG_DIR/flip_render.log" 2>/dev/null || true
+                    if [[ -x "${_spark_cmd[0]}" && -f "$LOG_DIR/flip_render.log" ]] && command -v gdb >/dev/null; then
+                        "${_spark_env[@]}" gdb -nx -batch -ex run -ex 'bt 20' --args "${_spark_cmd[@]}" \
+                            > "$LOG_DIR/flip_backtrace.log" 2>&1 || true
+                        tail -n 25 "$LOG_DIR/flip_backtrace.log"
+                    fi
                     stamp "FAIL: Lavapipe candidate render failed with FLINT_STRICT_GOLDEN=1 (refusing WARN+SKIP downgrade)"
                     exit 1
                 fi
@@ -357,6 +363,7 @@ if [[ "$pr_fast" -eq 1 ]]; then
 
     # Restrict suite execution to the impacted tokens when not a full rebuild (including core & studio suites!)
     _full_rb="$(python3 -c 'import json; d=json.load(open("build/ci-logs/ci_plan.json")); print("1" if d.get("full_rebuild") else "0")')"
+    _plan_cad_v6="$(python3 -c 'import json; d=json.load(open("build/ci-logs/ci_plan.json")); print("1" if d.get("run_cad_v6") else "0")')"
     _has_imp_studio="$(python3 -c 'import json; d=json.load(open("build/ci-logs/ci_plan.json")); print("1" if d.get("impacted_studio_suites") else "0")')"
     if [[ "$_full_rb" == "0" ]]; then
         _impact_tokens="$(python3 -c 'import json; d=json.load(open("build/ci-logs/ci_plan.json")); toks=d.get("ci_suite_tokens", []); print(" ".join(toks))')"
@@ -397,6 +404,9 @@ if [[ "$pr_fast" -eq 1 && "${_full_rb:-0}" == "0" ]]; then
             _pr_targets+=("${src}|${out}|${opt}|${label}")
         }
         _enqueue_target "${ROOT}/tests/test_flint_v6_build_dx_ci.mojo" "${ROOT}/build/flint-v6-build-dx-ci-test" "-O3" "v6_build_dx_ci"
+        if [[ "${_plan_cad_v6:-0}" == "1" ]]; then
+            _enqueue_target "${ROOT}/tools/cad_v6_tool.mojo" "${ROOT}/build/flint-cad-v6" "-O3" "cad_v6_cli"
+        fi
         mapfile -t _imp_core < <(python3 -c 'import json; d=json.load(open("build/ci-logs/ci_plan.json")); print("\n".join(d.get("impacted_core_suites", [])))')
         for _c in "${_imp_core[@]}"; do
             [[ -n "$_c" && -f "${ROOT}/tests/${_c}.mojo" ]] || continue
@@ -500,6 +510,44 @@ if [[ "$build_fail" -ne 0 ]]; then
 fi
 stamp "Build OK"
 [[ "$build_only" -eq 1 ]] && { stamp "PASS (build only)"; exit 0; }
+
+# ---------------------------------------------------------------------------
+# 2b. Flint v6 CAD CLI (`build/flint-cad-v6 info`) + CAD MCP (`--self-test`) gate
+# ---------------------------------------------------------------------------
+_run_cad_v6_gate=0
+if [[ "$studio" -ne 2 ]]; then
+    if [[ "$pr_fast" -eq 0 || "${_full_rb:-0}" == "1" || "${_plan_cad_v6:-0}" == "1" ]]; then
+        _run_cad_v6_gate=1
+    fi
+fi
+if [[ "$_run_cad_v6_gate" -eq 1 ]]; then
+    if [[ ! -x "${ROOT}/build/flint-cad-v6" && -f "${ROOT}/tools/cad_v6_tool.mojo" ]]; then
+        stamp "Building build/flint-cad-v6 for CAD v6 CLI smoke check"
+        if ! bash "${ROOT}/tools/flint.sh" compile-one "${ROOT}/tools/cad_v6_tool.mojo" "${ROOT}/build/flint-cad-v6" "-O3" "" > "$LOG_DIR/build_cad_v6_cli.log" 2>&1; then
+            tail -n 40 "$LOG_DIR/build_cad_v6_cli.log" || true
+            stamp "FAIL build build/flint-cad-v6"
+            exit 1
+        fi
+    fi
+    if [[ -x "${ROOT}/build/flint-cad-v6" ]]; then
+        stamp "Smoke-checking Flint v6 Native CAD CLI (build/flint-cad-v6 info)"
+        if ! "${ROOT}/build/flint-cad-v6" info > "$LOG_DIR/cad_v6_info.log" 2>&1 || ! grep -q '"ok": true' "$LOG_DIR/cad_v6_info.log"; then
+            cat "$LOG_DIR/cad_v6_info.log" || true
+            stamp "FAIL build/flint-cad-v6 info smoke check"
+            exit 1
+        fi
+        tail -n 1 "$LOG_DIR/cad_v6_info.log"
+    fi
+    if [[ -f "${ROOT}/tools/flint_cad_mcp.py" ]]; then
+        stamp "Running Flint v6 CAD MCP Server self-test (python3 tools/flint_cad_mcp.py --self-test)"
+        if ! python3 "${ROOT}/tools/flint_cad_mcp.py" --self-test > "$LOG_DIR/cad_v6_mcp.log" 2>&1; then
+            tail -n 40 "$LOG_DIR/cad_v6_mcp.log" || true
+            stamp "FAIL tools/flint_cad_mcp.py --self-test"
+            exit 1
+        fi
+        tail -n 2 "$LOG_DIR/cad_v6_mcp.log"
+    fi
+fi
 
 # ---------------------------------------------------------------------------
 # 3. Run CPU-safe suites in parallel.

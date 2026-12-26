@@ -128,7 +128,7 @@ def _store_u16_le(base: Int, off: Int, val: UInt16):
 
 @always_inline
 def _load_u16_le(base: Int, off: Int) -> UInt16:
-    var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=base + off)
+    var p = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=base + off)
     return UInt16(p[unsafe_offset=0]) | (UInt16(p[unsafe_offset=1]) << 8)
 
 
@@ -141,7 +141,7 @@ def _store_u32_le(base: Int, off: Int, val: UInt32):
 
 @always_inline
 def _load_u32_le(base: Int, off: Int) -> UInt32:
-    return Pointer[UInt32, ImmutAnyOrigin](
+    return Pointer[UInt32, ImmAnyOrigin](
         unsafe_from_address=base + off
     ).unsafe_load[alignment=1]()
 
@@ -333,7 +333,7 @@ struct NetEndpoint(Copyable, ImplicitlyCopyable, Movable, Equatable, Hashable):
     @staticmethod
     def from_sockaddr_for_os(addr_ptr: Int, os_id: Int) -> Self:
         """Decodes a `sockaddr_in6` (or `sockaddr_in`) for `os_id` (`SOCK_OS_*`) from `addr_ptr`."""
-        var p_in = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=addr_ptr)
+        var p_in = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=addr_ptr)
         var family = (
             Int(p_in[unsafe_offset=1]) if os_id == SOCK_OS_MACOS else Int(_load_u16_le(addr_ptr, 0))
         )
@@ -404,7 +404,7 @@ struct DatagramView(Copyable, ImplicitlyCopyable, Movable):
 
     @always_inline
     def byte_at(self, idx: Int) -> UInt8:
-        return Pointer[UInt8, ImmutAnyOrigin](
+        return Pointer[UInt8, ImmAnyOrigin](
             unsafe_from_address=self.data_ptr
         )[unsafe_offset=idx]
 
@@ -484,29 +484,6 @@ struct UdpSocket(NetTransport):
         self.recvmmsg_calls = 0
         self.wsa_lib = 0
         self.wsa_active = False
-
-    def __moveinit__(out self, deinit existing: Self):
-        self.fd = existing.fd
-        self.bound_endpoint = existing.bound_endpoint
-        self.rx_payloads = existing.rx_payloads^
-        self.rx_addrs = existing.rx_addrs^
-        self.rx_iovecs = existing.rx_iovecs^
-        self.rx_mmsgs = existing.rx_mmsgs^
-        self.tx_payloads = existing.tx_payloads^
-        self.tx_addrs = existing.tx_addrs^
-        self.tx_iovecs = existing.tx_iovecs^
-        self.tx_mmsgs = existing.tx_mmsgs^
-        self.tx_queued = existing.tx_queued
-        self.total_sent_packets = existing.total_sent_packets
-        self.total_recv_packets = existing.total_recv_packets
-        self.sendmmsg_calls = existing.sendmmsg_calls
-        self.recvmmsg_calls = existing.recvmmsg_calls
-        self.wsa_lib = existing.wsa_lib
-        self.wsa_active = existing.wsa_active
-        existing.fd = -1
-        existing.tx_queued = 0
-        existing.wsa_lib = 0
-        existing.wsa_active = False
 
     def __deinit__(deinit self):
         self.close()
@@ -686,7 +663,7 @@ struct UdpSocket(NetTransport):
             endpoint.write_sockaddr_in6_for_os(addr_base, SOCK_OS_MACOS)
             var brc = external_call["bind", Int32](
                 Int32(sfd),
-                Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=addr_base),
+                Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=addr_base),
                 UInt32(_SOCKADDR_IN6_LEN),
             )
             if brc != 0:
@@ -752,7 +729,7 @@ struct UdpSocket(NetTransport):
             endpoint.write_sockaddr_in6(addr_base)
             var brc = external_call["bind", Int32](
                 Int32(sfd),
-                Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=addr_base),
+                Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=addr_base),
                 UInt32(_SOCKADDR_IN6_LEN),
             )
             if brc != 0:
@@ -897,7 +874,7 @@ struct UdpSocket(NetTransport):
                 var p_slot = base_payload + sent_total * UDP_MAX_DATAGRAM_BYTES
                 var a_slot = base_addr + sent_total * _SOCKADDR_STRIDE
                 var v_slot = base_iov + sent_total * _IOVEC_STRIDE
-                var pkt_len = Int32(Pointer[UInt64, ImmutAnyOrigin](unsafe_from_address=v_slot + 8)[unsafe_offset=0])
+                var pkt_len = Int32(Pointer[UInt64, ImmAnyOrigin](unsafe_from_address=v_slot + 8)[unsafe_offset=0])
                 var rc = Pointer(to=fn_sendto).unsafe_bitcast[WinSendToFn]()[unsafe_offset=0](
                     self.fd, p_slot, pkt_len, 0, a_slot, Int32(_SOCKADDR_IN6_LEN)
                 )
@@ -918,14 +895,14 @@ struct UdpSocket(NetTransport):
                 var p_slot = base_payload + sent_total * UDP_MAX_DATAGRAM_BYTES
                 var a_slot = base_addr + sent_total * _SOCKADDR_STRIDE
                 var v_slot = base_iov + sent_total * _IOVEC_STRIDE
-                var pkt_len = Int64(Pointer[UInt64, ImmutAnyOrigin](unsafe_from_address=v_slot + 8)[unsafe_offset=0])
+                var pkt_len = Int64(Pointer[UInt64, ImmAnyOrigin](unsafe_from_address=v_slot + 8)[unsafe_offset=0])
                 var rc = Int(
                     external_call["sendto", Int64](
                         Int32(self.fd),
-                        Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=p_slot),
+                        Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=p_slot),
                         pkt_len,
                         _MSG_DONTWAIT,
-                        Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=a_slot),
+                        Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=a_slot),
                         UInt32(_SOCKADDR_IN6_LEN),
                     )
                 )

@@ -413,7 +413,7 @@ def _splat_radix_hist_gpu_kernel(
     var wg = Int(block_idx.x)
     var lid = Int(thread_idx.x)
     var gid = wg * _RADIX_BLK + lid
-    var sh_digits = stack_allocation[_RADIX_BLK, UInt32, address_space=AddressSpace.SHARED]()
+    var sh_digits = stack_allocation[_RADIX_BLK, UInt32, address_space=AddressSpace.shared]()
 
     var dig: UInt32 = 255
     if gid < Int(n_items):
@@ -448,7 +448,7 @@ def _splat_radix_hist_devcnt_gpu_kernel(
             block_hist.unsafe_offset(lid * Int(n_blocks) + wg).unsafe_store(UInt32(0))
         return
     var gid = wg * _RADIX_BLK + lid
-    var sh_digits = stack_allocation[_RADIX_BLK, UInt32, address_space=AddressSpace.SHARED]()
+    var sh_digits = stack_allocation[_RADIX_BLK, UInt32, address_space=AddressSpace.shared]()
 
     var dig: UInt32 = 255
     if gid < n_eff:
@@ -476,7 +476,7 @@ def _splat_blelloch_scan_blocks_gpu_kernel(
     var blk = Int(block_idx.x)
     var tid = Int(thread_idx.x)
     var base = blk * _BLELLOCH_ELEMS
-    var sh = stack_allocation[_BLELLOCH_ELEMS, UInt32, address_space=AddressSpace.SHARED]()
+    var sh = stack_allocation[_BLELLOCH_ELEMS, UInt32, address_space=AddressSpace.shared]()
 
     var i0 = base + 2 * tid
     var i1 = i0 + 1
@@ -557,7 +557,7 @@ def _splat_radix_scatter_gpu_kernel(
     var wg = Int(block_idx.x)
     var lid = Int(thread_idx.x)
     var gid = wg * _RADIX_BLK + lid
-    var sh_digits = stack_allocation[_RADIX_BLK, UInt32, address_space=AddressSpace.SHARED]()
+    var sh_digits = stack_allocation[_RADIX_BLK, UInt32, address_space=AddressSpace.shared]()
 
     var active = gid < Int(n_items)
     var key: UInt32 = 0
@@ -598,7 +598,7 @@ def _splat_radix_scatter_devcnt_gpu_kernel(
         return
     var lid = Int(thread_idx.x)
     var gid = wg * _RADIX_BLK + lid
-    var sh_digits = stack_allocation[_RADIX_BLK, UInt32, address_space=AddressSpace.SHARED]()
+    var sh_digits = stack_allocation[_RADIX_BLK, UInt32, address_space=AddressSpace.shared]()
 
     var active = gid < n_eff
     var key: UInt32 = 0
@@ -972,7 +972,7 @@ def _splat_reduce_loss_gpu_kernel(pix_loss: FP, out_loss: FP, npix: Int32):
     while i < Int(npix):
         acc += pix_loss.unsafe_offset(i).unsafe_load()
         i += _DIFF_BLK
-    var sh = stack_allocation[_DIFF_BLK, Float32, address_space=AddressSpace.SHARED]()
+    var sh = stack_allocation[_DIFF_BLK, Float32, address_space=AddressSpace.shared]()
     sh[unsafe_offset=tid] = acc / Float32(max(1, Int(npix)))
     barrier()
     var stride = _DIFF_BLK // 2
@@ -1129,7 +1129,7 @@ struct SplatFitResult(Copyable, Movable):
 
 
 def _blelloch_exclusive_scan_u32_gpu(
-    mut ctx: DeviceContext,
+    mut ctx: DeviceContext[],
     src_ptr: _UP,
     dst_ptr: _UP,
     n_elems: Int,
@@ -1187,7 +1187,7 @@ def _blelloch_exclusive_scan_u32_gpu(
 
 
 def blelloch_exclusive_scan_u32_gpu(
-    mut ctx: DeviceContext,
+    mut ctx: DeviceContext[],
     vals: List[UInt32],
 ) raises -> List[UInt32]:
     """Runs the multi-block Blelloch parallel exclusive prefix scan on `vals` and returns scanned totals (#014)."""
@@ -1215,7 +1215,7 @@ def blelloch_exclusive_scan_u32_gpu(
 
 
 def _radix_sort_u32_pairs_gpu(
-    mut ctx: DeviceContext,
+    mut ctx: DeviceContext[],
     d_keys_a: DeviceBuffer[DType.uint32],
     d_vals_a: DeviceBuffer[DType.uint32],
     d_keys_b: DeviceBuffer[DType.uint32],
@@ -1250,7 +1250,7 @@ def _radix_sort_u32_pairs_gpu(
 
 
 def _radix_sort_u32_pairs_devcnt_gpu(
-    mut ctx: DeviceContext,
+    mut ctx: DeviceContext[],
     d_keys_a: DeviceBuffer[DType.uint32],
     d_vals_a: DeviceBuffer[DType.uint32],
     d_keys_b: DeviceBuffer[DType.uint32],
@@ -1286,7 +1286,7 @@ def _radix_sort_u32_pairs_devcnt_gpu(
 
 
 def project_and_sort_surfels_gpu(
-    mut ctx: DeviceContext,
+    mut ctx: DeviceContext[],
     mut src_shared: SharedGpuBuffer,
     mut dst_shared: SharedGpuBuffer,
     n_surfels: Int,
@@ -1328,7 +1328,7 @@ def project_and_sort_surfels_gpu(
 
 
 def project_and_tile_sort_surfels_gpu(
-    mut ctx: DeviceContext,
+    mut ctx: DeviceContext[],
     mut src_shared: SharedGpuBuffer,
     n_surfels: Int,
     w: Int,
@@ -1425,7 +1425,7 @@ def project_and_tile_sort_surfels_gpu(
 
 
 def fit_2dgs_surfels_gpu(
-    mut ctx: DeviceContext,
+    mut ctx: DeviceContext[],
     init_surfels: List[SurfelGpu],
     target_rgb: List[Float32],
     w: Int,

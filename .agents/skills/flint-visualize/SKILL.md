@@ -1,11 +1,11 @@
 ---
 name: flint-visualize
-description: Phased, verification-driven workflow for building interactive 3D mechanical CAD cutaways and Braun/Rams 2D tactile explainers in 100% Pure Mojo 1.2 for Flint Engine v5 (`cad_kit`, `explainer`, `explainer_html`, `explainer_qa`, `flint visualize`).
+description: Phased, verification-driven workflow for building interactive 3D mechanical CAD cutaways and Braun/Rams 2D tactile explainers in 100% Pure Mojo 1.3 for Flint Engine v5 (`cad_kit`, `explainer`, `explainer_html`, `explainer_qa`, `flint visualize`).
 ---
 
 # Flint Visualize — Interactive 3D Cutaway & Tactile Explainer Skill
 
-Adapted from **Aaryan1524/Visualize** (MIT License) for **Flint Engine v5 (100% Pure Mojo 1.2, zero Node/Three.js)**.
+Adapted from **Aaryan1524/Visualize** (MIT License) for **Flint Engine v5 (100% Pure Mojo 1.3, zero Node/Three.js)**.
 
 > CLI examples below use the global `flint` command (fallback if not on `PATH`: `python3 tools/flint_cli.py <cmd>`).
 

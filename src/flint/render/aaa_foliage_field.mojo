@@ -1188,7 +1188,7 @@ def foliage_forward_vertex_shader() -> List[UInt32]:
       - `push[4]`: prev_time_s
       - `push[5..7]`: gust_strength, gust_frequency_hz, gust_wavelength_m
       - `push[8..9]`: render_w, render_h
-      - `push[10]`: base_visible_offset (0 for LOD0, lod1_base for LOD1)
+      - `push[10]`: base_visible_offset (0 for LOD0, lod1_base for LOD1).
     """
     var dsl = ShaderDsl(exec_model=MODEL_VERTEX, push_words=AAA_PUSH_WORDS, ir_only=False)
     var b_blades = dsl.buffer[FOLIAGE_INSTANCE_WORDS](BIND_FOLIAGE_BLADES)

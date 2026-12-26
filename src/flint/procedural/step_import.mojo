@@ -148,11 +148,11 @@ def _extract_step_floats(text: String) -> List[Float64]:
 
 
 def _extract_step_first_quote(text: String) -> String:
-    var q0 = text.find("'")
+    var q0 = text.find("'").or_else(-1)
     if q0 < 0:
         return String()
     var rest = String(text[byte=q0 + 1:text.byte_length()])
-    var q1 = rest.find("'")
+    var q1 = rest.find("'").or_else(-1)
     if q1 < 0:
         return String()
     return String(rest[byte=0:q1])
@@ -374,22 +374,62 @@ def import_brep_step(step_text: String, z_up_input: Bool = True) -> StepImportRe
 
 def _import_brep_step_inner(step_text: String, z_up_input: Bool = True) raises -> StepImportResult:
     var res = StepImportResult()
-    if step_text.find("ISO-10303-21") < 0:
+    if step_text.find("ISO-10303-21").or_else(-1) < 0:
         res.error = "missing ISO-10303-21 header"
         return res^
 
-    var units_mm = step_text.find(".MILLI.") >= 0
+    var units_mm = step_text.find(".MILLI.").or_else(-1) >= 0
     res.units_mm = units_mm
     var inv_scale = 0.001 if units_mm else 1.0
 
     var raw_entities = Dict[Int, String]()
     var entity_ids = List[Int]()
-    var lines = _split_step_lines(step_text)
-    for li in range(len(lines)):
-        var line = String(lines[li].strip())
+    # Multi-line ISO 10303-21 Part-21 statement splitter (strips /* ... */ comments & joins wrapped lines)
+    var stmts = List[String]()
+    var cur_stmt = String("")
+    var in_quote = False
+    var in_comment = False
+    var n_bytes = step_text.byte_length()
+    var bi = 0
+    while bi < n_bytes:
+        var ch = step_text[byte=bi]
+        if in_comment:
+            if ch == "*" and bi + 1 < n_bytes and step_text[byte=bi + 1] == "/":
+                in_comment = False
+                bi += 2
+                continue
+            bi += 1
+            continue
+        if not in_quote and ch == "/" and bi + 1 < n_bytes and step_text[byte=bi + 1] == "*":
+            in_comment = True
+            bi += 2
+            continue
+        if ch == "'":
+            in_quote = not in_quote
+            cur_stmt += ch
+            bi += 1
+            continue
+        if not in_quote and (ch == "\n" or ch == "\r"):
+            cur_stmt += " "
+            bi += 1
+            continue
+        if not in_quote and ch == ";":
+            var trimmed = String(cur_stmt.strip())
+            if trimmed.byte_length() > 0:
+                stmts.append(trimmed)
+            cur_stmt = String("")
+            bi += 1
+            continue
+        cur_stmt += ch
+        bi += 1
+    if String(cur_stmt.strip()).byte_length() > 0:
+        stmts.append(String(cur_stmt.strip()))
+
+    for li in range(len(stmts)):
+        var line = stmts[li]
         if not line.startswith("#"):
             continue
-        var eq = line.find("=")
+        var eq = line.find("=").or_else(-1)
         if eq <= 1:
             continue
         var id_str = String(line[byte=1:eq]).strip()
@@ -462,9 +502,9 @@ def _import_brep_step_inner(step_text: String, z_up_input: Bool = True) raises -
                 idt_from[eid] = refs[0]
                 idt_to[eid] = refs[1]
                 idt_name[eid] = _extract_step_first_quote(body)
-        elif body.find("REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION") >= 0:
-            var rr_pos = body.find("REPRESENTATION_RELATIONSHIP(")
-            var rrwt_pos = body.find("REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(")
+        elif body.find("REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION").or_else(-1) >= 0:
+            var rr_pos = body.find("REPRESENTATION_RELATIONSHIP(").or_else(-1)
+            var rrwt_pos = body.find("REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(").or_else(-1)
             if rr_pos >= 0 and rrwt_pos >= 0:
                 var rr_refs = _extract_step_refs(String(body[byte=rr_pos:rrwt_pos]))
                 var tr_refs = _extract_step_refs(String(body[byte=rrwt_pos:body.byte_length()]))
@@ -497,7 +537,8 @@ def _import_brep_step_inner(step_text: String, z_up_input: Bool = True) raises -
             var refs = _extract_step_refs(body)
             if len(refs) >= 1:
                 oe_edge[eid] = refs[0]
-                oe_sense[eid] = body.find(".F.") < 0
+                var clean_b = String(body.strip())
+                oe_sense[eid] = not (clean_b.endswith(",.F.)") or clean_b.endswith(", .F.)"))
         elif body.startswith("EDGE_LOOP"):
             loops[eid] = _extract_step_refs(body)
         elif body.startswith("FACE_OUTER_BOUND"):

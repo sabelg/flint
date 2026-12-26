@@ -325,9 +325,9 @@ def trace_mask_to_contours(
             var loop = List[Vec2]()
             var cur = start_v
             var nxt = first_nxt
-            var guard = 0
-            while guard < w * h * 4:
-                guard += 1
+            var iteration_guard = 0
+            while iteration_guard < w * h * 4:
+                iteration_guard += 1
                 var ek = (UInt64(cur) << UInt64(32)) | UInt64(nxt)
                 used[ek] = True
                 loop.append(Vec2(Float32(cur % stride), Float32(cur // stride)))
@@ -698,8 +698,8 @@ def _ear_clip_bridge_ccw(pts: List[Vec2]) -> List[Int]:
     for i in range(n):
         avail.append(i)
 
-    var guard = 0
-    while len(avail) > 3 and guard < n * n + 16:
+    var iteration_guard = 0
+    while len(avail) > 3 and iteration_guard < n * n + 16:
         var m = len(avail)
         var clipped = False
         for pass_i in range(2):
@@ -740,7 +740,7 @@ def _ear_clip_bridge_ccw(pts: List[Vec2]) -> List[Int]:
                 break
         if not clipped:
             break
-        guard += 1
+        iteration_guard += 1
 
     if len(avail) == 3:
         out.append(avail[0]); out.append(avail[1]); out.append(avail[2])

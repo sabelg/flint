@@ -1151,9 +1151,9 @@ def triangulate_brep_face(verts: List[Vec3], face: BRepFace) -> List[Int]:
             rem[i] = rem[m - 1 - i]
             rem[m - 1 - i] = tmp
 
-    var guard = len(rem) * len(rem) + 16
+    var iteration_guard = len(rem) * len(rem) + 16
     var iter_count = 0
-    while len(rem) > 3 and iter_count < guard:
+    while len(rem) > 3 and iter_count < iteration_guard:
         iter_count += 1
         var clipped = False
         var m = len(rem)
@@ -1319,9 +1319,9 @@ def triangulate_brep_face_f64(verts: List[Vec3d], face: BRepFace) -> List[Int]:
             rem[i] = rem[m - 1 - i]
             rem[m - 1 - i] = tmp
 
-    var guard = len(rem) * len(rem) + 16
+    var iteration_guard = len(rem) * len(rem) + 16
     var iter_count = 0
-    while len(rem) > 3 and iter_count < guard:
+    while len(rem) > 3 and iter_count < iteration_guard:
         iter_count += 1
         var clipped = False
         var m = len(rem)
@@ -1722,7 +1722,12 @@ struct _BspTree(Copyable, Movable):
         self.nodes = copy.nodes.copy()
 
     def build(mut self, node_idx: Int, polys: List[_BspPoly], depth: Int = 0):
-        if len(polys) == 0 or depth > 64:
+        if len(polys) == 0:
+            return
+        if depth > 64:
+            # Preserve deep-branch polygons on this leaf node instead of silently dropping faces
+            for i in range(len(polys)):
+                self.nodes[node_idx].polys.append(polys[i].copy())
             return
         if not self.nodes[node_idx].has_plane:
             self.nodes[node_idx].plane = _choose_split_plane(polys)

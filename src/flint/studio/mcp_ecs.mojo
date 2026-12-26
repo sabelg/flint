@@ -1039,7 +1039,7 @@ def dispatch_mcp_ecs_tool(
                 continue
             if vis_only and not (e.visible and e.enabled):
                 continue  # only entities that actually draw: Visible and Enabled
-            if sub_filter.byte_length() > 0 and e.name.find(sub_filter) < 0:
+            if sub_filter.byte_length() > 0 and e.name.find(sub_filter).or_else(-1) < 0:
                 continue
             if col_filter.byte_length() > 0 and _collider_to_string(e.collider_kind) != col_filter:
                 continue

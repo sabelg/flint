@@ -43,9 +43,11 @@ def _fmt_f64_short(v: Float64) -> String:
     var frac = scaled % 1000
     var frac_s = String(frac)
     if frac < 10:
-        frac_s = "00" + frac_s
+        var updated_frac_s = "00" + frac_s
+        frac_s = updated_frac_s^
     elif frac < 100:
-        frac_s = "0" + frac_s
+        var updated_frac_s = "0" + frac_s
+        frac_s = updated_frac_s^
     return ("-" if neg else "") + String(whole) + "." + frac_s
 
 

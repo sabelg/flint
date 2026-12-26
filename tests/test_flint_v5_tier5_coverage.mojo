@@ -1007,11 +1007,11 @@ def test_studio_editors_compare_and_room(tmp_dir: String) raises:
     assert_false(hist.dirty(edit))
     assert_true(hist.undo(edit))
     assert_true(hist.dirty(edit), "undo past the save point is unsaved again")
-    var guard = QuitGuard()
-    assert_true(guard.request(False), "clean editor quits at once")
-    assert_false(guard.request(True), "first Esc with unsaved changes asks")
-    assert_true(guard.armed)
-    assert_true(guard.request(True), "second Esc discards and quits")
+    var iteration_guard = QuitGuard()
+    assert_true(iteration_guard.request(False), "clean editor quits at once")
+    assert_false(iteration_guard.request(True), "first Esc with unsaved changes asks")
+    assert_true(iteration_guard.armed)
+    assert_true(iteration_guard.request(True), "second Esc discards and quits")
     var guard2 = QuitGuard()
     assert_false(guard2.request(True))
     guard2.cancel()
@@ -1888,8 +1888,8 @@ def _build_dwa_exr_with_header_counts(
         out.append(b)
     out.append(0)
     _put_le32(out, 3 * 18 + 1)
-    for ch in ["B", "G", "R"]:
-        out.append(UInt8(ord(ch)))
+    for channel in String("BGR").as_bytes():
+        out.append(channel)
         out.append(0)
         _put_le32(out, 1)  # HALF
         out.append(0); out.append(0); out.append(0); out.append(0)
@@ -6323,14 +6323,14 @@ def test_r15_partition_ab_fixes(tmp_dir: String) raises:
         studio_mcp, assets_mcp, pool_mcp,
     )
     assert_true(parse_json(_str_to_bytes(resp_bad_spawn)).valid)
-    assert_true(resp_bad_spawn.find('"isError":true') >= 0)
+    assert_true(resp_bad_spawn.find('"isError":true').or_else(-1) >= 0)
 
     var resp_ok_spawn = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ecs.spawn_entity",'
         '"arguments":{"name":"GoodBox","position":[1.0,2.0,3.0],"mass":5.0}}}',
         studio_mcp, assets_mcp, pool_mcp,
     )
-    assert_true(resp_ok_spawn.find('"isError":false') >= 0)
+    assert_true(resp_ok_spawn.find('"isError":false').or_else(-1) >= 0)
     # Even if an entity holds non-finite fields directly, ecs.query_entities emits valid JSON
     if len(studio_mcp.entities) > 0:
         studio_mcp.entities[0].translation = Vec3(pinf_f32, ninf_f32, nan_f32)
@@ -6340,7 +6340,7 @@ def test_r15_partition_ab_fixes(tmp_dir: String) raises:
         studio_mcp, assets_mcp, pool_mcp,
     )
     assert_true(parse_json(_str_to_bytes(resp_query)).valid, "ecs.query_entities must emit valid JSON")
-    assert_true(resp_query.find("inf") < 0 and resp_query.find("nan") < 0)
+    assert_true(resp_query.find("inf").or_else(-1) < 0 and resp_query.find("nan").or_else(-1) < 0)
 
     # 4. platform/audio.clip_sample negative channel, non-finite position & empty clip
     var wclip = WavClip()
@@ -7902,8 +7902,8 @@ def test_r20_partition_ab_fixes() raises:
     # 13. physics/wind.mojo to_fx saturation & NaN/Inf guard
     assert_equal(to_fx(nan_f32), Int64(0))
     assert_equal(to_fx(inf_f32), Int64(0))
-    assert_equal(to_fx(Float32(1.0e20)), Int64.MAX)
-    assert_equal(to_fx(Float32(-1.0e20)), Int64.MIN)
+    assert_equal(to_fx(Float32(1.0e20)), Int64.max)
+    assert_equal(to_fx(Float32(-1.0e20)), Int64.min)
     assert_equal(to_fx(Float32(1.5)), Int64(98304))
 
     # 14. ml/motionbricks.mojo quat_slerp NaN/Inf guard
@@ -8937,11 +8937,11 @@ def test_r25_creative_3d_adversarial_hardening() raises:
     # B. HotReloadHost C-ABI null-context, null-pointer, empty-mesh, and degenerate tweak bounds safety
     var zero_word = Int(0)
     var zw_addr = Int(Pointer(to=zero_word))
-    var null_u8 = Pointer[Pointer[UInt8, ImmutAnyOrigin], ImmutAnyOrigin](unsafe_from_address=zw_addr)[]
-    var null_u8_mut = Pointer[Pointer[UInt8, MutAnyOrigin], ImmutAnyOrigin](unsafe_from_address=zw_addr)[]
-    var null_u32 = Pointer[Pointer[UInt32, ImmutAnyOrigin], ImmutAnyOrigin](unsafe_from_address=zw_addr)[]
-    var null_mesh = Pointer[Pointer[GuestMeshSpan, MutAnyOrigin], ImmutAnyOrigin](unsafe_from_address=zw_addr)[]
-    var null_mat = Pointer[Pointer[GuestMaterialDesc, MutAnyOrigin], ImmutAnyOrigin](unsafe_from_address=zw_addr)[]
+    var null_u8 = Pointer[Pointer[UInt8, ImmAnyOrigin], ImmAnyOrigin](unsafe_from_address=zw_addr)[]
+    var null_u8_mut = Pointer[Pointer[UInt8, MutAnyOrigin], ImmAnyOrigin](unsafe_from_address=zw_addr)[]
+    var null_u32 = Pointer[Pointer[UInt32, ImmAnyOrigin], ImmAnyOrigin](unsafe_from_address=zw_addr)[]
+    var null_mesh = Pointer[Pointer[GuestMeshSpan, MutAnyOrigin], ImmAnyOrigin](unsafe_from_address=zw_addr)[]
+    var null_mat = Pointer[Pointer[GuestMaterialDesc, MutAnyOrigin], ImmAnyOrigin](unsafe_from_address=zw_addr)[]
 
     assert_equal(_c_begin_stage(0, null_u8, 0, 128, 128, null_u8, 0, Int32(1), Int32(0)), Int32(-1))
     _c_finish_run(0)
@@ -8980,7 +8980,7 @@ def test_r25_creative_3d_adversarial_hardening() raises:
     )
     assert_equal(sc_cnt, 0)
     var tw_name = String("deg_tw")
-    var tw_name_ptr = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=Int(tw_name.as_bytes().unsafe_ptr()))
+    var tw_name_ptr = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=Int(tw_name.as_bytes().unsafe_ptr()))
     var tw_idx = _c_tweak_number(
         hctx,
         tw_name_ptr,
@@ -8992,7 +8992,7 @@ def test_r25_creative_3d_adversarial_hardening() raises:
     )
     assert_true(tw_idx >= 0)
     var ch_name = String("empty_ch")
-    var ch_name_ptr = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=Int(ch_name.as_bytes().unsafe_ptr()))
+    var ch_name_ptr = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=Int(ch_name.as_bytes().unsafe_ptr()))
     var ch_idx = _c_tweak_choice(
         hctx,
         ch_name_ptr,
@@ -9085,7 +9085,7 @@ def test_r25_creative_3d_adversarial_hardening() raises:
     var srv_mcp = McpServerV2()
     _ = srv_mcp.handle_jsonrpc('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"r25b","version":"1.0"}}}', st_mcp, as_mcp, jp_mcp)
     var pbr_resp = srv_mcp.handle_jsonrpc('{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"material.create_procedural","arguments":{"name":"R25bPbr","preset":"pbr","color":[0.9,0.9,0.9],"roughness":0.15,"metallic":1.0,"clearcoat":0.7,"opacity":0.6}}}', st_mcp, as_mcp, jp_mcp)
-    assert_true(pbr_resp.find('"ok":true') >= 0)
+    assert_true(pbr_resp.find('"ok":true').or_else(-1) >= 0)
     var pbr_mat = st_mcp.proc_materials.get("R25bPbr").value().stage_mat.asset.copy()
     assert_true(abs(pbr_mat.metallic - Float32(1.0)) < Float32(1e-4))
     assert_true(abs(pbr_mat.specular_factor - Float32(1.0)) < Float32(1e-4))

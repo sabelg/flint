@@ -790,7 +790,7 @@ def test_f12_mcp_socket_nonblock_flag(mut ctx: TestContext) raises:
         jb.append(b)
     var doc = parse_json(jb)
     ctx.assert_true(doc.valid, "McpServerV2 initialize returns valid JSON")
-    ctx.assert_true(resp.find("2024-11-05") >= 0, "McpServerV2 returns MCP protocolVersion")
+    ctx.assert_true(resp.find("2024-11-05").or_else(-1) >= 0, "McpServerV2 returns MCP protocolVersion")
     assets.close()
     studio.shutdown()
     pool.stop()
@@ -831,14 +831,14 @@ def test_f12_mcp_query_format(mut ctx: TestContext) raises:
     var pool = JobPool()
     var mcp = create_mock_mcp_server("/tmp")
     var list_resp = mcp.handle_jsonrpc("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}", studio, assets, pool)
-    ctx.assert_true(list_resp.find("ecs.spawn_entity") >= 0, "tools/list advertises ecs.spawn_entity")
+    ctx.assert_true(list_resp.find("ecs.spawn_entity").or_else(-1) >= 0, "tools/list advertises ecs.spawn_entity")
     var call_resp = mcp.handle_jsonrpc(
         "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"ecs.spawn_entity\",\"arguments\":{\"name\":\"M1Box\"}}}",
         studio,
         assets,
         pool,
     )
-    ctx.assert_true(call_resp.find("\"result\"") >= 0, "tools/call ecs.spawn_entity returns JSON-RPC result")
+    ctx.assert_true(call_resp.find("\"result\"").or_else(-1) >= 0, "tools/call ecs.spawn_entity returns JSON-RPC result")
     ctx.assert_equal(studio.live_entity_count(), 1, "MCP ecs.spawn_entity mutated FlintStudioState ECS world")
     assets.close()
     studio.shutdown()
@@ -852,77 +852,317 @@ def test_f12_mcp_query_format(mut ctx: TestContext) raises:
 def run_all(mut ctx: TestContext) raises:
     ctx.start_suite("T1_M1_Phase0")
 
-    try: test_f01_model_bytes_material_fields(ctx); ctx.record_pass("test_f01_model_bytes_material_fields") except e: ctx.record_fail("test_f01_model_bytes_material_fields", String(e))
-    try: test_f01_read_model_deserialization(ctx); ctx.record_pass("test_f01_read_model_deserialization") except e: ctx.record_fail("test_f01_read_model_deserialization", String(e))
-    try: test_f01_model_difference_roughness(ctx); ctx.record_pass("test_f01_model_difference_roughness") except e: ctx.record_fail("test_f01_model_difference_roughness", String(e))
-    try: test_f01_model_difference_textures(ctx); ctx.record_pass("test_f01_model_difference_textures") except e: ctx.record_fail("test_f01_model_difference_textures", String(e))
-    try: test_f01_cooked_stamp_and_roundtrip(ctx); ctx.record_pass("test_f01_cooked_stamp_and_roundtrip") except e: ctx.record_fail("test_f01_cooked_stamp_and_roundtrip", String(e))
+    try:
+        test_f01_model_bytes_material_fields(ctx)
+        ctx.record_pass("test_f01_model_bytes_material_fields")
+    except e:
+        ctx.record_fail("test_f01_model_bytes_material_fields", String(e))
+    try:
+        test_f01_read_model_deserialization(ctx)
+        ctx.record_pass("test_f01_read_model_deserialization")
+    except e:
+        ctx.record_fail("test_f01_read_model_deserialization", String(e))
+    try:
+        test_f01_model_difference_roughness(ctx)
+        ctx.record_pass("test_f01_model_difference_roughness")
+    except e:
+        ctx.record_fail("test_f01_model_difference_roughness", String(e))
+    try:
+        test_f01_model_difference_textures(ctx)
+        ctx.record_pass("test_f01_model_difference_textures")
+    except e:
+        ctx.record_fail("test_f01_model_difference_textures", String(e))
+    try:
+        test_f01_cooked_stamp_and_roundtrip(ctx)
+        ctx.record_pass("test_f01_cooked_stamp_and_roundtrip")
+    except e:
+        ctx.record_fail("test_f01_cooked_stamp_and_roundtrip", String(e))
 
-    try: test_f02_gltf_emissive_strength(ctx); ctx.record_pass("test_f02_gltf_emissive_strength") except e: ctx.record_fail("test_f02_gltf_emissive_strength", String(e))
-    try: test_f02_gltf_emissive_no_double_mult(ctx); ctx.record_pass("test_f02_gltf_emissive_no_double_mult") except e: ctx.record_fail("test_f02_gltf_emissive_no_double_mult", String(e))
-    try: test_f02_unaligned_accessor_loading(ctx); ctx.record_pass("test_f02_unaligned_accessor_loading") except e: ctx.record_fail("test_f02_unaligned_accessor_loading", String(e))
-    try: test_f02_gltf_accessor_component_counts(ctx); ctx.record_pass("test_f02_gltf_accessor_component_counts") except e: ctx.record_fail("test_f02_gltf_accessor_component_counts", String(e))
-    try: test_f02_gltf_pbr_attributes(ctx); ctx.record_pass("test_f02_gltf_pbr_attributes") except e: ctx.record_fail("test_f02_gltf_pbr_attributes", String(e))
+    try:
+        test_f02_gltf_emissive_strength(ctx)
+        ctx.record_pass("test_f02_gltf_emissive_strength")
+    except e:
+        ctx.record_fail("test_f02_gltf_emissive_strength", String(e))
+    try:
+        test_f02_gltf_emissive_no_double_mult(ctx)
+        ctx.record_pass("test_f02_gltf_emissive_no_double_mult")
+    except e:
+        ctx.record_fail("test_f02_gltf_emissive_no_double_mult", String(e))
+    try:
+        test_f02_unaligned_accessor_loading(ctx)
+        ctx.record_pass("test_f02_unaligned_accessor_loading")
+    except e:
+        ctx.record_fail("test_f02_unaligned_accessor_loading", String(e))
+    try:
+        test_f02_gltf_accessor_component_counts(ctx)
+        ctx.record_pass("test_f02_gltf_accessor_component_counts")
+    except e:
+        ctx.record_fail("test_f02_gltf_accessor_component_counts", String(e))
+    try:
+        test_f02_gltf_pbr_attributes(ctx)
+        ctx.record_pass("test_f02_gltf_pbr_attributes")
+    except e:
+        ctx.record_fail("test_f02_gltf_pbr_attributes", String(e))
 
-    try: test_f03_bone_palette_slice_offsets(ctx); ctx.record_pass("test_f03_bone_palette_slice_offsets") except e: ctx.record_fail("test_f03_bone_palette_slice_offsets", String(e))
-    try: test_f03_joint_weights_normalization(ctx); ctx.record_pass("test_f03_joint_weights_normalization") except e: ctx.record_fail("test_f03_joint_weights_normalization", String(e))
-    try: test_f03_dual_quaternion_math(ctx); ctx.record_pass("test_f03_dual_quaternion_math") except e: ctx.record_fail("test_f03_dual_quaternion_math", String(e))
-    try: test_f03_prev_pos_indexing_safety(ctx); ctx.record_pass("test_f03_prev_pos_indexing_safety") except e: ctx.record_fail("test_f03_prev_pos_indexing_safety", String(e))
-    try: test_f03_decoupled_vertex_buffers(ctx); ctx.record_pass("test_f03_decoupled_vertex_buffers") except e: ctx.record_fail("test_f03_decoupled_vertex_buffers", String(e))
+    try:
+        test_f03_bone_palette_slice_offsets(ctx)
+        ctx.record_pass("test_f03_bone_palette_slice_offsets")
+    except e:
+        ctx.record_fail("test_f03_bone_palette_slice_offsets", String(e))
+    try:
+        test_f03_joint_weights_normalization(ctx)
+        ctx.record_pass("test_f03_joint_weights_normalization")
+    except e:
+        ctx.record_fail("test_f03_joint_weights_normalization", String(e))
+    try:
+        test_f03_dual_quaternion_math(ctx)
+        ctx.record_pass("test_f03_dual_quaternion_math")
+    except e:
+        ctx.record_fail("test_f03_dual_quaternion_math", String(e))
+    try:
+        test_f03_prev_pos_indexing_safety(ctx)
+        ctx.record_pass("test_f03_prev_pos_indexing_safety")
+    except e:
+        ctx.record_fail("test_f03_prev_pos_indexing_safety", String(e))
+    try:
+        test_f03_decoupled_vertex_buffers(ctx)
+        ctx.record_pass("test_f03_decoupled_vertex_buffers")
+    except e:
+        ctx.record_fail("test_f03_decoupled_vertex_buffers", String(e))
 
-    try: test_f04_rt_instance_id_normal(ctx); ctx.record_pass("test_f04_rt_instance_id_normal") except e: ctx.record_fail("test_f04_rt_instance_id_normal", String(e))
-    try: test_f04_rt_instance_id_sentinel(ctx); ctx.record_pass("test_f04_rt_instance_id_sentinel") except e: ctx.record_fail("test_f04_rt_instance_id_sentinel", String(e))
-    try: test_f04_rt_miss_radiance_fallback(ctx); ctx.record_pass("test_f04_rt_miss_radiance_fallback") except e: ctx.record_fail("test_f04_rt_miss_radiance_fallback", String(e))
-    try: test_f04_rt_custom_index_packing(ctx); ctx.record_pass("test_f04_rt_custom_index_packing") except e: ctx.record_fail("test_f04_rt_custom_index_packing", String(e))
-    try: test_f04_rt_as_instance_buffer(ctx); ctx.record_pass("test_f04_rt_as_instance_buffer") except e: ctx.record_fail("test_f04_rt_as_instance_buffer", String(e))
+    try:
+        test_f04_rt_instance_id_normal(ctx)
+        ctx.record_pass("test_f04_rt_instance_id_normal")
+    except e:
+        ctx.record_fail("test_f04_rt_instance_id_normal", String(e))
+    try:
+        test_f04_rt_instance_id_sentinel(ctx)
+        ctx.record_pass("test_f04_rt_instance_id_sentinel")
+    except e:
+        ctx.record_fail("test_f04_rt_instance_id_sentinel", String(e))
+    try:
+        test_f04_rt_miss_radiance_fallback(ctx)
+        ctx.record_pass("test_f04_rt_miss_radiance_fallback")
+    except e:
+        ctx.record_fail("test_f04_rt_miss_radiance_fallback", String(e))
+    try:
+        test_f04_rt_custom_index_packing(ctx)
+        ctx.record_pass("test_f04_rt_custom_index_packing")
+    except e:
+        ctx.record_fail("test_f04_rt_custom_index_packing", String(e))
+    try:
+        test_f04_rt_as_instance_buffer(ctx)
+        ctx.record_pass("test_f04_rt_as_instance_buffer")
+    except e:
+        ctx.record_fail("test_f04_rt_as_instance_buffer", String(e))
 
-    try: test_f05_meshlet_id_32bit(ctx); ctx.record_pass("test_f05_meshlet_id_32bit") except e: ctx.record_fail("test_f05_meshlet_id_32bit", String(e))
-    try: test_f05_staging_capacity_bounds(ctx); ctx.record_pass("test_f05_staging_capacity_bounds") except e: ctx.record_fail("test_f05_staging_capacity_bounds", String(e))
-    try: test_f05_add_mesh_incremental_words(ctx); ctx.record_pass("test_f05_add_mesh_incremental_words") except e: ctx.record_fail("test_f05_add_mesh_incremental_words", String(e))
-    try: test_f05_meshlet_cluster_counts(ctx); ctx.record_pass("test_f05_meshlet_cluster_counts") except e: ctx.record_fail("test_f05_meshlet_cluster_counts", String(e))
-    try: test_f05_geometry_pool_totals(ctx); ctx.record_pass("test_f05_geometry_pool_totals") except e: ctx.record_fail("test_f05_geometry_pool_totals", String(e))
+    try:
+        test_f05_meshlet_id_32bit(ctx)
+        ctx.record_pass("test_f05_meshlet_id_32bit")
+    except e:
+        ctx.record_fail("test_f05_meshlet_id_32bit", String(e))
+    try:
+        test_f05_staging_capacity_bounds(ctx)
+        ctx.record_pass("test_f05_staging_capacity_bounds")
+    except e:
+        ctx.record_fail("test_f05_staging_capacity_bounds", String(e))
+    try:
+        test_f05_add_mesh_incremental_words(ctx)
+        ctx.record_pass("test_f05_add_mesh_incremental_words")
+    except e:
+        ctx.record_fail("test_f05_add_mesh_incremental_words", String(e))
+    try:
+        test_f05_meshlet_cluster_counts(ctx)
+        ctx.record_pass("test_f05_meshlet_cluster_counts")
+    except e:
+        ctx.record_fail("test_f05_meshlet_cluster_counts", String(e))
+    try:
+        test_f05_geometry_pool_totals(ctx)
+        ctx.record_pass("test_f05_geometry_pool_totals")
+    except e:
+        ctx.record_fail("test_f05_geometry_pool_totals", String(e))
 
-    try: test_f06_hiz_projection_prev_mat(ctx); ctx.record_pass("test_f06_hiz_projection_prev_mat") except e: ctx.record_fail("test_f06_hiz_projection_prev_mat", String(e))
-    try: test_f06_hiz_min_depth_mip_pyramid(ctx); ctx.record_pass("test_f06_hiz_min_depth_mip_pyramid") except e: ctx.record_fail("test_f06_hiz_min_depth_mip_pyramid", String(e))
-    try: test_f06_hiz_cull_visible_meshlet(ctx); ctx.record_pass("test_f06_hiz_cull_visible_meshlet") except e: ctx.record_fail("test_f06_hiz_cull_visible_meshlet", String(e))
-    try: test_f06_hiz_cull_occluded_meshlet(ctx); ctx.record_pass("test_f06_hiz_cull_occluded_meshlet") except e: ctx.record_fail("test_f06_hiz_cull_occluded_meshlet", String(e))
-    try: test_f06_hiz_reverse_z_comparison(ctx); ctx.record_pass("test_f06_hiz_reverse_z_comparison") except e: ctx.record_fail("test_f06_hiz_reverse_z_comparison", String(e))
+    try:
+        test_f06_hiz_projection_prev_mat(ctx)
+        ctx.record_pass("test_f06_hiz_projection_prev_mat")
+    except e:
+        ctx.record_fail("test_f06_hiz_projection_prev_mat", String(e))
+    try:
+        test_f06_hiz_min_depth_mip_pyramid(ctx)
+        ctx.record_pass("test_f06_hiz_min_depth_mip_pyramid")
+    except e:
+        ctx.record_fail("test_f06_hiz_min_depth_mip_pyramid", String(e))
+    try:
+        test_f06_hiz_cull_visible_meshlet(ctx)
+        ctx.record_pass("test_f06_hiz_cull_visible_meshlet")
+    except e:
+        ctx.record_fail("test_f06_hiz_cull_visible_meshlet", String(e))
+    try:
+        test_f06_hiz_cull_occluded_meshlet(ctx)
+        ctx.record_pass("test_f06_hiz_cull_occluded_meshlet")
+    except e:
+        ctx.record_fail("test_f06_hiz_cull_occluded_meshlet", String(e))
+    try:
+        test_f06_hiz_reverse_z_comparison(ctx)
+        ctx.record_pass("test_f06_hiz_reverse_z_comparison")
+    except e:
+        ctx.record_fail("test_f06_hiz_reverse_z_comparison", String(e))
 
-    try: test_f07_spirv_control_barrier_void(ctx); ctx.record_pass("test_f07_spirv_control_barrier_void") except e: ctx.record_fail("test_f07_spirv_control_barrier_void", String(e))
-    try: test_f07_spirv_memory_barrier_void(ctx); ctx.record_pass("test_f07_spirv_memory_barrier_void") except e: ctx.record_fail("test_f07_spirv_memory_barrier_void", String(e))
-    try: test_f07_spirv_barrier_no_result_type(ctx); ctx.record_pass("test_f07_spirv_barrier_no_result_type") except e: ctx.record_fail("test_f07_spirv_barrier_no_result_type", String(e))
-    try: test_f07_spirv_validator_compute_pass(ctx); ctx.record_pass("test_f07_spirv_validator_compute_pass") except e: ctx.record_fail("test_f07_spirv_validator_compute_pass", String(e))
-    try: test_f07_spirv_barrier_operand_validation(ctx); ctx.record_pass("test_f07_spirv_barrier_operand_validation") except e: ctx.record_fail("test_f07_spirv_barrier_operand_validation", String(e))
+    try:
+        test_f07_spirv_control_barrier_void(ctx)
+        ctx.record_pass("test_f07_spirv_control_barrier_void")
+    except e:
+        ctx.record_fail("test_f07_spirv_control_barrier_void", String(e))
+    try:
+        test_f07_spirv_memory_barrier_void(ctx)
+        ctx.record_pass("test_f07_spirv_memory_barrier_void")
+    except e:
+        ctx.record_fail("test_f07_spirv_memory_barrier_void", String(e))
+    try:
+        test_f07_spirv_barrier_no_result_type(ctx)
+        ctx.record_pass("test_f07_spirv_barrier_no_result_type")
+    except e:
+        ctx.record_fail("test_f07_spirv_barrier_no_result_type", String(e))
+    try:
+        test_f07_spirv_validator_compute_pass(ctx)
+        ctx.record_pass("test_f07_spirv_validator_compute_pass")
+    except e:
+        ctx.record_fail("test_f07_spirv_validator_compute_pass", String(e))
+    try:
+        test_f07_spirv_barrier_operand_validation(ctx)
+        ctx.record_pass("test_f07_spirv_barrier_operand_validation")
+    except e:
+        ctx.record_fail("test_f07_spirv_barrier_operand_validation", String(e))
 
-    try: test_f08_rodrigues_displacement_zero(ctx); ctx.record_pass("test_f08_rodrigues_displacement_zero") except e: ctx.record_fail("test_f08_rodrigues_displacement_zero", String(e))
-    try: test_f08_rodrigues_displacement_small_angle(ctx); ctx.record_pass("test_f08_rodrigues_displacement_small_angle") except e: ctx.record_fail("test_f08_rodrigues_displacement_small_angle", String(e))
-    try: test_f08_rodrigues_displacement_large_angle(ctx); ctx.record_pass("test_f08_rodrigues_displacement_large_angle") except e: ctx.record_fail("test_f08_rodrigues_displacement_large_angle", String(e))
-    try: test_f08_swept_sphere_obb_face_hit(ctx); ctx.record_pass("test_f08_swept_sphere_obb_face_hit") except e: ctx.record_fail("test_f08_swept_sphere_obb_face_hit", String(e))
-    try: test_f08_swept_sphere_obb_corner_miss(ctx); ctx.record_pass("test_f08_swept_sphere_obb_corner_miss") except e: ctx.record_fail("test_f08_swept_sphere_obb_corner_miss", String(e))
+    try:
+        test_f08_rodrigues_displacement_zero(ctx)
+        ctx.record_pass("test_f08_rodrigues_displacement_zero")
+    except e:
+        ctx.record_fail("test_f08_rodrigues_displacement_zero", String(e))
+    try:
+        test_f08_rodrigues_displacement_small_angle(ctx)
+        ctx.record_pass("test_f08_rodrigues_displacement_small_angle")
+    except e:
+        ctx.record_fail("test_f08_rodrigues_displacement_small_angle", String(e))
+    try:
+        test_f08_rodrigues_displacement_large_angle(ctx)
+        ctx.record_pass("test_f08_rodrigues_displacement_large_angle")
+    except e:
+        ctx.record_fail("test_f08_rodrigues_displacement_large_angle", String(e))
+    try:
+        test_f08_swept_sphere_obb_face_hit(ctx)
+        ctx.record_pass("test_f08_swept_sphere_obb_face_hit")
+    except e:
+        ctx.record_fail("test_f08_swept_sphere_obb_face_hit", String(e))
+    try:
+        test_f08_swept_sphere_obb_corner_miss(ctx)
+        ctx.record_pass("test_f08_swept_sphere_obb_corner_miss")
+    except e:
+        ctx.record_fail("test_f08_swept_sphere_obb_corner_miss", String(e))
 
-    try: test_f09_root_motion_strip_xz(ctx); ctx.record_pass("test_f09_root_motion_strip_xz") except e: ctx.record_fail("test_f09_root_motion_strip_xz", String(e))
-    try: test_f09_root_motion_preserve_y(ctx); ctx.record_pass("test_f09_root_motion_preserve_y") except e: ctx.record_fail("test_f09_root_motion_preserve_y", String(e))
-    try: test_f09_inertializer_no_velocity_jump(ctx); ctx.record_pass("test_f09_inertializer_no_velocity_jump") except e: ctx.record_fail("test_f09_inertializer_no_velocity_jump", String(e))
-    try: test_f09_root_delta_tracking(ctx); ctx.record_pass("test_f09_root_delta_tracking") except e: ctx.record_fail("test_f09_root_delta_tracking", String(e))
-    try: test_f09_animator_state_transition(ctx); ctx.record_pass("test_f09_animator_state_transition") except e: ctx.record_fail("test_f09_animator_state_transition", String(e))
+    try:
+        test_f09_root_motion_strip_xz(ctx)
+        ctx.record_pass("test_f09_root_motion_strip_xz")
+    except e:
+        ctx.record_fail("test_f09_root_motion_strip_xz", String(e))
+    try:
+        test_f09_root_motion_preserve_y(ctx)
+        ctx.record_pass("test_f09_root_motion_preserve_y")
+    except e:
+        ctx.record_fail("test_f09_root_motion_preserve_y", String(e))
+    try:
+        test_f09_inertializer_no_velocity_jump(ctx)
+        ctx.record_pass("test_f09_inertializer_no_velocity_jump")
+    except e:
+        ctx.record_fail("test_f09_inertializer_no_velocity_jump", String(e))
+    try:
+        test_f09_root_delta_tracking(ctx)
+        ctx.record_pass("test_f09_root_delta_tracking")
+    except e:
+        ctx.record_fail("test_f09_root_delta_tracking", String(e))
+    try:
+        test_f09_animator_state_transition(ctx)
+        ctx.record_pass("test_f09_animator_state_transition")
+    except e:
+        ctx.record_fail("test_f09_animator_state_transition", String(e))
 
-    try: test_f10_wayland_pointer_lock_toggle(ctx); ctx.record_pass("test_f10_wayland_pointer_lock_toggle") except e: ctx.record_fail("test_f10_wayland_pointer_lock_toggle", String(e))
-    try: test_f10_wayland_unaccelerated_motion(ctx); ctx.record_pass("test_f10_wayland_unaccelerated_motion") except e: ctx.record_fail("test_f10_wayland_unaccelerated_motion", String(e))
-    try: test_f10_wayland_cursor_hide(ctx); ctx.record_pass("test_f10_wayland_cursor_hide") except e: ctx.record_fail("test_f10_wayland_cursor_hide", String(e))
-    try: test_f10_wayland_no_double_motion(ctx); ctx.record_pass("test_f10_wayland_no_double_motion") except e: ctx.record_fail("test_f10_wayland_no_double_motion", String(e))
-    try: test_f10_wayland_message_queue_linear(ctx); ctx.record_pass("test_f10_wayland_message_queue_linear") except e: ctx.record_fail("test_f10_wayland_message_queue_linear", String(e))
+    try:
+        test_f10_wayland_pointer_lock_toggle(ctx)
+        ctx.record_pass("test_f10_wayland_pointer_lock_toggle")
+    except e:
+        ctx.record_fail("test_f10_wayland_pointer_lock_toggle", String(e))
+    try:
+        test_f10_wayland_unaccelerated_motion(ctx)
+        ctx.record_pass("test_f10_wayland_unaccelerated_motion")
+    except e:
+        ctx.record_fail("test_f10_wayland_unaccelerated_motion", String(e))
+    try:
+        test_f10_wayland_cursor_hide(ctx)
+        ctx.record_pass("test_f10_wayland_cursor_hide")
+    except e:
+        ctx.record_fail("test_f10_wayland_cursor_hide", String(e))
+    try:
+        test_f10_wayland_no_double_motion(ctx)
+        ctx.record_pass("test_f10_wayland_no_double_motion")
+    except e:
+        ctx.record_fail("test_f10_wayland_no_double_motion", String(e))
+    try:
+        test_f10_wayland_message_queue_linear(ctx)
+        ctx.record_pass("test_f10_wayland_message_queue_linear")
+    except e:
+        ctx.record_fail("test_f10_wayland_message_queue_linear", String(e))
 
-    try: test_f11_gamepad_trigger_normalization(ctx); ctx.record_pass("test_f11_gamepad_trigger_normalization") except e: ctx.record_fail("test_f11_gamepad_trigger_normalization", String(e))
-    try: test_f11_radial_deadzone_filtering(ctx); ctx.record_pass("test_f11_radial_deadzone_filtering") except e: ctx.record_fail("test_f11_radial_deadzone_filtering", String(e))
-    try: test_f11_radial_deadzone_smooth_ramp(ctx); ctx.record_pass("test_f11_radial_deadzone_smooth_ramp") except e: ctx.record_fail("test_f11_radial_deadzone_smooth_ramp", String(e))
-    try: test_f11_devconsole_underscore_input(ctx); ctx.record_pass("test_f11_devconsole_underscore_input") except e: ctx.record_fail("test_f11_devconsole_underscore_input", String(e))
-    try: test_f11_devconsole_cvar_tab_completion(ctx); ctx.record_pass("test_f11_devconsole_cvar_tab_completion") except e: ctx.record_fail("test_f11_devconsole_cvar_tab_completion", String(e))
+    try:
+        test_f11_gamepad_trigger_normalization(ctx)
+        ctx.record_pass("test_f11_gamepad_trigger_normalization")
+    except e:
+        ctx.record_fail("test_f11_gamepad_trigger_normalization", String(e))
+    try:
+        test_f11_radial_deadzone_filtering(ctx)
+        ctx.record_pass("test_f11_radial_deadzone_filtering")
+    except e:
+        ctx.record_fail("test_f11_radial_deadzone_filtering", String(e))
+    try:
+        test_f11_radial_deadzone_smooth_ramp(ctx)
+        ctx.record_pass("test_f11_radial_deadzone_smooth_ramp")
+    except e:
+        ctx.record_fail("test_f11_radial_deadzone_smooth_ramp", String(e))
+    try:
+        test_f11_devconsole_underscore_input(ctx)
+        ctx.record_pass("test_f11_devconsole_underscore_input")
+    except e:
+        ctx.record_fail("test_f11_devconsole_underscore_input", String(e))
+    try:
+        test_f11_devconsole_cvar_tab_completion(ctx)
+        ctx.record_pass("test_f11_devconsole_cvar_tab_completion")
+    except e:
+        ctx.record_fail("test_f11_devconsole_cvar_tab_completion", String(e))
 
-    try: test_f12_mcp_socket_nonblock_flag(ctx); ctx.record_pass("test_f12_mcp_socket_nonblock_flag") except e: ctx.record_fail("test_f12_mcp_socket_nonblock_flag", String(e))
-    try: test_f12_profiler_measure_clock_instant(ctx); ctx.record_pass("test_f12_profiler_measure_clock_instant") except e: ctx.record_fail("test_f12_profiler_measure_clock_instant", String(e))
-    try: test_f12_bc7_weight_zero_heap_alloc(ctx); ctx.record_pass("test_f12_bc7_weight_zero_heap_alloc") except e: ctx.record_fail("test_f12_bc7_weight_zero_heap_alloc", String(e))
-    try: test_f12_profiler_timeline_events(ctx); ctx.record_pass("test_f12_profiler_timeline_events") except e: ctx.record_fail("test_f12_profiler_timeline_events", String(e))
-    try: test_f12_mcp_query_format(ctx); ctx.record_pass("test_f12_mcp_query_format") except e: ctx.record_fail("test_f12_mcp_query_format", String(e))
+    try:
+        test_f12_mcp_socket_nonblock_flag(ctx)
+        ctx.record_pass("test_f12_mcp_socket_nonblock_flag")
+    except e:
+        ctx.record_fail("test_f12_mcp_socket_nonblock_flag", String(e))
+    try:
+        test_f12_profiler_measure_clock_instant(ctx)
+        ctx.record_pass("test_f12_profiler_measure_clock_instant")
+    except e:
+        ctx.record_fail("test_f12_profiler_measure_clock_instant", String(e))
+    try:
+        test_f12_bc7_weight_zero_heap_alloc(ctx)
+        ctx.record_pass("test_f12_bc7_weight_zero_heap_alloc")
+    except e:
+        ctx.record_fail("test_f12_bc7_weight_zero_heap_alloc", String(e))
+    try:
+        test_f12_profiler_timeline_events(ctx)
+        ctx.record_pass("test_f12_profiler_timeline_events")
+    except e:
+        ctx.record_fail("test_f12_profiler_timeline_events", String(e))
+    try:
+        test_f12_mcp_query_format(ctx)
+        ctx.record_pass("test_f12_mcp_query_format")
+    except e:
+        ctx.record_fail("test_f12_mcp_query_format", String(e))
 
 
 def main() raises:

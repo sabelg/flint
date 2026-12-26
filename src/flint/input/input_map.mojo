@@ -1431,7 +1431,8 @@ struct InputMap(Resource, Copyable, Movable):
             frac = 0
         var fstr = String(frac)
         while fstr.byte_length() < 3:
-            fstr = "0" + fstr
+            var updated_fstr = "0" + fstr
+            fstr = updated_fstr^
         return ("-" if neg else "") + String(whole) + "." + fstr
 
     def save_json(self) -> String:

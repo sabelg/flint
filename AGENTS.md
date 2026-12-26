@@ -1,7 +1,7 @@
 # Flint Engine v5 — Agent & Developer Guidelines (`AGENTS.md`)
 
 ## 1. Engine Mission & Standalone Architecture
-- **100% Pure Mojo 1.2**: Zero C/C++ wrapper libraries (no SDL, GLFW, OpenGL, shaderc, miniaudio, freetype, ENet, or Box2D/Jolt). Flint talks directly to OS protocols/syscalls (`AF_INET6` `recvmmsg`/`sendmmsg`, Wayland, X11, DRM/KMS, `evdev`, `inotify`, PulseAudio/ALSA) and Vulkan drivers.
+- **100% Pure Mojo 1.3**: Zero C/C++ wrapper libraries (no SDL, GLFW, OpenGL, shaderc, miniaudio, freetype, ENet, or Box2D/Jolt). Flint talks directly to OS protocols/syscalls (`AF_INET6` `recvmmsg`/`sendmmsg`, Wayland, X11, DRM/KMS, `evdev`, `inotify`, PulseAudio/ALSA) and Vulkan drivers.
 - **100% Standalone Repository & Zero-Warning Gate**:
   - `flint` compiles strictly with `-I src -I tests -O3 --fp-mode contract=off --Werror` and **zero external game repository `-I` paths**.
   - `src/flint/` must never import `gameplay.*`, `world.*`, or downstream game modules. Run `bash tools/flint.sh gate` before committing.
@@ -23,7 +23,7 @@
   - `flint-visualize`: 3D mechanical CAD cutaways & Braun/Rams 2D tactile explainers (`flint visualize`).
   - `flint-game-anything`: Dual Human + RL `AgentEnv` verification & AI Practice Arena (`flint game`).
 
-## 2. Mojo 1.2 Syntax & Lifetime Rules
+## 2. Mojo 1.3 Syntax & Lifetime Rules
 - Use `def` for all functions/methods (`fn` was removed); place `raises` before `->`.
 - Use `comptime` (`alias` and `@parameter` were removed) and `var` (`let` was removed).
 - Argument conventions: immutable borrow default, `mut`, `var`, `out self` in `__init__`, `deinit self` in `__deinit__`.
@@ -36,8 +36,8 @@ Install the global `flint` CLI with `bash tools/install.sh` (or run `python3 too
 
 ```bash
 # Toolchain, Core Engine & Testing
-pixi install                                         # Install Mojo 1.2 toolchain on a new machine
-bash tools/flint.sh doctor                           # Check Mojo 1.2, Vulkan ICD, Wayland/X11/KMS, Audio, evdev & inotify
+pixi install                                         # Install Mojo 1.3 toolchain on a new machine
+bash tools/flint.sh doctor                           # Check Mojo 1.3, Vulkan ICD, Wayland/X11/KMS, Audio, evdev & inotify
 bash tools/flint.sh lab <physics|anim|render|audio_ui|net|all> [--fast]  # Compile & run <2s subsystem labs (-O1 with --fast)
 bash tools/flint.sh studio [--headless-smoke|--mcp-stdio]                # Build & launch Flint Studio visual editor / MCP v2 host
 bash tools/flint.sh gate                             # Standalone zero-leak + --Werror build + unit/e2e/v5 tests + headless PNG

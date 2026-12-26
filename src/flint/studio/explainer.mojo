@@ -431,10 +431,10 @@ def route_explainer_topic(topic: String) -> Tuple[Int, Float32]:
         "protocol", "sort", "hash", "database", "compiler", "neural", "raft", "circuit",
     ]
     for i in range(len(cad_keys)):
-        if low.find(cad_keys[i]) >= 0:
+        if low.find(cad_keys[i]).or_else(-1) >= 0:
             cad_hits += 1
     for i in range(len(tac_keys)):
-        if low.find(tac_keys[i]) >= 0:
+        if low.find(tac_keys[i]).or_else(-1) >= 0:
             tac_hits += 1
     if tac_hits > cad_hits:
         var conf = min(Float32(0.98), Float32(0.65) + Float32(tac_hits - cad_hits) * Float32(0.12))

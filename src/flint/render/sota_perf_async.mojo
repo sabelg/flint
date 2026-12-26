@@ -30,7 +30,7 @@ from flint.platform.os import env_now
 
 
 def sota_pipelined_default() -> Bool:
-    """cvar r.sota_perf.pipelined: off unless `FLINT_SOTA_PIPELINED=1`."""
+    """`cvar` r.sota_perf.pipelined: off unless `FLINT_SOTA_PIPELINED=1`."""
     return env_now("FLINT_SOTA_PIPELINED") == "1"
 
 
@@ -84,7 +84,7 @@ struct SotaFramePacing(Copyable, Movable):
         return _pick(_sorted_copy(self.intervals), 0.99)
 
     def hitch_ratio(self) -> Float64:
-        """p99 / median; 1.0 = even pacing."""
+        """`p99` / median; 1.0 = even pacing."""
         var m = self.median_ms()
         if m <= 0.0:
             return 0.0

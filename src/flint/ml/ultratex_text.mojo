@@ -51,7 +51,7 @@ def _attend(q: Tensor, k: Tensor, v: Tensor) -> Tensor:
     for r in range(SEQ):
         var count = min(r + 1, length)
         for head in range(32):
-            var peak = -Float32.MAX
+            var peak = -Float32.max
             var src = r * WIDTH + head * HEAD
             for p in range(count):
                 var start = (p * 8 + head // 4) * HEAD

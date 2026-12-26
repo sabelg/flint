@@ -37,7 +37,7 @@ struct ResidentRunStats(Copyable, Movable):
 
 
 struct UltraTexGpu(Movable):
-    var ctx: DeviceContext
+    var ctx: DeviceContext[]
     var rt: Gen3dGpuRuntime
     var weights: List[DeviceBuffer[DType.bfloat16]]
     var names: Dict[String, Int]
@@ -52,7 +52,7 @@ struct UltraTexGpu(Movable):
     def __init__(out self) raises:
         self = Self(DeviceContext())
 
-    def __init__(out self, ctx: DeviceContext) raises:
+    def __init__(out self, ctx: DeviceContext[]) raises:
         self.ctx = ctx
         self.rt = Gen3dGpuRuntime.from_context(ctx, use_tensor_cores=True)
         self.weights = List[DeviceBuffer[DType.bfloat16]]()

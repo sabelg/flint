@@ -1212,8 +1212,23 @@ def test_gpu_ui_and_aaa_metropolis():
     # Primitive #340 (well past single-chunk 256 cap!) paints exact green `0xFF10F030` (`R=16, G=240, B=48`)
     gpu.ui_draw_list.add_rect(126.0, 6.0, 22.0, 22.0, 0xFF10F030)
 
+    # A clipped solid followed by translucent and fractional coverage in the
+    # next chunk must blend over the cached color in painter's order.
+    gpu.ui_draw_list.add_rect(156, 8, 24, 16, 0xFF000000)
+    gpu.ui_draw_list.push_clip(160, 10, 176, 22)
+    gpu.ui_draw_list.add_rect(156, 8, 24, 16, 0xFFFFFFFF)
+    gpu.ui_draw_list.pop_clip()
+    gpu.ui_draw_list.add_rect(164, 10, 4, 12, 0x80000000)
+    gpu.ui_draw_list.add_rect(170.5, 10, 2, 12, 0xFF000000)
+
     _assert(gpu.render_frame(capture_readback=True), "UI overlay verification frame rendered")
     var ui_px = gpu.readback_pixels()
+
+    _assert(_unpack_argb(ui_px[15 * W + 159])[0] < 2, "Solid left clip boundary")
+    _assert(_unpack_argb(ui_px[15 * W + 160])[0] > 253, "Solid first clipped pixel")
+    _assert(abs(_unpack_argb(ui_px[15 * W + 165])[0] - 127) <= 2, "Translucent over opaque")
+    _assert(abs(_unpack_argb(ui_px[15 * W + 170])[0] - 128) <= 2, "Fractional edge coverage")
+    _assert(_unpack_argb(ui_px[15 * W + 176])[0] < 2, "Solid right clip boundary")
 
     _assert(_unpack_argb(ui_px[94 * W + 153])[0] < 10, "Glyph padding must preserve background")
     _assert(_unpack_argb(ui_px[94 * W + 174])[0] > 245, "Opaque glyph stroke must remain white")
@@ -1630,10 +1645,10 @@ def test_gpu_ui_polygons():
     two.append(4)
     _ = gpu.ui_draw_list.add_polygon(ring, two, 0xFFFFFFFF)
     # Two overlapping half-transparent squares as ONE polygon: the overlap blends once.
-    var union = List[Float32]()
+    var union_count = List[Float32]()
     for v in [Float32(48.5), 8, 72, 8, 72, 32, 48.5, 32, 60, 20, 84, 20, 84, 44, 60, 44]:
-        union.append(v)
-    _ = gpu.ui_draw_list.add_polygon(union, two, 0x80FFFFFF)
+        union_count.append(v)
+    _ = gpu.ui_draw_list.add_polygon(union_count, two, 0x80FFFFFF)
     _assert(gpu.render_frame(capture_readback=True), "polygon frame rendered")
     var px = gpu.readback_pixels()
     _assert(_unpack_argb(px[8 * W + 8])[0] > 250, "ring body is filled")

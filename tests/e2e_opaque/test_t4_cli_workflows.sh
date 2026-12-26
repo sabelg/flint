@@ -147,10 +147,10 @@ step_1_doctor() {
         fail_step "t4_cli_s1_doctor" "exit=${rc}"
         return
     fi
-    if grep -qF "[OK]   Mojo 1.2 toolchain" "${TMPD}/doctor.out"; then
+    if grep -qF "[OK]   Mojo 1.3 toolchain" "${TMPD}/doctor.out"; then
         pass_step "t4_cli_s1_doctor"
     else
-        fail_step "t4_cli_s1_doctor" "missing '[OK]   Mojo 1.2 toolchain' in doctor output"
+        fail_step "t4_cli_s1_doctor" "missing '[OK]   Mojo 1.3 toolchain' in doctor output"
     fi
 }
 

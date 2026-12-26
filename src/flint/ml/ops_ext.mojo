@@ -538,11 +538,10 @@ def _bop(op: Int, x: SIMD[DType.float32, 8], y: SIMD[DType.float32, 8]) -> SIMD[
 
 
 def _pw_worker(ctx_addr: Int, job: Int):
-    var c = Pointer[_PwCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)
+    var c = Pointer[_PwCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)
     var e0 = job * _CHUNK
     var e1 = min(c[].n, e0 + _CHUNK)
     var pa = fptr_at(c[].a)
-    var pb = fptr_at(c[].b)
     var po = fptr_at(c[].o)
     var op = c[].op
     if c[].mode == 2:
@@ -557,6 +556,7 @@ def _pw_worker(ctx_addr: Int, job: Int):
                 r = v * v
             po.unsafe_offset(e).unsafe_store[alignment=1](r)
         return
+    var pb = fptr_at(c[].b)
     var inner = c[].inner
     var swapped = c[].mode == 1
     var e = e0
@@ -661,7 +661,7 @@ struct _ColCtx(Movable):
 
 
 def _im2col_worker(ctx_addr: Int, job: Int):
-    var c = Pointer[_ColCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)
+    var c = Pointer[_ColCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)
     var t0 = job * c[].per
     var t1 = min(c[].t_out, t0 + c[].per)
     var px = fptr_at(c[].x)
@@ -684,7 +684,7 @@ def _im2col_worker(ctx_addr: Int, job: Int):
 
 def _col2out_worker(ctx_addr: Int, job: Int):
     """out[co, t] = tmp[t, co] for a block of output channels."""
-    var c = Pointer[_ColCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)
+    var c = Pointer[_ColCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)
     var c0 = job * c[].per
     var c1 = min(c[].cout_g, c0 + c[].per)
     var pt = fptr_at(c[].tmp)

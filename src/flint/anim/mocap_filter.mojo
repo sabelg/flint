@@ -779,15 +779,15 @@ def _is_descendant(parents: List[Int], joint: Int, ancestor: Int) -> Bool:
     if joint == ancestor or joint < 0 or ancestor < 0:
         return False
     var cur = joint
-    var guard = 0
-    while cur >= 0 and cur < len(parents) and guard < 128:
+    var iteration_guard = 0
+    while cur >= 0 and cur < len(parents) and iteration_guard < 128:
         var p = parents[cur]
         if p == ancestor:
             return True
         if p == cur:
             return False
         cur = p
-        guard += 1
+        iteration_guard += 1
     return False
 
 
@@ -803,14 +803,14 @@ def _compute_world_quats(
         # Walk up to nearest computed ancestor or root
         var chain = List[Int]()
         var cur = j
-        var guard = 0
-        while cur >= 0 and cur < nj and (not computed[cur]) and guard < 128:
+        var iteration_guard = 0
+        while cur >= 0 and cur < nj and (not computed[cur]) and iteration_guard < 128:
             chain.append(cur)
             var p = parents[cur] if cur < len(parents) else -1
             if p == cur:
                 break
             cur = p
-            guard += 1
+            iteration_guard += 1
         var acc = world[cur] if (cur >= 0 and cur < nj and computed[cur]) else Quat.identity()
         for k in range(len(chain) - 1, -1, -1):
             var idx = chain[k]

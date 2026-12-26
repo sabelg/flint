@@ -42,6 +42,19 @@ import gen_sketch_bridge
 
 
 class TestFlintV6ImportGraphAndCiPlan(unittest.TestCase):
+    def test_package_cache_tracks_native_wasm_worklet(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            audio = root / "src" / "flint" / "audio"
+            audio.mkdir(parents=True)
+            worklet = audio / "wasm_worklet.mojo"
+            worklet.write_text("comptime FRAMES = 128\n")
+            before = flint_import_graph.compute_layer_closures_batch(root, ["audio"])["audio"]
+            worklet.write_text("comptime FRAMES = 256\n")
+            after = flint_import_graph.compute_layer_closures_batch(root, ["audio"])["audio"]
+            self.assertNotEqual(before["exact_source_sha256"], after["exact_source_sha256"])
+            self.assertNotEqual(before["source_sha256"], after["source_sha256"])
+
     def test_package_import_root_matches_shell(self):
         with tempfile.TemporaryDirectory(prefix="flint-pkg-root-") as tmp:
             root = Path(tmp)
@@ -126,6 +139,36 @@ class TestFlintV6ImportGraphAndCiPlan(unittest.TestCase):
             fresh5, _, trigger5 = flint_import_graph.check_binary_fresh(entry, out_bin, [src], root=base)
             self.assertFalse(fresh5, "SHA-256 manifest MUST detect content change even with older mtime")
             self.assertEqual(trigger5, dep_b.resolve())
+
+    def test_studio_cache_requires_matching_linked_revision(self):
+        with tempfile.TemporaryDirectory(prefix="flint-studio-pin-") as tmp:
+            root = Path(tmp)
+            entry = root / "examples" / "studio" / "main.mojo"
+            entry.parent.mkdir(parents=True)
+            entry.write_text("def main(): pass\n", encoding="utf-8")
+            binary = root / "flint-studio"
+            binary.write_bytes(b"fixture")
+            includes = [entry.parent]
+
+            def fresh():
+                return flint_import_graph.check_binary_fresh(entry, binary, includes, root=root)[0]
+
+            with mock.patch.object(flint_import_graph, "_studio_revision", return_value="abc12345"):
+                self.assertFalse(fresh(), "a recent mtime does not verify a Studio pin")
+                flint_import_graph.write_hash_manifest(entry, binary, includes, root=root)
+                self.assertFalse(fresh(), "rewriting a manifest cannot establish the linked revision")
+                flint_import_graph.write_hash_manifest(
+                    entry, binary, includes, root=root, linked_commit="f00f00f0"
+                )
+                self.assertFalse(fresh(), "unchanged sources from a different revision")
+                manifest = flint_import_graph.write_hash_manifest(
+                    entry, binary, includes, root=root, linked_commit="abc12345"
+                )
+                self.assertTrue(fresh())
+                saved = json.loads(manifest.read_text(encoding="utf-8"))
+                del saved["studio_commit"]
+                manifest.write_text(json.dumps(saved), encoding="utf-8")
+                self.assertFalse(fresh(), "legacy manifest without a Studio pin")
 
     def test_ci_plan_narrow_impact_and_budget(self):
         plan = flint_import_graph.compute_ci_plan(
@@ -373,7 +416,7 @@ class TestFlintV6PublishAndTemplates(unittest.TestCase):
         doc = subprocess.run(["bash", str(TOOLS / "flint.sh"), "doctor"], cwd=str(ROOT), capture_output=True, text=True, check=False)
         self.assertEqual(doc.returncode, 0, doc.stderr)
         self.assertIn("FLINT ENGINE ENVIRONMENT DOCTOR", doc.stdout)
-        self.assertIn("[OK]   Mojo 1.2 toolchain", doc.stdout)
+        self.assertIn("[OK]   Mojo 1.3 toolchain", doc.stdout)
 
     def test_flint_fuzz_cli_dry_run_and_qualify_flip_pair(self):
         proc = subprocess.run(
@@ -726,12 +769,21 @@ class TestFlintV6PublishAndTemplates(unittest.TestCase):
             sg_res = subprocess.run(
                 [sys.executable, str(TOOLS / "flint_cli.py"), "run", "--fast", "--project", str(studio_proj), "--", "--headless-smoke"],
                 cwd=str(ROOT),
-                env=mp_env,
+                env=dict(mp_env, XDG_STATE_HOME=str(base / "studio-state")),
                 capture_output=True,
                 text=True,
                 check=False,
             )
-            self.assertEqual(sg_res.returncode, 0, f"studio-game compile+smoke failed:\n{sg_res.stdout}\n{sg_res.stderr}")
+            if sg_res.returncode:
+                diagnostics = sg_res.stdout + "\n" + sg_res.stderr
+                for report in (base / "studio-state").glob("*/crashes/*/crash.txt"):
+                    trace = subprocess.run(
+                        [sys.executable, str(TOOLS / "flint_cli.py"), "crash", "symbolize",
+                         str(report), "--binary", str(studio_proj / "build/smoke-studio-game")],
+                        capture_output=True, text=True, check=False,
+                    )
+                    diagnostics += "\n" + trace.stdout + trace.stderr
+                self.fail(f"studio-game compile+smoke failed ({sg_res.returncode}):\n{diagnostics}")
 
     def test_v10_unified_multi_os_shipping_incremental_engine_so_and_ci_parity(self):
         # 1. `engine-so` registered in COMMAND_REGISTRY & delegated to tools/flint.sh
@@ -2645,7 +2697,7 @@ class TestFlintV20BFailClosedPackagingMultiFileKitsAndFuzzSeeds(unittest.TestCas
             self.assertIn("from flint.platform.ios_window import run_ios_application_main", ipa_shim_txt)
             self.assertIn("from main import main as _flint_user_main", ipa_shim_txt)
 
-            # Compile both auto-generated shims with real Mojo 1.2 --Werror
+            # Compile both auto-generated shims with real Mojo 1.3 --Werror
             mojo_bin, mojo_env = flint_cli._resolve_mojo_env(ROOT)
             if mojo_bin:
                 host_so = base / "libstd_android.so"

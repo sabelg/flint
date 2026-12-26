@@ -5450,7 +5450,7 @@ def test_v7_cross_os_swapchain_mobile_cursor_and_os_cutover() raises:
     var mem = os_virtual_alloc(4096)
     assert_true(mem != 0)
     Pointer[UInt32, origin=MutAnyOrigin](unsafe_from_address=mem)[unsafe_offset=0] = UInt32(0xCAFEBABE)
-    assert_equal(Pointer[UInt32, origin=ImmutAnyOrigin](unsafe_from_address=mem)[unsafe_offset=0], UInt32(0xCAFEBABE))
+    assert_equal(Pointer[UInt32, origin=ImmAnyOrigin](unsafe_from_address=mem)[unsafe_offset=0], UInt32(0xCAFEBABE))
     assert_true(os_wake_address_single(mem))
     assert_true(os_wake_address_all(mem))
     assert_true(os_virtual_free(mem, 4096))
@@ -5595,10 +5595,10 @@ def test_v8_cross_os_kms_mobile_hidraw_input_and_speech() raises:
     Pointer[Int32, origin=MutAnyOrigin](unsafe_from_address=Int(act_addr) + ANATIVE_ACTIVITY_OFF_SDK_VERSION)[unsafe_offset=0] = Int32(34)
     Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=Int(act_addr) + ANATIVE_ACTIVITY_OFF_ASSET_MANAGER)[unsafe_offset=0] = UInt64(0x2222)
     ANativeActivity_onCreate(act_addr, UInt64(0), 0)
-    var fn_pause = Pointer[UInt64, origin=ImmutAnyOrigin](unsafe_from_address=Int(cbs_addr) + ANATIVE_CB_OFF_PAUSE)[unsafe_offset=0]
-    var fn_rect = Pointer[UInt64, origin=ImmutAnyOrigin](unsafe_from_address=Int(cbs_addr) + ANATIVE_CB_OFF_CONTENT_RECT)[unsafe_offset=0]
-    var fn_win_cr = Pointer[UInt64, origin=ImmutAnyOrigin](unsafe_from_address=Int(cbs_addr) + ANATIVE_CB_OFF_WINDOW_CREATED)[unsafe_offset=0]
-    var fn_lowmem = Pointer[UInt64, origin=ImmutAnyOrigin](unsafe_from_address=Int(cbs_addr) + ANATIVE_CB_OFF_LOW_MEMORY)[unsafe_offset=0]
+    var fn_pause = Pointer[UInt64, origin=ImmAnyOrigin](unsafe_from_address=Int(cbs_addr) + ANATIVE_CB_OFF_PAUSE)[unsafe_offset=0]
+    var fn_rect = Pointer[UInt64, origin=ImmAnyOrigin](unsafe_from_address=Int(cbs_addr) + ANATIVE_CB_OFF_CONTENT_RECT)[unsafe_offset=0]
+    var fn_win_cr = Pointer[UInt64, origin=ImmAnyOrigin](unsafe_from_address=Int(cbs_addr) + ANATIVE_CB_OFF_WINDOW_CREATED)[unsafe_offset=0]
+    var fn_lowmem = Pointer[UInt64, origin=ImmAnyOrigin](unsafe_from_address=Int(cbs_addr) + ANATIVE_CB_OFF_LOW_MEMORY)[unsafe_offset=0]
     assert_true(fn_pause != 0 and fn_rect != 0 and fn_win_cr != 0 and fn_lowmem != 0)
     # Invoke wired callbacks directly like Android runtime does
     comptime Cb1 = def(UInt64) thin abi("C") -> None
@@ -5874,8 +5874,8 @@ def test_v9_cross_os_audio_ios_xkb_window_facade_and_kit_plugins() raises:
     var srv_lc = AudioServer(48000, 128)
     var st_lc = GamePresentStateResource()
     var ren_lc = ScalableRenderer(RENDER_TIER_0_HEADLESS_SIMD, 64, 64)
-    var srv_ptr = Optional[Pointer[AudioServer, ImmutAnyOrigin]](
-        Pointer[AudioServer, ImmutAnyOrigin](unsafe_from_address=Int(Pointer(to=srv_lc)))
+    var srv_ptr = Optional[Pointer[AudioServer, ImmAnyOrigin]](
+        Pointer[AudioServer, ImmAnyOrigin](unsafe_from_address=Int(Pointer(to=srv_lc)))
     )
     assert_false(st_lc.audio_paused)
     _consume_lifecycle_transition(LifecycleEvent(LIFECYCLE_PAUSE, 0, 64, 64, 0), st_lc, ren_lc, srv_ptr)
@@ -6119,7 +6119,7 @@ def test_v10_kms_x11_os_wasapi_hidraw_speech_cvars_cutover() raises:
     var mapping = os_mmap_file(mm_path, writable=False)
     assert_true(mapping.valid())
     assert_equal(mapping.size, len(payload_bytes))
-    var ptr_u8 = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=mapping.addr)
+    var ptr_u8 = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=mapping.addr)
     assert_equal(ptr_u8[unsafe_offset=0], UInt8(70))   # 'F'
     assert_equal(ptr_u8[unsafe_offset=16], UInt8(75))  # 'K'
     _ = os_munmap_file(mapping)
@@ -6696,7 +6696,7 @@ def _mock_jni_get_env(vm: UInt64, env_out: Int, ver: Int32) abi("C") -> Int32:
 def _mock_jni_attach(vm: UInt64, env_out: Int, args: Int) abi("C") -> Int32:
     _ = args
     # Convention for this mock: vm + 8 holds the mock JNIEnv* address, vm + 16 is attach counter
-    var env_ptr = Pointer[UInt64, origin=ImmutAnyOrigin](unsafe_from_address=Int(vm) + 8)[unsafe_offset=0]
+    var env_ptr = Pointer[UInt64, origin=ImmAnyOrigin](unsafe_from_address=Int(vm) + 8)[unsafe_offset=0]
     Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=env_out)[unsafe_offset=0] = env_ptr
     var cnt_p = Pointer[Int64, origin=MutAnyOrigin](unsafe_from_address=Int(vm) + 16)
     cnt_p[unsafe_offset=0] = cnt_p[unsafe_offset=0] + Int64(1)
@@ -6719,7 +6719,7 @@ def _mock_jni_get_mid(env: UInt64, cls: UInt64, name_p: Int, sig_p: Int) abi("C"
     _ = sig_p
     if cls == 0 or name_p == 0:
         return UInt64(0)
-    var b0 = Int(Pointer[UInt8, origin=ImmutAnyOrigin](unsafe_from_address=name_p)[unsafe_offset=0])
+    var b0 = Int(Pointer[UInt8, origin=ImmAnyOrigin](unsafe_from_address=name_p)[unsafe_offset=0])
     return UInt64(0x2000 + b0)
 
 
@@ -6769,6 +6769,16 @@ def _mock_jni_exc_check(env: UInt64) abi("C") -> UInt8:
 
 def _v13b_fn_addr[F: AnyType](f: F) -> UInt64:
     return Pointer(to=f).unsafe_bitcast[UInt64]()[unsafe_offset=0]
+
+
+def _v13b_text_sel(name_p: Int) abi("C") -> Int:
+    return 1 if _cstr_eq(name_p, "UTF8String") else 0
+
+
+def _v13b_text_msg(receiver: UInt64, selector: Int) abi("C") -> Int:
+    if selector != 1 or receiver == 0:
+        return 0
+    return Int(receiver)
 
 
 def test_v13b_cvars_archive_console_shift_hud_a11y_mobile_ime_promotion_and_unrender() raises:
@@ -6970,13 +6980,22 @@ def test_v13b_cvars_archive_console_shift_hud_a11y_mobile_ime_promotion_and_unre
     assert_equal(_ios_imp_is_secure_text_entry(UInt64(1), 0), UInt8(0))
     iw.set_virtual_keyboard(True, VKB_TYPE_PASSWORD)
     assert_equal(_ios_imp_is_secure_text_entry(UInt64(1), 0), UInt8(1))
-    # Deliver UTF-8 text & deleteBackward through ObjC UIKeyInput IMPs
-    var sample_txt = String("hi!")
+    # macOS loads libobjc even without UIKit. Mock UTF8String dispatch
+    # so objc_msgSend never receives the raw bytes as an NSString.
+    var sample_txt = String("hi!é")
+    ios_bridge_bind_objc_runtime(
+        Int(_v13b_fn_addr(_v13b_text_sel)), Int(_v13b_fn_addr(_v13b_text_msg)), 0, iw.backing_scale
+    )
     _ios_imp_insert_text(UInt64(1), 0, UInt64(Int(sample_txt.as_c_string_span().ptr())))
-    _ = sample_txt.byte_length()
+    var objc_text = iw.drain_text_input()
+    # Exercise the host fallback separately, with runtime dispatch disabled.
+    ios_bridge_bind_objc_runtime(0, 0, 0, iw.backing_scale)
+    _ios_imp_insert_text(UInt64(1), 0, UInt64(Int(sample_txt.as_c_string_span().ptr())))
+    ios_bridge_bind_objc_runtime(iw.fn_sel_reg, iw.fn_msg_send, iw.fn_msg_send_stret, iw.backing_scale)
     _ios_imp_delete_backward(UInt64(1), 0)
     _ios_imp_delete_backward(UInt64(1), 0)
-    assert_equal(iw.drain_text_input(), "hi!")
+    assert_equal(objc_text, sample_txt)
+    assert_equal(iw.drain_text_input(), sample_txt)
     assert_equal(iw.drain_delete_backward_count(), 2)
 
     # CADisplayLink ProMotion 60-120 Hz pacing & thermal throttling step-down
@@ -7643,13 +7662,13 @@ def _v20b_android_worker_main(ctx: Int) abi("C"):
     if ctx == 0:
         return
     var p = Pointer[Atomic[Int64], origin=MutAnyOrigin](unsafe_from_address=ctx)
-    _ = p[unsafe_offset=0].fetch_add[ordering=Ordering.RELEASE](Int64(1))
+    _ = p[unsafe_offset=0].fetch_add[ordering=Ordering.release](Int64(1))
     # Wait cleanly until onDestroy sets cancel flag (capped so test never hangs)
     var spins = 0
     while not android_worker_cancel_requested() and spins < 200:
         os_sleep_ms(1)
         spins += 1
-    _ = p[unsafe_offset=1].fetch_add[ordering=Ordering.RELEASE](Int64(1))
+    _ = p[unsafe_offset=1].fetch_add[ordering=Ordering.release](Int64(1))
 
 
 def _v20b_ios_main_entry(ctx: Int) abi("C"):
@@ -7690,7 +7709,7 @@ def test_v20b_mobile_trampolines_and_gamepad_metadata() raises:
     for _ in range(200):
         var started = Pointer[Atomic[Int64], origin=MutAnyOrigin](
             unsafe_from_address=Int(worker_counters.unsafe_ptr())
-        )[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()
+        )[unsafe_offset=0].load[ordering=Ordering.acquire]()
         if started > 0:
             break
         os_sleep_ms(1)
@@ -7700,13 +7719,13 @@ def test_v20b_mobile_trampolines_and_gamepad_metadata() raises:
     assert_equal(
         Pointer[Atomic[Int64], origin=MutAnyOrigin](
             unsafe_from_address=Int(worker_counters.unsafe_ptr())
-        )[unsafe_offset=0].load[ordering=Ordering.ACQUIRE](),
+        )[unsafe_offset=0].load[ordering=Ordering.acquire](),
         Int64(1),
     )
 
     # Invoke the registered ANativeActivityCallbacks.onDestroy pointer -> signals cancel & joins cleanly!
     var on_destroy_addr = Int(
-        Pointer[UInt64, origin=ImmutAnyOrigin](
+        Pointer[UInt64, origin=ImmAnyOrigin](
             unsafe_from_address=Int(fake_cb.unsafe_ptr()) + ANATIVE_CB_OFF_DESTROY
         )[unsafe_offset=0]
     )
@@ -7720,7 +7739,7 @@ def test_v20b_mobile_trampolines_and_gamepad_metadata() raises:
     assert_equal(
         Pointer[Atomic[Int64], origin=MutAnyOrigin](
             unsafe_from_address=Int(worker_counters.unsafe_ptr()) + 8
-        )[unsafe_offset=0].load[ordering=Ordering.ACQUIRE](),
+        )[unsafe_offset=0].load[ordering=Ordering.acquire](),
         Int64(1),
     )
     assert_false(android_join_worker_thread())  # idempotent after clean join
@@ -7816,7 +7835,7 @@ def _cstr_eq(ptr: Int, target: String) -> Bool:
     if ptr == 0:
         return False
     var tb = target.as_bytes()
-    var p = Pointer[UInt8, origin=ImmutAnyOrigin](unsafe_from_address=ptr)
+    var p = Pointer[UInt8, origin=ImmAnyOrigin](unsafe_from_address=ptr)
     for i in range(len(tb)):
         if p[unsafe_offset=i] != tb[i]:
             return False
@@ -7876,7 +7895,7 @@ def _v21b_jni_call_static_obj_a(env: UInt64, cls: UInt64, mid: UInt64, args_p: I
     _ = env
     _ = cls
     if mid == UInt64(0x2101) and args_p != 0:
-        var dev_id = Int(Pointer[Int64, origin=ImmutAnyOrigin](unsafe_from_address=args_p)[unsafe_offset=0])
+        var dev_id = Int(Pointer[Int64, origin=ImmAnyOrigin](unsafe_from_address=args_p)[unsafe_offset=0])
         if dev_id == 101:
             return UInt64(0xA101)
         if dev_id == 202:

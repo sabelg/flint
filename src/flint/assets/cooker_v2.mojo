@@ -710,9 +710,9 @@ def _load_bundle_from_cache(cache_path: String, expected_rel_path: String = "") 
 def _embed_tex_is_normal_path(path: String) -> Bool:
     var low = path.lower()
     return (
-        low.find("normal") >= 0
-        or low.find("_nrm") >= 0
-        or low.find("bump") >= 0
+        low.find("normal").or_else(-1) >= 0
+        or low.find("_nrm").or_else(-1) >= 0
+        or low.find("bump").or_else(-1) >= 0
     )
 
 
@@ -720,18 +720,18 @@ def _embed_tex_is_linear_path(path: String) -> Bool:
     var low = path.lower()
     return (
         _embed_tex_is_normal_path(low)
-        or low.find("rough") >= 0
-        or low.find("metal") >= 0
-        or low.find("orm") >= 0
-        or low.find("occl") >= 0
-        or low.find("_ao") >= 0
-        or low.find("ao.") >= 0
+        or low.find("rough").or_else(-1) >= 0
+        or low.find("metal").or_else(-1) >= 0
+        or low.find("orm").or_else(-1) >= 0
+        or low.find("occl").or_else(-1) >= 0
+        or low.find("_ao").or_else(-1) >= 0
+        or low.find("ao.").or_else(-1) >= 0
     )
 
 
 def _basename_lower(path: String) -> String:
-    var slash = path.rfind("/")
-    var bslash = path.rfind("\\")
+    var slash = path.rfind("/").or_else(-1)
+    var bslash = path.rfind("\\").or_else(-1)
     var cut = max(slash, bslash)
     if cut >= 0 and cut + 1 < path.byte_length():
         return String(path[byte=cut + 1 : path.byte_length()]).lower()
@@ -967,7 +967,7 @@ struct _Bc5StripEncodeCtx(Copyable, ImplicitlyCopyable, Movable):
 
 
 def _bc5_strip_encode_worker(ctx_addr: Int, strip_idx: Int):
-    ref c = Pointer[_Bc5StripEncodeCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    ref c = Pointer[_Bc5StripEncodeCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
     var by0 = strip_idx * c.strip_block_rows
     var by1 = min(c.bh, by0 + c.strip_block_rows)
     if by0 >= by1:
@@ -975,7 +975,7 @@ def _bc5_strip_encode_worker(ctx_addr: Int, strip_idx: Int):
     var y0 = by0 * 4
     var y1 = min(c.height, by1 * 4)
     var sh = y1 - y0
-    var src = Pointer[Vec3, ImmutAnyOrigin](unsafe_from_address=c.norms_ptr)
+    var src = Pointer[Vec3, ImmAnyOrigin](unsafe_from_address=c.norms_ptr)
     var strip_n = List[Vec3](capacity=c.width * sh)
     var base_px = y0 * c.width
     for i in range(c.width * sh):
@@ -1985,6 +1985,18 @@ def pack_workspace_incremental(
     """Builds a valid `.flpk` v3 archive by raw-copying unchanged pre-compressed entry slabs
     directly from `prior_flpk_path` (zero decompression, zero LZ4 re-compression!) and appending
     only `fresh_chunks` for dirty/new assets (`#068`)."""
+    return _pack_workspace_incremental(
+        prior_flpk_path, keep_asset_uuids, fresh_chunks, page_align, List[String]()
+    )
+
+
+def _pack_workspace_incremental(
+    prior_flpk_path: String,
+    keep_asset_uuids: List[AssetUuid],
+    fresh_chunks: List[FlpkBuildChunk],
+    page_align: Bool,
+    workspace_paths: List[String],
+) -> IncrementalPackResult:
     var res = IncrementalPackResult()
     var prior = FlpkV3MappedArchive.open(prior_flpk_path)
     if not prior.valid:
@@ -2085,6 +2097,33 @@ def pack_workspace_incremental(
     if UInt64(n) > FLPK_MAX_ENTRIES:
         prior.close()
         return res^
+    # A full cook emits each asset in directory traversal order. Appending
+    # dirty assets after reused ones otherwise changes the TOC and payload
+    # offsets. Link indices backwards to preserve each bundle's subchunk order
+    # without moving compressed data or sorting by numeric sub-ID.
+    var order = List[Int](capacity=n)
+    if len(workspace_paths) == 0:
+        for i in range(n):
+            order.append(i)
+    else:
+        var first = Dict[String, Int]()
+        var following = List[Int](length=n, fill=-1)
+        for i in range(n - 1, -1, -1):
+            ref path = entries[i].rel_path
+            following[i] = first.get(path, -1)
+            first[path] = i
+        for path in workspace_paths:
+            var idx = first.get(path, -1)
+            if idx < 0:
+                prior.close()
+                return res^
+            while idx >= 0:
+                order.append(idx)
+                idx = following[idx]
+        if len(order) != n:
+            prior.close()
+            return res^
+
     var hcap = 0 if n == 0 else 16
     while n > 0 and hcap < max(16, n * 2):
         if UInt64(hcap) > FLPK_MAX_HASH_CAP // 2:
@@ -2101,7 +2140,7 @@ def pack_workspace_incremental(
     var wide_bytes = 0
     var max_path_len = 0
     for i in range(n):
-        ref p = entries[i].rel_path
+        ref p = entries[order[i]].rel_path
         var plen = p.byte_length()
         if plen > max_path_len:
             max_path_len = plen
@@ -2119,7 +2158,7 @@ def pack_workspace_incremental(
     var str_packed = List[UInt32](capacity=n)
     var path_offsets = Dict[String, UInt32]()
     for i in range(n):
-        ref e = entries[i]
+        ref e = entries[order[i]]
         var cached_off = path_offsets.get(e.rel_path)
         if cached_off:
             str_packed.append(cached_off.value())
@@ -2150,7 +2189,7 @@ def pack_workspace_incremental(
     var cur_off = _inc_align_up(meta_end, slab_align) if n > 0 else meta_end
     var offsets = List[Int](capacity=n)
     for i in range(n):
-        var slen = entries[i].stored_len()
+        var slen = entries[order[i]].stored_len()
         cur_off = _inc_align_up(cur_off, slab_align if slen >= 4096 and page_align else 64)
         offsets.append(cur_off)
         cur_off += slen
@@ -2169,7 +2208,7 @@ def pack_workspace_incremental(
     var p_sub = List[UInt16](length=hcap, fill=0)
 
     for i in range(n):
-        ref e = entries[i]
+        ref e = entries[order[i]]
         var ins_hi = e.uuid.hi
         var ins_lo = e.uuid.lo
         var ins_toc = UInt32(i)
@@ -2229,7 +2268,7 @@ def pack_workspace_incremental(
     _inc_put_u64_le(out, UInt64(0))
 
     for i in range(n):
-        ref e = entries[i]
+        ref e = entries[order[i]]
         _inc_put_u64_le(out, e.uuid.hi)
         _inc_put_u64_le(out, e.uuid.lo)
         _inc_put_u64_le(out, fnv64_str(e.rel_path))
@@ -2275,7 +2314,7 @@ def pack_workspace_incremental(
     out.resize(total_bytes, UInt8(0))
     var out_base = Int(out.unsafe_ptr())
     for i in range(n):
-        ref e = entries[i]
+        ref e = entries[order[i]]
         var slen = e.stored_len()
         if slen <= 0:
             continue
@@ -2769,8 +2808,8 @@ def cook_workspace(
                 rep.elapsed_ms = (get_time() - t0) * 1000.0
                 return rep^
 
-            var inc_res = pack_workspace_incremental(
-                output_flpk, keep_uuids, dirty_chunks, page_align=page_align
+            var inc_res = _pack_workspace_incremental(
+                output_flpk, keep_uuids, dirty_chunks, page_align, rel_paths
             )
             if inc_res.ok and len(inc_res.flpk_bytes) >= FLPK_HEADER_BYTES:
                 rep.ok = write_file_durable(output_flpk, inc_res.flpk_bytes)

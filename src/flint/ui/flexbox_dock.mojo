@@ -1177,7 +1177,8 @@ struct DockSpace(Copyable, Movable):
         var frac = scaled % 1000000
         var digits = String(frac)
         while digits.byte_length() < 6:
-            digits = "0" + digits
+            var updated_digits = "0" + digits
+            digits = updated_digits^
         return "0." + digits
 
     def save_json(self) -> String:

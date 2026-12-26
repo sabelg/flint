@@ -605,15 +605,17 @@ def _undir_edge_key_mq(a: Int, b: Int) -> UInt64:
 
 
 def compute_signed_volume(mesh: NativeMesh) -> Float64:
-    """Exact polyhedral signed volume (positive for outward-oriented closed manifold)."""
+    """Exact polyhedral signed volume computed directly in Float64 (positive for outward manifold)."""
     var nt = len(mesh.indices) // 3
     var vol6 = Float64(0.0)
     for t in range(nt):
         var p0 = _vert_pos(mesh, mesh.indices[t * 3])
         var p1 = _vert_pos(mesh, mesh.indices[t * 3 + 1])
         var p2 = _vert_pos(mesh, mesh.indices[t * 3 + 2])
-        var cr = p1.cross(p2)
-        vol6 += Float64(p0.dot(cr))
+        var x0 = Float64(p0.x); var y0 = Float64(p0.y); var z0 = Float64(p0.z)
+        var x1 = Float64(p1.x); var y1 = Float64(p1.y); var z1 = Float64(p1.z)
+        var x2 = Float64(p2.x); var y2 = Float64(p2.y); var z2 = Float64(p2.z)
+        vol6 += x0 * (y1 * z2 - z1 * y2) + y0 * (z1 * x2 - x1 * z2) + z0 * (x1 * y2 - y1 * x2)
     return vol6 / 6.0
 
 

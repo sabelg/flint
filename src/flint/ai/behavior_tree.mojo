@@ -3256,7 +3256,7 @@ struct BehaviorTreeComponent(SerializableComponent):
 
 
 def _ai_bin_write[C: SerializableComponent](comp_addr: Int, writer_addr: Int):
-    ref comp = Pointer[C, ImmutAnyOrigin](unsafe_from_address=comp_addr)[unsafe_offset=0]
+    ref comp = Pointer[C, ImmAnyOrigin](unsafe_from_address=comp_addr)[unsafe_offset=0]
     ref out = Pointer[BlobWriter, MutAnyOrigin](unsafe_from_address=writer_addr)[unsafe_offset=0]
     out.begin(C.SCHEMA_FOURCC, C.SCHEMA_VERSION)
     comp.write_bin(out)
@@ -3270,7 +3270,7 @@ def _ai_bin_read[C: SerializableComponent](comp_addr: Int, reader_addr: Int) -> 
         var val = C.read_bin(reader, ver)
         reader.leave()
         var dst = Pointer[C, MutAnyOrigin](unsafe_from_address=comp_addr)
-        __get_address_as_uninit_lvalue(dst._mlir_value) = val^
+        dst.unsafe_write(val^)
         return True
     except:
         return False
@@ -3390,8 +3390,8 @@ def _tick_one_bt_entity(
 
     if has_tasks:
         if nav_addr != 0 and phys_addr != 0 and tac_addr != 0:
-            ref nav_ref = Pointer[NavPluginStateResource, ImmutAnyOrigin](unsafe_from_address=nav_addr)[unsafe_offset=0]
-            ref phys_ref = Pointer[PhysicsWorld, ImmutAnyOrigin](unsafe_from_address=phys_addr)[unsafe_offset=0]
+            ref nav_ref = Pointer[NavPluginStateResource, ImmAnyOrigin](unsafe_from_address=nav_addr)[unsafe_offset=0]
+            ref phys_ref = Pointer[PhysicsWorld, ImmAnyOrigin](unsafe_from_address=phys_addr)[unsafe_offset=0]
             ref tac_ref = Pointer[TacticalAiResource, MutAnyOrigin](unsafe_from_address=tac_addr)[unsafe_offset=0]
             if use_shared:
                 ref reg = Pointer[BehaviorTreeAssetRegistry, MutAnyOrigin](unsafe_from_address=reg_addr)[unsafe_offset=0]
@@ -3408,8 +3408,8 @@ def _tick_one_bt_entity(
                     tac_ref.cover_map, tac_ref.eqs_manager, step_dt, e,
                 )
         elif nav_addr != 0 and phys_addr != 0:
-            ref nav_ref = Pointer[NavPluginStateResource, ImmutAnyOrigin](unsafe_from_address=nav_addr)[unsafe_offset=0]
-            ref phys_ref = Pointer[PhysicsWorld, ImmutAnyOrigin](unsafe_from_address=phys_addr)[unsafe_offset=0]
+            ref nav_ref = Pointer[NavPluginStateResource, ImmAnyOrigin](unsafe_from_address=nav_addr)[unsafe_offset=0]
+            ref phys_ref = Pointer[PhysicsWorld, ImmAnyOrigin](unsafe_from_address=phys_addr)[unsafe_offset=0]
             if use_shared:
                 ref reg = Pointer[BehaviorTreeAssetRegistry, MutAnyOrigin](unsafe_from_address=reg_addr)[unsafe_offset=0]
                 btc.last_status = btc.tasks.tick_with_physics(
@@ -3423,7 +3423,7 @@ def _tick_one_bt_entity(
                     nav_ref.primary_navmesh(), phys_ref, step_dt,
                 )
         elif nav_addr != 0:
-            ref nav_ref = Pointer[NavPluginStateResource, ImmutAnyOrigin](unsafe_from_address=nav_addr)[unsafe_offset=0]
+            ref nav_ref = Pointer[NavPluginStateResource, ImmAnyOrigin](unsafe_from_address=nav_addr)[unsafe_offset=0]
             if use_shared:
                 ref reg = Pointer[BehaviorTreeAssetRegistry, MutAnyOrigin](unsafe_from_address=reg_addr)[unsafe_offset=0]
                 btc.last_status = btc.tasks.tick(
@@ -3437,7 +3437,7 @@ def _tick_one_bt_entity(
                     nav_ref.primary_navmesh(), step_dt,
                 )
         else:
-            ref empty_nav = Pointer[NavMesh, ImmutAnyOrigin](unsafe_from_address=empty_nav_addr)[unsafe_offset=0]
+            ref empty_nav = Pointer[NavMesh, ImmAnyOrigin](unsafe_from_address=empty_nav_addr)[unsafe_offset=0]
             if use_shared:
                 ref reg = Pointer[BehaviorTreeAssetRegistry, MutAnyOrigin](unsafe_from_address=reg_addr)[unsafe_offset=0]
                 btc.last_status = btc.tasks.tick(
@@ -3535,7 +3535,7 @@ def _sys_ai_behavior_tree_tick(
         e: Entity,
         btc_ptr: Pointer[BehaviorTreeComponent, MutAnyOrigin],
         lt_ptr: Pointer[LocalTransform, MutAnyOrigin],
-    ) capturing:
+    ) {ref}:
         _tick_one_bt_entity(
             e, btc_ptr, Int(lt_ptr), False,
             res_addr, reg_addr, tac_addr, nav_addr, phys_addr, empty_nav_addr, dt,
@@ -3546,7 +3546,7 @@ def _sys_ai_behavior_tree_tick(
         btc_ptr: Pointer[BehaviorTreeComponent, MutAnyOrigin],
         lt_ptr: Pointer[LocalTransform, MutAnyOrigin],
         _par_ptr: Pointer[Parent, MutAnyOrigin],
-    ) capturing:
+    ) {ref}:
         _tick_one_bt_entity(
             e, btc_ptr, Int(lt_ptr), True,
             res_addr, reg_addr, tac_addr, nav_addr, phys_addr, empty_nav_addr, dt,
@@ -3555,17 +3555,17 @@ def _sys_ai_behavior_tree_tick(
     def _visit_bt_no_lt(
         e: Entity,
         btc_ptr: Pointer[BehaviorTreeComponent, MutAnyOrigin],
-    ) capturing:
+    ) {ref}:
         _tick_one_bt_entity(
             e, btc_ptr, 0, False,
             res_addr, reg_addr, tac_addr, nav_addr, phys_addr, empty_nav_addr, dt,
         )
 
     if tid_lt >= 0:
-        _ = world.for_each2[BehaviorTreeComponent, LocalTransform, _visit_bt_lt_root](without_mask=b_par)
+        _ = world.for_each2[BehaviorTreeComponent, LocalTransform](_visit_bt_lt_root, without_mask=b_par)
         if tid_par >= 0:
-            _ = world.for_each3[BehaviorTreeComponent, LocalTransform, Parent, _visit_bt_lt_child]()
-    _ = world.for_each1[BehaviorTreeComponent, _visit_bt_no_lt](without_mask=b_lt)
+            _ = world.for_each3[BehaviorTreeComponent, LocalTransform, Parent](_visit_bt_lt_child)
+    _ = world.for_each1[BehaviorTreeComponent](_visit_bt_no_lt, without_mask=b_lt)
     _ = len(empty_nav.polys)
 
 

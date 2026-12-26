@@ -1383,7 +1383,7 @@ def _stat_mode_octal(path: String) -> UInt32:
     var buf = List[UInt8](length=256, fill=0)
     if external_call["lstat", Int32](owned.as_c_string_span(), buf.unsafe_ptr()) != 0:
         return 0
-    var mode = Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=Int(buf.unsafe_ptr()) + MODE_OFF)[unsafe_offset=0]
+    var mode = Pointer[UInt32, ImmAnyOrigin](unsafe_from_address=Int(buf.unsafe_ptr()) + MODE_OFF)[unsafe_offset=0]
     _ = len(buf)
     return mode & UInt32(0o777)
 
@@ -1412,7 +1412,7 @@ def test_f_mcp_v2_end_to_end(tmp_root: String, mut pool: JobPool) raises:
     var tools_arr = d_list.object_get(d_list.object_get(d_list.root, "result"), "tools")
     _assert(d_list.valid and d_list.array_size(tools_arr) >= 18, "tools/list must expose all 14 baseline + 4 M0 MCP tools")
     _assert(
-        r_list.find('"render.configure_npr_cel"') >= 0 and r_list.find('"render.trigger_post_fx"') >= 0,
+        r_list.find('"render.configure_npr_cel"').or_else(-1) >= 0 and r_list.find('"render.trigger_post_fx"').or_else(-1) >= 0,
         "tools/list must include render.configure_npr_cel and render.trigger_post_fx",
     )
 
@@ -1642,15 +1642,15 @@ def test_f_mcp_v2_end_to_end(tmp_root: String, mut pool: JobPool) raises:
     # 9. Verify `auth_token` enforcement on `McpServerV2`
     var auth_mcp = McpServerV2(workspace_root=tmp_root, auth_token="flint-secret-token-42")
     var r_unauth = auth_mcp.handle_jsonrpc('{"jsonrpc":"2.0","id":20,"method":"tools/list","params":{}}', studio, assets, pool)
-    _assert(r_unauth.find("-32001") >= 0, "unauthenticated tools/list must fail with -32001 (unauthorized)")
+    _assert(r_unauth.find("-32001").or_else(-1) >= 0, "unauthenticated tools/list must fail with -32001 (unauthorized)")
     var r_bad_tok = auth_mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":21,"method":"initialize","params":{"auth_token":"wrong-token"}}', studio, assets, pool
     )
-    _assert(r_bad_tok.find("-32001") >= 0, "wrong auth_token initialize must fail with -32001 (unauthorized)")
+    _assert(r_bad_tok.find("-32001").or_else(-1) >= 0, "wrong auth_token initialize must fail with -32001 (unauthorized)")
     var r_good_tok = auth_mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":22,"method":"initialize","params":{"auth_token":"flint-secret-token-42"}}', studio, assets, pool
     )
-    _assert(r_good_tok.find('"protocolVersion"') >= 0, "valid auth_token initialize must succeed")
+    _assert(r_good_tok.find('"protocolVersion"').or_else(-1) >= 0, "valid auth_token initialize must succeed")
 
     # 10. Default `0700` runtime dir + `0600` socket mode + `SO_PEERCRED` verification
     var def_sock = default_mcp_socket_path()
@@ -1678,7 +1678,7 @@ def test_f_mcp_v2_end_to_end(tmp_root: String, mut pool: JobPool) raises:
     _assert(bad_cli1.send_raw_bytes(_str_bytes("Content-Length: -99\r\n\r\n{}")), "send negative Content-Length failed")
     _ = listener.poll_once(mcp, studio, assets, pool)
     var bad_r1 = bad_cli1.recv_response_blocking(timeout_ms=500)
-    _assert(bad_r1[0] and bad_r1[1].find("-32600") >= 0, "negative Content-Length must receive -32600 error")
+    _assert(bad_r1[0] and bad_r1[1].find("-32600").or_else(-1) >= 0, "negative Content-Length must receive -32600 error")
     _assert(listener.client_count() == 0, "bad_cli1 slot must be closed and reset")
     bad_cli1.close()
 
@@ -1700,7 +1700,7 @@ def test_f_mcp_v2_end_to_end(tmp_root: String, mut pool: JobPool) raises:
     _assert(client.send_raw_request('{"jsonrpc":"2.0","id":101,"method":"ping"}'), "send ping failed")
     _ = listener.poll_once(mcp, studio, assets, pool)
     var got1 = client.recv_response_blocking(timeout_ms=500)
-    _assert(got1[0] and got1[1].find('"id":101') >= 0, "Unix socket Content-Length ping round-trip failed")
+    _assert(got1[0] and got1[1].find('"id":101').or_else(-1) >= 0, "Unix socket Content-Length ping round-trip failed")
 
     # Before `initialize` a socket client may only ping: tool calls are refused with -32002.
     _assert(
@@ -1709,7 +1709,7 @@ def test_f_mcp_v2_end_to_end(tmp_root: String, mut pool: JobPool) raises:
     )
     _ = listener.poll_once(mcp, studio, assets, pool)
     var got_pre = client.recv_response_blocking(timeout_ms=500)
-    _assert(got_pre[0] and got_pre[1].find("-32002") >= 0, "pre-initialize tools/call must be refused with -32002: " + got_pre[1])
+    _assert(got_pre[0] and got_pre[1].find("-32002").or_else(-1) >= 0, "pre-initialize tools/call must be refused with -32002: " + got_pre[1])
     _assert(
         client.send_raw_request('{"jsonrpc":"2.0","id":1012,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"sock-test"}}}'),
         "send socket initialize failed",
@@ -1717,7 +1717,7 @@ def test_f_mcp_v2_end_to_end(tmp_root: String, mut pool: JobPool) raises:
     _ = listener.poll_once(mcp, studio, assets, pool)
     var got_init = client.recv_response_blocking(timeout_ms=500)
     _assert(
-        got_init[0] and got_init[1].find('"protocolVersion":"2025-06-18"') >= 0 and got_init[1].find('"listChanged":false') >= 0,
+        got_init[0] and got_init[1].find('"protocolVersion":"2025-06-18"').or_else(-1) >= 0 and got_init[1].find('"listChanged":false').or_else(-1) >= 0,
         "socket initialize must negotiate 2025-06-18 and advertise listChanged:false: " + got_init[1],
     )
 
@@ -1727,7 +1727,7 @@ def test_f_mcp_v2_end_to_end(tmp_root: String, mut pool: JobPool) raises:
     )
     _ = listener.poll_once(mcp, studio, assets, pool)
     var got2 = client.recv_response_blocking(timeout_ms=500)
-    _assert(got2[0] and got2[1].find('"McpCrate"') >= 0, "Persistent Unix socket 2nd call failed")
+    _assert(got2[0] and got2[1].find('"McpCrate"').or_else(-1) >= 0, "Persistent Unix socket 2nd call failed")
     client.close()
 
     # 12. Large `> 256 KiB` EAGAIN-safe JSON-RPC payload round-trip (`SO_SNDBUF = 16 KiB` + `poll(POLLOUT)`)!
@@ -4132,7 +4132,7 @@ def test_m_mcp_socket_path_stdlib_open_coexistence() raises:
     var uid_str = String(Int(external_call["getuid", UInt32]()))
     _assert(sock_path.startswith("/"), "default_mcp_socket_path must be absolute: " + sock_path)
     _assert(sock_path.endswith("/mcp.sock"), "default_mcp_socket_path must end with /mcp.sock: " + sock_path)
-    _assert(sock_path.find(uid_str) >= 0, "default_mcp_socket_path must include uid: " + sock_path)
+    _assert(sock_path.find(uid_str).or_else(-1) >= 0, "default_mcp_socket_path must include uid: " + sock_path)
     print("    [OK] MCP default_mcp_socket_path + stdlib open() coexistence passed (" + sock_path + ")!")
 
 
@@ -4181,22 +4181,22 @@ def test_o_mcp_v2_m0_scene_and_transform_tools(tmp_root: String, mut pool: JobPo
     _ = mcp.handle_jsonrpc('{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}', studio, assets, pool)  # 2025-06-18: tool results carry structuredContent
 
     var r_list = mcp.handle_jsonrpc('{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}', studio, assets, pool)
-    _assert(r_list.find('"scene.save"') >= 0, "tools/list missing scene.save")
-    _assert(r_list.find('"scene.load"') >= 0, "tools/list missing scene.load")
-    _assert(r_list.find('"scene.set_entity_enabled"') >= 0, "tools/list missing scene.set_entity_enabled")
-    _assert(r_list.find('"entity.set_transform"') >= 0, "tools/list missing entity.set_transform")
+    _assert(r_list.find('"scene.save"').or_else(-1) >= 0, "tools/list missing scene.save")
+    _assert(r_list.find('"scene.load"').or_else(-1) >= 0, "tools/list missing scene.load")
+    _assert(r_list.find('"scene.set_entity_enabled"').or_else(-1) >= 0, "tools/list missing scene.set_entity_enabled")
+    _assert(r_list.find('"entity.set_transform"').or_else(-1) >= 0, "tools/list missing entity.set_transform")
 
     var r_sp = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ecs.spawn_entity","arguments":{"name":"M0Box","position":[0.0,1.0,0.0]}}}',
         studio, assets, pool,
     )
-    _assert(r_sp.find('"entity_id":0') >= 0, "spawn_entity failed: " + r_sp)
+    _assert(r_sp.find('"entity_id":0').or_else(-1) >= 0, "spawn_entity failed: " + r_sp)
 
     var r_xf = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"entity.set_transform","arguments":{"entity_id":0,"position":[4.0,2.0,-1.0],"rotation":[0.0,0.0,0.0,1.0],"scale":[2.0,2.0,2.0]}}}',
         studio, assets, pool,
     )
-    _assert(r_xf.find('\\"ok\\":true') >= 0, "entity.set_transform failed: " + r_xf)
+    _assert(r_xf.find('\\"ok\\":true').or_else(-1) >= 0, "entity.set_transform failed: " + r_xf)
     _assert(abs(studio.entities[0].translation.x - Float32(4.0)) < Float32(1.0e-4), "entity.set_transform did not move x")
 
     var r_dis = mcp.handle_jsonrpc(
@@ -4204,7 +4204,7 @@ def test_o_mcp_v2_m0_scene_and_transform_tools(tmp_root: String, mut pool: JobPo
         studio, assets, pool,
     )
     _assert(
-        r_dis.find('\\"ok\\":true') >= 0 and not studio.entities[0].enabled and studio.entities[0].visible,
+        r_dis.find('\\"ok\\":true').or_else(-1) >= 0 and not studio.entities[0].enabled and studio.entities[0].visible,
         "scene.set_entity_enabled false must clear Enabled and leave Visible alone: " + r_dis,
     )
 
@@ -4212,7 +4212,7 @@ def test_o_mcp_v2_m0_scene_and_transform_tools(tmp_root: String, mut pool: JobPo
         '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"ecs.query_entities","arguments":{"visible_only":true}}}',
         studio, assets, pool,
     )
-    _assert(r_qv.find('\\"count\\":0') >= 0, "visible_only query should exclude disabled entity: " + r_qv)
+    _assert(r_qv.find('\\"count\\":0').or_else(-1) >= 0, "visible_only query should exclude disabled entity: " + r_qv)
 
     _ = studio.undo()
     _assert(studio.entities[0].enabled, "undo did not re-enable entity")
@@ -4223,56 +4223,56 @@ def test_o_mcp_v2_m0_scene_and_transform_tools(tmp_root: String, mut pool: JobPo
         '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"scene.save","arguments":{"path":"scenes/m0_unit.flscn"}}}',
         studio, assets, pool,
     )
-    _assert(r_sv.find('\\"ok\\":true') >= 0 and file_size(proj + "/scenes/m0_unit.flscn") > 0, "scene.save failed")
+    _assert(r_sv.find('\\"ok\\":true').or_else(-1) >= 0 and file_size(proj + "/scenes/m0_unit.flscn") > 0, "scene.save failed")
 
     # Negative / traversal boundary checks
     var r_bad1 = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"scene.save","arguments":{"path":"../escape.flscn"}}}',
         studio, assets, pool,
     )
-    _assert(r_bad1.find('"isError":true') >= 0, "scene.save must reject traversal")
+    _assert(r_bad1.find('"isError":true').or_else(-1) >= 0, "scene.save must reject traversal")
     var r_bad2 = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"entity.set_transform","arguments":{"entity_id":0,"position":[1.0,2.0]}}}',
         studio, assets, pool,
     )
-    _assert(r_bad2.find('"isError":true') >= 0, "entity.set_transform must reject 2-element position")
+    _assert(r_bad2.find('"isError":true').or_else(-1) >= 0, "entity.set_transform must reject 2-element position")
     var r_bad3 = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"scene.set_entity_enabled","arguments":{"entity_id":0}}}',
         studio, assets, pool,
     )
-    _assert(r_bad3.find('"isError":true') >= 0, "scene.set_entity_enabled must require enabled bool")
+    _assert(r_bad3.find('"isError":true').or_else(-1) >= 0, "scene.set_entity_enabled must require enabled bool")
 
     # Reject fractional / non-finite entity_id and empty-stem .flscn paths
     var r_frac1 = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":91,"method":"tools/call","params":{"name":"entity.set_transform","arguments":{"entity_id":0.5,"position":[9.0,9.0,9.0]}}}',
         studio, assets, pool,
     )
-    _assert(r_frac1.find('"isError":true') >= 0, "entity.set_transform must reject fractional entity_id 0.5")
+    _assert(r_frac1.find('"isError":true').or_else(-1) >= 0, "entity.set_transform must reject fractional entity_id 0.5")
     var r_frac2 = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":92,"method":"tools/call","params":{"name":"scene.set_entity_enabled","arguments":{"entity_id":0.5,"enabled":false}}}',
         studio, assets, pool,
     )
-    _assert(r_frac2.find('"isError":true') >= 0, "scene.set_entity_enabled must reject fractional entity_id 0.5")
+    _assert(r_frac2.find('"isError":true').or_else(-1) >= 0, "scene.set_entity_enabled must reject fractional entity_id 0.5")
     var r_frac3 = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":93,"method":"tools/call","params":{"name":"entity.set_transform","arguments":{"entity_id":1.5,"position":[9.0,9.0,9.0]}}}',
         studio, assets, pool,
     )
-    _assert(r_frac3.find('"isError":true') >= 0, "entity.set_transform must reject fractional entity_id 1.5")
+    _assert(r_frac3.find('"isError":true').or_else(-1) >= 0, "entity.set_transform must reject fractional entity_id 1.5")
     var r_stem1 = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":94,"method":"tools/call","params":{"name":"scene.save","arguments":{"path":".flscn"}}}',
         studio, assets, pool,
     )
-    _assert(r_stem1.find('"isError":true') >= 0, "scene.save must reject empty stem .flscn")
+    _assert(r_stem1.find('"isError":true').or_else(-1) >= 0, "scene.save must reject empty stem .flscn")
     var r_stem2 = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":95,"method":"tools/call","params":{"name":"scene.save","arguments":{"path":"scenes/.flscn"}}}',
         studio, assets, pool,
     )
-    _assert(r_stem2.find('"isError":true') >= 0, "scene.save must reject empty stem scenes/.flscn")
+    _assert(r_stem2.find('"isError":true').or_else(-1) >= 0, "scene.save must reject empty stem scenes/.flscn")
     var r_stem3 = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":96,"method":"tools/call","params":{"name":"scene.load","arguments":{"path":"scenes/.flscn"}}}',
         studio, assets, pool,
     )
-    _assert(r_stem3.find('"isError":true') >= 0, "scene.load must reject empty stem scenes/.flscn")
+    _assert(r_stem3.find('"isError":true').or_else(-1) >= 0, "scene.load must reject empty stem scenes/.flscn")
 
     # Relative ../ workspace_root must work for sandboxed tools while still rejecting user_path ../escape.flscn
     var rel_caller = tmp_root + "/mcp_m0_caller"
@@ -4307,16 +4307,16 @@ def test_o_mcp_v2_m0_scene_and_transform_tools(tmp_root: String, mut pool: JobPo
     )
     if orig_cwd.byte_length() > 0:
         _ = external_call["chdir", Int32](orig_cwd.as_c_string_span())
-    _assert(r_rel_sv.find('\\"ok\\":true') >= 0 and file_size(rel_proj + "/scenes/rel.flscn") > 0, "relative ../ workspace_root scene.save failed: " + r_rel_sv)
-    _assert(r_rel_ld.find('\\"ok\\":true') >= 0, "relative ../ workspace_root scene.load failed: " + r_rel_ld)
-    _assert(r_rel_esc.find('"isError":true') >= 0, "relative ../ workspace_root must still reject user_path ../escape.flscn")
+    _assert(r_rel_sv.find('\\"ok\\":true').or_else(-1) >= 0 and file_size(rel_proj + "/scenes/rel.flscn") > 0, "relative ../ workspace_root scene.save failed: " + r_rel_sv)
+    _assert(r_rel_ld.find('\\"ok\\":true').or_else(-1) >= 0, "relative ../ workspace_root scene.load failed: " + r_rel_ld)
+    _assert(r_rel_esc.find('"isError":true').or_else(-1) >= 0, "relative ../ workspace_root must still reject user_path ../escape.flscn")
 
     _ = studio.despawn_entity(0, record_undo=False)
     var r_ld = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"scene.load","arguments":{"path":"scenes/m0_unit.flscn"}}}',
         studio, assets, pool,
     )
-    _assert(r_ld.find('\\"ok\\":true') >= 0 and studio.live_entity_count() == 1 and not studio.entities[0].enabled and studio.entities[0].visible, "scene.load failed to restore disabled entity (Enabled off, Visible on)")
+    _assert(r_ld.find('\\"ok\\":true').or_else(-1) >= 0 and studio.live_entity_count() == 1 and not studio.entities[0].enabled and studio.entities[0].visible, "scene.load failed to restore disabled entity (Enabled off, Visible on)")
 
     assets.close()
     studio.shutdown()
@@ -4393,16 +4393,16 @@ def test_p_mcp_v2_m1_assets_prefab_material_and_upload(tmp_root: String, mut poo
 
     # 1. tools/list has all 22 tools including the 4 new M1 tools
     var r_tl = _call_mcp(mcp, studio, pool, '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}')
-    _assert(r_tl.find('"asset.import"') >= 0, "tools/list missing asset.import")
-    _assert(r_tl.find('"asset.list"') >= 0, "tools/list missing asset.list")
-    _assert(r_tl.find('"material.assign"') >= 0, "tools/list missing material.assign")
-    _assert(r_tl.find('"prefab.spawn"') >= 0, "tools/list missing prefab.spawn")
+    _assert(r_tl.find('"asset.import"').or_else(-1) >= 0, "tools/list missing asset.import")
+    _assert(r_tl.find('"asset.list"').or_else(-1) >= 0, "tools/list missing asset.list")
+    _assert(r_tl.find('"material.assign"').or_else(-1) >= 0, "tools/list missing material.assign")
+    _assert(r_tl.find('"prefab.spawn"').or_else(-1) >= 0, "tools/list missing prefab.spawn")
 
     # 2. Empty project asset.list returns count=0
     var r_empty = _call_mcp(
         mcp, studio, pool, '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"asset.list","arguments":{}}}'
     )
-    _assert(r_empty.find('\\"count\\":0') >= 0, "empty project asset.list must return count=0: " + r_empty)
+    _assert(r_empty.find('\\"count\\":0').or_else(-1) >= 0, "empty project asset.list must return count=0: " + r_empty)
 
     # 2b. A source outside the workspace is refused until its directory is on the import allow-list.
     var r_not_allowed = _call_mcp(
@@ -4414,7 +4414,7 @@ def test_p_mcp_v2_m1_assets_prefab_material_and_upload(tmp_root: String, mut poo
         + '/ext_crate.glb","dest_path":"assets/models/ext_crate.glb"}}}',
     )
     _assert(
-        r_not_allowed.find('"isError":true') >= 0 and r_not_allowed.find("allow-list") >= 0
+        r_not_allowed.find('"isError":true').or_else(-1) >= 0 and r_not_allowed.find("allow-list").or_else(-1) >= 0
         and file_size(proj + "/assets/models/ext_crate.glb") < 0,
         "asset.import from a directory outside the workspace and allow-list must be refused: " + r_not_allowed,
     )
@@ -4427,7 +4427,7 @@ def test_p_mcp_v2_m1_assets_prefab_material_and_upload(tmp_root: String, mut poo
         pool,
         '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"asset.import","arguments":{"source_path":"/etc/passwd","dest_path":"assets/passwd"}}}',
     )
-    _assert(r_sys.find('"isError":true') >= 0 and file_size(proj + "/assets/passwd") < 0, "must reject /etc/passwd with zero disk write")
+    _assert(r_sys.find('"isError":true').or_else(-1) >= 0 and file_size(proj + "/assets/passwd") < 0, "must reject /etc/passwd with zero disk write")
     var r_trav = _call_mcp(
         mcp,
         studio,
@@ -4436,7 +4436,7 @@ def test_p_mcp_v2_m1_assets_prefab_material_and_upload(tmp_root: String, mut poo
         + ext
         + '/ext_crate.glb","dest_path":"../escape.glb"}}}',
     )
-    _assert(r_trav.find('"isError":true') >= 0, "must reject traversal dest_path")
+    _assert(r_trav.find('"isError":true').or_else(-1) >= 0, "must reject traversal dest_path")
     var r_cglb = _call_mcp(
         mcp,
         studio,
@@ -4445,7 +4445,7 @@ def test_p_mcp_v2_m1_assets_prefab_material_and_upload(tmp_root: String, mut poo
         + ext
         + '/corrupt.glb","dest_path":"assets/models/corrupt.glb"}}}',
     )
-    _assert(r_cglb.find('"isError":true') >= 0 and file_size(proj + "/assets/models/corrupt.glb") < 0, "must reject corrupt GLB before disk write")
+    _assert(r_cglb.find('"isError":true').or_else(-1) >= 0 and file_size(proj + "/assets/models/corrupt.glb") < 0, "must reject corrupt GLB before disk write")
 
     # 4. Valid asset.import + asset.list
     var r_i1 = _call_mcp(
@@ -4472,13 +4472,13 @@ def test_p_mcp_v2_m1_assets_prefab_material_and_upload(tmp_root: String, mut poo
         + ext
         + '/crate.flprefab","dest_path":"assets/prefabs/crate.flprefab"}}}',
     )
-    _assert(r_i1.find('\\"ok\\":true') >= 0 and r_i1.find('assets/models/ext_crate.glb') >= 0, "asset.import glb failed: " + r_i1)
-    _assert(r_i2.find('\\"ok\\":true') >= 0 and r_i3.find('\\"ok\\":true') >= 0, "asset.import flmat/flprefab failed")
+    _assert(r_i1.find('\\"ok\\":true').or_else(-1) >= 0 and r_i1.find('assets/models/ext_crate.glb').or_else(-1) >= 0, "asset.import glb failed: " + r_i1)
+    _assert(r_i2.find('\\"ok\\":true').or_else(-1) >= 0 and r_i3.find('\\"ok\\":true').or_else(-1) >= 0, "asset.import flmat/flprefab failed")
 
     var r_ls = _call_mcp(
         mcp, studio, pool, '{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"asset.list","arguments":{}}}'
     )
-    _assert(r_ls.find('\\"count\\":3') >= 0 and r_ls.find('assets/models/ext_crate.glb') >= 0, "asset.list failed: " + r_ls)
+    _assert(r_ls.find('\\"count\\":3').or_else(-1) >= 0 and r_ls.find('assets/models/ext_crate.glb').or_else(-1) >= 0, "asset.list failed: " + r_ls)
 
     # 5. procedural.generate_asset uploads real mesh_id >= 0 & binds relative MeshRendererComponent.mesh_ref
     var r_gen = _call_mcp(
@@ -4487,9 +4487,9 @@ def test_p_mcp_v2_m1_assets_prefab_material_and_upload(tmp_root: String, mut poo
         pool,
         '{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"procedural.generate_asset","arguments":{"preset":"crate","seed":7,"spawn_in_scene":true,"output_glb_path":"assets/models/proc_crate.glb"}}}',
     )
-    _assert(r_gen.find('\\"ok\\":true') >= 0, "procedural.generate_asset failed: " + r_gen)
-    _assert(r_gen.find('\\"mesh_id\\":-1') < 0, "procedural.generate_asset must produce mesh_id >= 0: " + r_gen)
-    _assert(r_gen.find('assets/models/proc_crate.glb') >= 0, "procedural.generate_asset output_glb_path must be relative: " + r_gen)
+    _assert(r_gen.find('\\"ok\\":true').or_else(-1) >= 0, "procedural.generate_asset failed: " + r_gen)
+    _assert(r_gen.find('\\"mesh_id\\":-1').or_else(-1) < 0, "procedural.generate_asset must produce mesh_id >= 0: " + r_gen)
+    _assert(r_gen.find('assets/models/proc_crate.glb').or_else(-1) >= 0, "procedural.generate_asset output_glb_path must be relative: " + r_gen)
     _assert(file_size(proj + "/assets/models/proc_crate.glb") > 0, "procedural.generate_asset did not write GLB")
     var gen_eid = -1
     for i in range(len(studio.entities)):
@@ -4513,7 +4513,7 @@ def test_p_mcp_v2_m1_assets_prefab_material_and_upload(tmp_root: String, mut poo
         + String(gen_eid)
         + ',"material_path":"assets/materials/crate.flmat"}}}',
     )
-    _assert(r_ma.find('\\"ok\\":true') >= 0 and r_ma.find('assets/materials/crate.flmat') >= 0, "material.assign failed: " + r_ma)
+    _assert(r_ma.find('\\"ok\\":true').or_else(-1) >= 0 and r_ma.find('assets/materials/crate.flmat').or_else(-1) >= 0, "material.assign failed: " + r_ma)
     _assert(studio.app.world.has[MaterialOverrideComponent](gen_e), "material.assign missing MaterialOverrideComponent")
     var h_before_bad = studio.state_hash()
     var bad_flmat_b = read_bytes(ext + "/bad.flmat")
@@ -4526,7 +4526,7 @@ def test_p_mcp_v2_m1_assets_prefab_material_and_upload(tmp_root: String, mut poo
         + String(gen_eid)
         + ',"material_path":"assets/materials/bad.flmat"}}}',
     )
-    _assert(r_ma_bad.find('"isError":true') >= 0 and studio.state_hash() == h_before_bad, "invalid material.assign must fail without mutating state")
+    _assert(r_ma_bad.find('"isError":true').or_else(-1) >= 0 and studio.state_hash() == h_before_bad, "invalid material.assign must fail without mutating state")
 
     # 7. prefab.spawn materializes PrefabInstanceComponent + RigidBodyComponent from "mass"
     var r_pf = _call_mcp(
@@ -4535,7 +4535,7 @@ def test_p_mcp_v2_m1_assets_prefab_material_and_upload(tmp_root: String, mut poo
         pool,
         '{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"prefab.spawn","arguments":{"prefab_path":"assets/prefabs/crate.flprefab","position":[3.0,4.0,-2.0]}}}',
     )
-    _assert(r_pf.find('\\"ok\\":true') >= 0, "prefab.spawn failed: " + r_pf)
+    _assert(r_pf.find('\\"ok\\":true').or_else(-1) >= 0, "prefab.spawn failed: " + r_pf)
     var found_pf = False
     for i in range(len(studio.entities)):
         if studio.entities[i].alive and studio.entities[i].name == "CrateRoot":
@@ -4550,7 +4550,7 @@ def test_p_mcp_v2_m1_assets_prefab_material_and_upload(tmp_root: String, mut poo
     var r_q = _call_mcp(
         mcp, studio, pool, '{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"ecs.query_entities","arguments":{}}}'
     )
-    _assert(r_q.find('assets/models/proc_crate.glb') >= 0 and r_q.find('assets/materials/crate.flmat') >= 0, "ecs.query_entities missing refs: " + r_q)
+    _assert(r_q.find('assets/models/proc_crate.glb').or_else(-1) >= 0 and r_q.find('assets/materials/crate.flmat').or_else(-1) >= 0, "ecs.query_entities missing refs: " + r_q)
 
     var r_sv = _call_mcp(
         mcp,
@@ -4558,7 +4558,7 @@ def test_p_mcp_v2_m1_assets_prefab_material_and_upload(tmp_root: String, mut poo
         pool,
         '{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"scene.save","arguments":{"path":"scenes/m1_unit.flscn"}}}',
     )
-    _assert(r_sv.find('\\"ok\\":true') >= 0 and file_size(proj + "/scenes/m1_unit.flscn") > 0, "scene.save failed: " + r_sv)
+    _assert(r_sv.find('\\"ok\\":true').or_else(-1) >= 0 and file_size(proj + "/scenes/m1_unit.flscn") > 0, "scene.save failed: " + r_sv)
     studio.shutdown()
 
     var studio2 = FlintStudioState(
@@ -4575,7 +4575,7 @@ def test_p_mcp_v2_m1_assets_prefab_material_and_upload(tmp_root: String, mut poo
         pool,
         '{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"scene.load","arguments":{"path":"scenes/m1_unit.flscn"}}}',
     )
-    _assert(r_ld.find('\\"ok\\":true') >= 0, "scene.load failed: " + r_ld)
+    _assert(r_ld.find('\\"ok\\":true').or_else(-1) >= 0, "scene.load failed: " + r_ld)
     _assert(studio2.live_entity_count() == 2, "restarted scene.load entity count mismatch")
     var h2 = studio2.state_hash()
     var found_proc2 = False
@@ -4617,7 +4617,7 @@ def test_p_mcp_v2_m1_assets_prefab_material_and_upload(tmp_root: String, mut poo
         pool,
         '{"jsonrpc":"2.0","id":18,"method":"tools/call","params":{"name":"scene.load","arguments":{"path":"scenes/m1_unit2.flscn"}}}',
     )
-    _assert(r_ld3.find('\\"ok\\":true') >= 0, "scene.load 2 failed: " + r_ld3)
+    _assert(r_ld3.find('\\"ok\\":true').or_else(-1) >= 0, "scene.load 2 failed: " + r_ld3)
     _assert(studio3.state_hash() == h2, "canonical asset-resolved scene.save/load state_hash mismatch across restart")
     studio3.shutdown()
     # 9. Gate 1 Remediation: Tier-0 mesh_id >= 6 (no collision with default 0..5), canonical material cache,
@@ -4679,8 +4679,8 @@ def test_p_mcp_v2_m1_assets_prefab_material_and_upload(tmp_root: String, mut poo
         pool,
         '{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"procedural.generate_asset","arguments":{"preset":"material_orb","seed":3,"spawn_in_scene":true,"position":[1.5,1.0,-0.5],"output_glb_path":"assets/models/g1_orb.glb"}}}',
     )
-    _assert(r_g1.find('\\"ok\\":true') >= 0, "g1 procedural.generate_asset failed: " + r_g1)
-    _assert(r_g1.find('\\"mesh_id\\":0') < 0, "Tier-0 procedural.generate_asset collided with mesh_id=0: " + r_g1)
+    _assert(r_g1.find('\\"ok\\":true').or_else(-1) >= 0, "g1 procedural.generate_asset failed: " + r_g1)
+    _assert(r_g1.find('\\"mesh_id\\":0').or_else(-1) < 0, "Tier-0 procedural.generate_asset collided with mesh_id=0: " + r_g1)
     var orb_eid = -1
     for i in range(len(s1.entities)):
         if s1.entities[i].alive and s1.entities[i].name == "Proc_material_orb":
@@ -4699,7 +4699,7 @@ def test_p_mcp_v2_m1_assets_prefab_material_and_upload(tmp_root: String, mut poo
         + String(orb_eid)
         + ',"material_path":"assets/materials/canon.flmat"}}}',
     )
-    _assert(r_ma1.find('\\"ok\\":true') >= 0, "g1 material.assign 1 failed: " + r_ma1)
+    _assert(r_ma1.find('\\"ok\\":true').or_else(-1) >= 0, "g1 material.assign 1 failed: " + r_ma1)
     var r_ma2 = _call_mcp(
         mcp_g1,
         s1,
@@ -4708,7 +4708,7 @@ def test_p_mcp_v2_m1_assets_prefab_material_and_upload(tmp_root: String, mut poo
         + String(orb_eid)
         + ',"material_path":"assets/materials/alt.flmat"}}}',
     )
-    _assert(r_ma2.find('\\"ok\\":true') >= 0, "g1 material.assign 2 failed: " + r_ma2)
+    _assert(r_ma2.find('\\"ok\\":true').or_else(-1) >= 0, "g1 material.assign 2 failed: " + r_ma2)
     var r_ma3 = _call_mcp(
         mcp_g1,
         s1,
@@ -4717,14 +4717,14 @@ def test_p_mcp_v2_m1_assets_prefab_material_and_upload(tmp_root: String, mut poo
         + String(orb_eid)
         + ',"material_path":"assets/materials/canon.flmat"}}}',
     )
-    _assert(r_ma3.find('\\"ok\\":true') >= 0, "g1 material.assign 3 failed: " + r_ma3)
+    _assert(r_ma3.find('\\"ok\\":true').or_else(-1) >= 0, "g1 material.assign 3 failed: " + r_ma3)
     var r_pf_nil = _call_mcp(
         mcp_g1,
         s1,
         pool,
         '{"jsonrpc":"2.0","id":24,"method":"tools/call","params":{"name":"prefab.spawn","arguments":{"prefab_path":"assets/prefabs/nil_uuid.flprefab"}}}',
     )
-    _assert(r_pf_nil.find('\\"ok\\":true') >= 0, "g1 prefab.spawn nil_uuid failed: " + r_pf_nil)
+    _assert(r_pf_nil.find('\\"ok\\":true').or_else(-1) >= 0, "g1 prefab.spawn nil_uuid failed: " + r_pf_nil)
     var cbox_eid = -1
     for i in range(len(s1.entities)):
         if s1.entities[i].alive and s1.entities[i].name == "CanonBox":
@@ -4738,7 +4738,7 @@ def test_p_mcp_v2_m1_assets_prefab_material_and_upload(tmp_root: String, mut poo
         "nil-UUID and populated-UUID AssetRef for same .flmat must share canonical material_id",
     )
 
-    # Rigged SkeletonComponent with UInt64 > Int64.MAX (high bit set) + BoneSocketComponent
+    # Rigged SkeletonComponent with UInt64 > Int64.max (high bit set) + BoneSocketComponent
     var rig_eid = s1.spawn_entity("RiggedHero", position=Vec3(-1.5, 0.5, 0.0), record_undo=False)
     var rig_e = s1.resolve_entity(rig_eid)
     var high_u64 = UInt64(15352672342455569117)
@@ -4786,7 +4786,7 @@ def test_p_mcp_v2_m1_assets_prefab_material_and_upload(tmp_root: String, mut poo
         pool,
         '{"jsonrpc":"2.0","id":25,"method":"tools/call","params":{"name":"scene.save","arguments":{"path":"scenes/g1_roundtrip.flscn"}}}',
     )
-    _assert(r_sv_g1.find('\\"ok\\":true') >= 0, "g1 scene.save failed: " + r_sv_g1)
+    _assert(r_sv_g1.find('\\"ok\\":true').or_else(-1) >= 0, "g1 scene.save failed: " + r_sv_g1)
     s1.shutdown()
 
     var s2 = FlintStudioState(
@@ -4803,7 +4803,7 @@ def test_p_mcp_v2_m1_assets_prefab_material_and_upload(tmp_root: String, mut poo
         pool,
         '{"jsonrpc":"2.0","id":26,"method":"tools/call","params":{"name":"scene.load","arguments":{"path":"scenes/g1_roundtrip.flscn"}}}',
     )
-    _assert(r_ld_g1.find('\\"ok\\":true') >= 0, "g1 scene.load failed: " + r_ld_g1)
+    _assert(r_ld_g1.find('\\"ok\\":true').or_else(-1) >= 0, "g1 scene.load failed: " + r_ld_g1)
     _assert(s2.state_hash() == h_s1, "s2.state_hash() must equal h1 directly across scene.save -> restart -> scene.load")
     var found_rig2 = False
     for i in range(len(s2.entities)):
@@ -4956,10 +4956,10 @@ def test_r_mcp_v2_m2_runtime_tools(tmp_root: String, mut pool: JobPool) raises:
     var t_arr = d_list.object_get(d_list.object_get(d_list.root, "result"), "tools")
     _assert(d_list.valid and d_list.array_size(t_arr) >= 26, "tools/list must expose 26 tools")
     _assert(
-        r_list.find('"physics.trigger_events"') >= 0
-        and r_list.find('"anim.set_state"') >= 0
-        and r_list.find('"audio.play"') >= 0
-        and r_list.find('"nav.query_path"') >= 0,
+        r_list.find('"physics.trigger_events"').or_else(-1) >= 0
+        and r_list.find('"anim.set_state"').or_else(-1) >= 0
+        and r_list.find('"audio.play"').or_else(-1) >= 0
+        and r_list.find('"nav.query_path"').or_else(-1) >= 0,
         "tools/list missing M2 runtime tools",
     )
 
@@ -4998,9 +4998,9 @@ def test_r_mcp_v2_m2_runtime_tools(tmp_root: String, mut pool: JobPool) raises:
     ]
     for si in range(len(stopped_reqs)):
         var rs = mcp.handle_jsonrpc(stopped_reqs[si], studio, assets, pool)
-        _assert(rs.find('"isError":true') >= 0 and rs.find('\\"ok\\":false') >= 0, "PIE_STOPPED guard failed: " + rs)
+        _assert(rs.find('"isError":true').or_else(-1) >= 0 and rs.find('\\"ok\\":false').or_else(-1) >= 0, "PIE_STOPPED guard failed: " + rs)
         _assert(
-            rs.find("unknown tool") < 0 and rs.find("not implemented") < 0 and rs.find("unimplemented") < 0 and rs.find("unsupported") < 0,
+            rs.find("unknown tool").or_else(-1) < 0 and rs.find("not implemented").or_else(-1) < 0 and rs.find("unimplemented").or_else(-1) < 0 and rs.find("unsupported").or_else(-1) < 0,
             "stub error string leaked in PIE_STOPPED guard: " + rs,
         )
 
@@ -5009,33 +5009,33 @@ def test_r_mcp_v2_m2_runtime_tools(tmp_root: String, mut pool: JobPool) raises:
         '{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"studio.pie_control","arguments":{"action":"play"}}}',
         studio, assets, pool,
     )
-    _assert(r_play.find('\\"pie_mode\\":\\"playing\\"') >= 0, "pie play failed: " + r_play)
+    _assert(r_play.find('\\"pie_mode\\":\\"playing\\"').or_else(-1) >= 0, "pie play failed: " + r_play)
     var r_step = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"studio.pie_control","arguments":{"action":"step","ticks":1}}}',
         studio, assets, pool,
     )
-    _assert(r_step.find('\\"ok\\":true') >= 0, "pie step failed: " + r_step)
+    _assert(r_step.find('\\"ok\\":true').or_else(-1) >= 0, "pie step failed: " + r_step)
 
     var r_trig = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"physics.trigger_events","arguments":{}}}',
         studio, assets, pool,
     )
-    _assert(r_trig.find('\\"ok\\":true') >= 0 and r_trig.find('\\"events\\":[') >= 0 and r_trig.find('\\"enter\\"') >= 0, "trigger_events enter failed: " + r_trig)
+    _assert(r_trig.find('\\"ok\\":true').or_else(-1) >= 0 and r_trig.find('\\"events\\":[').or_else(-1) >= 0 and r_trig.find('\\"enter\\"').or_else(-1) >= 0, "trigger_events enter failed: " + r_trig)
     var r_step2 = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":220,"method":"tools/call","params":{"name":"studio.pie_control","arguments":{"action":"step","ticks":1}}}',
         studio, assets, pool,
     )
-    _assert(r_step2.find('\\"ok\\":true') >= 0, "pie step 2 failed: " + r_step2)
+    _assert(r_step2.find('\\"ok\\":true').or_else(-1) >= 0, "pie step 2 failed: " + r_step2)
     var r_trig2 = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":221,"method":"tools/call","params":{"name":"physics.trigger_events","arguments":{"entity_id":' + String(trig_id) + '}}}',
         studio, assets, pool,
     )
-    _assert(r_trig2.find('\\"ok\\":true') >= 0 and r_trig2.find('\\"stay\\"') >= 0, "trigger_events stay filter failed: " + r_trig2)
+    _assert(r_trig2.find('\\"ok\\":true').or_else(-1) >= 0 and r_trig2.find('\\"stay\\"').or_else(-1) >= 0, "trigger_events stay filter failed: " + r_trig2)
     _assert(
         mcp.handle_jsonrpc(
             '{"jsonrpc":"2.0","id":23,"method":"tools/call","params":{"name":"physics.trigger_events","arguments":{"entity_id":-1}}}',
             studio, assets, pool,
-        ).find('"isError":true') >= 0,
+        ).find('"isError":true').or_else(-1) >= 0,
         "trigger_events invalid entity_id must fail",
     )
 
@@ -5044,25 +5044,25 @@ def test_r_mcp_v2_m2_runtime_tools(tmp_root: String, mut pool: JobPool) raises:
         '{"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"name":"anim.set_state","arguments":{"entity_id":' + String(actor_id) + ',"state":"idle"}}}',
         studio, assets, pool,
     )
-    _assert(r_anim1.find('\\"ok\\":true') >= 0 and r_anim1.find('\\"state\\":\\"idle\\"') >= 0, "anim.set_state idle failed: " + r_anim1)
+    _assert(r_anim1.find('\\"ok\\":true').or_else(-1) >= 0 and r_anim1.find('\\"state\\":\\"idle\\"').or_else(-1) >= 0, "anim.set_state idle failed: " + r_anim1)
     _assert(studio.app.world.has[AnimatorComponent](studio.resolve_entity(actor_id)), "AnimatorComponent must be auto-attached")
     var r_anim2 = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"name":"anim.set_state","arguments":{"entity_id":' + String(actor_id) + ',"state":"run","playing":false,"speed":1.5}}}',
         studio, assets, pool,
     )
-    _assert(r_anim2.find('\\"ok\\":true') >= 0 and r_anim2.find('\\"playing\\":false') >= 0, "anim.set_state update failed: " + r_anim2)
+    _assert(r_anim2.find('\\"ok\\":true').or_else(-1) >= 0 and r_anim2.find('\\"playing\\":false').or_else(-1) >= 0, "anim.set_state update failed: " + r_anim2)
     _assert(
         mcp.handle_jsonrpc(
             '{"jsonrpc":"2.0","id":32,"method":"tools/call","params":{"name":"anim.set_state","arguments":{"entity_id":999999,"state":"idle"}}}',
             studio, assets, pool,
-        ).find('"isError":true') >= 0,
+        ).find('"isError":true').or_else(-1) >= 0,
         "anim.set_state dead entity must fail",
     )
     _assert(
         mcp.handle_jsonrpc(
             '{"jsonrpc":"2.0","id":33,"method":"tools/call","params":{"name":"anim.set_state","arguments":{"entity_id":' + String(actor_id) + ',"state":""}}}',
             studio, assets, pool,
-        ).find('"isError":true') >= 0,
+        ).find('"isError":true').or_else(-1) >= 0,
         "anim.set_state empty state must fail",
     )
 
@@ -5071,26 +5071,26 @@ def test_r_mcp_v2_m2_runtime_tools(tmp_root: String, mut pool: JobPool) raises:
         '{"jsonrpc":"2.0","id":40,"method":"tools/call","params":{"name":"audio.play","arguments":{"asset_path":"assets/sfx.wav","volume":0.8}}}',
         studio, assets, pool,
     )
-    _assert(r_aud.find('\\"ok\\":true') >= 0 and r_aud.find('\\"asset_id\\":') >= 0, "audio.play failed: " + r_aud)
+    _assert(r_aud.find('\\"ok\\":true').or_else(-1) >= 0 and r_aud.find('\\"asset_id\\":').or_else(-1) >= 0, "audio.play failed: " + r_aud)
     _assert(
         mcp.handle_jsonrpc(
             '{"jsonrpc":"2.0","id":41,"method":"tools/call","params":{"name":"audio.play","arguments":{"asset_path":"assets/does_not_exist.wav"}}}',
             studio, assets, pool,
-        ).find('"isError":true') >= 0,
+        ).find('"isError":true').or_else(-1) >= 0,
         "audio.play missing file must fail",
     )
     _assert(
         mcp.handle_jsonrpc(
             '{"jsonrpc":"2.0","id":42,"method":"tools/call","params":{"name":"audio.play","arguments":{"asset_path":"../escape.wav"}}}',
             studio, assets, pool,
-        ).find('"isError":true') >= 0,
+        ).find('"isError":true').or_else(-1) >= 0,
         "audio.play traversal must fail",
     )
     _assert(
         mcp.handle_jsonrpc(
             '{"jsonrpc":"2.0","id":43,"method":"tools/call","params":{"name":"audio.play","arguments":{"asset_path":"assets/not_audio.txt"}}}',
             studio, assets, pool,
-        ).find('"isError":true') >= 0,
+        ).find('"isError":true').or_else(-1) >= 0,
         "audio.play non-audio ext must fail",
     )
 
@@ -5099,19 +5099,19 @@ def test_r_mcp_v2_m2_runtime_tools(tmp_root: String, mut pool: JobPool) raises:
         '{"jsonrpc":"2.0","id":50,"method":"tools/call","params":{"name":"nav.query_path","arguments":{"start":[0.0,0.0,0.0],"goal":[4.0,0.0,4.0]}}}',
         studio, assets, pool,
     )
-    _assert(r_nav.find('\\"ok\\":true') >= 0 and r_nav.find('\\"found\\":true') >= 0 and r_nav.find('\\"waypoints\\":[[') >= 0, "nav.query_path failed: " + r_nav)
+    _assert(r_nav.find('\\"ok\\":true').or_else(-1) >= 0 and r_nav.find('\\"found\\":true').or_else(-1) >= 0 and r_nav.find('\\"waypoints\\":[[').or_else(-1) >= 0, "nav.query_path failed: " + r_nav)
     _assert(
         mcp.handle_jsonrpc(
             '{"jsonrpc":"2.0","id":51,"method":"tools/call","params":{"name":"nav.query_path","arguments":{"start":[1.0,2.0],"goal":"bad"}}}',
             studio, assets, pool,
-        ).find('"isError":true') >= 0,
+        ).find('"isError":true').or_else(-1) >= 0,
         "nav.query_path malformed args must fail",
     )
     _assert(
         mcp.handle_jsonrpc(
             '{"jsonrpc":"2.0","id":52,"method":"tools/call","params":{"name":"nav.query_path","arguments":{"start":[0.0,0.0,0.0]}}}',
             studio, assets, pool,
-        ).find('"isError":true') >= 0,
+        ).find('"isError":true').or_else(-1) >= 0,
         "nav.query_path missing goal must fail",
     )
 
@@ -5127,7 +5127,7 @@ def test_r_mcp_v2_m2_runtime_tools(tmp_root: String, mut pool: JobPool) raises:
         var parsed_resp = parse_next_mcp_frame(resp_wire)
         _assert(parsed_resp.has_frame, "response frame parse mismatch")
         var resp_txt = String(unsafe_from_utf8=parsed_resp.payload)
-        _assert(resp_txt.find('\\"found\\":true') >= 0, "CL/NDJSON parity nav response mismatch: " + resp_txt)
+        _assert(resp_txt.find('\\"found\\":true').or_else(-1) >= 0, "CL/NDJSON parity nav response mismatch: " + resp_txt)
 
     # 8. Stop PIE restores exact pre_pie_hash and re-enables PIE_STOPPED guard
     var r_stop = mcp.handle_jsonrpc(
@@ -5135,11 +5135,11 @@ def test_r_mcp_v2_m2_runtime_tools(tmp_root: String, mut pool: JobPool) raises:
         studio, assets, pool,
     )
     _assert(
-        r_stop.find('\\"restored_exact\\":true') >= 0 and r_stop.find(pre_pie_hash) >= 0,
+        r_stop.find('\\"restored_exact\\":true').or_else(-1) >= 0 and r_stop.find(pre_pie_hash).or_else(-1) >= 0,
         "pie_stop hash parity failed: " + r_stop,
     )
     _assert(
-        mcp.handle_jsonrpc(stopped_reqs[0], studio, assets, pool).find('"isError":true') >= 0,
+        mcp.handle_jsonrpc(stopped_reqs[0], studio, assets, pool).find('"isError":true').or_else(-1) >= 0,
         "post-stop PIE_STOPPED guard failed",
     )
 
@@ -5189,8 +5189,8 @@ def test_s_mcp_v2_m5b_r2_regressions(tmp_root: String, mut pool: JobPool) raises
         '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"asset.import","arguments":{"source_path":"assets/src_bad.txt","dest_path":"assets/out.badext"}}}',
         studio, assets, pool,
     )
-    _assert(r_imp.find('"isError":true') >= 0, "asset.import bad ext must fail: " + r_imp)
-    _assert(r_imp.find("unsupported") < 0, "asset.import must not leak unsupported: " + r_imp)
+    _assert(r_imp.find('"isError":true').or_else(-1) >= 0, "asset.import bad ext must fail: " + r_imp)
+    _assert(r_imp.find("unsupported").or_else(-1) < 0, "asset.import must not leak unsupported: " + r_imp)
     var d_imp = parse_json(_str_bytes(r_imp))
     _assert(d_imp.valid, "asset.import error response must be valid JSON: " + r_imp)
     var imp_txt = d_imp.text(
@@ -5314,7 +5314,7 @@ def test_s_mcp_v2_m5b_r2_regressions(tmp_root: String, mut pool: JobPool) raises
         '{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"anim.set_state","arguments":{"entity_id":' + String(g_eid) + ',"state":"Run","playing":false}}}',
         studio, assets, pool,
     )
-    _assert(r_pre.find('\\"ok\\":true') >= 0 and r_pre.find('\\"playing\\":false') >= 0, "pre-tick anim.set_state failed: " + r_pre)
+    _assert(r_pre.find('\\"ok\\":true').or_else(-1) >= 0 and r_pre.find('\\"playing\\":false').or_else(-1) >= 0, "pre-tick anim.set_state failed: " + r_pre)
     _ = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"studio.pie_control","arguments":{"action":"step","ticks":3}}}',
         studio, assets, pool,
@@ -5330,14 +5330,14 @@ def test_s_mcp_v2_m5b_r2_regressions(tmp_root: String, mut pool: JobPool) raises
         mcp.handle_jsonrpc(
             '{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"audio.play","arguments":{"asset_path":"assets/corrupt.qoa"}}}',
             studio, assets, pool,
-        ).find('"isError":true') >= 0,
+        ).find('"isError":true').or_else(-1) >= 0,
         "audio.play must reject 16B corrupt.qoa",
     )
     _assert(
         mcp.handle_jsonrpc(
             '{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"audio.play","arguments":{"asset_path":"assets/good.qoa"}}}',
             studio, assets, pool,
-        ).find('\\"ok\\":true') >= 0,
+        ).find('\\"ok\\":true').or_else(-1) >= 0,
         "audio.play must accept valid good.qoa",
     )
 
@@ -5346,7 +5346,7 @@ def test_s_mcp_v2_m5b_r2_regressions(tmp_root: String, mut pool: JobPool) raises
         mcp.handle_jsonrpc(
             '{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"physics.trigger_events","arguments":[]}}',
             studio, assets, pool,
-        ).find('"isError":true') >= 0,
+        ).find('"isError":true').or_else(-1) >= 0,
         "physics.trigger_events must reject array arguments",
     )
 
@@ -5355,12 +5355,12 @@ def test_s_mcp_v2_m5b_r2_regressions(tmp_root: String, mut pool: JobPool) raises
         '{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"physics.trigger_events","arguments":{}}}',
         studio, assets, pool,
     )
-    _assert(r_tev1.find('\\"enter\\"') >= 0 and r_tev1.find('\\"stay\\"') >= 0, "multi-tick trigger_events dropped enter/stay: " + r_tev1)
+    _assert(r_tev1.find('\\"enter\\"').or_else(-1) >= 0 and r_tev1.find('\\"stay\\"').or_else(-1) >= 0, "multi-tick trigger_events dropped enter/stay: " + r_tev1)
     var r_tev1_dup = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"physics.trigger_events","arguments":{}}}',
         studio, assets, pool,
     )
-    _assert(r_tev1_dup.find('\\"count\\":0') >= 0, "immediate re-query must return 0 events: " + r_tev1_dup)
+    _assert(r_tev1_dup.find('\\"count\\":0').or_else(-1) >= 0, "immediate re-query must return 0 events: " + r_tev1_dup)
 
     # Move mover out of trigger -> exit on tick 1 + 4 more ticks via pie_control(step, ticks=5)
     studio.app.world.get_ptr_mut[LocalTransform](studio.resolve_entity(mover_id)).value()[unsafe_offset=0].translation = Vec3(50.0, 1.5, 0.0)
@@ -5373,14 +5373,14 @@ def test_s_mcp_v2_m5b_r2_regressions(tmp_root: String, mut pool: JobPool) raises
         '{"jsonrpc":"2.0","id":19,"method":"tools/call","params":{"name":"physics.trigger_events","arguments":{}}}',
         studio, assets, pool,
     )
-    _assert(r_tev_exit.find('\\"exit\\"') >= 0, "pie_step(5) dropped exit event: " + r_tev_exit)
+    _assert(r_tev_exit.find('\\"exit\\"').or_else(-1) >= 0, "pie_step(5) dropped exit event: " + r_tev_exit)
 
     # Stop PIE -> exact hash & manual_state == -1, then fresh PIE session tests mid-PIE set_state & 3x render_editor_frame
     var r_stop1 = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"studio.pie_control","arguments":{"action":"stop"}}}',
         studio, assets, pool,
     )
-    _assert(r_stop1.find('\\"restored_exact\\":true') >= 0 and r_stop1.find(pre_pie_hash) >= 0, "stop1 hash mismatch: " + r_stop1)
+    _assert(r_stop1.find('\\"restored_exact\\":true').or_else(-1) >= 0 and r_stop1.find(pre_pie_hash).or_else(-1) >= 0, "stop1 hash mismatch: " + r_stop1)
     _assert(studio.app.world.get_ptr[AnimatorComponent](g_ent).value()[].animator.manual_state == -1, "pie_stop must restore manual_state=-1")
 
     _ = mcp.handle_jsonrpc(
@@ -5401,14 +5401,14 @@ def test_s_mcp_v2_m5b_r2_regressions(tmp_root: String, mut pool: JobPool) raises
         '{"jsonrpc":"2.0","id":23,"method":"tools/call","params":{"name":"physics.trigger_events","arguments":{}}}',
         studio, assets, pool,
     )
-    _assert(r_tev_ren.find('\\"enter\\"') >= 0, "3x render_editor_frame dropped enter event: " + r_tev_ren)
+    _assert(r_tev_ren.find('\\"enter\\"').or_else(-1) >= 0, "3x render_editor_frame dropped enter event: " + r_tev_ren)
 
     # Mid-PIE anim.set_state(Run, playing=true) -> stays Run and advances clip_time
     var r_mid = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":24,"method":"tools/call","params":{"name":"anim.set_state","arguments":{"entity_id":' + String(g_eid) + ',"state":"Run","playing":true}}}',
         studio, assets, pool,
     )
-    _assert(r_mid.find('\\"ok\\":true') >= 0, "mid-PIE set_state failed: " + r_mid)
+    _assert(r_mid.find('\\"ok\\":true').or_else(-1) >= 0, "mid-PIE set_state failed: " + r_mid)
     _ = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":25,"method":"tools/call","params":{"name":"studio.pie_control","arguments":{"action":"step","ticks":3}}}',
         studio, assets, pool,
@@ -5421,7 +5421,7 @@ def test_s_mcp_v2_m5b_r2_regressions(tmp_root: String, mut pool: JobPool) raises
         '{"jsonrpc":"2.0","id":26,"method":"tools/call","params":{"name":"studio.pie_control","arguments":{"action":"stop"}}}',
         studio, assets, pool,
     )
-    _assert(r_stop2.find('\\"restored_exact\\":true') >= 0 and r_stop2.find(pre_pie_hash) >= 0, "stop2 hash mismatch: " + r_stop2)
+    _assert(r_stop2.find('\\"restored_exact\\":true').or_else(-1) >= 0 and r_stop2.find(pre_pie_hash).or_else(-1) >= 0, "stop2 hash mismatch: " + r_stop2)
 
     studio.shutdown()
     _rm_rf_tmp(ws)
@@ -5501,8 +5501,8 @@ def test_t_m3_studio_menu_and_mcp_project_package(tmp_root: String, mut pool: Jo
         studio, assets, pool,
     )
     var r_list = mcp.handle_jsonrpc('{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}', studio, assets, pool)
-    _assert(r_list.find('"project.package"') >= 0, "tools/list missing project.package")
-    _assert(r_list.find('"scene.save"') >= 0 and r_list.find('"scene.load"') >= 0, "tools/list missing scene.save/load")
+    _assert(r_list.find('"project.package"').or_else(-1) >= 0, "tools/list missing project.package")
+    _assert(r_list.find('"scene.save"').or_else(-1) >= 0 and r_list.find('"scene.load"').or_else(-1) >= 0, "tools/list missing scene.save/load")
 
     var sym_src = outside
     var sym_dst = proj + "/sym_escape"
@@ -5530,21 +5530,21 @@ def test_t_m3_studio_menu_and_mcp_project_package(tmp_root: String, mut pool: Jo
         )
         var r_bad = mcp.handle_jsonrpc(req, studio, assets, pool)
         _assert(
-            r_bad.find('"isError":true') >= 0 and r_bad.find('\\"ok\\":false') >= 0,
+            r_bad.find('"isError":true').or_else(-1) >= 0 and r_bad.find('\\"ok\\":false').or_else(-1) >= 0,
             "bad output_dir must be rejected: " + bad_outs[bi] + " -> " + r_bad,
         )
     var r_bad_prof = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"name":"project.package","arguments":{"output_dir":"dist/badp","profile":"bad$prof"}}}',
         studio, assets, pool,
     )
-    _assert(r_bad_prof.find('"isError":true') >= 0, "bad profile must be rejected")
+    _assert(r_bad_prof.find('"isError":true').or_else(-1) >= 0, "bad profile must be rejected")
 
     var r_bad_tgt = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"name":"project.package","arguments":{"output_dir":"dist/bad_tgt","target":"/etc/passwd"}}}',
         studio, assets, pool,
     )
     _assert(
-        r_bad_tgt.find('"isError":true') >= 0 and r_bad_tgt.find('\\"ok\\":false') >= 0,
+        r_bad_tgt.find('"isError":true').or_else(-1) >= 0 and r_bad_tgt.find('\\"ok\\":false').or_else(-1) >= 0,
         "target /etc/passwd must be rejected: " + r_bad_tgt,
     )
     _assert(not is_directory(proj + "/dist/bad_tgt/bin"), "bad target must not create output_dir/bin")
@@ -5554,7 +5554,7 @@ def test_t_m3_studio_menu_and_mcp_project_package(tmp_root: String, mut pool: Jo
         studio, assets, pool,
     )
     _assert(
-        r_no_args.find('"isError":false') >= 0 and r_no_args.find('\\"ok\\":true') >= 0 and r_no_args.find("dist/package") >= 0,
+        r_no_args.find('"isError":false').or_else(-1) >= 0 and r_no_args.find('\\"ok\\":true').or_else(-1) >= 0 and r_no_args.find("dist/package").or_else(-1) >= 0,
         "omitted arguments project.package failed: " + r_no_args,
     )
     _assert(file_size(proj + "/dist/package/run.sh") > 0, "missing default dist/package/run.sh")
@@ -5564,7 +5564,7 @@ def test_t_m3_studio_menu_and_mcp_project_package(tmp_root: String, mut pool: Jo
         studio, assets, pool,
     )
     _assert(
-        r_pkg.find('"isError":false') >= 0 and r_pkg.find('\\"ok\\":true') >= 0 and r_pkg.find("dist/unit_pkg") >= 0,
+        r_pkg.find('"isError":false').or_else(-1) >= 0 and r_pkg.find('\\"ok\\":true').or_else(-1) >= 0 and r_pkg.find("dist/unit_pkg").or_else(-1) >= 0,
         "valid project.package failed: " + r_pkg,
     )
     _assert(file_size(proj + "/dist/unit_pkg/run.sh") > 0, "missing packaged run.sh")
@@ -5606,10 +5606,10 @@ def test_t_m3_studio_menu_and_mcp_project_package(tmp_root: String, mut pool: Jo
         studio_c, assets_c, pool,
     )
     _assert(
-        r_custom.find('"isError":false') >= 0
-        and r_custom.find('\\"ok\\":true') >= 0
-        and r_custom.find('\\"has_assets_flpk\\":true') >= 0
-        and r_custom.find("dist/custom_pkg/custom_mcp.flpk") >= 0,
+        r_custom.find('"isError":false').or_else(-1) >= 0
+        and r_custom.find('\\"ok\\":true').or_else(-1) >= 0
+        and r_custom.find('\\"has_assets_flpk\\":true').or_else(-1) >= 0
+        and r_custom.find("dist/custom_pkg/custom_mcp.flpk").or_else(-1) >= 0,
         "custom pak_path project.package must report has_assets_flpk:true and custom_mcp.flpk: " + r_custom,
     )
     _assert(file_size(proj_custom + "/dist/custom_pkg/custom_mcp.flpk") > 0, "missing custom_mcp.flpk")
@@ -5671,7 +5671,7 @@ def test_u_mcp_pie_isolation_and_material_assign_ext(
         assets,
         pool,
     )
-    _assert(r_sp.find('\\"ok\\":true') >= 0, "spawn Hero failed: " + r_sp)
+    _assert(r_sp.find('\\"ok\\":true').or_else(-1) >= 0, "spawn Hero failed: " + r_sp)
     var hero_id = 0
     _assert(len(studio.undo_stack) == 1, "expected undo_stack len == 1 after Hero spawn")
 
@@ -5683,7 +5683,7 @@ def test_u_mcp_pie_isolation_and_material_assign_ext(
         pool,
     )
     _assert(
-        r_bad_mat.find('"isError":true') >= 0 and r_bad_mat.find('\\"ok\\":false') >= 0,
+        r_bad_mat.find('"isError":true').or_else(-1) >= 0 and r_bad_mat.find('\\"ok\\":false').or_else(-1) >= 0,
         "material.assign must reject .json extension: " + r_bad_mat,
     )
     var r_good_mat = mcp.handle_jsonrpc(
@@ -5692,7 +5692,7 @@ def test_u_mcp_pie_isolation_and_material_assign_ext(
         assets,
         pool,
     )
-    _assert(r_good_mat.find('\\"ok\\":true') >= 0, "material.assign valid .flmat failed: " + r_good_mat)
+    _assert(r_good_mat.find('\\"ok\\":true').or_else(-1) >= 0, "material.assign valid .flmat failed: " + r_good_mat)
     var pre_pie_hash = String(studio.state_hash())
     var pre_undo_len = len(studio.undo_stack)
 
@@ -5703,14 +5703,14 @@ def test_u_mcp_pie_isolation_and_material_assign_ext(
         assets,
         pool,
     )
-    _assert(r_play.find('\\"pie_mode\\":\\"playing\\"') >= 0, "pie play failed")
+    _assert(r_play.find('\\"pie_mode\\":\\"playing\\"').or_else(-1) >= 0, "pie play failed")
     var r_step = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"studio.pie_control","arguments":{"action":"step","ticks":20}}}',
         studio,
         assets,
         pool,
     )
-    _assert(r_step.find('\\"ok\\":true') >= 0, "pie step failed")
+    _assert(r_step.find('\\"ok\\":true').or_else(-1) >= 0, "pie step failed")
     _assert(studio.entities[hero_id].translation.y < Float32(9.8), "Hero did not fall during PIE")
 
     # 3. All Edit-world mutating/saving/packaging MCP tools must fail cleanly during PIE
@@ -5733,7 +5733,7 @@ def test_u_mcp_pie_isolation_and_material_assign_ext(
     for ri in range(len(pie_blocked_reqs)):
         var resp = mcp.handle_jsonrpc(pie_blocked_reqs[ri], studio, assets, pool)
         _assert(
-            resp.find('"isError":true') >= 0 and resp.find('\\"ok\\":false') >= 0,
+            resp.find('"isError":true').or_else(-1) >= 0 and resp.find('\\"ok\\":false').or_else(-1) >= 0,
             "PIE isolation failed for req " + String(ri) + ": " + resp,
         )
 
@@ -5748,7 +5748,7 @@ def test_u_mcp_pie_isolation_and_material_assign_ext(
         pool,
     )
     _assert(
-        r_stop.find('\\"restored_exact\\":true') >= 0 and r_stop.find(pre_pie_hash) >= 0,
+        r_stop.find('\\"restored_exact\\":true').or_else(-1) >= 0 and r_stop.find(pre_pie_hash).or_else(-1) >= 0,
         "pie_stop hash mismatch: " + r_stop,
     )
     _assert(len(studio.undo_stack) == pre_undo_len, "undo_stack length changed across PIE")

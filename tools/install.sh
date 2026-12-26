@@ -205,7 +205,7 @@ tar -xzf "${TMP_DIR}/${TARBALL_NAME}" -C "$DEST_DIR" --strip-components=1
 install_wrapper "$DEST_DIR"
 
 if ! command -v pixi >/dev/null 2>&1 && ! command -v mojo >/dev/null 2>&1; then
-    echo "[flint install] Next step: install Pixi & Mojo 1.2:"
+    echo "[flint install] Next step: install Pixi & Mojo 1.3:"
     echo "  curl -fsSL https://pixi.sh/install.sh | bash && (cd \"${DEST_DIR}\" && pixi install)"
 fi
 echo "[flint install] Run 'flint doctor --fix' to verify Vulkan ICD, inotify, and ACP agents."

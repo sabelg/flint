@@ -31,7 +31,7 @@ def _rotl32(v: UInt32, n: UInt32) -> UInt32:
 
 @always_inline
 def _load_u32_le_ptr(ptr: Int, off: Int) -> UInt32:
-    var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=ptr + off)
+    var p = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=ptr + off)
     return (
         UInt32(p[unsafe_offset=0])
         | (UInt32(p[unsafe_offset=1]) << 8)
@@ -192,7 +192,7 @@ def chacha20_xor_ptr(
     """XORs `length` bytes from `in_ptr` into `out_ptr` with ChaCha20 keystream."""
     if length <= 0 or in_ptr == 0 or out_ptr == 0:
         return
-    var src = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=in_ptr)
+    var src = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=in_ptr)
     var dst = Pointer[UInt8, MutAnyOrigin](unsafe_from_address=out_ptr)
     var ctr = initial_counter
     var off = 0
@@ -382,7 +382,7 @@ struct _Poly1305State:
             self._block_at(data_ptr + off)
             off += 16
         if off < length:
-            var src = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=data_ptr + off)
+            var src = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=data_ptr + off)
             var tail = Array[UInt64, 4](fill=UInt64(0))
             for i in range(length - off):
                 tail[i >> 2] |= UInt64(src[unsafe_offset=i]) << UInt64((i & 3) * 8)
@@ -477,7 +477,7 @@ def poly1305_verify_tag(
     """Constant-time 16-byte Poly1305 tag comparison."""
     if actual_ptr == 0:
         return False
-    var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=actual_ptr)
+    var p = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=actual_ptr)
     var diff = UInt8(0)
     for i in range(16):
         diff |= expected[i] ^ p[unsafe_offset=i]
@@ -559,7 +559,7 @@ def aead_open_raw(
     )
     if ct_aliases:
         var ct_copy = List[UInt8](capacity=ct_len)
-        var src = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=ct_ptr)
+        var src = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=ct_ptr)
         for i in range(ct_len):
             ct_copy.append(src[unsafe_offset=i])
         out_pt.clear()
@@ -979,7 +979,7 @@ struct StatelessCookieAuth(Copyable, ImplicitlyCopyable, Movable):
         if not isfinite(q) or q <= 0.0:
             return UInt64(0)
         if q >= 9223372036854774784.0:
-            return UInt64(Int64.MAX)
+            return UInt64(Int64.max)
         return UInt64(Int(q))
 
     def issue_cookie(

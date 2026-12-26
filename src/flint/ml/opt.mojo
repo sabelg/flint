@@ -132,7 +132,7 @@ struct _AttnCtx(Movable):
 
 
 def _attn_worker(ctx_addr: Int, job: Int):
-    var c = Pointer[_AttnCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)
+    var c = Pointer[_AttnCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)
     var heads = c[].heads
     var row = job // heads
     var h = job % heads

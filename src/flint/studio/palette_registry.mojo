@@ -222,23 +222,23 @@ def _split_asset_path(path: String) -> Tuple[String, String]:
 
 def _icon_for_entity_name(name: String) -> Int:
     var low = _ascii_lower(name)
-    if low.find("spot") >= 0:
+    if low.find("spot").or_else(-1) >= 0:
         return ICON_LIGHT_SPOT
-    if low.find("light") >= 0 or low.find("sun") >= 0 or low.find("lamp") >= 0:
+    if low.find("light").or_else(-1) >= 0 or low.find("sun").or_else(-1) >= 0 or low.find("lamp").or_else(-1) >= 0:
         return ICON_LIGHT_POINT
-    if low.find("cam") >= 0:
+    if low.find("cam").or_else(-1) >= 0:
         return ICON_CAMERA
-    if low.find("audio") >= 0 or low.find("sound") >= 0 or low.find("sfx") >= 0:
+    if low.find("audio").or_else(-1) >= 0 or low.find("sound").or_else(-1) >= 0 or low.find("sfx").or_else(-1) >= 0:
         return ICON_AUDIO
-    if low.find("foliage") >= 0 or low.find("tree") >= 0 or low.find("canopy") >= 0 or low.find("oak") >= 0:
+    if low.find("foliage").or_else(-1) >= 0 or low.find("tree").or_else(-1) >= 0 or low.find("canopy").or_else(-1) >= 0 or low.find("oak").or_else(-1) >= 0:
         return ICON_FOLIAGE
-    if low.find("grid") >= 0 or low.find("floor") >= 0 or low.find("ground") >= 0:
+    if low.find("grid").or_else(-1) >= 0 or low.find("floor").or_else(-1) >= 0 or low.find("ground").or_else(-1) >= 0:
         return ICON_GRID
-    if low.find("prefab") >= 0:
+    if low.find("prefab").or_else(-1) >= 0:
         return ICON_PREFAB
-    if low.find("trigger") >= 0 or low.find("collider") >= 0:
+    if low.find("trigger").or_else(-1) >= 0 or low.find("collider").or_else(-1) >= 0:
         return ICON_COLLIDER
-    if low.find("empty") >= 0 or low.find("root") >= 0:
+    if low.find("empty").or_else(-1) >= 0 or low.find("root").or_else(-1) >= 0:
         return ICON_EMPTY
     return ICON_CUBE
 

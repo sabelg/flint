@@ -40,7 +40,7 @@ def library() -> List[String]:
 
 
 def kind_of(doc: String) -> String:
-    var c = doc.find(":")
+    var c = doc.find(":").or_else(-1)
     return String(doc[byte=0:c]) if c > 0 else String("")
 
 

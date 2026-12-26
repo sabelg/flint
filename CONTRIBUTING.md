@@ -1,12 +1,12 @@
 # Contributing to Flint
 
-Flint is a pure Mojo 1.2 engine with no C/C++ wrapper libraries. Read [AGENTS.md](AGENTS.md) (the
+Flint is a pure Mojo 1.3 engine with no C/C++ wrapper libraries. Read [AGENTS.md](AGENTS.md) (the
 rules below come from it) and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) before a larger change.
 
 ## Setup
 
 ```bash
-pixi install                    # Mojo 1.2 toolchain in .pixi/envs/default
+pixi install                    # Mojo 1.3 toolchain in .pixi/envs/default
 bash tools/flint.sh doctor      # what this machine can run (Vulkan, display, audio, evdev)
 bash tools/ci.sh                # the check CI runs (~10 min cold on 20 cores, ~1.5 min warm)
 ```
@@ -25,7 +25,7 @@ bash tools/ci.sh                # the check CI runs (~10 min cold on 20 cores, ~
   changes from parallel code go through `ParallelCommands`, transcendental math in simulation uses
   `flint.core.detmath`, and parallel work is dispatched with `flint.core.ecs.run_parallel_ctx`.
 
-## Mojo 1.2 rules
+## Mojo 1.3 rules
 
 - `def` for every function and method (`fn` is gone); `raises` goes before `->`.
 - `comptime` instead of `alias` and `@parameter`; `var` instead of `let`.

@@ -241,7 +241,7 @@ def _step_spark_kernel(
     lt_ptr: Pointer[LocalTransform, MutAnyOrigin],
     ctx_addr: Int,
 ):
-    var ctx = Pointer[SparkSimCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    var ctx = Pointer[SparkSimCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
     ref orb = orb_ptr[unsafe_offset=0]
     ref lt = lt_ptr[unsafe_offset=0]
     var a = orb.angle + orb.speed * ctx.dt
@@ -681,7 +681,7 @@ def _read_memory_sample(path: String) raises -> MemoryPanelSample:
         var node = doc.object_get(tags_node, mem_tag_key(tag))
         if node >= 0:
             var kib = doc.integer(node)
-            if kib < 0 or kib > Int.MAX // 1024:
+            if kib < 0 or kib > Int.max // 1024:
                 raise Error("Invalid memory sample for " + mem_tag_key(tag))
             tags[tag] = kib * 1024
     return MemoryPanelSample(values[0], values[1], values[2], values[3], tags^)

@@ -128,7 +128,7 @@ struct ShaderAssembler(Movable):
         self.words.append(self.pick(0x34000000, 0x30000000) | (vdst << 17) | (vsrc1 << 9) | src0)
 
     def v_cndmask_b32(mut self, vdst: UInt32, src0: UInt32, vsrc1: UInt32):
-        """vdst = vsrc1 where vcc is set, otherwise src0."""
+        """`vdst` = vsrc1 where vcc is set, otherwise src0."""
         self.words.append(0x02000000 | (vdst << 17) | (vsrc1 << 9) | src0)
 
     def v_add_f32(mut self, vdst: UInt32, src0: UInt32, vsrc1: UInt32):
@@ -351,7 +351,7 @@ struct ShaderAssembler(Movable):
             self.words.append(vaddr | (vdata << 8) | (sbase << 16))
 
     def global_atomic_add_u32(mut self, vdst: UInt32, vaddr: UInt32, vdata: UInt32, sbase: UInt32):
-        """vdst = old value; memory at s[sbase:sbase+1] + vaddr += vdata. The old value
+        """`vdst` = old value; memory at s[sbase:sbase+1] + vaddr += vdata. The old value
         arrives like a load: wait with s_wait_loadcnt before reading vdst."""
         if self.isa == ISA_GFX12:
             self.words.append(0xEE0D4000 | sbase)  # opcode 53, then TH_ATOMIC_RETURN below

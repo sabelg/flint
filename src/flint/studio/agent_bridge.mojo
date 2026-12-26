@@ -176,7 +176,7 @@ def _first_option_of_kind(kinds: List[String], ids: List[String], want: String) 
 
 
 def _extract_path_from_location(loc: String) -> String:
-    var colon = loc.rfind(":")
+    var colon = loc.rfind(":").or_else(-1)
     if colon > 0:
         return String(loc[byte=0:colon])
     return loc
@@ -938,7 +938,8 @@ struct StudioAgentRuntime(Movable):
         self.has_pending_mcp_auth_binding = True
         var prompt = graph.stage_prompt(stage_id)
         if extra_context.byte_length() > 0:
-            prompt = extra_context + "\n" + prompt
+            var updated_prompt = extra_context + "\n" + prompt
+            prompt = updated_prompt^
         _ = bus.begin_turn(aid, prompt, List[UInt8](), UInt64(0), now_sec)
         self.acp_pool[idx].agent_id = aid
         self.acp_pool[idx].pending_prompt = prompt

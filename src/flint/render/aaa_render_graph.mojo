@@ -83,7 +83,7 @@ def _rg_lcm_unit(al_b: Int) -> Int:
         g_a = g_b
         g_b = g_t
     var factor = RG_UNIT_BYTES // g_a
-    if al_b > Int.MAX // factor:
+    if al_b > Int.max // factor:
         return 0
     return factor * al_b
 
@@ -1199,10 +1199,10 @@ struct AaaRenderGraph(Movable):
                 if sz_b <= 0 or al_b <= 0:
                     return False
                 var align_b = _rg_lcm_unit(al_b)
-                if align_b <= 0 or sz_b > Int.MAX - align_b:
+                if align_b <= 0 or sz_b > Int.max - align_b:
                     return False
                 var aligned = ((sz_b + align_b - 1) // align_b) * align_b
-                if aligned > Int.MAX - unaliased_total:
+                if aligned > Int.max - unaliased_total:
                     return False
                 unaliased_total += aligned
                 has_active_transient = True
@@ -1216,7 +1216,7 @@ struct AaaRenderGraph(Movable):
                 return False
         var heap_units_i = 1
         if heap_capacity_bytes > 0:
-            if heap_capacity_bytes > Int.MAX - (RG_UNIT_BYTES - 1):
+            if heap_capacity_bytes > Int.max - (RG_UNIT_BYTES - 1):
                 return False
             heap_units_i = max(1, (heap_capacity_bytes + RG_UNIT_BYTES - 1) // RG_UNIT_BYTES)
             if heap_units_i > 0xFFFFFFFF:
@@ -1247,7 +1247,7 @@ struct AaaRenderGraph(Movable):
                     if align_b <= 0:
                         return False
                     var max_pad = align_b - RG_UNIT_BYTES
-                    if sz_b > Int.MAX - RG_UNIT_BYTES or max_pad > Int.MAX - sz_b - RG_UNIT_BYTES:
+                    if sz_b > Int.max - RG_UNIT_BYTES or max_pad > Int.max - sz_b - RG_UNIT_BYTES:
                         return False
                     var units_i = (sz_b + max_pad + RG_UNIT_BYTES - 1) // RG_UNIT_BYTES
                     if units_i <= 0 or units_i > 0xFFFFFFFF or units_i > heap_units_i:
@@ -1258,12 +1258,12 @@ struct AaaRenderGraph(Movable):
                         return False
                     live_allocs[r] = al
                     var base_bytes = Int(al.offset) * RG_UNIT_BYTES
-                    if base_bytes > Int.MAX - align_b:
+                    if base_bytes > Int.max - align_b:
                         return False
                     var off_bytes = ((base_bytes + align_b - 1) // align_b) * align_b
                     self.resources[r].aliased_offset_bytes = off_bytes
                     var aligned_sz = ((self.resources[r].size_bytes + align_b - 1) // align_b) * align_b
-                    if off_bytes > Int.MAX - aligned_sz:
+                    if off_bytes > Int.max - aligned_sz:
                         return False
                     var end_bytes = off_bytes + self.resources[r].size_bytes
                     var end_aligned = off_bytes + aligned_sz

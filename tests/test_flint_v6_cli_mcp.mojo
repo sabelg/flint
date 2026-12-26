@@ -1,0 +1,346 @@
+"""Verification Suite for Flint v6 CAD CLI Dispatcher (`flint.procedural.cad_v6_cli`).
+
+Tests all 16 unified v6 CAD subcommands + `run_cad_v6_cli` exit codes:
+  1.  `info`: capability summary across all 14 v6 CAD modules + live probes
+  2.  `gcs-demo`: real 2D sketch + 3D FrameSE3 assembly mate GCS solve
+  3.  `fillet-demo`: Class-A G2 variable-radius rolling-ball fillet + 3-corner blend
+  4.  `ap242-demo`: ISO 10303-21 AP242 Trimmed NURBS + STYLED_ITEM + PMI + TrimmedBRepSolid round-trip
+  5.  `gpu-bench`: all 4 MAX 26.8 GPU CAD kernels with 0 CPU<->GPU mismatches
+  6.  `boolean-demo`: unified curved B-Rep boolean (Box - Cylinder) + watertight CDT
+  7.  `feature-tree-demo`: 5-feature FeatureTree build + rollback + edit + draft taper
+  8.  `hlr-demo`: analytical HLR projection + ISO Third-Angle SVG blueprint
+  9.  `shapefix-demo`: ShapeFix solid healing on corrupted B-Rep box
+  10. `step-import`: commercial STEP AP242 importer on built-in sample & error path
+  11. `sweep-demo`: Bishop RMF S-bend sweep pipe + 3D helical pipe
+  12. `fillet-solid-demo`: curved-edge G2 rolling-ball fillet on Plane-Cylinder bore rim
+  13. `shell-solid-demo`: curved thick-shell on open-top Cylinder
+  14. `shells-demo`: multi-shell void/cavity analysis on Box - InnerSphere
+  15. `step-assembly`: live SolidWorks Imperial NAUO multi-body STEP assembly importer
+  16. `curved-hlr`: exact analytic N(u,v).V=0 curved HLR on Box - Cylinder
+"""
+
+from std.collections import List
+from std.testing import assert_equal, assert_true
+
+from flint.procedural.cad_v6_cli import (
+    cad_v6_supported_commands,
+    run_cad_v6_cli,
+    run_cad_v6_command,
+)
+
+
+def _assert_cmd_ok(cmd: String, json_out: String) raises:
+    assert_true('"ok": true' in json_out)
+    assert_true('"errors": 0' in json_out)
+    print("[PASS]", cmd, "->", json_out)
+
+
+def test_cad_v6_cli_all_subcommands() raises:
+    var cmds = cad_v6_supported_commands()
+    assert_equal(len(cmds), 35)
+
+    # 1. info (all 14 v6 CAD modules)
+    var info_json = run_cad_v6_command("info")
+    _assert_cmd_ok("info", info_json)
+    assert_true('"module_count": 14' in info_json)
+    assert_true('"brep_boolean_v6"' in info_json)
+    assert_true('"feature_tree"' in info_json)
+    assert_true('"hlr_shapefix"' in info_json)
+    assert_true('"step_import"' in info_json)
+    assert_true('"predicates_exact": true' in info_json)
+    assert_true('"topo_euler_ok": true' in info_json)
+    assert_true('"dsl_watertight": true' in info_json)
+
+    # 2. gcs-demo
+    var gcs_json = run_cad_v6_command("gcs-demo")
+    _assert_cmd_ok("gcs-demo", gcs_json)
+    assert_true('"dof": 0' in gcs_json)
+    assert_true('"dof_3d": 1' in gcs_json)
+    assert_true('"residual":' in gcs_json)
+    assert_true('"iters":' in gcs_json)
+
+    # 3. fillet-demo
+    var fillet_json = run_cad_v6_command("fillet-demo")
+    _assert_cmd_ok("fillet-demo", fillet_json)
+    assert_true('"g0":' in fillet_json)
+    assert_true('"g1_deg":' in fillet_json)
+    assert_true('"g2_pct":' in fillet_json)
+
+    # 4. ap242-demo (NURBS + STYLED_ITEM + PMI + curved TrimmedBRepSolid lossless round-trip)
+    var ap242_json = run_cad_v6_command("ap242-demo")
+    _assert_cmd_ok("ap242-demo", ap242_json)
+    assert_true('"bytes":' in ap242_json)
+    assert_true('"max_err":' in ap242_json)
+    assert_true('"faces": 2' in ap242_json)
+    assert_true('"pmis": 3' in ap242_json)
+    assert_true('"roundtrip_vol_err":' in ap242_json)
+    assert_true('"roundtrip_open_edges": 0' in ap242_json)
+
+    # 5. gpu-bench
+    var gpu_json = run_cad_v6_command("gpu-bench")
+    _assert_cmd_ok("gpu-bench", gpu_json)
+    assert_true('"used_gpu":' in gpu_json)
+    assert_true('"mismatches": 0' in gpu_json)
+    assert_true('"pairs":' in gpu_json)
+    assert_true('"exact_signs": 256' in gpu_json)
+
+    # 6. boolean-demo
+    var bool_json = run_cad_v6_command("boolean-demo")
+    _assert_cmd_ok("boolean-demo", bool_json)
+    assert_true('"used_gpu":' in bool_json)
+    assert_true('"faces":' in bool_json)
+    assert_true('"open_edges": 0' in bool_json)
+    assert_true('"non_manifold": 0' in bool_json)
+    assert_true('"volume":' in bool_json)
+
+    # 7. feature-tree-demo
+    var ft_json = run_cad_v6_command("feature-tree-demo")
+    _assert_cmd_ok("feature-tree-demo", ft_json)
+    assert_true('"features": 5' in ft_json)
+    assert_true('"vol_init":' in ft_json)
+    assert_true('"vol_rollback":' in ft_json)
+    assert_true('"vol_edited":' in ft_json)
+    assert_true('"vol_draft":' in ft_json)
+    assert_true('"draft_valid": true' in ft_json)
+
+    # 8. hlr-demo
+    var hlr_json = run_cad_v6_command("hlr-demo")
+    _assert_cmd_ok("hlr-demo", hlr_json)
+    assert_true('"visible":' in hlr_json)
+    assert_true('"hidden":' in hlr_json)
+    assert_true('"svg_bytes":' in hlr_json)
+
+    # 9. shapefix-demo
+    var sf_json = run_cad_v6_command("shapefix-demo")
+    _assert_cmd_ok("shapefix-demo", sf_json)
+    assert_true('"welded":' in sf_json)
+    assert_true('"slivers": 1' in sf_json)
+    assert_true('"flipped":' in sf_json)
+    assert_true('"volume":' in sf_json)
+
+    # 10. step-import (built-in sample + missing file clean error)
+    var step_json = run_cad_v6_command("step-import")
+    _assert_cmd_ok("step-import", step_json)
+    assert_true('"unit": "INCH"' in step_json)
+    assert_true('"scale_m": 0.0254' in step_json)
+    assert_true('"complex_rational_surfaces": 1' in step_json)
+    assert_true('"pcurves": 1' in step_json)
+    assert_true('"styled_items": 1' in step_json)
+    assert_true('"nauo_links": 1' in step_json)
+
+    var step_missing = run_cad_v6_command("step-import", "/nonexistent/flint_missing_v6.step")
+    assert_true('"ok": false' in step_missing)
+    assert_true('"errors": 1' in step_missing)
+    print("[PASS] step-import (missing file) ->", step_missing)
+
+    # 11. sweep-demo (Bishop RMF S-bend pipe + 3D helix pipe)
+    var sweep_json = run_cad_v6_command("sweep-demo")
+    _assert_cmd_ok("sweep-demo", sweep_json)
+    assert_true('"open_edges": 0' in sweep_json)
+    assert_true('"non_manifold": 0' in sweep_json)
+    assert_true('"pipe_vol":' in sweep_json)
+    assert_true('"helix_vol":' in sweep_json)
+
+    # 12. fillet-solid-demo (curved-edge G2 rolling-ball fillet on Plane-Cylinder bore rim)
+    var fil_solid_json = run_cad_v6_command("fillet-solid-demo")
+    _assert_cmd_ok("fillet-solid-demo", fil_solid_json)
+    assert_true('"used_gpu":' in fil_solid_json)
+    assert_true('"max_g2_pct":' in fil_solid_json)
+    assert_true('"open_edges": 0' in fil_solid_json)
+    assert_true('"volume":' in fil_solid_json)
+
+    # 13. shell-solid-demo (curved thick-shell on open-top Cylinder)
+    var shell_solid_json = run_cad_v6_command("shell-solid-demo")
+    _assert_cmd_ok("shell-solid-demo", shell_solid_json)
+    assert_true('"used_gpu":' in shell_solid_json)
+    assert_true('"open_edges": 0' in shell_solid_json)
+    assert_true('"volume":' in shell_solid_json)
+
+    # 14. shells-demo (multi-shell Box - InnerSphere outer + void cavity)
+    var shells_json = run_cad_v6_command("shells-demo")
+    _assert_cmd_ok("shells-demo", shells_json)
+    assert_true('"shells": 2' in shells_json)
+    assert_true('"outer": 1' in shells_json)
+    assert_true('"voids": 1' in shells_json)
+    assert_true('"volume":' in shells_json)
+
+    # 15. step-assembly (built-in SolidWorks Imperial NAUO assembly + missing file error)
+    var assy_json = run_cad_v6_command("step-assembly")
+    _assert_cmd_ok("step-assembly", assy_json)
+    assert_true('"bodies": 2' in assy_json)
+    assert_true('"unit": "INCH"' in assy_json)
+    assert_true('"scale_m": 0.0254' in assy_json)
+    assert_true('"total_faces": 10' in assy_json)
+    assert_true('"watertight_bodies": 2' in assy_json)
+    assert_true('"total_volume":' in assy_json)
+
+    var assy_missing = run_cad_v6_command("step-assembly", "/nonexistent/flint_missing_assy.step")
+    assert_true('"ok": false' in assy_missing)
+    assert_true('"errors": 1' in assy_missing)
+    print("[PASS] step-assembly (missing file) ->", assy_missing)
+
+    # 16. curved-hlr (exact analytic curved HLR on Box - Cylinder)
+    var chlr_json = run_cad_v6_command("curved-hlr")
+    _assert_cmd_ok("curved-hlr", chlr_json)
+    assert_true('"analytic_silhouettes":' in chlr_json)
+    assert_true('"visible":' in chlr_json)
+    assert_true('"hidden":' in chlr_json)
+    assert_true('"used_gpu":' in chlr_json)
+    assert_true('"svg_bytes":' in chlr_json)
+
+    # 17. cells-demo (N-solid CellsBuilder 3-solid 7-cell Venn partition)
+    var cells_json = run_cad_v6_command("cells-demo")
+    _assert_cmd_ok("cells-demo", cells_json)
+    assert_true('"cells": 7' in cells_json)
+    assert_true('"inter_cells": 1' in cells_json)
+    assert_true('"xor_cells": 4' in cells_json)
+    assert_true('"open_edges": 0' in cells_json)
+
+    # 18. var-fillet-demo (variable-radius fillet + 5 deg Cylinder->Cone parting-line draft)
+    var vf_json = run_cad_v6_command("var-fillet-demo")
+    _assert_cmd_ok("var-fillet-demo", vf_json)
+    assert_true('"fillet_open": 0' in vf_json)
+    assert_true('"draft_open": 0' in vf_json)
+    assert_true('"draft_faces":' in vf_json)
+
+    # 19. plate-fill-demo (biharmonic plate-energy 5-sided Class-A hole fill)
+    var pf_json = run_cad_v6_command("plate-fill-demo")
+    _assert_cmd_ok("plate-fill-demo", pf_json)
+    assert_true('"n_sides": 5' in pf_json)
+    assert_true('"e_plate":' in pf_json)
+
+    # 20. iges-pmi-demo (IGES 5.3 + AP242 GD&T PMI round-trip + Bezier SVG HLR)
+    var ip_json = run_cad_v6_command("iges-pmi-demo")
+    _assert_cmd_ok("iges-pmi-demo", ip_json)
+    assert_true('"iges_unit": "INCH"' in ip_json)
+    assert_true('"pmi_tols": 2' in ip_json)
+    assert_true('"bezier_vis":' in ip_json)
+    assert_true('"bezier_hid":' in ip_json)
+
+    var ip_missing = run_cad_v6_command("iges-pmi-demo", "/nonexistent/flint_missing_v6.igs")
+    assert_true('"ok": false' in ip_missing)
+    assert_true('"errors": 1' in ip_missing)
+    print("[PASS] iges-pmi-demo (missing file) ->", ip_missing)
+
+    # 21. sheet-metal-demo (K-factor 4-wall U-enclosure + flat-pattern DXF)
+    var sm_json = run_cad_v6_command("sheet-metal-demo")
+    _assert_cmd_ok("sheet-metal-demo", sm_json)
+    assert_true('"open_edges": 0' in sm_json)
+    assert_true('"bends": 4' in sm_json)
+    assert_true('"holes": 3' in sm_json)
+
+    # 22. export-3mf-demo (multi-part/multi-color/instanced .3mf PKZIP round-trip)
+    var mf_json = run_cad_v6_command("export-3mf-demo")
+    _assert_cmd_ok("export-3mf-demo", mf_json)
+    assert_true('"materials": 2' in mf_json)
+    assert_true('"items": 3' in mf_json)
+
+    # 23. joints-pdf-demo (double-wishbone kinematic sweep + vector PDF 1.4 drawing)
+    var jp_json = run_cad_v6_command("joints-pdf-demo")
+    _assert_cmd_ok("joints-pdf-demo", jp_json)
+    assert_true('"collisions": 0' in jp_json)
+    assert_true('"pdf_holes": 2' in jp_json)
+
+    # 24. polybrush-demo (GPU sculpt + Taubin smooth + splat + Poisson scatter + GLB)
+    var pb_json = run_cad_v6_command("polybrush-demo")
+    _assert_cmd_ok("polybrush-demo", pb_json)
+    assert_true('"glb_bytes":' in pb_json)
+
+    # 25. hair-groom-demo (5-zone MetaHuman + Joe Higan groom + GPU FTL-XPBD + UE5 Ogawa .abc)
+    var hg_json = run_cad_v6_command("hair-groom-demo")
+    _assert_cmd_ok("hair-groom-demo", hg_json)
+    assert_true('"abc_all_bytes":' in hg_json)
+
+    # 26. sculpt-clay-demo (OxySculpt GPU digital clay + Loop subdiv + OxySpheres VDB)
+    var sc_json = run_cad_v6_command("sculpt-clay-demo")
+    _assert_cmd_ok("sculpt-clay-demo", sc_json)
+    assert_true('"watertight": true' in sc_json)
+
+    # 27. print-prep-demo (GPU wall-thickness + SLA hollow + split-with-pins + binary .STL)
+    var pp_json = run_cad_v6_command("print-prep-demo")
+    _assert_cmd_ok("print-prep-demo", pp_json)
+    assert_true('"pins": 2' in pp_json)
+
+    # 28. taper-inspect (75-part 2-octave Synth Keyboard .taper audit)
+    var ti_json = run_cad_v6_command("taper-inspect")
+    _assert_cmd_ok("taper-inspect", ti_json)
+    assert_true('"parts": 75' in ti_json)
+    assert_true('"watertight": true' in ti_json)
+
+    # 29. taper-deliver (atomic view.glb + solid.step + print.stl + preview.ppm)
+    var td_json = run_cad_v6_command("taper-deliver")
+    _assert_cmd_ok("taper-deliver", td_json)
+    assert_true('"glb_bytes":' in td_json and '"step_bytes":' in td_json)
+
+    # 30. saturn-draft (evidence-driven 2D drafting .DXF + vector .PDF + OQA)
+    var sd_json = run_cad_v6_command("saturn-draft")
+    _assert_cmd_ok("saturn-draft", sd_json)
+    assert_true('"verdict": "PASS"' in sd_json)
+    assert_true('"jumps_after": 0' in sd_json)
+
+    # 31. saturn-oqa (3-fixture zero-trust independent readback OQA + tamper gate)
+    var so_json = run_cad_v6_command("saturn-oqa")
+    _assert_cmd_ok("saturn-oqa", so_json)
+    assert_true('"fixtures_passed": 3' in so_json)
+    assert_true('"tamper_caught": true' in so_json)
+
+    # 32. orbitscan-metrology (Umeyama SVD + 2-pass flip ICP + 4-LED photometric stereo + M3/M5 re-bore)
+    var om_json = run_cad_v6_command("orbitscan-metrology")
+    _assert_cmd_ok("orbitscan-metrology", om_json)
+    assert_true('"holes_rebored": 2' in om_json)
+    assert_true('"mat_pdf_bytes":' in om_json)
+
+    # 33. orbitscan-printkit (14-printer 0/45-deg diagonal bed fit + multi-plate .3mf packer)
+    var op_json = run_cad_v6_command("orbitscan-printkit")
+    _assert_cmd_ok("orbitscan-printkit", op_json)
+    assert_true('"printer_count": 14' in op_json)
+    assert_true('"diagonal_45_used": 1' in op_json)
+
+    # 34. map-pmtiles-demo (PMTiles v3 Hilbert codec + MVT v2.1 protobuf + Terrarium relief)
+    var mp_json = run_cad_v6_command("map-pmtiles-demo")
+    _assert_cmd_ok("map-pmtiles-demo", mp_json)
+    assert_true('"spec_version": 3' in mp_json)
+    assert_true('"courtyard_hole": true' in mp_json)
+
+    # 35. map-frame-plan (Globe-to-Flat unroll + pyramid fallback + priority label collision solver)
+    var mfp_json = run_cad_v6_command("map-frame-plan")
+    _assert_cmd_ok("map-frame-plan", mfp_json)
+    assert_true('"missing_tiles": 0' in mfp_json)
+    assert_true('"label_overlaps": 0' in mfp_json)
+
+    # 36. Unknown command fails cleanly
+    var bad_json = run_cad_v6_command("nonexistent-subcmd")
+    assert_true('"ok": false' in bad_json)
+    assert_true('"errors": 1' in bad_json)
+    print("[PASS] unknown-cmd ->", bad_json)
+
+
+def test_run_cad_v6_cli_exit_codes() raises:
+    var ok_args = List[String]()
+    ok_args.append("flint-cad-v6")
+    ok_args.append("info")
+    assert_equal(run_cad_v6_cli(ok_args), 0)
+
+    var step_args = List[String]()
+    step_args.append("flint-cad-v6")
+    step_args.append("step-import")
+    assert_equal(run_cad_v6_cli(step_args), 0)
+
+    var bad_args = List[String]()
+    bad_args.append("flint-cad-v6")
+    bad_args.append("unknown-xyz")
+    assert_equal(run_cad_v6_cli(bad_args), 1)
+
+    var bad_file_args = List[String]()
+    bad_file_args.append("flint-cad-v6")
+    bad_file_args.append("step-import")
+    bad_file_args.append("/nonexistent/missing_v6.step")
+    assert_equal(run_cad_v6_cli(bad_file_args), 1)
+    print("[PASS] run_cad_v6_cli exit codes (0 on success, 1 on failure)")
+
+
+def main() raises:
+    print("=== Flint v6 CAD CLI & MCP Native Dispatcher Verification ===")
+    test_cad_v6_cli_all_subcommands()
+    test_run_cad_v6_cli_exit_codes()
+    print("=== ALL V6 CAD CLI TESTS PASSED WITH ZERO ERRORS ===")

@@ -55,7 +55,7 @@ def sota_draw_unpack(vertex_index: UInt32, instance_index: UInt32) -> Tuple[Int,
 def sota_vis_encode(inst: Int, meshlet: Int, mat: Int, prim: Int) -> Tuple[UInt32, UInt32]:
     """Unified 40-bit VisBuffer encoding matching `aaa_visbuffer.mojo` & `aaa_visbuffer_shade.mojo`:
       word0 = ((inst & 0x3FF) << 22) | min(meshlet + 1, 0x3FFFFF)   (22-bit meshlet 1..4,194,303, 0 = sky)
-      word1 = (mat << 16) | (((inst >> 10) & 0xFF) << 8) | (prim & 0xFF)  (18-bit instance, 16-bit mat, 8-bit prim)
+      word1 = (mat << 16) | (((inst >> 10) & 0xFF) << 8) | (prim & 0xFF)  (18-bit instance, 16-bit mat, 8-bit prim).
     """
     var ml_enc = UInt32(min(meshlet + 1, 0x3FFFFF))
     var w0 = ((UInt32(inst) & UInt32(0x3FF)) << UInt32(22)) | ml_enc

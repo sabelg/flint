@@ -174,7 +174,7 @@ struct SnapshotReader(Copyable, ImplicitlyCopyable, Movable):
         if self.offset >= self.length:
             self.failed = True
             return 0
-        var b = Pointer[UInt8, ImmutAnyOrigin](
+        var b = Pointer[UInt8, ImmAnyOrigin](
             unsafe_from_address=self.addr
         )[unsafe_offset=self.offset]
         self.offset += 1
@@ -190,7 +190,7 @@ struct SnapshotReader(Copyable, ImplicitlyCopyable, Movable):
             self.failed = True
             self.offset = self.length
             return 0
-        var v = Pointer[UInt32, ImmutAnyOrigin](
+        var v = Pointer[UInt32, ImmAnyOrigin](
             unsafe_from_address=self.addr + self.offset
         ).unsafe_load[alignment=1]()
         self.offset += 4
@@ -202,7 +202,7 @@ struct SnapshotReader(Copyable, ImplicitlyCopyable, Movable):
             self.failed = True
             self.offset = self.length
             return 0
-        var v = Pointer[UInt64, ImmutAnyOrigin](
+        var v = Pointer[UInt64, ImmAnyOrigin](
             unsafe_from_address=self.addr + self.offset
         ).unsafe_load[alignment=1]()
         self.offset += 8
@@ -1426,7 +1426,7 @@ struct RollbackSession[InputT: RollbackInput](Movable):
                 if magic == NAT_PUNCH_MAGIC:
                     if not self.relay_enabled or view.length < 24:
                         continue
-                    var p_raw = Pointer[UInt8, ImmutAnyOrigin](
+                    var p_raw = Pointer[UInt8, ImmAnyOrigin](
                         unsafe_from_address=view.data_ptr
                     )
                     var p_kind = p_raw[unsafe_offset=12]
@@ -1488,7 +1488,7 @@ struct RollbackSession[InputT: RollbackInput](Movable):
                         continue
                     if hdr.flags == RELAY_FLAG_COOKIE_CHALLENGE:
                         if view.length >= RELAY_HEADER_BYTES + 16:
-                            var p_ck = Pointer[UInt8, ImmutAnyOrigin](
+                            var p_ck = Pointer[UInt8, ImmAnyOrigin](
                                 unsafe_from_address=view.data_ptr
                                 + RELAY_HEADER_BYTES
                             )
@@ -2925,7 +2925,7 @@ struct PhysicsRollbackAdapter(RollbackWorld):
         mut self, inputs_addr: Int, peer_count: Int, tick: Int
     ):
         _ = tick
-        var in_ptr = Pointer[PhysicsRollbackInput, ImmutAnyOrigin](
+        var in_ptr = Pointer[PhysicsRollbackInput, ImmAnyOrigin](
             unsafe_from_address=inputs_addr
         )
         var n_players = min(peer_count, len(self.player_body_ids))

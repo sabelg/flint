@@ -130,7 +130,7 @@ struct RvqCodebook(Movable):
         return RvqCodebook(sh[0], sh[1], sh[2], load_f32(st, name))
 
     def decode(self, codes: List[Int], out_addr: Int):
-        """out[dim] = sum_l table[l, codes[l]] over the given levels (codes are 0..size-1)."""
+        """`out`[dim] = sum_l table[l, codes[l]] over the given levels (codes are 0..size-1)."""
         var o = fp(out_addr)
         for d in range(self.dim):
             o.unsafe_offset(d).unsafe_store(0)
@@ -225,7 +225,7 @@ struct _ColCtx(Movable):
 
 
 def _col_worker(ctx_addr: Int, job: Int):
-    var c = Pointer[_ColCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)
+    var c = Pointer[_ColCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)
     var r0 = job * c[].rows_per_job
     var r1 = min(c[].rows, r0 + c[].rows_per_job)
     var tab = Pointer[Int, MutAnyOrigin](unsafe_from_address=c[].src)
@@ -301,6 +301,13 @@ struct StreamConv2D(Movable):
             self.plf = (kf - 1) // 2
             self.hist = kt - 1
         self.phases = List[_Phase]()
+        self.max_t = 0
+        self.gemm_ns = 0
+        self.col_ns = 0
+        self.inbuf = FBuf()
+        self.col = FBuf()
+        self.gout = FBuf()
+        self.out = FBuf()
         var nph_t = st if transposed else 1
         var nph_f = sf if transposed else 1
         for pt in range(nph_t):
@@ -325,13 +332,6 @@ struct StreamConv2D(Movable):
                         for o in range(cout):
                             ph.wt.set(o * kk + r, ph.w.at(r * cout + o))
                 self.phases.append(ph^)
-        self.max_t = 0
-        self.gemm_ns = 0
-        self.col_ns = 0
-        self.inbuf = FBuf()
-        self.col = FBuf()
-        self.gout = FBuf()
-        self.out = FBuf()
 
     def reset(mut self):
         if self.inbuf.addr != 0:
@@ -489,6 +489,9 @@ struct InverseStft(Movable):
         self.hop = hop
         self.bins = bins
         self.channels = channels
+        self.tail = FBuf(channels * (frame - hop))
+        self.spec = FBuf()
+        self.frames = FBuf()
         var fw = hann_periodic(frame)
         var overlaps = (frame + hop - 1) // hop
         var denom = List[Float64](length=hop, fill=0.0)
@@ -510,15 +513,12 @@ struct InverseStft(Movable):
                     self.basis.set((bins + k) * frame + n, 0.0)
                 else:
                     self.basis.set((bins + k) * frame + n, Float32(-s * sin(ang)))
-        self.tail = FBuf(channels * (frame - hop))
-        self.spec = FBuf()
-        self.frames = FBuf()
 
     def reset(mut self):
         self.tail.zero()
 
     def step(mut self, mut pool: JobPool, spec: Int, t: Int, out_addr: Int):
-        """spec: [t, channels, 2 * bins] (re block, im block). out: [t * hop, channels]."""
+        """`spec`: [t, channels, 2 * bins] (re block, im block). out: [t * hop, channels]."""
         var rows = t * self.channels
         self.frames.resize(rows * self.frame)
         matmul_2d(pool, spec, self.basis.addr, self.frames.addr, 0, rows, 2 * self.bins, self.frame, False)

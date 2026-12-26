@@ -330,8 +330,8 @@ def test_v22e_depgraph_prune_usda_and_watcher_debounce() raises:
         if deps[i] == "scenes/base_stage.usda": has_sublayer = True
         if deps[i] == "textures/hero_albedo.png": has_albedo = True
         if deps[i] == "textures/hero_nrm.png": has_nrm = True
-        if deps[i].find("ignored_comment") >= 0: has_comment = True
-        if deps[i].find("studio.example") >= 0: has_email = True
+        if deps[i].find("ignored_comment").or_else(-1) >= 0: has_comment = True
+        if deps[i].find("studio.example").or_else(-1) >= 0: has_email = True
     assert_true(has_sublayer, "#068: .usda scanner must extract @./base_stage.usda@")
     assert_true(has_albedo, "#068: .usda scanner must extract @../textures/hero_albedo.png@")
     assert_true(has_nrm, "#068: .usda scanner must extract @@@../textures/hero_nrm.png@@@")
@@ -744,7 +744,7 @@ def test_pod5_crash_cvars_mcp_profiler_studio_flpk_streaming() raises:
         pe[160 + i] = wname[i]
     pe[168] = 0x00; pe[169] = 0x20  # value=0x2000
     pe[172] = 1                     # section=1
-    assert_true(pe_build_id(pe).find("-0x1") > 0)
+    assert_true(pe_build_id(pe).find("-0x1").or_else(-1) > 0)
     var psyms = parse_pe_symtab(pe)
     assert_equal(len(psyms), 1)
     assert_equal(psyms[0].name, "WinMain")
@@ -778,16 +778,16 @@ def test_pod5_crash_cvars_mcp_profiler_studio_flpk_streaming() raises:
     var hreq = parse_mcp_http_request(http_raw)
     assert_true(hreq.valid and hreq.wants_sse() and hreq.session_id == "sess-42")
     var hresp = format_mcp_http_json_response(200, '{"jsonrpc":"2.0","id":1,"result":{}}', "sess-42")
-    assert_true(hresp.find("HTTP/1.1 200 OK") == 0 and hresp.find("Mcp-Session-Id: sess-42") > 0)
+    assert_true(hresp.find("HTTP/1.1 200 OK").or_else(-1) == 0 and hresp.find("Mcp-Session-Id: sess-42").or_else(-1) > 0)
     var sse_ev = format_mcp_sse_event("message", '{"ok":true}', "evt-1")
     var sse_http = format_mcp_http_sse_response([sse_ev], "sess-42")
-    assert_true(sse_http.find("text/event-stream") > 0 and sse_http.find("event: message") > 0)
+    assert_true(sse_http.find("text/event-stream").or_else(-1) > 0 and sse_http.find("event: message").or_else(-1) > 0)
 
     var full_tools = _mcp_tools_list_json(False)
     var p0 = mcp_paginate_tools_list_json(full_tools, "", 10)
-    assert_true(p0.find('"nextCursor":"10"') > 0)
+    assert_true(p0.find('"nextCursor":"10"').or_else(-1) > 0)
     var p_end = mcp_paginate_tools_list_json(full_tools, "1000", 10)
-    assert_true(p_end.find("nextCursor") < 0)
+    assert_true(p_end.find("nextCursor").or_else(-1) < 0)
 
     assert_true(mcp_scope_allows_tool(MCP_SCOPE_READ_ONLY, "ecs.query_entities"))
     assert_false(mcp_scope_allows_tool(MCP_SCOPE_READ_ONLY, "ecs.spawn_entity"))
@@ -805,7 +805,7 @@ def test_pod5_crash_cvars_mcp_profiler_studio_flpk_streaming() raises:
     var tl = ProfileTimeline()
     tl.frame = 2
     var telem = tl.export_remote_telemetry_json(10)
-    assert_true(telem.find('"schema":"flint.profiler.telemetry.v1"') >= 0)
+    assert_true(telem.find('"schema":"flint.profiler.telemetry.v1"').or_else(-1) >= 0)
     var tframe = format_remote_telemetry_tcp_frame(telem)
     assert_equal(len(tframe), 4 + telem.byte_length())
 
@@ -820,7 +820,7 @@ def test_pod5_crash_cvars_mcp_profiler_studio_flpk_streaming() raises:
     assert_true(gi.disconnect_pin(1, 2, 0, 0))
     assert_true(gi.remove_node(2))
     assert_equal(len(gi.nodes), 2)
-    assert_true(gi.to_json().find('"mode":"vfx_graph"') >= 0)
+    assert_true(gi.to_json().find('"mode":"vfx_graph"').or_else(-1) >= 0)
 
     var prof_st = ProfilerPanelState()
     var evs = List[DisplayEvent]()
@@ -1077,12 +1077,12 @@ def test_pod5_crash_cvars_mcp_profiler_studio_flpk_streaming() raises:
     assert_true(parse_mcp_http_request(_str_bytes("POST /mcp?s=1 HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}")).valid)
 
     var crlf_json_resp = format_mcp_http_json_response(200, "{}", "good\r\nX-Injected: evil")
-    assert_true(crlf_json_resp.find("X-Injected") < 0, "CRLF-injected session_id must be rejected in HTTP JSON response")
+    assert_true(crlf_json_resp.find("X-Injected").or_else(-1) < 0, "CRLF-injected session_id must be rejected in HTTP JSON response")
     var crlf_sse_resp = format_mcp_http_sse_response([String("data: {}\n\n")], "good\r\nX-Injected: evil")
-    assert_true(crlf_sse_resp.find("X-Injected") < 0, "CRLF-injected session_id must be rejected in HTTP SSE response")
+    assert_true(crlf_sse_resp.find("X-Injected").or_else(-1) < 0, "CRLF-injected session_id must be rejected in HTTP SSE response")
     var safe_sse = format_mcp_sse_event("bad\nevent:evil", "line1\nevent: forged\r\nline2", "id\nbad")
-    assert_true(safe_sse.find("event:evil") < 0 and safe_sse.find("id: id") < 0)
-    assert_true(safe_sse.find("data: line1\ndata: event: forged\ndata: line2\n\n") >= 0)
+    assert_true(safe_sse.find("event:evil").or_else(-1) < 0 and safe_sse.find("id: id").or_else(-1) < 0)
+    assert_true(safe_sse.find("data: line1\ndata: event: forged\ndata: line2\n\n").or_else(-1) >= 0)
 
     # Fail-closed RBAC + capture disk-write block + per-client scope isolation
     assert_equal(mcp_scope_from_name("UNKNOWN_TYPO"), MCP_SCOPE_READ_ONLY)
@@ -1179,8 +1179,8 @@ def test_r8_v31_graph_live_recompile_ring_flamegraph_vram_lod() raises:
     assert_true(gi.live_compile_count >= 1)
     assert_false(gi.params_dirty)
     var ej = gi.eject_to_mojo()
-    assert_true(ej[1].find("sin_f(") >= 0, "Ejected Mojo source must reflect live added `sin` SSA node using real `sin_f(` API")
-    assert_true(ej[1].find("dsl.sin(") < 0, "Ejected Mojo source must not emit nonexistent `dsl.sin(`")
+    assert_true(ej[1].find("sin_f(").or_else(-1) >= 0, "Ejected Mojo source must reflect live added `sin` SSA node using real `sin_f(` API")
+    assert_true(ej[1].find("dsl.sin(").or_else(-1) < 0, "Ejected Mojo source must not emit nonexistent `dsl.sin(`")
     assert_true(validate_ir(gi.cached_shader_ir).valid, "Rebuilt Shader IR must pass validate_ir()")
 
     # Test interactive UI buttons in draw_graph_inspector_panel (VFX tab + [+ Node] + [Compile/Apply] + [Delete])
@@ -1209,7 +1209,7 @@ def test_r8_v31_graph_live_recompile_ring_flamegraph_vram_lod() raises:
     ui_g.mouse_y = Float32(44.0)
     var act_cmp = draw_graph_inspector_panel(ui_g, gi, rect_g, StudioTheme())
     assert_equal(act_cmp.kind, GRAPH_ACT_COMPILE_APPLY)
-    assert_true(act_cmp.ejected_source.find('"format":"flvfx"') >= 0)
+    assert_true(act_cmp.ejected_source.find('"format":"flvfx"').or_else(-1) >= 0)
     var parsed_vfx = EffectTree.from_json(act_cmp.ejected_source)
     var vfx_val = validate_effect_tree(parsed_vfx)
     assert_true(vfx_val.valid, "Compiled .flvfx graph must pass validate_effect_tree")
@@ -1217,7 +1217,7 @@ def test_r8_v31_graph_live_recompile_ring_flamegraph_vram_lod() raises:
 
     # Also test direct compile_vfx_graph_to_flvfx() and [Delete] button
     var direct_flvfx = gi.compile_vfx_graph_to_flvfx()
-    assert_true(direct_flvfx.find('"format":"flvfx"') >= 0)
+    assert_true(direct_flvfx.find('"format":"flvfx"').or_else(-1) >= 0)
     ui_g.mouse_x = Float32(90.0)  # Delete button x = 70..122
     ui_g.mouse_y = Float32(44.0)
     var act_del = draw_graph_inspector_panel(ui_g, gi, rect_g, StudioTheme())
@@ -1275,10 +1275,10 @@ def test_r8_v31_graph_live_recompile_ring_flamegraph_vram_lod() raises:
     ui_prof.mouse_x = Float32(140.0)
     ui_prof.mouse_y = Float32(100.0)
     _ = draw_profiler_panel(ui_prof, pstate, prect, StudioTheme())
-    assert_true(pstate.hovered_span_tooltip.find("MainFrame") >= 0)
-    assert_true(pstate.hovered_span_tooltip.find("lane=CPU Main") >= 0)
-    assert_true(pstate.hovered_span_tooltip.find("depth=0") >= 0)
-    assert_true(pstate.hovered_span_tooltip.find("% of frame") >= 0)
+    assert_true(pstate.hovered_span_tooltip.find("MainFrame").or_else(-1) >= 0)
+    assert_true(pstate.hovered_span_tooltip.find("lane=CPU Main").or_else(-1) >= 0)
+    assert_true(pstate.hovered_span_tooltip.find("depth=0").or_else(-1) >= 0)
+    assert_true(pstate.hovered_span_tooltip.find("% of frame").or_else(-1) >= 0)
 
     # 3. AssetServer real VRAM mip byte release + pending_vram_mip_releases + Mesh LOD slab streaming
     var vpx = List[UInt32](length=32 * 32, fill=UInt32(0xFF33AA77))
@@ -1440,7 +1440,7 @@ def test_r10_v33_zero_p0_graph_profiler_assets() raises:
     _ = draw_profiler_panel(ui_nan, nan_prof, RectF(0.0, 0.0, 500.0, 260.0), StudioTheme())
     assert_true(isfinite(nan_prof.flame_zoom) and nan_prof.flame_zoom >= Float32(1.0) and nan_prof.flame_zoom <= Float32(64.0))
     assert_true(isfinite(nan_prof.flame_pan_ms) and nan_prof.flame_pan_ms >= Float32(0.0))
-    assert_true(nan_prof.identify_bottleneck().find("RealPass") >= 0)
+    assert_true(nan_prof.identify_bottleneck().find("RealPass").or_else(-1) >= 0)
 
     # Ring wraparound resets selected_frame == 0 to -1, and active_gpu_passes_ref / identify_bottleneck track selected frame
     var wrap_prof = ProfilerPanelState()
@@ -1452,7 +1452,7 @@ def test_r10_v33_zero_p0_graph_profiler_assets() raises:
     for _ in range(PROF_HISTORY_CAP - 1):
         wrap_prof.push_frame(Float32(1.0), Float32(1.0), p_late, RgAliasingMetrics(0, 0, 0, Float32(0.0), 0, 0))
     wrap_prof.selected_frame = 0
-    assert_true(wrap_prof.identify_bottleneck().find("EarlyPass") >= 0, "identify_bottleneck must scan selected frame's active_gpu_passes_ref")
+    assert_true(wrap_prof.identify_bottleneck().find("EarlyPass").or_else(-1) >= 0, "identify_bottleneck must scan selected frame's active_gpu_passes_ref")
     # One more push evicts logical frame 0 -> selected_frame MUST reset to -1!
     wrap_prof.push_frame(Float32(1.0), Float32(1.0), p_late, RgAliasingMetrics(0, 0, 0, Float32(0.0), 0, 0))
     assert_equal(wrap_prof.selected_frame, -1, "Ring wraparound must reset selected_frame==0 to -1")

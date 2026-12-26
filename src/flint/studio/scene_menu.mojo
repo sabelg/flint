@@ -280,9 +280,10 @@ def _launch(var command: String) -> Int32:
     if child == 0:
         _ = external_call["setpgid", Int32](Int32(0), Int32(0))
         close_inherited_fds()
+        var shell_path = shell.as_c_string_span()
         _ = external_call["execl", Int32](
-            shell.as_c_string_span(),
-            shell.as_c_string_span(),
+            shell_path,
+            shell_path,
             opt.as_c_string_span(),
             command.as_c_string_span(),
             Int(0),

@@ -123,7 +123,7 @@ def test_full_modular_sword_assembly_report() raises:
     assert_equal(rep.parts_checked, 3)
     assert_equal(rep.non_watertight_parts, 0)
     assert_true(rep.max_extent_m > Float32(1.0) and rep.max_extent_m < Float32(1.1))
-    assert_true(rep.to_json(compact=True).find("\"pass\":true") >= 0)
+    assert_true(rep.to_json(compact=True).find("\"pass\":true").or_else(-1) >= 0)
 
 
 def main() raises:

@@ -63,10 +63,11 @@ def _hex_nibble(b: UInt8) -> Int:
 def _hex_to_bytes(s: String) -> List[UInt8]:
     var n = s.byte_length()
     var out = List[UInt8](capacity=n // 2)
+    var bytes = s.as_bytes()
     var i = 0
     while i + 1 < n:
-        var hi = _hex_nibble(UInt8(ord(s[byte=i])))
-        var lo = _hex_nibble(UInt8(ord(s[byte=i + 1])))
+        var hi = _hex_nibble(bytes[i])
+        var lo = _hex_nibble(bytes[i + 1])
         out.append(UInt8((hi << 4) | lo))
         i += 2
     return out^

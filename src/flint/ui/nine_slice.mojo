@@ -28,7 +28,7 @@ struct NineSlice(Copyable, Movable):
     def __init__(out self, width: Int, height: Int, left: Int, top: Int, right: Int, bottom: Int):
         var w = max(0, width)
         var h = max(0, height)
-        if w <= 0 or h <= 0 or w > Int.MAX // h:
+        if w <= 0 or h <= 0 or w > Int.max // h:
             self.width = 0
             self.height = 0
             self.left = 0

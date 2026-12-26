@@ -4587,7 +4587,7 @@ def _m5b_guest_so_src(step_delta: String, ver_tag: String) -> String:
     s += "    Pointer[Int32, MutAnyOrigin](unsafe_from_address=ptr)[unsafe_offset=0] += Int32(" + step_delta + ")\n\n"
     s += "@export(\"flint_plugin_on_load\")\n"
     s += "def flint_plugin_on_load(api_ptr: Int, world_ptr: Int, res_ptr: Int, is_reload: Int32) abi(\"C\") -> Int32:\n"
-    s += "    var api = Pointer[FlintPluginApiV2, ImmutAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]\n"
+    s += "    var api = Pointer[FlintPluginApiV2, ImmAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]\n"
     s += "    if not api.is_valid():\n"
     s += "        return -2\n"
     s += "    var sc = PodComponentSchema(\"M5bHrStats\", 4, 4, 0)\n"
@@ -4608,7 +4608,7 @@ def _m5b_guest_so_src(step_delta: String, ver_tag: String) -> String:
     s += "    return 0\n\n"
     s += "@export(\"flint_plugin_on_step\")\n"
     s += "def flint_plugin_on_step(api_ptr: Int, world_ptr: Int, _res_ptr: Int, dt: Float32) abi(\"C\") -> Int32:\n"
-    s += "    var api = Pointer[FlintPluginApiV2, ImmutAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]\n"
+    s += "    var api = Pointer[FlintPluginApiV2, ImmAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]\n"
     s += "    if not api.is_valid():\n"
     s += "        return -2\n"
     s += "    var tid = api.register_pod_component(world_ptr, comp_hash64_str(\"M5bHrStats\"), 4, 4, 0)\n"
@@ -4667,11 +4667,11 @@ def test_m5b_f22b_pie_gameplay_hot_reload_and_stop_restore() raises:
                     break
         assert_true(hr_e.valid())
         var p1 = s.app.world.get_raw_ptr(hr_e, tid)
-        assert_equal(Int(Pointer[Int32, ImmutAnyOrigin](unsafe_from_address=p1)[unsafe_offset=0]), 10)
+        assert_equal(Int(Pointer[Int32, ImmAnyOrigin](unsafe_from_address=p1)[unsafe_offset=0]), 10)
 
         _ = s.step_pie_frame(Float32(1.0 / 60.0))
         _ = s.step_pie_frame(Float32(1.0 / 60.0))
-        assert_equal(Int(Pointer[Int32, ImmutAnyOrigin](unsafe_from_address=s.app.world.get_raw_ptr(hr_e, tid))[unsafe_offset=0]), 12)
+        assert_equal(Int(Pointer[Int32, ImmAnyOrigin](unsafe_from_address=s.app.world.get_raw_ptr(hr_e, tid))[unsafe_offset=0]), 12)
 
         # Hot-reload v2 in PIE_PLAYING: preserves entity + increments with v2 (+10) & updates resource tag to 202
         var ent_before = s.app.world.entity_count()
@@ -4682,10 +4682,10 @@ def test_m5b_f22b_pie_gameplay_hot_reload_and_stop_restore() raises:
         assert_true(s.app.world.is_alive(hr_e))
         var rptr = s.app.resources.get_raw_ptr(UInt64(0x5B5B000000000001))
         assert_true(rptr != 0)
-        assert_equal(Int(Pointer[Int64, ImmutAnyOrigin](unsafe_from_address=rptr)[unsafe_offset=0]), 202)
+        assert_equal(Int(Pointer[Int64, ImmAnyOrigin](unsafe_from_address=rptr)[unsafe_offset=0]), 202)
 
         _ = s.step_pie_frame(Float32(1.0 / 60.0))
-        assert_equal(Int(Pointer[Int32, ImmutAnyOrigin](unsafe_from_address=s.app.world.get_raw_ptr(hr_e, tid))[unsafe_offset=0]), 22)
+        assert_equal(Int(Pointer[Int32, ImmAnyOrigin](unsafe_from_address=s.app.world.get_raw_ptr(hr_e, tid))[unsafe_offset=0]), 22)
 
         # pie_stop unloads .so and restores exact pre_hash while keeping gameplay_so_path
         assert_true(s.pie_stop())
@@ -5015,20 +5015,20 @@ def test_m5b_iter2_pie_step_so_coalesce_and_pod_int_keyboard() raises:
                     hr_e = cand
                     break
         assert_true(hr_e.valid())
-        assert_equal(Int(Pointer[Int32, ImmutAnyOrigin](unsafe_from_address=s.app.world.get_raw_ptr(hr_e, tid))[unsafe_offset=0]), 11)
+        assert_equal(Int(Pointer[Int32, ImmAnyOrigin](unsafe_from_address=s.app.world.get_raw_ptr(hr_e, tid))[unsafe_offset=0]), 11)
 
         # 2. render_editor_frame & step_physics_deterministic in PIE_PAUSED do NOT step .so
         s.render_editor_frame(160, 120)
         s.render_editor_frame(160, 120)
         _ = s.step_physics_deterministic(2, Float32(1.0 / 60.0))
-        assert_equal(Int(Pointer[Int32, ImmutAnyOrigin](unsafe_from_address=s.app.world.get_raw_ptr(hr_e, tid))[unsafe_offset=0]), 11)
+        assert_equal(Int(Pointer[Int32, ImmAnyOrigin](unsafe_from_address=s.app.world.get_raw_ptr(hr_e, tid))[unsafe_offset=0]), 11)
 
         # 3. pie_play() -> pie_pause() -> pie_step(1) steps .so in PIE_PAUSED (11 -> 12)
         assert_true(s.pie_play())
         assert_true(s.pie_pause())
         assert_equal(s.pie.mode, PIE_PAUSED)
         assert_equal(s.pie_step(1, Float32(1.0 / 60.0)), 1)
-        assert_equal(Int(Pointer[Int32, ImmutAnyOrigin](unsafe_from_address=s.app.world.get_raw_ptr(hr_e, tid))[unsafe_offset=0]), 12)
+        assert_equal(Int(Pointer[Int32, ImmAnyOrigin](unsafe_from_address=s.app.world.get_raw_ptr(hr_e, tid))[unsafe_offset=0]), 12)
 
         assert_true(s.pie_stop())
         assert_false(s.hot_reload_host.is_loaded())
@@ -5102,7 +5102,7 @@ def test_m5b_iter2_pie_step_so_coalesce_and_pod_int_keyboard() raises:
 
         assert_equal(len(s.undo_stack), undo_before + 1)
         var p_edge = s.app.world.get_raw_ptr(se, edge_tid)
-        var sp_val = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=p_edge + 4)[unsafe_offset=0]
+        var sp_val = Pointer[Float32, ImmAnyOrigin](unsafe_from_address=p_edge + 4)[unsafe_offset=0]
         assert_true(sp_val > Float32(0.5))
 
         # Drag vel -> must create a 2nd separate transaction (NOT coalesce into speed's tx)
@@ -5122,17 +5122,17 @@ def test_m5b_iter2_pie_step_so_coalesce_and_pod_int_keyboard() raises:
         emit_studio_ui_draw_list(ui, s, 0, font, 1280, 1400, input=inp_drag, dt=Float32(1.0 / 60.0))
 
         assert_equal(len(s.undo_stack), undo_before + 2)
-        var vel_x_val = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=s.app.world.get_raw_ptr(se, edge_tid) + 8)[unsafe_offset=0]
+        var vel_x_val = Pointer[Float32, ImmAnyOrigin](unsafe_from_address=s.app.world.get_raw_ptr(se, edge_tid) + 8)[unsafe_offset=0]
         assert_true(vel_x_val > Float32(0.5))
 
         # One undo reverts ONLY vel.x while keeping speed
         assert_true(s.undo())
-        var sp_after_1 = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=s.app.world.get_raw_ptr(se, edge_tid) + 4)[unsafe_offset=0]
-        var vx_after_1 = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=s.app.world.get_raw_ptr(se, edge_tid) + 8)[unsafe_offset=0]
+        var sp_after_1 = Pointer[Float32, ImmAnyOrigin](unsafe_from_address=s.app.world.get_raw_ptr(se, edge_tid) + 4)[unsafe_offset=0]
+        var vx_after_1 = Pointer[Float32, ImmAnyOrigin](unsafe_from_address=s.app.world.get_raw_ptr(se, edge_tid) + 8)[unsafe_offset=0]
         assert_true(abs(vx_after_1) < Float32(1.0e-5))
         assert_true(sp_after_1 > Float32(0.5))
         assert_true(s.undo())
-        var sp_after_2 = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=s.app.world.get_raw_ptr(se, edge_tid) + 4)[unsafe_offset=0]
+        var sp_after_2 = Pointer[Float32, ImmAnyOrigin](unsafe_from_address=s.app.world.get_raw_ptr(se, edge_tid) + 4)[unsafe_offset=0]
         assert_true(abs(sp_after_2) < Float32(1.0e-5))
 
         # Part C: POD_FIELD_INT keyboard typing "" -> "-" -> "4" -> "2" = -42 + blur recovery
@@ -5161,7 +5161,7 @@ def test_m5b_iter2_pie_step_so_coalesce_and_pod_int_keyboard() raises:
         emit_studio_ui_draw_list(ui, s, 0, font, 1280, 1400, input=bs, dt=Float32(1.0 / 60.0))
         assert_equal(s._int_edit_wid, wid_hp_txt)
         assert_equal(s._int_edit_buf, "")
-        assert_equal(Int(Pointer[Int32, ImmutAnyOrigin](unsafe_from_address=s.app.world.get_raw_ptr(se, edge_tid))[unsafe_offset=0]), 0)
+        assert_equal(Int(Pointer[Int32, ImmAnyOrigin](unsafe_from_address=s.app.world.get_raw_ptr(se, edge_tid))[unsafe_offset=0]), 0)
 
         # Type "-", "4", "2" -> -42
         var t_minus = InputState()
@@ -5169,19 +5169,19 @@ def test_m5b_iter2_pie_step_so_coalesce_and_pod_int_keyboard() raises:
         t_minus.push_text_utf8("-")
         emit_studio_ui_draw_list(ui, s, 0, font, 1280, 1400, input=t_minus, dt=Float32(1.0 / 60.0))
         assert_equal(s._int_edit_buf, "-")
-        assert_equal(Int(Pointer[Int32, ImmutAnyOrigin](unsafe_from_address=s.app.world.get_raw_ptr(se, edge_tid))[unsafe_offset=0]), 0)
+        assert_equal(Int(Pointer[Int32, ImmAnyOrigin](unsafe_from_address=s.app.world.get_raw_ptr(se, edge_tid))[unsafe_offset=0]), 0)
 
         var t_4 = InputState()
         t_4.begin_frame()
         t_4.push_text_utf8("4")
         emit_studio_ui_draw_list(ui, s, 0, font, 1280, 1400, input=t_4, dt=Float32(1.0 / 60.0))
-        assert_equal(Int(Pointer[Int32, ImmutAnyOrigin](unsafe_from_address=s.app.world.get_raw_ptr(se, edge_tid))[unsafe_offset=0]), -4)
+        assert_equal(Int(Pointer[Int32, ImmAnyOrigin](unsafe_from_address=s.app.world.get_raw_ptr(se, edge_tid))[unsafe_offset=0]), -4)
 
         var t_2 = InputState()
         t_2.begin_frame()
         t_2.push_text_utf8("2")
         emit_studio_ui_draw_list(ui, s, 0, font, 1280, 1400, input=t_2, dt=Float32(1.0 / 60.0))
-        assert_equal(Int(Pointer[Int32, ImmutAnyOrigin](unsafe_from_address=s.app.world.get_raw_ptr(se, edge_tid))[unsafe_offset=0]), -42)
+        assert_equal(Int(Pointer[Int32, ImmAnyOrigin](unsafe_from_address=s.app.world.get_raw_ptr(se, edge_tid))[unsafe_offset=0]), -42)
 
         # Clear to "-" and blur -> recovers cleanly without corrupting ECS -42
         var sel_del2 = InputState()
@@ -5205,7 +5205,7 @@ def test_m5b_iter2_pie_step_so_coalesce_and_pod_int_keyboard() raises:
         emit_studio_ui_draw_list(ui, s, 0, font, 1280, 1400, input=inp_drag, dt=Float32(1.0 / 60.0))
         assert_equal(s._int_edit_wid, UInt64(0))
         assert_equal(s._int_edit_buf, "")
-        assert_equal(Int(Pointer[Int32, ImmutAnyOrigin](unsafe_from_address=s.app.world.get_raw_ptr(se, edge_tid))[unsafe_offset=0]), -42)
+        assert_equal(Int(Pointer[Int32, ImmAnyOrigin](unsafe_from_address=s.app.world.get_raw_ptr(se, edge_tid))[unsafe_offset=0]), -42)
 
         s.shutdown()
     finally:

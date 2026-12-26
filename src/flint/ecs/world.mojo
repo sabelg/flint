@@ -88,7 +88,7 @@ def remap_provisional_entity(resolver_ctx_addr: Int, ent: Entity) -> Entity:
     Non-provisional entities are returned unchanged."""
     if not ent.is_provisional() or resolver_ctx_addr == 0:
         return ent
-    ref prov_remap = Pointer[List[List[Entity]], ImmutAnyOrigin](
+    ref prov_remap = Pointer[List[List[Entity]], ImmAnyOrigin](
         unsafe_from_address=resolver_ctx_addr
     )[unsafe_offset=0]
     var l = ent.provisional_lane()
@@ -449,7 +449,7 @@ struct ComponentBitSet(Copyable, Movable, Equatable):
         return out^
 
     @always_inline
-    def union(self, other: Self) -> Self:
+    def `union`(self, other: Self) -> Self:
         var out = Self(
             self.w0 | other.w0,
             self.w1 | other.w1,
@@ -586,28 +586,28 @@ comptime _BinReadFn = def(Int, Int) thin -> Bool
 
 def _raw_emplace[T: Movable](addr: Int, var val: T):
     var p = Pointer[T, MutAnyOrigin](unsafe_from_address=addr)
-    __get_address_as_uninit_lvalue(p._mlir_value) = val^
+    p.unsafe_write(val^)
 
 
 def _raw_copy_init[T: Copyable](dst_addr: Int, src_addr: Int):
     """Initializes uninitialized `dst_addr` as a copy of live `src_addr`."""
-    var src = Pointer[T, ImmutAnyOrigin](unsafe_from_address=src_addr)
+    var src = Pointer[T, ImmAnyOrigin](unsafe_from_address=src_addr)
     var dst = Pointer[T, MutAnyOrigin](unsafe_from_address=dst_addr)
-    __get_address_as_uninit_lvalue(dst._mlir_value) = src[unsafe_offset=0].copy()
+    dst.unsafe_write(src[unsafe_offset=0].copy())
 
 
 def _raw_move_init[T: Movable](dst_addr: Int, src_addr: Int):
     """Relocates live `src_addr` into uninitialized `dst_addr` without running `T.__deinit__`."""
     var src = Pointer[T, MutAnyOrigin](unsafe_from_address=src_addr)
     var dst = Pointer[T, MutAnyOrigin](unsafe_from_address=dst_addr)
-    var moved_val = __get_address_as_owned_value(src._mlir_value)
-    __get_address_as_uninit_lvalue(dst._mlir_value) = moved_val^
+    var moved_val = src.unsafe_take_pointee()
+    dst.unsafe_write(moved_val^)
 
 
 def _raw_destroy[T: Movable & Deinitable](addr: Int):
     """Runs `T.__deinit__` in-place on live `addr`."""
     var p = Pointer[T, MutAnyOrigin](unsafe_from_address=addr)
-    var owned = __get_address_as_owned_value(p._mlir_value)
+    var owned = p.unsafe_take_pointee()
     _ = owned^
 
 
@@ -695,7 +695,7 @@ def _ecs_rt_on_child_fork() abi("C"):
     if ctrl == 0:
         return
     var active_ptr = Pointer[Atomic[Int64], origin=MutAnyOrigin](unsafe_from_address=ctrl)
-    active_ptr[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int64(0))
+    active_ptr[unsafe_offset=0].store[ordering=Ordering.release](Int64(0))
 
 
 def _init_ecs_rt_ctrl() -> Int:
@@ -739,7 +739,7 @@ def _ecs_runtime_base() -> Int:
     var v = Int(
         Pointer[Atomic[Int64], origin=MutAnyOrigin](unsafe_from_address=ctrl)[
             unsafe_offset=0
-        ].load[ordering=Ordering.ACQUIRE]()
+        ].load[ordering=Ordering.acquire]()
     )
     return v if v > 1 else 0
 
@@ -755,7 +755,7 @@ def _ecs_runtime_ready() -> Bool:
     if base == 0:
         return False
     var magic = Int(
-        _rt_word_at(base, _RT_MAGIC_OFF)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()
+        _rt_word_at(base, _RT_MAGIC_OFF)[unsafe_offset=0].load[ordering=Ordering.acquire]()
     )
     return magic == _ECS_RUNTIME_MAGIC
 
@@ -767,38 +767,38 @@ def _ecs_runtime_ensure() -> Bool:
     var active_ptr = Pointer[Atomic[Int64], origin=MutAnyOrigin](unsafe_from_address=ctrl)
     var backing_ptr = Pointer[Atomic[Int64], origin=MutAnyOrigin](unsafe_from_address=ctrl + 8)
     while True:
-        var cur = Int(active_ptr[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
+        var cur = Int(active_ptr[unsafe_offset=0].load[ordering=Ordering.acquire]())
         if cur > 1:
             var magic = Int(
-                _rt_word_at(cur, _RT_MAGIC_OFF)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()
+                _rt_word_at(cur, _RT_MAGIC_OFF)[unsafe_offset=0].load[ordering=Ordering.acquire]()
             )
             return magic == _ECS_RUNTIME_MAGIC
         if cur == 1:
             continue
         var expected = Int64(0)
         if active_ptr[unsafe_offset=0].compare_exchange[
-            failure_ordering=Ordering.RELAXED, success_ordering=Ordering.SEQUENTIAL
+            failure_ordering=Ordering.relaxed, success_ordering=Ordering.sequential
         ](expected, Int64(1)):
-            var blk = Int(backing_ptr[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
+            var blk = Int(backing_ptr[unsafe_offset=0].load[ordering=Ordering.acquire]())
             if blk == 0:
                 blk = external_call["aligned_alloc", Int](Int(64), Int(_ECS_RUNTIME_BYTES))
                 if blk == 0:
-                    active_ptr[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int64(0))
+                    active_ptr[unsafe_offset=0].store[ordering=Ordering.release](Int64(0))
                     return False
-                backing_ptr[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int64(blk))
+                backing_ptr[unsafe_offset=0].store[ordering=Ordering.release](Int64(blk))
             _ = external_call["memset", Int](blk, Int32(0), _ECS_RUNTIME_BYTES)
             var cur_pid: Int
             comptime if CompilationTarget.is_linux() or CompilationTarget.is_macos():
                 cur_pid = Int(external_call["getpid", Int32]())
             else:
                 cur_pid = Int(external_call["_getpid", Int32]())
-            _rt_word_at(blk, _RT_PID_OFF)[unsafe_offset=0].store[ordering=Ordering.RELEASE](
+            _rt_word_at(blk, _RT_PID_OFF)[unsafe_offset=0].store[ordering=Ordering.release](
                 Int64(cur_pid)
             )
-            _rt_word_at(blk, _RT_MAGIC_OFF)[unsafe_offset=0].store[ordering=Ordering.RELEASE](
+            _rt_word_at(blk, _RT_MAGIC_OFF)[unsafe_offset=0].store[ordering=Ordering.release](
                 Int64(_ECS_RUNTIME_MAGIC)
             )
-            active_ptr[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int64(blk))
+            active_ptr[unsafe_offset=0].store[ordering=Ordering.release](Int64(blk))
             return True
 
 
@@ -810,14 +810,14 @@ def ecs_runtime_shutdown():
         return
     var active_ptr = Pointer[Atomic[Int64], origin=MutAnyOrigin](unsafe_from_address=ctrl)
     while True:
-        var cur = active_ptr[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()
+        var cur = active_ptr[unsafe_offset=0].load[ordering=Ordering.acquire]()
         if cur == 0:
             return
         if cur == 1:
             continue
         var expected = cur
         if active_ptr[unsafe_offset=0].compare_exchange[
-            failure_ordering=Ordering.RELAXED, success_ordering=Ordering.SEQUENTIAL
+            failure_ordering=Ordering.relaxed, success_ordering=Ordering.sequential
         ](expected, Int64(0)):
             return
 
@@ -1411,7 +1411,7 @@ struct CommandLane(Movable):
 def _apply_cmd_insert_typed[C: Component](world_addr: Int, entity: Entity, payload_addr: Int):
     ref world = Pointer[World, MutAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
     var p = Pointer[C, MutAnyOrigin](unsafe_from_address=payload_addr)
-    var val = __get_address_as_owned_value(p._mlir_value)
+    var val = p.unsafe_take_pointee()
     _ = world.insert[C](entity, val^)
 
 
@@ -1470,7 +1470,7 @@ struct ParallelCommands(Movable):
         while True:
             var expected = Int64(0)
             if lp[unsafe_offset=0].compare_exchange[
-                failure_ordering=Ordering.RELAXED, success_ordering=Ordering.ACQUIRE
+                failure_ordering=Ordering.relaxed, success_ordering=Ordering.acquire
             ](expected, Int64(1)):
                 break
 
@@ -1481,7 +1481,7 @@ struct ParallelCommands(Movable):
         var lp = Pointer[Atomic[Int64], origin=MutAnyOrigin](
             unsafe_from_address=self._lock_buf + lane * 64
         )
-        lp[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int64(0))
+        lp[unsafe_offset=0].store[ordering=Ordering.release](Int64(0))
 
     @always_inline
     def _clamp_lane(self, lane: Int) -> Int:
@@ -1526,7 +1526,7 @@ struct ParallelCommands(Movable):
         self._unlock_lane(l)
 
     def insert[C: Component](mut self, lane: Int, entity: Entity, var component: C, order_key: Int = -1):
-        comptime is_triv = C.__copy_ctor_is_trivial and C.__move_ctor_is_trivial and C.__del__is_trivial
+        comptime is_triv = C.__unsafe_is_trivially_copyable and C.__unsafe_is_trivially_movable and C.__unsafe_is_trivially_deinitable
         var l = self._clamp_lane(lane)
         self._lock_lane(l)
         ref cl = self.lanes[l]
@@ -1725,7 +1725,7 @@ struct ChunkView(Copyable, Movable):
 
     @always_inline
     def entity(self, row: Int) -> Entity:
-        return Pointer[Entity, ImmutAnyOrigin](unsafe_from_address=self.entities_ptr)[unsafe_offset=row]
+        return Pointer[Entity, ImmAnyOrigin](unsafe_from_address=self.entities_ptr)[unsafe_offset=row]
 
     @always_inline
     def col_addr(self, col: Int) -> Int:
@@ -1744,8 +1744,8 @@ struct ChunkView(Copyable, Movable):
         return Pointer[C, MutAnyOrigin](unsafe_from_address=self.col_ptrs[col])
 
     @always_inline
-    def col_ptr_const[C: Component](self, col: Int) -> Pointer[C, ImmutAnyOrigin]:
-        return Pointer[C, ImmutAnyOrigin](unsafe_from_address=self.col_ptrs[col])
+    def col_ptr_const[C: Component](self, col: Int) -> Pointer[C, ImmAnyOrigin]:
+        return Pointer[C, ImmAnyOrigin](unsafe_from_address=self.col_ptrs[col])
 
     @always_inline
     def cell_ptr[C: Component](self, col: Int, row: Int) -> Pointer[C, MutAnyOrigin]:
@@ -2039,14 +2039,14 @@ def _qc_lock(inner_addr: Int):
     while True:
         var expected = Int64(0)
         if lp[unsafe_offset=0].compare_exchange[
-            failure_ordering=Ordering.RELAXED, success_ordering=Ordering.ACQUIRE
+            failure_ordering=Ordering.relaxed, success_ordering=Ordering.acquire
         ](expected, Int64(1)):
             break
 
 
 def _qc_unlock(inner_addr: Int):
     var lp = Pointer[Atomic[Int64], origin=MutAnyOrigin](unsafe_from_address=inner_addr)
-    lp[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int64(0))
+    lp[unsafe_offset=0].store[ordering=Ordering.release](Int64(0))
 
 
 def _qc_get_or_create_unlocked(
@@ -2146,7 +2146,7 @@ struct QueryCache(Resource, Copyable, Movable):
             return 0
         var addr = self._inner_addr()
         _qc_lock(addr)
-        var n = len(Pointer[_QueryCacheInner, ImmutAnyOrigin](unsafe_from_address=addr)[unsafe_offset=0].entries)
+        var n = len(Pointer[_QueryCacheInner, ImmAnyOrigin](unsafe_from_address=addr)[unsafe_offset=0].entries)
         _qc_unlock(addr)
         return n
 
@@ -2155,7 +2155,7 @@ struct QueryCache(Resource, Copyable, Movable):
             return 0
         var addr = self._inner_addr()
         _qc_lock(addr)
-        var n = Pointer[_QueryCacheInner, ImmutAnyOrigin](unsafe_from_address=addr)[unsafe_offset=0].hits
+        var n = Pointer[_QueryCacheInner, ImmAnyOrigin](unsafe_from_address=addr)[unsafe_offset=0].hits
         _qc_unlock(addr)
         return n
 
@@ -2164,7 +2164,7 @@ struct QueryCache(Resource, Copyable, Movable):
             return 0
         var addr = self._inner_addr()
         _qc_lock(addr)
-        var n = Pointer[_QueryCacheInner, ImmutAnyOrigin](unsafe_from_address=addr)[unsafe_offset=0].misses
+        var n = Pointer[_QueryCacheInner, ImmAnyOrigin](unsafe_from_address=addr)[unsafe_offset=0].misses
         _qc_unlock(addr)
         return n
 
@@ -2260,12 +2260,12 @@ def _par_chunk_worker[
     body: def(ChunkView, Int, Int) thin -> None
 ](ctx_addr: Int, slice_idx: Int):
     """Zero-indirect-call, chunk-level-ordered parallel chunk worker (zero per-row atomics)."""
-    var disp = Pointer[_ParChunkDispatch, ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    var disp = Pointer[_ParChunkDispatch, ImmAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
     var worker_id = 0
     if disp.pool_addr != 0:
-        ref pool = Pointer[JobPool, ImmutAnyOrigin](unsafe_from_address=disp.pool_addr)[unsafe_offset=0]
+        ref pool = Pointer[JobPool, ImmAnyOrigin](unsafe_from_address=disp.pool_addr)[unsafe_offset=0]
         worker_id = pool.current_thread_index()
-    ref view = Pointer[ChunkView, ImmutAnyOrigin](unsafe_from_address=disp.slices_ptr)[unsafe_offset=slice_idx]
+    ref view = Pointer[ChunkView, ImmAnyOrigin](unsafe_from_address=disp.slices_ptr)[unsafe_offset=slice_idx]
     var prev_imp = UInt64(0)
     if disp.rt_base != 0:
         var slot = _lane_order_slot_from_base(disp.rt_base, worker_id)
@@ -2283,14 +2283,14 @@ struct _ParAdapterCtx1[C0: Component](Copyable, ImplicitlyCopyable, Movable):
 
 
 def _par_adapter_chunk1[C0: Component](view: ChunkView, lane: Int, ctx_addr: Int):
-    var ctx = Pointer[_ParAdapterCtx1[C0], ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    var ctx = Pointer[_ParAdapterCtx1[C0], ImmAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
     var kfn = ctx.kernel
     var n = view.len()
     if n <= 0:
         return
     var base_off = view.global_offset
     var uctx = ctx.user_ctx
-    var ents = Pointer[Entity, ImmutAnyOrigin](unsafe_from_address=view.entities_ptr)
+    var ents = Pointer[Entity, ImmAnyOrigin](unsafe_from_address=view.entities_ptr)
     if view.col_is_sparse[0] == 0:
         var stride0 = view.col_strides[0]
         var base0 = view.col_ptrs[0]
@@ -2318,14 +2318,14 @@ struct _ParAdapterCtx2[C0: Component, C1: Component](Copyable, ImplicitlyCopyabl
 
 
 def _par_adapter_chunk2[C0: Component, C1: Component](view: ChunkView, lane: Int, ctx_addr: Int):
-    var ctx = Pointer[_ParAdapterCtx2[C0, C1], ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    var ctx = Pointer[_ParAdapterCtx2[C0, C1], ImmAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
     var kfn = ctx.kernel
     var n = view.len()
     if n <= 0:
         return
     var base_off = view.global_offset
     var uctx = ctx.user_ctx
-    var ents = Pointer[Entity, ImmutAnyOrigin](unsafe_from_address=view.entities_ptr)
+    var ents = Pointer[Entity, ImmAnyOrigin](unsafe_from_address=view.entities_ptr)
     if view.col_is_sparse[0] == 0 and view.col_is_sparse[1] == 0:
         var stride0 = view.col_strides[0]
         var stride1 = view.col_strides[1]
@@ -2373,14 +2373,14 @@ struct _ParAdapterCtx3[C0: Component, C1: Component, C2: Component](Copyable, Im
 def _par_adapter_chunk3[C0: Component, C1: Component, C2: Component](
     view: ChunkView, lane: Int, ctx_addr: Int
 ):
-    var ctx = Pointer[_ParAdapterCtx3[C0, C1, C2], ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    var ctx = Pointer[_ParAdapterCtx3[C0, C1, C2], ImmAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
     var kfn = ctx.kernel
     var n = view.len()
     if n <= 0:
         return
     var base_off = view.global_offset
     var uctx = ctx.user_ctx
-    var ents = Pointer[Entity, ImmutAnyOrigin](unsafe_from_address=view.entities_ptr)
+    var ents = Pointer[Entity, ImmAnyOrigin](unsafe_from_address=view.entities_ptr)
     if (
         view.col_is_sparse[0] == 0
         and view.col_is_sparse[1] == 0
@@ -2675,7 +2675,7 @@ struct World(Movable):
         if existing >= 0:
             return existing
         var tid = len(self.components)
-        comptime is_triv = C.__copy_ctor_is_trivial and C.__move_ctor_is_trivial and C.__del__is_trivial
+        comptime is_triv = C.__unsafe_is_trivially_copyable and C.__unsafe_is_trivially_movable and C.__unsafe_is_trivially_deinitable
         var cfn: _CopyInitFn = _noop_copy_init
         var mfn: _MoveInitFn = _noop_move_init
         var dfn: _DropFn = _noop_drop
@@ -3844,12 +3844,12 @@ struct World(Movable):
             return rec.sparse_mask.test(tid)
         return self.archetypes[Int(rec.archetype_id)].table_mask.test(tid)
 
-    def get_ptr[C: Component](self, entity: Entity) -> Optional[Pointer[C, ImmutAnyOrigin]]:
+    def get_ptr[C: Component](self, entity: Entity) -> Optional[Pointer[C, ImmAnyOrigin]]:
         var tid = self.find_component_by_hash(C.COMPONENT_ID)
         var addr = self.get_raw_ptr(entity, tid)
         if addr == 0:
             return None
-        return Pointer[C, ImmutAnyOrigin](unsafe_from_address=addr)
+        return Pointer[C, ImmAnyOrigin](unsafe_from_address=addr)
 
     def get[C: Component](self, entity: Entity) -> C:
         """Returns a copy of `C` on `entity` (caller must check `has[C]` or know `C` is present)."""
@@ -4173,9 +4173,10 @@ struct World(Movable):
         return out^
 
     def for_each_cached_chunk_fixed[
-        body: def(ChunkView) capturing -> None
+        Body: def(ChunkView) -> None
     ](
         mut self,
+        body: Body,
         required_tids: Array[Int, MAX_CHUNK_QUERY_COLS],
         required_count: Int,
         excluded_mask: ComponentBitSet = ComponentBitSet(),
@@ -4185,7 +4186,7 @@ struct World(Movable):
         """Executes zero-heap-alloc sequential `for_each_chunk` using fixed-size `QueryCache` keys (#019)."""
         var qs = QueryState()
         var idx = self.query_cache.checkout_into(qs, required_tids, required_count, excluded_mask)
-        var visited = self.for_each_chunk[body](qs, write_mask, changed_since)
+        var visited = self.for_each_chunk(body, qs, write_mask, changed_since)
         self.query_cache.checkin(idx, qs^)
         return visited
 
@@ -4211,9 +4212,10 @@ struct World(Movable):
         return visited
 
     def for_each_cached_chunk[
-        body: def(ChunkView) capturing -> None
+        Body: def(ChunkView) -> None
     ](
         mut self,
+        body: Body,
         required_tids: List[Int],
         excluded_mask: ComponentBitSet = ComponentBitSet(),
         write_mask: ComponentBitSet = ComponentBitSet(),
@@ -4224,7 +4226,7 @@ struct World(Movable):
         var n_req = min(len(required_tids), MAX_CHUNK_QUERY_COLS)
         for i in range(n_req):
             arr[i] = required_tids[i]
-        return self.for_each_cached_chunk_fixed[body](arr, n_req, excluded_mask, write_mask, changed_since)
+        return self.for_each_cached_chunk_fixed(body, arr, n_req, excluded_mask, write_mask, changed_since)
 
     def par_for_each_cached_chunk[
         body: def(ChunkView, Int, Int) thin -> None
@@ -4248,9 +4250,10 @@ struct World(Movable):
 
     def for_each1[
         C0: Component,
-        body: def(Entity, Pointer[C0, MutAnyOrigin]) capturing -> None,
+        Body: def(Entity, Pointer[C0, MutAnyOrigin]) -> None,
     ](
         mut self,
+        body: Body,
         without_mask: ComponentBitSet = ComponentBitSet(),
         read_only: Bool = False,
         changed_since: UInt32 = 0,
@@ -4273,7 +4276,7 @@ struct World(Movable):
             var n = view.len()
             if n <= 0:
                 continue
-            var ents = Pointer[Entity, ImmutAnyOrigin](unsafe_from_address=view.entities_ptr)
+            var ents = Pointer[Entity, ImmAnyOrigin](unsafe_from_address=view.entities_ptr)
             if view.col_is_sparse[0] == 0:
                 var stride0 = view.col_strides[0]
                 var base0 = view.col_ptrs[0]
@@ -4290,9 +4293,10 @@ struct World(Movable):
     def for_each2[
         C0: Component,
         C1: Component,
-        body: def(Entity, Pointer[C0, MutAnyOrigin], Pointer[C1, MutAnyOrigin]) capturing -> None,
+        Body: def(Entity, Pointer[C0, MutAnyOrigin], Pointer[C1, MutAnyOrigin]) -> None,
     ](
         mut self,
+        body: Body,
         without_mask: ComponentBitSet = ComponentBitSet(),
         read_only: Bool = False,
         changed_since: UInt32 = 0,
@@ -4317,7 +4321,7 @@ struct World(Movable):
             var n = view.len()
             if n <= 0:
                 continue
-            var ents = Pointer[Entity, ImmutAnyOrigin](unsafe_from_address=view.entities_ptr)
+            var ents = Pointer[Entity, ImmAnyOrigin](unsafe_from_address=view.entities_ptr)
             if view.col_is_sparse[0] == 0 and view.col_is_sparse[1] == 0:
                 var stride0 = view.col_strides[0]
                 var stride1 = view.col_strides[1]
@@ -4343,14 +4347,15 @@ struct World(Movable):
         C0: Component,
         C1: Component,
         C2: Component,
-        body: def(
+        Body: def(
             Entity,
             Pointer[C0, MutAnyOrigin],
             Pointer[C1, MutAnyOrigin],
             Pointer[C2, MutAnyOrigin],
-        ) capturing -> None,
+        ) -> None,
     ](
         mut self,
+        body: Body,
         without_mask: ComponentBitSet = ComponentBitSet(),
         read_only: Bool = False,
         changed_since: UInt32 = 0,
@@ -4381,7 +4386,7 @@ struct World(Movable):
             var n = view.len()
             if n <= 0:
                 continue
-            var ents = Pointer[Entity, ImmutAnyOrigin](unsafe_from_address=view.entities_ptr)
+            var ents = Pointer[Entity, ImmAnyOrigin](unsafe_from_address=view.entities_ptr)
             if (
                 view.col_is_sparse[0] == 0
                 and view.col_is_sparse[1] == 0
@@ -6021,9 +6026,10 @@ struct World(Movable):
         return total_visited
 
     def for_each_chunk[
-        body: def(ChunkView) capturing -> None
+        Body: def(ChunkView) -> None
     ](
         mut self,
+        body: Body,
         mut query: QueryState,
         write_mask: ComponentBitSet = ComponentBitSet(),
         changed_since: UInt32 = 0,
@@ -6188,15 +6194,16 @@ struct World(Movable):
 
 
 def for_each_chunk[
-    body: def(ChunkView) capturing -> None
+    Body: def(ChunkView) -> None
 ](
     mut world: World,
+    body: Body,
     mut query: QueryState,
     write_mask: ComponentBitSet = ComponentBitSet(),
     changed_since: UInt32 = 0,
 ) -> Int:
-    """Module-level helper forwarding to `world.for_each_chunk[body](query, ...)`."""
-    return world.for_each_chunk[body](query, write_mask, changed_since)
+    """Module-level helper forwarding to `world.for_each_chunk(body, query, ...)`."""
+    return world.for_each_chunk(body, query, write_mask, changed_since)
 
 
 def par_for_each_chunk[
@@ -6214,16 +6221,17 @@ def par_for_each_chunk[
 
 
 def for_each_cached_chunk[
-    body: def(ChunkView) capturing -> None
+    Body: def(ChunkView) -> None
 ](
     mut world: World,
+    body: Body,
     required_tids: List[Int],
     excluded_mask: ComponentBitSet = ComponentBitSet(),
     write_mask: ComponentBitSet = ComponentBitSet(),
     changed_since: UInt32 = 0,
 ) -> Int:
-    """Module-level helper forwarding to `world.for_each_cached_chunk[body](...)`."""
-    return world.for_each_cached_chunk[body](required_tids, excluded_mask, write_mask, changed_since)
+    """Module-level helper forwarding to `world.for_each_cached_chunk(body, ...)`."""
+    return world.for_each_cached_chunk(body, required_tids, excluded_mask, write_mask, changed_since)
 
 
 def par_for_each_cached_chunk[
@@ -6245,46 +6253,49 @@ def par_for_each_cached_chunk[
 
 def for_each1[
     C0: Component,
-    body: def(Entity, Pointer[C0, MutAnyOrigin]) capturing -> None,
+    Body: def(Entity, Pointer[C0, MutAnyOrigin]) -> None,
 ](
     mut world: World,
+    body: Body,
     without_mask: ComponentBitSet = ComponentBitSet(),
     read_only: Bool = False,
     changed_since: UInt32 = 0,
 ) -> Int:
-    """Module-level helper forwarding to zero-heap-alloc `world.for_each1[C0, body](...)` (#019)."""
-    return world.for_each1[C0, body](without_mask, read_only, changed_since)
+    """Module-level helper forwarding to zero-heap-alloc `world.for_each1[C0](body, ...)` (#019)."""
+    return world.for_each1[C0](body, without_mask, read_only, changed_since)
 
 
 def for_each2[
     C0: Component,
     C1: Component,
-    body: def(Entity, Pointer[C0, MutAnyOrigin], Pointer[C1, MutAnyOrigin]) capturing -> None,
+    Body: def(Entity, Pointer[C0, MutAnyOrigin], Pointer[C1, MutAnyOrigin]) -> None,
 ](
     mut world: World,
+    body: Body,
     without_mask: ComponentBitSet = ComponentBitSet(),
     read_only: Bool = False,
     changed_since: UInt32 = 0,
 ) -> Int:
-    """Module-level helper forwarding to zero-heap-alloc `world.for_each2[C0, C1, body](...)` (#019)."""
-    return world.for_each2[C0, C1, body](without_mask, read_only, changed_since)
+    """Module-level helper forwarding to zero-heap-alloc `world.for_each2[C0, C1](body, ...)` (#019)."""
+    return world.for_each2[C0, C1](body, without_mask, read_only, changed_since)
 
 
 def for_each3[
     C0: Component,
     C1: Component,
     C2: Component,
-    body: def(
+    Body: def(
         Entity,
         Pointer[C0, MutAnyOrigin],
         Pointer[C1, MutAnyOrigin],
         Pointer[C2, MutAnyOrigin],
-    ) capturing -> None,
+    ) -> None,
 ](
     mut world: World,
+    body: Body,
     without_mask: ComponentBitSet = ComponentBitSet(),
     read_only: Bool = False,
     changed_since: UInt32 = 0,
 ) -> Int:
-    """Module-level helper forwarding to zero-heap-alloc `world.for_each3[C0, C1, C2, body](...)` (#019)."""
-    return world.for_each3[C0, C1, C2, body](without_mask, read_only, changed_since)
+    """Module-level helper forwarding to zero-heap-alloc `world.for_each3[C0, C1, C2](body, ...)` (#019)."""
+    return world.for_each3[C0, C1, C2](body, without_mask, read_only, changed_since)

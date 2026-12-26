@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Flint Taper — Declarative Parametric Solid Modeling for AI Agents (Pure-Mojo WASM + WebGPU)</title>
+  <style>
+    :root {
+      --bg: #070c15; --panel: #0d1524; --card: #121c2e; --border: #20314b;
+      --text: #e2e8f0; --muted: #8ca0bc; --accent: #ff6b2b; --cyan: #38bdf8; --ok: #34d399;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body { height: 100%; background: var(--bg); color: var(--text); font: 12px/1.4 Inter, system-ui, -apple-system, sans-serif; overflow: hidden; }
+    .shell { display: grid; grid-template-columns: 420px 1fr; grid-template-rows: 46px 1fr 26px; height: 100vh; width: 100vw; }
+    header { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; padding: 0 14px; background: #0a111d; border-bottom: 1px solid var(--border); gap: 8px; }
+    .brand { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 13.5px; }
+    .dot { width: 9px; height: 9px; border-radius: 50%; background: linear-gradient(135deg, #ff5316, #fbbf24); box-shadow: 0 0 10px rgba(255,83,22,0.75); }
+    .pill { font-size: 10px; font-weight: 600; color: var(--cyan); background: rgba(56,189,248,0.12); border: 1px solid rgba(56,189,248,0.34); padding: 2px 7px; border-radius: 999px; }
+    .pill-ok { color: var(--ok); background: rgba(52,211,153,0.12); border-color: rgba(52,211,153,0.35); }
+    .hdr-right { display: flex; align-items: center; gap: 6px; }
+    aside { background: var(--panel); border-right: 1px solid var(--border); padding: 10px; display: flex; flex-direction: column; gap: 8px; overflow: hidden; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; }
+    .card-grow { flex: 1; display: flex; flex-direction: column; min-height: 180px; }
+    .sec-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; gap: 6px; }
+    .sec-title { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.7px; color: var(--muted); }
+    button, select { background: #162338; color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 5px 8px; font: 600 11px/1 Inter, system-ui, sans-serif; cursor: pointer; }
+    button:hover { border-color: rgba(255,107,43,0.7); }
+    button.primary { background: linear-gradient(135deg, #ea580c, #ff6b2b); border-color: #fb923c; color: #fff; }
+    .slider-row { display: grid; grid-template-columns: 74px 1fr 56px; align-items: center; gap: 7px; margin-top: 5px; }
+    .slider-row label { color: #cbd5e1; font: 600 11px/1 ui-monospace, Menlo, monospace; overflow: hidden; text-overflow: ellipsis; }
+    .slider-row input[type=range] { width: 100%; accent-color: var(--accent); }
+    .slider-row .val { text-align: right; font-weight: 700; font-variant-numeric: tabular-nums; color: #fb923c; }
+    #code-editor { flex: 1; width: 100%; background: #070d18; color: #e2e8f0; border: 1px solid #1d2f4a; border-radius: 6px; padding: 8px; font: 11px/1.44 ui-monospace, SFMono-Regular, Menlo, monospace; resize: none; outline: none; tab-size: 2; }
+    #code-editor:focus { border-color: var(--accent); }
+    .kv { display: grid; grid-template-columns: 1fr auto; gap: 3px 8px; font-size: 11px; }
+    .kv-k { color: var(--muted); }
+    .kv-v { font-weight: 700; font-variant-numeric: tabular-nums; text-align: right; }
+    .parts-list { max-height: 92px; overflow-y: auto; display: flex; flex-wrap: wrap; gap: 4px; margin-top: 5px; }
+    .part-chip { display: inline-flex; align-items: center; gap: 4px; font: 500 10px/1 ui-monospace, Menlo, monospace; padding: 3px 6px; border-radius: 4px; background: #0c1423; border: 1px solid #1f314c; color: #cbd5e1; }
+    .part-sw { width: 8px; height: 8px; border-radius: 2px; border: 1px solid rgba(255,255,255,0.25); }
+    main { position: relative; background: #0b1019; overflow: hidden; }
+    #viewport { width: 100%; height: 100%; display: block; cursor: grab; }
+    .hud { position: absolute; left: 12px; bottom: 12px; display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-radius: 7px; background: rgba(10,16,28,0.88); border: 1px solid var(--border); font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; pointer-events: none; }
+    .hint { position: absolute; right: 12px; top: 12px; padding: 6px 10px; border-radius: 7px; background: rgba(10,16,28,0.84); border: 1px solid var(--border); font-size: 10.5px; color: var(--muted); pointer-events: none; }
+    footer { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; padding: 0 14px; background: #0a101b; border-top: 1px solid var(--border); font-size: 11px; color: var(--muted); }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <header>
+      <div class="brand">
+        <span class="dot"></span>
+        <span>Flint Taper</span>
+        <span class="pill" id="wasm-pill">Pure-Mojo WASM</span>
+        <span class="pill pill-ok" id="gpu-pill">WebGPU 4× MSAA</span>
+      </div>
+      <div class="hdr-right">
+        <select id="preset-select">
+          <option value="0" selected>01 · Two-Octave Synth Keyboard (75 parts)</option>
+          <option value="1">02 · Analog VU Meter</option>
+          <option value="2">03 · Braun Rangefinder Camera</option>
+          <option value="3">04 · Precision L-Bracket &amp; Fasteners</option>
+        </select>
+        <button class="primary" id="btn-glb">Deliver .GLB</button>
+        <button id="btn-step">.STEP AP242</button>
+        <button id="btn-stl">.STL (mm)</button>
+        <button id="btn-taper">.TAPER</button>
+      </div>
+    </header>
+
+    <aside>
+      <div class="card">
+        <div class="sec-head">
+          <span class="sec-title">Live Parametric Controls</span>
+          <span id="eval-pill" style="font-size:10px;font-weight:700;color:var(--ok);">— ms</span>
+        </div>
+        <div id="param-sliders"></div>
+      </div>
+
+      <div class="card card-grow">
+        <div class="sec-head">
+          <span class="sec-title">.taper Script Source (Live Re-Eval)</span>
+          <label style="font-size:10.5px;color:var(--muted);display:flex;align-items:center;gap:4px;cursor:pointer;">
+            <input type="checkbox" id="chk-edges" checked /> CAD Edges
+          </label>
+        </div>
+        <textarea id="code-editor" spellcheck="false"></textarea>
+      </div>
+
+      <div class="card">
+        <div class="sec-head">
+          <span class="sec-title">Inspect &amp; Part Hierarchy</span>
+          <span style="font-size:10px;font-weight:700;color:var(--ok);">100% WATERTIGHT</span>
+        </div>
+        <div class="kv">
+          <span class="kv-k">Parts / Triangles</span><span class="kv-v" id="m-geo">—</span>
+          <span class="kv-k">Volume / Bounding Box</span><span class="kv-v" id="m-vol">—</span>
+        </div>
+        <div class="parts-list" id="parts-list"></div>
+      </div>
+    </aside>
+
+    <main>
+      <canvas id="viewport"></canvas>
+      <div class="hint"><b>Drag</b> Orbit · <b>Right Drag</b> Pan · <b>Wheel</b> Zoom · Edit any <code>param</code> or <code>.taper</code> line live</div>
+      <div class="hud">
+        <span id="hud-design" style="color:#fb923c;">Instrument</span>
+        <span style="color:#344a6a;">·</span>
+        <span id="hud-parts" style="color:var(--cyan);">— parts</span>
+        <span style="color:#344a6a;">·</span>
+        <span id="hud-tris">— tris</span>
+        <span style="color:#344a6a;">·</span>
+        <span id="hud-fps">60 FPS</span>
+      </div>
+    </main>
+
+    <footer>
+      <span id="status">Loading Pure-Mojo Taper WASM...</span>
+      <span>Flint Taper · Pure-Mojo 1.3 WASM32 SIMD128 + WebGPU 4× MSAA · Zero External JS</span>
+    </footer>
+  </div>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

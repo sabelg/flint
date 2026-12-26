@@ -535,12 +535,12 @@ def t2_fa6_text_rich_text_malformed_tags() raises:
     var raw = "[c=ZZZ]bad[/c] [unknown] [/d] [s=999]x[/s] [[lit [unclosed"
     var spans = parse_rich(raw)
     var txt = plain_text(spans)
-    assert_true(txt.find("[c=ZZZ]") >= 0)
-    assert_true(txt.find("[unknown]") >= 0)
-    assert_true(txt.find("[/d]") >= 0)
-    assert_true(txt.find("[s=999]") >= 0)
-    assert_true(txt.find("[lit") >= 0)
-    assert_false(txt.find("[[lit") >= 0)
+    assert_true(txt.find("[c=ZZZ]").or_else(-1) >= 0)
+    assert_true(txt.find("[unknown]").or_else(-1) >= 0)
+    assert_true(txt.find("[/d]").or_else(-1) >= 0)
+    assert_true(txt.find("[s=999]").or_else(-1) >= 0)
+    assert_true(txt.find("[lit").or_else(-1) >= 0)
+    assert_false(txt.find("[[lit").or_else(-1) >= 0)
 
     var sdf = SdfFont()
     assert_true(sdf.load_ttf(SYSTEM_TTF_PATH, 32, 4))

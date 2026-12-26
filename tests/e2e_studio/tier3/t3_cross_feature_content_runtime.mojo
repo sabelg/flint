@@ -456,8 +456,8 @@ def test_pair4_plugin_api_v2_scene_unknown_blob_and_gameflow(
         and api_v2.version == 2
         and len(ents1) == 1
         and len(ents2) == 1
-        and saved.find("CustomGameHealth") >= 0
-        and saved.find("85") >= 0
+        and saved.find("CustomGameHealth").or_else(-1) >= 0
+        and saved.find("85").or_else(-1) >= 0
         and slot_ok
     )
     _ = runner.check("t3_mojo_pair4_plugin_api_v2_scene_unknown_blob_and_gameflow", ok, "PluginApiV2/SceneV2/GameFlow failed")

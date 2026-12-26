@@ -150,8 +150,8 @@ def triangulate_ccw_polygon_2d(pts: List[Vec2]) -> List[Int]:
     for i in range(n):
         avail.append(i)
 
-    var guard = 0
-    while len(avail) > 3 and guard < n * n + 8:
+    var iteration_guard = 0
+    while len(avail) > 3 and iteration_guard < n * n + 8:
         var m = len(avail)
         var clipped = False
         for pass_idx in range(2):
@@ -190,7 +190,7 @@ def triangulate_ccw_polygon_2d(pts: List[Vec2]) -> List[Int]:
                 break
         if not clipped:
             break
-        guard += 1
+        iteration_guard += 1
 
     if len(avail) == 3:
         out.append(avail[0])
@@ -281,12 +281,17 @@ def _fillet_polygon_2d(poly_in: List[Vec2], radius_in: Float32, steps: Int) -> T
         var a_start = p_cur + u_prev * trim
         var a_end = p_cur + u_next * trim
 
-        # Quadratic Bezier / circular arc blend between `(a_start, n_in)` and `(a_end, n_out)`
+        # Exact rational quadratic circular arc between `(a_start, n_in)` and `(a_end, n_out)`
+        # The middle control point is the intersection of the two tangents.
+        var w1 = max(Float32(0.15), sin_h)
         for s in range(arc_steps + 1):
             var t = Float32(s) / Float32(arc_steps)
             var omt = Float32(1.0) - t
-            # Rational-like circular weight keeps arc bulged nicely around corner
-            var p_arc = a_start * (omt * omt) + p_cur * (Float32(2.0) * omt * t) + a_end * (t * t)
+            var b0 = omt * omt
+            var b1 = Float32(2.0) * omt * t * w1
+            var b2 = t * t
+            var denom = b0 + b1 + b2
+            var p_arc = (a_start * b0 + p_cur * b1 + a_end * b2) * (Float32(1.0) / denom)
             var n_arc = _norm2d(n_in * omt + n_out * t)
             if len(pts) == 0 or (p_arc - pts[len(pts) - 1]).length_squared() > Float32(1e-10):
                 pts.append(p_arc)

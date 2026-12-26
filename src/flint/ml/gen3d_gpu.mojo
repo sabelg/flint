@@ -80,8 +80,8 @@ def _g3d_segment_attention_kernel[
     One query row per thread; keys restricted to `[seg[2r], seg[2r+1])` with shared-memory
     tiled K/V staging and online softmax. Output shape `[rows, heads * dim]`, optionally
     rounded to FP16 precision when `half_round != 0`."""
-    var Ks = stack_allocation[_G3D_SEG_KEYS * DP, Float32, address_space=AddressSpace.SHARED]()
-    var Vs = stack_allocation[_G3D_SEG_KEYS * DP, Float32, address_space=AddressSpace.SHARED]()
+    var Ks = stack_allocation[_G3D_SEG_KEYS * DP, Float32, address_space=AddressSpace.shared]()
+    var Vs = stack_allocation[_G3D_SEG_KEYS * DP, Float32, address_space=AddressSpace.shared]()
     var t = Int(thread_idx.x)
     var blk = Int(block_idx.x)
     var rb = blk % Int(row_blocks)
@@ -197,8 +197,8 @@ def _projection_tile[input_type: DType, output_type: DType](
     rows: Int, inputs: Int, outputs: Int, first_row: Int, first_col: Int,
 ):
     """Compute a 64 x 64 output tile with 128 threads, without subgroup instructions."""
-    var xs = unsafe_stack_allocation[512, Float32, address_space=.SHARED]()
-    var ws = unsafe_stack_allocation[512, Float32, address_space=.SHARED]()
+    var xs = unsafe_stack_allocation[512, Float32, address_space=.shared]()
+    var ws = unsafe_stack_allocation[512, Float32, address_space=.shared]()
     var tid = Int(thread_idx.x)
     var sums = StaticTuple[SIMD[DType.float32, 4], 8](fill=0)
     for k in range(0, inputs, 8):

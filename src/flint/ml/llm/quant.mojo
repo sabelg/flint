@@ -104,7 +104,7 @@ struct _BuildCtx(Movable):
 
 
 def _build_worker(ctx_addr: Int, job: Int):
-    var c = Pointer[_BuildCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)
+    var c = Pointer[_BuildCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)
     var k = c[].k
     var r0 = job * c[].rows_per_job
     var r1 = min(c[].n, r0 + c[].rows_per_job)
@@ -344,7 +344,7 @@ def _row_dot4(fmt: Int, w: Int, s: Int, j: Int, x: Int, k: Int, rows: Int) -> SI
 
 
 def _mm_worker(ctx_addr: Int, job: Int):
-    var c = Pointer[_MmCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)
+    var c = Pointer[_MmCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)
     var j0 = job * c[].cols
     var j1 = min(c[].n, j0 + c[].cols)
     var k = c[].k
@@ -364,7 +364,7 @@ def _mm_worker(ctx_addr: Int, job: Int):
 
 
 def qmatmul(mut pool: JobPool, w: QMat, x: Int, y: Int, m: Int, acc: Bool):
-    """y[m, n] = x[m, k] W^T, or y += x W^T when `acc` (fused residual)."""
+    """`y`[m, n] = x[m, k] W^T, or y += x W^T when `acc` (fused residual)."""
     var cols = 16
     var jobs = (w.n + cols - 1) // cols
     if jobs > 512:

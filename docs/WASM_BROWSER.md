@@ -74,7 +74,7 @@ python3 tools/test_wasm_browser_features.py --export-benchmark build/terrain-ben
 python3 -m http.server --directory build/terrain-benchmark 8000
 ```
 
-Web sketch callbacks use the direct wasm32 SDK by default and fall back to pinned Mojo 1.2 when the SDK is unavailable or the direct build fails. World, PCG and audio exports still use the pinned compiler by default. Their direct build links relocatable wasm32 objects emitted by Mojo. See the [SDK installation instructions](WASM32_SDK.md).
+Web sketch callbacks use the direct wasm32 SDK by default and fall back to pinned Mojo 1.3 when the SDK is unavailable or the direct build fails. World, PCG and audio exports still use the pinned compiler by default. Their direct build links relocatable wasm32 objects emitted by Mojo. See the [SDK installation instructions](WASM32_SDK.md).
 
 ## Publish cacheable Wasm modules
 

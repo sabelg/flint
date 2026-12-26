@@ -756,77 +756,317 @@ def run_all(mut ctx: TestContext) raises:
     ctx.start_suite("T1_M3_RtStreaming")
     var ren = FlintAaaVulkanRenderer(width=160, height=120)
 
-    try: test_f18_svgf_variance_moments_formula(ctx); ctx.record_pass("test_f18_svgf_variance_moments_formula") except e: ctx.record_fail("test_f18_svgf_variance_moments_formula", String(e))
-    try: test_f18_svgf_bilateral_depth_weight(ctx); ctx.record_pass("test_f18_svgf_bilateral_depth_weight") except e: ctx.record_fail("test_f18_svgf_bilateral_depth_weight", String(e))
-    try: test_f18_svgf_bilateral_normal_weight(ctx); ctx.record_pass("test_f18_svgf_bilateral_normal_weight") except e: ctx.record_fail("test_f18_svgf_bilateral_normal_weight", String(e))
-    try: test_f18_svgf_temporal_accumulation_alpha(ctx, ren); ctx.record_pass("test_f18_svgf_temporal_accumulation_alpha") except e: ctx.record_fail("test_f18_svgf_temporal_accumulation_alpha", String(e))
-    try: test_f18_svgf_atrous_wavelet_step(ctx); ctx.record_pass("test_f18_svgf_atrous_wavelet_step") except e: ctx.record_fail("test_f18_svgf_atrous_wavelet_step", String(e))
+    try:
+        test_f18_svgf_variance_moments_formula(ctx)
+        ctx.record_pass("test_f18_svgf_variance_moments_formula")
+    except e:
+        ctx.record_fail("test_f18_svgf_variance_moments_formula", String(e))
+    try:
+        test_f18_svgf_bilateral_depth_weight(ctx)
+        ctx.record_pass("test_f18_svgf_bilateral_depth_weight")
+    except e:
+        ctx.record_fail("test_f18_svgf_bilateral_depth_weight", String(e))
+    try:
+        test_f18_svgf_bilateral_normal_weight(ctx)
+        ctx.record_pass("test_f18_svgf_bilateral_normal_weight")
+    except e:
+        ctx.record_fail("test_f18_svgf_bilateral_normal_weight", String(e))
+    try:
+        test_f18_svgf_temporal_accumulation_alpha(ctx, ren)
+        ctx.record_pass("test_f18_svgf_temporal_accumulation_alpha")
+    except e:
+        ctx.record_fail("test_f18_svgf_temporal_accumulation_alpha", String(e))
+    try:
+        test_f18_svgf_atrous_wavelet_step(ctx)
+        ctx.record_pass("test_f18_svgf_atrous_wavelet_step")
+    except e:
+        ctx.record_fail("test_f18_svgf_atrous_wavelet_step", String(e))
 
-    try: test_f19_surface_cache_amortized_update(ctx); ctx.record_pass("test_f19_surface_cache_amortized_update") except e: ctx.record_fail("test_f19_surface_cache_amortized_update", String(e))
-    try: test_f19_surface_cache_header_offset(ctx, ren); ctx.record_pass("test_f19_surface_cache_header_offset") except e: ctx.record_fail("test_f19_surface_cache_header_offset", String(e))
-    try: test_f19_spatial_radiance_hash_key(ctx); ctx.record_pass("test_f19_spatial_radiance_hash_key") except e: ctx.record_fail("test_f19_spatial_radiance_hash_key", String(e))
-    try: test_f19_surface_cache_triangle_allocation(ctx, ren); ctx.record_pass("test_f19_surface_cache_triangle_allocation") except e: ctx.record_fail("test_f19_surface_cache_triangle_allocation", String(e))
-    try: test_f19_ltc_night_bounce_radiance(ctx); ctx.record_pass("test_f19_ltc_night_bounce_radiance") except e: ctx.record_fail("test_f19_ltc_night_bounce_radiance", String(e))
+    try:
+        test_f19_surface_cache_amortized_update(ctx)
+        ctx.record_pass("test_f19_surface_cache_amortized_update")
+    except e:
+        ctx.record_fail("test_f19_surface_cache_amortized_update", String(e))
+    try:
+        test_f19_surface_cache_header_offset(ctx, ren)
+        ctx.record_pass("test_f19_surface_cache_header_offset")
+    except e:
+        ctx.record_fail("test_f19_surface_cache_header_offset", String(e))
+    try:
+        test_f19_spatial_radiance_hash_key(ctx)
+        ctx.record_pass("test_f19_spatial_radiance_hash_key")
+    except e:
+        ctx.record_fail("test_f19_spatial_radiance_hash_key", String(e))
+    try:
+        test_f19_surface_cache_triangle_allocation(ctx, ren)
+        ctx.record_pass("test_f19_surface_cache_triangle_allocation")
+    except e:
+        ctx.record_fail("test_f19_surface_cache_triangle_allocation", String(e))
+    try:
+        test_f19_ltc_night_bounce_radiance(ctx)
+        ctx.record_pass("test_f19_ltc_night_bounce_radiance")
+    except e:
+        ctx.record_fail("test_f19_ltc_night_bounce_radiance", String(e))
 
-    try: test_f20_vndf_roughness_clamping(ctx); ctx.record_pass("test_f20_vndf_roughness_clamping") except e: ctx.record_fail("test_f20_vndf_roughness_clamping", String(e))
-    try: test_f20_virtual_depth_reprojection(ctx); ctx.record_pass("test_f20_virtual_depth_reprojection") except e: ctx.record_fail("test_f20_virtual_depth_reprojection", String(e))
-    try: test_f20_ggx_smith_masking_shadowing(ctx); ctx.record_pass("test_f20_ggx_smith_masking_shadowing") except e: ctx.record_fail("test_f20_ggx_smith_masking_shadowing", String(e))
-    try: test_f20_reflection_fresnel_schlick(ctx); ctx.record_pass("test_f20_reflection_fresnel_schlick") except e: ctx.record_fail("test_f20_reflection_fresnel_schlick", String(e))
-    try: test_f20_vndf_hemisphere_sampling(ctx); ctx.record_pass("test_f20_vndf_hemisphere_sampling") except e: ctx.record_fail("test_f20_vndf_hemisphere_sampling", String(e))
+    try:
+        test_f20_vndf_roughness_clamping(ctx)
+        ctx.record_pass("test_f20_vndf_roughness_clamping")
+    except e:
+        ctx.record_fail("test_f20_vndf_roughness_clamping", String(e))
+    try:
+        test_f20_virtual_depth_reprojection(ctx)
+        ctx.record_pass("test_f20_virtual_depth_reprojection")
+    except e:
+        ctx.record_fail("test_f20_virtual_depth_reprojection", String(e))
+    try:
+        test_f20_ggx_smith_masking_shadowing(ctx)
+        ctx.record_pass("test_f20_ggx_smith_masking_shadowing")
+    except e:
+        ctx.record_fail("test_f20_ggx_smith_masking_shadowing", String(e))
+    try:
+        test_f20_reflection_fresnel_schlick(ctx)
+        ctx.record_pass("test_f20_reflection_fresnel_schlick")
+    except e:
+        ctx.record_fail("test_f20_reflection_fresnel_schlick", String(e))
+    try:
+        test_f20_vndf_hemisphere_sampling(ctx)
+        ctx.record_pass("test_f20_vndf_hemisphere_sampling")
+    except e:
+        ctx.record_fail("test_f20_vndf_hemisphere_sampling", String(e))
 
-    try: test_f21_restir_light_clustering(ctx); ctx.record_pass("test_f21_restir_light_clustering") except e: ctx.record_fail("test_f21_restir_light_clustering", String(e))
-    try: test_f21_restir_candidate_selection(ctx); ctx.record_pass("test_f21_restir_candidate_selection") except e: ctx.record_fail("test_f21_restir_candidate_selection", String(e))
-    try: test_f21_restir_spatial_resampling(ctx); ctx.record_pass("test_f21_restir_spatial_resampling") except e: ctx.record_fail("test_f21_restir_spatial_resampling", String(e))
-    try: test_f21_restir_max_clustered_lights(ctx); ctx.record_pass("test_f21_restir_max_clustered_lights") except e: ctx.record_fail("test_f21_restir_max_clustered_lights", String(e))
-    try: test_f21_restir_unbiased_contribution_weight(ctx); ctx.record_pass("test_f21_restir_unbiased_contribution_weight") except e: ctx.record_fail("test_f21_restir_unbiased_contribution_weight", String(e))
+    try:
+        test_f21_restir_light_clustering(ctx)
+        ctx.record_pass("test_f21_restir_light_clustering")
+    except e:
+        ctx.record_fail("test_f21_restir_light_clustering", String(e))
+    try:
+        test_f21_restir_candidate_selection(ctx)
+        ctx.record_pass("test_f21_restir_candidate_selection")
+    except e:
+        ctx.record_fail("test_f21_restir_candidate_selection", String(e))
+    try:
+        test_f21_restir_spatial_resampling(ctx)
+        ctx.record_pass("test_f21_restir_spatial_resampling")
+    except e:
+        ctx.record_fail("test_f21_restir_spatial_resampling", String(e))
+    try:
+        test_f21_restir_max_clustered_lights(ctx)
+        ctx.record_pass("test_f21_restir_max_clustered_lights")
+    except e:
+        ctx.record_fail("test_f21_restir_max_clustered_lights", String(e))
+    try:
+        test_f21_restir_unbiased_contribution_weight(ctx)
+        ctx.record_pass("test_f21_restir_unbiased_contribution_weight")
+    except e:
+        ctx.record_fail("test_f21_restir_unbiased_contribution_weight", String(e))
 
-    try: test_f22_vsm_physical_tile_count(ctx); ctx.record_pass("test_f22_vsm_physical_tile_count") except e: ctx.record_fail("test_f22_vsm_physical_tile_count", String(e))
-    try: test_f22_vsm_page_allocation(ctx); ctx.record_pass("test_f22_vsm_page_allocation") except e: ctx.record_fail("test_f22_vsm_page_allocation", String(e))
-    try: test_f22_vsm_invalidation(ctx); ctx.record_pass("test_f22_vsm_invalidation") except e: ctx.record_fail("test_f22_vsm_invalidation", String(e))
-    try: test_f22_hiz_two_phase_cull_split(ctx, ren); ctx.record_pass("test_f22_hiz_two_phase_cull_split") except e: ctx.record_fail("test_f22_hiz_two_phase_cull_split", String(e))
-    try: test_f22_ortho_light_view_proj(ctx); ctx.record_pass("test_f22_ortho_light_view_proj") except e: ctx.record_fail("test_f22_ortho_light_view_proj", String(e))
+    try:
+        test_f22_vsm_physical_tile_count(ctx)
+        ctx.record_pass("test_f22_vsm_physical_tile_count")
+    except e:
+        ctx.record_fail("test_f22_vsm_physical_tile_count", String(e))
+    try:
+        test_f22_vsm_page_allocation(ctx)
+        ctx.record_pass("test_f22_vsm_page_allocation")
+    except e:
+        ctx.record_fail("test_f22_vsm_page_allocation", String(e))
+    try:
+        test_f22_vsm_invalidation(ctx)
+        ctx.record_pass("test_f22_vsm_invalidation")
+    except e:
+        ctx.record_fail("test_f22_vsm_invalidation", String(e))
+    try:
+        test_f22_hiz_two_phase_cull_split(ctx, ren)
+        ctx.record_pass("test_f22_hiz_two_phase_cull_split")
+    except e:
+        ctx.record_fail("test_f22_hiz_two_phase_cull_split", String(e))
+    try:
+        test_f22_ortho_light_view_proj(ctx)
+        ctx.record_pass("test_f22_ortho_light_view_proj")
+    except e:
+        ctx.record_fail("test_f22_ortho_light_view_proj", String(e))
 
-    try: test_f23_rg_resource_creation(ctx); ctx.record_pass("test_f23_rg_resource_creation") except e: ctx.record_fail("test_f23_rg_resource_creation", String(e))
-    try: test_f23_rg_pass_node_registration(ctx); ctx.record_pass("test_f23_rg_pass_node_registration") except e: ctx.record_fail("test_f23_rg_pass_node_registration", String(e))
-    try: test_f23_rg_compile_aliasing(ctx); ctx.record_pass("test_f23_rg_compile_aliasing") except e: ctx.record_fail("test_f23_rg_compile_aliasing", String(e))
-    try: test_f23_rg_savings_ratio(ctx); ctx.record_pass("test_f23_rg_savings_ratio") except e: ctx.record_fail("test_f23_rg_savings_ratio", String(e))
-    try: test_f23_rg_profile_format(ctx, ren); ctx.record_pass("test_f23_rg_profile_format") except e: ctx.record_fail("test_f23_rg_profile_format", String(e))
+    try:
+        test_f23_rg_resource_creation(ctx)
+        ctx.record_pass("test_f23_rg_resource_creation")
+    except e:
+        ctx.record_fail("test_f23_rg_resource_creation", String(e))
+    try:
+        test_f23_rg_pass_node_registration(ctx)
+        ctx.record_pass("test_f23_rg_pass_node_registration")
+    except e:
+        ctx.record_fail("test_f23_rg_pass_node_registration", String(e))
+    try:
+        test_f23_rg_compile_aliasing(ctx)
+        ctx.record_pass("test_f23_rg_compile_aliasing")
+    except e:
+        ctx.record_fail("test_f23_rg_compile_aliasing", String(e))
+    try:
+        test_f23_rg_savings_ratio(ctx)
+        ctx.record_pass("test_f23_rg_savings_ratio")
+    except e:
+        ctx.record_fail("test_f23_rg_savings_ratio", String(e))
+    try:
+        test_f23_rg_profile_format(ctx, ren)
+        ctx.record_pass("test_f23_rg_profile_format")
+    except e:
+        ctx.record_fail("test_f23_rg_profile_format", String(e))
 
-    try: test_f24_vfs_encode_and_read(ctx); ctx.record_pass("test_f24_vfs_encode_and_read") except e: ctx.record_fail("test_f24_vfs_encode_and_read", String(e))
-    try: test_f24_vfs_directory_entries(ctx); ctx.record_pass("test_f24_vfs_directory_entries") except e: ctx.record_fail("test_f24_vfs_directory_entries", String(e))
-    try: test_f24_vfs_alignment_64byte(ctx); ctx.record_pass("test_f24_vfs_alignment_64byte") except e: ctx.record_fail("test_f24_vfs_alignment_64byte", String(e))
-    try: test_f24_vfs_multi_file_bundle(ctx); ctx.record_pass("test_f24_vfs_multi_file_bundle") except e: ctx.record_fail("test_f24_vfs_multi_file_bundle", String(e))
-    try: test_f24_vfs_missing_file_handling(ctx); ctx.record_pass("test_f24_vfs_missing_file_handling") except e: ctx.record_fail("test_f24_vfs_missing_file_handling", String(e))
+    try:
+        test_f24_vfs_encode_and_read(ctx)
+        ctx.record_pass("test_f24_vfs_encode_and_read")
+    except e:
+        ctx.record_fail("test_f24_vfs_encode_and_read", String(e))
+    try:
+        test_f24_vfs_directory_entries(ctx)
+        ctx.record_pass("test_f24_vfs_directory_entries")
+    except e:
+        ctx.record_fail("test_f24_vfs_directory_entries", String(e))
+    try:
+        test_f24_vfs_alignment_64byte(ctx)
+        ctx.record_pass("test_f24_vfs_alignment_64byte")
+    except e:
+        ctx.record_fail("test_f24_vfs_alignment_64byte", String(e))
+    try:
+        test_f24_vfs_multi_file_bundle(ctx)
+        ctx.record_pass("test_f24_vfs_multi_file_bundle")
+    except e:
+        ctx.record_fail("test_f24_vfs_multi_file_bundle", String(e))
+    try:
+        test_f24_vfs_missing_file_handling(ctx)
+        ctx.record_pass("test_f24_vfs_missing_file_handling")
+    except e:
+        ctx.record_fail("test_f24_vfs_missing_file_handling", String(e))
 
-    try: test_f25_residency_streamer_feedback(ctx); ctx.record_pass("test_f25_residency_streamer_feedback") except e: ctx.record_fail("test_f25_residency_streamer_feedback", String(e))
-    try: test_f25_residency_budget_tick(ctx, ren); ctx.record_pass("test_f25_residency_budget_tick") except e: ctx.record_fail("test_f25_residency_budget_tick", String(e))
-    try: test_f25_mip_tail_residency_threshold(ctx); ctx.record_pass("test_f25_mip_tail_residency_threshold") except e: ctx.record_fail("test_f25_mip_tail_residency_threshold", String(e))
-    try: test_f25_transfer_ring_capacity(ctx, ren); ctx.record_pass("test_f25_transfer_ring_capacity") except e: ctx.record_fail("test_f25_transfer_ring_capacity", String(e))
-    try: test_f25_streamer_max_textures(ctx); ctx.record_pass("test_f25_streamer_max_textures") except e: ctx.record_fail("test_f25_streamer_max_textures", String(e))
+    try:
+        test_f25_residency_streamer_feedback(ctx)
+        ctx.record_pass("test_f25_residency_streamer_feedback")
+    except e:
+        ctx.record_fail("test_f25_residency_streamer_feedback", String(e))
+    try:
+        test_f25_residency_budget_tick(ctx, ren)
+        ctx.record_pass("test_f25_residency_budget_tick")
+    except e:
+        ctx.record_fail("test_f25_residency_budget_tick", String(e))
+    try:
+        test_f25_mip_tail_residency_threshold(ctx)
+        ctx.record_pass("test_f25_mip_tail_residency_threshold")
+    except e:
+        ctx.record_fail("test_f25_mip_tail_residency_threshold", String(e))
+    try:
+        test_f25_transfer_ring_capacity(ctx, ren)
+        ctx.record_pass("test_f25_transfer_ring_capacity")
+    except e:
+        ctx.record_fail("test_f25_transfer_ring_capacity", String(e))
+    try:
+        test_f25_streamer_max_textures(ctx)
+        ctx.record_pass("test_f25_streamer_max_textures")
+    except e:
+        ctx.record_fail("test_f25_streamer_max_textures", String(e))
 
-    try: test_f26_qem_quadric_plane(ctx); ctx.record_pass("test_f26_qem_quadric_plane") except e: ctx.record_fail("test_f26_qem_quadric_plane", String(e))
-    try: test_f26_qem_quadric_addition(ctx); ctx.record_pass("test_f26_qem_quadric_addition") except e: ctx.record_fail("test_f26_qem_quadric_addition", String(e))
-    try: test_f26_qem_simplify_reduction(ctx); ctx.record_pass("test_f26_qem_simplify_reduction") except e: ctx.record_fail("test_f26_qem_simplify_reduction", String(e))
-    try: test_f26_meshlet_cluster_bounds(ctx); ctx.record_pass("test_f26_meshlet_cluster_bounds") except e: ctx.record_fail("test_f26_meshlet_cluster_bounds", String(e))
-    try: test_f26_mesh_lod_slice_ranges(ctx); ctx.record_pass("test_f26_mesh_lod_slice_ranges") except e: ctx.record_fail("test_f26_mesh_lod_slice_ranges", String(e))
+    try:
+        test_f26_qem_quadric_plane(ctx)
+        ctx.record_pass("test_f26_qem_quadric_plane")
+    except e:
+        ctx.record_fail("test_f26_qem_quadric_plane", String(e))
+    try:
+        test_f26_qem_quadric_addition(ctx)
+        ctx.record_pass("test_f26_qem_quadric_addition")
+    except e:
+        ctx.record_fail("test_f26_qem_quadric_addition", String(e))
+    try:
+        test_f26_qem_simplify_reduction(ctx)
+        ctx.record_pass("test_f26_qem_simplify_reduction")
+    except e:
+        ctx.record_fail("test_f26_qem_simplify_reduction", String(e))
+    try:
+        test_f26_meshlet_cluster_bounds(ctx)
+        ctx.record_pass("test_f26_meshlet_cluster_bounds")
+    except e:
+        ctx.record_fail("test_f26_meshlet_cluster_bounds", String(e))
+    try:
+        test_f26_mesh_lod_slice_ranges(ctx)
+        ctx.record_pass("test_f26_mesh_lod_slice_ranges")
+    except e:
+        ctx.record_fail("test_f26_mesh_lod_slice_ranges", String(e))
 
-    try: test_f27_material_clearcoat_properties(ctx); ctx.record_pass("test_f27_material_clearcoat_properties") except e: ctx.record_fail("test_f27_material_clearcoat_properties", String(e))
-    try: test_f27_material_sheen_properties(ctx); ctx.record_pass("test_f27_material_sheen_properties") except e: ctx.record_fail("test_f27_material_sheen_properties", String(e))
-    try: test_f27_material_iridescence_properties(ctx); ctx.record_pass("test_f27_material_iridescence_properties") except e: ctx.record_fail("test_f27_material_iridescence_properties", String(e))
-    try: test_f27_thin_film_iridescence_cpu(ctx); ctx.record_pass("test_f27_thin_film_iridescence_cpu") except e: ctx.record_fail("test_f27_thin_film_iridescence_cpu", String(e))
-    try: test_f27_rnm_blend_cpu(ctx); ctx.record_pass("test_f27_rnm_blend_cpu") except e: ctx.record_fail("test_f27_rnm_blend_cpu", String(e))
+    try:
+        test_f27_material_clearcoat_properties(ctx)
+        ctx.record_pass("test_f27_material_clearcoat_properties")
+    except e:
+        ctx.record_fail("test_f27_material_clearcoat_properties", String(e))
+    try:
+        test_f27_material_sheen_properties(ctx)
+        ctx.record_pass("test_f27_material_sheen_properties")
+    except e:
+        ctx.record_fail("test_f27_material_sheen_properties", String(e))
+    try:
+        test_f27_material_iridescence_properties(ctx)
+        ctx.record_pass("test_f27_material_iridescence_properties")
+    except e:
+        ctx.record_fail("test_f27_material_iridescence_properties", String(e))
+    try:
+        test_f27_thin_film_iridescence_cpu(ctx)
+        ctx.record_pass("test_f27_thin_film_iridescence_cpu")
+    except e:
+        ctx.record_fail("test_f27_thin_film_iridescence_cpu", String(e))
+    try:
+        test_f27_rnm_blend_cpu(ctx)
+        ctx.record_pass("test_f27_rnm_blend_cpu")
+    except e:
+        ctx.record_fail("test_f27_rnm_blend_cpu", String(e))
 
-    try: test_f28_job_pool_allocation(ctx); ctx.record_pass("test_f28_job_pool_allocation") except e: ctx.record_fail("test_f28_job_pool_allocation", String(e))
-    try: test_f28_job_pool_workers_start_stop(ctx); ctx.record_pass("test_f28_job_pool_workers_start_stop") except e: ctx.record_fail("test_f28_job_pool_workers_start_stop", String(e))
-    try: test_f28_pipeline_cache_magic(ctx, ren); ctx.record_pass("test_f28_pipeline_cache_magic") except e: ctx.record_fail("test_f28_pipeline_cache_magic", String(e))
-    try: test_f28_job_pool_default_workers(ctx); ctx.record_pass("test_f28_job_pool_default_workers") except e: ctx.record_fail("test_f28_job_pool_default_workers", String(e))
-    try: test_f28_job_pool_ready_state(ctx); ctx.record_pass("test_f28_job_pool_ready_state") except e: ctx.record_fail("test_f28_job_pool_ready_state", String(e))
+    try:
+        test_f28_job_pool_allocation(ctx)
+        ctx.record_pass("test_f28_job_pool_allocation")
+    except e:
+        ctx.record_fail("test_f28_job_pool_allocation", String(e))
+    try:
+        test_f28_job_pool_workers_start_stop(ctx)
+        ctx.record_pass("test_f28_job_pool_workers_start_stop")
+    except e:
+        ctx.record_fail("test_f28_job_pool_workers_start_stop", String(e))
+    try:
+        test_f28_pipeline_cache_magic(ctx, ren)
+        ctx.record_pass("test_f28_pipeline_cache_magic")
+    except e:
+        ctx.record_fail("test_f28_pipeline_cache_magic", String(e))
+    try:
+        test_f28_job_pool_default_workers(ctx)
+        ctx.record_pass("test_f28_job_pool_default_workers")
+    except e:
+        ctx.record_fail("test_f28_job_pool_default_workers", String(e))
+    try:
+        test_f28_job_pool_ready_state(ctx)
+        ctx.record_pass("test_f28_job_pool_ready_state")
+    except e:
+        ctx.record_fail("test_f28_job_pool_ready_state", String(e))
 
-    try: test_f29_entity_handle_generation(ctx); ctx.record_pass("test_f29_entity_handle_generation") except e: ctx.record_fail("test_f29_entity_handle_generation", String(e))
-    try: test_f29_archetype_registry(ctx); ctx.record_pass("test_f29_archetype_registry") except e: ctx.record_fail("test_f29_archetype_registry", String(e))
-    try: test_f29_archetype_spawn_despawn(ctx); ctx.record_pass("test_f29_archetype_spawn_despawn") except e: ctx.record_fail("test_f29_archetype_spawn_despawn", String(e))
-    try: test_f29_simd_column_load_store(ctx); ctx.record_pass("test_f29_simd_column_load_store") except e: ctx.record_fail("test_f29_simd_column_load_store", String(e))
-    try: test_f29_deferred_tick_commit(ctx); ctx.record_pass("test_f29_deferred_tick_commit") except e: ctx.record_fail("test_f29_deferred_tick_commit", String(e))
+    try:
+        test_f29_entity_handle_generation(ctx)
+        ctx.record_pass("test_f29_entity_handle_generation")
+    except e:
+        ctx.record_fail("test_f29_entity_handle_generation", String(e))
+    try:
+        test_f29_archetype_registry(ctx)
+        ctx.record_pass("test_f29_archetype_registry")
+    except e:
+        ctx.record_fail("test_f29_archetype_registry", String(e))
+    try:
+        test_f29_archetype_spawn_despawn(ctx)
+        ctx.record_pass("test_f29_archetype_spawn_despawn")
+    except e:
+        ctx.record_fail("test_f29_archetype_spawn_despawn", String(e))
+    try:
+        test_f29_simd_column_load_store(ctx)
+        ctx.record_pass("test_f29_simd_column_load_store")
+    except e:
+        ctx.record_fail("test_f29_simd_column_load_store", String(e))
+    try:
+        test_f29_deferred_tick_commit(ctx)
+        ctx.record_pass("test_f29_deferred_tick_commit")
+    except e:
+        ctx.record_fail("test_f29_deferred_tick_commit", String(e))
 
     ren.shutdown()
 

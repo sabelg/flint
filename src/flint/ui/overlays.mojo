@@ -404,7 +404,7 @@ struct FlintDevOverlays(Resource, Movable):
         if self.console.open or self.show_profiler or self.show_memory or self.show_gpu_inspector:
             return True
         if self._bound_tweaks_addr != 0:
-            ref tw = Pointer[TweakPanel, ImmutAnyOrigin](unsafe_from_address=self._bound_tweaks_addr)[unsafe_offset=0]
+            ref tw = Pointer[TweakPanel, ImmAnyOrigin](unsafe_from_address=self._bound_tweaks_addr)[unsafe_offset=0]
             return tw.visible
         return self.show_cvars
 

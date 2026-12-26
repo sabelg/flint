@@ -158,7 +158,7 @@ struct ArenaRollbackWorld(RollbackWorld):
     ):
         comptime DT: Float32 = Float32(1.0 / 60.0)
         comptime ARENA_R: Float32 = Float32(24.0)
-        var in_ptr = Pointer[ArenaInput, ImmutAnyOrigin](
+        var in_ptr = Pointer[ArenaInput, ImmAnyOrigin](
             unsafe_from_address=inputs_addr
         )
         var n_peers = min(peer_count, len(self.bodies))

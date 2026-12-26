@@ -68,8 +68,8 @@ struct MmSearchScratch(Copyable, Movable):
         self.active_dim = d
 
     @always_inline
-    def ptr(self) -> Pointer[Float32, ImmutAnyOrigin]:
-        return rebind[Pointer[Float32, ImmutAnyOrigin]](self.q_norm.unsafe_ptr())
+    def ptr(self) -> Pointer[Float32, ImmAnyOrigin]:
+        return rebind[Pointer[Float32, ImmAnyOrigin]](self.q_norm.unsafe_ptr())
 
 
 # ----------------------------------------------------------------------------- byte IO
@@ -575,7 +575,7 @@ struct MmDatabase(Copyable, Movable):
 
     def _eval_slice_simd8_ptr(
         self,
-        q_ptr: Pointer[Float32, ImmutAnyOrigin],
+        q_ptr: Pointer[Float32, ImmAnyOrigin],
         f_start: Int,
         f_end: Int,
         query_stance: Int,
@@ -635,7 +635,7 @@ struct MmDatabase(Copyable, Movable):
 
     def _eval_lr_chunk_unified_ptr(
         self,
-        q_ptr: Pointer[Float32, ImmutAnyOrigin],
+        q_ptr: Pointer[Float32, ImmAnyOrigin],
         i_lr: Int,
         lr_start: Int,
         lr_end: Int,
@@ -688,7 +688,7 @@ struct MmDatabase(Copyable, Movable):
 
     def search_unified_ptr(
         self,
-        q_ptr: Pointer[Float32, ImmutAnyOrigin],
+        q_ptr: Pointer[Float32, ImmAnyOrigin],
         q_len: Int,
         query_stance: Int = -1,
         cont_idx: Int = -1,
@@ -839,7 +839,7 @@ struct MmDatabase(Copyable, Movable):
     ) -> Tuple[Int, Float32]:
         """Single-path SIMD8 SoA + 16/64-frame AABB unified search shared by BOTH
         `MotionMatchingController` (33-ch) and `MmController` (27-ch LMM)."""
-        var q_ptr = rebind[Pointer[Float32, ImmutAnyOrigin]](q.unsafe_ptr())
+        var q_ptr = rebind[Pointer[Float32, ImmAnyOrigin]](q.unsafe_ptr())
         return self.search_unified_ptr(
             q_ptr,
             len(q),
@@ -859,7 +859,7 @@ struct MmDatabase(Copyable, Movable):
 
     def count_pruned_lr_chunks_ptr(
         self,
-        q_ptr: Pointer[Float32, ImmutAnyOrigin],
+        q_ptr: Pointer[Float32, ImmAnyOrigin],
         q_len: Int,
         query_stance: Int = -1,
         stance_mismatch_cost: Float32 = 100.0,
@@ -914,13 +914,13 @@ struct MmDatabase(Copyable, Movable):
         stance_mismatch_cost: Float32 = 100.0,
     ) -> Int:
         """Returns how many 64-frame AABB chunks `search_unified` prunes for `q`."""
-        var q_ptr = rebind[Pointer[Float32, ImmutAnyOrigin]](q.unsafe_ptr())
+        var q_ptr = rebind[Pointer[Float32, ImmAnyOrigin]](q.unsafe_ptr())
         return self.count_pruned_lr_chunks_ptr(q_ptr, len(q), query_stance, stance_mismatch_cost)
 
     # ------------------------------------------------------------------ search
 
     @always_inline
-    def _frame_cost_ptr(self, q_ptr: Pointer[Float32, ImmutAnyOrigin], i: Int, start: Float32, best: Float32) -> Float32:
+    def _frame_cost_ptr(self, q_ptr: Pointer[Float32, ImmAnyOrigin], i: Int, start: Float32, best: Float32) -> Float32:
         var c = start
         var nf = self.nfeatures
         var base = i * nf
@@ -932,7 +932,7 @@ struct MmDatabase(Copyable, Movable):
         return c
 
     def _frame_cost(self, q: List[Float32], i: Int, start: Float32, best: Float32) -> Float32:
-        var q_ptr = rebind[Pointer[Float32, ImmutAnyOrigin]](q.unsafe_ptr())
+        var q_ptr = rebind[Pointer[Float32, ImmAnyOrigin]](q.unsafe_ptr())
         return self._frame_cost_ptr(q_ptr, i, start, best)
 
     def search_brute(
@@ -956,7 +956,7 @@ struct MmDatabase(Copyable, Movable):
 
     @always_inline
     def _box_cost_ptr(
-        self, q_ptr: Pointer[Float32, ImmutAnyOrigin], lo: List[Float32], hi: List[Float32], box: Int, start: Float32, best: Float32
+        self, q_ptr: Pointer[Float32, ImmAnyOrigin], lo: List[Float32], hi: List[Float32], box: Int, start: Float32, best: Float32
     ) -> Float32:
         """SIMD8-vectorized AABB lower-bound distance evaluation over all `nfeatures` channels."""
         var c = start
@@ -992,7 +992,7 @@ struct MmDatabase(Copyable, Movable):
 
     @always_inline
     def frame_cost_simd8_ptr(
-        self, q_ptr: Pointer[Float32, ImmutAnyOrigin], i: Int, start: Float32 = Float32(0.0)
+        self, q_ptr: Pointer[Float32, ImmAnyOrigin], i: Int, start: Float32 = Float32(0.0)
     ) -> Float32:
         """SIMD8-vectorized feature distance evaluation for a single database frame `i`."""
         var nf = self.nfeatures
@@ -1013,7 +1013,7 @@ struct MmDatabase(Copyable, Movable):
 
     @always_inline
     def _box_cost(self, q: List[Float32], lo: List[Float32], hi: List[Float32], box: Int, start: Float32, best: Float32) -> Float32:
-        var q_ptr = rebind[Pointer[Float32, ImmutAnyOrigin]](q.unsafe_ptr())
+        var q_ptr = rebind[Pointer[Float32, ImmAnyOrigin]](q.unsafe_ptr())
         return self._box_cost_ptr(q_ptr, lo, hi, box, start, best)
 
     def search(

@@ -114,7 +114,7 @@ def _parse_tiers(raw_tier: str) -> Tuple[str, List[int]]:
 
 
 def _resolve_mojo_env(root: Path = ROOT) -> Tuple[str, Dict[str, str]]:
-    """Resolves Mojo 1.2 binary (`FLINT_MOJO_BIN` / `MOJO` / pixi / `PATH`, supporting `mojo.exe` & `mojo`)
+    """Resolves Mojo 1.3 binary (`FLINT_MOJO_BIN` / `MOJO` / pixi / `PATH`, supporting `mojo.exe` & `mojo`)
     and returns `(mojo_bin, env_dict)`."""
     env = os.environ.copy()
     is_win = sys.platform.startswith("win")
@@ -194,14 +194,13 @@ def _resolve_mojo_env(root: Path = ROOT) -> Tuple[str, Dict[str, str]]:
         return (which_mojo, env)
 
     raise FileNotFoundError(
-        "Mojo 1.2 compiler not found. Run 'pixi install' or set MOJO=/path/to/mojo."
+        "Mojo 1.3 compiler not found. Run 'pixi install' or set MOJO=/path/to/mojo."
     )
 
 
 def _has_mojopkg_cache(root: Path = ROOT) -> bool:
     pkgs = root / "build" / "pkgs"
-    # Match flint.sh. A source namespace marker shadows even a valid root
-    # package, and Mojo 1.2 cannot load a nested precompiled flint.<layer>.
+    # Match flint.sh: a whole-engine cache requires an unshadowed root package.
     if (pkgs / "flint" / "__init__.mojo").is_file():
         return False
     return any(p.is_file() and p.stat().st_size > 0 for p in (pkgs / "flint.mojoc", pkgs / "flint.mojopkg"))
@@ -1157,12 +1156,12 @@ COMMAND_REGISTRY: Tuple[Dict[str, str], ...] = (
     # Native Python CLI commands (`tools/flint_cli.py`)
     {"name": "new", "handler": "native", "category": "Project & Workflow", "usage": "new <dir> [--template <name>] [--force]", "summary": "Scaffold a standalone Flint project with flint.toml, pixi.toml & run.sh"},
     {"name": "run", "handler": "native", "category": "Project & Workflow", "usage": "run [--fast|-O1] [--project <dir>] [-- <args>]", "summary": "Build and run a Flint game project incrementally"},
-    {"name": "test", "handler": "native", "category": "Project & Workflow", "usage": "test [unit|e2e|v5|studio|--check-orphans|--project <dir>]", "summary": "Run engine or project verification suites"},
+    {"name": "test", "handler": "native", "category": "Project & Workflow", "usage": "test [unit|e2e|v5|cad-v6|studio|--check-orphans|--project <dir>]", "summary": "Run engine or project verification suites"},
     {"name": "pkg", "handler": "native", "category": "Project & Workflow", "usage": "pkg <add|remove|install|list|verify|search|init>", "summary": "Manage pure-Mojo Flint Kits & transitive dependencies"},
     {"name": "mod", "handler": "native", "category": "Project & Workflow", "usage": "mod <new|inspect|sign|verify> [args]", "summary": "Scaffold, inspect, sign & verify sandboxed Wasm 2.0 .flmod mods"},
     {"name": "publish", "handler": "native", "category": "Project & Workflow", "usage": "publish <web|pwa|steamdeck|appimage|flatpak|itch|windows|macos|server>", "summary": "Package and stage cross-platform release bundles"},
-    {"name": "doctor", "handler": "native", "category": "Toolchain & CI", "usage": "doctor [--json] [--fix]", "summary": "Check Mojo 1.2, Vulkan ICD, Wayland/X11/KMS, Audio, disk & cache health"},
-    {"name": "doc", "handler": "native", "category": "Toolchain & CI", "usage": "doc [--out docs/API_REFERENCE.md] [--json] [--check-coverage]", "summary": "Generate searchable Pure-Mojo 1.2 API reference docs & verify docstring coverage"},
+    {"name": "doctor", "handler": "native", "category": "Toolchain & CI", "usage": "doctor [--json] [--fix]", "summary": "Check Mojo 1.3, Vulkan ICD, Wayland/X11/KMS, Audio, disk & cache health"},
+    {"name": "doc", "handler": "native", "category": "Toolchain & CI", "usage": "doc [--out docs/API_REFERENCE.md] [--json] [--check-coverage]", "summary": "Generate searchable Pure-Mojo 1.3 API reference docs & verify docstring coverage"},
     {"name": "ci-plan", "handler": "native", "category": "Toolchain & CI", "usage": "ci-plan [--base <ref>] [--changed <file>] [--json]", "summary": "Compute transitive import-graph impact plan for <15m PR CI"},
     {"name": "fuzz", "handler": "native", "category": "Toolchain & CI", "usage": "fuzz [--iters N] [--target all|flpk|b3dm|webp|mp4|dxf|net|exr|glb|usd|wasm]", "summary": "Run deterministic pure-Mojo binary decoder & Wasm JIT fuzzer"},
     {"name": "cache-prune", "handler": "native", "category": "Toolchain & CI", "usage": "cache-prune [--max-gb N] [--dry-run]", "summary": "LRU-prune .mojo_cache and crash dumps"},
@@ -1175,7 +1174,7 @@ COMMAND_REGISTRY: Tuple[Dict[str, str], ...] = (
     {"name": "vfx", "handler": "native", "category": "Creative & Procedural Tools", "usage": "vfx <presets|export|validate|recombine|eval|bench>", "summary": "Executable .flvfx Effect Trees & VFX-Bench QA"},
     {"name": "studies", "handler": "native", "category": "Creative & Procedural Tools", "usage": "studies <list|bake|qa|wind-check|export-glsl>", "summary": "Microstructure PBR, SDF sculpt QA & wind Jacobian"},
     {"name": "visualize", "handler": "native", "category": "Creative & Procedural Tools", "usage": "visualize <presets|route|qa|export-html>", "summary": "3D CAD cutaways, QA gate & offline HTML5 explainers"},
-    {"name": "cad", "handler": "native", "category": "Creative & Procedural Tools", "usage": "cad <presets|measure|validate|boolean|export-step>", "summary": "Exact B-Rep solids, planar BSP CSG & STEP AP214 export"},
+    {"name": "cad", "handler": "native", "category": "Creative & Procedural Tools", "usage": "cad <presets|measure|validate|boolean|export-step|v6|mcp>", "summary": "Exact B-Rep solids, v6 NURBS/GCS/AP242/GPU CLI, MCP server & STEP export"},
     {"name": "dxf", "handler": "native", "category": "Creative & Procedural Tools", "usage": "dxf <inspect|export|diff|extrude|viewer|ortho>", "summary": "ASCII DXF inspect/diff, B-Rep extrude, orthographic projection & CAD HTML viewer"},
     {"name": "unrender", "handler": "native", "category": "Creative & Procedural Tools", "usage": "unrender <camera|residuals|walk-clearance|fit|certify> [options]", "summary": "Inverse-rendering camera VP solver, residuals, walk-clearance, PBR fit & asset certification"},
     {"name": "rig", "handler": "native", "category": "Creative & Procedural Tools", "usage": "rig <spec|eval|inertia|contact-sheet>", "summary": "Rig-Pipe DSL, SDLS/FABRIK IK, inertia & contact sheet"},
@@ -1244,7 +1243,7 @@ def render_unified_help(fmt: str = "cli") -> str:
         )
     lines: List[str] = []
     if fmt == "flint-sh":
-        lines.append(f"Flint Engine v{FLINT_CLI_VERSION} CLI (Pure Mojo 1.2 — Unified COMMAND_REGISTRY)")
+        lines.append(f"Flint Engine v{FLINT_CLI_VERSION} CLI (Pure Mojo 1.3 — Unified COMMAND_REGISTRY)")
         lines.append("Usage: bash tools/flint.sh <command> [options]")
     else:
         lines.append(f"Flint Engine v{FLINT_CLI_VERSION} Global CLI (Unified COMMAND_REGISTRY)")
@@ -2204,11 +2203,13 @@ def _common_project_files(app_name: str, template: str) -> Dict[str, str]:
         "[workspace]\n"
         f'name = "{app_name}"\n'
         'version = "0.1.0"\n'
-        'description = "Pure-Mojo 1.2 standalone project powered by Flint Engine v5"\n'
+        'description = "Pure-Mojo 1.3 standalone project powered by Flint Engine v5"\n'
         'channels = ["https://conda.modular.com/max", "conda-forge"]\n'
         'platforms = ["linux-64", "linux-aarch64", "osx-arm64", "win-64"]\n\n'
-        "[dependencies]\n"
-        'mojo = ">=1.2.0,<1.3"\n\n'
+        "# Windows uses the native Mojo SDK on PATH.\n"
+        "[target.unix.dependencies]\n"
+        'mojo = ">=1.3.0,<1.4"\n'
+        'max-core = ">=26.8,<26.9"\n\n'
         + tasks_block
     )
     gitignore = (
@@ -2511,7 +2512,7 @@ def _template_files(
                 "    _ = is_reload\n"
                 "    if api_ptr == 0 or world_ptr == 0:\n"
                 "        return Int32(-1)\n"
-                "    ref api = Pointer[FlintPluginApiV2, ImmutAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]\n"
+                "    ref api = Pointer[FlintPluginApiV2, ImmAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]\n"
                 "    if not api.is_valid():\n"
                 "        return Int32(-2)\n"
                 "    return Int32(0)\n\n\n"
@@ -2528,7 +2529,7 @@ def _template_files(
             ),
             "README.md": (
                 f"# {pkg_name}\n\n"
-                "Standalone Pure-Mojo 1.2 game project powered by **Flint Engine v5** (`studio-game` template).\n\n"
+                "Standalone Pure-Mojo 1.3 game project powered by **Flint Engine v5** (`studio-game` template).\n\n"
                 "## Quick Start\n"
                 "- Interactive run: `flint run` (or `FLINT_ROOT=/path/to/flint bash tools/run.sh`)\n"
                 "- Headless smoke test: `FLINT_ROOT=/path/to/flint bash tools/run.sh --headless-smoke`\n"
@@ -5691,7 +5692,61 @@ def _cmd_visualize(argv: Sequence[str]) -> int:
 
 
 def _cmd_cad(argv: Sequence[str]) -> int:
-    """Pure-Mojo B-Rep CAD kernel & ISO 10303-21 STEP CLI (`presets`, `measure`, `validate`, `boolean`, `export-step`)."""
+    """Pure-Mojo B-Rep CAD kernel, v6 MAX-GPU CAD CLI, MCP server & ISO 10303-21 STEP CLI."""
+    if argv and argv[0] == "v6":
+        v6_argv = list(argv[1:]) if len(argv) > 1 else ["info"]
+        return _run_mojo_tool(
+            v6_argv,
+            name="cad v6",
+            description=(
+                "Flint v6 Native B-Rep/NURBS/GCS/AP242/Boolean/FeatureTree/HLR/ShapeFix/STEP/MAX-GPU CAD CLI "
+                "(`info`, `gcs-demo`, `fillet-demo`, `ap242-demo`, `gpu-bench`, `boolean-demo`, "
+                "`feature-tree-demo`, `hlr-demo`, `shapefix-demo`, `step-import [FILE]`, "
+                "`sweep-demo`, `fillet-solid-demo`, `shell-solid-demo`, `shells-demo`, "
+                "`step-assembly [FILE]`, `curved-hlr`)."
+            ),
+            actions=(
+                "info",
+                "gcs-demo",
+                "fillet-demo",
+                "ap242-demo",
+                "gpu-bench",
+                "boolean-demo",
+                "feature-tree-demo",
+                "hlr-demo",
+                "shapefix-demo",
+                "step-import",
+                "sweep-demo",
+                "fillet-solid-demo",
+                "shell-solid-demo",
+                "shells-demo",
+                "step-assembly",
+                "curved-hlr",
+            ),
+            tool_src_name="cad_v6_tool.mojo",
+            bin_name="flint-cad-v6",
+            dep_sources=(
+                ROOT / "src" / "flint" / "procedural" / "cad_v6_cli.mojo",
+                ROOT / "src" / "flint" / "procedural" / "brep_predicates.mojo",
+                ROOT / "src" / "flint" / "procedural" / "brep_topo.mojo",
+                ROOT / "src" / "flint" / "procedural" / "geom_kernel.mojo",
+                ROOT / "src" / "flint" / "procedural" / "ssi_solver.mojo",
+                ROOT / "src" / "flint" / "procedural" / "fillet_rolling_ball.mojo",
+                ROOT / "src" / "flint" / "procedural" / "gregory_blend.mojo",
+                ROOT / "src" / "flint" / "procedural" / "gcs_solver.mojo",
+                ROOT / "src" / "flint" / "procedural" / "step_ap242.mojo",
+                ROOT / "src" / "flint" / "procedural" / "cad_nurbs_gpu.mojo",
+                ROOT / "src" / "flint" / "procedural" / "cad_dsl_gpu.mojo",
+                ROOT / "src" / "flint" / "procedural" / "brep_boolean_v6.mojo",
+                ROOT / "src" / "flint" / "procedural" / "feature_tree.mojo",
+                ROOT / "src" / "flint" / "procedural" / "hlr_shapefix.mojo",
+                ROOT / "src" / "flint" / "procedural" / "step_import.mojo",
+            ),
+        )
+    if argv and argv[0] == "mcp":
+        mcp_script = ROOT / "tools" / "flint_cad_mcp.py"
+        rres = subprocess.run([sys.executable, str(mcp_script), *argv[1:]], check=False)
+        return rres.returncode
     return _run_mojo_tool(
         argv,
         name="cad",
@@ -6496,15 +6551,22 @@ def _cmd_cache_prune(argv: Sequence[str]) -> int:
 
 
 def run_doctor(root: Path = ROOT, include_fixes: bool = False) -> Dict[str, Any]:
-    """Probes Mojo 1.2, Vulkan ICD, inotify, chrpath, display/audio, and ACP agents."""
+    """Probes Mojo 1.3, Vulkan ICD, inotify, chrpath, display/audio, and ACP agents."""
     distro = _detect_linux_distro()
     checks: Dict[str, Dict[str, Any]] = {}
 
-    # 1. Mojo 1.2
+    # 1. Mojo 1.3
     try:
-        mojo_bin, _env = _resolve_mojo_env(root)
-        checks["mojo"] = {"ok": True, "detail": mojo_bin}
-    except FileNotFoundError as exc:
+        mojo_bin, mojo_env = _resolve_mojo_env(root)
+        probe = subprocess.run(
+            [mojo_bin, "--version"], env=mojo_env, capture_output=True, text=True, timeout=10
+        )
+        version = (probe.stdout or probe.stderr).strip()
+        checks["mojo"] = {
+            "ok": probe.returncode == 0 and re.match(r"^Mojo 1\.3(?:\.|\s|$)", version) is not None,
+            "detail": f"{mojo_bin} ({version or 'unknown version'})",
+        }
+    except (OSError, subprocess.TimeoutExpired) as exc:
         checks["mojo"] = {"ok": False, "detail": str(exc)}
 
     # 2. Vulkan ICD
@@ -6668,9 +6730,9 @@ def _cmd_doctor(argv: Sequence[str]) -> int:
     print("============================================================")
     mojo_info = report["checks"].get("mojo", {})
     if mojo_info.get("ok"):
-        print(f"  [OK]   Mojo 1.2 toolchain: {mojo_info.get('detail', '')}")
+        print(f"  [OK]   Mojo 1.3 toolchain: {mojo_info.get('detail', '')}")
     else:
-        print(f"  [WARN] Mojo 1.2 toolchain: {mojo_info.get('detail', 'missing')}")
+        print(f"  [WARN] Mojo 1.3 toolchain: {mojo_info.get('detail', 'missing')}")
     for name, info in report["checks"].items():
         if name == "mojo":
             continue
@@ -6723,7 +6785,7 @@ def _cmd_ci_plan(argv: Sequence[str]) -> int:
 
 
 def _cmd_fuzz(argv: Sequence[str]) -> int:
-    """Builds and runs the Pure-Mojo 1.2 deterministic decoder fuzzer (`tools/fuzz_tool.mojo`)."""
+    """Builds and runs the Pure-Mojo 1.3 deterministic decoder fuzzer (`tools/fuzz_tool.mojo`)."""
     p = argparse.ArgumentParser(
         prog="flint fuzz",
         description="Run the Pure-Mojo deterministic corpus/mutation fuzzer across binary & network decoders.",
@@ -6894,6 +6956,7 @@ _ENGINE_TEST_SUBCOMMANDS = frozenset({
     "unit",
     "e2e",
     "v5",
+    "cad-v6",
     "studio",
     "e2e-studio",
     "e2e-creative-3d",
@@ -6964,7 +7027,7 @@ def _cmd_test(argv: Sequence[str], *, root: Path = ROOT) -> int:
 
     p = argparse.ArgumentParser(
         prog="flint test",
-        description="Compile and run project tests (`tests/test_*.mojo`), or engine suites (`unit|e2e|v5|studio`).",
+        description="Compile and run project tests (`tests/test_*.mojo`), or engine suites (`unit|e2e|v5|cad-v6|studio`).",
     )
     p.add_argument("--project", type=Path, default=None, help="Project directory containing flint.toml (default: cwd).")
     p.add_argument("--fast", "-O1", action="store_true", help="Compile tests at -O1 (default for project tests).")

@@ -898,7 +898,7 @@ def test_pillar3_tls13_webrtc_pfs_rekey_and_anticheat() raises:
     assert_true(hub_s.chans[cid_s].rx_rekeys_performed >= 2)
     _ = rk_sim.now_ms()
 
-    # 5. Anti-cheat CoopOpLog: NaN/Inf rejection, UInt64.MAX HLC poison rejection, ownership/capability rejection
+    # 5. Anti-cheat CoopOpLog: NaN/Inf rejection, UInt64.max HLC poison rejection, ownership/capability rejection
     var log = CoopOpLog(peer_id=1)
     log.enable_anti_cheat(enforce_capabilities=True, enforce_ownership=True, max_hlc_drift_ms=MAX_HLC_DRIFT_MS)
     log.grant_peer_caps(2, OP_CAP_SPAWN | OP_CAP_TRANSFORM)
@@ -919,9 +919,9 @@ def test_pillar3_tls13_webrtc_pfs_rekey_and_anticheat() raises:
     assert_false(log.apply_op(nan_op, physical_ms=1005))
     assert_equal(log.invalid_payload_rejected, 1)
 
-    # Attack B: UInt64.MAX HLC clock-poisoning DoS
+    # Attack B: UInt64.max HLC clock-poisoning DoS
     var poison_op = CoopOp(
-        HybridLogicalClock(UInt64.MAX, 0, 1),
+        HybridLogicalClock(UInt64.max, 0, 1),
         EDLT_OP_PATCH_TRANSFORM,
         0,
         my_eid,
@@ -2278,8 +2278,8 @@ def test_v10_e_live_cutover_netcode_security_and_quickwins() raises:
     var r6 = dtls_cli.handle_dtls_record(r5[1], NetEndpoint.ipv4(127, 0, 0, 1, 5001))
     assert_true(r6[0] and dtls_cli.dtls.handshake_complete and dtls_cli.dtls_server_finished_verified)
     var sdp_ans = dtls_srv.build_sdp_answer("v=0\r\na=ice-ufrag:cli0\r\na=ice-pwd:pass012345678901234567\r\n", "127.0.0.1", 9830)
-    assert_true(sdp_ans.find("a=fingerprint:sha-256 ") >= 0)
-    assert_true(sdp_ans.find("a=ice-ufrag:") >= 0)
+    assert_true(sdp_ans.find("a=fingerprint:sha-256 ").or_else(-1) >= 0)
+    assert_true(sdp_ans.find("a=ice-ufrag:").or_else(-1) >= 0)
     # RelayServer DTLS demux -> WebBridgeGateway.poll_with_relay
     var rly_sim = VirtualNetSim(seed=0x10E05, one_way_latency_ms=1.0, jitter_ms=0.0, loss_rate=0.0, dup_rate=0.0)
     var rly = RelayServer()
@@ -3148,7 +3148,7 @@ def test_v12_e_rollback_spectator_webrtc_gameplay_richtext() raises:
         var na = peer_a.recv_batch(rx_a)
         for i in range(na):
             var pkt = List[UInt8](capacity=rx_a[i].length)
-            var p_u8 = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=rx_a[i].data_ptr)
+            var p_u8 = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=rx_a[i].data_ptr)
             for k in range(rx_a[i].length):
                 pkt.append(p_u8[unsafe_offset=k])
             var r = cli_a.handle_dtls_record(pkt, rly_sock.local_endpoint())
@@ -3157,7 +3157,7 @@ def test_v12_e_rollback_spectator_webrtc_gameplay_richtext() raises:
         var nb = peer_b.recv_batch(rx_b)
         for i in range(nb):
             var pkt = List[UInt8](capacity=rx_b[i].length)
-            var p_u8 = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=rx_b[i].data_ptr)
+            var p_u8 = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=rx_b[i].data_ptr)
             for k in range(rx_b[i].length):
                 pkt.append(p_u8[unsafe_offset=k])
             var r = cli_b.handle_dtls_record(pkt, rly_sock.local_endpoint())
@@ -3184,7 +3184,7 @@ def test_v12_e_rollback_spectator_webrtc_gameplay_richtext() raises:
     assert_true(na_app >= 2)  # SCTP INIT-ACK + DCEP DATA_CHANNEL_ACK
     for i in range(na_app):
         var pkt = List[UInt8](capacity=rx_a[i].length)
-        var p_u8 = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=rx_a[i].data_ptr)
+        var p_u8 = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=rx_a[i].data_ptr)
         for k in range(rx_a[i].length):
             pkt.append(p_u8[unsafe_offset=k])
         _ = cli_a.handle_application_record(pkt)
@@ -3260,9 +3260,9 @@ def test_v12_e_rollback_spectator_webrtc_gameplay_richtext() raises:
     seq.curve_tracks.append(ct^)
 
     var seq_json = seq.to_flseq_json()
-    assert_true(seq_json.find('"version":3') >= 0)
-    assert_true(seq_json.find('"blend_sec"') >= 0)
-    assert_true(seq_json.find('"curve_tracks"') >= 0)
+    assert_true(seq_json.find('"version":3').or_else(-1) >= 0)
+    assert_true(seq_json.find('"blend_sec"').or_else(-1) >= 0)
+    assert_true(seq_json.find('"curve_tracks"').or_else(-1) >= 0)
     var seq_from_j = SequenceAsset.from_flseq_json(seq_json)
     assert_equal(len(seq_from_j.tracks), 1)
     assert_true(abs(seq_from_j.tracks[0].keyframes[0].blend_sec - Float32(0.75)) < Float32(1.0e-3))
@@ -3665,7 +3665,7 @@ def test_v15_f_dtls12_bridge_flat_rollback_fcin_v2_and_camera_reset() raises:
         var nb = browser_udp.recv_batch(b_rx)
         for i in range(nb):
             var pkt = List[UInt8](capacity=b_rx[i].length)
-            var pu = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=b_rx[i].data_ptr)
+            var pu = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=b_rx[i].data_ptr)
             for k in range(b_rx[i].length):
                 pkt.append(pu[unsafe_offset=k])
             var rr = br_cli.handle_dtls_record(pkt, gw.udp.local_endpoint())
@@ -3693,7 +3693,7 @@ def test_v15_f_dtls12_bridge_flat_rollback_fcin_v2_and_camera_reset() raises:
     var got_return_payload = False
     for i in range(nb_ret):
         var pkt = List[UInt8](capacity=b_rx[i].length)
-        var pu = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=b_rx[i].data_ptr)
+        var pu = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=b_rx[i].data_ptr)
         for k in range(b_rx[i].length):
             pkt.append(pu[unsafe_offset=k])
         var un = br_cli.open_data_channel_frame(pkt)
@@ -4140,7 +4140,7 @@ def _sys_v19f_rb_move_sim(
         _e: Entity,
         nid_ptr: Pointer[NetworkIdentityComponent, MutAnyOrigin],
         lt_ptr: Pointer[LocalTransform, MutAnyOrigin],
-    ) capturing:
+    ) {ref}:
         var nid = nid_ptr[unsafe_offset=0].net_id
         ref lt = lt_ptr[unsafe_offset=0]
         if nid == 100:
@@ -4150,7 +4150,7 @@ def _sys_v19f_rb_move_sim(
             lt.translation.x += in1.impulse_x * Float32(0.1)
             lt.translation.z += in1.impulse_z * Float32(0.1)
 
-    _ = world.for_each2[NetworkIdentityComponent, LocalTransform, _move_ent]()
+    _ = world.for_each2[NetworkIdentityComponent, LocalTransform](_move_ent)
 
 
 def test_v19_f_live_net_rollback_plugin_and_hmac_room_control_plane() raises:
@@ -4306,7 +4306,7 @@ def test_v19_f_live_net_rollback_plugin_and_hmac_room_control_plane() raises:
         "authenticated ROOM_MSG_CREATE must be 20-byte header + 40-byte [nonce|HMAC-SHA256] trailer",
     )
     var wire_pkt = List[UInt8](capacity=cap_views[0].length)
-    var wp_ptr = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=cap_views[0].data_ptr)
+    var wp_ptr = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=cap_views[0].data_ptr)
     for bi in range(cap_views[0].length):
         wire_pkt.append(wp_ptr[unsafe_offset=bi])
     assert_equal(wire_pkt[12], ROOM_MSG_CREATE)
@@ -4847,7 +4847,7 @@ def test_v21_f_ggpo_stall_resim_sync_noise_msg1_and_host_elect() raises:
     for ci in range(n_cap):
         var cv = cap_views[ci]
         if cv.length >= ROOM_CTRL_HEADER_BYTES:
-            var cp = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=cv.data_ptr)
+            var cp = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=cv.data_ptr)
             if cp[unsafe_offset=12] == ROOM_MSG_NOISE_PFS:
                 var extra = Int(cp[unsafe_offset=14]) | (Int(cp[unsafe_offset=15]) << 8)
                 var sub = (extra >> 8) & 0xFF
@@ -4963,7 +4963,7 @@ def test_v21_f_ggpo_stall_resim_sync_noise_msg1_and_host_elect() raises:
     for si in range(n_sv):
         var sv = s_views[si]
         if sv.length == ROOM_CTRL_HEADER_BYTES + ROOM_CTRL_AUTH_TRAILER_BYTES:
-            var sp = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=sv.data_ptr)
+            var sp = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=sv.data_ptr)
             if sp[unsafe_offset=12] == ROOM_MSG_JOIN:
                 saw_wb_join = True
                 var ep_u32 = (

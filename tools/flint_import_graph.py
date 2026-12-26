@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Transitive Mojo 1.2 import-graph freshness cache & CI impact planner (`tools/flint_import_graph.py`).
+"""Transitive Mojo 1.3 import-graph freshness cache & CI impact planner (`tools/flint_import_graph.py`).
 
 Replaces coarse `find src/` timestamp invalidation in `tools/flint.sh` with exact transitive
 `.mojo` dependency resolution, and powers `flint ci-plan` for <15-minute PR CI.
@@ -316,6 +316,19 @@ def _normalize_dep_key(dep: Path, root: Path = ROOT) -> str:
         return rp.as_posix()
 
 
+def _studio_revision(root: Path) -> str:
+    # Studio compares its linked build stamp with the project's engine pin.
+    # An identical import closure on another commit cannot satisfy that check.
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--short", "HEAD"],
+            capture_output=True, text=True, check=False,
+        )
+    except OSError:
+        return "dev"
+    return proc.stdout.strip() if proc.returncode == 0 else "dev"
+
+
 def write_hash_manifest(
     entry: Path,
     out_bin: Path,
@@ -323,6 +336,7 @@ def write_hash_manifest(
     *,
     exclude_build_stamp: bool = True,
     root: Path = ROOT,
+    linked_commit: Optional[str] = None,
 ) -> Path:
     """Writes a content SHA-256 manifest (`<out_bin>.deps.sha256`) for `entry` and its transitive deps."""
     resolver = ImportGraphResolver(include_dirs, exclude_build_stamp=exclude_build_stamp)
@@ -338,6 +352,8 @@ def write_hash_manifest(
         "exclude_build_stamp": exclude_build_stamp,
         "files": entries,
     }
+    if payload["entry"] == "examples/studio/main.mojo" and linked_commit:
+        payload["studio_commit"] = linked_commit
     manifest = _hash_manifest_path(out_bin)
     manifest.write_text(json.dumps(payload, sort_keys=True, indent=2) + "\n", encoding="utf-8")
     return manifest
@@ -374,6 +390,7 @@ def check_binary_fresh(
         except OSError:
             pass
 
+    studio = _normalize_dep_key(entry, root) == "examples/studio/main.mojo"
     hash_manifest = _hash_manifest_path(out_bin)
     if hash_manifest.is_file():
         try:
@@ -382,6 +399,8 @@ def check_binary_fresh(
         except (OSError, ValueError):
             saved_files = None
         if isinstance(saved_files, dict):
+            if studio and saved.get("studio_commit") != _studio_revision(root):
+                return False, deps, entry.resolve()
             current_keys: Set[str] = set()
             for dep in deps:
                 key = _normalize_dep_key(dep, root)
@@ -396,6 +415,9 @@ def check_binary_fresh(
                 return False, deps, entry.resolve()
             return True, deps, None
 
+    if studio:
+        # No verified Studio provenance in a missing or invalid manifest.
+        return False, deps, entry.resolve()
     out_mtime = out_bin.stat().st_mtime_ns
     for dep in deps:
         try:
@@ -572,6 +594,16 @@ def compute_ci_plan(
         or c == "tools/flint_bench.py"
         for c in norm_changed
     )
+    run_cad_v6 = full_rebuild or any(
+        c == "tools/cad_v6_tool.mojo"
+        or c == "tools/flint_cad_mcp.py"
+        or c.startswith("src/flint/procedural/")
+        or c.startswith("examples/flint_forma123/")
+        for c in norm_changed
+    )
+    if run_cad_v6 and not full_rebuild:
+        if (resolved_root / "tests" / "test_flint_v6_cli_mcp.mojo").is_file():
+            impacted_core.add("test_flint_v6_cli_mcp")
 
     # Estimate wall-clock minutes with 4-way parallel incremental builds (budget < 15m).
     est_min = 0.5
@@ -583,6 +615,8 @@ def compute_ci_plan(
         est_min += 0.5
     if run_live_mcp:
         est_min += 1.0
+    if run_cad_v6:
+        est_min += 0.5
     if run_template_smoke:
         est_min += 1.0
     est_min = round(est_min, 2)
@@ -630,6 +664,7 @@ def compute_ci_plan(
         "run_template_smoke": run_template_smoke,
         "run_perf_gate": run_perf_gate,
         "run_live_mcp": run_live_mcp,
+        "run_cad_v6": run_cad_v6,
         "estimated_minutes": est_min,
         "within_15m_budget": est_min <= 15.0,
     }
@@ -658,7 +693,7 @@ def compute_layer_closure(
         if not pkg_dir.is_dir():
             continue
         for mojo_f in sorted(pkg_dir.rglob("*.mojo")):
-            if "wasm" in mojo_f.name or (exclude_build_stamp and mojo_f.name == "build_stamp.mojo"):
+            if exclude_build_stamp and mojo_f.name == "build_stamp.mojo":
                 continue
             for dep in res.resolve_direct_deps(mojo_f):
                 try:
@@ -697,7 +732,7 @@ def compute_layer_closures_batch(
         if sp_dir.is_dir():
             files = sorted(
                 p for p in sp_dir.rglob("*.mojo")
-                if "wasm" not in p.name and (not exclude_build_stamp or p.name != "build_stamp.mojo")
+                if not exclude_build_stamp or p.name != "build_stamp.mojo"
             )
             for p in files:
                 rel = p.relative_to(flint_root).as_posix()
@@ -750,7 +785,7 @@ def compute_layer_closures_batch(
         layer_dir = flint_root / layer
         if layer_dir.is_dir():
             for mojo_f in sorted(layer_dir.rglob("*.mojo")):
-                if "wasm" in mojo_f.name or (exclude_build_stamp and mojo_f.name == "build_stamp.mojo"):
+                if exclude_build_stamp and mojo_f.name == "build_stamp.mojo":
                     continue
                 for dep in shared_resolver.transitive_deps(mojo_f):
                     try:
@@ -810,6 +845,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_wm.add_argument("--out", required=True, type=Path)
     p_wm.add_argument("-I", "--include", action="append", default=[], type=Path)
     p_wm.add_argument("--exclude-build-stamp", action="store_true")
+    p_wm.add_argument("--linked-commit", help="Studio revision captured before compilation")
 
     p_impact = sub.add_parser("impact", help="Compute minimal impacted CI test/build plan.")
     p_impact.add_argument("--base", default="HEAD~1")
@@ -866,6 +902,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 args.out,
                 incs,
                 exclude_build_stamp=args.exclude_build_stamp,
+                linked_commit=args.linked_commit,
             )
             print(str(mpath))
             return 0
@@ -883,7 +920,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 print(f"  python_tests:  {', '.join(plan['impacted_python_tests']) or '(none)'}")
                 print(
                     f"  gates: bridge={plan['run_bridge_check']} fuzz={plan['run_fuzz']} "
-                    f"templates={plan['run_template_smoke']} perf={plan['run_perf_gate']} live_mcp={plan['run_live_mcp']}"
+                    f"templates={plan['run_template_smoke']} perf={plan['run_perf_gate']} "
+                    f"live_mcp={plan['run_live_mcp']} cad_v6={plan['run_cad_v6']}"
                 )
             return 0
 

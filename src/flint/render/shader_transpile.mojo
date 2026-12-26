@@ -258,7 +258,7 @@ def _fmt_f32_literal(v: Float32) -> String:
     if v == Float32(0.0):
         return String("0.0")
     var s = String(Float64(v))
-    if s.find(".") < 0 and s.find("e") < 0 and s.find("E") < 0:
+    if s.find(".").or_else(-1) < 0 and s.find("e").or_else(-1) < 0 and s.find("E").or_else(-1) < 0:
         s += ".0"
     return s^
 
@@ -2247,18 +2247,18 @@ def validate_wgsl_source(src: String) -> ShaderSourceValidation:
     var bal = _check_balanced_delimiters(src)
     if not bal[0]:
         return ShaderSourceValidation(False, bal[1], bal[2], bal[3])
-    var is_compute = src.find("@compute") >= 0 and src.find("fn cs_main(") >= 0
-    var is_stage = (src.find("@vertex") >= 0 and src.find("fn vs_main(") >= 0) or (src.find("@fragment") >= 0 and src.find("fn fs_main(") >= 0)
+    var is_compute = src.find("@compute").or_else(-1) >= 0 and src.find("fn cs_main(").or_else(-1) >= 0
+    var is_stage = (src.find("@vertex").or_else(-1) >= 0 and src.find("fn vs_main(").or_else(-1) >= 0) or (src.find("@fragment").or_else(-1) >= 0 and src.find("fn fs_main(").or_else(-1) >= 0)
     if not is_compute and not is_stage:
-        if src.find("struct FlintShaderParams") < 0:
+        if src.find("struct FlintShaderParams").or_else(-1) < 0:
             return ShaderSourceValidation(False, String("missing FlintShaderParams struct"), bal[2], bal[3])
-        if src.find("fn flint_eval_surface(") < 0 and src.find("fn flint_eval_image_effect(") < 0 and src.find("fn flint_eval_wpo(") < 0:
+        if src.find("fn flint_eval_surface(").or_else(-1) < 0 and src.find("fn flint_eval_image_effect(").or_else(-1) < 0 and src.find("fn flint_eval_wpo(").or_else(-1) < 0:
             return ShaderSourceValidation(False, String("missing flint_eval_surface, flint_eval_wpo, or flint_eval_image_effect entry"), bal[2], bal[3])
-    if src.find("#version") >= 0:
+    if src.find("#version").or_else(-1) >= 0:
         return ShaderSourceValidation(False, String("GLSL #version directive leaked into WGSL"), bal[2], bal[3])
-    if src.find("inversesqrt(") >= 0:
+    if src.find("inversesqrt(").or_else(-1) >= 0:
         return ShaderSourceValidation(False, String("GLSL inversesqrt() leaked into WGSL (must be inverseSqrt)"), bal[2], bal[3])
-    if src.find("textureLod(") >= 0 or src.find("textureGrad(") >= 0:
+    if src.find("textureLod(").or_else(-1) >= 0 or src.find("textureGrad(").or_else(-1) >= 0:
         return ShaderSourceValidation(False, String("GLSL texture call leaked into WGSL"), bal[2], bal[3])
     return ShaderSourceValidation(True, String(""), bal[2], bal[3])
 
@@ -2268,8 +2268,8 @@ def validate_glsl_es300_source(src: String, require_version_header: Bool = True)
     var bal = _check_balanced_delimiters(src)
     if not bal[0]:
         return ShaderSourceValidation(False, bal[1], bal[2], bal[3])
-    var is_compute = src.find("layout(local_size_x =") >= 0 and src.find("void main()") >= 0
-    var is_stage = (not is_compute) and src.find("void main()") >= 0 and (src.find("layout(location =") >= 0 or src.find("gl_Position") >= 0)
+    var is_compute = src.find("layout(local_size_x =").or_else(-1) >= 0 and src.find("void main()").or_else(-1) >= 0
+    var is_stage = (not is_compute) and src.find("void main()").or_else(-1) >= 0 and (src.find("layout(location =").or_else(-1) >= 0 or src.find("gl_Position").or_else(-1) >= 0)
     if is_compute:
         if require_version_header and not src.startswith("#version 310 es\n"):
             return ShaderSourceValidation(False, String("missing #version 310 es header"), bal[2], bal[3])
@@ -2279,14 +2279,14 @@ def validate_glsl_es300_source(src: String, require_version_header: Bool = True)
     else:
         if require_version_header and not src.startswith("#version 300 es\n"):
             return ShaderSourceValidation(False, String("missing #version 300 es header"), bal[2], bal[3])
-        if src.find("uniform vec4 u_flint_params[4];") < 0:
+        if src.find("uniform vec4 u_flint_params[4];").or_else(-1) < 0:
             return ShaderSourceValidation(False, String("missing u_flint_params[4] uniform"), bal[2], bal[3])
-        if src.find("FlintSurfaceOut flint_eval_surface(") < 0 and src.find("vec3 flint_eval_image_effect(") < 0 and src.find("vec3 flint_eval_wpo(") < 0:
+        if src.find("FlintSurfaceOut flint_eval_surface(").or_else(-1) < 0 and src.find("vec3 flint_eval_image_effect(").or_else(-1) < 0 and src.find("vec3 flint_eval_wpo(").or_else(-1) < 0:
             return ShaderSourceValidation(False, String("missing flint_eval_surface, flint_eval_wpo, or flint_eval_image_effect entry"), bal[2], bal[3])
-    if src.find("fma(") >= 0:
+    if src.find("fma(").or_else(-1) >= 0:
         return ShaderSourceValidation(False, String("fma() is invalid in GLSL ES 3.00"), bal[2], bal[3])
-    if src.find("inverseSqrt(") >= 0:
+    if src.find("inverseSqrt(").or_else(-1) >= 0:
         return ShaderSourceValidation(False, String("WGSL inverseSqrt() leaked into GLSL ES 3.00"), bal[2], bal[3])
-    if src.find("vec3<f32>") >= 0 or src.find("var<uniform>") >= 0 or src.find("var<storage") >= 0:
+    if src.find("vec3<f32>").or_else(-1) >= 0 or src.find("var<uniform>").or_else(-1) >= 0 or src.find("var<storage").or_else(-1) >= 0:
         return ShaderSourceValidation(False, String("WGSL syntax leaked into GLSL ES 3.00"), bal[2], bal[3])
     return ShaderSourceValidation(True, String(""), bal[2], bal[3])
