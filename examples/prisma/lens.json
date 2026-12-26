@@ -1,0 +1,39 @@
+{
+  "version": 1,
+  "camera": {
+    "eye": [
+      155,
+      212,
+      650
+    ],
+    "target": [
+      0,
+      148,
+      0
+    ],
+    "fov": 29
+  },
+  "materials": {
+    "glass": {
+      "color": [
+        0.993,
+        0.9895,
+        0.987
+      ],
+      "metal": 0,
+      "rough": 0,
+      "ior": 1.518
+    }
+  },
+  "parts": {
+    "lens": {
+      "shape": "lens",
+      "material": "glass"
+    }
+  },
+  "background": [
+    0.008,
+    0.012,
+    0.028
+  ]
+}

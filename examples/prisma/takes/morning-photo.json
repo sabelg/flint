@@ -1,0 +1,71 @@
+{
+  "hdri": "examples/prisma/studio.hdr",
+  "rotation": 95,
+  "gain": 1.24,
+  "floor": [
+    0.385,
+    0.366,
+    0.32
+  ],
+  "floor_rough": 0.38,
+  "ev": -0.91,
+  "floor_radius": 440,
+  "f_stop": 5.6,
+  "denoise": true,
+  "bounces": 9,
+  "lights": [
+    {
+      "pos": [
+        462,
+        422,
+        94
+      ],
+      "target": [
+        0,
+        120,
+        0
+      ],
+      "size": [
+        265,
+        500
+      ],
+      "radiance": [
+        7.6,
+        5.5,
+        3.59
+      ]
+    }
+  ],
+  "textures": {
+    "chrome": {
+      "pattern": "brushed"
+    },
+    "brass": {
+      "pattern": "brushed"
+    },
+    "brush": {
+      "pattern": "brushed"
+    },
+    "walnut": {
+      "pattern": "wood"
+    },
+    "porcelain": {
+      "pattern": "glaze"
+    },
+    "enamel": {
+      "pattern": "glaze"
+    },
+    "ivory": {
+      "color": "examples/prisma/takes/dial.ppm",
+      "scale_mm": 46
+    },
+    "crema": {
+      "pattern": "foam"
+    },
+    "extract": {
+      "pattern": "liquid"
+    }
+  },
+  "marble": true,
+  "focus_mm": 806
+}

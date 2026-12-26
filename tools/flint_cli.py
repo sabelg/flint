@@ -1176,7 +1176,7 @@ COMMAND_REGISTRY: Tuple[Dict[str, str], ...] = (
     {"name": "visualize", "handler": "native", "category": "Creative & Procedural Tools", "usage": "visualize <presets|route|qa|export-html>", "summary": "3D CAD cutaways, QA gate & offline HTML5 explainers"},
     {"name": "cad", "handler": "native", "category": "Creative & Procedural Tools", "usage": "cad <presets|measure|validate|boolean|export-step|v6|mcp>", "summary": "Exact B-Rep solids, v6 NURBS/GCS/AP242/GPU CLI, MCP server & STEP export"},
     {"name": "dxf", "handler": "native", "category": "Creative & Procedural Tools", "usage": "dxf <inspect|export|diff|extrude|viewer|ortho>", "summary": "ASCII DXF inspect/diff, B-Rep extrude, orthographic projection & CAD HTML viewer"},
-    {"name": "unrender", "handler": "native", "category": "Creative & Procedural Tools", "usage": "unrender <camera|residuals|walk-clearance|fit|certify> [options]", "summary": "Inverse-rendering camera VP solver, residuals, walk-clearance, PBR fit & asset certification"},
+    {"name": "unrender", "handler": "native", "category": "Creative & Procedural Tools", "usage": "unrender <camera|multiview|reconstruct|residuals|walk-clearance|fit|certify> [options]", "summary": "Inverse-rendering camera VP solver, residuals, walk-clearance, PBR fit & asset certification"},
     {"name": "rig", "handler": "native", "category": "Creative & Procedural Tools", "usage": "rig <spec|eval|inertia|contact-sheet>", "summary": "Rig-Pipe DSL, SDLS/FABRIK IK, inertia & contact sheet"},
     {"name": "game", "handler": "native", "category": "Creative & Procedural Tools", "usage": "game <list|verify|arena>", "summary": "Dual Human/RL AgentEnv verifier & AI Practice Arena"},
     {"name": "meshqa", "handler": "native", "category": "Creative & Procedural Tools", "usage": "meshqa <analyze|repair|prompts|scale|auth-test>", "summary": "Mesh QA/repair, expert 3D prompts, scale & MCP auth"},
@@ -1217,6 +1217,7 @@ COMMAND_REGISTRY: Tuple[Dict[str, str], ...] = (
     {"name": "cycles", "handler": "flint.sh", "category": "Interactive & Studio", "usage": "cycles <live|render|query> ...", "summary": "Pure-Mojo TidalCycles-style live pattern synth"},
     {"name": "shot", "handler": "flint.sh", "category": "Interactive & Studio", "usage": "shot", "summary": "Render deterministic headless PNG to build/shots/flint_spark.png"},
     {"name": "character-course", "handler": "flint.sh", "category": "Interactive & Studio", "usage": "character-course [--capture|--frames|--recovery-bench]", "summary": "Play, capture or benchmark the character course"},
+    {"name": "prisma", "handler": "flint.sh", "category": "Creative & Procedural Tools", "usage": "prisma <inspect|live|set|diff|preview|render|export|import|validate|benchmark|suite|compare|cycles|view|web|gallery|animate|lab> ...", "summary": "Author Prisma Studio scenes and render on MAX, CPU or WebGPU"},
     {"name": "model", "handler": "flint.sh", "category": "Interactive & Studio", "usage": "model <RECIPE>", "summary": "Inspect and export a parametric model recipe"},
     {"name": "fern", "handler": "flint.sh", "category": "Interactive & Studio", "usage": "fern <IMAGE> <PREFIX>", "summary": "Bake an upright frond into near, medium and far GLBs"},
     {"name": "first-art-edit", "handler": "flint.sh", "category": "Interactive & Studio", "usage": "first-art-edit", "summary": "Repaint the miniature car starter sketch"},
@@ -5872,9 +5873,22 @@ def _cmd_dxf(argv: Sequence[str]) -> int:
 
 
 def _cmd_unrender(argv: Sequence[str]) -> int:
-    """Pure-Mojo inverse-rendering CLI (`flint unrender <camera|residuals|walk-clearance|fit|certify>`) backed by `tools/unrender_tool.mojo`."""
+    """Pure-Mojo inverse-rendering CLI (`flint unrender <camera|multiview|reconstruct|residuals|walk-clearance|fit|certify>`) backed by `tools/unrender_tool.mojo`."""
+    if argv and argv[0] == "reconstruct":
+        if __package__:
+            from . import reconstruct
+        else:
+            import reconstruct
+        return reconstruct.run(argv[1:], ROOT, _resolve_mojo_env, _compile_mojo_incremental, _newest_mojo_mtime)
+    if argv and argv[0] == "multiview":
+        if __package__:
+            from . import unrender_views
+        else:
+            import unrender_views
+        return unrender_views.run(argv[1:], ROOT, _resolve_mojo_env, _compile_mojo_incremental, _newest_mojo_mtime)
     p = argparse.ArgumentParser(
         prog="flint unrender",
+        epilog="Use flint unrender multiview --help for landmark surveys or flint unrender reconstruct --help for dense surface capture.",
         description="Inverse-rendering camera VP solver, spatial residuals, walk-clearance audit, closed-loop PBR fit & asset certification.",
     )
     p.add_argument(

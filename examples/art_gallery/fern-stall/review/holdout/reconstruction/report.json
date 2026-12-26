@@ -1,0 +1,154 @@
+{
+  "passed": true,
+  "objects": [
+    {
+      "id": "crate-2",
+      "observed": [
+        475,
+        281,
+        574,
+        348
+      ],
+      "predicted": [
+        476,
+        281,
+        573,
+        348
+      ],
+      "offsetPx": [
+        0.0,
+        0.0
+      ],
+      "centreErrorPx": 0.0,
+      "boxIoU": 0.9798,
+      "passed": true
+    },
+    {
+      "id": "lantern-2",
+      "observed": [
+        348,
+        95,
+        394,
+        182
+      ],
+      "predicted": [
+        346,
+        96,
+        394,
+        182
+      ],
+      "offsetPx": [
+        -1.0,
+        0.5
+      ],
+      "centreErrorPx": 1.12,
+      "boxIoU": 0.9478,
+      "passed": true
+    },
+    {
+      "id": "herbarium-stock",
+      "observed": [
+        365,
+        282,
+        444,
+        388
+      ],
+      "predicted": [
+        365,
+        280,
+        443,
+        387
+      ],
+      "offsetPx": [
+        -0.5,
+        -1.5
+      ],
+      "centreErrorPx": 1.58,
+      "boxIoU": 0.9601,
+      "passed": true
+    }
+  ],
+  "camera": {
+    "eye": [
+      7.9,
+      2.05,
+      -0.85
+    ],
+    "target": [
+      5.1,
+      1.45,
+      -3.65
+    ]
+  },
+  "sourceImage": "photo.webp",
+  "holdoutImage": "aisle.webp",
+  "origin": "Second authored Flint render staged from the original prop positions. Bounds marked on the aisle image, independently of the reconstructed layout.",
+  "sourceView": [
+    {
+      "id": "herbarium-stock",
+      "observed": [
+        311,
+        295,
+        392,
+        407
+      ],
+      "predicted": [
+        312,
+        296,
+        392,
+        406
+      ],
+      "offsetPx": [
+        0.5,
+        0.0
+      ],
+      "centreErrorPx": 0.5,
+      "boxIoU": 0.97
+    },
+    {
+      "id": "lantern-2",
+      "observed": [
+        468,
+        88,
+        522,
+        186
+      ],
+      "predicted": [
+        469,
+        90,
+        520,
+        184
+      ],
+      "offsetPx": [
+        -0.5,
+        0.0
+      ],
+      "centreErrorPx": 0.5,
+      "boxIoU": 0.9059
+    },
+    {
+      "id": "crate-2",
+      "observed": [
+        522,
+        314,
+        643,
+        396
+      ],
+      "predicted": [
+        523,
+        314,
+        642,
+        395
+      ],
+      "offsetPx": [
+        0.0,
+        -0.5
+      ],
+      "centreErrorPx": 0.5,
+      "boxIoU": 0.9715
+    }
+  ],
+  "sourceMinIoU": 0.85,
+  "maxCentreErrorPx": 4,
+  "minIoU": 0.85
+}

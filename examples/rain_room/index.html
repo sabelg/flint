@@ -1,0 +1,15 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no,viewport-fit=cover">
+<title>Rain Room — Flint</title><style>
+body{margin:0;background:#171915;color:#fcf4df;font:14px system-ui;overflow:hidden}#view{width:100vw;height:100dvh;display:block;touch-action:none;outline:none}#failure{position:absolute;top:12%;left:8%;right:8%;white-space:pre-wrap}
+</style></head><body>
+<canvas id="view" tabindex="0" aria-label="Explore Rain Room"></canvas>
+@@UI@@@@STEREO@@@@PC_PANEL@@
+<script id="motion" type="application/octet-stream">@@WASM@@</script>
+<div id="failure" hidden></div>
+<script type="application/octet-stream" id="geometry">@@BIN@@</script>
+<script type="x-shader/x-vertex" id="vtx">@@VERT@@</script>
+<script type="x-shader/x-fragment" id="frag">@@FRAG@@</script>
+<script type="x-shader/x-fragment" id="post">@@POST@@</script>
+<script>@@WALK@@
+@@PLAYER@@
+@@CONTROLS@@@@PC_CONTROLS@@</script></body></html>

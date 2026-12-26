@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>Aspen Golf Club &amp; Truscott Place · Flint</title>
+<link rel="icon" href="data:,">
+<style>
+*{box-sizing:border-box}body{margin:0;background:#182d2b;color:#fff;font:15px/1.4 system-ui,sans-serif;overflow:hidden;touch-action:none;user-select:none}
+canvas{display:block}#stage,.wash,#loading{position:fixed;inset:0;width:100%;height:100%;outline:0;touch-action:none}#stage{cursor:grab}#stage:active{cursor:grabbing}
+.wash{pointer-events:none;background:linear-gradient(0deg,#101b1e99,transparent 23%,transparent 83%,#12252e52)}
+#hud{position:fixed;inset:max(24px,env(safe-area-inset-top)) max(32px,env(safe-area-inset-right)) max(24px,env(safe-area-inset-bottom)) max(32px,env(safe-area-inset-left));pointer-events:none;display:flex;flex-direction:column;justify-content:space-between}
+nav,section,.brand,.options{display:flex;gap:9px;align-items:center}nav,section{justify-content:space-between}.brand{font:600 12px/1.26 system-ui;letter-spacing:2px;text-transform:uppercase;text-shadow:0 1px 6px #14251796}.brand svg{width:51px;height:39px}
+button,select{font:inherit;cursor:pointer;color:inherit;border:1px solid #ffffff52;border-radius:32px;padding:11px 17px;background:#142822b3;pointer-events:auto;backdrop-filter:blur(12px);display:flex;align-items:center;justify-content:center;gap:8px;min-height:44px}
+button:hover,button:focus-visible,button[aria-pressed=true]{background:#f9f4e7;color:#213831}button svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.7}
+#explore{background:#f9f5e8;color:#1b3129;font-weight:600}.small{padding:10px;width:44px}
+h1,h2{font:normal clamp(33px,4vw,62px)/1.04 Georgia,serif;letter-spacing:-.04em;margin:6px 0}small{font-size:10px;text-transform:uppercase;letter-spacing:2.1px;font-weight:600}section{align-items:end}#help{font-size:13px;text-shadow:0 1px 4px #0009;padding-bottom:49px;max-width:45vw;text-align:right;line-height:1.6}#pad,#alt{display:none}#pad{border-radius:50%;position:fixed;left:max(26px,env(safe-area-inset-left));bottom:max(34px,env(safe-area-inset-bottom));width:114px;height:114px;border:1px solid #ffffff91;background:#132e243d;touch-action:none;pointer-events:auto}#pad b{display:block;margin:34px;width:44px;height:44px;background:#fff9;border-radius:50%;border:1px solid #fff9;box-shadow:0px 2px 12px #0002}
+#guide{color:#203b32;z-index:2;position:fixed;right:0;top:0;background:#f8f6ee;width:min(465px,100vw);height:100dvh;box-shadow:-8px 0 40px #10202042;padding:24px;overflow:auto;touch-action:pan-y}
+#guide h2{font-size:34px}#guide p{font-size:13px;color:#536258}#guide button,#guide select{font-size:14px;border-color:#294d3c36;background:transparent;color:inherit;border-radius:9px}
+#guide button:hover,#guide button[aria-pressed=true]{background:#244b40;color:#fff}#guide select{width:100%;margin:12px 0;min-height:44px}#places{display:grid;grid-template-columns:1fr 1fr;gap:6px}#places button{padding:9px 5px;line-height:1.18}
+#map{width:100%;height:auto;cursor:crosshair;border-radius:12px;background:#dbe2cc;margin:16px 0 0}
+#loading{display:grid;place-content:center;text-align:center;background:linear-gradient(125deg,#152e2e,#315546);z-index:4;padding:22px}
+#loading h1{margin:14px 0}#status{max-width:690px;max-height:45vh;overflow:auto;font-size:14px;white-space:pre-line}
+[hidden],.off #hud,.off .wash{display:none!important}
+@media(pointer:coarse),(max-width:760px){#hud{inset:max(15px,env(safe-area-inset-top)) max(14px,env(safe-area-inset-right)) max(18px,env(safe-area-inset-bottom)) max(14px,env(safe-area-inset-left))}.brand span,#help,#fullscreen{display:none}.brand svg{width:42px}button{padding:10px 15px;font-size:14px}#pad{display:block}.flying #alt{display:flex;position:absolute;bottom:48px;right:5px;gap:8px}section{position:absolute;top:62px;left:3px;text-shadow:0 2px 6px #0009}h1{font-size:32px}#guide{padding:max(15px,env(safe-area-inset-top)) 17px 38px}#map{max-height:38vh;object-fit:contain;background:transparent}}
+@media(max-height:500px){#pad{width:92px;height:92px;bottom:16px}#pad b{margin:23px}h1{font-size:27px}#map{max-height:none}section{left:auto;right:0;text-align:right}}
+@media(max-width:378px){.brand{display:none}.options{width:100%;justify-content:space-between;gap:4px}}
+#light[aria-pressed=true]{background:#824529bc;color:#ffdc99}
+</style></head><body>
+<canvas id="stage" tabindex="0" aria-label="Interactive 3D walk"></canvas><div class="wash"></div>
+<div id="hud">
+<nav><div class="brand"><svg viewBox="0 0 56 43" fill="none" stroke="currentColor" stroke-width="1.7"><path d="m1 33 19-25 7 10 5-7 20 22H1Zm13-2 13-13 9 13m-15-9-4 1-3-4m18 1 5-2 4 3M9 38h35"/><circle cx="40" cy="7" r="4"/></svg><span>Aspen<br>Golf Club</span></div>
+<div class="options">
+<button id="light" class="small" title="Sunset lighting (L)" aria-label="Sunset lighting" aria-pressed="false"><svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="4"/><path d="M10 0v3m0 14v3M0 10h3m14 0h3M3 3l2 2m10 10 2 2M3 17l2-2M15 5l2-2"/></svg></button>
+<button id="run" class="small" aria-label="Fast travel speed" title="Faster movement"><svg viewBox="0 0 20 20"><path d="m3 3 7 7-7 7m7-14 7 7-7 7"/></svg></button>
+<button id="mode">Fly</button>
+<button id="fullscreen" class="small" title="Full screen" aria-label="Full screen"><svg viewBox="0 0 20 20"><path d="M2 8V2h6m4 0h6v6m0 4v6h-6m-4 0H2v-6"/></svg></button>
+<button id="explore"><svg viewBox="0 0 20 20"><path d="M1 4 7 2l6 2 6-2v14l-6 2-6-2-6 2ZM7 2v14m6-12v14"/></svg>Explore</button></div></nav>
+<section><div><small id="subtitle">Colorado</small><h1 id="title">Aspen</h1></div><div id="help">WASD to move &nbsp; · &nbsp; Drag to look &nbsp; · &nbsp; L for light &nbsp; · &nbsp; Shift to run &nbsp; · &nbsp; M for map</div></section>
+<div id="pad" aria-label="Move"><b></b></div><div id="alt"><button id="down" class="small" aria-label="Descend">−</button><button id="up" class="small" aria-label="Ascend">+</button></div>
+</div>
+<aside id="guide" aria-label="Explore Aspen" hidden><nav><h2>Explore Aspen</h2><button id="close" class="small" aria-label="Close">✕</button></nav>
+<canvas id="map" width="800" height="680" aria-label="Choose any point on the map"></canvas>
+<p>Tap the map to travel. The gold marker shows where you are. Drag the view to look around.</p>
+<label for="water">15th green · Pond level</label>
+<select id="water"><option value="dry">Dry · Exposed stone</option><option value="low">Low water</option><option value="normal" selected>Mid water</option><option value="high">High water</option></select>
+<select id="group" aria-label="Area"><option value="0">Clubhouse &amp; grounds</option><option value="1">All 18 tees</option><option value="9">All 18 flyovers</option><option value="10">All 18 approaches</option><option value="2">All 18 greens</option><option value="7">Tennis courts</option><option value="6">Pavilions &amp; shelters</option><option value="3">Truscott buildings</option><option value="8">Winter garden</option><option value="4">Truscott homes</option><option value="5">Apartment entrances</option></select><div id="places"></div>
+<p>Walk with WASD or the thumb pad. Fly with F, then Q and E to change height. Use [ and ] to change views. H hides the controls. Double-tap the view to restore them. Use the double arrow for a faster pace.</p>
+<p>Flint v37 · WebGPU. An independent reconstruction with original interiors, numbering and circulation. The clubhouse uses historical plans. Four laundry buildings follow city records. Room layouts, the fifth laundry, extra screen mounts, charging stalls and seasonal pond levels are interpretations. The channel on 18 follows the 2024 aerial image. Terrain and survey data adapted from <a href="https://aspen.gov/400/GIS-Mapping" target="_blank" rel="noopener">City of Aspen GIS</a> (<a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>) and USGS 3DEP. Surface textures from Poly Haven.</p></aside>
+<div id="loading"><small>Flint &nbsp; / &nbsp; Colorado</small><h1>Aspen Golf Club</h1><div id="status">Preparing the valley…</div></div>
+<script src="sketch_walk.js"></script><script src="reflections.js"></script><script src="field_tiles.js"></script><script src="webgpu_pacing.js"></script><script src="runtime.js"></script><script src="app.js"></script></body></html>

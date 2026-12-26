@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "camera": {"eye": [135, 125, 212], "target": [0, 8, 0], "fov": 31},
+  "background": [0.12, 0.15, 0.17],
+  "materials": {"brass": {"color": [0.82, 0.47, 0.18], "metal": 0.93, "rough": 0.21}},
+  "parts": {
+    "mount": {
+      "shape": "boolean", "op": "difference", "material": "brass", "pos": [0, 6, 0],
+      "left": {
+        "shape": "boolean", "op": "union",
+        "left": {"shape": "box", "size": [100, 12, 66], "corner": 12, "bevel": 1.5},
+        "right": {"shape": "cylinder", "radius": 24, "height": 12, "bevel": 1, "pos": [0, 10, 0]}
+      },
+      "right": {"shape": "cylinder", "radius": 16, "height": 36, "sides": 48}
+    }
+  }
+}

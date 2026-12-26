@@ -1,0 +1,14 @@
+{
+  "version":1,
+  "camera":{"eye":[0,0,1250],"target":[0,0,0],"fov":24},
+  "materials":{
+    "ruby":{"color":[0.38,0.002,0.007],"rough":0.26,"metal":0,"coat":0.2},
+    "tip":{"color":[0.52,0.16,0.055],"rough":0.45,"metal":0},
+    "fine":{"color":[0.63,0.125,0.148],"rough":0.55,"metal":0}
+  },
+  "parts":{
+    "fruit":{"shape":"nectar","material":"ruby"},
+    "styles":{"shape":"styles","material":"tip"},
+    "filaments":{"shape":"down","material":"fine"}
+  }
+}

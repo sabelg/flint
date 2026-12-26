@@ -1,0 +1,14 @@
+{
+  "scene": "valley-floor.glb",
+  "sequence": "overlook.flseq",
+  "width": 1920,
+  "height": 1080,
+  "mood": "overcast_studio",
+  "exposure": 1.84,
+  "sun": [
+    -71,
+    28,
+    3.95
+  ],
+  "environment": "../three_rivers/materials/river-light.hdr"
+}

@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>Aspen Square · A Flint mountain walk</title>
+<style>
+:root{color-scheme:dark;--paper:#fcf6e8;--gold:#edc58a;--panel:#151f24e8}
+*{box-sizing:border-box}body{font:14px system-ui,sans-serif;background:#121e29;color:var(--paper);margin:0;overscroll-behavior:none}
+#view,#hud,#load{position:fixed;inset:0;width:100%;height:100%;outline:0;touch-action:none}
+#hud{pointer-events:none;padding:max(24px,env(safe-area-inset-top)) max(28px,env(safe-area-inset-right)) max(24px,env(safe-area-inset-bottom)) max(28px,env(safe-area-inset-left));display:flex;flex-direction:column;justify-content:space-between;background:linear-gradient(#08111765,transparent 18%,transparent 80%,#080f1663)}
+header,footer,nav,.line{display:flex;align-items:center;justify-content:space-between;gap:9px}
+h1,h2,p{margin:0}h1,h2,.serif{font:normal 29px/1.05 Georgia,serif;letter-spacing:-.6px}small,.eyebrow{font:600 10px/1.5 system-ui;letter-spacing:2.05px;text-transform:uppercase;color:var(--gold)}
+header>div,footer>div{text-shadow:0 2px 8px #0d151b}header h1{margin:4px 0}button,input,select{font:inherit;color:inherit;pointer-events:auto}
+button,select{cursor:pointer;border-radius:25px;border:1px solid #fdf3d542;background:#102029ac;backdrop-filter:blur(14px);padding:12px 18px;min-height:44px;font-size:13px;font-weight:530;white-space:nowrap}
+button:hover,button:focus-visible,select:hover{background:#455459}button:active{transform:scale(.96)}button.accent{background:var(--paper);color:#252b2d}button.round{padding:10px;width:44px;display:grid;place-items:center}
+svg{width:20px;height:20px;stroke:currentColor;fill:none;stroke-width:1.45;stroke-linejoin:round;stroke-linecap:round}
+#place{font:23px Georgia,serif;margin-top:2px}#hint{font-size:12px;color:#f4f4ef;letter-spacing:.32px}
+#load{display:grid;place-content:center;text-align:center;background:radial-gradient(ellipse at center,#30424e,#15232e);transition:opacity .38s;z-index:8}
+#load h1{font-size:44px;margin:13px}#load p{margin:15px;color:#d8e3e9}#failure{position:fixed;z-index:12;inset:20px;margin:auto;max-width:600px;height:fit-content;white-space:pre-wrap;background:#182936;padding:26px}
+[hidden],#hud.off{display:none!important}#pad{pointer-events:auto;width:119px;aspect-ratio:1;border-radius:50%;border:1px solid #f5f6ee91;background:#14282a3d;display:none;touch-action:none;place-items:center;margin-bottom:15px}
+#stick{width:50px;height:50px;background:#ffffff6b;border:1px solid #ffffff82;border-radius:50%}
+#context{position:absolute;bottom:106px;left:50%;transform:translateX(-50%);background:var(--paper);color:#252b2d}
+dialog{background:var(--panel);color:var(--paper);backdrop-filter:blur(24px);border:1px solid #f2f5e924;border-radius:22px;padding:23px;width:min(525px,95vw);max-height:85dvh;box-shadow:0 20px 90px #080f1a57;overscroll-behavior:contain}
+dialog::backdrop{background:#09152060}dialog h2{margin:6px 0}dialog p{color:#c5ced1;line-height:1.64;margin:10px 0 16px}dialog .line{margin:9px 0}
+#destinations,#levels{display:grid;grid-template-columns:1fr 1fr;gap:7px;margin:17px 0}
+#destinations button,#levels button{border-radius:9px;text-align:left;background:#d4e0e30e;border:1px solid #dfe8e722;padding:12px}
+#destinations button:hover,#levels button:hover{background:#faf0df24}#destinations span{font:italic 14px Georgia;color:var(--gold);margin-right:11px}
+select{flex:1;min-width:0;background:#26343a}option{background:#203038}#help p{font-size:14px}
+@media(pointer:coarse),(max-width:720px){#pad{display:grid}#hint{display:none}#hud{padding:18px 16px max(20px,env(safe-area-inset-bottom))}h1{font-size:24px}small{font-size:9px;letter-spacing:1.45px}footer{align-items:end}#place{font-size:20px}button{padding:10px 14px}nav{gap:6px}#context{bottom:90px;left:auto;right:14px;transform:none}#destinations button{padding:11px 8px;font-size:12px}dialog{padding:16px}}
+@media(max-width:500px){#sun{display:none}h1{font-size:20px}header small{font-size:8px}#destinations span{margin-right:5px}#place{font-size:18px}}
+@media(max-height:500px){#pad{width:94px}#hud{padding:10px 21px}#context{bottom:65px}h1{font-size:22px}}
+#floorPlan{width:min(690px,96vw)}#chart{width:100%;height:auto;stroke:none;background:#101e24;border-radius:10px;display:block;margin:14px 0}
+#chart text{font-family:system-ui;pointer-events:none}#chart [role=button]{cursor:pointer;outline:none}
+#chart [role=button]:hover,#chart [role=button]:focus{fill:#a78758}
+#plans{display:flex;gap:5px}#plans button{flex:1;padding:9px}#plans [aria-pressed=true]{background:var(--paper);color:#203038}
+#seePlan{width:100%;color:var(--gold);margin-top:11px;border-radius:9px}
+#destinations{margin:10px 0 16px}*{-webkit-tap-highlight-color:transparent}
+#suiteSelector{margin:16px 0 20px;padding:16px 0 14px;border-block:1px solid #fff2}
+#bedrooms,#decks{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}#bedrooms button,#decks button{font-size:13px;padding:9px 13px}#suiteInfo{color:#cdc8b9;font:14px/1.4 Georgia,serif}#room{width:0;text-overflow:ellipsis}
+#level{line-height:1.4}#destinations button{min-width:0}
+@media(max-width:430px){#suiteSelector{margin:10px 0 14px;padding:12px 0}#room{padding:10px}#destinations button{padding:9px 5px}}
+</style></head><body>
+<canvas id="view" tabindex="0" aria-label="Walk through Aspen Square"></canvas>
+<div id="load"><small>Flint &nbsp; / &nbsp; Colorado</small><h1>Aspen Square</h1><p>Lighting the hotel…</p></div>
+<pre id="failure" hidden></pre>
+<div id="hud">
+<header><div><small>Aspen &nbsp; · &nbsp; Colorado</small><h1>Aspen Square</h1></div>
+<nav><button class="round" id="sun" aria-label="Change lighting" title="Change lighting"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 1v3m0 16v3M1 12h3m16 0h3M4 4l2 2m12 12 2 2M4 20l2-2M18 6l2-2"/></svg></button><button class="round" id="helpBtn" aria-label="Controls and sound"><svg viewBox="0 0 24 24"><path d="M3 6h5m4 0h9M3 18h10m4 0h4M3 12h1m4 0h13"/><circle cx="10" cy="6" r="2"/><circle cx="6" cy="12" r="2"/><circle cx="15" cy="18" r="2"/></svg></button>
+<button class="accent" id="explore">Explore &nbsp; ⌄</button></nav></header>
+<button hidden id="context">Call lift</button>
+<footer><div><div id="pad"><div id="stick"></div></div><small id="level">Arrival</small><div id="place">Cooper Avenue</div></div><span id="hint">WASD to walk &nbsp; · &nbsp; Drag to look &nbsp; · &nbsp; M for directory</span>
+<nav><button id="prev" class="round" aria-label="Previous view"><svg viewBox="0 0 24 24"><path d="M14 5l-7 7 7 7"/></svg></button><button id="next" class="round" aria-label="Next view"><svg viewBox="0 0 24 24"><path d="M10 5l7 7-7 7"/></svg></button></nav></footer></div>
+<dialog id="map"><div class="line"><div><small>Hotel directory</small><h2>Explore Aspen Square</h2></div><button class="round" aria-label="Close" data-close>✕</button></div>
+<button id="seePlan">Interactive floor map &nbsp; ↗</button>
+<div id="suiteSelector"><small>100 guest suites</small><div class="line"><select aria-label="Room number" id="room"></select><button class="accent" id="visit">Visit suite</button></div>
+<div id="suiteInfo" aria-live="polite"></div><div id="bedrooms" aria-label="Bedroom views"></div><div id="decks" aria-label="Balcony views"></div></div><small>Hotel views</small><div id="destinations"></div>
+<p>Use the arrows inside a suite to tour the other rooms. Doors slide open as you approach. Both buildings have a central lift and stairs. The courtyard connects them on level 1.</p></dialog>
+<dialog id="floorPlan"><div class="line"><div><small>Hotel directory</small><h2>Floor map</h2></div><button class="round" data-close aria-label="Close">✕</button></div>
+<p>Choose a floor, then select a suite or a lift to go there. The gold dot shows your position.</p>
+<div id="plans" aria-label="Floor"></div><svg id="chart" viewBox="-47 -40 94 84" aria-label="Interactive hotel plan"></svg><button id="returnMap">← Directory</button></dialog>
+<dialog id="help"><div class="line"><h2>Walking controls</h2><button class="round" data-close aria-label="Close">✕</button></div>
+<p id="helpText">Move with WASD or the touch stick. Drag to look, or use the arrow keys. Hold Shift to walk faster. Scroll to zoom. Press E by a lift to select a floor. Use M for the directory, H to hide controls, and Escape to restore them.</p>
+<div class="line"><button id="ambient">Sound off</button><button id="weatherToggle">Summer</button><button id="light">Dusk</button></div>
+<div class="line"><button id="snowfall" hidden>Snow on</button><label for="quality">Graphics</label><select id="quality"><option value="low">Smooth</option><option value="high">High detail</option></select></div>
+<div class="line"><label for="motionQuality">While moving</label><select id="motionQuality"><option value="auto">Adaptive</option><option value="fast">Performance</option><option value="fixed">Full detail</option></select></div>
+<div class="line"><label for="aperture">Lens</label><select id="aperture"><option value="4">Natural · f/4</option><option value="1.8">Shallow · f/1.8</option><option value="0">Deep focus</option></select></div>
+<div class="line"><button id="full">Full screen</button><button id="photo">Save a photo</button></div>
+<small>Flint v37 · Aspen, Colorado</small><p>An independent reconstruction based on recorded plans and public hotel photographs. Some room layouts, shops, surroundings and furnishings are interpretations.</p></dialog>
+<dialog id="lift"><div class="line"><h2 id="liftName">Cooper lift</h2><button data-close class="round" aria-label="Close">✕</button></div><div id="levels"></div></dialog>
+<img hidden id="cloth" src="data:image/webp;base64,@@CLOTH@@" alt="">
+<img hidden id="town" src="data:image/webp;base64,@@TOWN@@" alt="">
+<img hidden id="highCountry" src="data:image/webp;base64,@@SERIES@@" alt="">
+<img hidden id="prints" src="data:image/webp;base64,@@ART@@" alt="">
+<img hidden id="oushak" src="data:image/webp;base64,@@RUG@@" alt="">
+<img hidden id="leaves" src="data:image/webp;base64,@@LEAVES@@" alt="">
+<script type="application/octet-stream" id="lighting">@@LIGHTING@@</script>
+<script type="application/octet-stream" id="geometry">@@BIN@@</script><script type="application/octet-stream" id="motion">@@CAM@@</script>
+<script type="x-shader/x-vertex" id="vtx">@@VERT@@</script><script type="x-shader/x-fragment" id="frag">@@FRAG@@</script><script type="x-shader/x-fragment" id="post">@@POST@@</script>
+<script>
+@@WALK@@
+(async function aspenSquare(){
+@@INSTANCE_IDS@@
+@@OCCLUSION_GPU@@
+@@FRAME_DELIVERY@@
+@@ROOM_STREAM@@
+@@GAUSSIAN@@
+@@MESHLET_GPU@@
+@@MATERIAL_GPU@@
+@@HOST@@
+@@TERRAIN@@
+@@RENDER@@
+@@APP@@
+@@PLAN@@
+})().catch(err=>{document.getElementById('failure').hidden=false;document.getElementById('failure').textContent=String(err);console.error(err);});
+</script></body></html>

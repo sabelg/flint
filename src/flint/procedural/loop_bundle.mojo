@@ -11,9 +11,11 @@ iterative refinement & adaptive stopping paradigm; zero third-party non-commerci
     scenes while spending extra iterations on noisy / large-radius view graphs.
 """
 from std.collections import List
-from std.math import abs, cos, max, min, sin, sqrt
+from std.math import abs, cos, isfinite, max, min, sin, sqrt
 
 from flint.assets.sfm_io import (
+    SfmBinaryImage,
+    SfmTrackedPoint3D,
     SfmCameraIntrinsics,
     SfmImagePose,
     SfmPoint3D,
@@ -33,6 +35,43 @@ struct LoopObservation(Copyable, ImplicitlyCopyable, Movable):
     var u_px: Float32
     var v_px: Float32
     var weight: Float32
+
+
+def colmap_observations(images: List[SfmBinaryImage], points: List[SfmTrackedPoint3D]) raises -> List[LoopObservation]:
+    """Resolve sparse file IDs without treating point identifiers as array offsets."""
+    var slots = Dict[Int, Int]()
+    var point_ids = Dict[Int, Int]()
+    var expected = 0
+    for i in range(len(images)):
+        var key = images[i].pose.image_id
+        if key in slots:
+            raise Error("duplicate COLMAP image")
+        slots[key] = i
+        for mark in images[i].points2d:
+            if mark.point3d_id >= 0:
+                expected += 1
+    var observations = List[LoopObservation](capacity=expected)
+    for j in range(len(points)):
+        var pid = points[j].point.point_id
+        if pid in point_ids:
+            raise Error("duplicate COLMAP point")
+        point_ids[pid] = j
+        var seen = Dict[Int, Int]()
+        for track in points[j].track:
+            if track.image_id not in slots or track.image_id in seen:
+                raise Error("missing or duplicate image in COLMAP track")
+            seen[track.image_id] = 1
+            var i = slots[track.image_id]
+            var k = track.point2d_idx
+            if k < 0 or k >= len(images[i].points2d):
+                raise Error("missing 2D observation")
+            var sample = images[i].points2d[k]
+            if Int(sample.point3d_id) != pid or not isfinite(sample.x + sample.y):
+                raise Error("inconsistent COLMAP track")
+            observations.append(LoopObservation(i, j, Float32(sample.x), Float32(sample.y), 1))
+    if expected != len(observations):
+        raise Error("missing reverse COLMAP track")
+    return observations^
 
 
 @fieldwise_init

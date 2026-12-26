@@ -1,0 +1,5 @@
+{"candidates":[
+  {"name":"fine","generator":"inspection-fine"},
+  {"name":"lean","generator":"inspection-lean"},
+  {"name":"polished","source":"../assets/lantern.glb","finish":{"material":"brass","roughness":0.12,"metallic":0.96}}
+]}

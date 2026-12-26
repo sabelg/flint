@@ -1,0 +1,85 @@
+<style>
+:root{--edge:clamp(22px,3.2vw,58px);--line:1px solid #fff4d344;--hint:#f7e6c7}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{user-select:none;-webkit-user-select:none;color:#fff8ea;background:#0e1212}
+#view{cursor:grab;transition:opacity .18s}#view:active{cursor:grabbing}
+#shade{position:fixed;inset:0;background:linear-gradient(#090c105e,transparent 22%,transparent 74%,#090806a3);pointer-events:none}
+header,footer{position:fixed;left:max(var(--edge),env(safe-area-inset-left));right:max(var(--edge),env(safe-area-inset-right));display:flex;align-items:center;justify-content:space-between;pointer-events:none;text-shadow:0 2px 16px #0007}
+header{top:max(27px,env(safe-area-inset-top))}footer{bottom:max(31px,env(safe-area-inset-bottom));align-items:end}
+button{position:relative;color:inherit;cursor:pointer;font:inherit;padding:0;border:none;pointer-events:auto;background:none;touch-action:manipulation}
+button:focus-visible{outline:2px solid #ffc776;outline-offset:4px}
+.brand,.actions,.pager,.guide,#place,.viewline{display:flex;align-items:center}
+.brand{gap:14px;font:normal clamp(26px,2.3vw,37px)/1 Georgia,serif;letter-spacing:-.048em}
+.brand svg{height:34px;width:30px;stroke:#ffdfa9}
+.actions,.pager{gap:9px}
+svg{width:19px;height:19px;fill:none;stroke:currentColor;stroke-width:1.52;stroke-linecap:round;stroke-linejoin:round;display:block}
+.round{display:grid;place-items:center;width:42px;height:42px;background:#14171469;backdrop-filter:blur(14px);border:var(--line);border-radius:50%;transition:background .18s}
+.round:hover,#views:hover,#place button:hover,.choice:hover,.choice.chosen{background:#fff4da30}
+.round[aria-pressed=true]{background:#2a251cca;color:#ffdaa0;border-color:#f0bb776b}
+#views{height:42px;background:#17191260;border:var(--line);border-radius:24px;backdrop-filter:blur(14px);padding:0 17px;display:flex;align-items:center;gap:10px;font-size:13px;font-weight:500}
+#views svg{width:16px}
+#place{gap:23px}
+#room{font:normal clamp(24px,2.3vw,34px)/1.1 Georgia,serif;letter-spacing:-.04em}
+.viewline{font:10px/1.5 ui-monospace,monospace;color:var(--hint);gap:10px;letter-spacing:.15em;margin-bottom:6px}
+#line{display:block;height:1px;width:74px;background:#fff4db57}
+#progress{display:block;background:#ffdb98;height:1px;transition:width .4s}
+#place .round{width:37px;height:37px}
+.guide{color:#fff4def0;gap:9px;font-size:12px;letter-spacing:.012em}
+.guide svg{width:17px;height:17px}
+.guide .divider{height:13px;border-left:var(--line);margin:0 8px}
+kbd{font:11px ui-monospace,monospace;background:#1f1c178a;border:var(--line);border-radius:5px;padding:3px 5px}
+.keys{display:flex;gap:3px}
+#pad{display:none;position:fixed;border-radius:50%;width:106px;height:106px;bottom:calc(102px + env(safe-area-inset-bottom));left:var(--edge);border:var(--line);background:#0002;touch-action:none}
+#stick{position:absolute;inset:32px;border-radius:50%;background:#fef4dc48;border:1px solid #fff8e2b8}
+#pad:before,#pad:after{content:"";position:absolute;inset:8px 51px;background:#fff4db39}
+#pad:after{transform:rotate(90deg)}
+#menu{position:fixed;right:var(--edge);top:calc(max(27px,env(safe-area-inset-top)) + 55px);background:#141919f7;backdrop-filter:blur(18px);border:var(--line);padding:15px;border-radius:18px;width:min(355px,calc(100vw - 2 * var(--edge)));max-height:calc(100dvh - 128px);overflow:auto;box-shadow:0 15px 60px #0006}
+.choice{display:flex;align-items:center;gap:13px;width:100%;border-radius:9px;padding:7px;text-align:left;font-size:14px}
+.choice img{width:88px;aspect-ratio:1.78;border-radius:5px;object-fit:cover}
+.choice span{margin-left:auto;font:11px ui-monospace,monospace;color:#e5cfaa}
+#list{display:grid;gap:3px}
+#extra{border-top:var(--line);display:flex;gap:16px;margin:11px 6px 1px;padding:14px 0 3px;justify-content:space-between}
+#extra button{display:flex;gap:6px;font-size:12px;align-items:center;color:var(--hint)}
+#extra svg{width:16px;height:16px}
+#reveal{display:none;position:fixed;right:24px;bottom:25px;opacity:.52}
+.quiet .hud,.quiet #pad{display:none!important}.quiet #reveal{display:grid}.capture #reveal{display:none}
+#failure{z-index:10;background:#231e19;padding:24px;user-select:text}
+@media (pointer:coarse),(max-width:760px){#pad{display:block}.guide{display:none}#place{width:100%;justify-content:space-between}#place .round{width:43px;height:43px}#full{display:none}.brand{font-size:25px;gap:8px}.brand svg{width:24px;height:28px}.actions{gap:6px}.actions .round,#views{height:37px;min-width:37px;width:37px;padding:0;justify-content:center}#views span{display:none}header{top:max(19px,env(safe-area-inset-top))}footer{bottom:max(22px,env(safe-area-inset-bottom))}#menu{top:calc(max(19px,env(safe-area-inset-top)) + 49px);max-height:calc(100dvh - 100px)}}
+@media(max-width:359px){#weather{display:none}.brand{font-size:21px}}
+@media(max-height:500px){#pad{bottom:80px;width:88px;height:88px}#stick{inset:24px}.guide{display:none}#pad:before,#pad:after{inset:9px 43px}}
+/* Keep the hosted controls clear of Netlify's bottom-right badge. */
+html:has(#nl-badge-frame) #reveal{bottom:calc(76px + env(safe-area-inset-bottom))}
+html:has(#nl-badge-frame) #menu{max-height:calc(100dvh - 162px - env(safe-area-inset-top) - env(safe-area-inset-bottom))}
+html:has(#nl-badge-frame) .guide{margin-right:190px}
+@media(max-width:1020px){html:has(#nl-badge-frame) .guide{display:none}}
+@media(pointer:coarse),(max-width:760px){
+ html:has(#nl-badge-frame) footer{bottom:calc(76px + env(safe-area-inset-bottom))}
+ html:has(#nl-badge-frame) #pad{bottom:calc(152px + env(safe-area-inset-bottom))}
+}
+@media(max-height:500px) and (min-width:540px){
+ html:has(#nl-badge-frame) footer{bottom:max(22px,env(safe-area-inset-bottom));right:max(204px,env(safe-area-inset-right))}
+ html:has(#nl-badge-frame) #pad{bottom:calc(80px + env(safe-area-inset-bottom));left:max(var(--edge),env(safe-area-inset-left))}
+}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+<div id="shade" class="hud"></div>
+<header class="hud">
+ <div class="brand"><svg viewBox="0 0 30 36" aria-hidden="true"><path d="M2 32V14a13 13 0 0 1 26 0v18H2ZM2 25h26M10 32V15m9-12v29M2 21l8-8m-5 10 7-7m8 5 6-6"/><circle cx="14" cy="9" r="2.3" fill="currentColor"/></svg>Rain Room</div>
+ <div class="actions">
+  <button class="round" id="sound" title="Room sound · M" aria-label="Room sound" aria-pressed="false"><svg viewBox="0 0 24 24"><path d="M3 10v4m4-7v10m5-14v18m5-15v12m4-8v4"/></svg></button>
+  <button class="round" id="weather" title="Rain · R" aria-label="Rain on glass" aria-pressed="true"><svg viewBox="0 0 24 24"><path d="M6 14H5A4 4 0 0 1 5 6a6.4 6.4 0 0 1 12 .6A3.8 3.8 0 0 1 19 14h-1M9 13l-2 5m6-5-3 8m7-8-2 5"/></svg></button>
+  <button class="round" id="lamps" title="Lamps · L" aria-label="Lamps" aria-pressed="true"><svg viewBox="0 0 24 24"><path d="M9 17c0-4-3.6-4.1-3.6-9a6.6 6.6 0 0 1 13.2 0c0 4.9-3.6 5-3.6 9H9Zm1 4h4M12 17v-6m-2-2 2 2 2-2"/></svg></button>
+  <button id="views" aria-controls="menu" aria-expanded="false" aria-label="Views"><svg viewBox="0 0 20 20"><rect x="1" y="1" width="7" height="7" rx="1"/><rect x="12" y="1" width="7" height="7" rx="1"/><rect x="1" y="12" width="7" height="7" rx="1"/><rect x="12" y="12" width="7" height="7" rx="1"/></svg><span>Views</span></button>
+ </div>
+</header>
+<footer class="hud">
+ <div id="place"><div><div class="viewline"><span id="num">01</span><span id="line"><span id="progress"></span></span>09</div><div id="room">Listening room</div></div>
+  <div class="pager"><button class="round" id="prev" aria-label="Previous view" title="Previous view"><svg viewBox="0 0 24 24"><path d="M14 5l-7 7 7 7"/></svg></button><button class="round" id="next" aria-label="Next view" title="Next view"><svg viewBox="0 0 24 24"><path d="M10 5l7 7-7 7"/></svg></button></div>
+ </div>
+ <div class="guide"><span class="keys"><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd></span> Walk<span class="divider"></span><svg viewBox="0 0 24 24"><rect x="5" y="2" width="14" height="20" rx="7"/><path d="M12 6v4"/></svg> Drag to look<span class="divider"></span><kbd>H</kbd> Hide</div>
+</footer>
+<div id="pad" aria-label="Move"><span id="stick"></span></div>
+<nav id="menu" class="hud" hidden aria-label="Apartment views"><div id="list"></div>
+ <div id="extra"><button id="hide">Hide controls</button><button id="photo">Save photo</button><button id="full">Full screen</button></div>
+</nav>
+<button id="reveal" class="round" aria-label="Show controls"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>

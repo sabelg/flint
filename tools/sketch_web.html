@@ -268,7 +268,7 @@
         const maxContacts = 48;
         const contacts = new Float32Array(maxContacts * 4);
         let contactCount = 0;
-        const preferredBackend = (urlParams.get("flintBackend") || presentation?.preferredBackend || "auto").toLowerCase();
+        const preferredBackend = (urlParams.get("flintBackend") || presentation?.preferredBackend || "webgpu").toLowerCase();
         // Real Tier-1 WebGPU renderer bound directly to the live visible <canvas>.
         // Falls back cleanly to WebGL2 Tier-0 whenever navigator.gpu / adapter / device is unavailable,
         // shader compilation fails, `?flintBackend=webgl2` is requested, or WebGPU device is lost.

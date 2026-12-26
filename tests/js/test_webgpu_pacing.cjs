@@ -1,0 +1,31 @@
+const assert=require('node:assert/strict');
+const {FlintWebGPUFramePacer:Pacer}=require('../../tools/webgpu_pacing.js');
+(async()=>{
+ const fences=[],renders=[],errors=[];
+ let now=0,pose=1,active=true;
+ const queue={onSubmittedWorkDone:()=>new Promise((resolve,reject)=>fences.push({resolve,reject}))};
+ const p=new Pacer(queue,(stamp,dt)=>{renders.push({stamp,dt,pose});now+=.5},
+   {limit:2,history:5,now:()=>now,active:()=>active,onError:e=>errors.push(e)});
+ const offer=t=>{now=t;return p.offer(t)};
+ const done=async()=>{fences.shift().resolve();await Promise.resolve()};
+ assert.throws(()=>new Pacer(queue,()=>{},{limit:0}));
+ assert(offer(0));assert(offer(16));assert(!offer(32));
+ pose=2;assert(!offer(48));pose=3;now=50;await done();
+ assert.deepEqual(renders[2],{stamp:48,dt:.032,pose:3});
+ assert.equal(p.stats.recovered,1);assert.equal(p.stats.expired,1);assert.equal(p.depth,2);
+ assert(!offer(64));now=79;await done();assert.equal(p.depth,1);
+ assert.equal(renders.length,3);assert.equal(p.stats.expired,2);
+ assert(offer(80));assert(!offer(96));active=false;await done();assert.equal(p.stats.expired,3);
+ assert.equal(renders.length,4);assert(!offer(112));active=true;
+ assert(offer(160));assert.equal(renders[4].dt,0);
+ const saved=p.samples();assert.equal(saved.length,5);assert.equal(saved.at(-1).serial,p.stats.ticks);
+ assert.equal(p.stats.peak,2);
+ assert(!offer(176));p.close();await done();await done();assert.equal(p.depth,0);assert(!offer(192));
+ assert.equal(renders.length,5);assert.equal(errors.length,0);
+ const fail=new Pacer(queue,()=>{},{onError:e=>errors.push(e)});
+ fail.offer(100);fences.shift().reject(new Error('lost'));await Promise.resolve();
+ assert.equal(fail.depth,0);assert(fail.closed);assert.equal(errors.length,1);assert.equal(fail.stats.failed,1);
+ const broken=new Pacer({onSubmittedWorkDone(){throw Error('invalid queue')}},()=>{},{onError:e=>errors.push(e)});
+ assert(!broken.offer(1));assert(broken.closed);assert.equal(broken.depth,0);
+ console.log('PASS queue bound, latest input, retry deadline, expiry, hidden, reset, ring, shutdown, failure');
+})().catch(e=>{console.error(e);process.exitCode=1});
