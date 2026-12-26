@@ -89,6 +89,12 @@ ARENA_ALLOC_EXPORTS = (
     "flint_arena_free",
     "flint_arena_used_bytes",
 )
+HEAP_EXPORTS = (
+    "flint_heap_alloc",
+    "flint_heap_free",
+    "KGEN_CompilerRT_AlignedAlloc",
+    "KGEN_CompilerRT_AlignedFree",
+)
 WORLD_RUNTIME_EXPORTS = (
     "flint_world_layout_ptr",
     "flint_world_size",
@@ -1319,7 +1325,7 @@ def compile_audio_worklet(mojo, source: Path, destination: Path, *, simd128: boo
         subprocess.run(link_args, check=True)
 
 
-def _runtime_object(mojo, backend, work, source, name, exports, *, callback=False):
+def _runtime_object(mojo, backend, work, source, name, exports, *, callback=False, defines=()):
     source = Path(source).resolve(strict=True)
     ir = work / (name + ".ll")
     obj = work / (name + ".o")
@@ -1331,6 +1337,7 @@ def _runtime_object(mojo, backend, work, source, name, exports, *, callback=Fals
         "--target-cpu", "generic" if direct else "x86-64",
         *(["--target-features", backend.mattr] if direct else []),
         *(["-D", "FLINT_WASM_SIMD=1"] if backend.simd128 and not callback else []),
+        *(arg for define in defines for arg in ("-D", define)),
         "--emit", "object" if direct else "llvm", "-o", str((obj if direct else ir).resolve()),
     ], env=_mojo_subprocess_env(mojo), check=True)
     if direct:
@@ -1535,6 +1542,32 @@ def compile_pcg_runtime(mojo, source: Path, destination: Path, *, simd128: bool 
                         cache_dir: Path | None = None, incremental: bool = True):
     _standalone_runtime(mojo, source, destination, "pcg_runtime", PCG_RUNTIME_EXPORTS,
                         simd128, import_memory, global_base, link_arena, arena_object, cache_dir, incremental, atomics=atomics)
+
+
+def compile_library(mojo, source: Path, destination: Path, exports, *, simd128: bool = True,
+                    stack_size: int = 1 << 22) -> Path:
+    """Builds a Mojo module that uses `String` and `List` into one `.wasm` without host imports.
+
+    Links `flint.wasm.heap_runtime` for memory. Its `flint_heap_alloc` and `flint_heap_free` exports
+    let the page pass data in. Memory grows on demand, so the page must read `memory.buffer` again
+    after each call.
+    """
+    destination = Path(destination).resolve()
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    backend = create_wasm_backend(mojo=mojo, simd128=simd128, target="pinned")
+    with tempfile.TemporaryDirectory(prefix="flint-library-wasm-") as tmp:
+        work = Path(tmp)
+        obj = _runtime_object(mojo, backend, work, source, "library", tuple(exports),
+                              defines=("FLINT_NO_FILES=1",))
+        heap = _runtime_object(mojo, backend, work, ROOT / "src/flint/wasm/heap_runtime.mojo", "heap", HEAP_EXPORTS)
+        libc = work / "libc.o"
+        backend.object(Path(__file__).with_name("wasm_libc.ll").read_text(encoding="utf-8"), libc)
+        subprocess.run([
+            *resolve_wasm_linker(mojo), "--no-entry", "--gc-sections", "--export-memory", "--stack-first",
+            "-z", f"stack-size={int(stack_size)}", *[f"--export={sym}" for sym in (*exports, *HEAP_EXPORTS[:2])],
+            "--fatal-warnings", "--strip-debug", str(obj), str(heap), str(libc), "-o", str(destination),
+        ], check=True)
+    return destination
 
 
 def _toolchain_key(mojo, backend):

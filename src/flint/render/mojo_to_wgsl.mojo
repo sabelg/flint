@@ -30,7 +30,7 @@ from flint.render.mojo_shader_ast import (
     format_source_map_json,
     parse_and_typecheck_mojo_shader,
 )
-from flint.render.mojo_ssa_ir import apply_ssa_ir_optimizations_to_wgsl
+from flint.render.mojo_ssa_ir import _copy_text, apply_ssa_ir_optimizations_to_wgsl
 from flint.render.shader_transpile import validate_wgsl_source
 
 
@@ -219,18 +219,16 @@ def _split_lines(src: String) -> List[String]:
     var out = List[String]()
     var b = src.as_bytes()
     var n = len(b)
-    var cur = String("")
-    for i in range(n):
-        var c = b[i]
-        if c == UInt8(13):
+    var start = 0
+    for i in range(n + 1):
+        if i < n and b[i] != UInt8(10):
             continue
-        if c == UInt8(10):
-            out.append(cur)
-            cur = String("")
-        else:
-            cur += chr(Int(c))
-    if cur.byte_length() > 0 or len(out) == 0:
-        out.append(cur)
+        var end = i
+        if end > start and b[end - 1] == UInt8(13):
+            end -= 1
+        if i < n or end > start or len(out) == 0:
+            out.append(_copy_text(b, start, end))
+        start = i + 1
     return out^
 
 
@@ -250,20 +248,15 @@ def _strip(s: String) -> String:
         lo += 1
     while hi > lo and (b[hi - 1] == UInt8(32) or b[hi - 1] == UInt8(9) or b[hi - 1] == UInt8(13)):
         hi -= 1
-    var out = String("")
-    for i in range(lo, hi):
-        out += chr(Int(b[i]))
-    return out
+    return _copy_text(b, lo, hi)
 
 
 def _strip_comment(line: String) -> String:
     var b = line.as_bytes()
-    var out = String("")
-    for i in range(len(b)):
-        if b[i] == UInt8(35):  # '#'
-            break
-        out += chr(Int(b[i]))
-    return out
+    var n = 0
+    while n < len(b) and b[n] != UInt8(35):  # '#'
+        n += 1
+    return _copy_text(b, 0, n)
 
 
 def _is_ident_char(ch: UInt8) -> Bool:
@@ -279,22 +272,18 @@ def _split_top_level(s: String, delim: UInt8) -> List[String]:
     var out = List[String]()
     var b = s.as_bytes()
     var depth = 0
-    var cur = String("")
+    var start = 0
     for i in range(len(b)):
         var c = b[i]
         if c == UInt8(40) or c == UInt8(91) or c == UInt8(60):
             depth += 1
-            cur += chr(Int(c))
         elif c == UInt8(41) or c == UInt8(93) or c == UInt8(62):
             if depth > 0:
                 depth -= 1
-            cur += chr(Int(c))
         elif c == delim and depth == 0:
-            out.append(_strip(cur))
-            cur = String("")
-        else:
-            cur += chr(Int(c))
-    var tail = _strip(cur)
+            out.append(_strip(_copy_text(b, start, i)))
+            start = i + 1
+    var tail = _strip(_copy_text(b, start, len(b)))
     if tail.byte_length() > 0:
         out.append(tail)
     return out^
@@ -315,11 +304,8 @@ def _find_matching_paren(s: String, lp: Int) -> Int:
 
 def _slice_bytes(s: String, start: Int, end: Int) -> String:
     var b = s.as_bytes()
-    var out = String("")
-    var hi = min(end, len(b))
-    for i in range(max(0, start), hi):
-        out += chr(Int(b[i]))
-    return out
+    var lo = max(0, start)
+    return _copy_text(b, lo, min(end, len(b)))
 
 
 def _find_from(s: String, sub: String, start: Int) -> Int:
@@ -475,10 +461,10 @@ def _rewrite_expr_identifiers(expr: String) -> String:
     while i < n:
         var c = b[i]
         if _is_ident_char(c) and not (c >= UInt8(48) and c <= UInt8(57)):
-            var tok = String("")
+            var tok_start = i
             while i < n and _is_ident_char(b[i]):
-                tok += chr(Int(b[i]))
                 i += 1
+            var tok = _copy_text(b, tok_start, i)
             if tok == "bitcast" and i < n and b[i] == UInt8(91):
                 # Mojo `bitcast[T](x)` -> WGSL `bitcast<T>(x)`
                 var close = i + 1
@@ -585,22 +571,29 @@ def _rewrite_expr_identifiers(expr: String) -> String:
             else:
                 out += tok
         else:
-            out += chr(Int(c))
+            out += _copy_text(b, i, i + 1)
             i += 1
     return out
 
 
 def _contains_ident(s: String, target: String) -> Bool:
     var b = s.as_bytes()
+    var t = target.as_bytes()
     var n = len(b)
     var i = 0
     while i < n:
         if _is_ident_char(b[i]):
-            var tok = String("")
+            var tok_start = i
             while i < n and _is_ident_char(b[i]):
-                tok += chr(Int(b[i]))
                 i += 1
-            if tok == target:
+            if i - tok_start != len(t):
+                continue
+            var same = True
+            for k in range(len(t)):
+                if b[tok_start + k] != t[k]:
+                    same = False
+                    break
+            if same:
                 return True
         else:
             i += 1
@@ -729,10 +722,10 @@ def _rewrite_mut_pointer_expr(
             var c = b[i]
             if _is_ident_char(c) and not _is_digit(c):
                 var start = i
-                var tok = String("")
+                var tok_start = i
                 while i < n and _is_ident_char(b[i]):
-                    tok += chr(Int(b[i]))
                     i += 1
+                var tok = _copy_text(b, tok_start, i)
                 var should_deref = _list_has_str(cur_mut_params, tok)
                 if should_deref and start > 0:
                     var prev = b[start - 1]
@@ -762,7 +755,7 @@ def _rewrite_mut_pointer_expr(
                 else:
                     out += tok
             else:
-                out += chr(Int(c))
+                out += _copy_text(b, i, i + 1)
                 i += 1
         s = out
 
@@ -886,10 +879,10 @@ def _detect_call_graph_recursion(lines: List[String], mut errors: List[String]):
                 break
             if _is_ident_char(ch) and not _is_digit(ch):
                 var start = k
-                var tok = String("")
+                var tok_start = k
                 while k < bn and _is_ident_char(b[k]):
-                    tok += chr(Int(b[k]))
                     k += 1
+                var tok = _copy_text(b, tok_start, k)
                 var prev_dot = start > 0 and b[start - 1] == UInt8(46)
                 var q = k
                 while q < bn and (b[q] == UInt8(32) or b[q] == UInt8(9)):
@@ -1086,10 +1079,10 @@ def _substitute_idents_simultaneous(
     while i < n:
         var c = b[i]
         if _is_ident_char(c) and not _is_digit(c):
-            var tok = String("")
+            var tok_start = i
             while i < n and _is_ident_char(b[i]):
-                tok += chr(Int(b[i]))
                 i += 1
+            var tok = _copy_text(b, tok_start, i)
             var replaced = False
             if prev_non_space != UInt8(46):  # do not substitute `.field` / `.xyz` swizzles
                 for k in range(len(names)):
@@ -1104,7 +1097,7 @@ def _substitute_idents_simultaneous(
                 out += tok
             prev_non_space = UInt8(97)
         else:
-            out += chr(Int(c))
+            out += _copy_text(b, i, i + 1)
             if c != UInt8(32) and c != UInt8(9):
                 prev_non_space = c
             i += 1
@@ -3034,10 +3027,10 @@ def _replace_known_return_calls(
             if _is_ident_char(b[i]) and not _is_digit(b[i]):
                 var prev_dot = i > 0 and b[i - 1] == UInt8(46)
                 var start = i
-                var tok = String("")
+                var tok_start = i
                 while i < n and _is_ident_char(b[i]):
-                    tok += chr(Int(b[i]))
                     i += 1
+                var tok = _copy_text(b, tok_start, i)
                 if (not prev_dot) and i < n and b[i] == UInt8(40):
                     var repl = String("")
                     if (
@@ -3136,10 +3129,10 @@ def _infer_wgsl_expr_type(
             elif has_dot:
                 has_f32 = True
         elif _is_ident_char(c):
-            var tok = String("")
+            var tok_start = i
             while i < n and (_is_ident_char(b[i]) or b[i] == UInt8(46)):
-                tok += chr(Int(b[i]))
                 i += 1
+            var tok = _copy_text(b, tok_start, i)
             if i < n and b[i] == UInt8(40):
                 # Function call
                 if (
@@ -3913,7 +3906,7 @@ def _json_escape(s: String) -> String:
         elif c == UInt8(9):
             out += "\\t"
         else:
-            out += chr(Int(c))
+            out += _copy_text(b, i, i + 1)
     out += '"'
     return out
 
@@ -4230,10 +4223,10 @@ def _infer_wgsl_decl_vgpr_weight(
         while i < rn:
             var ch = rb[i]
             if _is_ident_char(ch) and not _is_digit(ch):
-                var tok = String("")
+                var tok_start = i
                 while i < rn and _is_ident_char(rb[i]):
-                    tok += chr(Int(rb[i]))
                     i += 1
+                var tok = _copy_text(rb, tok_start, i)
                 var is_scalar_swizzle = False
                 if i + 1 < rn and rb[i] == UInt8(46):
                     var s_len = 0
@@ -4592,7 +4585,7 @@ def compile_mojo_shader_to_wgsl(mojo_src: String, opt_level: Int = 3) -> MojoWgs
             for k in range(7, len(b)):
                 if b[k] == UInt8(58) or b[k] == UInt8(40):
                     break
-                sname += chr(Int(b[k]))
+                sname += _copy_text(b, k, k + 1)
             cur_struct_name = _strip(sname)
             cur_struct_field_names = List[String]()
             cur_struct_field_types = List[String]()

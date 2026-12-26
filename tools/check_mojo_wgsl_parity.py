@@ -196,10 +196,15 @@ const sandbox = {
   parseFloat,
   isNaN,
   isFinite,
+  TextEncoder, TextDecoder, WebAssembly,
 };
 vm.createContext(sandbox);
-vm.runInContext(code + "\nthis.__EXPORTS__ = { PRESETS, compileMojoToWGSL };", sandbox);
+vm.runInContext(code + "\nthis.__EXPORTS__ = { PRESETS, compileMojoToWGSL, installMojoCompiler };", sandbox);
 const { PRESETS, compileMojoToWGSL } = sandbox.__EXPORTS__;
+// The compiler is Flint's own Mojo, built to WASM beside app.js
+sandbox.__EXPORTS__.installMojoCompiler(new WebAssembly.Module(
+  fs.readFileSync(payload.appJsPath.replace(/app\.js$/, "flint_mojo_wgsl.wasm"))
+));
 
 function summarize(res) {
   let bindingCount = 0;

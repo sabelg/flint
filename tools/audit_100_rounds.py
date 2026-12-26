@@ -1258,14 +1258,19 @@ const compSandbox = {
   console, Math, Number, String, Boolean, Array, Object, Map, Set, RegExp, JSON,
   Float32Array, Uint32Array, Int32Array, Uint8Array, ArrayBuffer, DataView,
   parseInt, parseFloat, isNaN, isFinite,
+  TextEncoder, TextDecoder, WebAssembly,
 };
 vm.createContext(compSandbox);
 vm.runInContext(
   appCode +
-    "\nthis.__EXPORTS__ = { compileMojoToWGSL, generateHostGlue, autoPackMojoSource };",
+    "\nthis.__EXPORTS__ = { compileMojoToWGSL, installMojoCompiler, generateHostGlue, autoPackMojoSource };",
   compSandbox
 );
 const { compileMojoToWGSL, generateHostGlue, autoPackMojoSource } = compSandbox.__EXPORTS__;
+// The compiler is Flint's own Mojo, built to WASM beside app.js
+compSandbox.__EXPORTS__.installMojoCompiler(new WebAssembly.Module(
+  fs.readFileSync(payload.appJsPath.replace(/app\.js$/, "flint_mojo_wgsl.wasm"))
+));
 
 // ── Full-Featured WGSL -> JS Transpiler (switch, pointers, structs, alpha-renaming) ──
 

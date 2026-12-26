@@ -15,7 +15,7 @@ def main() -> None:
 
     out = Path(args.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
-    for fname in ("index.html", "app.js"):
+    for fname in ("index.html", "app.js", "flint_mojo_wgsl.wasm"):
         shutil.copy2(SRC / fname, out / fname)
     (out / "netlify.toml").write_text('[build]\n  publish = "."\n', encoding="utf-8")
     total_kb = sum(p.stat().st_size for p in out.rglob("*") if p.is_file()) / 1024.0

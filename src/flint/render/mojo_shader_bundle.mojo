@@ -3927,9 +3927,9 @@ def _emit_uniform_struct_bindings_multi(
 
 
 def _emit_storage_image_2d_binding(mut m: AaaSpirvModule, binding: Int) -> Tuple[UInt32, UInt32]:
-    """Emits a write-only `Rgba8` 2D storage image (`OpTypeImage(void, 2D, 0, 0, 0, 2, Rgba8=4)` + `NonReadable`)."""
+    """Emits a write-only `Rgba8` 2D storage image (`OpTypeImage(float, 2D, 0, 0, 0, 2, Rgba8=4)` + `NonReadable`)."""
     var img_t = m.fresh()
-    emit(m.globals, OP_TYPE_IMAGE, img_t, m.type_void, DIM_2D, 0, 0, 0, 2, _IMAGE_FORMAT_RGBA8)
+    emit(m.globals, OP_TYPE_IMAGE, img_t, m.type_float, DIM_2D, 0, 0, 0, 2, _IMAGE_FORMAT_RGBA8)
     var ptr_t = m.fresh()
     var var_id = m.fresh()
     emit(m.globals, OP_TYPE_POINTER, ptr_t, STORAGE_UNIFORM_CONSTANT, img_t)

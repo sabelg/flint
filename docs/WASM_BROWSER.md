@@ -18,6 +18,18 @@ python3 -m http.server --directory build/web 8000
 
 Open `http://localhost:8000`. Omit `--simd128` for a scalar build. HTTPS or localhost enables the browser storage and audio worklet APIs.
 
+## Build a module that uses strings and lists
+
+`compile_library` in `tools/sketch_wasm.py` builds Mojo code that uses `String`, `List` or `Dict` into one `.wasm` without host imports. It links the heap in `src/flint/wasm/heap_runtime.mojo`, which grows memory on demand. Mark each entry point with `@export` and `abi("C")`. The page passes data in through `flint_heap_alloc` and `flint_heap_free`, and reads `memory.buffer` again after each call. The code sees `FLINT_NO_FILES` defined, and printed text is discarded.
+
+`Int` has 32 bits in the browser. Use `UInt64` for values such as packed dictionary keys.
+
+The Mojo to WGSL compiler in `examples/flint_mojo_wgsl` is built this way. Rebuild it after changing the compiler:
+
+```bash
+python3 examples/flint_mojo_wgsl/build_wasm.py
+```
+
 ## Edit terrain while the world runs
 
 ```js

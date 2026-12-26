@@ -181,7 +181,7 @@ struct SpirvModule(Movable):
     var globals: List[UInt32]
     var variables: List[UInt32]
     var code: List[UInt32]
-    var constants: Dict[Int, UInt32]
+    var constants: Dict[UInt64, UInt32]
     var loops: List[LoopLabels]
     var ifs: List[IfLabels]
     var type_void: UInt32
@@ -214,7 +214,7 @@ struct SpirvModule(Movable):
         self.globals = List[UInt32]()
         self.variables = List[UInt32]()
         self.code = List[UInt32]()
-        self.constants = Dict[Int, UInt32]()
+        self.constants = Dict[UInt64, UInt32]()
         self.loops = List[LoopLabels]()
         self.ifs = List[IfLabels]()
         self.type_void = 0
@@ -308,7 +308,7 @@ struct SpirvModule(Movable):
     # Constants. Both kinds share a dictionary, told apart by bit 32.
 
     def uint(mut self, value: UInt32) -> UInt32:
-        var key = Int(value)
+        var key = UInt64(value)
         var known = self.constants.get(key)
         if known:
             return known.value()
@@ -318,7 +318,7 @@ struct SpirvModule(Movable):
         return id
 
     def float_bits(mut self, bits: UInt32) -> UInt32:
-        var key = Int(bits) | (1 << 32)
+        var key = UInt64(bits) | (UInt64(1) << 32)
         var known = self.constants.get(key)
         if known:
             return known.value()
@@ -900,7 +900,7 @@ struct AaaSpirvModule(Movable):
     var globals: List[UInt32]
     var variables: List[UInt32]
     var code: List[UInt32]
-    var constants: Dict[Int, UInt32]
+    var constants: Dict[UInt64, UInt32]
     var loops: List[LoopLabels]
     var ifs: List[IfLabels]
     var type_void: UInt32
@@ -996,7 +996,7 @@ struct AaaSpirvModule(Movable):
         self.globals = List[UInt32]()
         self.variables = List[UInt32]()
         self.code = List[UInt32]()
-        self.constants = Dict[Int, UInt32]()
+        self.constants = Dict[UInt64, UInt32]()
         self.loops = List[LoopLabels]()
         self.ifs = List[IfLabels]()
         self.type_void = 0
@@ -1188,7 +1188,7 @@ struct AaaSpirvModule(Movable):
 
     # Constants & Vectors
     def uint(mut self, value: UInt32) -> UInt32:
-        var key = Int(value)
+        var key = UInt64(value)
         var known = self.constants.get(key)
         if known:
             return known.value()
@@ -1198,7 +1198,7 @@ struct AaaSpirvModule(Movable):
         return id
 
     def float_bits(mut self, bits: UInt32) -> UInt32:
-        var key = Int(bits) | (1 << 32)
+        var key = UInt64(bits) | (UInt64(1) << 32)
         var known = self.constants.get(key)
         if known:
             return known.value()

@@ -927,18 +927,24 @@ def _is_ws(c: UInt8) -> Bool:
     return c == UInt8(32) or c == UInt8(9) or c == UInt8(10) or c == UInt8(13)
 
 
+def _copy_text(src: Span[UInt8, _], lo: Int, hi: Int) -> String:
+    """Copies `src[lo:hi]` in one step. A shader compile does this thousands of times."""
+    if lo < 0 or hi > len(src) or hi <= lo:
+        return String("")
+    var out = String(unsafe_uninit_length=hi - lo)
+    var to = out.unsafe_ptr_mut()
+    for i in range(hi - lo):
+        to[unsafe_offset=i] = src[lo + i]
+    return out^
+
+
 def _slice_str(src: List[UInt8], lo: Int, hi: Int) -> String:
-    var out = List[UInt8](capacity=max(0, hi - lo))
-    for i in range(lo, hi):
-        out.append(src[i])
-    return String(unsafe_from_utf8=out)
+    return _copy_text(src, lo, hi)
 
 
 def _str_to_byte_list(s: String) -> List[UInt8]:
-    var raw = s.as_bytes()
-    var out = List[UInt8](capacity=len(raw))
-    for i in range(len(raw)):
-        out.append(raw[i])
+    var out = List[UInt8](capacity=s.byte_length())
+    out.extend(s.as_bytes())
     return out^
 
 
@@ -1043,7 +1049,7 @@ def _alpha_rename_wgsl_expr(expr: String, rename_map: Dict[String, String]) -> S
         else:
             out.append(b[i])
             i += 1
-    return String(unsafe_from_utf8=out)
+    return _copy_text(out, 0, len(out))
 
 
 def _split_top_level_args(arg_str: String) -> List[String]:

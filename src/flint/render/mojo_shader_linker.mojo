@@ -22,6 +22,7 @@ Provides:
 
 from std.collections import List
 from std.ffi import external_call
+from std.sys.defines import is_defined
 from std.sys.info import CompilationTarget
 from flint.platform.os import (
     close_fd,
@@ -55,6 +56,8 @@ struct ShaderLinkResult(Copyable, Movable):
     var symbols_shaken: Int
     var content_hash: String
     var errors: List[String]
+    var entry_lines: List[Int]
+    """Entry source line of each line in `linked_mojo` (0 for library code). Empty when nothing was linked."""
 
     def __init__(out self):
         self.ok = False
@@ -64,6 +67,7 @@ struct ShaderLinkResult(Copyable, Movable):
         self.symbols_shaken = 0
         self.content_hash = String("")
         self.errors = List[String]()
+        self.entry_lines = List[Int]()
 
     def __init__(out self, *, copy: Self):
         self.ok = copy.ok
@@ -73,6 +77,7 @@ struct ShaderLinkResult(Copyable, Movable):
         self.symbols_shaken = copy.symbols_shaken
         self.content_hash = copy.content_hash
         self.errors = copy.errors.copy()
+        self.entry_lines = copy.entry_lines.copy()
 
 
 struct IncrementalBuildResult(Copyable, Movable):
@@ -679,14 +684,17 @@ def _join_block_lines(lines: List[String], start_idx: Int, end_idx: Int) -> Stri
 
 def _parse_module_source(
     src: String, is_entry: Bool
-) -> Tuple[List[_ImportStmt], List[_ShaderDecl], String, List[String]]:
-    """Extracts top-level `from ... import ...` statements, declarations, and (for entry) stripped body."""
+) -> Tuple[List[_ImportStmt], List[_ShaderDecl], String, List[String], List[Int]]:
+    """Extracts top-level `from ... import ...` statements, declarations, and (for entry) stripped body
+    with the source line of each of its lines."""
     var lines = _split_lines(src)
     var n = len(lines)
     var imports = List[_ImportStmt]()
     var decls = List[_ShaderDecl]()
     var errors = List[String]()
     var entry_out_lines = List[String]()
+    var entry_out_numbers = List[Int]()
+    var body_numbers = List[Int]()
 
     var pending_decs = List[String]()
     var decl_order = 0
@@ -719,6 +727,7 @@ def _parse_module_source(
 
         if is_entry:
             entry_out_lines.append(raw)
+            entry_out_numbers.append(i + 1)
             i += 1
             continue
 
@@ -820,8 +829,9 @@ def _parse_module_source(
             end_line -= 1
         for k in range(start_line, end_line):
             entry_body += entry_out_lines[k] + "\n"
+            body_numbers.append(entry_out_numbers[k])
 
-    return (imports^, decls^, entry_body, errors^)
+    return (imports^, decls^, entry_body, errors^, body_numbers^)
 
 
 # ============================================================================
@@ -837,6 +847,17 @@ def _resolve_module_target(
     var vlib = resolve_builtin_shader_library(mod_path)
     if vlib.byte_length() > 0:
         return (True, mod_path, mod_path, String(""), vlib, String(""))
+
+    # A browser module has no files (`sketch_wasm.compile_library` sets this)
+    comptime if is_defined["FLINT_NO_FILES"]():
+        return (
+            False,
+            mod_path,
+            mod_path,
+            String(""),
+            String(""),
+            "Shader module `" + mod_path + "` not found (built in: flint.shader.sdf, flint.shader.pbr, flint.shader.noise)",
+        )
 
     # 2. Count leading dots for relative imports (`from .local_lib import ...`)
     var mb = mod_path.as_bytes()
@@ -1282,6 +1303,11 @@ def link_mojo_shader_modules(entry_src: String, search_dir: String = "") -> Shad
     for i in range(len(fn_blocks)):
         linked += fn_blocks[i] + "\n\n"
 
+    for byte in linked.as_bytes():
+        if byte == UInt8(10):
+            res.entry_lines.append(0)
+    for k in range(len(entry_parsed[4])):
+        res.entry_lines.append(entry_parsed[4][k])
     linked += entry_body
 
     res.linked_mojo = linked

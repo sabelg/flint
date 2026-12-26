@@ -2172,6 +2172,17 @@ def fs_main(uv: Vec2 @location(0)) -> Vec4 @location(0):
     assert_true(not ("def sd_torus(" in linked.linked_mojo))
     assert_true(not ("def distribution_ggx(" in linked.linked_mojo))
 
+    # Every line of the linked source knows its editor line, 0 for library code
+    var entry_text = entry_src.split("\n")
+    var linked_text = linked.linked_mojo.split("\n")
+    var from_entry = 0
+    for i in range(len(linked.entry_lines)):
+        if linked.entry_lines[i] > 0:
+            from_entry += 1
+            assert_equal(String(linked_text[i]), String(entry_text[linked.entry_lines[i] - 1]))
+    assert_true(from_entry > 10)
+    assert_equal(linked.entry_lines[0], 0)
+
     var comp = compile_mojo_shader_to_wgsl(linked.linked_mojo, 3)
     assert_true(comp.ok)
     assert_equal(len(comp.errors), 0)
