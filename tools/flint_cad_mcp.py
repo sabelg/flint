@@ -83,6 +83,7 @@ SUPPORTED_NATIVE_OPS = (
     "orbitscan-printkit",
     "map-pmtiles-demo",
     "map-frame-plan",
+    "mojo-wgsl",
 )
 
 CONTACT_NAMES = ("INTERSECTING", "CONTACT", "NEAR_GAP", "DISJOINT")
