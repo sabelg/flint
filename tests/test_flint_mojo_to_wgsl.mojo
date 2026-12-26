@@ -48,8 +48,10 @@ Tests:
       `texture_storage_2d<rgba8unorm, write>` (`textureStore` + `Vec2I`).
 """
 
+from std.collections import List
+from std.memory import bitcast
 from std.testing import assert_equal, assert_true
-from flint.platform.os import read_bytes
+from flint.platform.os import make_dirs, read_bytes, write_bytes
 from flint.render.mojo_host_bindings import (
     generate_mojo_host_bindings,
     generate_ts_host_bindings,
@@ -61,6 +63,18 @@ from flint.render.mojo_shader_bundle import (
     write_shader_bundle_files,
     write_spirv_binary_file,
 )
+from flint.render.mojo_shader_linker import (
+    compile_shader_bundle_incremental,
+    link_mojo_shader_modules,
+)
+from flint.render.mojo_ssa_ir import (
+    SsaFunction,
+    analyze_cfg_uniformity,
+    analyze_wgsl_with_ssa_ir,
+    inline_multi_stmt_wgsl_helpers,
+    run_ssa_cfg_dce,
+    run_ssa_gvn,
+)
 from flint.render.mojo_to_wgsl import (
     compile_mojo_shader_to_wgsl,
     sample_mojo_compute_particle_shader,
@@ -68,6 +82,11 @@ from flint.render.mojo_to_wgsl import (
     sample_mojo_texture_pbr_shader,
     sample_mojo_workgroup_reduce_shader,
 )
+from flint.render.mojo_vulkan_exec import (
+    run_vulkan_compute_spv_and_verify,
+    verify_spirv_module_on_vulkan,
+)
+from flint.render.spirv_validate import validate_spirv_module
 
 
 def test_1_mojo_pbr_raymarch_o0_vs_o3() raises:
@@ -1559,6 +1578,658 @@ def cs_caustics(gid: UVec3 @builtin(global_invocation_id)):
     )
 
 
+def _write_text_file(path: String, s: String) -> Bool:
+    var sb = s.as_bytes()
+    var out = List[UInt8](capacity=len(sb))
+    for i in range(len(sb)):
+        out.append(sb[i])
+    return write_bytes(path, out)
+
+
+def test_21_real_vulkan_hardware_spv_execution() raises:
+    # Part A: Verify full-body raymarch + compute + workgroup_reduce .spv modules on real Vulkan driver
+    var r_rm = compile_mojo_shader_to_wgsl(sample_mojo_pbr_raymarch_shader(), 3)
+    assert_true(r_rm.ok)
+    var p_rm = verify_wgsl_spirv_cross_target_parity(
+        r_rm.entry_points,
+        r_rm.uniforms_emitted,
+        r_rm.ok,
+        r_rm.primary_uniform_bytes,
+        r_rm.uses_texture_sampler,
+        r_rm.uses_workgroup_mem,
+        r_rm.wgsl,
+    )
+    assert_true(p_rm.parity_ok)
+    var vk_rm = verify_spirv_module_on_vulkan(p_rm.primary_spirv_words, "fragment", "fs_main")
+    assert_true(vk_rm.vulkan_available)
+    assert_true(vk_rm.module_created)
+    assert_true(vk_rm.parity_ok)
+
+    var r_cp = compile_mojo_shader_to_wgsl(sample_mojo_compute_particle_shader(), 3)
+    assert_true(r_cp.ok)
+    var p_cp = verify_wgsl_spirv_cross_target_parity(
+        r_cp.entry_points,
+        r_cp.uniforms_emitted,
+        r_cp.ok,
+        r_cp.primary_uniform_bytes,
+        r_cp.uses_texture_sampler,
+        r_cp.uses_workgroup_mem,
+        r_cp.wgsl,
+    )
+    assert_true(p_cp.parity_ok)
+    var vk_cp = verify_spirv_module_on_vulkan(p_cp.primary_spirv_words, "compute", "cs_main")
+    assert_true(vk_cp.vulkan_available)
+    assert_true(vk_cp.module_created)
+    assert_true(vk_cp.pipeline_created)
+    assert_true(vk_cp.parity_ok)
+
+    var r_wg = compile_mojo_shader_to_wgsl(sample_mojo_workgroup_reduce_shader(), 3)
+    assert_true(r_wg.ok)
+    var p_wg = verify_wgsl_spirv_cross_target_parity(
+        r_wg.entry_points,
+        r_wg.uniforms_emitted,
+        r_wg.ok,
+        r_wg.primary_uniform_bytes,
+        r_wg.uses_texture_sampler,
+        r_wg.uses_workgroup_mem,
+        r_wg.wgsl,
+    )
+    assert_true(p_wg.parity_ok)
+    var vk_wg = verify_spirv_module_on_vulkan(p_wg.primary_spirv_words, "compute", "cs_reduce")
+    assert_true(vk_wg.vulkan_available)
+    assert_true(vk_wg.module_created)
+    assert_true(vk_wg.pipeline_created)
+    assert_true(vk_wg.parity_ok)
+
+    # Part B: Real Vulkan compute dispatch & numerical parity on @compute(64, 1, 1) affine kernel
+    var affine_src = String(
+"""struct AffineParams:
+    scale: Float32
+    bias: Float32
+    pad0: Float32
+    pad1: Float32
+
+@uniform(0, 0)
+var u: AffineParams
+
+@storage(0, 1, read)
+var in_buf: Array[Float32]
+
+@storage(0, 2, read_write)
+var out_buf: Array[Float32]
+
+@compute(64, 1, 1)
+def cs_affine(gid: UVec3 @builtin(global_invocation_id)):
+    var idx = gid.x
+    out_buf[idx] = in_buf[idx] * u.scale + u.bias
+"""
+    )
+    var r_aff = compile_mojo_shader_to_wgsl(affine_src, 3)
+    assert_true(r_aff.ok)
+    var p_aff = verify_wgsl_spirv_cross_target_parity(
+        r_aff.entry_points,
+        r_aff.uniforms_emitted,
+        r_aff.ok,
+        r_aff.primary_uniform_bytes,
+        r_aff.uses_texture_sampler,
+        r_aff.uses_workgroup_mem,
+        r_aff.wgsl,
+    )
+    assert_true(p_aff.parity_ok)
+
+    var aff_in = List[Float32](capacity=64)
+    var aff_exp = List[Float32](capacity=64)
+    for i in range(64):
+        var x = Float32(i) * 0.25 - 4.0
+        aff_in.append(x)
+        aff_exp.append(x * 3.0 + 1.5)
+    var aff_ubo = List[Float32]()
+    aff_ubo.append(Float32(3.0))
+    aff_ubo.append(Float32(1.5))
+    aff_ubo.append(Float32(0.0))
+    aff_ubo.append(Float32(0.0))
+
+    var exec_aff = run_vulkan_compute_spv_and_verify(
+        p_aff.primary_spirv_words, aff_in, aff_exp, "cs_affine", aff_ubo, 1
+    )
+    assert_true(exec_aff.vulkan_available)
+    assert_true(exec_aff.module_created)
+    assert_true(exec_aff.pipeline_created)
+    assert_true(exec_aff.dispatched)
+    assert_equal(exec_aff.elements_checked, 64)
+    assert_true(exec_aff.max_abs_err < 1e-4)
+    assert_true(exec_aff.parity_ok)
+
+    # Part C: Real Vulkan compute dispatch & numerical parity on workgroup_reduce kernel
+    var red_in = List[Float32](capacity=64)
+    var red_sum: Float32 = 0.0
+    for i in range(64):
+        var v = Float32(i + 1)
+        red_in.append(v)
+        red_sum += v * 2.0
+    var red_exp = List[Float32]()
+    red_exp.append(red_sum)
+    var red_ubo = List[Float32]()
+    red_ubo.append(bitcast[DType.float32](UInt32(64)))
+    red_ubo.append(Float32(0.0))
+    red_ubo.append(Float32(2.0))
+    red_ubo.append(Float32(0.0))
+
+    var exec_red = run_vulkan_compute_spv_and_verify(
+        p_wg.primary_spirv_words, red_in, red_exp, "cs_reduce", red_ubo, 1
+    )
+    assert_true(exec_red.vulkan_available)
+    assert_true(exec_red.dispatched)
+    assert_true(exec_red.max_abs_err < 1e-4)
+    assert_true(exec_red.parity_ok)
+
+    print(
+        "[PASS] Test 21 Real Vulkan Hardware SPIR-V Exec | device=",
+        exec_aff.device_name,
+        "rm_mod=", vk_rm.module_created,
+        "cp_pipe=", vk_cp.pipeline_created,
+        "wg_pipe=", vk_wg.pipeline_created,
+        "affine_err=", exec_aff.max_abs_err,
+        "reduce_err=", exec_red.max_abs_err,
+    )
+
+
+def test_22_unified_ssa_ir_gvn_dce_uniformity_and_multi_inline() raises:
+    # Part A: SSA GVN (commutative canonicalization across dominator tree) + CFG-DCE
+    var f = SsaFunction("test_gvn_dce")
+    var b0 = f.add_block("entry")
+    var b1 = f.add_block("body")
+    var b_dead = f.add_block("unreachable")
+    f.add_edge(b0, b1)
+
+    var p_a = f.add_inst(b0, "Param", "f32", List[Int](), "a")
+    var p_b = f.add_inst(b0, "Param", "f32", List[Int](), "b")
+    var args_ab = List[Int]()
+    args_ab.append(p_a)
+    args_ab.append(p_b)
+    var sum1 = f.add_inst(b0, "Add", "f32", args_ab^)
+
+    var args_ba = List[Int]()
+    args_ba.append(p_b)
+    args_ba.append(p_a)
+    var sum2 = f.add_inst(b1, "Add", "f32", args_ba^)
+
+    var dead_args = List[Int]()
+    dead_args.append(p_a)
+    dead_args.append(p_b)
+    var unused_mul = f.add_inst(b1, "Mul", "f32", dead_args^)
+
+    var unreach_c = f.add_inst(b_dead, "Const", "f32", List[Int](), "42.0")
+
+    var ret_args = List[Int]()
+    ret_args.append(sum2)
+    var ret_i = f.add_inst(b1, "Return", "void", ret_args^)
+
+    var gvn_cnt = run_ssa_gvn(f)
+    assert_true(gvn_cnt >= 1)
+    assert_true(f.insts[sum2].dead)
+    assert_equal(f.insts[ret_i].args[0], sum1)
+
+    var dce_cnt = run_ssa_cfg_dce(f)
+    assert_true(dce_cnt >= 2)
+    assert_true(f.insts[unused_mul].dead)
+    assert_true(f.insts[unreach_c].dead)
+    assert_true(not f.insts[sum1].dead)
+
+    # Part B: Control-Dependence Uniformity Analysis (valid uniform barrier vs divergent branch barrier)
+    var f_ok = SsaFunction("uniform_ok")
+    var u0 = f_ok.add_block("entry", branch_uniform=True)
+    var u1 = f_ok.add_block("then")
+    var u2 = f_ok.add_block("merge")
+    f_ok.add_edge(u0, u1)
+    f_ok.add_edge(u0, u2)
+    f_ok.add_edge(u1, u2)
+    var u_cond = f_ok.add_inst(u0, "Param", "bool", List[Int](), "u_flag", is_uniform=True)
+    var ubr_args = List[Int]()
+    ubr_args.append(u_cond)
+    _ = f_ok.add_inst(u0, "BranchCond", "void", ubr_args^, "1,2")
+    _ = f_ok.add_inst(u1, "WorkgroupBarrier", "void")
+    _ = f_ok.add_inst(u2, "Return", "void")
+    var ok_viols = analyze_cfg_uniformity(f_ok)
+    assert_equal(len(ok_viols), 0)
+
+    var f_div = SsaFunction("divergent_bad")
+    var d0 = f_div.add_block("entry", branch_uniform=False)
+    var d1 = f_div.add_block("then")
+    var d2 = f_div.add_block("merge")
+    f_div.add_edge(d0, d1)
+    f_div.add_edge(d0, d2)
+    f_div.add_edge(d1, d2)
+    var lid_p = f_div.add_inst(d0, "Param", "u32", List[Int](), "local_invocation_id", is_uniform=False)
+    var dbr_args = List[Int]()
+    dbr_args.append(lid_p)
+    _ = f_div.add_inst(d0, "BranchCond", "void", dbr_args^, "1,2", is_uniform=False)
+    _ = f_div.add_inst(d1, "WorkgroupBarrier", "void")
+    _ = f_div.add_inst(d2, "Return", "void")
+    var div_viols = analyze_cfg_uniformity(f_div)
+    assert_true(len(div_viols) >= 1)
+
+    # Part C: Multi-statement WGSL helper inliner with alpha-renaming
+    var multi_wgsl = String(
+"""fn tone_curve(x: f32, gain: f32) -> f32 {
+    let scaled = x * gain;
+    let biased = scaled + 0.125;
+    return biased * biased;
+}
+
+@fragment
+fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    let c = tone_curve(uv.x, 1.5);
+    return vec4<f32>(c, uv.y, 0.5, 1.0);
+}
+"""
+    )
+    var inl_cnt = 0
+    var inl_wgsl = inline_multi_stmt_wgsl_helpers(multi_wgsl, inl_cnt)
+    assert_true(inl_cnt >= 1)
+    assert_true("_inl0_" in inl_wgsl)
+
+    # Part D: High-level `analyze_wgsl_with_ssa_ir` on clean & divergent WGSL
+    var wg_comp = compile_mojo_shader_to_wgsl(sample_mojo_workgroup_reduce_shader(), 3)
+    assert_true(wg_comp.ok)
+    var ssa_clean = analyze_wgsl_with_ssa_ir(wg_comp.wgsl)
+    assert_true(ssa_clean.ok)
+    assert_equal(len(ssa_clean.uniformity_violations), 0)
+    assert_true(ssa_clean.blocks_analyzed >= 1)
+    assert_true(ssa_clean.insts_analyzed >= 1)
+
+    var bad_wgsl = String(
+"""@compute @workgroup_size(64, 1, 1)
+fn cs_bad(@builtin(local_invocation_id) lid: vec3<u32>) {
+    if (lid.x < 32u) {
+        workgroupBarrier();
+    }
+}
+"""
+    )
+    var ssa_bad = analyze_wgsl_with_ssa_ir(bad_wgsl)
+    assert_true(not ssa_bad.ok)
+    assert_true(len(ssa_bad.uniformity_violations) >= 1)
+
+    print(
+        "[PASS] Test 22 Unified SSA IR (GVN + CFG-DCE + Uniformity + Multi-Stmt Inline) | gvn=",
+        gvn_cnt, "dce=", dce_cnt, "clean_viols=", len(ok_viols),
+        "div_viols=", len(div_viols), "multi_inlined=", inl_cnt,
+        "wg_ssa_blocks=", ssa_clean.blocks_analyzed, "wg_ssa_insts=", ssa_clean.insts_analyzed,
+    )
+
+
+def test_23_spirv_matrix_subgroups_storage_tex_and_switch() raises:
+    # 1. 3D Mesh (Mat4 * Vec4) -> full-body SPIR-V 1.5 with 0 validator errors
+    var mesh_src = String(
+"""struct MeshUniforms:
+    mvp: Mat4
+    model: Mat4
+    cam_pos: Vec3
+    time: Float32
+
+@uniform(0, 0)
+var u: MeshUniforms
+
+struct VIn:
+    pos: Vec3 @location(0)
+    normal: Vec3 @location(1)
+    uv: Vec2 @location(2)
+
+struct VOut:
+    pos: Vec4 @builtin(position)
+    world_pos: Vec3 @location(0)
+    world_norm: Vec3 @location(1)
+    uv: Vec2 @location(2)
+
+@vertex
+def vs_main(inp: VIn) -> VOut:
+    var out: VOut
+    var wp = u.model * Vec4(inp.pos, 1.0)
+    var wn = u.model * Vec4(inp.normal, 0.0)
+    out.pos = u.mvp * Vec4(inp.pos, 1.0)
+    out.world_pos = wp.xyz
+    out.world_norm = normalize(wn.xyz)
+    out.uv = inp.uv
+    return out
+
+@fragment
+def fs_main(inp: VOut) -> Vec4 @location(0):
+    var n = normalize(inp.world_norm)
+    var l = normalize(Vec3(0.5, 0.8, 0.6))
+    var d = max(dot(n, l), 0.1)
+    return Vec4(d * inp.uv.x, d * inp.uv.y, d, 1.0)
+"""
+    )
+    var rm = compile_mojo_shader_to_wgsl(mesh_src, 3)
+    assert_true(rm.ok)
+    var pm = verify_wgsl_spirv_cross_target_parity(
+        rm.entry_points, rm.uniforms_emitted, rm.ok, rm.primary_uniform_bytes,
+        rm.uses_texture_sampler, rm.uses_workgroup_mem, rm.wgsl,
+    )
+    assert_true(pm.spirv_valid)
+    assert_true(pm.parity_ok)
+    assert_true(pm.spirv_full_body)
+    var vm = validate_spirv_module(pm.primary_spirv_words)
+    assert_true(vm.valid)
+    assert_equal(len(vm.errors), 0)
+
+    # 2. Hardware Subgroups (`spirv_has_subgroups == True`) -> 0 validator errors
+    var sg_src = String(
+"""struct SgUniforms:
+    count: UInt32
+    scale: Float32
+    pad0: UInt32
+    pad1: UInt32
+
+@uniform(0, 0)
+var u: SgUniforms
+
+@storage(0, 1, read)
+var in_data: Array[Float32]
+
+@storage(0, 2, read_write)
+var out_data: Array[Float32]
+
+@compute(64, 1, 1)
+def cs_sg(
+    gid: UVec3 @builtin(global_invocation_id),
+    sg_inv: UInt32 @builtin(subgroup_invocation_id),
+):
+    var v: Float32 = 0.0
+    if gid.x < u.count:
+        v = in_data[gid.x] * u.scale
+    var s = subgroup_add(v)
+    if sg_inv == 0u:
+        out_data[gid.x] = s
+"""
+    )
+    var rsg = compile_mojo_shader_to_wgsl(sg_src, 3)
+    assert_true(rsg.ok)
+    var psg = verify_wgsl_spirv_cross_target_parity(
+        rsg.entry_points, rsg.uniforms_emitted, rsg.ok, rsg.primary_uniform_bytes,
+        rsg.uses_texture_sampler, rsg.uses_workgroup_mem, rsg.wgsl,
+    )
+    assert_true(psg.spirv_valid)
+    assert_true(psg.parity_ok)
+    assert_true(psg.spirv_has_subgroups)
+    var vsg = validate_spirv_module(psg.primary_spirv_words)
+    assert_true(vsg.valid)
+    assert_equal(len(vsg.errors), 0)
+
+    # 3. Storage Texture (`spirv_has_storage_texture == True`) -> 0 validator errors
+    var st_src = String(
+"""struct StUniforms:
+    time: Float32
+    scale: Float32
+    pad0: Float32
+    pad1: Float32
+
+@uniform(0, 0)
+var u: StUniforms
+
+@storage_texture(0, 1, rgba8unorm, write)
+var out_img: TextureStorage2D
+
+@compute(8, 8, 1)
+def cs_img(gid: UVec3 @builtin(global_invocation_id)):
+    var c = 0.5 + 0.5 * sin(Float32(gid.x) * 0.05 + u.time)
+    texture_store(out_img, Vec2I(Int32(gid.x), Int32(gid.y)), Vec4(c, 0.4, 0.8, 1.0))
+"""
+    )
+    var rst = compile_mojo_shader_to_wgsl(st_src, 3)
+    assert_true(rst.ok)
+    var pst = verify_wgsl_spirv_cross_target_parity(
+        rst.entry_points, rst.uniforms_emitted, rst.ok, rst.primary_uniform_bytes,
+        rst.uses_texture_sampler, rst.uses_workgroup_mem, rst.wgsl,
+    )
+    assert_true(pst.spirv_valid)
+    assert_true(pst.parity_ok)
+    assert_true(pst.spirv_has_storage_texture)
+    var vst = validate_spirv_module(pst.primary_spirv_words)
+    assert_true(vst.valid)
+    assert_equal(len(vst.errors), 0)
+
+    # 4. `switch`/`case`/`default` + `ptr<function, f32>` -> full-body SPIR-V 1.5 with 0 validator errors
+    var sw_src = String(
+"""struct SwitchUniforms:
+    mode: UInt32
+    gain: Float32
+    pad0: Float32
+    pad1: Float32
+
+@uniform(0, 0)
+var u: SwitchUniforms
+
+@storage(0, 1, read_write)
+var out_buf: Array[Float32]
+
+def apply_bias(mut acc: Float32, delta: Float32):
+    *acc = *acc + delta
+
+@compute(64, 1, 1)
+def cs_switch(gid: UVec3 @builtin(global_invocation_id)):
+    var v: Float32 = Float32(gid.x) * 0.1
+    match u.mode:
+        case 0u:
+            apply_bias(&v, u.gain)
+        case 1u:
+            v = v * 2.0
+        case _:
+            v = v + 0.5
+    out_buf[gid.x] = v
+"""
+    )
+    var rsw = compile_mojo_shader_to_wgsl(sw_src, 3)
+    assert_true(rsw.ok)
+    assert_true("switch (u.mode) {" in rsw.wgsl)
+    assert_true("acc: ptr<function, f32>" in rsw.wgsl)
+    var psw = verify_wgsl_spirv_cross_target_parity(
+        rsw.entry_points, rsw.uniforms_emitted, rsw.ok, rsw.primary_uniform_bytes,
+        rsw.uses_texture_sampler, rsw.uses_workgroup_mem, rsw.wgsl,
+    )
+    assert_true(psw.spirv_valid)
+    assert_true(psw.parity_ok)
+    assert_true(psw.spirv_full_body)
+    var vsw = validate_spirv_module(psw.primary_spirv_words)
+    assert_true(vsw.valid)
+    assert_equal(len(vsw.errors), 0)
+
+    print(
+        "[PASS] Test 23 Full-Body SPIR-V (Mat4 + Subgroups + StorageTex + Switch/Ptr) | mesh_ops=",
+        pm.spirv_body_ops, "sg=", psg.spirv_has_subgroups,
+        "stex=", pst.spirv_has_storage_texture, "switch_blocks=", psw.spirv_cfg_blocks,
+        "val_errors=0",
+    )
+
+
+def test_24_multi_file_shader_linker_treeshake_and_incremental_cache() raises:
+    # Part A: Virtual stdlib linking (`flint.shader.sdf` + `flint.shader.pbr`) + tree-shaking
+    var entry_src = String(
+"""from flint.shader.sdf import sd_box, smin
+from flint.shader.pbr import fresnel_schlick, aces_tonemap
+
+struct LinkUniforms:
+    time: Float32
+    aspect: Float32
+    pad0: Float32
+    pad1: Float32
+
+@uniform(0, 0)
+var u: LinkUniforms
+
+@fragment
+def fs_main(uv: Vec2 @location(0)) -> Vec4 @location(0):
+    var p = Vec3(uv.x - 0.5, uv.y - 0.5, sin(u.time) * 0.25)
+    var d0 = sd_box(p, Vec3(0.3, 0.3, 0.3))
+    var d1 = sd_box(p - Vec3(0.15, 0.0, 0.0), Vec3(0.2, 0.2, 0.2))
+    var d = smin(d0, d1, 0.1)
+    var f = fresnel_schlick(clamp(1.0 - abs(d), 0.0, 1.0), Vec3(0.04, 0.04, 0.04))
+    var col = aces_tonemap(f + Vec3(0.2, 0.4, 0.6) * clamp(1.0 - d * 2.0, 0.0, 1.0))
+    return Vec4(col, 1.0)
+"""
+    )
+    var linked = link_mojo_shader_modules(entry_src)
+    assert_true(linked.ok)
+    assert_equal(len(linked.errors), 0)
+    assert_equal(linked.symbols_imported, 4)
+    assert_true(linked.symbols_shaken >= 4)
+    assert_true("def sd_box(" in linked.linked_mojo)
+    assert_true("def smin(" in linked.linked_mojo)
+    assert_true("def fresnel_schlick(" in linked.linked_mojo)
+    assert_true("def aces_tonemap(" in linked.linked_mojo)
+    assert_true(not ("def sd_torus(" in linked.linked_mojo))
+    assert_true(not ("def distribution_ggx(" in linked.linked_mojo))
+
+    var comp = compile_mojo_shader_to_wgsl(linked.linked_mojo, 3)
+    assert_true(comp.ok)
+    assert_equal(len(comp.errors), 0)
+    var par = verify_wgsl_spirv_cross_target_parity(
+        comp.entry_points, comp.uniforms_emitted, comp.ok, comp.primary_uniform_bytes,
+        comp.uses_texture_sampler, comp.uses_workgroup_mem, comp.wgsl,
+    )
+    assert_true(par.spirv_valid)
+    assert_true(par.parity_ok)
+
+    # Part B: Circular import rejection
+    var cyc_dir = String("/tmp/flint_test24_cycle")
+    _ = make_dirs(cyc_dir)
+    var mod_a_src = String(
+"""from .mod_b import helper_b
+
+def helper_a(x: Float32) -> Float32:
+    return helper_b(x) + 1.0
+"""
+    )
+    var mod_b_src = String(
+"""from .mod_a import helper_a
+
+def helper_b(x: Float32) -> Float32:
+    return helper_a(x) + 2.0
+"""
+    )
+    assert_true(_write_text_file(cyc_dir + "/mod_a.mojo", mod_a_src))
+    assert_true(_write_text_file(cyc_dir + "/mod_b.mojo", mod_b_src))
+    var cyc_entry = String(
+"""from .mod_a import helper_a
+
+@fragment
+def fs_main(uv: Vec2 @location(0)) -> Vec4 @location(0):
+    var v = helper_a(uv.x)
+    return Vec4(v, v, v, 1.0)
+"""
+    )
+    var cyc_res = link_mojo_shader_modules(cyc_entry, cyc_dir)
+    assert_true(not cyc_res.ok)
+    assert_true(len(cyc_res.errors) >= 1)
+    assert_true("Circular" in cyc_res.errors[0] or "circular" in cyc_res.errors[0])
+
+    # Part C: Incremental build cache (cold miss -> hot hit)
+    var inc_dir = String("/tmp/flint_test24_inc")
+    var out_dir = inc_dir + "/out"
+    _ = make_dirs(inc_dir)
+    var entry_path = inc_dir + "/scene.mojo"
+    assert_true(_write_text_file(entry_path, entry_src))
+    # Overwrite any stale hash from a prior interrupted run to ensure deterministic cold miss
+    _ = _write_text_file(out_dir + "/scene.hash", String("0000000000000000\n"))
+
+    var cold = compile_shader_bundle_incremental(entry_path, out_dir, 3)
+    assert_true(cold.ok)
+    assert_true(not cold.cache_hit)
+    assert_equal(cold.content_hash.byte_length(), 16)
+    assert_true(cold.wgsl_bytes > 0)
+    assert_true(cold.spv_bytes > 0)
+    assert_true(cold.ts_bytes > 0)
+
+    var hot = compile_shader_bundle_incremental(entry_path, out_dir, 3)
+    assert_true(hot.ok)
+    assert_true(hot.cache_hit)
+    assert_equal(hot.content_hash, cold.content_hash)
+    assert_equal(hot.wgsl_bytes, cold.wgsl_bytes)
+    assert_equal(hot.spv_bytes, cold.spv_bytes)
+    assert_equal(hot.ts_bytes, cold.ts_bytes)
+
+    print(
+        "[PASS] Test 24 Multi-File Shader Linker + Tree-Shake + Incremental Cache | imported=",
+        linked.symbols_imported, "shaken=", linked.symbols_shaken,
+        "cycle_blocked=True cold_miss->hot_hit=True hash=", cold.content_hash,
+    )
+
+
+def test_25_match_switch_depth_shadow_and_mut_params() raises:
+    var src = String(
+"""struct ShadowUniforms:
+    mode: UInt32
+    bias: Float32
+    gain: Float32
+    pad: Float32
+
+@uniform(0, 0)
+var u: ShadowUniforms
+
+@depth_texture(0, 1)
+var shadow_map: TextureDepth2D
+
+@comparison_sampler(0, 2)
+var shadow_samp: ComparisonSampler
+
+def add_bias(mut acc: Float32, delta: Float32):
+    *acc = *acc + delta
+
+def scale_acc(val: mut Float32, factor: Float32):
+    *val = *val * factor
+
+@fragment
+def fs_main(uv: Vec2 @location(0)) -> Vec4 @location(0):
+    var vis = texture_sample_compare(shadow_map, shadow_samp, uv, 0.5)
+    var shade: Float32 = vis
+    add_bias(&shade, u.bias)
+    scale_acc(&shade, u.gain)
+    var tint = Vec3(0.0, 0.0, 0.0)
+    match u.mode:
+        case 0u:
+            tint = Vec3(1.0, 0.25, 0.15)
+        case 1u:
+            tint = Vec3(0.15, 0.85, 0.35)
+        case _:
+            tint = Vec3(0.2, 0.5, 0.95)
+    return Vec4(tint * shade, 1.0)
+"""
+    )
+    var r = compile_mojo_shader_to_wgsl(src, 3)
+    assert_true(r.ok)
+    assert_equal(len(r.errors), 0)
+    assert_equal(r.uniforms_emitted, 3)
+
+    # Depth texture & comparison sampler bindings + textureSampleCompare
+    assert_true("@group(0) @binding(1) var shadow_map: texture_depth_2d;" in r.wgsl)
+    assert_true("@group(0) @binding(2) var shadow_samp: sampler_comparison;" in r.wgsl)
+    assert_true("textureSampleCompare(shadow_map, shadow_samp, uv, 0.5)" in r.wgsl)
+    assert_true('"space": "depth_texture"' in r.bind_group_json)
+    assert_true('"space": "comparison_sampler"' in r.bind_group_json)
+
+    # `mut` parameter support (both `mut x: T` and `x: mut T` -> `ptr<function, f32>`)
+    assert_true("fn add_bias(acc: ptr<function, f32>, delta: f32)" in r.wgsl)
+    assert_true("fn scale_acc(val: ptr<function, f32>, factor: f32)" in r.wgsl)
+    assert_true("add_bias(&shade, u.bias);" in r.wgsl)
+    assert_true("scale_acc(&shade, u.gain);" in r.wgsl)
+    # `&shade` MUST keep `shade` as `var` (never promoted to SSA `let`!)
+    assert_true("var shade: f32 = vis;" in r.wgsl)
+    assert_true(not ("let shade" in r.wgsl))
+
+    # `match`/`case`/`_:` -> WGSL `switch`/`case`/`default`
+    assert_true("switch (u.mode) {" in r.wgsl)
+    assert_true("case 0u: {" in r.wgsl)
+    assert_true("case 1u: {" in r.wgsl)
+    assert_true("default: {" in r.wgsl)
+
+    print(
+        "[PASS] Test 25 Match/Switch + Depth Shadow Compare + Mut Ptr Params | bindings=",
+        r.uniforms_emitted, "wgsl_bytes=", r.wgsl.byte_length(),
+        "ptr_fn=True depth_shadow=True switch_default=True",
+    )
+
+
 def main() raises:
     print("=== Flint Pure-Mojo -> WGSL Optimizing Shader Compiler Verification ===")
     test_1_mojo_pbr_raymarch_o0_vs_o3()
@@ -1581,4 +2252,9 @@ def main() raises:
     test_18_typed_ast_methods_generics_nested_structs_and_source_map()
     test_19_typed_host_bindings_ts_and_mojo()
     test_20_mesh_3d_subgroups_and_storage_texture()
-    print("=== ALL 20 PURE-MOJO -> WGSL & SPIR-V PARITY TESTS PASSED (ZERO WARNINGS) ===")
+    test_21_real_vulkan_hardware_spv_execution()
+    test_22_unified_ssa_ir_gvn_dce_uniformity_and_multi_inline()
+    test_23_spirv_matrix_subgroups_storage_tex_and_switch()
+    test_24_multi_file_shader_linker_treeshake_and_incremental_cache()
+    test_25_match_switch_depth_shadow_and_mut_params()
+    print("=== ALL 25 PURE-MOJO -> WGSL & SPIR-V PARITY TESTS PASSED (ZERO WARNINGS) ===")

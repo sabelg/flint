@@ -357,6 +357,12 @@ def test_cad_v6_cli_all_subcommands() raises:
     assert_true('"texture_pbr"' in mw_list_json)
     assert_true('"workgroup_reduce"' in mw_list_json)
 
+    var mw_vk_ssa_json = run_cad_v6_command("mojo-wgsl", "--opt 3 --verify-vulkan --ssa-analyze")
+    _assert_cmd_ok("mojo-wgsl --verify-vulkan --ssa-analyze", mw_vk_ssa_json)
+    assert_true('"vk_module_ok": true' in mw_vk_ssa_json)
+    assert_true('"vk_parity_ok": true' in mw_vk_ssa_json)
+    assert_true('"ssa_uniformity_ok": true' in mw_vk_ssa_json)
+
     # 37. Unknown command fails cleanly
     var bad_json = run_cad_v6_command("nonexistent-subcmd")
     assert_true('"ok": false' in bad_json)

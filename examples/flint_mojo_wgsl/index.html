@@ -119,6 +119,9 @@
           <option value="8">09 · 3D Indexed Mesh PBR + Depth Buffer</option>
           <option value="9">10 · Hardware Subgroups Wave Reduction (subgroupAdd)</option>
           <option value="10">11 · Compute-to-Texture (texture_storage_2d)</option>
+          <option value="11">12 · Multi-Pass HDR Bloom Render Graph (rgba16float)</option>
+          <option value="12">13 · Shadow Map 3D Scene (texture_depth_2d + PCF)</option>
+          <option value="13">14 · Live atomic&lt;u32&gt; Histogram + Indirect Dispatch</option>
         </select>
         <button class="primary" id="btn-dl-wgsl" title="Download compiled WGSL shader">.WGSL</button>
         <button id="btn-dl-json" title="Download WebGPU BindGroupLayout &amp; std140/std430 JSON">.JSON</button>
@@ -221,7 +224,7 @@
 
     <footer>
       <span id="status">Booting WebGPU device...</span>
-      <span>Flint MojoGPU → WGSL -O3 · Struct Methods + Generics + 3D Depth PBR + Subgroups + texture_storage_2d + Source Maps + Host Glue · Zero External JS</span>
+      <span>Flint MojoGPU → WGSL -O3 · 3-Pass HDR Bloom + 2-Pass ShadowMap PCF + atomic&lt;u32&gt; Indirect + match/mut/Imports · Zero External JS</span>
     </footer>
   </div>
   <script type="module" src="./app.js"></script>

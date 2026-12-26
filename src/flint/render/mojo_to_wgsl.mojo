@@ -410,6 +410,8 @@ def _map_mojo_type_with_ct(t_in: String, ct_num_names: List[String], ct_num_raw:
         return String("texture_storage_2d<rgba8unorm, write>")
     if t == "Sampler":
         return String("sampler")
+    if t == "ComparisonSampler" or t == "SamplerComparison":
+        return String("sampler_comparison")
     if t == "Vec2" or t == "SIMD[DType.float32, 2]":
         return String("vec2<f32>")
     if t == "Vec3" or t == "SIMD[DType.float32, 3]":
@@ -551,6 +553,8 @@ def _rewrite_expr_identifiers(expr: String) -> String:
                 out += "subgroupBallot"
             elif tok == "texture_sample":
                 out += "textureSample"
+            elif tok == "texture_sample_compare":
+                out += "textureSampleCompare"
             elif tok == "texture_sample_level":
                 out += "textureSampleLevel"
             elif tok == "texture_load":
@@ -627,9 +631,19 @@ def _format_fn_param(param: String) -> String:
     var colon = param.find(":").or_else(-1)
     if colon < 0:
         return param
-    var at = _parse_attr_and_type(_slice_bytes(param, colon + 1, param.byte_length()))
+    var raw_name = _strip(_slice_bytes(param, 0, colon))
+    var raw_rhs = _strip(_slice_bytes(param, colon + 1, param.byte_length()))
+    var is_mut = False
+    if raw_name.startswith("mut "):
+        is_mut = True
+        raw_name = _strip(_slice_bytes(raw_name, 4, raw_name.byte_length()))
+    if raw_rhs.startswith("mut "):
+        is_mut = True
+        raw_rhs = _strip(_slice_bytes(raw_rhs, 4, raw_rhs.byte_length()))
+    var at = _parse_attr_and_type(raw_rhs)
     var prefix = (at[0] + " ") if at[0].byte_length() > 0 else String("")
-    return prefix + _strip(_slice_bytes(param, 0, colon)) + ": " + at[1]
+    var wg_ty = (String("ptr<function, ") + at[1] + ">") if is_mut else at[1]
+    return prefix + raw_name + ": " + wg_ty
 
 
 # ============================================================================
@@ -2138,7 +2152,7 @@ def _apply_wgsl_ssa_let_and_dce_pass(wgsl: String, mut promoted_let: Int, mut de
                     reads += 1
                 if t.startswith(vn + ".") and (eq < 0 or t.find(".").or_else(999) > eq):
                     reads += 1
-            elif t.find("&" + vn).or_else(-1) >= 0:
+            elif t.find("&" + vn).or_else(-1) >= 0 or t.find("& " + vn).or_else(-1) >= 0:
                 muts += 1
                 reads += 1
             else:
@@ -2258,7 +2272,7 @@ def _apply_wgsl_inline_and_prune_helpers_pass(
                             body_stmts.append(st)
                     j += 1
 
-                if (not is_entry) and len(body_stmts) == 1:
+                if (not is_entry) and len(body_stmts) == 1 and t.find("ptr<").or_else(-1) < 0:
                     var stmt = body_stmts[0]
                     if stmt.startswith("return ") and stmt.endswith(";"):
                         var lp = t.find("(").or_else(-1)
@@ -2560,6 +2574,7 @@ def _replace_known_return_calls(
                         or tok == "distance"
                         or tok == "determinant"
                         or tok == "f32"
+                        or tok == "textureSampleCompare"
                     ):
                         repl = String("0.0")
                     elif tok == "textureSample" or tok == "textureSampleLevel" or tok == "textureLoad":
@@ -3702,6 +3717,7 @@ def _infer_wgsl_decl_vgpr_weight(
         or r.startswith("f16(")
         or r.startswith("bool(")
         or r.startswith("atomic")
+        or r.startswith("textureSampleCompare(")
     ):
         return 1
     if r.find("mat4x4").or_else(-1) >= 0:
@@ -4057,6 +4073,14 @@ def compile_mojo_shader_to_wgsl(mojo_src: String, opt_level: Int = 3) -> MojoWgs
                 var bd = _parse_binding_decorator(trimmed)
                 pending_binding_kind = String("texture")
                 pending_group = bd[0]; pending_binding = bd[1]
+            elif trimmed.startswith("@depth_texture"):
+                var bd = _parse_binding_decorator(trimmed)
+                pending_binding_kind = String("depth_texture")
+                pending_group = bd[0]; pending_binding = bd[1]
+            elif trimmed.startswith("@comparison_sampler"):
+                var bd = _parse_binding_decorator(trimmed)
+                pending_binding_kind = String("comparison_sampler")
+                pending_group = bd[0]; pending_binding = bd[1]
             elif trimmed.startswith("@sampler"):
                 var bd = _parse_binding_decorator(trimmed)
                 pending_binding_kind = String("sampler")
@@ -4119,6 +4143,16 @@ def compile_mojo_shader_to_wgsl(mojo_src: String, opt_level: Int = 3) -> MojoWgs
                     out += "@group(" + pending_group + ") @binding(" + pending_binding + ") var " + vname + ": " + wg_ty + ";\n\n"
                     res.uniforms_emitted += 1
                     bind_resources.append(_BindResource(pending_group, pending_binding, vname, String("texture"), wg_ty))
+                elif pending_binding_kind == "depth_texture":
+                    var dt_ty = String("texture_depth_2d")
+                    out += "@group(" + pending_group + ") @binding(" + pending_binding + ") var " + vname + ": " + dt_ty + ";\n\n"
+                    res.uniforms_emitted += 1
+                    bind_resources.append(_BindResource(pending_group, pending_binding, vname, String("depth_texture"), dt_ty))
+                elif pending_binding_kind == "comparison_sampler":
+                    var cs_ty = String("sampler_comparison")
+                    out += "@group(" + pending_group + ") @binding(" + pending_binding + ") var " + vname + ": " + cs_ty + ";\n\n"
+                    res.uniforms_emitted += 1
+                    bind_resources.append(_BindResource(pending_group, pending_binding, vname, String("comparison_sampler"), cs_ty))
                 elif pending_binding_kind == "sampler":
                     out += "@group(" + pending_group + ") @binding(" + pending_binding + ") var " + vname + ": " + wg_ty + ";\n\n"
                     res.uniforms_emitted += 1
@@ -4362,6 +4396,37 @@ def compile_mojo_shader_to_wgsl(mojo_src: String, opt_level: Int = 3) -> MojoWgs
                 out += _indent_str(depth) + "while (" + cond_wg + ") {\n"
                 block_indents.append(indent)
                 block_kinds.append("while")
+                continue
+
+            if trimmed.startswith("match ") and trimmed.endswith(":"):
+                var sel_raw = _strip(_slice_bytes(trimmed, 6, trimmed.byte_length() - 1))
+                var sel_wg = _rewrite_expr_identifiers(
+                    _apply_comptime_folding(sel_raw, ct_num_names, ct_num_raw) if opt_level >= 2 else sel_raw
+                )
+                if opt_level >= 2:
+                    sel_wg = _optimize_expr_strength(sel_wg, res.strength_reductions, res.saturate_opts, opt_level)
+                out += _indent_str(depth) + "switch (" + sel_wg + ") {\n"
+                block_indents.append(indent)
+                block_kinds.append("switch")
+                continue
+
+            if trimmed == "default:":
+                out += _indent_str(depth) + "default: {\n"
+                block_indents.append(indent)
+                block_kinds.append("case")
+                continue
+
+            if trimmed.startswith("case ") and trimmed.endswith(":"):
+                var val_raw = _strip(_slice_bytes(trimmed, 5, trimmed.byte_length() - 1))
+                if val_raw == "_" or val_raw == "default":
+                    out += _indent_str(depth) + "default: {\n"
+                else:
+                    var val_wg = _rewrite_expr_identifiers(
+                        _apply_comptime_folding(val_raw, ct_num_names, ct_num_raw) if opt_level >= 2 else val_raw
+                    )
+                    out += _indent_str(depth) + "case " + val_wg + ": {\n"
+                block_indents.append(indent)
+                block_kinds.append("case")
                 continue
 
             if trimmed.startswith("return "):

@@ -22,7 +22,7 @@ from std.math import abs, cos, isfinite, max, sin, sqrt
 
 from flint.assets.json_write import json_quote
 from flint.core.math import Vec3
-from flint.platform.os import read_bytes, write_bytes
+from flint.platform.os import parent_directory, read_bytes, write_bytes
 from flint.procedural.brep import BRepFace, NurbsSurface, Vec3d, brep_box
 from flint.procedural.brep_boolean_v6 import (
     BOOL_SUBTRACT,
@@ -149,12 +149,22 @@ from flint.render.mojo_shader_bundle import (
     write_shader_bundle_files,
     write_spirv_binary_file,
 )
+from flint.render.mojo_shader_linker import (
+    compile_shader_bundle_incremental,
+    link_mojo_shader_modules,
+)
+from flint.render.mojo_ssa_ir import analyze_wgsl_with_ssa_ir
 from flint.render.mojo_to_wgsl import (
     compile_mojo_shader_to_wgsl,
     sample_mojo_compute_particle_shader,
     sample_mojo_pbr_raymarch_shader,
     sample_mojo_texture_pbr_shader,
     sample_mojo_workgroup_reduce_shader,
+)
+from flint.render.mojo_vulkan_exec import (
+    format_vulkan_exec_json,
+    run_vulkan_compute_spv_and_verify,
+    verify_spirv_module_on_vulkan,
 )
 from flint.procedural.cad_dsl_gpu import lint_part, preset_steel_flange
 from flint.procedural.cad_nurbs_gpu import (
@@ -2550,6 +2560,10 @@ def _cmd_mojo_wgsl(extra_arg: String = "") -> String:
     var out_report_path = String("")
     var out_ts_path = String("")
     var out_mojo_bind_path = String("")
+    var incremental_dir = String("")
+    var verify_vulkan = False
+    var verify_vulkan_dispatch = False
+    var ssa_analyze = False
     var src_arg = String("")
 
     var toks = _split_ws_tokens(extra_arg)
@@ -2587,6 +2601,19 @@ def _cmd_mojo_wgsl(extra_arg: String = "") -> String:
         elif tok == "--emit-mojo-bindings" and ti + 1 < len(toks):
             out_mojo_bind_path = toks[ti + 1]
             ti += 2
+        elif tok == "--incremental" and ti + 1 < len(toks):
+            incremental_dir = toks[ti + 1]
+            ti += 2
+        elif tok == "--verify-vulkan":
+            verify_vulkan = True
+            ti += 1
+        elif tok == "--verify-vulkan-compute":
+            verify_vulkan = True
+            verify_vulkan_dispatch = True
+            ti += 1
+        elif tok == "--ssa-analyze":
+            ssa_analyze = True
+            ti += 1
         elif tok == "--check-spirv":
             ti += 1
         elif tok == "--preset" and ti + 1 < len(toks):
@@ -2596,6 +2623,42 @@ def _cmd_mojo_wgsl(extra_arg: String = "") -> String:
             src_arg = tok
             ti += 1
 
+    if incremental_dir.byte_length() > 0:
+        if (
+            src_arg.byte_length() == 0
+            or src_arg == "raymarch"
+            or src_arg == "compute"
+            or src_arg == "texture_pbr"
+            or src_arg == "workgroup_reduce"
+        ):
+            return '{"command": "mojo-wgsl", "error": "incremental_requires_file_path", "errors": 1, "ok": false}'
+        var inc = compile_shader_bundle_incremental(src_arg, incremental_dir, opt_level)
+        var inc_errs = 0 if inc.ok else 1
+        return (
+            '{"command": "mojo-wgsl", "source": '
+            + json_quote(src_arg)
+            + ', "out_dir": '
+            + json_quote(incremental_dir)
+            + ', "cache_hit": '
+            + _json_bool(inc.cache_hit)
+            + ', "content_hash": '
+            + json_quote(inc.content_hash)
+            + ', "wgsl_bytes": '
+            + String(inc.wgsl_bytes)
+            + ', "spv_bytes": '
+            + String(inc.spv_bytes)
+            + ', "ts_bytes": '
+            + String(inc.ts_bytes)
+            + ', "error": '
+            + json_quote(inc.error)
+            + ', "errors": '
+            + String(inc_errs)
+            + ', "ok": '
+            + _json_bool(inc.ok)
+            + "}"
+        )
+
+    var is_file_src = False
     if src_arg == "compute":
         src = sample_mojo_compute_particle_shader()
         preset = String("compute")
@@ -2614,6 +2677,23 @@ def _cmd_mojo_wgsl(extra_arg: String = "") -> String:
             return '{"command": "mojo-wgsl", "source": ' + json_quote(src_arg) + ', "error": "file_read_failed", "errors": 1, "ok": false}'
         src = String(unsafe_from_utf8=raw)
         preset = src_arg
+        is_file_src = True
+
+    if ("from " in src) and (" import " in src):
+        var search_dir = parent_directory(src_arg) if is_file_src else String("")
+        var linked = link_mojo_shader_modules(src, search_dir)
+        if not linked.ok:
+            var lerr = linked.errors[0] if len(linked.errors) > 0 else String("shader_link_failed")
+            return (
+                '{"command": "mojo-wgsl", "preset": '
+                + json_quote(preset)
+                + ', "error": '
+                + json_quote(lerr)
+                + ', "errors": '
+                + String(max(1, len(linked.errors)))
+                + ', "ok": false}'
+            )
+        src = linked.linked_mojo
 
     var r = compile_mojo_shader_to_wgsl(src, opt_level)
     var r_comp = compile_mojo_shader_to_wgsl(sample_mojo_compute_particle_shader(), opt_level)
@@ -2717,7 +2797,52 @@ def _cmd_mojo_wgsl(extra_arg: String = "") -> String:
         + _json_bool(mojo_bindings_written)
     )
 
-    var base_ok = r.ok and r_comp.ok and parity.parity_ok and write_ok
+    var vk_ok = True
+    if verify_vulkan:
+        var primary_stage = String("compute")
+        var primary_entry = String("main")
+        for ei in range(len(r.entry_points)):
+            var ep = r.entry_points[ei]
+            var col = ep.find(":").or_else(-1)
+            var st = String(ep[byte=0:col]) if col > 0 else ep
+            var en = String(ep[byte=col + 1:]) if col > 0 else String("main")
+            if st == "fragment" or st == "compute" or ei == 0:
+                primary_stage = st
+                primary_entry = en
+        if verify_vulkan_dispatch and primary_stage == "compute":
+            var vk_rep = run_vulkan_compute_spv_and_verify(
+                parity.primary_spirv_words,
+                List[Float32](),
+                List[Float32](),
+                primary_entry,
+            )
+            report_prefix += ", " + format_vulkan_exec_json(vk_rep)
+            if vk_rep.vulkan_available and not vk_rep.parity_ok:
+                vk_ok = False
+        else:
+            var vk_rep = verify_spirv_module_on_vulkan(
+                parity.primary_spirv_words, primary_stage, primary_entry
+            )
+            report_prefix += ", " + format_vulkan_exec_json(vk_rep)
+            if vk_rep.vulkan_available and not vk_rep.parity_ok:
+                vk_ok = False
+
+    var ssa_ok = True
+    if ssa_analyze:
+        var ssa_rep = analyze_wgsl_with_ssa_ir(r.wgsl)
+        var ssa_uniformity_ok = len(ssa_rep.uniformity_violations) == 0
+        report_prefix += (
+            ', "ssa_gvn": '
+            + String(ssa_rep.gvn_eliminated)
+            + ', "ssa_dce": '
+            + String(ssa_rep.cfg_dce_eliminated)
+            + ', "ssa_uniformity_ok": '
+            + _json_bool(ssa_uniformity_ok)
+        )
+        if not ssa_uniformity_ok:
+            ssa_ok = False
+
+    var base_ok = r.ok and r_comp.ok and parity.parity_ok and write_ok and vk_ok and ssa_ok
     var report_written = False
     if out_report_path.byte_length() > 0:
         var base_errors = 0 if base_ok else max(1, len(r.errors))

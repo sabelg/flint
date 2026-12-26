@@ -142,6 +142,8 @@ comptime _OP_UNREACHABLE: UInt32 = 255
 comptime _OP_COMPOSITE_INSERT: UInt32 = 82
 comptime _OP_VECTOR_SHUFFLE: UInt32 = 79
 comptime _OP_FUNCTION_PARAM: UInt32 = 55
+comptime _OP_TYPE_MATRIX: UInt32 = 24
+comptime _OP_SWITCH: UInt32 = 251
 
 comptime _KIND_NONE: Int = 0
 comptime _KIND_VOID: Int = 1
@@ -215,6 +217,7 @@ def _is_terminator(op: UInt32) -> Bool:
     return (
         op == OP_BRANCH
         or op == OP_BRANCH_CONDITIONAL
+        or op == _OP_SWITCH
         or op == OP_RETURN
         or op == _OP_RETURN_VALUE
         or op == _OP_KILL
@@ -302,8 +305,8 @@ def validate_spirv_module(words: List[UInt32]) -> SpirvValidationReport:
 
         # Verify `OpSelectionMerge` / `OpLoopMerge` is IMMEDIATELY followed by a branching terminator
         if pending_merge_op != 0:
-            if pending_merge_op == OP_SELECTION_MERGE and op != OP_BRANCH_CONDITIONAL:
-                rep.fail("OpSelectionMerge must immediately precede OpBranchConditional")
+            if pending_merge_op == OP_SELECTION_MERGE and op != OP_BRANCH_CONDITIONAL and op != _OP_SWITCH:
+                rep.fail("OpSelectionMerge must immediately precede OpBranchConditional or OpSwitch")
             elif pending_merge_op == OP_LOOP_MERGE and (op != OP_BRANCH and op != OP_BRANCH_CONDITIONAL):
                 rep.fail("OpLoopMerge must immediately precede OpBranch or OpBranchConditional")
             pending_merge_op = 0
@@ -411,6 +414,7 @@ def validate_spirv_module(words: List[UInt32]) -> SpirvValidationReport:
                     or op == OP_TYPE_INT
                     or op == OP_TYPE_FLOAT
                     or op == OP_TYPE_VECTOR
+                    or op == _OP_TYPE_MATRIX
                     or op == OP_TYPE_IMAGE
                     or op == OP_TYPE_SAMPLER
                     or op == OP_TYPE_SAMPLED_IMAGE
@@ -906,6 +910,22 @@ def validate_spirv_module(words: List[UInt32]) -> SpirvValidationReport:
                                 rep.fail("OpBranchConditional condition <id> " + String(cid) + " must be OpTypeBool")
                         block_succs[cur_block].append(Int(words[pos + 2]))
                         block_succs[cur_block].append(Int(words[pos + 3]))
+                    block_terminated[cur_block] = True
+                elif op == _OP_SWITCH:
+                    if wc < 3 or ((wc - 3) % 2) != 0:
+                        rep.fail("OpSwitch expects 3 + 2*N words")
+                    else:
+                        var sel_id = Int(words[pos + 1])
+                        fn_uses.append(_UseCheck(sel_id, cur_block, cur_inst_ord))
+                        if sel_id > 0 and sel_id < bound and id_defined[sel_id]:
+                            var st = val_type[sel_id]
+                            if st <= 0 or st >= bound or type_kind[st] != _KIND_INT:
+                                rep.fail("OpSwitch selector <id> " + String(sel_id) + " must be OpTypeInt")
+                        block_succs[cur_block].append(Int(words[pos + 2]))
+                        var sk = 3
+                        while sk + 1 < wc:
+                            block_succs[cur_block].append(Int(words[pos + sk + 1]))
+                            sk += 2
                     block_terminated[cur_block] = True
                 elif _is_terminator(op):
                     if op == _OP_RETURN_VALUE and wc >= 2:

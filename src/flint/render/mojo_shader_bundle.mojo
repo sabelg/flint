@@ -20,8 +20,10 @@ from std.collections import List
 from flint.platform.os import write_bytes
 from flint.render.spirv import (
     AaaSpirvModule,
+    CAPABILITY_GROUP_NON_UNIFORM_ARITHMETIC,
     DECORATION_BINDING,
     DECORATION_BLOCK,
+    DECORATION_BUILT_IN,
     DECORATION_DESCRIPTOR_SET,
     DECORATION_OFFSET,
     DIM_2D,
@@ -36,6 +38,7 @@ from flint.render.spirv import (
     GLSL_POW,
     GLSL_SIN,
     GLSL_SQRT,
+    GROUP_OP_REDUCE,
     MODE_LOCAL_SIZE,
     MODE_ORIGIN_UPPER_LEFT,
     MODEL_FRAGMENT,
@@ -68,12 +71,14 @@ from flint.render.spirv import (
     OP_F_ORD_GREATER_THAN_EQUAL,
     OP_F_ORD_LESS_THAN,
     OP_F_SUB,
+    OP_GROUP_NON_UNIFORM_F_ADD,
     OP_I_ADD,
     OP_I_EQUAL,
     OP_I_MUL,
     OP_I_NOT_EQUAL,
     OP_I_SUB,
     OP_IMAGE_SAMPLE_IMPLICIT_LOD,
+    OP_IMAGE_WRITE,
     OP_LABEL,
     OP_LOAD,
     OP_LOGICAL_AND,
@@ -114,12 +119,14 @@ from flint.render.spirv import (
 from flint.render.spirv_validate import validate_spirv_module
 
 comptime _STORAGE_UNIFORM: UInt32 = 2
+comptime _OP_TYPE_MATRIX: UInt32 = 24
 comptime _OP_VECTOR_SHUFFLE: UInt32 = 79
 comptime _OP_SAMPLED_IMAGE: UInt32 = 86
 comptime _OP_S_NEGATE: UInt32 = 126
 comptime _OP_S_DIV: UInt32 = 135
 comptime _OP_S_REM: UInt32 = 140
 comptime _OP_VECTOR_TIMES_SCALAR: UInt32 = 142
+comptime _OP_MATRIX_TIMES_VECTOR: UInt32 = 145
 comptime _OP_DOT: UInt32 = 148
 comptime _OP_U_GREATER_THAN: UInt32 = 172
 comptime _OP_S_GREATER_THAN: UInt32 = 173
@@ -130,6 +137,12 @@ comptime _OP_S_LESS_THAN_EQUAL: UInt32 = 179
 comptime _OP_F_ORD_EQUAL: UInt32 = 180
 comptime _OP_F_ORD_NOT_EQUAL: UInt32 = 182
 comptime _OP_F_ORD_LESS_THAN_EQUAL: UInt32 = 188
+comptime _OP_SWITCH: UInt32 = 251
+comptime _CAPABILITY_GROUP_NON_UNIFORM: UInt32 = 61
+comptime _DECORATION_NON_READABLE: UInt32 = 25
+comptime _IMAGE_FORMAT_RGBA8: UInt32 = 4
+comptime _BUILT_IN_SUBGROUP_SIZE: UInt32 = 36
+comptime _BUILT_IN_SUBGROUP_LOCAL_INVOCATION_ID: UInt32 = 41
 comptime _GLSL_CEIL: UInt32 = 9
 comptime _GLSL_F_MIN: UInt32 = 37
 comptime _GLSL_F_MAX: UInt32 = 40
@@ -157,6 +170,8 @@ struct MojoShaderBundleReport(Copyable, Movable):
     var spirv_uniform_bytes: Int
     var spirv_has_image_sampler: Bool
     var spirv_has_workgroup_mem: Bool
+    var spirv_has_subgroups: Bool
+    var spirv_has_storage_texture: Bool
     var spirv_full_body: Bool
     var spirv_body_ops: Int
     var spirv_glsl_ext_ops: Int
@@ -178,6 +193,8 @@ struct MojoShaderBundleReport(Copyable, Movable):
         self.spirv_uniform_bytes = 0
         self.spirv_has_image_sampler = False
         self.spirv_has_workgroup_mem = False
+        self.spirv_has_subgroups = False
+        self.spirv_has_storage_texture = False
         self.spirv_full_body = False
         self.spirv_body_ops = 0
         self.spirv_glsl_ext_ops = 0
@@ -199,6 +216,8 @@ struct MojoShaderBundleReport(Copyable, Movable):
         self.spirv_uniform_bytes = copy.spirv_uniform_bytes
         self.spirv_has_image_sampler = copy.spirv_has_image_sampler
         self.spirv_has_workgroup_mem = copy.spirv_has_workgroup_mem
+        self.spirv_has_subgroups = copy.spirv_has_subgroups
+        self.spirv_has_storage_texture = copy.spirv_has_storage_texture
         self.spirv_full_body = copy.spirv_full_body
         self.spirv_body_ops = copy.spirv_body_ops
         self.spirv_glsl_ext_ops = copy.spirv_glsl_ext_ops
@@ -861,12 +880,15 @@ comptime _TY_UVEC3: Int = 9
 comptime _TY_UVEC4: Int = 10
 comptime _TY_STRUCT_OUT: Int = 11
 comptime _TY_STRUCT_IN: Int = 12
+comptime _TY_MAT3: Int = 13
+comptime _TY_MAT4: Int = 14
 
 comptime _GLOB_UBO: Int = 1
 comptime _GLOB_STORAGE: Int = 2
 comptime _GLOB_TEX2D: Int = 3
 comptime _GLOB_SAMPLER: Int = 4
 comptime _GLOB_WORKGROUP: Int = 5
+comptime _GLOB_STORAGE_TEX2D: Int = 6
 
 
 struct _WToken(Copyable, Movable):
@@ -992,6 +1014,7 @@ struct _WgslParam(Copyable, Movable):
     var ty: Int
     var builtin_name: String
     var location: Int
+    var is_ptr_param: Bool
 
     def __init__(
         out self,
@@ -1000,12 +1023,14 @@ struct _WgslParam(Copyable, Movable):
         ty: Int,
         builtin_name: String = "",
         location: Int = -1,
+        is_ptr_param: Bool = False,
     ):
         self.name = name
         self.ty_str = ty_str
         self.ty = ty
         self.builtin_name = builtin_name
         self.location = location
+        self.is_ptr_param = is_ptr_param
 
     def __init__(out self, *, copy: Self):
         self.name = copy.name
@@ -1013,6 +1038,7 @@ struct _WgslParam(Copyable, Movable):
         self.ty = copy.ty
         self.builtin_name = copy.builtin_name
         self.location = copy.location
+        self.is_ptr_param = copy.is_ptr_param
 
 
 struct _WgslFunc(Copyable, Movable):
@@ -1319,7 +1345,29 @@ def _wgsl_type_from_str(s: String) -> Int:
         return _TY_UVEC3
     if s == "vec4<u32>" or s == "vec4<i32>" or s == "vec4u" or s == "vec4i":
         return _TY_UVEC4
+    if s == "mat3x3<f32>" or s == "mat3x3<f16>" or s == "mat3x3f" or s == "mat3x3":
+        return _TY_MAT3
+    if s == "mat4x4<f32>" or s == "mat4x4<f16>" or s == "mat4x4f" or s == "mat4x4":
+        return _TY_MAT4
     return _TY_F32
+
+
+def _extract_ptr_pointee_ty(ty_str: String) -> Int:
+    var comma_i = ty_str.find(",").or_else(-1)
+    if comma_i < 0:
+        return _TY_F32
+    var raw = ty_str.as_bytes()
+    var n = len(raw)
+    var lo = comma_i + 1
+    var hi = n
+    if hi > lo and raw[hi - 1] == UInt8(62):  # '>'
+        hi -= 1
+    var buf = List[UInt8](capacity=max(0, hi - lo))
+    for i in range(lo, hi):
+        if raw[i] != UInt8(32) and raw[i] != UInt8(9):
+            buf.append(raw[i])
+    var inner = String(unsafe_from_utf8=buf)
+    return _wgsl_type_from_str(inner)
 
 
 def _wgsl_type_size_align(ty_str: String) -> Tuple[Int, Int]:
@@ -1551,6 +1599,8 @@ def _parse_wgsl_module(toks: List[_WToken]) -> _WgslModule:
                 elif space == "workgroup":
                     gkind = _GLOB_WORKGROUP
                     gelem = _extract_array_elem_ty(gty_str)
+                elif "texture_storage_2d" in gty_str:
+                    gkind = _GLOB_STORAGE_TEX2D
                 elif "texture_2d" in gty_str:
                     gkind = _GLOB_TEX2D
                 elif gty_str == "sampler":
@@ -1617,13 +1667,20 @@ def _parse_wgsl_module(toks: List[_WToken]) -> _WgslModule:
                             if p < n and toks[p].kind == _TK_COLON:
                                 p += 1
                                 pty_str = _parse_wgsl_type_str(toks, p)
+                            var is_ptr_p = "ptr<" in pty_str
+                            var p_ty = (
+                                _extract_ptr_pointee_ty(pty_str)
+                                if is_ptr_p
+                                else _wgsl_type_from_str(pty_str)
+                            )
                             fn_info.params.append(
                                 _WgslParam(
                                     pname,
                                     pty_str,
-                                    _wgsl_type_from_str(pty_str),
+                                    p_ty,
                                     p_builtin,
                                     p_loc,
+                                    is_ptr_p,
                                 )
                             )
                         if p < n and toks[p].kind == _TK_COMMA:
@@ -1713,6 +1770,10 @@ struct _SpvLowerCtx(Movable):
     var ptr_fn_vec3: UInt32
     var ptr_fn_vec4: UInt32
     var ptr_fn_bool: UInt32
+    var type_mat3: UInt32
+    var type_mat4: UInt32
+    var ptr_fn_mat3: UInt32
+    var ptr_fn_mat4: UInt32
     var const_false: UInt32
 
     var ptr_ubo_vec4: UInt32
@@ -1727,6 +1788,15 @@ struct _SpvLowerCtx(Movable):
     var type_sampler: UInt32
     var img_var: UInt32
     var samp_var: UInt32
+
+    var has_stex: Bool
+    var stex_img_types: List[UInt32]
+    var stex_vars: List[UInt32]
+    var stex_names: List[String]
+
+    var has_subgroups: Bool
+    var sg_inv_var: UInt32
+    var sg_size_var: UInt32
 
     var has_wg: Bool
     var wg_ptr_elem: UInt32
@@ -1772,6 +1842,10 @@ struct _SpvLowerCtx(Movable):
         self.ptr_fn_vec3 = 0
         self.ptr_fn_vec4 = 0
         self.ptr_fn_bool = 0
+        self.type_mat3 = 0
+        self.type_mat4 = 0
+        self.ptr_fn_mat3 = 0
+        self.ptr_fn_mat4 = 0
         self.const_false = 0
         self.ptr_ubo_vec4 = 0
         self.n_vec4 = 0
@@ -1784,6 +1858,13 @@ struct _SpvLowerCtx(Movable):
         self.type_sampler = 0
         self.img_var = 0
         self.samp_var = 0
+        self.has_stex = False
+        self.stex_img_types = List[UInt32]()
+        self.stex_vars = List[UInt32]()
+        self.stex_names = List[String]()
+        self.has_subgroups = False
+        self.sg_inv_var = 0
+        self.sg_size_var = 0
         self.has_wg = False
         self.wg_ptr_elem = 0
         self.wg_var = 0
@@ -1816,6 +1897,24 @@ struct _SpvLowerCtx(Movable):
         self.glsl_ext_ops = 0
         self.cfg_blocks = 1
 
+    def ensure_capability(mut self, cap: UInt32):
+        for c in self.m.capabilities:
+            if c == cap:
+                return
+        self.m.capabilities.append(cap)
+
+    def ensure_mat3_type(mut self) -> UInt32:
+        if self.type_mat3 == 0:
+            self.type_mat3 = self.m.fresh()
+            emit(self.m.globals, _OP_TYPE_MATRIX, self.type_mat3, self.m.type_vec3, 3)
+        return self.type_mat3
+
+    def ensure_mat4_type(mut self) -> UInt32:
+        if self.type_mat4 == 0:
+            self.type_mat4 = self.m.fresh()
+            emit(self.m.globals, _OP_TYPE_MATRIX, self.type_mat4, self.m.type_vec4, 4)
+        return self.type_mat4
+
     def spv_type_id(self, ty: Int) -> UInt32:
         if ty == _TY_F32:
             return self.m.type_float
@@ -1835,6 +1934,10 @@ struct _SpvLowerCtx(Movable):
             return self.m.type_uvec3
         if ty == _TY_UVEC4:
             return self.m.type_uvec4
+        if ty == _TY_MAT3 and self.type_mat3 != 0:
+            return self.type_mat3
+        if ty == _TY_MAT4 and self.type_mat4 != 0:
+            return self.type_mat4
         return self.m.type_float
 
     def bool_const(mut self, val: Bool) -> UInt32:
@@ -1870,6 +1973,18 @@ struct _SpvLowerCtx(Movable):
                 self.ptr_fn_bool = self.m.fresh()
                 emit(self.m.globals, OP_TYPE_POINTER, self.ptr_fn_bool, STORAGE_FUNCTION, self.m.type_bool)
             return self.ptr_fn_bool
+        if ty == _TY_MAT3:
+            if self.ptr_fn_mat3 == 0:
+                var mt = self.ensure_mat3_type()
+                self.ptr_fn_mat3 = self.m.fresh()
+                emit(self.m.globals, OP_TYPE_POINTER, self.ptr_fn_mat3, STORAGE_FUNCTION, mt)
+            return self.ptr_fn_mat3
+        if ty == _TY_MAT4:
+            if self.ptr_fn_mat4 == 0:
+                var mt = self.ensure_mat4_type()
+                self.ptr_fn_mat4 = self.m.fresh()
+                emit(self.m.globals, OP_TYPE_POINTER, self.ptr_fn_mat4, STORAGE_FUNCTION, mt)
+            return self.ptr_fn_mat4
         return self.m.pointer_function_float
 
     def default_val(mut self, ty: Int) -> _SVal:
@@ -1882,12 +1997,32 @@ struct _SpvLowerCtx(Movable):
         if ty == _TY_BOOL:
             return _SVal(self.bool_const(False), _TY_BOOL)
         var zf = self.m.float(0.0)
+        var of = self.m.float(1.0)
         if ty == _TY_VEC2:
             return _SVal(self.m.vec2(zf, zf), _TY_VEC2)
         if ty == _TY_VEC3:
             return _SVal(self.m.vec3(zf, zf, zf), _TY_VEC3)
         if ty == _TY_VEC4:
-            return _SVal(self.m.vec4(zf, zf, zf, self.m.float(1.0)), _TY_VEC4)
+            return _SVal(self.m.vec4(zf, zf, zf, of), _TY_VEC4)
+        if ty == _TY_MAT3:
+            var mt = self.ensure_mat3_type()
+            var c0 = self.m.vec3(of, zf, zf)
+            var c1 = self.m.vec3(zf, of, zf)
+            var c2 = self.m.vec3(zf, zf, of)
+            var id = self.m.fresh()
+            emit(self.m.code, OP_COMPOSITE_CONSTRUCT, mt, id, c0, c1, c2)
+            self.body_ops += 1
+            return _SVal(id, _TY_MAT3)
+        if ty == _TY_MAT4:
+            var mt = self.ensure_mat4_type()
+            var c0 = self.m.vec4(of, zf, zf, zf)
+            var c1 = self.m.vec4(zf, of, zf, zf)
+            var c2 = self.m.vec4(zf, zf, of, zf)
+            var c3 = self.m.vec4(zf, zf, zf, of)
+            var id = self.m.fresh()
+            emit(self.m.code, OP_COMPOSITE_CONSTRUCT, mt, id, c0, c1, c2, c3)
+            self.body_ops += 1
+            return _SVal(id, _TY_MAT4)
         var zu = self.m.uint(0)
         if ty == _TY_UVEC2:
             return _SVal(self.m.uvec2(zu, zu), _TY_UVEC2)
@@ -1901,7 +2036,17 @@ struct _SpvLowerCtx(Movable):
 
     def alloc_local(mut self, ty: Int, init: _SVal) -> UInt32:
         var eff_ty = ty
-        if eff_ty != _TY_F32 and eff_ty != _TY_VEC2 and eff_ty != _TY_VEC3 and eff_ty != _TY_VEC4 and eff_ty != _TY_I32 and eff_ty != _TY_U32 and eff_ty != _TY_BOOL:
+        if (
+            eff_ty != _TY_F32
+            and eff_ty != _TY_VEC2
+            and eff_ty != _TY_VEC3
+            and eff_ty != _TY_VEC4
+            and eff_ty != _TY_I32
+            and eff_ty != _TY_U32
+            and eff_ty != _TY_BOOL
+            and eff_ty != _TY_MAT3
+            and eff_ty != _TY_MAT4
+        ):
             eff_ty = _TY_F32
         var ptr_t = self.fn_ptr_type(eff_ty)
         var ptr_id = self.m.fresh()
@@ -2025,6 +2170,33 @@ struct _SpvLowerCtx(Movable):
                 if dst_n == 3:
                     return _SVal(self.m.vec3(comps[0], comps[1], comps[2]), _TY_VEC3)
                 return _SVal(self.m.vec4(comps[0], comps[1], comps[2], comps[3]), _TY_VEC4)
+        if _is_vec_uint_ty(target_ty):
+            var dst_n = _vec_arity(target_ty)
+            var comps = List[UInt32](capacity=dst_n)
+            if _is_vec_uint_ty(val.ty):
+                var src_n = _vec_arity(val.ty)
+                for ci in range(dst_n):
+                    comps.append(self.m.extract_u(val.id, ci) if ci < src_n else self.m.uint(0))
+            elif _is_vec_float_ty(val.ty):
+                var src_n = _vec_arity(val.ty)
+                for ci in range(dst_n):
+                    if ci < src_n:
+                        var fc = self.m.extract_f(val.id, ci)
+                        comps.append(self.m.unary(OP_CONVERT_F_TO_U, self.m.type_uint, fc))
+                    else:
+                        comps.append(self.m.uint(0))
+            else:
+                var su = self.coerce(val, _TY_U32)
+                for _ in range(dst_n):
+                    comps.append(su.id)
+            self.body_ops += 1
+            if dst_n == 2:
+                return _SVal(self.m.uvec2(comps[0], comps[1]), _TY_UVEC2)
+            if dst_n == 3:
+                var id = self.m.fresh()
+                emit(self.m.code, OP_COMPOSITE_CONSTRUCT, self.m.type_uvec3, id, comps[0], comps[1], comps[2])
+                return _SVal(id, _TY_UVEC3)
+            return _SVal(self.m.uvec4(comps[0], comps[1], comps[2], comps[3]), _TY_UVEC4)
         return self.default_val(target_ty)
 
     def emit_ext1(mut self, glsl_op: UInt32, a: _SVal) -> _SVal:
@@ -2118,6 +2290,45 @@ struct _SpvLowerCtx(Movable):
         var comp = (off_bytes % 16) // 4
         if comp < 0 or comp > 3:
             comp = 0
+
+        if fty == _TY_MAT4:
+            var mt = self.ensure_mat4_type()
+            var cols = List[UInt32](capacity=4)
+            for ci in range(4):
+                var cblk = blk + ci
+                if cblk >= self.n_vec4:
+                    cblk = self.n_vec4 - 1
+                var cptr = self.m.fresh()
+                emit(self.m.code, OP_ACCESS_CHAIN, self.ptr_ubo_vec4, cptr, ubo_id, self.m.uint(UInt32(cblk)))
+                var cv = self.m.fresh()
+                emit(self.m.code, OP_LOAD, self.m.type_vec4, cv, cptr)
+                cols.append(cv)
+            var mid = self.m.fresh()
+            emit(self.m.code, OP_COMPOSITE_CONSTRUCT, mt, mid, cols[0], cols[1], cols[2], cols[3])
+            self.body_ops += 9
+            return _SVal(mid, _TY_MAT4)
+
+        if fty == _TY_MAT3:
+            var mt = self.ensure_mat3_type()
+            var cols = List[UInt32](capacity=3)
+            var xyz = List[Int]()
+            xyz.append(0)
+            xyz.append(1)
+            xyz.append(2)
+            for ci in range(3):
+                var cblk = blk + ci
+                if cblk >= self.n_vec4:
+                    cblk = self.n_vec4 - 1
+                var cptr = self.m.fresh()
+                emit(self.m.code, OP_ACCESS_CHAIN, self.ptr_ubo_vec4, cptr, ubo_id, self.m.uint(UInt32(cblk)))
+                var cv4 = self.m.fresh()
+                emit(self.m.code, OP_LOAD, self.m.type_vec4, cv4, cptr)
+                var cv3 = self.emit_vector_shuffle(_SVal(cv4, _TY_VEC4), xyz)
+                cols.append(cv3.id)
+            var mid = self.m.fresh()
+            emit(self.m.code, OP_COMPOSITE_CONSTRUCT, mt, mid, cols[0], cols[1], cols[2])
+            self.body_ops += 7
+            return _SVal(mid, _TY_MAT3)
 
         var ptr = self.m.fresh()
         emit(self.m.code, OP_ACCESS_CHAIN, self.ptr_ubo_vec4, ptr, ubo_id, self.m.uint(UInt32(blk)))
@@ -2282,6 +2493,16 @@ struct _SpvLowerCtx(Movable):
             return _SVal(self.m.binary(_OP_S_GREATER_THAN_EQUAL if is_signed else OP_U_GREATER_THAN_EQUAL, self.m.type_bool, a.id, b.id), _TY_BOOL)
 
         # Arithmetic: +, -, *, /, %
+        if op == "*" and lhs.ty == _TY_MAT4:
+            var rv4 = self.coerce(rhs, _TY_VEC4)
+            var res = self.m.binary(_OP_MATRIX_TIMES_VECTOR, self.m.type_vec4, lhs.id, rv4.id)
+            self.body_ops += 1
+            return _SVal(res, _TY_VEC4)
+        if op == "*" and lhs.ty == _TY_MAT3:
+            var rv3 = self.coerce(rhs, _TY_VEC3)
+            var res = self.m.binary(_OP_MATRIX_TIMES_VECTOR, self.m.type_vec3, lhs.id, rv3.id)
+            self.body_ops += 1
+            return _SVal(res, _TY_VEC3)
         if _is_vec_float_ty(lhs.ty) and rhs.ty == _TY_F32 and op == "*":
             self.body_ops += 1
             return _SVal(
@@ -2383,14 +2604,40 @@ struct _SpvLowerCtx(Movable):
             return _SVal(self.m.vec3(comps[0], comps[1], comps[2]), _TY_VEC3)
         return _SVal(self.m.vec4(comps[0], comps[1], comps[2], comps[3]), _TY_VEC4)
 
+    def eval_mat_ctor(mut self, target_ty: Int, args: List[_SVal]) -> _SVal:
+        var dim = 4 if target_ty == _TY_MAT4 else 3
+        var col_ty = _TY_VEC4 if dim == 4 else _TY_VEC3
+        var mat_spv_t = self.ensure_mat4_type() if dim == 4 else self.ensure_mat3_type()
+        var cols = List[UInt32](capacity=dim)
+        if len(args) == dim:
+            for ci in range(dim):
+                cols.append(self.coerce(args[ci], col_ty).id)
+        elif len(args) == dim * dim:
+            for ci in range(dim):
+                var cargs = List[_SVal](capacity=dim)
+                for ri in range(dim):
+                    cargs.append(args[ci * dim + ri].copy())
+                cols.append(self.eval_vec_ctor(col_ty, cargs).id)
+        else:
+            return self.default_val(target_ty)
+        var mid = self.m.fresh()
+        if dim == 4:
+            emit(self.m.code, OP_COMPOSITE_CONSTRUCT, mat_spv_t, mid, cols[0], cols[1], cols[2], cols[3])
+        else:
+            emit(self.m.code, OP_COMPOSITE_CONSTRUCT, mat_spv_t, mid, cols[0], cols[1], cols[2])
+        self.body_ops += 1
+        return _SVal(mid, target_ty)
+
     def eval_call(
         mut self,
         toks: List[_WToken],
         mod: _WgslModule,
         callee: String,
         args: List[_SVal],
+        arg_ptr_ids: List[UInt32] = List[UInt32](),
+        arg_ident_names: List[String] = List[String](),
     ) -> _SVal:
-        # Scalar & vector constructors
+        # Scalar, vector & matrix constructors
         if callee == "f32" or callee == "f16":
             return self.coerce(args[0], _TY_F32) if len(args) >= 1 else self.default_val(_TY_F32)
         if callee == "i32":
@@ -2411,6 +2658,10 @@ struct _SpvLowerCtx(Movable):
             return self.eval_vec_ctor(_TY_UVEC3, args)
         if callee == "vec4<u32>" or callee == "vec4<i32>" or callee == "vec4u" or callee == "vec4i":
             return self.eval_vec_ctor(_TY_UVEC4, args)
+        if callee == "mat3x3<f32>" or callee == "mat3x3<f16>" or callee == "mat3x3f" or callee == "mat3x3":
+            return self.eval_mat_ctor(_TY_MAT3, args)
+        if callee == "mat4x4<f32>" or callee == "mat4x4<f16>" or callee == "mat4x4f" or callee == "mat4x4":
+            return self.eval_mat_ctor(_TY_MAT4, args)
 
         # GLSL.std.450 unary math
         if callee == "sin" and len(args) >= 1:
@@ -2500,7 +2751,7 @@ struct _SpvLowerCtx(Movable):
             self.body_ops += 1
             return _SVal(self.m.fmul(a.id, b.id), _TY_F32)
 
-        # Texture sampling
+        # Texture sampling & storage texture write
         if callee == "textureSample" and len(args) >= 3:
             var uv = self.coerce(args[2], _TY_VEC2)
             if self.has_tex:
@@ -2510,6 +2761,45 @@ struct _SpvLowerCtx(Movable):
                 self.body_ops += 4
                 return _SVal(texel, _TY_VEC4)
             return self.coerce(uv, _TY_VEC4)
+
+        if callee == "textureStore" and len(args) >= 3:
+            var coord_v = self.coerce(args[1], _TY_UVEC2)
+            var texel_v = self.coerce(args[2], _TY_VEC4)
+            if len(self.stex_vars) > 0:
+                var stex_idx = 0
+                if len(arg_ident_names) >= 1 and arg_ident_names[0].byte_length() > 0:
+                    for si in range(len(self.stex_names)):
+                        if self.stex_names[si] == arg_ident_names[0]:
+                            stex_idx = si
+                            break
+                var img_val = self.m.fresh()
+                emit(self.m.code, OP_LOAD, self.stex_img_types[stex_idx], img_val, self.stex_vars[stex_idx])
+                emit(self.m.code, OP_IMAGE_WRITE, img_val, coord_v.id, texel_v.id)
+                self.has_stex = True
+                self.body_ops += 2
+            return self.default_val(_TY_F32)
+
+        # Hardware Subgroups (`subgroupAdd` -> OpGroupNonUniformFAdd)
+        if callee == "subgroupAdd" and len(args) >= 1:
+            self.ensure_capability(_CAPABILITY_GROUP_NON_UNIFORM)
+            self.ensure_capability(CAPABILITY_GROUP_NON_UNIFORM_ARITHMETIC)
+            var v = args[0].copy()
+            if v.ty != _TY_F32 and not _is_vec_float_ty(v.ty):
+                v = self.coerce(v, _TY_F32)
+            var s_subgroup = self.m.uint(3)
+            var res = self.m.fresh()
+            emit(
+                self.m.code,
+                OP_GROUP_NON_UNIFORM_F_ADD,
+                self.spv_type_id(v.ty),
+                res,
+                s_subgroup,
+                GROUP_OP_REDUCE,
+                v.id,
+            )
+            self.has_subgroups = True
+            self.body_ops += 1
+            return _SVal(res, v.ty)
 
         # Workgroup barrier
         if callee == "workgroupBarrier":
@@ -2533,7 +2823,7 @@ struct _SpvLowerCtx(Movable):
         if self.inline_depth < 4:
             for fi in range(len(mod.funcs)):
                 if mod.funcs[fi].name == callee and mod.funcs[fi].stage.byte_length() == 0:
-                    return self.inline_helper_call(toks, mod, fi, args)
+                    return self.inline_helper_call(toks, mod, fi, args, arg_ptr_ids)
 
         return self.default_val(_TY_F32)
 
@@ -2543,6 +2833,7 @@ struct _SpvLowerCtx(Movable):
         mod: _WgslModule,
         fn_idx: Int,
         args: List[_SVal],
+        arg_ptr_ids: List[UInt32] = List[UInt32](),
     ) -> _SVal:
         var saved_env = len(self.var_names)
         var prev_in_helper = self.in_helper_inline
@@ -2566,8 +2857,17 @@ struct _SpvLowerCtx(Movable):
         var n_params = len(mod.funcs[fn_idx].params)
         for pi in range(n_params):
             var pty = mod.funcs[fn_idx].params[pi].ty
-            var aval = self.coerce(args[pi], pty) if pi < len(args) else self.default_val(pty)
-            self.bind_val(mod.funcs[fn_idx].params[pi].name, aval)
+            var pname = mod.funcs[fn_idx].params[pi].name
+            if mod.funcs[fn_idx].params[pi].is_ptr_param:
+                if pi < len(arg_ptr_ids) and arg_ptr_ids[pi] != 0:
+                    self.bind_ptr(pname, arg_ptr_ids[pi], pty)
+                else:
+                    var aval = self.coerce(args[pi], pty) if pi < len(args) else self.default_val(pty)
+                    var tmp_ptr = self.alloc_local(pty, aval)
+                    self.bind_ptr(pname, tmp_ptr, pty)
+            else:
+                var aval = self.coerce(args[pi], pty) if pi < len(args) else self.default_val(pty)
+                self.bind_val(pname, aval)
 
         self.lower_stmts(toks, mod, mod.funcs[fn_idx].body_start, mod.funcs[fn_idx].body_end)
 
@@ -2699,7 +2999,7 @@ struct _SpvLowerCtx(Movable):
             var v = self.coerce(self.eval_unary(toks, mod, p, end), _TY_BOOL)
             self.body_ops += 1
             return _SVal(self.m.logical_not(v.id), _TY_BOOL)
-        if p < end and toks[p].kind == _TK_OP and toks[p].text == "&":
+        if p < end and toks[p].kind == _TK_OP and (toks[p].text == "&" or toks[p].text == "*"):
             p += 1
             return self.eval_unary(toks, mod, p, end)
         return self.eval_postfix(toks, mod, p, end)
@@ -2714,9 +3014,32 @@ struct _SpvLowerCtx(Movable):
                 var mem = toks[p].text
                 p += 1
                 if val.ty == _TY_STRUCT_IN:
+                    if self.stage == "vertex":
+                        var vidx_f = self.m.float_from_uint(self.m.vertex_index())
+                        var zf = self.m.float(0.0)
+                        var of = self.m.float(1.0)
+                        self.body_ops += 1
+                        if mem == "uv":
+                            val = _SVal(self.m.vec2(vidx_f, zf), _TY_VEC2)
+                        elif mem == "normal":
+                            val = _SVal(self.m.vec3(zf, of, zf), _TY_VEC3)
+                        else:
+                            val = _SVal(self.m.vec3(vidx_f, zf, zf), _TY_VEC3)
+                        continue
                     if mem == "pos" or mem == "position":
                         self.body_ops += 1
                         val = _SVal(self.m.frag_coord(), _TY_VEC4)
+                    elif mem == "world_pos" or mem == "world_norm" or mem == "normal":
+                        var fc = self.m.frag_coord()
+                        self.body_ops += 1
+                        val = _SVal(
+                            self.m.vec3(
+                                self.m.extract_f(fc, 0),
+                                self.m.extract_f(fc, 1),
+                                self.m.float(1.0),
+                            ),
+                            _TY_VEC3,
+                        )
                     elif self.in_uv_var != 0:
                         var id = self.m.fresh()
                         emit(self.m.code, OP_LOAD, self.m.type_vec2, id, self.in_uv_var)
@@ -2805,9 +3128,9 @@ struct _SpvLowerCtx(Movable):
                 p += 1
                 return _SVal(self.bool_const(False), _TY_BOOL)
 
-            # Vector constructor with generic type args: vec2<f32>(...), vec3<f32>(...), vec4<f32>(...)
+            # Vector / matrix constructor with generic type args: vec2<f32>(...), mat4x4<f32>(...)
             if (
-                (name == "vec2" or name == "vec3" or name == "vec4")
+                (name == "vec2" or name == "vec3" or name == "vec4" or name == "mat3x3" or name == "mat4x4")
                 and p + 1 < end
                 and toks[p + 1].kind == _TK_OP
                 and toks[p + 1].text == "<"
@@ -2831,15 +3154,33 @@ struct _SpvLowerCtx(Movable):
             if p < end and toks[p].kind == _TK_LPAREN:
                 p += 1
                 var args = List[_SVal]()
+                var arg_ptrs = List[UInt32]()
+                var arg_names = List[String]()
                 while p < end and toks[p].kind != _TK_RPAREN:
+                    var ptr_id: UInt32 = 0
+                    var aname = String("")
+                    if (
+                        toks[p].kind == _TK_OP
+                        and toks[p].text == "&"
+                        and p + 1 < end
+                        and toks[p + 1].kind == _TK_IDENT
+                    ):
+                        aname = toks[p + 1].text
+                        var vi = self.lookup_var(aname)
+                        if vi >= 0 and self.var_is_ptr[vi]:
+                            ptr_id = self.var_ids[vi]
+                    elif toks[p].kind == _TK_IDENT:
+                        aname = toks[p].text
                     args.append(self.eval_expr(toks, mod, p, end))
+                    arg_ptrs.append(ptr_id)
+                    arg_names.append(aname)
                     if p < end and toks[p].kind == _TK_COMMA:
                         p += 1
                     else:
                         break
                 if p < end and toks[p].kind == _TK_RPAREN:
                     p += 1
-                return self.eval_call(toks, mod, name, args)
+                return self.eval_call(toks, mod, name, args, arg_ptrs, arg_names)
 
             # Global Uniform field access: u.time, sim.dt, etc.
             if p + 1 < end and toks[p].kind == _TK_DOT and toks[p + 1].kind == _TK_IDENT:
@@ -2951,6 +3292,15 @@ struct _SpvLowerCtx(Movable):
                 var cval = self.coerce(init_val, eff_ty)
                 self.bind_val(vname, cval)
             return
+
+        # Pointer dereference assignment (`*p = expr`, `*p += expr`, etc.)
+        if (
+            toks[p].kind == _TK_OP
+            and toks[p].text == "*"
+            and p + 1 < end
+            and toks[p + 1].kind == _TK_IDENT
+        ):
+            p += 1
 
         if toks[p].kind != _TK_IDENT:
             _ = self.eval_expr(toks, mod, p, end)
@@ -3367,6 +3717,113 @@ struct _SpvLowerCtx(Movable):
         self.cfg_blocks += 1
         self.cur_terminated = False
 
+    def lower_switch_stmt(mut self, toks: List[_WToken], mod: _WgslModule, mut p: Int, end: Int):
+        # Caller sits at `switch`
+        p += 1
+        var sel_val: _SVal
+        if p < end and toks[p].kind == _TK_LPAREN:
+            var cp = p + 1
+            var close_p = cp
+            var pd = 1
+            while close_p < end and pd > 0:
+                if toks[close_p].kind == _TK_LPAREN:
+                    pd += 1
+                elif toks[close_p].kind == _TK_RPAREN:
+                    pd -= 1
+                    if pd == 0:
+                        break
+                close_p += 1
+            sel_val = self.coerce(self.eval_expr(toks, mod, cp, close_p), _TY_U32)
+            p = close_p + 1
+        else:
+            var bp = p
+            while bp < end and toks[bp].kind != _TK_LBRACE:
+                bp += 1
+            sel_val = self.coerce(self.eval_expr(toks, mod, p, bp), _TY_U32)
+            p = bp
+
+        if p >= end or toks[p].kind != _TK_LBRACE:
+            return
+        var sw_end = _find_matching_brace(toks, p)
+
+        # Collect clauses: each clause has label, body [start, end), is_default, and case literals
+        var clause_lbls = List[UInt32]()
+        var clause_starts = List[Int]()
+        var clause_ends = List[Int]()
+        var case_lits = List[UInt32]()
+        var case_targets = List[UInt32]()
+        var merge_lbl = self.m.fresh()
+        var default_lbl = merge_lbl
+
+        var scan = p + 1
+        while scan < sw_end:
+            if toks[scan].kind == _TK_IDENT and (toks[scan].text == "case" or toks[scan].text == "default"):
+                var is_def = toks[scan].text == "default"
+                scan += 1
+                var c_lits = List[UInt32]()
+                if not is_def:
+                    while scan < sw_end and toks[scan].kind != _TK_LBRACE and toks[scan].kind != _TK_COLON:
+                        if toks[scan].kind == _TK_IDENT and toks[scan].text == "default":
+                            is_def = True
+                        elif toks[scan].kind == _TK_INT:
+                            c_lits.append(_parse_uint_str(toks[scan].text))
+                        elif toks[scan].kind == _TK_OP and toks[scan].text == "-" and scan + 1 < sw_end and toks[scan + 1].kind == _TK_INT:
+                            scan += 1
+                            c_lits.append(UInt32(-_parse_int_str(toks[scan].text)))
+                        scan += 1
+                if scan < sw_end and toks[scan].kind == _TK_COLON:
+                    scan += 1
+                if scan < sw_end and toks[scan].kind == _TK_LBRACE:
+                    var cb = _find_matching_brace(toks, scan)
+                    var clbl = self.m.fresh()
+                    clause_lbls.append(clbl)
+                    clause_starts.append(scan + 1)
+                    clause_ends.append(cb)
+                    if is_def:
+                        default_lbl = clbl
+                    for lit in c_lits:
+                        var dup = False
+                        for existing in case_lits:
+                            if existing == lit:
+                                dup = True
+                                break
+                        if not dup:
+                            case_lits.append(lit)
+                            case_targets.append(clbl)
+                    scan = cb + 1
+                    continue
+            scan += 1
+
+        # Emit OpSelectionMerge + OpSwitch
+        emit(self.m.code, OP_SELECTION_MERGE, merge_lbl, 0)
+        var n_pairs = len(case_lits)
+        self.m.code.append(_OP_SWITCH | (UInt32(3 + 2 * n_pairs) << 16))
+        self.m.code.append(sel_val.id)
+        self.m.code.append(default_lbl)
+        for ci in range(n_pairs):
+            self.m.code.append(case_lits[ci])
+            self.m.code.append(case_targets[ci])
+        self.body_ops += 1
+
+        self.loop_merge_stack.append(merge_lbl)
+        for ci in range(len(clause_lbls)):
+            emit(self.m.code, OP_LABEL, clause_lbls[ci])
+            self.cfg_blocks += 1
+            self.cur_terminated = False
+            self.control_depth += 1
+            var saved_env = len(self.var_names)
+            self.lower_stmts(toks, mod, clause_starts[ci], clause_ends[ci])
+            self.pop_env_to(saved_env)
+            self.control_depth -= 1
+            if not self.cur_terminated:
+                emit(self.m.code, OP_BRANCH, merge_lbl)
+        _ = self.loop_merge_stack.pop()
+
+        emit(self.m.code, OP_LABEL, merge_lbl)
+        self.cfg_blocks += 1
+        self.cur_terminated = False
+        p = sw_end + 1
+
     def lower_stmts(mut self, toks: List[_WToken], mod: _WgslModule, start: Int, end: Int):
         var p = start
         while p < end:
@@ -3392,6 +3849,9 @@ struct _SpvLowerCtx(Movable):
                     continue
                 if kw == "while":
                     self.lower_while_stmt(toks, mod, p, end)
+                    continue
+                if kw == "switch":
+                    self.lower_switch_stmt(toks, mod, p, end)
                     continue
                 if kw == "break":
                     var semi = self.find_stmt_semi(toks, p, end)
@@ -3464,6 +3924,36 @@ def _emit_uniform_struct_bindings_multi(
         vars.append(var_id)
 
     return (ptr_ubo_vec4, vars^, n_vec4)
+
+
+def _emit_storage_image_2d_binding(mut m: AaaSpirvModule, binding: Int) -> Tuple[UInt32, UInt32]:
+    """Emits a write-only `Rgba8` 2D storage image (`OpTypeImage(void, 2D, 0, 0, 0, 2, Rgba8=4)` + `NonReadable`)."""
+    var img_t = m.fresh()
+    emit(m.globals, OP_TYPE_IMAGE, img_t, m.type_void, DIM_2D, 0, 0, 0, 2, _IMAGE_FORMAT_RGBA8)
+    var ptr_t = m.fresh()
+    var var_id = m.fresh()
+    emit(m.globals, OP_TYPE_POINTER, ptr_t, STORAGE_UNIFORM_CONSTANT, img_t)
+    emit(m.globals, OP_VARIABLE, ptr_t, var_id, STORAGE_UNIFORM_CONSTANT)
+    emit(m.decorations, OP_DECORATE, var_id, DECORATION_DESCRIPTOR_SET, 0)
+    emit(m.decorations, OP_DECORATE, var_id, DECORATION_BINDING, UInt32(binding))
+    emit(m.decorations, OP_DECORATE, var_id, _DECORATION_NON_READABLE)
+    m.interface_vars.append(var_id)
+    return (img_t, var_id)
+
+
+def _spirv_has_opcode(words: List[UInt32], target_op: UInt32) -> Bool:
+    var n = len(words)
+    var pos = 5
+    while pos < n:
+        var hdr = words[pos]
+        var wc = Int(hdr >> 16)
+        var op = hdr & 0xFFFF
+        if wc < 1 or pos + wc > n:
+            break
+        if op == target_op:
+            return True
+        pos += wc
+    return False
 
 
 def compile_wgsl_body_to_spirv(
@@ -3540,18 +4030,32 @@ def compile_wgsl_body_to_spirv(
             ctx.ubo_vars = ubo[1].copy()
             ctx.n_vec4 = ubo[2]
             for b in range(1, n_bind):
-                var bid = ctx.m.buffer(b, set=0, readonly=False)
-                var s_name = String("")
-                var s_elem = _TY_F32
+                var is_stex = False
+                var stex_name = String("")
                 for gi in range(len(mod.globals)):
-                    if mod.globals[gi].kind == _GLOB_STORAGE and mod.globals[gi].binding == b:
-                        s_name = mod.globals[gi].name
-                        s_elem = mod.globals[gi].elem_ty
+                    if mod.globals[gi].kind == _GLOB_STORAGE_TEX2D and mod.globals[gi].binding == b:
+                        is_stex = True
+                        stex_name = mod.globals[gi].name
                         break
-                ctx.ssbo_vars.append(bid)
-                ctx.ssbo_bindings.append(b)
-                ctx.ssbo_elem_tys.append(s_elem)
-                ctx.ssbo_names.append(s_name)
+                if is_stex:
+                    var st_pair = _emit_storage_image_2d_binding(ctx.m, b)
+                    ctx.has_stex = True
+                    ctx.stex_img_types.append(st_pair[0])
+                    ctx.stex_vars.append(st_pair[1])
+                    ctx.stex_names.append(stex_name)
+                else:
+                    var bid = ctx.m.buffer(b, set=0, readonly=False)
+                    var s_name = String("")
+                    var s_elem = _TY_F32
+                    for gi in range(len(mod.globals)):
+                        if mod.globals[gi].kind == _GLOB_STORAGE and mod.globals[gi].binding == b:
+                            s_name = mod.globals[gi].name
+                            s_elem = mod.globals[gi].elem_ty
+                            break
+                    ctx.ssbo_vars.append(bid)
+                    ctx.ssbo_bindings.append(b)
+                    ctx.ssbo_elem_tys.append(s_elem)
+                    ctx.ssbo_names.append(s_name)
         if has_workgroup_mem:
             var wg = ctx.m.workgroup_array_f32(_WORKGROUP_TILE_LEN)
             ctx.has_wg = True
@@ -3561,6 +4065,10 @@ def compile_wgsl_body_to_spirv(
                 if mod.globals[gi].kind == _GLOB_WORKGROUP:
                     ctx.wg_name = mod.globals[gi].name
                     break
+
+    if "subgroupAdd(" in wgsl_src:
+        ctx.ensure_capability(_CAPABILITY_GROUP_NON_UNIFORM)
+        ctx.ensure_capability(CAPABILITY_GROUP_NON_UNIFORM_ARITHMETIC)
 
     # Evaluate module-level `const` bindings into env
     for ci in range(len(mod.consts)):
@@ -3592,6 +4100,30 @@ def compile_wgsl_body_to_spirv(
             emit(ctx.m.code, OP_LOAD, ctx.m.type_uvec3, v, ctx.m.workgroup_id_var)
             ctx.bind_val(prm.name, _SVal(v, _TY_UVEC3))
             ctx.body_ops += 1
+        elif prm.builtin_name == "subgroup_invocation_id":
+            ctx.ensure_capability(_CAPABILITY_GROUP_NON_UNIFORM)
+            var ptr_in_u = ctx.m.fresh()
+            ctx.sg_inv_var = ctx.m.fresh()
+            emit(ctx.m.globals, OP_TYPE_POINTER, ptr_in_u, STORAGE_INPUT, ctx.m.type_uint)
+            emit(ctx.m.globals, OP_VARIABLE, ptr_in_u, ctx.sg_inv_var, STORAGE_INPUT)
+            emit(ctx.m.decorations, OP_DECORATE, ctx.sg_inv_var, DECORATION_BUILT_IN, _BUILT_IN_SUBGROUP_LOCAL_INVOCATION_ID)
+            ctx.m.interface_vars.append(ctx.sg_inv_var)
+            var v = ctx.m.fresh()
+            emit(ctx.m.code, OP_LOAD, ctx.m.type_uint, v, ctx.sg_inv_var)
+            ctx.bind_val(prm.name, _SVal(v, _TY_U32))
+            ctx.body_ops += 1
+        elif prm.builtin_name == "subgroup_size":
+            ctx.ensure_capability(_CAPABILITY_GROUP_NON_UNIFORM)
+            var ptr_in_u = ctx.m.fresh()
+            ctx.sg_size_var = ctx.m.fresh()
+            emit(ctx.m.globals, OP_TYPE_POINTER, ptr_in_u, STORAGE_INPUT, ctx.m.type_uint)
+            emit(ctx.m.globals, OP_VARIABLE, ptr_in_u, ctx.sg_size_var, STORAGE_INPUT)
+            emit(ctx.m.decorations, OP_DECORATE, ctx.sg_size_var, DECORATION_BUILT_IN, _BUILT_IN_SUBGROUP_SIZE)
+            ctx.m.interface_vars.append(ctx.sg_size_var)
+            var v = ctx.m.fresh()
+            emit(ctx.m.code, OP_LOAD, ctx.m.type_uint, v, ctx.sg_size_var)
+            ctx.bind_val(prm.name, _SVal(v, _TY_U32))
+            ctx.body_ops += 1
         elif prm.builtin_name == "position" and stage == "fragment":
             ctx.bind_val(prm.name, _SVal(ctx.m.frag_coord(), _TY_VEC4))
             ctx.body_ops += 1
@@ -3606,7 +4138,7 @@ def compile_wgsl_body_to_spirv(
                 if mod.structs[si].name == prm.ty_str:
                     is_struct = True
                     break
-            if is_struct and stage == "fragment":
+            if is_struct and (stage == "fragment" or stage == "vertex"):
                 ctx.bind_val(prm.name, _SVal(0, _TY_STRUCT_IN))
             else:
                 ctx.bind_val(prm.name, ctx.default_val(prm.ty))
@@ -3726,6 +4258,10 @@ def verify_wgsl_spirv_cross_target_parity(
                 rep.spirv_has_image_sampler = True
             if stage_has_wg:
                 rep.spirv_has_workgroup_mem = True
+            if _spirv_has_opcode(words, OP_GROUP_NON_UNIFORM_F_ADD):
+                rep.spirv_has_subgroups = True
+            if _spirv_has_opcode(words, OP_IMAGE_WRITE):
+                rep.spirv_has_storage_texture = True
             if (
                 stage == "fragment"
                 or stage == "compute"
@@ -3795,6 +4331,10 @@ def format_bundle_parity_json(report: MojoShaderBundleReport) -> String:
         + _json_bool(report.spirv_has_image_sampler)
         + ', "spirv_has_workgroup_mem": '
         + _json_bool(report.spirv_has_workgroup_mem)
+        + ', "spirv_has_subgroups": '
+        + _json_bool(report.spirv_has_subgroups)
+        + ', "spirv_has_storage_texture": '
+        + _json_bool(report.spirv_has_storage_texture)
         + ', "spirv_full_body": '
         + _json_bool(report.spirv_full_body)
         + ', "spirv_body_ops": '

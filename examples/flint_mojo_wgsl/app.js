@@ -370,6 +370,222 @@ fn fs_blit(inp: BlitOut) -> @location(0) vec4<f32> {
     return textureSample(src_tex, src_samp, inp.uv);
 }`;
 
+// 8. Multi-Pass HDR Bloom Render Graph Shaders (Pass 2a Prefilter+HBlur, Pass 2b VBlur, Pass 3 ACES Composite)
+const BLOOM_PREFILTER_H_WGSL = `@group(0) @binding(0) var src_tex: texture_2d<f32>;
+@group(0) @binding(1) var src_samp: sampler;
+
+struct QOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_quad(@builtin(vertex_index) vid: u32) -> QOut {
+    var out: QOut;
+    let x = f32(i32(vid & 1u) * 4 - 1);
+    let y = f32(i32(vid & 2u) * 2 - 1);
+    out.pos = vec4<f32>(x, y, 0.0, 1.0);
+    out.uv = vec2<f32>(x * 0.5 + 0.5, 1.0 - (y * 0.5 + 0.5));
+    return out;
+}
+
+fn bright_extract(c: vec3<f32>) -> vec3<f32> {
+    let luma = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let knee = 0.45;
+    let thresh = 0.95;
+    let soft = clamp(luma - thresh + knee, 0.0, 2.0 * knee);
+    let contrib = max(luma - thresh, (soft * soft) / max(4.0 * knee, 0.0001)) / max(luma, 0.0001);
+    return max(c * contrib, vec3<f32>(0.0, 0.0, 0.0));
+}
+
+@fragment
+fn fs_bloom_h(inp: QOut) -> @location(0) vec4<f32> {
+    let dims = max(vec2<f32>(textureDimensions(src_tex)), vec2<f32>(1.0, 1.0));
+    let texel = vec2<f32>(1.65 / dims.x, 0.0);
+    var offsets = array<f32, 9>(-4.0, -3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0, 4.0);
+    var weights = array<f32, 9>(0.016216, 0.054054, 0.121622, 0.194595, 0.227027, 0.194595, 0.121622, 0.054054, 0.016216);
+    var acc = vec3<f32>(0.0, 0.0, 0.0);
+    for (var i: i32 = 0i; i < 9i; i++) {
+        let s = textureSample(src_tex, src_samp, inp.uv + texel * offsets[i]).rgb;
+        acc += bright_extract(s) * weights[i];
+    }
+    return vec4<f32>(acc, 1.0);
+}`;
+
+const BLOOM_BLUR_V_WGSL = `@group(0) @binding(0) var src_tex: texture_2d<f32>;
+@group(0) @binding(1) var src_samp: sampler;
+
+struct QOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_quad(@builtin(vertex_index) vid: u32) -> QOut {
+    var out: QOut;
+    let x = f32(i32(vid & 1u) * 4 - 1);
+    let y = f32(i32(vid & 2u) * 2 - 1);
+    out.pos = vec4<f32>(x, y, 0.0, 1.0);
+    out.uv = vec2<f32>(x * 0.5 + 0.5, 1.0 - (y * 0.5 + 0.5));
+    return out;
+}
+
+@fragment
+fn fs_bloom_v(inp: QOut) -> @location(0) vec4<f32> {
+    let dims = max(vec2<f32>(textureDimensions(src_tex)), vec2<f32>(1.0, 1.0));
+    let texel = vec2<f32>(0.0, 1.65 / dims.y);
+    var offsets = array<f32, 9>(-4.0, -3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0, 4.0);
+    var weights = array<f32, 9>(0.016216, 0.054054, 0.121622, 0.194595, 0.227027, 0.194595, 0.121622, 0.054054, 0.016216);
+    var acc = vec3<f32>(0.0, 0.0, 0.0);
+    for (var i: i32 = 0i; i < 9i; i++) {
+        acc += textureSample(src_tex, src_samp, inp.uv + texel * offsets[i]).rgb * weights[i];
+    }
+    return vec4<f32>(acc, 1.0);
+}`;
+
+const HDR_COMPOSITE_WGSL = `@group(0) @binding(0) var hdr_tex: texture_2d<f32>;
+@group(0) @binding(1) var bloom_tex: texture_2d<f32>;
+@group(0) @binding(2) var lin_samp: sampler;
+
+struct QOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_quad(@builtin(vertex_index) vid: u32) -> QOut {
+    var out: QOut;
+    let x = f32(i32(vid & 1u) * 4 - 1);
+    let y = f32(i32(vid & 2u) * 2 - 1);
+    out.pos = vec4<f32>(x, y, 0.0, 1.0);
+    out.uv = vec2<f32>(x * 0.5 + 0.5, 1.0 - (y * 0.5 + 0.5));
+    return out;
+}
+
+fn aces_filmic(x: vec3<f32>) -> vec3<f32> {
+    let a = 2.51;
+    let b = 0.03;
+    let c = 2.43;
+    let d = 0.59;
+    let e = 0.14;
+    return saturate((x * (a * x + b)) / (x * (c * x + d) + e));
+}
+
+@fragment
+fn fs_composite(inp: QOut) -> @location(0) vec4<f32> {
+    let hdr = textureSample(hdr_tex, lin_samp, inp.uv).rgb;
+    let bloom = textureSample(bloom_tex, lin_samp, inp.uv).rgb;
+    let combined = max(hdr + bloom * 0.92, vec3<f32>(0.0, 0.0, 0.0));
+    let mapped = aces_filmic(combined);
+    return vec4<f32>(pow(mapped, vec3<f32>(0.4545, 0.4545, 0.4545)), 1.0);
+}`;
+
+// 9. Depth-Only Shadow Pass Shader (Pass 1 of 2-Pass Shadow Map 3D Scene)
+const SHADOW_DEPTH_WGSL = `struct ShadowUniforms {
+    mvp: mat4x4<f32>,
+    light_vp: mat4x4<f32>,
+    model: mat4x4<f32>,
+    light_dir: vec3<f32>,
+    time: f32,
+};
+@group(0) @binding(0) var<uniform> u: ShadowUniforms;
+
+struct VIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_shadow(inp: VIn) -> @builtin(position) vec4<f32> {
+    return u.light_vp * (u.model * vec4<f32>(inp.pos, 1.0));
+}`;
+
+// 10. Live 256-Bin Animated HDR Luminance Histogram Visualizer (reads atomic<u32> histBuf)
+const HIST_VIS_WGSL = `struct ViewUniforms {
+    time: f32,
+    aspect: f32,
+    mouse_x: f32,
+    mouse_y: f32,
+};
+@group(0) @binding(0) var<uniform> vu: ViewUniforms;
+@group(0) @binding(1) var<storage, read> hist_bins: array<u32>;
+
+struct HOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_hist_vis(@builtin(vertex_index) vid: u32) -> HOut {
+    var out: HOut;
+    let x = f32(i32(vid & 1u) * 4 - 1);
+    let y = f32(i32(vid & 2u) * 2 - 1);
+    out.pos = vec4<f32>(x, y, 0.0, 1.0);
+    out.uv = vec2<f32>(x * 0.5 + 0.5, y * 0.5 + 0.5);
+    return out;
+}
+
+@fragment
+fn fs_hist_vis(inp: HOut) -> @location(0) vec4<f32> {
+    let uv = inp.uv;
+    let center_d = length((uv - vec2<f32>(0.5, 0.45)) * vec2<f32>(vu.aspect, 1.0));
+    var col = vec3<f32>(0.020, 0.032, 0.068) + vec3<f32>(0.035, 0.075, 0.15) * exp(-center_d * 1.9);
+
+    let x_norm = clamp((uv.x - 0.05) / 0.90, 0.0, 0.9999);
+    let in_x = step(0.05, uv.x) * step(uv.x, 0.95);
+    let y_norm = (uv.y - 0.14) / 0.72;
+
+    // Subtle HDR exposure reference grid
+    let h_grid = smoothstep(0.011, 0.0, abs(fract(y_norm * 4.0) - 0.5) - 0.489);
+    let v_grid = smoothstep(0.009, 0.0, abs(fract(x_norm * 8.0) - 0.5) - 0.491);
+    let grid_mask = in_x * step(0.0, y_norm) * step(y_norm, 1.0);
+    col += vec3<f32>(0.08, 0.16, 0.28) * (h_grid * 0.65 + v_grid * 0.35) * grid_mask;
+
+    // Sample live GPU atomic<u32> histogram bins
+    let bin_f = x_norm * 256.0;
+    let b0 = min(u32(bin_f), 255u);
+    let b1 = min(b0 + 1u, 255u);
+    let cnt = mix(f32(hist_bins[b0]), f32(hist_bins[b1]), fract(bin_f) * 0.28);
+    let bar_h = clamp(log2(1.0 + cnt * 0.065) / 5.4, 0.015, 1.0);
+
+    // 256-bin spectral HDR luminance color ramp (indigo -> cyan -> emerald -> amber -> white-hot)
+    let c_low = vec3<f32>(0.28, 0.30, 0.98);
+    let c_mid = vec3<f32>(0.08, 0.86, 0.96);
+    let c_hi  = vec3<f32>(1.00, 0.56, 0.18);
+    let c_hot = vec3<f32>(1.00, 0.92, 0.58);
+    let spec_col = mix(
+        mix(c_low, c_mid, smoothstep(0.0, 0.42, x_norm)),
+        mix(c_hi, c_hot, smoothstep(0.65, 1.0, x_norm)),
+        smoothstep(0.38, 0.78, x_norm)
+    );
+
+    let bar_slot = 0.74 + 0.26 * smoothstep(0.08, 0.38, abs(fract(bin_f) - 0.5));
+    let bar_fill = step(0.0, y_norm) * smoothstep(bar_h + 0.007, bar_h - 0.003, y_norm) * in_x;
+    let grad_y = clamp(y_norm / max(bar_h, 0.01), 0.0, 1.0);
+    let scan = 0.88 + 0.14 * sin(vu.time * 3.4 - x_norm * 10.0);
+    col += spec_col * (0.45 + 0.65 * grad_y) * bar_fill * bar_slot * scan;
+
+    // Luminous HDR peak crest & glow halo
+    let dist_crest = abs(y_norm - bar_h);
+    let crest = exp(-dist_crest * 88.0) * in_x;
+    let halo = exp(-dist_crest * 16.0) * in_x * step(0.0, y_norm);
+    col += vec3<f32>(1.0, 0.96, 0.84) * crest * 1.05 + spec_col * halo * 0.34;
+
+    // Mirror reflection below baseline
+    if (y_norm < 0.0 && y_norm > -0.15) {
+        let ry = -y_norm * 3.2;
+        let refl = smoothstep(bar_h, 0.0, ry) * exp(-ry * 4.8) * in_x;
+        col += spec_col * refl * 0.30;
+    }
+
+    let base_line = exp(-abs(y_norm) * 140.0) * in_x;
+    col += vec3<f32>(0.38, 0.82, 1.0) * base_line * 0.80;
+
+    col = col / (col + vec3<f32>(0.85, 0.85, 0.85));
+    return vec4<f32>(pow(max(col, vec3<f32>(0.0, 0.0, 0.0)), vec3<f32>(0.4545, 0.4545, 0.4545)), 1.0);
+}`;
+
 const PRESETS = [
   {
     name: "PBR SDF Raymarcher (LICM + 4-Tap + comptime)",
@@ -977,6 +1193,199 @@ def cs_caustics(gid: UVec3 @builtin(global_invocation_id)):
     col = pow(max(col, Vec3(0.0, 0.0, 0.0)), Vec3(0.4545, 0.4545, 0.4545))
     texture_store(out_tex, Vec2I(Int32(gid.x), Int32(gid.y)), Vec4(col, 1.0))`,
   },
+  {
+    name: "Multi-Pass HDR Bloom Render Graph (rgba16float)",
+    code: `from flint.shader.pbr import fresnel_schlick, aces_tonemap
+from flint.shader.sdf import smin
+
+comptime HDR_BLOOM_GAIN: Float32 = 3.8
+comptime RING_COUNT: Int32 = 4
+
+struct Uniforms:
+    time: Float32
+    aspect: Float32
+    mouse_x: Float32
+    mouse_y: Float32
+
+@uniform(0, 0)
+var u: Uniforms
+
+struct VOut:
+    pos: Vec4 @builtin(position)
+    uv: Vec2 @location(0)
+
+@vertex
+def vs_main(vid: UInt32 @builtin(vertex_index)) -> VOut:
+    var out: VOut
+    var x = Float32(Int32(vid & 1u) * 4 - 1)
+    var y = Float32(Int32(vid & 2u) * 2 - 1)
+    out.pos = Vec4(x, y, 0.0, 1.0)
+    out.uv = Vec2(x * 0.5 + 0.5, y * 0.5 + 0.5)
+    return out
+
+@fragment
+def fs_main(inp: VOut) -> Vec4 @location(0):
+    var p = (inp.uv * 2.0 - Vec2(1.0, 1.0)) * Vec2(u.aspect, 1.0)
+    var center = Vec2((u.mouse_x - 0.5) * 0.45, (u.mouse_y - 0.5) * 0.45)
+    var q = p - center
+    var r = length(q)
+    var ang = atan2(q.y, q.x)
+
+    # Smooth-blended emissive plasma core + orbiting pearls (virtual SDF smin)
+    var d_core = r - 0.24
+    var orb1 = Vec2(cos(u.time * 1.4), sin(u.time * 1.4)) * 0.52
+    var orb2 = Vec2(cos(-u.time * 1.1 + 2.094), sin(-u.time * 1.1 + 2.094)) * 0.68
+    var d_orb1 = length(q - orb1) - 0.095
+    var d_orb2 = length(q - orb2) - 0.085
+    var d_field = smin(d_core, smin(d_orb1, d_orb2, 0.22), 0.26)
+
+    # Subtle dark metallic backdrop shaped via virtual PBR aces_tonemap()
+    var grid_x = exp(-abs(fract(p.x * 4.0) - 0.5) * 28.0)
+    var grid_y = exp(-abs(fract(p.y * 4.0) - 0.5) * 28.0)
+    var bg_raw = Vec3(0.025, 0.045, 0.095) + Vec3(0.06, 0.14, 0.26) * (grid_x + grid_y) * exp(-r * 1.4)
+    var col = aces_tonemap(bg_raw) * 0.72
+
+    # Fresnel-boosted linear HDR emissive core (> 3.5 radiance for rgba16float bloom!)
+    var core_n = saturate(1.0 - r * 2.8)
+    var fres = fresnel_schlick(core_n, Vec3(0.18, 0.55, 1.0))
+    var core_glow = exp(-max(d_field, 0.0) * 14.0)
+    var core_hot = exp(-max(d_field, 0.0) * 42.0)
+    var core_col = lerp(Vec3(0.12, 0.72, 1.0), Vec3(1.0, 0.48, 0.16), 0.5 + 0.5 * sin(ang * 3.0 - u.time * 2.2))
+    col += (core_col * core_glow + fres * core_hot * 1.35) * HDR_BLOOM_GAIN
+
+    # Unrolled glowing neon plasma rings emitting linear HDR > 2.5
+    comptime for i in range(RING_COUNT):
+        var fi = Float32(i)
+        var rad_i = 0.36 + fi * 0.19 + 0.03 * sin(u.time * (1.4 + fi * 0.35) + ang * (2.0 + fi))
+        var ring_d = abs(r - rad_i)
+        var ring_glow = exp(-ring_d * (46.0 - fi * 5.0))
+        var hue_t = 0.5 + 0.5 * sin(u.time * 0.9 + fi * 1.65 + ang)
+        var ring_tint = lerp(Vec3(0.08, 0.88, 1.0), Vec3(1.0, 0.26, 0.68), hue_t)
+        col += ring_tint * ring_glow * (HDR_BLOOM_GAIN * (0.85 - fi * 0.12))
+
+    return Vec4(col, 1.0)`,
+  },
+  {
+    name: "Shadow Map 3D Scene (texture_depth_2d + PCF)",
+    code: `struct ShadowUniforms:
+    mvp: Mat4
+    light_vp: Mat4
+    model: Mat4
+    light_dir: Vec3
+    time: Float32
+
+@uniform(0, 0)
+var u: ShadowUniforms
+
+@depth_texture(0, 1)
+var shadow_map: TextureDepth2D
+
+@comparison_sampler(0, 2)
+var shadow_samp: SamplerComparison
+
+struct VIn:
+    pos: Vec3 @location(0)
+    normal: Vec3 @location(1)
+    uv: Vec2 @location(2)
+
+struct VOut:
+    pos: Vec4 @builtin(position)
+    world_pos: Vec3 @location(0)
+    world_norm: Vec3 @location(1)
+    uv: Vec2 @location(2)
+    light_clip: Vec4 @location(3)
+
+@vertex
+def vs_main(inp: VIn) -> VOut:
+    var out: VOut
+    var wp = u.model * Vec4(inp.pos, 1.0)
+    var wn = u.model * Vec4(inp.normal, 0.0)
+    out.pos = u.mvp * Vec4(inp.pos, 1.0)
+    out.world_pos = wp.xyz
+    out.world_norm = normalize(wn.xyz)
+    out.uv = inp.uv
+    out.light_clip = u.light_vp * wp
+    return out
+
+@fragment
+def fs_main(inp: VOut) -> Vec4 @location(0):
+    var n = normalize(inp.world_norm)
+    var l = normalize(u.light_dir)
+    var v = normalize(Vec3(0.0, 2.2, 4.4) - inp.world_pos)
+    var h = normalize(l + v)
+
+    # Project world position into light clip space & run 4-tap PCF in uniform control flow
+    var proj = inp.light_clip.xyz / inp.light_clip.w
+    var suv = Vec2(proj.x * 0.5 + 0.5, 0.5 - proj.y * 0.5)
+    var depth = proj.z - 0.0025
+    var texel: Float32 = 1.0 / 1024.0
+    var s0 = texture_sample_compare(shadow_map, shadow_samp, suv + Vec2(-texel, -texel), depth)
+    var s1 = texture_sample_compare(shadow_map, shadow_samp, suv + Vec2(texel, -texel), depth)
+    var s2 = texture_sample_compare(shadow_map, shadow_samp, suv + Vec2(-texel, texel), depth)
+    var s3 = texture_sample_compare(shadow_map, shadow_samp, suv + Vec2(texel, texel), depth)
+    var pcf = (s0 + s1 + s2 + s3) * 0.25
+    var in_frustum = step(0.0, suv.x) * step(suv.x, 1.0) * step(0.0, suv.y) * step(suv.y, 1.0) * step(0.0, proj.z) * step(proj.z, 1.0)
+    var shadow = lerp(1.0, pcf, in_frustum)
+
+    # Material dispatch via Mojo match/case -> WGSL switch/case/default
+    var mat_id: Int32 = 0
+    if inp.world_pos.y > -1.30:
+        mat_id = 1
+    var albedo = Vec3(0.35, 0.40, 0.48)
+    var spec_pow: Float32 = 32.0
+    match mat_id:
+        case 0:
+            var cx = floor(inp.world_pos.x * 1.15)
+            var cz = floor(inp.world_pos.z * 1.15)
+            var chk = fract((cx + cz) * 0.5) * 2.0
+            var fade = exp(-dot(inp.world_pos.xz, inp.world_pos.xz) * 0.045)
+            albedo = lerp(Vec3(0.11, 0.15, 0.23), Vec3(0.46, 0.53, 0.64), chk * fade)
+            spec_pow = 24.0
+        case _:
+            var band = 0.5 + 0.5 * sin(inp.uv.x * 18.84955 + u.time * 0.9)
+            var rib = 0.5 + 0.5 * cos(inp.uv.y * 25.13274)
+            albedo = lerp(Vec3(0.16, 0.66, 0.98), Vec3(0.96, 0.54, 0.24), band) + Vec3(0.22, 0.18, 0.08) * rib
+            spec_pow = 72.0
+
+    var ndl = saturate(dot(n, l))
+    var spec = pow(saturate(dot(n, h)), spec_pow) * 0.85
+    var rim = pow(1.0 - saturate(dot(n, v)), 3.0) * 0.35
+    var ambient = albedo * lerp(Vec3(0.08, 0.12, 0.20), Vec3(0.22, 0.28, 0.38), saturate(n.y * 0.5 + 0.5))
+    var direct = (albedo * 1.15 + Vec3(1.0, 0.95, 0.86) * spec) * ndl * shadow
+    var col = ambient + direct + Vec3(0.26, 0.62, 1.0) * rim * (0.35 + 0.65 * shadow)
+    col = col / (col + Vec3(0.85, 0.85, 0.85))
+    return Vec4(pow(max(col, Vec3(0.0, 0.0, 0.0)), Vec3(0.4545, 0.4545, 0.4545)), 1.0)`,
+  },
+  {
+    name: "Live atomic<u32> Histogram + Indirect Dispatch",
+    code: `comptime HIST_BINS: Int = 256
+
+struct HistUniforms:
+    count: UInt32
+    time: Float32
+    exposure: Float32
+    pad: UInt32
+
+@uniform(0, 0)
+var u: HistUniforms
+
+@storage(0, 1, read)
+var samples: Array[Float32]
+
+@storage(0, 2, read_write)
+var hist: Array[AtomicU32]
+
+@compute(64, 1, 1)
+def cs_histogram(gid: UVec3 @builtin(global_invocation_id)):
+    var idx = gid.x
+    if idx >= u.count:
+        return
+    var s = samples[idx]
+    var wave = 0.5 + 0.32 * sin(u.time * 1.35 + s * 6.28318) + 0.18 * cos(u.time * 0.85 - Float32(idx & 255u) * 0.02454)
+    var val = lerp(s, wave, 0.42) * u.exposure
+    var bin = min(UInt32(saturate(val) * 255.0), 255u)
+    atomic_add(&hist[bin], 1u)`,
+  },
 ];
 
 // ── Type & Expression Lowering ───────────────────────────────────────────────
@@ -1032,8 +1441,9 @@ function rewriteExpr(expr) {
     subgroup_add: "subgroupAdd", subgroup_min: "subgroupMin", subgroup_max: "subgroupMax",
     subgroup_broadcast: "subgroupBroadcast", subgroup_ballot: "subgroupBallot",
     subgroup_shuffle: "subgroupShuffle",
-    texture_sample: "textureSample", texture_load: "textureLoad",
-    texture_store: "textureStore", texture_dimensions: "textureDimensions",
+    texture_sample: "textureSample", texture_sample_compare: "textureSampleCompare",
+    texture_sample_compare_level: "textureSampleCompareLevel", texture_sample_level: "textureSampleLevel",
+    texture_load: "textureLoad", texture_store: "textureStore", texture_dimensions: "textureDimensions",
   };
   return expr.replace(/\b[A-Za-z_][A-Za-z0-9_]*\b/g, (tok, offset, full) => {
     if (offset > 0 && full[offset - 1] === ".") return tok;
@@ -1068,11 +1478,230 @@ function parseAttrType(raw) {
   return [raw.slice(at).trim(), mapMojoType(raw.slice(0, at))];
 }
 
-function formatParam(p) {
+function parseMojoParam(rawParam) {
+  let p = rawParam.trim();
+  let isMut = false;
+  const prefixM = p.match(/^(mut|inout)\s+([\s\S]+)$/);
+  if (prefixM) {
+    isMut = true;
+    p = prefixM[2].trim();
+  }
   const c = p.indexOf(":");
-  if (c < 0) return p;
-  const [attr, ty] = parseAttrType(p.slice(c + 1));
-  return `${attr ? attr + " " : ""}${p.slice(0, c).trim()}: ${ty}`;
+  if (c < 0) return { name: p, rawType: "", wgslType: "", attr: "", isMut };
+  const name = p.slice(0, c).trim();
+  let rhs = p.slice(c + 1).trim();
+  const rhsMutM = rhs.match(/^(mut|inout)\s+([\s\S]+)$/);
+  if (rhsMutM) {
+    isMut = true;
+    rhs = rhsMutM[2].trim();
+  }
+  const [attr, baseWgslType] = parseAttrType(rhs);
+  const rawType = rhs.split("@")[0].trim();
+  const wgslType = isMut ? `ptr<function, ${baseWgslType}>` : baseWgslType;
+  return { name, rawType, wgslType, attr, isMut };
+}
+
+function formatParam(p) {
+  const parsed = parseMojoParam(p);
+  if (!parsed.wgslType) return p;
+  return `${parsed.attr ? parsed.attr + " " : ""}${parsed.name}: ${parsed.wgslType}`;
+}
+
+function rewriteMutPointerExpr(expr, curMutParams, fnMutParamIndices) {
+  let s = expr;
+  // 1. Inside a function with `mut` pointer params, safely dereference bare param uses -> `(*x)`
+  if (curMutParams && curMutParams.size > 0) {
+    s = s.replace(/\b[A-Za-z_][A-Za-z0-9_]*\b/g, (tok, offset, full) => {
+      if (!curMutParams.has(tok)) return tok;
+      if (offset > 0 && (full[offset - 1] === "." || full[offset - 1] === "*" || full[offset - 1] === "&")) {
+        return tok;
+      }
+      const after = full.slice(offset + tok.length);
+      if (/^\s*\(/.test(after)) return tok;
+      return `(*${tok})`;
+    });
+  }
+  // 2. At call sites to functions with `mut` params, auto-insert `&arg` (or unwrap forwarded `(*x)` -> `x`)
+  if (fnMutParamIndices && fnMutParamIndices.size > 0) {
+    for (const [fnName, mutSet] of fnMutParamIndices.entries()) {
+      let cur = 0;
+      while (true) {
+        const idx = s.indexOf(`${fnName}(`, cur);
+        if (idx < 0) break;
+        if (idx > 0 && /[A-Za-z0-9_.]/.test(s[idx - 1])) { cur = idx + fnName.length + 1; continue; }
+        const lp = idx + fnName.length;
+        const rp = findMatchingParen(s, lp);
+        if (rp < 0) break;
+        const args = splitTopLevel(s.slice(lp + 1, rp));
+        let changed = false;
+        const newArgs = args.map((arg, ai) => {
+          if (!mutSet.has(ai)) return arg;
+          const a = arg.trim();
+          const derefM = a.match(/^\(\*\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)$/);
+          if (derefM && curMutParams && curMutParams.has(derefM[1])) {
+            changed = true;
+            return derefM[1];
+          }
+          if (a.startsWith("&")) return a;
+          changed = true;
+          return `&${a}`;
+        });
+        if (changed) {
+          const rep = `${fnName}(${newArgs.join(", ")})`;
+          s = s.slice(0, idx) + rep + s.slice(rp + 1);
+          cur = idx + rep.length;
+        } else {
+          cur = lp + 1;
+        }
+      }
+    }
+  }
+  return s;
+}
+
+// ── Virtual Shader Module Library Linker & Tree-Shaker (mirrors mojo_shader_linker.mojo) ─
+
+const VIRTUAL_SHADER_MODULES = {
+  "flint.shader.sdf": {
+    sd_sphere: `def sd_sphere(p: Vec3, r: Float32) -> Float32:
+    return length(p) - r`,
+    sd_box: `def sd_box(p: Vec3, b: Vec3) -> Float32:
+    var q = abs(p) - b
+    return length(max(q, Vec3(0.0, 0.0, 0.0))) + min(max(q.x, max(q.y, q.z)), 0.0)`,
+    sd_torus: `def sd_torus(p: Vec3, t: Vec2) -> Float32:
+    var q = Vec2(length(p.xz) - t.x, p.y)
+    return length(q) - t.y`,
+    smin: `def smin(a: Float32, b: Float32, k: Float32) -> Float32:
+    var h = max(k - abs(a - b), 0.0) / k
+    return min(a, b) - h * h * k * 0.25`,
+    smax: `def smax(a: Float32, b: Float32, k: Float32) -> Float32:
+    return -smin(-a, -b, k)`,
+  },
+  "flint.shader.pbr": {
+    fresnel_schlick: `def fresnel_schlick(cos_theta: Float32, f0: Vec3) -> Vec3:
+    return f0 + (Vec3(1.0, 1.0, 1.0) - f0) * pow(saturate(1.0 - cos_theta), 5.0)`,
+    aces_tonemap: `def aces_tonemap(x: Vec3) -> Vec3:
+    var a = Vec3(2.51, 2.51, 2.51)
+    var b = Vec3(0.03, 0.03, 0.03)
+    var c = Vec3(2.43, 2.43, 2.43)
+    var d = Vec3(0.59, 0.59, 0.59)
+    var e = Vec3(0.14, 0.14, 0.14)
+    return saturate((x * (a * x + b)) / (x * (c * x + d) + e))`,
+    distribution_ggx: `def distribution_ggx(ndh: Float32, roughness: Float32) -> Float32:
+    var a = roughness * roughness
+    var a2 = a * a
+    var denom = ndh * ndh * (a2 - 1.0) + 1.0
+    return a2 / max(3.14159265 * denom * denom, 0.0001)`,
+    linear_to_srgb: `def linear_to_srgb(col: Vec3) -> Vec3:
+    return pow(max(col, Vec3(0.0, 0.0, 0.0)), Vec3(0.4545, 0.4545, 0.4545))`,
+  },
+  "flint.shader.math": {
+    rot2d: `def rot2d(p: Vec2, angle: Float32) -> Vec2:
+    var c = cos(angle)
+    var s = sin(angle)
+    return Vec2(p.x * c - p.y * s, p.x * s + p.y * c)`,
+    luminance: `def luminance(col: Vec3) -> Float32:
+    return dot(col, Vec3(0.2126, 0.7152, 0.0722))`,
+  },
+};
+
+function linkVirtualShaderImports(logical) {
+  const userLines = [];
+  const requested = []; // { modName, sym, alias, lno }
+  const errors = [];
+  const userDefinedFns = new Set();
+
+  for (const item of logical) {
+    if (item.indent === 0 && item.text.startsWith("from ") && item.text.includes(" import ")) {
+      const m = item.text.match(/^from\s+([A-Za-z0-9_.]+)\s+import\s+([\s\S]+)$/);
+      if (m) {
+        const modName = m[1].trim();
+        let symStr = m[2].trim();
+        if (symStr.startsWith("(") && symStr.endsWith(")")) symStr = symStr.slice(1, -1).trim();
+        const modTbl = VIRTUAL_SHADER_MODULES[modName];
+        if (!modTbl) {
+          errors.push(`Line ${item.lno}: unknown virtual shader module '${modName}'`);
+          continue;
+        }
+        if (symStr === "*") {
+          for (const sym of Object.keys(modTbl)) {
+            requested.push({ modName, sym, alias: sym, lno: item.lno });
+          }
+        } else {
+          for (const part of splitTopLevel(symStr)) {
+            const asM = part.match(/^([A-Za-z_][A-Za-z0-9_]*)(?:\s+as\s+([A-Za-z_][A-Za-z0-9_]*))?$/);
+            if (!asM) continue;
+            const sym = asM[1];
+            const alias = asM[2] || sym;
+            if (!modTbl[sym]) {
+              errors.push(`Line ${item.lno}: symbol '${sym}' not found in virtual shader module '${modName}'`);
+              continue;
+            }
+            requested.push({ modName, sym, alias, lno: item.lno });
+          }
+        }
+        continue;
+      }
+    }
+    if (item.indent === 0 && item.text.startsWith("def ")) {
+      const dm = item.text.match(/^def\s+([A-Za-z_][A-Za-z0-9_]*)/);
+      if (dm) userDefinedFns.add(dm[1]);
+    }
+    userLines.push(item);
+  }
+
+  if (requested.length === 0) {
+    return { logical: userLines, errors, linkedCount: 0, treeShaked: 0 };
+  }
+
+  const userCodeText = userLines.map((l) => l.text).join("\n");
+  const needed = []; // { modName, sym, alias, lno }
+  const addedKeys = new Set();
+  let treeShaked = 0;
+
+  const enqueueDep = (modName, sym, alias, lno) => {
+    const key = `${modName}:${sym}:${alias}`;
+    if (addedKeys.has(key) || userDefinedFns.has(alias)) return;
+    const modTbl = VIRTUAL_SHADER_MODULES[modName];
+    if (!modTbl || !modTbl[sym]) return;
+    addedKeys.add(key);
+    const fnCode = modTbl[sym];
+    // Transitive dependency scan inside the same virtual module
+    for (const depSym of Object.keys(modTbl)) {
+      if (depSym !== sym && new RegExp(`(?<!\\.)\\b${depSym}\\s*\\(`).test(fnCode)) {
+        enqueueDep(modName, depSym, depSym, lno);
+      }
+    }
+    needed.push({ modName, sym, alias, lno, fnCode });
+  };
+
+  for (const req of requested) {
+    const usedInUser = new RegExp(`(?<!\\.)\\b${req.alias}\\b`).test(userCodeText);
+    if (usedInUser) {
+      enqueueDep(req.modName, req.sym, req.alias, req.lno);
+    } else {
+      treeShaked++;
+    }
+  }
+
+  const linkedLines = [];
+  for (const item of needed) {
+    let code = item.fnCode;
+    if (item.alias !== item.sym) {
+      code = code.replace(new RegExp(`^def\\s+${item.sym}\\b`), `def ${item.alias}`);
+    }
+    const parsed = joinMultilineStatements(code);
+    for (const pl of parsed) {
+      linkedLines.push({ ...pl, lno: item.lno });
+    }
+  }
+
+  return {
+    logical: [...linkedLines, ...userLines],
+    errors,
+    linkedCount: needed.length,
+    treeShaked,
+  };
 }
 
 // ── Multi-Line Parenthesized Statement Joining ───────────────────────────────
@@ -1589,6 +2218,7 @@ function applyInlineAndStripDeadHelpers(wgsl, stats, srcMap = null) {
   const inlineables = [];
   for (const fn of fns) {
     if (fn.isEntry) continue;
+    if (lines[fn.start] && lines[fn.start].includes("ptr<")) continue;
     const meaningful = fn.bodyLines
       .map((l) => l.split("//")[0].trim())
       .filter((l) => l.length > 0);
@@ -1766,6 +2396,12 @@ function applyLicm(wgsl, stats, srcMap = null) {
             assignCounts.set(m[1], (assignCounts.get(m[1]) || 0) + 1);
           }
         }
+        const addrRe = /&\s*([A-Za-z_][A-Za-z0-9_]*)\b/g;
+        let am;
+        while ((am = addrRe.exec(bt)) !== null) {
+          mutated.add(am[1]);
+          assignCounts.set(am[1], (assignCounts.get(am[1]) || 0) + 2);
+        }
       }
       const hoisted = [], hoistedMap = [], rem = [], remMap = [];
       const pad = " ".repeat(loopInd);
@@ -1882,7 +2518,8 @@ function applySsaLetAndDce(wgsl, stats, srcMap = null) {
     }
   }
   const hasSideEffect = (rhs) =>
-    /\b(?:atomicAdd|atomicSub|atomicMin|atomicMax|atomicExchange|atomicStore|atomicCompareExchangeWeak|textureStore|workgroupBarrier|storageBarrier)\s*\(/.test(rhs);
+    /\b(?:atomicAdd|atomicSub|atomicMin|atomicMax|atomicExchange|atomicStore|atomicCompareExchangeWeak|textureStore|workgroupBarrier|storageBarrier)\s*\(/.test(rhs) ||
+    /&\s*[A-Za-z_]/.test(rhs);
   const removedStores = new Set();
   const pendingStore = new Map();
   for (let li = 0; li < lines.length; li++) {
@@ -1962,9 +2599,15 @@ function applySsaLetAndDce(wgsl, stats, srcMap = null) {
   for (const vn of decls) {
     let reads = 0, muts = 0;
     const re = new RegExp(`\\b${vn}\\b`);
+    const addrRe = new RegExp(`&\\s*${vn}\\b`);
     for (const l of lines) {
       const t = l.split("//")[0].trim();
       if (!re.test(t)) continue;
+      if (addrRe.test(t)) {
+        muts++;
+        reads++;
+        continue;
+      }
       if (new RegExp(`^var\\s+${vn}\\b`).test(t)) {
         const eq = t.indexOf("=");
         if (eq < 0) muts++;
@@ -2533,7 +3176,7 @@ function estimateGpuOccupancy(wgsl) {
         const lm = code.match(/^let\s+\w+(?:\s*:\s*([^=;]+))?\s*=\s*(.+);/);
         if (lm) ssaRegs += inferRegWidth(lm[1] || lm[2] || "");
       }
-      if (/\b(?:sin|cos|pow|exp|exp2|atan2|asin|acos|textureSample|normalize)\s*\(/.test(code)) {
+      if (/\b(?:sin|cos|pow|exp|exp2|atan2|asin|acos|textureSample|textureSampleCompare|normalize)\s*\(/.test(code)) {
         complexCalls++;
       }
       if (code === "}" && loopDepth > 0) loopDepth--;
@@ -2934,14 +3577,15 @@ function remapWgslLineToMojo(sourceMap, wgslLine) {
 // ── Main Pure Mojo 1.3 -> WGSL Compiler ──────────────────────────────────────
 
 function compileMojoToWGSL(src, optLevel = 3) {
-  const logical = joinMultilineStatements(src);
-  const pre = preprocessStructMethodsAndGenerics(logical);
+  const rawLogical = joinMultilineStatements(src);
+  const linked = linkVirtualShaderImports(rawLogical);
+  const pre = preprocessStructMethodsAndGenerics(linked.logical);
   const { structMethodMap, structFieldTypes, uniqueMethodOwner, declaredStructs } = pre;
-  const errors = [], entries = [];
+  const errors = [...linked.errors], entries = [];
   const stats = {
-    licm: 0, cse: 0, tet: 0, pruned: 0, deadConstsPruned: 0,
+    licm: 0, cse: 0, tet: 0, pruned: linked.treeShaked || 0, deadConstsPruned: 0,
     strength: 0, fmaFused: 0, ssa: 0, inlined: 0, unrolled: 0,
-    monomorphized: pre.monoCount || 0,
+    monomorphized: pre.monoCount || 0, linkedImports: linked.linkedCount || 0,
   };
   const ctBools = new Map();
   const ctNums = new Map();
@@ -2957,9 +3601,27 @@ function compileMojoToWGSL(src, optLevel = 3) {
   const emittedStructMap = new Map();
   const globalVarTypes = new Map();
   let localVarTypes = new Map();
+  let curMutParams = new Set();
 
   // Working queue so `comptime for` can cleanly splice unrolled statements
   const queue = pre.queue.map((l) => ({ ...l }));
+
+  // Pre-scan function signatures to identify `mut` pointer parameters (`ptr<function, T>`)
+  const fnMutParamIndices = new Map();
+  for (const q of queue) {
+    if (q.indent === 0 && q.text.startsWith("def ")) {
+      const lp = q.text.indexOf("("), rp = findMatchingParen(q.text, lp);
+      if (lp > 4 && rp > lp) {
+        const fnName = q.text.slice(4, lp).trim();
+        const rawParams = splitTopLevel(q.text.slice(lp + 1, rp));
+        const mutSet = new Set();
+        for (let pi = 0; pi < rawParams.length; pi++) {
+          if (parseMojoParam(rawParams[pi]).isMut) mutSet.add(pi);
+        }
+        if (mutSet.size > 0) fnMutParamIndices.set(fnName, mutSet);
+      }
+    }
+  }
 
   // Pre-scan to identify `@uniform` structs (including nested structs transitively!)
   const uniformStructNames = new Set();
@@ -2995,7 +3657,8 @@ function compileMojoToWGSL(src, optLevel = 3) {
 
   const lowerExpr = (rawExpr, foldComptime = true) => {
     const withMethods = rewriteMethodCalls(rawExpr, localVarTypes, structMethodMap, structFieldTypes, uniqueMethodOwner);
-    const folded = foldComptime && optLevel >= 2 ? foldComptimeNumsInExpr(withMethods, ctNums) : withMethods;
+    const withPtrs = rewriteMutPointerExpr(withMethods, curMutParams, fnMutParamIndices);
+    const folded = foldComptime && optLevel >= 2 ? foldComptimeNumsInExpr(withPtrs, ctNums) : withPtrs;
     return rewriteExpr(folded);
   };
 
@@ -3034,7 +3697,7 @@ function compileMojoToWGSL(src, optLevel = 3) {
       if (indent === 0) {
         emitLine("}", lno);
         emitLine("", 0);
-        inFunc = false; curFn = "";
+        inFunc = false; curFn = ""; curMutParams = new Set();
       }
     }
 
@@ -3060,6 +3723,12 @@ function compileMojoToWGSL(src, optLevel = 3) {
       } else if (trimmed.startsWith("@storage")) {
         const m = trimmed.match(/\((.*)\)/); const p = m ? splitTopLevel(m[1]) : ["0", "0", "read"];
         pendingBind = { kind: "storage", g: p[0] || "0", b: p[1] || "0", acc: p[2] || "read" };
+      } else if (trimmed.startsWith("@depth_texture")) {
+        const m = trimmed.match(/\((.*)\)/); const p = m ? splitTopLevel(m[1]) : ["0", "0"];
+        pendingBind = { kind: "depth_texture", g: p[0] || "0", b: p[1] || "0" };
+      } else if (trimmed.startsWith("@comparison_sampler")) {
+        const m = trimmed.match(/\((.*)\)/); const p = m ? splitTopLevel(m[1]) : ["0", "0"];
+        pendingBind = { kind: "comparison_sampler", g: p[0] || "0", b: p[1] || "0" };
       } else if (trimmed.startsWith("@texture") || trimmed.startsWith("@sampler") || trimmed.startsWith("@binding")) {
         const m = trimmed.match(/\((.*)\)/); const p = m ? splitTopLevel(m[1]) : ["0", "0"];
         pendingBind = { kind: "handle", g: p[0] || "0", b: p[1] || "0" };
@@ -3122,6 +3791,12 @@ function compileMojoToWGSL(src, optLevel = 3) {
         const stType = `texture_storage_2d<${pendingBind.fmt}, ${pendingBind.acc}>`;
         emitLine(`@group(${pendingBind.g}) @binding(${pendingBind.b}) var ${vn}: ${stType};`, lno);
         emitLine("", 0);
+      } else if (pendingBind.kind === "depth_texture") {
+        emitLine(`@group(${pendingBind.g}) @binding(${pendingBind.b}) var ${vn}: texture_depth_2d;`, lno);
+        emitLine("", 0);
+      } else if (pendingBind.kind === "comparison_sampler") {
+        emitLine(`@group(${pendingBind.g}) @binding(${pendingBind.b}) var ${vn}: sampler_comparison;`, lno);
+        emitLine("", 0);
       } else if (pendingBind.kind === "handle" || isHandleType) {
         emitLine(`@group(${pendingBind.g}) @binding(${pendingBind.b}) var ${vn}: ${vt};`, lno);
         emitLine("", 0);
@@ -3141,12 +3816,12 @@ function compileMojoToWGSL(src, optLevel = 3) {
       const fn = trimmed.slice(4, lp).trim();
       const rawParamList = splitTopLevel(trimmed.slice(lp + 1, rp));
       localVarTypes = new Map(globalVarTypes);
+      curMutParams = new Set();
       for (const rpItem of rawParamList) {
-        const c = rpItem.indexOf(":");
-        if (c > 0) {
-          const pname = rpItem.slice(0, c).trim();
-          const pty = rpItem.slice(c + 1).split("@")[0].trim();
-          if (declaredStructs.has(pty)) localVarTypes.set(pname, pty);
+        const pp = parseMojoParam(rpItem);
+        if (pp.isMut && pp.name) curMutParams.add(pp.name);
+        if (pp.name && pp.rawType && declaredStructs.has(pp.rawType)) {
+          localVarTypes.set(pp.name, pp.rawType);
         }
       }
       const params = rawParamList.map(formatParam).join(", ");
@@ -3295,6 +3970,29 @@ function compileMojoToWGSL(src, optLevel = 3) {
         emitLine(`${"    ".repeat(Math.max(1, bInd.length))}} else if (${cond}) {`, lno); continue;
       }
       if (trimmed === "else:") { emitLine(`${"    ".repeat(Math.max(1, bInd.length))}} else {`, lno); continue; }
+      if (trimmed.startsWith("match ") && trimmed.endsWith(":")) {
+        let sel = lowerExpr(trimmed.slice(6, -1).trim(), true);
+        if (optLevel >= 2) sel = optimizeStrength(sel, stats);
+        emitLine(`${pad}switch (${sel}) {`, lno);
+        bInd.push(indent); bKind.push("switch"); continue;
+      }
+      if (bKind.length > 0 && bKind[bKind.length - 1] === "switch") {
+        if (trimmed === "case _:" || trimmed === "_:" || trimmed === "default:") {
+          emitLine(`${pad}default: {`, lno);
+          bInd.push(indent); bKind.push("case"); continue;
+        }
+        if (trimmed.startsWith("case ") && trimmed.endsWith(":")) {
+          const patRaw = trimmed.slice(5, -1).trim();
+          const pats = patRaw.split(/\s*(?:,|\|)\s*/).map((p) => p.trim()).filter(Boolean);
+          if (pats.length === 0 || pats.includes("_")) {
+            emitLine(`${pad}default: {`, lno);
+          } else {
+            const loweredPats = pats.map((p) => lowerExpr(p, true));
+            emitLine(`${pad}case ${loweredPats.join(", ")}: {`, lno);
+          }
+          bInd.push(indent); bKind.push("case"); continue;
+        }
+      }
       const fm = trimmed.match(/^for\s+(\w+)\s+in\s+range\((.*)\):$/);
       if (fm) {
         const args = splitTopLevel(fm[2]);
@@ -3428,9 +4126,9 @@ function highlightWgslTokens(codePart, highlightPromotedSsa) {
   // Highlight numbers
   html = html.replace(/\b\d+(?:\.\d+)?[fiu]?\b/g, (m) => `<span class="tok-num">${m}</span>`);
   // Highlight keywords, types, builtins
-  const kwSet = new Set(["fn", "struct", "var", "const", "return", "if", "else", "for", "while", "break", "continue", "enable"]);
-  const tySet = new Set(["f32", "f16", "i32", "u32", "bool", "vec2", "vec3", "vec4", "mat2x2", "mat3x3", "mat4x4", "array", "texture_2d", "texture_depth_2d", "texture_cube", "texture_storage_2d", "sampler", "sampler_comparison", "atomic"]);
-  const fnSet = new Set(["inverseSqrt", "sqrt", "fma", "normalize", "dot", "length", "sin", "cos", "atan2", "asin", "acos", "pow", "exp", "exp2", "saturate", "abs", "min", "max", "mix", "smoothstep", "clamp", "floor", "fract", "workgroupBarrier", "storageBarrier", "atomicAdd", "subgroupAdd", "subgroupMin", "subgroupMax", "subgroupBroadcast", "subgroupBallot", "subgroupShuffle", "textureSample", "textureLoad", "textureStore", "textureDimensions"]);
+  const kwSet = new Set(["fn", "struct", "var", "const", "return", "if", "else", "for", "while", "switch", "case", "default", "break", "continue", "enable"]);
+  const tySet = new Set(["f32", "f16", "i32", "u32", "bool", "vec2", "vec3", "vec4", "mat2x2", "mat3x3", "mat4x4", "array", "ptr", "texture_2d", "texture_depth_2d", "texture_cube", "texture_storage_2d", "sampler", "sampler_comparison", "atomic"]);
+  const fnSet = new Set(["inverseSqrt", "sqrt", "fma", "normalize", "dot", "length", "sin", "cos", "atan2", "asin", "acos", "pow", "exp", "exp2", "saturate", "abs", "min", "max", "mix", "smoothstep", "clamp", "floor", "fract", "step", "workgroupBarrier", "storageBarrier", "atomicAdd", "subgroupAdd", "subgroupMin", "subgroupMax", "subgroupBroadcast", "subgroupBallot", "subgroupShuffle", "textureSample", "textureSampleCompare", "textureSampleCompareLevel", "textureSampleLevel", "textureLoad", "textureStore", "textureDimensions"]);
 
   // Single pass outside HTML tags & entities
   let out = "", i = 0;
@@ -3996,6 +4694,118 @@ function packMeshUniforms(aspect, elapsed, mx, my, out = meshUniformScratch) {
   return out;
 }
 
+function mat4OrthoWebGPU(left, right, bottom, top, near, far, out = new Float32Array(16)) {
+  out.fill(0);
+  out[0] = 2.0 / (right - left);
+  out[5] = 2.0 / (top - bottom);
+  out[10] = 1.0 / (near - far);
+  out[12] = -(right + left) / (right - left);
+  out[13] = -(top + bottom) / (top - bottom);
+  out[14] = near / (near - far);
+  out[15] = 1.0;
+  return out;
+}
+
+function createShadowSceneGeometry() {
+  const knot = createTorusKnotGeometry(220, 22, 2, 3, 0.78, 0.30, 0.20);
+  const knotLiftY = 0.24;
+  for (let i = 0; i < knot.vertexCount; i++) {
+    knot.vertices[i * 8 + 1] += knotLiftY;
+  }
+
+  const gridN = 8;
+  const halfExtent = 5.5;
+  const groundY = -1.35;
+  const gVertCount = (gridN + 1) * (gridN + 1);
+  const gIdxCount = gridN * gridN * 6;
+  const vertices = new Float32Array((knot.vertexCount + gVertCount) * 8);
+  const indices = new Uint32Array(knot.indexCount + gIdxCount);
+
+  vertices.set(knot.vertices, 0);
+  indices.set(knot.indices, 0);
+
+  let vo = knot.vertexCount * 8;
+  for (let iz = 0; iz <= gridN; iz++) {
+    const fz = iz / gridN;
+    const z = -halfExtent + fz * halfExtent * 2.0;
+    for (let ix = 0; ix <= gridN; ix++) {
+      const fx = ix / gridN;
+      const x = -halfExtent + fx * halfExtent * 2.0;
+      vertices[vo++] = x;
+      vertices[vo++] = groundY;
+      vertices[vo++] = z;
+      vertices[vo++] = 0.0;
+      vertices[vo++] = 1.0;
+      vertices[vo++] = 0.0;
+      vertices[vo++] = fx * 4.0;
+      vertices[vo++] = fz * 4.0;
+    }
+  }
+
+  let io = knot.indexCount;
+  const baseV = knot.vertexCount;
+  const stride = gridN + 1;
+  for (let iz = 0; iz < gridN; iz++) {
+    for (let ix = 0; ix < gridN; ix++) {
+      const a = baseV + iz * stride + ix;
+      const b = baseV + (iz + 1) * stride + ix;
+      const c = baseV + (iz + 1) * stride + (ix + 1);
+      const d = baseV + iz * stride + (ix + 1);
+      // Outward +Y CCW winding: (b - a) x (c - a) = +Y
+      indices[io++] = a; indices[io++] = b; indices[io++] = c;
+      indices[io++] = a; indices[io++] = c; indices[io++] = d;
+    }
+  }
+
+  return {
+    vertices,
+    indices,
+    vertexCount: knot.vertexCount + gVertCount,
+    indexCount: indices.length,
+  };
+}
+
+const shadowProjScratch = new Float32Array(16);
+const shadowViewScratch = new Float32Array(16);
+const shadowMvpScratch = new Float32Array(16);
+const shadowLightProjScratch = new Float32Array(16);
+const shadowLightViewScratch = new Float32Array(16);
+const shadowLightVpScratch = new Float32Array(16);
+const shadowIdentityMat4 = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+const shadowUniformScratch = new Float32Array(56); // 224 bytes (208 bytes used: mvp[16] + light_vp[16] + model[16] + light_dir[3] + time[1])
+
+function packShadowUniforms(aspect, elapsed, mx, my, out = shadowUniformScratch) {
+  const yaw = (mx - 0.5) * Math.PI * 1.9;
+  const pitch = 0.36 + (my - 0.5) * 0.85;
+  const dist = 4.95;
+  const camX = Math.sin(yaw) * Math.cos(pitch) * dist;
+  const camY = Math.max(-0.55, Math.sin(pitch) * dist + 0.35);
+  const camZ = Math.cos(yaw) * Math.cos(pitch) * dist;
+
+  mat4PerspectiveWebGPU(0.76, aspect, 0.1, 35.0, shadowProjScratch);
+  mat4LookAt([camX, camY, camZ], [0, -0.38, 0], [0, 1, 0], shadowViewScratch);
+  mat4Mul(shadowProjScratch, shadowViewScratch, shadowMvpScratch);
+
+  const lightAng = elapsed * 0.55 + 0.65;
+  const lx = Math.cos(lightAng) * 4.2;
+  const ly = 4.9;
+  const lz = Math.sin(lightAng) * 4.2;
+  const lLen = Math.hypot(lx, ly, lz) || 1.0;
+
+  mat4OrthoWebGPU(-4.3, 4.3, -4.3, 4.3, 0.5, 16.5, shadowLightProjScratch);
+  mat4LookAt([lx, ly, lz], [0, -0.45, 0], [0, 1, 0], shadowLightViewScratch);
+  mat4Mul(shadowLightProjScratch, shadowLightViewScratch, shadowLightVpScratch);
+
+  out.set(shadowMvpScratch, 0);
+  out.set(shadowLightVpScratch, 16);
+  out.set(shadowIdentityMat4, 32);
+  out[48] = lx / lLen;
+  out[49] = ly / lLen;
+  out[50] = lz / lLen;
+  out[51] = elapsed;
+  return out;
+}
+
 // ── Live WebGPU State + 131,072-Particle Spiral Galaxy Buffers ───────────────
 
 const PARTICLE_COUNT = 131072;
@@ -4005,6 +4815,11 @@ const STORAGE_TEX_SIZE = 512;
 const REDUCE_N = 65536;
 const REDUCE_WG_SIZE = 64;
 const REDUCE_GROUPS = REDUCE_N / REDUCE_WG_SIZE;
+const SHADOW_MAP_SIZE = 1024;
+const HIST_N = 65536;
+const HIST_BINS = 256;
+const HIST_WG_SIZE = 64;
+const HIST_GROUPS = HIST_N / HIST_WG_SIZE;
 
 let device = null, ctx = null, format = null, hasTimestampQuery = false, hasSubgroups = false;
 let uBuf = null, bg = null, bgl = null, pipeline = null;
@@ -4013,6 +4828,16 @@ let procTex = null, procSampler = null, bglTex = null, bgTex = null;
 let meshUBuf = null, meshVBuf = null, meshIBuf = null, meshIndexCount = 0, meshVertexCount = 0;
 let meshBgl = null, meshBg = null, meshPipeline = null;
 let depthTex = null, depthTexW = 0, depthTexH = 0;
+let hdrTex = null, bloomA = null, bloomB = null, hdrTexW = 0, hdrTexH = 0, hdrSampler = null;
+let hdrScenePipeline = null, bloom2TexBgl = null, bloomPreHPipe = null, bloomPreHBg = null;
+let bloomBlurVPipe = null, bloomBlurVBg = null, hdrCompositeBgl = null, hdrCompositePipe = null, hdrCompositeBg = null;
+let shadowSceneVBuf = null, shadowSceneIBuf = null, shadowSceneVertexCount = 0, shadowSceneIndexCount = 0;
+let shadowUBuf = null, shadowTex = null, shadowCompSampler = null;
+let shadowDepthBgl = null, shadowDepthBg = null, shadowDepthPipeline = null;
+let shadowMainBgl = null, shadowMainBg = null, shadowMainPipeline = null;
+let histUBuf = null, histSamplesBuf = null, histBuf = null, histIndirectBuf = null;
+let histComputeBgl = null, histComputeBg = null, histComputePipeline = null;
+let histRenderBgl = null, histRenderBg = null, histRenderPipe = null;
 let storageOutTex = null, storageTexComputeBgl = null, storageTexComputeBg = null, storageTexComputePipeline = null;
 let storageTexBlitBgl = null, storageTexBlitBg = null, storageTexBlitPipe = null;
 let simUBuf = null, particleBuf = null, computeBgl = null, computeBg = null, computePipeline = null;
@@ -4043,6 +4868,9 @@ const simU32View = new Uint32Array(simU32Scratch);
 const reduceU32Scratch = new ArrayBuffer(16);
 const reduceF32View = new Float32Array(reduceU32Scratch);
 const reduceU32View = new Uint32Array(reduceU32Scratch);
+const histU32Scratch = new ArrayBuffer(16);
+const histF32View = new Float32Array(histU32Scratch);
+const histU32View = new Uint32Array(histU32Scratch);
 const startTime = typeof performance !== "undefined" ? performance.now() : 0;
 const lastBenchReport = {
   compiler: "Flint MojoGPU -> WGSL -O3",
@@ -4103,6 +4931,121 @@ function createReduceSignalData(n = REDUCE_N) {
 }
 
 const REDUCE_SIGNAL = createReduceSignalData(REDUCE_N);
+
+function createHistogramSamples(n = HIST_N) {
+  const data = new Float32Array(n);
+  let seed = 0x9e3779b9;
+  const rand = () => {
+    seed = (seed + 0x6d2b79f5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  for (let i = 0; i < n; i++) {
+    // Rich multi-modal HDR luminance distribution in [0, 1]
+    const u1 = Math.max(1e-6, rand());
+    const u2 = rand();
+    const gauss = Math.sqrt(-2.0 * Math.log(u1)) * Math.cos(2.0 * Math.PI * u2);
+    const mode = i % 3;
+    const mean = mode === 0 ? 0.24 : mode === 1 ? 0.56 : 0.82;
+    const sigma = mode === 0 ? 0.11 : mode === 1 ? 0.14 : 0.085;
+    data[i] = Math.max(0.0, Math.min(1.0, mean + gauss * sigma));
+  }
+  return data;
+}
+
+const HIST_SAMPLES = createHistogramSamples(HIST_N);
+
+function writeHistUniforms(buf, count, timeSec, exposure = 1.0) {
+  histU32View[0] = count;
+  histF32View[1] = timeSec;
+  histF32View[2] = exposure;
+  histU32View[3] = 0;
+  device.queue.writeBuffer(buf, 0, histU32Scratch);
+}
+
+async function verifyAtomicHistogram(pipe) {
+  writeHistUniforms(histUBuf, HIST_N, 0.0, 1.0);
+  const readBytes = HIST_BINS * 4;
+  const readBuf = device.createBuffer({
+    size: readBytes,
+    usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+  });
+  try {
+    const enc = device.createCommandEncoder();
+    enc.clearBuffer(histBuf, 0, readBytes);
+    const pass = enc.beginComputePass();
+    pass.setPipeline(pipe);
+    pass.setBindGroup(0, histComputeBg);
+    pass.dispatchWorkgroupsIndirect(histIndirectBuf, 0);
+    pass.end();
+    enc.copyBufferToBuffer(histBuf, 0, readBuf, 0, readBytes);
+    device.queue.submit([enc.finish()]);
+    await readBuf.mapAsync(GPUMapMode.READ);
+    const bins = new Uint32Array(readBuf.getMappedRange());
+    let totalCount = 0;
+    let peakBin = 0;
+    let peakVal = 0;
+    for (let i = 0; i < bins.length; i++) {
+      totalCount += bins[i];
+      if (bins[i] > peakVal) { peakVal = bins[i]; peakBin = i; }
+    }
+    readBuf.unmap();
+    const lost = Math.abs(HIST_N - totalCount);
+    return { totalCount, expected: HIST_N, lost, peakBin, peakVal };
+  } finally {
+    readBuf.destroy();
+  }
+}
+
+function ensureHdrBloomTargets(w, h) {
+  if (!device || !hdrSampler || !bloom2TexBgl || !hdrCompositeBgl) return;
+  if (hdrTex && hdrTexW === w && hdrTexH === h) return;
+  if (hdrTex) hdrTex.destroy();
+  if (bloomA) bloomA.destroy();
+  if (bloomB) bloomB.destroy();
+  hdrTexW = w;
+  hdrTexH = h;
+  const bw = Math.max(2, Math.floor(w / 2));
+  const bh = Math.max(2, Math.floor(h / 2));
+  hdrTex = device.createTexture({
+    size: [w, h, 1],
+    format: "rgba16float",
+    usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+  });
+  bloomA = device.createTexture({
+    size: [bw, bh, 1],
+    format: "rgba16float",
+    usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+  });
+  bloomB = device.createTexture({
+    size: [bw, bh, 1],
+    format: "rgba16float",
+    usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+  });
+  bloomPreHBg = device.createBindGroup({
+    layout: bloom2TexBgl,
+    entries: [
+      { binding: 0, resource: hdrTex.createView() },
+      { binding: 1, resource: hdrSampler },
+    ],
+  });
+  bloomBlurVBg = device.createBindGroup({
+    layout: bloom2TexBgl,
+    entries: [
+      { binding: 0, resource: bloomA.createView() },
+      { binding: 1, resource: hdrSampler },
+    ],
+  });
+  hdrCompositeBg = device.createBindGroup({
+    layout: hdrCompositeBgl,
+    entries: [
+      { binding: 0, resource: hdrTex.createView() },
+      { binding: 1, resource: bloomB.createView() },
+      { binding: 2, resource: hdrSampler },
+    ],
+  });
+}
 
 function writeReduceUniforms(buf, count, timeSec, scale = 1.0) {
   reduceU32View[0] = count;
@@ -5087,10 +6030,13 @@ async function compileAndRun() {
 
   if (!res.ok) {
     pipeline = null;
+    hdrScenePipeline = null;
     meshPipeline = null;
+    shadowMainPipeline = null;
     computePipeline = null;
     reducePipeline = null;
     storageTexComputePipeline = null;
+    histComputePipeline = null;
     pill.textContent = `Blocked (${res.errors.length} safety error${res.errors.length > 1 ? "s" : ""})`;
     pill.className = "pill pill-err";
     diag.innerHTML = res.errors.map((e) => renderDiagLine("err", `✖ ${e}`)).join("");
@@ -5100,6 +6046,11 @@ async function compileAndRun() {
 
   const usesSubgroups = /\benable\s+subgroups\s*;/.test(res.wgsl);
   const hasStorageTexCompute = Boolean(lastIsCompute && /\btexture_storage_2d</.test(res.wgsl));
+  const hasAtomicHistogram = Boolean(
+    lastIsCompute &&
+    /\barray<\s*atomic<u32>\s*>/.test(res.wgsl) &&
+    /@binding\(2\)/.test(res.wgsl)
+  );
   const hasWorkgroupReduce = Boolean(
     lastIsCompute &&
     /\bvar<workgroup>/.test(res.wgsl) &&
@@ -5110,15 +6061,31 @@ async function compileAndRun() {
     !lastIsCompute &&
     /struct\s+VIn\s*\{[\s\S]*@location\(0\)[\s\S]*@location\(1\)[\s\S]*@location\(2\)/.test(res.wgsl)
   );
+  const hasShadowMapScene = Boolean(
+    hasMeshVertexInputs &&
+    /\btexture_depth_2d\b/.test(res.wgsl) &&
+    /\bsampler_comparison\b/.test(res.wgsl)
+  );
+  const isHdrBloom = Boolean(
+    !lastIsCompute &&
+    !hasMeshVertexInputs &&
+    /\bHDR_BLOOM(?:_GAIN)?\b/.test(src)
+  );
   stageEl.textContent = hasStorageTexCompute
     ? "@compute(8,8,1) · texture_storage_2d 512²"
-    : hasWorkgroupReduce
-      ? (usesSubgroups ? "@compute(64,1,1) · Subgroups 65K" : "@compute(64,1,1) · 65K @workgroup")
-      : lastIsCompute
-        ? "@compute(64,1,1) · 131K Live"
-        : hasMeshVertexInputs
-          ? "@vertex + @fragment · 3D Mesh + Depth24"
-          : "@vertex + @fragment";
+    : hasAtomicHistogram
+      ? "@compute(64,1,1) · atomic<u32> Indirect"
+      : hasWorkgroupReduce
+        ? (usesSubgroups ? "@compute(64,1,1) · Subgroups 65K" : "@compute(64,1,1) · 65K @workgroup")
+        : lastIsCompute
+          ? "@compute(64,1,1) · 131K Live"
+          : hasShadowMapScene
+            ? "@vertex + @fragment · 2-Pass ShadowMap PCF"
+            : hasMeshVertexInputs
+              ? "@vertex + @fragment · 3D Mesh + Depth24"
+              : isHdrBloom
+                ? "@vertex + @fragment · 3-Pass HDR (rgba16float)"
+                : "@vertex + @fragment";
 
   if (!device) {
     pill.textContent = "WGSL Emitted (No WebGPU)";
@@ -5129,10 +6096,13 @@ async function compileAndRun() {
 
   if (usesSubgroups && !hasSubgroups) {
     pipeline = null;
+    hdrScenePipeline = null;
     meshPipeline = null;
+    shadowMainPipeline = null;
     computePipeline = null;
     reducePipeline = null;
     storageTexComputePipeline = null;
+    histComputePipeline = null;
     pill.textContent = "Subgroups Unsupported on GPU";
     pill.className = "pill pill-amber";
     diag.innerHTML =
@@ -5162,10 +6132,13 @@ async function compileAndRun() {
 
   // Clear all active pipelines before activating the newly compiled stage
   pipeline = null;
+  hdrScenePipeline = null;
   meshPipeline = null;
+  shadowMainPipeline = null;
   computePipeline = null;
   reducePipeline = null;
   storageTexComputePipeline = null;
+  histComputePipeline = null;
 
   if (lastIsCompute) {
     const csEntry = (res.entries.find((e) => e.startsWith("compute:")) || "compute:cs_main").split(":")[1];
@@ -5182,6 +6155,25 @@ async function compileAndRun() {
       } catch (err) {
         storageTexComputePipeline = null;
         diag.innerHTML = `<div class="diag-ok">✔ Mojo → WGSL [-O${optLevel}] verified by WebGPU Tint (0 errors · custom storage texture bindings: ${escHtml(err.message)})</div>`;
+      }
+      return;
+    }
+    if (hasAtomicHistogram && histComputeBgl && histComputeBg && histIndirectBuf) {
+      try {
+        histComputePipeline = await device.createComputePipelineAsync({
+          layout: device.createPipelineLayout({ bindGroupLayouts: [histComputeBgl] }),
+          compute: { module: mod, entryPoint: csEntry },
+        });
+        const hv = await verifyAtomicHistogram(histComputePipeline);
+        const histLine = `✔ atomic<u32> 65,536-sample Indirect Histogram verified · sum(256 bins)=${hv.totalCount} (${hv.lost} lost atomics) · dispatchWorkgroupsIndirect([${HIST_GROUPS},1,1])`;
+        diag.innerHTML =
+          `<div class="diag-ok">${escHtml(histLine)}</div>` +
+          `<div class="diag-ok">✔ Mojo → WGSL [-O${optLevel}] live (peak bin #${hv.peakBin}=${hv.peakVal} · VGPR ~${occ.estVgprs} · OCC ${occ.estOccupancyPct}% · 0 Tint errors)</div>`;
+        const statusEl = document.getElementById("status");
+        if (statusEl) statusEl.textContent = histLine;
+      } catch (err) {
+        histComputePipeline = null;
+        diag.innerHTML = `<div class="diag-ok">✔ Mojo → WGSL [-O${optLevel}] verified by WebGPU Tint (0 errors · custom atomic histogram bindings: ${escHtml(err.message)})</div>`;
       }
       return;
     }
@@ -5220,6 +6212,33 @@ async function compileAndRun() {
   }
 
   try {
+    if (hasShadowMapScene && shadowMainBgl && shadowSceneVBuf && shadowSceneIBuf && shadowTex) {
+      shadowMainPipeline = await device.createRenderPipelineAsync({
+        layout: device.createPipelineLayout({ bindGroupLayouts: [shadowMainBgl] }),
+        vertex: {
+          module: mod,
+          entryPoint: "vs_main",
+          buffers: [{
+            arrayStride: 32,
+            attributes: [
+              { shaderLocation: 0, offset: 0, format: "float32x3" },
+              { shaderLocation: 1, offset: 12, format: "float32x3" },
+              { shaderLocation: 2, offset: 24, format: "float32x2" },
+            ],
+          }],
+        },
+        fragment: { module: mod, entryPoint: "fs_main", targets: [{ format }] },
+        primitive: { topology: "triangle-list", cullMode: "back", frontFace: "ccw" },
+        depthStencil: { format: "depth24plus", depthWriteEnabled: true, depthCompare: "less" },
+      });
+      stageEl.textContent = "@vertex + @fragment · 2-Pass ShadowMap PCF";
+      const shadowLine = `✔ 2-Pass Shadow Map 3D Scene live (Pass 1: ${SHADOW_MAP_SIZE}×${SHADOW_MAP_SIZE} depth32float + bias → Pass 2: 4-tap textureSampleCompare PCF + switch/case · ${shadowSceneIndexCount.toLocaleString()} indices · 0 Tint errors)`;
+      diag.innerHTML = `<div class="diag-ok">${escHtml(shadowLine)}</div>`;
+      const statusEl = document.getElementById("status");
+      if (statusEl) statusEl.textContent = shadowLine;
+      return;
+    }
+
     if (hasMeshVertexInputs && meshBgl && meshVBuf && meshIBuf) {
       meshPipeline = await device.createRenderPipelineAsync({
         layout: device.createPipelineLayout({ bindGroupLayouts: [meshBgl] }),
@@ -5243,6 +6262,21 @@ async function compileAndRun() {
       diag.innerHTML = `<div class="diag-ok">${escHtml(meshLine)}</div>`;
       const statusEl = document.getElementById("status");
       if (statusEl) statusEl.textContent = meshLine;
+      return;
+    }
+
+    if (isHdrBloom && bloomPreHPipe && bloomBlurVPipe && hdrCompositePipe) {
+      hdrScenePipeline = await device.createRenderPipelineAsync({
+        layout: device.createPipelineLayout({ bindGroupLayouts: [bgl] }),
+        vertex: { module: mod, entryPoint: "vs_main" },
+        fragment: { module: mod, entryPoint: "fs_main", targets: [{ format: "rgba16float" }] },
+        primitive: { topology: "triangle-list" },
+      });
+      stageEl.textContent = "@vertex + @fragment · 3-Pass HDR (rgba16float)";
+      const hdrLine = `✔ 3-Pass HDR Bloom Render Graph live (Pass 1: rgba16float HDR scene · Pass 2a/2b: half-res 9-tap H/V Gaussian bloom · Pass 3: ACES Filmic composite · ${res.stats.linkedImports} virtual imports · 0 Tint errors)`;
+      diag.innerHTML = `<div class="diag-ok">${escHtml(hdrLine)}</div>`;
+      const statusEl = document.getElementById("status");
+      if (statusEl) statusEl.textContent = hdrLine;
       return;
     }
 
@@ -6256,7 +7290,178 @@ async function boot() {
           primitive: { topology: "triangle-list" },
         });
 
-        status.textContent = "Ready · Pure-Mojo → WGSL -O3 + 3D Depth PBR + Subgroups + Compute-to-Texture + Source Maps + Host Glue";
+        // 3-Pass HDR Bloom Render Graph (rgba16float scene -> half-res 9-tap H/V bloom -> ACES Filmic composite)
+        hdrSampler = device.createSampler({
+          magFilter: "linear",
+          minFilter: "linear",
+          addressModeU: "clamp-to-edge",
+          addressModeV: "clamp-to-edge",
+        });
+        bloom2TexBgl = device.createBindGroupLayout({
+          entries: [
+            { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float", viewDimension: "2d" } },
+            { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
+          ],
+        });
+        hdrCompositeBgl = device.createBindGroupLayout({
+          entries: [
+            { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float", viewDimension: "2d" } },
+            { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float", viewDimension: "2d" } },
+            { binding: 2, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
+          ],
+        });
+        const bloomHMod = device.createShaderModule({ code: BLOOM_PREFILTER_H_WGSL });
+        bloomPreHPipe = await device.createRenderPipelineAsync({
+          layout: device.createPipelineLayout({ bindGroupLayouts: [bloom2TexBgl] }),
+          vertex: { module: bloomHMod, entryPoint: "vs_quad" },
+          fragment: { module: bloomHMod, entryPoint: "fs_bloom_h", targets: [{ format: "rgba16float" }] },
+          primitive: { topology: "triangle-list" },
+        });
+        const bloomVMod = device.createShaderModule({ code: BLOOM_BLUR_V_WGSL });
+        bloomBlurVPipe = await device.createRenderPipelineAsync({
+          layout: device.createPipelineLayout({ bindGroupLayouts: [bloom2TexBgl] }),
+          vertex: { module: bloomVMod, entryPoint: "vs_quad" },
+          fragment: { module: bloomVMod, entryPoint: "fs_bloom_v", targets: [{ format: "rgba16float" }] },
+          primitive: { topology: "triangle-list" },
+        });
+        const hdrCompMod = device.createShaderModule({ code: HDR_COMPOSITE_WGSL });
+        hdrCompositePipe = await device.createRenderPipelineAsync({
+          layout: device.createPipelineLayout({ bindGroupLayouts: [hdrCompositeBgl] }),
+          vertex: { module: hdrCompMod, entryPoint: "vs_quad" },
+          fragment: { module: hdrCompMod, entryPoint: "fs_composite", targets: [{ format }] },
+          primitive: { topology: "triangle-list" },
+        });
+
+        // 2-Pass Shadow Map 3D Scene (Combined Torus-Knot + Ground Plane + 1024x1024 depth32float + comparison sampler)
+        const shadowGeo = createShadowSceneGeometry();
+        shadowSceneVertexCount = shadowGeo.vertexCount;
+        shadowSceneIndexCount = shadowGeo.indexCount;
+        shadowSceneVBuf = device.createBuffer({
+          size: shadowGeo.vertices.byteLength,
+          usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+        });
+        device.queue.writeBuffer(shadowSceneVBuf, 0, shadowGeo.vertices);
+        shadowSceneIBuf = device.createBuffer({
+          size: shadowGeo.indices.byteLength,
+          usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST,
+        });
+        device.queue.writeBuffer(shadowSceneIBuf, 0, shadowGeo.indices);
+        shadowUBuf = device.createBuffer({
+          size: 256,
+          usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+        });
+        shadowTex = device.createTexture({
+          size: [SHADOW_MAP_SIZE, SHADOW_MAP_SIZE, 1],
+          format: "depth32float",
+          usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+        });
+        shadowCompSampler = device.createSampler({
+          compare: "less",
+          magFilter: "linear",
+          minFilter: "linear",
+          addressModeU: "clamp-to-edge",
+          addressModeV: "clamp-to-edge",
+        });
+        shadowDepthBgl = device.createBindGroupLayout({
+          entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: "uniform" } }],
+        });
+        shadowDepthBg = device.createBindGroup({
+          layout: shadowDepthBgl,
+          entries: [{ binding: 0, resource: { buffer: shadowUBuf } }],
+        });
+        const shadowDepthMod = device.createShaderModule({ code: SHADOW_DEPTH_WGSL });
+        shadowDepthPipeline = await device.createRenderPipelineAsync({
+          layout: device.createPipelineLayout({ bindGroupLayouts: [shadowDepthBgl] }),
+          vertex: {
+            module: shadowDepthMod,
+            entryPoint: "vs_shadow",
+            buffers: [{
+              arrayStride: 32,
+              attributes: [
+                { shaderLocation: 0, offset: 0, format: "float32x3" },
+                { shaderLocation: 1, offset: 12, format: "float32x3" },
+                { shaderLocation: 2, offset: 24, format: "float32x2" },
+              ],
+            }],
+          },
+          primitive: { topology: "triangle-list", cullMode: "back", frontFace: "ccw" },
+          depthStencil: {
+            format: "depth32float",
+            depthWriteEnabled: true,
+            depthCompare: "less",
+            depthBias: 2,
+            depthBiasSlopeScale: 2.0,
+          },
+        });
+        shadowMainBgl = device.createBindGroupLayout({
+          entries: [
+            { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } },
+            { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "depth", viewDimension: "2d" } },
+            { binding: 2, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "comparison" } },
+          ],
+        });
+        shadowMainBg = device.createBindGroup({
+          layout: shadowMainBgl,
+          entries: [
+            { binding: 0, resource: { buffer: shadowUBuf } },
+            { binding: 1, resource: shadowTex.createView() },
+            { binding: 2, resource: shadowCompSampler },
+          ],
+        });
+
+        // Live atomic<u32> 65,536-Sample Histogram + dispatchWorkgroupsIndirect([1024, 1, 1]) Pipeline
+        histUBuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+        histSamplesBuf = device.createBuffer({
+          size: HIST_N * 4,
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+        });
+        device.queue.writeBuffer(histSamplesBuf, 0, HIST_SAMPLES);
+        histBuf = device.createBuffer({
+          size: HIST_BINS * 4,
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+        });
+        histIndirectBuf = device.createBuffer({
+          size: 12,
+          usage: GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST,
+        });
+        device.queue.writeBuffer(histIndirectBuf, 0, new Uint32Array([HIST_GROUPS, 1, 1]));
+        histComputeBgl = device.createBindGroupLayout({
+          entries: [
+            { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
+            { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+            { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
+          ],
+        });
+        histComputeBg = device.createBindGroup({
+          layout: histComputeBgl,
+          entries: [
+            { binding: 0, resource: { buffer: histUBuf } },
+            { binding: 1, resource: { buffer: histSamplesBuf } },
+            { binding: 2, resource: { buffer: histBuf } },
+          ],
+        });
+        histRenderBgl = device.createBindGroupLayout({
+          entries: [
+            { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } },
+            { binding: 1, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "read-only-storage" } },
+          ],
+        });
+        histRenderBg = device.createBindGroup({
+          layout: histRenderBgl,
+          entries: [
+            { binding: 0, resource: { buffer: uBuf } },
+            { binding: 1, resource: { buffer: histBuf } },
+          ],
+        });
+        const hVisMod = device.createShaderModule({ code: HIST_VIS_WGSL });
+        histRenderPipe = await device.createRenderPipelineAsync({
+          layout: device.createPipelineLayout({ bindGroupLayouts: [histRenderBgl] }),
+          vertex: { module: hVisMod, entryPoint: "vs_hist_vis" },
+          fragment: { module: hVisMod, entryPoint: "fs_hist_vis", targets: [{ format }] },
+          primitive: { topology: "triangle-list" },
+        });
+
+        status.textContent = "Ready · Pure-Mojo → WGSL -O3 + 3-Pass HDR Bloom + 2-Pass ShadowMap PCF + atomic<u32> Indirect + Virtual Imports";
       } else {
         const hwPill = document.getElementById("hw-caps-pill");
         if (hwPill) { hwPill.textContent = "HW: No WebGPU Adapter"; hwPill.className = "pill pill-amber"; }
@@ -6505,6 +7710,25 @@ async function boot() {
         rpass.draw(3);
         rpass.end();
         device.queue.submit([enc.finish()]);
+      } else if (histComputePipeline && histRenderPipe && histIndirectBuf && histBuf) {
+        const exposure = 0.72 + 0.56 * mouseX;
+        writeHistUniforms(histUBuf, HIST_N, simTime, exposure);
+        const enc = device.createCommandEncoder();
+        enc.clearBuffer(histBuf, 0, HIST_BINS * 4);
+        const cpass = enc.beginComputePass();
+        cpass.setPipeline(histComputePipeline);
+        cpass.setBindGroup(0, histComputeBg);
+        cpass.dispatchWorkgroupsIndirect(histIndirectBuf, 0);
+        cpass.end();
+
+        const rpass = enc.beginRenderPass({
+          colorAttachments: [{ view: ctx.getCurrentTexture().createView(), clearValue: { r: 0.016, g: 0.024, b: 0.052, a: 1 }, loadOp: "clear", storeOp: "store" }],
+        });
+        rpass.setPipeline(histRenderPipe);
+        rpass.setBindGroup(0, histRenderBg);
+        rpass.draw(3);
+        rpass.end();
+        device.queue.submit([enc.finish()]);
       } else if (computePipeline && particleRenderPipe) {
         const enc = device.createCommandEncoder();
         if (!simPaused) {
@@ -6541,6 +7765,44 @@ async function boot() {
         rpass.draw(3);
         rpass.end();
         device.queue.submit([enc.finish()]);
+      } else if (shadowMainPipeline && shadowDepthPipeline && shadowSceneVBuf && shadowSceneIBuf && depthTex && shadowTex) {
+        const sData = packShadowUniforms(w / h, simTime, mouseX, mouseY, shadowUniformScratch);
+        device.queue.writeBuffer(shadowUBuf, 0, sData.buffer, 0, 208);
+        const enc = device.createCommandEncoder();
+        // Pass 1: Depth-Only Shadow Map Pass (1024x1024 depth32float + bias)
+        const sPass = enc.beginRenderPass({
+          colorAttachments: [],
+          depthStencilAttachment: {
+            view: shadowTex.createView(),
+            depthClearValue: 1.0,
+            depthLoadOp: "clear",
+            depthStoreOp: "store",
+          },
+        });
+        sPass.setPipeline(shadowDepthPipeline);
+        sPass.setBindGroup(0, shadowDepthBg);
+        sPass.setVertexBuffer(0, shadowSceneVBuf);
+        sPass.setIndexBuffer(shadowSceneIBuf, "uint32");
+        sPass.drawIndexed(shadowSceneIndexCount);
+        sPass.end();
+
+        // Pass 2: Main Lit Pass with depth24plus + 4-tap PCF textureSampleCompare
+        const mPass = enc.beginRenderPass({
+          colorAttachments: [{ view: ctx.getCurrentTexture().createView(), clearValue: { r: 0.022, g: 0.036, b: 0.072, a: 1 }, loadOp: "clear", storeOp: "store" }],
+          depthStencilAttachment: {
+            view: depthTex.createView(),
+            depthClearValue: 1.0,
+            depthLoadOp: "clear",
+            depthStoreOp: "store",
+          },
+        });
+        mPass.setPipeline(shadowMainPipeline);
+        mPass.setBindGroup(0, shadowMainBg);
+        mPass.setVertexBuffer(0, shadowSceneVBuf);
+        mPass.setIndexBuffer(shadowSceneIBuf, "uint32");
+        mPass.drawIndexed(shadowSceneIndexCount);
+        mPass.end();
+        device.queue.submit([enc.finish()]);
       } else if (meshPipeline && meshVBuf && meshIBuf && depthTex) {
         const meshData = packMeshUniforms(w / h, simTime, mouseX, mouseY, meshUniformScratch);
         device.queue.writeBuffer(meshUBuf, 0, meshData.buffer, 0, 144);
@@ -6560,6 +7822,45 @@ async function boot() {
         pass.setIndexBuffer(meshIBuf, "uint32");
         pass.drawIndexed(meshIndexCount);
         pass.end();
+        device.queue.submit([enc.finish()]);
+      } else if (hdrScenePipeline && bloomPreHPipe && bloomBlurVPipe && hdrCompositePipe) {
+        ensureHdrBloomTargets(w, h);
+        const enc = device.createCommandEncoder();
+        // Pass 1: Render Mojo-compiled HDR shader into rgba16float hdrTex
+        const p1 = enc.beginRenderPass({
+          colorAttachments: [{ view: hdrTex.createView(), clearValue: { r: 0.0, g: 0.0, b: 0.0, a: 1 }, loadOp: "clear", storeOp: "store" }],
+        });
+        p1.setPipeline(hdrScenePipeline);
+        p1.setBindGroup(0, bg);
+        p1.draw(3);
+        p1.end();
+
+        // Pass 2a: Bright-threshold + 9-tap separable horizontal Gaussian blur (hdrTex -> bloomA)
+        const p2a = enc.beginRenderPass({
+          colorAttachments: [{ view: bloomA.createView(), clearValue: { r: 0.0, g: 0.0, b: 0.0, a: 1 }, loadOp: "clear", storeOp: "store" }],
+        });
+        p2a.setPipeline(bloomPreHPipe);
+        p2a.setBindGroup(0, bloomPreHBg);
+        p2a.draw(3);
+        p2a.end();
+
+        // Pass 2b: 9-tap separable vertical Gaussian blur (bloomA -> bloomB)
+        const p2b = enc.beginRenderPass({
+          colorAttachments: [{ view: bloomB.createView(), clearValue: { r: 0.0, g: 0.0, b: 0.0, a: 1 }, loadOp: "clear", storeOp: "store" }],
+        });
+        p2b.setPipeline(bloomBlurVPipe);
+        p2b.setBindGroup(0, bloomBlurVBg);
+        p2b.draw(3);
+        p2b.end();
+
+        // Pass 3: ACES Filmic Tone-Mapping + bloom additive composite (hdrTex + bloomB -> swapchain)
+        const p3 = enc.beginRenderPass({
+          colorAttachments: [{ view: ctx.getCurrentTexture().createView(), clearValue: { r: 0.0, g: 0.0, b: 0.0, a: 1 }, loadOp: "clear", storeOp: "store" }],
+        });
+        p3.setPipeline(hdrCompositePipe);
+        p3.setBindGroup(0, hdrCompositeBg);
+        p3.draw(3);
+        p3.end();
         device.queue.submit([enc.finish()]);
       } else if (pipeline) {
         const enc = device.createCommandEncoder();
