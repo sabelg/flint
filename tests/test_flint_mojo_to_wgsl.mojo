@@ -49,9 +49,10 @@ Tests:
 """
 
 from std.collections import List
+from std.ffi import external_call
 from std.memory import bitcast
 from std.testing import assert_equal, assert_true
-from flint.platform.os import make_dirs, read_bytes, write_bytes
+from flint.platform.os import list_directory, make_dirs, read_bytes, remove_file, write_bytes
 from flint.render.mojo_host_bindings import (
     generate_mojo_host_bindings,
     generate_ts_host_bindings,
@@ -59,6 +60,7 @@ from flint.render.mojo_host_bindings import (
 )
 from flint.render.mojo_shader_ast import build_source_map, map_wgsl_line_to_mojo
 from flint.render.mojo_shader_bundle import (
+    compile_wgsl_body_to_spirv,
     verify_wgsl_spirv_cross_target_parity,
     write_shader_bundle_files,
     write_spirv_binary_file,
@@ -66,6 +68,7 @@ from flint.render.mojo_shader_bundle import (
 from flint.render.mojo_shader_linker import (
     compile_shader_bundle_incremental,
     link_mojo_shader_modules,
+    watch_shader_directory_inotify,
 )
 from flint.render.mojo_ssa_ir import (
     SsaFunction,
@@ -84,6 +87,7 @@ from flint.render.mojo_to_wgsl import (
 )
 from flint.render.mojo_vulkan_exec import (
     run_vulkan_compute_spv_and_verify,
+    run_vulkan_graphics_spv_and_verify,
     verify_spirv_module_on_vulkan,
 )
 from flint.render.spirv_validate import validate_spirv_module
@@ -173,7 +177,16 @@ def fs_main(uv: Vec2 @location(0)) -> Vec4 @location(0):
 
 def test_4_helper_inlining_and_algebraic_rewrites() raises:
     var src = String(
-"""def sq_add(a: Float32, b: Float32) -> Float32:
+"""struct GainParams:
+    gain: Float32
+    pad0: Float32
+    pad1: Float32
+    pad2: Float32
+
+@uniform(0, 0)
+var u: GainParams
+
+def sq_add(a: Float32, b: Float32) -> Float32:
     return a * a + b
 
 def unused_dead_helper(z: Float32) -> Float32:
@@ -191,10 +204,12 @@ def fs_main(uv: Vec2 @location(0)) -> Vec4 @location(0):
     var v = Vec3(uv.x, uv.y, 0.25)
     var rad = 0.75
     var acc = sq_add(p3, p4) + p05 + rsqrt_chain + safe_div
-    if length(v) < rad:
+    if length(v) < abs(rad):
         acc += 1.0
     if length(v) < 0.5:
         acc += 2.0
+    if length(v) < u.gain:
+        acc += 2.5
     if length(v) < rad + 1.0:
         acc += 3.0
     return Vec4(acc, acc, acc, 1.0)
@@ -213,13 +228,14 @@ def fs_main(uv: Vec2 @location(0)) -> Vec4 @location(0):
     assert_true(not ("fn unused_dead_helper(" in r3.wgsl))
     assert_true("fn sq_add(" in r0.wgsl)
 
-    # Algebraic rewrites (with post-strength constant folding & single-atom paren cleanup)
+    # Algebraic rewrites (with post-strength constant folding, sound nonneg length(), & single-atom paren cleanup)
     assert_true("(x * x * x)" in r3.wgsl)
     assert_true("((x * x) * (x * x))" in r3.wgsl)
     assert_true("sqrt(x)" in r3.wgsl)
     assert_true("inverseSqrt(x + 0.1)" in r3.wgsl)
-    assert_true("dot(v, v) < (rad * rad)" in r3.wgsl)
+    assert_true("dot(v, v) < (abs(rad) * abs(rad))" in r3.wgsl)
     assert_true("dot(v, v) < 0.25" in r3.wgsl)
+    assert_true("length(v) < u.gain" in r3.wgsl)  # signed runtime uniform MUST NOT be unsafely squared!
     assert_true("length(v) < rad + 1.0" in r3.wgsl)  # unsafe complex RHS kept untouched
     assert_true("uv.x * 0.5 + uv.y * 0.25 + uv.x * 0.125" in r3.wgsl)
     assert_true("uv.x / 2.05" in r3.wgsl)  # non-pow2 prefix not corrupted
@@ -2230,6 +2246,284 @@ def fs_main(uv: Vec2 @location(0)) -> Vec4 @location(0):
     )
 
 
+def _cleanup_temp_dir(dir_path: String):
+    var entries = list_directory(dir_path)
+    for i in range(len(entries)):
+        _ = remove_file(dir_path + "/" + entries[i])
+    var p = dir_path
+    _ = external_call["rmdir", Int32](p.as_c_string_span())
+    _ = p^
+
+
+def test_26_real_vulkan_graphics_offscreen_render() raises:
+    var r = compile_mojo_shader_to_wgsl(sample_mojo_pbr_raymarch_shader(), 3)
+    assert_true(r.ok)
+    assert_equal(len(r.errors), 0)
+
+    var v_spv = compile_wgsl_body_to_spirv(
+        "vertex",
+        r.wgsl,
+        r.uniforms_emitted,
+        r.primary_uniform_bytes,
+        r.uses_texture_sampler,
+        r.uses_workgroup_mem,
+    )
+    var f_spv = compile_wgsl_body_to_spirv(
+        "fragment",
+        r.wgsl,
+        r.uniforms_emitted,
+        r.primary_uniform_bytes,
+        r.uses_texture_sampler,
+        r.uses_workgroup_mem,
+    )
+    var vv = validate_spirv_module(v_spv[0])
+    var fv = validate_spirv_module(f_spv[0])
+    assert_true(vv.valid)
+    assert_equal(len(vv.errors), 0)
+    assert_true(fv.valid)
+    assert_equal(len(fv.errors), 0)
+
+    var ubo = List[Float32]()
+    ubo.append(Float32(1.0))
+    ubo.append(Float32(1.0))
+    ubo.append(Float32(0.5))
+    ubo.append(Float32(0.5))
+    var gfx = run_vulkan_graphics_spv_and_verify(v_spv[0], f_spv[0], ubo, 64, 64)
+    assert_true(gfx.vulkan_available)
+    assert_true(gfx.pipeline_created)
+    assert_true(gfx.rendered)
+    assert_equal(gfx.non_zero_pixels, 4096)
+    var dr = gfx.center_r - gfx.corner_r
+    var dg = gfx.center_g - gfx.corner_g
+    var db = gfx.center_b - gfx.corner_b
+    var diff_l1 = (dr if dr >= 0.0 else -dr) + (dg if dg >= 0.0 else -dg) + (db if db >= 0.0 else -db)
+    assert_true(diff_l1 > 0.01)
+    assert_true(gfx.parity_ok)
+
+    print(
+        "[PASS] Test 26 Real Vulkan Graphics Offscreen Render | device=",
+        gfx.device_name, "nonzero_px=", gfx.non_zero_pixels,
+        "center_rgb=(", gfx.center_r, gfx.center_g, gfx.center_b, ")",
+        "corner_rgb=(", gfx.corner_r, gfx.corner_g, gfx.corner_b, ")",
+        "parity_ok=", gfx.parity_ok,
+    )
+
+
+def test_27_active_ssa_ir_codegen_and_inotify_watch() raises:
+    # Part A: Active SSA IR Optimizing Codegen (multi-stmt inline + dominating GVN + pure dead-let DCE)
+    var ssa_src = String(
+"""def tone_curve(x: Float32, gain: Float32) -> Float32:
+    var scaled = x * gain
+    var biased = scaled + 0.125
+    return biased * biased
+
+@fragment
+def fs_main(uv: Vec2 @location(0)) -> Vec4 @location(0):
+    var curved = tone_curve(uv.x, 1.5)
+    var p1 = sin(uv.x * 3.0) + cos(uv.y * 2.0)
+    var p2 = cos(uv.y * 2.0) + sin(uv.x * 3.0)
+    var unused_dead_calc = sin(uv.x * 7.0) + cos(uv.y * 5.0)
+    return Vec4(curved + p1, p2, uv.y, 1.0)
+"""
+    )
+    var r = compile_mojo_shader_to_wgsl(ssa_src, 3)
+    assert_true(r.ok)
+    assert_equal(len(r.errors), 0)
+    assert_true(r.ssa_multi_inlined >= 1)
+    assert_true(r.ssa_gvn_rewritten >= 1)
+    assert_true(r.ssa_dce_removed >= 1)
+    assert_true("_inl0_" in r.wgsl)
+    assert_true("let p2 = p1;" in r.wgsl)
+    assert_true(not ("unused_dead_calc" in r.wgsl))
+
+    # Part B: Native Linux `inotify` Watch (bounded idle check with clean temp dir teardown)
+    var watch_dir = String("/tmp/flint_test27_inotify")
+    var out_dir = watch_dir + "/out"
+    _cleanup_temp_dir(out_dir)
+    _cleanup_temp_dir(watch_dir)
+    assert_true(make_dirs(out_dir))
+    assert_true(_write_text_file(watch_dir + "/scene.mojo", sample_mojo_compute_particle_shader()))
+
+    var wr = watch_shader_directory_inotify(watch_dir, out_dir, 3, 1, 50)
+    _cleanup_temp_dir(out_dir)
+    _cleanup_temp_dir(watch_dir)
+    assert_true(wr.ok)
+    assert_true(wr.inotify_ok)
+    assert_true(wr.initial_built >= 1)
+
+    print(
+        "[PASS] Test 27 Active SSA IR Codegen + Linux inotify Watch | ssa_gvn=",
+        r.ssa_gvn_rewritten, "ssa_dce=", r.ssa_dce_removed,
+        "ssa_multi_inlined=", r.ssa_multi_inlined,
+        "inotify_ok=", wr.inotify_ok, "initial_built=", wr.initial_built,
+    )
+
+
+def test_28_adversarial_bugfix_regression_guard() raises:
+    # Guard 1 (BUG 1): Sound `length(v) <op> r` — signed runtime vars & negative literals preserved;
+    # non-negative float literals & guaranteed non-negative builtins squared cleanly!
+    var len_src = String(
+"""struct LenUniforms:
+    gain: Float32
+    rad: Float32
+    pad0: Float32
+    pad1: Float32
+
+@uniform(0, 0)
+var u: LenUniforms
+
+@fragment
+def fs_main(uv: Vec2 @location(0)) -> Vec4 @location(0):
+    var v = Vec3(uv.x - 0.5, uv.y - 0.5, 0.25)
+    var acc: Float32 = 0.0
+    if length(v) < u.gain:
+        acc += 0.2
+    if length(v) < u.gain + 0.15:
+        acc += 0.3
+    if length(v) < -0.5:
+        acc += 0.4
+    if length(v) < 1.35:
+        acc += 0.5
+    if length(v) < abs(u.rad):
+        acc += 0.6
+    if length(v) <= saturate(u.rad):
+        acc += 0.7
+    return Vec4(acc, uv.x, uv.y, 1.0)
+"""
+    )
+    var r_len = compile_mojo_shader_to_wgsl(len_src, 3)
+    assert_true(r_len.ok)
+    assert_equal(len(r_len.errors), 0)
+    assert_true("length(v) < u.gain)" in r_len.wgsl)
+    assert_true("length(v) < u.gain + 0.15)" in r_len.wgsl)
+    assert_true("length(v) < -0.5)" in r_len.wgsl)
+    assert_true("dot(v, v) < 1.8225" in r_len.wgsl)
+    assert_true("dot(v, v) < (abs(u.rad) * abs(u.rad))" in r_len.wgsl)
+    assert_true("dot(v, v) <= (saturate(u.rad) * saturate(u.rad))" in r_len.wgsl)
+
+    # Guard 2 (BUG 2): Complete `mut` pointer lowering (`(*x)` + `&v` + forwarded ptr + `var` retained)
+    var mut_src = String(
+"""def bump(mut x: Float32, d: Float32):
+    x = x + d
+
+def scale_p(x: mut Float32, f: Float32):
+    x = x * f
+
+def forward_mut(mut acc: Float32, d: Float32, f: Float32):
+    bump(acc, d)
+    scale_p(acc, f)
+
+def twist(mut p: Vec3, k: Float32):
+    p.x = p.x + k
+
+@fragment
+def fs_main(uv: Vec2 @location(0)) -> Vec4 @location(0):
+    var v: Float32 = uv.x
+    var pv = Vec3(uv.x, uv.y, 0.5)
+    bump(v, 0.25)
+    forward_mut(v, 0.1, 1.5)
+    twist(pv, 0.2)
+    return Vec4(v, pv.x, pv.y, 1.0)
+"""
+    )
+    var r_mut = compile_mojo_shader_to_wgsl(mut_src, 3)
+    assert_true(r_mut.ok)
+    assert_equal(len(r_mut.errors), 0)
+    assert_true("fn bump(x: ptr<function, f32>, d: f32)" in r_mut.wgsl)
+    assert_true("fn scale_p(x: ptr<function, f32>, f: f32)" in r_mut.wgsl)
+    assert_true("(*x) = (*x) + d;" in r_mut.wgsl)
+    assert_true("(*x) = (*x) * f;" in r_mut.wgsl)
+    assert_true("bump(acc, d);" in r_mut.wgsl)
+    assert_true("scale_p(acc, f);" in r_mut.wgsl)
+    assert_true("(*p).x = (*p).x + k;" in r_mut.wgsl)
+    assert_true("bump(&v, 0.25);" in r_mut.wgsl)
+    assert_true("forward_mut(&v, 0.1, 1.5);" in r_mut.wgsl)
+    assert_true("twist(&pv, 0.2);" in r_mut.wgsl)
+    assert_true("var v: f32 = uv.x;" in r_mut.wgsl)
+    assert_true(not ("let v" in r_mut.wgsl))
+    assert_true("var pv = vec3<f32>(" in r_mut.wgsl)
+    assert_true(not ("let pv" in r_mut.wgsl))
+
+    # Guard 3 (BUG 5): Full call-graph 3-color DFS mutual & indirect recursion rejection + DAG allow
+    var mutual_src = String(
+"""def ping(x: Float32) -> Float32:
+    if x <= 0.0:
+        return 0.5
+    return pong(x - 1.0)
+
+def pong(x: Float32) -> Float32:
+    if x <= 0.0:
+        return 0.25
+    return ping(x - 1.0)
+
+@fragment
+def fs_main(uv: Vec2 @location(0)) -> Vec4 @location(0):
+    var v = ping(uv.x * 2.0)
+    return Vec4(v, uv.y, 0.5, 1.0)
+"""
+    )
+    var r_mut_rec = compile_mojo_shader_to_wgsl(mutual_src, 3)
+    assert_true(not r_mut_rec.ok)
+    var saw_mutual = False
+    for ei in range(len(r_mut_rec.errors)):
+        var em = r_mut_rec.errors[ei]
+        if ("recursion cycle detected" in em) and ("ping" in em) and ("pong" in em):
+            saw_mutual = True
+            break
+    assert_true(saw_mutual)
+
+    var tri_src = String(
+"""def alpha(x: Float32) -> Float32:
+    return beta(x) + 0.1
+
+def beta(x: Float32) -> Float32:
+    return gamma(x) + 0.2
+
+def gamma(x: Float32) -> Float32:
+    return alpha(x) + 0.3
+
+@fragment
+def fs_main(uv: Vec2 @location(0)) -> Vec4 @location(0):
+    var v = alpha(uv.x)
+    return Vec4(v, uv.y, 0.5, 1.0)
+"""
+    )
+    var r_tri = compile_mojo_shader_to_wgsl(tri_src, 3)
+    assert_true(not r_tri.ok)
+    var saw_tri = False
+    for ei in range(len(r_tri.errors)):
+        var em = r_tri.errors[ei]
+        if ("recursion cycle detected" in em) and ("alpha" in em) and ("beta" in em) and ("gamma" in em):
+            saw_tri = True
+            break
+    assert_true(saw_tri)
+
+    var dag_src = String(
+"""def leaf(x: Float32) -> Float32:
+    return x * 0.5 + 0.1
+
+def left_br(x: Float32) -> Float32:
+    return leaf(x) + 0.2
+
+def right_br(x: Float32) -> Float32:
+    return leaf(x) * 1.5
+
+@fragment
+def fs_main(uv: Vec2 @location(0)) -> Vec4 @location(0):
+    var a = left_br(uv.x)
+    var b = right_br(uv.y)
+    return Vec4(a, b, a + b, 1.0)
+"""
+    )
+    var r_dag = compile_mojo_shader_to_wgsl(dag_src, 3)
+    assert_true(r_dag.ok)
+    assert_equal(len(r_dag.errors), 0)
+
+    print(
+        "[PASS] Test 28 Adversarial Bug-Fix Regression Guard | sound_length=OK mut_ptr_lower=OK mutual_3cycle_blocked=OK dag_ok=True"
+    )
+
+
 def main() raises:
     print("=== Flint Pure-Mojo -> WGSL Optimizing Shader Compiler Verification ===")
     test_1_mojo_pbr_raymarch_o0_vs_o3()
@@ -2257,4 +2551,7 @@ def main() raises:
     test_23_spirv_matrix_subgroups_storage_tex_and_switch()
     test_24_multi_file_shader_linker_treeshake_and_incremental_cache()
     test_25_match_switch_depth_shadow_and_mut_params()
-    print("=== ALL 25 PURE-MOJO -> WGSL & SPIR-V PARITY TESTS PASSED (ZERO WARNINGS) ===")
+    test_26_real_vulkan_graphics_offscreen_render()
+    test_27_active_ssa_ir_codegen_and_inotify_watch()
+    test_28_adversarial_bugfix_regression_guard()
+    print("=== ALL 28 PURE-MOJO -> WGSL & SPIR-V PARITY TESTS PASSED (ZERO WARNINGS) ===")

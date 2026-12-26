@@ -21,8 +21,13 @@ Provides:
 """
 
 from std.collections import List
+from std.ffi import external_call
+from std.sys.info import CompilationTarget
 from flint.platform.os import (
+    close_fd,
     file_size,
+    is_directory,
+    list_directory,
     make_dirs,
     parent_directory,
     read_bytes,
@@ -95,6 +100,43 @@ struct IncrementalBuildResult(Copyable, Movable):
         self.wgsl_bytes = copy.wgsl_bytes
         self.spv_bytes = copy.spv_bytes
         self.ts_bytes = copy.ts_bytes
+        self.error = copy.error
+
+
+struct WatchSessionReport(Copyable, Movable):
+    var ok: Bool
+    var inotify_ok: Bool
+    var watch_dir: String
+    var out_dir: String
+    var shaders_scanned: Int
+    var initial_built: Int
+    var cache_hits: Int
+    var events_handled: Int
+    var rebuilds: Int
+    var error: String
+
+    def __init__(out self):
+        self.ok = False
+        self.inotify_ok = False
+        self.watch_dir = String("")
+        self.out_dir = String("")
+        self.shaders_scanned = 0
+        self.initial_built = 0
+        self.cache_hits = 0
+        self.events_handled = 0
+        self.rebuilds = 0
+        self.error = String("")
+
+    def __init__(out self, *, copy: Self):
+        self.ok = copy.ok
+        self.inotify_ok = copy.inotify_ok
+        self.watch_dir = copy.watch_dir
+        self.out_dir = copy.out_dir
+        self.shaders_scanned = copy.shaders_scanned
+        self.initial_built = copy.initial_built
+        self.cache_hits = copy.cache_hits
+        self.events_handled = copy.events_handled
+        self.rebuilds = copy.rebuilds
         self.error = copy.error
 
 
@@ -1359,3 +1401,275 @@ def compile_shader_bundle_incremental(
     res.spv_bytes = len(parity.primary_spirv_words) * 4
     res.ts_bytes = ts_code.byte_length()
     return res^
+
+
+# ============================================================================
+# 5. Native Linux `inotify` Hot-Reload Shader Watch Daemon
+# ============================================================================
+
+
+comptime _IN_MODIFY: UInt32 = 0x00000002
+comptime _IN_CLOSE_WRITE: UInt32 = 0x00000008
+comptime _IN_MOVED_TO: UInt32 = 0x00000080
+comptime _IN_CREATE: UInt32 = 0x00000100
+comptime _IN_WATCH_MASK: UInt32 = _IN_CLOSE_WRITE | _IN_MODIFY | _IN_MOVED_TO | _IN_CREATE  # 0x18A
+comptime _IN_NONBLOCK: Int32 = 0x800
+comptime _POLLIN: UInt8 = 1
+
+
+def _list_mojo_files_in_dir(dir_path: String) -> List[String]:
+    """Lists all `*.mojo` regular file paths inside `dir_path` (sorted bytewise via `list_directory`)."""
+    var out = List[String]()
+    if dir_path.byte_length() == 0:
+        return out^
+    var entries = list_directory(dir_path)
+    for i in range(len(entries)):
+        var name = entries[i]
+        if not name.endswith(".mojo"):
+            continue
+        var full = _join_path(dir_path, name)
+        if is_directory(full):
+            continue
+        out.append(full)
+    return out^
+
+
+def _is_shader_entry_source(src: String) -> Bool:
+    """Returns True if `src` contains a `@vertex`, `@fragment`, or `@compute` shader entry decorator."""
+    var lines = _split_lines(src)
+    for i in range(len(lines)):
+        var trimmed = _strip(_strip_inline_comment(lines[i]))
+        if (
+            trimmed.startswith("@vertex")
+            or trimmed.startswith("@fragment")
+            or trimmed.startswith("@compute")
+        ):
+            return True
+    return False
+
+
+def watch_shader_directory_inotify(
+    watch_dir: String,
+    out_dir: String,
+    opt_level: Int = 3,
+    max_events: Int = 1,
+    timeout_ms: Int = 250,
+) -> WatchSessionReport:
+    """Watches `watch_dir` via native Linux `inotify` + `poll`, performing incremental shader bundle rebuilds."""
+    var rep = WatchSessionReport()
+    rep.watch_dir = watch_dir
+    rep.out_dir = out_dir
+
+    if watch_dir.byte_length() == 0 or not is_directory(watch_dir):
+        rep.error = "Watch directory not found: `" + watch_dir + "`"
+        return rep^
+
+    if out_dir.byte_length() > 0:
+        _ = make_dirs(out_dir)
+
+    # Step 1: Initial scan & incremental build of all entry shaders in watch_dir
+    var initial_files = _list_mojo_files_in_dir(watch_dir)
+    var build_failed = False
+    for i in range(len(initial_files)):
+        var fpath = initial_files[i]
+        var fsrc = _bytes_to_string(read_bytes(fpath))
+        if not _is_shader_entry_source(fsrc):
+            continue
+        rep.shaders_scanned += 1
+        var b = compile_shader_bundle_incremental(fpath, out_dir, opt_level)
+        if not b.ok:
+            build_failed = True
+            if rep.error.byte_length() == 0:
+                rep.error = fpath + ": " + b.error
+        elif b.cache_hit:
+            rep.cache_hits += 1
+        else:
+            rep.initial_built += 1
+
+    # Step 2: Initialize real Linux inotify_init1(IN_NONBLOCK) + inotify_add_watch
+    var fd: Int32
+    comptime if CompilationTarget.is_linux():
+        fd = external_call["inotify_init1", Int32](_IN_NONBLOCK)
+        if fd >= Int32(0):
+            var dir_copy = watch_dir
+            var wd = external_call["inotify_add_watch", Int32](
+                fd, dir_copy.as_c_string_span(), _IN_WATCH_MASK
+            )
+            _ = dir_copy^
+            if wd >= Int32(0):
+                rep.inotify_ok = True
+            else:
+                close_fd(Int(fd))
+                fd = Int32(-1)
+                if rep.error.byte_length() == 0:
+                    rep.error = "inotify_add_watch failed for `" + watch_dir + "`"
+        else:
+            if rep.error.byte_length() == 0:
+                rep.error = "inotify_init1 failed"
+    else:
+        fd = Int32(-1)
+        if rep.error.byte_length() == 0:
+            rep.error = "inotify watch is only supported on Linux"
+
+    if not rep.inotify_ok or fd < Int32(0):
+        rep.ok = False
+        return rep^
+
+    # Step 3: Bounded poll loop handling live inotify events and triggering incremental rebuilds
+    comptime if CompilationTarget.is_linux():
+        var pfd = List[UInt8](length=8, fill=0)
+        var fd_u32 = UInt32(Int(fd))
+        pfd[0] = UInt8(fd_u32 & 0xFF)
+        pfd[1] = UInt8((fd_u32 >> 8) & 0xFF)
+        pfd[2] = UInt8((fd_u32 >> 16) & 0xFF)
+        pfd[3] = UInt8((fd_u32 >> 24) & 0xFF)
+        pfd[4] = _POLLIN
+        pfd[5] = UInt8(0)
+        var ev_buf = List[UInt8](length=4096, fill=0)
+
+        while True:
+            if max_events > 0 and rep.events_handled >= max_events:
+                break
+
+            pfd[6] = UInt8(0)
+            pfd[7] = UInt8(0)
+            var prc = external_call["poll", Int32](
+                pfd.unsafe_ptr(), UInt64(1), Int32(timeout_ms)
+            )
+            if prc <= Int32(0):
+                if max_events > 0 or prc < Int32(0):
+                    break
+                continue
+
+            # Drain pending inotify_event structs from fd
+            var bytes_read = 0
+            while True:
+                var n = Int(
+                    external_call["read", Int64](
+                        fd, ev_buf.unsafe_ptr(), Int64(4096)
+                    )
+                )
+                if n <= 0:
+                    break
+                bytes_read += n
+
+            # Coalesce rapid O_TRUNC + write + close bursts (up to 5 x 10ms) so reads see complete file contents
+            var coalesce_iters = 0
+            while coalesce_iters < 5:
+                pfd[6] = UInt8(0)
+                pfd[7] = UInt8(0)
+                var more = external_call["poll", Int32](
+                    pfd.unsafe_ptr(), UInt64(1), Int32(10)
+                )
+                if more <= Int32(0):
+                    break
+                var extra_read = 0
+                while True:
+                    var n = Int(
+                        external_call["read", Int64](
+                            fd, ev_buf.unsafe_ptr(), Int64(4096)
+                        )
+                    )
+                    if n <= 0:
+                        break
+                    extra_read += n
+                if extra_read <= 0:
+                    break
+                bytes_read += extra_read
+                coalesce_iters += 1
+
+            if bytes_read <= 0:
+                if max_events > 0:
+                    break
+                continue
+
+            rep.events_handled += 1
+
+            # Re-scan all entry shaders in watch_dir & incrementally rebuild affected bundles
+            var cur_files = _list_mojo_files_in_dir(watch_dir)
+            var round_failed = False
+            var round_error = String("")
+            var round_scanned = 0
+            for fi in range(len(cur_files)):
+                var fpath = cur_files[fi]
+                var fsrc = _bytes_to_string(read_bytes(fpath))
+                if not _is_shader_entry_source(fsrc):
+                    continue
+                round_scanned += 1
+                var b = compile_shader_bundle_incremental(fpath, out_dir, opt_level)
+                if not b.ok:
+                    round_failed = True
+                    if round_error.byte_length() == 0:
+                        round_error = fpath + ": " + b.error
+                elif b.cache_hit:
+                    rep.cache_hits += 1
+                else:
+                    rep.rebuilds += 1
+
+            if round_scanned > rep.shaders_scanned:
+                rep.shaders_scanned = round_scanned
+            build_failed = round_failed
+            if round_failed:
+                rep.error = round_error
+            else:
+                rep.error = String("")
+
+        _ = ev_buf^
+        _ = pfd^
+        close_fd(Int(fd))
+
+    rep.ok = rep.inotify_ok and not build_failed
+    return rep^
+
+
+def _watch_json_bool(v: Bool) -> String:
+    return String("true") if v else String("false")
+
+
+def _watch_json_escape(s: String) -> String:
+    var b = s.as_bytes()
+    var out = String("")
+    for i in range(len(b)):
+        var c = b[i]
+        if c == UInt8(34):
+            out += '\\"'
+        elif c == UInt8(92):
+            out += "\\\\"
+        elif c == UInt8(10):
+            out += "\\n"
+        elif c == UInt8(13):
+            out += "\\r"
+        elif c == UInt8(9):
+            out += "\\t"
+        else:
+            out += chr(Int(c))
+    return out
+
+
+def format_watch_report_json(r: WatchSessionReport) -> String:
+    """Formats a `WatchSessionReport` as JSON fields for CLI/MCP watch mode responses."""
+    var err_count = 0 if r.ok else 1
+    return (
+        String('"inotify_ok": ')
+        + _watch_json_bool(r.inotify_ok)
+        + ', "watch_dir": "'
+        + _watch_json_escape(r.watch_dir)
+        + '", "out_dir": "'
+        + _watch_json_escape(r.out_dir)
+        + '", "shaders_scanned": '
+        + String(r.shaders_scanned)
+        + ', "initial_built": '
+        + String(r.initial_built)
+        + ', "cache_hits": '
+        + String(r.cache_hits)
+        + ', "events_handled": '
+        + String(r.events_handled)
+        + ', "rebuilds": '
+        + String(r.rebuilds)
+        + ', "error": "'
+        + _watch_json_escape(r.error)
+        + '", "errors": '
+        + String(err_count)
+        + ', "ok": '
+        + _watch_json_bool(r.ok)
+    )

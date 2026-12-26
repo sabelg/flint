@@ -144,6 +144,7 @@ from flint.render.mojo_host_bindings import (
     write_host_binding_files,
 )
 from flint.render.mojo_shader_bundle import (
+    compile_wgsl_body_to_spirv,
     format_bundle_parity_json,
     verify_wgsl_spirv_cross_target_parity,
     write_shader_bundle_files,
@@ -151,7 +152,9 @@ from flint.render.mojo_shader_bundle import (
 )
 from flint.render.mojo_shader_linker import (
     compile_shader_bundle_incremental,
+    format_watch_report_json,
     link_mojo_shader_modules,
+    watch_shader_directory_inotify,
 )
 from flint.render.mojo_ssa_ir import analyze_wgsl_with_ssa_ir
 from flint.render.mojo_to_wgsl import (
@@ -163,7 +166,9 @@ from flint.render.mojo_to_wgsl import (
 )
 from flint.render.mojo_vulkan_exec import (
     format_vulkan_exec_json,
+    format_vulkan_gfx_json,
     run_vulkan_compute_spv_and_verify,
+    run_vulkan_graphics_spv_and_verify,
     verify_spirv_module_on_vulkan,
 )
 from flint.procedural.cad_dsl_gpu import lint_part, preset_steel_flange
@@ -2549,6 +2554,19 @@ def _split_ws_tokens(s: String) -> List[String]:
     return toks^
 
 
+def _parse_nonneg_int(s: String, default_val: Int) -> Int:
+    var b = s.as_bytes()
+    if len(b) == 0:
+        return default_val
+    var val = 0
+    for i in range(len(b)):
+        var c = b[i]
+        if c < UInt8(48) or c > UInt8(57):
+            return default_val
+        val = val * 10 + Int(c - UInt8(48))
+    return val
+
+
 def _cmd_mojo_wgsl(extra_arg: String = "") -> String:
     """Compile Pure-Mojo 1.3 GPU shader source into validated WebGPU WGSL + SPIR-V parity + optional bundle/report files."""
     var src: String
@@ -2561,8 +2579,13 @@ def _cmd_mojo_wgsl(extra_arg: String = "") -> String:
     var out_ts_path = String("")
     var out_mojo_bind_path = String("")
     var incremental_dir = String("")
+    var watch_dir = String("")
+    var watch_out_dir = String("")
+    var watch_max_events: Int = 1
+    var watch_timeout_ms: Int = 250
     var verify_vulkan = False
     var verify_vulkan_dispatch = False
+    var verify_vulkan_gfx = False
     var ssa_analyze = False
     var src_arg = String("")
 
@@ -2604,12 +2627,27 @@ def _cmd_mojo_wgsl(extra_arg: String = "") -> String:
         elif tok == "--incremental" and ti + 1 < len(toks):
             incremental_dir = toks[ti + 1]
             ti += 2
+        elif tok == "--watch" and ti + 1 < len(toks):
+            watch_dir = toks[ti + 1]
+            ti += 2
+        elif tok == "--out-dir" and ti + 1 < len(toks):
+            watch_out_dir = toks[ti + 1]
+            ti += 2
+        elif tok == "--max-events" and ti + 1 < len(toks):
+            watch_max_events = _parse_nonneg_int(toks[ti + 1], 1)
+            ti += 2
+        elif tok == "--timeout-ms" and ti + 1 < len(toks):
+            watch_timeout_ms = _parse_nonneg_int(toks[ti + 1], 250)
+            ti += 2
         elif tok == "--verify-vulkan":
             verify_vulkan = True
             ti += 1
         elif tok == "--verify-vulkan-compute":
             verify_vulkan = True
             verify_vulkan_dispatch = True
+            ti += 1
+        elif tok == "--verify-vulkan-gfx":
+            verify_vulkan_gfx = True
             ti += 1
         elif tok == "--ssa-analyze":
             ssa_analyze = True
@@ -2622,6 +2660,17 @@ def _cmd_mojo_wgsl(extra_arg: String = "") -> String:
         else:
             src_arg = tok
             ti += 1
+
+    if watch_dir.byte_length() > 0:
+        var eff_out_dir = watch_out_dir if watch_out_dir.byte_length() > 0 else watch_dir
+        var wr = watch_shader_directory_inotify(
+            watch_dir, eff_out_dir, opt_level, watch_max_events, watch_timeout_ms
+        )
+        return (
+            '{"command": "mojo-wgsl", "mode": "watch", '
+            + format_watch_report_json(wr)
+            + "}"
+        )
 
     if incremental_dir.byte_length() > 0:
         if (
@@ -2779,6 +2828,12 @@ def _cmd_mojo_wgsl(extra_arg: String = "") -> String:
         + String(r.methods_lowered)
         + ', "generics_monomorphized": '
         + String(r.generics_monomorphized)
+        + ', "ssa_gvn_rewritten": '
+        + String(r.ssa_gvn_rewritten)
+        + ', "ssa_dce_removed": '
+        + String(r.ssa_dce_removed)
+        + ', "ssa_multi_inlined": '
+        + String(r.ssa_multi_inlined)
         + ', "wgsl_bytes": '
         + String(r.wgsl.byte_length())
         + ', "compute_ok": '
@@ -2827,6 +2882,36 @@ def _cmd_mojo_wgsl(extra_arg: String = "") -> String:
             if vk_rep.vulkan_available and not vk_rep.parity_ok:
                 vk_ok = False
 
+    var vk_gfx_ok = True
+    if verify_vulkan_gfx:
+        var v_spv = compile_wgsl_body_to_spirv(
+            "vertex",
+            r.wgsl,
+            r.uniforms_emitted,
+            r.primary_uniform_bytes,
+            r.uses_texture_sampler,
+            r.uses_workgroup_mem,
+        )
+        var f_spv = compile_wgsl_body_to_spirv(
+            "fragment",
+            r.wgsl,
+            r.uniforms_emitted,
+            r.primary_uniform_bytes,
+            r.uses_texture_sampler,
+            r.uses_workgroup_mem,
+        )
+        var gfx_ubo = List[Float32]()
+        gfx_ubo.append(Float32(1.0))
+        gfx_ubo.append(Float32(1.0))
+        gfx_ubo.append(Float32(0.5))
+        gfx_ubo.append(Float32(0.5))
+        var gfx_rep = run_vulkan_graphics_spv_and_verify(
+            v_spv[0], f_spv[0], gfx_ubo, 64, 64
+        )
+        report_prefix += ", " + format_vulkan_gfx_json(gfx_rep)
+        if not gfx_rep.parity_ok:
+            vk_gfx_ok = False
+
     var ssa_ok = True
     if ssa_analyze:
         var ssa_rep = analyze_wgsl_with_ssa_ir(r.wgsl)
@@ -2842,7 +2927,7 @@ def _cmd_mojo_wgsl(extra_arg: String = "") -> String:
         if not ssa_uniformity_ok:
             ssa_ok = False
 
-    var base_ok = r.ok and r_comp.ok and parity.parity_ok and write_ok and vk_ok and ssa_ok
+    var base_ok = r.ok and r_comp.ok and parity.parity_ok and write_ok and vk_ok and vk_gfx_ok and ssa_ok
     var report_written = False
     if out_report_path.byte_length() > 0:
         var base_errors = 0 if base_ok else max(1, len(r.errors))

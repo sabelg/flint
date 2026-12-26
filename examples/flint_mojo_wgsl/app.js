@@ -1931,6 +1931,29 @@ function formatI32Bound(raw) {
   return `i32(${t})`;
 }
 
+function isProvenNonNegativeExpr(expr) {
+  let t = expr.trim();
+  while (t.startsWith("(") && findMatchingParen(t, 0) === t.length - 1) {
+    t = t.slice(1, -1).trim();
+  }
+  if (!t || t.startsWith("-")) return { ok: false, isLit: false, val: 0 };
+  if (/^(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+-]?\d+)?f?$/.test(t)) {
+    const val = parseFloat(t);
+    if (Number.isFinite(val) && val >= 0) {
+      return { ok: true, isLit: true, val };
+    }
+    return { ok: false, isLit: false, val: 0 };
+  }
+  const bm = t.match(/^(?:abs|saturate|length|distance|sqrt|exp|exp2)\s*\(/);
+  if (bm) {
+    const lp = t.indexOf("(");
+    if (findMatchingParen(t, lp) === t.length - 1) {
+      return { ok: true, isLit: false, val: 0 };
+    }
+  }
+  return { ok: false, isLit: false, val: 0 };
+}
+
 function optimizeStrength(expr, stats) {
   let s = expr;
 
@@ -2075,12 +2098,15 @@ function optimizeStrength(expr, stats) {
     cur = idx + 4;
   }
 
-  // 3. length(v) < r  (and <=, >, >=) -> dot(v, v) < (r * r) (with constant folding)
+  // 3. length(v) < r  (and <=, >, >=) -> dot(v, v) < (r * r) ONLY when r is statically proven non-negative
   cur = 0;
   while (true) {
     const idx = s.indexOf("length(", cur);
     if (idx < 0) break;
     if (idx > 0 && /[A-Za-z0-9_.]/.test(s[idx - 1])) { cur = idx + 7; continue; }
+    let prevIdx = idx - 1;
+    while (prevIdx >= 0 && /\s/.test(s[prevIdx])) prevIdx--;
+    if (prevIdx >= 0 && /[+\-*/%]/.test(s[prevIdx])) { cur = idx + 7; continue; }
     const rp = findMatchingParen(s, idx + 6);
     if (rp < 0) break;
     const after = s.slice(rp + 1);
@@ -2097,17 +2123,22 @@ function optimizeStrength(expr, stats) {
           if (pDepth === 0) break;
           pDepth--;
         } else if (pDepth === 0) {
-          if (ch === "," || ch === ";") break;
-          if ((ch === "&" && s[end + 1] === "&") || (ch === "|" && s[end + 1] === "|")) break;
+          if (ch === "," || ch === ";" || ch === "?" || ch === ":") break;
+          if (
+            (ch === "&" && s[end + 1] === "&") ||
+            (ch === "|" && s[end + 1] === "|") ||
+            (ch === "=" && s[end + 1] === "=") ||
+            (ch === "!" && s[end + 1] === "=")
+          ) break;
         }
         end++;
       }
       const rExpr = s.slice(rhsStart, end).trim();
-      if (rExpr && !rExpr.startsWith("-")) {
+      const nn = isProvenNonNegativeExpr(rExpr);
+      if (nn.ok) {
         let rhsSq;
-        if (/^(?:\d+\.\d+|\d+)$/.test(rExpr)) {
-          const rv = parseFloat(rExpr);
-          rhsSq = formatFoldedFloat(rv * rv);
+        if (nn.isLit) {
+          rhsSq = formatFoldedFloat(nn.val * nn.val);
         } else {
           const wr = wrapAtom(rExpr);
           rhsSq = `(${wr} * ${wr})`;
@@ -3592,12 +3623,49 @@ function compileMojoToWGSL(src, optLevel = 3) {
   const tag = optLevel >= 2 ? "-O3 (LICM + CSE + Inline + 4-tap + FMA + comptime)" : "-O0 (unoptimized baseline)";
   const headerLine = `// Compiled from Pure Mojo 1.3 -> WebGPU WGSL by Flint MojoGPU Compiler [${tag}]`;
   const bodyRecords = [];
-  const emitLine = (text, mojoLine = 0) => {
-    bodyRecords.push({ text, mojoLine });
-  };
+  const userFnLines = new Map();
+  const callGraph = new Map();
+  const callSiteLine = new Map();
   let pendingStage = "", pendingWG = "64, 1, 1", pendingBind = null;
   let curStructDef = null, inFunc = false, curFn = "", skipIndent = -1;
-  const bInd = [], bKind = [];
+  const bInd = [], bKind = [], bNonUniform = [];
+  const BASE_NON_UNIFORM_VARS = [
+    "gid", "lid", "global_invocation_id", "local_invocation_id",
+    "sg_inv", "subgroup_invocation_id", "inp", "uv",
+  ];
+  let nonUniformVars = new Set(BASE_NON_UNIFORM_VARS);
+  let hasNonUniformReturn = false;
+  const exprIsNonUniform = (expr) => {
+    if (!expr) return false;
+    const re = /\b([A-Za-z_][A-Za-z0-9_]*)\b/g;
+    let m;
+    while ((m = re.exec(expr)) !== null) {
+      if (m.index > 0 && expr[m.index - 1] === ".") continue;
+      if (nonUniformVars.has(m[1])) return true;
+    }
+    return false;
+  };
+  const recordCallsInCode = (codeStr, lno) => {
+    if (!curFn || !codeStr || userFnLines.size === 0) return;
+    const re = /\b([A-Za-z_][A-Za-z0-9_]*)\s*\(/g;
+    let m;
+    while ((m = re.exec(codeStr)) !== null) {
+      if (m.index > 0 && codeStr[m.index - 1] === ".") continue;
+      const callee = m[1];
+      if (userFnLines.has(callee)) {
+        if (!callGraph.has(curFn)) callGraph.set(curFn, new Set());
+        callGraph.get(curFn).add(callee);
+        const edgeKey = `${curFn}->${callee}`;
+        if (!callSiteLine.has(edgeKey)) callSiteLine.set(edgeKey, lno);
+      }
+    }
+  };
+  const emitLine = (text, mojoLine = 0) => {
+    if (inFunc && curFn) {
+      recordCallsInCode(text.split("//")[0], mojoLine);
+    }
+    bodyRecords.push({ text, mojoLine });
+  };
   const emittedStructMap = new Map();
   const globalVarTypes = new Map();
   let localVarTypes = new Map();
@@ -3606,13 +3674,15 @@ function compileMojoToWGSL(src, optLevel = 3) {
   // Working queue so `comptime for` can cleanly splice unrolled statements
   const queue = pre.queue.map((l) => ({ ...l }));
 
-  // Pre-scan function signatures to identify `mut` pointer parameters (`ptr<function, T>`)
+  // Pre-scan function signatures to identify `mut` pointer parameters (`ptr<function, T>`) and user functions
   const fnMutParamIndices = new Map();
   for (const q of queue) {
     if (q.indent === 0 && q.text.startsWith("def ")) {
       const lp = q.text.indexOf("("), rp = findMatchingParen(q.text, lp);
       if (lp > 4 && rp > lp) {
         const fnName = q.text.slice(4, lp).trim();
+        userFnLines.set(fnName, q.lno);
+        if (!callGraph.has(fnName)) callGraph.set(fnName, new Set());
         const rawParams = splitTopLevel(q.text.slice(lp + 1, rp));
         const mutSet = new Set();
         for (let pi = 0; pi < rawParams.length; pi++) {
@@ -3691,13 +3761,14 @@ function compileMojoToWGSL(src, optLevel = 3) {
     if (inFunc) {
       while (bInd.length > 0 && indent <= bInd[bInd.length - 1]) {
         if (indent === bInd[bInd.length - 1] && (trimmed.startsWith("elif ") || trimmed === "else:") && bKind[bKind.length - 1] === "if") break;
-        bInd.pop(); bKind.pop();
+        bInd.pop(); bKind.pop(); bNonUniform.pop();
         emitLine("    ".repeat(bInd.length + 1) + "}", lno);
       }
       if (indent === 0) {
         emitLine("}", lno);
         emitLine("", 0);
         inFunc = false; curFn = ""; curMutParams = new Set();
+        bNonUniform.length = 0; hasNonUniformReturn = false; nonUniformVars = new Set(BASE_NON_UNIFORM_VARS);
       }
     }
 
@@ -3817,11 +3888,24 @@ function compileMojoToWGSL(src, optLevel = 3) {
       const rawParamList = splitTopLevel(trimmed.slice(lp + 1, rp));
       localVarTypes = new Map(globalVarTypes);
       curMutParams = new Set();
+      nonUniformVars = new Set(BASE_NON_UNIFORM_VARS);
+      hasNonUniformReturn = false;
+      bNonUniform.length = 0;
+      const isEntryFn = pendingStage === "vertex" || pendingStage === "fragment" || pendingStage === "compute";
       for (const rpItem of rawParamList) {
         const pp = parseMojoParam(rpItem);
         if (pp.isMut && pp.name) curMutParams.add(pp.name);
         if (pp.name && pp.rawType && declaredStructs.has(pp.rawType)) {
           localVarTypes.set(pp.name, pp.rawType);
+        }
+        if (pp.name) {
+          if (!isEntryFn) {
+            nonUniformVars.add(pp.name);
+          } else if (
+            /@builtin\(\s*(?:global_invocation_id|local_invocation_id|local_invocation_index|subgroup_invocation_id|vertex_index|instance_index|position|frag_coord|sample_index)\s*\)|@location\(/.test(pp.attr)
+          ) {
+            nonUniformVars.add(pp.name);
+          }
         }
       }
       const params = rawParamList.map(formatParam).join(", ");
@@ -3840,10 +3924,18 @@ function compileMojoToWGSL(src, optLevel = 3) {
 
     if (inFunc) {
       const pad = "    ".repeat(bInd.length + 1 + (item.extraIndent || 0));
-      if (curFn && new RegExp(`\\b${curFn}\\s*\\(`).test(trimmed))
-        errors.push(`Line ${lno}: recursion (\`${curFn}\`) is forbidden in WebGPU WGSL`);
-      if (/\bworkgroup_barrier\b/.test(trimmed) && bKind.includes("if"))
-        errors.push(`Line ${lno}: WebGPU uniformity violation — \`workgroup_barrier()\` cannot execute inside a divergent \`if\` branch`);
+      const inNonUniformBranch = bNonUniform.includes(true);
+      const uniformOpMatch = trimmed.match(
+        /\b(workgroup_barrier|workgroupBarrier|storage_barrier|storageBarrier|subgroup_add|subgroupAdd|subgroup_shuffle|subgroupShuffle|subgroup_ballot|subgroupBallot|subgroup_min|subgroupMin|subgroup_max|subgroupMax|subgroup_broadcast|subgroupBroadcast)\s*\(/
+      );
+      if (uniformOpMatch) {
+        const opName = uniformOpMatch[1];
+        if (inNonUniformBranch) {
+          errors.push(`Line ${lno}: WGSL §14 uniformity violation — \`${opName}()\` cannot execute inside a divergent control-flow branch`);
+        } else if (hasNonUniformReturn) {
+          errors.push(`Line ${lno}: WGSL §14 uniformity violation: workgroup_barrier()/subgroup_add() after non-uniform early return (\`${opName}()\`)`);
+        }
+      }
 
       // comptime for i in range(N): unrolling (N <= 16)
       const cfm = trimmed.match(/^comptime\s+for\s+(\w+)\s+in\s+range\((.*)\):$/);
@@ -3894,7 +3986,9 @@ function compileMojoToWGSL(src, optLevel = 3) {
         const a = args.length >= 2 ? formatI32Bound(lowerExpr(args[0], true)) : "0i";
         const b = args.length >= 2 ? formatI32Bound(lowerExpr(args[1], true)) : formatI32Bound(lowerExpr(args[0], true));
         emitLine(`${pad}for (var ${loopVar}: i32 = ${a}; ${loopVar} < ${b}; ${loopVar}++) {`, lno);
-        bInd.push(indent); bKind.push("for"); continue;
+        const cfLoopNU = exprIsNonUniform(cfm[2]);
+        if (inNonUniformBranch || cfLoopNU) nonUniformVars.add(loopVar);
+        bInd.push(indent); bKind.push("for"); bNonUniform.push(cfLoopNU); continue;
       }
 
       if ((trimmed.startsWith("if ") || trimmed.startsWith("comptime if ")) && trimmed.endsWith(":")) {
@@ -3962,24 +4056,29 @@ function compileMojoToWGSL(src, optLevel = 3) {
         }
         let cond = lowerExpr(condRaw, true);
         if (optLevel >= 2) cond = optimizeStrength(cond, stats);
-        emitLine(`${pad}if (${cond}) {`, lno); bInd.push(indent); bKind.push("if"); continue;
+        emitLine(`${pad}if (${cond}) {`, lno); bInd.push(indent); bKind.push("if"); bNonUniform.push(exprIsNonUniform(condRaw)); continue;
       }
       if (trimmed.startsWith("elif ") && trimmed.endsWith(":")) {
-        let cond = lowerExpr(trimmed.slice(5, -1).trim(), true);
+        const elifRaw = trimmed.slice(5, -1).trim();
+        let cond = lowerExpr(elifRaw, true);
         if (optLevel >= 2) cond = optimizeStrength(cond, stats);
+        if (bNonUniform.length > 0) {
+          bNonUniform[bNonUniform.length - 1] = bNonUniform[bNonUniform.length - 1] || exprIsNonUniform(elifRaw);
+        }
         emitLine(`${"    ".repeat(Math.max(1, bInd.length))}} else if (${cond}) {`, lno); continue;
       }
       if (trimmed === "else:") { emitLine(`${"    ".repeat(Math.max(1, bInd.length))}} else {`, lno); continue; }
       if (trimmed.startsWith("match ") && trimmed.endsWith(":")) {
-        let sel = lowerExpr(trimmed.slice(6, -1).trim(), true);
+        const selRaw = trimmed.slice(6, -1).trim();
+        let sel = lowerExpr(selRaw, true);
         if (optLevel >= 2) sel = optimizeStrength(sel, stats);
         emitLine(`${pad}switch (${sel}) {`, lno);
-        bInd.push(indent); bKind.push("switch"); continue;
+        bInd.push(indent); bKind.push("switch"); bNonUniform.push(exprIsNonUniform(selRaw)); continue;
       }
       if (bKind.length > 0 && bKind[bKind.length - 1] === "switch") {
         if (trimmed === "case _:" || trimmed === "_:" || trimmed === "default:") {
           emitLine(`${pad}default: {`, lno);
-          bInd.push(indent); bKind.push("case"); continue;
+          bInd.push(indent); bKind.push("case"); bNonUniform.push(false); continue;
         }
         if (trimmed.startsWith("case ") && trimmed.endsWith(":")) {
           const patRaw = trimmed.slice(5, -1).trim();
@@ -3990,7 +4089,7 @@ function compileMojoToWGSL(src, optLevel = 3) {
             const loweredPats = pats.map((p) => lowerExpr(p, true));
             emitLine(`${pad}case ${loweredPats.join(", ")}: {`, lno);
           }
-          bInd.push(indent); bKind.push("case"); continue;
+          bInd.push(indent); bKind.push("case"); bNonUniform.push(false); continue;
         }
       }
       const fm = trimmed.match(/^for\s+(\w+)\s+in\s+range\((.*)\):$/);
@@ -3999,20 +4098,35 @@ function compileMojoToWGSL(src, optLevel = 3) {
         const a = args.length >= 2 ? formatI32Bound(lowerExpr(args[0], true)) : "0i";
         const b = args.length >= 2 ? formatI32Bound(lowerExpr(args[1], true)) : formatI32Bound(lowerExpr(args[0], true));
         emitLine(`${pad}for (var ${fm[1]}: i32 = ${a}; ${fm[1]} < ${b}; ${fm[1]}++) {`, lno);
-        bInd.push(indent); bKind.push("for"); continue;
+        const fLoopNU = exprIsNonUniform(fm[2]);
+        if (inNonUniformBranch || fLoopNU) nonUniformVars.add(fm[1]);
+        bInd.push(indent); bKind.push("for"); bNonUniform.push(fLoopNU); continue;
       }
       if (trimmed.startsWith("while ") && trimmed.endsWith(":")) {
-        let cond = lowerExpr(trimmed.slice(6, -1).trim(), true);
+        const whileRaw = trimmed.slice(6, -1).trim();
+        let cond = lowerExpr(whileRaw, true);
         if (optLevel >= 2) cond = optimizeStrength(cond, stats);
         emitLine(`${pad}while (${cond}) {`, lno);
-        bInd.push(indent); bKind.push("while"); continue;
+        bInd.push(indent); bKind.push("while"); bNonUniform.push(exprIsNonUniform(whileRaw)); continue;
       }
       if (trimmed.startsWith("return ")) {
+        if (inNonUniformBranch) hasNonUniformReturn = true;
         let e = lowerExpr(trimmed.slice(7).trim(), true);
         if (optLevel >= 2) e = optimizeStrength(e, stats);
         emitLine(`${pad}return ${e};`, lno); continue;
       }
-      if (trimmed === "return" || trimmed === "break" || trimmed === "continue") { emitLine(`${pad}${trimmed};`, lno); continue; }
+      if (trimmed === "return" || trimmed === "break" || trimmed === "continue") {
+        if (trimmed === "return" && inNonUniformBranch) hasNonUniformReturn = true;
+        if ((trimmed === "break" || trimmed === "continue") && inNonUniformBranch) {
+          for (let bk = bKind.length - 1; bk >= 0; bk--) {
+            if (bKind[bk] === "for" || bKind[bk] === "while") {
+              bNonUniform[bk] = true;
+              break;
+            }
+          }
+        }
+        emitLine(`${pad}${trimmed};`, lno); continue;
+      }
       if (trimmed.startsWith("var ")) {
         const rest = trimmed.slice(4), eq = rest.indexOf("=");
         if (eq > 0) {
@@ -4036,6 +4150,7 @@ function compileMojoToWGSL(src, optLevel = 3) {
               }
             }
           }
+          if (inNonUniformBranch || exprIsNonUniform(rhsRaw)) nonUniformVars.add(vName);
           let rhs = lowerExpr(rhsRaw, true);
           if (optLevel >= 2) rhs = optimizeStrength(rhs, stats);
           emitLine(
@@ -4050,10 +4165,15 @@ function compileMojoToWGSL(src, optLevel = 3) {
             const vName = rest.slice(0, col).trim();
             const rawTy = rest.slice(col + 1).trim();
             if (declaredStructs.has(rawTy)) localVarTypes.set(vName, rawTy);
+            if (inNonUniformBranch) nonUniformVars.add(vName);
             emitLine(`${pad}var ${vName}: ${mapMojoType(rawTy)};`, lno);
           }
         }
         continue;
+      }
+      const assignM = trimmed.match(/^([A-Za-z_][A-Za-z0-9_]*)\s*(?:\.[A-Za-z0-9_]+|\[[^\]]*\])*\s*(?:[+\-*/%&|^]|<<|>>)?=(?!=)([\s\S]+)$/);
+      if (assignM && (inNonUniformBranch || exprIsNonUniform(assignM[2]))) {
+        nonUniformVars.add(assignM[1]);
       }
       let stmt = lowerExpr(trimmed, true);
       if (optLevel >= 2) stmt = optimizeStrength(stmt, stats);
@@ -4065,8 +4185,52 @@ function compileMojoToWGSL(src, optLevel = 3) {
     for (const r of recs) bodyRecords.push(r);
   }
   if (inFunc) {
-    while (bInd.length > 0) { bInd.pop(); bKind.pop(); emitLine("    ".repeat(bInd.length + 1) + "}", 0); }
+    while (bInd.length > 0) { bInd.pop(); bKind.pop(); bNonUniform.pop(); emitLine("    ".repeat(bInd.length + 1) + "}", 0); }
     emitLine("}", 0);
+  }
+
+  // Call-graph 3-color DFS cycle detection (catches direct & indirect/mutual recursion: ping -> pong -> ping)
+  {
+    const color = new Map(); // 0=white, 1=gray, 2=black
+    const stack = [];
+    const reportedCycles = new Set();
+
+    const dfs = (u) => {
+      color.set(u, 1);
+      stack.push(u);
+      const neighbors = callGraph.get(u);
+      if (neighbors) {
+        for (const v of neighbors) {
+          const c = color.get(v) || 0;
+          if (c === 1) {
+            const startIdx = stack.indexOf(v);
+            const cycleNodes = startIdx >= 0 ? [...stack.slice(startIdx), v] : [u, v];
+            const core = cycleNodes.slice(0, -1);
+            let minIdx = 0;
+            for (let k = 1; k < core.length; k++) {
+              if (core[k] < core[minIdx]) minIdx = k;
+            }
+            const canon = [...core.slice(minIdx), ...core.slice(0, minIdx)].join("->");
+            if (!reportedCycles.has(canon)) {
+              reportedCycles.add(canon);
+              const cycleStr = cycleNodes.join(" -> ");
+              const errLine = callSiteLine.get(`${u}->${v}`) || userFnLines.get(u) || 1;
+              errors.push(`Line ${errLine}: recursion (\`${cycleStr}\`) is forbidden in WebGPU WGSL`);
+            }
+          } else if (c === 0) {
+            dfs(v);
+          }
+        }
+      }
+      stack.pop();
+      color.set(u, 2);
+    };
+
+    for (const fnName of callGraph.keys()) {
+      if ((color.get(fnName) || 0) === 0) {
+        dfs(fnName);
+      }
+    }
   }
 
   // Auto-enable WebGPU extensions when f16 or subgroups are used

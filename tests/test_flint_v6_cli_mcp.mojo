@@ -357,10 +357,18 @@ def test_cad_v6_cli_all_subcommands() raises:
     assert_true('"texture_pbr"' in mw_list_json)
     assert_true('"workgroup_reduce"' in mw_list_json)
 
-    var mw_vk_ssa_json = run_cad_v6_command("mojo-wgsl", "--opt 3 --verify-vulkan --ssa-analyze")
-    _assert_cmd_ok("mojo-wgsl --verify-vulkan --ssa-analyze", mw_vk_ssa_json)
+    var mw_vk_ssa_json = run_cad_v6_command(
+        "mojo-wgsl", "--opt 3 --verify-vulkan --verify-vulkan-gfx --ssa-analyze"
+    )
+    _assert_cmd_ok("mojo-wgsl --verify-vulkan --verify-vulkan-gfx --ssa-analyze", mw_vk_ssa_json)
     assert_true('"vk_module_ok": true' in mw_vk_ssa_json)
     assert_true('"vk_parity_ok": true' in mw_vk_ssa_json)
+    assert_true('"vk_gfx_pipeline_ok": true' in mw_vk_ssa_json)
+    assert_true('"vk_gfx_rendered": true' in mw_vk_ssa_json)
+    assert_true('"vk_gfx_parity_ok": true' in mw_vk_ssa_json)
+    assert_true('"ssa_gvn_rewritten":' in mw_vk_ssa_json)
+    assert_true('"ssa_dce_removed":' in mw_vk_ssa_json)
+    assert_true('"ssa_multi_inlined":' in mw_vk_ssa_json)
     assert_true('"ssa_uniformity_ok": true' in mw_vk_ssa_json)
 
     # 37. Unknown command fails cleanly

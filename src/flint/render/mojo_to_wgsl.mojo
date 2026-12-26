@@ -30,6 +30,7 @@ from flint.render.mojo_shader_ast import (
     format_source_map_json,
     parse_and_typecheck_mojo_shader,
 )
+from flint.render.mojo_ssa_ir import apply_ssa_ir_optimizations_to_wgsl
 from flint.render.shader_transpile import validate_wgsl_source
 
 
@@ -121,6 +122,9 @@ struct MojoWgslCompileResult(Copyable, Movable):
     var generics_monomorphized: Int
     var nested_structs_found: Int
     var source_map_json: String
+    var ssa_gvn_rewritten: Int
+    var ssa_dce_removed: Int
+    var ssa_multi_inlined: Int
     var ok: Bool
 
     def __init__(out self):
@@ -159,6 +163,9 @@ struct MojoWgslCompileResult(Copyable, Movable):
         self.generics_monomorphized = 0
         self.nested_structs_found = 0
         self.source_map_json = String("[]")
+        self.ssa_gvn_rewritten = 0
+        self.ssa_dce_removed = 0
+        self.ssa_multi_inlined = 0
         self.ok = False
 
     def __init__(out self, *, copy: Self):
@@ -197,6 +204,9 @@ struct MojoWgslCompileResult(Copyable, Movable):
         self.generics_monomorphized = copy.generics_monomorphized
         self.nested_structs_found = copy.nested_structs_found
         self.source_map_json = copy.source_map_json
+        self.ssa_gvn_rewritten = copy.ssa_gvn_rewritten
+        self.ssa_dce_removed = copy.ssa_dce_removed
+        self.ssa_multi_inlined = copy.ssa_multi_inlined
         self.ok = copy.ok
 
 
@@ -627,6 +637,31 @@ def _parse_storage_texture_decorator(dec: String) -> Tuple[String, String, Strin
     return (grp, bnd, fmt, acc)
 
 
+def _parse_mojo_param_info(param: String) -> Tuple[String, Bool]:
+    var colon = param.find(":").or_else(-1)
+    if colon < 0:
+        var p = _strip(param)
+        if p.startswith("mut "):
+            return (_strip(_slice_bytes(p, 4, p.byte_length())), True)
+        if p.startswith("inout "):
+            return (_strip(_slice_bytes(p, 6, p.byte_length())), True)
+        return (p, False)
+    var raw_name = _strip(_slice_bytes(param, 0, colon))
+    var raw_rhs = _strip(_slice_bytes(param, colon + 1, param.byte_length()))
+    var is_mut = False
+    if raw_name.startswith("mut "):
+        is_mut = True
+        raw_name = _strip(_slice_bytes(raw_name, 4, raw_name.byte_length()))
+    elif raw_name.startswith("inout "):
+        is_mut = True
+        raw_name = _strip(_slice_bytes(raw_name, 6, raw_name.byte_length()))
+    if raw_rhs.startswith("mut "):
+        is_mut = True
+    elif raw_rhs.startswith("inout "):
+        is_mut = True
+    return (raw_name, is_mut)
+
+
 def _format_fn_param(param: String) -> String:
     var colon = param.find(":").or_else(-1)
     if colon < 0:
@@ -637,13 +672,269 @@ def _format_fn_param(param: String) -> String:
     if raw_name.startswith("mut "):
         is_mut = True
         raw_name = _strip(_slice_bytes(raw_name, 4, raw_name.byte_length()))
+    elif raw_name.startswith("inout "):
+        is_mut = True
+        raw_name = _strip(_slice_bytes(raw_name, 6, raw_name.byte_length()))
     if raw_rhs.startswith("mut "):
         is_mut = True
         raw_rhs = _strip(_slice_bytes(raw_rhs, 4, raw_rhs.byte_length()))
+    elif raw_rhs.startswith("inout "):
+        is_mut = True
+        raw_rhs = _strip(_slice_bytes(raw_rhs, 6, raw_rhs.byte_length()))
     var at = _parse_attr_and_type(raw_rhs)
     var prefix = (at[0] + " ") if at[0].byte_length() > 0 else String("")
     var wg_ty = (String("ptr<function, ") + at[1] + ">") if is_mut else at[1]
     return prefix + raw_name + ": " + wg_ty
+
+
+def _list_has_str(xs: List[String], target: String) -> Bool:
+    for i in range(len(xs)):
+        if xs[i] == target:
+            return True
+    return False
+
+
+def _list_has_int(xs: List[Int], target: Int) -> Bool:
+    for i in range(len(xs)):
+        if xs[i] == target:
+            return True
+    return False
+
+
+def _rewrite_mut_pointer_expr(
+    expr: String,
+    cur_mut_params: List[String],
+    fn_mut_names: List[String],
+    fn_mut_indices: List[List[Int]],
+) -> String:
+    """Lower Mojo `mut` pointer params cleanly to WGSL `(*x)` derefs & `&arg` call-site addresses."""
+    var s = expr
+
+    # 1. Inside a function with `mut` pointer params, rewrite bare param uses -> `(*x)`
+    if len(cur_mut_params) > 0:
+        var b = s.as_bytes()
+        var n = len(b)
+        var out = String("")
+        var i = 0
+        while i < n:
+            var c = b[i]
+            if _is_ident_char(c) and not _is_digit(c):
+                var start = i
+                var tok = String("")
+                while i < n and _is_ident_char(b[i]):
+                    tok += chr(Int(b[i]))
+                    i += 1
+                var should_deref = _list_has_str(cur_mut_params, tok)
+                if should_deref and start > 0:
+                    var prev = b[start - 1]
+                    if prev == UInt8(46):  # '.' member access
+                        should_deref = False
+                    elif prev == UInt8(42) or prev == UInt8(38):  # '*' or '&'
+                        # Skip if unary deref `*x` or address-of `&x` (not binary `2.0*x`)
+                        var p = start - 2
+                        while p >= 0 and (b[p] == UInt8(32) or b[p] == UInt8(9)):
+                            p -= 1
+                        var is_unary = True
+                        if p >= 0:
+                            var pc = b[p]
+                            if _is_ident_char(pc) or pc == UInt8(41) or pc == UInt8(93):
+                                is_unary = False
+                        if is_unary:
+                            should_deref = False
+                if should_deref:
+                    # Skip function callees `x(...)`
+                    var q = i
+                    while q < n and (b[q] == UInt8(32) or b[q] == UInt8(9)):
+                        q += 1
+                    if q < n and b[q] == UInt8(40):
+                        should_deref = False
+                if should_deref:
+                    out += "(*" + tok + ")"
+                else:
+                    out += tok
+            else:
+                out += chr(Int(c))
+                i += 1
+        s = out
+
+    # 2. At call sites to functions with `mut` params, auto-insert `&arg` (or unwrap forwarded `(*x)` -> `x`)
+    if len(fn_mut_names) > 0:
+        for fi in range(len(fn_mut_names)):
+            var fn_name = fn_mut_names[fi]
+            var pat = fn_name + "("
+            var cur = 0
+            while True:
+                var idx = _find_from(s, pat, cur)
+                if idx < 0:
+                    break
+                var sb = s.as_bytes()
+                if idx > 0 and (_is_ident_char(sb[idx - 1]) or sb[idx - 1] == UInt8(46)):
+                    cur = idx + pat.byte_length()
+                    continue
+                var lp = idx + fn_name.byte_length()
+                var rp = _find_matching_paren(s, lp)
+                if rp < 0:
+                    break
+                var arg_inner = _slice_bytes(s, lp + 1, rp)
+                var args = _split_top_level(arg_inner, UInt8(44))
+                var changed = False
+                var rebuilt = String("")
+                for ai in range(len(args)):
+                    if ai > 0:
+                        rebuilt += ", "
+                    var a = _strip(args[ai])
+                    if not _list_has_int(fn_mut_indices[fi], ai):
+                        rebuilt += a
+                        continue
+                    # Unwrap forwarded `(*x)` -> `x` when `x` is already a `mut` pointer param!
+                    var unwrapped = String("")
+                    if a.startswith("(*") and a.endswith(")") and a.byte_length() > 3:
+                        var inner = _strip(_slice_bytes(a, 2, a.byte_length() - 1))
+                        if _list_has_str(cur_mut_params, inner):
+                            unwrapped = inner
+                    if unwrapped.byte_length() > 0:
+                        rebuilt += unwrapped
+                        changed = True
+                    elif a.startswith("&") or _list_has_str(cur_mut_params, a) or a.byte_length() == 0:
+                        rebuilt += a
+                    else:
+                        rebuilt += "&" + a
+                        changed = True
+                if changed:
+                    var rep = fn_name + "(" + rebuilt + ")"
+                    s = _slice_bytes(s, 0, idx) + rep + _slice_bytes(s, rp + 1, s.byte_length())
+                    cur = idx + rep.byte_length()
+                else:
+                    cur = lp + 1
+    return s
+
+
+def _detect_call_graph_recursion(lines: List[String], mut errors: List[String]):
+    """Run 3-color DFS across the user function call graph to reject direct & mutual recursion."""
+    var fn_names = List[String]()
+    for i in range(len(lines)):
+        if _count_indent(lines[i]) != 0:
+            continue
+        var t = _strip(lines[i])
+        if t.startswith("def "):
+            var lp = t.find("(").or_else(-1)
+            if lp > 4:
+                var fname = _strip(_slice_bytes(t, 4, lp))
+                if fname.byte_length() > 0 and not _list_has_str(fn_names, fname):
+                    fn_names.append(fname)
+
+    var n_fns = len(fn_names)
+    if n_fns == 0:
+        return
+
+    var adj = List[List[Int]](capacity=n_fns)
+    for _ in range(n_fns):
+        adj.append(List[Int]())
+
+    var cur_idx = -1
+    for i in range(len(lines)):
+        var ind = _count_indent(lines[i])
+        var t = _strip(lines[i])
+        if t.byte_length() == 0:
+            continue
+        if ind == 0:
+            if t.startswith("def "):
+                var lp = t.find("(").or_else(-1)
+                var fname = _strip(_slice_bytes(t, 4, lp)) if lp > 4 else String("")
+                cur_idx = -1
+                for fi in range(n_fns):
+                    if fn_names[fi] == fname:
+                        cur_idx = fi
+                        break
+            else:
+                cur_idx = -1
+            continue
+        if cur_idx < 0:
+            continue
+
+        # Scan function body line for calls `ident(` (skipping comments and string literals)
+        var b = t.as_bytes()
+        var bn = len(b)
+        var k = 0
+        var in_str = UInt8(0)
+        while k < bn:
+            var ch = b[k]
+            if in_str != UInt8(0):
+                if ch == UInt8(92) and k + 1 < bn:  # backslash escape
+                    k += 2
+                    continue
+                if ch == in_str:
+                    in_str = UInt8(0)
+                k += 1
+                continue
+            if ch == UInt8(34) or ch == UInt8(39):  # '"' or "'"
+                in_str = ch
+                k += 1
+                continue
+            if ch == UInt8(35):  # '#' comment
+                break
+            if ch == UInt8(47) and k + 1 < bn and b[k + 1] == UInt8(47):  # '//' comment
+                break
+            if _is_ident_char(ch) and not _is_digit(ch):
+                var start = k
+                var tok = String("")
+                while k < bn and _is_ident_char(b[k]):
+                    tok += chr(Int(b[k]))
+                    k += 1
+                var prev_dot = start > 0 and b[start - 1] == UInt8(46)
+                var q = k
+                while q < bn and (b[q] == UInt8(32) or b[q] == UInt8(9)):
+                    q += 1
+                if (not prev_dot) and q < bn and b[q] == UInt8(40):
+                    for fi in range(n_fns):
+                        if fn_names[fi] == tok:
+                            if not _list_has_int(adj[cur_idx], fi):
+                                adj[cur_idx].append(fi)
+                            break
+            else:
+                k += 1
+
+    # 3-color iterative DFS: WHITE=0, GRAY=1, BLACK=2
+    var color = List[Int](length=n_fns, fill=0)
+    var next_edge = List[Int](length=n_fns, fill=0)
+    var path = List[Int]()
+    var reported = List[String]()
+
+    for start in range(n_fns):
+        if color[start] != 0:
+            continue
+        color[start] = 1
+        next_edge[start] = 0
+        path.append(start)
+        while len(path) > 0:
+            var u = path[len(path) - 1]
+            if next_edge[u] < len(adj[u]):
+                var v = adj[u][next_edge[u]]
+                next_edge[u] += 1
+                if color[v] == 1:
+                    var pos = 0
+                    for pi in range(len(path)):
+                        if path[pi] == v:
+                            pos = pi
+                            break
+                    var cycle = fn_names[path[pos]]
+                    for pi in range(pos + 1, len(path)):
+                        cycle += " -> " + fn_names[path[pi]]
+                    cycle += " -> " + fn_names[v]
+                    if not _list_has_str(reported, cycle):
+                        reported.append(cycle)
+                        errors.append(
+                            "WebGPU safety gate: recursion cycle detected ("
+                            + cycle
+                            + ") — recursion is forbidden in WGSL"
+                        )
+                elif color[v] == 0:
+                    color[v] = 1
+                    next_edge[v] = 0
+                    path.append(v)
+            else:
+                color[u] = 2
+                _ = path.pop()
 
 
 # ============================================================================
@@ -1056,34 +1347,39 @@ def _expand_comptime_for_loops(
 # ============================================================================
 
 
-def _is_simple_pos_atom(s: String) -> Bool:
-    """True if `s` is a simple identifier/member-access or positive numeric literal (safe to square)."""
+def _is_nonneg_float_lit(s: String) -> Bool:
+    """True ONLY if `s` is a statically non-negative numeric literal `>= 0.0` (never signed runtime vars)."""
     var t = _strip(s)
     var b = t.as_bytes()
     var n = len(b)
-    if n == 0:
+    if n == 0 or not _is_digit(b[0]):
         return False
-    # Positive numeric literal (digits, optional single '.', optional trailing 'f')
-    if _is_digit(b[0]):
-        var dots = 0
-        for i in range(n):
-            var c = b[i]
-            if c == UInt8(46):
-                dots += 1
-                if dots > 1:
-                    return False
-            elif c == UInt8(102) and i == n - 1:
-                continue
-            elif not _is_digit(c):
+    var dots = 0
+    for i in range(n):
+        var c = b[i]
+        if c == UInt8(46):
+            dots += 1
+            if dots > 1:
                 return False
-        return True
-    # Identifier or dotted member access (e.g., `r`, `u.radius`)
-    if _is_ident_char(b[0]):
-        for i in range(n):
-            if not (_is_ident_char(b[i]) or b[i] == UInt8(46)):
-                return False
-        return True
-    return False
+        elif c == UInt8(102) and i == n - 1:
+            continue
+        elif not _is_digit(c):
+            return False
+    var pf = _try_parse_float(t)
+    return pf[0] and pf[1] >= 0.0
+
+
+def _is_guaranteed_nonneg_builtin(fn_name: String) -> Bool:
+    """True if `fn_name(...)` is mathematically guaranteed to return a non-negative float."""
+    return (
+        fn_name == "abs"
+        or fn_name == "saturate"
+        or fn_name == "length"
+        or fn_name == "distance"
+        or fn_name == "sqrt"
+        or fn_name == "exp"
+        or fn_name == "exp2"
+    )
 
 
 def _replace_pow2_div(expr: String, denom: String, recip: String, mut reductions: Int) -> String:
@@ -1586,14 +1882,14 @@ def _optimize_expr_strength(
                     continue
             clamp_pos = lp + 1
 
-    # 3. `length(v) <|>|<=|>= r` -> `dot(v, v) <|>|<=|>= ((r) * (r))` (sqrt-free squared-distance check!)
+    # 3. Sound `length(v) <|>|<=|>= r` -> `dot(v, v) <|>|<=|>= (r * r)` ONLY when `r` is statically proven >= 0!
     var len_pos = 0
     while True:
         var idx = _find_from(s, "length(", len_pos)
         if idx < 0:
             break
         var sb = s.as_bytes()
-        if idx > 0 and _is_ident_char(sb[idx - 1]):
+        if idx > 0 and (_is_ident_char(sb[idx - 1]) or sb[idx - 1] == UInt8(46)):
             len_pos = idx + 7
             continue
         # Ensure nothing higher-precedence binds tighter on the left (`*`, `/`, `+`, `-`)
@@ -1622,25 +1918,41 @@ def _optimize_expr_strength(
             while r_start < len(sb) and (sb[r_start] == UInt8(32) or sb[r_start] == UInt8(9)):
                 r_start += 1
             var r_end = r_start
-            while r_end < len(sb) and (_is_ident_char(sb[r_end]) or sb[r_end] == UInt8(46)):
-                r_end += 1
-            var r_tok = _slice_bytes(s, r_start, r_end)
-            # Check following non-space char doesn't bind tighter (`(`, `[`, `*`, `/`, `+`, `-`)
-            var after_r = r_end
-            while after_r < len(sb) and (sb[after_r] == UInt8(32) or sb[after_r] == UInt8(9)):
-                after_r += 1
-            var right_ok = True
-            if after_r < len(sb):
-                var rc = sb[after_r]
-                if rc != UInt8(41) and rc != UInt8(38) and rc != UInt8(124) and rc != UInt8(44) and rc != UInt8(59):
-                    right_ok = False
-            if right_ok and _is_simple_pos_atom(r_tok):
-                var v = _strip(_slice_bytes(s, lp + 1, rp))
-                var replacement = "dot(" + v + ", " + v + ") " + cmp_op + " ((" + r_tok + ") * (" + r_tok + "))"
-                s = _slice_bytes(s, 0, idx) + replacement + _slice_bytes(s, r_end, s.byte_length())
-                reductions += 1
-                len_pos = idx + replacement.byte_length()
-                continue
+            var proven_nonneg = False
+            if r_start < len(sb) and _is_digit(sb[r_start]):
+                while r_end < len(sb) and (_is_ident_char(sb[r_end]) or sb[r_end] == UInt8(46)):
+                    r_end += 1
+                var lit_tok = _slice_bytes(s, r_start, r_end)
+                if _is_nonneg_float_lit(lit_tok):
+                    proven_nonneg = True
+            elif r_start < len(sb) and _is_ident_char(sb[r_start]):
+                var fn_end = r_start
+                while fn_end < len(sb) and _is_ident_char(sb[fn_end]):
+                    fn_end += 1
+                var fn_tok = _slice_bytes(s, r_start, fn_end)
+                if _is_guaranteed_nonneg_builtin(fn_tok) and fn_end < len(sb) and sb[fn_end] == UInt8(40):
+                    var fn_rp = _find_matching_paren(s, fn_end)
+                    if fn_rp > fn_end:
+                        r_end = fn_rp + 1
+                        proven_nonneg = True
+            if proven_nonneg:
+                var r_tok = _slice_bytes(s, r_start, r_end)
+                # Check following non-space char doesn't bind tighter (`(`, `[`, `*`, `/`, `+`, `-`, `.`)
+                var after_r = r_end
+                while after_r < len(sb) and (sb[after_r] == UInt8(32) or sb[after_r] == UInt8(9)):
+                    after_r += 1
+                var right_ok = True
+                if after_r < len(sb):
+                    var rc = sb[after_r]
+                    if rc != UInt8(41) and rc != UInt8(38) and rc != UInt8(124) and rc != UInt8(44) and rc != UInt8(59):
+                        right_ok = False
+                if right_ok:
+                    var v = _strip(_slice_bytes(s, lp + 1, rp))
+                    var replacement = "dot(" + v + ", " + v + ") " + cmp_op + " (" + r_tok + " * " + r_tok + ")"
+                    s = _slice_bytes(s, 0, idx) + replacement + _slice_bytes(s, r_end, s.byte_length())
+                    reductions += 1
+                    len_pos = idx + replacement.byte_length()
+                    continue
         len_pos = lp + 1
 
     # 4. Exact power-of-two float reciprocal multiplications
@@ -1701,6 +2013,25 @@ def _extract_loop_mutated_vars(loop_lines: List[String], loop_var: String) -> Li
                     lhs = _strip(_slice_bytes(raw_l, 0, dot)) if dot > 0 else raw_l
         if lhs.byte_length() > 0:
             muts.append(lhs)
+        # Also mark any variable passed by pointer `&v` inside the loop as mutated!
+        var tb = t.as_bytes()
+        var tn = len(tb)
+        var ak = 0
+        while ak < tn:
+            if tb[ak] == UInt8(38):
+                var is_and_and = (ak + 1 < tn and tb[ak + 1] == UInt8(38)) or (ak > 0 and tb[ak - 1] == UInt8(38))
+                if not is_and_and:
+                    var vs = ak + 1
+                    while vs < tn and (tb[vs] == UInt8(32) or tb[vs] == UInt8(9)):
+                        vs += 1
+                    if vs < tn and _is_ident_char(tb[vs]) and not _is_digit(tb[vs]):
+                        var ve = vs
+                        while ve < tn and _is_ident_char(tb[ve]):
+                            ve += 1
+                        muts.append(_slice_bytes(t, vs, ve))
+                        ak = ve
+                        continue
+            ak += 1
     return muts^
 
 
@@ -2007,10 +2338,40 @@ def _expr_has_side_effects(expr: String) -> Bool:
         or expr.find("textureStore").or_else(-1) >= 0
         or expr.find("workgroupBarrier").or_else(-1) >= 0
         or expr.find("storageBarrier").or_else(-1) >= 0
+        or expr.find("&").or_else(-1) >= 0
     )
 
 
-def _apply_wgsl_ssa_let_and_dce_pass(wgsl: String, mut promoted_let: Int, mut dead_eliminated: Int) -> String:
+def _has_addr_of_ident(code: String, ident: String) -> Bool:
+    """True if `code` takes the pointer address `&ident` or `& ident` (excluding `&&`)."""
+    var b = code.as_bytes()
+    var n = len(b)
+    var i = 0
+    while i < n:
+        if b[i] == UInt8(38):  # '&'
+            var is_and_and = (i + 1 < n and b[i + 1] == UInt8(38)) or (i > 0 and b[i - 1] == UInt8(38))
+            if not is_and_and:
+                var j = i + 1
+                while j < n and (b[j] == UInt8(32) or b[j] == UInt8(9)):
+                    j += 1
+                if j < n and _is_ident_char(b[j]) and not _is_digit(b[j]):
+                    var start = j
+                    while j < n and _is_ident_char(b[j]):
+                        j += 1
+                    if _slice_bytes(code, start, j) == ident:
+                        return True
+                    i = j
+                    continue
+        i += 1
+    return False
+
+
+def _apply_wgsl_ssa_let_and_dce_pass(
+    wgsl: String,
+    mut promoted_let: Int,
+    mut dead_eliminated: Int,
+    defer_pure_let_dce: Bool = False,
+) -> String:
     """-O3 Pass 6+7: Eliminate dead stores before overwrite & dead variables after comptime pruning (DCE), and promote single-assignment `var` -> SSA `let`."""
     var lines = _split_lines(wgsl)
 
@@ -2152,13 +2513,16 @@ def _apply_wgsl_ssa_let_and_dce_pass(wgsl: String, mut promoted_let: Int, mut de
                     reads += 1
                 if t.startswith(vn + ".") and (eq < 0 or t.find(".").or_else(999) > eq):
                     reads += 1
-            elif t.find("&" + vn).or_else(-1) >= 0 or t.find("& " + vn).or_else(-1) >= 0:
+            elif _has_addr_of_ident(t, vn):
                 muts += 1
                 reads += 1
             else:
                 reads += 1
         if reads == 0:
-            dead_vars.append(vn)
+            if defer_pure_let_dce and muts == 0:
+                single_assign_vars.append(vn)
+            else:
+                dead_vars.append(vn)
         elif muts == 0:
             single_assign_vars.append(vn)
 
@@ -3937,11 +4301,27 @@ def compile_mojo_shader_to_wgsl(mojo_src: String, opt_level: Int = 3) -> MojoWgs
     line_nos = expanded_pair[1].copy()
 
     # Pre-scan joined lines to discover which structs are bound as `@uniform` (for std140 validation + @align(16))
+    # AND collect user `def` functions with `mut` pointer parameters (`ptr<function, T>`)
     var uniform_struct_names = List[String]()
+    var fn_mut_names = List[String]()
+    var fn_mut_indices = List[List[Int]]()
     var scan_is_uniform = False
     for si in range(len(lines)):
         var st = _strip(lines[si])
         var sind = _count_indent(lines[si])
+        if sind == 0 and st.startswith("def "):
+            var lp = st.find("(").or_else(-1)
+            var rp = _find_matching_paren(st, lp) if lp >= 0 else -1
+            if lp > 4 and rp > lp:
+                var fname = _strip(_slice_bytes(st, 4, lp))
+                var plist = _split_top_level(_slice_bytes(st, lp + 1, rp), UInt8(44))
+                var mut_idxs = List[Int]()
+                for pi in range(len(plist)):
+                    if _parse_mojo_param_info(plist[pi])[1]:
+                        mut_idxs.append(pi)
+                if len(mut_idxs) > 0:
+                    fn_mut_names.append(fname)
+                    fn_mut_indices.append(mut_idxs^)
         if sind == 0 and st.startswith("@uniform"):
             scan_is_uniform = True
         elif sind == 0 and scan_is_uniform and st.startswith("var "):
@@ -3952,6 +4332,9 @@ def compile_mojo_shader_to_wgsl(mojo_src: String, opt_level: Int = 3) -> MojoWgs
             scan_is_uniform = False
         elif sind == 0 and st.byte_length() > 0:
             scan_is_uniform = False
+
+    # Static WebGPU safety gate: full call-graph 3-color DFS cycle detection (direct & mutual recursion)
+    _detect_call_graph_recursion(lines, res.errors)
 
     var opt_tag = String("-O3 (inline + unroll + fold + LICM + strength opt)") if opt_level >= 3 else (
         String("-O2 (fold + LICM + strength opt)") if opt_level >= 2 else String("-O0 (unoptimized baseline)")
@@ -3982,7 +4365,7 @@ def compile_mojo_shader_to_wgsl(mojo_src: String, opt_level: Int = 3) -> MojoWgs
 
     var in_struct = False
     var in_func = False
-    var cur_func_name = String("")
+    var cur_mut_params = List[String]()
     var base_indent = 0
     var block_indents = List[Int]()
     var block_kinds = List[String]()
@@ -4044,7 +4427,7 @@ def compile_mojo_shader_to_wgsl(mojo_src: String, opt_level: Int = 3) -> MojoWgs
             if indent == 0:
                 out += "}\n\n"
                 in_func = False
-                cur_func_name = String("")
+                cur_mut_params = List[String]()
                 last_pruned_if_indent = -1
 
         if indent == 0 and trimmed.startswith("@"):
@@ -4208,10 +4591,14 @@ def compile_mojo_shader_to_wgsl(mojo_src: String, opt_level: Int = 3) -> MojoWgs
             var fname = _strip(_slice_bytes(trimmed, 4, lp))
             var param_list = _split_top_level(_slice_bytes(trimmed, lp + 1, rp), UInt8(44))
             var wg_params = String("")
+            cur_mut_params = List[String]()
             for pi in range(len(param_list)):
                 if pi > 0:
                     wg_params += ", "
                 wg_params += _format_fn_param(param_list[pi])
+                var pinfo = _parse_mojo_param_info(param_list[pi])
+                if pinfo[1] and pinfo[0].byte_length() > 0:
+                    cur_mut_params.append(pinfo[0])
 
             var arrow = trimmed.find("->").or_else(-1)
             var wg_ret = String("")
@@ -4236,7 +4623,6 @@ def compile_mojo_shader_to_wgsl(mojo_src: String, opt_level: Int = 3) -> MojoWgs
 
             out += "fn " + fname + "(" + wg_params + ")" + wg_ret + " {\n"
             in_func = True
-            cur_func_name = fname
             base_indent = 0
             continue
 
@@ -4258,9 +4644,6 @@ def compile_mojo_shader_to_wgsl(mojo_src: String, opt_level: Int = 3) -> MojoWgs
             )
             if not is_promoted_elif and not is_promoted_else:
                 last_pruned_if_indent = -1
-
-            if cur_func_name.byte_length() > 0 and trimmed.find(cur_func_name + "(").or_else(-1) >= 0:
-                res.errors.append("Line " + String(lno) + ": recursion (`" + cur_func_name + "`) is forbidden in WebGPU WGSL")
 
             if _contains_ident(trimmed, "workgroup_barrier"):
                 for bk in range(len(block_kinds)):
@@ -4316,8 +4699,13 @@ def compile_mojo_shader_to_wgsl(mojo_src: String, opt_level: Int = 3) -> MojoWgs
                         block_indents.append(indent)
                         block_kinds.append("comptime_true")
                         continue
-                var cond_wg = _rewrite_expr_identifiers(
-                    _apply_comptime_folding(cond_raw, ct_num_names, ct_num_raw) if opt_level >= 2 else cond_raw
+                var cond_wg = _rewrite_mut_pointer_expr(
+                    _rewrite_expr_identifiers(
+                        _apply_comptime_folding(cond_raw, ct_num_names, ct_num_raw) if opt_level >= 2 else cond_raw
+                    ),
+                    cur_mut_params,
+                    fn_mut_names,
+                    fn_mut_indices,
                 )
                 if opt_level >= 2:
                     cond_wg = _optimize_expr_strength(cond_wg, res.strength_reductions, res.saturate_opts, opt_level)
@@ -4340,8 +4728,13 @@ def compile_mojo_shader_to_wgsl(mojo_src: String, opt_level: Int = 3) -> MojoWgs
                         res.dead_branches_pruned += 1
                         skip_until_indent = indent
                         continue
-                var cond_wg = _rewrite_expr_identifiers(
-                    _apply_comptime_folding(cond_raw, ct_num_names, ct_num_raw) if opt_level >= 2 else cond_raw
+                var cond_wg = _rewrite_mut_pointer_expr(
+                    _rewrite_expr_identifiers(
+                        _apply_comptime_folding(cond_raw, ct_num_names, ct_num_raw) if opt_level >= 2 else cond_raw
+                    ),
+                    cur_mut_params,
+                    fn_mut_names,
+                    fn_mut_indices,
                 )
                 if opt_level >= 2:
                     cond_wg = _optimize_expr_strength(cond_wg, res.strength_reductions, res.saturate_opts, opt_level)
@@ -4373,12 +4766,12 @@ def compile_mojo_shader_to_wgsl(mojo_src: String, opt_level: Int = 3) -> MojoWgs
                     var end_e = String("0i")
                     if len(parts) == 1:
                         var p0 = _apply_comptime_folding(parts[0], ct_num_names, ct_num_raw) if opt_level >= 2 else parts[0]
-                        end_e = _rewrite_expr_identifiers(p0)
+                        end_e = _rewrite_mut_pointer_expr(_rewrite_expr_identifiers(p0), cur_mut_params, fn_mut_names, fn_mut_indices)
                     elif len(parts) >= 2:
                         var p0 = _apply_comptime_folding(parts[0], ct_num_names, ct_num_raw) if opt_level >= 2 else parts[0]
                         var p1 = _apply_comptime_folding(parts[1], ct_num_names, ct_num_raw) if opt_level >= 2 else parts[1]
-                        start_e = _rewrite_expr_identifiers(p0)
-                        end_e = _rewrite_expr_identifiers(p1)
+                        start_e = _rewrite_mut_pointer_expr(_rewrite_expr_identifiers(p0), cur_mut_params, fn_mut_names, fn_mut_indices)
+                        end_e = _rewrite_mut_pointer_expr(_rewrite_expr_identifiers(p1), cur_mut_params, fn_mut_names, fn_mut_indices)
                     var start_wg = _format_wgsl_i32_bound(start_e)
                     var end_wg = _format_wgsl_i32_bound(end_e)
                     out += _indent_str(depth) + "for (var " + ivar + ": i32 = " + start_wg + "; " + ivar + " < " + end_wg + "; " + ivar + "++) {\n"
@@ -4388,8 +4781,13 @@ def compile_mojo_shader_to_wgsl(mojo_src: String, opt_level: Int = 3) -> MojoWgs
 
             if trimmed.startswith("while ") and trimmed.endswith(":"):
                 var cond_raw = _strip(_slice_bytes(trimmed, 6, trimmed.byte_length() - 1))
-                var cond_wg = _rewrite_expr_identifiers(
-                    _apply_comptime_folding(cond_raw, ct_num_names, ct_num_raw) if opt_level >= 2 else cond_raw
+                var cond_wg = _rewrite_mut_pointer_expr(
+                    _rewrite_expr_identifiers(
+                        _apply_comptime_folding(cond_raw, ct_num_names, ct_num_raw) if opt_level >= 2 else cond_raw
+                    ),
+                    cur_mut_params,
+                    fn_mut_names,
+                    fn_mut_indices,
                 )
                 if opt_level >= 2:
                     cond_wg = _optimize_expr_strength(cond_wg, res.strength_reductions, res.saturate_opts, opt_level)
@@ -4400,8 +4798,13 @@ def compile_mojo_shader_to_wgsl(mojo_src: String, opt_level: Int = 3) -> MojoWgs
 
             if trimmed.startswith("match ") and trimmed.endswith(":"):
                 var sel_raw = _strip(_slice_bytes(trimmed, 6, trimmed.byte_length() - 1))
-                var sel_wg = _rewrite_expr_identifiers(
-                    _apply_comptime_folding(sel_raw, ct_num_names, ct_num_raw) if opt_level >= 2 else sel_raw
+                var sel_wg = _rewrite_mut_pointer_expr(
+                    _rewrite_expr_identifiers(
+                        _apply_comptime_folding(sel_raw, ct_num_names, ct_num_raw) if opt_level >= 2 else sel_raw
+                    ),
+                    cur_mut_params,
+                    fn_mut_names,
+                    fn_mut_indices,
                 )
                 if opt_level >= 2:
                     sel_wg = _optimize_expr_strength(sel_wg, res.strength_reductions, res.saturate_opts, opt_level)
@@ -4431,8 +4834,13 @@ def compile_mojo_shader_to_wgsl(mojo_src: String, opt_level: Int = 3) -> MojoWgs
 
             if trimmed.startswith("return "):
                 var expr_raw = _strip(_slice_bytes(trimmed, 7, trimmed.byte_length()))
-                var expr_wg = _rewrite_expr_identifiers(
-                    _apply_comptime_folding(expr_raw, ct_num_names, ct_num_raw) if opt_level >= 2 else expr_raw
+                var expr_wg = _rewrite_mut_pointer_expr(
+                    _rewrite_expr_identifiers(
+                        _apply_comptime_folding(expr_raw, ct_num_names, ct_num_raw) if opt_level >= 2 else expr_raw
+                    ),
+                    cur_mut_params,
+                    fn_mut_names,
+                    fn_mut_indices,
                 )
                 if opt_level >= 2:
                     expr_wg = _optimize_expr_strength(expr_wg, res.strength_reductions, res.saturate_opts, opt_level)
@@ -4448,8 +4856,13 @@ def compile_mojo_shader_to_wgsl(mojo_src: String, opt_level: Int = 3) -> MojoWgs
                 if eq > 0:
                     var lhs = _strip(_slice_bytes(rest, 0, eq))
                     var rhs_raw = _strip(_slice_bytes(rest, eq + 1, rest.byte_length()))
-                    var rhs_wg = _rewrite_expr_identifiers(
-                        _apply_comptime_folding(rhs_raw, ct_num_names, ct_num_raw) if opt_level >= 2 else rhs_raw
+                    var rhs_wg = _rewrite_mut_pointer_expr(
+                        _rewrite_expr_identifiers(
+                            _apply_comptime_folding(rhs_raw, ct_num_names, ct_num_raw) if opt_level >= 2 else rhs_raw
+                        ),
+                        cur_mut_params,
+                        fn_mut_names,
+                        fn_mut_indices,
                     )
                     if opt_level >= 2:
                         rhs_wg = _optimize_expr_strength(rhs_wg, res.strength_reductions, res.saturate_opts, opt_level)
@@ -4469,7 +4882,12 @@ def compile_mojo_shader_to_wgsl(mojo_src: String, opt_level: Int = 3) -> MojoWgs
                 continue
 
             var stmt_raw = _apply_comptime_folding(trimmed, ct_num_names, ct_num_raw) if opt_level >= 2 else trimmed
-            var stmt_wg = _rewrite_expr_identifiers(stmt_raw)
+            var stmt_wg = _rewrite_mut_pointer_expr(
+                _rewrite_expr_identifiers(stmt_raw),
+                cur_mut_params,
+                fn_mut_names,
+                fn_mut_indices,
+            )
             if opt_level >= 2:
                 stmt_wg = _optimize_expr_strength(stmt_wg, res.strength_reductions, res.saturate_opts, opt_level)
             out += _indent_str(depth) + stmt_wg + ";\n"
@@ -4522,7 +4940,7 @@ def compile_mojo_shader_to_wgsl(mojo_src: String, opt_level: Int = 3) -> MojoWgs
         out = _apply_wgsl_licm_pass(out, res.licm_hoisted)
         out = _apply_wgsl_tet_normal_and_cse_pass(out, res.tet_normals_rewritten, res.strength_reductions)
         var ssa_prom = 0
-        out = _apply_wgsl_ssa_let_and_dce_pass(out, ssa_prom, res.dead_branches_pruned)
+        out = _apply_wgsl_ssa_let_and_dce_pass(out, ssa_prom, res.dead_branches_pruned, opt_level >= 3)
         res.strength_reductions += ssa_prom
     if opt_level >= 3:
         out = _apply_wgsl_fma_fusion_pass(out, res.fma_fused)
@@ -4582,6 +5000,27 @@ def compile_mojo_shader_to_wgsl(mojo_src: String, opt_level: Int = 3) -> MojoWgs
         res.errors.append("WGSL validator: " + val.error)
 
     res.ok = len(res.errors) == 0 and len(res.entry_points) > 0
+    if opt_level >= 3 and res.ok:
+        var ssa_opt = apply_ssa_ir_optimizations_to_wgsl(
+            res.wgsl,
+            res.ssa_gvn_rewritten,
+            res.ssa_dce_removed,
+            res.ssa_multi_inlined,
+        )
+        res.wgsl = ssa_opt[0]
+        res.lines_out = len(_split_lines(res.wgsl))
+        res.est_alu_opt = _estimate_wgsl_alu_ops(res.wgsl)
+        if res.est_alu_unopt > 0:
+            res.est_alu_savings_pct = (Float64(res.est_alu_unopt - res.est_alu_opt) / Float64(res.est_alu_unopt)) * 100.0
+        var gpu_prof_post = _estimate_wgsl_gpu_profile(res.wgsl)
+        res.est_vgprs = gpu_prof_post[0]
+        res.workgroup_bytes = gpu_prof_post[1]
+        res.est_occupancy_pct = gpu_prof_post[2]
+        for vi in range(len(ssa_opt[1])):
+            res.errors.append(ssa_opt[1][vi])
+        if len(ssa_opt[1]) > 0:
+            res.ok = False
+
     res.source_map_json = format_source_map_json(build_source_map(mojo_src, res.wgsl))
     return res^
 

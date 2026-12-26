@@ -15,6 +15,9 @@ Provides Frontier 2 compiler infrastructure for Flint's Pure-Mojo GPU shader com
   5. Multi-Statement WGSL Helper Inliner (`inline_multi_stmt_wgsl_helpers`) with clean
      alpha-renaming (`_inl0_<var>`) for 2..8-statement helpers ending in a single `return`.
   6. High-level WGSL lowering & analysis entry (`analyze_wgsl_with_ssa_ir`).
+  7. Active WGSL-optimizing pass (`apply_ssa_ir_optimizations_to_wgsl`) wired into `-O3`:
+     single-use pure multi-statement helper inlining, dominating-scope GVN rewrite,
+     fixed-point pure dead-`let` CFG-DCE, and WGSL §14 uniformity verification.
 """
 
 from std.collections import Dict, List
@@ -2588,3 +2591,1266 @@ def analyze_wgsl_with_ssa_ir(wgsl: String) -> SsaOptReport:
 
     rep.ok = len(rep.uniformity_violations) == 0
     return rep^
+
+
+# ============================================================================
+# 8. Active WGSL-Optimizing SSA IR Passes (Single-Use Inline, GVN, DCE, §14)
+# ============================================================================
+
+
+def _split_line_and_comment(line: String) -> Tuple[String, String]:
+    """Splits a WGSL line into `(code, comment)` at the first `//`."""
+    var b = _str_to_byte_list(line)
+    var n = len(b)
+    for i in range(n - 1):
+        if b[i] == UInt8(47) and b[i + 1] == UInt8(47):
+            return (_slice_str(b, 0, i), _slice_str(b, i, n))
+    return (line, String(""))
+
+
+def _is_plain_ident_ssa(s: String) -> Bool:
+    var b = _str_to_byte_list(s)
+    var n = len(b)
+    if n == 0 or not _is_id_start(b[0]):
+        return False
+    for i in range(1, n):
+        if not _is_id_cont(b[i]):
+            return False
+    return True
+
+
+def _is_impure_wgsl_callee(name: String) -> Bool:
+    if (
+        _starts_with(name, "atomic")
+        or _starts_with(name, "subgroup")
+        or _starts_with(name, "texture")
+        or _starts_with(name, "dpdx")
+        or _starts_with(name, "dpdy")
+        or _starts_with(name, "fwidth")
+        or name == "workgroupBarrier"
+        or name == "storageBarrier"
+        or name == "textureBarrier"
+        or name == "workgroupUniformLoad"
+    ):
+        return True
+    return False
+
+
+def _is_pure_wgsl_builtin_callee(name: String) -> Bool:
+    return (
+        name == "abs"
+        or name == "acos"
+        or name == "acosh"
+        or name == "all"
+        or name == "any"
+        or name == "array"
+        or name == "asin"
+        or name == "asinh"
+        or name == "atan"
+        or name == "atan2"
+        or name == "atanh"
+        or name == "bitcast"
+        or name == "bool"
+        or name == "ceil"
+        or name == "clamp"
+        or name == "cos"
+        or name == "cosh"
+        or name == "countLeadingZeros"
+        or name == "countOneBits"
+        or name == "countTrailingZeros"
+        or name == "cross"
+        or name == "degrees"
+        or name == "determinant"
+        or name == "distance"
+        or name == "dot"
+        or name == "exp"
+        or name == "exp2"
+        or name == "extractBits"
+        or name == "f16"
+        or name == "f32"
+        or name == "faceForward"
+        or name == "firstLeadingBit"
+        or name == "firstTrailingBit"
+        or name == "floor"
+        or name == "fma"
+        or name == "fract"
+        or name == "frexp"
+        or name == "i32"
+        or name == "insertBits"
+        or name == "inverseSqrt"
+        or name == "ldexp"
+        or name == "length"
+        or name == "log"
+        or name == "log2"
+        or name == "mat2x2"
+        or name == "mat2x3"
+        or name == "mat2x4"
+        or name == "mat3x2"
+        or name == "mat3x3"
+        or name == "mat3x4"
+        or name == "mat4x2"
+        or name == "mat4x3"
+        or name == "mat4x4"
+        or name == "max"
+        or name == "min"
+        or name == "mix"
+        or name == "modf"
+        or name == "normalize"
+        or name == "pack2x16float"
+        or name == "pack2x16snorm"
+        or name == "pack2x16unorm"
+        or name == "pack4x8snorm"
+        or name == "pack4x8unorm"
+        or name == "pow"
+        or name == "quantizeToF16"
+        or name == "radians"
+        or name == "reflect"
+        or name == "refract"
+        or name == "reverseBits"
+        or name == "round"
+        or name == "saturate"
+        or name == "select"
+        or name == "sign"
+        or name == "sin"
+        or name == "sinh"
+        or name == "smoothstep"
+        or name == "sqrt"
+        or name == "step"
+        or name == "tan"
+        or name == "tanh"
+        or name == "transpose"
+        or name == "trunc"
+        or name == "u32"
+        or name == "unpack2x16float"
+        or name == "unpack2x16snorm"
+        or name == "unpack2x16unorm"
+        or name == "unpack4x8snorm"
+        or name == "unpack4x8unorm"
+        or name == "vec2"
+        or name == "vec3"
+        or name == "vec4"
+    )
+
+
+def _is_wgsl_assign_op(op: String) -> Bool:
+    return (
+        op == "="
+        or op == "+="
+        or op == "-="
+        or op == "*="
+        or op == "/="
+        or op == "%="
+        or op == "&="
+        or op == "|="
+        or op == "^="
+        or op == "<<="
+        or op == ">>="
+    )
+
+
+def _wgsl_toks_is_pure(
+    toks: List[_SsaTok],
+    lo: Int,
+    hi: Int,
+    struct_names: Dict[String, Bool],
+    pure_user_fns: Dict[String, Bool],
+) -> Bool:
+    var i = lo
+    while i < hi and toks[i].kind != _STK_EOF:
+        if toks[i].kind == _STK_OP and toks[i].text == "&":
+            return False
+        if toks[i].kind == _STK_IDENT:
+            var txt = toks[i].text
+            if txt == "discard":
+                return False
+            var preceded_by_dot = i > lo and toks[i - 1].kind == _STK_DOT
+            if not preceded_by_dot:
+                var is_call = False
+                if i + 1 < hi and toks[i + 1].kind == _STK_LPAREN:
+                    is_call = True
+                elif i + 1 < hi and toks[i + 1].kind == _STK_OP and toks[i + 1].text == "<":
+                    # Check generic constructor `vec3<f32>(...)` / `array<f32, 4>(...)`
+                    var q = i + 1
+                    var ad = 0
+                    while q < hi and toks[q].kind != _STK_EOF:
+                        if toks[q].kind == _STK_OP and toks[q].text == "<":
+                            ad += 1
+                        elif toks[q].kind == _STK_OP and toks[q].text == ">":
+                            ad -= 1
+                            q += 1
+                            if ad <= 0:
+                                break
+                            continue
+                        elif toks[q].kind == _STK_OP and toks[q].text == ">>":
+                            ad -= 2
+                            q += 1
+                            if ad <= 0:
+                                break
+                            continue
+                        q += 1
+                    if q < hi and toks[q].kind == _STK_LPAREN:
+                        is_call = True
+                if is_call:
+                    if _is_impure_wgsl_callee(txt):
+                        return False
+                    if (
+                        (not _is_pure_wgsl_builtin_callee(txt))
+                        and (not struct_names.get(txt).or_else(False))
+                        and (not pure_user_fns.get(txt).or_else(False))
+                    ):
+                        return False
+        i += 1
+    return True
+
+
+def _wgsl_expr_is_pure(
+    expr: String,
+    struct_names: Dict[String, Bool],
+    pure_user_fns: Dict[String, Bool],
+) -> Bool:
+    var toks = _lex_wgsl_ssa(expr)
+    var hi = len(toks)
+    if hi > 0 and toks[hi - 1].kind == _STK_EOF:
+        hi -= 1
+    return _wgsl_toks_is_pure(toks, 0, hi, struct_names, pure_user_fns)
+
+
+def _find_fn_close_line(lines: List[String], start_line: Int) -> Int:
+    var n = len(lines)
+    var depth = 0
+    var saw_open = False
+    for li in range(start_line, n):
+        var code = _strip_line_comment(lines[li])
+        var b = _str_to_byte_list(code)
+        for ci in range(len(b)):
+            if b[ci] == UInt8(123):
+                depth += 1
+                saw_open = True
+            elif b[ci] == UInt8(125):
+                depth -= 1
+                if saw_open and depth <= 0:
+                    return li
+    return n - 1
+
+
+def _collect_module_purity_info(
+    lines: List[String],
+) -> Tuple[Dict[String, Bool], Dict[String, Bool], Dict[String, Bool]]:
+    """Pre-scans WGSL lines for struct names, mutable storage/workgroup globals, and pure helper functions."""
+    var struct_names = Dict[String, Bool]()
+    var mutable_globals = Dict[String, Bool]()
+    var pure_user_fns = Dict[String, Bool]()
+    var cand_names = List[String]()
+    var cand_starts = List[Int]()
+    var cand_ends = List[Int]()
+
+    var n = len(lines)
+    var li = 0
+    while li < n:
+        var code = _strip_line_comment(lines[li])
+        var indent = _leading_indent(code)
+        var t = _trim_ws(code)
+        if indent.byte_length() == 0:
+            if _starts_with(t, "struct "):
+                var rest = _trim_ws(String(t[byte=7:]))
+                var rb = _str_to_byte_list(rest)
+                var k = 0
+                while k < len(rb) and _is_id_cont(rb[k]):
+                    k += 1
+                var sname = _slice_str(rb, 0, k)
+                if sname.byte_length() > 0:
+                    struct_names[sname] = True
+            elif ("var<workgroup>" in t) or ("var<storage, read_write>" in t) or ("var<storage,read_write>" in t):
+                var vpos = t.find("var<").or_else(-1)
+                if vpos >= 0:
+                    var rest = String(t[byte=vpos + 4:])
+                    var gt = rest.find(">").or_else(-1)
+                    if gt >= 0:
+                        var after_gt = _trim_ws(String(rest[byte=gt + 1:]))
+                        var ab = _str_to_byte_list(after_gt)
+                        var k = 0
+                        while k < len(ab) and _is_id_cont(ab[k]):
+                            k += 1
+                        var gname = _slice_str(ab, 0, k)
+                        if gname.byte_length() > 0:
+                            mutable_globals[gname] = True
+            elif _starts_with(t, "fn "):
+                var is_entry = False
+                if li > 0:
+                    var prev = _trim_ws(_strip_line_comment(lines[li - 1]))
+                    if "@vertex" in prev or "@fragment" in prev or "@compute" in prev or "@workgroup_size" in prev:
+                        is_entry = True
+                var end_li = _find_fn_close_line(lines, li)
+                if (not is_entry) and ("->" in t) and (not ("ptr<" in t)):
+                    var rest = _trim_ws(String(t[byte=3:]))
+                    var rb = _str_to_byte_list(rest)
+                    var k = 0
+                    while k < len(rb) and _is_id_cont(rb[k]):
+                        k += 1
+                    var fname = _slice_str(rb, 0, k)
+                    if fname.byte_length() > 0:
+                        cand_names.append(fname)
+                        cand_starts.append(li)
+                        cand_ends.append(end_li)
+                li = end_li + 1
+                continue
+        li += 1
+
+    # Fixed-point purity inference over non-entry module helpers
+    for _ in range(4):
+        var added = False
+        for ci in range(len(cand_names)):
+            var fnm = cand_names[ci]
+            if pure_user_fns.get(fnm).or_else(False):
+                continue
+            var fn_pure = True
+            for bl in range(cand_starts[ci] + 1, cand_ends[ci]):
+                var bcode = _trim_ws(_strip_line_comment(lines[bl]))
+                if bcode.byte_length() == 0:
+                    continue
+                var btoks = _lex_wgsl_ssa(bcode)
+                var bhi = len(btoks)
+                if bhi > 0 and btoks[bhi - 1].kind == _STK_EOF:
+                    bhi -= 1
+                if not _wgsl_toks_is_pure(btoks, 0, bhi, struct_names, pure_user_fns):
+                    fn_pure = False
+                    break
+                # Disallow writes to mutable globals inside a pure helper
+                if bhi > 0 and btoks[0].kind == _STK_IDENT and mutable_globals.get(btoks[0].text).or_else(False):
+                    for ti in range(1, bhi):
+                        if btoks[ti].kind == _STK_OP and _is_wgsl_assign_op(btoks[ti].text):
+                            fn_pure = False
+                            break
+                    if not fn_pure:
+                        break
+            if fn_pure:
+                pure_user_fns[fnm] = True
+                added = True
+        if not added:
+            break
+
+    return (struct_names^, mutable_globals^, pure_user_fns^)
+
+
+def _strip_outer_paren_toks(toks: List[_SsaTok], lo: Int, hi: Int) -> Tuple[Int, Int]:
+    var cur_lo = lo
+    var cur_hi = hi
+    while cur_hi - cur_lo >= 2 and toks[cur_lo].kind == _STK_LPAREN and toks[cur_hi - 1].kind == _STK_RPAREN:
+        var pd = 0
+        var matches_end = False
+        for k in range(cur_lo, cur_hi):
+            if toks[k].kind == _STK_LPAREN:
+                pd += 1
+            elif toks[k].kind == _STK_RPAREN:
+                pd -= 1
+                if pd == 0:
+                    matches_end = (k == cur_hi - 1)
+                    break
+        if matches_end:
+            cur_lo += 1
+            cur_hi -= 1
+        else:
+            break
+    return (cur_lo, cur_hi)
+
+
+def _wgsl_expr_is_nontrivial(expr: String) -> Bool:
+    """Returns True when `expr` performs real work (op, call, or index) rather than a bare constant/var/field."""
+    var toks = _lex_wgsl_ssa(expr)
+    var hi = len(toks)
+    if hi > 0 and toks[hi - 1].kind == _STK_EOF:
+        hi -= 1
+    var rng = _strip_outer_paren_toks(toks, 0, hi)
+    var lo = rng[0]
+    hi = rng[1]
+    var m = hi - lo
+    if m <= 1:
+        return False
+    if (
+        m == 2
+        and toks[lo].kind == _STK_OP
+        and (toks[lo].text == "-" or toks[lo].text == "+")
+        and toks[lo + 1].kind == _STK_NUM
+    ):
+        return False
+    var only_ident_dot = True
+    for i in range(lo, hi):
+        if toks[i].kind != _STK_IDENT and toks[i].kind != _STK_DOT:
+            only_ident_dot = False
+            break
+    if only_ident_dot:
+        return False
+    return True
+
+
+def _canonicalize_toks(toks: List[_SsaTok], lo_in: Int, hi_in: Int, depth_guard: Int) -> String:
+    var rng = _strip_outer_paren_toks(toks, lo_in, hi_in)
+    var lo = rng[0]
+    var hi = rng[1]
+    if lo >= hi:
+        return String("")
+
+    if depth_guard < 8:
+        # Check for single top-level binary commutative operator (`+` or `*`)
+        var pd = 0
+        var bd = 0
+        var ad = 0
+        var top_op_count = 0
+        var top_op_pos = -1
+        var top_op_text = String("")
+        for i in range(lo, hi):
+            var k = toks[i].kind
+            if k == _STK_LPAREN:
+                pd += 1
+            elif k == _STK_RPAREN:
+                pd -= 1
+            elif k == _STK_LBRACK:
+                bd += 1
+            elif k == _STK_RBRACK:
+                bd -= 1
+            elif k == _STK_OP and toks[i].text == "<":
+                ad += 1
+            elif k == _STK_OP and toks[i].text == ">":
+                if ad > 0:
+                    ad -= 1
+            elif pd == 0 and bd == 0 and ad == 0 and k == _STK_OP:
+                # Ignore unary prefix at start of range
+                if i == lo and (toks[i].text == "-" or toks[i].text == "+" or toks[i].text == "!"):
+                    continue
+                top_op_count += 1
+                top_op_pos = i
+                top_op_text = toks[i].text
+
+        if (
+            top_op_count == 1
+            and top_op_pos > lo
+            and top_op_pos + 1 < hi
+            and (top_op_text == "+" or top_op_text == "*")
+        ):
+            var lhs_c = _canonicalize_toks(toks, lo, top_op_pos, depth_guard + 1)
+            var rhs_c = _canonicalize_toks(toks, top_op_pos + 1, hi, depth_guard + 1)
+            if lhs_c <= rhs_c:
+                return lhs_c + top_op_text + rhs_c
+            return rhs_c + top_op_text + lhs_c
+
+        # Check for commutative 2-arg call: `min(a, b)`, `max(a, b)`, `dot(a, b)`
+        if (
+            hi - lo >= 5
+            and toks[lo].kind == _STK_IDENT
+            and (toks[lo].text == "min" or toks[lo].text == "max" or toks[lo].text == "dot")
+            and toks[lo + 1].kind == _STK_LPAREN
+            and toks[hi - 1].kind == _STK_RPAREN
+        ):
+            var pd2 = 0
+            var matches_end = False
+            for k in range(lo + 1, hi):
+                if toks[k].kind == _STK_LPAREN:
+                    pd2 += 1
+                elif toks[k].kind == _STK_RPAREN:
+                    pd2 -= 1
+                    if pd2 == 0:
+                        matches_end = (k == hi - 1)
+                        break
+            if matches_end:
+                var comma_cnt = 0
+                var comma_pos = -1
+                var cpd = 0
+                var cbd = 0
+                var cad = 0
+                for k in range(lo + 2, hi - 1):
+                    var tk = toks[k].kind
+                    if tk == _STK_LPAREN:
+                        cpd += 1
+                    elif tk == _STK_RPAREN:
+                        cpd -= 1
+                    elif tk == _STK_LBRACK:
+                        cbd += 1
+                    elif tk == _STK_RBRACK:
+                        cbd -= 1
+                    elif tk == _STK_OP and toks[k].text == "<":
+                        cad += 1
+                    elif tk == _STK_OP and toks[k].text == ">":
+                        if cad > 0:
+                            cad -= 1
+                    elif tk == _STK_COMMA and cpd == 0 and cbd == 0 and cad == 0:
+                        comma_cnt += 1
+                        comma_pos = k
+                if comma_cnt == 1 and comma_pos > lo + 2 and comma_pos + 1 < hi - 1:
+                    var a_c = _canonicalize_toks(toks, lo + 2, comma_pos, depth_guard + 1)
+                    var b_c = _canonicalize_toks(toks, comma_pos + 1, hi - 1, depth_guard + 1)
+                    if a_c <= b_c:
+                        return toks[lo].text + "(" + a_c + "," + b_c + ")"
+                    return toks[lo].text + "(" + b_c + "," + a_c + ")"
+
+    var out = String("")
+    var prev_alnum = False
+    for i in range(lo, hi):
+        var cur_alnum = toks[i].kind == _STK_IDENT or toks[i].kind == _STK_NUM
+        if prev_alnum and cur_alnum:
+            out += " "
+        out += toks[i].text
+        prev_alnum = cur_alnum
+    return out
+
+
+def _canonicalize_wgsl_expr(expr: String) -> String:
+    var toks = _lex_wgsl_ssa(expr)
+    var hi = len(toks)
+    if hi > 0 and toks[hi - 1].kind == _STK_EOF:
+        hi -= 1
+    return _canonicalize_toks(toks, 0, hi, 0)
+
+
+def _extract_expr_root_idents(expr: String) -> List[String]:
+    var toks = _lex_wgsl_ssa(expr)
+    var hi = len(toks)
+    if hi > 0 and toks[hi - 1].kind == _STK_EOF:
+        hi -= 1
+    var deps = List[String]()
+    var seen = Dict[String, Bool]()
+    for i in range(hi):
+        if toks[i].kind != _STK_IDENT:
+            continue
+        if i > 0 and toks[i - 1].kind == _STK_DOT:
+            continue
+        if i + 1 < hi and (
+            toks[i + 1].kind == _STK_LPAREN
+            or (toks[i + 1].kind == _STK_OP and toks[i + 1].text == "<")
+        ):
+            continue
+        var txt = toks[i].text
+        if (
+            txt == "true"
+            or txt == "false"
+            or txt == "f32"
+            or txt == "f16"
+            or txt == "i32"
+            or txt == "u32"
+            or txt == "bool"
+        ):
+            continue
+        if not seen.get(txt).or_else(False):
+            seen[txt] = True
+            deps.append(txt)
+    return deps^
+
+
+def _parse_wgsl_let_line(
+    line: String,
+) -> Tuple[Bool, String, String, String, String, String]:
+    """Parses `indent + let name[: T] = expr; + comment`."""
+    var parts = _split_line_and_comment(line)
+    var code = parts[0]
+    var comment = parts[1]
+    var indent = _leading_indent(code)
+    var t = _trim_ws(code)
+    if not _starts_with(t, "let "):
+        return (False, String(""), String(""), String(""), String(""), String(""))
+    var tb = _str_to_byte_list(t)
+    var tn = len(tb)
+    if tn < 6 or tb[tn - 1] != UInt8(59):
+        return (False, String(""), String(""), String(""), String(""), String(""))
+
+    # Find top-level `=` (excluding `==`, `!=`, `<=`, `>=`)
+    var eq_pos = -1
+    var pd = 0
+    var bd = 0
+    var ad = 0
+    for i in range(4, tn - 1):
+        var c = tb[i]
+        if c == UInt8(40):
+            pd += 1
+        elif c == UInt8(41):
+            pd -= 1
+        elif c == UInt8(91):
+            bd += 1
+        elif c == UInt8(93):
+            bd -= 1
+        elif c == UInt8(60):
+            ad += 1
+        elif c == UInt8(62):
+            if ad > 0:
+                ad -= 1
+        elif c == UInt8(61) and pd == 0 and bd == 0 and ad == 0:
+            var prev_c = tb[i - 1]
+            var next_c = tb[i + 1] if i + 1 < tn else UInt8(0)
+            if (
+                prev_c != UInt8(61)
+                and prev_c != UInt8(33)
+                and prev_c != UInt8(60)
+                and prev_c != UInt8(62)
+                and next_c != UInt8(61)
+            ):
+                eq_pos = i
+                break
+
+    if eq_pos <= 4:
+        return (False, String(""), String(""), String(""), String(""), String(""))
+
+    var lhs = _trim_ws(_slice_str(tb, 4, eq_pos))
+    var rhs = _trim_ws(_slice_str(tb, eq_pos + 1, tn - 1))
+    if lhs.byte_length() == 0 or rhs.byte_length() == 0:
+        return (False, String(""), String(""), String(""), String(""), String(""))
+
+    var vname = lhs
+    var ty_ann = String("")
+    var col = lhs.find(":").or_else(-1)
+    if col >= 0:
+        vname = _trim_ws(String(lhs[byte=:col]))
+        ty_ann = _trim_ws(String(lhs[byte=col + 1:]))
+    if not _is_plain_ident_ssa(vname):
+        return (False, String(""), String(""), String(""), String(""), String(""))
+
+    return (True, indent, vname, ty_ann, rhs, comment)
+
+
+def _extract_stmt_mutations(
+    code: String,
+    mut mutated: List[String],
+    mut has_deref_write: Bool,
+    mut has_mem_barrier: Bool,
+):
+    """Extracts mutated/address-taken identifiers, deref writes, and memory barriers from a WGSL line."""
+    var toks = _lex_wgsl_ssa(code)
+    var hi = len(toks)
+    if hi > 0 and toks[hi - 1].kind == _STK_EOF:
+        hi -= 1
+    if hi == 0:
+        return
+
+    for i in range(hi):
+        # Address-of `&ident`
+        if toks[i].kind == _STK_OP and toks[i].text == "&":
+            if i + 1 < hi and toks[i + 1].kind == _STK_IDENT:
+                mutated.append(toks[i + 1].text)
+        # Increment / decrement `x++`, `x--`, `arr[i]++`
+        elif toks[i].kind == _STK_OP and (toks[i].text == "++" or toks[i].text == "--"):
+            var back = i - 1
+            var bd = 0
+            while back >= 0:
+                if toks[back].kind == _STK_RBRACK:
+                    bd += 1
+                    back -= 1
+                elif toks[back].kind == _STK_LBRACK:
+                    if bd > 0:
+                        bd -= 1
+                    back -= 1
+                elif bd > 0:
+                    back -= 1
+                elif toks[back].kind == _STK_IDENT or toks[back].kind == _STK_DOT:
+                    back -= 1
+                else:
+                    break
+            var root_i = back + 1
+            if root_i < i and toks[root_i].kind == _STK_IDENT:
+                mutated.append(toks[root_i].text)
+        # Memory barriers / atomics / storage texture stores
+        elif toks[i].kind == _STK_IDENT:
+            var txt = toks[i].text
+            if (
+                txt == "workgroupBarrier"
+                or txt == "storageBarrier"
+                or txt == "textureBarrier"
+                or txt == "textureStore"
+                or _starts_with(txt, "atomic")
+            ):
+                has_mem_barrier = True
+            # Local declaration (`var x ...` or `for (var i: ...`) shadows/defines `x`
+            if (txt == "var" or txt == "let") and i + 1 < hi and toks[i + 1].kind == _STK_IDENT:
+                mutated.append(toks[i + 1].text)
+
+    # Check direct assignment statement (`x = ...`, `x.f += ...`, `arr[i] = ...`, `*p = ...`)
+    var first_kw = toks[0].text if toks[0].kind == _STK_IDENT else String("")
+    var is_ctrl_or_decl = (
+        first_kw == "let"
+        or first_kw == "var"
+        or first_kw == "const"
+        or first_kw == "if"
+        or first_kw == "else"
+        or first_kw == "while"
+        or first_kw == "switch"
+        or first_kw == "return"
+        or first_kw == "fn"
+        or first_kw == "struct"
+        or first_kw == "case"
+        or first_kw == "default"
+        or first_kw == "for"
+    )
+    if not is_ctrl_or_decl:
+        var pd = 0
+        var bd = 0
+        var has_assign = False
+        for i in range(hi):
+            if toks[i].kind == _STK_LPAREN:
+                pd += 1
+            elif toks[i].kind == _STK_RPAREN:
+                pd -= 1
+            elif toks[i].kind == _STK_LBRACK:
+                bd += 1
+            elif toks[i].kind == _STK_RBRACK:
+                bd -= 1
+            elif pd == 0 and bd == 0 and toks[i].kind == _STK_OP and _is_wgsl_assign_op(toks[i].text):
+                has_assign = True
+                break
+        if has_assign:
+            if toks[0].kind == _STK_OP and toks[0].text == "*":
+                has_deref_write = True
+            elif toks[0].kind == _STK_IDENT:
+                mutated.append(toks[0].text)
+
+    # Also catch `for (...; ...; i += 1)` step assignments inside `for` headers
+    if first_kw == "for":
+        var semis = 0
+        for i in range(hi):
+            if toks[i].kind == _STK_SEMI:
+                semis += 1
+            elif semis >= 2 and toks[i].kind == _STK_IDENT and i + 1 < hi:
+                if toks[i + 1].kind == _STK_OP and _is_wgsl_assign_op(toks[i + 1].text):
+                    mutated.append(toks[i].text)
+
+
+def _count_calls_in_line(line: String, callee: String) -> Int:
+    """Counts all calls `callee(...)` in `line` (ignoring comments, `.callee(`, and `fn callee(`)."""
+    var clean = _strip_line_comment(line)
+    var b = _str_to_byte_list(clean)
+    var cb = _str_to_byte_list(callee)
+    var n = len(b)
+    var cn = len(cb)
+    if cn == 0 or cn + 2 > n:
+        return 0
+    var cnt = 0
+    var i = 0
+    while i + cn < n:
+        var matched = True
+        for k in range(cn):
+            if b[i + k] != cb[k]:
+                matched = False
+                break
+        if matched:
+            var left_ok = (i == 0) or ((not _is_id_cont(b[i - 1])) and b[i - 1] != UInt8(46))
+            var is_fn_def = False
+            if i >= 3:
+                var before = _trim_ws(_slice_str(b, 0, i))
+                if before == "fn":
+                    is_fn_def = True
+            var after = i + cn
+            if left_ok and (not is_fn_def) and after < n and b[after] == UInt8(40):
+                cnt += 1
+                i = after + 1
+                continue
+        i += 1
+    return cnt
+
+
+def _is_helper_body_pure(
+    h: _InlHelper,
+    struct_names: Dict[String, Bool],
+    pure_user_fns: Dict[String, Bool],
+) -> Bool:
+    var locals = Dict[String, Bool]()
+    for lv in h.local_vars:
+        locals[lv] = True
+    for st in h.body_stmts:
+        var toks = _lex_wgsl_ssa(st)
+        var hi = len(toks)
+        if hi > 0 and toks[hi - 1].kind == _STK_EOF:
+            hi -= 1
+        if hi == 0:
+            continue
+        if not _wgsl_toks_is_pure(toks, 0, hi, struct_names, pure_user_fns):
+            return False
+        if toks[0].kind == _STK_IDENT and toks[0].text != "let" and toks[0].text != "var":
+            # Any assignment must target one of this helper's own local variables
+            var has_assign = False
+            for ti in range(hi):
+                if toks[ti].kind == _STK_OP and _is_wgsl_assign_op(toks[ti].text):
+                    has_assign = True
+                    break
+            if has_assign and not locals.get(toks[0].text).or_else(False):
+                return False
+        elif toks[0].kind == _STK_OP and toks[0].text == "*":
+            return False
+    return _wgsl_expr_is_pure(h.return_expr, struct_names, pure_user_fns)
+
+
+def _inline_single_use_pure_wgsl_helpers(wgsl: String, mut inlined_count: Int) -> String:
+    """Auto-inlines small 2..5-statement pure helpers called ONLY ONCE (`call_count == 1`, zero bloat)."""
+    var lines = _split_lines(wgsl)
+    var all_helpers = _collect_multi_stmt_helpers(lines)
+    if len(all_helpers) == 0:
+        return wgsl
+
+    var purity = _collect_module_purity_info(lines)
+    var struct_names = purity[0].copy()
+    var pure_user_fns = purity[2].copy()
+
+    # Filter to 2..5-statement pure non-method helpers with `call_count == 1` on an inlinable line
+    var helpers = List[_InlHelper]()
+    var n = len(lines)
+    for hi in range(len(all_helpers)):
+        var total_stmts = len(all_helpers[hi].body_stmts) + 1
+        if total_stmts < 2 or total_stmts > 5:
+            continue
+        # Preserve lowered struct methods (`self_v: Struct`) for method-level ABI/source-map fidelity
+        if len(all_helpers[hi].param_names) > 0 and all_helpers[hi].param_names[0] == "self_v":
+            continue
+        if not _is_helper_body_pure(all_helpers[hi], struct_names, pure_user_fns):
+            continue
+
+        var hname = all_helpers[hi].name
+        var call_count = 0
+        var call_on_bad_line = False
+        for li in range(n):
+            if li >= all_helpers[hi].start_line and li <= all_helpers[hi].end_line:
+                continue
+            var cnt = _count_calls_in_line(lines[li], hname)
+            if cnt > 0:
+                call_count += cnt
+                var t = _trim_ws(_strip_line_comment(lines[li]))
+                if (
+                    _starts_with(t, "for ")
+                    or _starts_with(t, "for(")
+                    or _starts_with(t, "while ")
+                    or _starts_with(t, "while(")
+                    or _starts_with(t, "fn ")
+                    or _starts_with(t, "struct ")
+                    or _starts_with(t, "}")
+                    or _starts_with(t, "else")
+                ):
+                    call_on_bad_line = True
+        if call_count == 1 and not call_on_bad_line:
+            helpers.append(all_helpers[hi].copy())
+
+    if len(helpers) == 0:
+        return wgsl
+
+    var inl_seq = 0
+    var out_lines = List[String](capacity=n + 32)
+    var helper_was_inlined = List[Bool](length=len(helpers), fill=False)
+
+    for li in range(n):
+        var in_helper_idx = -1
+        for hi in range(len(helpers)):
+            if li >= helpers[hi].start_line and li <= helpers[hi].end_line:
+                in_helper_idx = hi
+                break
+        if in_helper_idx >= 0:
+            out_lines.append(lines[li])
+            continue
+
+        var cur_line = lines[li]
+        var t = _trim_ws(_strip_line_comment(cur_line))
+        if (
+            _starts_with(t, "for ")
+            or _starts_with(t, "for(")
+            or _starts_with(t, "while ")
+            or _starts_with(t, "while(")
+            or _starts_with(t, "fn ")
+            or _starts_with(t, "struct ")
+            or _starts_with(t, "}")
+            or _starts_with(t, "else")
+        ):
+            out_lines.append(cur_line)
+            continue
+
+        var indent = _leading_indent(cur_line)
+        var hoisted = List[String]()
+
+        var made_progress = True
+        var iter_guard = 0
+        while made_progress and iter_guard < 16:
+            made_progress = False
+            iter_guard += 1
+            for hi in range(len(helpers)):
+                var found = _find_call_in_line(cur_line, helpers[hi].name)
+                if found[0] >= 0:
+                    var call_args = _split_top_level_args(found[2])
+                    if len(call_args) != len(helpers[hi].param_names):
+                        continue
+                    var pfx = String("_inl") + String(inl_seq) + "_"
+                    inl_seq += 1
+                    inlined_count += 1
+                    helper_was_inlined[hi] = True
+
+                    var rmap = Dict[String, String]()
+                    for pi in range(len(helpers[hi].param_names)):
+                        var pn = helpers[hi].param_names[pi]
+                        var rname = pfx + pn
+                        rmap[pn] = rname
+                        hoisted.append(
+                            indent
+                            + "let "
+                            + rname
+                            + ": "
+                            + helpers[hi].param_types[pi]
+                            + " = ("
+                            + call_args[pi]
+                            + ");"
+                        )
+                    for lv in helpers[hi].local_vars:
+                        rmap[lv] = pfx + lv
+
+                    for st in helpers[hi].body_stmts:
+                        hoisted.append(indent + _alpha_rename_wgsl_expr(st, rmap))
+
+                    var ret_var = pfx + "ret"
+                    var ret_renamed = _alpha_rename_wgsl_expr(helpers[hi].return_expr, rmap)
+                    hoisted.append(
+                        indent
+                        + "let "
+                        + ret_var
+                        + ": "
+                        + helpers[hi].ret_type
+                        + " = ("
+                        + ret_renamed
+                        + ");"
+                    )
+
+                    var cb = _str_to_byte_list(cur_line)
+                    cur_line = (
+                        _slice_str(cb, 0, found[0])
+                        + ret_var
+                        + _slice_str(cb, found[1], len(cb))
+                    )
+                    made_progress = True
+                    break
+
+        for hl in hoisted:
+            out_lines.append(hl)
+        out_lines.append(cur_line)
+
+    # Prune helper definitions that were inlined and now have zero remaining references
+    var pruned_lines = List[String](capacity=len(out_lines))
+    var skip_helper = List[Bool](length=len(helpers), fill=False)
+    for hi in range(len(helpers)):
+        if not helper_was_inlined[hi]:
+            continue
+        var still_used = False
+        var hname = helpers[hi].name
+        for li in range(len(out_lines)):
+            var line_t = _trim_ws(_strip_line_comment(out_lines[li]))
+            if _starts_with(line_t, "fn " + hname + "("):
+                continue
+            if _find_call_in_line(out_lines[li], hname)[0] >= 0:
+                still_used = True
+                break
+        if not still_used:
+            skip_helper[hi] = True
+
+    var skipping = False
+    var skip_depth = 0
+    for li in range(len(out_lines)):
+        if not skipping:
+            var line_t = _trim_ws(_strip_line_comment(out_lines[li]))
+            var start_skip = False
+            for hi in range(len(helpers)):
+                if skip_helper[hi] and _starts_with(line_t, "fn " + helpers[hi].name + "("):
+                    start_skip = True
+                    break
+            if start_skip:
+                skipping = True
+                skip_depth = 0
+                var sb = _str_to_byte_list(_strip_line_comment(out_lines[li]))
+                for ci in range(len(sb)):
+                    if sb[ci] == UInt8(123):
+                        skip_depth += 1
+                    elif sb[ci] == UInt8(125):
+                        skip_depth -= 1
+                if skip_depth <= 0:
+                    skipping = False
+                continue
+            pruned_lines.append(out_lines[li])
+        else:
+            var sb = _str_to_byte_list(_strip_line_comment(out_lines[li]))
+            for ci in range(len(sb)):
+                if sb[ci] == UInt8(123):
+                    skip_depth += 1
+                elif sb[ci] == UInt8(125):
+                    skip_depth -= 1
+            if skip_depth <= 0:
+                skipping = False
+
+    return _join_lines(pruned_lines)
+
+
+struct _GvnEntry(Copyable, Movable):
+    var key: String
+    var bound_name: String
+    var deps: List[String]
+    var scope_depth: Int
+    var active: Bool
+
+    def __init__(
+        out self,
+        key: String,
+        bound_name: String,
+        var deps: List[String],
+        scope_depth: Int,
+    ):
+        self.key = key
+        self.bound_name = bound_name
+        self.deps = deps^
+        self.scope_depth = scope_depth
+        self.active = True
+
+    def __init__(out self, *, copy: Self):
+        self.key = copy.key
+        self.bound_name = copy.bound_name
+        self.deps = copy.deps.copy()
+        self.scope_depth = copy.scope_depth
+        self.active = copy.active
+
+
+def _gvn_invalidate_ident(mut entries: List[_GvnEntry], ident: String):
+    for ei in range(len(entries)):
+        if not entries[ei].active:
+            continue
+        if entries[ei].bound_name == ident:
+            entries[ei].active = False
+            continue
+        for di in range(len(entries[ei].deps)):
+            if entries[ei].deps[di] == ident:
+                entries[ei].active = False
+                break
+
+
+def _gvn_invalidate_globals(mut entries: List[_GvnEntry], mutable_globals: Dict[String, Bool]):
+    for ei in range(len(entries)):
+        if not entries[ei].active:
+            continue
+        for di in range(len(entries[ei].deps)):
+            if mutable_globals.get(entries[ei].deps[di]).or_else(False):
+                entries[ei].active = False
+                break
+
+
+def _gvn_invalidate_all(mut entries: List[_GvnEntry]):
+    for ei in range(len(entries)):
+        entries[ei].active = False
+
+
+def _apply_wgsl_dominating_gvn_pass(wgsl: String, mut gvn_rewritten: Int) -> String:
+    """Pass A: Dominating-scope pure `let` GVN rewrite (invalidates on mutation, loops, shadowing & barriers)."""
+    var lines = _split_lines(wgsl)
+    var n = len(lines)
+    var purity = _collect_module_purity_info(lines)
+    var struct_names = purity[0].copy()
+    var mutable_globals = purity[1].copy()
+    var pure_user_fns = purity[2].copy()
+
+    var out_lines = lines.copy()
+    var li = 0
+    while li < n:
+        var code = _strip_line_comment(lines[li])
+        var indent = _leading_indent(code)
+        var t = _trim_ws(code)
+        if indent.byte_length() == 0 and _starts_with(t, "fn "):
+            var fn_end = _find_fn_close_line(lines, li)
+            var entries = List[_GvnEntry]()
+            var scope_depth = 1
+
+            for bi in range(li + 1, fn_end):
+                var cur_line = out_lines[bi]
+                var parts = _split_line_and_comment(cur_line)
+                var bcode = parts[0]
+                var bt = _trim_ws(bcode)
+                if bt.byte_length() == 0:
+                    continue
+
+                # Pre-scan loop body mutations BEFORE entering `for` / `while` so outer entries
+                # depending on loop-mutated variables are invalidated across back-edges!
+                if (
+                    _starts_with(bt, "for ")
+                    or _starts_with(bt, "for(")
+                    or _starts_with(bt, "while ")
+                    or _starts_with(bt, "while(")
+                ):
+                    var loop_end = _find_fn_close_line(out_lines, bi)
+                    var loop_muts = List[String]()
+                    var loop_deref = False
+                    var loop_bar = False
+                    for lscan in range(bi, loop_end + 1):
+                        _extract_stmt_mutations(
+                            _strip_line_comment(out_lines[lscan]),
+                            loop_muts,
+                            loop_deref,
+                            loop_bar,
+                        )
+                    if loop_deref:
+                        _gvn_invalidate_all(entries)
+                    else:
+                        if loop_bar:
+                            _gvn_invalidate_globals(entries, mutable_globals)
+                        for mi in range(len(loop_muts)):
+                            _gvn_invalidate_ident(entries, loop_muts[mi])
+
+                # Handle `let name[: T] = expr;` GVN lookup & registration BEFORE brace/mutation update
+                var parsed = _parse_wgsl_let_line(cur_line)
+                if parsed[0]:
+                    var let_indent = parsed[1]
+                    var vname = parsed[2]
+                    var ty_ann = parsed[3]
+                    var rhs = parsed[4]
+                    var comment = parsed[5]
+
+                    var is_pure = _wgsl_expr_is_pure(rhs, struct_names, pure_user_fns)
+                    var is_nontriv = _wgsl_expr_is_nontrivial(rhs)
+
+                    if is_pure and is_nontriv:
+                        var key = ty_ann + "|" + _canonicalize_wgsl_expr(rhs)
+                        var hit_name = String("")
+                        for ei in range(len(entries)):
+                            if entries[ei].active and entries[ei].key == key and entries[ei].bound_name != vname:
+                                hit_name = entries[ei].bound_name
+                                break
+                        if hit_name.byte_length() > 0:
+                            var new_line: String
+                            if ty_ann.byte_length() > 0:
+                                new_line = let_indent + "let " + vname + ": " + ty_ann + " = " + hit_name + ";" + comment
+                            else:
+                                new_line = let_indent + "let " + vname + " = " + hit_name + ";" + comment
+                            out_lines[bi] = new_line
+                            gvn_rewritten += 1
+                            # Shadowing invalidation on `vname`
+                            _gvn_invalidate_ident(entries, vname)
+                        else:
+                            # Shadowing invalidation on `vname` BEFORE inserting new binding
+                            _gvn_invalidate_ident(entries, vname)
+                            var deps = _extract_expr_root_idents(rhs)
+                            entries.append(_GvnEntry(key, vname, deps^, scope_depth))
+                    else:
+                        # Impure or trivial `let`: still invalidate shadowed `vname` + any `&`/barriers
+                        var smuts = List[String]()
+                        var sderef = False
+                        var sbar = False
+                        _extract_stmt_mutations(bcode, smuts, sderef, sbar)
+                        if sderef:
+                            _gvn_invalidate_all(entries)
+                        else:
+                            if sbar:
+                                _gvn_invalidate_globals(entries, mutable_globals)
+                            for mi in range(len(smuts)):
+                                _gvn_invalidate_ident(entries, smuts[mi])
+                        _gvn_invalidate_ident(entries, vname)
+                else:
+                    # Non-`let` statement: apply mutations, barriers, and ordered brace scope transitions
+                    var smuts = List[String]()
+                    var sderef = False
+                    var sbar = False
+                    _extract_stmt_mutations(bcode, smuts, sderef, sbar)
+                    if sderef:
+                        _gvn_invalidate_all(entries)
+                    else:
+                        if sbar:
+                            _gvn_invalidate_globals(entries, mutable_globals)
+                        for mi in range(len(smuts)):
+                            _gvn_invalidate_ident(entries, smuts[mi])
+
+                # Process `}` and `{` IN EXACT ORDER so `} else {` pops the closed `if` scope!
+                var cb = _str_to_byte_list(bcode)
+                for ci in range(len(cb)):
+                    if cb[ci] == UInt8(125):
+                        for ei in range(len(entries)):
+                            if entries[ei].active and entries[ei].scope_depth >= scope_depth:
+                                entries[ei].active = False
+                        if scope_depth > 1:
+                            scope_depth -= 1
+                    elif cb[ci] == UInt8(123):
+                        scope_depth += 1
+
+            li = fn_end + 1
+            continue
+        li += 1
+
+    return _join_lines(out_lines)
+
+
+def _line_references_ident(code: String, name: String) -> Bool:
+    """Returns True if `code` contains a non-member, non-callee identifier reference to `name`."""
+    var toks = _lex_wgsl_ssa(code)
+    var hi = len(toks)
+    if hi > 0 and toks[hi - 1].kind == _STK_EOF:
+        hi -= 1
+    for i in range(hi):
+        if toks[i].kind == _STK_IDENT and toks[i].text == name:
+            if i > 0 and toks[i - 1].kind == _STK_DOT:
+                continue
+            if i + 1 < hi and toks[i + 1].kind == _STK_LPAREN:
+                continue
+            return True
+    return False
+
+
+def _apply_wgsl_pure_dead_let_dce_pass(wgsl: String, mut dce_removed: Int) -> String:
+    """Pass B: Fixed-point pure dead-`let` removal within each WGSL function body."""
+    var lines = _split_lines(wgsl)
+    var n = len(lines)
+    var purity = _collect_module_purity_info(lines)
+    var struct_names = purity[0].copy()
+    var pure_user_fns = purity[2].copy()
+
+    var removed = List[Bool](length=n, fill=False)
+
+    var li = 0
+    while li < n:
+        var code = _strip_line_comment(lines[li])
+        var indent = _leading_indent(code)
+        var t = _trim_ws(code)
+        if indent.byte_length() == 0 and _starts_with(t, "fn "):
+            var fn_end = _find_fn_close_line(lines, li)
+            for _ in range(16):
+                var changed = False
+                for bi in range(li + 1, fn_end):
+                    if removed[bi]:
+                        continue
+                    var parsed = _parse_wgsl_let_line(lines[bi])
+                    if not parsed[0]:
+                        continue
+                    var vname = parsed[2]
+                    var rhs = parsed[4]
+                    if not _wgsl_expr_is_pure(rhs, struct_names, pure_user_fns):
+                        continue
+                    var used = False
+                    for oi in range(li + 1, fn_end):
+                        if oi == bi or removed[oi]:
+                            continue
+                        var ocode = _strip_line_comment(lines[oi])
+                        if _line_references_ident(ocode, vname):
+                            used = True
+                            break
+                    if not used:
+                        removed[bi] = True
+                        dce_removed += 1
+                        changed = True
+                if not changed:
+                    break
+            li = fn_end + 1
+            continue
+        li += 1
+
+    var kept = List[String](capacity=n)
+    for i in range(n):
+        if not removed[i]:
+            kept.append(lines[i])
+    return _join_lines(kept)
+
+
+def apply_ssa_ir_optimizations_to_wgsl(
+    wgsl: String,
+    mut gvn_rewritten: Int,
+    mut dce_removed: Int,
+    mut multi_inlined: Int,
+) -> Tuple[String, List[String]]:
+    """Active WGSL-optimizing SSA IR pass wired at `-O3`.
+
+    Runs:
+      1. Single-use (`call_count == 1`) pure 2..5-statement helper inlining (zero bloat).
+      2. Pass A: Safe dominating-scope GVN rewrite (`let b = expr;` -> `let b = a;`).
+      3. Pass B: Fixed-point pure dead-`let` removal (CFG-DCE).
+      4. Pass C: WGSL §14 Control-Dependence Uniformity verification via `analyze_wgsl_with_ssa_ir`.
+    """
+    var out_wgsl = _inline_single_use_pure_wgsl_helpers(wgsl, multi_inlined)
+    out_wgsl = _apply_wgsl_dominating_gvn_pass(out_wgsl, gvn_rewritten)
+    out_wgsl = _apply_wgsl_pure_dead_let_dce_pass(out_wgsl, dce_removed)
+    var ssa_report = analyze_wgsl_with_ssa_ir(out_wgsl)
+    return (out_wgsl, ssa_report.uniformity_violations.copy())
