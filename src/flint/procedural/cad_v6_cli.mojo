@@ -138,6 +138,12 @@ from flint.assets.immersive_map import (
     project_globe_unroll,
     solve_label_collisions,
 )
+from flint.render.mojo_shader_bundle import (
+    format_bundle_parity_json,
+    verify_wgsl_spirv_cross_target_parity,
+    write_shader_bundle_files,
+    write_spirv_binary_file,
+)
 from flint.render.mojo_to_wgsl import (
     compile_mojo_shader_to_wgsl,
     sample_mojo_compute_particle_shader,
@@ -2509,23 +2515,96 @@ def _cmd_map_frame_plan() -> String:
     )
 
 
+def _split_ws_tokens(s: String) -> List[String]:
+    var toks = List[String]()
+    var cur = String("")
+    var n = s.byte_length()
+    for i in range(n):
+        var ch = s[byte=i]
+        if ch == " " or ch == "\t" or ch == "\n" or ch == "\r":
+            if cur.byte_length() > 0:
+                toks.append(cur)
+                cur = String("")
+        else:
+            cur += ch
+    if cur.byte_length() > 0:
+        toks.append(cur)
+    return toks^
+
+
 def _cmd_mojo_wgsl(extra_arg: String = "") -> String:
-    """Compile Pure-Mojo 1.3 GPU shader source directly into validated WebGPU WGSL."""
-    var src = sample_mojo_pbr_raymarch_shader()
-    var preset = String("raymarch")
-    if extra_arg == "compute":
+    """Compile Pure-Mojo 1.3 GPU shader source into validated WebGPU WGSL + SPIR-V parity + optional bundle files."""
+    var src: String
+    var preset: String
+    var opt_level: Int = 3
+    var out_wgsl_path = String("")
+    var out_layout_path = String("")
+    var out_spirv_path = String("")
+    var src_arg = String("")
+
+    var toks = _split_ws_tokens(extra_arg)
+    var ti = 0
+    while ti < len(toks):
+        var tok = toks[ti]
+        if tok == "--opt" and ti + 1 < len(toks):
+            var ov = toks[ti + 1]
+            if ov == "0":
+                opt_level = 0
+            elif ov == "1":
+                opt_level = 1
+            elif ov == "2":
+                opt_level = 2
+            else:
+                opt_level = 3
+            ti += 2
+        elif tok == "--out" and ti + 1 < len(toks):
+            out_wgsl_path = toks[ti + 1]
+            ti += 2
+        elif tok == "--emit-layout" and ti + 1 < len(toks):
+            out_layout_path = toks[ti + 1]
+            ti += 2
+        elif tok == "--emit-spirv" and ti + 1 < len(toks):
+            out_spirv_path = toks[ti + 1]
+            ti += 2
+        elif tok == "--check-spirv":
+            ti += 1
+        elif tok == "--preset" and ti + 1 < len(toks):
+            src_arg = toks[ti + 1]
+            ti += 2
+        else:
+            src_arg = tok
+            ti += 1
+
+    if src_arg == "compute":
         src = sample_mojo_compute_particle_shader()
         preset = String("compute")
-    elif extra_arg.byte_length() > 0:
-        var raw = read_bytes(extra_arg)
+    elif src_arg == "raymarch" or src_arg.byte_length() == 0:
+        src = sample_mojo_pbr_raymarch_shader()
+        preset = String("raymarch")
+    else:
+        var raw = read_bytes(src_arg)
         if len(raw) == 0:
-            return '{"command": "mojo-wgsl", "source": ' + json_quote(extra_arg) + ', "error": "file_read_failed", "errors": 1, "ok": false}'
+            return '{"command": "mojo-wgsl", "source": ' + json_quote(src_arg) + ', "error": "file_read_failed", "errors": 1, "ok": false}'
         src = String(unsafe_from_utf8=raw)
-        preset = extra_arg
+        preset = src_arg
 
-    var r = compile_mojo_shader_to_wgsl(src, 3)
-    var r_comp = compile_mojo_shader_to_wgsl(sample_mojo_compute_particle_shader(), 3)
-    var ok = r.ok and r_comp.ok
+    var r = compile_mojo_shader_to_wgsl(src, opt_level)
+    var r_comp = compile_mojo_shader_to_wgsl(sample_mojo_compute_particle_shader(), opt_level)
+    var parity = verify_wgsl_spirv_cross_target_parity(r.entry_points, r.uniforms_emitted, r.ok, r.primary_uniform_bytes)
+    var write_res = write_shader_bundle_files(out_wgsl_path, out_layout_path, r.wgsl, r.bind_group_json)
+    var wgsl_written = write_res[0]
+    var layout_written = write_res[1]
+    var spv_written = False
+    if out_spirv_path.byte_length() > 0:
+        spv_written = write_spirv_binary_file(out_spirv_path, parity.primary_spirv_words)
+    var write_ok = True
+    if out_wgsl_path.byte_length() > 0 and not wgsl_written:
+        write_ok = False
+    if out_layout_path.byte_length() > 0 and not layout_written:
+        write_ok = False
+    if out_spirv_path.byte_length() > 0 and not spv_written:
+        write_ok = False
+    var ok = r.ok and r_comp.ok and parity.parity_ok and write_ok
     var errors = 0 if ok else max(1, len(r.errors))
     return (
         '{"command": "mojo-wgsl", "preset": '
@@ -2544,16 +2623,36 @@ def _cmd_mojo_wgsl(extra_arg: String = "") -> String:
         + String(r.uniforms_emitted)
         + ', "licm_hoisted": '
         + String(r.licm_hoisted)
+        + ', "inlined": '
+        + String(r.inlined_calls)
+        + ', "unrolled": '
+        + String(r.unrolled_loops)
+        + ', "dead_fns_pruned": '
+        + String(r.dead_fns_pruned)
+        + ', "dead_consts_pruned": '
+        + String(r.dead_consts_pruned)
+        + ', "fma_fused": '
+        + String(r.fma_fused)
         + ', "pruned": '
         + String(r.dead_branches_pruned)
         + ', "strength_opts": '
         + String(r.strength_reductions)
+        + ', "layout_warnings": '
+        + String(len(r.layout_warnings))
         + ', "alu_savings_pct": '
         + _json_f64(r.est_alu_savings_pct)
         + ', "wgsl_bytes": '
         + String(r.wgsl.byte_length())
         + ', "compute_ok": '
         + _json_bool(r_comp.ok)
+        + ", "
+        + format_bundle_parity_json(parity)
+        + ', "wgsl_written": '
+        + _json_bool(wgsl_written)
+        + ', "layout_written": '
+        + _json_bool(layout_written)
+        + ', "spv_written": '
+        + _json_bool(spv_written)
         + ', "errors": '
         + String(errors)
         + ', "ok": '
@@ -2692,7 +2791,13 @@ def run_cad_v6_cli(args: List[String]) raises -> Int:
     if len(args) > 1:
         cmd = args[1]
     if len(args) > 2:
-        extra_arg = args[2]
+        if cmd == "mojo-wgsl":
+            var joined = args[2]
+            for ai in range(3, len(args)):
+                joined += " " + args[ai]
+            extra_arg = joined
+        else:
+            extra_arg = args[2]
     var json_res = run_cad_v6_command(cmd, extra_arg)
     print(json_res)
     if '"ok": true' in json_res:

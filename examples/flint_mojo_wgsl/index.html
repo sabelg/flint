@@ -11,37 +11,72 @@
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
     html, body { height: 100%; background: var(--bg); color: var(--text); font: 12px/1.4 Inter, system-ui, -apple-system, sans-serif; overflow: hidden; }
-    .shell { display: grid; grid-template-columns: 400px 400px 1fr; grid-template-rows: 48px 1fr 26px; height: 100vh; width: 100vw; }
+    .shell { display: grid; grid-template-columns: 390px 490px 1fr; grid-template-rows: 48px 1fr 26px; height: 100vh; width: 100vw; }
     header { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; padding: 0 14px; background: #0a111d; border-bottom: 1px solid var(--border); gap: 8px; }
     .brand { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 13.5px; }
     .dot { width: 9px; height: 9px; border-radius: 50%; background: linear-gradient(135deg, #ff6b2b, #38bdf8); box-shadow: 0 0 10px rgba(255,107,43,0.75); }
-    .pill { font-size: 10px; font-weight: 600; color: var(--cyan); background: rgba(56,189,248,0.12); border: 1px solid rgba(56,189,248,0.34); padding: 2px 7px; border-radius: 999px; }
+    .pill { font-size: 10px; font-weight: 600; color: var(--cyan); background: rgba(56,189,248,0.12); border: 1px solid rgba(56,189,248,0.34); padding: 2px 7px; border-radius: 999px; white-space: nowrap; }
     .pill-ok { color: var(--ok); background: rgba(52,211,153,0.12); border-color: rgba(52,211,153,0.35); }
     .pill-err { color: var(--err); background: rgba(248,113,113,0.12); border-color: rgba(248,113,113,0.40); }
+    .pill-amber { color: var(--amber); background: rgba(251,191,36,0.12); border-color: rgba(251,191,36,0.38); }
     .hdr-right { display: flex; align-items: center; gap: 6px; }
     button, select { background: #162338; color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 6px 9px; font: 600 11px/1 Inter, system-ui, sans-serif; cursor: pointer; }
     button:hover { border-color: rgba(255,107,43,0.75); }
     button.primary { background: linear-gradient(135deg, #ea580c, #ff6b2b); border-color: #fb923c; color: #fff; }
     button.opt-active { background: linear-gradient(135deg, #059669, #10b981); border-color: #34d399; color: #04130d; }
     button.bench-btn { background: linear-gradient(135deg, #0284c7, #0ea5e9); border-color: #38bdf8; color: #fff; }
-    .tab-btn { padding: 4px 7px; font-size: 10px; background: #111b2e; border-color: #20314b; }
+    .tab-btn { padding: 4px 6px; font-size: 9.5px; background: #111b2e; border-color: #20314b; white-space: nowrap; }
     .tab-btn.active { background: rgba(56,189,248,0.2); border-color: #38bdf8; color: #fff; }
+    .tab-btn.autopack-btn { background: linear-gradient(135deg, rgba(251,191,36,0.22), rgba(245,158,11,0.34)); border-color: rgba(251,191,36,0.7); color: #fde68a; font-weight: 700; }
+    .tab-btn.autopack-btn:hover { background: linear-gradient(135deg, rgba(251,191,36,0.36), rgba(245,158,11,0.5)); border-color: #fbbf24; color: #fff; }
+    .opt-v.clickable { cursor: pointer; text-decoration: underline dotted rgba(251,191,36,0.7); text-underline-offset: 2px; }
+    .opt-v.clickable:hover { filter: brightness(1.18); }
     .pane { background: var(--panel); border-right: 1px solid var(--border); display: flex; flex-direction: column; overflow: hidden; }
     .pane-head { display: flex; align-items: center; justify-content: space-between; padding: 7px 10px; border-bottom: 1px solid var(--border); background: #0f1829; gap: 6px; }
     .pane-title { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.6px; color: var(--muted); }
-    textarea, pre { flex: 1; width: 100%; background: #070d18; color: #e2e8f0; border: none; padding: 10px 12px; font: 11px/1.44 ui-monospace, SFMono-Regular, Menlo, monospace; resize: none; outline: none; overflow: auto; tab-size: 4; }
-    pre { color: #7dd3fc; white-space: pre; }
+    textarea { flex: 1; width: 100%; background: #070d18; color: #e2e8f0; border: none; padding: 10px 12px; font: 11px/1.44 ui-monospace, SFMono-Regular, Menlo, monospace; resize: none; outline: none; overflow: auto; tab-size: 4; }
+    pre.wgsl-code-view { flex: 1; width: 100%; background: #070d18; color: #cbd5e1; border: none; padding: 8px 0; font: 11px/1.46 ui-monospace, SFMono-Regular, Menlo, monospace; overflow: auto; tab-size: 4; white-space: pre; user-select: text; }
+    .cl { display: block; min-height: 1.46em; padding: 0 12px 0 9px; border-left: 3px solid transparent; }
+    .cl.opt-licm { border-left-color: #34d399; background: rgba(52, 211, 153, 0.09); }
+    .cl.opt-strength { border-left-color: #fbbf24; background: rgba(251, 191, 36, 0.09); }
+    .cl.opt-pruned { border-left-color: #64748b; background: rgba(100, 116, 139, 0.08); }
+    .cl.diff-hdr { border-left-color: #38bdf8; background: rgba(56, 189, 248, 0.12); color: #e2e8f0; font-weight: 700; padding-top: 3px; padding-bottom: 3px; margin-bottom: 4px; }
+    .cl.diff-del { border-left-color: #f87171; background: rgba(248, 113, 113, 0.12); color: #fecaca; }
+    .cl.diff-add { border-left-color: #34d399; background: rgba(52, 211, 153, 0.12); color: #d1fae5; }
+    .cl.diff-ctx { color: #64748b; opacity: 0.78; }
+    .diff-sig-del { color: #f87171; font-weight: 700; user-select: none; margin-right: 6px; }
+    .diff-sig-add { color: #34d399; font-weight: 700; user-select: none; margin-right: 6px; }
+    .diff-sig-ctx { color: #475569; user-select: none; margin-right: 6px; }
+    .opt-ssa { color: #38bdf8; font-weight: 700; background: rgba(56, 189, 248, 0.16); border-radius: 3px; padding: 0 2px; }
+    .tok-kw { color: #c084fc; }
+    .tok-let { color: #38bdf8; font-weight: 600; }
+    .tok-ty { color: #7dd3fc; }
+    .tok-attr { color: #fb923c; }
+    .tok-fn { color: #fde047; }
+    .tok-num { color: #f9a8d4; }
+    .tok-cm { color: #64748b; font-style: italic; }
+    .tok-opt-tag { color: #34d399; font-style: normal; font-weight: 600; }
+    .tok-opt-tag-amber { color: #fbbf24; font-style: normal; font-weight: 600; }
+    .tok-jk { color: #7dd3fc; }
+    .tok-js { color: #86efac; }
+    .tok-jn { color: #f9a8d4; }
+    .tok-jb { color: #fbbf24; font-weight: 600; }
+    .diff-legend { display: flex; align-items: center; gap: 10px; padding: 4px 10px; background: #0a1220; border-top: 1px solid var(--border); font-size: 9.5px; color: var(--muted); }
+    .leg-dot { display: inline-block; width: 7px; height: 7px; border-radius: 2px; margin-right: 4px; vertical-align: middle; }
     .diag-box { border-top: 1px solid var(--border); padding: 8px 11px; background: #0a1220; font: 11px/1.4 ui-monospace, Menlo, monospace; max-height: 115px; overflow-y: auto; }
     .diag-ok { color: var(--ok); }
     .diag-err { color: var(--err); }
-    .opt-bar { border-top: 1px solid var(--border); padding: 8px 10px; background: #0c1424; display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; font-size: 10.5px; }
-    .opt-stat { background: #121c2e; border: 1px solid var(--border); border-radius: 6px; padding: 5px 7px; }
-    .opt-k { color: var(--muted); font-size: 9px; text-transform: uppercase; letter-spacing: 0.4px; }
-    .opt-v { font-weight: 700; font-size: 11.5px; font-variant-numeric: tabular-nums; color: var(--ok); margin-top: 2px; }
+    .opt-bar { border-top: 1px solid var(--border); padding: 7px 8px; background: #0c1424; display: grid; grid-template-columns: repeat(5, 1fr); gap: 5px; font-size: 10px; }
+    .opt-stat { background: #121c2e; border: 1px solid var(--border); border-radius: 6px; padding: 5px 6px; min-width: 0; }
+    .opt-k { color: var(--muted); font-size: 8.5px; text-transform: uppercase; letter-spacing: 0.35px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .opt-v { font-weight: 700; font-size: 10.5px; font-variant-numeric: tabular-nums; color: var(--ok); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     main { position: relative; background: #060a12; overflow: hidden; display: flex; flex-direction: column; }
     #viewport { width: 100%; height: 100%; display: block; }
-    .bench-card { position: absolute; right: 12px; top: 12px; width: 305px; padding: 10px 12px; border-radius: 8px; background: rgba(10,16,28,0.93); border: 1px solid var(--border); font-size: 11px; backdrop-filter: blur(8px); }
+    .bench-card { position: absolute; right: 12px; top: 12px; width: 364px; padding: 10px 12px; border-radius: 8px; background: rgba(10,16,28,0.93); border: 1px solid var(--border); font-size: 11px; backdrop-filter: blur(8px); }
+    .bench-mode-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-top: 7px; }
+    .bench-mode-group { display: flex; gap: 4px; }
     .bench-kv { display: grid; grid-template-columns: 1fr auto; gap: 4px 8px; margin-top: 8px; font-variant-numeric: tabular-nums; }
+    .bench-divider { grid-column: 1 / -1; height: 1px; background: var(--border); margin: 3px 0; }
     .hud { position: absolute; left: 12px; bottom: 12px; display: flex; align-items: center; gap: 8px; padding: 6px 11px; border-radius: 7px; background: rgba(10,16,28,0.88); border: 1px solid var(--border); font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; pointer-events: none; }
     footer { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; padding: 0 14px; background: #0a101b; border-top: 1px solid var(--border); font-size: 11px; color: var(--muted); }
   </style>
@@ -61,9 +96,10 @@
         <select id="preset-select">
           <option value="0" selected>01 · PBR SDF Raymarcher (LICM + 4-Tap + comptime)</option>
           <option value="1">02 · Volumetric Northern Aurora (FBM)</option>
-          <option value="2">03 · Iridescent Voronoi Crystal</option>
-          <option value="3">04 · Particle Physics Kernel (@compute 64×1×1)</option>
+          <option value="2">03 · 131K Particle Vortex (@compute + Live GPU)</option>
+          <option value="3">04 · Iridescent Voronoi Crystal</option>
           <option value="4">05 · Safety Gate Demo (Forbidden GPU Code)</option>
+          <option value="5">06 · std140 Layout Trap &amp; Auto-Pack Inspector</option>
         </select>
         <button class="primary" id="btn-dl-wgsl">.WGSL</button>
         <button id="btn-dl-mojo">.MOJO</button>
@@ -80,20 +116,30 @@
     </section>
 
     <section class="pane">
-      <div class="pane-head">
-        <div style="display:flex;gap:4px;">
+      <div class="pane-head" style="flex-wrap:wrap;gap:4px;">
+        <div style="display:flex;gap:3px;align-items:center;flex-wrap:wrap;">
           <button class="tab-btn active" id="tab-mojo">Mojo WGSL</button>
           <button class="tab-btn" id="tab-hand">Hand WGSL</button>
           <button class="tab-btn" id="tab-expert">Expert WGSL</button>
+          <button class="tab-btn" id="tab-layout">Layout JSON</button>
+          <button class="tab-btn" id="tab-diff">Diff -O0/-O3</button>
+          <button id="btn-autopack" class="tab-btn autopack-btn" style="display:none">Auto-Pack</button>
         </div>
-        <span id="compile-ms" style="font-size:10px;color:var(--ok);font-weight:700;">— ms</span>
+        <span id="compile-ms" style="font-size:10px;color:var(--ok);font-weight:700;white-space:nowrap;">— ms</span>
       </div>
-      <pre id="wgsl-output"></pre>
+      <pre id="wgsl-output" class="wgsl-code-view"></pre>
+      <div class="diff-legend">
+        <span><i class="leg-dot" style="background:#34d399;"></i>LICM / CSE / +O3</span>
+        <span><i class="leg-dot" style="background:#fbbf24;"></i>Inline / 4-Tap / FMA / Str</span>
+        <span><i class="leg-dot" style="background:#f87171;"></i>-O0 Removed</span>
+        <span><i class="leg-dot" style="background:#38bdf8;"></i>SSA let</span>
+      </div>
       <div class="opt-bar">
         <div class="opt-stat"><div class="opt-k">LICM + CSE</div><div class="opt-v" id="st-licm">0</div></div>
-        <div class="opt-stat"><div class="opt-k">4-Tap Normal</div><div class="opt-v" id="st-tet">0</div></div>
+        <div class="opt-stat"><div class="opt-k">Inline + 4-Tap</div><div class="opt-v" id="st-tet">0</div></div>
         <div class="opt-stat"><div class="opt-k">Pruned / Str</div><div class="opt-v" id="st-str">0</div></div>
         <div class="opt-stat"><div class="opt-k">ALU Saved</div><div class="opt-v" id="st-alu" style="color:var(--amber);">0%</div></div>
+        <div class="opt-stat"><div class="opt-k">Layout</div><div class="opt-v" id="st-layout" style="color:var(--ok);">std140 OK</div></div>
       </div>
     </section>
 
@@ -104,14 +150,29 @@
           <span style="font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:0.6px;color:var(--muted);">3-Way Interleaved GPU Benchmark</span>
           <span id="bench-badge" style="font-size:10px;font-weight:700;color:var(--ok);">READY</span>
         </div>
-        <button class="bench-btn" id="btn-run-bench" style="width:100%;margin-top:7px;">Run Mojo -O3 vs Hand WGSL (1024² × 3 rounds)</button>
+        <div class="bench-mode-row">
+          <div class="bench-mode-group">
+            <button class="tab-btn active" id="bench-mode-ray">Raymarch</button>
+            <button class="tab-btn" id="bench-mode-comp">Compute 131K</button>
+            <button class="tab-btn" id="bench-mode-full">Full Suite</button>
+          </div>
+          <span class="pill" id="bench-timer-pill">3×120 Wall-Clock</span>
+        </div>
+        <div style="display:flex;gap:5px;margin-top:7px;">
+          <button class="bench-btn" id="btn-run-bench" style="flex:1;">Run Mojo -O3 vs Hand WGSL (1024² × 3 rounds)</button>
+          <button class="tab-btn" id="btn-copy-report" title="Copy benchmark + proof + std140 report JSON">Copy JSON</button>
+        </div>
         <div class="bench-kv" id="bench-results">
           <span style="color:var(--muted);">1. Idiomatic Hand WGSL</span><span id="b-hand" style="font-weight:700;">—</span>
           <span style="color:var(--muted);">2. Expert Hand-Tuned WGSL</span><span id="b-exp" style="font-weight:700;color:var(--cyan);">—</span>
           <span style="color:var(--muted);">3. Flint Mojo -O3 WGSL</span><span id="b-mojo" style="font-weight:700;color:var(--ok);">—</span>
           <span style="color:var(--muted);">Mojo -O3 vs Idiomatic Hand</span><span id="b-vs-hand" style="font-weight:700;color:var(--amber);">—</span>
           <span style="color:var(--muted);">Mojo -O3 vs Expert Hand</span><span id="b-vs-exp" style="font-weight:700;color:var(--ok);">—</span>
+          <div class="bench-divider"></div>
+          <span id="b-proof-hand-lbl" style="color:var(--muted);">Pixel Proof (vs Hand)</span><span id="b-proof-hand" style="font-weight:700;color:var(--cyan);">—</span>
+          <span id="b-proof-exp-lbl" style="color:var(--muted);">Pixel Proof (vs Expert)</span><span id="b-proof-exp" style="font-weight:700;color:var(--ok);">—</span>
         </div>
+        <div id="b-suite-summary" style="display:none;margin-top:7px;padding:6px 8px;border-radius:6px;background:rgba(52,211,153,0.10);border:1px solid rgba(52,211,153,0.32);font-size:10px;line-height:1.45;color:var(--ok);font-variant-numeric:tabular-nums;"></div>
       </div>
       <div class="hud">
         <span id="hud-stage" style="color:#fb923c;">@vertex + @fragment</span>
@@ -124,7 +185,7 @@
 
     <footer>
       <span id="status">Booting WebGPU device...</span>
-      <span>Flint MojoGPU → WGSL -O3 · LICM + CSE + 4-Tap Tet Normal + comptime Pruning · Zero External JS</span>
+      <span>Flint MojoGPU → WGSL -O3 · LICM + CSE + Inline + 4-Tap + FMA + std140 Analyzer + Live 131K Compute · Zero External JS</span>
     </footer>
   </div>
   <script type="module" src="./app.js"></script>
