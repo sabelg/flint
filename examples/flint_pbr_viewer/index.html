@@ -1,0 +1,1119 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Flint PBR Viewer — Filament-Grade WebGPU Studio</title>
+  <style>
+    :root {
+      --bg-base: #090c14;
+      --bg-panel: rgba(13, 18, 30, 0.84);
+      --bg-panel-solid: #0d121e;
+      --bg-surface: rgba(255, 255, 255, 0.04);
+      --bg-surface-hover: rgba(255, 255, 255, 0.08);
+      --bg-active: rgba(94, 168, 255, 0.18);
+      --border-subtle: rgba(255, 255, 255, 0.08);
+      --border-strong: rgba(255, 255, 255, 0.16);
+      --border-accent: rgba(94, 168, 255, 0.55);
+      --text-primary: #eef2fb;
+      --text-secondary: #98a6bf;
+      --text-muted: #66748e;
+      --accent: #5ea8ff;
+      --accent-glow: rgba(94, 168, 255, 0.25);
+      --ok: #3ad29f;
+      --ok-bg: rgba(58, 210, 159, 0.12);
+      --warn: #f6b756;
+      --warn-bg: rgba(246, 183, 86, 0.14);
+      --err: #ff6b7a;
+      --err-bg: rgba(255, 107, 122, 0.14);
+      --header-h: 54px;
+      --sidebar-w: 320px;
+      --radius-sm: 6px;
+      --radius-md: 10px;
+      --radius-pill: 999px;
+      --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --font-mono: "JetBrains Mono", "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: var(--bg-base);
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      font-size: 13px;
+      line-height: 1.4;
+      -webkit-font-smoothing: antialiased;
+      user-select: none;
+    }
+
+    /* Layout Shell */
+    .studio-shell {
+      display: flex;
+      flex-direction: column;
+      width: 100vw;
+      height: 100vh;
+      overflow: hidden;
+    }
+
+    /* Top Header Bar */
+    .topbar {
+      height: var(--header-h);
+      flex: 0 0 var(--header-h);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 0 14px;
+      background: rgba(9, 12, 20, 0.92);
+      backdrop-filter: blur(18px);
+      -webkit-backdrop-filter: blur(18px);
+      border-bottom: 1px solid var(--border-subtle);
+      z-index: 30;
+    }
+
+    .brand-group {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+
+    .brand-mark {
+      width: 28px;
+      height: 28px;
+      border-radius: 8px;
+      background: linear-gradient(135deg, #5ea8ff 0%, #7d6bff 55%, #3ad29f 100%);
+      display: grid;
+      place-items: center;
+      font-weight: 800;
+      font-size: 14px;
+      color: #060911;
+      box-shadow: 0 0 18px rgba(94, 168, 255, 0.28);
+      flex-shrink: 0;
+      letter-spacing: -0.04em;
+    }
+
+    .brand-copy {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+    }
+
+    .brand-title {
+      font-size: 13.5px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+      color: var(--text-primary);
+      white-space: nowrap;
+    }
+
+    .brand-sub {
+      font-size: 10.5px;
+      color: var(--text-secondary);
+      white-space: nowrap;
+    }
+
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: var(--radius-pill);
+      font-size: 11px;
+      font-weight: 600;
+      font-family: var(--font-mono);
+      background: var(--ok-bg);
+      color: var(--ok);
+      border: 1px solid rgba(58, 210, 159, 0.28);
+      white-space: nowrap;
+      transition: background 0.2s, color 0.2s, border-color 0.2s;
+    }
+
+    .status-pill .dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: currentColor;
+      box-shadow: 0 0 8px currentColor;
+    }
+
+    .status-pill.warn {
+      background: var(--warn-bg);
+      color: var(--warn);
+      border-color: rgba(246, 183, 86, 0.35);
+    }
+
+    .status-pill.err {
+      background: var(--err-bg);
+      color: var(--err);
+      border-color: rgba(255, 107, 122, 0.38);
+    }
+
+    .header-center {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex: 0 1 320px;
+      min-width: 180px;
+    }
+
+    .select-wrap {
+      position: relative;
+      width: 100%;
+    }
+
+    .studio-select {
+      width: 100%;
+      appearance: none;
+      -webkit-appearance: none;
+      background: var(--bg-surface);
+      color: var(--text-primary);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-sm);
+      padding: 6px 28px 6px 10px;
+      font-family: var(--font-sans);
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      outline: none;
+      transition: border-color 0.15s, background 0.15s;
+    }
+
+    .studio-select:hover {
+      background: var(--bg-surface-hover);
+      border-color: var(--border-strong);
+    }
+
+    .studio-select:focus {
+      border-color: var(--border-accent);
+    }
+
+    .studio-select option {
+      background: #111827;
+      color: var(--text-primary);
+    }
+
+    .select-wrap::after {
+      content: "▾";
+      position: absolute;
+      right: 10px;
+      top: 50%;
+      transform: translateY(-50%);
+      color: var(--text-secondary);
+      pointer-events: none;
+      font-size: 11px;
+    }
+
+    .header-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      height: 30px;
+      padding: 0 10px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-surface);
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      font-size: 11.5px;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background 0.15s, border-color 0.15s, color 0.15s, transform 0.08s;
+    }
+
+    .btn:hover {
+      background: var(--bg-surface-hover);
+      border-color: var(--border-strong);
+    }
+
+    .btn:active {
+      transform: translateY(1px);
+    }
+
+    .btn.active {
+      background: var(--bg-active);
+      border-color: var(--border-accent);
+      color: #cfe4ff;
+    }
+
+    .btn-primary {
+      background: rgba(94, 168, 255, 0.16);
+      border-color: rgba(94, 168, 255, 0.36);
+      color: #d6e9ff;
+    }
+
+    .btn-primary:hover {
+      background: rgba(94, 168, 255, 0.25);
+      border-color: rgba(94, 168, 255, 0.6);
+    }
+
+    .btn-sm {
+      height: 24px;
+      padding: 0 8px;
+      font-size: 11px;
+    }
+
+    /* Main Workspace */
+    .workspace {
+      flex: 1 1 auto;
+      display: flex;
+      min-height: 0;
+      position: relative;
+      overflow: hidden;
+    }
+
+    /* Viewport Canvas Area */
+    .viewport {
+      flex: 1 1 auto;
+      position: relative;
+      min-width: 0;
+      height: 100%;
+      background: radial-gradient(circle at 50% 42%, #131a2b 0%, #090c14 75%);
+      overflow: hidden;
+    }
+
+    #gpuCanvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      cursor: grab;
+      touch-action: none;
+    }
+
+    #gpuCanvas:active {
+      cursor: grabbing;
+    }
+
+    /* Subtle Top-Left HUD Badge */
+    .viewport-hud-top {
+      position: absolute;
+      top: 14px;
+      left: 16px;
+      pointer-events: none;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      z-index: 10;
+      text-shadow: 0 2px 10px rgba(0, 0, 0, 0.65);
+    }
+
+    .hud-model-title {
+      font-size: 15px;
+      font-weight: 600;
+      letter-spacing: -0.015em;
+      color: rgba(238, 242, 251, 0.92);
+    }
+
+    .hud-model-sub {
+      font-size: 11.5px;
+      color: rgba(152, 166, 191, 0.85);
+    }
+
+    .hud-controls-hint {
+      margin-top: 4px;
+      font-size: 10.5px;
+      color: rgba(152, 166, 191, 0.62);
+      font-family: var(--font-mono);
+    }
+
+    /* Floating Bottom-Left Telemetry Bar */
+    .telemetry-bar {
+      position: absolute;
+      left: 14px;
+      bottom: 14px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+      padding: 7px 12px;
+      border-radius: var(--radius-md);
+      background: rgba(9, 12, 20, 0.78);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      border: 1px solid var(--border-subtle);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-secondary);
+      z-index: 12;
+      pointer-events: none;
+      max-width: calc(100% - 28px);
+    }
+
+    .tele-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      white-space: nowrap;
+    }
+
+    .tele-label {
+      color: var(--text-muted);
+      font-size: 10px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+
+    .tele-val {
+      color: var(--text-primary);
+      font-weight: 600;
+    }
+
+    .tele-divider {
+      width: 1px;
+      height: 12px;
+      background: var(--border-subtle);
+    }
+
+    .tele-badge {
+      color: #8cc4ff;
+      font-weight: 500;
+    }
+
+    /* Right Configurator Sidebar */
+    .sidebar {
+      width: var(--sidebar-w);
+      flex: 0 0 var(--sidebar-w);
+      height: 100%;
+      background: var(--bg-panel);
+      backdrop-filter: blur(20px);
+      -webkit-backdrop-filter: blur(20px);
+      border-left: 1px solid var(--border-subtle);
+      display: flex;
+      flex-direction: column;
+      overflow-y: auto;
+      overflow-x: hidden;
+      z-index: 20;
+      transition: width 0.2s ease, flex-basis 0.2s ease, opacity 0.2s ease;
+    }
+
+    .sidebar.collapsed {
+      width: 0;
+      flex-basis: 0;
+      border-left: none;
+      opacity: 0;
+      pointer-events: none;
+    }
+
+    .sidebar::-webkit-scrollbar {
+      width: 6px;
+    }
+
+    .sidebar::-webkit-scrollbar-track {
+      background: transparent;
+    }
+
+    .sidebar::-webkit-scrollbar-thumb {
+      background: rgba(255, 255, 255, 0.12);
+      border-radius: 3px;
+    }
+
+    .sidebar::-webkit-scrollbar-thumb:hover {
+      background: rgba(255, 255, 255, 0.22);
+    }
+
+    .panel-section {
+      padding: 13px 14px;
+      border-bottom: 1px solid var(--border-subtle);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .section-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .section-title {
+      font-size: 10.5px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--text-secondary);
+    }
+
+    /* Pill Grid */
+    .pill-grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 6px;
+    }
+
+    .pill-btn {
+      padding: 6px 8px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-surface);
+      color: var(--text-secondary);
+      font-family: var(--font-sans);
+      font-size: 11.5px;
+      font-weight: 500;
+      cursor: pointer;
+      text-align: center;
+      transition: all 0.15s ease;
+    }
+
+    .pill-btn:hover {
+      background: var(--bg-surface-hover);
+      color: var(--text-primary);
+      border-color: var(--border-strong);
+    }
+
+    .pill-btn.active {
+      background: var(--bg-active);
+      border-color: var(--border-accent);
+      color: #dcecff;
+      box-shadow: 0 0 0 1px rgba(94, 168, 255, 0.18) inset;
+    }
+
+    /* Material Swatches */
+    .swatch-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 6px;
+    }
+
+    .swatch-btn {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 7px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-surface);
+      color: var(--text-secondary);
+      font-family: var(--font-sans);
+      font-size: 11px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: all 0.15s ease;
+      min-width: 0;
+    }
+
+    .swatch-btn:hover {
+      background: var(--bg-surface-hover);
+      color: var(--text-primary);
+      border-color: var(--border-strong);
+    }
+
+    .swatch-btn.active {
+      background: var(--bg-active);
+      border-color: var(--border-accent);
+      color: #e4f0ff;
+    }
+
+    .swatch-orb {
+      width: 12px;
+      height: 12px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      border: 1px solid rgba(255, 255, 255, 0.3);
+      box-shadow: inset -2px -2px 4px rgba(0, 0, 0, 0.45), inset 2px 2px 3px rgba(255, 255, 255, 0.45);
+    }
+
+    .swatch-label {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    /* Color Picker Row */
+    .color-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 5px 8px;
+      border-radius: var(--radius-sm);
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+    }
+
+    .color-row-label {
+      font-size: 11.5px;
+      color: var(--text-secondary);
+    }
+
+    .color-controls {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .color-hex {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-primary);
+      text-transform: uppercase;
+    }
+
+    input[type="color"] {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 24px;
+      height: 20px;
+      border: 1px solid var(--border-strong);
+      border-radius: 4px;
+      background: transparent;
+      cursor: pointer;
+      padding: 0;
+    }
+
+    input[type="color"]::-webkit-color-swatch-wrapper {
+      padding: 0;
+    }
+
+    input[type="color"]::-webkit-color-swatch {
+      border: none;
+      border-radius: 3px;
+    }
+
+    /* Sliders */
+    .slider-group {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .slider-row {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .slider-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11.5px;
+    }
+
+    .slider-name {
+      color: var(--text-secondary);
+    }
+
+    .slider-val {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-primary);
+      font-variant-numeric: tabular-nums;
+    }
+
+    input[type="range"] {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 100%;
+      height: 4px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.12);
+      outline: none;
+      cursor: pointer;
+    }
+
+    input[type="range"]::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 12px;
+      height: 12px;
+      border-radius: 50%;
+      background: #dcecff;
+      border: 2px solid var(--accent);
+      box-shadow: 0 0 8px rgba(94, 168, 255, 0.45);
+      transition: transform 0.1s;
+    }
+
+    input[type="range"]::-webkit-slider-thumb:hover {
+      transform: scale(1.15);
+    }
+
+    input[type="range"]::-moz-range-thumb {
+      width: 12px;
+      height: 12px;
+      border-radius: 50%;
+      background: #dcecff;
+      border: 2px solid var(--accent);
+      box-shadow: 0 0 8px rgba(94, 168, 255, 0.45);
+    }
+
+    .inline-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .inline-label {
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      flex-shrink: 0;
+    }
+
+    /* Fallback / Error Overlay */
+    .gpu-fallback {
+      position: absolute;
+      inset: 0;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      background: rgba(9, 12, 20, 0.92);
+      z-index: 40;
+    }
+
+    .gpu-fallback.visible {
+      display: flex;
+    }
+
+    .fallback-card {
+      max-width: 460px;
+      padding: 24px;
+      border-radius: 14px;
+      background: #121827;
+      border: 1px solid var(--border-strong);
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .fallback-card h2 {
+      font-size: 16px;
+      color: var(--err);
+    }
+
+    .fallback-card p {
+      font-size: 12.5px;
+      color: var(--text-secondary);
+      line-height: 1.55;
+    }
+
+    .fallback-card code {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: #a8d0ff;
+      background: rgba(255, 255, 255, 0.06);
+      padding: 2px 5px;
+      border-radius: 4px;
+    }
+
+    /* Full-Window Drag & Drop Overlay */
+    .drop-overlay {
+      position: fixed;
+      inset: 0;
+      background: rgba(9, 12, 20, 0.82);
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 100;
+      pointer-events: none;
+    }
+
+    .drop-overlay.visible {
+      display: flex;
+    }
+
+    .drop-frame {
+      width: min(520px, 86vw);
+      padding: 44px 32px;
+      border-radius: 18px;
+      border: 2px dashed var(--accent);
+      background: rgba(20, 32, 56, 0.72);
+      box-shadow: 0 0 60px rgba(94, 168, 255, 0.22);
+      text-align: center;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .drop-icon {
+      width: 52px;
+      height: 52px;
+      border-radius: 14px;
+      background: rgba(94, 168, 255, 0.16);
+      border: 1px solid rgba(94, 168, 255, 0.45);
+      display: grid;
+      place-items: center;
+      font-size: 22px;
+      color: #96c7ff;
+    }
+
+    .drop-title {
+      font-size: 17px;
+      font-weight: 700;
+      color: var(--text-primary);
+    }
+
+    .drop-sub {
+      font-size: 12.5px;
+      color: var(--text-secondary);
+    }
+
+    /* Toast */
+    .toast {
+      position: fixed;
+      bottom: 58px;
+      right: 336px;
+      padding: 8px 14px;
+      border-radius: var(--radius-md);
+      background: rgba(16, 23, 38, 0.95);
+      border: 1px solid var(--border-accent);
+      color: var(--text-primary);
+      font-size: 12px;
+      font-weight: 500;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+      opacity: 0;
+      transform: translateY(8px);
+      pointer-events: none;
+      transition: opacity 0.2s, transform 0.2s;
+      z-index: 60;
+    }
+
+    .toast.visible {
+      opacity: 1;
+      transform: translateY(0);
+    }
+
+    @media (max-width: 980px) {
+      .brand-sub { display: none; }
+      .status-pill { display: none; }
+      :root { --sidebar-w: 280px; }
+    }
+  </style>
+</head>
+<body>
+  <div class="studio-shell">
+    <!-- Top Header Bar -->
+    <header class="topbar">
+      <div class="brand-group">
+        <div class="brand-mark">F</div>
+        <div class="brand-copy">
+          <div class="brand-title">Flint PBR Viewer</div>
+          <div class="brand-sub">Filament-Grade WebGPU PBR</div>
+        </div>
+        <div class="status-pill" id="tintStatusPill" title="WebGPU WGSL Tint compiler & validation status">
+          <span class="dot"></span>
+          <span id="tintStatusText">WebGPU Tint: Initializing…</span>
+        </div>
+      </div>
+
+      <div class="header-center">
+        <div class="select-wrap">
+          <select id="modelSelect" class="studio-select" aria-label="Showcase Model">
+            <option value="ring">01 · Solitaire Diamond Ring</option>
+            <option value="speedform">02 · Supercar Speedform</option>
+            <option value="watch">03 · Chrono Watch Titanium</option>
+            <option value="cloth">04 · Draped Velvet Cloth</option>
+            <option value="decanter">05 · Crystal Perfume Decanter</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="header-actions">
+        <input type="file" id="glbFileInput" accept=".glb,model/gltf-binary" hidden />
+        <button class="btn btn-primary" id="btnLoadGlb" title="Load a binary .GLB model">Load .GLB</button>
+        <button class="btn" id="btnExportGlb" title="Export active model to .GLB">Export .GLB</button>
+        <button class="btn" id="btnSnapshot" title="Save high-DPI PNG screenshot">Snapshot .PNG</button>
+        <button class="btn active" id="btnTurntable" title="Toggle turntable rotation">Turntable</button>
+        <button class="btn" id="btnResetView" title="Reset orbit camera">Reset View</button>
+        <button class="btn" id="btnToggleSidebar" title="Toggle configurator sidebar">Inspector</button>
+      </div>
+    </header>
+
+    <!-- Workspace: WebGPU Viewport + Right Configurator Sidebar -->
+    <main class="workspace">
+      <section class="viewport">
+        <canvas id="gpuCanvas"></canvas>
+
+        <!-- Top-Left Model Title HUD -->
+        <div class="viewport-hud-top">
+          <div class="hud-model-title" id="hudModelTitle">Solitaire Diamond Ring</div>
+          <div class="hud-model-sub" id="hudModelSubtitle">18K Gold Band · Pronged Brilliant-Cut Diamond</div>
+          <div class="hud-controls-hint">Drag: Orbit · Shift+Drag / Right-Drag: Pan · Scroll: Zoom · Drop .GLB anywhere</div>
+        </div>
+
+        <!-- Bottom-Left Live Telemetry Bar -->
+        <div class="telemetry-bar" id="telemetryBar">
+          <span class="tele-item">
+            <span class="tele-label">FPS</span>
+            <span class="tele-val" id="statFps">--</span>
+          </span>
+          <span class="tele-divider"></span>
+          <span class="tele-item">
+            <span class="tele-label">Tris</span>
+            <span class="tele-val" id="statTris">--</span>
+          </span>
+          <span class="tele-divider"></span>
+          <span class="tele-item">
+            <span class="tele-label">Parts</span>
+            <span class="tele-val" id="statParts">--</span>
+          </span>
+          <span class="tele-divider"></span>
+          <span class="tele-item">
+            <span class="tele-badge" id="statPipeline">4-Pass HDR (rgba16float + PCF + Bloom + DOF)</span>
+          </span>
+          <span class="tele-divider"></span>
+          <span class="tele-item">
+            <span class="tele-label">GPU</span>
+            <span class="tele-val" id="statTimings">Shadow -- | PBR -- | Bloom -- | Post --</span>
+          </span>
+        </div>
+
+        <!-- WebGPU Error / Fallback Card -->
+        <div class="gpu-fallback" id="gpuFallback">
+          <div class="fallback-card">
+            <h2 id="fallbackTitle">WebGPU Unavailable</h2>
+            <p id="fallbackMessage">
+              Flint PBR Viewer requires a WebGPU-enabled browser (Chrome 113+, Edge 113+, Safari 18+, or Firefox Nightly with <code>dom.webgpu.enabled</code>).
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right Configurator Sidebar -->
+      <aside class="sidebar" id="sidebar">
+        <!-- Studio IBL Environment -->
+        <div class="panel-section">
+          <div class="section-header">
+            <span class="section-title">Studio IBL Environment</span>
+          </div>
+          <div class="pill-grid-2" id="iblPresets">
+            <button class="pill-btn active" data-ibl="0">Jewelry Lightbox</button>
+            <button class="pill-btn" data-ibl="1">Golden Sunset</button>
+            <button class="pill-btn" data-ibl="2">Showroom</button>
+            <button class="pill-btn" data-ibl="3">Neon Cyber</button>
+          </div>
+          <div class="slider-group">
+            <div class="slider-row">
+              <div class="slider-meta">
+                <span class="slider-name">IBL Intensity</span>
+                <span class="slider-val" id="valIblIntensity">1.15</span>
+              </div>
+              <input type="range" id="sliderIblIntensity" min="0" max="3" step="0.01" value="1.15" />
+            </div>
+            <div class="slider-row">
+              <div class="slider-meta">
+                <span class="slider-name">IBL Rotation</span>
+                <span class="slider-val" id="valIblRotation">25°</span>
+              </div>
+              <input type="range" id="sliderIblRotation" min="0" max="360" step="1" value="25" />
+            </div>
+          </div>
+        </div>
+
+        <!-- Material Override / Part Selector -->
+        <div class="panel-section">
+          <div class="section-header">
+            <span class="section-title">Material &amp; Part Inspector</span>
+            <button class="btn btn-sm" id="btnResetMaterial" title="Restore per-part model defaults">Default</button>
+          </div>
+
+          <div class="select-wrap">
+            <select id="partSelect" class="studio-select" aria-label="Material Target Part">
+              <option value="default">Model Default (Multi-Material)</option>
+              <option value="all">Override All Parts</option>
+            </select>
+          </div>
+
+          <div class="swatch-grid" id="materialSwatches">
+            <button class="swatch-btn" data-swatch="gold">
+              <span class="swatch-orb" style="background: linear-gradient(135deg, #ffe28a, #c78d24);"></span>
+              <span class="swatch-label">Gold</span>
+            </button>
+            <button class="swatch-btn" data-swatch="carpaint">
+              <span class="swatch-orb" style="background: linear-gradient(135deg, #ff3c55, #690717);"></span>
+              <span class="swatch-label">Car Paint</span>
+            </button>
+            <button class="swatch-btn" data-swatch="diamond">
+              <span class="swatch-orb" style="background: linear-gradient(135deg, #ffffff, #88c8ff);"></span>
+              <span class="swatch-label">Diamond</span>
+            </button>
+            <button class="swatch-btn" data-swatch="brushed_ti">
+              <span class="swatch-orb" style="background: linear-gradient(135deg, #cfd6e0, #687382);"></span>
+              <span class="swatch-label">Brushed Ti</span>
+            </button>
+            <button class="swatch-btn" data-swatch="velvet">
+              <span class="swatch-orb" style="background: linear-gradient(135deg, #9b4899, #2b0f30);"></span>
+              <span class="swatch-label">Velvet</span>
+            </button>
+            <button class="swatch-btn" data-swatch="jade_sss">
+              <span class="swatch-orb" style="background: linear-gradient(135deg, #52e5a8, #125842);"></span>
+              <span class="swatch-label">Jade SSS</span>
+            </button>
+          </div>
+
+          <div class="color-row">
+            <span class="color-row-label">Base Color</span>
+            <div class="color-controls">
+              <span class="color-hex" id="valBaseColor">#F5C76B</span>
+              <input type="color" id="inputBaseColor" value="#f5c76b" aria-label="Base Color" />
+            </div>
+          </div>
+
+          <div class="slider-group">
+            <div class="slider-row">
+              <div class="slider-meta">
+                <span class="slider-name">Metallic</span>
+                <span class="slider-val" id="valMetallic">0.00</span>
+              </div>
+              <input type="range" id="sliderMetallic" min="0" max="1" step="0.01" value="0" />
+            </div>
+            <div class="slider-row">
+              <div class="slider-meta">
+                <span class="slider-name">Roughness</span>
+                <span class="slider-val" id="valRoughness">0.18</span>
+              </div>
+              <input type="range" id="sliderRoughness" min="0.04" max="1" step="0.01" value="0.18" />
+            </div>
+            <div class="slider-row">
+              <div class="slider-meta">
+                <span class="slider-name">Clearcoat</span>
+                <span class="slider-val" id="valClearcoat">0.00</span>
+              </div>
+              <input type="range" id="sliderClearcoat" min="0" max="1" step="0.01" value="0" />
+            </div>
+            <div class="slider-row">
+              <div class="slider-meta">
+                <span class="slider-name">Transmission</span>
+                <span class="slider-val" id="valTransmission">0.00</span>
+              </div>
+              <input type="range" id="sliderTransmission" min="0" max="1" step="0.01" value="0" />
+            </div>
+            <div class="slider-row">
+              <div class="slider-meta">
+                <span class="slider-name">IOR</span>
+                <span class="slider-val" id="valIor">1.50</span>
+              </div>
+              <input type="range" id="sliderIor" min="1.0" max="2.6" step="0.01" value="1.5" />
+            </div>
+            <div class="slider-row">
+              <div class="slider-meta">
+                <span class="slider-name">Dispersion</span>
+                <span class="slider-val" id="valDispersion">0.00</span>
+              </div>
+              <input type="range" id="sliderDispersion" min="0" max="1" step="0.01" value="0" />
+            </div>
+            <div class="slider-row">
+              <div class="slider-meta">
+                <span class="slider-name">Anisotropy</span>
+                <span class="slider-val" id="valAnisotropy">0.00</span>
+              </div>
+              <input type="range" id="sliderAnisotropy" min="-1" max="1" step="0.01" value="0" />
+            </div>
+            <div class="slider-row">
+              <div class="slider-meta">
+                <span class="slider-name">Sheen</span>
+                <span class="slider-val" id="valSheen">0.00</span>
+              </div>
+              <input type="range" id="sliderSheen" min="0" max="1" step="0.01" value="0" />
+            </div>
+            <div class="slider-row">
+              <div class="slider-meta">
+                <span class="slider-name">Subsurface</span>
+                <span class="slider-val" id="valSubsurface">0.00</span>
+              </div>
+              <input type="range" id="sliderSubsurface" min="0" max="1" step="0.01" value="0" />
+            </div>
+          </div>
+        </div>
+
+        <!-- Post-Processing & Camera -->
+        <div class="panel-section">
+          <div class="section-header">
+            <span class="section-title">Post-Processing &amp; Camera</span>
+          </div>
+
+          <div class="slider-group">
+            <div class="slider-row">
+              <div class="slider-meta">
+                <span class="slider-name">Exposure</span>
+                <span class="slider-val" id="valExposure">1.05</span>
+              </div>
+              <input type="range" id="sliderExposure" min="0.2" max="3.0" step="0.01" value="1.05" />
+            </div>
+            <div class="slider-row">
+              <div class="slider-meta">
+                <span class="slider-name">Bloom</span>
+                <span class="slider-val" id="valBloom">0.28</span>
+              </div>
+              <input type="range" id="sliderBloom" min="0" max="1.5" step="0.01" value="0.28" />
+            </div>
+            <div class="slider-row">
+              <div class="slider-meta">
+                <span class="slider-name">DOF Aperture</span>
+                <span class="slider-val" id="valDofAperture">0.08</span>
+              </div>
+              <input type="range" id="sliderDofAperture" min="0" max="1.0" step="0.01" value="0.08" />
+            </div>
+            <div class="slider-row">
+              <div class="slider-meta">
+                <span class="slider-name">Focus Dist</span>
+                <span class="slider-val" id="valFocusDist">3.20</span>
+              </div>
+              <input type="range" id="sliderFocusDist" min="0.5" max="10.0" step="0.05" value="3.20" />
+            </div>
+          </div>
+
+          <div class="inline-row">
+            <span class="inline-label">Tone Map</span>
+            <div class="pill-grid-2" id="tonemapPills" style="flex: 0 0 165px;">
+              <button class="pill-btn active" data-tonemap="0">ACES</button>
+              <button class="pill-btn" data-tonemap="1">AgX</button>
+            </div>
+          </div>
+
+          <div class="inline-row">
+            <span class="inline-label">Debug View</span>
+            <div class="select-wrap" style="flex: 0 0 165px;">
+              <select id="debugViewSelect" class="studio-select" aria-label="Debug View">
+                <option value="0">Final PBR</option>
+                <option value="1">Normals</option>
+                <option value="2">Rough/Metal</option>
+                <option value="3">Lobe Mask</option>
+                <option value="4">IBL Mirror</option>
+              </select>
+            </div>
+          </div>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <!-- Full-Window Drag & Drop Overlay -->
+  <div class="drop-overlay" id="dropOverlay">
+    <div class="drop-frame">
+      <div class="drop-icon">⬇</div>
+      <div class="drop-title">Drop Binary .GLB Model</div>
+      <div class="drop-sub">Instant multi-part Filament PBR inspection · Zero upload, 100% local WebGPU</div>
+    </div>
+  </div>
+
+  <!-- Toast Notification -->
+  <div class="toast" id="toast"></div>
+
+  <script src="./geometry.js"></script>
+  <script src="./shaders.js"></script>
+  <script src="./app.js"></script>
+</body>
+</html>
