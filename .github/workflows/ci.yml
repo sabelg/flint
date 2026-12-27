@@ -177,8 +177,12 @@ jobs:
           if-no-files-found: ignore
 
   cpu:
-    name: CPU subset (tools/ci.sh)
+    name: CPU subset (tools/ci.sh, group ${{ matrix.group }})
     if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci-full')
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [0, 1, 2, 3, 4, 5, 6]
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     env:
@@ -213,9 +217,9 @@ jobs:
             build/v5
             build/*.deps.sha256
             build/*.opt
-          key: flint-mojopkg-cpu-${{ runner.os }}-${{ runner.arch }}-${{ steps.native-cpu.outputs.signature }}-${{ hashFiles('pixi.lock', 'src/flint/**/*.mojo') }}
+          key: flint-mojopkg-cpu-${{ matrix.group }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.native-cpu.outputs.signature }}-${{ hashFiles('pixi.lock', 'src/flint/**/*.mojo', 'tests/**/*.mojo', 'tools/flint.sh') }}
           restore-keys: |
-            flint-mojopkg-cpu-${{ runner.os }}-${{ runner.arch }}-${{ steps.native-cpu.outputs.signature }}-
+            flint-mojopkg-cpu-${{ matrix.group }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.native-cpu.outputs.signature }}-
             flint-mojopkg-${{ runner.os }}-${{ runner.arch }}-${{ steps.native-cpu.outputs.signature }}-
 
       - name: Install Mojo 1.3 toolchain
@@ -228,10 +232,14 @@ jobs:
       - name: Install lavapipe (software Vulkan)
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
 
-      - name: Run CPU-only CI subset (includes x86_64 Wasm 2.0 W^X JIT Differential Suite)
+      - name: Run CPU-only CI subset
+        env:
+          FLINT_CPU_SHARD: ${{ matrix.group }}
+          FLINT_CPU_SHARDS: ${{ strategy.job-total }}
         run: bash tools/ci.sh --no-studio
 
       - name: Verify x86_64 Pure-Mojo Wasm 2.0 W^X JIT Differential Suite (-O3 --Werror)
+        if: matrix.group == 0
         run: |
           if [[ ! -x build/flint-v6-wasm-jit-test ]]; then
             bash tools/flint.sh compile-one tests/test_flint_v6_wasm_jit.mojo build/flint-v6-wasm-jit-test -O3 ""
@@ -244,7 +252,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: ci-logs
+          name: ci-logs-cpu-${{ matrix.group }}
           path: build/ci-logs/
           if-no-files-found: ignore
 
@@ -258,7 +266,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: [1, 2, 3]
+        # Each editor suite compiles separately. Bound the work lost if a runner disconnects.
+        group: [1, 2, 3, 4, 5]
     timeout-minutes: 300
     env:
       FLINT_STUDIO_SHARD: ${{ strategy.job-index }}
@@ -316,10 +325,19 @@ jobs:
           if-no-files-found: ignore
 
   e2e-studio:
-    name: Studio e2e tiers 1-4 (flint.sh test e2e-studio)
+    name: Studio e2e tier ${{ matrix.tier }} ${{ matrix.filter }} (flint.sh test e2e-studio)
     if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci-full')
-    # Runs Tier 1 first (matching the gate) followed by extended Tiers 2-4 (boundary,
-    # cross-feature, scenario) so every PR exercises Studio E2E end-to-end.
+    # Separate the long tier 1 Mojo builds from the shell scenarios. The other
+    # tiers run in full, with the same time limits and one compiler per runner.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {tier: 1, filter: '.mojo'}
+          - {tier: 1, filter: '.sh'}
+          - {tier: 2, filter: ''}
+          - {tier: 3, filter: ''}
+          - {tier: 4, filter: ''}
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     env:
@@ -344,15 +362,14 @@ jobs:
 
       - *native-cpu-cache
 
+      # resolve_bin checks mtimes, so a restored host older than checkout
+      # would be recompiled inside the first scenario even on a manifest hit.
       - name: Cache precompiled Flint .mojopkg layers & .deps.sha256
         uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: |
             build/pkgs
             build/pkgs/.deps.sha256
-            build/flint-studio
-            build/flint-studio.opt
-            build/flint-studio.deps.sha256
             build/*.deps.sha256
           key: flint-mojopkg-e2e-studio-${{ runner.os }}-${{ runner.arch }}-${{ steps.native-cpu.outputs.signature }}-${{ hashFiles('pixi.lock', 'src/flint/**/*.mojo') }}
           restore-keys: |
@@ -364,14 +381,17 @@ jobs:
 
       - *headless-linux-compiler
 
-      - name: Install lavapipe (software Vulkan)
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
+      - name: Install software Vulkan and ELF packaging tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1 chrpath binutils
 
-      - name: Run Studio e2e tier 1
-        run: bash tools/flint.sh test e2e-studio --tier 1 --opt -O1 --jobs 1
+      - name: Build native hosts before timed Studio scenarios
+        if: matrix.filter != '.mojo'
+        run: |
+          bash tools/flint.sh build studio -j 1
+          bash tools/flint.sh build pack -j 1
 
-      - name: Run Studio e2e tiers 2-4
-        run: bash tools/flint.sh test e2e-studio --extended
+      - name: Run Studio e2e
+        run: bash tools/flint.sh test e2e-studio --tier "${{ matrix.tier }}" --filter "${{ matrix.filter }}" --opt -O1 --jobs 1
 
   e2e-creative-3d:
     name: Creative 3D e2e tier 1 (flint.sh test e2e-creative-3d)

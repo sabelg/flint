@@ -282,6 +282,14 @@ for test_file in "${TESTS[@]}"; do
         fi
         timeout -k 5 "$t_sec" "$out_bin"
         rc=$?
+    elif [[ "$rel_path" == tier1/t1_m3_shipping_vfs.sh ]]; then
+        # Like a .mojo test, compile the fresh game before timing its execution.
+        # Keep the build bounded and fail the scenario if preparation fails.
+        scaffold="$RUN_TMP/m3_new_proj"
+        timeout -k 5 "$t_sec" bash "$ROOT/tools/flint.sh" new "$scaffold" &&
+            (cd "$scaffold" && timeout -k 5 "$t_sec" bash "$ROOT/tools/flint.sh" build) &&
+            timeout -k 5 "$t_sec" "$test_file" --scaffold "$scaffold"
+        rc=$?
     else
         timeout -k 5 "$t_sec" "$test_file"
         rc=$?

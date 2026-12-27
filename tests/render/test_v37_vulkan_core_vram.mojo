@@ -23,6 +23,8 @@ from flint.render.spirv_validate import validate_spirv_module
 from flint.render.sota_geometry_cull import sota_cluster_cull_shader, sota_hiz_spd_shader
 from flint.render.aaa_renderer import FlintAaaVulkanRenderer
 from flint.render.aaa_bsdf import AaaMaterial
+from flint.render.aaa_froxel_volumetrics import AAA_FROXEL_GRID_WORDS, froxel_ping_word_offset
+from flint.render.aaa_raster_fallbacks import AAA_FALLBACK_OFF
 from flint.render.aaa_clustered_lights import AaaClusterLight
 from flint.assets.model import NativeMesh
 
@@ -271,7 +273,26 @@ def test_gb10_720p_vram_diet_and_core_fixes() raises:
     ren.draw_instance(mesh_e.mesh_id, Mat4())
     assert_true(ren.render_frame(capture_readback=True), "post-deferred sync capture frame failed")
 
-    # 6. Test Dynamic Lazy Reallocation when RT Shadows + RT GI + Froxel turn on later!
+    # Raster-only fog must fit a 128 MiB storage descriptor at 720p.
+    # Render both ping-pong directions before switching to the full RT layout.
+    var saved_gtao = ren.raster_fallbacks.gtao_mode
+    var saved_ssr = ren.raster_fallbacks.ssr_mode
+    ren.raster_fallbacks.gtao_mode = AAA_FALLBACK_OFF
+    ren.raster_fallbacks.ssr_mode = AAA_FALLBACK_OFF
+    ren.enable_froxel_fog = True
+    ren.fog_density = Float32(0.02)
+    for _ in range(2):
+        ren.begin_frame(cam_pos=Vec3(0.0, 2.0, 5.5), cam_target=Vec3(), fov_y_deg=Float32(55.0))
+        ren.draw_instance(mesh_e.mesh_id, Mat4())
+        assert_true(ren.render_frame(capture_readback=True), "720p raster fog capture failed")
+    assert_equal(ren.layout_froxel_base, 1280 * 720)
+    assert_true(ren.layout_froxel_base + 3 * AAA_FROXEL_GRID_WORDS <= ren.layout_svgf_atrous_scratch)
+    assert_true(ren.history_layout.total_bytes() <= 128 * 1024 * 1024)
+
+    ren.raster_fallbacks.gtao_mode = saved_gtao
+    ren.raster_fallbacks.ssr_mode = saved_ssr
+
+    # 6. Test dynamic lazy reallocation when RT shadows and RT GI turn on later.
     if ren.vk.has_ray_query:
         var old_hist_sz = ren.buf_history.size
         ren.enable_rt_shadows = True
@@ -281,6 +302,7 @@ def test_gb10_720p_vram_diet_and_core_fixes() raises:
         ren.begin_frame(cam_pos=Vec3(0.5, 2.0, 5.5), cam_target=Vec3(0.0, 0.0, 0.0), fov_y_deg=Float32(55.0))
         ren.draw_instance(mesh_e.mesh_id, Mat4())
         assert_true(ren.render_frame(capture_readback=True), "Dynamic RT+Froxel growth frame failed")
+        assert_equal(ren.layout_froxel_base, froxel_ping_word_offset(1280 * 720))
         assert_true(ren.buf_history.size > old_hist_sz, "buf_history must dynamically grow when RT+Froxel enabled")
         assert_true(ren.ring_surfcache[0].size > 4096, "ring_surfcache must dynamically grow when RT GI enabled")
         assert_false(ren.last_shade_used_raster_pso, "RT-enabled frame must dispatch pipe_shade_pbr_rt")
