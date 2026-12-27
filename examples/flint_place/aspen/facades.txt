@@ -6600,32 +6600,6 @@ w 1.75m 1.30m 2.75m 3.40m 1x2 #e2dfd6 C
 b 0.00m 0.00m 0.12m 4.65m .03 #e2dfd6
 b 4.88m 0.00m 5.00m 4.65m .03 #e2dfd6
 
-% King house 1
-F King house 1 1 | 4660.87 3307.73 16.3 | 39.193 -106.823 196 0 | clap #a9b5a8 | -2.43m 2.43m free 2416.39 | 2.79m | cap 0 overpaint bare
-v 0.24m 0.30m 4.62m 2.49m 1.2 #a9b5a8 clap
-e 2.73m 3.88m 0.30m 2.49m -1.02 -0.99 #e2dfd6
-e 2.83m 3.78m 0.30m 2.39m -0.99 -0.95 #5f2e30
-e 3.07m 3.54m 1.35m 2.19m -0.95 -0.93 #2c3438 glass
-e 0.32m 1.62m 0.85m 2.49m -1.02 -0.99 #e2dfd6
-e 0.42m 1.52m 0.95m 2.39m -0.99 -0.96 #2c3438 glass
-e 0.42m 1.52m 1.70m 1.76m -0.96 -0.94 #e2dfd6
-e 1.49m 2.69m 0.85m 2.49m -1.02 -0.99 #e2dfd6
-e 1.59m 2.59m 0.95m 2.39m -0.99 -0.96 #2c3438 glass
-e 1.59m 2.59m 1.70m 1.76m -0.96 -0.94 #e2dfd6
-p 0.34m 0.30m 2.49m .06 .075 #e2dfd6
-p 1.74m 0.30m 2.49m .06 .075 #e2dfd6
-p 3.13m 0.30m 2.49m .06 .075 #e2dfd6
-p 4.52m 0.30m 2.49m .06 .075 #e2dfd6
-n 0.24m 2.21m 4.62m 2.43m .14 .06 .05 #e2dfd6
-e 0.19m 4.67m 0.00m 0.30m -.1 .22 #857a6c board
-b 0.00m 2.49m 4.86m 2.79m .06 #e2dfd6
-nn 0.34m 0.42m 1.74m 1.08m .14 .05 .03 .08 #e2dfd6
-e 0.34m 1.74m 1.08m 1.15m 0 .11 #e2dfd6
-nn 3.13m 0.42m 4.52m 1.08m .14 .05 .03 .08 #e2dfd6
-e 3.13m 4.52m 1.08m 1.15m 0 .11 #e2dfd6
-b 0.00m 0.00m 0.12m 2.79m .03 #e2dfd6
-b 4.74m 0.00m 4.86m 2.79m .03 #e2dfd6
-
 % King house 2
 F King house 2 1 | 4688.36 3298.84 206.8 | 39.193 -106.823 27 0 | clap #c9c6bd | -1.88m 1.88m free 2417.74 | 3.20m | cap 0 overpaint bare
 g -0.05m 3.81m 3.20m 4.49m #c9c6bd clap #e2dfd6
@@ -7462,19 +7436,6 @@ e 0.00m 1.48m 0.00m 6.80m 0 0.6 #5a433d brick
 b 0.00m 0.00m 0.12m 6.10m .03 #382c26
 b 4.81m 0.00m 4.93m 6.10m .03 #382c26
 
-% Dean house 1
-F Dean house 1 1 | 4432.06 3768.95 15.0 | 39.193 -106.823 195 0 | stucco #dedad0 | -3.15m 3.15m free 2422.45 | 3.13m | cap 0 overpaint bare
-w 1.46m 1.10m 2.96m 2.30m 3x1 #3c2f29 C
-e 1.26m 3.15m 0.80m 1.05m 0.05 0.4 #7f373e
-w 4.54m 1.10m 5.54m 2.30m 2x1 #3c2f29 C
-b 0.00m 0.00m 0.12m 3.13m .03 #3c2f29
-b 6.18m 0.00m 6.30m 3.13m .03 #3c2f29
-
-F Dean house 1 2 | 4422.80 3767.12 15.7 | 39.193 -106.823 196 0 | stucco #dedad0 | -2.16m 2.16m free 2422.42 | 2.86m | cap 0 overpaint bare
-w 1.31m 0.10m 3.01m 2.50m 1x1 #3c2f29 A
-b 0.00m 0.00m 0.12m 2.86m .03 #3c2f29
-b 4.19m 0.00m 4.31m 2.86m .03 #3c2f29
-
 % Red brick school
 F Red brick school 1 | 3874.21 2959.63 195.6 | 39.193 -106.823 16 0 | brick #6f4e47 | -14.49m 14.49m free 2405.51 | 4.89m | cap 0 overpaint bare
 w 0.57m 1.20m 2.07m 3.10m 2x2 #463833 C
@@ -7712,47 +7673,6 @@ nn 5.13m 0.42m 6.69m 1.08m .14 .05 .03 .08 #e2dfd6
 e 5.13m 6.69m 1.08m 1.15m 0 .11 #e2dfd6
 b 0.00m 0.00m 0.12m 3.18m .03 #e2dfd6
 b 7.03m 0.00m 7.15m 3.18m .03 #e2dfd6
-
-% North First house 1
-F North First house 1 1 | 3769.21 2842.15 285.7 | 39.193 -106.823 106 0 | shingle #334339 | -5.85m 5.85m free 2403.74 | 5.70m | cap 0 overpaint bare
-m 0.00m 0.00m 11.71m 3.30m shingle #b9c7bc
-w 1.64m 0.90m 3.04m 2.60m 1x1 #c9d2c6 C
-w 9.05m 0.90m 10.85m 2.60m 1x1 #c9d2c6 C
-d 5.30m 0.35m 6.40m 2.50m 1x2 #8a9a8e
-e 5.10m 6.60m 0.00m 0.35m 0 .7 #8a8074
-s 4.01m 7.69m 3.50m 2.80m .1 1.85 #6a5f55 shingle .1 #c9d2c6
-p 4.33m 0.00m 2.70m 1.6 .075 #c9d2c6
-p 5.35m 0.00m 2.70m 1.6 .075 #c9d2c6
-p 6.36m 0.00m 2.70m 1.6 .075 #c9d2c6
-p 7.37m 0.00m 2.70m 1.6 .075 #c9d2c6
-n 4.21m 2.45m 7.49m 2.65m .12 .07 1.55 #c9d2c6
-e 4.11m 7.59m 0.00m 0.30m 0 1.70 #857a6c board
-w 1.21m 3.80m 2.31m 5.10m 2x1 #c9d2c6 C
-w 5.30m 3.80m 6.40m 5.10m 2x1 #c9d2c6 C
-w 9.40m 3.80m 10.50m 5.10m 2x1 #c9d2c6 C
-b 0.00m 0.00m 0.12m 5.70m .03 #c9d2c6
-b 11.59m 0.00m 11.71m 5.70m .03 #c9d2c6
-
-% Lake house 3
-F Lake house 3 1 | 3670.46 2646.94 247.0 | 39.193 -106.823 67 0 | clap #d8d0b4 | -2.56m 2.56m free 2401.45 | 5.58m | cap 0 overpaint bare
-g -0.05m 5.17m 5.58m 8.00m #d8d0b4 clap #e2dfd6
-w 1.76m 4.10m 3.36m 5.70m 2x1 #e2dfd6 C
-d 0.81m 0.35m 1.76m 2.50m 1x2 #5f5343
-e 0.53m 2.03m 0.00m 0.35m 0 .7 #8a8074
-w 2.58m 0.80m 4.18m 2.70m 2x1 #e2dfd6 C
-s -0.20m 5.32m 3.50m 2.80m .1 1.85 #6a5f55 shingle .1 #e2dfd6
-p 0.12m 0.00m 2.70m 1.6 .075 #e2dfd6
-p 1.75m 0.00m 2.70m 1.6 .075 #e2dfd6
-p 3.38m 0.00m 2.70m 1.6 .075 #e2dfd6
-p 5.00m 0.00m 2.70m 1.6 .075 #e2dfd6
-n 0.00m 2.45m 5.12m 2.65m .12 .07 1.55 #e2dfd6
-e -0.10m 5.22m 0.00m 0.30m 0 1.70 #857a6c board
-nn 1.75m 0.42m 3.38m 1.08m .14 .05 1.57 1.63 #e2dfd6
-e 1.75m 3.38m 1.08m 1.15m 1.54 1.66 #e2dfd6
-nn 3.38m 0.42m 5.00m 1.08m .14 .05 1.57 1.63 #e2dfd6
-e 3.38m 5.00m 1.08m 1.15m 1.54 1.66 #e2dfd6
-b 0.00m 0.00m 0.12m 5.58m .03 #e2dfd6
-b 5.00m 0.00m 5.12m 5.58m .03 #e2dfd6
 
 % West Main house 6
 F West Main house 6 1 | 3627.53 3133.22 15.7 | 39.193 -106.823 196 0 | clap #7a8da1 | -2.93m 2.93m free 2406.24 | 6.07m | cap 0 overpaint bare
@@ -8300,22 +8220,6 @@ w 3.22m 0.80m 4.32m 2.60m 1x2 #e2dfd6 C
 b 0.00m 0.00m 0.12m 3.30m .03 #e2dfd6
 b 5.11m 0.00m 5.23m 3.30m .03 #e2dfd6
 
-% Gillespie house 1
-F Gillespie house 1 1 | 3639.96 2473.45 183.4 | 39.193 -106.823 3 0 | clap #d8cfb2 | -2.24m 2.24m free 2401.03 | 4.70m | cap 0 overpaint bare
-g -0.05m 4.53m 4.70m 7.59m #6f4846 shingle #5a4a6e
-w 1.04m 0.80m 2.54m 2.70m 2x1 #5a4a6e C
-e 1.69m 2.79m 4.70m 6.50m 0 .22 #5a4a6e
-e 1.79m 2.69m 4.80m 6.40m .2 .235 #39434a glass
-e 1.79m 2.69m 5.57m 5.62m .2 .25 #5a4a6e
-b 0.00m 0.00m 0.12m 4.70m .03 #5a4a6e
-b 4.36m 0.00m 4.48m 4.70m .03 #5a4a6e
-
-F Gillespie house 1 2 | 3642.94 2473.57 178.9 | 39.193 -106.823 359 0 | clap #d8cfb2 | -0.74m 0.74m free 2401.06 | 3.46m | cap 0 overpaint bare
-d 0.32m 0.35m 1.17m 2.50m 1x2 #634e3f
-e -0.01m 1.49m 0.00m 0.35m 0 .7 #8a8074
-b 0.00m 0.00m 0.12m 3.46m .03 #5a4a6e
-b 1.36m 0.00m 1.48m 3.46m .03 #5a4a6e
-
 % West Bleeker house 4
 F West Bleeker house 4 1 | 3350.55 2951.81 15.7 | 39.193 -106.823 196 0 | clap #b0adb0 | -5.95m 5.95m free 2412.95 | 3.67m | cap 0 overpaint bare
 v 0.59m 0.30m 11.30m 2.80m 1.7 #b0adb0 clap
@@ -8416,6 +8320,1209 @@ F West Main house 10 3 | 3559.34 3066.59 190.4 | 39.193 -106.823 10 0 | log #877
 w 1.11m 0.90m 2.41m 2.40m 2x2 #e2dfd6 C
 b 0.00m 0.00m 0.12m 3.80m .03 #594b3a
 b 3.41m 0.00m 3.53m 3.80m .03 #594b3a
+
+% King house 1
+F King house 1 1 | 4693.03 3331.36 23.5 | 39.193 -106.823 203 0 | clap #a9b5a8 | -1.91m 1.91m free 2416.10 | 3.13m | cap 0 overpaint bare
+g -0.05m 3.87m 3.13m 4.94m #a9b5a8 clap #e2dfd6
+w 1.31m 0.80m 2.51m 2.60m 1x2 #e2dfd6 C
+b 0.00m 0.00m 0.12m 3.13m .03 #e2dfd6
+b 3.70m 0.00m 3.82m 3.13m .03 #e2dfd6
+
+F King house 1 2 | 4696.43 3331.84 23.7 | 39.193 -106.823 204 0 | clap #a9b5a8 | -1.20m 1.20m free 2416.20 | 2.91m | cap 0 overpaint bare
+v 0.12m 0.30m 2.28m 2.60m 1.1 #a9b5a8 clap
+e 0.87m 2.02m 0.30m 2.55m -0.92 -0.89 #e2dfd6
+e 0.97m 1.92m 0.30m 2.40m -0.89 -0.85 #5f2e30
+e 1.20m 1.68m 1.35m 2.20m -0.85 -0.83 #2c3438 glass
+e 0.08m 0.98m 0.85m 2.60m -0.92 -0.89 #e2dfd6
+e 0.18m 0.88m 0.95m 2.50m -0.89 -0.86 #2c3438 glass
+e 0.18m 0.88m 1.70m 1.76m -0.86 -0.84 #e2dfd6
+p 0.22m 0.30m 2.60m .06 .075 #e2dfd6
+p 1.20m 0.30m 2.60m .06 .075 #e2dfd6
+p 2.18m 0.30m 2.60m .06 .075 #e2dfd6
+n 0.12m 2.32m 2.28m 2.54m .14 .06 .05 #e2dfd6
+e 0.07m 2.33m 0.00m 0.30m -.1 .22 #857a6c board
+b 0.00m 2.60m 2.40m 2.91m .06 #e2dfd6
+nn 0.22m 0.42m 1.20m 1.08m .14 .05 .03 .08 #e2dfd6
+e 0.22m 1.20m 1.08m 1.15m 0 .11 #e2dfd6
+b 0.00m 0.00m 0.12m 2.91m .03 #e2dfd6
+b 2.28m 0.00m 2.40m 2.91m .03 #e2dfd6
+
+F King house 1 3 | 4697.59 3334.60 12.7 | 39.193 -106.823 193 0 | clap #a9b5a8 | -0.99m 0.99m free 2416.12 | 3.98m | cap 0 overpaint bare
+w 0.54m 0.90m 1.44m 2.50m 1x2 #e2dfd6 C
+b 0.00m 0.00m 0.12m 3.98m .03 #e2dfd6
+b 1.87m 0.00m 1.99m 3.98m .03 #e2dfd6
+
+% Dean house 1
+F Dean house 1 1 | 4446.58 3775.99 40.5 | 39.193 -106.823 221 0 | stucco #dedad0 | -6.44m 6.44m free 2422.76 | 2.00m | cap 0 overpaint bare
+g -0.05m 12.93m 2.00m 4.00m #473930 board #3c2f29
+w 1.83m 0.70m 3.33m 1.70m 3x1 #3c2f29 C
+e 1.80m 3.35m 0.42m 0.68m 0.05 0.4 #7f373e
+w 5.79m 0.70m 7.09m 1.90m 2x1 #3c2f29 C
+d 9.01m 0.10m 10.31m 2.20m 1x2 #3c2f29
+e 8.91m 10.41m 0.00m 0.10m 0 .7 #8a8074
+b 0.00m 0.00m 0.12m 2.00m .03 #3c2f29
+b 12.76m 0.00m 12.88m 2.00m .03 #3c2f29
+
+% North First house 1
+F North First house 1 1 | 3782.34 2800.62 283.9 | 39.193 -106.823 104 0 | shingle #334339 | -5.53m 5.53m free 2403.38 | 7.57m | cap 0 overpaint bare
+m 0.00m 0.00m 11.07m 3.60m shingle #b9c7bc
+w 1.51m 0.90m 2.91m 2.80m 1x1 #c9d2c6 C
+w 8.40m 0.90m 10.20m 2.80m 1x1 #c9d2c6 C
+d 4.98m 0.35m 6.08m 2.50m 1x2 #8a9a8e
+e 4.78m 6.28m 0.00m 0.35m 0 .7 #8a8074
+s 3.79m 7.28m 3.60m 2.90m .1 1.85 #6a5f55 shingle .1 #c9d2c6
+p 4.11m 0.00m 2.80m 1.6 .075 #c9d2c6
+p 5.06m 0.00m 2.80m 1.6 .075 #c9d2c6
+p 6.01m 0.00m 2.80m 1.6 .075 #c9d2c6
+p 6.96m 0.00m 2.80m 1.6 .075 #c9d2c6
+n 3.99m 2.55m 7.08m 2.75m .12 .07 1.55 #c9d2c6
+e 3.89m 7.18m 0.00m 0.30m 0 1.70 #857a6c board
+w 1.11m 4.40m 2.21m 5.90m 2x1 #c9d2c6 C
+w 4.98m 4.40m 6.08m 5.90m 2x1 #c9d2c6 C
+w 8.86m 4.40m 9.96m 5.90m 2x1 #c9d2c6 C
+b 0.00m 0.00m 0.12m 7.57m .03 #c9d2c6
+b 10.95m 0.00m 11.07m 7.57m .03 #c9d2c6
+
+F North First house 1 2 | 3774.39 2818.46 285.7 | 39.193 -106.823 106 0 | shingle #334339 | -3.11m 3.11m free 2403.06 | 4.78m | cap 0 overpaint bare
+g -0.05m 6.27m 4.78m 6.67m #334339 shingle #c9d2c6
+w 1.14m 0.90m 2.34m 2.70m 1x2 #c9d2c6 C
+w 3.88m 0.90m 5.08m 2.70m 1x2 #c9d2c6 C
+b 0.00m 0.00m 0.12m 4.78m .03 #c9d2c6
+b 6.10m 0.00m 6.22m 4.78m .03 #c9d2c6
+
+% Lake house 3
+F Lake house 3 1 | 3657.95 2611.51 261.4 | 39.193 -106.823 81 0 | clap #d8d0b4 | -3.25m 3.25m free 2401.01 | 7.79m | cap 0 overpaint bare
+w 2.45m 4.40m 4.05m 6.00m 2x1 #e2dfd6 C
+d 1.15m 0.35m 2.10m 2.50m 1x2 #5f5343
+e 0.88m 2.38m 0.00m 0.35m 0 .7 #8a8074
+w 3.49m 0.80m 5.09m 2.70m 2x1 #e2dfd6 C
+s -0.20m 6.70m 3.50m 2.80m .1 1.85 #6a5f55 shingle .1 #e2dfd6
+p 0.12m 0.00m 2.70m 1.6 .075 #e2dfd6
+p 2.21m 0.00m 2.70m 1.6 .075 #e2dfd6
+p 4.29m 0.00m 2.70m 1.6 .075 #e2dfd6
+p 6.38m 0.00m 2.70m 1.6 .075 #e2dfd6
+n 0.00m 2.45m 6.50m 2.65m .12 .07 1.55 #e2dfd6
+e -0.10m 6.60m 0.00m 0.30m 0 1.70 #857a6c board
+nn 2.21m 0.42m 4.29m 1.08m .14 .05 1.57 1.63 #e2dfd6
+e 2.21m 4.29m 1.08m 1.15m 1.54 1.66 #e2dfd6
+nn 4.29m 0.42m 6.38m 1.08m .14 .05 1.57 1.63 #e2dfd6
+e 4.29m 6.38m 1.08m 1.15m 1.54 1.66 #e2dfd6
+
+F Lake house 3 2 | 3664.21 2615.45 171.4 | 39.193 -106.823 351 0 | clap #d8d0b4 | -5.05m 5.05m free 2400.80 | 4.30m | cap 0 overpaint bare
+w 1.47m 0.90m 2.57m 2.60m 1x2 #e2dfd6 C
+w 4.50m 0.90m 5.60m 2.60m 1x2 #e2dfd6 C
+w 7.53m 0.90m 8.63m 2.60m 1x2 #e2dfd6 C
+
+% Gillespie house 1
+F Gillespie house 1 1 | 3616.21 2472.42 181.1 | 39.193 -106.823 1 0 | clap #d8cfb2 | -2.34m 2.34m free 2401.61 | 7.10m | cap 0 overpaint bare
+w 1.36m 0.80m 2.86m 2.70m 2x1 #5a4a6e C
+w 1.89m 4.60m 2.79m 6.20m 1x2 #5a4a6e C
+m 0.00m 3.50m 4.69m 7.00m shingle #6f4846
+b 0.00m 0.00m 0.12m 7.10m .03 #5a4a6e
+b 4.57m 0.00m 4.69m 7.10m .03 #5a4a6e
+
+F Gillespie house 1 2 | 3620.51 2470.97 178.3 | 39.193 -106.823 358 0 | clap #d8cfb2 | -1.93m 1.93m free 2401.50 | 7.32m | cap 0 overpaint bare
+d 0.68m 0.35m 1.63m 2.50m 1x2 #634e3f
+e 0.41m 1.91m 0.00m 0.35m 0 .7 #8a8074
+s -0.20m 4.06m 3.40m 2.80m .1 1.45 #6a5f55 shingle .1 #5a4a6e
+p 0.12m 0.00m 2.70m 1.2 .075 #5a4a6e
+p 1.93m 0.00m 2.70m 1.2 .075 #5a4a6e
+p 3.74m 0.00m 2.70m 1.2 .075 #5a4a6e
+n 0.00m 2.45m 3.86m 2.65m .12 .07 1.15 #5a4a6e
+e -0.10m 3.96m 0.00m 0.30m 0 1.30 #857a6c board
+nn 1.93m 0.42m 3.74m 1.08m .14 .05 1.17 1.23 #5a4a6e
+e 1.93m 3.74m 1.08m 1.15m 1.14 1.26 #5a4a6e
+w 1.43m 4.40m 2.43m 5.90m 1x2 #5a4a6e C
+b 0.00m 0.00m 0.12m 7.32m .03 #5a4a6e
+b 3.74m 0.00m 3.86m 7.32m .03 #5a4a6e
+
+% Gillespie house 2
+F Gillespie house 2 1 | 3598.69 2473.80 182.3 | 39.193 -106.823 2 0 | clap #6f87aa | -2.33m 2.33m free 2401.82 | 3.30m | cap 0 overpaint bare
+v 0.23m 0.30m 4.42m 2.75m 1.4 #6f87aa clap
+e 0.33m 1.53m 0.85m 2.60m -1.22 -1.19 #dfe2e6
+e 0.43m 1.43m 0.95m 2.50m -1.19 -1.16 #2c3438 glass
+e 0.43m 1.43m 1.70m 1.76m -1.16 -1.14 #dfe2e6
+e 1.49m 2.69m 0.85m 2.60m -1.22 -1.19 #dfe2e6
+e 1.59m 2.59m 0.95m 2.50m -1.19 -1.16 #2c3438 glass
+e 1.59m 2.59m 1.70m 1.76m -1.16 -1.14 #dfe2e6
+e 3.24m 4.39m 0.30m 2.55m -1.22 -1.19 #dfe2e6
+e 3.34m 4.29m 0.30m 2.40m -1.19 -1.15 #3a3f48
+e 3.58m 4.05m 1.35m 2.20m -1.15 -1.13 #2c3438 glass
+p 0.33m 0.30m 2.75m .06 .075 #dfe2e6
+p 1.33m 0.30m 2.75m .06 .075 #dfe2e6
+p 2.33m 0.30m 2.75m .06 .075 #dfe2e6
+p 3.32m 0.30m 2.75m .06 .075 #dfe2e6
+p 4.32m 0.30m 2.75m .06 .075 #dfe2e6
+n 0.23m 2.47m 4.42m 2.69m .14 .06 .05 #dfe2e6
+e 0.18m 4.47m 0.00m 0.30m -.1 .22 #857a6c board
+b 0.00m 2.75m 4.65m 3.30m .06 #dfe2e6
+nn 0.33m 0.42m 1.33m 1.08m .14 .05 .03 .08 #dfe2e6
+e 0.33m 1.33m 1.08m 1.15m 0 .11 #dfe2e6
+nn 1.33m 0.42m 2.33m 1.08m .14 .05 .03 .08 #dfe2e6
+e 1.33m 2.33m 1.08m 1.15m 0 .11 #dfe2e6
+nn 2.33m 0.42m 3.32m 1.08m .14 .05 .03 .08 #dfe2e6
+e 2.33m 3.32m 1.08m 1.15m 0 .11 #dfe2e6
+b 0.00m 0.00m 0.12m 3.30m .03 #dfe2e6
+b 4.53m 0.00m 4.65m 3.30m .03 #dfe2e6
+
+F Gillespie house 2 2 | 3602.97 2472.76 174.9 | 39.193 -106.823 355 0 | clap #6f87aa | -1.91m 1.91m free 2401.63 | 3.90m | cap 0 overpaint bare
+g -0.05m 3.87m 3.90m 6.88m #6f87aa clap #dfe2e6
+w 1.30m 0.80m 2.90m 2.70m 3x2 #dfe2e6 C
+e 1.31m 2.51m 3.90m 5.50m 0 .22 #dfe2e6
+e 1.41m 2.41m 4.00m 5.40m .2 .235 #39434a glass
+e 1.41m 2.41m 4.67m 4.73m .2 .25 #dfe2e6
+b 0.00m 0.00m 0.12m 3.90m .03 #dfe2e6
+b 3.70m 0.00m 3.82m 3.90m .03 #dfe2e6
+
+% Gibson house 2
+F Gibson house 2 1 | 4664.06 3169.09 223.4 | 39.193 -106.823 43 0 | board #473930 | -4.39m 4.39m free 2416.46 | 2.41m | cap 0 overpaint bare
+v 0.44m 0.30m 8.35m 2.20m 1.4 #473930 board
+e 0.67m 1.97m 0.85m 2.20m -1.22 -1.19 #58423b
+e 0.77m 1.87m 0.95m 2.10m -1.19 -1.16 #2c3438 glass
+e 0.77m 1.87m 1.70m 1.76m -1.16 -1.14 #58423b
+e 2.94m 4.09m 0.30m 2.20m -1.22 -1.19 #58423b
+e 3.04m 3.99m 0.30m 2.10m -1.19 -1.15 #4f4035
+e 3.28m 3.75m 1.35m 1.90m -1.15 -1.13 #2c3438 glass
+e 5.45m 6.85m 0.85m 2.20m -1.22 -1.19 #58423b
+e 5.55m 6.75m 0.95m 2.10m -1.19 -1.16 #2c3438 glass
+e 5.55m 6.75m 1.70m 1.76m -1.16 -1.14 #58423b
+e 7.18m 8.28m 0.85m 2.20m -1.22 -1.19 #58423b
+e 7.28m 8.18m 0.95m 2.10m -1.19 -1.16 #2c3438 glass
+e 7.28m 8.18m 1.70m 1.76m -1.16 -1.14 #58423b
+p 0.54m 0.30m 2.20m .06 .075 #58423b
+p 2.08m 0.30m 2.20m .06 .075 #58423b
+p 3.62m 0.30m 2.20m .06 .075 #58423b
+p 5.16m 0.30m 2.20m .06 .075 #58423b
+p 6.71m 0.30m 2.20m .06 .075 #58423b
+p 8.25m 0.30m 2.20m .06 .075 #58423b
+n 0.44m 1.92m 8.35m 2.14m .14 .06 .05 #58423b
+e 0.39m 8.40m 0.00m 0.30m -.1 .22 #857a6c board
+b 0.00m 2.20m 8.79m 2.41m .06 #58423b
+b 0.00m 0.00m 0.12m 2.41m .03 #603a36
+b 8.67m 0.00m 8.79m 2.41m .03 #603a36
+
+% West Smuggler house 8
+F West Smuggler house 8 1 | 3411.11 2698.85 13.7 | 39.193 -106.823 194 0 | clap #b5aeb0 | -2.30m 2.30m free 2408.24 | 3.66m | cap 0 overpaint bare
+w 1.50m 0.80m 3.10m 2.70m 1x2 #e2dfd6 C
+s 1.25m 3.35m 3.25m 2.85m .05 .5 #85725b shingle .15 #e2dfd6
+b 1.38m 0.45m 3.22m 0.72m .1 #e2dfd6
+m 0.00m 3.40m 4.60m 5.60m shingle #c5bfc4
+
+F West Smuggler house 8 2 | 3416.91 2688.85 13.7 | 39.193 -106.823 194 0 | clap #b5aeb0 | -2.60m 2.60m free 2407.96 | 5.14m | cap 0 overpaint bare
+w 0.80m 0.80m 1.80m 2.60m 1x2 #e2dfd6 C
+d 2.12m 0.35m 3.08m 2.50m 1x2 #3a3a3a
+e 1.85m 3.35m 0.00m 0.35m 0 .7 #8a8074
+w 3.45m 0.80m 4.45m 2.60m 1x2 #e2dfd6 C
+s -0.20m 5.40m 3.30m 2.70m .1 1.65 #6a5f55 shingle .1 #e2dfd6
+p 0.12m 0.00m 2.60m 1.4 .075 #e2dfd6
+p 1.77m 0.00m 2.60m 1.4 .075 #e2dfd6
+p 3.43m 0.00m 2.60m 1.4 .075 #e2dfd6
+p 5.08m 0.00m 2.60m 1.4 .075 #e2dfd6
+n 0.00m 2.35m 5.20m 2.55m .12 .07 1.35 #e2dfd6
+e -0.10m 5.30m 0.00m 0.30m 0 1.50 #857a6c board
+w 1.06m 4.00m 2.06m 5.50m 1x2 #e2dfd6 C
+w 3.14m 4.00m 4.14m 5.50m 1x2 #e2dfd6 C
+
+% North Spring house 1
+F North Spring house 1 1 | 4496.22 3028.75 285.7 | 39.193 -106.823 106 0 | clap #7c8272 | -4.17m 4.17m free 2398.17 | 4.20m | cap 0 overpaint bare
+g -0.05m 8.39m 4.20m 7.29m #6d7364 shingle #d9d4c0
+w 1.57m 0.70m 3.77m 2.60m 3x2 #d9d4c0 C
+s 1.32m 4.02m 3.15m 2.75m .05 .5 #6a5f55 shingle .15 #d9d4c0
+b 1.45m 0.35m 3.89m 0.62m .1 #d9d4c0
+e 3.52m 4.82m 4.40m 6.10m 0 .22 #d9d4c0
+e 3.62m 4.72m 4.50m 6.00m .2 .235 #39434a glass
+e 3.62m 4.72m 5.22m 5.28m .2 .25 #d9d4c0
+b 0.00m 0.00m 0.12m 4.20m .03 #d9d4c0
+b 8.22m 0.00m 8.34m 4.20m .03 #d9d4c0
+
+F North Spring house 1 2 | 4496.95 3022.83 299.4 | 39.193 -106.823 119 0 | clap #7c8272 | -1.22m 1.22m free 2398.22 | 2.60m | cap 0 overpaint bare
+v 0.12m 0.30m 2.32m 2.30m 1.1 #7c8272 clap
+e 0.65m 1.80m 0.30m 2.30m -0.92 -0.89 #d9d4c0
+e 0.75m 1.70m 0.30m 2.20m -0.89 -0.85 #5f5343
+e 0.98m 1.46m 1.35m 2.00m -0.85 -0.83 #2c3438 glass
+p 0.22m 0.30m 2.30m .06 .075 #d9d4c0
+p 1.22m 0.30m 2.30m .06 .075 #d9d4c0
+p 2.22m 0.30m 2.30m .06 .075 #d9d4c0
+n 0.12m 2.02m 2.32m 2.24m .14 .06 .05 #d9d4c0
+e 0.07m 2.37m 0.00m 0.30m -.1 .22 #857a6c board
+b 0.00m 2.30m 2.44m 2.60m .06 #d9d4c0
+nn 1.22m 0.42m 2.22m 1.08m .14 .05 .03 .08 #d9d4c0
+e 1.22m 2.22m 1.08m 1.15m 0 .11 #d9d4c0
+b 0.00m 0.00m 0.12m 2.60m .03 #d9d4c0
+b 2.32m 0.00m 2.44m 2.60m .03 #d9d4c0
+
+% South First house 1
+F South First house 1 1 | 3594.88 3363.56 105.2 | 39.193 -106.823 285 0 | clap #cbba8a | -3.81m 3.81m free 2410.22 | 3.40m | cap 0 overpaint bare
+w 2.22m 0.90m 3.12m 2.80m 1x2 #8980a7 A
+w 3.74m 0.90m 4.64m 2.80m 1x2 #8980a7 A
+w 5.60m 0.90m 6.60m 2.60m 1x2 #8980a7 C
+b 0.00m 0.00m 0.12m 3.40m .03 #8980a7
+b 7.50m 0.00m 7.62m 3.40m .03 #8980a7
+
+F South First house 1 2 | 3592.91 3369.36 105.2 | 39.193 -106.823 285 0 | clap #cbba8a | -2.31m 2.31m free 2410.22 | 6.20m | cap 0 overpaint bare
+d 1.37m 0.35m 2.32m 2.50m 1x2 #8980a7
+e 1.10m 2.60m 0.00m 0.35m 0 .7 #8a8074
+s 0.03m 3.66m 3.50m 2.80m .1 1.55 #6a5f55 shingle .1 #8980a7
+p 0.35m 0.00m 2.70m 1.3 .075 #8980a7
+p 3.34m 0.00m 2.70m 1.3 .075 #8980a7
+n 0.23m 2.45m 3.46m 2.65m .12 .07 1.25 #8980a7
+e 0.13m 3.56m 0.00m 0.30m 0 1.40 #857a6c board
+w 1.86m 4.20m 2.76m 5.70m 1x2 #8980a7 C
+b 0.00m 0.00m 0.12m 6.20m .03 #8980a7
+b 4.50m 0.00m 4.62m 6.20m .03 #8980a7
+
+F South First house 1 3 | 3593.74 3356.73 105.2 | 39.193 -106.823 285 0 | clap #cbba8a | -2.05m 2.05m free 2410.11 | 6.11m | cap 0 overpaint bare
+w 0.78m 0.90m 1.68m 2.60m 1x2 #8980a7 C
+w 2.42m 0.90m 3.32m 2.60m 1x2 #8980a7 C
+b 0.00m 0.00m 0.12m 6.11m .03 #8980a7
+b 3.98m 0.00m 4.10m 6.11m .03 #8980a7
+
+% West Hopkins house 7
+F West Hopkins house 7 1 | 3637.30 3194.95 195.7 | 39.193 -106.823 16 0 | clap #d5d6d0 | -1.11m 1.11m free 2406.11 | 2.83m | cap 0 overpaint bare
+w 0.36m 0.50m 1.86m 2.40m 2x1 #e2dfd6 C
+b 0.00m 0.00m 0.12m 2.83m .03 #e2dfd6
+b 2.09m 0.00m 2.21m 2.83m .03 #e2dfd6
+
+F West Hopkins house 7 2 | 3635.60 3194.19 196.3 | 39.193 -106.823 16 0 | clap #d5d6d0 | -0.74m 0.74m free 2406.08 | 3.20m | cap 0 overpaint bare
+w 0.34m 0.70m 1.14m 2.40m 1x2 #e2dfd6 C
+b 0.00m 0.00m 0.12m 3.20m .03 #e2dfd6
+b 1.36m 0.00m 1.48m 3.20m .03 #e2dfd6
+
+% Park house 2
+F Park house 2 1 | 4863.90 3418.96 82.0 | 39.193 -106.823 262 0 | clap #9da09c | -1.89m 1.89m free 2423.38 | 4.00m | cap 0 overpaint bare
+g -0.05m 3.84m 4.00m 5.56m #9da09c shingle #e2dfd6
+w 1.14m 0.80m 2.64m 2.70m 1x2 #e2dfd6 C
+s 0.89m 2.89m 3.25m 2.85m .05 .5 #6a5f55 shingle .15 #e2dfd6
+b 1.02m 0.45m 2.76m 0.72m .1 #e2dfd6
+b 0.00m 0.00m 0.12m 4.00m .03 #e2dfd6
+b 3.67m 0.00m 3.79m 4.00m .03 #e2dfd6
+
+F Park house 2 2 | 4863.81 3415.32 95.1 | 39.193 -106.823 275 0 | clap #9da09c | -1.78m 1.78m free 2423.38 | 4.03m | cap 0 overpaint bare
+v 0.18m 0.30m 3.38m 2.90m 1.3 #9da09c clap
+e 0.31m 1.46m 0.30m 2.55m -1.12 -1.09 #e2dfd6
+e 0.41m 1.36m 0.30m 2.40m -1.09 -1.05 #996e47
+e 0.65m 1.13m 1.35m 2.20m -1.05 -1.03 #2c3438 glass
+e 1.89m 3.09m 0.85m 2.60m -1.12 -1.09 #e2dfd6
+e 1.99m 2.99m 0.95m 2.50m -1.09 -1.06 #2c3438 glass
+e 1.99m 2.99m 1.70m 1.76m -1.06 -1.04 #e2dfd6
+p 0.28m 0.30m 2.90m .06 .075 #e2dfd6
+p 1.78m 0.30m 2.90m .06 .075 #e2dfd6
+p 3.28m 0.30m 2.90m .06 .075 #e2dfd6
+n 0.18m 2.62m 3.38m 2.84m .14 .06 .05 #e2dfd6
+e 0.13m 3.43m 0.00m 0.30m -.1 .22 #857a6c board
+b 0.00m 2.90m 3.56m 3.20m .06 #e2dfd6
+nn 1.78m 0.42m 3.28m 1.08m .14 .05 .03 .08 #e2dfd6
+e 1.78m 3.28m 1.08m 1.15m 0 .11 #e2dfd6
+b 0.00m 0.00m 0.12m 4.03m .03 #e2dfd6
+b 3.44m 0.00m 3.56m 4.03m .03 #e2dfd6
+
+% Park house 3
+F Park house 3 1 | 4837.88 3436.08 51.5 | 39.193 -106.823 232 0 | clap #d3d4d0 | -4.05m 4.05m free 2420.96 | 5.80m | cap 0 overpaint bare
+g -0.05m 8.15m 5.80m 9.82m #d3d4d0 clap #c3c4c0
+e 3.95m 4.95m 6.90m 7.90m 0 .22 #c3c4c0
+e 4.05m 4.85m 7.00m 7.80m .2 .235 #39434a glass
+d 3.17m 0.35m 4.12m 2.50m 1x2 #5a5048
+e 2.89m 4.39m 0.00m 0.35m 0 .7 #8a8074
+s 2.47m 4.82m 3.40m 2.70m .1 1.45 #6a5f55 shingle .1 #c3c4c0
+p 2.79m 0.00m 2.60m 1.2 .075 #c3c4c0
+p 4.50m 0.00m 2.60m 1.2 .075 #c3c4c0
+n 2.67m 2.35m 4.62m 2.55m .12 .07 1.15 #c3c4c0
+e 2.57m 4.72m 0.00m 0.30m 0 1.30 #857a6c board
+e 6.97m 7.94m 0.00m 9.60m 0 0.8 #664f45 stone
+b 0.00m 0.00m 0.12m 5.80m .03 #c3c4c0
+b 7.98m 0.00m 8.10m 5.80m .03 #c3c4c0
+
+F Park house 3 2 | 4832.44 3429.59 48.7 | 39.193 -106.823 229 0 | clap #d3d4d0 | -4.42m 4.42m free 2420.86 | 3.56m | cap 0 overpaint bare
+w 0.78m 0.90m 1.88m 2.50m 2x1 #c3c4c0 C
+d 2.62m 0.35m 3.57m 2.50m 1x2 #7a7468
+e 2.34m 3.84m 0.00m 0.35m 0 .7 #8a8074
+w 4.31m 0.90m 5.41m 2.50m 2x1 #c3c4c0 C
+w 6.69m 0.90m 7.79m 2.50m 2x1 #c3c4c0 C
+b 0.00m 0.00m 0.12m 3.56m .03 #c3c4c0
+b 8.71m 0.00m 8.83m 3.56m .03 #c3c4c0
+
+% West Bleeker house 5
+F West Bleeker house 5 1 | 3110.49 2886.26 15.7 | 39.193 -106.823 196 0 | clap #6e3434 | -5.99m 5.99m free 2415.19 | 2.90m | cap 0 overpaint bare
+w 1.41m 0.80m 2.91m 2.50m 1x2 #dcd8cc C
+d 6.71m 0.35m 7.66m 2.50m 1x2 #a89b64
+e 6.43m 7.93m 0.00m 0.35m 0 .7 #8a8074
+w 8.61m 0.90m 9.11m 2.40m 1x3 #584943 C
+w 10.38m 0.90m 11.18m 2.40m 1x2 #584943 C
+g 0.24m 4.31m 2.90m 4.60m #a58d57 clap #584943
+b 0.00m 0.00m 0.12m 2.90m .03 #584943
+b 11.85m 0.00m 11.97m 2.90m .03 #584943
+
+% North Eighth house 1
+F North Eighth house 1 1 | 3055.80 2552.32 108.1 | 39.193 -106.823 288 0 | brick #64453e | -2.30m 2.30m free 2406.68 | 4.80m | cap 0 overpaint bare
+g -0.05m 4.65m 4.80m 6.68m #64453e brick #e0ddd0
+w 0.88m 0.90m 1.88m 2.80m 1x2 #e0ddd0 C
+w 2.72m 0.90m 3.72m 2.80m 1x2 #e0ddd0 C
+w 1.80m 4.00m 2.80m 5.60m 1x2 #e0ddd0 C
+b 0.00m 0.00m 0.12m 4.80m .03 #e0ddd0
+b 4.48m 0.00m 4.60m 4.80m .03 #e0ddd0
+
+F North Eighth house 1 2 | 3055.27 2547.59 103.9 | 39.193 -106.823 284 0 | brick #64453e | -1.64m 1.64m free 2406.76 | 4.25m | cap 0 overpaint bare
+d 0.67m 0.35m 1.62m 2.50m 1x2 #753937
+e 0.40m 1.90m 0.00m 0.35m 0 .7 #8a8074
+w 2.01m 0.90m 2.91m 2.80m 1x2 #e0ddd0 C
+s -0.20m 3.47m 3.50m 2.90m .1 1.65 #6a5f55 shingle .1 #e0ddd0
+p 0.12m 0.00m 2.80m 1.4 .075 #e0ddd0
+p 1.64m 0.00m 2.80m 1.4 .075 #e0ddd0
+p 3.15m 0.00m 2.80m 1.4 .075 #e0ddd0
+n 0.00m 2.55m 3.27m 2.75m .12 .07 1.35 #e0ddd0
+e -0.10m 3.37m 0.00m 0.30m 0 1.50 #857a6c board
+b 0.00m 0.00m 0.12m 4.25m .03 #e0ddd0
+b 3.15m 0.00m 3.27m 4.25m .03 #e0ddd0
+
+% West Francis house 6
+F West Francis house 6 1 | 3717.92 2833.30 198.1 | 39.193 -106.823 18 0 | brick #d8d8ce | -5.13m 5.13m free 2403.58 | 2.50m | cap 0 overpaint bare
+g -0.05m 10.31m 2.50m 4.24m #d8d8ce board #396a66
+d 1.31m 0.10m 3.21m 2.30m 1x2 #355955
+e 1.51m 3.01m 0.00m 0.10m 0 .7 #8a8074
+w 4.76m 0.70m 7.96m 2.20m 4x1 #396a66 C
+b 0.00m 0.00m 0.12m 2.50m .03 #396a66
+b 10.14m 0.00m 10.26m 2.50m .03 #396a66
+
+% Power house
+F Power house 1 | 2826.70 2653.16 268.3 | 39.193 -106.823 88 0 | brick #6a5148 | -14.80m 14.80m free 2393.49 | 1.13m | cap 0 overpaint bare
+w 1.08m 1.30m 2.48m 3.40m 2x3 #463833 A
+w 4.33m 1.30m 5.73m 3.40m 2x3 #463833 A
+w 7.59m 1.30m 8.99m 3.40m 2x3 #463833 A
+w 10.84m 1.30m 12.24m 3.40m 2x3 #463833 A
+w 14.10m 1.30m 15.50m 3.40m 2x3 #463833 A
+w 17.35m 1.30m 18.75m 3.40m 2x3 #463833 A
+w 20.61m 1.30m 22.01m 3.40m 2x3 #463833 A
+w 23.86m 1.30m 25.26m 3.40m 2x3 #463833 A
+w 27.12m 1.30m 28.52m 3.40m 2x3 #463833 A
+b 0.00m 0.00m 0.12m 1.13m .03 #463833
+b 29.47m 0.00m 29.59m 1.13m .03 #463833
+
+% South Third house 1
+F South Third house 1 1 | 3429.64 3173.41 105.7 | 39.193 -106.823 286 0 | log #5b4b3f | -3.85m 3.85m free 2411.65 | 3.48m | cap 0 overpaint bare
+w 2.79m 0.90m 3.69m 2.40m 1x2 #543731 C
+w 6.10m 0.90m 7.00m 2.40m 1x2 #543731 C
+b 0.00m 0.00m 0.12m 3.48m .03 #543731
+b 7.59m 0.00m 7.71m 3.48m .03 #543731
+
+F South Third house 1 2 | 3426.22 3179.78 109.9 | 39.193 -106.823 290 0 | log #5b4b3f | -2.87m 2.87m free 2411.73 | 3.20m | cap 0 overpaint bare
+d 3.98m 0.10m 4.98m 2.30m 1x2 #ab7b43
+e 3.73m 5.23m 0.00m 0.10m 0 .7 #8a8074
+w 1.85m 0.90m 2.75m 2.40m 1x2 #543731 C
+b 0.00m 0.00m 0.12m 3.20m .03 #543731
+b 5.62m 0.00m 5.74m 3.20m .03 #543731
+
+% Gillespie house 3
+F Gillespie house 3 1 | 3622.03 2494.20 0.0 | 39.193 -106.823 180 0 | clap #e3e1da | -3.84m 3.84m free 2401.66 | 2.53m | cap 0 overpaint bare
+w 0.65m 0.60m 1.65m 1.90m 1x2 #e2dfd6 C
+d 2.77m 0.10m 3.67m 2.10m 1x2 #5a5048
+e 2.47m 3.97m 0.00m 0.10m 0 .7 #8a8074
+w 5.79m 0.60m 6.79m 1.90m 1x2 #e2dfd6 C
+g 2.32m 4.12m 2.20m 3.10m #e3e1da clap #e2dfd6
+b 0.00m 0.00m 0.12m 2.53m .03 #e2dfd6
+b 7.55m 0.00m 7.67m 2.53m .03 #e2dfd6
+
+% East Hallam barn
+F East Hallam barn 1 | 3992.03 2969.82 198.1 | 39.193 -106.823 18 0 | board #534538 | -3.71m 3.71m free 2405.80 | 4.72m | cap 0 overpaint bare
+g -0.05m 7.48m 4.72m 7.71m #534538 board #473b30
+e 0.45m 3.12m 0.10m 3.00m 0 0.1 #64503f board
+e 1.78m 1.82m 0.10m 3.00m 0.1 0.14 #392f27
+w 4.70m 1.20m 5.70m 2.30m 2x2 #473b30 C
+b 0.00m 0.00m 7.43m 0.60m 0.06 #97876c stone
+b 0.00m 0.00m 0.12m 4.72m .03 #473b30
+b 7.31m 0.00m 7.43m 4.72m .03 #473b30
+
+% Matchless house 1
+F Matchless house 1 1 | 4800.94 3237.33 131.8 | 39.193 -106.823 312 0 | clap #ccc28b | -5.79m 5.79m free 2422.63 | 2.30m | cap 0 overpaint bare
+g -0.05m 11.64m 2.30m 5.02m #ccc28b clap #e2dfd6
+w 1.87m 0.70m 2.77m 2.00m 1x2 #e2dfd6 C
+d 4.42m 0.10m 5.32m 2.10m 1x2 #6f674d
+e 4.12m 5.62m 0.00m 0.10m 0 .7 #8a8074
+w 6.73m 0.70m 7.63m 2.00m 1x2 #e2dfd6 C
+w 9.28m 0.70m 10.18m 2.00m 1x2 #e2dfd6 C
+b 0.00m 0.00m 0.12m 2.30m .03 #e2dfd6
+b 11.47m 0.00m 11.59m 2.30m .03 #e2dfd6
+
+% West Hallam house 10
+F West Hallam house 10 1 | 3469.42 2889.52 16.3 | 39.193 -106.823 196 0 | clap #d9d6cb | -1.66m 1.66m free 2409.67 | 3.42m | cap 0 overpaint bare
+w 0.46m 0.70m 2.86m 2.50m 3x1 #e2dfd6 C
+b 0.00m 0.00m 0.12m 3.42m .03 #e2dfd6
+b 3.20m 0.00m 3.32m 3.42m .03 #e2dfd6
+
+F West Hallam house 10 2 | 3466.01 2890.38 16.3 | 39.193 -106.823 196 0 | clap #d9d6cb | -1.38m 1.38m free 2409.83 | 3.26m | cap 0 overpaint bare
+v 0.14m 0.30m 2.62m 2.60m 1.1 #d9d6cb clap
+e 0.80m 1.95m 0.30m 2.55m -0.92 -0.89 #e2dfd6
+e 0.90m 1.85m 0.30m 2.40m -0.89 -0.85 #c9c4b4
+e 1.14m 1.62m 1.35m 2.20m -0.85 -0.83 #2c3438 glass
+p 0.24m 0.30m 2.60m .06 .075 #e2dfd6
+p 1.38m 0.30m 2.60m .06 .075 #e2dfd6
+p 2.52m 0.30m 2.60m .06 .075 #e2dfd6
+n 0.14m 2.32m 2.62m 2.54m .14 .06 .05 #e2dfd6
+e 0.09m 2.67m 0.00m 0.30m -.1 .22 #857a6c board
+b 0.00m 2.60m 2.76m 3.26m .06 #e2dfd6
+nn 1.38m 0.42m 2.52m 1.08m .14 .05 .03 .08 #e2dfd6
+e 1.38m 2.52m 1.08m 1.15m 0 .11 #e2dfd6
+b 0.00m 0.00m 0.12m 3.26m .03 #e2dfd6
+b 2.64m 0.00m 2.76m 3.26m .03 #e2dfd6
+
+% West Francis house 7
+F West Francis house 7 1 | 3283.11 2714.37 197.5 | 39.193 -106.823 18 0 | board #8a8272 | -5.14m 5.14m free 2409.80 | 3.80m | cap 0 overpaint bare
+g -0.05m 10.33m 3.80m 5.50m #8a8272 board #5f584c
+w 1.47m 2.50m 3.67m 3.60m 3x1 #5f584c C
+w 6.30m 2.50m 8.50m 3.60m 3x1 #5f584c C
+e 0.41m 9.87m 2.00m 2.20m 0 1.3 #5f584c board
+nn 0.41m 2.20m 9.87m 3.15m .13 .07 1.22 1.3 #5f584c
+e 0.41m 9.87m 3.15m 3.25m 1.2 1.32 #5f584c
+w 1.46m 0.50m 2.66m 1.50m 2x1 #5f584c C
+w 6.60m 0.50m 7.80m 1.50m 2x1 #5f584c C
+b 0.00m 0.00m 0.12m 3.80m .03 #5f584c
+b 10.16m 0.00m 10.28m 3.80m .03 #5f584c
+
+F West Francis house 7 2 | 3296.40 2718.44 194.5 | 39.193 -106.823 14 0 | board #8a8272 | -5.23m 5.23m free 2409.70 | 3.69m | cap 0 overpaint bare
+w 1.39m 1.00m 2.79m 2.30m 2x1 #5f584c C
+w 4.53m 1.00m 5.93m 2.30m 2x1 #5f584c C
+w 7.66m 1.00m 9.06m 2.30m 2x1 #5f584c C
+b 0.00m 0.00m 0.12m 3.69m .03 #5f584c
+b 10.33m 0.00m 10.45m 3.69m .03 #5f584c
+
+% East Bleeker house 8
+F East Bleeker house 8 1 | 3936.31 3117.75 15.0 | 39.193 -106.823 195 0 | clap #dedcd4 | -1.70m 1.70m free 2406.68 | 4.32m | cap 0 overpaint bare
+d 0.59m 0.35m 1.45m 2.50m 1x2 #c9cfe0
+e 0.27m 1.77m 0.00m 0.35m 0 .7 #8a8074
+w 2.07m 0.90m 2.97m 2.40m 2x1 #3c6d7e C
+
+F East Bleeker house 8 2 | 3941.01 3116.75 15.0 | 39.193 -106.823 195 0 | clap #dedcd4 | -2.50m 2.50m free 2406.94 | 5.36m | cap 0 overpaint bare
+w 0.80m 0.90m 1.70m 2.00m 1x2 #3c6d7e C
+w 2.95m 0.90m 4.05m 2.00m 2x1 #3c6d7e C
+e 0.20m 4.80m 2.80m 3.00m 0 0.9 #824d5a board
+nn 0.20m 3.00m 4.80m 3.95m .13 .07 0.8200000000000001 0.9 #824d5a
+e 0.20m 4.80m 3.95m 4.05m 0.8 0.92 #824d5a
+w 1.95m 3.40m 3.05m 4.90m 2x1 #3c6d7e C
+
+% West Francis house 8
+F West Francis house 8 1 | 3324.35 2729.60 216.9 | 39.193 -106.823 37 0 | clap #4a5f77 | -3.09m 3.09m free 2409.05 | 2.40m | cap 0 overpaint bare
+w 1.13m 0.70m 2.33m 2.10m 3x2 #e2dfd6 C
+w 3.72m 0.70m 4.92m 2.10m 3x2 #e2dfd6 C
+b 0.00m 0.00m 0.12m 2.40m .03 #e2dfd6
+b 6.05m 0.00m 6.17m 2.40m .03 #e2dfd6
+
+F West Francis house 8 2 | 3328.36 2726.86 218.5 | 39.193 -106.823 38 0 | clap #4a5f77 | -1.91m 1.91m free 2409.02 | 2.90m | cap 0 overpaint bare
+d 0.70m 0.10m 1.60m 2.20m 1x2 #c9d2dc
+e 0.40m 1.90m 0.00m 0.10m 0 .7 #8a8074
+w 2.15m 0.80m 3.35m 2.30m 3x2 #e2dfd6 C
+b 0.00m 0.00m 0.12m 2.90m .03 #e2dfd6
+b 3.70m 0.00m 3.82m 2.90m .03 #e2dfd6
+
+% West Hallam house 11
+F West Hallam house 11 1 | 3586.51 2893.46 196.3 | 39.193 -106.823 16 0 | log #594436 | -3.13m 3.13m free 2406.60 | 3.22m | cap 0 overpaint bare
+g -0.05m 6.31m 3.22m 4.05m #594436 board #6f433a
+w 3.58m 0.90m 5.18m 2.20m 3x2 #6f433a C
+v 0.38m 0.30m 2.50m 2.50m 1.0 #594436 log
+e 0.88m 1.88m 0.30m 2.50m -0.82 -0.79 #4c392e
+e 0.98m 1.78m 0.30m 2.40m -0.79 -0.75 #352922
+e 1.18m 1.58m 1.35m 2.20m -0.75 -0.73 #2c3438 glass
+p 0.48m 0.30m 2.50m .06 .075 #4c392e
+p 2.40m 0.30m 2.50m .06 .075 #4c392e
+n 0.38m 2.22m 2.50m 2.44m .14 .06 .05 #4c392e
+e 0.33m 2.55m 0.00m 0.30m -.1 .22 #857a6c board
+b 0.00m 2.50m 6.26m 3.22m .06 #4c392e
+b 0.00m 0.00m 0.12m 3.22m .03 #6f433a
+b 6.14m 0.00m 6.26m 3.22m .03 #6f433a
+
+% West Hopkins house 8
+F West Hopkins house 8 1 | 3660.77 3232.47 15.0 | 39.193 -106.823 195 0 | clap #dcdad2 | -1.99m 1.99m free 2407.25 | 2.46m | cap 0 overpaint bare
+v 0.20m 0.30m 3.78m 2.30m 1.2 #dcdad2 clap
+e 0.62m 1.77m 0.30m 2.30m -1.02 -0.99 #e2dfd6
+e 0.72m 1.67m 0.30m 2.20m -0.99 -0.95 #3a3f42
+e 0.96m 1.43m 1.35m 2.00m -0.95 -0.93 #2c3438 glass
+e 2.31m 3.41m 0.85m 2.30m -1.02 -0.99 #e2dfd6
+e 2.41m 3.31m 0.95m 2.20m -0.99 -0.96 #2c3438 glass
+e 2.41m 3.31m 1.70m 1.76m -0.96 -0.94 #e2dfd6
+p 0.30m 0.30m 2.30m .06 .075 #e2dfd6
+p 1.99m 0.30m 2.30m .06 .075 #e2dfd6
+p 3.68m 0.30m 2.30m .06 .075 #e2dfd6
+n 0.20m 2.02m 3.78m 2.24m .14 .06 .05 #e2dfd6
+e 0.15m 3.83m 0.00m 0.30m -.1 .22 #857a6c board
+b 0.00m 2.30m 3.98m 2.46m .06 #e2dfd6
+b 0.00m 0.00m 0.12m 2.46m .03 #e2dfd6
+b 3.86m 0.00m 3.98m 2.46m .03 #e2dfd6
+
+% Log restaurant on West Main
+F Log restaurant on West Main 1 | 3126.86 2952.67 193.9 | 39.193 -106.823 14 0 | log #877255 | -5.68m 5.68m free 2416.57 | 2.66m | cap 0 overpaint bare
+w 0.71m 0.80m 2.01m 2.20m 2x2 #4d3f33 C
+d 2.93m 0.35m 3.88m 2.50m 1x2 #4d3f33
+e 2.66m 4.16m 0.00m 0.35m 0 .7 #8a8074
+w 5.03m 0.80m 6.33m 2.20m 2x2 #4d3f33 C
+w 7.07m 0.80m 8.37m 2.20m 2x2 #4d3f33 C
+w 9.23m 0.80m 10.53m 2.20m 2x2 #4d3f33 C
+b 0.00m 0.00m 0.12m 2.66m .03 #4d3f33
+b 11.24m 0.00m 11.36m 2.66m .03 #4d3f33
+
+% Lake house 4
+F Lake house 4 1 | 3696.46 2659.51 218.5 | 39.193 -106.823 38 0 | stucco #b5ada0 | -8.59m 8.59m free 2401.29 | 2.95m | cap 0 overpaint bare
+w 2.49m 0.10m 3.69m 2.50m 1x1 #4a4a4a C
+d 6.27m 0.05m 7.47m 2.50m 1x2 #3a3f48
+e 6.12m 7.62m 0.00m 0.05m 0 .7 #8a8074
+w 9.85m 0.10m 11.45m 2.50m 1x1 #4a4a4a C
+w 13.62m 0.10m 15.22m 2.50m 1x1 #4a4a4a C
+b 0.00m 0.00m 0.12m 2.95m .03 #4a4a4a
+b 17.05m 0.00m 17.17m 2.95m .03 #4a4a4a
+
+% East Main house 3
+F East Main house 3 1 | 3941.07 3216.98 8.6 | 39.193 -106.823 189 0 | clap #6e3434 | -4.88m 4.88m free 2408.89 | 3.80m | cap 0 overpaint bare
+v 0.20m 0.30m 5.07m 2.80m 1.4 #6e3434 clap
+e 0.96m 2.16m 0.85m 2.60m -1.22 -1.19 #dfe0dc
+e 1.06m 2.06m 0.95m 2.50m -1.19 -1.16 #2c3438 glass
+e 1.06m 2.06m 1.70m 1.76m -1.16 -1.14 #dfe0dc
+e 3.33m 4.48m 0.30m 2.55m -1.22 -1.19 #dfe0dc
+e 3.43m 4.38m 0.30m 2.40m -1.19 -1.15 #6e3434
+e 3.67m 4.14m 1.35m 2.20m -1.15 -1.13 #2c3438 glass
+p 0.30m 0.30m 2.80m .06 .075 #dfe0dc
+p 1.85m 0.30m 2.80m .06 .075 #dfe0dc
+p 3.41m 0.30m 2.80m .06 .075 #dfe0dc
+p 4.97m 0.30m 2.80m .06 .075 #dfe0dc
+n 0.20m 2.52m 5.07m 2.74m .14 .06 .05 #dfe0dc
+e 0.15m 5.12m 0.00m 0.30m -.1 .22 #857a6c board
+b 0.00m 2.80m 9.76m 3.10m .06 #dfe0dc
+nn 0.30m 0.42m 1.85m 1.08m .14 .05 .03 .08 #dfe0dc
+e 0.30m 1.85m 1.08m 1.15m 0 .11 #dfe0dc
+nn 1.85m 0.42m 3.41m 1.08m .14 .05 .03 .08 #dfe0dc
+e 1.85m 3.41m 1.08m 1.15m 0 .11 #dfe0dc
+w 6.76m 0.80m 8.26m 2.70m 2x1 #dfe0dc C
+b 0.00m 0.00m 0.12m 3.80m .03 #dfe0dc
+b 9.64m 0.00m 9.76m 3.80m .03 #dfe0dc
+
+% East Hyman house 2
+F East Hyman house 2 1 | 4594.24 3556.11 196.8 | 39.193 -106.823 17 0 | clap #dcd3b4 | -2.28m 2.28m free 2417.89 | 3.73m | cap 0 overpaint bare
+w 1.48m 0.80m 3.08m 2.60m 2x1 #c0b289 C
+b 0.00m 0.00m 0.12m 3.73m .03 #c0b289
+b 4.44m 0.00m 4.56m 3.73m .03 #c0b289
+
+F East Hyman house 2 2 | 4591.89 3552.06 199.9 | 39.193 -106.823 20 0 | clap #dcd3b4 | -0.84m 0.84m free 2418.21 | 3.88m | cap 0 overpaint bare
+d 0.39m 0.35m 1.29m 2.50m 1x2 #c9c4b8
+e 0.09m 1.59m 0.00m 0.35m 0 .7 #8a8074
+b 0.00m 0.00m 0.12m 3.88m .03 #c0b289
+b 1.56m 0.00m 1.68m 3.88m .03 #c0b289
+
+% West Hallam house 12
+F West Hallam house 12 1 | 3662.26 2946.46 19.9 | 39.193 -106.823 200 0 | clap #dcd9cc | -2.34m 2.34m free 2404.78 | 5.20m | cap 0 overpaint bare
+g -0.05m 4.74m 5.20m 7.79m #dcd9cc shingle #7c9aad
+w 1.93m 0.80m 3.23m 2.70m 2x1 #7c9aad C
+w 1.93m 4.00m 3.23m 5.50m 2x1 #7c9aad C
+b 0.00m 3.00m 4.69m 3.35m 0.5 #8a765f shingle
+b 0.00m 0.00m 0.12m 5.20m .03 #7c9aad
+b 4.57m 0.00m 4.69m 5.20m .03 #7c9aad
+
+F East Bleeker house 4 3 | 3899.22 3072.70 109.9 | 39.193 -106.823 290 0 | clap #4e3d34 | -1.98m 1.98m free 2406.34 | 4.17m | cap 0 overpaint bare
+w 1.48m 0.85m 2.48m 2.60m 1x2 #3f6050 C
+b 0.00m 0.00m 0.12m 4.17m .03 #3f6050
+b 3.84m 0.00m 3.96m 4.17m .03 #3f6050
+
+F East Bleeker house 4 4 | 3904.00 3069.55 105.7 | 39.193 -106.823 286 0 | clap #4e3d34 | -2.47m 2.47m free 2406.29 | 4.16m | cap 0 overpaint bare
+g -0.05m 4.99m 4.16m 6.81m #4e3d34 clap #3f6050
+w 0.74m 0.85m 1.74m 2.60m 1x2 #3f6050 C
+w 3.21m 0.85m 4.21m 2.60m 1x2 #3f6050 C
+e 1.97m 2.97m 4.21m 5.46m 0 .22 #3f6050
+e 2.07m 2.87m 4.31m 5.36m .2 .235 #39434a glass
+e 2.07m 2.87m 4.81m 4.86m .2 .25 #3f6050
+b 0.00m 0.00m 0.12m 4.16m .03 #3f6050
+b 4.82m 0.00m 4.94m 4.16m .03 #3f6050
+
+F East Bleeker house 4 5 | 3905.41 3061.13 107.5 | 39.193 -106.823 288 0 | clap #4e3d34 | -1.72m 1.72m free 2406.19 | 3.85m | cap 0 overpaint bare
+w 1.22m 0.85m 2.22m 2.60m 1x2 #3f6050 C
+b 0.00m 0.00m 0.12m 3.85m .03 #3f6050
+b 3.32m 0.00m 3.44m 3.85m .03 #3f6050
+
+F East Bleeker house 6 3 | 4000.19 3099.77 106.8 | 39.193 -106.823 287 0 | clap #dedbd2 | -1.65m 1.65m free 2407.51 | 3.74m | cap 0 overpaint bare
+w 1.15m 0.85m 2.15m 2.60m 1x2 #396a68 C
+b 0.00m 0.00m 0.12m 3.74m .03 #396a68
+b 3.18m 0.00m 3.30m 3.74m .03 #396a68
+
+F East Bleeker house 6 4 | 4001.61 3095.86 94.0 | 39.193 -106.823 274 0 | clap #dedbd2 | -2.38m 2.38m free 2407.49 | 3.76m | cap 0 overpaint bare
+g -0.05m 4.81m 3.76m 6.20m #dedbd2 clap #396a68
+w 0.69m 0.85m 1.69m 2.60m 1x2 #396a68 C
+w 3.07m 0.85m 4.07m 2.60m 1x2 #396a68 C
+e 1.88m 2.88m 3.81m 5.06m 0 .22 #396a68
+e 1.98m 2.78m 3.91m 4.96m .2 .235 #39434a glass
+e 1.98m 2.78m 4.41m 4.46m .2 .25 #396a68
+b 0.00m 0.00m 0.12m 3.76m .03 #396a68
+b 4.64m 0.00m 4.76m 3.76m .03 #396a68
+
+F East Bleeker house 6 5 | 4009.28 3087.57 105.7 | 39.193 -106.823 286 0 | clap #dedbd2 | -2.19m 2.19m free 2407.49 | 6.81m | cap 0 overpaint bare
+w 0.63m 0.85m 1.55m 2.60m 1x2 #396a68 C
+w 0.63m 3.90m 1.55m 5.40m 1x2 #396a68 C
+w 2.82m 0.85m 3.74m 2.60m 1x2 #396a68 C
+w 2.82m 3.90m 3.74m 5.40m 1x2 #396a68 C
+b 0.00m 0.00m 0.12m 6.81m .03 #396a68
+b 4.25m 0.00m 4.37m 6.81m .03 #396a68
+
+F East Bleeker house 6 6 | 4008.83 3083.53 107.5 | 39.193 -106.823 288 0 | clap #dedbd2 | -1.40m 1.40m free 2407.51 | 6.65m | cap 0 overpaint bare
+w 0.90m 0.85m 1.90m 2.60m 1x2 #396a68 C
+w 0.90m 3.90m 1.90m 5.40m 1x2 #396a68 C
+b 0.00m 0.00m 0.12m 6.65m .03 #396a68
+b 2.68m 0.00m 2.80m 6.65m .03 #396a68
+
+F East Hallam house 3 4 | 3909.75 3033.65 110.4 | 39.193 -106.823 290 0 | clap #bfa883 | -2.75m 2.75m free 2406.00 | 5.72m | cap 0 overpaint bare
+g -0.05m 5.55m 5.72m 6.33m #bfa883 clap #436b5f
+w 0.88m 0.85m 1.88m 2.60m 1x2 #436b5f C
+w 0.88m 3.90m 1.88m 5.40m 1x2 #436b5f C
+w 3.63m 0.85m 4.63m 2.60m 1x2 #436b5f C
+w 3.63m 3.90m 4.63m 5.40m 1x2 #436b5f C
+b 0.00m 0.00m 0.12m 5.72m .03 #436b5f
+b 5.38m 0.00m 5.50m 5.72m .03 #436b5f
+
+F East Hallam house 3 5 | 3912.11 3029.17 103.9 | 39.193 -106.823 284 0 | clap #bfa883 | -1.80m 1.80m free 2405.90 | 6.89m | cap 0 overpaint bare
+g -0.05m 3.64m 6.89m 10.23m #bfa883 clap #436b5f
+w 1.30m 0.85m 2.30m 2.60m 1x2 #436b5f C
+w 1.30m 3.90m 2.30m 5.40m 1x2 #436b5f C
+e 1.30m 2.30m 6.94m 8.19m 0 .22 #436b5f
+e 1.40m 2.20m 7.04m 8.09m .2 .235 #39434a glass
+e 1.40m 2.20m 7.54m 7.59m .2 .25 #436b5f
+b 0.00m 0.00m 0.12m 6.89m .03 #436b5f
+b 3.47m 0.00m 3.59m 6.89m .03 #436b5f
+
+F East Hallam house 3 6 | 3916.70 3026.78 105.0 | 39.193 -106.823 285 0 | clap #bfa883 | -1.61m 1.61m free 2406.00 | 3.58m | cap 0 overpaint bare
+g -0.05m 3.28m 3.58m 6.09m #bfa883 clap #436b5f
+w 1.11m 0.85m 2.11m 2.60m 1x2 #436b5f C
+e 1.11m 2.11m 3.63m 4.88m 0 .22 #436b5f
+e 1.21m 2.01m 3.73m 4.78m .2 .235 #39434a glass
+e 1.21m 2.01m 4.23m 4.28m .2 .25 #436b5f
+b 0.00m 0.00m 0.12m 3.58m .03 #436b5f
+b 3.11m 0.00m 3.23m 3.58m .03 #436b5f
+
+F East Hallam house 3 7 | 3917.39 3023.89 101.5 | 39.193 -106.823 282 0 | clap #bfa883 | -1.36m 1.36m free 2405.93 | 6.16m | cap 0 overpaint bare
+g -0.05m 2.77m 6.16m 8.34m #bfa883 clap #436b5f
+w 0.86m 0.85m 1.86m 2.60m 1x2 #436b5f C
+w 0.86m 3.90m 1.86m 5.40m 1x2 #436b5f C
+e 0.86m 1.86m 6.21m 7.46m 0 .22 #436b5f
+e 0.96m 1.76m 6.31m 7.36m .2 .235 #39434a glass
+e 0.96m 1.76m 6.81m 6.86m .2 .25 #436b5f
+b 0.00m 0.00m 0.12m 6.16m .03 #436b5f
+b 2.60m 0.00m 2.72m 6.16m .03 #436b5f
+
+F East Hopkins house 2 3 | 4707.17 3471.72 285.7 | 39.193 -106.823 106 0 | clap #4c7053 | -2.41m 2.41m free 2413.78 | 6.95m | cap 0 overpaint bare
+g -0.05m 4.88m 6.95m 9.42m #4c7053 clap #b7a27e
+w 0.71m 0.85m 1.71m 2.60m 1x2 #b7a27e C
+w 0.71m 3.90m 1.71m 5.40m 1x2 #b7a27e C
+w 3.12m 0.85m 4.12m 2.60m 1x2 #b7a27e C
+w 3.12m 3.90m 4.12m 5.40m 1x2 #b7a27e C
+e 1.91m 2.91m 7.00m 8.25m 0 .22 #b7a27e
+e 2.01m 2.81m 7.10m 8.15m .2 .235 #39434a glass
+e 2.01m 2.81m 7.60m 7.65m .2 .25 #b7a27e
+b 0.00m 0.00m 0.12m 6.95m .03 #b7a27e
+b 4.71m 0.00m 4.83m 6.95m .03 #b7a27e
+
+F East Hopkins house 2 4 | 4708.29 3485.92 291.7 | 39.193 -106.823 112 0 | clap #4c7053 | -2.17m 2.17m free 2414.93 | 3.20m | cap 0 overpaint bare
+w 1.67m 0.85m 2.67m 2.60m 1x2 #b7a27e C
+b 0.00m 0.00m 0.12m 3.20m .03 #b7a27e
+b 4.22m 0.00m 4.34m 3.20m .03 #b7a27e
+
+F East Hopkins house 2 5 | 4704.62 3492.32 283.9 | 39.193 -106.823 104 0 | clap #4c7053 | -4.91m 4.91m free 2415.01 | 3.50m | cap 0 overpaint bare
+w 1.14m 0.85m 2.14m 2.60m 1x2 #b7a27e C
+w 4.41m 0.85m 5.41m 2.60m 1x2 #b7a27e C
+w 7.68m 0.85m 8.68m 2.60m 1x2 #b7a27e C
+b 0.00m 0.00m 0.12m 3.50m .03 #b7a27e
+b 9.69m 0.00m 9.81m 3.50m .03 #b7a27e
+
+F North Third house 1 4 | 3610.03 2498.94 6.9 | 39.193 -106.823 187 0 | clap #4a4c4e | -2.01m 2.01m free 2402.05 | 3.55m | cap 0 overpaint bare
+g -0.05m 4.06m 3.55m 4.06m #4d3e35 board #6f7274
+w 1.51m 0.85m 2.51m 2.60m 1x2 #6f7274 C
+b 0.00m 0.00m 0.12m 3.55m .03 #6f7274
+b 3.89m 0.00m 4.01m 3.55m .03 #6f7274
+
+F North Third house 1 5 | 3602.66 2498.59 1.1 | 39.193 -106.823 181 0 | clap #4a4c4e | -5.38m 5.38m free 2402.02 | 6.36m | cap 0 overpaint bare
+w 0.84m 0.85m 1.84m 2.60m 1x2 #6f7274 C
+w 0.84m 3.90m 1.84m 5.40m 1x2 #6f7274 C
+w 3.53m 0.85m 4.53m 2.60m 1x2 #6f7274 C
+w 3.53m 3.90m 4.53m 5.40m 1x2 #6f7274 C
+w 6.22m 0.85m 7.22m 2.60m 1x2 #6f7274 C
+w 6.22m 3.90m 7.22m 5.40m 1x2 #6f7274 C
+w 8.91m 0.85m 9.91m 2.60m 1x2 #6f7274 C
+w 8.91m 3.90m 9.91m 5.40m 1x2 #6f7274 C
+b 0.00m 0.00m 0.12m 6.36m .03 #6f7274
+b 10.63m 0.00m 10.75m 6.36m .03 #6f7274
+
+F North Monarch house 2 2 | 4036.36 3112.81 197.4 | 39.193 -106.823 17 0 | clap #dcd7c8 | -2.78m 2.78m free 2408.53 | 4.74m | cap 0 overpaint bare
+g -0.05m 5.62m 4.74m 9.18m #dcd7c8 clap #e2dfd6
+w 0.89m 0.85m 1.89m 2.60m 1x2 #e2dfd6 C
+w 3.68m 0.85m 4.68m 2.60m 1x2 #e2dfd6 C
+e 2.28m 3.28m 4.79m 6.04m 0 .22 #e2dfd6
+e 2.38m 3.18m 4.89m 5.94m .2 .235 #39434a glass
+e 2.38m 3.18m 5.39m 5.44m .2 .25 #e2dfd6
+b 0.00m 0.00m 0.12m 4.74m .03 #e2dfd6
+b 5.45m 0.00m 5.57m 4.74m .03 #e2dfd6
+
+F North Monarch house 2 3 | 4041.76 3113.18 193.9 | 39.193 -106.823 14 0 | clap #dcd7c8 | -2.14m 2.14m free 2408.74 | 4.45m | cap 0 overpaint bare
+w 1.64m 0.85m 2.64m 2.60m 1x2 #e2dfd6 C
+b 0.00m 0.00m 0.12m 4.45m .03 #e2dfd6
+b 4.16m 0.00m 4.28m 4.45m .03 #e2dfd6
+
+F North Monarch house 2 4 | 4045.18 3113.88 196.8 | 39.193 -106.823 17 0 | clap #dcd7c8 | -1.34m 1.34m free 2408.94 | 3.35m | cap 0 overpaint bare
+w 0.84m 0.85m 1.84m 2.60m 1x2 #e2dfd6 C
+b 0.00m 0.00m 0.12m 3.35m .03 #e2dfd6
+b 2.57m 0.00m 2.69m 3.35m .03 #e2dfd6
+
+F West Bleeker house 1 3 | 3385.74 2927.43 111.2 | 39.193 -106.823 291 0 | clap #c8b581 | -2.51m 2.51m free 2411.94 | 3.28m | cap 0 overpaint bare
+w 0.76m 0.85m 1.76m 2.60m 1x2 #e2dfd6 C
+w 3.27m 0.85m 4.27m 2.60m 1x2 #e2dfd6 C
+b 0.00m 0.00m 0.12m 3.28m .03 #e2dfd6
+b 4.91m 0.00m 5.03m 3.28m .03 #e2dfd6
+
+F West Bleeker house 1 4 | 3388.67 2923.37 114.3 | 39.193 -106.823 294 0 | clap #c8b581 | -2.19m 2.19m free 2411.88 | 4.11m | cap 0 overpaint bare
+g -0.05m 4.43m 4.11m 6.28m #c8b581 clap #e2dfd6
+w 0.62m 0.85m 1.57m 2.60m 1x2 #e2dfd6 C
+w 2.82m 0.85m 3.76m 2.60m 1x2 #e2dfd6 C
+e 1.69m 2.69m 4.16m 5.41m 0 .22 #e2dfd6
+e 1.79m 2.59m 4.26m 5.31m .2 .235 #39434a glass
+e 1.79m 2.59m 4.76m 4.81m .2 .25 #e2dfd6
+b 0.00m 0.00m 0.12m 4.11m .03 #e2dfd6
+b 4.26m 0.00m 4.38m 4.11m .03 #e2dfd6
+
+F West Bleeker house 1 5 | 3388.33 2918.58 106.3 | 39.193 -106.823 286 0 | clap #c8b581 | -2.26m 2.26m free 2411.88 | 3.99m | cap 0 overpaint bare
+g -0.05m 4.56m 3.99m 6.38m #c8b581 clap #e2dfd6
+w 0.65m 0.85m 1.60m 2.60m 1x2 #e2dfd6 C
+w 2.91m 0.85m 3.86m 2.60m 1x2 #e2dfd6 C
+e 1.76m 2.76m 4.04m 5.29m 0 .22 #e2dfd6
+e 1.86m 2.66m 4.14m 5.19m .2 .235 #39434a glass
+e 1.86m 2.66m 4.64m 4.69m .2 .25 #e2dfd6
+b 0.00m 0.00m 0.12m 3.99m .03 #e2dfd6
+b 4.39m 0.00m 4.51m 3.99m .03 #e2dfd6
+
+F West Bleeker house 1 6 | 3389.64 2914.06 106.3 | 39.193 -106.823 286 0 | clap #c8b581 | -2.45m 2.45m free 2411.86 | 4.26m | cap 0 overpaint bare
+w 0.73m 0.85m 1.73m 2.60m 1x2 #e2dfd6 C
+w 3.18m 0.85m 4.18m 2.60m 1x2 #e2dfd6 C
+b 0.00m 0.00m 0.12m 4.26m .03 #e2dfd6
+b 4.79m 0.00m 4.91m 4.26m .03 #e2dfd6
+
+F West Bleeker house 1 7 | 3388.97 2909.28 111.2 | 39.193 -106.823 291 0 | clap #c8b581 | -1.98m 1.98m free 2411.99 | 3.23m | cap 0 overpaint bare
+w 1.48m 0.85m 2.48m 2.60m 1x2 #e2dfd6 C
+b 0.00m 0.00m 0.12m 3.23m .03 #e2dfd6
+b 3.84m 0.00m 3.96m 3.23m .03 #e2dfd6
+
+F West Francis house 1 3 | 3759.70 2885.36 288.1 | 39.193 -106.823 108 0 | clap #b9aa92 | -2.34m 2.34m free 2403.64 | 3.76m | cap 0 overpaint bare
+w 0.68m 0.85m 1.66m 2.60m 1x2 #55423a C
+w 3.01m 0.85m 4.00m 2.60m 1x2 #55423a C
+b 0.00m 0.00m 0.12m 3.76m .03 #55423a
+b 4.55m 0.00m 4.67m 3.76m .03 #55423a
+
+F West Francis house 1 4 | 3756.28 2893.23 286.8 | 39.193 -106.823 107 0 | clap #b9aa92 | -2.11m 2.11m free 2403.79 | 3.36m | cap 0 overpaint bare
+g -0.05m 4.26m 3.36m 7.76m #b9aa92 clap #55423a
+w 1.61m 0.85m 2.61m 2.60m 1x2 #55423a C
+e 1.61m 2.61m 3.41m 4.66m 0 .22 #55423a
+e 1.71m 2.51m 3.51m 4.56m .2 .235 #39434a glass
+e 1.71m 2.51m 4.01m 4.06m .2 .25 #55423a
+b 0.00m 0.00m 0.12m 3.36m .03 #55423a
+b 4.09m 0.00m 4.21m 3.36m .03 #55423a
+
+F West Francis house 1 5 | 3754.71 2898.10 288.1 | 39.193 -106.823 108 0 | clap #b9aa92 | -2.61m 2.61m free 2403.79 | 3.62m | cap 0 overpaint bare
+g -0.05m 5.27m 3.62m 5.94m #b9aa92 clap #55423a
+w 0.81m 0.85m 1.81m 2.60m 1x2 #55423a C
+w 3.42m 0.85m 4.42m 2.60m 1x2 #55423a C
+e 2.11m 3.11m 3.67m 4.92m 0 .22 #55423a
+e 2.21m 3.01m 3.77m 4.82m .2 .235 #39434a glass
+e 2.21m 3.01m 4.27m 4.32m .2 .25 #55423a
+b 0.00m 0.00m 0.12m 3.62m .03 #55423a
+b 5.10m 0.00m 5.22m 3.62m .03 #55423a
+
+F West Hopkins house 4 3 | 3624.02 3244.10 104.5 | 39.193 -106.823 284 0 | board #dcd9d0 | -5.29m 5.29m free 2406.32 | 3.41m | cap 0 overpaint bare
+w 0.82m 0.85m 1.82m 2.60m 1x2 #455f79 C
+w 3.47m 0.85m 4.47m 2.60m 1x2 #455f79 C
+w 6.12m 0.85m 7.12m 2.60m 1x2 #455f79 C
+w 8.76m 0.85m 9.76m 2.60m 1x2 #455f79 C
+b 0.00m 0.00m 0.12m 3.41m .03 #455f79
+b 10.46m 0.00m 10.58m 3.41m .03 #455f79
+
+F West Hopkins house 4 4 | 3624.21 3232.39 103.9 | 39.193 -106.823 284 0 | board #dcd9d0 | -1.28m 1.28m free 2406.24 | 1.62m | cap 0 overpaint bare
+g -0.05m 2.61m 1.62m 3.46m #dcd9d0 board #455f79
+w 0.78m 0.85m 1.78m 1.27m 1x2 #455f79 C
+e 0.78m 1.78m 1.67m 2.83m 0 .22 #455f79
+e 0.88m 1.68m 1.77m 2.73m .2 .235 #39434a glass
+e 0.88m 1.68m 2.23m 2.27m .2 .25 #455f79
+b 0.00m 0.00m 0.12m 1.62m .03 #455f79
+b 2.44m 0.00m 2.56m 1.62m .03 #455f79
+
+F West Hopkins house 5 3 | 3679.44 3188.33 285.7 | 39.193 -106.823 106 0 | clap #bdac76 | -2.00m 2.00m free 2406.65 | 3.69m | cap 0 overpaint bare
+g -0.05m 4.06m 3.69m 7.62m #bdac76 shingle #e2dfd6
+w 1.50m 0.85m 2.50m 2.60m 1x2 #e2dfd6 C
+e 1.50m 2.50m 3.74m 4.99m 0 .22 #e2dfd6
+e 1.60m 2.40m 3.84m 4.89m .2 .235 #39434a glass
+e 1.60m 2.40m 4.34m 4.39m .2 .25 #e2dfd6
+b 0.00m 0.00m 0.12m 3.69m .03 #e2dfd6
+b 3.89m 0.00m 4.01m 3.69m .03 #e2dfd6
+
+F West Hopkins house 5 4 | 3671.36 3191.16 286.8 | 39.193 -106.823 107 0 | clap #bdac76 | -1.88m 1.88m free 2406.58 | 3.72m | cap 0 overpaint bare
+w 1.38m 0.85m 2.38m 2.60m 1x2 #e2dfd6 C
+b 0.00m 0.00m 0.12m 3.72m .03 #e2dfd6
+b 3.64m 0.00m 3.76m 3.72m .03 #e2dfd6
+
+F West Hopkins house 5 5 | 3669.78 3195.16 286.3 | 39.193 -106.823 106 0 | clap #bdac76 | -2.43m 2.43m free 2406.63 | 3.67m | cap 0 overpaint bare
+w 0.71m 0.85m 1.71m 2.60m 1x2 #e2dfd6 C
+w 3.14m 0.85m 4.14m 2.60m 1x2 #e2dfd6 C
+b 0.00m 0.00m 0.12m 3.67m .03 #e2dfd6
+b 4.74m 0.00m 4.86m 3.67m .03 #e2dfd6
+
+F West Hopkins house 5 6 | 3668.22 3200.41 286.8 | 39.193 -106.823 107 0 | clap #bdac76 | -3.04m 3.04m free 2406.65 | 3.52m | cap 0 overpaint bare
+g -0.05m 6.13m 3.52m 6.75m #bdac76 shingle #e2dfd6
+w 1.02m 0.85m 2.02m 2.60m 1x2 #e2dfd6 C
+w 4.06m 0.85m 5.06m 2.60m 1x2 #e2dfd6 C
+e 2.54m 3.54m 3.57m 4.82m 0 .22 #e2dfd6
+e 2.64m 3.44m 3.67m 4.72m .2 .235 #39434a glass
+e 2.64m 3.44m 4.17m 4.22m .2 .25 #e2dfd6
+b 0.00m 0.00m 0.12m 3.52m .03 #e2dfd6
+b 5.96m 0.00m 6.08m 3.52m .03 #e2dfd6
+
+F West Main house 2 3 | 3090.62 2923.93 286.3 | 39.193 -106.823 106 0 | clap #aa987a | -4.48m 4.48m free 2416.15 | 3.92m | cap 0 overpaint bare
+w 0.99m 0.85m 1.99m 2.60m 1x2 #603a36 C
+w 3.98m 0.85m 4.98m 2.60m 1x2 #603a36 C
+w 6.97m 0.85m 7.97m 2.60m 1x2 #603a36 C
+b 0.00m 0.00m 0.12m 3.92m .03 #603a36
+b 8.84m 0.00m 8.96m 3.92m .03 #603a36
+
+F West Main house 2 4 | 3088.21 2930.84 285.7 | 39.193 -106.823 106 0 | clap #aa987a | -2.35m 2.35m free 2416.57 | 5.08m | cap 0 overpaint bare
+g -0.05m 4.75m 5.08m 7.22m #aa987a clap #603a36
+w 0.68m 0.85m 1.67m 2.60m 1x2 #603a36 C
+w 3.03m 0.85m 4.02m 2.60m 1x2 #603a36 C
+e 1.85m 2.85m 5.13m 6.38m 0 .22 #603a36
+e 1.95m 2.75m 5.23m 6.28m .2 .235 #39434a glass
+e 1.95m 2.75m 5.73m 5.78m .2 .25 #603a36
+b 0.00m 0.00m 0.12m 5.08m .03 #603a36
+b 4.58m 0.00m 4.70m 5.08m .03 #603a36
+
+F West Main house 2 5 | 3087.85 2935.32 285.0 | 39.193 -106.823 105 0 | clap #aa987a | -2.03m 2.03m free 2416.59 | 5.06m | cap 0 overpaint bare
+w 1.53m 0.85m 2.53m 2.60m 1x2 #603a36 C
+b 0.00m 0.00m 0.12m 5.06m .03 #603a36
+b 3.94m 0.00m 4.06m 5.06m .03 #603a36
+
+F Lodge on West Hopkins 2 | 3343.38 3093.20 105.7 | 39.193 -106.823 286 0 | stone #b9ab93 | -4.01m 4.01m free 2413.89 | 6.20m | cap 0 overpaint bare
+g -0.05m 8.06m 6.20m 6.77m #b9ab93 stone #4b3d33
+w 0.84m 0.85m 1.84m 2.60m 1x2 #4b3d33 C
+w 0.84m 3.90m 1.84m 5.40m 1x2 #4b3d33 C
+w 3.51m 0.85m 4.51m 2.60m 1x2 #4b3d33 C
+w 3.51m 3.90m 4.51m 5.40m 1x2 #4b3d33 C
+w 6.18m 0.85m 7.18m 2.60m 1x2 #4b3d33 C
+w 6.18m 3.90m 7.18m 5.40m 1x2 #4b3d33 C
+b 0.00m 0.00m 0.12m 6.20m .03 #4b3d33
+b 7.89m 0.00m 8.01m 6.20m .03 #4b3d33
+
+F West Smuggler house 4 2 | 3460.89 2663.42 105.7 | 39.193 -106.823 286 0 | board #6d4f3e | -6.78m 6.78m free 2406.91 | 4.26m | cap 0 overpaint bare
+w 0.86m 0.85m 1.86m 2.60m 1x2 #41332a C
+w 3.57m 0.85m 4.57m 2.60m 1x2 #41332a C
+w 6.28m 0.85m 7.28m 2.60m 1x2 #41332a C
+w 8.99m 0.85m 9.99m 2.60m 1x2 #41332a C
+w 11.70m 0.85m 12.70m 2.60m 1x2 #41332a C
+b 0.00m 0.00m 0.12m 4.26m .03 #41332a
+b 13.44m 0.00m 13.56m 4.26m .03 #41332a
+
+F East Hyman house 1 2 | 3756.18 3301.79 285.2 | 39.193 -106.823 105 0 | board #6c5b49 | -6.05m 6.05m free 2409.02 | 5.36m | cap 0 overpaint bare
+w 1.01m 0.85m 2.01m 2.60m 1x2 #392f27 C
+w 1.01m 3.90m 2.01m 5.06m 1x2 #392f27 C
+w 4.03m 0.85m 5.03m 2.60m 1x2 #392f27 C
+w 4.03m 3.90m 5.03m 5.06m 1x2 #392f27 C
+w 7.06m 0.85m 8.06m 2.60m 1x2 #392f27 C
+w 7.06m 3.90m 8.06m 5.06m 1x2 #392f27 C
+w 10.08m 0.85m 11.08m 2.60m 1x2 #392f27 C
+w 10.08m 3.90m 11.08m 5.06m 1x2 #392f27 C
+b 0.00m 0.00m 0.12m 5.36m .03 #392f27
+b 11.97m 0.00m 12.09m 5.36m .03 #392f27
+
+F East Hopkins house 3 2 | 3839.20 3288.95 104.5 | 39.193 -106.823 284 0 | log #807058 | -1.48m 1.48m free 2406.55 | 3.06m | cap 0 overpaint bare
+g -0.05m 3.00m 3.06m 3.87m #807058 log #4f6378
+w 0.98m 0.85m 1.98m 2.60m 1x2 #4f6378 C
+b 0.00m 0.00m 0.12m 3.06m .03 #4f6378
+b 2.83m 0.00m 2.95m 3.06m .03 #4f6378
+
+F West Bleeker house 2 2 | 3508.55 3006.24 285.0 | 39.193 -106.823 105 0 | clap #cebc8b | -7.02m 7.02m free 2409.33 | 3.78m | cap 0 overpaint bare
+g -0.05m 14.10m 3.78m 5.89m #cebc8b clap #c9cfc9
+w 0.90m 0.85m 1.90m 2.60m 1x2 #c9cfc9 C
+w 3.71m 0.85m 4.71m 2.60m 1x2 #c9cfc9 C
+w 6.52m 0.85m 7.52m 2.60m 1x2 #c9cfc9 C
+w 9.33m 0.85m 10.33m 2.60m 1x2 #c9cfc9 C
+w 12.14m 0.85m 13.14m 2.60m 1x2 #c9cfc9 C
+e 6.52m 7.52m 3.83m 5.08m 0 .22 #c9cfc9
+e 6.62m 7.42m 3.93m 4.98m .2 .235 #39434a glass
+e 6.62m 7.42m 4.43m 4.48m .2 .25 #c9cfc9
+b 0.00m 0.00m 0.12m 3.78m .03 #c9cfc9
+b 13.93m 0.00m 14.05m 3.78m .03 #c9cfc9
+
+F West Bleeker house 3 3 | 3606.83 3032.64 279.7 | 39.193 -106.823 100 0 | clap #385572 | -2.14m 2.14m free 2405.69 | 4.35m | cap 0 overpaint bare
+g -0.05m 4.34m 4.35m 6.47m #385572 clap #e2dfd6
+w 1.64m 0.85m 2.64m 2.60m 1x2 #e2dfd6 C
+e 1.64m 2.64m 4.40m 5.65m 0 .22 #e2dfd6
+e 1.74m 2.54m 4.50m 5.55m .2 .235 #39434a glass
+e 1.74m 2.54m 5.00m 5.05m .2 .25 #e2dfd6
+b 0.00m 0.00m 0.12m 4.35m .03 #e2dfd6
+b 4.17m 0.00m 4.29m 4.35m .03 #e2dfd6
+
+F West Bleeker house 3 4 | 3604.76 3040.61 286.3 | 39.193 -106.823 106 0 | clap #385572 | -6.10m 6.10m free 2405.69 | 3.27m | cap 0 overpaint bare
+g -0.05m 12.26m 3.27m 4.35m #385572 clap #e2dfd6
+w 1.03m 0.85m 2.03m 2.60m 1x2 #e2dfd6 C
+w 4.08m 0.85m 5.08m 2.60m 1x2 #e2dfd6 C
+w 7.13m 0.85m 8.13m 2.60m 1x2 #e2dfd6 C
+w 10.18m 0.85m 11.18m 2.60m 1x2 #e2dfd6 C
+b 0.00m 0.00m 0.12m 3.27m .03 #e2dfd6
+b 12.09m 0.00m 12.21m 3.27m .03 #e2dfd6
+
+F West Bleeker house 3 5 | 3602.69 3048.69 285.0 | 39.193 -106.823 105 0 | clap #385572 | -2.85m 2.85m free 2405.80 | 3.39m | cap 0 overpaint bare
+g -0.05m 5.75m 3.39m 5.78m #385572 clap #e2dfd6
+w 0.92m 0.85m 1.92m 2.60m 1x2 #e2dfd6 C
+w 3.77m 0.85m 4.77m 2.60m 1x2 #e2dfd6 C
+e 2.35m 3.35m 3.44m 4.69m 0 .22 #e2dfd6
+e 2.45m 3.25m 3.54m 4.59m .2 .235 #39434a glass
+e 2.45m 3.25m 4.04m 4.09m .2 .25 #e2dfd6
+b 0.00m 0.00m 0.12m 3.39m .03 #e2dfd6
+b 5.58m 0.00m 5.70m 3.39m .03 #e2dfd6
+
+F North Fifth house 1 4 | 3337.28 2683.96 196.8 | 39.193 -106.823 17 0 | clap #d8cca6 | -1.42m 1.42m free 2408.19 | 3.58m | cap 0 overpaint bare
+g -0.05m 2.89m 3.58m 5.83m #d8cca6 clap #e2dfd6
+w 0.92m 0.85m 1.92m 2.60m 1x2 #e2dfd6 C
+e 0.92m 1.92m 3.63m 4.88m 0 .22 #e2dfd6
+e 1.02m 1.82m 3.73m 4.78m .2 .235 #39434a glass
+e 1.02m 1.82m 4.23m 4.28m .2 .25 #e2dfd6
+b 0.00m 0.00m 0.12m 3.58m .03 #e2dfd6
+b 2.72m 0.00m 2.84m 3.58m .03 #e2dfd6
+
+F North Fifth house 1 5 | 3340.15 2685.00 203.0 | 39.193 -106.823 23 0 | clap #d8cca6 | -1.64m 1.64m free 2408.19 | 3.21m | cap 0 overpaint bare
+g -0.05m 3.34m 3.21m 5.83m #d8cca6 clap #e2dfd6
+w 1.14m 0.85m 2.14m 2.60m 1x2 #e2dfd6 C
+e 1.14m 2.14m 3.26m 4.51m 0 .22 #e2dfd6
+e 1.24m 2.04m 3.36m 4.41m .2 .235 #39434a glass
+e 1.24m 2.04m 3.86m 3.91m .2 .25 #e2dfd6
+b 0.00m 0.00m 0.12m 3.21m .03 #e2dfd6
+b 3.17m 0.00m 3.29m 3.21m .03 #e2dfd6
+
+F North Fifth house 1 6 | 3342.99 2672.32 15.7 | 39.193 -106.823 196 0 | clap #d8cca6 | -2.21m 2.21m free 2407.62 | 4.03m | cap 0 overpaint bare
+g -0.05m 4.47m 4.03m 6.35m #d8cca6 clap #e2dfd6
+w 0.64m 0.85m 1.57m 2.60m 1x2 #e2dfd6 C
+w 2.85m 0.85m 3.78m 2.60m 1x2 #e2dfd6 C
+e 1.71m 2.71m 4.08m 5.33m 0 .22 #e2dfd6
+e 1.81m 2.61m 4.18m 5.23m .2 .235 #39434a glass
+e 1.81m 2.61m 4.68m 4.73m .2 .25 #e2dfd6
+b 0.00m 0.00m 0.12m 4.03m .03 #e2dfd6
+b 4.30m 0.00m 4.42m 4.03m .03 #e2dfd6
+
+F West Main house 7 3 | 3686.15 3152.81 283.3 | 39.193 -106.823 103 0 | clap #d9dcda | -1.12m 1.12m free 2406.39 | 4.88m | cap 0 overpaint bare
+g -0.05m 2.28m 4.88m 7.26m #6d4845 shingle #607d90
+w 0.65m 0.85m 1.59m 2.60m 1x2 #607d90 C
+e 0.62m 1.62m 4.93m 6.18m 0 .22 #607d90
+e 0.72m 1.52m 5.03m 6.08m .2 .235 #39434a glass
+e 0.72m 1.52m 5.53m 5.58m .2 .25 #607d90
+b 0.00m 0.00m 0.12m 4.88m .03 #607d90
+b 2.11m 0.00m 2.23m 4.88m .03 #607d90
+
+F West Main house 7 4 | 3684.99 3160.11 284.5 | 39.193 -106.823 104 0 | clap #d9dcda | -3.41m 3.41m free 2406.29 | 2.92m | cap 0 overpaint bare
+g -0.05m 6.86m 2.92m 4.05m #6d4845 shingle #607d90
+w 1.20m 0.85m 2.20m 2.57m 1x2 #607d90 C
+w 4.61m 0.85m 5.61m 2.57m 1x2 #607d90 C
+b 0.00m 0.00m 0.12m 2.92m .03 #607d90
+b 6.69m 0.00m 6.81m 2.92m .03 #607d90
+
+F West Main house 7 5 | 3679.06 3165.89 297.3 | 39.193 -106.823 117 0 | clap #d9dcda | -2.47m 2.47m free 2406.39 | 5.56m | cap 0 overpaint bare
+g -0.05m 4.98m 5.56m 7.71m #6d4845 shingle #607d90
+w 0.73m 0.85m 1.73m 2.60m 1x2 #607d90 C
+w 0.73m 3.90m 1.73m 5.26m 1x2 #607d90 C
+w 3.20m 0.85m 4.20m 2.60m 1x2 #607d90 C
+w 3.20m 3.90m 4.20m 5.26m 1x2 #607d90 C
+e 1.97m 2.97m 5.61m 6.86m 0 .22 #607d90
+e 2.07m 2.87m 5.71m 6.76m .2 .235 #39434a glass
+e 2.07m 2.87m 6.21m 6.26m .2 .25 #607d90
+b 0.00m 0.00m 0.12m 5.56m .03 #607d90
+b 4.81m 0.00m 4.93m 5.56m .03 #607d90
+
+F West Main house 7 6 | 3677.72 3169.33 278.6 | 39.193 -106.823 99 0 | clap #d9dcda | -1.26m 1.26m free 2406.47 | 7.63m | cap 0 overpaint bare
+g -0.05m 2.56m 7.63m 8.74m #6d4845 shingle #607d90
+w 0.76m 0.85m 1.76m 2.60m 1x2 #607d90 C
+w 0.76m 3.90m 1.76m 5.40m 1x2 #607d90 C
+b 0.00m 0.00m 0.12m 7.63m .03 #607d90
+b 2.39m 0.00m 2.51m 7.63m .03 #607d90
+
+F West Main house 8 2 | 3498.82 3031.10 285.0 | 39.193 -106.823 105 0 | clap #dedcd6 | -2.49m 2.49m free 2409.96 | 7.27m | cap 0 overpaint bare
+g -0.05m 5.03m 7.27m 8.01m #dedcd6 clap #c9c7c0
+w 0.74m 0.85m 1.74m 2.60m 1x2 #c9c7c0 C
+w 0.74m 3.90m 1.74m 5.40m 1x2 #c9c7c0 C
+w 3.23m 0.85m 4.23m 2.60m 1x2 #c9c7c0 C
+w 3.23m 3.90m 4.23m 5.40m 1x2 #c9c7c0 C
+b 0.00m 0.00m 0.12m 7.27m .03 #c9c7c0
+b 4.86m 0.00m 4.98m 7.27m .03 #c9c7c0
+
+F West Main house 8 3 | 3498.36 3035.93 285.7 | 39.193 -106.823 106 0 | clap #dedcd6 | -1.27m 1.27m free 2409.88 | 4.50m | cap 0 overpaint bare
+w 0.77m 0.85m 1.77m 2.60m 1x2 #c9c7c0 C
+b 0.00m 0.00m 0.12m 4.50m .03 #c9c7c0
+b 2.41m 0.00m 2.53m 4.50m .03 #c9c7c0
+
+F West Main house 8 4 | 3496.69 3038.78 284.5 | 39.193 -106.823 104 0 | clap #dedcd6 | -1.78m 1.78m free 2409.96 | 3.65m | cap 0 overpaint bare
+g -0.05m 3.61m 3.65m 6.60m #dedcd6 clap #c9c7c0
+w 1.28m 0.85m 2.28m 2.60m 1x2 #c9c7c0 C
+e 1.28m 2.28m 3.70m 4.95m 0 .22 #c9c7c0
+e 1.38m 2.18m 3.80m 4.85m .2 .235 #39434a glass
+e 1.38m 2.18m 4.30m 4.35m .2 .25 #c9c7c0
+b 0.00m 0.00m 0.12m 3.65m .03 #c9c7c0
+b 3.44m 0.00m 3.56m 3.65m .03 #c9c7c0
+
+F West Main house 8 5 | 3494.40 3041.87 285.7 | 39.193 -106.823 106 0 | clap #dedcd6 | -1.92m 1.92m free 2410.11 | 6.30m | cap 0 overpaint bare
+g -0.05m 3.89m 6.30m 8.09m #dedcd6 clap #c9c7c0
+w 1.42m 0.85m 2.42m 2.60m 1x2 #c9c7c0 C
+w 1.42m 3.90m 2.42m 5.40m 1x2 #c9c7c0 C
+e 1.42m 2.42m 6.35m 7.47m 0 .22 #c9c7c0
+e 1.52m 2.32m 6.45m 7.37m .2 .235 #39434a glass
+e 1.52m 2.32m 6.88m 6.94m .2 .25 #c9c7c0
+b 0.00m 0.00m 0.12m 6.30m .03 #c9c7c0
+b 3.72m 0.00m 3.84m 6.30m .03 #c9c7c0
+
+F West Main house 8 6 | 3493.76 3047.78 284.5 | 39.193 -106.823 104 0 | clap #dedcd6 | -3.47m 3.47m free 2410.24 | 5.58m | cap 0 overpaint bare
+w 1.24m 0.85m 2.24m 2.60m 1x2 #c9c7c0 C
+w 1.24m 3.90m 2.24m 5.28m 1x2 #c9c7c0 C
+w 4.71m 0.85m 5.71m 2.60m 1x2 #c9c7c0 C
+w 4.71m 3.90m 5.71m 5.28m 1x2 #c9c7c0 C
+b 0.00m 0.00m 0.12m 5.58m .03 #c9c7c0
+b 6.82m 0.00m 6.94m 5.58m .03 #c9c7c0
+
+F East Hallam house 8 2 | 3840.46 3003.83 286.3 | 39.193 -106.823 106 0 | brick #755146 | -5.16m 5.16m free 2405.51 | 3.62m | cap 0 overpaint bare
+w 0.79m 0.85m 1.79m 2.60m 1x2 #e0d9c4 C
+w 3.37m 0.85m 4.37m 2.60m 1x2 #e0d9c4 C
+w 5.95m 0.85m 6.95m 2.60m 1x2 #e0d9c4 C
+w 8.53m 0.85m 9.53m 2.60m 1x2 #e0d9c4 C
+b 0.00m 0.00m 0.12m 3.62m .03 #e0d9c4
+b 10.20m 0.00m 10.32m 3.62m .03 #e0d9c4
+
+F East Hallam house 8 3 | 3837.72 3017.15 286.3 | 39.193 -106.823 106 0 | brick #755146 | -3.11m 3.11m free 2405.61 | 3.21m | cap 0 overpaint bare
+w 1.05m 0.85m 2.05m 2.60m 1x2 #e0d9c4 C
+w 4.16m 0.85m 5.16m 2.60m 1x2 #e0d9c4 C
+b 0.00m 0.00m 0.12m 3.21m .03 #e0d9c4
+b 6.10m 0.00m 6.22m 3.21m .03 #e0d9c4
+
+F West Main house 9 5 | 3697.72 3101.01 285.7 | 39.193 -106.823 106 0 | clap #d8cfa8 | -8.75m 8.75m free 2406.34 | 4.64m | cap 0 overpaint bare
+w 0.96m 0.85m 1.96m 2.60m 1x2 #4a5a4a C
+w 3.87m 0.85m 4.87m 2.60m 1x2 #4a5a4a C
+w 6.79m 0.85m 7.79m 2.60m 1x2 #4a5a4a C
+w 9.70m 0.85m 10.70m 2.60m 1x2 #4a5a4a C
+w 12.62m 0.85m 13.62m 2.60m 1x2 #4a5a4a C
+w 15.53m 0.85m 16.53m 2.60m 1x2 #4a5a4a C
+b 0.00m 0.00m 0.12m 4.64m .03 #4a5a4a
+b 17.37m 0.00m 17.49m 4.64m .03 #4a5a4a
+
+F West Hallam house 9 4 | 3409.98 2834.35 104.5 | 39.193 -106.823 284 0 | clap #c5bc7f | -5.55m 5.55m free 2410.14 | 4.00m | cap 0 overpaint bare
+w 0.89m 0.85m 1.89m 2.60m 1x2 #dcd8c6 C
+w 3.66m 0.85m 4.66m 2.60m 1x2 #dcd8c6 C
+w 6.44m 0.85m 7.44m 2.60m 1x2 #dcd8c6 C
+w 9.21m 0.85m 10.21m 2.60m 1x2 #dcd8c6 C
+b 0.00m 0.00m 0.12m 4.00m .03 #dcd8c6
+b 10.98m 0.00m 11.10m 4.00m .03 #dcd8c6
+
+F West Hallam house 9 5 | 3411.45 2831.67 103.3 | 39.193 -106.823 283 0 | clap #c5bc7f | -2.21m 2.21m free 2410.06 | 3.73m | cap 0 overpaint bare
+w 0.64m 0.85m 1.57m 2.60m 1x2 #dcd8c6 C
+w 2.85m 0.85m 3.78m 2.60m 1x2 #dcd8c6 C
+b 0.00m 0.00m 0.12m 3.73m .03 #dcd8c6
+b 4.30m 0.00m 4.42m 3.73m .03 #dcd8c6
+
+F West Francis house 4 3 | 3438.95 2754.77 100.4 | 39.193 -106.823 280 0 | clap #6790ab | -2.08m 2.08m free 2408.74 | 6.70m | cap 0 overpaint bare
+w 1.58m 0.85m 2.58m 2.60m 1x2 #c9d9e2 C
+w 1.58m 3.90m 2.58m 5.40m 1x2 #c9d9e2 C
+b 0.00m 0.00m 0.12m 6.70m .03 #c9d9e2
+b 4.03m 0.00m 4.15m 6.70m .03 #c9d9e2
+
+F West Francis house 4 4 | 3440.56 2750.65 108.6 | 39.193 -106.823 289 0 | clap #6790ab | -2.34m 2.34m free 2408.63 | 6.88m | cap 0 overpaint bare
+g -0.05m 4.72m 6.88m 9.39m #6790ab shingle #c9d9e2
+w 0.68m 0.85m 1.66m 2.60m 1x2 #c9d9e2 C
+w 0.68m 3.90m 1.66m 5.40m 1x2 #c9d9e2 C
+w 3.01m 0.85m 3.99m 2.60m 1x2 #c9d9e2 C
+w 3.01m 3.90m 3.99m 5.40m 1x2 #c9d9e2 C
+e 1.84m 2.84m 6.93m 8.18m 0 .22 #c9d9e2
+e 1.94m 2.74m 7.03m 8.08m .2 .235 #39434a glass
+e 1.94m 2.74m 7.53m 7.58m .2 .25 #c9d9e2
+b 0.00m 0.00m 0.12m 6.88m .03 #c9d9e2
+b 4.55m 0.00m 4.67m 6.88m .03 #c9d9e2
+
+F West Francis house 4 5 | 3441.73 2745.75 103.3 | 39.193 -106.823 283 0 | clap #6790ab | -1.90m 1.90m free 2408.48 | 4.34m | cap 0 overpaint bare
+w 1.40m 0.85m 2.40m 2.60m 1x2 #c9d9e2 C
+b 0.00m 0.00m 0.12m 4.34m .03 #c9d9e2
+b 3.68m 0.00m 3.80m 4.34m .03 #c9d9e2
+
+F East Main house 2 3 | 3891.74 3208.14 284.5 | 39.193 -106.823 104 0 | stucco #b5a790 | -4.88m 4.88m free 2407.80 | 4.09m | cap 0 overpaint bare
+g -0.05m 9.82m 4.09m 4.95m #a67084 clap #6d5249
+w 1.13m 0.85m 2.13m 2.60m 1x2 #6d5249 C
+w 4.38m 0.85m 5.38m 2.60m 1x2 #6d5249 C
+w 7.64m 0.85m 8.64m 2.60m 1x2 #6d5249 C
+b 0.00m 0.00m 0.12m 4.09m .03 #6d5249
+b 9.65m 0.00m 9.77m 4.09m .03 #6d5249
+
+F East Main house 2 4 | 3890.98 3216.42 286.3 | 39.193 -106.823 106 0 | stucco #b5a790 | -3.30m 3.30m free 2408.01 | 3.85m | cap 0 overpaint bare
+w 1.15m 0.85m 2.15m 2.60m 1x2 #6d5249 C
+w 4.45m 0.85m 5.45m 2.60m 1x2 #6d5249 C
+b 0.00m 0.00m 0.12m 3.85m .03 #6d5249
+b 6.49m 0.00m 6.61m 3.85m .03 #6d5249
+
+F East Main house 2 5 | 3886.79 3224.91 285.7 | 39.193 -106.823 106 0 | stucco #b5a790 | -4.84m 4.84m free 2407.59 | 3.89m | cap 0 overpaint bare
+g -0.05m 9.72m 3.89m 5.56m #a67084 clap #6d5249
+w 1.11m 0.85m 2.11m 2.60m 1x2 #6d5249 C
+w 4.34m 0.85m 5.34m 2.60m 1x2 #6d5249 C
+w 7.56m 0.85m 8.56m 2.60m 1x2 #6d5249 C
+e 4.34m 5.34m 3.94m 4.99m 0 .22 #6d5249
+e 4.44m 5.24m 4.04m 4.89m .2 .235 #39434a glass
+e 4.44m 5.24m 4.44m 4.49m .2 .25 #6d5249
+b 0.00m 0.00m 0.12m 3.89m .03 #6d5249
+b 9.55m 0.00m 9.67m 3.89m .03 #6d5249
+
+F South Galena house 1 5 | 4214.43 3300.52 15.7 | 39.193 -106.823 196 0 | brick #744e41 | -2.85m 2.85m free 2412.20 | 5.08m | cap 0 overpaint bare
+w 0.92m 0.85m 1.92m 2.60m 1x2 #cab58a C
+w 3.77m 0.85m 4.77m 2.60m 1x2 #cab58a C
+b 0.00m 0.00m 0.12m 5.08m .03 #cab58a
+b 5.58m 0.00m 5.70m 5.08m .03 #cab58a
+
+F South Galena house 1 6 | 4209.35 3298.11 16.3 | 39.193 -106.823 196 0 | brick #744e41 | -2.17m 2.17m free 2412.12 | 4.01m | cap 0 overpaint bare
+w 1.67m 0.85m 2.67m 2.60m 1x2 #cab58a C
+b 0.00m 0.00m 0.12m 4.01m .03 #cab58a
+b 4.22m 0.00m 4.34m 4.01m .03 #cab58a
+
+F South Galena house 1 7 | 4205.60 3294.29 18.1 | 39.193 -106.823 198 0 | brick #744e41 | -2.54m 2.54m free 2411.99 | 4.14m | cap 0 overpaint bare
+w 0.77m 0.85m 1.77m 2.60m 1x2 #cab58a C
+w 3.32m 0.85m 4.32m 2.60m 1x2 #cab58a C
+b 0.00m 0.00m 0.12m 4.14m .03 #cab58a
+b 4.97m 0.00m 5.09m 4.14m .03 #cab58a
+
+F South Galena house 1 8 | 4200.98 3305.64 196.3 | 39.193 -106.823 16 0 | brick #744e41 | -3.47m 3.47m free 2412.01 | 7.86m | cap 0 overpaint bare
+w 1.24m 0.85m 2.24m 2.60m 1x2 #cab58a C
+w 1.24m 3.90m 2.24m 5.40m 1x2 #cab58a C
+w 4.71m 0.85m 5.71m 2.60m 1x2 #cab58a C
+w 4.71m 3.90m 5.71m 5.40m 1x2 #cab58a C
+b 0.00m 0.00m 0.12m 7.86m .03 #cab58a
+b 6.83m 0.00m 6.95m 7.86m .03 #cab58a
+
+F South Galena house 1 9 | 4205.96 3307.35 204.3 | 39.193 -106.823 24 0 | brick #744e41 | -1.81m 1.81m free 2412.53 | 8.90m | cap 0 overpaint bare
+g -0.05m 3.67m 8.90m 9.65m #744e41 brick #cab58a
+w 1.31m 0.85m 2.31m 2.60m 1x2 #cab58a C
+w 1.31m 3.90m 2.31m 5.40m 1x2 #cab58a C
+b 0.00m 0.00m 0.12m 8.90m .03 #cab58a
+b 3.50m 0.00m 3.62m 8.90m .03 #cab58a
+
+F South Galena house 1 10 | 4213.02 3310.36 199.9 | 39.193 -106.823 20 0 | brick #744e41 | -2.06m 2.06m free 2412.17 | 3.96m | cap 0 overpaint bare
+w 1.56m 0.85m 2.56m 2.60m 1x2 #cab58a C
+b 0.00m 0.00m 0.12m 3.96m .03 #cab58a
+b 3.99m 0.00m 4.11m 3.96m .03 #cab58a
+
+F West Smuggler house 7 3 | 3564.36 2691.17 105.0 | 39.193 -106.823 285 0 | clap #dedcd6 | -6.59m 6.59m free 2405.54 | 3.51m | cap 0 overpaint bare
+w 0.82m 0.85m 1.82m 2.60m 1x2 #e2dfd6 C
+w 3.45m 0.85m 4.45m 2.60m 1x2 #e2dfd6 C
+w 6.09m 0.85m 7.09m 2.60m 1x2 #e2dfd6 C
+w 8.72m 0.85m 9.72m 2.60m 1x2 #e2dfd6 C
+w 11.36m 0.85m 12.36m 2.60m 1x2 #e2dfd6 C
+b 0.00m 0.00m 0.12m 3.51m .03 #e2dfd6
+b 13.05m 0.00m 13.17m 3.51m .03 #e2dfd6
+
+F West Smuggler house 7 4 | 3568.38 2677.59 106.8 | 39.193 -106.823 287 0 | clap #dedcd6 | -1.95m 1.95m free 2405.30 | 3.56m | cap 0 overpaint bare
+g -0.05m 3.94m 3.56m 5.03m #dedcd6 clap #e2dfd6
+w 1.45m 0.85m 2.45m 2.60m 1x2 #e2dfd6 C
+b 0.00m 0.00m 0.12m 3.56m .03 #e2dfd6
+b 3.77m 0.00m 3.89m 3.56m .03 #e2dfd6
+
+F West Main house 10 4 | 3561.62 3065.23 106.8 | 39.193 -106.823 287 0 | log #877255 | -1.71m 1.71m free 2406.37 | 3.60m | cap 0 overpaint bare
+w 1.21m 0.85m 2.21m 2.60m 1x2 #594b3a C
+b 0.00m 0.00m 0.12m 3.60m .03 #594b3a
+b 3.30m 0.00m 3.42m 3.60m .03 #594b3a
+
+F West Main house 10 5 | 3566.11 3056.99 107.5 | 39.193 -106.823 288 0 | log #877255 | -2.76m 2.76m free 2406.39 | 3.33m | cap 0 overpaint bare
+w 0.88m 0.85m 1.88m 2.60m 1x2 #594b3a C
+w 3.64m 0.85m 4.64m 2.60m 1x2 #594b3a C
+b 0.00m 0.00m 0.12m 3.33m .03 #594b3a
+b 5.40m 0.00m 5.52m 3.33m .03 #594b3a
 
 
 % National Register houses (register.py)

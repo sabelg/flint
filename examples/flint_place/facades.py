@@ -197,6 +197,15 @@ for f in sorted(out, key=lambda f: -f.w):
     elif len(PT) > 255: miss_ += 1; continue
     else: at_ = len(PT); PT.append(e_)
     V['q'][m_, 0] = 64 | st_; V['q'][m_, 1] = at_; own_n += 1
+if os.path.exists(f'{P}/register_outlines.json'):  # every wall inside the outline of a house of the City's register, not only those beside its front; small boxes are chimneys and stay
+    import shapely
+    for name_, L_ in json.load(open(f'{P}/register_outlines.json')).items():
+        f = next((f for f in out if f.name == name_ + ' 1'), None); at_ = None if f is None else next((i for i, q in enumerate(PT) if i >= PN and np.abs(np.array([int(q[0][k:k + 2], 16) - (f.col >> (16 - (k - 1) * 4) & 255) for k in (1, 3, 5)])).sum() < 14), None)
+        if at_ is None or f.mat not in KD_: continue
+        g_ = shapely.union_all([shapely.Polygon(np.array(r).reshape(-1, 2)) for r in L_]).buffer(.7); b_ = g_.bounds; j_ = np.nonzero(up_ & (pos[:, 0] > b_[0]) & (pos[:, 0] < b_[2]) & (pos[:, 2] > b_[1]) & (pos[:, 2] < b_[3]) & ((V['q'][:, 0] < 64) | (V['q'][:, 1] < PN)))[0]; j_ = j_[shapely.contains_xy(g_, pos[j_, 0], pos[j_, 2])]
+        for k_, s_ in {(int(a), int(b)) for a, b in V['q'][j_][:, :2]}:
+            m_ = j_[(V['q'][j_, 0] == k_) & (V['q'][j_, 1] == s_)]
+            if len(m_) > 16: V['q'][m_, 0] = 64 | KD_[f.mat]; V['q'][m_, 1] = at_; own_n += 1
 print('houses that wear the colour of their front', own_n, 'coats', len(PT), 'no room for', miss_)
 changed = [k for k, v in work.items() if not (len(v) == 1 and len(v[0]) == 3 and np.allclose(v[0], ctr[k]))]
 idx = ii.reshape(-1, 3).copy()
