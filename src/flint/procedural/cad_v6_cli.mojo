@@ -171,6 +171,10 @@ from flint.render.mojo_vulkan_exec import (
     run_vulkan_graphics_spv_and_verify,
     verify_spirv_module_on_vulkan,
 )
+from flint.render.threert_hybrid_bridge import (
+    format_threert_bench_json,
+    run_threert_hybrid_benchmark,
+)
 from flint.procedural.cad_dsl_gpu import lint_part, preset_steel_flange
 from flint.procedural.cad_nurbs_gpu import (
     ROLLING_BALL_OUT_STRIDE,
@@ -2967,8 +2971,84 @@ def _cmd_mojo_wgsl(extra_arg: String = "") -> String:
     )
 
 
+def _cmd_threert_hybrid(extra_arg: String = "") -> String:
+    """Run ThreeRT-parity Flat Scene-Packet Bridge, CIELAB dE76 & Hybrid RT vs Raster benchmark."""
+    var scene_name = String("porcelain_gallery")
+    var merge_by_mat = False
+    var ray_scale = String("full")
+    var sampling = String("sobol")
+    var verify_vk = False
+
+    var toks = _split_ws_tokens(extra_arg)
+    var ti = 0
+    while ti < len(toks):
+        var tok = toks[ti]
+        if tok == "--merged":
+            merge_by_mat = True
+            ti += 1
+        elif tok == "--verify-vulkan":
+            verify_vk = True
+            ti += 1
+        elif tok == "--ray-scale" and ti + 1 < len(toks):
+            ray_scale = toks[ti + 1]
+            ti += 2
+        elif tok == "--sampling" and ti + 1 < len(toks):
+            sampling = toks[ti + 1]
+            ti += 2
+        else:
+            scene_name = tok
+            ti += 1
+
+    if scene_name == "all":
+        var scenes = List[String]()
+        scenes.append("porcelain_gallery")
+        scenes.append("solar_orrery")
+        scenes.append("neon_circuit")
+        scenes.append("kaleido_orbs")
+        var items = String("[")
+        var all_ok = True
+        for si in range(len(scenes)):
+            if si > 0:
+                items += ", "
+            var do_merge = merge_by_mat or (scenes[si] == "kaleido_orbs")
+            var rep = run_threert_hybrid_benchmark(
+                scenes[si], 32, 24, do_merge, ray_scale, sampling, verify_vk and (si == 0)
+            )
+            if not rep.ok:
+                all_ok = False
+            items += format_threert_bench_json(rep)
+        items += "]"
+        var errs = 0 if all_ok else 1
+        return (
+            '{"command": "threert-hybrid", "mode": "all", "scenes": '
+            + items
+            + ', "count": 4, "errors": '
+            + String(errs)
+            + ', "ok": '
+            + _json_bool(all_ok)
+            + "}"
+        )
+
+    var rep = run_threert_hybrid_benchmark(
+        scene_name, 32, 24, merge_by_mat, ray_scale, sampling, verify_vk
+    )
+    var errs = 0 if rep.ok else 1
+    var body = format_threert_bench_json(rep)
+    # Inject command & errors wrapper cleanly by stripping outer braces of body
+    var inner = body
+    if body.byte_length() >= 2 and body[byte=0] == "{" and body[byte=body.byte_length() - 1] == "}":
+        inner = String(body[byte=1 : body.byte_length() - 1])
+    return (
+        '{"command": "threert-hybrid", '
+        + inner
+        + ', "errors": '
+        + String(errs)
+        + "}"
+    )
+
+
 def cad_v6_supported_commands() -> List[String]:
-    """Return the canonical list of 36 supported Flint v6 CAD CLI subcommands."""
+    """Return the canonical list of 37 supported Flint v6 CAD CLI subcommands."""
     var cmds = List[String]()
     cmds.append("info")
     cmds.append("gcs-demo")
@@ -3006,6 +3086,7 @@ def cad_v6_supported_commands() -> List[String]:
     cmds.append("map-pmtiles-demo")
     cmds.append("map-frame-plan")
     cmds.append("mojo-wgsl")
+    cmds.append("threert-hybrid")
     return cmds^
 
 
@@ -3083,6 +3164,8 @@ def run_cad_v6_command(cmd: String, extra_arg: String = "") raises -> String:
         return _cmd_map_frame_plan()
     if cmd == "mojo-wgsl":
         return _cmd_mojo_wgsl(extra_arg)
+    if cmd == "threert-hybrid":
+        return _cmd_threert_hybrid(extra_arg)
     return (
         '{"command": '
         + json_quote(cmd)
@@ -3097,7 +3180,7 @@ def run_cad_v6_cli(args: List[String]) raises -> Int:
     if len(args) > 1:
         cmd = args[1]
     if len(args) > 2:
-        if cmd == "mojo-wgsl":
+        if cmd == "mojo-wgsl" or cmd == "threert-hybrid":
             var joined = args[2]
             for ai in range(3, len(args)):
                 joined += " " + args[ai]

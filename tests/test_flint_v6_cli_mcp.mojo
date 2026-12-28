@@ -37,7 +37,7 @@ def _assert_cmd_ok(cmd: String, json_out: String) raises:
 
 def test_cad_v6_cli_all_subcommands() raises:
     var cmds = cad_v6_supported_commands()
-    assert_equal(len(cmds), 36)
+    assert_equal(len(cmds), 37)
 
     # 1. info (all 14 v6 CAD modules)
     var info_json = run_cad_v6_command("info")
@@ -371,7 +371,29 @@ def test_cad_v6_cli_all_subcommands() raises:
     assert_true('"ssa_multi_inlined":' in mw_vk_ssa_json)
     assert_true('"ssa_uniformity_ok": true' in mw_vk_ssa_json)
 
-    # 37. Unknown command fails cleanly
+    # 37. threert-hybrid (ThreeRT-parity Flat Scene-Packet Bridge + CIELAB dE76 + Hybrid RT vs Raster + NVIDIA GB10 Vulkan)
+    var trt_json = run_cad_v6_command(
+        "threert-hybrid", "kaleido_orbs --merged --ray-scale full --sampling sobol --verify-vulkan"
+    )
+    _assert_cmd_ok("threert-hybrid", trt_json)
+    assert_true('"scene_name": "kaleido_orbs"' in trt_json)
+    assert_true('"merged": true' in trt_json)
+    assert_true('"draw_groups_before": 19' in trt_json)
+    assert_true('"draw_groups_after": 5' in trt_json)
+    assert_true('"wgsl_ok": true' in trt_json)
+    assert_true('"spirv_valid": true' in trt_json)
+    assert_true('"vk_verified": true' in trt_json)
+    assert_true('"vk_parity_ok": true' in trt_json)
+
+    var trt_all_json = run_cad_v6_command("threert-hybrid", "all")
+    _assert_cmd_ok("threert-hybrid all", trt_all_json)
+    assert_true('"count": 4' in trt_all_json)
+    assert_true('"porcelain_gallery"' in trt_all_json)
+    assert_true('"solar_orrery"' in trt_all_json)
+    assert_true('"neon_circuit"' in trt_all_json)
+    assert_true('"kaleido_orbs"' in trt_all_json)
+
+    # 38. Unknown command fails cleanly
     var bad_json = run_cad_v6_command("nonexistent-subcmd")
     assert_true('"ok": false' in bad_json)
     assert_true('"errors": 1' in bad_json)
