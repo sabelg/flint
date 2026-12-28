@@ -475,26 +475,31 @@ struct SpirvModule(Movable):
 
     # Arithmetic.
 
+    @no_inline
     def binary(mut self, opcode: UInt32, type: UInt32, a: UInt32, b: UInt32) -> UInt32:
         var id = self.fresh()
         emit(self.code, opcode, type, id, a, b)
         return id
 
+    @no_inline
     def unary(mut self, opcode: UInt32, type: UInt32, a: UInt32) -> UInt32:
         var id = self.fresh()
         emit(self.code, opcode, type, id, a)
         return id
 
+    @no_inline
     def ext1(mut self, operation: UInt32, type: UInt32, a: UInt32) -> UInt32:
         var id = self.fresh()
         emit(self.code, OP_EXT_INST, type, id, self.glsl, operation, a)
         return id
 
+    @no_inline
     def ext2(mut self, operation: UInt32, type: UInt32, a: UInt32, b: UInt32) -> UInt32:
         var id = self.fresh()
         emit(self.code, OP_EXT_INST, type, id, self.glsl, operation, a, b)
         return id
 
+    @no_inline
     def ext3(mut self, operation: UInt32, type: UInt32, a: UInt32, b: UInt32, c: UInt32) -> UInt32:
         var id = self.fresh()
         emit(self.code, OP_EXT_INST, type, id, self.glsl, operation, a, b, c)
@@ -1658,26 +1663,31 @@ struct AaaSpirvModule(Movable):
         emit(self.code, OP_STORE, variable, value)
 
     # Arithmetic & Intrinsics
+    @no_inline
     def binary(mut self, opcode: UInt32, type: UInt32, a: UInt32, b: UInt32) -> UInt32:
         var id = self.fresh()
         emit(self.code, opcode, type, id, a, b)
         return id
 
+    @no_inline
     def unary(mut self, opcode: UInt32, type: UInt32, a: UInt32) -> UInt32:
         var id = self.fresh()
         emit(self.code, opcode, type, id, a)
         return id
 
+    @no_inline
     def ext1(mut self, operation: UInt32, type: UInt32, a: UInt32) -> UInt32:
         var id = self.fresh()
         emit(self.code, OP_EXT_INST, type, id, self.glsl, operation, a)
         return id
 
+    @no_inline
     def ext2(mut self, operation: UInt32, type: UInt32, a: UInt32, b: UInt32) -> UInt32:
         var id = self.fresh()
         emit(self.code, OP_EXT_INST, type, id, self.glsl, operation, a, b)
         return id
 
+    @no_inline
     def ext3(mut self, operation: UInt32, type: UInt32, a: UInt32, b: UInt32, c: UInt32) -> UInt32:
         var id = self.fresh()
         emit(self.code, OP_EXT_INST, type, id, self.glsl, operation, a, b, c)

@@ -13,6 +13,7 @@ from std.collections import List
 from std.ffi import external_call, _Global
 from std.math import isfinite, max
 from std.sys import get_defined_string, size_of
+from std.reflection import reflect
 from std.sys.info import CompilationTarget
 from flint.core.crash import elf_build_id
 from flint.core.memory import _mmap_anon, _OS_PAGE_BYTES
@@ -75,28 +76,30 @@ from flint.platform.os import (
     write_file_durable,
 )
 
-comptime FLINT_PLUGIN_API_VERSION: UInt32 = 2
-comptime FLINT_PLUGIN_API_V2_MAGIC: UInt32 = 0x32415046  # "FPA2"
+from flint.app.plugin_abi import (
+    PluginApiViewV2,
+    FLINT_PLUGIN_API_VERSION,
+    FLINT_PLUGIN_API_V2_MAGIC,
+    ApiSpawnEmptyFn,
+    ApiDespawnFn,
+    ApiIsAliveFn,
+    ApiEntityCountFn,
+    ApiRegisterCompFn,
+    ApiInsertCompFn,
+    ApiGetCompMutFn,
+    ApiGuestRowCb,
+    ApiForEach1Fn,
+    ApiUpsertResFn,
+    ApiGetResFn,
+    ApiGetCompFn,
+    ApiHasCompFn,
+    ApiRemoveCompFn,
+    ApiRegisterPodSchemaFn,
+)
+
 # Compile-time pinned Ed25519 public key for packaged/release hot-reload verification (-D FLINT_EMBEDDED_PLUGIN_PUBKEY=...) (#025).
 comptime FLINT_EMBEDDED_PLUGIN_PUBKEY = get_defined_string["FLINT_EMBEDDED_PLUGIN_PUBKEY", ""]()
 
-
-# Host C-ABI vtable function pointer types
-comptime ApiSpawnEmptyFn = def(Int) thin abi("C") -> UInt64
-comptime ApiDespawnFn = def(Int, UInt64) thin abi("C") -> Int32
-comptime ApiIsAliveFn = def(Int, UInt64) thin abi("C") -> Int32
-comptime ApiEntityCountFn = def(Int) thin abi("C") -> Int
-comptime ApiRegisterCompFn = def(Int, UInt64, Int, Int, Int) thin abi("C") -> Int
-comptime ApiInsertCompFn = def(Int, UInt64, Int, Int) thin abi("C") -> Int32
-comptime ApiGetCompMutFn = def(Int, UInt64, Int) thin abi("C") -> Int
-comptime ApiGuestRowCb = def(UInt64, Int, Float32) thin abi("C") -> None
-comptime ApiForEach1Fn = def(Int, Int, ApiGuestRowCb, Float32) thin abi("C") -> Int
-comptime ApiUpsertResFn = def(Int, UInt64, Int, Int) thin abi("C") -> Int
-comptime ApiGetResFn = def(Int, UInt64) thin abi("C") -> Int
-comptime ApiGetCompFn = def(Int, UInt64, Int) thin abi("C") -> Int
-comptime ApiHasCompFn = def(Int, UInt64, Int) thin abi("C") -> Int32
-comptime ApiRemoveCompFn = def(Int, UInt64, Int) thin abi("C") -> Int32
-comptime ApiRegisterPodSchemaFn = def(Int, Int, Int, Int) thin abi("C") -> Int
 
 def _sym_to_fn[FnT: ImplicitlyCopyable & Deinitable](sym_addr: Int) -> FnT:
     var slot = sym_addr
@@ -299,6 +302,16 @@ struct FlintPluginApiV2(Copyable, ImplicitlyCopyable, Movable):
     var register_pod_schema: ApiRegisterPodSchemaFn
 
     def __init__(out self):
+        # Guests only import the table layout. Reject a host change that would
+        # make even one guest callback read the wrong slot or signature.
+        comptime host = reflect[Self]
+        comptime guest = reflect[PluginApiViewV2]
+        comptime assert size_of[Self]() == size_of[PluginApiViewV2]()
+        comptime assert host.field_count() == guest.field_count()
+        comptime for i in range(host.field_count()):
+            comptime assert host.field_names()[i] == guest.field_names()[i]
+            comptime assert host.field_types()[i] == guest.field_types()[i]
+
         self.magic = FLINT_PLUGIN_API_V2_MAGIC
         self.version = FLINT_PLUGIN_API_VERSION
         self.struct_size = UInt64(size_of[Self]())

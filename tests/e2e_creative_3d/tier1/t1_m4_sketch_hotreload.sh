@@ -339,22 +339,31 @@ wait_for_version_marker() {
     local ver="$1"
     local deadline_s="${2:-25}"
     local marker="${SHOTS_DIR}/v${ver}.png"
-    local t_start t_now
-    t_start="$(python3 -B -c 'import time; print(time.monotonic())')"
-    while true; do
-        if ! kill -0 "$SKETCH_PID" 2>/dev/null; then
-            return 2
-        fi
-        if [[ -s "$marker" ]] && grep -q "^ver=${ver}|" "$STATE_LOG" 2>/dev/null; then
-            return 0
-        fi
-        t_now="$(python3 -B -c 'import time; print(time.monotonic())')"
-        if python3 -B -c "import sys; sys.exit(0 if ($t_now - $t_start) < $deadline_s else 1)"; then
-            sleep 0.1
-        else
-            return 1
-        fi
-    done
+    # A single monotonic poller keeps interpreter startup and scheduling
+    # overhead out of the hot path while the compiler and renderer share cores.
+    python3 -B - "$SKETCH_PID" "$deadline_s" "$marker" "$STATE_LOG" "$ver" <<'PY_WAIT'
+import os
+import sys
+import time
+
+pid, timeout, marker, log, version = sys.argv[1:]
+deadline = time.monotonic() + float(timeout)
+prefix = f"ver={version}|"
+while time.monotonic() < deadline:
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        sys.exit(2)
+    try:
+        if os.path.getsize(marker) > 0:
+            with open(log, encoding="utf-8") as state:
+                if any(line.startswith(prefix) for line in state):
+                    sys.exit(0)
+    except FileNotFoundError:
+        pass
+    time.sleep(0.01)
+sys.exit(1)
+PY_WAIT
 }
 
 test_case_hotreload_live_session() {

@@ -7,9 +7,9 @@
 | Metric | Count |
 | --- | ---: |
 | Subpackages (`src/flint/*`) | 31 |
-| Mojo Modules (`.mojo`) | 841 |
-| Documented Modules | 839 / 841 (99.8%) |
-| Public `struct` Types | 2585 |
+| Mojo Modules (`.mojo`) | 842 |
+| Documented Modules | 840 / 842 (99.8%) |
+| Public `struct` Types | 2586 |
 | Public `trait` Interfaces | 28 |
 | Public Top-Level `def` Functions | 5792 |
 | Public Struct/Trait Methods | 11919 |
@@ -21,7 +21,7 @@
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | [`flint.ai`](#package-flintai) | 11 | 100.0% | 56 | 2 | 19 | 80 | Flint v5 Gameplay AI Package (`flint.ai`). |
 | [`flint.anim`](#package-flintanim) | 43 | 100.0% | 189 | 0 | 302 | 268 | The animation runtime (package 3.3 / v4): runs an `AnimGraphDef` on a model. |
-| [`flint.app`](#package-flintapp) | 8 | 100.0% | 56 | 2 | 43 | 157 | `flint.app` — Flint v5 EngineApp, Conflict-DAG Schedule, Resources & `<300 ms` Hot-Reload Host. |
+| [`flint.app`](#package-flintapp) | 9 | 100.0% | 57 | 2 | 43 | 157 | `flint.app` — Flint v5 EngineApp, Conflict-DAG Schedule, Resources & `<300 ms` Hot-Reload Host. |
 | [`flint.assets`](#package-flintassets) | 46 | 97.8% | 150 | 1 | 388 | 288 | Flint v5 Assets Package (`flint.assets`). |
 | [`flint.audio`](#package-flintaudio) | 26 | 100.0% | 151 | 1 | 158 | 540 | `flint.audio` — Flint v5 Real-Time AudioServer, QOA Codec, Disk Streaming, Sound-Design |
 | [`flint.camera`](#package-flintcamera) | 6 | 100.0% | 14 | 0 | 7 | 22 | Flint v5 Camera Rig Package (`flint.camera`). |
@@ -354,7 +354,7 @@ Reduce synchronized baked keys and verify world-space error on the skinned rig.
 
 `flint.app` — Flint v5 EngineApp, Conflict-DAG Schedule, Resources & `<300 ms` Hot-Reload Host.
 
-**Stats:** 8 modules (100.0% documented), 56 structs, 2 traits, 43 functions, 157 comptimes.
+**Stats:** 9 modules (100.0% documented), 57 structs, 2 traits, 43 functions, 157 comptimes.
 
 ### `flint.app` ([`src/flint/app/__init__.mojo`](../src/flint/app/__init__.mojo))
 `flint.app` — Flint v5 EngineApp, Conflict-DAG Schedule, Resources & `<300 ms` Hot-Reload Host.
@@ -381,7 +381,7 @@ Standard game runtime for Flint games (`flint.app.game_runtime`).
 Flint v5 `<300 ms` Gameplay `.so` Hot-Reload Host & C-ABI Bridge (`flint.app.hot_reload`).
 - **Structs (5):** `FlintPluginApiV1`, `FlintPluginApiV2` (3m), `HotReloadTrustPolicy` (8m), `HotReloadTrustPolicyResource`, `HotReloadHost` (10m)
 - **Functions (5):** `hot_reload_library_sha256`, `sign_hot_reload_library`, `read_hot_reload_pubkey_from_toml`, `resolve_effective_plugin_pubkey`, `is_packaged_or_release_runtime`
-- **Comptimes (22):** `FLINT_PLUGIN_API_VERSION`, `FLINT_PLUGIN_API_V2_MAGIC`, `FLINT_EMBEDDED_PLUGIN_PUBKEY`, `ApiSpawnEmptyFn`, `ApiDespawnFn`, `ApiIsAliveFn`, `ApiEntityCountFn`, `ApiRegisterCompFn`, `ApiInsertCompFn`, `ApiGetCompMutFn`, `ApiGuestRowCb`, `ApiForEach1Fn`, `ApiUpsertResFn`, `ApiGetResFn`, `ApiGetCompFn`, `ApiHasCompFn`, `ApiRemoveCompFn`, `ApiRegisterPodSchemaFn`, `GuestApiVersionFn`, `GuestOnLoadFn`, `GuestOnStepFn`, `GuestOnUnloadFn`
+- **Comptimes (5):** `FLINT_EMBEDDED_PLUGIN_PUBKEY`, `GuestApiVersionFn`, `GuestOnLoadFn`, `GuestOnStepFn`, `GuestOnUnloadFn`
 
 ### `flint.app.mod_sandbox` ([`src/flint/app/mod_sandbox.mojo`](../src/flint/app/mod_sandbox.mojo))
 Capability-Gated, Fuel-Metered Sandboxed Pure-Mojo Wasm32 Mod Runtime (`flint.app.mod_sandbox`).
@@ -389,6 +389,11 @@ Capability-Gated, Fuel-Metered Sandboxed Pure-Mojo Wasm32 Mod Runtime (`flint.ap
 - **Structs (14):** `ModInstr`, `ModUiLabelCmd`, `ModEventRecord`, `ModManifest`, `ModProgram` (2m), `WasmVal` (18m), `WasmFuncType`, `WasmImport`, `WasmGlobalDef`, `WasmDataSegment`, `WasmElementSegment`, `WasmFuncBody`, `WasmModule` (1m), `ModSandboxVm` (19m)
 - **Functions (9):** `sign_flmod_manifest`, `verify_flmod_manifest`, `ed25519_public_key_from_seed`, `ed25519_sign`, `ed25519_verify`, `sign_flmod_manifest_ed25519`, `verify_flmod_manifest_ed25519`, `encode_flmod_package`, `decode_flmod_package`
 - **Comptimes (95):** `MOD_CAP_NONE`, `MOD_CAP_ECS_READ`, `MOD_CAP_EVENTS`, `MOD_CAP_ECS_WRITE`, `MOD_CAP_UI`, `MOD_CAP_LOG`, `MOD_CAP_READ_STATE`, `MOD_CAP_EMIT_EVENT`, `MOD_CAP_SPAWN_ENTITY`, `MOD_CAP_UI_OVERLAY`, `MOD_CAP_ALL`, `MOD_NUM_REGS`, `MOD_MAX_FUEL_LIMIT`, `MOD_MAX_CODE_LEN`, `MOD_MAX_CONSTS`, `MOD_MAX_EVENTS`, `MOD_MAX_SPAWNS`, `MOD_MAX_UI_COMMANDS`, `MOD_MAX_LOG_LINES`, `MOD_WASM_PAGE_BYTES`, `MOD_MAX_MEMORY_PAGES`, `MOD_MAX_TABLE_ENTRIES`, `MOD_MAX_CALL_DEPTH`, `MOD_MAX_VALUE_STACK`, `FLMOD_MAGIC`, `FLMOD_VERSION`, `OP_HALT`, `OP_LOAD_K`, `OP_ADD`, `OP_SUB`, `OP_MUL`, `OP_DIV`, `OP_LT`, `OP_JMP`, `OP_JMP_IF`, `OP_HOST_CALL`, `TRAP_NONE`, `TRAP_OUT_OF_FUEL`, `TRAP_CAPABILITY_DENIED`, `TRAP_DIV_BY_ZERO`, `TRAP_INVALID_OP`, `TRAP_BOUNDS`, `TRAP_MEMORY_OOB`, `TRAP_STACK_OVERFLOW`, `TRAP_UNREACHABLE`, `TRAP_INVALID_MODULE`, `TRAP_SIGNATURE_INVALID`, `TRAP_INT_OVERFLOW`, `HOST_FN_GET_TIME`, `HOST_FN_EMIT_EVENT`, `HOST_FN_SPAWN_PREFAB`, `WASM_HOST_UNKNOWN`, `WASM_HOST_GET_TIME`, `WASM_HOST_ECS_ENTITY_COUNT`, `WASM_HOST_ECS_ENTITY_HANDLE`, `WASM_HOST_ECS_READ_F32`, `WASM_HOST_ECS_WRITE_F32`, `WASM_HOST_ECS_READ_I32`, `WASM_HOST_ECS_WRITE_I32`, `WASM_HOST_ECS_SPAWN`, `WASM_HOST_EMIT_EVENT`, `WASM_HOST_UI_DRAW_LABEL`, `WASM_HOST_LOG`, `WASM_HOST_ECS_DESPAWN`, `WASM_HOST_WASI_FD_WRITE`, `WASM_HOST_WASI_CLOCK_TIME_GET`, `WASM_HOST_WASI_RANDOM_GET`, `WASM_HOST_WASI_PROC_EXIT`, `WASM_VAL_I32`, `WASM_VAL_I64`, `WASM_VAL_F32`, `WASM_VAL_F64`, `WASM_VAL_V128`, `WASM_TYPE_V128`, `WASM_VAL_FUNCREF`, `WASM_VAL_EXTERNREF`, `WASM_BLOCK_VOID`, `WASM_ELEM_FUNCREF`, `WASM_ELEM_MODE_ACTIVE`, `WASM_ELEM_MODE_PASSIVE`, `WASM_ELEM_MODE_DECLARATIVE`, `WASM_SEC_CUSTOM`, `WASM_SEC_TYPE`, `WASM_SEC_IMPORT`, `WASM_SEC_FUNCTION`, `WASM_SEC_TABLE`, `WASM_SEC_MEMORY`, `WASM_SEC_GLOBAL`, `WASM_SEC_EXPORT`, `WASM_SEC_START`, `WASM_SEC_ELEMENT`, `WASM_SEC_CODE`, `WASM_SEC_DATA`, `WASM_SEC_DATACOUNT`, `MOD_MAX_HOST_SLOTS`
+
+### `flint.app.plugin_abi` ([`src/flint/app/plugin_abi.mojo`](../src/flint/app/plugin_abi.mojo))
+Guest-side C ABI table without host, platform or ECS dependencies.
+- **Structs (1):** `PluginApiViewV2`
+- **Comptimes (17):** `FLINT_PLUGIN_API_VERSION`, `FLINT_PLUGIN_API_V2_MAGIC`, `ApiSpawnEmptyFn`, `ApiDespawnFn`, `ApiIsAliveFn`, `ApiEntityCountFn`, `ApiRegisterCompFn`, `ApiInsertCompFn`, `ApiGetCompMutFn`, `ApiGuestRowCb`, `ApiForEach1Fn`, `ApiUpsertResFn`, `ApiGetResFn`, `ApiGetCompFn`, `ApiHasCompFn`, `ApiRemoveCompFn`, `ApiRegisterPodSchemaFn`
 
 ### `flint.app.settings` ([`src/flint/app/settings.mojo`](../src/flint/app/settings.mojo))
 Player settings for Flint games (`flint.app.settings`).

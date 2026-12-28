@@ -282,6 +282,13 @@ for test_file in "${TESTS[@]}"; do
         fi
         timeout -k 5 "$t_sec" "$out_bin"
         rc=$?
+    elif [[ -d "$SCRIPT_DIR/common/probes/$(basename "$test_file" .sh)" ]]; then
+        # Compile static Mojo fixtures just like standalone Mojo tests. Keep
+        # runtime-generated guests, packaging and all assertions on the clock.
+        probe_dir="$RUN_TMP/bin/${test_file##*/}"
+        build_studio_probes "$test_file" "$probe_dir" &&
+            timeout -k 5 "$t_sec" "$test_file" --probe-dir "$probe_dir"
+        rc=$?
     elif [[ "$rel_path" == tier1/t1_m3_shipping_vfs.sh ]]; then
         # Like a .mojo test, compile the fresh game before timing its execution.
         # Keep the build bounded and fail the scenario if preparation fails.

@@ -36,7 +36,7 @@ def check(api, page, fixture):
         p.mount=args=>{window.read=args.read;window.groups=args.scene;window.input=args.control;window.project=args.project;
           const ui=mount(args),update=ui.update;ui.update=t=>{if(window.drive)drive();
             if(args.read(312)===28)window.trunkImpulse=args.read(313);return update(t)};return ui}},get(){return this.presentation}});
-      window.waitFor=async f=>{let stop=performance.now()+25000;while(!f()){
+      window.waitFor=async (f,stop=performance.now()+25000)=>{while(!f()){
         if(performance.now()>stop || /stopped|Reload/.test(document.querySelector('#error')?.textContent||''))
           throw Error((document.querySelector('#error')?.textContent||'timeout')+' '+f+' '+document.querySelector('.model-status')?.textContent);
         await new Promise(r=>setTimeout(r,25))}};
@@ -81,10 +81,18 @@ def check(api, page, fixture):
     choose(ROOT / "examples/sketches/maroon_glade/maroon.glb")
     assert run("flintViewer.find('Imported model 1')===-1 && document.querySelector('select').options.length===7")
     run("document.querySelector('.use').click();waitFor(()=>read(311)===1)")
-    run("""window.walkTo=async (x,z)=>{
-        window.drive=()=>{const dx=x-read(0),dz=z-read(2),d=Math.max(.25,Math.hypot(dx,dz));input(0,dx/d);input(1,dz/d)};
-        await waitFor(()=>Math.hypot(x-read(0),z-read(2))<.06);window.drive=null;input(0,0);input(1,0);
-      };walkTo(9.9,0)""")
+    # Keep the controller running across two CDP calls. The whole walk shares
+    # one 25s simulation deadline, and each call still has its 20s transport limit.
+    run("""window.walkDeadline=performance.now()+25000;
+      window.remaining=()=>Math.hypot(9.9-read(0),read(2));
+      window.drive=()=>{
+        const d=Math.max(.25,remaining());
+        input(0,(9.9-read(0))/d);input(1,-read(2)/d);
+      };
+      waitFor(()=>remaining()<5,walkDeadline)""")
+    run("""waitFor(()=>remaining()<.06,walkDeadline).finally(()=>{
+        window.drive=null;input(0,0);input(1,0);
+      })""")
     run("input(0,0);input(1,1);waitFor(()=>read(2)>=2.5).then(()=>input(1,0))")
     run("document.querySelector('.use').click();waitFor(()=>window.trunkImpulse>0)")
     run("const sel=document.querySelector('select');sel.value='Maroon_Walk';sel.dispatchEvent(new Event('change'))")
