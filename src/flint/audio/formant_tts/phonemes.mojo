@@ -403,7 +403,7 @@ def build_locus_table() -> List[Locus]:
 
 
 def phoneme_of_codepoint(c: Int) -> Int:
-    """misaki symbol -> PH_* (-1 if not a phoneme). Merging (ɹ nuclei, EL / EN, LX) is done by the
+    """`misaki` symbol -> PH_* (-1 if not a phoneme). Merging (ɹ nuclei, EL / EN, LX) is done by the
     rule engine afterwards."""
     if c == 0x69:  # i
         return PH_I

@@ -30,8 +30,8 @@ def _ms_attn_kernel(q: FP, k: FP, v: FP, o: FP, heads: Int32, hd: Int32, qstride
                     row0: Int32, left: Int32, right: Int32, valid: Int32, scale: Float32):
     """Block (r, h): query row i = row0 + r attends keys [lo, hi): lo = i - left + 1 (0 when
     left <= 0), hi = min(valid, i + max(right, 1)) (valid when right < 0)."""
-    var sc = stack_allocation[MS_MAXK, Float32, address_space=AddressSpace.SHARED]()
-    var red = stack_allocation[MS_THREADS, Float32, address_space=AddressSpace.SHARED]()
+    var sc = stack_allocation[MS_MAXK, Float32, address_space=AddressSpace.shared]()
+    var red = stack_allocation[MS_THREADS, Float32, address_space=AddressSpace.shared]()
     var t = Int(thread_idx.x)
     var H = Int(heads)
     var r = Int(block_idx.x) // H

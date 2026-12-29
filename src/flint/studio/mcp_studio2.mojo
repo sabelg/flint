@@ -2436,11 +2436,11 @@ def _post_loopback_ide_open(
     if rest.startswith("http://"):
         var stripped = String(rest[byte=7:])
         rest = stripped^
-    var slash = rest.find("/")
+    var slash = rest.find("/").or_else(-1)
     if slash >= 0:
         var hostport = String(rest[byte=0:slash])
         rest = hostport^
-    var colon = rest.find(":")
+    var colon = rest.find(":").or_else(-1)
     if colon <= 0:
         return False
     var host = String(rest[byte=0:colon])
@@ -2504,7 +2504,7 @@ def _post_loopback_ide_open(
             for ri in range(rn):
                 resp_trim.append(resp_buf[ri])
             var head = String(unsafe_from_utf8=resp_trim)
-            ok = head.find(" 200 ") >= 0
+            ok = head.find(" 200 ").or_else(-1) >= 0
     _ = external_call["close", Int32](sock)
     return ok
 

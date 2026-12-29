@@ -80,7 +80,7 @@ struct DiffSide(Copyable, Movable):
         var lines = List[String]()
         if text.byte_length() == 0:
             return DiffSide(lines^, True)
-        var first_lf = text.find("\n")
+        var first_lf = text.find("\n").or_else(-1)
         var crlf = first_lf > 0 and text.as_bytes()[first_lf - 1] == 13
         for raw in text.split("\n"):
             if crlf:
@@ -408,8 +408,8 @@ def parse_unified_diff(patch_text: String) -> List[DiffRow]:
         var l = String(String(raw).rstrip("\r"))
         if l.startswith("@@ "):
             cur_hunk += 1
-            var dash = l.find("-")
-            var plus = l.find("+")
+            var dash = l.find("-").or_else(-1)
+            var plus = l.find("+").or_else(-1)
             if dash >= 0:
                 old_ln = max(0, _parse_int_prefix(String(l[byte=dash + 1 : l.byte_length()])) - 1)
             if plus >= 0:

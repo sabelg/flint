@@ -345,35 +345,135 @@ def run_all(mut ctx: TestContext) raises:
     ctx.start_suite("T1_M2_GpuLoop")
     var ren = FlintAaaVulkanRenderer(width=160, height=120)
 
-    try: test_f13_swapchain_fifo_mode_defined(ctx); ctx.record_pass("test_f13_swapchain_fifo_mode_defined") except e: ctx.record_fail("test_f13_swapchain_fifo_mode_defined", String(e))
-    try: test_f13_swapchain_dimensions_preservation(ctx, ren); ctx.record_pass("test_f13_swapchain_dimensions_preservation") except e: ctx.record_fail("test_f13_swapchain_dimensions_preservation", String(e))
-    try: test_f13_swapchain_surface_formats(ctx, ren); ctx.record_pass("test_f13_swapchain_surface_formats") except e: ctx.record_fail("test_f13_swapchain_surface_formats", String(e))
-    try: test_f13_swapchain_acquire_semaphore_indexing(ctx, ren); ctx.record_pass("test_f13_swapchain_acquire_semaphore_indexing") except e: ctx.record_fail("test_f13_swapchain_acquire_semaphore_indexing", String(e))
-    try: test_f13_swapchain_headless_fallback(ctx, ren); ctx.record_pass("test_f13_swapchain_headless_fallback") except e: ctx.record_fail("test_f13_swapchain_headless_fallback", String(e))
+    try:
+        test_f13_swapchain_fifo_mode_defined(ctx)
+        ctx.record_pass("test_f13_swapchain_fifo_mode_defined")
+    except e:
+        ctx.record_fail("test_f13_swapchain_fifo_mode_defined", String(e))
+    try:
+        test_f13_swapchain_dimensions_preservation(ctx, ren)
+        ctx.record_pass("test_f13_swapchain_dimensions_preservation")
+    except e:
+        ctx.record_fail("test_f13_swapchain_dimensions_preservation", String(e))
+    try:
+        test_f13_swapchain_surface_formats(ctx, ren)
+        ctx.record_pass("test_f13_swapchain_surface_formats")
+    except e:
+        ctx.record_fail("test_f13_swapchain_surface_formats", String(e))
+    try:
+        test_f13_swapchain_acquire_semaphore_indexing(ctx, ren)
+        ctx.record_pass("test_f13_swapchain_acquire_semaphore_indexing")
+    except e:
+        ctx.record_fail("test_f13_swapchain_acquire_semaphore_indexing", String(e))
+    try:
+        test_f13_swapchain_headless_fallback(ctx, ren)
+        ctx.record_pass("test_f13_swapchain_headless_fallback")
+    except e:
+        ctx.record_fail("test_f13_swapchain_headless_fallback", String(e))
 
-    try: test_f14_ring_buffer_slots_count(ctx, ren); ctx.record_pass("test_f14_ring_buffer_slots_count") except e: ctx.record_fail("test_f14_ring_buffer_slots_count", String(e))
-    try: test_f14_frame_index_increment(ctx, ren); ctx.record_pass("test_f14_frame_index_increment") except e: ctx.record_fail("test_f14_frame_index_increment", String(e))
-    try: test_f14_ping_pong_history_alternation(ctx, ren); ctx.record_pass("test_f14_ping_pong_history_alternation") except e: ctx.record_fail("test_f14_ping_pong_history_alternation", String(e))
-    try: test_f14_ring_globals_offset(ctx, ren); ctx.record_pass("test_f14_ring_globals_offset") except e: ctx.record_fail("test_f14_ring_globals_offset", String(e))
-    try: test_f14_fence_wait_synchronization(ctx, ren); ctx.record_pass("test_f14_fence_wait_synchronization") except e: ctx.record_fail("test_f14_fence_wait_synchronization", String(e))
+    try:
+        test_f14_ring_buffer_slots_count(ctx, ren)
+        ctx.record_pass("test_f14_ring_buffer_slots_count")
+    except e:
+        ctx.record_fail("test_f14_ring_buffer_slots_count", String(e))
+    try:
+        test_f14_frame_index_increment(ctx, ren)
+        ctx.record_pass("test_f14_frame_index_increment")
+    except e:
+        ctx.record_fail("test_f14_frame_index_increment", String(e))
+    try:
+        test_f14_ping_pong_history_alternation(ctx, ren)
+        ctx.record_pass("test_f14_ping_pong_history_alternation")
+    except e:
+        ctx.record_fail("test_f14_ping_pong_history_alternation", String(e))
+    try:
+        test_f14_ring_globals_offset(ctx, ren)
+        ctx.record_pass("test_f14_ring_globals_offset")
+    except e:
+        ctx.record_fail("test_f14_ring_globals_offset", String(e))
+    try:
+        test_f14_fence_wait_synchronization(ctx, ren)
+        ctx.record_pass("test_f14_fence_wait_synchronization")
+    except e:
+        ctx.record_fail("test_f14_fence_wait_synchronization", String(e))
 
-    try: test_f15_sdf_font_measure_text(ctx); ctx.record_pass("test_f15_sdf_font_measure_text") except e: ctx.record_fail("test_f15_sdf_font_measure_text", String(e))
-    try: test_f15_widget_tree_navigation(ctx); ctx.record_pass("test_f15_widget_tree_navigation") except e: ctx.record_fail("test_f15_widget_tree_navigation", String(e))
-    try: test_f15_widget_bounding_box_hit(ctx); ctx.record_pass("test_f15_widget_bounding_box_hit") except e: ctx.record_fail("test_f15_widget_bounding_box_hit", String(e))
-    try: test_f15_widget_activation(ctx); ctx.record_pass("test_f15_widget_activation") except e: ctx.record_fail("test_f15_widget_activation", String(e))
-    try: test_f15_ui_draw_list_tile_binning(ctx); ctx.record_pass("test_f15_ui_draw_list_tile_binning") except e: ctx.record_fail("test_f15_ui_draw_list_tile_binning", String(e))
+    try:
+        test_f15_sdf_font_measure_text(ctx)
+        ctx.record_pass("test_f15_sdf_font_measure_text")
+    except e:
+        ctx.record_fail("test_f15_sdf_font_measure_text", String(e))
+    try:
+        test_f15_widget_tree_navigation(ctx)
+        ctx.record_pass("test_f15_widget_tree_navigation")
+    except e:
+        ctx.record_fail("test_f15_widget_tree_navigation", String(e))
+    try:
+        test_f15_widget_bounding_box_hit(ctx)
+        ctx.record_pass("test_f15_widget_bounding_box_hit")
+    except e:
+        ctx.record_fail("test_f15_widget_bounding_box_hit", String(e))
+    try:
+        test_f15_widget_activation(ctx)
+        ctx.record_pass("test_f15_widget_activation")
+    except e:
+        ctx.record_fail("test_f15_widget_activation", String(e))
+    try:
+        test_f15_ui_draw_list_tile_binning(ctx)
+        ctx.record_pass("test_f15_ui_draw_list_tile_binning")
+    except e:
+        ctx.record_fail("test_f15_ui_draw_list_tile_binning", String(e))
 
-    try: test_f16_acmr_reduction_forsyth(ctx); ctx.record_pass("test_f16_acmr_reduction_forsyth") except e: ctx.record_fail("test_f16_acmr_reduction_forsyth", String(e))
-    try: test_f16_acmr_calculation_accuracy(ctx); ctx.record_pass("test_f16_acmr_calculation_accuracy") except e: ctx.record_fail("test_f16_acmr_calculation_accuracy", String(e))
-    try: test_f16_draw_indexed_indirect_stride(ctx, ren); ctx.record_pass("test_f16_draw_indexed_indirect_stride") except e: ctx.record_fail("test_f16_draw_indexed_indirect_stride", String(e))
-    try: test_f16_backface_cull_mode(ctx); ctx.record_pass("test_f16_backface_cull_mode") except e: ctx.record_fail("test_f16_backface_cull_mode", String(e))
-    try: test_f16_meshlet_indices_preservation(ctx); ctx.record_pass("test_f16_meshlet_indices_preservation") except e: ctx.record_fail("test_f16_meshlet_indices_preservation", String(e))
+    try:
+        test_f16_acmr_reduction_forsyth(ctx)
+        ctx.record_pass("test_f16_acmr_reduction_forsyth")
+    except e:
+        ctx.record_fail("test_f16_acmr_reduction_forsyth", String(e))
+    try:
+        test_f16_acmr_calculation_accuracy(ctx)
+        ctx.record_pass("test_f16_acmr_calculation_accuracy")
+    except e:
+        ctx.record_fail("test_f16_acmr_calculation_accuracy", String(e))
+    try:
+        test_f16_draw_indexed_indirect_stride(ctx, ren)
+        ctx.record_pass("test_f16_draw_indexed_indirect_stride")
+    except e:
+        ctx.record_fail("test_f16_draw_indexed_indirect_stride", String(e))
+    try:
+        test_f16_backface_cull_mode(ctx)
+        ctx.record_pass("test_f16_backface_cull_mode")
+    except e:
+        ctx.record_fail("test_f16_backface_cull_mode", String(e))
+    try:
+        test_f16_meshlet_indices_preservation(ctx)
+        ctx.record_pass("test_f16_meshlet_indices_preservation")
+    except e:
+        ctx.record_fail("test_f16_meshlet_indices_preservation", String(e))
 
-    try: test_f17_spirv_module_structure(ctx); ctx.record_pass("test_f17_spirv_module_structure") except e: ctx.record_fail("test_f17_spirv_module_structure", String(e))
-    try: test_f17_spirv_arithmetic_emission(ctx); ctx.record_pass("test_f17_spirv_arithmetic_emission") except e: ctx.record_fail("test_f17_spirv_arithmetic_emission", String(e))
-    try: test_f17_spirv_control_flow(ctx); ctx.record_pass("test_f17_spirv_control_flow") except e: ctx.record_fail("test_f17_spirv_control_flow", String(e))
-    try: test_f17_spirv_barrier_emission(ctx); ctx.record_pass("test_f17_spirv_barrier_emission") except e: ctx.record_fail("test_f17_spirv_barrier_emission", String(e))
-    try: test_f17_spirv_validator_verification(ctx); ctx.record_pass("test_f17_spirv_validator_verification") except e: ctx.record_fail("test_f17_spirv_validator_verification", String(e))
+    try:
+        test_f17_spirv_module_structure(ctx)
+        ctx.record_pass("test_f17_spirv_module_structure")
+    except e:
+        ctx.record_fail("test_f17_spirv_module_structure", String(e))
+    try:
+        test_f17_spirv_arithmetic_emission(ctx)
+        ctx.record_pass("test_f17_spirv_arithmetic_emission")
+    except e:
+        ctx.record_fail("test_f17_spirv_arithmetic_emission", String(e))
+    try:
+        test_f17_spirv_control_flow(ctx)
+        ctx.record_pass("test_f17_spirv_control_flow")
+    except e:
+        ctx.record_fail("test_f17_spirv_control_flow", String(e))
+    try:
+        test_f17_spirv_barrier_emission(ctx)
+        ctx.record_pass("test_f17_spirv_barrier_emission")
+    except e:
+        ctx.record_fail("test_f17_spirv_barrier_emission", String(e))
+    try:
+        test_f17_spirv_validator_verification(ctx)
+        ctx.record_pass("test_f17_spirv_validator_verification")
+    except e:
+        ctx.record_fail("test_f17_spirv_validator_verification", String(e))
 
     ren.shutdown()
 

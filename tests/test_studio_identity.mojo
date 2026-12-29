@@ -59,19 +59,19 @@ def test_mcp_editor_id_targets_the_right_entity() raises:
         + String(ida) + ',"position":[4,0,0]}}}',
         studio, assets, pool,
     )
-    assert_true(r.find('"isError":true') < 0, "set_transform by editor_id must succeed: " + r)
+    assert_true(r.find('"isError":true').or_else(-1) < 0, "set_transform by editor_id must succeed: " + r)
     studio._sync_ecs_and_physics()
     assert_true(abs(studio.entities[a].translation.x - 4.0) < 1.0e-4, "editor_id addressed the entity")
     var bad = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"entity.set_transform","arguments":{"editor_id":987654,"position":[1,0,0]}}}',
         studio, assets, pool,
     )
-    assert_true(bad.find("unknown editor_id") >= 0, "unknown editor_id is refused, not guessed: " + bad)
+    assert_true(bad.find("unknown editor_id").or_else(-1) >= 0, "unknown editor_id is refused, not guessed: " + bad)
     var q = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"ecs.query_entities","arguments":{"name_contains":"Target"}}}',
         studio, assets, pool,
     )
-    assert_true(q.find("editor_id") >= 0, "query results carry editor_id")
+    assert_true(q.find("editor_id").or_else(-1) >= 0, "query results carry editor_id")
 
 
 def main() raises:

@@ -483,7 +483,7 @@ struct SimdColumn[dtype: DType](Movable):
     def load8(self, idx: Int) -> SIMD[Self.dtype, 8]:
         if idx < 0 or idx + 8 > self.capacity:
             return SIMD[Self.dtype, 8](0)
-        return Pointer[Scalar[Self.dtype], ImmutAnyOrigin](
+        return Pointer[Scalar[Self.dtype], ImmAnyOrigin](
             unsafe_from_address=Int(self.data.unsafe_ptr()) + idx * size_of[Scalar[Self.dtype]]()
         ).unsafe_load[width=8, alignment=4]()
 
@@ -500,7 +500,7 @@ struct SimdColumn[dtype: DType](Movable):
         var byte_len = n * size_of[Scalar[Self.dtype]]()
         w.integer(n)
         w.integer(byte_len)
-        var ptr = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=Int(self.data.unsafe_ptr()))
+        var ptr = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=Int(self.data.unsafe_ptr()))
         for b in range(byte_len):
             w.u8(ptr[unsafe_offset=b])
 

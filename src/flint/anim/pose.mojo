@@ -376,11 +376,11 @@ struct SkeletonInstance(Copyable, Movable):
             )
         var pos = Vec3()
         var cur = node
-        var guard = 0
-        while cur >= 0 and guard < 128:
+        var iteration_guard = 0
+        while cur >= 0 and iteration_guard < 128:
             pos = self.pose.t[cur] + self.pose.r[cur].rotate(pos)
             cur = self.parents[cur] if cur < len(self.parents) else -1
-            guard += 1
+            iteration_guard += 1
         return pos
 
     def global_rotation(self, node: Int) -> Quat:
@@ -389,11 +389,11 @@ struct SkeletonInstance(Copyable, Movable):
             return Quat()
         var rot = Quat()
         var cur = node
-        var guard = 0
-        while cur >= 0 and guard < 128:
+        var iteration_guard = 0
+        while cur >= 0 and iteration_guard < 128:
             rot = _safe_unit_quat(self.pose.r[cur]).multiply(rot)
             cur = self.parents[cur] if cur < len(self.parents) else -1
-            guard += 1
+            iteration_guard += 1
         return _safe_unit_quat(rot)
 
     def pose_global_position(self, node: Int) -> Vec3:
@@ -403,13 +403,13 @@ struct SkeletonInstance(Copyable, Movable):
             return Vec3()
         var pos = Vec3()
         var cur = node
-        var guard = 0
-        while cur >= 0 and guard < 128:
+        var iteration_guard = 0
+        while cur >= 0 and iteration_guard < 128:
             var s = self.pose.s[cur]
             pos = Vec3(pos.x * s.x, pos.y * s.y, pos.z * s.z)
             pos = self.pose.t[cur] + self.pose.r[cur].rotate(pos)
             cur = self.parents[cur] if cur < len(self.parents) else -1
-            guard += 1
+            iteration_guard += 1
         return pos
 
     def global_scale(self, node: Int) -> Vec3:
@@ -418,12 +418,12 @@ struct SkeletonInstance(Copyable, Movable):
             return Vec3(1.0, 1.0, 1.0)
         var sc = Vec3(1.0, 1.0, 1.0)
         var cur = node
-        var guard = 0
-        while cur >= 0 and guard < 128:
+        var iteration_guard = 0
+        while cur >= 0 and iteration_guard < 128:
             var s = self.pose.s[cur]
             sc = Vec3(sc.x * s.x, sc.y * s.y, sc.z * s.z)
             cur = self.parents[cur] if cur < len(self.parents) else -1
-            guard += 1
+            iteration_guard += 1
         return sc
 
     def offset_node(
@@ -1499,11 +1499,11 @@ def bone_mask(model: NativeModel, bones: List[String], weights: List[Float32], c
         if named[index]:
             continue
         var current = parents[index]
-        var guard = 0
-        while current >= 0 and guard < 128:
+        var iteration_guard = 0
+        while current >= 0 and iteration_guard < 128:
             if named[current]:
                 mask[index] = mask[current]
                 break
             current = parents[current]
-            guard += 1
+            iteration_guard += 1
     return mask^

@@ -344,7 +344,7 @@ def emit_broadcasts(
     rhs: List[Int],
     bits: List[UInt64],
     locals: List[Int],
-    guard: SignGuard,
+    iteration_guard: SignGuard,
 ) -> UInt32:
     """Broadcast loop-invariant guard inputs whose upper lanes are dead.
 
@@ -354,8 +354,8 @@ def emit_broadcasts(
     """
     var n = len(op)
     if (
-        not guard.valid
-        or not len(guard.varying)
+        not iteration_guard.valid
+        or not len(iteration_guard.varying)
         or n == 0
         or n > 256
         or n != len(lhs)
@@ -364,7 +364,7 @@ def emit_broadcasts(
     ):
         return 0
     var needed = List[Bool](length=n, fill=False)
-    for id in guard.varying:
+    for id in iteration_guard.varying:
         if id < 0 or id >= n:
             return 0
         needed[id] = True
@@ -403,7 +403,7 @@ def emit_guard_prefix(
     locals: List[Int],
     occupied: UInt32,
     stride: Int,
-    guard: SignGuard,
+    iteration_guard: SignGuard,
     broadcasts: UInt32,
     groups: Int,
     mut reuse: List[Int],
@@ -415,13 +415,13 @@ def emit_guard_prefix(
     """
     var misses = List[Int]()
     var invalid = -1
-    if len(guard.invariant):
+    if len(iteration_guard.invariant):
         invalid = e.cbz_x(12)
     var start = e.pc()
     for k in range(groups):
         var tree = _Tree(op, lhs, rhs, bits, locals, occupied, stride, True, start, broadcasts)
         var frozen = tree.preload(e)
-        var src = tree.value(e, guard.varying[0], frozen)
+        var src = tree.value(e, iteration_guard.varying[0], frozen)
         var dst = tree.take(frozen)
         e.emit(0x7EF0F800 | (src << 5) | dst)  # FMINP across both lanes
         e.emit(0x1E602008 | (dst << 5))
@@ -455,7 +455,7 @@ def emit_predicate(
     occupied: UInt32,
     stride: Int,
     paired: Bool,
-    guard: SignGuard,
+    iteration_guard: SignGuard,
     broadcasts: UInt32 = 0,
     reuse: List[Int] = List[Int](),
 ) raises:
@@ -472,16 +472,16 @@ def emit_predicate(
     var tree = _Tree(op, lhs, rhs, bits, locals, occupied, stride, paired, e.pc(), broadcasts)
     var frozen = tree.preload(e)
     var done = -1
-    if paired and guard.valid:
+    if paired and iteration_guard.valid:
         if compare != 0x63 and compare != 0x64:
             raise Error("Sign guard requires an ordered strict predicate")
         var miss = List[Int]()
-        if len(guard.invariant) > 0:
+        if len(iteration_guard.invariant) > 0:
             miss.append(e.cbz_x(12))
         e.mov_x(13, 31)
         e.mov_x(14, 31)
-        for j in range(len(guard.varying)):
-            var id = guard.varying[j]
+        for j in range(len(iteration_guard.varying)):
+            var id = iteration_guard.varying[j]
             if id < 0 or id >= len(op):
                 raise Error("Invalid f64 predicate guard")
             var src = tree.value(e, id, frozen)
@@ -489,11 +489,11 @@ def emit_predicate(
             # FMINP propagates NaNs. GE excludes unordered FCMP results.
             e.emit(0x7EF0F800 | (src << 5) | dst)
             e.emit(0x1E602008 | (dst << 5))
-            if j + 1 == len(guard.varying):
+            if j + 1 == len(iteration_guard.varying):
                 done = e.b_cond(COND_GE)
             else:
                 miss.append(e.b_cond(COND_LT))
-        if len(guard.varying) == 0:
+        if len(iteration_guard.varying) == 0:
             done = e.b()
         for j in range(len(miss)):
             e.patch_cond_or_cbz(miss[j], e.pc())
@@ -507,7 +507,7 @@ def emit_predicate(
         e.patch_b_or_bl(branch, e.pc())
     tree.compare(e, compare, left, right)
     if done >= 0:
-        if len(guard.varying) == 0:
+        if len(iteration_guard.varying) == 0:
             e.patch_b_or_bl(done, e.pc())
         else:
             e.patch_cond_or_cbz(done, e.pc())

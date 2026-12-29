@@ -47,7 +47,7 @@ def resolve_pso_cache_path(override_path: String = "") -> String:
       1. Explicit `override_path` (if non-empty)
       2. `FLINT_PSO_CACHE_PATH` environment variable
       3. `$XDG_CACHE_HOME/flint/vk_pso.cache` (if `XDG_CACHE_HOME` is set)
-      4. `build/vk_pso.cache` fallback
+      4. `build/vk_pso.cache` fallback.
     """
     if override_path.byte_length() > 0:
         return override_path

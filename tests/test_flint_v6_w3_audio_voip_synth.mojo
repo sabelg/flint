@@ -23,7 +23,7 @@ Tests all 4 pillars in 100% Pure Mojo 1.2 under `-I src -I tests -O3 --fp-mode c
 """
 from std.collections import Array, List
 from std.math import abs, cos, isfinite, sin, sqrt
-from std.sys import size_of
+from std.sys import align_of, size_of
 from std.testing import assert_equal, assert_false, assert_true
 
 from flint.anim.facial import VoiceMorphStream
@@ -144,6 +144,7 @@ from flint.audio.server import (
     AUDIO_FAR_REF_SAMPLE_RATE,
     AudioCmd,
     AudioMixPreset,
+    AudioRtEngine,
     AudioServer,
     BUS_AMBIENCE,
     BUS_MASTER,
@@ -383,6 +384,7 @@ def test_pillar1_mixgraph_clock_telemetry_and_vorbis() raises:
     assert_equal(size_of[AudioCmd](), 64)
 
     var srv = AudioServer(48000, 256)
+    assert_equal(srv.rt_core_addr % align_of[AudioRtEngine](), 0)
 
     # 1a. Lock-free MixGraph swap with DspEffectSlot racks + pre/post sends + equal-power MixSnapshot
     var graph = MixGraph.create_default()
@@ -1600,7 +1602,7 @@ def test_round5_v9f_audio_wasm_cad_terrain_cutover() raises:
         "mate child_a top child_b bot flush gap\n"
     )
     var evaluated = evaluate_model_assembly(asm_src, resolution=12)
-    assert_true(evaluated.report.find('"mating":') >= 0)
+    assert_true(evaluated.report.find('"mating":').or_else(-1) >= 0)
     # child_b must sit directly atop child_a at world x=2.0, y=2.0 (not local y=2.0!)
     var xfs = evaluated.model.global_transforms()
     var wb = xfs[2].transform_point(Vec3(0.0, 0.0, 0.0))
@@ -1612,7 +1614,7 @@ def test_round5_v9f_audio_wasm_cad_terrain_cutover() raises:
         jb.append(b)
     var j_doc = parse_json(jb)
     var edited_param = pdecl.edit("value", j_doc, j_doc.root)
-    assert_true(edited_param.find("0.02") >= 0)
+    assert_true(edited_param.find("0.02").or_else(-1) >= 0)
 
     # 4. STEP assembly export -> import round-trip with NO double-transform
     var basm = BRepAssembly("step_rt")
@@ -1705,7 +1707,7 @@ def test_v10_e_live_cutover_hoa_sofa_wasm40_cycles_voip() raises:
     rec.noise_bands[2] = Float32(0.45)
     rec.noise_bands[5] = Float32(0.30)
     var rec_json = rec.to_json()
-    assert_true(rec_json.find('"na":') >= 0 and rec_json.find('"nd":') >= 0)
+    assert_true(rec_json.find('"na":').or_else(-1) >= 0 and rec_json.find('"nd":').or_else(-1) >= 0)
     var rec_rt = ModalMaterialRecipe.from_json(rec_json)
     assert_true(abs(rec_rt.noise_attack_sec - Float32(0.009)) < Float32(0.002))
     assert_true(abs(rec_rt.noise_decay_sec - Float32(0.145)) < Float32(0.005))
@@ -2274,7 +2276,7 @@ def test_v12_e_audio_voip_acoustics_celt_flpk() raises:
     var sl = mapped.mmap_slice_by_uuid(AssetUuid.from_path("audio/v12e_test.ogg"))
     assert_true(sl.valid)
     assert_equal(sl.size, 256)
-    var sl_ptr = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=sl.addr)
+    var sl_ptr = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=sl.addr)
     assert_equal(sl_ptr[unsafe_offset=0], UInt8(7))
     assert_equal(sl_ptr[unsafe_offset=17], UInt8((17 * 13 + 7) & 0xFF))
     mapped.close()

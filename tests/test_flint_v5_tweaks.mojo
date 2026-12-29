@@ -203,9 +203,9 @@ def test_save_load_and_ab() raises:
     _ = p.set("lighting.shadows", 0.0)
     assert_true(p.save())
     var written = String(unsafe_from_utf8=read_bytes("build/test_tweaks/tweaks.cfg"))
-    assert_true(written.find("camera.fov = 75") >= 0, written)
-    assert_true(written.find("look.filter = noir") >= 0, written)
-    assert_true(written.find("enemies.spawn") < 0, written)
+    assert_true(written.find("camera.fov = 75").or_else(-1) >= 0, written)
+    assert_true(written.find("look.filter = noir").or_else(-1) >= 0, written)
+    assert_true(written.find("enemies.spawn").or_else(-1) < 0, written)
 
     var q = _panel()
     assert_equal(q.load(), 6)

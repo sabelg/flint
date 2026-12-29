@@ -65,7 +65,7 @@ def coverage(src: TriangleSurface, dst: TriangleSurface, tolerance: Float32, dep
         ref points = src.points if mesh_id == 0 else dst.points
         for p in points:
             scale = max(scale, abs(p.x), abs(p.y), abs(p.z))
-    var guard = scale * Float32(2e-6)
+    var iteration_guard = scale * Float32(2e-6)
     var status = 1
     var work = 0
     var stack = List[Patch]()
@@ -86,17 +86,17 @@ def coverage(src: TriangleSurface, dst: TriangleSurface, tolerance: Float32, dep
             var center = (p.a + p.b + p.c) * Float32(1 / 3)
             var near = _nearest(tree, center)
             var dist = center.distance_to(near)
-            if dist > tolerance + guard:
+            if dist > tolerance + iteration_guard:
                 return 0
             var radius = max(center.distance_to(p.a), center.distance_to(p.b), center.distance_to(p.c))
-            if dist + radius + guard <= tolerance:
+            if dist + radius + iteration_guard <= tolerance:
                 continue
             # Distance to a convex triangle is convex. One common triangle
             # covering all three corners bounds every point on the patch.
-            if covered_by_triangle(tree, p, tolerance - guard):
+            if covered_by_triangle(tree, p, tolerance - iteration_guard):
                 continue
             for v in [p.a, p.b, p.c]:
-                if v.distance_to(_nearest(tree, v)) > tolerance + guard:
+                if v.distance_to(_nearest(tree, v)) > tolerance + iteration_guard:
                     return 0
             if p.depth == depth:
                 status = -1

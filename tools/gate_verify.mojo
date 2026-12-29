@@ -69,9 +69,11 @@ def _fmt_3(val: Float64) -> String:
     var frac = scaled % 1000
     var frac_s = String(frac)
     if frac < 10:
-        frac_s = "00" + frac_s
+        var prefixed = "00" + frac_s
+        frac_s = prefixed^
     elif frac < 100:
-        frac_s = "0" + frac_s
+        var prefixed = "0" + frac_s
+        frac_s = prefixed^
     return ("-" if neg else "") + String(whole) + "." + frac_s
 
 
@@ -199,10 +201,10 @@ def _resolve_expected_commit() -> String:
     var stamp_txt = _read_text("src/flint/core/build_stamp.mojo")
     if stamp_txt.byte_length() > 0:
         var marker = String('BUILD_COMMIT: String = "')
-        var idx = stamp_txt.find(marker)
+        var idx = stamp_txt.find(marker).or_else(-1)
         if idx >= 0:
             var start = idx + marker.byte_length()
-            var end = stamp_txt.find('"', start)
+            var end = stamp_txt.find('"', start).or_else(-1)
             if end > start:
                 return _trim_ascii(String(stamp_txt[byte=start:end]))
     return String()

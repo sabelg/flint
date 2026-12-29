@@ -71,7 +71,7 @@ struct PtTensor(Copyable, Movable):
 
 
 def _rd(addr: Int, n: Int) -> Int:
-    var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=addr)
+    var p = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=addr)
     var v = 0
     for i in range(n):
         v |= Int(p.unsafe_offset(i).unsafe_load()) << (8 * i)

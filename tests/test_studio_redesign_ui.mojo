@@ -671,7 +671,7 @@ def test_devtools_harvest_and_code_drawer() raises:
     assert_true(ddoc.reject_hunk(1))
     assert_equal(ddoc.pending_count(), 0)
     var mat = ddoc.materialized_text()
-    assert_true(mat.find("9.5") >= 0 and mat.find("8.0") >= 0 and mat.find("12.0") < 0)
+    assert_true(mat.find("9.5").or_else(-1) >= 0 and mat.find("8.0").or_else(-1) >= 0 and mat.find("12.0").or_else(-1) < 0)
 
     # C. ProblemStore + parse_compiler_output
     var raw_err = String("src/gameplay.mojo:14:9: error: use of unknown declaration 'vel'\nsrc/gameplay.mojo:20:5: warning: unused variable 'tmp'\n")
@@ -687,13 +687,13 @@ def test_devtools_harvest_and_code_drawer() raises:
     acp.start_headless(cwd=".", now_sec=1.0)
     assert_equal(acp.state, ACP_STARTING)
     var out0 = acp.take_outbound_log()
-    assert_true(len(out0) >= 1 and out0[0].find("initialize") >= 0)
+    assert_true(len(out0) >= 1 and out0[0].find("initialize").or_else(-1) >= 0)
 
     # Respond to initialize (id=1), then session/new (id=2), then thought + plan + prompt done (id=3)
     acp.feed_bytes(_str_to_bytes('{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\n'))
     acp.pump(now_sec=1.1)
     var out1 = acp.take_outbound_log()
-    assert_true(len(out1) >= 1 and out1[0].find("session/new") >= 0)
+    assert_true(len(out1) >= 1 and out1[0].find("session/new").or_else(-1) >= 0)
 
     acp.feed_bytes(_str_to_bytes('{"jsonrpc":"2.0","id":2,"result":{"sessionId":"sess-det-1"}}\n'))
     acp.pump(now_sec=1.2)
@@ -701,7 +701,7 @@ def test_devtools_harvest_and_code_drawer() raises:
 
     assert_true(acp.send_prompt("Spawn a torch", now_sec=1.3))
     var out2 = acp.take_outbound_log()
-    assert_true(len(out2) >= 1 and out2[0].find("session/prompt") >= 0)
+    assert_true(len(out2) >= 1 and out2[0].find("session/prompt").or_else(-1) >= 0)
 
     acp.feed_bytes(_str_to_bytes(
         '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-det-1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Checking lighting"}}}}\n'
@@ -786,9 +786,9 @@ def test_mcp_v2_hooks_gate_and_new_tools() raises:
 
     # Verify tools/list advertises the 3 new tools
     var list_resp = mcp.handle_jsonrpc('{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}', studio, assets, pool)
-    assert_true(list_resp.find("code.build_hot_reload") >= 0)
-    assert_true(list_resp.find("code.diagnostics") >= 0)
-    assert_true(list_resp.find("nav.bake") >= 0)
+    assert_true(list_resp.find("code.build_hot_reload").or_else(-1) >= 0)
+    assert_true(list_resp.find("code.diagnostics").or_else(-1) >= 0)
+    assert_true(list_resp.find("nav.bake").or_else(-1) >= 0)
 
     # Seed a diagnostic & query code.diagnostics (non-mutating)
     var seed_d = parse_compiler_output("src/hero.mojo:7:3: error: bad call\n", source=DIAG_SRC_BUILD)
@@ -797,7 +797,7 @@ def test_mcp_v2_hooks_gate_and_new_tools() raises:
         '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"code.diagnostics","arguments":{"max_items":10}}}',
         studio, assets, pool,
     )
-    assert_true(diag_resp.find("hero.mojo") >= 0)
+    assert_true(diag_resp.find("hero.mojo").or_else(-1) >= 0)
 
     # Enable MCP_GATE_MUTATING: nav.bake must be blocked until allow_tool_once
     mcp.set_gate_mode(MCP_GATE_MUTATING)
@@ -806,7 +806,7 @@ def test_mcp_v2_hooks_gate_and_new_tools() raises:
         '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"nav.bake","arguments":{}}}',
         studio, assets, pool,
     )
-    assert_true(nav_blocked.find("approval") >= 0 or nav_blocked.find("blocked") >= 0 or nav_blocked.find("error") >= 0)
+    assert_true(nav_blocked.find("approval").or_else(-1) >= 0 or nav_blocked.find("blocked").or_else(-1) >= 0 or nav_blocked.find("error").or_else(-1) >= 0)
     var evs_blocked = mcp.take_tool_events()
     assert_equal(len(evs_blocked), 1)
     assert_equal(evs_blocked[0].tool_name, "nav.bake")
@@ -818,7 +818,7 @@ def test_mcp_v2_hooks_gate_and_new_tools() raises:
         '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"nav.bake","arguments":{}}}',
         studio, assets, pool,
     )
-    assert_true(nav_ok.find("polygon_count") >= 0)
+    assert_true(nav_ok.find("polygon_count").or_else(-1) >= 0)
     var evs_ok = mcp.take_tool_events()
     assert_equal(len(evs_ok), 1)
     assert_true(evs_ok[0].ok and (not evs_ok[0].blocked_by_gate))
@@ -855,8 +855,8 @@ def test_mcp_v2_hooks_gate_and_new_tools() raises:
     cleanup.append(project)
     assert_equal(run_process_redirected(cleanup), 0)
     # MCP v2 returns the tool result as JSON text inside `content`, so its quotes arrive escaped.
-    var compiled = built.find('"compiled":true') >= 0 or built.find('\\"compiled\\":true') >= 0
-    var reloaded = built.find('"reloaded":true') >= 0 or built.find('\\"reloaded\\":true') >= 0
+    var compiled = built.find('"compiled":true').or_else(-1) >= 0 or built.find('\\"compiled\\":true').or_else(-1) >= 0
+    var reloaded = built.find('"reloaded":true').or_else(-1) >= 0 or built.find('\\"reloaded\\":true').or_else(-1) >= 0
     assert_true(compiled and reloaded, built)
 
     assets.close()

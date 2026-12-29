@@ -367,13 +367,13 @@ def retarget_body_from_model(model: NativeModel, skel: RetargetSkeleton, tm: Hum
     var hips = tm.joint[R_HIPS]
     if hj >= 0 and hips >= 0:
         var cur = hj
-        var guard = 0
-        while cur >= 0 and guard < nj:
+        var iteration_guard = 0
+        while cur >= 0 and iteration_guard < nj:
             chain.append(cur)
             if cur == hips:
                 break
             cur = skel.parents[cur]
-            guard += 1
+            iteration_guard += 1
         chain.reverse()
         if chain[0] != hips:
             chain = List[Int]()

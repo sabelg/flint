@@ -59,7 +59,7 @@ def _parse_args() -> Tuple[String, String]:
 def _should_run(id: String, flt: String) -> Bool:
     if flt.byte_length() == 0:
         return True
-    return id.find(flt) >= 0
+    return id.find(flt).or_else(-1) >= 0
 
 
 def _make_sample_panel(path: String = "f1_tweaks.cfg", visible: Bool = True) -> TweakPanel:

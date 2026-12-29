@@ -42,12 +42,12 @@ def _stage_vec3_json(v: Vec3, fallback: Vec3 = Vec3()) -> String:
 
 
 def _stage_group_of(name: String) -> String:
-    var dot = name.find(".")
+    var dot = name.find(".").or_else(-1)
     return String(name[byte=0:dot]) if dot > 0 else String("general")
 
 
 def _stage_label_of(name: String) -> String:
-    var dot = name.find(".")
+    var dot = name.find(".").or_else(-1)
     var short = String(name[byte = dot + 1 :]) if dot >= 0 else name
     return short.replace("_", " ")
 
@@ -218,7 +218,7 @@ def build_art_env_json_impl(
     hdri_active: Bool,
     hdri_show_background: Bool,
     world: World,
-    rend_opt: Optional[Pointer[ScalableRenderer, ImmutAnyOrigin]],
+    rend_opt: Optional[Pointer[ScalableRenderer, ImmAnyOrigin]],
 ) -> String:
     """Formats a `StudioArtEnvState`-compatible JSON object without importing `flint.studio`."""
     var sun_dir = Vec3(0.46, 0.58, -0.67).normalized()

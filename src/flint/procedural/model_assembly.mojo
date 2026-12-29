@@ -28,7 +28,7 @@ from flint.procedural.sdf import contour_sdf
 
 
 def _tokens(line: String) -> List[String]:
-    var comment = line.find("#")
+    var comment = line.find("#").or_else(-1)
     var end = comment if comment >= 0 else line.byte_length()
     var words = List[String]()
     for word in String(line[byte=0:end]).split():
@@ -212,8 +212,8 @@ struct _Builder(Movable):
         if len(w) < 4 or w[2] != "=":
             raise Error("param NAME = EXPR")
         var name = _name(w[1])
-        var eq = raw_line.find("=")
-        var comment = raw_line.find("#")
+        var eq = raw_line.find("=").or_else(-1)
+        var comment = raw_line.find("#").or_else(-1)
         var end = comment if (comment >= 0 and comment > eq) else raw_line.byte_length()
         var expr = String(raw_line[byte=eq + 1:end])
         var val = eval_scalar_expr(expr, self.params)

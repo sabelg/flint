@@ -290,7 +290,7 @@ def sample_mesh(v: List[Float32], f: List[Int], vn: List[Float32], fnrm: List[Fl
 
 
 def farthest_point_sample(pts: List[Float32], stride: Int, m: Int) -> List[Int]:
-    """torch_cluster.fps without a random start: first point, then the farthest from those chosen."""
+    """`torch_cluster.fps` without a random start: first point, then the farthest from those chosen."""
     var n = len(pts) // stride
     var out = List[Int]()
     var best = List[Float32](length=n, fill=3.4e38)

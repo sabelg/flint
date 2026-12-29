@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Flint SAM-3D — Pure-Mojo WASM + WebGPU Body (MHR) &amp; Objects (FlexiCubes)</title>
+  <style>
+    :root {
+      --bg: #090e16;
+      --panel: #101826;
+      --panel-2: #162133;
+      --border: #24354f;
+      --text: #e8eef8;
+      --muted: #8fa2bd;
+      --accent: #38bdf8;
+      --emerald: #34d399;
+      --amber: #fbbf24;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%; height: 100%;
+      background: var(--bg); color: var(--text);
+      font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-size: 13px; overflow: hidden;
+    }
+    .hidden { display: none !important; }
+    .shell {
+      display: grid;
+      grid-template-rows: 50px 1fr 28px;
+      grid-template-columns: 344px 1fr;
+      width: 100vw; height: 100vh;
+    }
+    header {
+      grid-column: 1 / -1;
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 0 14px;
+      background: linear-gradient(180deg, #131e30 0%, #0e1624 100%);
+      border-bottom: 1px solid var(--border);
+      gap: 10px;
+    }
+    .brand { display: flex; align-items: center; gap: 9px; font-weight: 700; font-size: 14px; white-space: nowrap; }
+    .brand-dot {
+      width: 10px; height: 10px; border-radius: 50%;
+      background: linear-gradient(135deg, var(--accent), var(--emerald));
+      box-shadow: 0 0 10px rgba(56, 189, 248, 0.7);
+    }
+    .pill-tag {
+      font-size: 10px; font-weight: 600; padding: 2px 7px; border-radius: 999px;
+      background: rgba(56, 189, 248, 0.14); color: var(--accent);
+      border: 1px solid rgba(56, 189, 248, 0.35);
+    }
+    .row { display: flex; align-items: center; gap: 6px; }
+    button {
+      font: inherit; font-size: 12px; white-space: nowrap;
+      color: var(--text); background: var(--panel-2);
+      border: 1px solid var(--border); border-radius: 7px;
+      padding: 5px 10px; cursor: pointer;
+      transition: background 0.14s ease, border-color 0.14s ease;
+    }
+    button:hover { border-color: #3d5980; background: #1c2c44; }
+    button.active {
+      background: rgba(56, 189, 248, 0.18);
+      border-color: var(--accent); color: #eef9ff; font-weight: 600;
+    }
+    button.upload-btn {
+      background: rgba(52, 211, 153, 0.15);
+      border-color: rgba(52, 211, 153, 0.45);
+      color: #a7f3d0; font-weight: 600;
+    }
+
+    aside {
+      background: var(--panel); border-right: 1px solid var(--border);
+      padding: 11px; overflow-y: auto;
+      display: flex; flex-direction: column; gap: 10px;
+    }
+    .card {
+      background: var(--panel-2); border: 1px solid var(--border);
+      border-radius: 9px; padding: 10px;
+    }
+    .sec-title {
+      font-size: 10px; font-weight: 700; letter-spacing: 0.08em;
+      text-transform: uppercase; color: var(--muted); margin-bottom: 7px;
+    }
+    #prompt-2d {
+      width: 100%; aspect-ratio: 4 / 3;
+      border-radius: 7px; border: 1px solid #2c4160;
+      background: #0a1019; display: block; cursor: crosshair;
+      touch-action: none;
+    }
+    .hint { font-size: 11px; color: var(--muted); margin-top: 6px; line-height: 1.35; }
+    .btn-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+    .btn-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 5px; }
+    .btn-3 button { padding: 5px 4px; font-size: 11px; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+    .ctrl-line {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 8px; margin-top: 7px; font-size: 12px;
+    }
+    .ctrl-line input[type="range"] { flex: 1; accent-color: var(--accent); }
+    .checks { display: flex; flex-wrap: wrap; gap: 8px 12px; margin-top: 7px; }
+    .checks label { display: flex; align-items: center; gap: 5px; color: var(--muted); cursor: pointer; font-size: 12px; }
+    .checks input { accent-color: var(--accent); }
+
+    .kv-grid { display: grid; grid-template-columns: 1fr auto; gap: 5px 8px; font-size: 12px; }
+    .kv-k { color: var(--muted); }
+    .kv-v { font-weight: 600; font-variant-numeric: tabular-nums; text-align: right; }
+
+    main { position: relative; overflow: hidden; background: var(--bg); }
+    #viewport-3d { width: 100%; height: 100%; display: block; cursor: grab; }
+    #viewport-3d:active { cursor: grabbing; }
+
+    .hud-bottom-left {
+      position: absolute; left: 14px; bottom: 14px;
+      max-width: calc(100% - 210px);
+      display: flex; align-items: center; flex-wrap: wrap; gap: 10px;
+      padding: 7px 12px; border-radius: 8px;
+      background: rgba(12, 18, 29, 0.86);
+      border: 1px solid rgba(56, 189, 248, 0.30);
+      backdrop-filter: blur(8px);
+      font-size: 11px; font-variant-numeric: tabular-nums;
+      pointer-events: none;
+    }
+    .hud-sep { color: #394d6b; }
+    .hud-hi { color: var(--accent); font-weight: 600; }
+    .hud-ok { color: var(--emerald); font-weight: 600; }
+
+    footer {
+      grid-column: 1 / -1;
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 0 205px 0 14px;
+      background: #0a0f18; border-top: 1px solid var(--border);
+      font-size: 11px; color: var(--muted); gap: 12px;
+      white-space: nowrap; overflow: hidden;
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <header>
+      <div class="brand">
+        <span class="brand-dot"></span>
+        <span>Flint SAM-3D</span>
+        <span class="pill-tag">Mojo WASM · WebGPU</span>
+      </div>
+
+      <div class="row">
+        <button class="active" data-mode="0">SAM 3D Body (MHR)</button>
+        <button data-mode="1">SAM 3D Objects (FlexiCubes)</button>
+      </div>
+
+      <div class="row">
+        <button class="upload-btn" id="btn-upload">Upload Photo</button>
+        <input id="photo-upload" type="file" accept="image/*" hidden />
+        <button id="btn-exp-glb">Export GLB</button>
+        <button id="btn-exp-obj">Export OBJ</button>
+      </div>
+    </header>
+
+    <aside>
+      <div class="card">
+        <div class="sec-title">2D Image &amp; Interactive Prompt</div>
+        <canvas id="prompt-2d"></canvas>
+        <div class="hint" id="prompt-hint">Drag on 2D photo to draw Bounding Box prompt.</div>
+        <div class="btn-3" id="preset-list" style="margin-top:8px;"></div>
+      </div>
+
+      <div class="card" id="sec-body-controls">
+        <div class="sec-title">Video Sequence Tracking (24 Frames)</div>
+        <div class="btn-2">
+          <button class="active" id="btn-play">Pause Video</button>
+          <span class="kv-v" id="frame-lbl" style="align-self:center;color:var(--accent);">Frame 1 / 24</span>
+        </div>
+        <div class="ctrl-line">
+          <input type="range" id="frame-slider" min="0" max="23" step="1" value="0" />
+        </div>
+        <div class="checks">
+          <label><input type="checkbox" id="chk-ema" checked /> Temporal EMA Smoothing</label>
+        </div>
+      </div>
+
+      <div class="card hidden" id="sec-obj-controls">
+        <div class="sec-title">Mask Brush &amp; MoGe Depth Inflation</div>
+        <div class="btn-2">
+          <button class="active" id="btn-brush">Paint Mask</button>
+          <button id="btn-eraser">Eraser</button>
+        </div>
+        <div class="btn-2" style="margin-top:6px;">
+          <button id="btn-automask">Auto-Mask</button>
+          <button id="btn-clear-mask">Clear Mask</button>
+        </div>
+        <div class="ctrl-line">
+          <span class="kv-k">MoGe Depth</span>
+          <input type="range" id="depth-slider" min="0.35" max="1.90" step="0.05" value="1.00" />
+          <span class="kv-v" id="depth-val">1.00×</span>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="sec-title">3D Viewport Shading</div>
+        <div class="btn-3">
+          <button class="active" data-shade="0">Vertex PBR</button>
+          <button data-shade="1">Normals</button>
+          <button data-shade="2">Clay</button>
+        </div>
+        <div class="checks">
+          <label><input type="checkbox" id="chk-skel" checked /> 3D Skeleton</label>
+          <label><input type="checkbox" id="chk-wire" /> Wireframe</label>
+          <label><input type="checkbox" id="chk-turntable" checked /> Turntable</label>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="sec-title">Reconstruction Telemetry</div>
+        <div class="kv-grid">
+          <span class="kv-k">3D Geometry</span><span class="kv-v" id="stat-geom">—</span>
+          <span class="kv-k" id="stat-metric-k">Pose Confidence</span><span class="kv-v" id="stat-metric-v" style="color:var(--emerald)">—</span>
+          <span class="kv-k" id="stat-extra-k">Video Frame / Cam</span><span class="kv-v" id="stat-extra-v">—</span>
+          <span class="kv-k">Inference Time</span><span class="kv-v" id="stat-latency" style="color:var(--accent)">—</span>
+        </div>
+      </div>
+    </aside>
+
+    <main>
+      <canvas id="viewport-3d"></canvas>
+      <div class="hud-bottom-left">
+        <span class="hud-hi" id="hud-mode">—</span>
+        <span class="hud-sep">·</span>
+        <span id="hud-geom">—</span>
+        <span class="hud-sep">·</span>
+        <span class="hud-ok" id="hud-score">—</span>
+        <span class="hud-sep">·</span>
+        <span id="hud-ms">—</span>
+        <span class="hud-sep">·</span>
+        <span id="hud-fps">60 FPS</span>
+      </div>
+    </main>
+
+    <footer>
+      <span id="status-bar">Ready.</span>
+      <span>100% Pure-Mojo 1.3 WASM (37.3 KiB) · WebGPU 4× MSAA · Zero Uploads</span>
+    </footer>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

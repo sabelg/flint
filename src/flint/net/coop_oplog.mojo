@@ -770,7 +770,7 @@ struct CoopOpLog(Movable):
             self.invalid_payload_rejected += 1
             return False
 
-        # 2. Anti-cheat: bounded HLC drift enforcement (rejects UInt64.MAX clock-poisoning DoS!)
+        # 2. Anti-cheat: bounded HLC drift enforcement (rejects UInt64.max clock-poisoning DoS!)
         if op.hlc.ms >= _HLC_POISON_SENTINEL_MS:
             self.hlc_drift_rejected += 1
             return False

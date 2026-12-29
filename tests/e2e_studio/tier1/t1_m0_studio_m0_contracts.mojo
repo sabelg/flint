@@ -67,12 +67,12 @@ def _studio_has_nav_installed(studio: FlintStudioState) -> Bool:
         ref sys = studio.app.schedule.stages[stages[si]].systems
         for i in range(len(sys)):
             var nm = String(sys[i].name)
-            if nm.find("nav") >= 0 or nm.find("Nav") >= 0:
+            if nm.find("nav").or_else(-1) >= 0 or nm.find("Nav").or_else(-1) >= 0:
                 return True
     for gi in range(len(studio.menu.bar.groups)):
         for ii in range(len(studio.menu.bar.groups[gi].items)):
             var mt = studio.menu.bar.groups[gi].items[ii].title
-            if mt.find("NavMesh") >= 0 or mt.find("Nav") >= 0:
+            if mt.find("NavMesh").or_else(-1) >= 0 or mt.find("Nav").or_else(-1) >= 0:
                 return True
     return False
 

@@ -231,9 +231,9 @@ def _http_is_remote_uri(uri: String) -> Bool:
 def _http_parent_url(url: String) -> String:
     var b = url.as_bytes()
     var n = len(b)
-    var scheme_end = url.find("://")
+    var scheme_end = url.find("://").or_else(-1)
     var min_slash = (scheme_end + 3) if scheme_end >= 0 else 0
-    var q_pos = url.find("?")
+    var q_pos = url.find("?").or_else(-1)
     var end_i = q_pos if q_pos >= 0 else n
     var last_slash = -1
     for i in range(end_i - 1, min_slash - 1, -1):
@@ -251,7 +251,7 @@ def _http_resolve_url(base_url: String, rel: String) -> String:
     if _http_is_remote_uri(rel):
         return rel
     if rel.startswith("/"):
-        var scheme_end = base_url.find("://")
+        var scheme_end = base_url.find("://").or_else(-1)
         if scheme_end >= 0:
             var after = scheme_end + 3
             var bb = base_url.as_bytes()
@@ -332,10 +332,10 @@ def _http_parse_hex(s: String) -> Int:
 
 def _http_url_ext(url: String) -> String:
     var path_end = url.byte_length()
-    var q = url.find("?")
+    var q = url.find("?").or_else(-1)
     if q >= 0 and q < path_end:
         path_end = q
-    var h = url.find("#")
+    var h = url.find("#").or_else(-1)
     if h >= 0 and h < path_end:
         path_end = h
     var pb = url.as_bytes()
@@ -386,7 +386,7 @@ def _parse_http_url(url: String) -> Tuple[Bool, Bool, String, Int, String]:
     var port = 443 if is_https else 80
     var ab = authority.as_bytes()
     if ab[0] == 91:  # '[' IPv6 literal
-        var close_b = authority.find("]")
+        var close_b = authority.find("]").or_else(-1)
         if close_b < 0:
             return (False, is_https, String(), 0, String())
         host = String(authority[byte=1:close_b])
@@ -503,12 +503,12 @@ def _tcp_connect_host(host: String, port: Int, timeout_ms: Int = 3000) -> Int:
         var cur_ai = res_slot[0]
         var connected_fd = -1
         while cur_ai != 0:
-            var ai_i32 = Pointer[Int32, ImmutAnyOrigin](unsafe_from_address=cur_ai)
+            var ai_i32 = Pointer[Int32, ImmAnyOrigin](unsafe_from_address=cur_ai)
             var fam = ai_i32[unsafe_offset=1]
             var stype = ai_i32[unsafe_offset=2]
             var proto = ai_i32[unsafe_offset=3]
             var addrlen = UInt32(ai_i32[unsafe_offset=4])
-            var ai_i64 = Pointer[Int, ImmutAnyOrigin](unsafe_from_address=cur_ai)
+            var ai_i64 = Pointer[Int, ImmAnyOrigin](unsafe_from_address=cur_ai)
             var ai_addr = ai_i64[unsafe_offset=3]  # offset 24 on 64-bit Linux
             var ai_next = ai_i64[unsafe_offset=5]  # offset 40 on 64-bit Linux
             if ai_addr != 0 and addrlen > UInt32(0) and Int(addrlen) <= 128:
@@ -517,7 +517,7 @@ def _tcp_connect_host(host: String, port: Int, timeout_ms: Int = 3000) -> Int:
                     _ = external_call["setsockopt", Int32](Int32(fd), SOL_SOCKET, SO_RCVTIMEO, tv.unsafe_ptr(), UInt32(16))
                     _ = external_call["setsockopt", Int32](Int32(fd), SOL_SOCKET, SO_SNDTIMEO, tv.unsafe_ptr(), UInt32(16))
                     var sa_buf = List[UInt8](capacity=Int(addrlen))
-                    var src_p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=ai_addr)
+                    var src_p = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=ai_addr)
                     for bi in range(Int(addrlen)):
                         sa_buf.append(src_p[unsafe_offset=bi])
                     var rc = external_call["connect", Int32](Int32(fd), sa_buf.unsafe_ptr(), addrlen)
@@ -658,7 +658,7 @@ def _parse_http11_response(raw: List[UInt8]) -> Tuple[Bool, Int, List[UInt8], In
     if len(lines) == 0:
         return (False, 0, List[UInt8](), 0, -1)
     var status_line = String(lines[0])
-    var sp1 = status_line.find(" ")
+    var sp1 = status_line.find(" ").or_else(-1)
     if sp1 < 0:
         return (False, 0, List[UInt8](), 0, -1)
     var status_code = _http_parse_int(String(status_line[byte=sp1 + 1 : status_line.byte_length()]), 0)
@@ -668,7 +668,7 @@ def _parse_http11_response(raw: List[UInt8]) -> Tuple[Bool, Int, List[UInt8], In
     var range_total = -1
     for li in range(1, len(lines)):
         var line = String(lines[li])
-        var col = line.find(":")
+        var col = line.find(":").or_else(-1)
         if col <= 0:
             continue
         var k = _http_ascii_lower(_http_trim(String(line[byte=0:col])))
@@ -676,16 +676,16 @@ def _parse_http11_response(raw: List[UInt8]) -> Tuple[Bool, Int, List[UInt8], In
         if k == "content-length":
             content_len = _http_parse_int(v, -1)
         elif k == "transfer-encoding":
-            if _http_ascii_lower(v).find("chunked") >= 0:
+            if _http_ascii_lower(v).find("chunked").or_else(-1) >= 0:
                 is_chunked = True
         elif k == "content-range":
             # e.g. `bytes 0-511/1024`
             var vl = _http_ascii_lower(v)
-            var bs = vl.find("bytes ")
+            var bs = vl.find("bytes ").or_else(-1)
             if bs >= 0:
                 var rest = String(vl[byte=bs + 6 : vl.byte_length()])
-                var dash = rest.find("-")
-                var sl = rest.find("/")
+                var dash = rest.find("-").or_else(-1)
+                var sl = rest.find("/").or_else(-1)
                 if dash > 0:
                     range_start = max(0, _http_parse_int(String(rest[byte=0:dash]), 0))
                 if sl >= 0 and sl + 1 < rest.byte_length():
@@ -1096,7 +1096,7 @@ def _t3d_replace_str(s: String, needle: String, repl: String) -> String:
     var out = String("")
     var cur = 0
     while cur < slen:
-        var pos = s.find(needle, cur)
+        var pos = s.find(needle, cur).or_else(-1)
         if pos < 0:
             out += String(s[byte=cur:slen])
             break
@@ -1429,7 +1429,7 @@ def _t3d_walk_json_for_v11(
         var sub_tmpl = doc.text(doc.object_get(sub_obj, "uri"), "") if sub_obj >= 0 else ""
         if sub_tmpl.byte_length() > 0:
             # Clear template placeholder URI on container node so SSE descends into real expanded child tiles
-            if tree.nodes[nid].raw_uri.find("{") >= 0:
+            if tree.nodes[nid].raw_uri.find("{").or_else(-1) >= 0:
                 tree.nodes[nid].has_content = False
                 tree.nodes[nid].resolved_uri = ""
                 tree.nodes[nid].refine = TILESET_REFINE_ADD

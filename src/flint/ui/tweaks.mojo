@@ -106,11 +106,11 @@ struct Tweak(Copyable, Movable):
     var dirty: Bool
 
     def group(self) -> String:
-        var dot = self.name.find(".")
+        var dot = self.name.find(".").or_else(-1)
         return String(self.name[byte=0:dot]) if dot > 0 else String("general")
 
     def label(self) -> String:
-        var dot = self.name.find(".")
+        var dot = self.name.find(".").or_else(-1)
         var short = String(self.name[byte = dot + 1 :]) if dot >= 0 else self.name
         return short.replace("_", " ")
 
@@ -686,7 +686,7 @@ struct TweakPanel(Resource, Movable):
             var line = String(String(raw_line).strip())
             if line.byte_length() == 0 or line.startswith("#"):
                 continue
-            var eq = line.find("=")
+            var eq = line.find("=").or_else(-1)
             if eq <= 0:
                 continue
             var name = String(String(line[byte=0:eq]).strip())

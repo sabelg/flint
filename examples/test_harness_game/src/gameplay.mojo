@@ -34,7 +34,7 @@ def flint_plugin_on_load(
 ) abi("C") -> Int32:
     if api_ptr == 0 or world_ptr == 0:
         return Int32(-1)
-    ref api = Pointer[FlintPluginApiV2, ImmutAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]
+    ref api = Pointer[FlintPluginApiV2, ImmAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]
     if not api.is_valid():
         return Int32(-2)
     var schema = build_harness_stats_schema()
@@ -45,7 +45,7 @@ def flint_plugin_on_load(
         var prev_ptr = api.get_resource_ptr(res_ptr, HARNESS_PLUGIN_RES_ID)
         var pst = HarnessPluginTickStats(Int32(0), Int32(0), Int32(0), Int32(1) if is_reload != 0 else Int32(0))
         if prev_ptr != 0:
-            ref prev = Pointer[HarnessPluginTickStats, ImmutAnyOrigin](unsafe_from_address=prev_ptr)[unsafe_offset=0]
+            ref prev = Pointer[HarnessPluginTickStats, ImmAnyOrigin](unsafe_from_address=prev_ptr)[unsafe_offset=0]
             pst.plugin_steps = prev.plugin_steps
             pst.entities_seen = prev.entities_seen
             pst.last_score = prev.last_score
@@ -64,7 +64,7 @@ def flint_plugin_on_step(
 ) abi("C") -> Int32:
     if api_ptr == 0 or world_ptr == 0:
         return Int32(-1)
-    ref api = Pointer[FlintPluginApiV2, ImmutAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]
+    ref api = Pointer[FlintPluginApiV2, ImmAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]
     if not api.is_valid():
         return Int32(-2)
     var tid = api.register_pod_component(

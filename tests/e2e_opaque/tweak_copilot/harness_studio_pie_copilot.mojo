@@ -105,7 +105,7 @@ def _parse_args() -> Tuple[String, String]:
 def _should_run(id: String, flt: String) -> Bool:
     if flt.byte_length() == 0:
         return True
-    return id.find(flt) >= 0
+    return id.find(flt).or_else(-1) >= 0
 
 
 def _make_studio(w: Int = 1280, h: Int = 720, agent_ws: Bool = False) -> FlintStudioState:
@@ -165,7 +165,7 @@ def _rmdir(path: String):
 
 def _has_toast_title(studio: FlintStudioState, substr: String) -> Bool:
     for i in range(len(studio.toast_mgr.items)):
-        if studio.toast_mgr.items[i].title.find(substr) >= 0:
+        if studio.toast_mgr.items[i].title.find(substr).or_else(-1) >= 0:
             return True
     return False
 
@@ -419,7 +419,7 @@ def t1_f4_04_studio_panel_act_cancel_turn_stops_followups() raises:
         studio.render_editor_frame(1280, 720, dt=Float32(0.016))
 
     assert_equal(studio.agent_runtime.take_ready_followup(studio.agent_bus)[2], "")
-    assert_true(_joined(studio.agent_runtime.acp.take_outbound_log()).find("Followup bridge") < 0)
+    assert_true(_joined(studio.agent_runtime.acp.take_outbound_log()).find("Followup bridge").or_else(-1) < 0)
     studio.shutdown()
 
 
@@ -459,7 +459,7 @@ def t1_f4_05_panel_stop_and_esc_cancel_via_studio() raises:
     for _ in range(3):
         studio.poll_agent_runtime(Float32(0.016))
     assert_equal(studio.agent_runtime.take_ready_followup(studio.agent_bus)[2], "")
-    assert_true(_joined(studio.agent_runtime.acp.take_outbound_log()).find("Should cancel") < 0)
+    assert_true(_joined(studio.agent_runtime.acp.take_outbound_log()).find("Should cancel").or_else(-1) < 0)
     studio.shutdown()
 
 
@@ -529,9 +529,9 @@ def t1_f6_02_steer_busy_headless_agent_cancels_and_steers() raises:
     steer.text = "New direction"
     studio.apply_agent_panel_action(steer)
     assert_true(_has_toast_title(studio, "Steering MockAgent"))
-    assert_true(studio.agent_runtime.pending_prompt.find("[Steering]") >= 0)
-    assert_true(studio.agent_runtime.pending_prompt.find("New direction") >= 0)
-    assert_true(_joined(studio.agent_runtime.acp.take_outbound_log()).find("session/cancel") >= 0)
+    assert_true(studio.agent_runtime.pending_prompt.find("[Steering]").or_else(-1) >= 0)
+    assert_true(studio.agent_runtime.pending_prompt.find("New direction").or_else(-1) >= 0)
+    assert_true(_joined(studio.agent_runtime.acp.take_outbound_log()).find("session/cancel").or_else(-1) >= 0)
     studio.shutdown()
 
 
@@ -547,8 +547,8 @@ def t1_f6_03_steer_idle_ready_agent_sends_immediately() raises:
     studio.apply_agent_panel_action(steer)
     assert_true(_has_toast_title(studio, "Steering MockAgent"))
     var sent = _joined(studio.agent_runtime.acp.take_outbound_log())
-    assert_true(sent.find("[Steering]") >= 0)
-    assert_true(sent.find("Immediate steer") >= 0)
+    assert_true(sent.find("[Steering]").or_else(-1) >= 0)
+    assert_true(sent.find("Immediate steer").or_else(-1) >= 0)
     studio.shutdown()
 
 
@@ -575,7 +575,7 @@ def t1_f6_04_steer_swallows_cancelled_done_keeps_new_turn_open() raises:
     studio.poll_agent_runtime(Float32(0.016))
     var si = studio.agent_bus.find_session_index(aid)
     assert_true(studio.agent_bus.sessions[si].is_busy(), "steered turn must remain busy")
-    assert_true(_joined(studio.agent_runtime.acp.take_outbound_log()).find("Task 2") >= 0)
+    assert_true(_joined(studio.agent_runtime.acp.take_outbound_log()).find("Task 2").or_else(-1) >= 0)
 
     # Second AE_DONE closes Task 2 cleanly
     studio.agent_runtime.acp.feed_text('{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}\n')
@@ -696,8 +696,8 @@ def t1_f7_03_preserved_mark_delivers_user_edits_on_next_turn() raises:
     run2.text = "Turn 2"
     studio.apply_agent_panel_action(run2)
     var sent = _joined(studio.agent_runtime.acp.take_outbound_log())
-    assert_true(sent.find("[User edits]") >= 0)
-    assert_true(sent.find("HandWall") >= 0)
+    assert_true(sent.find("[User edits]").or_else(-1) >= 0)
+    assert_true(sent.find("HandWall").or_else(-1) >= 0)
     studio.shutdown()
 
 
@@ -792,7 +792,7 @@ def t1_f8_02_user_undo_of_agent_edit_reported_and_in_prompt() raises:
     var edits = studio.user_edits_since(studio._agent_turn_tx_mark)
     assert_true(len(edits) >= 1, "user undo of agent edit must be reported by user_edits_since")
     var prompt = studio.compose_agent_prompt("continue", False)
-    assert_true(prompt.find("[User edits]") >= 0)
+    assert_true(prompt.find("[User edits]").or_else(-1) >= 0)
     studio.shutdown()
 
 
@@ -824,7 +824,7 @@ def t1_f8_04_user_direct_edit_reported_with_entity_name() raises:
     _ = studio.spawn_entity("UserLamp", record_undo=True)
     var edits = studio.user_edits_since(mark)
     assert_equal(len(edits), 1)
-    assert_true(edits[0].find("UserLamp") >= 0)
+    assert_true(edits[0].find("UserLamp").or_else(-1) >= 0)
     studio.shutdown()
 
 
@@ -957,8 +957,8 @@ def t1_f9_05_reexport_role_brief_and_session_preamble() raises:
     var b3 = role_brief(ROLE_QA_PLAYTESTER)
     assert_true(b0 != b1 and b1 != b2 and b2 != b3)
     var pre = session_preamble(ROLE_GAMEPLAY_CODER, "/tmp/ws")
-    assert_true(pre.find("TweakPanel") >= 0)
-    assert_true(pre.find("/tmp/ws") >= 0)
+    assert_true(pre.find("TweakPanel").or_else(-1) >= 0)
+    assert_true(pre.find("/tmp/ws").or_else(-1) >= 0)
 
 
 # ============================================================================
@@ -977,10 +977,10 @@ def t1_f10_02_compose_agent_prompt_steering_and_user_edits() raises:
     studio._agent_turn_tx_mark = studio._next_tx_id
     _ = studio.spawn_entity("TorchPost", record_undo=True)
     var composed = studio.compose_agent_prompt("Fix it", True)
-    assert_true(composed.find("[Steering]") >= 0)
-    assert_true(composed.find("[User edits]") >= 0)
-    assert_true(composed.find("TorchPost") >= 0)
-    assert_true(composed.find("Fix it") >= 0)
+    assert_true(composed.find("[Steering]").or_else(-1) >= 0)
+    assert_true(composed.find("[User edits]").or_else(-1) >= 0)
+    assert_true(composed.find("TorchPost").or_else(-1) >= 0)
+    assert_true(composed.find("Fix it").or_else(-1) >= 0)
     studio.shutdown()
 
 
@@ -1004,7 +1004,7 @@ def t1_f10_03_queue_prompt_action_and_auto_dispatch_on_done() raises:
     studio.agent_runtime.acp.feed_text('{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}\n')
     studio.poll_agent_runtime(Float32(0.016))
     assert_equal(studio.agent_runtime.followup_count(), 0)
-    assert_true(_joined(studio.agent_runtime.acp.take_outbound_log()).find("Queued second") >= 0)
+    assert_true(_joined(studio.agent_runtime.acp.take_outbound_log()).find("Queued second").or_else(-1) >= 0)
     studio.shutdown()
 
 
@@ -1411,7 +1411,7 @@ def t2_f6_04_double_steer_rapid_succession_tracks_swallow_done() raises:
     s2.text = "Steer B"
     studio.apply_agent_panel_action(s2)
 
-    assert_true(studio.agent_runtime.pending_prompt.find("Steer B") >= 0)
+    assert_true(studio.agent_runtime.pending_prompt.find("Steer B").or_else(-1) >= 0)
     assert_equal(studio.agent_runtime.swallow_done, 1)
 
     _ = studio.agent_runtime.acp.take_outbound_log()
@@ -1421,8 +1421,8 @@ def t2_f6_04_double_steer_rapid_succession_tracks_swallow_done() raises:
     assert_equal(studio.agent_runtime.swallow_done, 0)
     assert_equal(studio.agent_runtime.pending_prompt, "")
     var sent = _joined(studio.agent_runtime.acp.take_outbound_log())
-    assert_true(sent.find("Steer B") >= 0)
-    assert_true(sent.find("Steer A") < 0)
+    assert_true(sent.find("Steer B").or_else(-1) >= 0)
+    assert_true(sent.find("Steer A").or_else(-1) < 0)
     var si = studio.agent_bus.find_session_index(aid)
     assert_true(studio.agent_bus.sessions[si].is_busy())
 
@@ -1443,15 +1443,15 @@ def t2_f6_05_steer_while_starting_queues_pending_prompt() raises:
     steer.role = ROLE_SCENE_BUILDER
     steer.text = "Early steer"
     studio.apply_agent_panel_action(steer)
-    assert_true(studio.agent_runtime.pending_prompt.find("[Steering]") >= 0)
-    assert_true(studio.agent_runtime.pending_prompt.find("Early steer") >= 0)
+    assert_true(studio.agent_runtime.pending_prompt.find("[Steering]").or_else(-1) >= 0)
+    assert_true(studio.agent_runtime.pending_prompt.find("Early steer").or_else(-1) >= 0)
 
     studio.agent_runtime.acp.feed_text('{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\n')
     studio.poll_agent_runtime(Float32(0.016))
     studio.agent_runtime.acp.feed_text('{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-early"}}\n')
     studio.poll_agent_runtime(Float32(0.016))
     studio.poll_agent_runtime(Float32(0.016))
-    assert_true(_joined(studio.agent_runtime.acp.take_outbound_log()).find("Early steer") >= 0)
+    assert_true(_joined(studio.agent_runtime.acp.take_outbound_log()).find("Early steer").or_else(-1) >= 0)
     studio.shutdown()
 
 
@@ -1588,7 +1588,7 @@ def t2_f7_03_failed_acp_start_preserves_mark() raises:
     r_ok.role = ROLE_SCENE_BUILDER
     r_ok.text = "Recover turn"
     studio.apply_agent_panel_action(r_ok)
-    assert_true(_joined(studio.agent_runtime.acp.take_outbound_log()).find("EditAfterAsyncFail") >= 0)
+    assert_true(_joined(studio.agent_runtime.acp.take_outbound_log()).find("EditAfterAsyncFail").or_else(-1) >= 0)
     studio.shutdown()
 
 
@@ -1664,12 +1664,12 @@ def t2_f8_03_user_undo_redo_all_3_tx_types_spawn_despawn_patch() raises:
     mcp.set_gate_mode(MCP_GATE_AUTO)
     mcp.select_client(1)
     var r_spawn = _mcp_init_and_call(mcp, studio, assets, pool, "ecs.spawn_entity", '{"name":"AgentTri"}')
-    assert_true(r_spawn.find('"ok":true') >= 0, "ecs.spawn_entity failed: " + r_spawn)
+    assert_true(r_spawn.find('"ok":true').or_else(-1) >= 0, "ecs.spawn_entity failed: " + r_spawn)
     var eid = len(studio.entities) - 1
     var r_xform = _mcp_init_and_call(mcp, studio, assets, pool, "entity.set_transform", '{"entity_id":' + String(eid) + ',"position":[3.0,1.0,0.0]}')
-    assert_true(r_xform.find('"ok":true') >= 0, "entity.set_transform failed: " + r_xform)
+    assert_true(r_xform.find('"ok":true').or_else(-1) >= 0, "entity.set_transform failed: " + r_xform)
     var r_despawn = _mcp_init_and_call(mcp, studio, assets, pool, "ecs.despawn_entity", '{"entity_id":' + String(eid) + "}")
-    assert_true(r_despawn.find('"ok":true') >= 0, "ecs.despawn_entity failed: " + r_despawn)
+    assert_true(r_despawn.find('"ok":true').or_else(-1) >= 0, "ecs.despawn_entity failed: " + r_despawn)
     mcp.select_client(0)
 
     # User undoes all 3 agent edits (despawn, patch, spawn)
@@ -1725,7 +1725,7 @@ def t2_f8_06_despawned_entity_formats_cleanly_without_crash() raises:
     assert_true(studio.despawn_entity(eid, record_undo=True))
     var edits = studio.user_edits_since(mark)
     assert_equal(len(edits), 2)
-    assert_true(edits[1].find("Despawn") >= 0)
+    assert_true(edits[1].find("Despawn").or_else(-1) >= 0)
     studio.shutdown()
 
 
@@ -1848,7 +1848,7 @@ def t2_f9_06_role_brief_unknown_and_session_preamble_empty_root() raises:
     var rb = role_brief(255)
     assert_true(rb.byte_length() > 0)
     var sp = session_preamble(ROLE_SCENE_BUILDER, "")
-    assert_true(sp.find(".") >= 0)
+    assert_true(sp.find(".").or_else(-1) >= 0)
 
 
 def t2_f10_04_compose_prompt_empty_and_dead_entities_safe() raises:
@@ -1857,8 +1857,8 @@ def t2_f10_04_compose_prompt_empty_and_dead_entities_safe() raises:
     var eid = studio.spawn_entity("DeadSoon", record_undo=True)
     _ = studio.despawn_entity(eid, record_undo=True)
     var p = studio.compose_agent_prompt("", True)
-    assert_true(p.find("[Steering]") >= 0)
-    assert_true(p.find("[User edits]") >= 0)
+    assert_true(p.find("[Steering]").or_else(-1) >= 0)
+    assert_true(p.find("[User edits]").or_else(-1) >= 0)
     studio.shutdown()
 
 
@@ -1972,8 +1972,8 @@ def t3_02_f4_f7_cancel_and_reprompt_preserves_user_edits_mark() raises:
     studio.poll_agent_runtime(Float32(0.016))
 
     var sent = _joined(studio.agent_runtime.acp.take_outbound_log())
-    assert_true(sent.find("AfterCancelUser") >= 0)
-    assert_true(sent.find("Turn 3") >= 0)
+    assert_true(sent.find("AfterCancelUser").or_else(-1) >= 0)
+    assert_true(sent.find("Turn 3").or_else(-1) >= 0)
     var si = studio.agent_bus.find_session_index(aid)
     assert_true(studio.agent_bus.sessions[si].is_busy())
     studio.shutdown()
@@ -2010,9 +2010,9 @@ def t3_03_f5_f10_queue_two_remove_one_auto_dispatch_with_edits() raises:
     studio.agent_runtime.acp.feed_text('{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}\n')
     studio.poll_agent_runtime(Float32(0.016))
     var sent = _joined(studio.agent_runtime.acp.take_outbound_log())
-    assert_true(sent.find("Keep me") >= 0)
-    assert_true(sent.find("Drop me") < 0)
-    assert_true(sent.find("UserFence") >= 0)
+    assert_true(sent.find("Keep me").or_else(-1) >= 0)
+    assert_true(sent.find("Drop me").or_else(-1) < 0)
+    assert_true(sent.find("UserFence").or_else(-1) >= 0)
     studio.shutdown()
 
 
@@ -2044,10 +2044,10 @@ def t3_04_f6_f7_failed_steer_preserves_mark_then_valid_steer_delivers() raises:
     studio.apply_agent_panel_action(good_steer)
     assert_true(_has_toast_title(studio, "Steering MockAgent"))
     var delivered = studio.agent_runtime.pending_prompt + _joined(studio.agent_runtime.acp.take_outbound_log())
-    assert_true(delivered.find("[Steering]") >= 0)
-    assert_true(delivered.find("[User edits]") >= 0)
-    assert_true(delivered.find("MovedStatue") >= 0)
-    assert_true(delivered.find("Valid redirect") >= 0)
+    assert_true(delivered.find("[Steering]").or_else(-1) >= 0)
+    assert_true(delivered.find("[User edits]").or_else(-1) >= 0)
+    assert_true(delivered.find("MovedStatue").or_else(-1) >= 0)
+    assert_true(delivered.find("Valid redirect").or_else(-1) >= 0)
     assert_true(studio._agent_turn_tx_mark > m1)
     studio.shutdown()
 
@@ -2072,8 +2072,8 @@ def t3_05_f6_f8_steer_carries_undone_agent_spawn_in_user_edits() raises:
     steer.text = "Use lighter arches"
     studio.apply_agent_panel_action(steer)
     var sent = _joined(studio.agent_runtime.acp.take_outbound_log())
-    assert_true(sent.find("[Steering]") >= 0)
-    assert_true(sent.find("[User edits]") >= 0)
+    assert_true(sent.find("[Steering]").or_else(-1) >= 0)
+    assert_true(sent.find("[User edits]").or_else(-1) >= 0)
     studio.shutdown()
 
 
@@ -2111,7 +2111,7 @@ def t3_06_f7_f8_failed_run_preserves_undone_agent_edit_for_next_turn() raises:
     r2.text = "Followup"
     studio.apply_agent_panel_action(r2)
     var sent = _joined(studio.agent_runtime.acp.take_outbound_log())
-    assert_true(sent.find("[User edits]") >= 0)
+    assert_true(sent.find("[User edits]").or_else(-1) >= 0)
     studio.shutdown()
 
 
@@ -2137,7 +2137,7 @@ def t3_07_f8_f10_multi_agent_interleaved_undo_redo_compose() raises:
     var edits = studio.user_edits_since(studio._agent_turn_tx_mark)
     assert_true(len(edits) >= 1)
     var composed = studio.compose_agent_prompt("Agent 2 inspect", False)
-    assert_true(composed.find("[User edits]") >= 0)
+    assert_true(composed.find("[User edits]").or_else(-1) >= 0)
     studio.shutdown()
 
 
@@ -2210,7 +2210,7 @@ def t3_09_f3_f10_pie_tweak_and_copilot_interleaved_clean() raises:
     run.role = ROLE_SCENE_BUILDER
     run.text = "Post-PIE prompt"
     studio.apply_agent_panel_action(run)
-    assert_true(_joined(studio.agent_runtime.acp.take_outbound_log()).find("Post-PIE prompt") >= 0)
+    assert_true(_joined(studio.agent_runtime.acp.take_outbound_log()).find("Post-PIE prompt").or_else(-1) >= 0)
     studio.shutdown()
 
 
@@ -2327,8 +2327,8 @@ def t4_01_multi_turn_copilot_hand_edit_undo_redo_and_steer() raises:
     studio.poll_agent_runtime(Float32(0.016))
     studio.poll_agent_runtime(Float32(0.016))
     var sent = _joined(studio.agent_runtime.acp.take_outbound_log())
-    assert_true(sent.find("[Steering]") >= 0)
-    assert_true(sent.find("Make it warm amber") >= 0)
+    assert_true(sent.find("[Steering]").or_else(-1) >= 0)
+    assert_true(sent.find("Make it warm amber").or_else(-1) >= 0)
     var si = studio.agent_bus.find_session_index(aid)
     assert_true(studio.agent_bus.sessions[si].is_busy())
     studio.agent_runtime.acp.feed_text('{"jsonrpc":"2.0","id":5,"result":{"stopReason":"end_turn"}}\n')
@@ -2380,8 +2380,8 @@ def t4_02_busy_queue_ui_remove_stop_and_immediate_recovery() raises:
     studio.poll_agent_runtime(Float32(0.016))
     studio.poll_agent_runtime(Float32(0.016))
     var sent = _joined(studio.agent_runtime.acp.take_outbound_log())
-    assert_true(sent.find("Recovery prompt") >= 0)
-    assert_true(sent.find("Queued") < 0)
+    assert_true(sent.find("Recovery prompt").or_else(-1) >= 0)
+    assert_true(sent.find("Queued").or_else(-1) < 0)
 
     studio.agent_runtime.acp.feed_text('{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}\n')
     studio.poll_agent_runtime(Float32(0.016))
@@ -2433,7 +2433,7 @@ def t4_03_no_agent_fallback_mark_preservation_and_hot_swap() raises:
     r2.text = "Turn 2"
     studio.apply_agent_panel_action(r2)
     var sent = _joined(studio.agent_runtime.acp.take_outbound_log())
-    assert_true(sent.find("BetweenEdit") >= 0)
+    assert_true(sent.find("BetweenEdit").or_else(-1) >= 0)
     studio.shutdown()
 
 
@@ -2466,7 +2466,7 @@ def t4_04_full_studio_session_copilot_approval_codedrawer_pie() raises:
     var tab_i = studio.code_drawer.show_agent_proposal("src/hero.mojo", "def spd() -> Int:\n    return 5\n", "def spd() -> Int:\n    return 9\n", "Speedup")
     studio.code_drawer.view_mode = CODE_MODE_DIFF_UNIFIED
     assert_true(studio.code_drawer.apply_hunk_decision(0, True))
-    assert_true(studio.code_drawer.tabs[tab_i].text.find("9") >= 0)
+    assert_true(studio.code_drawer.tabs[tab_i].text.find("9").or_else(-1) >= 0)
 
     # Queue + Clear
     var q = AgentPanelAction(PANEL_ACT_QUEUE_PROMPT)

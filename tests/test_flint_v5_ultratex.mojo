@@ -282,7 +282,7 @@ def _test_seed() raises:
         assert_equal(noise.f[at[i]], expected[i])
 
 
-def _test_device_blocks(ctx: DeviceContext) raises:
+def _test_device_blocks(ctx: DeviceContext[]) raises:
     var x = Tensor.zeros([33, 128])
     var m = Tensor.zeros([1, 384])
     for i in range(len(x.f)):
@@ -323,7 +323,7 @@ def _test_device_blocks(ctx: DeviceContext) raises:
         assert_equal(result.f[pos[i]], expected[i])
 
 
-def _test_gpu_projection(ctx: DeviceContext) raises:
+def _test_gpu_projection(ctx: DeviceContext[]) raises:
     var m = 37
     var n = 96
     var k = 64
@@ -357,7 +357,7 @@ def _test_gpu_projection(ctx: DeviceContext) raises:
                 assert_equal(host[r * n + col], Float32(expected))
 
 
-def _test_vae_group_stats(ctx: DeviceContext) raises:
+def _test_vae_group_stats(ctx: DeviceContext[]) raises:
     # One complete 512-element piece and one tail, with a large shared DC offset.
     comptime pixels = 259
     comptime channels = 64
@@ -381,7 +381,7 @@ def _test_vae_group_stats(ctx: DeviceContext) raises:
             assert_true(abs(host[group + 32] - 1 / sqrt(Float32(0.062501))) < 0.00001)
 
 
-def _test_vae_conv[reflect: Bool](ctx: DeviceContext) raises:
+def _test_vae_conv[reflect: Bool](ctx: DeviceContext[]) raises:
     # An asymmetric 3x3 filter exposes tap order, packed channel padding and corner handling.
     comptime side = 4
     var x = ctx.enqueue_create_buffer[DType.float32](16)

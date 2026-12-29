@@ -95,7 +95,7 @@ def test_f40_zero_gameplay_leak_gate(mut ctx: TestContext) raises:
 def test_f40_compiler_provenance_and_clean_stamp(mut ctx: TestContext) raises:
     var stamp = build_stamp()
     var commit = build_commit()
-    var mojo_pos = stamp.find("mojo ")
+    var mojo_pos = stamp.find("mojo ").or_else(-1)
     ctx.assert_true(mojo_pos >= 0 and mojo_pos + 6 <= stamp.byte_length(), "compiler provenance carries Mojo version")
     ctx.assert_true(commit.byte_length() >= 3, "build commit hash is non-empty")
     ctx.assert_true(stamp.byte_length() >= 8, "build stamp valid")
@@ -151,8 +151,8 @@ def test_f40_zero_warnings_compilation(mut ctx: TestContext) raises:
     ctx.cleanup_artifact(probe_bin)
     ctx.cleanup_artifact(log_path)
     ctx.assert_equal(Int(rc), 0, "v5 probe compiles with exit code 0 under --Werror: " + log_str)
-    ctx.assert_true(log_str.find("warning:") < 0, "zero compiler warnings")
-    ctx.assert_true(log_str.find("error:") < 0, "zero compiler errors")
+    ctx.assert_true(log_str.find("warning:").or_else(-1) < 0, "zero compiler warnings")
+    ctx.assert_true(log_str.find("error:").or_else(-1) < 0, "zero compiler errors")
 
 
 def test_f40_float_determinism_contract(mut ctx: TestContext) raises:
@@ -465,29 +465,109 @@ def test_f43_headless_shot_artifact(mut ctx: TestContext) raises:
 def run_all(mut ctx: TestContext) raises:
     ctx.start_suite("T1_M5_CompatGate")
 
-    try: test_f40_pure_mojo_engine_sources(ctx); ctx.record_pass("test_f40_pure_mojo_engine_sources") except e: ctx.record_fail("test_f40_pure_mojo_engine_sources", String(e))
-    try: test_f40_zero_gameplay_leak_gate(ctx); ctx.record_pass("test_f40_zero_gameplay_leak_gate") except e: ctx.record_fail("test_f40_zero_gameplay_leak_gate", String(e))
-    try: test_f40_compiler_provenance_and_clean_stamp(ctx); ctx.record_pass("test_f40_compiler_provenance_and_clean_stamp") except e: ctx.record_fail("test_f40_compiler_provenance_and_clean_stamp", String(e))
-    try: test_f40_zero_warnings_compilation(ctx); ctx.record_pass("test_f40_zero_warnings_compilation") except e: ctx.record_fail("test_f40_zero_warnings_compilation", String(e))
-    try: test_f40_float_determinism_contract(ctx); ctx.record_pass("test_f40_float_determinism_contract") except e: ctx.record_fail("test_f40_float_determinism_contract", String(e))
+    try:
+        test_f40_pure_mojo_engine_sources(ctx)
+        ctx.record_pass("test_f40_pure_mojo_engine_sources")
+    except e:
+        ctx.record_fail("test_f40_pure_mojo_engine_sources", String(e))
+    try:
+        test_f40_zero_gameplay_leak_gate(ctx)
+        ctx.record_pass("test_f40_zero_gameplay_leak_gate")
+    except e:
+        ctx.record_fail("test_f40_zero_gameplay_leak_gate", String(e))
+    try:
+        test_f40_compiler_provenance_and_clean_stamp(ctx)
+        ctx.record_pass("test_f40_compiler_provenance_and_clean_stamp")
+    except e:
+        ctx.record_fail("test_f40_compiler_provenance_and_clean_stamp", String(e))
+    try:
+        test_f40_zero_warnings_compilation(ctx)
+        ctx.record_pass("test_f40_zero_warnings_compilation")
+    except e:
+        ctx.record_fail("test_f40_zero_warnings_compilation", String(e))
+    try:
+        test_f40_float_determinism_contract(ctx)
+        ctx.record_pass("test_f40_float_determinism_contract")
+    except e:
+        ctx.record_fail("test_f40_float_determinism_contract", String(e))
 
-    try: test_f41_neondrift_vehicle_interface(ctx); ctx.record_pass("test_f41_neondrift_vehicle_interface") except e: ctx.record_fail("test_f41_neondrift_vehicle_interface", String(e))
-    try: test_f41_neondrift_city_assets(ctx); ctx.record_pass("test_f41_neondrift_city_assets") except e: ctx.record_fail("test_f41_neondrift_city_assets", String(e))
-    try: test_f41_neondrift_audio_ambience(ctx); ctx.record_pass("test_f41_neondrift_audio_ambience") except e: ctx.record_fail("test_f41_neondrift_audio_ambience", String(e))
-    try: test_f41_neondrift_speed_hud(ctx); ctx.record_pass("test_f41_neondrift_speed_hud") except e: ctx.record_fail("test_f41_neondrift_speed_hud", String(e))
-    try: test_f41_neondrift_replay_scrub(ctx); ctx.record_pass("test_f41_neondrift_replay_scrub") except e: ctx.record_fail("test_f41_neondrift_replay_scrub", String(e))
+    try:
+        test_f41_neondrift_vehicle_interface(ctx)
+        ctx.record_pass("test_f41_neondrift_vehicle_interface")
+    except e:
+        ctx.record_fail("test_f41_neondrift_vehicle_interface", String(e))
+    try:
+        test_f41_neondrift_city_assets(ctx)
+        ctx.record_pass("test_f41_neondrift_city_assets")
+    except e:
+        ctx.record_fail("test_f41_neondrift_city_assets", String(e))
+    try:
+        test_f41_neondrift_audio_ambience(ctx)
+        ctx.record_pass("test_f41_neondrift_audio_ambience")
+    except e:
+        ctx.record_fail("test_f41_neondrift_audio_ambience", String(e))
+    try:
+        test_f41_neondrift_speed_hud(ctx)
+        ctx.record_pass("test_f41_neondrift_speed_hud")
+    except e:
+        ctx.record_fail("test_f41_neondrift_speed_hud", String(e))
+    try:
+        test_f41_neondrift_replay_scrub(ctx)
+        ctx.record_pass("test_f41_neondrift_replay_scrub")
+    except e:
+        ctx.record_fail("test_f41_neondrift_replay_scrub", String(e))
 
-    try: test_f42_rollercoaster_track_spline(ctx); ctx.record_pass("test_f42_rollercoaster_track_spline") except e: ctx.record_fail("test_f42_rollercoaster_track_spline", String(e))
-    try: test_f42_rollercoaster_cart_physics(ctx); ctx.record_pass("test_f42_rollercoaster_cart_physics") except e: ctx.record_fail("test_f42_rollercoaster_cart_physics", String(e))
-    try: test_f42_rollercoaster_g_force_calc(ctx); ctx.record_pass("test_f42_rollercoaster_g_force_calc") except e: ctx.record_fail("test_f42_rollercoaster_g_force_calc", String(e))
-    try: test_f42_rollercoaster_camera_follow(ctx); ctx.record_pass("test_f42_rollercoaster_camera_follow") except e: ctx.record_fail("test_f42_rollercoaster_camera_follow", String(e))
-    try: test_f42_rollercoaster_track_collision(ctx); ctx.record_pass("test_f42_rollercoaster_track_collision") except e: ctx.record_fail("test_f42_rollercoaster_track_collision", String(e))
+    try:
+        test_f42_rollercoaster_track_spline(ctx)
+        ctx.record_pass("test_f42_rollercoaster_track_spline")
+    except e:
+        ctx.record_fail("test_f42_rollercoaster_track_spline", String(e))
+    try:
+        test_f42_rollercoaster_cart_physics(ctx)
+        ctx.record_pass("test_f42_rollercoaster_cart_physics")
+    except e:
+        ctx.record_fail("test_f42_rollercoaster_cart_physics", String(e))
+    try:
+        test_f42_rollercoaster_g_force_calc(ctx)
+        ctx.record_pass("test_f42_rollercoaster_g_force_calc")
+    except e:
+        ctx.record_fail("test_f42_rollercoaster_g_force_calc", String(e))
+    try:
+        test_f42_rollercoaster_camera_follow(ctx)
+        ctx.record_pass("test_f42_rollercoaster_camera_follow")
+    except e:
+        ctx.record_fail("test_f42_rollercoaster_camera_follow", String(e))
+    try:
+        test_f42_rollercoaster_track_collision(ctx)
+        ctx.record_pass("test_f42_rollercoaster_track_collision")
+    except e:
+        ctx.record_fail("test_f42_rollercoaster_track_collision", String(e))
 
-    try: test_f43_harness_failure_detection(ctx); ctx.record_pass("test_f43_harness_failure_detection") except e: ctx.record_fail("test_f43_harness_failure_detection", String(e))
-    try: test_f43_harness_pass_detection(ctx); ctx.record_pass("test_f43_harness_pass_detection") except e: ctx.record_fail("test_f43_harness_pass_detection", String(e))
-    try: test_f43_suite_inventory_manifest(ctx); ctx.record_pass("test_f43_suite_inventory_manifest") except e: ctx.record_fail("test_f43_suite_inventory_manifest", String(e))
-    try: test_f43_artifact_lifecycle(ctx); ctx.record_pass("test_f43_artifact_lifecycle") except e: ctx.record_fail("test_f43_artifact_lifecycle", String(e))
-    try: test_f43_headless_shot_artifact(ctx); ctx.record_pass("test_f43_headless_shot_artifact") except e: ctx.record_fail("test_f43_headless_shot_artifact", String(e))
+    try:
+        test_f43_harness_failure_detection(ctx)
+        ctx.record_pass("test_f43_harness_failure_detection")
+    except e:
+        ctx.record_fail("test_f43_harness_failure_detection", String(e))
+    try:
+        test_f43_harness_pass_detection(ctx)
+        ctx.record_pass("test_f43_harness_pass_detection")
+    except e:
+        ctx.record_fail("test_f43_harness_pass_detection", String(e))
+    try:
+        test_f43_suite_inventory_manifest(ctx)
+        ctx.record_pass("test_f43_suite_inventory_manifest")
+    except e:
+        ctx.record_fail("test_f43_suite_inventory_manifest", String(e))
+    try:
+        test_f43_artifact_lifecycle(ctx)
+        ctx.record_pass("test_f43_artifact_lifecycle")
+    except e:
+        ctx.record_fail("test_f43_artifact_lifecycle", String(e))
+    try:
+        test_f43_headless_shot_artifact(ctx)
+        ctx.record_pass("test_f43_headless_shot_artifact")
+    except e:
+        ctx.record_fail("test_f43_headless_shot_artifact", String(e))
 
 
 def main() raises:

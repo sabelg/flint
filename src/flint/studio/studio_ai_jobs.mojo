@@ -195,7 +195,7 @@ def _mocap_capture_worker_entry(box_addr: Int, _job_idx: Int):
     except err:
         box.ok = False
         box.error_msg = String(err)
-    box.state.store[ordering=Ordering.RELEASE](MOCAP_JOB_READY)
+    box.state.store[ordering=Ordering.release](MOCAP_JOB_READY)
 
 
 
@@ -293,7 +293,7 @@ def ai_package_project(
     if profile.byte_length() > 0 and not is_valid_profile_name(profile):
         return (False, "invalid profile name: " + profile)
     if target.byte_length() > 0:
-        if target.startswith("-") or target.find("..") >= 0:
+        if target.startswith("-") or target.find("..").or_else(-1) >= 0:
             return (False, "invalid target: " + target)
         for b in target.as_bytes():
             if b < 32 or b == 92 or b == 127:
@@ -498,7 +498,7 @@ def _ai_hash_str_u64(s: String) -> UInt64:
 
 
 def _ai_basename(path: String) -> String:
-    var slash = path.rfind("/")
+    var slash = path.rfind("/").or_else(-1)
     return String(path[byte=slash + 1 :]) if slash >= 0 else path
 
 
@@ -519,7 +519,7 @@ def ai_submit_mocap_capture_async(
     last_frame_limit = eff_limit
     if len(job_box) == 0:
         job_box.append(_MocapCaptureJobBox())
-    var st = job_box[0].state.load[ordering=Ordering.ACQUIRE]()
+    var st = job_box[0].state.load[ordering=Ordering.acquire]()
     if st == MOCAP_JOB_RUNNING:
         return (True, "RGBMocap capture already running in background...", 1, Float32(2.0))
     last_used_cpu_fallback = False
@@ -591,7 +591,7 @@ def ai_submit_mocap_capture_async(
     box.used_cpu_fallback = False
     box.error_msg = String("")
     box.take = MocapTake()
-    box.state.store[ordering=Ordering.RELEASE](MOCAP_JOB_RUNNING)
+    box.state.store[ordering=Ordering.release](MOCAP_JOB_RUNNING)
     var box_addr = Int(job_box.unsafe_ptr())
     if pool.workers > 0 and pool.address != 0:
         var h = pool.create(_mocap_capture_worker_entry, box_addr, chunks=1)
@@ -619,7 +619,7 @@ def ai_poll_mocap_capture(
     Returns `(completed_now, toast_msg, toast_level, toast_dur)`."""
     if len(job_box) == 0:
         return (False, String(""), 0, Float32(0.0))
-    if job_box[0].state.load[ordering=Ordering.ACQUIRE]() != MOCAP_JOB_READY:
+    if job_box[0].state.load[ordering=Ordering.acquire]() != MOCAP_JOB_READY:
         return (False, String(""), 0, Float32(0.0))
     if job_handle != NO_JOB and pool.address != 0:
         pool.wait(job_handle)
@@ -635,7 +635,7 @@ def ai_poll_mocap_capture(
     if ok:
         take_out = box.take.copy()
     box.take = MocapTake()
-    box.state.store[ordering=Ordering.RELEASE](MOCAP_JOB_IDLE)
+    box.state.store[ordering=Ordering.release](MOCAP_JOB_IDLE)
     if ok:
         last_used_cpu_fallback = used_cpu_fb
         mocap.raw_take = take_out^

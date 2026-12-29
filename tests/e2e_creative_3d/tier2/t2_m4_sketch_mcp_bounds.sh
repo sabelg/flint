@@ -484,7 +484,7 @@ def main() raises:
         assets,
         pool,
     )
-    if init_resp.find('"protocolVersion":"2025-06-18"') < 0:
+    if init_resp.find('"protocolVersion":"2025-06-18"').or_else(-1) < 0:
         raise Error("initialize did not negotiate protocolVersion 2025-06-18: " + init_resp)
 
     var list_resp = mcp.handle_jsonrpc(
@@ -493,7 +493,7 @@ def main() raises:
         assets,
         pool,
     )
-    if list_resp.find("scene.batch_apply") < 0:
+    if list_resp.find("scene.batch_apply").or_else(-1) < 0:
         raise Error("scene.batch_apply missing from tools/list (M4 pending)")
 
     mcp.set_gate_mode(MCP_GATE_MUTATING)
@@ -505,7 +505,7 @@ def main() raises:
     # 1. Must block ONCE with approval_required=true and zero entities spawned
     var count_before = studio.live_entity_count()
     var blocked = mcp.handle_jsonrpc(batch_req, studio, assets, pool)
-    if blocked.find("approval_required") < 0:
+    if blocked.find("approval_required").or_else(-1) < 0:
         raise Error("scene.batch_apply was not gated under MCP_GATE_MUTATING: " + blocked)
     if studio.live_entity_count() != count_before:
         raise Error("blocked scene.batch_apply mutated entity count")
@@ -517,7 +517,7 @@ def main() raises:
     mcp.allow_tool_once("scene.batch_apply", batch_args)
     var batch_req2 = '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"scene.batch_apply","arguments":' + batch_args + '}}'
     var approved = mcp.handle_jsonrpc(batch_req2, studio, assets, pool)
-    if approved.find("approval_required") >= 0 or approved.find('"isError":false') < 0 or approved.find('"ok":true') < 0:
+    if approved.find("approval_required").or_else(-1) >= 0 or approved.find('"isError":false').or_else(-1) < 0 or approved.find('"ok":true').or_else(-1) < 0:
         raise Error("approved scene.batch_apply did not execute cleanly: " + approved)
     var evs_approved = mcp.take_tool_events()
     if len(evs_approved) < 1 or evs_approved[0].blocked_by_gate:
@@ -528,7 +528,7 @@ def main() raises:
     # 3. Single-use approval must be consumed; calling again must block
     var batch_req3 = '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"scene.batch_apply","arguments":' + batch_args + '}}'
     var blocked_again = mcp.handle_jsonrpc(batch_req3, studio, assets, pool)
-    if blocked_again.find("approval_required") < 0:
+    if blocked_again.find("approval_required").or_else(-1) < 0:
         raise Error("second scene.batch_apply after one-shot approval was not gated")
 
     studio.shutdown()

@@ -226,7 +226,7 @@ def _check_submit_splits(ren: FlintAaaVulkanRenderer, max_splits: Int) raises:
     assert_equal(ren.last_submit_split_count, 1 + flushes + max_splits)
 
 
-def test_2_live_vulkan_bet_f_pixel_pipeline(mut max_ctx: DeviceContext) raises:
+def test_2_live_vulkan_bet_f_pixel_pipeline(mut max_ctx: DeviceContext[]) raises:
     var w = 128
     var h = 96
     var ren = FlintAaaVulkanRenderer(width=w, height=h, max_draws=8192, max_instances=8192)
@@ -424,7 +424,7 @@ def test_2_live_vulkan_bet_f_pixel_pipeline(mut max_ctx: DeviceContext) raises:
     )
 
 
-def test_3_max_gpu_ppo_unfrozen_log_std_and_ml_apis(mut max_ctx: DeviceContext) raises:
+def test_3_max_gpu_ppo_unfrozen_log_std_and_ml_apis(mut max_ctx: DeviceContext[]) raises:
     # 3a. GpuPpoAmpTrainer: unfrozen d_log_std + unaliased joint AMP disc_loss + parallel GPU reductions!
     var num_envs = 256
     var gym_world = BatchedArticulatedWorld(num_envs=num_envs)

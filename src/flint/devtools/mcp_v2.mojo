@@ -82,12 +82,10 @@ from flint.devtools.mcp_transport import (
     send_some_nonblocking,
     send_span_bounded,
 )
+from flint.studio.mcp_art import _shading_mode_from_string, _shading_mode_to_string
+from flint.studio.mcp_ecs import _collider_from_string, _collider_to_string
 from flint.studio.studio_mcp_handlers import (
     McpServerV2,
     _clamp_color_u8,
-    _collider_from_string,
-    _collider_to_string,
     _render_studio_software_preview,
-    _shading_mode_from_string,
-    _shading_mode_to_string,
 )

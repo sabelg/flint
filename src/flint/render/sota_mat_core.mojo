@@ -2226,7 +2226,7 @@ def emit_sota_mat_compose(
 # Renderer-side state
 # ---------------------------------------------------------------------------------------------
 struct SotaMatState(Copyable, Movable):
-    """cvar `r.sota_mat.layered` (`enabled`, default off; env `FLINT_SOTA_MAT=1` turns it on). The LUT block is
+    """`cvar` `r.sota_mat.layered` (`enabled`, default off; env `FLINT_SOTA_MAT=1` turns it on). The LUT block is
     baked on the CPU and written into `buf_materials` the first frame the model is enabled."""
     var enabled: Bool
     var lut_uploaded: Bool

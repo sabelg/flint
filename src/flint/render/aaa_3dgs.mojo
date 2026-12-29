@@ -457,7 +457,7 @@ def _parse_int_ascii(s: String) -> Tuple[Bool, Int]:
         return (False, 0)
     var acc: Int64 = 0
     while i < n:
-        var c = ord(s[byte=i])
+        var c = Int(s.as_bytes()[i])
         if c < 48 or c > 57:
             return (False, 0)
         acc = acc * 10 + Int64(c - 48)

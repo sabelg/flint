@@ -105,10 +105,10 @@ t1_cli_doctor() {
         fail_test "t1_cli_doctor" "exit code ${rc}"
         return
     fi
-    if grep -q "FLINT ENGINE ENVIRONMENT DOCTOR" "${TMPD}/t1_doctor.out" && grep -q "Mojo 1\.2" "${TMPD}/t1_doctor.out"; then
+    if grep -q "FLINT ENGINE ENVIRONMENT DOCTOR" "${TMPD}/t1_doctor.out" && grep -q "Mojo 1\.3" "${TMPD}/t1_doctor.out"; then
         pass_test "t1_cli_doctor"
     else
-        fail_test "t1_cli_doctor" "missing doctor report or Mojo 1.2 status"
+        fail_test "t1_cli_doctor" "missing doctor report or Mojo 1.3 status"
     fi
 }
 

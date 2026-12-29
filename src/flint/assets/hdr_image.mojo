@@ -259,7 +259,7 @@ def _encode_rle_channel(chan: List[UInt8], mut out: List[UInt8]):
 def encode_radiance_hdr(pixels: List[Vec3], width: Int, height: Int) -> List[UInt8]:
     """Encodes linear HDR `Vec3` pixels into a standard Radiance `.hdr` (`32-bit_rle_rgbe`) byte stream."""
     var out = List[UInt8]()
-    if width <= 0 or height <= 0 or width > Int.MAX // height or len(pixels) < width * height:
+    if width <= 0 or height <= 0 or width > Int.max // height or len(pixels) < width * height:
         return out^
     var hdr_txt = "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y " + String(height) + " +X " + String(width) + "\n"
     var hb = hdr_txt.as_bytes()
@@ -576,7 +576,7 @@ struct _ExrMsbReader(Copyable, Movable):
 
     @always_inline
     def _ensure(mut self, need: Int):
-        var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=self.ptr)
+        var p = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=self.ptr)
         while self.bit_cnt < need and self.byte_pos < self.end:
             self.bit_buf = (self.bit_buf << 8) | UInt64(p[unsafe_offset=self.byte_pos])
             self.byte_pos += 1
@@ -927,11 +927,11 @@ def encode_exr_fp16(pixels: List[Vec3], width: Int, height: Int) -> List[UInt8]:
     var out = List[UInt8]()
     if width <= 0 or height <= 0:
         return out^
-    if width > (Int.MAX - 8) // 6:
+    if width > (Int.max - 8) // 6:
         return out^
     var scanline_bytes = width * 3 * 2  # 3 HALF channels * 2 bytes * width
     var chunk_bytes = 8 + scanline_bytes
-    if height > Int.MAX // chunk_bytes or width > Int.MAX // height or len(pixels) < width * height:
+    if height > Int.max // chunk_bytes or width > Int.max // height or len(pixels) < width * height:
         return out^
     _put_le_u32(out, UInt32(EXR_MAGIC))
     _put_le_u32(out, UInt32(2))  # version 2, flags = 0 (single-part scanline)

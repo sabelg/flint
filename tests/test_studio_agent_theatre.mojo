@@ -493,9 +493,9 @@ def test_e2e_code_drawer_proposal_and_problems() raises:
     assert_true(studio.code_drawer.tabs[tab_idx].dirty)
     assert_false(studio.code_drawer.tabs[tab_idx].has_proposal)
     var patched = studio.code_drawer.tabs[tab_idx].text
-    assert_true(patched.find("11.5") >= 0)
-    assert_true(patched.find("-9.8") >= 0)
-    assert_true(patched.find("-14.0") < 0)
+    assert_true(patched.find("11.5").or_else(-1) >= 0)
+    assert_true(patched.find("-9.8").or_else(-1) >= 0)
+    assert_true(patched.find("-14.0").or_else(-1) < 0)
 
     # Mock compiler build output -> ProblemStore populated inside Studio's CodeDrawer
     var jid = studio.agent_runtime.jobs.add_mock_job(JOB_KIND_BUILD_SO, "Build gameplay.so", ".")
@@ -600,7 +600,7 @@ def test_e2e_studio_reexports_agent_launch() raises:
 
     var c = AgentChoice("mock-acp", "Mock", AGENT_SOURCE_ENV)
     assert_true(c.found())
-    assert_true(c.describe().find("Mock") >= 0)
+    assert_true(c.describe().find("Mock").or_else(-1) >= 0)
     assert_equal(agent_command_from_toml('[agent]\ncommand = "codex-acp"\n'), "codex-acp")
     assert_true(len(known_agents()) >= 3)
     assert_equal(find_on_path("definitely-missing-agent-xyz", "/nonexistent"), "")
@@ -615,7 +615,7 @@ def test_e2e_studio_reexports_agent_launch() raises:
     assert_equal(none_c.source, AGENT_SOURCE_NONE)
 
     assert_true(role_brief(ROLE_SCENE_BUILDER) != role_brief(ROLE_GAMEPLAY_CODER))
-    assert_true(session_preamble(ROLE_GAMEPLAY_CODER, ".").find("TweakPanel") >= 0)
+    assert_true(session_preamble(ROLE_GAMEPLAY_CODER, ".").find("TweakPanel").or_else(-1) >= 0)
 
 
 # ---------------------------------------------------------------------------
@@ -638,7 +638,7 @@ def test_e2e_user_edits_since_and_compose_prompt() raises:
     _ = studio.spawn_entity("UserLamp", position=Vec3(1.0, 0.5, 0.0), record_undo=True)
     var user_edits = studio.user_edits_since(mark_user)
     assert_equal(len(user_edits), 1)
-    assert_true(user_edits[0].find("UserLamp") >= 0, user_edits[0])
+    assert_true(user_edits[0].find("UserLamp").or_else(-1) >= 0, user_edits[0])
 
     # Agent performs spawn + transform + despawn via MCP -> NOT reported as user edits
     var mark_after_user = studio._next_tx_id
@@ -682,9 +682,9 @@ def test_e2e_user_edits_since_and_compose_prompt() raises:
     assert_equal(studio._next_tx_id, tx_id_before)
     var after_undos = studio.user_edits_since(studio._agent_turn_tx_mark)
     assert_equal(len(after_undos), 3)
-    assert_true(after_undos[0].find("Undid") >= 0 and after_undos[0].find("AgentPillar") >= 0, after_undos[0])
-    assert_true(after_undos[1].find("Undid") >= 0 and after_undos[1].find("AgentPillar") >= 0, after_undos[1])
-    assert_true(after_undos[2].find("Undid") >= 0 and after_undos[2].find("AgentPillar") >= 0, after_undos[2])
+    assert_true(after_undos[0].find("Undid").or_else(-1) >= 0 and after_undos[0].find("AgentPillar").or_else(-1) >= 0, after_undos[0])
+    assert_true(after_undos[1].find("Undid").or_else(-1) >= 0 and after_undos[1].find("AgentPillar").or_else(-1) >= 0, after_undos[1])
+    assert_true(after_undos[2].find("Undid").or_else(-1) >= 0 and after_undos[2].find("AgentPillar").or_else(-1) >= 0, after_undos[2])
 
     # User redoes once -> _next_tx_id still untouched, agent_id preserved, 4th note recorded
     assert_true(studio.redo())
@@ -692,13 +692,13 @@ def test_e2e_user_edits_since_and_compose_prompt() raises:
     assert_true(studio.undo_stack[len(studio.undo_stack) - 1].agent_id != 0)
     var after_redo = studio.user_edits_since(studio._agent_turn_tx_mark)
     assert_equal(len(after_redo), 4)
-    assert_true(after_redo[3].find("Redid") >= 0 and after_redo[3].find("AgentPillar") >= 0, after_redo[3])
+    assert_true(after_redo[3].find("Redid").or_else(-1) >= 0 and after_redo[3].find("AgentPillar").or_else(-1) >= 0, after_redo[3])
 
     var composed = studio.compose_agent_prompt("Redirect", True)
-    assert_true(composed.find("[Steering]") >= 0, composed)
-    assert_true(composed.find("[User edits]") >= 0, composed)
-    assert_true(composed.find("AgentPillar") >= 0, composed)
-    assert_true(composed.find("Redirect") >= 0, composed)
+    assert_true(composed.find("[Steering]").or_else(-1) >= 0, composed)
+    assert_true(composed.find("[User edits]").or_else(-1) >= 0, composed)
+    assert_true(composed.find("AgentPillar").or_else(-1) >= 0, composed)
+    assert_true(composed.find("Redirect").or_else(-1) >= 0, composed)
 
     # Submitting a prompt advances _agent_turn_history_mark so prior undo/redo notes are cleared
     var aid = _bring_studio_acp_ready(studio, ROLE_SCENE_BUILDER)
@@ -713,7 +713,7 @@ def test_e2e_user_edits_since_and_compose_prompt() raises:
     assert_true(studio.redo())
     var post_prompt_redo = studio.user_edits_since(studio._agent_turn_tx_mark)
     assert_equal(len(post_prompt_redo), 1)
-    assert_true(post_prompt_redo[0].find("Redid") >= 0, post_prompt_redo[0])
+    assert_true(post_prompt_redo[0].find("Redid").or_else(-1) >= 0, post_prompt_redo[0])
 
     assets.close()
     studio.agent_runtime.acp_pool[0].client.stop()
@@ -748,9 +748,9 @@ def test_e2e_steer_no_agent_and_tx_mark_preservation() raises:
     var saw_no_agent = False
     var saw_steering = False
     for ti in range(len(studio_no.toast_mgr.items)):
-        if studio_no.toast_mgr.items[ti].title.find("No AI agent connected") >= 0:
+        if studio_no.toast_mgr.items[ti].title.find("No AI agent connected").or_else(-1) >= 0:
             saw_no_agent = True
-        if studio_no.toast_mgr.items[ti].title.find("Steering") >= 0:
+        if studio_no.toast_mgr.items[ti].title.find("Steering").or_else(-1) >= 0:
             saw_steering = True
     assert_true(saw_no_agent)
     assert_false(saw_steering)
@@ -796,10 +796,10 @@ def test_e2e_steer_no_agent_and_tx_mark_preservation() raises:
             saw_steer_toast = True
     assert_true(saw_steer_toast)
     assert_true(studio.agent_runtime.swallow_done >= 1)
-    assert_true(studio.agent_runtime.pending_prompt.find("[Steering]") >= 0)
-    assert_true(studio.agent_runtime.pending_prompt.find("[User edits]") >= 0)
-    assert_true(studio.agent_runtime.pending_prompt.find("UserWall") >= 0)
-    assert_true(studio.agent_runtime.pending_prompt.find("Steer with edits") >= 0)
+    assert_true(studio.agent_runtime.pending_prompt.find("[Steering]").or_else(-1) >= 0)
+    assert_true(studio.agent_runtime.pending_prompt.find("[User edits]").or_else(-1) >= 0)
+    assert_true(studio.agent_runtime.pending_prompt.find("UserWall").or_else(-1) >= 0)
+    assert_true(studio.agent_runtime.pending_prompt.find("Steer with edits").or_else(-1) >= 0)
     assert_true(studio._agent_turn_tx_mark > m1)
 
     # Feed cancelled response for id=3 -> steered turn stays busy and goes out
@@ -811,8 +811,8 @@ def test_e2e_steer_no_agent_and_tx_mark_preservation() raises:
     var si = studio.agent_bus.find_session_index(aid)
     assert_true(studio.agent_bus.sessions[si].is_busy())
     var sent = _joined_log(studio.agent_runtime.acp_pool[0].client.take_outbound_log())
-    assert_true(sent.find("Steer with edits") >= 0, sent)
-    assert_true(sent.find("UserWall") >= 0, sent)
+    assert_true(sent.find("Steer with edits").or_else(-1) >= 0, sent)
+    assert_true(sent.find("UserWall").or_else(-1) >= 0, sent)
 
     studio.agent_runtime.acp_pool[0].client.stop()
     studio.shutdown()
@@ -935,7 +935,7 @@ def test_e2e_queued_prompts_ui_poll_and_cancel() raises:
     )
     studio.poll_agent_runtime(Float32(1.0 / 60.0))
     assert_equal(studio.agent_runtime.followup_count(), 0)
-    assert_true(_joined_log(studio.agent_runtime.acp_pool[0].client.take_outbound_log()).find("Auto followup") >= 0)
+    assert_true(_joined_log(studio.agent_runtime.acp_pool[0].client.take_outbound_log()).find("Auto followup").or_else(-1) >= 0)
 
     # Queue "Cancelled followup" while Turn 2 (id=4) runs, then Cancel -> cleared and never sent
     var q5 = AgentPanelAction(PANEL_ACT_QUEUE_PROMPT)
@@ -958,7 +958,7 @@ def test_e2e_queued_prompts_ui_poll_and_cancel() raises:
     studio.poll_agent_runtime(Float32(1.0 / 60.0))
     var si = studio.agent_bus.find_session_index(aid)
     assert_false(studio.agent_bus.sessions[si].is_busy())
-    assert_true(_joined_log(studio.agent_runtime.acp_pool[0].client.take_outbound_log()).find("Cancelled followup") < 0)
+    assert_true(_joined_log(studio.agent_runtime.acp_pool[0].client.take_outbound_log()).find("Cancelled followup").or_else(-1) < 0)
 
     studio.agent_runtime.acp_pool[0].client.stop()
     studio.shutdown()
@@ -1014,19 +1014,19 @@ def test_e2e_user_edits_since_branch_overwrite_and_max_undo_eviction() raises:
 
     var branch_edits = studio.user_edits_since(studio._agent_turn_tx_mark)
     assert_equal(len(branch_edits), 2)
-    assert_true(branch_edits[0].find("Undid") >= 0 and branch_edits[0].find("AgentE1") >= 0, branch_edits[0])
-    assert_true(branch_edits[1].find("UserBranch") >= 0, branch_edits[1])
+    assert_true(branch_edits[0].find("Undid").or_else(-1) >= 0 and branch_edits[0].find("AgentE1").or_else(-1) >= 0, branch_edits[0])
+    assert_true(branch_edits[1].find("UserBranch").or_else(-1) >= 0, branch_edits[1])
 
     for i in range(MAX_UNDO_STACK + 10):
         _ = studio.spawn_entity("Flood_" + String(i), position=Vec3(0.0, 0.0, 0.0), record_undo=True)
 
     var ed_def = studio.user_edits_since(studio._agent_turn_tx_mark)
     assert_equal(len(ed_def), 13)
-    assert_true(ed_def[0].find("earlier edits") >= 0, ed_def[0])
+    assert_true(ed_def[0].find("earlier edits").or_else(-1) >= 0, ed_def[0])
 
     var ed_zero = studio.user_edits_since(studio._agent_turn_tx_mark, limit=0)
     assert_equal(len(ed_zero), 1)
-    assert_true(ed_zero[0].find("earlier edits") >= 0, ed_zero[0])
+    assert_true(ed_zero[0].find("earlier edits").or_else(-1) >= 0, ed_zero[0])
 
     var ed_neg = studio.user_edits_since(studio._agent_turn_tx_mark, limit=-1)
     assert_equal(len(ed_neg), 1)

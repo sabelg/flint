@@ -24,6 +24,28 @@ from flint.anim.char_refine import (
     validate_character_model,
 )
 from flint.anim.rig_pipe import eval_rig_pipe, render_rig_contact_sheet_png
+from flint.anim.neko_animator import (
+    run_neko_anim_agent_demo,
+    run_neko_anim_demo,
+    run_neko_anim_presets_suite,
+)
+from flint.procedural.cad_agent_session import (
+    CadAgentSession,
+    run_cadio_agent_demo,
+    run_e1_e4_evidence_suite,
+    run_motor_plate_fit_suite,
+)
+from flint.render.mojo_to_wgsl import (
+    compile_mojo_shader_to_wgsl,
+    sample_mojo_compute_particle_shader,
+    sample_mojo_pbr_raymarch_shader,
+    sample_mojo_texture_pbr_shader,
+    sample_mojo_workgroup_reduce_shader,
+)
+from flint.render.threert_hybrid_bridge import (
+    format_threert_bench_json,
+    run_threert_hybrid_benchmark,
+)
 from flint.assets.city_gis import (
     CityDataset,
     build_yokohama_bay_demo_city,
@@ -802,7 +824,7 @@ def dispatch_mcp_assets_tool(
                 wrote_step = write_file_durable(safe_out, sbuf)
             except e:
                 return (True, True, '{"ok":false,"error":' + json_quote(String(e)) + "}")
-        var has_nauo = step_out.find("NEXT_ASSEMBLY_USAGE_OCCURRENCE") >= 0
+        var has_nauo = step_out.find("NEXT_ASSEMBLY_USAGE_OCCURRENCE").or_else(-1) >= 0
         var preview_len = min(256, step_out.byte_length())
         var out_asm = (
             '{"ok":' + ("true" if step_out.byte_length() > 64 else "false")
@@ -2041,6 +2063,96 @@ def dispatch_mcp_assets_tool(
             + ',"wrote_y4m":' + ("true" if w_y4m else "false")
             + ',"wrote_png":' + ("true" if w_png else "false") + "}",
         )
+    if tool_name == "anim.neko_animator":
+        var mode = _first_str_arg(doc, args_node, "mode", "all")
+        var raw_out = _first_str_arg(doc, args_node, "out_dir", "")
+        var safe_out = String("")
+        if raw_out.byte_length() > 0:
+            try:
+                safe_out = sanitize_output_path(workspace_root, raw_out)
+            except e:
+                return (True, True, '{"ok":false,"error":' + json_quote("sandbox rejected out_dir: " + String(e)) + "}")
+        if mode == "demo":
+            var rep = run_neko_anim_demo(safe_out)
+            var ok = '"all_ok":true' in rep
+            return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"demo","report":' + rep + "}")
+        if mode == "presets":
+            var rep = run_neko_anim_presets_suite()
+            var ok = '"all_ok":true' in rep
+            return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"presets","report":' + rep + "}")
+        if mode == "agent":
+            var rep = run_neko_anim_agent_demo()
+            var ok = '"all_ok":true' in rep
+            return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"agent","report":' + rep + "}")
+        var d_rep = run_neko_anim_demo(safe_out)
+        var p_rep = run_neko_anim_presets_suite()
+        var a_rep = run_neko_anim_agent_demo()
+        var ok = ('"all_ok":true' in d_rep) and ('"all_ok":true' in p_rep) and ('"all_ok":true' in a_rep)
+        return (
+            True,
+            not ok,
+            '{"ok":' + ("true" if ok else "false")
+            + ',"mode":"all","demo":' + d_rep
+            + ',"presets":' + p_rep
+            + ',"agent":' + a_rep + "}",
+        )
+    if tool_name == "cad.agent_verify":
+        var mode = _first_str_arg(doc, args_node, "mode", "fit-test")
+        if mode == "demo":
+            var raw_dir = _first_str_arg(doc, args_node, "work_dir", "build/mcp_cad_agent_demo")
+            var safe_dir: String
+            try:
+                safe_dir = sanitize_output_path(workspace_root, raw_dir)
+            except e:
+                return (True, True, '{"ok":false,"error":' + json_quote("sandbox rejected work_dir: " + String(e)) + "}")
+            var rep = run_cadio_agent_demo(safe_dir)
+            var ok = '"all_ok":true' in rep
+            return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"demo","report":' + rep + "}")
+        if mode == "e1-e4":
+            var rep = run_e1_e4_evidence_suite()
+            var ok = '"all_ok":true' in rep
+            return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"e1-e4","report":' + rep + "}")
+        if mode == "tools":
+            var sess = CadAgentSession()
+            var resp = sess.call("tools.list", "{}")
+            var ok = resp.ok and ('"verbs"' in resp.result_json)
+            return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"tools","result":' + resp.result_json + "}")
+        var rep = run_motor_plate_fit_suite()
+        var ok = '"all_ok":true' in rep
+        return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"fit-test","report":' + rep + "}")
+    if tool_name == "render.threert_benchmark":
+        var scene = _first_str_arg(doc, args_node, "scene", "porcelain_gallery")
+        var merged = doc.boolean(doc.object_get(args_node, "merged"), False)
+        var ray_scale = _first_str_arg(doc, args_node, "ray_scale", "full")
+        var sampling = _first_str_arg(doc, args_node, "sampling", "sobol")
+        var verify_vk = doc.boolean(doc.object_get(args_node, "verify_vulkan"), False)
+        var rep = run_threert_hybrid_benchmark(scene, 32, 24, merged, ray_scale, sampling, verify_vk)
+        return (True, not rep.ok, format_threert_bench_json(rep))
+    if tool_name == "shader.compile_mojo_wgsl":
+        var preset = _first_str_arg(doc, args_node, "preset", "raymarch")
+        var opt_level = doc.integer(doc.object_get(args_node, "opt_level"), 3)
+        var src = sample_mojo_pbr_raymarch_shader()
+        if preset == "compute":
+            src = sample_mojo_compute_particle_shader()
+        elif preset == "texture_pbr":
+            src = sample_mojo_texture_pbr_shader()
+        elif preset == "workgroup_reduce":
+            src = sample_mojo_workgroup_reduce_shader()
+        var r = compile_mojo_shader_to_wgsl(src, opt_level)
+        return (
+            True,
+            not r.ok,
+            '{"ok":' + ("true" if r.ok else "false")
+            + ',"preset":' + json_quote(preset)
+            + ',"opt_level":' + String(r.opt_level)
+            + ',"wgsl_bytes":' + String(r.wgsl.byte_length())
+            + ',"entry_points":' + String(len(r.entry_points))
+            + ',"fma_fused":' + String(r.fma_fused)
+            + ',"licm_hoisted":' + String(r.licm_hoisted)
+            + ',"alu_savings_pct":' + String(r.est_alu_savings_pct)
+            + ',"est_vgprs":' + String(r.est_vgprs)
+            + ',"est_occupancy_pct":' + String(r.est_occupancy_pct) + "}",
+        )
     return (False, False, "")
 
 
@@ -2558,7 +2670,7 @@ def dispatch_mcp_assets_io_tool(
             if target.byte_length() > 0:
                 if profile.byte_length() > 0:
                     return (True, True, '{"ok":false,"error":"cannot specify both profile and target"}', no_async^)
-                if _has_forbidden_path_bytes(target) or target.startswith("-") or target.startswith("/") or target.find("..") >= 0:
+                if _has_forbidden_path_bytes(target) or target.startswith("-") or target.startswith("/") or target.find("..").or_else(-1) >= 0:
                     return (True, True, '{"ok":false,"error":"invalid target"}', no_async^)
                 var is_shorthand = (
                     target == "spark"

@@ -247,12 +247,12 @@ def _gi_parse_f32_opt(s: String, fallback: Float32) -> Float32:
 
 def _shader_type_from_label(s: String) -> Int:
     var low = s.lower()
-    if low.find("vec4") >= 0: return IR_TYPE_VEC4
-    if low.find("vec3") >= 0: return IR_TYPE_VEC3
-    if low.find("vec2") >= 0: return IR_TYPE_VEC2
-    if low.find("bool") >= 0: return IR_TYPE_BOOL
-    if low.find("u32") >= 0: return IR_TYPE_U32
-    if low.find("i32") >= 0: return IR_TYPE_I32
+    if low.find("vec4").or_else(-1) >= 0: return IR_TYPE_VEC4
+    if low.find("vec3").or_else(-1) >= 0: return IR_TYPE_VEC3
+    if low.find("vec2").or_else(-1) >= 0: return IR_TYPE_VEC2
+    if low.find("bool").or_else(-1) >= 0: return IR_TYPE_BOOL
+    if low.find("u32").or_else(-1) >= 0: return IR_TYPE_U32
+    if low.find("i32").or_else(-1) >= 0: return IR_TYPE_I32
     return IR_TYPE_F32
 
 
@@ -260,7 +260,7 @@ def _shader_op_from_label(title: String, subtitle: String, in_count: Int) -> Tup
     """Maps a visual node's title/subtitle to a `ShaderIrGraph` SSA opcode."""
     var t = title.lower()
     var sub = subtitle.lower()
-    if t == "const_f32" or t == "const" or t == "float" or sub.find("const_f32") >= 0:
+    if t == "const_f32" or t == "const" or t == "float" or sub.find("const_f32").or_else(-1) >= 0:
         return (IR_OP_CONST_F32, True)
     if t == "const_u32": return (IR_OP_CONST_U32, True)
     if t == "const_i32": return (IR_OP_CONST_I32, True)
@@ -268,9 +268,9 @@ def _shader_op_from_label(title: String, subtitle: String, in_count: Int) -> Tup
     if t == "param_f32" or t == "param": return (IR_OP_PARAM_F32, True)
     if t == "input": return (IR_OP_INPUT, True)
     if t == "fneg" or t == "neg": return (IR_OP_FNEG, True)
-    if t == "fadd" or t == "add" or sub.find("fadd") >= 0: return (IR_OP_FADD, True)
-    if t == "fsub" or t == "sub" or sub.find("fsub") >= 0: return (IR_OP_FSUB, True)
-    if t == "fmul" or t == "mul" or t == "multiply" or sub.find("fmul") >= 0: return (IR_OP_FMUL, True)
+    if t == "fadd" or t == "add" or sub.find("fadd").or_else(-1) >= 0: return (IR_OP_FADD, True)
+    if t == "fsub" or t == "sub" or sub.find("fsub").or_else(-1) >= 0: return (IR_OP_FSUB, True)
+    if t == "fmul" or t == "mul" or t == "multiply" or sub.find("fmul").or_else(-1) >= 0: return (IR_OP_FMUL, True)
     if t == "fdiv" or t == "div": return (IR_OP_FDIV, True)
     if t == "fma" or t == "mad": return (IR_OP_FMA, True)
     if t == "fabs" or t == "abs": return (IR_OP_FABS, True)
@@ -806,42 +806,42 @@ struct GraphInspectorState(Copyable, Movable, Resource):
                 var dst = self.edges[ei].dst_idx
                 if dst >= 0 and dst < len(self.nodes) and not visited[dst]:
                     children.append(dst)
-        if kind_low.find("selector") >= 0 or sub_low.find("selector") >= 0:
+        if kind_low.find("selector").or_else(-1) >= 0 or sub_low.find("selector").or_else(-1) >= 0:
             src += "    _ = b.begin_selector()  # " + nd.title + "\n"
             for ci in range(len(children)):
                 self._eject_bt_node(children[ci], visited, src, depth + 1)
             src += "    b.end_composite()\n"
-        elif kind_low.find("sequence") >= 0 or sub_low.find("sequence") >= 0:
+        elif kind_low.find("sequence").or_else(-1) >= 0 or sub_low.find("sequence").or_else(-1) >= 0:
             src += "    _ = b.begin_sequence()  # " + nd.title + "\n"
             for ci in range(len(children)):
                 self._eject_bt_node(children[ci], visited, src, depth + 1)
             src += "    b.end_composite()\n"
-        elif kind_low.find("parallel") >= 0 or sub_low.find("parallel") >= 0:
+        elif kind_low.find("parallel").or_else(-1) >= 0 or sub_low.find("parallel").or_else(-1) >= 0:
             src += "    _ = b.begin_parallel()  # " + nd.title + "\n"
             for ci in range(len(children)):
                 self._eject_bt_node(children[ci], visited, src, depth + 1)
             src += "    b.end_composite()\n"
-        elif kind_low.find("invert") >= 0:
+        elif kind_low.find("invert").or_else(-1) >= 0:
             src += "    _ = b.begin_inverter()  # " + nd.title + "\n"
             for ci in range(len(children)):
                 self._eject_bt_node(children[ci], visited, src, depth + 1)
             src += "    b.end_composite()\n"
-        elif kind_low.find("cooldown") >= 0:
+        elif kind_low.find("cooldown").or_else(-1) >= 0:
             src += "    _ = b.begin_cooldown(Float32(" + self._bt_param_str(node_idx, "1.0") + "))  # " + nd.title + "\n"
             for ci in range(len(children)):
                 self._eject_bt_node(children[ci], visited, src, depth + 1)
             src += "    b.end_composite()\n"
-        elif kind_low.find("timeout") >= 0:
+        elif kind_low.find("timeout").or_else(-1) >= 0:
             src += "    _ = b.begin_timeout(Float32(" + self._bt_param_str(node_idx, "2.0") + "))  # " + nd.title + "\n"
             for ci in range(len(children)):
                 self._eject_bt_node(children[ci], visited, src, depth + 1)
             src += "    b.end_composite()\n"
-        elif kind_low.find("repeat") >= 0:
+        elif kind_low.find("repeat").or_else(-1) >= 0:
             src += "    _ = b.begin_repeat()  # " + nd.title + "\n"
             for ci in range(len(children)):
                 self._eject_bt_node(children[ci], visited, src, depth + 1)
             src += "    b.end_composite()\n"
-        elif kind_low.find("wait") >= 0 or sub_low.find("wait") >= 0:
+        elif kind_low.find("wait").or_else(-1) >= 0 or sub_low.find("wait").or_else(-1) >= 0:
             src += "    _ = b.add_wait(Float32(" + self._bt_param_str(node_idx, "0.5") + "))  # " + nd.title + "\n"
         else:
             src += "    _ = b.add_action(" + self._bt_action_id_str(node_idx) + ")  # " + nd.title + " (" + nd.subtitle + ")\n"
@@ -854,7 +854,7 @@ struct GraphInspectorState(Copyable, Movable, Resource):
             return False
         var own = self.params[param_idx].owner_node_id
         var full_name = self.params[param_idx].name
-        var dot_pos = full_name.find(".")
+        var dot_pos = full_name.find(".").or_else(-1)
         var short_name = (
             String(full_name[byte = dot_pos + 1 : full_name.byte_length()])
             if dot_pos >= 0
@@ -1083,16 +1083,16 @@ struct GraphInspectorState(Copyable, Movable, Resource):
                 bc_y = oref
             elif onm == "base_color.z" or onm == "albedo.z" or onm == "color.z":
                 bc_z = oref
-            elif onm.find("albedo") >= 0 or onm.find("color") >= 0:
+            elif onm.find("albedo").or_else(-1) >= 0 or onm.find("color").or_else(-1) >= 0:
                 if outp.type_kind == IR_TYPE_VEC3:
                     albedo_vec_ref = oref
                 else:
                     bc_x = oref
                     bc_y = oref
                     bc_z = oref
-            elif onm.find("rough") >= 0:
+            elif onm.find("rough").or_else(-1) >= 0:
                 rough_ref = oref
-            elif onm.find("metal") >= 0:
+            elif onm.find("metal").or_else(-1) >= 0:
                 metal_ref = oref
             elif onm == "emissive.x":
                 em_x = oref
@@ -1100,14 +1100,14 @@ struct GraphInspectorState(Copyable, Movable, Resource):
                 em_y = oref
             elif onm == "emissive.z":
                 em_z = oref
-            elif onm.find("emiss") >= 0:
+            elif onm.find("emiss").or_else(-1) >= 0:
                 if outp.type_kind == IR_TYPE_VEC3:
                     emiss_vec_ref = oref
                 else:
                     em_x = oref
                     em_y = oref
                     em_z = oref
-            elif onm.find("opac") >= 0 or onm.find("alpha") >= 0:
+            elif onm.find("opac").or_else(-1) >= 0 or onm.find("alpha").or_else(-1) >= 0:
                 opac_ref = oref
         var albedo_expr = (
             albedo_vec_ref
@@ -1690,27 +1690,27 @@ struct GraphInspectorState(Copyable, Movable, Resource):
             var carrier = VFX_CARRIER_BILLBOARD
             var is_force = False
 
-            if t_low.find("ribbon") >= 0 or s_low.find("ribbon") >= 0 or t_low.find("trail") >= 0 or s_low.find("strip") >= 0:
+            if t_low.find("ribbon").or_else(-1) >= 0 or s_low.find("ribbon").or_else(-1) >= 0 or t_low.find("trail").or_else(-1) >= 0 or s_low.find("strip").or_else(-1) >= 0:
                 kind = VFX_KIND_PARTICLE_STRIP
                 role = VFX_ROLE_TRAIL
                 carrier = VFX_CARRIER_STRIP
-            elif t_low.find("mesh") >= 0 or s_low.find("mesh") >= 0 or t_low.find("debris") >= 0:
+            elif t_low.find("mesh").or_else(-1) >= 0 or s_low.find("mesh").or_else(-1) >= 0 or t_low.find("debris").or_else(-1) >= 0:
                 kind = VFX_KIND_MESH
                 role = VFX_ROLE_SUPPORT_FORM
                 carrier = VFX_CARRIER_MESH
-            elif t_low.find("spawn") >= 0 or s_low.find("spawn") >= 0 or t_low.find("emit") >= 0:
+            elif t_low.find("spawn").or_else(-1) >= 0 or s_low.find("spawn").or_else(-1) >= 0 or t_low.find("emit").or_else(-1) >= 0:
                 kind = VFX_KIND_SPAWN_MACHINE
                 role = VFX_ROLE_EVENT_BURST
                 carrier = VFX_CARRIER_BILLBOARD
-            elif t_low.find("light") >= 0 or s_low.find("light") >= 0 or t_low.find("flash") >= 0:
+            elif t_low.find("light").or_else(-1) >= 0 or s_low.find("light").or_else(-1) >= 0 or t_low.find("flash").or_else(-1) >= 0:
                 kind = VFX_KIND_PARTICLE
                 role = VFX_ROLE_LIGHT_SOURCE
                 carrier = VFX_CARRIER_LIGHT
-            elif t_low.find("screen") >= 0 or s_low.find("screen") >= 0 or t_low.find("shock") >= 0:
+            elif t_low.find("screen").or_else(-1) >= 0 or s_low.find("screen").or_else(-1) >= 0 or t_low.find("shock").or_else(-1) >= 0:
                 kind = VFX_KIND_SCREEN
                 role = VFX_ROLE_EVENT_BURST
                 carrier = VFX_CARRIER_SCREEN
-            elif t_low.find("force") >= 0 or s_low.find("force") >= 0 or t_low.find("wind") >= 0 or t_low.find("vortex") >= 0:
+            elif t_low.find("force").or_else(-1) >= 0 or s_low.find("force").or_else(-1) >= 0 or t_low.find("wind").or_else(-1) >= 0 or t_low.find("vortex").or_else(-1) >= 0:
                 kind = VFX_KIND_PARTICLE
                 role = VFX_ROLE_SUPPORT_FORM
                 carrier = VFX_CARRIER_BILLBOARD
@@ -1730,17 +1730,17 @@ struct GraphInspectorState(Copyable, Movable, Resource):
                     continue
                 var pv = p.value
                 var pn = p.name.lower()
-                if pn.find("count") >= 0 or pn.find("rate") >= 0:
+                if pn.find("count").or_else(-1) >= 0 or pn.find("rate").or_else(-1) >= 0:
                     el.spawn_count = max(1, min(100000, Int(pv + Float32(0.5))))
-                elif pn.find("radius") >= 0:
+                elif pn.find("radius").or_else(-1) >= 0:
                     el.spawn_radius = max(Float32(0.01), min(Float32(1000.0), pv))
-                elif pn.find("life") >= 0:
+                elif pn.find("life").or_else(-1) >= 0:
                     el.lifetime = max(Float32(0.05), min(Float32(600.0), pv))
-                elif pn.find("size") >= 0 or pn.find("scale") >= 0:
+                elif pn.find("size").or_else(-1) >= 0 or pn.find("scale").or_else(-1) >= 0:
                     el.size_start = max(Float32(0.01), min(Float32(1000.0), pv))
-                elif pn.find("emiss") >= 0 or pn.find("glow") >= 0:
+                elif pn.find("emiss").or_else(-1) >= 0 or pn.find("glow").or_else(-1) >= 0:
                     el.emissive_boost = max(Float32(0.0), min(Float32(1000.0), pv))
-                elif pn.find("turb") >= 0 or pn.find("force") >= 0 or pn.find("speed") >= 0:
+                elif pn.find("turb").or_else(-1) >= 0 or pn.find("force").or_else(-1) >= 0 or pn.find("speed").or_else(-1) >= 0:
                     el.turbulence_strength = max(Float32(0.0), min(Float32(1000.0), pv))
 
             tree.elements.append(el^)
@@ -1880,14 +1880,14 @@ struct GraphInspectorState(Copyable, Movable, Resource):
                 ref nd = self.nodes[i]
                 var sub_low = nd.subtitle.lower()
                 var op_c = String("RECIPE_OP_TERRAIN")
-                if sub_low.find("spline") >= 0: op_c = String("RECIPE_OP_SPLINE_CARVE")
-                elif sub_low.find("sdf") >= 0: op_c = String("RECIPE_OP_SDF_PROP")
-                elif sub_low.find("wfc") >= 0: op_c = String("RECIPE_OP_WFC_SETTLEMENT")
-                elif sub_low.find("ecology") >= 0: op_c = String("RECIPE_OP_ECOLOGY")
-                elif sub_low.find("brush") >= 0: op_c = String("RECIPE_OP_BRUSH_LEVEL")
-                elif sub_low.find("layout") >= 0: op_c = String("RECIPE_OP_LAYOUT_SOLVE")
-                elif sub_low.find("biome") >= 0 or sub_low.find("scatter") >= 0: op_c = String("RECIPE_OP_BIOME_SCATTER")
-                elif sub_low.find("weather") >= 0: op_c = String("RECIPE_OP_WEATHERING")
+                if sub_low.find("spline").or_else(-1) >= 0: op_c = String("RECIPE_OP_SPLINE_CARVE")
+                elif sub_low.find("sdf").or_else(-1) >= 0: op_c = String("RECIPE_OP_SDF_PROP")
+                elif sub_low.find("wfc").or_else(-1) >= 0: op_c = String("RECIPE_OP_WFC_SETTLEMENT")
+                elif sub_low.find("ecology").or_else(-1) >= 0: op_c = String("RECIPE_OP_ECOLOGY")
+                elif sub_low.find("brush").or_else(-1) >= 0: op_c = String("RECIPE_OP_BRUSH_LEVEL")
+                elif sub_low.find("layout").or_else(-1) >= 0: op_c = String("RECIPE_OP_LAYOUT_SOLVE")
+                elif sub_low.find("biome").or_else(-1) >= 0 or sub_low.find("scatter").or_else(-1) >= 0: op_c = String("RECIPE_OP_BIOME_SCATTER")
+                elif sub_low.find("weather").or_else(-1) >= 0: op_c = String("RECIPE_OP_WEATHERING")
                 var in_list = String("")
                 var in_cnt = 0
                 for ei in range(len(self.edges)):

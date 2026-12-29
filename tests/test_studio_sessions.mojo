@@ -45,11 +45,11 @@ def _assert_parse_error_reported(final: String, file_name: String) raises:
     """A failed build must be a compiler verdict on our file, not a missing compiler: the result
     lists an error diagnostic at `<file>:1` and the compiler output names `<file>:1:`."""
     var flat = _unescape(final)
-    assert_true(flat.find('"compiled":false') >= 0, "a broken entry reports a failed build: " + final)
-    assert_true(flat.find('"severity":"error"') >= 0, "the parse error is an error diagnostic: " + final)
-    assert_true(flat.find(file_name + '","line":1,') >= 0, "the diagnostic points at " + file_name + " line 1: " + final)
-    assert_true(flat.find(file_name + ":1:") >= 0, "the compiler output names " + file_name + ":1: " + final)
-    assert_true(flat.find('"error_count":0') < 0, "error_count must be non-zero: " + final)
+    assert_true(flat.find('"compiled":false').or_else(-1) >= 0, "a broken entry reports a failed build: " + final)
+    assert_true(flat.find('"severity":"error"').or_else(-1) >= 0, "the parse error is an error diagnostic: " + final)
+    assert_true(flat.find(file_name + '","line":1,').or_else(-1) >= 0, "the diagnostic points at " + file_name + " line 1: " + final)
+    assert_true(flat.find(file_name + ":1:").or_else(-1) >= 0, "the compiler output names " + file_name + ":1: " + final)
+    assert_true(flat.find('"error_count":0').or_else(-1) < 0, "error_count must be non-zero: " + final)
 
 
 def _init(mut mcp: McpServerV2, mut studio: FlintStudioState, mut assets: AssetServer, mut pool: JobPool, name: String):
@@ -84,12 +84,12 @@ def test_approvals_are_per_client() raises:
     mcp.allow_tool_once_for_client(1, "ecs.spawn_entity")
     mcp.select_client(2)
     var rb = _spawn_call(mcp, studio, assets, pool)
-    assert_true(rb.find("approval_required") >= 0, "B must still be gated after A was approved: " + rb)
+    assert_true(rb.find("approval_required").or_else(-1) >= 0, "B must still be gated after A was approved: " + rb)
     mcp.select_client(1)
     var ra = _spawn_call(mcp, studio, assets, pool)
-    assert_true(ra.find("approval_required") < 0, "A's approved retry runs: " + ra)
+    assert_true(ra.find("approval_required").or_else(-1) < 0, "A's approved retry runs: " + ra)
     var ra2 = _spawn_call(mcp, studio, assets, pool)
-    assert_true(ra2.find("approval_required") >= 0, "a one-shot approval is used up")
+    assert_true(ra2.find("approval_required").or_else(-1) >= 0, "a one-shot approval is used up")
     mcp.select_client(0)
 
     var evs = mcp.take_tool_events()
@@ -166,12 +166,12 @@ def test_async_build_does_not_block() raises:
     )
     # Structural check, not a stopwatch: the call returned while the compiler was still running,
     # so the very next status poll still reports the build as pending.
-    assert_true(_unescape(r).find('"pending":true') >= 0, "async build reports pending: " + r)
+    assert_true(_unescape(r).find('"pending":true').or_else(-1) >= 0, "async build reports pending: " + r)
     var first_poll = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"code.build_status","arguments":{"build_id":1}}}',
         studio, assets, pool,
     )
-    assert_true(_unescape(first_poll).find('"pending":true') >= 0, "the build is still running after the call returned: " + first_poll)
+    assert_true(_unescape(first_poll).find('"pending":true').or_else(-1) >= 0, "the build is still running after the call returned: " + first_poll)
     assert_true(get_time() - t0 < 30.0, "an async build never waits for the compiler")
     var final = String("")
     var waited = 0
@@ -180,7 +180,7 @@ def test_async_build_does_not_block() raises:
             '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"code.build_status","arguments":{"build_id":1}}}',
             studio, assets, pool,
         )
-        if st.find('"pending":true') < 0:
+        if st.find('"pending":true').or_else(-1) < 0:
             final = st
             break
         _ = external_call["usleep", Int32](UInt32(200000))
@@ -191,7 +191,7 @@ def test_async_build_does_not_block() raises:
         '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"code.build_status","arguments":{"build_id":999}}}',
         studio, assets, pool,
     )
-    assert_true(unknown.find("unknown build_id") >= 0)
+    assert_true(unknown.find("unknown build_id").or_else(-1) >= 0)
 
 
 def test_revert_never_wipes_later_user_edits() raises:

@@ -43,7 +43,8 @@ def _short(x: Float32) -> String:
     var v = Int(abs(Float64(x)) * 10000.0 + 0.5)
     var frac = String(v % 10000)
     while frac.byte_length() < 4:
-        frac = "0" + frac
+        var prefixed = "0" + frac
+        frac = prefixed^
     return ("-" if x < 0 and v > 0 else "") + String(v // 10000) + "." + frac
 
 

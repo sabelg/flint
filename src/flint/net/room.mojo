@@ -105,18 +105,18 @@ comptime NET_PROFILE_WIFI_LOSS: Int = 2
 
 @always_inline
 def _rm_u16_le(ptr: Int, off: Int) -> UInt16:
-    var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=ptr + off)
+    var p = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=ptr + off)
     return UInt16(p[unsafe_offset=0]) | (UInt16(p[unsafe_offset=1]) << 8)
 
 
 @always_inline
 def _rm_u32_le(ptr: Int, off: Int) -> UInt32:
-    return Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=ptr + off).unsafe_load[alignment=1]()
+    return Pointer[UInt32, ImmAnyOrigin](unsafe_from_address=ptr + off).unsafe_load[alignment=1]()
 
 
 @always_inline
 def _rm_u64_le(ptr: Int, off: Int) -> UInt64:
-    return Pointer[UInt64, ImmutAnyOrigin](unsafe_from_address=ptr + off).unsafe_load[alignment=1]()
+    return Pointer[UInt64, ImmAnyOrigin](unsafe_from_address=ptr + off).unsafe_load[alignment=1]()
 
 
 @always_inline
@@ -391,7 +391,7 @@ def room_ctrl_envelope_mac_ptr(
     for b in String("flint-room-ctrl-env-v1").as_bytes():
         msg.append(b)
     if data_ptr != 0 and body_len > 0:
-        var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=data_ptr)
+        var p = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=data_ptr)
         for i in range(body_len):
             msg.append(p[unsafe_offset=i])
     _rm_put_u64_le(msg, nonce)
@@ -418,7 +418,7 @@ def room_ctrl_verify_envelope(
         return (False, False, UInt64(0))
     if not replay_win.would_accept(nonce):
         return (False, True, nonce)
-    var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=data_ptr)
+    var p = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=data_ptr)
     var recv_tag = List[UInt8](capacity=ROOM_CTRL_MAC_BYTES)
     for i in range(ROOM_CTRL_MAC_BYTES):
         recv_tag.append(p[unsafe_offset=body_len + ROOM_CTRL_NONCE_BYTES + i])
@@ -479,7 +479,7 @@ def room_relay_verify_register(
         return (False, False, UInt64(0))
     if not replay_win.would_accept(nonce):
         return (False, True, nonce)
-    var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=data_ptr)
+    var p = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=data_ptr)
     var recv_tag = List[UInt8](capacity=ROOM_CTRL_MAC_BYTES)
     for i in range(ROOM_CTRL_MAC_BYTES):
         recv_tag.append(p[unsafe_offset=RELAY_HEADER_BYTES + ROOM_CTRL_NONCE_BYTES + i])
@@ -500,7 +500,7 @@ def _room_ctrl_mac_fingerprint(data_ptr: Int, mac_offset: Int) -> UInt64:
 
 
 def _room_ctrl_mac_nonzero(data_ptr: Int, mac_offset: Int) -> Bool:
-    var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=data_ptr)
+    var p = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=data_ptr)
     var acc: UInt8 = 0
     for i in range(ROOM_CTRL_MAC_BYTES):
         acc |= p[unsafe_offset=mac_offset + i]
@@ -1212,7 +1212,7 @@ struct RoomDirectoryRelay[T: NetTransport & Deinitable](Movable):
             if tok == 0:
                 self.auth_rejected_packets += 1
                 continue
-            var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=v.data_ptr)
+            var p = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=v.data_ptr)
             var msg_kind = p[unsafe_offset=12]
             var sender_pid = Int(p[unsafe_offset=13])
             var epoch = _rm_u32_le(v.data_ptr, 16)
@@ -1826,7 +1826,7 @@ struct RoomSession[T: NetTransport & Deinitable](Movable):
             return
         if target_pid != self.local_peer_id:
             return
-        var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=data_ptr)
+        var p = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=data_ptr)
         var body_len = length - ROOM_CTRL_HEADER_BYTES
         var body = List[UInt8](capacity=body_len)
         for i in range(body_len):
@@ -2040,7 +2040,7 @@ struct RoomSession[T: NetTransport & Deinitable](Movable):
         if body_len < 8 + AEAD_TAG_BYTES:
             self.aead_auth_failures += 1
             return False
-        var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=data_ptr)
+        var p = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=data_ptr)
         var aad = List[UInt8](capacity=ROOM_CTRL_HEADER_BYTES)
         for i in range(ROOM_CTRL_HEADER_BYTES):
             aad.append(p[unsafe_offset=i])
@@ -2165,7 +2165,7 @@ struct RoomSession[T: NetTransport & Deinitable](Movable):
             var tok = _rm_u64_le(v.data_ptr, 4)
             if tok != self.session_token:
                 continue
-            var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=v.data_ptr)
+            var p = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=v.data_ptr)
             var kind = p[unsafe_offset=12]
             var arg_pid = Int(p[unsafe_offset=13])
             var extra_u16 = Int(_rm_u16_le(v.data_ptr, 14))

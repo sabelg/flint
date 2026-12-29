@@ -129,7 +129,7 @@ def _mcp_init(
         assets,
         pool,
     )
-    assert_true(resp.find('"protocolVersion":"2025-06-18"') >= 0, "MCP init failed: " + resp)
+    assert_true(resp.find('"protocolVersion":"2025-06-18"').or_else(-1) >= 0, "MCP init failed: " + resp)
 
 
 def _mcp_call(
@@ -176,7 +176,7 @@ def test_director_dag_allowlists_and_rollback() raises:
     assert_equal(len(dag.nodes), 4)
     var blocked_trust = dag.begin_stage(DIRECTOR_STAGE_LAYOUT, UInt64(101), 0)
     assert_false(blocked_trust[0])
-    assert_true(blocked_trust[1].find("trust") >= 0)
+    assert_true(blocked_trust[1].find("trust").or_else(-1) >= 0)
 
     # Grant trust -> still enforces zero checkpoint_tx_id rejection & DAG dependencies
     dag.workspace_trusted = True
@@ -329,7 +329,7 @@ def test_persistent_memory_disk_and_scene_diff() raises:
     assert_equal(len(reloaded.decisions), 2)
     assert_equal(len(reloaded.materials), 1)
     assert_equal(len(reloaded.regressions), 1)
-    assert_true(reloaded.style_bible.find("silhouette contrast") >= 0)
+    assert_true(reloaded.style_bible.find("silhouette contrast").or_else(-1) >= 0)
 
     # Compact preamble digest must stay <= 1500 bytes
     var digest = reloaded.build_preamble_digest(1400)
@@ -362,7 +362,7 @@ def test_persistent_memory_disk_and_scene_diff() raises:
     assert_equal(len(diff.moved_ids), 1)
     assert_equal(len(diff.material_changed_ids), 1)
     assert_true(diff.mood_changed)
-    assert_true(diff.to_json().find("Archway") >= 0)
+    assert_true(diff.to_json().find("Archway").or_else(-1) >= 0)
 
 
 def test_docked_profiler_timeline_and_brushes() raises:
@@ -382,8 +382,8 @@ def test_docked_profiler_timeline_and_brushes() raises:
     custom_passes.append(AaaGpuPassTiming("DeferredLighting", UInt64(2_100_000), 2.10))
     var alias = RgAliasingMetrics(64 * 1024 * 1024, 32 * 1024 * 1024, 32 * 1024 * 1024, Float32(0.5), 4, 3)
     prof.push_frame(Float32(1.4), Float32(4.8), custom_passes, alias)
-    assert_true(prof.identify_bottleneck().find("DeferredLighting") >= 0)
-    assert_true(prof.to_breakdown_json().find("33554432") >= 0)
+    assert_true(prof.identify_bottleneck().find("DeferredLighting").or_else(-1) >= 0)
+    assert_true(prof.to_breakdown_json().find("33554432").or_else(-1) >= 0)
 
     var ui = UiContext()
     var theme = StudioTheme()
@@ -445,7 +445,7 @@ def test_docked_profiler_timeline_and_brushes() raises:
     assert_true(brush.ai_lasso.active)
     assert_equal(len(brush.ai_lasso.contained_editor_ids), 1)
     assert_equal(brush.ai_lasso.contained_editor_ids[0], UInt64(77))
-    assert_true(brush.ai_lasso.to_mcp_json().find("77") >= 0)
+    assert_true(brush.ai_lasso.to_mcp_json().find("77").or_else(-1) >= 0)
 
     # ViewportHud VHUD_TOOL_BRUSH + brush overlay rendering
     var vhud = ViewportHud()
@@ -529,79 +529,79 @@ def test_live_mcp_v2_studio2_endpoints() raises:
 
     # 1. tools/list & resources/list include all Studio 2.0 surfaces
     var tlist = mcp.handle_jsonrpc('{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}', studio, assets, pool)
-    assert_true(tlist.find('"memory.read"') >= 0)
-    assert_true(tlist.find('"memory.write"') >= 0)
-    assert_true(tlist.find('"director.plan"') >= 0)
-    assert_true(tlist.find('"director.step"') >= 0)
-    assert_true(tlist.find('"director.scrub_and_capture"') >= 0)
-    assert_true(tlist.find('"studio.ratchet_verify"') >= 0)
-    assert_true(tlist.find('"profiler.capture_frame_breakdown"') >= 0)
-    assert_true(tlist.find('"brush.configure_and_stroke"') >= 0)
-    assert_true(tlist.find('"ide.open"') >= 0)
+    assert_true(tlist.find('"memory.read"').or_else(-1) >= 0)
+    assert_true(tlist.find('"memory.write"').or_else(-1) >= 0)
+    assert_true(tlist.find('"director.plan"').or_else(-1) >= 0)
+    assert_true(tlist.find('"director.step"').or_else(-1) >= 0)
+    assert_true(tlist.find('"director.scrub_and_capture"').or_else(-1) >= 0)
+    assert_true(tlist.find('"studio.ratchet_verify"').or_else(-1) >= 0)
+    assert_true(tlist.find('"profiler.capture_frame_breakdown"').or_else(-1) >= 0)
+    assert_true(tlist.find('"brush.configure_and_stroke"').or_else(-1) >= 0)
+    assert_true(tlist.find('"ide.open"').or_else(-1) >= 0)
 
     var rlist = mcp.handle_jsonrpc('{"jsonrpc":"2.0","id":3,"method":"resources/list","params":{}}', studio, assets, pool)
-    assert_true(rlist.find('"flint://memory/decisions"') >= 0)
-    assert_true(rlist.find('"flint://memory/style_bible"') >= 0)
-    assert_true(rlist.find('"flint://memory/digest"') >= 0)
+    assert_true(rlist.find('"flint://memory/decisions"').or_else(-1) >= 0)
+    assert_true(rlist.find('"flint://memory/style_bible"').or_else(-1) >= 0)
+    assert_true(rlist.find('"flint://memory/digest"').or_else(-1) >= 0)
 
     # 2. memory.write -> persisted `.flint/memory/` -> memory.read + flint://memory/decisions
     var mw = _mcp_call(
         mcp, studio, assets, pool, 4, "memory.write",
         '{"scope":"decisions","key":"hero_mood","value":"golden_hour","category":"art_direction","pinned":true}',
     )
-    assert_true(mw.find('"ok":true') >= 0 and mw.find('"persisted":true') >= 0, mw)
+    assert_true(mw.find('"ok":true').or_else(-1) >= 0 and mw.find('"persisted":true').or_else(-1) >= 0, mw)
     assert_true(file_size(ws + "/.flint/memory/decisions.json") > 10)
 
     var mr = _mcp_call(mcp, studio, assets, pool, 5, "memory.read", '{"scope":"decisions","key":"hero_mood"}')
-    assert_true(mr.find("golden_hour") >= 0, mr)
+    assert_true(mr.find("golden_hour").or_else(-1) >= 0, mr)
 
     var rread = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":6,"method":"resources/read","params":{"uri":"flint://memory/decisions"}}',
         studio, assets, pool,
     )
-    assert_true(rread.find("golden_hour") >= 0, rread)
+    assert_true(rread.find("golden_hour").or_else(-1) >= 0, rread)
 
     # 3. director.plan + director.step (allowlist check + stage completion)
     var dp = _mcp_call(mcp, studio, assets, pool, 7, "director.plan", '{"workflow":"brief_to_playable","goal":"Harbor demo","trust_workspace":true}')
-    assert_true(dp.find('"ok":true') >= 0 and dp.find('"Layout"') >= 0, dp)
+    assert_true(dp.find('"ok":true').or_else(-1) >= 0 and dp.find('"Layout"').or_else(-1) >= 0, dp)
     var db = _mcp_call(mcp, studio, assets, pool, 8, "director.step", '{"stage_id":0,"action":"begin"}')
-    assert_true(db.find('"ok":true') >= 0 and db.find('"checkpoint_tx_id"') >= 0, db)
+    assert_true(db.find('"ok":true').or_else(-1) >= 0 and db.find('"checkpoint_tx_id"').or_else(-1) >= 0, db)
     var dc = _mcp_call(mcp, studio, assets, pool, 9, "director.step", '{"stage_id":3,"action":"check_tool","tool_name":"ecs.spawn_entity"}')
-    assert_true(dc.find('"allowed":false') >= 0, dc)
+    assert_true(dc.find('"allowed":false').or_else(-1) >= 0, dc)
 
     # 4. studio.gate_define + studio.ratchet_verify
     var gd = _mcp_call(mcp, studio, assets, pool, 10, "studio.gate_define", '{"max_floating":0,"max_flip_mean":0.25}')
-    assert_true(gd.find('"ok":true') >= 0, gd)
+    assert_true(gd.find('"ok":true').or_else(-1) >= 0, gd)
     var rv = _mcp_call(mcp, studio, assets, pool, 11, "studio.ratchet_verify", '{"width":96,"height":64}')
-    assert_true(rv.find('"ok":true') >= 0 and rv.find('"verdict"') >= 0, rv)
+    assert_true(rv.find('"ok":true').or_else(-1) >= 0 and rv.find('"verdict"').or_else(-1) >= 0, rv)
 
     # 5. director.scrub_and_capture -> writes real PNG and returns deterministic eval_hash
     var sc = _mcp_call(
         mcp, studio, assets, pool, 12, "director.scrub_and_capture",
         '{"time_sec":2.0,"width":128,"height":96,"output_path":"shots/timeline_2s.png"}',
     )
-    assert_true(sc.find('"ok":true') >= 0 and sc.find('"eval_hash"') >= 0, sc)
+    assert_true(sc.find('"ok":true').or_else(-1) >= 0 and sc.find('"eval_hash"').or_else(-1) >= 0, sc)
     var dec = decode_png(read_bytes(ws + "/shots/timeline_2s.png"))
     assert_true(dec.valid and dec.width == 128 and dec.height == 96)
 
     # 6. profiler.capture_frame_breakdown
     var pr = _mcp_call(mcp, studio, assets, pool, 13, "profiler.capture_frame_breakdown", "{}")
-    assert_true(pr.find('"ok":true') >= 0 and pr.find('"aliasing"') >= 0 and pr.find('"gpu_passes"') >= 0, pr)
+    assert_true(pr.find('"ok":true').or_else(-1) >= 0 and pr.find('"aliasing"').or_else(-1) >= 0 and pr.find('"gpu_passes"').or_else(-1) >= 0, pr)
 
     # 7. brush.configure_and_stroke (ai_lasso) + brush.get_ai_region
     var br = _mcp_call(
         mcp, studio, assets, pool, 14, "brush.configure_and_stroke",
         '{"mode":"ai_lasso","radius_m":2.0,"prompt_hint":"lanterns around courtyard","points":[[-3,0,-3],[3,0,-3],[3,0,3],[-3,0,3]]}',
     )
-    assert_true(br.find('"ok":true') >= 0 and br.find("lanterns around courtyard") >= 0, br)
+    assert_true(br.find('"ok":true').or_else(-1) >= 0 and br.find("lanterns around courtyard").or_else(-1) >= 0, br)
     var rg = _mcp_call(mcp, studio, assets, pool, 15, "brush.get_ai_region", "{}")
-    assert_true(rg.find('"active":true') >= 0 and rg.find('"bounds_min"') >= 0, rg)
+    assert_true(rg.find('"active":true').or_else(-1) >= 0 and rg.find('"bounds_min"').or_else(-1) >= 0, rg)
 
     # 8. ide.open (valid workspace file succeeds; traversal outside workspace is rejected!)
     var io_ok = _mcp_call(mcp, studio, assets, pool, 16, "ide.open", '{"path":"src/demo_scene.mojo","line":2,"col":5}')
-    assert_true(io_ok.find('"ok":true') >= 0 and io_ok.find('vscode://file/') >= 0, io_ok)
+    assert_true(io_ok.find('"ok":true').or_else(-1) >= 0 and io_ok.find('vscode://file/').or_else(-1) >= 0, io_ok)
     var io_bad = _mcp_call(mcp, studio, assets, pool, 17, "ide.open", '{"path":"../../etc/passwd","line":1,"col":1}')
-    assert_true(io_bad.find('"ok":false') >= 0, io_bad)
+    assert_true(io_bad.find('"ok":false').or_else(-1) >= 0, io_bad)
 
 
 def main() raises:

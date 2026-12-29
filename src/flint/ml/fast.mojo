@@ -87,7 +87,7 @@ def _uop(op: Int, x: V8) -> V8:
 
 
 def _ew_worker(ctx_addr: Int, job: Int):
-    var c = Pointer[_EwCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)
+    var c = Pointer[_EwCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)
     var e0 = job * CHUNK
     var e1 = min(c[].n, e0 + CHUNK)
     var pa = fptr_at(c[].a)
@@ -235,7 +235,7 @@ struct _RowCtx(Movable):
 
 
 def _gather_worker(ctx_addr: Int, job: Int):
-    var c = Pointer[_RowCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)
+    var c = Pointer[_RowCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)
     var ip = Pointer[Int, MutAnyOrigin](unsafe_from_address=c[].idx)
     var r0 = job * c[].per_job
     var r1 = min(c[].rows, r0 + c[].per_job)
@@ -277,7 +277,7 @@ def par_gather_rows(mut pool: JobPool, data: Tensor, idx: Tensor, axis: Int) rai
 
 
 def _ln_worker(ctx_addr: Int, job: Int):
-    var c = Pointer[_RowCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)
+    var c = Pointer[_RowCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)
     var n = c[].width
     var ps = fptr_at(c[].src)
     var pd = fptr_at(c[].dst)
@@ -396,7 +396,7 @@ struct _TrCtx(Movable):
 
 def _tr_worker(ctx_addr: Int, job: Int):
     """Job = (x, h): copies one head of one batch."""
-    var c = Pointer[_TrCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)
+    var c = Pointer[_TrCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)
     var S = c[].S
     var H = c[].H
     var D = c[].D
@@ -414,7 +414,7 @@ def _tr_worker(ctx_addr: Int, job: Int):
 
 
 def _att_worker(ctx_addr: Int, job: Int):
-    var c = Pointer[_AttCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)
+    var c = Pointer[_AttCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)
     var S = c[].S
     var H = c[].H
     var D = c[].D
@@ -489,7 +489,7 @@ def _att_worker(ctx_addr: Int, job: Int):
 
 
 def attention(mut pool: JobPool, q: Tensor, k: Tensor, v: Tensor, scale: Float32) raises -> Tensor:
-    """softmax(scale * Q K^T) V per head: Q [X.., L, H, D], K and V [X.., S, H, D] -> [X.., L, H, D]."""
+    """`softmax`(scale * Q K^T) V per head: Q [X.., L, H, D], K and V [X.., S, H, D] -> [X.., L, H, D]."""
     var r = q.rank()
     if r < 3 or k.rank() != r or v.rank() != r or not q.is_float() or not k.is_float() or not v.is_float():
         return Tensor()

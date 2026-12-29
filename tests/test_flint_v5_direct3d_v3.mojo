@@ -219,7 +219,7 @@ def test_sparse_dit_forward_x0_sampler_and_end_to_end() raises:
         Direct3DRefineOptions(steps=2, guidance_scale=2.0, max_tokens=16, target_game_faces=24, seed=7),
     )
     assert_true(res.patch_count > 0)
-    assert_true(res.to_json(compact=True).find("\"patches\":") >= 0)
+    assert_true(res.to_json(compact=True).find("\"patches\":").or_else(-1) >= 0)
 
     # Verify SafeTensors checkpoint loader compiles & surfaces clean error on missing path
     var caught_missing = False

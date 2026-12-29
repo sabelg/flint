@@ -68,7 +68,7 @@ def _mcp_init(
         assets,
         pool,
     )
-    assert_true(resp.find('"protocolVersion":"2025-06-18"') >= 0, "MCP init failed: " + resp)
+    assert_true(resp.find('"protocolVersion":"2025-06-18"').or_else(-1) >= 0, "MCP init failed: " + resp)
 
 
 def _mcp_call(
@@ -151,20 +151,20 @@ def test_audio_deck_and_audio_copilot_mcp() raises:
 
     # tools/list exposes all new Bet I MCP tools
     var tlist = mcp.handle_jsonrpc('{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}', studio, assets, pool)
-    assert_true(tlist.find('"audio.eval_cycles_pattern"') >= 0, "Missing audio.eval_cycles_pattern")
-    assert_true(tlist.find('"audio.inspect_spectrum_lufs"') >= 0, "Missing audio.inspect_spectrum_lufs")
-    assert_true(tlist.find('"studio.inspect_graph"') >= 0, "Missing studio.inspect_graph")
-    assert_true(tlist.find('"flook.set_wipe"') >= 0, "Missing flook.set_wipe")
-    assert_true(tlist.find('"gym.control"') >= 0, "Missing gym.control")
+    assert_true(tlist.find('"audio.eval_cycles_pattern"').or_else(-1) >= 0, "Missing audio.eval_cycles_pattern")
+    assert_true(tlist.find('"audio.inspect_spectrum_lufs"').or_else(-1) >= 0, "Missing audio.inspect_spectrum_lufs")
+    assert_true(tlist.find('"studio.inspect_graph"').or_else(-1) >= 0, "Missing studio.inspect_graph")
+    assert_true(tlist.find('"flook.set_wipe"').or_else(-1) >= 0, "Missing flook.set_wipe")
+    assert_true(tlist.find('"gym.control"').or_else(-1) >= 0, "Missing gym.control")
 
     # Evaluate a real Cycles pattern via Audio Copilot MCP
     var ev = _mcp_call(
         mcp, studio, assets, pool, 3, "audio.eval_cycles_pattern",
         '{"code":"d1 $ s \\"bd sn hh*4\\" # gain 0.85","bpm":124.0,"duration_sec":0.35}',
     )
-    assert_true(ev.find('"ok":true') >= 0, ev)
-    assert_true(ev.find('"band_energies":[') >= 0, ev)
-    assert_true(ev.find('"integrated_lufs":') >= 0, ev)
+    assert_true(ev.find('"ok":true').or_else(-1) >= 0, ev)
+    assert_true(ev.find('"band_energies":[').or_else(-1) >= 0, ev)
+    assert_true(ev.find('"integrated_lufs":').or_else(-1) >= 0, ev)
 
     var ad_opt = studio.app.resources.get_ptr[AudioDeckPanelState]()
     assert_true(Bool(ad_opt))
@@ -184,13 +184,13 @@ def test_audio_deck_and_audio_copilot_mcp() raises:
         mcp, studio, assets, pool, 4, "audio.inspect_spectrum_lufs",
         '{"duration_sec":0.3,"include_biome":true,"target_lufs":-16.0}',
     )
-    assert_true(insp.find('"ok":true') >= 0, insp)
-    assert_true(insp.find('"spectral_centroid_hz":') >= 0, insp)
-    assert_true(insp.find('"clipping_samples":') >= 0, insp)
+    assert_true(insp.find('"ok":true').or_else(-1) >= 0, insp)
+    assert_true(insp.find('"spectral_centroid_hz":').or_else(-1) >= 0, insp)
+    assert_true(insp.find('"clipping_samples":').or_else(-1) >= 0, insp)
 
     # Syntax errors must fail cleanly without crashing
     var bad = _mcp_call(mcp, studio, assets, pool, 5, "audio.eval_cycles_pattern", '{"code":"((("}')
-    assert_true(bad.find('"ok":false') >= 0, bad)
+    assert_true(bad.find('"ok":false').or_else(-1) >= 0, bad)
 
     # Clipping detector catches overdriven PCM accurately
     var hot_pcm = List[Float32](capacity=4096)
@@ -222,9 +222,9 @@ def test_graph_inspector_read_debug_and_eject_to_mojo() raises:
 
     # 1. SurfaceShader SSA IR inspection + 1-click Eject to Mojo
     var sh_r = _mcp_call(mcp, studio, assets, pool, 2, "studio.inspect_graph", '{"mode":"shader_ir","eject_mojo":true}')
-    assert_true(sh_r.find('"ok":true') >= 0, sh_r)
-    assert_true(sh_r.find('"read_only_debug":true') >= 0, sh_r)
-    assert_true(sh_r.find("def eval_ejected_surface") >= 0, "Must emit valid Mojo SurfaceShader source: " + sh_r)
+    assert_true(sh_r.find('"ok":true').or_else(-1) >= 0, sh_r)
+    assert_true(sh_r.find('"read_only_debug":true').or_else(-1) >= 0, sh_r)
+    assert_true(sh_r.find("def eval_ejected_surface").or_else(-1) >= 0, "Must emit valid Mojo SurfaceShader source: " + sh_r)
 
     # 2. Live BehaviorTree entity inspection + state badges
     var npc_eid = studio.spawn_entity(name="GuardNPC", position=Vec3(2.0, 0.5, 0.0), record_undo=True)
@@ -244,20 +244,20 @@ def test_graph_inspector_read_debug_and_eject_to_mojo() raises:
         mcp, studio, assets, pool, 3, "studio.inspect_graph",
         '{"mode":"behavior_tree","entity_id":' + String(npc_eid) + ',"eject_mojo":true}',
     )
-    assert_true(bt_r.find('"ok":true') >= 0, bt_r)
-    assert_true(bt_r.find('"RUNNING"') >= 0, "Must surface live BT_RUNNING state badge: " + bt_r)
-    assert_true(bt_r.find("def build_ejected_behavior_tree") >= 0, bt_r)
+    assert_true(bt_r.find('"ok":true').or_else(-1) >= 0, bt_r)
+    assert_true(bt_r.find('"RUNNING"').or_else(-1) >= 0, "Must surface live BT_RUNNING state badge: " + bt_r)
+    assert_true(bt_r.find("def build_ejected_behavior_tree").or_else(-1) >= 0, bt_r)
 
     # 3. WorldRecipeGraph live sync + cache badges + safe F6 param tweak + Eject to Mojo
     var wr_b = _mcp_call(mcp, studio, assets, pool, 4, "world.build_recipe", '{"grid_size":12,"amplitude_m":8.0,"spawn":false}')
-    assert_true(wr_b.find('"ok":true') >= 0, wr_b)
+    assert_true(wr_b.find('"ok":true').or_else(-1) >= 0, wr_b)
     var wr_r = _mcp_call(
         mcp, studio, assets, pool, 5, "studio.inspect_graph",
         '{"mode":"world_recipe","param_name":"Terrain.amplitude_m","param_value":14.5,"eject_mojo":true}',
     )
-    assert_true(wr_r.find('"ok":true') >= 0, wr_r)
-    assert_true(wr_r.find('"mode":"world_recipe"') >= 0, wr_r)
-    assert_true(wr_r.find("def build_ejected_world_recipe") >= 0, wr_r)
+    assert_true(wr_r.find('"ok":true').or_else(-1) >= 0, wr_r)
+    assert_true(wr_r.find('"mode":"world_recipe"').or_else(-1) >= 0, wr_r)
+    assert_true(wr_r.find("def build_ejected_world_recipe").or_else(-1) >= 0, wr_r)
     var gi_opt = studio.app.resources.get_ptr[GraphInspectorState]()
     assert_true(Bool(gi_opt) and gi_opt.value()[unsafe_offset=0].mode == GRAPH_MODE_WORLD_RECIPE)
     assert_true(gi_opt.value()[unsafe_offset=0].eject_count >= 3)
@@ -286,9 +286,9 @@ def test_flook_drawer_and_ab_wipe_curtain() raises:
         mcp, studio, assets, pool, 2, "flook.set_wipe",
         '{"enabled":true,"wipe_x_norm":0.42,"preset":"spiderverse","save_path":"build/hero_look.flook"}',
     )
-    assert_true(w1.find('"ok":true') >= 0, w1)
-    assert_true(w1.find('"saved":true') >= 0, w1)
-    assert_true(w1.find('"wipe_enabled":true') >= 0, w1)
+    assert_true(w1.find('"ok":true').or_else(-1) >= 0, w1)
+    assert_true(w1.find('"saved":true').or_else(-1) >= 0, w1)
+    assert_true(w1.find('"wipe_enabled":true').or_else(-1) >= 0, w1)
     assert_equal(studio.flook_profile.name, "spiderverse_halftone")
     assert_true(file_size(ws + "/build/hero_look.flook") > 100)
 
@@ -301,11 +301,11 @@ def test_flook_drawer_and_ab_wipe_curtain() raises:
 
     # Switch to arcane, then reload saved spiderverse .flook file to verify lossless roundtrip
     var w2 = _mcp_call(mcp, studio, assets, pool, 3, "flook.set_wipe", '{"preset":"arcane","wipe_x_norm":0.75}')
-    assert_true(w2.find('"ok":true') >= 0, w2)
+    assert_true(w2.find('"ok":true').or_else(-1) >= 0, w2)
     assert_equal(studio.flook_profile.name, "arcane_painterly")
 
     var w3 = _mcp_call(mcp, studio, assets, pool, 4, "flook.set_wipe", '{"load_path":"build/hero_look.flook"}')
-    assert_true(w3.find('"ok":true') >= 0, w3)
+    assert_true(w3.find('"ok":true').or_else(-1) >= 0, w3)
     assert_equal(studio.flook_profile.name, "spiderverse_halftone")
 
 
@@ -330,9 +330,9 @@ def test_flintgym_64_arena_panel_and_safetensors_export() raises:
         mcp, studio, assets, pool, 2, "gym.control",
         '{"action":"step","num_arenas":64,"iterations":2,"pose_track":1.4,"amp_style":0.75}',
     )
-    assert_true(g1.find('"ok":true') >= 0, g1)
-    assert_true(g1.find('"num_arenas":64') >= 0, g1)
-    assert_true(g1.find('"iteration":2') >= 0, g1)
+    assert_true(g1.find('"ok":true').or_else(-1) >= 0, g1)
+    assert_true(g1.find('"num_arenas":64').or_else(-1) >= 0, g1)
+    assert_true(g1.find('"iteration":2').or_else(-1) >= 0, g1)
 
     var fg_opt = studio.app.resources.get_ptr[FlintGymPanelState]()
     assert_true(Bool(fg_opt))
@@ -346,16 +346,16 @@ def test_flintgym_64_arena_panel_and_safetensors_export() raises:
 
     # Pause/resume state transitions
     var g_res = _mcp_call(mcp, studio, assets, pool, 3, "gym.control", '{"action":"resume"}')
-    assert_true(g_res.find('"running":true') >= 0, g_res)
+    assert_true(g_res.find('"running":true').or_else(-1) >= 0, g_res)
     var g_pau = _mcp_call(mcp, studio, assets, pool, 4, "gym.control", '{"action":"pause"}')
-    assert_true(g_pau.find('"running":false') >= 0, g_pau)
+    assert_true(g_pau.find('"running":false').or_else(-1) >= 0, g_pau)
 
     # 1-click `.safetensors` policy export & round-trip load verification
     var g_exp = _mcp_call(
         mcp, studio, assets, pool, 5, "gym.control",
         '{"action":"export_policy","export_path":"build/trained_64arena.safetensors"}',
     )
-    assert_true(g_exp.find('"ok":true') >= 0, g_exp)
+    assert_true(g_exp.find('"ok":true').or_else(-1) >= 0, g_exp)
     var pol_path = ws + "/build/trained_64arena.safetensors"
     assert_true(file_size(pol_path) > 1000, "Exported .safetensors policy must be non-empty")
     var loaded = NeuralPolicyComponent.load_safetensors(pol_path)
@@ -396,12 +396,12 @@ def test_rl_policy_playtesting_explorer_and_adversarial() raises:
         mcp, studio, assets, pool, 3, "pie.run_playtest",
         '{"mode":"rl_explorer","rl_arenas":32,"max_ticks":24,"seed":7,"policy_path":"build/qa_policy.safetensors","replay_path":"build/rl_explore.flrp","capture_on_failure":false}',
     )
-    assert_true(r_exp.find('"ok":true') >= 0, r_exp)
-    assert_true(r_exp.find('"mode":"rl_explorer"') >= 0, r_exp)
-    assert_true(r_exp.find('"rl_arenas":32') >= 0, r_exp)
-    assert_true(r_exp.find('"policy_loaded":true') >= 0, r_exp)
-    assert_true(r_exp.find('"replay_written":true') >= 0, r_exp)
-    assert_true(r_exp.find('"passed":true') >= 0, "Clean arena rl_explorer should pass: " + r_exp)
+    assert_true(r_exp.find('"ok":true').or_else(-1) >= 0, r_exp)
+    assert_true(r_exp.find('"mode":"rl_explorer"').or_else(-1) >= 0, r_exp)
+    assert_true(r_exp.find('"rl_arenas":32').or_else(-1) >= 0, r_exp)
+    assert_true(r_exp.find('"policy_loaded":true').or_else(-1) >= 0, r_exp)
+    assert_true(r_exp.find('"replay_written":true').or_else(-1) >= 0, r_exp)
+    assert_true(r_exp.find('"passed":true').or_else(-1) >= 0, "Clean arena rl_explorer should pass: " + r_exp)
     assert_true(file_size(ws + "/build/rl_explore.flrp") > 64)
 
     # 2. Spawn an unreachable high ledge (y=5.5m) -> rl_adversarial must discover it & emit .flrp V4 repro!
@@ -415,12 +415,12 @@ def test_rl_policy_playtesting_explorer_and_adversarial() raises:
         mcp, studio, assets, pool, 4, "pie.run_playtest",
         '{"mode":"rl_adversarial","rl_arenas":32,"max_ticks":24,"seed":9,"max_reach_ledge_height_m":2.0,"replay_path":"build/rl_adv_repro.flrp","capture_on_failure":false}',
     )
-    assert_true(r_adv.find('"ok":true') >= 0, r_adv)
-    assert_true(r_adv.find('"mode":"rl_adversarial"') >= 0, r_adv)
-    assert_true(r_adv.find('"passed":false') >= 0, "Adversarial RL must flag unreachable ledge: " + r_adv)
-    assert_true(r_adv.find('"unreachable_ledges":1') >= 0, r_adv)
-    assert_true(r_adv.find("rl_unreachable_ledge") >= 0, r_adv)
-    assert_true(r_adv.find('"replay_written":true') >= 0, r_adv)
+    assert_true(r_adv.find('"ok":true').or_else(-1) >= 0, r_adv)
+    assert_true(r_adv.find('"mode":"rl_adversarial"').or_else(-1) >= 0, r_adv)
+    assert_true(r_adv.find('"passed":false').or_else(-1) >= 0, "Adversarial RL must flag unreachable ledge: " + r_adv)
+    assert_true(r_adv.find('"unreachable_ledges":1').or_else(-1) >= 0, r_adv)
+    assert_true(r_adv.find("rl_unreachable_ledge").or_else(-1) >= 0, r_adv)
+    assert_true(r_adv.find('"replay_written":true').or_else(-1) >= 0, r_adv)
     assert_true(file_size(ws + "/build/rl_adv_repro.flrp") > 64)
 
 

@@ -642,11 +642,11 @@ struct _DagLevelCtx(Movable):
 
 
 def _dag_level_worker(ctx_addr: Int, job: Int):
-    var c = Pointer[_DagLevelCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)
-    var mesh = Pointer[NativeMesh, ImmutAnyOrigin](unsafe_from_address=c[].mesh)
-    var pid = Pointer[List[Int], ImmutAnyOrigin](unsafe_from_address=c[].pid)
-    var locked = Pointer[List[Bool], ImmutAnyOrigin](unsafe_from_address=c[].locked)
-    var merged = Pointer[List[List[Int]], ImmutAnyOrigin](unsafe_from_address=c[].merged)
+    var c = Pointer[_DagLevelCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)
+    var mesh = Pointer[NativeMesh, ImmAnyOrigin](unsafe_from_address=c[].mesh)
+    var pid = Pointer[List[Int], ImmAnyOrigin](unsafe_from_address=c[].pid)
+    var locked = Pointer[List[Bool], ImmAnyOrigin](unsafe_from_address=c[].locked)
+    var merged = Pointer[List[List[Int]], ImmAnyOrigin](unsafe_from_address=c[].merged)
     var out_err = Pointer[List[Float32], MutAnyOrigin](unsafe_from_address=c[].out_err)
     var out_parts = Pointer[List[List[List[Int]]], MutAnyOrigin](unsafe_from_address=c[].out_parts)
     var g0 = job * c[].chunk
@@ -679,7 +679,7 @@ def _sota_group_cannot_simplify(pid: List[Int], locked: List[Bool], ctx: _DagLev
     the whole level (so open in the group) and pids with more than one wedge in the group (seams).
     The pid-sized `seen` / `first_wedge` scratch is shared by all jobs of the level: only unlocked pids are
     written, and an unlocked pid belongs to exactly one group, so no two jobs touch the same entry."""
-    var open_pid = Pointer[List[Bool], ImmutAnyOrigin](unsafe_from_address=ctx.open_pid)
+    var open_pid = Pointer[List[Bool], ImmAnyOrigin](unsafe_from_address=ctx.open_pid)
     var seen = Pointer[List[Int], MutAnyOrigin](unsafe_from_address=ctx.seen)
     var first_wedge = Pointer[List[Int], MutAnyOrigin](unsafe_from_address=ctx.first_wedge)
     var seam_stamp = -stamp  # this pid has two wedges in this group

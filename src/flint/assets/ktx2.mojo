@@ -237,7 +237,7 @@ struct _ZstdFwdBits(Copyable, Movable):
         if self.bit_pos + count > total_bits:
             self.valid = False
             return 0
-        var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=self.ptr)
+        var p = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=self.ptr)
         var res = 0
         for i in range(count):
             var bp = self.bit_pos + i
@@ -269,7 +269,7 @@ struct _ZstdRevBits(Copyable, Movable):
         self.valid = False
         if start < 0 or end <= start or end > len(data):
             return
-        var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=self.ptr)
+        var p = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=self.ptr)
         var last_b = Int(p[unsafe_offset=end - 1])
         if last_b == 0:
             return
@@ -288,7 +288,7 @@ struct _ZstdRevBits(Copyable, Movable):
         if self.bits_consumed + count > self.total_bits:
             self.valid = False
             return 0
-        var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=self.ptr)
+        var p = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=self.ptr)
         var res = 0
         # Read `count` bits MSB-first from the end of the stream (after sentinel)
         var base_bit = self.total_bits - self.bits_consumed
@@ -1776,7 +1776,7 @@ struct _BasisLzBits(Copyable, Movable):
 
     @always_inline
     def _refill(mut self):
-        var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=self.ptr)
+        var p = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=self.ptr)
         while self.bit_cnt <= 56 and self.pos_bytes < self.end_bytes:
             self.buf |= UInt64(p[unsafe_offset=self.pos_bytes]) << UInt64(self.bit_cnt)
             self.pos_bytes += 1
@@ -3043,10 +3043,10 @@ struct _UastcToBc7ParallelCtx(Copyable, ImplicitlyCopyable, Movable):
 
 def _uastc_to_bc7_block_worker(ctx_addr: Int, job_idx: Int):
     """Block-level parallel UASTC -> BC7 transcoder worker (zero full-mip RGBA8 staging buffer)."""
-    ref ctx = Pointer[_UastcToBc7ParallelCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    ref ctx = Pointer[_UastcToBc7ParallelCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
     var by0 = job_idx * ctx.rows_per_job
     var by1 = min(ctx.bh, by0 + ctx.rows_per_job)
-    var src_p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=ctx.blocks_ptr)
+    var src_p = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=ctx.blocks_ptr)
     var single_blk = List[UInt8](length=16, fill=UInt8(0))
     for by in range(by0, by1):
         for bx in range(ctx.bw):

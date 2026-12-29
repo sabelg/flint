@@ -941,7 +941,7 @@ struct SparseBrickSdfResult(Copyable, Movable):
 
 
 def evaluate_and_contour_sdf_gpu(
-    mut ctx: DeviceContext,
+    mut ctx: DeviceContext[],
     graph: SdfGraph,
     bounds_min: Vec3,
     bounds_max: Vec3,
@@ -1161,7 +1161,7 @@ struct GpuErosionResult(Copyable, Movable):
 
 
 def erode_terrain_gpu(
-    mut ctx: DeviceContext,
+    mut ctx: DeviceContext[],
     mut terrain: TerrainField,
     mut shared_height_out: Optional[SharedGpuBuffer],
     iterations: Int = 60,
@@ -1410,7 +1410,7 @@ def _sdf_count_brick_tris_gpu_kernel(
     var tid = Int(thread_idx.x)
     var s_base = b * SDF_BRICK_SAMPLES
     var c_base = b * SDF_BRICK_CELLS
-    var sh = stack_allocation[_SDF_GPU_BLK, Int32, address_space=AddressSpace.SHARED]()
+    var sh = stack_allocation[_SDF_GPU_BLK, Int32, address_space=AddressSpace.shared]()
 
     var local_tris = Int32(0)
     var cell = tid
@@ -1486,7 +1486,7 @@ def _sdf_count_dirty_brick_tris_gpu_kernel(
     var tid = Int(thread_idx.x)
     var s_base = b * SDF_BRICK_SAMPLES
     var c_base = b * SDF_BRICK_CELLS
-    var sh = stack_allocation[_SDF_GPU_BLK, Int32, address_space=AddressSpace.SHARED]()
+    var sh = stack_allocation[_SDF_GPU_BLK, Int32, address_space=AddressSpace.shared]()
 
     var local_tris = Int32(0)
     var cell = tid
@@ -1559,7 +1559,7 @@ def _sdf_prefix_sum_bricks_gpu_kernel(
     firstInstance`, zero fallback to `num_chunks = 1`, `grid=1, block=128`)."""
     var tid = Int(thread_idx.x)
     var nb = Int(num_bricks)
-    var sh = stack_allocation[_SDF_GPU_BLK, Int32, address_space=AddressSpace.SHARED]()
+    var sh = stack_allocation[_SDF_GPU_BLK, Int32, address_space=AddressSpace.shared]()
     var running = Int32(0)
     var base = 0
     while base < nb:
@@ -1693,7 +1693,7 @@ def _sdf_compact_brick_tris_gpu_kernel(
     var tid = Int(thread_idx.x)
     var s_base = b * SDF_BRICK_SAMPLES
     var c_base = b * SDF_BRICK_CELLS
-    var sh = stack_allocation[SDF_BRICK_CELLS, Int32, address_space=AddressSpace.SHARED]()
+    var sh = stack_allocation[SDF_BRICK_CELLS, Int32, address_space=AddressSpace.shared]()
 
     # Load all 512 cell triangle counts into shared memory (4 cells per thread)
     var c = tid
@@ -1703,7 +1703,7 @@ def _sdf_compact_brick_tris_gpu_kernel(
     barrier()
 
     # Parallel Hillis-Steele inclusive prefix sum over 512 cells in shared memory
-    var sh_tmp = stack_allocation[SDF_BRICK_CELLS, Int32, address_space=AddressSpace.SHARED]()
+    var sh_tmp = stack_allocation[SDF_BRICK_CELLS, Int32, address_space=AddressSpace.shared]()
     var step = 1
     while step < SDF_BRICK_CELLS:
         c = tid
@@ -1855,7 +1855,7 @@ struct GpuSdfVolume(Movable):
     GPU prefix-sum triangle compaction, and direct `<=255`-triangle chunked
     `VkDrawIndexedIndirectCommand` output (#075)."""
 
-    var ctx: DeviceContext
+    var ctx: DeviceContext[]
     var voxel_size: Float32
     var bmin: Vec3
     var brick_table: Dict[Int64, Int]
@@ -1984,36 +1984,21 @@ struct GpuSdfVolume(Movable):
 
     def __init__(
         out self,
-        ctx: DeviceContext,
+        ctx: DeviceContext[],
         graph: SdfGraph,
         root_idx: Int,
         bmin: Vec3,
         bmax: Vec3,
         voxel_size: Float32 = Float32(0.08),
     ) raises:
-        self.ctx = ctx
-        self.voxel_size = max(Float32(0.01), voxel_size)
-        self.bmin = bmin
-        self.brick_table = Dict[Int64, Int]()
-        self.brick_coords_host = List[Int]()
-        self.brick_origins_host = List[Float32]()
-        self.brick_neighbors_host = List[Int32]()
-        self.dirty_bricks = List[Int]()
-        self._dirty_ring_slot = 0
-        self._dc_ring_slot = 0
-        self._origins_ring_slot = 0
-        self._neighbors_ring_slot = 0
-        self.dirty_buf_allocs = 0
-        self.pinned_neighbor_uploads = 0
-        self.d2d_capacity_copies = 0
-        self.host_sync_count = 0
-        self.total_strokes = 0
-        self.total_dirty_updates = 0
-        self.dynamic_bricks_allocated = 0
-        self.has_initial_dc = False
-        self._last_vert_ptr = 0
+        # Discover the sparse bricks in locals before constructing the GPU resource owner.
+        var spacing = max(Float32(0.01), voxel_size)
+        var brick_table = Dict[Int64, Int]()
+        var brick_coords_host = List[Int]()
+        var brick_origins_host = List[Float32]()
+        var dirty_bricks = List[Int]()
 
-        var brick_span = self.voxel_size * Float32(SDF_BRICK_DIM)
+        var brick_span = spacing * Float32(SDF_BRICK_DIM)
         var nx = max(1, Int(floor((bmax.x - bmin.x) / brick_span - Float32(1.0e-4))) + 1)
         var ny = max(1, Int(floor((bmax.y - bmin.y) / brick_span - Float32(1.0e-4))) + 1)
         var nz = max(1, Int(floor((bmax.z - bmin.z) / brick_span - Float32(1.0e-4))) + 1)
@@ -2031,25 +2016,47 @@ struct GpuSdfVolume(Movable):
                     var oz = bmin.z + Float32(bz) * brick_span
                     var cen = Vec3(ox + brick_span * Float32(0.5), oy + brick_span * Float32(0.5), oz + brick_span * Float32(0.5))
                     if abs(graph._eval_node_dist(root_idx, cen, 0)) <= band:
-                        var slot = len(self.brick_origins_host) // 3
-                        self.brick_table[_pack_brick_coord(bx, by, bz)] = slot
-                        self.brick_coords_host.append(bx)
-                        self.brick_coords_host.append(by)
-                        self.brick_coords_host.append(bz)
-                        self.brick_origins_host.append(ox)
-                        self.brick_origins_host.append(oy)
-                        self.brick_origins_host.append(oz)
-                        self.dirty_bricks.append(slot)
+                        var slot = len(brick_origins_host) // 3
+                        brick_table[_pack_brick_coord(bx, by, bz)] = slot
+                        brick_coords_host.append(bx)
+                        brick_coords_host.append(by)
+                        brick_coords_host.append(bz)
+                        brick_origins_host.append(ox)
+                        brick_origins_host.append(oy)
+                        brick_origins_host.append(oz)
+                        dirty_bricks.append(slot)
 
-        if len(self.brick_origins_host) == 0:
-            self.brick_table[_pack_brick_coord(0, 0, 0)] = 0
-            self.brick_coords_host.append(0)
-            self.brick_coords_host.append(0)
-            self.brick_coords_host.append(0)
-            self.brick_origins_host.append(bmin.x)
-            self.brick_origins_host.append(bmin.y)
-            self.brick_origins_host.append(bmin.z)
-            self.dirty_bricks.append(0)
+        if len(brick_origins_host) == 0:
+            brick_table[_pack_brick_coord(0, 0, 0)] = 0
+            brick_coords_host.append(0)
+            brick_coords_host.append(0)
+            brick_coords_host.append(0)
+            brick_origins_host.append(bmin.x)
+            brick_origins_host.append(bmin.y)
+            brick_origins_host.append(bmin.z)
+            dirty_bricks.append(0)
+
+        self.ctx = ctx
+        self.voxel_size = spacing
+        self.bmin = bmin
+        self.brick_table = brick_table^
+        self.brick_coords_host = brick_coords_host^
+        self.brick_origins_host = brick_origins_host^
+        self.brick_neighbors_host = List[Int32]()
+        self.dirty_bricks = dirty_bricks^
+        self._dirty_ring_slot = 0
+        self._dc_ring_slot = 0
+        self._origins_ring_slot = 0
+        self._neighbors_ring_slot = 0
+        self.dirty_buf_allocs = 0
+        self.pinned_neighbor_uploads = 0
+        self.d2d_capacity_copies = 0
+        self.host_sync_count = 0
+        self.total_strokes = 0
+        self.total_dirty_updates = 0
+        self.dynamic_bricks_allocated = 0
+        self.has_initial_dc = False
+        self._last_vert_ptr = 0
 
         self.brick_count = len(self.brick_origins_host) // 3
         self.brick_capacity = max(self.brick_count + 8, self.brick_count * 2)
@@ -2099,7 +2106,7 @@ struct GpuSdfVolume(Movable):
         self.ctx.synchronize()
 
     @staticmethod
-    def from_sparse_grid(ctx: DeviceContext, grid: SparseSdfGrid) raises -> Self:
+    def from_sparse_grid(ctx: DeviceContext[], grid: SparseSdfGrid) raises -> Self:
         """Uploads any `SparseSdfGrid` (including voxelized `NativeMesh`/`SubdCage` volumes) directly into `GpuSdfVolume`."""
         var dummy = SdfGraph()
         var root = dummy.sphere(Float32(0.01))
@@ -2145,7 +2152,7 @@ struct GpuSdfVolume(Movable):
 
     @staticmethod
     def from_mesh(
-        ctx: DeviceContext,
+        ctx: DeviceContext[],
         mesh: NativeMesh,
         voxel_size: Float32 = Float32(0.06),
         band_voxels: Int = 3,
@@ -2156,7 +2163,7 @@ struct GpuSdfVolume(Movable):
 
     @staticmethod
     def from_subd_cage(
-        ctx: DeviceContext,
+        ctx: DeviceContext[],
         cage: SubdCage,
         subd_levels: Int = 2,
         voxel_size: Float32 = Float32(0.06),

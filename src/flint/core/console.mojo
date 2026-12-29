@@ -493,7 +493,7 @@ struct DevConsole(Copyable, Movable):
     def complete(mut self, cvars: CVarRegistry):
         """Extend the line to the longest built-in CVar, dynamic CVar, `ConCommand`, or argument match (#026)."""
         self._sync_cursor()
-        var sp = self.line.find(" ")
+        var sp = self.line.find(" ").or_else(-1)
         if sp > 0:
             self._complete_argument(cvars, sp)
             return

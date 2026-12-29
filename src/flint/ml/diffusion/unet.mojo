@@ -45,7 +45,7 @@ struct ResBlock(Copyable, Movable):
 
 
 def load_resblock(mut rt: Runtime, st: SafeTensors, p: String, groups: Int, eps: Float32) raises -> ResBlock:
-    """diffusers `ResnetBlock2D` (norm1/conv1/time_emb_proj/norm2/conv2/conv_shortcut) or the LDM
+    """`diffusers` `ResnetBlock2D` (norm1/conv1/time_emb_proj/norm2/conv2/conv_shortcut) or the LDM
     names (`nin_shortcut`, `temb_proj`)."""
     var r = ResBlock()
     r.norm1 = rt.norm(st, p + ".norm1", groups, eps)
@@ -68,7 +68,7 @@ def load_resblock(mut rt: Runtime, st: SafeTensors, p: String, groups: Int, eps:
 
 
 def resblock_forward(mut rt: Runtime, r: ResBlock, x: Act, temb: Act, has_temb: Bool, mode: Int) raises -> Act:
-    """x + conv2(silu(gn2(conv1(silu(gn1(x))) + temb_proj(silu(temb))))); `temb` is already SiLU'd."""
+    """`x` + conv2(silu(gn2(conv1(silu(gn1(x))) + temb_proj(silu(temb))))); `temb` is already SiLU'd."""
     var h = rt.group_norm(x, r.norm1, True)
     var h1 = rt.conv2d(h, r.conv1, mode)
     rt.free(h^)

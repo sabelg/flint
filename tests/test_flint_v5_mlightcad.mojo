@@ -263,9 +263,9 @@ def test_analytic_brep_cone_csg_and_instanced_step_roundtrip() raises:
     _ = asm.place_instance("nozzle_2", p_idx, Vec3(0.0, 0.0, 0.30), Quat.identity())
     var step_txt = export_brep_assembly_tree_step(asm, "InstancedRig", StepExportConfig())
     # Shared prototype emits 1 MANIFOLD_SOLID_BREP, 3 NAUOs, and 3 ITEM_DEFINED_TRANSFORMATIONs
-    var msb_pos1 = step_txt.find("MANIFOLD_SOLID_BREP")
+    var msb_pos1 = step_txt.find("MANIFOLD_SOLID_BREP").or_else(-1)
     assert_true(msb_pos1 >= 0)
-    assert_equal(step_txt.find("MANIFOLD_SOLID_BREP", msb_pos1 + 19), -1)
+    assert_equal(step_txt.find("MANIFOLD_SOLID_BREP", msb_pos1 + 19).or_else(-1), -1)
 
     var rt = import_brep_assembly_step(step_txt, True)
     assert_true(rt[0], "Instanced STEP assembly must import cleanly")

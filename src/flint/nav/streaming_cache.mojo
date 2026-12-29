@@ -438,7 +438,7 @@ def _rebuild_tile_item(mut item: _TileBuildJobItem, nav_cfg: NavMeshConfig):
 
 
 def _worker_rebuild_tile(ctx_addr: Int, chunk_idx: Int):
-    ref ctx = Pointer[_TileRebuildCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    ref ctx = Pointer[_TileRebuildCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
     ref items = Pointer[List[_TileBuildJobItem], MutAnyOrigin](unsafe_from_address=ctx.items_addr)[unsafe_offset=0]
     if chunk_idx < 0 or chunk_idx >= len(items):
         return

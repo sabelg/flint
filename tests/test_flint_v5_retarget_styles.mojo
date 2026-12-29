@@ -291,11 +291,12 @@ def test_role_maps() raises:
                     assert_equal(s.names[m.joint[r]], want[r], label + " role " + role_name(r))
                     assert_equal(m.method[r], MAP_TABLE, label + " " + role_name(r) + " from the style table")
             var js = role_map_json(m, s)
-            assert_true(js.find('"style":"' + style_name(style) + '"') >= 0 and js.find('"mapped":21') >= 0, js)
+            assert_true(js.find('"style":"' + style_name(style) + '"').or_else(-1) >= 0 and js.find('"mapped":21').or_else(-1) >= 0, js)
     # Mixamo with a namespace other than `mixamorig:`, SOMA, and a skeleton too small to name
     var mx = styled(STYLE_MIXAMO, False)
     for j in range(mx.count()):
-        mx.names[j] = "mixamorig7:" + mx.names[j]
+        var prefixed = "mixamorig7:" + mx.names[j]
+        mx.names[j] = prefixed^
     assert_equal(detect_humanoid_roles(mx).mapped(), ROLE_COUNT, "namespaced Mixamo")
     var soma: List[String] = ["Hips", "Spine1", "Spine2", "Chest", "Neck1", "Head", "LeftLeg", "LeftShin", "RightLeg",
                               "RightShin", "LeftForeArm"]
@@ -437,7 +438,7 @@ def test_retarget_clip_with_styles() raises:
             o.use_body = False
             var out = retarget_clip_with(clip, model, o)
             var label = style_name(style) + (" A-pose under a Z-up cm Armature" if armature else " T-pose")
-            assert_true(out.role_map.find('"mapped":21') >= 0 and out.role_map.find('"style":"' + style_name(style) + '"') >= 0,
+            assert_true(out.role_map.find('"mapped":21').or_else(-1) >= 0 and out.role_map.find('"style":"' + style_name(style) + '"').or_else(-1) >= 0,
                         label + ": " + out.role_map)
             assert_true(out.report.direction_error_mean < 6, label + ": " + String(out.report))
             assert_true(out.result.lock_phases >= 6, label + " lock phases " + String(out.result.lock_phases))

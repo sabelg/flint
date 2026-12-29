@@ -242,7 +242,7 @@ def _extract_markdown_section(md: String, section_query: String) -> String:
             var heading = String(ln[byte=3:ln.byte_length()])
             toc += "- " + heading + "\n"
             if q.byte_length() > 0:
-                in_match = heading.lower().find(q) >= 0
+                in_match = heading.lower().find(q).or_else(-1) >= 0
         if in_match:
             section_body += ln + "\n"
     if q.byte_length() > 0 and section_body.byte_length() > 0:
@@ -2493,7 +2493,7 @@ struct McpServerV2(Movable, McpTransportHandler):
 
         if uri == "flint://docs/art_recipes" or uri.startswith("flint://docs/art_recipes#"):
             var section_q = String("")
-            var hash_pos = uri.find("#")
+            var hash_pos = uri.find("#").or_else(-1)
             if hash_pos >= 0 and hash_pos + 1 < uri.byte_length():
                 section_q = String(uri[byte = hash_pos + 1 : uri.byte_length()])
             var doc_bytes = read_bytes(self.workspace_root + "/docs/FLINT_ART_RECIPES.md")

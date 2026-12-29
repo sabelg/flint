@@ -1,18 +1,18 @@
 # Flint Engine v5 — Agent & Developer Guidelines (`AGENTS.md`)
 
 ## 1. Engine Mission & Standalone Architecture
-- **100% Pure Mojo 1.2**: Zero C/C++ wrapper libraries (no SDL, GLFW, OpenGL, shaderc, miniaudio, freetype, ENet, or Box2D/Jolt). Flint talks directly to OS protocols/syscalls (`AF_INET6` `recvmmsg`/`sendmmsg`, Wayland, X11, DRM/KMS, `evdev`, `inotify`, PulseAudio/ALSA) and Vulkan drivers.
+- **100% Pure Mojo 1.3**: Zero C/C++ wrapper libraries (no SDL, GLFW, OpenGL, shaderc, miniaudio, freetype, ENet, or Box2D/Jolt). Flint talks directly to OS protocols/syscalls (`AF_INET6` `recvmmsg`/`sendmmsg`, Wayland, X11, DRM/KMS, `evdev`, `inotify`, PulseAudio/ALSA) and Vulkan drivers.
 - **100% Standalone Repository & Zero-Warning Gate**:
   - `flint` compiles strictly with `-I src -I tests -O3 --fp-mode contract=off --Werror` and **zero external game repository `-I` paths**.
   - `src/flint/` must never import `gameplay.*`, `world.*`, or downstream game modules. Run `bash tools/flint.sh gate` before committing.
 - **Engine Subsystems (`src/flint/`)**:
   - `core`: Deterministic math (`detmath`), stable sorting/heaps (`detsort`), generational SIMD ECS (`ecs`), scene graph & prefabs, `JobPool`, LZ4, and versioned `BlobWriter`/`BlobReader` serialization.
   - `platform` & `input`: Native Wayland, X11, DRM/KMS, Vulkan 1.3 loader, Linux `evdev` gamepads with force-feedback rumble, and declarative `InputMap`.
-  - `render` & `vfx`: Scalable 2-tier Vulkan renderer (`VisBuffer` + hardware RT + SVGF/ReBLUR + TSR + VSM cascades), SPIR-V `OpSpecConstant` material graph, VAT crowd baking, GPU SDF UI, and `vfx` (executable `.flvfx` Effect Trees, semantic `asset_bank`, deterministic compiler/verifier, recombination & ECS `VfxPlugin`).
+  - `render` & `vfx`: Scalable 2-tier Vulkan renderer (`VisBuffer` + hardware RT + SVGF/ReBLUR + TSR + VSM cascades), SPIR-V `OpSpecConstant` material graph, Pure-Mojo→WGSL + Full-Body SPIR-V 1.5 shader compiler (`render.mojo_to_wgsl`, `render.mojo_vulkan_exec`), ThreeRT flat Scene-Packet Bridge & CIE D65 CIELAB `ΔE76` Hybrid RT benchmark (`render.threert_hybrid_bridge`), VAT crowd baking, GPU SDF UI, and `vfx` (executable `.flvfx` Effect Trees, semantic `asset_bank`, deterministic compiler/verifier, recombination & ECS `VfxPlugin`).
   - `physics` & `nav`: XPBD/TGS rigid bodies, `VehicleChassis`, `CharacterController`, Quickhull/V-HACD convex decomposition, heightfields, Recast `NavMesh`, and SIMD8 ORCA crowds.
-  - `anim`, `ai` & `camera`: `.flanim` state machines, bone sockets, `RagdollStateMachine`, foot-plant IK, `BehaviorTree`, `UtilityAiScorer`, dual Human/RL `AgentEnv` (`arena`/`game_verify`), and spring-arm `CameraRig`.
+  - `anim`, `ai` & `camera`: `.flanim` state machines, bone sockets, `RagdollStateMachine`, foot-plant IK, Neko-Animator 6-ecosystem auto-rig / analytic 2-bone IK / timeline Pinning / 8 Ninja moves / 18-pt OpenPose / binary `.glb` baker (`anim.neko_animator`), `BehaviorTree`, `UtilityAiScorer`, dual Human/RL `AgentEnv` (`arena`/`game_verify`), and spring-arm `CameraRig`.
   - `audio` & `cycles`: Pure-Mojo QOA 5:1 codec, BVH8 raycast acoustics/Sabine RT60, multithreaded `AudioServer` with Woodworth HRTF & BS.1770 LUFS limiter, and `cycles` live pattern synth.
-  - `procedural`: SubD/ArchKit/SDF kits, `procedural.brep` (exact B-Rep solids, planar BSP CSG & STEP AP214 export), `procedural.dxf` (ASCII DXF parse/export/diff & B-Rep extrusion), `procedural.pbr_atlas` (50-material exact-periodic PBR atlas, weathering & blending), `procedural.mesh_quality` (topology QA, 3D-print checks & auto-repair), and `procedural.mesh_benchmark` (`CD`/`F@0.01`/`F@0.05`/`NC` shape scorer).
+  - `procedural`: SubD/ArchKit/SDF kits, `procedural.brep` (exact B-Rep solids, planar BSP CSG & STEP AP214 export), v6 CAD stack (`cad_v6_cli`, 39 native CLI/MCP commands), CADIO-parity co-edit CAD agent session & E1–E4 verification (`procedural.cad_agent_session`), `procedural.dxf` (ASCII DXF parse/export/diff & B-Rep extrusion), `procedural.pbr_atlas` (50-material exact-periodic PBR atlas, weathering & blending), `procedural.mesh_quality` (topology QA, 3D-print checks & auto-repair), and `procedural.mesh_benchmark` (`CD`/`F@0.01`/`F@0.05`/`NC` shape scorer).
   - `ui`: Flexbox `DockSpace`, `ui.motion_kit` (spring-animated GPU SDF widgets), and `ui.liquid_glass` (Snell/Fresnel refracting liquid-glass controls).
   - `assets`, `studio` & `devtools`: Incremental `AssetServer`, `.flpk` mmap VFS, `Flint Studio` visual editor, MCP v2 server with `devtools.mcp_auth` (HMAC-SHA256 signed local envelopes & monotonic anti-replay guard), in-game `TweakPanel` (F6: sliders/toggles/choices/buttons saved to `tweaks.cfg` with A/B compare), and Studio's Agents panel (starts an ACP agent via `FLINT_AGENT`, `[agent] command` in `flint.toml`, or `claude-agent-acp`/`gemini --experimental-acp`/`codex-acp` on `PATH`; see `flint.studio.agent_launch`).
   - `ml`: Pure-Mojo ONNX loader/interpreter (mmapped zero-copy weights, SIMD + `JobPool` CPU kernels) with MAX `max.gpu` matrix products, MotionBricks SOMA (`flint.ml.motionbricks`), GEM-X (`flint.ml.gemx`), and commercial-safe RGBMocap (`flint.ml.rgbmocap`; models/clips stay outside the repo, see `licenses/`).
@@ -23,7 +23,7 @@
   - `flint-visualize`: 3D mechanical CAD cutaways & Braun/Rams 2D tactile explainers (`flint visualize`).
   - `flint-game-anything`: Dual Human + RL `AgentEnv` verification & AI Practice Arena (`flint game`).
 
-## 2. Mojo 1.2 Syntax & Lifetime Rules
+## 2. Mojo 1.3 Syntax & Lifetime Rules
 - Use `def` for all functions/methods (`fn` was removed); place `raises` before `->`.
 - Use `comptime` (`alias` and `@parameter` were removed) and `var` (`let` was removed).
 - Argument conventions: immutable borrow default, `mut`, `var`, `out self` in `__init__`, `deinit self` in `__deinit__`.
@@ -36,8 +36,8 @@ Install the global `flint` CLI with `bash tools/install.sh` (or run `python3 too
 
 ```bash
 # Toolchain, Core Engine & Testing
-pixi install                                         # Install Mojo 1.2 toolchain on a new machine
-bash tools/flint.sh doctor                           # Check Mojo 1.2, Vulkan ICD, Wayland/X11/KMS, Audio, evdev & inotify
+pixi install                                         # Install Mojo 1.3 toolchain on a new machine
+bash tools/flint.sh doctor                           # Check Mojo 1.3, Vulkan ICD, Wayland/X11/KMS, Audio, evdev & inotify
 bash tools/flint.sh lab <physics|anim|render|audio_ui|net|all> [--fast]  # Compile & run <2s subsystem labs (-O1 with --fast)
 bash tools/flint.sh studio [--headless-smoke|--mcp-stdio]                # Build & launch Flint Studio visual editor / MCP v2 host
 bash tools/flint.sh gate                             # Standalone zero-leak + --Werror build + unit/e2e/v5 tests + headless PNG
@@ -54,7 +54,12 @@ bash tools/flint.sh new ../my-game                   # Scaffold a standalone gam
 flint vfx <presets|export|validate|recombine|eval|bench>            # Executable `.flvfx` Effect Trees & VFX-Bench QA
 flint studies <list|bake|qa|wind-check|export-glsl>                 # Microstructure PBR, SDF sculpt QA & wind Jacobian
 flint visualize <presets|route|qa|export-html>                      # 3D CAD cutaways, QA gate & offline HTML5 explainers
-flint cad <presets|measure|validate|boolean|export-step>            # Exact B-Rep solids, planar BSP CSG & STEP AP214 export
+flint cad <presets|measure|validate|boolean|export-step|v6|mcp>     # Exact B-Rep solids, 39-op v6 CAD/GPU/Anim CLI & MCP server
+flint cad-agent <demo|fit-test|e1-e4|tools|all>                     # CADIO-parity co-edit CAD agent, allow_paths sandbox & E1-E4 suite
+flint anim <demo|presets|agent|all>                                 # Neko-Animator auto-rig, 2-bone IK, timeline pins, GLB & MCP
+flint threert [scene|all] [--merged] [--verify-vulkan]              # ThreeRT Scene-Packet Bridge, CIELAB dE76 & Hybrid RT Vulkan bench
+flint wgsl [preset|--opt N|--check-spirv|--verify-vulkan]           # Pure-Mojo 1.3 -> WGSL + SPIR-V 1.5 compiler & GB10 verifier
+flint web <build|dev|run|new|check|deploy> <project> [options]      # Scaffold, check, JIT-run, build (WASM+WGSL+SPIR-V) & deploy Mojo web apps
 flint dxf <inspect|export|diff|extrude|viewer>                      # ASCII DXF inspect/diff, B-Rep extrude & CAD HTML viewer
 flint rig <spec|eval|inertia|contact-sheet>                         # Rig-Pipe DSL, SDLS/FABRIK IK, inertia & 8-frame sheet
 flint game <list|verify|arena>                                      # Dual Human/RL `AgentEnv` verifier & AI Practice Arena

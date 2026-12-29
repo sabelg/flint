@@ -220,7 +220,7 @@ def _sys_ai_perception(
         e: Entity,
         sc_ptr: Pointer[StimulusComponent, MutAnyOrigin],
         gt_ptr: Pointer[GlobalTransform, MutAnyOrigin],
-    ) capturing:
+    ) {ref}:
         ref st_r = Pointer[PerceptionResource, MutAnyOrigin](unsafe_from_address=st_addr)[unsafe_offset=0]
         var sc = sc_ptr[unsafe_offset=0]
         var e_bits = e.to_bits()
@@ -234,7 +234,7 @@ def _sys_ai_perception(
         e: Entity,
         sc_ptr: Pointer[StimulusComponent, MutAnyOrigin],
         lt_ptr: Pointer[LocalTransform, MutAnyOrigin],
-    ) capturing:
+    ) {ref}:
         ref st_r = Pointer[PerceptionResource, MutAnyOrigin](unsafe_from_address=st_addr)[unsafe_offset=0]
         var sc = sc_ptr[unsafe_offset=0]
         var e_bits = e.to_bits()
@@ -245,16 +245,16 @@ def _sys_ai_perception(
         st_r.ecs_stimuli[e_bits] = True
 
     if tid_gt >= 0:
-        _ = world.for_each2[StimulusComponent, GlobalTransform, _visit_stim_gt](read_only=True)
+        _ = world.for_each2[StimulusComponent, GlobalTransform](_visit_stim_gt, read_only=True)
     if tid_lt >= 0:
-        _ = world.for_each2[StimulusComponent, LocalTransform, _visit_stim_lt](without_mask=b_gt, read_only=True)
+        _ = world.for_each2[StimulusComponent, LocalTransform](_visit_stim_lt, without_mask=b_gt, read_only=True)
 
     # 2. Perceivers via zero-alloc cached chunk `for_each2` / `for_each1`
     def _visit_perc_gt(
         e: Entity,
         pc_ptr: Pointer[PerceiverComponent, MutAnyOrigin],
         gt_ptr: Pointer[GlobalTransform, MutAnyOrigin],
-    ) capturing:
+    ) {ref}:
         ref gt = gt_ptr[unsafe_offset=0]
         _sync_one_perceiver(e, pc_ptr, True, gt.translation, gt.rotation, st_addr)
 
@@ -262,21 +262,21 @@ def _sys_ai_perception(
         e: Entity,
         pc_ptr: Pointer[PerceiverComponent, MutAnyOrigin],
         lt_ptr: Pointer[LocalTransform, MutAnyOrigin],
-    ) capturing:
+    ) {ref}:
         ref lt = lt_ptr[unsafe_offset=0]
         _sync_one_perceiver(e, pc_ptr, True, lt.translation, lt.rotation, st_addr)
 
     def _visit_perc_no_pose(
         e: Entity,
         pc_ptr: Pointer[PerceiverComponent, MutAnyOrigin],
-    ) capturing:
+    ) {ref}:
         _sync_one_perceiver(e, pc_ptr, False, Vec3(), Quat(), st_addr)
 
     if tid_gt >= 0:
-        _ = world.for_each2[PerceiverComponent, GlobalTransform, _visit_perc_gt]()
+        _ = world.for_each2[PerceiverComponent, GlobalTransform](_visit_perc_gt)
     if tid_lt >= 0:
-        _ = world.for_each2[PerceiverComponent, LocalTransform, _visit_perc_lt](without_mask=b_gt)
-    _ = world.for_each1[PerceiverComponent, _visit_perc_no_pose](without_mask=b_gt.union(b_lt))
+        _ = world.for_each2[PerceiverComponent, LocalTransform](_visit_perc_lt, without_mask=b_gt)
+    _ = world.for_each1[PerceiverComponent](_visit_perc_no_pose, without_mask=b_gt.union(b_lt))
 
     var pw_opt = resources.get_ptr[PhysicsWorld]()
     if pw_opt:

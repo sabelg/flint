@@ -214,9 +214,9 @@ def test_t3_mcp_build_stamp_query(mut ctx: TestContext) raises:
     pool.stop()
 
     ctx.assert_true(build_commit().byte_length() > 0, "engine build commit embedded")
-    ctx.assert_true(init_resp.find("2024-11-05") >= 0, "McpServerV2 initialize returns MCP 2024-11-05")
-    ctx.assert_true(spawn_resp.find("\"isError\":false") >= 0 and live_cnt == 1, "McpServerV2 spawns live entity in FlintStudioState")
-    ctx.assert_true(step_resp.find("\"isError\":false") >= 0 and sim_tick == 4, "McpServerV2 steps FlintStudioState 4 deterministic ticks")
+    ctx.assert_true(init_resp.find("2024-11-05").or_else(-1) >= 0, "McpServerV2 initialize returns MCP 2024-11-05")
+    ctx.assert_true(spawn_resp.find("\"isError\":false").or_else(-1) >= 0 and live_cnt == 1, "McpServerV2 spawns live entity in FlintStudioState")
+    ctx.assert_true(step_resp.find("\"isError\":false").or_else(-1) >= 0 and sim_tick == 4, "McpServerV2 steps FlintStudioState 4 deterministic ticks")
 
 
 # 5. ConsoleVars (CVAR_DEBUG_DRAW) gating DebugLineBatch -> ScalableRenderer pixels
@@ -517,7 +517,7 @@ def test_t3_vfs_multi_file_header(mut ctx: TestContext) raises:
 # 15. Mojo 1.2 compiler check + full 8-plugin EngineApp multi-frame run
 def test_t3_compiler_mojo_purity(mut ctx: TestContext) raises:
     var stamp = build_stamp()
-    var mojo_pos = stamp.find("mojo ")
+    var mojo_pos = stamp.find("mojo ").or_else(-1)
     ctx.assert_true(mojo_pos >= 0 and mojo_pos + 6 <= stamp.byte_length(), "engine compiled under Mojo compiler with valid build stamp")
     var app = create_headless_v5_app(
         with_physics=True,
@@ -544,21 +544,81 @@ def run_all(mut ctx: TestContext) raises:
     ctx.start_suite("T3_CrossFeature_PlatformAssets")
     var ren = FlintAaaVulkanRenderer(width=128, height=96)
 
-    try: test_t3_vfs_to_asset_buffer(ctx); ctx.record_pass("test_t3_vfs_to_asset_buffer") except e: ctx.record_fail("test_t3_vfs_to_asset_buffer", String(e))
-    try: test_t3_ecs_archetype_simd_storage(ctx); ctx.record_pass("test_t3_ecs_archetype_simd_storage") except e: ctx.record_fail("test_t3_ecs_archetype_simd_storage", String(e))
-    try: test_t3_jobpool_ecs_concurrency(ctx); ctx.record_pass("test_t3_jobpool_ecs_concurrency") except e: ctx.record_fail("test_t3_jobpool_ecs_concurrency", String(e))
-    try: test_t3_mcp_build_stamp_query(ctx); ctx.record_pass("test_t3_mcp_build_stamp_query") except e: ctx.record_fail("test_t3_mcp_build_stamp_query", String(e))
-    try: test_t3_cvar_runtime_debug_toggle(ctx); ctx.record_pass("test_t3_cvar_runtime_debug_toggle") except e: ctx.record_fail("test_t3_cvar_runtime_debug_toggle", String(e))
-    try: test_t3_evdev_to_ui_navigation(ctx); ctx.record_pass("test_t3_evdev_to_ui_navigation") except e: ctx.record_fail("test_t3_evdev_to_ui_navigation", String(e))
-    try: test_t3_font_hud_layout_derivation(ctx); ctx.record_pass("test_t3_font_hud_layout_derivation") except e: ctx.record_fail("test_t3_font_hud_layout_derivation", String(e))
-    try: test_t3_replay_entity_tick_sync(ctx); ctx.record_pass("test_t3_replay_entity_tick_sync") except e: ctx.record_fail("test_t3_replay_entity_tick_sync", String(e))
-    try: test_t3_pipeline_cache_spirv_magic(ctx, ren); ctx.record_pass("test_t3_pipeline_cache_spirv_magic") except e: ctx.record_fail("test_t3_pipeline_cache_spirv_magic", String(e))
-    try: test_t3_viewport_scissor_clamping(ctx); ctx.record_pass("test_t3_viewport_scissor_clamping") except e: ctx.record_fail("test_t3_viewport_scissor_clamping", String(e))
-    try: test_t3_staging_buffer_chunk_fit(ctx, ren); ctx.record_pass("test_t3_staging_buffer_chunk_fit") except e: ctx.record_fail("test_t3_staging_buffer_chunk_fit", String(e))
-    try: test_t3_profiler_scope_overhead(ctx); ctx.record_pass("test_t3_profiler_scope_overhead") except e: ctx.record_fail("test_t3_profiler_scope_overhead", String(e))
-    try: test_t3_entity_handle_bitfield_preservation(ctx); ctx.record_pass("test_t3_entity_handle_bitfield_preservation") except e: ctx.record_fail("test_t3_entity_handle_bitfield_preservation", String(e))
-    try: test_t3_vfs_multi_file_header(ctx); ctx.record_pass("test_t3_vfs_multi_file_header") except e: ctx.record_fail("test_t3_vfs_multi_file_header", String(e))
-    try: test_t3_compiler_mojo_purity(ctx); ctx.record_pass("test_t3_compiler_mojo_purity") except e: ctx.record_fail("test_t3_compiler_mojo_purity", String(e))
+    try:
+        test_t3_vfs_to_asset_buffer(ctx)
+        ctx.record_pass("test_t3_vfs_to_asset_buffer")
+    except e:
+        ctx.record_fail("test_t3_vfs_to_asset_buffer", String(e))
+    try:
+        test_t3_ecs_archetype_simd_storage(ctx)
+        ctx.record_pass("test_t3_ecs_archetype_simd_storage")
+    except e:
+        ctx.record_fail("test_t3_ecs_archetype_simd_storage", String(e))
+    try:
+        test_t3_jobpool_ecs_concurrency(ctx)
+        ctx.record_pass("test_t3_jobpool_ecs_concurrency")
+    except e:
+        ctx.record_fail("test_t3_jobpool_ecs_concurrency", String(e))
+    try:
+        test_t3_mcp_build_stamp_query(ctx)
+        ctx.record_pass("test_t3_mcp_build_stamp_query")
+    except e:
+        ctx.record_fail("test_t3_mcp_build_stamp_query", String(e))
+    try:
+        test_t3_cvar_runtime_debug_toggle(ctx)
+        ctx.record_pass("test_t3_cvar_runtime_debug_toggle")
+    except e:
+        ctx.record_fail("test_t3_cvar_runtime_debug_toggle", String(e))
+    try:
+        test_t3_evdev_to_ui_navigation(ctx)
+        ctx.record_pass("test_t3_evdev_to_ui_navigation")
+    except e:
+        ctx.record_fail("test_t3_evdev_to_ui_navigation", String(e))
+    try:
+        test_t3_font_hud_layout_derivation(ctx)
+        ctx.record_pass("test_t3_font_hud_layout_derivation")
+    except e:
+        ctx.record_fail("test_t3_font_hud_layout_derivation", String(e))
+    try:
+        test_t3_replay_entity_tick_sync(ctx)
+        ctx.record_pass("test_t3_replay_entity_tick_sync")
+    except e:
+        ctx.record_fail("test_t3_replay_entity_tick_sync", String(e))
+    try:
+        test_t3_pipeline_cache_spirv_magic(ctx, ren)
+        ctx.record_pass("test_t3_pipeline_cache_spirv_magic")
+    except e:
+        ctx.record_fail("test_t3_pipeline_cache_spirv_magic", String(e))
+    try:
+        test_t3_viewport_scissor_clamping(ctx)
+        ctx.record_pass("test_t3_viewport_scissor_clamping")
+    except e:
+        ctx.record_fail("test_t3_viewport_scissor_clamping", String(e))
+    try:
+        test_t3_staging_buffer_chunk_fit(ctx, ren)
+        ctx.record_pass("test_t3_staging_buffer_chunk_fit")
+    except e:
+        ctx.record_fail("test_t3_staging_buffer_chunk_fit", String(e))
+    try:
+        test_t3_profiler_scope_overhead(ctx)
+        ctx.record_pass("test_t3_profiler_scope_overhead")
+    except e:
+        ctx.record_fail("test_t3_profiler_scope_overhead", String(e))
+    try:
+        test_t3_entity_handle_bitfield_preservation(ctx)
+        ctx.record_pass("test_t3_entity_handle_bitfield_preservation")
+    except e:
+        ctx.record_fail("test_t3_entity_handle_bitfield_preservation", String(e))
+    try:
+        test_t3_vfs_multi_file_header(ctx)
+        ctx.record_pass("test_t3_vfs_multi_file_header")
+    except e:
+        ctx.record_fail("test_t3_vfs_multi_file_header", String(e))
+    try:
+        test_t3_compiler_mojo_purity(ctx)
+        ctx.record_pass("test_t3_compiler_mojo_purity")
+    except e:
+        ctx.record_fail("test_t3_compiler_mojo_purity", String(e))
 
     ren.shutdown()
 

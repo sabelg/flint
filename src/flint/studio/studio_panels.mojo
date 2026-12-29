@@ -263,14 +263,14 @@ def asset_filter_accent(filter_kind: Int, theme: StudioTheme) -> UInt32:
 
 
 def _path_basename(path: String) -> String:
-    var slash = path.rfind("/")
+    var slash = path.rfind("/").or_else(-1)
     if slash >= 0 and slash + 1 < path.byte_length():
         return String(path[byte=slash + 1 :])
     return path
 
 
 def _path_folder(path: String) -> String:
-    var slash = path.rfind("/")
+    var slash = path.rfind("/").or_else(-1)
     if slash > 0:
         return String(path[byte=0:slash])
     return String("")
@@ -278,7 +278,7 @@ def _path_folder(path: String) -> String:
 
 def _path_ext_badge(path: String) -> String:
     var base = _path_basename(path)
-    var dot = base.rfind(".")
+    var dot = base.rfind(".").or_else(-1)
     if dot >= 0 and dot + 1 < base.byte_length():
         return _ascii_upper_panel(String(base[byte=dot + 1 :]))
     return String("FILE")

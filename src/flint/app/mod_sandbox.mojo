@@ -38,6 +38,7 @@ from flint.net.kex import (
     ed25519_sign as _kex_ed25519_sign,
     ed25519_verify as _kex_ed25519_verify,
 )
+from flint.wasm_jit.types import JIT_MAX_CALL_DEPTH, OWN_WASM
 from flint.wasm_jit import (
     JIT_BULK_OP_COPY,
     JIT_BULK_OP_FILL,
@@ -80,7 +81,9 @@ comptime MOD_CAP_ALL: UInt32 = (
 )
 
 comptime MOD_NUM_REGS: Int = 16
-comptime MOD_MAX_FUEL_LIMIT: Int = 10_000_000
+# `-D FLINT_OWN_WASM=1` raises the fuel and memory caps for tools that run the developer's own code
+# (`flint web run`). Never build a program that loads other people's mods with it.
+comptime MOD_MAX_FUEL_LIMIT: Int = 1 << 50 if OWN_WASM else 10_000_000
 comptime MOD_MAX_CODE_LEN: Int = 16384
 comptime MOD_MAX_CONSTS: Int = 4096
 comptime MOD_MAX_EVENTS: Int = 1024
@@ -88,9 +91,9 @@ comptime MOD_MAX_SPAWNS: Int = 256
 comptime MOD_MAX_UI_COMMANDS: Int = 512
 comptime MOD_MAX_LOG_LINES: Int = 512
 comptime MOD_WASM_PAGE_BYTES: Int = 65536
-comptime MOD_MAX_MEMORY_PAGES: Int = 64  # Hard cap: 4 MiB per sandboxed mod
+comptime MOD_MAX_MEMORY_PAGES: Int = 16384 if OWN_WASM else 64  # Hard cap: 4 MiB per sandboxed mod
 comptime MOD_MAX_TABLE_ENTRIES: Int = 16384
-comptime MOD_MAX_CALL_DEPTH: Int = 64
+comptime MOD_MAX_CALL_DEPTH: Int = JIT_MAX_CALL_DEPTH
 comptime MOD_MAX_VALUE_STACK: Int = 4096
 
 comptime FLMOD_MAGIC: UInt32 = 0x444D4C46  # "FLMD" little-endian
@@ -2871,7 +2874,7 @@ def _mod_jit_host_call_cb(ctx_addr: Int, import_idx: Int, vstack_sp: Int) abi("C
     var host_fuel = Int(ctx.fuel)
     var trap: Int
     if ctx.exposed_tids_addr != 0:
-        ref tids = Pointer[List[Int], ImmutAnyOrigin](unsafe_from_address=ctx.exposed_tids_addr)[unsafe_offset=0]
+        ref tids = Pointer[List[Int], ImmAnyOrigin](unsafe_from_address=ctx.exposed_tids_addr)[unsafe_offset=0]
         trap = vm._invoke_wasm_host(imp.host_id, tmp_stack, Int(ctx.host_handle), tids, host_fuel)
     else:
         trap = vm._invoke_wasm_host(imp.host_id, tmp_stack, Int(ctx.host_handle), List[Int](), host_fuel)
@@ -3850,7 +3853,7 @@ struct ModSandboxVm(Copyable, Movable):
             var ptr = self._get_pod_field_ptr(world, ent, ch, foff, 4, exposed_tids, False, POD_FIELD_F32)
             if ptr == 0:
                 return TRAP_BOUNDS
-            var val = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=ptr)[unsafe_offset=0]
+            var val = Pointer[Float32, ImmAnyOrigin](unsafe_from_address=ptr)[unsafe_offset=0]
             stack.append(WasmVal.f32(val))
             return TRAP_NONE
 
@@ -3885,7 +3888,7 @@ struct ModSandboxVm(Copyable, Movable):
             var ptr = self._get_pod_field_ptr(world, ent, ch, foff, 4, exposed_tids, False, POD_FIELD_INT)
             if ptr == 0:
                 return TRAP_BOUNDS
-            var val = Pointer[Int32, ImmutAnyOrigin](unsafe_from_address=ptr)[unsafe_offset=0]
+            var val = Pointer[Int32, ImmAnyOrigin](unsafe_from_address=ptr)[unsafe_offset=0]
             stack.append(WasmVal.i32(val))
             return TRAP_NONE
 
@@ -6117,7 +6120,7 @@ struct WasmI32Scope(Movable):
         self._index = i
         self._ready = len(vm.last_results) == 1 and not vm.last_trap_msg.byte_length()
 
-    def memory(mut self) -> Span[UInt8, origin_of(self._vm.memory)]:
+    def memory(mut self) -> Span[UInt8, origin_of(self._vm.memory[0])]:
         return Span(self._vm.memory)
 
     def uses_row_limits(self) -> Bool:

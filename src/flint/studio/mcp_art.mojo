@@ -3266,7 +3266,8 @@ def dispatch_mcp_art_tool(
                         mr_opt.value()[].mesh_ref = mesh_ref.copy()
                 studio._sync_ecs_and_physics()
                 if len(studio.undo_stack) > 0:
-                    studio.undo_stack[len(studio.undo_stack) - 1].after_world_blob = studio._capture_world_blob()
+                    var updated_value = studio._capture_world_blob()
+                    studio.undo_stack[len(studio.undo_stack) - 1].after_world_blob = updated_value^
 
         if rel_glb.byte_length() > 0:
             studio.asset_browser_scanned = False

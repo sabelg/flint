@@ -398,11 +398,11 @@ def _pose_global_rot(pose: Pose, parents: List[Int], node: Int) -> Quat:
         return Quat()
     var rot = Quat()
     var cur = node
-    var guard = 0
-    while cur >= 0 and cur < pose.count() and guard < 128:
+    var iteration_guard = 0
+    while cur >= 0 and cur < pose.count() and iteration_guard < 128:
         rot = pose.r[cur].multiply(rot)
         cur = parents[cur] if cur < len(parents) else -1
-        guard += 1
+        iteration_guard += 1
     return rot.normalized()
 
 
@@ -588,26 +588,26 @@ struct ArticulatedRagdoll(Copyable, Movable):
                         computed[u] = True
                     else:
                         var cur = p
-                        var guard = 1
-                        while cur >= 0 and cur < n_par and guard < 128:
+                        var iteration_guard = 1
+                        while cur >= 0 and cur < n_par and iteration_guard < 128:
                             var anc = self.bone_to_limb.get(cur)
                             if anc:
                                 self.node_to_limb[u] = anc.value()
                                 break
                             cur = self.skel_parents[cur]
-                            guard += 1
+                            iteration_guard += 1
                         computed[u] = True
         else:
             for u in range(n_par):
                 var cur = u
-                var guard = 0
-                while cur >= 0 and cur < n_par and guard < 128:
+                var iteration_guard = 0
+                while cur >= 0 and cur < n_par and iteration_guard < 128:
                     var anc = self.bone_to_limb.get(cur)
                     if anc:
                         self.node_to_limb[u] = anc.value()
                         break
                     cur = self.skel_parents[cur]
-                    guard += 1
+                    iteration_guard += 1
 
     def bind_skeleton(mut self, model: NativeModel):
         """Caches the skeleton's topological hierarchy and rest pose for re-rooting & IK."""

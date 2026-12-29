@@ -276,7 +276,11 @@ def test_t4_neondrift_full_race_slice(mut ctx: TestContext) raises:
 
 def run_all(mut ctx: TestContext) raises:
     ctx.start_suite("T4_RealWorld_NeonDrift")
-    try: test_t4_neondrift_full_race_slice(ctx); ctx.record_pass("test_t4_neondrift_full_race_slice") except e: ctx.record_fail("test_t4_neondrift_full_race_slice", String(e))
+    try:
+        test_t4_neondrift_full_race_slice(ctx)
+        ctx.record_pass("test_t4_neondrift_full_race_slice")
+    except e:
+        ctx.record_fail("test_t4_neondrift_full_race_slice", String(e))
 
 
 def main() raises:

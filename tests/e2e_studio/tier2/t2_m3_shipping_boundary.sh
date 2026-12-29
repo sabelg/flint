@@ -281,12 +281,12 @@ def main() raises:
 
     var h_layer = srv1.load_raw("cfg/layer.json")
     var p_layer = srv1.raws.get_ptr(h_layer)
-    if not p_layer or _as_str(p_layer.value()[unsafe_offset=0].bytes).find('"patch"') < 0:
+    if not p_layer or _as_str(p_layer.value()[unsafe_offset=0].bytes).find('"patch"').or_else(-1) < 0:
         raise Error("reverse mount precedence failed (expected patch.flpk to win)")
 
     var h_opt = srv1.load_raw("cfg/optional.json")
     var p_opt = srv1.raws.get_ptr(h_opt)
-    if not p_opt or _as_str(p_opt.value()[unsafe_offset=0].bytes).find('"loose_optional"') < 0:
+    if not p_opt or _as_str(p_opt.value()[unsafe_offset=0].bytes).find('"loose_optional"').or_else(-1) < 0:
         raise Error("loose FS fallback failed for cfg/optional.json")
 
     var h_zero = srv1.load_raw("cfg/zero.json")
@@ -305,7 +305,7 @@ def main() raises:
     if not p_bad:
         raise Error("corrupt chunk payload did not fall back to loose FS")
     var s_bad = _as_str(p_bad.value()[unsafe_offset=0].bytes)
-    if s_bad.find("loose_override_recovery") < 0:
+    if s_bad.find("loose_override_recovery").or_else(-1) < 0:
         raise Error("corrupt chunk returned wrong bytes instead of loose FS fallback: " + s_bad)
     srv2.close()
 MOJO

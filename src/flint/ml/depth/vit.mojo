@@ -71,16 +71,16 @@ struct VitConfig(Copyable, Movable):
 
 
 def vit_size(name: String, mut cfg: VitConfig) raises:
-    """vits / vitb / vitl (or dinov2_vits14 ...) -> width, depth, heads."""
-    if name.find("vits") >= 0:
+    """`vits` / vitb / vitl (or dinov2_vits14 ...) -> width, depth, heads."""
+    if name.find("vits").or_else(-1) >= 0:
         cfg.dim = 384
         cfg.depth = 12
         cfg.heads = 6
-    elif name.find("vitb") >= 0:
+    elif name.find("vitb").or_else(-1) >= 0:
         cfg.dim = 768
         cfg.depth = 12
         cfg.heads = 12
-    elif name.find("vitl") >= 0:
+    elif name.find("vitl").or_else(-1) >= 0:
         cfg.dim = 1024
         cfg.depth = 24
         cfg.heads = 16
@@ -227,7 +227,7 @@ def reorder_by_reference(S: Int, ref_idx: Int) -> List[Int]:
 
 
 def permute_views(mut rt: Runtime, x: Act, order: List[Int]) raises -> Act:
-    """out[t] = x[order[t]] over the batch (view) axis."""
+    """`out`[t] = x[order[t]] over the batch (view) axis."""
     var o = rt.alloc(x.b, x.h, x.w, x.c)
     var per = x.h * x.w * x.c
     for t in range(x.b):

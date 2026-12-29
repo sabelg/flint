@@ -473,7 +473,7 @@ struct PredictedCombatStepper(PredictionStepper, Copyable, Movable):
         _ = tick
         if input_ptr == 0:
             return
-        var inp = Pointer[PredictedComboInput, ImmutAnyOrigin](unsafe_from_address=input_ptr)[unsafe_offset=0]
+        var inp = Pointer[PredictedComboInput, ImmAnyOrigin](unsafe_from_address=input_ptr)[unsafe_offset=0]
         var cs = CombatStateComponent(state.max_hp, max(Float32(1.0), state.poise), state.team)
         cs.hp = state.hp
         cs.poise = state.poise

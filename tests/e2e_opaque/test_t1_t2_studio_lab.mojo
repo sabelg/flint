@@ -395,7 +395,7 @@ def test_t1_bench_suite_percentiles_and_determinism() raises:
     assert_true(suite.all_passed())
     assert_equal(suite.failed_cases, 0)
     assert_equal(suite.passed_cases, 4)
-    assert_true(suite.summary_report().find("PASS") >= 0)
+    assert_true(suite.summary_report().find("PASS").or_else(-1) >= 0)
     print("[PASS] test_t1_bench_suite_percentiles_and_determinism")
 
 
@@ -462,8 +462,8 @@ def test_t1_bench_suite_golden_flip_and_csv(tmp_root: String) raises:
     assert_true(file_size(csv_path) > 0)
     var csv_bytes = read_bytes(csv_path)
     var csv_str = String(unsafe_from_utf8=csv_bytes)
-    assert_true(csv_str.find("op_p50_ms") >= 0)
-    assert_true(csv_str.find("e2e-t1") >= 0)
+    assert_true(csv_str.find("op_p50_ms").or_else(-1) >= 0)
+    assert_true(csv_str.find("e2e-t1").or_else(-1) >= 0)
     print("[PASS] test_t1_bench_suite_golden_flip_and_csv")
 
 
@@ -550,30 +550,30 @@ def test_t2_mcp_v2_jsonrpc_protocol_and_auth_errors(tmp_root: String) raises:
 
     try:
         var r_parse = mcp.handle_jsonrpc("{bad json", studio, assets, pool)
-        assert_true(r_parse.find(String(JSONRPC_PARSE_ERROR)) >= 0)
-        assert_true(r_parse.find('"id":null') >= 0)
+        assert_true(r_parse.find(String(JSONRPC_PARSE_ERROR)).or_else(-1) >= 0)
+        assert_true(r_parse.find('"id":null').or_else(-1) >= 0)
 
         var r_arr = mcp.handle_jsonrpc("[1,2,3]", studio, assets, pool)
-        assert_true(r_arr.find(String(JSONRPC_PARSE_ERROR)) >= 0)
+        assert_true(r_arr.find(String(JSONRPC_PARSE_ERROR)).or_else(-1) >= 0)
 
         var r_ver = mcp.handle_jsonrpc('{"jsonrpc":"1.0","id":1,"method":"ping"}', studio, assets, pool)
-        assert_true(r_ver.find(String(JSONRPC_INVALID_REQUEST)) >= 0)
+        assert_true(r_ver.find(String(JSONRPC_INVALID_REQUEST)).or_else(-1) >= 0)
 
         var r_nomethod = mcp.handle_jsonrpc('{"jsonrpc":"2.0","id":2}', studio, assets, pool)
-        assert_true(r_nomethod.find(String(JSONRPC_INVALID_REQUEST)) >= 0)
+        assert_true(r_nomethod.find(String(JSONRPC_INVALID_REQUEST)).or_else(-1) >= 0)
 
         var r_unk_method = mcp.handle_jsonrpc('{"jsonrpc":"2.0","id":3,"method":"unknown/op"}', studio, assets, pool)
-        assert_true(r_unk_method.find(String(JSONRPC_METHOD_NOT_FOUND)) >= 0)
+        assert_true(r_unk_method.find(String(JSONRPC_METHOD_NOT_FOUND)).or_else(-1) >= 0)
 
         var r_no_params = mcp.handle_jsonrpc('{"jsonrpc":"2.0","id":4,"method":"tools/call"}', studio, assets, pool)
-        assert_true(r_no_params.find(String(JSONRPC_INVALID_PARAMS)) >= 0)
+        assert_true(r_no_params.find(String(JSONRPC_INVALID_PARAMS)).or_else(-1) >= 0)
 
         var r_no_name = mcp.handle_jsonrpc('{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"arguments":{}}}', studio, assets, pool)
-        assert_true(r_no_name.find(String(JSONRPC_INVALID_PARAMS)) >= 0)
+        assert_true(r_no_name.find(String(JSONRPC_INVALID_PARAMS)).or_else(-1) >= 0)
 
         var auth_mcp = McpServerV2(workspace_root=tmp_root, auth_token="tok-123")
         var r_unauth = auth_mcp.handle_jsonrpc('{"jsonrpc":"2.0","id":6,"method":"tools/list"}', studio, assets, pool)
-        assert_true(r_unauth.find(String(MCP_ERR_UNAUTHORIZED)) >= 0)
+        assert_true(r_unauth.find(String(MCP_ERR_UNAUTHORIZED)).or_else(-1) >= 0)
         assert_false(auth_mcp.session_authenticated)
 
         var r_bad_tok = auth_mcp.handle_jsonrpc(
@@ -582,7 +582,7 @@ def test_t2_mcp_v2_jsonrpc_protocol_and_auth_errors(tmp_root: String) raises:
             assets,
             pool,
         )
-        assert_true(r_bad_tok.find(String(MCP_ERR_UNAUTHORIZED)) >= 0)
+        assert_true(r_bad_tok.find(String(MCP_ERR_UNAUTHORIZED)).or_else(-1) >= 0)
         assert_false(auth_mcp.session_authenticated)
 
         var r_unauth_notif = auth_mcp.handle_jsonrpc('{"jsonrpc":"2.0","method":"notifications/initialized"}', studio, assets, pool)
@@ -655,7 +655,7 @@ def test_t2_bench_suite_empty_and_budget_failures() raises:
 
     assert_false(suite.all_passed())
     assert_equal(suite.failed_cases, 4)
-    assert_true(suite.summary_report().find("FAIL") >= 0)
+    assert_true(suite.summary_report().find("FAIL").or_else(-1) >= 0)
     print("[PASS] test_t2_bench_suite_empty_and_budget_failures")
 
 
@@ -663,7 +663,7 @@ def test_t2_bench_suite_determinism_mismatch() raises:
     var suite = EngineBenchSuite("fa8_t2_det")
     assert_false(suite.record_determinism_gate("det_mismatch", UInt64(0x1111), UInt64(0x2222)))
     assert_false(suite.results[0].deterministic)
-    assert_true(suite.results[0].summary_line().find("!=") >= 0)
+    assert_true(suite.results[0].summary_line().find("!=").or_else(-1) >= 0)
     assert_false(suite.all_passed())
     print("[PASS] test_t2_bench_suite_determinism_mismatch")
 
@@ -707,7 +707,7 @@ def test_t2_bench_suite_golden_flip_and_size_mismatch_failures(tmp_root: String)
         )
     )
     assert_equal(suite.results[1].flip_score, 1.0)
-    assert_true(suite.results[1].detail.find("size_mismatch") >= 0)
+    assert_true(suite.results[1].detail.find("size_mismatch").or_else(-1) >= 0)
 
     var heat3 = flip_dir + "/heat3.png"
     assert_false(

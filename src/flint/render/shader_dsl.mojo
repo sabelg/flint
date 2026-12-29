@@ -2586,7 +2586,7 @@ struct ShaderParamBlock(Copyable, Movable):
         return out^
 
     def _tweak_key(self, prefix: String, name: String) -> String:
-        if prefix.byte_length() == 0 or name.find(".") >= 0:
+        if prefix.byte_length() == 0 or name.find(".").or_else(-1) >= 0:
             return name
         return prefix + "." + name
 

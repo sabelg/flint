@@ -2,7 +2,7 @@
 
 Building a game on `EngineApp`: plugins, scenes and prefabs, assets, input, physics, audio,
 rendering and hot-reloaded gameplay code. Read [ECS_GUIDE.md](ECS_GUIDE.md) first for World,
-systems and stages. Snippets are copied or trimmed from the cited files and use Mojo 1.2 syntax.
+systems and stages. Snippets are copied or trimmed from the cited files and use Mojo 1.3 syntax.
 
 The two reference programs are the scaffold that `tools/flint.sh new` writes (template inside
 `cmd_new` in `tools/flint.sh`) and `examples/test_harness_game/`, which uses every plugin below.
@@ -290,7 +290,7 @@ def flint_plugin_api_version() abi("C") -> UInt32:
 
 @export("flint_plugin_on_load")
 def flint_plugin_on_load(api_ptr: Int, world_ptr: Int, res_ptr: Int, is_reload: Int32) abi("C") -> Int32:
-    ref api = Pointer[FlintPluginApiV2, ImmutAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]
+    ref api = Pointer[FlintPluginApiV2, ImmAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]
     if not api.is_valid():
         return Int32(-2)
     var tid = api.register_schema(world_ptr, res_ptr, build_harness_stats_schema())
@@ -298,7 +298,7 @@ def flint_plugin_on_load(api_ptr: Int, world_ptr: Int, res_ptr: Int, is_reload: 
 
 @export("flint_plugin_on_step")
 def flint_plugin_on_step(api_ptr: Int, world_ptr: Int, res_ptr: Int, dt: Float32) abi("C") -> Int32:
-    ref api = Pointer[FlintPluginApiV2, ImmutAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]
+    ref api = Pointer[FlintPluginApiV2, ImmAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]
     var tid = api.register_pod_component(world_ptr, HarnessStats.COMPONENT_ID, size_of[HarnessStats](), 4, 0)
     _ = api.for_each_pod1(world_ptr, tid, _on_harness_stats_row, dt)   # per-row C callback
     return Int32(1)

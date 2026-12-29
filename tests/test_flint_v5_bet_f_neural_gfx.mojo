@@ -134,7 +134,7 @@ def _synthetic_gi_field(q: NrcQuery) -> Vec3:
 # ---------------------------------------------------------------------------
 
 
-def test_tc_nrc_gpu_training_and_zero_copy(mut vk: VulkanGpu, shared_ctx: DeviceContext) raises:
+def test_tc_nrc_gpu_training_and_zero_copy(mut vk: VulkanGpu, shared_ctx: DeviceContext[]) raises:
     var req_gpu = _require_gpu()
 
     # 1a. Verify `GpuMatmul.matmul_tc_dev` BF16 Tensor-Core GEMM accuracy against CPU reference
@@ -403,7 +403,7 @@ def test_restir_di_gi_and_render_graph(mut vk: VulkanGpu, pipe_layout: Int) rais
 # ---------------------------------------------------------------------------
 
 
-def test_flintgym_v2_4096_and_soma_amp_bridge(mut vk: VulkanGpu, shared_ctx: DeviceContext) raises:
+def test_flintgym_v2_4096_and_soma_amp_bridge(mut vk: VulkanGpu, shared_ctx: DeviceContext[]) raises:
     var req_gpu = _require_gpu()
 
     # 3a. SOMA-77 AMP Bridge from real `rgbmocap` MocapTake & SOMA-77 MbClip
@@ -452,7 +452,7 @@ def test_flintgym_v2_4096_and_soma_amp_bridge(mut vk: VulkanGpu, shared_ctx: Dev
     assert_equal(world.total_env_steps, num_envs * horizon * 3)
     assert_equal(world.gpu_step_dispatches, horizon * 3)
     assert_equal(trainer.host_roundtrips_during_train, 0)
-    assert_true(isfinite(m1.mean_task_reward) and isfinite(m3.mean_task_reward))
+    assert_true(isfinite(m1.mean_task_reward) and isfinite(m2.mean_task_reward) and isfinite(m3.mean_task_reward))
     assert_true(isfinite(m3.mean_amp_reward) and m3.mean_amp_reward >= Float32(0.0))
     assert_true(isfinite(m3.policy_loss) and isfinite(m3.value_loss) and isfinite(m3.disc_loss))
 
@@ -526,7 +526,7 @@ def test_stylized_lookdev_and_cloud_ocean_coupling(mut vk: VulkanGpu, pipe_layou
     _assert_near(prof_rt.object_hatch_scale, prof.object_hatch_scale, Float32(1e-4), "flook hatch scale")
     _assert_near(prof_rt.shadow_tint.z, prof.shadow_tint.z, Float32(1e-4), "flook shadow tint b")
     var web_u = prof_rt.to_web_uniform_json()
-    assert_true(web_u.find("u_lookdev_flags") >= 0 and web_u.find("u_shadow_tint") >= 0)
+    assert_true(web_u.find("u_lookdev_flags").or_else(-1) >= 0 and web_u.find("u_shadow_tint").or_else(-1) >= 0)
 
     var flook_path = "/tmp/flint_bet_f_test.flook"
     prof.save_flook(flook_path)

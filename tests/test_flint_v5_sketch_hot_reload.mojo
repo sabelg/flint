@@ -62,7 +62,7 @@ def _resolve_mojo_and_env() -> Tuple[String, String]:
     for i in range(len(candidates)):
         var c = candidates[i]
         if file_size(c) > 0:
-            var idx = c.rfind("/bin/mojo")
+            var idx = c.rfind("/bin/mojo").or_else(-1)
             var prefix = String(c[byte=0:idx]) if idx > 0 else String("")
             return (c, prefix)
     return (String(""), String(""))
@@ -141,6 +141,11 @@ def _guest_footer_sketch_build() -> String:
     s += "    if not _guest_bind_host(api_ptr, res_ptr, is_reload):\n"
     s += "        return Int32(-2)\n"
     s += "    var s = _FlintGuestStage3D()\n"
+    # Both clear callbacks carry absent values across the dynamic library ABI.
+    s += "    s.clear_camera_spline()\n"
+    s += "    s.clear_image_effects()\n"
+    s += "    var empty = List[UInt32]()\n"
+    s += "    s._v6_update_foliage_tramples_words(empty, empty)\n"
     s += "    sketch_build(s)\n"
     s += "    s.run()\n"
     s += "    return Int32(0)\n\n"

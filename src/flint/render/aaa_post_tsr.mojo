@@ -3093,7 +3093,7 @@ def parse_cube_lut_3d(text: String) -> CubeLut3D:
         var line = String(String(raw_line).strip())
         if line.byte_length() == 0 or line.startswith("#"):
             continue
-        var hash_pos = line.find("#")
+        var hash_pos = line.find("#").or_else(-1)
         if hash_pos >= 0:
             line = String(String(line[byte=0:hash_pos]).strip())
             if line.byte_length() == 0:

@@ -276,7 +276,7 @@ struct UnknownComponentsComponent(Component):
 
 
 def _unknown_bin_write(comp_addr: Int, writer_addr: Int):
-    ref comp = Pointer[UnknownComponentsComponent, ImmutAnyOrigin](unsafe_from_address=comp_addr)[unsafe_offset=0]
+    ref comp = Pointer[UnknownComponentsComponent, ImmAnyOrigin](unsafe_from_address=comp_addr)[unsafe_offset=0]
     ref out = Pointer[BlobWriter, MutAnyOrigin](unsafe_from_address=writer_addr)[unsafe_offset=0]
     out.begin(UnknownComponentsComponent.SCHEMA_FOURCC, UnknownComponentsComponent.SCHEMA_VERSION)
     comp.write_bin(out)
@@ -290,7 +290,7 @@ def _unknown_bin_read(comp_addr: Int, reader_addr: Int) -> Bool:
         var val = UnknownComponentsComponent.read_bin(reader, ver)
         reader.leave()
         var dst = Pointer[UnknownComponentsComponent, MutAnyOrigin](unsafe_from_address=comp_addr)
-        __get_address_as_uninit_lvalue(dst._mlir_value) = val^
+        dst.unsafe_write(val^)
         return True
     except:
         return False
@@ -399,7 +399,7 @@ def _noop_remove(_w: Int, _e: Entity) -> Bool:
 
 
 def _pod_read_u8(base_ptr: Int, offset: Int) -> UInt8:
-    return Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=base_ptr + offset)[unsafe_offset=0]
+    return Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=base_ptr + offset)[unsafe_offset=0]
 
 
 def _pod_write_u8(base_ptr: Int, offset: Int, val: UInt8):
@@ -407,7 +407,7 @@ def _pod_write_u8(base_ptr: Int, offset: Int, val: UInt8):
 
 
 def _pod_read_u32(base_ptr: Int, offset: Int) -> UInt32:
-    var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=base_ptr + offset)
+    var p = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=base_ptr + offset)
     return (
         UInt32(p[unsafe_offset=0])
         | (UInt32(p[unsafe_offset=1]) << 8)
@@ -465,7 +465,7 @@ def _pod_write_json(schema: PodComponentSchema, base_ptr: Int) -> String:
     if len(schema.fields) == 0:
         var raw = List[UInt8](length=max(0, schema.byte_size), fill=0)
         if schema.byte_size > 0 and base_ptr != 0:
-            var src = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=base_ptr)
+            var src = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=base_ptr)
             for bi in range(schema.byte_size):
                 raw[bi] = src[unsafe_offset=bi]
         return "{\"__raw_hex__\": " + json_quote(_bytes_to_hex(raw)) + "}"
@@ -554,7 +554,7 @@ def _pod_read_json(
 
 
 def _serializable_bin_write[C: SerializableComponent](comp_addr: Int, writer_addr: Int):
-    ref comp = Pointer[C, ImmutAnyOrigin](unsafe_from_address=comp_addr)[unsafe_offset=0]
+    ref comp = Pointer[C, ImmAnyOrigin](unsafe_from_address=comp_addr)[unsafe_offset=0]
     ref out = Pointer[BlobWriter, MutAnyOrigin](unsafe_from_address=writer_addr)[unsafe_offset=0]
     out.begin(C.SCHEMA_FOURCC, C.SCHEMA_VERSION)
     comp.write_bin(out)
@@ -568,7 +568,7 @@ def _serializable_bin_read[C: SerializableComponent](comp_addr: Int, reader_addr
         var val = C.read_bin(reader, ver)
         reader.leave()
         var dst = Pointer[C, MutAnyOrigin](unsafe_from_address=comp_addr)
-        __get_address_as_uninit_lvalue(dst._mlir_value) = val^
+        dst.unsafe_write(val^)
         return True
     except:
         return False
@@ -577,7 +577,7 @@ def _serializable_bin_read[C: SerializableComponent](comp_addr: Int, reader_addr
 def _codec_register_world[C: SerializableComponent](world_addr: Int) -> Int:
     ref world = Pointer[World, MutAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
     var tid = world.register_component[C]()
-    comptime is_triv = C.__copy_ctor_is_trivial and C.__move_ctor_is_trivial and C.__del__is_trivial
+    comptime is_triv = C.__unsafe_is_trivially_copyable and C.__unsafe_is_trivially_movable and C.__unsafe_is_trivially_deinitable
     if not is_triv and tid >= 0 and not world.components[tid].has_custom_bin:
         world.set_component_binary_hooks(
             tid, _serializable_bin_write[C], _serializable_bin_read[C]
@@ -586,12 +586,12 @@ def _codec_register_world[C: SerializableComponent](world_addr: Int) -> Int:
 
 
 def _codec_has[C: SerializableComponent](world_addr: Int, entity: Entity) -> Bool:
-    ref world = Pointer[World, ImmutAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
+    ref world = Pointer[World, ImmAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
     return world.has[C](entity)
 
 
 def _codec_write_bin[C: SerializableComponent](world_addr: Int, entity: Entity, writer_addr: Int) -> Bool:
-    ref world = Pointer[World, ImmutAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
+    ref world = Pointer[World, ImmAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
     var ptr_opt = world.get_ptr[C](entity)
     if not ptr_opt:
         return False
@@ -617,7 +617,7 @@ def _codec_read_bin[C: SerializableComponent](
 
 
 def _codec_write_json[C: SerializableComponent](world_addr: Int, entity: Entity, str_out_addr: Int) -> Bool:
-    ref world = Pointer[World, ImmutAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
+    ref world = Pointer[World, ImmAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
     var ptr_opt = world.get_ptr[C](entity)
     if not ptr_opt:
         return False
@@ -630,7 +630,7 @@ def _codec_read_json[C: SerializableComponent](
     world_addr: Int, entity: Entity, doc_addr: Int, node: Int
 ) -> Bool:
     ref world = Pointer[World, MutAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
-    ref doc = Pointer[JsonDocument, ImmutAnyOrigin](unsafe_from_address=doc_addr)[unsafe_offset=0]
+    ref doc = Pointer[JsonDocument, ImmAnyOrigin](unsafe_from_address=doc_addr)[unsafe_offset=0]
     try:
         var val = C.read_json(doc, node)
         return world.insert[C](entity, val^)
@@ -1402,7 +1402,7 @@ struct Prefab(Copyable, Movable):
                     ref chunk = arch.chunks[ch]
                     if chunk.count <= 0:
                         continue
-                    var pf_col = Pointer[PrefabInstanceComponent, ImmutAnyOrigin](
+                    var pf_col = Pointer[PrefabInstanceComponent, ImmAnyOrigin](
                         unsafe_from_address=chunk.column_ptr(col_idx)
                     )
                     for r in range(chunk.count):

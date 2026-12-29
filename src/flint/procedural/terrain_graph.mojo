@@ -1507,10 +1507,10 @@ struct PagedTerrainAtlas(Copyable, Movable):
         self.origin = origin
         self.max_lod = max(0, min(6, max_lod))
         self.tiles = List[PagedTerrainTile](capacity=tx_n * tz_n)
+        self.strata = StrataColumn.default_sedimentary()
         for tz in range(tz_n):
             for tx in range(tx_n):
                 self.tiles.append(PagedTerrainTile(tx, tz, safe_core, safe_halo, cs, origin))
-        self.strata = StrataColumn.default_sedimentary()
 
     @staticmethod
     def generate_km_world(

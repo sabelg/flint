@@ -45,7 +45,7 @@ jobs:
           restore-keys: |
             pixi-${{ runner.os }}-${{ runner.arch }}-
 
-      - name: Install Mojo 1.2 toolchain
+      - name: Install Mojo 1.3 toolchain
         run: pixi install
 
       - name: Install Mesa lavapipe (software Vulkan)

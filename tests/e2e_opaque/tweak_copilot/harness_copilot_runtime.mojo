@@ -60,7 +60,7 @@ def _parse_args() -> Tuple[String, String]:
 def _should_run(id: String, flt: String) -> Bool:
     if flt.byte_length() == 0:
         return True
-    return id.find(flt) >= 0
+    return id.find(flt).or_else(-1) >= 0
 
 
 def _joined(lines: List[String]) -> String:
@@ -151,7 +151,7 @@ def t1_f4_01_cancel_while_connecting_clears_pending_prompt() raises:
     rt.poll_runtime(bus, drawer, toasts, 0.4, Float32(0.016))
     rt.poll_runtime(bus, drawer, toasts, 0.5, Float32(0.016))
     var sent = _joined(rt.acp.take_outbound_log())
-    assert_true(sent.find("session/prompt") < 0, "cancelled pending_prompt must never send: " + sent)
+    assert_true(sent.find("session/prompt").or_else(-1) < 0, "cancelled pending_prompt must never send: " + sent)
 
 
 def t1_f4_02_cancel_while_running_gates_followups_and_swallows_done() raises:
@@ -169,7 +169,7 @@ def t1_f4_02_cancel_while_running_gates_followups_and_swallows_done() raises:
     _ = rt.acp.take_outbound_log()
 
     rt.cancel_active_turn(bus, aid, 0.4)
-    assert_true(_joined(rt.acp.take_outbound_log()).find("session/cancel") >= 0)
+    assert_true(_joined(rt.acp.take_outbound_log()).find("session/cancel").or_else(-1) >= 0)
     assert_true(rt.swallow_done >= 1)
     var si = bus.find_session_index(aid)
     assert_false(bus.sessions[si].is_busy())
@@ -180,7 +180,7 @@ def t1_f4_02_cancel_while_running_gates_followups_and_swallows_done() raises:
     rt.poll_runtime(bus, drawer, toasts, 0.5, Float32(0.016))
     assert_equal(rt.swallow_done, 0)
     assert_equal(rt.take_ready_followup(bus)[2], "")
-    assert_true(_joined(rt.acp.take_outbound_log()).find("Queued") < 0)
+    assert_true(_joined(rt.acp.take_outbound_log()).find("Queued").or_else(-1) < 0)
 
 
 def t1_f4_03_cancel_then_immediate_reprompt_while_busy_queues_via_swallow_done() raises:
@@ -208,7 +208,7 @@ def t1_f4_03_cancel_then_immediate_reprompt_while_busy_queues_via_swallow_done()
     rt.poll_runtime(bus, drawer, toasts, 0.6, Float32(0.016))
     assert_equal(rt.swallow_done, 0)
     assert_equal(rt.pending_prompt, "")
-    assert_true(_joined(rt.acp.take_outbound_log()).find("Fresh task") >= 0)
+    assert_true(_joined(rt.acp.take_outbound_log()).find("Fresh task").or_else(-1) >= 0)
     var si = bus.find_session_index(aid)
     assert_true(bus.sessions[si].is_busy(), "new turn must remain open after stale cancel AE_DONE")
 
@@ -313,7 +313,7 @@ def t2_f4_01_consecutive_cancels_respect_single_prompt_swallow_done() raises:
     rt.cancel_active_turn(bus, aid, 0.35)
     assert_equal(rt.swallow_done, 1)
     assert_false(bus.sessions[si].is_busy())
-    assert_true(_joined(rt.acp.take_outbound_log()).find("session/cancel") >= 0)
+    assert_true(_joined(rt.acp.take_outbound_log()).find("session/cancel").or_else(-1) >= 0)
 
     _ = bus.begin_turn(aid, "T2", List[UInt8](), 0, 0.4)
     assert_equal(rt.submit_prompt(bus, aid, ROLE_SCENE_BUILDER, "T2", toasts, 0.4), 0)
@@ -324,14 +324,14 @@ def t2_f4_01_consecutive_cancels_respect_single_prompt_swallow_done() raises:
     assert_equal(rt.swallow_done, 1)
     assert_equal(rt.pending_prompt, "")
     assert_false(bus.sessions[si].is_busy())
-    assert_true(_joined(rt.acp.take_outbound_log()).find("session/cancel") < 0)
+    assert_true(_joined(rt.acp.take_outbound_log()).find("session/cancel").or_else(-1) < 0)
 
     # Stale AE_DONE for id=3 swallowed -> idle, T2 never sends
     rt.acp.feed_text('{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}\n')
     rt.poll_runtime(bus, drawer, toasts, 0.5, Float32(0.016))
     assert_equal(rt.swallow_done, 0)
     assert_false(rt.acp.busy())
-    assert_true(_joined(rt.acp.take_outbound_log()).find("T2") < 0)
+    assert_true(_joined(rt.acp.take_outbound_log()).find("T2").or_else(-1) < 0)
 
     # T3 sends immediately once id=3 finishes (rc == 1, prompt_id == 4)
     _ = bus.begin_turn(aid, "T3", List[UInt8](), 0, 0.55)
@@ -354,7 +354,7 @@ def t2_f4_01_consecutive_cancels_respect_single_prompt_swallow_done() raises:
     assert_equal(rt.swallow_done, 0)
     assert_equal(rt.pending_prompt, "")
     assert_equal(rt.acp.prompt_id, 5)
-    assert_true(_joined(rt.acp.take_outbound_log()).find("T4") >= 0)
+    assert_true(_joined(rt.acp.take_outbound_log()).find("T4").or_else(-1) >= 0)
     assert_true(bus.sessions[si].is_busy())
 
     rt.acp.feed_text('{"jsonrpc":"2.0","id":5,"result":{"stopReason":"end_turn"}}\n')
@@ -402,7 +402,7 @@ def t2_f4_03_cancel_mismatched_agent_id_leaves_other_acp_intact() raises:
     rt.cancel_active_turn(bus, aid2, 0.4)
     assert_equal(rt.swallow_done, 0)
     assert_true(rt.acp.busy())
-    assert_true(_joined(rt.acp.take_outbound_log()).find("session/cancel") < 0)
+    assert_true(_joined(rt.acp.take_outbound_log()).find("session/cancel").or_else(-1) < 0)
 
 
 def t2_f4_04_cancel_clears_open_acp_permissions_and_services() raises:
@@ -675,8 +675,8 @@ def t3_01_f4_f5_queue_remove_then_cancel_suppresses_remaining() raises:
     rt.acp.feed_text('{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}\n')
     rt.poll_runtime(bus, drawer, toasts, 0.5, Float32(0.016))
     assert_equal(rt.take_ready_followup(bus)[2], "")
-    assert_true(_joined(rt.acp.take_outbound_log()).find("Q0") < 0)
-    assert_true(_joined(rt.acp.take_outbound_log()).find("Q2") < 0)
+    assert_true(_joined(rt.acp.take_outbound_log()).find("Q0").or_else(-1) < 0)
+    assert_true(_joined(rt.acp.take_outbound_log()).find("Q2").or_else(-1) < 0)
 
 
 def main() raises:

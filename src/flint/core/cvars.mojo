@@ -950,7 +950,7 @@ struct CVarRegistry(Resource, Copyable, Movable):
             var item = String(String(part).strip())
             if item.byte_length() == 0:
                 continue
-            var eq = item.find("=")
+            var eq = item.find("=").or_else(-1)
             if eq < 0:
                 var index = self.find(item)
                 if index < 0:
@@ -1028,14 +1028,14 @@ struct CVarRegistry(Resource, Copyable, Movable):
                 continue
             if line.startswith("#") or line.startswith("//") or line.startswith(";"):
                 continue
-            var eq = line.find("=")
+            var eq = line.find("=").or_else(-1)
             var name: String
             var val_str: String
             if eq >= 0:
                 name = String(String(line[byte=0:eq]).strip())
                 val_str = String(String(line[byte=eq + 1:]).strip())
             else:
-                var sp = line.find(" ")
+                var sp = line.find(" ").or_else(-1)
                 if sp <= 0:
                     continue
                 name = String(String(line[byte=0:sp]).strip())

@@ -38,8 +38,8 @@ def render_model_rgba(
     var cp = cos(pitch)
     var sp = sin(pitch)
     # Bounding box over every mesh.
-    var lo = Vec3(Float32.MAX, Float32.MAX, Float32.MAX)
-    var hi = Vec3(-Float32.MAX, -Float32.MAX, -Float32.MAX)
+    var lo = Vec3(Float32.max, Float32.max, Float32.max)
+    var hi = Vec3(-Float32.max, -Float32.max, -Float32.max)
     for m in range(len(model.meshes)):
         ref p = model.meshes[m].positions
         for i in range(0, len(p), 3):
@@ -55,7 +55,7 @@ def render_model_rgba(
     var scale = Float32(size) * fill * 0.5 / frame_radius
     var light = Vec3(0.35, 0.6, 0.72)
     light = light * (1 / light.length())
-    var depth = List[Float32](length=size * size, fill=-Float32.MAX)
+    var depth = List[Float32](length=size * size, fill=-Float32.max)
     var image = NativeImage()
     image.width = size
     image.height = size

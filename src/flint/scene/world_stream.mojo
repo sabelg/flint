@@ -418,7 +418,7 @@ struct WorldOrigin(Resource, Copyable, ImplicitlyCopyable, Movable):
             var lt_qs = QueryState()
             var lt_idx = world.query_cache.checkout_into(lt_qs, lt_req, 1, lt_without)
 
-            def _rebase_lt(view: ChunkView) capturing:
+            def _rebase_lt(view: ChunkView) {ref}:
                 var n = view.len()
                 var base = view.col_ptrs[0]
                 var stride = view.col_strides[0]
@@ -431,7 +431,7 @@ struct WorldOrigin(Resource, Copyable, ImplicitlyCopyable, Movable):
                     )
                     p[unsafe_offset=0].translation = p[unsafe_offset=0].translation + shift
 
-            _ = world.for_each_chunk[_rebase_lt](lt_qs, ComponentBitSet().with_bit(tid_lt))
+            _ = world.for_each_chunk(_rebase_lt, lt_qs, ComponentBitSet().with_bit(tid_lt))
             world.query_cache.checkin(lt_idx, lt_qs^)
 
         var tid_gt = world.find_component_by_hash(GlobalTransform.COMPONENT_ID)
@@ -441,7 +441,7 @@ struct WorldOrigin(Resource, Copyable, ImplicitlyCopyable, Movable):
             var gt_qs = QueryState()
             var gt_idx = world.query_cache.checkout_into(gt_qs, gt_req, 1, ComponentBitSet())
 
-            def _rebase_gt(view: ChunkView) capturing:
+            def _rebase_gt(view: ChunkView) {ref}:
                 var n = view.len()
                 var base = view.col_ptrs[0]
                 var stride = view.col_strides[0]
@@ -458,7 +458,7 @@ struct WorldOrigin(Resource, Copyable, ImplicitlyCopyable, Movable):
                     g.matrix.values[13] += shift.y
                     g.matrix.values[14] += shift.z
 
-            _ = world.for_each_chunk[_rebase_gt](gt_qs, ComponentBitSet().with_bit(tid_gt))
+            _ = world.for_each_chunk(_rebase_gt, gt_qs, ComponentBitSet().with_bit(tid_gt))
             world.query_cache.checkin(gt_idx, gt_qs^)
 
         var tid_pgt = world.find_component_by_hash(PrevGlobalTransform.COMPONENT_ID)
@@ -468,7 +468,7 @@ struct WorldOrigin(Resource, Copyable, ImplicitlyCopyable, Movable):
             var pgt_qs = QueryState()
             var pgt_idx = world.query_cache.checkout_into(pgt_qs, pgt_req, 1, ComponentBitSet())
 
-            def _rebase_pgt(view: ChunkView) capturing:
+            def _rebase_pgt(view: ChunkView) {ref}:
                 var n = view.len()
                 var base = view.col_ptrs[0]
                 var stride = view.col_strides[0]
@@ -485,7 +485,7 @@ struct WorldOrigin(Resource, Copyable, ImplicitlyCopyable, Movable):
                     pg.matrix.values[13] += shift.y
                     pg.matrix.values[14] += shift.z
 
-            _ = world.for_each_chunk[_rebase_pgt](pgt_qs, ComponentBitSet().with_bit(tid_pgt))
+            _ = world.for_each_chunk(_rebase_pgt, pgt_qs, ComponentBitSet().with_bit(tid_pgt))
             world.query_cache.checkin(pgt_idx, pgt_qs^)
         if cache_addr != 0:
             Pointer[TransformPropagationCache, MutAnyOrigin](unsafe_from_address=cache_addr)[
@@ -544,7 +544,7 @@ def _alloc_load_ctx(var ctx: _CellLoadJobCtx) -> Int:
     if addr == 0:
         return 0
     var p = Pointer[_CellLoadJobCtx, MutAnyOrigin](unsafe_from_address=addr)
-    __get_address_as_uninit_lvalue(p._mlir_value) = ctx^
+    p.unsafe_write(ctx^)
     return addr
 
 
@@ -552,7 +552,7 @@ def _free_load_ctx(addr: Int):
     if addr == 0:
         return
     var p = Pointer[_CellLoadJobCtx, MutAnyOrigin](unsafe_from_address=addr)
-    var owned = __get_address_as_owned_value(p._mlir_value)
+    var owned = p.unsafe_take_pointee()
     _ = owned^
     _ = flint_heap_free_aligned(addr)
 
@@ -563,7 +563,7 @@ def _alloc_save_ctx(var ctx: _CellSaveJobCtx) -> Int:
     if addr == 0:
         return 0
     var p = Pointer[_CellSaveJobCtx, MutAnyOrigin](unsafe_from_address=addr)
-    __get_address_as_uninit_lvalue(p._mlir_value) = ctx^
+    p.unsafe_write(ctx^)
     return addr
 
 
@@ -571,7 +571,7 @@ def _free_save_ctx(addr: Int):
     if addr == 0:
         return
     var p = Pointer[_CellSaveJobCtx, MutAnyOrigin](unsafe_from_address=addr)
-    var owned = __get_address_as_owned_value(p._mlir_value)
+    var owned = p.unsafe_take_pointee()
     _ = owned^
     _ = flint_heap_free_aligned(addr)
 
@@ -1176,14 +1176,14 @@ struct WorldCellStreamer(Movable):
 
     def _is_inflight_load(self, cell_idx: Int) -> Bool:
         for i in range(len(self._inflight_loads)):
-            ref ctx = Pointer[_CellLoadJobCtx, ImmutAnyOrigin](unsafe_from_address=self._inflight_loads[i])[unsafe_offset=0]
+            ref ctx = Pointer[_CellLoadJobCtx, ImmAnyOrigin](unsafe_from_address=self._inflight_loads[i])[unsafe_offset=0]
             if ctx.cell_idx == cell_idx:
                 return True
         return False
 
     def _is_inflight_load_kind(self, cell_idx: Int, is_hlod: Bool) -> Bool:
         for i in range(len(self._inflight_loads)):
-            ref ctx = Pointer[_CellLoadJobCtx, ImmutAnyOrigin](unsafe_from_address=self._inflight_loads[i])[unsafe_offset=0]
+            ref ctx = Pointer[_CellLoadJobCtx, ImmAnyOrigin](unsafe_from_address=self._inflight_loads[i])[unsafe_offset=0]
             if ctx.cell_idx == cell_idx and ctx.is_hlod == is_hlod:
                 return True
         return False
@@ -1724,7 +1724,7 @@ struct WorldCellStreamer(Movable):
                             self.async_saves_dispatched += 1
                         else:
                             _world_cell_save_worker(saddr, 0)
-                            ref done_ctx = Pointer[_CellSaveJobCtx, ImmutAnyOrigin](unsafe_from_address=saddr)[
+                            ref done_ctx = Pointer[_CellSaveJobCtx, ImmAnyOrigin](unsafe_from_address=saddr)[
                                 unsafe_offset=0
                             ]
                             var ok = done_ctx.ok
@@ -1845,10 +1845,10 @@ def _sys_world_streaming_update(
     var focus = ws.last_focus
     var world_addr = Int(world_ptr)
 
-    def _scan_anchors(view: ChunkView) capturing:
-        ref w = Pointer[World, ImmutAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
+    def _scan_anchors(view: ChunkView) {ref}:
+        ref w = Pointer[World, ImmAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
         var n = view.len()
-        var ents_p = Pointer[Entity, ImmutAnyOrigin](unsafe_from_address=view.entities_ptr)
+        var ents_p = Pointer[Entity, ImmAnyOrigin](unsafe_from_address=view.entities_ptr)
         var is_sp = view.is_sparse_col(0)
         var base = view.col_ptrs[0]
         var stride = view.col_strides[0]
@@ -1873,7 +1873,7 @@ def _sys_world_streaming_update(
                 best_prio = prio
                 found_anchor = True
 
-    _ = world.for_each_chunk[_scan_anchors](ws._anchor_query)
+    _ = world.for_each_chunk(_scan_anchors, ws._anchor_query)
     if not found_anchor:
         return
     var origin_x = 0.0

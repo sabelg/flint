@@ -119,7 +119,7 @@ struct _PbrBlendCtx(Movable):
 
 
 def _pbr_blend_row_worker(ctx_addr: Int, y: Int):
-    var ctx = Pointer[_PbrBlendCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)
+    var ctx = Pointer[_PbrBlendCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)
     var w = ctx[].w
     var h = ctx[].h
     var bw = ctx[].bw
@@ -128,13 +128,13 @@ def _pbr_blend_row_worker(ctx_addr: Int, y: Int):
     var f = ctx[].f
     var c = ctx[].c
 
-    var a_alb = Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=ctx[].a_albedo)
-    var a_h = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=ctx[].a_heights)
-    var a_orm = Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=ctx[].a_orm)
-    var a_aux = Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=ctx[].a_aux)
-    var b_alb = Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=ctx[].b_albedo)
-    var b_h = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=ctx[].b_heights)
-    var b_orm = Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=ctx[].b_orm)
+    var a_alb = Pointer[UInt32, ImmAnyOrigin](unsafe_from_address=ctx[].a_albedo)
+    var a_h = Pointer[Float32, ImmAnyOrigin](unsafe_from_address=ctx[].a_heights)
+    var a_orm = Pointer[UInt32, ImmAnyOrigin](unsafe_from_address=ctx[].a_orm)
+    var a_aux = Pointer[UInt32, ImmAnyOrigin](unsafe_from_address=ctx[].a_aux)
+    var b_alb = Pointer[UInt32, ImmAnyOrigin](unsafe_from_address=ctx[].b_albedo)
+    var b_h = Pointer[Float32, ImmAnyOrigin](unsafe_from_address=ctx[].b_heights)
+    var b_orm = Pointer[UInt32, ImmAnyOrigin](unsafe_from_address=ctx[].b_orm)
 
     var out_alb = Pointer[UInt32, MutAnyOrigin](unsafe_from_address=ctx[].out_albedo)
     var out_ah = Pointer[Float32, MutAnyOrigin](unsafe_from_address=ctx[].out_albedo_heights)

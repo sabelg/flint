@@ -51,7 +51,7 @@ def _core_lexicon(mut g: G2P):
 
 
 def _in_list(word: String, lst: String) -> Bool:
-    return lst.find(" " + word + " ") >= 0
+    return lst.find(" " + word + " ").or_else(-1) >= 0
 
 
 def word_flags(r: G2PResult) -> List[Int]:

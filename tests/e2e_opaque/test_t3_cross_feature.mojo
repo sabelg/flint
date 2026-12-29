@@ -240,7 +240,7 @@ def test_t3_p1_engine_app_scene_transform_plugin() raises:
 
     var scene = Scene("T3Hierarchy")
     var flscn_text = scene.save_flscn_string(app.world, reg)
-    assert_true(flscn_text.find("T3Hierarchy") >= 0)
+    assert_true(flscn_text.find("T3Hierarchy").or_else(-1) >= 0)
 
     var app2 = EngineApp(AppConfig(title="T3_Pair1_Reload", headless=True, worker_threads=2))
     app2.add_plugin(TransformPlugin())

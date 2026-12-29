@@ -18,7 +18,7 @@ from flint.net.socket_udp import (
 
 comptime JITTER_UNIFORM: Int = 0
 comptime JITTER_TRIANGULAR: Int = 1
-comptime _MAX_SIM_TIME_US: Int = Int(Int64.MAX) - 1
+comptime _MAX_SIM_TIME_US: Int = Int(Int64.max) - 1
 
 
 @always_inline
@@ -34,17 +34,17 @@ def _ms_to_us_saturated(ms: Float64) -> Int:
         return 0
     var us_f = ms * 1000.0 + 0.5
     if not isfinite(us_f) or us_f >= 9.0e18:
-        return Int(Int64.MAX)
+        return Int(Int64.max)
     return max(0, Int(us_f))
 
 
 @always_inline
 def _sat_add_i64(a: Int, b: Int) -> Int:
     var s = Int128(a) + Int128(b)
-    if s > Int128(Int64.MAX):
-        return Int(Int64.MAX)
-    if s < Int128(Int64.MIN):
-        return Int(Int64.MIN)
+    if s > Int128(Int64.max):
+        return Int(Int64.max)
+    if s < Int128(Int64.min):
+        return Int(Int64.min)
     return Int(s)
 
 
@@ -159,9 +159,9 @@ struct _VirtualSimCore(Movable):
         if not isfinite(j_offset):
             j_us = 0
         elif j_offset >= 9.0e18:
-            j_us = Int(Int64.MAX)
+            j_us = Int(Int64.max)
         elif j_offset <= -9.0e18:
-            j_us = Int(Int64.MIN)
+            j_us = Int(Int64.min)
         else:
             j_us = Int(j_offset)
         return max(0, _sat_add_i64(self.base_latency_us, j_us))

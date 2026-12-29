@@ -15,7 +15,6 @@ Verifies all 8 tracks of the 108-expert Flint v5 -> v6 Quick Wins audit:
   8. #78/#79: `floorplan_to_3d_mesh` carves walkable open doorways with lintels above
 """
 from std.collections import List
-from std.ffi import external_call
 from std.math import abs, isfinite
 from std.memory import bitcast
 from std.testing import assert_equal, assert_false, assert_true
@@ -35,12 +34,13 @@ from flint.ai.tactical_plugin import TacticalAiResource
 from flint.anim.jacobian_ik import IkChain, IkJoint, solve_ik_fabrik, solve_ik_sdls
 from flint.app.engine_app import AppConfig, EngineApp
 from flint.assets.server import AssetServer
-from flint.audio.server import AudioServer, _RETIRE_RAW_PTR
+from flint.audio.server import AudioServer, _RETIRE_EMPTY_BOX
 from flint.core.console import DevConsole, KEY_ENTER, KEY_TAB
 from flint.core.cvars import ConsoleVars
 from flint.core.detmath import PI as DET_PI
 from flint.core.jobs import JobPool
 from flint.core.math import Quat, Vec2, Vec3
+from flint.core.memory import MEM_AUDIO, flint_heap_alloc_aligned
 from flint.devtools.acp_client import AcpClient
 from flint.devtools.mcp_auth import (
     MCP_AUTH_ERR_BAD_SIGNATURE,
@@ -738,9 +738,9 @@ def test_55_rt_audio_retire_and_pulse_zero_alloc() raises:
     # Retire 1200 raw pointers (> retire_ring 512 + retire_overflow 512) without draining main thread!
     var total_retired = 1200
     for _ in range(total_retired):
-        var p = external_call["malloc", Int](Int(16))
+        var p = flint_heap_alloc_aligned(16, 64, MEM_AUDIO)
         assert_true(p != 0)
-        rt._retire_ptr(_RETIRE_RAW_PTR, p)
+        rt._retire_ptr(_RETIRE_EMPTY_BOX, p)
     # Zero RT-thread frees occurred!
     assert_equal(rt.rt_free_calls, 0)
     assert_equal(rt.retire_deferred_overflow_count, 0)

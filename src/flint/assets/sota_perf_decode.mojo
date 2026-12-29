@@ -44,9 +44,9 @@ struct _DecodeCtx(Movable):
 
 
 def _decode_worker(ctx_addr: Int, job: Int):
-    var c = Pointer[_DecodeCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)
-    var blobs = Pointer[List[List[UInt8]], ImmutAnyOrigin](unsafe_from_address=c[].blobs)
-    var order = Pointer[List[Int], ImmutAnyOrigin](unsafe_from_address=c[].order)
+    var c = Pointer[_DecodeCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)
+    var blobs = Pointer[List[List[UInt8]], ImmAnyOrigin](unsafe_from_address=c[].blobs)
+    var order = Pointer[List[Int], ImmAnyOrigin](unsafe_from_address=c[].order)
     var out = Pointer[List[NativeImage], MutAnyOrigin](unsafe_from_address=c[].out)
     var i = order[][job]
     if len(blobs[][i]) > 0:
@@ -249,10 +249,10 @@ def _decode_one_source(
 
 
 def _source_decode_worker(ctx_addr: Int, job: Int):
-    var c = Pointer[_SourceDecodeCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)
-    var sources = Pointer[List[SotaImageSource], ImmutAnyOrigin](unsafe_from_address=c[].sources)
-    var binary = Pointer[List[UInt8], ImmutAnyOrigin](unsafe_from_address=c[].binary)
-    var order = Pointer[List[Int], ImmutAnyOrigin](unsafe_from_address=c[].order)
+    var c = Pointer[_SourceDecodeCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)
+    var sources = Pointer[List[SotaImageSource], ImmAnyOrigin](unsafe_from_address=c[].sources)
+    var binary = Pointer[List[UInt8], ImmAnyOrigin](unsafe_from_address=c[].binary)
+    var order = Pointer[List[Int], ImmAnyOrigin](unsafe_from_address=c[].order)
     var out = Pointer[List[NativeTexture], MutAnyOrigin](unsafe_from_address=c[].out)
     var read_ok = Pointer[List[Bool], MutAnyOrigin](unsafe_from_address=c[].read_ok)
     var i = order[][job]

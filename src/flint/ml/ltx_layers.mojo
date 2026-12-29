@@ -111,7 +111,7 @@ def attend(q: Tensor, k: Tensor, v: Tensor, bias: Tensor) -> Tensor:
     for r in range(q.shape[0]):
         for h in range(heads):
             var at = r * width + h * 64
-            var peak = -Float32.MAX
+            var peak = -Float32.max
             for s in range(count):
                 var start = s * width + h * 64
                 var dot = Float32(0)

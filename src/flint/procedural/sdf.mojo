@@ -418,7 +418,7 @@ struct SdfGraph(Copyable, Movable):
 
     # ---- CSG Operations ----
 
-    def union(mut self, a: Int, b: Int) -> Int:
+    def `union`(mut self, a: Int, b: Int) -> Int:
         var n = SdfNode.make(SDF_UNION)
         n.child_a = a
         n.child_b = b

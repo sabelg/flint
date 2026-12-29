@@ -86,7 +86,7 @@ struct AaaGlassParams(Copyable, Movable):
     - `tint`: color the light keeps after crossing `1 / density` metres of the body (1, 1, 1 = clear)
     - `opacity`: 0 = fully transmissive .. 1 = an opaque body of color `tint`
     - `density`: absorption scale per metre of path (0 = only the surface tints, once)
-    - `roughness`: surface roughness (frosted glass blurs reflections and the sky seen through it)"""
+    - `roughness`: surface roughness (frosted glass blurs reflections and the sky seen through it)."""
 
     var material_id: Int
     var ior: Float32

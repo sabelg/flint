@@ -42,7 +42,7 @@ struct Frac(Copyable, ImplicitlyCopyable, Movable):
     def make(num: Int, den: Int) -> Frac:
         if den == 0:
             return Frac(0, 1)
-        if num == Int.MIN or den == Int.MIN:
+        if num == Int.min or den == Int.min:
             return Frac.make128(Int128(num), Int128(den))
         var n = num
         var d = den
@@ -158,7 +158,7 @@ struct Frac(Copyable, ImplicitlyCopyable, Movable):
         return Frac.make128(Int128(self.num) * Int128(o.den), Int128(self.den) * Int128(o.num))
 
     def __neg__(self) -> Frac:
-        if self.num == Int.MIN:
+        if self.num == Int.min:
             return Frac.make128(-Int128(self.num), Int128(self.den))
         return Frac(-self.num, self.den)
 
@@ -1247,7 +1247,7 @@ struct Pattern(Copyable, Movable):
         n.c = pid
         return self.add(n)
 
-    def union(mut self, op: Int, left: Int, right: Int, structure: Int = ST_LEFT) -> Int:
+    def `union`(mut self, op: Int, left: Int, right: Int, structure: Int = ST_LEFT) -> Int:
         var n = node(K_UNION)
         n.a = left
         n.b = right

@@ -239,9 +239,9 @@ def skeleton_from_model(model: NativeModel, skin: Int = 0) -> RetargetSkeleton:
     # order: repeatedly emit joints whose joint-parent is already emitted
     var emitted = List[Int](length=len(joints), fill=-1)
     var remaining = len(joints)
-    var guard = 0
-    while remaining > 0 and guard < len(joints) + 2:
-        guard += 1
+    var iteration_guard = 0
+    while remaining > 0 and iteration_guard < len(joints) + 2:
+        iteration_guard += 1
         for j in range(len(joints)):
             if emitted[j] >= 0:
                 continue
@@ -608,7 +608,7 @@ def humanoid_name_style(names: List[String]) -> Int:
     var numbered = 0
     for n in names:
         low.append(table_name(n))
-        if n.find(":") >= 0:
+        if n.find(":").or_else(-1) >= 0:
             prefixed += 1
         if n.startswith("bone_"):
             numbered += 1

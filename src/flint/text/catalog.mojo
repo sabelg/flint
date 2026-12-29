@@ -209,7 +209,8 @@ def format_locale_float(locale: String, val: Float32, decimals: Int = 1) -> Stri
     var dec_s = String(unsafe_from_utf8=dec_b)
     var frac_raw = String(frac_part)
     while frac_raw.byte_length() < d:
-        frac_raw = "0" + frac_raw
+        var updated_frac_raw = "0" + frac_raw
+        frac_raw = updated_frac_raw^
     return prefix + int_str + dec_s + frac_raw
 
 
@@ -221,7 +222,8 @@ def _pad2(v: Int) -> String:
 def _pad4(v: Int) -> String:
     var s = String(max(0, v))
     while s.byte_length() < 4:
-        s = "0" + s
+        var updated_s = "0" + s
+        s = updated_s^
     return s^
 
 
@@ -445,7 +447,7 @@ def format_icu_pattern(pattern: String, locale: String, args: Dict[String, Strin
             var expr = String(pattern[byte=start:i])
             if i < n and b[i] == 125:
                 i += 1
-            var comma1 = expr.find(",")
+            var comma1 = expr.find(",").or_else(-1)
             if comma1 < 0:
                 var k = _trim_ascii(expr)
                 var val_opt = args.get(k)
@@ -453,7 +455,7 @@ def format_icu_pattern(pattern: String, locale: String, args: Dict[String, Strin
             else:
                 var var_name = _trim_ascii(String(expr[byte=0:comma1]))
                 var rest = String(expr[byte=comma1 + 1 : expr.byte_length()])
-                var comma2 = rest.find(",")
+                var comma2 = rest.find(",").or_else(-1)
                 var fmt_kind = _trim_ascii(String(rest[byte=0:comma2])) if comma2 >= 0 else _trim_ascii(rest)
                 var raw_val_opt = args.get(var_name)
                 var raw_val = raw_val_opt.value() if raw_val_opt else String("0")
@@ -519,7 +521,7 @@ struct MessageCatalog(Copyable, Movable):
         if self.fallback < 0 or self.document.nodes[self.fallback].kind != 5:
             raise Error("Missing fallback locale: " + fallback_locale)
         self.selected = self.document.object_get(self.document.root, locale)
-        var dash = locale.find("-")
+        var dash = locale.find("-").or_else(-1)
         self.language = self.document.object_get(self.document.root, String(locale[byte=0:dash])) if dash > 0 else -1
         self.overrides = Dict[String, String]()
         self.plural_overrides = Dict[String, String]()
@@ -542,7 +544,7 @@ struct MessageCatalog(Copyable, Movable):
         self.locale = locale
         if self.document.valid and self.document.root >= 0:
             self.selected = self.document.object_get(self.document.root, locale)
-            var dash = locale.find("-")
+            var dash = locale.find("-").or_else(-1)
             self.language = self.document.object_get(self.document.root, String(locale[byte=0:dash])) if dash > 0 else -1
 
     def set_message(mut self, key: String, pattern: String):

@@ -785,13 +785,13 @@ def _skin_exact_chunk_worker(ctx_addr: Int, chunk_idx: Int):
     """Parallel CPU skinning chunk worker for `skin_mesh_to_buffers_exact` (#046).
     Calls the exact `skin_mesh_vertex_exact` kernel on a disjoint vertex range so
     positions, normals, and Gram-Schmidt tangents are bit-identical to serial."""
-    ref ctx = Pointer[_SkinExactChunkCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    ref ctx = Pointer[_SkinExactChunkCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
     var v_start = chunk_idx * ctx.chunk_size
     if v_start >= ctx.vc:
         return
     var v_end = min(ctx.vc, v_start + ctx.chunk_size)
-    ref bind_mesh = Pointer[NativeMesh, ImmutAnyOrigin](unsafe_from_address=ctx.bind_mesh_addr)[unsafe_offset=0]
-    ref morph_weights = Pointer[List[Float32], ImmutAnyOrigin](unsafe_from_address=ctx.morph_weights_addr)[unsafe_offset=0]
+    ref bind_mesh = Pointer[NativeMesh, ImmAnyOrigin](unsafe_from_address=ctx.bind_mesh_addr)[unsafe_offset=0]
+    ref morph_weights = Pointer[List[Float32], ImmAnyOrigin](unsafe_from_address=ctx.morph_weights_addr)[unsafe_offset=0]
     var out_pos = Pointer[Float32, MutAnyOrigin](unsafe_from_address=ctx.out_positions_addr)
     var out_nrm = Pointer[Float32, MutAnyOrigin](unsafe_from_address=ctx.out_normals_addr)
     var out_tan = Pointer[Float32, MutAnyOrigin](unsafe_from_address=ctx.out_tangents_addr)

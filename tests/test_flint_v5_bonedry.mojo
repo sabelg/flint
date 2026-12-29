@@ -192,7 +192,7 @@ def test_rca_swept_ccd_and_mechanical_xpbd_couplers() raises:
 
 
 def test_rig_pipe_dsl_and_zero_gpu_contact_sheet_png() raises:
-    assert_true(rig_pipe_spec().find("ik_sdls") >= 0)
+    assert_true(rig_pipe_spec().find("ik_sdls").or_else(-1) >= 0)
 
     var r1 = eval_rig_pipe("chain 4 0.45 | ik_sdls 0.85 0.55 0.15")
     assert_true(r1.ok and r1.residual < Float32(1e-3))

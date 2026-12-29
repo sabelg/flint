@@ -56,7 +56,7 @@ def _run_pie_hr(project_root: String, so_v1: String, so_v2: String) raises:
     _ = studio.step_pie_frame(Float32(1.0 / 60.0))
     _ = studio.step_pie_frame(Float32(1.0 / 60.0))
     var r_v1 = studio.app.resources.get_raw_ptr(UInt64(0xE4E26700000000A1))
-    if r_v1 == 0 or Pointer[Int64, ImmutAnyOrigin](unsafe_from_address=r_v1)[unsafe_offset=0] != 12:
+    if r_v1 == 0 or Pointer[Int64, ImmAnyOrigin](unsafe_from_address=r_v1)[unsafe_offset=0] != 12:
         raise Error("v1 Studio PIE step behavior did not run (expected counter 12)")
 
     # Swap to v2 on the SAME FlintStudioState while PIE stays active
@@ -67,7 +67,7 @@ def _run_pie_hr(project_root: String, so_v1: String, so_v2: String) raises:
     _ = studio.step_pie_frame(Float32(1.0 / 60.0))
     _ = studio.step_pie_frame(Float32(1.0 / 60.0))
     var r_v2 = studio.app.resources.get_raw_ptr(UInt64(0xE4E26700000000A1))
-    if r_v2 == 0 or Pointer[Int64, ImmutAnyOrigin](unsafe_from_address=r_v2)[unsafe_offset=0] != 212:
+    if r_v2 == 0 or Pointer[Int64, ImmAnyOrigin](unsafe_from_address=r_v2)[unsafe_offset=0] != 212:
         raise Error("v2 Studio PIE reload did not preserve state & apply +100 step delta (expected 212)")
 
     if not studio.pie_stop() or not studio.is_alive_id(eid):

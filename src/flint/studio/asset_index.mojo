@@ -172,7 +172,7 @@ def prune_missing_entries_for_roots(
                 if p.startswith("/")
                 else (_strip_trailing_slashes(workspace_root) + "/" + p)
             )
-            if workspace_root.byte_length() > 0 and file_size(full_other) <= 0 and p.find("/") >= 0:
+            if workspace_root.byte_length() > 0 and file_size(full_other) <= 0 and p.find("/").or_else(-1) >= 0:
                 idx.remove_at(i)
                 removed += 1
             else:

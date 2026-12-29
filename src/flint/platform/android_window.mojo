@@ -287,7 +287,7 @@ def _ab_store(slot: Int, val: Int64):
         return
     Pointer[Atomic[Int64], origin=MutAnyOrigin](unsafe_from_address=base + slot * 8)[
         unsafe_offset=0
-    ].store[ordering=Ordering.RELEASE](val)
+    ].store[ordering=Ordering.release](val)
 
 
 def _ab_load(slot: Int) -> Int64:
@@ -296,7 +296,7 @@ def _ab_load(slot: Int) -> Int64:
         return Int64(0)
     return Pointer[Atomic[Int64], origin=MutAnyOrigin](unsafe_from_address=base + slot * 8)[
         unsafe_offset=0
-    ].load[ordering=Ordering.ACQUIRE]()
+    ].load[ordering=Ordering.acquire]()
 
 
 def _ab_push_lifecycle(kind: Int, reason_code: Int = 0):
@@ -407,7 +407,7 @@ def _read_c_string_from_addr(addr: Int, max_len: Int = 1024) -> String:
     if addr == 0:
         return String()
     var out = List[UInt8]()
-    var p = Pointer[UInt8, origin=ImmutAnyOrigin](unsafe_from_address=addr)
+    var p = Pointer[UInt8, origin=ImmAnyOrigin](unsafe_from_address=addr)
     for i in range(max_len):
         var b = p[unsafe_offset=i]
         if b == 0:
@@ -483,7 +483,7 @@ def _android_cb_on_content_rect_changed(activity: UInt64, rect_ptr: UInt64) abi(
     _ = activity
     if rect_ptr == 0:
         return
-    var rp = Pointer[Int32, origin=ImmutAnyOrigin](unsafe_from_address=Int(rect_ptr))
+    var rp = Pointer[Int32, origin=ImmAnyOrigin](unsafe_from_address=Int(rect_ptr))
     _ab_store(_AB_RECT_LEFT, Int64(rp[unsafe_offset=0]))
     _ab_store(_AB_RECT_TOP, Int64(rp[unsafe_offset=1]))
     _ab_store(_AB_RECT_RIGHT, Int64(rp[unsafe_offset=2]))
@@ -509,12 +509,12 @@ def ANativeActivity_onCreate(activity_ptr: UInt64, saved_state_ptr: UInt64, save
     if activity_ptr == 0:
         return
     var act_addr = Int(activity_ptr)
-    var cb_ptr = Int(Pointer[UInt64, origin=ImmutAnyOrigin](unsafe_from_address=act_addr + ANATIVE_ACTIVITY_OFF_CALLBACKS)[unsafe_offset=0])
-    var vm_ptr = Pointer[UInt64, origin=ImmutAnyOrigin](unsafe_from_address=act_addr + ANATIVE_ACTIVITY_OFF_VM)[unsafe_offset=0]
-    var clazz_ptr = Pointer[UInt64, origin=ImmutAnyOrigin](unsafe_from_address=act_addr + ANATIVE_ACTIVITY_OFF_CLAZZ)[unsafe_offset=0]
-    var data_path_ptr = Pointer[UInt64, origin=ImmutAnyOrigin](unsafe_from_address=act_addr + ANATIVE_ACTIVITY_OFF_INTERNAL_DATA_PATH)[unsafe_offset=0]
-    var sdk_ver = Int64(Pointer[Int32, origin=ImmutAnyOrigin](unsafe_from_address=act_addr + ANATIVE_ACTIVITY_OFF_SDK_VERSION)[unsafe_offset=0])
-    var asset_mgr_ptr = Pointer[UInt64, origin=ImmutAnyOrigin](unsafe_from_address=act_addr + ANATIVE_ACTIVITY_OFF_ASSET_MANAGER)[unsafe_offset=0]
+    var cb_ptr = Int(Pointer[UInt64, origin=ImmAnyOrigin](unsafe_from_address=act_addr + ANATIVE_ACTIVITY_OFF_CALLBACKS)[unsafe_offset=0])
+    var vm_ptr = Pointer[UInt64, origin=ImmAnyOrigin](unsafe_from_address=act_addr + ANATIVE_ACTIVITY_OFF_VM)[unsafe_offset=0]
+    var clazz_ptr = Pointer[UInt64, origin=ImmAnyOrigin](unsafe_from_address=act_addr + ANATIVE_ACTIVITY_OFF_CLAZZ)[unsafe_offset=0]
+    var data_path_ptr = Pointer[UInt64, origin=ImmAnyOrigin](unsafe_from_address=act_addr + ANATIVE_ACTIVITY_OFF_INTERNAL_DATA_PATH)[unsafe_offset=0]
+    var sdk_ver = Int64(Pointer[Int32, origin=ImmAnyOrigin](unsafe_from_address=act_addr + ANATIVE_ACTIVITY_OFF_SDK_VERSION)[unsafe_offset=0])
+    var asset_mgr_ptr = Pointer[UInt64, origin=ImmAnyOrigin](unsafe_from_address=act_addr + ANATIVE_ACTIVITY_OFF_ASSET_MANAGER)[unsafe_offset=0]
 
     var bridge_addr = _android_bridge_addr()
     Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=act_addr + ANATIVE_ACTIVITY_OFF_INSTANCE)[unsafe_offset=0] = UInt64(bridge_addr)
@@ -593,7 +593,7 @@ def flint_android_on_ime_text_commit(utf8_ptr: UInt64, byte_len: Int32) abi("C")
     """C-ABI hook for Android IME `InputConnection.commitText` UTF-8 text delivery (#032)."""
     if utf8_ptr == 0:
         return
-    var p = Pointer[UInt8, origin=ImmutAnyOrigin](unsafe_from_address=Int(utf8_ptr))
+    var p = Pointer[UInt8, origin=ImmAnyOrigin](unsafe_from_address=Int(utf8_ptr))
     if byte_len >= Int32(0):
         var n = min(256, Int(byte_len))
         for i in range(n):
@@ -684,13 +684,13 @@ def Java_com_flint_engine_FlintActivity_flint_1android_1on_1ime_1delete_1backwar
 def _jni_vtbl_ptr(handle: UInt64) -> UInt64:
     if handle == 0:
         return UInt64(0)
-    return Pointer[UInt64, origin=ImmutAnyOrigin](unsafe_from_address=Int(handle))[unsafe_offset=0]
+    return Pointer[UInt64, origin=ImmAnyOrigin](unsafe_from_address=Int(handle))[unsafe_offset=0]
 
 
 def _jni_fn_at(vtbl: UInt64, slot: Int) -> Int:
     if vtbl == 0 or slot < 0:
         return 0
-    return Int(Pointer[UInt64, origin=ImmutAnyOrigin](unsafe_from_address=Int(vtbl) + slot * 8)[unsafe_offset=0])
+    return Int(Pointer[UInt64, origin=ImmAnyOrigin](unsafe_from_address=Int(vtbl) + slot * 8)[unsafe_offset=0])
 
 
 def _jni_attach_current_thread(java_vm: UInt64) -> Tuple[UInt64, Bool]:
@@ -1366,116 +1366,6 @@ struct AndroidWindow(WindowBackend):
         self.slot_rumble_low = Array[Float32, MAX_PADS](fill=Float32(0.0))
         self.slot_rumble_high = Array[Float32, MAX_PADS](fill=Float32(0.0))
         self.slot_rumble_duration_ms = Array[Int, MAX_PADS](fill=0)
-
-    def __moveinit__(out self, deinit existing: Self):
-        self.lib_android = existing.lib_android
-        self.contract = existing.contract^
-        self.looper_ptr = existing.looper_ptr
-        self.input_queue_ptr = existing.input_queue_ptr
-        self.sensor_manager_ptr = existing.sensor_manager_ptr
-        self.sensor_queue_ptr = existing.sensor_queue_ptr
-        self.accel_sensor_ptr = existing.accel_sensor_ptr
-        self.gyro_sensor_ptr = existing.gyro_sensor_ptr
-        self.width = existing.width
-        self.height = existing.height
-        self.density_scale = existing.density_scale
-        self.close_requested = existing.close_requested
-        self.paused = existing.paused
-        self.focused = existing.focused
-        self.initialized = existing.initialized
-        self.vk_surface = existing.vk_surface
-        self.gpu_swapchain = existing.gpu_swapchain
-        self.safe_insets = existing.safe_insets
-        self.thermal_state = existing.thermal_state
-        self.vkb = existing.vkb
-        self.clipboard_text = existing.clipboard_text^
-        self.last_error = existing.last_error^
-        self.lifecycle_queue = existing.lifecycle_queue^
-        self.pending_touches = existing.pending_touches^
-        self.pending_keys = existing.pending_keys^
-        self.pending_key_down = existing.pending_key_down^
-        self.pending_text_bytes = existing.pending_text_bytes^
-        self.pending_delete_backwards = existing.pending_delete_backwards
-        self.pending_gamepad_events = existing.pending_gamepad_events^
-        self.last_accel_x = existing.last_accel_x
-        self.last_accel_y = existing.last_accel_y
-        self.last_accel_z = existing.last_accel_z
-        self.last_gyro_x = existing.last_gyro_x
-        self.last_gyro_y = existing.last_gyro_y
-        self.last_gyro_z = existing.last_gyro_z
-        self.imu_dirty = existing.imu_dirty
-        self.imu_timestamp_ns = existing.imu_timestamp_ns
-        self.frames_presented = existing.frames_presented
-        self.fn_nw_get_width = existing.fn_nw_get_width
-        self.fn_nw_get_height = existing.fn_nw_get_height
-        self.fn_nw_set_geom = existing.fn_nw_set_geom
-        self.fn_nw_lock = existing.fn_nw_lock
-        self.fn_nw_unlock_post = existing.fn_nw_unlock_post
-        self.fn_looper_prepare = existing.fn_looper_prepare
-        self.fn_looper_for_thread = existing.fn_looper_for_thread
-        self.fn_looper_poll_once = existing.fn_looper_poll_once
-        self.fn_iq_attach_looper = existing.fn_iq_attach_looper
-        self.fn_iq_detach_looper = existing.fn_iq_detach_looper
-        self.fn_iq_get_event = existing.fn_iq_get_event
-        self.fn_iq_pre_dispatch = existing.fn_iq_pre_dispatch
-        self.fn_iq_finish_event = existing.fn_iq_finish_event
-        self.fn_ie_get_type = existing.fn_ie_get_type
-        self.fn_ie_get_source = existing.fn_ie_get_source
-        self.fn_me_get_action = existing.fn_me_get_action
-        self.fn_me_get_ptr_count = existing.fn_me_get_ptr_count
-        self.fn_me_get_ptr_id = existing.fn_me_get_ptr_id
-        self.fn_me_get_x = existing.fn_me_get_x
-        self.fn_me_get_y = existing.fn_me_get_y
-        self.fn_me_get_pressure = existing.fn_me_get_pressure
-        self.fn_me_get_size = existing.fn_me_get_size
-        self.fn_me_get_axis_value = existing.fn_me_get_axis_value
-        self.fn_ke_get_action = existing.fn_ke_get_action
-        self.fn_ke_get_keycode = existing.fn_ke_get_keycode
-        self.fn_ke_get_meta_state = existing.fn_ke_get_meta_state
-        self.fn_ie_get_device_id = existing.fn_ie_get_device_id
-        self.fn_am_open = existing.fn_am_open
-        self.fn_asset_len = existing.fn_asset_len
-        self.fn_asset_read = existing.fn_asset_read
-        self.fn_asset_close = existing.fn_asset_close
-        self.fn_sm_get_instance = existing.fn_sm_get_instance
-        self.fn_sm_get_default = existing.fn_sm_get_default
-        self.fn_sm_create_queue = existing.fn_sm_create_queue
-        self.fn_sm_destroy_queue = existing.fn_sm_destroy_queue
-        self.fn_sq_enable = existing.fn_sq_enable
-        self.fn_sq_set_rate = existing.fn_sq_set_rate
-        self.fn_sq_get_events = existing.fn_sq_get_events
-        self.fn_show_soft_input = existing.fn_show_soft_input
-        self.fn_hide_soft_input = existing.fn_hide_soft_input
-        self.activity_clazz_ptr = existing.activity_clazz_ptr
-        self.jni_ime_dispatch_count = existing.jni_ime_dispatch_count
-        self.jni_last_attached = existing.jni_last_attached
-        self.ime_inset_from_window_insets = existing.ime_inset_from_window_insets
-        self.audio_interrupted = existing.audio_interrupted
-        self.audio_interruption_count = existing.audio_interruption_count
-        self.swapchain_needs_recreate = existing.swapchain_needs_recreate
-        self.resize_event_count = existing.resize_event_count
-        self.jni_clipboard_get_count = existing.jni_clipboard_get_count
-        self.jni_clipboard_set_count = existing.jni_clipboard_set_count
-        self.jni_vibrator_dispatch_count = existing.jni_vibrator_dispatch_count
-        self.controller_vibrator_dispatch_count = existing.controller_vibrator_dispatch_count
-        self.phone_vibrator_fallback_count = existing.phone_vibrator_fallback_count
-        self.last_rumble_target_kind = existing.last_rumble_target_kind
-        self.last_rumble_device_id = existing.last_rumble_device_id
-        self.rumble_dispatch_count = existing.rumble_dispatch_count
-        self.last_rumble_low = existing.last_rumble_low
-        self.last_rumble_high = existing.last_rumble_high
-        self.last_rumble_duration_ms = existing.last_rumble_duration_ms
-        self.gamepad_device_ids = existing.gamepad_device_ids
-        self.gamepad_connected = existing.gamepad_connected
-        self.gamepad_vendor_ids = existing.gamepad_vendor_ids
-        self.gamepad_product_names = existing.gamepad_product_names^
-        self.slot_rumble_low = existing.slot_rumble_low
-        self.slot_rumble_high = existing.slot_rumble_high
-        self.slot_rumble_duration_ms = existing.slot_rumble_duration_ms
-        existing.lib_android = 0
-        existing.sensor_queue_ptr = 0
-        existing.input_queue_ptr = 0
-        existing.gpu_swapchain = 0
 
     def __deinit__(deinit self):
         self.shutdown()

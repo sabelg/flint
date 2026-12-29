@@ -190,9 +190,9 @@ def test_symmetric_arena_flanks_sightlines_and_map() raises:
 
     # Verify Valve 220 .map export contains worldspawn & entity entries
     var map_txt = arena.to_valve220_map()
-    assert_true(map_txt.find("// Format: Valve") >= 0)
-    assert_true(map_txt.find("worldspawn") >= 0)
-    assert_true(map_txt.find("alpha_bravo") >= 0)
+    assert_true(map_txt.find("// Format: Valve").or_else(-1) >= 0)
+    assert_true(map_txt.find("worldspawn").or_else(-1) >= 0)
+    assert_true(map_txt.find("alpha_bravo").or_else(-1) >= 0)
 
 
 def test_cdlod_gpu_geomorph_pbr_slots_and_world_recipe_v4() raises:
@@ -264,7 +264,7 @@ def test_cdlod_gpu_geomorph_pbr_slots_and_world_recipe_v4() raises:
 
     var h0 = g.nodes[lnid].payload.content_hash()
     var json_v4 = g.to_json()
-    assert_true(json_v4.find('"flint_recipe":4') >= 0)
+    assert_true(json_v4.find('"flint_recipe":4').or_else(-1) >= 0)
     var g_json = WorldRecipeGraph.from_json(json_v4)
     assert_equal(g_json.nodes[lnid].payload.content_hash(), h0)
     assert_equal(len(g_json.nodes[bnid].payload.brush_level.entities), 1)
@@ -305,9 +305,9 @@ def test_v12f_parallel_pbr_export_bvh8_layout_and_brush_materials() raises:
     var exp = export_pbr_bundle(w_res.pbr, "/tmp/flint_v12f_pbr_exp", True, w_res.weather_mask)
     assert_true(exp[0] and exp[1] >= 9)
     var meta_txt = Path("/tmp/flint_v12f_pbr_exp/material.json").read_text()
-    assert_true(meta_txt.find('"ior":') >= 0)
-    assert_true(meta_txt.find('"projection":') >= 0)
-    assert_true(meta_txt.find('"extended_slots":{"bent_normal":true,"aux":true,"height":true,"weather_mask":true}') >= 0)
+    assert_true(meta_txt.find('"ior":').or_else(-1) >= 0)
+    assert_true(meta_txt.find('"projection":').or_else(-1) >= 0)
+    assert_true(meta_txt.find('"extended_slots":{"bent_normal":true,"aux":true,"height":true,"weather_mask":true}').or_else(-1) >= 0)
 
     # 2. #081 PhysicsWorld BVH8-backed drop_to_surface and line_of_sight (with surface_mesh_ptr=0)
     var phys = PhysicsWorld()

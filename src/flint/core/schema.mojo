@@ -1505,7 +1505,7 @@ def _schema_codec_default_init_trampoline[T: Defaultable & Movable](dst_addr: In
     if dst_addr == 0:
         return
     var p = Pointer[T, MutAnyOrigin](unsafe_from_address=dst_addr)
-    __get_address_as_uninit_lvalue(p._mlir_value) = T()
+    p.unsafe_write(T())
 
 
 def _schema_codec_encode_trampoline[T: AnyType](
@@ -1517,7 +1517,7 @@ def _schema_codec_encode_trampoline[T: AnyType](
 ) -> Bool:
     if val_addr == 0:
         return False
-    ref val = Pointer[T, ImmutAnyOrigin](unsafe_from_address=val_addr)[unsafe_offset=0]
+    ref val = Pointer[T, ImmAnyOrigin](unsafe_from_address=val_addr)[unsafe_offset=0]
     out_bytes = encode_struct_tlv[T](val, schema_version, min_reader_version, extra_unknown)
     return True
 

@@ -34,9 +34,9 @@ def test_presets_validate_and_dxf_readback() raises:
         assert_true(rb[1].door_count >= len(spec.doors) * 2)
 
         var svg = export_floorplan_svg(spec, rep)
-        assert_true(svg.find("<svg") >= 0 and svg.find("</svg>") >= 0)
+        assert_true(svg.find("<svg").or_else(-1) >= 0 and svg.find("</svg>").or_else(-1) >= 0)
         var html = export_floorplan_report_html(spec, rep, rb[1])
-        assert_true(html.find("Area Balance Table") >= 0)
+        assert_true(html.find("Area Balance Table").or_else(-1) >= 0)
 
 
 def test_3_tier_audit_catches_overlap_disconnect_and_area_shortfall() raises:

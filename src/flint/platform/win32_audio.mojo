@@ -252,10 +252,10 @@ def wasapi_should_use_explicit_device(device_id: String) -> Bool:
 def _com_vtable_fn(obj: Int, slot: Int) -> Int:
     if obj == 0:
         return 0
-    var vtbl = Pointer[Int, ImmutAnyOrigin](unsafe_from_address=obj)[unsafe_offset=0]
+    var vtbl = Pointer[Int, ImmAnyOrigin](unsafe_from_address=obj)[unsafe_offset=0]
     if vtbl == 0:
         return 0
-    return Pointer[Int, ImmutAnyOrigin](unsafe_from_address=vtbl)[unsafe_offset=slot]
+    return Pointer[Int, ImmAnyOrigin](unsafe_from_address=vtbl)[unsafe_offset=slot]
 
 
 struct Win32Audio(AudioBackend):
@@ -319,44 +319,6 @@ struct Win32Audio(AudioBackend):
         self.drone_phase = 0.0
         self.voices = List[_Win32SynthVoice](length=WIN32_AUDIO_MAX_VOICES, fill=_Win32SynthVoice())
         self.voice_cursor = 0
-
-    def __moveinit__(out self, deinit existing: Self):
-        self.sample_rate = existing.sample_rate
-        self.channels = existing.channels
-        self.period_frames = existing.period_frames
-        self.ready = existing.ready
-        self.using_wasapi = existing.using_wasapi
-        self.com_initialized = existing.com_initialized
-        self.com_owns_uninit = existing.com_owns_uninit
-        self.dll_ole32 = existing.dll_ole32
-        self.dll_winmm = existing.dll_winmm
-        self.wasapi_enumerator = existing.wasapi_enumerator
-        self.wasapi_device = existing.wasapi_device
-        self.wasapi_client = existing.wasapi_client
-        self.wasapi_render = existing.wasapi_render
-        self.wasapi_buffer_frames = existing.wasapi_buffer_frames
-        self.h_wave_out = existing.h_wave_out
-        self.ring_pcm = existing.ring_pcm^
-        self.ring_hdrs = existing.ring_hdrs^
-        self.ring_cursor = existing.ring_cursor
-        self.mixed_blocks = existing.mixed_blocks
-        self.frames_submitted = existing.frames_submitted
-        self.drone_level = existing.drone_level
-        self.drone_gain = existing.drone_gain
-        self.drone_phase = existing.drone_phase
-        self.voices = existing.voices^
-        self.voice_cursor = existing.voice_cursor
-        existing.ready = False
-        existing.using_wasapi = False
-        existing.com_initialized = False
-        existing.com_owns_uninit = False
-        existing.dll_ole32 = 0
-        existing.dll_winmm = 0
-        existing.wasapi_enumerator = 0
-        existing.wasapi_device = 0
-        existing.wasapi_client = 0
-        existing.wasapi_render = 0
-        existing.h_wave_out = 0
 
     def __deinit__(deinit self):
         self.shutdown()
@@ -839,7 +801,7 @@ def _read_utf16le_ptr(ptr: Int, max_units: Int = 512) -> String:
     if ptr == 0 or max_units <= 0:
         return String()
     var out = List[UInt8]()
-    var p = Pointer[UInt16, origin=ImmutAnyOrigin](unsafe_from_address=ptr)
+    var p = Pointer[UInt16, origin=ImmAnyOrigin](unsafe_from_address=ptr)
     var i = 0
     while i < max_units:
         var u0 = UInt32(p[unsafe_offset=i])
@@ -991,7 +953,7 @@ def enumerate_wasapi_output_devices() -> List[Win32AudioDeviceDesc]:
                                                         ) >= 0:
                                                             var vt = _wa_get16(pv, 0)
                                                             if vt == VT_LPWSTR:
-                                                                var str_ptr = Pointer[Int, origin=ImmutAnyOrigin](
+                                                                var str_ptr = Pointer[Int, origin=ImmAnyOrigin](
                                                                     unsafe_from_address=Int(pv.unsafe_ptr()) + 8
                                                                 )[unsafe_offset=0]
                                                                 var parsed_name = _read_utf16le_ptr(str_ptr)
@@ -1103,46 +1065,6 @@ struct Win32WasapiSink(Movable):
         self.frames_written = 0
         self.staging_f32 = List[Float32]()
         self.device_id = "wasapi:default"
-
-    def __moveinit__(out self, deinit existing: Self):
-        self.sample_rate = existing.sample_rate
-        self.channels = existing.channels
-        self.quantum_frames = existing.quantum_frames
-        self.active_flag = existing.active_flag
-        self.device_invalidated = existing.device_invalidated
-        self.invalidation_count = existing.invalidation_count
-        self.mmcss_promoted = existing.mmcss_promoted
-        self.mmcss_task_handle = existing.mmcss_task_handle
-        self.mmcss_task_index = existing.mmcss_task_index
-        self.event_handle = existing.event_handle
-        self.com_initialized = existing.com_initialized
-        self.com_owns_uninit = existing.com_owns_uninit
-        self.dll_ole32 = existing.dll_ole32
-        self.dll_kernel32 = existing.dll_kernel32
-        self.dll_avrt = existing.dll_avrt
-        self.procs = existing.procs^
-        self.wasapi_enumerator = existing.wasapi_enumerator
-        self.wasapi_device = existing.wasapi_device
-        self.wasapi_client = existing.wasapi_client
-        self.wasapi_render = existing.wasapi_render
-        self.buffer_frames = existing.buffer_frames
-        self.stream_flags = existing.stream_flags
-        self.frames_written = existing.frames_written
-        self.staging_f32 = existing.staging_f32^
-        self.device_id = existing.device_id^
-        existing.active_flag = False
-        existing.mmcss_promoted = False
-        existing.mmcss_task_handle = 0
-        existing.event_handle = 0
-        existing.com_initialized = False
-        existing.com_owns_uninit = False
-        existing.dll_ole32 = 0
-        existing.dll_kernel32 = 0
-        existing.dll_avrt = 0
-        existing.wasapi_enumerator = 0
-        existing.wasapi_device = 0
-        existing.wasapi_client = 0
-        existing.wasapi_render = 0
 
     def __deinit__(deinit self):
         self.close()

@@ -66,7 +66,8 @@ def main():
             break
         for key in range(512):
             if input.key_pressed(key):
-                keys = key_label(key) + " " + keys
+                var updated_keys = key_label(key) + " " + keys
+                keys = updated_keys^
         if keys.byte_length() > 48:
             var cut = String(keys[byte=0:48])
             keys = cut

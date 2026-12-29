@@ -296,7 +296,7 @@ def _eval_silhouette_region(
 ) -> SilhouetteMetrics:
     var m = SilhouetteMetrics()
     var inter = 0
-    var union = 0
+    var union_count = 0
     var over = 0
     var under = 0
     var sum_ax = Float64(0.0)
@@ -322,13 +322,13 @@ def _eval_silhouette_region(
                 sum_ry += Float64(y)
             if a and r:
                 inter += 1
-                union += 1
+                union_count += 1
             elif a and not r:
                 over += 1
-                union += 1
+                union_count += 1
             elif r and not a:
                 under += 1
-                union += 1
+                union_count += 1
 
             # Symmetric boundary error at boundary pixels of both masks
             if dt_act[idx] == Float32(0.0):
@@ -344,8 +344,8 @@ def _eval_silhouette_region(
                 if d > b_max:
                     b_max = d
 
-    if union > 0:
-        m.iou_pct = Float32(100.0) * Float32(inter) / Float32(union)
+    if union_count > 0:
+        m.iou_pct = Float32(100.0) * Float32(inter) / Float32(union_count)
     if m.ref_pixels > 0:
         m.coverage_pct = Float32(100.0) * Float32(inter) / Float32(m.ref_pixels)
         m.under_pct = Float32(100.0) * Float32(under) / Float32(m.ref_pixels)

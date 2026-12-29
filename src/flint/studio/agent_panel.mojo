@@ -641,7 +641,8 @@ struct AgentMissionControlPanel(Copyable, Movable):
                 bx += rb_w + Float32(6.0)
                 var status_str = director_summary if director_summary.byte_length() > 0 else String("Idle (4-stage DAG)")
                 if director_halted:
-                    status_str = "HALTED: " + status_str
+                    var updated_status_str = "HALTED: " + status_str
+                    status_str = updated_status_str^
                 elif len(director_stage_labels) > 0:
                     var chip_x = bx
                     for si in range(len(director_stage_labels)):
@@ -1203,7 +1204,7 @@ struct AgentMissionControlPanel(Copyable, Movable):
                     else:
                         dl.add_circle(inner_x + Float32(14.5), py_i + Float32(7.5), Float32(2.1), theme.text_muted)
                     var clean_entry = entry
-                    var close_br = entry.find("] ")
+                    var close_br = entry.find("] ").or_else(-1)
                     if close_br >= 0 and close_br + 2 < entry.byte_length():
                         clean_entry = String(entry[byte=close_br + 2:])
                     var max_pc = max(12, Int((inner_w - Float32(34.0)) / Float32(6.1)))

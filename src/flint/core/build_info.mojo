@@ -5,7 +5,7 @@ compile-time `.mojo` file (so incremental caches and `.mojoc` layers never bust)
   - Linux: ELF `.note.flint.stamp` (`PT_NOTE`, owner `"FLINT"`, type `0x464C4E54`)
   - macOS: Mach-O `__DATA,__flint_stamp` section or `LC_NOTE` (`"FLINT"`)
   - Windows: PE `.flntstmp` section
-Falls back cleanly to `env_value("FLINT_BUILD_STAMP")` and `"dev mojo 1.2.0"`.
+Falls back cleanly to `env_value("FLINT_BUILD_STAMP")` and `"dev mojo 1.3.0"`.
 The stamp goes into screenshots (a PNG text chunk), replay headers, saves, crash
 reports and the performance history, so any of those can be traced back to its build.
 """
@@ -18,7 +18,7 @@ comptime FLINT_VERSION_MAJOR: Int = 5
 comptime FLINT_VERSION_MINOR: Int = 0
 comptime FLINT_VERSION_PATCH: Int = 0
 comptime FLINT_ENGINE_VERSION: String = "5.0.0"
-comptime FLINT_DEFAULT_BUILD_STAMP: String = "dev mojo 1.2.0"
+comptime FLINT_DEFAULT_BUILD_STAMP: String = "dev mojo 1.3.0"
 comptime FLINT_ELF_NOTE_SECTION: String = ".note.flint.stamp"
 comptime FLINT_ELF_NOTE_OWNER: String = "FLINT"
 comptime FLINT_ELF_NOTE_TYPE: UInt32 = 0x464C4E54  # "FLNT"
@@ -35,7 +35,7 @@ comptime _MACHO_LC_NOTE: UInt32 = 0x31
 def _build_commit_clean() -> String:
     """Short commit without any `+dirty` suffix."""
     var c = build_commit()
-    var plus = c.find("+")
+    var plus = c.find("+").or_else(-1)
     if plus > 0:
         return String(c[byte=0:plus])
     return c^
@@ -169,12 +169,12 @@ def check_flint_version_pin(pin: String) -> Tuple[Bool, String]:
 
     var ver_part = rest
     var commit_part = String("")
-    var plus_pos = rest.find("+")
+    var plus_pos = rest.find("+").or_else(-1)
     if plus_pos >= 0:
         ver_part = String(rest[byte=0:plus_pos])
         commit_part = String(rest[byte=plus_pos + 1 :])
 
-    var dash_pos = ver_part.find("-")
+    var dash_pos = ver_part.find("-").or_else(-1)
     if dash_pos >= 0:
         var v = String(ver_part[byte=0:dash_pos])
         ver_part = v^
@@ -258,7 +258,7 @@ def check_flint_version_pin(pin: String) -> Tuple[Bool, String]:
 def build_commit() -> String:
     """The short commit (with `+dirty` when stamped dirty), extracted from `build_stamp()`."""
     var stamp = build_stamp()
-    var sp = stamp.find(" ")
+    var sp = stamp.find(" ").or_else(-1)
     if sp > 0:
         return String(stamp[byte=0:sp])
     if stamp.byte_length() > 0:
@@ -274,7 +274,7 @@ def _note_align(n: Int, align: Int) -> Int:
 
 @always_inline
 def _note_read_u32_addr(addr: Int) -> UInt32:
-    var p = Pointer[UInt8, origin=ImmutAnyOrigin](unsafe_from_address=addr)
+    var p = Pointer[UInt8, origin=ImmAnyOrigin](unsafe_from_address=addr)
     return (
         UInt32(p[unsafe_offset=0])
         | (UInt32(p[unsafe_offset=1]) << 8)
@@ -332,7 +332,7 @@ def _scan_elf_note_mem(base_addr: Int, byte_len: Int, align: Int, out_buf_addr: 
         if desc_off > byte_len or desc_off + descsz > byte_len:
             break
         if ntype == FLINT_ELF_NOTE_TYPE and namesz >= 5:
-            var np = Pointer[UInt8, origin=ImmutAnyOrigin](unsafe_from_address=base_addr + name_off)
+            var np = Pointer[UInt8, origin=ImmAnyOrigin](unsafe_from_address=base_addr + name_off)
             if (
                 np[unsafe_offset=0] == 70  # 'F'
                 and np[unsafe_offset=1] == 76  # 'L'
@@ -340,7 +340,7 @@ def _scan_elf_note_mem(base_addr: Int, byte_len: Int, align: Int, out_buf_addr: 
                 and np[unsafe_offset=3] == 78  # 'N'
                 and np[unsafe_offset=4] == 84  # 'T'
             ):
-                var dp = Pointer[UInt8, origin=ImmutAnyOrigin](unsafe_from_address=base_addr + desc_off)
+                var dp = Pointer[UInt8, origin=ImmAnyOrigin](unsafe_from_address=base_addr + desc_off)
                 var dst = Pointer[UInt8, origin=MutAnyOrigin](unsafe_from_address=out_buf_addr)
                 var n = 0
                 var cap = min(descsz, STAMP_MAX_BYTES)
@@ -387,9 +387,9 @@ def _dl_phdr_flint_note_cb(info_addr: Int, size: Int, data_addr: Int) abi("C") -
     _ = size
     if info_addr == 0 or data_addr == 0:
         return Int32(0)
-    var dlpi_addr = Pointer[Int, origin=ImmutAnyOrigin](unsafe_from_address=info_addr)[unsafe_offset=0]
-    var dlpi_phdr = Pointer[Int, origin=ImmutAnyOrigin](unsafe_from_address=info_addr + 16)[unsafe_offset=0]
-    var dlpi_phnum = Int(Pointer[UInt16, origin=ImmutAnyOrigin](unsafe_from_address=info_addr + 24)[unsafe_offset=0])
+    var dlpi_addr = Pointer[Int, origin=ImmAnyOrigin](unsafe_from_address=info_addr)[unsafe_offset=0]
+    var dlpi_phdr = Pointer[Int, origin=ImmAnyOrigin](unsafe_from_address=info_addr + 16)[unsafe_offset=0]
+    var dlpi_phnum = Int(Pointer[UInt16, origin=ImmAnyOrigin](unsafe_from_address=info_addr + 24)[unsafe_offset=0])
     if dlpi_phdr == 0 or dlpi_phnum <= 0:
         return Int32(0)
     var ctx_ptr = Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=data_addr)
@@ -399,9 +399,9 @@ def _dl_phdr_flint_note_cb(info_addr: Int, size: Int, data_addr: Int) abi("C") -
         var p_type = _note_read_u32_addr(ph)
         if p_type != _ELF_PT_NOTE:
             continue
-        var p_vaddr = Pointer[Int, origin=ImmutAnyOrigin](unsafe_from_address=ph + 16)[unsafe_offset=0]
-        var p_memsz = Pointer[Int, origin=ImmutAnyOrigin](unsafe_from_address=ph + 40)[unsafe_offset=0]
-        var p_align = Pointer[Int, origin=ImmutAnyOrigin](unsafe_from_address=ph + 48)[unsafe_offset=0]
+        var p_vaddr = Pointer[Int, origin=ImmAnyOrigin](unsafe_from_address=ph + 16)[unsafe_offset=0]
+        var p_memsz = Pointer[Int, origin=ImmAnyOrigin](unsafe_from_address=ph + 40)[unsafe_offset=0]
+        var p_align = Pointer[Int, origin=ImmAnyOrigin](unsafe_from_address=ph + 48)[unsafe_offset=0]
         if p_memsz >= 12 and p_memsz <= 1048576:
             var seg_addr = dlpi_addr + p_vaddr
             var al = 8 if p_align == 8 else 4
@@ -442,7 +442,7 @@ def read_elf_note_flint_stamp() -> String:
 
 @always_inline
 def _note_read_u16_addr(addr: Int) -> UInt16:
-    var p = Pointer[UInt8, origin=ImmutAnyOrigin](unsafe_from_address=addr)
+    var p = Pointer[UInt8, origin=ImmAnyOrigin](unsafe_from_address=addr)
     return UInt16(p[unsafe_offset=0]) | (UInt16(p[unsafe_offset=1]) << 8)
 
 
@@ -457,7 +457,7 @@ def _sanitize_stamp_mem(base_addr: Int, byte_len: Int) -> String:
     """Reads up to `STAMP_MAX_BYTES` printable ASCII bytes (stopping at NUL/newline) from `base_addr`."""
     if base_addr == 0 or byte_len <= 0:
         return String()
-    var p = Pointer[UInt8, origin=ImmutAnyOrigin](unsafe_from_address=base_addr)
+    var p = Pointer[UInt8, origin=ImmAnyOrigin](unsafe_from_address=base_addr)
     var cap = min(byte_len, STAMP_MAX_BYTES)
     var out = List[UInt8](capacity=cap)
     for i in range(cap):
@@ -480,7 +480,7 @@ def _mem_name_eq(addr: Int, max_len: Int, expected: String) -> Bool:
     var n = len(eb)
     if n > max_len:
         return False
-    var p = Pointer[UInt8, origin=ImmutAnyOrigin](unsafe_from_address=addr)
+    var p = Pointer[UInt8, origin=ImmAnyOrigin](unsafe_from_address=addr)
     for i in range(n):
         if p[unsafe_offset=i] != eb[i]:
             return False
@@ -614,7 +614,7 @@ def _pe_section_matches_stamp(
         return True
     if strtab_addr == 0 or strtab_len <= 4:
         return False
-    var p = Pointer[UInt8, origin=ImmutAnyOrigin](unsafe_from_address=sh_addr)
+    var p = Pointer[UInt8, origin=ImmAnyOrigin](unsafe_from_address=sh_addr)
     if p[unsafe_offset=0] != 47:  # '/'
         return False
     var str_off = 0
@@ -640,7 +640,7 @@ def parse_pe_flint_stamp(pe_bytes: List[UInt8]) -> String:
     if total < 64:
         return String()
     var base = Int(pe_bytes.unsafe_ptr())
-    var p = Pointer[UInt8, origin=ImmutAnyOrigin](unsafe_from_address=base)
+    var p = Pointer[UInt8, origin=ImmAnyOrigin](unsafe_from_address=base)
     if p[unsafe_offset=0] != 77 or p[unsafe_offset=1] != 90:  # 'M', 'Z'
         _ = len(pe_bytes)
         return String()
@@ -686,7 +686,7 @@ def read_pe_flint_stamp() -> String:
         var img_base = external_call["GetModuleHandleA", Int](Int(0))
         if img_base == 0:
             return String()
-        var p = Pointer[UInt8, origin=ImmutAnyOrigin](unsafe_from_address=img_base)
+        var p = Pointer[UInt8, origin=ImmAnyOrigin](unsafe_from_address=img_base)
         if p[unsafe_offset=0] != 77 or p[unsafe_offset=1] != 90:
             return String()
         var pe_off = Int(_note_read_u32_addr(img_base + 60))
@@ -733,7 +733,7 @@ def read_binary_flint_stamp() -> String:
 def build_stamp() -> String:
     """One line: "<commit>[+dirty] mojo <version>". Reads post-link binary metadata
     (ELF `.note.flint.stamp`, Mach-O `__DATA,__flint_stamp`/`LC_NOTE`, PE `.flntstmp`),
-    falling back cleanly to `env_value("FLINT_BUILD_STAMP")` and `"dev mojo 1.2.0"`."""
+    falling back cleanly to `env_value("FLINT_BUILD_STAMP")` and `"dev mojo 1.3.0"`."""
     var bin_stamp = read_binary_flint_stamp()
     if bin_stamp.byte_length() > 0:
         if bin_stamp.byte_length() > STAMP_MAX_BYTES:

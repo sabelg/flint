@@ -41,8 +41,8 @@ def label_surfaces(
         nx < 1
         or ny < 1
         or nz < 1
-        or nx > Int.MAX // ny
-        or nx * ny > Int.MAX // nz
+        or nx > Int.max // ny
+        or nx * ny > Int.max // nz
         or nx * ny * nz != len(data)
     ):
         raise Error("volume size does not match its dimensions")

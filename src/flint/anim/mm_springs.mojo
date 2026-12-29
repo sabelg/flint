@@ -48,13 +48,13 @@ def mm_quat_mul(a: Quat, b: Quat) -> Quat:
 
 @always_inline
 def mm_quat_inv_mul(a: Quat, b: Quat) -> Quat:
-    """inv(a) * b."""
+    """`inv`(a) * b."""
     return a.conjugate().multiply(b)
 
 
 @always_inline
 def mm_quat_mul_inv(a: Quat, b: Quat) -> Quat:
-    """a * inv(b)."""
+    """`a` * inv(b)."""
     return a.multiply(b.conjugate())
 
 

@@ -192,7 +192,7 @@ def _npc_strip_substring(s: String, needle: String) -> String:
     var out = String("")
     var i = 0
     while i < slen:
-        var pos = s.find(needle, i)
+        var pos = s.find(needle, i).or_else(-1)
         if pos < 0:
             out += String(s[byte=i:slen])
             break
@@ -578,7 +578,7 @@ def _step_npc_dialogue_with_queue(
     var st_ptr = Pointer(to=stats)
     var vis_ptr = Pointer(to=visited_rids)
 
-    def _visit_npc(e: Entity, comp_ptr: Pointer[NpcDialogueComponent, MutAnyOrigin]) capturing:
+    def _visit_npc(e: Entity, comp_ptr: Pointer[NpcDialogueComponent, MutAnyOrigin]) {ref}:
         ref c = comp_ptr[unsafe_offset=0]
         ref q = q_ptr[unsafe_offset=0]
         ref st = st_ptr[unsafe_offset=0]
@@ -662,7 +662,7 @@ def _step_npc_dialogue_with_queue(
         if c.active_request_id >= 0:
             vis.append(c.active_request_id)
 
-    _ = world.for_each1[NpcDialogueComponent, _visit_npc]()
+    _ = world.for_each1[NpcDialogueComponent](_visit_npc)
     _ = safe_dt
     _ = q_ptr
     _ = st_ptr

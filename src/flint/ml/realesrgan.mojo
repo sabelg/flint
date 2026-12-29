@@ -103,8 +103,8 @@ def _re_conv_kernel[BN: Int](x: FP, w: FP, bias: FP, o: FP, idx: FP, m: Int32, c
     comptime RM = KRM
     comptime TM = RM * 2048 // BN
     comptime GX = BN // 8
-    var As = stack_allocation[_CK * TM, Float32, address_space=AddressSpace.SHARED]()
-    var Bs = stack_allocation[_CK * BN, Float32, address_space=AddressSpace.SHARED]()
+    var As = stack_allocation[_CK * TM, Float32, address_space=AddressSpace.shared]()
+    var Bs = stack_allocation[_CK * BN, Float32, address_space=AddressSpace.shared]()
     var t = Int(thread_idx.x)
     var tx = t % GX
     var ty = t // GX
@@ -227,7 +227,7 @@ struct _ReCtx(Movable):
 
 
 def _re_worker(ctx_addr: Int, job: Int):
-    var c = Pointer[_ReCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)
+    var c = Pointer[_ReCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)
     var i0 = job * _CHUNK
     var i1 = min(c[].n, i0 + _CHUNK)
     if c[].op == _OP_LRELU:
@@ -268,7 +268,7 @@ def _re_worker(ctx_addr: Int, job: Int):
 # ----------------------------------------------------------------------------- helpers
 
 def round_half_even(v: Float32) -> Float32:
-    """numpy's `round`: halves go to the even neighbour."""
+    """`numpy`'s `round`: halves go to the even neighbour."""
     var f = floor(v)
     var d = v - f
     if d > 0.5:

@@ -126,7 +126,7 @@ def csf_kernel(a1: Float32, b1: Float32, a2: Float32, b2: Float32, ppd_in: Float
 
 
 def gaussian_kernel(a: Float32, b: Float32, ppd_in: Float32, radius: Int) -> List[Float32]:
-    """a sqrt(pi/b) exp(-pi^2 x^2 / b) on one axis, NOT normalised: a sum of
+    """`a` sqrt(pi/b) exp(-pi^2 x^2 / b) on one axis, NOT normalised: a sum of
     two of these keeps their relative weight."""
     var ppd = _sanitize_ppd(ppd_in)
     var kernel = List[Float32]()

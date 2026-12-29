@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Flint OrbitScan Studio — True-mm 3D Scan Metrology & Print-Kit Packer (Pure-Mojo WASM + WebGPU)</title>
+  <style>
+    :root {
+      --bg: #070c15; --panel: #0d1524; --card: #121c2e; --border: #20314b;
+      --text: #e2e8f0; --muted: #8ca0bc; --accent: #0ea5e9; --amber: #f59e0b; --ok: #34d399;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body { height: 100%; background: var(--bg); color: var(--text); font: 12px/1.4 Inter, system-ui, -apple-system, sans-serif; overflow: hidden; }
+    .shell { display: grid; grid-template-columns: 390px 1fr; grid-template-rows: 48px 1fr 26px; height: 100vh; width: 100vw; }
+    header { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; padding: 0 14px; background: #0a111d; border-bottom: 1px solid var(--border); gap: 8px; }
+    .brand { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 13.5px; }
+    .dot { width: 9px; height: 9px; border-radius: 50%; background: linear-gradient(135deg, #0ea5e9, #34d399); box-shadow: 0 0 10px rgba(14,165,233,0.75); }
+    .pill { font-size: 10px; font-weight: 600; color: #38bdf8; background: rgba(56,189,248,0.12); border: 1px solid rgba(56,189,248,0.34); padding: 2px 7px; border-radius: 999px; }
+    .pill-ok { color: var(--ok); background: rgba(52,211,153,0.12); border-color: rgba(52,211,153,0.35); }
+    .hdr-right { display: flex; align-items: center; gap: 6px; }
+    aside { background: var(--panel); border-right: 1px solid var(--border); padding: 10px; display: flex; flex-direction: column; gap: 9px; overflow-y: auto; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 9px 11px; }
+    .sec-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 7px; gap: 6px; }
+    .sec-title { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.7px; color: var(--muted); }
+    .mode-grid { display: grid; grid-template-columns: 1fr; gap: 5px; }
+    .mode-btn { text-align: left; padding: 7px 9px; border-radius: 7px; background: #0d1627; border: 1px solid var(--border); color: var(--text); cursor: pointer; display: flex; align-items: center; justify-content: space-between; font-weight: 600; font-size: 11.5px; }
+    .mode-btn:hover { border-color: rgba(14,165,233,0.65); }
+    .mode-btn.active { background: linear-gradient(135deg, rgba(14,165,233,0.22), rgba(52,211,153,0.14)); border-color: #38bdf8; color: #fff; }
+    .mode-tag { font-size: 9.5px; color: var(--muted); font-weight: 600; }
+    .mode-btn.active .mode-tag { color: #7dd3fc; }
+    button, select { background: #162338; color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 6px 9px; font: 600 11px/1 Inter, system-ui, sans-serif; cursor: pointer; }
+    button:hover { border-color: rgba(14,165,233,0.75); }
+    button.primary { background: linear-gradient(135deg, #0284c7, #0ea5e9); border-color: #38bdf8; color: #fff; }
+    button.amber { background: linear-gradient(135deg, #d97706, #f59e0b); border-color: #fbbf24; color: #07101d; }
+    .ctrl-row { display: flex; flex-direction: column; gap: 4px; margin-top: 7px; }
+    .ctrl-head { display: flex; justify-content: space-between; font-size: 11px; color: #cbd5e1; }
+    .ctrl-val { font-weight: 700; font-variant-numeric: tabular-nums; color: #38bdf8; }
+    input[type=range] { width: 100%; accent-color: var(--accent); }
+    .chk-row { display: flex; align-items: center; gap: 7px; margin-top: 7px; font-size: 11.5px; color: #cbd5e1; cursor: pointer; }
+    .kv { display: grid; grid-template-columns: 1fr auto; gap: 4px 10px; font-size: 11.5px; }
+    .kv-k { color: var(--muted); }
+    .kv-v { font-weight: 700; font-variant-numeric: tabular-nums; text-align: right; color: #f8fafc; }
+    .kv-ok { color: var(--ok); }
+    .kv-warn { color: var(--amber); }
+    main { position: relative; background: #0a1019; overflow: hidden; }
+    #viewport { width: 100%; height: 100%; display: block; cursor: grab; }
+    .hud { position: absolute; left: 12px; bottom: 12px; display: flex; align-items: center; gap: 8px; padding: 6px 11px; border-radius: 7px; background: rgba(10,16,28,0.88); border: 1px solid var(--border); font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; pointer-events: none; }
+    .hint { position: absolute; right: 12px; top: 12px; padding: 6px 10px; border-radius: 7px; background: rgba(10,16,28,0.84); border: 1px solid var(--border); font-size: 10.5px; color: var(--muted); pointer-events: none; }
+    footer { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; padding: 0 14px; background: #0a101b; border-top: 1px solid var(--border); font-size: 11px; color: var(--muted); }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <header>
+      <div class="brand">
+        <span class="dot"></span>
+        <span>Flint OrbitScan Studio</span>
+        <span class="pill" id="wasm-pill">Pure-Mojo WASM</span>
+        <span class="pill pill-ok" id="gpu-pill">WebGPU 4× MSAA</span>
+      </div>
+      <div class="hdr-right">
+        <button class="primary" id="btn-3mf">Export .3MF Plate</button>
+        <button id="btn-pdf">ArUco Mat .PDF (1:1)</button>
+        <button id="btn-stl">Mesh .STL (mm)</button>
+      </div>
+    </header>
+
+    <aside>
+      <div class="card">
+        <div class="sec-head">
+          <span class="sec-title">5-Stage Metrology &amp; Reverse-Eng Pipeline</span>
+          <span id="eval-pill" style="font-size:10px;font-weight:700;color:var(--ok);">— ms</span>
+        </div>
+        <div class="mode-grid" id="mode-tabs">
+          <button class="mode-btn active" data-mode="0"><span>1 · Dual-Pass Flip ICP Stitcher</span><span class="mode-tag">Umeyama SVD</span></button>
+          <button class="mode-btn" data-mode="1"><span>2 · Scan Cleanup &amp; M3/M5 Re-Bore</span><span class="mode-tag">ISO 273</span></button>
+          <button class="mode-btn" data-mode="2"><span>3 · 4-LED Photometric Stereo</span><span class="mode-tag">Woodham</span></button>
+          <button class="mode-btn" data-mode="3"><span>4 · ArUco 5×5 Calibration Mat</span><span class="mode-tag">True-mm</span></button>
+          <button class="mode-btn" data-mode="4"><span>5 · 14-Printer Bed 0°/45° Packer</span><span class="mode-tag">AutoRig .3MF</span></button>
+        </div>
+      </div>
+
+      <div class="card" id="controls-card">
+        <div class="sec-head">
+          <span class="sec-title" id="ctrl-title">Dual-Pass Flip ICP Controls</span>
+          <label style="font-size:10.5px;color:var(--muted);display:flex;align-items:center;gap:4px;cursor:pointer;">
+            <input type="checkbox" id="chk-edges" checked /> Wire/Cage
+          </label>
+        </div>
+        <div id="mode-controls"></div>
+      </div>
+
+      <div class="card">
+        <div class="sec-head">
+          <span class="sec-title">Live Pure-Mojo Metrology Telemetry</span>
+          <span style="font-size:10px;font-weight:700;color:var(--ok);" id="verdict-pill">VERIFIED</span>
+        </div>
+        <div class="kv" id="telemetry-kv"></div>
+      </div>
+    </aside>
+
+    <main>
+      <canvas id="viewport"></canvas>
+      <div class="hint"><b>Drag</b> Orbit · <b>Right Drag</b> Pan · <b>Wheel</b> Zoom · All geometry &amp; SVD math runs live in Pure-Mojo WASM</div>
+      <div class="hud">
+        <span id="hud-mode" style="color:#38bdf8;">Dual-Pass Flip ICP</span>
+        <span style="color:#344a6a;">·</span>
+        <span id="hud-tris">— tris</span>
+        <span style="color:#344a6a;">·</span>
+        <span id="hud-bbox">— mm</span>
+        <span style="color:#344a6a;">·</span>
+        <span id="hud-fps">60 FPS</span>
+      </div>
+    </main>
+
+    <footer>
+      <span id="status">Loading Pure-Mojo OrbitScan WASM...</span>
+      <span>Flint OrbitScan Studio · Pure-Mojo 1.3 WASM32 SIMD128 + WebGPU 4× MSAA · Zero External JS</span>
+    </footer>
+  </div>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Flint CADFit — Pure-Mojo WASM Mesh-to-CAD Hybrid Optimizer (MIT ICML 2026)</title>
+  <style>
+    :root {
+      --bg: #070c15; --panel: #0d1524; --card: #121c2e; --border: #20314b;
+      --text: #e2e8f0; --muted: #8ca0bc; --accent: #38bdf8; --accent-2: #34d399; --amber: #fbbf24;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body { height: 100%; background: var(--bg); color: var(--text); font: 12px/1.4 Inter, system-ui, -apple-system, sans-serif; overflow: hidden; }
+    .shell { display: grid; grid-template-columns: 356px 1fr; grid-template-rows: 46px 1fr 26px; height: 100vh; width: 100vw; }
+    header { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; padding: 0 14px; background: #0a111d; border-bottom: 1px solid var(--border); gap: 10px; }
+    .brand { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 13.5px; }
+    .dot { width: 9px; height: 9px; border-radius: 50%; background: linear-gradient(135deg, var(--accent), var(--accent-2)); box-shadow: 0 0 10px rgba(56,189,248,0.75); }
+    .pill { font-size: 10px; font-weight: 600; color: var(--accent); background: rgba(56,189,248,0.12); border: 1px solid rgba(56,189,248,0.34); padding: 2px 7px; border-radius: 999px; }
+    .pill-ok { color: var(--accent-2); background: rgba(52,211,153,0.12); border-color: rgba(52,211,153,0.35); }
+    aside { background: var(--panel); border-right: 1px solid var(--border); padding: 10px; display: flex; flex-direction: column; gap: 9px; overflow-y: auto; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 9px 10px; }
+    .sec-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; gap: 6px; }
+    .sec-title { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.7px; color: var(--muted); }
+    button, select { background: #162338; color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 5px 9px; font: 600 11px/1 Inter, system-ui, sans-serif; cursor: pointer; }
+    button:hover { border-color: rgba(56,189,248,0.6); }
+    button.active { background: rgba(56,189,248,0.18); border-color: var(--accent); color: #fff; }
+    button.primary { background: linear-gradient(135deg, #0284c7, #0ea5e9); border-color: #38bdf8; color: #fff; }
+    button.go { background: linear-gradient(135deg, #059669, #10b981); border-color: #34d399; color: #fff; }
+    .btn-row { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+    .btn-row-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+    .slider-row { display: grid; grid-template-columns: 88px 1fr 44px; align-items: center; gap: 7px; margin-top: 5px; }
+    .slider-row label { color: var(--muted); font-size: 11px; }
+    .slider-row input { width: 100%; accent-color: var(--accent); }
+    .slider-row .val { text-align: right; font-weight: 600; font-variant-numeric: tabular-nums; }
+    .kv { display: grid; grid-template-columns: 1fr auto; gap: 4px 8px; font-size: 11px; }
+    .kv-k { color: var(--muted); }
+    .kv-v { font-weight: 700; font-variant-numeric: tabular-nums; text-align: right; }
+    .code-out { width: 100%; height: 145px; background: #080e19; color: #a5f3fc; border: 1px solid #1e2e47; border-radius: 6px; padding: 7px 8px; font: 10.5px/1.36 ui-monospace, SFMono-Regular, Menlo, monospace; resize: none; outline: none; }
+    #iou-chart { width: 100%; height: 68px; background: #080e19; border: 1px solid #1e2e47; border-radius: 6px; display: block; margin-top: 6px; }
+    main { position: relative; background: #09101a; overflow: hidden; }
+    #viewport { width: 100%; height: 100%; display: block; cursor: grab; }
+    .hud { position: absolute; left: 12px; bottom: 12px; display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-radius: 7px; background: rgba(10,16,28,0.88); border: 1px solid var(--border); font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; pointer-events: none; }
+    .legend { position: absolute; right: 12px; top: 12px; display: flex; gap: 10px; padding: 5px 10px; border-radius: 7px; background: rgba(10,16,28,0.84); border: 1px solid var(--border); font-size: 10.5px; pointer-events: none; }
+    .sw { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 4px; vertical-align: middle; }
+    footer { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; padding: 0 14px; background: #0a101b; border-top: 1px solid var(--border); font-size: 11px; color: var(--muted); }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <header>
+      <div class="brand">
+        <span class="dot"></span>
+        <span>Flint CADFit</span>
+        <span class="pill" id="wasm-pill">Pure-Mojo WASM</span>
+        <span class="pill pill-ok">MIT ICML 2026 · MAX 26.8 GPU</span>
+      </div>
+      <div style="display:flex;align-items:center;gap:6px;">
+        <select id="target-select">
+          <option value="0">01 · Bored Flange Scan (STL)</option>
+          <option value="1">02 · Brake Rotor &amp; 6-Piston Caliper</option>
+          <option value="2">03 · Chamfered Slotted L-Bracket (Noisy)</option>
+          <option value="3">04 · Stepped Pulley Hub (Image-to-3D)</option>
+        </select>
+        <button id="btn-drop-stl" style="border-color:rgba(251,191,36,0.5);color:var(--amber);">Import .STL / .OBJ</button>
+        <input id="file-stl" type="file" accept=".stl,.STL,.obj,.OBJ" hidden />
+      </div>
+    </header>
+
+    <aside>
+      <div class="card">
+        <div class="sec-head">
+          <span class="sec-title">Hybrid IoU Optimization Loop</span>
+          <span id="iter-pill" style="font-size:10.5px;font-weight:700;color:var(--accent-2);">Iter 0 / 24</span>
+        </div>
+        <div class="btn-row">
+          <button class="go" id="btn-run">Run Hybrid Fit</button>
+          <button id="btn-step">Step +1 Iter</button>
+        </div>
+        <div class="slider-row" style="margin-top:7px;">
+          <label>Scan Noise</label>
+          <input type="range" id="sl-noise" min="0" max="60" step="5" value="15" />
+          <span class="val" id="val-noise">15%</span>
+        </div>
+        <div class="slider-row">
+          <label>Ghost Overlay</label>
+          <input type="range" id="sl-ghost" min="0" max="100" step="5" value="48" />
+          <span class="val" id="val-ghost">48%</span>
+        </div>
+        <svg id="iou-chart" viewBox="0 0 320 68" preserveAspectRatio="none"></svg>
+      </div>
+
+      <div class="card">
+        <div class="sec-head">
+          <span class="sec-title">Volumetric IoU &amp; B-Rep Audit</span>
+          <span style="font-size:10px;font-weight:700;color:var(--accent-2);">100% VALID SOLID</span>
+        </div>
+        <div class="kv">
+          <span class="kv-k">Volumetric IoU (20³ Voxels)</span><span class="kv-v" id="m-iou" style="color:var(--accent-2);">—</span>
+          <span class="kv-k">Surface Chamfer Error</span><span class="kv-v" id="m-chamfer">—</span>
+          <span class="kv-k">Recovered Ops / Kernel</span><span class="kv-v" id="m-ops">—</span>
+          <span class="kv-k">GB10 GPU Batch Throughput</span><span class="kv-v" style="color:var(--accent);">256×32³ · 0 Mismatch</span>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="sec-head">
+          <span class="sec-title">Recovered Parametric CAD Code</span>
+          <div style="display:flex;gap:3px;">
+            <button class="active" data-syn="forma" style="padding:3px 6px;font-size:10px;">Forma</button>
+            <button data-syn="b123" style="padding:3px 6px;font-size:10px;">build123d</button>
+            <button data-syn="cq" style="padding:3px 6px;font-size:10px;">CadQuery</button>
+          </div>
+        </div>
+        <textarea class="code-out" id="code-out" readonly spellcheck="false"></textarea>
+        <div class="btn-row-3" style="margin-top:7px;">
+          <button class="primary" id="btn-exp-step">STEP AP242</button>
+          <button id="btn-exp-glb">GLB</button>
+          <button id="btn-copy-code">Copy Code</button>
+        </div>
+        <div style="display:flex;gap:12px;margin-top:7px;font-size:11px;color:var(--muted);">
+          <label style="display:flex;align-items:center;gap:4px;cursor:pointer;"><input type="checkbox" id="chk-ghost" checked /> Target Scan Ghost</label>
+          <label style="display:flex;align-items:center;gap:4px;cursor:pointer;"><input type="checkbox" id="chk-turn" checked /> Turntable</label>
+        </div>
+      </div>
+    </aside>
+
+    <main>
+      <canvas id="viewport"></canvas>
+      <div class="legend">
+        <span><i class="sw" style="background:#7dd3fc;"></i>Recovered Parametric B-Rep</span>
+        <span><i class="sw" style="background:#fbbf24;"></i>Target Scan / STL Mesh</span>
+      </div>
+      <div class="hud">
+        <span id="hud-iou" style="color:var(--accent-2);">IoU —</span>
+        <span style="color:#344a6a;">·</span>
+        <span id="hud-tris" style="color:var(--accent);">— tris</span>
+        <span style="color:#344a6a;">·</span>
+        <span id="hud-step">Iter 0/24</span>
+        <span style="color:#344a6a;">·</span>
+        <span id="hud-fps">60 FPS</span>
+      </div>
+    </main>
+
+    <footer>
+      <span id="status">Loading Pure-Mojo CADFit WASM...</span>
+      <span>MIT CADFit (ICML 2026) · Pure-Mojo 1.3 WASM + WebGPU 4× MSAA · Zero External JS</span>
+    </footer>
+  </div>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

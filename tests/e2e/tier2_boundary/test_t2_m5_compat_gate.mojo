@@ -40,7 +40,7 @@ def _b_str_in_list(hay: List[String], needle: String) -> Bool:
 
 def test_b_f40_pure_mojo_version_exact(mut ctx: TestContext) raises:
     var stamp = build_stamp()
-    var mojo_pos = stamp.find("mojo ")
+    var mojo_pos = stamp.find("mojo ").or_else(-1)
     ctx.assert_true(mojo_pos >= 0 and mojo_pos + 6 <= stamp.byte_length(), "Mojo version string present in build stamp")
     ctx.assert_true(stamp.byte_length() >= 8, "Mojo build stamp >= 8 bytes")
 
@@ -293,29 +293,109 @@ def test_b_f43_gate_exit_code_contract(mut ctx: TestContext) raises:
 def run_all(mut ctx: TestContext) raises:
     ctx.start_suite("T2_M5_CompatGate_Boundary")
 
-    try: test_b_f40_pure_mojo_version_exact(ctx); ctx.record_pass("test_b_f40_pure_mojo_version_exact") except e: ctx.record_fail("test_b_f40_pure_mojo_version_exact", String(e))
-    try: test_b_f40_build_commit_length(ctx); ctx.record_pass("test_b_f40_build_commit_length") except e: ctx.record_fail("test_b_f40_build_commit_length", String(e))
-    try: test_b_f40_ieee754_determinism_subnormal(ctx); ctx.record_pass("test_b_f40_ieee754_determinism_subnormal") except e: ctx.record_fail("test_b_f40_ieee754_determinism_subnormal", String(e))
-    try: test_b_f40_zero_c_dependencies_invariant(ctx); ctx.record_pass("test_b_f40_zero_c_dependencies_invariant") except e: ctx.record_fail("test_b_f40_zero_c_dependencies_invariant", String(e))
-    try: test_b_f40_compiler_optimization_contract(ctx); ctx.record_pass("test_b_f40_compiler_optimization_contract") except e: ctx.record_fail("test_b_f40_compiler_optimization_contract", String(e))
+    try:
+        test_b_f40_pure_mojo_version_exact(ctx)
+        ctx.record_pass("test_b_f40_pure_mojo_version_exact")
+    except e:
+        ctx.record_fail("test_b_f40_pure_mojo_version_exact", String(e))
+    try:
+        test_b_f40_build_commit_length(ctx)
+        ctx.record_pass("test_b_f40_build_commit_length")
+    except e:
+        ctx.record_fail("test_b_f40_build_commit_length", String(e))
+    try:
+        test_b_f40_ieee754_determinism_subnormal(ctx)
+        ctx.record_pass("test_b_f40_ieee754_determinism_subnormal")
+    except e:
+        ctx.record_fail("test_b_f40_ieee754_determinism_subnormal", String(e))
+    try:
+        test_b_f40_zero_c_dependencies_invariant(ctx)
+        ctx.record_pass("test_b_f40_zero_c_dependencies_invariant")
+    except e:
+        ctx.record_fail("test_b_f40_zero_c_dependencies_invariant", String(e))
+    try:
+        test_b_f40_compiler_optimization_contract(ctx)
+        ctx.record_pass("test_b_f40_compiler_optimization_contract")
+    except e:
+        ctx.record_fail("test_b_f40_compiler_optimization_contract", String(e))
 
-    try: test_b_f41_throttle_clamping_boundary(ctx); ctx.record_pass("test_b_f41_throttle_clamping_boundary") except e: ctx.record_fail("test_b_f41_throttle_clamping_boundary", String(e))
-    try: test_b_f41_steer_clamping_boundary(ctx); ctx.record_pass("test_b_f41_steer_clamping_boundary") except e: ctx.record_fail("test_b_f41_steer_clamping_boundary", String(e))
-    try: test_b_f41_speedometer_zero_speed(ctx); ctx.record_pass("test_b_f41_speedometer_zero_speed") except e: ctx.record_fail("test_b_f41_speedometer_zero_speed", String(e))
-    try: test_b_f41_speedometer_supersonic_boundary(ctx); ctx.record_pass("test_b_f41_speedometer_supersonic_boundary") except e: ctx.record_fail("test_b_f41_speedometer_supersonic_boundary", String(e))
-    try: test_b_f41_replay_stream_empty_capacity(ctx); ctx.record_pass("test_b_f41_replay_stream_empty_capacity") except e: ctx.record_fail("test_b_f41_replay_stream_empty_capacity", String(e))
+    try:
+        test_b_f41_throttle_clamping_boundary(ctx)
+        ctx.record_pass("test_b_f41_throttle_clamping_boundary")
+    except e:
+        ctx.record_fail("test_b_f41_throttle_clamping_boundary", String(e))
+    try:
+        test_b_f41_steer_clamping_boundary(ctx)
+        ctx.record_pass("test_b_f41_steer_clamping_boundary")
+    except e:
+        ctx.record_fail("test_b_f41_steer_clamping_boundary", String(e))
+    try:
+        test_b_f41_speedometer_zero_speed(ctx)
+        ctx.record_pass("test_b_f41_speedometer_zero_speed")
+    except e:
+        ctx.record_fail("test_b_f41_speedometer_zero_speed", String(e))
+    try:
+        test_b_f41_speedometer_supersonic_boundary(ctx)
+        ctx.record_pass("test_b_f41_speedometer_supersonic_boundary")
+    except e:
+        ctx.record_fail("test_b_f41_speedometer_supersonic_boundary", String(e))
+    try:
+        test_b_f41_replay_stream_empty_capacity(ctx)
+        ctx.record_pass("test_b_f41_replay_stream_empty_capacity")
+    except e:
+        ctx.record_fail("test_b_f41_replay_stream_empty_capacity", String(e))
 
-    try: test_b_f42_spline_knot_t0_exact(ctx); ctx.record_pass("test_b_f42_spline_knot_t0_exact") except e: ctx.record_fail("test_b_f42_spline_knot_t0_exact", String(e))
-    try: test_b_f42_spline_knot_t1_exact(ctx); ctx.record_pass("test_b_f42_spline_knot_t1_exact") except e: ctx.record_fail("test_b_f42_spline_knot_t1_exact", String(e))
-    try: test_b_f42_train_single_cart(ctx); ctx.record_pass("test_b_f42_train_single_cart") except e: ctx.record_fail("test_b_f42_train_single_cart", String(e))
-    try: test_b_f42_g_force_weightlessness_crest(ctx); ctx.record_pass("test_b_f42_g_force_weightlessness_crest") except e: ctx.record_fail("test_b_f42_g_force_weightlessness_crest", String(e))
-    try: test_b_f42_zero_speed_g_force(ctx); ctx.record_pass("test_b_f42_zero_speed_g_force") except e: ctx.record_fail("test_b_f42_zero_speed_g_force", String(e))
+    try:
+        test_b_f42_spline_knot_t0_exact(ctx)
+        ctx.record_pass("test_b_f42_spline_knot_t0_exact")
+    except e:
+        ctx.record_fail("test_b_f42_spline_knot_t0_exact", String(e))
+    try:
+        test_b_f42_spline_knot_t1_exact(ctx)
+        ctx.record_pass("test_b_f42_spline_knot_t1_exact")
+    except e:
+        ctx.record_fail("test_b_f42_spline_knot_t1_exact", String(e))
+    try:
+        test_b_f42_train_single_cart(ctx)
+        ctx.record_pass("test_b_f42_train_single_cart")
+    except e:
+        ctx.record_fail("test_b_f42_train_single_cart", String(e))
+    try:
+        test_b_f42_g_force_weightlessness_crest(ctx)
+        ctx.record_pass("test_b_f42_g_force_weightlessness_crest")
+    except e:
+        ctx.record_fail("test_b_f42_g_force_weightlessness_crest", String(e))
+    try:
+        test_b_f42_zero_speed_g_force(ctx)
+        ctx.record_pass("test_b_f42_zero_speed_g_force")
+    except e:
+        ctx.record_fail("test_b_f42_zero_speed_g_force", String(e))
 
-    try: test_b_f43_harness_approx_epsilon_boundary(ctx); ctx.record_pass("test_b_f43_harness_approx_epsilon_boundary") except e: ctx.record_fail("test_b_f43_harness_approx_epsilon_boundary", String(e))
-    try: test_b_f43_harness_vec3_approx_boundary(ctx); ctx.record_pass("test_b_f43_harness_vec3_approx_boundary") except e: ctx.record_fail("test_b_f43_harness_vec3_approx_boundary", String(e))
-    try: test_b_f43_headless_shot_ihdr_dimensions(ctx); ctx.record_pass("test_b_f43_headless_shot_ihdr_dimensions") except e: ctx.record_fail("test_b_f43_headless_shot_ihdr_dimensions", String(e))
-    try: test_b_f43_zero_memory_leak_threshold(ctx); ctx.record_pass("test_b_f43_zero_memory_leak_threshold") except e: ctx.record_fail("test_b_f43_zero_memory_leak_threshold", String(e))
-    try: test_b_f43_gate_exit_code_contract(ctx); ctx.record_pass("test_b_f43_gate_exit_code_contract") except e: ctx.record_fail("test_b_f43_gate_exit_code_contract", String(e))
+    try:
+        test_b_f43_harness_approx_epsilon_boundary(ctx)
+        ctx.record_pass("test_b_f43_harness_approx_epsilon_boundary")
+    except e:
+        ctx.record_fail("test_b_f43_harness_approx_epsilon_boundary", String(e))
+    try:
+        test_b_f43_harness_vec3_approx_boundary(ctx)
+        ctx.record_pass("test_b_f43_harness_vec3_approx_boundary")
+    except e:
+        ctx.record_fail("test_b_f43_harness_vec3_approx_boundary", String(e))
+    try:
+        test_b_f43_headless_shot_ihdr_dimensions(ctx)
+        ctx.record_pass("test_b_f43_headless_shot_ihdr_dimensions")
+    except e:
+        ctx.record_fail("test_b_f43_headless_shot_ihdr_dimensions", String(e))
+    try:
+        test_b_f43_zero_memory_leak_threshold(ctx)
+        ctx.record_pass("test_b_f43_zero_memory_leak_threshold")
+    except e:
+        ctx.record_fail("test_b_f43_zero_memory_leak_threshold", String(e))
+    try:
+        test_b_f43_gate_exit_code_contract(ctx)
+        ctx.record_pass("test_b_f43_gate_exit_code_contract")
+    except e:
+        ctx.record_fail("test_b_f43_gate_exit_code_contract", String(e))
 
 
 def main() raises:

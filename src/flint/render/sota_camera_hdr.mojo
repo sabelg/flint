@@ -213,7 +213,7 @@ def _exp_seg(t: Float32, b: Float32) -> Float32:
 
 
 def sota_hdr_solve_exp_b(peak_ratio: Float32, knee: Float32) -> Float32:
-    """b > 0 with knee + (exp(b (1 - knee)) - 1) / b = P (bisection; monotonic in b). 0 when P <= 1."""
+    """`b` > 0 with knee + (exp(b (1 - knee)) - 1) / b = P (bisection; monotonic in b). 0 when P <= 1."""
     var k = max(Float32(0.0), min(Float32(0.95), knee))
     var target = peak_ratio - k
     var span = Float32(1.0) - k

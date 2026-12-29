@@ -34,7 +34,7 @@ from flint.devtools.mcp_auth import (
     sign_mcp_envelope,
     verify_mcp_envelope,
 )
-from flint.platform.os import OsPipeProcess, close_fd, get_time, last_errno, open_path_fd
+from flint.platform.os import OsPipeProcess, close_fd, get_time, last_errno, open_path_fd, set_signal_action
 
 comptime ACP_PROTOCOL_VERSION: Int = 1
 comptime MAX_RPC_MESSAGE_BYTES: Int = 32 * 1024 * 1024
@@ -113,8 +113,8 @@ def _ignore_sigpipe():
     comptime if CompilationTarget.is_linux():
         var act = List[UInt64](length=24, fill=0)
         act[0] = UInt64(1)  # SIG_IGN
-        var old = List[UInt64](length=24, fill=0)
-        _ = external_call["sigaction", Int32](_SIGPIPE, act.unsafe_ptr(), old.unsafe_ptr())
+        _ = set_signal_action(_SIGPIPE, Int(act.unsafe_ptr()))
+        _ = act^
 
 
 def _set_nonblocking(fd: Int32):

@@ -807,7 +807,7 @@ def _rescue_base_raw() -> Int:
     return Int(
         Pointer[Atomic[Int64], origin=MutAnyOrigin](unsafe_from_address=ctrl)[
             unsafe_offset=0
-        ].load[ordering=Ordering.ACQUIRE]()
+        ].load[ordering=Ordering.acquire]()
     )
 
 
@@ -895,7 +895,7 @@ def install_rescue() -> Bool:
         return False
     var pid = Int(sys(SYS_GETPID))
     var base_ptr = Pointer[Atomic[Int64], origin=MutAnyOrigin](unsafe_from_address=ctrl)
-    var existing = Int(base_ptr[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
+    var existing = Int(base_ptr[unsafe_offset=0].load[ordering=Ordering.acquire]())
     if existing != 0:
         var magic = Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=existing + R_MAGIC)[unsafe_offset=0]
         var owner = Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=existing + R_PID)[unsafe_offset=0]
@@ -912,7 +912,7 @@ def install_rescue() -> Bool:
     Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=mapped + R_MAGIC)[unsafe_offset=0] = KMS_MAGIC
     var expected = Int64(existing)
     if not base_ptr[unsafe_offset=0].compare_exchange[
-        failure_ordering=Ordering.RELAXED, success_ordering=Ordering.SEQUENTIAL
+        failure_ordering=Ordering.relaxed, success_ordering=Ordering.sequential
     ](expected, Int64(mapped)):
         _ = os_virtual_free(mapped, KMS_RESCUE_BYTES)
     return rescue_ready()

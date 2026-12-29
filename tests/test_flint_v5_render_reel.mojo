@@ -62,8 +62,8 @@ def test_render_reel_4_passes_and_beat_sheet() raises:
     assert_true(len(sheet.cut_frames) >= 2, "Expected >= 2 pass cuts detected across 4-pass reel")
     assert_true(len(sheet.shots) >= 3)
     var js = reel_beats_to_json(sheet)
-    assert_true(js.find('"cuts":[') >= 0)
-    assert_true(js.find('"shots":[') >= 0)
+    assert_true(js.find('"cuts":[').or_else(-1) >= 0)
+    assert_true(js.find('"shots":[').or_else(-1) >= 0)
 
     var tl_png = render_reel_timeline_png(sheet, 256, 96)
     assert_true(len(tl_png) > 100)
@@ -109,8 +109,8 @@ def test_staged_exploded_view_and_non_overlapping_callouts() raises:
     var gb = build_gearbox_assembly()
     assert_equal(len(gb.parts), 4)
     var html = export_exploded_view_html(motor)
-    assert_true(html.find("URLSearchParams") >= 0)
-    assert_true(html.find("explode") >= 0 and html.find("xray") >= 0 and html.find("cut") >= 0)
+    assert_true(html.find("URLSearchParams").or_else(-1) >= 0)
+    assert_true(html.find("explode").or_else(-1) >= 0 and html.find("xray").or_else(-1) >= 0 and html.find("cut").or_else(-1) >= 0)
 
 
 def test_chroma_plate_edge_unmixing_and_stacked_alpha() raises:
@@ -202,13 +202,13 @@ def test_v19g_reel_mp4_scrubber_and_cli_flags() raises:
     var html_b = read_bytes(html_p)
     var html_s = String(unsafe_from_utf8=html_b)
     assert_true(
-        html_s.find("<video id='reel-video'") >= 0 and html_s.find("src='flint_v19g_reel_test.mp4'") >= 0,
+        html_s.find("<video id='reel-video'").or_else(-1) >= 0 and html_s.find("src='flint_v19g_reel_test.mp4'").or_else(-1) >= 0,
         "#105: render_product_reel must emit <video id='reel-video'> scrubber referencing MP4",
     )
     var cli_b = read_bytes("tools/reel_tool.mojo")
     var cli_s = String(unsafe_from_utf8=cli_b)
     assert_true(
-        cli_s.find('"--mp4"') >= 0 and cli_s.find('"--qp"') >= 0 and cli_s.find('"--no-audio"') >= 0,
+        cli_s.find('"--mp4"').or_else(-1) >= 0 and cli_s.find('"--qp"').or_else(-1) >= 0 and cli_s.find('"--no-audio"').or_else(-1) >= 0,
         "#105: tools/reel_tool.mojo must expose --mp4, --qp, and --no-audio CLI flags",
     )
     _ = remove_file(mp4_p)

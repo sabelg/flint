@@ -968,9 +968,9 @@ def _nav_simplify_contour(
 
     var err2 = max_err_cells * max_err_cells
     var i = 0
-    var guard = 0
-    while i < len(simp) and guard < n * 4 + 16:
-        guard += 1
+    var iteration_guard = 0
+    while i < len(simp) and iteration_guard < n * 4 + 16:
+        iteration_guard += 1
         var ii = (i + 1) % len(simp)
         var a = simp[i]
         var b = simp[ii]
@@ -1012,9 +1012,9 @@ def _nav_simplify_contour(
     if max_edge_cells > Float32(0.0):
         var me2 = max_edge_cells * max_edge_cells
         i = 0
-        guard = 0
-        while i < len(simp) and guard < n * 4 + 16:
-            guard += 1
+        iteration_guard = 0
+        while i < len(simp) and iteration_guard < n * 4 + 16:
+            iteration_guard += 1
             var ii = (i + 1) % len(simp)
             var a = simp[i]
             var b = simp[ii]
@@ -1056,9 +1056,9 @@ def _nav_triangulate(px: List[Int], pz: List[Int]) -> List[Int]:
     var idx = List[Int](capacity=n)
     for i in range(n):
         idx.append(i)
-    var guard = 0
-    while len(idx) > 3 and guard < n * n + 8:
-        guard += 1
+    var iteration_guard = 0
+    while len(idx) > 3 and iteration_guard < n * n + 8:
+        iteration_guard += 1
         var m = len(idx)
         # Drop vertices that became collinear after earlier ear removals
         var removed = False
@@ -1165,9 +1165,9 @@ def _nav_merge_polys(px: List[Int], pz: List[Int], tris: List[Int], nvp: Int) ->
         polys.append(p^)
     if nvp <= 3:
         return polys^
-    var guard = 0
-    while len(polys) > 1 and guard < nt + 4:
-        guard += 1
+    var iteration_guard = 0
+    while len(polys) > 1 and iteration_guard < nt + 4:
+        iteration_guard += 1
         var best_v = 0
         var bi = -1
         var bj = -1
@@ -2274,11 +2274,11 @@ struct NavMesh(Copyable, Movable):
                 # 2. Walk the region outline (Recast `walkContour`, region kept on the right / CW)
                 var cur = start
                 var dir = sdir
-                var guard = 0
+                var iteration_guard = 0
                 var max_guard = reg_count[ri] * 8 + 16
                 var closed_loop = False
-                while guard < max_guard:
-                    guard += 1
+                while iteration_guard < max_guard:
+                    iteration_guard += 1
                     var code = self._contour_code(cur, dir, reg, x0, x1, z0, z1)
                     if code != _NAV_EDGE_SAME:
                         var cpx = Int(self.chf.spans[cur].x)
@@ -3310,9 +3310,9 @@ struct NavMesh(Copyable, Movable):
             return False
 
         var t_cur = eps_step
-        var guard = 0
-        while guard < 512:
-            guard += 1
+        var iteration_guard = 0
+        while iteration_guard < 512:
+            iteration_guard += 1
             if self.polys[cur_poly].contains_xz(b, Float32(1.5e-3)):
                 var yb = self.polys[cur_poly].sample_y(b.x, b.z)
                 return abs(yb - b.y) <= max_climb
@@ -3432,11 +3432,11 @@ struct NavMesh(Copyable, Movable):
 
         var n_portals = len(lefts)
         var i = 1
-        var guard = 0
+        var iteration_guard = 0
         var max_iters = n_portals * n_portals + 32
 
-        while i < n_portals and guard < max_iters:
-            guard += 1
+        while i < n_portals and iteration_guard < max_iters:
+            iteration_guard += 1
             var nl = lefts[i]
             var nr = rights[i]
 
@@ -3696,9 +3696,9 @@ struct NavMesh(Copyable, Movable):
         var rev_corridor = List[Int]()
         var rev_links = List[Int]()
         var cur = goal_poly
-        var guard = 0
-        while cur >= 0 and guard <= len(self.polys):
-            guard += 1
+        var iteration_guard = 0
+        while cur >= 0 and iteration_guard <= len(self.polys):
+            iteration_guard += 1
             var c_opt = q.poly_to_node.get(cur)
             if not c_opt:
                 break

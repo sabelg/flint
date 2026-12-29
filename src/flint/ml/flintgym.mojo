@@ -1359,7 +1359,7 @@ struct GpuFeatherstoneBatchedWorld(Movable):
     var done: List[Float32]
     var step_cnt: List[Float32]
     var aba_scratch: List[Float32]
-    var gpu_ctx: Optional[DeviceContext]
+    var gpu_ctx: Optional[DeviceContext[]]
     var gpu_stream: Int
     var gpu_ctx_creations: Int
     var gpu_ready: Bool
@@ -1577,7 +1577,7 @@ struct GpuFeatherstoneBatchedWorld(Movable):
                 added += 1
         return added
 
-    def attach_gpu_context(mut self, ctx: DeviceContext):
+    def attach_gpu_context(mut self, ctx: DeviceContext[]):
         self.gpu_ctx = ctx
         self.gpu_stream = max_stream_handle(ctx)
         self.gpu_ready = False
@@ -1651,7 +1651,7 @@ struct GpuFeatherstoneBatchedWorld(Movable):
         if self.gpu_ready:
             return
         ref ctx = self.gpu_ctx.value()
-        def _up(c: DeviceContext, src: List[Float32]) raises -> DeviceBuffer[DType.float32]:
+        def _up(c: DeviceContext[], src: List[Float32]) raises -> DeviceBuffer[DType.float32]:
             var db = c.enqueue_create_buffer[DType.float32](max(1, len(src)))
             if len(src) > 0:
                 with db.map_to_host() as hb:
@@ -1843,7 +1843,7 @@ struct BatchedRigidWorld(Movable):
         self.d_act = None
         self.reset_all()
 
-    def attach_gpu_context(mut self, ctx: DeviceContext):
+    def attach_gpu_context(mut self, ctx: DeviceContext[]):
         self._fs.attach_gpu_context(ctx)
         self.gpu_stream = self._fs.gpu_stream
         self.d_act = None
@@ -2071,10 +2071,10 @@ struct _Mlp3(Copyable, Movable):
         var idim = self.in_dim
         var hdim = self.hid_dim
         var odim = self.out_dim
-        var w0_p = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(self.w0.unsafe_ptr()))
-        var w1_p = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(self.w1.unsafe_ptr()))
-        var w2_p = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(self.w2.unsafe_ptr()))
-        var x_base = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=x_batch_addr)
+        var w0_p = Pointer[Float32, ImmAnyOrigin](unsafe_from_address=Int(self.w0.unsafe_ptr()))
+        var w1_p = Pointer[Float32, ImmAnyOrigin](unsafe_from_address=Int(self.w1.unsafe_ptr()))
+        var w2_p = Pointer[Float32, ImmAnyOrigin](unsafe_from_address=Int(self.w2.unsafe_ptr()))
+        var x_base = Pointer[Float32, ImmAnyOrigin](unsafe_from_address=x_batch_addr)
         var h0_base = Pointer[Float32, MutAnyOrigin](unsafe_from_address=h0_batch_addr)
         var h1_base = Pointer[Float32, MutAnyOrigin](unsafe_from_address=h1_batch_addr)
         var out_base = Pointer[Float32, MutAnyOrigin](unsafe_from_address=out_batch_addr)
@@ -2144,12 +2144,12 @@ struct _Mlp3(Copyable, Movable):
         var off_w2 = off_b1 + len(self.b1)
         var off_b2 = off_w2 + len(self.w2)
 
-        var w1_p = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(self.w1.unsafe_ptr()))
-        var w2_p = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(self.w2.unsafe_ptr()))
-        var x_base = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=x_batch_addr)
-        var h0_base = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=h0_batch_addr)
-        var h1_base = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=h1_batch_addr)
-        var dout_base = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=d_out_batch_addr)
+        var w1_p = Pointer[Float32, ImmAnyOrigin](unsafe_from_address=Int(self.w1.unsafe_ptr()))
+        var w2_p = Pointer[Float32, ImmAnyOrigin](unsafe_from_address=Int(self.w2.unsafe_ptr()))
+        var x_base = Pointer[Float32, ImmAnyOrigin](unsafe_from_address=x_batch_addr)
+        var h0_base = Pointer[Float32, ImmAnyOrigin](unsafe_from_address=h0_batch_addr)
+        var h1_base = Pointer[Float32, ImmAnyOrigin](unsafe_from_address=h1_batch_addr)
+        var dout_base = Pointer[Float32, ImmAnyOrigin](unsafe_from_address=d_out_batch_addr)
         var g_p = Pointer[Float32, MutAnyOrigin](unsafe_from_address=g_all_addr)
         var dh1 = Pointer[Float32, MutAnyOrigin](unsafe_from_address=d_h1_addr)
         var dh0 = Pointer[Float32, MutAnyOrigin](unsafe_from_address=d_h0_addr)
@@ -2800,7 +2800,7 @@ struct NeuralPolicyComponent(SerializableComponent):
 
 
 def _policy_bin_write(comp_addr: Int, writer_addr: Int):
-    ref comp = Pointer[NeuralPolicyComponent, ImmutAnyOrigin](unsafe_from_address=comp_addr)[unsafe_offset=0]
+    ref comp = Pointer[NeuralPolicyComponent, ImmAnyOrigin](unsafe_from_address=comp_addr)[unsafe_offset=0]
     ref out = Pointer[BlobWriter, MutAnyOrigin](unsafe_from_address=writer_addr)[unsafe_offset=0]
     out.begin(NeuralPolicyComponent.SCHEMA_FOURCC, NeuralPolicyComponent.SCHEMA_VERSION)
     comp.write_bin(out)
@@ -2814,7 +2814,7 @@ def _policy_bin_read(comp_addr: Int, reader_addr: Int) -> Bool:
         var val = NeuralPolicyComponent.read_bin(reader, ver)
         reader.leave()
         var dst = Pointer[NeuralPolicyComponent, MutAnyOrigin](unsafe_from_address=comp_addr)
-        __get_address_as_uninit_lvalue(dst._mlir_value) = val^
+        dst.unsafe_write(val^)
         return True
     except:
         return False
@@ -3819,7 +3819,7 @@ struct BatchedArticulatedWorld(Movable):
         self.d_obs = None
         self.reset_all()
 
-    def attach_gpu_context(mut self, ctx: DeviceContext):
+    def attach_gpu_context(mut self, ctx: DeviceContext[]):
         self._fs.attach_gpu_context(ctx)
         self.gpu_stream = self._fs.gpu_stream
         self.gpu_ready = False
@@ -3881,7 +3881,7 @@ struct BatchedArticulatedWorld(Movable):
         if self.gpu_ready:
             return
         ref ctx = self._fs.gpu_ctx.value()
-        def _up(c: DeviceContext, src: List[Float32]) raises -> DeviceBuffer[DType.float32]:
+        def _up(c: DeviceContext[], src: List[Float32]) raises -> DeviceBuffer[DType.float32]:
             var db = c.enqueue_create_buffer[DType.float32](len(src))
             with db.map_to_host() as hb:
                 _ = external_call["memcpy", Int](Int(hb.unsafe_ptr()), Int(src.unsafe_ptr()), len(src) * 4)
@@ -4274,20 +4274,20 @@ struct _GpuMlp3(Movable):
     var d_mw2: DeviceBuffer[DType.float32]; var d_vw2: DeviceBuffer[DType.float32]
     var d_mb2: DeviceBuffer[DType.float32]; var d_vb2: DeviceBuffer[DType.float32]
 
-    def __init__(out self, ctx: DeviceContext, in_dim: Int, hid_dim: Int, out_dim: Int, seed: UInt32) raises:
+    def __init__(out self, ctx: DeviceContext[], in_dim: Int, hid_dim: Int, out_dim: Int, seed: UInt32) raises:
         self.in_dim = in_dim
         self.hid_dim = hid_dim
         self.out_dim = out_dim
         self.adam_step = 0
         var cpu = _Mlp3(in_dim, hid_dim, out_dim, seed)
 
-        def _up(c: DeviceContext, src: List[Float32]) raises -> DeviceBuffer[DType.float32]:
+        def _up(c: DeviceContext[], src: List[Float32]) raises -> DeviceBuffer[DType.float32]:
             var db = c.enqueue_create_buffer[DType.float32](len(src))
             with db.map_to_host() as hb:
                 _ = external_call["memcpy", Int](Int(hb.unsafe_ptr()), Int(src.unsafe_ptr()), len(src) * 4)
             return db^
 
-        def _zeros(c: DeviceContext, n: Int) raises -> DeviceBuffer[DType.float32]:
+        def _zeros(c: DeviceContext[], n: Int) raises -> DeviceBuffer[DType.float32]:
             var db = c.enqueue_create_buffer[DType.float32](n)
             with db.map_to_host() as hb:
                 for i in range(n):
@@ -4307,14 +4307,14 @@ struct _GpuMlp3(Movable):
         self.d_mw2 = _zeros(ctx, len(cpu.w2)); self.d_vw2 = _zeros(ctx, len(cpu.w2))
         self.d_mb2 = _zeros(ctx, len(cpu.b2)); self.d_vb2 = _zeros(ctx, len(cpu.b2))
 
-    def forward_tc_gpu(self, ctx: DeviceContext, x: FP, h0: FP, h1: FP, y_out: FP, batch: Int) raises:
+    def forward_tc_gpu(self, ctx: DeviceContext[], x: FP, h0: FP, h1: FP, y_out: FP, batch: Int) raises:
         launch_tc_matmul_dev[True](ctx, x, _dptr(self.d_w0), h0, _dptr(self.d_b0), True, batch, self.in_dim, self.hid_dim, TC_ACT_TANH)
         launch_tc_matmul_dev[True](ctx, h0, _dptr(self.d_w1), h1, _dptr(self.d_b1), True, batch, self.hid_dim, self.hid_dim, TC_ACT_TANH)
         launch_tc_matmul_dev[True](ctx, h1, _dptr(self.d_w2), y_out, _dptr(self.d_b2), True, batch, self.hid_dim, self.out_dim, TC_ACT_NONE)
 
     def backward_and_adam_tc_gpu(
         mut self,
-        ctx: DeviceContext,
+        ctx: DeviceContext[],
         x: FP,
         h0: FP,
         h1: FP,
@@ -4354,7 +4354,7 @@ struct _GpuMlp3(Movable):
         var ib1 = Float32(1.0) / max(Float32(1.0e-6), Float32(1.0) - b1p)
         var ib2 = Float32(1.0) / max(Float32(1.0e-6), Float32(1.0) - b2p)
 
-        def _adam(c: DeviceContext, w: FP, g: FP, m: FP, v: FP, sz: Int, l: Float32, i1: Float32, i2: Float32, wdec: Float32) raises:
+        def _adam(c: DeviceContext[], w: FP, g: FP, m: FP, v: FP, sz: Int, l: Float32, i1: Float32, i2: Float32, wdec: Float32) raises:
             c.enqueue_function[_gym_v2_adam_gpu_kernel](
                 w, g, m, v, Int32(sz), l, i1, i2, wdec, grid_dim=(sz + 127) // 128, block_dim=128,
             )
@@ -4369,7 +4369,7 @@ struct _GpuMlp3(Movable):
 
 struct GpuPpoAmpTrainer(Movable):
     """FlintGym v2: 100% GPU-Resident Tensor-Core PPO + AMP Trainer (zero host round-trips during training!)."""
-    var ctx: DeviceContext
+    var ctx: DeviceContext[]
     var num_envs: Int
     var horizon: Int
     var obs_dim: Int
@@ -4430,7 +4430,7 @@ struct GpuPpoAmpTrainer(Movable):
 
     def __init__(
         out self,
-        ctx: DeviceContext,
+        ctx: DeviceContext[],
         num_envs: Int = 4096,
         horizon: Int = 8,
         obs_dim: Int = GYM_V2_OBS_DIM,
@@ -5252,7 +5252,7 @@ struct _VecMultiStepCtx[M: MultiAgentEnv](Copyable, Movable):
 
 
 def _vec_multi_step_worker[M: MultiAgentEnv](ctx_addr: Int, i: Int):
-    ref ctx = Pointer[_VecMultiStepCtx[M], origin=ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    ref ctx = Pointer[_VecMultiStepCtx[M], origin=ImmAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
     ref envs = Pointer[List[M], origin=MutAnyOrigin](unsafe_from_address=ctx.envs_addr)[unsafe_offset=0]
     ref out = Pointer[List[MultiAgentStepResult], origin=MutAnyOrigin](unsafe_from_address=ctx.out_addr)[unsafe_offset=0]
     ref final_obs = Pointer[List[List[List[Float32]]], origin=MutAnyOrigin](unsafe_from_address=ctx.final_obs_addr)[unsafe_offset=0]
@@ -5260,21 +5260,21 @@ def _vec_multi_step_worker[M: MultiAgentEnv](ctx_addr: Int, i: Int):
 
     var res: MultiAgentStepResult
     if ctx.mode == 0:
-        ref iacts = Pointer[List[Int], origin=ImmutAnyOrigin](unsafe_from_address=ctx.int_acts_addr)[unsafe_offset=0]
+        ref iacts = Pointer[List[Int], origin=ImmAnyOrigin](unsafe_from_address=ctx.int_acts_addr)[unsafe_offset=0]
         var a_vec = List[Int](capacity=ctx.n_agents)
         var base = i * ctx.n_agents
         for a in range(ctx.n_agents):
             a_vec.append(iacts[base + a] if (base + a) < len(iacts) else 0)
         res = envs[i].step_joint(a_vec)
     elif ctx.mode == 1:
-        ref iacts = Pointer[List[Int], origin=ImmutAnyOrigin](unsafe_from_address=ctx.int_acts_addr)[unsafe_offset=0]
-        ref aids = Pointer[List[Int], origin=ImmutAnyOrigin](unsafe_from_address=ctx.agent_ids_addr)[unsafe_offset=0]
+        ref iacts = Pointer[List[Int], origin=ImmAnyOrigin](unsafe_from_address=ctx.int_acts_addr)[unsafe_offset=0]
+        ref aids = Pointer[List[Int], origin=ImmAnyOrigin](unsafe_from_address=ctx.agent_ids_addr)[unsafe_offset=0]
         var ag = aids[i] if i < len(aids) else 0
         var act = iacts[i] if i < len(iacts) else 0
         res = envs[i].step_aec(ag, act)
     elif ctx.mode == 2:
-        ref aids = Pointer[List[Int], origin=ImmutAnyOrigin](unsafe_from_address=ctx.agent_ids_addr)[unsafe_offset=0]
-        ref cacts = Pointer[List[Float32], origin=ImmutAnyOrigin](unsafe_from_address=ctx.cont_acts_addr)[unsafe_offset=0]
+        ref aids = Pointer[List[Int], origin=ImmAnyOrigin](unsafe_from_address=ctx.agent_ids_addr)[unsafe_offset=0]
+        ref cacts = Pointer[List[Float32], origin=ImmAnyOrigin](unsafe_from_address=ctx.cont_acts_addr)[unsafe_offset=0]
         var ag = aids[i] if i < len(aids) else 0
         var cdim = max(1, ctx.cont_dim)
         var c_vec = List[Float32](capacity=cdim)
@@ -5284,8 +5284,8 @@ def _vec_multi_step_worker[M: MultiAgentEnv](ctx_addr: Int, i: Int):
         res = envs[i].step_continuous(ag, c_vec)
     else:
         # Mode 3: Simultaneous joint hybrid (discrete + continuous) stepping across all agents
-        ref iacts = Pointer[List[Int], origin=ImmutAnyOrigin](unsafe_from_address=ctx.int_acts_addr)[unsafe_offset=0]
-        ref cacts = Pointer[List[Float32], origin=ImmutAnyOrigin](unsafe_from_address=ctx.cont_acts_addr)[unsafe_offset=0]
+        ref iacts = Pointer[List[Int], origin=ImmAnyOrigin](unsafe_from_address=ctx.int_acts_addr)[unsafe_offset=0]
+        ref cacts = Pointer[List[Float32], origin=ImmAnyOrigin](unsafe_from_address=ctx.cont_acts_addr)[unsafe_offset=0]
         var cdim = max(1, ctx.cont_dim)
         var d_vec = List[Int](capacity=ctx.n_agents)
         var c_vecs = List[List[Float32]](capacity=ctx.n_agents)
@@ -5500,15 +5500,15 @@ struct _BatchedPpoFwdCtx(Copyable, Movable):
 
 def _batched_ppo_fwd_worker(ctx_addr: Int, chunk_id: Int):
     """`JobPool` worker running batched `[m0..m1, dim]` actor + critic forward passes (`#088`)."""
-    ref ctx = Pointer[_BatchedPpoFwdCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    ref ctx = Pointer[_BatchedPpoFwdCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
     if chunk_id < 0 or chunk_id >= ctx.n_chunks:
         return
     var m0 = (chunk_id * ctx.mb_len) // ctx.n_chunks
     var m1 = ((chunk_id + 1) * ctx.mb_len) // ctx.n_chunks
     if m0 >= m1:
         return
-    ref actor = Pointer[_Mlp3, ImmutAnyOrigin](unsafe_from_address=ctx.actor_addr)[unsafe_offset=0]
-    ref critic = Pointer[_Mlp3, ImmutAnyOrigin](unsafe_from_address=ctx.critic_addr)[unsafe_offset=0]
+    ref actor = Pointer[_Mlp3, ImmAnyOrigin](unsafe_from_address=ctx.actor_addr)[unsafe_offset=0]
+    ref critic = Pointer[_Mlp3, ImmAnyOrigin](unsafe_from_address=ctx.critic_addr)[unsafe_offset=0]
     actor.forward_batch_range(ctx.mb_obs_addr, ctx.mb_h0_a_addr, ctx.mb_h1_a_addr, ctx.mb_out_a_addr, m0, m1)
     critic.forward_batch_range(ctx.mb_obs_addr, ctx.mb_h0_c_addr, ctx.mb_h1_c_addr, ctx.mb_val_c_addr, m0, m1)
 
@@ -5549,7 +5549,7 @@ def _zero_slice_simd8(base_addr: Int, count: Int):
 
 def _accum_grad_simd8(mut dst: List[Float32], src: List[Float32], src_off: Int, count: Int):
     var dp = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(dst.unsafe_ptr()))
-    var sp = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(src.unsafe_ptr())).unsafe_offset(src_off)
+    var sp = Pointer[Float32, ImmAnyOrigin](unsafe_from_address=Int(src.unsafe_ptr())).unsafe_offset(src_off)
     var i = 0
     while i + 8 <= count:
         var v = dp.unsafe_offset(i).unsafe_load[width=8, alignment=1]() + sp.unsafe_offset(i).unsafe_load[width=8, alignment=1]()
@@ -5570,7 +5570,7 @@ def _gather_obs_batch(
     mut mb_obs: List[Float32],
 ):
     """Gathers shuffled minibatch observations into contiguous `[mb_len, obs_dim]` layout (`#088`)."""
-    var sp_base = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(obs_buf.unsafe_ptr()))
+    var sp_base = Pointer[Float32, ImmAnyOrigin](unsafe_from_address=Int(obs_buf.unsafe_ptr()))
     var dp_base = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(mb_obs.unsafe_ptr()))
     for m in range(mb_len):
         var idx = perm[mb_start + m]
@@ -5591,7 +5591,7 @@ def _gather_obs_batch(
 def _batched_ppo_bwd_worker(ctx_addr: Int, chunk_id: Int):
     """`JobPool` worker accumulating batched `[m0..m1, dim]` actor + critic gradients into
     per-chunk buffers for exact deterministic ordered reduction (`#088`)."""
-    ref ctx = Pointer[_BatchedPpoBwdCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    ref ctx = Pointer[_BatchedPpoBwdCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
     if chunk_id < 0 or chunk_id >= ctx.n_chunks:
         return
     var ga_addr = ctx.chunk_ga_addr + chunk_id * ctx.actor_params * 4
@@ -5604,8 +5604,8 @@ def _batched_ppo_bwd_worker(ctx_addr: Int, chunk_id: Int):
         return
     var dh1_addr = ctx.chunk_dh1_addr + chunk_id * ctx.hid_dim * 4
     var dh0_addr = ctx.chunk_dh0_addr + chunk_id * ctx.hid_dim * 4
-    ref actor = Pointer[_Mlp3, ImmutAnyOrigin](unsafe_from_address=ctx.actor_addr)[unsafe_offset=0]
-    ref critic = Pointer[_Mlp3, ImmutAnyOrigin](unsafe_from_address=ctx.critic_addr)[unsafe_offset=0]
+    ref actor = Pointer[_Mlp3, ImmAnyOrigin](unsafe_from_address=ctx.actor_addr)[unsafe_offset=0]
+    ref critic = Pointer[_Mlp3, ImmAnyOrigin](unsafe_from_address=ctx.critic_addr)[unsafe_offset=0]
     actor.backward_batch_range(
         ctx.mb_obs_addr, ctx.mb_h0_a_addr, ctx.mb_h1_a_addr, ctx.mb_dout_a_addr,
         ga_addr, dh1_addr, dh0_addr, m0, m1,

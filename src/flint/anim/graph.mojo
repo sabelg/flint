@@ -663,12 +663,12 @@ struct AnimGraphDef(Copyable, Movable):
     def resolve_entry_state(self, state_idx: Int) -> Int:
         """Descends composite HSM parent states to their `initial_substate` leaf."""
         var cur = state_idx
-        var guard = 0
-        while cur >= 0 and cur < len(self.states) and guard < 16:
+        var iteration_guard = 0
+        while cur >= 0 and cur < len(self.states) and iteration_guard < 16:
             ref st = self.states[cur]
             if st.is_composite and st.initial_substate >= 0 and st.initial_substate < len(self.states):
                 cur = st.initial_substate
-                guard += 1
+                iteration_guard += 1
             else:
                 break
         return cur

@@ -796,7 +796,8 @@ struct Moonshine(Movable):
         var ekey = self._key("model.decoder.embed_tokens.weight")
         var ew = self.gpu.value().mm.weight(ekey * 2, self._w("model.decoder.embed_tokens.weight"), c.vocab, D, False)
         self.gpu.value().embed(self.gpu.value().mm.wptr(ew), px, token, D)
-        var invf = self.gpu.value().mm.wptr(self.gpu.value().mm.weights[self._key("#rope_inv_freq") * 2])
+        var rope_key = self._key("#rope_inv_freq")
+        var invf = self.gpu.value().mm.wptr(self.gpu.value().mm.weights[rope_key * 2])
         var scale = Float32(1.0 / sqrt(Float64(hd)))
         for l in range(c.dec_layers):
             var pre = "model.decoder.layers." + String(l)

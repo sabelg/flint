@@ -43,7 +43,7 @@ def _positive_integer(text: String, option: String) -> Int:
     var value = 0
     for byte in text.as_bytes():
         var digit = Int(byte) - 48
-        if digit < 0 or digit > 9 or value > (Int.MAX - digit) // 10:
+        if digit < 0 or digit > 9 or value > (Int.max - digit) // 10:
             value = 0
             break
         value = value * 10 + digit

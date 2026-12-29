@@ -486,7 +486,7 @@ def _guest_source(storage_mode: Int, load_code: Int, step_tag: Int) -> String:
     s += "    return FLINT_PLUGIN_API_VERSION\n\n"
     s += "@export(\"flint_plugin_on_load\")\n"
     s += "def flint_plugin_on_load(api_ptr: Int, world_ptr: Int, res_ptr: Int, _is_reload: Int32) abi(\"C\") -> Int32:\n"
-    s += "    var api = Pointer[FlintPluginApiV2, ImmutAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]\n"
+    s += "    var api = Pointer[FlintPluginApiV2, ImmAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]\n"
     s += "    if not api.is_valid():\n"
     s += "        return -2\n"
     s += "    var rptr = api.get_resource_ptr(res_ptr, UInt64(0x6A95107000000001))\n"
@@ -513,7 +513,7 @@ def _guest_source(storage_mode: Int, load_code: Int, step_tag: Int) -> String:
     s += "    return Int32(" + String(step_tag) + ")\n\n"
     s += "@export(\"flint_plugin_on_unload\")\n"
     s += "def flint_plugin_on_unload(api_ptr: Int, _world_ptr: Int, res_ptr: Int, _is_reload: Int32) abi(\"C\") -> None:\n"
-    s += "    var api = Pointer[FlintPluginApiV2, ImmutAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]\n"
+    s += "    var api = Pointer[FlintPluginApiV2, ImmAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]\n"
     s += "    var rptr = api.get_resource_ptr(res_ptr, UInt64(0x6A95107000000001))\n"
     s += "    if rptr != 0:\n"
     s += "        Pointer[Int64, MutAnyOrigin](unsafe_from_address=rptr)[unsafe_offset=1] += 1\n"
@@ -575,8 +575,8 @@ def test_hot_reload_rollback() raises -> Bool:
     # on_load error -> previous plugin restored (unloaded for reload, then reloaded).
     assert_true(not host.load_or_reload(base + "-fail.so", world, res))
     assert_true(host.is_loaded(), "previous plugin must stay loaded")
-    assert_true(host.last_error.find("rolled back") >= 0, host.last_error)
-    assert_true(host.last_error.find("error code 5") >= 0, host.last_error)
+    assert_true(host.last_error.find("rolled back").or_else(-1) >= 0, host.last_error)
+    assert_true(host.last_error.find("error code 5").or_else(-1) >= 0, host.last_error)
     assert_equal(Int(host.step(world, res, Float32(0.0))), 11)
     assert_equal(host.active_temp_path, good_temp)
     assert_equal(host.rollback_count, 1)
@@ -587,14 +587,14 @@ def test_hot_reload_rollback() raises -> Bool:
     assert_equal(world.get[GapTag](actor).v, Int32(37))
     assert_equal(world.get[GapSparse](actor).v, Int32(11))
     assert_equal(res.byte_size_of(99), 8)
-    assert_equal(Pointer[UInt64, ImmutAnyOrigin](unsafe_from_address=res.get_raw_ptr(99))[unsafe_offset=0], actor_bits)
+    assert_equal(Pointer[UInt64, ImmAnyOrigin](unsafe_from_address=res.get_raw_ptr(99))[unsafe_offset=0], actor_bits)
     assert_equal(res.find_index(101), -1)
     assert_equal(res.get_ptr[PodSchemaRegistryResource]().value()[unsafe_offset=0].find_schema("RejectedExtra"), -1)
 
     # Switching a live POD from table to sparse storage must roll back even if on_load succeeds.
     assert_true(not host.load_or_reload(base + "-refuse.so", world, res))
     assert_true(host.is_loaded())
-    assert_true(host.last_error.find("changed storage mode") >= 0, host.last_error)
+    assert_true(host.last_error.find("changed storage mode").or_else(-1) >= 0, host.last_error)
     assert_equal(Int(host.step(world, res, Float32(0.0))), 11)
     assert_equal(host.rollback_count, 2)
     assert_equal(world.get[GapTag](actor).v, Int32(37))
@@ -611,7 +611,7 @@ def test_hot_reload_rollback() raises -> Bool:
     var fresh = HotReloadHost(base + "-stage2")
     assert_true(not fresh.load_or_reload(base + "-fail.so", world, res))
     assert_true(not fresh.is_loaded())
-    assert_true(fresh.last_error.find("error code 5") >= 0, fresh.last_error)
+    assert_true(fresh.last_error.find("error code 5").or_else(-1) >= 0, fresh.last_error)
 
     for i in range(len(names)):
         _ = remove_file(base + "-" + names[i] + ".mojo")

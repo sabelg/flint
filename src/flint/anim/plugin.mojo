@@ -150,7 +150,7 @@ def _quat_yaw_deg(q: Quat) -> Float32:
 
 
 def _anim_bin_write[C: SerializableComponent](comp_addr: Int, writer_addr: Int):
-    ref comp = Pointer[C, ImmutAnyOrigin](unsafe_from_address=comp_addr)[unsafe_offset=0]
+    ref comp = Pointer[C, ImmAnyOrigin](unsafe_from_address=comp_addr)[unsafe_offset=0]
     ref out = Pointer[BlobWriter, MutAnyOrigin](unsafe_from_address=writer_addr)[unsafe_offset=0]
     out.begin(C.SCHEMA_FOURCC, C.SCHEMA_VERSION)
     comp.write_bin(out)
@@ -164,7 +164,7 @@ def _anim_bin_read[C: SerializableComponent](comp_addr: Int, reader_addr: Int) -
         var val = C.read_bin(reader, ver)
         reader.leave()
         var dst = Pointer[C, MutAnyOrigin](unsafe_from_address=comp_addr)
-        __get_address_as_uninit_lvalue(dst._mlir_value) = val^
+        dst.unsafe_write(val^)
         return True
     except:
         return False
@@ -172,7 +172,7 @@ def _anim_bin_read[C: SerializableComponent](comp_addr: Int, reader_addr: Int) -
 
 def _register_non_trivial_anim[C: SerializableComponent](mut world: World):
     var tid = world.register_component[C]()
-    comptime is_triv = C.__copy_ctor_is_trivial and C.__move_ctor_is_trivial and C.__del__is_trivial
+    comptime is_triv = C.__unsafe_is_trivially_copyable and C.__unsafe_is_trivially_movable and C.__unsafe_is_trivially_deinitable
     if not is_triv and tid >= 0 and not world.components[tid].has_custom_bin:
         world.set_component_binary_hooks(
             tid, _anim_bin_write[C], _anim_bin_read[C]
@@ -1162,8 +1162,8 @@ struct BoneSocketComponent(SerializableComponent):
 def _bone_socket_write_bin_slots(
     world_addr: Int, entity: Entity, ent_to_slot_addr: Int, writer_addr: Int
 ) -> Bool:
-    ref world = Pointer[World, ImmutAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
-    ref ent_to_slot = Pointer[List[Int], ImmutAnyOrigin](unsafe_from_address=ent_to_slot_addr)[unsafe_offset=0]
+    ref world = Pointer[World, ImmAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
+    ref ent_to_slot = Pointer[List[Int], ImmAnyOrigin](unsafe_from_address=ent_to_slot_addr)[unsafe_offset=0]
     ref out = Pointer[BlobWriter, MutAnyOrigin](unsafe_from_address=writer_addr)[unsafe_offset=0]
     var ptr_opt = world.get_ptr[BoneSocketComponent](entity)
     if not ptr_opt:
@@ -1182,8 +1182,8 @@ def _bone_socket_write_bin_slots(
 def _bone_socket_write_json_slots(
     world_addr: Int, entity: Entity, ent_to_slot_addr: Int, str_out_addr: Int
 ) -> Bool:
-    ref world = Pointer[World, ImmutAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
-    ref ent_to_slot = Pointer[List[Int], ImmutAnyOrigin](unsafe_from_address=ent_to_slot_addr)[unsafe_offset=0]
+    ref world = Pointer[World, ImmAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
+    ref ent_to_slot = Pointer[List[Int], ImmAnyOrigin](unsafe_from_address=ent_to_slot_addr)[unsafe_offset=0]
     ref s_out = Pointer[String, MutAnyOrigin](unsafe_from_address=str_out_addr)[unsafe_offset=0]
     var ptr_opt = world.get_ptr[BoneSocketComponent](entity)
     if not ptr_opt:
@@ -1198,7 +1198,7 @@ def _bone_socket_write_json_slots(
 
 def _bone_socket_resolve_slots(world_addr: Int, entity: Entity, spawned_addr: Int):
     ref world = Pointer[World, MutAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
-    ref spawned = Pointer[List[Entity], ImmutAnyOrigin](unsafe_from_address=spawned_addr)[unsafe_offset=0]
+    ref spawned = Pointer[List[Entity], ImmAnyOrigin](unsafe_from_address=spawned_addr)[unsafe_offset=0]
     var bs_opt = world.get_ptr_mut[BoneSocketComponent](entity)
     if not bs_opt:
         return
@@ -2848,7 +2848,7 @@ def _sys_anim_update(
         sk_ptr: Pointer[SkeletonComponent, MutAnyOrigin],
         ac_ptr: Pointer[AnimatorComponent, MutAnyOrigin],
         kcc_addr_in: Int,
-    ) capturing:
+    ) {ref, imm fixed_pass}:
         ref sk = sk_ptr[unsafe_offset=0]
         ref ac = ac_ptr[unsafe_offset=0]
         var fixed_root = False
@@ -2921,22 +2921,21 @@ def _sys_anim_update(
             sk_ptr: Pointer[SkeletonComponent, MutAnyOrigin],
             ac_ptr: Pointer[AnimatorComponent, MutAnyOrigin],
             kcc_ptr: Pointer[CharacterControllerComponent, MutAnyOrigin],
-        ) capturing:
+        ) {ref}:
             _gather_anim_entity(e, sk_ptr, ac_ptr, Int(kcc_ptr))
 
-        _ = world.for_each3[SkeletonComponent, AnimatorComponent, CharacterControllerComponent, _visit_fixed](
-            without_mask=mm_mask
+        _ = world.for_each3[SkeletonComponent, AnimatorComponent, CharacterControllerComponent](_visit_fixed, without_mask=mm_mask
         )
     else:
         def _visit_var(
             e: Entity,
             sk_ptr: Pointer[SkeletonComponent, MutAnyOrigin],
             ac_ptr: Pointer[AnimatorComponent, MutAnyOrigin],
-        ) capturing:
-            var kcc_opt = world_ptr[unsafe_offset=0].get_ptr_mut[CharacterControllerComponent](e)
+        ) {ref}:
+            var kcc_opt = world.get_ptr_mut[CharacterControllerComponent](e)
             _gather_anim_entity(e, sk_ptr, ac_ptr, Int(kcc_opt.value()) if kcc_opt else 0)
 
-        _ = world.for_each2[SkeletonComponent, AnimatorComponent, _visit_var](without_mask=mm_mask)
+        _ = world.for_each2[SkeletonComponent, AnimatorComponent](_visit_var, without_mask=mm_mask)
 
     # Phase 2 (parallel over JobPool when enough animated rigs are active, else inline serial).
     var n_work = len(work_items)
@@ -2983,7 +2982,7 @@ def _sys_anim_update(
         return
 
     # Skeleton-only entities (no AnimatorComponent)
-    def _visit_skel_only(_e: Entity, sk_ptr: Pointer[SkeletonComponent, MutAnyOrigin]) capturing:
+    def _visit_skel_only(_e: Entity, sk_ptr: Pointer[SkeletonComponent, MutAnyOrigin]) {ref}:
         ref sk = sk_ptr[unsafe_offset=0]
         var m_idx = cache.find_model(sk.model_id)
         if m_idx < 0:
@@ -2997,7 +2996,7 @@ def _sys_anim_update(
             sk.dirty_topology = False
         sk.skeleton.update_matrices(model)
 
-    _ = world.for_each1[SkeletonComponent, _visit_skel_only](without_mask=anim_mask)
+    _ = world.for_each1[SkeletonComponent](_visit_skel_only, without_mask=anim_mask)
 
 
 def _sys_anim_neural_motion(
@@ -3024,7 +3023,7 @@ def _sys_anim_neural_motion(
         e: Entity,
         sk_ptr: Pointer[SkeletonComponent, MutAnyOrigin],
         nm_ptr: Pointer[NeuralInbetweenComponent, MutAnyOrigin],
-    ) capturing:
+    ) {ref}:
         ref sk = sk_ptr[unsafe_offset=0]
         ref nm = nm_ptr[unsafe_offset=0]
         if not nm.enabled:
@@ -3040,7 +3039,7 @@ def _sys_anim_neural_motion(
         nm.resolve_joint_map(model, sk.model_id)
 
         var fallback_pose = Pose()
-        var ac_opt = world_ptr[unsafe_offset=0].get_ptr_mut[AnimatorComponent](e)
+        var ac_opt = world.get_ptr_mut[AnimatorComponent](e)
         if ac_opt and ac_opt.value()[unsafe_offset=0].animator.pose.count() == len(model.nodes):
             fallback_pose = ac_opt.value()[unsafe_offset=0].animator.pose.copy()
         else:
@@ -3063,7 +3062,7 @@ def _sys_anim_neural_motion(
                 var stance = nm.foot_stance_mask(contacts)
                 ac.foot_in_stance = stance^
 
-    _ = world.for_each2[SkeletonComponent, NeuralInbetweenComponent, _visit_nm]()
+    _ = world.for_each2[SkeletonComponent, NeuralInbetweenComponent](_visit_nm)
 
 
 def _sys_anim_foot_plant(
@@ -3091,7 +3090,7 @@ def _sys_anim_foot_plant(
         e: Entity,
         ac_ptr: Pointer[AnimatorComponent, MutAnyOrigin],
         sk_ptr: Pointer[SkeletonComponent, MutAnyOrigin],
-    ) capturing:
+    ) {ref}:
         ref ac = ac_ptr[unsafe_offset=0]
         if not ac.enable_foot_plant or len(ac.foot_plant.legs) == 0:
             return
@@ -3101,7 +3100,7 @@ def _sys_anim_foot_plant(
             return
         if sk.skeleton.node_count == 0:
             sk.skeleton.reset_to_rest(cache.models[m_idx])
-        ref w_ro = world_ptr[unsafe_offset=0]
+        ref w_ro = world
         var rag = w_ro.get_ptr[RagdollComponent](e)
         if rag and rag.value()[].state_machine.state != RAGDOLL_SM_ANIMATED:
             ac.foot_plant.reset()
@@ -3138,7 +3137,7 @@ def _sys_anim_foot_plant(
             ignore_body_id=ac.ignore_body_id,
         )
 
-    _ = world.for_each2[AnimatorComponent, SkeletonComponent, _visit_fp]()
+    _ = world.for_each2[AnimatorComponent, SkeletonComponent](_visit_fp)
 
 
 def _sys_anim_ragdoll_cleanup(
@@ -3209,7 +3208,8 @@ def _sys_anim_ragdoll_pd_fixed(
         e: Entity,
         rc_ptr: Pointer[RagdollComponent, MutAnyOrigin],
         sk_ptr: Pointer[SkeletonComponent, MutAnyOrigin],
-    ) capturing:
+    ) {ref}:
+        var sync_opt = resources.get_ptr_mut[AnimSyncStateResource]()
         ref rc = rc_ptr[unsafe_offset=0]
         if len(rc.state_machine.ragdoll.limbs) == 0:
             return
@@ -3225,7 +3225,7 @@ def _sys_anim_ragdoll_pd_fixed(
         if sync_opt and rc.state_machine.world_ragdoll_slot >= 0:
             sync_opt.value()[unsafe_offset=0].record_ragdoll(e, rc.state_machine.world_ragdoll_slot)
         if rc.state_machine.state == RAGDOLL_SM_ACTIVE_PD:
-            ref w_ro = world_ptr[unsafe_offset=0]
+            ref w_ro = world
             var anim_pose = Pose()
             var ac_opt = w_ro.get_ptr[AnimatorComponent](e)
             if ac_opt and ac_opt.value()[unsafe_offset=0].animator.pose.count() == len(model.nodes):
@@ -3258,14 +3258,15 @@ def _sys_anim_ragdoll_pd_fixed(
                 False,
             )
 
-    _ = world.for_each2[RagdollComponent, SkeletonComponent, _visit_rag_pd]()
+    _ = world.for_each2[RagdollComponent, SkeletonComponent](_visit_rag_pd)
 
     # 2. PhysicalAnimComponent pre-physics PD / world-target push (#050: single evaluation per frame!)
     def _visit_pa_pd(
         e: Entity,
         pac_ptr: Pointer[PhysicalAnimComponent, MutAnyOrigin],
         sk_ptr: Pointer[SkeletonComponent, MutAnyOrigin],
-    ) capturing:
+    ) {ref}:
+        var sync_opt = resources.get_ptr_mut[AnimSyncStateResource]()
         ref pac = pac_ptr[unsafe_offset=0]
         if not pac.enabled or pac.animator.limb_count() == 0:
             return
@@ -3273,7 +3274,7 @@ def _sys_anim_ragdoll_pd_fixed(
         if m_idx < 0:
             return
         ref model = cache.models[m_idx]
-        ref w_ro = world_ptr[unsafe_offset=0]
+        ref w_ro = world
         var anim_pose = Pose()
         var ac_opt = w_ro.get_ptr[AnimatorComponent](e)
         if ac_opt and ac_opt.value()[unsafe_offset=0].animator.pose.count() == len(model.nodes):
@@ -3287,7 +3288,7 @@ def _sys_anim_ragdoll_pd_fixed(
         if sync_opt and slot >= 0:
             sync_opt.value()[unsafe_offset=0].record_ragdoll(e, slot)
 
-    _ = world.for_each2[PhysicalAnimComponent, SkeletonComponent, _visit_pa_pd]()
+    _ = world.for_each2[PhysicalAnimComponent, SkeletonComponent](_visit_pa_pd)
 
 
 def _sys_anim_ragdoll(
@@ -3320,7 +3321,8 @@ def _sys_anim_ragdoll(
         e: Entity,
         rc_ptr: Pointer[RagdollComponent, MutAnyOrigin],
         sk_ptr: Pointer[SkeletonComponent, MutAnyOrigin],
-    ) capturing:
+    ) {ref}:
+        var sync_opt = resources.get_ptr_mut[AnimSyncStateResource]()
         ref rc = rc_ptr[unsafe_offset=0]
         ref sk = sk_ptr[unsafe_offset=0]
         if len(rc.state_machine.ragdoll.limbs) == 0:
@@ -3329,7 +3331,7 @@ def _sys_anim_ragdoll(
         if m_idx < 0:
             return
         ref model = cache.models[m_idx]
-        ref w_ro = world_ptr[unsafe_offset=0]
+        ref w_ro = world
 
         var anim_pose = Pose()
         var ac_opt = w_ro.get_ptr[AnimatorComponent](e)
@@ -3374,7 +3376,7 @@ def _sys_anim_ragdoll(
                 lt_opt.value()[unsafe_offset=0].translation = placement.position
                 lt_opt.value()[unsafe_offset=0].rotation = placement.world_yaw_quat()
 
-    _ = world.for_each2[RagdollComponent, SkeletonComponent, _visit_rag]()
+    _ = world.for_each2[RagdollComponent, SkeletonComponent](_visit_rag)
 
 
 def _sys_anim_physical_anim(
@@ -3407,7 +3409,8 @@ def _sys_anim_physical_anim(
         e: Entity,
         pac_ptr: Pointer[PhysicalAnimComponent, MutAnyOrigin],
         sk_ptr: Pointer[SkeletonComponent, MutAnyOrigin],
-    ) capturing:
+    ) {ref}:
+        var sync_opt = resources.get_ptr_mut[AnimSyncStateResource]()
         ref pac = pac_ptr[unsafe_offset=0]
         ref sk = sk_ptr[unsafe_offset=0]
         if not pac.enabled or pac.animator.limb_count() == 0:
@@ -3416,7 +3419,7 @@ def _sys_anim_physical_anim(
         if m_idx < 0:
             return
         ref model = cache.models[m_idx]
-        ref w_ro = world_ptr[unsafe_offset=0]
+        ref w_ro = world
 
         var anim_pose = Pose()
         var ac_opt = w_ro.get_ptr[AnimatorComponent](e)
@@ -3444,7 +3447,7 @@ def _sys_anim_physical_anim(
                 lt_opt.value()[unsafe_offset=0].translation = placement.position
                 lt_opt.value()[unsafe_offset=0].rotation = placement.world_yaw_quat()
 
-    _ = world.for_each2[PhysicalAnimComponent, SkeletonComponent, _visit_pa]()
+    _ = world.for_each2[PhysicalAnimComponent, SkeletonComponent](_visit_pa)
 
 
 @fieldwise_init
@@ -3510,9 +3513,9 @@ def _eval_mm_work_item(mut item: _MmWorkItem, models: List[NativeModel]):
 
 
 def _run_mm_parallel_job(shared_addr: Int, job_idx: Int):
-    ref shared = Pointer[_MmParallelShared, ImmutAnyOrigin](unsafe_from_address=shared_addr)[unsafe_offset=0]
+    ref shared = Pointer[_MmParallelShared, ImmAnyOrigin](unsafe_from_address=shared_addr)[unsafe_offset=0]
     ref items = Pointer[List[_MmWorkItem], MutAnyOrigin](unsafe_from_address=shared.items_addr)[unsafe_offset=0]
-    ref models = Pointer[List[NativeModel], ImmutAnyOrigin](unsafe_from_address=shared.models_addr)[unsafe_offset=0]
+    ref models = Pointer[List[NativeModel], ImmAnyOrigin](unsafe_from_address=shared.models_addr)[unsafe_offset=0]
     var first = job_idx * shared.items_per_job
     var end = min(shared.item_count, first + shared.items_per_job)
     for k in range(first, end):
@@ -3550,7 +3553,7 @@ def _sys_anim_motion_matching(
         e: Entity,
         mm_ptr: Pointer[MotionMatchingComponent, MutAnyOrigin],
         sk_ptr: Pointer[SkeletonComponent, MutAnyOrigin],
-    ) capturing:
+    ) {ref}:
         ref mm = mm_ptr[unsafe_offset=0]
         if not mm.enabled or not mm.has_mm_controller():
             return
@@ -3567,7 +3570,7 @@ def _sys_anim_motion_matching(
             sk.dirty_topology = False
         sk.skeleton.snapshot_prev_matrices()
 
-        ref w_ro = world_ptr[unsafe_offset=0]
+        ref w_ro = world
         var root_pos = Vec3()
         var root_rot = Quat.identity()
         var lt_opt = w_ro.get_ptr_mut[LocalTransform](e)
@@ -3608,7 +3611,7 @@ def _sys_anim_motion_matching(
             )
         )
 
-    _ = world.for_each2[MotionMatchingComponent, SkeletonComponent, _visit_mm]()
+    _ = world.for_each2[MotionMatchingComponent, SkeletonComponent](_visit_mm)
 
     # Phase 2 (parallel over JobPool when multiple MM characters are active and pool is ready, else serial).
     var n_work = len(work_items)
@@ -3665,7 +3668,8 @@ def _sys_anim_specialized_ik(
         e: Entity,
         g_ptr: Pointer[TwoHandGripComponent, MutAnyOrigin],
         sk_ptr: Pointer[SkeletonComponent, MutAnyOrigin],
-    ) capturing:
+    ) {ref}:
+        var sync_opt = resources.get_ptr_mut[AnimSyncStateResource]()
         ref g = g_ptr[unsafe_offset=0]
         if not g.enabled or g.weight <= Float32(1.0e-4):
             return
@@ -3678,8 +3682,8 @@ def _sys_anim_specialized_ik(
         var dom_pos = sk.skeleton.global_position(g.dominant_hand_node) if g.dominant_hand_node >= 0 else Vec3()
         var dom_rot = sk.skeleton.global_rotation(g.dominant_hand_node) if g.dominant_hand_node >= 0 else Quat.identity()
         var has_pole = g.off_elbow_pole.length_squared() > Float32(1.0e-8)
-        var fbik_opt = world_ptr[unsafe_offset=0].get_ptr_mut[FullBodyIkComponent](e)
-        var rig_opt = world_ptr[unsafe_offset=0].get_ptr_mut[RigComponent](e)
+        var fbik_opt = world.get_ptr_mut[FullBodyIkComponent](e)
+        var rig_opt = world.get_ptr_mut[RigComponent](e)
         if fbik_opt:
             ref fbik = fbik_opt.value()[unsafe_offset=0]
             if len(fbik.solver.joint_limits) == 0 and rig_opt and len(rig_opt.value()[unsafe_offset=0].joint_limits) > 0:
@@ -3766,13 +3770,13 @@ def _sys_anim_specialized_ik(
                 weight=g.weight,
             )
 
-    _ = world.for_each2[TwoHandGripComponent, SkeletonComponent, _visit_grip]()
+    _ = world.for_each2[TwoHandGripComponent, SkeletonComponent](_visit_grip)
 
     def _visit_fb(
         _e: Entity,
         f_ptr: Pointer[FourBarLinkageComponent, MutAnyOrigin],
         sk_ptr: Pointer[SkeletonComponent, MutAnyOrigin],
-    ) capturing:
+    ) {ref}:
         ref f = f_ptr[unsafe_offset=0]
         if not f.enabled:
             return
@@ -3784,13 +3788,13 @@ def _sys_anim_specialized_ik(
             sk.skeleton.reset_to_rest(cache.models[m_idx])
         _ = f.driver.apply_to_skeleton(sk.skeleton, cache.models[m_idx], f.crank_angle)
 
-    _ = world.for_each2[FourBarLinkageComponent, SkeletonComponent, _visit_fb]()
+    _ = world.for_each2[FourBarLinkageComponent, SkeletonComponent](_visit_fb)
 
     def _visit_dig(
         e: Entity,
         d_ptr: Pointer[DigitigradeLegComponent, MutAnyOrigin],
         sk_ptr: Pointer[SkeletonComponent, MutAnyOrigin],
-    ) capturing:
+    ) {ref}:
         ref d = d_ptr[unsafe_offset=0]
         if not d.enabled or len(d.legs) == 0:
             return
@@ -3800,7 +3804,7 @@ def _sys_anim_specialized_ik(
             return
         if sk.skeleton.node_count == 0:
             sk.skeleton.reset_to_rest(cache.models[m_idx])
-        var placement = _placement_from_world(world_ptr[unsafe_offset=0], e)
+        var placement = _placement_from_world(world, e)
         for li in range(len(d.legs)):
             var st = d.in_stance[li] if li < len(d.in_stance) else True
             d.legs[li].apply_to_skeleton(
@@ -3813,7 +3817,7 @@ def _sys_anim_specialized_ik(
                 dt,
             )
 
-    _ = world.for_each2[DigitigradeLegComponent, SkeletonComponent, _visit_dig]()
+    _ = world.for_each2[DigitigradeLegComponent, SkeletonComponent](_visit_dig)
 
 
 def _sys_anim_full_body_ik(
@@ -3839,7 +3843,7 @@ def _sys_anim_full_body_ik(
         _e: Entity,
         ik_ptr: Pointer[FullBodyIkComponent, MutAnyOrigin],
         sk_ptr: Pointer[SkeletonComponent, MutAnyOrigin],
-    ) capturing:
+    ) {ref}:
         ref fbik = ik_ptr[unsafe_offset=0]
         if not fbik.enabled or len(fbik.effectors) == 0:
             return
@@ -3920,7 +3924,7 @@ def _sys_anim_full_body_ik(
         )
         fbik.solves_executed += 1
 
-    _ = world.for_each2[FullBodyIkComponent, SkeletonComponent, _visit_fbik]()
+    _ = world.for_each2[FullBodyIkComponent, SkeletonComponent](_visit_fbik)
 
 
 def _sys_anim_post_ik_deformation(
@@ -3949,7 +3953,7 @@ def _sys_anim_post_ik_deformation(
         _e: Entity,
         dc_ptr: Pointer[PostIkDeformationComponent, MutAnyOrigin],
         sk_ptr: Pointer[SkeletonComponent, MutAnyOrigin],
-    ) capturing:
+    ) {ref}:
         ref dc = dc_ptr[unsafe_offset=0]
         if not dc.enabled:
             return
@@ -3969,7 +3973,7 @@ def _sys_anim_post_ik_deformation(
         dc.stack.apply_to_skeleton(sk.skeleton, cache.models[m_idx])
         dc.sync_channel_outputs()
 
-    _ = world.for_each2[PostIkDeformationComponent, SkeletonComponent, _visit_def]()
+    _ = world.for_each2[PostIkDeformationComponent, SkeletonComponent](_visit_def)
 
     # Auto-bind & attach `PostIkDeformationComponent` for SkeletonComponents whose registered
     # `AssetManifest` declares `rbf_drivers` or `correctives` (#046)
@@ -3977,8 +3981,8 @@ def _sys_anim_post_ik_deformation(
         def _visit_skel_manifest(
             e: Entity,
             sk_ptr: Pointer[SkeletonComponent, MutAnyOrigin],
-        ) capturing:
-            ref w_ro = world_ptr[unsafe_offset=0]
+        ) {ref}:
+            ref w_ro = world
             if w_ro.has[PostIkDeformationComponent](e):
                 return
             ref sk = sk_ptr[unsafe_offset=0]
@@ -4001,13 +4005,13 @@ def _sys_anim_post_ik_deformation(
                 dc.sync_channel_outputs()
                 cmds.insert[PostIkDeformationComponent](0, e, dc^)
 
-        _ = world.for_each1[SkeletonComponent, _visit_skel_manifest]()
+        _ = world.for_each1[SkeletonComponent](_visit_skel_manifest)
 
     def _visit_fac(
         _e: Entity,
         fp_ptr: Pointer[FacialRigComponent, MutAnyOrigin],
         sk_ptr: Pointer[SkeletonComponent, MutAnyOrigin],
-    ) capturing:
+    ) {ref}:
         ref fac = fp_ptr[unsafe_offset=0]
         ref sk = sk_ptr[unsafe_offset=0]
         var m_idx = cache.find_model(sk.model_id)
@@ -4017,7 +4021,7 @@ def _sys_anim_post_ik_deformation(
             sk.skeleton.reset_to_rest(cache.models[m_idx])
         fac.apply_to_skeleton(sk.skeleton, cache.models[m_idx], additive=True)
 
-    _ = world.for_each2[FacialRigComponent, SkeletonComponent, _visit_fac]()
+    _ = world.for_each2[FacialRigComponent, SkeletonComponent](_visit_fac)
 
 
 def _manifest_has_spring_bones(mf: AssetManifest) -> Bool:
@@ -4030,11 +4034,11 @@ def _manifest_has_spring_bones(mf: AssetManifest) -> Bool:
 def _bone_ancestor_depth(parents: List[Int], node_idx: Int) -> Int:
     var d = 0
     var cur = parents[node_idx] if (node_idx >= 0 and node_idx < len(parents)) else -1
-    var guard = 0
-    while cur >= 0 and cur < len(parents) and guard < 128:
+    var iteration_guard = 0
+    while cur >= 0 and cur < len(parents) and iteration_guard < 128:
         d += 1
         cur = parents[cur]
-        guard += 1
+        iteration_guard += 1
     return d
 
 
@@ -4055,11 +4059,12 @@ def _sys_anim_secondary_motion(
 
     var cache_opt = resources.get_ptr[AnimAssetCache]()
 
-    def _visit_sm(e: Entity, sm_ptr: Pointer[SecondaryMotionComponent, MutAnyOrigin]) capturing:
+    def _visit_sm(e: Entity, sm_ptr: Pointer[SecondaryMotionComponent, MutAnyOrigin]) {ref}:
+        var cache_opt = resources.get_ptr[AnimAssetCache]()
         ref sm = sm_ptr[unsafe_offset=0]
         if not sm.enabled:
             return
-        ref w_ro = world_ptr[unsafe_offset=0]
+        ref w_ro = world
         var sk_opt = w_ro.get_ptr_mut[SkeletonComponent](e)
         var m_idx = -1
         if sk_opt and cache_opt:
@@ -4153,7 +4158,7 @@ def _sys_anim_secondary_motion(
 
         sm.steps_executed += 1
 
-    _ = world.for_each1[SecondaryMotionComponent, _visit_sm]()
+    _ = world.for_each1[SecondaryMotionComponent](_visit_sm)
 
     # Auto-bind & attach `SecondaryMotionComponent` (branching `SpringBones` tree + `ManifestVolume`
     # colliders) for `SkeletonComponent` entities whose registered `AssetManifest` declares
@@ -4164,8 +4169,8 @@ def _sys_anim_secondary_motion(
             def _visit_skel_spring_manifest(
                 e: Entity,
                 sk_ptr: Pointer[SkeletonComponent, MutAnyOrigin],
-            ) capturing:
-                ref w_ro = world_ptr[unsafe_offset=0]
+            ) {ref}:
+                ref w_ro = world
                 if w_ro.has[SecondaryMotionComponent](e):
                     return
                 ref sk = sk_ptr[unsafe_offset=0]
@@ -4196,7 +4201,7 @@ def _sys_anim_secondary_motion(
                     sm.steps_executed = 1
                     cmds.insert[SecondaryMotionComponent](0, e, sm^)
 
-            _ = world.for_each1[SkeletonComponent, _visit_skel_spring_manifest]()
+            _ = world.for_each1[SkeletonComponent](_visit_skel_spring_manifest)
 
 
 @always_inline
@@ -4300,11 +4305,11 @@ def _sys_anim_flrig_runtime(
     _ = _ctx
     ref world = world_ptr[unsafe_offset=0]
     ref resources = res_ptr[unsafe_offset=0]
-    var cache_opt = resources.get_ptr_mut[AnimAssetCache]()
 
-    def _visit_rig(e: Entity, rc_ptr: Pointer[RigComponent, MutAnyOrigin]) capturing:
+    def _visit_rig(e: Entity, rc_ptr: Pointer[RigComponent, MutAnyOrigin]) {ref}:
+        var cache_opt = resources.get_ptr_mut[AnimAssetCache]()
         ref rc = rc_ptr[unsafe_offset=0]
-        ref w_ro = world_ptr[unsafe_offset=0]
+        ref w_ro = world
 
         # 1. Lazy one-shot application of `.flrig` v2 payload onto model, FullBodyIk, FootPlant & BoneSockets
         if cache_opt and rc.rig_id != 0 and not rc.v2_applied:
@@ -4396,7 +4401,7 @@ def _sys_anim_flrig_runtime(
                     var s_rot = sdef.rotation
                     var s_scl = sdef.scale
 
-                    def _apply_sock(_se: Entity, bs_ptr: Pointer[BoneSocketComponent, MutAnyOrigin]) capturing:
+                    def _apply_sock(_se: Entity, bs_ptr: Pointer[BoneSocketComponent, MutAnyOrigin]) {ref}:
                         ref bs = bs_ptr[unsafe_offset=0]
                         if bs.skeleton_entity == e and bs.attachment.name == s_name:
                             if bnode >= 0:
@@ -4405,7 +4410,7 @@ def _sys_anim_flrig_runtime(
                             bs.attachment.local_rot = s_rot
                             bs.attachment.local_scale = s_scl
 
-                    _ = world_ptr[unsafe_offset=0].for_each1[BoneSocketComponent, _apply_sock]()
+                    _ = world.for_each1[BoneSocketComponent](_apply_sock)
                 rc.v2_applied = True
 
         # 2. Solve active FrigConstraintDef closed-loop rig constraints on SkeletonInstance (zero-alloc)
@@ -4446,7 +4451,7 @@ def _sys_anim_flrig_runtime(
                 rc, skel, m_idx_u, cache_opt, j_pos, j_orig, j_ang, j_orig_ang, j_pin, rcs
             )
 
-    _ = world.for_each1[RigComponent, _visit_rig]()
+    _ = world.for_each1[RigComponent](_visit_rig)
 
 
 def _sys_anim_bone_sockets(
@@ -4458,16 +4463,16 @@ def _sys_anim_bone_sockets(
 ):
     ref world = world_ptr[unsafe_offset=0]
     ref resources = res_ptr[unsafe_offset=0]
-    var phys_opt = resources.get_ptr_mut[PhysicsWorld]()
 
     var dt = Float32(1.0 / 60.0)
     var ft_opt = resources.get_ptr[FrameTime]()
     if ft_opt:
         dt = max(Float32(1.0e-5), ft_opt.value()[unsafe_offset=0].delta_seconds)
 
-    def _visit_bs(e: Entity, bs_ptr: Pointer[BoneSocketComponent, MutAnyOrigin]) capturing:
+    def _visit_bs(e: Entity, bs_ptr: Pointer[BoneSocketComponent, MutAnyOrigin]) {ref}:
+        var phys_opt = resources.get_ptr_mut[PhysicsWorld]()
         ref bs = bs_ptr[unsafe_offset=0]
-        ref w_ro = world_ptr[unsafe_offset=0]
+        ref w_ro = world
         if not w_ro.is_alive(bs.skeleton_entity):
             return
         var sk_opt = w_ro.get_ptr[SkeletonComponent](bs.skeleton_entity)
@@ -4503,7 +4508,7 @@ def _sys_anim_bone_sockets(
             lt_opt.value()[unsafe_offset=0].rotation = wr
             lt_opt.value()[unsafe_offset=0].scale = ws
 
-    _ = world.for_each1[BoneSocketComponent, _visit_bs]()
+    _ = world.for_each1[BoneSocketComponent](_visit_bs)
 
 
 def _swap_anim_events(res_ptr: Pointer[Resources, MutAnyOrigin]):
@@ -4530,11 +4535,11 @@ def _sys_anim_modular_apparel(
         return
     ref cache = cache_opt.value()[unsafe_offset=0]
 
-    def _visit_apparel(e: Entity, ap_ptr: Pointer[ModularApparelComponent, MutAnyOrigin]) capturing:
+    def _visit_apparel(e: Entity, ap_ptr: Pointer[ModularApparelComponent, MutAnyOrigin]) {ref}:
         ref ap = ap_ptr[unsafe_offset=0]
         if not ap.enabled or ap.apparel_model_id == 0:
             return
-        ref w_ro = world_ptr[unsafe_offset=0]
+        ref w_ro = world
         var body_mid = ap.body_model_id
         if body_mid == 0:
             var sk_opt = w_ro.get_ptr[SkeletonComponent](e)
@@ -4606,7 +4611,7 @@ def _sys_anim_modular_apparel(
         ap.last_morph_targets_transferred = max_morphs
         ap.last_max_influences_used = max_infs
 
-    _ = world.for_each1[ModularApparelComponent, _visit_apparel]()
+    _ = world.for_each1[ModularApparelComponent](_visit_apparel)
 
 
 def _has_anim_system(app: EngineApp, stage: Int, name: StaticString) -> Bool:

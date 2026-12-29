@@ -163,7 +163,7 @@ struct UrSkeleton(Copyable, Movable):
         return len(self.joints)
 
     def transformed(self, center: UrVec3, scale: Float32) -> UrSkeleton:
-        """p * scale + center for every joint and tail (undoes the [-1, 1] normalisation)."""
+        """`p` * scale + center for every joint and tail (undoes the [-1, 1] normalisation)."""
         var s = self.copy()
         for i in range(len(s.joints)):
             s.joints[i] = s.joints[i] * scale + center

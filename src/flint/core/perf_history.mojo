@@ -143,7 +143,7 @@ def word_start(piece: String, prefix: String) -> Int:
     var bytes = piece.as_bytes()
     var start = 0
     while True:
-        var at = piece.find(prefix, start)
+        var at = piece.find(prefix, start).or_else(-1)
         if at < 0:
             return -1
         if at == 0 or not is_word_byte(bytes[at - 1]):
@@ -476,7 +476,7 @@ def package_phase(package: String) -> String:
     var bytes = package.as_bytes()
     if len(bytes) > 0 and (bytes[0] == 118 or bytes[0] == 86):  # 'v' or 'V'
         start = 1
-    var at = package.find(".", start)
+    var at = package.find(".", start).or_else(-1)
     if at <= start:
         return String()
     for index in range(start, at):

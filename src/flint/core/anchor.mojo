@@ -110,12 +110,12 @@ def _anchor_on_exit(ctrl: Int) abi("C"):
         return
     var base_ptr = Pointer[Atomic[Int64], origin=MutAnyOrigin](unsafe_from_address=ctrl)
     while True:
-        var cur = base_ptr[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()
+        var cur = base_ptr[unsafe_offset=0].load[ordering=Ordering.acquire]()
         if cur == 0:
             break
         var expected = cur
         if base_ptr[unsafe_offset=0].compare_exchange[
-            failure_ordering=Ordering.RELAXED, success_ordering=Ordering.SEQUENTIAL
+            failure_ordering=Ordering.relaxed, success_ordering=Ordering.sequential
         ](expected, Int64(0)):
             _ = os_virtual_free(Int(cur), Int(ANCHOR_BYTES))
             break
@@ -161,7 +161,7 @@ def anchor_base() -> Int:
     var ctrl = _anchor_ctrl_addr()
     if ctrl == 0:
         return 0
-    return Int(Pointer[Atomic[Int64], origin=MutAnyOrigin](unsafe_from_address=ctrl)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
+    return Int(Pointer[Atomic[Int64], origin=MutAnyOrigin](unsafe_from_address=ctrl)[unsafe_offset=0].load[ordering=Ordering.acquire]())
 
 
 def text_offset(area: Int) -> Int:
@@ -284,7 +284,7 @@ def install_anchor() -> Bool:
     if ctrl == 0:
         return False
     var base_ptr = Pointer[Atomic[Int64], origin=MutAnyOrigin](unsafe_from_address=ctrl)
-    var existing = Int(base_ptr[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
+    var existing = Int(base_ptr[unsafe_offset=0].load[ordering=Ordering.acquire]())
     if existing != 0 and load(existing + A_MAGIC) == ANCHOR_MAGIC:
         store(existing + A_PID, sys(SYS_GETPID))
         return True
@@ -303,7 +303,7 @@ def install_anchor() -> Bool:
     store(mapped + A_MAGIC, ANCHOR_MAGIC)
     var expected = Int64(0)
     if not base_ptr[unsafe_offset=0].compare_exchange[
-        failure_ordering=Ordering.RELAXED, success_ordering=Ordering.SEQUENTIAL
+        failure_ordering=Ordering.relaxed, success_ordering=Ordering.sequential
     ](expected, Int64(mapped)):
         _ = os_virtual_free(mapped, Int(ANCHOR_BYTES))
     return anchor_ready()
@@ -316,12 +316,12 @@ def anchor_shutdown():
         return
     var base_ptr = Pointer[Atomic[Int64], origin=MutAnyOrigin](unsafe_from_address=ctrl)
     while True:
-        var cur = base_ptr[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()
+        var cur = base_ptr[unsafe_offset=0].load[ordering=Ordering.acquire]()
         if cur == 0:
             return
         var expected = cur
         if base_ptr[unsafe_offset=0].compare_exchange[
-            failure_ordering=Ordering.RELAXED, success_ordering=Ordering.SEQUENTIAL
+            failure_ordering=Ordering.relaxed, success_ordering=Ordering.sequential
         ](expected, Int64(0)):
             _ = os_virtual_free(Int(cur), Int(ANCHOR_BYTES))
             return
@@ -398,7 +398,7 @@ struct RawText:
     def decimal(mut self, value: Int):
         if value < 0:
             self.byte(45)
-            if value == Int.MIN:
+            if value == Int.min:
                 self.text("9223372036854775808")
                 return
             self.decimal(-value)

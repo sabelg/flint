@@ -334,7 +334,7 @@ def test_bt_hook() raises:
     tg.append("player")
     var brain = NpcBrain("A guard.", acts^, tg^)
     var sp = brain.system_prompt()
-    assert_true(sp.find("- flee: Run away.") >= 0 and sp.find("Targets: player") >= 0, "prompt lists actions")
+    assert_true(sp.find("- flee: Run away.").or_else(-1) >= 0 and sp.find("Targets: player").or_else(-1) >= 0, "prompt lists actions")
     var bb = Blackboard()
     var key = bb.def_key("llm_action", -1.0)
     var bt = brain.build_choice_tree(key)

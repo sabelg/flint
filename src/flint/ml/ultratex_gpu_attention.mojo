@@ -122,7 +122,7 @@ def _select_blocks(
 
 
 def gpu_sparse_buffer(
-    ctx: DeviceContext,
+    ctx: DeviceContext[],
     src: DeviceBuffer[DType.bfloat16],
     rows: Int,
     heads: Int,
@@ -186,7 +186,7 @@ def gpu_sparse_buffer(
 
 
 def gpu_sparse_attention(
-    ctx: DeviceContext, x: Tensor, heads: Int, keep: Int
+    ctx: DeviceContext[], x: Tensor, heads: Int, keep: Int
 ) raises -> Tensor:
     var rows = x.shape[0]
     var width = heads * 128

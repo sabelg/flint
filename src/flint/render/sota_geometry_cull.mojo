@@ -535,7 +535,7 @@ def sota_hiz_copy_shader() -> List[UInt32]:
 
 
 def sota_hiz_reduce_shader() -> List[UInt32]:
-    """dst(x, y) = min of src(2x..2x+1, 2y..2y+1) clamped to the source. Push: [0] src off [1] src w [2] src h
+    """`dst`(x, y) = min of src(2x..2x+1, 2y..2y+1) clamped to the source. Push: [0] src off [1] src w [2] src h
     [3] dst off [4] dst w [5] dst h."""
     var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=SOTA_PUSH_WORDS)
     var b_hiz = s.buffer(SOTA_BIND_HIZ)

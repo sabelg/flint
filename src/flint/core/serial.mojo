@@ -319,14 +319,14 @@ def fast_hash64(data_ptr: Int, byte_len: Int) -> UInt64:
     var h = UInt64(0x9E3779B97F4A7C15) ^ UInt64(byte_len)
     var at = 0
     while at + 8 <= byte_len:
-        var word = Pointer[UInt64, origin=ImmutAnyOrigin](
+        var word = Pointer[UInt64, origin=ImmAnyOrigin](
             unsafe_from_address=data_ptr + at
         ).unsafe_load[alignment=1]()
         h = _fast_mix64(h ^ word)
         at += 8
     var tail = UInt64(0)
     var shift = UInt64(0)
-    var bytes = Pointer[UInt8, origin=ImmutAnyOrigin](unsafe_from_address=data_ptr)
+    var bytes = Pointer[UInt8, origin=ImmAnyOrigin](unsafe_from_address=data_ptr)
     while at < byte_len:
         tail |= UInt64(bytes[unsafe_offset=at]) << shift
         shift += 8

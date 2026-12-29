@@ -168,7 +168,7 @@ def _model_dir(workspace_root: String, raw: String, env_a: String, env_b: String
 # ============================================================================
 
 def rig_report_json(mut rigged: NativeModel) -> String:
-    """joints, meshes, unweighted_verts, max_stretch (+ stretched edges) and warnings for a freshly
+    """`joints`, meshes, unweighted_verts, max_stretch (+ stretched edges) and warnings for a freshly
     rigged model."""
     var sk = rig_skeleton(rigged)
     var skin = rig_skin_index(rigged)

@@ -505,7 +505,7 @@ struct Kernel(Movable):
         return self.keep(mark, result)
 
     def fclamp01(mut self, a: KVal) -> KVal:
-        """max(0, min(1, a)), in the CPU's order."""
+        """`max`(0, min(1, a)), in the CPU's order."""
         var mark = self.mark()
         var one = self.const_f(1.0)
         var zero = self.const_f(0.0)
@@ -647,7 +647,7 @@ struct Kernel(Movable):
         return self.keep(mark, result)
 
     def select(mut self, condition: KVal, yes: KVal, no: KVal) -> KVal:
-        """yes where condition is nonzero, otherwise no."""
+        """`yes` where condition is nonzero, otherwise no."""
         if self.target == TARGET_SPIRV:
             var flag = self.spv.ine(condition.id, self.spv.uint(0))
             if yes.is_float:

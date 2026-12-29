@@ -94,7 +94,7 @@ def test_spatial_residual_ranker() raises:
     assert_equal(rep.ranked_patches[0].col, 3)
     assert_equal(rep.ranked_patches[0].diagnosis, "too_dark")
     assert_true(rep.ranked_patches[0].rmse > Float32(0.35))
-    assert_true(rep.to_json(top_k=3).find("\"too_dark\"") >= 0)
+    assert_true(rep.to_json(top_k=3).find("\"too_dark\"").or_else(-1) >= 0)
 
 
 def test_light_basis_nnls_and_aerial_extinction() raises:

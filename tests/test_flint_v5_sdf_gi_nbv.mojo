@@ -102,8 +102,8 @@ def test_nbv_planner_and_asset_certificate() raises:
     assert_true(cert.is_resting_stable)
     assert_true(cert.volume_m3 > 2.0)
     var j = cert.to_json()
-    assert_true(j.find('"asset":"harbor_crate"') >= 0)
-    assert_true(j.find('"qa_passed":true') >= 0)
+    assert_true(j.find('"asset":"harbor_crate"').or_else(-1) >= 0)
+    assert_true(j.find('"qa_passed":true').or_else(-1) >= 0)
 
 
 def main() raises:

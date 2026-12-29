@@ -158,7 +158,7 @@ def test_1_spirv_validation_and_2dgs_codecs() raises:
     print("[PASS] 1. All 11 Bet J SPIR-V 1.5 compute shaders validated + .flgs/.ply 2DGS codecs")
 
 
-def test_2_relightable_2dgs_max_gpu_and_live_vulkan(mut ctx: DeviceContext) raises:
+def test_2_relightable_2dgs_max_gpu_and_live_vulkan(mut ctx: DeviceContext[]) raises:
     var w = 128
     var h = 96
     var ren = FlintAaaVulkanRenderer(width=w, height=h, max_draws=8192, max_instances=8192)
@@ -353,7 +353,7 @@ def test_2_relightable_2dgs_max_gpu_and_live_vulkan(mut ctx: DeviceContext) rais
     )
 
 
-def test_3_diff_physics_adjoint_shac_and_sysid(mut ctx: DeviceContext) raises:
+def test_3_diff_physics_adjoint_shac_and_sysid(mut ctx: DeviceContext[]) raises:
     # 3a. Analytic Soft-Step v4 adjoint vs central finite-difference gradient check
     var st = DiffPhysState()
     st.py = Float32(0.47)  # actively penetrating Soft-Step v4 ground contact!
@@ -435,7 +435,7 @@ def test_3_diff_physics_adjoint_shac_and_sysid(mut ctx: DeviceContext) raises:
     )
 
 
-def test_4_diff_audio_modal_ddsp_gpu(mut ctx: DeviceContext) raises:
+def test_4_diff_audio_modal_ddsp_gpu(mut ctx: DeviceContext[]) raises:
     # Synthesize a target ceramic-like modal + noise impact waveform
     var gt = ModalMaterialRecipe("ceramic_mug")
     gt.base_freq_hz = Float32(680.0)
@@ -480,7 +480,7 @@ def test_4_diff_audio_modal_ddsp_gpu(mut ctx: DeviceContext) raises:
     )
 
 
-def test_5_sdf_gpu_sparse_bricks_and_erosion(mut ctx: DeviceContext) raises:
+def test_5_sdf_gpu_sparse_bricks_and_erosion(mut ctx: DeviceContext[]) raises:
     # Use a tiny Vulkan context for OPAQUE_FD zero-copy SharedGpuBuffer testing
     var ren = FlintAaaVulkanRenderer(width=64, height=64, max_draws=256, max_instances=256)
     assert_true(ren.active)

@@ -170,17 +170,17 @@ def test_step_ap214_export_and_presets() raises:
         var exp = export_brep_step(s, cfg)
         assert_true(exp[1].ok and exp[1].watertight)
         assert_true(exp[0].startswith("ISO-10303-21;"))
-        assert_true(exp[0].find("MANIFOLD_SOLID_BREP") >= 0)
-        assert_true(exp[0].find("CLOSED_SHELL") >= 0)
-        assert_true(exp[0].find("SI_UNIT(.MILLI.,.METRE.)") >= 0)
-        assert_true(exp[0].find("END-ISO-10303-21;") >= 0)
+        assert_true(exp[0].find("MANIFOLD_SOLID_BREP").or_else(-1) >= 0)
+        assert_true(exp[0].find("CLOSED_SHELL").or_else(-1) >= 0)
+        assert_true(exp[0].find("SI_UNIT(.MILLI.,.METRE.)").or_else(-1) >= 0)
+        assert_true(exp[0].find("END-ISO-10303-21;").or_else(-1) >= 0)
 
     # Verify mounting_plate preserves all 4 holes on top + bottom caps -> 8 FACE_BOUND entities
     var mp = cad_preset_by_name("mounting_plate")
     var exp_m = export_brep_step(mp, StepExportConfig(STEP_UNIT_M, STEP_UP_Y, "mounting_plate"))
     assert_equal(exp_m[1].hole_bound_count, 8)
-    assert_true(exp_m[0].find("FACE_BOUND") >= 0)
-    assert_true(exp_m[0].find("SI_UNIT($,.METRE.)") >= 0)
+    assert_true(exp_m[0].find("FACE_BOUND").or_else(-1) >= 0)
+    assert_true(exp_m[0].find("SI_UNIT($,.METRE.)").or_else(-1) >= 0)
 
 
 def test_assembly_instances_mirror_and_transactions() raises:

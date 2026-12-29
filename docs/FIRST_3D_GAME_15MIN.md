@@ -1,10 +1,10 @@
 # Your First 3D Game in 15 Minutes
 
-Build a playable, hot-reloading, physics-driven 3D game in **100% Pure Mojo 1.2**, edit its scene in **Flint Studio**, and ship a standalone bundle — all in 15 minutes.
+Build a playable, hot-reloading, physics-driven 3D game in **100% Pure Mojo 1.3**, edit its scene in **Flint Studio**, and ship a standalone bundle — all in 15 minutes.
 
 ## Prerequisites (1 min)
 
-Make sure you have Mojo 1.2 installed via Pixi and the global `flint` CLI on your `PATH`:
+Make sure you have Mojo 1.3 installed via Pixi and the global `flint` CLI on your `PATH`:
 
 ```bash
 cd ~/flint
@@ -13,7 +13,7 @@ bash tools/install.sh --from-checkout .
 flint doctor --fix
 ```
 
-`flint doctor` checks your Mojo 1.2 compiler, Vulkan 1.3 ICD (or Lavapipe/CPU fallback), audio backend, and optional tools (`chrpath`, `inotify`).
+`flint doctor` checks your Mojo 1.3 compiler, Vulkan 1.3 ICD (or Lavapipe/CPU fallback), audio backend, and optional tools (`chrpath`, `inotify`).
 
 ---
 
@@ -94,7 +94,7 @@ def flint_plugin_on_load(
     _ = res_ptr
     if api_ptr == 0 or world_ptr == 0:
         return Int32(-1)
-    ref api = Pointer[FlintPluginApiV2, ImmutAnyOrigin](
+    ref api = Pointer[FlintPluginApiV2, ImmAnyOrigin](
         unsafe_from_address=api_ptr
     )[unsafe_offset=0]
     if not api.is_valid():

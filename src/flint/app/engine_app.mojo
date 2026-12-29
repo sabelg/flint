@@ -83,12 +83,12 @@ def _noop_res_drop(_addr: Int):
 
 def _res_emplace[R: Movable](addr: Int, var val: R):
     var p = Pointer[R, MutAnyOrigin](unsafe_from_address=addr)
-    __get_address_as_uninit_lvalue(p._mlir_value) = val^
+    p.unsafe_write(val^)
 
 
 def _res_drop[R: Movable & Deinitable](addr: Int):
     var p = Pointer[R, MutAnyOrigin](unsafe_from_address=addr)
-    var owned = __get_address_as_owned_value(p._mlir_value)
+    var owned = p.unsafe_take_pointee()
     _ = owned^
 
 
@@ -172,8 +172,8 @@ struct Resources(Movable):
         self.index_vals[slot] = slot_idx
 
     def insert[R: Resource](mut self, var resource: R):
-        comptime has_nontriv_drop = not R.__del__is_trivial
-        comptime is_pod = R.__move_ctor_is_trivial and R.__del__is_trivial
+        comptime has_nontriv_drop = not R.__unsafe_is_trivially_deinitable
+        comptime is_pod = R.__unsafe_is_trivially_movable and R.__unsafe_is_trivially_deinitable
         var dfn: _ResDropFn = _noop_res_drop
         if has_nontriv_drop:
             dfn = _res_drop[R]
@@ -290,11 +290,11 @@ struct Resources(Movable):
     def has[R: Resource](self) -> Bool:
         return self.find_index(R.RESOURCE_ID) >= 0
 
-    def get_ptr[R: Resource](self) -> Optional[Pointer[R, ImmutAnyOrigin]]:
+    def get_ptr[R: Resource](self) -> Optional[Pointer[R, ImmAnyOrigin]]:
         var addr = self.get_raw_ptr(R.RESOURCE_ID)
         if addr == 0:
             return None
-        return Pointer[R, ImmutAnyOrigin](unsafe_from_address=addr)
+        return Pointer[R, ImmAnyOrigin](unsafe_from_address=addr)
 
     def get_ptr_mut[R: Resource](mut self) -> Optional[Pointer[R, MutAnyOrigin]]:
         var addr = self.get_raw_ptr(R.RESOURCE_ID)
@@ -821,7 +821,7 @@ struct _SysJobCtx(Copyable, ImplicitlyCopyable, Movable):
 
 
 def _exec_system_job(ctx_addr: Int, _chunk: Int):
-    var ctx = Pointer[_SysJobCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    var ctx = Pointer[_SysJobCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
     if ctx.skip:
         return
     var wptr = Pointer[World, MutAnyOrigin](unsafe_from_address=ctx.world_addr)
@@ -845,7 +845,7 @@ struct _StageParallelCtx(Copyable, ImplicitlyCopyable, Movable):
 
 
 def _exec_independent_stage_job(ctx_addr: Int, chunk: Int):
-    var base = Pointer[_StageParallelCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)[
+    var base = Pointer[_StageParallelCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)[
         unsafe_offset=0
     ].ctx_base
     _exec_system_job(base + chunk * size_of[_SysJobCtx](), 0)
@@ -2130,7 +2130,7 @@ struct EngineApp(Movable):
                 reg.entries[idx].active = False
         return self.remove_plugin_systems("mod:" + mod_id)
 
-    def get_sandboxed_mod_entry(self, mod_id: String) -> Optional[Pointer[SandboxedModEntry, ImmutAnyOrigin]]:
+    def get_sandboxed_mod_entry(self, mod_id: String) -> Optional[Pointer[SandboxedModEntry, ImmAnyOrigin]]:
         var reg_opt = self.resources.get_ptr[ModSandboxRegistryResource]()
         if not reg_opt:
             return None
@@ -2138,7 +2138,7 @@ struct EngineApp(Movable):
         var idx = reg.find_index(mod_id)
         if idx < 0:
             return None
-        return Pointer[SandboxedModEntry, ImmutAnyOrigin](
+        return Pointer[SandboxedModEntry, ImmAnyOrigin](
             unsafe_from_address=Int(Pointer(to=reg.entries[idx]))
         )
 
@@ -2279,7 +2279,7 @@ struct EngineApp(Movable):
             or self.resources.slots[idx].ptr == 0
         ):
             return False
-        ref hdr = Pointer[_RollbackDriverHeaderLayout, ImmutAnyOrigin](
+        ref hdr = Pointer[_RollbackDriverHeaderLayout, ImmAnyOrigin](
             unsafe_from_address=self.resources.slots[idx].ptr
         )[unsafe_offset=0]
         return hdr.stall_this_frame

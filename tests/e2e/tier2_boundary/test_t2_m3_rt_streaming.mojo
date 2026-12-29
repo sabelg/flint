@@ -680,77 +680,317 @@ def run_all(mut ctx: TestContext) raises:
     ctx.start_suite("T2_M3_RtStreaming_Boundary")
     var ren = FlintAaaVulkanRenderer(width=160, height=120)
 
-    try: test_b_f18_infinite_depth_discontinuity(ctx); ctx.record_pass("test_b_f18_infinite_depth_discontinuity") except e: ctx.record_fail("test_b_f18_infinite_depth_discontinuity", String(e))
-    try: test_b_f18_identical_normals_weight(ctx); ctx.record_pass("test_b_f18_identical_normals_weight") except e: ctx.record_fail("test_b_f18_identical_normals_weight", String(e))
-    try: test_b_f18_opposing_normals_weight(ctx); ctx.record_pass("test_b_f18_opposing_normals_weight") except e: ctx.record_fail("test_b_f18_opposing_normals_weight", String(e))
-    try: test_b_f18_pure_current_frame_alpha(ctx); ctx.record_pass("test_b_f18_pure_current_frame_alpha") except e: ctx.record_fail("test_b_f18_pure_current_frame_alpha", String(e))
-    try: test_b_f18_pure_history_frame_alpha(ctx); ctx.record_pass("test_b_f18_pure_history_frame_alpha") except e: ctx.record_fail("test_b_f18_pure_history_frame_alpha", String(e))
+    try:
+        test_b_f18_infinite_depth_discontinuity(ctx)
+        ctx.record_pass("test_b_f18_infinite_depth_discontinuity")
+    except e:
+        ctx.record_fail("test_b_f18_infinite_depth_discontinuity", String(e))
+    try:
+        test_b_f18_identical_normals_weight(ctx)
+        ctx.record_pass("test_b_f18_identical_normals_weight")
+    except e:
+        ctx.record_fail("test_b_f18_identical_normals_weight", String(e))
+    try:
+        test_b_f18_opposing_normals_weight(ctx)
+        ctx.record_pass("test_b_f18_opposing_normals_weight")
+    except e:
+        ctx.record_fail("test_b_f18_opposing_normals_weight", String(e))
+    try:
+        test_b_f18_pure_current_frame_alpha(ctx)
+        ctx.record_pass("test_b_f18_pure_current_frame_alpha")
+    except e:
+        ctx.record_fail("test_b_f18_pure_current_frame_alpha", String(e))
+    try:
+        test_b_f18_pure_history_frame_alpha(ctx)
+        ctx.record_pass("test_b_f18_pure_history_frame_alpha")
+    except e:
+        ctx.record_fail("test_b_f18_pure_history_frame_alpha", String(e))
 
-    try: test_b_f19_origin_hash_key(ctx); ctx.record_pass("test_b_f19_origin_hash_key") except e: ctx.record_fail("test_b_f19_origin_hash_key", String(e))
-    try: test_b_f19_negative_coordinates_hash(ctx); ctx.record_pass("test_b_f19_negative_coordinates_hash") except e: ctx.record_fail("test_b_f19_negative_coordinates_hash", String(e))
-    try: test_b_f19_bucket_wrap_boundary(ctx, ren); ctx.record_pass("test_b_f19_bucket_wrap_boundary") except e: ctx.record_fail("test_b_f19_bucket_wrap_boundary", String(e))
-    try: test_b_f19_zero_radiance_light(ctx); ctx.record_pass("test_b_f19_zero_radiance_light") except e: ctx.record_fail("test_b_f19_zero_radiance_light", String(e))
-    try: test_b_f19_cache_budget_exhaustion(ctx, ren); ctx.record_pass("test_b_f19_cache_budget_exhaustion") except e: ctx.record_fail("test_b_f19_cache_budget_exhaustion", String(e))
+    try:
+        test_b_f19_origin_hash_key(ctx)
+        ctx.record_pass("test_b_f19_origin_hash_key")
+    except e:
+        ctx.record_fail("test_b_f19_origin_hash_key", String(e))
+    try:
+        test_b_f19_negative_coordinates_hash(ctx)
+        ctx.record_pass("test_b_f19_negative_coordinates_hash")
+    except e:
+        ctx.record_fail("test_b_f19_negative_coordinates_hash", String(e))
+    try:
+        test_b_f19_bucket_wrap_boundary(ctx, ren)
+        ctx.record_pass("test_b_f19_bucket_wrap_boundary")
+    except e:
+        ctx.record_fail("test_b_f19_bucket_wrap_boundary", String(e))
+    try:
+        test_b_f19_zero_radiance_light(ctx)
+        ctx.record_pass("test_b_f19_zero_radiance_light")
+    except e:
+        ctx.record_fail("test_b_f19_zero_radiance_light", String(e))
+    try:
+        test_b_f19_cache_budget_exhaustion(ctx, ren)
+        ctx.record_pass("test_b_f19_cache_budget_exhaustion")
+    except e:
+        ctx.record_fail("test_b_f19_cache_budget_exhaustion", String(e))
 
-    try: test_b_f20_mirror_roughness_clamping(ctx); ctx.record_pass("test_b_f20_mirror_roughness_clamping") except e: ctx.record_fail("test_b_f20_mirror_roughness_clamping", String(e))
-    try: test_b_f20_maximum_roughness(ctx); ctx.record_pass("test_b_f20_maximum_roughness") except e: ctx.record_fail("test_b_f20_maximum_roughness", String(e))
-    try: test_b_f20_grazing_incident_angle(ctx); ctx.record_pass("test_b_f20_grazing_incident_angle") except e: ctx.record_fail("test_b_f20_grazing_incident_angle", String(e))
-    try: test_b_f20_normal_incident_angle(ctx); ctx.record_pass("test_b_f20_normal_incident_angle") except e: ctx.record_fail("test_b_f20_normal_incident_angle", String(e))
-    try: test_b_f20_backfacing_view_cull(ctx); ctx.record_pass("test_b_f20_backfacing_view_cull") except e: ctx.record_fail("test_b_f20_backfacing_view_cull", String(e))
+    try:
+        test_b_f20_mirror_roughness_clamping(ctx)
+        ctx.record_pass("test_b_f20_mirror_roughness_clamping")
+    except e:
+        ctx.record_fail("test_b_f20_mirror_roughness_clamping", String(e))
+    try:
+        test_b_f20_maximum_roughness(ctx)
+        ctx.record_pass("test_b_f20_maximum_roughness")
+    except e:
+        ctx.record_fail("test_b_f20_maximum_roughness", String(e))
+    try:
+        test_b_f20_grazing_incident_angle(ctx)
+        ctx.record_pass("test_b_f20_grazing_incident_angle")
+    except e:
+        ctx.record_fail("test_b_f20_grazing_incident_angle", String(e))
+    try:
+        test_b_f20_normal_incident_angle(ctx)
+        ctx.record_pass("test_b_f20_normal_incident_angle")
+    except e:
+        ctx.record_fail("test_b_f20_normal_incident_angle", String(e))
+    try:
+        test_b_f20_backfacing_view_cull(ctx)
+        ctx.record_pass("test_b_f20_backfacing_view_cull")
+    except e:
+        ctx.record_fail("test_b_f20_backfacing_view_cull", String(e))
 
-    try: test_b_f21_reservoir_empty_initialization(ctx); ctx.record_pass("test_b_f21_reservoir_empty_initialization") except e: ctx.record_fail("test_b_f21_reservoir_empty_initialization", String(e))
-    try: test_b_f21_reservoir_single_candidate(ctx); ctx.record_pass("test_b_f21_reservoir_single_candidate") except e: ctx.record_fail("test_b_f21_reservoir_single_candidate", String(e))
-    try: test_b_f21_reservoir_m_cap_clamp(ctx); ctx.record_pass("test_b_f21_reservoir_m_cap_clamp") except e: ctx.record_fail("test_b_f21_reservoir_m_cap_clamp", String(e))
-    try: test_b_f21_reservoir_zero_target_pdf(ctx); ctx.record_pass("test_b_f21_reservoir_zero_target_pdf") except e: ctx.record_fail("test_b_f21_reservoir_zero_target_pdf", String(e))
-    try: test_b_f21_disocclusion_rejection(ctx); ctx.record_pass("test_b_f21_disocclusion_rejection") except e: ctx.record_fail("test_b_f21_disocclusion_rejection", String(e))
+    try:
+        test_b_f21_reservoir_empty_initialization(ctx)
+        ctx.record_pass("test_b_f21_reservoir_empty_initialization")
+    except e:
+        ctx.record_fail("test_b_f21_reservoir_empty_initialization", String(e))
+    try:
+        test_b_f21_reservoir_single_candidate(ctx)
+        ctx.record_pass("test_b_f21_reservoir_single_candidate")
+    except e:
+        ctx.record_fail("test_b_f21_reservoir_single_candidate", String(e))
+    try:
+        test_b_f21_reservoir_m_cap_clamp(ctx)
+        ctx.record_pass("test_b_f21_reservoir_m_cap_clamp")
+    except e:
+        ctx.record_fail("test_b_f21_reservoir_m_cap_clamp", String(e))
+    try:
+        test_b_f21_reservoir_zero_target_pdf(ctx)
+        ctx.record_pass("test_b_f21_reservoir_zero_target_pdf")
+    except e:
+        ctx.record_fail("test_b_f21_reservoir_zero_target_pdf", String(e))
+    try:
+        test_b_f21_disocclusion_rejection(ctx)
+        ctx.record_pass("test_b_f21_disocclusion_rejection")
+    except e:
+        ctx.record_fail("test_b_f21_disocclusion_rejection", String(e))
 
-    try: test_b_f22_zero_region_invalidation(ctx); ctx.record_pass("test_b_f22_zero_region_invalidation") except e: ctx.record_fail("test_b_f22_zero_region_invalidation", String(e))
-    try: test_b_f22_full_region_invalidation(ctx); ctx.record_pass("test_b_f22_full_region_invalidation") except e: ctx.record_fail("test_b_f22_full_region_invalidation", String(e))
-    try: test_b_f22_out_of_bounds_invalidation(ctx); ctx.record_pass("test_b_f22_out_of_bounds_invalidation") except e: ctx.record_fail("test_b_f22_out_of_bounds_invalidation", String(e))
-    try: test_b_f22_physical_tile_capacity(ctx); ctx.record_pass("test_b_f22_physical_tile_capacity") except e: ctx.record_fail("test_b_f22_physical_tile_capacity", String(e))
-    try: test_b_f22_repeated_invalidate_all(ctx); ctx.record_pass("test_b_f22_repeated_invalidate_all") except e: ctx.record_fail("test_b_f22_repeated_invalidate_all", String(e))
+    try:
+        test_b_f22_zero_region_invalidation(ctx)
+        ctx.record_pass("test_b_f22_zero_region_invalidation")
+    except e:
+        ctx.record_fail("test_b_f22_zero_region_invalidation", String(e))
+    try:
+        test_b_f22_full_region_invalidation(ctx)
+        ctx.record_pass("test_b_f22_full_region_invalidation")
+    except e:
+        ctx.record_fail("test_b_f22_full_region_invalidation", String(e))
+    try:
+        test_b_f22_out_of_bounds_invalidation(ctx)
+        ctx.record_pass("test_b_f22_out_of_bounds_invalidation")
+    except e:
+        ctx.record_fail("test_b_f22_out_of_bounds_invalidation", String(e))
+    try:
+        test_b_f22_physical_tile_capacity(ctx)
+        ctx.record_pass("test_b_f22_physical_tile_capacity")
+    except e:
+        ctx.record_fail("test_b_f22_physical_tile_capacity", String(e))
+    try:
+        test_b_f22_repeated_invalidate_all(ctx)
+        ctx.record_pass("test_b_f22_repeated_invalidate_all")
+    except e:
+        ctx.record_fail("test_b_f22_repeated_invalidate_all", String(e))
 
-    try: test_b_f23_empty_render_graph(ctx); ctx.record_pass("test_b_f23_empty_render_graph") except e: ctx.record_fail("test_b_f23_empty_render_graph", String(e))
-    try: test_b_f23_single_pass_execution(ctx); ctx.record_pass("test_b_f23_single_pass_execution") except e: ctx.record_fail("test_b_f23_single_pass_execution", String(e))
-    try: test_b_f23_thirty_two_passes_chain(ctx); ctx.record_pass("test_b_f23_thirty_two_passes_chain") except e: ctx.record_fail("test_b_f23_thirty_two_passes_chain", String(e))
-    try: test_b_f23_residency_streamer_capacity(ctx); ctx.record_pass("test_b_f23_residency_streamer_capacity") except e: ctx.record_fail("test_b_f23_residency_streamer_capacity", String(e))
-    try: test_b_f23_residency_zero_tick(ctx); ctx.record_pass("test_b_f23_residency_zero_tick") except e: ctx.record_fail("test_b_f23_residency_zero_tick", String(e))
+    try:
+        test_b_f23_empty_render_graph(ctx)
+        ctx.record_pass("test_b_f23_empty_render_graph")
+    except e:
+        ctx.record_fail("test_b_f23_empty_render_graph", String(e))
+    try:
+        test_b_f23_single_pass_execution(ctx)
+        ctx.record_pass("test_b_f23_single_pass_execution")
+    except e:
+        ctx.record_fail("test_b_f23_single_pass_execution", String(e))
+    try:
+        test_b_f23_thirty_two_passes_chain(ctx)
+        ctx.record_pass("test_b_f23_thirty_two_passes_chain")
+    except e:
+        ctx.record_fail("test_b_f23_thirty_two_passes_chain", String(e))
+    try:
+        test_b_f23_residency_streamer_capacity(ctx)
+        ctx.record_pass("test_b_f23_residency_streamer_capacity")
+    except e:
+        ctx.record_fail("test_b_f23_residency_streamer_capacity", String(e))
+    try:
+        test_b_f23_residency_zero_tick(ctx)
+        ctx.record_pass("test_b_f23_residency_zero_tick")
+    except e:
+        ctx.record_fail("test_b_f23_residency_zero_tick", String(e))
 
-    try: test_b_f24_empty_pack_encode(ctx); ctx.record_pass("test_b_f24_empty_pack_encode") except e: ctx.record_fail("test_b_f24_empty_pack_encode", String(e))
-    try: test_b_f24_single_byte_payload(ctx); ctx.record_pass("test_b_f24_single_byte_payload") except e: ctx.record_fail("test_b_f24_single_byte_payload", String(e))
-    try: test_b_f24_non_existent_file_read(ctx); ctx.record_pass("test_b_f24_non_existent_file_read") except e: ctx.record_fail("test_b_f24_non_existent_file_read", String(e))
-    try: test_b_f24_corrupt_pack_read(ctx); ctx.record_pass("test_b_f24_corrupt_pack_read") except e: ctx.record_fail("test_b_f24_corrupt_pack_read", String(e))
-    try: test_b_f24_alignment_boundary(ctx); ctx.record_pass("test_b_f24_alignment_boundary") except e: ctx.record_fail("test_b_f24_alignment_boundary", String(e))
+    try:
+        test_b_f24_empty_pack_encode(ctx)
+        ctx.record_pass("test_b_f24_empty_pack_encode")
+    except e:
+        ctx.record_fail("test_b_f24_empty_pack_encode", String(e))
+    try:
+        test_b_f24_single_byte_payload(ctx)
+        ctx.record_pass("test_b_f24_single_byte_payload")
+    except e:
+        ctx.record_fail("test_b_f24_single_byte_payload", String(e))
+    try:
+        test_b_f24_non_existent_file_read(ctx)
+        ctx.record_pass("test_b_f24_non_existent_file_read")
+    except e:
+        ctx.record_fail("test_b_f24_non_existent_file_read", String(e))
+    try:
+        test_b_f24_corrupt_pack_read(ctx)
+        ctx.record_pass("test_b_f24_corrupt_pack_read")
+    except e:
+        ctx.record_fail("test_b_f24_corrupt_pack_read", String(e))
+    try:
+        test_b_f24_alignment_boundary(ctx)
+        ctx.record_pass("test_b_f24_alignment_boundary")
+    except e:
+        ctx.record_fail("test_b_f24_alignment_boundary", String(e))
 
-    try: test_b_f25_coplanar_quadric_plane(ctx); ctx.record_pass("test_b_f25_coplanar_quadric_plane") except e: ctx.record_fail("test_b_f25_coplanar_quadric_plane", String(e))
-    try: test_b_f25_qem_target_ratio_1_0(ctx); ctx.record_pass("test_b_f25_qem_target_ratio_1_0") except e: ctx.record_fail("test_b_f25_qem_target_ratio_1_0", String(e))
-    try: test_b_f25_qem_target_minimum_tris(ctx); ctx.record_pass("test_b_f25_qem_target_minimum_tris") except e: ctx.record_fail("test_b_f25_qem_target_minimum_tris", String(e))
-    try: test_b_f25_quadric_off_plane_error(ctx); ctx.record_pass("test_b_f25_quadric_off_plane_error") except e: ctx.record_fail("test_b_f25_quadric_off_plane_error", String(e))
-    try: test_b_f25_lod_slice_error_monotonicity(ctx); ctx.record_pass("test_b_f25_lod_slice_error_monotonicity") except e: ctx.record_fail("test_b_f25_lod_slice_error_monotonicity", String(e))
+    try:
+        test_b_f25_coplanar_quadric_plane(ctx)
+        ctx.record_pass("test_b_f25_coplanar_quadric_plane")
+    except e:
+        ctx.record_fail("test_b_f25_coplanar_quadric_plane", String(e))
+    try:
+        test_b_f25_qem_target_ratio_1_0(ctx)
+        ctx.record_pass("test_b_f25_qem_target_ratio_1_0")
+    except e:
+        ctx.record_fail("test_b_f25_qem_target_ratio_1_0", String(e))
+    try:
+        test_b_f25_qem_target_minimum_tris(ctx)
+        ctx.record_pass("test_b_f25_qem_target_minimum_tris")
+    except e:
+        ctx.record_fail("test_b_f25_qem_target_minimum_tris", String(e))
+    try:
+        test_b_f25_quadric_off_plane_error(ctx)
+        ctx.record_pass("test_b_f25_quadric_off_plane_error")
+    except e:
+        ctx.record_fail("test_b_f25_quadric_off_plane_error", String(e))
+    try:
+        test_b_f25_lod_slice_error_monotonicity(ctx)
+        ctx.record_pass("test_b_f25_lod_slice_error_monotonicity")
+    except e:
+        ctx.record_fail("test_b_f25_lod_slice_error_monotonicity", String(e))
 
-    try: test_b_f26_clearcoat_boundaries(ctx); ctx.record_pass("test_b_f26_clearcoat_boundaries") except e: ctx.record_fail("test_b_f26_clearcoat_boundaries", String(e))
-    try: test_b_f26_sheen_roughness_boundaries(ctx); ctx.record_pass("test_b_f26_sheen_roughness_boundaries") except e: ctx.record_fail("test_b_f26_sheen_roughness_boundaries", String(e))
-    try: test_b_f26_thin_film_zero_thickness(ctx); ctx.record_pass("test_b_f26_thin_film_zero_thickness") except e: ctx.record_fail("test_b_f26_thin_film_zero_thickness", String(e))
-    try: test_b_f26_thin_film_1000nm_thickness(ctx); ctx.record_pass("test_b_f26_thin_film_1000nm_thickness") except e: ctx.record_fail("test_b_f26_thin_film_1000nm_thickness", String(e))
-    try: test_b_f26_reoriented_normal_identity(ctx); ctx.record_pass("test_b_f26_reoriented_normal_identity") except e: ctx.record_fail("test_b_f26_reoriented_normal_identity", String(e))
+    try:
+        test_b_f26_clearcoat_boundaries(ctx)
+        ctx.record_pass("test_b_f26_clearcoat_boundaries")
+    except e:
+        ctx.record_fail("test_b_f26_clearcoat_boundaries", String(e))
+    try:
+        test_b_f26_sheen_roughness_boundaries(ctx)
+        ctx.record_pass("test_b_f26_sheen_roughness_boundaries")
+    except e:
+        ctx.record_fail("test_b_f26_sheen_roughness_boundaries", String(e))
+    try:
+        test_b_f26_thin_film_zero_thickness(ctx)
+        ctx.record_pass("test_b_f26_thin_film_zero_thickness")
+    except e:
+        ctx.record_fail("test_b_f26_thin_film_zero_thickness", String(e))
+    try:
+        test_b_f26_thin_film_1000nm_thickness(ctx)
+        ctx.record_pass("test_b_f26_thin_film_1000nm_thickness")
+    except e:
+        ctx.record_fail("test_b_f26_thin_film_1000nm_thickness", String(e))
+    try:
+        test_b_f26_reoriented_normal_identity(ctx)
+        ctx.record_pass("test_b_f26_reoriented_normal_identity")
+    except e:
+        ctx.record_fail("test_b_f26_reoriented_normal_identity", String(e))
 
-    try: test_b_f27_default_workers_minimum(ctx); ctx.record_pass("test_b_f27_default_workers_minimum") except e: ctx.record_fail("test_b_f27_default_workers_minimum", String(e))
-    try: test_b_f27_pool_default_init(ctx); ctx.record_pass("test_b_f27_pool_default_init") except e: ctx.record_fail("test_b_f27_pool_default_init", String(e))
-    try: test_b_f27_pool_worker_count_sanity(ctx); ctx.record_pass("test_b_f27_pool_worker_count_sanity") except e: ctx.record_fail("test_b_f27_pool_worker_count_sanity", String(e))
-    try: test_b_f27_pipeline_cache_header_boundary(ctx); ctx.record_pass("test_b_f27_pipeline_cache_header_boundary") except e: ctx.record_fail("test_b_f27_pipeline_cache_header_boundary", String(e))
-    try: test_b_f27_pipeline_cache_version_boundary(ctx); ctx.record_pass("test_b_f27_pipeline_cache_version_boundary") except e: ctx.record_fail("test_b_f27_pipeline_cache_version_boundary", String(e))
+    try:
+        test_b_f27_default_workers_minimum(ctx)
+        ctx.record_pass("test_b_f27_default_workers_minimum")
+    except e:
+        ctx.record_fail("test_b_f27_default_workers_minimum", String(e))
+    try:
+        test_b_f27_pool_default_init(ctx)
+        ctx.record_pass("test_b_f27_pool_default_init")
+    except e:
+        ctx.record_fail("test_b_f27_pool_default_init", String(e))
+    try:
+        test_b_f27_pool_worker_count_sanity(ctx)
+        ctx.record_pass("test_b_f27_pool_worker_count_sanity")
+    except e:
+        ctx.record_fail("test_b_f27_pool_worker_count_sanity", String(e))
+    try:
+        test_b_f27_pipeline_cache_header_boundary(ctx)
+        ctx.record_pass("test_b_f27_pipeline_cache_header_boundary")
+    except e:
+        ctx.record_fail("test_b_f27_pipeline_cache_header_boundary", String(e))
+    try:
+        test_b_f27_pipeline_cache_version_boundary(ctx)
+        ctx.record_pass("test_b_f27_pipeline_cache_version_boundary")
+    except e:
+        ctx.record_fail("test_b_f27_pipeline_cache_version_boundary", String(e))
 
-    try: test_b_f28_empty_slots_allocation(ctx); ctx.record_pass("test_b_f28_empty_slots_allocation") except e: ctx.record_fail("test_b_f28_empty_slots_allocation", String(e))
-    try: test_b_f28_single_slot_allocation(ctx); ctx.record_pass("test_b_f28_single_slot_allocation") except e: ctx.record_fail("test_b_f28_single_slot_allocation", String(e))
-    try: test_b_f28_simd_column_boundaries(ctx); ctx.record_pass("test_b_f28_simd_column_boundaries") except e: ctx.record_fail("test_b_f28_simd_column_boundaries", String(e))
-    try: test_b_f28_archetype_registry_name_lookup(ctx); ctx.record_pass("test_b_f28_archetype_registry_name_lookup") except e: ctx.record_fail("test_b_f28_archetype_registry_name_lookup", String(e))
-    try: test_b_f28_entity_handle_zero_unpack(ctx); ctx.record_pass("test_b_f28_entity_handle_zero_unpack") except e: ctx.record_fail("test_b_f28_entity_handle_zero_unpack", String(e))
+    try:
+        test_b_f28_empty_slots_allocation(ctx)
+        ctx.record_pass("test_b_f28_empty_slots_allocation")
+    except e:
+        ctx.record_fail("test_b_f28_empty_slots_allocation", String(e))
+    try:
+        test_b_f28_single_slot_allocation(ctx)
+        ctx.record_pass("test_b_f28_single_slot_allocation")
+    except e:
+        ctx.record_fail("test_b_f28_single_slot_allocation", String(e))
+    try:
+        test_b_f28_simd_column_boundaries(ctx)
+        ctx.record_pass("test_b_f28_simd_column_boundaries")
+    except e:
+        ctx.record_fail("test_b_f28_simd_column_boundaries", String(e))
+    try:
+        test_b_f28_archetype_registry_name_lookup(ctx)
+        ctx.record_pass("test_b_f28_archetype_registry_name_lookup")
+    except e:
+        ctx.record_fail("test_b_f28_archetype_registry_name_lookup", String(e))
+    try:
+        test_b_f28_entity_handle_zero_unpack(ctx)
+        ctx.record_pass("test_b_f28_entity_handle_zero_unpack")
+    except e:
+        ctx.record_fail("test_b_f28_entity_handle_zero_unpack", String(e))
 
-    try: test_b_f29_zero_elapsed_duration(ctx); ctx.record_pass("test_b_f29_zero_elapsed_duration") except e: ctx.record_fail("test_b_f29_zero_elapsed_duration", String(e))
-    try: test_b_f29_monotonic_timestamp_ordering(ctx); ctx.record_pass("test_b_f29_monotonic_timestamp_ordering") except e: ctx.record_fail("test_b_f29_monotonic_timestamp_ordering", String(e))
-    try: test_b_f29_profiler_microsecond_precision(ctx); ctx.record_pass("test_b_f29_profiler_microsecond_precision") except e: ctx.record_fail("test_b_f29_profiler_microsecond_precision", String(e))
-    try: test_b_f29_large_frame_time_profiling(ctx); ctx.record_pass("test_b_f29_large_frame_time_profiling") except e: ctx.record_fail("test_b_f29_large_frame_time_profiling", String(e))
-    try: test_b_f29_gpu_timestamp_frequency_scaling(ctx); ctx.record_pass("test_b_f29_gpu_timestamp_frequency_scaling") except e: ctx.record_fail("test_b_f29_gpu_timestamp_frequency_scaling", String(e))
+    try:
+        test_b_f29_zero_elapsed_duration(ctx)
+        ctx.record_pass("test_b_f29_zero_elapsed_duration")
+    except e:
+        ctx.record_fail("test_b_f29_zero_elapsed_duration", String(e))
+    try:
+        test_b_f29_monotonic_timestamp_ordering(ctx)
+        ctx.record_pass("test_b_f29_monotonic_timestamp_ordering")
+    except e:
+        ctx.record_fail("test_b_f29_monotonic_timestamp_ordering", String(e))
+    try:
+        test_b_f29_profiler_microsecond_precision(ctx)
+        ctx.record_pass("test_b_f29_profiler_microsecond_precision")
+    except e:
+        ctx.record_fail("test_b_f29_profiler_microsecond_precision", String(e))
+    try:
+        test_b_f29_large_frame_time_profiling(ctx)
+        ctx.record_pass("test_b_f29_large_frame_time_profiling")
+    except e:
+        ctx.record_fail("test_b_f29_large_frame_time_profiling", String(e))
+    try:
+        test_b_f29_gpu_timestamp_frequency_scaling(ctx)
+        ctx.record_pass("test_b_f29_gpu_timestamp_frequency_scaling")
+    except e:
+        ctx.record_fail("test_b_f29_gpu_timestamp_frequency_scaling", String(e))
 
     ren.shutdown()
 

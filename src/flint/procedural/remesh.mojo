@@ -94,20 +94,20 @@ struct _CornerMesh(Movable):
             return out^
         out.append(h0)
         var h = self.tw[_prv(h0)]
-        var guard = 0
-        while h >= 0 and h != h0 and guard < 4096:
+        var iteration_guard = 0
+        while h >= 0 and h != h0 and iteration_guard < 4096:
             out.append(h)
             h = self.tw[_prv(h)]
-            guard += 1
+            iteration_guard += 1
         if h < 0:
             # boundary: walk the other way
             var t = self.tw[h0]
-            guard = 0
-            while t >= 0 and guard < 4096:
+            iteration_guard = 0
+            while t >= 0 and iteration_guard < 4096:
                 var g = _nxt(t)
                 out.append(g)
                 t = self.tw[g]
-                guard += 1
+                iteration_guard += 1
         return out^
 
     def is_boundary_vertex(self, v: Int) -> Bool:
@@ -203,11 +203,11 @@ def _build(mesh: NativeMesh, feature_cos: Float32) -> _CornerMesh:
             # rewind to the fan start (boundary) then sweep it
             var start = h0
             var t = m.tw[start]
-            var guard = 0
-            while t >= 0 and _nxt(t) != h0 and guard < 4096:
+            var iteration_guard = 0
+            while t >= 0 and _nxt(t) != h0 and iteration_guard < 4096:
                 start = _nxt(t)
                 t = m.tw[start]
-                guard += 1
+                iteration_guard += 1
             var vid = v
             if not first:
                 vid = m.nv()
@@ -216,23 +216,23 @@ def _build(mesh: NativeMesh, feature_cos: Float32) -> _CornerMesh:
             first = False
             m.vc[vid] = start
             var h = start
-            guard = 0
-            while h >= 0 and not seen[h] and guard < 4096:
+            iteration_guard = 0
+            while h >= 0 and not seen[h] and iteration_guard < 4096:
                 seen[h] = True
                 m.fv[h] = vid
                 h = m.tw[_prv(h)]
-                guard += 1
+                iteration_guard += 1
             # boundary fan: also sweep the other way from h0
             t = m.tw[h0]
-            guard = 0
-            while t >= 0 and guard < 4096:
+            iteration_guard = 0
+            while t >= 0 and iteration_guard < 4096:
                 var g = _nxt(t)
                 if seen[g]:
                     break
                 seen[g] = True
                 m.fv[g] = vid
                 t = m.tw[g]
-                guard += 1
+                iteration_guard += 1
     # constraints: boundary + sharp edges
     for h in range(m.nf() * 3):
         var o = m.tw[h]

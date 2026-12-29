@@ -1089,7 +1089,7 @@ def _smooth_param(mut tr: KlattTrack, p: Int):
 
 
 def build_track(ps: String, wflags: List[Int], voice: FormantVoice, tab: List[PhonemeDef], loci: List[Locus]) -> KlattTrack:
-    """misaki phoneme string (+ optional per-codepoint word flags) -> Klatt parameter track."""
+    """`misaki` phoneme string (+ optional per-codepoint word flags) -> Klatt parameter track."""
     var segs = parse_phonemes(ps, tab)
     var seed = _hash_str(ps, UInt32(voice.id + 7) * UInt32(0x9E3779B9))
     if len(segs) == 0:

@@ -95,7 +95,7 @@ def _selected_attention(
         var order = stable_order(order_keys)
         # Upstream requests an unsorted top-k lookup. Visit the selected blocks
         # in stable score order on both backends for repeatable accumulation.
-        var peaks = List[Float32](length=rows, fill=-Float32.MAX)
+        var peaks = List[Float32](length=rows, fill=-Float32.max)
         var totals = List[Float32](length=rows, fill=0)
         for selected in range(keep):
             var offset = order[selected] * bk

@@ -91,7 +91,7 @@ def _fx_temporal_grade(mut dsl: ShaderDsl, inp: ImageEffectInputs) -> GpuVec3:
 
 
 def _contains(haystack: String, needle: String) -> Bool:
-    return haystack.find(needle) >= 0
+    return haystack.find(needle).or_else(-1) >= 0
 
 
 def test_surface_shader_wpo_multislot_transpilation() raises:

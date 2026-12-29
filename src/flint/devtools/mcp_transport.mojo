@@ -211,8 +211,8 @@ def _resolve_packaged_flpk_name(manifest_path: String) -> String:
             if (
                 val == "."
                 or val == ".."
-                or val.find("/") >= 0
-                or val.find("..") >= 0
+                or val.find("/").or_else(-1) >= 0
+                or val.find("..").or_else(-1) >= 0
                 or _has_forbidden_path_bytes(val)
             ):
                 return String("")
@@ -244,7 +244,7 @@ def _is_protected_segment(seg: String) -> Bool:
 
 def _abs_path_has_hidden_segment(abs_path: String) -> Bool:
     """True when an absolute path walks through any hidden directory or names a hidden file."""
-    return abs_path.find("/.") >= 0
+    return abs_path.find("/.").or_else(-1) >= 0
 
 
 def _split_and_reject_dotdot(raw_path: String) raises -> List[String]:
@@ -410,7 +410,7 @@ def sanitize_output_path(workspace_root: String, user_path: String) raises -> St
 def _ensure_private_dir_0700(dir_path: String, expected_uid: UInt32) -> Bool:
     if dir_path.byte_length() == 0 or _has_forbidden_path_bytes(dir_path) or not dir_path.startswith("/"):
         return False
-    if dir_path.find("..") >= 0:
+    if dir_path.find("..").or_else(-1) >= 0:
         return False
     var pdir = parent_directory(dir_path)
     if pdir.byte_length() > 0 and pdir != "/" and pdir != ".":
@@ -585,8 +585,8 @@ def send_all_bounded(
         return False
     if length == 0:
         return True
-    var ptr = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=addr)
-    var sp = Span[UInt8, ImmutAnyOrigin](unsafe_ptr=ptr, length=length)
+    var ptr = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=addr)
+    var sp = Span[UInt8, ImmAnyOrigin](unsafe_ptr=ptr, length=length)
     return send_span_bounded(fd, sp, timeout_ms=timeout_ms, is_socket=is_socket)
 
 
@@ -1364,7 +1364,11 @@ def _mcp_tools_list_json(structured: Bool = False) -> String:
     out += '{"name":"scene.import_sfm_poses","description":"Imports commercial-safe COLMAP or TUM SfM camera trajectories (or runs the synthetic orbit benchmark), converts OpenCV poses to Flint Y-up, optionally runs coarse pose-graph averaging + adaptive-stopping bundle refinement and keyframe SLERP interpolation, and optionally exports COLMAP/TUM outputs inside workspace_root.","inputSchema":{"type":"object","properties":{"tum_path":{"type":"string"},"colmap_dir":{"type":"string"},"demo_orbit":{"type":"boolean"},"refine":{"type":"boolean"},"interp_fps":{"type":"integer"},"tum_out":{"type":"string"},"colmap_out_dir":{"type":"string"}}}},'
     out += '{"name":"cad.plan_and_validate","description":"Validates a parametric architectural or level-greybox floorplan preset via area-balance accounting, BFS door connectivity, 3-tier spatial audit, and DXF readback verification, and optionally writes .dxf, .svg, .html report, and 3D .glb greybox inside workspace_root.","inputSchema":{"type":"object","properties":{"preset":{"type":"string"},"dxf_out":{"type":"string"},"svg_out":{"type":"string"},"html_out":{"type":"string"},"glb_out":{"type":"string"}}}},'
     out += '{"name":"render.bake_octa_impostor","description":"Bakes a hemi-octahedral parallax impostor atlas (albedo+AO, normal+spread, depth+coverage) from a workspace .glb or procedural preset, verifies parallax ray-march hit quality, and optionally writes atlas PNGs inside workspace_root.","inputSchema":{"type":"object","properties":{"glb_path":{"type":"string"},"preset":{"type":"string"},"grid_n":{"type":"integer"},"cell_res":{"type":"integer"},"albedo_png_out":{"type":"string"},"normal_png_out":{"type":"string"},"depth_png_out":{"type":"string"}}}},'
-    out += '{"name":"scene.build_city_world","description":"Builds a real-scale twilight waterfront city world from workspace GeoJSON/CityGML PLATEAU data or the Yokohama Minato Mirai demo (up to 2,559+ buildings), extrudes skyline + Ferris wheel + rooftop beacons, and optionally writes a 3D .glb and spline drone flyover .gif/.y4m/.png inside workspace_root.","inputSchema":{"type":"object","properties":{"gis_path":{"type":"string"},"buildings":{"type":"integer"},"glb_out":{"type":"string"},"flyover_gif_out":{"type":"string"},"flyover_y4m_out":{"type":"string"},"hero_png_out":{"type":"string"},"width":{"type":"integer"},"height":{"type":"integer"},"frames":{"type":"integer"}}}}'
+    out += '{"name":"scene.build_city_world","description":"Builds a real-scale twilight waterfront city world from workspace GeoJSON/CityGML PLATEAU data or the Yokohama Minato Mirai demo (up to 2,559+ buildings), extrudes skyline + Ferris wheel + rooftop beacons, and optionally writes a 3D .glb and spline drone flyover .gif/.y4m/.png inside workspace_root.","inputSchema":{"type":"object","properties":{"gis_path":{"type":"string"},"buildings":{"type":"integer"},"glb_out":{"type":"string"},"flyover_gif_out":{"type":"string"},"flyover_y4m_out":{"type":"string"},"hero_png_out":{"type":"string"},"width":{"type":"integer"},"height":{"type":"integer"},"frames":{"type":"integer"}}}},'
+    out += '{"name":"anim.neko_animator","description":"Runs the Pure-Mojo Neko-Animator engine (6-ecosystem auto-rig, analytic 2-bone IK + pole hints, timeline Pin bars, 8 Ninja moves, 18-pt OpenPose fitter, binary glTF 2.0 .glb baker, squat foot-slide audit & character-POV MCP session).","inputSchema":{"type":"object","properties":{"mode":{"type":"string","enum":["demo","presets","agent","all"]},"out_dir":{"type":"string"}}}},'
+    out += '{"name":"cad.agent_verify","description":"Runs the Pure-Mojo CADIO-parity Co-Edit CAD Agent session, motor-plate pilot-fit suite, E1-E4 analytic/robustness/unseen/rule evidence suite, or typed verb catalog.","inputSchema":{"type":"object","properties":{"mode":{"type":"string","enum":["demo","fit-test","e1-e4","tools"]},"work_dir":{"type":"string"}}}},'
+    out += '{"name":"render.threert_benchmark","description":"Runs the Pure-Mojo ThreeRT flat Scene-Packet Bridge, CIE D65 CIELAB dE76 scorer, and Hybrid RT vs Plain Raster benchmark (optional NVIDIA Vulkan verification).","inputSchema":{"type":"object","properties":{"scene":{"type":"string","enum":["porcelain_gallery","solar_orrery","neon_circuit","kaleido_orbs"]},"merged":{"type":"boolean"},"ray_scale":{"type":"string"},"sampling":{"type":"string"},"verify_vulkan":{"type":"boolean"}}}},'
+    out += '{"name":"shader.compile_mojo_wgsl","description":"Compiles a Pure-Mojo 1.3 GPU shader preset (raymarch, compute, texture_pbr, workgroup_reduce) to validated WebGPU WGSL + full-body SPIR-V 1.5 binary with optimization telemetry.","inputSchema":{"type":"object","properties":{"preset":{"type":"string","enum":["raymarch","compute","texture_pbr","workgroup_reduce"]},"opt_level":{"type":"integer"}}}}'
     out += "]}"
     if structured:
         return out.replace('"inputSchema":', '"outputSchema":{"type":"object"},"inputSchema":')
@@ -1571,6 +1575,10 @@ def mcp_tool_is_mutating(tool_name: String) -> Bool:
         or tool_name == "anim.list_sockets"
         or tool_name == "anim.job_status"
         or tool_name == "gen.job_status"
+        or tool_name == "anim.neko_animator"
+        or tool_name == "cad.agent_verify"
+        or tool_name == "render.threert_benchmark"
+        or tool_name == "shader.compile_mojo_wgsl"
     ):
         return False
     return True
@@ -1702,8 +1710,8 @@ def mcp_consume_once_grant(
     var i = len(once_allow_tools) - 1
     while i >= 0:
         var g = once_allow_tools[i]
-        var sep_t = g.find("\x1e")
-        var sep_a = g.find("\x1f")
+        var sep_t = g.find("\x1e").or_else(-1)
+        var sep_a = g.find("\x1f").or_else(-1)
         if sep_t < 0 or sep_a < sep_t:
             _ = once_allow_tools.pop(i)  # malformed
             i -= 1
@@ -2724,7 +2732,7 @@ struct McpHttpRequest(Copyable, Movable):
         self.body = String()
 
     def wants_sse(self) -> Bool:
-        return self.accept.find("text/event-stream") >= 0
+        return self.accept.find("text/event-stream").or_else(-1) >= 0
 
 
 def _ascii_lower_str(s: String) -> String:
@@ -2811,7 +2819,7 @@ def parse_mcp_http_request(raw: List[UInt8]) -> McpHttpRequest:
         var line = String(lines[li])
         if _has_crlf_or_nul(line):
             return req^
-        var colon = line.find(":")
+        var colon = line.find(":").or_else(-1)
         if colon <= 0:
             return req^
         var k_raw = String(line[byte=0:colon])
@@ -2944,7 +2952,7 @@ def mcp_paginate_tools_list_json(
     var n = len(b)
     # Locate start of the tools array '['
     var arr_start = -1
-    var key_pos = full_tools_json.find('"tools"')
+    var key_pos = full_tools_json.find('"tools"').or_else(-1)
     if key_pos >= 0:
         var p = key_pos + 7
         while p < n and b[p] != 91:  # '['

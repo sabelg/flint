@@ -1,0 +1,246 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Flint ThreadFit — Pure-Mojo WASM + WebGPU Cloth Cutting &amp; Multi-Layer Studio</title>
+  <style>
+    :root {
+      --bg: #0c1017;
+      --panel: #121823;
+      --panel-2: #182130;
+      --border: #263449;
+      --text: #eef2f8;
+      --muted: #93a4bc;
+      --gold: #fbbf24;
+      --accent: #38bdf8;
+      --emerald: #34d399;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%; height: 100%;
+      background: var(--bg); color: var(--text);
+      font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-size: 13px; overflow: hidden;
+    }
+    .hidden { display: none !important; }
+    .shell {
+      display: grid;
+      grid-template-rows: 50px 1fr 28px;
+      grid-template-columns: 288px 1fr;
+      width: 100vw; height: 100vh;
+    }
+    header {
+      grid-column: 1 / -1;
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 0 14px;
+      background: linear-gradient(180deg, #161e2c 0%, #111824 100%);
+      border-bottom: 1px solid var(--border);
+      gap: 10px;
+    }
+    .brand { display: flex; align-items: center; gap: 9px; font-weight: 700; font-size: 14px; white-space: nowrap; }
+    .brand-dot {
+      width: 10px; height: 10px; border-radius: 50%;
+      background: linear-gradient(135deg, var(--gold), #f97316);
+      box-shadow: 0 0 10px rgba(251, 191, 36, 0.7);
+    }
+    .pill-tag {
+      font-size: 10px; font-weight: 600; padding: 2px 7px; border-radius: 999px;
+      background: rgba(251, 191, 36, 0.14); color: var(--gold);
+      border: 1px solid rgba(251, 191, 36, 0.36);
+    }
+    .row { display: flex; align-items: center; gap: 6px; }
+    button {
+      font: inherit; font-size: 12px; white-space: nowrap;
+      color: var(--text); background: var(--panel-2);
+      border: 1px solid var(--border); border-radius: 7px;
+      padding: 5px 10px; cursor: pointer;
+      transition: background 0.14s ease, border-color 0.14s ease;
+    }
+    button:hover { border-color: #425a7c; background: #1e2b40; }
+    button.active {
+      background: rgba(251, 191, 36, 0.18);
+      border-color: var(--gold); color: #fff8dc; font-weight: 600;
+    }
+    button.gold-btn {
+      background: linear-gradient(135deg, #d97706, #f59e0b);
+      border-color: #fbbf24; color: #0c1017; font-weight: 700;
+    }
+    button.cyan-btn {
+      background: rgba(56, 189, 248, 0.16);
+      border-color: var(--accent); color: #e0f2fe; font-weight: 600;
+    }
+
+    aside {
+      background: var(--panel); border-right: 1px solid var(--border);
+      padding: 11px; overflow-y: auto;
+      display: flex; flex-direction: column; gap: 10px;
+    }
+    .card {
+      background: var(--panel-2); border: 1px solid var(--border);
+      border-radius: 9px; padding: 10px;
+    }
+    .sec-title {
+      font-size: 10px; font-weight: 700; letter-spacing: 0.08em;
+      text-transform: uppercase; color: var(--muted); margin-bottom: 7px;
+    }
+    .btn-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+    .fabric-grid { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 5px; }
+    .fabric-grid button {
+      display: flex; flex-direction: column; align-items: center; gap: 1px;
+      padding: 6px 4px; font-size: 11px;
+    }
+    .fabric-grid button small { font-size: 9px; color: var(--muted); font-weight: 400; }
+    .fabric-grid button.active small { color: #fde68a; }
+
+    .ctrl-line {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 8px; margin-top: 6px; font-size: 12px;
+    }
+    .ctrl-line input[type="range"] { flex: 1; accent-color: var(--gold); }
+    .checks { display: flex; flex-wrap: wrap; gap: 8px 12px; margin-top: 7px; }
+    .checks label { display: flex; align-items: center; gap: 5px; color: var(--muted); cursor: pointer; font-size: 12px; }
+    .checks input { accent-color: var(--gold); }
+
+    .kv-grid { display: grid; grid-template-columns: 1fr auto; gap: 5px 8px; font-size: 12px; }
+    .kv-k { color: var(--muted); }
+    .kv-v { font-weight: 600; font-variant-numeric: tabular-nums; text-align: right; }
+
+    main { position: relative; overflow: hidden; background: var(--bg); }
+    #viewport-3d { width: 100%; height: 100%; display: block; cursor: crosshair; }
+
+    .hud-bottom-left {
+      position: absolute; left: 14px; bottom: 14px;
+      max-width: calc(100% - 210px);
+      display: flex; align-items: center; flex-wrap: wrap; gap: 10px;
+      padding: 7px 12px; border-radius: 8px;
+      background: rgba(14, 20, 30, 0.86);
+      border: 1px solid rgba(251, 191, 36, 0.30);
+      backdrop-filter: blur(8px);
+      font-size: 11px; font-variant-numeric: tabular-nums;
+      pointer-events: none;
+    }
+    .hud-sep { color: #3a4c67; }
+    .hud-gold { color: var(--gold); font-weight: 600; }
+    .hud-ok { color: var(--emerald); font-weight: 600; }
+
+    footer {
+      grid-column: 1 / -1;
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 0 205px 0 14px;
+      background: #0b0f17; border-top: 1px solid var(--border);
+      font-size: 11px; color: var(--muted); gap: 12px;
+      white-space: nowrap; overflow: hidden;
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <header>
+      <div class="brand">
+        <span class="brand-dot"></span>
+        <span>Flint ThreadFit</span>
+        <span class="pill-tag">Mojo WASM · WebGPU</span>
+      </div>
+
+      <div class="row">
+        <button class="active" data-mode="0">Cut &amp; Pull Lab</button>
+        <button data-mode="1">Multi-Layer Wind Tunnel</button>
+      </div>
+
+      <div class="row" id="cut-header-actions">
+        <button class="gold-btn" id="btn-demo-cut">Slow-Mo Diagonal Cut</button>
+        <button id="btn-rehang">Rehang (R)</button>
+      </div>
+      <div class="row hidden" id="run-header-actions">
+        <button class="gold-btn" id="btn-brake">Hard Brake (Space)</button>
+        <button class="cyan-btn" onclick="window.__flintThreadFit.setMode(1)">Reset Run</button>
+      </div>
+    </header>
+
+    <aside>
+      <div class="card" id="sec-cut-tools">
+        <div class="sec-title">Interaction Tool (Left-Drag)</div>
+        <div class="btn-2">
+          <button class="active" id="btn-tool-cut">Cut Blade</button>
+          <button id="btn-tool-grab">Grab &amp; Flick</button>
+        </div>
+        <div class="btn-2" style="margin-top:6px;">
+          <button id="btn-pause">Pause (Space)</button>
+          <button id="btn-step">Step +1 (.)</button>
+        </div>
+        <div style="font-size:11px;color:var(--muted);margin-top:7px;">
+          Drag across fabric to slice with gold edges. Right-drag to orbit, scroll to zoom.
+        </div>
+      </div>
+
+      <div class="card" id="sec-fabrics">
+        <div class="sec-title">9 Calibrated Fabric Presets (Preserves Cuts)</div>
+        <div class="fabric-grid" id="fabric-grid"></div>
+      </div>
+
+      <div class="card hidden" id="sec-layers">
+        <div class="sec-title">Ordered Multi-Layer Garments (Inside-Out)</div>
+        <div class="checks" style="flex-direction:column;gap:7px;">
+          <label><input type="checkbox" id="chk-skirt" checked /> Layer 0: Inner Pleated Skirt (Indigo)</label>
+          <label><input type="checkbox" id="chk-coat" checked /> Layer 1: Outer Flowing Coat (Camel)</label>
+          <label><input type="checkbox" id="chk-sash" checked /> Layer 2: Flowing Silk Sash (Crimson)</label>
+          <label><input type="checkbox" id="chk-form" checked /> Articulated Body Form &amp; Shoes</label>
+          <label><input type="checkbox" id="chk-autorun" checked /> Auto Sprint &amp; Brake Cycle (or WASD)</label>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="sec-title">Airflow &amp; Contact Solver</div>
+        <div class="ctrl-line">
+          <span class="kv-k">Crosswind</span>
+          <input type="range" id="wind-slider" min="0" max="14" step="0.2" value="2.4" />
+          <span class="kv-v" id="wind-val">2.4 m/s</span>
+        </div>
+        <div class="btn-2" style="margin-top:8px;">
+          <button class="active" id="btn-sub-std">Standard (5×)</button>
+          <button id="btn-sub-fine">Fine (12×)</button>
+        </div>
+        <div class="checks">
+          <label><input type="checkbox" id="chk-print" checked /> Atelier Print</label>
+          <label><input type="checkbox" id="chk-wire" /> Physics Mesh</label>
+          <label><input type="checkbox" id="chk-sleep" /> Sleep Map</label>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="sec-title">Solver Telemetry</div>
+        <div class="kv-grid">
+          <span class="kv-k">Mesh Topology</span><span class="kv-v" id="stat-verts">—</span>
+          <span class="kv-k">Cut Topology</span><span class="kv-v" id="stat-cuts" style="color:var(--gold)">—</span>
+          <span class="kv-k">Local Sleep</span><span class="kv-v" id="stat-sleep" style="color:var(--accent)">—</span>
+          <span class="kv-k">Ordered Contact</span><span class="kv-v" id="stat-clips" style="color:var(--emerald)">—</span>
+          <span class="kv-k">WASM Step Time</span><span class="kv-v" id="stat-simms">—</span>
+        </div>
+      </div>
+    </aside>
+
+    <main>
+      <canvas id="viewport-3d"></canvas>
+      <div class="hud-bottom-left">
+        <span class="hud-gold" id="hud-mode">—</span>
+        <span class="hud-sep">·</span>
+        <span class="hud-ok" id="hud-cuts">—</span>
+        <span class="hud-sep">·</span>
+        <span id="hud-sleep">—</span>
+        <span class="hud-sep">·</span>
+        <span id="hud-sim">—</span>
+        <span class="hud-sep">·</span>
+        <span id="hud-fps">60 FPS</span>
+      </div>
+    </main>
+
+    <footer>
+      <span id="status-bar">Ready.</span>
+      <span>100% Pure-Mojo 1.3 WASM (23.3 KiB) · WebGPU 4× MSAA</span>
+    </footer>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

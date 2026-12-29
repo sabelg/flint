@@ -247,7 +247,7 @@ def has_neural_tts_provider() -> Bool:
 def _slot_init() -> Optional[Pointer[NoneType, MutUntrackedOrigin]]:
     var raw = external_call["calloc", Int](Int(1), max(64, size_of[_KokoroSlot]()))
     var p = Pointer[_KokoroSlot, MutAnyOrigin](unsafe_from_address=raw)
-    __get_address_as_uninit_lvalue(p._mlir_value) = _KokoroSlot()
+    p.unsafe_write(_KokoroSlot())
     return Pointer[NoneType, MutUntrackedOrigin](unsafe_from_address=raw)
 
 
@@ -1265,7 +1265,7 @@ def win32_uia_notify_focus_node(node: A11yNode) -> Bool:
 
 
 def macos_nsaccessibility_post_announcement(text: String, interrupt: Bool = False) -> Bool:
-    """macOS NSAccessibility bridge hook posting `NSAccessibilityAnnouncementRequestedNotification`
+    """`macOS` NSAccessibility bridge hook posting `NSAccessibilityAnnouncementRequestedNotification`
     to `NSApplication.sharedApplication` via `AppKit.framework`."""
     if text.byte_length() == 0:
         return False
@@ -1359,7 +1359,7 @@ struct SpeechUtterance(Copyable, Movable):
 def _extract_dbus_unix_path(addr: String) -> String:
     """Extracts a filesystem socket path from `unix:path=/run/user/.../bus` (or empty if abstract/missing)."""
     var key = String("unix:path=")
-    var pos = addr.find(key)
+    var pos = addr.find(key).or_else(-1)
     if pos < 0:
         return String()
     var start = pos + key.byte_length()

@@ -231,7 +231,7 @@ struct Scheduler(Copyable, Movable):
         return out^
 
     def step(self, eps: List[Float32], i: Int, x: List[Float32], mut gen: TorchGenerator) raises -> List[Float32]:
-        """x_{t-1} from the model output at step i (DDIM eta 0 / Euler / LCM)."""
+        """`x_`{t-1} from the model output at step i (DDIM eta 0 / Euler / LCM)."""
         var n = len(x)
         var out = List[Float32](length=n, fill=0.0)
         var t = Int(self.timesteps[i])
@@ -299,7 +299,7 @@ struct Scheduler(Copyable, Movable):
 
 
 def rescale_zero_terminal_snr(mut s: Scheduler, set_alpha_to_one: Bool = False):
-    """diffusers `rescale_zero_terminal_snr` (Lin et al. 2023, used by Marigold v1.1 and other
+    """`diffusers` `rescale_zero_terminal_snr` (Lin et al. 2023, used by Marigold v1.1 and other
     v-prediction fine-tunes): shift / scale sqrt(alphas_cumprod) so the last step has zero SNR,
     then rebuild betas and alphas_cumprod, all in float32 like the PyTorch reference."""
     var n = s.train_steps
@@ -349,7 +349,7 @@ def guidance_embedding(w: Float32, dim: Int) -> List[Float32]:
 
 def timestep_embedding(t: Float64, dim: Int, flip_sin_to_cos: Bool = True, shift: Float64 = 0.0,
                        max_period: Float64 = 10000.0) -> List[Float32]:
-    """diffusers `get_timestep_embedding` for one timestep (float32 math as in PyTorch)."""
+    """`diffusers` `get_timestep_embedding` for one timestep (float32 math as in PyTorch)."""
     var half = dim // 2
     var out = List[Float32](length=dim, fill=0.0)
     var lm = Float32(-log(max_period))

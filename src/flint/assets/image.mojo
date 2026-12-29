@@ -62,7 +62,7 @@ struct BitReader(Copyable, Movable):
 
     @always_inline
     def refill(mut self):
-        var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=self.ptr)
+        var p = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=self.ptr)
         while self.bit_count <= 48 and self.position < self.length:
             self.bit_buf |= UInt64(p[unsafe_offset=self.position]) << UInt64(self.bit_count)
             self.position += 1
@@ -363,7 +363,7 @@ def paeth(a: Int, b: Int, c: Int) -> Int:
 
 
 @always_inline
-def _png_unpack_subbyte(row_ptr: Pointer[UInt8, ImmutAnyOrigin], x: Int, bit_depth: Int) -> Int:
+def _png_unpack_subbyte(row_ptr: Pointer[UInt8, ImmAnyOrigin], x: Int, bit_depth: Int) -> Int:
     """Unpacks 1-, 2-, or 4-bit MSB-first PNG sample at pixel index `x`."""
     if bit_depth == 8:
         return Int(row_ptr[unsafe_offset=x])
@@ -508,7 +508,7 @@ def decode_png(data: List[UInt8], maximum_size: Int = 1024) -> NativeImage:
 
     var scan_base = Int(scanlines.unsafe_ptr())
     for y in range(height):
-        var row_ptr = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=scan_base + y * stride)
+        var row_ptr = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=scan_base + y * stride)
         var dst_row = y * width
         if color_type == 6 and bit_depth == 8:
             for x in range(width):
@@ -681,10 +681,10 @@ def encode_png(mut pixels: List[UInt32], width: Int, height: Int, software: Stri
     if width <= 0 or height <= 0:
         return List[UInt8]()
     var channels = 4 if alpha else 3
-    if width > (Int.MAX - 1) // channels:
+    if width > (Int.max - 1) // channels:
         return List[UInt8]()
     var row_bytes = width * channels + 1
-    if height > Int.MAX // row_bytes or width > Int.MAX // height or len(pixels) < width * height:
+    if height > Int.max // row_bytes or width > Int.max // height or len(pixels) < width * height:
         return List[UInt8]()
     var output = List[UInt8]()
     var signature = [137, 80, 78, 71, 13, 10, 26, 10]
@@ -747,7 +747,7 @@ def encode_png(mut pixels: List[UInt32], width: Int, height: Int, software: Stri
 def write_png(path: String, mut pixels: List[UInt32], width: Int, height: Int, stamped: Bool = True) -> Bool:
     """A PNG with the build stamp in a text chunk. References compared over time
     (tests/golden/shots) are written unstamped, so they change only with their pixels."""
-    if width <= 0 or height <= 0 or width > Int.MAX // height or len(pixels) < width * height:
+    if width <= 0 or height <= 0 or width > Int.max // height or len(pixels) < width * height:
         return False
     var data = encode_png(pixels, width, height, ("Flint " + build_stamp()) if stamped else String())
     if len(data) == 0:

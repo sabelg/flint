@@ -207,10 +207,10 @@ def test_graph_inspector_and_timeline_fixes() raises:
     assert_true(gi.params[0].value > Float32(2.2) and gi.params[0].value < Float32(2.3))
 
     var bt_ej = gi.eject_to_mojo()
-    assert_true(bt_ej[1].find("begin_selector()") >= 0, "Ejected BT must include selector")
-    assert_true(bt_ej[1].find("begin_sequence()") >= 0, "Ejected BT must traverse edges into child sequence")
-    assert_true(bt_ej[1].find("add_wait(Float32(2.25))") >= 0, "Ejected BT must emit tweaked wait param")
-    assert_true(bt_ej[1].find("end_composite()") >= 0)
+    assert_true(bt_ej[1].find("begin_selector()").or_else(-1) >= 0, "Ejected BT must include selector")
+    assert_true(bt_ej[1].find("begin_sequence()").or_else(-1) >= 0, "Ejected BT must traverse edges into child sequence")
+    assert_true(bt_ej[1].find("add_wait(Float32(2.25))").or_else(-1) >= 0, "Ejected BT must emit tweaked wait param")
+    assert_true(bt_ej[1].find("end_composite()").or_else(-1) >= 0)
 
     # 2. WorldRecipeGraph Mojo ejection with inputs=[...] edges
     var wr = WorldRecipeGraph()
@@ -222,11 +222,11 @@ def test_graph_inspector_and_timeline_fixes() raises:
     gi.load_world_recipe(wr)
     assert_equal(gi.mode, GRAPH_MODE_WORLD_RECIPE)
     var wr_ej = gi.eject_to_mojo()
-    assert_true(wr_ej[1].find("RECIPE_OP_TERRAIN") >= 0)
-    assert_true(wr_ej[1].find("RECIPE_OP_SPLINE_CARVE") >= 0)
-    assert_true(wr_ej[1].find("RECIPE_OP_WFC_SETTLEMENT") >= 0)
-    assert_true(wr_ej[1].find("inputs=[n0]") >= 0, "Ejected WorldRecipe must wire node input edges")
-    assert_true(wr_ej[1].find("inputs=[n1]") >= 0, "Ejected WorldRecipe must wire downstream input edges")
+    assert_true(wr_ej[1].find("RECIPE_OP_TERRAIN").or_else(-1) >= 0)
+    assert_true(wr_ej[1].find("RECIPE_OP_SPLINE_CARVE").or_else(-1) >= 0)
+    assert_true(wr_ej[1].find("RECIPE_OP_WFC_SETTLEMENT").or_else(-1) >= 0)
+    assert_true(wr_ej[1].find("inputs=[n0]").or_else(-1) >= 0, "Ejected WorldRecipe must wire node input edges")
+    assert_true(wr_ej[1].find("inputs=[n1]").or_else(-1) >= 0, "Ejected WorldRecipe must wire downstream input edges")
 
     # 3. Timeline zoom-aligned curve mapping + CombatTiming/MotionSequence bind + Undo/Redo snapshots
     var tl = TimelinePanelState("TestCut", 60, Float32(10.0))
@@ -282,11 +282,11 @@ def test_motion_editor_migrated_off_wayland() raises:
     var text = String(unsafe_from_utf8=raw)
     var line_count = len(text.split("\n"))
     assert_true(line_count <= 50, "motion_editor.mojo must be a <50-line thin shim, got " + String(line_count))
-    assert_true(text.find("WaylandWindow") < 0, "motion_editor.mojo must not reference WaylandWindow directly")
-    assert_true(text.find("NativeAudio") < 0, "motion_editor.mojo must not reference legacy NativeAudio")
-    assert_true(text.find("EmbeddedIde") < 0, "motion_editor.mojo must not duplicate EmbeddedIde loop")
-    assert_true(text.find("flint.studio.timeline_panel") >= 0, "motion_editor.mojo must forward to timeline_panel")
-    assert_true(text.find("run_motion_timeline_cli") >= 0, "motion_editor.mojo must forward run_motion_editor")
+    assert_true(text.find("WaylandWindow").or_else(-1) < 0, "motion_editor.mojo must not reference WaylandWindow directly")
+    assert_true(text.find("NativeAudio").or_else(-1) < 0, "motion_editor.mojo must not reference legacy NativeAudio")
+    assert_true(text.find("EmbeddedIde").or_else(-1) < 0, "motion_editor.mojo must not duplicate EmbeddedIde loop")
+    assert_true(text.find("flint.studio.timeline_panel").or_else(-1) >= 0, "motion_editor.mojo must forward to timeline_panel")
+    assert_true(text.find("run_motion_timeline_cli").or_else(-1) >= 0, "motion_editor.mojo must forward run_motion_editor")
 
     # Unified MotionCues editing + scrub + crossed + .flseq v3 round-trip directly in TimelinePanelState
     var tl = TimelinePanelState("UnifiedMotionCues", 30, Float32(4.0))
@@ -308,7 +308,7 @@ def test_motion_editor_migrated_off_wayland() raises:
     assert_equal(len(crossed), 1)
     assert_equal(crossed[0], 0)
     var flseq_j = tl.to_flseq_json()
-    assert_true(flseq_j.find('"motion_cues"') >= 0, ".flseq v3 must serialize motion_cues")
+    assert_true(flseq_j.find('"motion_cues"').or_else(-1) >= 0, ".flseq v3 must serialize motion_cues")
     var tl_rt = TimelinePanelState()
     assert_true(tl_rt.load_flseq_json(flseq_j))
     assert_equal(len(tl_rt.motion_cue_frames), 2)
@@ -325,27 +325,27 @@ def test_v15g_studio_modularization_and_quick_wins() raises:
     var app_txt = String(unsafe_from_utf8=read_bytes("src/flint/studio/studio_app.mojo"))
     var app_lines = len(app_txt.split("\n"))
     assert_true(app_lines < 14000, "studio_app.mojo must be decomposed below 14k LOC, got " + String(app_lines))
-    assert_true(app_txt.find("from flint.studio.studio_ecs_sync import") >= 0)
-    assert_true(app_txt.find("from flint.studio.studio_pie import") >= 0)
-    assert_true(app_txt.find("from flint.studio.studio_ai_jobs import") >= 0)
+    assert_true(app_txt.find("from flint.studio.studio_ecs_sync import").or_else(-1) >= 0)
+    assert_true(app_txt.find("from flint.studio.studio_pie import").or_else(-1) >= 0)
+    assert_true(app_txt.find("from flint.studio.studio_ai_jobs import").or_else(-1) >= 0)
     assert_true(len(read_bytes("src/flint/studio/studio_ecs_sync.mojo")) > 20000)
     assert_true(len(read_bytes("src/flint/studio/studio_pie.mojo")) > 10000)
     assert_true(len(read_bytes("src/flint/studio/studio_ai_jobs.mojo")) > 15000)
 
     # 2. #045: mcp_runtime.mojo migrated off BatchedRigidWorld onto GpuFeatherstoneBatchedWorld
     var rt_txt = String(unsafe_from_utf8=read_bytes("src/flint/studio/mcp_runtime.mojo"))
-    assert_true(rt_txt.find("BatchedRigidWorld") < 0, "#045: mcp_runtime.mojo must not reference legacy BatchedRigidWorld")
-    assert_true(rt_txt.find("GpuFeatherstoneBatchedWorld") >= 0, "#045: mcp_runtime.mojo must use GpuFeatherstoneBatchedWorld")
+    assert_true(rt_txt.find("BatchedRigidWorld").or_else(-1) < 0, "#045: mcp_runtime.mojo must not reference legacy BatchedRigidWorld")
+    assert_true(rt_txt.find("GpuFeatherstoneBatchedWorld").or_else(-1) >= 0, "#045: mcp_runtime.mojo must use GpuFeatherstoneBatchedWorld")
 
     # 3. #024: studio_ui_panels.mojo wires attach_profile_timeline
     var ui_txt = String(unsafe_from_utf8=read_bytes("src/flint/studio/studio_ui_panels.mojo"))
-    assert_true(ui_txt.find("attach_profile_timeline") >= 0, "#024: studio_ui_panels.mojo must wire attach_profile_timeline")
+    assert_true(ui_txt.find("attach_profile_timeline").or_else(-1) >= 0, "#024: studio_ui_panels.mojo must wire attach_profile_timeline")
 
     # 4. #090: canonical SigLIP cache path .flint/gen/.siglip_*.flsg across studio_mcp_handlers.mojo
     var mcp_txt = String(unsafe_from_utf8=read_bytes("src/flint/studio/studio_mcp_handlers.mojo"))
-    assert_true(mcp_txt.find("canonical_siglip_cache_path") >= 0)
-    assert_true(mcp_txt.find('assets_dir + "/.siglip_"') < 0, "#090: assets_dir must not host stray .siglip_ cache")
-    assert_true(mcp_txt.find('runs_dir + "/.siglip_"') < 0, "#090: runs_dir must not host stray .siglip_ cache")
+    assert_true(mcp_txt.find("canonical_siglip_cache_path").or_else(-1) >= 0)
+    assert_true(mcp_txt.find('assets_dir + "/.siglip_"').or_else(-1) < 0, "#090: assets_dir must not host stray .siglip_ cache")
+    assert_true(mcp_txt.find('runs_dir + "/.siglip_"').or_else(-1) < 0, "#090: runs_dir must not host stray .siglip_ cache")
 
 
 def test_viewport_controller_box_pick_and_ortho() raises:
@@ -504,7 +504,7 @@ def test_authenticated_multi_agent_hmac_loop() raises:
     var payload = '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ecs.query_entities","arguments":{}}}'
     var env = sign_mcp_envelope(signer, payload)
     # Extract sig from env and reorder keys: payload first, then sig, then seq
-    var sig_pos = env.find('"sig":"')
+    var sig_pos = env.find('"sig":"').or_else(-1)
     assert_true(sig_pos >= 0)
     var sig_hex = String(env[byte = sig_pos + 7 : sig_pos + 7 + 64])
     var reordered = '{"payload":' + payload + ',"sig":"' + sig_hex + '","seq":1}'
@@ -549,7 +549,7 @@ def test_authenticated_multi_agent_hmac_loop() raises:
     var req_json = '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ecs.query_entities","arguments":{}}}'
     var resp_unsigned = mcp.handle_jsonrpc(req_json, studio, assets, pool)
     assert_true(
-        resp_unsigned.find("HMAC") >= 0 or resp_unsigned.find("error") >= 0,
+        resp_unsigned.find("HMAC").or_else(-1) >= 0 or resp_unsigned.find("error").or_else(-1) >= 0,
         "Unsigned request must be rejected under HMAC auth",
     )
 
@@ -558,7 +558,7 @@ def test_authenticated_multi_agent_hmac_loop() raises:
     var signed_req = sign_mcp_envelope(client_signer, req_json)
     var resp_signed = mcp.handle_jsonrpc(signed_req, studio, assets, pool)
     assert_true(
-        resp_signed.find('"isError":false') >= 0 or resp_signed.find('"entities"') >= 0,
+        resp_signed.find('"isError":false').or_else(-1) >= 0 or resp_signed.find('"entities"').or_else(-1) >= 0,
         "Signed request for allowed role tool must pass HMAC + DirectorGraph authorization: " + resp_signed,
     )
 
@@ -574,7 +574,7 @@ def test_authenticated_multi_agent_hmac_loop() raises:
         qa_ident.session_id, "ecs.despawn_entity", bad_tool_env
     )
     assert_false(auth_qa[0], "QA Playtester role must be denied ecs.despawn_entity even with valid HMAC")
-    assert_true(auth_qa[1].find("not permitted") >= 0 or auth_qa[1].find("role") >= 0 or auth_qa[1].find("domain") >= 0)
+    assert_true(auth_qa[1].find("not permitted").or_else(-1) >= 0 or auth_qa[1].find("role").or_else(-1) >= 0 or auth_qa[1].find("domain").or_else(-1) >= 0)
     studio.agent_runtime.stop_all_pooled_slots()
 
 
@@ -624,11 +624,11 @@ def test_memory_ttl_bm25_and_critic_diff_loop() raises:
     assert_equal(exp_n, 1, "Expected temp.hint to expire after 2 turns")
 
     var dig = mem.build_preamble_digest(1400, query="volumetric fog exposure lighting")
-    assert_true(dig.find("new.palette") >= 0, "Superseding pinned decision must be present")
-    assert_true(dig.find("old.palette") < 0, "Superseded decision must be excluded from digest")
-    assert_true(dig.find("temp.hint") < 0, "Expired TTL decision must be excluded from digest")
+    assert_true(dig.find("new.palette").or_else(-1) >= 0, "Superseding pinned decision must be present")
+    assert_true(dig.find("old.palette").or_else(-1) < 0, "Superseded decision must be excluded from digest")
+    assert_true(dig.find("temp.hint").or_else(-1) < 0, "Expired TTL decision must be excluded from digest")
     assert_true(
-        dig.find("lighting.mood") >= 0,
+        dig.find("lighting.mood").or_else(-1) >= 0,
         "BM25 query scoring must surface relevant lighting.mood despite 8 newer unrelated decisions",
     )
 
@@ -637,8 +637,8 @@ def test_memory_ttl_bm25_and_critic_diff_loop() raises:
     dg.nodes[0].last_remediations.append("Ground floating statue onto floor")
     dg.nodes[0].last_offending_editor_ids.append(UInt64(4242))
     var sp = dg.stage_prompt(0)
-    assert_true(sp.find("Ground floating statue onto floor") >= 0, "stage_prompt must inject last_remediations")
-    assert_true(sp.find("4242") >= 0, "stage_prompt must inject last_offending_editor_ids")
+    assert_true(sp.find("Ground floating statue onto floor").or_else(-1) >= 0, "stage_prompt must inject last_remediations")
+    assert_true(sp.find("4242").or_else(-1) >= 0, "stage_prompt must inject last_offending_editor_ids")
 
     # 3. Live critic software-preview fallback + SemanticSceneDiff + compose_agent_prompt
     var studio = FlintStudioState(headless=True)
@@ -662,8 +662,8 @@ def test_memory_ttl_bm25_and_critic_diff_loop() raises:
         "run_live_critic_check must compute and store SemanticSceneDiff in AgentMemoryStore",
     )
     var composed = studio.compose_agent_prompt("adjust lantern lighting", False)
-    assert_true(composed.find("[Project Memory]") >= 0)
-    assert_true(composed.find("[Recent Scene Diff]") >= 0, "compose_agent_prompt must inject recent scene diff")
+    assert_true(composed.find("[Project Memory]").or_else(-1) >= 0)
+    assert_true(composed.find("[Recent Scene Diff]").or_else(-1) >= 0, "compose_agent_prompt must inject recent scene diff")
 
 
 def _v8_test_shader_eval(mut dsl: ShaderDsl, inp: SurfaceShaderInputs) -> SurfaceShaderOutputs:
@@ -713,7 +713,7 @@ def test_v8_studio_tracks_1_2_3() raises:
     assert_true(st.viewport_ctrl.pane_pickers[queued[0]].has_pending_pick, "Per-pane VisBufferGpuPicker must queue pick")
     var sa_raw = read_bytes("src/flint/studio/studio_app.mojo")
     var sa_txt = String(unsafe_from_utf8=sa_raw)
-    assert_true(sa_txt.find("def panel_centre_shoulder_offset") < 0, "panel_centre_shoulder_offset must be deleted from studio_app.mojo")
+    assert_true(sa_txt.find("def panel_centre_shoulder_offset").or_else(-1) < 0, "panel_centre_shoulder_offset must be deleted from studio_app.mojo")
 
     # 4. BRUSH_MODE_CSG materialization into live per-material submeshes & static BVH colliders
     var bt_st = BrushToolState()
@@ -756,9 +756,9 @@ def test_v8_studio_tracks_1_2_3() raises:
     gi.load_shader_ir(sh_ir)
     assert_equal(gi.mode, GRAPH_MODE_SHADER_IR)
     var sh_ej = gi.eject_to_mojo()
-    assert_true(sh_ej[1].find("def eval_ejected_surface") >= 0 and sh_ej[1].find("v8_traversed_pbr") >= 0, sh_ej[1])
-    assert_true(sh_ej[1].find("SurfaceShaderOutputs.pbr(") < 0, "Shader IR eject must emit traversed IR, not hardcoded stub")
-    assert_true(sh_ej[1].find("var s_") >= 0 and sh_ej[1].find("dsl.fmul(") >= 0 and sh_ej[1].find("var out = SurfaceShaderOutputs()") >= 0, sh_ej[1])
+    assert_true(sh_ej[1].find("def eval_ejected_surface").or_else(-1) >= 0 and sh_ej[1].find("v8_traversed_pbr").or_else(-1) >= 0, sh_ej[1])
+    assert_true(sh_ej[1].find("SurfaceShaderOutputs.pbr(").or_else(-1) < 0, "Shader IR eject must emit traversed IR, not hardcoded stub")
+    assert_true(sh_ej[1].find("var s_").or_else(-1) >= 0 and sh_ej[1].find("dsl.fmul(").or_else(-1) >= 0 and sh_ej[1].find("var out = SurfaceShaderOutputs()").or_else(-1) >= 0, sh_ej[1])
 
     # 7. CombatTimeline delegates through TimelinePanelState
     var ct_path = "/tmp/flint_v8_combat_delegate.json"
@@ -786,7 +786,7 @@ def test_v9_creative_audio_code_timeline_kimodo_cutover() raises:
             saw_str = True
     assert_true(saw_num and saw_str)
     var cp_src = String(unsafe_from_utf8=read_bytes("src/flint/studio/creative_panel.mojo"))
-    assert_true(cp_src.find('ui.text_input(\n            "creative_options"') < 0 and cp_src.find('"creative_options"') < 0, "Raw JSON creative_options text_input must be removed")
+    assert_true(cp_src.find('ui.text_input(\n            "creative_options"').or_else(-1) < 0 and cp_src.find('"creative_options"').or_else(-1) < 0, "Raw JSON creative_options text_input must be removed")
     cp.preview = List[UInt32](length=THUMB_W * THUMB_H, fill=UInt32(0xFF336699))
     var rgba = cp.preview_rgba8_bytes()
     assert_equal(len(rgba), THUMB_W * THUMB_H * 4)
@@ -821,7 +821,7 @@ def test_v9_creative_audio_code_timeline_kimodo_cutover() raises:
     assert_equal(len(masked_prog.tracks), 1, "AST/track-level muting must leave only soloed d2 in Program.tracks")
     assert_equal(masked_prog.tracks[0].name, "d2")
     var eff_script = ad.muted_cycles_script_for_audio_server(ad.cycles_code)
-    assert_true(eff_script.find("d1 $ silence") >= 0, "AudioServer script must silence muted d1 cleanly without line scraping")
+    assert_true(eff_script.find("d1 $ silence").or_else(-1) >= 0, "AudioServer script must silence muted d1 cleanly without line scraping")
     var asrv = AudioServer(48000)
     ad.sync_to_audio_server(asrv)
     assert_equal(ad.last_synced_track_mask, UInt64(2))
@@ -908,8 +908,8 @@ def test_v10_pooled_acp_gpu_panes_coop_sdf_mcp_gym() raises:
     var synced_n = mcp.sync_director_auth_sessions(st)
     assert_true(synced_n >= 2, "sync_director_auth_sessions must bind both real SO_PEERCRED clients to their PooledAcpSlots")
     var handlers_txt = String(unsafe_from_utf8=read_bytes("src/flint/studio/studio_mcp_handlers.mojo"))
-    assert_true(handlers_txt.find("1000 + i") < 0, "Synthetic slot_key = 1000 + i must be retired")
-    assert_true(handlers_txt.find("def _merge_native_meshes") < 0, "Duplicate _merge_native_meshes must be deleted")
+    assert_true(handlers_txt.find("1000 + i").or_else(-1) < 0, "Synthetic slot_key = 1000 + i must be retired")
+    assert_true(handlers_txt.find("def _merge_native_meshes").or_else(-1) < 0, "Duplicate _merge_native_meshes must be deleted")
     st.close_director_secret_fds()
     st.agent_runtime.stop_all_pooled_slots()
 
@@ -945,7 +945,7 @@ def test_v10_pooled_acp_gpu_panes_coop_sdf_mcp_gym() raises:
         n_ing += peer_b.ingest_coop_batch(comp_batches[bi])
     assert_true(n_ing >= 1, "Remote peer must ingest EDLT_OP_PATCH_COMPONENT batch")
     var patched = peer_b.coop_bridge.component_patches.get(String(comp_ed_id) + ":LightComponent")
-    assert_true(Bool(patched) and patched.value().find("4.5") >= 0)
+    assert_true(Bool(patched) and patched.value().find("4.5").or_else(-1) >= 0)
     var cli_args = List[String]()
     cli_args.append("--coop-port")
     cli_args.append("0")
@@ -956,20 +956,20 @@ def test_v10_pooled_acp_gpu_panes_coop_sdf_mcp_gym() raises:
 
     # 4. MCP schema sync (`mesh.analyze_and_repair` + `studio.build_explainer_and_qa`) & `out_path` GLB/STL export + ecology batches
     var tools_json = _mcp_tools_list_json()
-    assert_true(tools_json.find('"min_wall_thickness_m"') >= 0 and tools_json.find('"out_path"') >= 0)
-    assert_true(tools_json.find('"cad_preset"') >= 0 and tools_json.find('"scene_path"') >= 0)
+    assert_true(tools_json.find('"min_wall_thickness_m"').or_else(-1) >= 0 and tools_json.find('"out_path"').or_else(-1) >= 0)
+    assert_true(tools_json.find('"cad_preset"').or_else(-1) >= 0 and tools_json.find('"scene_path"').or_else(-1) >= 0)
     var assets = AssetServer()
     var pool = JobPool()
     var mcp_rw = McpServerV2(workspace_root=".")
     var qa_req = '{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"mesh.analyze_and_repair","arguments":{"preset":"mounting_plate","out_path":"build/v10_repaired_box.stl"}}}'
     var qa_resp = mcp_rw.handle_jsonrpc(qa_req, peer_a, assets, pool)
-    assert_true(qa_resp.find('\\"ok\\":true') >= 0 or qa_resp.find('"ok":true') >= 0, "mesh.analyze_and_repair must succeed: " + qa_resp)
+    assert_true(qa_resp.find('\\"ok\\":true').or_else(-1) >= 0 or qa_resp.find('"ok":true').or_else(-1) >= 0, "mesh.analyze_and_repair must succeed: " + qa_resp)
     assert_true(file_size("build/v10_repaired_box.stl") > 84, "mesh.analyze_and_repair must export binary STL to out_path")
     _ = remove_file("build/v10_repaired_box.stl")
 
     # 5. FlintGymPanelState migrated to GpuFeatherstoneBatchedWorld + WindowStateResource cursor/IME
     var gym = FlintGymPanelState()
-    assert_true(gym.to_json().find("GpuFeatherstoneBatchedWorld") >= 0, "FlintGymPanelState must target GpuFeatherstoneBatchedWorld")
+    assert_true(gym.to_json().find("GpuFeatherstoneBatchedWorld").or_else(-1) >= 0, "FlintGymPanelState must target GpuFeatherstoneBatchedWorld")
     var win_r = WindowStateResource(headless=True)
     st.app.insert_resource(win_r^)
     st.viewport_ctrl.gizmo.dragging = True
@@ -988,12 +988,12 @@ def test_v10_pooled_acp_gpu_panes_coop_sdf_mcp_gym() raises:
         '{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"tweaks.list","arguments":{}}}',
         peer_a, assets, pool,
     )
-    assert_true(tw_resp.find('\\"ok\\":true') >= 0 or tw_resp.find('"ok":true') >= 0, "mcp_runtime tweaks.list parity: " + tw_resp)
+    assert_true(tw_resp.find('\\"ok\\":true').or_else(-1) >= 0 or tw_resp.find('"ok":true').or_else(-1) >= 0, "mcp_runtime tweaks.list parity: " + tw_resp)
     var mem_resp = mcp_rw.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"memory.read","arguments":{}}}',
         peer_a, assets, pool,
     )
-    assert_true(mem_resp.find('\\"ok\\":true') >= 0 or mem_resp.find('"ok":true') >= 0, "mcp_studio2 memory.read parity: " + mem_resp)
+    assert_true(mem_resp.find('\\"ok\\":true').or_else(-1) >= 0 or mem_resp.find('"ok":true').or_else(-1) >= 0, "mcp_studio2 memory.read parity: " + mem_resp)
     _ = target_eid
     _ = EDLT_OP_PATCH_COMPONENT
 
@@ -1050,8 +1050,8 @@ def test_v16g_motion_cues_lsp_didclose_and_terminal_ui() raises:
     assert_true(uri2 in drawer.lsp.doc_versions, "#103: close_tab must keep other open URIs in lsp.doc_versions")
     assert_true(len(drawer.lsp.outbound_queue) >= 1, "#103: close_tab must enqueue textDocument/didClose notification")
     assert_true(
-        drawer.lsp.outbound_queue[0].find("textDocument/didClose") >= 0
-        and drawer.lsp.outbound_queue[0].find(uri1) >= 0,
+        drawer.lsp.outbound_queue[0].find("textDocument/didClose").or_else(-1) >= 0
+        and drawer.lsp.outbound_queue[0].find(uri1).or_else(-1) >= 0,
         "#103: didClose payload must reference closed document URI: " + drawer.lsp.outbound_queue[0],
     )
     assert_equal(len(drawer.problems.items), 1, "#103: close_tab must clear DIAG_SRC_LSP diagnostics for closed file")

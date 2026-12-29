@@ -356,7 +356,7 @@ def t1_par_step_kernel(
     vel: Pointer[T1Vel, MutAnyOrigin],
     ctx_addr: Int,
 ):
-    ref ctx = Pointer[T1ParCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    ref ctx = Pointer[T1ParCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
     ref cmds = Pointer[ParallelCommands, MutAnyOrigin](unsafe_from_address=ctx.cmds_addr)[unsafe_offset=0]
 
     var phase = Float32(order) * Float32(0.03) + Float32(ctx.step) * Float32(0.1)

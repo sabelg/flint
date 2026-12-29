@@ -309,7 +309,11 @@ def test_t4_character_combat_full_sequence(mut ctx: TestContext) raises:
 
 def run_all(mut ctx: TestContext) raises:
     ctx.start_suite("T4_RealWorld_CharacterCombat")
-    try: test_t4_character_combat_full_sequence(ctx); ctx.record_pass("test_t4_character_combat_full_sequence") except e: ctx.record_fail("test_t4_character_combat_full_sequence", String(e))
+    try:
+        test_t4_character_combat_full_sequence(ctx)
+        ctx.record_pass("test_t4_character_combat_full_sequence")
+    except e:
+        ctx.record_fail("test_t4_character_combat_full_sequence", String(e))
 
 
 def main() raises:

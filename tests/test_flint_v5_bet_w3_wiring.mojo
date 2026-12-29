@@ -137,7 +137,7 @@ def _mcp_init(
         assets,
         pool,
     )
-    assert_true(resp.find('"protocolVersion":"2025-06-18"') >= 0, "initialize failed: " + resp)
+    assert_true(resp.find('"protocolVersion":"2025-06-18"').or_else(-1) >= 0, "initialize failed: " + resp)
 
 
 def _mcp_call(
@@ -340,7 +340,7 @@ def test_bet_a_hardening_ghosts_triggers_playtest_and_trust() raises:
         + String(ed_plinth)
         + '}]}',
     )
-    assert_true(solve_resp.find('\\"ok\\":true') >= 0, "solve_layout dry_run failed: " + solve_resp)
+    assert_true(solve_resp.find('\\"ok\\":true').or_else(-1) >= 0, "solve_layout dry_run failed: " + solve_resp)
     assert_true(len(studio.agent_bus.preview_ghosts) >= 1, "preview_ghosts should mirror dry_run")
     assert_true(len(studio.agent_bus.pending_approvals) >= 1, "pending_approvals should host theatre preview")
     var pa = studio.agent_bus.pending_approvals[0].copy()
@@ -379,11 +379,11 @@ def test_bet_a_hardening_ghosts_triggers_playtest_and_trust() raises:
     tc_ptr.value()[unsafe_offset=0].is_trigger = True
 
     var sem_trig = _mcp_call(mcp, studio, assets, pool, 11, "scene.inspect_semantic", "{}")
-    assert_true(sem_trig.find('\\"penetration_count\\":0') >= 0, "trigger must not count as penetration: " + sem_trig)
+    assert_true(sem_trig.find('\\"penetration_count\\":0').or_else(-1) >= 0, "trigger must not count as penetration: " + sem_trig)
 
     tc_ptr.value()[unsafe_offset=0].is_trigger = False
     var sem_solid = _mcp_call(mcp, studio, assets, pool, 12, "scene.inspect_semantic", "{}")
-    assert_true(sem_solid.find('\\"penetration_count\\":1') >= 0, "overlapping solids must report penetration: " + sem_solid)
+    assert_true(sem_solid.find('\\"penetration_count\\":1').or_else(-1) >= 0, "overlapping solids must report penetration: " + sem_solid)
     _ = solid_a
 
     # C) pie.run_playtest restores ScalableRenderer dimensions after failure capture & drives CharacterControllerComponent
@@ -418,7 +418,7 @@ def test_bet_a_hardening_ghosts_triggers_playtest_and_trust() raises:
         + '"script":[{"start_tick":0,"hold_ticks":15,"action":"move","axis_2d":[1.0,0.0]}],'
         + '"invariants":{"no_fall_below_y":50.0}}',
     )
-    assert_true(fail_pt.find('\\"passed\\":false') >= 0, "expected failing invariant: " + fail_pt)
+    assert_true(fail_pt.find('\\"passed\\":false').or_else(-1) >= 0, "expected failing invariant: " + fail_pt)
     var rend_chk = studio.app.resources.get_ptr[ScalableRenderer]()
     assert_true(Bool(rend_chk))
     assert_equal(rend_chk.value()[unsafe_offset=0].width, 512)
@@ -441,8 +441,8 @@ def test_bet_a_hardening_ghosts_triggers_playtest_and_trust() raises:
         + String(ed_goal)
         + ',"within_ticks":60}}}',
     )
-    assert_true(move_pt.find('\\"trigger_reached\\":true') >= 0, "CharacterController should walk into trigger via InputMap move: " + move_pt)
-    assert_true(move_pt.find('\\"passed\\":true') >= 0, "KCC scripted playtest should pass: " + move_pt)
+    assert_true(move_pt.find('\\"trigger_reached\\":true').or_else(-1) >= 0, "CharacterController should walk into trigger via InputMap move: " + move_pt)
+    assert_true(move_pt.find('\\"passed\\":true').or_else(-1) >= 0, "KCC scripted playtest should pass: " + move_pt)
 
     # D) AgentMissionControlPanel trust UI banner & StudioAgentRuntime role re-briefing + 16-tool telemetry
     studio.agent_runtime.workspace_root = tmp
@@ -672,7 +672,7 @@ def test_model_inspector_orrery() raises:
     var competing = studio.state_hash()
     studio.model_inspector.request = "apply_patch"
     dispatch_model_inspector(server, studio)
-    assert_true(studio.model_inspector.status.find("stale") >= 0, studio.model_inspector.status)
+    assert_true(studio.model_inspector.status.find("stale").or_else(-1) >= 0, studio.model_inspector.status)
     assert_equal(studio.state_hash(), competing)
     assert_equal(len(studio.undo_stack), levels + 1)
     studio.model_inspector.open(target)
@@ -803,7 +803,7 @@ def test_model_edit_lifecycle() raises:
     assert_true(linked >= 0)
     assert_equal(reopened.model_root(linked), loaded_root)
     var rename = _mcp_call(other, reopened, assets, pool, 334, "ecs.patch_components", '{"editor_id":' + String(planet_key) + ',"name":"Artist Moon"}')
-    assert_true(rename.find("Artist Moon") >= 0 or reopened.entities[loaded_planet].name == "Artist Moon", rename)
+    assert_true(rename.find("Artist Moon").or_else(-1) >= 0 or reopened.entities[loaded_planet].name == "Artist Moon", rename)
     var relabeled = changed.replace("label axle Axle A", "label axle Axle B").replace("label planet Moon A", "label planet Moon B")
     _ = _model_request(other, reopened, assets, pool, '{"mode":"apply"' + target + ',"expected_revision":' + json_quote(next_rev) + ',"recipe":' + json_quote(relabeled) + "}")
     assert_equal(reopened.entities[reopened.children_of(loaded_root)[0]].name, "Axle B")
@@ -841,7 +841,7 @@ def test_all_8_bet_bcd_mcp_supertools() raises:
         String("studio.preview_neural_transition"),
     ]
     for i in range(len(expected_tools)):
-        assert_true(tlist.find(expected_tools[i]) >= 0, "tools/list missing: " + expected_tools[i])
+        assert_true(tlist.find(expected_tools[i]).or_else(-1) >= 0, "tools/list missing: " + expected_tools[i])
 
     assert_true(mcp_tool_allowed_in_batch("shader.compile_and_hotswap"))
     assert_true(mcp_tool_allowed_in_batch("render.set_stylized_post"))
@@ -864,10 +864,10 @@ def test_all_8_bet_bcd_mcp_supertools() raises:
         + String(target_id)
         + ',"preset":"stylized_rim","base_color":[0.2,0.55,0.85],"roughness":0.35,"metallic":0.1,"rim_strength":0.65}',
     )
-    assert_true(sh_resp.find('\\"ok\\":true') >= 0, "shader.compile_and_hotswap failed: " + sh_resp)
-    assert_true(sh_resp.find('\\"spirv_words\\":') >= 0)
-    assert_true(sh_resp.find('\\"wgsl_bytes\\":') >= 0)
-    assert_true(sh_resp.find('\\"glsl_es300_bytes\\":') >= 0)
+    assert_true(sh_resp.find('\\"ok\\":true').or_else(-1) >= 0, "shader.compile_and_hotswap failed: " + sh_resp)
+    assert_true(sh_resp.find('\\"spirv_words\\":').or_else(-1) >= 0)
+    assert_true(sh_resp.find('\\"wgsl_bytes\\":').or_else(-1) >= 0)
+    assert_true(sh_resp.find('\\"glsl_es300_bytes\\":').or_else(-1) >= 0)
     assert_equal(studio.active_shader_name, "cel_rim_hero")
     assert_true(studio.active_shader_wgsl_bytes > 0)
     assert_true(studio.active_shader_glsl_bytes > 0)
@@ -882,8 +882,8 @@ def test_all_8_bet_bcd_mcp_supertools() raises:
         "render.set_stylized_post",
         '{"preset":"ghibli","lut_intensity":0.9}',
     )
-    assert_true(post_resp.find('\\"ok\\":true') >= 0, "render.set_stylized_post preset failed: " + post_resp)
-    assert_true(post_resp.find('\\"lut_valid\\":true') >= 0)
+    assert_true(post_resp.find('\\"ok\\":true').or_else(-1) >= 0, "render.set_stylized_post preset failed: " + post_resp)
+    assert_true(post_resp.find('\\"lut_valid\\":true').or_else(-1) >= 0)
     assert_true(studio.stylized_lookdev.is_active())
 
     var cube_txt = (
@@ -909,8 +909,8 @@ def test_all_8_bet_bcd_mcp_supertools() raises:
         "render.set_stylized_post",
         '{"lut_cube_path":"warm.cube","crease_ink":true}',
     )
-    assert_true(cube_resp.find('\\"ok\\":true') >= 0, "render.set_stylized_post .cube failed: " + cube_resp)
-    assert_true(cube_resp.find("WarmTest") >= 0)
+    assert_true(cube_resp.find('\\"ok\\":true').or_else(-1) >= 0, "render.set_stylized_post .cube failed: " + cube_resp)
+    assert_true(cube_resp.find("WarmTest").or_else(-1) >= 0)
 
     # 3) render.capture_turntable_gif (GIF89a header + atomic camera restore)
     var gif_resp = _mcp_call(
@@ -922,8 +922,8 @@ def test_all_8_bet_bcd_mcp_supertools() raises:
         "render.capture_turntable_gif",
         '{"output_path":"captures/turn.gif","frames":4,"width":96,"height":64,"fps":12}',
     )
-    assert_true(gif_resp.find('\\"ok\\":true') >= 0, "render.capture_turntable_gif failed: " + gif_resp)
-    assert_true(gif_resp.find('\\"camera_restored\\":true') >= 0)
+    assert_true(gif_resp.find('\\"ok\\":true').or_else(-1) >= 0, "render.capture_turntable_gif failed: " + gif_resp)
+    assert_true(gif_resp.find('\\"camera_restored\\":true').or_else(-1) >= 0)
     var gif_bytes = read_bytes(tmp + "/captures/turn.gif")
     assert_true(len(gif_bytes) > 64, "GIF output should be non-empty")
     assert_equal(Int(gif_bytes[0]), 71)
@@ -943,9 +943,9 @@ def test_all_8_bet_bcd_mcp_supertools() raises:
         "studio.publish_web",
         '{"target":"web","title":"W3 Demo Stage","execute":false}',
     )
-    assert_true(pub_resp.find('\\"ok\\":true') >= 0, "studio.publish_web failed: " + pub_resp)
-    assert_true(pub_resp.find("<flint-stage") >= 0)
-    assert_true(pub_resp.find("#remix=") >= 0)
+    assert_true(pub_resp.find('\\"ok\\":true').or_else(-1) >= 0, "studio.publish_web failed: " + pub_resp)
+    assert_true(pub_resp.find("<flint-stage").or_else(-1) >= 0)
+    assert_true(pub_resp.find("#remix=").or_else(-1) >= 0)
     var man_bytes = read_bytes(tmp + "/dist/web/publish_manifest.json")
     assert_true(len(man_bytes) > 10, "publish_manifest.json should be written")
 
@@ -961,21 +961,21 @@ def test_all_8_bet_bcd_mcp_supertools() raises:
         + '"primitives":[{"kind":"sphere","op":"union","radius":0.85,"center":[0.0,0.0,0.0]},'
         + '{"kind":"box","op":"smooth_union","smooth_k":0.2,"half_extents":[0.45,0.65,0.45],"center":[0.35,0.2,0.0]}]}',
     )
-    assert_true(sdf_resp.find('\\"ok\\":true') >= 0, "procedural.eval_sdf failed: " + sdf_resp)
-    assert_true(sdf_resp.find('\\"weathered\\":true') >= 0)
-    assert_true(sdf_resp.find('\\"vertex_count\\":0,') < 0, "SDF should produce non-empty mesh")
-    assert_true(sdf_resp.find('\\"triangle_count\\":0,') < 0)
+    assert_true(sdf_resp.find('\\"ok\\":true').or_else(-1) >= 0, "procedural.eval_sdf failed: " + sdf_resp)
+    assert_true(sdf_resp.find('\\"weathered\\":true').or_else(-1) >= 0)
+    assert_true(sdf_resp.find('\\"vertex_count\\":0,').or_else(-1) < 0, "SDF should produce non-empty mesh")
+    assert_true(sdf_resp.find('\\"triangle_count\\":0,').or_else(-1) < 0)
 
     var recipe_resp = _mcp_call(
         mcp, studio, assets, pool, 251, "procedural.eval_sdf",
         '{"recipe":"box 2 1 2 at 12 0 0\\ncut cylinder 0.5 2 at 12 0 0","resolution":12,"spawn":false}',
     )
-    assert_true(recipe_resp.find('\\"node_count\\":3') >= 0, "translated recipe: " + recipe_resp)
+    assert_true(recipe_resp.find('\\"node_count\\":3').or_else(-1) >= 0, "translated recipe: " + recipe_resp)
     var invalid_resp = _mcp_call(
         mcp, studio, assets, pool, 252, "procedural.eval_sdf",
         '{"recipe":"box 2 1 2\\ncut cylinder 0.5"}',
     )
-    assert_true(invalid_resp.find("line 2") >= 0, "missing recipe diagnostic: " + invalid_resp)
+    assert_true(invalid_resp.find("line 2").or_else(-1) >= 0, "missing recipe diagnostic: " + invalid_resp)
 
     # 6) procedural.biome_scatter
     var bio_resp = _mcp_call(
@@ -989,8 +989,8 @@ def test_all_8_bet_bcd_mcp_supertools() raises:
         + '"layers":[{"name":"Pine","species_id":0,"target_count":6,"exclusion_radius":1.2},'
         + '{"name":"MossRock","species_id":1,"target_count":4,"exclusion_radius":1.0}]}',
     )
-    assert_true(bio_resp.find('\\"ok\\":true') >= 0, "procedural.biome_scatter failed: " + bio_resp)
-    assert_true(bio_resp.find('\\"spawned_count\\":0,') < 0, "biome_scatter should spawn > 0 instances")
+    assert_true(bio_resp.find('\\"ok\\":true').or_else(-1) >= 0, "procedural.biome_scatter failed: " + bio_resp)
+    assert_true(bio_resp.find('\\"spawned_count\\":0,').or_else(-1) < 0, "biome_scatter should spawn > 0 instances")
 
     # 7) studio.fit_material_from_image (swatch mode -> recipe < 2KB + tweaks + entity assignment)
     var fit_resp = _mcp_call(
@@ -1004,9 +1004,9 @@ def test_all_8_bet_bcd_mcp_supertools() raises:
         + String(target_id)
         + ',"target_color":[0.72,0.34,0.22],"steps":16,"register_tweaks":true}',
     )
-    assert_true(fit_resp.find('\\"ok\\":true') >= 0, "studio.fit_material_from_image failed: " + fit_resp)
-    assert_true(fit_resp.find('\\"recipe_bytes\\":') >= 0)
-    assert_true(fit_resp.find('\\"tweaks_registered\\":0') < 0, "expected >0 tweaks registered: " + fit_resp)
+    assert_true(fit_resp.find('\\"ok\\":true').or_else(-1) >= 0, "studio.fit_material_from_image failed: " + fit_resp)
+    assert_true(fit_resp.find('\\"recipe_bytes\\":').or_else(-1) >= 0)
+    assert_true(fit_resp.find('\\"tweaks_registered\\":0').or_else(-1) < 0, "expected >0 tweaks registered: " + fit_resp)
 
     # 8) studio.preview_neural_transition
     var neu_resp = _mcp_call(
@@ -1020,9 +1020,9 @@ def test_all_8_bet_bcd_mcp_supertools() raises:
         + String(target_id)
         + ',"duration_sec":0.5,"fps":30.0,"joint_count":8,"attach_component":true}',
     )
-    assert_true(neu_resp.find('\\"ok\\":true') >= 0, "studio.preview_neural_transition failed: " + neu_resp)
-    assert_true(neu_resp.find('\\"used_neural\\":true') >= 0)
-    assert_true(neu_resp.find('\\"component_attached\\":true') >= 0)
+    assert_true(neu_resp.find('\\"ok\\":true').or_else(-1) >= 0, "studio.preview_neural_transition failed: " + neu_resp)
+    assert_true(neu_resp.find('\\"used_neural\\":true').or_else(-1) >= 0)
+    assert_true(neu_resp.find('\\"component_attached\\":true').or_else(-1) >= 0)
     var hero_ent = studio.resolve_entity(target_id)
     assert_true(studio.app.world.has[NeuralInbetweenComponent](hero_ent))
     print("[PASS] test_all_8_bet_bcd_mcp_supertools")
@@ -1100,7 +1100,7 @@ def test_studio_header_share_and_palette_supertools() raises:
     assert_true(studio.stylized_lookdev.is_active())
 
     assert_true(studio.execute_palette_command(PAL_CMD_PUBLISH_WEB))
-    assert_true(studio.last_share_embed_html.find("<flint-stage") >= 0)
+    assert_true(studio.last_share_embed_html.find("<flint-stage").or_else(-1) >= 0)
 
     var before_cnt = len(studio.entity_ids())
     assert_true(studio.execute_palette_command(PAL_CMD_SPAWN_SDF_SCULPT))

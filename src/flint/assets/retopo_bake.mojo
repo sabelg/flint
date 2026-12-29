@@ -1362,23 +1362,23 @@ struct _BakeMapsStripCtx(Copyable, ImplicitlyCopyable, Movable):
 
 def _bake_maps_strip_worker(ctx_addr: Int, strip_idx: Int):
     """Parallel scanline-strip worker for `bake_maps` sharing one immutable `_BakeBvh` (#069)."""
-    ref c = Pointer[_BakeMapsStripCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    ref c = Pointer[_BakeMapsStripCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
     var y0_strip = strip_idx * c.strip_h
     var y1_strip = min(c.sz, y0_strip + c.strip_h)
     if y0_strip >= y1_strip:
         return
-    ref high = Pointer[NativeMesh, ImmutAnyOrigin](unsafe_from_address=c.high_ptr)[unsafe_offset=0]
-    ref low = Pointer[NativeMesh, ImmutAnyOrigin](unsafe_from_address=c.low_ptr)[unsafe_offset=0]
-    ref high_albedo_tex = Pointer[NativeTexture, ImmutAnyOrigin](unsafe_from_address=c.high_tex_ptr)[unsafe_offset=0]
-    ref bvh = Pointer[_BakeBvh, ImmutAnyOrigin](unsafe_from_address=c.bvh_ptr)[unsafe_offset=0]
-    ref hp0 = Pointer[List[Vec3], ImmutAnyOrigin](unsafe_from_address=c.hp0_ptr)[unsafe_offset=0]
-    ref hp1 = Pointer[List[Vec3], ImmutAnyOrigin](unsafe_from_address=c.hp1_ptr)[unsafe_offset=0]
-    ref hp2 = Pointer[List[Vec3], ImmutAnyOrigin](unsafe_from_address=c.hp2_ptr)[unsafe_offset=0]
-    ref hn0 = Pointer[List[Vec3], ImmutAnyOrigin](unsafe_from_address=c.hn0_ptr)[unsafe_offset=0]
-    ref hn1 = Pointer[List[Vec3], ImmutAnyOrigin](unsafe_from_address=c.hn1_ptr)[unsafe_offset=0]
-    ref hn2 = Pointer[List[Vec3], ImmutAnyOrigin](unsafe_from_address=c.hn2_ptr)[unsafe_offset=0]
-    ref ao_dirs = Pointer[List[Vec3], ImmutAnyOrigin](unsafe_from_address=c.ao_dirs_ptr)[unsafe_offset=0]
-    ref strip_tris = Pointer[List[List[Int]], ImmutAnyOrigin](unsafe_from_address=c.strip_tris_ptr)[unsafe_offset=0][strip_idx]
+    ref high = Pointer[NativeMesh, ImmAnyOrigin](unsafe_from_address=c.high_ptr)[unsafe_offset=0]
+    ref low = Pointer[NativeMesh, ImmAnyOrigin](unsafe_from_address=c.low_ptr)[unsafe_offset=0]
+    ref high_albedo_tex = Pointer[NativeTexture, ImmAnyOrigin](unsafe_from_address=c.high_tex_ptr)[unsafe_offset=0]
+    ref bvh = Pointer[_BakeBvh, ImmAnyOrigin](unsafe_from_address=c.bvh_ptr)[unsafe_offset=0]
+    ref hp0 = Pointer[List[Vec3], ImmAnyOrigin](unsafe_from_address=c.hp0_ptr)[unsafe_offset=0]
+    ref hp1 = Pointer[List[Vec3], ImmAnyOrigin](unsafe_from_address=c.hp1_ptr)[unsafe_offset=0]
+    ref hp2 = Pointer[List[Vec3], ImmAnyOrigin](unsafe_from_address=c.hp2_ptr)[unsafe_offset=0]
+    ref hn0 = Pointer[List[Vec3], ImmAnyOrigin](unsafe_from_address=c.hn0_ptr)[unsafe_offset=0]
+    ref hn1 = Pointer[List[Vec3], ImmAnyOrigin](unsafe_from_address=c.hn1_ptr)[unsafe_offset=0]
+    ref hn2 = Pointer[List[Vec3], ImmAnyOrigin](unsafe_from_address=c.hn2_ptr)[unsafe_offset=0]
+    ref ao_dirs = Pointer[List[Vec3], ImmAnyOrigin](unsafe_from_address=c.ao_dirs_ptr)[unsafe_offset=0]
+    ref strip_tris = Pointer[List[List[Int]], ImmAnyOrigin](unsafe_from_address=c.strip_tris_ptr)[unsafe_offset=0][strip_idx]
     var mask_p = Pointer[UInt8, MutAnyOrigin](unsafe_from_address=c.mask_ptr)
     ref out = Pointer[BakedMaps, MutAnyOrigin](unsafe_from_address=c.out_ptr)[unsafe_offset=0]
     var normal_p = out.normal_rgba.unsafe_ptr()
@@ -1388,7 +1388,7 @@ def _bake_maps_strip_worker(ctx_addr: Int, strip_idx: Int):
     var local_covered = 0
     var local_hits = 0
     var sz = c.sz
-    ref cfg = Pointer[BakeConfig, ImmutAnyOrigin](unsafe_from_address=c.cfg_ptr)[unsafe_offset=0]
+    ref cfg = Pointer[BakeConfig, ImmAnyOrigin](unsafe_from_address=c.cfg_ptr)[unsafe_offset=0]
     var cage = c.cage
     var n_ao = c.n_ao
 
@@ -2008,19 +2008,19 @@ struct _BakeExtrasStripCtx(Copyable, ImplicitlyCopyable, Movable):
 
 def _bake_extras_strip_worker(ctx_addr: Int, strip_idx: Int):
     """Parallel scanline-strip worker for `bake_curvature_orm_thickness_bvh` sharing one immutable `_BakeBvh`."""
-    ref c = Pointer[_BakeExtrasStripCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    ref c = Pointer[_BakeExtrasStripCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
     var y0_strip = strip_idx * c.strip_h
     var y1_strip = min(c.sz, y0_strip + c.strip_h)
     if y0_strip >= y1_strip:
         return
-    ref mesh = Pointer[NativeMesh, ImmutAnyOrigin](unsafe_from_address=c.mesh_ptr)[unsafe_offset=0]
-    ref bvh = Pointer[_BakeBvh, ImmutAnyOrigin](unsafe_from_address=c.bvh_ptr)[unsafe_offset=0]
-    ref p0 = Pointer[List[Vec3], ImmutAnyOrigin](unsafe_from_address=c.p0_ptr)[unsafe_offset=0]
-    ref p1 = Pointer[List[Vec3], ImmutAnyOrigin](unsafe_from_address=c.p1_ptr)[unsafe_offset=0]
-    ref p2 = Pointer[List[Vec3], ImmutAnyOrigin](unsafe_from_address=c.p2_ptr)[unsafe_offset=0]
-    ref v_norms = Pointer[List[Vec3], ImmutAnyOrigin](unsafe_from_address=c.v_norms_ptr)[unsafe_offset=0]
-    ref v_curv = Pointer[List[Float32], ImmutAnyOrigin](unsafe_from_address=c.v_curv_ptr)[unsafe_offset=0]
-    ref strip_tris = Pointer[List[List[Int]], ImmutAnyOrigin](unsafe_from_address=c.strip_tris_ptr)[unsafe_offset=0][strip_idx]
+    ref mesh = Pointer[NativeMesh, ImmAnyOrigin](unsafe_from_address=c.mesh_ptr)[unsafe_offset=0]
+    ref bvh = Pointer[_BakeBvh, ImmAnyOrigin](unsafe_from_address=c.bvh_ptr)[unsafe_offset=0]
+    ref p0 = Pointer[List[Vec3], ImmAnyOrigin](unsafe_from_address=c.p0_ptr)[unsafe_offset=0]
+    ref p1 = Pointer[List[Vec3], ImmAnyOrigin](unsafe_from_address=c.p1_ptr)[unsafe_offset=0]
+    ref p2 = Pointer[List[Vec3], ImmAnyOrigin](unsafe_from_address=c.p2_ptr)[unsafe_offset=0]
+    ref v_norms = Pointer[List[Vec3], ImmAnyOrigin](unsafe_from_address=c.v_norms_ptr)[unsafe_offset=0]
+    ref v_curv = Pointer[List[Float32], ImmAnyOrigin](unsafe_from_address=c.v_curv_ptr)[unsafe_offset=0]
+    ref strip_tris = Pointer[List[List[Int]], ImmAnyOrigin](unsafe_from_address=c.strip_tris_ptr)[unsafe_offset=0][strip_idx]
     var mask_p = Pointer[UInt8, MutAnyOrigin](unsafe_from_address=c.mask_ptr)
     ref out = Pointer[BakedPbrExtras, MutAnyOrigin](unsafe_from_address=c.out_ptr)[unsafe_offset=0]
     var curv_p = out.curvature_rgba.unsafe_ptr()

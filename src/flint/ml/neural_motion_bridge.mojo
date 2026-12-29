@@ -362,14 +362,14 @@ struct _AtomicMutexBox(Movable):
         while True:
             var expected = Int64(0)
             if self.locked.compare_exchange[
-                success_ordering=Ordering.ACQUIRE,
-                failure_ordering=Ordering.RELAXED,
+                success_ordering=Ordering.acquire,
+                failure_ordering=Ordering.relaxed,
             ](expected, Int64(1)):
                 break
         _ = self.acquisitions.fetch_add(Int64(1))
         var cur = self.active_holders.fetch_add(Int64(1)) + Int64(1)
         while True:
-            var peak = self.peak_concurrent_holders.load[ordering=Ordering.RELAXED]()
+            var peak = self.peak_concurrent_holders.load[ordering=Ordering.relaxed]()
             if cur <= peak:
                 break
             if self.peak_concurrent_holders.compare_exchange(peak, cur):
@@ -377,7 +377,7 @@ struct _AtomicMutexBox(Movable):
 
     def unlock(mut self):
         _ = self.active_holders.fetch_add(Int64(-1))
-        self.locked.store[ordering=Ordering.RELEASE](Int64(0))
+        self.locked.store[ordering=Ordering.release](Int64(0))
 
 
 struct _AsyncJobBox(Movable):
@@ -427,7 +427,7 @@ def _run_motionbricks_job(ctx_addr: Int, _chunk: Int):
                 if len(box.context_poses) > 0:
                     box.result_clip.sanitize_quaternions(box.context_poses[len(box.context_poses) - 1])
                 box.last_error = String()
-                box.status.store[ordering=Ordering.RELEASE](WORKER_READY)
+                box.status.store[ordering=Ordering.release](WORKER_READY)
                 return
             box.last_error = String("MotionBricks.generate returned 0 frames; falling back to procedural synthesis")
         except err:
@@ -444,7 +444,7 @@ def _run_motionbricks_job(ctx_addr: Int, _chunk: Int):
         box.generation_id,
     )
     box.result_clip.from_neural_model = False
-    box.status.store[ordering=Ordering.RELEASE](WORKER_READY)
+    box.status.store[ordering=Ordering.release](WORKER_READY)
 
 
 # ---------------------------------------------------------------------------
@@ -564,12 +564,12 @@ struct MotionBricksWorker(Movable):
     def is_slot_busy(self, slot: Int) -> Bool:
         if slot < 0 or slot >= len(self.box_store):
             return False
-        return self.box_store[slot].status.load[ordering=Ordering.ACQUIRE]() == WORKER_RUNNING
+        return self.box_store[slot].status.load[ordering=Ordering.acquire]() == WORKER_RUNNING
 
     def is_slot_ready(self, slot: Int) -> Bool:
         if slot < 0 or slot >= len(self.box_store):
             return False
-        return self.box_store[slot].status.load[ordering=Ordering.ACQUIRE]() == WORKER_READY
+        return self.box_store[slot].status.load[ordering=Ordering.acquire]() == WORKER_READY
 
     def is_busy(self) -> Bool:
         return self.is_slot_busy(0)
@@ -579,14 +579,14 @@ struct MotionBricksWorker(Movable):
 
     def _find_entity_slot(self, entity_bits: UInt64) -> Int:
         for s in range(len(self.box_store)):
-            var st = self.box_store[s].status.load[ordering=Ordering.ACQUIRE]()
+            var st = self.box_store[s].status.load[ordering=Ordering.acquire]()
             if st != WORKER_IDLE and self.box_store[s].owner_entity_bits == entity_bits:
                 return s
         return -1
 
     def _find_free_slot(self) -> Int:
         for s in range(len(self.box_store)):
-            if self.box_store[s].status.load[ordering=Ordering.ACQUIRE]() == WORKER_IDLE:
+            if self.box_store[s].status.load[ordering=Ordering.acquire]() == WORKER_IDLE:
                 return s
         return -1
 
@@ -619,7 +619,7 @@ struct MotionBricksWorker(Movable):
         box.use_neural = self.has_weights and pinned_model != 0
         box.model_ptr = pinned_model if box.use_neural else 0
         box.model_lock_ptr = Int(self.model_lock_box.unsafe_ptr()) if len(self.model_lock_box) > 0 else 0
-        box.status.store[ordering=Ordering.RELEASE](WORKER_RUNNING)
+        box.status.store[ordering=Ordering.release](WORKER_RUNNING)
         self.jobs_submitted += 1
         return True
 
@@ -630,7 +630,7 @@ struct MotionBricksWorker(Movable):
         var clip = box.result_clip.copy()
         box.result_clip = NeuralMotionClip()
         box.owner_entity_bits = 0
-        box.status.store[ordering=Ordering.RELEASE](WORKER_IDLE)
+        box.status.store[ordering=Ordering.release](WORKER_IDLE)
         self.jobs_completed += 1
         self.last_from_neural_model = clip.from_neural_model
         if clip.from_neural_model:
@@ -650,7 +650,7 @@ struct MotionBricksWorker(Movable):
             return False
         var handle = pool.create(_run_motionbricks_job, self.box_addr(0), chunks=1)
         if handle == NO_JOB:
-            self.box_store[0].status.store[ordering=Ordering.RELEASE](WORKER_IDLE)
+            self.box_store[0].status.store[ordering=Ordering.release](WORKER_IDLE)
             self.box_store[0].owner_entity_bits = 0
             return False
         self.box_store[0].active_job = handle
@@ -704,7 +704,7 @@ struct MotionBricksWorker(Movable):
             return False
         var handle = pool.create(_run_motionbricks_job, self.box_addr(slot), chunks=1)
         if handle == NO_JOB:
-            self.box_store[slot].status.store[ordering=Ordering.RELEASE](WORKER_IDLE)
+            self.box_store[slot].status.store[ordering=Ordering.release](WORKER_IDLE)
             self.box_store[slot].owner_entity_bits = 0
             return False
         self.box_store[slot].active_job = handle
@@ -1276,7 +1276,7 @@ def _kimodo_worker_entry(box_addr: Int, _job_idx: Int):
                                     box.pending_token_ids, enc, box.pending_prompt
                                 )
                             elif box.tokenizer_addr != 0:
-                                ref tok = Pointer[KimodoTokenizer, ImmutAnyOrigin](unsafe_from_address=box.tokenizer_addr)[unsafe_offset=0]
+                                ref tok = Pointer[KimodoTokenizer, ImmAnyOrigin](unsafe_from_address=box.tokenizer_addr)[unsafe_offset=0]
                                 if tok.is_loaded():
                                     box.conditioner.encode_prompt_with_encoder(box.pending_prompt, tok, enc)
                                 else:
@@ -1341,7 +1341,7 @@ def _kimodo_worker_entry(box_addr: Int, _job_idx: Int):
                 box.windows_executed,
             )
         box.error_msg = String()
-        box.state.store[ordering=Ordering.RELEASE](WORKER_READY)
+        box.state.store[ordering=Ordering.release](WORKER_READY)
     except e:
         box.output = _synthesize_procedural_kimodo_clip_chained(
             box.conditioner,
@@ -1353,7 +1353,7 @@ def _kimodo_worker_entry(box_addr: Int, _job_idx: Int):
             box.windows_executed,
         )
         box.error_msg = String(e)
-        box.state.store[ordering=Ordering.RELEASE](WORKER_READY)
+        box.state.store[ordering=Ordering.release](WORKER_READY)
 
 
 struct KimodoWorker(Movable):
@@ -1459,22 +1459,22 @@ struct KimodoWorker(Movable):
     def model_lock_acquisitions(self) -> Int64:
         if len(self.model_lock_box) == 0:
             return 0
-        return self.model_lock_box[0].acquisitions.load[ordering=Ordering.ACQUIRE]()
+        return self.model_lock_box[0].acquisitions.load[ordering=Ordering.acquire]()
 
     def model_lock_peak_concurrent(self) -> Int64:
         if len(self.model_lock_box) == 0:
             return 0
-        return self.model_lock_box[0].peak_concurrent_holders.load[ordering=Ordering.ACQUIRE]()
+        return self.model_lock_box[0].peak_concurrent_holders.load[ordering=Ordering.acquire]()
 
     def encoder_lock_acquisitions(self) -> Int64:
         if len(self.encoder_lock_box) == 0:
             return 0
-        return self.encoder_lock_box[0].acquisitions.load[ordering=Ordering.ACQUIRE]()
+        return self.encoder_lock_box[0].acquisitions.load[ordering=Ordering.acquire]()
 
     def encoder_lock_peak_concurrent(self) -> Int64:
         if len(self.encoder_lock_box) == 0:
             return 0
-        return self.encoder_lock_box[0].peak_concurrent_holders.load[ordering=Ordering.ACQUIRE]()
+        return self.encoder_lock_box[0].peak_concurrent_holders.load[ordering=Ordering.acquire]()
 
     def last_slot_encoded_off_thread(self, slot: Int) -> Bool:
         if slot < 0 or slot >= len(self.box_store):
@@ -1636,7 +1636,7 @@ struct KimodoWorker(Movable):
         """
         var slot = -1
         for i in range(len(self.box_store)):
-            if self.box_store[i].state.load[ordering=Ordering.ACQUIRE]() == WORKER_IDLE:
+            if self.box_store[i].state.load[ordering=Ordering.acquire]() == WORKER_IDLE:
                 slot = i
                 break
         if slot < 0:
@@ -1681,12 +1681,12 @@ struct KimodoWorker(Movable):
         box.seed = eff_seed
         box.text_guidance = eff_tg
         box.spatial_guidance = eff_sg
-        box.state.store[ordering=Ordering.RELEASE](WORKER_RUNNING)
+        box.state.store[ordering=Ordering.release](WORKER_RUNNING)
         var box_addr = Int(Pointer(to=self.box_store[slot]))
         if pool.workers > 0 and pool.address != 0:
             var handle = pool.create(_kimodo_worker_entry, box_addr, chunks=1)
             if handle == NO_JOB:
-                box.state.store[ordering=Ordering.RELEASE](WORKER_IDLE)
+                box.state.store[ordering=Ordering.release](WORKER_IDLE)
                 return -1
             self.job_handles[slot] = handle
             pool.submit(handle, priority=JOB_PRIO_LOW)
@@ -1889,7 +1889,7 @@ struct KimodoWorker(Movable):
     def poll_slot(mut self, mut pool: JobPool, slot: Int) -> Optional[NeuralMotionClip]:
         if slot < 0 or slot >= len(self.box_store):
             return None
-        var st = self.box_store[slot].state.load[ordering=Ordering.ACQUIRE]()
+        var st = self.box_store[slot].state.load[ordering=Ordering.acquire]()
         if st != WORKER_READY:
             return None
         var h = self.job_handles[slot]
@@ -1897,7 +1897,7 @@ struct KimodoWorker(Movable):
             pool.wait(h)
         self.job_handles[slot] = NO_JOB
         var out = self.box_store[slot].output.copy()
-        self.box_store[slot].state.store[ordering=Ordering.RELEASE](WORKER_IDLE)
+        self.box_store[slot].state.store[ordering=Ordering.release](WORKER_IDLE)
         self.completions += 1
         return out^
 

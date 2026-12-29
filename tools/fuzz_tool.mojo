@@ -795,9 +795,9 @@ def _usdz_counts_bounded(data: List[UInt8]) -> Bool:
     if n < 30 or _u32_le(data, 0) != UInt32(0x04034B50):
         return True
     var cur = 0
-    var guard = 0
-    while cur + 30 <= n and _u32_le(data, cur) == UInt32(0x04034B50) and guard < 256:
-        guard += 1
+    var iteration_guard = 0
+    while cur + 30 <= n and _u32_le(data, cur) == UInt32(0x04034B50) and iteration_guard < 256:
+        iteration_guard += 1
         var comp_size = Int(_u32_le(data, cur + 18))
         var fname_len = _u16_le(data, cur + 26)
         var extra_len = _u16_le(data, cur + 28)

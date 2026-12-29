@@ -1284,14 +1284,14 @@ struct _CcdSweepJobShared(Movable):
 
 def _run_ccd_sweep_job(context: Int, chunk: Int):
     ref sh = Pointer[_CcdSweepJobShared, origin=MutAnyOrigin](unsafe_from_address=context)[unsafe_offset=0]
-    ref world = Pointer[PhysicsWorld, origin=ImmutAnyOrigin](unsafe_from_address=sh.world_addr)[unsafe_offset=0]
-    ref cand_a = Pointer[List[Int], origin=ImmutAnyOrigin](unsafe_from_address=sh.cand_a_addr)[unsafe_offset=0]
-    ref cand_b = Pointer[List[Int], origin=ImmutAnyOrigin](unsafe_from_address=sh.cand_b_addr)[unsafe_offset=0]
-    ref v_eff_all = Pointer[List[Vec3], origin=ImmutAnyOrigin](unsafe_from_address=sh.v_eff_addr)[unsafe_offset=0]
-    ref w_eff_all = Pointer[List[Vec3], origin=ImmutAnyOrigin](unsafe_from_address=sh.w_eff_addr)[unsafe_offset=0]
-    ref axis_all = Pointer[List[Vec3], origin=ImmutAnyOrigin](unsafe_from_address=sh.axis_addr)[unsafe_offset=0]
-    ref angle_all = Pointer[List[Float32], origin=ImmutAnyOrigin](unsafe_from_address=sh.angle_addr)[unsafe_offset=0]
-    ref is_ang_fast = Pointer[List[Bool], origin=ImmutAnyOrigin](unsafe_from_address=sh.is_ang_fast_addr)[unsafe_offset=0]
+    ref world = Pointer[PhysicsWorld, origin=ImmAnyOrigin](unsafe_from_address=sh.world_addr)[unsafe_offset=0]
+    ref cand_a = Pointer[List[Int], origin=ImmAnyOrigin](unsafe_from_address=sh.cand_a_addr)[unsafe_offset=0]
+    ref cand_b = Pointer[List[Int], origin=ImmAnyOrigin](unsafe_from_address=sh.cand_b_addr)[unsafe_offset=0]
+    ref v_eff_all = Pointer[List[Vec3], origin=ImmAnyOrigin](unsafe_from_address=sh.v_eff_addr)[unsafe_offset=0]
+    ref w_eff_all = Pointer[List[Vec3], origin=ImmAnyOrigin](unsafe_from_address=sh.w_eff_addr)[unsafe_offset=0]
+    ref axis_all = Pointer[List[Vec3], origin=ImmAnyOrigin](unsafe_from_address=sh.axis_addr)[unsafe_offset=0]
+    ref angle_all = Pointer[List[Float32], origin=ImmAnyOrigin](unsafe_from_address=sh.angle_addr)[unsafe_offset=0]
+    ref is_ang_fast = Pointer[List[Bool], origin=ImmAnyOrigin](unsafe_from_address=sh.is_ang_fast_addr)[unsafe_offset=0]
     ref has_hit = Pointer[List[Bool], origin=MutAnyOrigin](unsafe_from_address=sh.has_hit_addr)[unsafe_offset=0]
     ref events = Pointer[List[CcdToiEvent], origin=MutAnyOrigin](unsafe_from_address=sh.events_addr)[unsafe_offset=0]
     var first = chunk * _CCD_SWEEP_PAIRS_PER_JOB
@@ -1399,13 +1399,13 @@ def _run_ccd_island_job(context: Int, job_idx: Int):
     ref sh = Pointer[_CcdIslandJobShared, origin=MutAnyOrigin](unsafe_from_address=context)[unsafe_offset=0]
     ref world = Pointer[PhysicsWorld, origin=MutAnyOrigin](unsafe_from_address=sh.world_addr)[unsafe_offset=0]
     ref partition = Pointer[SolverIslandPartition, origin=MutAnyOrigin](unsafe_from_address=sh.partition_addr)[unsafe_offset=0]
-    ref active_islands = Pointer[List[Int], origin=ImmutAnyOrigin](unsafe_from_address=sh.active_islands_addr)[unsafe_offset=0]
-    ref v_eff_all = Pointer[List[Vec3], origin=ImmutAnyOrigin](unsafe_from_address=sh.v_eff_addr)[unsafe_offset=0]
-    ref w_eff_all = Pointer[List[Vec3], origin=ImmutAnyOrigin](unsafe_from_address=sh.w_eff_addr)[unsafe_offset=0]
-    ref axis_all = Pointer[List[Vec3], origin=ImmutAnyOrigin](unsafe_from_address=sh.axis_addr)[unsafe_offset=0]
-    ref angle_all = Pointer[List[Float32], origin=ImmutAnyOrigin](unsafe_from_address=sh.angle_addr)[unsafe_offset=0]
-    ref is_ang_fast = Pointer[List[Bool], origin=ImmutAnyOrigin](unsafe_from_address=sh.is_ang_fast_addr)[unsafe_offset=0]
-    ref r_core_all = Pointer[List[Float32], origin=ImmutAnyOrigin](unsafe_from_address=sh.r_core_addr)[unsafe_offset=0]
+    ref active_islands = Pointer[List[Int], origin=ImmAnyOrigin](unsafe_from_address=sh.active_islands_addr)[unsafe_offset=0]
+    ref v_eff_all = Pointer[List[Vec3], origin=ImmAnyOrigin](unsafe_from_address=sh.v_eff_addr)[unsafe_offset=0]
+    ref w_eff_all = Pointer[List[Vec3], origin=ImmAnyOrigin](unsafe_from_address=sh.w_eff_addr)[unsafe_offset=0]
+    ref axis_all = Pointer[List[Vec3], origin=ImmAnyOrigin](unsafe_from_address=sh.axis_addr)[unsafe_offset=0]
+    ref angle_all = Pointer[List[Float32], origin=ImmAnyOrigin](unsafe_from_address=sh.angle_addr)[unsafe_offset=0]
+    ref is_ang_fast = Pointer[List[Bool], origin=ImmAnyOrigin](unsafe_from_address=sh.is_ang_fast_addr)[unsafe_offset=0]
+    ref r_core_all = Pointer[List[Float32], origin=ImmAnyOrigin](unsafe_from_address=sh.r_core_addr)[unsafe_offset=0]
     ref resolved_body = Pointer[List[Bool], origin=MutAnyOrigin](unsafe_from_address=sh.resolved_addr)[unsafe_offset=0]
     ref ccd_pos_scale = Pointer[List[Float32], origin=MutAnyOrigin](unsafe_from_address=sh.pos_scale_addr)[unsafe_offset=0]
     ref ccd_grav_done = Pointer[List[Bool], origin=MutAnyOrigin](unsafe_from_address=sh.grav_done_addr)[unsafe_offset=0]
@@ -3300,10 +3300,10 @@ struct PhysicsWorld(Resource, Movable):
         return out^
 
     @always_inline
-    def _live_body_frame(self, slot: Int, s_idx: Int, sbodies: SolverBodies) -> Tuple[Vec3, Quat]:
+    @staticmethod
+    def _live_body_frame(cb: RigidBody, s_idx: Int, sbodies: SolverBodies) -> Tuple[Vec3, Quat]:
         """Converts live solver COM / principal-inertia frame `(sbodies.center, sbodies.orientation)`
         back to exact collider origin frame `(live_pos, live_rot)` for off-COM / rotated-inertia bodies (#037)."""
-        ref cb = self.bodies[slot]
         if s_idx < 0 or s_idx >= sbodies.count:
             return (cb.pos, cb.rot)
         var q_in = sbodies.orientation(s_idx)
@@ -3375,7 +3375,7 @@ struct PhysicsWorld(Resource, Movable):
             if not cb.active:
                 continue
             var s_idx = row_to_solver[cs] if cs < len(row_to_solver) else -1
-            var live_fr = self._live_body_frame(cs, s_idx, sbodies)
+            var live_fr = Self._live_body_frame(self.bodies[cs], s_idx, sbodies)
             var live_pos = live_fr[0]
             var live_rot = live_fr[1]
             if cb.shape == BODY_SHAPE_SPHERE:
@@ -3400,8 +3400,11 @@ struct PhysicsWorld(Resource, Movable):
             elif cb.shape == BODY_SHAPE_MESH_BVH8 or cb.shape == BODY_SHAPE_HEIGHTFIELD:
                 out_env_slots.append(cs)
 
+    @staticmethod
     def _resolve_xpbd_env_contacts_particles(
-        self,
+        bodies: List[RigidBody],
+        meshes: List[Bvh8MeshCollider],
+        heightfields: List[HeightfieldCollider],
         mut position: List[Vec3],
         previous: List[Vec3],
         mut velocity: List[Vec3],
@@ -3422,14 +3425,14 @@ struct PhysicsWorld(Resource, Movable):
         var np_scratch = NarrowphaseScratch()
         for si in range(len(env_slots)):
             var cs = env_slots[si]
-            if cs < 0 or cs >= len(self.bodies) or not self.bodies[cs].active:
+            if cs < 0 or cs >= len(bodies) or not bodies[cs].active:
                 continue
             var s_idx = row_to_solver[cs] if cs < len(row_to_solver) else -1
-            var eb_fr = self._live_body_frame(cs, s_idx, sbodies)
+            var eb_fr = Self._live_body_frame(bodies[cs], s_idx, sbodies)
             var eb_pos = eb_fr[0]
             var eb_rot = eb_fr[1]
-            var eb_shape = self.bodies[cs].shape
-            var eb_si = self.bodies[cs].shape_index
+            var eb_shape = bodies[cs].shape
+            var eb_si = bodies[cs].shape_index
             var inv_r = eb_rot.conjugate()
             for pi in range(n_p):
                 if inv_mass[pi] <= Float32(0.0):
@@ -3444,20 +3447,20 @@ struct PhysicsWorld(Resource, Movable):
 
                 if ldisp.length_squared() > Float32(1.0e-10):
                     var sh = SweepHit()
-                    if eb_shape == BODY_SHAPE_MESH_BVH8 and eb_si >= 0 and eb_si < len(self.meshes):
-                        sh = self.meshes[eb_si].sweep_sphere(lp0, ldisp, pr, Float32(1.0))
-                    elif eb_shape == BODY_SHAPE_HEIGHTFIELD and eb_si >= 0 and eb_si < len(self.heightfields):
-                        sh = self.heightfields[eb_si].sweep_sphere(lp0, ldisp, pr, Float32(1.0))
+                    if eb_shape == BODY_SHAPE_MESH_BVH8 and eb_si >= 0 and eb_si < len(meshes):
+                        sh = meshes[eb_si].sweep_sphere(lp0, ldisp, pr, Float32(1.0))
+                    elif eb_shape == BODY_SHAPE_HEIGHTFIELD and eb_si >= 0 and eb_si < len(heightfields):
+                        sh = heightfields[eb_si].sweep_sphere(lp0, ldisp, pr, Float32(1.0))
                     if sh.hit:
                         var n_hit = sh.normal.normalized()
                         if (
                             eb_shape == BODY_SHAPE_MESH_BVH8
                             and eb_si >= 0
-                            and eb_si < len(self.meshes)
+                            and eb_si < len(meshes)
                             and sh.triangle_index >= 0
-                            and sh.triangle_index < len(self.meshes[eb_si].triangles)
+                            and sh.triangle_index < len(meshes[eb_si].triangles)
                         ):
-                            ref tri_s = self.meshes[eb_si].triangles[sh.triangle_index]
+                            ref tri_s = meshes[eb_si].triangles[sh.triangle_index]
                             if (lp0 - tri_s.v0).dot(tri_s.normal) >= -Float32(1.0e-3) and n_hit.dot(tri_s.normal) < Float32(0.0):
                                 n_hit = -n_hit
                         var pen_sw = (
@@ -3473,19 +3476,19 @@ struct PhysicsWorld(Resource, Movable):
                             moved = True
 
                 var m = ContactManifold()
-                if eb_shape == BODY_SHAPE_MESH_BVH8 and eb_si >= 0 and eb_si < len(self.meshes):
-                    m = self.meshes[eb_si].collide_sphere_into(lp1, pr, np_scratch)
-                elif eb_shape == BODY_SHAPE_HEIGHTFIELD and eb_si >= 0 and eb_si < len(self.heightfields):
-                    m = self.heightfields[eb_si].collide_sphere_into(lp1, pr, np_scratch)
+                if eb_shape == BODY_SHAPE_MESH_BVH8 and eb_si >= 0 and eb_si < len(meshes):
+                    m = meshes[eb_si].collide_sphere_into(lp1, pr, np_scratch)
+                elif eb_shape == BODY_SHAPE_HEIGHTFIELD and eb_si >= 0 and eb_si < len(heightfields):
+                    m = heightfields[eb_si].collide_sphere_into(lp1, pr, np_scratch)
                 if m.has_collision and m.count > 0:
                     for k in range(m.count):
                         var cp = m.get_point(k)
                         var ln = cp.normal.normalized()
                         var flipped = False
-                        if eb_shape == BODY_SHAPE_MESH_BVH8 and eb_si >= 0 and eb_si < len(self.meshes):
+                        if eb_shape == BODY_SHAPE_MESH_BVH8 and eb_si >= 0 and eb_si < len(meshes):
                             var tidx = Int(cp.id)
-                            if tidx >= 0 and tidx < len(self.meshes[eb_si].triangles):
-                                ref tri_d = self.meshes[eb_si].triangles[tidx]
+                            if tidx >= 0 and tidx < len(meshes[eb_si].triangles):
+                                ref tri_d = meshes[eb_si].triangles[tidx]
                                 if (lp0 - tri_d.v0).dot(tri_d.normal) >= -Float32(1.0e-3) and ln.dot(tri_d.normal) < Float32(0.0):
                                     ln = tri_d.normal
                                     flipped = True
@@ -3502,8 +3505,8 @@ struct PhysicsWorld(Resource, Movable):
                             if vn < Float32(0.0):
                                 vel = vel - wn * vn
 
-                if eb_shape == BODY_SHAPE_HEIGHTFIELD and eb_si >= 0 and eb_si < len(self.heightfields):
-                    ref hf = self.heightfields[eb_si]
+                if eb_shape == BODY_SHAPE_HEIGHTFIELD and eb_si >= 0 and eb_si < len(heightfields):
+                    ref hf = heightfields[eb_si]
                     var hf_b = hf.bounds()
                     if lp1.x >= hf_b[0].x and lp1.x <= hf_b[1].x and lp1.z >= hf_b[0].z and lp1.z <= hf_b[1].z:
                         var h0_n0 = hf.sample_height_and_normal(lp0.x, lp0.z)
@@ -4099,7 +4102,7 @@ struct PhysicsWorld(Resource, Movable):
                     var slot = self.find_slot_by_id(bid)
                     if slot >= 0 and slot < len(self.bodies) and self.bodies[slot].active:
                         var sbi = row_to_solver[slot] if slot < len(row_to_solver) else -1
-                        var a_fr = self._live_body_frame(slot, sbi, sbodies)
+                        var a_fr = Self._live_body_frame(self.bodies[slot], sbi, sbodies)
                         self.tear_cloths[ci].anchors[ai].world_pos = a_fr[0] + a_fr[1].rotate(self.tear_cloths[ci].anchors[ai].local_offset)
                         if sbi >= 0:
                             attached_sb.append(sbi)
@@ -4113,9 +4116,8 @@ struct PhysicsWorld(Resource, Movable):
                         var sbi = row_to_solver[slot] if slot < len(row_to_solver) else -1
                         if sbi >= 0 and sbi < sbodies.count:
                             self.tear_cloths[ci].rigid_attachments[ri].solver_body = sbi
-                            self.tear_cloths[ci].rigid_attachments[ri].local_anchor = (
-                                self._body_local_to_solver_com(slot, orig_atts[ri].local_anchor)
-                            )
+                            var local_anchor = self._body_local_to_solver_com(slot, orig_atts[ri].local_anchor)
+                            self.tear_cloths[ci].rigid_attachments[ri].local_anchor = local_anchor
                             attached_sb.append(sbi)
                         else:
                             self.tear_cloths[ci].rigid_attachments[ri].local_anchor = (
@@ -4154,7 +4156,8 @@ struct PhysicsWorld(Resource, Movable):
             # Restore static-body local_anchors while keeping updated lambdas
             for ri in range(len(orig_atts)):
                 self.tear_cloths[ci].rigid_attachments[ri].local_anchor = orig_atts[ri].local_anchor
-            self._resolve_xpbd_env_contacts_particles(
+            Self._resolve_xpbd_env_contacts_particles(
+                self.bodies, self.meshes, self.heightfields,
                 self.tear_cloths[ci].position,
                 self.tear_cloths[ci].previous,
                 self.tear_cloths[ci].velocity,
@@ -4177,7 +4180,7 @@ struct PhysicsWorld(Resource, Movable):
                     var slot = self.find_slot_by_id(bid)
                     if slot >= 0 and slot < len(self.bodies) and self.bodies[slot].active:
                         var sbi = row_to_solver[slot] if slot < len(row_to_solver) else -1
-                        var a_fr = self._live_body_frame(slot, sbi, sbodies)
+                        var a_fr = Self._live_body_frame(self.bodies[slot], sbi, sbodies)
                         self.tear_ropes[ri].anchors[ai].world_pos = a_fr[0] + a_fr[1].rotate(self.tear_ropes[ri].anchors[ai].local_offset)
                         if sbi >= 0:
                             attached_sb_r.append(sbi)
@@ -4229,7 +4232,8 @@ struct PhysicsWorld(Resource, Movable):
             for ai in range(len(rope_atts)):
                 self.tear_ropes[ri].rigid_attachments[ai].lam = rope_atts[ai].lam
                 self.tear_ropes[ri].rigid_attachments[ai].solver_body = rope_atts[ai].solver_body
-            self._resolve_xpbd_env_contacts_particles(
+            Self._resolve_xpbd_env_contacts_particles(
+                self.bodies, self.meshes, self.heightfields,
                 self.tear_ropes[ri].position,
                 self.tear_ropes[ri].previous,
                 self.tear_ropes[ri].velocity,
@@ -4255,9 +4259,8 @@ struct PhysicsWorld(Resource, Movable):
                         var sbi = row_to_solver[slot] if slot < len(row_to_solver) else -1
                         if sbi >= 0 and sbi < sbodies.count:
                             self.tet_meshes[ti].attachments[ai].solver_body = sbi
-                            self.tet_meshes[ti].attachments[ai].local_anchor = (
-                                self._body_local_to_solver_com(slot, orig_tet_atts[ai].local_anchor)
-                            )
+                            var local_anchor = self._body_local_to_solver_com(slot, orig_tet_atts[ai].local_anchor)
+                            self.tet_meshes[ti].attachments[ai].local_anchor = local_anchor
                             attached_sb.append(sbi)
                         else:
                             self.tet_meshes[ti].attachments[ai].local_anchor = (
@@ -4288,7 +4291,8 @@ struct PhysicsWorld(Resource, Movable):
             self.tet_meshes[ti].step_substep(sub_h, sub_t, tet_cols, sbodies, 3, bodies_live=True)
             for ai in range(len(orig_tet_atts)):
                 self.tet_meshes[ti].attachments[ai].local_anchor = orig_tet_atts[ai].local_anchor
-            self._resolve_xpbd_env_contacts_particles(
+            Self._resolve_xpbd_env_contacts_particles(
+                self.bodies, self.meshes, self.heightfields,
                 self.tet_meshes[ti].position,
                 self.tet_meshes[ti].previous,
                 self.tet_meshes[ti].velocity,

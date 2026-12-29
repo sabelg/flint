@@ -1413,7 +1413,7 @@ def test_13_pod1_p0_p1_p2_security_and_wasi_regressions() raises:
     assert_true(arena.free(p0))
     assert_equal(arena.used_bytes(), 0)
     # Overflowing base_addr reset yields empty arena safely
-    arena.reset(Int.MAX - 16, 4096)
+    arena.reset(Int.max - 16, 4096)
     assert_equal(Int(arena.capacity), 0)
     print("  [PASS] (13) Pod 1 P0/P1/P2 regressions: JIT ref-local guard, WASI fuel/UTF-8, PCG clamp & Arena 64b")
 

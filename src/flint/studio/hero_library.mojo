@@ -611,13 +611,13 @@ def search_hero_library(category: String = "all", query: String = "") -> List[He
             continue
         if q.byte_length() > 0:
             var hit = (
-                _hero_ascii_lower(it.id).find(q) >= 0
-                or _hero_ascii_lower(it.name).find(q) >= 0
-                or _hero_ascii_lower(it.category).find(q) >= 0
-                or _hero_ascii_lower(it.subcategory).find(q) >= 0
-                or _hero_ascii_lower(it.tags).find(q) >= 0
-                or _hero_ascii_lower(it.summary).find(q) >= 0
-                or _hero_ascii_lower(it.builder_key).find(q) >= 0
+                _hero_ascii_lower(it.id).find(q).or_else(-1) >= 0
+                or _hero_ascii_lower(it.name).find(q).or_else(-1) >= 0
+                or _hero_ascii_lower(it.category).find(q).or_else(-1) >= 0
+                or _hero_ascii_lower(it.subcategory).find(q).or_else(-1) >= 0
+                or _hero_ascii_lower(it.tags).find(q).or_else(-1) >= 0
+                or _hero_ascii_lower(it.summary).find(q).or_else(-1) >= 0
+                or _hero_ascii_lower(it.builder_key).find(q).or_else(-1) >= 0
             )
             if not hit:
                 continue

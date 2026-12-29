@@ -18,6 +18,51 @@ python3 -m http.server --directory build/web 8000
 
 Open `http://localhost:8000`. Omit `--simd128` for a scalar build. HTTPS or localhost enables the browser storage and audio worklet APIs.
 
+## Build a web project with one command
+
+```bash
+flint web new my_app --template compute      # scaffolds app.mojo, shaders/*.mojo & index.html (starter|compute)
+flint web check examples/flint_web_starter   # static preflight: WASM exports, WGSL reserved words, unknown calls & ALU stats
+flint web build examples/flint_web_starter   # writes examples/flint_web_starter/dist (--manifest --spirv optional)
+flint web dev examples/flint_web_starter     # serves it on localhost:8000 and rebuilds after changes
+flint web deploy examples/flint_web_starter --site my-site --prod  # builds & deploys dist/ to Netlify (--dry-run supported)
+```
+
+A project is a folder with `app.mojo` for calculations, `shaders/*.mojo` for graphics, and the page itself. Either Mojo part may be left out. The output folder works on any static web host:
+
+- `app.wasm` has the functions of `app.mojo` marked with `@export("name")` and `abi("C")`. It may use `String`, `List`, `Dict` and functions such as `sin`, which come from the page's `Math`.
+- `flint_app.js` has the shaders as WGSL and the code that connects the parts. `load()` returns your functions with `alloc`, `free` and typed views of memory. `createRenderPipeline`, `createComputePipeline`, `createBindGroup` and `writeUniforms` use the names from the Mojo shaders. `writeUniforms` accepts numbers and vectors; write matrices and arrays into the buffer yourself.
+- Everything else is copied, except `.mojo` files, hidden files and folders named `dist`.
+
+The first build also compiles the shader compiler, which takes about half a minute. The WASM build needs `llc`, `opt` and `wasm-ld`. The build reports what the shader compiler finds and calls to functions that don't exist. It also names variables whose name WGSL reserves, such as `smooth`. Other mistakes, such as mixed types, first show as an error in the browser.
+
+## Run app.mojo without a browser
+
+`flint web run` compiles `app.mojo` to WASM, turns that into machine code with Flint's JIT and calls your functions on this computer. Use it to check results and to time a function:
+
+```bash
+flint web run examples/flint_web_starter   # lists the functions
+flint web run examples/flint_web_starter "p = f32(24000)" "points_init(p, 6000)" "points_step(p, 6000, 0.016) * 500" "show(p, 8)"
+```
+
+- `p = f32(24000)` reserves memory for that many numbers (`f32`, `i32`, `u32` or `u8`); `p = file(data.bin)` fills it from a file.
+- `points_step(...) * 500` calls a function 500 times and prints the average time.
+- `show(p, 8)` prints the first numbers.
+
+It runs on x86-64 and ARM64. This build has no SIMD, so a browser can be faster. Shaders don't run here.
+
+## Build a module that uses strings and lists
+
+`compile_library` in `tools/sketch_wasm.py` builds Mojo code that uses `String`, `List` or `Dict` into one `.wasm` without host imports. It links the heap in `src/flint/wasm/heap_runtime.mojo`, which grows memory on demand. Mark each entry point with `@export` and `abi("C")`. The page passes data in through `flint_heap_alloc` and `flint_heap_free`, and reads `memory.buffer` again after each call. The code sees `FLINT_NO_FILES` defined, and printed text is discarded.
+
+`Int` has 32 bits in the browser. Use `UInt64` for values such as packed dictionary keys.
+
+The Mojo to WGSL compiler in `examples/flint_mojo_wgsl` is built this way. Rebuild it after changing the compiler:
+
+```bash
+python3 examples/flint_mojo_wgsl/build_wasm.py
+```
+
 ## Edit terrain while the world runs
 
 ```js
@@ -74,7 +119,7 @@ python3 tools/test_wasm_browser_features.py --export-benchmark build/terrain-ben
 python3 -m http.server --directory build/terrain-benchmark 8000
 ```
 
-Web sketch callbacks use the direct wasm32 SDK by default and fall back to pinned Mojo 1.2 when the SDK is unavailable or the direct build fails. World, PCG and audio exports still use the pinned compiler by default. Their direct build links relocatable wasm32 objects emitted by Mojo. See the [SDK installation instructions](WASM32_SDK.md).
+Web sketch callbacks use the direct wasm32 SDK by default and fall back to pinned Mojo 1.3 when the SDK is unavailable or the direct build fails. World, PCG and audio exports still use the pinned compiler by default. Their direct build links relocatable wasm32 objects emitted by Mojo. See the [SDK installation instructions](WASM32_SDK.md).
 
 ## Publish cacheable Wasm modules
 

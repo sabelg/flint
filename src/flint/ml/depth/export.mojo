@@ -237,7 +237,7 @@ def write_vec3_exr(path: String, v: List[Float32], w: Int, h: Int, view: Int = 0
 def camera_points(r: DepthResult, view: Int = 0, fov_deg: Float64 = 60.0) -> List[Float32]:
     """[h, w, 3] OpenCV camera-space points of one view (inf where invalid)."""
     var n = r.w * r.h
-    var out = List[Float32](length=n * 3, fill=Float32.MAX * 2)
+    var out = List[Float32](length=n * 3, fill=Float32.max * 2)
     if r.family == FAMILY_MOGE and len(r.points) == n * 3 * r.views:
         for i in range(n * 3):
             out[i] = r.points[view * n * 3 + i]

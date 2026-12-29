@@ -190,7 +190,7 @@ def a2f_window(audio: List[Float32], frame: Int, fps: Int, length: Int, offset: 
 # ----------------------------------------------------------------------------- small dense solvers
 
 def solve_spd(a: List[Float64], b: List[Float64], n: Int) -> List[Float64]:
-    """x with a x = b (a n x n row-major): Gaussian elimination with partial pivoting."""
+    """`x` with a x = b (a n x n row-major): Gaussian elimination with partial pivoting."""
     var m = a.copy()
     var x = b.copy()
     for col in range(n):
@@ -719,7 +719,7 @@ struct A2fClip(Copyable, Movable):
             self.net.append(v)
 
     def csv(self) -> String:
-        """time, the 52 skin weights, the 16 tongue weights, eyes (4 angles); one row per frame."""
+        """`time`, the 52 skin weights, the 16 tongue weights, eyes (4 angles); one row per frame."""
         var s = String("time")
         for nm in self.skin_names:
             s += "," + nm
@@ -749,7 +749,7 @@ def _lower(s: String) -> String:
     var out = String()
     for i in range(s.byte_length()):
         var c = s[byte=i]
-        var o = ord(c)
+        var o = Int(s.as_bytes()[i])
         if o >= 65 and o <= 90:
             out += chr(o + 32)
         else:
@@ -758,7 +758,9 @@ def _lower(s: String) -> String:
 
 
 def _is_alnum(c: String) -> Bool:
-    var o = ord(c)
+    if c.byte_length() != 1:
+        return False
+    var o = Int(c.as_bytes()[0])
     return (o >= 48 and o <= 57) or (o >= 65 and o <= 90) or (o >= 97 and o <= 122)
 
 

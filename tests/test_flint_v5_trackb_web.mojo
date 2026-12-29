@@ -239,9 +239,9 @@ def test_stage_export_flscn_studio_roundtrip() raises:
 
     # Confirm StudioEntityMetaComponent names were emitted into JSON
     var raw_text = String(unsafe_from_utf8=raw)
-    assert_true(raw_text.find('"StudioEntityMetaComponent"') >= 0)
-    assert_true(raw_text.find('"pedestal"') >= 0)
-    assert_true(raw_text.find('"courtyard"') >= 0)
+    assert_true(raw_text.find('"StudioEntityMetaComponent"').or_else(-1) >= 0)
+    assert_true(raw_text.find('"pedestal"').or_else(-1) >= 0)
+    assert_true(raw_text.find('"courtyard"').or_else(-1) >= 0)
 
     stage.app.shutdown()
     _ = remove_file(flscn_path)
@@ -317,18 +317,18 @@ def test_web_template_shadows_lookdev_and_auto_tweaks_markers() raises:
 
     # Default shadows are no longer gated on `moduleSource` (guarded only on WebGL2 `gl` vs WebGPU Tier-1)
     assert_true(
-        html.find("shadows = gl ? createFlintShadows(gl, shader) : noopShadows;") >= 0
+        html.find("shadows = gl ? createFlintShadows(gl, shader) : noopShadows;").or_else(-1) >= 0
     )
-    assert_true(html.find("fitDefaultSunShadow(frames[0].draws);") >= 0)
-    assert_true(html.find("moduleSource ? createFlintShadows") < 0)
+    assert_true(html.find("fitDefaultSunShadow(frames[0].draws);").or_else(-1) >= 0)
+    assert_true(html.find("moduleSource ? createFlintShadows").or_else(-1) < 0)
 
     # WebGL2 lookdev parity uniforms & declarative TweakPanel + scoped runtime namespace
-    assert_true(html.find("uniform vec4 lookdevToon, lookdevGlass, lookdevWater, lookdevWaterTint, lookdevBloom;") >= 0)
-    assert_true(html.find("mountDeclarativeTweaks(") >= 0)
-    assert_true(html.find("window.FlintWebRuntime") >= 0)
-    assert_true(html.find("window.flintTweaks") >= 0)
-    assert_true(html.find('id="flint-meta"') >= 0)
-    assert_true(html.find('id="flint-tweaks"') >= 0)
+    assert_true(html.find("uniform vec4 lookdevToon, lookdevGlass, lookdevWater, lookdevWaterTint, lookdevBloom;").or_else(-1) >= 0)
+    assert_true(html.find("mountDeclarativeTweaks(").or_else(-1) >= 0)
+    assert_true(html.find("window.FlintWebRuntime").or_else(-1) >= 0)
+    assert_true(html.find("window.flintTweaks").or_else(-1) >= 0)
+    assert_true(html.find('id="flint-meta"').or_else(-1) >= 0)
+    assert_true(html.find('id="flint-tweaks"').or_else(-1) >= 0)
 
 
 def main() raises:

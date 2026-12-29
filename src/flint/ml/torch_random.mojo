@@ -2,7 +2,7 @@
 from std.math import sqrt, log, sin, cos
 
 struct TorchCpuRandom(Movable):
-    """torch.manual_seed / torch.randn on the CPU generator (MT19937, float32 Box-Muller)."""
+    """`torch.manual_seed` / torch.randn on the CPU generator (MT19937, float32 Box-Muller)."""
 
     var state: List[UInt32]
     var index: Int

@@ -162,12 +162,12 @@ struct _DropOrderRes0(Resource, Movable):
     comptime RESOURCE_ID: UInt64 = comp_hash64("wave1c.DropOrder0")
     var buf_addr: Int
     var tag: Int
-    var guard: List[Int]
+    var iteration_guard: List[Int]
 
     def __init__(out self, buf_addr: Int, tag: Int):
         self.buf_addr = buf_addr
         self.tag = tag
-        self.guard = List[Int]()
+        self.iteration_guard = List[Int]()
 
     def __deinit__(deinit self):
         if self.buf_addr != 0:
@@ -181,12 +181,12 @@ struct _DropOrderRes1(Resource, Movable):
     comptime RESOURCE_ID: UInt64 = comp_hash64("wave1c.DropOrder1")
     var buf_addr: Int
     var tag: Int
-    var guard: List[Int]
+    var iteration_guard: List[Int]
 
     def __init__(out self, buf_addr: Int, tag: Int):
         self.buf_addr = buf_addr
         self.tag = tag
-        self.guard = List[Int]()
+        self.iteration_guard = List[Int]()
 
     def __deinit__(deinit self):
         if self.buf_addr != 0:
@@ -200,12 +200,12 @@ struct _DropOrderRes2(Resource, Movable):
     comptime RESOURCE_ID: UInt64 = comp_hash64("wave1c.DropOrder2")
     var buf_addr: Int
     var tag: Int
-    var guard: List[Int]
+    var iteration_guard: List[Int]
 
     def __init__(out self, buf_addr: Int, tag: Int):
         self.buf_addr = buf_addr
         self.tag = tag
-        self.guard = List[Int]()
+        self.iteration_guard = List[Int]()
 
     def __deinit__(deinit self):
         if self.buf_addr != 0:
@@ -883,8 +883,8 @@ def test_task8_schedule_and_resources() raises:
     var s1 = sched.add_system(STAGE_UPDATE, "sys_beta", _noop_sys, writes=b1, after_system_id=s0)
     sched.add_dependency(STAGE_UPDATE, s0, s1)  # cycle: s0 -> s1 -> s0
     assert_true(sched.stage_has_cycle(STAGE_UPDATE), "explicit 2-node cycle must be detected")
-    assert_true(sched.stage_error(STAGE_UPDATE).find("sys_alpha") >= 0)
-    assert_true(sched.stage_error(STAGE_UPDATE).find("sys_beta") >= 0)
+    assert_true(sched.stage_error(STAGE_UPDATE).find("sys_alpha").or_else(-1) >= 0)
+    assert_true(sched.stage_error(STAGE_UPDATE).find("sys_beta").or_else(-1) >= 0)
     assert_equal(sched.compiled_node_count(STAGE_UPDATE), 0)
     var raised_cycle = False
     try:
@@ -942,7 +942,7 @@ struct _ParSumCtx(Movable):
 
 
 def _par_write_worker(ctx_addr: Int, chunk: Int):
-    ref ctx = Pointer[_ParSumCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    ref ctx = Pointer[_ParSumCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
     var p = Pointer[Int64, MutAnyOrigin](unsafe_from_address=ctx.out_ptr)
     p[unsafe_offset=chunk] = Int64(chunk + 1)
 

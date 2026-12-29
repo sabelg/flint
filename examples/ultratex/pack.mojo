@@ -88,7 +88,8 @@ def _encoder(src: String, dest: String) raises:
             name = name.replace("down_blocks." + level + ".resnets.", "down." + level + ".block.")
             name = name.replace("down_blocks." + level + ".downsamplers.0.", "down." + level + ".downsample.")
         if name.startswith("quant_conv."):
-            name = "encoder." + name
+            var prefixed = "encoder." + name
+            name = prefixed^
         name = name.replace("conv_shortcut.", "nin_shortcut.").replace("conv_norm_out.", "norm_out.")
         name = (
             name.replace("mid_block.resnets.0.", "mid.block_1.")

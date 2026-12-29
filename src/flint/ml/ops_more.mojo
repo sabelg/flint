@@ -23,7 +23,7 @@ from flint.core.ecs import run_parallel_ctx
 
 
 def instance_norm(x: Tensor, scale: Tensor, bias: Tensor, eps: Float32) raises -> Tensor:
-    """y = scale[c] * (x - mean) / sqrt(var + eps) + bias[c] over the spatial axes of [N, C, ...]."""
+    """`y` = scale[c] * (x - mean) / sqrt(var + eps) + bias[c] over the spatial axes of [N, C, ...]."""
     if x.rank() < 2:
         raise Error("InstanceNormalization needs rank >= 2")
     var n = x.shape[0]
@@ -401,7 +401,7 @@ struct _ChanCtx(Movable):
 
 
 def _chan_worker(ctx_addr: Int, job: Int):
-    var c = Pointer[_ChanCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)
+    var c = Pointer[_ChanCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)
     var e0 = job * _CH_CHUNK
     var e1 = min(c[].n, e0 + _CH_CHUNK)
     var pa = fptr_at(c[].a)
@@ -474,7 +474,7 @@ struct _InCtx(Movable):
 
 
 def _in_worker(ctx_addr: Int, job: Int):
-    var c = Pointer[_InCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)
+    var c = Pointer[_InCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)
     var inner = c[].inner
     var base = job * inner
     var p = fptr_at(c[].x)
@@ -540,7 +540,7 @@ struct _RsCtx(Movable):
 
 
 def _rs_worker(ctx_addr: Int, job: Int):
-    var c = Pointer[_RsCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)
+    var c = Pointer[_RsCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)
     var r0 = job * c[].per
     var r1 = min(c[].rows, r0 + c[].per)
     var p = fptr_at(c[].x)

@@ -130,7 +130,7 @@ def cluster_surface(
                 taken[i] = True
     var owner = List[Int](length=n, fill=-1)
     for iteration in range(5):
-        var distance = List[Int](length=n, fill=Int.MAX)
+        var distance = List[Int](length=n, fill=Int.max)
         var heap = MinHeap[]()
         for s in range(len(seeds)):
             owner[seeds[s]] = s

@@ -27,12 +27,12 @@ def attention_tile[
     var row = Int(block_idx.x) // Int(heads)
     var head = Int(block_idx.x) % Int(heads)
     var tid = Int(thread_idx.x)
-    var scores = unsafe_stack_allocation[64, Float32, address_space=.SHARED]()
-    var peak = unsafe_stack_allocation[1, Float32, address_space=.SHARED]()
+    var scores = unsafe_stack_allocation[64, Float32, address_space=.shared]()
+    var peak = unsafe_stack_allocation[1, Float32, address_space=.shared]()
     var qbase = row * Int(q_stride) + Int(q_off) + head * dim
     var total = Float32(0)
     var numerator = Float32(0)
-    var maximum = -Float32.MAX
+    var maximum = -Float32.max
     var tiles = Int(keep) if sparse else (Int(keys) + 63) // 64
     for tile in range(tiles):
         var first = tile * 64

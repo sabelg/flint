@@ -252,7 +252,7 @@ def parse_gamecontrollerdb_line(line: String) -> GameControllerDbEntry:
         var tok = _strip_ascii(String(parts[i]))
         if tok.byte_length() == 0:
             continue
-        var colon = tok.find(":")
+        var colon = tok.find(":").or_else(-1)
         if colon <= 0 or colon + 1 >= tok.byte_length():
             continue
         var key = String(tok[byte=0:colon])
@@ -892,27 +892,6 @@ struct HidrawDevice(Movable):
         self.reports_received = 0
         self.reports_sent = 0
 
-    def __moveinit__(out self, deinit existing: Self):
-        self.fd = existing.fd
-        self.writable = existing.writable
-        self.connected = existing.connected
-        self.path = existing.path^
-        self.name = existing.name^
-        self.bustype = existing.bustype
-        self.vendor_id = existing.vendor_id
-        self.product_id = existing.product_id
-        self.protocol = existing.protocol
-        self.is_bluetooth = existing.is_bluetooth
-        self.pad_slot = existing.pad_slot
-        self.last_sent_tl = existing.last_sent_tl
-        self.last_sent_tr = existing.last_sent_tr
-        self.last_sent_weak = existing.last_sent_weak
-        self.last_sent_strong = existing.last_sent_strong
-        self.reports_received = existing.reports_received
-        self.reports_sent = existing.reports_sent
-        existing.fd = -1
-        existing.connected = False
-
     def __deinit__(deinit self):
         self.close()
 
@@ -1112,17 +1091,6 @@ struct HidrawHub(Movable):
         self.scan_count = 0
         self.pair_count = 0
         self.flush_count = 0
-
-    def __moveinit__(out self, deinit existing: Self):
-        self.db = existing.db^
-        self.devices = existing.devices^
-        self.scanned_once = existing.scanned_once
-        self.last_evdev_signature = existing.last_evdev_signature
-        self.rescan_interval_ticks = existing.rescan_interval_ticks
-        self.ticks_since_scan = existing.ticks_since_scan
-        self.scan_count = existing.scan_count
-        self.pair_count = existing.pair_count
-        self.flush_count = existing.flush_count
 
     def prune_disconnected(mut self) -> Int:
         """Removes closed/disconnected `HidrawDevice` entries so hotplugged slots stay clean."""

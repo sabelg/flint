@@ -34,7 +34,7 @@ struct NpyEntry(Copyable, Movable):
 
 def _rd(addr: Int, n: Int) -> Int:
     """Little-endian unsigned integer of n bytes at addr."""
-    var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=addr)
+    var p = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=addr)
     var v = 0
     for i in range(n):
         v |= Int(p.unsafe_offset(i).unsafe_load()) << (8 * i)
@@ -50,7 +50,7 @@ def _bytes_str(addr: Int, n: Int) -> String:
 def _dict_value(header: String, key: String) -> String:
     """The raw text of `'key': value` in a .npy header dict (up to the next top-level comma)."""
     var k = "'" + key + "'"
-    var at = header.find(k)
+    var at = header.find(k).or_else(-1)
     if at < 0:
         return String()
     var i = at + k.byte_length()

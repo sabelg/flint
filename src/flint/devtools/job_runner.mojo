@@ -12,6 +12,7 @@ from std.sys.info import CompilationTarget
 from std.time import perf_counter_ns
 from flint.devtools.problems import DIAG_SRC_BUILD, Diagnostic, parse_compiler_output
 from flint.platform.os import (
+    set_signal_action,
     OsBackgroundJob,
     _current_process_id,
     close_fd,
@@ -85,7 +86,7 @@ def child_exec_prelude(p: ChildExecPrelude, new_group: Bool = True):
         _ = external_call["prctl", Int32](_PR_SET_PDEATHSIG, UInt64(9), UInt64(0), UInt64(0), UInt64(0))
         if external_call["getppid", Int32]() != p.parent_pid:
             external_call["_exit", NoneType](Int32(127))  # parent already gone: PDEATHSIG would never fire
-        _ = external_call["sigaction", Int32](_SIGPIPE, p.sigdfl.unsafe_ptr(), p.sigold.unsafe_ptr())
+        _ = set_signal_action(_SIGPIPE, Int(p.sigdfl.unsafe_ptr()), Int(p.sigold.unsafe_ptr()))
 
 
 def signal_process_group(pid: Int32, sig: Int32):

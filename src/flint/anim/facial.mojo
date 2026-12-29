@@ -1277,14 +1277,14 @@ struct _A2fSpinLock(Movable):
         while True:
             var expected = Int64(0)
             if self.locked.compare_exchange[
-                success_ordering=Ordering.ACQUIRE,
-                failure_ordering=Ordering.RELAXED,
+                success_ordering=Ordering.acquire,
+                failure_ordering=Ordering.relaxed,
             ](expected, Int64(1)):
                 break
         _ = self.acquisitions.fetch_add(Int64(1))
 
     def unlock(mut self):
-        self.locked.store[ordering=Ordering.RELEASE](Int64(0))
+        self.locked.store[ordering=Ordering.release](Int64(0))
 
 
 struct _A2fAsyncJobBox(Movable):
@@ -1349,7 +1349,7 @@ def _a2f_worker_entry(box_addr: Int, _chunk: Int):
     except e:
         box.had_error = True
         box.error_msg = String(e)
-    box.state.store[ordering=Ordering.RELEASE](A2F_JOB_READY)
+    box.state.store[ordering=Ordering.release](A2F_JOB_READY)
 
 
 struct Audio2FaceResource(Resource, Movable):
@@ -1447,14 +1447,14 @@ struct Audio2FaceResource(Resource, Movable):
 
     def _find_entity_job_slot(self, entity_bits: UInt64) -> Int:
         for s in range(len(self.job_boxes)):
-            var st = self.job_boxes[s].state.load[ordering=Ordering.ACQUIRE]()
+            var st = self.job_boxes[s].state.load[ordering=Ordering.acquire]()
             if st != A2F_JOB_IDLE and self.job_boxes[s].entity_bits == entity_bits:
                 return s
         return -1
 
     def _find_free_job_slot(self) -> Int:
         for s in range(len(self.job_boxes)):
-            if self.job_boxes[s].state.load[ordering=Ordering.ACQUIRE]() == A2F_JOB_IDLE:
+            if self.job_boxes[s].state.load[ordering=Ordering.acquire]() == A2F_JOB_IDLE:
                 return s
         return -1
 
@@ -1462,7 +1462,7 @@ struct Audio2FaceResource(Resource, Movable):
         var slot = self._find_entity_job_slot(entity_bits)
         if slot < 0:
             return False
-        return self.job_boxes[slot].state.load[ordering=Ordering.ACQUIRE]() == A2F_JOB_RUNNING
+        return self.job_boxes[slot].state.load[ordering=Ordering.acquire]() == A2F_JOB_RUNNING
 
     def submit_pcm_async(
         mut self,
@@ -1503,14 +1503,14 @@ struct Audio2FaceResource(Resource, Movable):
         box.blend = _f_clamp01(blend)
         box.had_error = False
         box.error_msg = String()
-        box.state.store[ordering=Ordering.RELEASE](A2F_JOB_RUNNING)
+        box.state.store[ordering=Ordering.release](A2F_JOB_RUNNING)
         self.async_jobs_submitted += 1
 
         var box_addr = Int(Pointer(to=self.job_boxes[slot]))
         if pool.workers > 0 and pool.address != 0:
             var handle = pool.create(_a2f_worker_entry, box_addr, chunks=1)
             if handle == NO_JOB:
-                box.state.store[ordering=Ordering.RELEASE](A2F_JOB_IDLE)
+                box.state.store[ordering=Ordering.release](A2F_JOB_IDLE)
                 return False
             self.job_handles[slot] = handle
             pool.submit(handle, priority=JOB_PRIO_LOW)
@@ -1526,7 +1526,7 @@ struct Audio2FaceResource(Resource, Movable):
         var slot = self._find_entity_job_slot(entity_bits)
         if slot < 0:
             return (False, A2fClip(), Float32(1.0), False)
-        if self.job_boxes[slot].state.load[ordering=Ordering.ACQUIRE]() != A2F_JOB_READY:
+        if self.job_boxes[slot].state.load[ordering=Ordering.acquire]() != A2F_JOB_READY:
             return (False, A2fClip(), Float32(1.0), False)
         var h = self.job_handles[slot]
         if h != NO_JOB and pool.address != 0:
@@ -1541,7 +1541,7 @@ struct Audio2FaceResource(Resource, Movable):
         self.frames_inferred += clip.frames
         self.async_jobs_completed += 1
         box.entity_bits = 0
-        box.state.store[ordering=Ordering.RELEASE](A2F_JOB_IDLE)
+        box.state.store[ordering=Ordering.release](A2F_JOB_IDLE)
         return (True, clip^, blend, had_err)
 
     def wait_entity_async(
@@ -1747,11 +1747,11 @@ def _sys_facial_rig_update(
     var ft_opt = resources.get_ptr[FrameTime]()
     if ft_opt:
         dt = ft_opt.value()[unsafe_offset=0].delta_seconds
-    var audio_opt = resources.get_ptr[AudioServer]()
-    var a2f_opt = resources.get_ptr_mut[Audio2FaceResource]()
 
-    def _visit_fac(e: Entity, fp: Pointer[FacialRigComponent, MutAnyOrigin]) capturing:
-        ref w_ro = world_ptr[unsafe_offset=0]
+    def _visit_fac(e: Entity, fp: Pointer[FacialRigComponent, MutAnyOrigin]) {ref}:
+        var audio_opt = resources.get_ptr[AudioServer]()
+        var a2f_opt = resources.get_ptr_mut[Audio2FaceResource]()
+        ref w_ro = world
         ref fac = fp[unsafe_offset=0]
         var e_bits = e.to_bits()
         var driven_by_voice = False
@@ -1833,7 +1833,7 @@ def _sys_facial_rig_update(
             )
         fac.step(dt)
 
-    _ = world.for_each1[FacialRigComponent, _visit_fac]()
+    _ = world.for_each1[FacialRigComponent](_visit_fac)
 
 
 struct FacialPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):

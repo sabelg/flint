@@ -214,7 +214,7 @@ struct GaussianColorField(Movable):
         var acc = Vec3()
         var total = Float32(0)
         var best = -1
-        var best_d = Float32.MAX
+        var best_d = Float32.max
         for j in range(Int(self.first[c]), Int(self.first[c + 1])):
             var i = Int(self.items[j])
             var d = p - Vec3(self.centre[3 * i], self.centre[3 * i + 1], self.centre[3 * i + 2])
@@ -238,7 +238,7 @@ struct GaussianColorField(Movable):
             return Vec3(self.color[3 * best], self.color[3 * best + 1], self.color[3 * best + 2])
         # Nothing indexed here: nearest Gaussian centre in the surrounding 5^3 cells.
         var near = -1
-        var near_d = Float32.MAX
+        var near_d = Float32.max
         var cx = _cell(p.x)
         var cy = _cell(p.y)
         var cz = _cell(p.z)

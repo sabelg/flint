@@ -1279,7 +1279,7 @@ def _softmax_rows(src: Int, dst: Int, cols: Int, r0: Int, r1: Int):
 
 
 def _softmax_worker(ctx_addr: Int, job: Int):
-    var ctx = Pointer[_SoftCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)
+    var ctx = Pointer[_SoftCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)
     var r0 = job * ctx[].rows_per_job
     var r1 = min(ctx[].rows, r0 + ctx[].rows_per_job)
     if r0 < r1:
@@ -1573,7 +1573,7 @@ def _dot_cols(a: Int, b: Int, c: Int, bias: Int, m: Int, k: Int, n: Int, n0: Int
 
 
 def _mat_worker(ctx_addr: Int, job: Int):
-    var ctx = Pointer[_MatCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)
+    var ctx = Pointer[_MatCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)
     var cj = job % ctx[].col_jobs
     var rj = job // ctx[].col_jobs
     var n0 = cj * ctx[].cols_per_job
@@ -1829,8 +1829,8 @@ def einsum(mut pool: JobPool, equation: String, a: Tensor, b: Tensor) raises -> 
     var batch_l = List[String]()
     for i in range(lo.byte_length()):
         var c = String(lo[byte=i])
-        var in_a = la.find(c) >= 0
-        var in_b = lb.find(c) >= 0
+        var in_a = la.find(c).or_else(-1) >= 0
+        var in_b = lb.find(c).or_else(-1) >= 0
         if in_a and in_b:
             batch_l.append(c)
         elif in_a:
@@ -1841,8 +1841,8 @@ def einsum(mut pool: JobPool, equation: String, a: Tensor, b: Tensor) raises -> 
             raise Error("Einsum: output label " + c + " is in no input")
     for i in range(la.byte_length()):
         var c = String(la[byte=i])
-        if lo.find(c) < 0:
-            if lb.find(c) < 0:
+        if lo.find(c).or_else(-1) < 0:
+            if lb.find(c).or_else(-1) < 0:
                 raise Error("Einsum: summing a label of one operand is not supported")
             contract.append(c)
     var perm_a = List[Int]()
@@ -1852,18 +1852,18 @@ def einsum(mut pool: JobPool, equation: String, a: Tensor, b: Tensor) raises -> 
     var n = 1
     var kk = 1
     for c in batch_l:
-        perm_a.append(la.find(c))
-        perm_b.append(lb.find(c))
+        perm_a.append(la.find(c).or_else(-1))
+        perm_b.append(lb.find(c).or_else(-1))
         bsz = _checked_mul(bsz, size[c])
     for c in free_a:
-        perm_a.append(la.find(c))
+        perm_a.append(la.find(c).or_else(-1))
         m = _checked_mul(m, size[c])
     for c in contract:
-        perm_a.append(la.find(c))
-        perm_b.append(lb.find(c))
+        perm_a.append(la.find(c).or_else(-1))
+        perm_b.append(lb.find(c).or_else(-1))
         kk = _checked_mul(kk, size[c])
     for c in free_b:
-        perm_b.append(lb.find(c))
+        perm_b.append(lb.find(c).or_else(-1))
         n = _checked_mul(n, size[c])
     var ta = _permuted(a, perm_a).reshaped([bsz, m, kk])
     var tb = _permuted(b, perm_b).reshaped([bsz, kk, n])

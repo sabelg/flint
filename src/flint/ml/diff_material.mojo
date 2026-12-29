@@ -1203,7 +1203,7 @@ def _diff_material_grad_gpu_kernel(
     var sh_r, sh_g, sh_b = _load_sh9_from_ptr(sh9_coeffs, ambient, has_scene_sh9)
 
     # Single shared-memory reduction slab (128 * 36 * 4 B = 18.4 KiB)
-    var sh_slab = stack_allocation[_GPU_GRAD_BLOCK * 36, Float32, address_space=AddressSpace.SHARED]()
+    var sh_slab = stack_allocation[_GPU_GRAD_BLOCK * 36, Float32, address_space=AddressSpace.shared]()
 
     # Optional Pass 0: 6-channel [R, G, B, dL/dx, dL/dy, Laplacian] spatial Gram matrix difference
     var gram_diff6 = StaticTuple[Float32, 36](fill=Float32(0.0))
@@ -1667,9 +1667,11 @@ def _fmt_f3(v: Float32) -> String:
     var frac = mag % 1000
     var fstr = String(frac)
     if frac < 10:
-        fstr = "00" + fstr
+        var updated_fstr = "00" + fstr
+        fstr = updated_fstr^
     elif frac < 100:
-        fstr = "0" + fstr
+        var updated_fstr = "0" + fstr
+        fstr = updated_fstr^
     return ("-" if neg else "") + String(whole) + "." + fstr
 
 
@@ -2020,7 +2022,7 @@ struct MaterialFitResult(Copyable, Movable):
 
 
 def _fit_batched_gpu(
-    ctx: DeviceContext,
+    ctx: DeviceContext[],
     starts: List[List[Float32]],
     target_rgb: List[Float32],
     width: Int,
@@ -2234,7 +2236,7 @@ def fit_material_from_rgb(
     height: Int,
     cfg: MaterialFitConfig = MaterialFitConfig(),
     name: String = "fitted_pbr",
-    shared_ctx: Optional[DeviceContext] = None,
+    shared_ctx: Optional[DeviceContext[]] = None,
     uv_mask: List[Float32] = List[Float32](),
 ) -> MaterialFitResult:
     """Inverse-fit a compact 32-param `ProceduralMaterialRecipe` to a target linear RGB photo.
@@ -2329,7 +2331,7 @@ def fit_material_from_image_file(
     cfg: MaterialFitConfig = MaterialFitConfig(num_starts=5, steps=35, lr=0.07, use_gpu=True),
     name: String = "photo_pbr",
     fit_size: Int = 32,
-    shared_ctx: Optional[DeviceContext] = None,
+    shared_ctx: Optional[DeviceContext[]] = None,
 ) raises -> MaterialFitResult:
     """Load a real PNG or JPEG reference photo and fit a `<2 KB` `ProceduralMaterialRecipe`."""
     var w = 0

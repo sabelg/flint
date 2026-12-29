@@ -108,7 +108,7 @@ def test_prismatic_drawer_and_resting_stability_and_delivery() raises:
     assert_equal(deliv.motion_kind, "simulated_articulated")
     assert_true(deliv.stability.stable)
     assert_true(deliv.stability.stability_margin_m > Float32(0.20))
-    assert_true(deliv.to_delivery_json(compact=True).find("\"verified_interactive\"") >= 0)
+    assert_true(deliv.to_delivery_json(compact=True).find("\"verified_interactive\"").or_else(-1) >= 0)
 
     # Tipping test: narrow foot (X in [-0.1, 0.1]) + heavy overhanging head at X = +0.55!
     var tip_parts = List[NativeMesh]()

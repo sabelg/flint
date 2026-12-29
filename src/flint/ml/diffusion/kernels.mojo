@@ -82,7 +82,7 @@ def _dk_geglu_kernel(h: FP, o: FP, rows: Int32, inner: Int32):
 
 def _dk_group_norm_kernel(x: FP, g: FP, b: FP, o: FP, HW: Int32, C: Int32, G: Int32, eps: Float32, silu: Int32):
     """One block per (image, group): two-pass mean / variance over HW x C/G, affine, optional SiLU."""
-    var sh = stack_allocation[DK_RED, Float32, address_space=AddressSpace.SHARED]()
+    var sh = stack_allocation[DK_RED, Float32, address_space=AddressSpace.shared]()
     var t = Int(thread_idx.x)
     var blk = Int(block_idx.x)
     var GG = Int(G)
@@ -185,7 +185,7 @@ def _dk_merge_kernel(src: FP, dst: FP, B: Int32, L: Int32, H: Int32, D: Int32):
 
 def _dk_softmax_kernel(x: FP, cols: Int32, scale: Float32, causal: Int32, row_mod: Int32):
     """In-place softmax(scale * row) per block; causal: keys after (row % row_mod) are masked."""
-    var sh = stack_allocation[DK_RED, Float32, address_space=AddressSpace.SHARED]()
+    var sh = stack_allocation[DK_RED, Float32, address_space=AddressSpace.shared]()
     var t = Int(thread_idx.x)
     var r = Int(block_idx.x)
     var n = Int(cols)

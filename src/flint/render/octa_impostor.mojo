@@ -3,7 +3,7 @@
 100% Pure Mojo 1.2 (MIT clean-room adaptation of `SamG-Coder/SmartImposter`):
   - Exact upper-hemisphere hemi-octahedral mapping (`dir_to_hemi_oct`, `hemi_oct_to_dir`)
     and 3-frame barycentric blend selector (`hemi_oct_tri_weights`).
-  - Orthographic impostor atlas baker (`bake_octa_impostor_atlas`) capturing:
+  - Orthographic impostor atlas baker (`bake_octa_impostor_atlas`) {ref}:
       * Albedo + baked ambient occlusion (`albedo_ao`)
       * Object-space normal + local normal-spread variance (`normal_spread`)
       * Normalized orthographic depth + coverage (`depth_cov`)

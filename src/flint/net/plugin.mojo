@@ -142,11 +142,11 @@ from flint.net.socket_udp import NetEndpoint, NetTransport, UdpSocket
 from flint.net.spectator_fanout import CameraPathKnot, SpectatorFanoutChannel
 from flint.net.virtual_sim import VirtualEndpoint
 from flint.net.voip import VoipChannelPacket, VoipPeerAoi, filter_voip_aoi_recipients
+from flint.net.relay import UDP_DEMUX_STUN
 from flint.net.ws_transport import (
     DataChannelFrame,
     SCTP_PPID_WEBRTC_BINARY,
     UDP_DEMUX_DTLS,
-    UDP_DEMUX_STUN,
     WebBridgeGateway,
     WebRtcTransportSession,
     WsTransport,
@@ -2897,12 +2897,12 @@ def _client_handle_reliable(
                 var auth_tid = r.read_u32()
                 if not r.overflowed and auth_tid != UInt32(0) and voip_opt:
                     voip_opt.value()[unsafe_offset=0].set_local_talker_id(auth_tid)
-        def _sync_local_peer(_e: Entity, nc_ptr: Pointer[NetworkIdentityComponent, MutAnyOrigin]) capturing:
+        def _sync_local_peer(_e: Entity, nc_ptr: Pointer[NetworkIdentityComponent, MutAnyOrigin]) {ref}:
             ref nc = nc_ptr[unsafe_offset=0]
             if nc.owner_peer_id == peer:
                 nc.is_local = _local_flag(cfg, nc.owner_peer_id, nc.authority)
 
-        _ = world.for_each1[NetworkIdentityComponent, _sync_local_peer]()
+        _ = world.for_each1[NetworkIdentityComponent](_sync_local_peer)
     elif kind == _NET_MSG_RPC:
         var rpc_id = r.read_u16()
         var target = _u32_to_signed(r.read_u32())
@@ -3486,10 +3486,10 @@ def _sys_net_poll(
         cfg.now_ms += Float64(max(Float32(0.0), ft_opt.value()[unsafe_offset=0].delta_seconds)) * 1000.0
 
     # Refresh net_id -> entity map for local entities via zero-alloc `for_each1` (`#019`)
-    def _index_net_id(e: Entity, nc_ptr: Pointer[NetworkIdentityComponent, MutAnyOrigin]) capturing:
+    def _index_net_id(e: Entity, nc_ptr: Pointer[NetworkIdentityComponent, MutAnyOrigin]) {ref}:
         rep.net_id_to_entity[nc_ptr[unsafe_offset=0].net_id] = e.to_bits()
 
-    _ = world.for_each1[NetworkIdentityComponent, _index_net_id](read_only=True)
+    _ = world.for_each1[NetworkIdentityComponent](_index_net_id, read_only=True)
 
     var rg_opt = resources.get_ptr_mut[ReplicationGraphResource]()
     var voip_opt = resources.get_ptr_mut[VoipRuntimeResource]()
@@ -3648,15 +3648,15 @@ def _sys_net_fixed_step(
         e: Entity,
         nc_ptr: Pointer[NetworkIdentityComponent, MutAnyOrigin],
         rc_ptr: Pointer[ReplicationComponent, MutAnyOrigin],
-    ) capturing:
+    ) {ref}:
         if not rc_ptr[unsafe_offset=0].record_lag_comp:
             return
         var pos = Vec3()
-        var gt_opt = world_ptr[unsafe_offset=0].get_ptr[GlobalTransform](e)
+        var gt_opt = world.get_ptr[GlobalTransform](e)
         if gt_opt:
             pos = gt_opt.value()[unsafe_offset=0].translation
         else:
-            var lt_opt = world_ptr[unsafe_offset=0].get_ptr[LocalTransform](e)
+            var lt_opt = world.get_ptr[LocalTransform](e)
             if lt_opt:
                 pos = lt_opt.value()[unsafe_offset=0].translation
         poses.append(
@@ -3667,8 +3667,7 @@ def _sys_net_fixed_step(
             )
         )
 
-    _ = world.for_each2[NetworkIdentityComponent, ReplicationComponent, _collect_lag_comp_pose](
-        read_only=True
+    _ = world.for_each2[NetworkIdentityComponent, ReplicationComponent](_collect_lag_comp_pose, read_only=True
     )
     if len(poses) > 0:
         rep.lag_comp.record_tick(tick, poses)
@@ -3773,7 +3772,7 @@ def _build_client_state_packet(mut world: World, cfg: NetConfigResource) -> List
         _e: Entity,
         nc_ptr: Pointer[NetworkIdentityComponent, MutAnyOrigin],
         lt_ptr: Pointer[LocalTransform, MutAnyOrigin],
-    ) capturing:
+    ) {ref}:
         if len(ids) >= 30:  # 32 B each: stays inside one 1180 B datagram
             return
         ref nc = nc_ptr[unsafe_offset=0]
@@ -3785,7 +3784,7 @@ def _build_client_state_packet(mut world: World, cfg: NetConfigResource) -> List
         poses.append(lt_ptr[unsafe_offset=0].translation)
         rots.append(lt_ptr[unsafe_offset=0].rotation)
 
-    _ = world.for_each2[NetworkIdentityComponent, LocalTransform, _gather_cstate](read_only=True)
+    _ = world.for_each2[NetworkIdentityComponent, LocalTransform](_gather_cstate, read_only=True)
     if len(ids) == 0:
         return List[UInt8]()
     var w = BitWriter(8 + 32 * len(ids))
@@ -3909,7 +3908,7 @@ def _sys_net_replicate(
             e: Entity,
             nc_ptr: Pointer[NetworkIdentityComponent, MutAnyOrigin],
             rc_ptr: Pointer[ReplicationComponent, MutAnyOrigin],
-        ) capturing:
+        ) {ref}:
             var nc = nc_ptr[unsafe_offset=0]
             var rc = rc_ptr[unsafe_offset=0]
             rep.net_id_to_entity[nc.net_id] = e.to_bits()
@@ -3919,19 +3918,19 @@ def _sys_net_replicate(
 
             var pos = Vec3()
             var rot = Quat()
-            var gt_opt = world_ptr[unsafe_offset=0].get_ptr[GlobalTransform](e)
+            var gt_opt = world.get_ptr[GlobalTransform](e)
             if gt_opt:
                 pos = gt_opt.value()[unsafe_offset=0].translation
                 rot = gt_opt.value()[unsafe_offset=0].rotation
             else:
-                var lt_opt = world_ptr[unsafe_offset=0].get_ptr[LocalTransform](e)
+                var lt_opt = world.get_ptr[LocalTransform](e)
                 if lt_opt:
                     pos = lt_opt.value()[unsafe_offset=0].translation
                     rot = lt_opt.value()[unsafe_offset=0].rotation
 
             var vel = Vec3()
             if rc.replicate_vel:
-                var rb_opt = world_ptr[unsafe_offset=0].get_ptr[RigidBodyComponent](e)
+                var rb_opt = world.get_ptr[RigidBodyComponent](e)
                 if rb_opt:
                     vel = rb_opt.value()[unsafe_offset=0].linear_vel
 
@@ -3955,13 +3954,12 @@ def _sys_net_replicate(
                     continue
                 pod_writer.clear()
                 var enc = rep.pod_encode_fns[slot]
-                if enc(world_ptr, e.to_bits(), Int(Pointer(to=pod_writer))):
+                if enc(Pointer(to=world), e.to_bits(), Int(Pointer(to=pod_writer))):
                     _ = rg.graph.set_entity_pod_slot(nc.net_id, slot, pod_writer.finish())
                 else:
                     _ = rg.graph.set_entity_pod_slot(nc.net_id, slot, List[UInt8]())
 
-        _ = world.for_each2[NetworkIdentityComponent, ReplicationComponent, _sync_rg_entity](
-            read_only=True
+        _ = world.for_each2[NetworkIdentityComponent, ReplicationComponent](_sync_rg_entity, read_only=True
         )
 
         # Remove despawned entities from sparse ReplicationGraph only
@@ -3982,7 +3980,7 @@ def _sys_net_replicate(
             e: Entity,
             nc_ptr: Pointer[NetworkIdentityComponent, MutAnyOrigin],
             rc_ptr: Pointer[ReplicationComponent, MutAnyOrigin],
-        ) capturing:
+        ) {ref}:
             var nc = nc_ptr[unsafe_offset=0]
             var rc = rc_ptr[unsafe_offset=0]
             rep.net_id_to_entity[nc.net_id] = e.to_bits()
@@ -3992,19 +3990,19 @@ def _sys_net_replicate(
 
             var pos = Vec3()
             var rot = Quat()
-            var gt_opt = world_ptr[unsafe_offset=0].get_ptr[GlobalTransform](e)
+            var gt_opt = world.get_ptr[GlobalTransform](e)
             if gt_opt:
                 pos = gt_opt.value()[unsafe_offset=0].translation
                 rot = gt_opt.value()[unsafe_offset=0].rotation
             else:
-                var lt_opt = world_ptr[unsafe_offset=0].get_ptr[LocalTransform](e)
+                var lt_opt = world.get_ptr[LocalTransform](e)
                 if lt_opt:
                     pos = lt_opt.value()[unsafe_offset=0].translation
                     rot = lt_opt.value()[unsafe_offset=0].rotation
 
             var vel = Vec3()
             if rc.replicate_vel:
-                var rb_opt = world_ptr[unsafe_offset=0].get_ptr[RigidBodyComponent](e)
+                var rb_opt = world.get_ptr[RigidBodyComponent](e)
                 if rb_opt:
                     vel = rb_opt.value()[unsafe_offset=0].linear_vel
 
@@ -4027,13 +4025,12 @@ def _sys_net_replicate(
                     continue
                 pod_writer.clear()
                 var enc = rep.pod_encode_fns[slot]
-                if enc(world_ptr, e.to_bits(), Int(Pointer(to=pod_writer))):
+                if enc(Pointer(to=world), e.to_bits(), Int(Pointer(to=pod_writer))):
                     _ = rep.replicator.set_extra(nc.net_id, slot, pod_writer.finish())
                 else:
                     _ = rep.replicator.set_extra(nc.net_id, slot, List[UInt8]())
 
-        _ = world.for_each2[NetworkIdentityComponent, ReplicationComponent, _sync_legacy_entity](
-            read_only=True
+        _ = world.for_each2[NetworkIdentityComponent, ReplicationComponent](_sync_legacy_entity, read_only=True
         )
 
         for nid in range(rep.replicator.max_entities):
@@ -4100,7 +4097,7 @@ def _sys_net_rollback_driver(
         return
     var tick = Int(fix.tick_count)
     if rb.auto_sync_fixed_systems and _ctx != 0:
-        ref fixed_stage = Pointer[_StageGraph, ImmutAnyOrigin](unsafe_from_address=_ctx)[unsafe_offset=0]
+        ref fixed_stage = Pointer[_StageGraph, ImmAnyOrigin](unsafe_from_address=_ctx)[unsafe_offset=0]
         if tick == 0 or len(fixed_stage.systems) != rb._synced_fixed_system_count:
             rb._auto_sync_fixed_systems_from_stage(fixed_stage)
     var step_dt = fix.dt if fix.dt > Float32(1.0e-6) else Float32(1.0 / 60.0)
@@ -4397,7 +4394,7 @@ struct _DriverBridgeRollbackWorld[InputT: RollbackInput](RollbackWorld, Movable)
         ref rb = Pointer[RollbackDriverResource, MutAnyOrigin](
             unsafe_from_address=self.rb_addr
         )[unsafe_offset=0]
-        var p_in = Pointer[Self.InputT, ImmutAnyOrigin](unsafe_from_address=inputs_ptr)
+        var p_in = Pointer[Self.InputT, ImmAnyOrigin](unsafe_from_address=inputs_ptr)
         var slice = List[Self.InputT](capacity=num_peers)
         for p in range(num_peers):
             slice.append(p_in[unsafe_offset=p])

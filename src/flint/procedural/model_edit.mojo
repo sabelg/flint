@@ -24,7 +24,7 @@ def _matches(kind: String, op: String) -> Bool:
 
 def _validate_decl_key(kind: String, key: String) raises:
     if kind == "socket" or kind == "mate":
-        var dot = key.find(".")
+        var dot = key.find(".").or_else(-1)
         if dot > 0 and dot + 1 < key.byte_length():
             _ = _name(String(key[byte=0:dot]))
             _ = _name(String(key[byte=dot + 1:key.byte_length()]))
@@ -92,10 +92,10 @@ struct ModelDeclaration(Movable):
                     raise Error("empty param expression")
             else:
                 raise Error("expected a numeric or expression string value for param " + field)
-            var eq = self.line.find("=")
+            var eq = self.line.find("=").or_else(-1)
             if eq < 0:
                 raise Error("malformed param declaration")
-            var comment = self.line.find("#")
+            var comment = self.line.find("#").or_else(-1)
             var tail = String(self.line[byte=comment:self.line.byte_length()]) if (comment >= 0 and comment > eq) else String("")
             var sp = " " if tail.byte_length() > 0 else ""
             return String(self.line[byte=0:eq + 1]) + " " + expr_str + sp + tail
@@ -160,7 +160,7 @@ struct ModelDeclaration(Movable):
         var starts = List[Int]()
         var pos = 0
         for word in w:
-            var begin = self.line.find(word, pos)
+            var begin = self.line.find(word, pos).or_else(-1)
             if begin < 0:
                 raise Error("could not locate declaration token")
             starts.append(begin)
@@ -213,8 +213,8 @@ def read_model_declaration(source: String, kind: String, key: String, offset: In
         if len(w) < 2:
             continue
         if w[0] == "param" and len(w) >= 4 and w[2] == "=":
-            var eq = raw.find("=")
-            var cmt = raw.find("#")
+            var eq = raw.find("=").or_else(-1)
+            var cmt = raw.find("#").or_else(-1)
             var end_e = cmt if (cmt >= 0 and cmt > eq) else raw.byte_length()
             try:
                 var pv = eval_scalar_expr(String(raw[byte=eq + 1:end_e]), params)

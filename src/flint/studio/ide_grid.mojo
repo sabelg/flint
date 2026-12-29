@@ -77,7 +77,7 @@ def _in_ranges[N: Int](table: Array[Int32, N], pairs: Int, cp: Int) -> Bool:
 
 
 def char_width(cp: Int) -> Int:
-    """wcwidth: -1 for C0/C1 controls and DEL, 0 for zero-width code points (Mn/Me/Cf, ZWJ,
+    """`wcwidth`: -1 for C0/C1 controls and DEL, 0 for zero-width code points (Mn/Me/Cf, ZWJ,
     variation selectors, Hangul medial/final jamo), 2 for East Asian Wide/Fullwidth and emoji
     presentation, else 1. Tables: `flint.studio.wcwidth_tables` (tools/gen_wcwidth.py)."""
     if cp < 0x20 or (cp >= 0x7F and cp < 0xA0):

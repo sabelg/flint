@@ -675,7 +675,7 @@ def t1_fa6_text_line_break_and_rich_text() raises:
     var spans = parse_rich("[c=FF0000]Red[/c] [s=150]Big[/s] [btn=jump]")
     assert_equal(len(spans), 5)
     var plain = plain_text(spans)
-    assert_true(plain.find("Red") >= 0 and plain.find("Big") >= 0)
+    assert_true(plain.find("Red").or_else(-1) >= 0 and plain.find("Big").or_else(-1) >= 0)
 
     var layout = layout_rich(spans, sdf, sdf, 20.0, 0, 220.0, 0, False, False)
     assert_true(layout.lines >= 1)

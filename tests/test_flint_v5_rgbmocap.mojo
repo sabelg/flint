@@ -101,12 +101,12 @@ def test_probe_mocap_backends(tmp_root: String) raises:
     assert_equal(b_empty[0].id, MOCAP_BACKEND_GEMX)
     assert_equal(b_empty[1].id, MOCAP_BACKEND_RTMPOSE_MBERT)
     assert_true(b_empty[0].commercial_safe and b_empty[1].commercial_safe)
-    assert_true(b_empty[0].license_summary.find("Apache-2.0") >= 0)
-    assert_true(b_empty[1].license_summary.find("MIT") >= 0)
+    assert_true(b_empty[0].license_summary.find("Apache-2.0").or_else(-1) >= 0)
+    assert_true(b_empty[1].license_summary.find("MIT").or_else(-1) >= 0)
     assert_false(b_empty[0].weights_present)
     assert_false(b_empty[1].weights_present)
-    assert_true(b_empty[0].status_detail.find("Cache empty") >= 0)
-    assert_true(b_empty[1].status_detail.find("Cache empty") >= 0)
+    assert_true(b_empty[0].status_detail.find("Cache empty").or_else(-1) >= 0)
+    assert_true(b_empty[1].status_detail.find("Cache empty").or_else(-1) >= 0)
 
     # Partial GEM-X weights (1/3 files present) -> still not ready, reports Partial
     var partial_cache = tmp_root + "/partial_cache"
@@ -114,7 +114,7 @@ def test_probe_mocap_backends(tmp_root: String) raises:
     _write_dummy_file(partial_cache + "/gemx/gemx_vitpose.onnx")
     var b_part = probe_mocap_backends(partial_cache)
     assert_false(b_part[0].weights_present)
-    assert_true(b_part[0].status_detail.find("Partial weights (1/3)") >= 0)
+    assert_true(b_part[0].status_detail.find("Partial weights (1/3)").or_else(-1) >= 0)
     assert_false(b_part[1].weights_present)
 
     # Populated cache for both commercial-safe backends -> both report Weights Ready
@@ -130,8 +130,8 @@ def test_probe_mocap_backends(tmp_root: String) raises:
     var b_full = probe_mocap_backends(full_cache)
     assert_true(b_full[0].weights_present)
     assert_true(b_full[1].weights_present)
-    assert_true(b_full[0].status_detail.find("Weights Ready") >= 0)
-    assert_true(b_full[1].status_detail.find("Weights Ready") >= 0)
+    assert_true(b_full[0].status_detail.find("Weights Ready").or_else(-1) >= 0)
+    assert_true(b_full[1].status_detail.find("Weights Ready").or_else(-1) >= 0)
 
     # Missing directory never throws
     var b_missing = probe_mocap_backends(tmp_root + "/does_not_exist_12345")
@@ -238,20 +238,20 @@ def test_demo_take_bvh_and_native_animation(tmp_root: String) raises:
     var bvh_raw = read_bytes(bvh_path)
     var bvh_txt = String(unsafe_from_utf8=bvh_raw)
     assert_true(bvh_txt.startswith("HIERARCHY"))
-    assert_true(bvh_txt.find("ROOT ") >= 0)
-    assert_true(bvh_txt.find("MOTION") >= 0)
-    assert_true(bvh_txt.find("Frames: 90") >= 0)
-    assert_true(bvh_txt.find("Frame Time:") >= 0)
+    assert_true(bvh_txt.find("ROOT ").or_else(-1) >= 0)
+    assert_true(bvh_txt.find("MOTION").or_else(-1) >= 0)
+    assert_true(bvh_txt.find("Frames: 90").or_else(-1) >= 0)
+    assert_true(bvh_txt.find("Frame Time:").or_else(-1) >= 0)
 
     # Count non-empty numeric frame rows after "Frame Time:"
-    var ft_pos = bvh_txt.find("Frame Time:")
-    var nl_pos = bvh_txt.find("\n", ft_pos)
+    var ft_pos = bvh_txt.find("Frame Time:").or_else(-1)
+    var nl_pos = bvh_txt.find("\n", ft_pos).or_else(-1)
     assert_true(nl_pos > ft_pos)
     var motion_lines = 0
     var cur = nl_pos + 1
     var nbytes = bvh_txt.byte_length()
     while cur < nbytes:
-        var next_nl = bvh_txt.find("\n", cur)
+        var next_nl = bvh_txt.find("\n", cur).or_else(-1)
         if next_nl < 0:
             next_nl = nbytes
         if next_nl > cur + 10:

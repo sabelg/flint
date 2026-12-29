@@ -1068,7 +1068,7 @@ def hiz_depth_downsample_shader(hiz_mip_binding_base: Int = BIND_AAA_SWAPCHAIN_I
       - `push[1]`: `dst_h`
       - `push[2]`: `src_w`
       - `push[3]`: `src_h`
-      - `push[6]`: `mip_level` (`0` = sample depth -> mip 0 storage view; `> 0` = 2x2 conservative min-reduction)
+      - `push[6]`: `mip_level` (`0` = sample depth -> mip 0 storage view; `> 0` = 2x2 conservative min-reduction).
     """
     var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS)
     var depth_samp = s.sampled_image_2d(BIND_AAA_DEPTH_TEX)

@@ -67,7 +67,7 @@ def flint_plugin_on_load(
 ) abi("C") -> Int32:
     if api_ptr == 0 or world_ptr == 0:
         return Int32(-1)
-    ref api = Pointer[FlintPluginApiV2, ImmutAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]
+    ref api = Pointer[FlintPluginApiV2, ImmAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]
     if not api.is_valid():
         return Int32(-2)
     var schema = build_story_journey_schema()
@@ -77,7 +77,7 @@ def flint_plugin_on_load(
         var prev_ptr = api.get_resource_ptr(res_ptr, STORY_RES_ID)
         var st = StoryRuntimeStats(Int32(0), Int32(1) if is_reload != 0 else Int32(0), Float32(0.0))
         if prev_ptr != 0:
-            ref prev = Pointer[StoryRuntimeStats, ImmutAnyOrigin](unsafe_from_address=prev_ptr)[unsafe_offset=0]
+            ref prev = Pointer[StoryRuntimeStats, ImmAnyOrigin](unsafe_from_address=prev_ptr)[unsafe_offset=0]
             st.ticks = prev.ticks
             st.reload_count = prev.reload_count + (Int32(1) if is_reload != 0 else Int32(0))
             st.ambient_clock = prev.ambient_clock
@@ -93,7 +93,7 @@ def flint_plugin_on_step(
 ) abi("C") -> Int32:
     if api_ptr == 0 or world_ptr == 0:
         return Int32(-1)
-    ref api = Pointer[FlintPluginApiV2, ImmutAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]
+    ref api = Pointer[FlintPluginApiV2, ImmAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]
     if not api.is_valid():
         return Int32(-2)
     var tid = api.register_pod_component(

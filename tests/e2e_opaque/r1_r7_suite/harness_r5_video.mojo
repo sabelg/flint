@@ -41,7 +41,7 @@ def _parse_args() -> Tuple[String, String, String]:
 def _should_run(cid: String, flt: String) -> Bool:
     if flt.byte_length() == 0:
         return True
-    return cid.find(flt) >= 0
+    return cid.find(flt).or_else(-1) >= 0
 
 
 def _build_frames(preset: String, w: Int, h: Int, fps: Int, count: Int) -> List[FrameCanvas]:

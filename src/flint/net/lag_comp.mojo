@@ -237,7 +237,7 @@ def physics_world_static_raycast_cb(
     so dynamic/kinematic teammates standing in front of static cover never mask static wall occlusion."""
     if pw_addr == 0 or max_dist <= Float32(0.0):
         return (False, max_dist, Vec3())
-    ref pw = Pointer[PhysicsWorld, ImmutAnyOrigin](unsafe_from_address=pw_addr)[unsafe_offset=0]
+    ref pw = Pointer[PhysicsWorld, ImmAnyOrigin](unsafe_from_address=pw_addr)[unsafe_offset=0]
     var hit = pw.raycast(origin, ndir, max_dist, static_only=True)
     if hit.hit and hit.body_slot >= 0 and hit.body_slot < len(pw.bodies):
         ref b = pw.bodies[hit.body_slot]

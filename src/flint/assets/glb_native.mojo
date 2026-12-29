@@ -2285,7 +2285,7 @@ def _parse_native_document_impl(
 
 
 struct GltfSampler(Copyable, Movable):
-    """glTF 2.0 texture sampler state (`samplers[]`) preserved on import/export."""
+    """`glTF` 2.0 texture sampler state (`samplers[]`) preserved on import/export."""
 
     var name: String
     var wrap_s: Int
@@ -3115,7 +3115,7 @@ struct GltfMaterialExtension(Copyable, ImplicitlyCopyable, Movable):
 
 
 struct GltfCamera(Copyable, Movable):
-    """glTF 2.0 `cameras[]` entry (perspective or orthographic) with bound node index."""
+    """`glTF` 2.0 `cameras[]` entry (perspective or orthographic) with bound node index."""
     var name: String
     var node_index: Int
     var is_perspective: Bool
@@ -3161,7 +3161,7 @@ struct GltfCamera(Copyable, Movable):
 
 
 struct GltfPunctualLight(Copyable, Movable):
-    """glTF 2.0 `KHR_lights_punctual` light (`directional`, `point`, or `spot`) with bound node index."""
+    """`glTF` 2.0 `KHR_lights_punctual` light (`directional`, `point`, or `spot`) with bound node index."""
     var name: String
     var node_index: Int
     var kind: String

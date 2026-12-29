@@ -250,7 +250,7 @@ def _restress(ps: String) -> String:
 
 
 def apply_stress(ps: String, stress: Float64) -> String:
-    """misaki's `apply_stress`: < -1 removes all stress, -1 (or <= 0 with a primary) demotes
+    """`misaki`'s `apply_stress`: < -1 removes all stress, -1 (or <= 0 with a primary) demotes
     primary to secondary, 0..1 adds a secondary to an unstressed word, >= 1 promotes a lone
     secondary, > 1 adds a primary. `NO_STRESS` leaves the word alone."""
     if stress == NO_STRESS:
@@ -347,7 +347,7 @@ def ordinal_words(n: Int) -> List[String]:
 
 
 def year_words(v: Int) -> List[String]:
-    """num2words' `to_year`: 1987 -> nineteen eighty seven, 1905 -> nineteen oh five,
+    """`num2words`' `to_year`: 1987 -> nineteen eighty seven, 1905 -> nineteen oh five,
     2005 -> two thousand five, 1900 -> nineteen hundred."""
     var high = v // 100
     var low = v % 100

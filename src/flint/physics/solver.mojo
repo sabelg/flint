@@ -999,12 +999,12 @@ def execute_block(run: SolverRun, stage: SolverStage, block: Int):
                         if si < bodies.count and (si >= run.body_skip_count or sk[unsafe_offset=si] == UInt8(0)):
                             bodies.integrate_velocity_single(si, run.h, settings.max_speed, MAX_TURN_PER_SUBSTEP)
                 else:
-                    var ps = Pointer[Float32, origin=MutAnyOrigin](unsafe_from_address=run.pos_scale_ptr)
                     for l in range(LANES):
                         var si = base + l
                         if si < bodies.count and (si >= run.body_skip_count or sk[unsafe_offset=si] == UInt8(0)):
                             var s = Float32(1.0)
                             if run.has_pos_scale and run.pos_scale_ptr != 0 and si < run.pos_scale_count:
+                                var ps = Pointer[Float32, origin=MutAnyOrigin](unsafe_from_address=run.pos_scale_ptr)
                                 s = ps[unsafe_offset=si]
                             bodies.integrate_position_single(si, run.h, s)
                 continue
@@ -1824,7 +1824,6 @@ def _solve_single_island_lockfree(ctx: _IslandParallelCtx, job_idx: Int):
     var batch_counts = Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=ctx.batch_counts_ptr)
     batch_counts[unsafe_offset=job_idx] = local_contacts.batches
 
-    var ps_ptr = Pointer[Float32, origin=MutAnyOrigin](unsafe_from_address=ctx.pos_scale_ptr)
     var n_isl_bodies = len(isl.bodies)
     var n_isl_joints = len(isl.joint_rows)
     var n_isl_s6 = len(isl.s6_entries)
@@ -1906,6 +1905,7 @@ def _solve_single_island_lockfree(ctx: _IslandParallelCtx, job_idx: Int):
             var idx = isl.bodies[bi]
             var ps = Float32(1.0)
             if ctx.has_pos_scale and ctx.pos_scale_ptr != 0 and idx < ctx.pos_scale_count:
+                var ps_ptr = Pointer[Float32, origin=MutAnyOrigin](unsafe_from_address=ctx.pos_scale_ptr)
                 ps = ps_ptr[unsafe_offset=idx]
             bodies.integrate_position_single(idx, ctx.h, ps)
 

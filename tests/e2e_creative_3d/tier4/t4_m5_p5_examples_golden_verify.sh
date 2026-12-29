@@ -15,7 +15,7 @@ source "${SCRIPT_DIR}/../common/creative_helpers.sh"
 make_isolated_tmp "flint_t4_m5_examples"
 
 if ! resolve_mojo_env; then
-    record_case_fail "examples_mojo_toolchain" "failed to resolve Mojo 1.2 toolchain"
+    record_case_fail "examples_mojo_toolchain" "failed to resolve Mojo 1.3 toolchain"
     print_creative_summary
 fi
 

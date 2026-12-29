@@ -83,11 +83,11 @@ def _decode_gif_lzw_frame(
         elif cur > next_code:
             return (False, List[UInt8]())
 
-        var guard = 0
-        while cur >= 256 and guard < 4096:
+        var iteration_guard = 0
+        while cur >= 256 and iteration_guard < 4096:
             stack.append(suffixes[cur])
             cur = prefixes[cur]
-            guard += 1
+            iteration_guard += 1
         if cur < 0 or cur >= 256:
             return (False, List[UInt8]())
         stack.append(UInt8(cur))

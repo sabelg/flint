@@ -2358,10 +2358,10 @@ def test_v13d_cutover_parallel_geodesic_autorig_ecs_foreach() raises:
         _ = app_fe.world.insert[FullBodyIkComponent](e, fbik^)
     app_fe.step_one_frame(Float32(1.0 / 60.0))
     var solved_total = 0
-    def _cnt_solved(e: Entity, p: Pointer[FullBodyIkComponent, MutAnyOrigin]) capturing:
+    def _cnt_solved(e: Entity, p: Pointer[FullBodyIkComponent, MutAnyOrigin]) {ref}:
         _ = e
         solved_total += p[unsafe_offset=0].solves_executed
-    _ = app_fe.world.for_each1[FullBodyIkComponent, _cnt_solved](read_only=True)
+    _ = app_fe.world.for_each1[FullBodyIkComponent](_cnt_solved, read_only=True)
     assert_equal(solved_total, 4, "AnimPlugin for_each1/2/3 must process all 4 animated entities")
     app_fe.shutdown()
 

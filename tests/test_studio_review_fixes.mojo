@@ -77,11 +77,11 @@ def _assert_parse_error_reported(final: String, file_name: String) raises:
     """A failed build must be a compiler verdict on our file, not a missing compiler: the result
     lists an error diagnostic at `<file>:1` and the compiler output names `<file>:1:`."""
     var flat = _unescape(final)
-    assert_true(flat.find('"compiled":false') >= 0, "a broken entry reports a failed build: " + final)
-    assert_true(flat.find('"severity":"error"') >= 0, "the parse error is an error diagnostic: " + final)
-    assert_true(flat.find(file_name + '","line":1,') >= 0, "the diagnostic points at " + file_name + " line 1: " + final)
-    assert_true(flat.find(file_name + ":1:") >= 0, "the compiler output names " + file_name + ":1: " + final)
-    assert_true(flat.find('"error_count":0') < 0, "error_count must be non-zero: " + final)
+    assert_true(flat.find('"compiled":false').or_else(-1) >= 0, "a broken entry reports a failed build: " + final)
+    assert_true(flat.find('"severity":"error"').or_else(-1) >= 0, "the parse error is an error diagnostic: " + final)
+    assert_true(flat.find(file_name + '","line":1,').or_else(-1) >= 0, "the diagnostic points at " + file_name + " line 1: " + final)
+    assert_true(flat.find(file_name + ":1:").or_else(-1) >= 0, "the compiler output names " + file_name + ":1: " + final)
+    assert_true(flat.find('"error_count":0').or_else(-1) < 0, "error_count must be non-zero: " + final)
 
 
 def test_grants_are_bound_to_args_and_expire() raises:
@@ -98,18 +98,18 @@ def test_grants_are_bound_to_args_and_expire() raises:
     mcp.allow_tool_once_for_client(1, "ecs.spawn_entity", '{"name":"Other"}')
     mcp.select_client(1)
     var r1 = _call(mcp, studio, assets, pool, "ecs.spawn_entity", probe)
-    assert_true(r1.find("approval_required") >= 0, "a grant for other arguments does not cover this call: " + r1)
+    assert_true(r1.find("approval_required").or_else(-1) >= 0, "a grant for other arguments does not cover this call: " + r1)
     mcp.select_client(0)
 
     mcp.allow_tool_once_for_client(1, "ecs.spawn_entity", probe)
     mcp.select_client(1)
     var r2 = _call(mcp, studio, assets, pool, "ecs.spawn_entity", probe)
-    assert_true(r2.find("approval_required") < 0, "the exact approved call runs: " + r2)
+    assert_true(r2.find("approval_required").or_else(-1) < 0, "the exact approved call runs: " + r2)
 
     # A grant older than the TTL is dropped instead of waving a later call through.
     mcp.once_allow_tools.append(McpServerV2._grant_token("ecs.spawn_entity", "", get_time() - 100000.0))
     var r3 = _call(mcp, studio, assets, pool, "ecs.spawn_entity", probe)
-    assert_true(r3.find("approval_required") >= 0, "an expired grant is ignored: " + r3)
+    assert_true(r3.find("approval_required").or_else(-1) >= 0, "an expired grant is ignored: " + r3)
     mcp.select_client(0)
 
 
@@ -123,7 +123,7 @@ def test_approved_call_replays_once_and_retry_is_cached() raises:
     _init(mcp, studio, assets, pool, "agent-a")
     var args = String('{"name":"Replayed"}')
     var gated = _call(mcp, studio, assets, pool, "ecs.spawn_entity", args)
-    assert_true(gated.find("approval_required") >= 0)
+    assert_true(gated.find("approval_required").or_else(-1) >= 0)
     mcp.select_client(0)
 
     var n0 = studio.live_entity_count()
@@ -135,14 +135,14 @@ def test_approved_call_replays_once_and_retry_is_cached() raises:
     mcp.select_client(1)
     var retry = _call(mcp, studio, assets, pool, "ecs.spawn_entity", args)
     studio._sync_ecs_and_physics()
-    assert_true(retry.find("approval_required") < 0, "the agent's retry gets the approved result: " + retry)
+    assert_true(retry.find("approval_required").or_else(-1) < 0, "the agent's retry gets the approved result: " + retry)
     assert_equal(studio.live_entity_count(), n0 + 1, "the retry does not run the call a second time")
     var again = _call(mcp, studio, assets, pool, "ecs.spawn_entity", args)
-    assert_true(again.find("approval_required") >= 0, "the cached result is used once")
+    assert_true(again.find("approval_required").or_else(-1) >= 0, "the cached result is used once")
     mcp.select_client(2)
     _init(mcp, studio, assets, pool, "agent-b")
     var other = _call(mcp, studio, assets, pool, "ecs.spawn_entity", args)
-    assert_true(other.find("approval_required") >= 0, "another client never gets agent A's approval")
+    assert_true(other.find("approval_required").or_else(-1) >= 0, "another client never gets agent A's approval")
     mcp.select_client(0)
 
 
@@ -155,7 +155,7 @@ def test_hidden_paths_are_rejected() raises:
             rejected += 1
     assert_equal(rejected, 4, "every hidden or tool-config path is refused")
     var ok_path = sanitize_output_path(".", ".flint/autosave/x.flscnb")
-    assert_true(ok_path.find(".flint") >= 0, "Studio's own .flint folder stays writable")
+    assert_true(ok_path.find(".flint").or_else(-1) >= 0, "Studio's own .flint folder stays writable")
 
 
 def test_build_paths_ownership_and_async() raises:
@@ -169,11 +169,11 @@ def test_build_paths_ownership_and_async() raises:
     var bad_out = _call(
         mcp, studio, assets, pool, "code.build_hot_reload", '{"entry_path":"build/x.mojo","output_so":"src/evil.so"}'
     )
-    assert_true(bad_out.find("output_so must be a .so file under build/") >= 0, bad_out)
+    assert_true(bad_out.find("output_so must be a .so file under build/").or_else(-1) >= 0, bad_out)
     var bad_entry = _call(
         mcp, studio, assets, pool, "code.build_hot_reload", '{"entry_path":"README.md","output_so":"build/x.so"}'
     )
-    assert_true(bad_entry.find("entry_path must be a .mojo source file") >= 0, bad_entry)
+    assert_true(bad_entry.find("entry_path must be a .mojo source file").or_else(-1) >= 0, bad_entry)
 
     var d = _run_dir("build")
     var src = List[UInt8]()
@@ -185,9 +185,9 @@ def test_build_paths_ownership_and_async() raises:
         mcp, studio, assets, pool, "code.build_hot_reload",
         '{"entry_path":"' + d + '/bad.mojo","output_so":"' + d + '/bad.so","async":false}',
     )
-    assert_true(_unescape(r).find('"pending":true') >= 0, "socket builds are async: " + r)
+    assert_true(_unescape(r).find('"pending":true').or_else(-1) >= 0, "socket builds are async: " + r)
     assert_true(get_time() - t0 < 30.0, "a socket client's build never waits for the compiler, even with async:false")
-    var bid_at = r.find("build_id")
+    var bid_at = r.find("build_id").or_else(-1)
     assert_true(bid_at >= 0)
     var digits = String("")
     var i = bid_at
@@ -200,24 +200,24 @@ def test_build_paths_ownership_and_async() raises:
     var status_args = '{"build_id":' + digits + "}"
     # Structural: the call returned before the compiler finished, so the first poll is pending.
     var first_poll = _call(mcp, studio, assets, pool, "code.build_status", status_args)
-    assert_true(_unescape(first_poll).find('"pending":true') >= 0, "the build is still running after the call returned: " + first_poll)
+    assert_true(_unescape(first_poll).find('"pending":true').or_else(-1) >= 0, "the build is still running after the call returned: " + first_poll)
 
     mcp.select_client(2)
     _init(mcp, studio, assets, pool, "builder-b")
     var foreign = _call(mcp, studio, assets, pool, "code.build_status", status_args)
-    assert_true(foreign.find("unknown build_id") >= 0, "another client cannot see or finish this build: " + foreign)
+    assert_true(foreign.find("unknown build_id").or_else(-1) >= 0, "another client cannot see or finish this build: " + foreign)
 
     mcp.select_client(1)
     var waited = 0
     var final = String("")
     while waited < 600:
         var st = _call(mcp, studio, assets, pool, "code.build_status", status_args)
-        if st.find('"pending":true') < 0 and st.find('pending\\":true') < 0:
+        if st.find('"pending":true').or_else(-1) < 0 and st.find('pending\\":true').or_else(-1) < 0:
             final = st
             break
         _ = external_call["usleep", Int32](UInt32(200000))
         waited += 1
-    assert_true(final.find("compiled") >= 0 and final.find("unknown build_id") < 0, "the owner finishes it: " + final)
+    assert_true(final.find("compiled").or_else(-1) >= 0 and final.find("unknown build_id").or_else(-1) < 0, "the owner finishes it: " + final)
     _assert_parse_error_reported(final, "bad.mojo")
     mcp.select_client(0)
 

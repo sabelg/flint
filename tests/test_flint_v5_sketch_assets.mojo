@@ -231,13 +231,13 @@ def test_asset_reload() raises:
             var before_t = host.stage.clip_time(root)
             var meshes = len(ren.cpu_meshes)
             var rejected_so = prefix + "_rejected.so"
-            var rejected = _fail_source().replace(
+            var rejected_body = _fail_source().replace(
                 '    _s.state_set("wheel.angle", 999)',
                 '    _ = _s.load_model("tests/fixtures/animation/morph_unrigged.glb")\n'
                 + '    var transforms = List[Mat4]()\n    transforms.append(Mat4())\n'
                 + '    _ = _s.instances(box(1,1,1), mat_pbr(), transforms)',
             )
-            rejected = "from flint.core.math import Mat4\nfrom flint.procedural.shapes import box\nfrom flint.procedural.textures import mat_pbr\n" + rejected
+            var rejected = "from flint.core.math import Mat4\nfrom flint.procedural.shapes import box\nfrom flint.procedural.textures import mat_pbr\n" + rejected_body
             assert_true(_write_text(source, rejected))
             assert_true(_compile_guest_so(info[0], info[1], source, rejected_so) >= 0)
             for attempt in range(2):
@@ -455,7 +455,7 @@ def test_v13f_tearable_cloth_rope_cutover_and_trust_policy() raises:
         host.load_or_reload(untrusted_so),
         "default workspace-scoped HotReloadTrustPolicy must reject plugins outside trusted_roots",
     )
-    assert_true(host.hot_reload.last_error.find("outside trusted_roots") >= 0, host.hot_reload.last_error)
+    assert_true(host.hot_reload.last_error.find("outside trusted_roots").or_else(-1) >= 0, host.hot_reload.last_error)
     var tight_pol = HotReloadTrustPolicy(enabled=True, require_signature=False)
     host.set_trust_policy(tight_pol)
     assert_false(host.load_or_reload(untrusted_so), "fail-closed empty trusted_roots policy must reject")
@@ -465,12 +465,12 @@ def test_v13f_tearable_cloth_rope_cutover_and_trust_policy() raises:
 
 def _mock_v6_set_foliage_field_gpu_ok(
     _ctx: Int,
-    _lod0_ptr: Pointer[UInt32, ImmutAnyOrigin],
+    _lod0_ptr: Pointer[UInt32, ImmAnyOrigin],
     _lod0_n: Int,
-    _lod1_ptr: Pointer[UInt32, ImmutAnyOrigin],
+    _lod1_ptr: Pointer[UInt32, ImmAnyOrigin],
     _lod1_n: Int,
-    _tr_pos: Pointer[UInt32, ImmutAnyOrigin],
-    _tr_vel: Pointer[UInt32, ImmutAnyOrigin],
+    _tr_pos: Optional[Pointer[UInt32, ImmAnyOrigin]],
+    _tr_vel: Pointer[UInt32, ImmAnyOrigin],
     _tr_n: Int,
 ) abi("C") -> Int:
     return 7
@@ -550,13 +550,13 @@ def test_v15f_assets_retopo_uv_glb_server_pbr() raises:
     for bi in range(20, 20 + json_len):
         jbytes.append(glb_bytes[bi])
     var glb_json = String(unsafe_from_utf8=jbytes)
-    assert_true(glb_json.find("KHR_materials_clearcoat") >= 0)
-    assert_true(glb_json.find("KHR_materials_sheen") >= 0)
-    assert_true(glb_json.find("KHR_materials_transmission") >= 0)
-    assert_true(glb_json.find("KHR_materials_ior") >= 0)
-    assert_true(glb_json.find("KHR_materials_volume") >= 0)
-    assert_true(glb_json.find("KHR_materials_emissive_strength") >= 0)
-    assert_true(glb_json.find("KHR_materials_unlit") >= 0)
+    assert_true(glb_json.find("KHR_materials_clearcoat").or_else(-1) >= 0)
+    assert_true(glb_json.find("KHR_materials_sheen").or_else(-1) >= 0)
+    assert_true(glb_json.find("KHR_materials_transmission").or_else(-1) >= 0)
+    assert_true(glb_json.find("KHR_materials_ior").or_else(-1) >= 0)
+    assert_true(glb_json.find("KHR_materials_volume").or_else(-1) >= 0)
+    assert_true(glb_json.find("KHR_materials_emissive_strength").or_else(-1) >= 0)
+    assert_true(glb_json.find("KHR_materials_unlit").or_else(-1) >= 0)
 
     # 4. #068 AssetServer hot-reload preserves mesh subchunks/embedded textures + assets/ alias normalization
     var tmp_root = "/tmp/flint_v15f_srv_" + String(external_call["getpid", Int32]())
@@ -695,7 +695,7 @@ def test_v16f_draco_encode_glb_extras_and_watcher_poll() raises:
     for bi in range(djlen):
         djbytes.append(drc_glb[20 + bi])
     var djson = String(unsafe_from_utf8=djbytes)
-    assert_true(djson.find("KHR_draco_mesh_compression") >= 0)
+    assert_true(djson.find("KHR_draco_mesh_compression").or_else(-1) >= 0)
     var rt_draco = parse_native_glb(drc_glb)
     assert_equal(len(rt_draco.meshes), 1)
     # #065 v20-F: Edgebreaker is now default (seam-aware corner splitting yields >= vc vertices)
@@ -1500,9 +1500,9 @@ def test_v21f_draco_morphed_seams_8bone_edgebreaker_default_and_zero_nested_pool
     for bi in range(jlen8):
         jbytes8.append(glb8[20 + bi])
     var json8 = String(unsafe_from_utf8=jbytes8)
-    assert_true(json8.find("KHR_draco_mesh_compression") >= 0, ">4-bone GLB must still use Draco compression (#065)")
-    assert_true(json8.find('"JOINTS_1": 6') >= 0, "Draco extension must map JOINTS_1 -> uid 6")
-    assert_true(json8.find('"WEIGHTS_1": 7') >= 0, "Draco extension must map WEIGHTS_1 -> uid 7")
+    assert_true(json8.find("KHR_draco_mesh_compression").or_else(-1) >= 0, ">4-bone GLB must still use Draco compression (#065)")
+    assert_true(json8.find('"JOINTS_1": 6').or_else(-1) >= 0, "Draco extension must map JOINTS_1 -> uid 6")
+    assert_true(json8.find('"WEIGHTS_1": 7').or_else(-1) >= 0, "Draco extension must map WEIGHTS_1 -> uid 7")
     var doc8 = parse_json(jbytes8)
     var bv_arr8 = doc8.object_get(doc8.root, "bufferViews")
     var meshes8 = doc8.object_get(doc8.root, "meshes")
@@ -1547,8 +1547,8 @@ def test_v21f_draco_morphed_seams_8bone_edgebreaker_default_and_zero_nested_pool
     for bi in range(cjlen):
         cjbytes.append(cm_glb[20 + bi])
     var cjson = String(unsafe_from_utf8=cjbytes)
-    assert_true(cjson.find("KHR_draco_mesh_compression") >= 0)
-    assert_true(cjson.find('"targets"') >= 0)
+    assert_true(cjson.find("KHR_draco_mesh_compression").or_else(-1) >= 0)
+    assert_true(cjson.find('"targets"').or_else(-1) >= 0)
     var cdoc = parse_json(cjbytes)
     var cbvs = cdoc.object_get(cdoc.root, "bufferViews")
     var caccs = cdoc.object_get(cdoc.root, "accessors")

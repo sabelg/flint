@@ -1198,9 +1198,6 @@ struct CrowdSimulator(Copyable, Movable):
                 self.pref_vz[i] = Float32(0.0)
         self._pad_columns()
         var n_batches = self.padded // LANES
-        var p_ptr = self.px.unsafe_ptr()
-        var pz_ptr = self.pz.unsafe_ptr()
-        var ms_ptr = self.max_speed.unsafe_ptr()
 
         # Effective local steering targets (direct goal or wall-endpoint doorway detour)
         var steer_x = List[Float32](length=self.padded, fill=Float32(1.0e6))
@@ -1224,6 +1221,9 @@ struct CrowdSimulator(Copyable, Movable):
                     steer_x[i] = self.goal_x[i]
                     steer_z[i] = self.goal_z[i]
 
+        var p_ptr = self.px.unsafe_ptr()
+        var pz_ptr = self.pz.unsafe_ptr()
+        var ms_ptr = self.max_speed.unsafe_ptr()
         var sx_ptr = steer_x.unsafe_ptr()
         var sz_ptr = steer_z.unsafe_ptr()
 
@@ -1329,14 +1329,16 @@ struct CrowdSimulator(Copyable, Movable):
         var nvx_ptr = new_vx.unsafe_ptr()
         var nvz_ptr = new_vz.unsafe_ptr()
         var dt_v = F8(safe_dt)
+        var write_px = self.px.unsafe_ptr()
+        var write_pz = self.pz.unsafe_ptr()
         for b in range(n_batches):
             var at = b * LANES
             var v_x = nvx_ptr.unsafe_load[width=LANES](at)
             var v_z = nvz_ptr.unsafe_load[width=LANES](at)
             vx_ptr.unsafe_offset(at).unsafe_store(v_x)
             vz_ptr.unsafe_offset(at).unsafe_store(v_z)
-            p_ptr.unsafe_offset(at).unsafe_store(p_ptr.unsafe_load[width=LANES](at) + v_x * dt_v)
-            pz_ptr.unsafe_offset(at).unsafe_store(pz_ptr.unsafe_load[width=LANES](at) + v_z * dt_v)
+            write_px.unsafe_offset(at).unsafe_store(write_px.unsafe_load[width=LANES](at) + v_x * dt_v)
+            write_pz.unsafe_offset(at).unsafe_store(write_pz.unsafe_load[width=LANES](at) + v_z * dt_v)
         for i in range(self.count):
             if not self.active[i]:
                 continue

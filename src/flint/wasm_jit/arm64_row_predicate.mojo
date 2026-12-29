@@ -20,7 +20,7 @@ struct PairSchedule(Movable):
     var literals: List[Tuple[Int, UInt64, Bool]]
     var live: UInt32
 
-    def __init__(out self, mut e: Arm64Emitter, s: Search, row: RowValues, guard: Int,
+    def __init__(out self, mut e: Arm64Emitter, s: Search, row: RowValues, iteration_guard: Int,
                  offset: Int) raises:
         self.tree = _Tree(s.op, s.lhs, s.rhs, s.bits, row.locals, row.occupied,
                           s.stride, True, e.pc(), 0)
@@ -33,8 +33,8 @@ struct PairSchedule(Movable):
         self.live = self.tree.preload(e, offset)
         self.tree.nodes[s.left].uses += 1
         self.tree.nodes[s.right].uses += 1
-        self.tree.nodes[guard].uses += 1
-        self.hot[guard] = True
+        self.tree.nodes[iteration_guard].uses += 1
+        self.hot[iteration_guard] = True
         for i in range(n-1, -1, -1):
             var q = self.tree.nodes[i]
             if q.code == 0x2B:
@@ -42,7 +42,7 @@ struct PairSchedule(Movable):
                     raise Error("record not fully transposed")
                 self.emitted[i] = True
             elif q.code == 0x20:
-                if i == guard or i == s.left or i == s.right:
+                if i == iteration_guard or i == s.left or i == s.right:
                     raise Error("scalar comparison input")
                 self.emitted[i] = True
             elif q.code == 0x44 and self.hot[i]:
@@ -126,10 +126,10 @@ struct PairSchedule(Movable):
             self.live |= _mask(dst)
             self.emitted[best] = True
 
-    def emit_guard(mut self, mut e: Arm64Emitter, row: RowValues, guard: Int) raises:
+    def emit_guard(mut self, mut e: Arm64Emitter, row: RowValues, iteration_guard: Int) raises:
         self.emit_phase(e, row, True)
-        var src = self.read(guard)
-        self.consume(guard)
+        var src = self.read(iteration_guard)
+        self.consume(iteration_guard)
         var tmp = self.tree.take(self.live)
         if row.minimum >= 0:
             e.emit(0x4EE0F400 | (UInt32(row.minimum) << 16) | (src << 5) | tmp)

@@ -32,8 +32,8 @@ struct StageHit(Copyable, ImplicitlyCopyable, Movable):
 @fieldwise_init
 struct SketchObjectsBridge(Copyable, ImplicitlyCopyable, Movable):
     var name_of: def(Int, Int, Pointer[UInt8, MutAnyOrigin], Int) thin abi("C") -> Int
-    var set_name: def(Int, Int, Pointer[UInt8, ImmutAnyOrigin], Int) thin abi("C") -> Int32
-    var find: def(Int, Pointer[UInt8, ImmutAnyOrigin], Int) thin abi("C") -> Int
+    var set_name: def(Int, Int, Pointer[UInt8, ImmAnyOrigin], Int) thin abi("C") -> Int32
+    var find: def(Int, Pointer[UInt8, ImmAnyOrigin], Int) thin abi("C") -> Int
     var parent_of: def(Int, Int) thin abi("C") -> Int
     var children: def(Int, Int, Pointer[Int, MutAnyOrigin], Int) thin abi("C") -> Int
     var position: def(Int, Int, Pointer[Vec3, MutAnyOrigin]) thin abi("C") -> None
@@ -44,8 +44,8 @@ struct SketchObjectsBridge(Copyable, ImplicitlyCopyable, Movable):
     var set_visible: def(Int, Int, Int32) thin abi("C") -> Int32
     var reparent: def(Int, Int, Int) thin abi("C") -> Int32
     var remove: def(Int, Int) thin abi("C") -> Int32
-    var state_get: def(Int, Pointer[UInt8, ImmutAnyOrigin], Int, Float32) thin abi("C") -> Float32
-    var state_set: def(Int, Pointer[UInt8, ImmutAnyOrigin], Int, Float32) thin abi("C") -> None
+    var state_get: def(Int, Pointer[UInt8, ImmAnyOrigin], Int, Float32) thin abi("C") -> Float32
+    var state_set: def(Int, Pointer[UInt8, ImmAnyOrigin], Int, Float32) thin abi("C") -> None
     var pointer_x: def(Int) thin abi("C") -> Float32
     var pointer_y: def(Int) thin abi("C") -> Float32
     var pointer_clicked: def(Int, Int) thin abi("C") -> Int32

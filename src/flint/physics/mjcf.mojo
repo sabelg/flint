@@ -236,7 +236,7 @@ def _floats(s: String) raises -> List[Float64]:
 # ---------------------------------------------------------------------------------- 3-D math
 
 def mj_quat_mul(a: Quat, b: Quat) -> Quat:
-    """a * b (apply b, then a), xyzw."""
+    """`a` * b (apply b, then a), xyzw."""
     return a.multiply(b)
 
 

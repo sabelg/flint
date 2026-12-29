@@ -94,7 +94,7 @@ def _free(p: Int):
 
 @always_inline
 def gelu_tanh(x: Float32) -> Float32:
-    """jax.nn.gelu (approximate=True)."""
+    """`jax.nn.gelu` (approximate=True)."""
     var c: Float32 = 0.7978845608028654
     return 0.5 * x * (1.0 + tanh(c * (x + 0.044715 * x * x * x)))
 
@@ -412,7 +412,7 @@ struct Scratch(Movable):
 
 def block_step(mut pool: JobPool, b: Block, dims: StackDims, x: Int, mut self_win: KvWindow,
                mut cross_win: KvWindow, cross_kv: Int, mut s: Scratch):
-    """x[d] += one transformer block for a single new timestep."""
+    """`x`[d] += one transformer block for a single new timestep."""
     var d = dims.d
     var hw = dims.heads * dims.hd
     # self-attention
@@ -956,7 +956,7 @@ struct _MagentaRtWorkerBox(Movable):
             external_call["free", NoneType](self.prompt_lock_addr)
         if self.stream_ptr != 0:
             var sp = Pointer[MagentaRtStream, MutAnyOrigin](unsafe_from_address=self.stream_ptr)
-            var owned_s = __get_address_as_owned_value(sp._mlir_value)
+            var owned_s = sp.unsafe_take_pointee()
             _ = owned_s^
             external_call["free", NoneType](self.stream_ptr)
         self.ring.destroy()
@@ -975,7 +975,7 @@ struct _MagentaRtWorkerBox(Movable):
             return
         Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=self.prompt_lock_addr)[
             unsafe_offset=0
-        ].store[ordering=Ordering.RELEASE](Int64(0))
+        ].store[ordering=Ordering.release](Int64(0))
 
 
 def _magenta_rt_pump_job(ctx: Int, _chunk: Int):
@@ -1006,7 +1006,7 @@ def _magenta_rt_pump_job(ctx: Int, _chunk: Int):
             pass
     if box.in_flight_addr != 0:
         Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=box.in_flight_addr)[unsafe_offset=0].store[
-            ordering=Ordering.RELEASE
+            ordering=Ordering.release
         ](Int64(0))
 
 
@@ -1030,26 +1030,19 @@ struct MagentaRtMusicResource(Resource, Movable):
         var addr = external_call["calloc", Int](Int(1), size_of[_MagentaRtWorkerBox]())
         if addr != 0:
             var p = Pointer[_MagentaRtWorkerBox, MutAnyOrigin](unsafe_from_address=addr)
-            __get_address_as_uninit_lvalue(p._mlir_value) = _MagentaRtWorkerBox(
+            p.unsafe_write(_MagentaRtWorkerBox(
                 ring_frames, max_frames_per_pump
-            )
+            ))
         self.box_addr = addr
         self.bus_id = bus_id
         self.gain = gain
         self.stream_attached = False
         self.worker_dispatches = 0
 
-    def __moveinit__(out self, deinit existing: Self):
-        self.box_addr = existing.box_addr
-        self.bus_id = existing.bus_id
-        self.gain = existing.gain
-        self.stream_attached = existing.stream_attached
-        self.worker_dispatches = existing.worker_dispatches
-
     def __deinit__(deinit self):
         if self.box_addr != 0:
             var p = Pointer[_MagentaRtWorkerBox, MutAnyOrigin](unsafe_from_address=self.box_addr)
-            var owned_b = __get_address_as_owned_value(p._mlir_value)
+            var owned_b = p.unsafe_take_pointee()
             _ = owned_b^
             external_call["free", NoneType](self.box_addr)
 
@@ -1060,20 +1053,20 @@ struct MagentaRtMusicResource(Resource, Movable):
         ref box = Pointer[_MagentaRtWorkerBox, MutAnyOrigin](unsafe_from_address=self.box_addr)[unsafe_offset=0]
         if box.stream_ptr != 0:
             var old_p = Pointer[MagentaRtStream, MutAnyOrigin](unsafe_from_address=box.stream_ptr)
-            var owned_old = __get_address_as_owned_value(old_p._mlir_value)
+            var owned_old = old_p.unsafe_take_pointee()
             _ = owned_old^
             external_call["free", NoneType](box.stream_ptr)
             box.stream_ptr = 0
         var saddr = external_call["calloc", Int](Int(1), size_of[MagentaRtStream]())
         if saddr != 0:
             var sp = Pointer[MagentaRtStream, MutAnyOrigin](unsafe_from_address=saddr)
-            __get_address_as_uninit_lvalue(sp._mlir_value) = stream^
+            sp.unsafe_write(stream^)
             box.stream_ptr = saddr
 
     def is_loaded(self) -> Bool:
         if self.box_addr == 0:
             return False
-        return Pointer[_MagentaRtWorkerBox, ImmutAnyOrigin](unsafe_from_address=self.box_addr)[unsafe_offset=0].stream_ptr != 0
+        return Pointer[_MagentaRtWorkerBox, ImmAnyOrigin](unsafe_from_address=self.box_addr)[unsafe_offset=0].stream_ptr != 0
 
     def set_prompt(mut self, text: String, morph_seconds: Float64 = 2.0):
         """Queues a style prompt update applied safely on the `JobPool` worker before the next pump."""
@@ -1089,16 +1082,16 @@ struct MagentaRtMusicResource(Resource, Movable):
     def ring_copy(self) -> PcmStreamRing:
         if self.box_addr == 0:
             return PcmStreamRing()
-        return Pointer[_MagentaRtWorkerBox, ImmutAnyOrigin](unsafe_from_address=self.box_addr)[unsafe_offset=0].ring
+        return Pointer[_MagentaRtWorkerBox, ImmAnyOrigin](unsafe_from_address=self.box_addr)[unsafe_offset=0].ring
 
     def frames_pumped(self) -> Int:
         if self.box_addr == 0:
             return 0
-        ref box = Pointer[_MagentaRtWorkerBox, ImmutAnyOrigin](unsafe_from_address=self.box_addr)[unsafe_offset=0]
+        ref box = Pointer[_MagentaRtWorkerBox, ImmAnyOrigin](unsafe_from_address=self.box_addr)[unsafe_offset=0]
         if box.frames_pumped_addr == 0:
             return 0
         return Int(
-            Pointer[Atomic[Int64], ImmutAnyOrigin](unsafe_from_address=box.frames_pumped_addr)[unsafe_offset=0].load()
+            Pointer[Atomic[Int64], ImmAnyOrigin](unsafe_from_address=box.frames_pumped_addr)[unsafe_offset=0].load()
         )
 
 
@@ -1127,9 +1120,9 @@ def _sys_magenta_rt_pump(
     if box.in_flight_addr == 0:
         return
     var infl = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=box.in_flight_addr)
-    if infl[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]() != Int64(0):
+    if infl[unsafe_offset=0].load[ordering=Ordering.acquire]() != Int64(0):
         return
-    infl[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int64(1))
+    infl[unsafe_offset=0].store[ordering=Ordering.release](Int64(1))
     mr.worker_dispatches += 1
     ref pool = pool_ptr[unsafe_offset=0]
     var job = pool.create(_magenta_rt_pump_job, mr.box_addr, chunks=1)

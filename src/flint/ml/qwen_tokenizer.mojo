@@ -327,9 +327,9 @@ struct QwenTokenizer(Movable):
             symbols.append(self.byte_chars[Int(b)])
         while len(symbols) > 1:
             var best = -1
-            var rank = Int.MAX
+            var rank = Int.max
             for j in range(len(symbols) - 1):
-                var r = self.ranks.get(symbols[j] + " " + symbols[j + 1]).or_else(Int.MAX)
+                var r = self.ranks.get(symbols[j] + " " + symbols[j + 1]).or_else(Int.max)
                 if r < rank:
                     rank = r
                     best = j

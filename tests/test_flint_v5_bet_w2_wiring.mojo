@@ -297,26 +297,26 @@ def test_16bit_bindless_and_transpiler_abi() raises:
 
     var sh = SurfaceShader("web_audio_abi", _param_audio_eval)
     var glsl_full = sh.compile_glsl_es300(include_version_header=True)
-    assert_true(glsl_full.find("struct FlintSurfaceIn") >= 0)
-    assert_true(glsl_full.find("struct FlintSurfaceOut") >= 0)
-    assert_true(glsl_full.find("vec3 emissive;") >= 0)
-    assert_true(glsl_full.find("float opacity;") >= 0)
-    assert_true(glsl_full.find("uniform vec4 u_audio[4];") >= 0)
-    assert_true(glsl_full.find("FlintSurfaceOut flint_eval_surface(FlintSurfaceIn inp)") >= 0)
+    assert_true(glsl_full.find("struct FlintSurfaceIn").or_else(-1) >= 0)
+    assert_true(glsl_full.find("struct FlintSurfaceOut").or_else(-1) >= 0)
+    assert_true(glsl_full.find("vec3 emissive;").or_else(-1) >= 0)
+    assert_true(glsl_full.find("float opacity;").or_else(-1) >= 0)
+    assert_true(glsl_full.find("uniform vec4 u_audio[4];").or_else(-1) >= 0)
+    assert_true(glsl_full.find("FlintSurfaceOut flint_eval_surface(FlintSurfaceIn inp)").or_else(-1) >= 0)
 
     # Default headerless mode preserves struct defs (compatible with W1 sketch_web.html declaresStructs);
     # explicit `emit_struct_defs=False` omits duplicate struct & helper declarations.
     var glsl_nohdr = sh.compile_glsl_es300(include_version_header=False)
-    assert_true(glsl_nohdr.find("struct FlintSurfaceIn") >= 0)
-    assert_true(glsl_nohdr.find("struct FlintSurfaceOut") >= 0)
+    assert_true(glsl_nohdr.find("struct FlintSurfaceIn").or_else(-1) >= 0)
+    assert_true(glsl_nohdr.find("struct FlintSurfaceOut").or_else(-1) >= 0)
     var glsl_splice = sh.compile_glsl_es300(include_version_header=False, emit_struct_defs=False)
-    assert_true(glsl_splice.find("struct FlintSurfaceIn") < 0)
-    assert_true(glsl_splice.find("struct FlintSurfaceOut") < 0)
-    assert_true(glsl_splice.find("uniform vec4 u_audio[4];") >= 0)
-    assert_true(glsl_splice.find("FlintSurfaceOut flint_eval_surface(FlintSurfaceIn inp)") >= 0)
+    assert_true(glsl_splice.find("struct FlintSurfaceIn").or_else(-1) < 0)
+    assert_true(glsl_splice.find("struct FlintSurfaceOut").or_else(-1) < 0)
+    assert_true(glsl_splice.find("uniform vec4 u_audio[4];").or_else(-1) >= 0)
+    assert_true(glsl_splice.find("FlintSurfaceOut flint_eval_surface(FlintSurfaceIn inp)").or_else(-1) >= 0)
 
     var wgsl = sh.compile_wgsl()
-    assert_true(wgsl.find("FlintAudioTelemetry") >= 0 and wgsl.find("flint_audio") >= 0)
+    assert_true(wgsl.find("FlintAudioTelemetry").or_else(-1) >= 0 and wgsl.find("flint_audio").or_else(-1) >= 0)
 
 
 # ============================================================================
@@ -581,8 +581,8 @@ def test_zero_ml_imports_in_procedural() raises:
         var raw = read_bytes(files[i])
         assert_true(len(raw) > 0)
         var text = String(unsafe_from_utf8=Span[UInt8](raw))
-        assert_true(text.find("from flint.ml") < 0)
-        assert_true(text.find("import flint.ml") < 0)
+        assert_true(text.find("from flint.ml").or_else(-1) < 0)
+        assert_true(text.find("import flint.ml").or_else(-1) < 0)
 
 
 def main() raises:

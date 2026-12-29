@@ -1,0 +1,219 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Flint REST3D — Pure-Mojo WASM + WebGPU Physically Stable 3D Scene Studio</title>
+  <style>
+    :root {
+      --bg: #080d14;
+      --panel: #0f1724;
+      --panel-2: #152033;
+      --border: #24354f;
+      --text: #e8eef8;
+      --muted: #8fa2be;
+      --accent: #38bdf8;
+      --emerald: #34d399;
+      --amber: #fbbf24;
+      --coral: #fb7185;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%; height: 100%;
+      background: var(--bg); color: var(--text);
+      font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-size: 13px; overflow: hidden;
+    }
+    .shell {
+      display: grid;
+      grid-template-rows: 50px 1fr 28px;
+      grid-template-columns: 332px 1fr;
+      width: 100vw; height: 100vh;
+    }
+    header {
+      grid-column: 1 / -1;
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 0 14px; gap: 10px;
+      background: linear-gradient(180deg, #131e30 0%, #0e1624 100%);
+      border-bottom: 1px solid var(--border);
+    }
+    .brand { display: flex; align-items: center; gap: 9px; font-weight: 700; font-size: 14px; white-space: nowrap; }
+    .brand-dot {
+      width: 10px; height: 10px; border-radius: 50%;
+      background: linear-gradient(135deg, var(--emerald), var(--accent));
+      box-shadow: 0 0 10px rgba(52, 211, 153, 0.75);
+    }
+    .pill-tag {
+      font-size: 10px; font-weight: 600; padding: 2px 7px; border-radius: 999px;
+      background: rgba(52, 211, 153, 0.14); color: var(--emerald);
+      border: 1px solid rgba(52, 211, 153, 0.36);
+    }
+    .row { display: flex; align-items: center; gap: 6px; }
+    button {
+      font: inherit; font-size: 12px; white-space: nowrap;
+      color: var(--text); background: var(--panel-2);
+      border: 1px solid var(--border); border-radius: 7px;
+      padding: 5px 10px; cursor: pointer;
+      transition: background 0.14s ease, border-color 0.14s ease;
+    }
+    button:hover { border-color: #3e5b82; background: #1c2c44; }
+    button.active {
+      background: rgba(56, 189, 248, 0.18);
+      border-color: var(--accent); color: #eef9ff; font-weight: 600;
+    }
+    button.emerald-btn {
+      background: linear-gradient(135deg, #059669, #10b981);
+      border-color: #34d399; color: #05130f; font-weight: 700;
+    }
+    button.coral-btn {
+      background: linear-gradient(135deg, #e11d48, #f43f5e);
+      border-color: #fb7185; color: #fff; font-weight: 700;
+    }
+
+    aside {
+      background: var(--panel); border-right: 1px solid var(--border);
+      padding: 11px; overflow-y: auto; overflow-x: hidden;
+      display: flex; flex-direction: column; gap: 10px;
+    }
+    .card {
+      background: var(--panel-2); border: 1px solid var(--border);
+      border-radius: 9px; padding: 10px;
+    }
+    .sec-title {
+      font-size: 10px; font-weight: 700; letter-spacing: 0.08em;
+      text-transform: uppercase; color: var(--muted); margin-bottom: 7px;
+    }
+    .btn-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+    .checks { display: flex; flex-wrap: wrap; gap: 7px 12px; margin-top: 8px; }
+    .checks label { display: flex; align-items: center; gap: 5px; color: var(--muted); cursor: pointer; font-size: 12px; }
+    .checks input { accent-color: var(--emerald); }
+
+    .kv-grid { display: grid; grid-template-columns: 1fr auto; gap: 5px 8px; font-size: 12px; }
+    .kv-k { color: var(--muted); }
+    .kv-v { font-weight: 600; font-variant-numeric: tabular-nums; text-align: right; }
+
+    .tree-list { display: flex; flex-direction: column; gap: 5px; }
+    .tree-row {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 5px 7px; border-radius: 6px;
+      background: rgba(9, 14, 22, 0.72); border: 1px solid rgba(36, 53, 79, 0.8);
+    }
+    .tree-name { font-weight: 600; font-size: 11.5px; }
+    .tree-rel { font-size: 10px; color: var(--muted); }
+    .badge {
+      font-size: 9.5px; font-weight: 700; padding: 2px 6px; border-radius: 999px;
+      letter-spacing: 0.04em;
+    }
+    .badge.ok { background: rgba(52, 211, 153, 0.16); color: var(--emerald); border: 1px solid rgba(52, 211, 153, 0.4); }
+    .badge.warn { background: rgba(251, 191, 36, 0.16); color: var(--amber); border: 1px solid rgba(251, 191, 36, 0.4); }
+    .badge.bad { background: rgba(251, 113, 133, 0.18); color: var(--coral); border: 1px solid rgba(251, 113, 133, 0.45); }
+
+    main { position: relative; overflow: hidden; background: var(--bg); }
+    #viewport-3d { width: 100%; height: 100%; display: block; cursor: grab; }
+    #viewport-3d:active { cursor: grabbing; }
+
+    .hud-bottom-left {
+      position: absolute; left: 14px; bottom: 14px;
+      max-width: calc(100% - 210px);
+      display: flex; align-items: center; flex-wrap: wrap; gap: 9px;
+      padding: 7px 12px; border-radius: 8px;
+      background: rgba(11, 17, 28, 0.86);
+      border: 1px solid rgba(52, 211, 153, 0.30);
+      backdrop-filter: blur(8px);
+      font-size: 11px; font-variant-numeric: tabular-nums;
+      pointer-events: none;
+    }
+    .hud-sep { color: #394d6b; }
+    .hud-hi { color: var(--accent); font-weight: 600; }
+    .hud-ok { color: var(--emerald); font-weight: 600; }
+
+    footer {
+      grid-column: 1 / -1;
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 0 205px 0 14px;
+      background: #0a0f18; border-top: 1px solid var(--border);
+      font-size: 11px; color: var(--muted); gap: 12px;
+      white-space: nowrap; overflow: hidden;
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <header>
+      <div class="brand">
+        <span class="brand-dot"></span>
+        <span>Flint REST3D</span>
+        <span class="pill-tag">Mojo WASM · WebGPU</span>
+      </div>
+
+      <div class="row">
+        <button class="active" data-scene="0">Living Room Lounge</button>
+        <button data-scene="1">Architect's Desk</button>
+        <button data-scene="2">Parisian Cafe Corner</button>
+      </div>
+
+      <div class="row">
+        <button id="btn-exp-urdf">Export URDF</button>
+        <button id="btn-exp-glb">Export GLB</button>
+      </div>
+    </header>
+
+    <aside>
+      <div class="card">
+        <div class="sec-title">A/B Physics Stability Test</div>
+        <button class="emerald-btn" id="btn-stabilize" style="width:100%;">Run REST3D CEM Stabilizer</button>
+        <div class="btn-2" style="margin-top:6px;">
+          <button class="coral-btn" id="btn-drop">Drop Under Gravity</button>
+          <button id="btn-reset">Reset Raw 3D</button>
+        </div>
+        <div class="checks">
+          <label><input type="checkbox" id="chk-walls" checked /> Fit Room Walls</label>
+          <label><input type="checkbox" id="chk-tree" checked /> Support Graph</label>
+          <label><input type="checkbox" id="chk-heat" checked /> Violation Heatmap</label>
+          <label><input type="checkbox" id="chk-turntable" /> Turntable</label>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="sec-title">Physical Stability Metrics</div>
+        <div class="kv-grid">
+          <span class="kv-k">Layout State</span><span class="kv-v" id="stat-state">—</span>
+          <span class="kv-k">Total Penetration</span><span class="kv-v" id="stat-pen">—</span>
+          <span class="kv-k">Support Gap</span><span class="kv-v" id="stat-gap">—</span>
+          <span class="kv-k">Max Gravity Drift</span><span class="kv-v" id="stat-drift">—</span>
+          <span class="kv-k">Equilibrium Score</span><span class="kv-v" id="stat-stable">—</span>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="sec-title">Hierarchical Scene-Tree Support Graph</div>
+        <div class="tree-list" id="scene-tree-list"></div>
+      </div>
+    </aside>
+
+    <main>
+      <canvas id="viewport-3d"></canvas>
+      <div class="hud-bottom-left">
+        <span class="hud-hi" id="hud-mode">—</span>
+        <span class="hud-sep">·</span>
+        <span id="hud-pen">—</span>
+        <span class="hud-sep">·</span>
+        <span id="hud-gap">—</span>
+        <span class="hud-sep">·</span>
+        <span id="hud-drift">—</span>
+        <span class="hud-sep">·</span>
+        <span class="hud-ok" id="hud-stable">—</span>
+        <span class="hud-sep">·</span>
+        <span id="hud-fps">60 FPS</span>
+      </div>
+    </main>
+
+    <footer>
+      <span id="status-bar">Ready.</span>
+      <span>100% Pure-Mojo 1.3 WASM (21.0 KiB) · WebGPU 4× MSAA · Zero Isaac Gym</span>
+    </footer>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

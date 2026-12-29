@@ -1176,9 +1176,9 @@ struct SnapshotReplicator(Movable):
         `<= mtu_bytes` `FRCH` chunks via `RepChunkAssembler` (lifting the `<= 1180 B` ceiling)."""
         var saved_max = self.max_packet_bytes
         self.max_packet_bytes = max(saved_max, min(65536, max_snapshot_bytes))
-        var pkt = self.build_client_packet(
-            client_id, observer_pos, aoi_radius, acked_input_seq
-        )
+        self.set_client_view(client_id, observer_pos, aoi_radius)
+        self.set_client_acked_input_seq(client_id, acked_input_seq)
+        var pkt = self.build_client_packet(client_id)
         self.max_packet_bytes = saved_max
         var seq = pkt[0]
         var chunks = RepChunkAssembler.fragment(UInt32(seq), pkt[1], mtu_bytes)

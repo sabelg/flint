@@ -375,8 +375,8 @@ struct _PbrAtlasCtx(Movable):
 
 
 def _pbr_atlas_row_worker(ctx_addr: Int, y: Int):
-    var ctx = Pointer[_PbrAtlasCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)
-    ref sp = Pointer[PbrMaterialSpec, ImmutAnyOrigin](unsafe_from_address=ctx[].spec_addr)[]
+    var ctx = Pointer[_PbrAtlasCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)
+    ref sp = Pointer[PbrMaterialSpec, ImmAnyOrigin](unsafe_from_address=ctx[].spec_addr)[]
     var res = ctx[].res
     var seed = ctx[].seed
     var out_alb = Pointer[UInt32, MutAnyOrigin](unsafe_from_address=ctx[].out_albedo)

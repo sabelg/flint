@@ -494,7 +494,8 @@ struct MmController(Copyable, Movable):
             mm_simple_spring_quat(
                 self.traj_rot[i], self.traj_ang[i], self.traj_desired_rot[i], self.cfg.rotation_halflife, Float32(i) * step
             )
-            self.traj_desired_vel[i] = self._desired_velocity(inp.move, inp.camera_azimuth, self.traj_rot[i], sp[0], sp[1], sp[2])
+            var updated_value = self._desired_velocity(inp.move, inp.camera_azimuth, self.traj_rot[i], sp[0], sp[1], sp[2])
+            self.traj_desired_vel[i] = updated_value^
             self.traj_pos[i] = self.traj_pos[i - 1]
             self.traj_vel[i] = self.traj_vel[i - 1]
             self.traj_acc[i] = self.traj_acc[i - 1]
@@ -829,7 +830,7 @@ struct MmController(Copyable, Movable):
         hit height back into model-space Y."""
         if phys_addr == 0 or leg.ankle_node < 0 or leg.ankle_node >= skel.node_count:
             return fallback_ground_y_model
-        ref phys = Pointer[PhysicsWorld, ImmutAnyOrigin](unsafe_from_address=phys_addr)[unsafe_offset=0]
+        ref phys = Pointer[PhysicsWorld, ImmAnyOrigin](unsafe_from_address=phys_addr)[unsafe_offset=0]
         var q_root = root_rot_world.normalized()
         var ankle_m = skel.global_position(leg.ankle_node)
         var ankle_w = root_pos_world + q_root.rotate(ankle_m)

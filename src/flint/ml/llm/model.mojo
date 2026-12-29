@@ -223,7 +223,7 @@ def _axpy(y: Int, a: Float32, x: Int, n: Int):
 
 
 def _attn_worker(ctx_addr: Int, job: Int):
-    var c = Pointer[_AttnCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)
+    var c = Pointer[_AttnCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)
     var H = c[].heads
     var D = c[].hd
     var r = job // H

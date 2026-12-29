@@ -82,7 +82,7 @@ def _global_attention(q: Tensor, kv: Tensor) -> Tensor:
     for r in range(q.shape[0]):
         for h in range(HEADS):
             var base = r * WIDTH + h * DIM
-            var peak = -Float32.MAX
+            var peak = -Float32.max
             for t in range(count):
                 var dot: Float32 = 0
                 for j in range(DIM):
@@ -137,7 +137,7 @@ def _pixal_ln_modulate_gpu_kernel(
 ):
     """Per-row LayerNorm (eps=1e-6) + adaLN shift/scale modulation in BF16 precision on MAX GPU."""
     comptime T = 128
-    var sh = stack_allocation[T, Float32, address_space=AddressSpace.SHARED]()
+    var sh = stack_allocation[T, Float32, address_space=AddressSpace.shared]()
     var tid = Int(thread_idx.x)
     var row = Int(block_idx.x)
     var w = Int(width_i)
@@ -185,7 +185,7 @@ def _pixal_ln_modulate_gpu_kernel(
 def _pixal_ln_affine_gpu_kernel(x: FP, gamma: FP, beta: FP, dst: FP, width_i: Int32):
     """Per-row affine LayerNorm (`norm2`, eps=1e-6) on MAX GPU."""
     comptime T = 128
-    var sh = stack_allocation[T, Float32, address_space=AddressSpace.SHARED]()
+    var sh = stack_allocation[T, Float32, address_space=AddressSpace.shared]()
     var tid = Int(thread_idx.x)
     var row = Int(block_idx.x)
     var w = Int(width_i)
@@ -308,7 +308,7 @@ def _pixal_cross_attn_gpu_kernel(
         dst.unsafe_offset(base + j).unsafe_store(Float32(BFloat16(acc)))
 
 
-def _gpu_ln_modulate(ctx: DeviceContext, x: Tensor, mod: Tensor, mod_off: Int) raises -> Tensor:
+def _gpu_ln_modulate(ctx: DeviceContext[], x: Tensor, mod: Tensor, mod_off: Int) raises -> Tensor:
     var rows = x.shape[0]
     var w = x.shape[1]
     var n = rows * w
@@ -334,7 +334,7 @@ def _gpu_ln_modulate(ctx: DeviceContext, x: Tensor, mod: Tensor, mod_off: Int) r
     return out^
 
 
-def _gpu_ln_affine(ctx: DeviceContext, x: Tensor, gamma: Tensor, beta: Tensor) raises -> Tensor:
+def _gpu_ln_affine(ctx: DeviceContext[], x: Tensor, gamma: Tensor, beta: Tensor) raises -> Tensor:
     var rows = x.shape[0]
     var w = x.shape[1]
     var n = rows * w
@@ -363,7 +363,7 @@ def _gpu_ln_affine(ctx: DeviceContext, x: Tensor, gamma: Tensor, beta: Tensor) r
     return out^
 
 
-def _gpu_normalize_heads(ctx: DeviceContext, mut x: Tensor, part: Int, gamma: Tensor, rotations: Tensor) raises:
+def _gpu_normalize_heads(ctx: DeviceContext[], mut x: Tensor, part: Int, gamma: Tensor, rotations: Tensor) raises:
     var rows = x.shape[0]
     var stride = x.shape[1]
     var n = rows * stride
@@ -394,7 +394,7 @@ def _gpu_normalize_heads(ctx: DeviceContext, mut x: Tensor, part: Int, gamma: Te
         _ = external_call["memcpy", Int](x.fptr(), Int(hx.unsafe_ptr()), n * 4)
 
 
-def _gpu_global_attention(ctx: DeviceContext, q: Tensor, kv: Tensor) raises -> Tensor:
+def _gpu_global_attention(ctx: DeviceContext[], q: Tensor, kv: Tensor) raises -> Tensor:
     var q_rows = q.shape[0]
     var kv_rows = kv.shape[0]
     var out = Tensor.zeros(q.shape.copy())

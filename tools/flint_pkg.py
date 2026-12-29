@@ -71,7 +71,7 @@ OFFICIAL_FLINT_KITS: Dict[str, Dict[str, Any]] = {
         "tags": ["shaders", "lookdev", "flook", "stylized", "wgsl"],
         "exports_plugins": ["StylizedShadersKit"],
         "source": "official://flint-kits/kit-stylized-shaders@5.0.0",
-        "mojo_source": '''"""Official Flint Kit: `kit-stylized-shaders` (100% Pure Mojo 1.2)."""
+        "mojo_source": '''"""Official Flint Kit: `kit-stylized-shaders` (100% Pure Mojo 1.3)."""
 from flint.app.engine_app import EngineApp, EnginePlugin
 from flint.core.math import Vec3
 from flint.render.sketch_effects import (
@@ -122,7 +122,7 @@ def kit_verify_self() -> Bool:
         "tags": ["vehicle", "physics", "drift", "arcade", "racing"],
         "exports_plugins": ["VehicleArcadeKit"],
         "source": "official://flint-kits/kit-vehicle-arcade@5.0.0",
-        "mojo_source": '''"""Official Flint Kit: `kit-vehicle-arcade` (100% Pure Mojo 1.2)."""
+        "mojo_source": '''"""Official Flint Kit: `kit-vehicle-arcade` (100% Pure Mojo 1.3)."""
 from std.math import max, min
 from flint.app.engine_app import EngineApp, EnginePlugin
 from flint.core.math import Vec3
@@ -176,7 +176,7 @@ def kit_verify_self() -> Bool:
         "tags": ["character", "parkour", "traversal", "locomotion"],
         "exports_plugins": ["CharacterLocomotionKit"],
         "source": "official://flint-kits/kit-character-locomotion@5.0.0",
-        "mojo_source": '''"""Official Flint Kit: `kit-character-locomotion` (100% Pure Mojo 1.2)."""
+        "mojo_source": '''"""Official Flint Kit: `kit-character-locomotion` (100% Pure Mojo 1.3)."""
 from flint.app.engine_app import EngineApp, EnginePlugin
 from flint.traversal.parkour import ParkourConfig, ParkourSolver
 
@@ -218,7 +218,7 @@ def kit_verify_self() -> Bool:
         "tags": ["voxel", "sdf", "destruction", "procedural", "blocks"],
         "exports_plugins": ["VoxelBlocksKit"],
         "source": "official://flint-kits/kit-voxel-blocks@5.0.0",
-        "mojo_source": '''"""Official Flint Kit: `kit-voxel-blocks` (100% Pure Mojo 1.2)."""
+        "mojo_source": '''"""Official Flint Kit: `kit-voxel-blocks` (100% Pure Mojo 1.3)."""
 from flint.app.engine_app import EngineApp, EnginePlugin
 from flint.core.math import Vec3
 from flint.procedural.sdf import SdfDcConfig, SdfGraph, contour_sdf
@@ -260,7 +260,7 @@ def kit_verify_self() -> Bool:
         "tags": ["audio", "cycles", "synth", "foa", "soundscape"],
         "exports_plugins": ["CyclesPacksKit"],
         "source": "official://flint-kits/kit-cycles-packs@5.0.0",
-        "mojo_source": '''"""Official Flint Kit: `kit-cycles-packs` (100% Pure Mojo 1.2)."""
+        "mojo_source": '''"""Official Flint Kit: `kit-cycles-packs` (100% Pure Mojo 1.3)."""
 from flint.app.engine_app import EngineApp, EnginePlugin
 from flint.audio.biome_soundscape import BiomeWeatherState
 from flint.audio.foley import FOLEY_MAT_STONE
@@ -306,7 +306,7 @@ def kit_verify_self() -> Bool:
         "tags": ["mcp", "acp", "director", "ai", "studio"],
         "exports_plugins": ["McpDirectorKit"],
         "source": "official://flint-kits/kit-mcp-director@5.0.0",
-        "mojo_source": '''"""Official Flint Kit: `kit-mcp-director` (100% Pure Mojo 1.2)."""
+        "mojo_source": '''"""Official Flint Kit: `kit-mcp-director` (100% Pure Mojo 1.3)."""
 from flint.app.engine_app import EngineApp, EnginePlugin
 
 
@@ -1457,7 +1457,7 @@ def pkg_verify(
                 elif compile_werror:
                     if mojo_bin is None:
                         compile_ok = False
-                        errors.append("Mojo 1.2 compiler not found for --Werror verification")
+                        errors.append("Mojo 1.3 compiler not found for --Werror verification")
                     else:
                         inc_root, mod_import = _resolve_kit_module_spec(proj.parent, proj, entry_file)
                         if inc_root is None or not mod_import:
@@ -1552,7 +1552,7 @@ def pkg_verify(
             if compile_werror and entry_file is not None and entry_file.is_file():
                 if mojo_bin is None:
                     compile_ok = False
-                    errors.append("Mojo 1.2 compiler not found for --Werror verification")
+                    errors.append("Mojo 1.3 compiler not found for --Werror verification")
                 else:
                     inc_root, mod_import = _resolve_kit_module_spec(pkgs_dir, pdir, entry_file)
                     if inc_root is None or not mod_import:
@@ -2557,7 +2557,7 @@ def package_android_apk(
         else:
             mojo_bin, mojo_env = _resolve_mojo_for_pkg(root)
             if not mojo_bin:
-                compile_error = "Mojo 1.2 compiler not found for Android cross-compilation."
+                compile_error = "Mojo 1.3 compiler not found for Android cross-compilation."
             elif not entry_path.is_file():
                 compile_error = f"Entry source file not found: {entry_path}"
             else:
@@ -2948,7 +2948,7 @@ def package_ios_ipa(
         else:
             mojo_bin, mojo_env = _resolve_mojo_for_pkg(root)
             if not mojo_bin:
-                compile_error = "Mojo 1.2 compiler not found for iOS cross-compilation."
+                compile_error = "Mojo 1.3 compiler not found for iOS cross-compilation."
             elif not entry_path.is_file():
                 compile_error = f"Entry source file not found: {entry_path}"
             else:

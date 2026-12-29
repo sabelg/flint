@@ -835,7 +835,8 @@ def recombine_effect_trees(
     # Fallback if donor had only 1 element (its main_form)
     if grafted == 0 and len(donor.elements) > 0:
         var cpy = donor.elements[0].copy()
-        cpy.id = "donor_" + cpy.id
+        var updated_id = "donor_" + cpy.id
+        cpy.id = updated_id^
         cpy.role = VFX_ROLE_SUPPORT_FORM
         var gid = cpy.id
         out.elements.append(cpy^)

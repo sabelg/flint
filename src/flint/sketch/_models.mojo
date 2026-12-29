@@ -323,7 +323,7 @@ struct StageModels(Movable):
 
     def load(
         mut self, path: String, mut renderer: ScalableRenderer,
-        mut dependencies: List[String], server: Optional[Pointer[AssetServer, ImmutAnyOrigin]] = None,
+        mut dependencies: List[String], server: Optional[Pointer[AssetServer, ImmAnyOrigin]] = None,
     ) -> Int:
         var existing = self.paths.get(path)
         if existing:

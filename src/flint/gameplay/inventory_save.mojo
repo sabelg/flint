@@ -717,8 +717,8 @@ struct GameplayCatalogResource(Resource, Movable):
 def _hitbox_write_bin_slots(
     world_addr: Int, entity: Entity, ent_to_slot_addr: Int, writer_addr: Int
 ) -> Bool:
-    ref world = Pointer[World, ImmutAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
-    ref ent_to_slot = Pointer[List[Int], ImmutAnyOrigin](unsafe_from_address=ent_to_slot_addr)[unsafe_offset=0]
+    ref world = Pointer[World, ImmAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
+    ref ent_to_slot = Pointer[List[Int], ImmAnyOrigin](unsafe_from_address=ent_to_slot_addr)[unsafe_offset=0]
     ref out = Pointer[BlobWriter, MutAnyOrigin](unsafe_from_address=writer_addr)[unsafe_offset=0]
     var ptr_opt = world.get_ptr[HitboxComponent](entity)
     if not ptr_opt:
@@ -739,8 +739,8 @@ def _hitbox_write_bin_slots(
 def _hitbox_write_json_slots(
     world_addr: Int, entity: Entity, ent_to_slot_addr: Int, str_out_addr: Int
 ) -> Bool:
-    ref world = Pointer[World, ImmutAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
-    ref ent_to_slot = Pointer[List[Int], ImmutAnyOrigin](unsafe_from_address=ent_to_slot_addr)[unsafe_offset=0]
+    ref world = Pointer[World, ImmAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
+    ref ent_to_slot = Pointer[List[Int], ImmAnyOrigin](unsafe_from_address=ent_to_slot_addr)[unsafe_offset=0]
     ref s_out = Pointer[String, MutAnyOrigin](unsafe_from_address=str_out_addr)[unsafe_offset=0]
     var ptr_opt = world.get_ptr[HitboxComponent](entity)
     if not ptr_opt:
@@ -757,7 +757,7 @@ def _hitbox_write_json_slots(
 
 def _hitbox_resolve_slots(world_addr: Int, entity: Entity, spawned_addr: Int):
     ref world = Pointer[World, MutAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
-    ref spawned = Pointer[List[Entity], ImmutAnyOrigin](unsafe_from_address=spawned_addr)[unsafe_offset=0]
+    ref spawned = Pointer[List[Entity], ImmAnyOrigin](unsafe_from_address=spawned_addr)[unsafe_offset=0]
     var hb_opt = world.get_ptr_mut[HitboxComponent](entity)
     if not hb_opt:
         return
@@ -770,8 +770,8 @@ def _hitbox_resolve_slots(world_addr: Int, entity: Entity, spawned_addr: Int):
 def _hurtbox_write_bin_slots(
     world_addr: Int, entity: Entity, ent_to_slot_addr: Int, writer_addr: Int
 ) -> Bool:
-    ref world = Pointer[World, ImmutAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
-    ref ent_to_slot = Pointer[List[Int], ImmutAnyOrigin](unsafe_from_address=ent_to_slot_addr)[unsafe_offset=0]
+    ref world = Pointer[World, ImmAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
+    ref ent_to_slot = Pointer[List[Int], ImmAnyOrigin](unsafe_from_address=ent_to_slot_addr)[unsafe_offset=0]
     ref out = Pointer[BlobWriter, MutAnyOrigin](unsafe_from_address=writer_addr)[unsafe_offset=0]
     var ptr_opt = world.get_ptr[HurtboxComponent](entity)
     if not ptr_opt:
@@ -792,8 +792,8 @@ def _hurtbox_write_bin_slots(
 def _hurtbox_write_json_slots(
     world_addr: Int, entity: Entity, ent_to_slot_addr: Int, str_out_addr: Int
 ) -> Bool:
-    ref world = Pointer[World, ImmutAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
-    ref ent_to_slot = Pointer[List[Int], ImmutAnyOrigin](unsafe_from_address=ent_to_slot_addr)[unsafe_offset=0]
+    ref world = Pointer[World, ImmAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
+    ref ent_to_slot = Pointer[List[Int], ImmAnyOrigin](unsafe_from_address=ent_to_slot_addr)[unsafe_offset=0]
     ref s_out = Pointer[String, MutAnyOrigin](unsafe_from_address=str_out_addr)[unsafe_offset=0]
     var ptr_opt = world.get_ptr[HurtboxComponent](entity)
     if not ptr_opt:
@@ -810,7 +810,7 @@ def _hurtbox_write_json_slots(
 
 def _hurtbox_resolve_slots(world_addr: Int, entity: Entity, spawned_addr: Int):
     ref world = Pointer[World, MutAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
-    ref spawned = Pointer[List[Entity], ImmutAnyOrigin](unsafe_from_address=spawned_addr)[unsafe_offset=0]
+    ref spawned = Pointer[List[Entity], ImmAnyOrigin](unsafe_from_address=spawned_addr)[unsafe_offset=0]
     var hrt_opt = world.get_ptr_mut[HurtboxComponent](entity)
     if not hrt_opt:
         return

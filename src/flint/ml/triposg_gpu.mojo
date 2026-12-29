@@ -47,8 +47,8 @@ def _tg_gemm[TB: Bool](a: FP, b: FP, c: FP, bias: FP, m: Int32, k: Int32, n: Int
     """One 128 x 128 tile of C[batch] per block (16 x 16 threads, 8 x 8 outputs each).
     batch = (outer, inner); operand offsets are outer * s_o + inner * s_i floats.
     TB: B is stored [n, k] (row j holds column j of the product)."""
-    var As = stack_allocation[TG_BK * TG_BM, Float32, address_space=AddressSpace.SHARED]()
-    var Bs = stack_allocation[TG_BK * TG_BN, Float32, address_space=AddressSpace.SHARED]()
+    var As = stack_allocation[TG_BK * TG_BM, Float32, address_space=AddressSpace.shared]()
+    var Bs = stack_allocation[TG_BK * TG_BN, Float32, address_space=AddressSpace.shared]()
     var t = Int(thread_idx.x)
     var tx = t % 16
     var ty = t // 16
@@ -181,8 +181,8 @@ def _tg_gemm4[TB: Bool](a: FP, b: FP, c: FP, bias: FP, m: Int32, k: Int32, n: In
     """`_tg_gemm` with 16-byte global loads, a register-prefetched double-buffered K loop and
     bank-conflict-free fragments (thread rows ty*4 + {0..3, 64..67}, columns tx*4 + {0..3, 64..67}).
     Needs lda / ldb and every operand offset to be multiples of 4 floats."""
-    var As = stack_allocation[2 * TG_BK * TG_BM, Float32, address_space=AddressSpace.SHARED]()
-    var Bs = stack_allocation[2 * TG_BK * TG_BN, Float32, address_space=AddressSpace.SHARED]()
+    var As = stack_allocation[2 * TG_BK * TG_BM, Float32, address_space=AddressSpace.shared]()
+    var Bs = stack_allocation[2 * TG_BK * TG_BN, Float32, address_space=AddressSpace.shared]()
     var t = Int(thread_idx.x)
     var tx = t % 16
     var ty = t // 16
@@ -313,7 +313,7 @@ def _tg_gemm4[TB: Bool](a: FP, b: FP, c: FP, bias: FP, m: Int32, k: Int32, n: In
 
 
 def _tg_softmax_kernel(x: FP, cols: Int32, ld: Int32):
-    var red = stack_allocation[TG_RT, Float32, address_space=AddressSpace.SHARED]()
+    var red = stack_allocation[TG_RT, Float32, address_space=AddressSpace.shared]()
     var t = Int(thread_idx.x)
     var n = Int(cols)
     var base = Int(block_idx.x) * Int(ld)
@@ -356,7 +356,7 @@ def _tg_softmax_kernel(x: FP, cols: Int32, ld: Int32):
 
 def _tg_head_rms_kernel(x: FP, g: FP, heads: Int32, hd: Int32, ld: Int32, eps: Float32):
     """Block per (row, head), 128 threads: x[row, h*hd : (h+1)*hd] *= rsqrt(mean(x^2) + eps) * g."""
-    var red = stack_allocation[128, Float32, address_space=AddressSpace.SHARED]()
+    var red = stack_allocation[128, Float32, address_space=AddressSpace.shared]()
     var t = Int(thread_idx.x)
     var H = Int(heads)
     var r = Int(block_idx.x) // H
@@ -509,7 +509,7 @@ struct TgGpu(Movable):
         )
 
     def add_scaled(mut self, dst: FP, src: FP, scale: FP, n: Int, cols: Int) raises:
-        """dst += src * scale[col]; cols = 0 for a plain add."""
+        """`dst` += src * scale[col]; cols = 0 for a plain add."""
         self.mm.ctx.enqueue_function[_tg_add_scaled_kernel](dst, src, scale, Int32(n), Int32(cols),
                                                             grid_dim=(n + TG_EW - 1) // TG_EW, block_dim=TG_EW)
 

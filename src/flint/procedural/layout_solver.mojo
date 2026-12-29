@@ -605,7 +605,7 @@ def _segment_has_los(
             return False
     var used_phys_bvh = False
     if physics_ptr != 0:
-        ref phys = Pointer[PhysicsWorld, ImmutAnyOrigin](unsafe_from_address=physics_ptr)[unsafe_offset=0]
+        ref phys = Pointer[PhysicsWorld, ImmAnyOrigin](unsafe_from_address=physics_ptr)[unsafe_offset=0]
         var ignore_body_a = (
             proxies[ignore_idx_a].physics_body_id
             if (ignore_idx_a >= 0 and ignore_idx_a < len(proxies))
@@ -626,7 +626,7 @@ def _segment_has_los(
             return False
         used_phys_bvh = len(phys.meshes) > 0 or len(phys.heightfields) > 0
     if (not used_phys_bvh) and surface_mesh_ptr != 0:
-        ref surf_mesh = Pointer[NativeMesh, ImmutAnyOrigin](unsafe_from_address=surface_mesh_ptr)[unsafe_offset=0]
+        ref surf_mesh = Pointer[NativeMesh, ImmAnyOrigin](unsafe_from_address=surface_mesh_ptr)[unsafe_offset=0]
         if _segment_hits_surface_mesh(surf_mesh, p0, dir, dist):
             return False
     return True
@@ -670,7 +670,7 @@ def _drop_surface_y(
     # Check PhysicsWorld BVH8/heightfield raycast first (O(log T)) when available
     var used_phys_bvh = False
     if physics_ptr != 0:
-        ref phys = Pointer[PhysicsWorld, ImmutAnyOrigin](unsafe_from_address=physics_ptr)[unsafe_offset=0]
+        ref phys = Pointer[PhysicsWorld, ImmAnyOrigin](unsafe_from_address=physics_ptr)[unsafe_offset=0]
         var hit = phys.raycast(
             origin, Vec3(0.0, -1.0, 0.0), max_dist, ignore_body_id=proxies[self_idx].physics_body_id
         )
@@ -691,7 +691,7 @@ def _drop_surface_y(
 
     # Fallback: check raw 3D upstream surface mesh only when PhysicsWorld BVH8/heightfield is absent
     if (not used_phys_bvh) and surface_mesh_ptr != 0:
-        ref surf_mesh = Pointer[NativeMesh, ImmutAnyOrigin](unsafe_from_address=surface_mesh_ptr)[unsafe_offset=0]
+        ref surf_mesh = Pointer[NativeMesh, ImmAnyOrigin](unsafe_from_address=surface_mesh_ptr)[unsafe_offset=0]
         var mhit = _sample_surface_mesh_down(surf_mesh, origin.x, origin.z, origin.y, bottom_y - max_drop_m)
         if not mhit[0]:
             # Also handle initial proxy buried slightly below sloped terrain/brush surface
@@ -844,7 +844,7 @@ def _apply_arrangement(
     if arrangement.kind == ARRANGE_SCATTER_ON:
         # Use `sample_surface_scatter` on the target surface `NativeMesh` when provided!
         if surface_mesh_ptr != 0:
-            ref surf_mesh = Pointer[NativeMesh, ImmutAnyOrigin](unsafe_from_address=surface_mesh_ptr)[unsafe_offset=0]
+            ref surf_mesh = Pointer[NativeMesh, ImmAnyOrigin](unsafe_from_address=surface_mesh_ptr)[unsafe_offset=0]
             var samples = sample_surface_scatter(
                 surf_mesh,
                 count=n,
@@ -948,7 +948,7 @@ def _run_cloned_physics_settle(
     var sim = PhysicsWorld(gravity=max(Float32(0.0), abs(gravity_y)))
     var cloned_existing = False
     if physics_ptr != 0:
-        ref src_phys = Pointer[PhysicsWorld, ImmutAnyOrigin](unsafe_from_address=physics_ptr)[unsafe_offset=0]
+        ref src_phys = Pointer[PhysicsWorld, ImmAnyOrigin](unsafe_from_address=physics_ptr)[unsafe_offset=0]
         try:
             var wb = BlobWriter()
             src_phys.serialize(wb)
@@ -1102,7 +1102,7 @@ def solve_layout(
                             proxies[si].rotation = _shortest_arc_up(up_n)
                         max_delta = max(max_delta, (proxies[si].position - old_p).length())
                 elif surface_mesh_ptr != 0:
-                    ref surf_mesh = Pointer[NativeMesh, ImmutAnyOrigin](unsafe_from_address=surface_mesh_ptr)[unsafe_offset=0]
+                    ref surf_mesh = Pointer[NativeMesh, ImmAnyOrigin](unsafe_from_address=surface_mesh_ptr)[unsafe_offset=0]
                     for k in range(len(subs)):
                         var si = subs[k]
                         var old_p = proxies[si].position
@@ -1225,7 +1225,7 @@ def solve_layout(
             elif c.kind == CONSTRAINT_KEEP_WALKABLE_CORRIDOR:
                 var seg_pts = List[Vec3]()
                 if navmesh_ptr != 0:
-                    ref nav = Pointer[NavMesh, ImmutAnyOrigin](unsafe_from_address=navmesh_ptr)[unsafe_offset=0]
+                    ref nav = Pointer[NavMesh, ImmAnyOrigin](unsafe_from_address=navmesh_ptr)[unsafe_offset=0]
                     if nav.poly_count() > 0:
                         var npath = nav.find_path(c.start_pos, c.goal_pos, Float32(10.0))
                         if npath.found and len(npath.waypoints) >= 2:
@@ -1339,7 +1339,7 @@ def solve_layout(
         if c.kind == CONSTRAINT_ON_TOP_OF:
             var ti = _find_proxy_idx(proxies, c.target_entity_id)
             if ti < 0 and surface_mesh_ptr != 0:
-                ref surf_mesh = Pointer[NativeMesh, ImmutAnyOrigin](unsafe_from_address=surface_mesh_ptr)[unsafe_offset=0]
+                ref surf_mesh = Pointer[NativeMesh, ImmAnyOrigin](unsafe_from_address=surface_mesh_ptr)[unsafe_offset=0]
                 for k in range(len(subs)):
                     var si = subs[k]
                     var sb = proxies[si].world_aabb()
@@ -1497,7 +1497,7 @@ def solve_layout(
             var nav_ok = True
             var seg_pts = List[Vec3]()
             if navmesh_ptr != 0:
-                ref nav = Pointer[NavMesh, ImmutAnyOrigin](unsafe_from_address=navmesh_ptr)[unsafe_offset=0]
+                ref nav = Pointer[NavMesh, ImmAnyOrigin](unsafe_from_address=navmesh_ptr)[unsafe_offset=0]
                 if nav.poly_count() > 0:
                     var npath = nav.find_path(c.start_pos, c.goal_pos, Float32(10.0))
                     nav_ok = npath.found

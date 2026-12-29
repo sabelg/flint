@@ -441,7 +441,7 @@ def _tool_pie_run_playtest(
                 break
     if player_eid < 0:
         for i in range(len(studio.entities)):
-            if studio.entities[i].alive and FlintStudioState._ascii_lower(studio.entities[i].name).find("player") >= 0:
+            if studio.entities[i].alive and FlintStudioState._ascii_lower(studio.entities[i].name).find("player").or_else(-1) >= 0:
                 player_eid = i
                 break
     if player_eid < 0:

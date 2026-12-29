@@ -237,7 +237,11 @@ def test_t4_rollercoaster_full_run(mut ctx: TestContext) raises:
 
 def run_all(mut ctx: TestContext) raises:
     ctx.start_suite("T4_RealWorld_Rollercoaster")
-    try: test_t4_rollercoaster_full_run(ctx); ctx.record_pass("test_t4_rollercoaster_full_run") except e: ctx.record_fail("test_t4_rollercoaster_full_run", String(e))
+    try:
+        test_t4_rollercoaster_full_run(ctx)
+        ctx.record_pass("test_t4_rollercoaster_full_run")
+    except e:
+        ctx.record_fail("test_t4_rollercoaster_full_run", String(e))
 
 
 def main() raises:

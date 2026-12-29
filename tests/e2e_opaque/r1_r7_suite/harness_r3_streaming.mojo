@@ -71,11 +71,11 @@ def _parse_args() -> Tuple[String, String, String, String, String, String]:
 def _should_run(cid: String, flt: String) -> Bool:
     if flt.byte_length() == 0:
         return True
-    return cid.find(flt) >= 0
+    return cid.find(flt).or_else(-1) >= 0
 
 
 def _parent_dir(p: String) -> String:
-    var idx = p.rfind("/")
+    var idx = p.rfind("/").or_else(-1)
     if idx <= 0:
         return "."
     return String(p[byte=0:idx])

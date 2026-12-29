@@ -73,7 +73,7 @@ from flint.scene.transform_hierarchy import (
 
 
 def _gameplay_bin_write[C: SerializableComponent](comp_addr: Int, writer_addr: Int):
-    ref comp = Pointer[C, ImmutAnyOrigin](unsafe_from_address=comp_addr)[unsafe_offset=0]
+    ref comp = Pointer[C, ImmAnyOrigin](unsafe_from_address=comp_addr)[unsafe_offset=0]
     ref out = Pointer[BlobWriter, MutAnyOrigin](unsafe_from_address=writer_addr)[unsafe_offset=0]
     out.begin(C.SCHEMA_FOURCC, C.SCHEMA_VERSION)
     comp.write_bin(out)
@@ -87,7 +87,7 @@ def _gameplay_bin_read[C: SerializableComponent](comp_addr: Int, reader_addr: In
         var val = C.read_bin(reader, ver)
         reader.leave()
         var dst = Pointer[C, MutAnyOrigin](unsafe_from_address=comp_addr)
-        __get_address_as_uninit_lvalue(dst._mlir_value) = val^
+        dst.unsafe_write(val^)
         return True
     except:
         return False
@@ -277,7 +277,7 @@ def select_dialogue_choice_with_inventory(
     graph: DialogueGraph,
     choice_index: Int,
     mut quest_log: QuestLogComponent,
-    inv_opt: Optional[Pointer[InventoryComponent, ImmutAnyOrigin]],
+    inv_opt: Optional[Pointer[InventoryComponent, ImmAnyOrigin]],
     quests: List[QuestDef] = List[QuestDef](),
 ) -> Bool:
     """Executes `choice_index` using canonical multi-item `InventoryComponent` condition lookup and routes
@@ -390,38 +390,39 @@ def _sys_gameplay_fixed(
     var phys_opt = resources.get_ptr_mut[PhysicsWorld]()
 
     # 1. Step all CombatStateComponents via zero-alloc for_each1
-    def _step_combat(e: Entity, cs_ptr: Pointer[CombatStateComponent, MutAnyOrigin]) capturing:
+    def _step_combat(e: Entity, cs_ptr: Pointer[CombatStateComponent, MutAnyOrigin]) {ref}:
         _ = e
         step_combat_tick(cs_ptr[unsafe_offset=0], dt)
 
-    _ = world.for_each1[CombatStateComponent, _step_combat]()
+    _ = world.for_each1[CombatStateComponent](_step_combat)
 
     # 1b. Sync equipped weapon/armor bonuses from InventoryComponent into sibling CombatStateComponent (`#095`)
     var cat_equip_opt = resources.get_ptr[GameplayCatalogResource]()
     if cat_equip_opt:
         var cat_equip_ptr = cat_equip_opt.value()
 
+        ref cat_equip_ptr_ref = cat_equip_ptr[unsafe_offset=0]
         def _sync_equip_cb(
             ee: Entity,
             inv_ptr: Pointer[InventoryComponent, MutAnyOrigin],
             cs_ptr: Pointer[CombatStateComponent, MutAnyOrigin],
-        ) capturing:
+        ) {ref}:
             _ = ee
             inv_ptr[unsafe_offset=0].sync_equipment_to_combat(
-                cat_equip_ptr[unsafe_offset=0].items, cs_ptr[unsafe_offset=0]
+                cat_equip_ptr_ref.items, cs_ptr[unsafe_offset=0]
             )
 
-        _ = world.for_each2[InventoryComponent, CombatStateComponent, _sync_equip_cb]()
+        _ = world.for_each2[InventoryComponent, CombatStateComponent](_sync_equip_cb)
 
     # 2. Collect active HitboxComponents (including bone-socketed weapon hitboxes with `owner_entity` / `Parent`,
     #    swept anti-tunneling previous origin, and optional blade tip segment), then resolve against ALL
     #    HurtboxComponents via `for_each1[HurtboxComponent]` (#095)
     var active_hitboxes = List[_ActiveHitboxEntry]()
 
-    def _collect_hitboxes(ae: Entity, hb_ptr: Pointer[HitboxComponent, MutAnyOrigin]) capturing:
+    def _collect_hitboxes(ae: Entity, hb_ptr: Pointer[HitboxComponent, MutAnyOrigin]) {ref}:
         ref hb = hb_ptr[unsafe_offset=0]
-        var owner_e = _resolve_combat_owner_entity(world_ptr[unsafe_offset=0], ae, hb.owner_entity)
-        var a_cs_opt = world_ptr[unsafe_offset=0].get_ptr[CombatStateComponent](owner_e)
+        var owner_e = _resolve_combat_owner_entity(world, ae, hb.owner_entity)
+        var a_cs_opt = world.get_ptr[CombatStateComponent](owner_e)
         if a_cs_opt:
             ref acs = a_cs_opt.value()[unsafe_offset=0]
             if acs.is_attacking and not acs.is_staggered and not acs.is_dead:
@@ -431,7 +432,7 @@ def _sys_gameplay_fixed(
         if not hb.active:
             hb.has_prev_world_pos = False
             return
-        var hb_wpos = _world_point_for_entity(world_ptr[unsafe_offset=0], ae, hb.local_offset)
+        var hb_wpos = _world_point_for_entity(world, ae, hb.local_offset)
         var use_swept = hb.has_prev_world_pos and hb.prev_attack_id == hb.attack_id
         var prev_wpos = hb.prev_world_pos if use_swept else hb_wpos
         hb.prev_world_pos = hb_wpos
@@ -439,7 +440,7 @@ def _sys_gameplay_fixed(
         hb.has_prev_world_pos = True
         var use_blade = hb.tip_offset.length_squared() > Float32(1.0e-6)
         var hb_wtip = (
-            _world_point_for_entity(world_ptr[unsafe_offset=0], ae, hb.local_offset + hb.tip_offset)
+            _world_point_for_entity(world, ae, hb.local_offset + hb.tip_offset)
             if use_blade
             else hb_wpos
         )
@@ -449,32 +450,35 @@ def _sys_gameplay_fixed(
             _ActiveHitboxEntry(ae, owner_e, hb_copy^, hb_wpos, prev_wpos, use_swept, hb_wtip, use_blade, attacker_id)
         )
 
-    _ = world.for_each1[HitboxComponent, _collect_hitboxes]()
+    _ = world.for_each1[HitboxComponent](_collect_hitboxes)
 
     if len(active_hitboxes) > 0:
         def _resolve_hurtbox(
             de: Entity,
             hurt_ptr: Pointer[HurtboxComponent, MutAnyOrigin],
-        ) capturing:
+        ) {ref}:
+            var bus_opt = resources.get_ptr_mut[GameplayEventBus]()
+            var audio_opt = resources.get_ptr[AudioServer]()
+            var phys_opt = resources.get_ptr_mut[PhysicsWorld]()
             var hurt_copy = hurt_ptr[unsafe_offset=0].copy()
             if not hurt_copy.enabled:
                 return
             var def_owner_e = _resolve_combat_owner_entity(
-                world_ptr[unsafe_offset=0], de, hurt_copy.owner_entity
+                world, de, hurt_copy.owner_entity
             )
-            var d_cs_opt = world_ptr[unsafe_offset=0].get_ptr_mut[CombatStateComponent](def_owner_e)
+            var d_cs_opt = world.get_ptr_mut[CombatStateComponent](def_owner_e)
             if not d_cs_opt:
                 return
             var d_cs_ptr = d_cs_opt.value()
-            var hurt_wpos = _world_point_for_entity(world_ptr[unsafe_offset=0], de, hurt_copy.local_offset)
-            var def_fwd = _world_forward_for_entity(world_ptr[unsafe_offset=0], def_owner_e)
+            var hurt_wpos = _world_point_for_entity(world, de, hurt_copy.local_offset)
+            var def_fwd = _world_forward_for_entity(world, def_owner_e)
             var defender_id = Int(def_owner_e.to_bits() & UInt64(0x7FFFFFFF))
             for hi in range(len(active_hitboxes)):
                 var ae = active_hitboxes[hi].entity
                 var att_owner_e = active_hitboxes[hi].owner_entity
                 if def_owner_e == att_owner_e or de == ae:
                     continue
-                var a_cs_opt = world_ptr[unsafe_offset=0].get_ptr_mut[CombatStateComponent](att_owner_e)
+                var a_cs_opt = world.get_ptr_mut[CombatStateComponent](att_owner_e)
                 var dummy_attacker = CombatStateComponent()
                 var has_att_state = Bool(a_cs_opt)
                 var res = (
@@ -513,21 +517,21 @@ def _sys_gameplay_fixed(
                 if res[0]:
                     var ev = res[1]
                     if ev.was_parried:
-                        var a_hb_opt = world_ptr[unsafe_offset=0].get_ptr_mut[HitboxComponent](ae)
+                        var a_hb_opt = world.get_ptr_mut[HitboxComponent](ae)
                         if a_hb_opt:
                             a_hb_opt.value()[unsafe_offset=0].active = False
                     if not d_cs_ptr[unsafe_offset=0].is_attacking:
-                        var d_hb_opt = world_ptr[unsafe_offset=0].get_ptr_mut[HitboxComponent](def_owner_e)
+                        var d_hb_opt = world.get_ptr_mut[HitboxComponent](def_owner_e)
                         if d_hb_opt:
                             d_hb_opt.value()[unsafe_offset=0].active = False
                     # Apply knockback velocity to owning defender's CharacterController or RigidBody
-                    var kcc_opt = world_ptr[unsafe_offset=0].get_ptr_mut[CharacterControllerComponent](def_owner_e)
+                    var kcc_opt = world.get_ptr_mut[CharacterControllerComponent](def_owner_e)
                     if kcc_opt:
                         kcc_opt.value()[unsafe_offset=0].controller.velocity = (
                             kcc_opt.value()[unsafe_offset=0].controller.velocity + ev.knockback_vel
                         )
                     else:
-                        var rb_opt = world_ptr[unsafe_offset=0].get_ptr_mut[RigidBodyComponent](def_owner_e)
+                        var rb_opt = world.get_ptr_mut[RigidBodyComponent](def_owner_e)
                         if rb_opt and phys_opt:
                             var bslot = phys_opt.value()[unsafe_offset=0].find_slot_by_id_any(
                                 rb_opt.value()[unsafe_offset=0].body_id
@@ -555,7 +559,7 @@ def _sys_gameplay_fixed(
                         if ev.caused_kill:
                             bus.total_kills += 1
 
-        _ = world.for_each1[HurtboxComponent, _resolve_hurtbox]()
+        _ = world.for_each1[HurtboxComponent](_resolve_hurtbox)
 
     # 3. Tick live DialogueRunnerComponents, advance QuestLogComponents & drain item deltas
     var cat_opt = resources.get_ptr[GameplayCatalogResource]()
@@ -565,21 +569,23 @@ def _sys_gameplay_fixed(
     if cat_opt:
         var cat_ptr = cat_opt.value()
 
+        ref cat_ptr_ref = cat_ptr[unsafe_offset=0]
         def _tick_dialogue(
             de: Entity,
             dr_ptr: Pointer[DialogueRunnerComponent, MutAnyOrigin],
-        ) capturing:
-            ref cat = cat_ptr[unsafe_offset=0]
+        ) {ref}:
+            var bus_opt = resources.get_ptr_mut[GameplayEventBus]()
+            ref cat = cat_ptr_ref
             ref dr = dr_ptr[unsafe_offset=0]
             var gidx = cat.find_dialogue(dr.graph_id)
             if gidx < 0:
                 return
             var target_e = _resolve_dialogue_interlocutor(
-                world_ptr[unsafe_offset=0], de, dr.interlocutor_entity
+                world, de, dr.interlocutor_entity
             )
-            if not world_ptr[unsafe_offset=0].is_alive(target_e):
+            if not world.is_alive(target_e):
                 return
-            var ql_opt = world_ptr[unsafe_offset=0].get_ptr_mut[QuestLogComponent](target_e)
+            var ql_opt = world.get_ptr_mut[QuestLogComponent](target_e)
             if not ql_opt:
                 return
             ref ql = ql_opt.value()[unsafe_offset=0]
@@ -595,7 +601,7 @@ def _sys_gameplay_fixed(
                         bus_opt.value()[unsafe_offset=0].total_dialogue_steps += 1
                 dr.pending_start_node = -1
             if dr.pending_choice_idx >= 0 and dr.runner.active:
-                var inv_opt = world_ptr[unsafe_offset=0].get_ptr[InventoryComponent](target_e)
+                var inv_opt = world.get_ptr[InventoryComponent](target_e)
                 if select_dialogue_choice_with_inventory(
                     dr.runner,
                     cat.dialogues[gidx],
@@ -609,37 +615,41 @@ def _sys_gameplay_fixed(
                         bus_opt.value()[unsafe_offset=0].total_dialogue_steps += 1
                 dr.pending_choice_idx = -1
 
-        _ = world.for_each1[DialogueRunnerComponent, _tick_dialogue]()
+        _ = world.for_each1[DialogueRunnerComponent](_tick_dialogue)
 
     # 3b. Advance all QuestLogComponents against registered QuestDefs via for_each1
     if cat_opt and len(cat_opt.value()[unsafe_offset=0].quests) > 0:
         var cat_ptr_q = cat_opt.value()
 
+        ref cat_ptr_q_ref = cat_ptr_q[unsafe_offset=0]
         def _advance_quests_cb(
             qe: Entity, ql_ptr: Pointer[QuestLogComponent, MutAnyOrigin]
-        ) capturing:
+        ) {ref}:
+            var bus_opt = resources.get_ptr_mut[GameplayEventBus]()
             _ = qe
-            var done = ql_ptr[unsafe_offset=0].advance_quests(cat_ptr_q[unsafe_offset=0].quests)
+            var done = ql_ptr[unsafe_offset=0].advance_quests(cat_ptr_q_ref.quests)
             if bus_opt and len(done) > 0:
                 bus_opt.value()[unsafe_offset=0].total_quests_completed += len(done)
 
-        _ = world.for_each1[QuestLogComponent, _advance_quests_cb]()
+        _ = world.for_each1[QuestLogComponent](_advance_quests_cb)
 
     # 3c. Drain QuestLogComponent.pending_item_deltas into sibling InventoryComponent via for_each2
     if cat_opt:
         var cat_ptr_i = cat_opt.value()
 
+        ref cat_ptr_i_ref = cat_ptr_i[unsafe_offset=0]
         def _drain_item_deltas_cb(
             qe: Entity,
             ql_ptr: Pointer[QuestLogComponent, MutAnyOrigin],
             inv_ptr: Pointer[InventoryComponent, MutAnyOrigin],
-        ) capturing:
+        ) {ref}:
+            var bus_opt = resources.get_ptr_mut[GameplayEventBus]()
             _ = qe
             ref ql = ql_ptr[unsafe_offset=0]
             ref inv = inv_ptr[unsafe_offset=0]
             if len(ql.pending_item_deltas) == 0:
                 return
-            ref catalog = cat_ptr_i[unsafe_offset=0].items
+            ref catalog = cat_ptr_i_ref.items
             for di in range(len(ql.pending_item_deltas)):
                 var pd = ql.pending_item_deltas[di]
                 if pd.delta_qty > 0:
@@ -650,7 +660,7 @@ def _sys_gameplay_fixed(
                     bus_opt.value()[unsafe_offset=0].total_item_deltas_applied += 1
             ql.pending_item_deltas.clear()
 
-        _ = world.for_each2[QuestLogComponent, InventoryComponent, _drain_item_deltas_cb]()
+        _ = world.for_each2[QuestLogComponent, InventoryComponent](_drain_item_deltas_cb)
 
     if bus_opt:
         bus_opt.value()[unsafe_offset=0].fixed_ticks_stepped += 1

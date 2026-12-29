@@ -259,9 +259,11 @@ def _hud_fmt_f32(v: Float32) -> String:
     var frac = scaled % 1000
     var fs = String(frac)
     if frac < 10:
-        fs = "00" + fs
+        var updated_fs = "00" + fs
+        fs = updated_fs^
     elif frac < 100:
-        fs = "0" + fs
+        var updated_fs = "0" + fs
+        fs = updated_fs^
     return ("-" if neg else "") + String(whole) + "." + fs
 
 

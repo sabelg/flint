@@ -56,7 +56,7 @@ resolve_mojo_env() {
         return 0
     fi
 
-    echo "[tweak_copilot_e2e] ERROR: Mojo 1.2 compiler not found." >&2
+    echo "[tweak_copilot_e2e] ERROR: Mojo 1.3 compiler not found." >&2
     return 1
 }
 

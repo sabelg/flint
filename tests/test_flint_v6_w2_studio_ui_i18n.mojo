@@ -1201,9 +1201,9 @@ def test_pillar5_concurrent_authenticated_agent_theatre() raises:
     assert_equal(bus_sess.domain_mask, AGENT_DOMAIN_LIGHTING)
 
     var badge = director_concurrency_badge(g)
-    assert_true(badge.find("Active:3") >= 0)
-    assert_true(badge.find("lighting") >= 0)
-    assert_true(badge.find("HMAC:") >= 0)
+    assert_true(badge.find("Active:3").or_else(-1) >= 0)
+    assert_true(badge.find("lighting").or_else(-1) >= 0)
+    assert_true(badge.find("HMAC:").or_else(-1) >= 0)
     var dl = UiDrawList()
     var added = draw_authenticated_theatre_strip(dl, 0, SdfFont(), StudioTheme(), g, 0.0, 0.0, 420.0)
     assert_true(added >= 1)
@@ -1243,7 +1243,7 @@ def test_pillar6_wave2a_authoring_cutover() raises:
 
     # .flseq v3 JSON roundtrip preserves curve track Bezier tangents
     var flseq_v3 = tl.to_flseq_json()
-    assert_true(flseq_v3.find('"version":3') >= 0 and flseq_v3.find('"curve_tracks"') >= 0)
+    assert_true(flseq_v3.find('"version":3').or_else(-1) >= 0 and flseq_v3.find('"curve_tracks"').or_else(-1) >= 0)
     var tl_reloaded = TimelinePanelState()
     assert_true(tl_reloaded.load_flseq_json(flseq_v3))
     assert_true(len(tl_reloaded.curve_tracks) >= 1)
@@ -1280,8 +1280,8 @@ def test_pillar6_wave2a_authoring_cutover() raises:
     gi.load_behavior_tree(bt, bt_exec, bt_bb, "Guard")
     assert_equal(gi.mode, GRAPH_MODE_BEHAVIOR_TREE)
     var ej = gi.eject_to_mojo()
-    assert_true(ej[1].find("var b = BehaviorTree()") >= 0 and ej[1].find("b.end_composite()") >= 0, "BT eject must emit real BehaviorTree code: " + ej[1])
-    assert_true(ej[1].find("TODO") < 0, "BT eject must not emit TODO stubs")
+    assert_true(ej[1].find("var b = BehaviorTree()").or_else(-1) >= 0 and ej[1].find("b.end_composite()").or_else(-1) >= 0, "BT eject must emit real BehaviorTree code: " + ej[1])
+    assert_true(ej[1].find("TODO").or_else(-1) < 0, "BT eject must not emit TODO stubs")
     var ui_gi = UiContext()
     ui_gi.begin_frame(InputState(), Float32(800.0), Float32(600.0))
     ui_gi.mouse_x = Float32(200.0)
@@ -1484,7 +1484,7 @@ def test_pillar7_pod4_platform_ui_text_input() raises:
     assert_true(a11y.set_focus(11))
     var fn_opt = a11y.focused_node()
     assert_true(Bool(fn_opt))
-    assert_true(fn_opt.value().announcement_text().find("VSync, checkbox, checked") >= 0)
+    assert_true(fn_opt.value().announcement_text().find("VSync, checkbox, checked").or_else(-1) >= 0)
     assert_equal(a11y.hit_test(Float32(25.0), Float32(80.0)), UInt64(11))
     assert_equal(len(a11y.children_of(10)), 1)
     assert_true(a11y.remove_node(11))
@@ -1733,7 +1733,7 @@ def test_pillar7_pod4_platform_ui_text_input() raises:
     assert_true(imap.rebind_mouse_button("game", "light", 2))
     assert_true(imap.rebind_pad_axis("game", "throttle", PAD_AXIS_RT, Float32(1.0), AxisCurve()))
     assert_true(imap.rebind_pad_stick("game", "aim", 1, AxisCurve()))
-    assert_true(imap.prompt_glyph_for("save_super").label.find("Super+") >= 0)
+    assert_true(imap.prompt_glyph_for("save_super").label.find("Super+").or_else(-1) >= 0)
 
     var chord_btns = List[Int]()
     chord_btns.append(PAD_LB)
@@ -1807,7 +1807,7 @@ def test_pillar7_pod4_platform_ui_text_input() raises:
     var evil_req = FileDialogRequest("Save", "-weird-dir", "bob's\\plan.flint", flt.copy(), False)
     var evil_portal = build_xdg_portal_filechooser_argv(FILE_DIALOG_SAVE, evil_req)
     var opts_str = evil_portal[len(evil_portal) - 1]
-    assert_true(opts_str.find("bob\\'s\\\\plan.flint") >= 0, "GVariant default_name must escape quotes and backslashes: " + opts_str)
+    assert_true(opts_str.find("bob\\'s\\\\plan.flint").or_else(-1) >= 0, "GVariant default_name must escape quotes and backslashes: " + opts_str)
     var kd_argv = build_kdialog_argv(FILE_DIALOG_SAVE, evil_req)
     var dashdash_idx = -1
     for ki in range(len(kd_argv)):
@@ -2171,7 +2171,7 @@ def test_pillar8_round7_mobile_emoji_a11y_ime_dualsense() raises:
     var sq_a11y = SpeechQueueResource(prefer_atspi2=False, allow_atspi2=False)
     assert_true(narrate_ui_focus(sq_a11y, a_ui) > 0)
     assert_equal(sq_a11y.a11y_tree.node_count(), 6, "SpeechQueueResource must sync embedded UiContext.a11y_tree")
-    assert_true(sq_a11y.last_focus_label.find("VSync, checkbox, checked") >= 0)
+    assert_true(sq_a11y.last_focus_label.find("VSync, checkbox, checked").or_else(-1) >= 0)
     # Next frame clears and rebuilds cleanly
     a_ui.begin_frame(a_in, Float32(800.0), Float32(600.0))
     _ = a_ui.button("only_btn", "Only", Float32(100.0), Float32(28.0))
@@ -2265,21 +2265,21 @@ def test_pillar8_round7_mobile_emoji_a11y_ime_dualsense() raises:
 
     # 5. Native Mobile Host Scaffolds (`templates/mobile/{android,ios}/*`)
     var kt = String(unsafe_from_utf8=read_bytes("templates/mobile/android/FlintActivity.kt"))
-    assert_true(kt.find("NativeActivity") >= 0)
-    assert_true(kt.find("WindowInsetsCompat") >= 0)
-    assert_true(kt.find("flint_android_on_window_insets_ime") >= 0)
-    assert_true(kt.find("flint_android_on_audio_focus_change") >= 0)
-    assert_true(kt.find("flint_android_on_ime_text_commit") >= 0)
-    assert_true(kt.find("flint_android_on_ime_delete_backward") >= 0)
+    assert_true(kt.find("NativeActivity").or_else(-1) >= 0)
+    assert_true(kt.find("WindowInsetsCompat").or_else(-1) >= 0)
+    assert_true(kt.find("flint_android_on_window_insets_ime").or_else(-1) >= 0)
+    assert_true(kt.find("flint_android_on_audio_focus_change").or_else(-1) >= 0)
+    assert_true(kt.find("flint_android_on_ime_text_commit").or_else(-1) >= 0)
+    assert_true(kt.find("flint_android_on_ime_delete_backward").or_else(-1) >= 0)
     var manifest = String(unsafe_from_utf8=read_bytes("templates/mobile/android/AndroidManifest.xml"))
-    assert_true(manifest.find("FlintActivity") >= 0 and manifest.find("android.hardware.vulkan") >= 0)
+    assert_true(manifest.find("FlintActivity").or_else(-1) >= 0 and manifest.find("android.hardware.vulkan").or_else(-1) >= 0)
     var gradle = String(unsafe_from_utf8=read_bytes("templates/mobile/android/build.gradle.kts"))
-    assert_true(gradle.find("com.android.application") >= 0 and gradle.find("arm64-v8a") >= 0)
+    assert_true(gradle.find("com.android.application").or_else(-1) >= 0 and gradle.find("arm64-v8a").or_else(-1) >= 0)
     var swift = String(unsafe_from_utf8=read_bytes("templates/mobile/ios/FlintViewController.swift"))
-    assert_true(swift.find("CAMetalLayer") >= 0 and swift.find("UIKeyInput") >= 0 and swift.find("UITextInput") >= 0)
-    assert_true(swift.find("AVAudioSession.interruptionNotification") >= 0 and swift.find("UIWindowScene") >= 0)
+    assert_true(swift.find("CAMetalLayer").or_else(-1) >= 0 and swift.find("UIKeyInput").or_else(-1) >= 0 and swift.find("UITextInput").or_else(-1) >= 0)
+    assert_true(swift.find("AVAudioSession.interruptionNotification").or_else(-1) >= 0 and swift.find("UIWindowScene").or_else(-1) >= 0)
     var plist = String(unsafe_from_utf8=read_bytes("templates/mobile/ios/Info.plist"))
-    assert_true(plist.find("UIApplicationSceneManifest") >= 0 and plist.find("CADisableMinimumFrameDurationOnPhone") >= 0)
+    assert_true(plist.find("UIApplicationSceneManifest").or_else(-1) >= 0 and plist.find("CADisableMinimumFrameDurationOnPhone").or_else(-1) >= 0)
 
     print("[PASS] Pillar 8: Round 7 Mobile Scaffolds, COLR/CPAL Emoji RGBA, Auto-A11yTree, macOS IME & DualSense")
 
@@ -2288,7 +2288,7 @@ def _mock_jni_get_array_length(env: UInt64, arr: UInt64) abi("C") -> Int32:
     _ = env
     if arr == 0:
         return Int32(0)
-    return Pointer[Int32, origin=ImmutAnyOrigin](unsafe_from_address=Int(arr))[unsafe_offset=0]
+    return Pointer[Int32, origin=ImmAnyOrigin](unsafe_from_address=Int(arr))[unsafe_offset=0]
 
 
 def _mock_jni_get_byte_array_region(
@@ -2297,7 +2297,7 @@ def _mock_jni_get_byte_array_region(
     _ = env
     if arr == 0 or dst_addr == 0 or length <= Int32(0):
         return
-    var src = Pointer[UInt8, origin=ImmutAnyOrigin](unsafe_from_address=Int(arr) + 4 + Int(start))
+    var src = Pointer[UInt8, origin=ImmAnyOrigin](unsafe_from_address=Int(arr) + 4 + Int(start))
     var dst = Pointer[UInt8, origin=MutAnyOrigin](unsafe_from_address=dst_addr)
     for i in range(Int(length)):
         dst[unsafe_offset=i] = src[unsafe_offset=i]
@@ -2379,10 +2379,10 @@ def _build_synthetic_colr_fg_emoji_ttf() -> List[UInt8]:
 def test_pillar9_round10_stream4_hardening() raises:
     # 1. Android AGP 8.7 Manifest + Audio Focus + Real JNI ABI wrappers
     var manifest = String(unsafe_from_utf8=read_bytes("templates/mobile/android/AndroidManifest.xml"))
-    assert_true(manifest.find("package=") < 0, "AGP 8.7+ AndroidManifest.xml must not declare package=")
+    assert_true(manifest.find("package=").or_else(-1) < 0, "AGP 8.7+ AndroidManifest.xml must not declare package=")
     var kt = String(unsafe_from_utf8=read_bytes("templates/mobile/android/FlintActivity.kt"))
-    assert_true(kt.find("AUDIOFOCUS_LOSS") >= 0 and kt.find("hasAudioFocus = false") >= 0)
-    assert_true(kt.find("audioFocusRequest == null && !hasAudioFocus") >= 0)
+    assert_true(kt.find("AUDIOFOCUS_LOSS").or_else(-1) >= 0 and kt.find("hasAudioFocus = false").or_else(-1) >= 0)
+    assert_true(kt.find("audioFocusRequest == null && !hasAudioFocus").or_else(-1) >= 0)
 
     android_bridge_reset()
     Java_com_flint_engine_FlintActivity_flint_1android_1on_1window_1insets_1ime(UInt64(0), UInt64(0), Int32(320), Int32(1))
@@ -2419,14 +2419,14 @@ def test_pillar9_round10_stream4_hardening() raises:
 
     # 2. iOS flint_ios_main / flint_ios_tick / C-ABI hooks + WeakDisplayLinkProxy + UILaunchScreen
     var plist = String(unsafe_from_utf8=read_bytes("templates/mobile/ios/Info.plist"))
-    assert_true(plist.find("<key>UILaunchScreen</key>") >= 0, "iOS Info.plist must include UILaunchScreen")
+    assert_true(plist.find("<key>UILaunchScreen</key>").or_else(-1) >= 0, "iOS Info.plist must include UILaunchScreen")
     var swift = String(unsafe_from_utf8=read_bytes("templates/mobile/ios/FlintViewController.swift"))
-    assert_true(swift.find("WeakDisplayLinkProxy") >= 0, "CADisplayLink must use WeakDisplayLinkProxy to avoid retain cycle")
-    assert_true(swift.find("flint_ios_tick") >= 0 and swift.find("flint_ios_on_drawable_resize") >= 0)
-    assert_true(swift.find("flint_ios_on_ime_text_commit") >= 0 and swift.find("flint_ios_on_ime_delete_backward") >= 0)
-    assert_true(swift.find("flint_ios_on_keyboard_height") >= 0 and swift.find("flint_ios_on_audio_interruption") >= 0)
-    assert_true(swift.find(".shouldResume") >= 0 and swift.find("viewDidDisappear") >= 0)
-    assert_true(swift.find("inputDelegate?.textWillChange") >= 0 and swift.find("inputDelegate?.selectionDidChange") >= 0)
+    assert_true(swift.find("WeakDisplayLinkProxy").or_else(-1) >= 0, "CADisplayLink must use WeakDisplayLinkProxy to avoid retain cycle")
+    assert_true(swift.find("flint_ios_tick").or_else(-1) >= 0 and swift.find("flint_ios_on_drawable_resize").or_else(-1) >= 0)
+    assert_true(swift.find("flint_ios_on_ime_text_commit").or_else(-1) >= 0 and swift.find("flint_ios_on_ime_delete_backward").or_else(-1) >= 0)
+    assert_true(swift.find("flint_ios_on_keyboard_height").or_else(-1) >= 0 and swift.find("flint_ios_on_audio_interruption").or_else(-1) >= 0)
+    assert_true(swift.find(".shouldResume").or_else(-1) >= 0 and swift.find("viewDidDisappear").or_else(-1) >= 0)
+    assert_true(swift.find("inputDelegate?.textWillChange").or_else(-1) >= 0 and swift.find("inputDelegate?.selectionDidChange").or_else(-1) >= 0)
 
     ios_bridge_reset()
     flint_ios_main(UInt64(0x12345678))
