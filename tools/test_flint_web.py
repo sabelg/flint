@@ -228,6 +228,50 @@ def grow(x: Float64) abi("C") -> Float64:
         flint_web.build(project, self.dir / "out", mojo=shutil.which("mojo"))
         self.assertNotIn(b"\x03fma", (self.dir / "out/app.wasm").read_bytes())
 
+    def test_scaffolds_starter_and_compute_templates(self):
+        starter_dir = self.dir / "my_starter"
+        with contextlib.redirect_stdout(io.StringIO()):
+            flint_web.scaffold(starter_dir, "starter")
+        self.assertTrue((starter_dir / "app.mojo").is_file())
+        self.assertTrue((starter_dir / "shaders/points.mojo").is_file())
+        self.assertTrue((starter_dir / "index.html").is_file())
+        with self.assertRaisesRegex(flint_web.BuildError, "not empty"):
+            flint_web.scaffold(starter_dir, "starter")
+        compute_dir = self.dir / "my_compute"
+        with contextlib.redirect_stdout(io.StringIO()):
+            flint_web.scaffold(compute_dir, "compute")
+        self.assertEqual([e[0] for e in flint_web.find_exports((compute_dir / "app.mojo").read_text())],
+                         ["field_init", "field_energy"])
+        with self.assertRaisesRegex(flint_web.BuildError, "unknown template"):
+            flint_web.scaffold(self.dir / "bad_tpl", "nonexistent")
+
+    @unittest.skipUnless(_wasm_tools(), "needs Mojo and the WASM tools")
+    def test_check_manifest_and_compute_template_end_to_end(self):
+        mojo = shutil.which("mojo")
+        compute_dir = self.dir / "wave_app"
+        with contextlib.redirect_stdout(io.StringIO()):
+            flint_web.scaffold(compute_dir, "compute")
+            rep = flint_web.check(compute_dir, mojo=mojo, level=3)
+        self.assertTrue(rep["ok"])
+        self.assertEqual([e["name"] for e in rep["exports"]], ["field_init", "field_energy"])
+        self.assertIn("field", rep["shaders"])
+        self.assertEqual(rep["shaders"]["field"]["entries"], {"compute": "step_field"})
+        self.assertGreater(rep["shaders"]["field"]["wgsl_bytes"], 100)
+
+        out = self.dir / "wave_dist"
+        with contextlib.redirect_stdout(io.StringIO()):
+            cmd = flint_web.deploy(compute_dir, out, mojo=mojo, site="flint-test-site", prod=True,
+                                   dry_run=True, manifest=True)
+        self.assertEqual(cmd, ["netlify", "deploy", f"--dir={out.resolve()}", "--prod", "--site=flint-test-site"])
+        manifest = json.loads((out / "flint_manifest.json").read_text(encoding="utf-8"))
+        self.assertIn("app.wasm", manifest["files"])
+        self.assertEqual(len(manifest["files"]["app.wasm"]["sha256"]), 64)
+        self.assertIn("field", manifest["shaders"])
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            _, _, energy_call = flint_web.run(compute_dir, ["c = f32(256)", "field_init(c, 64)", "field_energy(c, 64)"], mojo=mojo)
+        self.assertAlmostEqual(energy_call["result"], 3.92, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

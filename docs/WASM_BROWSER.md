@@ -21,8 +21,11 @@ Open `http://localhost:8000`. Omit `--simd128` for a scalar build. HTTPS or loca
 ## Build a web project with one command
 
 ```bash
-flint web build examples/flint_web_starter   # writes examples/flint_web_starter/dist
+flint web new my_app --template compute      # scaffolds app.mojo, shaders/*.mojo & index.html (starter|compute)
+flint web check examples/flint_web_starter   # static preflight: WASM exports, WGSL reserved words, unknown calls & ALU stats
+flint web build examples/flint_web_starter   # writes examples/flint_web_starter/dist (--manifest --spirv optional)
 flint web dev examples/flint_web_starter     # serves it on localhost:8000 and rebuilds after changes
+flint web deploy examples/flint_web_starter --site my-site --prod  # builds & deploys dist/ to Netlify (--dry-run supported)
 ```
 
 A project is a folder with `app.mojo` for calculations, `shaders/*.mojo` for graphics, and the page itself. Either Mojo part may be left out. The output folder works on any static web host:

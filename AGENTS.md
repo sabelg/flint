@@ -59,7 +59,7 @@ flint cad-agent <demo|fit-test|e1-e4|tools|all>                     # CADIO-pari
 flint anim <demo|presets|agent|all>                                 # Neko-Animator auto-rig, 2-bone IK, timeline pins, GLB & MCP
 flint threert [scene|all] [--merged] [--verify-vulkan]              # ThreeRT Scene-Packet Bridge, CIELAB dE76 & Hybrid RT Vulkan bench
 flint wgsl [preset|--opt N|--check-spirv|--verify-vulkan]           # Pure-Mojo 1.3 -> WGSL + SPIR-V 1.5 compiler & GB10 verifier
-flint web <build|dev|run> <project> [--out DIR] [--port N]          # Pure-Mojo web app to WASM + WGSL shaders + JS bridge
+flint web <build|dev|run|new|check|deploy> <project> [options]      # Scaffold, check, JIT-run, build (WASM+WGSL+SPIR-V) & deploy Mojo web apps
 flint dxf <inspect|export|diff|extrude|viewer>                      # ASCII DXF inspect/diff, B-Rep extrude & CAD HTML viewer
 flint rig <spec|eval|inertia|contact-sheet>                         # Rig-Pipe DSL, SDLS/FABRIK IK, inertia & 8-frame sheet
 flint game <list|verify|arena>                                      # Dual Human/RL `AgentEnv` verifier & AI Practice Arena

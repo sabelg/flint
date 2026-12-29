@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import functools
+import hashlib
 import http.server
 import json
 import os
@@ -59,6 +60,104 @@ _WGSL_RESERVED = frozenset("""
 """.split())
 _WGSL_CALL_FAMILIES = re.compile(r"(mat[234]x[234][fh]?|texture[A-Z]\w*|atomic[A-Z]\w*|subgroup[A-Z]\w*)$")
 _OUTPUTS = ("app.wasm", "flint_app.js")
+_TEMPLATES = ("starter", "compute")
+
+_COMPUTE_APP_MOJO = '''"""Initializes and inspects a 1D wave field for the `compute` template."""
+
+from std.math import sin
+
+
+@export("field_init")
+def field_init(cells: Pointer[Float32, MutAnyOrigin], count: Int32) abi("C"):
+    for i in range(Int(count)):
+        var t = Float32(i) / Float32(count)
+        cells[unsafe_offset=i * 4] = t * 2.0 - 1.0
+        cells[unsafe_offset=i * 4 + 1] = 0.35 * sin(t * 6.2831853)
+        cells[unsafe_offset=i * 4 + 2] = 0.0
+        cells[unsafe_offset=i * 4 + 3] = 1.0
+
+
+@export("field_energy")
+def field_energy(cells: Pointer[Float32, MutAnyOrigin], count: Int32) abi("C") -> Float32:
+    var total = Float32(0.0)
+    for i in range(Int(count)):
+        var y = cells[unsafe_offset=i * 4 + 1]
+        total += y * y
+    return total
+'''
+
+_COMPUTE_SHADER_MOJO = '''struct SimParams:
+    dt: Float32
+    time: Float32
+    count: UInt32
+    damping: Float32
+
+@uniform(0, 0)
+var sim: SimParams
+
+@storage(0, 1, read_write)
+var cells: Array[Vec4]
+
+@compute(64)
+def step_field(gid: UVec3 @builtin(global_invocation_id)):
+    var idx = gid.x
+    if idx < sim.count:
+        var c = cells[idx]
+        var phase = c.x * 3.1415926 + sim.time * 2.5
+        var wave = sin(phase) * 0.45 * sim.damping
+        cells[idx] = Vec4(c.x, wave, c.z + sim.dt, c.w)
+'''
+
+_COMPUTE_INDEX_HTML = '''<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Flint Web Compute Starter</title>
+  <link rel="icon" href="data:," />
+  <style>
+    body { margin: 0; background: #0d1017; color: #e2e8f0; font: 14px/1.5 ui-monospace, monospace; padding: 24px; }
+    pre { background: #151924; padding: 16px; border-radius: 10px; border: 1px solid #263044; }
+  </style>
+</head>
+<body>
+  <h2>Flint Web Compute Starter (Pure Mojo -> WASM + WebGPU WGSL)</h2>
+  <pre id="out">Loading app.wasm and WebGPU compute pipeline...</pre>
+  <script type="module">
+    import { load, shaders, createComputePipeline, createUniformBuffer, writeUniforms, createBindGroup } from "./flint_app.js";
+    const out = document.getElementById("out");
+    const app = await load();
+    const count = 256;
+    const ptr = app.alloc(count * 16);
+    app.field_init(ptr, count);
+    const energy = app.field_energy(ptr, count);
+    let gpuNote = "WebGPU unavailable in this browser";
+    if (navigator.gpu) {
+      const adapter = await navigator.gpu.requestAdapter();
+      const device = adapter && await adapter.requestDevice();
+      if (device) {
+        const pipeline = await createComputePipeline(device, shaders.field);
+        const ubuf = createUniformBuffer(device, shaders.field, "sim");
+        writeUniforms(device, ubuf, shaders.field, "sim", { dt: 0.016, time: 0.5, count, damping: 0.98 });
+        const sbuf = device.createBuffer({ size: count * 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+        device.queue.writeBuffer(sbuf, 0, app.f32(ptr, count * 4));
+        const bg = createBindGroup(device, pipeline, shaders.field, { sim: ubuf, cells: sbuf });
+        const enc = device.createCommandEncoder();
+        const pass = enc.beginComputePass();
+        pass.setPipeline(pipeline);
+        pass.setBindGroup(0, bg);
+        pass.dispatchWorkgroups(Math.ceil(count / 64));
+        pass.end();
+        device.queue.submit([enc.finish()]);
+        gpuNote = "WebGPU compute pipeline dispatched (" + count + " cells)";
+      }
+    }
+    app.free(ptr);
+    out.textContent = "WASM field_energy(" + count + ") = " + energy.toFixed(6) + "\\n" + gpuNote;
+  </script>
+</body>
+</html>
+'''
 
 
 class BuildError(Exception):
@@ -111,7 +210,7 @@ def _line_of(source: str, pattern: str) -> str:
     return ""
 
 
-def compile_shader(tool: Path, path: Path, level: int, env: dict | None = None) -> dict:
+def _compile_shader_detailed(tool: Path, path: Path, level: int, env: dict | None = None) -> tuple[dict, dict]:
     run = subprocess.run([str(tool), str(path), str(level)], env=env, capture_output=True, text=True, check=False)
     if run.returncode != 0:
         raise BuildError(f"{path}: the shader compiler stopped: {run.stderr.strip()[-400:]}")
@@ -134,7 +233,19 @@ def compile_shader(tool: Path, path: Path, level: int, env: dict | None = None) 
         for b in report["layout"]["bindings"] if b["space"] == "uniform"
     }
     bindings = {b["name"]: [b["group"], b["binding"]] for b in report["layout"]["bindings"]}
-    return {"wgsl": report["wgsl"], "entries": entries, "bindings": bindings, "uniforms": uniforms}
+    compiled = {"wgsl": report["wgsl"], "entries": entries, "bindings": bindings, "uniforms": uniforms}
+    meta = {
+        "wgsl_bytes": len(report["wgsl"].encode("utf-8")),
+        "alu_unopt": report.get("aluUnopt", 0),
+        "alu_opt": report.get("aluOpt", 0),
+        "warnings": report.get("warnings", []),
+        "stats": report.get("stats", {}),
+    }
+    return compiled, meta
+
+
+def compile_shader(tool: Path, path: Path, level: int, env: dict | None = None) -> dict:
+    return _compile_shader_detailed(tool, path, level, env)[0]
 
 
 def find_exports(source: str) -> list[tuple[str, str, str]]:
@@ -166,7 +277,93 @@ def _copy_page(project: Path, out: Path) -> None:
         shutil.copy2(path, target)
 
 
-def build(project: Path, out: Path, *, mojo: str, env: dict | None = None, level: int = 3) -> None:
+def _cad_v6_tool(mojo: str, env: dict | None) -> Path:
+    return _native_tool(mojo, env, "cad_v6_tool.mojo", "flint-cad-v6", ["render", "procedural", "anim"],
+                        "--fp-mode", "contract=off")
+
+
+def _emit_spirv(cad_tool: Path, shader_path: Path, spv_out: Path, level: int, env: dict | None = None) -> dict:
+    spv_out.parent.mkdir(parents=True, exist_ok=True)
+    run = subprocess.run(
+        [str(cad_tool), "mojo-wgsl", str(shader_path), "--opt", str(level), "--check-spirv", "--emit-spirv", str(spv_out)],
+        env=env, capture_output=True, text=True, check=False,
+    )
+    if run.returncode != 0:
+        raise BuildError(f"{shader_path}: SPIR-V emission failed: {(run.stdout or run.stderr).strip()[-400:]}")
+    info = json.loads(run.stdout.strip().splitlines()[-1])
+    if not info.get("ok") or not info.get("spirv_valid"):
+        raise BuildError(f"{shader_path}: SPIR-V validation failed")
+    return {"path": spv_out.name, "bytes": spv_out.stat().st_size, "words": info.get("spirv_words", 0)}
+
+
+def _sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def scaffold(project: Path, template: str = "starter", *, force: bool = False) -> Path:
+    """Scaffolds a ready-to-build Pure-Mojo `flint web` project (`starter` or `compute`)."""
+    if template not in _TEMPLATES:
+        raise BuildError(f"unknown template {template!r} (choose from: {', '.join(_TEMPLATES)})")
+    project = project.resolve()
+    if project.exists() and any(project.iterdir()) and not force:
+        raise BuildError(f"{project} already exists and is not empty (pass --force to overwrite)")
+    (project / "shaders").mkdir(parents=True, exist_ok=True)
+    if template == "starter":
+        src = ROOT / "examples" / "flint_web_starter"
+        for rel in ("app.mojo", "index.html", "shaders/points.mojo"):
+            shutil.copy2(src / rel, project / rel)
+    else:
+        (project / "app.mojo").write_text(_COMPUTE_APP_MOJO, encoding="utf-8")
+        (project / "shaders" / "field.mojo").write_text(_COMPUTE_SHADER_MOJO, encoding="utf-8")
+        (project / "index.html").write_text(_COMPUTE_INDEX_HTML, encoding="utf-8")
+    print(f"[flint web] Created {template} project in {project}")
+    return project
+
+
+def check(project: Path, *, mojo: str, env: dict | None = None, level: int = 3) -> dict:
+    """Validates app.mojo exports and every shaders/*.mojo file without writing build outputs."""
+    project = project.resolve()
+    if not project.is_dir():
+        raise BuildError(f"{project} is not a folder")
+    app = project / "app.mojo"
+    shader_files = sorted((project / "shaders").glob("*.mojo"))
+    if not app.is_file() and not shader_files:
+        raise BuildError(f"{project} has neither app.mojo nor shaders/*.mojo")
+    exports = []
+    if app.is_file():
+        exports = find_exports(app.read_text(encoding="utf-8"))
+        if not exports:
+            raise BuildError(f'{app}: no function has @export("name") and abi("C")')
+    shader_reports = {}
+    if shader_files:
+        tool = _report_tool(mojo, env)
+        for path in shader_files:
+            compiled, meta = _compile_shader_detailed(tool, path, level, env)
+            shader_reports[path.stem] = {
+                "entries": compiled["entries"],
+                "bindings": compiled["bindings"],
+                "uniform_bytes": {k: v["size"] for k, v in compiled["uniforms"].items()},
+                **meta,
+            }
+    return {
+        "ok": True,
+        "project": str(project),
+        "opt_level": level,
+        "exports": [{"name": n, "params": p, "returns": r} for n, p, r in exports],
+        "shaders": shader_reports,
+    }
+
+
+def build(
+    project: Path,
+    out: Path,
+    *,
+    mojo: str,
+    env: dict | None = None,
+    level: int = 3,
+    manifest: bool = False,
+    spirv: bool = False,
+) -> dict:
     project, out = project.resolve(), out.resolve()
     if not project.is_dir():
         raise BuildError(f"{project} is not a folder")
@@ -178,9 +375,13 @@ def build(project: Path, out: Path, *, mojo: str, env: dict | None = None, level
         raise BuildError(f"{project} has neither app.mojo nor shaders/*.mojo")
 
     shaders = {}
+    shader_meta = {}
     if shader_files:
         tool = _report_tool(mojo, env)
-        shaders = {path.stem: compile_shader(tool, path, level, env) for path in shader_files}
+        for path in shader_files:
+            compiled, meta = _compile_shader_detailed(tool, path, level, env)
+            shaders[path.stem] = compiled
+            shader_meta[path.stem] = meta
     out.mkdir(parents=True, exist_ok=True)
     exports = []
     if app.is_file():
@@ -193,8 +394,73 @@ def build(project: Path, out: Path, *, mojo: str, env: dict | None = None, level
             os.replace(wasm, out / "app.wasm")
     (out / "flint_app.js").write_text(connecting_code(exports, shaders, app.is_file()), encoding="utf-8")
     _copy_page(project, out)
+
+    spirv_outputs = {}
+    if spirv and shader_files:
+        cad_tool = _cad_v6_tool(mojo, env)
+        for path in shader_files:
+            spirv_outputs[path.stem] = _emit_spirv(cad_tool, path, out / "shaders" / f"{path.stem}.spv", level, env)
+
+    manifest_data = {
+        "project": project.name,
+        "opt_level": level,
+        "exports": [{"name": n, "params": p, "returns": r} for n, p, r in exports],
+        "shaders": {
+            name: {
+                "entries": shaders[name]["entries"],
+                "bindings": shaders[name]["bindings"],
+                "uniform_bytes": {k: v["size"] for k, v in shaders[name]["uniforms"].items()},
+                **shader_meta[name],
+                **({"spirv": spirv_outputs[name]} if name in spirv_outputs else {}),
+            }
+            for name in shaders
+        },
+        "files": {
+            str(p.relative_to(out)): {"bytes": p.stat().st_size, "sha256": _sha256_file(p)}
+            for p in sorted(out.rglob("*")) if p.is_file() and p.name != "flint_manifest.json"
+        },
+    }
+    if manifest:
+        (out / "flint_manifest.json").write_text(json.dumps(manifest_data, indent=2) + "\n", encoding="utf-8")
+
     size = sum(p.stat().st_size for p in out.rglob("*") if p.is_file())
-    print(f"[flint web] {out}: {len(exports)} WASM function(s), {len(shaders)} shader(s), {size / 1024:.0f} KiB")
+    extras = []
+    if spirv_outputs:
+        extras.append(f"{len(spirv_outputs)} SPIR-V")
+    if manifest:
+        extras.append("manifest")
+    suffix = f" ({', '.join(extras)})" if extras else ""
+    print(f"[flint web] {out}: {len(exports)} WASM function(s), {len(shaders)} shader(s){suffix}, {size / 1024:.0f} KiB")
+    return manifest_data
+
+
+def deploy(
+    project: Path,
+    out: Path,
+    *,
+    mojo: str,
+    env: dict | None = None,
+    level: int = 3,
+    site: str | None = None,
+    prod: bool = False,
+    dry_run: bool = False,
+    manifest: bool = False,
+    spirv: bool = False,
+) -> list[str]:
+    """Builds `<project>` into `<out>` and deploys it to Netlify (`--dry-run` prints the deploy command)."""
+    build(project, out, mojo=mojo, env=env, level=level, manifest=manifest, spirv=spirv)
+    cmd = ["netlify", "deploy", f"--dir={out.resolve()}"]
+    if prod:
+        cmd.append("--prod")
+    if site:
+        cmd.append(f"--site={site}")
+    if dry_run:
+        print("[flint web] dry-run:", " ".join(cmd))
+        return cmd
+    if not shutil.which("netlify"):
+        raise BuildError("netlify CLI was not found on PATH (install netlify-cli or run with --dry-run)")
+    subprocess.run(cmd, env=env, check=True)
+    return cmd
 
 
 _SIZES = {"f32": 4, "i32": 4, "u32": 4, "u8": 1}
@@ -304,28 +570,53 @@ def dev(project: Path, out: Path, port: int, **options) -> None:
 
 
 def main(argv=None, *, mojo: str | None = None, env: dict | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="flint web", description="Build a Mojo web project: WASM, WGSL and connecting code.")
-    parser.add_argument("action", choices=("build", "dev", "run"),
-                        help="build once, serve and rebuild after changes, or run functions of app.mojo without a browser")
-    parser.add_argument("project", type=Path, help="folder with app.mojo, shaders/*.mojo and index.html")
+    parser = argparse.ArgumentParser(prog="flint web", description="Build, check, scaffold, run, and deploy Pure-Mojo WebAssembly + WebGPU projects.")
+    parser.add_argument("action", choices=("build", "dev", "run", "new", "check", "deploy"),
+                        help="build once, serve and rebuild, JIT-run app.mojo, scaffold a project, validate shaders/exports, or deploy to Netlify")
+    parser.add_argument("project", type=Path, help="folder with app.mojo, shaders/*.mojo and index.html (or target folder for new)")
     parser.add_argument("steps", nargs="*", metavar="step",
                         help='for run: "p = f32(40)", "p = file(data.bin)", "my_function(p, 10) * 100" or "show(p, 8)"')
     parser.add_argument("--out", type=Path, help="output folder (default: <project>/dist)")
     parser.add_argument("--opt", type=int, choices=range(4), default=3, help="shader optimization level (default: 3)")
     parser.add_argument("--port", type=int, default=8000, help="port for dev (default: 8000)")
+    parser.add_argument("--template", choices=_TEMPLATES, default="starter", help="for new: project template (default: starter)")
+    parser.add_argument("--force", action="store_true", help="for new: allow writing into a non-empty folder")
+    parser.add_argument("--json", action="store_true", help="for check: print machine-readable JSON report")
+    parser.add_argument("--manifest", action="store_true", help="for build/deploy: write flint_manifest.json with hashes & layouts")
+    parser.add_argument("--spirv", action="store_true", help="for build/deploy: also emit validated SPIR-V 1.5 .spv binaries")
+    parser.add_argument("--site", type=str, help="for deploy: Netlify site ID or slug")
+    parser.add_argument("--prod", action="store_true", help="for deploy: deploy to production")
+    parser.add_argument("--dry-run", action="store_true", help="for deploy: build and print the netlify deploy command without uploading")
     args = parser.parse_args(argv)
     if args.steps and args.action != "run":
         parser.error("only run takes steps")
+    if args.action == "new":
+        try:
+            scaffold(args.project, args.template, force=args.force)
+            return 0
+        except (BuildError, ValueError, OSError) as error:
+            print(f"[flint web] {error}", file=sys.stderr)
+            return 1
     mojo = mojo or shutil.which("mojo")
     if not mojo:
         parser.error("mojo was not found")
     out = args.out or args.project / "dist"
-    options = {"mojo": mojo, "env": env, "level": args.opt}
+    options = {"mojo": mojo, "env": env, "level": args.opt, "manifest": args.manifest, "spirv": args.spirv}
     try:
         if args.action == "dev":
             dev(args.project, out, args.port, **options)
         elif args.action == "run":
             _print_run(run(args.project, args.steps, mojo=mojo, env=env))
+        elif args.action == "check":
+            report = check(args.project, mojo=mojo, env=env, level=args.opt)
+            if args.json:
+                print(json.dumps(report, indent=2))
+            else:
+                print(f"[flint web] OK {report['project']}: {len(report['exports'])} WASM export(s), {len(report['shaders'])} shader(s) validated (opt={args.opt})")
+                for name, s in report["shaders"].items():
+                    print(f"  shader {name}: entries={s['entries']} wgsl={s['wgsl_bytes']}B alu={s['alu_unopt']}->{s['alu_opt']}")
+        elif args.action == "deploy":
+            deploy(args.project, out, site=args.site, prod=args.prod, dry_run=args.dry_run, **options)
         else:
             build(args.project, out, **options)
     except (BuildError, ValueError) as error:
