@@ -50,6 +50,7 @@ for q in B:
         if len(p) < 2: continue
         if k == 4: wl.append(flat)
         if k == 2 and s in ('Chainlink', '3 rail round', 'Split rail, natural'): fe.append([('Chainlink', '3 rail round', 'Split rail, natural').index(s), *flat])
+fe += [[2, *l] for l in (W['extra'].get('east') or {}).get('split', [])]
 for l in old:
     if not any(near_(l[:2], f[1:3]) and near_(l[-2:], f[-2:]) for f in fe): keep.append(l)
 M = W['extra']['more']; M['mark'] = [q for q in M['mark'] if q[0] < 20]; R1 = lambda v: round(float(v), 2)

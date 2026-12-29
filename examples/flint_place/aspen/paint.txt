@@ -50,7 +50,6 @@ Library|4185 3132 40|brick|#9b5d46|#2f3c38|.2|2.65
 Ice Garden|3564 3310 36|plaster+|#cbb692|#2f5a45|.2|0
 Madhappy corner|4094.5 3264 16|stone|#cdb283|#2a2723|.2|.9
 Little Nell|4229.9 3702.7 60|plaster+|#d9c8ac|#6d2f2a|.7|2.1
-Sant Ambroeus house|3906.8 3170 12|plaster|#e8e5dc|#2b2a28|.2|0
 Bear Den|3971 3325 9|brick|#9a5442|#efece4|.2|0
 Aspen Times building|4020.6 3207.2 9|boards|#4d6577|#2f4757|.2|0
 Aspen Velo building|4158 2913 14|plaster|#d6b160|#a02a22|.2|0
@@ -58,7 +57,7 @@ North Mill sheds|4143 2882 14|boards|#6d7472|#a03027|.2|0
 Clark's and Puppy Smith shops|4100 3000 34|stone|#9c8067|#2f4b3c|.2|.9
 Grand Hyatt|4017 3714 34|brick|#8d4c3b|#e2dac9|.7|2.9
 Yuki|4122 3612 9|wood|#684830|#29211b|.2|0
-Aspen Mountain Lodge|3510 3055 30|boards|#4d443c|#7a5a41|.7|2.9
+Aspen Mountain Lodge|3520 3113 20|boards|#4d443c|#7a5a41|.7|2.9
 Aspen Street Lodge|3882 3297 18|wood|#6b4b37|#222326|.2|2.9
 Chalet Lisl|3782 3327 16|boards|#2f7391|#38281c|.7|0
 Chateau Aspen|4288 3541 26|brick|#74423a|#4a4d4f|.7|2.9

@@ -1,7 +1,7 @@
 """Houses as the City's height map of 2024 shows them. python newhouses.py PLACE [look]
 The City's 3D buildings are older than its height map. Here every building is laid against the map: roofs move up or down to the measured height,
 houses that stand in the map but not in the 3D model are built from it (roof planes, steps and walls), houses that are gone are taken away.
-PLACE/newhouses.txt: `skip x z reach` leave alone | `gone x z reach` take away | `keep x z reach` never take away | `new x z reach [style]` build again from the map | `box top x z x z ...` a flat house not finished when the heights were measured | `not x z reach` nothing stands there (water, tents drawn elsewhere).
+PLACE/newhouses.txt: `skip x z reach` leave alone | `gone x z reach` take away | `keep x z reach` never take away | `new x z reach [style]` build again from the map | `box top x z x z ...` a flat house not finished when the heights were measured | `take x z reach` use the City's drawn roof whatever the checks say | `not x z reach` nothing stands there (water, tents drawn elsewhere).
 Reads PLACE/build_first.bin and world_first.json (kept at the first run), writes build_plain.bin, world_base.json and the houses of the ground map. Then rebuild.sh."""
 import sys, os, json, math, shutil, struct, zlib, collections, numpy as np, cv2, shapely, town_io
 from scipy import ndimage as nd
@@ -123,7 +123,8 @@ if os.path.exists(f'{P}/raw/city/v/rooflines.json') and 'nowires' not in sys.arg
     for ws, vs in mem.values():
         if not ws: continue
         cx, cz = WI[ws[0]][1].centroid.coords[0]; mine = []; keep_ph = []; why = lambda r: (cw.update({r: len(ws)}), WHY.append((r, [[round(v, 1) for v in WI[w][1].centroid.coords[0]] for w in ws])))
-        if any(v in NAMEDB for v in vs): why('drawn by hand'); continue
+        tk = ruled('take', cx, cz)  # looked at by eye: the City's drawn roof is right here
+        if any(v in NAMEDB for v in vs) and not tk: why('drawn by hand'); continue
         if ruled('skip', cx, cz) or ruled('not', cx, cz) or ruled('new', cx, cz) or ruled('gone', cx, cz): why('by hand'); continue
         i0, j0 = min(RS[w][0][1].start for w in ws), min(RS[w][0][0].start for w in ws); i1, j1 = max(RS[w][0][1].stop for w in ws), max(RS[w][0][0].stop for w in ws)
         for v in vs: b_ = sl[v]; i0, j0, i1, j1 = min(i0, b_[1].start), min(j0, b_[0].start), max(i1, b_[1].stop), max(j1, b_[0].stop)
@@ -131,7 +132,7 @@ if os.path.exists(f'{P}/raw/city/v/rooflines.json') and 'nowires' not in sys.arg
         for w in ws: (a, b), t = RS[w]; u_ = np.s_[a.start - j0:a.stop - j0, b.start - i0:b.stop - i0]; q[u_] = np.where(t > 0, t, q[u_])
         old = np.isin(own[s_], vs) & (own[s_] >= 0); new = q > 0; both = old | new; k = both & see[s_]; h = A[s_]; pol = np.zeros(q.shape, 'u1'); [poly_to(pol, WI[w][1], i0, j0) for w in ws]
         iou = (new & (pol > 0)).sum() / max(1, (new | (pol > 0)).sum()); eo = np.minimum(np.abs(np.where(old, ours[s_], Gd[s_]) - h), 3)[k].mean() if k.any() else 9; en = np.minimum(np.abs(np.where(new, q, Gd[s_]) - h), 3)[k].mean() if k.any() else 9; hs_ = k.sum() / max(1, both.sum()); share = (old & new).sum() / max(1, old.sum()) if vs else 1
-        if any(v in FRONT for v in vs):  # a new roof behind an approved front: flat there, and the outline must run along it
+        if any(v in FRONT for v in vs) and not tk:  # a new roof behind an approved front: flat there, and the outline must run along it
             keep_ph = []; mine = [f for f in PINS if 0 <= (j := int((f[0][1] - f[1][1] * 2.5) / G) - j0) < q.shape[0] and 0 <= (i := int((f[0][0] - f[1][0] * 2.5) / G) - i0) < q.shape[1] and (old | new)[j, i]]
             ph_ = [f for f in PHW if 0 <= (j := int((f[0][1] - f[1][1] * 1.5) / G) - j0) < q.shape[0] and 0 <= (i := int((f[0][0] - f[1][0] * 1.5) / G) - i0) < q.shape[1] and (old | new)[j, i]]
             if not mine and not ph_ and any(v in FRONT - PHOTO for v in vs): why('a front we cannot place'); continue
@@ -152,9 +153,9 @@ if os.path.exists(f'{P}/raw/city/v/rooflines.json') and 'nowires' not in sys.arg
             if (slope_ and bad == 'a sloped roof behind the front' or bad in ('outline not along the front', 'lower than its front')) and (SLOPE is None or key_ in SLOPE):  # its fronts are measured again on the true walls (slopefronts.py)
                 SLP[key_] = [f[10] for f in mine]; mine = []; bad = ''
             if bad: why(bad); continue
-        if iou < .8 or share < .5: why('lines do not fill the outline'); continue
-        if hs_ > .2 and not (en < .5 and en < eo + .03 and (np.abs(np.where(new, q, Gd[s_]) - h) > 1.2)[k].mean() < .12): why('ours fits better' if en >= eo + .03 else 'older than the height map'); continue
-        if hs_ <= .2 and (iou < .8 or k.sum() > 30 and en > eo + .1 or k.sum() <= 30 and iou < .82): why('hidden, not sure'); HID.append((round(cx), round(cz), round(float(iou), 2), int(k.sum()), round(float(en), 2), round(float(eo), 2), round(float(hs_), 2), len(vs))); continue
+        if not tk and (iou < .8 or share < .5): why('lines do not fill the outline'); continue
+        if not tk and hs_ > .2 and not (en < .5 and en < eo + .03 and (np.abs(np.where(new, q, Gd[s_]) - h) > 1.2)[k].mean() < .12): why('ours fits better' if en >= eo + .03 else 'older than the height map'); continue
+        if not tk and hs_ <= .2 and (iou < .8 or k.sum() > 30 and en > eo + .1 or k.sum() <= 30 and iou < .82): why('hidden, not sure'); HID.append((round(cx), round(cz), round(float(iou), 2), int(k.sum()), round(float(en), 2), round(float(eo), 2), round(float(hs_), 2), len(vs))); continue
         why('taken behind a photographed wall' if keep_ph else 'taken behind its front' if mine else 'taken' if hs_ > .2 else 'taken, under trees'); PIN_.update({w: mine + keep_ph for w in ws}); wired |= set(vs); wmask[s_] |= new; wz[s_] = np.where(new, q, wz[s_])
         for w in ws:
             (a, b), t = RS[w]; o_ = own[a, b][(t > 0) & np.isin(own[a, b], vs)]; v = int(np.bincount(o_).argmax()) if len(o_) else -1; tv = np.nonzero(tg == v)[0] if v >= 0 else []; mv_ = mat[tri[tv, 0]] if len(tv) else np.array([], int); wl_, rf_ = tv[mv_ < 8] if len(tv) else [], tv[(mv_ >= 8) & (mv_ < 13)] if len(tv) else []

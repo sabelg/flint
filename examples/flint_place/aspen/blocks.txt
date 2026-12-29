@@ -13,7 +13,6 @@
 6|Brand Building|N|4132.23 3362.81 31.80 2423.20|0|1
 7|Red Onion|S|4070.80 3509.55 6.40 2424.00|0|0
 5|Independence Building|-.41,-.912|4122.95 3546.75 2.6 2429.6|0|0
-8|Aspen Times|S|4020.6 3207.15 14.4 2416.9|0|0|Aspen Times:9:11.4
 10|Kemo Sabe|E|4138.55 3405.96 9.5 2422.9|0|0|Kemo Sabe:0:7.6
 11|Clark's Oyster Bar|N|4186.58 3470.86 9.3 2420.4|0|0|Clark's Oyster Bar:1:7
 9|RH Mountain House|E|4113.92 3500.91 21.6 2423.6|1|0|RH Mountain House:10:6
@@ -22,7 +21,6 @@
 9|RH Mountain House|S|4091.3 3516.43 4.8 2422.3|0|0
 9|RH Mountain House|S|4086.57 3514.17 5.5 2422.3|0|0
 12|Explore Booksellers|N|3921 3214.67 4.6 2413.6|1|1
-12|White House Tavern|S|3981.22 3293.93 6.7 2412|0|1|White House Tavern:5:6
 12|Steak House|S|4015.12 3303.34 9 2414.3|0|1
 12|Matsuhisa|W|3990.44 3249.04 6.6 2413.3|0|1
 13|Casa Tua|N|4094.0 3543.5 12 2421|0|1

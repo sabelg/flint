@@ -28,3 +28,5 @@ mesh 1436 3180 330
 iron 3450 2952 46
 line 3 3514 2996.5 3521.5 2998.6
 line 3 3524.5 2999.4 3536 3002.6
+% the low rail fence before the terraced condominiums on East Main Street
+split 4348 3297 40

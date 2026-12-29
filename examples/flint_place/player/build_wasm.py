@@ -1,60 +1,43 @@
 #!/usr/bin/env python3
-"""Compile `world.mojo` -> `flint_place.wasm` (Pure-Mojo freestanding WASM32 SIMD128)."""
+"""Compile `world.mojo` with `flint web build` -> `flint_place.wasm` and the code that loads it, `flint_app.js`.
+
+    python3 build_wasm.py [--out ../PLACE/web/flint_place.wasm]
+FLINT_ROOT names another checkout of Flint, FLINT_MOJO_BIN another compiler."""
 
 import argparse
+import os
 import shutil
-import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[3]
+HERE = Path(__file__).resolve().parent
+ROOT = Path(os.environ.get("FLINT_ROOT") or HERE.parents[2])
 sys.path.insert(0, str(ROOT / "tools"))
-import sketch_wasm  # noqa: E402
-
-EXPORTS = ("ride_size", "ride_set", "ride_height", "ride_place", "ride_step", "ride_get", "roof_tile", "walk_step", "air_step", "ride_move", "ride_set_down", "ride_slow", "ride_turn", "car_step", "undo_rows", "undo_heights", "undo_columns", "undo_index")
+import flint_web  # noqa: E402
 
 
 def find_mojo() -> str:
-    for cand in (
-        ROOT / ".pixi/envs/default/bin/mojo",
-    ):
-        if cand.is_file():
-            return str(cand)
-    found = shutil.which("mojo")
-    if found:
-        return found
-    raise FileNotFoundError("Could not locate `mojo` compiler binary")
+    local = ROOT / ".pixi/envs/default/bin/mojo"
+    found = os.environ.get("FLINT_MOJO_BIN") or (str(local) if local.is_file() else shutil.which("mojo"))
+    if not found:
+        raise FileNotFoundError("Could not locate the `mojo` compiler")
+    return found
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Build Flint Place Pure-Mojo WASM32 binary")
-    parser.add_argument("--out", default=str(Path(__file__).resolve().parent / "flint_place.wasm"))
-    args = parser.parse_args()
-
-    mojo = find_mojo()
-    source = Path(__file__).resolve().parent / "world.mojo"
-    dest = Path(args.out).resolve()
-    dest.parent.mkdir(parents=True, exist_ok=True)
-
-    backend = sketch_wasm.create_wasm_backend(mojo=mojo, simd128=True, atomics=False)
-    linker_cmd = sketch_wasm.resolve_wasm_linker(mojo)
-
-    with tempfile.TemporaryDirectory(prefix="flint-place-wasm-") as tmp:
-        work = Path(tmp)
-        obj = sketch_wasm._runtime_object(mojo, backend, work, source, "flint_place", EXPORTS)
-        math_syms = sketch_wasm.MATH_IMPORTS + sketch_wasm.AUDIO_EXTRA_MATH_IMPORTS
-        allowed = math_syms + [name + "f" for name in math_syms]
-        imports_file = work / "imports"
-        imports_file.write_text("\n".join(allowed) + "\n", encoding="utf-8")
-        link = [
-            *linker_cmd, "--no-entry", "--gc-sections", "--export-memory", "--export=__heap_base",
-            "-z", "stack-size=65536", *(f"--export={e}" for e in EXPORTS),
-            "--fatal-warnings", "--strip-debug", "--compress-relocations",
-            f"--allow-undefined-file={imports_file}", str(obj), "-o", str(dest),
-        ]
-        subprocess.run(link, check=True)
-    print(f"[Flint Place WASM] Built {dest} ({dest.stat().st_size / 1024:.1f} KiB, {len(EXPORTS)} exports)")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out", type=Path, default=HERE / "flint_place.wasm")
+    out = parser.parse_args().out.resolve()
+    with tempfile.TemporaryDirectory(prefix="flint-place-") as tmp:
+        project, built = Path(tmp) / "place", Path(tmp) / "dist"
+        project.mkdir()
+        shutil.copy(HERE / "world.mojo", project / "app.mojo")
+        flint_web.build(project, built, mojo=find_mojo())
+        out.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(built / "app.wasm", out)
+        shutil.copy(built / "flint_app.js", HERE / "flint_app.js")
+    print(f"{out} ({out.stat().st_size / 1024:.1f} KiB) and flint_app.js")
 
 
 if __name__ == "__main__":
