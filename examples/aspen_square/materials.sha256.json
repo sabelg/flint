@@ -1,0 +1,13 @@
+{
+  "scene.vert": "b52c3568685a1b99d5b7dce65192cef0857f4457afe2b7f43dc11e267ee75bb5",
+  "scene.frag": "d499f196ea02606106de606edadb0eaa2c88673f9043c49795e46dfd9aee11bc",
+  "post.frag": "55aa48befb0eb13bb1f3f33e2d6f0d1a9c0a0945dd336f06ed37b01c52ec58a1",
+  "host.js": "aaf21361a6ca3c8371efdec5f66c74cecef6cae50dc403200fc43cef63e754d0",
+  "render.js": "030f4ed7363a48f656826ccd85025189c7138ff68568c688efbe639d60faeb39",
+  "terrain.js": "e6f72e20c4b3569aa834e0fa450aaf2ce9ccbd11344e3e94d040cd55efdc5729",
+  "../../tools/gaussian_webgl.js": "0b931882e51b61e32d2114680efb925c5808000d0d4d29549d844c930b6bbfdb",
+  "compile_gpu.mjs": "0921af30efc6b9e6cf0e5411f035906d0d924589e0c71c4ac99ae52a33549b61",
+  "../../tools/flint_instance_ids.js": "158841dfb555f3f3135c47c051420f1857dc634b05521360f46913988dba1661",
+  "../../tools/flint_material_wgsl.mjs": "eec967d8fefa4f27cb90e97037539e9fc8a6e2da587132f0d1ad34f464203b0d",
+  "materials.wgsl.gz": "83945c83ec99e6a53e0f3ef9193d494f3eafb82fcb1adbf9c1bc699066b3f1fe"
+}

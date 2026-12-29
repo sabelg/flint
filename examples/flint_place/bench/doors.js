@@ -1,0 +1,2 @@
+// where the walls are along a line: for finding real doors
+export function doors(P){const E=P.E,o=[];for(let x=4066;x<4125;x+=3){const zs=3233+(x-4066)*.284;let z=zs;while(z>zs-30&&!E.solid(x,z))z-=.25;o.push(x+':'+(zs-30>=z?'-':z.toFixed(1)))}const near=(x,z,r)=>E.W.signs.filter(g=>Math.hypot(g[1]-x,g[3]-z)<r).map(g=>g[0]+' '+[g[1],g[3],g[4],g[5],g[6],g[7]].map(v=>+v.toFixed(2)).join(','));return o.join(' ')+' ## '+near(4090,3215,40).join(' ; ')+' ## '+near(3928,3215,20).join(' ; ')+' ## '+near(4140,3525,16).join(' ; ')}

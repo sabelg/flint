@@ -14,6 +14,11 @@ From a fresh checkout (or Linux SDK tarball) to a running 3D sketch, a Flint Stu
 - **Optional:** a Wayland/X11/DRM-KMS display on Linux (or Cocoa/MoltenVK on macOS, Win32 on Windows),
   a Vulkan 1.3 driver for the GPU renderer, and PulseAudio/PipeWire/ALSA/CoreAudio/WASAPI for sound.
   Without a display or GPU, Flint runs headless and renders with the CPU `SimdCanvas` (render tier 0).
+- **GPU compute (`max.gpu`):** any accelerator MAX supports: NVIDIA (driver), AMD (ROCm's HIP runtime) or Apple Silicon.
+  A build holds kernels for one GPU architecture, by default the one in the machine that builds it. On another
+  architecture `open_max_context` refuses the card and optional features use the CPU, so rebuild on the target
+  machine or pass `--target-accelerator`. `python3 tools/accelerator_matrix.py` compiles every GPU test for cards
+  you do not have. Display and hardware ray tracing go through Vulkan, not MAX.
 - **Wasm 2.0 Mod JIT:** Linux (`x86_64`/`aarch64`) and macOS (`arm64`) automatically accelerate signed
   `.flmod` WebAssembly mods through Flint's Pure-Mojo W^X native JIT (`flint.wasm_jit`); see
   [MOD_AUTHORING_SDK.md](MOD_AUTHORING_SDK.md).

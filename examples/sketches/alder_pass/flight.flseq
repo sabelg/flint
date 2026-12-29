@@ -1,0 +1,139 @@
+{
+  "format": "flseq",
+  "version": 2,
+  "name": "Alder Pass with raven",
+  "fps": 24,
+  "duration_sec": 9,
+  "tracks": [
+    {
+      "id": 1,
+      "kind": 0,
+      "name": "Trail camera",
+      "muted": false,
+      "keyframes": [
+        {
+          "t": 0,
+          "v": [
+            2.25,
+            7.45,
+            15.5,
+            1.2,
+            4.8,
+            -34
+          ],
+          "fov": 49,
+          "interp": 1,
+          "label": "Trailhead"
+        },
+        {
+          "t": 9,
+          "v": [
+            -4.9,
+            6.45,
+            11.4,
+            1.2,
+            4.8,
+            -34
+          ],
+          "fov": 49,
+          "interp": 1,
+          "label": "Village overlook"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "kind": 1,
+      "name": "Raven flight",
+      "target_entity_id": 1,
+      "muted": false,
+      "keyframes": [
+        {
+          "t": 0,
+          "v": [
+            -7,
+            10,
+            -15,
+            1,
+            1,
+            1
+          ],
+          "rot": [
+            3,
+            -67,
+            -7
+          ],
+          "interp": 1
+        },
+        {
+          "t": 2,
+          "v": [
+            -3.3,
+            11,
+            -16.8,
+            1,
+            1,
+            1
+          ],
+          "rot": [
+            -3,
+            -66,
+            5
+          ],
+          "interp": 1
+        },
+        {
+          "t": 4.5,
+          "v": [
+            1.2,
+            12,
+            -19.0,
+            1,
+            1,
+            1
+          ],
+          "rot": [
+            -5,
+            -57,
+            14
+          ],
+          "interp": 1
+        },
+        {
+          "t": 7,
+          "v": [
+            6.1,
+            11.8,
+            -22.5,
+            1,
+            1,
+            1
+          ],
+          "rot": [
+            4,
+            -49,
+            10
+          ],
+          "interp": 1
+        },
+        {
+          "t": 9,
+          "v": [
+            9.9,
+            10.9,
+            -26.3,
+            1,
+            1,
+            1
+          ],
+          "rot": [
+            5,
+            -44,
+            -2
+          ],
+          "interp": 1
+        }
+      ]
+    }
+  ]
+}

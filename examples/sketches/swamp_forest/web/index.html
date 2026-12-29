@@ -1,0 +1,1570 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Swamp Forest (沼泽森林) — Flint Engine v5</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #0c0907; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: #f3e6cf; }
+  canvas { display: block; width: 100vw; height: 100vh; cursor: grab; }
+  canvas:active { cursor: grabbing; }
+  .hud-top {
+    position: fixed; top: 12px; left: 14px; right: 14px;
+    display: flex; align-items: center; justify-content: space-between;
+    pointer-events: none; z-index: 10; opacity: 0.82; transition: opacity 0.25s;
+  }
+  .hud-top:hover { opacity: 1.0; }
+  .badge {
+    pointer-events: auto; display: inline-flex; align-items: center; gap: 8px;
+    background: rgba(14, 10, 8, 0.45); backdrop-filter: blur(8px);
+    border: 1px solid rgba(246, 214, 154, 0.16); border-radius: 999px;
+    padding: 5px 12px; font-size: 11.5px; letter-spacing: 0.02em;
+  }
+  .badge .dot { width: 7px; height: 7px; border-radius: 50%; background: #f2be6b; box-shadow: 0 0 8px #f2be6b; }
+  .controls-right { display: flex; gap: 6px; pointer-events: auto; }
+  button.pill {
+    background: rgba(14, 10, 8, 0.48); backdrop-filter: blur(8px);
+    border: 1px solid rgba(246, 214, 154, 0.18); color: #f1e1c4;
+    border-radius: 999px; padding: 5px 11px; font-size: 11.5px; cursor: pointer;
+  }
+  button.pill:hover { background: rgba(42, 30, 20, 0.72); border-color: rgba(246, 214, 154, 0.45); }
+  button.pill.active { background: rgba(232, 174, 86, 0.26); border-color: rgba(246, 214, 154, 0.65); color: #fff6e5; }
+  .hud-bottom {
+    position: fixed; left: 14px; right: 14px; bottom: 12px;
+    display: flex; align-items: center; gap: 10px;
+    background: rgba(12, 9, 7, 0.44); backdrop-filter: blur(8px);
+    border: 1px solid rgba(246, 214, 154, 0.14); border-radius: 10px;
+    padding: 6px 12px; z-index: 10; opacity: 0.78; transition: opacity 0.25s;
+  }
+  .hud-bottom:hover { opacity: 1.0; }
+  .time-label { font-variant-numeric: tabular-nums; font-size: 11.5px; color: #e8d3af; min-width: 76px; }
+  input[type="range"].timeline { flex: 1; accent-color: #ebb663; height: 3px; cursor: pointer; }
+  .hint { font-size: 11px; color: rgba(243, 230, 207, 0.58); white-space: nowrap; }
+  .tweak-drawer {
+    position: fixed; top: 52px; right: 14px; width: 244px;
+    background: rgba(14, 10, 8, 0.78); backdrop-filter: blur(12px);
+    border: 1px solid rgba(246, 214, 154, 0.2); border-radius: 12px;
+    padding: 12px; z-index: 12; display: none;
+  }
+  .tweak-drawer.open { display: block; }
+  .tweak-row { margin-bottom: 9px; }
+  .tweak-row:last-child { margin-bottom: 0; }
+  .tweak-row label { display: flex; justify-content: space-between; font-size: 11px; color: #e8d5b5; margin-bottom: 3px; }
+  .tweak-row input[type="range"] { width: 100%; accent-color: #ebb663; }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+
+<div class="hud-top">
+  <div class="badge">
+    <span class="dot"></span>
+    <strong>Swamp Forest · 沼泽森林</strong>
+  </div>
+  <div class="controls-right">
+    <button class="pill active" id="btnTour">Tour</button>
+    <button class="pill" id="btnExplore">Explore (WASD)</button>
+    <button class="pill" id="btnTweaks">Atmosphere</button>
+  </div>
+</div>
+
+<div class="tweak-drawer" id="tweakDrawer">
+  <div class="tweak-row">
+    <label><span>Sun Elevation</span><span id="valSunEl">13.8°</span></label>
+    <input type="range" id="slSunEl" min="5" max="24" step="0.2" value="13.8" />
+  </div>
+  <div class="tweak-row">
+    <label><span>Volumetric God Rays</span><span id="valRays">1.05</span></label>
+    <input type="range" id="slRays" min="0" max="1.8" step="0.05" value="1.05" />
+  </div>
+  <div class="tweak-row">
+    <label><span>Lagoon Ground Mist</span><span id="valMist">1.00</span></label>
+    <input type="range" id="slMist" min="0" max="1.8" step="0.05" value="1.00" />
+  </div>
+  <div class="tweak-row">
+    <label><span>Reed Wind</span><span id="valWind">1.00</span></label>
+    <input type="range" id="slWind" min="0" max="2.2" step="0.05" value="1.00" />
+  </div>
+</div>
+
+<div class="hud-bottom">
+  <button class="pill" id="btnPlay" style="padding:4px 10px">Pause</button>
+  <span class="time-label" id="timeLabel">00:01 / 00:39</span>
+  <input type="range" class="timeline" id="timeline" min="0" max="39" step="0.05" value="1.0" />
+  <span class="hint">Drag to look · WASD to wade &amp; part reeds</span>
+</div>
+
+<script>
+(() => {
+'use strict';
+
+const canvas = document.getElementById('gl');
+const gl = canvas.getContext('webgl2', { antialias: false, alpha: false, powerPreference: 'high-performance' });
+if (!gl) {
+  document.body.innerHTML = '<div style="padding:40px;color:#f3e6cf">WebGL2 is required.</div>';
+  return;
+}
+
+const PI = Math.PI, TAU = Math.PI * 2;
+const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
+const mix = (a, b, t) => a + (b - a) * t;
+const smoothstep = t => { t = clamp(t, 0, 1); return t * t * (3 - 2 * t); };
+
+let rngState = 133791;
+function srand(s) { rngState = (s >>> 0) || 1; }
+function rand() {
+  let x = rngState;
+  x ^= x << 13; x ^= x >>> 17; x ^= x << 5;
+  rngState = x >>> 0;
+  return (rngState & 0xFFFFFF) / 16777216.0;
+}
+function hash(n) { const x = Math.sin(n * 127.1 + 311.7) * 43758.5453123; return x - Math.floor(x); }
+function hash2(x, y) { return hash(x * 12.9898 + y * 78.233); }
+const add3 = (a, b) => [a[0]+b[0], a[1]+b[1], a[2]+b[2]];
+const sub3 = (a, b) => [a[0]-b[0], a[1]-b[1], a[2]-b[2]];
+const mul3 = (a, s) => [a[0]*s, a[1]*s, a[2]*s];
+const dot3 = (a, b) => a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
+const cross3 = (a, b) => [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
+const norm3 = a => { const l = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0]/l, a[1]/l, a[2]/l]; };
+
+function mat4Persp(fovRad, aspect, near, far) {
+  const f = 1.0 / Math.tan(fovRad * 0.5), nf = 1.0 / (near - far);
+  return new Float32Array([f/aspect,0,0,0, 0,f,0,0, 0,0,(far+near)*nf,-1, 0,0,2*far*near*nf,0]);
+}
+function mat4LookAt(eye, target, up) {
+  const z = norm3(sub3(eye, target));
+  const x = norm3(cross3(up, z));
+  const y = cross3(z, x);
+  return new Float32Array([
+    x[0],y[0],z[0],0, x[1],y[1],z[1],0, x[2],y[2],z[2],0,
+    -dot3(x,eye),-dot3(y,eye),-dot3(z,eye),1
+  ]);
+}
+function mat4Mul(a, b) {
+  const o = new Float32Array(16);
+  for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++)
+    o[c*4+r] = a[r]*b[c*4] + a[4+r]*b[c*4+1] + a[8+r]*b[c*4+2] + a[12+r]*b[c*4+3];
+  return o;
+}
+function mat4Invert(m) {
+  const out = new Float32Array(16);
+  const a00=m[0],a01=m[1],a02=m[2],a03=m[3],a10=m[4],a11=m[5],a12=m[6],a13=m[7];
+  const a20=m[8],a21=m[9],a22=m[10],a23=m[11],a30=m[12],a31=m[13],a32=m[14],a33=m[15];
+  const b00=a00*a11-a01*a10,b01=a00*a12-a02*a10,b02=a00*a13-a03*a10,b03=a01*a12-a02*a11;
+  const b04=a01*a13-a03*a11,b05=a02*a13-a03*a12,b06=a20*a31-a21*a30,b07=a20*a32-a22*a30;
+  const b08=a20*a33-a23*a30,b09=a21*a32-a22*a31,b10=a21*a33-a23*a31,b11=a22*a33-a23*a32;
+  let det = b00*b11-b01*b10+b02*b09+b03*b08-b04*b07+b05*b06;
+  if (!det) return out;
+  det = 1.0 / det;
+  out[0]=(a11*b11-a12*b10+a13*b09)*det; out[1]=(a02*b10-a01*b11-a03*b09)*det;
+  out[2]=(a31*b05-a32*b04+a33*b03)*det; out[3]=(a22*b04-a21*b05-a23*b03)*det;
+  out[4]=(a12*b08-a10*b11-a13*b07)*det; out[5]=(a00*b11-a02*b08+a03*b07)*det;
+  out[6]=(a32*b02-a30*b05-a33*b01)*det; out[7]=(a20*b05-a22*b02+a23*b01)*det;
+  out[8]=(a10*b10-a11*b08+a13*b06)*det; out[9]=(a01*b08-a00*b10-a03*b06)*det;
+  out[10]=(a30*b04-a31*b02+a33*b00)*det; out[11]=(a21*b02-a20*b04-a23*b00)*det;
+  out[12]=(a11*b07-a10*b09-a12*b06)*det; out[13]=(a00*b09-a01*b07+a02*b06)*det;
+  out[14]=(a31*b01-a30*b03-a32*b00)*det; out[15]=(a20*b03-a21*b01+a22*b00)*det;
+  return out;
+}
+function projectWorld(vp, p) {
+  const x = vp[0]*p[0]+vp[4]*p[1]+vp[8]*p[2]+vp[12];
+  const y = vp[1]*p[0]+vp[5]*p[1]+vp[9]*p[2]+vp[13];
+  const z = vp[2]*p[0]+vp[6]*p[1]+vp[10]*p[2]+vp[14];
+  const w = vp[3]*p[0]+vp[7]*p[1]+vp[11]*p[2]+vp[15];
+  if (w <= 0.001) return [-2, -2, -1];
+  return [x/w*0.5+0.5, y/w*0.5+0.5, z/w];
+}
+
+function makeProgram(vsSrc, fsSrc) {
+  const compile = (type, src) => {
+    const sh = gl.createShader(type);
+    gl.shaderSource(sh, src);
+    gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(sh));
+    return sh;
+  };
+  const p = gl.createProgram();
+  gl.attachShader(p, compile(gl.VERTEX_SHADER, vsSrc));
+  gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fsSrc));
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  const u = {};
+  const n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < n; i++) {
+    const name = gl.getActiveUniform(p, i).name.replace(/\[0\]$/, '');
+    u[name] = gl.getUniformLocation(p, name);
+  }
+  return { prog: p, u };
+}
+
+// ---------- Shared Cinema Sepia-Gold Atmosphere & Waterline Mist GLSL ----------
+const GLSL_ATMOS = /* glsl */`
+float hash12(vec2 p) {
+  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.x + p3.y) * p3.z);
+}
+float vnoise(vec2 p) {
+  vec2 i = floor(p), f = fract(p);
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  return mix(
+    mix(hash12(i), hash12(i + vec2(1.0, 0.0)), u.x),
+    mix(hash12(i + vec2(0.0, 1.0)), hash12(i + vec2(1.0, 1.0)), u.x),
+    u.y
+  );
+}
+float fbm(vec2 p) {
+  float a = 0.5, s = 0.0;
+  mat2 m = mat2(0.8, 0.6, -0.6, 0.8);
+  for (int i = 0; i < 4; i++) {
+    s += a * vnoise(p);
+    p = m * p * 2.03 + vec2(13.7, 29.3);
+    a *= 0.5;
+  }
+  return s;
+}
+vec3 evalSkyColor(vec3 rd, vec3 sunDir, float mistAmt) {
+  float elev = max(0.0, rd.y);
+  float sdot = max(0.0, dot(rd, sunDir));
+  // Authentic smoky sepia-brown dusk sky brightening dramatically toward the blazing champagne-gold sun!
+  vec3 zenith  = vec3(0.14, 0.105, 0.082);
+  vec3 midSky  = vec3(0.36, 0.28, 0.20);
+  vec3 horizon = vec3(0.64, 0.50, 0.35);
+  vec3 col = mix(horizon, midSky, smoothstep(0.0, 0.24, elev));
+  col = mix(col, zenith, smoothstep(0.20, 0.65, elev));
+
+  // Dramatic sunset glow + unmistakable glowing golden solar disk veiled by canopy twigs
+  float warmGlow = pow(sdot, 3.5) * 0.42 + pow(sdot, 14.0) * 0.90;
+  float corona   = pow(sdot, 64.0) * 2.6;
+  float disk     = smoothstep(0.9945, 0.9985, sdot) * 7.8;
+  col += vec3(0.96, 0.72, 0.42) * warmGlow
+       + vec3(1.00, 0.88, 0.65) * corona
+       + vec3(1.00, 0.97, 0.88) * disk;
+
+  // Soft veiled backlit cloud streaks
+  if (rd.y > 0.005) {
+    vec2 cuv = rd.xz / (rd.y + 0.18) * 0.48;
+    float cl = fbm(cuv * 1.6 + vec2(0.5, 0.2));
+    float clM = smoothstep(0.46, 0.78, cl) * smoothstep(0.01, 0.15, rd.y) * smoothstep(0.80, 0.18, rd.y);
+    vec3 clCol = mix(vec3(0.32, 0.25, 0.19), vec3(1.0, 0.85, 0.58), pow(sdot, 2.5));
+    col = mix(col, clCol, clM * 0.32);
+  }
+  // Dreamy luminous misty horizon band hovering over the distant trees
+  float hBand = exp(-elev * 11.0) * 0.40 * mistAmt;
+  vec3 hCol = mix(vec3(0.62, 0.52, 0.41), vec3(1.0, 0.90, 0.70), pow(sdot, 2.2));
+  col = mix(col, hCol, clamp(hBand, 0.0, 0.62));
+  return col;
+}
+vec3 applySwampFog(vec3 col, vec3 worldPos, vec3 camPos, vec3 sunDir, float time, float mistAmt) {
+  vec3 toP = worldPos - camPos;
+  float dist = length(toP);
+  vec3 rd = toP / max(0.001, dist);
+  float sdot = max(0.0, dot(rd, sunDir));
+
+  // Keep foreground (< 5.5m) razor-crisp dark silhouettes!
+  // Build dreamy glowing low-lying white-gold vapor across the mid-lagoon (8m..45m, Y in [0..2.4m])
+  float dFar = max(0.0, dist - 5.8);
+  float lowBand = exp(-max(0.0, worldPos.y - 0.04) * 0.78);
+  float wisp = fbm(worldPos.xz * 0.11 + vec2(time * 0.045, -time * 0.025));
+  float fogD = 1.0 - exp(-dFar * (0.013 + 0.038 * lowBand * (0.45 + 0.85 * wisp)) * mistAmt);
+
+  // Rich smoky sepia-brown shadow mist -> warm golden-amber mist toward the sun!
+  vec3 mistShadow = vec3(0.25, 0.20, 0.16);
+  vec3 mistSun    = vec3(0.90, 0.75, 0.54);
+  vec3 fogCol = mix(mistShadow, mistSun, pow(sdot, 2.4) * 0.82 + 0.12);
+  // Extra bright creamy white-gold sheen right on top of the misty water
+  fogCol += vec3(0.16, 0.13, 0.09) * lowBand * wisp * (0.35 + 0.65 * pow(sdot, 2.0));
+  return mix(col, fogCol, clamp(fogD, 0.0, 0.92));
+}
+`;
+
+// ---------- Shaders ----------
+const skyProg = makeProgram(
+`#version 300 es
+precision highp float;
+precision highp int;
+out vec2 vUv;
+void main() {
+  vec2 p = vec2((gl_VertexID == 1) ? 3.0 : -1.0, (gl_VertexID == 2) ? 3.0 : -1.0);
+  vUv = p * 0.5 + 0.5;
+  gl_Position = vec4(p, 0.9999, 1.0);
+}`,
+`#version 300 es
+precision highp float;
+precision highp int;
+in vec2 vUv;
+uniform mat4 uInvVP;
+uniform vec3 uCamPos;
+uniform vec3 uSunDir;
+uniform float uMist;
+uniform int uOcc;
+out vec4 fragColor;
+${GLSL_ATMOS}
+void main() {
+  vec4 w = uInvVP * vec4(vUv * 2.0 - 1.0, 1.0, 1.0);
+  vec3 rd = normalize(w.xyz / w.w - uCamPos);
+  if (uOcc == 1) {
+    float sdot = max(0.0, dot(rd, uSunDir));
+    // Concentrated bright sun + warm haze cone for crisp diagonal god rays
+    float g = pow(sdot, 20.0) * 0.55 + pow(sdot, 90.0) * 1.85 + smoothstep(0.9955, 0.9988, sdot) * 3.2;
+    fragColor = vec4(vec3(1.0, 0.86, 0.56) * g, 1.0);
+    return;
+  }
+  fragColor = vec4(evalSkyColor(rd, uSunDir, uMist), 1.0);
+}`
+);
+
+const solidProg = makeProgram(
+`#version 300 es
+precision highp float;
+precision highp int;
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aNorm;
+layout(location=2) in vec2 aUv;
+layout(location=3) in vec4 aCol;
+uniform mat4 uVP;
+uniform float uTime;
+uniform float uWind;
+uniform int uKind; // 0=bark/stump/bank, 1=Spanish moss clump, 2=fine canopy leaf spray
+out vec3 vWP;
+out vec3 vN;
+out vec2 vUv;
+out vec4 vCol;
+void main() {
+  vec3 p = aPos;
+  if (uKind == 1) {
+    float sw = aUv.y * aUv.y * (0.11 + 0.06 * uWind);
+    p.x += sin(uTime * 1.25 + aPos.x * 0.8 + aPos.z * 0.6) * sw;
+    p.z += cos(uTime * 1.05 + aPos.z * 0.7) * sw * 0.6;
+  } else if (uKind == 2) {
+    float sw = 0.045 * uWind;
+    p.x += sin(uTime * 1.9 + aPos.x * 1.1 + aPos.z) * sw;
+    p.y += cos(uTime * 1.5 + aPos.x) * sw * 0.4;
+  }
+  vWP = p;
+  vN = normalize(aNorm);
+  vUv = aUv;
+  vCol = aCol;
+  gl_Position = uVP * vec4(p, 1.0);
+}`,
+`#version 300 es
+precision highp float;
+precision highp int;
+in vec3 vWP;
+in vec3 vN;
+in vec2 vUv;
+in vec4 vCol;
+uniform vec3 uCamPos;
+uniform vec3 uSunDir;
+uniform float uTime;
+uniform float uMist;
+uniform float uClipY;
+uniform int uKind;
+uniform int uOcc;
+out vec4 fragColor;
+${GLSL_ATMOS}
+void main() {
+  if (uClipY > 0.0 && vWP.y < -0.03) discard;
+  vec3 V = normalize(uCamPos - vWP);
+  vec3 N = normalize(vN);
+  if (!gl_FrontFacing) N = -N;
+
+  if (uKind == 1) {
+    // Organic irregular hanging Spanish moss stalactite cluster (thick top -> wispy tendrils)
+    float taper = mix(0.88, 0.14, pow(vUv.y, 1.15));
+    float dx = abs(vUv.x - 0.5) * 2.0;
+    float swayU = vUv.x + sin(vUv.y * 9.0 + vWP.x * 1.7) * 0.04;
+    float strands = sin(swayU * 62.0) * 0.5 + 0.5;
+    float n1 = fbm(vec2(swayU * 11.0, vUv.y * 4.5));
+    float n2 = fbm(vec2(swayU * 28.0, vUv.y * 12.0));
+    float shape = (taper - dx) + (n1 - 0.48) * 0.55 + (n2 - 0.50) * 0.35;
+    float alpha = smoothstep(0.05, 0.32, shape) * smoothstep(0.0, 0.08, vUv.y) * (0.45 + 0.55 * strands);
+    if (alpha < 0.20) discard;
+    if (uOcc == 1) { fragColor = vec4(0.0, 0.0, 0.0, alpha * 0.85); return; }
+    float sss = pow(max(0.0, dot(-V, uSunDir)), 4.0);
+    // Dark smoky olive-grey moss catching warm amber rim light
+    vec3 col = vec3(0.08, 0.075, 0.058) * (0.65 + 0.55 * n1) + vec3(0.52, 0.39, 0.20) * sss * 0.65;
+    col = applySwampFog(col, vWP, uCamPos, uSunDir, uTime, uMist);
+    fragColor = vec4(col, alpha * 0.86);
+    return;
+  }
+
+  if (uKind == 2) {
+    // Ultra-fine stippled individual swamp leaves (tiny dark dots + golden backlit rims!)
+    vec2 q = vUv * 2.0 - 1.0;
+    float r = length(q);
+    float n1 = fbm(vUv * 14.0 + vWP.xz * 1.1);
+    float n2 = fbm(vUv * 42.0 + vWP.xy * 1.7);
+    float leaves = (0.72 - r) + (n1 - 0.50) * 0.58 + (n2 - 0.50) * 0.72;
+    if (leaves < 0.26) discard;
+    if (uOcc == 1) { fragColor = vec4(0.0, 0.0, 0.0, 1.0); return; }
+    float ndl = max(0.0, dot(N, uSunDir));
+    float sss = pow(max(0.0, dot(-V, uSunDir)), 3.5);
+    vec3 col = vec3(0.032, 0.036, 0.020) + vec3(0.08, 0.075, 0.038) * ndl + vec3(0.45, 0.32, 0.13) * sss * 0.55;
+    col = applySwampFog(col, vWP, uCamPos, uSunDir, uTime, uMist);
+    fragColor = vec4(col, 1.0);
+    return;
+  }
+
+  if (uOcc == 1) { fragColor = vec4(0.0, 0.0, 0.0, 1.0); return; }
+
+  // High-frequency furrowed bark height + screen-space derivative micro-bump normal!
+  float bark = fbm(vec2(vUv.x * 18.0, vUv.y * 5.0));
+  float fine = fbm(vec2(vUv.x * 46.0, vUv.y * 14.0));
+  float ridge = sin(vUv.x * 74.0 + bark * 7.5) * 0.5 + 0.5;
+  float hBark = bark * 0.55 + ridge * 0.30 + fine * 0.15;
+  vec3 dpdx = dFdx(vWP), dpdy = dFdy(vWP);
+  float dhdx = dFdx(hBark), dhdy = dFdy(hBark);
+  vec3 bumpN = normalize(N - (dpdx * dhdx + dpdy * dhdy) * 3.8);
+  N = normalize(mix(N, bumpN, 0.65));
+
+  float mossPatch = smoothstep(0.55, 0.76, fbm(vWP.xz * 1.5 + vec2(vWP.y * 0.9, 2.3))) * smoothstep(2.4, 0.05, vWP.y);
+  float ndl = max(0.0, dot(N, uSunDir));
+  float rim = pow(1.0 - max(0.0, dot(N, V)), 3.8) * pow(max(0.0, dot(-V, uSunDir)), 2.5);
+  float wet = smoothstep(0.65, 0.0, vWP.y);
+
+  // Rich dark charcoal-bark silhouettes with furrowed crevices (never flat tan!)
+  vec3 albedo = vCol.rgb * (0.28 + 0.72 * hBark);
+  albedo = mix(albedo, vec3(0.048, 0.062, 0.028), mossPatch * 0.55);
+  albedo = mix(albedo, albedo * 0.34, wet);
+
+  vec3 col = albedo * (vec3(0.075, 0.060, 0.048) + vec3(0.62, 0.42, 0.22) * ndl * 0.58);
+  col += vec3(0.76, 0.52, 0.24) * rim * (0.24 + 0.28 * wet);
+  col = applySwampFog(col, vWP, uCamPos, uSunDir, uTime, uMist);
+  fragColor = vec4(col, 1.0);
+}`
+);
+
+// ---------- 6,200+ Ultra-Fine Collision-Bending Marsh Reeds, Slender Cattails & Subtle Seed Heads ----------
+const reedProg = makeProgram(
+`#version 300 es
+precision highp float;
+precision highp int;
+layout(location=0) in vec3 aVert;
+layout(location=1) in vec3 aNorm;
+layout(location=2) in vec2 aUv;
+layout(location=3) in float aPart;    // 0=razor-thin curved blade, 1=slender dark cattail, 2=delicate seed tuft
+layout(location=4) in vec4 aInstPos;  // xyz=root, w=height
+layout(location=5) in vec4 aInstAttr; // x=yaw, y=arch, z=phase, w=type (0=reed,1=cattail,2=seed)
+uniform mat4 uVP;
+uniform float uTime;
+uniform float uWind;
+uniform vec4 uTrail[8];
+out vec3 vWP;
+out vec3 vN;
+out vec2 vUv;
+out float vPart;
+out float vHT;
+out float vSeed;
+void main() {
+  float kind = aInstAttr.w;
+  if ((aPart > 0.5 && aPart < 1.5 && abs(kind - 1.0) > 0.2) ||
+      (aPart > 1.5 && abs(kind - 2.0) > 0.2)) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    return;
+  }
+  float h = aInstPos.w;
+  float t = clamp(aVert.y, 0.0, 1.0);
+  float yaw = aInstAttr.x;
+  float cy = cos(yaw), sy = sin(yaw);
+  vec3 lp = vec3(aVert.x * cy - aVert.z * sy, aVert.y * h - 0.14, aVert.x * sy + aVert.z * cy);
+  vec3 ln = vec3(aNorm.x * cy - aNorm.z * sy, aNorm.y, aNorm.x * sy + aNorm.z * cy);
+
+  // Graceful natural curving marsh grass arch + organic multi-wave wind flutter
+  float arch = aInstAttr.y * t * t * h * 0.48;
+  float ph = aInstAttr.z;
+  float wX = (sin(uTime * 1.55 + ph + aInstPos.x * 0.4) * 0.09 + sin(uTime * 3.4 + ph * 2.1) * 0.025) * uWind;
+  float wZ = (cos(uTime * 1.25 + ph * 1.3 + aInstPos.z * 0.4) * 0.07) * uWind;
+  vec2 bend = vec2(cy * arch + wX * t * t * h, sy * arch + wZ * t * t * h);
+
+  // Real-time collision parting around the moving camera + elastic wake trail!
+  vec2 push = vec2(0.0);
+  for (int i = 0; i < 8; i++) {
+    vec2 d = aInstPos.xz - uTrail[i].xz;
+    float dist = length(d);
+    float rad = 1.55;
+    if (dist < rad) {
+      float f = 1.0 - dist / rad;
+      float str = f * f * uTrail[i].w * 1.45;
+      vec2 dir = (dist > 0.015) ? (d / dist) : vec2(cy, sy);
+      push += dir * str;
+    }
+  }
+  float bendMag = clamp(length(push), 0.0, 1.42);
+  vec2 bendDir = (length(push) > 0.001) ? normalize(push) : vec2(0.0);
+  float dropY = bendMag * bendMag * 0.36 * t * t * h;
+  lp.xz += bend + bendDir * (bendMag * t * t * h * 0.88);
+  lp.y -= dropY;
+
+  vec3 wp = aInstPos.xyz + lp;
+  vWP = wp;
+  vN = normalize(ln + vec3(bendDir.x, 0.25, bendDir.y) * bendMag * 0.5);
+  vUv = aUv;
+  vPart = aPart;
+  vHT = t;
+  vSeed = fract(ph * 0.37);
+  gl_Position = uVP * vec4(wp, 1.0);
+}`,
+`#version 300 es
+precision highp float;
+precision highp int;
+in vec3 vWP;
+in vec3 vN;
+in vec2 vUv;
+in float vPart;
+in float vHT;
+in float vSeed;
+uniform vec3 uCamPos;
+uniform vec3 uSunDir;
+uniform float uTime;
+uniform float uMist;
+uniform float uClipY;
+uniform int uOcc;
+out vec4 fragColor;
+${GLSL_ATMOS}
+void main() {
+  if (uClipY > 0.0 && vWP.y < -0.02) discard;
+  if (vPart > 1.5) {
+    // Tiny wispy copper-brown backlit seed panicle (delicate, NOT a solid blob!)
+    float dx = abs(vUv.x - 0.5) * 2.0;
+    float taper = sin(vUv.y * 3.14159);
+    float grain = fbm(vec2(vUv.x * 22.0, vUv.y * 32.0));
+    float a = (taper * 0.72 - dx) + (grain - 0.52) * 0.75;
+    if (a < 0.22) discard;
+  }
+  if (uOcc == 1) { fragColor = vec4(0.0, 0.0, 0.0, 1.0); return; }
+
+  vec3 V = normalize(uCamPos - vWP);
+  vec3 N = normalize(vN);
+  if (!gl_FrontFacing) N = -N;
+  float ndl = max(0.0, dot(N, uSunDir));
+  float sss = pow(max(0.0, dot(-V, uSunDir)), 4.5);
+  float rim = pow(1.0 - max(0.0, dot(N, V)), 2.5);
+
+  vec3 col;
+  if (vPart > 0.5 && vPart < 1.5) {
+    // Rich dark charcoal-chocolate cattail cylinder matching @MabraX 00:12
+    col = vec3(0.032, 0.019, 0.011) * (0.55 + 0.65 * ndl) + vec3(0.42, 0.24, 0.09) * rim * sss * 0.55;
+  } else if (vPart > 1.5) {
+    // Delicate warm copper-ochre seed head catching amber backlight
+    col = vec3(0.14, 0.085, 0.042) * (0.45 + 0.65 * ndl) + vec3(0.85, 0.48, 0.16) * (sss * 0.95 + rim * 0.25);
+  } else {
+    // Deep photographic dark swamp-olive marsh blades with warm sunlit tips & subtle dry-straw variation
+    vec3 greenBlade = mix(vec3(0.018, 0.025, 0.012), vec3(0.085, 0.115, 0.042), vHT);
+    vec3 dryBlade   = mix(vec3(0.032, 0.026, 0.015), vec3(0.14, 0.105, 0.048), vHT);
+    vec3 baseCol = mix(greenBlade, dryBlade, smoothstep(0.65, 0.95, vSeed));
+    col = baseCol * (0.28 + 0.65 * ndl) + vec3(0.55, 0.44, 0.15) * sss * (0.22 + 0.85 * vHT);
+  }
+  col = applySwampFog(col, vWP, uCamPos, uSunDir, uTime, uMist);
+  fragColor = vec4(col, 1.0);
+}`
+);
+
+// ---------- Dark Glossy Obsidian-Sepia Reflective Lagoon Water ----------
+const waterProg = makeProgram(
+`#version 300 es
+precision highp float;
+precision highp int;
+layout(location=0) in vec3 aPos;
+uniform mat4 uVP;
+out vec3 vWP;
+out vec4 vClip;
+void main() {
+  vWP = aPos;
+  vClip = uVP * vec4(aPos, 1.0);
+  gl_Position = vClip;
+}`,
+`#version 300 es
+precision highp float;
+precision highp int;
+in vec3 vWP;
+in vec4 vClip;
+uniform sampler2D uReflectTex;
+uniform vec3 uCamPos;
+uniform vec3 uSunDir;
+uniform float uTime;
+uniform float uMist;
+uniform vec4 uTrail[8];
+uniform vec2 uStumpRing[8];
+out vec4 fragColor;
+${GLSL_ATMOS}
+
+float waterH(vec2 p, float t) {
+  // Fine horizontal-stretched lagoon ripples matching @MabraX's silky dark water texture
+  float h = 0.0;
+  h += sin(p.y * 4.2 + sin(p.x * 1.1 + t * 0.35) * 1.2 + t * 0.95) * 0.0085;
+  h += sin(p.y * 9.6 - p.x * 2.2 - t * 1.45) * 0.0042;
+  h += (vnoise(p * vec2(1.6, 4.5) + vec2(t * 0.18, -t * 0.30)) - 0.5) * 0.011;
+  h += (vnoise(p * vec2(4.5, 11.5) - vec2(t * 0.35, t * 0.24)) - 0.5) * 0.0055;
+  // Expanding concentric wake rings trailing the camera
+  for (int i = 0; i < 6; i++) {
+    float d = length(p - uTrail[i].xz);
+    float ringR = 0.38 + float(i) * 0.52;
+    float env = exp(-abs(d - ringR) * 2.5) * exp(-d * 0.30) * uTrail[i].w;
+    h += sin(d * 16.0 - t * 5.2) * 0.014 * env;
+  }
+  // Delicate concentric rings lapping around emergent stumps
+  for (int i = 0; i < 8; i++) {
+    float d = length(p - uStumpRing[i]);
+    if (d < 3.0) {
+      float env = exp(-d * 1.45) * smoothstep(0.12, 0.45, d);
+      h += sin(d * 18.0 - t * 2.4 + float(i) * 1.9) * 0.0085 * env;
+    }
+  }
+  return h;
+}
+
+void main() {
+  vec2 p = vWP.xz;
+  float e = 0.045;
+  float h0 = waterH(p, uTime);
+  float hx = waterH(p + vec2(e, 0.0), uTime);
+  float hz = waterH(p + vec2(0.0, e), uTime);
+  vec3 N = normalize(vec3((h0 - hx) / e * 1.15, 1.0, (h0 - hz) / e * 1.40));
+
+  vec3 V = normalize(uCamPos - vWP);
+  float ndv = max(0.001, dot(N, V));
+  float fresnel = clamp(0.035 + 0.88 * pow(1.0 - ndv, 4.5), 0.035, 0.92);
+
+  vec2 ndc = (vClip.xy / vClip.w) * 0.5 + 0.5;
+  vec2 rUv = vec2(ndc.x, 1.0 - ndc.y) + N.xz * vec2(0.022, 0.068);
+  rUv = clamp(rUv, vec2(0.002), vec2(0.998));
+  vec3 refl = texture(uReflectTex, rUv).rgb;
+
+  // Deep dark obsidian-sepia swamp water (darkens smoothly in near foreground just like @MabraX!)
+  vec3 darkWater = vec3(0.016, 0.013, 0.009);
+  vec3 col = mix(darkWater, refl * 0.66, fresnel * 0.78 + 0.14);
+
+  // Shimmering broken golden-white sunset reflection path stretching down the lagoon!
+  vec3 H = normalize(uSunDir + V);
+  float ndh = max(0.0, dot(N, H));
+  float glintSharp = pow(ndh, 420.0) * 5.2;
+  float glintMid   = pow(ndh, 68.0)  * 0.52;
+  float glintWide  = pow(ndh, 16.0)  * 0.14;
+  col += vec3(1.0, 0.88, 0.62) * (glintSharp + glintMid) * (0.45 + 0.55 * fresnel)
+       + vec3(0.92, 0.70, 0.42) * glintWide * fresnel;
+
+  col = applySwampFog(col, vWP, uCamPos, uSunDir, uTime, uMist);
+  fragColor = vec4(col, 1.0);
+}`
+);
+
+// ---------- Subtle Realistic Bronze-Olive Floating Lily Pads ----------
+const lilyProg = makeProgram(
+`#version 300 es
+precision highp float;
+precision highp int;
+layout(location=0) in vec2 aQuad;
+layout(location=1) in vec4 aInst; // x, z, radius, yaw
+uniform mat4 uVP;
+uniform float uTime;
+uniform vec4 uTrail[8];
+out vec2 vL;
+out vec3 vWP;
+out float vSeed;
+void main() {
+  float r = aInst.z, yaw = aInst.w;
+  float cy = cos(yaw), sy = sin(yaw);
+  vec2 rot = vec2(aQuad.x*cy - aQuad.y*sy, aQuad.x*sy + aQuad.y*cy) * r;
+  float heave = sin(uTime * 1.4 + aInst.x * 1.9 + aInst.y * 1.4) * 0.005;
+  for (int i = 0; i < 4; i++) {
+    float d = length(aInst.xy - uTrail[i].xz);
+    if (d < 2.8) heave += sin(d * 11.0 - uTime * 5.0) * 0.016 * exp(-d * 0.9) * uTrail[i].w;
+  }
+  vec3 wp = vec3(aInst.x + rot.x, 0.011 + heave, aInst.y + rot.y);
+  vL = aQuad; vWP = wp; vSeed = fract(yaw * 0.73);
+  gl_Position = uVP * vec4(wp, 1.0);
+}`,
+`#version 300 es
+precision highp float;
+precision highp int;
+in vec2 vL;
+in vec3 vWP;
+in float vSeed;
+uniform vec3 uCamPos;
+uniform vec3 uSunDir;
+uniform float uTime;
+uniform float uMist;
+out vec4 fragColor;
+${GLSL_ATMOS}
+void main() {
+  float r = length(vL);
+  float ang = atan(vL.y, vL.x);
+  if (r > 0.96 + 0.03 * sin(ang * 5.0)) discard;
+  if (abs(ang) < 0.20 && r > 0.08) discard;
+  float veins = sin(ang * 16.0 + r * 3.0) * 0.5 + 0.5;
+  float rim = smoothstep(0.76, 0.98, r);
+  vec3 V = normalize(uCamPos - vWP);
+  vec3 N = normalize(vec3(vL.x * 0.16, 1.0, vL.y * 0.16));
+  float ndl = max(0.0, dot(N, uSunDir));
+  vec3 H = normalize(uSunDir + V);
+  float spec = pow(max(0.0, dot(N, H)), 56.0) * 0.55;
+  // Subtle dark olive-bronze lily pads catching warm golden sunset rim highlights!
+  vec3 padCol = mix(vec3(0.055, 0.062, 0.034), vec3(0.11, 0.11, 0.055), vSeed * 0.5 + veins * 0.25 + rim * 0.35);
+  padCol = padCol * (0.32 + 0.65 * ndl) + vec3(1.0, 0.84, 0.54) * (spec + rim * 0.12 * ndl);
+  padCol = applySwampFog(padCol, vWP, uCamPos, uSunDir, uTime, uMist);
+  fragColor = vec4(padCol, 1.0);
+}`
+);
+
+// ---------- Low-Lying Drifting Lagoon Ground Vapor ----------
+const mistProg = makeProgram(
+`#version 300 es
+precision highp float;
+precision highp int;
+layout(location=0) in vec2 aQuad;
+layout(location=1) in vec4 aInst; // xyz=center, w=scale
+uniform mat4 uVP;
+uniform vec3 uCamRight;
+uniform float uTime;
+out vec2 vUv;
+out vec3 vWP;
+out float vPh;
+void main() {
+  float ph = aInst.x * 0.61 + aInst.z * 0.37;
+  float drift = sin(uTime * 0.24 + ph) * 1.4;
+  vec3 c = aInst.xyz + vec3(drift, 0.0, 0.0);
+  vec3 wp = c + uCamRight * (aQuad.x * aInst.w * 2.8) + vec3(0.0, aQuad.y * aInst.w * 0.42, 0.0);
+  vUv = aQuad * 0.5 + 0.5; vWP = wp; vPh = ph;
+  gl_Position = uVP * vec4(wp, 1.0);
+}`,
+`#version 300 es
+precision highp float;
+precision highp int;
+in vec2 vUv;
+in vec3 vWP;
+in float vPh;
+uniform vec3 uCamPos;
+uniform vec3 uSunDir;
+uniform float uTime;
+uniform float uMist;
+out vec4 fragColor;
+${GLSL_ATMOS}
+void main() {
+  vec2 q = vUv * 2.0 - 1.0;
+  float r2 = dot(q, q);
+  if (r2 > 1.0) discard;
+  float rad = exp(-r2 * 3.0) * smoothstep(1.0, 0.40, r2);
+  float n = fbm(vUv * vec2(4.0, 2.2) + vec2(uTime * 0.05 + vPh, -uTime * 0.018));
+  float distFade = smoothstep(5.5, 13.0, length(vWP - uCamPos));
+  float alpha = rad * (0.35 + 0.70 * n) * 0.14 * uMist * distFade;
+  vec3 rd = normalize(vWP - uCamPos);
+  float sdot = max(0.0, dot(rd, uSunDir));
+  vec3 col = mix(vec3(0.45, 0.38, 0.31), vec3(1.0, 0.90, 0.70), pow(sdot, 2.6) * 0.85 + 0.10);
+  fragColor = vec4(col, alpha);
+}`
+);
+
+// ---------- Final Volumetric God-Rays + Halation + Filmic Grading ----------
+const postProg = makeProgram(
+`#version 300 es
+precision highp float;
+precision highp int;
+out vec2 vUv;
+void main() {
+  vec2 p = vec2((gl_VertexID == 1) ? 3.0 : -1.0, (gl_VertexID == 2) ? 3.0 : -1.0);
+  vUv = p * 0.5 + 0.5;
+  gl_Position = vec4(p, 0.0, 1.0);
+}`,
+`#version 300 es
+precision highp float;
+precision highp int;
+in vec2 vUv;
+uniform sampler2D uSceneTex;
+uniform sampler2D uOccTex;
+uniform vec2 uSunScreen;
+uniform float uSunVis;
+uniform float uRayStrength;
+uniform float uTime;
+out vec4 fragColor;
+
+vec3 acesFilm(vec3 x) {
+  const float a = 2.51, b = 0.03, c = 2.43, d = 0.59, e = 0.14;
+  return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+}
+
+void main() {
+  vec3 col = texture(uSceneTex, vUv).rgb;
+
+  // 72-tap volumetric crepuscular sun shafts cutting through the dark moss-draped cypresses
+  if (uSunVis > 0.01 && uRayStrength > 0.005) {
+    vec2 delta = (vUv - uSunScreen) * (0.96 / 72.0);
+    float dither = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233)) + uTime) * 43758.5453);
+    vec2 tc = vUv - delta * dither;
+    float decay = 1.0;
+    vec3 shafts = vec3(0.0);
+    for (int i = 0; i < 72; i++) {
+      tc -= delta;
+      vec2 stc = clamp(tc, vec2(0.001), vec2(0.999));
+      shafts += texture(uOccTex, stc).rgb * decay;
+      decay *= 0.968;
+    }
+    col += shafts * (0.0145 * uRayStrength * uSunVis) * vec3(1.0, 0.85, 0.55);
+  }
+
+  // Soft warm solar halation bloom ONLY on blazing highlights
+  vec2 px = 1.0 / vec2(textureSize(uSceneTex, 0));
+  vec3 bloom = vec3(0.0);
+  for (int dy = -2; dy <= 2; dy++) {
+    for (int dx = -2; dx <= 2; dx++) {
+      vec3 s = texture(uSceneTex, clamp(vUv + vec2(float(dx), float(dy)) * px * 5.2, vec2(0.001), vec2(0.999))).rgb;
+      float l = dot(s, vec3(0.299, 0.587, 0.114));
+      bloom += s * smoothstep(1.10, 2.4, l);
+    }
+  }
+  col += (bloom / 25.0) * 0.30;
+
+  // Authentic warm sepia-gold cinema grade (rich deep shadows, warm luminous highlights)
+  col = pow(max(col, vec3(0.0)), vec3(1.14));
+  col = acesFilm(col * 1.24);
+  // Subtle warm-sepia cinema split-tone (deep warm umber lows, champagne-gold highs)
+  float lum = dot(col, vec3(0.299, 0.587, 0.114));
+  col = mix(col, col * vec3(1.05, 0.98, 0.89), 0.32);
+  col = pow(max(col, vec3(0.0)), vec3(1.0 / 2.2));
+  vec2 vig = vUv * 2.0 - 1.0;
+  col *= (1.0 - dot(vig, vig) * 0.24);
+  fragColor = vec4(col, 1.0);
+}`
+);
+
+// ---------- Recursive Organic Swamp Tree & Stump Builder ----------
+class MeshAcc {
+  constructor() { this.pos=[]; this.norm=[]; this.uv=[]; this.col=[]; this.idx=[]; }
+  v(p, n, u, v, r, g, b, a=1) {
+    const id = this.pos.length / 3;
+    this.pos.push(p[0],p[1],p[2]); this.norm.push(n[0],n[1],n[2]);
+    this.uv.push(u,v); this.col.push(r,g,b,a);
+    return id;
+  }
+  tri(a,b,c){ this.idx.push(a,b,c); }
+  quad(a,b,c,d){ this.idx.push(a,b,c,a,c,d); }
+  upload() {
+    const vao = gl.createVertexArray();
+    gl.bindVertexArray(vao);
+    const bind = (loc, data, sz) => {
+      const b = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, b);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(loc);
+      gl.vertexAttribPointer(loc, sz, gl.FLOAT, false, 0, 0);
+    };
+    bind(0,this.pos,3); bind(1,this.norm,3); bind(2,this.uv,2); bind(3,this.col,4);
+    const ib = gl.createBuffer();
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint32Array(this.idx), gl.STATIC_DRAW);
+    gl.bindVertexArray(null);
+    return { vao, count: this.idx.length };
+  }
+}
+
+function addTube(acc, pts, rads, sides, col, fluteAmp=0) {
+  const n = pts.length, rings = [];
+  for (let i = 0; i < n; i++) {
+    const p = pts[i];
+    const t = i===0 ? sub3(pts[1],p) : (i===n-1 ? sub3(p,pts[n-2]) : sub3(pts[i+1],pts[i-1]));
+    const tang = norm3(t);
+    const ref = Math.abs(tang[0]) < 0.85 ? [1,0,0] : [0,0,1];
+    const ax = norm3(cross3(ref, tang)), ay = norm3(cross3(tang, ax));
+    const flT = Math.max(0, 1 - i / Math.max(1, n * 0.45));
+    rings.push(acc.pos.length / 3);
+    for (let s = 0; s <= sides; s++) {
+      const a = TAU * s / sides;
+      const fl = 1 + fluteAmp * flT * (0.6*Math.sin(a*5) + 0.4*Math.cos(a*3 + 1.1));
+      const d = add3(mul3(ax, Math.cos(a)), mul3(ay, Math.sin(a)));
+      acc.v(add3(p, mul3(d, rads[i]*fl)), d, s/sides*2, i*0.5, col[0], col[1], col[2], 1);
+    }
+  }
+  for (let i = 0; i < n - 1; i++) {
+    const a = rings[i], b = rings[i+1];
+    for (let s = 0; s < sides; s++) acc.quad(a+s, a+s+1, b+s+1, b+s);
+  }
+}
+
+function addMossClump(mossAcc, top, dLen, hw) {
+  const yaw = rand() * PI;
+  const rx = Math.cos(yaw) * hw, rz = Math.sin(yaw) * hw;
+  for (let c = 0; c < 2; c++) {
+    const cx = c===0 ? rx : -rz, cz = c===0 ? rz : rx;
+    const nv = norm3([-cz, 0, cx]);
+    const v0 = mossAcc.v([top[0]-cx, top[1], top[2]-cz], nv, 0, 0, 1,1,1,1);
+    const v1 = mossAcc.v([top[0]+cx, top[1], top[2]+cz], nv, 1, 0, 1,1,1,1);
+    const v2 = mossAcc.v([top[0]+cx*0.7, top[1]-dLen, top[2]+cz*0.7], nv, 1, 1, 1,1,1,1);
+    const v3 = mossAcc.v([top[0]-cx*0.7, top[1]-dLen, top[2]-cz*0.7], nv, 0, 1, 1,1,1,1);
+    mossAcc.quad(v0, v1, v2, v3);
+  }
+}
+
+function addLeafCluster(leafAcc, center, sz) {
+  for (let c = 0; c < 2; c++) {
+    const a = rand() * TAU;
+    const rx = Math.cos(a) * sz, rz = Math.sin(a) * sz;
+    const tilt = (rand() - 0.5) * sz * 0.45;
+    const v0 = leafAcc.v([center[0]-rx, center[1]-sz*0.42+tilt, center[2]-rz], [0,1,0], 0, 0, 1,1,1,1);
+    const v1 = leafAcc.v([center[0]+rx, center[1]-sz*0.42-tilt, center[2]+rz], [0,1,0], 1, 0, 1,1,1,1);
+    const v2 = leafAcc.v([center[0]+rx, center[1]+sz*0.48-tilt, center[2]+rz], [0,1,0], 1, 1, 1,1,1,1);
+    const v3 = leafAcc.v([center[0]-rx, center[1]+sz*0.48+tilt, center[2]-rz], [0,1,0], 0, 1, 1,1,1,1);
+    leafAcc.quad(v0, v1, v2, v3);
+  }
+}
+
+function addRecursiveBranch(barkAcc, leafAcc, mossAcc, start, dir, len, rad, depth, mossProb, lowArchLimb = null) {
+  const segs = depth === 0 ? 10 : (depth === 1 ? 6 : 3);
+  const pts = [start.slice()], rads = [rad];
+  let cur = start.slice(), d = norm3(dir);
+  for (let i = 1; i <= segs; i++) {
+    const t = i / segs;
+    const jitter = depth === 0 ? 0.14 : (depth === 1 ? 0.24 : 0.34);
+    d = norm3([
+      d[0] + (rand() - 0.5) * jitter,
+      d[1] + (rand() - 0.42) * jitter * 0.65 + (depth === 1 ? 0.08 * Math.sin(t * PI) : 0.0),
+      d[2] + (rand() - 0.5) * jitter
+    ]);
+    cur = add3(cur, mul3(d, len / segs));
+    pts.push(cur.slice());
+    // Smooth natural root flare right inside the continuous single trunk spine (zero weld seam!)
+    const flare = depth === 0 ? (1.0 + Math.pow(Math.max(0.0, 1.0 - t * 4.5), 2.0) * 0.55) : 1.0;
+    rads.push(rad * flare * Math.max(0.18, 1.0 - t * 0.78));
+  }
+  const sides = depth === 0 ? 9 : (depth === 1 ? 5 : 3);
+  addTube(barkAcc, pts, rads, sides, [0.09, 0.072, 0.056], depth === 0 ? 0.24 : 0.0);
+
+  if (depth === 0 && lowArchLimb) {
+    // Attach low sweeping limb seamlessly at the EXACT spine vertex pts[3] (zero gap!)
+    const aIdx = Math.min(segs - 2, Math.max(2, Math.round(lowArchLimb.frac * segs)));
+    addRecursiveBranch(barkAcc, leafAcc, mossAcc, pts[aIdx], lowArchLimb.dir, lowArchLimb.len, rads[aIdx] * 0.52, 1, 0.95);
+  }
+
+  if (depth === 1 && rand() < mossProb) {
+    const mCount = 1 + Math.floor(rand() * 2.6);
+    for (let m = 0; m < mCount; m++) {
+      const idx = 1 + Math.floor(rand() * (segs - 1));
+      const p = pts[idx];
+      if (p[1] > 2.2) {
+        const dLen = Math.min(p[1] - 0.85, 0.9 + rand() * 2.2);
+        addMossClump(mossAcc, p, dLen, 0.14 + rand() * 0.20);
+      }
+    }
+  }
+
+  if (depth < 3) {
+    const forks = depth === 0 ? (5 + Math.floor(rand() * 3)) : (depth === 1 ? (2 + Math.floor(rand() * 2)) : 2);
+    for (let f = 0; f < forks; f++) {
+      const idx = depth === 0 ? Math.max(3, Math.floor((0.36 + (f / forks) * 0.60) * segs))
+                              : Math.max(1, Math.floor((0.40 + (f / forks) * 0.56) * segs));
+      const az = rand() * TAU;
+      const spread = depth === 0 ? 0.78 : (depth === 1 ? 0.68 : 0.82);
+      const upBias = depth === 0 ? (0.26 + rand() * 0.42) : (0.14 + rand() * 0.45);
+      const childDir = norm3([
+        d[0] * 0.42 + Math.cos(az) * spread,
+        upBias,
+        d[2] * 0.42 + Math.sin(az) * spread
+      ]);
+      const childLen = len * (depth === 0 ? (0.42 + rand() * 0.18) : (0.56 + rand() * 0.22));
+      addRecursiveBranch(barkAcc, leafAcc, mossAcc, pts[idx], childDir, childLen, rads[idx] * 0.62, depth + 1, mossProb * 0.85);
+    }
+  }
+  if (depth >= 2) {
+    const tip = pts[segs];
+    if (tip[1] > 2.4) {
+      addLeafCluster(leafAcc, tip, 0.42 + rand() * 0.40);
+      if (depth === 3) addLeafCluster(leafAcc, pts[Math.max(1, segs - 1)], 0.34 + rand() * 0.32);
+    }
+  }
+}
+
+function addRealSwampTree(barkAcc, leafAcc, mossAcc, base, height, radius, leanDir, seed, mossProb = 0.85, lowArchLimb = null) {
+  srand(seed * 9973 + 17);
+  const startP = [base[0], -0.45, base[2]];
+  const mainDir = norm3([leanDir[0] * 0.38, 1.0, leanDir[2] * 0.38]);
+  addRecursiveBranch(barkAcc, leafAcc, mossAcc, startP, mainDir, height + 0.45, radius, 0, mossProb, lowArchLimb);
+}
+
+function addGnarledStump(barkAcc, base, height, radius, lean, seed) {
+  srand(seed * 4999 + 31);
+  const segs = 22, rings = 10, starts = [];
+  for (let r = 0; r <= rings; r++) {
+    const t = r / rings;
+    starts.push(barkAcc.pos.length / 3);
+    for (let s = 0; s <= segs; s++) {
+      const a = TAU * s / segs;
+      // Organic rugged broken log profile — uneven weathered bark crown, NOT sharp spikes!
+      const crown = 0.78 + 0.28 * Math.sin(a * 2.0 + seed) + 0.16 * Math.cos(a * 3.0 - seed * 0.7) + 0.09 * Math.sin(a * 6.0);
+      const y = -0.35 + t * (height * (1.0 - t * 0.35 + t * 0.35 * crown) + 0.35);
+      const gnarl = 1.0 + 0.12 * Math.sin(t * 7.0 + a * 3.0 + seed) + 0.07 * Math.cos(t * 13.0 - a * 5.0 + seed);
+      const rootFlare = 1.0 + Math.pow(Math.max(0, 1.0 - t * 2.2), 2.0) * (0.48 + 0.25 * Math.sin(a * 4.0 + seed));
+      const rad = radius * rootFlare * gnarl * Math.max(0.42, 1.0 - t * 0.42);
+      const cx = base[0] + lean[0] * t * t + Math.sin(t * PI) * 0.08;
+      const cz = base[2] + lean[2] * t * t;
+      const dir = [Math.cos(a), 0, Math.sin(a)];
+      barkAcc.v([cx + dir[0]*rad, y, cz + dir[2]*rad], dir, s/segs * 2, t * 2.2, 0.10, 0.082, 0.065, 1);
+    }
+  }
+  for (let r = 0; r < rings; r++) for (let s = 0; s < segs; s++)
+    barkAcc.quad(starts[r]+s, starts[r]+s+1, starts[r+1]+s+1, starts[r+1]+s);
+  const tc = barkAcc.v([base[0]+lean[0], height*0.86, base[2]+lean[2]], [0,1,0], 0.5, 0.5, 0.07, 0.055, 0.042, 1);
+  for (let s = 0; s < segs; s++) barkAcc.tri(tc, starts[rings]+s, starts[rings]+s+1);
+}
+
+// ---------- Assemble Authentic Swamp Forest Lagoon ----------
+const barkAcc = new MeshAcc(), leafAcc = new MeshAcc(), mossAcc = new MeshAcc();
+const stumpRings = [];
+
+// 1. Iconic Foreground & Midground Swamp Trees (exact framing from @MabraX 00:01, 00:27, 00:37!)
+// Left foreground gnarled tree arching low across the upper-left sky (00:01)
+addRealSwampTree(barkAcc, leafAcc, mossAcc, [-5.4, 0, 5.4], 10.8, 0.30, [0.95, 0, -0.25], 11, 0.95, { frac: 0.34, dir: [0.88, 0.34, -0.20], len: 4.8 });
+// Right foreground slender twisted twin swamp trees framing the reed bed
+addRealSwampTree(barkAcc, leafAcc, mossAcc, [6.2, 0, 1.6], 11.4, 0.26, [-0.55, 0, -0.18], 23, 0.90, { frac: 0.38, dir: [-0.84, 0.32, -0.22], len: 4.2 });
+addRealSwampTree(barkAcc, leafAcc, mossAcc, [7.6, 0, -2.5], 10.6, 0.22, [-0.40, 0, 0.15], 29, 0.85);
+// Iconic central-right crooked leaning tree with horizontal bridging limb (seen at 00:37!)
+addRealSwampTree(barkAcc, leafAcc, mossAcc, [1.2, 0, -18.8], 10.2, 0.24, [-0.85, 0, 0.15], 53, 0.92, { frac: 0.28, dir: [0.92, 0.20, 0.12], len: 4.6 });
+// Left mid-lagoon cluster framing 00:27 & 00:37
+addRealSwampTree(barkAcc, leafAcc, mossAcc, [-7.2, 0, -8.5], 11.8, 0.29, [0.55, 0, 0.18], 37, 0.90);
+addRealSwampTree(barkAcc, leafAcc, mossAcc, [-4.8, 0, -16.5], 11.2, 0.25, [0.45, 0, -0.10], 41, 0.88);
+addRealSwampTree(barkAcc, leafAcc, mossAcc, [6.8, 0, -14.2], 11.6, 0.27, [-0.60, 0, 0.12], 67, 0.90);
+
+// 2. Dense Lush Distant Swamp Forest Ring & Wooded Shoreline (68 trees from Z=-14..-62 -> ZERO bare horizon!)
+for (let i = 0; i < 68; i++) {
+  const rt = i / 68;
+  const tx = (hash2(i * 19, 7) - 0.5) * 62.0;
+  const tz = -15.0 - rt * 46.0 - hash2(i * 11, 3) * 6.0;
+  // Keep a delicate narrow luminous sun corridor clear in the near-midground (-15..-26m)
+  if (Math.abs(tx - 0.6) < 2.2 && tz > -26.0) continue;
+  const th = 7.8 + hash2(i * 13, 17) * 6.8;
+  const tr = 0.15 + hash2(i * 29, 11) * 0.15;
+  const lx = (hash2(i * 7, 23) - 0.5) * 1.1;
+  const lz = (hash2(i * 5, 29) - 0.5) * 0.7;
+  addRealSwampTree(barkAcc, leafAcc, mossAcc, [tx, 0, tz], th, tr, [lx, 0, lz], 200 + i * 17, 0.72);
+}
+
+// 3. Low Dark Muddy Swamp Bank Hummocks along the far shoreline so trees rise from misty banks!
+for (let i = 0; i < 18; i++) {
+  const bx = -44.0 + i * 5.2 + (hash(i * 7.1) - 0.5) * 2.5;
+  const bz = -36.0 - hash(i * 11.3) * 16.0;
+  const br = 3.2 + hash(i * 5.7) * 3.8;
+  const bh = 0.45 + hash(i * 3.9) * 0.65;
+  const segs = 10;
+  const topV = barkAcc.v([bx, bh, bz], [0,1,0], 0.5, 0.5, 0.06, 0.055, 0.04, 1);
+  const rim = [];
+  for (let s = 0; s <= segs; s++) {
+    const a = TAU * s / segs;
+    const rr = br * (0.8 + 0.25 * Math.sin(a * 3 + i));
+    rim.push(barkAcc.v([bx + Math.cos(a)*rr, -0.25, bz + Math.sin(a)*rr], [Math.cos(a)*0.3, 0.95, Math.sin(a)*0.3], s/segs, 1, 0.05, 0.045, 0.032, 1));
+  }
+  for (let s = 0; s < segs; s++) barkAcc.tri(topV, rim[s], rim[s+1]);
+}
+
+// 4. Iconic Weathered Gnarled Broken Stumps & Cypress Knees!
+const stumpDefs = [
+  [[-2.4, 0, -1.6], 2.05, 0.34, [0.16, 0, -0.08], 17],   // Mid-left hero snag (00:01)
+  [[ 3.8, 0, -18.8], 2.15, 0.48, [-0.22, 0, 0.10], 29],  // Thick dark right stump (00:37!)
+  [[-4.2, 0, -15.8], 1.75, 0.32, [0.18, 0, 0.12], 43],   // Left snag (00:27)
+  [[ 1.5, 0, -10.8], 1.15, 0.24, [-0.10, 0, -0.08], 61], // Low snag in mid channel
+  [[-6.0, 0, 2.0],  1.25, 0.28, [0.14, 0, 0.05], 79],
+  [[ 6.2, 0, -5.2], 1.45, 0.30, [-0.12, 0, 0.08], 91],
+  [[-1.2, 0, -21.5], 0.95, 0.22, [0.08, 0, 0.05], 103],
+  [[ 2.8, 0, -23.4], 1.10, 0.26, [-0.10, 0, -0.06], 117],
+];
+for (const s of stumpDefs) {
+  addGnarledStump(barkAcc, s[0], s[1], s[2], s[3], s[4]);
+  stumpRings.push(s[0][0], s[0][2]);
+}
+
+const barkMesh = barkAcc.upload();
+const leafMesh = leafAcc.upload();
+const mossMesh = mossAcc.upload();
+
+// ---------- 6,200+ Ultra-Fine Photographic Reeds & Slender Cattails ----------
+const reedGeom = (() => {
+  const pos=[], norm=[], uv=[], part=[], idx=[];
+  const addV = (p, n, u, v, pt) => {
+    const id = pos.length / 3;
+    pos.push(p[0],p[1],p[2]); norm.push(n[0],n[1],n[2]); uv.push(u,v); part.push(pt);
+    return id;
+  };
+  // Razor-thin gracefully tapering reed blade (width 0.011m -> 0.001m!)
+  const segs = 6;
+  let pl = -1, pr = -1;
+  for (let s = 0; s <= segs; s++) {
+    const t = s / segs;
+    const w = 0.0115 * (1.0 - t * 0.90);
+    const vl = addV([-w, t, 0], [0, 0.15, 1], 0, t, 0);
+    const vr = addV([ w, t, 0], [0, 0.15, 1], 1, t, 0);
+    if (s > 0) idx.push(pl, pr, vr, pl, vr, vl);
+    pl = vl; pr = vr;
+  }
+  // Slender dark velvety cattail spike (radius 0.0145m, half the cartoon thickness!)
+  const cSides = 6, cRings = 3, cStart = [];
+  for (let r = 0; r <= cRings; r++) {
+    const u = r / cRings;
+    const y = 0.72 + u * 0.18;
+    const rad = 0.0145 * Math.sin(u * PI * 0.86 + 0.22);
+    cStart.push(pos.length / 3);
+    for (let s = 0; s <= cSides; s++) {
+      const a = TAU * s / cSides;
+      addV([Math.cos(a)*rad, y, Math.sin(a)*rad], [Math.cos(a), 0, Math.sin(a)], s/cSides, u, 1);
+    }
+  }
+  for (let r = 0; r < cRings; r++) for (let s = 0; s < cSides; s++) {
+    const a = cStart[r]+s, b = cStart[r]+s+1, c = cStart[r+1]+s+1, d = cStart[r+1]+s;
+    idx.push(a,b,c,a,c,d);
+  }
+  // Tiny delicate copper seed panicle (0.032m wide, NOT a giant feather!)
+  for (let ci = 0; ci < 2; ci++) {
+    const dx = ci===0 ? 0.034 : 0, dz = ci===0 ? 0 : 0.034;
+    const v0 = addV([-dx, 0.80, -dz], [0,0.5,1], 0, 0, 2);
+    const v1 = addV([ dx, 0.80,  dz], [0,0.5,1], 1, 0, 2);
+    const v2 = addV([ dx, 1.00,  dz], [0,0.5,1], 1, 1, 2);
+    const v3 = addV([-dx, 1.00, -dz], [0,0.5,1], 0, 1, 2);
+    idx.push(v0,v1,v2,v0,v2,v3);
+  }
+
+  const instPos = [], instAttr = [];
+  const pushStalk = (x, z, seed, tallBoost = 1.0) => {
+    const h = (0.95 + hash(seed * 3.1) * 1.25) * tallBoost;
+    const yaw = hash(seed * 7.3) * TAU;
+    const lean = 0.18 + hash(seed * 11.7) * 0.42;
+    const ph = hash(seed * 17.9) * TAU;
+    const r = hash(seed * 23.1);
+    // 80% pure slender reed blades, 14% dark cattails, 6% tiny backlit seed tufts
+    const kind = r < 0.14 ? 1.0 : (r < 0.20 ? 2.0 : 0.0);
+    instPos.push(x, 0, z, h);
+    instAttr.push(yaw, lean, ph, kind);
+  };
+
+  let sId = 1;
+  // 1. Dense hero navigable reed & cattail marsh bed along 00:07-00:22 glide path (~3,400 stalks!)
+  for (let cl = 0; cl < 72; cl++) {
+    const t = cl / 72;
+    const cx = 0.8 + hash2(cl * 17, 3) * 5.6;
+    const cz = 5.4 - t * 15.8 + (hash2(cl * 23, 9) - 0.5) * 1.8;
+    for (let k = 0; k < 46; k++) {
+      const a = hash(sId * 1.7) * TAU;
+      const d = Math.sqrt(hash(sId * 2.9)) * 0.92;
+      pushStalk(cx + Math.cos(a)*d, cz + Math.sin(a)*d, sId++, 1.04);
+    }
+  }
+  // 2. Left & right channel reed edges + mid-lagoon marsh clusters (~2,900 stalks!)
+  for (let cl = 0; cl < 68; cl++) {
+    const side = (cl % 2 === 0) ? 1 : -1;
+    const cx = side * (3.0 + hash2(cl * 29, 11) * 11.0);
+    const cz = 11.5 - (cl / 68) * 38.0;
+    for (let k = 0; k < 42; k++) {
+      const a = hash(sId * 1.9) * TAU;
+      const d = Math.sqrt(hash(sId * 3.3)) * 1.25;
+      pushStalk(cx + Math.cos(a)*d, cz + Math.sin(a)*d, sId++, 0.98);
+    }
+  }
+
+  const vao = gl.createVertexArray();
+  gl.bindVertexArray(vao);
+  const bind = (loc, data, sz, div=0) => {
+    const b = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, b);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc, sz, gl.FLOAT, false, 0, 0);
+    if (div) gl.vertexAttribDivisor(loc, div);
+  };
+  bind(0,pos,3); bind(1,norm,3); bind(2,uv,2); bind(3,part,1);
+  bind(4,instPos,4,1); bind(5,instAttr,4,1);
+  const ib = gl.createBuffer();
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint32Array(idx), gl.STATIC_DRAW);
+  gl.bindVertexArray(null);
+  return { vao, count: idx.length, instances: instPos.length / 4 };
+})();
+
+// ---------- Water Plane ----------
+const waterMesh = (() => {
+  const pos=[], idx=[], ext=90, g=44;
+  for (let z=0;z<=g;z++) for (let x=0;x<=g;x++) pos.push(-ext+(x/g)*ext*2, 0, -ext+(z/g)*ext*2);
+  for (let z=0;z<g;z++) for (let x=0;x<g;x++) {
+    const a=z*(g+1)+x, b=a+1, c=a+(g+1)+1, d=a+(g+1);
+    idx.push(a,b,c,a,c,d);
+  }
+  const vao = gl.createVertexArray();
+  gl.bindVertexArray(vao);
+  const vb = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, vb);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(pos), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+  const ib = gl.createBuffer();
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint32Array(idx), gl.STATIC_DRAW);
+  gl.bindVertexArray(null);
+  return { vao, count: idx.length };
+})();
+
+// ---------- 84 Realistic Floating Lily Pads ----------
+const lilyMesh = (() => {
+  const quad = [-1,-1, 1,-1, 1,1, -1,-1, 1,1, -1,1], inst = [];
+  for (let i = 0; i < 84; i++) {
+    let lx, lz;
+    if (i < 34) {
+      lx = -3.6 + hash2(i * 11, 5) * 3.4;
+      lz = 2.4 + hash2(i * 17, 7) * 6.8;
+    } else if (i < 68) {
+      const k = i - 34;
+      lx = -1.4 + hash2(k * 13, 19) * 5.2;
+      lz = -10.5 - hash2(k * 23, 3) * 8.4;
+    } else {
+      const k = i - 68;
+      lx = -4.2 + hash2(k * 31, 13) * 7.8;
+      lz = -3.0 - hash2(k * 7, 29) * 7.5;
+    }
+    const r = 0.11 + hash2(i * 29, 17) * 0.16;
+    inst.push(lx, lz, r, hash2(i * 41, 3) * TAU);
+  }
+  const vao = gl.createVertexArray();
+  gl.bindVertexArray(vao);
+  const qb = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, qb);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(quad), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+  const ib = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, ib);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(inst), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 0, 0);
+  gl.vertexAttribDivisor(1, 1);
+  gl.bindVertexArray(null);
+  return { vao, instances: inst.length / 4 };
+})();
+
+// ---------- Drifting Low-Lying Lagoon Vapor Sheets ----------
+const mistMesh = (() => {
+  const quad = [-1,-1, 1,-1, 1,1, -1,-1, 1,1, -1,1], inst = [];
+  for (let i = 0; i < 24; i++) {
+    const mx = (hash2(i * 17, 5) - 0.5) * 30.0;
+    const mz = -8.0 - (i / 24) * 34.0;
+    const my = 0.55 + hash2(i * 29, 3) * 1.15;
+    const sc = 3.6 + hash2(i * 11, 19) * 4.2;
+    inst.push(mx, my, mz, sc);
+  }
+  const vao = gl.createVertexArray();
+  gl.bindVertexArray(vao);
+  const qb = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, qb);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(quad), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+  const ib = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, ib);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(inst), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 0, 0);
+  gl.vertexAttribDivisor(1, 1);
+  gl.bindVertexArray(null);
+  return { vao, instances: inst.length / 4 };
+})();
+
+const emptyVao = gl.createVertexArray();
+
+function makeFBO(w, h) {
+  const fbo = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+  const tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+  const rb = gl.createRenderbuffer();
+  gl.bindRenderbuffer(gl.RENDERBUFFER, rb);
+  gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, w, h);
+  gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, rb);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  return { fbo, tex, rb, w, h };
+}
+
+let sceneFbo, reflFbo, occFbo;
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = Math.max(2, Math.floor(window.innerWidth * dpr));
+  const h = Math.max(2, Math.floor(window.innerHeight * dpr));
+  canvas.width = w; canvas.height = h;
+  sceneFbo = makeFBO(w, h);
+  reflFbo = makeFBO(Math.max(320, w >> 1), Math.max(180, h >> 1));
+  occFbo = makeFBO(Math.max(320, w >> 1), Math.max(180, h >> 1));
+}
+window.addEventListener('resize', resize);
+resize();
+
+// ---------- 39-Second Tour & Interactive State ----------
+const TOUR_LEN = 39.0;
+const state = {
+  mode: 'tour', playing: true, tourTime: 1.0,
+  sunElDeg: 13.8, rays: 1.05, mist: 1.0, wind: 1.0,
+  camPos: [0, 1.15, 10.6], yaw: 0.04, pitch: 0.03,
+  keys: {}, dragging: false, lastX: 0, lastY: 0,
+  trail: Array.from({ length: 8 }, () => [0, 1.15, 10.6, 1.0]),
+  trailTimer: 0
+};
+
+function sampleTour(t) {
+  t = clamp(t, 0, TOUR_LEN);
+  let eye, target;
+  if (t <= 7.0) {
+    const s = smoothstep(t / 7.0);
+    eye = [mix(-0.4, 2.0, s), mix(1.16, 1.04, s), mix(10.8, 3.2, s)];
+    target = [mix(1.0, 2.6, s), mix(1.85, 1.55, s), -26.0];
+  } else if (t <= 22.0) {
+    const u = (t - 7.0) / 15.0, s = smoothstep(u);
+    const weave = Math.sin(u * PI) * 1.35;
+    eye = [2.0 + weave - s * 1.2, 1.02 + Math.sin(u * TAU) * 0.04, mix(3.2, -8.4, s)];
+    target = [mix(2.6, 1.0, s), 1.50 + Math.sin(u * PI) * 0.16, -28.0];
+  } else {
+    const u = (t - 22.0) / 17.0, s = smoothstep(u);
+    eye = [mix(0.8, -1.2, s), mix(1.06, 1.22, s), mix(-8.4, -11.6, s)];
+    target = [mix(1.0, 2.4, s), mix(1.75, 2.05, s), -32.0];
+  }
+  return { eye, target };
+}
+
+const params = new URLSearchParams(location.search);
+if (params.has('t')) state.tourTime = clamp(parseFloat(params.get('t')) || 0, 0, TOUR_LEN);
+if (params.get('pause') === '1') state.playing = false;
+
+const btnTour = document.getElementById('btnTour');
+const btnExplore = document.getElementById('btnExplore');
+const btnTweaks = document.getElementById('btnTweaks');
+const btnPlay = document.getElementById('btnPlay');
+const timeline = document.getElementById('timeline');
+const timeLabel = document.getElementById('timeLabel');
+const tweakDrawer = document.getElementById('tweakDrawer');
+
+function setMode(m) {
+  state.mode = m;
+  btnTour.classList.toggle('active', m === 'tour');
+  btnExplore.classList.toggle('active', m === 'explore');
+  if (m === 'explore') {
+    const { eye, target } = sampleTour(state.tourTime);
+    state.camPos = eye.slice();
+    const d = norm3(sub3(target, eye));
+    state.yaw = Math.atan2(d[0], -d[2]);
+    state.pitch = Math.asin(clamp(d[1], -0.8, 0.8));
+  }
+}
+btnTour.onclick = () => setMode('tour');
+btnExplore.onclick = () => setMode('explore');
+btnTweaks.onclick = () => { tweakDrawer.classList.toggle('open'); btnTweaks.classList.toggle('active', tweakDrawer.classList.contains('open')); };
+btnPlay.onclick = () => { state.playing = !state.playing; btnPlay.textContent = state.playing ? 'Pause' : 'Play'; };
+if (!state.playing) btnPlay.textContent = 'Play';
+timeline.oninput = () => {
+  state.tourTime = parseFloat(timeline.value);
+  setMode('tour');
+  for (let i = 0; i < 8; i++) {
+    const st = sampleTour(Math.max(0, state.tourTime - i * 0.25));
+    state.trail[i] = [st.eye[0], st.eye[1], st.eye[2], 1.0 - i * 0.11];
+  }
+};
+document.getElementById('slSunEl').oninput = e => { state.sunElDeg = parseFloat(e.target.value); document.getElementById('valSunEl').textContent = state.sunElDeg.toFixed(1)+'°'; };
+document.getElementById('slRays').oninput = e => { state.rays = parseFloat(e.target.value); document.getElementById('valRays').textContent = state.rays.toFixed(2); };
+document.getElementById('slMist').oninput = e => { state.mist = parseFloat(e.target.value); document.getElementById('valMist').textContent = state.mist.toFixed(2); };
+document.getElementById('slWind').oninput = e => { state.wind = parseFloat(e.target.value); document.getElementById('valWind').textContent = state.wind.toFixed(2); };
+
+window.addEventListener('keydown', e => { const k = e.key.toLowerCase(); state.keys[k] = true; if ('wasd'.includes(k) && state.mode === 'tour') setMode('explore'); });
+window.addEventListener('keyup', e => { state.keys[e.key.toLowerCase()] = false; });
+canvas.addEventListener('pointerdown', e => { state.dragging = true; state.lastX = e.clientX; state.lastY = e.clientY; if (state.mode === 'tour') setMode('explore'); });
+window.addEventListener('pointerup', () => { state.dragging = false; });
+window.addEventListener('pointermove', e => {
+  if (!state.dragging) return;
+  state.yaw += (e.clientX - state.lastX) * 0.0045;
+  state.pitch = clamp(state.pitch - (e.clientY - state.lastY) * 0.0035, -0.55, 0.65);
+  state.lastX = e.clientX; state.lastY = e.clientY;
+});
+
+for (let i = 0; i < 8; i++) {
+  const st = sampleTour(Math.max(0, state.tourTime - i * 0.25));
+  state.trail[i] = [st.eye[0], st.eye[1], st.eye[2], 1.0 - i * 0.11];
+}
+
+function drawPass(vp, invVp, camPos, sunDir, elapsed, clipY, occMode) {
+  const trailFlat = new Float32Array(32);
+  for (let i = 0; i < 8; i++) {
+    trailFlat[i*4]=state.trail[i][0]; trailFlat[i*4+1]=state.trail[i][1];
+    trailFlat[i*4+2]=state.trail[i][2]; trailFlat[i*4+3]=state.trail[i][3];
+  }
+
+  gl.disable(gl.DEPTH_TEST); gl.depthMask(false);
+  gl.useProgram(skyProg.prog);
+  gl.uniformMatrix4fv(skyProg.u.uInvVP, false, invVp);
+  gl.uniform3fv(skyProg.u.uCamPos, camPos);
+  gl.uniform3fv(skyProg.u.uSunDir, sunDir);
+  gl.uniform1f(skyProg.u.uMist, state.mist);
+  gl.uniform1i(skyProg.u.uOcc, occMode);
+  gl.bindVertexArray(emptyVao);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  gl.enable(gl.DEPTH_TEST); gl.depthMask(true);
+
+  gl.disable(gl.CULL_FACE);
+  gl.useProgram(solidProg.prog);
+  gl.uniformMatrix4fv(solidProg.u.uVP, false, vp);
+  gl.uniform3fv(solidProg.u.uCamPos, camPos);
+  gl.uniform3fv(solidProg.u.uSunDir, sunDir);
+  gl.uniform1f(solidProg.u.uTime, elapsed);
+  gl.uniform1f(solidProg.u.uWind, state.wind);
+  gl.uniform1f(solidProg.u.uMist, state.mist);
+  gl.uniform1f(solidProg.u.uClipY, clipY);
+  gl.uniform1i(solidProg.u.uOcc, occMode);
+
+  gl.uniform1i(solidProg.u.uKind, 0);
+  gl.bindVertexArray(barkMesh.vao);
+  gl.drawElements(gl.TRIANGLES, barkMesh.count, gl.UNSIGNED_INT, 0);
+
+  gl.uniform1i(solidProg.u.uKind, 2);
+  gl.bindVertexArray(leafMesh.vao);
+  gl.drawElements(gl.TRIANGLES, leafMesh.count, gl.UNSIGNED_INT, 0);
+
+  gl.useProgram(reedProg.prog);
+  gl.uniformMatrix4fv(reedProg.u.uVP, false, vp);
+  gl.uniform3fv(reedProg.u.uCamPos, camPos);
+  gl.uniform3fv(reedProg.u.uSunDir, sunDir);
+  gl.uniform1f(reedProg.u.uTime, elapsed);
+  gl.uniform1f(reedProg.u.uWind, state.wind);
+  gl.uniform1f(reedProg.u.uMist, state.mist);
+  gl.uniform1f(reedProg.u.uClipY, clipY);
+  gl.uniform1i(reedProg.u.uOcc, occMode);
+  gl.uniform4fv(reedProg.u.uTrail, trailFlat);
+  gl.bindVertexArray(reedGeom.vao);
+  gl.drawElementsInstanced(gl.TRIANGLES, reedGeom.count, gl.UNSIGNED_INT, 0, reedGeom.instances);
+
+  gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(false);
+  gl.useProgram(solidProg.prog);
+  gl.uniform1i(solidProg.u.uKind, 1);
+  gl.bindVertexArray(mossMesh.vao);
+  gl.drawElements(gl.TRIANGLES, mossMesh.count, gl.UNSIGNED_INT, 0);
+  gl.depthMask(true); gl.disable(gl.BLEND);
+}
+
+let lastMs = performance.now();
+let animElapsed = state.tourTime;
+const fmtSec = s => '00:' + String(Math.floor(s)).padStart(2, '0');
+
+function render(nowMs) {
+  const dt = Math.min(0.05, (nowMs - lastMs) * 0.001);
+  lastMs = nowMs;
+  if (state.playing) animElapsed += dt;
+
+  let eye, target;
+  if (state.mode === 'tour') {
+    if (state.playing) state.tourTime = (state.tourTime + dt) % TOUR_LEN;
+    const cam = sampleTour(state.tourTime);
+    eye = cam.eye; target = cam.target;
+    timeline.value = state.tourTime.toFixed(2);
+    timeLabel.textContent = `${fmtSec(state.tourTime)} / 00:39`;
+  } else {
+    const fwd = [Math.sin(state.yaw), 0, -Math.cos(state.yaw)];
+    const right = [Math.cos(state.yaw), 0, Math.sin(state.yaw)];
+    const spd = (state.keys['shift'] ? 5.2 : 2.6) * dt;
+    if (state.keys['w']) state.camPos = add3(state.camPos, mul3(fwd, spd));
+    if (state.keys['s']) state.camPos = sub3(state.camPos, mul3(fwd, spd));
+    if (state.keys['d']) state.camPos = add3(state.camPos, mul3(right, spd));
+    if (state.keys['a']) state.camPos = sub3(state.camPos, mul3(right, spd));
+    state.camPos[1] = 1.12 + Math.sin(animElapsed * 1.8) * 0.02;
+    eye = state.camPos;
+    target = add3(eye, mul3([Math.sin(state.yaw)*Math.cos(state.pitch), Math.sin(state.pitch), -Math.cos(state.yaw)*Math.cos(state.pitch)], 12.0));
+  }
+
+  state.trailTimer += dt;
+  state.trail[0] = [eye[0], eye[1], eye[2], 1.0];
+  if (state.trailTimer > 0.14) {
+    state.trailTimer = 0;
+    for (let i = 7; i >= 1; i--) state.trail[i] = [state.trail[i-1][0], state.trail[i-1][1], state.trail[i-1][2], Math.max(0.05, state.trail[i-1][3]*0.86)];
+  }
+
+  const aspect = canvas.width / canvas.height;
+  const proj = mat4Persp(48 * PI / 180, aspect, 0.08, 220.0);
+  const vp = mat4Mul(proj, mat4LookAt(eye, target, [0, 1, 0]));
+  const invVp = mat4Invert(vp);
+  const elRad = state.sunElDeg * PI / 180;
+  // Slightly right of -Z so sun shines upper-right in 00:37 and near center in 00:01
+  const sunDir = norm3([Math.sin(0.26)*Math.cos(elRad), Math.sin(elRad), -Math.cos(0.26)*Math.cos(elRad)]);
+
+  // PASS 1: Planar Mirror Reflection
+  const reflEye = [eye[0], -eye[1], eye[2]], reflTgt = [target[0], -target[1], target[2]];
+  const reflVP = mat4Mul(proj, mat4LookAt(reflEye, reflTgt, [0, 1, 0]));
+  gl.bindFramebuffer(gl.FRAMEBUFFER, reflFbo.fbo);
+  gl.viewport(0, 0, reflFbo.w, reflFbo.h);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  drawPass(reflVP, mat4Invert(reflVP), reflEye, sunDir, animElapsed, 1.0, 0);
+
+  // PASS 2: Volumetric Sun Occluder Mask
+  gl.bindFramebuffer(gl.FRAMEBUFFER, occFbo.fbo);
+  gl.viewport(0, 0, occFbo.w, occFbo.h);
+  gl.clearColor(0,0,0,1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  drawPass(vp, invVp, eye, sunDir, animElapsed, 0.0, 1);
+
+  // PASS 3: Main Scene
+  gl.bindFramebuffer(gl.FRAMEBUFFER, sceneFbo.fbo);
+  gl.viewport(0, 0, sceneFbo.w, sceneFbo.h);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  drawPass(vp, invVp, eye, sunDir, animElapsed, 0.0, 0);
+
+  const trailFlat = new Float32Array(32);
+  for (let i = 0; i < 8; i++) {
+    trailFlat[i*4]=state.trail[i][0]; trailFlat[i*4+1]=state.trail[i][1];
+    trailFlat[i*4+2]=state.trail[i][2]; trailFlat[i*4+3]=state.trail[i][3];
+  }
+  gl.useProgram(waterProg.prog);
+  gl.uniformMatrix4fv(waterProg.u.uVP, false, vp);
+  gl.uniform3fv(waterProg.u.uCamPos, eye);
+  gl.uniform3fv(waterProg.u.uSunDir, sunDir);
+  gl.uniform1f(waterProg.u.uTime, animElapsed);
+  gl.uniform1f(waterProg.u.uMist, state.mist);
+  gl.uniform4fv(waterProg.u.uTrail, trailFlat);
+  gl.uniform2fv(waterProg.u.uStumpRing, new Float32Array(stumpRings));
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, reflFbo.tex);
+  gl.uniform1i(waterProg.u.uReflectTex, 0);
+  gl.bindVertexArray(waterMesh.vao);
+  gl.drawElements(gl.TRIANGLES, waterMesh.count, gl.UNSIGNED_INT, 0);
+
+  gl.useProgram(lilyProg.prog);
+  gl.uniformMatrix4fv(lilyProg.u.uVP, false, vp);
+  gl.uniform3fv(lilyProg.u.uCamPos, eye);
+  gl.uniform3fv(lilyProg.u.uSunDir, sunDir);
+  gl.uniform1f(lilyProg.u.uTime, animElapsed);
+  gl.uniform1f(lilyProg.u.uMist, state.mist);
+  gl.uniform4fv(lilyProg.u.uTrail, trailFlat);
+  gl.bindVertexArray(lilyMesh.vao);
+  gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, lilyMesh.instances);
+
+  const camFwd = norm3(sub3(target, eye));
+  const camRight = norm3(cross3(camFwd, [0, 1, 0]));
+  gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(false);
+  gl.useProgram(mistProg.prog);
+  gl.uniformMatrix4fv(mistProg.u.uVP, false, vp);
+  gl.uniform3fv(mistProg.u.uCamPos, eye);
+  gl.uniform3fv(mistProg.u.uCamRight, camRight);
+  gl.uniform3fv(mistProg.u.uSunDir, sunDir);
+  gl.uniform1f(mistProg.u.uTime, animElapsed);
+  gl.uniform1f(mistProg.u.uMist, state.mist);
+  gl.bindVertexArray(mistMesh.vao);
+  gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, mistMesh.instances);
+  gl.depthMask(true); gl.disable(gl.BLEND);
+
+  // PASS 4: Volumetric God-Rays + Halation + Filmic Sepia-Gold Post
+  const sunProj = projectWorld(vp, add3(eye, mul3(sunDir, 120.0)));
+  const sunVis = (sunProj[2] > 0 && sunProj[2] < 1.05) ? clamp(dot3(camFwd, sunDir) * 1.4, 0, 1) : 0;
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.viewport(0, 0, canvas.width, canvas.height);
+  gl.disable(gl.DEPTH_TEST);
+  gl.useProgram(postProg.prog);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, sceneFbo.tex); gl.uniform1i(postProg.u.uSceneTex, 0);
+  gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, occFbo.tex); gl.uniform1i(postProg.u.uOccTex, 1);
+  gl.uniform2f(postProg.u.uSunScreen, sunProj[0], sunProj[1]);
+  gl.uniform1f(postProg.u.uSunVis, sunVis);
+  gl.uniform1f(postProg.u.uRayStrength, state.rays);
+  gl.uniform1f(postProg.u.uTime, animElapsed);
+  gl.bindVertexArray(emptyVao);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  gl.enable(gl.DEPTH_TEST);
+
+  requestAnimationFrame(render);
+}
+requestAnimationFrame(render);
+})();
+</script>
+</body>
+</html>

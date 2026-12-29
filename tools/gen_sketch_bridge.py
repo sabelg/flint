@@ -107,8 +107,10 @@ FORBIDDEN_GUEST_HEAVY_IMPORTS: Tuple[str, ...] = (
 # immediately fails `--check`.
 HOST_ONLY_STAGE3D_METHODS: Dict[str, str] = {
     "add_normal_decal": "Takes engine-internal DecalNormalBlendDesc from flint.render.decal",
+    "area_light": "Native softbox light for the Vulkan path tracer (no guest bridge yet)",
     "capture_ab_comparison": "Host framebuffer pixel buffer comparison helper",
     "capture_pixels": "Host GPU readback returning raw full-frame pixel array",
+    "clear_area_lights": "Clears the native softbox lights added by area_light",
     "entity_of": "Returns raw ECS Entity (guest exposes entity_of_raw -> UInt64)",
     "handle_for": "Takes raw ECS Entity handle (host-side ECS lookup)",
     "latest_audio_telemetry": "Returns AudioReactiveTelemetry from audio subsystem",

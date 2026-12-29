@@ -1,6 +1,6 @@
 """Core kinematics, deformation rig, UDIM, landmarks & RLS math for Google GNM (`flint.ml.gnm_math`).
 
-Clean-room 100% Pure Mojo 1.2 port of `google/GNM` (Apache-2.0):
+Clean-room 100% Pure Mojo 1.3 port of `google/GNM` (Apache-2.0):
   - Singularity-free Rodrigues `axis_angle_to_rotmat` and 4-branch Shepperd quaternion
     `rotmat_to_axis_angle` (matching `gnm/shape/gnm_common.py`).
   - Extrinsic XYZ Euler extraction for `EyeLookConverter`.

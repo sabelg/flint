@@ -1,0 +1,55 @@
+{
+  "version": 1,
+  "camera": {
+    "eye": [
+      0,
+      0,
+      1500
+    ],
+    "target": [
+      0,
+      0,
+      0
+    ],
+    "fov": 27
+  },
+  "materials": {
+    "berry": {
+      "color": [
+        0.537,
+        0.0008,
+        0.0006
+      ],
+      "metal": 0,
+      "rough": 0.154,
+      "coat": 0.38
+    }
+  },
+  "parts": {
+    "skin": {
+      "shape": "raspberry",
+      "material": "berry",
+      "pos": [
+        -11,
+        -2.5,
+        0
+      ]
+    },
+    "core": {
+      "shape": "sphere",
+      "material": "berry",
+      "radius": 185,
+      "sides": 60,
+      "pos": [
+        -11,
+        -2.5,
+        0
+      ]
+    }
+  },
+  "background": [
+    0.008,
+    0.012,
+    0.028
+  ]
+}

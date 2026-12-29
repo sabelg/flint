@@ -15,6 +15,7 @@ from flint.ml.ultratex_attention import _selected_attention, _precision
 from flint.ml.ops import matmul_2d
 from flint.ml.vision_ops import weighted_linear
 from flint.ml.gen3d_gpu import (
+    G3D_BP,
     _g3d_adapter_merge_bf16_kernel,
     _g3d_euler_cfg_step_bf16_kernel,
     _project_tiled,
@@ -808,12 +809,15 @@ struct UltraTexDiT(Movable):
         for s in range(n_steps):
             var t = Float32(1.0) - Float32(s) * dt
             var vel = self.velocity_device(cur, image_ids, ctx, t)
-            var velocity_ptr = vel.buf.unsafe_ptr()
+            # Without guidance the kernel reads only the first velocity, so both arguments may name it.
+            var velocity_addr = Int(vel.buf.unsafe_ptr())
             device.enqueue_function[_g3d_euler_cfg_step_bf16_kernel](
-                cur.buf.unsafe_ptr(), velocity_ptr, velocity_ptr,
+                cur.buf.unsafe_ptr(),
+                G3D_BP(unsafe_from_address=velocity_addr), G3D_BP(unsafe_from_address=velocity_addr),
                 Int32(total), Float32(1.0), -dt, Int32(0),
                 grid_dim=(total + 255) // 256, block_dim=256,
             )
+            _ = vel.buf.unsafe_ptr()  # keep the velocity alive until its step is queued
             self.rt.gpu_ops += 1
         var out_act = DeviceActHandle()
         out_act.rows = cur.rows

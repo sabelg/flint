@@ -26,6 +26,7 @@ from std.memory import stack_allocation
 from max.gpu import thread_idx, block_idx, barrier, global_idx, lane_id, warp_id
 from max.gpu.memory import AddressSpace
 from max.gpu.host import DeviceContext, DeviceBuffer, HostBuffer
+from flint.platform.max_context import open_max_context
 from max.gpu.primitives.warp import sum as warp_sum, max as warp_max
 from flint.ml.llm.quant import Q_F32, Q_INT8, Q_INT4, G4
 
@@ -383,7 +384,7 @@ struct LlmGpu(Movable):
     var weight_bytes: Int
 
     def __init__(out self) raises:
-        self.ctx = DeviceContext()
+        self.ctx = open_max_context()
         self.wbufs = List[DeviceBuffer[DType.uint8]]()
         self.fbufs = List[DeviceBuffer[DType.float32]]()
         self.host_cap = 1 << 20

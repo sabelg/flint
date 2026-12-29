@@ -1,0 +1,198 @@
+{
+  "version": 3,
+  "project": "fern-exchange-market",
+  "placements": [
+    {
+      "id": "fern-01",
+      "asset": "fern",
+      "physics": "static",
+      "position": [
+        -0.98,
+        1.03,
+        -3.35
+      ],
+      "yaw": 0,
+      "surface": "seed-merchant/counter"
+    },
+    {
+      "id": "seeds-01",
+      "asset": "canister",
+      "physics": "static",
+      "position": [
+        0,
+        1.03,
+        -3.28
+      ],
+      "yaw": 0,
+      "surface": "seed-merchant/counter"
+    },
+    {
+      "id": "lamp-01",
+      "asset": "lantern",
+      "physics": "static",
+      "position": [
+        0.96,
+        1.03,
+        -3.44
+      ],
+      "yaw": 0,
+      "surface": "seed-merchant/counter"
+    },
+    {
+      "id": "fern-nursery-stock",
+      "asset": "canister",
+      "physics": "static",
+      "position": [
+        0,
+        1.03,
+        3.28
+      ],
+      "yaw": 0,
+      "surface": "fern-nursery/counter"
+    },
+    {
+      "id": "herbarium-stock",
+      "asset": "canister",
+      "physics": "static",
+      "position": [
+        5.468513,
+        1.03,
+        -3.254579
+      ],
+      "yaw": 0,
+      "surface": "herbarium/counter"
+    },
+    {
+      "id": "glasshouse-supplies-stock",
+      "asset": "lantern",
+      "physics": "static",
+      "position": [
+        4.24,
+        1.03,
+        3.44
+      ],
+      "yaw": 0,
+      "surface": "glasshouse-supplies/counter"
+    },
+    {
+      "id": "seed-library-stock",
+      "asset": "lantern",
+      "physics": "static",
+      "position": [
+        11.36,
+        1.03,
+        -3.44
+      ],
+      "yaw": 0,
+      "surface": "seed-library/counter"
+    },
+    {
+      "id": "botanical-exchange-stock",
+      "asset": "fern",
+      "physics": "static",
+      "position": [
+        11.38,
+        1.03,
+        3.35
+      ],
+      "yaw": 0,
+      "surface": "botanical-exchange/counter"
+    },
+    {
+      "id": "brass-factors-stock",
+      "asset": "fern",
+      "physics": "static",
+      "position": [
+        14.620000000000001,
+        1.03,
+        -3.35
+      ],
+      "yaw": 0,
+      "surface": "brass-factors/counter"
+    },
+    {
+      "id": "scale-merchant-stock",
+      "asset": "canister",
+      "physics": "static",
+      "position": [
+        15.600000000000001,
+        1.03,
+        3.28
+      ],
+      "yaw": 0,
+      "surface": "scale-merchant/counter"
+    },
+    {
+      "id": "copper-wares-stock",
+      "asset": "canister",
+      "physics": "static",
+      "position": [
+        20.8,
+        1.03,
+        -3.28
+      ],
+      "yaw": 0,
+      "surface": "copper-wares/counter"
+    },
+    {
+      "id": "cable-merchant-stock",
+      "asset": "lantern",
+      "physics": "static",
+      "position": [
+        19.84,
+        1.03,
+        3.44
+      ],
+      "yaw": 0,
+      "surface": "cable-merchant/counter"
+    },
+    {
+      "id": "lamp-merchant-stock",
+      "asset": "lantern",
+      "physics": "static",
+      "position": [
+        26.96,
+        1.03,
+        -3.44
+      ],
+      "yaw": 0,
+      "surface": "lamp-merchant/counter"
+    },
+    {
+      "id": "gear-merchant-stock",
+      "asset": "fern",
+      "physics": "static",
+      "position": [
+        26.98,
+        1.03,
+        3.35
+      ],
+      "yaw": 0,
+      "surface": "gear-merchant/counter"
+    },
+    {
+      "id": "lantern-2",
+      "asset": "lantern",
+      "physics": "static",
+      "position": [
+        4.495452,
+        2,
+        -4.557775
+      ],
+      "yaw": 0,
+      "surface": "herbarium/shelf"
+    },
+    {
+      "id": "crate-2",
+      "asset": "crate",
+      "physics": "static",
+      "position": [
+        4.280028,
+        1.03,
+        -3.351469
+      ],
+      "yaw": 0,
+      "surface": "herbarium/counter"
+    }
+  ]
+}

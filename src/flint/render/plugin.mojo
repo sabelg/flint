@@ -243,7 +243,8 @@ struct RenderPluginStateResource(Resource, Movable):
     var terrain_clipmap: TerrainClipmapPacket
     var rendered_frames: UInt64
     var last_render_ok: Bool
-    var extra_lights: List[AaaClusterLight]
+    var extra_lights: List[AaaClusterLight]  # this frame only
+    var stage_lights: List[AaaClusterLight]  # every frame until removed (`Stage3D.area_light`)
     var extra_particle_emitters: List[AaaParticleEmitter]
     var extra_decals: List[GpuDecalVolume]
     var extra_ribbon_strips: List[GpuRibbonStripDesc]
@@ -277,6 +278,7 @@ struct RenderPluginStateResource(Resource, Movable):
         self.rendered_frames = 0
         self.last_render_ok = True
         self.extra_lights = List[AaaClusterLight]()
+        self.stage_lights = List[AaaClusterLight]()
         self.extra_particle_emitters = List[AaaParticleEmitter]()
         self.extra_decals = List[GpuDecalVolume]()
         self.extra_ribbon_strips = List[GpuRibbonStripDesc]()
@@ -2395,6 +2397,8 @@ def _sys_render_extract_and_draw(
 
     for li in range(len(state.extra_lights)):
         render_world.cluster_lights.append(state.extra_lights[li].copy())
+    for li in range(len(state.stage_lights)):
+        render_world.cluster_lights.append(state.stage_lights[li].copy())
     for pi in range(len(state.extra_particle_emitters)):
         render_world.particle_emitters.append(state.extra_particle_emitters[pi].copy())
     for di in range(len(state.extra_decals)):

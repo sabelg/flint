@@ -483,7 +483,7 @@ struct BvhLifecycleManager(Movable):
     var mesh_build_scratch_bytes: List[Int]
     var mesh_update_scratch_bytes: List[Int]
 
-    def __init__(out self, query_cap: Int = 256, proxy_lod_distance_m: Float32 = 45.0, sah_rebuild_interval: Int = 32):
+    def __init__(out self, query_cap: Int = 4096, proxy_lod_distance_m: Float32 = 45.0, sah_rebuild_interval: Int = 32):
         self.query_pool = 0
         self.query_cap = max(8, query_cap)
         self.next_query = 0
@@ -526,6 +526,11 @@ struct BvhLifecycleManager(Movable):
         if blas.handle == 0 or not self.ensure_query_pool(vk):
             return False
         var qi = self.next_query % self.query_cap
+        # A slot still waiting to be read keeps its answer: overwriting it would copy that mesh into a buffer sized
+        # for this one. The new BLAS then simply stays uncompacted.
+        for k in range(len(self.pending_compactions)):
+            if self.pending_compactions[k].query_index == qi:
+                return False
         self.next_query += 1
         vk.cmd_write_as_compacted_size(frame, blas, self.query_pool, qi)
         self.pending_compactions.append(_PendingBlasCompaction(mesh_id, qi, submit_fence))
@@ -569,6 +574,34 @@ struct BvhLifecycleManager(Movable):
                     self.blas_bytes_saved_total += max(0, orig_bytes - comp_bytes)
                     compacted_now += 1
         return compacted_now
+
+    def forget_mesh(mut self, mesh_id: Int, fence: UInt64):
+        """Drops what is still held for a mesh whose BLAS is going away, before its ID is reused.
+
+        A compaction left pending would copy the next BLAS under this ID into a buffer sized for the
+        old one. The coarse proxy is destroyed once `fence` has passed (0: at the next retirement).
+        """
+        var i = 0
+        while i < len(self.pending_compactions):
+            if self.pending_compactions[i].mesh_id == mesh_id:
+                _ = self.pending_compactions.pop(i)
+            else:
+                i += 1
+        if mesh_id < 0:
+            return
+        if mesh_id < len(self.coarse_proxy_blas):
+            var proxy = VulkanAccelStruct()
+            swap(proxy, self.coarse_proxy_blas[mesh_id])
+            self.coarse_proxy_first_index[mesh_id] = -1
+            if proxy.handle != 0:
+                self.retired_blas.append(proxy^)
+                self.retired_fences.append(fence)
+        if mesh_id < len(self.mesh_build_scratch_bytes):
+            self.mesh_build_scratch_bytes[mesh_id] = 0
+        if mesh_id < len(self.mesh_update_scratch_bytes):
+            self.mesh_update_scratch_bytes[mesh_id] = 0
+        if mesh_id < len(self.blas_consecutive_refits):
+            self.blas_consecutive_refits[mesh_id] = 0
 
     def retire_finished_blas(mut self, mut vk: VulkanGpu, completed_fence: UInt64, force: Bool = False):
         var i = 0
@@ -942,9 +975,12 @@ def emit_rt_shadow_query(
     b_instances: UInt32 = 0,
     b_materials: UInt32 = 0,
     bindless_arr: Tuple[UInt32, UInt32] = (0, 0),
+    cull_mask: UInt32 = AAA_RT_MASK_OPAQUE,
 ) -> UInt32:
     """Traces an inline `SPV_KHR_ray_query` shadow occlusion ray (`1.0` = unoccluded, `0.0` = occluded).
-    Supports candidate alpha-cutout confirmation when bindless buffers are supplied!"""
+    Supports candidate alpha-cutout confirmation when bindless buffers are supplied!
+    The default `cull_mask` lets glass through. Pass `0xFF` when another estimator carries the light
+    that crosses glass."""
     var rq = s.ray_query_var()
     var bias = s.float(0.004)
     var ro = s.vec3(s.fma(nx, bias, ox), s.fma(ny, bias, oy), s.fma(nz, bias, oz))
@@ -954,7 +990,7 @@ def emit_rt_shadow_query(
         rq,
         tlas_var,
         s.uint(rflags),
-        s.uint(AAA_RT_MASK_OPAQUE),
+        s.uint(cull_mask),
         ro,
         s.float(0.002),
         rd,
@@ -1745,6 +1781,9 @@ struct RtGbufferHit(Copyable, Movable):
     var is_unlit: UInt32
     var is_two_sided: UInt32
     var ao: UInt32
+    var tan_x: UInt32  # world direction in which texture u grows, not normalized, 0 without texture coordinates
+    var tan_y: UInt32
+    var tan_z: UInt32
 
 
 def emit_rt_trace_and_unpack_gbuffer_hit(
@@ -1805,6 +1844,7 @@ def emit_rt_trace_and_unpack_gbuffer_hit(
     var out_unlit = s.uvar(s.uint(0))
     var out_ts = s.uvar(s.uint(0))
     var out_ao = s.fvar(s.float(1.0))
+    var out_tx = s.fvar(s.float(0.0)); var out_ty = s.fvar(s.float(0.0)); var out_tz = s.fvar(s.float(0.0))
 
     var hit_kind = s.ray_query_committed_type(rq)
     s.begin_if(s.ine(hit_kind, s.uint(0)))
@@ -1871,6 +1911,20 @@ def emit_rt_trace_and_unpack_gbuffer_hit(
     var u2 = s.load_float(b_verts, s.iadd(v2_off, s.uint(9))); var v2 = s.load_float(b_verts, s.iadd(v2_off, s.uint(10)))
     var hit_u = s.fma(u0, b0, s.fma(u1, b1, s.fmul(u2, b2)))
     var hit_v = s.fma(v0, b0, s.fma(v1, b1, s.fmul(v2, b2)))
+
+    var tdv1 = s.fsub(v1, v0); var tdv2 = s.fsub(v2, v0)
+    var tdet = s.fsub(s.fmul(s.fsub(u1, u0), tdv2), s.fmul(s.fsub(u2, u0), tdv1))
+    var tsign = s.select_f(s.flt(tdet, s.float(0.0)), s.float(-1.0), s.float(1.0))
+    var wt = emit_mat4_mul_dir(
+        s, b_instances, inst_base,
+        s.fmul(tsign, s.fsub(s.fmul(e1x, tdv2), s.fmul(e2x, tdv1))),
+        s.fmul(tsign, s.fsub(s.fmul(e1y, tdv2), s.fmul(e2y, tdv1))),
+        s.fmul(tsign, s.fsub(s.fmul(e1z, tdv2), s.fmul(e2z, tdv1))),
+    )
+    var has_t = s.fgt(s.fabs(tdet), s.float(1.0e-12))
+    s.store(out_tx, s.select_f(has_t, wt[0], s.float(0.0)))
+    s.store(out_ty, s.select_f(has_t, wt[1], s.float(0.0)))
+    s.store(out_tz, s.select_f(has_t, wt[2], s.float(0.0)))
 
     var world_e = s.nmax(s.float(0.04), s.fmul(uscale, s.fsqrt(s.nmax(s.float(1e-8), emit_vec3_dot(s, e1x, e1y, e1z, e1x, e1y, e1z)))))
     var du_e = s.fsub(u1, u0); var dv_e = s.fsub(v1, v0)
@@ -2047,4 +2101,5 @@ def emit_rt_trace_and_unpack_gbuffer_hit(
         s.load_u(out_unlit),
         s.load_u(out_ts),
         s.load_f(out_ao),
+        s.load_f(out_tx), s.load_f(out_ty), s.load_f(out_tz),
     )

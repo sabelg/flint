@@ -1,0 +1,56 @@
+{
+  "format": "flseq",
+  "version": 2,
+  "name": "Alder Pass downhill overlook",
+  "fps": 24,
+  "duration_sec": 9.083333333333334,
+  "tracks": [
+    {
+      "id": 1,
+      "kind": 0,
+      "name": "Trail descent",
+      "muted": false,
+      "keyframes": [
+        {
+          "t": 0,
+          "v": [
+            0,
+            25,
+            17.6,
+            -1.5,
+            8.7,
+            -72
+          ],
+          "fov": 50,
+          "interp": 1
+        },
+        {
+          "t": 4.42,
+          "v": [
+            -0.13,
+            23.05,
+            13.0,
+            -1.5,
+            8.55,
+            -72
+          ],
+          "fov": 50,
+          "interp": 1
+        },
+        {
+          "t": 9.083333333333334,
+          "v": [
+            -0.23,
+            21.85,
+            9.95,
+            -1.5,
+            8.5,
+            -72
+          ],
+          "fov": 50,
+          "interp": 1
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,45 @@
+<style>
+#pcTools{display:contents}
+#pcTools [hidden],#pcOptions [hidden]{display:none}
+#display[aria-expanded=true],#expand[aria-pressed=true]{color:#ffdaa0;border-color:#f0bb776b}
+#pcOptions{position:fixed;right:var(--edge);top:83px;width:min(345px,calc(100vw - 2 * var(--edge)));max-height:calc(100dvh - 166px);overflow:auto;padding:22px;background:#141919f5;backdrop-filter:blur(18px);border:var(--line);border-radius:18px;box-shadow:0 15px 60px #0005}
+#pcOptions h2{font:normal 25px Georgia,serif;letter-spacing:-.035em;margin:0 0 21px}
+#pcOptions .row{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:13px}
+#pcOptions output,#pcOptions small{font:12px system-ui;color:var(--hint);font-variant-numeric:tabular-nums}
+#presets{display:flex;padding:3px;border:var(--line);border-radius:10px;margin:10px 0 8px;background:#070b0d55}
+#presets button{font-size:12px;flex:1;height:34px;color:var(--hint);border-radius:7px}
+#presets button:hover{background:#fff4da20}
+#presets button[aria-pressed=true]{color:#231d16;background:#f1d5aa}
+#pcOptions small{display:block;line-height:1.5;margin-bottom:21px}
+#sensitivity{width:100%;display:block;margin:11px 0 20px;accent-color:#f7d49f;cursor:pointer}
+#pcOptions .shortcut{display:flex;width:100%;align-items:center;justify-content:space-between;padding:12px 0;font-size:13px;border-top:var(--line);color:#f7e6c7}
+#pcOptions .shortcut:hover{color:white}
+#pcOptions .shortcut:last-of-type{padding-bottom:0}
+#pcStatus{position:fixed;top:87px;left:50%;transform:translateX(-50%);border-radius:12px;background:#131819e6;padding:10px 16px;pointer-events:none;font-size:13px}
+#pcStatus:empty{display:none}
+#lockHint{display:flex;align-items:center;gap:9px}
+#lockHint[hidden]{display:none}
+@media(max-width:760px){#pcOptions{top:68px;max-height:calc(100dvh - 152px)}}
+@media(max-width:460px){#pcTools #expand{display:none}}
+@media(max-width:375px){#pcTools #display{display:none}}
+</style>
+<div id="pcTools">
+  <button class="round" id="display" aria-controls="pcOptions" aria-expanded="false" aria-label="Display and controls" title="Display and controls · G">
+    <svg viewBox="0 0 24 24"><path d="M3 7h10m4 0h4M3 17h4m4 0h10"/><circle cx="15" cy="7" r="2.5"/><circle cx="9" cy="17" r="2.5"/></svg>
+  </button>
+  <button class="round" id="expand" aria-label="Full screen" title="Full screen · F" aria-pressed="false">
+    <svg viewBox="0 0 24 24"><path d="M4 9V4h5m6 0h5v5M4 15v5h5m6 0h5v-5"/></svg>
+  </button>
+</div>
+<section id="pcOptions" class="hud" aria-labelledby="displayTitle" hidden>
+  <h2 id="displayTitle">Display &amp; controls</h2>
+  <div class="row"><span>Render quality</span><output id="pixels"></output></div>
+  <div id="presets" role="group" aria-label="Render quality"></div>
+  <small id="qualityNote"></small>
+  <label class="row" for="sensitivity">Mouse sensitivity <output id="speedLabel">100%</output></label>
+  <input type="range" id="sensitivity" min="25" max="200" value="100" step="5">
+  <button class="shortcut" id="freeLook">Enable mouse look <kbd>P</kbd></button>
+  <button class="shortcut" id="pcFull"><span>Full screen</span><kbd>F</kbd></button>
+  <button class="shortcut" id="pcHide">Hide controls <kbd>H</kbd></button>
+</section>
+<div id="pcStatus" role="status"></div>

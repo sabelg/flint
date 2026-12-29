@@ -716,14 +716,18 @@ def parse_colmap_cameras_bin(data: List[UInt8]) -> List[SfmCameraIntrinsics]:
     var n_cams = Int(_bin_r_u64(data, pos))
     for _ in range(n_cams):
         if pos + 24 > len(data):
-            break
+            return List[SfmCameraIntrinsics]()
         var cid = Int(_bin_r_i32(data, pos))
         var mid = Int(_bin_r_i32(data, pos))
         var w = Int(_bin_r_u64(data, pos))
         var h = Int(_bin_r_u64(data, pos))
+        # An unknown model may have a different parameter stride. Never
+        # interpret the next record at an assumed pinhole offset.
+        if mid < COLMAP_MODEL_SIMPLE_PINHOLE or mid > COLMAP_MODEL_OPENCV:
+            return List[SfmCameraIntrinsics]()
         var np = _colmap_model_num_params(mid)
         if pos + np * 8 > len(data):
-            break
+            return List[SfmCameraIntrinsics]()
         var ps = List[Float64](capacity=np)
         for _ in range(np):
             ps.append(_bin_r_f64(data, pos))
@@ -740,6 +744,8 @@ def parse_colmap_cameras_bin(data: List[UInt8]) -> List[SfmCameraIntrinsics]:
             cam.fx = Float32(ps[0]); cam.fy = Float32(ps[1]); cam.cx = Float32(ps[2]); cam.cy = Float32(ps[3])
             cam.k1 = Float32(ps[4]); cam.k2 = Float32(ps[5]); cam.p1 = Float32(ps[6]); cam.p2 = Float32(ps[7])
         out.append(cam^)
+    if pos != len(data) or len(out) != n_cams:
+        return List[SfmCameraIntrinsics]()
     return out^
 
 
@@ -781,7 +787,7 @@ def parse_colmap_images_bin(data: List[UInt8]) -> List[SfmBinaryImage]:
     var n_imgs = Int(_bin_r_u64(data, pos))
     for _ in range(n_imgs):
         if pos + 64 > len(data):
-            break
+            return List[SfmBinaryImage]()
         var iid = Int(_bin_r_i32(data, pos))
         var qw = Float32(_bin_r_f64(data, pos))
         var qx = Float32(_bin_r_f64(data, pos))
@@ -795,8 +801,9 @@ def parse_colmap_images_bin(data: List[UInt8]) -> List[SfmBinaryImage]:
         while pos < len(data) and data[pos] != UInt8(0):
             nb.append(data[pos])
             pos += 1
-        if pos < len(data):
-            pos += 1
+        if pos >= len(data):
+            return List[SfmBinaryImage]()
+        pos += 1
         var name: String
         try:
             name = String(from_utf8=nb)
@@ -807,17 +814,20 @@ def parse_colmap_images_bin(data: List[UInt8]) -> List[SfmBinaryImage]:
         var pos_c2w = quat_rotate(q_c2w, Vec3(-tx, -ty, -tz))
         var bi = SfmBinaryImage(SfmImagePose(iid, cid, name, Float64(iid), pos_c2w, q_c2w, True))
         if pos + 8 > len(data):
-            out.append(bi^)
-            break
+            return List[SfmBinaryImage]()
         var n_p2 = Int(_bin_r_u64(data, pos))
+        if n_p2 < 0 or n_p2 > (len(data) - pos) // 24:
+            return List[SfmBinaryImage]()
         for _ in range(n_p2):
             if pos + 24 > len(data):
-                break
+                return List[SfmBinaryImage]()
             var px = _bin_r_f64(data, pos)
             var py = _bin_r_f64(data, pos)
             var pid3 = _bin_r_i64(data, pos)
             bi.points2d.append(SfmPoint2D(px, py, pid3))
         out.append(bi^)
+    if pos != len(data) or len(out) != n_imgs:
+        return List[SfmBinaryImage]()
     return out^
 
 
@@ -852,7 +862,7 @@ def parse_colmap_points3d_bin(data: List[UInt8]) -> List[SfmTrackedPoint3D]:
     var n_pts = Int(_bin_r_u64(data, pos))
     for _ in range(n_pts):
         if pos + 51 > len(data):
-            break
+            return List[SfmTrackedPoint3D]()
         var pid = Int(_bin_r_u64(data, pos))
         var x = Float32(_bin_r_f64(data, pos))
         var y = Float32(_bin_r_f64(data, pos))
@@ -864,11 +874,15 @@ def parse_colmap_points3d_bin(data: List[UInt8]) -> List[SfmTrackedPoint3D]:
         var err = Float32(_bin_r_f64(data, pos))
         var trk_len = Int(_bin_r_u64(data, pos))
         var tp = SfmTrackedPoint3D(SfmPoint3D(pid, Vec3(x, y, z), Vec3(r, g, b), err))
+        if trk_len < 0 or trk_len > (len(data) - pos) // 8:
+            return List[SfmTrackedPoint3D]()
         for _ in range(trk_len):
             if pos + 8 > len(data):
-                break
+                return List[SfmTrackedPoint3D]()
             var img_id = Int(_bin_r_i32(data, pos))
             var p2_idx = Int(_bin_r_i32(data, pos))
             tp.track.append(SfmTrackObs(img_id, p2_idx))
         out.append(tp^)
+    if pos != len(data) or len(out) != n_pts:
+        return List[SfmTrackedPoint3D]()
     return out^

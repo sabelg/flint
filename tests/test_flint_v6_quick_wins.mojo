@@ -735,7 +735,7 @@ def test_26_dynamic_devconsole_cvars() raises:
 def test_55_rt_audio_retire_and_pulse_zero_alloc() raises:
     var srv = AudioServer(sample_rate=48000, quantum_frames=256)
     ref rt = srv._rt_core()[]
-    # Retire 1200 raw pointers (> retire_ring 512 + retire_overflow 512) without draining main thread!
+    # Retire 1200 empty boxes (> retire_ring 512 + retire_overflow 512) without draining main thread!
     var total_retired = 1200
     for _ in range(total_retired):
         var p = flint_heap_alloc_aligned(16, 64, MEM_AUDIO)

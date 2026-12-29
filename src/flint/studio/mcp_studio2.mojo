@@ -17,6 +17,22 @@ from std.math import (
 )
 from flint.devtools.mcp_anim import anim_tools_list_json
 from flint.devtools.mcp_gen import gen_tools_list_json
+from flint.studio.mcp_scan_cad import (
+    dispatch_mcp_scan_cad_tool,
+    scan_cad_tools_list_json,
+)
+from flint.studio.mcp_arch import (
+    arch_tools_list_json,
+    dispatch_mcp_arch_tool,
+)
+from flint.studio.mcp_char import (
+    char_tools_list_json,
+    dispatch_mcp_char_tool,
+)
+from flint.studio.mcp_motion import (
+    dispatch_mcp_motion_tool,
+    motion_tools_list_json,
+)
 from flint.assets.image import (
     decode_png,
     write_png,
@@ -264,6 +280,14 @@ def dispatch_mcp_studio2_tool(
     if tool_name == "gym.control":
         r = _tool_gym_control(workspace_root, doc, args_node, studio)
         return (True, r[0], r[1])
+    if tool_name.startswith("scan."):
+        return dispatch_mcp_scan_cad_tool(tool_name, doc, args_node, workspace_root, studio)
+    if tool_name.startswith("arch."):
+        return dispatch_mcp_arch_tool(tool_name, doc, args_node, workspace_root, studio)
+    if tool_name.startswith("char."):
+        return dispatch_mcp_char_tool(tool_name, doc, args_node, workspace_root, studio)
+    if tool_name.startswith("motion."):
+        return dispatch_mcp_motion_tool(tool_name, doc, args_node, workspace_root, studio)
     return (False, False, "")
 
 @no_inline
@@ -2580,6 +2604,10 @@ def _studio2_augment_tools_list_json(base: String, structured: Bool) -> String:
     extra += ',{"name":"cad.cad_to_dxf_ortho","description":"Projects 3D CAD B-Rep solids into layered orthographic DXF drawings with 2D triangle hidden-line removal (OUTLINE/HIDDEN/SECTION) and optional HTML viewer export.","inputSchema":{"type":"object","properties":{"preset":{"type":"string"},"view":{"type":"string"},"section_axis":{"type":"string"},"section_offset":{"type":"number"},"out_dxf":{"type":"string"},"out_html":{"type":"string"}}}}'
     extra += anim_tools_list_json()
     extra += gen_tools_list_json()
+    extra += scan_cad_tools_list_json()
+    extra += arch_tools_list_json()
+    extra += char_tools_list_json()
+    extra += motion_tools_list_json()
     if structured:
         extra = extra.replace('"inputSchema":', '"outputSchema":{"type":"object"},"inputSchema":')
     if base.endswith("]}"):

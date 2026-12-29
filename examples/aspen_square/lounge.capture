@@ -1,0 +1,5 @@
+# Slatted wall behind the lobby hearth. Width, upper course and camera positions are model estimates.
+patch 3.479 2.86 232 192 0.095 6 0.023
+view input19.jpg 1.76 1.07 4.8  0 0 0 744.4 114.8  3.479 0 0 1270.4 114.8  2.77 2.27 0 1163.0 535.2  0.71 2.27 0 851.9 538.9
+view input18.jpg -2.65 1.66 5.2  0 0 0 2619.14 793.96  3.479 0 0 3431.35 885.21  2.77 2.27 0 3285.33 1669.78  0.71 2.27 0 2819.85 1688.30
+repeats 30 106

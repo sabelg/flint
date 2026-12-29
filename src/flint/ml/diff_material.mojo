@@ -22,6 +22,7 @@ from std.memory import stack_allocation
 from std.utils import StaticTuple
 from max.gpu import barrier, block_idx, global_idx, thread_idx
 from max.gpu.host import DeviceBuffer, DeviceContext, HostBuffer
+from flint.platform.max_context import open_max_context
 from max.gpu.memory import AddressSpace
 from flint.assets.image import NativeImage, decode_png, linear_to_srgb_u8, srgb_u8_to_linear
 from flint.assets.jpeg import decode_jpeg
@@ -2252,7 +2253,7 @@ def fit_material_from_rgb(
         try:
             if shared_ctx:
                 return _fit_batched_gpu(shared_ctx.value(), starts, target_rgb, width, height, cfg, name, uv_mask)
-            var ctx = DeviceContext()
+            var ctx = open_max_context()
             return _fit_batched_gpu(ctx, starts, target_rgb, width, height, cfg, name, uv_mask)
         except:
             pass

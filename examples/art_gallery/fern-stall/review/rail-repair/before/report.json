@@ -1,0 +1,50 @@
+{
+  "passed": false,
+  "view": "front",
+  "meshSha256": "a60ec60339aa3bee004e7a623692442fbb7c2d390086f06b7ce1c81db9450c4a",
+  "regions": [
+    {
+      "name": "handle",
+      "box": [
+        235,
+        84,
+        326,
+        134
+      ],
+      "maxChangedFraction": 0.01,
+      "changedPixels": 0,
+      "changedFraction": 0.0,
+      "silhouetteIoUPct": 100.0,
+      "passed": true
+    },
+    {
+      "name": "cage",
+      "box": [
+        242,
+        182,
+        318,
+        297
+      ],
+      "maxChangedFraction": 0.02,
+      "changedPixels": 1348,
+      "changedFraction": 0.154233,
+      "silhouetteIoUPct": 99.429306,
+      "passed": false
+    },
+    {
+      "name": "glass",
+      "box": [
+        263,
+        193,
+        299,
+        289
+      ],
+      "maxChangedFraction": 0.01,
+      "changedPixels": 2,
+      "changedFraction": 0.000579,
+      "silhouetteIoUPct": 100.0,
+      "passed": true
+    }
+  ],
+  "globalIoUPct": 99.602104
+}

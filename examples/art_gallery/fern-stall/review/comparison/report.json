@@ -1,0 +1,156 @@
+{
+  "brief": "Build an inspection lantern for the Herbarium shelf. Match the seed merchant's curved handle, six brass cage rails, amber globe, and iron cap and foot. Preserve its size and ground contact.",
+  "referenceSha256": "78d7706e381b4131d2596b63256c57a2e98a8e6f6e2e7c69a12c02769ef2db71",
+  "thresholds": {
+    "minimumViewIoU": 0.96,
+    "minimumAppearance": 0.8,
+    "dimensionToleranceMetres": 0.015
+  },
+  "timing": "390 \u00d7 310 Chrome emulation, SwiftShader WebGL2; 12 synchronized moving-camera frames",
+  "candidates": [
+    {
+      "name": "fine",
+      "method": "inspection-fine",
+      "quotedCredits": 0,
+      "acquisitionSeconds": 0.0069,
+      "bytes": 97316,
+      "sha256": "78d7706e381b4131d2596b63256c57a2e98a8e6f6e2e7c69a12c02769ef2db71",
+      "dimensionsMetres": [
+        0.3400000035762787,
+        0.6029311418533325,
+        0.3400000035762787
+      ],
+      "dimensionErrorMetres": 0.0,
+      "views": {
+        "front": {
+          "silhouetteIoU": 1.0,
+          "appearance": 1.0
+        },
+        "side": {
+          "silhouetteIoU": 1.0,
+          "appearance": 1.0
+        },
+        "aisle": {
+          "silhouetteIoU": 1.0,
+          "appearance": 1.0
+        }
+      },
+      "mobileView": {
+        "silhouetteIoU": 1.0,
+        "appearance": 1.0
+      },
+      "passed": true,
+      "mobileFrameMedianMs": 19.45,
+      "mobileFrameSamplesMs": [
+        7.199999988079071,
+        9.399999976158142,
+        10.400000035762787,
+        13.400000035762787,
+        18.700000047683716,
+        19,
+        19.899999976158142,
+        21.399999976158142,
+        23.299999952316284,
+        38,
+        38.5,
+        39.30000001192093
+      ]
+    },
+    {
+      "name": "lean",
+      "method": "inspection-lean",
+      "quotedCredits": 0,
+      "acquisitionSeconds": 0.0083,
+      "bytes": 65936,
+      "sha256": "231411c582529d1ee0146e2a4baf16f23979204ae8d4e9ff671973450780c056",
+      "dimensionsMetres": [
+        0.3400000035762787,
+        0.6027286648750305,
+        0.3400000035762787
+      ],
+      "dimensionErrorMetres": 0.00020247697830200195,
+      "views": {
+        "front": {
+          "silhouetteIoU": 0.9866,
+          "appearance": 0.99001
+        },
+        "side": {
+          "silhouetteIoU": 0.99019,
+          "appearance": 0.9924
+        },
+        "aisle": {
+          "silhouetteIoU": 0.99013,
+          "appearance": 0.99139
+        }
+      },
+      "mobileView": {
+        "silhouetteIoU": 0.99015,
+        "appearance": 0.99112
+      },
+      "passed": true,
+      "mobileFrameMedianMs": 22.25,
+      "mobileFrameSamplesMs": [
+        21.799999952316284,
+        21.80000001192093,
+        21.80000001192093,
+        21.900000035762787,
+        22.19999998807907,
+        22.19999998807907,
+        22.30000001192093,
+        22.30000001192093,
+        22.5,
+        22.599999964237213,
+        22.80000001192093,
+        23.100000023841858
+      ]
+    },
+    {
+      "name": "polished",
+      "method": "local material recipe",
+      "quotedCredits": 0,
+      "acquisitionSeconds": 0.0027,
+      "bytes": 96952,
+      "sha256": "41988f0f5fca20249f82ff9ad1146f25b38e21e4e152dc2789432c028a4a8e91",
+      "dimensionsMetres": [
+        0.3400000035762787,
+        0.6029311418533325,
+        0.3400000035762787
+      ],
+      "dimensionErrorMetres": 0.0,
+      "views": {
+        "front": {
+          "silhouetteIoU": 0.99234,
+          "appearance": 0.93764
+        },
+        "side": {
+          "silhouetteIoU": 0.99949,
+          "appearance": 0.95397
+        },
+        "aisle": {
+          "silhouetteIoU": 0.99037,
+          "appearance": 0.94389
+        }
+      },
+      "mobileView": {
+        "silhouetteIoU": 0.98989,
+        "appearance": 0.94467
+      },
+      "passed": true,
+      "mobileFrameMedianMs": 22.0,
+      "mobileFrameSamplesMs": [
+        16.19999998807907,
+        16.200000047683716,
+        16.599999964237213,
+        16.69999998807907,
+        16.899999976158142,
+        22,
+        22,
+        22.19999998807907,
+        22.30000001192093,
+        22.5,
+        22.69999998807907,
+        28
+      ]
+    }
+  ]
+}

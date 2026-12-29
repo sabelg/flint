@@ -1314,6 +1314,10 @@ cmd_build() {
             "${ROOT}/tests/test_flint_v6_w5_net_gameplay_ui.mojo"
             "${ROOT}/tests/test_flint_v11g_studio_hardening.mojo"
             "${ROOT}/tests/test_flint_v11g_media_and_ui.mojo"
+            "${ROOT}/tests/test_flint_v24_scan_to_cad.mojo"
+            "${ROOT}/tests/test_flint_v24_arch_studio.mojo"
+            "${ROOT}/tests/test_flint_v24_char_studio.mojo"
+            "${ROOT}/tests/test_flint_v24_anime_motion.mojo"
         )
         build_outs+=(
             "${ROOT}/build/flint-test"
@@ -1343,6 +1347,10 @@ cmd_build() {
             "${ROOT}/build/flint-v6-w5-net-gameplay-ui-test"
             "${ROOT}/build/flint-v11g-studio-hardening-test"
             "${ROOT}/build/flint-v11g-media-and-ui-test"
+            "${ROOT}/build/flint-v24-scan-to-cad-test"
+            "${ROOT}/build/flint-v24-arch-studio-test"
+            "${ROOT}/build/flint-v24-char-studio-test"
+            "${ROOT}/build/flint-v24-anime-motion-test"
         )
         build_labels+=(
             "tests/test_flint.mojo -> build/flint-test"
@@ -1372,6 +1380,10 @@ cmd_build() {
             "tests/test_flint_v6_w5_net_gameplay_ui.mojo -> build/flint-v6-w5-net-gameplay-ui-test"
             "tests/test_flint_v11g_studio_hardening.mojo -> build/flint-v11g-studio-hardening-test"
             "tests/test_flint_v11g_media_and_ui.mojo -> build/flint-v11g-media-and-ui-test"
+            "tests/test_flint_v24_scan_to_cad.mojo -> build/flint-v24-scan-to-cad-test"
+            "tests/test_flint_v24_arch_studio.mojo -> build/flint-v24-arch-studio-test"
+            "tests/test_flint_v24_char_studio.mojo -> build/flint-v24-char-studio-test"
+            "tests/test_flint_v24_anime_motion.mojo -> build/flint-v24-anime-motion-test"
         )
     fi
     if [[ "$target" == "all" || "$target" == "test" || "$target" == "unit" || "$target" == "cad-v6" ]]; then
@@ -1591,6 +1603,7 @@ cmd_pack() {
 # Studio editor-model suites. They each import the whole Studio app, so they build at -O1
 # (an -O3 build of each takes 4-8 min); `FLINT_STUDIO_TEST_OPT=-O3` restores full optimisation.
 STUDIO_TEST_SUITES=(
+    test_capture_quality
     test_creative_mesh_uv
     test_studio_phase0
     test_studio_viewport
@@ -1655,6 +1668,10 @@ CORE_TEST_SUITES=(
     test_flint_saturn_drafting
     test_flint_orbitscan_metrology
     test_flint_immersive_map
+    test_flint_v24_scan_to_cad
+    test_flint_v24_arch_studio
+    test_flint_v24_char_studio
+    test_flint_v24_anime_motion
     test_flint_mojo_to_wgsl
     test_flint_v11g_studio_hardening
     test_flint_v11g_media_and_ui
@@ -5326,6 +5343,29 @@ case "$subcmd" in
     gameplay-so) cmd_gameplay_so "$@" ;;
     engine-so) cmd_engine_so "$@" ;;
     character-course) cmd_character_course "$@" ;;
+    prisma)
+        resolve_mojo
+        prisma_web=0
+        case "${1:-}" in
+            web|gallery) prisma_web=1 ;;
+            preview|render)
+                previous=
+                for arg in "$@"; do
+                    if [[ "$arg" == "--webgpu" || ( "$previous" == "--backend" && "$arg" == "webgpu" ) ]]; then
+                        prisma_web=1
+                    fi
+                    previous=$arg
+                done
+                ;;
+        esac
+        if [[ "$prisma_web" == 1 ]]; then
+            FLINT_MOJO_BIN="$MOJO_BIN" python3 "$ROOT/examples/prisma/build_wasm.py" >&2
+        fi
+        write_build_stamp "$MOJO_BIN"
+        compile_mojo "${ROOT}/examples/prisma/main.mojo" "${ROOT}/build/flint-prisma" "-O3" >&2
+        cd "$CALLER_PWD"
+        exec "${ROOT}/build/flint-prisma" "$@"
+        ;;
     model)
         resolve_mojo
         write_build_stamp "$MOJO_BIN"

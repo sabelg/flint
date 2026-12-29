@@ -218,12 +218,14 @@ def test_tc_nrc_gpu_training_and_zero_copy(mut vk: VulkanGpu, shared_ctx: Device
     var q_buf = SharedGpuBuffer.from_vulkan(vk, n_samples * 10, shared_ctx=shared_ctx, require_zero_copy=req_gpu)
     var out_buf = SharedGpuBuffer.from_vulkan(vk, n_samples * 3, shared_ctx=shared_ctx, require_zero_copy=req_gpu)
     var tr_buf = SharedGpuBuffer.from_vulkan(vk, n_samples * 14, shared_ctx=shared_ctx, require_zero_copy=req_gpu)
-    var tl = SharedGpuTimeline.from_vulkan(vk, initial_value=0, shared_ctx=shared_ctx, require_gpu_native=req_gpu)
+    var native = req_gpu and shared_ctx.api() == "cuda"  # ROCm on Linux: the CPU carries the timeline
+    var tl = SharedGpuTimeline.from_vulkan(vk, initial_value=0, shared_ctx=shared_ctx, require_gpu_native=native)
     if req_gpu and vk.device_type != 4:
         assert_true(q_buf.is_zero_copy())
         assert_true(out_buf.is_zero_copy())
         assert_true(tr_buf.is_zero_copy())
-        assert_true(tl.is_gpu_native())
+        assert_true(tl.is_gpu_native() or not native)
+        assert_true(tl.is_synchronized())
 
     q_buf.write_host(pack_queries_f32(queries))
     tr_buf.write_host(pack_train_samples_f32(samples))

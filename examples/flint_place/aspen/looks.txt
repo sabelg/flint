@@ -1,0 +1,399 @@
+# shop | posts | name board | letters | awning
+!Explore Books|white|wine|cream|none
+!Explore|white|wine|cream|none
+!Matsuhisa|white|slate|cream|none
+!Steak House No 316|black|black|cream|black
+!White House Tavern|white|black|cream|none
+=Clark's Oyster Bar|walnut|walnut|gold|none
+Casa Tua|walnut|walnut|gold|cream
+Hermès|walnut|walnut|gold|none
+Louis Vuitton|bronze|brick|gold|cream
+Campo De Fiori|green|green|gold|greenstripe
+Cache Cache|bronze|bronze|cream|cream
+Paradise Bakery|green|green|gold|green
+Paradise Bakery & Café|green|green|gold|green
+Meat & Cheese|char|black|cream|black
+Hooch|black|black|gold|none
+Mezzaluna|green|green|gold|none
+Gorsuch|navy|taupe|cream|navy
+Ralph Lauren|teal|teal|gold|none
+Prada|black|black|cream|none
+Zegna|green|cream|dark|cream
+Ajax Tavern|black|black|red|black
+Pitkin County Dry Goods|char|navy|cream|none
+Brunello Cucinelli|bronze|bronze|cream|none
+Moncler|blue|blue|cream|none
+Overland Sheepskin Co.|blue|blue|cream|none
+The Red Onion|red|red|cream|wine
+Golden Goose|white|white|dark|none
+Rag and Bone|black|black|cream|none
+Valentino|stone|stone|dark|none
+Zadig & Voltaire|black|black|cream|none
+Veronica Beard|navy|white|dark|none
+Vuori|sand|white|dark|none
+AETHER Apparel|char|char|cream|none
+Alice and Olivia|black|white|dark|blackstripe
+Aviator Nation|oak|yellow|red|none
+Fusalp|navy|white|dark|none
+Canada Goose|char|char|cream|none
+Mackage|black|black|cream|none
+Panerai|bronze|bronze|cream|none
+Van Cleef & Arpels|cream|cream|gold|cream
+Bottega Veneta|green|green|cream|none
+Dolce & Gabbana|black|black|gold|black
+Oliver Peoples|cream|cream|dark|none
+Morgenthal Frederics|walnut|walnut|gold|brown
+The North Face|char|red|cream|none
+Theory|white|white|dark|none
+James Perse|oak|white|dark|none
+ALO|white|white|dark|none
+Sweaty Betty|white|white|dark|none
+Citizens of Humanity|sand|white|dark|none
+Rossignol|navy|white|dark|none
+Helly Hansen|red|white|red|none
+Marmot|char|red|cream|none
+Ute Mountaineer|green|green|gold|green
+Radio Boardshop|black|black|cream|none
+Performance Ski|navy|navy|cream|navy
+Hamilton Sports|slate|navy|cream|none
+Aspen Sports - Gondola Plaza|navy|navy|cream|none
+Four Mountain Sports|slate|steel|cream|none
+Christy Sports|navy|navy|cream|none
+Surefoot|char|red|cream|none
+Incline Ski Shop|oak|green|cream|none
+Miller Sports|oak|red|cream|none
+Gravity Haus|char|black|cream|none
+Aspen T-shirt Co|oak|yellow|dark|redstripe
+Crazy Shirts|oak|turq|cream|none
+Silver Threads|walnut|walnut|gold|none
+The Golden Bough|green|green|gold|green
+Rachael Collection|taupe|cream|dark|cream
+Raven Gallery|black|black|cream|none
+Galerie Maximillian|white|white|dark|none
+Christopher Martin Gallery|white|white|dark|none
+Casterline Goodman Gallery|char|white|dark|none
+Aspen Art Gallery|white|white|dark|none
+E S Lawrence Gallery|walnut|walnut|gold|wine
+Royal Street Fine Art|bronze|bronze|gold|none
+Omnibus Gallery|red|red|cream|none
+The Omnibus Gallery|red|red|cream|none
+Eden Gallery|black|black|cream|none
+Skye Gallery|white|white|dark|none
+Hexton Gallery|white|white|dark|none
+Forré Fine Art|bronze|cream|dark|none
+Meridian Jewelers|slate|slate|cream|none
+Oliver Smith Jeweler|steel|steel|cream|none
+Avi & Co|black|black|gold|black
+Lugano|bronze|bronze|gold|none
+Betteridge|green|green|gold|green
+Hughes Jewelry|walnut|cream|dark|none
+Justice Snow's|walnut|walnut|gold|none
+Aspen Public House|walnut|walnut|gold|none
+Red Fox Frozen Yogurt|red|red|cream|redstripe
+Ben & Jerry's|sky|sky|cream|none
+Starbucks|green|black|cream|green
+Local|white|white|dark|none
+Local Coffee House|oak|white|dark|none
+Unravel Coffee + Bar|oak|cream|dark|none
+Victoria's Espresso|walnut|cream|dark|brown
+Ajax Donuts|pink|pink|dark|none
+The Crepe Shack|oak|oak|cream|redstripe
+French Alpine Bistro|red|red|gold|redstripe
+French Alpine Bistro Crêperie du Village|red|red|gold|redstripe
+New York Pizza|red|red|cream|red
+Su Casa|orange|turq|cream|orange
+Bosq|walnut|walnut|cream|none
+Las Montañas|turq|orange|cream|none
+Kenichi|rust|black|cream|none
+Jing|wine|wine|gold|wine
+Acquolina|oak|cream|red|none
+L'Hostaria|green|cream|dark|green
+Little Ollie's|navy|navy|gold|none
+Aspen Brewing Co|oak|navy|cream|none
+The Wild Fig|olive|olive|gold|sand
+Pacifica Seafood Brasserie|navy|navy|cream|navy
+The Little Bird|sage|cream|dark|none
+Peruvian Connection|rust|cream|dark|none
+CP Burger|red|white|red|redstripe
+Mt. Rubirosa|walnut|cream|dark|greenstripe
+Wayan|walnut|black|gold|none
+Butcher's Block|oak|green|cream|green
+Aspen Grog Shop|walnut|oak|cream|none
+Of Grape & Grain|walnut|wine|cream|none
+Taikun Sushi|char|black|cream|none
+Maru Aspen Sushi|char|char|cream|none
+Kemo Sabe|wine|wine|gold|red
+Mountain Chalet Aspen|walnut|walnut|cream|none
+Aspen Square|walnut|walnut|cream|none
+Wells Fargo Bank|bronze|red|cream|none
+Vectra Bank|bronze|cream|dark|none
+Helly Hansen|red|white|red|none
+Bandana Aspen|white|cream|red|none
+Denimaxx|char|white|dark|none
+Sotheby’s|bronze|navy|cream|none
+Ro + Fern|white|white|dark|none
+Mill Street Melts|oak|cream|dark|redstripe
+Rue Stiic|pink|white|dark|none
+Tesoro|cream|cream|gold|none
+Misstyx|black|black|cream|none
+Intermix|black|white|dark|none
+Sergio Rossi|white|white|dark|none
+Club Monaco|black|white|dark|blackstripe
+Magasin|stone|white|dark|none
+Bjewel|cream|cream|gold|none
+Barton Perreira|char|white|dark|none
+bb's kitchen|oak|white|dark|sand
+FRAME|white|white|dark|none
+Valley Fine Art|green|green|gold|none
+Aspen Collective|wine|wine|gold|none
+Meuse Gallery|walnut|walnut|gold|none
+Pacific Food & Beverage Company|slate|slate|cream|navy
+Almine Rech|white|white|dark|none
+KOTO|black|black|cream|none
+Wind River Gallery|rust|rust|cream|none
+Optical Shop of Aspen|navy|white|dark|none
+Silver City Mountain Saloon|walnut|walnut|gold|none
+Belly Up Aspen|black|black|red|none
+Joonas|black|wine|gold|none
+The Square Grouper|navy|navy|gold|none
+Over Easy|oak|yellow|dark|yellow
+Sway Thai|walnut|orange|cream|none
+LIV|white|white|dark|none
+MAX|white|white|dark|none
+Nuages|cream|cream|dark|none
+Monkey's|oak|cream|dark|none
+Cynthia Rowley|pink|white|dark|none
+J.McLaughlin|navy|white|dark|none
+Miron Crosby|cream|cream|dark|none
+Mark Richards Fine Outerwear|walnut|walnut|gold|none
+Aspen Fur & Shearling|walnut|walnut|gold|brown
+Richard Mille|black|black|cream|none
+Sunglass Hut|black|black|cream|none
+Nobu|walnut|black|cream|none
+Aspen Bicycles|green|green|cream|none
+Aspen Bikes|navy|navy|cream|none
+Ute City Cycles|char|red|cream|none
+Cripple Creek Bike & Backcountry|oak|navy|cream|none
+Zane's Tavern|walnut|green|gold|none
+Stranahan's Whiskey Lodge|walnut|black|gold|none
+Hooch Craft Cocktail Bar|black|black|gold|none
+Eric's Bar|walnut|black|cream|none
+Aspen Billiards|walnut|green|cream|none
+Silverpeak Grill|oak|slate|cream|none
+520 Grill|char|red|cream|none
+Big Wrap|oak|yellow|dark|none
+The Cigar Bar|walnut|walnut|gold|none
+EVOO Marketplace|olive|olive|cream|none
+City Market|char|red|cream|none
+Ace Hardware|white|red|cream|none
+Chase Bank|steel|white|dark|none
+PNC Bank|steel|orange|dark|none
+Charles Schwab|white|sky|dark|none
+Arhaus|char|white|dark|none
+Jitrois|black|black|cream|none
+Kate Maller Jewelry|slate|cream|dark|none
+Jack Sutton Fine Jewelry|navy|navy|gold|none
+The Residence Hotel|walnut|walnut|gold|none
+Independence Square Hotel|teal|teal|gold|none
+The Snow Lodge|walnut|white|dark|none
+Up Snowboard Rentals|black|orange|dark|none
+Rubey Park Transit Center|walnut|walnut|cream|none
+=Isis Theatre|black|black|red|none
+Gucci|black|black|cream|black
+Dior|bronze|cream|dark|cream
+Loro Piana|black|black|cream|black
+CHANEL|walnut|white|dark|cream
+Chrome Hearts|black|black|cream|none
+Catch Steak|black|black|cream|none
+Duemani|walnut|white|dark|cream
+Maja Du Brul Fine Jewelry|brick|white|red|red
+Sant Ambroeus Coffee Bar|walnut|black|cream|orange
+Sant Ambroeus|white|white|dark|orange
+Aspen Emporium|teal|yellow|dark|none
+Aspen Thrift Shop|char|green|cream|none
+The Little Nell|sand|sand|dark|none
+Swedish Hill|red|blue|cream|none
+Madhappy|char|sand|dark|none
+Betula|white|white|dark|none
+Yannaworld|blue|blue|cream|none
+# seen in photographs of the front or the building
+Miners Building True Value|wine|wine|cream|none
+ANB Bank|slate|slate|cream|none
+212gallery|black|black|cream|none
+PARC|char|green|cream|none
+The Monarch|black|black|gold|none
+Clark's Market|oak|slate|cream|none
+Bad Harriet|teal|teal|gold|none
+Aspen Times|slate|slate|cream|none
+Jour de Fête|oak|navy|cream|none
+Velvet Buck|walnut|walnut|gold|red
+Mountain Social Bar & Lounge|walnut|walnut|gold|none
+The Boat Tow|black|navy|cream|black
+Casa D'Angelo|black|black|cream|black
+Angelo's|black|walnut|cream|none
+Poppycock's|walnut|green|red|none
+Spring Cafe|bronze|bronze|cream|sand
+Grateful Deli|red|cream|dark|none
+Buck|brick|black|cream|none
+Zigzag|black|black|gold|none
+Paul JAS Center|black|black|gold|none
+Columbine of Aspen|walnut|walnut|cream|none
+Dannenmann-Pure|black|black|gold|none
+Res Ipsa Home|oak|plum|cream|black
+Revolve & Fwrd|char|char|cream|none
+PE 101|black|white|dark|none
+Kali's|black|black|cream|none
+Aspen Collection|black|black|cream|none
+The Aspen Hive|white|black|cream|black
+Fat City Gallery|black|black|red|none
+Guadalupe Laiz Gallery Space|black|black|cream|none
+Aspen Grove Fine Arts|black|black|cream|none
+Simon Miccio Gallery|black|char|cream|none
+Vickers Collection|black|black|red|none
+Optical Options of Aspen|oak|wine|cream|red
+Mountain Flowers of Aspen|brick|sage|cream|none
+Aspen Velo|red|cream|red|none
+Aspen Velo Electric Bikes|red|cream|red|none
+Replay Sports|red|white|dark|none
+Haus Quiver|black|black|cream|none
+Cima Cycles|black|navy|cream|none
+Roots Rx|black|green|cream|none
+Green Solution|black|black|cream|none
+Bangkok Happy Bowl|plum|yellow|red|none
+Phatt Pho N' Sushi|walnut|steel|cream|red
+Yuki|oak|black|cream|none
+Ponyboy|char|char|red|none
+Marble Bar|walnut|walnut|gold|none
+Community Banks of Colorado|green|green|cream|none
+Timberline Bank|slate|slate|cream|none
+Chequers of Aspen|black|black|cream|none
+Paris Underground|black|taupe|dark|none
+Resnick Center for Herbert Bayer Studies|char|char|cream|none
+Harvey Preston Gallery|sage|red|cream|none
+Generation|walnut|navy|cream|none
+Joy West Collection|blue|sage|cream|none
+Limelight Aspen|bronze|bronze|cream|none
+The West Institute Aspen|white|white|dark|none
+Aspen Mountain Lodge|bronze|bronze|cream|none
+Aspen Street Lodge|black|black|cream|none
+Chalet Lisl Lodge|walnut|turq|cream|none
+Chateau Aspen|char|char|cream|none
+Shadow Mountain Lodge|white|teal|cream|none
+St Moritz Lodge|blue|white|dark|none
+The Snow Queen Lodge|white|blue|cream|none
+JAS Cafe|black|black|gold|none
+The Wine Bar|walnut|walnut|gold|none
+# colours of the shop's own sign or rooms; front not seen
+Local Spirits|black|white|dark|none
+Aosta|walnut|navy|gold|none
+Silvers Bagel Bar|oak|white|dark|green
+Tlin's Shoes|white|white|dark|none
+Katherine LeGrand|white|teal|gold|none
+Aspen Jewel Box|white|white|gold|none
+Kathryn Penn Fine Jewelry|black|black|cream|none
+Piranesi Giovane|bronze|black|cream|none
+Sashae Floral Arts & Gifts|sky|sky|dark|none
+Ajax Salon & Spa|white|white|dark|none
+JARS|black|black|cream|none
+JARS Cannabis Dispensary - Aspen|black|black|cream|none
+Aspen Wine and Spirits|oak|wine|cream|none
+Firefly|black|navy|cream|none
+Corbeaux Clothing|char|black|cream|none
+ZEMA Lingerie|ivory|ivory|dark|none
+AT&T|white|white|dark|none
+Bear Den|white|white|dark|none
+# no picture found: a guess
+Atlas Fine|char|char|cream|none
+Best & Co.|navy|navy|cream|none
+Duchess and the Dude|black|walnut|cream|none
+Gray|grey|grey|cream|none
+Savannah Friedkin|ivory|ivory|dark|none
+Sugar Sweet Clothing|pink|pink|dark|none
+The Shirtman|navy|white|dark|none
+Twinkle|ivory|pink|dark|none
+Back Door|walnut|black|cream|none
+DishAspen|white|sage|dark|none
+SNOWFOX Sushi|black|green|cream|none
+Upper Crust|walnut|wine|cream|none
+1949 Gallery|white|white|dark|none
+Chacha|taupe|taupe|dark|none
+Soroka Joel Gallery|black|white|dark|none
+Taylor Daine Goulet Gallery|white|white|dark|none
+The Sterling|black|black|gold|none
+Tiki Mana Big Bowl Noodles|oak|teal|cream|none
+Every Day Weed|green|green|cream|none
+Of Grape and Grain|walnut|wine|gold|none
+Bundles Gift Co.|sage|sage|cream|none
+The Gift Box|red|white|red|none
+Villahotel La Niche|walnut|ivory|dark|none
+Doris Leslie Blau|bronze|ivory|dark|none
+Gallerie|char|white|dark|none
+The Lighting Studio|black|white|dark|none
+# the brand's own colours; front not seen
+Burberry|black|sand|dark|none
+LoveShackFancy|white|pink|dark|none
+Nick Fouquet|oak|black|cream|none
+Wyld Blue|sky|white|dark|none
+Fendi|bronze|black|cream|none
+Forty Five Ten|white|white|dark|none
+David Yurman|black|black|cream|none
+Audemars Piguet|bronze|black|cream|none
+M.S. Rau|navy|navy|gold|none
+Hub of Aspen|brick|black|cream|none
+Aspen Outfitting Co.|green|green|gold|none
+Taylor Creek Fly Shop|green|green|cream|none
+Carv|black|black|cream|none
+Folsom Custom Skis|black|black|cream|none
+Pure Barre|white|white|red|none
+Dryland Fitness|black|black|cream|none
+Forre Fine Art|black|white|dark|none
+EDEN Gallery|black|black|cream|none
+D'Angelico Guitars|black|black|gold|none
+Cos Bar|white|white|dark|none
+Sammy's Barber Shop|red|white|red|none
+The Aspen Barber Shop|navy|white|red|none
+Tattoo Aspen|black|black|red|none
+Red Spa|red|red|cream|none
+Knockout Beauty|white|white|dark|none
+Charlotte Tilbury|wine|wine|gold|none
+Brunelleschi's|wine|wine|cream|none
+Takah Sushi|black|black|red|none
+Zocalito|orange|turq|cream|none
+Taqueria Sayulita|turq|orange|cream|none
+Nakazawa|black|black|cream|none
+Petit Trois|navy|navy|cream|none
+Asie|red|black|gold|none
+Aspen Kitchen|char|char|cream|none
+Il Baretto|walnut|walnut|gold|none
+Scarlett's|wine|wine|gold|none
+McStorlie's Pub|walnut|green|gold|none
+Hunter Bar|black|black|cream|none
+Escobar|black|black|gold|none
+7908|black|black|cream|none
+Bootsy Bellows|black|black|gold|none
+The Regal|wine|black|gold|none
+Peach's Corner Cafe|orange|white|dark|none
+Jus|white|green|cream|none
+Snowy Pineapple|yellow|turq|cream|none
+Rocky Mountain Chocolate Factory|walnut|walnut|gold|none
+Wine Cellar Liquors|wine|wine|cream|none
+IWM Cellars|black|black|gold|none
+Silverpeak Apothecary|steel|steel|cream|none
+Native Roots|green|green|cream|none
+Green Dragon|green|black|cream|none
+The Green Joint|green|green|gold|none
+Timberline Ace Hardware|red|white|red|none
+New West KnifeWorks|walnut|black|cream|none
+Aspen Book Store|green|green|gold|none
+Alpine Bank|green|green|cream|none
+FirstBank|navy|white|dark|none
+Compass|black|white|dark|none
+Douglas Elliman|navy|white|dark|none
+Christie's Real Estate|white|white|red|none
+Engel & Völkers|white|white|red|none
+Coldwell Banker Mason Morse|navy|blue|cream|none
+Sotheby's Realty|navy|navy|cream|none
+Slifer Smith & Frampton|slate|slate|cream|none
+Berkshire Hathaway HomeServices|plum|plum|cream|none
+The UPS Store|walnut|walnut|gold|none
+FedEx Office|plum|white|dark|none

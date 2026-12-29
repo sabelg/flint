@@ -3,6 +3,7 @@ from std.math import exp, tanh
 from std.ffi import external_call
 from std.memory import bitcast
 from max.gpu.host import DeviceBuffer, DeviceContext, HostBuffer
+from flint.platform.max_context import open_max_context
 from flint.ml.gen3d_gpu import (
     Gen3dGpuRuntime,
     _g3d_adapter_merge_bf16_kernel,
@@ -50,7 +51,7 @@ struct UltraTexGpu(Movable):
     var output_capacity: Int
 
     def __init__(out self) raises:
-        self = Self(DeviceContext())
+        self = Self(open_max_context())
 
     def __init__(out self, ctx: DeviceContext[]) raises:
         self.ctx = ctx

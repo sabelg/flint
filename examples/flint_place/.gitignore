@@ -1,0 +1,34 @@
+# Downloads and baked data: rebuilt by make.sh, never committed
+/free
+/build
+_ck.py
+*/raw
+*/web
+*/web_ok
+*/*.bin
+*/*.npy
+*/*.npz
+*/*.log
+*/town.json
+*/world_base.json
+/trail_ride/*.mp4
+/trail_ride/*.webp
+/trail_ride/*.jpg
+*/streetpaint.json
+*/shift.json
+*/signs0.json
+*/trim0.json
+*/mainroad_fit.json
+*/leaves_base.webp
+*/world_first.json
+*/accuracy.json
+*/dated.json
+*/front_parts.json
+*/hidden.json
+*/photo_drop.json
+*/pins.json
+*/porches.json
+*/slope_*.json
+*/why.json
+# small, and nothing in make.sh can rebuild it
+!*/slopetrees.npz

@@ -1,0 +1,39 @@
+{
+  "title": "Wren, a character written as tables",
+  "name": "Wren",
+  "text": "A lamplighter written as tables of numbers in Flint. Drag to turn her, scroll or pinch to come closer.",
+  "label": "Wren, a lamplighter in a yellow coat. Drag or use the arrow keys to turn her.",
+  "search": "An interactive 3D character viewer. Wren is a stylised lamplighter in a yellow coat, teal scarf and boots, carrying a glowing lantern. Drag to turn her, zoom in on her face, switch between walking, idling and standing, or view her with anime shading and ink lines or as plain clay. She was modelled in code from tables of numbers with Flint.",
+  "first": "Walk",
+  "still": "",
+  "clips": [
+    [
+      "Walk",
+      "Walk"
+    ],
+    [
+      "Idle",
+      "Idle"
+    ],
+    [
+      "Stand",
+      ""
+    ]
+  ],
+  "next": {},
+  "faces": [],
+  "yaw": -0.45,
+  "pitch": 0.07,
+  "faceYaw": -0.3,
+  "light": {
+    "size": 1.25,
+    "height": 0.8
+  },
+  "frame": {
+    "middle": 0.84,
+    "tall": 2.15,
+    "face": 1.57,
+    "near": 0.44,
+    "fit": 0.62
+  }
+}

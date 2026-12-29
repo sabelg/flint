@@ -21,6 +21,7 @@ from std.memory import bitcast
 from std.utils import StaticTuple
 from max.gpu import block_idx, global_idx, thread_idx
 from max.gpu.host import DeviceBuffer, DeviceContext, HostBuffer
+from flint.platform.max_context import open_max_context
 from flint.app.engine_app import (
     EngineApp,
     EnginePlugin,
@@ -1644,7 +1645,7 @@ struct GpuFeatherstoneBatchedWorld(Movable):
 
     def ensure_gpu_resident(mut self) raises:
         if not self.gpu_ctx:
-            var ctx = DeviceContext()
+            var ctx = open_max_context()
             self.gpu_stream = max_stream_handle(ctx)
             self.gpu_ctx = ctx^
             self.gpu_ctx_creations += 1

@@ -1,0 +1,103 @@
+{
+  "mobilePlateSha256": "a13e81192b1501053909982ebd8c5c9091e434251f38e408cc57ab217d19176f",
+  "mobileViewport": [
+    390,
+    310
+  ],
+  "mobileView": "aisle",
+  "brief": {
+    "asset": "lantern",
+    "brief": "Build an inspection lantern for the Herbarium shelf. Match the seed merchant's curved handle, six brass cage rails, amber globe, and iron cap and foot. Preserve its size and ground contact.",
+    "features": [
+      "Curved carry handle",
+      "Six brass cage rails",
+      "Amber glass globe",
+      "Iron foot and cap"
+    ],
+    "shelfPosition": [
+      0,
+      2,
+      -1.16
+    ],
+    "views": {
+      "front": {
+        "eye": [
+          0,
+          2.38,
+          0.14
+        ],
+        "target": [
+          0,
+          2.29,
+          -1.16
+        ]
+      },
+      "side": {
+        "eye": [
+          1.18,
+          2.43,
+          -0.99
+        ],
+        "target": [
+          0,
+          2.29,
+          -1.16
+        ]
+      },
+      "aisle": {
+        "eye": [
+          0.82,
+          2.54,
+          0.21
+        ],
+        "target": [
+          0,
+          2.29,
+          -1.16
+        ]
+      }
+    },
+    "thresholds": {
+      "minimumViewIoU": 0.96,
+      "minimumAppearance": 0.8,
+      "dimensionToleranceMetres": 0.015
+    }
+  },
+  "dimensionsMetres": [
+    0.3400000035762787,
+    0.6029311418533325,
+    0.3400000035762787
+  ],
+  "meshSha256": "78d7706e381b4131d2596b63256c57a2e98a8e6f6e2e7c69a12c02769ef2db71",
+  "plateSha256": "eb3244b4a4a5f684b65216501d19a82e701e0446510fba9cfd04d80b38820d12",
+  "light": {
+    "asset": "lantern",
+    "offset": [
+      0,
+      0.24,
+      0.082
+    ],
+    "color": [
+      1,
+      0.61,
+      0.28
+    ],
+    "power": 3.8,
+    "radius": 1.65
+  },
+  "viewport": [
+    560,
+    440
+  ],
+  "source": "Authored Fern Exchange mesh",
+  "files": {
+    "mobile-mask.png": "6e2396d41eadd7e5960c3470e7f189897b3f11b0c2e67e9d00858e774c675337",
+    "aisle-mask.png": "a56db28dfa71f0f69be6334a452a98342b33c9018a14fa8da4b96c653828757a",
+    "side.png": "d441ca4991b9dd8455ca7265253b0d6d392072461823f4ac825eaf931384ad56",
+    "front-mask.png": "d9c86e0f051f7cda3a0faed0e0ed4eb77de4c35790d8aab3260f1df563ae03a4",
+    "aisle.png": "f73e5a7d0fdc78bf494e21e44c96904488aacbebc3b1f9fb0058fc202a8c9815",
+    "mobile.png": "066c7cc04e7624366ec5d3096aabccb04f87dbd31cbc109f9df02ba701665e43",
+    "front.png": "b5b1349dfa286c2a822a0b5e9454ed7460d03f4fff41d8118b66ee4373b15016",
+    "side-mask.png": "33147903592d99aa9e8e9455a9889f0a3662140f97beb19181f887f396a6e69c"
+  }
+}

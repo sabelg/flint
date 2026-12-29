@@ -15,6 +15,7 @@ Pure-Mojo 1.2 Studio panel backing `PANEL_FLINTGYM` (`"FlintGym"`):
 from std.collections import List
 from std.math import cos, exp, isfinite, log, max, min, sin, sqrt
 from max.gpu.host import DeviceContext
+from flint.platform.max_context import open_max_context
 from flint.app.engine_app import Resource
 from flint.assets.json_write import json_quote
 from flint.ml.flintgym import (
@@ -344,7 +345,7 @@ struct FlintGymPanelState(Movable, Resource):
         if self.use_gpu:
             try:
                 if not self.gpu_trainer:
-                    var ctx = DeviceContext()
+                    var ctx = open_max_context()
                     var gt = GpuPpoAmpTrainer(
                         ctx=ctx,
                         num_envs=self.num_arenas,

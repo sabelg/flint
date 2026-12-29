@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <title>Yokohama · MLIT PLATEAU</title>
+  <style>
+    body {
+      margin: 0;
+      background: #162231;
+      color: white;
+      font: 14px system-ui;
+      display: flex;
+      flex-direction: column;
+      height: 100dvh;
+    }
+    header,
+    footer {
+      display: flex;
+      gap: 12px;
+      padding: 9px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+    canvas {
+      width: 100%;
+      flex: 1;
+      min-height: 0;
+    }
+    select,
+    button {
+      font: inherit;
+      background: #31465a;
+      color: white;
+      border: 0;
+      padding: 6px;
+      border-radius: 4px;
+    }
+  </style>
+  <header>
+    <span id="label"></span><span id="backend"></span
+    ><select id="angle"></select
+    ><select id="look"></select
+    ><span id="renderQuality"></span><button id="full">Full screen</button>
+  </header>
+  <canvas></canvas>
+  <footer></footer>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "/three/build/three.module.js",
+        "three/addons/": "/three/examples/jsm/"
+      }
+    }
+  </script>
+  <script type="module">
+    import { openPlateau } from "/plateau/plateau.js";
+    const el = (id) => document.getElementById(id);
+    openPlateau({
+      canvas: document.querySelector("canvas"),
+      asset: (name) => fetch("/plateau/" + name),
+      el,
+      ticket: crypto.randomUUID(),
+      report: () => {},
+    }).catch((e) => (el("label").textContent = e.message));
+  </script>
+</html>

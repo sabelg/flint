@@ -692,6 +692,7 @@ from flint.render.aaa_post_tsr import (
     tsr_v4_mip_bias,
 )
 from flint.audio.server import AudioReactiveTelemetry
+from flint.render.aaa_pathtrace_photons import aaa_pathtrace_photon_shader
 from flint.render.aaa_pathtrace import (
     AAA_GLOBALS_PT_ACCUM_OFF_WORD,
     AAA_GLOBALS_PT_ADAPTIVE_TOL_WORD,
@@ -715,6 +716,16 @@ from flint.render.aaa_pathtrace import (
     AAA_GLOBALS_PT_SHUTTER_SEC_WORD,
     AAA_GLOBALS_PT_SPP_WORD,
     AAA_PT_ACCUM_WORDS,
+    AAA_GLOBALS_PT_FRAME_WORD,
+    AAA_PT_FLAG_CAUSTICS,
+    PT_CACHE_SLOTS,
+    PT_CACHE_WORDS,
+    AAA_PT_FLAG_METAL_CAUSTICS,
+    PT_EXTRA_MATERIALS,
+    PT_EXTRA_WORDS,
+    AAA_PT_FLAG_REUSE,
+    AAA_PT_FLAG_REUSE_HISTORY,
+    PT_RESERVOIR_WORDS,
     AAA_PT_FLAG_ACTIVE,
     AAA_PT_FLAG_ADAPTIVE_SEM,
     AAA_PT_FLAG_CAM_SHUTTER_INTERP,
@@ -868,8 +879,9 @@ from flint.render.aaa_render_graph import (
     RgResourceAccess,
 )
 from max.gpu.host import DeviceContext
+from flint.platform.max_context import open_max_context
 from flint.ml.gpu import GpuMatmul, SHARED_IMG_FILTER_BILATERAL_DENOISE
-from flint.ml.tensor import DT_F16
+from flint.ml.tensor import DT_F16, DT_F32
 from flint.ml.neural_nrc import NeuralRadianceCache
 from flint.ml.vk_interop import SharedGpuBuffer, SharedGpuImage, SharedGpuTimeline
 from flint.render.aaa_pass_staging import (
@@ -1898,6 +1910,33 @@ def _shared_ml_hdr_xfer_shader() -> List[UInt32]:
     return s.finish()
 
 
+def _shared_ml_hdr_xfer_linear_shader() -> List[UInt32]:
+    """`_shared_ml_hdr_xfer_shader` for GPUs whose MAX kernels cannot read a Vulkan image: the
+    pixels travel through two shared RGBA32F buffers (4 f32/px). Same push words; binding 1 is
+    written for direction `0`, binding 2 read for direction `1`."""
+    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS)
+    var b_hdr = s.buffer(0)
+    var b_src = s.buffer(1)
+    var b_dst = s.buffer(2)
+    var px = s.invocation_axis(0)
+    var py = s.invocation_axis(1)
+    var w_u = s.push_word(0)
+    var h_u = s.push_word(1)
+    var dir_u = s.push_word(2)
+    s.return_if(s.logical_or(s.uge(px, w_u), s.uge(py, h_u)))
+    var pix = s.iadd(s.imul(py, w_u), px)
+    var hb = s.imul(pix, s.uint(8))
+    var lb = s.imul(pix, s.uint(4))
+    s.begin_if(s.ieq(dir_u, s.uint(0)))
+    for k in range(4):
+        s.store_float(b_src, s.iadd(lb, s.uint(UInt32(k))), s.load_float(b_hdr, s.iadd(hb, s.uint(UInt32(k)))))
+    s.begin_else()
+    for k in range(3):
+        s.store_float(b_hdr, s.iadd(hb, s.uint(UInt32(k))), s.load_float(b_dst, s.iadd(lb, s.uint(UInt32(k)))))
+    s.end_if()
+    return s.finish()
+
+
 def _rg_cb_shared_ml_upload(
     ctx_addr: Int, pass_id: Int, cmd_slot: Int, batch_idx: Int, mut rec: CommandRecorder
 ) -> Bool:
@@ -2316,6 +2355,7 @@ struct FlintAaaVulkanRenderer(Movable):
     var nrc_train_buf: Optional[SharedGpuBuffer]
     var nrc_radiance_buf: Optional[SharedGpuBuffer]
     var nrc_timeline: Optional[SharedGpuTimeline]
+    var nrc_unshareable: Bool  # MAX's GPU cannot share memory with this Vulkan device
     var nrc_cache: Optional[NeuralRadianceCache]
     var nrc_allocated_pix: Int
     var ext_instances_vk_buffer: Int
@@ -2737,6 +2777,30 @@ struct FlintAaaVulkanRenderer(Movable):
     var rg_alt_ids: AaaRenderGraphIds
     var rg_compile_count: Int
     var layout_pathtrace_guides: Int
+    var layout_pathtrace_aov: Int  # mean albedo + normal per pixel, for `render/oidn.mojo`
+    var pt_reuse: Bool  # live path tracing borrows paths from nearby pixels and the last frame (ReSTIR)
+    var pt_reuse_frames: Int  # plain accumulation takes over once the view has been still this long
+    var pt_reuse_live: Bool  # this frame resamples
+    var pt_reuse_ready: Bool  # the last resampled frame left valid reservoirs
+    var pt_reuse_turn: Int
+    var pt_scene_hash: UInt64  # everything in `pt_accum_state_hash` except the camera
+    var layout_pathtrace_reservoirs: Int
+    var pt_cache: Bool  # live path tracing ends long paths in remembered light (small bias, photos never use it)
+    var pt_cache_live: Bool
+    var pt_cache_scene: UInt64
+    var pt_cache_clear: Bool
+    var layout_pathtrace_cache: Int
+    var pt_caustics: Bool  # photons focus the sun through glass and off polished metal
+    var pt_photon_dim: Int  # photons per sample = this squared
+    var pt_caustics_live: Bool
+    var pt_casters: Tuple[Vec3, Float32]  # sphere around everything that bends sunlight
+    var pt_metal_casters: Bool  # false when a polished object was too large, so camera paths keep all of them
+    var pt_extra_words: List[UInt32]  # brushing and scattering per material id, empty when no material uses them
+    var layout_pathtrace_extras: Int
+    var layout_pathtrace_splats: Int
+    var pipe_pathtrace_photons: Int
+    var pipes_pathtrace: List[Int]  # by feature: 1 = special materials, 2 = path reuse, 4 = cache; `pipe_pathtrace` is the one in use
+    var pt_restarts: Int  # reseeds the noise whenever live accumulation starts over
     var flvm_page_pool_buf: GpuBuffer
     var flvm_residency_buf: GpuBuffer
     var flvm_page_pool_pages: Int
@@ -2751,6 +2815,11 @@ struct FlintAaaVulkanRenderer(Movable):
     var shared_ml_dst_img: VulkanImage
     var shared_ml_src_gpu: Optional[SharedGpuImage]
     var shared_ml_dst_gpu: Optional[SharedGpuImage]
+    # RGBA32F buffers in place of the image pair, where MAX cannot address a Vulkan image.
+    var shared_ml_src_buf: Optional[SharedGpuBuffer]
+    var shared_ml_dst_buf: Optional[SharedGpuBuffer]
+    var shared_ml_buf_w: Int
+    var shared_ml_buf_h: Int
     var shared_ml_timeline: Optional[SharedGpuTimeline]
     var shared_ml_max_ctx: Optional[GpuMatmul]
     var shared_ml_src_slot: Int
@@ -3356,6 +3425,7 @@ struct FlintAaaVulkanRenderer(Movable):
         self.nrc_train_buf = None
         self.nrc_radiance_buf = None
         self.nrc_timeline = None
+        self.nrc_unshareable = False
         self.nrc_cache = None
         self.nrc_allocated_pix = 0
         self.ext_instances_vk_buffer = 0
@@ -3643,6 +3713,30 @@ struct FlintAaaVulkanRenderer(Movable):
         self.rg_alt_ids = AaaRenderGraphIds()
         self.rg_compile_count = 0
         self.layout_pathtrace_guides = 0
+        self.layout_pathtrace_aov = 0
+        self.pt_reuse = True
+        self.pt_reuse_frames = 16
+        self.pt_reuse_live = False
+        self.pt_reuse_ready = False
+        self.pt_reuse_turn = 0
+        self.pt_scene_hash = UInt64(0)
+        self.layout_pathtrace_reservoirs = 0
+        self.pt_cache = True
+        self.pt_cache_live = False
+        self.pt_cache_scene = UInt64(0)
+        self.pt_cache_clear = True
+        self.layout_pathtrace_cache = 0
+        self.pt_caustics = True
+        self.pt_photon_dim = 1024
+        self.pt_caustics_live = False
+        self.pt_casters = (Vec3(), Float32(0.0))
+        self.pt_metal_casters = False
+        self.pt_extra_words = List[UInt32]()
+        self.layout_pathtrace_extras = 0
+        self.layout_pathtrace_splats = 0
+        self.pipe_pathtrace_photons = 0
+        self.pipes_pathtrace = List[Int](length=8, fill=0)
+        self.pt_restarts = 0
         self.flvm_page_pool_buf = GpuBuffer()
         self.flvm_residency_buf = GpuBuffer()
         self.flvm_page_pool_pages = 0
@@ -3657,6 +3751,10 @@ struct FlintAaaVulkanRenderer(Movable):
         self.shared_ml_dst_img = VulkanImage()
         self.shared_ml_src_gpu = None
         self.shared_ml_dst_gpu = None
+        self.shared_ml_src_buf = None
+        self.shared_ml_dst_buf = None
+        self.shared_ml_buf_w = 0
+        self.shared_ml_buf_h = 0
         self.shared_ml_timeline = None
         self.shared_ml_max_ctx = None
         self.shared_ml_src_slot = 0
@@ -3681,7 +3779,9 @@ struct FlintAaaVulkanRenderer(Movable):
         self.cached_req_depth = VkMemReq()
         self.cached_req_tsr4_cur = VkMemReq()
         self.cached_req_tsr4_meta = VkMemReq()
-        self.pt_adaptive_sem_tol = Float32(0.015)
+        # Relative standard error at which a pixel may stop early. Off: the requested samples are always taken,
+        # because a pixel whose first samples all miss a small light looks converged while it is only dark.
+        self.pt_adaptive_sem_tol = Float32(0.0)
         self.layout_pt_env_alias = 0
         self.pt_env_alias_words = List[UInt32]()
         self.pt_env_alias_dirty = False
@@ -7409,13 +7509,12 @@ struct FlintAaaVulkanRenderer(Movable):
             not ctx.want_ml_post_live
             or self.pipe_shared_ml_xfer == 0
             or self.shared_ml_desc_set == 0
-            or self.shared_ml_src_img.image == 0
-            or self.shared_ml_dst_img.image == 0
+            or (not self.shared_ml_src_buf and (self.shared_ml_src_img.image == 0 or self.shared_ml_dst_img.image == 0))
         ):
             return True
         var ml_w = ctx.ml_post_w if ctx.ml_post_w > 0 else self.output_w
         var ml_h = ctx.ml_post_h if ctx.ml_post_h > 0 else self.output_h
-        if not self.shared_ml_img_initialized:
+        if not self.shared_ml_img_initialized and not self.shared_ml_src_buf:
             self.vk.transition_image(
                 cmd_slot,
                 self.shared_ml_src_img,
@@ -7476,7 +7575,7 @@ struct FlintAaaVulkanRenderer(Movable):
             and ctx.ml_vk_done_val > 0
             and ctx.ml_max_done_val > ctx.ml_vk_done_val
             and self.shared_ml_timeline
-            and self.shared_ml_timeline.value().is_gpu_native()
+            and self.shared_ml_timeline.value().is_synchronized()
             and self.shared_ml_max_ctx
             and self.shared_ml_src_slot != 0
             and self.shared_ml_dst_slot != 0
@@ -7512,7 +7611,7 @@ struct FlintAaaVulkanRenderer(Movable):
             not ctx.ml_post_ran
             or self.pipe_shared_ml_xfer == 0
             or self.shared_ml_desc_set == 0
-            or self.shared_ml_dst_img.image == 0
+            or (not self.shared_ml_dst_buf and self.shared_ml_dst_img.image == 0)
         ):
             return True
         var ml_w = ctx.ml_post_w if ctx.ml_post_w > 0 else self.output_w
@@ -7726,10 +7825,11 @@ struct FlintAaaVulkanRenderer(Movable):
             sota_atmo_record_cloud_volumes(self.sota_atmo, self.vk, cmd_slot, self.pipe_layout, self.desc_set)
             if not self.sota_atmo.clouds.weather_ready:
                 return False
-        # Upload precomputed 64x32 HDRI Vose Alias Table to `buf_history[layout_pt_env_alias * 4]`
+        # Upload precomputed 64x32 HDRI Vose Alias Table to `buf_history[layout_pt_env_alias * 4]` with every
+        # sample. The history buffer can be rebuilt after the first frame of a capture, and an all-zero table silently
+        # turns sky sampling off for the rest of it. 16 KB per sample costs nothing next to the rays.
         if (
-            self.pt_env_alias_dirty
-            and self.layout_pt_env_alias > 0
+            self.layout_pt_env_alias > 0
             and len(self.pt_env_alias_words) >= PT_ENV_ALIAS_WORDS
             and self.buf_history.size >= (self.layout_pt_env_alias + PT_ENV_ALIAS_WORDS) * 4
         ):
@@ -7746,6 +7846,49 @@ struct FlintAaaVulkanRenderer(Movable):
                     Int(ACCESS_SHADER_READ),
                 )
                 self.pt_env_alias_dirty = False
+        var extras_on = len(self.pt_extra_words) > 0 and self.layout_pathtrace_extras > 0
+        if extras_on:
+            var n_bytes = len(self.pt_extra_words) * 4
+            var sl_ex = self.staging_ring.stage_bytes(self.vk, ctx.cur_slot, Int(self.pt_extra_words.unsafe_ptr()), n_bytes)
+            if sl_ex.size > 0:
+                self.staging_ring.record_copy(self.vk, cmd_slot, ctx.cur_slot, sl_ex, self.buf_history, self.layout_pathtrace_extras * 4)
+                self.vk.memory_barrier2(
+                    cmd_slot, PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ)
+                )
+        if ctx.pt_reset and not self.pt_freeze_accum_reset:
+            self.pt_restarts += 1
+        var restart = UInt32(0) if self.pt_freeze_accum_reset else UInt32(self.pt_restarts)
+        if self.pt_caustics_live:
+            self.vk.fill_buffer(cmd_slot, self.buf_history, self.layout_pathtrace_splats * 4, self.output_w * self.output_h * 12, 0)
+            self.vk.memory_barrier2(
+                cmd_slot, PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE)
+            )
+            zero_push_scratch(self.push_scratch)
+            self.push_scratch[0] = UInt32(self.output_w)
+            self.push_scratch[1] = UInt32(self.output_h)
+            self.push_scratch[2] = UInt32(ctx.pt_sample_idx)
+            self.push_scratch[3] = UInt32(max(8, self.pt_photon_dim))
+            self.push_scratch[4] = UInt32(self.layout_pathtrace_splats)
+            self.push_scratch[5] = UInt32(self.layout_pathtrace_extras) if extras_on else UInt32(0)
+            self.push_scratch[6] = restart
+            self.push_scratch[7] = bitcast[DType.uint32](self.pt_casters[0].x)
+            self.push_scratch[8] = bitcast[DType.uint32](self.pt_casters[0].y)
+            self.push_scratch[9] = bitcast[DType.uint32](self.pt_casters[0].z)
+            self.push_scratch[10] = bitcast[DType.uint32](self.pt_casters[1])
+            self.push_scratch[11] = UInt32(1) if self.pt_metal_casters else UInt32(0)
+            var groups = (max(8, self.pt_photon_dim) + 7) // 8
+            self.vk.dispatch_aaa(
+                cmd_slot, self.pipe_pathtrace_photons, self.pipe_layout, self.desc_set, self.push_scratch, groups, groups
+            )
+            self.vk.memory_barrier2(
+                cmd_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE)
+            )
+        if self.pt_cache_live and self.pt_cache_clear and self.layout_pathtrace_cache > 0:
+            self.vk.fill_buffer(cmd_slot, self.buf_history, self.layout_pathtrace_cache * 4, PT_CACHE_SLOTS * PT_CACHE_WORDS * 4, 0)
+            self.vk.memory_barrier2(
+                cmd_slot, PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE)
+            )
+            self.pt_cache_clear = False
         # Keep `sota_ml` temporal history alive across smooth `ctx.pt_reset` camera moves so live `pt_mode == 2`
         # 1-spp temporal reprojection runs cleanly (#011); only reset on explicit hard `camera_cut`.
         if ctx.camera_cut:
@@ -7767,6 +7910,17 @@ struct FlintAaaVulkanRenderer(Movable):
         self.push_scratch[6] = UInt32(1) if ctx.pt_reset else UInt32(0)
         self.push_scratch[7] = eff_pt_flags
         self.push_scratch[8] = UInt32(self.layout_pathtrace_guides)
+        self.push_scratch[9] = UInt32(self.layout_pathtrace_aov)
+        self.push_scratch[10] = restart
+        self.push_scratch[15] = UInt32(self.layout_pathtrace_cache)
+        self.push_scratch[13] = UInt32(self.layout_pathtrace_extras) if extras_on else UInt32(0)
+        self.push_scratch[14] = UInt32(self.layout_pathtrace_splats) if self.pt_caustics_live else UInt32(0)
+        if self.pt_reuse_live:
+            var half = self.output_w * self.output_h * PT_RESERVOIR_WORDS
+            self.push_scratch[11] = UInt32(self.layout_pathtrace_reservoirs + half * (self.pt_reuse_turn & 1))
+            self.push_scratch[12] = UInt32(self.layout_pathtrace_reservoirs + half * ((self.pt_reuse_turn + 1) & 1))
+            self.pt_reuse_turn += 1
+            self.pt_reuse_ready = True
         self.vk.dispatch_aaa(
             cmd_slot,
             self.pipe_pathtrace,
@@ -8199,7 +8353,7 @@ struct FlintAaaVulkanRenderer(Movable):
         into `frame_instances` (`mesh_id = -1`, skipped by meshlet/RT passes) and returns the base
         instance index (`first_instance`) for `submit_impostor_visbuffer`."""
         var first_idx = len(self.frame_instances)
-        var cap_rem = max(0, self.max_instances - first_idx)
+        var cap_rem = max(0, Int(AAA_MAX_PACKED_INSTANCES) - first_idx)
         var n_add = min(len(transforms), cap_rem)
         for i in range(n_add):
             var m = transforms[i].copy()
@@ -8426,13 +8580,27 @@ struct FlintAaaVulkanRenderer(Movable):
         self.rg_alt_valid = False
         self.rg_alt_sig = UInt64(0)
 
+        # A graph built while path tracing uses none of these images and plans no memory for them, yet they are still
+        # cleared once: the heap must hold whatever is bound into it.
+        var img_bytes = max(4096, self.render_graph.aliased_img_peak_bytes)
+        for pair in [
+            (self.rg_res_vis, vis_req.size), (self.rg_res_depth, dep_req.size),
+            (self.rg_res_tsr4_cur, tsr4_cur_req.size), (self.rg_res_tsr4_meta, tsr4_meta_req.size),
+        ]:
+            img_bytes = max(img_bytes, self.render_graph.resources[pair[0]].aliased_offset_bytes + pair[1])
+        var buf_bytes = max(4096, self.render_graph.aliased_buf_peak_bytes)
+        for pair in [
+            (self.rg_res_indirect_p2, p2_req.size), (self.rg_res_candidates, cand_req.size), (self.rg_res_hdr, hdr_req.size),
+        ]:
+            buf_bytes = max(buf_bytes, self.render_graph.resources[pair[0]].aliased_offset_bytes + pair[1])
+
         self.aliased_img_heap = self.vk.create_aliased_heap(
-            max(4096, self.render_graph.aliased_img_peak_bytes),
+            img_bytes,
             self.render_graph.image_memory_type_bits,
             local=True,
         )
         self.aliased_buf_heap = self.vk.create_aliased_heap(
-            max(4096, self.render_graph.aliased_buf_peak_bytes),
+            buf_bytes,
             self.render_graph.buffer_memory_type_bits,
             local=True,
         )
@@ -8609,7 +8777,11 @@ struct FlintAaaVulkanRenderer(Movable):
         var new_cap = max(max(65536, old_size * 2), needed_bytes)
         if binding == BIND_AAA_HISTORY:
             new_cap = needed_bytes
-        new_cap = (new_cap + 65535) & ~65535
+        # A shader sees sizes as 32 bits: a buffer of exactly 4 GB would read as empty, and everything in it as zero.
+        var most = (1 << 32) - 65536
+        if needed_bytes > most:
+            return False
+        new_cap = min(most, (new_cap + 65535) & ~65535)
         var usage = extra_usage if self.vk.has_ray_query else extra_usage & ~BUFFER_USAGE_AS_BUILD_INPUT_KHR
         var new_buf = self.vk.create_buffer_device_local(new_cap, usage=BUFFER_USAGE | usage, bda=bda)
         if new_buf.vk_buffer == 0:
@@ -13516,7 +13688,7 @@ struct FlintAaaVulkanRenderer(Movable):
             hdr_rgb_flat.append(px_v.y * safe_int)
             hdr_rgb_flat.append(px_v.z * safe_int)
         self.pt_env_alias_words = build_hdri_env_alias_table_from_hdr(
-            hdr_rgb_flat, hdr_img.width, hdr_img.height
+            hdr_rgb_flat, hdr_img.width, hdr_img.height, safe_rot
         )
         self.pt_env_alias_dirty = True
         self.upload_ibl_environment(ibl, clear_sky_anchors=show_background)
@@ -14999,10 +15171,26 @@ struct FlintAaaVulkanRenderer(Movable):
             if include_pt or self.enable_path_tracer:
                 self.layout_pathtrace_accum = hi.reserve("pathtrace_accum_welford", max_pix * AAA_PT_ACCUM_WORDS)
                 self.layout_pathtrace_guides = hi.reserve("pathtrace_guides", max_pix * 6)
+                self.layout_pathtrace_aov = hi.reserve("pathtrace_aov", max_pix * 7)
                 self.layout_pt_env_alias = hi.reserve("pt_env_alias_64x32", PT_ENV_ALIAS_WORDS)
+                self.layout_pathtrace_extras = hi.reserve("pathtrace_material_extras", PT_EXTRA_MATERIALS * PT_EXTRA_WORDS)
+                self.layout_pathtrace_splats = hi.reserve("pathtrace_photon_splats", max_pix * 3) if self.pt_caustics else 0
+                var cells = 0
+                if self.pt_cache and not self.pt_freeze_accum_reset:
+                    cells = hi.reserve("pathtrace_radiance_cache", PT_CACHE_SLOTS * PT_CACHE_WORDS)
+                if cells != self.layout_pathtrace_cache:
+                    self.pt_cache_clear = True
+                self.layout_pathtrace_cache = cells
+                var reservoirs = 0
+                if self.pt_reuse and not self.pt_freeze_accum_reset:
+                    reservoirs = hi.reserve("pathtrace_reservoirs", max_pix * PT_RESERVOIR_WORDS * 2)
+                if reservoirs != self.layout_pathtrace_reservoirs:
+                    self.pt_reuse_ready = False
+                self.layout_pathtrace_reservoirs = reservoirs
             else:
                 self.layout_pathtrace_accum = 0
                 self.layout_pathtrace_guides = 0
+                self.layout_pathtrace_aov = 0
                 self.layout_pt_env_alias = 0
             self.layout_shallow_water = hi.reserve(
                 "shallow_water_grid", AAA_SHALLOW_WATER_MAX_DIM * AAA_SHALLOW_WATER_MAX_DIM * 2
@@ -15085,6 +15273,12 @@ struct FlintAaaVulkanRenderer(Movable):
             flags |= UInt64(1) << UInt64(8)
         if include_pt or self.enable_path_tracer:
             flags |= UInt64(1) << UInt64(9)
+            if self.pt_reuse and not self.pt_freeze_accum_reset:
+                flags |= UInt64(1) << UInt64(13)
+            if self.pt_caustics:
+                flags |= UInt64(1) << UInt64(14)
+            if self.pt_cache and not self.pt_freeze_accum_reset:
+                flags |= UInt64(1) << UInt64(15)
         if self.sdf_gi_vol_enabled and len(self.sdf_gi_vol_words) > 0:
             flags |= UInt64(1) << UInt64(10)
         if self.image_effects:
@@ -15445,10 +15639,18 @@ struct FlintAaaVulkanRenderer(Movable):
         """Lazily compiles `pipe_pathtrace` and ensures `buf_history` accommodates `pathtrace_accum_rgba32f`."""
         if not self.active or self.vk.device == 0:
             return False
-        if self.pipe_pathtrace == 0:
-            self.pipe_pathtrace = self.vk.create_aaa_compute_pipeline(
-                self.pipe_layout, aaa_pathtrace_shader(self.vk.has_ray_query)
+        self._gather_pathtrace_extras()
+        var special = len(self.pt_extra_words) > 0
+        for g in self.glass_materials:
+            special = special or g.roughness > Float32(0.05)
+        var resample = self.pt_reuse and not self.pt_freeze_accum_reset
+        self.pt_cache_live = self.pt_cache and not self.pt_freeze_accum_reset and self.pt_max_bounces > 2
+        var kind = (1 if special else 0) + (2 if resample else 0) + (4 if self.pt_cache_live else 0)
+        if self.pipes_pathtrace[kind] == 0:
+            self.pipes_pathtrace[kind] = self.vk.create_aaa_compute_pipeline(
+                self.pipe_layout, aaa_pathtrace_shader(self.vk.has_ray_query, special, resample, self.pt_cache_live)
             )
+        self.pipe_pathtrace = self.pipes_pathtrace[kind]
         if self.pipe_pathtrace == 0:
             return False
         var need_bet_f = (
@@ -15555,9 +15757,11 @@ struct FlintAaaVulkanRenderer(Movable):
                 return False
 
         if need_max_nrc:
+            if self.nrc_unshareable:
+                return False
             try:
                 if not self.nrc_max_ctx:
-                    var ctx = DeviceContext()
+                    var ctx = open_max_context()
                     ctx.synchronize()
                     self.nrc_max_ctx = ctx
                 var ctx_ref = self.nrc_max_ctx.value()
@@ -15574,10 +15778,11 @@ struct FlintAaaVulkanRenderer(Movable):
                     var rad_buf = SharedGpuBuffer.from_vulkan(
                         self.vk, max_pix * 3, shared_ctx=ctx_ref
                     )
-                    if not q_buf.has_vk_buffer or not tr_buf.has_vk_buffer or not rad_buf.has_vk_buffer:
+                    if not q_buf.is_zero_copy() or not tr_buf.is_zero_copy() or not rad_buf.is_zero_copy():
                         q_buf.destroy_vulkan(self.vk)
                         tr_buf.destroy_vulkan(self.vk)
                         rad_buf.destroy_vulkan(self.vk)
+                        self.nrc_unshareable = True
                         return False
                     self.nrc_queries_buf = q_buf^
                     self.nrc_train_buf = tr_buf^
@@ -15585,7 +15790,8 @@ struct FlintAaaVulkanRenderer(Movable):
                     self.nrc_allocated_pix = max_pix
                 if not self.nrc_timeline:
                     var tl = SharedGpuTimeline.from_vulkan(self.vk, initial_value=0, shared_ctx=ctx_ref)
-                    if tl.vk_semaphore == 0:
+                    if not tl.is_synchronized():
+                        tl.destroy_vulkan(self.vk)
                         return False
                     self.nrc_timeline = tl^
                 if not self.nrc_cache:
@@ -17490,7 +17696,7 @@ struct FlintAaaVulkanRenderer(Movable):
             and mesh_id < len(self.geom.meshes)
             and self.geom.meshes[mesh_id].lod_count > 0  # 0 = removed (`remove_mesh`)
         )
-        if len(self.frame_instances) < self.max_instances and (flvm_page_slot >= 0 or valid_mesh):
+        if len(self.frame_instances) < Int(AAA_MAX_PACKED_INSTANCES) and (flvm_page_slot >= 0 or valid_mesh):
             var inst = AaaDrawInstance(mesh_id, world_mat, prev_world_mat, material_override, uniform_scale, has_prev)
             inst.flvm_page_slot = flvm_page_slot
             var is_neutral = (
@@ -17508,7 +17714,7 @@ struct FlintAaaVulkanRenderer(Movable):
         var mesh = members[start].mesh_id
         if mesh < 0 or mesh >= len(self.geom.meshes) or self.geom.meshes[mesh].lod_count == 0:
             return
-        var end = start + min(count, self.max_instances - len(self.frame_instances))
+        var end = start + min(count, Int(AAA_MAX_PACKED_INSTANCES) - len(self.frame_instances))
         for i in range(start, end):
             self.frame_instances.append(members[i].copy())
             self.frame_instance_params.append(Float32(0.0))
@@ -17684,6 +17890,82 @@ struct FlintAaaVulkanRenderer(Movable):
         out = FlintAaaVulkanRenderer._pt_mix_f32(out, v.z)
         return out
 
+    def _ensure_photon_pipeline(mut self) -> Bool:
+        if self.pipe_pathtrace_photons == 0:
+            self.pipe_pathtrace_photons = self.vk.create_aaa_compute_pipeline(self.pipe_layout, aaa_pathtrace_photon_shader())
+        return self.pipe_pathtrace_photons != 0
+
+    def _gather_pathtrace_extras(mut self):
+        """Side table of the path tracer: anisotropy and angle, scatter and forwardness, by material id."""
+        self.pt_extra_words.clear()
+        var used = False
+        for m in self.materials:
+            used = used or m.anisotropy > Float32(0.0)
+        for g in self.glass_materials:
+            used = used or g.scatter > Float32(0.0)
+        if not used:
+            return
+        self.pt_extra_words.resize(PT_EXTRA_MATERIALS * PT_EXTRA_WORDS, UInt32(0))
+        for i in range(min(PT_EXTRA_MATERIALS, len(self.materials))):
+            self.pt_extra_words[i * PT_EXTRA_WORDS] = bitcast[DType.uint32](self.materials[i].anisotropy)
+            self.pt_extra_words[i * PT_EXTRA_WORDS + 1] = bitcast[DType.uint32](self.materials[i].anisotropy_angle)
+        for g in self.glass_materials:
+            if 0 <= g.material_id < PT_EXTRA_MATERIALS:
+                self.pt_extra_words[g.material_id * PT_EXTRA_WORDS + 2] = bitcast[DType.uint32](g.scatter)
+                self.pt_extra_words[g.material_id * PT_EXTRA_WORDS + 3] = bitcast[DType.uint32](g.scatter_forward)
+
+    def _gather_caustic_casters(mut self, n_inst: Int):
+        """Sphere around the glass and the polished metal of this frame. Polished metal is dropped when one piece is
+        over 20 m across, and everything when the sphere is over 100 m: the photons would be spread too thin."""
+        self.pt_casters = (Vec3(), Float32(0.0))
+        self.pt_metal_casters = False
+        if not self.pt_caustics:
+            return
+        var shiny_ids = List[Bool](length=len(self.materials), fill=False)
+        var glass_ids = List[Bool](length=len(self.materials), fill=False)
+        var any = len(self.glass_materials) > 0
+        for g in self.glass_materials:
+            if 0 <= g.material_id < len(glass_ids):
+                glass_ids[g.material_id] = True
+        for i in range(len(self.materials)):
+            shiny_ids[i] = not glass_ids[i] and self.materials[i].metallic > Float32(0.5) and self.materials[i].roughness < Float32(0.25)
+            any = any or shiny_ids[i]
+        if not any:
+            return
+        for metal in [True, False]:  # try with metal, then glass alone
+            var lo = Vec3(1.0e30, 1.0e30, 1.0e30)
+            var hi = Vec3(-1.0e30, -1.0e30, -1.0e30)
+            var found = False
+            var fits = True
+            for i in range(min(n_inst, len(self.frame_instances))):
+                ref di = self.frame_instances[i]
+                if di.mesh_id < 0 or di.mesh_id >= len(self.geom.meshes):
+                    continue
+                ref me = self.geom.meshes[di.mesh_id]
+                var mat = di.material_override if di.material_override >= 0 else me.material_id
+                if mat < 0 or mat >= len(self.materials) or not (glass_ids[mat] or (metal and shiny_ids[mat])):
+                    continue
+                ref w = di.world_mat.values
+                var c = me.bounds_center
+                var p = Vec3(
+                    w[0] * c.x + w[4] * c.y + w[8] * c.z + w[12],
+                    w[1] * c.x + w[5] * c.y + w[9] * c.z + w[13],
+                    w[2] * c.x + w[6] * c.y + w[10] * c.z + w[14],
+                )
+                var grow = max(Vec3(w[0], w[1], w[2]).length(), max(Vec3(w[4], w[5], w[6]).length(), Vec3(w[8], w[9], w[10]).length()))
+                var r = me.bounds_radius * grow
+                fits = fits and (glass_ids[mat] or r <= Float32(10.0))
+                found = True
+                lo = Vec3(min(lo.x, p.x - r), min(lo.y, p.y - r), min(lo.z, p.z - r))
+                hi = Vec3(max(hi.x, p.x + r), max(hi.y, p.y + r), max(hi.z, p.z + r))
+            if not found:
+                return
+            var radius = (hi - lo).length() * Float32(0.5)
+            if fits and radius <= Float32(50.0):
+                self.pt_casters = ((lo + hi) * Float32(0.5), radius)
+                self.pt_metal_casters = metal
+                return
+
     def _compute_pt_state_hash(
         self,
         n_inst: Int,
@@ -17691,7 +17973,8 @@ struct FlintAaaVulkanRenderer(Movable):
         cl_hash: UInt64,
         tan_x: Float32,
         tan_y: Float32,
-    ) -> UInt64:
+    ) -> Tuple[UInt64, UInt64]:
+        """`(scene and camera, scene alone)`."""
         var h = UInt64(0x50545F5354415445)
         h = Self._pt_mix_u64(h, UInt64(self.output_w))
         h = Self._pt_mix_u64(h, UInt64(self.output_h))
@@ -17701,22 +17984,10 @@ struct FlintAaaVulkanRenderer(Movable):
         h = Self._pt_mix_u64(h, UInt64(len(self.materials)))
         h = Self._pt_mix_u64(h, UInt64(self.pt_material_epoch))
 
-        h = Self._pt_mix_vec3(h, self.cam_pos)
-        h = Self._pt_mix_vec3(h, self.cam_fwd)
-        h = Self._pt_mix_vec3(h, self.cam_right)
-        h = Self._pt_mix_vec3(h, self.cam_up)
-        h = Self._pt_mix_f32(h, self.fov_y_deg)
-        h = Self._pt_mix_f32(h, self.ortho_height)
-        h = Self._pt_mix_f32(h, self.near_z)
-        h = Self._pt_mix_f32(h, self.far_z)
-        h = Self._pt_mix_f32(h, tan_x)
-        h = Self._pt_mix_f32(h, tan_y)
-
         h = Self._pt_mix_vec3(h, self.sun_dir)
         h = Self._pt_mix_vec3(h, self.sun_radiance)
         h = Self._pt_mix_f32(h, self.sun_angular_radius)
         h = Self._pt_mix_f32(h, self.ibl_intensity)
-        h = Self._pt_mix_f32(h, self.exposure)
         h = Self._pt_mix_vec3(h, self.solid_background)
         h = Self._pt_mix_u64(h, UInt64(1) if self.hdri_active else UInt64(0))
         h = Self._pt_mix_u64(h, UInt64(1) if self.hdri_show_background else UInt64(0))
@@ -17724,7 +17995,6 @@ struct FlintAaaVulkanRenderer(Movable):
         h = Self._pt_mix_f32(h, self.hdri_rotation_deg)
 
         h = Self._pt_mix_f32(h, self.cloud_coverage)
-        h = Self._pt_mix_vec3(h, self.cloud_wind_offset)
         h = Self._pt_mix_f32(h, self.cloud_altitude_km)
         h = Self._pt_mix_f32(h, self.cloud_thickness_km)
         h = Self._pt_mix_f32(h, self.star_intensity)
@@ -17735,7 +18005,6 @@ struct FlintAaaVulkanRenderer(Movable):
         h = Self._pt_mix_f32(h, self.pt_aperture_fstop)
         h = Self._pt_mix_f32(h, self.pt_focus_distance_m)
         h = Self._pt_mix_f32(h, self.pt_shutter_seconds)
-        h = Self._pt_mix_u64(h, UInt64(self.pt_samples_per_pixel))
 
         var check_inst = min(n_inst, len(self.frame_instances))
         for i in range(check_inst):
@@ -17752,7 +18021,31 @@ struct FlintAaaVulkanRenderer(Movable):
             h = Self._pt_mix_vec3(h, mat.emissive)
             h = Self._pt_mix_f32(h, mat.opacity)
             h = Self._pt_mix_f32(h, mat.alpha_cutoff)
-        return h
+            h = Self._pt_mix_f32(h, mat.anisotropy)
+            h = Self._pt_mix_f32(h, mat.anisotropy_angle)
+        for glass in self.glass_materials:
+            h = Self._pt_mix_vec3(h, glass.tint)
+            h = Self._pt_mix_f32(h, glass.ior)
+            h = Self._pt_mix_f32(h, glass.density)
+            h = Self._pt_mix_f32(h, glass.dispersion)
+            h = Self._pt_mix_f32(h, glass.scatter)
+            h = Self._pt_mix_f32(h, glass.scatter_forward)
+            h = Self._pt_mix_f32(h, glass.roughness)
+        var scene = h
+        h = Self._pt_mix_f32(h, self.exposure)
+        h = Self._pt_mix_vec3(h, self.cloud_wind_offset)  # drifts too slowly to make stored paths wrong
+        h = Self._pt_mix_vec3(h, self.cam_pos)
+        h = Self._pt_mix_vec3(h, self.cam_fwd)
+        h = Self._pt_mix_vec3(h, self.cam_right)
+        h = Self._pt_mix_vec3(h, self.cam_up)
+        h = Self._pt_mix_f32(h, self.fov_y_deg)
+        h = Self._pt_mix_f32(h, self.ortho_height)
+        h = Self._pt_mix_f32(h, self.near_z)
+        h = Self._pt_mix_f32(h, self.far_z)
+        h = Self._pt_mix_f32(h, tan_x)
+        h = Self._pt_mix_f32(h, tan_y)
+        h = Self._pt_mix_u64(h, UInt64(self.pt_samples_per_pixel))
+        return (h, scene)
 
     def render_frame(mut self, capture_readback: Bool = False, force_readback: Bool = False) -> Bool:
         if not self.active:
@@ -18517,7 +18810,15 @@ struct FlintAaaVulkanRenderer(Movable):
         var pt_lens_radius_m = Float32(0.0)
         var pt_shutter_frac = Float32(0.0)
         if run_pathtrace:
-            var pt_state_h = self._compute_pt_state_hash(n_inst, n_cl_lights, cl_hash, tan_x, tan_y)
+            self._gather_caustic_casters(n_inst)
+            var pt_hashes = self._compute_pt_state_hash(n_inst, n_cl_lights, cl_hash, tan_x, tan_y)
+            var pt_state_h = pt_hashes[0]
+            if pt_hashes[1] != self.pt_scene_hash:
+                self.pt_reuse_ready = False  # stored paths carry the old light: only the camera may move
+            self.pt_scene_hash = pt_hashes[1]
+            if self.pt_cache_live and pt_hashes[1] != self.pt_cache_scene:
+                self.pt_cache_scene = pt_hashes[1]
+                self.pt_cache_clear = True
             if not self.pt_freeze_accum_reset:
                 if self.pt_frames_executed == 0 or pt_state_h != self.pt_accum_state_hash:
                     self.pt_sample_index = 0
@@ -18527,6 +18828,30 @@ struct FlintAaaVulkanRenderer(Movable):
                 pt_reset = self.pt_sample_index == 0
             pt_sample_idx = max(0, self.pt_sample_index)
             pt_flags |= AAA_PT_FLAG_ACTIVE
+            self.pt_reuse_live = (
+                self.pt_reuse
+                and not self.pt_freeze_accum_reset
+                and self.layout_pathtrace_reservoirs > 0
+                and self.vk.has_ray_query
+                and n_inst > 0
+                and pt_sample_idx < self.pt_reuse_frames
+            )
+            if self.pt_reuse_live:
+                pt_flags |= AAA_PT_FLAG_REUSE
+                if self.pt_reuse_ready:
+                    pt_flags |= AAA_PT_FLAG_REUSE_HISTORY
+            self.pt_caustics_live = (
+                self.pt_caustics
+                and self.layout_pathtrace_splats > 0
+                and self.pt_casters[1] > Float32(0.0)
+                and self.ortho_height <= Float32(0.0)
+                and self.sun_radiance.x + self.sun_radiance.y + self.sun_radiance.z > Float32(1.0e-4)
+                and self._ensure_photon_pipeline()
+            )
+            if self.pt_caustics_live:
+                pt_flags |= AAA_PT_FLAG_CAUSTICS
+                if self.pt_metal_casters:
+                    pt_flags |= AAA_PT_FLAG_METAL_CAUSTICS
             if n_inst > 0:
                 pt_flags |= AAA_PT_FLAG_HAS_TLAS
             if (
@@ -18610,8 +18935,11 @@ struct FlintAaaVulkanRenderer(Movable):
             return False
         if want_restir_gi_live or want_neural_nrc_live:
             if not self._ensure_restir_gi_nrc_resources(max_pix_frame, want_neural_nrc_live):
-                want_restir_gi_live = False
+                # Without a GPU that shares memory with Vulkan only the neural part is lost.
                 want_neural_nrc_live = False
+                want_restir_gi_live = want_restir_gi_live and self._ensure_restir_gi_nrc_resources(
+                    max_pix_frame, False
+                )
         if want_restir_di_live:
             self._ensure_restir_di_pipelines()
             if self.pipe_restir_di_init == 0:
@@ -19124,7 +19452,7 @@ struct FlintAaaVulkanRenderer(Movable):
             put32(g_addr + AAA_GLOBALS_PT_ACCUM_OFF_WORD * 4, UInt32(pt_accum_off))
             put32(g_addr + AAA_GLOBALS_PT_HIST_OUT_OFF_WORD * 4, UInt32(pt_hist_out_off))
             put32(g_addr + AAA_GLOBALS_PT_OUTPUT_W_WORD * 4, UInt32(self.output_w))
-            put32(g_addr + AAA_GLOBALS_PT_OUTPUT_H_WORD * 4, UInt32(self.output_h))
+            put32(g_addr + AAA_GLOBALS_PT_FRAME_WORD * 4, UInt32(self.pt_frames_executed + 1000))
             put_float(g_addr + AAA_GLOBALS_PT_APERTURE_FSTOP_WORD * 4, self.pt_aperture_fstop)
             put_float(g_addr + AAA_GLOBALS_PT_FOCUS_DIST_WORD * 4, self.pt_focus_distance_m)
             put_float(g_addr + AAA_GLOBALS_PT_LENS_RADIUS_WORD * 4, pt_lens_radius_m)
@@ -20125,7 +20453,7 @@ struct FlintAaaVulkanRenderer(Movable):
                     is_ml_post_batch
                     and ctx.want_ml_post_live
                     and self.shared_ml_timeline
-                    and self.shared_ml_timeline.value().is_gpu_native()
+                    and self.shared_ml_timeline.value().is_synchronized()
                     and self.shared_ml_max_ctx
                     and self.shared_ml_src_slot != 0
                     and self.shared_ml_dst_slot != 0
@@ -20774,6 +21102,40 @@ struct FlintAaaVulkanRenderer(Movable):
         self.readback_pixels_into(out)
         return out^
 
+    def readback_history_floats(mut self, word: Int, count: Int) -> List[Float32]:
+        """Copies `count` floats starting at `word` of the history buffer; empty when out of range."""
+        var out = List[Float32]()
+        if not self.active or word < 0 or count <= 0 or self.buf_history.size < (word + count) * 4:
+            return out^
+        var rb = self.vk.create_buffer(count * 4, local=False, cpu_reads=True)
+        if rb.vk_buffer == 0 or rb.cpu_address == 0:
+            self.vk.destroy_buffer(rb)
+            return out^
+        self.vk.wait_idle()
+        if self.vk.begin_commands(0):
+            self.vk.copy_buffer(0, self.buf_history, word * 4, rb, 0, count * 4)
+            self.vk.memory_barrier2(0, PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_WRITE), PIPELINE_HOST, Int(ACCESS_HOST_READ))
+            var f = self.vk.submit(0)
+            if f != 0 and self.vk.wait(f):
+                out.resize(count, Float32(0))
+                _ = external_call["memcpy", Int](Int(out.unsafe_ptr()), rb.cpu_address, count * 4)
+        self.vk.destroy_buffer(rb)
+        return out^
+
+    def readback_path_guides(mut self) -> List[Float32]:
+        """Mean albedo and normal of every path-traced pixel, six floats each; empty before the first sample."""
+        if self.layout_pathtrace_aov <= 0 or self.pt_frames_executed == 0:
+            return List[Float32]()
+        return self.readback_history_floats(self.layout_pathtrace_aov, self.output_w * self.output_h * 6)
+
+    def readback_path_depth(mut self) -> List[Float32]:
+        """Mean distance `d / (d + 300)` in metres from the eye to the first surface of every path-traced pixel; the
+        sky reads as the far plane. Empty before the first sample."""
+        if self.layout_pathtrace_aov <= 0 or self.pt_frames_executed == 0:
+            return List[Float32]()
+        var n = self.output_w * self.output_h
+        return self.readback_history_floats(self.layout_pathtrace_aov + n * 6, n)
+
     def readback_resolved_hdr(mut self) -> List[Vec3]:
         """Reads back linear HDR `(R, G, B)` resolved by `FlintTSR v4` / path tracer before display OETF."""
         var n = self.output_w * self.output_h
@@ -21091,6 +21453,7 @@ struct FlintAaaVulkanRenderer(Movable):
                 kept.append(self.frame_instances[i].copy())
         self.frame_instances = kept^
         self.gpu_robust.removals.push(mesh_id, fence, blas^)
+        self.bvh_mgr.forget_mesh(mesh_id, fence)
         self.vsm.invalidate_all()
 
     def free_mesh(mut self, mesh_id: Int) -> Bool:
@@ -21347,6 +21710,12 @@ struct FlintAaaVulkanRenderer(Movable):
         self.pt_shutter_seconds = other.pt_shutter_seconds
         self.pt_sample_index = 0
         self.pt_total_samples = other.pt_total_samples
+        self.pt_reuse = other.pt_reuse
+        self.pt_reuse_frames = other.pt_reuse_frames
+        self.pt_caustics = other.pt_caustics
+        self.pt_cache = other.pt_cache
+        self.pt_photon_dim = other.pt_photon_dim
+        self.pt_reuse_ready = False
         self.pt_freeze_accum_reset = False
         self.pt_accum_state_hash = UInt64(0)
         self.pt_has_prev_cam = False
@@ -21994,6 +22363,11 @@ struct FlintAaaVulkanRenderer(Movable):
         if not self.gs3d_direct_mode:
             self.gs3d_frame_draws.clear()
         var m_cap = max(0, base_mesh_count)
+        # The GPU is idle: nothing may outlive the meshes, whose IDs the next sketch takes over.
+        for mid in range(m_cap, max(len(self.mesh_blas), len(self.bvh_mgr.coarse_proxy_blas))):
+            self.bvh_mgr.forget_mesh(mid, UInt64(0))
+        self.bvh_mgr.retire_finished_blas(self.vk, self.vk.timeline_value())
+        self.bvh_mgr.invalidate_tlas_topology()
         if m_cap == 0:
             _ = self.gpu_robust.removals.take_ready(self.vk, 0, True)
             for i in range(len(self.mesh_blas)):
@@ -22246,6 +22620,15 @@ struct FlintAaaVulkanRenderer(Movable):
         self.shared_ml_dst_slot = 0
         self.shared_ml_src_gpu = None
         self.shared_ml_dst_gpu = None
+        if self.shared_ml_src_buf:
+            self._wait_all_in_flight()
+            self.shared_ml_src_buf.value().destroy_vulkan(self.vk)
+            self.shared_ml_src_buf = None
+        if self.shared_ml_dst_buf:
+            self.shared_ml_dst_buf.value().destroy_vulkan(self.vk)
+            self.shared_ml_dst_buf = None
+        self.shared_ml_buf_w = 0
+        self.shared_ml_buf_h = 0
         if self.shared_ml_timeline:
             self.shared_ml_timeline.value().destroy_vulkan(self.vk)
             self.shared_ml_timeline = None
@@ -22273,13 +22656,22 @@ struct FlintAaaVulkanRenderer(Movable):
             return False
         var w = width if width > 0 else max(1, self.output_w)
         var h = height if height > 0 else max(1, self.output_h)
+        var have_buffers = (
+            Bool(self.shared_ml_src_buf)
+            and Bool(self.shared_ml_dst_buf)
+            and self.shared_ml_buf_w == w
+            and self.shared_ml_buf_h == h
+        )
+        var have_images = (
+            self.shared_ml_src_img.image != 0
+            and self.shared_ml_dst_img.image != 0
+            and self.shared_ml_src_img.width == w
+            and self.shared_ml_src_img.height == h
+            and Bool(self.shared_ml_src_gpu)
+            and Bool(self.shared_ml_dst_gpu)
+        )
         var need_alloc = (
-            self.shared_ml_src_img.image == 0
-            or self.shared_ml_dst_img.image == 0
-            or self.shared_ml_src_img.width != w
-            or self.shared_ml_src_img.height != h
-            or not self.shared_ml_src_gpu
-            or not self.shared_ml_dst_gpu
+            not (have_buffers or have_images)
             or not self.shared_ml_max_ctx
             or not self.shared_ml_timeline
             or self.shared_ml_src_slot == 0
@@ -22291,6 +22683,12 @@ struct FlintAaaVulkanRenderer(Movable):
             try:
                 var mctx = GpuMatmul()
                 mctx.ctx.synchronize()
+                if mctx.ctx.api() != "cuda":
+                    if not self._alloc_shared_ml_buffers(mctx, w, h):
+                        self._destroy_shared_ml_images()
+                        return False
+                    self.shared_ml_max_ctx = mctx^
+                    return self._ensure_shared_ml_pipeline(True)
                 var usage = IMAGE_USAGE_SAMPLED | IMAGE_USAGE_STORAGE | IMAGE_USAGE_TRANSFER_SRC | IMAGE_USAGE_TRANSFER_TARGET
                 self.shared_ml_src_img = self.vk.create_image_exportable_opaque_fd(
                     w, h, FORMAT_R16G16B16A16_SFLOAT, usage
@@ -22316,7 +22714,7 @@ struct FlintAaaVulkanRenderer(Movable):
                     self._destroy_shared_ml_images()
                     return False
                 var tl = SharedGpuTimeline.from_vulkan(self.vk, initial_value=0, shared_ctx=mctx.ctx)
-                if not tl.is_gpu_native() or tl.vk_semaphore == 0:
+                if not tl.is_synchronized():
                     tl.destroy_vulkan(self.vk)
                     self._destroy_shared_ml_images()
                     return False
@@ -22348,16 +22746,45 @@ struct FlintAaaVulkanRenderer(Movable):
             if self.shared_ml_src_slot == 0 or self.shared_ml_dst_slot == 0:
                 self._destroy_shared_ml_images()
                 return False
+        return self._ensure_shared_ml_pipeline(need_alloc)
 
-        # 2. Lazily allocate tiny 3-binding Vulkan transfer pipeline (`buf_hdr_out <-> shared_ml_{src,dst}_img`)
+    def _alloc_shared_ml_buffers(mut self, mut mctx: GpuMatmul, w: Int, h: Int) raises -> Bool:
+        """Two zero-copy RGBA32F buffers bound as filter slots, plus their timeline. For every GPU
+        that is not NVIDIA: MAX kernels there have no access to a Vulkan image's own layout."""
+        var ctx = mctx.ctx
+        var floats = w * h * 4
+        self.shared_ml_src_buf = SharedGpuBuffer.from_vulkan(self.vk, floats, shared_ctx=ctx)
+        self.shared_ml_dst_buf = SharedGpuBuffer.from_vulkan(self.vk, floats, shared_ctx=ctx)
+        ref src = self.shared_ml_src_buf.value()
+        ref dst = self.shared_ml_dst_buf.value()
+        if not src.is_zero_copy() or not dst.is_zero_copy():
+            return False
+        var tl = SharedGpuTimeline.from_vulkan(self.vk, initial_value=0, shared_ctx=ctx)
+        if not tl.is_synchronized():
+            tl.destroy_vulkan(self.vk)
+            return False
+        self.shared_ml_timeline = tl^
+        self.shared_ml_src_slot = mctx.alloc_external_image_slot(0, 0, 0, w, h, DT_F32)
+        mctx.bind_external(self.shared_ml_src_slot, src.max_device_ptr(), floats)
+        self.shared_ml_dst_slot = mctx.alloc_external_image_slot(0, 0, 0, w, h, DT_F32)
+        mctx.bind_external(self.shared_ml_dst_slot, dst.max_device_ptr(), floats)
+        self.shared_ml_buf_w = w
+        self.shared_ml_buf_h = h
+        return True
+
+    def _ensure_shared_ml_pipeline(mut self, need_alloc: Bool) -> Bool:
+        """The 3-binding Vulkan transfer pipeline between `buf_hdr_out` and the shared pair."""
+        var linear = Bool(self.shared_ml_src_buf)
+        var n_buf = 3 if linear else 1
+        var n_img = 0 if linear else 2
         if self.shared_ml_pipe_layout == 0:
-            var ml_ly = self.vk.create_aaa_layouts(1, 0, 0, False, AAA_PUSH_BYTES, storage_image_count=2)
+            var ml_ly = self.vk.create_aaa_layouts(n_buf, 0, 0, False, AAA_PUSH_BYTES, storage_image_count=n_img)
             self.shared_ml_dsl = ml_ly[0]
             self.shared_ml_pipe_layout = ml_ly[1]
             if self.shared_ml_dsl == 0 or self.shared_ml_pipe_layout == 0:
                 return False
             var ml_ps = self.vk.allocate_aaa_descriptor_sets(
-                self.shared_ml_dsl, 1, 1, 0, 0, False, storage_image_count=2
+                self.shared_ml_dsl, 1, n_buf, 0, 0, False, storage_image_count=n_img
             )
             self.shared_ml_desc_pool = ml_ps[0]
             if len(ml_ps[1]) == 0:
@@ -22366,18 +22793,23 @@ struct FlintAaaVulkanRenderer(Movable):
             self.shared_ml_bound_hdr_vk_buf = 0
         if self.pipe_shared_ml_xfer == 0:
             self.pipe_shared_ml_xfer = self.vk.create_aaa_compute_pipeline(
-                self.shared_ml_pipe_layout, _shared_ml_hdr_xfer_shader()
+                self.shared_ml_pipe_layout,
+                _shared_ml_hdr_xfer_linear_shader() if linear else _shared_ml_hdr_xfer_shader(),
             )
             if self.pipe_shared_ml_xfer == 0:
                 return False
         if self.shared_ml_desc_set != 0 and (need_alloc or self.shared_ml_bound_hdr_vk_buf != self.buf_hdr_out.vk_buffer):
             self.vk.write_descriptor(self.shared_ml_desc_set, 0, self.buf_hdr_out)
-            self.vk.write_aaa_storage_image(self.shared_ml_desc_set, 1, self.shared_ml_src_img.view, LAYOUT_GENERAL)
-            self.vk.write_aaa_storage_image(self.shared_ml_desc_set, 2, self.shared_ml_dst_img.view, LAYOUT_GENERAL)
+            if linear:
+                self.vk.write_descriptor(self.shared_ml_desc_set, 1, self.shared_ml_src_buf.value().vk_buffer)
+                self.vk.write_descriptor(self.shared_ml_desc_set, 2, self.shared_ml_dst_buf.value().vk_buffer)
+            else:
+                self.vk.write_aaa_storage_image(self.shared_ml_desc_set, 1, self.shared_ml_src_img.view, LAYOUT_GENERAL)
+                self.vk.write_aaa_storage_image(self.shared_ml_desc_set, 2, self.shared_ml_dst_img.view, LAYOUT_GENERAL)
             self.shared_ml_bound_hdr_vk_buf = self.buf_hdr_out.vk_buffer
         return (
             Bool(self.shared_ml_timeline)
-            and self.shared_ml_timeline.value().is_gpu_native()
+            and self.shared_ml_timeline.value().is_synchronized()
             and Bool(self.shared_ml_max_ctx)
             and self.shared_ml_src_slot != 0
             and self.shared_ml_dst_slot != 0
@@ -22813,9 +23245,14 @@ struct FlintAaaVulkanRenderer(Movable):
         if self.pipe_glass_refract != 0:
             self.vk.destroy_pipeline(self.pipe_glass_refract)
             self.pipe_glass_refract = 0
-        if self.pipe_pathtrace != 0:
-            self.vk.destroy_pipeline(self.pipe_pathtrace)
-            self.pipe_pathtrace = 0
+        for i in range(len(self.pipes_pathtrace)):
+            if self.pipes_pathtrace[i] != 0:
+                self.vk.destroy_pipeline(self.pipes_pathtrace[i])
+                self.pipes_pathtrace[i] = 0
+        self.pipe_pathtrace = 0
+        if self.pipe_pathtrace_photons != 0:
+            self.vk.destroy_pipeline(self.pipe_pathtrace_photons)
+            self.pipe_pathtrace_photons = 0
         if self.pipe_impostor_visbuffer != 0:
             self.vk.destroy_pipeline(self.pipe_impostor_visbuffer)
             self.pipe_impostor_visbuffer = 0

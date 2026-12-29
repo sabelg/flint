@@ -1,0 +1,176 @@
+<style>
+body{margin:0;background:#091126;color:#fff4d9;font:14px system-ui,sans-serif}
+body>h1,body>footer{display:none}body>canvas{position:fixed;inset:0;width:100vw;height:100dvh;max-width:none;max-height:none;display:block;touch-action:none;cursor:grab}
+body>canvas:active{cursor:grabbing}
+#watch{position:fixed;inset:0;pointer-events:none;background:linear-gradient(#04092160,transparent 22%,transparent 72%,#03061b99);user-select:none}
+#watch button{font:inherit;cursor:pointer;color:inherit;background:none;border:0;pointer-events:auto;transition:background .2s,color .2s;border-radius:24px;padding:10px 17px}
+#watch button:hover,#watch button:focus-visible{background:#ffffff1c;outline-color:#ffc876}
+#watch button[aria-pressed=true]{color:#201a26;background:#f3d699}
+#watch header{position:absolute;top:27px;left:3%;display:flex;align-items:center;gap:14px}
+#watch svg{width:44px;height:44px;fill:none;stroke:#f1c777;stroke-width:1.25}
+#watch small{font-size:10px;font-weight:620;letter-spacing:.34em;color:#efc888}
+#place{font:26px Georgia,serif;letter-spacing:.015em;margin-top:3px;text-shadow:0 1px 4px #02031a}
+#watch .glass{background:#060e22c9;backdrop-filter:blur(14px);border:1px solid #c7cef442;border-radius:32px;padding:5px;box-shadow:0 4px 24px #0003}
+#watch aside{position:absolute;top:30px;right:3%;display:flex;font-size:13px}
+#watch nav{position:absolute;bottom:35px;left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:2px}
+#watch nav button{min-width:78px;font-size:14px;font-weight:550}
+#watch #pause{border-left:1px solid #ffffff40;border-radius:0 22px 22px 0;min-width:49px;margin-left:4px}
+#watch #hint{position:absolute;bottom:101px;width:100%;text-align:center;font-size:12px;color:#fff8e3;letter-spacing:.04em;text-shadow:0 1px 5px #000}
+#watch #stops{position:absolute;right:3%;top:91px;width:230px;padding:12px;border-radius:22px}
+#watch #stops button{display:block;text-align:left;width:100%;font:18px Georgia,serif}
+#watch #stops b{font:11px system-ui;color:#eabc76;margin-right:14px}
+#watch #veil{position:absolute;inset:0;background:#020719;opacity:0}
+#watch #progress{position:absolute;bottom:0;background:#f6c270;height:2px}
+#watch #pad{display:none}
+@media(max-width:650px),(pointer:coarse){
+ #watch header{top:16px;left:15px;gap:5px}#watch svg{width:30px}#watch small{font-size:8px}
+ #place{font-size:17px}#watch aside{top:15px;right:12px;font-size:12px}#watch aside button{padding:8px}
+ #watch #stops{top:67px}#watch nav{bottom:18px}#watch nav button{min-width:64px;padding:10px}
+ #watch #hint{bottom:80px;font-size:11px}
+ #watch #pad:not([hidden]){display:flex;position:absolute;bottom:109px;left:16px;touch-action:none}
+}
+</style>
+<section id="watch" aria-label="Observatory">
+ <div id="veil"></div>
+ <header>
+  <svg viewBox="0 0 48 48" aria-hidden="true"><circle cx="24" cy="24" r="17"/><ellipse cx="24" cy="24" rx="23" ry="8" transform="rotate(-38 24 24)"/><path d="M24 0L27 21 39 24 27 27 24 48 21 27 9 24 21 21Z" fill="#f1c777"/><circle cx="37" cy="13" r="2" fill="#f1c777"/></svg>
+  <div><small>ASTER WATCH</small><div id="place">Glasswater</div></div>
+ </header>
+ <aside class="glass"><button id="lamps" title="Switch illumination (L)">☼ &nbsp; Amber</button><button id="jump" aria-expanded="false" aria-controls="stops">Places ⌄</button></aside>
+ <div id="stops" class="glass" hidden></div>
+ <div id="pad" class="glass" hidden><button data-key="w">Forward</button><button data-key="s">Back</button></div>
+ <div id="hint"></div>
+ <nav class="glass" aria-label="Camera">
+  <button id="Tour">Tour</button><button id="Fly">Fly</button><button id="Walk">Walk</button>
+  <button id="pause" aria-label="Pause" title="Pause or resume (Space)">Ⅱ</button>
+ </nav>
+ <div id="progress"></div>
+</section>
+<script>
+document.title='Aster Watch · Flint';
+window.flintPresentation={
+ preferredBackend:'webgl2',retainFrame:true,maxPixelRatio:1,disableAutoTweaks:true,
+ atmosphere:{color:[.28,.32,.57],density:.0026},
+ mount({canvas,setView,control,read,resume}){
+   const $=id=>document.getElementById(id);
+   const {sin,cos,atan2,hypot,min,max,PI}=Math;
+   const clamp=(v,lo,hi)=>min(hi,max(lo,v));
+   const modes=['Tour','Fly','Walk'],keys=new Set();
+   const stops=[
+    ['Glasswater',[24,14,65],[0,15,0],'Fly'],
+    ['Lantern Bridge',[0,7.7,51],[0,15,-5],'Walk'],
+    ['Sun Court',[0,7.7,14],[0,11,-5],'Walk'],
+    ['Meridian Hall',[.2,7.7,.2],[0,9.6,-5],'Walk'],
+    ['The Crown',[-12,33,14],[0,32,-5],'Fly'],
+    ['Fir Islands',[33,24,-48],[0,12,0],'Fly']
+   ];
+   // The camera follows a different travelling shot at each stop. Dip to indigo between cuts.
+   const shots=[
+    t=>[[24-11*t,14+6*t,65-9*t],[0,15,0]],
+    t=>[[0,7.7+1.2*t,51-32*t],[0,12+3*t,-5]],
+    t=>[[2.1-4.2*t,8+1.8*t,14-9*t],[0,10.5,-5]],
+    t=>[[5.2*sin(t*2-.8),8.25+2.4*t,5.2*cos(t*2-.8)-5],[0,9.6,-5]],
+    t=>[[23*sin(t*1.8-.8),30+9*t,23*cos(t*1.8-.8)-5],[0,31,-5]],
+    t=>[[39+17*t,26-11*t,-50+47*t],[0,13,0]]
+   ];
+   let mode='Tour',elapsed=0,last=0,paused=false,warm=true,drag=null,eye,yaw,pitch,step=0;
+   const obstacles=[[0,-5,2],[-14,-6,4.6],[-17,3,3.1],[-10,10,3.7],[13,-9,4.2],[16,1,3.8],[11,10,3.4],[6,-16,3.4],[-7,-16,3.3]];
+   for(let i=0;i<12;i++){
+    const a=(i+.5)*PI/6;
+    obstacles.push([7.5*sin(a),-5+7.5*cos(a),1]);
+    if(i%2===0)obstacles.push([6*sin(a),-5+6*cos(a),.6]);
+   }
+   for(const s of [-1,1])for(const z of [5,10,15,19])obstacles.push([4*s,z,.65],[5.65*s,z,1.1]);
+   function clear(x,z){
+    if(z>=20 && z<=60.5 && Math.abs(x)<2.35)return true;
+    if(hypot(x,z)>21.2 || z < -10 || Math.abs(x)>12.7)return false;
+    if(Math.abs(x)>6.4 && Math.abs(x)<8 && ([6,13].some(t=>Math.abs(t-z)<1.4)))return false;
+    if(z < -5 && Math.abs(hypot(x,z+5)-7.5)<.9)return false;
+    return obstacles.every(([a,b,r])=>hypot(x-a,z-b)>r);
+   }
+   function orient(p,q){
+    eye=p.slice();yaw=atan2(p[0]-q[0],p[2]-q[2]);pitch=atan2(q[1]-p[1],hypot(p[0]-q[0],p[2]-q[2]));
+   }
+   function pause(b){
+    paused=b;control(2,+b);$('pause').textContent=b?'▶':'Ⅱ';$('pause').setAttribute('aria-label',b?'Resume':'Pause');
+   }
+   function select(m,index){
+    mode=m;keys.clear();pause(false);elapsed=0;step=0;
+    $('veil').style.opacity=0;$('progress').hidden=m!=='Tour';$('pad').hidden=m==='Tour';
+    for(const id of modes)$(id).setAttribute('aria-pressed',String(m===id));
+    const [name,p,q]=stops[index??(m==='Walk'?1:0)];
+    orient(p,q);$('place').textContent=name;
+    $('hint').textContent=m==='Tour'?'':matchMedia('(pointer:coarse)').matches?'Drag to look around':
+       'WASD to move   ·   Drag to look'+(m==='Fly'?'   ·   Q / E to descend or rise':'')+'   ·   Shift to hurry';
+   }
+   function menu(show){$('stops').hidden=!show;$('jump').setAttribute('aria-expanded',String(show))}
+   for(const id of modes)$(id).onclick=()=>{select(id);menu(false)};
+   stops.forEach(([name,p,q,m],i)=>{
+    const b=document.createElement('button');b.innerHTML='<b>0'+(i+1)+'</b>'+name;
+    b.onclick=()=>{select(m,i);menu(false)};$('stops').append(b);
+   });
+   $('jump').onclick=()=>menu($('stops').hidden);
+   $('pause').onclick=()=>pause(!paused);
+   $('lamps').onclick=()=>{warm=!warm;control(1,+warm);$('lamps').textContent=warm?'☼   Amber':'☾   Azure'};
+   for(const b of $('pad').children){
+    b.onpointerdown=e=>{b.setPointerCapture(e.pointerId);keys.add(b.dataset.key)};
+    b.onlostpointercapture=()=>keys.delete(b.dataset.key);
+   }
+   addEventListener('keydown',e=>{
+    const k=e.key.toLowerCase();if(e.metaKey||e.ctrlKey||e.altKey)return;
+    if(k===' '){e.preventDefault();if(!e.repeat)pause(!paused);return}
+    if(e.repeat)return;
+    if(k==='escape')menu(false);
+    if(k==='l')$('lamps').click();
+    if(['1','2','3'].includes(k))$(modes[Number(k)-1]).click();
+    keys.add(k);
+   });
+   addEventListener('keyup',e=>keys.delete(e.key.toLowerCase()));
+   addEventListener('blur',()=>{keys.clear();drag=null});
+   canvas.addEventListener('pointerdown',e=>{
+    menu(false);if(mode==='Tour'||paused)return;
+    canvas.setPointerCapture(e.pointerId);drag=[e.clientX,e.clientY,e.pointerId];
+   });
+   canvas.addEventListener('lostpointercapture',()=>drag=null);
+   canvas.addEventListener('pointermove',e=>{
+    if(!drag||drag[2]!==e.pointerId||paused)return;
+    yaw+=(e.clientX-drag[0])*.004;pitch=clamp(pitch-(e.clientY-drag[1])*.004,-1.48,1.48);
+    drag=[e.clientX,e.clientY,e.pointerId];
+   });
+   function steer(dt){
+    const f=+keys.has('w')-keys.has('s'),s=+keys.has('d')-keys.has('a');
+    const fly=mode==='Fly',speed=dt*(fly?5.6:4)*(keys.has('shift')?2:1)/max(1,hypot(f,s));
+    const h=fly?cos(pitch):1;
+    const x=eye[0]-speed*(sin(yaw)*f*h+cos(yaw)*s),z=eye[2]+speed*(sin(yaw)*s-cos(yaw)*f*h);
+    if(fly){
+     eye=[clamp(x,-64,64),clamp(eye[1]+speed*(f*sin(pitch)+keys.has('e')-keys.has('q')),1,64),clamp(z,-64,64)];
+    }else{
+     if(clear(x,eye[2]))eye[0]=x;
+     if(clear(eye[0],z))eye[2]=z;
+     step+=speed*hypot(f,s)*2.4;eye[1]=7.7+.036*sin(step);
+    }
+    const label=fly?(eye[1]>27?'The Crown':eye[2]<-18?'Fir Islands':hypot(eye[0],eye[2])>24?'Glasswater':'Sun Court'):
+      eye[2]>21?'Lantern Bridge':hypot(eye[0],eye[2]+5)<7.5?'Meridian Hall':'Sun Court';
+    if($('place').textContent!==label)$('place').textContent=label;
+    return [eye,[eye[0]-sin(yaw)*cos(pitch),eye[1]+sin(pitch),eye[2]-cos(yaw)*cos(pitch)]];
+   }
+   control(0,1);
+   if([0,1,2].some(i=>read(i)<0))throw Error('Missing celestial assembly');
+   select('Tour');resume();
+   return {orbitPrimary:false,needsRender:()=>!paused,update(now){
+    const dt=last?clamp((now-last)/1000,0,.065):0;last=now;
+    if(paused)return {shadowChanged:false};
+    let pose;
+    if(mode==='Tour'){
+     elapsed=(elapsed+dt)%60;
+     const i=Math.floor(elapsed/10),t=elapsed/10-i;
+     if($('place').textContent!==stops[i][0])$('place').textContent=stops[i][0];
+     $('veil').style.opacity=elapsed<.5?0:max(0,1-min(t,1-t)*28);
+     $('progress').style.width=elapsed/60*100+'%';
+     pose=shots[i](t);
+    }else pose=steer(dt);
+    setView(...pose,{minDistance:.1,maxDistance:240});return {shadowChanged:false};
+   }};
+ }
+};
+</script>

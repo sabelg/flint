@@ -1,0 +1,119 @@
+# name | x z reach | kind | wall | trim | a | windows
+Casa Tua|4095.75 3544 24|wood|#4a352a|#2b201a|.7|0
+Clark's Oyster Bar|4186.6 3470.9 5.5|wood|#8d5c36|#8e1f24|.2|0
+Hermes chalet|4195 3475.5 6|brick|#5a3a31|#33231d|.1|.9
+Explore Booksellers|3921 3214.7 12|boards|#6d372f|#ebe4d4|.2|0
+Matsuhisa|3990.4 3249 16|boards|#a9c4d8|#f0eee8|.2|0
+Matsuhisa side|3985.7 3256.5 12|boards|#e0c372|#f0eee8|.2|0
+Steak House 316|4015.1 3303.3 12|boards|#ecebe6|#1c1c1e|.2|.9
+White House Tavern|3981.2 3293.9 6|boards|#efeeea|#23262a|.2|.9
+Gorsuch|4157.3 3682 14|brick|#8c4a3a|#24344e|.2|.4
+Mezzaluna|4270 3564.4 14|brick|#96483a|#26433d|.2|.9
+Louis Vuitton block|4041 3365 24|brick|#a5644a|#3a2f28|.2|.4
+Meat and Cheese block|3983.7 3326 20|brick|#8a4535|#1f1f21|.2|.4
+Prada|4135.5 3498 16|brick|#8d4636|#26221f|.2|.6
+Hyman and Mill low shops|4023 3429.6 14|stone|#c79a6b|#4a3524|.2|.9
+Paradise Bakery|4140 3525.5 16|brick|#a86a58|#1d4738|.2|.9
+Explore back|3917.6 3218.3 9|boards|#6d372f|#ebe4d4|.2|0
+Aspen Square|4246.6 3582 46|brick|#6d3a31|#2b211c|.2|.9
+Aspen Square back|4236.5 3628.3 46|brick|#6d3a31|#2b211c|.2|.9
+Mountain Chalet|3958 3611.7 34|plaster|#edeae3|#33241a|.2|0
+Art Museum|4311.3 3506.7 40|plaster|#2b2926|#191817|.2|2.9
+Courthouse|4232.3 3232.7 26|brick|#9c5641|#d8d0bf|.2|2.65
+Courthouse tower|4226.9 3251.1 5|brick|#9c5641|#d8d0bf|.2|2.65
+St Mary|4262.6 3305.7 34|brick|#94503f|#e6e0d2|.2|2.65
+Armory|4195.9 3335.7 30|brick|#a8583f|#d9d2c4|.2|2.65
+St Regis|3910 3671 95|brick|#81413a|#2d4a42|.7|2.4
+St Regis north|3890 3625 60|brick|#81413a|#2d4a42|.7|2.4
+Limelight|3893 3432 60|brick|#a27a5b|#3a2a22|.2|.9
+Isis|4088.6 3310.3 30|brick|#8e4737|#1f3433|.2|.4
+Community Church|3937.8 3080.2 18|stone|#a9604a|#2a2522|.2|2.65
+Wheeler Stallard|3244.4 2867.7 22|brick|#96513f|#e9e4d8|.7|2.1
+Music tent|3404 2272 44|gone
+Aspen Chapel|2212 2836.4 26|stone|#94836d|#3a2a20|.2|2.1
+Rubey Park|4048.6 3583.5 40|wood|#7d4b2d|#2b231f|.2|0
+Theatre Aspen|4334 3040 30|plaster|#ebe4d5|#7a4a2a|.2|2.9
+Aspen Meadows|3100 2000 150|plaster+|#ebe9e3|#1f2124|.2|2.9
+Institute|3355 2150 85|plaster+|#dcd8cf|#26282b|.2|2.9
+Harris Hall|3460 2300 34|plaster|#b9a58a|#33404a|.2|2.9
+Main Street Bakery|3892 3210 20|plaster|#b9a689|#5a2a25|.2|0
+Hotel Aspen|3756 3108 30|plaster|#c8b48f|#5b3b28|.2|2.9
+Hearthstone House|3818 3326 24|wood|#6e4f39|#2f251f|.7|0
+Mollie Aspen|3730 3172 30|brick|#a89a8b|#2a2624|.2|2.9
+Tyrolean Lodge|3665 3086 22|plaster|#e4e0d6|#6a2322|.2|0
+Christ Episcopal Church|3410 2547 20|boards|#c0a078|#2b2724|.2|0
+W Aspen|4296 3732 60|wood|#54402f|#221d1a|.7|0
+The Gant|4490 3890 130|wood+|#7d624b|#33291f|.2|0
+Aspen schools|1535 3215 170|brick+|#a88a70|#4a2320|.2|2.9
+Recreation Center|1335 3322 75|brick+|#8f5341|#33513f|.2|2.9
+Library|4185 3132 40|brick|#9b5d46|#2f3c38|.2|2.65
+Ice Garden|3564 3310 36|plaster+|#cbb692|#2f5a45|.2|0
+Madhappy corner|4094.5 3264 16|stone|#cdb283|#2a2723|.2|.9
+Little Nell|4229.9 3702.7 60|plaster+|#d9c8ac|#6d2f2a|.7|2.1
+Sant Ambroeus house|3906.8 3170 12|plaster|#e8e5dc|#2b2a28|.2|0
+Bear Den|3971 3325 9|brick|#9a5442|#efece4|.2|0
+Aspen Times building|4020.6 3207.2 9|boards|#4d6577|#2f4757|.2|0
+Aspen Velo building|4158 2913 14|plaster|#d6b160|#a02a22|.2|0
+North Mill sheds|4143 2882 14|boards|#6d7472|#a03027|.2|0
+Clark's and Puppy Smith shops|4100 3000 34|stone|#9c8067|#2f4b3c|.2|.9
+Grand Hyatt|4017 3714 34|brick|#8d4c3b|#e2dac9|.7|2.9
+Yuki|4122 3612 9|wood|#684830|#29211b|.2|0
+Aspen Mountain Lodge|3510 3055 30|boards|#4d443c|#7a5a41|.7|2.9
+Aspen Street Lodge|3882 3297 18|wood|#6b4b37|#222326|.2|2.9
+Chalet Lisl|3782 3327 16|boards|#2f7391|#38281c|.7|0
+Chateau Aspen|4288 3541 26|brick|#74423a|#4a4d4f|.7|2.9
+Shadow Mountain Lodge|3544 3253 20|plaster|#dddbd3|#8a3b2f|.7|2.9
+St Moritz|3469 3240 24|plaster|#eeece6|#2b2420|.7|0
+Snow Queen Lodge|3787 3404 12|boards|#e9e7ea|#2e4c8a|.2|0
+Community Banks|4139 3133 16|brick|#9d4f3e|#2f4a3c|.2|.4
+Timberline Bank|4404 3504 10|boards|#4a555d|#e8e6df|.7|0
+Resnick Center|3350 2441 18|plaster|#e9e8e4|#2b2d30|.2|2.9
+North of Nell|4155 3697 24|brick|#8a5b48|#4b3526|.7|2.9
+Ajax Mountain building|4345 3676 24|brick|#8f5a45|#3b2c22|.7|2.65
+Joy West cottage|4128 3639 7|boards|#5f8d86|#e7e3d8|.2|0
+Miners Building|4036 3247 5|brick|#7d3a33|#4a1c1f|.2|.9
+W hotel|4297 3704 16|wood|#54402f|#221d1a|.7|0
+West Main blue townhouse|3646.5 3098.2 9|boards|#2f4d86|#1f2836|.7|0
+West Main grey townhouse|3638.7 3095.5 9|boards|#4b4f55|#2b2d31|.7|0
+West Main slate cottage|3650 3140.4 8|boards|#59627a|#d9c4ae|.2|0
+West Main white house|3627.4 3131.8 9|boards|#e9e6de|#3a3632|.2|0
+218 East Main|3914.2 3172.3 8|boards|#eceae6|#b9b6ae|.2|0
+218 East Main side|3923.5 3171.1 8|boards|#eceae6|#b9b6ae|.2|0
+218 East Main wing|3932.2 3176.4 7|boards|#e8e6e0|#7d2f2a|.2|0
+Log house East Main|3940.6 3176.9 7|log|#4a4038|#2a2420|.2|0
+Log lodge East Main|3948 3181 7|log|#4a4038|#2a2420|.2|0
+Shingle corner Main and Monarch|3957.9 3189 9|wood|#66503c|#24302a|.2|.9
+Shingle corner back|3976.2 3190.5 9|wood|#66503c|#24302a|.2|.9
+Red porch cottage|3938.1 3216 6|boards|#6d372f|#ebe4d4|.2|0
+Red porch cottage side|3942.3 3218.1 6|boards|#6d372f|#ebe4d4|.2|0
+Brown brick shops|3952.3 3218.6 12|brick|#8d6349|#2c2320|.2|.9
+Brown brick shops east|3966.5 3222.2 9|brick|#8d6349|#2c2320|.2|.9
+Yellow cottage|4008.1 3238.5 5|boards|#d3a243|#3c7f86|.2|0
+Miners long wall|4031.7 3245.5 9|brick|#7d3a33|#4a1c1f|.2|.9
+White front|4056.8 3252.2 8|boards|#3d3f43|#1d1e20|.2|2.9
+Black corner|4068 3251 7|boards|#35373a|#1b1c1e|.2|0
+Tan corner block|4127.3 3267.6 8|stone|#b89f7c|#2e2925|.2|.4
+Courthouse Place|4343.2 3287.9 60|plaster|#b9aa93|#4c4034|.2|2.9
+Stone block East Main|4310.7 3323.7 14|stone|#c6b28f|#2a2927|.2|2.9
+Stone block East Main 2|4345.8 3330.3 26|stone|#c6b28f|#2a2927|.2|2.9
+# * the usual coats of downtown: kind | wall | trim | a | windows
+*|brick|#8b4a3c|#1e1e20|.2|.4
+*|brick|#9b5f4a|#2f2620|.7|.1
+*|brick|#774337|#26221f|.2|.65
+*|brick|#a98669|#1f1f21|.2|.9
+*|stone|#bba283|#3a2f28|.7|.4
+*|brick|#6a4236|#2b2b2e|.7|.9
+*|brick|#a0745c|#2d3a35|.2|.6
+*|stone|#96908a|#1f1f21|.7|.9
+*|brick|#925645|#2b323b|.2|.1
+*|stone|#c2ab8c|#40352b|.2|.65
+*|brick|#7f5142|#3a2a22|.7|.4
+*|brick|#b0917a|#38393c|.2|.4
+Callahan cabin 1880s, hewn logs|3417 3174 9|log+|#80583a|#d9d2c0|.1|0
+Pioneer Park 1885, brick|3454 2934 14|brick|#8d4a38|#ece4d2|.1|.6
+Waite house 1888|3684 2812 11|boards|#dfe0da|#5d7486|.1|0
+Crystal Palace top floor|3970 3366 15|plaster+|#54575a|#232527|.2|.9
+Prospector|3953 3418 17|plaster+|#b8a184|#3a322c|.2|.9
+Wheeler Square|3991 3430 17|brick+|#b8623e|#3a3634|.2|0
+Lofts behind the cottages, east|4257 3351 9.9|brick+|#a3664c|#4a4d50|.2|.6
+Lofts behind the cottages, west|4242 3347 9.5|brick+|#86483a|#4a4d50|.2|.6

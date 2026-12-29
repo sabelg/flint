@@ -1,0 +1,46 @@
+# kind | name | face | middle x, z, width, top | corner end (0 none, 1 left, 2 right, seen from the street) | 1 = wall has a photograph
+2|Elks Building|W|4156.85 3422.86 28.30 2428.90|2|0
+2|Elks Building|S|4162.36 3441.38 16.30 2428.90|0|1
+3|432 East Hyman|E|4136.54 3422.16 22.70 2418.90|0|0
+3|432 East Hyman|E|4134.54 3419.56 18.90 2425.00|0|0
+3|432 East Hyman|S|4123.23 3430.27 21.10 2420.40|0|0
+3|432 East Hyman|S|4128.63 3427.77 6.90 2425.00|0|0
+4|Aspen Block|E|4120.93 3469.80 29.10 2425.40|2|0
+4|Aspen Block|N|4115.20 3451.20 17.30 2425.40|1|1
+5|Independence Building|W|4117.62 3561.57 29.60 2429.60|0|0
+5|Independence Building|N|4132.23 3548.66 17.20 2429.60|0|0
+6|Brand Building|E|4145.05 3383.33 28.50 2423.20|0|0
+6|Brand Building|N|4132.23 3362.81 31.80 2423.20|0|1
+7|Red Onion|S|4070.80 3509.55 6.40 2424.00|0|0
+5|Independence Building|-.41,-.912|4122.95 3546.75 2.6 2429.6|0|0
+8|Aspen Times|S|4020.6 3207.15 14.4 2416.9|0|0|Aspen Times:9:11.4
+10|Kemo Sabe|E|4138.55 3405.96 9.5 2422.9|0|0|Kemo Sabe:0:7.6
+11|Clark's Oyster Bar|N|4186.58 3470.86 9.3 2420.4|0|0|Clark's Oyster Bar:1:7
+9|RH Mountain House|E|4113.92 3500.91 21.6 2423.6|1|0|RH Mountain House:10:6
+9|RH Mountain House|S|4103.5 3509.3 15.6 2423.6|0|0
+9|RH Mountain House|E|4095.01 3512.15 10.2 2422.3|0|0
+9|RH Mountain House|S|4091.3 3516.43 4.8 2422.3|0|0
+9|RH Mountain House|S|4086.57 3514.17 5.5 2422.3|0|0
+12|Explore Booksellers|N|3921 3214.67 4.6 2413.6|1|1
+12|White House Tavern|S|3981.22 3293.93 6.7 2412|0|1|White House Tavern:5:6
+12|Steak House|S|4015.12 3303.34 9 2414.3|0|1
+12|Matsuhisa|W|3990.44 3249.04 6.6 2413.3|0|1
+13|Casa Tua|N|4094.0 3543.5 12 2421|0|1
+13|Mountain Chalet|N|3954.9 3595.3 25 2430|0|1
+13|Mountain Chalet|S|3952.9 3610.09 15 2430|0|1
+13|Mountain Chalet|N|3954.9 3595.3 25 2430|1|1
+13|Mountain Chalet|S|3952.9 3610.09 15 2430|1|1
+13|Mountain Chalet|N|3954.9 3595.3 25 2430|2|1
+13|Mountain Chalet|S|3952.9 3610.09 15 2430|2|1
+14|Art Museum|S|4301.38 3535.43 33.8 2430.2|0|0
+14|Art Museum|N|4311.32 3506.74 30.7 2430.2|1|0
+14|Art Museum|E|4321.91 3525.59 30.3 2430.2|0|0
+14|Art Museum|W|4291.2 3518.4 27.2 2430.2|0|0
+15|Courthouse belfry|S|4226.11 3253.97 3.4 2426.8|1|1
+15|St Mary belfry|N|4263.8 3303.13 6.3 2429.3|2|1
+16|Community Church|W|3930.5 3078.5 5.6 2417.2|0|0
+17|Music tent|S|3404 2272 68 2412|0|0
+16|Aspen Chapel|S|2217 2824.5 4.6 2436|1|0
+18|Rubey Park|N|4048.6 3583.4 54 2421|0|1|Rubey Park Transit Center:9:7
+0|Isis|S|4094.2 3328.6 5 2420|0|1|Isis Theatre:4:4.2
+0|Bear Den cottage|W|3967.83 3322.57 6.8 2414.6|0|0|Bear Den:5:3.6

@@ -20,7 +20,7 @@
       width: 100%; height: 100%; overflow: hidden; background: #14181f;
       color: var(--text); font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
     }
-    #stage { position: relative; width: 100vw; height: 100vh; overflow: hidden; }
+    #stage { position: relative; width: 100vw; height: 100vh; height: 100dvh; overflow: hidden; }
     #gpu-canvas { touch-action: none; }
     #gpu-canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; cursor: grab; }
     #gpu-canvas:active { cursor: grabbing; }
@@ -308,6 +308,19 @@
       .touch-pad { bottom: 18px; }
       .bottom-dock { bottom: 78px; }
       .floor-btn { min-height: 33px; }
+    }
+    /* Netlify adds a 194 × 64 badge after load. Keep its hit area clear. */
+    body:has(#nl-badge-frame) #show-controls { bottom: 72px; }
+    @media (max-width: 940px) {
+      body:has(#nl-badge-frame) :is(.top-right, .bottom-dock, .touch-pad) {
+        margin-bottom: 56px;
+      }
+    }
+    @media (max-width: 1280px) and (max-height: 840px) {
+      body:has(#nl-badge-frame) .drawer {
+        top: calc(50% - 32px);
+        max-height: calc(100dvh - 92px);
+      }
     }
   </style>
 </head>
@@ -658,12 +671,16 @@
       // Supersample fine ironwork and cutout foliage on low-DPI desktops.
       // Cap the pixel count so a high-DPI screen cannot multiply it unchecked.
       function resizeCanvas() {
-        const w = Math.max(1, innerWidth), h = Math.max(1, innerHeight);
+        const w = Math.max(1, gpuCanvas.clientWidth), h = Math.max(1, gpuCanvas.clientHeight);
         const scale = force2D ? 1 : Math.min(2, Math.max(1.65, devicePixelRatio || 1),
           Math.sqrt(3600000 / (w*h)), 8192 / Math.max(w,h));
-        gpuCanvas.width = Math.max(1, Math.round(w * scale));
-        gpuCanvas.height = Math.max(1, Math.round(h * scale));
+        const width = Math.max(1, Math.round(w * scale));
+        const height = Math.max(1, Math.round(h * scale));
+        if (gpuCanvas.width !== width) gpuCanvas.width = width;
+        if (gpuCanvas.height !== height) gpuCanvas.height = height;
       }
+      // A phone can rotate while the WASM and GPU are still loading.
+      window.addEventListener("resize", resizeCanvas);
       resizeCanvas();
 
       // 1. Progressive Priority Stream Loader: Tier 0 WASM + GPU -> Tier 1 PBR+GI Textures -> Tier 2 3D Geometry!
@@ -691,6 +708,10 @@
           if (!wasmBytesLen && wasmUrl.startsWith("data:")) {
             const payload = wasmUrl.slice(wasmUrl.indexOf(",")+1);
             wasmBytesLen = payload.length * 3 / 4 - (payload.endsWith("==") ? 2 : payload.endsWith("=") ? 1 : 0);
+          } else if (!wasmUrl.startsWith("data:")) {
+            // A CDN can compress the stream or omit Content-Length entirely.
+            const resource = performance.getEntriesByName(new URL(wasmUrl, document.baseURI).href, "resource").at(-1);
+            wasmBytesLen = resource?.decodedBodySize || wasmBytesLen;
           }
           W = loaded.instance.exports;
           mem = W.memory;
@@ -717,6 +738,7 @@
               renderer = await globalThis.createFlintWebGPURenderer(gpuCanvas, {
                 preferredBackend: "webgpu",
                 profile: params.has("stats"),
+                presentation: params.get("presentation") === "latest" ? "latest" : "direct",
                 shadowCache: true,
               });
             } catch (error) {
@@ -875,35 +897,16 @@
           }
           return photoTarget;
         }
-        async function readPhoto(canvas) {
-          const { width, height } = canvas;
-          const bytesPerRow = width * 4; // width is a multiple of 64
-          const device = renderer.device;
-          const buffer = device.createBuffer({
-            size: bytesPerRow * height, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
-          });
-          try {
-            const encoder = device.createCommandEncoder();
-            encoder.copyTextureToBuffer({ texture: photoTarget }, { buffer, bytesPerRow }, [width, height]);
-            device.queue.submit([encoder.finish()]);
-            await buffer.mapAsync(GPUMapMode.READ);
-            const pixels = new Uint8ClampedArray(buffer.getMappedRange()).slice();
-            if (renderer.capabilities.preferredFormat.startsWith("bgra")) {
-              for (let i = 0; i < pixels.length; i += 4) {
-                const b = pixels[i]; pixels[i] = pixels[i+2]; pixels[i+2] = b;
-              }
-            }
-            canvas.getContext("2d", { alpha: false, willReadFrequently: true }).putImageData(new ImageData(pixels, width, height), 0, 0);
-          } finally {
-            buffer.destroy();
-          }
-        }
-        function finishFrame() {
+        function finishFrame(photo) {
           const shot = galleryQueue.shift();
           if (shot) {
             if (renderer) {
               pendingPhotos++;
-              readPhoto(shot.canvas).catch(error => {
+              photo.then(pixels => {
+                const { width, height } = shot.canvas;
+                const ctx = shot.canvas.getContext("2d", { alpha: false, willReadFrequently: true });
+                ctx.putImageData(new ImageData(pixels, width, height), 0, 0);
+              }).catch(error => {
                 shot.canvas.hidden = true;
                 console.warn("Gallery render failed", error);
               }).finally(() => {
@@ -1207,8 +1210,6 @@
           });
         }
 
-        window.addEventListener("resize", resizeCanvas);
-
         return {
           goRoom, setDusk, setStyle, preview, target, finishFrame, needsRender,
           getActiveRoom: () => activeRoom,
@@ -1259,6 +1260,7 @@
       let prevNow = performance.now();
       let fpsSmooth = 60.0;
       let frameCount = 0;
+      let retryFrame = false;
       const gtaoEnabled = params.get("gtao") !== "0";
 
       globalThis.__FLINT_VILLA__ = {
@@ -1275,6 +1277,7 @@
             frameCount,
             fps: fpsSmooth,
             gpuFrameMs: st.gpuFrameMs,
+            presentation: renderer.presentation?.getStats() ?? null,
             cpuSubmitMs: st.cpuSubmitMs,
             gtao: gtaoEnabled,
             alphaCutoutShadows: Boolean(renderer.capabilities?.alphaCutoutShadows),
@@ -1296,10 +1299,7 @@
         let aspect = rw / Math.max(1, rh);
 
         W.flint_nv_step(statePtr, dt, inp.moveFwd, inp.moveRight, inp.sprint, inp.lookDx, inp.lookDy, inp.zoomDelta, aspect);
-        if (!ctrl.needsRender(inp, frameCount)) {
-          requestAnimationFrame(tick);
-          return;
-        }
+        if (!ctrl.needsRender(inp, frameCount) && !retryFrame) return;
         aspect = ctrl.preview(aspect);
 
         const dm = hudState[5]; // 0=Daylight, 1=Dusk
@@ -1348,7 +1348,7 @@
         ];
 
         const outputTexture = ctrl.target();
-        renderer.renderFrame({
+        const view = {
           outputTexture,
           width: outputTexture?.width ?? rw, height: outputTexture?.height ?? rh,
           viewProj: viewProjView,
@@ -1370,9 +1370,15 @@
           draws,
           geometry,
           lightRows,
-        });
-
-        ctrl.finishFrame();
+        };
+        const photo = outputTexture ? renderer.captureFrame(view) : null;
+        if (outputTexture && !photo) return; // Retry this thumbnail once a staging buffer is free.
+        if (!outputTexture) {
+          // Keep sampling input and retry a blocked view even if the camera settles.
+          retryFrame = renderer.renderFrame(view) === null;
+          if (retryFrame) return;
+        }
+        ctrl.finishFrame(photo);
         ctrl.syncTick();
         if ((frameCount & 7) === 0) {
           const st = renderer.getStats?.() || {};
@@ -1381,10 +1387,9 @@
         }
 
         frameCount++;
-        requestAnimationFrame(tick);
       }
 
-      requestAnimationFrame(tick);
+      renderer.startFrameLoop(tick);
     }
 
     boot().catch((err) => {

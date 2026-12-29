@@ -1,0 +1,41 @@
+# Original design study. Calibrated rectilinear drawings in pixels, no film frames.
+camera south_w 2400 1200 53.130102 -1 1.59 4.35 0 0 0
+camera south_c 2400 1200 53.130102 0 1.59 4.35 0 0 0
+camera south_e 2400 1200 53.130102 1 1.59 4.35 0 0 0
+camera balcony 2400 1200 53.130102 0 2.39 4.35 0 0 0
+mark west south_w 682.5 838.5
+mark west south_c 532.5 838.5
+mark west south_e 382.5 838.5
+check west balcony 532.5 958.5
+mark east south_w 2017.5 838.5
+mark east south_c 1867.5 838.5
+mark east south_e 1717.5 838.5
+check east balcony 1867.5 958.5
+mark crown south_w 682.5 361.5
+mark crown south_c 532.5 361.5
+mark crown south_e 382.5 361.5
+check crown balcony 532.5 481.5
+mark screen south_w 1701.1765 974.1176
+mark screen south_c 1465.8824 974.1176
+mark screen south_e 1230.5882 974.1176
+check screen balcony 1465.8824 1162.3529
+mark bay_left south_w 750 759
+mark bay_left south_c 600 759
+mark bay_left south_e 450 759
+check bay_left balcony 600 879
+mark bay_right south_w 1545 414
+mark bay_right south_c 1395 414
+mark bay_right south_e 1245 414
+check bay_right balcony 1395 534
+mark spine south_w 1620 838.5
+mark spine south_c 1470 838.5
+mark spine south_e 1320 838.5
+check spine balcony 1470 958.5
+camera north_w 2400 1200 53.130102 -1 1.59 -4.35 180 0 0
+camera north_c 2400 1200 53.130102 0 1.59 -4.35 180 0 0
+camera north_e 2400 1200 53.130102 1 1.59 -4.35 180 0 0
+camera reverse 2400 1200 53.130102 0 2.39 -4.35 180 0 0
+mark entry north_w 382.5 838.5
+mark entry north_c 532.5 838.5
+mark entry north_e 682.5 838.5
+check entry reverse 532.5 958.5

@@ -3290,27 +3290,31 @@ struct Animator(Copyable, Movable):
             return
         for index in range(len(self.graph.layers)):
             var w = self.layers[index].weight * share
-            ref layer = self.graph.layers[index]
-            if w <= 0.001 or not layer.additive:
+            if w <= 0.001 or not self.graph.layers[index].additive:
                 continue
-            if layer.blend_node >= 0 and layer.blend_node < len(self.graph.blend_nodes):
+            # Evaluating a blend node borrows all of `self`, so keep the layer's fields by value.
+            var blend_node = self.graph.layers[index].blend_node
+            var clip = self.graph.layers[index].clip
+            var mask = self.graph.layers[index].mask
+            var reference_time = self.graph.layers[index].reference_time
+            if blend_node >= 0 and blend_node < len(self.graph.blend_nodes):
                 var sc = Pose()
                 swap(sc, self.scratch)
-                self._evaluate_blend_node(model, layer.blend_node, Float32(0.0), sc, 0, self.layers[index].time)
+                self._evaluate_blend_node(model, blend_node, Float32(0.0), sc, 0, self.layers[index].time)
                 swap(sc, self.scratch)
             else:
-                if _sample_clip_or_compressed(self.compressed_clips, self.compressed_clip_map, model, layer.clip, self.layers[index].time, self.scratch):
+                if _sample_clip_or_compressed(self.compressed_clips, self.compressed_clip_map, model, clip, self.layers[index].time, self.scratch):
                     self.compressed_samples_count += 1
             if index < len(self.layer_refs) and self.layer_refs[index].count() == len(model.nodes):
-                if layer.mask >= 0:
-                    add_additive(self.pose, self.scratch, self.layer_refs[index], self.masks[layer.mask], w)
+                if mask >= 0:
+                    add_additive(self.pose, self.scratch, self.layer_refs[index], self.masks[mask], w)
                 else:
                     add_additive(self.pose, self.scratch, self.layer_refs[index], self.all_nodes, w)
             else:
-                if _sample_clip_or_compressed(self.compressed_clips, self.compressed_clip_map, model, layer.clip, layer.reference_time, self.reference):
+                if _sample_clip_or_compressed(self.compressed_clips, self.compressed_clip_map, model, clip, reference_time, self.reference):
                     self.compressed_samples_count += 1
-                if layer.mask >= 0:
-                    add_additive(self.pose, self.scratch, self.reference, self.masks[layer.mask], w)
+                if mask >= 0:
+                    add_additive(self.pose, self.scratch, self.reference, self.masks[mask], w)
                 else:
                     add_additive(self.pose, self.scratch, self.reference, self.all_nodes, w)
 

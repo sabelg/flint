@@ -199,6 +199,8 @@ struct MaterialAsset(Copyable, Movable):
     var uv_scale_x: Float32
     var uv_scale_y: Float32
     var custom_shader_id: Int
+    var anisotropy: Float32  # 0..1 brushed metal; path tracer only, not kept in packed or archived words
+    var anisotropy_angle: Float32  # radians from texture u to the brushing
 
     def __init__(
         out self,
@@ -247,6 +249,8 @@ struct MaterialAsset(Copyable, Movable):
         self.uv_scale_x = Float32(1.0)
         self.uv_scale_y = Float32(1.0)
         self.custom_shader_id = -1
+        self.anisotropy = Float32(0.0)
+        self.anisotropy_angle = Float32(0.0)
 
     @always_inline
     def set_albedo_slot(mut self, slot: Int):
@@ -520,6 +524,8 @@ struct MaterialAsset(Copyable, Movable):
             self.emissive.y if isfinite(self.emissive.y) else Float32(0.0),
             self.emissive.z if isfinite(self.emissive.z) else Float32(0.0),
         )
+        out.anisotropy = max(Float32(0.0), min(Float32(1.0), self.anisotropy)) if isfinite(self.anisotropy) else Float32(0.0)
+        out.anisotropy_angle = self.anisotropy_angle if isfinite(self.anisotropy_angle) else Float32(0.0)
         out.detail_uv_scale = max(Float32(0.001), self.detail_uv_scale) if isfinite(self.detail_uv_scale) else Float32(8.0)
         out.detail_normal_strength = self.detail_normal_strength if isfinite(self.detail_normal_strength) else Float32(0.0)
         out.iridescence = max(Float32(0.0), min(Float32(1.0), self.iridescence)) if isfinite(self.iridescence) else Float32(0.0)

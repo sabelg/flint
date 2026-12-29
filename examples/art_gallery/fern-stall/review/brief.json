@@ -1,0 +1,12 @@
+{
+  "asset": "lantern",
+  "brief": "Build an inspection lantern for the Herbarium shelf. Match the seed merchant's curved handle, six brass cage rails, amber globe, and iron cap and foot. Preserve its size and ground contact.",
+  "features": ["Curved carry handle", "Six brass cage rails", "Amber glass globe", "Iron foot and cap"],
+  "shelfPosition": [0,2,-1.16],
+  "views": {
+    "front": {"eye":[0,2.38,0.14],"target":[0,2.29,-1.16]},
+    "side": {"eye":[1.18,2.43,-0.99],"target":[0,2.29,-1.16]},
+    "aisle": {"eye":[0.82,2.54,0.21],"target":[0,2.29,-1.16]}
+  },
+  "thresholds": {"minimumViewIoU":0.96,"minimumAppearance":0.8,"dimensionToleranceMetres":0.015}
+}

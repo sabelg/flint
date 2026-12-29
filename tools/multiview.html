@@ -1,0 +1,201 @@
+<!doctype html><html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Flint · Multi-view review</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#101619;color:#eaece7;font:14px/1.5 system-ui,sans-serif;--muted:#94a6ab;--line:#334246;--teal:#9ce9d2;--warm:#ffca8a}header,nav,.row,.meta,.tools{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+header{padding:17px 3vw;border-bottom:1px solid var(--line)}header strong{font-size:18px;margin-right:auto;letter-spacing:-.03em}i{font-style:normal;color:var(--teal);font-weight:600}
+button,.file,input,select,textarea{appearance:none;font:inherit;background:#1d282e;color:inherit;border:1px solid #3a4b50;border-radius:7px;padding:8px 12px;cursor:pointer}
+input,textarea{cursor:text}button:hover,.file:hover{border-color:var(--teal)}button:disabled{opacity:.45;cursor:default}.file input{display:none}.save{background:var(--teal);color:#102625;font-weight:650}
+main{display:grid;grid-template-columns:minmax(0,1fr) 330px;gap:2.6vw;padding:2vw 3vw 4vh}section{min-width:0}
+nav{margin-bottom:13px}nav button{padding:6px 13px}.selected{background:#22433f!important;color:#b5ffe9!important;border-color:#6db29f!important}
+#stage{background:#080e11;border-radius:12px;overflow:hidden;position:relative;height:min(64vh,56vw)}
+canvas{width:100%;height:100%;display:block;touch-action:none;cursor:grab}
+#caption{position:absolute;bottom:10px;left:12px;background:#101819d9;padding:4px 8px;font:12px ui-monospace,monospace;pointer-events:none}
+.meta{margin:11px 0 18px;font-size:12px;color:var(--muted)}.meta b{font-weight:500;color:var(--warm)}
+#status{color:var(--warm)}#reset{margin-left:auto}
+h2{font-size:16px;margin:0 0 15px}aside{min-width:0;padding-top:5px}
+#points{max-height:40vh;overflow:auto;margin:12px 0 17px}
+#points button{font:13px ui-monospace,monospace;display:flex;align-items:center;width:100%;padding:10px;background:transparent;border-radius:5px;border:1px solid transparent;text-align:left;overflow-wrap:anywhere}
+#points small{margin-left:auto;color:#a7babf;white-space:nowrap} #points button:hover{background:#1e2c30}
+#info{border-top:1px solid var(--line);padding:14px 0;min-height:94px;white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.8 ui-monospace,monospace;color:#b3cec6}
+.tools input{min-width:0;width:145px;flex:1}#summary{color:#b9cccd;font-size:13px}summary{cursor:pointer;color:var(--teal)}
+details{margin-top:16px}textarea{width:100%;height:250px;white-space:pre;font:13px/1.6 ui-monospace,monospace;margin:10px 0;resize:vertical}
+p{color:#b4c1c6}code{color:var(--warm);overflow-wrap:anywhere}#mode{min-width:102px}#msg{font-size:12px;color:#c5cecc;margin-top:10px}
+@media(max-width:850px){main{grid-template-columns:1fr;padding:16px}#stage{height:54vh}header strong{width:100%}header{gap:6px}header .file,header button{font-size:12px;padding:8px}aside{order:2}#points{max-height:24vh}}
+</style></head>
+<body>
+<header><strong><i>Flint</i> &nbsp; / &nbsp; Multi-view review</strong>
+<label class="file">Add images<input id="images" type="file" accept="image/png,image/webp,image/jpeg" multiple></label>
+<label class="file">Open survey<input id="open" type="file" accept=".views,.txt"></label>
+<button id="new">New survey</button><button class="save" id="save">Save .views</button></header>
+<main><section><nav id="tabs"></nav>
+<div id="stage"><canvas id="scene"></canvas><div id="caption"></div></div>
+<div class="meta"><i>＋ Measured</i><b>○ Reprojected</b><span>Drag to pan or orbit · Scroll to zoom</span><button id="reset">Fit</button></div>
+<div class="tools"><input id="label" aria-label="Landmark name" placeholder="Landmark ID"><select id="mode" aria-label="Measurement type"><option value="mark">Fit point</option><option value="check">Check only</option><option value="anchor">Pose anchor</option></select>
+<button id="edit">Place on image</button><button id="remove">Remove mark</button></div>
+<div id="msg" role="status"></div>
+<details id="editor"><summary>Camera calibration and survey text</summary>
+<p>Add rectilinear views with matching filenames. Enter the vertical field of view in degrees and the measured camera position in metres followed by yaw, pitch and roll. With an approximate pose add at least four distinct surveyed anchors in that camera. Enter their world coordinates as three numbers separated by spaces in the landmark field.</p>
+<textarea id="source" spellcheck="false" aria-label="Survey text"></textarea><button id="apply">Apply text</button>
+<p>Choose one name per physical feature. Place the same point in two or more images and reserve another view with “Check only”. Save your edits, then solve with <code>flint unrender multiview edited.views --images plates --out result</code>. Open the new Review.html for updated errors. This offline page keeps edits in memory until you download the survey.</p>
+</details></section>
+<aside><h2>Landmarks</h2><div id="summary"></div><div id="points"></div><div id="info"></div><div id="status"></div></aside></main>
+<script id="payload" type="application/octet-stream"><!--PROJECT--></script>
+<script>
+'use strict';
+const $=s=>document.getElementById(s),can=$('scene'),ctx=can.getContext('2d');
+const data=$('payload').textContent.trim(),pack=data.startsWith('<')?{source:'',images:{},fit:{}}:JSON.parse(atob(data));
+let fit=pack.fit,pictures=new Map(),rows=[],cameras=[],names=[],observations=[],selected='',view='',active=false,dirty=false;
+let zoom=1,dx=0,dy=0,angle=-.27,tilt=.78,sx=0,sy=0,scale=1,drag;
+const camera=()=>cameras.find(r=>r[1]===view);
+const fmt=a=>a.map(x=>(+x).toFixed(3)).join('  ');
+const note=s=>$('msg').textContent=s;
+function tab(name,action,chosen){const b=document.createElement('button');b.textContent=name;b.classList.toggle('selected',chosen);b.onclick=action;return b}
+function image(name,url){let img=new Image();img.onload=draw;img.onerror=()=>note('Could not read '+name);pictures.set(name,img);img.src=url}
+for(const [name,url] of Object.entries(pack.images))image(name,url);
+function reset(){zoom=1;dx=dy=0;angle=-.27;tilt=.78;draw()}
+function parse(source,changed=true){
+  rows=source.split(/\r?\n/).map(r=>r.trim()).filter(Boolean);
+  const all=rows.map(r=>r.split(/\s+/));
+  cameras=all.filter(r=>r[0]==='camera'&&r.length===11);
+  observations=all.filter(r=>['mark','check'].includes(r[0]));
+  names=[...new Set(observations.map(r=>r[1]))];
+  if(!names.includes(selected))selected=names[0]||'';
+  if(!camera()&&view!=='@')view=cameras[0]?.[1]||'';
+  if(changed)dirty=true;
+  $('source').value=rows.join('\n');$('label').value=selected;
+  refresh();
+}
+function refresh(){
+  $('tabs').replaceChildren();
+  for(const v of [...cameras.map(r=>r[1]),'@']){
+    $('tabs').append(tab(v==='@'?'3D survey':v,()=>{view=v;active=false;reset();refresh()},view===v));
+  }
+  $('points').replaceChildren();
+  for(const name of names){
+    const b=tab(name,()=>{selected=name;$('label').value=name;refresh()},selected===name);
+    const m=fit.landmarks?.[name],el=document.createElement('small');
+    const err=m?.held_out_px?.[view]??m?.views?.[view]?.error_px;
+    el.textContent=dirty?'edited':m?.error?'rejected':err===undefined?'—':err.toFixed(2)+' px';
+    b.append(el);$('points').append(b);
+  }
+  const s=fit.summary,m=fit.landmarks?.[selected];
+  $('summary').textContent=s&&!dirty?s.accepted+' accepted · '+s.rejected+' rejected'+(s.checks?' · '+s.check_rms_px.toFixed(2)+' px check RMS':''):names.length+' tracks · '+cameras.length+' cameras';
+  $('info').textContent=!dirty&&m?(m.error||'XYZ in metres\n'+fmt(m.xyz)+'\nFit RMS  '+m.rms_px.toFixed(3)+' px\n'+Object.entries(m.views).map(([v,r])=>v+'   '+r.error_px.toFixed(2)+' px'+(r.inlier?'':'   REJECTED')).join('\n')+'\n'+Object.entries(m.held_out_px).map(([v,r])=>v+'   '+r.toFixed(2)+' px   CHECK').join('\n')):'';
+  $('status').textContent=dirty?'Edited survey. Save and solve again to update the fit.':'';
+  $('edit').disabled=!camera();$('remove').disabled=!camera();$('edit').textContent=active?'Cancel placement':'Place on image';$('edit').classList.toggle('selected',active);
+  can.style.cursor=active?'crosshair':'grab';
+  draw();
+}
+function stroke(x,y,u,v,col,w=1){ctx.beginPath();ctx.strokeStyle=col;ctx.lineWidth=w;ctx.moveTo(x,y);ctx.lineTo(u,v);ctx.stroke()}
+function dot(x,y,r,color,fill=true){ctx.beginPath();ctx.arc(x,y,r,0,Math.PI*2);ctx.fillStyle=ctx.strokeStyle=color;ctx.lineWidth=2;fill?ctx.fill():ctx.stroke()}
+function tag(x,y,s){ctx.font='12px monospace';ctx.fillStyle='#0b171af0';ctx.fillRect(x+10,y-22,ctx.measureText(s).width+13,20);ctx.fillStyle='#fff4da';ctx.fillText(s,x+16,y-8)}
+function project(c,p){
+  let [y,t,r]=c.yaw_pitch_roll.map(a=>a*Math.PI/180),[w,h]=c.size;
+  let [a,b,d]=p.map((v,j)=>v-c.eye[j]),x=a*Math.cos(y)+d*Math.sin(y),z=a*Math.sin(y)-d*Math.cos(y);
+  let v=b*Math.cos(t)-z*Math.sin(t),depth=z*Math.cos(t)+b*Math.sin(t);
+  if(depth<=0)return null;
+  let f=.5*h/Math.tan(c.fov_y*Math.PI/360)/depth;
+  return [w/2+f*(x*Math.cos(r)+v*Math.sin(r)),h/2-f*(v*Math.cos(r)-x*Math.sin(r))];
+}
+function orbit(w,h){
+  const cams=cameras.map(r=>[r[1],(!dirty&&fit.cameras?.[r[1]]?.eye)||r.slice(5,8).map(Number)]);
+  const pts=Object.entries(fit.landmarks||{}).filter(([k,m])=>m.xyz&&!dirty).map(([k,m])=>[k,m.xyz]);
+  let all=[...cams,...pts];if(!all.length)return;
+  const centre=[0,1,2].map(i=>all.reduce((v,[k,a])=>v+a[i],0)/all.length);
+  const radius=Math.max(.5,...all.map(([k,a])=>Math.hypot(...a.map((v,i)=>v-centre[i]))));
+  const factor=zoom*Math.min(w,h)*.42/radius;
+  function map(p){
+    const [x,y,z]=p.map((v,j)=>v-centre[j]),X=x*Math.cos(angle)-z*Math.sin(angle),Z=x*Math.sin(angle)+z*Math.cos(angle);
+    return [w/2+dx+factor*X,h/2+dy+factor*(Z*Math.sin(tilt)-y*Math.cos(tilt))];
+  }
+  const step=10**Math.floor(Math.log10(radius)),lim=Math.min(40,Math.ceil(1.6*radius/step));
+  for(let j=-lim;j<=lim;j++){
+    for(let d=0;d<2;d++){
+      const a=[centre[0],0,centre[2]],b=a.slice();a[2*d]+=j*step;b[2*d]+=j*step;a[2-2*d]-=lim*step;b[2-2*d]+=lim*step;
+      stroke(...map(a),...map(b),'#263638');
+    }
+  }
+  for(const [key,p] of cams){
+    const q=map(p),v=fit.landmarks?.[selected];
+    if(!dirty&&v?.xyz&&v.views[key])stroke(...q,...map(v.xyz),v.views[key].inlier?'#5d9e93':'#e07d63',1.4);
+    dot(...q,5,'#ffca8a');tag(...q,key);
+  }
+  for(const [k,p] of pts){let q=map(p);dot(...q,k===selected?6:3,'#9ce9d2');if(k===selected)tag(...q,k)}
+  $('caption').textContent='Grid '+step+' m · '+pts.length+' landmarks';
+}
+function draw(){
+  const w=can.clientWidth,h=can.clientHeight,dpr=Math.min(2,devicePixelRatio);
+  can.width=w*dpr;can.height=h*dpr;ctx.scale(dpr,dpr);
+  if(view==='@')return orbit(w,h);
+  const c=camera();
+  if(!c){$('caption').textContent='Choose two or more reference images to start';return}
+  const W=+c[2],H=+c[3],img=pictures.get(view);
+  scale=zoom*Math.min(w/W,h/H);sx=(w-W*scale)*.5+dx;sy=(h-H*scale)*.5+dy;
+  if(img?.naturalWidth===W&&img.naturalHeight===H)ctx.drawImage(img,sx,sy,W*scale,H*scale);
+  else{ctx.fillStyle='#1d2d33';ctx.fillRect(sx,sy,W*scale,H*scale);ctx.fillStyle='#a0b5b8';ctx.fillText('Add '+view+' ('+W+' × '+H+')',18,26)}
+  let point=(u,v)=>[sx+u*scale,sy+v*scale];
+  for(const row of observations.filter(r=>r[2]===view)){
+    let [kind,name,,x,y]=row;[x,y]=point(+x,+y);
+    let m=fit.landmarks?.[name],cam=fit.cameras?.[view],p=!dirty&&m?.xyz&&cam?project(cam,m.xyz):null;
+    const col=kind==='check'?'#fff':m?.views?.[view]?.inlier===false&&!dirty?'#ff6b51':'#91ffda';
+    if(p){let t=point(...p);stroke(x,y,...t,'#ffbd74');dot(...t,6,'#f7b96a',false)}
+    stroke(x-7,y,x+7,y,'#182425',3);stroke(x,y-7,x,y+7,'#182425',3);
+    stroke(x-7,y,x+7,y,col,1.7);stroke(x,y-7,x,y+7,col,1.7);
+    if(name===selected){dot(x,y,11,col,false);tag(x,y,name)}
+  }
+  for(const row of rows.map(r=>r.split(/\s+/)).filter(r=>r[0]==='anchor'&&r[1]===view))dot(...point(+row[5],+row[6]),4,'#aeadff');
+  $('caption').textContent=view+' · '+W+' × '+H+' · '+(+c[4]).toFixed(2)+'° · '+zoom.toFixed(1)+'×';
+}
+function change(remove,x,y){
+  let name=$('label').value.trim(),mode=$('mode').value;
+  const anchor=mode==='anchor';
+  if(anchor){
+    const a=name.split(/\s+/);
+    if(a.length!==3||!a.every(n=>Number.isFinite(Number(n))))return note('Enter three space-separated anchor coordinates in metres.');
+    name=a.join(' ');
+  }else if(!/^[a-zA-Z0-9_.-]+$/.test(name))return note('Use a name such as window_corner.');
+  const keep=rows.filter(line=>{
+    const a=line.split(/\s+/);
+    return !(anchor?a[0]==='anchor'&&a[1]===view&&a.slice(2,5).join(' ')===name:['check','mark'].includes(a[0])&&a[1]===name&&a[2]===view);
+  });
+  if(!remove)keep.push([mode,...(anchor?[view,name]:[name,view]),x.toFixed(2),y.toFixed(2)].join(' '));
+  active=false;selected=name;parse(keep.join('\n'));note(remove?'Removed matching mark.':'Saved locally. Choose the next view to place the same landmark.');
+}
+$('edit').onclick=()=>{active=!active;refresh();note(active?'Click the precise feature on the image.':'')};
+$('remove').onclick=()=>change(true);
+can.onpointerdown=e=>{
+  if(active&&camera()){
+    let x=(e.offsetX-sx)/scale,y=(e.offsetY-sy)/scale;
+    if(x>=0&&y>=0&&x<+camera()[2]&&y<+camera()[3])change(false,x,y);
+    return;
+  }
+  can.setPointerCapture(e.pointerId);drag=[e.clientX,e.clientY];
+};
+can.onpointermove=e=>{
+  if(!drag)return;
+  const vx=e.clientX-drag[0],vy=e.clientY-drag[1];drag=[e.clientX,e.clientY];
+  if(view==='@'){angle+=vx*.009;tilt=Math.max(-1.5,Math.min(1.5,tilt+vy*.008))}
+  else{dx+=vx;dy+=vy}draw();
+};
+can.onlostpointercapture=can.onpointerup=can.onpointercancel=()=>{drag=null};
+can.onwheel=e=>{e.preventDefault();const old=zoom;zoom=Math.max(1,Math.min(24,zoom*Math.exp(-e.deltaY*.0017)));
+ if(view!=='@'){dx-=(e.offsetX-can.clientWidth/2-dx)*(zoom/old-1);dy-=(e.offsetY-can.clientHeight/2-dy)*(zoom/old-1)}draw()};
+$('reset').onclick=reset;
+$('apply').onclick=()=>{parse($('source').value);reset()};
+$('images').onchange=async e=>{
+  for(const f of e.target.files){
+    const name=f.name.replace(/\.[^.]+$/,'').replace(/[^a-zA-Z0-9_.-]/g,'_');
+    const img=new Image();img.src=URL.createObjectURL(f);await img.decode();pictures.set(name,img);
+    if(!cameras.some(r=>r[1]===name)){
+      rows.push(['camera',name,img.naturalWidth,img.naturalHeight,55,cameras.length,1.6,0,0,0,0].join(' '));
+      parse(rows.join('\n'));$('editor').open=true;note('Set the measured camera pose and vertical FOV for each new image.');
+    }
+  }
+  e.target.value='';draw();
+};
+$('open').onchange=async e=>{if(e.target.files.length){fit={};parse(await e.target.files[0].text());reset();e.target.value=''}};
+$('new').onclick=()=>{if(dirty&&!confirm('Discard unsaved edits?'))return;fit={};pictures.clear();view='';parse('');reset();$('editor').open=true};
+$('save').onclick=()=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([$('source').value+'\n'],{type:'text/plain'}));a.download='edited.views';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),2000)};
+new ResizeObserver(draw).observe(can);parse(pack.source,false);
+</script></body></html>

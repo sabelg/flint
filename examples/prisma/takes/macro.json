@@ -1,0 +1,6727 @@
+{
+  "version": 1,
+  "camera": {
+    "eye": [
+      -64,
+      154,
+      246
+    ],
+    "target": [
+      -10,
+      70,
+      70
+    ],
+    "fov": 27
+  },
+  "background": [
+    0.063,
+    0.095,
+    0.102
+  ],
+  "light": 0,
+  "materials": {
+    "chrome": {
+      "color": [
+        0.67,
+        0.69,
+        0.71
+      ],
+      "metal": 1,
+      "rough": 0.077
+    },
+    "steel": {
+      "color": [
+        0.49,
+        0.53,
+        0.57
+      ],
+      "metal": 0.92,
+      "rough": 0.19
+    },
+    "brush": {
+      "color": [
+        0.285,
+        0.26,
+        0.24
+      ],
+      "metal": 0.85,
+      "rough": 0.33,
+      "anisotropy": 0.67
+    },
+    "brass": {
+      "color": [
+        0.81,
+        0.51,
+        0.21
+      ],
+      "metal": 1,
+      "rough": 0.22
+    },
+    "bronze": {
+      "color": [
+        0.37,
+        0.15,
+        0.056
+      ],
+      "metal": 0.97,
+      "rough": 0.27
+    },
+    "walnut": {
+      "color": [
+        0.21,
+        0.067,
+        0.021
+      ],
+      "metal": 0,
+      "rough": 0.34,
+      "grain": 1,
+      "coat": 0.29
+    },
+    "enamel": {
+      "color": [
+        0.012,
+        0.078,
+        0.069
+      ],
+      "metal": 0.08,
+      "rough": 0.21,
+      "coat": 0.46
+    },
+    "rubber": {
+      "color": [
+        0.009,
+        0.011,
+        0.012
+      ],
+      "metal": 0,
+      "rough": 0.58
+    },
+    "porcelain": {
+      "color": [
+        0.87,
+        0.83,
+        0.75
+      ],
+      "metal": 0,
+      "rough": 0.21,
+      "coat": 0.32
+    },
+    "ivory": {
+      "color": [
+        0.71,
+        0.67,
+        0.54
+      ],
+      "metal": 0,
+      "rough": 0.5
+    },
+    "glass": {
+      "color": [
+        0.96,
+        0.99,
+        1
+      ],
+      "metal": 0,
+      "rough": 0,
+      "ior": 1.515
+    },
+    "vermilion": {
+      "color": [
+        0.69,
+        0.044,
+        0.016
+      ],
+      "metal": 0,
+      "rough": 0.29
+    },
+    "coffee": {
+      "color": [
+        0.072,
+        0.016,
+        0.004
+      ],
+      "metal": 0,
+      "rough": 0.09
+    },
+    "crema": {
+      "color": [
+        0.635,
+        0.273,
+        0.066
+      ],
+      "metal": 0,
+      "rough": 0.35
+    },
+    "ink": {
+      "color": [
+        0.022,
+        0.015,
+        0.011
+      ],
+      "metal": 0,
+      "rough": 0.47
+    },
+    "obsidian": {
+      "color": [
+        0.008,
+        0.006,
+        0.004
+      ],
+      "metal": 0.15,
+      "rough": 0.51
+    },
+    "extract": {
+      "color": [
+        0.18,
+        0.042,
+        0.006
+      ],
+      "rough": 0.09,
+      "metal": 0
+    },
+    "bubble": {
+      "color": [
+        0.26,
+        0.08,
+        0.012
+      ],
+      "rough": 0.12,
+      "metal": 0
+    },
+    "water": {
+      "color": [
+        0.98,
+        0.99,
+        1
+      ],
+      "rough": 0,
+      "metal": 0,
+      "ior": 1.333
+    }
+  },
+  "parts": {
+    "frame": {
+      "pos": [
+        0,
+        0,
+        0
+      ]
+    },
+    "pad0": {
+      "parent": "frame",
+      "shape": "cylinder",
+      "material": "rubber",
+      "pos": [
+        -61,
+        3,
+        -105
+      ],
+      "radius": 13,
+      "height": 6,
+      "bevel": 1,
+      "sides": 24,
+      "repeat": {
+        "count": 2,
+        "step": [
+          122,
+          0,
+          0
+        ]
+      }
+    },
+    "pad1": {
+      "parent": "frame",
+      "shape": "cylinder",
+      "material": "rubber",
+      "pos": [
+        -61,
+        3,
+        105
+      ],
+      "radius": 13,
+      "height": 6,
+      "bevel": 1,
+      "sides": 24,
+      "repeat": {
+        "count": 2,
+        "step": [
+          122,
+          0,
+          0
+        ]
+      }
+    },
+    "skirt": {
+      "parent": "frame",
+      "shape": "box",
+      "material": "chrome",
+      "pos": [
+        0,
+        8,
+        0
+      ],
+      "size": [
+        178,
+        6,
+        280
+      ],
+      "corner": 27,
+      "bevel": 2
+    },
+    "plinth": {
+      "parent": "frame",
+      "shape": "box",
+      "material": "enamel",
+      "pos": [
+        0,
+        16,
+        0
+      ],
+      "size": [
+        176,
+        16,
+        278
+      ],
+      "corner": 26,
+      "bevel": 4
+    },
+    "ledge": {
+      "parent": "frame",
+      "shape": "box",
+      "material": "brass",
+      "pos": [
+        0,
+        23.4,
+        0
+      ],
+      "size": [
+        163,
+        1.8,
+        266
+      ],
+      "corner": 23,
+      "bevel": 0.55
+    },
+    "deck": {
+      "parent": "frame",
+      "shape": "box",
+      "material": "steel",
+      "pos": [
+        0,
+        25,
+        0
+      ],
+      "size": [
+        161,
+        3,
+        264
+      ],
+      "corner": 22,
+      "bevel": 1
+    },
+    "sump": {
+      "parent": "frame",
+      "shape": "box",
+      "material": "rubber",
+      "pos": [
+        0,
+        27,
+        74
+      ],
+      "size": [
+        136,
+        3,
+        96
+      ],
+      "corner": 12,
+      "bevel": 0.7
+    },
+    "trayLip": {
+      "parent": "frame",
+      "shape": "box",
+      "material": "chrome",
+      "pos": [
+        0,
+        29,
+        74
+      ],
+      "size": [
+        134,
+        4,
+        94
+      ],
+      "corner": 12,
+      "bevel": 1.5
+    },
+    "drain": {
+      "parent": "frame",
+      "shape": "box",
+      "material": "obsidian",
+      "pos": [
+        0,
+        31.1,
+        74
+      ],
+      "size": [
+        122,
+        0.6,
+        72
+      ],
+      "corner": 5,
+      "bevel": 0.2
+    },
+    "tray": {
+      "parent": "frame",
+      "shape": "plate",
+      "material": "brush",
+      "pos": [
+        0,
+        32.5,
+        74
+      ],
+      "columns": 13,
+      "rows": 7,
+      "pitch": 9,
+      "height": 1.8,
+      "radius": 2.72,
+      "sides": 32
+    },
+    "trayScrew0": {
+      "parent": "frame",
+      "shape": "cylinder",
+      "material": "steel",
+      "pos": [
+        -62,
+        31.45,
+        40
+      ],
+      "radius": 2.6,
+      "height": 1.5,
+      "bevel": 0.5,
+      "sides": 12,
+      "repeat": {
+        "count": 2,
+        "step": [
+          124,
+          0,
+          0
+        ]
+      }
+    },
+    "trayScrew1": {
+      "parent": "frame",
+      "shape": "cylinder",
+      "material": "steel",
+      "pos": [
+        -62,
+        31.45,
+        108
+      ],
+      "radius": 2.6,
+      "height": 1.5,
+      "bevel": 0.5,
+      "sides": 12,
+      "repeat": {
+        "count": 2,
+        "step": [
+          124,
+          0,
+          0
+        ]
+      }
+    },
+    "switchPlate": {
+      "parent": "frame",
+      "shape": "box",
+      "material": "obsidian",
+      "pos": [
+        -67,
+        28,
+        -17
+      ],
+      "size": [
+        17,
+        5,
+        32
+      ],
+      "corner": 4,
+      "bevel": 1.3
+    },
+    "rocker": {
+      "parent": "frame",
+      "shape": "box",
+      "material": "vermilion",
+      "pos": [
+        -67,
+        31,
+        -17
+      ],
+      "rot": [
+        -9,
+        0,
+        0
+      ],
+      "size": [
+        12,
+        5,
+        19
+      ],
+      "corner": 2,
+      "bevel": 0.8
+    },
+    "status": {
+      "parent": "frame",
+      "shape": "cylinder",
+      "material": "brass",
+      "pos": [
+        -67,
+        30.7,
+        -5
+      ],
+      "radius": 1.4,
+      "height": 0.7,
+      "bevel": 0.1,
+      "sides": 16
+    },
+    "tower": {
+      "pos": [
+        -6,
+        0,
+        -59
+      ]
+    },
+    "foot": {
+      "parent": "tower",
+      "shape": "cylinder",
+      "material": "obsidian",
+      "pos": [
+        0,
+        31,
+        0
+      ],
+      "radius": 60,
+      "height": 9,
+      "bevel": 2,
+      "sides": 128
+    },
+    "socket": {
+      "parent": "tower",
+      "shape": "lathe",
+      "material": "chrome",
+      "pos": [
+        0,
+        36,
+        0
+      ],
+      "profile": [
+        [
+          60,
+          -2
+        ],
+        [
+          60,
+          1
+        ],
+        [
+          59,
+          3
+        ],
+        [
+          55,
+          5
+        ],
+        [
+          54,
+          8
+        ],
+        [
+          53,
+          14
+        ]
+      ],
+      "sides": 128
+    },
+    "footTrim": {
+      "parent": "tower",
+      "shape": "cylinder",
+      "material": "brass",
+      "pos": [
+        0,
+        44,
+        0
+      ],
+      "radius": 55,
+      "height": 2,
+      "bevel": 0.45,
+      "sides": 128
+    },
+    "boiler": {
+      "parent": "tower",
+      "shape": "cylinder",
+      "material": "chrome",
+      "pos": [
+        0,
+        149,
+        0
+      ],
+      "radius": 53,
+      "height": 205,
+      "bevel": 2,
+      "sides": 208
+    },
+    "lowerBead": {
+      "parent": "tower",
+      "shape": "torus",
+      "material": "steel",
+      "pos": [
+        0,
+        51,
+        0
+      ],
+      "radius": 53,
+      "tube": 1.35,
+      "sides": 128,
+      "steps": 10
+    },
+    "seal": {
+      "parent": "tower",
+      "shape": "torus",
+      "material": "rubber",
+      "pos": [
+        0,
+        249,
+        0
+      ],
+      "radius": 53,
+      "tube": 1.8,
+      "sides": 128,
+      "steps": 10
+    },
+    "lidRim": {
+      "parent": "tower",
+      "shape": "cylinder",
+      "material": "chrome",
+      "pos": [
+        0,
+        254,
+        0
+      ],
+      "radius": 57,
+      "height": 7,
+      "bevel": 1.8,
+      "sides": 128
+    },
+    "lip": {
+      "parent": "tower",
+      "shape": "torus",
+      "material": "brass",
+      "pos": [
+        0,
+        257.7,
+        0
+      ],
+      "radius": 55.3,
+      "tube": 1.1,
+      "sides": 128,
+      "steps": 10
+    },
+    "dome": {
+      "parent": "tower",
+      "shape": "lathe",
+      "material": "chrome",
+      "pos": [
+        0,
+        257,
+        0
+      ],
+      "profile": [
+        [
+          55,
+          0
+        ],
+        [
+          54,
+          2
+        ],
+        [
+          51,
+          5
+        ],
+        [
+          46,
+          8
+        ],
+        [
+          38,
+          11
+        ],
+        [
+          30,
+          13
+        ],
+        [
+          20,
+          14
+        ],
+        [
+          13,
+          15
+        ]
+      ],
+      "sides": 96,
+      "smooth": true
+    },
+    "thread": {
+      "parent": "tower",
+      "shape": "cylinder",
+      "material": "brass",
+      "pos": [
+        0,
+        274,
+        0
+      ],
+      "radius": 15,
+      "height": 6,
+      "bevel": 1,
+      "sides": 48
+    },
+    "fillerSeal": {
+      "parent": "tower",
+      "shape": "cylinder",
+      "material": "rubber",
+      "pos": [
+        0,
+        278,
+        0
+      ],
+      "radius": 16,
+      "height": 3,
+      "bevel": 0.5,
+      "sides": 48
+    },
+    "cap": {
+      "parent": "tower",
+      "shape": "lathe",
+      "material": "obsidian",
+      "pos": [
+        0,
+        280,
+        0
+      ],
+      "profile": [
+        [
+          15,
+          -1
+        ],
+        [
+          16,
+          1
+        ],
+        [
+          14,
+          5
+        ],
+        [
+          15,
+          8
+        ],
+        [
+          23,
+          13
+        ],
+        [
+          24,
+          16
+        ],
+        [
+          24,
+          19
+        ],
+        [
+          22,
+          21
+        ],
+        [
+          17,
+          22
+        ],
+        [
+          9,
+          22.7
+        ]
+      ],
+      "sides": 64,
+      "smooth": true
+    },
+    "capTrim": {
+      "parent": "tower",
+      "shape": "torus",
+      "material": "brass",
+      "pos": [
+        0,
+        294,
+        0
+      ],
+      "radius": 23,
+      "tube": 0.85,
+      "sides": 48,
+      "steps": 10
+    },
+    "capMedallion": {
+      "parent": "tower",
+      "shape": "cylinder",
+      "material": "brass",
+      "pos": [
+        0,
+        302.8,
+        0
+      ],
+      "radius": 9,
+      "height": 0.8,
+      "bevel": 0.3,
+      "sides": 48
+    },
+    "levelJoint0": {
+      "parent": "tower",
+      "shape": "cylinder",
+      "material": "brass",
+      "pos": [
+        -55,
+        78,
+        12
+      ],
+      "rot": [
+        0,
+        0,
+        -90
+      ],
+      "radius": 7.6,
+      "height": 27,
+      "bevel": 1,
+      "sides": 24
+    },
+    "levelNut0": {
+      "parent": "tower",
+      "shape": "cylinder",
+      "material": "steel",
+      "pos": [
+        -66,
+        78,
+        12
+      ],
+      "radius": 8.7,
+      "height": 12,
+      "bevel": 1,
+      "sides": 6
+    },
+    "levelCollar0": {
+      "parent": "tower",
+      "shape": "cylinder",
+      "material": "brass",
+      "pos": [
+        -66,
+        87,
+        12
+      ],
+      "radius": 7,
+      "height": 9,
+      "bevel": 1,
+      "sides": 24
+    },
+    "levelJoint1": {
+      "parent": "tower",
+      "shape": "cylinder",
+      "material": "brass",
+      "pos": [
+        -55,
+        210,
+        12
+      ],
+      "rot": [
+        0,
+        0,
+        -90
+      ],
+      "radius": 7.6,
+      "height": 27,
+      "bevel": 1,
+      "sides": 24
+    },
+    "levelNut1": {
+      "parent": "tower",
+      "shape": "cylinder",
+      "material": "steel",
+      "pos": [
+        -66,
+        210,
+        12
+      ],
+      "radius": 8.7,
+      "height": 12,
+      "bevel": 1,
+      "sides": 6
+    },
+    "levelCollar1": {
+      "parent": "tower",
+      "shape": "cylinder",
+      "material": "brass",
+      "pos": [
+        -66,
+        201,
+        12
+      ],
+      "radius": 7,
+      "height": 9,
+      "bevel": 1,
+      "sides": 24
+    },
+    "levelGlass": {
+      "parent": "tower",
+      "shape": "cylinder",
+      "material": "glass",
+      "pos": [
+        -66,
+        144,
+        12
+      ],
+      "radius": 5,
+      "height": 107,
+      "bevel": 0,
+      "sides": 28
+    },
+    "levelRod": {
+      "parent": "tower",
+      "shape": "cylinder",
+      "material": "steel",
+      "pos": [
+        -66,
+        144,
+        5
+      ],
+      "radius": 2,
+      "height": 136,
+      "bevel": 0.2,
+      "sides": 12
+    },
+    "levelWater": {
+      "parent": "tower",
+      "shape": "cylinder",
+      "material": "enamel",
+      "pos": [
+        -66,
+        127,
+        12
+      ],
+      "radius": 3,
+      "height": 72,
+      "bevel": 0.1,
+      "sides": 20
+    },
+    "gaugeMount": {
+      "parent": "tower",
+      "shape": "cylinder",
+      "material": "brass",
+      "pos": [
+        0,
+        212,
+        59
+      ],
+      "rot": [
+        90,
+        0,
+        0
+      ],
+      "radius": 13,
+      "height": 20,
+      "bevel": 1,
+      "sides": 48
+    },
+    "gaugeShell": {
+      "parent": "tower",
+      "shape": "cylinder",
+      "material": "chrome",
+      "pos": [
+        0,
+        212,
+        74
+      ],
+      "rot": [
+        90,
+        0,
+        0
+      ],
+      "radius": 26,
+      "height": 18,
+      "bevel": 2,
+      "sides": 128
+    },
+    "gauge": {
+      "pos": [
+        -6,
+        212,
+        24
+      ]
+    },
+    "dial": {
+      "parent": "gauge",
+      "shape": "cylinder",
+      "material": "ivory",
+      "pos": [
+        0,
+        0,
+        0.32
+      ],
+      "rot": [
+        90,
+        0,
+        0
+      ],
+      "radius": 22,
+      "height": 1,
+      "bevel": 0.2,
+      "sides": 72
+    },
+    "bezel": {
+      "parent": "gauge",
+      "shape": "torus",
+      "material": "brass",
+      "pos": [
+        0,
+        0,
+        2
+      ],
+      "rot": [
+        90,
+        0,
+        0
+      ],
+      "radius": 23.9,
+      "tube": 2.8,
+      "sides": 128,
+      "steps": 10
+    },
+    "dialRim": {
+      "parent": "gauge",
+      "shape": "torus",
+      "material": "bronze",
+      "pos": [
+        0,
+        0,
+        1
+      ],
+      "rot": [
+        90,
+        0,
+        0
+      ],
+      "radius": 20.5,
+      "tube": 0.5,
+      "sides": 48,
+      "steps": 10
+    },
+    "tick00": {
+      "parent": "gauge",
+      "shape": "box",
+      "material": "vermilion",
+      "pos": [
+        12.4451,
+        -12.4451,
+        1.05
+      ],
+      "rot": [
+        0,
+        0,
+        -135
+      ],
+      "size": [
+        0.89,
+        4.2,
+        0.22
+      ],
+      "corner": 0,
+      "bevel": 0
+    },
+    "tick01": {
+      "parent": "gauge",
+      "shape": "box",
+      "material": "vermilion",
+      "pos": [
+        14.4549,
+        -11.7054,
+        1.05
+      ],
+      "rot": [
+        0,
+        0,
+        -129
+      ],
+      "size": [
+        0.43,
+        2.2,
+        0.22
+      ],
+      "corner": 0,
+      "bevel": 0
+    },
+    "tick02": {
+      "parent": "gauge",
+      "shape": "box",
+      "material": "vermilion",
+      "pos": [
+        15.5993,
+        -10.1303,
+        1.05
+      ],
+      "rot": [
+        0,
+        0,
+        -123
+      ],
+      "size": [
+        0.43,
+        2.2,
+        0.22
+      ],
+      "corner": 0,
+      "bevel": 0
+    },
+    "tick03": {
+      "parent": "gauge",
+      "shape": "box",
+      "material": "vermilion",
+      "pos": [
+        16.5727,
+        -8.4442,
+        1.05
+      ],
+      "rot": [
+        0,
+        0,
+        -117
+      ],
+      "size": [
+        0.43,
+        2.2,
+        0.22
+      ],
+      "corner": 0,
+      "bevel": 0
+    },
+    "tick04": {
+      "parent": "gauge",
+      "shape": "box",
+      "material": "vermilion",
+      "pos": [
+        17.3646,
+        -6.6656,
+        1.05
+      ],
+      "rot": [
+        0,
+        0,
+        -111
+      ],
+      "size": [
+        0.43,
+        2.2,
+        0.22
+      ],
+      "corner": 0,
+      "bevel": 0
+    },
+    "tick05": {
+      "parent": "gauge",
+      "shape": "box",
+      "material": "vermilion",
+      "pos": [
+        17.0003,
+        -4.5552,
+        1.05
+      ],
+      "rot": [
+        0,
+        0,
+        -105
+      ],
+      "size": [
+        0.89,
+        4.2,
+        0.22
+      ],
+      "corner": 0,
+      "bevel": 0
+    },
+    "tick06": {
+      "parent": "gauge",
+      "shape": "box",
+      "material": "vermilion",
+      "pos": [
+        18.371,
+        -2.9097,
+        1.05
+      ],
+      "rot": [
+        0,
+        0,
+        -99
+      ],
+      "size": [
+        0.43,
+        2.2,
+        0.22
+      ],
+      "corner": 0,
+      "bevel": 0
+    },
+    "tick07": {
+      "parent": "gauge",
+      "shape": "box",
+      "material": "vermilion",
+      "pos": [
+        18.5745,
+        -0.9734,
+        1.05
+      ],
+      "rot": [
+        0,
+        0,
+        -93
+      ],
+      "size": [
+        0.43,
+        2.2,
+        0.22
+      ],
+      "corner": 0,
+      "bevel": 0
+    },
+    "tick08": {
+      "parent": "gauge",
+      "shape": "box",
+      "material": "vermilion",
+      "pos": [
+        18.5745,
+        0.9734,
+        1.05
+      ],
+      "rot": [
+        0,
+        0,
+        -87
+      ],
+      "size": [
+        0.43,
+        2.2,
+        0.22
+      ],
+      "corner": 0,
+      "bevel": 0
+    },
+    "tick09": {
+      "parent": "gauge",
+      "shape": "box",
+      "material": "ink",
+      "pos": [
+        18.371,
+        2.9097,
+        1.05
+      ],
+      "rot": [
+        0,
+        0,
+        -81
+      ],
+      "size": [
+        0.43,
+        2.2,
+        0.22
+      ],
+      "corner": 0,
+      "bevel": 0
+    },
+    "tick10": {
+      "parent": "gauge",
+      "shape": "box",
+      "material": "ink",
+      "pos": [
+        17.0003,
+        4.5552,
+        1.05
+      ],
+      "rot": [
+        0,
+        0,
+        -75
+      ],
+      "size": [
+        0.89,
+        4.2,
+        0.22
+      ],
+      "corner": 0,
+      "bevel": 0
+    },
+    "tick11": {
+      "parent": "gauge",
+      "shape": "box",
+      "material": "ink",
+      "pos": [
+        17.3646,
+        6.6656,
+        1.05
+      ],
+      "rot": [
+        0,
+        0,
+        -69
+      ],
+      "size": [
+        0.43,
+        2.2,
+        0.22
+      ],
+      "corner": 0,
+      "bevel": 0
+    },
+    "tick12": {
+      "parent": "gauge",
+      "shape": "box",
+      "material": "ink",
+      "pos": [
+        16.5727,
+        8.4442,
+        1.05
+      ],
+      "rot": [
+        0,
+        0,
+        -63
+      ],
+      "size": [
+        0.43,
+        2.2,
+        0.22
+      ],
+      "corner": 0,
+      "bevel": 0
+    },
+    "tick13": {
+      "parent": "gauge",
+      "shape": "box",
+      "material": "ink",
+      "pos": [
+        15.5993,
+        10.1303,
+        1.05
+      ],
+      "rot": [
+        0,
+        0,
+        -57
+      ],
+      "size": [
+        0.43,
+        2.2,
+        0.22
+      ],
+      "corner": 0,
+      "bevel": 0
+    },
+    "tick14": {
+      "parent": "gauge",
+      "shape": "box",
+      "material": "ink",
+      "pos": [
+        14.4549,
+        11.7054,
+        1.05
+      ],
+      "rot": [
+        0,
+        0,
+        -51
+      ],
+      "size": [
+        0.43,
+        2.2,
+        0.22
+      ],
+      "corner": 0,
+      "bevel": 0
+    },
+    "tick15": {
+      "parent": "gauge",
+      "shape": "box",
+      "material": "ink",
+      "pos": [
+        12.4451,
+        12.4451,
+        1.05
+      ],
+      "rot": [
+        0,
+        0,
+        -45
+      ],
+      "size": [
+        0.89,
+        4.2,
+        0.22
+      ],
+      "corner": 0,
+      "bevel": 0
+    },
+    "tick16": {
+      "parent": "gauge",
+      "shape": "box",
+      "material": "ink",
+      "pos": [
+        11.7054,
+        14.4549,
+        1.05
+      ],
+      "rot": [
+        0,
+        0,
+        -39
+      ],
+      "size": [
+        0.43,
+        2.2,
+        0.22
+      ],
+      "corner": 0,
+      "bevel": 0
+    },
+    "tick17": {
+      "parent": "gauge",
+      "shape": "box",
+      "material": "ink",
+      "pos": [
+        10.1303,
+        15.5993,
+        1.05
+      ],
+      "rot": [
+        0,
+        0,
+        -33
+      ],
+      "size": [
+        0.43,
+        2.2,
+        0.22
+      ],
+      "corner": 0,
+      "bevel": 0
+    },
+    "tick18": {
+      "parent": "gauge",
+      "shape": "box",
+      "material": "ink",
+      "pos": [
+        8.4442,
+        16.5727,
+        1.05
+      ],
+      "rot": [
+        0,
+        0,
+        -27
+      ],
+      "size": [
+        0.43,
+        2.2,
+        0.22
+      ],
+      "corner": 0,
+      "bevel": 0
+    },
+    "tick19": {
+      "parent": "gauge",
+      "shape": "box",
+      "material": "ink",
+      "pos": [
+        6.6656,
+        17.3646,
+        1.05
+      ],
+      "rot": [
+        0,
+        0,
+        -21
+      ],
+      "size": [
+        0.43,
+        2.2,
+        0.22
+      ],
+      "corner": 0,
+      "bevel": 0
+    },
+    "tick20": {
+      "parent": "gauge",
+      "shape": "box",
+      "material": "ink",
+      "pos": [
+        4.5552,
+        17.0003,
+        1.05
+      ],
+      "rot": [
+        0,
+        0,
+        -15
+      ],
+      "size": [
+        0.89,
+        4.2,
+        0.22
+      ],
+      "corner": 0,
+      "bevel": 0
+    },
+    "tick21": {
+      "parent": "gauge",
+      "shape": "box",
+      "material": "ink",
+      "pos": [
+        2.9097,
+        18.371,
+        1.05
+      ],
+      "rot": [
+        0,
+        0,
+        -9
+      ],
+      "size": [
+        0.43,
+        2.2,
+        0.22
+      ],
+      "corner": 0,
+      "bevel": 0
+    },
+    "tick22": {
+      "parent": "gauge",
+      "shape": "box",
+      "material": "ink",
+      "pos": [
+        0.9734,
+        18.5745,
+        1.05
+      ],
+      "rot": [
+        0,
+        0,
+        -3
+      ],
+      "size": [
+        0.43,
+        2.2,
+        0.22
+      ],
+      "corner": 0,
+      "bevel": 0
+    },
+    "tick23": {
+      "parent": "gauge",
+      "shape": "box",
+      "material": "ink",
+      "pos": [
+        -0.9734,
+        18.5745,
+        1.05
+      ],
+      "rot": [
+        0,
+        0,
+        3
+      ],
+      "size": [
+        0.43,
+        2.2,
+        0.22
+      ],
+      "corner": 0,
+      "bevel": 0
+    },
+    "tick24": {
+      "parent": "gauge",
+      "shape": "box",
+      "material": "ink",
+      "pos": [
+        -2.9097,
+        18.371,
+        1.05
+      ],
+      "rot": [
+        0,
+        0,
+        9
+      ],
+      "size": [
+        0.43,
+        2.2,
+        0.22
+      ],
+      "corner": 0,
+      "bevel": 0
+    },
+    "tick25": {
+      "parent": "gauge",
+      "shape": "box",
+      "material": "ink",
+      "pos": [
+        -4.5552,
+        17.0003,
+        1.05
+      ],
+      "rot": [
+        0,
+        0,
+        15
+      ],
+      "size": [
+        0.89,
+        4.2,
+        0.22
+      ],
+      "corner": 0,
+      "bevel": 0
+    },
+    "tick26": {
+      "parent": "gauge",
+      "shape": "box",
+      "material": "ink",
+      "pos": [
+        -6.6656,
+        17.3646,
+        1.05
+      ],
+      "rot": [
+        0,
+        0,
+        21
+      ],
+      "size": [
+        0.43,
+        2.2,
+        0.22
+      ],
+      "corner": 0,
+      "bevel": 0
+    },
+    "tick27": {
+      "parent": "gauge",
+      "shape": "box",
+      "material": "ink",
+      "pos": [
+        -8.4442,
+        16.5727,
+        1.05
+      ],
+      "rot": [
+        0,
+        0,
+        27
+      ],
+      "size": [
+        0.43,
+        2.2,
+        0.22
+      ],
+      "corner": 0,
+      "bevel": 0
+    },
+    "tick28": {
+      "parent": "gauge",
+      "shape": "box",
+      "material": "ink",
+      "pos": [
+        -10.1303,
+        15.5993,
+        1.05
+      ],
+      "rot": [
+        0,
+        0,
+        33
+      ],
+      "size": [
+        0.43,
+        2.2,
+        0.22
+      ],
+      "corner": 0,
+      "bevel": 0
+    },
+    "tick29": {
+      "parent": "gauge",
+      "shape": "box",
+      "material": "ink",
+      "pos": [
+        -11.7054,
+        14.4549,
+        1.05
+      ],
+      "rot": [
+        0,
+        0,
+        39
+      ],
+      "size": [
+        0.43,
+        2.2,
+        0.22
+      ],
+      "corner": 0,
+      "bevel": 0
+    },
+    "tick30": {
+      "parent": "gauge",
+      "shape": "box",
+      "material": "ink",
+      "pos": [
+        -12.4451,
+        12.4451,
+        1.05
+      ],
+      "rot": [
+        0,
+        0,
+        45
+      ],
+      "size": [
+        0.89,
+        4.2,
+        0.22
+      ],
+      "corner": 0,
+      "bevel": 0
+    },
+    "tick31": {
+      "parent": "gauge",
+      "shape": "box",
+      "material": "ink",
+      "pos": [
+        -14.4549,
+        11.7054,
+        1.05
+      ],
+      "rot": [
+        0,
+        0,
+        51
+      ],
+      "size": [
+        0.43,
+        2.2,
+        0.22
+      ],
+      "corner": 0,
+      "bevel": 0
+    },
+    "tick32": {
+      "parent": "gauge",
+      "shape": "box",
+      "material": "ink",
+      "pos": [
+        -15.5993,
+        10.1303,
+        1.05
+      ],
+      "rot": [
+        0,
+        0,
+        57
+      ],
+      "size": [
+        0.43,
+        2.2,
+        0.22
+      ],
+      "corner": 0,
+      "bevel": 0
+    },
+    "tick33": {
+      "parent": "gauge",
+      "shape": "box",
+      "material": "ink",
+      "pos": [
+        -16.5727,
+        8.4442,
+        1.05
+      ],
+      "rot": [
+        0,
+        0,
+        63
+      ],
+      "size": [
+        0.43,
+        2.2,
+        0.22
+      ],
+      "corner": 0,
+      "bevel": 0
+    },
+    "tick34": {
+      "parent": "gauge",
+      "shape": "box",
+      "material": "ink",
+      "pos": [
+        -17.3646,
+        6.6656,
+        1.05
+      ],
+      "rot": [
+        0,
+        0,
+        69
+      ],
+      "size": [
+        0.43,
+        2.2,
+        0.22
+      ],
+      "corner": 0,
+      "bevel": 0
+    },
+    "tick35": {
+      "parent": "gauge",
+      "shape": "box",
+      "material": "ink",
+      "pos": [
+        -17.0003,
+        4.5552,
+        1.05
+      ],
+      "rot": [
+        0,
+        0,
+        75
+      ],
+      "size": [
+        0.89,
+        4.2,
+        0.22
+      ],
+      "corner": 0,
+      "bevel": 0
+    },
+    "tick36": {
+      "parent": "gauge",
+      "shape": "box",
+      "material": "ink",
+      "pos": [
+        -18.371,
+        2.9097,
+        1.05
+      ],
+      "rot": [
+        0,
+        0,
+        81
+      ],
+      "size": [
+        0.43,
+        2.2,
+        0.22
+      ],
+      "corner": 0,
+      "bevel": 0
+    },
+    "tick37": {
+      "parent": "gauge",
+      "shape": "box",
+      "material": "ink",
+      "pos": [
+        -18.5745,
+        0.9734,
+        1.05
+      ],
+      "rot": [
+        0,
+        0,
+        87
+      ],
+      "size": [
+        0.43,
+        2.2,
+        0.22
+      ],
+      "corner": 0,
+      "bevel": 0
+    },
+    "tick38": {
+      "parent": "gauge",
+      "shape": "box",
+      "material": "ink",
+      "pos": [
+        -18.5745,
+        -0.9734,
+        1.05
+      ],
+      "rot": [
+        0,
+        0,
+        93
+      ],
+      "size": [
+        0.43,
+        2.2,
+        0.22
+      ],
+      "corner": 0,
+      "bevel": 0
+    },
+    "tick39": {
+      "parent": "gauge",
+      "shape": "box",
+      "material": "ink",
+      "pos": [
+        -18.371,
+        -2.9097,
+        1.05
+      ],
+      "rot": [
+        0,
+        0,
+        99
+      ],
+      "size": [
+        0.43,
+        2.2,
+        0.22
+      ],
+      "corner": 0,
+      "bevel": 0
+    },
+    "tick40": {
+      "parent": "gauge",
+      "shape": "box",
+      "material": "ink",
+      "pos": [
+        -17.0003,
+        -4.5552,
+        1.05
+      ],
+      "rot": [
+        0,
+        0,
+        105
+      ],
+      "size": [
+        0.89,
+        4.2,
+        0.22
+      ],
+      "corner": 0,
+      "bevel": 0
+    },
+    "tick41": {
+      "parent": "gauge",
+      "shape": "box",
+      "material": "ink",
+      "pos": [
+        -17.3646,
+        -6.6656,
+        1.05
+      ],
+      "rot": [
+        0,
+        0,
+        111
+      ],
+      "size": [
+        0.43,
+        2.2,
+        0.22
+      ],
+      "corner": 0,
+      "bevel": 0
+    },
+    "tick42": {
+      "parent": "gauge",
+      "shape": "box",
+      "material": "ink",
+      "pos": [
+        -16.5727,
+        -8.4442,
+        1.05
+      ],
+      "rot": [
+        0,
+        0,
+        117
+      ],
+      "size": [
+        0.43,
+        2.2,
+        0.22
+      ],
+      "corner": 0,
+      "bevel": 0
+    },
+    "tick43": {
+      "parent": "gauge",
+      "shape": "box",
+      "material": "ink",
+      "pos": [
+        -15.5993,
+        -10.1303,
+        1.05
+      ],
+      "rot": [
+        0,
+        0,
+        123
+      ],
+      "size": [
+        0.43,
+        2.2,
+        0.22
+      ],
+      "corner": 0,
+      "bevel": 0
+    },
+    "tick44": {
+      "parent": "gauge",
+      "shape": "box",
+      "material": "ink",
+      "pos": [
+        -14.4549,
+        -11.7054,
+        1.05
+      ],
+      "rot": [
+        0,
+        0,
+        129
+      ],
+      "size": [
+        0.43,
+        2.2,
+        0.22
+      ],
+      "corner": 0,
+      "bevel": 0
+    },
+    "tick45": {
+      "parent": "gauge",
+      "shape": "box",
+      "material": "ink",
+      "pos": [
+        -12.4451,
+        -12.4451,
+        1.05
+      ],
+      "rot": [
+        0,
+        0,
+        135
+      ],
+      "size": [
+        0.89,
+        4.2,
+        0.22
+      ],
+      "corner": 0,
+      "bevel": 0
+    },
+    "pointer": {
+      "parent": "gauge",
+      "motion": [
+        {
+          "time": 0,
+          "pos": [
+            0,
+            0,
+            1.75
+          ],
+          "rot": [
+            0,
+            0,
+            63
+          ]
+        },
+        {
+          "time": 0.75,
+          "pos": [
+            0,
+            0,
+            1.75
+          ],
+          "rot": [
+            0,
+            0,
+            57
+          ]
+        },
+        {
+          "time": 1.8,
+          "pos": [
+            0,
+            0,
+            1.75
+          ],
+          "rot": [
+            0,
+            0,
+            -42
+          ]
+        },
+        {
+          "time": 2.4,
+          "pos": [
+            0,
+            0,
+            1.75
+          ],
+          "rot": [
+            0,
+            0,
+            -47
+          ]
+        },
+        {
+          "time": 3,
+          "pos": [
+            0,
+            0,
+            1.75
+          ],
+          "rot": [
+            0,
+            0,
+            -36
+          ]
+        },
+        {
+          "time": 4,
+          "pos": [
+            0,
+            0,
+            1.75
+          ],
+          "rot": [
+            0,
+            0,
+            63
+          ]
+        }
+      ]
+    },
+    "needle": {
+      "parent": "pointer",
+      "shape": "box",
+      "material": "ink",
+      "pos": [
+        0,
+        6,
+        0
+      ],
+      "size": [
+        1.5,
+        20.8,
+        0.58
+      ],
+      "corner": 0,
+      "bevel": 0
+    },
+    "tail": {
+      "parent": "pointer",
+      "shape": "cylinder",
+      "material": "ink",
+      "pos": [
+        0,
+        -4,
+        0
+      ],
+      "rot": [
+        90,
+        0,
+        0
+      ],
+      "radius": 1.6,
+      "height": 0.7,
+      "bevel": 0,
+      "sides": 12
+    },
+    "pin": {
+      "parent": "gauge",
+      "shape": "cylinder",
+      "material": "brass",
+      "pos": [
+        0,
+        0,
+        2.3
+      ],
+      "rot": [
+        90,
+        0,
+        0
+      ],
+      "radius": 2.45,
+      "height": 1,
+      "bevel": 0.25,
+      "sides": 24
+    },
+    "crystal": {
+      "parent": "gauge",
+      "shape": "cylinder",
+      "material": "glass",
+      "pos": [
+        0,
+        0,
+        3.54
+      ],
+      "rot": [
+        90,
+        0,
+        0
+      ],
+      "radius": 21.6,
+      "height": 1.15,
+      "bevel": 0.3,
+      "sides": 128
+    },
+    "index": {
+      "parent": "gauge",
+      "shape": "box",
+      "material": "ink",
+      "pos": [
+        0,
+        -10,
+        1.1
+      ],
+      "size": [
+        6,
+        0.75,
+        0.2
+      ],
+      "corner": 0,
+      "bevel": 0
+    },
+    "rule": {
+      "parent": "gauge",
+      "shape": "box",
+      "material": "ink",
+      "pos": [
+        0,
+        -12,
+        1.1
+      ],
+      "size": [
+        3,
+        0.55,
+        0.2
+      ],
+      "corner": 0,
+      "bevel": 0
+    },
+    "group": {
+      "pos": [
+        -6,
+        0,
+        70
+      ]
+    },
+    "flange": {
+      "parent": "group",
+      "shape": "cylinder",
+      "material": "brass",
+      "pos": [
+        0,
+        150,
+        -73
+      ],
+      "rot": [
+        90,
+        0,
+        0
+      ],
+      "radius": 32,
+      "height": 16,
+      "bevel": 1.5,
+      "sides": 128
+    },
+    "flangeShoulder": {
+      "parent": "group",
+      "shape": "cylinder",
+      "material": "chrome",
+      "pos": [
+        0,
+        150,
+        -62
+      ],
+      "rot": [
+        90,
+        0,
+        0
+      ],
+      "radius": 29,
+      "height": 10,
+      "bevel": 1.4,
+      "sides": 128
+    },
+    "feed": {
+      "parent": "group",
+      "shape": "cylinder",
+      "material": "steel",
+      "pos": [
+        0,
+        150,
+        -43
+      ],
+      "rot": [
+        90,
+        0,
+        0
+      ],
+      "radius": 18,
+      "height": 38,
+      "bevel": 2,
+      "sides": 48
+    },
+    "flangeBolts": {
+      "parent": "group",
+      "pos": [
+        0,
+        150,
+        -55
+      ]
+    },
+    "nut": {
+      "parent": "flangeBolts",
+      "shape": "cylinder",
+      "material": "brass",
+      "pos": [
+        0,
+        24,
+        0
+      ],
+      "rot": [
+        90,
+        0,
+        0
+      ],
+      "radius": 3.8,
+      "height": 5,
+      "bevel": 0.5,
+      "sides": 6,
+      "repeat": {
+        "count": 8,
+        "spin": [
+          0,
+          0,
+          45
+        ]
+      }
+    },
+    "head": {
+      "parent": "group",
+      "shape": "cylinder",
+      "material": "chrome",
+      "pos": [
+        0,
+        146,
+        0
+      ],
+      "radius": 32,
+      "height": 59,
+      "bevel": 2,
+      "sides": 156
+    },
+    "headBand": {
+      "parent": "group",
+      "shape": "torus",
+      "material": "brass",
+      "pos": [
+        0,
+        172,
+        0
+      ],
+      "radius": 32,
+      "tube": 1.2,
+      "sides": 128,
+      "steps": 10
+    },
+    "headTop": {
+      "parent": "group",
+      "shape": "lathe",
+      "material": "chrome",
+      "pos": [
+        0,
+        176,
+        0
+      ],
+      "profile": [
+        [
+          33,
+          -3
+        ],
+        [
+          34,
+          0
+        ],
+        [
+          33,
+          2
+        ],
+        [
+          27,
+          4
+        ],
+        [
+          16,
+          5
+        ],
+        [
+          11,
+          5.5
+        ]
+      ],
+      "sides": 128,
+      "smooth": true
+    },
+    "portGasket": {
+      "parent": "group",
+      "shape": "cylinder",
+      "material": "rubber",
+      "pos": [
+        0,
+        116,
+        0
+      ],
+      "radius": 33,
+      "height": 3,
+      "bevel": 0.4,
+      "sides": 128
+    },
+    "basket": {
+      "parent": "group",
+      "shape": "lathe",
+      "material": "steel",
+      "pos": [
+        0,
+        109,
+        0
+      ],
+      "profile": [
+        [
+          18,
+          -8
+        ],
+        [
+          27,
+          -6
+        ],
+        [
+          32,
+          -4
+        ],
+        [
+          34,
+          0
+        ],
+        [
+          34,
+          5
+        ],
+        [
+          33,
+          6
+        ]
+      ],
+      "sides": 128,
+      "smooth": true
+    },
+    "portRim": {
+      "parent": "group",
+      "shape": "torus",
+      "material": "chrome",
+      "pos": [
+        0,
+        111,
+        0
+      ],
+      "radius": 33,
+      "tube": 2.3,
+      "sides": 128,
+      "steps": 10
+    },
+    "valve": {
+      "parent": "group",
+      "shape": "cylinder",
+      "material": "brass",
+      "pos": [
+        0,
+        101,
+        0
+      ],
+      "radius": 9,
+      "height": 6,
+      "bevel": 0.7,
+      "sides": 48
+    },
+    "spout": {
+      "parent": "group",
+      "shape": "cylinder",
+      "material": "chrome",
+      "pos": [
+        0,
+        96,
+        0
+      ],
+      "radius": 5,
+      "height": 8,
+      "bevel": 1,
+      "sides": 48
+    },
+    "nozzle": {
+      "parent": "group",
+      "shape": "cylinder",
+      "material": "bronze",
+      "pos": [
+        0,
+        92,
+        0
+      ],
+      "radius": 3,
+      "height": 1,
+      "bevel": 0.3,
+      "sides": 48
+    },
+    "extract": {
+      "parent": "group",
+      "shape": "lathe",
+      "material": "extract",
+      "pos": [
+        0,
+        67.6,
+        0
+      ],
+      "profile": [
+        [
+          2.05,
+          0
+        ],
+        [
+          1.45,
+          1.4
+        ],
+        [
+          1.09,
+          2.15
+        ],
+        [
+          0.83,
+          3.5
+        ],
+        [
+          0.78,
+          6.3
+        ],
+        [
+          0.88,
+          11
+        ],
+        [
+          0.98,
+          14
+        ],
+        [
+          1.25,
+          18.7
+        ],
+        [
+          1.28,
+          21.5
+        ],
+        [
+          1.65,
+          23.25
+        ],
+        [
+          2.25,
+          24.2
+        ]
+      ],
+      "smooth": true,
+      "sides": 40
+    },
+    "piston": {
+      "parent": "group",
+      "shape": "cylinder",
+      "material": "brass",
+      "pos": [
+        0,
+        187,
+        0
+      ],
+      "radius": 9,
+      "height": 14,
+      "bevel": 1,
+      "sides": 48
+    },
+    "fork0": {
+      "parent": "group",
+      "shape": "box",
+      "material": "chrome",
+      "pos": [
+        -9,
+        190,
+        0
+      ],
+      "size": [
+        6,
+        24,
+        15
+      ],
+      "corner": 2,
+      "bevel": 0.8
+    },
+    "fork1": {
+      "parent": "group",
+      "shape": "box",
+      "material": "chrome",
+      "pos": [
+        9,
+        190,
+        0
+      ],
+      "size": [
+        6,
+        24,
+        15
+      ],
+      "corner": 2,
+      "bevel": 0.8
+    },
+    "axle": {
+      "parent": "group",
+      "shape": "cylinder",
+      "material": "brass",
+      "pos": [
+        0,
+        199,
+        0
+      ],
+      "rot": [
+        0,
+        0,
+        -90
+      ],
+      "radius": 6,
+      "height": 31,
+      "bevel": 1,
+      "sides": 32
+    },
+    "axleNut": {
+      "parent": "group",
+      "shape": "cylinder",
+      "material": "steel",
+      "pos": [
+        16,
+        199,
+        0
+      ],
+      "rot": [
+        0,
+        0,
+        -90
+      ],
+      "radius": 5,
+      "height": 4,
+      "bevel": 0.6,
+      "sides": 6
+    },
+    "socketHandle": {
+      "parent": "group",
+      "shape": "cylinder",
+      "material": "brass",
+      "pos": [
+        34,
+        110,
+        0
+      ],
+      "rot": [
+        0,
+        0,
+        -90
+      ],
+      "radius": 8,
+      "height": 17,
+      "bevel": 1,
+      "sides": 48
+    },
+    "holder": {
+      "parent": "group",
+      "pos": [
+        42,
+        110,
+        0
+      ],
+      "rot": [
+        0,
+        -4,
+        -4
+      ]
+    },
+    "tang": {
+      "parent": "holder",
+      "shape": "cylinder",
+      "material": "chrome",
+      "pos": [
+        8,
+        0,
+        0
+      ],
+      "rot": [
+        0,
+        0,
+        -90
+      ],
+      "radius": 6,
+      "height": 20,
+      "bevel": 0.5,
+      "sides": 48
+    },
+    "gripRing": {
+      "parent": "holder",
+      "shape": "cylinder",
+      "material": "brass",
+      "pos": [
+        17,
+        0,
+        0
+      ],
+      "rot": [
+        0,
+        0,
+        -90
+      ],
+      "radius": 9,
+      "height": 6,
+      "bevel": 0.7,
+      "sides": 48
+    },
+    "portafilter": {
+      "parent": "holder",
+      "shape": "lathe",
+      "material": "walnut",
+      "pos": [
+        20,
+        0,
+        0
+      ],
+      "rot": [
+        0,
+        0,
+        -90
+      ],
+      "profile": [
+        [
+          8,
+          0
+        ],
+        [
+          9,
+          2
+        ],
+        [
+          9,
+          12
+        ],
+        [
+          10,
+          37
+        ],
+        [
+          12,
+          61
+        ],
+        [
+          12.5,
+          68
+        ],
+        [
+          11,
+          72
+        ],
+        [
+          7,
+          73
+        ]
+      ],
+      "sides": 64,
+      "smooth": true
+    },
+    "gripEnd": {
+      "parent": "holder",
+      "shape": "cylinder",
+      "material": "brass",
+      "pos": [
+        93,
+        0,
+        0
+      ],
+      "rot": [
+        0,
+        0,
+        -90
+      ],
+      "radius": 8,
+      "height": 2,
+      "bevel": 0.5,
+      "sides": 48
+    },
+    "lever": {
+      "parent": "group",
+      "motion": [
+        {
+          "time": 0,
+          "pos": [
+            0,
+            199,
+            0
+          ],
+          "rot": [
+            37,
+            0,
+            0
+          ]
+        },
+        {
+          "time": 0.6,
+          "pos": [
+            0,
+            199,
+            0
+          ],
+          "rot": [
+            41,
+            0,
+            0
+          ]
+        },
+        {
+          "time": 2.5,
+          "pos": [
+            0,
+            199,
+            0
+          ],
+          "rot": [
+            77,
+            0,
+            0
+          ]
+        },
+        {
+          "time": 3,
+          "pos": [
+            0,
+            199,
+            0
+          ],
+          "rot": [
+            77,
+            0,
+            0
+          ]
+        },
+        {
+          "time": 4,
+          "pos": [
+            0,
+            199,
+            0
+          ],
+          "rot": [
+            37,
+            0,
+            0
+          ]
+        }
+      ]
+    },
+    "clevis": {
+      "parent": "lever",
+      "shape": "cylinder",
+      "material": "steel",
+      "pos": [
+        0,
+        5,
+        0
+      ],
+      "radius": 6.7,
+      "height": 16,
+      "bevel": 1,
+      "sides": 48
+    },
+    "rod": {
+      "parent": "lever",
+      "shape": "cylinder",
+      "material": "chrome",
+      "pos": [
+        0,
+        47,
+        0
+      ],
+      "radius": 4.4,
+      "height": 77,
+      "bevel": 0.7,
+      "sides": 48
+    },
+    "ferrule": {
+      "parent": "lever",
+      "shape": "cylinder",
+      "material": "brass",
+      "pos": [
+        0,
+        84,
+        0
+      ],
+      "radius": 8.5,
+      "height": 9,
+      "bevel": 1.25,
+      "sides": 48
+    },
+    "handle": {
+      "parent": "lever",
+      "shape": "lathe",
+      "material": "walnut",
+      "pos": [
+        0,
+        87,
+        0
+      ],
+      "profile": [
+        [
+          8,
+          0
+        ],
+        [
+          9,
+          2
+        ],
+        [
+          9,
+          10
+        ],
+        [
+          10,
+          26
+        ],
+        [
+          12.5,
+          49
+        ],
+        [
+          13,
+          56
+        ],
+        [
+          12,
+          60
+        ],
+        [
+          8,
+          62
+        ]
+      ],
+      "sides": 64,
+      "smooth": true
+    },
+    "button": {
+      "parent": "lever",
+      "shape": "cylinder",
+      "material": "brass",
+      "pos": [
+        0,
+        149,
+        0
+      ],
+      "radius": 7,
+      "height": 2,
+      "bevel": 0.65,
+      "sides": 48
+    },
+    "steam": {
+      "pos": [
+        63,
+        195,
+        -57
+      ]
+    },
+    "tap": {
+      "parent": "steam",
+      "shape": "cylinder",
+      "material": "brass",
+      "pos": [
+        -9,
+        0,
+        0
+      ],
+      "rot": [
+        0,
+        0,
+        -90
+      ],
+      "radius": 11,
+      "height": 37,
+      "bevel": 1.8,
+      "sides": 48
+    },
+    "tapNut": {
+      "parent": "steam",
+      "shape": "cylinder",
+      "material": "steel",
+      "pos": [
+        0,
+        0,
+        0
+      ],
+      "rot": [
+        90,
+        0,
+        0
+      ],
+      "radius": 13,
+      "height": 15,
+      "bevel": 1,
+      "sides": 6
+    },
+    "tapCollar": {
+      "parent": "steam",
+      "shape": "cylinder",
+      "material": "brass",
+      "pos": [
+        0,
+        0,
+        12
+      ],
+      "rot": [
+        90,
+        0,
+        0
+      ],
+      "radius": 10,
+      "height": 14,
+      "bevel": 0.75,
+      "sides": 48
+    },
+    "knob": {
+      "parent": "steam",
+      "shape": "lathe",
+      "material": "walnut",
+      "pos": [
+        0,
+        0,
+        17
+      ],
+      "rot": [
+        90,
+        0,
+        0
+      ],
+      "profile": [
+        [
+          9,
+          0
+        ],
+        [
+          10,
+          2
+        ],
+        [
+          11,
+          5
+        ],
+        [
+          15,
+          9
+        ],
+        [
+          16,
+          14
+        ],
+        [
+          16,
+          19
+        ],
+        [
+          14,
+          22
+        ],
+        [
+          10,
+          24
+        ]
+      ],
+      "sides": 64,
+      "smooth": true
+    },
+    "knobCenter": {
+      "parent": "steam",
+      "shape": "cylinder",
+      "material": "brass",
+      "pos": [
+        0,
+        0,
+        41
+      ],
+      "rot": [
+        90,
+        0,
+        0
+      ],
+      "radius": 7,
+      "height": 3,
+      "bevel": 0.65,
+      "sides": 48
+    },
+    "steamNut": {
+      "parent": "steam",
+      "shape": "cylinder",
+      "material": "brass",
+      "pos": [
+        0,
+        -14,
+        0
+      ],
+      "radius": 8,
+      "height": 13,
+      "bevel": 1,
+      "sides": 6
+    },
+    "wand": {
+      "parent": "steam",
+      "shape": "sweep",
+      "material": "chrome",
+      "radius": 4,
+      "path": [
+        [
+          0,
+          -19,
+          0
+        ],
+        [
+          1,
+          -31,
+          1
+        ],
+        [
+          4,
+          -39,
+          4
+        ],
+        [
+          9,
+          -45,
+          10
+        ],
+        [
+          15,
+          -50,
+          22
+        ],
+        [
+          20,
+          -55,
+          37
+        ],
+        [
+          22,
+          -60,
+          49
+        ],
+        [
+          22,
+          -68,
+          58
+        ],
+        [
+          20,
+          -81,
+          65
+        ],
+        [
+          13,
+          -109,
+          78
+        ]
+      ],
+      "sides": 24
+    },
+    "sleeve": {
+      "parent": "steam",
+      "shape": "cylinder",
+      "material": "rubber",
+      "pos": [
+        13,
+        -109,
+        78
+      ],
+      "rot": [
+        -24,
+        0,
+        -13
+      ],
+      "radius": 6,
+      "height": 23,
+      "bevel": 1.2,
+      "sides": 48
+    },
+    "tip": {
+      "parent": "steam",
+      "shape": "cylinder",
+      "material": "brass",
+      "pos": [
+        8,
+        -128,
+        87
+      ],
+      "rot": [
+        -24,
+        0,
+        -13
+      ],
+      "radius": 4.6,
+      "height": 20,
+      "bevel": 1,
+      "sides": 48
+    },
+    "cup": {
+      "pos": [
+        -6,
+        33.4,
+        70
+      ],
+      "rot": [
+        0,
+        -16,
+        0
+      ]
+    },
+    "demitasse": {
+      "parent": "cup",
+      "shape": "lathe",
+      "material": "porcelain",
+      "pos": [
+        0,
+        0,
+        0
+      ],
+      "profile": [
+        [
+          13.8,
+          0
+        ],
+        [
+          16.1,
+          0
+        ],
+        [
+          16.8,
+          0.44
+        ],
+        [
+          17,
+          1.7
+        ],
+        [
+          17,
+          2.65
+        ],
+        [
+          17.5,
+          3.42
+        ],
+        [
+          19.75,
+          5.8
+        ],
+        [
+          22,
+          8.8
+        ],
+        [
+          24.25,
+          13
+        ],
+        [
+          26,
+          17.5
+        ],
+        [
+          27.45,
+          23
+        ],
+        [
+          28.65,
+          30
+        ],
+        [
+          29.5,
+          37.8
+        ],
+        [
+          29.8,
+          41.85
+        ],
+        [
+          29.45,
+          42.65
+        ],
+        [
+          28.92,
+          43.08
+        ],
+        [
+          28.19,
+          43.19
+        ],
+        [
+          27.62,
+          43.01
+        ],
+        [
+          27.12,
+          42.52
+        ],
+        [
+          26.95,
+          42
+        ],
+        [
+          26.13,
+          32
+        ],
+        [
+          25.1,
+          24
+        ],
+        [
+          23.65,
+          18.2
+        ],
+        [
+          21.6,
+          13.5
+        ],
+        [
+          19.1,
+          10.45
+        ],
+        [
+          15.02,
+          8.3
+        ],
+        [
+          11,
+          7.35
+        ],
+        [
+          0,
+          7.35
+        ]
+      ],
+      "sides": 144,
+      "smooth": true
+    },
+    "cupLine": {
+      "parent": "cup",
+      "shape": "torus",
+      "material": "brass",
+      "pos": [
+        0,
+        38,
+        0
+      ],
+      "radius": 29.46,
+      "tube": 0.31,
+      "sides": 128,
+      "steps": 10
+    },
+    "ear": {
+      "parent": "cup",
+      "shape": "sweep",
+      "material": "porcelain",
+      "radius": 3.15,
+      "path": [
+        [
+          -27.95,
+          36,
+          0
+        ],
+        [
+          -30.0,
+          36.0,
+          0
+        ],
+        [
+          -32.033648045523,
+          35.82763676833193,
+          0
+        ],
+        [
+          -34.017220926874316,
+          35.31479122813215,
+          0
+        ],
+        [
+          -35.90187649661411,
+          34.47409133863715,
+          0
+        ],
+        [
+          -37.64120827980215,
+          33.326237921249266,
+          0
+        ],
+        [
+          -39.19238815542512,
+          31.899494936611667,
+          0
+        ],
+        [
+          -40.517220926874316,
+          30.228993532094623,
+          0
+        ],
+        [
+          -41.58308481444878,
+          28.355866996353654,
+          0
+        ],
+        [
+          -42.363734711837,
+          26.326237921249266,
+          0
+        ],
+        [
+          -42.83994842773679,
+          24.190082510563233,
+          0
+        ],
+        [
+          -43.0,
+          22.0,
+          0
+        ],
+        [
+          -42.83994842773679,
+          19.809917489436767,
+          0
+        ],
+        [
+          -42.363734711837,
+          17.673762078750737,
+          0
+        ],
+        [
+          -41.58308481444878,
+          15.644133003646346,
+          0
+        ],
+        [
+          -40.517220926874316,
+          13.771006467905378,
+          0
+        ],
+        [
+          -39.19238815542512,
+          12.100505063388336,
+          0
+        ],
+        [
+          -37.64120827980215,
+          10.673762078750737,
+          0
+        ],
+        [
+          -35.90187649661411,
+          9.525908661362852,
+          0
+        ],
+        [
+          -34.017220926874316,
+          8.68520877186785,
+          0
+        ],
+        [
+          -32.033648045523,
+          8.172363231668072,
+          0
+        ],
+        [
+          -30.0,
+          8.0,
+          0
+        ],
+        [
+          -22.1,
+          12,
+          0
+        ]
+      ],
+      "sides": 32
+    },
+    "liquid": {
+      "parent": "cup"
+    },
+    "brew": {
+      "parent": "liquid",
+      "shape": "cylinder",
+      "material": "coffee",
+      "pos": [
+        0,
+        31.5,
+        0
+      ],
+      "radius": 26,
+      "height": 6,
+      "bevel": 0,
+      "sides": 64
+    },
+    "foam": {
+      "parent": "liquid",
+      "shape": "lathe",
+      "material": "crema",
+      "pos": [
+        0,
+        35,
+        0
+      ],
+      "smooth": true,
+      "sides": 152,
+      "profile": [
+        [
+          25.86,
+          -1.25
+        ],
+        [
+          26.45,
+          -0.2
+        ],
+        [
+          26.55,
+          1.36
+        ],
+        [
+          26.3,
+          1.17
+        ],
+        [
+          25.84,
+          0.62
+        ],
+        [
+          25.15,
+          0.24
+        ],
+        [
+          24,
+          0.12
+        ],
+        [
+          20,
+          0.07
+        ],
+        [
+          16,
+          0.08
+        ],
+        [
+          13,
+          0.15
+        ],
+        [
+          11,
+          0.11
+        ],
+        [
+          9,
+          0.06
+        ],
+        [
+          7,
+          0.14
+        ],
+        [
+          6,
+          0.18
+        ],
+        [
+          5,
+          0.13
+        ],
+        [
+          4,
+          0.09
+        ],
+        [
+          3.3,
+          0.21
+        ],
+        [
+          2.7,
+          0.31
+        ],
+        [
+          2.2,
+          0.26
+        ],
+        [
+          1.6,
+          -0.02
+        ],
+        [
+          1.15,
+          -0.38
+        ],
+        [
+          0,
+          -0.68
+        ]
+      ]
+    },
+    "cell0": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.0827936754903663,
+      "pos": [
+        19.643631491850105,
+        35.12185015033327,
+        -3.313923415331883
+      ]
+    },
+    "cell1": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06516581013337319,
+      "pos": [
+        18.55786857793451,
+        35.12784362455465,
+        9.42790356217719
+      ]
+    },
+    "cell2": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.3548236996098784,
+      "pos": [
+        -14.11428445228594,
+        35.02935994213264,
+        18.090366451694976
+      ]
+    },
+    "cell3": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.1433994328456623,
+      "pos": [
+        -6.023593356054957,
+        35.101244192832475,
+        -18.238116597847075
+      ]
+    },
+    "cell4": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06840501011483748,
+      "pos": [
+        20.85510568163836,
+        35.126742296560955,
+        11.257758692969167
+      ]
+    },
+    "cell5": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.15736933755149332,
+      "pos": [
+        -20.82496564689292,
+        35.09649442523249,
+        -0.9053147841210709
+      ]
+    },
+    "cell6": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06583881727723495,
+      "pos": [
+        -1.5549556105309819,
+        35.12761480212574,
+        -21.515465809453985
+      ]
+    },
+    "cell7": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.07884219535453797,
+      "pos": [
+        10.07496414967967,
+        35.123193653579456,
+        17.527322620606473
+      ]
+    },
+    "cell8": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.39478490105771624,
+      "pos": [
+        20.631584942109303,
+        35.01577313364037,
+        6.20263334075736
+      ]
+    },
+    "cell9": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06932132319329995,
+      "pos": [
+        16.518127587601583,
+        35.126430750114274,
+        -10.42165319163548
+      ]
+    },
+    "cell10": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06500835729600683,
+      "pos": [
+        16.735703954683906,
+        35.12789715851935,
+        9.100997449510022
+      ]
+    },
+    "cell11": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06500050316471952,
+      "pos": [
+        7.385919276056757,
+        35.127899828923994,
+        19.619576732346452
+      ]
+    },
+    "cell12": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.10146025215385068,
+      "pos": [
+        -17.86416305483344,
+        35.11550351426769,
+        -7.799032967115728
+      ]
+    },
+    "cell13": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06624643854067175,
+      "pos": [
+        -1.131690558817008,
+        35.12747621089617,
+        20.690358696563248
+      ]
+    },
+    "cell14": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06510895313840691,
+      "pos": [
+        -8.846880489019783,
+        35.12786295593294,
+        19.391201587090766
+      ]
+    },
+    "cell15": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.0650793802902895,
+      "pos": [
+        12.071733742153121,
+        35.1278730107013,
+        -16.16601456455575
+      ]
+    },
+    "cell16": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06573954256158765,
+      "pos": [
+        -16.49683910446151,
+        35.127648555529056,
+        13.951732005378298
+      ]
+    },
+    "cell17": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.37199124108691883,
+      "pos": [
+        21.104605410326467,
+        35.02352297803045,
+        -7.5030492497555645
+      ]
+    },
+    "cell18": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06589852984232035,
+      "pos": [
+        -19.055973451916856,
+        35.12759449985361,
+        4.6567972878174855
+      ]
+    },
+    "cell19": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.0651661594998038,
+      "pos": [
+        -18.464936838457927,
+        35.127843505770066,
+        -14.2805367314104
+      ]
+    },
+    "cell20": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.11088348567499154,
+      "pos": [
+        13.84581580523091,
+        35.135866596570175,
+        19.80913500301388
+      ]
+    },
+    "cell21": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06552238906125815,
+      "pos": [
+        12.988915827321954,
+        35.12772238771917,
+        18.17856467196129
+      ]
+    },
+    "cell22": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06500164054574657,
+      "pos": [
+        -10.492753951607437,
+        35.12789944221444,
+        19.941382821348764
+      ]
+    },
+    "cell23": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.12166620042862188,
+      "pos": [
+        22.479237982130645,
+        35.10863349185427,
+        -3.850349285823455
+      ]
+    },
+    "cell24": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.1334180717411479,
+      "pos": [
+        21.40816018513125,
+        35.10463785560801,
+        9.455276247449866
+      ]
+    },
+    "cell25": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.2422828060271231,
+      "pos": [
+        0.35904703595277676,
+        35.143113805256604,
+        24.536587144923402
+      ]
+    },
+    "cell26": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.20565630481244998,
+      "pos": [
+        -3.4832417759668024,
+        35.11497965511276,
+        23.997830191950204
+      ]
+    },
+    "cell27": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.3198180025122139,
+      "pos": [
+        2.104441347322466,
+        35.043169930672555,
+        23.92123954686597
+      ]
+    },
+    "cell28": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06502999057560868,
+      "pos": [
+        -16.71741546132938,
+        35.228295529534634,
+        18.206240504132545
+      ]
+    },
+    "cell29": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.10168255249560673,
+      "pos": [
+        -18.727748464361973,
+        35.11542793215149,
+        3.924514490176226
+      ]
+    },
+    "cell30": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06500042107748792,
+      "pos": [
+        -3.807944571430713,
+        35.12789985683365,
+        -21.12650946144651
+      ]
+    },
+    "cell31": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.09873155223398936,
+      "pos": [
+        -4.477369725138059,
+        35.11643127224044,
+        -19.464586884580893
+      ]
+    },
+    "cell32": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06501632688731428,
+      "pos": [
+        4.691089827208191,
+        35.127894448858314,
+        -18.87050347859803
+      ]
+    },
+    "cell33": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.22038581484639172,
+      "pos": [
+        -12.03080308566663,
+        35.075068822952225,
+        16.523020115466714
+      ]
+    },
+    "cell34": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.40260065429701924,
+      "pos": [
+        -21.8083259079228,
+        35.013115777539014,
+        -1.9252119644328833
+      ]
+    },
+    "cell35": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.26232699699955764,
+      "pos": [
+        18.092221208861226,
+        35.060808821020146,
+        -10.111557429387213
+      ]
+    },
+    "cell36": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06541811506427792,
+      "pos": [
+        10.121752085417882,
+        35.12775784087815,
+        -19.738986127808182
+      ]
+    },
+    "cell37": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.2195089366559606,
+      "pos": [
+        1.15913186910965,
+        35.07536696153697,
+        -22.758010694927584
+      ]
+    },
+    "cell38": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.12391836231756795,
+      "pos": [
+        14.782758639903182,
+        35.10786775681203,
+        13.573079858074214
+      ]
+    },
+    "cell39": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.1104271281506782,
+      "pos": [
+        -18.48002882325352,
+        35.17481741879287,
+        -16.002138466478858
+      ]
+    },
+    "cell40": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06559554775431292,
+      "pos": [
+        -13.422254437014148,
+        35.12769751376353,
+        -15.575422681966234
+      ]
+    },
+    "cell41": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.14482363467175025,
+      "pos": [
+        -3.409061470203471,
+        35.17840559988894,
+        -24.316810128292058
+      ]
+    },
+    "cell42": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.14935169715287816,
+      "pos": [
+        19.518538355889678,
+        35.09922042296802,
+        -13.837574806975926
+      ]
+    },
+    "cell43": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.24989682936263602,
+      "pos": [
+        16.674231271392316,
+        35.0650350780167,
+        -10.108134825568158
+      ]
+    },
+    "cell44": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.07169446481865144,
+      "pos": [
+        4.011190459123831,
+        35.12562388196166,
+        -21.487437304413444
+      ]
+    },
+    "cell45": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06569684040251295,
+      "pos": [
+        -15.20931792056743,
+        35.25968944505046,
+        -19.76947565027258
+      ]
+    },
+    "cell46": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.1338675869181852,
+      "pos": [
+        0.6054457003728169,
+        35.10448502044782,
+        -19.6849821546347
+      ]
+    },
+    "cell47": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.19508211989635144,
+      "pos": [
+        -17.706908459148394,
+        35.08367207923524,
+        -8.769513615702493
+      ]
+    },
+    "cell48": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.20442367144133902,
+      "pos": [
+        -22.474446846575116,
+        35.08049595170994,
+        4.67657306061457
+      ]
+    },
+    "cell49": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06507357537206515,
+      "pos": [
+        -12.36905635537797,
+        35.203201036231675,
+        -21.19249891624415
+      ]
+    },
+    "cell50": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.07543426552001192,
+      "pos": [
+        -14.91955396589604,
+        35.124352349723196,
+        13.45035982832747
+      ]
+    },
+    "cell51": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.41118580970238483,
+      "pos": [
+        -18.998195078459492,
+        35.01019682470119,
+        13.321721881217513
+      ]
+    },
+    "cell52": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.12596889865314476,
+      "pos": [
+        -18.739718615028526,
+        35.10717057445793,
+        -14.0912832960706
+      ]
+    },
+    "cell53": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.07691495883533896,
+      "pos": [
+        0.5769881295779687,
+        35.123848913995985,
+        22.737528651818856
+      ]
+    },
+    "cell54": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.09953305978432944,
+      "pos": [
+        18.394236217060744,
+        35.116158759673326,
+        -5.857033918922793
+      ]
+    },
+    "cell55": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.1811265061857928,
+      "pos": [
+        -20.01445579842723,
+        35.08841698789683,
+        -12.15126102105061
+      ]
+    },
+    "cell56": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.16793898993342604,
+      "pos": [
+        10.055023842398139,
+        35.09290074342263,
+        17.993126153080098
+      ]
+    },
+    "cell57": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.08931075392047755,
+      "pos": [
+        -24.449349817913593,
+        35.206343827520655,
+        2.8882274975385798
+      ]
+    },
+    "cell58": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06500260130461583,
+      "pos": [
+        -21.26247533878893,
+        35.23825093636142,
+        -12.742187987966659
+      ]
+    },
+    "cell59": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06775908528361775,
+      "pos": [
+        21.770465664675836,
+        35.12696191100357,
+        8.539735007822141
+      ]
+    },
+    "cell60": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.09354384783789843,
+      "pos": [
+        -16.213126246262533,
+        35.11819509173511,
+        13.304357423555242
+      ]
+    },
+    "cell61": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.161664203776273,
+      "pos": [
+        -6.111769418730364,
+        35.09503417071607,
+        18.0777719229712
+      ]
+    },
+    "cell62": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.10573929181707722,
+      "pos": [
+        6.502037131212081,
+        35.114048640782194,
+        21.3068173200689
+      ]
+    },
+    "cell63": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.26730382673704733,
+      "pos": [
+        3.460878560345822,
+        35.0591166989094,
+        21.182947490091376
+      ]
+    },
+    "cell64": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.22313038467507998,
+      "pos": [
+        -9.356823383700641,
+        35.07413566921047,
+        17.7489513710228
+      ]
+    },
+    "cell65": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.07288497513214949,
+      "pos": [
+        -23.867559600247677,
+        35.17210349552516,
+        -4.746198059236342
+      ]
+    },
+    "cell66": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06513788715239037,
+      "pos": [
+        -21.300295528896367,
+        35.127853118368186,
+        6.233547285819592
+      ]
+    },
+    "cell67": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.22651955269487056,
+      "pos": [
+        4.277848251547491,
+        35.072983352083746,
+        21.9676671345652
+      ]
+    },
+    "cell68": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06503455095599978,
+      "pos": [
+        -18.924216999060672,
+        35.12788825267496,
+        -8.441110062154381
+      ]
+    },
+    "cell69": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.08213820125939454,
+      "pos": [
+        -0.7121315409561255,
+        35.12207301157181,
+        23.37483426739562
+      ]
+    },
+    "cell70": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06535961868108323,
+      "pos": [
+        15.344348894169817,
+        35.12777772964843,
+        -12.151268085711052
+      ]
+    },
+    "cell71": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.19092064138750853,
+      "pos": [
+        13.500395480343478,
+        35.08508698192824,
+        -13.910252553149897
+      ]
+    },
+    "cell72": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.08409216107376899,
+      "pos": [
+        -20.955938763987536,
+        35.12140866523492,
+        4.852840868187103
+      ]
+    },
+    "cell73": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.11947707772450461,
+      "pos": [
+        14.403710373545964,
+        35.109377793573664,
+        13.22359031971605
+      ]
+    },
+    "cell74": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06516620610388547,
+      "pos": [
+        -4.540874455856875,
+        35.19247159071284,
+        -24.036467435197025
+      ]
+    },
+    "cell75": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.08096801119956144,
+      "pos": [
+        -0.004784745449614471,
+        35.122470876192146,
+        -23.509004306709823
+      ]
+    },
+    "cell76": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06603921672639544,
+      "pos": [
+        -2.8260580583816077,
+        35.12754666631302,
+        19.510320052699686
+      ]
+    },
+    "cell77": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06500222725417272,
+      "pos": [
+        18.465754810070834,
+        35.12789924273358,
+        -15.286688181927953
+      ]
+    },
+    "cell78": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.09704500112486066,
+      "pos": [
+        -24.19928453266338,
+        35.181804809072155,
+        3.5813469463418843
+      ]
+    },
+    "cell79": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06925660517313818,
+      "pos": [
+        -20.195741945256806,
+        35.12645275424113,
+        -5.230028939011109
+      ]
+    },
+    "cell80": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.2347828100792941,
+      "pos": [
+        5.400376216015855,
+        35.07017384457304,
+        -21.580678768289065
+      ]
+    },
+    "cell81": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.07377800134106702,
+      "pos": [
+        -13.724110863356954,
+        35.124915479544036,
+        -16.259353829250173
+      ]
+    },
+    "cell82": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.16886448292408224,
+      "pos": [
+        16.448683990346378,
+        35.09258607580581,
+        13.791030134329024
+      ]
+    },
+    "cell83": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06502255913323478,
+      "pos": [
+        -23.588592223295027,
+        35.25951769466312,
+        -8.098824239392032
+      ]
+    },
+    "cell84": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06516923170342487,
+      "pos": [
+        -16.350398721821183,
+        35.12784246122084,
+        -16.3400805673326
+      ]
+    },
+    "cell85": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.07012217622395134,
+      "pos": [
+        -1.1028593840203509,
+        35.12615846008386,
+        21.320261615835307
+      ]
+    },
+    "cell86": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.12039196513533938,
+      "pos": [
+        -8.59463109809635,
+        35.109066731853986,
+        -17.286352576685893
+      ]
+    },
+    "cell87": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.3246019615384461,
+      "pos": [
+        5.903957275707623,
+        35.05788816669474,
+        23.396974187528187
+      ]
+    },
+    "cell88": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.09411921958788258,
+      "pos": [
+        -14.760672632867738,
+        35.11799946534012,
+        15.789893247349799
+      ]
+    },
+    "cell89": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.306092132966234,
+      "pos": [
+        -21.682214849853494,
+        35.045928674791476,
+        2.139733786765775
+      ]
+    },
+    "cell90": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.0650762735135378,
+      "pos": [
+        11.776550830936955,
+        35.12787406700539,
+        19.413106761284546
+      ]
+    },
+    "cell91": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.29369540544169426,
+      "pos": [
+        -12.980589422777422,
+        35.05014356214982,
+        14.49394365929464
+      ]
+    },
+    "cell92": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.2645369435162784,
+      "pos": [
+        15.445848661778923,
+        35.0725129279291,
+        -18.48524080610562
+      ]
+    },
+    "cell93": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.13202698255655054,
+      "pos": [
+        21.988875593209944,
+        35.10511082593077,
+        2.615015209250654
+      ]
+    },
+    "cell94": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06504500231389784,
+      "pos": [
+        4.365483469682807,
+        35.127884699213276,
+        -21.587599931521407
+      ]
+    },
+    "cell95": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.4345180550653987,
+      "pos": [
+        15.103572827247893,
+        35.00226386127776,
+        -12.931210837999249
+      ]
+    },
+    "cell96": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.21329301123188213,
+      "pos": [
+        -12.546200661529117,
+        35.07748037618116,
+        -16.67251038629659
+      ]
+    },
+    "cell97": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06520176773694684,
+      "pos": [
+        14.0406511420507,
+        35.127831398969434,
+        17.714810187082783
+      ]
+    },
+    "cell98": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.07844591409045543,
+      "pos": [
+        18.18572528275937,
+        35.207031744710484,
+        16.56306587191147
+      ]
+    },
+    "cell99": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.22125750535157562,
+      "pos": [
+        -19.559262566319564,
+        35.07477244818046,
+        1.0457655290519454
+      ]
+    },
+    "cell100": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06588119401118127,
+      "pos": [
+        -7.299961016715096,
+        35.1276003940362,
+        -22.484367520637125
+      ]
+    },
+    "cell101": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06500005598718916,
+      "pos": [
+        -1.4809335170468987,
+        35.12789998096435,
+        23.69220368367149
+      ]
+    },
+    "cell102": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.16247306471838896,
+      "pos": [
+        15.853416732959744,
+        35.094759157995746,
+        -11.69357473236456
+      ]
+    },
+    "cell103": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06772049758778209,
+      "pos": [
+        -19.973186867311988,
+        35.126975030820155,
+        -11.114222346679938
+      ]
+    },
+    "cell104": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.0864421838037432,
+      "pos": [
+        -21.173497804085844,
+        35.120609657506726,
+        -10.440038838664533
+      ]
+    },
+    "cell105": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.13609200766592788,
+      "pos": [
+        -5.724277788901544,
+        35.203073449065,
+        -24.03741321838407
+      ]
+    },
+    "cell106": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.11848545132757889,
+      "pos": [
+        -18.227642750652496,
+        35.17446486010266,
+        16.31462275980691
+      ]
+    },
+    "cell107": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06939406922195597,
+      "pos": [
+        -23.571240207866396,
+        35.23786418684875,
+        7.697057070670028
+      ]
+    },
+    "cell108": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.07254995648415596,
+      "pos": [
+        19.602422984974904,
+        35.12533301479539,
+        2.032960889974896
+      ]
+    },
+    "cell109": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.24042390150496085,
+      "pos": [
+        -9.157448884636267,
+        35.06825587348831,
+        -17.128955062211737
+      ]
+    },
+    "cell110": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.0696461102232379,
+      "pos": [
+        21.402706943785514,
+        35.126320322524094,
+        -8.074778276033527
+      ]
+    },
+    "cell111": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06516813507898536,
+      "pos": [
+        1.2876200592248679,
+        35.12784283407314,
+        -21.034745101329833
+      ]
+    },
+    "cell112": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06521173960916166,
+      "pos": [
+        -12.684599299182548,
+        35.12782800853288,
+        19.779893740584907
+      ]
+    },
+    "cell113": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06530109654470971,
+      "pos": [
+        -8.949843081939722,
+        35.1277976271748,
+        19.74709202975736
+      ]
+    },
+    "cell114": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.29670170783731586,
+      "pos": [
+        -16.853485718322496,
+        35.176112017717216,
+        -18.339095921111173
+      ]
+    },
+    "cell115": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.14898661942205013,
+      "pos": [
+        1.0189911626483545,
+        35.0993445493965,
+        -23.424494980875657
+      ]
+    },
+    "cell116": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06722044297161922,
+      "pos": [
+        -9.233012425709212,
+        35.12714504938965,
+        17.137151550238176
+      ]
+    },
+    "cell117": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.4106543685123974,
+      "pos": [
+        14.029957875762582,
+        35.01037751470578,
+        -13.285571478667956
+      ]
+    },
+    "cell118": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06500000344694355,
+      "pos": [
+        -16.714670701919285,
+        35.127899998828035,
+        -13.30552332311737
+      ]
+    },
+    "cell119": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06500753815700479,
+      "pos": [
+        -20.89911530884947,
+        35.12789743702662,
+        -5.183381728521957
+      ]
+    },
+    "cell120": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.0660409877564488,
+      "pos": [
+        20.92378112169098,
+        35.152591738716296,
+        -12.116702371856926
+      ]
+    },
+    "cell121": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06615157390977942,
+      "pos": [
+        23.986727261867472,
+        35.168527477232395,
+        -3.8453116274269914
+      ]
+    },
+    "cell122": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.065232168613611,
+      "pos": [
+        19.70556177007331,
+        35.12782106267137,
+        -13.242014269211857
+      ]
+    },
+    "cell123": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.07312295685308749,
+      "pos": [
+        -3.1103404060789264,
+        35.12513819466995,
+        -19.153064046002562
+      ]
+    },
+    "cell124": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06502318476395352,
+      "pos": [
+        20.260529161396477,
+        35.13746151634237,
+        -12.992173300416187
+      ]
+    },
+    "cell125": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.07199763832459884,
+      "pos": [
+        15.161170151507987,
+        35.12552080296963,
+        -13.17752302380728
+      ]
+    },
+    "cell126": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.0701679156557726,
+      "pos": [
+        19.360270677338523,
+        35.12614290867704,
+        -5.353055989912456
+      ]
+    },
+    "cell127": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.3858619741020301,
+      "pos": [
+        -20.45216069002024,
+        35.01880692880531,
+        -0.8327576593356611
+      ]
+    },
+    "cell128": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.0685853081139466,
+      "pos": [
+        24.270595220178457,
+        35.23184002895415,
+        4.853549085535575
+      ]
+    },
+    "cell129": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.35866143977402826,
+      "pos": [
+        12.622892205855928,
+        35.02805511047683,
+        -16.278968582551645
+      ]
+    },
+    "cell130": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.2537448967546243,
+      "pos": [
+        15.361988476930222,
+        35.06372673510343,
+        -18.14428674071966
+      ]
+    },
+    "cell131": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.07874334537239766,
+      "pos": [
+        22.689141313054005,
+        35.22585384454901,
+        9.845124736564848
+      ]
+    },
+    "cell132": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.38321103878935314,
+      "pos": [
+        -1.7816112335366094,
+        35.01970824681162,
+        22.26815507209766
+      ]
+    },
+    "cell133": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.07966100255275406,
+      "pos": [
+        19.094667521074015,
+        35.1903527655608,
+        -15.3214599346389
+      ]
+    },
+    "cell134": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06500295757945115,
+      "pos": [
+        -8.872389063465423,
+        35.127898994422985,
+        -20.894601540210825
+      ]
+    },
+    "cell135": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06642304087468391,
+      "pos": [
+        6.76551883270167,
+        35.127416166102606,
+        20.243563139382445
+      ]
+    },
+    "cell136": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.2069236376004353,
+      "pos": [
+        20.92293415587625,
+        35.07964596321585,
+        -11.00293344778829
+      ]
+    },
+    "cell137": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.28390908559331396,
+      "pos": [
+        -21.128656502639814,
+        35.05347091089827,
+        0.2739632383303664
+      ]
+    },
+    "cell138": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.13809621896303076,
+      "pos": [
+        -4.101761684957018,
+        35.22583098309165,
+        -24.53654405439126
+      ]
+    },
+    "cell139": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06861000919696503,
+      "pos": [
+        4.8370972599768045,
+        35.12667259687303,
+        -19.250934721089937
+      ]
+    },
+    "cell140": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06930306514399123,
+      "pos": [
+        2.5794357267152668,
+        35.12643695785104,
+        -19.846998025574973
+      ]
+    },
+    "cell141": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.09059531003763285,
+      "pos": [
+        17.120106186002072,
+        35.119197594587206,
+        12.311172923608941
+      ]
+    },
+    "cell142": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.09139698076838185,
+      "pos": [
+        8.807137490092535,
+        35.11892502653875,
+        17.312913495491244
+      ]
+    },
+    "cell143": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.23632431664537448,
+      "pos": [
+        -17.496808747620328,
+        35.06964973234057,
+        15.527945705612453
+      ]
+    },
+    "cell144": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.14359313765022008,
+      "pos": [
+        22.176231846108106,
+        35.101178333198924,
+        -7.1986839870278985
+      ]
+    },
+    "cell145": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.10291473829809025,
+      "pos": [
+        -6.629329135286273,
+        35.11500898897865,
+        21.273090077850323
+      ]
+    },
+    "cell146": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06501124480599967,
+      "pos": [
+        3.2085001576131673,
+        35.12789617676596,
+        -21.811782963085722
+      ]
+    },
+    "cell147": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.379041552374024,
+      "pos": [
+        18.102863663871393,
+        35.02112587219283,
+        7.030128366375088
+      ]
+    },
+    "cell148": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06528846611806853,
+      "pos": [
+        -19.059093674974754,
+        35.127801921519854,
+        11.806453693290605
+      ]
+    },
+    "cell149": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.2098375169600203,
+      "pos": [
+        -18.622232714408007,
+        35.078655244233595,
+        11.35438473643501
+      ]
+    },
+    "cell150": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06500193078485351,
+      "pos": [
+        18.711588179411304,
+        35.12789934353315,
+        5.070976797176363
+      ]
+    },
+    "cell151": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.1543831502237098,
+      "pos": [
+        -19.18518826897428,
+        35.09750972892394,
+        2.16447735531795
+      ]
+    },
+    "cell152": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.2092869822037334,
+      "pos": [
+        -16.00084638640386,
+        35.07884242605073,
+        -11.398768557360713
+      ]
+    },
+    "cell153": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.12617370871116418,
+      "pos": [
+        -15.943634026918918,
+        35.107100939038205,
+        -13.963579549273927
+      ]
+    },
+    "cell154": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06548506198058614,
+      "pos": [
+        2.705942096021983,
+        35.1277350789266,
+        18.841893847030402
+      ]
+    },
+    "cell155": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.13049250755775088,
+      "pos": [
+        -19.082458140911083,
+        35.10563254743036,
+        1.4393965614376065
+      ]
+    },
+    "cell156": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06776475379270491,
+      "pos": [
+        -13.612570634641155,
+        35.12695998371048,
+        -15.031960559500368
+      ]
+    },
+    "cell157": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.17779931245698197,
+      "pos": [
+        3.451874184121981,
+        35.089548233764624,
+        -3.923301570822669
+      ]
+    },
+    "cell158": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.0650001386494631,
+      "pos": [
+        5.012556653224599,
+        35.12789995285918,
+        -0.057524641332571486
+      ]
+    },
+    "cell159": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.3184293080011803,
+      "pos": [
+        -12.348483517954662,
+        35.041734035279596,
+        -2.064330860851846
+      ]
+    },
+    "cell160": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06501564904160552,
+      "pos": [
+        11.223279460395966,
+        35.127894679325856,
+        -11.631077301193148
+      ]
+    },
+    "cell161": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06500588984269874,
+      "pos": [
+        14.829856674018886,
+        35.12789799745348,
+        -13.133174958681483
+      ]
+    },
+    "cell162": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06670769237807675,
+      "pos": [
+        -9.71499797107187,
+        35.12731938459145,
+        16.989146130801174
+      ]
+    },
+    "cell163": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.10426499529715233,
+      "pos": [
+        -5.650953706760893,
+        35.11454990159897,
+        -6.901117811072403
+      ]
+    },
+    "cell164": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.2982448877516251,
+      "pos": [
+        -10.237190302137828,
+        35.04859673816445,
+        5.067007952793704
+      ]
+    },
+    "cell165": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.18803895144048524,
+      "pos": [
+        9.373190278655363,
+        35.086066756510235,
+        -1.0463326456357642
+      ]
+    },
+    "cell166": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06976928494853038,
+      "pos": [
+        16.161115822177663,
+        35.1262784431175,
+        14.809313894571167
+      ]
+    },
+    "cell167": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.2329351115269028,
+      "pos": [
+        4.377307550870423,
+        35.07080206208085,
+        -11.618661264874872
+      ]
+    },
+    "cell168": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.11699334309325074,
+      "pos": [
+        -2.0289846147676465,
+        35.11022226334829,
+        -8.040704469490406
+      ]
+    },
+    "cell169": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.14817172493954972,
+      "pos": [
+        -14.273546763081834,
+        35.099621613520554,
+        -11.334751034934236
+      ]
+    },
+    "cell170": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06521971155415485,
+      "pos": [
+        0.0986770865308746,
+        35.127825298071585,
+        -10.785504001541458
+      ]
+    },
+    "cell171": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.08026269942082587,
+      "pos": [
+        -0.997652747792461,
+        35.12271068219692,
+        4.031518206867991
+      ]
+    },
+    "cell172": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.2605130257351421,
+      "pos": [
+        -5.773727148394141,
+        35.06142557125005,
+        -17.93616930256127
+      ]
+    },
+    "cell173": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.1915471324717011,
+      "pos": [
+        -14.73618599121007,
+        35.08487397495962,
+        14.528564668325751
+      ]
+    },
+    "cell174": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.23150123845575418,
+      "pos": [
+        -4.718958133171575,
+        35.07128957892504,
+        5.701646770474247
+      ]
+    },
+    "cell175": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.09587811720170904,
+      "pos": [
+        -2.3756071594142694,
+        35.11740144015142,
+        18.28259952330553
+      ]
+    },
+    "cell176": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.2539790152561169,
+      "pos": [
+        -14.27496068379566,
+        35.06364713481292,
+        5.113638058441269
+      ]
+    },
+    "cell177": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.12800288908024077,
+      "pos": [
+        -14.01996487606586,
+        35.106479017712715,
+        5.869071744423802
+      ]
+    },
+    "cell178": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.16144086319020107,
+      "pos": [
+        10.838779583844564,
+        35.09511010651533,
+        -0.16021286976470267
+      ]
+    },
+    "cell179": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.0650122014085097,
+      "pos": [
+        20.895038200009875,
+        35.1278958515211,
+        0.030453233227704615
+      ]
+    },
+    "cell180": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.08259065018288465,
+      "pos": [
+        13.737038013613985,
+        35.121919178937816,
+        1.1852500600624507
+      ]
+    },
+    "cell181": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.07805050874546997,
+      "pos": [
+        8.624331990864563,
+        35.123462827026536,
+        -11.350625842532086
+      ]
+    },
+    "cell182": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.19552628540735228,
+      "pos": [
+        0.6932414459752823,
+        35.0835210629615,
+        -14.120932647252834
+      ]
+    },
+    "cell183": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.3185092504098536,
+      "pos": [
+        -6.597873547743065,
+        35.04170685486065,
+        20.063473826701383
+      ]
+    },
+    "cell184": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.15047032798111243,
+      "pos": [
+        13.091456700743386,
+        35.09884008848642,
+        -10.984052175643638
+      ]
+    },
+    "cell185": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.0650012607538468,
+      "pos": [
+        9.238968841089013,
+        35.12789957134369,
+        11.194176063277983
+      ]
+    },
+    "cell186": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06627012575865902,
+      "pos": [
+        3.4353864400212277,
+        35.127468157242056,
+        2.4857301302330055
+      ]
+    },
+    "cell187": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.33850504539095766,
+      "pos": [
+        -3.866474364169185,
+        35.034908284567074,
+        -0.04577633172355663
+      ]
+    },
+    "cell188": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06500708259327209,
+      "pos": [
+        6.048123802151152,
+        35.127897591918284,
+        10.046768280533662
+      ]
+    },
+    "cell189": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.38830098276953745,
+      "pos": [
+        -8.349361685696856,
+        35.01797766585835,
+        2.557981274420154
+      ]
+    },
+    "cell190": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.09583863176834481,
+      "pos": [
+        5.7783683450730585,
+        35.11741486519876,
+        3.5171175066975175
+      ]
+    },
+    "cell191": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.3352404275013186,
+      "pos": [
+        -3.9022643095527907,
+        35.03601825464955,
+        0.20693538016353827
+      ]
+    },
+    "cell192": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.14759114598920428,
+      "pos": [
+        -8.614958131998344,
+        35.09981901036367,
+        1.2790008292851658
+      ]
+    },
+    "cell193": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.12058120370109597,
+      "pos": [
+        8.461927708447496,
+        35.10900239074162,
+        3.8259805534190243
+      ]
+    },
+    "cell194": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.07049201256335334,
+      "pos": [
+        12.248317628202056,
+        35.126032715728456,
+        14.163403897937089
+      ]
+    },
+    "cell195": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.2571387120134364,
+      "pos": [
+        -3.0666916843630365,
+        35.06257283791543,
+        -7.8965864007583395
+      ]
+    },
+    "cell196": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.0650088097283301,
+      "pos": [
+        14.3508702086018,
+        35.127897004692365,
+        3.6942999578417264
+      ]
+    },
+    "cell197": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06980362671318699,
+      "pos": [
+        10.439035699907187,
+        35.12626676691752,
+        -2.75597574044644
+      ]
+    },
+    "cell198": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06500033079208978,
+      "pos": [
+        -0.9204226413337538,
+        35.12789988753069,
+        -3.535211300004942
+      ]
+    },
+    "cell199": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.0966802554107269,
+      "pos": [
+        -2.6120467777302045,
+        35.117128713160355,
+        -6.371280120167686
+      ]
+    },
+    "cell200": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06700983743626354,
+      "pos": [
+        -12.49548242689247,
+        35.12721665527167,
+        15.918402144976469
+      ]
+    },
+    "cell201": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.25119434631321985,
+      "pos": [
+        -1.829986684154773,
+        35.0645939222535,
+        10.967647010703848
+      ]
+    },
+    "cell202": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.09233194141050789,
+      "pos": [
+        -0.8418207967818914,
+        35.11860713992043,
+        8.6836440476561
+      ]
+    },
+    "cell203": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06514189885695369,
+      "pos": [
+        8.263908312641995,
+        35.12785175438864,
+        -18.299414993855446
+      ]
+    },
+    "cell204": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.41729459805959074,
+      "pos": [
+        -9.881674077743373,
+        35.00811983665974,
+        19.042705609907998
+      ]
+    },
+    "cell205": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06604362909660612,
+      "pos": [
+        1.340326046167203,
+        35.127545166107154,
+        -9.78892333324763
+      ]
+    },
+    "cell206": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.0653591100213677,
+      "pos": [
+        -12.384701256455228,
+        35.12777790259273,
+        -13.173104567632397
+      ]
+    },
+    "cell207": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.18541463418949006,
+      "pos": [
+        18.16393525374595,
+        35.086959024375574,
+        -8.113738265143487
+      ]
+    },
+    "cell208": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06500263778629976,
+      "pos": [
+        0.49480338176470495,
+        35.12789910315266,
+        11.640104156068864
+      ]
+    },
+    "cell209": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.0945808228324855,
+      "pos": [
+        -15.994563223752834,
+        35.117842520236955,
+        0.14698841933637088
+      ]
+    },
+    "cell210": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.12523089969580434,
+      "pos": [
+        -13.851634542550864,
+        35.10742149410343,
+        -11.556174199720227
+      ]
+    },
+    "cell211": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.072288077905069,
+      "pos": [
+        -9.147589034494635,
+        35.125422053512274,
+        -1.965495031004926
+      ]
+    },
+    "cell212": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.19364041730910955,
+      "pos": [
+        17.012690686518468,
+        35.0841622581149,
+        7.661645106386875
+      ]
+    },
+    "cell213": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06817086880548201,
+      "pos": [
+        5.919623090977951,
+        35.12682190460613,
+        -0.987464940530782
+      ]
+    },
+    "cell214": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.1556493921860916,
+      "pos": [
+        -0.29225393626191376,
+        35.09707920665673,
+        10.543641564896582
+      ]
+    },
+    "cell215": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06521096286857753,
+      "pos": [
+        -9.329671838204987,
+        35.12782827262468,
+        6.269779993273872
+      ]
+    },
+    "cell216": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.0750743227931745,
+      "pos": [
+        1.5971221481429636,
+        35.12447473025032,
+        6.584632071661559
+      ]
+    },
+    "cell217": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06816840475226132,
+      "pos": [
+        -6.7469470765096675,
+        35.12682274238423,
+        -17.00676425999497
+      ]
+    },
+    "cell218": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06682111696892626,
+      "pos": [
+        -0.3029047498487892,
+        35.12728082023057,
+        12.575250346702935
+      ]
+    },
+    "cell219": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.08519939190796746,
+      "pos": [
+        -10.270471993298697,
+        35.12103220675129,
+        -12.944203267628241
+      ]
+    },
+    "cell220": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06517178625578256,
+      "pos": [
+        6.117891963821966,
+        35.12784159267303,
+        -3.826748070057778
+      ]
+    },
+    "cell221": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.06661459583420211,
+      "pos": [
+        -1.5757415006907765,
+        35.12735103741637,
+        -8.09156951399246
+      ]
+    },
+    "cell222": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.07782090739743827,
+      "pos": [
+        -4.497671287075997,
+        35.12354089148487,
+        3.063315999167366
+      ]
+    },
+    "cell223": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.0700189678419712,
+      "pos": [
+        -4.3917421043139635,
+        35.12619355093373,
+        5.270793501158519
+      ]
+    },
+    "cell224": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.36814610223584976,
+      "pos": [
+        -4.023286274474825,
+        35.02483032523981,
+        10.501565918407593
+      ]
+    },
+    "cell225": {
+      "parent": "liquid",
+      "shape": "sphere",
+      "material": "bubble",
+      "sides": 10,
+      "radius": 0.2763943079992214,
+      "pos": [
+        -4.495806554271183,
+        35.05602593528026,
+        -3.074625943221116
+      ]
+    },
+    "dew0": {
+      "parent": "group",
+      "shape": "sphere",
+      "material": "water",
+      "sides": 16,
+      "radius": 0.1563014131641368,
+      "pos": [
+        -27.44237061799616,
+        131.20338214868514,
+        16.459535074373786
+      ]
+    },
+    "dew1": {
+      "parent": "group",
+      "shape": "sphere",
+      "material": "water",
+      "sides": 16,
+      "radius": 0.21046578395478743,
+      "pos": [
+        -9.798288011609618,
+        123.5563071566901,
+        30.46298659096884
+      ]
+    },
+    "dew2": {
+      "parent": "group",
+      "shape": "sphere",
+      "material": "water",
+      "sides": 16,
+      "radius": 0.5630824433987176,
+      "pos": [
+        16.35466929466605,
+        127.73538000158327,
+        27.504995769170872
+      ]
+    },
+    "dew3": {
+      "parent": "group",
+      "shape": "sphere",
+      "material": "water",
+      "sides": 16,
+      "radius": 0.6144345281599138,
+      "pos": [
+        -12.166566384512647,
+        125.32371091632295,
+        29.596869131907294
+      ]
+    },
+    "dew4": {
+      "parent": "group",
+      "shape": "sphere",
+      "material": "water",
+      "sides": 16,
+      "radius": 0.4675431570990959,
+      "pos": [
+        11.345054552588456,
+        122.74820249284305,
+        29.921392634681826
+      ]
+    },
+    "dew5": {
+      "parent": "group",
+      "shape": "sphere",
+      "material": "water",
+      "sides": 16,
+      "radius": 0.7123415036134312,
+      "pos": [
+        12.361330705011252,
+        119.53742677367967,
+        29.51605500742513
+      ]
+    },
+    "dew6": {
+      "parent": "group",
+      "shape": "sphere",
+      "material": "water",
+      "sides": 16,
+      "radius": 0.4319802047673217,
+      "pos": [
+        -0.12429992522259495,
+        127.98316909291226,
+        31.99975858547357
+      ]
+    },
+    "dew7": {
+      "parent": "group",
+      "shape": "sphere",
+      "material": "water",
+      "sides": 16,
+      "radius": 0.17418856126311885,
+      "pos": [
+        17.414533393533468,
+        130.12347640955107,
+        26.84649002542991
+      ]
+    },
+    "dew8": {
+      "parent": "group",
+      "shape": "sphere",
+      "material": "water",
+      "sides": 16,
+      "radius": 0.2485536625035109,
+      "pos": [
+        -10.816265379683667,
+        122.82865756754433,
+        30.116580204868157
+      ]
+    },
+    "dew9": {
+      "parent": "group",
+      "shape": "sphere",
+      "material": "water",
+      "sides": 16,
+      "radius": 0.8157242005149552,
+      "pos": [
+        -3.4218015529871297,
+        129.81361826442074,
+        31.81652517375169
+      ]
+    },
+    "dew10": {
+      "parent": "group",
+      "shape": "sphere",
+      "material": "water",
+      "sides": 16,
+      "radius": 0.19173615784639642,
+      "pos": [
+        -16.111778880693215,
+        122.27211681944483,
+        27.647976079627387
+      ]
+    },
+    "dew11": {
+      "parent": "group",
+      "shape": "sphere",
+      "material": "water",
+      "sides": 16,
+      "radius": 0.6819868138108331,
+      "pos": [
+        28.834060647062437,
+        130.23350117593196,
+        13.877930198755337
+      ]
+    },
+    "dew12": {
+      "parent": "group",
+      "shape": "sphere",
+      "material": "water",
+      "sides": 16,
+      "radius": 0.3864155464920727,
+      "pos": [
+        -25.634750225324698,
+        124.40011242366057,
+        19.153578800976472
+      ]
+    },
+    "dew13": {
+      "parent": "group",
+      "shape": "sphere",
+      "material": "water",
+      "sides": 16,
+      "radius": 0.5651302727007698,
+      "pos": [
+        -13.713003534157869,
+        127.04978729762577,
+        28.912861049577465
+      ]
+    },
+    "dew14": {
+      "parent": "group",
+      "shape": "sphere",
+      "material": "water",
+      "sides": 16,
+      "radius": 0.5596191008645481,
+      "pos": [
+        25.924248546760243,
+        126.9450046787137,
+        18.75988638787025
+      ]
+    },
+    "dew15": {
+      "parent": "group",
+      "shape": "sphere",
+      "material": "water",
+      "sides": 16,
+      "radius": 0.6093427237334341,
+      "pos": [
+        -11.034252641391793,
+        124.32675844837999,
+        30.037397834132342
+      ]
+    },
+    "dew16": {
+      "parent": "group",
+      "shape": "sphere",
+      "material": "water",
+      "sides": 16,
+      "radius": 0.7609096012939985,
+      "pos": [
+        -7.3767927266541085,
+        129.6466633528642,
+        31.13812661461802
+      ]
+    },
+    "dew17": {
+      "parent": "group",
+      "shape": "sphere",
+      "material": "water",
+      "sides": 16,
+      "radius": 0.39506148970840804,
+      "pos": [
+        -6.5016665246208785,
+        119.51037939153224,
+        31.332544301454746
+      ]
+    },
+    "dew18": {
+      "parent": "group",
+      "shape": "sphere",
+      "material": "water",
+      "sides": 16,
+      "radius": 0.5960174393833741,
+      "pos": [
+        -12.64862685143354,
+        128.56045912306502,
+        29.394085098420643
+      ]
+    },
+    "dew19": {
+      "parent": "group",
+      "shape": "sphere",
+      "material": "water",
+      "sides": 16,
+      "radius": 0.2320284657027538,
+      "pos": [
+        6.080866077453689,
+        121.60077739910902,
+        31.416923269920513
+      ]
+    },
+    "dew20": {
+      "parent": "group",
+      "shape": "sphere",
+      "material": "water",
+      "sides": 16,
+      "radius": 0.6178686446340442,
+      "pos": [
+        -2.684229236587133,
+        132.24795292487312,
+        31.887221788758126
+      ]
+    },
+    "dew21": {
+      "parent": "group",
+      "shape": "sphere",
+      "material": "water",
+      "sides": 16,
+      "radius": 0.5949913036159061,
+      "pos": [
+        -19.580620981284675,
+        119.56873648835864,
+        25.310062860199977
+      ]
+    },
+    "dew22": {
+      "parent": "group",
+      "shape": "sphere",
+      "material": "water",
+      "sides": 16,
+      "radius": 0.3148844518335461,
+      "pos": [
+        -6.7132897187030265,
+        121.8352877260943,
+        31.28788489420076
+      ]
+    },
+    "dew23": {
+      "parent": "group",
+      "shape": "sphere",
+      "material": "water",
+      "sides": 16,
+      "radius": 0.35236473209507224,
+      "pos": [
+        30.34931794998645,
+        120.08241890865102,
+        10.144895266617112
+      ]
+    },
+    "drop0": {
+      "parent": "frame",
+      "shape": "sphere",
+      "material": "water",
+      "sides": 20,
+      "radius": 0.82,
+      "pos": [
+        -32.3,
+        33.3,
+        96
+      ]
+    },
+    "drop1": {
+      "parent": "frame",
+      "shape": "sphere",
+      "material": "water",
+      "sides": 20,
+      "radius": 0.45,
+      "pos": [
+        -31.5,
+        33.3,
+        97.5
+      ]
+    },
+    "drop2": {
+      "parent": "frame",
+      "shape": "sphere",
+      "material": "water",
+      "sides": 20,
+      "radius": 0.32,
+      "pos": [
+        -30.6,
+        33.3,
+        95.1
+      ]
+    },
+    "drop3": {
+      "parent": "frame",
+      "shape": "sphere",
+      "material": "water",
+      "sides": 20,
+      "radius": 0.55,
+      "pos": [
+        19,
+        33.3,
+        95
+      ]
+    },
+    "drop4": {
+      "parent": "frame",
+      "shape": "sphere",
+      "material": "water",
+      "sides": 20,
+      "radius": 1.22,
+      "pos": [
+        22.8,
+        33.3,
+        94.4
+      ]
+    },
+    "drop5": {
+      "parent": "frame",
+      "shape": "sphere",
+      "material": "water",
+      "sides": 20,
+      "radius": 0.36,
+      "pos": [
+        23.7,
+        33.3,
+        96.2
+      ]
+    },
+    "drop6": {
+      "parent": "frame",
+      "shape": "sphere",
+      "material": "water",
+      "sides": 20,
+      "radius": 0.39,
+      "pos": [
+        24.7,
+        33.3,
+        93
+      ]
+    },
+    "drop7": {
+      "parent": "frame",
+      "shape": "sphere",
+      "material": "water",
+      "sides": 20,
+      "radius": 0.24,
+      "pos": [
+        17.6,
+        33.3,
+        96.9
+      ]
+    },
+    "drop8": {
+      "parent": "frame",
+      "shape": "sphere",
+      "material": "water",
+      "sides": 20,
+      "radius": 1.1,
+      "pos": [
+        32,
+        33.3,
+        76
+      ]
+    },
+    "drop9": {
+      "parent": "frame",
+      "shape": "sphere",
+      "material": "water",
+      "sides": 20,
+      "radius": 0.45,
+      "pos": [
+        31.7,
+        33.3,
+        78
+      ]
+    },
+    "drop10": {
+      "parent": "frame",
+      "shape": "sphere",
+      "material": "water",
+      "sides": 20,
+      "radius": 0.35,
+      "pos": [
+        32.5,
+        33.3,
+        80
+      ]
+    }
+  }
+}

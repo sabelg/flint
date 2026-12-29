@@ -13,6 +13,20 @@ Short hashes point at the commits.
 
 ### Added
 
+- **Examples:** `examples/rio_grande_trail` builds a path-traced bicycle ride along 640 m of trail from
+  open survey data: scene, pictures, and films for the browser player.
+- **Characters:** `flint figure` builds a rigged, animated GLB from a `.flfig` text recipe: body and limb
+  cross-sections, typed hair strands, clothing shells, joints and clips. Review sheets need no GPU. The first
+  character is `examples/figure/wren.flfig`; the `flint-figure` skill explains the workflow.
+- **Characters:** recipes can hold expressions, cloth sheets, camera shots and choreography. `spring` rows run
+  hair, sashes and ribbons through Flint's spring solver, `aim` keeps ropes and kite lines attached, and
+  `flint figure faces` and `film` show the result. `--look anime` draws flat tones with ink lines.
+- **Characters:** the figure viewer can play faces and camera shots, and `pace` moves its floor at a walking speed.
+- **Characters:** looping clips with `spring` rows now end exactly where they began, and a `tube` along a chain
+  that runs down or forward, such as ankle to toe, follows its last joint fully.
+- **Examples:** `examples/flint_place` turns open map data into a town you can cycle, walk, drive and fly
+  through in the browser (Mojo WebAssembly physics, hand-written WebGPU). The first town is Aspen; the
+  `flint-place` skill explains how to build another.
 - Flint sketches can export interactive, offline WebGL pages with Mojo WebAssembly behavior. The gallery includes a Hilux diagnostic workshop and an editable Sunset Farm walkthrough with surveyed elevation, building footprints and USDA soil units.
 - **Docs and CI:** getting-started, ECS and gameplay guides, an expanded architecture map, this
   changelog, an API stability policy, `CONTRIBUTING.md`, the CPU-only `tools/ci.sh` and a GitHub

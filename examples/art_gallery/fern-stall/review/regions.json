@@ -1,0 +1,8 @@
+{
+  "view":"front","channelTolerance":12,
+  "regions":[
+    {"name":"handle","box":[235,84,326,134],"maxChangedFraction":0.01},
+    {"name":"cage","box":[242,182,318,297],"maxChangedFraction":0.02},
+    {"name":"glass","box":[263,193,299,289],"maxChangedFraction":0.01}
+  ]
+}

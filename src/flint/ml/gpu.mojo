@@ -24,7 +24,7 @@ from max._driver.max_license.device_context_dispatch.device_context import use_l
 from max.gpu.host._legacy._nvidia_cuda import CUDA
 from max.gpu.host._legacy._amdgpu_hip import HIP
 from std.memory import bitcast, stack_allocation
-from flint.platform.max_context import try_create_max_context as try_create_max_context
+from flint.platform.max_context import open_max_context, try_create_max_context as try_create_max_context
 from flint.ml.tensor import fptr_at, bf16_round, DT_F16, DT_BF16, DT_I8, DT_F32
 
 
@@ -2080,7 +2080,7 @@ struct GpuMatmul(Movable):
     var uploads: Int
 
     def __init__(out self) raises:
-        self = Self(DeviceContext())
+        self = Self(open_max_context())
 
     def __init__(out self, ctx: DeviceContext[]) raises:
         self.ctx = ctx

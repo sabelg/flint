@@ -1,4 +1,4 @@
-"""Hardware regression for native, ordered range compaction. Requires CUDA + Vulkan."""
+"""Hardware regression for native, ordered range compaction. Requires a CUDA or HIP GPU + Vulkan."""
 from std.memory import bitcast
 from std.testing import assert_equal, assert_true
 from max.gpu.host import DeviceContext
@@ -61,7 +61,8 @@ def main() raises:
     var ctx = DeviceContext()
     var vk = VulkanGpu()
     assert_true(vk.initialize())
-    var tl = SharedGpuTimeline.from_vulkan(vk, 0, shared_ctx=ctx, require_gpu_native=True)
+    var tl = SharedGpuTimeline.from_vulkan(vk, 0, shared_ctx=ctx)
+    assert_true(tl.is_synchronized())
     var sizes: Array[Int, 14] = [1, 3, 31, 32, 33, 63, 64, 65, 255, 256, 257, 1023, 1024, 1025]
     for n in sizes:
         check(n, ctx, vk, tl)

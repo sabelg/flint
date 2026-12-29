@@ -1,0 +1,5 @@
+# Coplanar control edges. The panel size and both camera centres are estimates in model metres.
+# x goes right across the wall, y down from the coping, relief toward the viewer.
+patch 5.405 1.36 320 80 0.10 6 0.089
+view input4.jpg 2.70 0.035 8.0  0 0 0 201.99 281.39  5.405 0 0 1244.58 279.58  5.405 1.36 0 1237.37 537.52  0 1.36 0 212.84 539.32
+view input5.jpg 0.92 -0.08 14.0  0 0 0 2286.9 1567.72  5.405 0 0 3320.24 1567.72  5.405 1.36 0 3317.16 1824.9  0 1.36 0 2293.98 1827.98

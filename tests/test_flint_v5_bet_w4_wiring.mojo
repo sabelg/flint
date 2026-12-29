@@ -159,12 +159,14 @@ def test_true_hardware_zero_copy_and_shared_context() raises:
         vk,
         0,
         shared_ctx=shared_ctx,
-        require_gpu_native=require_gpu,
+        # ROCm on Linux cannot import a Vulkan timeline: there the CPU carries it across.
+        require_gpu_native=require_gpu and shared_ctx.api() == "cuda",
     )
 
     if require_gpu or shared.is_zero_copy():
         assert_true(shared.is_zero_copy())
-        assert_true(tl.is_gpu_native())
+        assert_true(tl.is_synchronized())
+        assert_true(tl.is_gpu_native() or shared_ctx.api() != "cuda")
         assert_equal(shared.stream_handle, shared_stream)
         assert_equal(tl.default_stream, shared_stream)
 

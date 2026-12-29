@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#1d3028"><title>Fern Exchange · Asset review</title>
+<link rel="stylesheet" href="review.css"><script type="module" src="review.js"></script><script type="module" src="acceptance.js"></script></head>
+<body><header><a href="index.html">Fern Exchange</a><nav><a href="#comparison">Lantern</a><a href="#parts">Part checks</a><a href="#herbarium">Herbarium</a><a href="benchmark.html">Device test</a></nav></header>
+<main><section id="comparison"><h1>Lantern finish study</h1>
+<p class="lead">A brass cage, an amber globe, and a curved carry handle. Compare the finishes under the same shelf light.</p>
+<div class="controls"><label>Camera <select id="camera"><option value="front">Front</option><option value="side">Side</option><option value="aisle">Aisle</option><option value="mobile">Mobile aisle</option></select></label>
+<label>Revision <select id="candidate"><option value="polished">Polished brass</option><option value="lean">Lower-detail mesh</option><option value="fine">Full-detail mesh</option></select></label></div>
+<div class="pair"><figure><img id="anchor" src="review/approved/front.png" alt="Authored lantern from the selected camera"><figcaption>Authored finish</figcaption></figure>
+<figure><img id="revision" src="review/comparison/polished-front.webp" alt="Revised lantern from the same camera"><figcaption id="variant">Polished brass</figcaption></figure></div>
+<div class="caption"><span id="size"></span><a href="index.html?example=polished">Edit the two shelf lanterns ↗</a></div>
+<h2>Candidate measurements</h2><p>Each candidate uses the same shelf position and three desktop views. Frame intervals come from a 390 × 310 Chrome viewport using software WebGL.</p>
+<div class="table-wrap"><table><thead><tr><th>Candidate</th><th>GLB</th><th>Build / edit</th><th>Quote</th><th>Lowest silhouette overlap</th><th>Lowest appearance score</th><th>Median frame</th><th>Result</th></tr></thead><tbody id="rows"></tbody></table></div>
+<p><a href="review/comparison/report.json">Comparison data</a> · <a href="review/approved/identity.json">Reference cameras and dimensions</a></p></section>
+<section id="parts"><h2>Inspect the cage repair</h2>
+<p>Drag a box on the reference to mark the selected part. Red pixels show the difference on the candidate.</p>
+<div class="controls"><label>Part <select id="region"></select></label>
+<label>Candidate <select id="repairState"><option value="before">Missing rail</option><option value="after">Repaired rail</option></select></label>
+<button id="exportRegions">Download marked regions</button></div>
+<div class="pair"><figure><canvas id="mark" width="560" height="440" aria-label="Approved lantern. Drag to mark the selected part."></canvas><figcaption>Marked reference</figcaption></figure>
+<figure><canvas id="pixels" width="560" height="440"></canvas><figcaption id="verdict">Candidate difference</figcaption></figure></div>
+<p id="partResult" role="status"></p><a href="index.html?example=repair">Preview, apply, or undo the rail repair ↗</a></section>
+<section id="lightStudy"><h2>Material response to light</h2>
+<div class="controls"><label>Lighting <select id="rig"><option value="warm">Warm stall light</option><option value="cool">Cool daylight fill</option><option value="sweep">Moving light</option></select></label>
+<label>Finish <select id="finishStudy"><option value="polished">Polished brass</option><option value="frosted">Frosted glass</option></select></label></div>
+<div class="pair" id="stillPair"><figure><img id="lightOriginal" alt="Two authored lanterns"><figcaption>Authored pair</figcaption></figure>
+<figure><img id="lightEdit" alt="Control lantern on the left and revised lantern on the right"><figcaption>Revised right lantern</figcaption></figure></div>
+<figure class="room" id="movingPair" hidden><img id="sweepFrame" alt="Two synchronized lamp pairs under a moving light"><figcaption>Authored pair on the left. The far-right lantern carries the selected finish.</figcaption></figure>
+<p id="lightScore"></p></section><section id="herbarium"><h2>Reconstructing the Herbarium</h2><p>Three editable props placed from a calibrated render of the stall. Select an object to inspect its image bounds, supporting surface, and hidden faces.</p>
+<div class="controls"><label>Image <select id="photo"><option value="image">Source with annotations</option><option value="cleanPlate">Clean plate</option><option value="rebuilt">Reconstructed scene</option></select></label>
+<label>Object <select id="object"></select></label></div>
+<figure class="room"><img id="roomImage" src="review/herbarium/source.webp" alt="Herbarium counter and upper shelf"><div id="box" aria-hidden="true"></div></figure>
+<p id="detail"></p><a href="market.html?example=herbarium">Walk into the editable Herbarium ↗</a>
+<h2>Check the second camera</h2><p>The camera looks across the counter from the aisle. Gold boxes mark the observed outlines. Teal boxes mark the projections of the frozen layout.</p>
+<div class="controls"><label>Layout <select id="holdout"><option value="reconstruction">Reconstructed</option><option value="subtle-error">Crate 6 cm farther back</option><option value="depth-error">Crate 12 cm farther back</option></select></label>
+<label>Camera <select id="holdCamera"><option value="aisle">Held-out aisle</option><option value="front">Original placement view</option></select></label></div>
+<img class="holdout-image" id="heldImage" alt="Aisle image with observed and projected object boxes"><p id="heldResult"></p>
+</section><p id="status" role="status"></p>
+</main></body></html>

@@ -5,6 +5,7 @@ from max.gpu import block_idx, block_dim, global_idx, thread_idx
 from max.gpu.sync import barrier
 from std.memory import unsafe_stack_allocation
 from max.gpu.host import DeviceBuffer, DeviceContext
+from flint.platform.max_context import open_max_context
 from max.gpu.primitives.warp import shuffle_xor
 from flint.ml.tensor import Tensor
 from flint.ml.safetensors import SafeTensorWeights
@@ -179,7 +180,7 @@ struct UltraTexVaeGpu(Movable):
     var biases: List[DeviceBuffer[DType.float32]]
 
     def __init__(out self) raises:
-        self.ctx = DeviceContext()
+        self.ctx = open_max_context()
         self.names = Dict[String, Int]()
         self.kernels = List[DeviceBuffer[DType.float32]]()
         self.biases = List[DeviceBuffer[DType.float32]]()

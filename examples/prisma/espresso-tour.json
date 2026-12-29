@@ -1,0 +1,9 @@
+{
+  "stops": [
+    {"name":"The machine","at":0,"hold":0.5,"eye":[465,364,760],"target":[0,138,9],"fov":27.6},
+    {"name":"Pressure gauge","at":3.5,"hold":0.6,"eye":[-116,272,452],"target":[0,215,76],"fov":23},
+    {"name":"The pour","at":7,"hold":0.7,"eye":[94,148,384],"target":[0,83,140],"fov":24},
+    {"name":"Drip tray","at":10,"hold":0.45,"eye":[-182,215,365],"target":[0,42,107],"fov":32},
+    {"name":"Lever profile","at":14,"eye":[-623,345,552],"target":[0,143,16],"fov":31}
+  ]
+}

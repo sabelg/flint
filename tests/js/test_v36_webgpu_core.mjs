@@ -359,6 +359,69 @@ async function runUnitTests() {
   assert.equal(renderer.getStats().transparentDraws, 3, "lookdevGlass must route draws to transparentDraws");
 
   renderer.dispose();
+
+  // Use the mock to hold maps across frames and complete them out of order.
+  mockFeatures.add("timestamp-query");
+  mockDevice.createQuerySet = () => ({destroy() {}});
+  const enc = mockDevice.createCommandEncoder;
+  const newBuffer = mockDevice.createBuffer;
+  const maps = [], staging = [];
+  let submits = 0;
+  mockDevice.queue.submit = () => submits++;
+  mockDevice.createCommandEncoder = () => ({
+    ...enc(), resolveQuerySet() {},
+    copyTextureToBuffer(_src, dst) {
+      assert.equal(dst.bytesPerRow, 256);
+      new Uint8Array(dst.buffer.range).set([1, 2, 3, 4], 256);
+    },
+  });
+  mockDevice.createBuffer = d => {
+    if (!(d.usage & 1)) return newBuffer(d);
+    const slot = {
+      range: new ArrayBuffer(d.size),
+      mapAsync() {
+        assert(!this.busy);
+        this.busy = true;
+        return new Promise((ok, fail) => maps.push({ ok, fail: e => { this.busy = false; fail(e); } }));
+      },
+      getMappedRange() { return this.range; },
+      unmap() { this.busy = false; },
+      destroy() { assert(!this.dead); this.dead = true; },
+    };
+    staging.push(slot);
+    return slot;
+  };
+  const prof = await mockApi.createFlintWebGPURenderer(mockCanvas, {profile:true});
+  const outputTexture = {width:3, height:2, dimension:"2d", depthOrArrayLayers:1, sampleCount:1,
+    format:"bgra8unorm", usage:17, createView() { return {}; }};
+  const capture = () => prof.captureFrame({outputTexture});
+  assert.throws(() => prof.captureFrame({}), /COPY_SRC/);
+  assert.throws(() => prof.captureFrame({outputTexture, width:2}), /dimensions/);
+  const shots = [capture(), capture(), capture()];
+  assert.equal(capture(), null);
+  assert.equal(submits, 3);
+  prof.renderFrame({}, 3); // Extra array callback arguments must be ignored.
+  assert.equal(submits, 4);
+  assert.equal(prof.getStats().profileDrops, 1);
+  assert.equal(prof.getStats().captureRetries, 1);
+  assert.equal(staging.length, 6);
+  maps[4].ok(); maps[5].ok();
+  const pixels = await shots[2];
+  assert.equal(pixels.length, 24);
+  assert.deepEqual([...pixels.slice(12,16)], [3,2,1,4]);
+  maps[0].ok(); maps[1].ok(); maps[2].ok(); maps[3].fail(Error("capture failed"));
+  await shots[0];
+  await assert.rejects(shots[1], /capture failed/);
+  assert.equal(prof.getStats().profiledFrame, 3);
+  assert.equal(prof.getStats().profileSamples, 3);
+  const pending = capture();
+  assert.equal(staging.length, 6, "staging buffers should be reused");
+  prof.dispose();
+  maps[6].ok(); maps[7].ok();
+  await assert.rejects(pending, /unavailable/);
+  assert(staging.every(slot => slot.dead));
+  assert.equal(prof.getStats().profiledFrame, 3);
+  assert.throws(capture, /renderer state/);
   console.log("[UNIT] All Node.js v36 WebGPU core unit tests PASSED (max oct-normal err:", maxErrDeg.toFixed(5), "deg)");
 }
 
@@ -423,6 +486,50 @@ async function runBrowserWebGpuSmoke() {
       const adapterFeatures = [...adapter.features];
       const adapterVendor = adapter.info?.vendor || "unknown";
 
+      // Compare the downsamplers on identical, deterministic HDR input.
+      // Read all mip levels including a partial workgroup at both edges.
+      async function checkBloomReduction(device, f16) {
+        const width = 257, height = 145;
+        const tex = device.createTexture({ size:[width,height], format:"rgba16float",
+          usage:GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+        const pixels = new Uint16Array(width * height * 4);
+        for (let i=0; i<pixels.length; i++) pixels[i] = f32ToF16(((i*457)%2017) / 300);
+        device.queue.writeTexture({texture:tex}, pixels, {bytesPerRow:width*8}, [width,height]);
+        const params = device.createBuffer({size:32, usage:GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST});
+        device.queue.writeBuffer(params,0,new Float32Array([1,.5,.5,1,1/width,1/height,0,0]));
+        const filter = device.createSampler({minFilter:"linear",magFilter:"linear"});
+        const mips = Array.from({length:4},(_,i)=>device.createTexture({
+          size:[width>>(i+1),height>>(i+1)],format:"rgba16float",
+          usage:GPUTextureUsage.STORAGE_BINDING|GPUTextureUsage.COPY_SRC,
+        }));
+        const stride = 1024;
+        const size = stride * mips.reduce((n,t)=>n+t.height,0);
+        async function sample(wide) {
+          const module = device.createShaderModule({code:buildBloomSpdDownWGSL(f16,true,wide)});
+          const pipeline = await device.createComputePipelineAsync({layout:"auto",compute:{module,entryPoint:"bloomSpdDown"}});
+          const group = device.createBindGroup({layout:pipeline.getBindGroupLayout(0),
+            entries:[{buffer:params},tex.createView(),filter,...mips.map(m=>m.createView())]
+              .map((resource,binding)=>({resource,binding}))});
+          const staging = device.createBuffer({size,usage:GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST});
+          const enc=device.createCommandEncoder(), pass=enc.beginComputePass();
+          pass.setPipeline(pipeline);pass.setBindGroup(0,group);
+          pass.dispatchWorkgroups(Math.ceil(width/64),Math.ceil(height/64));pass.end();
+          let offset=0;
+          for (const texture of mips) {
+            enc.copyTextureToBuffer({texture},{buffer:staging,bytesPerRow:stride,offset},[texture.width,texture.height]);
+            offset+=stride*texture.height;
+          }
+          device.queue.submit([enc.finish()]);
+          await staging.mapAsync(GPUMapMode.READ);
+          const copy = new Uint8Array(staging.getMappedRange()).slice();
+          staging.unmap();staging.destroy();
+          return copy;
+        }
+        const a=await sample(false), b=await sample(true);
+        if (!a.some(v=>v) || a.some((v,i)=>v!==b[i])) throw Error("Wide bloom changed an HDR mip");
+        tex.destroy();params.destroy();mips.forEach(m=>m.destroy());
+      }
+
       // 1. Validate EVERY WGSL shader variant directly against real Dawn/Vulkan compiler
       async function testShaderModules(useF16, useSubgroups) {
         const adp = await navigator.gpu.requestAdapter({ powerPreference: "high-performance" });
@@ -431,6 +538,10 @@ async function runBrowserWebGpuSmoke() {
         if (useSubgroups && adp.features.has("subgroups")) reqFeats.push("subgroups");
         if (adp.features.has("rg11b10ufloat-renderable")) reqFeats.push("rg11b10ufloat-renderable");
         const dev = await adp.requestDevice({ requiredFeatures: reqFeats });
+        if (reqFeats.includes("subgroups") && adp.info.subgroupMinSize >= 16) {
+          await checkBloomReduction(dev, false);
+          if (reqFeats.includes("shader-f16")) await checkBloomReduction(dev, true);
+        }
         const errs = [];
         dev.addEventListener("uncapturederror", (ev) => errs.push(ev.error?.message || String(ev.error)));
 
@@ -673,15 +784,18 @@ async function runBrowserWebGpuSmoke() {
           format: outFmt,
           usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
         });
+        let captured;
         for (let f = 0; f < 4; f++) {
-          renderer.renderFrame({
+          const view = {
             outputTexture: f === 2 ? null : outTex, // frame 2 exercises live -srgb swapchain postFastPipeline!
             width: 256, height: 256,
             viewProj: vp, eye: [0, 2, 5],
             time: f * 0.016,
             draws, geometry: [mesh, waterMesh, wideMesh], lightRows: lights,
             lookdevState: { bloomIntensity: 0.35, waterEnabled: f === 1 },
-          });
+          };
+          if (f === 3) captured = renderer.captureFrame(view);
+          else renderer.renderFrame(view);
           await dev.queue.onSubmittedWorkDone();
           if (f === 0) await new Promise((r) => setTimeout(r, 80)); // let async override pipelines finish compiling
         }
@@ -693,6 +807,14 @@ async function runBrowserWebGpuSmoke() {
         await readBuf.mapAsync(GPUMapMode.READ);
         const px = new Uint8Array(readBuf.getMappedRange().slice(0));
         readBuf.unmap();
+        // Compare the in-frame copy against an independent texture read.
+        const rgba = await captured;
+        if (rgba?.length !== px.length) throw Error("Capture size mismatch");
+        const bgra = outFmt.startsWith("bgra");
+        for (let i = 0; i < px.length; i++) {
+          const channel = bgra && (i & 1) === 0 ? i ^ 2 : i;
+          if (rgba[i] !== px[channel]) throw Error("Capture differs at byte " + i);
+        }
         let nonZero = 0, sumLum = 0;
         for (let i = 0; i < px.length; i += 4) {
           const lum = px[i] + px[i + 1] + px[i + 2];
@@ -700,6 +822,25 @@ async function runBrowserWebGpuSmoke() {
           sumLum += lum;
         }
         const stats = renderer.getStats();
+        if (stats.frameSubmissions !== 4 || stats.captureFrames !== 1 || stats.profileErrors)
+          throw Error("Unexpected submit, capture or profile count");
+        if (dev.features.has("timestamp-query") && !(stats.profileSamples > 0 && stats.gpuFrameMs > 0))
+          throw Error("Missing asynchronous GPU profile");
+        // Read back a real queue callback and GPU endpoint association
+        // without mapping anything from inside the submission loop.
+        if (dev.features.has("timestamp-query")) {
+          await renderer.runFrames(12, i => renderer.renderFrame({
+            outputTexture: outTex, width: 256, height: 256, viewProj: vp,
+            time: (i+4)/60, draws, geometry: [mesh, waterMesh, wideMesh], lightRows: lights,
+          }), { maxBatchesInFlight: 1 });
+          for (let i=0; i<50 && renderer.getSchedulingStats().gpuCompletion?.gpuIntervalMs == null; i++)
+            await new Promise(resolve => setTimeout(resolve, 5));
+          const q = renderer.getSchedulingStats(), profile = renderer.getStats();
+          if (q.completions !== 6 || !(q.gpuCompletion?.gpuIntervalMs > 0) ||
+              !Number.isFinite(q.gpuCompletion.deliveryDeltaMs) || !(profile.gpuTiming?.activeMs > 0) ||
+              !(profile.profileReadbackMs >= 0) || profile.frameSubmissions !== 16 || profile.profileErrors)
+            throw Error("Missing or invalid in-flight timing feedback " + JSON.stringify(q));
+        }
         const caps = renderer.capabilities;
         outTex.destroy();
         readBuf.destroy();

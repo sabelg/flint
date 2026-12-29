@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>The suites · Aspen Square</title>
+<link rel="icon" href="data:,">
+<style>
+:root{color-scheme:light;--ink:#19382f;--paper:#f7f5ee;--line:#cccac0;--muted:#55695f}
+*{box-sizing:border-box}
+body{font:15px/1.4 system-ui,sans-serif;color:var(--ink);background:var(--paper);margin:0;padding:0 max(5vw,env(safe-area-inset-left)) max(100px,env(safe-area-inset-bottom))}
+main,header{max-width:1540px;margin:auto}
+header,a.brand,.row,.bar,.caption,form{display:flex;align-items:center;gap:12px}
+header,.row,.bar,.caption{justify-content:space-between}
+header{height:86px;border-bottom:1px solid var(--line)}
+a{color:inherit;text-decoration:none}
+.brand{font:25px Georgia,serif;letter-spacing:-.8px}
+.brand svg{width:52px;height:34px;stroke:#916b3d;stroke-width:1.25;fill:none;stroke-linejoin:round}
+.walk{font-size:14px;border:1px solid #a7b0a3;padding:10px 17px;border-radius:40px}
+.walk:hover,.walk:focus{background:var(--ink);color:white}
+.row{margin:40px 0 28px;align-items:flex-end}
+h1{font:normal clamp(47px,5.5vw,85px)/1 Georgia,serif;letter-spacing:-.045em;margin:8px 0 0}
+.eyebrow,.info,#total,footer{font-size:11px;letter-spacing:.135em;text-transform:uppercase;font-weight:550;color:var(--muted)}
+.eyebrow{color:#885929}
+form{align-items:stretch}
+input,select{font:inherit;background:#fffdf7;border:1px solid var(--line);color:var(--ink);border-radius:7px;padding:12px;min-width:0}
+input{width:255px}select{min-height:45px}
+.bar{margin:0 0 20px;color:var(--muted)}
+.switch{display:inline-flex;border-bottom:1px solid var(--line);gap:24px}
+.switch button{font:inherit;color:var(--muted);border:0;border-bottom:2px solid transparent;background:transparent;padding:10px 0;cursor:pointer;margin-bottom:-1px}
+.switch button[aria-pressed=true]{border-color:#916b3d;color:var(--ink);font-weight:590}
+.switch button:hover{color:#86582a}
+@media(max-width:385px){.switch{gap:12px}.bar{gap:4px}#total{letter-spacing:.05em}}
+#grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:32px 1.6vw}
+figure{margin:0}
+.photo{background:#ded8cb;overflow:hidden;aspect-ratio:8/5;border-radius:5px}
+img{display:block;width:100%;height:100%;object-fit:cover;transition:transform .44s ease}
+.caption{font:clamp(21px,1.95vw,31px)/1.2 Georgia,serif;letter-spacing:-.025em;margin:9px 0 4px}
+.caption span{color:#996b3e;margin-right:.5em;font-variant-numeric:lining-nums}
+.caption:after{content:'↗';font:18px system-ui}
+.info{font-size:10px;letter-spacing:.08em}
+#grid a:hover img,#grid a:focus-visible img{transform:scale(1.035)}
+#grid a:hover .caption{color:#86582a}
+footer{margin-top:40px;border-top:1px solid var(--line);padding-top:22px}
+#empty{font:24px/1.4 Georgia,serif;margin-top:3rem}
+@media(min-width:1650px){#grid{grid-template-columns:repeat(4,minmax(0,1fr))}}
+@media(max-width:960px){.row{align-items:stretch;flex-direction:column;margin:26px 0 16px;gap:20px}form input{flex:1}#grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:24px 16px}.caption{font-size:23px}}
+@media(max-width:600px){header{height:69px}.brand{font-size:21px;gap:7px!important}.brand svg{width:36px}.walk{font-size:13px;padding:9px 12px}input,select{font-size:16px;padding:9px 7px}form{gap:6px}.bar{font-size:13px}#grid{grid-template-columns:1fr;gap:25px}.caption{font-size:25px}.info{letter-spacing:.09em}.eyebrow,#total{font-size:10px}.row{margin-top:24px}.caption:after{font-size:19px}}
+@media(prefers-reduced-motion:reduce){img{transition:none}#grid a:hover img{transform:none}}
+#planNote{font:italic 17px/1.4 Georgia,serif;margin:0 0 22px;color:var(--muted)}
+@media(max-width:650px){.bar{gap:10px;flex-wrap:wrap;justify-content:flex-start}.switch{width:100%;gap:0;justify-content:space-between}.switch button{font-size:clamp(12px,3.3vw,15px);padding:13px 0}#total{margin-left:auto}#planNote{font-size:15px}}
+</style></head>
+<body><header>
+<a class="brand" href="/"><svg aria-hidden="true" viewBox="0 0 64 40"><path d="M2 32 19 10l8 10L38 4l24 28H2Zm12-15 6 1 2-4m7 4 7 3 3-8 6 6 3-3M14 32l13-12 4 5 5-4 12 11M4 36h56"/></svg>Aspen Square</a>
+<a class="walk" href="/">Hotel entrance ↗</a>
+</header><main>
+<div class="row"><div><div class="eyebrow">Aspen, Colorado &nbsp; / &nbsp; Flint v37</div><h1>The suites</h1></div>
+<form role="search"><input type="search" id="find" aria-label="Room number or name" placeholder="Room number or name" autocomplete="off"><select id="building" aria-label="Building"><option value="">Both buildings</option><option>Cooper</option><option>Durant</option></select></form></div>
+<div class="bar"><div class="switch" role="group" aria-label="Preview">
+<button id="mainView" type="button" aria-pressed="true">Suite views</button>
+<button id="sleepView" type="button" aria-pressed="false">Bedrooms</button>
+<button id="deckView" type="button" aria-pressed="false">Balconies</button>
+<button id="planView" type="button" aria-pressed="false">Floor plans</button></div><span id="total" aria-live="polite">100 suites</span></div>
+<p id="planNote" hidden>Walk in from the left toward the balcony. These diagrams show the 3D interiors, including original designs where hotel plans were unavailable.</p>
+<div id="grid">@@SUITES@@</div>
+<p id="empty" hidden>No match. Try a different name, room number or building.</p>
+<footer>Independent 3D interpretation &nbsp; · &nbsp; Views and plans from Flint v37</footer>
+</main><script>
+const search=document.querySelector('#find'),building=document.querySelector('#building');
+const cards=[...document.querySelectorAll('#grid a')];
+const options=new URLSearchParams(location.search);
+const graphics=['fixed','fast','auto','low','high'].filter(k=>options.has(k)).join('&');
+if(graphics)for(const a of document.querySelectorAll('.brand,.walk'))a.href='/?'+graphics;
+const tabs={'':['mainView','primary',''],'#bedrooms':['sleepView','bed','&bed=1'],'#balconies':['deckView','deck','&deck=1'],'#plans':['planView','plan','&entry']};
+function preview(){
+  const [active,source,params]=Object.hasOwn(tabs,location.hash)?tabs[location.hash]:tabs[''];
+  document.querySelector('#planNote').hidden=source!=='plan';
+  for(const [id] of Object.values(tabs))document.getElementById(id).setAttribute('aria-pressed',String(id===active));
+  for(const card of cards){
+    const pic=card.querySelector('img');
+    if(pic.getAttribute('src')!==pic.dataset[source])pic.src=pic.dataset[source];
+    pic.alt=source==='plan'?'Layout of suite '+card.dataset.room:'';
+    card.href='/?room='+card.dataset.room+'&day'+params+(graphics?'&'+graphics:'');
+  }
+}
+for(const [hash,[id]] of Object.entries(tabs)){
+  document.getElementById(id).onclick=()=>{
+    history.replaceState(null,'',location.pathname+location.search+hash);
+    preview();
+  };
+}
+preview();window.addEventListener('hashchange',preview);
+function filter(){
+ const q=search.value.trim().toLowerCase();let n=0;
+ for(const card of cards){
+  card.hidden=!!((building.value&&card.dataset.house!==building.value)||!card.textContent.toLowerCase().includes(q));
+  if(!card.hidden)n++;
+ }
+ document.querySelector('#total').textContent=n+(n===1?' suite':' suites');
+ document.querySelector('#empty').hidden=n!==0;
+}
+document.querySelector('form').onsubmit=e=>{e.preventDefault();filter()};
+search.oninput=filter;building.onchange=filter;window.addEventListener('pageshow',filter);filter();
+</script></body></html>

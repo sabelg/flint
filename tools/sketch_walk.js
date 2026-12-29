@@ -1,7 +1,8 @@
 // One captured pointer per control lets either thumb touch first.
-function createFlintWalkControls({surface, pad, onLook, onTap, onStick, onReset}) {
+function createFlintWalkControls({surface, pad, onLook, onTap, onStick, onReset, enabled = () => true}) {
   const owners = new Map();
   const suppress = event => {
+    if (!enabled()) return;
     event.stopImmediatePropagation();
     if (event.cancelable) event.preventDefault();
   };
@@ -27,6 +28,7 @@ function createFlintWalkControls({surface, pad, onLook, onTap, onStick, onReset}
   const options = {capture:true, passive:false};
   for (const element of [pad, surface]) {
     element.addEventListener("pointerdown", e => {
+      if (!enabled()) return;
       suppress(e);
       if (owners.has(element) || (e.pointerType === "mouse" && e.button !== 0)) return;
       if (element === surface) surface.focus({preventScroll:true});
@@ -35,6 +37,7 @@ function createFlintWalkControls({surface, pad, onLook, onTap, onStick, onReset}
       if (element === pad) stick(e);
     }, options);
     element.addEventListener("pointermove", e => {
+      if (!enabled()) return;
       suppress(e);
       const p = owners.get(element);
       if (p?.id !== e.pointerId) return;
@@ -46,7 +49,8 @@ function createFlintWalkControls({surface, pad, onLook, onTap, onStick, onReset}
     }, options);
     for (const type of ["pointerup","pointercancel","lostpointercapture"]) {
       element.addEventListener(type, e => {
-        suppress(e);
+        if (!enabled()) return;
+      suppress(e);
         const p = owners.get(element);
         if (p?.id !== e.pointerId) return;
         const tapped = element === surface && type === "pointerup" &&

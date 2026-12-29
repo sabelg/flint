@@ -1180,8 +1180,13 @@ COMMAND_REGISTRY: Tuple[Dict[str, str], ...] = (
     {"name": "threert", "handler": "native", "category": "Creative & Procedural Tools", "usage": "threert [scene|all] [--merged] [--verify-vulkan]", "summary": "ThreeRT flat Scene-Packet Bridge, CIELAB dE76 & Hybrid RT vs Raster Vulkan bench"},
     {"name": "wgsl", "handler": "native", "category": "Creative & Procedural Tools", "usage": "wgsl [preset|--opt N|--check-spirv|--verify-vulkan]", "summary": "Pure-Mojo 1.3 -> WebGPU WGSL + full-body SPIR-V 1.5 compiler & GB10 verifier"},
     {"name": "web", "handler": "native", "category": "Creative & Procedural Tools", "usage": "web <build|dev|run|new|check|deploy> <project> [options]", "summary": "Scaffold, check, JIT-run, build (WASM+WGSL+SPIR-V) & deploy Pure-Mojo web apps"},
+    {"name": "scan", "handler": "native", "category": "Creative & Procedural Tools", "usage": "scan <demos|inspect|reconstruct>", "summary": "Pure-Mojo Scan-to-CAD Drone Harness (PLY/PCD/GLB -> B-Rep/STEP/DXF)"},
+    {"name": "arch", "handler": "native", "category": "Creative & Procedural Tools", "usage": "arch <zoning|program|axon|bom|verify>", "summary": "Pure-Mojo Architectural Suite (3D zoning, space programming, HLR axon & CSI BOM)"},
+    {"name": "char", "handler": "native", "category": "Creative & Procedural Tools", "usage": "char <groom-presets|groom-bind|wardrobe-demo|fit-capsules|audit-glb>", "summary": "Pure-Mojo Character Groom (.cbhair/.cbbind), Wardrobe Conforming & GLB Conformance Guard"},
+    {"name": "figure", "handler": "native", "category": "Creative & Procedural Tools", "usage": "figure <check|build|view|strip|faces|film> RECIPE.flfig", "summary": "Rigged characters from cross-section tables, with multi-angle review sheets and GLB export"},
+    {"name": "motion", "handler": "native", "category": "Creative & Procedural Tools", "usage": "motion <eases|spring|stagger|timeline|morph>", "summary": "Pure-Mojo Anime v4 Motion Engine (easings, perceptual springs, 2D staggers, additive timelines & morphs)"},
     {"name": "dxf", "handler": "native", "category": "Creative & Procedural Tools", "usage": "dxf <inspect|export|diff|extrude|viewer|ortho>", "summary": "ASCII DXF inspect/diff, B-Rep extrude, orthographic projection & CAD HTML viewer"},
-    {"name": "unrender", "handler": "native", "category": "Creative & Procedural Tools", "usage": "unrender <camera|residuals|walk-clearance|fit|certify> [options]", "summary": "Inverse-rendering camera VP solver, residuals, walk-clearance, PBR fit & asset certification"},
+    {"name": "unrender", "handler": "native", "category": "Creative & Procedural Tools", "usage": "unrender <camera|multiview|reconstruct|residuals|walk-clearance|fit|certify> [options]", "summary": "Inverse-rendering camera VP solver, residuals, walk-clearance, PBR fit & asset certification"},
     {"name": "rig", "handler": "native", "category": "Creative & Procedural Tools", "usage": "rig <spec|eval|inertia|contact-sheet>", "summary": "Rig-Pipe DSL, SDLS/FABRIK IK, inertia & contact sheet"},
     {"name": "game", "handler": "native", "category": "Creative & Procedural Tools", "usage": "game <list|verify|arena>", "summary": "Dual Human/RL AgentEnv verifier & AI Practice Arena"},
     {"name": "meshqa", "handler": "native", "category": "Creative & Procedural Tools", "usage": "meshqa <analyze|repair|prompts|scale|auth-test>", "summary": "Mesh QA/repair, expert 3D prompts, scale & MCP auth"},
@@ -1222,6 +1227,7 @@ COMMAND_REGISTRY: Tuple[Dict[str, str], ...] = (
     {"name": "cycles", "handler": "flint.sh", "category": "Interactive & Studio", "usage": "cycles <live|render|query> ...", "summary": "Pure-Mojo TidalCycles-style live pattern synth"},
     {"name": "shot", "handler": "flint.sh", "category": "Interactive & Studio", "usage": "shot", "summary": "Render deterministic headless PNG to build/shots/flint_spark.png"},
     {"name": "character-course", "handler": "flint.sh", "category": "Interactive & Studio", "usage": "character-course [--capture|--frames|--recovery-bench]", "summary": "Play, capture or benchmark the character course"},
+    {"name": "prisma", "handler": "flint.sh", "category": "Creative & Procedural Tools", "usage": "prisma <inspect|live|set|diff|preview|render|export|import|validate|benchmark|suite|compare|cycles|view|web|gallery|animate|lab> ...", "summary": "Author Prisma Studio scenes and render on MAX, CPU or WebGPU"},
     {"name": "model", "handler": "flint.sh", "category": "Interactive & Studio", "usage": "model <RECIPE>", "summary": "Inspect and export a parametric model recipe"},
     {"name": "fern", "handler": "flint.sh", "category": "Interactive & Studio", "usage": "fern <IMAGE> <PREFIX>", "summary": "Bake an upright frond into near, medium and far GLBs"},
     {"name": "first-art-edit", "handler": "flint.sh", "category": "Interactive & Studio", "usage": "first-art-edit", "summary": "Repaint the miniature car starter sketch"},
@@ -5830,6 +5836,97 @@ def _cmd_wgsl(argv: Sequence[str]) -> int:
     return _run_cad_v6_tool(["mojo-wgsl", *list(argv)], name="wgsl")
 
 
+def _cmd_scan(argv: Sequence[str]) -> int:
+    """Pure-Mojo Scan-to-CAD Drone Harness CLI (`demos`, `inspect`, `reconstruct`)."""
+    return _run_mojo_tool(
+        argv,
+        name="scan",
+        description="Pure-Mojo Scan-to-CAD Drone Harness: PLY/PCD/GLB point-cloud inspection, fitting & STEP/GLB/DXF export.",
+        actions=("demos", "inspect", "reconstruct"),
+        tool_src_name="scan_tool.mojo",
+        bin_name="flint-scan",
+        dep_sources=(
+            ROOT / "src" / "flint" / "assets" / "point_cloud.mojo",
+            ROOT / "src" / "flint" / "procedural" / "scan_cad.mojo",
+            ROOT / "src" / "flint" / "procedural" / "brep.mojo",
+            ROOT / "src" / "flint" / "procedural" / "brep_assembly.mojo",
+            ROOT / "src" / "flint" / "procedural" / "step_export.mojo",
+            ROOT / "src" / "flint" / "procedural" / "dxf.mojo",
+        ),
+    )
+
+
+def _cmd_figure(argv: Sequence[str]) -> int:
+    """Character recipe CLI (`check`, `build`, `view`, `strip`, `faces`, `film`)."""
+    return _run_mojo_tool(
+        argv,
+        name="figure",
+        description="Build a rigged character from a .flfig table recipe, review it from every side and export a GLB.",
+        actions=("check", "build", "view", "strip", "faces", "film"),
+        tool_src_name="figure_tool.mojo",
+        bin_name="flint-figure",
+        dep_sources=(
+            ROOT / "src" / "flint" / "procedural" / "figure_recipe.mojo",
+            ROOT / "src" / "flint" / "render" / "figure_review.mojo",
+        ),
+        require_path=True,
+        path_help="Character recipe (.flfig).",
+    )
+
+
+def _cmd_arch(argv: Sequence[str]) -> int:
+    """Pure-Mojo Architectural Studio CLI (`zoning`, `program`, `axon`, `bom`, `verify`)."""
+    return _run_mojo_tool(
+        argv,
+        name="arch",
+        description="Pure-Mojo Architectural Suite: 3D zoning envelopes, workplace space programming, HLR axon thinline sheets, 1:1 CSI BOM & code checks.",
+        actions=("zoning", "program", "axon", "bom", "verify"),
+        tool_src_name="arch_tool.mojo",
+        bin_name="flint-arch",
+        dep_sources=(
+            ROOT / "src" / "flint" / "procedural" / "arch_studio.mojo",
+            ROOT / "src" / "flint" / "procedural" / "floorplan.mojo",
+            ROOT / "src" / "flint" / "procedural" / "brep.mojo",
+            ROOT / "src" / "flint" / "procedural" / "brep_assembly.mojo",
+            ROOT / "src" / "flint" / "procedural" / "step_export.mojo",
+            ROOT / "src" / "flint" / "procedural" / "dxf.mojo",
+        ),
+    )
+
+
+def _cmd_char(argv: Sequence[str]) -> int:
+    """Pure-Mojo Character Groom, Wardrobe & GLB Conformance CLI."""
+    return _run_mojo_tool(
+        argv,
+        name="char",
+        description="Pure-Mojo Character Studio: .cbhair/.cbbind canonical grooms, Cosserat hair physics, wardrobe conforming, body culling, bone capsules & GLB conformance guard.",
+        actions=("groom-presets", "groom-bind", "wardrobe-demo", "fit-capsules", "audit-glb"),
+        tool_src_name="char_tool.mojo",
+        bin_name="flint-char",
+        dep_sources=(
+            ROOT / "src" / "flint" / "anim" / "groom_v5.mojo",
+            ROOT / "src" / "flint" / "anim" / "wardrobe_fit.mojo",
+            ROOT / "src" / "flint" / "physics" / "bvh.mojo",
+            ROOT / "src" / "flint" / "assets" / "glb_writer.mojo",
+        ),
+    )
+
+
+def _cmd_motion(argv: Sequence[str]) -> int:
+    """Pure-Mojo Anime v4 Unified Motion Engine CLI."""
+    return _run_mojo_tool(
+        argv,
+        name="motion",
+        description="Pure-Mojo Unified Motion Engine: full easings, cubic-bezier, perceptual springs, 1D/2D grid staggers, additive timelines & polyline morphing.",
+        actions=("eases", "spring", "stagger", "timeline", "morph"),
+        tool_src_name="motion_tool.mojo",
+        bin_name="flint-motion",
+        dep_sources=(
+            ROOT / "src" / "flint" / "core" / "anime.mojo",
+        ),
+    )
+
+
 def _cmd_rig(argv: Sequence[str]) -> int:
     """Pure-Mojo headless rigging, kinematics, exact inertia & 8-frame contact-sheet CLI."""
     return _run_mojo_tool(
@@ -5947,9 +6044,22 @@ def _cmd_dxf(argv: Sequence[str]) -> int:
 
 
 def _cmd_unrender(argv: Sequence[str]) -> int:
-    """Pure-Mojo inverse-rendering CLI (`flint unrender <camera|residuals|walk-clearance|fit|certify>`) backed by `tools/unrender_tool.mojo`."""
+    """Pure-Mojo inverse-rendering CLI (`flint unrender <camera|multiview|reconstruct|residuals|walk-clearance|fit|certify>`) backed by `tools/unrender_tool.mojo`."""
+    if argv and argv[0] == "reconstruct":
+        if __package__:
+            from . import reconstruct
+        else:
+            import reconstruct
+        return reconstruct.run(argv[1:], ROOT, _resolve_mojo_env, _compile_mojo_incremental, _newest_mojo_mtime)
+    if argv and argv[0] == "multiview":
+        if __package__:
+            from . import unrender_views
+        else:
+            import unrender_views
+        return unrender_views.run(argv[1:], ROOT, _resolve_mojo_env, _compile_mojo_incremental, _newest_mojo_mtime)
     p = argparse.ArgumentParser(
         prog="flint unrender",
+        epilog="Use flint unrender multiview --help for landmark surveys or flint unrender reconstruct --help for dense surface capture.",
         description="Inverse-rendering camera VP solver, spatial residuals, walk-clearance audit, closed-loop PBR fit & asset certification.",
     )
     p.add_argument(
@@ -8312,6 +8422,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _cmd_threert(rest)
         if sub == "wgsl":
             return _cmd_wgsl(rest)
+        if sub == "scan":
+            return _cmd_scan(rest)
+        if sub == "arch":
+            return _cmd_arch(rest)
+        if sub == "char":
+            return _cmd_char(rest)
+        if sub == "motion":
+            return _cmd_motion(rest)
+        if sub == "figure":
+            return _cmd_figure(rest)
         if sub == "rig":
             return _cmd_rig(rest)
         if sub == "game":

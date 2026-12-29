@@ -195,6 +195,13 @@ def _make_scene_v7_with_texture(tex_w: int = 512, tex_h: int = 512) -> bytes:
 
 
 class TestBetGWebGPUAndSceneV7(unittest.TestCase):
+    def test_webgpu_frame_scheduler(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        script = ROOT / "tests" / "js" / "test_webgpu_scheduler.mjs"
+        subprocess.run([node, str(script)], check=True, timeout=30)
+
     def test_js_syntax_checks_with_node(self):
         node = shutil.which("node")
         if not node:

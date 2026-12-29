@@ -254,7 +254,7 @@ def render_scene(
             for turn in range(2):
                 var mode = (turn + rep + 1 + path + scene) & 1
                 # In the overlap experiment charge both paths for recording.
-                # Start CUDA work as soon as the views are available.
+                # Start MAX work as soon as the views are available.
                 var before = perf_counter_ns()
                 var signal: UInt64 = 0
                 if overlap and mode and not fused:
@@ -439,7 +439,9 @@ def main() raises:
         raise Error("Need Vulkan dynamic rendering, timestamps and drawIndirectCount")
     var tl = SharedGpuTimeline()
     if not fused:
-        tl = SharedGpuTimeline.from_vulkan(vk, 0, shared_ctx=ctx.value(), require_gpu_native=True)
+        tl = SharedGpuTimeline.from_vulkan(vk, 0, shared_ctx=ctx.value())
+        if not tl.is_synchronized():
+            raise Error("Need a MAX GPU that shares memory and a timeline with Vulkan")
     var depth = vk.create_image_2d(
         WIDTH, HEIGHT, FORMAT_D32_SFLOAT, IMAGE_USAGE_DEPTH_ATTACHMENT | IMAGE_USAGE_TRANSFER_SRC
     )

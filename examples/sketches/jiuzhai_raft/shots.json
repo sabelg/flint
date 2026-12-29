@@ -1,0 +1,74 @@
+[
+  {
+    "id": "reach",
+    "title": "Lake approach",
+    "time": 0,
+    "fov": 0.9594613962748717,
+    "aspect": 2.382133960723877,
+    "pivot": 2.892925977706909,
+    "depthLimit": 219.62879943847656,
+    "measuredTriangles": 180103,
+    "fillTriangles": 12857,
+    "sourceCheck": {
+      "source_coverage": 0.9306899747335659,
+      "source_rgb_mae_on_covered": 0.017480025791185853,
+      "shifted_right_m": 0.1,
+      "shifted_coverage": 0.9195838178252216,
+      "renderer": "offline unlit textured mesh with depth test, transparent holes"
+    }
+  },
+  {
+    "id": "raft",
+    "title": "Bamboo raft",
+    "time": 20,
+    "fov": 0.9261787596913696,
+    "aspect": 2.382133960723877,
+    "pivot": 4.711906433105469,
+    "depthLimit": 26.32440185546875,
+    "measuredTriangles": 183133,
+    "fillTriangles": 9827,
+    "sourceCheck": {
+      "source_coverage": 0.9465692874399303,
+      "source_rgb_mae_on_covered": 0.008779785327437041,
+      "shifted_right_m": 0.1,
+      "shifted_coverage": 0.9410948933826422,
+      "renderer": "offline unlit textured mesh with depth test, transparent holes"
+    }
+  },
+  {
+    "id": "cormorant",
+    "title": "Cormorant",
+    "time": 98,
+    "fov": 0.34710103746997206,
+    "aspect": 2.382133960723877,
+    "pivot": 4.678462982177734,
+    "depthLimit": 22.679119110107422,
+    "measuredTriangles": 185157,
+    "fillTriangles": 7803,
+    "sourceCheck": {
+      "source_coverage": 0.9570853113716439,
+      "source_rgb_mae_on_covered": 0.005632192089049356,
+      "shifted_right_m": 0.1,
+      "shifted_coverage": 0.898877800217402,
+      "renderer": "offline unlit textured mesh with depth test, transparent holes"
+    }
+  },
+  {
+    "id": "rain",
+    "title": "Rain shelter",
+    "time": 79,
+    "fov": 1.0130805111117047,
+    "aspect": 2.382133960723877,
+    "pivot": 2.147852897644043,
+    "depthLimit": 323.03839111328125,
+    "measuredTriangles": 166079,
+    "fillTriangles": 26881,
+    "sourceCheck": {
+      "source_coverage": 0.8581302110198955,
+      "source_rgb_mae_on_covered": 0.008770108926283908,
+      "shifted_right_m": 0.1,
+      "shifted_coverage": 0.8518041312222601,
+      "renderer": "offline unlit textured mesh with depth test, transparent holes"
+    }
+  }
+]

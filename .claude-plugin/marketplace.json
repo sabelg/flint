@@ -5,13 +5,13 @@
     "url": "https://flint-skills.netlify.app"
   },
   "metadata": {
-    "description": "16 local, zero-cloud-credit Agent Skills for Pure-Mojo 1.3 + MAX 26.8 GPU 3D modeling, true-scale video-to-3D scenes, skyboxes, PBR microstructure, photogrammetry, physics-stable scenes, cloth/ocean simulation, audio, walk-in 3D sites, and WebGPU deployment.",
+    "description": "26 local, zero-cloud-credit Agent Skills for Pure-Mojo 1.3 + MAX 26.8 GPU 3D modeling, characters from tables, true-scale video-to-3D scenes, skyboxes, PBR microstructure, photogrammetry, physics-stable scenes, cloth/ocean simulation, audio, walk-in 3D sites, and WebGPU deployment.",
     "version": "5.37.0"
   },
   "plugins": [
     {
       "name": "flint-creative-suite",
-      "description": "Full 16-skill Flint Engine v5 creative, 3D, physics, vision, audio, and WebGPU deployment suite.",
+      "description": "Full 26-skill Flint Engine v5 creative, 3D, physics, vision, audio, and WebGPU deployment suite.",
       "source": ".",
       "skills": [
         ".agents/skills/flint-studio-director",
@@ -29,7 +29,17 @@
         ".agents/skills/flint-game-anything",
         ".agents/skills/flint-walk-in",
         ".agents/skills/flint-scene-anything",
-        ".agents/skills/flint-webgpu-deploy"
+        ".agents/skills/flint-webgpu-deploy",
+        ".agents/skills/flint-arch-studio",
+        ".agents/skills/flint-char-studio",
+        ".agents/skills/flint-figure",
+        ".agents/skills/flint-immersive-map",
+        ".agents/skills/flint-motion",
+        ".agents/skills/flint-orbitscan",
+        ".agents/skills/flint-place",
+        ".agents/skills/flint-saturncad",
+        ".agents/skills/flint-scan-to-cad",
+        ".agents/skills/flint-taper"
       ]
     }
   ]

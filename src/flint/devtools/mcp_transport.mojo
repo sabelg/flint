@@ -1274,7 +1274,9 @@ def extract_next_mcp_frame(mut buf: List[UInt8]) -> Tuple[Bool, Bool, List[UInt8
     var res = parse_next_mcp_frame(buf)
     if res.protocol_error or not res.has_frame:
         return (False, res.used_content_length, List[UInt8]())
-    return (True, res.used_content_length, res.payload^)
+    var payload = List[UInt8]()
+    swap(payload, res.payload)
+    return (True, res.used_content_length, payload^)
 
 
 # ============================================================================

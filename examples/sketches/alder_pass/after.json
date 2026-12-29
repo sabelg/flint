@@ -1,0 +1,24 @@
+{
+  "scene": "valley.glb",
+  "sequence": "descent.flseq",
+  "width": 1920,
+  "height": 1080,
+  "mood": "overcast_studio",
+  "exposure": 2.2,
+  "sun": [
+    -42,
+    29,
+    3.6
+  ],
+  "environment": "../three_rivers/materials/river-light.hdr",
+  "placements": [
+    {
+      "node": "Gate boulder",
+      "translation": [
+        3.4635270833969116,
+        3.1286470890045166,
+        2.0
+      ]
+    }
+  ]
+}

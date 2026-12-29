@@ -1,0 +1,246 @@
+{
+  "version": 1,
+  "id": "fern-exchange-seed-stall",
+  "title": "Seed Merchant",
+  "reference": {
+    "image": "reference.webp",
+    "cleanPlate": "clean-plate.webp",
+    "camera": {
+      "eye": [
+        0.52,
+        2.12,
+        3.63
+      ],
+      "target": [
+        0,
+        1.28,
+        -0.17
+      ],
+      "verticalFov": 44
+    },
+    "origin": "Rendered from the authored Fern Exchange stall. Both images use the same camera. The counter behind the props is modeled walnut.",
+    "aisle": {
+      "image": "aisle-reference.webp",
+      "camera": {
+        "eye": [
+          2.95,
+          1.78,
+          2.85
+        ],
+        "target": [
+          0,
+          1.38,
+          -0.42
+        ],
+        "verticalFov": 44
+      },
+      "origin": "Authored aisle camera render"
+    }
+  },
+  "environment": {
+    "desktop": {
+      "page": "plate.html",
+      "spz": "assets/canopy.spz",
+      "count": 1200
+    },
+    "mobile": {
+      "page": "plate-mobile.html",
+      "spz": "assets/canopy-mobile.spz",
+      "count": 300
+    },
+    "axes": "right-up-back",
+    "metresPerUnit": 1,
+    "groundY": 0,
+    "collider": "assets/counter-collider.glb"
+  },
+  "assets": [
+    {
+      "id": "fern",
+      "label": "Potted fern",
+      "mesh": "assets/fern.glb",
+      "footprint": 0.22,
+      "evidence": "Right of the reference frame, split fronds over a terracotta rim.",
+      "height": 0.85
+    },
+    {
+      "id": "canister",
+      "label": "Seed canister",
+      "mesh": "assets/canister.glb",
+      "footprint": 0.2,
+      "evidence": "Center of the counter, a labeled green cylinder with a brass lid.",
+      "height": 0.5
+    },
+    {
+      "id": "lantern",
+      "label": "Brass lantern",
+      "mesh": "assets/lantern.glb",
+      "footprint": 0.18,
+      "evidence": "Left of the reference frame, amber glass inside a brass cage.",
+      "height": 0.61,
+      "finishes": {
+        "polished-brass": {
+          "label": "Polished brass",
+          "material": "brass",
+          "roughness": 0.12,
+          "metallic": 0.96
+        },
+        "frosted-glass": {
+          "label": "Frosted glass",
+          "material": "glass",
+          "roughness": 0.85,
+          "metallic": 0
+        }
+      },
+      "identity": "review/approved/identity.json",
+      "revisions": {
+        "missing-rail": "review/missing-rail.glb",
+        "restored-rail": "review/rail-repair/repaired.glb"
+      }
+    },
+    {
+      "id": "crate",
+      "label": "Seed crate",
+      "mesh": "assets/crate.glb",
+      "footprint": 0.32,
+      "source": "primitive",
+      "height": 0.32
+    }
+  ],
+  "placements": [
+    {
+      "id": "fern-01",
+      "asset": "fern",
+      "physics": "static",
+      "position": [
+        -0.98,
+        1.03,
+        0.05
+      ],
+      "yaw": 0
+    },
+    {
+      "id": "seeds-01",
+      "asset": "canister",
+      "physics": "static",
+      "position": [
+        0,
+        1.03,
+        0.12
+      ],
+      "yaw": 0
+    },
+    {
+      "id": "lamp-01",
+      "asset": "lantern",
+      "physics": "static",
+      "position": [
+        0.96,
+        1.03,
+        -0.04
+      ],
+      "yaw": 0
+    }
+  ],
+  "build": {
+    "propBuilder": "examples/sketches/fern_exchange/stall_props.mojo",
+    "plateSketch": "examples/sketches/fern_exchange/stall_plate.mojo",
+    "sharedInputs": [
+      "examples/sketches/fern_exchange/craft.mojo"
+    ],
+    "plateInputs": [
+      "examples/sketches/fern_exchange/exchange_hall.mojo",
+      "examples/sketches/fern_exchange/glasshouse.hdr",
+      "examples/sketches/fern_exchange/slate.jpg",
+      "examples/sketches/fern_exchange/seed-merchant.jpg",
+      "examples/sketches/fern_exchange/joinery-grain.jpg"
+    ],
+    "backdropVariable": "FLINT_STALL_SPZ"
+  },
+  "surfaces": [
+    {
+      "id": "counter",
+      "label": "Walnut counter",
+      "mesh": "Walnut counter",
+      "x": [
+        -1.9,
+        1.9
+      ],
+      "z": [
+        -0.675,
+        0.675
+      ],
+      "y": 1.03
+    },
+    {
+      "id": "shelf",
+      "label": "Upper shelf",
+      "mesh": "Upper shelf",
+      "x": [
+        -1.82,
+        1.82
+      ],
+      "z": [
+        -1.57,
+        -0.75
+      ],
+      "y": 2.0
+    },
+    {
+      "id": "floor",
+      "label": "Flagstone floor",
+      "mesh": "Flagstones",
+      "x": [
+        -3.25,
+        3.25
+      ],
+      "z": [
+        -1.48,
+        3.5
+      ],
+      "y": 0
+    },
+    {
+      "id": "under-counter",
+      "label": "Under the counter",
+      "mesh": "Flagstones",
+      "x": [
+        -0.58,
+        0.58
+      ],
+      "z": [
+        -0.58,
+        0.58
+      ],
+      "y": 0,
+      "ceiling": 0.91
+    }
+  ],
+  "light": {
+    "asset": "lantern",
+    "offset": [
+      0,
+      0.24,
+      0.082
+    ],
+    "color": [
+      1,
+      0.61,
+      0.28
+    ],
+    "power": 3.8,
+    "radius": 1.65
+  },
+  "aisle": {
+    "start": [
+      -2.6,
+      0,
+      2.0
+    ],
+    "end": [
+      2.6,
+      0,
+      2.0
+    ],
+    "width": 1.2
+  }
+}

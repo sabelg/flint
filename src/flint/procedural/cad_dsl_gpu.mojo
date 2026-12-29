@@ -440,7 +440,7 @@ def preset_steel_flange() -> FormaPart:
 
 
 def preset_build123d_bracket() -> FormaPart:
-    """build123d README signature part: Line + JernArc(180) + PolarLine -> make_hull - Circle(2) -> extrude(2)."""
+    """The build123d README signature part: Line + JernArc(180) + PolarLine -> make_hull - Circle(2) -> extrude(2)."""
     var c = Curve1D()
     c.add_line(0.0, -3.0, 6.0, -3.0)
     var p1 = c.at(1.0)

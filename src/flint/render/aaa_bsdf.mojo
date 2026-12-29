@@ -105,6 +105,8 @@ struct AaaMaterial(Copyable, Movable):
     var unlit: Bool
     var two_sided_foliage: Bool
     var custom_shader_id: Int
+    var anisotropy: Float32  # 0..1, how far brushing stretches the highlight (path tracer only)
+    var anisotropy_angle: Float32  # radians from the u direction of the texture coordinates to the brushing
 
     def __init__(
         out self,
@@ -143,6 +145,8 @@ struct AaaMaterial(Copyable, Movable):
         self.unlit = False
         self.two_sided_foliage = False
         self.custom_shader_id = -1
+        self.anisotropy = Float32(0.0)
+        self.anisotropy_angle = Float32(0.0)
 
     @always_inline
     def is_alpha_masked(self) -> Bool:
@@ -410,6 +414,46 @@ def emit_bsdf_eval_ggx_smith_spv(
     return (d_ggx, vis_smith, g1_v)
 
 
+def emit_ggx_stretched(
+    mut s: AaaSpirvModule,
+    n: Tuple[UInt32, UInt32, UInt32],
+    frame: List[UInt32],
+    v: Tuple[UInt32, UInt32, UInt32],
+    l: Tuple[UInt32, UInt32, UInt32],
+) -> List[UInt32]:
+    """GGX with one width along and one across the brushing. `frame` holds tangent, bitangent and both widths.
+    Returns `[D, height-correlated visibility, G1(v)]`, like `emit_bsdf_eval_ggx_smith_spv`."""
+    var h = emit_vec3_normalize(s, s.fadd(v[0], l[0]), s.fadd(v[1], l[1]), s.fadd(v[2], l[2]))
+
+    def local(mut s: AaaSpirvModule, n: Tuple[UInt32, UInt32, UInt32], f: List[UInt32], w: Tuple[UInt32, UInt32, UInt32]) -> Tuple[UInt32, UInt32, UInt32]:
+        return (
+            emit_vec3_dot(s, w[0], w[1], w[2], f[0], f[1], f[2]),
+            emit_vec3_dot(s, w[0], w[1], w[2], f[3], f[4], f[5]),
+            emit_vec3_dot(s, w[0], w[1], w[2], n[0], n[1], n[2]),
+        )
+
+    def stretched(mut s: AaaSpirvModule, f: List[UInt32], w: Tuple[UInt32, UInt32, UInt32], z: UInt32) -> UInt32:
+        var x = s.fmul(w[0], f[6])
+        var y = s.fmul(w[1], f[7])
+        return s.fsqrt(s.fma(x, x, s.fma(y, y, s.fmul(z, z))))
+
+    var hl = local(s, n, frame, h)
+    var vl = local(s, n, frame, v)
+    var ll = local(s, n, frame, l)
+    var nv = s.nmax(s.float(1.0e-4), vl[2])
+    var nl = s.nmax(s.float(1.0e-4), ll[2])
+    var x = s.fdiv(hl[0], frame[6])
+    var y = s.fdiv(hl[1], frame[7])
+    var t = s.fma(x, x, s.fma(y, y, s.fmul(hl[2], hl[2])))
+    var area = s.fmul(s.float(3.14159265), s.fmul(frame[6], frame[7]))
+    var d = s.fdiv(s.float(1.0), s.nmax(s.float(1.0e-9), s.fmul(area, s.fmul(t, t))))
+    var sv = stretched(s, frame, vl, nv)
+    var sl = stretched(s, frame, ll, nl)
+    var vis = s.fdiv(s.float(0.5), s.nmax(s.float(1.0e-5), s.fma(nl, sv, s.fmul(nv, sl))))
+    var g1 = s.fdiv(s.fmul(s.float(2.0), nv), s.nmax(s.float(1.0e-4), s.fadd(nv, sv)))
+    return [d, vis, g1]
+
+
 def emit_bsdf_pdf_spv(
     mut s: AaaSpirvModule,
     ndotl: UInt32,
@@ -419,12 +463,15 @@ def emit_bsdf_pdf_spv(
     p_spec: UInt32,
     cc_weight: UInt32,
     cc_rough: UInt32,
+    stretched: List[UInt32] = List[UInt32](),
 ) -> UInt32:
     """Unified SPIR-V multi-lobe BSDF mixture PDF (GGX-VNDF specular + clearcoat GGX + cosine diffuse).
+    `stretched` replaces the base highlight by the result of `emit_ggx_stretched`.
     Shared by `aaa_bsdf.mojo`, `sota_mat_core.mojo`, and `aaa_pathtrace.mojo`."""
     var alpha = s.nmax(s.float(0.004), s.fmul(rough, rough))
     var ggx = emit_bsdf_eval_ggx_smith_spv(s, ndotv, s.nmax(s.float(1e-4), ndotl), ndoth, alpha)
-    var pdf_spec = s.fdiv(s.fmul(ggx[0], ggx[2]), s.nmax(s.float(1e-4), s.fmul(s.float(4.0), ndotv)))
+    var base_dg = s.fmul(stretched[0], stretched[2]) if len(stretched) == 3 else s.fmul(ggx[0], ggx[2])
+    var pdf_spec = s.fdiv(base_dg, s.nmax(s.float(1e-4), s.fmul(s.float(4.0), ndotv)))
     var pdf_diff = s.fmul(s.nmax(s.float(0.0), ndotl), s.float(0.318309886))
     var base_pdf = s.fma(p_spec, pdf_spec, s.fmul(s.fsub(s.float(1.0), p_spec), pdf_diff))
     var cc_a = s.nmax(s.float(0.004), s.fmul(cc_rough, cc_rough))
@@ -447,6 +494,7 @@ def emit_bsdf_sample_spv(
     u_lobe: UInt32,
     u1: UInt32,
     u2: UInt32,
+    frame: List[UInt32] = List[UInt32](),
 ) -> Tuple[UInt32, UInt32, UInt32, UInt32, UInt32]:
     """Unified SPIR-V Dupuy-Benyoub 2023 Spherical-Cap GGX-VNDF / Cosine-Diffuse Lobe Sampler.
     Shared by `aaa_bsdf.mojo`, `sota_mat_core.mojo`, and `aaa_pathtrace.mojo`.
@@ -461,6 +509,9 @@ def emit_bsdf_sample_spv(
     var bx = b_b
     var by = s.fadd(sign_z, s.fmul(s.fmul(ny, ny), a_b))
     var bz = s.fneg(ny)
+    if len(frame) == 8:
+        tx = frame[0]; ty = frame[1]; tz = frame[2]
+        bx = frame[3]; by = frame[4]; bz = frame[5]
 
     var sample_spec = s.flt(u_lobe, p_spec)
     var out_lx = s.fvar(nx)
@@ -473,16 +524,18 @@ def emit_bsdf_sample_spv(
 
     s.begin_if(sample_spec)
     var alpha = s.nmax(s.float(0.004), s.fmul(rough, rough))
+    var alpha_t = frame[6] if len(frame) == 8 else alpha
+    var alpha_b = frame[7] if len(frame) == 8 else alpha
     var v_tx = emit_vec3_dot(s, vx, vy, vz, tx, ty, tz)
     var v_ty = emit_vec3_dot(s, vx, vy, vz, bx, by, bz)
     var v_tz = s.nmax(s.float(1e-4), emit_vec3_dot(s, vx, vy, vz, nx, ny, nz))
-    var vh = emit_vec3_normalize(s, s.fmul(alpha, v_tx), s.fmul(alpha, v_ty), v_tz)
+    var vh = emit_vec3_normalize(s, s.fmul(alpha_t, v_tx), s.fmul(alpha_b, v_ty), v_tz)
     var z_cap = s.fma(s.fsub(s.float(1.0), u1), s.fadd(s.float(1.0), vh[2]), s.fneg(vh[2]))
     var sin_t = s.fsqrt(s.nmax(s.float(0.0), s.fsub(s.float(1.0), s.fmul(z_cap, z_cap))))
     var cx = s.fadd(s.fmul(sin_t, cp), vh[0])
     var cy = s.fadd(s.fmul(sin_t, sp), vh[1])
     var cz = s.fadd(z_cap, vh[2])
-    var hl = emit_vec3_normalize(s, s.fmul(alpha, cx), s.fmul(alpha, cy), s.nmax(s.float(1e-4), cz))
+    var hl = emit_vec3_normalize(s, s.fmul(alpha_t, cx), s.fmul(alpha_b, cy), s.nmax(s.float(1e-4), cz))
     var hw_x = s.fma(tx, hl[0], s.fma(bx, hl[1], s.fmul(nx, hl[2])))
     var hw_y = s.fma(ty, hl[0], s.fma(by, hl[1], s.fmul(ny, hl[2])))
     var hw_z = s.fma(tz, hl[0], s.fma(bz, hl[1], s.fmul(nz, hl[2])))
@@ -556,6 +609,7 @@ def emit_bsdf_eval_spv(
     enable_clearcoat: Bool = True,
     enable_sheen: Bool = True,
     enable_sss: Bool = True,
+    stretched: List[UInt32] = List[UInt32](),
 ) -> Tuple[UInt32, UInt32, UInt32]:
     """Unified SPIR-V multi-lobe BSDF evaluation (`f(v, l) * NdotL`) across GGX + Multi-Scatter +
     Clearcoat + Charlie Sheen + Burley Wrap SSS."""
@@ -568,6 +622,7 @@ def emit_bsdf_eval_spv(
         enable_clearcoat=enable_clearcoat,
         enable_sheen=enable_sheen,
         enable_sss=enable_sss,
+        stretched=stretched,
     )
 
 
@@ -605,6 +660,7 @@ def emit_direct_multilobe_bsdf(
     enable_clearcoat: Bool = True,
     enable_sheen: Bool = True,
     enable_sss: Bool = True,
+    stretched: List[UInt32] = List[UInt32](),
 ) -> Tuple[UInt32, UInt32, UInt32]:
     """SPIR-V direct sun illumination across GGX + Multi-Scatter + Clearcoat + Charlie Sheen + Burley Wrap SSS!"""
     var h = emit_vec3_normalize(s, s.fadd(vx, lx), s.fadd(vy, ly), s.fadd(vz, lz))
@@ -617,8 +673,8 @@ def emit_direct_multilobe_bsdf(
     # 1. Trowbridge-Reitz GGX D + Height-Correlated Smith G2 + Schlick Fresnel + Kulla-Conty Multi-Scatter
     var alpha = s.nmax(s.float(0.002), s.fmul(roughness, roughness))
     var ggx_lobe = emit_bsdf_eval_ggx_smith_spv(s, ndotv, ndotl, ndoth, alpha)
-    var d_ggx = ggx_lobe[0]
-    var vis_smith = ggx_lobe[1]
+    var d_ggx = stretched[0] if len(stretched) == 3 else ggx_lobe[0]
+    var vis_smith = stretched[1] if len(stretched) == 3 else ggx_lobe[1]
 
     var omv = s.fsub(s.float(1.0), vdoth)
     var omv2 = s.fmul(omv, omv)

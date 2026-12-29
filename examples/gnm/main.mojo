@@ -1,6 +1,6 @@
 """Flint Engine v5 — Full Google GNM on Mojo MAX Demo & GB10 GPU Benchmark (`examples/gnm/main.mojo`).
 
-Demonstrates the complete Pure-Mojo 1.2 + MAX GPU GNM Ecosystem:
+Demonstrates the complete Pure-Mojo 1.3 + MAX GPU GNM Ecosystem:
   1. Parametric GNM v4.0 Head (18,528 vertices, 5 control joints + neck_twist helper joint,
      UDIM tiles 1001..1007, 729 dense facial + intraoral landmarks).
   2. Live MAX GPU vs CPU throughput benchmark for batched Blendshape + LBS + Normals +

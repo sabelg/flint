@@ -1,5 +1,11 @@
 # Flint Engine v5 — Agent & Developer Guidelines (`AGENTS.md`)
 
+## Project language
+
+Use English for all new engineering work, including identifiers, comments, UI, logs,
+errors, documentation, tests, API and SDK text, prompts, commits and pull requests.
+Preserve localized resources, multilingual fixtures and original source data.
+
 ## 1. Engine Mission & Standalone Architecture
 - **100% Pure Mojo 1.3**: Zero C/C++ wrapper libraries (no SDL, GLFW, OpenGL, shaderc, miniaudio, freetype, ENet, or Box2D/Jolt). Flint talks directly to OS protocols/syscalls (`AF_INET6` `recvmmsg`/`sendmmsg`, Wayland, X11, DRM/KMS, `evdev`, `inotify`, PulseAudio/ALSA) and Vulkan drivers.
 - **100% Standalone Repository & Zero-Warning Gate**:
@@ -19,6 +25,7 @@
   - `net` & `lab`: Dual-stack IPv6/IPv4-mapped `UdpSocket`, `BitWriter`/`BitReader` (32-bit Smallest-Three `Quat`), `VirtualNetSim`, `NetChannel` (`1180 B` MTU), 4-peer GGPO `RollbackSession`, AOI `SnapshotReplicator`, and `EngineBenchSuite` (`flint.lab`).
 - **Agent Skills (`.agents/skills/`)**:
   - `flint-3d-modeling`: 3-phase verified 3D asset workflow (blockout, `part_mating`, retopo/UV/PBR bake).
+  - `flint-figure`: characters written as cross-section tables, checked from every side after each step (`flint figure`).
   - `flint-unrender`: S0–S5 photo/video-to-code inverse-rendering workflow (`Stage3D`, `unrender_fit`, `qa_score`).
   - `flint-visualize`: 3D mechanical CAD cutaways & Braun/Rams 2D tactile explainers (`flint visualize`).
   - `flint-game-anything`: Dual Human + RL `AgentEnv` verification & AI Practice Arena (`flint game`).
@@ -62,6 +69,7 @@ flint wgsl [preset|--opt N|--check-spirv|--verify-vulkan]           # Pure-Mojo 
 flint web <build|dev|run|new|check|deploy> <project> [options]      # Scaffold, check, JIT-run, build (WASM+WGSL+SPIR-V) & deploy Mojo web apps
 flint dxf <inspect|export|diff|extrude|viewer>                      # ASCII DXF inspect/diff, B-Rep extrude & CAD HTML viewer
 flint rig <spec|eval|inertia|contact-sheet>                         # Rig-Pipe DSL, SDLS/FABRIK IK, inertia & 8-frame sheet
+flint figure <check|build|view|strip|faces|film> RECIPE.flfig       # Rigged characters from tables, review sheets & GLB
 flint game <list|verify|arena>                                      # Dual Human/RL `AgentEnv` verifier & AI Practice Arena
 flint meshqa <analyze|repair|prompts|scale|auth-test>               # Mesh QA/repair, expert 3D prompts, scale & MCP auth
 flint pbr <list|search|recommend|synth|blend|verify|export-llms>    # 50-material exact-periodic PBR atlas & verifier

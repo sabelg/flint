@@ -20,6 +20,7 @@ Route every creative or engineering request to the right local Pure-Mojo 1.3 + M
 | Domain | Skill | Primary Engine Modules |
 |---|---|---|
 | 3D Parametric / Modular Assets | `flint-3d-modeling` | `procedural.{sdf,subd,arch_kit,part_mating,mesh_quality}` |
+| Characters From Tables | `flint-figure` | `procedural.figure_recipe`, `render.figure_review`, `flint figure` |
 | Product Reels & Exploded Views | `flint-3d-reel` | `render_reel`, `exploded_view`, `flint video` |
 | Photo/Video Inverse Rendering | `flint-unrender` | `Stage3D`, `unrender_fit`, `qa_score` |
 | Mechanical CAD & 2D Explainers | `flint-visualize` | `procedural.{brep,dxf}`, `flint visualize/cad/dxf` |

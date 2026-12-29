@@ -1,0 +1,2 @@
+# Name, auto-select inlier camera, corners clockwise from upper left.
+central_window * blind_w blind_e sash_e sash_w

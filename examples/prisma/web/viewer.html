@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src blob: data:; style-src 'unsafe-inline'; script-src 'unsafe-inline' 'wasm-unsafe-eval'; base-uri 'none'; form-action 'none'">
+<title>Prisma · Flint Studio</title>
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:light;--ink:#212520;--paper:#f4f4ee;--edge:#d3d5ca;--rust:#b83b1a;--soft:#62695f;--mono:12px/1.4 ui-monospace,monospace}
+body{margin:0;background:var(--paper);color:var(--ink);font:15px/1.5 system-ui,sans-serif}
+main{width:min(1240px,94%);margin:auto}
+header,footer,.line,.tools,.info{display:flex;align-items:center;justify-content:space-between;gap:12px}
+header,footer{padding:21px 0;border-bottom:1px solid var(--edge)}
+header b{font-size:23px;font-weight:650;letter-spacing:-.05em}
+header b:before{content:"";display:inline-block;width:17px;height:18px;background:var(--rust);clip-path:polygon(50% 0,100% 100%,0 100%);margin-right:10px}
+header span{font:var(--mono);letter-spacing:.06em;text-transform:uppercase}
+article{display:grid;grid-template-columns:minmax(0,1fr) minmax(270px,28%);gap:clamp(24px,4vw,68px);align-items:center;padding:clamp(20px,3vw,40px) 0}
+figure{margin:0;min-width:0}
+#stage{margin:auto;position:relative;width:min(100%,72vh);aspect-ratio:1;background:#22251f;overflow:hidden;isolation:isolate}
+canvas,img{display:block;width:100%;height:100%;position:absolute;inset:0;object-fit:contain}
+canvas{touch-action:none;cursor:grab;user-select:none;-webkit-user-select:none}
+canvas:active{cursor:grabbing}
+img{pointer-events:none}
+[hidden]{display:none!important}
+:focus-visible{outline:3px solid #e9714e;outline-offset:2px}
+canvas:focus-visible{outline-offset:-4px}
+#stage small{position:absolute;left:14px;top:14px;background:#151a18e6;color:white;padding:6px 10px;font:var(--mono);pointer-events:none}
+figcaption{font:var(--mono);color:var(--soft);text-align:center;margin:14px 0 0}
+h1{font:normal clamp(38px,4.5vw,62px)/1 Georgia,serif;letter-spacing:-.045em;margin:8px 0 20px}
+.info,footer{font:var(--mono);color:var(--soft);flex-wrap:wrap}
+#state{display:inline-flex;align-items:center;gap:7px}
+#state:before{content:"";width:7px;height:7px;background:var(--rust);border-radius:100%}
+body[data-state=ready] #state:before{background:#398252}
+progress{margin:11px 0 20px;width:100%;display:block;border:0;height:3px;background:var(--edge);accent-color:var(--rust)}
+progress::-webkit-progress-bar{background:var(--edge)}
+progress::-webkit-progress-value{background:var(--rust)}
+button{cursor:pointer;font:inherit;font-size:14px;font-weight:550;border-radius:5px;padding:10px 14px;min-height:44px;background:transparent;color:var(--ink);border:1px solid #bfc3b8}
+button:hover,button[aria-pressed=true]{background:#e4e5da}
+button:disabled{cursor:wait;opacity:.45}
+button#save{background:var(--ink);color:white;border-color:var(--ink)}
+button#save:hover{background:#44493e}
+.tools{gap:8px}
+.tools button{flex:1}
+fieldset{border:0;min-width:0;padding:4px 0;margin:16px 0 12px;border-top:1px solid var(--edge)}
+label{display:block;margin-top:13px;font-weight:500;font-size:14px}
+output{font:var(--mono);color:var(--soft)}
+input{width:100%;height:24px;margin:4px 0 0;accent-color:var(--ink);cursor:pointer}
+#problem{color:#952908;overflow-wrap:anywhere}
+#compare{margin-top:8px}
+#compare button:first-child{flex:2}
+select{font:inherit;padding:8px 12px;min-height:44px;color:inherit;border:1px solid #bfc3b8;background:var(--paper);border-radius:5px}
+#scene{display:flex;align-items:center;justify-content:space-between;margin:0 0 16px}
+#setup{display:block;margin-top:12px;font:var(--mono);color:var(--soft)}
+
+#tour{margin:0 0 16px;border-block:1px solid var(--edge);padding:12px 0}
+#tour label{margin:0}
+#tour select{width:100%;min-width:0;margin:0 0 6px;text-overflow:ellipsis}
+#tour input{margin:0;height:34px}
+#tour .tools{margin-top:5px}
+#tour .tools button{padding-inline:4px}
+#tour .line{margin-top:8px;font:var(--mono);flex-wrap:wrap}
+#toggle{width:100%}
+#current{color:var(--rust);overflow-wrap:anywhere}
+#route{margin-bottom:10px}
+footer{border-top:1px solid var(--edge);border-bottom:none}
+@media(max-width:730px){main{width:min(92%,530px)}article{display:flex;flex-direction:column;gap:22px;padding-top:16px}figure,aside{width:100%}#stage{width:100%}h1{font-size:36px;margin:0 0 15px}header,footer{padding:12px 0}header span{font-size:10px}.tools button{padding:10px 6px}fieldset{display:grid;grid-template-columns:1fr 1fr;column-gap:20px}figcaption{font-size:11px}}
+</style>
+</head>
+<body data-state="loading">
+<main>
+<header><b>Flint</b><span>Prisma &nbsp; / &nbsp; WebGPU</span></header>
+<article>
+<figure>
+<div id="stage">
+<canvas tabindex="0" aria-label="3D view. Drag to orbit, pinch to zoom, use two fingers to pan. Arrow keys rotate, Shift and arrows pan."></canvas>
+<img id="poster" hidden alt="Native reference from the original camera">
+<small id="badge">Preparing scene</small>
+</div>
+<figcaption id="hint">Drag to orbit · Pinch or scroll to zoom · Shift-drag or use two fingers to pan</figcaption>
+</figure>
+<aside>
+<label id="scene" hidden>Subject <select id="subjects"></select></label>
+<h1>Render study</h1>
+<section id="tour" aria-label="Guided tour" hidden>
+<div id="route">
+<select id="stops" aria-label="Tour stop"></select>
+<input id="position" type="range" aria-label="Tour position" min="0" step="any" value="0">
+<div class="line"><span id="current" aria-live="polite"></span><output id="elapsed"></output></div>
+<div class="tools"><button id="previous" aria-label="Previous stop">Back</button><button id="play">Play</button><button id="next" aria-label="Next stop">Next</button></div>
+</div>
+<button id="toggle" aria-pressed="false">Explore freely</button>
+</section>
+<div class="info"><span id="state" role="status">Loading</span><span id="samples"></span></div>
+<progress value="0" max="1" aria-label="Sample progress"></progress>
+<p id="problem" role="alert" hidden></p>
+<div class="tools"><button id="pan" aria-pressed="false">Pan</button><button id="reset">Reset</button><button id="save" disabled>Save PNG</button></div>
+<div class="tools" id="compare" hidden><button id="reference" aria-pressed="false">Reference</button><button id="difference" aria-pressed="false" disabled>Diff ×16</button></div>
+<button id="software" hidden>Render on software adapter</button>
+<fieldset disabled>
+<label><span class="line">Exposure<output></output></span><input id="exposure" type="range" min="-3" max="3" step=".1" value="0"></label>
+<label><span class="line">Roughness<output></output></span><input id="roughness" type="range" min=".1" max="2" step=".05" value="1"></label>
+<label><span class="line">Absorption<output></output></span><input id="density" type="range" min="0" max="3" step=".05" value="1"></label>
+<label><span class="line">Extra aperture<output></output></span><input id="aperture" type="range" min="0" max="12" step=".25" value="0"></label>
+</fieldset>
+<div class="info"><span id="size"></span><span id="triangles"></span></div>
+<span id="setup"></span>
+</aside>
+</article>
+<footer><span id="adapter">Mojo WebAssembly</span><span id="timing"></span></footer>
+</main>
+<script type="application/json" id="settings">/* CONFIG */</script>
+<script type="text/plain" id="shader">/* SHADER */</script>
+<script>/* BRIDGE */</script>
+</body>
+</html>

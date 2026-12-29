@@ -1,0 +1,80 @@
+{
+  "version": 1,
+  "camera": {
+    "eye": [
+      0,
+      0,
+      1500
+    ],
+    "target": [
+      0,
+      0,
+      0
+    ],
+    "fov": 29
+  },
+  "materials": {
+    "berry": {
+      "color": [
+        0.537,
+        0.0008,
+        0.0006
+      ],
+      "metal": 0,
+      "rough": 0.154,
+      "coat": 0.38
+    },
+    "amber": {
+      "color": [
+        0.96,
+        0.35,
+        0.018
+      ],
+      "metal": 0.1,
+      "rough": 0.105
+    },
+    "leaf": {
+      "color": [
+        0.046,
+        0.279,
+        0.012
+      ],
+      "metal": 0,
+      "rough": 0.22
+    }
+  },
+  "parts": {
+    "fruit": {
+      "shape": "strawberry",
+      "material": "berry",
+      "rot": [
+        9.511,
+        0,
+        0
+      ]
+    },
+    "seeds": {
+      "shape": "pips",
+      "material": "amber",
+      "rot": [
+        9.511,
+        0,
+        0
+      ]
+    },
+    "crown": {
+      "shape": "crown",
+      "material": "leaf",
+      "rot": [
+        9.511,
+        0,
+        0
+      ]
+    }
+  },
+  "background": [
+    0.008,
+    0.012,
+    0.028
+  ]
+}

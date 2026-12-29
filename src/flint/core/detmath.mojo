@@ -22,7 +22,7 @@ asserts it (`gameplay/invariants.mojo`).
 """
 from std.math import floor, sqrt
 from std.memory import bitcast
-from std.sys import llvm_intrinsic
+from std.sys import is_apple_gpu, llvm_intrinsic
 from std.sys._assembly import inlined_assembly
 from std.sys.info import CompilationTarget
 from flint.core.math import DVec3
@@ -765,6 +765,62 @@ def scale_by_pow2_simd[dtype: DType, width: Int](
         return rebind[SIMD[dtype, width]](done.select(value, scaled))
 
 
+def _payne_hanek_reduce_f32(x: Float32) -> Tuple[Float32, Int]:
+    """Payne-Hanek reduction of a finite `Float32` with no `Float64` arithmetic.
+
+    For GPUs without double precision (Apple). Returns `(r, q)` with `r` in `[-pi/4, pi/4]` and
+    `x = (4k + q) * (pi/2) + r`, for `|x| >= 2^-8`. The 64-bit fraction is exact integer work, so
+    only the last two roundings differ from the `Float64` path (`r` is within 2 ulp of it).
+    """
+    var bits = f32_bits(x)
+    var m = UInt64((bits & UInt32(0x7FFFFF)) | UInt32(0x800000))
+    # |x| * 2/pi = m * 0.L0 L1 L2 ... * 2^e. Start the window at the limb whose
+    # weight is the last below 2^32; everything above it is a multiple of four.
+    var e = Int((bits >> 23) & UInt32(0xFF)) - 150 + 32
+    var first = (e >> 5) - 2
+    var s = UInt64(e & 31)
+    var limbs = materialize[_TWO_OVER_PI_LIMBS]()
+    var w = SIMD[DType.uint64, 4](0)
+    comptime for k in range(4):
+        var hi = UInt64(limbs[first + k]) if first + k >= 0 else UInt64(0)
+        var lo = UInt64(limbs[first + k + 1]) if first + k + 1 >= 0 else UInt64(0)
+        w[k] = (((hi << 32) | lo) >> (UInt64(32) - s)) & UInt64(0xFFFFFFFF)
+    var p1 = m * w[1]
+    var p2 = m * w[2] + ((m * w[3]) >> 32)
+    var frac = (p1 << 32) + p2
+    var whole = m * w[0] + (p1 >> 32) + (UInt64(1) if frac < p2 else UInt64(0))
+    var q = Int(whole & UInt64(3))
+    var flip = (bits >> 31) != 0
+    if frac >= (UInt64(1) << 63):
+        q = (q + 1) & 3
+        frac = ~frac + UInt64(1)
+        flip = not flip
+    if (bits >> 31) != 0:
+        q = (-q) & 3
+    var r = Float32(frac) * Float32(8.5153039502163867e-20)  # 2^-64 * pi/2
+    return (-r if flip else r, q)
+
+
+def _sin_large_f32(x: Float32) -> Float32:
+    """`det_sin` past the Cody-Waite range, on GPUs without `Float64`."""
+    var red = _payne_hanek_reduce_f32(x)
+    var z = red[0] * red[0]
+    var s = _sin_poly_f32_simd[1](red[0], z)
+    var c = _cos_poly_f32_simd[1](z)
+    var v = s if (red[1] & 1) == 0 else c
+    return -v if red[1] >= 2 else v
+
+
+def _cos_large_f32(x: Float32) -> Float32:
+    """`det_cos` past the Cody-Waite range, on GPUs without `Float64`."""
+    var red = _payne_hanek_reduce_f32(x)
+    var z = red[0] * red[0]
+    var s = _sin_poly_f32_simd[1](red[0], z)
+    var c = _cos_poly_f32_simd[1](z)
+    var v = c if (red[1] & 1) == 0 else s
+    return -v if red[1] == 1 or red[1] == 2 else v
+
+
 @always_inline
 def det_sin_simd[dtype: DType, width: Int](x: SIMD[dtype, width]) -> SIMD[dtype, width]:
     """Unified parametric deterministic sine (`Float32` or `Float64`, any SIMD width)."""
@@ -788,7 +844,10 @@ def det_sin_simd[dtype: DType, width: Int](x: SIMD[dtype, width]) -> SIMD[dtype,
         comptime for lane in range(width):
             if not in_fast[lane]:
                 var xl = xv[lane]
-                out[lane] = quiet_nan() if not is_finite32(xl) else Float32(det_sin_simd[DType.float64, 1](Float64(xl)))
+                comptime if is_apple_gpu():
+                    out[lane] = quiet_nan() if not is_finite32(xl) else _sin_large_f32(xl)
+                else:
+                    out[lane] = quiet_nan() if not is_finite32(xl) else Float32(det_sin_simd[DType.float64, 1](Float64(xl)))
         return rebind[SIMD[dtype, width]](out)
     else:
         comptime F = SIMD[DType.float64, width]
@@ -846,7 +905,10 @@ def det_cos_simd[dtype: DType, width: Int](x: SIMD[dtype, width]) -> SIMD[dtype,
         comptime for lane in range(width):
             if not in_fast[lane]:
                 var xl = xv[lane]
-                out[lane] = quiet_nan() if not is_finite32(xl) else Float32(det_cos_simd[DType.float64, 1](Float64(xl)))
+                comptime if is_apple_gpu():
+                    out[lane] = quiet_nan() if not is_finite32(xl) else _cos_large_f32(xl)
+                else:
+                    out[lane] = quiet_nan() if not is_finite32(xl) else Float32(det_cos_simd[DType.float64, 1](Float64(xl)))
         return rebind[SIMD[dtype, width]](out)
     else:
         comptime F = SIMD[DType.float64, width]

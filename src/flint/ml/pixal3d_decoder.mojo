@@ -3,6 +3,7 @@ from std.ffi import external_call
 from std.math import exp, sqrt
 from max.gpu import global_idx
 from max.gpu.host import DeviceContext
+from flint.platform.max_context import open_max_context
 from flint.core.jobs import JobPool, default_worker_count
 from flint.ml.hi3d_sparse import SparseGrid
 from flint.ml.safetensors import SafeTensorWeights
@@ -165,7 +166,7 @@ def decode_slat(
         or len(masks) != (4 if texture else 0)
     ):
         raise Error("Invalid shape or texture SLat input")
-    var gpu = DeviceContext()
+    var gpu = open_max_context()
     var pool = JobPool()
     _ = pool.start(default_worker_count())
     var grid = _grid(coords, edge)

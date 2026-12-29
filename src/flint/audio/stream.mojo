@@ -80,13 +80,14 @@ comptime STREAM_CTRL_STRIDE: Int = 128
 
 def audio_heap_calloc(nbytes: Int) -> Int:
     """Allocates and zero-initializes `nbytes` from the shared process-wide `global_flint_heap()`
-    tagged `MEM_AUDIO` (`#020`)."""
+    tagged `MEM_AUDIO` (`#020`), 64-byte aligned: moving the engine structs in uses AVX-512 stores on CPUs that have
+    them, and those fault on less."""
     if nbytes <= 0:
         return 0
     var heap_opt = global_flint_heap()
     if not heap_opt:
         return 0
-    var ptr = heap_opt.value()[unsafe_offset=0].alloc_tagged(nbytes, MEM_AUDIO).ptr
+    var ptr = heap_opt.value()[unsafe_offset=0].alloc_aligned(nbytes, 64, MEM_AUDIO)
     if ptr != 0:
         var qwords = nbytes // 8
         var p64 = Pointer[UInt64, MutAnyOrigin](unsafe_from_address=ptr)
@@ -104,7 +105,7 @@ def audio_heap_free(addr: Int):
         return
     var heap_opt = global_flint_heap()
     if heap_opt:
-        _ = heap_opt.value()[unsafe_offset=0].free(addr)
+        _ = heap_opt.value()[unsafe_offset=0].free_aligned(addr)
 
 
 def audio_heap_live_bytes() -> Int:

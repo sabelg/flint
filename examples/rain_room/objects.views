@@ -1,0 +1,54 @@
+# Four 960 x 640 rectilinear captures of the built room. Hand-picked pixel centres.
+# The fourth shot only checks estimates. None of these points is a pose anchor.
+camera west 960 640 53.130102 -2.66 1.4 2.65 0 0 0
+camera centre 960 640 53.130102 -1.36 1.6 2.86 0 0 0
+camera east 960 640 53.130102 -0.16 1.53 2.55 0 0 0
+camera test 960 640 53.130102 -0.81 1.81 2.23 0 0 0
+mark pendant_cap west 515 74
+mark pendant_cap centre 326 115
+mark pendant_cap east 130 90
+check pendant_cap test 209 116
+mark ivory_rim west 629 479
+mark ivory_rim centre 385 507
+mark ivory_rim east 139 510
+check ivory_rim test 244 593
+mark jade_rim west 704 470
+mark jade_rim centre 471 496
+mark jade_rim east 247 499
+check jade_rim test 356 574
+mark vase_neck west 628 431
+mark vase_neck centre 417 457
+mark vase_neck east 208 457
+check vase_neck test 304 520
+mark woofer west 914 347
+mark woofer centre 750 369
+mark woofer east 620 363
+check woofer test 712 403
+mark tweeter west 916 299
+mark tweeter centre 751 323
+mark tweeter east 621 315
+check tweeter test 715 350
+mark window_pot west 761 395
+mark window_pot centre 619 414
+mark window_pot east 497 412
+check window_pot test 572 448
+mark palm_pot west 951 253
+mark palm_pot centre 784 278
+mark palm_pot east 658 267
+check palm_pot test 751 301
+mark sash_w west 614 362
+mark sash_w centre 481 380
+mark sash_w east 357 376
+check sash_w test 421 410
+mark sash_e west 794 362
+mark sash_e centre 654 380
+mark sash_e east 540 376
+check sash_e test 613 410
+mark blind_w west 614 228
+mark blind_w centre 481 251
+mark blind_w east 357 240
+check blind_w test 421 267
+mark blind_e west 794 228
+mark blind_e centre 654 251
+mark blind_e east 540 240
+check blind_e test 613 267

@@ -1,0 +1,86 @@
+{
+  "space": "market",
+  "stall": "herbarium",
+  "origin": "Authored Flint reference render. Object outlines were marked on the 800 \u00d7 560 image. Base contacts were calibrated from the staging camera and rounded to pixels.",
+  "image": "photo.webp",
+  "cleanPlate": "clean.webp",
+  "camera": {
+    "eye": [
+      5.5,
+      2.27,
+      0.05
+    ],
+    "target": [
+      5.2,
+      1.53,
+      -3.65
+    ]
+  },
+  "minimumBoxIoU": 0.85,
+  "objects": [
+    {
+      "id": "herbarium-stock",
+      "asset": "canister",
+      "support": "herbarium/counter",
+      "boundsPx": [
+        311,
+        295,
+        392,
+        407
+      ],
+      "contactPx": [
+        353,
+        394
+      ],
+      "materials": [
+        "painted steel",
+        "brass",
+        "paper"
+      ],
+      "observed": "Front label, round lid and front rim",
+      "inferred": "Back of label and base underside"
+    },
+    {
+      "id": "lantern-2",
+      "asset": "lantern",
+      "support": "herbarium/shelf",
+      "boundsPx": [
+        468,
+        88,
+        522,
+        186
+      ],
+      "contactPx": [
+        494,
+        183
+      ],
+      "materials": [
+        "brass",
+        "amber glass",
+        "iron"
+      ],
+      "observed": "Handle, cap, front rails and globe",
+      "inferred": "Occluded cage rails and back of globe"
+    },
+    {
+      "id": "crate-2",
+      "asset": "crate",
+      "support": "herbarium/counter",
+      "boundsPx": [
+        522,
+        314,
+        643,
+        396
+      ],
+      "contactPx": [
+        578,
+        381
+      ],
+      "materials": [
+        "walnut"
+      ],
+      "observed": "Slats, top rim and interior",
+      "inferred": "Floor-facing base and rear face"
+    }
+  ]
+}
