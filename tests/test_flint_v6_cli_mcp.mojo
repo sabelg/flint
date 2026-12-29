@@ -37,7 +37,7 @@ def _assert_cmd_ok(cmd: String, json_out: String) raises:
 
 def test_cad_v6_cli_all_subcommands() raises:
     var cmds = cad_v6_supported_commands()
-    assert_equal(len(cmds), 37)
+    assert_equal(len(cmds), 38)
 
     # 1. info (all 14 v6 CAD modules)
     var info_json = run_cad_v6_command("info")
@@ -393,7 +393,36 @@ def test_cad_v6_cli_all_subcommands() raises:
     assert_true('"neon_circuit"' in trt_all_json)
     assert_true('"kaleido_orbs"' in trt_all_json)
 
-    # 38. Unknown command fails cleanly
+    # 38. cad-agent (CADIO-parity Co-Edit Agent Session, Motor-Plate Fit Test & E1-E4 Evidence Suite)
+    var ca_all_json = run_cad_v6_command("cad-agent")
+    _assert_cmd_ok("cad-agent", ca_all_json)
+    assert_true('"mode": "all"' in ca_all_json)
+    assert_true('"tools_ok": true' in ca_all_json)
+    assert_true('"escape_refused_kind":"path_refused"' in ca_all_json)
+    assert_true('"false_acceptances":0' in ca_all_json)
+
+    var ca_fit_json = run_cad_v6_command("cad-agent", "fit-test")
+    _assert_cmd_ok("cad-agent fit-test", ca_fit_json)
+    assert_true('"applied_bore_mm":22.4' in ca_fit_json)
+    assert_true('"radial_clearance_before_mm":-0.5' in ca_fit_json)
+    assert_true(
+        ('"radial_clearance_after_mm":0.2' in ca_fit_json)
+        or ('"radial_clearance_after_mm":0.199999999999999' in ca_fit_json)
+    )
+    assert_true('"delta_volume_mm3":-286.3247' in ca_fit_json)
+
+    var ca_e14_json = run_cad_v6_command("cad-agent", "e1-e4")
+    _assert_cmd_ok("cad-agent e1-e4", ca_e14_json)
+    assert_true('"infeasible_refused":10' in ca_e14_json)
+    assert_true('"false_acceptances":0' in ca_e14_json)
+    assert_true('"protected_z0_ok":true' in ca_e14_json)
+
+    var ca_tools_json = run_cad_v6_command("cad-agent", "tools")
+    _assert_cmd_ok("cad-agent tools", ca_tools_json)
+    assert_true('"plan.run"' in ca_tools_json)
+    assert_true('"agent.journal"' in ca_tools_json)
+
+    # 39. Unknown command fails cleanly
     var bad_json = run_cad_v6_command("nonexistent-subcmd")
     assert_true('"ok": false' in bad_json)
     assert_true('"errors": 1' in bad_json)

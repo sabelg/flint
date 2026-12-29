@@ -22,7 +22,7 @@ from std.math import abs, cos, isfinite, max, sin, sqrt
 
 from flint.assets.json_write import json_quote
 from flint.core.math import Vec3
-from flint.platform.os import parent_directory, read_bytes, write_bytes
+from flint.platform.os import parent_directory, read_bytes, remove_file, write_bytes
 from flint.procedural.brep import BRepFace, NurbsSurface, Vec3d, brep_box
 from flint.procedural.brep_boolean_v6 import (
     BOOL_SUBTRACT,
@@ -174,6 +174,12 @@ from flint.render.mojo_vulkan_exec import (
 from flint.render.threert_hybrid_bridge import (
     format_threert_bench_json,
     run_threert_hybrid_benchmark,
+)
+from flint.procedural.cad_agent_session import (
+    CadAgentSession,
+    run_cadio_agent_demo,
+    run_e1_e4_evidence_suite,
+    run_motor_plate_fit_suite,
 )
 from flint.procedural.cad_dsl_gpu import lint_part, preset_steel_flange
 from flint.procedural.cad_nurbs_gpu import (
@@ -3047,8 +3053,124 @@ def _cmd_threert_hybrid(extra_arg: String = "") -> String:
     )
 
 
+def _cmd_cad_agent(extra_arg: String = "") -> String:
+    """Run CADIO-parity Pure-Mojo Co-Edit CAD Agent Session, Motor-Plate Fit Test & E1-E4 Evidence Suite."""
+    var mode = String("all")
+    var work_dir = String("/tmp/flint_cad_agent_cli_demo")
+    var custom_dir = False
+
+    var toks = _split_ws_tokens(extra_arg)
+    var ti = 0
+    while ti < len(toks):
+        var tok = toks[ti]
+        if tok == "--dir" and ti + 1 < len(toks):
+            work_dir = toks[ti + 1]
+            custom_dir = True
+            ti += 2
+        else:
+            mode = tok
+            ti += 1
+
+    if mode == "demo":
+        var demo_json = run_cadio_agent_demo(work_dir)
+        if not custom_dir:
+            _ = remove_file(work_dir + "/cadio_demo_plate.stl")
+            _ = remove_file(work_dir + "/cadio_demo_plate.cadio")
+        var ok = '"all_ok":true' in demo_json
+        var errs = 0 if ok else 1
+        return (
+            '{"command": "cad-agent", "mode": "demo", "report": '
+            + demo_json
+            + ', "errors": '
+            + String(errs)
+            + ', "ok": '
+            + _json_bool(ok)
+            + "}"
+        )
+
+    if mode == "fit-test":
+        var fit_json = run_motor_plate_fit_suite()
+        var ok = '"all_ok":true' in fit_json
+        var errs = 0 if ok else 1
+        return (
+            '{"command": "cad-agent", "mode": "fit-test", "report": '
+            + fit_json
+            + ', "errors": '
+            + String(errs)
+            + ', "ok": '
+            + _json_bool(ok)
+            + "}"
+        )
+
+    if mode == "e1-e4":
+        var ev_json = run_e1_e4_evidence_suite()
+        var ok = '"all_ok":true' in ev_json
+        var errs = 0 if ok else 1
+        return (
+            '{"command": "cad-agent", "mode": "e1-e4", "report": '
+            + ev_json
+            + ', "errors": '
+            + String(errs)
+            + ', "ok": '
+            + _json_bool(ok)
+            + "}"
+        )
+
+    if mode == "tools":
+        var sess = CadAgentSession()
+        var resp = sess.call("tools.list", "{}")
+        var ok = resp.ok and ('"verbs"' in resp.result_json)
+        var errs = 0 if ok else 1
+        return (
+            '{"command": "cad-agent", "mode": "tools", "result": '
+            + resp.result_json
+            + ', "errors": '
+            + String(errs)
+            + ', "ok": '
+            + _json_bool(ok)
+            + "}"
+        )
+
+    if mode == "all":
+        var demo_json = run_cadio_agent_demo(work_dir)
+        if not custom_dir:
+            _ = remove_file(work_dir + "/cadio_demo_plate.stl")
+            _ = remove_file(work_dir + "/cadio_demo_plate.cadio")
+        var fit_json = run_motor_plate_fit_suite()
+        var ev_json = run_e1_e4_evidence_suite()
+        var sess = CadAgentSession()
+        var tools_resp = sess.call("tools.list", "{}")
+        var demo_ok = '"all_ok":true' in demo_json
+        var fit_ok = '"all_ok":true' in fit_json
+        var ev_ok = '"all_ok":true' in ev_json
+        var tools_ok = tools_resp.ok and ('"verbs"' in tools_resp.result_json)
+        var ok = demo_ok and fit_ok and ev_ok and tools_ok
+        var errs = 0 if ok else 1
+        return (
+            '{"command": "cad-agent", "mode": "all", "demo": '
+            + demo_json
+            + ', "fit_test": '
+            + fit_json
+            + ', "e1_e4": '
+            + ev_json
+            + ', "tools_ok": '
+            + _json_bool(tools_ok)
+            + ', "errors": '
+            + String(errs)
+            + ', "ok": '
+            + _json_bool(ok)
+            + "}"
+        )
+
+    return (
+        '{"command": "cad-agent", "mode": '
+        + json_quote(mode)
+        + ', "error": "unknown_mode", "errors": 1, "ok": false}'
+    )
+
+
 def cad_v6_supported_commands() -> List[String]:
-    """Return the canonical list of 37 supported Flint v6 CAD CLI subcommands."""
+    """Return the canonical list of 38 supported Flint v6 CAD CLI subcommands."""
     var cmds = List[String]()
     cmds.append("info")
     cmds.append("gcs-demo")
@@ -3087,6 +3209,7 @@ def cad_v6_supported_commands() -> List[String]:
     cmds.append("map-frame-plan")
     cmds.append("mojo-wgsl")
     cmds.append("threert-hybrid")
+    cmds.append("cad-agent")
     return cmds^
 
 
@@ -3166,6 +3289,8 @@ def run_cad_v6_command(cmd: String, extra_arg: String = "") raises -> String:
         return _cmd_mojo_wgsl(extra_arg)
     if cmd == "threert-hybrid":
         return _cmd_threert_hybrid(extra_arg)
+    if cmd == "cad-agent":
+        return _cmd_cad_agent(extra_arg)
     return (
         '{"command": '
         + json_quote(cmd)
@@ -3180,7 +3305,7 @@ def run_cad_v6_cli(args: List[String]) raises -> Int:
     if len(args) > 1:
         cmd = args[1]
     if len(args) > 2:
-        if cmd == "mojo-wgsl" or cmd == "threert-hybrid":
+        if cmd == "mojo-wgsl" or cmd == "threert-hybrid" or cmd == "cad-agent":
             var joined = args[2]
             for ai in range(3, len(args)):
                 joined += " " + args[ai]
