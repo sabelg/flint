@@ -44,7 +44,8 @@ def test_studio_mcp_v2_whole_engine_tools() raises:
     assert_true('"shader.compile_mojo_wgsl"' in r_list)
     assert_true('"ml.uspace_stream"' in r_list)
     assert_true('"mesh.vibe_qa"' in r_list)
-    print("[PASS] Studio MCP v2 tools/list exposes all 6 integrated tools")
+    assert_true('"render.luxcore_transport"' in r_list)
+    print("[PASS] Studio MCP v2 tools/list exposes all 7 integrated tools")
 
     var r_neko = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"anim.neko_animator","arguments":{"mode":"presets"}}}',
@@ -105,6 +106,16 @@ def test_studio_mcp_v2_whole_engine_tools() raises:
     assert_true('"isError":false' in r_vq)
     assert_true("internal_cavity_shells" in r_vq and "bvh_budget_exceeded" in r_vq)
     print("[PASS] Studio MCP v2 mesh.vibe_qa (Tri-state Quad-Mesh & Parity Shell QA)")
+
+    var r_lx = mcp.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"render.luxcore_transport","arguments":{"mode":"spectral"}}}',
+        studio,
+        assets,
+        pool,
+    )
+    assert_true('"isError":false' in r_lx)
+    assert_true("furnace_ok" in r_lx and "angular_dispersion_deg" in r_lx)
+    print("[PASS] Studio MCP v2 render.luxcore_transport (Spectral Dispersion + Airy Thin-Film)")
 
 
 def main() raises:

@@ -89,6 +89,7 @@ SUPPORTED_NATIVE_OPS = (
     "neko-anim",
     "uspace-stream",
     "vibe-qa",
+    "luxcore-pt",
 )
 
 CONTACT_NAMES = ("INTERSECTING", "CONTACT", "NEAR_GAP", "DISJOINT")
@@ -2556,7 +2557,9 @@ def run_self_test() -> int:
         assert nat_us["ok"] is True and nat_us.get("result", {}).get("streamlink", {}).get("future_leaks") == 0
         nat_vq = _call_mcp_tool(srv, 347, "inspect", {"native_op": "vibe-qa"})
         assert nat_vq["ok"] is True and nat_vq.get("result", {}).get("report", {}).get("all_ok") is True
-        print(f"[PASS] Preset 9..11 + native 41-cmd bridge (info={nat_info['elapsed_ms']}ms, threert={nat_trt['elapsed_ms']}ms, cad-agent={nat_ca['elapsed_ms']}ms, neko-anim={nat_na['elapsed_ms']}ms, uspace={nat_us['elapsed_ms']}ms, vibe-qa={nat_vq['elapsed_ms']}ms)")
+        nat_lx = _call_mcp_tool(srv, 348, "inspect", {"native_op": "luxcore-pt"})
+        assert nat_lx["ok"] is True and nat_lx.get("result", {}).get("report", {}).get("all_ok") is True
+        print(f"[PASS] Preset 9..11 + native 42-cmd bridge (info={nat_info['elapsed_ms']}ms, threert={nat_trt['elapsed_ms']}ms, cad-agent={nat_ca['elapsed_ms']}ms, neko-anim={nat_na['elapsed_ms']}ms, uspace={nat_us['elapsed_ms']}ms, vibe-qa={nat_vq['elapsed_ms']}ms, luxcore={nat_lx['elapsed_ms']}ms)")
     else:
         print(f"[PASS] Preset 9 T-Pipe+RMF (parts 1->4, tris={ev_p9_s4['tris']}; native binary not prebuilt)")
 

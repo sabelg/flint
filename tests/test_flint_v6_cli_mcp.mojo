@@ -37,7 +37,7 @@ def _assert_cmd_ok(cmd: String, json_out: String) raises:
 
 def test_cad_v6_cli_all_subcommands() raises:
     var cmds = cad_v6_supported_commands()
-    assert_equal(len(cmds), 41)
+    assert_equal(len(cmds), 42)
 
     # 1. info (all 14 v6 CAD modules)
     var info_json = run_cad_v6_command("info")
@@ -477,7 +477,24 @@ def test_cad_v6_cli_all_subcommands() raises:
     _assert_cmd_ok("vibe-qa studio", vq_studio_json)
     assert_true('"clipped_verts":0' in vq_studio_json)
 
-    # 42. Unknown command fails cleanly
+    # 42. luxcore-pt (LuxCore-parity spectral dispersion, thin-film, PSSMLT, BIDIRVM/PhotonGI, Woodcock volumes & Light Groups)
+    var lx_all_json = run_cad_v6_command("luxcore-pt")
+    _assert_cmd_ok("luxcore-pt", lx_all_json)
+    assert_true('"mode": "all"' in lx_all_json)
+    assert_true('"furnace_ok":true' in lx_all_json)
+    assert_true('"kdtree_parity_mismatches":0' in lx_all_json)
+    assert_true('"priority_stack_ok":true' in lx_all_json)
+    assert_true('"relight_zero_ray_ok":true' in lx_all_json)
+
+    var lx_spec_json = run_cad_v6_command("luxcore-pt", "spectral")
+    _assert_cmd_ok("luxcore-pt spectral", lx_spec_json)
+    assert_true('"furnace_ok":true' in lx_spec_json)
+
+    var lx_bidir_json = run_cad_v6_command("luxcore-pt", "bidir")
+    _assert_cmd_ok("luxcore-pt bidir", lx_bidir_json)
+    assert_true('"kdtree_parity_mismatches":0' in lx_bidir_json)
+
+    # 43. Unknown command fails cleanly
     var bad_json = run_cad_v6_command("nonexistent-subcmd")
     assert_true('"ok": false' in bad_json)
     assert_true('"errors": 1' in bad_json)

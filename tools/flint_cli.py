@@ -1174,11 +1174,12 @@ COMMAND_REGISTRY: Tuple[Dict[str, str], ...] = (
     {"name": "vfx", "handler": "native", "category": "Creative & Procedural Tools", "usage": "vfx <presets|export|validate|recombine|eval|bench>", "summary": "Executable .flvfx Effect Trees & VFX-Bench QA"},
     {"name": "studies", "handler": "native", "category": "Creative & Procedural Tools", "usage": "studies <list|bake|qa|wind-check|export-glsl>", "summary": "Microstructure PBR, SDF sculpt QA & wind Jacobian"},
     {"name": "visualize", "handler": "native", "category": "Creative & Procedural Tools", "usage": "visualize <presets|route|qa|export-html>", "summary": "3D CAD cutaways, QA gate & offline HTML5 explainers"},
-    {"name": "cad", "handler": "native", "category": "Creative & Procedural Tools", "usage": "cad <presets|measure|validate|boolean|export-step|v6|mcp>", "summary": "Exact B-Rep solids, 41-op v6 CAD/GPU/Anim/QA CLI, MCP server & STEP export"},
+    {"name": "cad", "handler": "native", "category": "Creative & Procedural Tools", "usage": "cad <presets|measure|validate|boolean|export-step|v6|mcp>", "summary": "Exact B-Rep solids, 42-op v6 CAD/GPU/Anim/QA/Transport CLI, MCP server & STEP export"},
     {"name": "cad-agent", "handler": "native", "category": "Creative & Procedural Tools", "usage": "cad-agent <demo|fit-test|e1-e4|tools|all>", "summary": "CADIO-parity co-edit CAD agent, allow_paths sandbox, fit tests & E1-E4 suite"},
     {"name": "anim", "handler": "native", "category": "Creative & Procedural Tools", "usage": "anim <demo|presets|agent|all>", "summary": "Neko-Animator 6-ecosystem auto-rig, 2-bone IK, timeline pins, GLB & MCP"},
     {"name": "uspace", "handler": "native", "category": "Creative & Procedural Tools", "usage": "uspace <demo|streamlink|qa|all> [--dir DIR]", "summary": "Uspace-parity StreamLink memory, causal voxel fusion, 3-state spatial QA & PLY/GLB/TUM"},
     {"name": "vibe", "handler": "native", "category": "Creative & Procedural Tools", "usage": "vibe <quad|rear|pose|studio|all> [--dir DIR]", "summary": "OpenVibeModel-parity tri-state quad-mesh QA, rear-profile, pose rigidity & NDC camera lock"},
+    {"name": "luxcore", "handler": "native", "category": "Creative & Procedural Tools", "usage": "luxcore <spectral|bidir|volumes|pipeline|all> [--dir DIR]", "summary": "LuxCore-parity spectral dispersion, thin-film, PSSMLT, BIDIRVM/PhotonGI, Woodcock volumes & Light Groups"},
     {"name": "threert", "handler": "native", "category": "Creative & Procedural Tools", "usage": "threert [scene|all] [--merged] [--verify-vulkan]", "summary": "ThreeRT flat Scene-Packet Bridge, CIELAB dE76 & Hybrid RT vs Raster Vulkan bench"},
     {"name": "wgsl", "handler": "native", "category": "Creative & Procedural Tools", "usage": "wgsl [preset|--opt N|--check-spirv|--verify-vulkan]", "summary": "Pure-Mojo 1.3 -> WebGPU WGSL + full-body SPIR-V 1.5 compiler & GB10 verifier"},
     {"name": "web", "handler": "native", "category": "Creative & Procedural Tools", "usage": "web <build|dev|run|new|check|deploy> <project> [options]", "summary": "Scaffold, check, JIT-run, build (WASM+WGSL+SPIR-V) & deploy Pure-Mojo web apps"},
@@ -5746,6 +5747,7 @@ _CAD_V6_ACTIONS: Tuple[str, ...] = (
     "neko-anim",
     "uspace-stream",
     "vibe-qa",
+    "luxcore-pt",
 )
 
 _CAD_V6_DEP_SOURCES: Tuple[Path, ...] = (
@@ -5770,6 +5772,7 @@ _CAD_V6_DEP_SOURCES: Tuple[Path, ...] = (
     ROOT / "src" / "flint" / "render" / "mojo_to_wgsl.mojo",
     ROOT / "src" / "flint" / "ml" / "uspace_stream.mojo",
     ROOT / "src" / "flint" / "procedural" / "vibe_model_qa.mojo",
+    ROOT / "src" / "flint" / "render" / "luxcore_transport.mojo",
 )
 
 
@@ -5777,7 +5780,7 @@ def _run_cad_v6_tool(v6_argv: Sequence[str], *, name: str = "cad v6", descriptio
     return _run_mojo_tool(
         list(v6_argv),
         name=name,
-        description=description or "Flint v6 Native 41-op Pure-Mojo CAD, Rendering, Shader, Animation & Vibe QA CLI.",
+        description=description or "Flint v6 Native 42-op Pure-Mojo CAD, Rendering, Shader, Animation, QA & LuxCore CLI.",
         actions=_CAD_V6_ACTIONS,
         tool_src_name="cad_v6_tool.mojo",
         bin_name="flint-cad-v6",
@@ -5856,6 +5859,14 @@ def _cmd_vibe(argv: Sequence[str]) -> int:
         print("Usage: flint vibe [quad|rear|pose|studio|all] [--dir DIR]")
         return 0
     return _run_cad_v6_tool(["vibe-qa", *list(argv)], name="vibe")
+
+
+def _cmd_luxcore(argv: Sequence[str]) -> int:
+    """LuxCore-parity Pure-Mojo Spectral Dispersion, Thin-Film, PSSMLT, BIDIRVM/PhotonGI, Volumes & Light Groups CLI."""
+    if argv and argv[0] in ("-h", "--help", "help"):
+        print("Usage: flint luxcore [spectral|bidir|volumes|pipeline|all] [--dir DIR]")
+        return 0
+    return _run_cad_v6_tool(["luxcore-pt", *list(argv)], name="luxcore")
 
 
 def _cmd_scan(argv: Sequence[str]) -> int:
@@ -8448,6 +8459,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _cmd_uspace(rest)
         if sub == "vibe":
             return _cmd_vibe(rest)
+        if sub == "luxcore":
+            return _cmd_luxcore(rest)
         if sub == "scan":
             return _cmd_scan(rest)
         if sub == "arch":

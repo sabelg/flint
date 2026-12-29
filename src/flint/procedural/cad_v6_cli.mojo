@@ -198,6 +198,13 @@ from flint.procedural.vibe_model_qa import (
     run_vibe_rear_profile_demo,
     run_vibe_studio_lock_demo,
 )
+from flint.render.luxcore_transport import (
+    run_luxcore_bidir_photongi_suite,
+    run_luxcore_full_suite,
+    run_luxcore_pipeline_suite,
+    run_luxcore_spectral_suite,
+    run_luxcore_volumes_suite,
+)
 from flint.procedural.cad_dsl_gpu import lint_part, preset_steel_flange
 from flint.procedural.cad_nurbs_gpu import (
     ROLLING_BALL_OUT_STRIDE,
@@ -3457,8 +3464,101 @@ def _cmd_vibe_qa(extra_arg: String = "") -> String:
     )
 
 
+def _cmd_luxcore_pt(extra_arg: String = "") -> String:
+    """Run clean-room Apache-2.0 Pure-Mojo LuxCore spectral, BIDIRVM/PhotonGI, Woodcock volume & Light-Group pipeline suites."""
+    var mode = String("all")
+    var out_dir = String("")
+
+    var toks = _split_ws_tokens(extra_arg)
+    var ti = 0
+    while ti < len(toks):
+        var tok = toks[ti]
+        if tok == "--dir" and ti + 1 < len(toks):
+            out_dir = toks[ti + 1]
+            ti += 2
+        else:
+            mode = tok
+            ti += 1
+
+    if mode == "spectral":
+        var rep = run_luxcore_spectral_suite()
+        var ok = '"all_ok":true' in rep
+        var errs = 0 if ok else 1
+        return (
+            '{"command": "luxcore-pt", "mode": "spectral", "report": '
+            + rep
+            + ', "errors": '
+            + String(errs)
+            + ', "ok": '
+            + _json_bool(ok)
+            + "}"
+        )
+
+    if mode == "bidir" or mode == "photongi":
+        var rep = run_luxcore_bidir_photongi_suite()
+        var ok = '"all_ok":true' in rep
+        var errs = 0 if ok else 1
+        return (
+            '{"command": "luxcore-pt", "mode": "bidir", "report": '
+            + rep
+            + ', "errors": '
+            + String(errs)
+            + ', "ok": '
+            + _json_bool(ok)
+            + "}"
+        )
+
+    if mode == "volumes":
+        var rep = run_luxcore_volumes_suite()
+        var ok = '"all_ok":true' in rep
+        var errs = 0 if ok else 1
+        return (
+            '{"command": "luxcore-pt", "mode": "volumes", "report": '
+            + rep
+            + ', "errors": '
+            + String(errs)
+            + ', "ok": '
+            + _json_bool(ok)
+            + "}"
+        )
+
+    if mode == "pipeline":
+        var rep = run_luxcore_pipeline_suite(out_dir)
+        var ok = '"all_ok":true' in rep
+        var errs = 0 if ok else 1
+        return (
+            '{"command": "luxcore-pt", "mode": "pipeline", "report": '
+            + rep
+            + ', "errors": '
+            + String(errs)
+            + ', "ok": '
+            + _json_bool(ok)
+            + "}"
+        )
+
+    if mode == "all":
+        var rep = run_luxcore_full_suite(out_dir)
+        var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
+        var errs = 0 if ok else 1
+        return (
+            '{"command": "luxcore-pt", "mode": "all", "report": '
+            + rep
+            + ', "errors": '
+            + String(errs)
+            + ', "ok": '
+            + _json_bool(ok)
+            + "}"
+        )
+
+    return (
+        '{"command": "luxcore-pt", "mode": '
+        + json_quote(mode)
+        + ', "error": "unknown_mode", "errors": 1, "ok": false}'
+    )
+
+
 def cad_v6_supported_commands() -> List[String]:
-    """Return the canonical list of 41 supported Flint v6 CAD CLI subcommands."""
+    """Return the canonical list of 42 supported Flint v6 CAD CLI subcommands."""
     var cmds = List[String]()
     cmds.append("info")
     cmds.append("gcs-demo")
@@ -3501,6 +3601,7 @@ def cad_v6_supported_commands() -> List[String]:
     cmds.append("neko-anim")
     cmds.append("uspace-stream")
     cmds.append("vibe-qa")
+    cmds.append("luxcore-pt")
     return cmds^
 
 
@@ -3588,6 +3689,8 @@ def run_cad_v6_command(cmd: String, extra_arg: String = "") raises -> String:
         return _cmd_uspace_stream(extra_arg)
     if cmd == "vibe-qa":
         return _cmd_vibe_qa(extra_arg)
+    if cmd == "luxcore-pt":
+        return _cmd_luxcore_pt(extra_arg)
     return (
         '{"command": '
         + json_quote(cmd)
@@ -3602,7 +3705,7 @@ def run_cad_v6_cli(args: List[String]) raises -> Int:
     if len(args) > 1:
         cmd = args[1]
     if len(args) > 2:
-        if cmd == "mojo-wgsl" or cmd == "threert-hybrid" or cmd == "cad-agent" or cmd == "neko-anim" or cmd == "uspace-stream" or cmd == "vibe-qa":
+        if cmd == "mojo-wgsl" or cmd == "threert-hybrid" or cmd == "cad-agent" or cmd == "neko-anim" or cmd == "uspace-stream" or cmd == "vibe-qa" or cmd == "luxcore-pt":
             var joined = args[2]
             for ai in range(3, len(args)):
                 joined += " " + args[ai]

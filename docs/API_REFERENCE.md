@@ -7,13 +7,13 @@
 | Metric | Count |
 | --- | ---: |
 | Subpackages (`src/flint/*`) | 34 |
-| Mojo Modules (`.mojo`) | 965 |
-| Documented Modules | 963 / 965 (99.8%) |
-| Public `struct` Types | 3072 |
+| Mojo Modules (`.mojo`) | 966 |
+| Documented Modules | 964 / 966 (99.8%) |
+| Public `struct` Types | 3079 |
 | Public `trait` Interfaces | 28 |
-| Public Top-Level `def` Functions | 6601 |
-| Public Struct/Trait Methods | 12635 |
-| Public `comptime` Constants | 9615 |
+| Public Top-Level `def` Functions | 6620 |
+| Public Struct/Trait Methods | 12649 |
+| Public `comptime` Constants | 9626 |
 
 ## Subpackage Index
 
@@ -41,7 +41,7 @@
 | [`flint.platform`](#package-flintplatform) | 27 | 100.0% | 126 | 2 | 457 | 1424 | Radeon shader assembler and compute command builder. |
 | [`flint.prisma`](#package-flintprisma) | 23 | 100.0% | 31 | 0 | 157 | 18 | Bounded triangle BVH with pre-order skip indices shared by CPU and MAX. |
 | [`flint.procedural`](#package-flintprocedural) | 97 | 100.0% | 431 | 1 | 750 | 538 | Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.proced... |
-| [`flint.render`](#package-flintrender) | 155 | 100.0% | 400 | 3 | 1405 | 1937 | Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`). |
+| [`flint.render`](#package-flintrender) | 156 | 100.0% | 407 | 3 | 1424 | 1948 | Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`). |
 | [`flint.scene`](#package-flintscene) | 5 | 100.0% | 35 | 1 | 18 | 21 | `flint.scene` — Flint v5 Transform Hierarchy, Nested Prefabs & `.flscn`/`.flscnb` Scene Graph. |
 | [`flint.sketch`](#package-flintsketch) | 38 | 100.0% | 43 | 1 | 153 | 63 | `flint.sketch` — High-Level Creative 3D Scene & Sketch API (`Stage3D`, `StageMaterial`, `scatter`, `mat_*`). |
 | [`flint.studio`](#package-flintstudio) | 95 | 98.9% | 238 | 2 | 553 | 740 | Flint v5 Visual Editor (`Flint Studio`): $O(1)$ Async 40-Bit VisBuffer Picking, Analytical 3D Gizmos, |
@@ -3444,7 +3444,7 @@ Cached Deterministic Non-Destructive World-Recipe PCG DAG (`flint.procedural.wor
 
 Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`).
 
-**Stats:** 155 modules (100.0% documented), 400 structs, 3 traits, 1405 functions, 1937 comptimes.
+**Stats:** 156 modules (100.0% documented), 407 structs, 3 traits, 1424 functions, 1948 comptimes.
 
 ### `flint.render.aaa_2dgs` ([`src/flint/render/aaa_2dgs.mojo`](../src/flint/render/aaa_2dgs.mojo))
 Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`).
@@ -3785,6 +3785,12 @@ Data-driven cinematic lighting with fixed local-light and event budgets.
 - **Structs (5):** `LightingProfile` (1m), `LocalLight`, `EventLight`, `EventLightPool` (4m), `LightingEnvironment` (14m)
 - **Functions (3):** `regional_profile`, `dot_light`, `caustic_pattern`
 - **Comptimes (3):** `MAX_REGISTERED_LIGHTS`, `MAX_EVENT_LIGHTS`, `MAX_SELECTED_LIGHTS`
+
+### `flint.render.luxcore_transport` ([`src/flint/render/luxcore_transport.mojo`](../src/flint/render/luxcore_transport.mojo))
+Pure-Mojo 1.3 LuxCore-Parity Light Transport, Spectral Dispersion, PhotonGI, Volumes & Image Pipeline (`flint.render.luxcore_transport`).
+- **Structs (7):** `LuxRng` (2m), `KelemenPssmltSampler` (2m), `CausticPhoton`, `PhotonKdTree` (4m), `VolumeMedium`, `VolumePriorityStack` (3m), `LuxFilm` (3m)
+- **Functions (19):** `cie1931_xyz_from_wavelength`, `xyz_to_linear_srgb`, `cauchy_ior`, `prism_deviation_deg`, `eval_thin_film_reflectance_lambda`, `eval_thin_film_rgb`, `verify_white_furnace_conservation`, `sobol_sample_dim`, `run_pssmlt_keyhole_benchmark`, `mis_power2`, `vcm_merge_radius`, `run_bidir_vcm_sds_caustic_sim`, `henyey_greenstein_pdf`, `woodcock_delta_tracking_transmittance`, `run_luxcore_spectral_suite`, `run_luxcore_bidir_photongi_suite`, `run_luxcore_volumes_suite`, `run_luxcore_pipeline_suite`, `run_luxcore_full_suite`
+- **Comptimes (11):** `LUX_PI`, `LUX_INV_PI`, `LUX_MAT_MATTE`, `LUX_MAT_MIRROR`, `LUX_MAT_GLASS`, `LUX_MAT_ARCHGLASS`, `LUX_MAT_THINFILM`, `LUX_MAT_CARPAINT`, `LUX_VOL_CLEAR`, `LUX_VOL_HOMOGENEOUS`, `LUX_VOL_HETEROGENEOUS`
 
 ### `flint.render.material_graph` ([`src/flint/render/material_graph.mojo`](../src/flint/render/material_graph.mojo))
 Flint v5 Material Graph, 128-Byte Bindless `MaterialAsset`, OBB Decals, Terrain Clipmaps & VAT Crowds (`material_graph.mojo`).

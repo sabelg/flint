@@ -1372,7 +1372,8 @@ def _mcp_tools_list_json(structured: Bool = False) -> String:
     out += '{"name":"render.threert_benchmark","description":"Runs the Pure-Mojo ThreeRT flat Scene-Packet Bridge, CIE D65 CIELAB dE76 scorer, and Hybrid RT vs Plain Raster benchmark (optional NVIDIA Vulkan verification).","inputSchema":{"type":"object","properties":{"scene":{"type":"string","enum":["porcelain_gallery","solar_orrery","neon_circuit","kaleido_orbs"]},"merged":{"type":"boolean"},"ray_scale":{"type":"string"},"sampling":{"type":"string"},"verify_vulkan":{"type":"boolean"}}}},'
     out += '{"name":"shader.compile_mojo_wgsl","description":"Compiles a Pure-Mojo 1.3 GPU shader preset (raymarch, compute, texture_pbr, workgroup_reduce) to validated WebGPU WGSL + full-body SPIR-V 1.5 binary with optimization telemetry.","inputSchema":{"type":"object","properties":{"preset":{"type":"string","enum":["raymarch","compute","texture_pbr","workgroup_reduce"]},"opt_level":{"type":"integer"}}}},'
     out += '{"name":"ml.uspace_stream","description":"Runs the clean-room Pure-Mojo Uspace streaming 3D reconstruction & proactive spatial QA engine (StreamLink bounded sink/window memory, Dual-Stream causal mask, 3x3 flying-pixel voxel fusion, Silence/Standby/Response QA, PLY/TUM/GLB export).","inputSchema":{"type":"object","properties":{"mode":{"type":"string","enum":["demo","streamlink","qa","all"]},"out_dir":{"type":"string"}}}},'
-    out += '{"name":"mesh.vibe_qa","description":"Runs the Pure-Mojo OpenVibeModel-parity dual-track QA suite: tri-state (pass/fail/degraded) 10-defect quad-mesh & per-island parity shell auditor, BVH same-vs-cross island split, rear-profile +Y hair silhouette audit, pose rigidity & contact-interval audit, and multi-focal NDC fit_view camera lock + workspace.json export.","inputSchema":{"type":"object","properties":{"mode":{"type":"string","enum":["quad","rear","pose","studio","all"]},"out_dir":{"type":"string"}}}}'
+    out += '{"name":"mesh.vibe_qa","description":"Runs the Pure-Mojo OpenVibeModel-parity dual-track QA suite: tri-state (pass/fail/degraded) 10-defect quad-mesh & per-island parity shell auditor, BVH same-vs-cross island split, rear-profile +Y hair silhouette audit, pose rigidity & contact-interval audit, and multi-focal NDC fit_view camera lock + workspace.json export.","inputSchema":{"type":"object","properties":{"mode":{"type":"string","enum":["quad","rear","pose","studio","all"]},"out_dir":{"type":"string"}}}},'
+    out += '{"name":"render.luxcore_transport","description":"Runs the clean-room Apache-2.0 Pure-Mojo LuxCore light-transport engine: Cauchy spectral dispersion & Airy thin-film BSDFs, Kelemen PSSMLT & Sobol QMC, BIDIRVM SDS caustics + PhotonGI KD-Tree cache, Woodcock heterogeneous volumes & priority stack, and 4-Light-Group image pipeline + PPM export.","inputSchema":{"type":"object","properties":{"mode":{"type":"string","enum":["spectral","bidir","volumes","pipeline","all"]},"out_dir":{"type":"string"}}}}'
     out += "]}"
     if structured:
         return out.replace('"inputSchema":', '"outputSchema":{"type":"object"},"inputSchema":')
@@ -1585,6 +1586,7 @@ def mcp_tool_is_mutating(tool_name: String) -> Bool:
         or tool_name == "shader.compile_mojo_wgsl"
         or tool_name == "ml.uspace_stream"
         or tool_name == "mesh.vibe_qa"
+        or tool_name == "render.luxcore_transport"
     ):
         return False
     return True

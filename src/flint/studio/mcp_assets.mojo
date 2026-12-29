@@ -58,6 +58,13 @@ from flint.procedural.vibe_model_qa import (
     run_vibe_rear_profile_demo,
     run_vibe_studio_lock_demo,
 )
+from flint.render.luxcore_transport import (
+    run_luxcore_bidir_photongi_suite,
+    run_luxcore_full_suite,
+    run_luxcore_pipeline_suite,
+    run_luxcore_spectral_suite,
+    run_luxcore_volumes_suite,
+)
 from flint.assets.city_gis import (
     CityDataset,
     build_yokohama_bay_demo_city,
@@ -2259,6 +2266,34 @@ def dispatch_mcp_assets_tool(
             return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"studio","report":' + rep + "}")
         var rep = run_vibe_model_full_suite(safe_out)
         var ok = '"all_ok":true' in rep
+        return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"all","report":' + rep + "}")
+    if tool_name == "render.luxcore_transport":
+        var mode = _first_str_arg(doc, args_node, "mode", "all")
+        var raw_out = _first_str_arg(doc, args_node, "out_dir", "")
+        var safe_out = String("")
+        if raw_out.byte_length() > 0:
+            try:
+                safe_out = sanitize_output_path(workspace_root, raw_out)
+            except e:
+                return (True, True, '{"ok":false,"error":' + json_quote("sandbox rejected out_dir: " + String(e)) + "}")
+        if mode == "spectral":
+            var rep = run_luxcore_spectral_suite()
+            var ok = '"all_ok":true' in rep
+            return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"spectral","report":' + rep + "}")
+        if mode == "bidir" or mode == "photongi":
+            var rep = run_luxcore_bidir_photongi_suite()
+            var ok = '"all_ok":true' in rep
+            return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"bidir","report":' + rep + "}")
+        if mode == "volumes":
+            var rep = run_luxcore_volumes_suite()
+            var ok = '"all_ok":true' in rep
+            return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"volumes","report":' + rep + "}")
+        if mode == "pipeline":
+            var rep = run_luxcore_pipeline_suite(safe_out)
+            var ok = '"all_ok":true' in rep
+            return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"pipeline","report":' + rep + "}")
+        var rep = run_luxcore_full_suite(safe_out)
+        var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
         return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"all","report":' + rep + "}")
     return (False, False, "")
 
