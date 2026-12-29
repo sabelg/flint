@@ -7,13 +7,13 @@
 | Metric | Count |
 | --- | ---: |
 | Subpackages (`src/flint/*`) | 34 |
-| Mojo Modules (`.mojo`) | 970 |
-| Documented Modules | 968 / 970 (99.8%) |
-| Public `struct` Types | 3098 |
+| Mojo Modules (`.mojo`) | 971 |
+| Documented Modules | 969 / 971 (99.8%) |
+| Public `struct` Types | 3102 |
 | Public `trait` Interfaces | 28 |
-| Public Top-Level `def` Functions | 6686 |
-| Public Struct/Trait Methods | 12670 |
-| Public `comptime` Constants | 9639 |
+| Public Top-Level `def` Functions | 6700 |
+| Public Struct/Trait Methods | 12677 |
+| Public `comptime` Constants | 9640 |
 
 ## Subpackage Index
 
@@ -40,7 +40,7 @@
 | [`flint.physics`](#package-flintphysics) | 36 | 100.0% | 167 | 0 | 206 | 282 | 6-DOF Aerospace, Variable-Geometry Mecha Flight & SIMD8 ZEM-APN Missile Swarm (`aero6dof.mojo`, v4). |
 | [`flint.platform`](#package-flintplatform) | 27 | 100.0% | 126 | 2 | 457 | 1424 | Radeon shader assembler and compute command builder. |
 | [`flint.prisma`](#package-flintprisma) | 23 | 100.0% | 31 | 0 | 157 | 18 | Bounded triangle BVH with pre-order skip indices shared by CPU and MAX. |
-| [`flint.procedural`](#package-flintprocedural) | 97 | 100.0% | 431 | 1 | 750 | 538 | Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.proced... |
+| [`flint.procedural`](#package-flintprocedural) | 98 | 100.0% | 435 | 1 | 764 | 539 | Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.proced... |
 | [`flint.render`](#package-flintrender) | 159 | 100.0% | 421 | 3 | 1476 | 1955 | Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`). |
 | [`flint.scene`](#package-flintscene) | 5 | 100.0% | 35 | 1 | 18 | 21 | `flint.scene` — Flint v5 Transform Hierarchy, Nested Prefabs & `.flscn`/`.flscnb` Scene Graph. |
 | [`flint.sketch`](#package-flintsketch) | 38 | 100.0% | 43 | 1 | 153 | 63 | `flint.sketch` — High-Level Creative 3D Scene & Sketch API (`Stage3D`, `StageMaterial`, `scatter`, `mat_*`). |
@@ -2923,7 +2923,7 @@ Pack a single-file WebGPU viewer from the same scene buffer consumed by MAX.
 
 Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.procedural`).
 
-**Stats:** 97 modules (100.0% documented), 431 structs, 1 traits, 750 functions, 538 comptimes.
+**Stats:** 98 modules (100.0% documented), 435 structs, 1 traits, 764 functions, 539 comptimes.
 
 ### `flint.procedural` ([`src/flint/procedural/__init__.mojo`](../src/flint/procedural/__init__.mojo))
 Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.procedural`).
@@ -3238,6 +3238,12 @@ Line-oriented solid modeling recipes backed by Flint's SDF graph.
 ### `flint.procedural.noise` ([`src/flint/procedural/noise.mojo`](../src/flint/procedural/noise.mojo))
 Pure-Mojo 1.2 deterministic procedural noise (`flint.procedural.noise`).
 - **Functions (18):** `simplex2d`, `simplex3d`, `fbm2d`, `fbm3d`, `fbm`, `fbm`, `ridged2d`, `ridged3d`, `ridged`, `ridged`, `voronoi2d`, `voronoi3d`, `voronoi`, `voronoi`, `worley2d`, `worley3d`, `worley`, `worley`
+
+### `flint.procedural.open3d_geom` ([`src/flint/procedural/open3d_geom.mojo`](../src/flint/procedural/open3d_geom.mojo))
+Pure-Mojo 1.3 Open3D-Parity 3D Geometry Processing, FPFH/Symmetric-ICP, PoseGraph, TSDF & Mesh Filters (`flint.procedural.open3d_geom`).
+- **Structs (4):** `O3dRng` (1m), `Mat3` (3m), `PoseGraphEdge`, `TsdfVolumeGrid` (3m)
+- **Functions (14):** `mat3_mul`, `rodrigues_exp`, `jacobi_eigen_3x3`, `compute_fpfh_33`, `run_symmetric_icp_robust`, `run_open3d_fpfh_icp_suite`, `run_open3d_posegraph_suite`, `run_open3d_tsdf_suite`, `compute_pca_obb_volume_ratio`, `statistical_outlier_removal`, `segment_plane_ransac`, `cluster_dbscan`, `run_open3d_filters_suite`, `run_open3d_full_suite`
+- **Comptimes (1):** `O3D_PI`
 
 ### `flint.procedural.orbitscan_metrology` ([`src/flint/procedural/orbitscan_metrology.mojo`](../src/flint/procedural/orbitscan_metrology.mojo))
 Flint OrbitScan Metrology, Photometric Stereo, Metric Cleanup & Print-Kit Engine (`flint.procedural.orbitscan_metrology`).

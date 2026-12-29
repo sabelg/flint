@@ -37,7 +37,7 @@ def _assert_cmd_ok(cmd: String, json_out: String) raises:
 
 def test_cad_v6_cli_all_subcommands() raises:
     var cmds = cad_v6_supported_commands()
-    assert_equal(len(cmds), 46)
+    assert_equal(len(cmds), 47)
 
     # 1. info (all 14 v6 CAD modules)
     var info_json = run_cad_v6_command("info")
@@ -558,7 +558,24 @@ def test_cad_v6_cli_all_subcommands() raises:
     _assert_cmd_ok("depth-pro2 streaming", dp_st_json)
     assert_true('"buffered_emitted":34' in dp_st_json)
 
-    # 47. Unknown command fails cleanly
+    # 47. open3d-geom (Open3D-parity FPFH/Symmetric-ICP, PoseGraph line-process, TSDF mesh extraction & filters)
+    var o3_all_json = run_cad_v6_command("open3d-geom")
+    _assert_cmd_ok("open3d-geom", o3_all_json)
+    assert_true('"mode": "all"' in o3_all_json)
+    assert_true('"fpfh_so3_cosine":1.00000' in o3_all_json)
+    assert_true('"false_loop_pruned":true' in o3_all_json)
+    assert_true('"dbscan_clusters":3' in o3_all_json)
+    assert_true(not ('"all_ok":false' in o3_all_json))
+
+    var o3_icp_json = run_cad_v6_command("open3d-geom", "icp")
+    _assert_cmd_ok("open3d-geom icp", o3_icp_json)
+    assert_true('"fpfh_so3_cosine":1.00000' in o3_icp_json)
+
+    var o3_tsdf_json = run_cad_v6_command("open3d-geom", "tsdf")
+    _assert_cmd_ok("open3d-geom tsdf", o3_tsdf_json)
+    assert_true('"views_fused":8' in o3_tsdf_json)
+
+    # 48. Unknown command fails cleanly
     var bad_json = run_cad_v6_command("nonexistent-subcmd")
     assert_true('"ok": false' in bad_json)
     assert_true('"errors": 1' in bad_json)

@@ -94,6 +94,13 @@ from flint.ml.depth_stream_pro import (
     run_depthpro2_quant16_suite,
     run_depthpro2_streaming_suite,
 )
+from flint.procedural.open3d_geom import (
+    run_open3d_filters_suite,
+    run_open3d_fpfh_icp_suite,
+    run_open3d_full_suite,
+    run_open3d_posegraph_suite,
+    run_open3d_tsdf_suite,
+)
 from flint.assets.city_gis import (
     CityDataset,
     build_yokohama_bay_demo_city,
@@ -2438,6 +2445,34 @@ def dispatch_mcp_assets_tool(
             var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
             return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"quant16","report":' + rep + "}")
         var rep = run_depthpro2_full_suite(safe_out)
+        var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
+        return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"all","report":' + rep + "}")
+    if tool_name == "mesh.open3d_geom":
+        var mode = _first_str_arg(doc, args_node, "mode", "all")
+        var raw_out = _first_str_arg(doc, args_node, "out_dir", "")
+        var safe_out = String("")
+        if raw_out.byte_length() > 0:
+            try:
+                safe_out = sanitize_output_path(workspace_root, raw_out)
+            except e:
+                return (True, True, '{"ok":false,"error":' + json_quote("sandbox rejected out_dir: " + String(e)) + "}")
+        if mode == "icp" or mode == "fpfh":
+            var rep = run_open3d_fpfh_icp_suite()
+            var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
+            return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"icp","report":' + rep + "}")
+        if mode == "posegraph":
+            var rep = run_open3d_posegraph_suite()
+            var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
+            return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"posegraph","report":' + rep + "}")
+        if mode == "tsdf":
+            var rep = run_open3d_tsdf_suite(safe_out)
+            var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
+            return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"tsdf","report":' + rep + "}")
+        if mode == "filters":
+            var rep = run_open3d_filters_suite()
+            var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
+            return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"filters","report":' + rep + "}")
+        var rep = run_open3d_full_suite(safe_out)
         var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
         return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"all","report":' + rep + "}")
     return (False, False, "")
