@@ -48,7 +48,8 @@ def test_studio_mcp_v2_whole_engine_tools() raises:
     assert_true('"render.mitsuba_diff"' in r_list)
     assert_true('"render.appleseed_vfx"' in r_list)
     assert_true('"render.ospray_scivis"' in r_list)
-    print("[PASS] Studio MCP v2 tools/list exposes all 10 integrated tools")
+    assert_true('"ml.depth_pro2"' in r_list)
+    print("[PASS] Studio MCP v2 tools/list exposes all 11 integrated tools")
 
     var r_neko = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"anim.neko_animator","arguments":{"mode":"presets"}}}',
@@ -149,6 +150,16 @@ def test_studio_mcp_v2_whole_engine_tools() raises:
     assert_true('"isError":false' in r_os)
     assert_true("scalar_parity_mismatches" in r_os and "packets_8wide" in r_os)
     print("[PASS] Studio MCP v2 render.ospray_scivis (Native Mojo SIMD-8 Ray Packets)")
+
+    var r_dp = mcp.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"ml.depth_pro2","arguments":{"mode":"streaming"}}}',
+        studio,
+        assets,
+        pool,
+    )
+    assert_true('"isError":false' in r_dp)
+    assert_true("buffered_order_ok" in r_dp and "kv_future_leaks" in r_dp)
+    print("[PASS] Studio MCP v2 ml.depth_pro2 (Dual-Mode Buffered & Causal-KV DepthStream)")
 
 
 def main() raises:

@@ -88,6 +88,12 @@ from flint.render.ospray_scivis import (
     run_simd8_packet_parity_suite,
     run_spherical_quad_sampling_suite,
 )
+from flint.ml.depth_stream_pro import (
+    run_depthpro2_fov_suite,
+    run_depthpro2_full_suite,
+    run_depthpro2_quant16_suite,
+    run_depthpro2_streaming_suite,
+)
 from flint.assets.city_gis import (
     CityDataset,
     build_yokohama_bay_demo_city,
@@ -2408,6 +2414,30 @@ def dispatch_mcp_assets_tool(
             var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
             return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"sortlast","report":' + rep + "}")
         var rep = run_ospray_full_suite(safe_out)
+        var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
+        return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"all","report":' + rep + "}")
+    if tool_name == "ml.depth_pro2":
+        var mode = _first_str_arg(doc, args_node, "mode", "all")
+        var raw_out = _first_str_arg(doc, args_node, "out_dir", "")
+        var safe_out = String("")
+        if raw_out.byte_length() > 0:
+            try:
+                safe_out = sanitize_output_path(workspace_root, raw_out)
+            except e:
+                return (True, True, '{"ok":false,"error":' + json_quote("sandbox rejected out_dir: " + String(e)) + "}")
+        if mode == "fov":
+            var rep = run_depthpro2_fov_suite()
+            var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
+            return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"fov","report":' + rep + "}")
+        if mode == "streaming" or mode == "buffered" or mode == "unbuffered":
+            var rep = run_depthpro2_streaming_suite(mode)
+            var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
+            return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"streaming","report":' + rep + "}")
+        if mode == "quant16":
+            var rep = run_depthpro2_quant16_suite(safe_out)
+            var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
+            return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"quant16","report":' + rep + "}")
+        var rep = run_depthpro2_full_suite(safe_out)
         var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
         return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"all","report":' + rep + "}")
     return (False, False, "")

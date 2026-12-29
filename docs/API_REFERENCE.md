@@ -7,13 +7,13 @@
 | Metric | Count |
 | --- | ---: |
 | Subpackages (`src/flint/*`) | 34 |
-| Mojo Modules (`.mojo`) | 969 |
-| Documented Modules | 967 / 969 (99.8%) |
-| Public `struct` Types | 3093 |
+| Mojo Modules (`.mojo`) | 970 |
+| Documented Modules | 968 / 970 (99.8%) |
+| Public `struct` Types | 3098 |
 | Public `trait` Interfaces | 28 |
-| Public Top-Level `def` Functions | 6672 |
-| Public Struct/Trait Methods | 12666 |
-| Public `comptime` Constants | 9633 |
+| Public Top-Level `def` Functions | 6686 |
+| Public Struct/Trait Methods | 12670 |
+| Public `comptime` Constants | 9639 |
 
 ## Subpackage Index
 
@@ -33,7 +33,7 @@
 | [`flint.gameplay`](#package-flintgameplay) | 5 | 100.0% | 25 | 0 | 14 | 31 | Commercial Action-RPG Gameplay Kit (`flint.gameplay`). |
 | [`flint.input`](#package-flintinput) | 5 | 100.0% | 19 | 0 | 14 | 56 | `flint.input` — Pure-Mojo Linux Evdev Gamepad Hub & Context-Stacked Declarative `InputMap`. |
 | [`flint.lab`](#package-flintlab) | 2 | 100.0% | 2 | 0 | 4 | 0 | Flint Engine Subsystem Lab & Microbenchmark Harness (`flint.lab`). |
-| [`flint.ml`](#package-flintml) | 178 | 100.0% | 368 | 3 | 789 | 891 | Flint Engine ML Subpackage (`flint.ml`). Import concrete submodules directly (e.g. `flint.ml.onnx`, `flint.... |
+| [`flint.ml`](#package-flintml) | 179 | 100.0% | 373 | 3 | 803 | 897 | Flint Engine ML Subpackage (`flint.ml`). Import concrete submodules directly (e.g. `flint.ml.onnx`, `flint.... |
 | [`flint.narrative`](#package-flintnarrative) | 2 | 100.0% | 9 | 0 | 8 | 4 | Flint v5 Data-Driven Narrative, Quest & Inventory Kit (`flint.narrative`). |
 | [`flint.nav`](#package-flintnav) | 6 | 100.0% | 34 | 0 | 5 | 50 | Flint v5 Navigation & Crowd Steering Package (`flint.nav`). |
 | [`flint.net`](#package-flintnet) | 23 | 100.0% | 131 | 5 | 125 | 389 | Flint v5 Networking, Deterministic GGPO Rollback & Snapshot Replication (`flint.net`). |
@@ -1310,7 +1310,7 @@ Engine Lab Benchmark & Determinism Verification Suite (`flint.lab.bench_suite`).
 
 Flint Engine ML Subpackage (`flint.ml`). Import concrete submodules directly (e.g. `flint.ml.onnx`, `flint.ml.rgbmocap`, `flint.ml.llm.npc`).
 
-**Stats:** 178 modules (100.0% documented), 368 structs, 3 traits, 789 functions, 891 comptimes.
+**Stats:** 179 modules (100.0% documented), 373 structs, 3 traits, 803 functions, 897 comptimes.
 
 ### `flint.ml` ([`src/flint/ml/__init__.mojo`](../src/flint/ml/__init__.mojo))
 Flint Engine ML Subpackage (`flint.ml`). Import concrete submodules directly (e.g. `flint.ml.onnx`, `flint.ml.rgbmocap`, `flint.ml.llm.npc`).
@@ -1404,6 +1404,12 @@ DINOv2 ViT trunk shared by every `flint.ml.depth` model.
 ### `flint.ml.depth.weights` ([`src/flint/ml/depth/weights.mojo`](../src/flint/ml/depth/weights.mojo))
 Checkpoint access for `flint.ml.depth`: `.safetensors` or `torch.save` `.pt`, read in place.
 - **Structs (2):** `WEntry`, `Weights` (10m)
+
+### `flint.ml.depth_stream_pro` ([`src/flint/ml/depth_stream_pro.mojo`](../src/flint/ml/depth_stream_pro.mojo))
+Pure-Mojo 1.3 Clean-Room Metric Monocular Video Depth & Dual-Mode Streaming Runtime (`flint.ml.depth_stream_pro`).
+- **Structs (5):** `Dp2Rng` (1m), `DepthFrame`, `BufferedDepthStream` (2m), `CausalKvDepthStream` (1m), `RawDepth16Meta`
+- **Functions (14):** `align_multiple_32`, `center_crop_for_fov`, `canonical_inv_depth_from_meters`, `meters_from_canonical_inv_depth`, `estimate_fov_head_f_px`, `median_focal_length_px`, `blend_ramp`, `quantize_inv_depth_u16`, `dequantize_u16_to_meters`, `export_depth16_pgm_and_ply`, `run_depthpro2_fov_suite`, `run_depthpro2_streaming_suite`, `run_depthpro2_quant16_suite`, `run_depthpro2_full_suite`
+- **Comptimes (6):** `DP2_PI`, `DP2_INPUT_MULTIPLE`, `DP2_MAX_ASPECT`, `DP2_DEFAULT_WINDOW`, `DP2_DEFAULT_OVERLAP`, `DP2_SKY_CLIP_M`
 
 ### `flint.ml.diff_audio` ([`src/flint/ml/diff_audio.mojo`](../src/flint/ml/diff_audio.mojo))
 MAX GPU Differentiable Modal + Filtered-Noise DDSP Sound Fitter (`flint.ml.diff_audio`).

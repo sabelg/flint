@@ -93,6 +93,7 @@ SUPPORTED_NATIVE_OPS = (
     "mitsuba-diff",
     "appleseed-vfx",
     "ospray-scivis",
+    "depth-pro2",
 )
 
 CONTACT_NAMES = ("INTERSECTING", "CONTACT", "NEAR_GAP", "DISJOINT")
@@ -2568,7 +2569,9 @@ def run_self_test() -> int:
         assert nat_as["ok"] is True and nat_as.get("result", {}).get("report", {}).get("all_ok") is True
         nat_os = _call_mcp_tool(srv, 351, "inspect", {"native_op": "ospray-scivis"})
         assert nat_os["ok"] is True and nat_os.get("result", {}).get("report", {}).get("all_ok") is True
-        print(f"[PASS] Preset 9..11 + native 45-cmd bridge (info={nat_info['elapsed_ms']}ms, threert={nat_trt['elapsed_ms']}ms, cad-agent={nat_ca['elapsed_ms']}ms, neko-anim={nat_na['elapsed_ms']}ms, uspace={nat_us['elapsed_ms']}ms, vibe-qa={nat_vq['elapsed_ms']}ms, luxcore={nat_lx['elapsed_ms']}ms, mitsuba={nat_mi['elapsed_ms']}ms, appleseed={nat_as['elapsed_ms']}ms, ospray={nat_os['elapsed_ms']}ms)")
+        nat_dp = _call_mcp_tool(srv, 352, "inspect", {"native_op": "depth-pro2"})
+        assert nat_dp["ok"] is True and nat_dp.get("result", {}).get("report", {}).get("all_ok") is True
+        print(f"[PASS] Preset 9..11 + native 46-cmd bridge (info={nat_info['elapsed_ms']}ms, threert={nat_trt['elapsed_ms']}ms, cad-agent={nat_ca['elapsed_ms']}ms, neko-anim={nat_na['elapsed_ms']}ms, uspace={nat_us['elapsed_ms']}ms, vibe-qa={nat_vq['elapsed_ms']}ms, luxcore={nat_lx['elapsed_ms']}ms, mitsuba={nat_mi['elapsed_ms']}ms, appleseed={nat_as['elapsed_ms']}ms, ospray={nat_os['elapsed_ms']}ms, depthpro={nat_dp['elapsed_ms']}ms)")
     else:
         print(f"[PASS] Preset 9 T-Pipe+RMF (parts 1->4, tris={ev_p9_s4['tris']}; native binary not prebuilt)")
 

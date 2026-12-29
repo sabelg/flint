@@ -228,6 +228,12 @@ from flint.render.ospray_scivis import (
     run_simd8_packet_parity_suite,
     run_spherical_quad_sampling_suite,
 )
+from flint.ml.depth_stream_pro import (
+    run_depthpro2_fov_suite,
+    run_depthpro2_full_suite,
+    run_depthpro2_quant16_suite,
+    run_depthpro2_streaming_suite,
+)
 from flint.procedural.cad_dsl_gpu import lint_part, preset_steel_flange
 from flint.procedural.cad_nurbs_gpu import (
     ROLLING_BALL_OUT_STRIDE,
@@ -3887,8 +3893,87 @@ def _cmd_ospray_scivis(extra_arg: String = "") -> String:
     )
 
 
+def _cmd_depth_pro2(extra_arg: String = "") -> String:
+    """Run clean-room Pure-Mojo Depth Pro 2-parity FOV lock, buffered/causal-KV streaming & 16-bit/PLY export suites."""
+    var mode = String("all")
+    var out_dir = String("")
+
+    var toks = _split_ws_tokens(extra_arg)
+    var ti = 0
+    while ti < len(toks):
+        var tok = toks[ti]
+        if tok == "--dir" and ti + 1 < len(toks):
+            out_dir = toks[ti + 1]
+            ti += 2
+        else:
+            mode = tok
+            ti += 1
+
+    if mode == "fov":
+        var rep = run_depthpro2_fov_suite()
+        var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
+        var errs = 0 if ok else 1
+        return (
+            '{"command": "depth-pro2", "mode": "fov", "report": '
+            + rep
+            + ', "errors": '
+            + String(errs)
+            + ', "ok": '
+            + _json_bool(ok)
+            + "}"
+        )
+
+    if mode == "streaming" or mode == "buffered" or mode == "unbuffered":
+        var rep = run_depthpro2_streaming_suite(mode)
+        var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
+        var errs = 0 if ok else 1
+        return (
+            '{"command": "depth-pro2", "mode": "streaming", "report": '
+            + rep
+            + ', "errors": '
+            + String(errs)
+            + ', "ok": '
+            + _json_bool(ok)
+            + "}"
+        )
+
+    if mode == "quant16":
+        var rep = run_depthpro2_quant16_suite(out_dir)
+        var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
+        var errs = 0 if ok else 1
+        return (
+            '{"command": "depth-pro2", "mode": "quant16", "report": '
+            + rep
+            + ', "errors": '
+            + String(errs)
+            + ', "ok": '
+            + _json_bool(ok)
+            + "}"
+        )
+
+    if mode == "all":
+        var rep = run_depthpro2_full_suite(out_dir)
+        var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
+        var errs = 0 if ok else 1
+        return (
+            '{"command": "depth-pro2", "mode": "all", "report": '
+            + rep
+            + ', "errors": '
+            + String(errs)
+            + ', "ok": '
+            + _json_bool(ok)
+            + "}"
+        )
+
+    return (
+        '{"command": "depth-pro2", "mode": '
+        + json_quote(mode)
+        + ', "error": "unknown_mode", "errors": 1, "ok": false}'
+    )
+
+
 def cad_v6_supported_commands() -> List[String]:
-    """Return the canonical list of 45 supported Flint v6 CAD CLI subcommands."""
+    """Return the canonical list of 46 supported Flint v6 CAD CLI subcommands."""
     var cmds = List[String]()
     cmds.append("info")
     cmds.append("gcs-demo")
@@ -3935,6 +4020,7 @@ def cad_v6_supported_commands() -> List[String]:
     cmds.append("mitsuba-diff")
     cmds.append("appleseed-vfx")
     cmds.append("ospray-scivis")
+    cmds.append("depth-pro2")
     return cmds^
 
 
@@ -4030,6 +4116,8 @@ def run_cad_v6_command(cmd: String, extra_arg: String = "") raises -> String:
         return _cmd_appleseed_vfx(extra_arg)
     if cmd == "ospray-scivis":
         return _cmd_ospray_scivis(extra_arg)
+    if cmd == "depth-pro2":
+        return _cmd_depth_pro2(extra_arg)
     return (
         '{"command": '
         + json_quote(cmd)
@@ -4044,7 +4132,7 @@ def run_cad_v6_cli(args: List[String]) raises -> Int:
     if len(args) > 1:
         cmd = args[1]
     if len(args) > 2:
-        if cmd == "mojo-wgsl" or cmd == "threert-hybrid" or cmd == "cad-agent" or cmd == "neko-anim" or cmd == "uspace-stream" or cmd == "vibe-qa" or cmd == "luxcore-pt" or cmd == "mitsuba-diff" or cmd == "appleseed-vfx" or cmd == "ospray-scivis":
+        if cmd == "mojo-wgsl" or cmd == "threert-hybrid" or cmd == "cad-agent" or cmd == "neko-anim" or cmd == "uspace-stream" or cmd == "vibe-qa" or cmd == "luxcore-pt" or cmd == "mitsuba-diff" or cmd == "appleseed-vfx" or cmd == "ospray-scivis" or cmd == "depth-pro2":
             var joined = args[2]
             for ai in range(3, len(args)):
                 joined += " " + args[ai]

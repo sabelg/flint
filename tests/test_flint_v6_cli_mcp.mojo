@@ -37,7 +37,7 @@ def _assert_cmd_ok(cmd: String, json_out: String) raises:
 
 def test_cad_v6_cli_all_subcommands() raises:
     var cmds = cad_v6_supported_commands()
-    assert_equal(len(cmds), 45)
+    assert_equal(len(cmds), 46)
 
     # 1. info (all 14 v6 CAD modules)
     var info_json = run_cad_v6_command("info")
@@ -542,7 +542,23 @@ def test_cad_v6_cli_all_subcommands() raises:
     _assert_cmd_ok("ospray-scivis sortlast", os_sl_json)
     assert_true('"max_sort_last_err":0.00000' in os_sl_json)
 
-    # 46. Unknown command fails cleanly
+    # 46. depth-pro2 (Depth Pro 2-parity FOV lock, buffered/causal-KV streaming & 16-bit/PLY export)
+    var dp_all_json = run_cad_v6_command("depth-pro2")
+    _assert_cmd_ok("depth-pro2", dp_all_json)
+    assert_true('"mode": "all"' in dp_all_json)
+    assert_true('"buffered_order_ok":true' in dp_all_json)
+    assert_true('"kv_future_leaks":0' in dp_all_json)
+    assert_true(not ('"all_ok":false' in dp_all_json))
+
+    var dp_fov_json = run_cad_v6_command("depth-pro2", "fov")
+    _assert_cmd_ok("depth-pro2 fov", dp_fov_json)
+    assert_true('"crop_2560x1080_w":1920' in dp_fov_json)
+
+    var dp_st_json = run_cad_v6_command("depth-pro2", "streaming")
+    _assert_cmd_ok("depth-pro2 streaming", dp_st_json)
+    assert_true('"buffered_emitted":34' in dp_st_json)
+
+    # 47. Unknown command fails cleanly
     var bad_json = run_cad_v6_command("nonexistent-subcmd")
     assert_true('"ok": false' in bad_json)
     assert_true('"errors": 1' in bad_json)
