@@ -7,13 +7,13 @@
 | Metric | Count |
 | --- | ---: |
 | Subpackages (`src/flint/*`) | 34 |
-| Mojo Modules (`.mojo`) | 968 |
-| Documented Modules | 966 / 968 (99.8%) |
-| Public `struct` Types | 3088 |
+| Mojo Modules (`.mojo`) | 969 |
+| Documented Modules | 967 / 969 (99.8%) |
+| Public `struct` Types | 3093 |
 | Public `trait` Interfaces | 28 |
-| Public Top-Level `def` Functions | 6661 |
-| Public Struct/Trait Methods | 12660 |
-| Public `comptime` Constants | 9630 |
+| Public Top-Level `def` Functions | 6672 |
+| Public Struct/Trait Methods | 12666 |
+| Public `comptime` Constants | 9633 |
 
 ## Subpackage Index
 
@@ -41,7 +41,7 @@
 | [`flint.platform`](#package-flintplatform) | 27 | 100.0% | 126 | 2 | 457 | 1424 | Radeon shader assembler and compute command builder. |
 | [`flint.prisma`](#package-flintprisma) | 23 | 100.0% | 31 | 0 | 157 | 18 | Bounded triangle BVH with pre-order skip indices shared by CPU and MAX. |
 | [`flint.procedural`](#package-flintprocedural) | 97 | 100.0% | 431 | 1 | 750 | 538 | Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.proced... |
-| [`flint.render`](#package-flintrender) | 158 | 100.0% | 416 | 3 | 1465 | 1952 | Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`). |
+| [`flint.render`](#package-flintrender) | 159 | 100.0% | 421 | 3 | 1476 | 1955 | Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`). |
 | [`flint.scene`](#package-flintscene) | 5 | 100.0% | 35 | 1 | 18 | 21 | `flint.scene` — Flint v5 Transform Hierarchy, Nested Prefabs & `.flscn`/`.flscnb` Scene Graph. |
 | [`flint.sketch`](#package-flintsketch) | 38 | 100.0% | 43 | 1 | 153 | 63 | `flint.sketch` — High-Level Creative 3D Scene & Sketch API (`Stage3D`, `StageMaterial`, `scatter`, `mat_*`). |
 | [`flint.studio`](#package-flintstudio) | 95 | 98.9% | 238 | 2 | 553 | 740 | Flint v5 Visual Editor (`Flint Studio`): $O(1)$ Async 40-Bit VisBuffer Picking, Analytical 3D Gizmos, |
@@ -3444,7 +3444,7 @@ Cached Deterministic Non-Destructive World-Recipe PCG DAG (`flint.procedural.wor
 
 Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`).
 
-**Stats:** 158 modules (100.0% documented), 416 structs, 3 traits, 1465 functions, 1952 comptimes.
+**Stats:** 159 modules (100.0% documented), 421 structs, 3 traits, 1476 functions, 1955 comptimes.
 
 ### `flint.render.aaa_2dgs` ([`src/flint/render/aaa_2dgs.mojo`](../src/flint/render/aaa_2dgs.mojo))
 Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`).
@@ -3896,6 +3896,12 @@ Intel Open Image Denoise for finished path-traced pictures (`flint.render.oidn`)
 - **Structs (1):** `Oidn` (2m)
 - **Functions (1):** `denoised_photo`
 - **Comptimes (3):** `OIDN_DEVICE_DEFAULT`, `OIDN_DEVICE_CPU`, `OIDN_FORMAT_FLOAT3`
+
+### `flint.render.ospray_scivis` ([`src/flint/render/ospray_scivis.mojo`](../src/flint/render/ospray_scivis.mojo))
+Pure-Mojo 1.3 Intel OSPRay-Parity SIMD-8 Ray Packets, SciVis Volumes, Direct Isosurfaces, Spherical Quad Sampling & Sort-Last Compositing (`flint.render.ospray_scivis`).
+- **Structs (5):** `OspRng` (1m), `RayPacket8`, `MolSphere`, `StructuredVolume3D` (4m), `SphericalQuad` (1m)
+- **Functions (11):** `intersect_aabb_simd8`, `intersect_sphere_simd8`, `run_simd8_packet_parity_suite`, `eval_viridis_tf`, `clip_ray_interval_halfspace`, `trace_direct_isosurface`, `raymarch_volume_slab`, `run_scivis_isosurface_clipping_suite`, `run_spherical_quad_sampling_suite`, `run_distributed_sort_last_suite`, `run_ospray_full_suite`
+- **Comptimes (3):** `OSP_PI`, `F32x8`, `I32x8`
 
 ### `flint.render.particle_atlas` ([`src/flint/render/particle_atlas.mojo`](../src/flint/render/particle_atlas.mojo))
 The particles' flipbook atlas (package 2.7): ATLAS_FRAMES frames of

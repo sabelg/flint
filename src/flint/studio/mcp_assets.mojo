@@ -81,6 +81,13 @@ from flint.render.appleseed_vfx import (
     run_appleseed_lighttree_suite,
     run_multilens_optics_suite,
 )
+from flint.render.ospray_scivis import (
+    run_distributed_sort_last_suite,
+    run_ospray_full_suite,
+    run_scivis_isosurface_clipping_suite,
+    run_simd8_packet_parity_suite,
+    run_spherical_quad_sampling_suite,
+)
 from flint.assets.city_gis import (
     CityDataset,
     build_yokohama_bay_demo_city,
@@ -2373,6 +2380,34 @@ def dispatch_mcp_assets_tool(
             var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
             return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"lens","report":' + rep + "}")
         var rep = run_appleseed_full_suite(safe_out)
+        var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
+        return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"all","report":' + rep + "}")
+    if tool_name == "render.ospray_scivis":
+        var mode = _first_str_arg(doc, args_node, "mode", "all")
+        var raw_out = _first_str_arg(doc, args_node, "out_dir", "")
+        var safe_out = String("")
+        if raw_out.byte_length() > 0:
+            try:
+                safe_out = sanitize_output_path(workspace_root, raw_out)
+            except e:
+                return (True, True, '{"ok":false,"error":' + json_quote("sandbox rejected out_dir: " + String(e)) + "}")
+        if mode == "simd8":
+            var rep = run_simd8_packet_parity_suite()
+            var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
+            return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"simd8","report":' + rep + "}")
+        if mode == "isosurface" or mode == "clip":
+            var rep = run_scivis_isosurface_clipping_suite()
+            var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
+            return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"isosurface","report":' + rep + "}")
+        if mode == "squad" or mode == "quad":
+            var rep = run_spherical_quad_sampling_suite()
+            var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
+            return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"squad","report":' + rep + "}")
+        if mode == "sortlast" or mode == "mpi":
+            var rep = run_distributed_sort_last_suite(safe_out)
+            var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
+            return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"sortlast","report":' + rep + "}")
+        var rep = run_ospray_full_suite(safe_out)
         var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
         return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"all","report":' + rep + "}")
     return (False, False, "")

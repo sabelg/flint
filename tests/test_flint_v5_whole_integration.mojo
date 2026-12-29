@@ -47,7 +47,8 @@ def test_studio_mcp_v2_whole_engine_tools() raises:
     assert_true('"render.luxcore_transport"' in r_list)
     assert_true('"render.mitsuba_diff"' in r_list)
     assert_true('"render.appleseed_vfx"' in r_list)
-    print("[PASS] Studio MCP v2 tools/list exposes all 9 integrated tools")
+    assert_true('"render.ospray_scivis"' in r_list)
+    print("[PASS] Studio MCP v2 tools/list exposes all 10 integrated tools")
 
     var r_neko = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"anim.neko_animator","arguments":{"mode":"presets"}}}',
@@ -138,6 +139,16 @@ def test_studio_mcp_v2_whole_engine_tools() raises:
     assert_true('"isError":false' in r_as)
     assert_true("variance_reduction_x" in r_as and "512" in r_as)
     print("[PASS] Studio MCP v2 render.appleseed_vfx (Conty-Kulla 512-Light LightTree)")
+
+    var r_os = mcp.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"render.ospray_scivis","arguments":{"mode":"simd8"}}}',
+        studio,
+        assets,
+        pool,
+    )
+    assert_true('"isError":false' in r_os)
+    assert_true("scalar_parity_mismatches" in r_os and "packets_8wide" in r_os)
+    print("[PASS] Studio MCP v2 render.ospray_scivis (Native Mojo SIMD-8 Ray Packets)")
 
 
 def main() raises:
