@@ -65,6 +65,14 @@ from flint.render.luxcore_transport import (
     run_luxcore_spectral_suite,
     run_luxcore_volumes_suite,
 )
+from flint.render.mitsuba_diff import (
+    run_mitsuba_full_suite,
+    run_mitsuba_largesteps_suite,
+    run_mitsuba_prb_suite,
+    run_mitsuba_projective_suite,
+    run_mitsuba_spectral_volprim_suite,
+    run_polarized_mueller_suite,
+)
 from flint.assets.city_gis import (
     CityDataset,
     build_yokohama_bay_demo_city,
@@ -2293,6 +2301,38 @@ def dispatch_mcp_assets_tool(
             var ok = '"all_ok":true' in rep
             return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"pipeline","report":' + rep + "}")
         var rep = run_luxcore_full_suite(safe_out)
+        var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
+        return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"all","report":' + rep + "}")
+    if tool_name == "render.mitsuba_diff":
+        var mode = _first_str_arg(doc, args_node, "mode", "all")
+        var raw_out = _first_str_arg(doc, args_node, "out_dir", "")
+        var safe_out = String("")
+        if raw_out.byte_length() > 0:
+            try:
+                safe_out = sanitize_output_path(workspace_root, raw_out)
+            except e:
+                return (True, True, '{"ok":false,"error":' + json_quote("sandbox rejected out_dir: " + String(e)) + "}")
+        if mode == "prb":
+            var rep = run_mitsuba_prb_suite(safe_out)
+            var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
+            return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"prb","report":' + rep + "}")
+        if mode == "projective":
+            var rep = run_mitsuba_projective_suite()
+            var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
+            return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"projective","report":' + rep + "}")
+        if mode == "largesteps":
+            var rep = run_mitsuba_largesteps_suite()
+            var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
+            return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"largesteps","report":' + rep + "}")
+        if mode == "polarized":
+            var rep = run_polarized_mueller_suite()
+            var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
+            return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"polarized","report":' + rep + "}")
+        if mode == "spectral":
+            var rep = run_mitsuba_spectral_volprim_suite()
+            var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
+            return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"spectral","report":' + rep + "}")
+        var rep = run_mitsuba_full_suite(safe_out)
         var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
         return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"all","report":' + rep + "}")
     return (False, False, "")

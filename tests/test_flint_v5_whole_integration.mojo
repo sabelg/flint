@@ -45,7 +45,8 @@ def test_studio_mcp_v2_whole_engine_tools() raises:
     assert_true('"ml.uspace_stream"' in r_list)
     assert_true('"mesh.vibe_qa"' in r_list)
     assert_true('"render.luxcore_transport"' in r_list)
-    print("[PASS] Studio MCP v2 tools/list exposes all 7 integrated tools")
+    assert_true('"render.mitsuba_diff"' in r_list)
+    print("[PASS] Studio MCP v2 tools/list exposes all 8 integrated tools")
 
     var r_neko = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"anim.neko_animator","arguments":{"mode":"presets"}}}',
@@ -116,6 +117,16 @@ def test_studio_mcp_v2_whole_engine_tools() raises:
     assert_true('"isError":false' in r_lx)
     assert_true("furnace_ok" in r_lx and "angular_dispersion_deg" in r_lx)
     print("[PASS] Studio MCP v2 render.luxcore_transport (Spectral Dispersion + Airy Thin-Film)")
+
+    var r_mi = mcp.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"render.mitsuba_diff","arguments":{"mode":"polarized"}}}',
+        studio,
+        assets,
+        pool,
+    )
+    assert_true('"isError":false' in r_mi)
+    assert_true("brewster_dop" in r_mi and "qwp_circular_abs_V" in r_mi)
+    print("[PASS] Studio MCP v2 render.mitsuba_diff (Stokes/Mueller Polarized Transport)")
 
 
 def main() raises:

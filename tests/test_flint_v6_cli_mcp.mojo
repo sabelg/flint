@@ -37,7 +37,7 @@ def _assert_cmd_ok(cmd: String, json_out: String) raises:
 
 def test_cad_v6_cli_all_subcommands() raises:
     var cmds = cad_v6_supported_commands()
-    assert_equal(len(cmds), 42)
+    assert_equal(len(cmds), 43)
 
     # 1. info (all 14 v6 CAD modules)
     var info_json = run_cad_v6_command("info")
@@ -494,7 +494,23 @@ def test_cad_v6_cli_all_subcommands() raises:
     _assert_cmd_ok("luxcore-pt bidir", lx_bidir_json)
     assert_true('"kdtree_parity_mismatches":0' in lx_bidir_json)
 
-    # 43. Unknown command fails cleanly
+    # 43. mitsuba-diff (Mitsuba 3-parity PRB, Projective silhouettes, LargeSteps, Mueller polarized & Jakob-Hanika upsampling)
+    var mi_all_json = run_cad_v6_command("mitsuba-diff")
+    _assert_cmd_ok("mitsuba-diff", mi_all_json)
+    assert_true('"mode": "all"' in mi_all_json)
+    assert_true('"all_physical":true' in mi_all_json)
+    assert_true('"spectral_bounded_0_1":true' in mi_all_json)
+    assert_true(not ('"all_ok":false' in mi_all_json))
+
+    var mi_prb_json = run_cad_v6_command("mitsuba-diff", "prb")
+    _assert_cmd_ok("mitsuba-diff prb", mi_prb_json)
+    assert_true('"albedo_mae":' in mi_prb_json)
+
+    var mi_pol_json = run_cad_v6_command("mitsuba-diff", "polarized")
+    _assert_cmd_ok("mitsuba-diff polarized", mi_pol_json)
+    assert_true('"brewster_dop":1.00000' in mi_pol_json)
+
+    # 44. Unknown command fails cleanly
     var bad_json = run_cad_v6_command("nonexistent-subcmd")
     assert_true('"ok": false' in bad_json)
     assert_true('"errors": 1' in bad_json)

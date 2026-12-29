@@ -7,13 +7,13 @@
 | Metric | Count |
 | --- | ---: |
 | Subpackages (`src/flint/*`) | 34 |
-| Mojo Modules (`.mojo`) | 966 |
-| Documented Modules | 964 / 966 (99.8%) |
-| Public `struct` Types | 3079 |
+| Mojo Modules (`.mojo`) | 967 |
+| Documented Modules | 965 / 967 (99.8%) |
+| Public `struct` Types | 3084 |
 | Public `trait` Interfaces | 28 |
-| Public Top-Level `def` Functions | 6620 |
-| Public Struct/Trait Methods | 12649 |
-| Public `comptime` Constants | 9626 |
+| Public Top-Level `def` Functions | 6644 |
+| Public Struct/Trait Methods | 12656 |
+| Public `comptime` Constants | 9628 |
 
 ## Subpackage Index
 
@@ -41,7 +41,7 @@
 | [`flint.platform`](#package-flintplatform) | 27 | 100.0% | 126 | 2 | 457 | 1424 | Radeon shader assembler and compute command builder. |
 | [`flint.prisma`](#package-flintprisma) | 23 | 100.0% | 31 | 0 | 157 | 18 | Bounded triangle BVH with pre-order skip indices shared by CPU and MAX. |
 | [`flint.procedural`](#package-flintprocedural) | 97 | 100.0% | 431 | 1 | 750 | 538 | Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.proced... |
-| [`flint.render`](#package-flintrender) | 156 | 100.0% | 407 | 3 | 1424 | 1948 | Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`). |
+| [`flint.render`](#package-flintrender) | 157 | 100.0% | 412 | 3 | 1448 | 1950 | Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`). |
 | [`flint.scene`](#package-flintscene) | 5 | 100.0% | 35 | 1 | 18 | 21 | `flint.scene` — Flint v5 Transform Hierarchy, Nested Prefabs & `.flscn`/`.flscnb` Scene Graph. |
 | [`flint.sketch`](#package-flintsketch) | 38 | 100.0% | 43 | 1 | 153 | 63 | `flint.sketch` — High-Level Creative 3D Scene & Sketch API (`Stage3D`, `StageMaterial`, `scatter`, `mat_*`). |
 | [`flint.studio`](#package-flintstudio) | 95 | 98.9% | 238 | 2 | 553 | 740 | Flint v5 Visual Editor (`Flint Studio`): $O(1)$ Async 40-Bit VisBuffer Picking, Analytical 3D Gizmos, |
@@ -3444,7 +3444,7 @@ Cached Deterministic Non-Destructive World-Recipe PCG DAG (`flint.procedural.wor
 
 Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`).
 
-**Stats:** 156 modules (100.0% documented), 407 structs, 3 traits, 1424 functions, 1948 comptimes.
+**Stats:** 157 modules (100.0% documented), 412 structs, 3 traits, 1448 functions, 1950 comptimes.
 
 ### `flint.render.aaa_2dgs` ([`src/flint/render/aaa_2dgs.mojo`](../src/flint/render/aaa_2dgs.mojo))
 Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`).
@@ -3798,6 +3798,12 @@ Flint v5 Material Graph, 128-Byte Bindless `MaterialAsset`, OBB Decals, Terrain 
 - **Structs (10):** `MaterialAsset` (15m), `SurfaceMaterialInputs`, `SurfaceMaterialOutputs`, `StandardPbrMaterialNode` (1m), `TriplanarWeatherMaterialNode` (1m), `MaterialBakeIrHarness`, `GpuDecalVolume` (3m), `TerrainClipmapDesc` (4m), `VatCrowdClipDesc`, `BakedVatCrowdClip` (3m)
 - **Functions (15):** `f32_to_f16_bits`, `f16_bits_to_f32`, `create_material_bake_dsl`, `begin_material_bake_ir_harness`, `material_bake_texel_word_offset`, `store_material_bake_base_texel`, `finish_material_bake_ir`, `lower_validated_material_ir`, `compile_surface_material_ir`, `compile_surface_material_shader`, `surface_material_spec_constants`, `bake_vat_crowd_clip_rgba16f`, `sample_vat_vertex_cpu`, `vat_crowd_eval_shader`, `terrain_clipmap_eval_shader`
 - **Comptimes (41):** `MATERIAL_ASSET_WORDS`, `MATERIAL_ASSET_BYTES`, `MATERIAL_ARCHIVE_WORDS`, `MATERIAL_ARCHIVE_BYTES`, `BINDLESS_SLOT_NONE`, `BINDLESS_SLOT_MAX`, `MAT_DOMAIN_STANDARD_PBR`, `MAT_DOMAIN_SUBSURFACE_SKIN`, `MAT_DOMAIN_TWO_SIDED_FOLIAGE`, `MAT_DOMAIN_CLEARCOAT`, `MAT_DOMAIN_SINGLE_LAYER_WATER`, `MAT_DOMAIN_DEFERRED_DECAL`, `MAT_DOMAIN_UNLIT_UI`, `MAT_UV1_SHIFT`, `MAT_FLAG_NONE`, `MAT_FLAG_ALPHA_MASKED`, `MAT_FLAG_DOUBLE_SIDED`, `MAT_FLAG_SUBSURFACE`, `MAT_FLAG_CLEARCOAT`, `MAT_FLAG_IRIDESCENCE`, `MAT_FLAG_SHEEN`, `MAT_FLAG_INTERIOR_PARALLAX`, `MAT_FLAG_ROAD_WETNESS`, `MAT_FLAG_VAT_CROWD`, `MAT_FLAG_TERRAIN_SPLAT`, `MAT_FLAG_EMISSIVE_BLOOM`, `MAT_FLAG_RECEIVE_DECALS`, `MAT_FLAG_ALPHA_BLEND`, `GPU_DECAL_VOLUME_WORDS`, `AAA_MAX_DECALS`, `AAA_GLOBALS_DECAL_COUNT_WORD`, `AAA_GLOBALS_DECAL_TABLE_WORD`, `AAA_GLOBALS_TOTAL_WORDS`, `DECAL_BLEND_ALBEDO`, `DECAL_BLEND_NORMAL`, `DECAL_BLEND_ROUGHNESS`, `DECAL_BLEND_STAIN_MULTIPLY`, `DECAL_BLEND_METALLIC`, `AAA_GLOBALS_TERRAIN_CLIPMAP_WORD`, `AAA_GLOBALS_TERRAIN_META_WORD`, `AAA_GLOBALS_TERRAIN_ORIGINS_WORD`
+
+### `flint.render.mitsuba_diff` ([`src/flint/render/mitsuba_diff.mojo`](../src/flint/render/mitsuba_diff.mojo))
+Pure-Mojo 1.3 Mitsuba 3-Parity Differentiable (PRB / Projective / LargeSteps) & Polarized (Stokes / Mueller) Renderer (`flint.render.mitsuba_diff`).
+- **Structs (5):** `MiRng` (1m), `PrbSceneParams`, `PrbGradients`, `StokesVec` (3m), `MuellerMat` (3m)
+- **Functions (24):** `prb_render_forward`, `prb_backprop_replay`, `verify_prb_gradients_vs_fd`, `run_prb_inverse_optimization`, `projective_boundary_gradients`, `run_projective_silhouette_recovery`, `solve_largesteps_ring_cg`, `run_largesteps_regularization_demo`, `mueller_mul`, `mueller_rotator`, `rotate_mueller_basis`, `mueller_linear_polarizer`, `mueller_retarder`, `mueller_dielectric_reflection`, `mueller_conductor_reflection`, `run_polarized_mueller_suite`, `jakob_hanika_eval`, `upsample_srgb_to_spectrum_coeffs`, `run_volprim_rf_diff_step`, `run_mitsuba_prb_suite`, `run_mitsuba_projective_suite`, `run_mitsuba_largesteps_suite`, `run_mitsuba_spectral_volprim_suite`, `run_mitsuba_full_suite`
+- **Comptimes (2):** `MI_PI`, `MI_INV_PI`
 
 ### `flint.render.model_review` ([`src/flint/render/model_review.mojo`](../src/flint/render/model_review.mojo))
 Headless orthographic model review from the transforms and materials in a GLB.

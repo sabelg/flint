@@ -205,6 +205,14 @@ from flint.render.luxcore_transport import (
     run_luxcore_spectral_suite,
     run_luxcore_volumes_suite,
 )
+from flint.render.mitsuba_diff import (
+    run_mitsuba_full_suite,
+    run_mitsuba_largesteps_suite,
+    run_mitsuba_prb_suite,
+    run_mitsuba_projective_suite,
+    run_mitsuba_spectral_volprim_suite,
+    run_polarized_mueller_suite,
+)
 from flint.procedural.cad_dsl_gpu import lint_part, preset_steel_flange
 from flint.procedural.cad_nurbs_gpu import (
     ROLLING_BALL_OUT_STRIDE,
@@ -3557,8 +3565,115 @@ def _cmd_luxcore_pt(extra_arg: String = "") -> String:
     )
 
 
+def _cmd_mitsuba_diff(extra_arg: String = "") -> String:
+    """Run clean-room Pure-Mojo Mitsuba 3 PRB, Projective silhouettes, LargeSteps, Mueller polarized & Jakob-Hanika suites."""
+    var mode = String("all")
+    var out_dir = String("")
+
+    var toks = _split_ws_tokens(extra_arg)
+    var ti = 0
+    while ti < len(toks):
+        var tok = toks[ti]
+        if tok == "--dir" and ti + 1 < len(toks):
+            out_dir = toks[ti + 1]
+            ti += 2
+        else:
+            mode = tok
+            ti += 1
+
+    if mode == "prb":
+        var rep = run_mitsuba_prb_suite(out_dir)
+        var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
+        var errs = 0 if ok else 1
+        return (
+            '{"command": "mitsuba-diff", "mode": "prb", "report": '
+            + rep
+            + ', "errors": '
+            + String(errs)
+            + ', "ok": '
+            + _json_bool(ok)
+            + "}"
+        )
+
+    if mode == "projective":
+        var rep = run_mitsuba_projective_suite()
+        var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
+        var errs = 0 if ok else 1
+        return (
+            '{"command": "mitsuba-diff", "mode": "projective", "report": '
+            + rep
+            + ', "errors": '
+            + String(errs)
+            + ', "ok": '
+            + _json_bool(ok)
+            + "}"
+        )
+
+    if mode == "largesteps":
+        var rep = run_mitsuba_largesteps_suite()
+        var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
+        var errs = 0 if ok else 1
+        return (
+            '{"command": "mitsuba-diff", "mode": "largesteps", "report": '
+            + rep
+            + ', "errors": '
+            + String(errs)
+            + ', "ok": '
+            + _json_bool(ok)
+            + "}"
+        )
+
+    if mode == "polarized":
+        var rep = run_polarized_mueller_suite()
+        var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
+        var errs = 0 if ok else 1
+        return (
+            '{"command": "mitsuba-diff", "mode": "polarized", "report": '
+            + rep
+            + ', "errors": '
+            + String(errs)
+            + ', "ok": '
+            + _json_bool(ok)
+            + "}"
+        )
+
+    if mode == "spectral":
+        var rep = run_mitsuba_spectral_volprim_suite()
+        var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
+        var errs = 0 if ok else 1
+        return (
+            '{"command": "mitsuba-diff", "mode": "spectral", "report": '
+            + rep
+            + ', "errors": '
+            + String(errs)
+            + ', "ok": '
+            + _json_bool(ok)
+            + "}"
+        )
+
+    if mode == "all":
+        var rep = run_mitsuba_full_suite(out_dir)
+        var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
+        var errs = 0 if ok else 1
+        return (
+            '{"command": "mitsuba-diff", "mode": "all", "report": '
+            + rep
+            + ', "errors": '
+            + String(errs)
+            + ', "ok": '
+            + _json_bool(ok)
+            + "}"
+        )
+
+    return (
+        '{"command": "mitsuba-diff", "mode": '
+        + json_quote(mode)
+        + ', "error": "unknown_mode", "errors": 1, "ok": false}'
+    )
+
+
 def cad_v6_supported_commands() -> List[String]:
-    """Return the canonical list of 42 supported Flint v6 CAD CLI subcommands."""
+    """Return the canonical list of 43 supported Flint v6 CAD CLI subcommands."""
     var cmds = List[String]()
     cmds.append("info")
     cmds.append("gcs-demo")
@@ -3602,6 +3717,7 @@ def cad_v6_supported_commands() -> List[String]:
     cmds.append("uspace-stream")
     cmds.append("vibe-qa")
     cmds.append("luxcore-pt")
+    cmds.append("mitsuba-diff")
     return cmds^
 
 
@@ -3691,6 +3807,8 @@ def run_cad_v6_command(cmd: String, extra_arg: String = "") raises -> String:
         return _cmd_vibe_qa(extra_arg)
     if cmd == "luxcore-pt":
         return _cmd_luxcore_pt(extra_arg)
+    if cmd == "mitsuba-diff":
+        return _cmd_mitsuba_diff(extra_arg)
     return (
         '{"command": '
         + json_quote(cmd)
@@ -3705,7 +3823,7 @@ def run_cad_v6_cli(args: List[String]) raises -> Int:
     if len(args) > 1:
         cmd = args[1]
     if len(args) > 2:
-        if cmd == "mojo-wgsl" or cmd == "threert-hybrid" or cmd == "cad-agent" or cmd == "neko-anim" or cmd == "uspace-stream" or cmd == "vibe-qa" or cmd == "luxcore-pt":
+        if cmd == "mojo-wgsl" or cmd == "threert-hybrid" or cmd == "cad-agent" or cmd == "neko-anim" or cmd == "uspace-stream" or cmd == "vibe-qa" or cmd == "luxcore-pt" or cmd == "mitsuba-diff":
             var joined = args[2]
             for ai in range(3, len(args)):
                 joined += " " + args[ai]
