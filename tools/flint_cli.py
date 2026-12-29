@@ -1174,7 +1174,11 @@ COMMAND_REGISTRY: Tuple[Dict[str, str], ...] = (
     {"name": "vfx", "handler": "native", "category": "Creative & Procedural Tools", "usage": "vfx <presets|export|validate|recombine|eval|bench>", "summary": "Executable .flvfx Effect Trees & VFX-Bench QA"},
     {"name": "studies", "handler": "native", "category": "Creative & Procedural Tools", "usage": "studies <list|bake|qa|wind-check|export-glsl>", "summary": "Microstructure PBR, SDF sculpt QA & wind Jacobian"},
     {"name": "visualize", "handler": "native", "category": "Creative & Procedural Tools", "usage": "visualize <presets|route|qa|export-html>", "summary": "3D CAD cutaways, QA gate & offline HTML5 explainers"},
-    {"name": "cad", "handler": "native", "category": "Creative & Procedural Tools", "usage": "cad <presets|measure|validate|boolean|export-step|v6|mcp>", "summary": "Exact B-Rep solids, v6 NURBS/GCS/AP242/GPU CLI, MCP server & STEP export"},
+    {"name": "cad", "handler": "native", "category": "Creative & Procedural Tools", "usage": "cad <presets|measure|validate|boolean|export-step|v6|mcp>", "summary": "Exact B-Rep solids, 39-op v6 CAD/GPU/Anim CLI, MCP server & STEP export"},
+    {"name": "cad-agent", "handler": "native", "category": "Creative & Procedural Tools", "usage": "cad-agent <demo|fit-test|e1-e4|tools|all>", "summary": "CADIO-parity co-edit CAD agent, allow_paths sandbox, fit tests & E1-E4 suite"},
+    {"name": "anim", "handler": "native", "category": "Creative & Procedural Tools", "usage": "anim <demo|presets|agent|all>", "summary": "Neko-Animator 6-ecosystem auto-rig, 2-bone IK, timeline pins, GLB & MCP"},
+    {"name": "threert", "handler": "native", "category": "Creative & Procedural Tools", "usage": "threert [scene|all] [--merged] [--verify-vulkan]", "summary": "ThreeRT flat Scene-Packet Bridge, CIELAB dE76 & Hybrid RT vs Raster Vulkan bench"},
+    {"name": "wgsl", "handler": "native", "category": "Creative & Procedural Tools", "usage": "wgsl [preset|--opt N|--check-spirv|--verify-vulkan]", "summary": "Pure-Mojo 1.3 -> WebGPU WGSL + full-body SPIR-V 1.5 compiler & GB10 verifier"},
     {"name": "web", "handler": "native", "category": "Creative & Procedural Tools", "usage": "web <build|dev|run> <project> [--out DIR] [--port N] [step ...]", "summary": "Mojo web project to WASM, WGSL shaders & the JavaScript that connects them"},
     {"name": "dxf", "handler": "native", "category": "Creative & Procedural Tools", "usage": "dxf <inspect|export|diff|extrude|viewer|ortho>", "summary": "ASCII DXF inspect/diff, B-Rep extrude, orthographic projection & CAD HTML viewer"},
     {"name": "unrender", "handler": "native", "category": "Creative & Procedural Tools", "usage": "unrender <camera|residuals|walk-clearance|fit|certify> [options]", "summary": "Inverse-rendering camera VP solver, residuals, walk-clearance, PBR fit & asset certification"},
@@ -5692,58 +5696,88 @@ def _cmd_visualize(argv: Sequence[str]) -> int:
     )
 
 
+_CAD_V6_ACTIONS: Tuple[str, ...] = (
+    "info",
+    "gcs-demo",
+    "fillet-demo",
+    "ap242-demo",
+    "gpu-bench",
+    "boolean-demo",
+    "feature-tree-demo",
+    "hlr-demo",
+    "shapefix-demo",
+    "step-import",
+    "sweep-demo",
+    "fillet-solid-demo",
+    "shell-solid-demo",
+    "shells-demo",
+    "step-assembly",
+    "curved-hlr",
+    "cells-demo",
+    "var-fillet-demo",
+    "plate-fill-demo",
+    "iges-pmi-demo",
+    "sheet-metal-demo",
+    "export-3mf-demo",
+    "joints-pdf-demo",
+    "polybrush-demo",
+    "hair-groom-demo",
+    "sculpt-clay-demo",
+    "print-prep-demo",
+    "taper-inspect",
+    "taper-deliver",
+    "saturn-draft",
+    "saturn-oqa",
+    "orbitscan-metrology",
+    "orbitscan-printkit",
+    "map-pmtiles-demo",
+    "map-frame-plan",
+    "mojo-wgsl",
+    "threert-hybrid",
+    "cad-agent",
+    "neko-anim",
+)
+
+_CAD_V6_DEP_SOURCES: Tuple[Path, ...] = (
+    ROOT / "src" / "flint" / "procedural" / "cad_v6_cli.mojo",
+    ROOT / "src" / "flint" / "procedural" / "brep_predicates.mojo",
+    ROOT / "src" / "flint" / "procedural" / "brep_topo.mojo",
+    ROOT / "src" / "flint" / "procedural" / "geom_kernel.mojo",
+    ROOT / "src" / "flint" / "procedural" / "ssi_solver.mojo",
+    ROOT / "src" / "flint" / "procedural" / "fillet_rolling_ball.mojo",
+    ROOT / "src" / "flint" / "procedural" / "gregory_blend.mojo",
+    ROOT / "src" / "flint" / "procedural" / "gcs_solver.mojo",
+    ROOT / "src" / "flint" / "procedural" / "step_ap242.mojo",
+    ROOT / "src" / "flint" / "procedural" / "cad_nurbs_gpu.mojo",
+    ROOT / "src" / "flint" / "procedural" / "cad_dsl_gpu.mojo",
+    ROOT / "src" / "flint" / "procedural" / "brep_boolean_v6.mojo",
+    ROOT / "src" / "flint" / "procedural" / "feature_tree.mojo",
+    ROOT / "src" / "flint" / "procedural" / "hlr_shapefix.mojo",
+    ROOT / "src" / "flint" / "procedural" / "step_import.mojo",
+    ROOT / "src" / "flint" / "procedural" / "cad_agent_session.mojo",
+    ROOT / "src" / "flint" / "anim" / "neko_animator.mojo",
+    ROOT / "src" / "flint" / "render" / "threert_hybrid_bridge.mojo",
+    ROOT / "src" / "flint" / "render" / "mojo_to_wgsl.mojo",
+)
+
+
+def _run_cad_v6_tool(v6_argv: Sequence[str], *, name: str = "cad v6", description: str = "") -> int:
+    return _run_mojo_tool(
+        list(v6_argv),
+        name=name,
+        description=description or "Flint v6 Native 39-op Pure-Mojo CAD, Rendering, Shader & Animation CLI.",
+        actions=_CAD_V6_ACTIONS,
+        tool_src_name="cad_v6_tool.mojo",
+        bin_name="flint-cad-v6",
+        dep_sources=_CAD_V6_DEP_SOURCES,
+    )
+
+
 def _cmd_cad(argv: Sequence[str]) -> int:
     """Pure-Mojo B-Rep CAD kernel, v6 MAX-GPU CAD CLI, MCP server & ISO 10303-21 STEP CLI."""
     if argv and argv[0] == "v6":
         v6_argv = list(argv[1:]) if len(argv) > 1 else ["info"]
-        return _run_mojo_tool(
-            v6_argv,
-            name="cad v6",
-            description=(
-                "Flint v6 Native B-Rep/NURBS/GCS/AP242/Boolean/FeatureTree/HLR/ShapeFix/STEP/MAX-GPU CAD CLI "
-                "(`info`, `gcs-demo`, `fillet-demo`, `ap242-demo`, `gpu-bench`, `boolean-demo`, "
-                "`feature-tree-demo`, `hlr-demo`, `shapefix-demo`, `step-import [FILE]`, "
-                "`sweep-demo`, `fillet-solid-demo`, `shell-solid-demo`, `shells-demo`, "
-                "`step-assembly [FILE]`, `curved-hlr`)."
-            ),
-            actions=(
-                "info",
-                "gcs-demo",
-                "fillet-demo",
-                "ap242-demo",
-                "gpu-bench",
-                "boolean-demo",
-                "feature-tree-demo",
-                "hlr-demo",
-                "shapefix-demo",
-                "step-import",
-                "sweep-demo",
-                "fillet-solid-demo",
-                "shell-solid-demo",
-                "shells-demo",
-                "step-assembly",
-                "curved-hlr",
-            ),
-            tool_src_name="cad_v6_tool.mojo",
-            bin_name="flint-cad-v6",
-            dep_sources=(
-                ROOT / "src" / "flint" / "procedural" / "cad_v6_cli.mojo",
-                ROOT / "src" / "flint" / "procedural" / "brep_predicates.mojo",
-                ROOT / "src" / "flint" / "procedural" / "brep_topo.mojo",
-                ROOT / "src" / "flint" / "procedural" / "geom_kernel.mojo",
-                ROOT / "src" / "flint" / "procedural" / "ssi_solver.mojo",
-                ROOT / "src" / "flint" / "procedural" / "fillet_rolling_ball.mojo",
-                ROOT / "src" / "flint" / "procedural" / "gregory_blend.mojo",
-                ROOT / "src" / "flint" / "procedural" / "gcs_solver.mojo",
-                ROOT / "src" / "flint" / "procedural" / "step_ap242.mojo",
-                ROOT / "src" / "flint" / "procedural" / "cad_nurbs_gpu.mojo",
-                ROOT / "src" / "flint" / "procedural" / "cad_dsl_gpu.mojo",
-                ROOT / "src" / "flint" / "procedural" / "brep_boolean_v6.mojo",
-                ROOT / "src" / "flint" / "procedural" / "feature_tree.mojo",
-                ROOT / "src" / "flint" / "procedural" / "hlr_shapefix.mojo",
-                ROOT / "src" / "flint" / "procedural" / "step_import.mojo",
-            ),
-        )
+        return _run_cad_v6_tool(v6_argv)
     if argv and argv[0] == "mcp":
         mcp_script = ROOT / "tools" / "flint_cad_mcp.py"
         rres = subprocess.run([sys.executable, str(mcp_script), *argv[1:]], check=False)
@@ -5762,6 +5796,38 @@ def _cmd_cad(argv: Sequence[str]) -> int:
             ROOT / "src" / "flint" / "procedural" / "brep_assembly.mojo",
         ),
     )
+
+
+def _cmd_cad_agent(argv: Sequence[str]) -> int:
+    """CADIO-parity Pure-Mojo Co-Edit CAD Agent, Motor-Plate Fit Test & E1-E4 Evidence CLI."""
+    if argv and argv[0] in ("-h", "--help", "help"):
+        print("Usage: flint cad-agent [demo|fit-test|e1-e4|tools|all] [--dir DIR]")
+        return 0
+    return _run_cad_v6_tool(["cad-agent", *list(argv)], name="cad-agent")
+
+
+def _cmd_anim(argv: Sequence[str]) -> int:
+    """Neko-Animator-parity Pure-Mojo 6-Ecosystem Auto-Rig, 2-Bone IK, Timeline Pins, GLB & MCP CLI."""
+    if argv and argv[0] in ("-h", "--help", "help"):
+        print("Usage: flint anim [demo|presets|agent|all] [--dir DIR]")
+        return 0
+    return _run_cad_v6_tool(["neko-anim", *list(argv)], name="anim")
+
+
+def _cmd_threert(argv: Sequence[str]) -> int:
+    """ThreeRT-parity Pure-Mojo Scene-Packet Bridge, CIE D65 CIELAB dE76 & Hybrid RT Vulkan CLI."""
+    if argv and argv[0] in ("-h", "--help", "help"):
+        print("Usage: flint threert [porcelain_gallery|solar_orrery|neon_circuit|kaleido_orbs|all] [--merged] [--verify-vulkan]")
+        return 0
+    return _run_cad_v6_tool(["threert-hybrid", *list(argv)], name="threert")
+
+
+def _cmd_wgsl(argv: Sequence[str]) -> int:
+    """Pure-Mojo 1.3 -> WebGPU WGSL + Full-Body SPIR-V 1.5 Compiler & GB10 Vulkan Verifier CLI."""
+    if argv and argv[0] in ("-h", "--help", "help"):
+        print("Usage: flint wgsl [raymarch|compute|texture_pbr|workgroup_reduce|--list-presets] [--opt 0..3] [--check-spirv] [--verify-vulkan]")
+        return 0
+    return _run_cad_v6_tool(["mojo-wgsl", *list(argv)], name="wgsl")
 
 
 def _cmd_rig(argv: Sequence[str]) -> int:
@@ -8238,6 +8304,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _cmd_visualize(rest)
         if sub == "cad":
             return _cmd_cad(rest)
+        if sub == "cad-agent":
+            return _cmd_cad_agent(rest)
+        if sub == "anim":
+            return _cmd_anim(rest)
+        if sub == "threert":
+            return _cmd_threert(rest)
+        if sub == "wgsl":
+            return _cmd_wgsl(rest)
         if sub == "rig":
             return _cmd_rig(rest)
         if sub == "game":

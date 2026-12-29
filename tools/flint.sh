@@ -1901,6 +1901,14 @@ run_cad_v6_suites() {
         echo "[Flint] ERROR: build/flint-cad-v6 info smoke check failed" >&2
         return 1
     fi
+    local v6_extra_cmd v6_extra_out
+    for v6_extra_cmd in "threert-hybrid" "cad-agent" "neko-anim"; do
+        v6_extra_out="$("${ROOT}/build/flint-cad-v6" "$v6_extra_cmd")"
+        if [[ "$v6_extra_out" != *'"ok": true'* ]]; then
+            echo "[Flint] ERROR: build/flint-cad-v6 ${v6_extra_cmd} smoke check failed" >&2
+            return 1
+        fi
+    done
     if [[ -f "${ROOT}/tools/flint_cad_mcp.py" ]] && command -v python3 >/dev/null 2>&1; then
         echo "[Flint] Running Flint v6 CAD MCP Server self-test (tools/flint_cad_mcp.py --self-test)..."
         python3 "${ROOT}/tools/flint_cad_mcp.py" --self-test
