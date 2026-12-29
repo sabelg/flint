@@ -191,6 +191,13 @@ from flint.ml.uspace_stream import (
     run_uspace_qa_benchmark,
     run_uspace_stream_demo,
 )
+from flint.procedural.vibe_model_qa import (
+    run_vibe_model_full_suite,
+    run_vibe_pose_audit_demo,
+    run_vibe_quad_audit_demo,
+    run_vibe_rear_profile_demo,
+    run_vibe_studio_lock_demo,
+)
 from flint.procedural.cad_dsl_gpu import lint_part, preset_steel_flange
 from flint.procedural.cad_nurbs_gpu import (
     ROLLING_BALL_OUT_STRIDE,
@@ -3357,8 +3364,101 @@ def _cmd_uspace_stream(extra_arg: String = "") -> String:
     )
 
 
+def _cmd_vibe_qa(extra_arg: String = "") -> String:
+    """Run OpenVibeModel-parity Pure-Mojo quad-mesh tri-state QA, rear-profile, pose rigidity & studio lock."""
+    var mode = String("all")
+    var out_dir = String("")
+
+    var toks = _split_ws_tokens(extra_arg)
+    var ti = 0
+    while ti < len(toks):
+        var tok = toks[ti]
+        if tok == "--dir" and ti + 1 < len(toks):
+            out_dir = toks[ti + 1]
+            ti += 2
+        else:
+            mode = tok
+            ti += 1
+
+    if mode == "quad":
+        var rep = run_vibe_quad_audit_demo()
+        var ok = '"all_ok":true' in rep
+        var errs = 0 if ok else 1
+        return (
+            '{"command": "vibe-qa", "mode": "quad", "report": '
+            + rep
+            + ', "errors": '
+            + String(errs)
+            + ', "ok": '
+            + _json_bool(ok)
+            + "}"
+        )
+
+    if mode == "rear":
+        var rep = run_vibe_rear_profile_demo()
+        var ok = '"all_ok":true' in rep
+        var errs = 0 if ok else 1
+        return (
+            '{"command": "vibe-qa", "mode": "rear", "report": '
+            + rep
+            + ', "errors": '
+            + String(errs)
+            + ', "ok": '
+            + _json_bool(ok)
+            + "}"
+        )
+
+    if mode == "pose":
+        var rep = run_vibe_pose_audit_demo()
+        var ok = '"all_ok":true' in rep
+        var errs = 0 if ok else 1
+        return (
+            '{"command": "vibe-qa", "mode": "pose", "report": '
+            + rep
+            + ', "errors": '
+            + String(errs)
+            + ', "ok": '
+            + _json_bool(ok)
+            + "}"
+        )
+
+    if mode == "studio":
+        var rep = run_vibe_studio_lock_demo(out_dir)
+        var ok = '"all_ok":true' in rep
+        var errs = 0 if ok else 1
+        return (
+            '{"command": "vibe-qa", "mode": "studio", "report": '
+            + rep
+            + ', "errors": '
+            + String(errs)
+            + ', "ok": '
+            + _json_bool(ok)
+            + "}"
+        )
+
+    if mode == "all":
+        var rep = run_vibe_model_full_suite(out_dir)
+        var ok = '"all_ok":true' in rep
+        var errs = 0 if ok else 1
+        return (
+            '{"command": "vibe-qa", "mode": "all", "report": '
+            + rep
+            + ', "errors": '
+            + String(errs)
+            + ', "ok": '
+            + _json_bool(ok)
+            + "}"
+        )
+
+    return (
+        '{"command": "vibe-qa", "mode": '
+        + json_quote(mode)
+        + ', "error": "unknown_mode", "errors": 1, "ok": false}'
+    )
+
+
 def cad_v6_supported_commands() -> List[String]:
-    """Return the canonical list of 40 supported Flint v6 CAD CLI subcommands."""
+    """Return the canonical list of 41 supported Flint v6 CAD CLI subcommands."""
     var cmds = List[String]()
     cmds.append("info")
     cmds.append("gcs-demo")
@@ -3400,6 +3500,7 @@ def cad_v6_supported_commands() -> List[String]:
     cmds.append("cad-agent")
     cmds.append("neko-anim")
     cmds.append("uspace-stream")
+    cmds.append("vibe-qa")
     return cmds^
 
 
@@ -3485,6 +3586,8 @@ def run_cad_v6_command(cmd: String, extra_arg: String = "") raises -> String:
         return _cmd_neko_anim(extra_arg)
     if cmd == "uspace-stream":
         return _cmd_uspace_stream(extra_arg)
+    if cmd == "vibe-qa":
+        return _cmd_vibe_qa(extra_arg)
     return (
         '{"command": '
         + json_quote(cmd)
@@ -3499,7 +3602,7 @@ def run_cad_v6_cli(args: List[String]) raises -> Int:
     if len(args) > 1:
         cmd = args[1]
     if len(args) > 2:
-        if cmd == "mojo-wgsl" or cmd == "threert-hybrid" or cmd == "cad-agent" or cmd == "neko-anim" or cmd == "uspace-stream":
+        if cmd == "mojo-wgsl" or cmd == "threert-hybrid" or cmd == "cad-agent" or cmd == "neko-anim" or cmd == "uspace-stream" or cmd == "vibe-qa":
             var joined = args[2]
             for ai in range(3, len(args)):
                 joined += " " + args[ai]

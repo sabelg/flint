@@ -37,7 +37,7 @@ def _assert_cmd_ok(cmd: String, json_out: String) raises:
 
 def test_cad_v6_cli_all_subcommands() raises:
     var cmds = cad_v6_supported_commands()
-    assert_equal(len(cmds), 40)
+    assert_equal(len(cmds), 41)
 
     # 1. info (all 14 v6 CAD modules)
     var info_json = run_cad_v6_command("info")
@@ -457,7 +457,27 @@ def test_cad_v6_cli_all_subcommands() raises:
     _assert_cmd_ok("uspace-stream qa", us_qa_json)
     assert_true('"forced_ok":true' in us_qa_json)
 
-    # 41. Unknown command fails cleanly
+    # 41. vibe-qa (OpenVibeModel-parity tri-state quad-mesh QA, rear-profile, pose rigidity & studio NDC lock)
+    var vq_all_json = run_cad_v6_command("vibe-qa")
+    _assert_cmd_ok("vibe-qa", vq_all_json)
+    assert_true('"mode": "all"' in vq_all_json)
+    assert_true('"internal_cavity_shells":1' in vq_all_json)
+    assert_true('"bvh_budget_exceeded":true' in vq_all_json)
+
+    var vq_quad_json = run_cad_v6_command("vibe-qa", "quad")
+    _assert_cmd_ok("vibe-qa quad", vq_quad_json)
+    assert_true('"verdict":"pass"' in vq_quad_json)
+    assert_true('"verdict":"degraded"' in vq_quad_json)
+
+    var vq_pose_json = run_cad_v6_command("vibe-qa", "pose")
+    _assert_cmd_ok("vibe-qa pose", vq_pose_json)
+    assert_true('"dep_cycles":3' in vq_pose_json)
+
+    var vq_studio_json = run_cad_v6_command("vibe-qa", "studio")
+    _assert_cmd_ok("vibe-qa studio", vq_studio_json)
+    assert_true('"clipped_verts":0' in vq_studio_json)
+
+    # 42. Unknown command fails cleanly
     var bad_json = run_cad_v6_command("nonexistent-subcmd")
     assert_true('"ok": false' in bad_json)
     assert_true('"errors": 1' in bad_json)

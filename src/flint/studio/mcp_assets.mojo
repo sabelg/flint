@@ -51,6 +51,13 @@ from flint.ml.uspace_stream import (
     run_uspace_qa_benchmark,
     run_uspace_stream_demo,
 )
+from flint.procedural.vibe_model_qa import (
+    run_vibe_model_full_suite,
+    run_vibe_pose_audit_demo,
+    run_vibe_quad_audit_demo,
+    run_vibe_rear_profile_demo,
+    run_vibe_studio_lock_demo,
+)
 from flint.assets.city_gis import (
     CityDataset,
     build_yokohama_bay_demo_city,
@@ -2225,6 +2232,34 @@ def dispatch_mcp_assets_tool(
             + ',"streamlink":' + s_rep
             + ',"qa":' + q_rep + "}",
         )
+    if tool_name == "mesh.vibe_qa":
+        var mode = _first_str_arg(doc, args_node, "mode", "all")
+        var raw_out = _first_str_arg(doc, args_node, "out_dir", "")
+        var safe_out = String("")
+        if raw_out.byte_length() > 0:
+            try:
+                safe_out = sanitize_output_path(workspace_root, raw_out)
+            except e:
+                return (True, True, '{"ok":false,"error":' + json_quote("sandbox rejected out_dir: " + String(e)) + "}")
+        if mode == "quad":
+            var rep = run_vibe_quad_audit_demo()
+            var ok = '"all_ok":true' in rep
+            return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"quad","report":' + rep + "}")
+        if mode == "rear":
+            var rep = run_vibe_rear_profile_demo()
+            var ok = '"all_ok":true' in rep
+            return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"rear","report":' + rep + "}")
+        if mode == "pose":
+            var rep = run_vibe_pose_audit_demo()
+            var ok = '"all_ok":true' in rep
+            return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"pose","report":' + rep + "}")
+        if mode == "studio":
+            var rep = run_vibe_studio_lock_demo(safe_out)
+            var ok = '"all_ok":true' in rep
+            return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"studio","report":' + rep + "}")
+        var rep = run_vibe_model_full_suite(safe_out)
+        var ok = '"all_ok":true' in rep
+        return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"all","report":' + rep + "}")
     return (False, False, "")
 
 

@@ -43,7 +43,8 @@ def test_studio_mcp_v2_whole_engine_tools() raises:
     assert_true('"render.threert_benchmark"' in r_list)
     assert_true('"shader.compile_mojo_wgsl"' in r_list)
     assert_true('"ml.uspace_stream"' in r_list)
-    print("[PASS] Studio MCP v2 tools/list exposes all 5 integrated tools")
+    assert_true('"mesh.vibe_qa"' in r_list)
+    print("[PASS] Studio MCP v2 tools/list exposes all 6 integrated tools")
 
     var r_neko = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"anim.neko_animator","arguments":{"mode":"presets"}}}',
@@ -94,6 +95,16 @@ def test_studio_mcp_v2_whole_engine_tools() raises:
     assert_true('"isError":false' in r_us)
     assert_true("future_leaks" in r_us and "cam_blind_count" in r_us)
     print("[PASS] Studio MCP v2 ml.uspace_stream (StreamLink + Dual-Stream Mask)")
+
+    var r_vq = mcp.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"mesh.vibe_qa","arguments":{"mode":"quad"}}}',
+        studio,
+        assets,
+        pool,
+    )
+    assert_true('"isError":false' in r_vq)
+    assert_true("internal_cavity_shells" in r_vq and "bvh_budget_exceeded" in r_vq)
+    print("[PASS] Studio MCP v2 mesh.vibe_qa (Tri-state Quad-Mesh & Parity Shell QA)")
 
 
 def main() raises:

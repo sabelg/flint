@@ -18,13 +18,14 @@ Preserve localized resources, multilingual fixtures and original source data.
   - `physics` & `nav`: XPBD/TGS rigid bodies, `VehicleChassis`, `CharacterController`, Quickhull/V-HACD convex decomposition, heightfields, Recast `NavMesh`, and SIMD8 ORCA crowds.
   - `anim`, `ai` & `camera`: `.flanim` state machines, bone sockets, `RagdollStateMachine`, foot-plant IK, Neko-Animator 6-ecosystem auto-rig / analytic 2-bone IK / timeline Pinning / 8 Ninja moves / 18-pt OpenPose / binary `.glb` baker (`anim.neko_animator`), `BehaviorTree`, `UtilityAiScorer`, dual Human/RL `AgentEnv` (`arena`/`game_verify`), and spring-arm `CameraRig`.
   - `audio` & `cycles`: Pure-Mojo QOA 5:1 codec, BVH8 raycast acoustics/Sabine RT60, multithreaded `AudioServer` with Woodworth HRTF & BS.1770 LUFS limiter, and `cycles` live pattern synth.
-  - `procedural`: SubD/ArchKit/SDF kits, `procedural.brep` (exact B-Rep solids, planar BSP CSG & STEP AP214 export), v6 CAD stack (`cad_v6_cli`, 39 native CLI/MCP commands), CADIO-parity co-edit CAD agent session & E1–E4 verification (`procedural.cad_agent_session`), `procedural.dxf` (ASCII DXF parse/export/diff & B-Rep extrusion), `procedural.pbr_atlas` (50-material exact-periodic PBR atlas, weathering & blending), `procedural.mesh_quality` (topology QA, 3D-print checks & auto-repair), and `procedural.mesh_benchmark` (`CD`/`F@0.01`/`F@0.05`/`NC` shape scorer).
+  - `procedural`: SubD/ArchKit/SDF kits, `procedural.brep` (exact B-Rep solids, planar BSP CSG & STEP AP214 export), v6 CAD stack (`cad_v6_cli`, 41 native CLI/MCP commands), CADIO-parity co-edit CAD agent session & E1–E4 verification (`procedural.cad_agent_session`), OpenVibeModel-parity tri-state quad-mesh QA, per-island parity shell checks, rear-profile silhouette, pose rigidity & NDC `fit_view` camera lock (`procedural.vibe_model_qa`), `procedural.dxf` (ASCII DXF parse/export/diff & B-Rep extrusion), `procedural.pbr_atlas` (50-material exact-periodic PBR atlas, weathering & blending), `procedural.mesh_quality` (topology QA, 3D-print checks & auto-repair), and `procedural.mesh_benchmark` (`CD`/`F@0.01`/`F@0.05`/`NC` shape scorer).
   - `ui`: Flexbox `DockSpace`, `ui.motion_kit` (spring-animated GPU SDF widgets), and `ui.liquid_glass` (Snell/Fresnel refracting liquid-glass controls).
   - `assets`, `studio` & `devtools`: Incremental `AssetServer`, `.flpk` mmap VFS, `Flint Studio` visual editor, MCP v2 server with `devtools.mcp_auth` (HMAC-SHA256 signed local envelopes & monotonic anti-replay guard), in-game `TweakPanel` (F6: sliders/toggles/choices/buttons saved to `tweaks.cfg` with A/B compare), and Studio's Agents panel (starts an ACP agent via `FLINT_AGENT`, `[agent] command` in `flint.toml`, or `claude-agent-acp`/`gemini --experimental-acp`/`codex-acp` on `PATH`; see `flint.studio.agent_launch`).
   - `ml`: Pure-Mojo ONNX loader/interpreter (mmapped zero-copy weights, SIMD + `JobPool` CPU kernels) with MAX `max.gpu` matrix products, MotionBricks SOMA (`flint.ml.motionbricks`), GEM-X (`flint.ml.gemx`), and commercial-safe RGBMocap (`flint.ml.rgbmocap`; models/clips stay outside the repo, see `licenses/`).
   - `net` & `lab`: Dual-stack IPv6/IPv4-mapped `UdpSocket`, `BitWriter`/`BitReader` (32-bit Smallest-Three `Quat`), `VirtualNetSim`, `NetChannel` (`1180 B` MTU), 4-peer GGPO `RollbackSession`, AOI `SnapshotReplicator`, and `EngineBenchSuite` (`flint.lab`).
 - **Agent Skills (`.agents/skills/`)**:
   - `flint-3d-modeling`: 3-phase verified 3D asset workflow (blockout, `part_mating`, retopo/UV/PBR bake).
+  - `flint-vibe-model`: Dual-track aesthetic & technical quad-mesh modeling workflow (`vibe_model_qa`, `flint vibe`, Studio MCP v2 `mesh.vibe_qa`).
   - `flint-figure`: characters written as cross-section tables, checked from every side after each step (`flint figure`).
   - `flint-unrender`: S0–S5 photo/video-to-code inverse-rendering workflow (`Stage3D`, `unrender_fit`, `qa_score`).
   - `flint-visualize`: 3D mechanical CAD cutaways & Braun/Rams 2D tactile explainers (`flint visualize`).
@@ -61,10 +62,11 @@ bash tools/flint.sh new ../my-game                   # Scaffold a standalone gam
 flint vfx <presets|export|validate|recombine|eval|bench>            # Executable `.flvfx` Effect Trees & VFX-Bench QA
 flint studies <list|bake|qa|wind-check|export-glsl>                 # Microstructure PBR, SDF sculpt QA & wind Jacobian
 flint visualize <presets|route|qa|export-html>                      # 3D CAD cutaways, QA gate & offline HTML5 explainers
-flint cad <presets|measure|validate|boolean|export-step|v6|mcp>     # Exact B-Rep solids, 39-op v6 CAD/GPU/Anim CLI & MCP server
+flint cad <presets|measure|validate|boolean|export-step|v6|mcp>     # Exact B-Rep solids, 41-op v6 CAD/GPU/Anim/QA CLI & MCP server
 flint cad-agent <demo|fit-test|e1-e4|tools|all>                     # CADIO-parity co-edit CAD agent, allow_paths sandbox & E1-E4 suite
 flint anim <demo|presets|agent|all>                                 # Neko-Animator auto-rig, 2-bone IK, timeline pins, GLB & MCP
 flint uspace <demo|streamlink|qa|all> [--dir DIR]                   # Uspace-parity StreamLink memory, causal voxel fusion & spatial QA
+flint vibe <quad|rear|pose|studio|all> [--dir DIR]                  # OpenVibeModel-parity tri-state quad-mesh, rear-profile, pose & NDC camera QA
 flint threert [scene|all] [--merged] [--verify-vulkan]              # ThreeRT Scene-Packet Bridge, CIELAB dE76 & Hybrid RT Vulkan bench
 flint wgsl [preset|--opt N|--check-spirv|--verify-vulkan]           # Pure-Mojo 1.3 -> WGSL + SPIR-V 1.5 compiler & GB10 verifier
 flint web <build|dev|run|new|check|deploy> <project> [options]      # Scaffold, check, JIT-run, build (WASM+WGSL+SPIR-V) & deploy Mojo web apps

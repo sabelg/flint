@@ -7,13 +7,13 @@
 | Metric | Count |
 | --- | ---: |
 | Subpackages (`src/flint/*`) | 34 |
-| Mojo Modules (`.mojo`) | 964 |
-| Documented Modules | 962 / 964 (99.8%) |
-| Public `struct` Types | 3066 |
+| Mojo Modules (`.mojo`) | 965 |
+| Documented Modules | 963 / 965 (99.8%) |
+| Public `struct` Types | 3072 |
 | Public `trait` Interfaces | 28 |
-| Public Top-Level `def` Functions | 6588 |
-| Public Struct/Trait Methods | 12623 |
-| Public `comptime` Constants | 9611 |
+| Public Top-Level `def` Functions | 6601 |
+| Public Struct/Trait Methods | 12635 |
+| Public `comptime` Constants | 9615 |
 
 ## Subpackage Index
 
@@ -40,7 +40,7 @@
 | [`flint.physics`](#package-flintphysics) | 36 | 100.0% | 167 | 0 | 206 | 282 | 6-DOF Aerospace, Variable-Geometry Mecha Flight & SIMD8 ZEM-APN Missile Swarm (`aero6dof.mojo`, v4). |
 | [`flint.platform`](#package-flintplatform) | 27 | 100.0% | 126 | 2 | 457 | 1424 | Radeon shader assembler and compute command builder. |
 | [`flint.prisma`](#package-flintprisma) | 23 | 100.0% | 31 | 0 | 157 | 18 | Bounded triangle BVH with pre-order skip indices shared by CPU and MAX. |
-| [`flint.procedural`](#package-flintprocedural) | 96 | 100.0% | 425 | 1 | 737 | 534 | Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.proced... |
+| [`flint.procedural`](#package-flintprocedural) | 97 | 100.0% | 431 | 1 | 750 | 538 | Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.proced... |
 | [`flint.render`](#package-flintrender) | 155 | 100.0% | 400 | 3 | 1405 | 1937 | Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`). |
 | [`flint.scene`](#package-flintscene) | 5 | 100.0% | 35 | 1 | 18 | 21 | `flint.scene` — Flint v5 Transform Hierarchy, Nested Prefabs & `.flscn`/`.flscnb` Scene Graph. |
 | [`flint.sketch`](#package-flintsketch) | 38 | 100.0% | 43 | 1 | 153 | 63 | `flint.sketch` — High-Level Creative 3D Scene & Sketch API (`Stage3D`, `StageMaterial`, `scatter`, `mat_*`). |
@@ -2917,7 +2917,7 @@ Pack a single-file WebGPU viewer from the same scene buffer consumed by MAX.
 
 Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.procedural`).
 
-**Stats:** 96 modules (100.0% documented), 425 structs, 1 traits, 737 functions, 534 comptimes.
+**Stats:** 97 modules (100.0% documented), 431 structs, 1 traits, 750 functions, 538 comptimes.
 
 ### `flint.procedural` ([`src/flint/procedural/__init__.mojo`](../src/flint/procedural/__init__.mojo))
 Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.procedural`).
@@ -3416,6 +3416,12 @@ Procedural Twilight Urban Facades, Emissive Windows, Aviation Beacons & Waterfro
 2D Vector CAD, SVG Path / Rational NURBS, Mask Tracer, Contour Repair & Perforated 3D Extrusion
 - **Structs (2):** `ContourAuditReport` (1m), `TracedContours`
 - **Functions (11):** `signed_area_2d`, `reverse_poly`, `count_self_intersections`, `audit_and_repair_contour`, `simplify_rdp`, `trace_mask_to_contours`, `parse_svg_path`, `eval_nurbs_2d`, `offset_polygon_2d`, `triangulate_polygon_with_holes`, `extrude_profile_with_holes`
+
+### `flint.procedural.vibe_model_qa` ([`src/flint/procedural/vibe_model_qa.mojo`](../src/flint/procedural/vibe_model_qa.mojo))
+Pure-Mojo 1.3 Dual-Track Quad-Mesh, Rear-Profile, Pose Rigidity & Studio Camera Lock QA (`flint.procedural.vibe_model_qa`).
+- **Structs (6):** `VibePolyMesh` (8m), `QuadMeshAuditReport` (1m), `RearProfileReport` (1m), `PoseFrameSample`, `PoseAuditReport` (1m), `StudioCameraLock` (1m)
+- **Functions (13):** `poly_mesh_from_subd_cage`, `build_clean_quad_character_bust`, `audit_quad_mesh`, `audit_rear_profile`, `detect_depsgraph_cycles`, `audit_pose_rigidity`, `fit_view_ndc`, `parts_color_palette_json`, `run_vibe_quad_audit_demo`, `run_vibe_rear_profile_demo`, `run_vibe_pose_audit_demo`, `run_vibe_studio_lock_demo`, `run_vibe_model_full_suite`
+- **Comptimes (4):** `VIBE_PI`, `VIBE_VERDICT_PASS`, `VIBE_VERDICT_FAIL`, `VIBE_VERDICT_DEGRADED`
 
 ### `flint.procedural.weathering` ([`src/flint/procedural/weathering.mojo`](../src/flint/procedural/weathering.mojo))
 Pure-Mojo 1.2 Geometry-Aware Curvature, Cavity & Weathering Mask Baker (`flint.procedural.weathering`).
