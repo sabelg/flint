@@ -37,7 +37,7 @@ def _assert_cmd_ok(cmd: String, json_out: String) raises:
 
 def test_cad_v6_cli_all_subcommands() raises:
     var cmds = cad_v6_supported_commands()
-    assert_equal(len(cmds), 39)
+    assert_equal(len(cmds), 40)
 
     # 1. info (all 14 v6 CAD modules)
     var info_json = run_cad_v6_command("info")
@@ -441,7 +441,23 @@ def test_cad_v6_cli_all_subcommands() raises:
     assert_true('"dirty_guard_ok":true' in na_agent_json)
     assert_true('"overwrite_guard_ok":true' in na_agent_json)
 
-    # 40. Unknown command fails cleanly
+    # 40. uspace-stream (Uspace-parity StreamLink bounded memory, Dual-Stream Mask, Causal Voxel Fusion & 3-State Spatial QA)
+    var us_all_json = run_cad_v6_command("uspace-stream")
+    _assert_cmd_ok("uspace-stream", us_all_json)
+    assert_true('"mode": "all"' in us_all_json)
+    assert_true('"future_leaks":0' in us_all_json)
+    assert_true('"cam_blind_count":0' in us_all_json)
+    assert_true('"forced_ok":true' in us_all_json)
+
+    var us_sl_json = run_cad_v6_command("uspace-stream", "streamlink")
+    _assert_cmd_ok("uspace-stream streamlink", us_sl_json)
+    assert_true('"future_leaks":0' in us_sl_json)
+
+    var us_qa_json = run_cad_v6_command("uspace-stream", "qa")
+    _assert_cmd_ok("uspace-stream qa", us_qa_json)
+    assert_true('"forced_ok":true' in us_qa_json)
+
+    # 41. Unknown command fails cleanly
     var bad_json = run_cad_v6_command("nonexistent-subcmd")
     assert_true('"ok": false' in bad_json)
     assert_true('"errors": 1' in bad_json)

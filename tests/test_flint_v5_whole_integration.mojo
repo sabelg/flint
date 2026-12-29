@@ -42,7 +42,8 @@ def test_studio_mcp_v2_whole_engine_tools() raises:
     assert_true('"cad.agent_verify"' in r_list)
     assert_true('"render.threert_benchmark"' in r_list)
     assert_true('"shader.compile_mojo_wgsl"' in r_list)
-    print("[PASS] Studio MCP v2 tools/list exposes all 4 integrated tools")
+    assert_true('"ml.uspace_stream"' in r_list)
+    print("[PASS] Studio MCP v2 tools/list exposes all 5 integrated tools")
 
     var r_neko = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"anim.neko_animator","arguments":{"mode":"presets"}}}',
@@ -83,6 +84,16 @@ def test_studio_mcp_v2_whole_engine_tools() raises:
     assert_true('"isError":false' in r_wgsl)
     assert_true("raymarch" in r_wgsl and "wgsl_bytes" in r_wgsl)
     print("[PASS] Studio MCP v2 shader.compile_mojo_wgsl (raymarch -O3)")
+
+    var r_us = mcp.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"ml.uspace_stream","arguments":{"mode":"streamlink"}}}',
+        studio,
+        assets,
+        pool,
+    )
+    assert_true('"isError":false' in r_us)
+    assert_true("future_leaks" in r_us and "cam_blind_count" in r_us)
+    print("[PASS] Studio MCP v2 ml.uspace_stream (StreamLink + Dual-Stream Mask)")
 
 
 def main() raises:

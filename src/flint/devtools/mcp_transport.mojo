@@ -1370,7 +1370,8 @@ def _mcp_tools_list_json(structured: Bool = False) -> String:
     out += '{"name":"anim.neko_animator","description":"Runs the Pure-Mojo Neko-Animator engine (6-ecosystem auto-rig, analytic 2-bone IK + pole hints, timeline Pin bars, 8 Ninja moves, 18-pt OpenPose fitter, binary glTF 2.0 .glb baker, squat foot-slide audit & character-POV MCP session).","inputSchema":{"type":"object","properties":{"mode":{"type":"string","enum":["demo","presets","agent","all"]},"out_dir":{"type":"string"}}}},'
     out += '{"name":"cad.agent_verify","description":"Runs the Pure-Mojo CADIO-parity Co-Edit CAD Agent session, motor-plate pilot-fit suite, E1-E4 analytic/robustness/unseen/rule evidence suite, or typed verb catalog.","inputSchema":{"type":"object","properties":{"mode":{"type":"string","enum":["demo","fit-test","e1-e4","tools"]},"work_dir":{"type":"string"}}}},'
     out += '{"name":"render.threert_benchmark","description":"Runs the Pure-Mojo ThreeRT flat Scene-Packet Bridge, CIE D65 CIELAB dE76 scorer, and Hybrid RT vs Plain Raster benchmark (optional NVIDIA Vulkan verification).","inputSchema":{"type":"object","properties":{"scene":{"type":"string","enum":["porcelain_gallery","solar_orrery","neon_circuit","kaleido_orbs"]},"merged":{"type":"boolean"},"ray_scale":{"type":"string"},"sampling":{"type":"string"},"verify_vulkan":{"type":"boolean"}}}},'
-    out += '{"name":"shader.compile_mojo_wgsl","description":"Compiles a Pure-Mojo 1.3 GPU shader preset (raymarch, compute, texture_pbr, workgroup_reduce) to validated WebGPU WGSL + full-body SPIR-V 1.5 binary with optimization telemetry.","inputSchema":{"type":"object","properties":{"preset":{"type":"string","enum":["raymarch","compute","texture_pbr","workgroup_reduce"]},"opt_level":{"type":"integer"}}}}'
+    out += '{"name":"shader.compile_mojo_wgsl","description":"Compiles a Pure-Mojo 1.3 GPU shader preset (raymarch, compute, texture_pbr, workgroup_reduce) to validated WebGPU WGSL + full-body SPIR-V 1.5 binary with optimization telemetry.","inputSchema":{"type":"object","properties":{"preset":{"type":"string","enum":["raymarch","compute","texture_pbr","workgroup_reduce"]},"opt_level":{"type":"integer"}}}},'
+    out += '{"name":"ml.uspace_stream","description":"Runs the clean-room Pure-Mojo Uspace streaming 3D reconstruction & proactive spatial QA engine (StreamLink bounded sink/window memory, Dual-Stream causal mask, 3x3 flying-pixel voxel fusion, Silence/Standby/Response QA, PLY/TUM/GLB export).","inputSchema":{"type":"object","properties":{"mode":{"type":"string","enum":["demo","streamlink","qa","all"]},"out_dir":{"type":"string"}}}}'
     out += "]}"
     if structured:
         return out.replace('"inputSchema":', '"outputSchema":{"type":"object"},"inputSchema":')
@@ -1581,6 +1582,7 @@ def mcp_tool_is_mutating(tool_name: String) -> Bool:
         or tool_name == "cad.agent_verify"
         or tool_name == "render.threert_benchmark"
         or tool_name == "shader.compile_mojo_wgsl"
+        or tool_name == "ml.uspace_stream"
     ):
         return False
     return True

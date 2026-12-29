@@ -1,0 +1,246 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Flint Uspace — WebGPU Causal Streaming 3D + Proactive Spatial QA</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="studio-shell">
+    <!-- Top Studio Header Bar -->
+    <header class="topbar">
+      <div class="topbar-group brand-group">
+        <div class="brand-mark" aria-hidden="true"></div>
+        <div class="brand-text">
+          <div class="brand-title">FLINT USPACE</div>
+          <div class="brand-sub">WebGPU · Causal Streaming 3D + Spatial QA</div>
+        </div>
+      </div>
+
+      <div class="topbar-group transport-group" role="group" aria-label="Stream Transport">
+        <button id="btnPlay" class="btn btn-primary" title="Play / Pause causal stream (Space)">
+          <span id="playIcon">❚❚</span> <span id="playLabel">Pause</span>
+        </button>
+        <button id="btnStep" class="btn" title="Step +1 causal frame (Right Arrow)">Step +1</button>
+        <button id="btnFinish" class="btn" title="Run remaining frames to completion">Finish</button>
+        <button id="btnReset" class="btn" title="Reset stream and voxel memory">Reset</button>
+      </div>
+
+      <div class="topbar-group mode-group" role="group" aria-label="Point Cloud Color Mode">
+        <span class="group-label">Shade</span>
+        <div class="pill-strip" id="colorModePills">
+          <button class="pill active" data-mode="0">RGB</button>
+          <button class="pill" data-mode="1">Depth</button>
+          <button class="pill" data-mode="2">Age</button>
+          <button class="pill" data-mode="3">Height</button>
+        </div>
+      </div>
+
+      <div class="topbar-group export-group" role="group" aria-label="Export Artifacts">
+        <span class="group-label">Export</span>
+        <button id="btnExportPly" class="btn btn-ghost" title="Download fused point cloud (.ply)">PLY</button>
+        <button id="btnExportGlb" class="btn btn-ghost" title="Download 3D scene (.glb)">GLB</button>
+        <button id="btnExportTum" class="btn btn-ghost" title="Download camera trajectory (.txt TUM)">TUM</button>
+      </div>
+
+      <div class="topbar-group telemetry-group" aria-label="Live Telemetry">
+        <div class="tele-chip tele-status" id="teleGpuBadge">
+          <span class="tele-dot" id="teleGpuDot"></span>
+          <span id="teleGpuText">Init WebGPU…</span>
+        </div>
+        <div class="tele-chip"><span class="tele-k">FPS</span> <span class="tele-v" id="teleFps">--</span></div>
+        <div class="tele-chip"><span class="tele-k">Voxels</span> <span class="tele-v" id="teleVoxels">0</span></div>
+        <div class="tele-chip tele-frame"><span class="tele-v" id="teleFrame">F 0/24</span></div>
+      </div>
+    </header>
+
+    <!-- Main Workspace: 3D Viewport + Right Inspector -->
+    <div class="workspace">
+      <!-- Center WebGPU 3D Viewport -->
+      <main class="viewport-pane">
+        <canvas id="canvas"></canvas>
+
+        <!-- WebGPU Error Banner (shown only on unsupported browser) -->
+        <div id="gpuErrorBanner" class="gpu-error hidden" role="alert">
+          <div class="gpu-error-title">WebGPU Unavailable</div>
+          <div class="gpu-error-msg" id="gpuErrorMsg">This studio requires a WebGPU-enabled browser.</div>
+        </div>
+
+        <!-- Top-Left Sensor PiP Card -->
+        <section class="sensor-pip" aria-label="Causal Sensor Feed">
+          <div class="pip-header">
+            <div class="pip-title">
+              <span class="pip-live-dot"></span>
+              <span>CAUSAL SENSOR STREAM</span>
+            </div>
+            <span class="pip-frame-tag" id="pipFrameTag">t = 0 · IDLE</span>
+          </div>
+          <div class="pip-canvases">
+            <figure class="pip-slot">
+              <canvas id="pipRgb" width="160" height="120"></canvas>
+              <figcaption>RGB Causal Input</figcaption>
+            </figure>
+            <figure class="pip-slot">
+              <canvas id="pipDepth" width="160" height="120"></canvas>
+              <figcaption>Metric Depth + <span class="magenta-tag">Flying Mask</span></figcaption>
+            </figure>
+          </div>
+          <div class="pip-pose-row" id="pipPoseReadout">
+            <span>cam (0.00, 1.50, 0.00) m</span>
+            <span class="pip-role-pill" id="pipRolePill">SINK</span>
+          </div>
+        </section>
+
+        <!-- Floating QA Response Callout Banner -->
+        <div id="qaCallout" class="qa-callout hidden" role="status" aria-live="polite">
+          <div class="qa-callout-badge" id="qaCalloutBadge">RESPONSE</div>
+          <div class="qa-callout-body">
+            <div class="qa-callout-meta" id="qaCalloutMeta">RESPONSE @ F10</div>
+            <div class="qa-callout-text" id="qaCalloutText">Waiting for spatial observation…</div>
+          </div>
+          <button id="qaCalloutClose" class="qa-callout-close" aria-label="Dismiss callout">×</button>
+        </div>
+
+        <!-- Top-Right Quick Camera Controls -->
+        <div class="cam-toolbar" role="group" aria-label="Camera Presets">
+          <button class="cam-btn active" id="btnCamOrbit" data-cam="orbit">Orbit</button>
+          <button class="cam-btn" id="btnCamFollow" data-cam="follow">Follow Cam</button>
+          <button class="cam-btn" id="btnCamTop" data-cam="top">Top Plan</button>
+          <button class="cam-btn" id="btnCamReset" data-cam="reset">Reset</button>
+        </div>
+
+        <!-- Bottom-Left Subtle Scene Legend -->
+        <div class="viewport-legend" aria-label="Viewport Overlay Legend">
+          <span class="leg-item"><i class="swatch sw-active"></i>Active Cam</span>
+          <span class="leg-item"><i class="swatch sw-sink"></i>StreamLink Sink</span>
+          <span class="leg-item"><i class="swatch sw-window"></i>Sliding Window</span>
+          <span class="leg-item"><i class="swatch sw-evicted"></i>Evicted</span>
+          <span class="leg-item"><i class="swatch sw-ray"></i>QA Measure Ray</span>
+          <span class="leg-hint">Drag: Orbit · Shift/Right-Drag: Pan · Wheel: Zoom</span>
+        </div>
+      </main>
+
+      <!-- Right Inspector Sidebar -->
+      <aside class="inspector-sidebar" aria-label="Spatial QA and Memory Inspector">
+        <!-- 1. Proactive Spatial Q&A Card -->
+        <section class="panel-card qa-card">
+          <div class="card-head">
+            <h2 class="card-title">Proactive Spatial Q&amp;A</h2>
+            <span class="state-pill state-silence" id="qaStatePill">SILENCE</span>
+          </div>
+
+          <div class="prob-meter">
+            <div class="prob-row">
+              <span class="prob-label">p(response)</span>
+              <span class="prob-val" id="qaProbVal">0.00</span>
+            </div>
+            <div class="prob-track">
+              <div class="prob-fill" id="qaProbFill" style="width: 0%"></div>
+              <div class="prob-thresh" title="Response trigger threshold"></div>
+            </div>
+            <div class="pending-line" id="qaPendingLine">No active question queued.</div>
+          </div>
+
+          <div class="preset-pills" id="presetQuestions"></div>
+
+          <form class="ask-form" id="askForm">
+            <input
+              id="askInput"
+              type="text"
+              placeholder="Ask about distance, height, or layout…"
+              autocomplete="off"
+            />
+            <button type="submit" class="btn btn-accent" id="btnAsk">Ask</button>
+          </form>
+
+          <div class="sub-head">
+            <span>Causal QA Log</span>
+            <span class="sub-count" id="qaLogCount">0 entries</span>
+          </div>
+          <div class="qa-log" id="qaLogList">
+            <div class="qa-empty">Stream frames to observe objects and trigger proactive answers.</div>
+          </div>
+        </section>
+
+        <!-- 2. StreamLink Memory & Dual-Stream Mask Card -->
+        <section class="panel-card memory-card">
+          <div class="card-head">
+            <h2 class="card-title">StreamLink Memory &amp; Mask</h2>
+            <span class="mem-cap-badge" id="memSlotCount">0 / 12 slots</span>
+          </div>
+
+          <div class="slot-legend-row">
+            <span class="slot-leg"><i class="dot-gold"></i>Sinks (4)</span>
+            <span class="slot-leg"><i class="dot-cyan"></i>Sliding Window (8)</span>
+            <span class="slot-leg"><i class="dot-cam"></i>Camera Mem</span>
+          </div>
+
+          <div class="slot-strip" id="streamlinkStrip" aria-label="StreamLink KV Memory Slots"></div>
+
+          <div class="mask-badges" id="dualMaskBadges">
+            <span class="mask-badge ok" id="badgeInterCausal">Inter-Frame Causal ✓</span>
+            <span class="mask-badge ok" id="badgeCamExempt">&lt;camera&gt; Exempt ✓</span>
+            <span class="mask-badge ok" id="badgeLangKey">Lang Keyframe K=4 ✓</span>
+          </div>
+        </section>
+
+        <!-- 3. Causal Fusion & Filter Controls Card -->
+        <section class="panel-card fusion-card">
+          <div class="card-head">
+            <h2 class="card-title">Causal Fusion &amp; Filters</h2>
+            <div class="voxel-toggle" id="voxelSizeToggle" role="group" aria-label="Voxel Size">
+              <button class="vbtn active" data-voxel="0.03">0.03 m</button>
+              <button class="vbtn" data-voxel="0.05">0.05 m</button>
+            </div>
+          </div>
+
+          <div class="toggle-list">
+            <label class="toggle-row">
+              <input type="checkbox" id="chkFlying" checked />
+              <span class="toggle-name">3×3 Flying-Pixel Filter (8%)</span>
+            </label>
+            <label class="toggle-row">
+              <input type="checkbox" id="chkOutliers" checked />
+              <span class="toggle-name">27-Neighbor Cleanup</span>
+            </label>
+            <label class="toggle-row">
+              <input type="checkbox" id="chkFrustums" checked />
+              <span class="toggle-name">Camera Frustums</span>
+            </label>
+            <label class="toggle-row">
+              <input type="checkbox" id="chkBboxes" checked />
+              <span class="toggle-name">Object BBoxes</span>
+            </label>
+            <label class="toggle-row">
+              <input type="checkbox" id="chkRay" checked />
+              <span class="toggle-name">QA Measure Ray</span>
+            </label>
+          </div>
+
+          <div class="metrics-grid">
+            <div class="metric-box">
+              <div class="metric-k">Raw Pts</div>
+              <div class="metric-v" id="statRawPts">0</div>
+            </div>
+            <div class="metric-box">
+              <div class="metric-k">Flying Stripped</div>
+              <div class="metric-v metric-magenta" id="statFlying">0</div>
+            </div>
+            <div class="metric-box">
+              <div class="metric-k">Outliers Cut</div>
+              <div class="metric-v metric-amber" id="statOutliers">0</div>
+            </div>
+            <div class="metric-box">
+              <div class="metric-k">Fused Voxels</div>
+              <div class="metric-v metric-cyan" id="statVoxels">0</div>
+            </div>
+          </div>
+        </section>
+      </aside>
+    </div>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

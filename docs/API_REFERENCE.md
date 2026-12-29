@@ -7,13 +7,13 @@
 | Metric | Count |
 | --- | ---: |
 | Subpackages (`src/flint/*`) | 34 |
-| Mojo Modules (`.mojo`) | 963 |
-| Documented Modules | 961 / 963 (99.8%) |
-| Public `struct` Types | 3051 |
+| Mojo Modules (`.mojo`) | 964 |
+| Documented Modules | 962 / 964 (99.8%) |
+| Public `struct` Types | 3066 |
 | Public `trait` Interfaces | 28 |
-| Public Top-Level `def` Functions | 6578 |
-| Public Struct/Trait Methods | 12596 |
-| Public `comptime` Constants | 9594 |
+| Public Top-Level `def` Functions | 6588 |
+| Public Struct/Trait Methods | 12623 |
+| Public `comptime` Constants | 9611 |
 
 ## Subpackage Index
 
@@ -33,7 +33,7 @@
 | [`flint.gameplay`](#package-flintgameplay) | 5 | 100.0% | 25 | 0 | 14 | 31 | Commercial Action-RPG Gameplay Kit (`flint.gameplay`). |
 | [`flint.input`](#package-flintinput) | 5 | 100.0% | 19 | 0 | 14 | 56 | `flint.input` — Pure-Mojo Linux Evdev Gamepad Hub & Context-Stacked Declarative `InputMap`. |
 | [`flint.lab`](#package-flintlab) | 2 | 100.0% | 2 | 0 | 4 | 0 | Flint Engine Subsystem Lab & Microbenchmark Harness (`flint.lab`). |
-| [`flint.ml`](#package-flintml) | 177 | 100.0% | 353 | 3 | 779 | 874 | Flint Engine ML Subpackage (`flint.ml`). Import concrete submodules directly (e.g. `flint.ml.onnx`, `flint.... |
+| [`flint.ml`](#package-flintml) | 178 | 100.0% | 368 | 3 | 789 | 891 | Flint Engine ML Subpackage (`flint.ml`). Import concrete submodules directly (e.g. `flint.ml.onnx`, `flint.... |
 | [`flint.narrative`](#package-flintnarrative) | 2 | 100.0% | 9 | 0 | 8 | 4 | Flint v5 Data-Driven Narrative, Quest & Inventory Kit (`flint.narrative`). |
 | [`flint.nav`](#package-flintnav) | 6 | 100.0% | 34 | 0 | 5 | 50 | Flint v5 Navigation & Crowd Steering Package (`flint.nav`). |
 | [`flint.net`](#package-flintnet) | 23 | 100.0% | 131 | 5 | 125 | 389 | Flint v5 Networking, Deterministic GGPO Rollback & Snapshot Replication (`flint.net`). |
@@ -1310,7 +1310,7 @@ Engine Lab Benchmark & Determinism Verification Suite (`flint.lab.bench_suite`).
 
 Flint Engine ML Subpackage (`flint.ml`). Import concrete submodules directly (e.g. `flint.ml.onnx`, `flint.ml.rgbmocap`, `flint.ml.llm.npc`).
 
-**Stats:** 177 modules (100.0% documented), 353 structs, 3 traits, 779 functions, 874 comptimes.
+**Stats:** 178 modules (100.0% documented), 368 structs, 3 traits, 789 functions, 891 comptimes.
 
 ### `flint.ml` ([`src/flint/ml/__init__.mojo`](../src/flint/ml/__init__.mojo))
 Flint Engine ML Subpackage (`flint.ml`). Import concrete submodules directly (e.g. `flint.ml.onnx`, `flint.ml.rgbmocap`, `flint.ml.llm.npc`).
@@ -2200,6 +2200,12 @@ UniRig skinning stage (`flint.ml.unirig_skin`): per-vertex skin weights for a me
 - **Structs (5):** `UrPointGrid` (1m), `UrSamples` (2m), `UrGeodesic`, `UrSerialized`, `UniRigSkin` (4m)
 - **Functions (11):** `normals_of`, `sample_mesh`, `farthest_point_sample`, `michelangelo_queries`, `voxelize`, `voxel_geodesic`, `voxel_skin`, `serialize`, `neighbor_table`, `reskin`, `weld`
 - **Comptimes (4):** `UR_SKIN_SAMPLES`, `UR_SKIN_VERTEX_SAMPLES`, `UR_VOXEL_GRID`, `UR_PTV3_GRID`
+
+### `flint.ml.uspace_stream` ([`src/flint/ml/uspace_stream.mojo`](../src/flint/ml/uspace_stream.mojo))
+Pure-Mojo Uspace StreamLink, Dual-Stream Causal Attention, Voxel Fusion & Proactive Spatial Q&A.
+- **Structs (15):** `Vec3u` (8m), `Quatu` (2m), `Mat4u` (7m), `PinholeK`, `StreamLinkConfig`, `StreamLinkToken`, `StreamLinkBank` (4m), `StreamTokenMeta`, `SceneObjectGT`, `StreamFrameInput`, `FusedVoxel`, `CausalVoxelCloud` (3m), `QARecord`, `FrameOutput`, `UspaceStreamSession` (3m)
+- **Functions (10):** `stream_mask_allows`, `verify_dual_stream_mask`, `make_living_room_stream`, `compute_frame0_scale_ref`, `export_uspace_ply`, `export_uspace_tum`, `export_uspace_glb`, `run_uspace_stream_demo`, `run_uspace_mask_streamlink_suite`, `run_uspace_qa_benchmark`
+- **Comptimes (17):** `ROLE_SINK`, `ROLE_ANCHOR`, `ROLE_AGE0`, `ROLE_CAMERA_MEM`, `TOK_VISUAL`, `TOK_CAMERA`, `TOK_LANG`, `STATE_SILENCE`, `STATE_STANDBY`, `STATE_RESPONSE`, `OBJ_NONE`, `OBJ_SOFA`, `OBJ_COFFEE_TABLE`, `OBJ_ARMCHAIR`, `OBJ_BOOKSHELF`, `OBJ_LAMP`, `OBJ_COUNT`
 
 ### `flint.ml.vecshape` ([`src/flint/ml/vecshape.mojo`](../src/flint/ml/vecshape.mojo))
 VecShape Pure-Mojo Single-Image Coarse 3D Mesh Generator (`flint.ml.vecshape`).

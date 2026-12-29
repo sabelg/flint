@@ -1177,6 +1177,7 @@ COMMAND_REGISTRY: Tuple[Dict[str, str], ...] = (
     {"name": "cad", "handler": "native", "category": "Creative & Procedural Tools", "usage": "cad <presets|measure|validate|boolean|export-step|v6|mcp>", "summary": "Exact B-Rep solids, 39-op v6 CAD/GPU/Anim CLI, MCP server & STEP export"},
     {"name": "cad-agent", "handler": "native", "category": "Creative & Procedural Tools", "usage": "cad-agent <demo|fit-test|e1-e4|tools|all>", "summary": "CADIO-parity co-edit CAD agent, allow_paths sandbox, fit tests & E1-E4 suite"},
     {"name": "anim", "handler": "native", "category": "Creative & Procedural Tools", "usage": "anim <demo|presets|agent|all>", "summary": "Neko-Animator 6-ecosystem auto-rig, 2-bone IK, timeline pins, GLB & MCP"},
+    {"name": "uspace", "handler": "native", "category": "Creative & Procedural Tools", "usage": "uspace <demo|streamlink|qa|all> [--dir DIR]", "summary": "Uspace-parity StreamLink memory, causal voxel fusion, 3-state spatial QA & PLY/GLB/TUM"},
     {"name": "threert", "handler": "native", "category": "Creative & Procedural Tools", "usage": "threert [scene|all] [--merged] [--verify-vulkan]", "summary": "ThreeRT flat Scene-Packet Bridge, CIELAB dE76 & Hybrid RT vs Raster Vulkan bench"},
     {"name": "wgsl", "handler": "native", "category": "Creative & Procedural Tools", "usage": "wgsl [preset|--opt N|--check-spirv|--verify-vulkan]", "summary": "Pure-Mojo 1.3 -> WebGPU WGSL + full-body SPIR-V 1.5 compiler & GB10 verifier"},
     {"name": "web", "handler": "native", "category": "Creative & Procedural Tools", "usage": "web <build|dev|run|new|check|deploy> <project> [options]", "summary": "Scaffold, check, JIT-run, build (WASM+WGSL+SPIR-V) & deploy Pure-Mojo web apps"},
@@ -5742,6 +5743,7 @@ _CAD_V6_ACTIONS: Tuple[str, ...] = (
     "threert-hybrid",
     "cad-agent",
     "neko-anim",
+    "uspace-stream",
 )
 
 _CAD_V6_DEP_SOURCES: Tuple[Path, ...] = (
@@ -5764,6 +5766,7 @@ _CAD_V6_DEP_SOURCES: Tuple[Path, ...] = (
     ROOT / "src" / "flint" / "anim" / "neko_animator.mojo",
     ROOT / "src" / "flint" / "render" / "threert_hybrid_bridge.mojo",
     ROOT / "src" / "flint" / "render" / "mojo_to_wgsl.mojo",
+    ROOT / "src" / "flint" / "ml" / "uspace_stream.mojo",
 )
 
 
@@ -5834,6 +5837,14 @@ def _cmd_wgsl(argv: Sequence[str]) -> int:
         print("Usage: flint wgsl [raymarch|compute|texture_pbr|workgroup_reduce|--list-presets] [--opt 0..3] [--check-spirv] [--verify-vulkan]")
         return 0
     return _run_cad_v6_tool(["mojo-wgsl", *list(argv)], name="wgsl")
+
+
+def _cmd_uspace(argv: Sequence[str]) -> int:
+    """Uspace-parity Pure-Mojo StreamLink, Dual-Stream Mask, Causal Voxel Fusion & 3-State Spatial QA CLI."""
+    if argv and argv[0] in ("-h", "--help", "help"):
+        print("Usage: flint uspace [demo|streamlink|qa|all] [--dir DIR]")
+        return 0
+    return _run_cad_v6_tool(["uspace-stream", *list(argv)], name="uspace")
 
 
 def _cmd_scan(argv: Sequence[str]) -> int:
@@ -8422,6 +8433,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _cmd_threert(rest)
         if sub == "wgsl":
             return _cmd_wgsl(rest)
+        if sub == "uspace":
+            return _cmd_uspace(rest)
         if sub == "scan":
             return _cmd_scan(rest)
         if sub == "arch":

@@ -87,6 +87,7 @@ SUPPORTED_NATIVE_OPS = (
     "threert-hybrid",
     "cad-agent",
     "neko-anim",
+    "uspace-stream",
 )
 
 CONTACT_NAMES = ("INTERSECTING", "CONTACT", "NEAR_GAP", "DISJOINT")
@@ -156,7 +157,7 @@ MCP_TOOLS = [
                 "y_cut": {"type": "number", "minimum": 0.05, "maximum": 0.95, "description": "Optional normalized Y section height (0.05..0.95)."},
                 "step_path": {"type": "string", "description": "Optional path to an ISO 10303-21 .step/.stp file to inspect."},
                 "step_text": {"type": "string", "description": "Optional raw ISO 10303-21 Part-21 STEP text to inspect."},
-                "native_op": {"type": "string", "enum": list(SUPPORTED_NATIVE_OPS), "description": "Optional native Pure-Mojo `build/flint-cad-v6` kernel op (all 39 CLI commands) to execute directly."},
+                "native_op": {"type": "string", "enum": list(SUPPORTED_NATIVE_OPS), "description": "Optional native Pure-Mojo `build/flint-cad-v6` kernel op (all 40 CLI commands) to execute directly."},
             },
         },
     },
@@ -2550,7 +2551,9 @@ def run_self_test() -> int:
         assert nat_ca["ok"] is True and nat_ca.get("result", {}).get("tools_ok") is True
         nat_na = _call_mcp_tool(srv, 345, "inspect", {"native_op": "neko-anim"})
         assert nat_na["ok"] is True and nat_na.get("result", {}).get("presets", {}).get("preset_count") == 8
-        print(f"[PASS] Preset 9..11 + native 39-cmd bridge (info={nat_info['elapsed_ms']}ms, threert={nat_trt['elapsed_ms']}ms, cad-agent={nat_ca['elapsed_ms']}ms, neko-anim={nat_na['elapsed_ms']}ms)")
+        nat_us = _call_mcp_tool(srv, 346, "inspect", {"native_op": "uspace-stream"})
+        assert nat_us["ok"] is True and nat_us.get("result", {}).get("streamlink", {}).get("future_leaks") == 0
+        print(f"[PASS] Preset 9..11 + native 40-cmd bridge (info={nat_info['elapsed_ms']}ms, threert={nat_trt['elapsed_ms']}ms, cad-agent={nat_ca['elapsed_ms']}ms, neko-anim={nat_na['elapsed_ms']}ms, uspace={nat_us['elapsed_ms']}ms)")
     else:
         print(f"[PASS] Preset 9 T-Pipe+RMF (parts 1->4, tris={ev_p9_s4['tris']}; native binary not prebuilt)")
 

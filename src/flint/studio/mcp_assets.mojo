@@ -46,6 +46,11 @@ from flint.render.threert_hybrid_bridge import (
     format_threert_bench_json,
     run_threert_hybrid_benchmark,
 )
+from flint.ml.uspace_stream import (
+    run_uspace_mask_streamlink_suite,
+    run_uspace_qa_benchmark,
+    run_uspace_stream_demo,
+)
 from flint.assets.city_gis import (
     CityDataset,
     build_yokohama_bay_demo_city,
@@ -2186,6 +2191,39 @@ def dispatch_mcp_assets_tool(
             + ',"alu_savings_pct":' + String(r.est_alu_savings_pct)
             + ',"est_vgprs":' + String(r.est_vgprs)
             + ',"est_occupancy_pct":' + String(r.est_occupancy_pct) + "}",
+        )
+    if tool_name == "ml.uspace_stream":
+        var mode = _first_str_arg(doc, args_node, "mode", "all")
+        var raw_out = _first_str_arg(doc, args_node, "out_dir", "")
+        var safe_out = String("")
+        if raw_out.byte_length() > 0:
+            try:
+                safe_out = sanitize_output_path(workspace_root, raw_out)
+            except e:
+                return (True, True, '{"ok":false,"error":' + json_quote("sandbox rejected out_dir: " + String(e)) + "}")
+        if mode == "demo":
+            var rep = run_uspace_stream_demo(safe_out)
+            var ok = '"all_ok":true' in rep
+            return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"demo","report":' + rep + "}")
+        if mode == "streamlink":
+            var rep = run_uspace_mask_streamlink_suite()
+            var ok = '"all_ok":true' in rep
+            return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"streamlink","report":' + rep + "}")
+        if mode == "qa":
+            var rep = run_uspace_qa_benchmark()
+            var ok = '"all_ok":true' in rep
+            return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"qa","report":' + rep + "}")
+        var d_rep = run_uspace_stream_demo(safe_out)
+        var s_rep = run_uspace_mask_streamlink_suite()
+        var q_rep = run_uspace_qa_benchmark()
+        var ok = ('"all_ok":true' in d_rep) and ('"all_ok":true' in s_rep) and ('"all_ok":true' in q_rep)
+        return (
+            True,
+            not ok,
+            '{"ok":' + ("true" if ok else "false")
+            + ',"mode":"all","demo":' + d_rep
+            + ',"streamlink":' + s_rep
+            + ',"qa":' + q_rep + "}",
         )
     return (False, False, "")
 

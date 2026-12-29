@@ -1924,7 +1924,7 @@ run_cad_v6_suites() {
         return 1
     fi
     local v6_extra_cmd v6_extra_out
-    for v6_extra_cmd in "threert-hybrid" "cad-agent" "neko-anim"; do
+    for v6_extra_cmd in "threert-hybrid" "cad-agent" "neko-anim" "uspace-stream"; do
         v6_extra_out="$("${ROOT}/build/flint-cad-v6" "$v6_extra_cmd")"
         if [[ "$v6_extra_out" != *'"ok": true'* ]]; then
             echo "[Flint] ERROR: build/flint-cad-v6 ${v6_extra_cmd} smoke check failed" >&2

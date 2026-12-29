@@ -64,6 +64,7 @@ flint visualize <presets|route|qa|export-html>                      # 3D CAD cut
 flint cad <presets|measure|validate|boolean|export-step|v6|mcp>     # Exact B-Rep solids, 39-op v6 CAD/GPU/Anim CLI & MCP server
 flint cad-agent <demo|fit-test|e1-e4|tools|all>                     # CADIO-parity co-edit CAD agent, allow_paths sandbox & E1-E4 suite
 flint anim <demo|presets|agent|all>                                 # Neko-Animator auto-rig, 2-bone IK, timeline pins, GLB & MCP
+flint uspace <demo|streamlink|qa|all> [--dir DIR]                   # Uspace-parity StreamLink memory, causal voxel fusion & spatial QA
 flint threert [scene|all] [--merged] [--verify-vulkan]              # ThreeRT Scene-Packet Bridge, CIELAB dE76 & Hybrid RT Vulkan bench
 flint wgsl [preset|--opt N|--check-spirv|--verify-vulkan]           # Pure-Mojo 1.3 -> WGSL + SPIR-V 1.5 compiler & GB10 verifier
 flint web <build|dev|run|new|check|deploy> <project> [options]      # Scaffold, check, JIT-run, build (WASM+WGSL+SPIR-V) & deploy Mojo web apps
