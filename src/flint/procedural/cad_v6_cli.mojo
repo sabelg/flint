@@ -181,6 +181,11 @@ from flint.procedural.cad_agent_session import (
     run_e1_e4_evidence_suite,
     run_motor_plate_fit_suite,
 )
+from flint.anim.neko_animator import (
+    run_neko_anim_agent_demo,
+    run_neko_anim_demo,
+    run_neko_anim_presets_suite,
+)
 from flint.procedural.cad_dsl_gpu import lint_part, preset_steel_flange
 from flint.procedural.cad_nurbs_gpu import (
     ROLLING_BALL_OUT_STRIDE,
@@ -3169,8 +3174,97 @@ def _cmd_cad_agent(extra_arg: String = "") -> String:
     )
 
 
+def _cmd_neko_anim(extra_arg: String = "") -> String:
+    """Run Neko-Animator-parity Pure-Mojo 2-Bone IK, Timeline Pinning, 8 Ninja Presets, GLB Baker & MCP Suite."""
+    var mode = String("all")
+    var out_dir = String("")
+
+    var toks = _split_ws_tokens(extra_arg)
+    var ti = 0
+    while ti < len(toks):
+        var tok = toks[ti]
+        if tok == "--dir" and ti + 1 < len(toks):
+            out_dir = toks[ti + 1]
+            ti += 2
+        else:
+            mode = tok
+            ti += 1
+
+    if mode == "demo":
+        var rep = run_neko_anim_demo(out_dir)
+        var ok = '"all_ok":true' in rep
+        var errs = 0 if ok else 1
+        return (
+            '{"command": "neko-anim", "mode": "demo", "report": '
+            + rep
+            + ', "errors": '
+            + String(errs)
+            + ', "ok": '
+            + _json_bool(ok)
+            + "}"
+        )
+
+    if mode == "presets":
+        var rep = run_neko_anim_presets_suite()
+        var ok = '"all_ok":true' in rep
+        var errs = 0 if ok else 1
+        return (
+            '{"command": "neko-anim", "mode": "presets", "report": '
+            + rep
+            + ', "errors": '
+            + String(errs)
+            + ', "ok": '
+            + _json_bool(ok)
+            + "}"
+        )
+
+    if mode == "agent":
+        var rep = run_neko_anim_agent_demo()
+        var ok = '"all_ok":true' in rep
+        var errs = 0 if ok else 1
+        return (
+            '{"command": "neko-anim", "mode": "agent", "report": '
+            + rep
+            + ', "errors": '
+            + String(errs)
+            + ', "ok": '
+            + _json_bool(ok)
+            + "}"
+        )
+
+    if mode == "all":
+        var demo_json = run_neko_anim_demo(out_dir)
+        var presets_json = run_neko_anim_presets_suite()
+        var agent_json = run_neko_anim_agent_demo()
+        var ok = (
+            ('"all_ok":true' in demo_json)
+            and ('"all_ok":true' in presets_json)
+            and ('"all_ok":true' in agent_json)
+        )
+        var errs = 0 if ok else 1
+        return (
+            '{"command": "neko-anim", "mode": "all", "demo": '
+            + demo_json
+            + ', "presets": '
+            + presets_json
+            + ', "agent": '
+            + agent_json
+            + ', "errors": '
+            + String(errs)
+            + ', "ok": '
+            + _json_bool(ok)
+            + "}"
+        )
+
+    return (
+        '{"command": "neko-anim", "mode": '
+        + json_quote(mode)
+        + ', "error": "unknown_mode", "errors": 1, "ok": false}'
+    )
+
+
 def cad_v6_supported_commands() -> List[String]:
-    """Return the canonical list of 38 supported Flint v6 CAD CLI subcommands."""
+    """Return the canonical list of 39 supported Flint v6 CAD CLI subcommands."""
     var cmds = List[String]()
     cmds.append("info")
     cmds.append("gcs-demo")
@@ -3210,6 +3304,7 @@ def cad_v6_supported_commands() -> List[String]:
     cmds.append("mojo-wgsl")
     cmds.append("threert-hybrid")
     cmds.append("cad-agent")
+    cmds.append("neko-anim")
     return cmds^
 
 
@@ -3291,6 +3386,8 @@ def run_cad_v6_command(cmd: String, extra_arg: String = "") raises -> String:
         return _cmd_threert_hybrid(extra_arg)
     if cmd == "cad-agent":
         return _cmd_cad_agent(extra_arg)
+    if cmd == "neko-anim":
+        return _cmd_neko_anim(extra_arg)
     return (
         '{"command": '
         + json_quote(cmd)
@@ -3305,7 +3402,7 @@ def run_cad_v6_cli(args: List[String]) raises -> Int:
     if len(args) > 1:
         cmd = args[1]
     if len(args) > 2:
-        if cmd == "mojo-wgsl" or cmd == "threert-hybrid" or cmd == "cad-agent":
+        if cmd == "mojo-wgsl" or cmd == "threert-hybrid" or cmd == "cad-agent" or cmd == "neko-anim":
             var joined = args[2]
             for ai in range(3, len(args)):
                 joined += " " + args[ai]

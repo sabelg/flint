@@ -37,7 +37,7 @@ def _assert_cmd_ok(cmd: String, json_out: String) raises:
 
 def test_cad_v6_cli_all_subcommands() raises:
     var cmds = cad_v6_supported_commands()
-    assert_equal(len(cmds), 38)
+    assert_equal(len(cmds), 39)
 
     # 1. info (all 14 v6 CAD modules)
     var info_json = run_cad_v6_command("info")
@@ -422,7 +422,26 @@ def test_cad_v6_cli_all_subcommands() raises:
     assert_true('"plan.run"' in ca_tools_json)
     assert_true('"agent.journal"' in ca_tools_json)
 
-    # 39. Unknown command fails cleanly
+    # 39. neko-anim (Neko-Animator-parity 6-ecosystem Auto-Rig, 2-Bone IK, Timeline Pins, 8 Ninja Moves, GLB & MCP)
+    var na_all_json = run_cad_v6_command("neko-anim")
+    _assert_cmd_ok("neko-anim", na_all_json)
+    assert_true('"mode": "all"' in na_all_json)
+    assert_true('"preset_count":8' in na_all_json)
+    assert_true('"total_nans":0' in na_all_json)
+    assert_true('"dirty_guard_ok":true' in na_all_json)
+    assert_true('"overwrite_guard_ok":true' in na_all_json)
+
+    var na_presets_json = run_cad_v6_command("neko-anim", "presets")
+    _assert_cmd_ok("neko-anim presets", na_presets_json)
+    assert_true('"preset_count":8' in na_presets_json)
+    assert_true('"total_nans":0' in na_presets_json)
+
+    var na_agent_json = run_cad_v6_command("neko-anim", "agent")
+    _assert_cmd_ok("neko-anim agent", na_agent_json)
+    assert_true('"dirty_guard_ok":true' in na_agent_json)
+    assert_true('"overwrite_guard_ok":true' in na_agent_json)
+
+    # 40. Unknown command fails cleanly
     var bad_json = run_cad_v6_command("nonexistent-subcmd")
     assert_true('"ok": false' in bad_json)
     assert_true('"errors": 1' in bad_json)

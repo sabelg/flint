@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Flint Animator — WebGPU Pure WGSL · 2-Bone IK + Pinning</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="studio-shell">
+    <!-- Top Header Bar -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none">
+            <path d="M12 2L20 7V17L12 22L4 17V7L12 2Z" stroke="#38bdf8" stroke-width="1.8" />
+            <path d="M12 6L17 9.5V15.5L12 19L7 15.5V9.5L12 6Z" fill="rgba(56,189,248,0.18)" stroke="#f43f5e" stroke-width="1.3" />
+            <circle cx="12" cy="12" r="2.2" fill="#38bdf8" />
+          </svg>
+        </div>
+        <div class="brand-text">
+          <span class="brand-title">FLINT ANIMATOR</span>
+          <span class="brand-sub">WebGPU · Pure WGSL · 2-Bone IK + Pinning</span>
+        </div>
+      </div>
+
+      <nav class="preset-strip" id="presetBar" aria-label="Move Presets"></nav>
+
+      <div class="topbar-right">
+        <div class="cam-group" id="cameraBar" role="group" aria-label="Camera Views">
+          <button class="cam-btn active" data-cam="threeQuarter" title="3/4 Studio View">3/4</button>
+          <button class="cam-btn" data-cam="front" title="Front View">Front</button>
+          <button class="cam-btn" data-cam="side" title="Side Profile View">Side</button>
+          <button class="cam-btn" data-cam="back" title="Back View">Back</button>
+          <button class="cam-btn" data-cam="top" title="Top View">Top</button>
+        </div>
+
+        <button id="exportGlbBtn" class="btn-export" title="Export animation clip as binary glTF (.glb)">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none">
+            <path d="M8 2.2v7.6M5 7.2L8 10.2l3-3M2.5 11.8v1.4a.8.8 0 0 0 .8.8h9.4a.8.8 0 0 0 .8-.8v-1.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          Export .GLB
+        </button>
+
+        <div class="telemetry-pill" id="telemetryBadge">
+          <span class="status-dot" id="gpuStatusDot"></span>
+          <span id="gpuStatusText">Initializing</span>
+          <span class="sep">·</span>
+          <span id="fpsReadout">-- FPS</span>
+          <span class="sep">·</span>
+          <span id="slideReadout" class="slide-pass">Slide: 0.00 mm</span>
+        </div>
+      </div>
+    </header>
+
+    <!-- Main Workspace: 3D Viewport + Right Inspector -->
+    <div class="workspace">
+      <main class="viewport-wrap" id="viewportWrap">
+        <canvas id="canvas"></canvas>
+        <canvas id="poseGridCanvas" class="pose-grid-canvas hidden"></canvas>
+
+        <!-- Error Banner (shown gracefully if WebGPU is missing) -->
+        <div id="gpuErrorBanner" class="gpu-error-banner hidden" role="alert">
+          <div class="gpu-error-card">
+            <div class="gpu-error-title">WebGPU Unavailable</div>
+            <p id="gpuErrorMessage">Your browser does not expose <code>navigator.gpu</code> or no WebGPU adapter is available.</p>
+            <p class="gpu-error-hint">Launch Chrome / Edge 113+ with WebGPU enabled, or verify Vulkan/Dawn GPU support.</p>
+          </div>
+        </div>
+
+        <!-- Top-Left Viewport HUD Pill -->
+        <div class="viewport-hud-tl">
+          <span class="hud-chip" id="hudClipName">Slash</span>
+          <span class="hud-chip hud-chip-dim" id="hudCameraName">View: 3/4</span>
+          <span class="hud-chip hud-chip-pin hidden" id="hudPinsActive">Pins Locked</span>
+        </div>
+
+        <!-- Bottom-Left Shortcut Legend -->
+        <div class="shortcut-legend">
+          <span><kbd>Space</kbd> Play</span>
+          <span class="dot">·</span>
+          <span><kbd>←</kbd>/<kbd>→</kbd> Frame</span>
+          <span class="dot">·</span>
+          <span><kbd>B</kbd> Bones</span>
+          <span class="dot">·</span>
+          <span><kbd>G</kbd> Ghosts</span>
+          <span class="dot">·</span>
+          <span><kbd>T</kbd> Trail</span>
+          <span class="dot">·</span>
+          <span><kbd>R</kbd> Blue Grid</span>
+          <span class="dot">·</span>
+          <span class="muted">Drag Orbit · Shift+Drag Pan · Wheel Zoom</span>
+        </div>
+      </main>
+
+      <!-- Right Inspector Sidebar -->
+      <aside class="inspector" id="inspector">
+        <!-- Section 1: Hips + 4 Limb IK & Pinning -->
+        <section class="panel-card">
+          <div class="panel-head">
+            <h2>Limb Pins &amp; 2-Bone IK</h2>
+            <button id="resetIkBtn" class="btn-mini" title="Reset all live IK &amp; Hips offsets">Reset Offsets</button>
+          </div>
+
+          <!-- Hips Height / Sway live override -->
+          <div class="hips-control-box">
+            <div class="hips-title-row">
+              <span class="hips-label">Hips Root Offset <small>(test pinned feet!)</small></span>
+              <span class="mono-val" id="hipsOffsetReadout">Y: 0.00m</span>
+            </div>
+            <div class="slider-row">
+              <label for="hipsYSlider">Height Y</label>
+              <input type="range" id="hipsYSlider" min="-0.55" max="0.45" step="0.005" value="0" />
+              <span class="num" id="hipsYVal">0.00</span>
+            </div>
+            <div class="slider-row">
+              <label for="hipsXSlider">Sway X</label>
+              <input type="range" id="hipsXSlider" min="-0.40" max="0.40" step="0.005" value="0" />
+              <span class="num" id="hipsXVal">0.00</span>
+            </div>
+            <div class="slider-row">
+              <label for="hipsZSlider">Lean Z</label>
+              <input type="range" id="hipsZSlider" min="-0.40" max="0.40" step="0.005" value="0" />
+              <span class="num" id="hipsZVal">0.00</span>
+            </div>
+          </div>
+
+          <div class="limb-cards" id="limbCards"></div>
+        </section>
+
+        <!-- Section 2: Animator Tools -->
+        <section class="panel-card">
+          <div class="panel-head">
+            <h2>Animator Tools</h2>
+            <button id="mirrorClipBtn" class="btn-mini btn-accent" title="Mirror Left and Right limbs across clip">Mirror L↔R</button>
+          </div>
+
+          <div class="tween-box">
+            <div class="tween-head">
+              <span class="tween-title">Tween Machine</span>
+              <span class="tween-badge" id="tweenReadout">0.50 · Breakdown</span>
+            </div>
+            <input type="range" id="tweenSlider" min="-0.25" max="1.25" step="0.01" value="0.50" />
+            <div class="tween-scale">
+              <span>-0.25 Anticipate</span>
+              <span>0.50 Breakdown</span>
+              <span>1.25 Overshoot</span>
+            </div>
+            <button id="applyTweenBtn" class="btn-primary-full">Apply Tween Key at Current Frame</button>
+          </div>
+
+          <div class="overlay-grid">
+            <label class="toggle-chip">
+              <input type="checkbox" id="toggleBones" checked />
+              <span>Skeleton <kbd>B</kbd></span>
+            </label>
+            <label class="toggle-chip">
+              <input type="checkbox" id="toggleGhosts" />
+              <span>Onion Ghosts <kbd>G</kbd></span>
+            </label>
+            <label class="toggle-chip">
+              <input type="checkbox" id="toggleTrail" checked />
+              <span>Motion Trail <kbd>T</kbd></span>
+            </label>
+            <label class="toggle-chip">
+              <input type="checkbox" id="togglePoseGrid" />
+              <span>Blue Pose Grid <kbd>R</kbd></span>
+            </label>
+            <label class="toggle-chip toggle-chip-wide">
+              <input type="checkbox" id="toggleKatana" checked />
+              <span>Katana Prop &amp; Blade Trail</span>
+            </label>
+          </div>
+        </section>
+
+        <!-- Section 3: Auto-Rig & Foot-Slide Audit Card -->
+        <section class="panel-card">
+          <div class="panel-head">
+            <h2>Auto-Rig &amp; Foot-Slide Audit</h2>
+            <span class="audit-pill pass" id="auditPassBadge">PASS</span>
+          </div>
+
+          <div class="audit-grid">
+            <div class="audit-stat">
+              <span class="stat-label">Rig Mapping</span>
+              <span class="stat-val" id="rigSlotSummary">19 bones · Mixamo/Rigify/UE/VRM</span>
+            </div>
+            <div class="audit-stat">
+              <span class="stat-label">Max Foot Slide</span>
+              <span class="stat-val mono-cyan" id="auditMaxSlide">0.00 mm</span>
+            </div>
+            <div class="audit-stat">
+              <span class="stat-label">Mean Slide / Pinned</span>
+              <span class="stat-val" id="auditMeanSlide">0.00 mm · 0 frames</span>
+            </div>
+            <div class="audit-stat">
+              <span class="stat-label">Katana Hold Bone</span>
+              <span class="stat-val mono-purple" id="katanaHoldReadout">rightHand</span>
+            </div>
+          </div>
+
+          <div class="slot-pills" id="rigSlotPills"></div>
+        </section>
+      </aside>
+    </div>
+
+    <!-- Bottom Interactive Timeline Dock -->
+    <footer class="timeline-dock">
+      <div class="transport-bar">
+        <div class="transport-left">
+          <button id="prevFrameBtn" class="t-btn" title="Previous Frame (←)">
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor"><path d="M4 3h1.6v10H4V3zm8.5 0L6.2 8l6.3 5V3z"/></svg>
+          </button>
+          <button id="playPauseBtn" class="t-btn t-btn-play" title="Play / Pause (Space)">
+            <svg id="playIcon" viewBox="0 0 16 16" width="15" height="15" fill="currentColor"><path d="M4.2 2.8L13 8l-8.8 5.2V2.8z"/></svg>
+            <svg id="pauseIcon" class="hidden" viewBox="0 0 16 16" width="15" height="15" fill="currentColor"><path d="M3.5 2.8h3.2v10.4H3.5V2.8zm5.8 0h3.2v10.4H9.3V2.8z"/></svg>
+          </button>
+          <button id="nextFrameBtn" class="t-btn" title="Next Frame (→)">
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor"><path d="M10.4 3H12v10h-1.6V3zM3.5 3l6.3 5-6.3 5V3z"/></svg>
+          </button>
+
+          <button id="loopBtn" class="t-btn t-btn-toggle active" title="Toggle Loop">Loop</button>
+
+          <div class="speed-group" id="speedGroup" role="group" aria-label="Playback Speed">
+            <button class="speed-btn" data-speed="0.25">0.25x</button>
+            <button class="speed-btn" data-speed="0.5">0.5x</button>
+            <button class="speed-btn active" data-speed="1">1x</button>
+          </div>
+        </div>
+
+        <div class="transport-center">
+          <span class="frame-readout" id="frameReadout">F 00 / 40</span>
+          <span class="fps-meta" id="clipMetaReadout">30 fps · 1.33s</span>
+        </div>
+
+        <div class="transport-right">
+          <span class="legend-tag"><i class="swatch key"></i>Key</span>
+          <span class="legend-tag"><i class="swatch lfoot"></i>L Foot</span>
+          <span class="legend-tag"><i class="swatch rfoot"></i>R Foot</span>
+          <span class="legend-tag"><i class="swatch lhand"></i>L Hand</span>
+          <span class="legend-tag"><i class="swatch rhand"></i>R Hand</span>
+          <span class="legend-tag"><i class="swatch katana"></i>Katana</span>
+        </div>
+      </div>
+
+      <div class="timeline-canvas-wrap" id="timelineWrap">
+        <canvas id="timelineCanvas"></canvas>
+      </div>
+    </footer>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
