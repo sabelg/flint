@@ -37,7 +37,7 @@ def _assert_cmd_ok(cmd: String, json_out: String) raises:
 
 def test_cad_v6_cli_all_subcommands() raises:
     var cmds = cad_v6_supported_commands()
-    assert_equal(len(cmds), 43)
+    assert_equal(len(cmds), 44)
 
     # 1. info (all 14 v6 CAD modules)
     var info_json = run_cad_v6_command("info")
@@ -510,7 +510,23 @@ def test_cad_v6_cli_all_subcommands() raises:
     _assert_cmd_ok("mitsuba-diff polarized", mi_pol_json)
     assert_true('"brewster_dop":1.00000' in mi_pol_json)
 
-    # 44. Unknown command fails cleanly
+    # 44. appleseed-vfx (Appleseed-parity LightTree, Kulla-Conty GGX/Hair, Burley/RW BSSRDF, Adaptive/Cryptomatte & MultiLens)
+    var as_all_json = run_cad_v6_command("appleseed-vfx")
+    _assert_cmd_ok("appleseed-vfx", as_all_json)
+    assert_true('"mode": "all"' in as_all_json)
+    assert_true('"cats_eye_vignetting_ok":true' in as_all_json)
+    assert_true('"cryptomatte_ids_distinct":true' in as_all_json)
+    assert_true(not ('"all_ok":false' in as_all_json))
+
+    var as_lt_json = run_cad_v6_command("appleseed-vfx", "lighttree")
+    _assert_cmd_ok("appleseed-vfx lighttree", as_lt_json)
+    assert_true('"num_lights":512' in as_lt_json)
+
+    var as_lens_json = run_cad_v6_command("appleseed-vfx", "lens")
+    _assert_cmd_ok("appleseed-vfx lens", as_lens_json)
+    assert_true('"cats_eye_vignetting_ok":true' in as_lens_json)
+
+    # 45. Unknown command fails cleanly
     var bad_json = run_cad_v6_command("nonexistent-subcmd")
     assert_true('"ok": false' in bad_json)
     assert_true('"errors": 1' in bad_json)

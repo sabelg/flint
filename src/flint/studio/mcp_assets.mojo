@@ -73,6 +73,14 @@ from flint.render.mitsuba_diff import (
     run_mitsuba_spectral_volprim_suite,
     run_polarized_mueller_suite,
 )
+from flint.render.appleseed_vfx import (
+    run_adaptive_tile_and_cryptomatte_demo,
+    run_appleseed_bssrdf_suite,
+    run_appleseed_full_suite,
+    run_appleseed_ggx_hair_suite,
+    run_appleseed_lighttree_suite,
+    run_multilens_optics_suite,
+)
 from flint.assets.city_gis import (
     CityDataset,
     build_yokohama_bay_demo_city,
@@ -2333,6 +2341,38 @@ def dispatch_mcp_assets_tool(
             var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
             return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"spectral","report":' + rep + "}")
         var rep = run_mitsuba_full_suite(safe_out)
+        var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
+        return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"all","report":' + rep + "}")
+    if tool_name == "render.appleseed_vfx":
+        var mode = _first_str_arg(doc, args_node, "mode", "all")
+        var raw_out = _first_str_arg(doc, args_node, "out_dir", "")
+        var safe_out = String("")
+        if raw_out.byte_length() > 0:
+            try:
+                safe_out = sanitize_output_path(workspace_root, raw_out)
+            except e:
+                return (True, True, '{"ok":false,"error":' + json_quote("sandbox rejected out_dir: " + String(e)) + "}")
+        if mode == "lighttree":
+            var rep = run_appleseed_lighttree_suite()
+            var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
+            return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"lighttree","report":' + rep + "}")
+        if mode == "ggx" or mode == "hair":
+            var rep = run_appleseed_ggx_hair_suite()
+            var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
+            return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"ggx","report":' + rep + "}")
+        if mode == "bssrdf":
+            var rep = run_appleseed_bssrdf_suite()
+            var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
+            return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"bssrdf","report":' + rep + "}")
+        if mode == "adaptive" or mode == "cryptomatte":
+            var rep = run_adaptive_tile_and_cryptomatte_demo(safe_out)
+            var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
+            return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"adaptive","report":' + rep + "}")
+        if mode == "lens":
+            var rep = run_multilens_optics_suite()
+            var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
+            return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"lens","report":' + rep + "}")
+        var rep = run_appleseed_full_suite(safe_out)
         var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
         return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"all","report":' + rep + "}")
     return (False, False, "")

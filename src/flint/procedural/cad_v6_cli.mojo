@@ -213,6 +213,14 @@ from flint.render.mitsuba_diff import (
     run_mitsuba_spectral_volprim_suite,
     run_polarized_mueller_suite,
 )
+from flint.render.appleseed_vfx import (
+    run_adaptive_tile_and_cryptomatte_demo,
+    run_appleseed_bssrdf_suite,
+    run_appleseed_full_suite,
+    run_appleseed_ggx_hair_suite,
+    run_appleseed_lighttree_suite,
+    run_multilens_optics_suite,
+)
 from flint.procedural.cad_dsl_gpu import lint_part, preset_steel_flange
 from flint.procedural.cad_nurbs_gpu import (
     ROLLING_BALL_OUT_STRIDE,
@@ -3672,8 +3680,115 @@ def _cmd_mitsuba_diff(extra_arg: String = "") -> String:
     )
 
 
+def _cmd_appleseed_vfx(extra_arg: String = "") -> String:
+    """Run clean-room MIT Pure-Mojo Appleseed LightTree, Kulla-Conty GGX/Hair, BSSRDF, Adaptive/Cryptomatte & MultiLens suites."""
+    var mode = String("all")
+    var out_dir = String("")
+
+    var toks = _split_ws_tokens(extra_arg)
+    var ti = 0
+    while ti < len(toks):
+        var tok = toks[ti]
+        if tok == "--dir" and ti + 1 < len(toks):
+            out_dir = toks[ti + 1]
+            ti += 2
+        else:
+            mode = tok
+            ti += 1
+
+    if mode == "lighttree":
+        var rep = run_appleseed_lighttree_suite()
+        var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
+        var errs = 0 if ok else 1
+        return (
+            '{"command": "appleseed-vfx", "mode": "lighttree", "report": '
+            + rep
+            + ', "errors": '
+            + String(errs)
+            + ', "ok": '
+            + _json_bool(ok)
+            + "}"
+        )
+
+    if mode == "ggx" or mode == "hair":
+        var rep = run_appleseed_ggx_hair_suite()
+        var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
+        var errs = 0 if ok else 1
+        return (
+            '{"command": "appleseed-vfx", "mode": "ggx", "report": '
+            + rep
+            + ', "errors": '
+            + String(errs)
+            + ', "ok": '
+            + _json_bool(ok)
+            + "}"
+        )
+
+    if mode == "bssrdf":
+        var rep = run_appleseed_bssrdf_suite()
+        var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
+        var errs = 0 if ok else 1
+        return (
+            '{"command": "appleseed-vfx", "mode": "bssrdf", "report": '
+            + rep
+            + ', "errors": '
+            + String(errs)
+            + ', "ok": '
+            + _json_bool(ok)
+            + "}"
+        )
+
+    if mode == "adaptive" or mode == "cryptomatte":
+        var rep = run_adaptive_tile_and_cryptomatte_demo(out_dir)
+        var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
+        var errs = 0 if ok else 1
+        return (
+            '{"command": "appleseed-vfx", "mode": "adaptive", "report": '
+            + rep
+            + ', "errors": '
+            + String(errs)
+            + ', "ok": '
+            + _json_bool(ok)
+            + "}"
+        )
+
+    if mode == "lens":
+        var rep = run_multilens_optics_suite()
+        var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
+        var errs = 0 if ok else 1
+        return (
+            '{"command": "appleseed-vfx", "mode": "lens", "report": '
+            + rep
+            + ', "errors": '
+            + String(errs)
+            + ', "ok": '
+            + _json_bool(ok)
+            + "}"
+        )
+
+    if mode == "all":
+        var rep = run_appleseed_full_suite(out_dir)
+        var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
+        var errs = 0 if ok else 1
+        return (
+            '{"command": "appleseed-vfx", "mode": "all", "report": '
+            + rep
+            + ', "errors": '
+            + String(errs)
+            + ', "ok": '
+            + _json_bool(ok)
+            + "}"
+        )
+
+    return (
+        '{"command": "appleseed-vfx", "mode": '
+        + json_quote(mode)
+        + ', "error": "unknown_mode", "errors": 1, "ok": false}'
+    )
+
+
 def cad_v6_supported_commands() -> List[String]:
-    """Return the canonical list of 43 supported Flint v6 CAD CLI subcommands."""
+    """Return the canonical list of 44 supported Flint v6 CAD CLI subcommands."""
     var cmds = List[String]()
     cmds.append("info")
     cmds.append("gcs-demo")
@@ -3718,6 +3833,7 @@ def cad_v6_supported_commands() -> List[String]:
     cmds.append("vibe-qa")
     cmds.append("luxcore-pt")
     cmds.append("mitsuba-diff")
+    cmds.append("appleseed-vfx")
     return cmds^
 
 
@@ -3809,6 +3925,8 @@ def run_cad_v6_command(cmd: String, extra_arg: String = "") raises -> String:
         return _cmd_luxcore_pt(extra_arg)
     if cmd == "mitsuba-diff":
         return _cmd_mitsuba_diff(extra_arg)
+    if cmd == "appleseed-vfx":
+        return _cmd_appleseed_vfx(extra_arg)
     return (
         '{"command": '
         + json_quote(cmd)
@@ -3823,7 +3941,7 @@ def run_cad_v6_cli(args: List[String]) raises -> Int:
     if len(args) > 1:
         cmd = args[1]
     if len(args) > 2:
-        if cmd == "mojo-wgsl" or cmd == "threert-hybrid" or cmd == "cad-agent" or cmd == "neko-anim" or cmd == "uspace-stream" or cmd == "vibe-qa" or cmd == "luxcore-pt" or cmd == "mitsuba-diff":
+        if cmd == "mojo-wgsl" or cmd == "threert-hybrid" or cmd == "cad-agent" or cmd == "neko-anim" or cmd == "uspace-stream" or cmd == "vibe-qa" or cmd == "luxcore-pt" or cmd == "mitsuba-diff" or cmd == "appleseed-vfx":
             var joined = args[2]
             for ai in range(3, len(args)):
                 joined += " " + args[ai]

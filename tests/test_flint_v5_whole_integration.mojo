@@ -46,7 +46,8 @@ def test_studio_mcp_v2_whole_engine_tools() raises:
     assert_true('"mesh.vibe_qa"' in r_list)
     assert_true('"render.luxcore_transport"' in r_list)
     assert_true('"render.mitsuba_diff"' in r_list)
-    print("[PASS] Studio MCP v2 tools/list exposes all 8 integrated tools")
+    assert_true('"render.appleseed_vfx"' in r_list)
+    print("[PASS] Studio MCP v2 tools/list exposes all 9 integrated tools")
 
     var r_neko = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"anim.neko_animator","arguments":{"mode":"presets"}}}',
@@ -127,6 +128,16 @@ def test_studio_mcp_v2_whole_engine_tools() raises:
     assert_true('"isError":false' in r_mi)
     assert_true("brewster_dop" in r_mi and "qwp_circular_abs_V" in r_mi)
     print("[PASS] Studio MCP v2 render.mitsuba_diff (Stokes/Mueller Polarized Transport)")
+
+    var r_as = mcp.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"render.appleseed_vfx","arguments":{"mode":"lighttree"}}}',
+        studio,
+        assets,
+        pool,
+    )
+    assert_true('"isError":false' in r_as)
+    assert_true("variance_reduction_x" in r_as and "512" in r_as)
+    print("[PASS] Studio MCP v2 render.appleseed_vfx (Conty-Kulla 512-Light LightTree)")
 
 
 def main() raises:

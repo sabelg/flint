@@ -1174,13 +1174,14 @@ COMMAND_REGISTRY: Tuple[Dict[str, str], ...] = (
     {"name": "vfx", "handler": "native", "category": "Creative & Procedural Tools", "usage": "vfx <presets|export|validate|recombine|eval|bench>", "summary": "Executable .flvfx Effect Trees & VFX-Bench QA"},
     {"name": "studies", "handler": "native", "category": "Creative & Procedural Tools", "usage": "studies <list|bake|qa|wind-check|export-glsl>", "summary": "Microstructure PBR, SDF sculpt QA & wind Jacobian"},
     {"name": "visualize", "handler": "native", "category": "Creative & Procedural Tools", "usage": "visualize <presets|route|qa|export-html>", "summary": "3D CAD cutaways, QA gate & offline HTML5 explainers"},
-    {"name": "cad", "handler": "native", "category": "Creative & Procedural Tools", "usage": "cad <presets|measure|validate|boolean|export-step|v6|mcp>", "summary": "Exact B-Rep solids, 43-op v6 CAD/GPU/Anim/QA/Transport CLI, MCP server & STEP export"},
+    {"name": "cad", "handler": "native", "category": "Creative & Procedural Tools", "usage": "cad <presets|measure|validate|boolean|export-step|v6|mcp>", "summary": "Exact B-Rep solids, 44-op v6 CAD/GPU/Anim/QA/Transport/VFX CLI, MCP server & STEP export"},
     {"name": "cad-agent", "handler": "native", "category": "Creative & Procedural Tools", "usage": "cad-agent <demo|fit-test|e1-e4|tools|all>", "summary": "CADIO-parity co-edit CAD agent, allow_paths sandbox, fit tests & E1-E4 suite"},
     {"name": "anim", "handler": "native", "category": "Creative & Procedural Tools", "usage": "anim <demo|presets|agent|all>", "summary": "Neko-Animator 6-ecosystem auto-rig, 2-bone IK, timeline pins, GLB & MCP"},
     {"name": "uspace", "handler": "native", "category": "Creative & Procedural Tools", "usage": "uspace <demo|streamlink|qa|all> [--dir DIR]", "summary": "Uspace-parity StreamLink memory, causal voxel fusion, 3-state spatial QA & PLY/GLB/TUM"},
     {"name": "vibe", "handler": "native", "category": "Creative & Procedural Tools", "usage": "vibe <quad|rear|pose|studio|all> [--dir DIR]", "summary": "OpenVibeModel-parity tri-state quad-mesh QA, rear-profile, pose rigidity & NDC camera lock"},
     {"name": "luxcore", "handler": "native", "category": "Creative & Procedural Tools", "usage": "luxcore <spectral|bidir|volumes|pipeline|all> [--dir DIR]", "summary": "LuxCore-parity spectral dispersion, thin-film, PSSMLT, BIDIRVM/PhotonGI, Woodcock volumes & Light Groups"},
     {"name": "mitsuba", "handler": "native", "category": "Creative & Procedural Tools", "usage": "mitsuba <prb|projective|largesteps|polarized|spectral|all> [--dir DIR]", "summary": "Mitsuba 3-parity PRB, Projective silhouettes, LargeSteps, Mueller polarized & Jakob-Hanika upsampling"},
+    {"name": "appleseed", "handler": "native", "category": "Creative & Procedural Tools", "usage": "appleseed <lighttree|ggx|bssrdf|adaptive|lens|all> [--dir DIR]", "summary": "Appleseed-parity LightTree, Kulla-Conty GGX/Hair, Burley/RW BSSRDF, Adaptive/Cryptomatte & Double-Gauss lens"},
     {"name": "threert", "handler": "native", "category": "Creative & Procedural Tools", "usage": "threert [scene|all] [--merged] [--verify-vulkan]", "summary": "ThreeRT flat Scene-Packet Bridge, CIELAB dE76 & Hybrid RT vs Raster Vulkan bench"},
     {"name": "wgsl", "handler": "native", "category": "Creative & Procedural Tools", "usage": "wgsl [preset|--opt N|--check-spirv|--verify-vulkan]", "summary": "Pure-Mojo 1.3 -> WebGPU WGSL + full-body SPIR-V 1.5 compiler & GB10 verifier"},
     {"name": "web", "handler": "native", "category": "Creative & Procedural Tools", "usage": "web <build|dev|run|new|check|deploy> <project> [options]", "summary": "Scaffold, check, JIT-run, build (WASM+WGSL+SPIR-V) & deploy Pure-Mojo web apps"},
@@ -5750,6 +5751,7 @@ _CAD_V6_ACTIONS: Tuple[str, ...] = (
     "vibe-qa",
     "luxcore-pt",
     "mitsuba-diff",
+    "appleseed-vfx",
 )
 
 _CAD_V6_DEP_SOURCES: Tuple[Path, ...] = (
@@ -5776,6 +5778,7 @@ _CAD_V6_DEP_SOURCES: Tuple[Path, ...] = (
     ROOT / "src" / "flint" / "procedural" / "vibe_model_qa.mojo",
     ROOT / "src" / "flint" / "render" / "luxcore_transport.mojo",
     ROOT / "src" / "flint" / "render" / "mitsuba_diff.mojo",
+    ROOT / "src" / "flint" / "render" / "appleseed_vfx.mojo",
 )
 
 
@@ -5783,7 +5786,7 @@ def _run_cad_v6_tool(v6_argv: Sequence[str], *, name: str = "cad v6", descriptio
     return _run_mojo_tool(
         list(v6_argv),
         name=name,
-        description=description or "Flint v6 Native 43-op Pure-Mojo CAD, Rendering, Shader, Animation, QA, LuxCore & Mitsuba CLI.",
+        description=description or "Flint v6 Native 44-op Pure-Mojo CAD, Rendering, Shader, Animation, QA, LuxCore, Mitsuba & Appleseed CLI.",
         actions=_CAD_V6_ACTIONS,
         tool_src_name="cad_v6_tool.mojo",
         bin_name="flint-cad-v6",
@@ -5878,6 +5881,14 @@ def _cmd_mitsuba(argv: Sequence[str]) -> int:
         print("Usage: flint mitsuba [prb|projective|largesteps|polarized|spectral|all] [--dir DIR]")
         return 0
     return _run_cad_v6_tool(["mitsuba-diff", *list(argv)], name="mitsuba")
+
+
+def _cmd_appleseed(argv: Sequence[str]) -> int:
+    """Appleseed-parity Pure-Mojo LightTree, Kulla-Conty GGX/Hair, BSSRDF, Adaptive/Cryptomatte & MultiLens CLI."""
+    if argv and argv[0] in ("-h", "--help", "help"):
+        print("Usage: flint appleseed [lighttree|ggx|bssrdf|adaptive|lens|all] [--dir DIR]")
+        return 0
+    return _run_cad_v6_tool(["appleseed-vfx", *list(argv)], name="appleseed")
 
 
 def _cmd_scan(argv: Sequence[str]) -> int:
@@ -8474,6 +8485,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _cmd_luxcore(rest)
         if sub == "mitsuba":
             return _cmd_mitsuba(rest)
+        if sub == "appleseed":
+            return _cmd_appleseed(rest)
         if sub == "scan":
             return _cmd_scan(rest)
         if sub == "arch":

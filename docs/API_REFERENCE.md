@@ -7,13 +7,13 @@
 | Metric | Count |
 | --- | ---: |
 | Subpackages (`src/flint/*`) | 34 |
-| Mojo Modules (`.mojo`) | 967 |
-| Documented Modules | 965 / 967 (99.8%) |
-| Public `struct` Types | 3084 |
+| Mojo Modules (`.mojo`) | 968 |
+| Documented Modules | 966 / 968 (99.8%) |
+| Public `struct` Types | 3088 |
 | Public `trait` Interfaces | 28 |
-| Public Top-Level `def` Functions | 6644 |
-| Public Struct/Trait Methods | 12656 |
-| Public `comptime` Constants | 9628 |
+| Public Top-Level `def` Functions | 6661 |
+| Public Struct/Trait Methods | 12660 |
+| Public `comptime` Constants | 9630 |
 
 ## Subpackage Index
 
@@ -41,7 +41,7 @@
 | [`flint.platform`](#package-flintplatform) | 27 | 100.0% | 126 | 2 | 457 | 1424 | Radeon shader assembler and compute command builder. |
 | [`flint.prisma`](#package-flintprisma) | 23 | 100.0% | 31 | 0 | 157 | 18 | Bounded triangle BVH with pre-order skip indices shared by CPU and MAX. |
 | [`flint.procedural`](#package-flintprocedural) | 97 | 100.0% | 431 | 1 | 750 | 538 | Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.proced... |
-| [`flint.render`](#package-flintrender) | 157 | 100.0% | 412 | 3 | 1448 | 1950 | Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`). |
+| [`flint.render`](#package-flintrender) | 158 | 100.0% | 416 | 3 | 1465 | 1952 | Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`). |
 | [`flint.scene`](#package-flintscene) | 5 | 100.0% | 35 | 1 | 18 | 21 | `flint.scene` — Flint v5 Transform Hierarchy, Nested Prefabs & `.flscn`/`.flscnb` Scene Graph. |
 | [`flint.sketch`](#package-flintsketch) | 38 | 100.0% | 43 | 1 | 153 | 63 | `flint.sketch` — High-Level Creative 3D Scene & Sketch API (`Stage3D`, `StageMaterial`, `scatter`, `mat_*`). |
 | [`flint.studio`](#package-flintstudio) | 95 | 98.9% | 238 | 2 | 553 | 740 | Flint v5 Visual Editor (`Flint Studio`): $O(1)$ Async 40-Bit VisBuffer Picking, Analytical 3D Gizmos, |
@@ -3444,7 +3444,7 @@ Cached Deterministic Non-Destructive World-Recipe PCG DAG (`flint.procedural.wor
 
 Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`).
 
-**Stats:** 157 modules (100.0% documented), 412 structs, 3 traits, 1448 functions, 1950 comptimes.
+**Stats:** 158 modules (100.0% documented), 416 structs, 3 traits, 1465 functions, 1952 comptimes.
 
 ### `flint.render.aaa_2dgs` ([`src/flint/render/aaa_2dgs.mojo`](../src/flint/render/aaa_2dgs.mojo))
 Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`).
@@ -3667,6 +3667,12 @@ Toroidal Rain-Puddle Ripples & Interactive Snow Weather Surface Clipmap (`flint.
 - **Structs (1):** `WeatherSurfaceConfig`
 - **Functions (3):** `weather_surface_history_words`, `weather_surface_sim_shader`, `weather_surface_apply_shader`
 - **Comptimes (2):** `WEATHER_CLIPMAP_DEFAULT_DIM`, `AAA_GLOBALS_WEATHER_SURFACE_WORD`
+
+### `flint.render.appleseed_vfx` ([`src/flint/render/appleseed_vfx.mojo`](../src/flint/render/appleseed_vfx.mojo))
+Pure-Mojo 1.3 Appleseed-Parity Production VFX Rendering Kit (`flint.render.appleseed_vfx`).
+- **Structs (4):** `AsRng` (1m), `VfxPointLight`, `LightTree` (3m), `LensSurface`
+- **Functions (17):** `run_lighttree_many_light_bench`, `ggx_directional_albedo_ss`, `kulla_conty_multiscatter_furnace`, `eval_chiang_hair_lobes`, `burley_diffusion_profile`, `verify_burley_bssrdf_normalization`, `run_random_walk_bssrdf_slab`, `murmurhash3_32`, `cryptomatte_hash_to_safe_u32`, `run_adaptive_tile_and_cryptomatte_demo`, `build_double_gauss_50mm_lens`, `trace_multilens_ray`, `run_multilens_optics_suite`, `run_appleseed_lighttree_suite`, `run_appleseed_ggx_hair_suite`, `run_appleseed_bssrdf_suite`, `run_appleseed_full_suite`
+- **Comptimes (2):** `AS_PI`, `AS_INV_PI`
 
 ### `flint.render.camera_basis` ([`src/flint/render/camera_basis.mojo`](../src/flint/render/camera_basis.mojo))
 The view basis a camera builds from its forward direction.
