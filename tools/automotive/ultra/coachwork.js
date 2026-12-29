@@ -339,12 +339,20 @@ function padded(d, r, n, bulge) {
 // cannot leave a large persistent ground shadow on an opened panel.
 export function occlusion(root) {
   const size = 192,
-    step = 32,
+    bounds = new T.Box3().setFromObject(root, true),
+    extent = bounds.getSize(new V()),
+    center = bounds.getCenter(new V()),
+    step = Math.min(
+      32,
+      (size - 16) / Math.max(0.01, extent.x, extent.y, extent.z),
+    ),
     voxels = new Uint8Array(size ** 3),
     meshes = [];
   const key = (x, y, z) =>
-    Math.floor(x * step + 96) +
-    size * (Math.floor(y * step + 10) + size * Math.floor(z * step + 96));
+    Math.floor((x - center.x) * step + 96) +
+    size *
+      (Math.floor((y - center.y) * step + 96) +
+        size * Math.floor((z - center.z) * step + 96));
   root.updateMatrixWorld(true);
   root.traverse((o) => {
     if (!o.isMesh || o.material.transparent || o.material.map) return;
@@ -442,6 +450,8 @@ export function taper(root, ends) {
       if (!dx || !dz) continue;
       const f = gain * dx * dx,
         normal = new V().fromBufferAttribute(n, i);
+      if (!Number.isFinite(f) || f >= 1)
+        throw Error("Corner taper would fold the surface");
       p.setZ(i, p.getZ(i) - sign * dz * f);
       normal.z /= 1 - f;
       normal.x += normal.z * 2 * gain * dx * dz * sign * Math.sign(x);
