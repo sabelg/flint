@@ -248,6 +248,7 @@ from flint.procedural.sections_sdf import (
     run_sections_full_suite,
     run_sections_object_suite,
 )
+from flint.procedural.joe_higan_bust import run_joe_higan_suite
 from flint.procedural.cad_dsl_gpu import lint_part, preset_steel_flange
 from flint.procedural.cad_nurbs_gpu import (
     ROLLING_BALL_OUT_STRIDE,
@@ -4158,8 +4159,49 @@ def _cmd_sections_sdf(extra_arg: String = "") -> String:
     )
 
 
+def _cmd_joe_higan(extra_arg: String = "") -> String:
+    """Run Pure-Mojo Joe Higan 7-part stylized 3D bust builder, QA & .glb/.obj/.ppm exporter."""
+    var mode = String("all")
+    var out_dir = String("")
+    var trimmed = extra_arg.strip()
+    if trimmed.byte_length() > 0:
+        var toks = trimmed.split(" ")
+        var ti = 0
+        while ti < len(toks):
+            var tk = String(toks[ti].strip())
+            if tk == "--dir" and ti + 1 < len(toks):
+                out_dir = String(toks[ti + 1].strip())
+                ti += 2
+                continue
+            if tk.byte_length() > 0 and not tk.startswith("--"):
+                mode = tk
+            ti += 1
+
+    if mode == "bust" or mode == "export" or mode == "qa" or mode == "all":
+        var rep = run_joe_higan_suite(out_dir)
+        var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
+        var errs = 0 if ok else 1
+        return (
+            '{"command": "joe-higan", "mode": '
+            + json_quote(mode)
+            + ', "report": '
+            + rep
+            + ', "errors": '
+            + String(errs)
+            + ', "ok": '
+            + _json_bool(ok)
+            + "}"
+        )
+
+    return (
+        '{"command": "joe-higan", "mode": '
+        + json_quote(mode)
+        + ', "error": "unknown_mode", "errors": 1, "ok": false}'
+    )
+
+
 def cad_v6_supported_commands() -> List[String]:
-    """Return the canonical list of 48 supported Flint v6 CAD CLI subcommands."""
+    """Return the canonical list of 49 supported Flint v6 CAD CLI subcommands."""
     var cmds = List[String]()
     cmds.append("info")
     cmds.append("gcs-demo")
@@ -4209,6 +4251,7 @@ def cad_v6_supported_commands() -> List[String]:
     cmds.append("depth-pro2")
     cmds.append("open3d-geom")
     cmds.append("sections-sdf")
+    cmds.append("joe-higan")
     return cmds^
 
 
@@ -4310,6 +4353,8 @@ def run_cad_v6_command(cmd: String, extra_arg: String = "") raises -> String:
         return _cmd_open3d_geom(extra_arg)
     if cmd == "sections-sdf":
         return _cmd_sections_sdf(extra_arg)
+    if cmd == "joe-higan":
+        return _cmd_joe_higan(extra_arg)
     return (
         '{"command": '
         + json_quote(cmd)
@@ -4324,7 +4369,7 @@ def run_cad_v6_cli(args: List[String]) raises -> Int:
     if len(args) > 1:
         cmd = args[1]
     if len(args) > 2:
-        if cmd == "mojo-wgsl" or cmd == "threert-hybrid" or cmd == "cad-agent" or cmd == "neko-anim" or cmd == "uspace-stream" or cmd == "vibe-qa" or cmd == "luxcore-pt" or cmd == "mitsuba-diff" or cmd == "appleseed-vfx" or cmd == "ospray-scivis" or cmd == "depth-pro2" or cmd == "open3d-geom" or cmd == "sections-sdf":
+        if cmd == "mojo-wgsl" or cmd == "threert-hybrid" or cmd == "cad-agent" or cmd == "neko-anim" or cmd == "uspace-stream" or cmd == "vibe-qa" or cmd == "luxcore-pt" or cmd == "mitsuba-diff" or cmd == "appleseed-vfx" or cmd == "ospray-scivis" or cmd == "depth-pro2" or cmd == "open3d-geom" or cmd == "sections-sdf" or cmd == "joe-higan":
             var joined = args[2]
             for ai in range(3, len(args)):
                 joined += " " + args[ai]

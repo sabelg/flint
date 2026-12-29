@@ -37,7 +37,7 @@ def _assert_cmd_ok(cmd: String, json_out: String) raises:
 
 def test_cad_v6_cli_all_subcommands() raises:
     var cmds = cad_v6_supported_commands()
-    assert_equal(len(cmds), 48)
+    assert_equal(len(cmds), 49)
 
     # 1. info (all 14 v6 CAD modules)
     var info_json = run_cad_v6_command("info")
@@ -592,7 +592,14 @@ def test_cad_v6_cli_all_subcommands() raises:
     _assert_cmd_ok("sections-sdf filter", sc_flt_json)
     assert_true('"polar_count":18' in sc_flt_json)
 
-    # 49. Unknown command fails cleanly
+    # 49. joe-higan (7-part stylized 3D Joe Higan bust, 80 hair blades, QA & GLB/OBJ/PPM)
+    var jh_json = run_cad_v6_command("joe-higan")
+    _assert_cmd_ok("joe-higan", jh_json)
+    assert_true('"part_count":7' in jh_json)
+    assert_true('"hair_spikes":84' in jh_json)
+    assert_true(not ('"all_ok":false' in jh_json))
+
+    # 50. Unknown command fails cleanly
     var bad_json = run_cad_v6_command("nonexistent-subcmd")
     assert_true('"ok": false' in bad_json)
     assert_true('"errors": 1' in bad_json)

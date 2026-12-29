@@ -51,7 +51,8 @@ def test_studio_mcp_v2_whole_engine_tools() raises:
     assert_true('"ml.depth_pro2"' in r_list)
     assert_true('"mesh.open3d_geom"' in r_list)
     assert_true('"cad.sections_sdf"' in r_list)
-    print("[PASS] Studio MCP v2 tools/list exposes all 13 integrated tools")
+    assert_true('"character.joe_higan_bust"' in r_list)
+    print("[PASS] Studio MCP v2 tools/list exposes all 14 integrated tools")
 
     var r_neko = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"anim.neko_animator","arguments":{"mode":"presets"}}}',
@@ -182,6 +183,16 @@ def test_studio_mcp_v2_whole_engine_tools() raises:
     assert_true('"isError":false' in r_sc)
     assert_true("6205_bearing" in r_sc and "keep_uncut_ok" in r_sc)
     print("[PASS] Studio MCP v2 cad.sections_sdf (NSK 6205 Dual-Distance SDF & Metrology)")
+
+    var r_jh = mcp.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"character.joe_higan_bust","arguments":{"mode":"qa"}}}',
+        studio,
+        assets,
+        pool,
+    )
+    assert_true('"isError":false' in r_jh)
+    assert_true("Joe Higan" in r_jh and "rear_hair_coverage" in r_jh)
+    print("[PASS] Studio MCP v2 character.joe_higan_bust (7-part Bust + 80 Hair Blades + GLB)")
 
 
 def main() raises:

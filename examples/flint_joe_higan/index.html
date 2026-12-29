@@ -1,0 +1,274 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Flint Studio — Joe Higan 3D Character Bust (WebGPU)</title>
+  <style>
+    :root {
+      --bg: #0a0d14;
+      --panel: rgba(14, 18, 28, 0.90);
+      --surface: rgba(255, 255, 255, 0.05);
+      --surface-hi: rgba(255, 255, 255, 0.10);
+      --border: rgba(255, 255, 255, 0.10);
+      --accent: #5ea8ff;
+      --accent-soft: rgba(94, 168, 255, 0.20);
+      --text: #eef2fb;
+      --muted: #93a1bc;
+      --ok: #3ad29f;
+      --font: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%; height: 100%; overflow: hidden;
+      background: var(--bg); color: var(--text); font-family: var(--font);
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .app {
+      display: grid;
+      grid-template-columns: 1fr 316px;
+      width: 100%; height: 100%;
+    }
+
+    .stage {
+      position: relative;
+      width: 100%; height: 100%;
+      overflow: hidden;
+    }
+
+    #viewport {
+      width: 100%; height: 100%; display: block;
+      cursor: grab;
+    }
+    #viewport:active { cursor: grabbing; }
+
+    .hud-top {
+      position: absolute; top: 14px; left: 16px; right: 16px;
+      display: flex; align-items: center; justify-content: space-between;
+      pointer-events: none; gap: 10px;
+    }
+
+    .pill {
+      pointer-events: auto;
+      display: inline-flex; align-items: center; gap: 8px;
+      padding: 7px 13px; border-radius: 999px;
+      background: rgba(12, 16, 26, 0.80); backdrop-filter: blur(12px);
+      border: 1px solid var(--border); font-size: 12px; font-weight: 500;
+      color: var(--text); box-shadow: 0 8px 24px rgba(0,0,0,0.28);
+    }
+
+    .dot {
+      width: 8px; height: 8px; border-radius: 50%;
+      background: var(--ok); box-shadow: 0 0 10px var(--ok);
+    }
+
+    .hud-bottom {
+      position: absolute; left: 16px; bottom: 14px;
+      display: flex; align-items: center; gap: 10px; pointer-events: none;
+    }
+
+    .mono { font-family: var(--mono); font-size: 11px; color: var(--muted); }
+
+    #error-banner {
+      display: none; position: absolute; left: 50%; top: 50%;
+      transform: translate(-50%, -50%); max-width: 460px;
+      padding: 16px 20px; border-radius: 12px;
+      background: rgba(35, 14, 18, 0.94); border: 1px solid rgba(255, 107, 122, 0.5);
+      color: #ffd6db; font-size: 13px; line-height: 1.5; z-index: 20;
+    }
+
+    .sidebar {
+      background: var(--panel); border-left: 1px solid var(--border);
+      display: flex; flex-direction: column; overflow-y: auto;
+      padding: 16px; gap: 14px;
+    }
+
+    .brand h1 { font-size: 16px; font-weight: 700; letter-spacing: -0.01em; }
+    .brand p { font-size: 12px; color: var(--muted); margin-top: 3px; }
+
+    .section {
+      border-top: 1px solid var(--border);
+      padding-top: 12px;
+      display: flex; flex-direction: column; gap: 9px;
+    }
+
+    .section-title {
+      font-size: 10.5px; font-weight: 700; letter-spacing: 0.08em;
+      text-transform: uppercase; color: var(--muted);
+    }
+
+    .btn-grid {
+      display: grid; grid-template-columns: 1fr 1fr; gap: 6px;
+    }
+
+    .btn-grid-3 {
+      display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 6px;
+    }
+
+    button {
+      font-family: var(--font); font-size: 12px; font-weight: 500;
+      padding: 7px 9px; border-radius: 7px;
+      background: var(--surface); color: var(--text);
+      border: 1px solid var(--border); cursor: pointer;
+      transition: background 0.14s, border-color 0.14s;
+    }
+
+    button:hover { background: var(--surface-hi); border-color: rgba(255,255,255,0.2); }
+    button.active {
+      background: var(--accent-soft); border-color: rgba(94, 168, 255, 0.72);
+      color: #dcecff;
+    }
+    button.primary {
+      background: linear-gradient(135deg, #3c86ff, #5ea8ff);
+      border-color: transparent; color: #061020; font-weight: 700;
+    }
+    button.primary:hover { filter: brightness(1.08); }
+
+    .slider-row { display: flex; flex-direction: column; gap: 4px; }
+    .slider-head { display: flex; justify-content: space-between; font-size: 11.5px; color: var(--muted); }
+    .slider-head strong { font-family: var(--mono); color: var(--text); font-weight: 500; }
+
+    input[type="range"] {
+      width: 100%; accent-color: var(--accent); cursor: pointer;
+    }
+
+    .toggles { display: flex; flex-wrap: wrap; gap: 10px; font-size: 12px; color: var(--text); }
+    .toggles label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+
+    .parts-list { display: flex; flex-direction: column; gap: 5px; }
+    .part-row {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 5px 8px; border-radius: 6px; background: var(--surface);
+      font-size: 11.5px; cursor: pointer;
+    }
+    .part-left { display: inline-flex; align-items: center; gap: 7px; }
+    .part-tris { font-family: var(--mono); font-size: 10.5px; color: var(--muted); }
+
+    @media (max-width: 860px) {
+      .app { grid-template-columns: 1fr; grid-template-rows: 1fr 280px; }
+      .sidebar { border-left: none; border-top: 1px solid var(--border); }
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <main class="stage">
+      <canvas id="viewport"></canvas>
+
+      <div class="hud-top">
+        <div class="pill">
+          <span class="dot"></span>
+          <span id="status-badge">Initializing WebGPU…</span>
+        </div>
+        <div class="pill">
+          <span id="fps-readout" class="mono">-- FPS</span>
+        </div>
+      </div>
+
+      <div class="hud-bottom">
+        <div class="pill">
+          <span id="mesh-stats" class="mono">Pure-Mojo 1.3 -> GLB 2.0</span>
+        </div>
+      </div>
+
+      <div id="error-banner"></div>
+    </main>
+
+    <aside class="sidebar">
+      <div class="brand">
+        <h1>Joe Higan · 3D Character Bust</h1>
+        <p>Flint Engine v5 · Pure-Mojo GLB + WebGPU NPR/PBR</p>
+      </div>
+
+      <div class="section">
+        <div class="section-title">Shader Mode</div>
+        <div class="btn-grid">
+          <button data-mode="0" class="active">Graphite Sketch</button>
+          <button data-mode="1">Anime Cel</button>
+          <button data-mode="2">Split Sketch↔3D</button>
+          <button data-mode="3">Studio PBR</button>
+        </div>
+        <button data-mode="4">7-Part MatID Inspector</button>
+
+        <div id="split-row" class="slider-row" style="display:none;">
+          <div class="slider-head"><span>Split Wipe</span><strong id="rng-split-val">52%</strong></div>
+          <input id="rng-split" type="range" min="0.05" max="0.95" step="0.01" value="0.52" />
+        </div>
+
+        <div id="finish-row" style="display:none;">
+          <div class="section-title" style="margin-bottom:6px;">PBR Material Finish</div>
+          <div class="btn-grid-3">
+            <button data-finish="0" class="active">Color</button>
+            <button data-finish="1">Clay</button>
+            <button data-finish="2">Bronze</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="section">
+        <div class="section-title">Camera Framing</div>
+        <div class="btn-grid-3">
+          <button data-cam="front" class="active">Sketch Front</button>
+          <button data-cam="hero">3/4 Hero</button>
+          <button data-cam="profile">Profile</button>
+          <button data-cam="left34">Left 3/4</button>
+          <button data-cam="closeup">Eyes Close</button>
+          <button data-cam="back">Back Crown</button>
+        </div>
+      </div>
+
+      <div class="section">
+        <div class="section-title">Pencil Hatch, Lighting & Motion</div>
+        <div class="slider-row">
+          <div class="slider-head"><span>Hatch Density</span><strong id="rng-hatch-val">1.15×</strong></div>
+          <input id="rng-hatch" type="range" min="0.6" max="2.2" step="0.05" value="1.15" />
+        </div>
+        <div class="slider-row">
+          <div class="slider-head"><span>Ink Outline</span><strong id="rng-outline-val">1.05px</strong></div>
+          <input id="rng-outline" type="range" min="0.0" max="2.5" step="0.05" value="1.05" />
+        </div>
+        <div class="slider-row">
+          <div class="slider-head"><span>Paper Grain</span><strong id="rng-grain-val">100%</strong></div>
+          <input id="rng-grain" type="range" min="0.0" max="2.0" step="0.05" value="1.0" />
+        </div>
+        <div class="slider-row">
+          <div class="slider-head"><span>Light Azimuth</span><strong id="rng-azim-val">34°</strong></div>
+          <input id="rng-azim" type="range" min="-180" max="180" step="1" value="34" />
+        </div>
+        <div class="slider-row">
+          <div class="slider-head"><span>Light Elevation</span><strong id="rng-elev-val">36°</strong></div>
+          <input id="rng-elev" type="range" min="-20" max="85" step="1" value="36" />
+        </div>
+        <div class="slider-row">
+          <div class="slider-head"><span>Hair Wind Sway</span><strong id="rng-wind-val">35%</strong></div>
+          <input id="rng-wind" type="range" min="0.0" max="1.5" step="0.05" value="0.35" />
+        </div>
+        <div class="toggles">
+          <label><input id="chk-outlines" type="checkbox" checked /> Outlines</label>
+          <label><input id="chk-turntable" type="checkbox" /> Turntable</label>
+          <label><input id="chk-idle" type="checkbox" checked /> Idle Turn</label>
+        </div>
+      </div>
+
+      <div class="section">
+        <div class="section-title">7 Named Parts (Pure-Mojo GLB)</div>
+        <div id="parts-list" class="parts-list"></div>
+      </div>
+
+      <div class="section">
+        <div class="section-title">Export Assets</div>
+        <div class="btn-grid">
+          <button id="btn-export-glb" class="primary">Download .GLB</button>
+          <button id="btn-export-obj">Download .OBJ</button>
+        </div>
+        <button id="btn-snapshot">Capture PNG Snapshot</button>
+      </div>
+    </aside>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

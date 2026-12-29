@@ -7,13 +7,13 @@
 | Metric | Count |
 | --- | ---: |
 | Subpackages (`src/flint/*`) | 34 |
-| Mojo Modules (`.mojo`) | 972 |
-| Documented Modules | 970 / 972 (99.8%) |
-| Public `struct` Types | 3104 |
+| Mojo Modules (`.mojo`) | 973 |
+| Documented Modules | 971 / 973 (99.8%) |
+| Public `struct` Types | 3107 |
 | Public `trait` Interfaces | 28 |
-| Public Top-Level `def` Functions | 6709 |
-| Public Struct/Trait Methods | 12682 |
-| Public `comptime` Constants | 9645 |
+| Public Top-Level `def` Functions | 6715 |
+| Public Struct/Trait Methods | 12690 |
+| Public `comptime` Constants | 9655 |
 
 ## Subpackage Index
 
@@ -40,7 +40,7 @@
 | [`flint.physics`](#package-flintphysics) | 36 | 100.0% | 167 | 0 | 206 | 282 | 6-DOF Aerospace, Variable-Geometry Mecha Flight & SIMD8 ZEM-APN Missile Swarm (`aero6dof.mojo`, v4). |
 | [`flint.platform`](#package-flintplatform) | 27 | 100.0% | 126 | 2 | 457 | 1424 | Radeon shader assembler and compute command builder. |
 | [`flint.prisma`](#package-flintprisma) | 23 | 100.0% | 31 | 0 | 157 | 18 | Bounded triangle BVH with pre-order skip indices shared by CPU and MAX. |
-| [`flint.procedural`](#package-flintprocedural) | 99 | 100.0% | 437 | 1 | 773 | 544 | Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.proced... |
+| [`flint.procedural`](#package-flintprocedural) | 100 | 100.0% | 440 | 1 | 779 | 554 | Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.proced... |
 | [`flint.render`](#package-flintrender) | 159 | 100.0% | 421 | 3 | 1476 | 1955 | Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`). |
 | [`flint.scene`](#package-flintscene) | 5 | 100.0% | 35 | 1 | 18 | 21 | `flint.scene` — Flint v5 Transform Hierarchy, Nested Prefabs & `.flscn`/`.flscnb` Scene Graph. |
 | [`flint.sketch`](#package-flintsketch) | 38 | 100.0% | 43 | 1 | 153 | 63 | `flint.sketch` — High-Level Creative 3D Scene & Sketch API (`Stage3D`, `StageMaterial`, `scatter`, `mat_*`). |
@@ -2923,7 +2923,7 @@ Pack a single-file WebGPU viewer from the same scene buffer consumed by MAX.
 
 Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.procedural`).
 
-**Stats:** 99 modules (100.0% documented), 437 structs, 1 traits, 773 functions, 544 comptimes.
+**Stats:** 100 modules (100.0% documented), 440 structs, 1 traits, 779 functions, 554 comptimes.
 
 ### `flint.procedural` ([`src/flint/procedural/__init__.mojo`](../src/flint/procedural/__init__.mojo))
 Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.procedural`).
@@ -3160,6 +3160,12 @@ Iso-surface extraction from SDF grids for Flint's geometry kit (`flint.procedura
 - **Structs (2):** `SdfGrid` (4m), `SparseSdfGrid` (5m)
 - **Functions (14):** `sdf_sphere`, `sdf_box`, `sdf_torus`, `grid_from_sphere`, `grid_from_box`, `grid_from_torus`, `sparse_from_dense`, `marching_cubes`, `marching_cubes_sparse`, `marching_cubes_values`, `dual_contouring`, `dual_contouring_sparse`, `voxelize_mesh_to_sparse_sdf`, `voxelize_subd_to_sparse_sdf`
 - **Comptimes (2):** `BRICK`, `BRICK3`
+
+### `flint.procedural.joe_higan_bust` ([`src/flint/procedural/joe_higan_bust.mojo`](../src/flint/procedural/joe_higan_bust.mojo))
+Pure-Mojo 1.3 Joe Higan 3D Character Bust, Spiky Hair, Hoodie Collar, QA & GLB/OBJ/PPM Exporter (`flint.procedural.joe_higan_bust`).
+- **Structs (3):** `JoeHiganPart` (5m), `JoeHiganBustAsset` (2m), `JoeHiganQAReport` (1m)
+- **Functions (6):** `build_joe_higan_bust`, `encode_joe_higan_glb`, `encode_joe_higan_obj`, `render_joe_higan_pencil_ppm`, `verify_and_export_joe_higan`, `run_joe_higan_suite`
+- **Comptimes (10):** `JH_PI`, `JH_TAU`, `JH_PART_HEAD`, `JH_PART_EYES`, `JH_PART_BROWS`, `JH_PART_EARS`, `JH_PART_HAIR`, `JH_PART_NECK`, `JH_PART_HOODIE`, `JH_PART_COUNT`
 
 ### `flint.procedural.label_surface` ([`src/flint/procedural/label_surface.mojo`](../src/flint/procedural/label_surface.mojo))
 Extract the exterior voxel faces of each nonzero uint8 label into its own named GLB node.
