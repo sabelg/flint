@@ -16,7 +16,7 @@ flint figure film  hero.flfig --clip Entrance --out build/film.png --frames 12 #
 flint figure check hero.flfig                                                # report only
 ```
 
-Without the global command, run `python3 tools/flint_cli.py figure ...`. Add `--look anime` for flat tones with ink lines, or `--look clay`. The worked examples are `examples/figure/wren.flfig` (a walk) and `examples/figure/tavi.flfig` (faces, physics, an entrance).
+Without the global command, run `python3 tools/flint_cli.py figure ...`. Add `--look anime` for flat tones with ink lines, or `--look clay`. The worked example is `examples/figure/wren.flfig`.
 
 ## The loop
 

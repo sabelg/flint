@@ -20,10 +20,8 @@ Short hashes point at the commits.
   character is `examples/figure/wren.flfig`; the `flint-figure` skill explains the workflow.
 - **Characters:** recipes can hold expressions, cloth sheets, camera shots and choreography. `spring` rows run
   hair, sashes and ribbons through Flint's spring solver, `aim` keeps ropes and kite lines attached, and
-  `flint figure faces` and `film` show the result. `--look anime` draws flat tones with ink lines. The example
-  is Tavi, a storm kite dancer, in `examples/figure/tavi.flfig`.
-- **Characters:** Vesna, a comet duelist in `examples/figure/vesna.flfig`, struts down a runway that moves at the
-  speed of her feet. The figure viewer reads that speed from `pace` in the page settings.
+  `flint figure faces` and `film` show the result. `--look anime` draws flat tones with ink lines.
+- **Characters:** the figure viewer can play faces and camera shots, and `pace` moves its floor at a walking speed.
 - **Characters:** looping clips with `spring` rows now end exactly where they began, and a `tube` along a chain
   that runs down or forward, such as ankle to toe, follows its last joint fully.
 - **Examples:** `examples/flint_place` turns open map data into a town you can cycle, walk, drive and fly

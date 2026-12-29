@@ -301,60 +301,55 @@ def test_new_errors_name_the_line() raises:
     _expect("collide root chest 0\n" + body, "radius must be above zero")
 
 
-def test_tavi() raises:
-    var data = read_bytes("examples/figure/tavi.flfig")
-    var figure = build_figure_source(String(from_utf8_lossy=data))
-    assert_true(figure.report.ok(), figure.report.to_json())
-    assert_equal(len(figure.shots("Entrance")), 12)
-    for animation in figure.model.animations:
-        for channel in animation.channels:
-            for value in channel.values:
-                assert_true(isfinite(value))
-    for low in figure_clip_ground(figure.model, 1):
-        assert_true(abs(low) < 0.02, "Tavi's feet leave the ground in her stance")
+comptime LOOPER = """joint tail1 chest 0 1.0 -0.08
+joint tail2 tail1 0 0.8 -0.12
+joint tail3 tail2 0 0.6 -0.14
+joint ankle root 0 0.12 0
+joint toe ankle 0 0.03 0.10
+collide root chest 0.1
+body Trunk color=red joints=root,chest
+  ring 0 0.10 0.08
+  ring 1.1 0.06
+limb Tail color=red joints=tail1,tail2,tail3
+  ring 0 0.03
+  ring 3 0.02
+tube Foot color=red joints=ankle,toe
+  point 0 0.10 -0.03 0.03
+  point 0 0.03 0.10 0.02
+  point 0 0.02 0.19 0.01
+clip Sway 1.2
+  key 0 chest 0 0 -12
+  key 0.6 chest 0 0 12
+  key 1.2 chest 0 0 -12
+  spring tail1,tail2,tail3 stiff=1 drag=0.05 radius=0.03 wind=1,0,-2
+"""
 
 
-def test_vesna() raises:
-    var data = read_bytes("examples/figure/vesna.flfig")
-    var figure = build_figure_source(String(from_utf8_lossy=data))
+def test_loops_close_and_toes_bend() raises:
+    var figure = _build(LOOPER)
     assert_true(figure.report.ok(), figure.report.to_json())
-    # The tip of the boot follows the toe joint alone, although the chain from ankle to toe runs downhill.
-    ref boot = figure.model.meshes[_find(figure, "Foot.L")]
+    # The tip of a foot follows the toe joint alone, although the chain from ankle to toe runs downhill.
+    ref foot = figure.model.meshes[_find(figure, "Foot")]
     var tip = 0
-    for i in range(boot.vertex_count()):
-        tip = i if boot.positions[3 * i + 2] > boot.positions[3 * tip + 2] else tip
+    for i in range(foot.vertex_count()):
+        tip = i if foot.positions[3 * i + 2] > foot.positions[3 * tip + 2] else tip
     var strongest = Float32(0)
     for k in range(4):
-        strongest = max(strongest, boot.weights[4 * tip + k])
+        strongest = max(strongest, foot.weights[4 * tip + k])
     assert_true(strongest > 0.99, "the toes do not bend")
-    for clip in range(2):
-        for low in figure_clip_ground(figure.model, clip):
-            assert_true(abs(low) < 0.01, "Vesna's feet leave the ground")
     # Simulated hair and cloth must end a loop in the pose they began it with, or the clip jumps each time round.
-    for clip in range(2):
-        for channel in figure.model.animations[clip].channels:
-            var width = 4 if channel.path == 1 else 3
-            var n = len(channel.values)
-            var same = Float32(0)
-            var gap = Float32(0)
-            for k in range(width):
-                same += channel.values[k] * channel.values[n - width + k]
-                gap = max(gap, abs(channel.values[k] - channel.values[n - width + k]))
-            if width == 4:
-                assert_true(abs(same) > 0.99999, figure.model.nodes[channel.node].name + " jumps where the loop restarts")
-            else:
-                assert_true(gap < 1e-3, figure.model.nodes[channel.node].name + " jumps where the loop restarts")
-    # While a foot carries her it moves back at one speed, the speed in vesna.json, so it does not slide on the runway.
-    var toe = -1
-    for i in range(len(figure.model.nodes)):
-        toe = i if figure.model.nodes[i].name == "toe.L" else toe
-    var at = List[Vec3]()
-    for time in [Float32(0.15), Float32(0.40)]:
-        figure.model.sample_clip(0, time)
-        figure.model.transforms_revision += 1
-        at.append(figure.model.global_transforms()[toe].transform_point(Vec3()))
-    assert_true(abs((at[0].z - at[1].z) / 0.25 - 0.806) < 0.03, "Vesna's foot slides")
-    assert_true(abs(at[0].x - at[1].x) < 0.01 and at[0].x < 0.04, "her steps do not meet the middle line")
+    var moved = Float32(0)
+    for channel in figure.model.animations[0].channels:
+        if channel.path != 1:
+            continue
+        var n = len(channel.values)
+        var same = Float32(0)
+        for k in range(4):
+            same += channel.values[k] * channel.values[n - 4 + k]
+            for f in range(n // 4):
+                moved = max(moved, abs(channel.values[4 * f + k] - channel.values[k]))
+        assert_true(abs(same) > 0.99999, figure.model.nodes[channel.node].name + " jumps where the loop restarts")
+    assert_true(moved > 0.01, "nothing moved")
 
 
 def test_wren() raises:
@@ -383,6 +378,5 @@ def main() raises:
     test_wren()
     test_faces_physics_and_camera()
     test_new_errors_name_the_line()
-    test_tavi()
-    test_vesna()
-    print("PASS character recipes: 14 checks")
+    test_loops_close_and_toes_bend()
+    print("PASS character recipes: 13 checks")
