@@ -200,7 +200,13 @@ def canonicalize_poses_to_view0(poses: List[MaPose]) -> List[MaPose]:
         return out^
     var inv0 = poses[0].inverse()
     for i in range(n):
-        out.append(inv0.compose(poses[i]))
+        var p = inv0.compose(poses[i])
+        if poses[i].tx == poses[0].tx and poses[i].ty == poses[0].ty and poses[i].tz == poses[0].tz:
+            # rounding would leave a millionth of a metre here, which `normalize_pose_translations` would count as a real distance
+            p.tx = 0.0
+            p.ty = 0.0
+            p.tz = 0.0
+        out.append(p^)
     return out^
 
 
@@ -231,9 +237,8 @@ def normalize_depth_non_zero(depth: List[Float32]) -> Tuple[List[Float32], Float
         if depth[i] > 0.0:
             valid_sum += Float64(depth[i])
             valid_cnt += 1
-    var norm_factor = Float32(valid_sum / (Float64(valid_cnt) + 1e-8))
-    if norm_factor < MA_EPS:
-        norm_factor = Float32(1.0)
+    # with nothing known the factor is tiny, not 1: the model was trained that way
+    var norm_factor = max(Float32(valid_sum / (Float64(valid_cnt) + 1e-8)), MA_EPS)
     var inv = Float32(1.0) / norm_factor
     var out = List[Float32](capacity=n)
     for i in range(n):
@@ -257,9 +262,9 @@ def normalize_pose_translations(
         if d > 1e-8:
             sum_d += Float64(d)
             nz_cnt += 1
-    var norm_factor = Float32(sum_d / (Float64(nz_cnt) + 1e-8)) if nz_cnt > 0 else Float32(1.0)
-    if norm_factor < MA_EPS:
-        norm_factor = Float32(1.0)
+    var norm_factor = Float32(sum_d / (Float64(nz_cnt) + 1e-8))
+    # one known camera alone has no distance to scale by; the factor is then tiny, not 1, as the model was trained
+    norm_factor = max(norm_factor, MA_EPS)
     var inv = Float32(1.0) / norm_factor
     var out = List[MaPose](capacity=v_cnt)
     for i in range(v_cnt):

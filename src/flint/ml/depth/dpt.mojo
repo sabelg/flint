@@ -20,7 +20,7 @@ from flint.ml.diffusion.nn import Runtime, Act, Linear, Conv, Norm, PAD_ZERO
 from flint.ml.depth.weights import Weights
 from flint.ml.depth.layers import (
     ConvT, load_linear, load_conv, load_conv_t, load_norm, relu_, relu, resize_bilinear, conv_t, uv_embed,
-    upload_rep,
+    upload_rep, copy_rows,
 )
 
 comptime DPT_HF: Int = 0     # transformers DepthAnything names
@@ -38,6 +38,7 @@ struct DptConfig(Copyable, Movable):
     var pos_embed: Bool
     var sky: Bool
     var patch: Int
+    var crop_top: Bool       # the deepest level is doubled and then cut to the next one's size (MapAnything)
 
     def __init__(out self):
         self.style = DPT_DA3
@@ -50,6 +51,7 @@ struct DptConfig(Copyable, Movable):
         self.pos_embed = False
         self.sky = False
         self.patch = 14
+        self.crop_top = False
 
 
 struct Rcu(Movable):
@@ -199,7 +201,16 @@ struct DptHead(Movable):
             rt.free(r^)
         var y = self._rcu(rt, x, j, True)
         rt.free(x^)
-        var u = resize_bilinear(rt, y, ho, wo, True)
+        var u: Act
+        if j == 0 and self.cfg.crop_top and (2 * y.h != ho or 2 * y.w != wo):
+            var big = resize_bilinear(rt, y, 2 * y.h, 2 * y.w, True)
+            u = rt.alloc(big.b, ho, wo, big.c)
+            for b in range(big.b):
+                copy_rows(rt, big, u, ho, wo * big.c, big.w * big.c, b * big.h * big.w * big.c, wo * big.c,
+                          b * ho * wo * big.c)
+            rt.free(big^)
+        else:
+            u = resize_bilinear(rt, y, ho, wo, True)
         rt.free(y^)
         var o = rt.linear(u, self.fuse[j].out)
         rt.free(u^)

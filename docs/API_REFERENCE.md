@@ -7,13 +7,13 @@
 | Metric | Count |
 | --- | ---: |
 | Subpackages (`src/flint/*`) | 34 |
-| Mojo Modules (`.mojo`) | 962 |
-| Documented Modules | 960 / 962 (99.8%) |
-| Public `struct` Types | 3047 |
+| Mojo Modules (`.mojo`) | 963 |
+| Documented Modules | 961 / 963 (99.8%) |
+| Public `struct` Types | 3051 |
 | Public `trait` Interfaces | 28 |
-| Public Top-Level `def` Functions | 6575 |
-| Public Struct/Trait Methods | 12593 |
-| Public `comptime` Constants | 9588 |
+| Public Top-Level `def` Functions | 6578 |
+| Public Struct/Trait Methods | 12596 |
+| Public `comptime` Constants | 9594 |
 
 ## Subpackage Index
 
@@ -33,7 +33,7 @@
 | [`flint.gameplay`](#package-flintgameplay) | 5 | 100.0% | 25 | 0 | 14 | 31 | Commercial Action-RPG Gameplay Kit (`flint.gameplay`). |
 | [`flint.input`](#package-flintinput) | 5 | 100.0% | 19 | 0 | 14 | 56 | `flint.input` — Pure-Mojo Linux Evdev Gamepad Hub & Context-Stacked Declarative `InputMap`. |
 | [`flint.lab`](#package-flintlab) | 2 | 100.0% | 2 | 0 | 4 | 0 | Flint Engine Subsystem Lab & Microbenchmark Harness (`flint.lab`). |
-| [`flint.ml`](#package-flintml) | 176 | 100.0% | 349 | 3 | 776 | 868 | Flint Engine ML Subpackage (`flint.ml`). Import concrete submodules directly (e.g. `flint.ml.onnx`, `flint.... |
+| [`flint.ml`](#package-flintml) | 177 | 100.0% | 353 | 3 | 779 | 874 | Flint Engine ML Subpackage (`flint.ml`). Import concrete submodules directly (e.g. `flint.ml.onnx`, `flint.... |
 | [`flint.narrative`](#package-flintnarrative) | 2 | 100.0% | 9 | 0 | 8 | 4 | Flint v5 Data-Driven Narrative, Quest & Inventory Kit (`flint.narrative`). |
 | [`flint.nav`](#package-flintnav) | 6 | 100.0% | 34 | 0 | 5 | 50 | Flint v5 Navigation & Crowd Steering Package (`flint.nav`). |
 | [`flint.net`](#package-flintnet) | 23 | 100.0% | 131 | 5 | 125 | 389 | Flint v5 Networking, Deterministic GGPO Rollback & Snapshot Replication (`flint.net`). |
@@ -1310,7 +1310,7 @@ Engine Lab Benchmark & Determinism Verification Suite (`flint.lab.bench_suite`).
 
 Flint Engine ML Subpackage (`flint.ml`). Import concrete submodules directly (e.g. `flint.ml.onnx`, `flint.ml.rgbmocap`, `flint.ml.llm.npc`).
 
-**Stats:** 176 modules (100.0% documented), 349 structs, 3 traits, 776 functions, 868 comptimes.
+**Stats:** 177 modules (100.0% documented), 353 structs, 3 traits, 779 functions, 874 comptimes.
 
 ### `flint.ml` ([`src/flint/ml/__init__.mojo`](../src/flint/ml/__init__.mojo))
 Flint Engine ML Subpackage (`flint.ml`). Import concrete submodules directly (e.g. `flint.ml.onnx`, `flint.ml.rgbmocap`, `flint.ml.llm.npc`).
@@ -1768,6 +1768,12 @@ Make-It-Animatable v1 (`flint.ml.make_it_animatable`): fast humanoid auto-riggin
 - **Functions (30):** `mia_joint_names`, `mia_joint_index`, `mia_parents`, `mia_soma_name`, `mia_depths`, `clip_to_box`, `sample_points`, `sample_points_hands`, `normalize_points`, `apply_scale_shift`, `farthest_points`, `latent_indices`, `gather_points`, `mat_mul`, `mat_point`, `hips_transform`, `ortho6d_matrix`, `rest_transforms`, `clean_weights`, `skin_to_rest`, `top_influences`, `mia_cleanup_weights`, `rig_native_model`, `rig_native_model_with`, `add_skeleton`, `mia_bone_move`, `rig_with_props`, `mb_clip_to_retarget`, `retarget_clip`, `retarget_clip_with`
 - **Comptimes (10):** `MIA_JOINTS`, `MIA_POINTS`, `MIA_LATENTS`, `MIA_HANDS_RATIO`, `MIA_HAND_BOX`, `MIA_INFLUENCES`, `MIA_BW_CHUNK`, `MIA_PREFIX`, `MIA_SKIN_T_POSE`, `MIA_SKIN_INPUT_POSE`
 
+### `flint.ml.map_anything` ([`src/flint/ml/map_anything.mojo`](../src/flint/ml/map_anything.mojo))
+MapAnything (`facebook/map-anything-apache`, Apache-2.0) as it was trained: photos of one place in, their cameras out.
+- **Structs (4):** `MapView`, `MapAnswer`, `MapAnything` (1m), `Fit` (2m)
+- **Functions (2):** `best_size`, `fit_photo`
+- **Comptimes (6):** `WIDE`, `HEADS`, `PATCH`, `PHOTO_LAYERS`, `JOINT_LAYERS`, `EPS`
+
 ### `flint.ml.map_anything_geom` ([`src/flint/ml/map_anything_geom.mojo`](../src/flint/ml/map_anything_geom.mojo))
 Factored 3D geometry, ray maps, intrinsics recovery & COLMAP/sfm_io export (`flint.ml.map_anything_geom`).
 - **Structs (2):** `MaIntrinsics`, `MaPose` (5m)
@@ -1780,8 +1786,9 @@ Native MAX GPU (`max.gpu`) backend for Meta/CMU MapAnything (`flint.ml.map_anyth
 - **Comptimes (6):** `FP`, `MA_GPU_BLK`, `MA_ACT_NONE`, `MA_ACT_GELU`, `MA_ACT_SILU`, `MA_ACT_RELU`
 
 ### `flint.ml.map_anything_net` ([`src/flint/ml/map_anything_net.mojo`](../src/flint/ml/map_anything_net.mojo))
-Full Meta/CMU MapAnything Transformer & Multi-Modal Inference Pipeline on Mojo MAX (`flint.ml.map_anything_net`).
+A small stand-in for MapAnything with made-up weights (`flint.ml.map_anything_net`), and the scene type it shares with the real one.
 - **Structs (8):** `MaLinear` (3m), `MaLayerNorm` (3m), `MaTransformerBlock` (3m), `MapAnythingConfig` (1m), `MapAnythingViewInput`, `MapAnythingViewOutput`, `MapAnythingSceneOutput` (1m), `MapAnythingModel` (4m)
+- **Functions (1):** `scene_from_answer`
 
 ### `flint.ml.marigold` ([`src/flint/ml/marigold.mojo`](../src/flint/ml/marigold.mojo))
 Marigold dense prediction on `flint.ml.diffusion` (`flint.ml.marigold`): image -> normal map.

@@ -1,23 +1,9 @@
-"""Full Meta/CMU MapAnything Transformer & Multi-Modal Inference Pipeline on Mojo MAX (`flint.ml.map_anything_net`).
+"""A small stand-in for MapAnything with made-up weights (`flint.ml.map_anything_net`), and the scene type it shares with the real one.
 
-Clean-room 100% Pure Mojo 1.2 + MAX GPU port of `facebookresearch/map-anything` (Apache-2.0):
-  - **Multi-Modal Input (`MapAnythingViewInput`)** supporting all 12+ MapAnything tasks:
-    uncalibrated SfM, monocular metric depth, calibrated MVS, known-pose MVS, camera
-    localization/registration, single-image calibration, and sparse depth completion.
-  - **DINOv2 ViT Image Encoder** + **Optional Geometric Encoders** (`ray_dirs`, `depth + mask`,
-    `pose quat + log-trans`, `depth_scale`, `pose_scale`) fused via `fusion_norm`.
-  - **Multi-View Alternating-Attention Transformer (AAT)** alternating frame-local self-attention
-    and global multi-view attention across `V * (H_p * W_p) + 1` tokens with **2D RoPE**,
-    **QK-Norm**, LayerScale, and a dedicated **Global Metric Scale Token**.
-  - **Factored Prediction Heads**:
-      1. `MaDptHead`: multi-scale patch fusion -> bilinear upsampling -> unit `ray_dirs`,
-         positive `depth_along_ray`, `confidence`, and `non_ambiguous_mask`.
-      2. `MaPoseHead`: pooled view tokens -> `cam_quat_xyzw` + `cam_trans` (view-0 canonicalized).
-      3. `MaScaleHead`: metric scale token -> positive `metric_scaling_factor`.
-  - **Native `SafeTensors` Loader (`load_safetensors`)** for `facebook/map-anything-apache`
-    (Apache-2.0 commercial checkpoint) + deterministic config factory for testing & GB10 benchmarking.
-  - **End-to-end MAX GPU Execution** (`init_gpu`) keeping transformer activations GPU-resident,
-    with bit-accurate CPU fallback.
+To get cameras or a scan from real photos use `flint.ml.map_anything.MapAnything`, which runs the published
+`facebook/map-anything-apache` file, and `scene_from_answer` below to pass its result on (COLMAP, PLY, scan to BIM).
+`MapAnythingModel` here has other layer types and sizes than the published model. Its weights are seeded, so what it returns
+says nothing about the photos; it is there to test the plumbing without a 4.9 GB file, on the CPU and the GPU.
 """
 
 from std.collections import List
@@ -44,8 +30,7 @@ from flint.ml.map_anything_gpu import (
     MA_ACT_RELU,
     MapAnythingGpuContext,
 )
-from flint.ml.safetensors import SafeTensors
-from flint.ml.tensor import Tensor, fptr_at
+from flint.ml.map_anything import MapAnswer
 
 
 struct MaLinear(Movable):
@@ -454,7 +439,7 @@ struct MapAnythingConfig(Copyable, Movable):
 
     @staticmethod
     def vit_large_apache() -> MapAnythingConfig:
-        """Exact dimensions of `facebook/map-anything-apache` (DINOv2-L + 24-layer AAT)."""
+        """A large size for speed tests; not the published model, which is wider and built differently."""
         return MapAnythingConfig(
             patch_size=14,
             embed_dim=1024,
@@ -785,25 +770,9 @@ struct MapAnythingModel(Movable):
         return Bool(self.gpu)
 
     def load_safetensors(mut self, path: String) raises -> Int:
-        """Load matching weight tensors from a Hugging Face `facebook/map-anything-apache` `.safetensors` file.
-
-        Returns the number of tensors successfully loaded from the checkpoint.
-        """
-        var st = SafeTensors.open(path)
-        var loaded = 0
-        loaded += _maybe_load_linear(st, "encoder.patch_embed.proj", self.patch_proj)
-        loaded += _maybe_load_norm(st, "fusion_norm_layer", self.fusion_norm)
-        loaded += _maybe_load_norm(st, "info_sharing.norm", self.aat_norm)
-        for i in range(len(self.aat_blocks)):
-            var pfx = "info_sharing.self_attention_blocks." + String(i)
-            loaded += _maybe_load_norm(st, pfx + ".norm1", self.aat_blocks[i].norm1)
-            loaded += _maybe_load_norm(st, pfx + ".norm2", self.aat_blocks[i].norm2)
-            loaded += _maybe_load_linear(st, pfx + ".attn.proj", self.aat_blocks[i].o_proj)
-            loaded += _maybe_load_linear(st, pfx + ".mlp.fc1", self.aat_blocks[i].fc1)
-            loaded += _maybe_load_linear(st, pfx + ".mlp.fc2", self.aat_blocks[i].fc2)
-        if self.gpu:
-            _ = self.init_gpu()
-        return loaded
+        """Refuses the published `facebook/map-anything-apache` file: its layers have other sizes than this sketch, so nearly
+        nothing of it would be read and the answers would be noise. `flint.ml.map_anything.MapAnything` runs that file."""
+        raise Error("MapAnythingModel is a sketch with made-up weights and cannot run " + path + "; use flint.ml.map_anything.MapAnything")
 
     def infer_multiview(
         mut self,
@@ -1164,44 +1133,23 @@ struct MapAnythingModel(Movable):
         return MapAnythingSceneOutput(out_views^, metric_scale, run_gpu, disp_count)
 
 
-def _tensor_to_list(t: Tensor) -> List[Float32]:
-    var n = t.numel()
-    var out = List[Float32](capacity=n)
-    var p = fptr_at(t.fptr())
-    for i in range(n):
-        out.append(p.unsafe_offset(i).unsafe_load())
-    return out^
-
-
-def _maybe_load_linear(st: SafeTensors, prefix: String, mut lin: MaLinear) raises -> Int:
-    var count = 0
-    var wk = prefix + ".weight"
-    if st.has(wk):
-        var t = st.weight(wk)
-        if t.numel() == lin.out_dim * lin.in_dim:
-            lin.w = _tensor_to_list(t)
-            count += 1
-    var bk = prefix + ".bias"
-    if st.has(bk):
-        var t = st.weight(bk)
-        if t.numel() == lin.out_dim:
-            lin.b = _tensor_to_list(t)
-            count += 1
-    return count
-
-
-def _maybe_load_norm(st: SafeTensors, prefix: String, mut norm: MaLayerNorm) raises -> Int:
-    var count = 0
-    var wk = prefix + ".weight"
-    if st.has(wk):
-        var t = st.weight(wk)
-        if t.numel() == norm.dim:
-            norm.gamma = _tensor_to_list(t)
-            count += 1
-    var bk = prefix + ".bias"
-    if st.has(bk):
-        var t = st.weight(bk)
-        if t.numel() == norm.dim:
-            norm.beta = _tensor_to_list(t)
-            count += 1
-    return count
+def scene_from_answer(r: MapAnswer, mask_edges: Bool = True, least_valid: Float32 = 0.5) -> MapAnythingSceneOutput:
+    """What the real model found, as a scene in the frame it was found in, in metres."""
+    var out = List[MapAnythingViewOutput](capacity=len(r.pose))
+    for v in range(len(r.rays)):
+        # `r.far` and `r.pose` are in metres already
+        var p = convert_factored_to_pointmap_cpu(r.rays[v], r.far[v], r.pose[v], 1.0)
+        var mask = List[UInt8](capacity=r.h * r.w)
+        for i in range(r.h * r.w):
+            mask.append(UInt8(1) if r.valid[v][i] > least_valid else UInt8(0))
+        if mask_edges:
+            var edge = compute_edge_mask_cpu(p[0], r.w, r.h)
+            for i in range(r.h * r.w):
+                if edge[i] == 0:
+                    mask[i] = UInt8(0)
+        out.append(
+            MapAnythingViewOutput(
+                r.w, r.h, r.rays[v].copy(), r.far[v].copy(), p[2].copy(), p[0].copy(), p[1].copy(), r.sure[v].copy(), mask^, r.pose[v].copy(), r.lens[v].copy()
+            )
+        )
+    return MapAnythingSceneOutput(out^, r.scale, True, 0)
