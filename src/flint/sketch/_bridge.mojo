@@ -4,10 +4,10 @@ Kept free of heavy engine/renderer/ECS imports so guest `.so` sketches compile i
 """
 from std.sys import size_of
 from flint.core.math import Mat4
-from flint.app.hot_reload import (
+from flint.app.plugin_abi import (
     FLINT_PLUGIN_API_V2_MAGIC,
     FLINT_PLUGIN_API_VERSION,
-    FlintPluginApiV2,
+    PluginApiViewV2,
 )
 from flint.render.aaa_glass import AaaGlassParams
 from flint.render.aaa_npr_cel import AaaCelParams
@@ -572,17 +572,17 @@ def compute_sketch_abi_layout_hash() -> UInt64:
     h = _abi_mix64(h, UInt64(size_of[MaterialAsset]()))
     h = _abi_mix64(h, UInt64(size_of[AaaGlassParams]()))
     h = _abi_mix64(h, UInt64(size_of[AaaCelParams]()))
-    h = _abi_mix64(h, UInt64(size_of[FlintPluginApiV2]()))
+    h = _abi_mix64(h, UInt64(size_of[PluginApiViewV2]()))
     return h
 
 
 @always_inline
-def validate_plugin_api_v2(api: FlintPluginApiV2) -> Bool:
-    """Validates `FlintPluginApiV2` magic, version, and struct size across the host/guest `.so` boundary."""
+def validate_plugin_api_v2(api: PluginApiViewV2) -> Bool:
+    """Validates `PluginApiViewV2` magic, version, and struct size across the host/guest `.so` boundary."""
     return (
         api.magic == FLINT_PLUGIN_API_V2_MAGIC
         and api.version == FLINT_PLUGIN_API_VERSION
-        and Int(api.struct_size) == size_of[FlintPluginApiV2]()
+        and Int(api.struct_size) == size_of[PluginApiViewV2]()
     )
 
 

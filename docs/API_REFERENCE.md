@@ -7,21 +7,21 @@
 | Metric | Count |
 | --- | ---: |
 | Subpackages (`src/flint/*`) | 34 |
-| Mojo Modules (`.mojo`) | 950 |
-| Documented Modules | 948 / 950 (99.8%) |
-| Public `struct` Types | 2994 |
+| Mojo Modules (`.mojo`) | 962 |
+| Documented Modules | 960 / 962 (99.8%) |
+| Public `struct` Types | 3047 |
 | Public `trait` Interfaces | 28 |
-| Public Top-Level `def` Functions | 6478 |
-| Public Struct/Trait Methods | 12542 |
-| Public `comptime` Constants | 9540 |
+| Public Top-Level `def` Functions | 6575 |
+| Public Struct/Trait Methods | 12593 |
+| Public `comptime` Constants | 9588 |
 
 ## Subpackage Index
 
 | Subpackage | Modules | Doc % | Structs | Traits | Functions | Comptimes | Summary |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | [`flint.ai`](#package-flintai) | 11 | 100.0% | 56 | 2 | 19 | 80 | Flint v5 Gameplay AI Package (`flint.ai`). |
-| [`flint.anim`](#package-flintanim) | 46 | 100.0% | 199 | 0 | 324 | 279 | The animation runtime (package 3.3 / v4): runs an `AnimGraphDef` on a model. |
-| [`flint.app`](#package-flintapp) | 8 | 100.0% | 56 | 2 | 43 | 157 | `flint.app` — Flint v5 EngineApp, Conflict-DAG Schedule, Resources & `<300 ms` Hot-Reload Host. |
+| [`flint.anim`](#package-flintanim) | 47 | 100.0% | 217 | 0 | 350 | 286 | The animation runtime (package 3.3 / v4): runs an `AnimGraphDef` on a model. |
+| [`flint.app`](#package-flintapp) | 9 | 100.0% | 57 | 2 | 43 | 157 | `flint.app` — Flint v5 EngineApp, Conflict-DAG Schedule, Resources & `<300 ms` Hot-Reload Host. |
 | [`flint.assets`](#package-flintassets) | 49 | 98.0% | 170 | 1 | 432 | 305 | Flint v5 Assets Package (`flint.assets`). |
 | [`flint.audio`](#package-flintaudio) | 26 | 100.0% | 151 | 1 | 158 | 540 | `flint.audio` — Flint v5 Real-Time AudioServer, QOA Codec, Disk Streaming, Sound-Design |
 | [`flint.bim`](#package-flintbim) | 5 | 100.0% | 9 | 0 | 18 | 56 | Flint Scan-to-BIM & Local-First BIM MCP Subsystem (`flint.bim`). |
@@ -40,8 +40,8 @@
 | [`flint.physics`](#package-flintphysics) | 36 | 100.0% | 167 | 0 | 206 | 282 | 6-DOF Aerospace, Variable-Geometry Mecha Flight & SIMD8 ZEM-APN Missile Swarm (`aero6dof.mojo`, v4). |
 | [`flint.platform`](#package-flintplatform) | 27 | 100.0% | 126 | 2 | 457 | 1424 | Radeon shader assembler and compute command builder. |
 | [`flint.prisma`](#package-flintprisma) | 23 | 100.0% | 31 | 0 | 157 | 18 | Bounded triangle BVH with pre-order skip indices shared by CPU and MAX. |
-| [`flint.procedural`](#package-flintprocedural) | 95 | 100.0% | 417 | 1 | 726 | 525 | Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.proced... |
-| [`flint.render`](#package-flintrender) | 148 | 100.0% | 374 | 3 | 1350 | 1906 | Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`). |
+| [`flint.procedural`](#package-flintprocedural) | 96 | 100.0% | 425 | 1 | 737 | 534 | Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.proced... |
+| [`flint.render`](#package-flintrender) | 155 | 100.0% | 400 | 3 | 1405 | 1937 | Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`). |
 | [`flint.scene`](#package-flintscene) | 5 | 100.0% | 35 | 1 | 18 | 21 | `flint.scene` — Flint v5 Transform Hierarchy, Nested Prefabs & `.flscn`/`.flscnb` Scene Graph. |
 | [`flint.sketch`](#package-flintsketch) | 38 | 100.0% | 43 | 1 | 153 | 63 | `flint.sketch` — High-Level Creative 3D Scene & Sketch API (`Stage3D`, `StageMaterial`, `scatter`, `mat_*`). |
 | [`flint.studio`](#package-flintstudio) | 95 | 98.9% | 238 | 2 | 553 | 740 | Flint v5 Visual Editor (`Flint Studio`): $O(1)$ Async 40-Bit VisBuffer Picking, Analytical 3D Gizmos, |
@@ -50,9 +50,9 @@
 | [`flint.ui`](#package-flintui) | 15 | 100.0% | 62 | 0 | 92 | 326 | Flint Engine UI Subpackage (`flint.ui`). Import concrete submodules directly (e.g. `flint.ui.context`, `fli... |
 | [`flint.vfx`](#package-flintvfx) | 6 | 100.0% | 17 | 0 | 28 | 64 | Flint Engine v5 Executable VFX Effect-Tree Subsystem (`flint.vfx`). |
 | [`flint.vision`](#package-flintvision) | 3 | 100.0% | 13 | 0 | 15 | 9 | Flint Vision — Pure-Mojo 1.3 & MAX 26.8 GPU Photogrammetry / Structure-from-Motion (`flint.vision`). |
-| [`flint.wasm`](#package-flintwasm) | 5 | 100.0% | 7 | 0 | 83 | 49 | Freestanding Zero-Allocation Pure-Mojo WASM World Runtime (`flint.wasm`). |
+| [`flint.wasm`](#package-flintwasm) | 7 | 100.0% | 7 | 0 | 88 | 49 | Freestanding Zero-Allocation Pure-Mojo WASM World Runtime (`flint.wasm`). |
 | [`flint.wasm_abi`](#package-flintwasmabi) | 2 | 100.0% | 2 | 0 | 3 | 14 | Linear-memory layout and collision queries shared by physics and terrain generation. |
-| [`flint.wasm_jit`](#package-flintwasmjit) | 17 | 100.0% | 23 | 0 | 34 | 66 | Flint Pure-Mojo 1.2 Native ARM64 + x86_64 WebAssembly 2.0 W^X JIT Backend (`flint.wasm_jit`). |
+| [`flint.wasm_jit`](#package-flintwasmjit) | 17 | 100.0% | 23 | 0 | 34 | 67 | Flint Pure-Mojo 1.2 Native ARM64 + x86_64 WebAssembly 2.0 W^X JIT Backend (`flint.wasm_jit`). |
 
 <a id="package-flintai"></a>
 ## Package: `flint.ai`
@@ -121,7 +121,7 @@ Reusable Behaviour-Tree Leaf Task Library (`flint.ai.tasks`, v8 unified re-expor
 
 The animation runtime (package 3.3 / v4): runs an `AnimGraphDef` on a model.
 
-**Stats:** 46 modules (100.0% documented), 199 structs, 0 traits, 324 functions, 279 comptimes.
+**Stats:** 47 modules (100.0% documented), 217 structs, 0 traits, 350 functions, 286 comptimes.
 
 ### `flint.anim.animator` ([`src/flint/anim/animator.mojo`](../src/flint/anim/animator.mojo))
 The animation runtime (package 3.3 / v4): runs an `AnimGraphDef` on a model.
@@ -270,6 +270,12 @@ Optional tick history and feature costs for inertial motion matching.
 - **Structs (4):** `MotionFeature`, `MotionFrame`, `MotionDatabase` (15m), `MotionMatchingComponent` (5m)
 - **Comptimes (11):** `MM_BACKEND_LMM`, `MM_BACKEND_MM_DB`, `STANCE_ANY`, `STANCE_GROUND`, `STANCE_HOVER_GERWALK`, `STANCE_AIR_SPACE`, `STANCE_MELEE`, `MM_LANES`, `MM_CHUNK_SIZE`, `MM_DIM`, `MM_F8`
 
+### `flint.anim.neko_animator` ([`src/flint/anim/neko_animator.mojo`](../src/flint/anim/neko_animator.mojo))
+Pure-Mojo 1.3 Neko-Animator Core: 6-ecosystem auto-rig, analytic 2-bone IK with anti-flip hints,
+- **Structs (18):** `Vec3n` (9m), `Quatn` (15m), `RigidTransform` (2m), `NekoBone`, `NekoLimb`, `NekoRig` (6m), `AnimKey`, `LimbPin`, `PropHold`, `BoneTrack`, `NekoClip` (5m), `PropWorldState`, `EvaluatedPose`, `OpenPose2DPoint`, `OpenPoseFitResult`, `BakedClipData`, `FootSlideReport`, `NekoAnimAgentSession` (1m)
+- **Functions (26):** `detect_human_slot`, `make_ninja_rig`, `get_rest_world_positions`, `validate_rest_stands`, `compute_inverse_bind_transforms`, `extract_bind_rest_from_inverses`, `make_rest_local_pose`, `compute_fk`, `solve_two_bone_ik`, `apply_limb_ik`, `eval_ease`, `pin_weight_at`, `evaluate_clip_pose`, `tween_pose`, `apply_over_range_edit`, `mirror_quat_x`, `mirror_clip_lr`, `project_rig_to_openpose_18`, `fit_openpose_18_to_rig`, `build_ninja_preset_clip`, `bake_clip_with_continuity`, `export_baked_clip_glb`, `audit_foot_slide`, `run_neko_anim_demo`, `run_neko_anim_presets_suite`, `run_neko_anim_agent_demo`
+- **Comptimes (7):** `NEKO_PI`, `NEKO_DEG2RAD`, `NEKO_RAD2DEG`, `GLB_MAGIC`, `GLB_VERSION`, `GLB_CHUNK_JSON`, `GLB_CHUNK_BIN`
+
 ### `flint.anim.neural_motion` ([`src/flint/anim/neural_motion.mojo`](../src/flint/anim/neural_motion.mojo))
 Pure animation-side Neural Motion Inbetweening & Active-PD Ragdoll Node (`flint.anim.neural_motion`).
 - **Structs (4):** `NeuralPoseSample`, `NeuralMotionClip` (5m), `NeuralTargetRequest`, `NeuralInbetweenComponent` (22m)
@@ -374,7 +380,7 @@ Clean-Room Pure-Mojo 1.2 Wardrobe Conforming, Occluded Body Culling, Bone Capsul
 
 `flint.app` — Flint v5 EngineApp, Conflict-DAG Schedule, Resources & `<300 ms` Hot-Reload Host.
 
-**Stats:** 8 modules (100.0% documented), 56 structs, 2 traits, 43 functions, 157 comptimes.
+**Stats:** 9 modules (100.0% documented), 57 structs, 2 traits, 43 functions, 157 comptimes.
 
 ### `flint.app` ([`src/flint/app/__init__.mojo`](../src/flint/app/__init__.mojo))
 `flint.app` — Flint v5 EngineApp, Conflict-DAG Schedule, Resources & `<300 ms` Hot-Reload Host.
@@ -401,7 +407,7 @@ Standard game runtime for Flint games (`flint.app.game_runtime`).
 Flint v5 `<300 ms` Gameplay `.so` Hot-Reload Host & C-ABI Bridge (`flint.app.hot_reload`).
 - **Structs (5):** `FlintPluginApiV1`, `FlintPluginApiV2` (3m), `HotReloadTrustPolicy` (8m), `HotReloadTrustPolicyResource`, `HotReloadHost` (10m)
 - **Functions (5):** `hot_reload_library_sha256`, `sign_hot_reload_library`, `read_hot_reload_pubkey_from_toml`, `resolve_effective_plugin_pubkey`, `is_packaged_or_release_runtime`
-- **Comptimes (22):** `FLINT_PLUGIN_API_VERSION`, `FLINT_PLUGIN_API_V2_MAGIC`, `FLINT_EMBEDDED_PLUGIN_PUBKEY`, `ApiSpawnEmptyFn`, `ApiDespawnFn`, `ApiIsAliveFn`, `ApiEntityCountFn`, `ApiRegisterCompFn`, `ApiInsertCompFn`, `ApiGetCompMutFn`, `ApiGuestRowCb`, `ApiForEach1Fn`, `ApiUpsertResFn`, `ApiGetResFn`, `ApiGetCompFn`, `ApiHasCompFn`, `ApiRemoveCompFn`, `ApiRegisterPodSchemaFn`, `GuestApiVersionFn`, `GuestOnLoadFn`, `GuestOnStepFn`, `GuestOnUnloadFn`
+- **Comptimes (5):** `FLINT_EMBEDDED_PLUGIN_PUBKEY`, `GuestApiVersionFn`, `GuestOnLoadFn`, `GuestOnStepFn`, `GuestOnUnloadFn`
 
 ### `flint.app.mod_sandbox` ([`src/flint/app/mod_sandbox.mojo`](../src/flint/app/mod_sandbox.mojo))
 Capability-Gated, Fuel-Metered Sandboxed Pure-Mojo Wasm32 Mod Runtime (`flint.app.mod_sandbox`).
@@ -409,6 +415,11 @@ Capability-Gated, Fuel-Metered Sandboxed Pure-Mojo Wasm32 Mod Runtime (`flint.ap
 - **Structs (14):** `ModInstr`, `ModUiLabelCmd`, `ModEventRecord`, `ModManifest`, `ModProgram` (2m), `WasmVal` (18m), `WasmFuncType`, `WasmImport`, `WasmGlobalDef`, `WasmDataSegment`, `WasmElementSegment`, `WasmFuncBody`, `WasmModule` (1m), `ModSandboxVm` (19m)
 - **Functions (9):** `sign_flmod_manifest`, `verify_flmod_manifest`, `ed25519_public_key_from_seed`, `ed25519_sign`, `ed25519_verify`, `sign_flmod_manifest_ed25519`, `verify_flmod_manifest_ed25519`, `encode_flmod_package`, `decode_flmod_package`
 - **Comptimes (95):** `MOD_CAP_NONE`, `MOD_CAP_ECS_READ`, `MOD_CAP_EVENTS`, `MOD_CAP_ECS_WRITE`, `MOD_CAP_UI`, `MOD_CAP_LOG`, `MOD_CAP_READ_STATE`, `MOD_CAP_EMIT_EVENT`, `MOD_CAP_SPAWN_ENTITY`, `MOD_CAP_UI_OVERLAY`, `MOD_CAP_ALL`, `MOD_NUM_REGS`, `MOD_MAX_FUEL_LIMIT`, `MOD_MAX_CODE_LEN`, `MOD_MAX_CONSTS`, `MOD_MAX_EVENTS`, `MOD_MAX_SPAWNS`, `MOD_MAX_UI_COMMANDS`, `MOD_MAX_LOG_LINES`, `MOD_WASM_PAGE_BYTES`, `MOD_MAX_MEMORY_PAGES`, `MOD_MAX_TABLE_ENTRIES`, `MOD_MAX_CALL_DEPTH`, `MOD_MAX_VALUE_STACK`, `FLMOD_MAGIC`, `FLMOD_VERSION`, `OP_HALT`, `OP_LOAD_K`, `OP_ADD`, `OP_SUB`, `OP_MUL`, `OP_DIV`, `OP_LT`, `OP_JMP`, `OP_JMP_IF`, `OP_HOST_CALL`, `TRAP_NONE`, `TRAP_OUT_OF_FUEL`, `TRAP_CAPABILITY_DENIED`, `TRAP_DIV_BY_ZERO`, `TRAP_INVALID_OP`, `TRAP_BOUNDS`, `TRAP_MEMORY_OOB`, `TRAP_STACK_OVERFLOW`, `TRAP_UNREACHABLE`, `TRAP_INVALID_MODULE`, `TRAP_SIGNATURE_INVALID`, `TRAP_INT_OVERFLOW`, `HOST_FN_GET_TIME`, `HOST_FN_EMIT_EVENT`, `HOST_FN_SPAWN_PREFAB`, `WASM_HOST_UNKNOWN`, `WASM_HOST_GET_TIME`, `WASM_HOST_ECS_ENTITY_COUNT`, `WASM_HOST_ECS_ENTITY_HANDLE`, `WASM_HOST_ECS_READ_F32`, `WASM_HOST_ECS_WRITE_F32`, `WASM_HOST_ECS_READ_I32`, `WASM_HOST_ECS_WRITE_I32`, `WASM_HOST_ECS_SPAWN`, `WASM_HOST_EMIT_EVENT`, `WASM_HOST_UI_DRAW_LABEL`, `WASM_HOST_LOG`, `WASM_HOST_ECS_DESPAWN`, `WASM_HOST_WASI_FD_WRITE`, `WASM_HOST_WASI_CLOCK_TIME_GET`, `WASM_HOST_WASI_RANDOM_GET`, `WASM_HOST_WASI_PROC_EXIT`, `WASM_VAL_I32`, `WASM_VAL_I64`, `WASM_VAL_F32`, `WASM_VAL_F64`, `WASM_VAL_V128`, `WASM_TYPE_V128`, `WASM_VAL_FUNCREF`, `WASM_VAL_EXTERNREF`, `WASM_BLOCK_VOID`, `WASM_ELEM_FUNCREF`, `WASM_ELEM_MODE_ACTIVE`, `WASM_ELEM_MODE_PASSIVE`, `WASM_ELEM_MODE_DECLARATIVE`, `WASM_SEC_CUSTOM`, `WASM_SEC_TYPE`, `WASM_SEC_IMPORT`, `WASM_SEC_FUNCTION`, `WASM_SEC_TABLE`, `WASM_SEC_MEMORY`, `WASM_SEC_GLOBAL`, `WASM_SEC_EXPORT`, `WASM_SEC_START`, `WASM_SEC_ELEMENT`, `WASM_SEC_CODE`, `WASM_SEC_DATA`, `WASM_SEC_DATACOUNT`, `MOD_MAX_HOST_SLOTS`
+
+### `flint.app.plugin_abi` ([`src/flint/app/plugin_abi.mojo`](../src/flint/app/plugin_abi.mojo))
+Guest-side C ABI table without host, platform or ECS dependencies.
+- **Structs (1):** `PluginApiViewV2`
+- **Comptimes (17):** `FLINT_PLUGIN_API_VERSION`, `FLINT_PLUGIN_API_V2_MAGIC`, `ApiSpawnEmptyFn`, `ApiDespawnFn`, `ApiIsAliveFn`, `ApiEntityCountFn`, `ApiRegisterCompFn`, `ApiInsertCompFn`, `ApiGetCompMutFn`, `ApiGuestRowCb`, `ApiForEach1Fn`, `ApiUpsertResFn`, `ApiGetResFn`, `ApiGetCompFn`, `ApiHasCompFn`, `ApiRemoveCompFn`, `ApiRegisterPodSchemaFn`
 
 ### `flint.app.settings` ([`src/flint/app/settings.mojo`](../src/flint/app/settings.mojo))
 Player settings for Flint games (`flint.app.settings`).
@@ -2893,7 +2904,7 @@ Pack a single-file WebGPU viewer from the same scene buffer consumed by MAX.
 
 Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.procedural`).
 
-**Stats:** 95 modules (100.0% documented), 417 structs, 1 traits, 726 functions, 525 comptimes.
+**Stats:** 96 modules (100.0% documented), 425 structs, 1 traits, 737 functions, 534 comptimes.
 
 ### `flint.procedural` ([`src/flint/procedural/__init__.mojo`](../src/flint/procedural/__init__.mojo))
 Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.procedural`).
@@ -2960,6 +2971,12 @@ Index-Addressed Radial-Edge B-Rep Topology, Atomic Euler Operators & PaveFiller 
 Convex Half-Space CSG Brush Whitebox Level Builder & Invariant Auditor (`flint.procedural.brush_level`).
 - **Structs (9):** `BrushPlane` (1m), `BrushSolid` (4m), `LevelEntity`, `BrushLevel` (14m), `LevelVoxelGrid` (5m), `LeakAuditResult`, `NavFlankAuditResult`, `SightlineCoverAuditResult`, `BrushAuditOverlaySummary`
 - **Functions (11):** `compile_brush_to_mesh`, `compile_level_meshes_by_material`, `make_box_brush`, `rasterize_level_voxels`, `audit_level_leaks`, `audit_navigation_and_flanks`, `raycast_level_brushes`, `audit_sightlines_and_cover`, `brush_subtract`, `import_quake_map_brushes`, `audit_brush_sightline_and_clearance`
+
+### `flint.procedural.cad_agent_session` ([`src/flint/procedural/cad_agent_session.mojo`](../src/flint/procedural/cad_agent_session.mojo))
+Pure-Mojo CADIO Co-Edit Agent Session, Typed Refusals, Path Sandbox & E1-E4 Verification (`flint.procedural.cad_agent_session`).
+- **Structs (8):** `AgentRemediation`, `AgentCallResponse`, `CadBore`, `CadFillet`, `CadDocumentState` (4m), `JournalEntry`, `PlanStep`, `CadAgentSession` (5m)
+- **Functions (11):** `validate_allowed_path`, `format_agent_response_json`, `compute_topology_counts`, `compute_analytic_volume`, `compute_min_wall_mm`, `compute_radial_clearance_mm`, `compute_coaxial_ok`, `compute_e4_rules_ok`, `run_cadio_agent_demo`, `run_motor_plate_fit_suite`, `run_e1_e4_evidence_suite`
+- **Comptimes (9):** `CAD_PI`, `REFUSAL_PATH_REFUSED`, `REFUSAL_STALE_REVISION`, `REFUSAL_STOPPED`, `REFUSAL_UNSUPPORTED`, `REFUSAL_REFUSED`, `REFUSAL_UNKNOWN_COMMAND`, `REFUSAL_UNKNOWN_PARAMETER`, `REFUSAL_INVALID_PARAMS`
 
 ### `flint.procedural.cad_car_studio_render` ([`src/flint/procedural/cad_car_studio_render.mojo`](../src/flint/procedural/cad_car_studio_render.mojo))
 Track 3 — Full 1,100-Part Ferrari GT B-Rep Assembly Benchmark + Zero-Blender Automotive PBR & Studio BVH Ray-Traced Renderer (`flint.procedural.cad_car_studio_render`).
@@ -3408,7 +3425,7 @@ Cached Deterministic Non-Destructive World-Recipe PCG DAG (`flint.procedural.wor
 
 Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`).
 
-**Stats:** 148 modules (100.0% documented), 374 structs, 3 traits, 1350 functions, 1906 comptimes.
+**Stats:** 155 modules (100.0% documented), 400 structs, 3 traits, 1405 functions, 1937 comptimes.
 
 ### `flint.render.aaa_2dgs` ([`src/flint/render/aaa_2dgs.mojo`](../src/flint/render/aaa_2dgs.mojo))
 Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`).
@@ -3761,15 +3778,45 @@ Flint v5 Material Graph, 128-Byte Bindless `MaterialAsset`, OBB Decals, Terrain 
 Headless orthographic model review from the transforms and materials in a GLB.
 - **Functions (3):** `render_model_contact_sheet`, `render_model_material_preview`, `render_part_views`
 
+### `flint.render.mojo_host_bindings` ([`src/flint/render/mojo_host_bindings.mojo`](../src/flint/render/mojo_host_bindings.mojo))
+Flint Pure-Mojo 1.3 Auto-Generated Typed Host Bindings (`.ts` & `.mojo`) (`flint.render.mojo_host_bindings`).
+- **Structs (2):** `BindingFieldInfo`, `BindingEntryInfo`
+- **Functions (4):** `parse_bind_group_json`, `generate_ts_host_bindings`, `generate_mojo_host_bindings`, `write_host_binding_files`
+
+### `flint.render.mojo_shader_ast` ([`src/flint/render/mojo_shader_ast.mojo`](../src/flint/render/mojo_shader_ast.mojo))
+Flint Pure-Mojo 1.3 Shader Frontend: Lexer, Recursive-Descent Typed AST, Bidirectional Type Checker,
+- **Structs (8):** `ShaderToken`, `AstField`, `AstStructDecl`, `AstFuncDecl`, `SourceMapEntry`, `ShaderAstModule`, `AstExprNode`, `AstExprPool` (1m)
+- **Functions (9):** `token_kind_name`, `tokenize_mojo_shader`, `infer_mojo_expr_type`, `infer_mojo_expr_type`, `infer_mojo_expr_type`, `parse_and_typecheck_mojo_shader`, `build_source_map`, `map_wgsl_line_to_mojo`, `format_source_map_json`
+- **Comptimes (22):** `TOK_IDENT`, `TOK_INT`, `TOK_FLOAT`, `TOK_OP`, `TOK_PUNCT`, `TOK_KEYWORD`, `TOK_NEWLINE`, `TOK_INDENT`, `TOK_DEDENT`, `TOK_EOF`, `EXPR_INT`, `EXPR_FLOAT`, `EXPR_BOOL`, `EXPR_IDENT`, `EXPR_UNARY`, `EXPR_BINARY`, `EXPR_MEMBER`, `EXPR_CALL`, `EXPR_METHOD_CALL`, `EXPR_GENERIC_CALL`, `EXPR_INDEX`, `EXPR_PAREN`
+
 ### `flint.render.mojo_shader_bundle` ([`src/flint/render/mojo_shader_bundle.mojo`](../src/flint/render/mojo_shader_bundle.mojo))
 Flint Pure-Mojo 1.3 Cross-Target Shader Bundle & SPIR-V Parity Verifier (`flint.render.mojo_shader_bundle`).
 - **Structs (1):** `MojoShaderBundleReport`
-- **Functions (5):** `emit_stage_spirv_words`, `verify_wgsl_spirv_cross_target_parity`, `write_spirv_binary_file`, `write_shader_bundle_files`, `format_bundle_parity_json`
+- **Functions (6):** `emit_stage_spirv_words`, `compile_wgsl_body_to_spirv`, `verify_wgsl_spirv_cross_target_parity`, `write_spirv_binary_file`, `write_shader_bundle_files`, `format_bundle_parity_json`
+
+### `flint.render.mojo_shader_linker` ([`src/flint/render/mojo_shader_linker.mojo`](../src/flint/render/mojo_shader_linker.mojo))
+Flint Multi-File Pure-Mojo Shader Module Linker, Tree-Shaker & Incremental Cache Builder (`flint.render.mojo_shader_linker`).
+- **Structs (3):** `ShaderLinkResult`, `IncrementalBuildResult`, `WatchSessionReport`
+- **Functions (9):** `compute_fnv1a_64_hex`, `builtin_shader_lib_sdf`, `builtin_shader_lib_pbr`, `builtin_shader_lib_noise`, `resolve_builtin_shader_library`, `link_mojo_shader_modules`, `compile_shader_bundle_incremental`, `watch_shader_directory_inotify`, `format_watch_report_json`
+
+### `flint.render.mojo_ssa_ir` ([`src/flint/render/mojo_ssa_ir.mojo`](../src/flint/render/mojo_ssa_ir.mojo))
+Flint Pure-Mojo 1.3 Typed SSA IR, GVN, CFG-DCE, Control-Dependence Uniformity & Multi-Statement Inliner (`flint.render.mojo_ssa_ir`).
+- **Structs (4):** `SsaInst`, `SsaBlock`, `SsaFunction` (3m), `SsaOptReport`
+- **Functions (7):** `run_ssa_gvn`, `run_ssa_cfg_dce`, `analyze_cfg_uniformity`, `inline_multi_stmt_wgsl_helpers`, `lower_wgsl_entry_points_to_ssa`, `analyze_wgsl_with_ssa_ir`, `apply_ssa_ir_optimizations_to_wgsl`
 
 ### `flint.render.mojo_to_wgsl` ([`src/flint/render/mojo_to_wgsl.mojo`](../src/flint/render/mojo_to_wgsl.mojo))
 Flint Pure-Mojo to WGSL Optimizing Shader Compiler & Static Safety Validator (`flint.render.mojo_to_wgsl`).
 - **Structs (3):** `WgslFieldLayout`, `WgslStructLayout`, `MojoWgslCompileResult`
-- **Functions (4):** `compute_wgsl_struct_layout`, `compile_mojo_shader_to_wgsl`, `sample_mojo_pbr_raymarch_shader`, `sample_mojo_compute_particle_shader`
+- **Functions (6):** `compute_wgsl_struct_layout`, `compile_mojo_shader_to_wgsl`, `sample_mojo_pbr_raymarch_shader`, `sample_mojo_compute_particle_shader`, `sample_mojo_texture_pbr_shader`, `sample_mojo_workgroup_reduce_shader`
+
+### `flint.render.mojo_vulkan_exec` ([`src/flint/render/mojo_vulkan_exec.mojo`](../src/flint/render/mojo_vulkan_exec.mojo))
+Real Vulkan hardware SPIR-V module validation & compute parity runner (Pure Mojo 1.3).
+- **Structs (2):** `VulkanSpvExecReport`, `VulkanGraphicsExecReport`
+- **Functions (6):** `verify_spirv_module_on_vulkan`, `run_vulkan_compute_spv_and_verify`, `run_vulkan_graphics_spv_and_verify`, `compute_rgba_psnr_mae`, `format_vulkan_exec_json`, `format_vulkan_gfx_json`
+
+### `flint.render.mojo_wgsl_report` ([`src/flint/render/mojo_wgsl_report.mojo`](../src/flint/render/mojo_wgsl_report.mojo))
+JSON report of a Mojo to WGSL compile, for the studio page and `flint web build`.
+- **Functions (1):** `compile_report_json`
 
 ### `flint.render.multiview_fit` ([`src/flint/render/multiview_fit.mojo`](../src/flint/render/multiview_fit.mojo))
 Sparse metric reconstruction from calibrated images with named pixel tracks.
@@ -4186,6 +4233,12 @@ Flint v5 Zero-Copy Swapchain & Unified Display Surface (`swapchain_surface.mojo`
 ### `flint.render.texture_bake` ([`src/flint/render/texture_bake.mojo`](../src/flint/render/texture_bake.mojo))
 CPU texture slots for the portable sketch exporter.
 - **Structs (1):** `TextureBake` (3m)
+
+### `flint.render.threert_hybrid_bridge` ([`src/flint/render/threert_hybrid_bridge.mojo`](../src/flint/render/threert_hybrid_bridge.mojo))
+Pure-Mojo ThreeRT Scene-Packet Bridge, CIE D65 CIELAB ΔE76 Perceptual Scorer,
+- **Structs (7):** `ThreeMaterialSpec`, `ThreeSceneNode`, `ThreeSceneGraph`, `ScenePacketBuffer`, `PerceptualDiffReport`, `TemporalHybridResult`, `ThreeRtBenchReport`
+- **Functions (16):** `parse_three_scene_json`, `pack_scene_graph_to_packet`, `srgb_to_linear_f64`, `linear_to_srgb_f64`, `rgb_linear_to_cielab_d65`, `auto_exposure_ev100`, `exposure_multiplier_from_ev100`, `compute_cielab_delta_e76`, `build_threert_scene`, `render_threert_raster_hdr`, `render_threert_hybrid_with_temporal`, `render_threert_hybrid_hdr`, `render_threert_reference_hdr`, `sample_threert_hybrid_compute_shader`, `run_threert_hybrid_benchmark`, `format_threert_bench_json`
+- **Comptimes (9):** `MAT_DIFFUSE`, `MAT_METAL`, `MAT_GLASS`, `MAT_CLEARCOAT`, `MAT_EMISSIVE`, `PRIM_GROUP`, `PRIM_SPHERE`, `PRIM_BOX`, `PRIM_CYLINDER`
 
 ### `flint.render.ui_cpu_raster` ([`src/flint/render/ui_cpu_raster.mojo`](../src/flint/render/ui_cpu_raster.mojo))
 Tier-0 CPU SIMD SDF UI Rasterizer (`flint.render.ui_cpu_raster`).
@@ -5133,7 +5186,7 @@ Flint SfM — Native Pure-Mojo 1.3 & MAX 26.8 GPU Photogrammetry / Structure-fro
 
 Freestanding Zero-Allocation Pure-Mojo WASM World Runtime (`flint.wasm`).
 
-**Stats:** 5 modules (100.0% documented), 7 structs, 0 traits, 83 functions, 49 comptimes.
+**Stats:** 7 modules (100.0% documented), 7 structs, 0 traits, 88 functions, 49 comptimes.
 
 ### `flint.wasm` ([`src/flint/wasm/__init__.mojo`](../src/flint/wasm/__init__.mojo))
 Freestanding Zero-Allocation Pure-Mojo WASM World Runtime (`flint.wasm`).
@@ -5147,6 +5200,13 @@ Freestanding Pure-Mojo `wasm32` Shared Linear-Memory Arena Allocator (`flint.was
 ### `flint.wasm.frame_delivery` ([`src/flint/wasm/frame_delivery.mojo`](../src/flint/wasm/frame_delivery.mojo))
 Web host ABI for the engine's stable, visibility-aware instance stream.
 - **Functions (4):** `flint_pack_instances`, `flint_view_ranges`, `flint_motion_ranges`, `flint_visibility_ahead`
+
+### `flint.wasm.heap_runtime` ([`src/flint/wasm/heap_runtime.mojo`](../src/flint/wasm/heap_runtime.mojo))
+Heap for freestanding `wasm32` modules that use `String` and `List` (`flint.wasm.heap_runtime`).
+- **Functions (5):** `aligned_alloc`, `aligned_free`, `flint_heap_alloc`, `flint_heap_free`, `multi3`
+
+### `flint.wasm.math_runtime` ([`src/flint/wasm/math_runtime.mojo`](../src/flint/wasm/math_runtime.mojo))
+Math library for `wasm32` modules that run outside a browser (`flint.wasm.math_runtime`).
 
 ### `flint.wasm.pcg_runtime` ([`src/flint/wasm/pcg_runtime.mojo`](../src/flint/wasm/pcg_runtime.mojo))
 Freestanding Zero-Allocation Pure-Mojo WASM Procedural `#remix=` World Runtime (`flint.wasm.pcg_runtime`).
@@ -5182,7 +5242,7 @@ Freestanding glTF accessor decoding and indexed triangle cluster bounds.
 
 Flint Pure-Mojo 1.2 Native ARM64 + x86_64 WebAssembly 2.0 W^X JIT Backend (`flint.wasm_jit`).
 
-**Stats:** 17 modules (100.0% documented), 23 structs, 0 traits, 34 functions, 66 comptimes.
+**Stats:** 17 modules (100.0% documented), 23 structs, 0 traits, 34 functions, 67 comptimes.
 
 ### `flint.wasm_jit` ([`src/flint/wasm_jit/__init__.mojo`](../src/flint/wasm_jit/__init__.mojo))
 Flint Pure-Mojo 1.2 Native ARM64 + x86_64 WebAssembly 2.0 W^X JIT Backend (`flint.wasm_jit`).
@@ -5255,7 +5315,7 @@ Exact per-fetched-opcode Wasm fuel, shared by both native backends.
 Shared ABI types, trap codes, and module input descriptors for Flint's Pure-Mojo Wasm 2.0 JIT (`flint.wasm_jit`).
 - **Structs (4):** `WasmJitCtx`, `WasmJitTypeSig` (1m), `WasmJitFuncInput`, `WasmJitModuleInput` (2m)
 - **Functions (16):** `jit_is_scalar_valtype`, `jit_is_supported_valtype`, `jit_valtype_slots`, `jit_read_u32_leb`, `jit_read_i32_leb`, `jit_read_i64_leb`, `jit_read_s33_leb`, `jit_sig_param_slots`, `jit_sig_result_slots`, `jit_type_sig_supported`, `jit_decode_blocktype`, `jit_read_u32_le`, `jit_read_u64_le`, `jit_skip_immediate`, `jit_count_entry_bb_ops`, `jit_compute_max_stack_depth`
-- **Comptimes (51):** `WASM_TRAP_NONE`, `WASM_TRAP_OUT_OF_FUEL`, `WASM_TRAP_CAPABILITY_DENIED`, `WASM_TRAP_DIV_BY_ZERO`, `WASM_TRAP_INVALID_OP`, `WASM_TRAP_BOUNDS`, `WASM_TRAP_MEMORY_OOB`, `WASM_TRAP_STACK_OVERFLOW`, `WASM_TRAP_UNREACHABLE`, `WASM_TRAP_INVALID_MODULE`, `WASM_TRAP_SIGNATURE_INVALID`, `WASM_TRAP_INT_OVERFLOW`, `WASM_VT_I32`, `WASM_VT_I64`, `WASM_VT_F32`, `WASM_VT_F64`, `WASM_VT_V128`, `WASM_VT_FUNCREF`, `WASM_VT_EXTERNREF`, `WASM_BT_VOID`, `JIT_MAX_CALL_DEPTH`, `JIT_VSTACK_SLOTS`, `JIT_MAX_LOCALS`, `JIT_MAX_PARAMS`, `JIT_MAX_RESULTS`, `JIT_BULK_OP_COPY`, `JIT_BULK_OP_FILL`, `JCTX_MEM_BASE`, `JCTX_MEM_SIZE`, `JCTX_GLOBALS_PTR`, `JCTX_FUEL`, `JCTX_ARGS_PTR`, `JCTX_RESULTS_PTR`, `JCTX_VSTACK_PTR`, `JCTX_TABLE_PTR`, `JCTX_TABLE_LEN`, `JCTX_FUNC_TYPES_PTR`, `JCTX_CALL_DEPTH`, `JCTX_TRAP_CODE`, `JCTX_ENTRY_SP`, `JCTX_HOST_CALL_FN`, `JCTX_MEM_GROW_FN`, `JCTX_MEM_BULK_FN`, `JCTX_VM_ADDR`, `JCTX_HOST_HANDLE`, `JCTX_EXPOSED_TIDS_ADDR`, `JCTX_MEM_CAP_PAGES`, `JCTX_FUNC_ADDRS_PTR`, `JCTX_N_IMPORTS`, `JCTX_N_TOTAL_FUNCS`, `JCTX_BYTES`
+- **Comptimes (52):** `WASM_TRAP_NONE`, `WASM_TRAP_OUT_OF_FUEL`, `WASM_TRAP_CAPABILITY_DENIED`, `WASM_TRAP_DIV_BY_ZERO`, `WASM_TRAP_INVALID_OP`, `WASM_TRAP_BOUNDS`, `WASM_TRAP_MEMORY_OOB`, `WASM_TRAP_STACK_OVERFLOW`, `WASM_TRAP_UNREACHABLE`, `WASM_TRAP_INVALID_MODULE`, `WASM_TRAP_SIGNATURE_INVALID`, `WASM_TRAP_INT_OVERFLOW`, `WASM_VT_I32`, `WASM_VT_I64`, `WASM_VT_F32`, `WASM_VT_F64`, `WASM_VT_V128`, `WASM_VT_FUNCREF`, `WASM_VT_EXTERNREF`, `WASM_BT_VOID`, `OWN_WASM`, `JIT_MAX_CALL_DEPTH`, `JIT_VSTACK_SLOTS`, `JIT_MAX_LOCALS`, `JIT_MAX_PARAMS`, `JIT_MAX_RESULTS`, `JIT_BULK_OP_COPY`, `JIT_BULK_OP_FILL`, `JCTX_MEM_BASE`, `JCTX_MEM_SIZE`, `JCTX_GLOBALS_PTR`, `JCTX_FUEL`, `JCTX_ARGS_PTR`, `JCTX_RESULTS_PTR`, `JCTX_VSTACK_PTR`, `JCTX_TABLE_PTR`, `JCTX_TABLE_LEN`, `JCTX_FUNC_TYPES_PTR`, `JCTX_CALL_DEPTH`, `JCTX_TRAP_CODE`, `JCTX_ENTRY_SP`, `JCTX_HOST_CALL_FN`, `JCTX_MEM_GROW_FN`, `JCTX_MEM_BULK_FN`, `JCTX_VM_ADDR`, `JCTX_HOST_HANDLE`, `JCTX_EXPOSED_TIDS_ADDR`, `JCTX_MEM_CAP_PAGES`, `JCTX_FUNC_ADDRS_PTR`, `JCTX_N_IMPORTS`, `JCTX_N_TOTAL_FUNCS`, `JCTX_BYTES`
 
 ### `flint.wasm_jit.x86_64` ([`src/flint/wasm_jit/x86_64.mojo`](../src/flint/wasm_jit/x86_64.mojo))
 Pure-Mojo 1.2 Native x86_64 (AMD64) WebAssembly 2.0 JIT Compiler (`flint.wasm_jit.x86_64`).

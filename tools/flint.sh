@@ -227,6 +227,11 @@ compute_opt_tag() {
     [[ "$emit_shared" != "1" ]] || opt_tag+="|shared=1"
     [[ "${FLINT_PACKAGE_LINE_TABLES:-0}" != 1 ]] || opt_tag+="|lines=1"
     [[ -z "${_flint_player_pin:-}" ]] || opt_tag+="|plugin_pubkey=${_flint_player_pin}"
+    # Studio enforces the project commit pin. A cached host from a previous
+    # checkout cannot open a newly scaffolded project, even with identical sources.
+    if [[ "${3:-}" == "${ROOT}/examples/studio/main.mojo" ]]; then
+        opt_tag+="|studio=$(_compute_flint_build_stamp)"
+    fi
     # Exclude build_stamp.mojo by default so regenerating build provenance does not bust every cached binary.
     if [[ "${FLINT_STAMP_IN_OPT_TAG:-0}" == "1" ]]; then
         local stamp_file="${ROOT}/src/flint/core/build_stamp.mojo"
@@ -254,7 +259,7 @@ is_binary_fresh() {
     fi
     [[ -f "${out}.opt" ]] || return 1
     local opt_tag
-    opt_tag="$(compute_opt_tag "$opt" "$emit_shared")"
+    opt_tag="$(compute_opt_tag "$opt" "$emit_shared" "$src")"
     local prev_opt
     prev_opt="$(cat "${out}.opt" 2>/dev/null || true)"
     [[ "$prev_opt" == "$opt_tag" ]] || return 1
@@ -575,7 +580,7 @@ compile_mojo() {
     fi
     local opt_tmp="${stage_dir}/$(basename "$out").opt"
     local opt_tag
-    opt_tag="$(FLINT_USE_MOJOPKG="$use_mojopkg" compute_opt_tag "$opt" "$emit_shared")"
+    opt_tag="$(FLINT_USE_MOJOPKG="$use_mojopkg" compute_opt_tag "$opt" "$emit_shared" "$src")"
     printf '%s\n' "$opt_tag" > "$opt_tmp"
     mv -f "$tmp" "$out"
     mv -f "$opt_tmp" "${out}.opt"
@@ -4558,7 +4563,7 @@ PY
 }
 
 _flint_sketch_file_sig() {
-    python3 -B "${ROOT}/tools/sketch_sources.py" signature "$1"
+    python3 -B "${ROOT}/tools/sketch_sources.py" signature "$@"
 }
 
 _flint_sketch_emit_diag() {
@@ -5150,12 +5155,11 @@ cmd_sketch() {
     elif (( headless_arg )) && command -v nice >/dev/null 2>&1; then
         # Software Vulkan can occupy every core while the next guest builds.
         # Let the compiler run ahead of the headless preview's worker threads.
-        host_command=(nice -n 5 "${host_command[@]}")
+        host_command=(env LP_NUM_THREADS="${LP_NUM_THREADS:-3}" nice -n 5 "${host_command[@]}")
     fi
     (cd "$CALLER_PWD" && exec "${host_command[@]}") &
     host_pid=$!
 
-    local need_sig_check=0
     while true; do
         if ! kill -0 "$host_pid" 2>/dev/null; then
             local hrc=0
@@ -5165,41 +5169,36 @@ cmd_sketch() {
             _sketch_cleanup
             return "$hrc"
         fi
-        need_sig_check=0
+        local cur_sig=""
         if [[ "$use_inotify" -eq 1 ]]; then
             if ! kill -0 "$inotify_pid" 2>/dev/null; then
                 use_inotify=0
                 inotify_pid=0
                 exec 3<&- 2>/dev/null || true
-                sleep 0.10
-                need_sig_check=1
-            else
-                local _ev=""
-                if IFS= read -r -t 0.25 _ev <&3; then
-                    while IFS= read -r -t 0.02 _ev <&3; do :; done
-                    need_sig_check=1
-                fi
+                continue
             fi
-        else
-            sleep 0.10
-            need_sig_check=1
-        fi
-        if [[ "$need_sig_check" -eq 1 ]]; then
-            local cur_sig=""
+            local _ev=""
+            if ! IFS= read -r -t 0.25 _ev <&3; then
+                continue
+            fi
+            while IFS= read -r -t 0.02 _ev <&3; do :; done
             cur_sig="$(_flint_sketch_file_sig "$art_abs")"
-            if [[ "$cur_sig" != "missing" && "$cur_sig" != "$last_sig" ]]; then
-                last_sig="$cur_sig"
-                if [[ "$cur_sig" == 0:* ]]; then
-                    sleep 0.02
-                    cur_sig="$(_flint_sketch_file_sig "$art_abs")"
-                    [[ "$cur_sig" != "missing" ]] && last_sig="$cur_sig"
-                fi
-                echo "[Flint Sketch] Change detected; hot-reloading (${opt}) ..."
-                if _compile_sketch_guest; then
-                    echo "[Flint Sketch] Reloaded ${so_path#${ROOT}/}."
-                else
-                    echo "[Flint Sketch] Compile failed; keeping previous live sketch." >&2
-                fi
+        else
+            cur_sig="$(_flint_sketch_file_sig "$art_abs" "$last_sig")"
+        fi
+        [[ -n "$cur_sig" ]] || continue
+        if [[ "$cur_sig" != "missing" && "$cur_sig" != "$last_sig" ]]; then
+            last_sig="$cur_sig"
+            if [[ "$cur_sig" == 0:* ]]; then
+                sleep 0.02
+                cur_sig="$(_flint_sketch_file_sig "$art_abs")"
+                [[ "$cur_sig" != "missing" ]] && last_sig="$cur_sig"
+            fi
+            echo "[Flint Sketch] Change detected; hot-reloading (${opt}) ..."
+            if _compile_sketch_guest; then
+                echo "[Flint Sketch] Reloaded ${so_path#${ROOT}/}."
+            else
+                echo "[Flint Sketch] Compile failed; keeping previous live sketch." >&2
             fi
         fi
     done
