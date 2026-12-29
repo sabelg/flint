@@ -1,6 +1,6 @@
 # Flint Engine v5 / v6
 
-**Flint** (`flint`) is a standalone, **zero-C-dependency**, pure **Mojo 1.3** 2D & 3D game engine, AI-native Studio, and Creative 3D authoring platform (~830k LOC across 31 subpackages under `src/flint/`).
+**Flint** (`flint`) is a standalone, **zero-C-dependency**, pure **Mojo 1.3** 2D & 3D game engine, Vulkan 1.3 & WebGPU renderer, exact CAD B-Rep/STEP kernel, character animation suite, and AI-native MCP Studio (**962 Mojo modules across 34 subpackages** under `src/flint/`).
 
 Every subsystem — from native **Linux (Wayland/X11/DRM-KMS)**, **macOS (Cocoa/CoreAudio/MoltenVK)**, **Windows (Win32/WASAPI)**, **iOS**, **Android APK**, and **Web (WebGL2/WebGPU + freestanding `wasm32`)** platform backends, `futex` work-stealing job graphs, generational hybrid archetype/sparse-set ECS (`flint.ecs`), TrueType/OpenType SDF font baking, glTF 2.0 / OpenUSD PBR & skeletal animation, XPBD/TGS physics solvers, Recast-style NavMesh & ORCA crowds, **Pure-Mojo ARM64 & x86_64 W^X WebAssembly 2.0 JIT mod sandboxing (`flint.wasm_jit`)**, and LDR/HDR-FLIP perceptual image diffing, all the way down to **Vulkan 1.3 dynamic rendering with hand-emitted SPIR-V shaders (`flint.render`)**, **pure-Mojo WGSL / GLSL ES 3.00 transpilation**, and **MAX GPU neural-graphics & physical-AI kernels (`flint.ml`)** — is written in 100% pure Mojo.
 
@@ -27,6 +27,12 @@ flint publish web --project .             # builds hosted HTML, OG card, <flint-
 
 ## Highlights & v5 Superpowers
 
+- **Pure-Mojo `flint web` Toolchain & Mojo → WGSL / Full-Body SPIR-V 1.5 Compiler (`tools/flint_web.py`, `flint.render.mojo_to_wgsl`)**:
+  - One-command Pure-Mojo web apps: `flint web new|check|build|dev|run|deploy` compiles `app.mojo` → `app.wasm` (benchmarkable headlessly via Flint's ARM64/x86-64 Wasm JIT with `flint web run`) and `shaders/*.mojo` → validated WebGPU WGSL + optional full-body SPIR-V 1.5 `.spv` binaries with compile-time reserved-keyword checks and typed uniform packing.
+- **v6 CAD B-Rep Kernel, Co-Edit CAD Agent, ThreeRT Hybrid RT & Character Animation (`flint cad`, `flint cad-agent`, `flint threert`, `flint anim`, `flint figure`)**:
+  - Exact Shewchuk predicates, Radial-Edge B-Rep, curved NURBS/SSI booleans, G2 rolling-ball fillets, STEP AP242/IGES/3MF/DXF/PDF, **39-op native CLI & MCP server**, CADIO-parity co-edit CAD agent with `allow_paths` sandbox & E1–E4 verification, ThreeRT flat Scene-Packet Bridge & CIE D65 CIELAB `ΔE76` Hybrid RT benchmark, **Neko-Animator** 6-ecosystem auto-rig / analytic 2-bone IK / zero-slide timeline pinning / binary `.glb` baker, and **`flint figure`** cross-section rigged characters.
+- **Live Zero-Dependency WebGPU Studios (`examples/`)**:
+  - [Flint Animator](https://flint-animator.netlify.app) (`examples/flint_animator`) · [Flint PathTracer](https://flint-pathtracer.netlify.app) (`examples/flint_pathtracer`) · [Flint PBR Viewer](https://flint-pbr-viewer.netlify.app) (`examples/flint_pbr_viewer`) · [Flint Mojo→WGSL Studio](https://flint-mojo-wgsl.netlify.app) (`examples/flint_mojo_wgsl`).
 - **Closed-Loop AI-Native Studio & MCP v2 (`flint.studio`, `flint.devtools`)**:
   - Visual editor (`flint studio`), in-game `TweakPanel` (`F6`), `~` `DevConsole`, `F2` profiler, `F3` memory inspector, `inotify` hot reload, `LDR-FLIP` perceptual diffing, and an `AF_UNIX`/stdio **MCP v2** JSON-RPC server (`flint mcp`) with inline base64 PNG `render.capture_multiview` + Set-of-Mark badges, `scene.inspect_semantic`, deterministic `scene.solve_layout`, `tweaks.list`/`tweaks.set`, live `flint://` resources, and 100×-realtime `pie.run_playtest`.
 - **ShaderDsl v2 Multi-Target Transpiler & Stylized Lookdev (`flint.render`)**:
