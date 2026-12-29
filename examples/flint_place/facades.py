@@ -277,7 +277,7 @@ for f in out:
             i, j = (1, 2) if q[0] == 'e' else (1, 3); q[i] = rd(max(q[i], -.95)); q[j] = rd(min(q[j], f.w + .95) if q[j] < 60 else f.w)
 W['extra']['facades'] = [[rd(f.c[0]), rd(f.c[1]), rd(f.n[0]), rd(f.n[1]), rd(f.w), rd(f.foot), rd(f.top), f.mat, f.col, f.parts + ([['R', f.raw['r'], f.raw['w']]] if f.raw['r'] or f.raw['w'] else []), i % 61 + 1] for i, f in enumerate(out)]
 if os.path.exists(f'{P}/street.txt'):  # small things seen in the open street photographs: road x z x z (where twin lamps stand), lamp x z angle, line kind x z x z (0 boards, 3 pickets, 9 only solid)
-    M_ = W['extra']['more']; n0_ = W['extra'].setdefault('line0', len(M_['line'])); M_['line'] = M_['line'][:n0_]; M_['line'] = [[0, *q[1:]] if q[0] == 8 else q for q in M_['line']]; E_ = W['extra']['east'] = {'p': [], 'lamps': []}
+    M_ = W['extra']['more']; n0_ = W['extra'].setdefault('line0', len(M_['line'])); M_['line'] = M_['line'][:n0_]; M_['line'] = [[0, *q[1:]] if q[0] in (8, 9) else q for q in M_['line']]; E_ = W['extra']['east'] = {'p': [], 'lamps': []}
     for l in open(f'{P}/street.txt'):
         q = l.split()
         if not q or q[0][0] == '%': continue
@@ -287,5 +287,8 @@ if os.path.exists(f'{P}/street.txt'):  # small things seen in the open street ph
         elif q[0] in ('mesh', 'iron'):  # x z reach: board fences there are dark wire ones
             for e in M_['line'][:n0_]:
                 if e[0] == 0 and all(np.hypot(e[i] - v[0], e[i + 1] - v[1]) < v[2] for i in range(1, len(e) - 1, 2)): e[0] = 8 if q[0] == 'mesh' else 5
+        elif q[0] == 'split':  # x z reach: board fences there are low rail fences (drawn by parkthings.py)
+            for e in M_['line'][:n0_]:
+                if e[0] == 0 and all(np.hypot(e[i] - v[0], e[i + 1] - v[1]) < v[2] for i in range(1, len(e) - 1, 2)): e[0] = 9; E_.setdefault('split', []).append(e[1:])
         elif q[0] == 'line': M_['line'].append([int(v[0]), *v[1:]])
 json.dump(W, open(F, 'w'), separators=(',', ':'), ensure_ascii=False); print(len(out), 'fronts,', sum(len(f.parts) for f in out), 'parts; shop fronts', a, '->', len(W['signs']), 'marks', b, '->', len(W['marks']))

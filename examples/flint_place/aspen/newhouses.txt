@@ -34,3 +34,5 @@ new 4219 2553 9
 box 2403.4 4210.8 2553 4224 2546 4227.5 2553 4213.2 2560.7
 new 4318 3023 17
 tent 2404.2 2407.4 4318 3007.8 4303 3023 4319.4 3039.2 4333.2 3025.4 % the theatre tent in the Rio Grande park
+% East Hopkins at Monarch: the old corner cottage stands apart from its taller neighbour in the City's drawn roofs
+take 3999 3286 9
