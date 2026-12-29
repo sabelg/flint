@@ -1,0 +1,111 @@
+{
+ "id": "water_tank_round",
+ "label": "Round polyethylene water tank",
+ "match": {
+  "category": [
+   "irrigation"
+  ],
+  "name": "tank \\(round\\)|round .*tank"
+ },
+ "generator": "solid",
+ "model": "water_tank_round.flmodel",
+ "attributes": {
+  "height_m": {
+   "sources": [
+    [
+     "site.height_m",
+     "estimated",
+     ""
+    ],
+    [
+     "attrs.height_m",
+     "estimated",
+     "top of its Phase II representation"
+    ]
+   ],
+   "default": [
+    1.8,
+    "inferred",
+    "class default"
+   ],
+   "min": 0.8,
+   "max": 4,
+   "unit": "m"
+  },
+  "diameter_m": {
+   "sources": [
+    [
+     "site.diameter_m",
+     "estimated",
+     ""
+    ]
+   ],
+   "default": [
+    "0.93 * height_m",
+    "inferred",
+    "class proportion"
+   ],
+   "min": 0.6,
+   "max": 4,
+   "unit": "m"
+  },
+  "colour": {
+   "sources": [
+    [
+     "site.colour",
+     "observed",
+     ""
+    ]
+   ],
+   "default": [
+    [
+     0.8,
+     0.74,
+     0.56
+    ],
+    "inferred",
+    "class default"
+   ]
+  },
+  "lid": {
+   "sources": [
+    [
+     "site.lid",
+     "observed",
+     ""
+    ]
+   ],
+   "default": [
+    "closed",
+    "inferred",
+    "class default"
+   ]
+  },
+  "wall_thickness": {
+   "default": [
+    "not modelled",
+    "generated",
+    "shell only"
+   ]
+  },
+  "far_side": {
+   "default": [
+    "by rotational symmetry",
+    "inferred",
+    "35 % of the surface was never photographed"
+   ]
+  }
+ },
+ "emit": {
+  "roughness": 0.5,
+  "metallic": 0.0
+ },
+ "clearance_m": 1.2,
+ "knowledge": [
+  "Rotationally moulded tanks have a cylindrical wall, a ribbed conical shoulder and a round manhole; rib count is generated."
+ ],
+ "derive": {
+  "R": "0.5*diameter_m",
+  "H": "height_m"
+ }
+}

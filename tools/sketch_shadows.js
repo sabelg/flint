@@ -1,8 +1,8 @@
 // A directional or perspective spot depth pass. Allocate only enabled maps.
-function createFlintShadows(gl, shader, local = false) {
+function createFlintShadows(gl, shader, local = false, mapSize = 1024) {
   const textureUnit = local ? gl.TEXTURE7 : gl.TEXTURE5;
   let lightIndex = -1, dirty = true;
-  const size = 1024;
+  const size = Math.min(8192, Math.max(256, mapSize | 0 || 1024));
   const matrix = new Float32Array(16), center = [0, 0, 0];
   let extent = 1, strength = 0, pass, depth, target, uniforms;
 

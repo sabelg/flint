@@ -1,0 +1,17 @@
+{
+ "id": "broadleaf_tree",
+ "label": "Broadleaf tree (species not identified)",
+ "match": {"category": ["tree", "shrub"]},
+ "generator": "canopy",
+ "attributes": {
+  "species": {"confirm": true, "default": ["not identified", "inferred", "no close photograph of leaves or bark"]},
+  "height_m": {"sources": [["attrs.height_m", "estimated", "top of its dense points above the terrain"]], "default": [6.0, "inferred", "class default"], "min": 1.5, "max": 25, "unit": "m"},
+  "crown_diameter_m": {"sources": [["attrs.canopy_diameter_m", "estimated", "canopy outline in the orthophoto"]], "default": [4.0, "inferred", "class default"], "min": 1.0, "max": 20, "unit": "m"},
+  "trunk_height_m": {"default": ["0.3 * height_m", "inferred", "trunk hidden under the canopy in every photograph"], "unit": "m"},
+  "branching": {"default": ["procedural", "generated", "space-colonization skeleton inside the measured crown envelope"]},
+  "leaves": {"default": ["procedural", "generated", "generic broadleaf sprigs; colour sampled from the site photographs"]}
+ },
+ "emit": {"height": "height_m", "radius": "max(0.5 * crown_diameter_m, 0.28 * height_m)", "trunk": "trunk_height_m", "density": "1.0", "leaf": "min(0.75, 0.3 + 0.07 * crown_diameter_m)", "seed": "seed", "leaf_tint": [1.35, 1.4, 1.2], "wood_tint": [0.62, 0.55, 0.46]},
+ "clearance_m": 0.6,
+ "knowledge": ["Shape follows the measured height and canopy width only; species, trunk and branch structure are not known from the capture."]
+}

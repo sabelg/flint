@@ -1,5 +1,5 @@
 // CPU storage and optional WebGL uploads for meshes edited by the Wasm callback.
-function makeFlintGeometry(gl, geometry, draws, firstHandle = draws.length) {
+function makeFlintGeometry(gl, geometry, draws, firstHandle = draws.length, gpu = null) {
   const maxElements = 1 << 20, maxMeshes = 4096;
   let ownedVertices = 0, ownedTriangles = 0, ownedMeshes = 0;
   let sums = new Float64Array(0);
@@ -107,13 +107,14 @@ function makeFlintGeometry(gl, geometry, draws, firstHandle = draws.length) {
     return handle;
   }
 
-  function releaseStorage(mesh) {
+  function releaseStorage(mesh, id) {
     pending.delete(mesh);
     owned.delete(mesh);
-    if (mesh.buffers) {
+    if (mesh.buffers && gl) {
       gl.deleteVertexArray(mesh.vao);
       for (const buffer of Object.values(mesh.buffers)) gl.deleteBuffer(buffer);
     }
+    if (gpu) gpu.removeMesh(id);
     ownedVertices -= mesh.vertices;
     ownedTriangles -= triangleCount(mesh);
     ownedMeshes--;
@@ -127,7 +128,7 @@ function makeFlintGeometry(gl, geometry, draws, firstHandle = draws.length) {
     if(mesh.references>1)mesh.references--;
     else{
       if(mesh.shareKey)shared.delete(mesh.shareKey);
-      releaseStorage(mesh);
+      releaseStorage(mesh, id);
       geometry[id]=null;
       freeGeometry.push(id);
     }
@@ -365,7 +366,7 @@ function makeFlintGeometry(gl, geometry, draws, firstHandle = draws.length) {
         draw.id=storeGeometry(next);
       }else{
         if(original.shareKey)shared.delete(original.shareKey);
-        releaseStorage(original);
+        releaseStorage(original, draw.id);
         geometry[draw.id]=next;
       }
     },
@@ -386,6 +387,7 @@ function makeFlintGeometry(gl, geometry, draws, firstHandle = draws.length) {
     },
     restore(context=gl) {
       gl=context;
+      if (gl) gpu = null;
       for (const mesh of owned) {
         mesh.buffers = null;
         pending.add(mesh);

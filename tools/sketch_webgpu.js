@@ -1166,7 +1166,7 @@ fn fs_water(inp: WaterVsOut) -> @location(0) vec4<f32> {
 
 const FLINT_WEBGPU_WATER_WGSL = buildWaterWGSL(false);
 
-function buildPostWGSL(useF16 = false) {
+function buildPostWGSL(useF16 = false, captureColor = false) {
   return /* wgsl */ `${_f16Prelude(useF16)}
 override BLOOM_FUSED_MIP1: bool = false;
 
@@ -1345,7 +1345,7 @@ fn fs_post(inp: VsOut) -> @location(0) vec4<f32> {
     ldr = mix(ldr, ldr * ink_hatch, clamp(half(post.kuwahara_hatch_size.y), half(0.0), half(1.0)));
   }
 
-  return vec4<f32>(vec3<f32>(ldr), 1.0);
+  return vec4<f32>(vec3<f32>(${captureColor ? "hdr" : "ldr"}), 1.0);
 }
 `;
 }
@@ -2730,6 +2730,7 @@ ${texFetchBlock}
     let fog_col = half3(frame.sky_horizon.rgb) + sun_rgb * (mie * half(frame.sun_dir_strength.w * 0.2));
     color = mix(color, fog_col, clamp(fog_t, half(0.0), half(0.92)));
   }
+  ${options.captureColor ? "color = base_color;" : ""}
   ${sectionClip ? `// Apply section capping after texture sampling and subgroup operations.
   if (frame.section_min.w > 0.5) {
     if (any(inp.world_pos < frame.section_min.xyz) || any(inp.world_pos > frame.section_max.xyz)) {
@@ -4089,7 +4090,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
   let clusterBindGroup = null;
   try {
     const fuseBloomMip1 = (useSpdBloom || useGraphicsBloom) ? 1 : 0;
-    const postMod = await _createValidatedShaderModule({ code: buildPostWGSL(hasF16) }, "flint-post");
+    const postMod = await _createValidatedShaderModule({ code: buildPostWGSL(hasF16, options.captureColor) }, "flint-post");
     postPipeline = await device.createRenderPipelineAsync({
       layout: postPipelineLayout,
       vertex: { module: postMod, entryPoint: "vs_post" },
@@ -4993,6 +4994,16 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     return remapped;
   }
 
+  function removeMesh(meshId) {
+    const mesh = gpuMeshes.get(meshId);
+    if (!mesh) return;
+    mesh.posBuffer?.destroy?.();
+    mesh.attrBuffer?.destroy?.();
+    mesh.indexBuffer?.destroy?.();
+    mesh.shadowIndexBuffer?.destroy?.();
+    gpuMeshes.delete(meshId);
+  }
+
   function uploadMesh(meshId, mesh) {
     if (!mesh?.source?.positions) return null;
     const { positions, indices } = mesh.source;
@@ -5013,12 +5024,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       prev.attrStride === packed.attrStride &&
       prev.indexCount === (indices?.length || 0)
     );
-    if (prev && !reuse) {
-      prev.posBuffer?.destroy?.();
-      prev.attrBuffer?.destroy?.();
-      prev.indexBuffer?.destroy?.();
-      prev.shadowIndexBuffer?.destroy?.();
-    }
+    if (prev && !reuse) removeMesh(meshId);
     const posByteLen = Math.max(12, (packed.posF32.byteLength + 3) & ~3);
     const attrByteLen = Math.max(packed.attrStride, (packed.attrBuf.byteLength + 3) & ~3);
     const posBuffer = reuse ? prev.posBuffer : device.createBuffer({
@@ -5213,7 +5219,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
   }
 
   async function registerCustomShader(id, wgslSnippet, name = "custom", initialParams = null) {
-    const built = buildWebGPUSurfaceModule(wgslSnippet, { name, f16: hasF16, subgroups: hasSubgroups });
+    const built = buildWebGPUSurfaceModule(wgslSnippet, { name, captureColor: options.captureColor, f16: hasF16, subgroups: hasSubgroups });
     const mod = await _createValidatedShaderModule({ code: built.code }, `flint-custom-${name}`);
     const customWritesOpacity = built.hasCustom && /\bopacity\s*=/.test(String(wgslSnippet || "")) &&
       !/\bopacity\s*=\s*1\.0?\s*;/.test(String(wgslSnippet || ""));
@@ -5257,7 +5263,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     if (id === -1 && !built.hasCustom) {
       specializedPipelines.clear();
       const variant = async (mainPass, unmapped, fastShading, storageMat = false, depthPrepass = false) => {
-        const source = buildWebGPUSurfaceModule("", { mainPass, unmapped, fastShading, storageMat, f16: hasF16, subgroups: hasSubgroups });
+        const source = buildWebGPUSurfaceModule("", { mainPass, unmapped, fastShading, storageMat, captureColor: options.captureColor, f16: hasF16, subgroups: hasSubgroups });
         const label = "flint-surface-" + (mainPass ? "early" : "clip") + (unmapped ? "-plain" : "-mapped") + (fastShading ? "-simple" : "") + (storageMat ? "-sto" : "") + (depthPrepass ? "-zpre" : "");
         const module = await _createValidatedShaderModule({ code: source.code }, label);
         if (mainPass && !unmapped && !fastShading && !storageMat && !depthPrepass) defaultMainMod = module;
@@ -5353,7 +5359,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     oitPipelinesF32Uv.delete(id);
     // R5: Compile opt-in Weighted Blended OIT MRT pipelines (accum rgba16float ONE/ONE + reveal r8unorm ZERO/ONE_MINUS_SRC_ALPHA)
     try {
-      const oitBuilt = buildWebGPUSurfaceModule(wgslSnippet, { name: `${name}_oit`, mainPass: true, f16: hasF16, subgroups: hasSubgroups, oit: true });
+      const oitBuilt = buildWebGPUSurfaceModule(wgslSnippet, { name: `${name}_oit`, mainPass: true, captureColor: options.captureColor, f16: hasF16, subgroups: hasSubgroups, oit: true });
       const oitMod = await _createValidatedShaderModule({ code: oitBuilt.code }, `flint-oit-${name}`);
       const oitTargets = [
         {
@@ -5646,7 +5652,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     const r = ((argb >>> 16) & 255) / 255;
     const g = ((argb >>> 8) & 255) / 255;
     const b = (argb & 255) / 255;
-    return [r * r, g * g, b * b];
+    return options.captureColor ? [r, g, b] : [r * r, g * g, b * b];
   }
 
   // Each cache holds one exact sequence of commands. Resource identities,
@@ -7731,7 +7737,9 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
             view: hdrView,
             loadOp: "clear",
             storeOp: "store",
-            clearValue: { r: skyBot[0], g: skyBot[1], b: skyBot[2], a: 1.0 },
+            clearValue: options.captureColor
+              ? { r: skyTop[0], g: skyTop[1], b: skyTop[2], a: 1.0 }
+              : { r: skyBot[0], g: skyBot[1], b: skyBot[2], a: 1.0 },
           },
         ],
         depthStencilAttachment: {
@@ -7779,7 +7787,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
         opaqueSection(split ? opaqueDraws.slice(split) : opaqueDraws, mainBundles);
       }
       // Late-Sky Early-Z: draw sky AFTER opaque geometry and BEFORE transparents (z = 0.999999, less-equal)
-      if (skyPipeline && frameBindGroup) {
+      if (!options.captureColor && skyPipeline && frameBindGroup) {
         mainPass.setPipeline(skyPipeline);
         mainPass.setBindGroup(0, frameBindGroup);
         mainPass.draw(3, 1, 0, 0);
@@ -8194,6 +8202,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     // Pass 3: AgX + 3D LUT + Stylized Post -> Live Swapchain Canvas Present
     // Use postFastPipeline targeting *-srgb swapchain view for FREE hardware sRGB OETF when LUT/ink/kuwahara/hatch are off!
     const useFastPost = Boolean(
+      !options.captureColor &&
       !outputTexture &&
       !useOitThisFrame &&
       srgbViewSupported &&
@@ -8760,6 +8769,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     registerCustomShader,
     registerImageEffect,
     uploadMesh,
+    removeMesh,
     uploadTexture,
     uploadTextureSubRect,
     uploadCompressedTexture,

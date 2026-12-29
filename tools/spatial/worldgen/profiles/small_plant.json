@@ -1,0 +1,15 @@
+{
+ "id": "small_plant",
+ "label": "Small plant (unclassified)",
+ "match": {"category": ["plant"], "max": {"height_m": 2.5}},
+ "generator": "plant",
+ "attributes": {
+  "species": {"confirm": true, "default": ["unclassified", "inferred", "green region with no further evidence"]},
+  "height_m": {"sources": [["attrs.height_m", "estimated", "top of its Phase II points above the terrain"]], "default": [0.35, "inferred", "class default"], "min": 0.15, "max": 1.2, "unit": "m"},
+  "crown_diameter_m": {"sources": [["attrs.canopy_diameter_m", "estimated", "green region in the orthophoto"]], "default": [0.4, "inferred", "class default"], "min": 0.2, "max": 1.2, "unit": "m"},
+  "leaves": {"default": ["procedural", "generated", "generic leafy shoots"]}
+ },
+ "emit": {"height": "height_m", "radius": "0.5 * crown_diameter_m", "seed": "seed", "leaf_tint": [1.9, 2.0, 1.5]},
+ "clearance_m": 0.3,
+ "knowledge": ["Drawn as a generic low leafy plant. It is not claimed to be a crop or a weed."]
+}

@@ -1,0 +1,17 @@
+# Round moulded water tank. R = diameter / 2, H = height. Values in braces are filled by compile_world.py.
+assembly 1
+material shell {colour[0]} {colour[1]} {colour[2]} 0.0 0.5
+material dark 0.03 0.035 0.04 0.0 0.9
+part body material shell
+  lathe 56 0 0 {R*0.985} 0 {R} {H*0.02} {R} {H*0.65} {R*0.94} {H*0.69} {R*0.42} {H*0.915} {R*0.39} {H*0.935} {R*0.39} {H} {R*0.34} {H} {R*0.34} {H*0.88} 0 {H*0.88}
+end
+part water material dark
+  lathe 24 0 0 {R*0.34} 0 {R*0.34} 0.02 0 0.02
+end
+part rib material shell
+  sweep -0.018 0 0.018 0 0.018 0.03 -0.018 0.03 path 0 {H*0.915} 0 {R*0.26} {H*0.8025} 0 {R*0.52} {H*0.69} 0
+end
+place tank body
+place inside water parent tank at 0 {H*0.885} 0
+radial rib rib 12 {R*0.42} parent tank
+label tank Round water tank

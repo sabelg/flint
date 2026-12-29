@@ -1,0 +1,14 @@
+{
+ "id": "hose_line",
+ "label": "Irrigation hose",
+ "match": {"category": ["irrigation"], "name": "[Hh]ose"},
+ "generator": "line",
+ "attributes": {
+  "route": {"sources": [["attrs.polyline", "observed", "traced on the orthophoto"]]},
+  "diameter_m": {"default": [0.03, "inferred", "typical 1 inch hose; 1 to 3 pixels wide in the photographs"], "unit": "m"},
+  "colour": {"sources": [["site.colour", "observed", ""]], "default": [[0.08, 0.2, 0.62], "inferred", "class default"]}
+ },
+ "emit": {"radius": "0.5 * diameter_m", "color": "colour"},
+ "clearance_m": 0.1,
+ "knowledge": ["Only the traced route is evidence; small bends between the traced points are not represented."]
+}

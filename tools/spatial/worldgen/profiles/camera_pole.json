@@ -1,0 +1,176 @@
+{
+ "id": "camera_pole",
+ "label": "Security camera pole",
+ "match": {
+  "category": [
+   "pole"
+  ]
+ },
+ "generator": "solid",
+ "model": "camera_pole.flmodel",
+ "attributes": {
+  "height_m": {
+   "sources": [
+    [
+     "site.height_m",
+     "estimated",
+     ""
+    ],
+    [
+     "attrs.height_m",
+     "estimated",
+     "top of its Phase II volume"
+    ]
+   ],
+   "default": [
+    5.0,
+    "inferred",
+    "class default"
+   ],
+   "min": 2,
+   "max": 12,
+   "unit": "m"
+  },
+  "section_m": {
+   "sources": [
+    [
+     "site.section_m",
+     "estimated",
+     ""
+    ]
+   ],
+   "default": [
+    0.09,
+    "inferred",
+    "typical square steel tube"
+   ],
+   "unit": "m"
+  },
+  "arm_length_m": {
+   "sources": [
+    [
+     "site.arm_length_m",
+     "estimated",
+     ""
+    ]
+   ],
+   "default": [
+    1.0,
+    "inferred",
+    "class default"
+   ],
+   "unit": "m"
+  },
+  "arm_bearing_deg": {
+   "sources": [
+    [
+     "site.arm_bearing_deg",
+     "estimated",
+     ""
+    ]
+   ],
+   "default": [
+    90,
+    "inferred",
+    "unknown"
+   ],
+   "unit": "deg"
+  },
+  "orientation_deg": {
+   "sources": [
+    [
+     "site.arm_bearing_deg",
+     "estimated",
+     ""
+    ]
+   ],
+   "default": [
+    90,
+    "inferred",
+    "unknown"
+   ],
+   "unit": "deg"
+  },
+  "camera": {
+   "sources": [
+    [
+     "site.camera",
+     "observed",
+     ""
+    ]
+   ],
+   "default": [
+    "dome camera",
+    "inferred",
+    "class default"
+   ]
+  },
+  "solar_panel": {
+   "sources": [
+    [
+     "site.solar_panel",
+     "observed",
+     ""
+    ]
+   ],
+   "default": [
+    "none seen",
+    "inferred",
+    "not visible"
+   ]
+  },
+  "panel_offset_m": {
+   "sources": [
+    [
+     "site.panel_offset_m",
+     "estimated",
+     ""
+    ]
+   ],
+   "default": [
+    1.2,
+    "inferred",
+    "class default"
+   ],
+   "unit": "m"
+  },
+  "panel_bearing_deg": {
+   "sources": [
+    [
+     "site.panel_bearing_deg",
+     "estimated",
+     ""
+    ]
+   ],
+   "default": [
+    200,
+    "inferred",
+    "unknown"
+   ],
+   "unit": "deg"
+  },
+  "fixings": {
+   "default": [
+    "generated",
+    "generated",
+    "brackets, brace and base plate follow common practice; not individually observed"
+   ]
+  }
+ },
+ "emit": {
+  "roughness": 0.4,
+  "metallic": 0.0
+ },
+ "clearance_m": 0.7,
+ "knowledge": [
+  "Pole, arm and brace are galvanised steel; the camera is a white PTZ dome hanging from the arm end."
+ ],
+ "derive": {
+  "H": "height_m",
+  "s": "section_m",
+  "A": "arm_length_m",
+  "px": "panel_offset_m*cos(radians(panel_bearing_deg-arm_bearing_deg))",
+  "pz": "panel_offset_m*sin(radians(panel_bearing_deg-arm_bearing_deg))",
+  "pyaw": "panel_bearing_deg-arm_bearing_deg+90"
+ }
+}

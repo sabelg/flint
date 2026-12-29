@@ -1,0 +1,315 @@
+<!doctype html>
+<html lang="es">
+  <link rel="icon" href="data:," /><meta charset="utf-8" /><meta
+    name="viewport"
+    content="width=device-width,initial-scale=1"
+  />
+  <title>Flint Studio</title
+  ><link rel="stylesheet" href="/ui/studio.css" />
+  <header>
+    <a class="brand" href="/">Flint<span> / Studio</span></a>
+    <a id="secure" hidden>Usar HTTPS privado ↗</a>
+    <nav aria-label="Espacio de trabajo">
+      <button id="library" aria-pressed="true">Proyectos</button
+      ><button id="inspector" aria-pressed="true">Inspector</button
+      ><a href="/docs">API ↗</a>
+    </nav>
+  </header>
+  <main>
+    <section id="login" hidden>
+      <h1>Estudio privado</h1>
+      <p>Introduce el código temporal emitido por el operador de Flint.</p>
+      <form id="loginform">
+        <label
+          >Código de acceso<input
+            id="code"
+            type="password"
+            autocomplete="one-time-code"
+            required /></label
+        ><button>Entrar</button>
+      </form>
+    </section>
+    <div id="studio" hidden>
+      <section class="workspace">
+        <aside class="library">
+          <h2 id="approvedHeader" hidden>Proyectos aprobados</h2>
+          <nav id="approvedProjects"></nav>
+          <h2 id="candidateHeader" hidden>Para revisión visual</h2>
+          <nav id="projects"></nav>
+          <details id="pastProjects">
+            <summary>Proyectos de laboratorio</summary>
+            <nav id="unlisted"></nav>
+          </details>
+          <form id="newproject">
+            <label
+              >Nuevo proyecto<input
+                id="pname"
+                maxlength="180"
+                required /></label
+            ><button>Crear proyecto</button>
+          </form>
+        </aside>
+        <section class="viewport">
+          <div class="viewHeading">
+            <h1 id="title">Mis proyectos</h1>
+            <button id="openReview" hidden>Comparativa y recorrido</button>
+          </div>
+          <dialog id="reviewDialog" aria-labelledby="reviewHeading">
+            <form method="dialog">
+              <h2 id="reviewHeading">Revisión visual</h2>
+              <button>Cerrar</button>
+            </form>
+            <div>
+              <button id="reviewStill" aria-pressed="true">Comparativa</button>
+              <button id="reviewMotion" aria-pressed="false">Recorrido</button>
+            </div>
+            <figure id="reviewMedia"></figure>
+          </dialog>
+          <span id="renderInfo" aria-live="polite"></span>
+          <div id="preview"></div>
+        </section>
+        <article aria-label="Inspector">
+          <div id="active" hidden>
+            <div class="tabs">
+              <button data-tab="capturar">Capturas</button
+              ><button data-tab="personalizar">Personalización</button
+              ><button data-tab="resultados">Recursos</button
+              ><button data-tab="laboratorio">Laboratorio</button>
+            </div>
+            <section id="capturar">
+              <form id="captureform">
+                <div class="row">
+                  <label
+                    >Especialidad<select id="kind">
+                      <option value="object">Objeto</option>
+                      <option value="automotive">Vehículo</option>
+                      <option value="terrain">Terreno</option>
+                      <option value="architecture">Arquitectura</option>
+                    </select></label
+                  ><label
+                    >Perfil<select id="profile">
+                      <option>standard</option>
+                      <option>fast</option>
+                      <option>mobile</option>
+                      <option>precision</option>
+                      <option>ultra</option>
+                      <option>geospatial</option>
+                    </select></label
+                  >
+                </div>
+                <label
+                  >Archivos originales<input type="file" multiple id="files"
+                /></label>
+                <details>
+                  <summary>Captura guiada con teléfono</summary>
+                  <p>
+                    Rodea el objeto manteniendo visibles detalles comunes entre
+                    tomas. Indica el sector aproximado de cada foto.
+                  </p>
+                  <label
+                    >Altura<select id="ring">
+                      <option>Media</option>
+                      <option>Alta</option>
+                      <option>Baja</option>
+                      <option>Interior</option>
+                      <option>Puertas abiertas</option>
+                      <option>Capó abierto</option>
+                      <option>Maletero abierto</option>
+                    </select></label
+                  >
+                  <label>Sector manual<select id="sector"></select></label
+                  ><label
+                    >Añadir toma<input
+                      type="file"
+                      accept="image/jpeg,image/png"
+                      capture="environment"
+                      id="phone" /></label
+                  ><output id="coverage"></output>
+                </details>
+                <label
+                  >Procedencia<input
+                    id="source"
+                    required
+                    maxlength="180" /></label
+                ><label
+                  >Licencia o autorización<input
+                    id="license"
+                    required
+                    maxlength="180"
+                /></label>
+                <label
+                  >Procesamiento<select id="op">
+                    <option value="reconstructions">
+                      Estimar cámaras y puntos dispersos
+                    </option>
+                    <option value="foreground-masks">
+                      Segmentar objeto dentro de un rectángulo
+                    </option>
+                    <option value="video-frames">
+                      Extraer fotografías de un vídeo
+                    </option>
+                    <option value="analysis">
+                      Analizar fotografías y EXIF
+                    </option>
+                    <option value="models">
+                      Abrir modelo GLB o gaussianas
+                    </option>
+                    <option value="terrains">
+                      Calcular curvas desde un GeoTIFF de elevación
+                    </option>
+                  </select></label
+                >
+                <label id="maskLabel" hidden
+                  >Rectángulo del objeto (izquierda, arriba, derecha, abajo
+                  entre 0 y 1)<input id="maskBox" value="0.1,0.1,0.9,0.9"
+                /></label>
+                <fieldset id="geo" hidden>
+                  <legend>Referencia de elevación</legend>
+                  <label
+                    >Producto<select id="surface">
+                      <option>DSM</option>
+                      <option>DTM</option>
+                    </select></label
+                  ><label>Datum vertical declarado<input id="datum" /></label
+                  ><label
+                    >RMSE vertical documentado (m)<input
+                      type="number"
+                      step="any"
+                      min="0.001"
+                      id="rmse" /></label
+                  ><label
+                    >Intervalo (m)<input
+                      type="number"
+                      min="0.01"
+                      step="any"
+                      value="1"
+                      id="interval" /></label
+                  ><small>El raster debe expresar la altura en metros.</small>
+                </fieldset>
+                <button>Procesar captura</button>
+              </form>
+            </section>
+            <section id="personalizar" hidden>
+              <form id="customform">
+                <h2>Personalizar producto</h2>
+                <label
+                  >Producto<select id="shape">
+                    <option value="tumbler">Termo con tapa</option>
+                    <option value="bottle">Botella</option>
+                    <option value="cylinder">Cilindro</option>
+                  </select></label
+                >
+                <div class="row">
+                  <label
+                    >Diámetro (mm)<input
+                      id="diameter"
+                      type="number"
+                      value="72"
+                      min="5"
+                      max="500"
+                      step="any" /></label
+                  ><label
+                    >Altura imprimible (mm)<input
+                      id="height"
+                      type="number"
+                      value="165"
+                      min="5"
+                      max="1000"
+                      step="any"
+                  /></label>
+                </div>
+                <label
+                  >Texto<input
+                    id="design"
+                    value="MARK"
+                    maxlength="80"
+                    required /></label
+                ><label
+                  >Logotipo opcional<input
+                    id="logo"
+                    type="file"
+                    accept="image/png,image/jpeg"
+                /></label>
+                <div class="row">
+                  <label
+                    >Ancho del diseño (mm)<input
+                      id="dw"
+                      type="number"
+                      value="50"
+                      min="1"
+                      step="any" /></label
+                  ><label
+                    >Alto del diseño (mm)<input
+                      id="dh"
+                      type="number"
+                      value="18"
+                      min="1"
+                      step="any"
+                  /></label>
+                </div>
+                <label
+                  >Posición angular (°)<input
+                    id="angle"
+                    type="range"
+                    min="-180"
+                    max="180"
+                    value="0"
+                /></label>
+                <div class="row">
+                  <label
+                    >Desplazamiento vertical (mm)<input
+                      id="offsetY"
+                      type="number"
+                      value="0"
+                      step="0.1" /></label
+                  ><label
+                    >Tipografía<select id="font">
+                      <option value="sans">Sans</option>
+                      <option value="serif">Serif</option>
+                      <option value="mono">Mono</option>
+                    </select></label
+                  ><label
+                    >Giro del diseño (°)<input
+                      type="number"
+                      id="rotation"
+                      min="-180"
+                      max="180"
+                      value="0"
+                  /></label>
+                </div>
+                <label
+                  >Material<select id="material">
+                    <option value="matte">Metal negro mate</option>
+                    <option value="metal">Acero cepillado</option>
+                    <option value="polished">Metal pulido</option>
+                    <option value="wood">Madera</option>
+                    <option value="leather">Cuero</option>
+                    <option value="plastic">Plástico</option>
+                  </select></label
+                ><button>Generar vista previa y SVG</button>
+              </form>
+            </section>
+            <section id="laboratorio" hidden>
+              <h2>Comparar resultados</h2>
+              <div class="row">
+                <label>Primera versión<select id="labA"></select></label
+                ><label>Segunda versión<select id="labB"></select></label>
+              </div>
+              <div id="comparison"></div>
+            </section>
+            <section id="resultados" hidden>
+              <p id="releaseLabel"></p>
+              <div id="jobs"></div>
+              <details id="archive">
+                <summary>Historial y resultados de laboratorio</summary>
+                <div id="pastJobs"></div>
+              </details>
+            </section>
+          </div>
+        </article>
+      </section>
+    </div>
+    <p id="status" role="status"></p>
+  </main>
+  <script src="/ui/studio.js" defer></script>
+</html>

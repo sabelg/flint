@@ -1,0 +1,3 @@
+# Textures and sky are rebuilt by tools/spatial/worldgen/make_assets.py --fetch; the licence register is kept.
+assets/*
+!assets/ASSETS.json

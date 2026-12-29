@@ -1,0 +1,309 @@
+{
+ "id": "farm-sector-01-tank-to-pole",
+ "title": "Farm Sector 01 \u00b7 Generated Twin",
+ "database": "/home/user/FlintProjects/farm-sector-01/capture-2026-12-28/phase3/scene.db",
+ "inventory": "/home/user/FlintProjects/farm-sector-01/capture-2026-12-28/phase2/scene/products/inventory.json",
+ "rasters": "/home/user/FlintProjects/farm-sector-01/capture-2026-12-28/phase2/root/rasters",
+ "sector": [
+  -80,
+  -22,
+  3,
+  43
+ ],
+ "terrain_step_m": 0.5,
+ "confirmations": [
+  {
+   "category": "lemon_tree",
+   "attribute": "species",
+   "value": "Persian lime (Citrus x latifolia), grafted",
+   "by": "property operator",
+   "date": "2026-12-28"
+  }
+ ],
+ "evidence": {
+  "IRRIG-001": {
+   "height_m": {
+    "value": 1.82,
+    "basis": "Phase II silhouette fit of 7 side photographs; relative, not tape-checked"
+   },
+   "diameter_m": {
+    "value": 1.7,
+    "basis": "Phase II silhouette fit; relative, not tape-checked"
+   },
+   "colour": {
+    "value": [
+     0.8,
+     0.74,
+     0.56
+    ],
+    "basis": "cream wall in photographs MAX_0090 to MAX_0094"
+   },
+   "lid": {
+    "value": "open",
+    "basis": "dark open manhole in the nadir photographs"
+   }
+  },
+  "IRRIG-002": {
+   "height_m": {
+    "value": 1.15,
+    "basis": "top of its Phase II volume above the terrain (276.66 - 275.52 m); relative"
+   },
+   "bearing_deg": {
+    "value": 99.5,
+    "basis": "long axis of its Phase II volume seen from above; +/- 10 degrees"
+   }
+  },
+  "POLE-001": {
+   "height_m": {
+    "value": 5.49,
+    "basis": "top of its Phase II volume above the terrain; relative, not tape-checked"
+   },
+   "section_m": {
+    "value": 0.09,
+    "basis": "about 20 pixels wide at 222 px/m in MAX_0075"
+   },
+   "arm_length_m": {
+    "value": 1.0,
+    "basis": "arm in MAX_0075 and MAX_0077; Phase II head volume reaches 0.84 m"
+   },
+   "arm_bearing_deg": {
+    "value": 112,
+    "basis": "direction of the Phase II head volume from the mast; +/- 15 degrees"
+   },
+   "camera": {
+    "value": "white PTZ dome hanging from the arm end",
+    "basis": "MAX_0075"
+   },
+   "solar_panel": {
+    "value": "small dark tilted panel on the ground beside the mast, taken to be the solar panel",
+    "basis": "visible in two oblique photographs; no panel is mounted on the mast"
+   },
+   "panel_offset_m": {
+    "value": 0.8,
+    "basis": "oblique photographs; +/- 0.5 m"
+   },
+   "panel_bearing_deg": {
+    "value": 270,
+    "basis": "oblique photographs; side of the mast away from the tote; +/- 45 degrees"
+   }
+  },
+  "IRRIG-003": {
+   "colour": {
+    "value": [
+     0.07,
+     0.17,
+     0.6
+    ],
+    "basis": "blue hose in MAX_0093"
+   }
+  },
+  "OBJECT-005": {
+   "jug_count": {
+    "value": 9,
+    "basis": "counted in the nadir photographs; +/- 2"
+   },
+   "bearing_deg": {
+    "value": 0,
+    "basis": "drum stands between the jugs and the tank"
+   },
+   "drum_offset_m": {
+    "value": 0.9,
+    "basis": "nadir photographs; +/- 0.4 m"
+   }
+  }
+ },
+ "exclude": {
+  "VEHICLE-001": "transient vehicle; not part of the property",
+  "OBJECT-004": "drone landing marker; transient",
+  "OBJECT-006": "unidentified small grey object; not generated until someone says what it is",
+  "OBJECT-001": "contents unclear in the photographs (tyres, crates, blocks); not generated until identified",
+  "IRRIG-004": "outside the sector for most of its length"
+ },
+ "patches": [
+  {
+   "east": -68.4,
+   "north": 35.6,
+   "radius": 3.6,
+   "shade": 0.95,
+   "note": "worn bare soil around the tank, observed"
+  },
+  {
+   "east": -28.6,
+   "north": 10.7,
+   "radius": 1.5,
+   "shade": 0.9,
+   "note": "dug earth beside the tote and pole, observed"
+  }
+ ],
+ "ground": {
+  "tile_per_m": 0.6,
+  "dry_rgb": [
+   152,
+   110,
+   80
+  ],
+  "green_rgb": [
+   114,
+   120,
+   64
+  ],
+  "soil_rgb": [
+   116,
+   82,
+   60
+  ]
+ },
+ "scatter": {
+  "context_density": 0.35,
+  "layers": [
+   {
+    "name": "dry grass",
+    "kind": "tuft",
+    "cell": 0,
+    "where": "dry",
+    "per_m2": 9,
+    "size_m": [
+     0.13,
+     0.28
+    ],
+    "aspect": [
+     0.45,
+     0.9
+    ],
+    "rgb": [
+     164,
+     122,
+     90
+    ],
+    "gain": 2.5
+   },
+   {
+    "name": "dry grass",
+    "kind": "tuft",
+    "cell": 1,
+    "where": "dry",
+    "per_m2": 9,
+    "size_m": [
+     0.12,
+     0.26
+    ],
+    "aspect": [
+     0.45,
+     0.9
+    ],
+    "rgb": [
+     150,
+     110,
+     80
+    ],
+    "gain": 2.5
+   },
+   {
+    "name": "straw clumps",
+    "kind": "tuft",
+    "cell": 2,
+    "where": "any",
+    "per_m2": 0.7,
+    "size_m": [
+     0.25,
+     0.5
+    ],
+    "aspect": [
+     0.55,
+     1.0
+    ],
+    "rgb": [
+     178,
+     142,
+     104
+    ],
+    "gain": 2.5
+   },
+   {
+    "name": "green grass and weeds",
+    "kind": "tuft",
+    "cell": 3,
+    "where": "green",
+    "per_m2": 3.5,
+    "size_m": [
+     0.14,
+     0.34
+    ],
+    "aspect": [
+     0.5,
+     0.9
+    ],
+    "rgb": [
+     106,
+     126,
+     62
+    ],
+    "gain": 2.3
+   },
+   {
+    "name": "stones",
+    "kind": "stone",
+    "where": "soil",
+    "per_m2": 0.05,
+    "size_m": [
+     0.05,
+     0.16
+    ],
+    "aspect": [
+     0.6,
+     1.0
+    ],
+    "rgb": [
+     128,
+     112,
+     98
+    ]
+   }
+  ]
+ },
+ "sky": {
+  "rotation": 0,
+  "intensity": 1.0,
+  "sun_intensity": 6.5,
+  "environment": 0.7,
+  "exposure": 1.25
+ },
+ "start": {
+  "east": -34.5,
+  "north": 6.0,
+  "look_east": -29.5,
+  "look_north": 11.5
+ },
+ "design_library": [
+  {
+   "profile": "citrus_young_grafted",
+   "name": "Young Persian lime (new planting)",
+   "count": 3,
+   "values": {
+    "height_m": 1.1,
+    "crown_diameter_m": 0.6,
+    "planting_basin": false
+   }
+  },
+  {
+   "profile": "water_tank_round",
+   "name": "Round water tank 1.70 m",
+   "count": 1,
+   "values": {
+    "height_m": 1.82,
+    "diameter_m": 1.7
+   }
+  },
+  {
+   "profile": "ibc_tote",
+   "name": "IBC tote",
+   "count": 2
+  }
+ ],
+ "context_margin_m": 22,
+ "context_categories": [
+  "tree",
+  "shrub"
+ ],
+ "compare_url": "http://127.0.0.1:8796/"
+}

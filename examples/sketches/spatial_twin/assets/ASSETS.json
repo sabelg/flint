@@ -1,0 +1,63 @@
+[
+ {
+  "files": [
+   "ground_dry.jpg",
+   "ground_dry-normal.jpg"
+  ],
+  "source": "https://polyhaven.com/a/withered_grass",
+  "author": "Poly Haven",
+  "licence": "CC0 1.0",
+  "change": "1k maps recompressed"
+ },
+ {
+  "files": [
+   "ground_green.jpg",
+   "ground_green-normal.jpg"
+  ],
+  "source": "https://polyhaven.com/a/grass_ground",
+  "author": "Poly Haven",
+  "licence": "CC0 1.0",
+  "change": "1k maps recompressed"
+ },
+ {
+  "files": [
+   "soil.jpg",
+   "soil-normal.jpg"
+  ],
+  "source": "https://polyhaven.com/a/red_laterite_soil_stones",
+  "author": "Poly Haven",
+  "licence": "CC0 1.0",
+  "change": "1k maps recompressed"
+ },
+ {
+  "files": [
+   "bark.jpg",
+   "bark-normal.jpg"
+  ],
+  "source": "https://polyhaven.com/a/bark_brown_02",
+  "author": "Poly Haven",
+  "licence": "CC0 1.0",
+  "change": "1k maps recompressed"
+ },
+ {
+  "files": [
+   "sky.hdr",
+   "sky.jpg"
+  ],
+  "source": "https://polyhaven.com/a/kloofendal_48d_partly_cloudy_puresky",
+  "author": "Poly Haven",
+  "licence": "CC0 1.0",
+  "change": "1k HDR and tonemapped JPG turned so the sun stands at the site bearing; sun disc limited; JPG resized to 4096 x 2048"
+ },
+ {
+  "files": [
+   "citrus-sprig.png",
+   "broadleaf-sprig.png",
+   "tufts.png"
+  ],
+  "source": "drawn by tools/spatial/worldgen/make_assets.py",
+  "author": "Flint Spatial",
+  "licence": "project",
+  "change": "leaf colour [76, 112, 40] and canopy colour [58, 86, 38] sampled from the site photographs' masks"
+ }
+]

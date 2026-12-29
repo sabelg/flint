@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Flint Spatial Studio</title>
+<style>
+:root{--bg:#0f1114;--panel:#171a1f;--line:#272b33;--ink:#e7e9ee;--dim:#98a0ad;--accent:#f2c84b;--ok:#6fcf97;--warn:#f2994a;--bad:#eb5757;--blue:#6aa9ff}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0;background:var(--bg);color:var(--ink);font:13px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
+button,input,select,textarea{font:inherit;color:inherit}
+button{background:#22262e;border:1px solid var(--line);border-radius:6px;padding:5px 9px;cursor:pointer}
+button:hover{background:#2b303a}
+button[aria-pressed=true]{background:var(--accent);color:#17130a;border-color:var(--accent)}
+button:disabled{opacity:.4;cursor:default}
+input,select,textarea{background:#101216;border:1px solid var(--line);border-radius:6px;padding:5px 7px;min-width:0}
+#app{display:grid;grid-template-columns:300px 1fr 340px;grid-template-rows:44px 1fr;height:100%}
+#app.no-left{grid-template-columns:0 1fr 340px}#app.no-right{grid-template-columns:300px 1fr 0}#app.no-left.no-right{grid-template-columns:0 1fr 0}
+header{grid-column:1/4;display:flex;align-items:center;gap:10px;padding:0 12px;border-bottom:1px solid var(--line);background:var(--panel);overflow:hidden}
+header h1{font-size:14px;margin:0;font-weight:650;letter-spacing:.02em;white-space:nowrap}
+header .sub{color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+header .sp{flex:1}
+aside{background:var(--panel);overflow:auto;border-right:1px solid var(--line);min-width:0}
+aside#right{border-right:0;border-left:1px solid var(--line)}
+#app.no-left #left,#app.no-right #right{display:none}
+section{padding:10px 12px;border-bottom:1px solid var(--line)}
+h2{font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:var(--dim);margin:0 0 8px}
+#view{position:relative;min-width:0;min-height:0;overflow:hidden}
+#view canvas{display:block;width:100%;height:100%}
+.bar{position:absolute;left:10px;top:10px;display:flex;gap:6px;flex-wrap:wrap;max-width:calc(100% - 20px)}
+.bar .grp{display:flex;gap:2px;background:rgba(15,17,20,.82);border:1px solid var(--line);border-radius:8px;padding:3px}
+.bar button{border:0;background:transparent;padding:4px 8px}
+.bar button:hover{background:#2b303a}
+.bar button[aria-pressed=true]{background:var(--accent);color:#17130a}
+#hud{position:absolute;left:10px;bottom:10px;background:rgba(15,17,20,.82);border:1px solid var(--line);border-radius:8px;padding:6px 9px;color:var(--dim);max-width:60%}
+#hud b{color:var(--ink);font-weight:600}
+#measure{position:absolute;right:10px;bottom:10px;width:330px;background:rgba(15,17,20,.92);border:1px solid var(--line);border-radius:8px;padding:9px;display:none}
+#measure canvas{width:100%;height:110px;margin-top:6px;background:#0c0e11;border-radius:4px}
+#label{position:absolute;pointer-events:none;background:var(--accent);color:#17130a;border-radius:4px;padding:1px 6px;font-weight:650;transform:translate(-50%,-150%);display:none;white-space:nowrap}
+.tree{font-size:12.5px}
+.node{display:flex;align-items:center;gap:4px;padding:2px 3px;border-radius:4px;cursor:pointer;white-space:nowrap}
+.node:hover{background:#20242b}.node.sel{background:#3a3214;outline:1px solid var(--accent)}
+.node .tw{width:14px;text-align:center;color:var(--dim);flex:none}
+.node .nm{flex:1;overflow:hidden;text-overflow:ellipsis}
+.node .ct{color:var(--dim);font-size:11px}
+.node .eye{border:0;background:none;padding:0 3px;color:var(--dim)}
+.node.off .nm{opacity:.45;text-decoration:line-through}
+.kids{margin-left:13px;border-left:1px solid var(--line);padding-left:3px}
+.kv{display:grid;grid-template-columns:118px 1fr;gap:3px 8px;align-items:baseline}
+.kv dt{color:var(--dim)}.kv dd{margin:0;overflow-wrap:anywhere}
+.na{color:var(--dim);font-style:italic}
+.pill{display:inline-block;border-radius:10px;padding:0 7px;font-size:11px;border:1px solid var(--line)}
+.pill.ok{color:var(--ok);border-color:#2f5f45}.pill.warn{color:var(--warn);border-color:#6b4722}.pill.bad{color:var(--bad);border-color:#6b2a2a}.pill.blue{color:var(--blue);border-color:#2b4a7a}
+.steps{display:flex;gap:2px;margin:6px 0 2px}.steps i{flex:1;height:5px;border-radius:2px;background:#2a2e36}.steps i.on{background:var(--ok)}
+.row{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin:4px 0}
+.photos{display:grid;grid-template-columns:repeat(3,1fr);gap:5px}
+.photos figure{margin:0;cursor:pointer}.photos img{width:100%;aspect-ratio:1;object-fit:cover;border-radius:4px;display:block;background:#0c0e11}
+.photos figcaption{font-size:10.5px;color:var(--dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.note{color:var(--dim);font-size:12px;margin:6px 0 0}
+label.chk{display:flex;gap:6px;align-items:center;padding:1px 0}
+#modal{position:fixed;inset:0;background:rgba(0,0,0,.86);display:none;align-items:center;justify-content:center;z-index:10;flex-direction:column;gap:8px}
+#modal img{max-width:92vw;max-height:84vh;border-radius:6px}
+#toast{position:fixed;left:50%;top:104px;transform:translateX(-50%);background:#22262e;border:1px solid var(--line);border-radius:8px;padding:6px 12px;display:none;z-index:11}
+#loading{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;background:var(--bg);color:var(--dim);z-index:5}
+@media (max-width:900px){#app{grid-template-columns:0 1fr 0}#app.show-left{grid-template-columns:86vw 1fr 0}#app.show-right{grid-template-columns:0 1fr 86vw}#app:not(.show-left) #left,#app:not(.show-right) #right{display:none}#app.show-left #left,#app.show-right #right{display:block}header .sub{display:none}}
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <button id="toggle-left" title="Scene hierarchy">☰</button>
+    <h1>Flint Spatial Studio</h1>
+    <span class="sub" id="project-title"></span>
+    <span class="sp"></span>
+    <label>Scene state
+      <select id="state">
+        <option value="reconstructed">Reconstructed reality</option>
+        <option value="corrected" selected>User-corrected reconstruction</option>
+        <option value="proposal">Proposed modifications</option>
+      </select>
+    </label>
+    <button id="toggle-right" title="Properties">ⓘ</button>
+  </header>
+  <aside id="left">
+    <section>
+      <h2>Scene</h2>
+      <input id="search" placeholder="Search identifier, name or category" style="width:100%" autocomplete="off">
+      <div class="row"><select id="filter" style="flex:1"><option value="">All maturity levels</option></select></div>
+      <div id="tree" class="tree"></div>
+    </section>
+    <section>
+      <h2>Layers</h2>
+      <div id="layers"></div>
+      <div class="row"><label>Terrain <select id="terrain-mode">
+        <option value="0">Orthophoto</option><option value="1">Elevation</option><option value="2">Slope</option><option value="3">Ground provenance</option></select></label></div>
+      <div class="row"><label>Point size <input id="psize" type="range" min="1" max="8" step="0.5" value="3"></label></div>
+      <div class="row"><label>Far clip <input id="clip" type="range" min="100" max="3000" step="50" value="1500"></label></div>
+    </section>
+    <section id="quality"><h2>Reconstruction quality</h2><div id="quality-body"></div></section>
+  </aside>
+  <main id="view">
+    <div id="loading">Loading the farm reconstruction…</div>
+    <div class="bar">
+      <div class="grp" id="nav">
+        <button data-nav="orbit" aria-pressed="true" title="Orbit">Orbit</button>
+        <button data-nav="top" title="Top-down">Top</button>
+        <button data-nav="fly" title="Free flight: drag to look, WASD/QE to move">Fly</button>
+        <button data-nav="walk" title="Walk on the terrain: drag to look, WASD to move">Walk</button>
+        <button id="focus" title="Focus on the selected object">Focus</button>
+        <button id="reset" title="Reset camera">Reset</button>
+      </div>
+      <div class="grp" id="tools">
+        <button data-tool="select" aria-pressed="true">Select</button>
+        <button data-tool="distance">Distance</button>
+        <button data-tool="area">Area</button>
+        <button data-tool="profile">Profile</button>
+      </div>
+      <div class="grp">
+        <button id="undo" title="Undo">↶</button><button id="redo" title="Redo">↷</button>
+      </div>
+    </div>
+    <div id="label"></div>
+    <div id="hud"></div>
+    <div id="measure"><b id="measure-title"></b><div id="measure-body"></div><canvas id="chart" width="640" height="220"></canvas><p class="note" id="measure-note"></p></div>
+  </main>
+  <aside id="right">
+    <section id="props"><h2>Selection</h2><div id="props-body" class="na">Click an object in the scene or in the hierarchy.</div></section>
+    <section><h2>Source photographs</h2><div id="photos" class="photos"></div><p class="note" id="photos-note"></p></section>
+    <section id="edit"><h2>Non-destructive editing</h2><div id="edit-body"></div></section>
+    <section><h2>Design proposals</h2>
+      <div class="row"><input id="proposal-name" placeholder="Proposal name" style="flex:1"><button id="save">Save</button></div>
+      <div class="row"><select id="proposal-list" style="flex:1"></select><button id="load">Open</button><button id="discard">Clear edits</button></div>
+      <p class="note" id="ops-note"></p>
+    </section>
+  </aside>
+</div>
+<div id="modal"><img alt=""><div id="modal-cap"></div></div>
+<div id="toast"></div>
+<script type="importmap">{"imports":{"three":"/three/build/three.module.js","three/addons/":"/three/examples/jsm/"}}</script>
+<script type="module" src="/static/studio.js"></script>
+</body>
+</html>

@@ -1,0 +1,51 @@
+{
+  "schema": "flint.vehicle/1",
+  "vin": "3TMLB5JNXRM033080",
+  "make": "Toyota",
+  "model": "Tacoma",
+  "year": 2024,
+  "generation": 4,
+  "trim": "TRD Off-Road",
+  "body": "Double Cab · 5 ft bed",
+  "drivetrain": "4WD",
+  "engine": "T24A-FTS · i-FORCE 2.4 L turbo gasoline I4",
+  "transmission": "8-speed automatic",
+  "exterior": "Silver metallic",
+  "interior": "Black",
+  "dimensionsInches": {
+    "length": 213,
+    "width": 77.9,
+    "heightRange": [74.6, 75.3],
+    "wheelbase": 131.9,
+    "bedInside": 60.3
+  },
+  "equipmentReported": [
+    "17-inch alloy wheels",
+    "Black oval tube steps",
+    "Spray-on bed liner",
+    "Black tailgate insert",
+    "Black chrome exhaust tip"
+  ],
+  "sources": {
+    "decoder": "https://vpic.nhtsa.dot.gov/api/vehicles/DecodeVinValues/3TMLB5JNXRM033080?format=json",
+    "listing": "https://www.vivakia.com/inventory/used-2024-toyota-tacoma-trd-off-road-4wd-4d-double-cab-3tmlb5jnxrm033080/",
+    "specification": "https://www.toyota.com/content/dam/toyota/brochures/pdf/2024/tacoma_ebrochure.pdf#page=28",
+    "front": "https://images.dealer.com/autodata/us/color/2024/USD40TOT096G0/1J9.jpg",
+    "rear": "https://photos.dealerimagepro.com/lib/g1-world-toyota-771/02.16.2026/USED/%28Toyota%20-%20Tacoma%293TMLB5JN3RM003581/3TMLB5JN3RM003581--12.jpg",
+    "cockpit": "https://www.motortrend.com/uploads/2024/01/021-2024-toyota-tacoma-trd-off-road-dashboard.jpg",
+    "bay": "https://www.ashevilletoyota.com/assets/stock/expanded/transparent/1280/2024tot09_1280/2024tot092003348_1280_25.png"
+  },
+  "confidence": {
+    "makeModelYearEngineDriveCab": "high · decoder and listing",
+    "dimensions": "high · grade specification",
+    "trimEquipmentColor": "dealer reported · verify on capture",
+    "geometry": "approximate · no VIN-specific surfaces"
+  },
+  "asset": {
+    "recipe": "tacoma.js",
+    "materialLibrary": "coachwork.js",
+    "components": "Object3D.userData",
+    "capture": null,
+    "reconstructedRegions": []
+  }
+}
