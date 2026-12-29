@@ -1,0 +1,322 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Flint Character Studio — Vesper / Motion Study (WebGPU)</title>
+  <style>
+    :root {
+      --bg: #181a1f;
+      --panel: #20232a;
+      --panel-hi: #282c35;
+      --border: rgba(255, 255, 255, 0.09);
+      --accent: #569cff;
+      --accent-bg: rgba(86, 156, 255, 0.18);
+      --orange: #e78a4e;
+      --ok: #42d392;
+      --text: #e9edf5;
+      --muted: #9aa4b8;
+      --font: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%; height: 100%; overflow: hidden;
+      background: var(--bg); color: var(--text); font-family: var(--font);
+      font-size: 12px;
+    }
+
+    .studio {
+      display: grid;
+      grid-template-rows: 36px 1fr 148px;
+      grid-template-columns: 288px 1fr;
+      width: 100%; height: 100%;
+    }
+
+    /* Top Blender/Flint Workspace Bar */
+    .topbar {
+      grid-column: 1 / -1;
+      background: #14161b; border-bottom: 1px solid var(--border);
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 0 12px; gap: 12px;
+    }
+
+    .tabs { display: flex; align-items: center; gap: 4px; }
+    .title-chip {
+      font-weight: 700; font-size: 12.5px; margin-right: 10px;
+      color: #fff; letter-spacing: -0.01em;
+    }
+    .tab {
+      padding: 4px 9px; border-radius: 5px; color: var(--muted);
+      font-size: 11.5px; cursor: default;
+    }
+    .tab.active { background: var(--panel-hi); color: #fff; font-weight: 600; }
+
+    .top-actions { display: flex; align-items: center; gap: 6px; }
+    .pill {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 4px 10px; border-radius: 999px;
+      background: rgba(255,255,255,0.06); border: 1px solid var(--border);
+      font-size: 11px;
+    }
+    .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+
+    /* Left Dock: Outliner + Chapters + Principled BSDF */
+    .left-dock {
+      grid-row: 2 / 4;
+      background: var(--panel); border-right: 1px solid var(--border);
+      display: flex; flex-direction: column; overflow-y: auto;
+    }
+
+    .pane {
+      border-bottom: 1px solid var(--border);
+      padding: 10px 11px; display: flex; flex-direction: column; gap: 7px;
+    }
+    .pane-head {
+      display: flex; justify-content: space-between; align-items: center;
+      font-size: 10.5px; font-weight: 700; text-transform: uppercase;
+      letter-spacing: 0.07em; color: var(--muted);
+    }
+
+    .outliner-root {
+      font-size: 11.5px; font-weight: 600; color: #dbe6ff;
+      padding: 2px 4px;
+    }
+    .outliner-row {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 4px 6px 4px 14px; border-radius: 5px; cursor: pointer;
+      color: var(--text); font-size: 11.5px;
+    }
+    .outliner-row:hover { background: rgba(255,255,255,0.05); }
+    .outliner-row.selected { background: var(--accent-bg); color: #dcecff; }
+    .ol-left, .ol-right { display: inline-flex; align-items: center; gap: 6px; }
+    .ol-icon { color: var(--orange); font-size: 9px; }
+    .ol-tris { font-family: var(--mono); font-size: 10px; color: var(--muted); }
+
+    .chapters-list { display: flex; flex-direction: column; gap: 4px; }
+    .chapter-row {
+      display: flex; align-items: center; justify-content: space-between;
+      width: 100%; padding: 6px 9px; border-radius: 6px;
+      background: rgba(255,255,255,0.04); border: 1px solid transparent;
+      color: var(--text); font-family: var(--font); font-size: 11.5px;
+      cursor: pointer; text-align: left;
+    }
+    .chapter-row:hover { background: rgba(255,255,255,0.08); }
+    .chapter-row.active {
+      background: var(--accent-bg); border-color: rgba(86, 156, 255, 0.65);
+      color: #e4f0ff; font-weight: 600;
+    }
+    .ch-tc { font-family: var(--mono); font-size: 10.5px; color: var(--muted); }
+
+    .slider-row { display: flex; flex-direction: column; gap: 3px; }
+    .slider-head { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); }
+    .slider-head strong { font-family: var(--mono); color: var(--text); }
+    input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer; }
+
+    .btn-row { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; }
+    .btn-row-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 5px; }
+    button.tool {
+      padding: 5px 8px; border-radius: 6px; border: 1px solid var(--border);
+      background: rgba(255,255,255,0.06); color: var(--text);
+      font-family: var(--font); font-size: 11px; cursor: pointer;
+    }
+    button.tool:hover { background: rgba(255,255,255,0.12); }
+    button.tool.active { background: var(--accent-bg); border-color: rgba(86,156,255,0.7); color: #dcecff; }
+    button.tool.primary { background: var(--accent); border-color: transparent; color: #091322; font-weight: 700; }
+
+    /* Center 3D Viewport */
+    .viewport-wrap {
+      position: relative; width: 100%; height: 100%; overflow: hidden;
+    }
+    #viewport { width: 100%; height: 100%; display: block; cursor: grab; }
+    #viewport:active { cursor: grabbing; }
+
+    .vp-overlay-tl {
+      position: absolute; top: 10px; left: 12px;
+      padding: 5px 10px; border-radius: 6px;
+      background: rgba(20, 23, 30, 0.78); backdrop-filter: blur(8px);
+      color: #edf2fb; font-size: 11.5px; font-weight: 500;
+      pointer-events: none;
+    }
+    .vp-overlay-bl {
+      position: absolute; bottom: 10px; left: 12px;
+      padding: 4px 10px; border-radius: 6px;
+      background: rgba(20, 23, 30, 0.78); color: #c7d1e4;
+      font-family: var(--mono); font-size: 10.5px; pointer-events: none;
+    }
+    .vp-gizmo {
+      position: absolute; top: 12px; right: 14px;
+      display: flex; gap: 5px; pointer-events: none;
+      font-family: var(--mono); font-size: 10.5px; font-weight: 700;
+    }
+    .ax { width: 20px; height: 20px; border-radius: 50%; display: grid; place-items: center; color: #fff; }
+    .ax-x { background: #e05a5a; }
+    .ax-y { background: #52b86a; }
+    .ax-z { background: #4a8eff; }
+
+    #error-banner {
+      display: none; position: absolute; left: 50%; top: 50%;
+      transform: translate(-50%, -50%); padding: 14px 18px; border-radius: 10px;
+      background: rgba(40, 14, 18, 0.94); border: 1px solid #ff6b7a; color: #ffd9de;
+    }
+
+    /* Bottom Strip: Shader Node Graph + Synchronized Motion QA Console */
+    .bottom-dock {
+      background: #1b1e24; border-top: 1px solid var(--border);
+      display: grid; grid-template-columns: 1.05fr 1.15fr;
+      overflow: hidden;
+    }
+
+    .shader-pane {
+      border-right: 1px solid var(--border);
+      padding: 9px 12px; display: flex; flex-direction: column; gap: 8px;
+      background-image: radial-gradient(rgba(255,255,255,0.05) 1px, transparent 1px);
+      background-size: 16px 16px;
+    }
+
+    .nodes-row {
+      display: flex; align-items: center; gap: 8px; overflow-x: auto; padding-top: 4px;
+    }
+    .node {
+      min-width: 112px; border-radius: 7px; background: #262a33;
+      border: 1px solid rgba(255,255,255,0.12); overflow: hidden;
+      box-shadow: 0 6px 16px rgba(0,0,0,0.28);
+    }
+    .node-hdr {
+      padding: 4px 8px; font-size: 10.5px; font-weight: 700; color: #fff;
+    }
+    .hdr-tex { background: #a35e28; }
+    .hdr-ramp { background: #6f52a8; }
+    .hdr-mix { background: #3b74a8; }
+    .hdr-bsdf { background: #2e845a; }
+    .node-body {
+      padding: 6px 8px; font-family: var(--mono); font-size: 10px;
+      color: var(--muted); line-height: 1.45;
+    }
+    .wire { color: var(--accent); font-weight: 700; font-size: 13px; }
+
+    .console-pane {
+      padding: 9px 12px; display: flex; flex-direction: column; gap: 6px;
+      background: #14171c; font-family: var(--mono); font-size: 11px;
+    }
+    #qa-console {
+      display: flex; flex-direction: column; gap: 4px; line-height: 1.4;
+    }
+    .con-cmd { color: #7cc0ff; font-weight: 600; }
+    .con-tag {
+      margin-left: 8px; padding: 1px 6px; border-radius: 4px;
+      background: rgba(66, 211, 146, 0.16); color: var(--ok); font-size: 10px;
+    }
+    .con-line { color: #d5deee; }
+    .con-line .k { color: var(--orange); font-weight: 600; margin-right: 4px; }
+    .con-line b { color: var(--ok); }
+    .con-note { color: var(--muted); font-style: italic; font-size: 10.5px; margin-top: 2px; }
+  </style>
+</head>
+<body>
+  <div class="studio">
+    <header class="topbar">
+      <div class="tabs">
+        <span class="title-chip">Vesper / Motion Study</span>
+        <span class="tab">Layout</span>
+        <span class="tab">Modeling</span>
+        <span class="tab">Sculpting</span>
+        <span class="tab active">Shading</span>
+        <span class="tab">Motion QA</span>
+      </div>
+      <div class="top-actions">
+        <div class="pill"><span class="dot"></span><span id="status-badge">Booting WebGPU…</span></div>
+        <div class="pill"><span id="fps-readout" style="font-family:var(--mono)">-- FPS</span></div>
+        <button id="btn-play" class="tool">Pause Motion</button>
+        <button id="btn-backdrop" class="tool">Studio: White</button>
+        <button id="btn-glb" class="tool primary">Export .GLB</button>
+        <button id="btn-png" class="tool">PNG</button>
+      </div>
+    </header>
+
+    <aside class="left-dock">
+      <section class="pane">
+        <div class="pane-head"><span>Outliner · Scene Collection</span><span>8 Parts</span></div>
+        <div class="outliner-root">▾ VESPER (28-Bone Rig)</div>
+        <div id="outliner-list"></div>
+      </section>
+
+      <section class="pane">
+        <div class="pane-head"><span>Motion Chapters</span><span>6 Clips</span></div>
+        <div id="chapters-list" class="chapters-list"></div>
+      </section>
+
+      <section class="pane">
+        <div class="pane-head"><span>Principled BSDF</span><span id="mat-title" style="color:#dcecff;">Glove Leather</span></div>
+        <div class="slider-row">
+          <div class="slider-head"><span>Roughness</span><strong id="rng-rough-val">0.32</strong></div>
+          <input id="rng-rough" type="range" min="0.06" max="0.96" step="0.01" value="0.32" />
+        </div>
+        <div class="slider-row">
+          <div class="slider-head"><span>Metallic</span><strong id="rng-metal-val">0.12</strong></div>
+          <input id="rng-metal" type="range" min="0.0" max="1.0" step="0.01" value="0.12" />
+        </div>
+        <div class="slider-row">
+          <div class="slider-head"><span>Detail Strength</span><strong id="rng-detail-val">65%</strong></div>
+          <input id="rng-detail" type="range" min="0.0" max="1.5" step="0.05" value="0.65" />
+        </div>
+        <div class="slider-row">
+          <div class="slider-head"><span>DECA Wrinkles</span><strong id="rng-wrinkle-val">45%</strong></div>
+          <input id="rng-wrinkle" type="range" min="0.0" max="1.5" step="0.05" value="0.45" />
+        </div>
+        <div class="btn-row-3" style="margin-top:4px;">
+          <button class="tool active" data-rmode="0">PBR</button>
+          <button class="tool" data-rmode="1">MatID</button>
+          <button class="tool" data-rmode="2">Weights</button>
+        </div>
+      </section>
+    </aside>
+
+    <main class="viewport-wrap">
+      <canvas id="viewport"></canvas>
+      <div id="vp-header-text" class="vp-overlay-tl">User Perspective · VESPER | Leather Gloves</div>
+      <div class="vp-gizmo"><span class="ax ax-x">X</span><span class="ax ax-y">Y</span><span class="ax ax-z">Z</span></div>
+      <div id="mesh-stats" class="vp-overlay-bl">Loading Pure-Mojo GLB…</div>
+      <div id="error-banner"></div>
+    </main>
+
+    <section class="bottom-dock">
+      <div class="shader-pane">
+        <div class="pane-head">
+          <span>Shader Editor · Principled Pipeline</span>
+          <span id="node-mat-badge" style="color:#dcecff;text-transform:none;letter-spacing:0;">Glove Leather / Runway Walk</span>
+        </div>
+        <div class="nodes-row">
+          <div class="node">
+            <div class="node-hdr hdr-tex">Noise Texture</div>
+            <div class="node-body">Scale: 115.0<br/>Detail: 65%</div>
+          </div>
+          <span class="wire">→</span>
+          <div class="node">
+            <div class="node-hdr hdr-ramp">Color Ramp</div>
+            <div class="node-body">ECON Micro<br/>DECA Normal</div>
+          </div>
+          <span class="wire">→</span>
+          <div class="node">
+            <div class="node-hdr hdr-mix">Mix Color</div>
+            <div class="node-body">Albedo + AO<br/>Skin SSS</div>
+          </div>
+          <span class="wire">→</span>
+          <div class="node">
+            <div class="node-hdr hdr-bsdf">Principled BSDF</div>
+            <div class="node-body">GGX + Hair<br/>ACES Filmic</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="console-pane">
+        <div class="pane-head"><span>Motion Preview · Synchronized 7-Pillar QA Console</span><span style="color:var(--ok);">PASS · 0 PENETRATIONS</span></div>
+        <div id="qa-console"></div>
+      </div>
+    </section>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

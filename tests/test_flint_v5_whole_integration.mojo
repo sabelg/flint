@@ -52,7 +52,8 @@ def test_studio_mcp_v2_whole_engine_tools() raises:
     assert_true('"mesh.open3d_geom"' in r_list)
     assert_true('"cad.sections_sdf"' in r_list)
     assert_true('"character.joe_higan_bust"' in r_list)
-    print("[PASS] Studio MCP v2 tools/list exposes all 14 integrated tools")
+    assert_true('"character.studio_pipeline"' in r_list)
+    print("[PASS] Studio MCP v2 tools/list exposes all 15 integrated tools")
 
     var r_neko = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"anim.neko_animator","arguments":{"mode":"presets"}}}',
@@ -192,7 +193,17 @@ def test_studio_mcp_v2_whole_engine_tools() raises:
     )
     assert_true('"isError":false' in r_jh)
     assert_true("Joe Higan" in r_jh and "rear_hair_coverage" in r_jh)
-    print("[PASS] Studio MCP v2 character.joe_higan_bust (7-part Bust + 80 Hair Blades + GLB)")
+    print("[PASS] Studio MCP v2 character.joe_higan_bust (7-part Bust + 84 Hair Blades + GLB)")
+
+    var r_cs = mcp.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"character.studio_pipeline","arguments":{"mode":"wham"}}}',
+        studio,
+        assets,
+        pool,
+    )
+    assert_true('"isError":false' in r_cs)
+    assert_true("locked_foot_slide_mm" in r_cs and "world_travel_m" in r_cs)
+    print("[PASS] Studio MCP v2 character.studio_pipeline (7-Pillar Vesper Motion Study & WHAM Foot-Lock)")
 
 
 def main() raises:

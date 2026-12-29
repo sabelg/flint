@@ -7,20 +7,20 @@
 | Metric | Count |
 | --- | ---: |
 | Subpackages (`src/flint/*`) | 34 |
-| Mojo Modules (`.mojo`) | 973 |
-| Documented Modules | 971 / 973 (99.8%) |
-| Public `struct` Types | 3107 |
+| Mojo Modules (`.mojo`) | 974 |
+| Documented Modules | 972 / 974 (99.8%) |
+| Public `struct` Types | 3115 |
 | Public `trait` Interfaces | 28 |
-| Public Top-Level `def` Functions | 6715 |
-| Public Struct/Trait Methods | 12690 |
-| Public `comptime` Constants | 9655 |
+| Public Top-Level `def` Functions | 6725 |
+| Public Struct/Trait Methods | 12703 |
+| Public `comptime` Constants | 9697 |
 
 ## Subpackage Index
 
 | Subpackage | Modules | Doc % | Structs | Traits | Functions | Comptimes | Summary |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | [`flint.ai`](#package-flintai) | 11 | 100.0% | 56 | 2 | 19 | 80 | Flint v5 Gameplay AI Package (`flint.ai`). |
-| [`flint.anim`](#package-flintanim) | 47 | 100.0% | 217 | 0 | 350 | 286 | The animation runtime (package 3.3 / v4): runs an `AnimGraphDef` on a model. |
+| [`flint.anim`](#package-flintanim) | 48 | 100.0% | 225 | 0 | 360 | 328 | The animation runtime (package 3.3 / v4): runs an `AnimGraphDef` on a model. |
 | [`flint.app`](#package-flintapp) | 9 | 100.0% | 57 | 2 | 43 | 157 | `flint.app` — Flint v5 EngineApp, Conflict-DAG Schedule, Resources & `<300 ms` Hot-Reload Host. |
 | [`flint.assets`](#package-flintassets) | 49 | 98.0% | 170 | 1 | 432 | 305 | Flint v5 Assets Package (`flint.assets`). |
 | [`flint.audio`](#package-flintaudio) | 26 | 100.0% | 151 | 1 | 158 | 540 | `flint.audio` — Flint v5 Real-Time AudioServer, QOA Codec, Disk Streaming, Sound-Design |
@@ -121,7 +121,7 @@ Reusable Behaviour-Tree Leaf Task Library (`flint.ai.tasks`, v8 unified re-expor
 
 The animation runtime (package 3.3 / v4): runs an `AnimGraphDef` on a model.
 
-**Stats:** 47 modules (100.0% documented), 217 structs, 0 traits, 350 functions, 286 comptimes.
+**Stats:** 48 modules (100.0% documented), 225 structs, 0 traits, 360 functions, 328 comptimes.
 
 ### `flint.anim.animator` ([`src/flint/anim/animator.mojo`](../src/flint/anim/animator.mojo))
 The animation runtime (package 3.3 / v4): runs an `AnimGraphDef` on a model.
@@ -138,6 +138,12 @@ Weight-Transfer Apparel Skinning & Rigid Bone Attachment (`flint.anim.apparel_tr
 Pure-Mojo AI 3D Character Refinement, Bind-Pose Sync, Weight Cleanup, Fist Socket & QA (`flint.anim.char_refine`).
 - **Structs (5):** `BoneAlignReport`, `WeightCleanReport`, `FistSocketResult`, `WeaponHandleReport`, `CharacterQaReport`
 - **Functions (12):** `mat4_from_slice`, `mat4_to_slice`, `mat4_invert`, `canonical_bone_name`, `align_skeleton_bind_pose`, `align_feet_flat`, `weld_uv_seam_weights`, `clean_dressed_character_weights`, `solve_fist_grip_socket`, `check_weapon_handle_geometry`, `core_humanoid_bone_names`, `validate_character_model`
+
+### `flint.anim.character_studio` ([`src/flint/anim/character_studio.mojo`](../src/flint/anim/character_studio.mojo))
+Pure-Mojo 1.3 Unified 3D Character Creation Studio (`flint.anim.character_studio`).
+- **Structs (8):** `EconFusionReport` (1m), `GaussianHaircutReport` (1m), `DecaWrinkleReport` (1m), `HamerHandReport` (1m), `WhamMotionReport` (1m), `KeemapRetargetReport` (1m), `VesperPart` (5m), `VesperCharacterAsset` (2m)
+- **Functions (10):** `run_econ_clothed_fusion`, `run_gaussian_haircut_suite`, `exp_approx`, `run_deca_wrinkle_suite`, `run_hamer_hand_suite`, `run_wham_motion_suite`, `run_keemap_retarget_suite`, `build_vesper_character`, `encode_vesper_glb`, `run_character_studio_mode`
+- **Comptimes (42):** `CS_PI`, `CS_TAU`, `CS_PI32`, `CS_TAU32`, `BONE_PELVIS`, `BONE_SPINE`, `BONE_CHEST`, `BONE_NECK`, `BONE_HEAD`, `BONE_HAIR_L`, `BONE_HAIR_R`, `BONE_HAIR_B`, `BONE_CLAV_L`, `BONE_UARM_L`, `BONE_FARM_L`, `BONE_HAND_L`, `BONE_FING_L`, `BONE_THUMB_L`, `BONE_CLAV_R`, `BONE_UARM_R`, `BONE_FARM_R`, `BONE_HAND_R`, `BONE_FING_R`, `BONE_THUMB_R`, `BONE_THIGH_L`, `BONE_SHIN_L`, `BONE_FOOT_L`, `BONE_TOE_L`, `BONE_THIGH_R`, `BONE_SHIN_R`, `BONE_FOOT_R`, `BONE_TOE_R`, `CS_BONE_COUNT`, `VP_HEAD_FACE`, `VP_SHORT_BOB`, `VP_CROPPED_TOP`, `VP_SHOULDER_STRAPS`, `VP_TORSO_SKIN`, `VP_LEATHER_GLOVES`, `VP_TROUSERS`, `VP_COMBAT_BOOTS`, `VP_PART_COUNT`
 
 ### `flint.anim.choreography` ([`src/flint/anim/choreography.mojo`](../src/flint/anim/choreography.mojo))
 A seekable two-clip move, with a ledge-relative contact, camera and cue track.
