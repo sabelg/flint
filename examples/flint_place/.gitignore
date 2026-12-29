@@ -32,3 +32,5 @@ _ck.py
 */why.json
 # small, and nothing in make.sh can rebuild it
 !*/slopetrees.npz
+# written by flint web together with the module
+/player/flint_app.js
