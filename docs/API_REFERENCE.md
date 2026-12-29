@@ -7,13 +7,13 @@
 | Metric | Count |
 | --- | ---: |
 | Subpackages (`src/flint/*`) | 34 |
-| Mojo Modules (`.mojo`) | 971 |
-| Documented Modules | 969 / 971 (99.8%) |
-| Public `struct` Types | 3102 |
+| Mojo Modules (`.mojo`) | 972 |
+| Documented Modules | 970 / 972 (99.8%) |
+| Public `struct` Types | 3104 |
 | Public `trait` Interfaces | 28 |
-| Public Top-Level `def` Functions | 6700 |
-| Public Struct/Trait Methods | 12677 |
-| Public `comptime` Constants | 9640 |
+| Public Top-Level `def` Functions | 6709 |
+| Public Struct/Trait Methods | 12682 |
+| Public `comptime` Constants | 9645 |
 
 ## Subpackage Index
 
@@ -40,7 +40,7 @@
 | [`flint.physics`](#package-flintphysics) | 36 | 100.0% | 167 | 0 | 206 | 282 | 6-DOF Aerospace, Variable-Geometry Mecha Flight & SIMD8 ZEM-APN Missile Swarm (`aero6dof.mojo`, v4). |
 | [`flint.platform`](#package-flintplatform) | 27 | 100.0% | 126 | 2 | 457 | 1424 | Radeon shader assembler and compute command builder. |
 | [`flint.prisma`](#package-flintprisma) | 23 | 100.0% | 31 | 0 | 157 | 18 | Bounded triangle BVH with pre-order skip indices shared by CPU and MAX. |
-| [`flint.procedural`](#package-flintprocedural) | 98 | 100.0% | 435 | 1 | 764 | 539 | Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.proced... |
+| [`flint.procedural`](#package-flintprocedural) | 99 | 100.0% | 437 | 1 | 773 | 544 | Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.proced... |
 | [`flint.render`](#package-flintrender) | 159 | 100.0% | 421 | 3 | 1476 | 1955 | Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`). |
 | [`flint.scene`](#package-flintscene) | 5 | 100.0% | 35 | 1 | 18 | 21 | `flint.scene` — Flint v5 Transform Hierarchy, Nested Prefabs & `.flscn`/`.flscnb` Scene Graph. |
 | [`flint.sketch`](#package-flintsketch) | 38 | 100.0% | 43 | 1 | 153 | 63 | `flint.sketch` — High-Level Creative 3D Scene & Sketch API (`Stage3D`, `StageMaterial`, `scatter`, `mat_*`). |
@@ -2923,7 +2923,7 @@ Pack a single-file WebGPU viewer from the same scene buffer consumed by MAX.
 
 Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.procedural`).
 
-**Stats:** 98 modules (100.0% documented), 435 structs, 1 traits, 764 functions, 539 comptimes.
+**Stats:** 99 modules (100.0% documented), 437 structs, 1 traits, 773 functions, 544 comptimes.
 
 ### `flint.procedural` ([`src/flint/procedural/__init__.mojo`](../src/flint/procedural/__init__.mojo))
 Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.procedural`).
@@ -3347,6 +3347,12 @@ SDF, Raymarch & Geometry Stability QA Harness (`flint.procedural.sdf_qa`).
 Analytic SDF Surface-Sculpting & Coating Operators (`flint.procedural.sdf_sculpt`).
 - **Functions (14):** `sculpt_terrace`, `sculpt_hammered`, `sculpt_knurl`, `sculpt_mudcrack`, `sculpt_panels`, `sculpt_strata`, `sculpt_weave`, `sculpt_gyroid_infill`, `sculpt_scallop_gouge`, `sculpt_weldbead`, `cylinder_stroke`, `sculpt_profile_engrave`, `sculpt_engrave_cylinder`, `sculpt_chipped_coating`
 - **Comptimes (3):** `ENGRAVE_V`, `ENGRAVE_BALL`, `ENGRAVE_FLAT`
+
+### `flint.procedural.sections_sdf` ([`src/flint/procedural/sections_sdf.mojo`](../src/flint/procedural/sections_sdf.mojo))
+Pure-Mojo 1.3 Sections-Parity Multi-Material Dual-Distance SDF Cutaways, Volumetric Metrology & NRRD0005 Exporter (`flint.procedural.sections_sdf`).
+- **Structs (2):** `SectionHit` (4m), `SectionMetrologyReport` (1m)
+- **Functions (9):** `eval_bearing_6205`, `eval_oil_filter`, `eval_regulation_baseball`, `eval_section_object`, `section_object_meta`, `verify_section_assembly`, `export_slice_map_ppm_and_nrrd`, `run_sections_object_suite`, `run_sections_full_suite`
+- **Comptimes (5):** `SEC_PI`, `SEC_TAU`, `SEC_OBJ_BEARING`, `SEC_OBJ_FILTER`, `SEC_OBJ_BASEBALL`
 
 ### `flint.procedural.shapes` ([`src/flint/procedural/shapes.mojo`](../src/flint/procedural/shapes.mojo))
 High-level Pure-Mojo procedural geometry, spline/profile generators, and sculpting ops (`flint.procedural.shapes`).

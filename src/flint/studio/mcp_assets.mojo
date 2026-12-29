@@ -101,6 +101,13 @@ from flint.procedural.open3d_geom import (
     run_open3d_posegraph_suite,
     run_open3d_tsdf_suite,
 )
+from flint.procedural.sections_sdf import (
+    SEC_OBJ_BASEBALL,
+    SEC_OBJ_BEARING,
+    SEC_OBJ_FILTER,
+    run_sections_full_suite,
+    run_sections_object_suite,
+)
 from flint.assets.city_gis import (
     CityDataset,
     build_yokohama_bay_demo_city,
@@ -2473,6 +2480,30 @@ def dispatch_mcp_assets_tool(
             var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
             return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"filters","report":' + rep + "}")
         var rep = run_open3d_full_suite(safe_out)
+        var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
+        return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"all","report":' + rep + "}")
+    if tool_name == "cad.sections_sdf":
+        var mode = _first_str_arg(doc, args_node, "mode", "all")
+        var raw_out = _first_str_arg(doc, args_node, "out_dir", "")
+        var safe_out = String("")
+        if raw_out.byte_length() > 0:
+            try:
+                safe_out = sanitize_output_path(workspace_root, raw_out)
+            except e:
+                return (True, True, '{"ok":false,"error":' + json_quote("sandbox rejected out_dir: " + String(e)) + "}")
+        if mode == "bearing":
+            var rep = run_sections_object_suite(SEC_OBJ_BEARING, safe_out)
+            var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
+            return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"bearing","report":' + rep + "}")
+        if mode == "filter":
+            var rep = run_sections_object_suite(SEC_OBJ_FILTER, safe_out)
+            var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
+            return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"filter","report":' + rep + "}")
+        if mode == "baseball":
+            var rep = run_sections_object_suite(SEC_OBJ_BASEBALL, safe_out)
+            var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
+            return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"baseball","report":' + rep + "}")
+        var rep = run_sections_full_suite(safe_out)
         var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
         return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":"all","report":' + rep + "}")
     return (False, False, "")

@@ -37,7 +37,7 @@ def _assert_cmd_ok(cmd: String, json_out: String) raises:
 
 def test_cad_v6_cli_all_subcommands() raises:
     var cmds = cad_v6_supported_commands()
-    assert_equal(len(cmds), 47)
+    assert_equal(len(cmds), 48)
 
     # 1. info (all 14 v6 CAD modules)
     var info_json = run_cad_v6_command("info")
@@ -575,7 +575,24 @@ def test_cad_v6_cli_all_subcommands() raises:
     _assert_cmd_ok("open3d-geom tsdf", o3_tsdf_json)
     assert_true('"views_fused":8' in o3_tsdf_json)
 
-    # 48. Unknown command fails cleanly
+    # 48. sections-sdf (Sections-parity dual-distance SDF cutaways, metrology, slice map & NRRD0005)
+    var sc_all_json = run_cad_v6_command("sections-sdf")
+    _assert_cmd_ok("sections-sdf", sc_all_json)
+    assert_true('"mode": "all"' in sc_all_json)
+    assert_true('"overlaps":0' in sc_all_json)
+    assert_true('"polar_count":9' in sc_all_json)
+    assert_true('"polar_count":18' in sc_all_json)
+    assert_true(not ('"all_ok":false' in sc_all_json))
+
+    var sc_brg_json = run_cad_v6_command("sections-sdf", "bearing")
+    _assert_cmd_ok("sections-sdf bearing", sc_brg_json)
+    assert_true('"polar_count":9' in sc_brg_json)
+
+    var sc_flt_json = run_cad_v6_command("sections-sdf", "filter")
+    _assert_cmd_ok("sections-sdf filter", sc_flt_json)
+    assert_true('"polar_count":18' in sc_flt_json)
+
+    # 49. Unknown command fails cleanly
     var bad_json = run_cad_v6_command("nonexistent-subcmd")
     assert_true('"ok": false' in bad_json)
     assert_true('"errors": 1' in bad_json)
