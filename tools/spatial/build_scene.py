@@ -133,15 +133,22 @@ def main():
 
     def upsert(category, position, radius=0.8, **fields):
         family = {"lemon_tree", "plant", "shrub", "tree", "ground_vegetation"} if category in ("lemon_tree", "plant", "shrub", "tree", "ground_vegetation") else {category}
+        # The nearest earlier entity within reach keeps its identity. A tree never takes over a small plant's identity, nor the reverse.
+        big = {"tree", "shrub", "ground_vegetation"}
+        best = None
         for e in existing:
             if e["category"] in family and e.get("_used") is None and e["category"] not in ("group", "terrain") and \
-                    math.hypot(e["position"][0] - position[0], e["position"][1] - position[1]) < radius and \
                     (category not in ("road", "drainage", "irrigation", "object", "vehicle") or e["name"] == fields.get("name")):
-                e["_used"] = True
-                fields.pop("row", None)
-                fields.pop("name", None)
-                scene.update_entity(e["uuid"], position=position, **{k: v for k, v in fields.items() if k != "parent"}, parent=fields.get("parent"))
-                return e["uuid"]
+                dist = math.hypot(e["position"][0] - position[0], e["position"][1] - position[1])
+                if dist < radius and (e["category"] in big) == (category in big) and (best is None or dist < best[0]):
+                    best = (dist, e)
+        if best is not None:
+            e = best[1]
+            e["_used"] = True
+            fields.pop("row", None)
+            fields.pop("name", None)
+            scene.update_entity(e["uuid"], position=position, **{k: v for k, v in fields.items() if k != "parent"}, parent=fields.get("parent"))
+            return e["uuid"]
         return scene.add_entity(category, position, **fields)
 
     def group(code, name, parent=None):

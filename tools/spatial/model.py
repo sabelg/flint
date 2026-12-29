@@ -46,6 +46,7 @@ PREFIX = {
     "irrigation": "IRRIG",
     "drainage": "DRAIN",
     "plant": "PLANT",
+    "pole": "POLE",
     "vehicle": "VEHICLE",
     "group": "GROUP",
     "object": "OBJECT",
