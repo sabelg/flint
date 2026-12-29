@@ -2,6 +2,7 @@
 import hashlib
 import re
 import sys
+import time
 import tokenize
 from io import BytesIO
 from pathlib import Path
@@ -90,23 +91,32 @@ def imported_modules(words):
             group.append(word)
 
 
-def run():
-    mode, entry, *args = sys.argv[1:]
-    entry = Path(entry).absolute()
+def signature(entry):
     try:
         sources = local_sources(entry)
     except OSError:
-        if mode == "signature":
-            print("missing")
-            return
-        raise
+        return "missing"
+    digest = hashlib.sha256()
+    for path, blob in sorted(sources.items()):
+        digest.update(str(path.relative_to(entry.parent)).encode() + b"\0")
+        digest.update(hashlib.sha256(blob).digest())
+    return f"{len(sources[entry])}:{digest.hexdigest()}"
+
+
+def run():
+    mode, entry, *args = sys.argv[1:]
+    entry = Path(entry).absolute()
     if mode == "signature":
-        digest = hashlib.sha256()
-        for path, blob in sorted(sources.items()):
-            digest.update(str(path.relative_to(entry.parent)).encode() + b"\0")
-            digest.update(hashlib.sha256(blob).digest())
-        print(f"{len(sources[entry])}:{digest.hexdigest()}")
+        # Reuse one interpreter across fallback polls. Return regularly so
+        # the shell can reap a host that exits without further file changes.
+        deadline = time.monotonic() + 0.25
+        current = signature(entry)
+        while args and current == args[0] and time.monotonic() < deadline:
+            time.sleep(0.05)
+            current = signature(entry)
+        print(current)
     elif mode == "stage":
+        sources = local_sources(entry)
         dst = Path(args[0])
         dst.mkdir(parents=True, exist_ok=True)
         for old in dst.rglob("*.mojo"):

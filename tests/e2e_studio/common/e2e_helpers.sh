@@ -59,6 +59,32 @@ resolve_mojo_env() {
     return 1
 }
 
+# Static Mojo fixtures live alongside the shared test helpers. Build them
+# once per invocation, using the same flags as the inline probes they replace.
+build_studio_probes() {
+    local script="${1##*/}" dest="$2" src name
+    local dir="$ROOT/tests/e2e_studio/common/probes/${script%.sh}"
+    local includes=(-I "$ROOT/src")
+    [[ "$script" != t4_* ]] || includes+=(-I "$ROOT/tests")
+    mkdir -p "$dest" || return 1
+    for src in "$dir"/*.mojo; do
+        name="${src##*/}"
+        echo "[e2e_studio] Compiling $name for $script"
+        "$MOJO_BIN" build "${includes[@]}" "${E2E_MOJO_OPT:--O3}" --fp-mode contract=off --Werror \
+            "$src" -o "$dest/${name%.mojo}" || return 1
+    done
+}
+
+# The runner supplies fresh outputs. Direct script execution builds its own.
+resolve_studio_probes() {
+    if [[ "${1:-}" == --probe-dir ]]; then
+        STUDIO_PROBE_DIR="${2:?missing probe directory}"
+    else
+        STUDIO_PROBE_DIR="$TMPD/bin"
+        build_studio_probes "$0" "$STUDIO_PROBE_DIR" || return 1
+    fi
+}
+
 _is_bin_fresh() {
     local bin_path="$1"
     local entry_src="$2"

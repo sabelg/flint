@@ -212,7 +212,7 @@ def make_ui_image_prim(
     )
 
 
-@always_inline
+@no_inline
 def _emit_unpack_flint_argb(
     mut s: AaaSpirvModule, packed: UInt32
 ) -> Tuple[UInt32, UInt32, UInt32, UInt32]:
@@ -226,7 +226,7 @@ def _emit_unpack_flint_argb(
     return (r, g, b, a)
 
 
-@always_inline
+@no_inline
 def _emit_srgb_eotf(mut s: AaaSpirvModule, c_srgb: UInt32) -> UInt32:
     """IEC 61966-2-1 sRGB -> linear EOTF."""
     var c = s.nclamp(c_srgb, s.float(0.0), s.float(1.0))
@@ -235,7 +235,7 @@ def _emit_srgb_eotf(mut s: AaaSpirvModule, c_srgb: UInt32) -> UInt32:
     return s.select_f(s.flt(c, s.float(0.04045)), lo, hi)
 
 
-@always_inline
+@no_inline
 def _emit_srgb_oetf(mut s: AaaSpirvModule, c_lin: UInt32) -> UInt32:
     """IEC 61966-2-1 linear -> sRGB OETF."""
     var c = s.nclamp(c_lin, s.float(0.0), s.float(1.0))
@@ -244,7 +244,7 @@ def _emit_srgb_oetf(mut s: AaaSpirvModule, c_lin: UInt32) -> UInt32:
     return s.select_f(s.flt(c, s.float(0.0031308)), lo, hi)
 
 
-@always_inline
+@no_inline
 def _emit_pq_eotf_100nits(mut s: AaaSpirvModule, pq_val: UInt32) -> UInt32:
     """SMPTE ST.2084 Inverse PQ EOTF mapping `[0..1]` -> linear luminance where `1.0 = 100 nits`."""
     var n = s.nclamp(pq_val, s.float(0.0), s.float(1.0))
@@ -255,7 +255,7 @@ def _emit_pq_eotf_100nits(mut s: AaaSpirvModule, pq_val: UInt32) -> UInt32:
     return s.fmul(y_10k, s.float(100.0))
 
 
-@always_inline
+@no_inline
 def _emit_pq_oetf_100nits(mut s: AaaSpirvModule, lin_100nits: UInt32) -> UInt32:
     """SMPTE ST.2084 PQ OETF mapping `1.0 = 100 nits` (`2.03 = 203 nits` paper-white) -> `[0..1]`."""
     var y = s.nclamp(s.fmul(lin_100nits, s.float(100.0 / 10000.0)), s.float(0.0), s.float(1.0))
@@ -265,7 +265,7 @@ def _emit_pq_oetf_100nits(mut s: AaaSpirvModule, lin_100nits: UInt32) -> UInt32:
     return s.nclamp(s.fpow(s.fdiv(num, den), s.float(78.84375)), s.float(0.0), s.float(1.0))
 
 
-@always_inline
+@no_inline
 def _emit_ui_srgb_to_working(
     mut s: AaaSpirvModule,
     is_hdr10: UInt32,
@@ -304,7 +304,7 @@ def _emit_ui_srgb_to_working(
     return (s.load_f(wr), s.load_f(wg), s.load_f(wb))
 
 
-@always_inline
+@no_inline
 def _emit_blend_over(
     mut s: AaaSpirvModule,
     accum_r: UInt32,
@@ -322,7 +322,7 @@ def _emit_blend_over(
     s.store(accum_b, s.fma(src_b, eff_a, s.fmul(s.load_f(accum_b), inv_a)))
 
 
-@always_inline
+@no_inline
 def _emit_seg_dist(
     mut s: AaaSpirvModule,
     px: UInt32,
@@ -344,13 +344,13 @@ def _emit_seg_dist(
     return s.fsqrt(s.fma(dx, dx, s.fmul(dy, dy)))
 
 
-@always_inline
+@no_inline
 def _emit_msdf_median(mut s: AaaSpirvModule, r: UInt32, g: UInt32, b: UInt32) -> UInt32:
     """Chlumsky 3-channel MSDF median `max(min(r, g), min(max(r, g), b))`."""
     return s.nmax(s.nmin(r, g), s.nmin(s.nmax(r, g), b))
 
 
-@always_inline
+@no_inline
 def _emit_poly_smin(mut s: AaaSpirvModule, d_a: UInt32, d_b: UInt32, k: UInt32) -> UInt32:
     """IQ polynomial smooth-min `min(a, b) - h^2 * k * 0.25` for Liquid Glass droplet merging."""
     var safe_k = s.nmax(s.float(1e-4), k)
@@ -358,7 +358,7 @@ def _emit_poly_smin(mut s: AaaSpirvModule, d_a: UInt32, d_b: UInt32, k: UInt32) 
     return s.fsub(s.nmin(d_a, d_b), s.fmul(s.fmul(h, h), s.fmul(safe_k, s.float(0.25))))
 
 
-@always_inline
+@no_inline
 def _emit_sample_ui_backdrop(
     mut s: AaaSpirvModule,
     direct_swapchain: Bool,
@@ -427,7 +427,7 @@ def _emit_sample_ui_backdrop(
     return (s.load_f(res_r), s.load_f(res_g), s.load_f(res_b))
 
 
-@always_inline
+@no_inline
 def _emit_rounded_box_sdf(
     mut s: AaaSpirvModule,
     px: UInt32,
@@ -449,7 +449,7 @@ def _emit_rounded_box_sdf(
     )
 
 
-@always_inline
+@no_inline
 def _emit_nine_slice_axis(
     mut s: AaaSpirvModule,
     local_p: UInt32,

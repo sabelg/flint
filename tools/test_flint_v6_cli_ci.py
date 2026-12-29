@@ -196,6 +196,31 @@ class TestFlintV6ImportGraphAndCiPlan(unittest.TestCase):
         self.assertIn("test_flint_v6_build_dx_ci", data["impacted_core_suites"])
 
 
+class TestSketchWatch(unittest.TestCase):
+    def test_signature_polls_imports_and_returns_when_idle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            entry = Path(tmp) / "art.mojo"
+            helper = entry.with_name("palette.mojo")
+            entry.write_text("from palette import color\n")
+            helper.write_text("comptime color = 1\n")
+
+            def signature(*args):
+                return subprocess.check_output(
+                    [sys.executable, "-B", TOOLS / "sketch_sources.py", "signature", entry, *args],
+                    text=True, timeout=5,
+                ).strip()
+
+            before = signature()
+            self.assertTrue(before.startswith(f"{entry.stat().st_size}:"))
+            self.assertEqual(signature(before), before)
+            helper.write_text("comptime color = 2\n")
+            after = signature(before)
+            self.assertNotEqual(after, before)
+            self.assertEqual(after, signature())
+            entry.unlink()
+            self.assertEqual(signature(after), "missing")
+
+
 class TestFlintV6BridgeParity(unittest.TestCase):
     def test_gen_sketch_bridge_check_passes(self):
         report = gen_sketch_bridge.run_check(ROOT)
@@ -2962,6 +2987,39 @@ class TestFlintV20BFailClosedPackagingMultiFileKitsAndFuzzSeeds(unittest.TestCas
 
 
 class TestStudioGate(unittest.TestCase):
+    def test_studio_cache_tracks_project_pin_without_invalidating_other_targets(self):
+        with tempfile.TemporaryDirectory(prefix="flint-studio-pin-") as tmp:
+            script = r"""
+source tools/flint.sh
+ROOT="$1"
+CALLER_PWD="$ROOT"
+mkdir -p "$ROOT/examples/studio" "$ROOT/src"
+studio="$ROOT/examples/studio/main.mojo"
+other="$ROOT/src/other.mojo"
+touch "$studio" "$other"
+_compute_flint_build_stamp() { printf '%s mojo 1.2.0' "$revision"; }
+fake_compiler() {
+    while [[ "$1" != -o ]]; do shift; done
+    printf '%s' "$revision" > "$2"
+}
+MOJO_BIN=fake_compiler
+revision=first
+compile_mojo "$studio" "$ROOT/host"
+compile_mojo "$other" "$ROOT/other"
+is_binary_fresh "$studio" "$ROOT/host"
+revision=second
+is_binary_fresh "$other" "$ROOT/other"
+compile_mojo "$studio" "$ROOT/host"
+[[ "$(cat "$ROOT/host")" == second ]]
+is_binary_fresh "$studio" "$ROOT/host"
+"""
+            result = subprocess.run(
+                ["bash", "-c", script, "test", tmp], cwd=ROOT, capture_output=True, text=True,
+                env=dict(os.environ, FLINT_LIB_ONLY="1", FLINT_NAIVE_FRESHNESS="1",
+                         FLINT_FORCE_BUILD="0", FLINT_USE_MOJOPKG="0", FLINT_EMBED_ELF_NOTE="0"),
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_failed_suite_preserves_status_and_cleans_up_in_conditional(self):
         with tempfile.TemporaryDirectory(prefix="flint-studio-gate-") as tmp:
             suite = Path(tmp) / "test_failure"

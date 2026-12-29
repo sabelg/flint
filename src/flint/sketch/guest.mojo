@@ -39,7 +39,7 @@ from flint.render.surface_shader import SurfaceShader
 from flint.sketch.camera import StageCamera
 from flint.camera.spline_sequencer import DroneSplinePath
 from flint.render.shader_dsl import ShaderParamBlock
-from flint.app.hot_reload import FLINT_PLUGIN_API_VERSION, FlintPluginApiV2
+from flint.app.plugin_abi import FLINT_PLUGIN_API_VERSION, PluginApiViewV2
 from flint.sketch._objects_bridge import StageHit
 from flint.sketch._bridge import (
     GUEST_3DGS_STRIDE_FLOATS,
@@ -115,9 +115,9 @@ def _pack_str_words(s: String) -> List[UInt32]:
 def _guest_bind_host(api_ptr: Int, res_ptr: Int, is_reload: Int32) -> Bool:
     if api_ptr == 0 or res_ptr == 0:
         return False
-    ref api = Pointer[FlintPluginApiV2, ImmAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]
+    ref api = Pointer[PluginApiViewV2, ImmAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]
     if not validate_plugin_api_v2(api):
-        print("[Flint Sketch Guest] ERROR: FlintPluginApiV2 ABI mismatch; rejecting guest load.")
+        print("[Flint Sketch Guest] ERROR: PluginApiViewV2 ABI mismatch; rejecting guest load.")
         return False
     var bridge_ptr = api.get_resource_ptr(res_ptr, SKETCH_HOST_BRIDGE_RES_ID)
     if bridge_ptr == 0:
@@ -150,7 +150,7 @@ def _guest_step_host(api_ptr: Int, res_ptr: Int, dt: Float32) -> Int32:
     var ctx = Pointer[Int, MutAnyOrigin](unsafe_from_address=ctx_addr)
     var bridge_ptr = ctx[unsafe_offset=0]
     if bridge_ptr == 0 and api_ptr != 0 and res_ptr != 0:
-        ref api = Pointer[FlintPluginApiV2, ImmAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]
+        ref api = Pointer[PluginApiViewV2, ImmAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]
         if validate_plugin_api_v2(api):
             bridge_ptr = api.get_resource_ptr(res_ptr, SKETCH_HOST_BRIDGE_RES_ID)
             ctx[unsafe_offset=0] = bridge_ptr
@@ -604,23 +604,21 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
     def camera_eye(self) -> Vec3:
         if not self._valid():
             return Vec3()
-        var out = List[Float32](length=3, fill=Float32(0.0))
+        var out = SIMD[DType.float32, 4](0)
         self._bridge()[unsafe_offset=0].camera_eye(
             self._host_ctx,
-            Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(out.unsafe_ptr())),
+            Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(Pointer(to=out))),
         )
-        keep(out)
         return Vec3(out[0], out[1], out[2])
 
     def camera_target(self) -> Vec3:
         if not self._valid():
             return Vec3()
-        var out = List[Float32](length=3, fill=Float32(0.0))
+        var out = SIMD[DType.float32, 4](0)
         self._bridge()[unsafe_offset=0].camera_target(
             self._host_ctx,
-            Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(out.unsafe_ptr())),
+            Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(Pointer(to=out))),
         )
-        keep(out)
         return Vec3(out[0], out[1], out[2])
 
     def entity_of_bits(self, handle: Int) -> UInt64:
