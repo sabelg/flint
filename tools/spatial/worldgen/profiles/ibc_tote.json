@@ -1,0 +1,101 @@
+{
+ "id": "ibc_tote",
+ "label": "IBC tote (caged 1000 L container)",
+ "match": {
+  "category": [
+   "irrigation"
+  ],
+  "name": "IBC|tote"
+ },
+ "generator": "solid",
+ "model": "ibc_tote.flmodel",
+ "attributes": {
+  "length_m": {
+   "sources": [
+    [
+     "site.length_m",
+     "estimated",
+     ""
+    ]
+   ],
+   "default": [
+    1.2,
+    "inferred",
+    "standard 1000 L IBC footprint 1.2 x 1.0 m"
+   ],
+   "unit": "m"
+  },
+  "width_m": {
+   "sources": [
+    [
+     "site.width_m",
+     "estimated",
+     ""
+    ]
+   ],
+   "default": [
+    1.0,
+    "inferred",
+    "standard 1000 L IBC footprint 1.2 x 1.0 m"
+   ],
+   "unit": "m"
+  },
+  "height_m": {
+   "sources": [
+    [
+     "site.height_m",
+     "estimated",
+     ""
+    ]
+   ],
+   "default": [
+    1.16,
+    "inferred",
+    "standard 1000 L IBC height"
+   ],
+   "unit": "m"
+  },
+  "orientation_deg": {
+   "sources": [
+    [
+     "site.bearing_deg",
+     "estimated",
+     ""
+    ]
+   ],
+   "default": [
+    90,
+    "inferred",
+    "unknown"
+   ],
+   "unit": "deg"
+  },
+  "cage": {
+   "default": [
+    "observed",
+    "observed",
+    "galvanised grid cage visible in the photographs; bar count follows the standard pattern"
+   ]
+  },
+  "valve_side": {
+   "default": [
+    "generated",
+    "generated",
+    "outlet valve placed on one short side; the actual side is not visible"
+   ]
+  }
+ },
+ "emit": {
+  "roughness": 0.45,
+  "metallic": 0.0
+ },
+ "clearance_m": 1.1,
+ "knowledge": [
+  "Composite IBCs: blow-moulded HDPE bottle in a welded tubular steel cage on a pallet; 1000 L units are 1.2 x 1.0 x 1.16 m."
+ ],
+ "derive": {
+  "L": "length_m",
+  "W": "width_m",
+  "H": "height_m"
+ }
+}

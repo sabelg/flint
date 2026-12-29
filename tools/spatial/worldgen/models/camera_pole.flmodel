@@ -1,0 +1,54 @@
+# Camera pole: square galvanised mast on a concrete pad, arm with brace along +X, hanging dome camera,
+# and a small ground-level solar panel at (px, pz) in the pole's own frame.
+assembly 1
+material galv 0.60 0.62 0.63 1.0 0.42
+material concrete 0.55 0.53 0.5 0.0 0.9
+material white 0.9 0.9 0.88 0.0 0.35
+material black 0.02 0.02 0.025 0.0 0.3
+material glass 0.03 0.04 0.09 0.0 0.2
+part pad material concrete
+  lathe 20 0 0 0.44 0 0.42 0.08 0 0.08
+end
+part mast material galv
+  extrude {H} 0 0 {-(s)/2} {-(s)/2} {(s)/2} {-(s)/2} {(s)/2} {(s)/2} {-(s)/2} {(s)/2}
+end
+part plate material galv
+  extrude 0.012 0 0 {-(s*2.4)/2} {-(s*2.4)/2} {(s*2.4)/2} {-(s*2.4)/2} {(s*2.4)/2} {(s*2.4)/2} {-(s*2.4)/2} {(s*2.4)/2}
+end
+part arm material galv
+  sweep -0.025 -0.025 0.025 -0.025 0.025 0.025 -0.025 0.025 path 0 {H-0.35} 0 {A} {H-0.35} 0
+end
+part brace material galv
+  sweep -0.015 -0.015 0.015 -0.015 0.015 0.015 -0.015 0.015 path {s/2} {H-0.85} 0 {A*0.55} {H-0.375} 0
+end
+part mount material white
+  lathe 12 0 0 0.035 0 0.035 0.12 0 0.12
+end
+part dome material white resolution 12
+  sphere 0.085
+end
+part lens material black resolution 10
+  sphere 0.06
+end
+part pv material glass
+  extrude 0.02 0 0 {-(0.62)/2} {-(0.42)/2} {(0.62)/2} {-(0.42)/2} {(0.62)/2} {(0.42)/2} {-(0.62)/2} {(0.42)/2}
+end
+part pvframe material galv
+  extrude 0.012 0 0 {-(0.66)/2} {-(0.46)/2} {(0.66)/2} {-(0.46)/2} {(0.66)/2} {(0.46)/2} {-(0.66)/2} {(0.46)/2}
+end
+part pvleg material galv
+  extrude 0.3 0 0 {-(0.03)/2} {-(0.03)/2} {(0.03)/2} {-(0.03)/2} {(0.03)/2} {(0.03)/2} {-(0.03)/2} {(0.03)/2}
+end
+place base pad at 0 -0.02 0
+place pole mast at 0 0.05 0
+place baseplate plate at 0 0.06 0
+place arm1 arm
+place brace1 brace
+place cam_mount mount at {A-0.06} {H-0.495} 0
+place cam dome at {A-0.06} {H-0.53} 0
+place cam_lens lens at {A-0.06} {H-0.575} 0
+place solar pvframe at {px} 0.23 {pz} rotate 32 {pyaw} 0
+place solar_glass pv parent solar at 0 0.012 0
+place solar_leg pvleg at {px} 0 {pz}
+label pole Camera pole
+label solar Solar panel

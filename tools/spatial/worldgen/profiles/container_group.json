@@ -1,0 +1,78 @@
+{
+ "id": "container_group",
+ "label": "Water jugs and drum",
+ "match": {
+  "category": [
+   "object"
+  ],
+  "name": "[Jj]ugs"
+ },
+ "generator": "solid",
+ "model": "container_group.flmodel",
+ "attributes": {
+  "jug_count": {
+   "sources": [
+    [
+     "site.jug_count",
+     "estimated",
+     ""
+    ]
+   ],
+   "default": [
+    8,
+    "inferred",
+    "class default"
+   ]
+  },
+  "arrangement": {
+   "default": [
+    "generated",
+    "generated",
+    "jugs are placed in a loose cluster; individual positions are not from the capture"
+   ]
+  },
+  "orientation_deg": {
+   "sources": [
+    [
+     "site.bearing_deg",
+     "estimated",
+     ""
+    ]
+   ],
+   "default": [
+    90,
+    "inferred",
+    "unknown"
+   ],
+   "unit": "deg"
+  },
+  "drum_offset_m": {
+   "sources": [
+    [
+     "site.drum_offset_m",
+     "estimated",
+     ""
+    ]
+   ],
+   "default": [
+    0.9,
+    "inferred",
+    "class default"
+   ],
+   "unit": "m"
+  }
+ },
+ "emit": {
+  "roughness": 0.35,
+  "metallic": 0.0
+ },
+ "clearance_m": 1.0,
+ "knowledge": [
+  "19 L water jugs are about 0.27 m across and 0.49 m tall; a 200 L drum is about 0.58 m across and 0.9 m tall."
+ ],
+ "derive": {
+  "n": "jug_count",
+  "dx": "drum_offset_m",
+  "dz": "0.0"
+ }
+}

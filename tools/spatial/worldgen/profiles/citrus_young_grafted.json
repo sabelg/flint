@@ -1,0 +1,129 @@
+{
+ "id": "citrus_young_grafted",
+ "label": "Young grafted citrus tree",
+ "match": {
+  "category": [
+   "lemon_tree"
+  ],
+  "max": {
+   "height_m": 2.6
+  }
+ },
+ "generator": "sapling",
+ "attributes": {
+  "species": {
+   "confirm": true,
+   "default": [
+    "citrus, species not verified",
+    "inferred",
+    "planting lattice and leaf colour"
+   ]
+  },
+  "height_m": {
+   "sources": [
+    [
+     "attrs.lemon_evidence.height_from_masks_m",
+     "estimated",
+     "height of its masks in the photographs"
+    ],
+    [
+     "attrs.height_m",
+     "estimated",
+     "top of its Phase II points above the terrain"
+    ]
+   ],
+   "default": [
+    0.9,
+    "inferred",
+    "median of the plantation"
+   ],
+   "min": 0.35,
+   "max": 2.4,
+   "unit": "m"
+  },
+  "crown_diameter_m": {
+   "sources": [
+    [
+     "attrs.lemon_evidence.width_from_masks_m",
+     "estimated",
+     "width of its masks in the photographs"
+    ],
+    [
+     "attrs.canopy_diameter_m",
+     "estimated",
+     "green region in the orthophoto"
+    ]
+   ],
+   "default": [
+    0.5,
+    "inferred",
+    "median of the plantation"
+   ],
+   "min": 0.25,
+   "max": 1.6,
+   "unit": "m"
+  },
+  "planting_basin": {
+   "sources": [
+    [
+     "attrs.lemon_evidence.basin_present",
+     "observed",
+     "darker soil ring at the foot in the orthophoto"
+    ]
+   ],
+   "default": [
+    false,
+    "inferred",
+    "not detected"
+   ]
+  },
+  "foliage_density": {
+   "default": [
+    1.5,
+    "observed",
+    "site photographs show bushy young trees leafed from low on the stem (for example MAX_0093)"
+   ]
+  },
+  "branching": {
+   "default": [
+    "procedural",
+    "generated",
+    "one staked stem with ascending shoots; not this tree's actual branches"
+   ]
+  },
+  "leaves": {
+   "default": [
+    "procedural",
+    "generated",
+    "elliptic glossy leaves drawn for the class; colour sampled from the site photographs"
+   ]
+  }
+ },
+ "emit": {
+  "height": "height_m",
+  "radius": "0.5 * crown_diameter_m",
+  "density": "foliage_density",
+  "leaf": "min(0.26, 0.15 + 0.07 * height_m)",
+  "seed": "seed",
+  "leaf_tint": [
+   1.3,
+   1.34,
+   1.05
+  ],
+  "wood_tint": [
+   0.62,
+   0.6,
+   0.42
+  ]
+ },
+ "patch": {
+  "when": "planting_basin",
+  "r": "0.42",
+  "shade": 0.92
+ },
+ "clearance_m": 0.45,
+ "knowledge": [
+  "Persian lime (Citrus x latifolia) is propagated by grafting; young trees are a single stem with a few ascending shoots and evergreen, elliptic, glossy leaves 7 to 12 cm long.",
+  "Leaf and shoot proportions are class knowledge, not measurements of this tree."
+ ]
+}

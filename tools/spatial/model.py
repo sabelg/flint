@@ -55,7 +55,7 @@ PREFIX = {
 # Fields a user may correct without touching the reconstruction record.
 CORRECTABLE = {"name", "category", "row", "row_index", "notes", "review"}
 
-EDIT_OPS = {"hide", "show", "move", "rotate", "remove", "restore", "duplicate", "replace", "add"}
+EDIT_OPS = {"hide", "show", "move", "rotate", "scale", "remove", "restore", "duplicate", "replace", "add"}
 
 SCHEMA = """
 create table if not exists project(key text primary key, value text);
