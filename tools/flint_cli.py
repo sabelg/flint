@@ -1193,6 +1193,7 @@ COMMAND_REGISTRY: Tuple[Dict[str, str], ...] = (
     {"name": "cvqa", "handler": "native", "category": "Creative & Procedural Tools", "usage": "cvqa <checkup|repair|holdout|peek|sheet|all> [--dir DIR]", "summary": "Pure-Mojo OpenCV-parity CV-QA v2: 4-view + 3-view Holdout split, hair-off peek, 4x defect crop, camera-hash lock, 12-tile .ppm sheet & rollback"},
     {"name": "foundry", "handler": "native", "category": "Creative & Procedural Tools", "usage": "foundry <garment|handcraft|kimodo|mira|all> [--dir DIR]", "summary": "Pure-Mojo Unified Character Foundry: GarmentCode 10-panel 2D sewing+drape, Handcraft 64 hand clips, Kimodo text-to-motion & Mira GLB"},
     {"name": "animepilot", "handler": "native", "category": "Creative & Procedural Tools", "usage": "animepilot <face|gait|knees|springs|all> [--dir DIR]", "summary": "Pure-Mojo Anime Pilot: curve-drawn eyes/blink/glisten, 2-tone tinted toon, 6-pace Stroll->Sprint gait, anti-collapse knees & coupled springs"},
+    {"name": "gis", "handler": "native", "category": "Creative & Procedural Tools", "usage": "gis <crs|dem|osm|delaunay|georender|all> [--dir DIR]", "summary": "Clean-room Pure-Mojo GIS: EPSG:3857/tiles/scale check, SRTM/GeoTIFF DEM, SHP/OSM Drop-to-Terrain, Bowyer-Watson Delaunay TIN & Georender .tfw/.glb"},
     {"name": "threert", "handler": "native", "category": "Creative & Procedural Tools", "usage": "threert [scene|all] [--merged] [--verify-vulkan]", "summary": "ThreeRT flat Scene-Packet Bridge, CIELAB dE76 & Hybrid RT vs Raster Vulkan bench"},
     {"name": "wgsl", "handler": "native", "category": "Creative & Procedural Tools", "usage": "wgsl [preset|--opt N|--check-spirv|--verify-vulkan]", "summary": "Pure-Mojo 1.3 -> WebGPU WGSL + full-body SPIR-V 1.5 compiler & GB10 verifier"},
     {"name": "web", "handler": "native", "category": "Creative & Procedural Tools", "usage": "web <build|dev|run|new|check|deploy> <project> [options]", "summary": "Scaffold, check, JIT-run, build (WASM+WGSL+SPIR-V) & deploy Pure-Mojo web apps"},
@@ -5774,6 +5775,7 @@ _CAD_V6_ACTIONS: Tuple[str, ...] = (
     "cv-qa",
     "char-foundry",
     "anime-pilot",
+    "gis-terrain",
 )
 
 _CAD_V6_DEP_SOURCES: Tuple[Path, ...] = (
@@ -5812,6 +5814,7 @@ _CAD_V6_DEP_SOURCES: Tuple[Path, ...] = (
     ROOT / "src" / "flint" / "render" / "cv_visual_qa.mojo",
     ROOT / "src" / "flint" / "anim" / "character_foundry.mojo",
     ROOT / "src" / "flint" / "anim" / "anime_pilot.mojo",
+    ROOT / "src" / "flint" / "assets" / "gis_terrain.mojo",
 )
 
 
@@ -5819,7 +5822,7 @@ def _run_cad_v6_tool(v6_argv: Sequence[str], *, name: str = "cad v6", descriptio
     return _run_mojo_tool(
         list(v6_argv),
         name=name,
-        description=description or "Flint v6 Native 55-op Pure-Mojo CAD, Rendering, Shader, Animation, QA, SciVis, Depth, Open3D, Sections & Character Foundry CLI.",
+        description=description or "Flint v6 Native 56-op Pure-Mojo CAD, Rendering, Shader, Animation, QA, SciVis, Depth, Open3D, Sections, Character & GIS CLI.",
         actions=_CAD_V6_ACTIONS,
         tool_src_name="cad_v6_tool.mojo",
         bin_name="flint-cad-v6",
@@ -6010,6 +6013,14 @@ def _cmd_animepilot(argv: Sequence[str]) -> int:
         print("Usage: flint animepilot [face|gait|knees|springs|all] [--dir DIR]")
         return 0
     return _run_cad_v6_tool(["anime-pilot", *list(argv)], name="animepilot")
+
+
+def _cmd_gis(argv: Sequence[str]) -> int:
+    """Clean-room Pure-Mojo GIS Terrain, SRTM/GeoTIFF DEM, SHP/OSM Drop-to-Terrain, Delaunay TIN & Georender."""
+    if argv and argv[0] in ("-h", "--help", "help"):
+        print("Usage: flint gis [crs|dem|osm|delaunay|georender|all] [--dir DIR]")
+        return 0
+    return _run_cad_v6_tool(["gis-terrain", *list(argv)], name="gis")
 
 
 def _cmd_scan(argv: Sequence[str]) -> int:
@@ -8630,6 +8641,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _cmd_foundry(rest)
         if sub == "animepilot":
             return _cmd_animepilot(rest)
+        if sub == "gis":
+            return _cmd_gis(rest)
         if sub == "scan":
             return _cmd_scan(rest)
         if sub == "arch":

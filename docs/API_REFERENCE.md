@@ -7,13 +7,13 @@
 | Metric | Count |
 | --- | ---: |
 | Subpackages (`src/flint/*`) | 34 |
-| Mojo Modules (`.mojo`) | 979 |
-| Documented Modules | 977 / 979 (99.8%) |
-| Public `struct` Types | 3143 |
+| Mojo Modules (`.mojo`) | 980 |
+| Documented Modules | 978 / 980 (99.8%) |
+| Public `struct` Types | 3151 |
 | Public `trait` Interfaces | 28 |
-| Public Top-Level `def` Functions | 6773 |
-| Public Struct/Trait Methods | 12724 |
-| Public `comptime` Constants | 9735 |
+| Public Top-Level `def` Functions | 6796 |
+| Public Struct/Trait Methods | 12726 |
+| Public `comptime` Constants | 9742 |
 
 ## Subpackage Index
 
@@ -22,7 +22,7 @@
 | [`flint.ai`](#package-flintai) | 11 | 100.0% | 56 | 2 | 19 | 80 | Flint v5 Gameplay AI Package (`flint.ai`). |
 | [`flint.anim`](#package-flintanim) | 52 | 100.0% | 247 | 0 | 396 | 358 | The animation runtime (package 3.3 / v4): runs an `AnimGraphDef` on a model. |
 | [`flint.app`](#package-flintapp) | 9 | 100.0% | 57 | 2 | 43 | 157 | `flint.app` — Flint v5 EngineApp, Conflict-DAG Schedule, Resources & `<300 ms` Hot-Reload Host. |
-| [`flint.assets`](#package-flintassets) | 49 | 98.0% | 170 | 1 | 432 | 305 | Flint v5 Assets Package (`flint.assets`). |
+| [`flint.assets`](#package-flintassets) | 50 | 98.0% | 178 | 1 | 455 | 312 | Flint v5 Assets Package (`flint.assets`). |
 | [`flint.audio`](#package-flintaudio) | 26 | 100.0% | 151 | 1 | 158 | 540 | `flint.audio` — Flint v5 Real-Time AudioServer, QOA Codec, Disk Streaming, Sound-Design |
 | [`flint.bim`](#package-flintbim) | 5 | 100.0% | 9 | 0 | 18 | 56 | Flint Scan-to-BIM & Local-First BIM MCP Subsystem (`flint.bim`). |
 | [`flint.camera`](#package-flintcamera) | 8 | 100.0% | 17 | 0 | 8 | 34 | Flint v5 Camera Rig Package (`flint.camera`). |
@@ -467,7 +467,7 @@ Flint v5 Window Plugin (`flint.app.window_plugin`).
 
 Flint v5 Assets Package (`flint.assets`).
 
-**Stats:** 49 modules (98.0% documented), 170 structs, 1 traits, 432 functions, 305 comptimes.
+**Stats:** 50 modules (98.0% documented), 178 structs, 1 traits, 455 functions, 312 comptimes.
 
 ### `flint.assets` ([`src/flint/assets/__init__.mojo`](../src/flint/assets/__init__.mojo))
 Flint v5 Assets Package (`flint.assets`).
@@ -536,6 +536,12 @@ Unified `.flrp` V4 Ghost & Replay Codec (`flint.assets.flrp_ghost`).
 Model-level front end of Flint's geometry kit (`flint.assets.geometry_kit`).
 - **Structs (1):** `KitOptions`
 - **Functions (2):** `process_model`, `verts_in_model`
+
+### `flint.assets.gis_terrain` ([`src/flint/assets/gis_terrain.mojo`](../src/flint/assets/gis_terrain.mojo))
+Clean-Room Pure-Mojo 1.3 Real-World GIS Terrain, DEM, Shapefile/OSM, Delaunay TIN & Georender Engine (`flint.assets.gis_terrain`).
+- **Structs (8):** `GeodesyCrsReport`, `DemGrid` (1m), `DemTerrainReport`, `OsmBuilding`, `ShpOsmDropReport`, `Tri2D`, `DelaunayVoronoiReport`, `GisTerrainReport` (1m)
+- **Functions (23):** `wgs84_to_mercator`, `mercator_to_wgs84`, `latlon_to_slippy_tile`, `haversine_distance_m`, `lonlat_to_sphere`, `earth_curvature_drop_m`, `run_geodesy_crs_suite`, `encode_srtm_hgt`, `parse_srtm_hgt`, `encode_geotiff_dem`, `parse_geotiff_dem`, `build_synthetic_hakone_dem`, `run_dem_terrain_suite`, `encode_esri_shapefile_polygons`, `parse_esri_shapefile_polygons`, `parse_osm_xml_buildings`, `run_shp_osm_drop_suite`, `bowyer_watson_delaunay`, `run_delaunay_voronoi_suite`, `render_georender_ortho_and_tfw`, `build_gis_scene_glb`, `run_gis_terrain_suite`, `run_gis_terrain_mode`
+- **Comptimes (7):** `GIS_PI`, `GIS_EARTH_R`, `GIS_DEG2RAD`, `GIS_RAD2DEG`, `GIS_DEM_N`, `GIS_ORTHO_W`, `GIS_ORTHO_H`
 
 ### `flint.assets.glb` ([`src/flint/assets/glb.mojo`](../src/flint/assets/glb.mojo))
 - **Structs (2):** `GlbInfo`, `AnimationPlayback` (2m)

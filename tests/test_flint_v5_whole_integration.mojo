@@ -58,7 +58,8 @@ def test_studio_mcp_v2_whole_engine_tools() raises:
     assert_true('"render.cv_visual_qa"' in r_list)
     assert_true('"character.foundry_pipeline"' in r_list)
     assert_true('"character.anime_pilot"' in r_list)
-    print("[PASS] Studio MCP v2 tools/list exposes all 20 integrated tools")
+    assert_true('"assets.gis_terrain"' in r_list)
+    print("[PASS] Studio MCP v2 tools/list exposes all 21 integrated tools")
 
     var r_neko = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"anim.neko_animator","arguments":{"mode":"presets"}}}',
@@ -278,6 +279,22 @@ def test_studio_mcp_v2_whole_engine_tools() raises:
         and '"pace_count":6' in r_ap
     )
     print("[PASS] Studio MCP v2 character.anime_pilot (Curve Face + Tinted Toon + 6-Pace Gait + Knees + Coupled Springs)")
+
+    var r_gis = mcp.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":23,"method":"tools/call","params":{"name":"assets.gis_terrain","arguments":{"mode":"all"}}}',
+        studio,
+        assets,
+        pool,
+    )
+    assert_true('"isError":false' in r_gis)
+    assert_true(
+        "geodesy" in r_gis
+        and "geotiff_tags_ok" in r_gis
+        and '"floating_after":0' in r_gis
+        and '"circumcircle_violations":0' in r_gis
+        and "scene_glb_bytes" in r_gis
+    )
+    print("[PASS] Studio MCP v2 assets.gis_terrain (SRTM/GeoTIFF + SHP/OSM Drop-to-Terrain + Delaunay TIN + Georender)")
 
 
 def main() raises:
