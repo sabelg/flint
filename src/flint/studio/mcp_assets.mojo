@@ -111,6 +111,7 @@ from flint.procedural.sections_sdf import (
 from flint.procedural.joe_higan_bust import run_joe_higan_suite
 from flint.anim.character_studio import run_character_studio_mode
 from flint.anim.merita_rig_cleanup import run_merita_mode
+from flint.anim.shared_base_body import run_sotai_mode
 from flint.assets.city_gis import (
     CityDataset,
     build_yokohama_bay_demo_city,
@@ -2543,6 +2544,18 @@ def dispatch_mcp_assets_tool(
             except e:
                 return (True, True, '{"ok":false,"error":' + json_quote("sandbox rejected out_dir: " + String(e)) + "}")
         var rep = run_merita_mode(mode, safe_out)
+        var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
+        return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":' + json_quote(mode) + ',"report":' + rep + "}")
+    if tool_name == "character.shared_base_body":
+        var mode = _first_str_arg(doc, args_node, "mode", "all")
+        var raw_out = _first_str_arg(doc, args_node, "out_dir", "")
+        var safe_out = String("")
+        if raw_out.byte_length() > 0:
+            try:
+                safe_out = sanitize_output_path(workspace_root, raw_out)
+            except e:
+                return (True, True, '{"ok":false,"error":' + json_quote("sandbox rejected out_dir: " + String(e)) + "}")
+        var rep = run_sotai_mode("all" if mode == "qa" else mode, safe_out)
         var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
         return (True, not ok, '{"ok":' + ("true" if ok else "false") + ',"mode":' + json_quote(mode) + ',"report":' + rep + "}")
     return (False, False, "")

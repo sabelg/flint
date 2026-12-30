@@ -251,6 +251,7 @@ from flint.procedural.sections_sdf import (
 from flint.procedural.joe_higan_bust import run_joe_higan_suite
 from flint.anim.character_studio import run_character_studio_mode
 from flint.anim.merita_rig_cleanup import run_merita_mode
+from flint.anim.shared_base_body import run_sotai_mode
 from flint.procedural.cad_dsl_gpu import lint_part, preset_steel_flange
 from flint.procedural.cad_nurbs_gpu import (
     ROLLING_BALL_OUT_STRIDE,
@@ -4293,8 +4294,49 @@ def _cmd_merita_cleanup(extra_arg: String = "") -> String:
     )
 
 
+def _cmd_sotai_body(extra_arg: String = "") -> String:
+    """Run Flint Dual-LOD (16,704 PC / 3,500 Mobile) 93-Morph Shared Base Body & glTF 2.0 exporter."""
+    var mode = String("all")
+    var out_dir = String("")
+    var trimmed = extra_arg.strip()
+    if trimmed.byte_length() > 0:
+        var toks = trimmed.split(" ")
+        var ti = 0
+        while ti < len(toks):
+            var tk = String(toks[ti].strip())
+            if tk == "--dir" and ti + 1 < len(toks):
+                out_dir = String(toks[ti + 1].strip())
+                ti += 2
+                continue
+            if tk.byte_length() > 0 and not tk.startswith("--"):
+                mode = tk
+            ti += 1
+
+    if mode == "pc" or mode == "mobile" or mode == "qa" or mode == "all":
+        var rep = run_sotai_mode("all" if mode == "qa" else mode, out_dir)
+        var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
+        var errs = 0 if ok else 1
+        return (
+            '{"command": "sotai-body", "mode": '
+            + json_quote(mode)
+            + ', "report": '
+            + rep
+            + ', "errors": '
+            + String(errs)
+            + ', "ok": '
+            + _json_bool(ok)
+            + "}"
+        )
+
+    return (
+        '{"command": "sotai-body", "mode": '
+        + json_quote(mode)
+        + ', "error": "unknown_mode", "errors": 1, "ok": false}'
+    )
+
+
 def cad_v6_supported_commands() -> List[String]:
-    """Return the canonical list of 51 supported Flint v6 CAD CLI subcommands."""
+    """Return the canonical list of 52 supported Flint v6 CAD CLI subcommands."""
     var cmds = List[String]()
     cmds.append("info")
     cmds.append("gcs-demo")
@@ -4347,6 +4389,7 @@ def cad_v6_supported_commands() -> List[String]:
     cmds.append("joe-higan")
     cmds.append("char-studio")
     cmds.append("merita-cleanup")
+    cmds.append("sotai-body")
     return cmds^
 
 
@@ -4454,6 +4497,8 @@ def run_cad_v6_command(cmd: String, extra_arg: String = "") raises -> String:
         return _cmd_char_studio(extra_arg)
     if cmd == "merita-cleanup":
         return _cmd_merita_cleanup(extra_arg)
+    if cmd == "sotai-body":
+        return _cmd_sotai_body(extra_arg)
     return (
         '{"command": '
         + json_quote(cmd)
@@ -4468,7 +4513,7 @@ def run_cad_v6_cli(args: List[String]) raises -> Int:
     if len(args) > 1:
         cmd = args[1]
     if len(args) > 2:
-        if cmd == "mojo-wgsl" or cmd == "threert-hybrid" or cmd == "cad-agent" or cmd == "neko-anim" or cmd == "uspace-stream" or cmd == "vibe-qa" or cmd == "luxcore-pt" or cmd == "mitsuba-diff" or cmd == "appleseed-vfx" or cmd == "ospray-scivis" or cmd == "depth-pro2" or cmd == "open3d-geom" or cmd == "sections-sdf" or cmd == "joe-higan" or cmd == "char-studio" or cmd == "merita-cleanup":
+        if cmd == "mojo-wgsl" or cmd == "threert-hybrid" or cmd == "cad-agent" or cmd == "neko-anim" or cmd == "uspace-stream" or cmd == "vibe-qa" or cmd == "luxcore-pt" or cmd == "mitsuba-diff" or cmd == "appleseed-vfx" or cmd == "ospray-scivis" or cmd == "depth-pro2" or cmd == "open3d-geom" or cmd == "sections-sdf" or cmd == "joe-higan" or cmd == "char-studio" or cmd == "merita-cleanup" or cmd == "sotai-body":
             var joined = args[2]
             for ai in range(3, len(args)):
                 joined += " " + args[ai]

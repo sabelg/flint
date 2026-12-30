@@ -54,7 +54,8 @@ def test_studio_mcp_v2_whole_engine_tools() raises:
     assert_true('"character.joe_higan_bust"' in r_list)
     assert_true('"character.studio_pipeline"' in r_list)
     assert_true('"character.merita_cleanup"' in r_list)
-    print("[PASS] Studio MCP v2 tools/list exposes all 16 integrated tools")
+    assert_true('"character.shared_base_body"' in r_list)
+    print("[PASS] Studio MCP v2 tools/list exposes all 17 integrated tools")
 
     var r_neko = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"anim.neko_animator","arguments":{"mode":"presets"}}}',
@@ -215,6 +216,16 @@ def test_studio_mcp_v2_whole_engine_tools() raises:
     assert_true('"isError":false' in r_mr)
     assert_true("crotch_stretch_after" in r_mr and "arm_clearance_after_mm" in r_mr)
     print("[PASS] Studio MCP v2 character.merita_cleanup (Garment Crotch/Hem/Arm-Clearance Cleanup)")
+
+    var r_sb = mcp.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":19,"method":"tools/call","params":{"name":"character.shared_base_body","arguments":{"mode":"mobile"}}}',
+        studio,
+        assets,
+        pool,
+    )
+    assert_true('"isError":false' in r_sb)
+    assert_true("16704" in r_sb and "3500" in r_sb and "outfit_pokes_after" in r_sb)
+    print("[PASS] Studio MCP v2 character.shared_base_body (Dual-LOD 16,704/3,500 + 93 Sparse Morphs)")
 
 
 def main() raises:

@@ -1189,6 +1189,7 @@ COMMAND_REGISTRY: Tuple[Dict[str, str], ...] = (
     {"name": "joehigan", "handler": "native", "category": "Creative & Procedural Tools", "usage": "joehigan <bust|export|qa|all> [--dir DIR]", "summary": "Pure-Mojo 7-part Joe Higan 3D anime character bust, 84 hair blades, hoodie collar, QA & GLB/OBJ/PPM export"},
     {"name": "charstudio", "handler": "native", "category": "Creative & Procedural Tools", "usage": "charstudio <econ|haircut|deca|hamer|wham|keemap|export|all> [--dir DIR]", "summary": "7-pillar Character Studio (ECON, Gaussian Haircut, DECA, HaMeR, WHAM, Keemap & Vesper 28-bone skinned GLB)"},
     {"name": "merita", "handler": "native", "category": "Creative & Procedural Tools", "usage": "merita <garment|motion|head|all> [--dir DIR]", "summary": "Clean-room MeRiTA-parity crotch/hem/arm-clearance cleanup, level-pose/unseen-legs/toe-roll/hand-touch & living-head oral/eye GLB"},
+    {"name": "sotai", "handler": "native", "category": "Creative & Procedural Tools", "usage": "sotai <pc|mobile|qa|all> [--dir DIR]", "summary": "Dual-LOD (16,704 PC / 3,500 Mobile) Universal Shared Base Body, 93 sparse glTF morphs (66 shrink + 27 body), neck-socket & outfit QA"},
     {"name": "threert", "handler": "native", "category": "Creative & Procedural Tools", "usage": "threert [scene|all] [--merged] [--verify-vulkan]", "summary": "ThreeRT flat Scene-Packet Bridge, CIELAB dE76 & Hybrid RT vs Raster Vulkan bench"},
     {"name": "wgsl", "handler": "native", "category": "Creative & Procedural Tools", "usage": "wgsl [preset|--opt N|--check-spirv|--verify-vulkan]", "summary": "Pure-Mojo 1.3 -> WebGPU WGSL + full-body SPIR-V 1.5 compiler & GB10 verifier"},
     {"name": "web", "handler": "native", "category": "Creative & Procedural Tools", "usage": "web <build|dev|run|new|check|deploy> <project> [options]", "summary": "Scaffold, check, JIT-run, build (WASM+WGSL+SPIR-V) & deploy Pure-Mojo web apps"},
@@ -5766,6 +5767,7 @@ _CAD_V6_ACTIONS: Tuple[str, ...] = (
     "joe-higan",
     "char-studio",
     "merita-cleanup",
+    "sotai-body",
 )
 
 _CAD_V6_DEP_SOURCES: Tuple[Path, ...] = (
@@ -5800,6 +5802,7 @@ _CAD_V6_DEP_SOURCES: Tuple[Path, ...] = (
     ROOT / "src" / "flint" / "procedural" / "joe_higan_bust.mojo",
     ROOT / "src" / "flint" / "anim" / "character_studio.mojo",
     ROOT / "src" / "flint" / "anim" / "merita_rig_cleanup.mojo",
+    ROOT / "src" / "flint" / "anim" / "shared_base_body.mojo",
 )
 
 
@@ -5807,7 +5810,7 @@ def _run_cad_v6_tool(v6_argv: Sequence[str], *, name: str = "cad v6", descriptio
     return _run_mojo_tool(
         list(v6_argv),
         name=name,
-        description=description or "Flint v6 Native 51-op Pure-Mojo CAD, Rendering, Shader, Animation, QA, SciVis, Depth, Open3D, Sections & Character Studio CLI.",
+        description=description or "Flint v6 Native 52-op Pure-Mojo CAD, Rendering, Shader, Animation, QA, SciVis, Depth, Open3D, Sections & Character Studio CLI.",
         actions=_CAD_V6_ACTIONS,
         tool_src_name="cad_v6_tool.mojo",
         bin_name="flint-cad-v6",
@@ -5966,6 +5969,14 @@ def _cmd_merita(argv: Sequence[str]) -> int:
         print("Usage: flint merita [garment|motion|head|all] [--dir DIR]")
         return 0
     return _run_cad_v6_tool(["merita-cleanup", *list(argv)], name="merita")
+
+
+def _cmd_sotai(argv: Sequence[str]) -> int:
+    """Dual-LOD (16,704 PC / 3,500 Mobile) Universal Shared Base Body, 93 sparse glTF morphs & outfit QA."""
+    if argv and argv[0] in ("-h", "--help", "help"):
+        print("Usage: flint sotai [pc|mobile|qa|all] [--dir DIR]")
+        return 0
+    return _run_cad_v6_tool(["sotai-body", *list(argv)], name="sotai")
 
 
 def _cmd_scan(argv: Sequence[str]) -> int:
@@ -8578,6 +8589,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _cmd_charstudio(rest)
         if sub == "merita":
             return _cmd_merita(rest)
+        if sub == "sotai":
+            return _cmd_sotai(rest)
         if sub == "scan":
             return _cmd_scan(rest)
         if sub == "arch":

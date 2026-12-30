@@ -37,7 +37,7 @@ def _assert_cmd_ok(cmd: String, json_out: String) raises:
 
 def test_cad_v6_cli_all_subcommands() raises:
     var cmds = cad_v6_supported_commands()
-    assert_equal(len(cmds), 51)
+    assert_equal(len(cmds), 52)
 
     # 1. info (all 14 v6 CAD modules)
     var info_json = run_cad_v6_command("info")
@@ -614,7 +614,16 @@ def test_cad_v6_cli_all_subcommands() raises:
     assert_true('"bighair_shrink_err_after_mm":0.00000' in mr_json)
     assert_true(not ('"all_ok":false' in mr_json))
 
-    # 52. Unknown command fails cleanly
+    # 52. sotai-body (Dual-LOD 16,704 PC / 3,500 Mobile Universal Shared Base Body + 93 sparse glTF morphs)
+    var sb_json = run_cad_v6_command("sotai-body", "mobile")
+    _assert_cmd_ok("sotai-body", sb_json)
+    assert_true('"pc_tris":16704' in sb_json)
+    assert_true('"mobile_tris":3500' in sb_json)
+    assert_true('"total_morphs":93' in sb_json)
+    assert_true('"outfit_pokes_after":0' in sb_json)
+    assert_true(not ('"all_ok":false' in sb_json))
+
+    # 53. Unknown command fails cleanly
     var bad_json = run_cad_v6_command("nonexistent-subcmd")
     assert_true('"ok": false' in bad_json)
     assert_true('"errors": 1' in bad_json)

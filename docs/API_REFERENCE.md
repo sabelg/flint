@@ -7,20 +7,20 @@
 | Metric | Count |
 | --- | ---: |
 | Subpackages (`src/flint/*`) | 34 |
-| Mojo Modules (`.mojo`) | 975 |
-| Documented Modules | 973 / 975 (99.8%) |
-| Public `struct` Types | 3119 |
+| Mojo Modules (`.mojo`) | 976 |
+| Documented Modules | 974 / 976 (99.8%) |
+| Public `struct` Types | 3121 |
 | Public `trait` Interfaces | 28 |
-| Public Top-Level `def` Functions | 6731 |
-| Public Struct/Trait Methods | 12709 |
-| Public `comptime` Constants | 9701 |
+| Public Top-Level `def` Functions | 6737 |
+| Public Struct/Trait Methods | 12715 |
+| Public `comptime` Constants | 9719 |
 
 ## Subpackage Index
 
 | Subpackage | Modules | Doc % | Structs | Traits | Functions | Comptimes | Summary |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | [`flint.ai`](#package-flintai) | 11 | 100.0% | 56 | 2 | 19 | 80 | Flint v5 Gameplay AI Package (`flint.ai`). |
-| [`flint.anim`](#package-flintanim) | 49 | 100.0% | 229 | 0 | 366 | 332 | The animation runtime (package 3.3 / v4): runs an `AnimGraphDef` on a model. |
+| [`flint.anim`](#package-flintanim) | 50 | 100.0% | 231 | 0 | 372 | 350 | The animation runtime (package 3.3 / v4): runs an `AnimGraphDef` on a model. |
 | [`flint.app`](#package-flintapp) | 9 | 100.0% | 57 | 2 | 43 | 157 | `flint.app` — Flint v5 EngineApp, Conflict-DAG Schedule, Resources & `<300 ms` Hot-Reload Host. |
 | [`flint.assets`](#package-flintassets) | 49 | 98.0% | 170 | 1 | 432 | 305 | Flint v5 Assets Package (`flint.assets`). |
 | [`flint.audio`](#package-flintaudio) | 26 | 100.0% | 151 | 1 | 158 | 540 | `flint.audio` — Flint v5 Real-Time AudioServer, QOA Codec, Disk Streaming, Sound-Design |
@@ -121,7 +121,7 @@ Reusable Behaviour-Tree Leaf Task Library (`flint.ai.tasks`, v8 unified re-expor
 
 The animation runtime (package 3.3 / v4): runs an `AnimGraphDef` on a model.
 
-**Stats:** 49 modules (100.0% documented), 229 structs, 0 traits, 366 functions, 332 comptimes.
+**Stats:** 50 modules (100.0% documented), 231 structs, 0 traits, 372 functions, 350 comptimes.
 
 ### `flint.anim.animator` ([`src/flint/anim/animator.mojo`](../src/flint/anim/animator.mojo))
 The animation runtime (package 3.3 / v4): runs an `AnimGraphDef` on a model.
@@ -341,6 +341,12 @@ IK retargeting with ground fit, self-collision and joint limits (`flint.anim.ret
 Declarative Rig-Pipe DSL & Zero-GPU 8-Frame Contact-Sheet PNG Renderer (`flint.anim.rig_pipe`).
 - **Structs (1):** `RigPipeResult`
 - **Functions (11):** `rig_pipe_spec`, `auto_generate_humanoid_ik_chains`, `calibrate_anatomical_dof_limits`, `ur_skeleton_to_bones`, `ur_skeleton_to_flrig`, `extract_rig_pipe_from_native_model`, `autorig_mesh_to_flrig`, `bind_mesh_to_flrig`, `eval_rig_pipe`, `eval_rig_pipe_with_mesh`, `render_rig_contact_sheet_png`
+
+### `flint.anim.shared_base_body` ([`src/flint/anim/shared_base_body.mojo`](../src/flint/anim/shared_base_body.mojo))
+Pure-Mojo 1.3 Clean-Room Universal Shared 3D Base Body, Dual-LOD & 93-Morph Ecosystem (`flint.anim.shared_base_body`).
+- **Structs (2):** `SharedBaseBodyMesh` (5m), `SotaiFullReport` (1m)
+- **Functions (6):** `get_sotai_morph_names`, `build_shared_base_body`, `eval_morph_delta`, `encode_sotai_glb_with_93_morphs`, `run_shared_base_body_suite`, `run_sotai_mode`
+- **Comptimes (18):** `SB_PI`, `SB_TAU`, `SB_PI32`, `SB_TAU32`, `SOTAI_LOD_PC`, `SOTAI_LOD_MOBILE`, `SOTAI_SHRINK_KEY_COUNT`, `SOTAI_BODY_KEY_COUNT`, `SOTAI_TOTAL_MORPH_COUNT`, `SOTAI_PC_TARGET_TRIS`, `SOTAI_MOBILE_TARGET_TRIS`, `REG_TORSO`, `REG_ARM_L`, `REG_ARM_R`, `REG_HAND_L`, `REG_HAND_R`, `REG_LEG_L`, `REG_LEG_R`
 
 ### `flint.anim.silhouette_fit` ([`src/flint/anim/silhouette_fit.mojo`](../src/flint/anim/silhouette_fit.mojo))
 Skeleton-Free Silhouette Fitting, Visual Hull Seeding & Auto Foot-Lock (`flint.anim.silhouette_fit`).
