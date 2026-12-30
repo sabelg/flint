@@ -235,8 +235,15 @@ def test_studio_mcp_v2_whole_engine_tools() raises:
         pool,
     )
     assert_true('"isError":false' in r_cv)
-    assert_true("single_view_regression_caught" in r_cv and "rollbacks_triggered" in r_cv)
-    print("[PASS] Studio MCP v2 render.cv_visual_qa (4-View CV-QA, Chamfer DT & Non-Regression Rollback)")
+    assert_true(
+        "single_view_regression_caught" in r_cv
+        and "rollbacks_triggered" in r_cv
+        and "holdout_mean_iou" in r_cv
+        and "hair_occlusion_defect_caught" in r_cv
+        and "camera_cheat_caught" in r_cv
+        and "contact_sheet_ppm_bytes" in r_cv
+    )
+    print("[PASS] Studio MCP v2 render.cv_visual_qa (Holdout Split + Hair-Off Peek + 4x Crop + 12-Tile Sheet)")
 
 
 def main() raises:

@@ -4354,7 +4354,7 @@ def _cmd_cv_qa(extra_arg: String = "") -> String:
                 mode = tk
             ti += 1
 
-    if mode == "checkup" or mode == "repair" or mode == "all":
+    if mode == "checkup" or mode == "repair" or mode == "holdout" or mode == "peek" or mode == "sheet" or mode == "all":
         var rep = run_cv_qa_mode(mode, out_dir)
         var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
         var errs = 0 if ok else 1

@@ -1190,7 +1190,7 @@ COMMAND_REGISTRY: Tuple[Dict[str, str], ...] = (
     {"name": "charstudio", "handler": "native", "category": "Creative & Procedural Tools", "usage": "charstudio <econ|haircut|deca|hamer|wham|keemap|export|all> [--dir DIR]", "summary": "7-pillar Character Studio (ECON, Gaussian Haircut, DECA, HaMeR, WHAM, Keemap & Vesper 28-bone skinned GLB)"},
     {"name": "merita", "handler": "native", "category": "Creative & Procedural Tools", "usage": "merita <garment|motion|head|all> [--dir DIR]", "summary": "Clean-room MeRiTA-parity crotch/hem/arm-clearance cleanup, level-pose/unseen-legs/toe-roll/hand-touch & living-head oral/eye GLB"},
     {"name": "sotai", "handler": "native", "category": "Creative & Procedural Tools", "usage": "sotai <pc|mobile|qa|all> [--dir DIR]", "summary": "Dual-LOD (16,704 PC / 3,500 Mobile) Universal Shared Base Body, 93 sparse glTF morphs (66 shrink + 27 body), neck-socket & outfit QA"},
-    {"name": "cvqa", "handler": "native", "category": "Creative & Procedural Tools", "usage": "cvqa <checkup|repair|all> [--dir DIR]", "summary": "Pure-Mojo OpenCV-parity 4-view silhouette/depth/Chamfer/Hu CV inspector, regional anomaly boxes, diff heatmap & non-regression rollback"},
+    {"name": "cvqa", "handler": "native", "category": "Creative & Procedural Tools", "usage": "cvqa <checkup|repair|holdout|peek|sheet|all> [--dir DIR]", "summary": "Pure-Mojo OpenCV-parity CV-QA v2: 4-view + 3-view Holdout split, hair-off peek, 4x defect crop, camera-hash lock, 12-tile .ppm sheet & rollback"},
     {"name": "threert", "handler": "native", "category": "Creative & Procedural Tools", "usage": "threert [scene|all] [--merged] [--verify-vulkan]", "summary": "ThreeRT flat Scene-Packet Bridge, CIELAB dE76 & Hybrid RT vs Raster Vulkan bench"},
     {"name": "wgsl", "handler": "native", "category": "Creative & Procedural Tools", "usage": "wgsl [preset|--opt N|--check-spirv|--verify-vulkan]", "summary": "Pure-Mojo 1.3 -> WebGPU WGSL + full-body SPIR-V 1.5 compiler & GB10 verifier"},
     {"name": "web", "handler": "native", "category": "Creative & Procedural Tools", "usage": "web <build|dev|run|new|check|deploy> <project> [options]", "summary": "Scaffold, check, JIT-run, build (WASM+WGSL+SPIR-V) & deploy Pure-Mojo web apps"},
@@ -5985,7 +5985,7 @@ def _cmd_sotai(argv: Sequence[str]) -> int:
 def _cmd_cvqa(argv: Sequence[str]) -> int:
     """Pure-Mojo OpenCV-parity 4-view autonomous visual QA, anomaly localization & non-regression rollback."""
     if argv and argv[0] in ("-h", "--help", "help"):
-        print("Usage: flint cvqa [checkup|repair|all] [--dir DIR]")
+        print("Usage: flint cvqa [checkup|repair|holdout|peek|sheet|all] [--dir DIR]")
         return 0
     return _run_cad_v6_tool(["cv-qa", *list(argv)], name="cvqa")
 
