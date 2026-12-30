@@ -57,7 +57,8 @@ def test_studio_mcp_v2_whole_engine_tools() raises:
     assert_true('"character.shared_base_body"' in r_list)
     assert_true('"render.cv_visual_qa"' in r_list)
     assert_true('"character.foundry_pipeline"' in r_list)
-    print("[PASS] Studio MCP v2 tools/list exposes all 19 integrated tools")
+    assert_true('"character.anime_pilot"' in r_list)
+    print("[PASS] Studio MCP v2 tools/list exposes all 20 integrated tools")
 
     var r_neko = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"anim.neko_animator","arguments":{"mode":"presets"}}}',
@@ -261,6 +262,22 @@ def test_studio_mcp_v2_whole_engine_tools() raises:
         and '"clip_count":64' in r_cf
     )
     print("[PASS] Studio MCP v2 character.foundry_pipeline (GarmentCode 10-Panel + Handcraft-64 + Kimodo + Mira GLB)")
+
+    var r_ap = mcp.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"character.anime_pilot","arguments":{"mode":"all"}}}',
+        studio,
+        assets,
+        pool,
+    )
+    assert_true('"isError":false' in r_ap)
+    assert_true(
+        "face_toon" in r_ap
+        and "gait_6pace" in r_ap
+        and "knees" in r_ap
+        and "coupled_springs" in r_ap
+        and '"pace_count":6' in r_ap
+    )
+    print("[PASS] Studio MCP v2 character.anime_pilot (Curve Face + Tinted Toon + 6-Pace Gait + Knees + Coupled Springs)")
 
 
 def main() raises:

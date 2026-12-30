@@ -7,20 +7,20 @@
 | Metric | Count |
 | --- | ---: |
 | Subpackages (`src/flint/*`) | 34 |
-| Mojo Modules (`.mojo`) | 978 |
-| Documented Modules | 976 / 978 (99.8%) |
-| Public `struct` Types | 3135 |
+| Mojo Modules (`.mojo`) | 979 |
+| Documented Modules | 977 / 979 (99.8%) |
+| Public `struct` Types | 3143 |
 | Public `trait` Interfaces | 28 |
-| Public Top-Level `def` Functions | 6758 |
-| Public Struct/Trait Methods | 12721 |
-| Public `comptime` Constants | 9731 |
+| Public Top-Level `def` Functions | 6773 |
+| Public Struct/Trait Methods | 12724 |
+| Public `comptime` Constants | 9735 |
 
 ## Subpackage Index
 
 | Subpackage | Modules | Doc % | Structs | Traits | Functions | Comptimes | Summary |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | [`flint.ai`](#package-flintai) | 11 | 100.0% | 56 | 2 | 19 | 80 | Flint v5 Gameplay AI Package (`flint.ai`). |
-| [`flint.anim`](#package-flintanim) | 51 | 100.0% | 239 | 0 | 381 | 354 | The animation runtime (package 3.3 / v4): runs an `AnimGraphDef` on a model. |
+| [`flint.anim`](#package-flintanim) | 52 | 100.0% | 247 | 0 | 396 | 358 | The animation runtime (package 3.3 / v4): runs an `AnimGraphDef` on a model. |
 | [`flint.app`](#package-flintapp) | 9 | 100.0% | 57 | 2 | 43 | 157 | `flint.app` — Flint v5 EngineApp, Conflict-DAG Schedule, Resources & `<300 ms` Hot-Reload Host. |
 | [`flint.assets`](#package-flintassets) | 49 | 98.0% | 170 | 1 | 432 | 305 | Flint v5 Assets Package (`flint.assets`). |
 | [`flint.audio`](#package-flintaudio) | 26 | 100.0% | 151 | 1 | 158 | 540 | `flint.audio` — Flint v5 Real-Time AudioServer, QOA Codec, Disk Streaming, Sound-Design |
@@ -121,13 +121,19 @@ Reusable Behaviour-Tree Leaf Task Library (`flint.ai.tasks`, v8 unified re-expor
 
 The animation runtime (package 3.3 / v4): runs an `AnimGraphDef` on a model.
 
-**Stats:** 51 modules (100.0% documented), 239 structs, 0 traits, 381 functions, 354 comptimes.
+**Stats:** 52 modules (100.0% documented), 247 structs, 0 traits, 396 functions, 358 comptimes.
 
 ### `flint.anim.animator` ([`src/flint/anim/animator.mojo`](../src/flint/anim/animator.mojo))
 The animation runtime (package 3.3 / v4): runs an `AnimGraphDef` on a model.
 - **Structs (4):** `CrossfadeSlot`, `CrossfadeStack` (6m), `LayerState`, `Animator` (44m)
 - **Functions (3):** `extract_root_motion`, `extract_root_motion`, `sample_compressed_pose`
 - **Comptimes (1):** `CROSSFADE_MAX_SLOTS`
+
+### `flint.anim.anime_pilot` ([`src/flint/anim/anime_pilot.mojo`](../src/flint/anim/anime_pilot.mojo))
+Pure-Mojo 1.3 Anime Pilot Character Engine (`flint.anim.anime_pilot`).
+- **Structs (8):** `CurveFaceToonReport`, `GaitSpec`, `SixPaceGaitReport`, `KneeHelperState`, `KneesVolumeReport`, `CoupledSpringsReport`, `PilotMesh` (2m), `AnimePilotReport` (1m)
+- **Functions (15):** `eval_curve_2d`, `eval_blink_closure`, `eval_eye_glisten_mm`, `eval_tinted_toon_rgb`, `eval_constant_width_outline_px`, `run_curve_face_and_toon_suite`, `get_anime_gait_table`, `blend_gait_for_speed`, `run_6pace_gait_suite`, `eval_knee_helper`, `run_knees_volume_suite`, `run_coupled_springs_suite`, `build_anime_pilot_glb`, `run_anime_pilot_suite`, `run_anime_pilot_mode`
+- **Comptimes (4):** `AP_PI`, `AP_FACE_W`, `AP_FACE_H`, `AP_PACE_COUNT`
 
 ### `flint.anim.apparel_transfer` ([`src/flint/anim/apparel_transfer.mojo`](../src/flint/anim/apparel_transfer.mojo))
 Weight-Transfer Apparel Skinning & Rigid Bone Attachment (`flint.anim.apparel_transfer`).
