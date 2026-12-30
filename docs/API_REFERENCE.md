@@ -7,20 +7,20 @@
 | Metric | Count |
 | --- | ---: |
 | Subpackages (`src/flint/*`) | 34 |
-| Mojo Modules (`.mojo`) | 977 |
-| Documented Modules | 975 / 977 (99.8%) |
-| Public `struct` Types | 3127 |
+| Mojo Modules (`.mojo`) | 978 |
+| Documented Modules | 976 / 978 (99.8%) |
+| Public `struct` Types | 3135 |
 | Public `trait` Interfaces | 28 |
-| Public Top-Level `def` Functions | 6749 |
-| Public Struct/Trait Methods | 12718 |
-| Public `comptime` Constants | 9727 |
+| Public Top-Level `def` Functions | 6758 |
+| Public Struct/Trait Methods | 12721 |
+| Public `comptime` Constants | 9731 |
 
 ## Subpackage Index
 
 | Subpackage | Modules | Doc % | Structs | Traits | Functions | Comptimes | Summary |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | [`flint.ai`](#package-flintai) | 11 | 100.0% | 56 | 2 | 19 | 80 | Flint v5 Gameplay AI Package (`flint.ai`). |
-| [`flint.anim`](#package-flintanim) | 50 | 100.0% | 231 | 0 | 372 | 350 | The animation runtime (package 3.3 / v4): runs an `AnimGraphDef` on a model. |
+| [`flint.anim`](#package-flintanim) | 51 | 100.0% | 239 | 0 | 381 | 354 | The animation runtime (package 3.3 / v4): runs an `AnimGraphDef` on a model. |
 | [`flint.app`](#package-flintapp) | 9 | 100.0% | 57 | 2 | 43 | 157 | `flint.app` — Flint v5 EngineApp, Conflict-DAG Schedule, Resources & `<300 ms` Hot-Reload Host. |
 | [`flint.assets`](#package-flintassets) | 49 | 98.0% | 170 | 1 | 432 | 305 | Flint v5 Assets Package (`flint.assets`). |
 | [`flint.audio`](#package-flintaudio) | 26 | 100.0% | 151 | 1 | 158 | 540 | `flint.audio` — Flint v5 Real-Time AudioServer, QOA Codec, Disk Streaming, Sound-Design |
@@ -121,7 +121,7 @@ Reusable Behaviour-Tree Leaf Task Library (`flint.ai.tasks`, v8 unified re-expor
 
 The animation runtime (package 3.3 / v4): runs an `AnimGraphDef` on a model.
 
-**Stats:** 50 modules (100.0% documented), 231 structs, 0 traits, 372 functions, 350 comptimes.
+**Stats:** 51 modules (100.0% documented), 239 structs, 0 traits, 381 functions, 354 comptimes.
 
 ### `flint.anim.animator` ([`src/flint/anim/animator.mojo`](../src/flint/anim/animator.mojo))
 The animation runtime (package 3.3 / v4): runs an `AnimGraphDef` on a model.
@@ -138,6 +138,12 @@ Weight-Transfer Apparel Skinning & Rigid Bone Attachment (`flint.anim.apparel_tr
 Pure-Mojo AI 3D Character Refinement, Bind-Pose Sync, Weight Cleanup, Fist Socket & QA (`flint.anim.char_refine`).
 - **Structs (5):** `BoneAlignReport`, `WeightCleanReport`, `FistSocketResult`, `WeaponHandleReport`, `CharacterQaReport`
 - **Functions (12):** `mat4_from_slice`, `mat4_to_slice`, `mat4_invert`, `canonical_bone_name`, `align_skeleton_bind_pose`, `align_feet_flat`, `weld_uv_seam_weights`, `clean_dressed_character_weights`, `solve_fist_grip_socket`, `check_weapon_handle_geometry`, `core_humanoid_bone_names`, `validate_character_model`
+
+### `flint.anim.character_foundry` ([`src/flint/anim/character_foundry.mojo`](../src/flint/anim/character_foundry.mojo))
+Pure-Mojo 1.3 Unified Character Foundry (`flint.anim.character_foundry`).
+- **Structs (8):** `FoundryMesh` (2m), `BodyMeasurements`, `SewingPanel2D`, `GarmentCodeReport`, `HandcraftReport`, `MotionPhase`, `KimodoMotionReport`, `CharacterFoundryReport` (1m)
+- **Functions (9):** `run_garment_code_suite`, `handcraft_clip_name`, `eval_handcraft_pose_15`, `run_handcraft_64_suite`, `compile_motion_prompt`, `run_kimodo_motion_suite`, `build_mira_foundry_glb`, `run_character_foundry_suite`, `run_character_foundry_mode`
+- **Comptimes (4):** `FOUNDRY_PI`, `HANDCRAFT_CLIP_COUNT`, `HANDCRAFT_FRAMES`, `HANDCRAFT_DOFS`
 
 ### `flint.anim.character_studio` ([`src/flint/anim/character_studio.mojo`](../src/flint/anim/character_studio.mojo))
 Pure-Mojo 1.3 Unified 3D Character Creation Studio (`flint.anim.character_studio`).

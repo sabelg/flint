@@ -56,7 +56,8 @@ def test_studio_mcp_v2_whole_engine_tools() raises:
     assert_true('"character.merita_cleanup"' in r_list)
     assert_true('"character.shared_base_body"' in r_list)
     assert_true('"render.cv_visual_qa"' in r_list)
-    print("[PASS] Studio MCP v2 tools/list exposes all 18 integrated tools")
+    assert_true('"character.foundry_pipeline"' in r_list)
+    print("[PASS] Studio MCP v2 tools/list exposes all 19 integrated tools")
 
     var r_neko = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"anim.neko_animator","arguments":{"mode":"presets"}}}',
@@ -244,6 +245,22 @@ def test_studio_mcp_v2_whole_engine_tools() raises:
         and "contact_sheet_ppm_bytes" in r_cv
     )
     print("[PASS] Studio MCP v2 render.cv_visual_qa (Holdout Split + Hair-Off Peek + 4x Crop + 12-Tile Sheet)")
+
+    var r_cf = mcp.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"character.foundry_pipeline","arguments":{"mode":"all"}}}',
+        studio,
+        assets,
+        pool,
+    )
+    assert_true('"isError":false' in r_cf)
+    assert_true(
+        "garment_code" in r_cf
+        and "handcraft" in r_cf
+        and "kimodo" in r_cf
+        and "mira_glb" in r_cf
+        and '"clip_count":64' in r_cf
+    )
+    print("[PASS] Studio MCP v2 character.foundry_pipeline (GarmentCode 10-Panel + Handcraft-64 + Kimodo + Mira GLB)")
 
 
 def main() raises:

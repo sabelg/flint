@@ -1191,6 +1191,7 @@ COMMAND_REGISTRY: Tuple[Dict[str, str], ...] = (
     {"name": "merita", "handler": "native", "category": "Creative & Procedural Tools", "usage": "merita <garment|motion|head|all> [--dir DIR]", "summary": "Clean-room MeRiTA-parity crotch/hem/arm-clearance cleanup, level-pose/unseen-legs/toe-roll/hand-touch & living-head oral/eye GLB"},
     {"name": "sotai", "handler": "native", "category": "Creative & Procedural Tools", "usage": "sotai <pc|mobile|qa|all> [--dir DIR]", "summary": "Dual-LOD (16,704 PC / 3,500 Mobile) Universal Shared Base Body, 93 sparse glTF morphs (66 shrink + 27 body), neck-socket & outfit QA"},
     {"name": "cvqa", "handler": "native", "category": "Creative & Procedural Tools", "usage": "cvqa <checkup|repair|holdout|peek|sheet|all> [--dir DIR]", "summary": "Pure-Mojo OpenCV-parity CV-QA v2: 4-view + 3-view Holdout split, hair-off peek, 4x defect crop, camera-hash lock, 12-tile .ppm sheet & rollback"},
+    {"name": "foundry", "handler": "native", "category": "Creative & Procedural Tools", "usage": "foundry <garment|handcraft|kimodo|mira|all> [--dir DIR]", "summary": "Pure-Mojo Unified Character Foundry: GarmentCode 10-panel 2D sewing+drape, Handcraft 64 hand clips, Kimodo text-to-motion & Mira GLB"},
     {"name": "threert", "handler": "native", "category": "Creative & Procedural Tools", "usage": "threert [scene|all] [--merged] [--verify-vulkan]", "summary": "ThreeRT flat Scene-Packet Bridge, CIELAB dE76 & Hybrid RT vs Raster Vulkan bench"},
     {"name": "wgsl", "handler": "native", "category": "Creative & Procedural Tools", "usage": "wgsl [preset|--opt N|--check-spirv|--verify-vulkan]", "summary": "Pure-Mojo 1.3 -> WebGPU WGSL + full-body SPIR-V 1.5 compiler & GB10 verifier"},
     {"name": "web", "handler": "native", "category": "Creative & Procedural Tools", "usage": "web <build|dev|run|new|check|deploy> <project> [options]", "summary": "Scaffold, check, JIT-run, build (WASM+WGSL+SPIR-V) & deploy Pure-Mojo web apps"},
@@ -5770,6 +5771,7 @@ _CAD_V6_ACTIONS: Tuple[str, ...] = (
     "merita-cleanup",
     "sotai-body",
     "cv-qa",
+    "char-foundry",
 )
 
 _CAD_V6_DEP_SOURCES: Tuple[Path, ...] = (
@@ -5806,6 +5808,7 @@ _CAD_V6_DEP_SOURCES: Tuple[Path, ...] = (
     ROOT / "src" / "flint" / "anim" / "merita_rig_cleanup.mojo",
     ROOT / "src" / "flint" / "anim" / "shared_base_body.mojo",
     ROOT / "src" / "flint" / "render" / "cv_visual_qa.mojo",
+    ROOT / "src" / "flint" / "anim" / "character_foundry.mojo",
 )
 
 
@@ -5813,7 +5816,7 @@ def _run_cad_v6_tool(v6_argv: Sequence[str], *, name: str = "cad v6", descriptio
     return _run_mojo_tool(
         list(v6_argv),
         name=name,
-        description=description or "Flint v6 Native 53-op Pure-Mojo CAD, Rendering, Shader, Animation, QA, SciVis, Depth, Open3D, Sections & Character Studio CLI.",
+        description=description or "Flint v6 Native 54-op Pure-Mojo CAD, Rendering, Shader, Animation, QA, SciVis, Depth, Open3D, Sections & Character Foundry CLI.",
         actions=_CAD_V6_ACTIONS,
         tool_src_name="cad_v6_tool.mojo",
         bin_name="flint-cad-v6",
@@ -5988,6 +5991,14 @@ def _cmd_cvqa(argv: Sequence[str]) -> int:
         print("Usage: flint cvqa [checkup|repair|holdout|peek|sheet|all] [--dir DIR]")
         return 0
     return _run_cad_v6_tool(["cv-qa", *list(argv)], name="cvqa")
+
+
+def _cmd_foundry(argv: Sequence[str]) -> int:
+    """Pure-Mojo Unified Character Foundry (GarmentCode + Handcraft-64 + Kimodo + Mira GLB)."""
+    if argv and argv[0] in ("-h", "--help", "help"):
+        print("Usage: flint foundry [garment|handcraft|kimodo|mira|all] [--dir DIR]")
+        return 0
+    return _run_cad_v6_tool(["char-foundry", *list(argv)], name="foundry")
 
 
 def _cmd_scan(argv: Sequence[str]) -> int:
@@ -8604,6 +8615,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _cmd_sotai(rest)
         if sub == "cvqa":
             return _cmd_cvqa(rest)
+        if sub == "foundry":
+            return _cmd_foundry(rest)
         if sub == "scan":
             return _cmd_scan(rest)
         if sub == "arch":
