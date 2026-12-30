@@ -104,6 +104,7 @@ SUPPORTED_NATIVE_OPS = (
     "char-foundry",
     "anime-pilot",
     "gis-terrain",
+    "step-three-view",
 )
 
 CONTACT_NAMES = ("INTERSECTING", "CONTACT", "NEAR_GAP", "DISJOINT")
@@ -2601,7 +2602,9 @@ def run_self_test() -> int:
         assert nat_ap["ok"] is True and nat_ap.get("result", {}).get("report", {}).get("all_ok") is True
         nat_gis = _call_mcp_tool(srv, 362, "inspect", {"native_op": "gis-terrain"})
         assert nat_gis["ok"] is True and nat_gis.get("result", {}).get("report", {}).get("all_ok") is True
-        print(f"[PASS] Preset 9..11 + native 56-cmd bridge (info={nat_info['elapsed_ms']}ms, threert={nat_trt['elapsed_ms']}ms, cad-agent={nat_ca['elapsed_ms']}ms, neko-anim={nat_na['elapsed_ms']}ms, uspace={nat_us['elapsed_ms']}ms, vibe-qa={nat_vq['elapsed_ms']}ms, luxcore={nat_lx['elapsed_ms']}ms, mitsuba={nat_mi['elapsed_ms']}ms, appleseed={nat_as['elapsed_ms']}ms, ospray={nat_os['elapsed_ms']}ms, depthpro={nat_dp['elapsed_ms']}ms, open3d={nat_o3['elapsed_ms']}ms, sections={nat_sc['elapsed_ms']}ms, joehigan={nat_jh['elapsed_ms']}ms, charstudio={nat_cs['elapsed_ms']}ms, merita={nat_mr['elapsed_ms']}ms, sotai={nat_sb['elapsed_ms']}ms, cvqa={nat_cv['elapsed_ms']}ms, foundry={nat_cf['elapsed_ms']}ms, animepilot={nat_ap['elapsed_ms']}ms, gis={nat_gis['elapsed_ms']}ms)")
+        nat_stv = _call_mcp_tool(srv, 363, "inspect", {"native_op": "step-three-view"})
+        assert nat_stv["ok"] is True and nat_stv.get("result", {}).get("report", {}).get("all_ok") is True
+        print(f"[PASS] Preset 9..11 + native 57-cmd bridge (info={nat_info['elapsed_ms']}ms, threert={nat_trt['elapsed_ms']}ms, cad-agent={nat_ca['elapsed_ms']}ms, neko-anim={nat_na['elapsed_ms']}ms, uspace={nat_us['elapsed_ms']}ms, vibe-qa={nat_vq['elapsed_ms']}ms, luxcore={nat_lx['elapsed_ms']}ms, mitsuba={nat_mi['elapsed_ms']}ms, appleseed={nat_as['elapsed_ms']}ms, ospray={nat_os['elapsed_ms']}ms, depthpro={nat_dp['elapsed_ms']}ms, open3d={nat_o3['elapsed_ms']}ms, sections={nat_sc['elapsed_ms']}ms, joehigan={nat_jh['elapsed_ms']}ms, charstudio={nat_cs['elapsed_ms']}ms, merita={nat_mr['elapsed_ms']}ms, sotai={nat_sb['elapsed_ms']}ms, cvqa={nat_cv['elapsed_ms']}ms, foundry={nat_cf['elapsed_ms']}ms, animepilot={nat_ap['elapsed_ms']}ms, gis={nat_gis['elapsed_ms']}ms, threeview={nat_stv['elapsed_ms']}ms)")
     else:
         print(f"[PASS] Preset 9 T-Pipe+RMF (parts 1->4, tris={ev_p9_s4['tris']}; native binary not prebuilt)")
 

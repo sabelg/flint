@@ -7,13 +7,13 @@
 | Metric | Count |
 | --- | ---: |
 | Subpackages (`src/flint/*`) | 34 |
-| Mojo Modules (`.mojo`) | 980 |
-| Documented Modules | 978 / 980 (99.8%) |
-| Public `struct` Types | 3151 |
+| Mojo Modules (`.mojo`) | 981 |
+| Documented Modules | 979 / 981 (99.8%) |
+| Public `struct` Types | 3155 |
 | Public `trait` Interfaces | 28 |
-| Public Top-Level `def` Functions | 6796 |
-| Public Struct/Trait Methods | 12726 |
-| Public `comptime` Constants | 9742 |
+| Public Top-Level `def` Functions | 6808 |
+| Public Struct/Trait Methods | 12727 |
+| Public `comptime` Constants | 9745 |
 
 ## Subpackage Index
 
@@ -40,7 +40,7 @@
 | [`flint.physics`](#package-flintphysics) | 36 | 100.0% | 167 | 0 | 206 | 282 | 6-DOF Aerospace, Variable-Geometry Mecha Flight & SIMD8 ZEM-APN Missile Swarm (`aero6dof.mojo`, v4). |
 | [`flint.platform`](#package-flintplatform) | 27 | 100.0% | 126 | 2 | 457 | 1424 | Radeon shader assembler and compute command builder. |
 | [`flint.prisma`](#package-flintprisma) | 23 | 100.0% | 31 | 0 | 157 | 18 | Bounded triangle BVH with pre-order skip indices shared by CPU and MAX. |
-| [`flint.procedural`](#package-flintprocedural) | 100 | 100.0% | 440 | 1 | 779 | 554 | Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.proced... |
+| [`flint.procedural`](#package-flintprocedural) | 101 | 100.0% | 444 | 1 | 791 | 557 | Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.proced... |
 | [`flint.render`](#package-flintrender) | 160 | 100.0% | 427 | 3 | 1488 | 1963 | Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`). |
 | [`flint.scene`](#package-flintscene) | 5 | 100.0% | 35 | 1 | 18 | 21 | `flint.scene` — Flint v5 Transform Hierarchy, Nested Prefabs & `.flscn`/`.flscnb` Scene Graph. |
 | [`flint.sketch`](#package-flintsketch) | 38 | 100.0% | 43 | 1 | 153 | 63 | `flint.sketch` — High-Level Creative 3D Scene & Sketch API (`Stage3D`, `StageMaterial`, `scatter`, `mat_*`). |
@@ -2959,7 +2959,7 @@ Pack a single-file WebGPU viewer from the same scene buffer consumed by MAX.
 
 Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.procedural`).
 
-**Stats:** 100 modules (100.0% documented), 440 structs, 1 traits, 779 functions, 554 comptimes.
+**Stats:** 101 modules (100.0% documented), 444 structs, 1 traits, 791 functions, 557 comptimes.
 
 ### `flint.procedural` ([`src/flint/procedural/__init__.mojo`](../src/flint/procedural/__init__.mojo))
 Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.procedural`).
@@ -3429,6 +3429,12 @@ Clean-Room ISO 10303-21 STEP (`AP214`) CAD Exporter (`flint.procedural.step_expo
 Clean-Room ISO 10303-21 STEP (`AP214`) CAD Importer (`flint.procedural.step_import`).
 - **Structs (1):** `StepImportResult` (1m)
 - **Functions (2):** `import_brep_assembly_step`, `import_brep_step`
+
+### `flint.procedural.step_three_view` ([`src/flint/procedural/step_three_view.mojo`](../src/flint/procedural/step_three_view.mojo))
+Pure-Mojo 1.3 STEP-to-Three-View Engineering Drafting Engine (`flint.procedural.step_three_view`).
+- **Structs (4):** `StepPartFeatures`, `ProjectedEdge`, `PlannedDimension`, `StepThreeViewReport` (1m)
+- **Functions (12):** `format_gbt_2dp_half_up`, `sha256_hex`, `sample_ftc11_step_text`, `recognize_step_features`, `extract_projection_edges`, `attach_associative_dimension`, `plan_and_route_dimensions`, `export_gbt_three_view_dxf`, `verify_dxf_readback`, `export_gbt_a3_svg`, `run_step_three_view_suite`, `run_step_three_view_mode`
+- **Comptimes (3):** `STV_PI`, `STV_A3_W`, `STV_A3_H`
 
 ### `flint.procedural.subd` ([`src/flint/procedural/subd.mojo`](../src/flint/procedural/subd.mojo))
 Pixar / OpenSubdiv Catmull-Clark Subdivision Surfaces with Semi-Sharp Creases (`subd.mojo`).

@@ -256,6 +256,7 @@ from flint.render.cv_visual_qa import run_cv_qa_mode
 from flint.anim.character_foundry import run_character_foundry_mode
 from flint.anim.anime_pilot import run_anime_pilot_mode
 from flint.assets.gis_terrain import run_gis_terrain_mode
+from flint.procedural.step_three_view import run_step_three_view_mode
 from flint.procedural.cad_dsl_gpu import lint_part, preset_steel_flange
 from flint.procedural.cad_nurbs_gpu import (
     ROLLING_BALL_OUT_STRIDE,
@@ -4503,8 +4504,49 @@ def _cmd_gis_terrain(extra_arg: String) raises -> String:
     )
 
 
+def _cmd_step_three_view(extra_arg: String) raises -> String:
+    """Run Pure-Mojo STEP-to-Three-View GB/T 4458.4 First-Angle & Quote engineering drafting engine."""
+    var mode = String("all")
+    var out_dir = String("")
+    var trimmed = extra_arg.strip()
+    if trimmed.byte_length() > 0:
+        var toks = trimmed.split(" ")
+        var ti = 0
+        while ti < len(toks):
+            var tk = String(toks[ti].strip())
+            if tk == "--dir" and ti + 1 < len(toks):
+                out_dir = String(toks[ti + 1].strip())
+                ti += 2
+                continue
+            if tk.byte_length() > 0 and not tk.startswith("--"):
+                mode = tk
+            ti += 1
+
+    if mode == "quote" or mode == "professional" or mode == "all":
+        var rep = run_step_three_view_mode(mode, out_dir)
+        var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
+        var errs = 0 if ok else 1
+        return (
+            '{"command": "step-three-view", "mode": '
+            + json_quote(mode)
+            + ', "report": '
+            + rep
+            + ', "errors": '
+            + String(errs)
+            + ', "ok": '
+            + _json_bool(ok)
+            + "}"
+        )
+
+    return (
+        '{"command": "step-three-view", "mode": '
+        + json_quote(mode)
+        + ', "error": "unknown_mode", "errors": 1, "ok": false}'
+    )
+
+
 def cad_v6_supported_commands() -> List[String]:
-    """Return the canonical list of 56 supported Flint v6 CAD CLI subcommands."""
+    """Return the canonical list of 57 supported Flint v6 CAD CLI subcommands."""
     var cmds = List[String]()
     cmds.append("info")
     cmds.append("gcs-demo")
@@ -4562,6 +4604,7 @@ def cad_v6_supported_commands() -> List[String]:
     cmds.append("char-foundry")
     cmds.append("anime-pilot")
     cmds.append("gis-terrain")
+    cmds.append("step-three-view")
     return cmds^
 
 
@@ -4679,6 +4722,8 @@ def run_cad_v6_command(cmd: String, extra_arg: String = "") raises -> String:
         return _cmd_anime_pilot(extra_arg)
     if cmd == "gis-terrain":
         return _cmd_gis_terrain(extra_arg)
+    if cmd == "step-three-view":
+        return _cmd_step_three_view(extra_arg)
     return (
         '{"command": '
         + json_quote(cmd)
@@ -4693,7 +4738,7 @@ def run_cad_v6_cli(args: List[String]) raises -> Int:
     if len(args) > 1:
         cmd = args[1]
     if len(args) > 2:
-        if cmd == "mojo-wgsl" or cmd == "threert-hybrid" or cmd == "cad-agent" or cmd == "neko-anim" or cmd == "uspace-stream" or cmd == "vibe-qa" or cmd == "luxcore-pt" or cmd == "mitsuba-diff" or cmd == "appleseed-vfx" or cmd == "ospray-scivis" or cmd == "depth-pro2" or cmd == "open3d-geom" or cmd == "sections-sdf" or cmd == "joe-higan" or cmd == "char-studio" or cmd == "merita-cleanup" or cmd == "sotai-body" or cmd == "cv-qa" or cmd == "char-foundry" or cmd == "anime-pilot" or cmd == "gis-terrain":
+        if cmd == "mojo-wgsl" or cmd == "threert-hybrid" or cmd == "cad-agent" or cmd == "neko-anim" or cmd == "uspace-stream" or cmd == "vibe-qa" or cmd == "luxcore-pt" or cmd == "mitsuba-diff" or cmd == "appleseed-vfx" or cmd == "ospray-scivis" or cmd == "depth-pro2" or cmd == "open3d-geom" or cmd == "sections-sdf" or cmd == "joe-higan" or cmd == "char-studio" or cmd == "merita-cleanup" or cmd == "sotai-body" or cmd == "cv-qa" or cmd == "char-foundry" or cmd == "anime-pilot" or cmd == "gis-terrain" or cmd == "step-three-view":
             var joined = args[2]
             for ai in range(3, len(args)):
                 joined += " " + args[ai]

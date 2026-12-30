@@ -59,7 +59,8 @@ def test_studio_mcp_v2_whole_engine_tools() raises:
     assert_true('"character.foundry_pipeline"' in r_list)
     assert_true('"character.anime_pilot"' in r_list)
     assert_true('"assets.gis_terrain"' in r_list)
-    print("[PASS] Studio MCP v2 tools/list exposes all 21 integrated tools")
+    assert_true('"cad.step_three_view"' in r_list)
+    print("[PASS] Studio MCP v2 tools/list exposes all 22 integrated tools")
 
     var r_neko = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"anim.neko_animator","arguments":{"mode":"presets"}}}',
@@ -295,6 +296,21 @@ def test_studio_mcp_v2_whole_engine_tools() raises:
         and "scene_glb_bytes" in r_gis
     )
     print("[PASS] Studio MCP v2 assets.gis_terrain (SRTM/GeoTIFF + SHP/OSM Drop-to-Terrain + Delaunay TIN + Georender)")
+
+    var r_stv = mcp.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":24,"method":"tools/call","params":{"name":"cad.step_three_view","arguments":{"mode":"professional"}}}',
+        studio,
+        assets,
+        pool,
+    )
+    assert_true('"isError":false' in r_stv)
+    assert_true(
+        "first_angle_gbt_4458_4" in r_stv
+        and '"dxf_readback_ok":true' in r_stv
+        and '"collisions_after":0' in r_stv
+        and "model_sha256" in r_stv
+    )
+    print("[PASS] Studio MCP v2 cad.step_three_view (GB/T First-Angle + Section A-A + Sheet-2 Routing + DXF Readback)")
 
 
 def main() raises:
