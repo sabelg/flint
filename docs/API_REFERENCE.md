@@ -7,13 +7,13 @@
 | Metric | Count |
 | --- | ---: |
 | Subpackages (`src/flint/*`) | 34 |
-| Mojo Modules (`.mojo`) | 976 |
-| Documented Modules | 974 / 976 (99.8%) |
-| Public `struct` Types | 3121 |
+| Mojo Modules (`.mojo`) | 977 |
+| Documented Modules | 975 / 977 (99.8%) |
+| Public `struct` Types | 3125 |
 | Public `trait` Interfaces | 28 |
-| Public Top-Level `def` Functions | 6737 |
-| Public Struct/Trait Methods | 12715 |
-| Public `comptime` Constants | 9719 |
+| Public Top-Level `def` Functions | 6742 |
+| Public Struct/Trait Methods | 12718 |
+| Public `comptime` Constants | 9722 |
 
 ## Subpackage Index
 
@@ -41,7 +41,7 @@
 | [`flint.platform`](#package-flintplatform) | 27 | 100.0% | 126 | 2 | 457 | 1424 | Radeon shader assembler and compute command builder. |
 | [`flint.prisma`](#package-flintprisma) | 23 | 100.0% | 31 | 0 | 157 | 18 | Bounded triangle BVH with pre-order skip indices shared by CPU and MAX. |
 | [`flint.procedural`](#package-flintprocedural) | 100 | 100.0% | 440 | 1 | 779 | 554 | Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.proced... |
-| [`flint.render`](#package-flintrender) | 159 | 100.0% | 421 | 3 | 1476 | 1955 | Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`). |
+| [`flint.render`](#package-flintrender) | 160 | 100.0% | 425 | 3 | 1481 | 1958 | Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`). |
 | [`flint.scene`](#package-flintscene) | 5 | 100.0% | 35 | 1 | 18 | 21 | `flint.scene` — Flint v5 Transform Hierarchy, Nested Prefabs & `.flscn`/`.flscnb` Scene Graph. |
 | [`flint.sketch`](#package-flintsketch) | 38 | 100.0% | 43 | 1 | 153 | 63 | `flint.sketch` — High-Level Creative 3D Scene & Sketch API (`Stage3D`, `StageMaterial`, `scatter`, `mat_*`). |
 | [`flint.studio`](#package-flintstudio) | 95 | 98.9% | 238 | 2 | 553 | 740 | Flint v5 Visual Editor (`Flint Studio`): $O(1)$ Async 40-Bit VisBuffer Picking, Analytical 3D Gizmos, |
@@ -3486,7 +3486,7 @@ Cached Deterministic Non-Destructive World-Recipe PCG DAG (`flint.procedural.wor
 
 Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`).
 
-**Stats:** 159 modules (100.0% documented), 421 structs, 3 traits, 1476 functions, 1955 comptimes.
+**Stats:** 160 modules (100.0% documented), 425 structs, 3 traits, 1481 functions, 1958 comptimes.
 
 ### `flint.render.aaa_2dgs` ([`src/flint/render/aaa_2dgs.mojo`](../src/flint/render/aaa_2dgs.mojo))
 Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`).
@@ -3732,6 +3732,12 @@ Cinema-Grade Pure-Mojo WebGL2 300 ES Twilight City Flyover Exporter (`flint.rend
 ### `flint.render.cpu_particles` ([`src/flint/render/cpu_particles.mojo`](../src/flint/render/cpu_particles.mojo))
 Tier 0 software preview of authored generic world-space particle bursts.
 - **Structs (1):** `CpuParticles` (1m)
+
+### `flint.render.cv_visual_qa` ([`src/flint/render/cv_visual_qa.mojo`](../src/flint/render/cv_visual_qa.mojo))
+Pure-Mojo 1.3 OpenCV-Parity Autonomous 3D Visual QA, Regional Anomaly Localization & Non-Regression Rollback (`flint.render.cv_visual_qa`).
+- **Structs (4):** `ModelParams` (2m), `ViewCapture`, `ViewCvMetrics`, `CvRepairReport` (1m)
+- **Functions (5):** `capture_ortho_view`, `compare_view_cv`, `encode_4view_heatmap_ppm`, `run_cv_autonomous_repair`, `run_cv_qa_mode`
+- **Comptimes (3):** `CV_W`, `CV_H`, `CV_VIEWS`
 
 ### `flint.render.debug_draw` ([`src/flint/render/debug_draw.mojo`](../src/flint/render/debug_draw.mojo))
 World-space debug shapes: lines, spheres, capsules, boxes and text.

@@ -55,7 +55,8 @@ def test_studio_mcp_v2_whole_engine_tools() raises:
     assert_true('"character.studio_pipeline"' in r_list)
     assert_true('"character.merita_cleanup"' in r_list)
     assert_true('"character.shared_base_body"' in r_list)
-    print("[PASS] Studio MCP v2 tools/list exposes all 17 integrated tools")
+    assert_true('"render.cv_visual_qa"' in r_list)
+    print("[PASS] Studio MCP v2 tools/list exposes all 18 integrated tools")
 
     var r_neko = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"anim.neko_animator","arguments":{"mode":"presets"}}}',
@@ -226,6 +227,16 @@ def test_studio_mcp_v2_whole_engine_tools() raises:
     assert_true('"isError":false' in r_sb)
     assert_true("16704" in r_sb and "3500" in r_sb and "outfit_pokes_after" in r_sb)
     print("[PASS] Studio MCP v2 character.shared_base_body (Dual-LOD 16,704/3,500 + 93 Sparse Morphs)")
+
+    var r_cv = mcp.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"render.cv_visual_qa","arguments":{"mode":"all"}}}',
+        studio,
+        assets,
+        pool,
+    )
+    assert_true('"isError":false' in r_cv)
+    assert_true("single_view_regression_caught" in r_cv and "rollbacks_triggered" in r_cv)
+    print("[PASS] Studio MCP v2 render.cv_visual_qa (4-View CV-QA, Chamfer DT & Non-Regression Rollback)")
 
 
 def main() raises:

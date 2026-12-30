@@ -37,7 +37,7 @@ def _assert_cmd_ok(cmd: String, json_out: String) raises:
 
 def test_cad_v6_cli_all_subcommands() raises:
     var cmds = cad_v6_supported_commands()
-    assert_equal(len(cmds), 52)
+    assert_equal(len(cmds), 53)
 
     # 1. info (all 14 v6 CAD modules)
     var info_json = run_cad_v6_command("info")
@@ -623,7 +623,14 @@ def test_cad_v6_cli_all_subcommands() raises:
     assert_true('"outfit_pokes_after":0' in sb_json)
     assert_true(not ('"all_ok":false' in sb_json))
 
-    # 53. Unknown command fails cleanly
+    # 53. cv-qa (Pure-Mojo OpenCV-parity 4-view visual QA, Chamfer DT, Hu moments & non-regression rollback)
+    var cv_json = run_cad_v6_command("cv-qa")
+    _assert_cmd_ok("cv-qa", cv_json)
+    assert_true('"single_view_regression_caught":true' in cv_json)
+    assert_true('"final_mean_iou":1.00000' in cv_json)
+    assert_true(not ('"all_ok":false' in cv_json))
+
+    # 54. Unknown command fails cleanly
     var bad_json = run_cad_v6_command("nonexistent-subcmd")
     assert_true('"ok": false' in bad_json)
     assert_true('"errors": 1' in bad_json)
