@@ -1188,6 +1188,7 @@ COMMAND_REGISTRY: Tuple[Dict[str, str], ...] = (
     {"name": "sections", "handler": "native", "category": "Creative & Procedural Tools", "usage": "sections <bearing|filter|baseball|all> [--dir DIR]", "summary": "Sections-parity dual-distance SDF cutaways, zero-overlap/1D/polar metrology, slice map & NRRD0005 export"},
     {"name": "joehigan", "handler": "native", "category": "Creative & Procedural Tools", "usage": "joehigan <bust|export|qa|all> [--dir DIR]", "summary": "Pure-Mojo 7-part Joe Higan 3D anime character bust, 84 hair blades, hoodie collar, QA & GLB/OBJ/PPM export"},
     {"name": "charstudio", "handler": "native", "category": "Creative & Procedural Tools", "usage": "charstudio <econ|haircut|deca|hamer|wham|keemap|export|all> [--dir DIR]", "summary": "7-pillar Character Studio (ECON, Gaussian Haircut, DECA, HaMeR, WHAM, Keemap & Vesper 28-bone skinned GLB)"},
+    {"name": "merita", "handler": "native", "category": "Creative & Procedural Tools", "usage": "merita <garment|motion|head|all> [--dir DIR]", "summary": "Clean-room MeRiTA-parity crotch/hem/arm-clearance cleanup, level-pose/unseen-legs/toe-roll/hand-touch & living-head oral/eye GLB"},
     {"name": "threert", "handler": "native", "category": "Creative & Procedural Tools", "usage": "threert [scene|all] [--merged] [--verify-vulkan]", "summary": "ThreeRT flat Scene-Packet Bridge, CIELAB dE76 & Hybrid RT vs Raster Vulkan bench"},
     {"name": "wgsl", "handler": "native", "category": "Creative & Procedural Tools", "usage": "wgsl [preset|--opt N|--check-spirv|--verify-vulkan]", "summary": "Pure-Mojo 1.3 -> WebGPU WGSL + full-body SPIR-V 1.5 compiler & GB10 verifier"},
     {"name": "web", "handler": "native", "category": "Creative & Procedural Tools", "usage": "web <build|dev|run|new|check|deploy> <project> [options]", "summary": "Scaffold, check, JIT-run, build (WASM+WGSL+SPIR-V) & deploy Pure-Mojo web apps"},
@@ -5764,6 +5765,7 @@ _CAD_V6_ACTIONS: Tuple[str, ...] = (
     "sections-sdf",
     "joe-higan",
     "char-studio",
+    "merita-cleanup",
 )
 
 _CAD_V6_DEP_SOURCES: Tuple[Path, ...] = (
@@ -5797,6 +5799,7 @@ _CAD_V6_DEP_SOURCES: Tuple[Path, ...] = (
     ROOT / "src" / "flint" / "procedural" / "sections_sdf.mojo",
     ROOT / "src" / "flint" / "procedural" / "joe_higan_bust.mojo",
     ROOT / "src" / "flint" / "anim" / "character_studio.mojo",
+    ROOT / "src" / "flint" / "anim" / "merita_rig_cleanup.mojo",
 )
 
 
@@ -5804,7 +5807,7 @@ def _run_cad_v6_tool(v6_argv: Sequence[str], *, name: str = "cad v6", descriptio
     return _run_mojo_tool(
         list(v6_argv),
         name=name,
-        description=description or "Flint v6 Native 50-op Pure-Mojo CAD, Rendering, Shader, Animation, QA, SciVis, Depth, Open3D, Sections & Character Studio CLI.",
+        description=description or "Flint v6 Native 51-op Pure-Mojo CAD, Rendering, Shader, Animation, QA, SciVis, Depth, Open3D, Sections & Character Studio CLI.",
         actions=_CAD_V6_ACTIONS,
         tool_src_name="cad_v6_tool.mojo",
         bin_name="flint-cad-v6",
@@ -5955,6 +5958,14 @@ def _cmd_charstudio(argv: Sequence[str]) -> int:
         print("Usage: flint charstudio [econ|haircut|deca|hamer|wham|keemap|export|all] [--dir DIR]")
         return 0
     return _run_cad_v6_tool(["char-studio", *list(argv)], name="charstudio")
+
+
+def _cmd_merita(argv: Sequence[str]) -> int:
+    """Clean-room Pure-Mojo MeRiTA-parity rig-cleanup, monocular motion repair & living-head synthesis."""
+    if argv and argv[0] in ("-h", "--help", "help"):
+        print("Usage: flint merita [garment|motion|head|all] [--dir DIR]")
+        return 0
+    return _run_cad_v6_tool(["merita-cleanup", *list(argv)], name="merita")
 
 
 def _cmd_scan(argv: Sequence[str]) -> int:
@@ -8565,6 +8576,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _cmd_joehigan(rest)
         if sub == "charstudio":
             return _cmd_charstudio(rest)
+        if sub == "merita":
+            return _cmd_merita(rest)
         if sub == "scan":
             return _cmd_scan(rest)
         if sub == "arch":

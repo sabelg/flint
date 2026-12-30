@@ -250,6 +250,7 @@ from flint.procedural.sections_sdf import (
 )
 from flint.procedural.joe_higan_bust import run_joe_higan_suite
 from flint.anim.character_studio import run_character_studio_mode
+from flint.anim.merita_rig_cleanup import run_merita_mode
 from flint.procedural.cad_dsl_gpu import lint_part, preset_steel_flange
 from flint.procedural.cad_nurbs_gpu import (
     ROLLING_BALL_OUT_STRIDE,
@@ -4251,8 +4252,49 @@ def _cmd_char_studio(extra_arg: String = "") -> String:
     )
 
 
+def _cmd_merita_cleanup(extra_arg: String = "") -> String:
+    """Run clean-room Pure-Mojo MeRiTA-parity rig-cleanup, monocular motion repair & living-head synthesis."""
+    var mode = String("all")
+    var out_dir = String("")
+    var trimmed = extra_arg.strip()
+    if trimmed.byte_length() > 0:
+        var toks = trimmed.split(" ")
+        var ti = 0
+        while ti < len(toks):
+            var tk = String(toks[ti].strip())
+            if tk == "--dir" and ti + 1 < len(toks):
+                out_dir = String(toks[ti + 1].strip())
+                ti += 2
+                continue
+            if tk.byte_length() > 0 and not tk.startswith("--"):
+                mode = tk
+            ti += 1
+
+    if mode == "garment" or mode == "motion" or mode == "head" or mode == "all":
+        var rep = run_merita_mode(mode, out_dir)
+        var ok = ('"all_ok":true' in rep) and not ('"all_ok":false' in rep)
+        var errs = 0 if ok else 1
+        return (
+            '{"command": "merita-cleanup", "mode": '
+            + json_quote(mode)
+            + ', "report": '
+            + rep
+            + ', "errors": '
+            + String(errs)
+            + ', "ok": '
+            + _json_bool(ok)
+            + "}"
+        )
+
+    return (
+        '{"command": "merita-cleanup", "mode": '
+        + json_quote(mode)
+        + ', "error": "unknown_mode", "errors": 1, "ok": false}'
+    )
+
+
 def cad_v6_supported_commands() -> List[String]:
-    """Return the canonical list of 50 supported Flint v6 CAD CLI subcommands."""
+    """Return the canonical list of 51 supported Flint v6 CAD CLI subcommands."""
     var cmds = List[String]()
     cmds.append("info")
     cmds.append("gcs-demo")
@@ -4304,6 +4346,7 @@ def cad_v6_supported_commands() -> List[String]:
     cmds.append("sections-sdf")
     cmds.append("joe-higan")
     cmds.append("char-studio")
+    cmds.append("merita-cleanup")
     return cmds^
 
 
@@ -4409,6 +4452,8 @@ def run_cad_v6_command(cmd: String, extra_arg: String = "") raises -> String:
         return _cmd_joe_higan(extra_arg)
     if cmd == "char-studio":
         return _cmd_char_studio(extra_arg)
+    if cmd == "merita-cleanup":
+        return _cmd_merita_cleanup(extra_arg)
     return (
         '{"command": '
         + json_quote(cmd)
@@ -4423,7 +4468,7 @@ def run_cad_v6_cli(args: List[String]) raises -> Int:
     if len(args) > 1:
         cmd = args[1]
     if len(args) > 2:
-        if cmd == "mojo-wgsl" or cmd == "threert-hybrid" or cmd == "cad-agent" or cmd == "neko-anim" or cmd == "uspace-stream" or cmd == "vibe-qa" or cmd == "luxcore-pt" or cmd == "mitsuba-diff" or cmd == "appleseed-vfx" or cmd == "ospray-scivis" or cmd == "depth-pro2" or cmd == "open3d-geom" or cmd == "sections-sdf" or cmd == "joe-higan" or cmd == "char-studio":
+        if cmd == "mojo-wgsl" or cmd == "threert-hybrid" or cmd == "cad-agent" or cmd == "neko-anim" or cmd == "uspace-stream" or cmd == "vibe-qa" or cmd == "luxcore-pt" or cmd == "mitsuba-diff" or cmd == "appleseed-vfx" or cmd == "ospray-scivis" or cmd == "depth-pro2" or cmd == "open3d-geom" or cmd == "sections-sdf" or cmd == "joe-higan" or cmd == "char-studio" or cmd == "merita-cleanup":
             var joined = args[2]
             for ai in range(3, len(args)):
                 joined += " " + args[ai]

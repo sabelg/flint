@@ -37,7 +37,7 @@ def _assert_cmd_ok(cmd: String, json_out: String) raises:
 
 def test_cad_v6_cli_all_subcommands() raises:
     var cmds = cad_v6_supported_commands()
-    assert_equal(len(cmds), 50)
+    assert_equal(len(cmds), 51)
 
     # 1. info (all 14 v6 CAD modules)
     var info_json = run_cad_v6_command("info")
@@ -607,7 +607,14 @@ def test_cad_v6_cli_all_subcommands() raises:
     assert_true('"locked_foot_slide_mm":0.00000' in cs_json)
     assert_true(not ('"all_ok":false' in cs_json))
 
-    # 51. Unknown command fails cleanly
+    # 51. merita-cleanup (clean-room MeRiTA crotch/hem/arm-clearance, level-pose/unseen-legs/toe-roll, living head)
+    var mr_json = run_cad_v6_command("merita-cleanup")
+    _assert_cmd_ok("merita-cleanup", mr_json)
+    assert_true('"hem_flap_after_mm":0.00000' in mr_json)
+    assert_true('"bighair_shrink_err_after_mm":0.00000' in mr_json)
+    assert_true(not ('"all_ok":false' in mr_json))
+
+    # 52. Unknown command fails cleanly
     var bad_json = run_cad_v6_command("nonexistent-subcmd")
     assert_true('"ok": false' in bad_json)
     assert_true('"errors": 1' in bad_json)

@@ -98,6 +98,7 @@ SUPPORTED_NATIVE_OPS = (
     "sections-sdf",
     "joe-higan",
     "char-studio",
+    "merita-cleanup",
 )
 
 CONTACT_NAMES = ("INTERSECTING", "CONTACT", "NEAR_GAP", "DISJOINT")
@@ -2583,7 +2584,9 @@ def run_self_test() -> int:
         assert nat_jh["ok"] is True and nat_jh.get("result", {}).get("report", {}).get("all_ok") is True
         nat_cs = _call_mcp_tool(srv, 356, "inspect", {"native_op": "char-studio"})
         assert nat_cs["ok"] is True and nat_cs.get("result", {}).get("report", {}).get("all_ok") is True
-        print(f"[PASS] Preset 9..11 + native 50-cmd bridge (info={nat_info['elapsed_ms']}ms, threert={nat_trt['elapsed_ms']}ms, cad-agent={nat_ca['elapsed_ms']}ms, neko-anim={nat_na['elapsed_ms']}ms, uspace={nat_us['elapsed_ms']}ms, vibe-qa={nat_vq['elapsed_ms']}ms, luxcore={nat_lx['elapsed_ms']}ms, mitsuba={nat_mi['elapsed_ms']}ms, appleseed={nat_as['elapsed_ms']}ms, ospray={nat_os['elapsed_ms']}ms, depthpro={nat_dp['elapsed_ms']}ms, open3d={nat_o3['elapsed_ms']}ms, sections={nat_sc['elapsed_ms']}ms, joehigan={nat_jh['elapsed_ms']}ms, charstudio={nat_cs['elapsed_ms']}ms)")
+        nat_mr = _call_mcp_tool(srv, 357, "inspect", {"native_op": "merita-cleanup"})
+        assert nat_mr["ok"] is True and nat_mr.get("result", {}).get("report", {}).get("all_ok") is True
+        print(f"[PASS] Preset 9..11 + native 51-cmd bridge (info={nat_info['elapsed_ms']}ms, threert={nat_trt['elapsed_ms']}ms, cad-agent={nat_ca['elapsed_ms']}ms, neko-anim={nat_na['elapsed_ms']}ms, uspace={nat_us['elapsed_ms']}ms, vibe-qa={nat_vq['elapsed_ms']}ms, luxcore={nat_lx['elapsed_ms']}ms, mitsuba={nat_mi['elapsed_ms']}ms, appleseed={nat_as['elapsed_ms']}ms, ospray={nat_os['elapsed_ms']}ms, depthpro={nat_dp['elapsed_ms']}ms, open3d={nat_o3['elapsed_ms']}ms, sections={nat_sc['elapsed_ms']}ms, joehigan={nat_jh['elapsed_ms']}ms, charstudio={nat_cs['elapsed_ms']}ms, merita={nat_mr['elapsed_ms']}ms)")
     else:
         print(f"[PASS] Preset 9 T-Pipe+RMF (parts 1->4, tris={ev_p9_s4['tris']}; native binary not prebuilt)")
 

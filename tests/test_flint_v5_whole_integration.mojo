@@ -53,7 +53,8 @@ def test_studio_mcp_v2_whole_engine_tools() raises:
     assert_true('"cad.sections_sdf"' in r_list)
     assert_true('"character.joe_higan_bust"' in r_list)
     assert_true('"character.studio_pipeline"' in r_list)
-    print("[PASS] Studio MCP v2 tools/list exposes all 15 integrated tools")
+    assert_true('"character.merita_cleanup"' in r_list)
+    print("[PASS] Studio MCP v2 tools/list exposes all 16 integrated tools")
 
     var r_neko = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"anim.neko_animator","arguments":{"mode":"presets"}}}',
@@ -204,6 +205,16 @@ def test_studio_mcp_v2_whole_engine_tools() raises:
     assert_true('"isError":false' in r_cs)
     assert_true("locked_foot_slide_mm" in r_cs and "world_travel_m" in r_cs)
     print("[PASS] Studio MCP v2 character.studio_pipeline (7-Pillar Vesper Motion Study & WHAM Foot-Lock)")
+
+    var r_mr = mcp.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":18,"method":"tools/call","params":{"name":"character.merita_cleanup","arguments":{"mode":"garment"}}}',
+        studio,
+        assets,
+        pool,
+    )
+    assert_true('"isError":false' in r_mr)
+    assert_true("crotch_stretch_after" in r_mr and "arm_clearance_after_mm" in r_mr)
+    print("[PASS] Studio MCP v2 character.merita_cleanup (Garment Crotch/Hem/Arm-Clearance Cleanup)")
 
 
 def main() raises:

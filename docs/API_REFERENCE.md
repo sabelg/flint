@@ -7,20 +7,20 @@
 | Metric | Count |
 | --- | ---: |
 | Subpackages (`src/flint/*`) | 34 |
-| Mojo Modules (`.mojo`) | 974 |
-| Documented Modules | 972 / 974 (99.8%) |
-| Public `struct` Types | 3115 |
+| Mojo Modules (`.mojo`) | 975 |
+| Documented Modules | 973 / 975 (99.8%) |
+| Public `struct` Types | 3119 |
 | Public `trait` Interfaces | 28 |
-| Public Top-Level `def` Functions | 6725 |
-| Public Struct/Trait Methods | 12703 |
-| Public `comptime` Constants | 9697 |
+| Public Top-Level `def` Functions | 6731 |
+| Public Struct/Trait Methods | 12709 |
+| Public `comptime` Constants | 9701 |
 
 ## Subpackage Index
 
 | Subpackage | Modules | Doc % | Structs | Traits | Functions | Comptimes | Summary |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | [`flint.ai`](#package-flintai) | 11 | 100.0% | 56 | 2 | 19 | 80 | Flint v5 Gameplay AI Package (`flint.ai`). |
-| [`flint.anim`](#package-flintanim) | 48 | 100.0% | 225 | 0 | 360 | 328 | The animation runtime (package 3.3 / v4): runs an `AnimGraphDef` on a model. |
+| [`flint.anim`](#package-flintanim) | 49 | 100.0% | 229 | 0 | 366 | 332 | The animation runtime (package 3.3 / v4): runs an `AnimGraphDef` on a model. |
 | [`flint.app`](#package-flintapp) | 9 | 100.0% | 57 | 2 | 43 | 157 | `flint.app` — Flint v5 EngineApp, Conflict-DAG Schedule, Resources & `<300 ms` Hot-Reload Host. |
 | [`flint.assets`](#package-flintassets) | 49 | 98.0% | 170 | 1 | 432 | 305 | Flint v5 Assets Package (`flint.assets`). |
 | [`flint.audio`](#package-flintaudio) | 26 | 100.0% | 151 | 1 | 158 | 540 | `flint.audio` — Flint v5 Real-Time AudioServer, QOA Codec, Disk Streaming, Sound-Design |
@@ -121,7 +121,7 @@ Reusable Behaviour-Tree Leaf Task Library (`flint.ai.tasks`, v8 unified re-expor
 
 The animation runtime (package 3.3 / v4): runs an `AnimGraphDef` on a model.
 
-**Stats:** 48 modules (100.0% documented), 225 structs, 0 traits, 360 functions, 328 comptimes.
+**Stats:** 49 modules (100.0% documented), 229 structs, 0 traits, 366 functions, 332 comptimes.
 
 ### `flint.anim.animator` ([`src/flint/anim/animator.mojo`](../src/flint/anim/animator.mojo))
 The animation runtime (package 3.3 / v4): runs an `AnimGraphDef` on a model.
@@ -237,6 +237,12 @@ Learned Motion Matching networks (`flint.anim.lmm`).
 Mecha & Reverse-Joint Walker Kinematics (`flint.anim.mecha_ik`).
 - **Structs (2):** `FourBarLinkageDriver` (2m), `DigitigradeLegDriver` (1m)
 - **Functions (2):** `make_biped_foot_solver`, `solve_two_bone_mecha_limb`
+
+### `flint.anim.merita_rig_cleanup` ([`src/flint/anim/merita_rig_cleanup.mojo`](../src/flint/anim/merita_rig_cleanup.mojo))
+Pure-Mojo 1.3 Clean-Room MeRiTA-Parity Rig Cleanup, Motion Repair & Living-Head Synthesis (`flint.anim.merita_rig_cleanup`).
+- **Structs (4):** `GarmentCleanupReport` (1m), `MotionCleanupReport` (1m), `OralEyeMesh` (3m), `LivingHeadReport` (1m)
+- **Functions (6):** `run_garment_weight_cleanup`, `run_motion_video_cleanup`, `build_living_head_oral_and_eyes`, `encode_oral_eye_glb`, `run_living_head_synthesis`, `run_merita_mode`
+- **Comptimes (4):** `MR_PI`, `MR_TAU`, `MR_PI32`, `MR_TAU32`
 
 ### `flint.anim.mm_controller` ([`src/flint/anim/mm_controller.mojo`](../src/flint/anim/mm_controller.mojo))
 Motion-matching / learned-motion-matching character controller (`flint.anim.mm_controller`).
